@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"os/exec"
@@ -224,7 +225,23 @@ func (s *Server) providerMutation(w http.ResponseWriter, r *http.Request, cancel
 	command := exec.CommandContext(ctx, filepath.Join(s.config.HostProfile, "bin/workspace-host"), append([]string{"provider", action, s.config.WorkspaceName}, arguments...)...)
 	diagnostic := boundedCoordinationBuffer{limit: 4096, truncate: true}
 	command.Stderr = &diagnostic
-	if command.Run() != nil {
+	if err := command.Run(); err != nil {
+		commandContextErr, requestContextErr := ctx.Err(), r.Context().Err()
+		processState, exitCode := "unavailable", "unavailable"
+		if command.ProcessState != nil {
+			processState = command.ProcessState.String()
+			exitCode = fmt.Sprint(command.ProcessState.ExitCode())
+		}
+		// Keep private host diagnostics on the existing portal journal route.
+		// Promoted ReadFrom can bypass the buffer's Write cap; limit only this
+		// excerpt, leaving the public classification input unchanged.
+		stderr := diagnostic.String()
+		stderrAtLimit := len(stderr) >= 4096
+		if len(stderr) > 4096 {
+			stderr = stderr[:4096]
+		}
+		s.config.Logger.Printf("provider request host failure action=%s error_type=%T error=%q command_context=%q request_context=%q process_state=%q exit_code=%s stderr_at_limit=%t stderr_prefix=%q",
+			action, err, err.Error(), fmt.Sprint(commandContextErr), fmt.Sprint(requestContextErr), processState, exitCode, stderrAtLimit, stderr)
 		message := "Provider request could not be accepted. Refresh its status and retry."
 		if strings.Contains(diagnostic.String(), "workspace package transition is in progress") {
 			message = "A workspace package update is in progress. Retry after it finishes."
