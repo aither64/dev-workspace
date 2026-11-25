@@ -5,14 +5,20 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/aither64/codex-web/codex"
+	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
 	"github.com/aither64/dev-workspace/portal/internal/monitoroperation"
 	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
+	"github.com/aither64/dev-workspace/portal/internal/workspacecodex"
 )
 
 func TestMonitorRequestKeepsActionAndReportAuthoritySeparate(t *testing.T) {
@@ -52,6 +58,229 @@ func monitorLeadFixture(t *testing.T) teamMCPBinding {
 	}
 	binding.slug, binding.rootThreadID, binding.address, binding.memberThreadID = "", "", "", ""
 	return binding
+}
+
+func TestBoundMonitorMCPAndCommandLockUseCurrentLeadWithOriginalRoot(t *testing.T) {
+	binding := monitorLeadFixture(t)
+	runtime, err := os.MkdirTemp("/tmp", "monitor-current-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(runtime)
+	socket := filepath.Join(runtime, "registered", "app-server.sock")
+	if err := os.MkdirAll(filepath.Dir(socket), 0700); err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	authorityDir := filepath.Join(filepath.Dir(socket), "authority")
+	if err := os.MkdirAll(authorityDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	manifest := "schema: 6\nslug: test-session\nrepositories: []\ncodex:\n  thread_id: lead-thread\n  socket_path: " + socket + "\n  client_version: 0.172.0\n  binding_schema: 3\n  binding_origin_schema: 1\n"
+	if err := os.WriteFile(filepath.Join(binding.workspace, "work", "test-session", "portal.yml"), []byte(manifest), 0600); err != nil {
+		t.Fatal(err)
+	}
+	catalog := filepath.Join(t.TempDir(), "catalog.json")
+	if err := os.WriteFile(catalog, []byte(`{"schema":1,"initialProvider":"openai","providers":[{"id":"openai","label":"OpenAI","kind":"subscription"}]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DEV_WORKSPACES_CODEX_PROVIDERS", catalog)
+	inc, op, digest := strings.Repeat("a", 64), "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", strings.Repeat("c", 64)
+	state := codexproviders.State{Schema: 3, Workspace: "registered", Root: binding.workspace, Socket: socket, Active: "openai", BindingRevision: 2, Bindings: map[string]codexproviders.SessionBinding{"test-session": {RootThreadID: "lead-thread", Incarnation: inc, Revision: 2, Conversations: map[string]codexproviders.ConversationBinding{"lead-thread": {Member: "lead", ThreadID: "lead-child", Provider: "openai", OperationID: op, EvidenceDigest: digest}, "member-thread": {Member: "implementer0", ThreadID: "member-child", Provider: "openai", OperationID: op, EvidenceDigest: digest}}}}}
+	authority := session.RuntimeAuthority{Schema: 3, State: "ready", Slug: "test-session", Workspace: binding.workspace, TmuxSocket: "/run/tmux.sock", TmuxSessionID: "$1", TmuxIdentity: inc, CodexThreadID: "lead-thread", CodexActiveThreadID: "lead-child", CodexBindingRevision: 2, CodexSocketPath: socket, CodexClientVersion: "0.172.0"}
+	statePath, err := codexproviders.StatePath(binding.stateRoot, "registered")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for path, value := range map[string]any{statePath: state, filepath.Join(authorityDir, "test-session.json"): authority} {
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		b, _ := json.Marshal(value)
+		if err := os.WriteFile(path, b, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	called := 0
+	const id = "11111111111111111111111111111111"
+	run := func(_ context.Context, invocation teamMCPInvocation) error {
+		called++
+		values := map[string]string{}
+		for _, entry := range invocation.environment {
+			k, v, _ := strings.Cut(entry, "=")
+			values[k] = v
+		}
+		if values["DEV_SESSION_EXPECTED_MONITOR_THREAD_ID"] != "lead-child" || values["DEV_SESSION_EXPECTED_ROOT_THREAD_ID"] != "lead-thread" {
+			t.Fatal("monitor dispatch changed origin/caller", values)
+		}
+		return json.NewEncoder(invocation.receipt).Encode(monitoroperation.NativeStatus{ExecutionOwner: "native", Operation: monitoroperation.Operation{Schema: 1, ID: id, Workspace: binding.workspace, Owner: monitoroperation.Owner{Slug: "test-session", RootThreadID: "lead-thread", LeadThreadID: "lead-child", RuntimeSchema: 3}}})
+	}
+	raw := monitorLocalStart()
+	for _, caller := range []string{"lead-thread", "member-child", "foreign"} {
+		meta, _ := json.Marshal(map[string]string{"threadId": caller})
+		if result := binding.monitor(context.Background(), raw, meta, run).(map[string]any); result["isError"] != true || called != 0 {
+			t.Fatal("noncurrent caller reached host", caller, result)
+		}
+	}
+	result := binding.monitor(context.Background(), raw, json.RawMessage(`{"threadId":"lead-child"}`), run).(map[string]any)
+	if result["isError"] != false || called != 1 {
+		t.Fatal("current lead was not dispatched", result)
+	}
+	// Keep actual schema3 resolution and retained receipt proof on the same
+	// disposable owner; neither inventory failure nor ambiguity dispatches work.
+	native := monitoroperation.NativeAuthority{Workspace: binding.workspace, StateRoot: binding.stateRoot}
+	owner, err := native.ResolveCaller("lead-child")
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner.OriginTurnID = "fixture-turn"
+	store, err := monitoroperation.NewStore(binding.stateRoot, binding.workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := monitoroperation.Service{Store: store,
+		Resolve:     func(string) (monitoroperation.Owner, error) { return owner, nil },
+		ResolveLead: func(context.Context, string) (monitoroperation.Owner, error) { return owner, nil },
+		LockSession: func(context.Context, string) (func(), error) { return func() {}, nil },
+		Admit:       func(context.Context, monitoroperation.Owner) error { return nil },
+	}
+	request, err := decodeMonitorRequest(monitorCIStart())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ack, err := seed.StartManaged(context.Background(), "lead-child", request.Start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved := ack.(monitoroperation.ObserverStatus)
+	status := json.RawMessage(`{"action":"status","id":"` + id + `"}`)
+	refuse := func(raw json.RawMessage, want string) {
+		t.Helper()
+		monitorRPCError(t, binding.monitor(context.Background(), raw, json.RawMessage(`{"threadId":"lead-child"}`), func(context.Context, teamMCPInvocation) error {
+			t.Fatal("unproved schema3 caller reached host")
+			return nil
+		}).(map[string]any), want)
+	}
+	bad := filepath.Join(binding.workspace, "work", "unreadable-session")
+	if err := os.Mkdir(bad, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bad, "portal.yml"), []byte("schema: 999\nslug: unreadable-session\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	const inventory = "Monitor session inventory could not be verified. No monitor action was submitted. Check the reporting helper against the selected package."
+	if _, err := native.ResolveCaller("lead-child"); !errors.Is(err, monitoroperation.ErrLeadInventory) {
+		t.Fatal("schema3 inventory refusal lost its category", err)
+	}
+	refuse(raw, inventory)
+	recovered := binding.monitor(context.Background(), status, json.RawMessage(`{"threadId":"lead-child"}`), func(_ context.Context, inv teamMCPInvocation) error {
+		return json.NewEncoder(inv.receipt).Encode(saved)
+	}).(map[string]any)
+	if recovered["isError"] != false {
+		t.Fatal("schema3 retained owner could not recover exact receipt", recovered)
+	}
+	refuse(json.RawMessage(`{"action":"status","id":"33333333333333333333333333333333"}`), inventory)
+	if err := os.Remove(filepath.Join(bad, "portal.yml")); err != nil {
+		t.Fatal(err)
+	}
+	// A second fully resolved session uses the same current lead but another
+	// original root. Exact named recovery must not bypass known ambiguity.
+	duplicate := filepath.Join(binding.workspace, "work", "duplicate-session")
+	if err := os.Mkdir(duplicate, 0700); err != nil {
+		t.Fatal(err)
+	}
+	secondSocket := filepath.Join(runtime, "second-registered", "app-server.sock")
+	if err := os.MkdirAll(filepath.Join(filepath.Dir(secondSocket), "authority"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	secondListener, err := net.Listen("unix", secondSocket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer secondListener.Close()
+	for name, value := range map[string]string{"portal.yml": strings.NewReplacer("test-session", "duplicate-session", "lead-thread", "second-root", socket, secondSocket).Replace(manifest), "state.md": "---\nlifecycle: active\n---\n", "plan.md": "duplicate caller fixture"} {
+		if err := os.WriteFile(filepath.Join(duplicate, name), []byte(value), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bindingCopy := state.Bindings["test-session"]
+	bindingCopy.RootThreadID = "second-root"
+	bindingCopy.Conversations = map[string]codexproviders.ConversationBinding{"second-root": state.Bindings["test-session"].Conversations["lead-thread"]}
+	stateCopy := state
+	stateCopy.Workspace, stateCopy.Socket = "second-registered", secondSocket
+	stateCopy.Bindings = map[string]codexproviders.SessionBinding{"duplicate-session": bindingCopy}
+	authorityCopy := authority
+	authorityCopy.Slug, authorityCopy.CodexThreadID, authorityCopy.CodexSocketPath = "duplicate-session", "second-root", secondSocket
+	secondState, err := codexproviders.StatePath(binding.stateRoot, "second-registered")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for path, value := range map[string]any{secondState: stateCopy, filepath.Join(filepath.Dir(secondSocket), "authority", "duplicate-session.json"): authorityCopy} {
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		data, _ := json.Marshal(value)
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, partial := range []bool{false, true} {
+		if partial {
+			if err := os.WriteFile(filepath.Join(bad, "portal.yml"), []byte("schema: 999\nslug: unreadable-session\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := native.ResolveCaller("lead-child"); !errors.Is(err, monitoroperation.ErrAmbiguousLead) {
+			t.Fatal("resolved duplicate did not precede inventory error", err)
+		}
+		refuse(raw, "This caller does not own the requested monitor action.")
+		refuse(status, "This caller does not own the requested monitor action.")
+	}
+	if current, err := store.GetObserver(context.Background(), id); err != nil || !reflect.DeepEqual(current, saved.ObserverRecord) {
+		t.Fatal("refused schema3 admission changed retained receipt", err)
+	}
+	client := workspacecodex.NewWithOptions(socket, binding.workspace, codex.ClientOptions{})
+	defer client.Close()
+	service, err := newMonitorService(binding.workspace, binding.stateRoot, authorityDir, socket, binding.workspace, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release, err := service.LockSession(context.Background(), "test-session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lock, err := session.LockRuntimeExclusive(authorityDir, "test-session"); err == nil {
+		lock.Close()
+		release()
+		t.Fatal("runtime lock escaped monitor")
+	}
+	teams, err := teamruntime.NewStore(binding.stateRoot, binding.workspace)
+	if err != nil {
+		release()
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+	if unlock, err := teams.LockOperation(ctx, "test-session"); err == nil {
+		unlock()
+		release()
+		t.Fatal("team lock escaped monitor")
+	}
+	release()
+	lock, err := session.LockRuntimeExclusive(authorityDir, "test-session")
+	if err != nil {
+		t.Fatal("runtime lock retained after release", err)
+	}
+	lock.Close()
+	unlock, err := teams.LockOperation(context.Background(), "test-session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock()
 }
 
 const monitorFixtureID = "11111111111111111111111111111111"
