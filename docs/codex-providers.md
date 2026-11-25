@@ -235,6 +235,22 @@ working session, creation selection, model catalogs and interrupted recovery.
 Use both provider directions. Keep live production sessions out of development
 transition tests.
 
+The disposable managed VM fixture includes
+`TestManagedProviderForkPortalIntegration` under the
+`naming_runtime_integration` build tag. It uses the selected package's CLI,
+portal, tmux and native daemon with synthetic loopback model responses. The test
+checks a root and retained member, session inheritance and workspace-default
+switches, terminal continuation, and recovery of the same operation after a
+known child is durably recorded but before collective commit. It does not test
+an interruption after commit or installed-package activation.
+
+Run it inside the reviewed VM with its immutable package/source manifest and
+fixture environment:
+
+```sh
+"$MANAGED_NAMING_SMOKE_BINARY" -test.v -test.count=1 -test.failfast -test.timeout=300s -test.run='^TestManagedProviderForkPortalIntegration$'
+```
+
 ## Binding codec
 
 The Go `codexproviders` package and Ruby `ProviderBindings` module provide the
@@ -320,7 +336,18 @@ mismatched or unsupported settings. This captures the owning configuration;
 it does not infer environment from native metadata.
 
 After capture, the reserve callback records and pauses the exact owned terminal
-panes while Go retains the runtime and team locks. It rechecks frozen history,
+panes while Go retains the runtime and team locks. After its one respawn, it
+observes shell completion for up to two seconds, checking the exact session and
+pane ownership on every sample. Only the recognized native command or the new
+tmux child's pre-exec command may remain transiently visible. The latter is
+recognized only after this call successfully respawned the pane, and never
+counts as shell completion. Drift, failed queries and unrelated commands refuse.
+This local cap does not extend the fork-run deadline or bound a blocking tmux query;
+the existing callback cancellation and process join still own those commands.
+The unrelated-command refusal retains its already-observed value, escaped and
+bounded, through the existing worker error. A nil value means the command query
+was unavailable; it does not identify a process or establish readiness.
+It rechecks frozen history,
 idle state and submission evidence after the pause and before native intent.
 Input that arrived between capture and pause refuses the fork. Retries prove
 the same paused panes before another unattempted participant; partial pauses

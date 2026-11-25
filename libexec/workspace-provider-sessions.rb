@@ -823,10 +823,13 @@ module DevWorkspaceHost
       raise Error, 'inheriting the workspace default requires a session' if inherit && !slug
       raise Error, 'invalid provider operation UUID' unless identity.match?(PROVIDER_OPERATION_ID)
       raise Error, 'invalid provider session slug' if slug && !slug.match?(PROVIDER_ID)
+      provider_request_checkpoint('begin')
       with_current_generation_lock(mode: File::LOCK_SH | File::LOCK_NB) do
         catalog = provider_catalog
         raise Error, 'provider is unavailable' unless catalog.fetch('catalog').fetch('providers').any? { |p| p.fetch('id') == target }
+        provider_request_checkpoint('request_lock_wait')
         provider_locked(entry) do
+          provider_request_checkpoint('request_lock_acquired')
           state = provider_state(entry, catalog)
           receipts = state['receipts'] ||= {}
           if (saved = receipts[identity])
@@ -866,9 +869,102 @@ module DevWorkspaceHost
             provider_write_state(entry, state)
           end
         end
-        system! 'systemctl', '--user', 'enable', '--now', provider_worker_unit(entry)
+        provider_request_checkpoint('service_start_wait')
+        provider_request_system! 'systemctl', '--user', 'enable', '--now', provider_worker_unit(entry)
+        provider_request_checkpoint('service_start_complete')
       end
+      provider_request_checkpoint('status_output')
       @out.puts JSON.generate(provider_public_status(entry))
+      provider_request_checkpoint('complete')
+    end
+
+    def provider_request_checkpoint(stage)
+      # Retain completed source boundaries even when the next call never returns.
+      @err.write("workspace-host: provider_request stage=#{stage}\n")
+      @err.flush
+    end
+
+    def provider_request_system!(*argv)
+      # Observe only this command, without changing Open3's reader/reaper owner.
+      # Sent phases are source boundaries, not replies. Debug and incremental
+      # reads can affect timing; outer cancellation still targets Ruby alone.
+      diagnostic_lock = Mutex.new
+      emit = lambda do |fields|
+        diagnostic_lock.synchronize do
+          @err.write("workspace-host: provider_request service_control #{fields}\n")
+          @err.flush
+        end
+      end
+      observer = nil
+      begin
+        stdout, stderr, status = Open3.popen3({'SYSTEMD_LOG_LEVEL' => 'debug', 'SYSTEMD_LOG_TARGET' => 'console-prefixed'}, *argv) do |input, output, errors, wait|
+          out_reader = Thread.new do
+            data = output.read
+            emit.call('event=stdout_eof')
+            data
+          end
+          err_reader = Thread.new do
+            ordinary = +''.b
+            seen = {}
+            errors.each_line("\n") do |line|
+              line = line.b
+              priority = /\A<([0-9]+)>/.match(line)
+              if priority
+                line = line[priority.end(0)..]
+                if (priority[1].to_i & 7) == 7
+                  # Raw debug is private; unknown formats reduce observation only.
+                  phase = provider_request_system_phase(line, seen)
+                  if phase && !seen[phase]
+                    seen[phase] = true
+                    emit.call("phase=#{phase}")
+                  end
+                  next
+                end
+              end
+              ordinary << line
+            end
+            emit.call('event=stderr_eof')
+            ordinary
+          end
+          observer = Thread.new do
+            reaped = wait.value
+            emit.call("event=child_exit exit_code=#{reaped.exitstatus || 'unavailable'} signal=#{reaped.termsig || 'unavailable'}")
+          end
+          input.close
+          [out_reader.value, err_reader.value, wait.value]
+        end
+      ensure
+        # Open3 closes its streams and joins its reaper before this extra join.
+        observer.value if observer
+      end
+      @out.write(stdout)
+      @err.write(stderr)
+      return if status.success?
+      raise Error, "command failed: #{argv.map(&:shellescape).join(' ')}"
+    end
+
+    def provider_request_system_phase(line, seen)
+      case line
+      when /\ASent message type=method_call sender=\S+ destination=org\.freedesktop\.systemd1 path=(\S+) interface=(\S+) member=(\S+) cookie=[0-9]+ reply_cookie=[0-9]+ signature=\S* error-name=\S* error-message=[^\n]*\n?\z/
+        path, interface, member = Regexp.last_match.captures
+        if path == '/org/freedesktop/systemd1' && interface == 'org.freedesktop.systemd1.Manager'
+          case member
+          when 'EnableUnitFiles' then 'enable_sent'
+          when 'Reload' then 'reload_sent'
+          when 'StartUnit' then 'start_sent'
+          when 'GetUnit' then 'unit_lookup_sent' if seen['start_sent']
+          end
+        elsif path.match?(%r{\A/org/freedesktop/systemd1/unit/[^/]+\z}) &&
+              interface == 'org.freedesktop.DBus.Properties' && member == 'Get' && seen['unit_lookup_sent']
+          'unit_property_sent'
+        end
+      when /\AExecuting dbus call org\.freedesktop\.systemd1\.Manager StartUnit\([^\n]*\)\n?\z/
+        'start_call'
+      when /\AAdding \/org\/freedesktop\/systemd1\/job\/[0-9]+ to the set\n?\z/
+        'job_watch'
+      when /\AGot result \S+\/[^\n]+ for job \S+\.\n?\z/
+        'job_result'
+      end
     end
 
     def provider_scoped_sessions(entry, state, selected_slug)

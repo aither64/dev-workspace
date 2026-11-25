@@ -19,6 +19,7 @@ class ScopedProviderTestHost < DevWorkspaceHost::Host
     yield
   end
   def system!(*arguments) = @calls << arguments
+  def provider_request_system!(*arguments) = system!(*arguments)
   def provider_worker_pause = throw(:worker_stopped)
   def provider_restore_terminals(*) = nil
 
@@ -553,6 +554,13 @@ class WorkspaceHostTest
       id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
       arguments = ['request', 'example', 'pool', id, '--session', 'one']
       host.send(:provider_command, arguments)
+      checkpoints = %w[begin request_lock_wait request_lock_acquired service_start_wait service_start_complete status_output complete].map do |stage|
+        "workspace-host: provider_request stage=#{stage}\n"
+      end.join
+      assert_equal(checkpoints, host.instance_variable_get(:@err).string)
+      assert_operator(checkpoints.bytesize, :<, 512)
+      assert_equal([['systemctl', '--user', 'enable', '--now', host.send(:provider_worker_unit, entry)]], host.calls)
+      assert_equal(host.send(:provider_public_status, entry), JSON.parse(host.instance_variable_get(:@out).string))
       before = File.binread(host.send(:provider_state_path, entry))
       state = host.send(:provider_state, entry)
       assert_equal('fork-v1', state.dig('operation', 'strategy'))
@@ -573,6 +581,150 @@ class WorkspaceHostTest
       assert_equal('applied', state.dig('operation', 'phase'))
       refute(state.key?('bindings'))
       refute(host.calls.any? { |call| call.first == 'scoped-helper' })
+    end
+  end
+
+  def test_provider_request_flushes_boundaries_before_interrupted_service_start
+    with_scoped_provider_host do |host, entry|
+      provider_session_fixture(host, entry, 'one', 'root-one')
+      id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+      reader, diagnostics = IO.pipe
+      gate, release = IO.pipe
+      command, invocation = IO.pipe
+      diagnostics.sync = false
+      child = fork do
+        [reader, release, command].each(&:close)
+        host.instance_variable_set(:@err, diagnostics)
+        host.define_singleton_method(:system!) do |*arguments|
+          invocation.puts(JSON.generate(arguments))
+          invocation.flush
+          gate.read(1)
+        end
+        host.send(:provider_command, ['request', 'example', 'pool', id, '--session', 'one'])
+        exit!(0)
+      rescue StandardError => error
+        warn(error.full_message)
+        exit!(1)
+      end
+      [diagnostics, gate, invocation].each(&:close)
+      prefix = %w[begin request_lock_wait request_lock_acquired service_start_wait].map do |stage|
+        "workspace-host: provider_request stage=#{stage}\n"
+      end
+      prefix.each { |line| assert_equal(line, Timeout.timeout(5) { reader.gets }) }
+      assert_equal(['systemctl', '--user', 'enable', '--now', host.send(:provider_worker_unit, entry)],
+                   JSON.parse(Timeout.timeout(5) { command.gets }))
+      state = JSON.parse(File.binread(host.send(:provider_state_path, entry)))
+      assert_equal(id, state.dig('operation', 'id'))
+      assert_equal('waiting', state.dig('operation', 'phase'))
+      assert_equal('accepted', state.dig('operation', 'stage'))
+      assert_equal({'one' => 'root-one'}, state.dig('operation', 'roots'))
+      assert_equal({'target' => 'pool', 'catalogDigest' => 'a' * 64, 'session' => 'one'}, state.dig('receipts', id))
+      Process.kill('TERM', child)
+      _, status = Timeout.timeout(5) { Process.waitpid2(child) }
+      child = nil
+      assert_equal(Signal.list.fetch('TERM'), status.termsig)
+      assert_equal('', Timeout.timeout(5) { reader.read }, 'no completion or status marker follows interruption')
+      assert_equal('', Timeout.timeout(5) { command.read }, 'the service command is invoked once')
+    ensure
+      if child
+        Process.kill('KILL', child) rescue Errno::ESRCH
+        Timeout.timeout(5) { Process.waitpid(child) }
+      end
+      [reader, diagnostics, gate, release, command, invocation].compact.each { |io| io.close unless io.closed? }
+    end
+  end
+
+  def test_provider_request_observes_one_child_without_retaining_raw_debug
+    with_scoped_provider_host do |host, entry|
+      directory = File.dirname(entry.fetch('root'))
+      socket_path = File.join(directory, 'service-gate.sock')
+      server = UNIXServer.new(socket_path)
+      script = File.join(directory, 'service-control.rb')
+      File.write(script, <<~'RUBY')
+        require 'socket'
+        gate = UNIXSocket.new(ARGV.fetch(0))
+        gate.puts(Process.pid)
+        gate.flush
+        raise 'child environment changed' unless ENV.values_at('SYSTEMD_LOG_LEVEL', 'SYSTEMD_LOG_TARGET') == ['debug', 'console-prefixed']
+        raise 'stdin was not closed empty' unless STDIN.read.empty?
+        sent = lambda do |path, interface, member|
+          "<7>Sent message type=method_call sender=n/a destination=org.freedesktop.systemd1 path=#{path} interface=#{interface} member=#{member} cookie=42 reply_cookie=0 signature=s error-name=n/a error-message=RAW_DEBUG_CANARY\n"
+        end
+        manager = '/org/freedesktop/systemd1'
+        interface = 'org.freedesktop.systemd1.Manager'
+        lookup = sent.call(manager, interface, 'GetUnit')
+        property = sent.call(manager + '/unit/private_2eservice', 'org.freedesktop.DBus.Properties', 'Get')
+        # These pre-start messages must not infer the post-start property phase.
+        STDERR.write(lookup + property)
+        messages = [sent.call(manager, interface, 'EnableUnitFiles'), sent.call(manager, interface, 'Reload'),
+          "<7>Executing dbus call org.freedesktop.systemd1.Manager StartUnit(private.service, replace)\n",
+          sent.call(manager, interface, 'StartUnit'), lookup, property,
+          "<7>Adding /org/freedesktop/systemd1/job/42 to the set\n",
+          "<7>Got result done/Success for job private.service.\n"]
+        messages.each { |line| STDERR.write(line) }
+        20.times { messages.each { |line| STDERR.write(line.sub('<7>', '<31>')) } }
+        STDERR.write("<7>unknown RAW_DEBUG_CANARY\n<7>prefix Adding /org/freedesktop/systemd1/job/42 to the set\n")
+        STDERR.write("<4>ordinary warning\nunprefixed ordinary\n")
+        STDERR.flush
+        STDOUT.write("ordinary output\n")
+        STDOUT.reopen(File::NULL, 'w')
+        STDOUT.close
+        raise 'gate was not released once' unless gate.read(1) == 'x'
+        gate.close
+        exit(23)
+      RUBY
+      reader, diagnostics = IO.pipe
+      diagnostics.sync = false
+      host.instance_variable_set(:@err, diagnostics)
+      environment = ENV.values_at('SYSTEMD_LOG_LEVEL', 'SYSTEMD_LOG_TARGET')
+      arguments = [RbConfig.ruby, script, socket_path]
+      helper = DevWorkspaceHost::CodexProviderHost.instance_method(:provider_request_system!)
+      worker = Thread.new do
+        helper.bind_call(host, *arguments)
+      rescue DevWorkspaceHost::Error => error
+        error
+      end
+      connection = Timeout.timeout(5) { server.accept }
+      child = Integer(Timeout.timeout(5) { connection.gets })
+      prefix = []
+      begin
+        Timeout.timeout(5) { 9.times { prefix << reader.gets } }
+      rescue Timeout::Error
+        flunk("incomplete live service observations: #{prefix.inspect}")
+      end
+      phases = %w[enable_sent reload_sent start_call start_sent unit_lookup_sent unit_property_sent job_watch job_result]
+      expected = phases.map { |phase| "workspace-host: provider_request service_control phase=#{phase}\n" }
+      stdout_eof = "workspace-host: provider_request service_control event=stdout_eof\n"
+      assert_equal((expected + [stdout_eof]).sort, prefix.sort)
+      assert_equal(expected, prefix.reject { |line| line == stdout_eof })
+      assert_nil(IO.select([reader], nil, nil, 0), 'stderr EOF and child exit must wait for the gate')
+      assert_equal('', host.instance_variable_get(:@out).string, 'ordinary stdout stays buffered')
+      connection.write('x')
+      connection.close
+      result = Timeout.timeout(5) { worker.value }
+      assert_instance_of(DevWorkspaceHost::Error, result)
+      assert_equal("command failed: #{arguments.map(&:shellescape).join(' ')}", result.message)
+      diagnostics.close
+      remaining = Timeout.timeout(5) { reader.read }
+      lines = remaining.lines
+      assert_equal(["workspace-host: provider_request service_control event=stderr_eof\n",
+                    "workspace-host: provider_request service_control event=child_exit exit_code=23 signal=unavailable\n"].sort,
+                   lines.first(2).sort)
+      assert_equal("ordinary warning\nunprefixed ordinary\n", lines.drop(2).join)
+      assert_equal("ordinary output\n", host.instance_variable_get(:@out).string)
+      assert_operator((prefix.join + lines.first(2).join).bytesize, :<=, 1024)
+      refute_includes(prefix.join + remaining, 'RAW_DEBUG_CANARY')
+      refute_includes(prefix.join + remaining, 'private.service')
+      assert_equal(environment, ENV.values_at('SYSTEMD_LOG_LEVEL', 'SYSTEMD_LOG_TARGET'))
+      assert_raises(Errno::ECHILD) { Process.waitpid(child, Process::WNOHANG) }
+      child = nil
+    ensure
+      connection.close if connection && !connection.closed?
+      if child && worker&.alive?
+        Process.kill('KILL', child) rescue Errno::ESRCH
+      end
+      Timeout.timeout(5) { worker.join } if worker
+      [connection, server, diagnostics, reader].compact.each { |io| io.close unless io.closed? }
     end
   end
 
