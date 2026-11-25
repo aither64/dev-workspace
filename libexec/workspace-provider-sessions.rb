@@ -823,10 +823,13 @@ module DevWorkspaceHost
       raise Error, 'inheriting the workspace default requires a session' if inherit && !slug
       raise Error, 'invalid provider operation UUID' unless identity.match?(PROVIDER_OPERATION_ID)
       raise Error, 'invalid provider session slug' if slug && !slug.match?(PROVIDER_ID)
+      provider_request_checkpoint('begin')
       with_current_generation_lock(mode: File::LOCK_SH | File::LOCK_NB) do
         catalog = provider_catalog
         raise Error, 'provider is unavailable' unless catalog.fetch('catalog').fetch('providers').any? { |p| p.fetch('id') == target }
+        provider_request_checkpoint('request_lock_wait')
         provider_locked(entry) do
+          provider_request_checkpoint('request_lock_acquired')
           state = provider_state(entry, catalog)
           receipts = state['receipts'] ||= {}
           if (saved = receipts[identity])
@@ -866,9 +869,19 @@ module DevWorkspaceHost
             provider_write_state(entry, state)
           end
         end
+        provider_request_checkpoint('service_start_wait')
         system! 'systemctl', '--user', 'enable', '--now', provider_worker_unit(entry)
+        provider_request_checkpoint('service_start_complete')
       end
+      provider_request_checkpoint('status_output')
       @out.puts JSON.generate(provider_public_status(entry))
+      provider_request_checkpoint('complete')
+    end
+
+    def provider_request_checkpoint(stage)
+      # Retain completed source boundaries even when the next call never returns.
+      @err.write("workspace-host: provider_request stage=#{stage}\n")
+      @err.flush
     end
 
     def provider_scoped_sessions(entry, state, selected_slug)

@@ -553,6 +553,13 @@ class WorkspaceHostTest
       id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
       arguments = ['request', 'example', 'pool', id, '--session', 'one']
       host.send(:provider_command, arguments)
+      checkpoints = %w[begin request_lock_wait request_lock_acquired service_start_wait service_start_complete status_output complete].map do |stage|
+        "workspace-host: provider_request stage=#{stage}\n"
+      end.join
+      assert_equal(checkpoints, host.instance_variable_get(:@err).string)
+      assert_operator(checkpoints.bytesize, :<, 512)
+      assert_equal([['systemctl', '--user', 'enable', '--now', host.send(:provider_worker_unit, entry)]], host.calls)
+      assert_equal(host.send(:provider_public_status, entry), JSON.parse(host.instance_variable_get(:@out).string))
       before = File.binread(host.send(:provider_state_path, entry))
       state = host.send(:provider_state, entry)
       assert_equal('fork-v1', state.dig('operation', 'strategy'))
@@ -573,6 +580,56 @@ class WorkspaceHostTest
       assert_equal('applied', state.dig('operation', 'phase'))
       refute(state.key?('bindings'))
       refute(host.calls.any? { |call| call.first == 'scoped-helper' })
+    end
+  end
+
+  def test_provider_request_flushes_boundaries_before_interrupted_service_start
+    with_scoped_provider_host do |host, entry|
+      provider_session_fixture(host, entry, 'one', 'root-one')
+      id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+      reader, diagnostics = IO.pipe
+      gate, release = IO.pipe
+      command, invocation = IO.pipe
+      diagnostics.sync = false
+      child = fork do
+        [reader, release, command].each(&:close)
+        host.instance_variable_set(:@err, diagnostics)
+        host.define_singleton_method(:system!) do |*arguments|
+          invocation.puts(JSON.generate(arguments))
+          invocation.flush
+          gate.read(1)
+        end
+        host.send(:provider_command, ['request', 'example', 'pool', id, '--session', 'one'])
+        exit!(0)
+      rescue StandardError => error
+        warn(error.full_message)
+        exit!(1)
+      end
+      [diagnostics, gate, invocation].each(&:close)
+      prefix = %w[begin request_lock_wait request_lock_acquired service_start_wait].map do |stage|
+        "workspace-host: provider_request stage=#{stage}\n"
+      end
+      prefix.each { |line| assert_equal(line, Timeout.timeout(5) { reader.gets }) }
+      assert_equal(['systemctl', '--user', 'enable', '--now', host.send(:provider_worker_unit, entry)],
+                   JSON.parse(Timeout.timeout(5) { command.gets }))
+      state = JSON.parse(File.binread(host.send(:provider_state_path, entry)))
+      assert_equal(id, state.dig('operation', 'id'))
+      assert_equal('waiting', state.dig('operation', 'phase'))
+      assert_equal('accepted', state.dig('operation', 'stage'))
+      assert_equal({'one' => 'root-one'}, state.dig('operation', 'roots'))
+      assert_equal({'target' => 'pool', 'catalogDigest' => 'a' * 64, 'session' => 'one'}, state.dig('receipts', id))
+      Process.kill('TERM', child)
+      _, status = Timeout.timeout(5) { Process.waitpid2(child) }
+      child = nil
+      assert_equal(Signal.list.fetch('TERM'), status.termsig)
+      assert_equal('', Timeout.timeout(5) { reader.read }, 'no completion or status marker follows interruption')
+      assert_equal('', Timeout.timeout(5) { command.read }, 'the service command is invoked once')
+    ensure
+      if child
+        Process.kill('KILL', child) rescue Errno::ESRCH
+        Timeout.timeout(5) { Process.waitpid(child) }
+      end
+      [reader, diagnostics, gate, release, command, invocation].compact.each { |io| io.close unless io.closed? }
     end
   end
 
