@@ -978,6 +978,64 @@ class DevSessionTest < Minitest::Test
     end
   end
 
+  def test_team_assignment_cli_distinguishes_bare_lock_refusal_from_invoked_error
+    [File::LOCK_SH, File::LOCK_EX].each do |mode|
+      with_workspace do |workspace|
+        slug = '2026-09-22-public-admission'
+        id = '0123456789abcdef0123456789abcdef'
+        calls, invoked_error = [], false
+        commands = Object.new
+        commands.define_singleton_method(:capture) do |command, **options|
+          calls << [command, options]
+          raise DevSession::Error, "another dev-session command is changing #{slug}" if invoked_error
+          ['ok', nil]
+        end
+        portal = File.join(workspace, 'package', 'bin', 'workspace-portal')
+        FileUtils.mkdir_p(File.dirname(portal))
+        File.write(portal, "#!/bin/sh\n")
+        File.chmod(0o755, portal)
+        runner_class = Class.new(DevSession::Runner) do
+          define_method(:select_tmux_for_slug!) { |_slug| nil }
+          define_method(:reject_conflicting_lifecycle_journal!) { |_slug| nil }
+        end
+        runner = runner_class.new(workspace:, tmux: InertTmux.new,
+          out: StringIO.new, err: StringIO.new, cwd: workspace,
+          env: { 'XDG_STATE_HOME' => File.join(workspace, '.xdg-state') },
+          portal_command: [portal], command_runner: commands)
+        runner.ensure_tracking_files(slug)
+        manifest = runner.send(:ensure_portal_manifest, slug)
+        manifest['codex'] = { 'thread_id' => 'public-root',
+          'socket_path' => '/run/test/codex.sock', 'client_version' => '0.160.0' }
+        runner.send(:write_portal_manifest, slug, manifest)
+        argv = ['team', 'assign', slug, '--as-is', '--from', 'lead', '--to', 'implementer0',
+          '--message', 'Public assignment.', '--message-id', id].freeze
+        run = lambda do
+          out, errors = StringIO.new, StringIO.new
+          cli = DevSession::CLI.new(argv.dup, out:, err: errors, env: {})
+          cli.define_singleton_method(:runner) { runner }
+          [cli.run, out.string, errors.string]
+        end
+        bare = "error: another dev-session command is changing #{slug}\n"
+        File.open(runner.send(:session_lock_file, slug), File::RDWR | File::CREAT, 0o600) do |holder|
+          assert(holder.flock(mode | File::LOCK_NB))
+          assert_equal([1, '', bare], run.call)
+          assert_empty(calls, 'contended team command reached portal dispatch')
+          holder.flock(File::LOCK_UN)
+        end
+        assert_equal([0, 'ok', ''], run.call)
+        assert_equal(1, calls.length)
+        command, options = calls.first
+        assert_equal(id, command.fetch(command.index('--message-id') + 1))
+        assert_equal('implementer0', command.fetch(command.index('--to') + 1))
+        assert_equal('Public assignment.', options.fetch(:input))
+        invoked_error = true
+        assert_equal([1, '', bare + "If it may have been sent, retry with --message-id #{id}\n"], run.call)
+        assert_equal(2, calls.length)
+        assert_equal(calls.first, calls.last, 'admitted attempt changed frozen command or input')
+      end
+    end
+  end
+
   def test_team_add_accepts_omitted_pair_and_rejects_partial_or_empty_flags
     with_workspace do |workspace|
       slug = '2026-09-22-optional-team-settings'
