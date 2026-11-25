@@ -4427,9 +4427,9 @@ module DevSession
       end
       command=native_client_arguments(slug,model:model,effort:effort,provider_arguments:provider_arguments).map(&:shellescape).join(' ')
       command += " --remote #{("unix://"+record.fetch('codex_socket_path')).shellescape} resume #{child.shellescape}"
-      start=@tmux.capture('display-message','-p','-t',selected.codex_pane_id,'#{pane_start_command}').join.strip
+      command_matches=provider_terminal_command_matches?(selected.codex_pane_id,command)
       current=@tmux.pane_current_command(selected.codex_pane_id)
-      return selected if selected.codex_thread_id==child && start==command && native_client_process_names.include?(current)
+      return selected if selected.codex_thread_id==child && command_matches && native_client_process_names.include?(current)
       unless native_client_process_names.include?(current) || current==File.basename(@shell_command)
         raise Error,'terminal projection pane is running an unrelated command'
       end
@@ -4440,10 +4440,18 @@ module DevSession
       @tmux.run('respawn-pane','-k','-t',selected.codex_pane_id,'-c',work_dir(slug),command)
       actual=@tmux.session_by_id(selected.id)
       unless actual && actual.codex_thread_id==child && actual.identity_token==record['tmux_identity'] &&
-          @tmux.capture('display-message','-p','-t',actual.codex_pane_id,'#{pane_start_command}').join.strip==command
+          provider_terminal_command_matches?(actual.codex_pane_id,command)
         raise Error,'terminal child projection requires synchronization'
       end
       actual
+    end
+
+    def provider_terminal_command_matches?(pane, command)
+      stdout, = @tmux.capture('display-message', '-p', '-t', pane, '#{pane_start_command}')
+      # The generated multiword shell command is one double-quoted tmux argument.
+      # Accept only the shared JSON representation and one display-message LF;
+      # other vis escapes still refuse without decoding or normalizing commands.
+      stdout.b == (JSON.generate(command) + "\n").b
     end
 
     # The synchronous provider callback owns runtime/team exclusion already.
@@ -4465,9 +4473,28 @@ module DevSession
       @env['DEV_WORKSPACE_PROVIDER_TERMINAL_SNAPSHOT'] = terminal_snapshot
       # Record even an already paused pane, so retry proves the same sidecar.
       WorkspaceProviderAdmission.record_terminal!(@env, workspace, selected, selected.socket_path)
-      quiesce_native_client!(slug, selected)
-      unless @tmux.session_by_id(selected.id) == selected && @tmux.pane_current_command(selected.codex_pane_id) == File.basename(@shell_command)
-        raise Error, 'provider source terminal remains unpaused'
+      respawned = quiesce_native_client!(slug, selected)
+      # Respawn acknowledges the owned replacement before its shell necessarily
+      # becomes the observed command. Only that native-to-shell transition may
+      # wait; ownership drift never acquires another pause attempt.
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 2
+      loop do
+        unless @tmux.session_by_id(selected.id) == selected && @tmux.pane_session_id(selected.codex_pane_id) == selected.id
+          raise Error, 'provider source pause terminal changed'
+        end
+        current = @tmux.pane_current_command(selected.codex_pane_id)
+        remaining = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        raise Error, 'provider source terminal remains unpaused' if remaining <= 0
+        break if current == File.basename(@shell_command)
+        # A successfully respawned tmux child retains tmux's argv until exec.
+        # Already-paused calls have no such pending child to recognize.
+        unless native_client_process_names.include?(current) || (respawned && current == 'tmux')
+          observed = current.nil? ? 'nil' : current.b.byteslice(0, 256).dump
+          observed += ' truncated=true' if current && current.bytesize > 256
+          raise Error, "provider source terminal remains unpaused current_command=#{observed}"
+        end
+
+        sleep [0.02, remaining].min
       end
       selected
     ensure
