@@ -1,14 +1,17 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -17,6 +20,57 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 )
+
+func TestProviderRequestFailureRetainsPrivateHostFacts(t *testing.T) {
+	s := newTestServer(t)
+	providerTestCatalog(t, s, "http://127.0.0.1:1")
+	var privateLog bytes.Buffer
+	s.config.Logger = log.New(&privateLog, "", 0)
+	bin := filepath.Join(s.config.HostProfile, "bin")
+	if err := os.MkdirAll(bin, 0700); err != nil {
+		t.Fatal(err)
+	}
+	calls := filepath.Join(t.TempDir(), "calls")
+	quote := func(value string) string { return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'" }
+	const canary = "private-host-error-canary"
+	stderr := canary + "\nquote=\" backslash=\\ escape=\x1b\t" + strings.Repeat("x", 5000) + "public-tail-after-cap"
+	script := "#!/bin/sh\nprintf x >> " + quote(calls) + "\nprintf '%s' " + quote(stderr) + " >&2\nexit 23\n"
+	if err := os.WriteFile(filepath.Join(bin, "workspace-host"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	response := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/api/codex-providers/switch", strings.NewReader(`{"providerId":"openai","idempotencyKey":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}`))
+	request.Header.Set("Origin", "https://workspace.example.test")
+	s.Handler().ServeHTTP(response, request)
+	const publicBody = "{\"error\":\"Provider request could not be accepted. Refresh its status and retry.\"}\n"
+	if response.Code != http.StatusConflict || response.Body.String() != publicBody || strings.Contains(response.Body.String(), canary) {
+		t.Fatal("private failure changed the public provider refusal")
+	}
+	invocations, err := os.ReadFile(calls)
+	if err != nil || string(invocations) != "x" {
+		t.Fatal("provider failure repeated or omitted the host command")
+	}
+	entry := privateLog.String()
+	if strings.Count(entry, "provider request host failure") != 1 || strings.Count(entry, "\n") != 1 {
+		t.Fatal("host failure was not retained in one escaped private log entry")
+	}
+	prefixAt := strings.LastIndex(entry, "stderr_prefix=")
+	if prefixAt < 0 {
+		t.Fatal("private host stderr field was missing")
+	}
+	retained, err := strconv.Unquote(strings.TrimSuffix(entry[prefixAt+len("stderr_prefix="):], "\n"))
+	if err != nil || len(retained) != 4096 {
+		t.Fatalf("private host stderr prefix was not bounded: bytes=%d", len(retained))
+	}
+	for _, fact := range []string{"action=request", "error_type=*exec.ExitError", `error="exit status 23"`, `command_context="<nil>"`, `request_context="<nil>"`, `process_state="exit status 23"`, "exit_code=23", "stderr_at_limit=true", "stderr_prefix=" + strconv.Quote(stderr[:4096])} {
+		if !strings.Contains(entry, fact) {
+			t.Fatal("private host failure facts were missing or changed")
+		}
+	}
+	if strings.Contains(entry, "public-tail-after-cap") || strings.ContainsRune(entry, '\x1b') || strings.ContainsRune(entry, '\t') {
+		t.Fatal("host failure log exceeded its prefix or emitted raw controls")
+	}
+}
 
 func providerTestCatalog(t *testing.T, s *Server, endpoint string) {
 	t.Helper()
