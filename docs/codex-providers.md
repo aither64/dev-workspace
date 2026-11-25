@@ -68,6 +68,18 @@ It identifies the affected scope, current step, thread, completed count and
 elapsed time. Specific reasons distinguish session locks, unfinished lifecycle
 operations, unavailable authentication/models and unsupported saved permissions.
 
+Provider requests enable their worker for future boots and wait for systemd
+start admission. They use `systemctl --user enable --no-reload --now UNIT`
+without reloading unit definitions. Installation, registration and profile
+activation own the required reloads.
+
+Complete configuration or [forward profile recovery](workspace-portal.md#user-profile-state)
+before relying on provider requests. The generation check verifies the selected
+profile, not the definitions loaded by the user manager. After failed
+activation, a request may use an old definition or fail to find one. Requests
+do not repair that state. After manual unit changes, reload the user manager
+before making a provider request.
+
 Native checks use metadata without loading transcript pages. The worker locks
 only affected session runtimes and shares the package-generation lock. A session
 switch does not wait for unrelated turns, goals, queued input, stale submission
@@ -235,6 +247,22 @@ working session, creation selection, model catalogs and interrupted recovery.
 Use both provider directions. Keep live production sessions out of development
 transition tests.
 
+The disposable managed VM fixture includes
+`TestManagedProviderForkPortalIntegration` under the
+`naming_runtime_integration` build tag. It uses the selected package's CLI,
+portal, tmux and native daemon with synthetic loopback model responses. The test
+checks a root and retained member, session inheritance and workspace-default
+switches, terminal continuation, and recovery of the same operation after a
+known child is durably recorded but before collective commit. It does not test
+an interruption after commit or installed-package activation.
+
+Run it inside the reviewed VM with its immutable package/source manifest and
+fixture environment:
+
+```sh
+"$MANAGED_NAMING_SMOKE_BINARY" -test.v -test.count=1 -test.failfast -test.timeout=300s -test.run='^TestManagedProviderForkPortalIntegration$'
+```
+
 ## Binding codec
 
 The Go `codexproviders` package and Ruby `ProviderBindings` module provide the
@@ -320,7 +348,18 @@ mismatched or unsupported settings. This captures the owning configuration;
 it does not infer environment from native metadata.
 
 After capture, the reserve callback records and pauses the exact owned terminal
-panes while Go retains the runtime and team locks. It rechecks frozen history,
+panes while Go retains the runtime and team locks. After its one respawn, it
+observes shell completion for up to two seconds, checking the exact session and
+pane ownership on every sample. Only the recognized native command or the new
+tmux child's pre-exec command may remain transiently visible. The latter is
+recognized only after this call successfully respawned the pane, and never
+counts as shell completion. Drift, failed queries and unrelated commands refuse.
+This local cap does not extend the fork-run deadline or bound a blocking tmux query;
+the existing callback cancellation and process join still own those commands.
+The unrelated-command refusal retains its already-observed value, escaped and
+bounded, through the existing worker error. A nil value means the command query
+was unavailable; it does not identify a process or establish readiness.
+It rechecks frozen history,
 idle state and submission evidence after the pause and before native intent.
 Input that arrived between capture and pause refuses the fork. Retries prove
 the same paused panes before another unattempted participant; partial pauses
