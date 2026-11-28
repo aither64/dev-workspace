@@ -2322,8 +2322,11 @@ module DevSession
                                '--session-slug', slug, '--root-thread-id', root.to_s, '--socket', @codex_socket.to_s])
     end
 
-    def team(slug, action:, preset: nil, role: nil, address: nil, access: nil, from: 'lead', to: nil, message: nil, message_id: nil, model: nil, effort: nil, source_slug: nil, source_root_thread: nil, lifecycle: false)
+    def team(slug, action:, archive_preparation_input: nil, preset: nil, role: nil, address: nil, access: nil, from: 'lead', to: nil, message: nil, message_id: nil, model: nil, effort: nil, source_slug: nil, source_root_thread: nil, lifecycle: false)
       raise Error, 'workspace-portal is required for team controls' unless @portal_command && !@portal_command.empty?
+      if archive_preparation_input && (action != 'require-archive-identities' || !lifecycle || !@communication_invocation || @lifecycle_access)
+        raise Error, 'archive preparation input is only valid for its identity read'
+      end
 	  if %w[add configure].include?(action)
 		provided = [model, effort].map { |value| !value.nil? }
 		if provided.uniq.length > 1 || (provided.first && [model, effort].any? { |value| value.strip.empty? }) ||
@@ -2341,11 +2344,11 @@ module DevSession
 		end
 		raise Error, 'a team member cannot update access' if action == 'update-access'
 	  end
-	  return invoke_team_command(slug, action:, preset:, role:, address:, access:, from:, to:, message:, message_id:, model:, effort:, source_slug:, source_root_thread:) if lifecycle
-	  return invoke_team_command(slug, action:, preset:, role:, address:, access:, from:, to:, message:, message_id:, model:, effort:, source_slug:, source_root_thread:) if action == 'list'
+	  return invoke_team_command(slug, action:, archive_preparation_input:, preset:, role:, address:, access:, from:, to:, message:, message_id:, model:, effort:, source_slug:, source_root_thread:) if lifecycle
+	  return invoke_team_command(slug, action:, archive_preparation_input:, preset:, role:, address:, access:, from:, to:, message:, message_id:, model:, effort:, source_slug:, source_root_thread:) if action == 'list'
 	  current = load_portal_manifest(portal_file(slug), required: true, expected_slug: slug)
 	  if current.dig('backend', 'kind') == 'pi'
-		return invoke_team_command(slug, action:, preset:, role:, address:, access:, from:, to:, message:, message_id:, model:, effort:, source_slug:, source_root_thread:)
+		return invoke_team_command(slug, action:, archive_preparation_input:, preset:, role:, address:, access:, from:, to:, message:, message_id:, model:, effort:, source_slug:, source_root_thread:)
 	  end
 
 	  with_slug_lock(slug) do
@@ -2359,7 +2362,7 @@ module DevSession
 			raise Error, "Team member's lead thread changed; report was not sent."
 		  end
 		end
-		invoke_team_command(slug, action:, preset:, role:, address:, access:, from:, to:, message:, message_id:, model:, effort:, source_slug:, source_root_thread:)
+		invoke_team_command(slug, action:, archive_preparation_input:, preset:, role:, address:, access:, from:, to:, message:, message_id:, model:, effort:, source_slug:, source_root_thread:)
 	  end
 	end
 
@@ -2383,7 +2386,7 @@ module DevSession
 	  end
 	end
 
-	def invoke_team_command(slug, action:, preset:, role:, address:, access: nil, from:, to:, message:, message_id: nil, model:, effort:, source_slug:, source_root_thread:)
+	def invoke_team_command(slug, action:, archive_preparation_input: nil, preset:, role:, address:, access: nil, from:, to:, message:, message_id: nil, model:, effort:, source_slug:, source_root_thread:)
       tracking = path_exists?(work_dir(slug)) ? portal_file(slug) : File.join(archive_dir(slug), PORTAL_MANIFEST)
       manifest = load_portal_manifest(tracking, required: true, expected_slug: slug)
       if manifest.dig('backend', 'kind') == 'pi'
@@ -2470,7 +2473,11 @@ module DevSession
                         'DEV_SESSION_LIFECYCLE_LOCK_PATH' => lock.fetch(:path))
                       creation_capture(command, env: environment, pass_fds: [file])
                     else
-                      if %w[archive archive-retained archive-explicit retire revive require-archived require-archive-ready require-archive-identities].include?(action) && @lifecycle_access
+                      if archive_preparation_input
+                        raise Error, 'archive preparation lost its invocation' unless action == 'require-archive-identities' && @communication_invocation && !@lifecycle_access
+                        command += ['--archive-preparation-input', *@communication_invocation.arguments]
+                        @command_runner.capture(command, input: archive_preparation_input, pass_fds: [@communication_invocation.file])
+                      elsif %w[archive archive-retained archive-explicit retire revive require-archived require-archive-ready require-archive-identities].include?(action) && @lifecycle_access
                         lifecycle_command_capture(slug, command)
                       else
                         action == 'fork' ? creation_capture(command) : @command_runner.capture(command)
@@ -11742,7 +11749,7 @@ module DevSession
                     (command == 'monitor' && %w[status resolve].include?(@argv.first))
         with_transition_lock(File::LOCK_SH, read_only:) do |file|
           validate_command_generation!
-          if command == 'communication'
+          if command == 'communication' || command == 'archive-check' && @argv.include?('--archive-preparation-input')
             with_communication_invocation(file) { run_command(command) }
           else
             run_command(command)
@@ -11794,13 +11801,30 @@ module DevSession
       when 'recover-stale'
         run_single_slug { |runner, slug, opts| runner.recover_stale(slug, as_is: opts[:as_is]) }
       when 'archive-check'
-        opts = { as_is: false, json: false }
+        opts = { as_is: false, json: false, archive_preparation_input: false }
         OptionParser.new do |flags|
           flags.on('--as-is') { opts[:as_is] = true }
           flags.on('--json') { opts[:json] = true }
+          flags.on('--archive-preparation-input') { opts[:archive_preparation_input] = true }
         end.parse!(@argv)
         require_arity!(1, @argv, 'archive-check')
-        result = runner.archive_check(@argv.first, as_is: opts.fetch(:as_is))
+        envelope = nil
+        if opts.fetch(:archive_preparation_input)
+          if @env.keys.any? { |key| key.start_with?('DEV_SESSION_LIFECYCLE_') }
+            raise Error, 'archive preparation conflicts with lifecycle executor input'
+          end
+          envelope = @input.read(64 * 1024 + 1)
+          begin
+            expected = WorkspaceCoordination.parse(envelope, limit: 64 * 1024)
+            WorkspaceCoordination.keys!(expected, %w[workspace slug originalRoot receiptId attempt journalId targetId], %w[codex_targets])
+          rescue WorkspaceCoordination::Error => e
+            raise Error, e.message
+          end
+          unless expected['workspace'] == @workspace && expected['slug'] == runner.resolve_slug(@argv.first, as_is: opts.fetch(:as_is))
+            raise Error, 'archive preparation expected session differs'
+          end
+        end
+        result = runner.archive_check(@argv.first, as_is: opts.fetch(:as_is), archive_preparation_input: envelope)
         @out.puts(opts.fetch(:json) ? JSON.generate(result) : result.fetch('ready') ? 'Ready to archive.' : result.fetch('blockers').map { |item| item.fetch('message') }.join("\n"))
       when 'service'
         run_service
