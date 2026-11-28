@@ -335,6 +335,14 @@ key. The helper freezes a private copy before effects and refuses missing,
 mismatched or unsupported settings. This captures the owning configuration;
 it does not infer environment from native metadata.
 
+After the worker selects a fork snapshot, the portal keeps the affected saved
+activity records unchanged while the operation is waiting or reserved. Reads
+and display caches still refresh, and known unrelated owners can still save
+their records. This preserves the captured predecessor baseline between capture
+and reservation. An unknown owner or unreadable provider authority skips the
+optional save. A terminal operation permits later refreshes; a cancellation
+request alone does not release the baseline.
+
 After capture, the reserve callback records and pauses the exact owned terminal
 panes while Go retains the runtime and team locks. After its one respawn, it
 observes shell completion for up to two seconds, checking the exact session and
