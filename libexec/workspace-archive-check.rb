@@ -6,7 +6,10 @@ module DevSession
   # Readiness is advisory. The ordinary executor repeats its checks while it
   # owns lifecycle locks; this reader never pins refs or publishes an intent.
   module ArchiveCheck
-    def archive_check(input, as_is:)
+    def archive_check(input, as_is:, archive_preparation_input: nil)
+      if archive_preparation_input && (!@communication_invocation || @lifecycle_access)
+        raise Error, 'archive preparation requires its synchronous read invocation'
+      end
       slug = lookup_slug(input, as_is:)
       blockers = []
       count = 0
@@ -63,12 +66,15 @@ module DevSession
           validate_authority_session!(slug, selected, require_creation_identity: true)
         end
         manifest = load_portal_manifest(portal_file(slug), required: true)
+        if archive_preparation_input && (!manifest.dig('codex', 'thread_id') || [4, 5].include?(manifest['schema']))
+          raise Error, 'archive preparation requires its original Codex root'
+        end
         if [4, 5].include?(manifest['schema'])
           pi_lifecycle_capture!(slug, readonly: true)
         elsif manifest.dig('codex', 'thread_id')
           ensure_archive_conversations_ready!(slug, archive_mode: 'archived', monitor_local_checked: true)
           raise Error, 'native identity checker is unavailable' unless @portal_command && !@portal_command.empty?
-          team(slug, action: 'require-archive-identities', lifecycle: true)
+          team(slug, action: 'require-archive-identities', lifecycle: true, archive_preparation_input:)
         else
           require_threadless_archive_tracking!(slug, manifest, explicit: true)
           require_threadless_archive_runtime!(slug)
