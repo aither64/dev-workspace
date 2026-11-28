@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"time"
 
@@ -85,6 +86,196 @@ func ValidateMonitorArchiveAuthority(workspace, stateRoot string, a monitoropera
 		return errors.New("monitor archive receipt changed")
 	}
 	return RequireObservationReceipts(summary, stateRoot, a.OperationID, a.Mode)
+}
+
+// ArchivePreparationInput is expected data from the original accepted owner.
+// Absence of CodexTargets preserves the accepted legacy selection.
+type ArchivePreparationInput struct {
+	Workspace    string                `json:"workspace"`
+	Slug         string                `json:"slug"`
+	OriginalRoot string                `json:"originalRoot"`
+	ReceiptID    string                `json:"receiptId"`
+	Attempt      int                   `json:"attempt"`
+	JournalID    string                `json:"journalId"`
+	TargetID     string                `json:"targetId"`
+	CodexTargets *session.CodexTargets `json:"codex_targets,omitempty"`
+}
+
+func DecodeArchivePreparationInput(data []byte) (ArchivePreparationInput, error) {
+	var expected ArchivePreparationInput
+	if err := session.DecodePiCreationJSON(data, &expected, 64<<10); err != nil {
+		return expected, err
+	}
+	if !filepath.IsAbs(expected.Workspace) || filepath.Clean(expected.Workspace) != expected.Workspace ||
+		!session.ValidSlug(expected.Slug) || expected.OriginalRoot == "" || len(expected.OriginalRoot) > 512 ||
+		!messageDigestPattern.MatchString(expected.ReceiptID) || expected.Attempt < 1 ||
+		!messageDigestPattern.MatchString(expected.JournalID) || !messageDigestPattern.MatchString(expected.TargetID) {
+		return expected, errors.New("invalid archive preparation expectation")
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return expected, err
+	}
+	if raw, present := fields["codex_targets"]; present && string(raw) == "null" {
+		return expected, errors.New("archive preparation targets must be absent or explicit")
+	}
+	if expected.CodexTargets != nil {
+		if err := expected.CodexTargets.Validate(false); err != nil {
+			return expected, err
+		}
+	}
+	return expected, nil
+}
+
+// ValidateArchivePreparationRead does not adopt a receipt or authorize cleanup.
+// The command owner separately proves its synchronous parent and runtime lock.
+func ValidateArchivePreparationRead(workspace, stateRoot string, expected ArchivePreparationInput) error {
+	if expected.Workspace != workspace {
+		return errors.New("archive preparation workspace changed")
+	}
+	store, err := newLifecycleOperationStore(workspace, stateRoot)
+	if err != nil {
+		return err
+	}
+	operations, err := store.loadArchivePreparation()
+	if err != nil {
+		return err
+	}
+	op, found := operations[expected.Slug]
+	if !found || op.State != "running" || op.Kind != "archive" || op.Options.Mode != "archived" ||
+		op.ReceiptID != expected.ReceiptID || op.Attempt != expected.Attempt || op.Options.JournalID != expected.JournalID ||
+		op.Options.TargetID != expected.TargetID || op.Options.TargetLocation != "work" || op.TargetIdentityVersion != lifecycleTargetIdentityVersion ||
+		op.Options.JournalExpected || op.Options.JournalEvidence != "" || op.Options.JournalTargetID != "" || op.Options.JournalTargetLocation != "" ||
+		!session.SameCodexTargets(op.Options.CodexTargets, expected.CodexTargets) {
+		return errors.New("archive preparation receipt changed or is not running")
+	}
+	positive, err := ValidateLifecycleCommandReceipt(workspace, stateRoot, expected.Slug, LifecycleCommandExpectation{
+		Kind: "archive", OperationID: expected.JournalID, OriginalRoot: expected.OriginalRoot, NativeCommand: "team/require-archive-identities", Targets: expected.CodexTargets})
+	if err != nil {
+		return err
+	}
+	if !positive {
+		return errors.New("archive preparation receipt is missing")
+	}
+	path := filepath.Join(store.directory, "archive-preparations", expected.Slug+".json")
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return err
+	}
+	f := os.NewFile(uintptr(fd), path)
+	defer f.Close()
+	var st unix.Stat_t
+	if err = unix.Fstat(fd, &st); err != nil {
+		return err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Uid != uint32(os.Geteuid()) || st.Mode&0777 != 0600 {
+		return errors.New("archive preparation is not a private owned record")
+	}
+	data, err := io.ReadAll(io.LimitReader(f, 512*1024+1))
+	if err != nil {
+		return err
+	}
+	p, err := decodeArchivePreparation(data, workspace, expected.Slug)
+	if err != nil {
+		return err
+	}
+	// Display reconciliation persists preparation phases, while the worker
+	// clears a repair before that projection necessarily catches up. Only these
+	// closed phase pairs complement the exact current sidecar/receipt proof;
+	// phase is neither worker-liveness evidence nor mutation authority.
+	phaseAllowed := op.Phase == "starting" || op.Phase == "checking"
+	if p.State == "rechecking" {
+		phaseAllowed = phaseAllowed || op.Phase == "lead_fixing_blockers" || op.Phase == "rechecking"
+	}
+	if !p.matches(op) || (p.State != "checking" && p.State != "rechecking") || !phaseAllowed || p.MessageID != "" || p.Message != "" || p.Options != nil || p.Delivery != nil {
+		return errors.New("archive preparation is not checking its original request")
+	}
+	summary, err := session.Find(workspace, expected.Slug)
+	if err != nil {
+		return err
+	}
+	if summary.Archived || summary.Codex.ThreadID != expected.OriginalRoot {
+		return errors.New("archive preparation original root changed")
+	}
+	if summary.Codex.BindingSchema == 3 {
+		if expected.CodexTargets == nil || p.Thread != expected.CodexTargets.ThreadID {
+			return errors.New("archive preparation bound lead changed")
+		}
+	} else if expected.CodexTargets != nil || p.Thread != expected.OriginalRoot {
+		return errors.New("archive preparation legacy root changed")
+	}
+	progress, err := session.PendingLifecycleProgress(workspace, expected.Slug)
+	if err != nil {
+		return err
+	}
+	if progress != nil {
+		return errors.New("archive preparation has a lifecycle journal or prelude")
+	}
+	if _, err = os.Lstat(filepath.Join(workspace, "worktrees", ".locks", expected.Slug+".archive-cleanup.json")); !errors.Is(err, os.ErrNotExist) {
+		return errors.New("archive preparation has a cleanup owner")
+	}
+	if err = session.RequireNoPendingRemoval(workspace, expected.Slug, stateRoot); err != nil {
+		return err
+	}
+	if err = RequireObservationReceipts(summary, stateRoot, expected.JournalID, "archived"); err != nil {
+		return err
+	}
+	if err = session.RequireRetainedReady(summary, summary.Codex.SocketPath); err != nil {
+		return err
+	}
+	targets, err := teamruntime.NewStore(stateRoot, workspace)
+	if err != nil {
+		return err
+	}
+	return targets.ValidateLifecycleSelection(expected.Slug, expected.OriginalRoot, teamruntime.LifecycleSelection{Operation: "archive", Targets: expected.CodexTargets})
+}
+
+func decodeArchivePreparation(data []byte, workspace, slug string) (archivePreparation, error) {
+	var p archivePreparation
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	err := decoder.Decode(&p)
+	if err == nil && decoder.Decode(&struct{}{}) != io.EOF {
+		err = errors.New("archive preparation has trailing data")
+	}
+	if err == nil && (len(data) > 512*1024 || rejectDuplicateCreationJSONKeys(data) != nil || p.Schema != 1 || p.Workspace != workspace || p.Slug != slug || p.Round < 0 || p.NoProgress < 0 ||
+		(p.MessageID != "" && (p.Options == nil || p.Message == "" || !queueClientMessageIDPattern.MatchString(p.MessageID)))) {
+		err = errors.New("archive preparation identity or delivery is invalid")
+	}
+	return p, err
+}
+
+// Only preparation supplies stdin; all other dev-session callers keep their
+// existing command contract and process-group cancellation/Wait behavior.
+func (s *Server) runArchivePreparationCheck(ctx context.Context, op lifecycleOperation, p archivePreparation) (string, string, error) {
+	if !p.matches(op) {
+		return "", "", errors.New("archive preparation sender changed")
+	}
+	summary, err := session.Find(s.config.Workspace, p.Slug)
+	if err != nil {
+		return "", "", err
+	}
+	if _, err = validateLifecycleTarget(summary, p.TargetID, "archive"); err != nil {
+		return "", "", err
+	}
+	// Threadless and Pi preparation have no Codex identity helper. Preserve
+	// their ordinary archive-check path rather than inventing a Codex owner.
+	if summary.Codex.ThreadID == "" {
+		return s.runDevSession(ctx, 30*time.Second, "archive-check", p.Slug, "--as-is", "--json")
+	}
+	expected := ArchivePreparationInput{Workspace: s.config.Workspace, Slug: p.Slug, OriginalRoot: summary.Codex.ThreadID, ReceiptID: op.ReceiptID, Attempt: op.Attempt, JournalID: op.Options.JournalID, TargetID: op.Options.TargetID, CodexTargets: op.Options.CodexTargets.Clone()}
+	data, err := json.Marshal(expected)
+	if err != nil {
+		return "", "", err
+	}
+	if _, err = DecodeArchivePreparationInput(data); err != nil {
+		return "", "", err
+	}
+	commandCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	command := exec.Command(s.config.DevSession, "archive-check", p.Slug, "--as-is", "--json", "--archive-preparation-input")
+	command.Stdin = bytes.NewReader(data)
+	return runDevSessionCommand(commandCtx, command)
 }
 
 type archivePreparationStatus struct {
@@ -406,12 +597,7 @@ func (s *Server) resumeArchivePreparations() error {
 		}
 		var p archivePreparation
 		if err == nil {
-			decoder := json.NewDecoder(bytes.NewReader(data))
-			decoder.DisallowUnknownFields()
-			err = decoder.Decode(&p)
-			if err == nil && (len(data) > 512*1024 || rejectDuplicateCreationJSONKeys(data) != nil || p.Schema != 1 || p.Workspace != s.config.Workspace || p.Slug != slug || p.Round < 0 || p.NoProgress < 0 || (p.MessageID != "" && (p.Options == nil || p.Message == "" || !queueClientMessageIDPattern.MatchString(p.MessageID)))) {
-				err = errors.New("archive preparation identity or delivery is invalid")
-			}
+			p, err = decodeArchivePreparation(data, s.config.Workspace, slug)
 		}
 		if err != nil {
 			s.config.Logger.Printf("read archive preparation for %s: %v", slug, err)
@@ -565,6 +751,18 @@ func (s *Server) tryArchivePreparationAdmission(ctx context.Context, op lifecycl
 		return err
 	}
 	defer runtime.Close()
+	if err := s.requireArchivePreparationReadTarget(op, p); err != nil {
+		return err
+	}
+	return action(ctx)
+}
+
+// Reused after the synchronous identity check while the same parent admission
+// still holds its locks. A result never becomes authority after owner drift.
+func (s *Server) requireArchivePreparationReadTarget(op lifecycleOperation, p archivePreparation) error {
+	if err := s.requireCurrentHostProfileFor(p.Slug); err != nil {
+		return err
+	}
 	if err := s.requireArchivePreparationCurrent(op, p); err != nil {
 		return err
 	}
@@ -609,7 +807,7 @@ func (s *Server) tryArchivePreparationAdmission(ctx context.Context, op lifecycl
 	if _, err = validateLifecycleTarget(summary, p.TargetID, "archive"); err != nil {
 		return err
 	}
-	return action(ctx)
+	return nil
 }
 
 func (s *Server) runArchivePreparation(ctx context.Context, op lifecycleOperation) error {
@@ -762,7 +960,7 @@ func (s *Server) runArchivePreparation(ctx context.Context, op lifecycleOperatio
 		var result archiveCheckResult
 		monitorWaiting := false
 		err := s.withArchivePreparationAdmission(ctx, op, p, func(call context.Context) error {
-			stdout, stderr, err := s.runDevSession(call, 30*time.Second, "archive-check", p.Slug, "--as-is", "--json")
+			stdout, stderr, err := s.runArchivePreparationCheck(call, op, p)
 			if err != nil {
 				return commandFailure("check archive readiness", stdout, stderr, err)
 			}
@@ -781,6 +979,9 @@ func (s *Server) runArchivePreparation(ctx context.Context, op lifecycleOperatio
 				if result.Ready && result.MonitorLocal.State != "quiescent" {
 					return errors.New("Archive monitor readiness returned inconsistent output.")
 				}
+			}
+			if err = s.requireArchivePreparationReadTarget(op, p); err != nil {
+				return err
 			}
 			monitorWaiting, err = s.quiescePreparationMonitors(call, op, p, &result)
 			return err
