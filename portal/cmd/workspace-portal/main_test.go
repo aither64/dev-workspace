@@ -281,25 +281,38 @@ func threadCommandAppServer(t *testing.T, handler func(*websocket.Conn) error) s
 		t.Fatal(err)
 	}
 	errorsChannel := make(chan error, 1)
+	reportError := func(err error) {
+		select {
+		case errorsChannel <- err:
+		default:
+		}
+	}
+	var handlers sync.WaitGroup
+	serveDone := make(chan struct{})
 	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		connection, acceptErr := websocket.Accept(w, r, nil)
 		if acceptErr != nil {
-			errorsChannel <- acceptErr
+			reportError(acceptErr)
 			return
 		}
+		handlers.Add(1)
 		go func() {
+			defer handlers.Done()
 			if handlerErr := handler(connection); handlerErr != nil {
-				errorsChannel <- handlerErr
+				reportError(handlerErr)
 			}
 		}()
 	})}
 	go func() {
+		defer close(serveDone)
 		if serveErr := server.Serve(listener); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
-			errorsChannel <- serveErr
+			reportError(serveErr)
 		}
 	}()
 	t.Cleanup(func() {
 		_ = server.Close()
+		<-serveDone
+		handlers.Wait()
 		select {
 		case err := <-errorsChannel:
 			t.Errorf("fake App Server: %v", err)
