@@ -166,6 +166,16 @@ func (store *lifecycleOperationStore) loadReadOnly() (map[string]lifecycleOperat
 }
 
 func (store *lifecycleOperationStore) loadWithDirectoryRepair(repair bool) (map[string]lifecycleOperation, error) {
+	return store.loadWithRunningProjection(repair, true)
+}
+
+// Preparation admission needs the durable state, not the restart projection.
+// This reader grants no worker authority and never repairs or saves the store.
+func (store *lifecycleOperationStore) loadArchivePreparation() (map[string]lifecycleOperation, error) {
+	return store.loadWithRunningProjection(false, false)
+}
+
+func (store *lifecycleOperationStore) loadWithRunningProjection(repair, projectRunning bool) (map[string]lifecycleOperation, error) {
 	if err := store.inspectDirectoryMode(repair); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return make(map[string]lifecycleOperation), nil
@@ -243,7 +253,7 @@ func (store *lifecycleOperationStore) loadWithDirectoryRepair(repair bool) (map[
 		}
 		// A process-local goroutine cannot survive a portal restart. Journal
 		// reconciliation will either keep this paused or prove it completed.
-		if operation.State == "running" {
+		if projectRunning && operation.State == "running" {
 			operation.State = "paused"
 		}
 		operations[operation.Slug] = operation

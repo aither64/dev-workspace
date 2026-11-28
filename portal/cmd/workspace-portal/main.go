@@ -1134,6 +1134,10 @@ func teamCommand(args []string) error {
 	}
 	command := args[0]
 	flags := flag.NewFlagSet("team "+command, flag.ContinueOnError)
+	preparationInput := flags.Bool("archive-preparation-input", false, "private archive preparation expectation on stdin")
+	transitionLock := flags.String("transition-lock", "", "synchronous parent transition lock")
+	transitionFD := flags.String("transition-lock-fd", "", "borrowed parent descriptor")
+	profileIdentity := flags.String("expected-profile-identity", "", "expected parent profile link identity")
 	stateRoot := flags.String("user-state-root", "", "private user state root")
 	hostProfile := flags.String("host-profile", "", "selected workspace user profile")
 	packageRoot := flags.String("package-root", "", "installed workspace package root")
@@ -1169,6 +1173,18 @@ func teamCommand(args []string) error {
 	}
 	if flags.NArg() != 0 || *stateRoot == "" || *workspace == "" || !session.ValidSlug(*slug) {
 		return errors.New("team command requires --user-state-root, --workspace, --session-slug and --root-thread-id")
+	}
+	preparationFlagPresent := false
+	flags.Visit(func(f *flag.Flag) {
+		if f.Name == "archive-preparation-input" {
+			preparationFlagPresent = true
+		}
+	})
+	if (preparationFlagPresent && command != "require-archive-identities") || (*preparationInput && *inputFile != "") {
+		return errors.New("archive preparation input conflicts with this command")
+	}
+	if !*preparationInput && (*transitionLock != "" || *transitionFD != "" || *profileIdentity != "") {
+		return errors.New("archive preparation input is only valid for team require-archive-identities")
 	}
 	binding, bindingErr := (session.BackendBindingStore{Root: *stateRoot, Workspace: *workspace}).Load(*slug)
 	if bindingErr == nil && binding.Backend == agentbackend.Pi {
@@ -1277,8 +1293,16 @@ func teamCommand(args []string) error {
 			teamCatalog = installed.Catalog
 		}
 	}
+	var preparation *archivePreparationAdmission
+	if *preparationInput {
+		preparation, err = admitArchivePreparationRead(os.Stdin, communicationAdmissionOptions{*packageRoot, *hostProfile, *transitionLock, *transitionFD, *profileIdentity}, *workspace, *stateRoot, *authorityDir, *slug, *rootThread, *socket, *codexHome, *cwd)
+		if err != nil {
+			return err
+		}
+		defer preparation.runtime.Close()
+	}
 	construct := newCodexClient
-	if command == "require-execution-idle" {
+	if command == "require-execution-idle" || preparation != nil {
 		construct = newTransitionClient
 	}
 	client := construct(*socket, *workspace, *stateRoot)
@@ -1353,7 +1377,14 @@ func teamCommand(args []string) error {
 		if command == "archive" && *retainedOnly {
 			nativeCommand = "team/archive-retained"
 		}
-		selection, parent, admissionErr := admitLifecycleCommand(*workspace, *stateRoot, *authorityDir, *slug, *socket, nativeCommand, nil)
+		var selection *teamruntime.LifecycleSelection
+		var parent *os.File
+		var admissionErr error
+		if preparation != nil {
+			selection = &teamruntime.LifecycleSelection{Operation: "archive", Targets: preparation.expected.CodexTargets.Clone()}
+		} else {
+			selection, parent, admissionErr = admitLifecycleCommand(*workspace, *stateRoot, *authorityDir, *slug, *socket, nativeCommand, nil)
+		}
 		if admissionErr != nil {
 			return admissionErr
 		}
@@ -1397,6 +1428,9 @@ func teamCommand(args []string) error {
 		}
 		if command == "require-archive-identities" {
 			err = service.RequireArchiveIdentitiesAll(ctx, *slug, *rootThread, lifecycleSelection...)
+			if err == nil && preparation != nil {
+				err = preparation.recheck()
+			}
 		} else {
 			err = service.RequireArchiveReadyAll(ctx, *slug, *rootThread, lifecycleSelection...)
 		}
