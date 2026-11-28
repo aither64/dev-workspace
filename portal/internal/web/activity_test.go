@@ -8,8 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,6 +23,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
+	"golang.org/x/sys/unix"
 )
 
 func TestProviderForkActivityUsesDisjointImmutableSegments(t *testing.T) {
@@ -94,12 +98,139 @@ func (o *fixedActivityObserver) ReadActivity(context.Context, string) (codex.Act
 	return o.snapshot, nil
 }
 
+func TestProviderForkActivityCaptureKeepsFrozenRecord(t *testing.T) {
+	for _, mode := range []string{"capture", "validated", "unaffected", "no_snapshot", "terminal", "unknown_owner", "ambiguous_owner", "removed_catalog", "invalid_state", "no_state", "no_provider"} {
+		t.Run(mode, func(t *testing.T) {
+			s := newTestServer(t)
+			providerTestCatalog(t, s, "http://provider.invalid")
+			var err error
+			s.operationStore, err = newLifecycleOperationStore(s.config.Workspace, s.config.UserStateRoot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			const thread, operation = "thread-1", "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+			slug := "affected"
+			if mode == "unaffected" {
+				slug = "other"
+			}
+			prepareInteractiveConversation(t, s, slug)
+			owner := func(slug string) {
+				t.Helper()
+				if err := s.recoveryStore().Update(context.Background(), slug, func(r *session.Recovery) error {
+					*r = session.Recovery{Schema: 1, Workspace: s.config.Workspace, Slug: slug, ThreadID: thread, SocketPath: s.config.CodexSocket, SocketIdentity: "fixture-epoch", ActiveThreads: []string{thread}}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode != "unknown_owner" {
+				owner(slug)
+			}
+			if mode == "ambiguous_owner" {
+				prepareInteractiveConversation(t, s, "duplicate")
+				owner("duplicate")
+			}
+			catalog, err := codexproviders.ReadCatalog(codexproviders.CatalogPath())
+			if err != nil {
+				t.Fatal(err)
+			}
+			path, err := codexproviders.StatePath(s.config.UserStateRoot, s.config.WorkspaceName)
+			if err != nil {
+				t.Fatal(err)
+			}
+			state := codexproviders.State{Schema: 2, Workspace: s.config.WorkspaceName, Root: s.config.Workspace, Socket: s.config.CodexSocket, Active: "pool", Receipts: map[string]codexproviders.RequestReceipt{operation: {Target: "openai", CatalogDigest: catalog.Digest}}, Operation: &codexproviders.Operation{ID: operation, Target: "openai", CatalogDigest: catalog.Digest, Phase: "waiting", Blockers: []string{}, Strategy: "fork-v1", Stage: "accepted", Sessions: []string{"affected"}, Roots: map[string]string{"affected": thread}, Snapshot: filepath.Join(filepath.Dir(path), operation+".snapshot.json"), CreatedAt: "2026-01-01T00:00:00Z", UpdatedAt: "2026-01-01T00:00:00Z"}}
+			if mode == "no_snapshot" {
+				state.Operation.Snapshot = ""
+			}
+			if mode == "terminal" {
+				state.Operation.Phase = "canceled"
+			}
+			data, err := json.Marshal(state)
+			if err != nil || os.MkdirAll(filepath.Dir(path), 0700) != nil || os.WriteFile(path, data, 0600) != nil {
+				t.Fatal("provider capture fixture unavailable", err)
+			}
+			if _, err := s.providerWatchState(); err != nil {
+				t.Fatal("provider capture authority fixture is invalid", err)
+			}
+			if mode == "removed_catalog" || mode == "no_provider" {
+				if err := os.Remove(codexproviders.CatalogPath()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "no_provider" || mode == "no_state" {
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+			} else if mode == "invalid_state" {
+				if err := os.WriteFile(path, []byte("invalid"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			baseline := codex.ActivitySnapshot{ThreadID: thread, Scope: "thread", SentMessages: 3, WorkingMS: 7, ObservedAtMS: 1}
+			if err := s.saveThreadRecord("activity-final", thread, baseline); err != nil {
+				t.Fatal(err)
+			}
+			freeze := func() ProviderForkBrowserRecords {
+				t.Helper()
+				lock, err := session.LockRuntimeExclusiveContext(context.Background(), s.config.AuthorityDir, slug)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer lock.Close()
+				store, err := teamruntime.NewStore(s.config.UserStateRoot, s.config.Workspace)
+				if err != nil {
+					t.Fatal(err)
+				}
+				unlock, err := store.LockOperation(context.Background(), slug)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer unlock()
+				records, err := FreezeProviderForkBrowserRecords(s.config.UserStateRoot, s.config.Workspace, slug, thread, thread)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return records
+			}
+			frozen := freeze()
+			observed := baseline
+			observed.ObservedAtMS = 2 // No native history, settings or input changed.
+			m := &activityMonitor{server: s, observer: &fixedActivityObserver{snapshot: observed}}
+			release, err := m.lockActivityObservation(context.Background(), slug, thread)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got codex.ActivitySnapshot
+			if mode == "validated" {
+				got, err = m.readSnapshotValidated(context.Background(), thread, true, func() error { return m.validateActivityTarget(slug, thread) }, nil)
+			} else {
+				got, err = m.ReadActivity(context.Background(), thread)
+			}
+			release()
+			if err != nil || got.ObservedAtMS != 2 || m.snapshots[thread].value.ObservedAtMS != 2 {
+				t.Fatal("persistence fence changed the returned observation/cache", err)
+			}
+			after := freeze() // The same strict comparison at the second EX interval.
+			allow := mode == "unaffected" || mode == "no_snapshot" || mode == "terminal" || mode == "no_state" || mode == "no_provider"
+			if allow && after.ActivityFinal.ObservedAtMS != 2 || !allow && !reflect.DeepEqual(frozen, after) {
+				t.Fatal("activity refresh changed frozen browser records or blocked unrelated persistence")
+			}
+		})
+	}
+}
+
 func TestProviderForkActivityFrozenBaselineSurvivesRefreshAndRestart(t *testing.T) {
 	s := newTestServer(t)
 	prepareInteractiveConversation(t, s, "bound")
 	socket := filepath.Join(t.TempDir(), "registered", "app-server.sock")
 	s.config.CodexSocket = socket
 	s.config.AuthorityDir = filepath.Join(filepath.Dir(socket), "authority")
+	s.config.WorkspaceName = "registered"
+	selected, err := filepath.EvalSymlinks(s.config.HostProfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.config.PackageRoot = selected
 	op, inc := "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", strings.Repeat("a", 64)
 	key := codexproviders.BindingKey{Workspace: s.config.Workspace, Slug: "bound", RootThreadID: "origin", Incarnation: inc, Member: "lead", OriginalThreadID: "origin"}
 	baseline := codex.ActivitySnapshot{ThreadID: "origin", Scope: "thread", SentMessages: 3, WorkingMS: 11, CountsComplete: true, CoverageComplete: true}
@@ -121,7 +252,7 @@ func TestProviderForkActivityFrozenBaselineSurvivesRefreshAndRestart(t *testing.
 	stateBytes, _ := json.Marshal(state)
 	authorityBytes, _ := json.Marshal(authority)
 	basePath := filepath.Join(filepath.Dir(statePath), op+".snapshot.json")
-	for path, data := range map[string][]byte{statePath: stateBytes, filepath.Join(s.config.AuthorityDir, "bound.json"): authorityBytes, basePath: sourceBytes, basePath + ".verified": verifiedBytes, basePath + ".evidence": sealBytes, catalogPath: []byte(`{"schema":1,"initialProvider":"openai","providers":[{"id":"openai","label":"OpenAI","kind":"subscription"}]}`), filepath.Join(s.config.Workspace, "work", "bound", "portal.yml"): []byte(manifest)} {
+	for path, data := range map[string][]byte{statePath: stateBytes, filepath.Join(s.config.AuthorityDir, "bound.json"): authorityBytes, basePath: sourceBytes, basePath + ".verified": verifiedBytes, basePath + ".evidence": sealBytes, filepath.Join(selected, "share/workspace-portal/runtime-contract.json"): []byte(`{"codexProviderBindingStateSchema":3,"codexProviderForkTransitionPolicy":1,"codexRuntimeAuthoritySchema":3}`), catalogPath: []byte(`{"schema":1,"initialProvider":"openai","providers":[{"id":"openai","label":"OpenAI","kind":"subscription"}]}`), filepath.Join(s.config.Workspace, "work", "bound", "portal.yml"): []byte(manifest)} {
 		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 			t.Fatal(err)
 		}
@@ -165,6 +296,98 @@ func TestProviderForkActivityFrozenBaselineSurvivesRefreshAndRestart(t *testing.
 type heldActivityObserver struct {
 	*testActivityObserver
 	entered, release chan struct{}
+}
+
+func TestLegacyActivityGETHoldsForkObservationOwnership(t *testing.T) {
+	for _, address := range []string{"", "implementer0"} {
+		name := "root"
+		if address != "" {
+			name = "member"
+		}
+		t.Run(name, func(t *testing.T) {
+			s, _, store := stoppedMemberFixture(t)
+			thread, id := "thread-1", "example"
+			if address != "" {
+				thread, id = "member-thread", teamConversationID("example", address)
+			}
+			observer := &heldActivityObserver{testActivityObserver: &testActivityObserver{}, entered: make(chan struct{}), release: make(chan struct{})}
+			s.activity = &activityMonitor{server: s, observer: observer}
+			if err := s.saveThreadRecord("activity-final", thread, codex.ActivitySnapshot{ThreadID: thread, Scope: "thread", SentMessages: 3}); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			var once sync.Once
+			releaseRead := func() { once.Do(func() { close(observer.release) }) }
+			response, done := httptest.NewRecorder(), make(chan struct{})
+			go func() {
+				defer close(done)
+				s.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/codex/conversations/"+id+"/activity", nil).WithContext(ctx))
+			}()
+			defer func() { releaseRead(); cancel(); <-done }()
+			select {
+			case <-observer.entered:
+			case <-done:
+				t.Fatal("legacy activity GET did not reach the ordinary reader", response.Code)
+			case <-ctx.Done():
+				t.Fatal("legacy activity GET did not enter within its test context")
+			}
+
+			// Only the real GET resolver supplies observation ownership. These
+			// are the fork writer's EX -> team locks, never injected reader locks.
+			capture, runtimeErr := session.LockRuntimeExclusive(s.config.AuthorityDir, "example")
+			if capture != nil {
+				defer capture.Close()
+			}
+			lockCtx, stop := context.WithTimeout(ctx, 25*time.Millisecond)
+			unlock, teamErr := store.LockOperation(lockCtx, "example")
+			stop()
+			if unlock != nil {
+				defer unlock()
+			}
+			var frozen ProviderForkBrowserRecords
+			if runtimeErr == nil && teamErr == nil {
+				var err error
+				frozen, err = FreezeProviderForkBrowserRecords(s.config.UserStateRoot, s.config.Workspace, "example", "thread-1", thread)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			releaseRead()
+			select {
+			case <-done:
+			case <-ctx.Done():
+				t.Fatal("legacy activity GET did not join after observation release")
+			}
+			var observed codex.ActivitySnapshot
+			if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &observed) != nil || observed.ThreadID != thread || observed.SentMessages != 99 {
+				t.Fatal("legacy activity GET lost its returned observation", response.Code)
+			}
+			if runtimeErr == nil && teamErr == nil {
+				after, err := FreezeProviderForkBrowserRecords(s.config.UserStateRoot, s.config.Workspace, "example", "thread-1", thread)
+				if err != nil || !reflect.DeepEqual(frozen, after) {
+					t.Fatal("legacy activity GET published across fork capture")
+				}
+			}
+			if !errors.Is(runtimeErr, unix.EWOULDBLOCK) || !errors.Is(teamErr, context.DeadlineExceeded) {
+				t.Fatal("legacy activity GET did not retain runtime/team exclusion")
+			}
+			// The handler's real Release must join both locks with the request.
+			capture, err := session.LockRuntimeExclusiveContext(ctx, s.config.AuthorityDir, "example")
+			if err != nil {
+				t.Fatal("completed GET retained runtime ownership", err)
+			}
+			defer capture.Close()
+			unlock, err = store.LockOperation(ctx, "example")
+			if err != nil {
+				t.Fatal("completed GET retained team ownership", err)
+			}
+			defer unlock()
+			after, err := FreezeProviderForkBrowserRecords(s.config.UserStateRoot, s.config.Workspace, "example", "thread-1", thread)
+			if err != nil || after.ActivityFinal == nil || after.ActivityFinal.SentMessages != 99 {
+				t.Fatal("capture did not include the completed legacy observation", err)
+			}
+		})
+	}
 }
 
 func (o *heldActivityObserver) ReadActivity(ctx context.Context, id string) (codex.ActivitySnapshot, error) {
