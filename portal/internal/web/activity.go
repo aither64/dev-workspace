@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"math/rand/v2"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -255,7 +256,7 @@ func (m *activityMonitor) readSnapshotValidated(ctx context.Context, threadID st
 	if err == nil {
 		display, err = project(snapshot)
 	}
-	if err == nil && m.server != nil && m.server.operationStore != nil {
+	if err == nil && m.server != nil && m.server.operationStore != nil && m.server.allowActivityFinalPersistence(threadID) {
 		if saveErr := m.server.saveThreadRecord("activity-final", threadID, display); saveErr != nil {
 			m.server.config.Logger.Printf("save activity snapshot: %v", saveErr)
 		}
@@ -266,6 +267,47 @@ func (m *activityMonitor) readSnapshotValidated(ctx context.Context, threadID st
 		return project(value)
 	}
 	return display, err
+}
+
+// Callers retain runtime SH then team ownership through this check and save.
+// Capture's EX freezes any earlier write; a selected snapshot protects the gap
+// before the worker reserves it. Reading and caching need no persistence grant.
+func (s *Server) allowActivityFinalPersistence(thread string) bool {
+	state, err := s.providerWatchState()
+	if err != nil {
+		// Only genuine no-state absence uses legacy admission. A removed catalog
+		// or missing package contract cannot hide retained provider state.
+		if !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+		path, pathErr := codexproviders.StatePath(s.config.UserStateRoot, s.config.WorkspaceName)
+		if pathErr != nil {
+			if s.config.WorkspaceName != "" {
+				return false
+			}
+			if _, catalogErr := os.Lstat(codexproviders.CatalogPath()); !errors.Is(catalogErr, os.ErrNotExist) {
+				return false
+			}
+		} else if _, stateErr := os.Lstat(path); !errors.Is(stateErr, os.ErrNotExist) {
+			return false
+		}
+		if owner, ownerErr := s.recoveryStore().ThreadOwner(thread); ownerErr == nil {
+			return s.requireProviderAdmission(owner.Slug) == nil
+		}
+		return s.requireProviderAdmission() == nil
+	}
+	op := state.Operation
+	if op == nil || op.Strategy != "fork-v1" || op.Snapshot == "" || op.Phase != "waiting" && !op.Reserved() {
+		return true
+	}
+	owner, err := s.recoveryStore().ThreadOwner(thread)
+	if err != nil || owner.Archived || owner.Codex.ThreadID == "" || owner.Codex.SocketPath != state.Socket {
+		return false
+	}
+	// The strict codec gives Roots exactly the Sessions keys. A changed root
+	// for a listed slug is uncertain, not evidence that its record is unrelated.
+	_, affected := op.Roots[owner.Slug]
+	return !affected
 }
 
 // Background and browser reads share this authority's limit. Readers queue per
