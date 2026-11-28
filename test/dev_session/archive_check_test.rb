@@ -146,3 +146,45 @@ class DevSessionTest < Minitest::Test
   end
 
 end
+
+class DevSessionTest
+  def test_archive_preparation_reader_requires_a_call_scoped_invocation
+    with_workspace do |workspace|
+      runner = runner_for(workspace)
+      error = assert_raises(DevSession::Error) do
+        runner.archive_check('fixture', as_is: true, archive_preparation_input: '{}')
+      end
+      assert_includes(error.message, 'synchronous read invocation')
+      %w[archive archive-retained retire revive require-archive-ready].each do |action|
+        runner.instance_variable_set(:@portal_command, ['must-not-launch'])
+        error = assert_raises(DevSession::Error) do
+          runner.team('fixture', action:, lifecycle: true, archive_preparation_input: '{}')
+        end
+        assert_includes(error.message, 'only valid for its identity read')
+      end
+      assert_nil(runner.instance_variable_get(:@lifecycle_access))
+    end
+  end
+
+  def test_archive_preparation_cli_rejects_unbounded_duplicate_and_conflicting_input
+    with_workspace do |workspace|
+      good = { 'workspace' => workspace, 'slug' => 'fixture', 'originalRoot' => 'root',
+               'receiptId' => 'd' * 64, 'attempt' => 1, 'journalId' => 'e' * 64, 'targetId' => 'f' * 64 }
+      cases = [JSON.generate(good).sub('{', '{"attempt":1,'), JSON.generate(good.merge('other' => 1)),
+               ' ' * (64 * 1024 + 1), JSON.generate(good.merge('slug' => 'other'))]
+      cases.each do |input|
+        errors = StringIO.new
+        cli = DevSession::CLI.new(['--workspace', workspace, '--', 'archive-check', 'fixture', '--as-is', '--archive-preparation-input'],
+                                  input: StringIO.new(input), out: StringIO.new, err: errors, env: {})
+        assert_equal(1, cli.run)
+        refute_empty(errors.string)
+      end
+      errors = StringIO.new
+      cli = DevSession::CLI.new(['--workspace', workspace, '--', 'archive-check', 'fixture', '--as-is', '--archive-preparation-input'],
+                                input: StringIO.new(JSON.generate(good)), out: StringIO.new, err: errors,
+                                env: { 'DEV_SESSION_LIFECYCLE_OPERATION' => 'archive' })
+      assert_equal(1, cli.run)
+      assert_includes(errors.string, 'conflicts with lifecycle executor input')
+    end
+  end
+end
