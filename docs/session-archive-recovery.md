@@ -38,6 +38,14 @@ stops after three repair turns without progress, when the lead needs operator
 input, or when its identity or availability cannot be verified. The portal shows
 the blockers, repair count and recent check history.
 
+Preparation reads conversation identities for the target saved in its accepted
+request. It validates the request, target and selected package before and after
+those reads, without resuming conversations or answering native input requests.
+Cancellation or a change to the target or selected package invalidates the result.
+Cleanup still requires the archive executor's own admission checks under lifecycle
+locks. Reading monitor state may create its existing synchronization lock file;
+it does not change monitor records or lifecycle state.
+
 Temporary contention for the session runtime lock leaves the accepted request
 active. The portal shows that it is waiting for session access and retries with
 interruptible backoff, capped at two seconds between attempts. Waiting holds no

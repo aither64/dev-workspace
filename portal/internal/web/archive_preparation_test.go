@@ -1008,3 +1008,245 @@ func TestArchivePreparationMonitorRefusalsDoNotRepairOrDetach(t *testing.T) {
 		})
 	}
 }
+
+func archivePreparationReadExpectation(t *testing.T, s *Server, op lifecycleOperation) ArchivePreparationInput {
+	t.Helper()
+	summary, err := session.Find(s.config.Workspace, op.Slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ArchivePreparationInput{Workspace: s.config.Workspace, Slug: op.Slug, OriginalRoot: summary.Codex.ThreadID, ReceiptID: op.ReceiptID, Attempt: op.Attempt, JournalID: op.Options.JournalID, TargetID: op.Options.TargetID, CodexTargets: op.Options.CodexTargets.Clone()}
+}
+
+func TestArchivePreparationReadPreservesDurableRunningAndOldRestartProjection(t *testing.T) {
+	s, op, _, _ := archivePreparationFixture(t)
+	before, err := os.ReadFile(s.operationStore.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, read := range map[string]func() (map[string]lifecycleOperation, error){"load": s.operationStore.load, "readOnly": s.operationStore.loadReadOnly, "preparation": s.operationStore.loadArchivePreparation} {
+		rows, err := read()
+		if err != nil {
+			t.Fatal(name, err)
+		}
+		want := "paused"
+		if name == "preparation" {
+			want = "running"
+		}
+		if rows[op.Slug].State != want {
+			t.Fatal(name, rows[op.Slug].State)
+		}
+	}
+	after, _ := os.ReadFile(s.operationStore.path)
+	if string(before) != string(after) {
+		t.Fatal("observation changed durable receipt")
+	}
+	if err := ValidateArchivePreparationRead(s.config.Workspace, s.config.UserStateRoot, archivePreparationReadExpectation(t, s, op)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestArchivePreparationReadExactOwnerAndPhase(t *testing.T) {
+	for _, fault := range []string{"equal", "rechecking", "missing", "receipt", "attempt", "journal-id", "target", "root", "workspace", "mode", "location", "version", "phase", "paused", "failed", "complete", "prep-paused", "prep-canceled", "prep-archiving", "prep-repair", "prep-attempt", "prep-thread", "message", "journal", "sidecar", "prelude", "unknown-json", "duplicate-json", "trailing-json"} {
+		t.Run(fault, func(t *testing.T) {
+			s, op, _, _ := archivePreparationFixture(t)
+			p, _ := s.archivePreparationFor(op.Slug)
+			expected := archivePreparationReadExpectation(t, s, op)
+			switch fault {
+			case "receipt":
+				expected.ReceiptID = strings.Repeat("f", 64)
+			case "attempt":
+				expected.Attempt++
+			case "journal-id":
+				expected.JournalID = strings.Repeat("f", 64)
+			case "target":
+				expected.TargetID = strings.Repeat("f", 64)
+			case "root":
+				expected.OriginalRoot = "different-root"
+			case "workspace":
+				expected.Workspace += "/different"
+			case "mode":
+				op.Options.Mode = "complete"
+			case "location":
+				op.Options.TargetLocation = "archive"
+			case "version":
+				op.TargetIdentityVersion = 0
+			case "phase":
+				op.Phase = "thread_retiring"
+			case "paused", "failed", "complete":
+				op.State = fault
+			case "prep-paused", "prep-canceled", "prep-archiving":
+				p.State = strings.TrimPrefix(fault, "prep-")
+			case "prep-repair":
+				p.State = "lead_fixing_blockers"
+			case "rechecking":
+				p.State = "rechecking"
+			case "prep-attempt":
+				p.Attempt++
+			case "prep-thread":
+				p.Thread = "another-root"
+			case "message":
+				p.MessageID = "accepted-repair"
+				p.Message = "original repair"
+				p.Options = &codex.TurnOptions{}
+			case "journal", "sidecar", "prelude":
+				suffix := map[string]string{"journal": "archive", "sidecar": "archive-cleanup", "prelude": "services-cleanup"}[fault]
+				path := filepath.Join(s.config.Workspace, "worktrees", ".locks", op.Slug+"."+suffix+".json")
+				if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte("{}"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			rows := map[string]lifecycleOperation{op.Slug: op}
+			if fault == "missing" {
+				delete(rows, op.Slug)
+			}
+			if err := s.operationStore.save(rows); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.saveArchivePreparationLocked(p); err != nil {
+				t.Fatal(err)
+			}
+			path := s.archivePreparationPath(op.Slug)
+			data, _ := os.ReadFile(path)
+			switch fault {
+			case "unknown-json":
+				data = append([]byte(`{"unknown":1,`), data[1:]...)
+			case "duplicate-json":
+				data = append([]byte(`{"schema":1,`), data[1:]...)
+			case "trailing-json":
+				data = append(data, []byte(` {}`)...)
+			}
+			if err := os.WriteFile(path, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			receiptBefore, _ := os.ReadFile(s.operationStore.path)
+			err := ValidateArchivePreparationRead(s.config.Workspace, s.config.UserStateRoot, expected)
+			if (err == nil) != (fault == "equal" || fault == "rechecking") {
+				t.Fatalf("%s: %v", fault, err)
+			}
+			receiptAfter, _ := os.ReadFile(s.operationStore.path)
+			after, _ := os.ReadFile(path)
+			if string(receiptBefore) != string(receiptAfter) || string(data) != string(after) {
+				t.Fatal("read admission changed receipt/preparation")
+			}
+		})
+	}
+}
+
+func TestArchivePreparationReadMarkedSelectionIsExact(t *testing.T) {
+	for _, fault := range []string{"equal", "absent", "revision", "incarnation", "lead", "members", "member-thread", "original-root"} {
+		t.Run(fault, func(t *testing.T) {
+			s, store, summary, _ := lifecycleBoundCaptureFixture(t)
+			targets, err := store.CaptureLifecycleTargets("example", summary.Codex.ThreadID, "archive")
+			if err != nil {
+				t.Fatal(err)
+			}
+			target, err := lifecycleTargetIdentity(summary)
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now().UTC().Format(time.RFC3339Nano)
+			op := lifecycleOperation{Slug: "example", Kind: "archive", State: "running", Phase: "starting", StartedAt: now, UpdatedAt: now, ReceiptID: strings.Repeat("d", 64), Attempt: 1, TargetIdentityVersion: 2, Redirect: "/", Options: lifecycleOperationOptions{Mode: "archived", TargetID: target, TargetLocation: "work", JournalID: strings.Repeat("e", 64), CodexTargets: targets}}
+			saveBrowserOperation(t, s, op)
+			if err := s.beginArchivePreparation(op); err != nil {
+				t.Fatal(err)
+			}
+			expected := archivePreparationReadExpectation(t, s, op)
+			switch fault {
+			case "absent":
+				expected.CodexTargets = nil
+			case "revision":
+				expected.CodexTargets.Revision++
+			case "incarnation":
+				expected.CodexTargets.Incarnation = strings.Repeat("f", 64)
+			case "lead":
+				expected.CodexTargets.ThreadID = "other-lead"
+			case "members":
+				expected.CodexTargets.Members = nil
+			case "member-thread":
+				*expected.CodexTargets.Members[0].ThreadID = "other-member"
+			case "original-root":
+				expected.OriginalRoot = targets.ThreadID
+			}
+			err = ValidateArchivePreparationRead(s.config.Workspace, s.config.UserStateRoot, expected)
+			if (err == nil) != (fault == "equal") {
+				t.Fatal(fault, err)
+			}
+		})
+	}
+}
+
+func TestArchivePreparationInputIsStrictExpectedData(t *testing.T) {
+	s, op, _, _ := archivePreparationFixture(t)
+	good, _ := json.Marshal(archivePreparationReadExpectation(t, s, op))
+	for _, raw := range [][]byte{nil, []byte(`null`), []byte(`{}`), append(append([]byte{}, good...), []byte(`{}`)...), append([]byte(`{"workspace":"other",`), good[1:]...), append([]byte(`{"repair":"not expected data",`), good[1:]...), append([]byte(`{"codex_targets":null,`), good[1:]...), []byte(strings.Repeat(" ", (64<<10)+1))} {
+		if _, err := DecodeArchivePreparationInput(raw); err == nil {
+			t.Fatalf("accepted malformed input %q", raw)
+		}
+	}
+	if _, err := DecodeArchivePreparationInput(good); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestArchivePreparationCheckForwardsOriginalReceipt(t *testing.T) {
+	s, op, _, _ := archivePreparationFixture(t)
+	p, _ := s.archivePreparationFor(op.Slug)
+	path := filepath.Join(t.TempDir(), "stdin.json")
+	script := fmt.Sprintf("#!/bin/sh\n[ \"$1\" = archive-check ] && [ \"$5\" = --archive-preparation-input ] || exit 23\ncat > '%s'\n", path)
+	helper := filepath.Join(t.TempDir(), "dev-session")
+	if err := os.WriteFile(helper, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	s.config.DevSession = helper
+	expected := archivePreparationReadExpectation(t, s, op)
+	// A different current record must not be adopted by the launcher.
+	changed := op
+	changed.ReceiptID = strings.Repeat("f", 64)
+	changed.Attempt++
+	saveBrowserOperation(t, s, changed)
+	if _, _, err := s.runArchivePreparationCheck(context.Background(), op, p); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := DecodeArchivePreparationInput(data)
+	if err != nil || !reflect.DeepEqual(got, expected) {
+		t.Fatal(got, err)
+	}
+}
+
+func TestArchivePreparationThreadlessCheckKeepsOrdinaryCommand(t *testing.T) {
+	s, op, _, _ := archivePreparationFixture(t)
+	manifest := filepath.Join(s.config.Workspace, "work", op.Slug, "portal.yml")
+	if err := os.WriteFile(manifest, []byte("schema: 1\nslug: example\nrepositories: []\nartifacts: []\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	summary, err := session.Find(s.config.Workspace, op.Slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, err := lifecycleTargetIdentity(summary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	op.Options.TargetID = target
+	p, _ := s.archivePreparationFor(op.Slug)
+	p.TargetID = target
+	p.Thread = ""
+	helper := filepath.Join(t.TempDir(), "dev-session")
+	script := "#!/bin/sh\n[ \"$1\" = archive-check ] && [ \"$#\" = 4 ] || exit 23\nprintf 'ordinary-threadless-check'\n"
+	if err := os.WriteFile(helper, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	s.config.DevSession = helper
+	output, _, err := s.runArchivePreparationCheck(context.Background(), op, p)
+	if err != nil || output != "ordinary-threadless-check" {
+		t.Fatal(output, err)
+	}
+}
