@@ -97,33 +97,10 @@ func (a *communicationAdmission) recheck() error {
 	if !a.active {
 		return errors.New("communication parent invocation has ended")
 	}
-	var path, descriptor unix.Stat_t
-	if err := unix.Lstat(a.options.lockPath, &path); err != nil {
+	if err := a.recheckParentInvocation(); err != nil {
 		return err
 	}
-	if err := unix.Fstat(a.fd, &descriptor); err != nil {
-		return err
-	}
-	if path.Mode&unix.S_IFMT != unix.S_IFREG || descriptor.Mode&unix.S_IFMT != unix.S_IFREG || path.Dev != descriptor.Dev || path.Ino != descriptor.Ino || descriptor.Uid != uint32(os.Geteuid()) || descriptor.Mode&0777 != 0600 {
-		return errors.New("communication transition descriptor does not match its owned lock")
-	}
-	identity, err := readCommunicationProfileIdentity(a.options.profile)
-	if err != nil || identity != a.profile {
-		return errors.New("communication workspace profile changed")
-	}
-	root, err := filepath.EvalSymlinks(a.options.packageRoot)
-	if err != nil || root != a.options.packageRoot {
-		return errors.New("communication package root is not resolved")
-	}
-	selected, err := filepath.EvalSymlinks(a.options.profile)
-	if err != nil || selected != root {
-		return errors.New("communication profile does not select its package")
-	}
-	executable, err := filepath.EvalSymlinks(a.executable)
-	if err != nil || executable != filepath.Join(root, "bin/workspace-portal") {
-		return errors.New("communication helper does not belong to its package")
-	}
-	file, err := os.Open(filepath.Join(root, "share/workspace-portal/runtime-contract.json"))
+	file, err := os.Open(filepath.Join(a.options.packageRoot, "share/workspace-portal/runtime-contract.json"))
 	if err != nil {
 		return err
 	}
@@ -159,4 +136,36 @@ func (a *communicationAdmission) expire() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.active = false
+}
+
+// Pure synchronous-parent proof, shared by communication and preparation reads.
+// It never flocks, closes a borrowed descriptor or selects a runtime contract.
+func (a *communicationAdmission) recheckParentInvocation() error {
+	var path, descriptor unix.Stat_t
+	if err := unix.Lstat(a.options.lockPath, &path); err != nil {
+		return err
+	}
+	if err := unix.Fstat(a.fd, &descriptor); err != nil {
+		return err
+	}
+	if path.Mode&unix.S_IFMT != unix.S_IFREG || descriptor.Mode&unix.S_IFMT != unix.S_IFREG || path.Dev != descriptor.Dev || path.Ino != descriptor.Ino || descriptor.Uid != uint32(os.Geteuid()) || descriptor.Mode&0777 != 0600 {
+		return errors.New("communication transition descriptor does not match its owned lock")
+	}
+	identity, err := readCommunicationProfileIdentity(a.options.profile)
+	if err != nil || identity != a.profile {
+		return errors.New("communication workspace profile changed")
+	}
+	root, err := filepath.EvalSymlinks(a.options.packageRoot)
+	if err != nil || root != a.options.packageRoot {
+		return errors.New("communication package root is not resolved")
+	}
+	selected, err := filepath.EvalSymlinks(a.options.profile)
+	if err != nil || selected != root {
+		return errors.New("communication profile does not select its package")
+	}
+	executable, err := filepath.EvalSymlinks(a.executable)
+	if err != nil || executable != filepath.Join(root, "bin/workspace-portal") {
+		return errors.New("communication helper does not belong to its package")
+	}
+	return nil
 }
