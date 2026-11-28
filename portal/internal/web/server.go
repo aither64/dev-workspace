@@ -4317,7 +4317,9 @@ func (s *Server) resolveConversation(
 	if summary.Codex.ThreadID == "" {
 		return conversation.Target{}, errors.New("session has no verified Codex thread")
 	}
-	if !request.Mutation && request.Operation == "activity" && summary.Codex.BindingSchema == 3 {
+	// Legacy activity GETs also persist display records. Keep the same runtime
+	// and team ownership through Target.Release, after the read and optional save.
+	if !request.Mutation && request.Operation == "activity" {
 		lock, err := session.LockRuntimeSharedContext(ctx, s.config.AuthorityDir, slug)
 		if err != nil {
 			return conversation.Target{}, err
