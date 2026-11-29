@@ -1965,7 +1965,7 @@ class PublicForkEntry < DevWorkspaceHost::Host
  private
  def active_codex = File.join(send(:package_root),'bin/codex')
  def system!(*args)
-  expected=['systemctl','--user','enable','--now',"workspace-codex-provider@#{ENV.fetch('FORK_TEST_WORKSPACE_NAME')}.service"]
+  expected=['systemctl','--user','enable','--no-reload','--now',"workspace-codex-provider@#{ENV.fetch('FORK_TEST_WORKSPACE_NAME')}.service"]
   raise 'unexpected supervisor call' unless args==expected
   File.open(ENV.fetch('FORK_TEST_TRACE'),'a') { |f| f.puts 'supervisor-double' }
  end
