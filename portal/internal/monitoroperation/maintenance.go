@@ -8,7 +8,8 @@ import (
 // MaintenanceInventory reuses one validated list pair within this proof only.
 // Lists still validate the entire workspace before filtering; no cache survives
 // return. Only projections and owner checks intervene before native assessment,
-// whose late observer scan remains fresh. The caller owns the original budget.
+// whose late observer scan rereads every file and may reuse only an identical
+// observer decode from this proof. The caller owns the original budget.
 func (l Lifecycle) MaintenanceInventory(ctx context.Context, slug, root, socket string) (Inventory, error) {
 	operations, err := l.Store.List(ctx, slug)
 	if err != nil {
@@ -18,7 +19,8 @@ func (l Lifecycle) MaintenanceInventory(ctx context.Context, slug, root, socket 
 	if err != nil {
 		return view, &DiagnosticError{Stage: "inventory-store", Category: "unavailable-proof", Err: err}
 	}
-	records, err := l.Store.ListObservers(ctx, slug)
+	observers := newObserverView(l.Store)
+	records, err := observers.list(ctx, slug)
 	if err != nil {
 		return view, &DiagnosticError{Stage: "inventory-store", Category: "unavailable-proof", Err: err}
 	}
@@ -60,7 +62,7 @@ func (l Lifecycle) MaintenanceInventory(ctx context.Context, slug, root, socket 
 	}
 	// Inventory's cached termination marker is not native/effects proof. Reuse
 	// the lifecycle proof even for a saved terminal report or an idle wrapper.
-	local, err := l.assessLocalSafety(ctx, slug, root, operations)
+	local, err := l.assessLocalSafety(ctx, slug, root, operations, observers.list)
 	if err == nil && local.State == "blocked" {
 		err = errors.New(local.Reason)
 		if local.Diagnostic != nil {

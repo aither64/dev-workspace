@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/aither64/codex-web/codex"
 )
 
 func ciRequest(req StartRequest) StartRequest {
@@ -758,5 +760,182 @@ func TestObserverListSnapshotCancellationOrderAndAbsentStore(t *testing.T) {
 	}
 	if native.starts != 0 || native.sends != 0 {
 		t.Fatal("snapshot launched native effects")
+	}
+}
+
+func TestMaintenanceObserverViewFreshReadsAndInvalidation(t *testing.T) {
+	for _, mode := range []string{"unchanged", "changed", "replaced", "inserted", "deleted", "malformed-foreign", "new-malformed-foreign", "oversize", "duplicate", "schema", "unknown", "trailing", "mode", "collision", "cancelled", "expired"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			service, _, request, _ := operationFixture(t)
+			record, err := service.StartCIObservation(ctx, "lead", ciRequest(request))
+			if err != nil {
+				t.Fatal(err)
+			}
+			path, _ := service.Store.observerPath(record.ID)
+			original, _ := os.ReadFile(path)
+			view := newObserverView(service.Store)
+			initial, err := view.list(ctx, "")
+			if err != nil || len(initial) != 1 || view.reads != 1 || view.decodes != 1 {
+				t.Fatal(initial, err, view.reads, view.decodes)
+			}
+			expected, expectedDecodes := 1, uint64(1)
+			bad := false
+			switch mode {
+			case "changed":
+				record.Detail = "Changed after initial proof"
+				data, _ := json.Marshal(record)
+				if err := os.WriteFile(path, data, 0600); err != nil {
+					t.Fatal(err)
+				}
+				expectedDecodes = 2
+			case "replaced":
+				replacement := path + ".replacement"
+				if err := os.WriteFile(replacement, original, 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Rename(replacement, path); err != nil {
+					t.Fatal(err)
+				}
+				expectedDecodes = 2
+			case "inserted":
+				request.ID = strings.Repeat("9", 32)
+				if _, err := service.StartCIObservation(ctx, "lead", ciRequest(request)); err != nil {
+					t.Fatal(err)
+				}
+				expected, expectedDecodes = 2, 2
+			case "deleted":
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+				expected = 0
+			case "new-malformed-foreign":
+				if err := os.WriteFile(filepath.Join(filepath.Dir(path), strings.Repeat("b", 32)+".json"), []byte("{"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				bad = true
+			case "oversize":
+				if err := os.WriteFile(path, bytes.Repeat([]byte(" "), maxOperationBytes+1), 0600); err != nil {
+					t.Fatal(err)
+				}
+				bad = true
+			case "malformed-foreign", "duplicate", "schema", "unknown", "trailing":
+				data := original
+				switch mode {
+				case "malformed-foreign":
+					data = []byte("{")
+				case "duplicate":
+					data = bytes.Replace(original, []byte(`"schema":1`), []byte(`"schema":1,"schema":1`), 1)
+				case "schema":
+					data = bytes.Replace(original, []byte(`"schema":1`), []byte(`"schema":2`), 1)
+				case "unknown":
+					data = bytes.Replace(original, []byte(`"schema":1`), []byte(`"schema":1,"unexpected":true`), 1)
+				case "trailing":
+					data = append(append([]byte{}, original...), []byte(" {}")...)
+				}
+				if err := os.WriteFile(path, data, 0600); err != nil {
+					t.Fatal(err)
+				}
+				bad = true
+			case "mode":
+				if err := os.Chmod(path, 0644); err != nil {
+					t.Fatal(err)
+				}
+				bad = true
+			case "collision":
+				other, _, legacyRequest, _ := operationFixture(t)
+				op, err := other.Start(ctx, "lead", ciRequest(legacyRequest))
+				if err != nil {
+					t.Fatal(err)
+				}
+				op.Workspace, op.ID = service.Store.workspace, record.ID
+				if err := service.Store.save(op); err != nil {
+					t.Fatal(err)
+				}
+				bad = true
+			case "cancelled":
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(ctx)
+				cancel()
+				bad = true
+			case "expired":
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithDeadline(ctx, time.Now().Add(-time.Second))
+				defer cancel()
+				bad = true
+			}
+			// A foreign slug must not hide changed malformed/colliding records.
+			slug := ""
+			if bad {
+				slug = "unrelated-owner"
+			}
+			final, err := view.list(ctx, slug)
+			if bad {
+				if err == nil {
+					t.Fatal("invalid fresh state reused a validated snapshot")
+				}
+				if mode == "cancelled" && !errors.Is(err, context.Canceled) {
+					t.Fatal(err)
+				}
+				if mode == "expired" && !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatal(err)
+				}
+				return
+			}
+			cold, err := service.Store.ListObservers(ctx, slug)
+			if err != nil || !reflect.DeepEqual(final, cold) || len(final) != expected || view.decodes != expectedDecodes {
+				t.Fatal("snapshot differs from cold scan", final, cold, err, view.decodes)
+			}
+			if mode == "unchanged" && view.reads != 2 {
+				t.Fatal("identical cache hit skipped fresh read", view.reads)
+			}
+			if mode == "changed" && final[0].Detail != record.Detail {
+				t.Fatal("changed content hidden")
+			}
+		})
+	}
+}
+
+func TestMaintenanceObserverViewSnapshotDoesNotAlias(t *testing.T) {
+	service, _, request, _ := operationFixture(t)
+	record, err := service.StartCIObservation(context.Background(), "lead", ciRequest(request))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, _ := service.Store.observerPath(record.ID)
+	// Exercise nested mutable fields independently of whether a phase uses them.
+	record.Source.Argv = []string{"fixture"}
+	record.Source.EnvironmentReferences = []string{"REFERENCE"}
+	now, zero := time.Now(), 0
+	record.Poll = &PollReceipt{FinishedAt: &now, ExitStatus: &zero}
+	record.LocalProof = &LocalProof{Evidence: []string{"evidence"}}
+	record.Events = []Event{{Report: ReportRequest{Evidence: []string{"evidence"}, ExitStatus: &zero}, Delivery: Delivery{Options: &codex.TurnOptions{AdditionalContext: map[string]codex.AdditionalContextEntry{"a": {Value: "context"}}, ThreadPolicy: codex.ThreadPolicy{MCPServer: &codex.ThreadMCPServer{Args: []string{"arg"}}}}, Receipt: &codex.SendReceipt{TurnID: "turn"}}}}
+	copy := copyObserverSnapshot(record)
+	copy.Source.Argv[0], copy.Source.EnvironmentReferences[0] = "changed", "changed"
+	*copy.Poll.ExitStatus = 1
+	*copy.Poll.FinishedAt = now.Add(time.Hour)
+	copy.LocalProof.Evidence[0], copy.Events[0].Report.Evidence[0] = "changed", "changed"
+	*copy.Events[0].Report.ExitStatus = 2
+	copy.Events[0].Delivery.Options.AdditionalContext["a"] = codex.AdditionalContextEntry{Value: "changed"}
+	copy.Events[0].Delivery.Options.ThreadPolicy.MCPServer.Args[0] = "changed"
+	copy.Events[0].Delivery.Receipt.TurnID = "changed"
+	if record.Source.Argv[0] != "fixture" || record.Source.EnvironmentReferences[0] != "REFERENCE" || *record.Poll.ExitStatus != 0 || !record.Poll.FinishedAt.Equal(now) || record.LocalProof.Evidence[0] != "evidence" || record.Events[0].Report.Evidence[0] != "evidence" || *record.Events[0].Report.ExitStatus != 0 || record.Events[0].Delivery.Options.AdditionalContext["a"].Value != "context" || record.Events[0].Delivery.Options.ThreadPolicy.MCPServer.Args[0] != "arg" || record.Events[0].Delivery.Receipt.TurnID != "turn" {
+		t.Fatal("snapshot aliases nested mutable state")
+	}
+	// Actual cached records are isolated from both the initial and final result.
+	view := newObserverView(service.Store)
+	initial, err := view.list(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	initial[0].Detail = "changed"
+	final, err := view.list(context.Background(), "")
+	if err != nil || final[0].Detail == "changed" {
+		t.Fatal("cached snapshot aliased first result", err)
+	}
+	final[0].Source.EnvironmentReferences = append(final[0].Source.EnvironmentReferences, "changed")
+	cold, err := service.Store.readObserver(path)
+	if err != nil || !reflect.DeepEqual(view.validated[path].record, cold) {
+		t.Fatal("cached snapshot aliased final result", err)
 	}
 }

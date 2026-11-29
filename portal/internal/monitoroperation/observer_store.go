@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 )
 
@@ -96,6 +98,13 @@ func (s *Store) GetObserver(ctx context.Context, id string) (ObserverRecord, err
 }
 
 func (s *Store) ListObservers(ctx context.Context, slug string) ([]ObserverRecord, error) {
+	return s.listObservers(ctx, slug, s.readObserver)
+}
+
+func (s *Store) listObservers(ctx context.Context, slug string, read func(string) (ObserverRecord, error)) ([]ObserverRecord, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	root := filepath.Join(s.directory, "observers")
 	info, err := os.Lstat(root)
 	if errors.Is(err, os.ErrNotExist) {
@@ -137,7 +146,7 @@ func (s *Store) ListObservers(ctx context.Context, slug string) ([]ObserverRecor
 			return nil, err
 		}
 		observerPath, _ := s.observerPath(id)
-		record, err := s.readObserver(observerPath)
+		record, err := read(observerPath)
 		if err != nil {
 			return nil, err
 		}
@@ -147,6 +156,9 @@ func (s *Store) ListObservers(ctx context.Context, slug string) ([]ObserverRecor
 		if slug == "" || record.Owner.Slug == slug {
 			result = append(result, record)
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return result, nil
 }
@@ -158,29 +170,76 @@ func cloneObserver(record ObserverRecord) ObserverRecord {
 	return copy
 }
 
+// observerView belongs to one maintenance proof, never to the shared Store.
+// Every scan discovers entries, checks collisions and reads bounded current bytes.
+// Only the strict decode of an identical file's identical bytes can be reused.
+type observerView struct {
+	store          *Store
+	validated      map[string]validatedObserver
+	reads, decodes uint64
+}
+type validatedObserver struct {
+	info   os.FileInfo
+	data   []byte
+	record ObserverRecord
+}
+
+func newObserverView(store *Store) *observerView {
+	return &observerView{store: store, validated: make(map[string]validatedObserver)}
+}
+func (v *observerView) list(ctx context.Context, slug string) ([]ObserverRecord, error) {
+	return v.store.listObservers(ctx, slug, v.read)
+}
+func (v *observerView) read(path string) (ObserverRecord, error) {
+	data, info, err := v.store.readObserverBytes(path)
+	if err != nil {
+		return ObserverRecord{}, err
+	}
+	v.reads++
+	if prior, ok := v.validated[path]; ok && os.SameFile(prior.info, info) && bytes.Equal(prior.data, data) {
+		return copyObserverSnapshot(prior.record), nil
+	}
+	v.decodes++
+	record, err := v.store.decodeObserver(path, data)
+	if err != nil {
+		return ObserverRecord{}, err
+	}
+	// The returned record never aliases the private validated snapshot.
+	v.validated[path] = validatedObserver{info: info, data: data, record: copyObserverSnapshot(record)}
+	return record, nil
+}
 func (s *Store) readObserver(path string) (ObserverRecord, error) {
-	var record ObserverRecord
+	data, _, err := s.readObserverBytes(path)
+	if err != nil {
+		return ObserverRecord{}, err
+	}
+	return s.decodeObserver(path, data)
+}
+func (s *Store) readObserverBytes(path string) ([]byte, os.FileInfo, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return record, err
+		return nil, nil, err
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
-		return record, err
+		return nil, nil, err
 	}
 	if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() > maxOperationBytes {
-		return record, errors.New("observer must be a bounded private regular file")
+		return nil, nil, errors.New("observer must be a bounded private regular file")
 	}
 	s.recordReads.Add(1)
 	data, err := io.ReadAll(io.LimitReader(f, maxOperationBytes+1))
 	if err != nil {
-		return record, err
+		return nil, nil, err
 	}
 	if len(data) > maxOperationBytes {
-		return record, errors.New("monitor observer exceeds bound")
+		return nil, nil, errors.New("monitor observer exceeds bound")
 	}
-	record, err = DecodeObserverRecord(data)
+	return data, info, nil
+}
+func (s *Store) decodeObserver(path string, data []byte) (ObserverRecord, error) {
+	record, err := DecodeObserverRecord(data)
 	if err != nil {
 		return record, err
 	}
@@ -188,6 +247,48 @@ func (s *Store) readObserver(path string) (ObserverRecord, error) {
 		return record, errors.New("observer storage identity differs")
 	}
 	return record, nil
+}
+
+// Snapshot copies avoid another JSON decode and do not expose cached pointers.
+func observerSnapshotPointer[T any](p *T) *T {
+	if p == nil {
+		return nil
+	}
+	value := *p
+	return &value
+}
+func copyObserverSnapshot(record ObserverRecord) ObserverRecord {
+	record.Source.Argv = slices.Clone(record.Source.Argv)
+	record.Source.EnvironmentReferences = slices.Clone(record.Source.EnvironmentReferences)
+	record.Remote = observerSnapshotPointer(record.Remote)
+	record.Poll = observerSnapshotPointer(record.Poll)
+	if record.Poll != nil {
+		record.Poll.FinishedAt = observerSnapshotPointer(record.Poll.FinishedAt)
+		record.Poll.ExitStatus = observerSnapshotPointer(record.Poll.ExitStatus)
+	}
+	record.Archive = observerSnapshotPointer(record.Archive)
+	record.LocalProof = observerSnapshotPointer(record.LocalProof)
+	if record.LocalProof != nil {
+		record.LocalProof.Evidence = slices.Clone(record.LocalProof.Evidence)
+	}
+	record.CanceledAt = observerSnapshotPointer(record.CanceledAt)
+	record.Events = slices.Clone(record.Events)
+	for i := range record.Events {
+		event := &record.Events[i]
+		event.Report.ExitStatus = observerSnapshotPointer(event.Report.ExitStatus)
+		event.Report.Evidence = slices.Clone(event.Report.Evidence)
+		event.Delivery.Receipt = observerSnapshotPointer(event.Delivery.Receipt)
+		event.Delivery.Options = observerSnapshotPointer(event.Delivery.Options)
+		if event.Delivery.Options != nil {
+			options := event.Delivery.Options
+			options.AdditionalContext = maps.Clone(options.AdditionalContext)
+			options.ThreadPolicy.MCPServer = observerSnapshotPointer(options.ThreadPolicy.MCPServer)
+			if options.ThreadPolicy.MCPServer != nil {
+				options.ThreadPolicy.MCPServer.Args = slices.Clone(options.ThreadPolicy.MCPServer.Args)
+			}
+		}
+	}
+	return record
 }
 
 // DecodeObserverRecord validates retained observer bytes without storage or locks.
