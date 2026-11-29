@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -478,6 +479,25 @@ func TestMaintenanceMonitorProofCallCounts(t *testing.T) {
 	}
 }
 
+// maintenanceSyntheticDeadline injects expiry at a native proof boundary rather
+// than measuring fixture setup time. The production five-second bound still applies.
+type maintenanceSyntheticDeadline struct {
+	context.Context
+	done chan struct{}
+	once sync.Once
+}
+
+func (c *maintenanceSyntheticDeadline) Done() <-chan struct{} { return c.done }
+func (c *maintenanceSyntheticDeadline) Err() error {
+	select {
+	case <-c.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+func (c *maintenanceSyntheticDeadline) expire() { c.once.Do(func() { close(c.done) }) }
+
 func TestMaintenanceMonitorSharedProofBudget(t *testing.T) {
 	const firstID = "11111111-1111-4111-8111-111111111111"
 	const secondID = "22222222-2222-4222-8222-222222222222"
@@ -497,18 +517,9 @@ func TestMaintenanceMonitorSharedProofBudget(t *testing.T) {
 			}
 			completeMaintenanceObserverProof(t, service, first.Owner)
 			before, mutations := maintenanceMonitorProofBytes(t, m.store.Root), f.mutations
-			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-			defer cancel()
-			entered, release, joined := make(chan struct{}), make(chan struct{}), make(chan struct{})
-			go func() {
-				defer close(joined)
-				select {
-				case <-entered:
-					<-ctx.Done()
-				case <-ctx.Done():
-				}
-				close(release)
-			}()
+			ctx := &maintenanceSyntheticDeadline{Context: context.Background(), done: make(chan struct{})}
+			defer ctx.expire()
+			enteredStage, enteredThread := "", ""
 			gateStage, gateThread := "native-idle", last.Launch.ThreadID
 			wantStage, wantID := "native-idle", first.ID
 			if mode == "archive" {
@@ -525,8 +536,9 @@ func TestMaintenanceMonitorSharedProofBudget(t *testing.T) {
 					return private
 				}
 				if stage == gateStage && id == gateThread {
-					close(entered)
-					<-release
+					enteredStage, enteredThread = stage, id
+					ctx.expire()
+					<-callCtx.Done()
 					if mode == "earlier-consumer" {
 						return nil // Earlier proof completes at the shared deadline.
 					}
@@ -534,22 +546,21 @@ func TestMaintenanceMonitorSharedProofBudget(t *testing.T) {
 				return callCtx.Err()
 			}
 			_, err := maintenanceMonitorInventory(ctx, service.Store, summary, o.Services[0].Socket, f)
-			<-joined
 			var detail *monitoroperation.DiagnosticError
-			if !errors.Is(err, context.DeadlineExceeded) || !errors.As(err, &detail) || detail.Stage != wantStage || detail.MonitorID != wantID || detail.OwnerSlug != summary.Slug {
-				t.Fatalf("lost first proof boundary: detail=%+v error=%v", detail, err)
+			foundDiagnostic := errors.As(err, &detail)
+			stage, category, id, owner := "", "", "", ""
+			if foundDiagnostic {
+				stage, category, id, owner = detail.Stage, detail.Category, detail.MonitorID, detail.OwnerSlug
+			}
+			if enteredStage != gateStage || enteredThread != gateThread || !errors.Is(err, context.DeadlineExceeded) || !foundDiagnostic || stage != wantStage || id != wantID || owner != summary.Slug {
+				t.Fatalf("lost first proof boundary: entered=%s/%s reads=%v foundDiagnostic=%t stage=%s category=%s id=%s owner=%s context=%v", enteredStage, enteredThread, f.reads, foundDiagnostic, stage, category, id, owner, ctx.Err())
 			}
 			if mode == "first-nondeadline" && (!errors.Is(detail, private) || errors.Is(detail, context.DeadlineExceeded)) {
-				t.Fatalf("later inventory deadline replaced first native cause: %+v", detail)
+				t.Fatalf("later inventory deadline replaced first native cause: stage=%s category=%s id=%s owner=%s", stage, category, id, owner)
 			}
 			reason := maintenanceMonitorReason("prepare-inventory-blocked:monitor-operation-unresolved", err)
 			if !strings.Contains(reason, ";monitor-stage="+wantStage+";monitor-category=deadline;monitor-id="+wantID+";owner-slug="+summary.Slug) || strings.Contains(reason, "PRIVATE") {
-				t.Fatal(reason)
-			}
-			select {
-			case <-entered:
-			default:
-				t.Fatal("context expired before reaching the controlled native call")
+				t.Fatal("sanitized reason lost native boundary or exposed private cause")
 			}
 			t.Logf("%s: first-stage=%s first-id=%s joined-deadline=true lifecycle=%v", mode, detail.Stage, detail.MonitorID, f.reads)
 			f.readHook = nil
