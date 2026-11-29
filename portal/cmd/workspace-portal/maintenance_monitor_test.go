@@ -481,7 +481,7 @@ func TestMaintenanceMonitorProofCallCounts(t *testing.T) {
 func TestMaintenanceMonitorSharedProofBudget(t *testing.T) {
 	const firstID = "11111111-1111-4111-8111-111111111111"
 	const secondID = "22222222-2222-4222-8222-222222222222"
-	for _, mode := range []string{"archive", "idle", "earlier-consumer", "first-nondeadline"} {
+	for _, mode := range []string{"archive", "idle", "earlier-consumer", "first-nondeadline", "caller-cancel"} {
 		t.Run(mode, func(t *testing.T) {
 			m, o, service, f, first, summary := maintenanceMonitorFixture(t, "completed", firstID)
 			completeMaintenanceMonitorProof(t, service, f, first)
@@ -504,6 +504,9 @@ func TestMaintenanceMonitorSharedProofBudget(t *testing.T) {
 				defer close(joined)
 				select {
 				case <-entered:
+					if mode == "caller-cancel" {
+						cancel() // The original caller cancels after native proof entry.
+					}
 					<-ctx.Done()
 				case <-ctx.Done():
 				}
@@ -511,7 +514,7 @@ func TestMaintenanceMonitorSharedProofBudget(t *testing.T) {
 			}()
 			gateStage, gateThread := "native-idle", last.Launch.ThreadID
 			wantStage, wantID := "native-idle", first.ID
-			if mode == "archive" {
+			if mode == "archive" || mode == "caller-cancel" {
 				gateStage, wantStage = "native-archive-state", "native-archive-state"
 			} else if mode == "earlier-consumer" {
 				gateThread, wantStage, wantID = first.Launch.ThreadID, "native-project", last.ID
@@ -535,15 +538,19 @@ func TestMaintenanceMonitorSharedProofBudget(t *testing.T) {
 			}
 			_, err := maintenanceMonitorInventory(ctx, service.Store, summary, o.Services[0].Socket, f)
 			<-joined
+			wantErr, category := context.DeadlineExceeded, "deadline"
+			if mode == "caller-cancel" {
+				wantErr, category = context.Canceled, "cancelled"
+			}
 			var detail *monitoroperation.DiagnosticError
-			if !errors.Is(err, context.DeadlineExceeded) || !errors.As(err, &detail) || detail.Stage != wantStage || detail.MonitorID != wantID || detail.OwnerSlug != summary.Slug {
+			if !errors.Is(err, wantErr) || !errors.As(err, &detail) || detail.Stage != wantStage || detail.MonitorID != wantID || detail.OwnerSlug != summary.Slug {
 				t.Fatalf("lost first proof boundary: detail=%+v error=%v", detail, err)
 			}
 			if mode == "first-nondeadline" && (!errors.Is(detail, private) || errors.Is(detail, context.DeadlineExceeded)) {
 				t.Fatalf("later inventory deadline replaced first native cause: %+v", detail)
 			}
 			reason := maintenanceMonitorReason("prepare-inventory-blocked:monitor-operation-unresolved", err)
-			if !strings.Contains(reason, ";monitor-stage="+wantStage+";monitor-category=deadline;monitor-id="+wantID+";owner-slug="+summary.Slug) || strings.Contains(reason, "PRIVATE") {
+			if !strings.Contains(reason, ";monitor-stage="+wantStage+";monitor-category="+category+";monitor-id="+wantID+";owner-slug="+summary.Slug) || strings.Contains(reason, "PRIVATE") {
 				t.Fatal(reason)
 			}
 			select {
@@ -551,7 +558,7 @@ func TestMaintenanceMonitorSharedProofBudget(t *testing.T) {
 			default:
 				t.Fatal("context expired before reaching the controlled native call")
 			}
-			t.Logf("%s: first-stage=%s first-id=%s joined-deadline=true lifecycle=%v", mode, detail.Stage, detail.MonitorID, f.reads)
+			t.Logf("%s: first-stage=%s first-id=%s joined-context=true lifecycle=%v", mode, detail.Stage, detail.MonitorID, f.reads)
 			f.readHook = nil
 			view, directErr := (monitoroperation.Lifecycle{Store: service.Store, Client: f}).AssessLocalSafety(context.Background(), summary.Slug, summary.Codex.ThreadID)
 			if directErr != nil || view.State != "quiescent" || f.mutations != mutations || !reflect.DeepEqual(before, maintenanceMonitorProofBytes(t, m.store.Root)) {

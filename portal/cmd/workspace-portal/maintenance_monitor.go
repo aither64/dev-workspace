@@ -17,7 +17,9 @@ import (
 // It cannot launch,
 // resume, cancel, archive or manufacture a continuation for a utility.
 func maintenanceMonitorInventory(ctx context.Context, store *monitoroperation.Store, summary session.Summary, socket string, client monitoroperation.LifecycleClient) (monitoroperation.Inventory, error) {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	// One aggregate per-owner allowance, matching assess-local. Every proof and
+	// the late observer scan share it; earlier caller cancellation still wins.
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	return (monitoroperation.Lifecycle{Store: store, Client: client}).MaintenanceInventory(ctx, summary.Slug, summary.Codex.ThreadID, socket)
 }
