@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -398,5 +400,124 @@ func TestAcceptedUnlaunchedCancellationRequiresNativeAndEffectsProof(t *testing.
 	}
 	if err := lifecycle.RequireIdle(ctx, op.Owner.Slug, op.Owner.RootThreadID, false); err != nil || client.archives != 0 {
 		t.Fatal("resolved operation remains fenced or was archived", err)
+	}
+}
+
+type maintenanceObserverChangeClient struct {
+	*lifecycleFixtureClient
+	change func()
+	calls  int
+}
+
+func (c *maintenanceObserverChangeClient) RequireArchiveThreadIdle(ctx context.Context, thread, cwd string, state workspacecodex.ArchiveState) error {
+	c.calls++
+	if c.calls == 1 {
+		c.change()
+	}
+	return c.lifecycleFixtureClient.RequireArchiveThreadIdle(ctx, thread, cwd, state)
+}
+func TestMaintenanceObserverViewRechecksAfterNativeProof(t *testing.T) {
+	for _, mode := range []string{"unchanged", "inserted", "deleted", "owner-changed", "poll-started", "malformed-foreign", "cancelled", "expired"} {
+		t.Run(mode, func(t *testing.T) {
+			service, native, lifecycle, op := lifecycleFixture(t)
+			tracking := filepath.Join(op.Workspace, "work", op.Owner.Slug)
+			if err := os.MkdirAll(tracking, 0700); err != nil {
+				t.Fatal(err)
+			}
+			for name, body := range map[string]string{"plan.md": "Disposable observer proof\n", "state.md": "---\nlifecycle: active\n---\n", "portal.yml": "schema: 1\nslug: monitor-test\ncodex:\n  thread_id: lead\nrepositories: []\nartifacts: []\n"} {
+				if err := os.WriteFile(filepath.Join(tracking, name), []byte(body), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			identity, err := IdentityFor(op.Workspace, op.Owner.Slug)
+			if err != nil {
+				t.Fatal(err)
+			}
+			op.Owner.Incarnation = identity.Incarnation
+			if err := service.Store.save(op); err != nil {
+				t.Fatal(err)
+			}
+			service.ResolveLead = func(context.Context, string) (Owner, error) { return op.Owner, nil }
+			service.Resolve = func(string) (Owner, error) { return op.Owner, nil }
+			ctx := context.Background()
+			zero := 0
+			if _, err := service.Report(ctx, op.Launch.ThreadID, ReportRequest{Slot: "terminal", Outcome: "passed", ExitStatus: &zero}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := service.ResolveEffects(ctx, op.Owner.RootThreadID, ResolutionRequest{OperationID: op.ID, ResolutionID: strings.Repeat("e", 32), Evidence: []string{"joined fixture"}, Detail: "Disposable native proof complete"}); err != nil {
+				t.Fatal(err)
+			}
+			request := ciRequest(StartRequest{ID: strings.Repeat("3", 32), Brief: "Observe disposable source"})
+			observer, err := service.StartCIObservation(ctx, op.Owner.RootThreadID, request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			path, _ := service.Store.observerPath(observer.ID)
+			var cancel context.CancelFunc
+			if mode == "cancelled" {
+				ctx, cancel = context.WithCancel(ctx)
+				defer cancel()
+			}
+			if mode == "expired" {
+				ctx, cancel = context.WithTimeout(ctx, 50*time.Millisecond)
+				defer cancel()
+			}
+			changed := &maintenanceObserverChangeClient{lifecycleFixtureClient: native}
+			changed.change = func() {
+				switch mode {
+				case "inserted":
+					request.ID = strings.Repeat("4", 32)
+					if _, err := service.StartCIObservation(context.Background(), op.Owner.RootThreadID, request); err != nil {
+						t.Fatal(err)
+					}
+				case "deleted":
+					if err := os.Remove(path); err != nil {
+						t.Fatal(err)
+					}
+				case "owner-changed":
+					observer.Owner.RootThreadID = "different-owner"
+					data, _ := json.Marshal(observer)
+					if err := os.WriteFile(path, data, 0600); err != nil {
+						t.Fatal(err)
+					}
+				case "poll-started":
+					service.ObserverEpoch = "disposable-proof-worker"
+					if _, err := service.ClaimCIPoll(context.Background(), observer.ID); err != nil {
+						t.Fatal(err)
+					}
+				case "malformed-foreign":
+					if err := os.WriteFile(path, []byte("{"), 0600); err != nil {
+						t.Fatal(err)
+					}
+				case "cancelled":
+					cancel()
+				case "expired":
+					<-ctx.Done()
+				}
+			}
+			lifecycle.Client = changed
+			_, err = lifecycle.MaintenanceInventory(ctx, op.Owner.Slug, op.Owner.RootThreadID, op.Owner.Socket)
+			if changed.calls != 1 {
+				t.Fatal("native proof changed or skipped", changed.calls, err)
+			}
+			switch mode {
+			case "unchanged", "inserted", "deleted":
+				if err != nil {
+					t.Fatal(err)
+				}
+			case "cancelled":
+				if !errors.Is(err, context.Canceled) {
+					t.Fatal("cached final scan ignored cancellation", err)
+				}
+			case "expired":
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatal("cached final scan ignored expired native success", err)
+				}
+			default:
+				if err == nil {
+					t.Fatal("post-native observer change ignored")
+				}
+			}
+		})
 	}
 }

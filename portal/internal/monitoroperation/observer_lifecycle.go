@@ -120,12 +120,12 @@ func (l Lifecycle) AssessLocalSafety(ctx context.Context, slug, root string) (Lo
 	if err != nil {
 		return LocalSafety{State: "quiescent", OperationIDs: []string{}}, &DiagnosticError{Stage: "inventory-store", Category: "unavailable-proof", Err: err}
 	}
-	return l.assessLocalSafety(ctx, slug, root, operations)
+	return l.assessLocalSafety(ctx, slug, root, operations, l.Store.ListObservers)
 }
 
 // Reuse is private to one maintenance call. The post-native observer scan stays
 // fresh: polls, receipts and new observer records can change during native RPCs.
-func (l Lifecycle) assessLocalSafety(ctx context.Context, slug, root string, operations []Operation) (LocalSafety, error) {
+func (l Lifecycle) assessLocalSafety(ctx context.Context, slug, root string, operations []Operation, listObservers func(context.Context, string) ([]ObserverRecord, error)) (LocalSafety, error) {
 	view := LocalSafety{State: "quiescent", OperationIDs: []string{}}
 	var blockedIDs, attachedIDs []string
 	block := func(id, reason string, proof error) {
@@ -154,7 +154,7 @@ func (l Lifecycle) assessLocalSafety(ctx context.Context, slug, root string, ope
 			block(op.ID, err.Error(), err)
 		}
 	}
-	records, err := l.Store.ListObservers(ctx, slug)
+	records, err := listObservers(ctx, slug)
 	if err != nil {
 		storeErr := &DiagnosticError{Stage: "inventory-store", Category: "unavailable-proof", Err: err}
 		if len(blockedIDs) != 0 {
