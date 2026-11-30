@@ -1792,7 +1792,7 @@
     return;
   }
 
-  const conversationAssets = await import("/codex/assets/conversation.js?v=32");
+  const conversationAssets = await import("/codex/assets/conversation.js?v=33");
   sharedTranscriptPresentation = conversationAssets.transcriptEntryPresentation;
   sharedTranscriptVisible = conversationAssets.transcriptEntryVisible;
   refreshPolicy = conversationAssets.refreshPolicy;

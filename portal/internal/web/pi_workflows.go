@@ -1718,6 +1718,7 @@ func (a *piAdmittedConversation) Subscribe(ctx context.Context, id backend.Ident
 func (s *Server) presentPiTranscript(transcript *backend.Transcript) {
 	for i := range transcript.Entries {
 		entry := &transcript.Entries[i]
+		presentPiMonitorTranscriptEntry(entry)
 		if entry.Kind == "userMessage" && entry.Communication == nil {
 			if kind, from, to := nativeMessageCommunication(entry.Text); kind != "" {
 				entry.Communication = &backend.TranscriptCommunication{Kind: kind, From: from, To: to}

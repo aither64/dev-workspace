@@ -20,6 +20,7 @@ import (
 	"github.com/aither64/codex-web/conversation"
 	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
+	"github.com/aither64/dev-workspace/portal/internal/monitoroperation"
 	"github.com/aither64/dev-workspace/portal/internal/piproviders"
 	"github.com/aither64/dev-workspace/portal/internal/piruntime"
 	"github.com/aither64/dev-workspace/portal/internal/session"
@@ -1259,6 +1260,8 @@ func TestPiTranscriptUsesSharedSanitizedMarkdownForFullPageAndLive(t *testing.T)
 		t.Fatal("shared transcript module unavailable")
 	}
 	text := "Hi!\n\n- first\n- second\n\n<script>alert(1)</script>"
+	ci, _ := monitorTranscriptSources()
+	monitor := monitorTranscriptEnvelope(t, ci, monitoroperation.ReportRequest{Slot: "terminal", Outcome: "passed", Conclusion: "success"})
 	for _, id := range []string{"completed", "pi-stream"} {
 		envelope := "Team assignment from implementer0 to lead:\n\nExact **report**."
 		preserved := &backend.TranscriptCommunication{Kind: "team", From: "architect0", To: "reviewer0"}
@@ -1269,6 +1272,7 @@ func TestPiTranscriptUsesSharedSanitizedMarkdownForFullPageAndLive(t *testing.T)
 			{Kind: "userMessage", ItemID: "user", Text: "Discuss Team assignment from implementer0 to lead:\n\nwithout an envelope."},
 			{Kind: "toolCall", ItemID: "report", Communication: &backend.TranscriptCommunication{Kind: "team", To: "lead"}},
 			{Kind: "thinking", ItemID: "thinking"}, {Kind: "toolResult", ItemID: "tool"}, {Kind: "error", ItemID: "error"},
+			{Kind: "userMessage", ItemID: "monitor", Text: monitor, ClientUserMessageID: "monitor-input", ClientUserMessageDigest: piruntime.MessageDigest(monitor)},
 		}}
 		s.presentPiTranscript(&transcript)
 		got := transcript.Entries[0]
@@ -1281,6 +1285,10 @@ func TestPiTranscriptUsesSharedSanitizedMarkdownForFullPageAndLive(t *testing.T)
 		}
 		if transcript.Entries[2].Communication != preserved || preserved.From != "architect0" || transcript.Entries[3].Communication != nil {
 			t.Fatal("existing metadata or ordinary message changed")
+		}
+		projectedMonitor := transcript.Entries[len(transcript.Entries)-1]
+		if projectedMonitor.Activity == nil || projectedMonitor.Activity.Status != "passed" || projectedMonitor.Text != monitor || projectedMonitor.ClientUserMessageDigest != piruntime.MessageDigest(monitor) || projectedMonitor.DisplayText == nil || projectedMonitor.Details != monitor {
+			t.Fatal("Pi full/live monitor projection lost identity or presentation")
 		}
 		input, err := json.Marshal(map[string]any{"source": asset.Body.String(), "entries": transcript.Entries})
 		if err != nil {
@@ -1295,7 +1303,7 @@ const shared=await import("data:text/javascript,"+encodeURIComponent(source.slic
 const ids=filter=>entries.filter(e=>shared.transcriptEntryVisible(e,filter)).map(e=>e.itemId);
 assert.deepEqual(ids("messages"),[entries[0].itemId,"user","error"]);
 assert.deepEqual(ids("team"),["team","preclassified","report","error"]);
-assert.deepEqual(ids("activity"),["thinking","tool","error"]);
+assert.deepEqual(ids("activity"),["thinking","tool","error","monitor"]);
 assert.deepEqual(ids("all"),entries.map(e=>e.itemId));
 assert.equal(shared.transcriptEntryPresentation(entries[1]).label,"implementer0 → lead");`
 		command := exec.Command(node, "--input-type=module", "-e", script)

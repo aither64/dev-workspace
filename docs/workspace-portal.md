@@ -2018,6 +2018,15 @@ activity, so live health is unsupported. A terminal result or accepted
 notification does not prove the recipient resumed. The inventory adds no
 controls, wake behavior or persisted schema.
 
+### Monitor notification presentation
+
+Runtime monitor notifications appear in Activity and All with a readable result
+and expandable Details. Messages excludes these notifications. Copy returns the
+complete original notification. The exact runtime envelope is a display hint, so
+a pasted valid envelope receives the same formatting. Malformed notifications
+and ordinary JSON keep their existing display. These results do not establish
+notification acceptance or worker resumption.
+
 ### Monitor reporting helper compatibility
 
 The App Server can start `team_reporting` from a different package than

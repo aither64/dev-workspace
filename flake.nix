@@ -6,7 +6,7 @@
     llm-agents.url = "github:numtide/llm-agents.nix/91ff550fe42d4dd51dcf8b6bad87a0134fe7f314";
     pi.url = "github:earendil-works/pi/a22b888a58fe55b668cc45b80749ec88d4eb4ddc";
     codex-web = {
-      url = "github:aither64/codex-web/f7b22deccea4dad0bb222dc982e84f905ca3b88a";
+      url = "github:aither64/codex-web/3360e1bc6b8a56f1fcb5b235c4498dde6bad863c";
       flake = false;
     };
   };

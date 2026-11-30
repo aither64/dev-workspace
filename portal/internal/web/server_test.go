@@ -25,6 +25,7 @@ import (
 	"github.com/aither64/codex-web/conversation"
 	"github.com/aither64/dev-workspace/portal/internal/agentteams"
 	"github.com/aither64/dev-workspace/portal/internal/cluster"
+	"github.com/aither64/dev-workspace/portal/internal/monitoroperation"
 	"github.com/aither64/dev-workspace/portal/internal/repository"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
@@ -4314,6 +4315,33 @@ func TestShippedBrowserClientMatchesSessionAPI(t *testing.T) {
 		controller.settings.CollaborationMode != "plan" || !controller.interrupt ||
 		controller.decision != "accept" || controller.snoozed != "question-1" || answer != "yes" {
 		t.Fatalf("browser operations were not delivered: %#v", controller)
+	}
+}
+
+type monitorTranscriptPagedCodex struct{ browserContractCodex }
+
+func (c *monitorTranscriptPagedCodex) ReadThreadPage(ctx context.Context, thread, _ string) (codex.TranscriptPage, error) {
+	transcript, err := c.ReadThread(ctx, thread)
+	return codex.TranscriptPage{Transcript: transcript}, err
+}
+
+func TestMonitorTranscriptNativeHistoryHTTP(t *testing.T) {
+	server := newTestServer(t)
+	prepareInteractiveConversation(t, server, "example")
+	ci, _ := monitorTranscriptSources()
+	text := monitorTranscriptEnvelope(t, ci, monitoroperation.ReportRequest{Slot: "terminal", Outcome: "passed", Conclusion: "success"})
+	server.config.Codex = &monitorTranscriptPagedCodex{browserContractCodex{transcript: codex.Transcript{ThreadID: "thread-1", Status: "idle", Entries: []codex.TranscriptEntry{{Kind: "userMessage", Text: text, ItemID: "notification", ClientUserMessageID: "original", ClientUserMessageDigest: "digest"}}}}}
+	for _, path := range []string{"/api/sessions/example/thread", "/api/sessions/example/thread/page", "/api/sessions/example/thread/page?cursor=" + strings.Repeat("A", 32)} {
+		response := httptest.NewRecorder()
+		server.Handler().ServeHTTP(response, httptest.NewRequest("GET", path, nil))
+		var transcript codex.Transcript
+		if response.Code != 200 || json.Unmarshal(response.Body.Bytes(), &transcript) != nil || len(transcript.Entries) != 1 {
+			t.Fatalf("%s: %d %s", path, response.Code, response.Body.String())
+		}
+		entry := transcript.Entries[0]
+		if entry.Kind != "userMessage" || entry.Text != text || entry.ClientUserMessageID != "original" || entry.ClientUserMessageDigest != "digest" || entry.Activity == nil || entry.Activity.Status != "passed" || entry.DisplayText == nil || strings.Contains(*entry.DisplayText, monitorOutcomePrefix) || entry.Details != text {
+			t.Fatal("full/live/older-page notification changed canonical input or lost presentation", entry)
+		}
 	}
 }
 

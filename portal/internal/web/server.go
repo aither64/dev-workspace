@@ -4610,6 +4610,7 @@ func nativeMessageCommunication(text string) (kind, from, to string) {
 func (s *Server) presentTranscript(transcript *codex.Transcript) {
 	for index := range transcript.Entries {
 		entry := &transcript.Entries[index]
+		presentMonitorTranscriptEntry(entry)
 		if entry.Communication == nil && entry.Kind == "mcpToolCall" && entry.Summary == "Tool · team_reporting/report_to_lead" {
 			entry.Communication = &codex.TranscriptCommunication{Kind: "team", To: "lead"}
 		}

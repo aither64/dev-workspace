@@ -254,6 +254,17 @@ if (!conversationModulePath) throw new Error("browser contract test requires the
 (async () => {
 await require("./preparation_browser_contract_test.cjs")();
 const conversationAssets = await import(pathToFileURL(conversationModulePath).href);
+// Host-normalized runtime inputs keep their native identity and copy text while
+// the shipped shared consumer places the typed presentation in Activity.
+{
+  const entry = {kind: "userMessage", itemId: "monitor-notification", text: "Complete original monitor envelope",
+    displayText: "owner/project · run 34 · attempt 2", activity: {status: "passed"}};
+  for (const [filter, visible] of Object.entries({all: true, activity: true, messages: false, team: false})) {
+    assert.equal(conversationAssets.transcriptEntryVisible(entry, filter), visible);
+  }
+  assert.equal(conversationAssets.transcriptEntryCopyText(entry), entry.text);
+  assert.equal(entry.kind, "userMessage");
+}
 // Exercise the actual pinned history helper with Pi's page-independent key.
 {
   const native = Array.from({length:175}, (_, n) => ({kind:n % 50 === 0 ? "userMessage" : "agentMessage",
