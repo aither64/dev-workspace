@@ -22,7 +22,17 @@ published exact commit. Return to the parent for any material scope change.
 
 Update this repository's llm-agents lock to the frozen revision using Nix's
 scoped flake update. Inspect transitive input changes and preserve unrelated
-inputs. Select the final codex-web commit in flake.nix/flake.lock and the matching
+inputs, including upstream's own nixpkgs selection. Consume its Codex derivation
+unchanged: do not override native sources, Cargo flags/vendor hashes, V8 or
+upstream nixpkgs to repair a downstream wrapper assumption. Bind the exact raw
+derivation/output, verify the complete Numtide-signed closure and demonstrate
+substitution into an initially empty store with local/remote builds disabled,
+fallback false and IFD disabled. Product CI's `codex-native` preflight must use
+those same no-build guards before its normal selectors. A cache miss or upstream
+incompatibility blocks selection; retain the working package and report the
+boundary rather than silently compile or publish a private replacement.
+
+Select the final codex-web commit in flake.nix/flake.lock and the matching
 Go pseudo-version/checksum in portal/go.mod and portal/go.sum. Run go mod tidy
 to remove superseded checksums and refresh nix/workspace-portal.nix vendorHash
 from the final module set. Verify a fresh dependency derivation: a cached
@@ -35,6 +45,13 @@ Evaluate the actual selected Codex version and output; inspect downstream
 patches and runtime layout. Keep mkCodexPackage unless upstream satisfies the
 documented materialized-resource, daemon, copy and retention contract for every
 consumer. A new manifest or closed upstream issue alone does not remove it.
+Treat the standalone `codex-exec-server` as an actual optional input capability,
+not a version requirement. Preserve a supplied executable and manifest field;
+omit both when absent, and reject a declared missing/nonexecutable or unsafe
+path. Codex 0.172 provides `codex exec-server` in its main CLI; do not compile a
+different native package or synthesize a shim just to add the standalone path.
+Keep the required main/code-mode/log helpers, native bytes/ELF, completions,
+materialized resources and original package reference retention checks.
 
 Update naming's exact native version/source prerequisites, model catalog hash
 and byte-length assertions, and actual-binary fixtures together. Preserve old

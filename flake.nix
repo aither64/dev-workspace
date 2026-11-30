@@ -3,7 +3,7 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
-    llm-agents.url = "github:numtide/llm-agents.nix/91ff550fe42d4dd51dcf8b6bad87a0134fe7f314";
+    llm-agents.url = "github:numtide/llm-agents.nix/e1a90eec444a532409ed3f7d30895291630c04d9";
     pi.url = "github:earendil-works/pi/a22b888a58fe55b668cc45b80749ec88d4eb4ddc";
     codex-web = {
       url = "github:aither64/codex-web/3360e1bc6b8a56f1fcb5b235c4498dde6bad863c";
@@ -25,19 +25,15 @@
       pkgs = import nixpkgs { inherit system; };
       hostPaths = (import ./nix/host-paths.nix { inherit (nixpkgs) lib; }).defaults;
       mkCodexPackage = import ./nix/codex-package.nix;
-      mkCodexNative =
-        pkgs:
-        import ./nix/codex-native.nix {
-          inherit pkgs;
-          codex = llm-agents.packages.${pkgs.system}.codex;
-        };
-      codexNative = mkCodexNative pkgs;
+      # Use the exact upstream derivation so its signed cache remains usable.
+      codexNative = llm-agents.packages.${system}.codex;
       codexPackageCheck = import ./nix/tests/codex-package.nix {
         inherit mkCodexPackage pkgs;
         codex = codexNative;
       };
       piUpstream = builtins.fromJSON (builtins.readFile ./pi-runtime/upstream.json);
-      mkPiSdkSource = platform:
+      mkPiSdkSource =
+        platform:
         let
           sourcePkgs = import nixpkgs { system = platform; };
         in
@@ -46,7 +42,8 @@
           src = pi;
           patches = [ ./nix/patches/pi-sdk-context-no-listeners.patch ];
         };
-      mkPiWorker = pkgs:
+      mkPiWorker =
+        pkgs:
         assert pi.rev == piUpstream.revision;
         pkgs.callPackage ./nix/pi-worker.nix {
           src = self;
@@ -54,19 +51,25 @@
             source = mkPiSdkSource pkgs.stdenv.hostPlatform.system;
           };
           # Keep the SDK's tested Node, including its upstream nixpkgs lock.
-          nodejs = (import pi.inputs.nixpkgs {
-            system = pkgs.stdenv.hostPlatform.system;
-          }).nodejs_22;
+          nodejs =
+            (import pi.inputs.nixpkgs {
+              system = pkgs.stdenv.hostPlatform.system;
+            }).nodejs_22;
         };
       piWorker = mkPiWorker pkgs;
-      piRuntimeManifest = pkgs.writeText "dev-workspace-pi-runtime.json" (builtins.toJSON {
-        schema = 1;
-        host_launcher_contract = 1;
-        launch_request_schema = 1;
-        handshake_schema = 1;
-        supervisor_entrypoint = "bin/workspace-portal";
-        supervisor_command = [ "pi-runtime" "supervise" ];
-      });
+      piRuntimeManifest = pkgs.writeText "dev-workspace-pi-runtime.json" (
+        builtins.toJSON {
+          schema = 1;
+          host_launcher_contract = 1;
+          launch_request_schema = 1;
+          handshake_schema = 1;
+          supervisor_entrypoint = "bin/workspace-portal";
+          supervisor_command = [
+            "pi-runtime"
+            "supervise"
+          ];
+        }
+      );
       mkPackage =
         {
           activationEnvironmentAliases ? [ ],
@@ -155,7 +158,12 @@
         codex-package-fixture = codexPackageCheck.fixture;
         package = checkedPackage;
         package-check-separation = import ./nix/tests/package-check-separation.nix {
-          inherit pkgs self mkPackage checkedPackage;
+          inherit
+            pkgs
+            self
+            mkPackage
+            checkedPackage
+            ;
           rubyCheckSet = pkgs.callPackage ./nix/ruby-checks.nix { src = self; };
         };
         pi-worker = import ./nix/tests/pi-worker.nix {
@@ -163,12 +171,15 @@
           alternatePiWorker = mkPiWorker (import pi.inputs.nixpkgs { inherit system; });
           src = self;
         };
-        pi-runtime-host-unit = pkgs.runCommand "dev-workspace-pi-runtime-host-unit" {
-          nativeBuildInputs = [ pkgs.ruby ];
-        } ''
-          ruby ${self}/test/pi_runtime_host_test.rb
-          touch "$out"
-        '';
+        pi-runtime-host-unit =
+          pkgs.runCommand "dev-workspace-pi-runtime-host-unit"
+            {
+              nativeBuildInputs = [ pkgs.ruby ];
+            }
+            ''
+              ruby ${self}/test/pi_runtime_host_test.rb
+              touch "$out"
+            '';
         pi-runtime-host = import ./nix/tests/pi-runtime-host.nix {
           inherit pkgs self;
         };

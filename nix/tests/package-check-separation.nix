@@ -48,6 +48,8 @@ let
     (lib.concatMap (lib.splitString " ") (lib.splitString "\n" section));
   targets = names: map (name: ".#checks.${system}.${name}") names;
   buildCount = section: lib.count (lib.hasInfix "nix build ") (lib.splitString "\n" section);
+  cachedNative = [ ".#codex-native" ];
+  nativePreflight = "run: >-\n          nix build --no-link --print-build-logs --no-write-lock-file\n          --max-jobs 0 --builders '' --option fallback false\n          --option allow-import-from-derivation false .#codex-native";
   fast = jobSection "fast";
   extended = jobSection "extended";
   archive = jobSection "archive";
@@ -88,14 +90,16 @@ assert shell.GOFLAGS == "-mod=readonly";
 assert builtins.length essentialNames == 12 && builtins.length (lib.unique essentialNames) == 12;
 assert builtins.all (name: builtins.elem name checkNames)
   (essentialNames ++ compositionNames ++ hostNames ++ shardNames ++ [ "session-creation" "session-archive-lifecycle" ]);
-assert installables fast == [ ".#pi-sdk-source" ] ++ targets essentialNames && buildCount fast == 2;
+# The native cache gate is a separate, build-disabled step before product checks.
+assert builtins.all (section: lib.hasInfix nativePreflight section) [ fast extended archive host creation ];
+assert installables fast == cachedNative ++ [ ".#pi-sdk-source" ] ++ targets essentialNames && buildCount fast == 3;
 assert lib.hasInfix "run: nix build --no-link --print-build-logs .#pi-sdk-source\n      - name: Evaluate all checks\n        run: nix flake check --no-build --print-build-logs" fast;
 assert !(lib.hasInfix "\n    if:" fast) && !(lib.hasInfix "\n    needs:" fast);
 assert dispatchOnly extended && dispatchOnly archive && dispatchOnly host;
-assert installables extended == targets compositionNames && buildCount extended == 1;
-assert installables archive == targets [ "session-archive-lifecycle" ] && buildCount archive == 1;
-assert installables host == targets hostNames && buildCount host == 1;
-assert installables creation == targets [ "session-creation" ] && buildCount creation == 1;
+assert installables extended == cachedNative ++ targets compositionNames && buildCount extended == 2;
+assert installables archive == cachedNative ++ targets [ "session-archive-lifecycle" ] && buildCount archive == 2;
+assert installables host == cachedNative ++ targets hostNames && buildCount host == 2;
+assert installables creation == cachedNative ++ targets [ "session-creation" ] && buildCount creation == 2;
 assert !(lib.hasInfix "\n    if:" creation) && !(lib.hasInfix "\n    needs:" creation);
 assert !(builtins.elem "session-creation-extended" checkNames)
   && self.packages.${system} ? session-creation-extended;

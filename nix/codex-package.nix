@@ -11,26 +11,21 @@
 { pkgs, codex }:
 let
   inherit (pkgs) lib;
-  hasExecServer = lib.versionAtLeast codex.version "0.172.0";
   executables = [
     "codex"
     "codex-code-mode-host"
     "logs_client"
-  ]
-  ++ lib.optional hasExecServer "codex-exec-server";
+  ];
   manifest = pkgs.writeText "codex-package.json" (
-    builtins.toJSON (
-      {
-        layoutVersion = 1;
-        version = codex.version;
-        target = pkgs.stdenv.hostPlatform.rust.rustcTarget;
-        variant = "codex";
-        entrypoint = "bin/codex";
-        resourcesDir = "codex-resources";
-        pathDir = "codex-path";
-      }
-      // lib.optionalAttrs hasExecServer { execServer = "bin/codex-exec-server"; }
-    )
+    builtins.toJSON ({
+      layoutVersion = 1;
+      version = codex.version;
+      target = pkgs.stdenv.hostPlatform.rust.rustcTarget;
+      variant = "codex";
+      entrypoint = "bin/codex";
+      resourcesDir = "codex-resources";
+      pathDir = "codex-path";
+    })
   );
   assemblyScript = pkgs.writeText "assemble-codex-package" ''
     set -euo pipefail
@@ -47,6 +42,22 @@ let
     for executable in ${lib.escapeShellArgs executables}; do
       require_executable "$source/bin/$executable"
     done
+    # The CLI provides `codex exec-server`; a standalone executable is optional.
+    # An advertised standalone path must still identify the real executable.
+    has_exec_server=false
+    if [ -e "$source/codex-package.json" ] || [ -L "$source/codex-package.json" ]; then
+      if ! ${pkgs.jq}/bin/jq -e '
+        type == "object" and ((has("execServer") | not) or .execServer == "bin/codex-exec-server")
+      ' "$source/codex-package.json" >/dev/null; then
+        echo "codex-package: invalid execServer declaration" >&2
+        exit 1
+      fi
+      has_exec_server=$(${pkgs.jq}/bin/jq -r 'has("execServer")' "$source/codex-package.json")
+    fi
+    if [ "$has_exec_server" = true ] || [ -e "$source/bin/codex-exec-server" ] || [ -L "$source/bin/codex-exec-server" ]; then
+      require_executable "$source/bin/codex-exec-server"
+      has_exec_server=true
+    fi
     require_executable ${pkgs.ripgrep}/bin/rg
     ${lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
       require_executable ${pkgs.bubblewrap}/bin/bwrap
@@ -61,7 +72,10 @@ let
     ${lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
       cp -L --remove-destination ${pkgs.bubblewrap}/bin/bwrap "$runtime/codex-resources/bwrap"
     ''}
-    cp --remove-destination ${manifest} "$runtime/codex-package.json"
+    rm -f "$runtime/codex-package.json"
+    ${pkgs.jq}/bin/jq --argjson hasExecServer "$has_exec_server" '
+      . + (if $hasExecServer then {execServer: "bin/codex-exec-server"} else {} end)
+    ' ${manifest} > "$runtime/codex-package.json"
     if [ -n "$(find "$runtime" -type l -print -quit)" ]; then
       echo "codex-package: runtime root still contains a symlink" >&2
       exit 1
@@ -74,6 +88,9 @@ let
     for executable in ${lib.escapeShellArgs (lib.tail executables)}; do
       ln -s "$runtime/bin/$executable" "$out/bin/$executable"
     done
+    if [ "$has_exec_server" = true ]; then
+      ln -s "$runtime/bin/codex-exec-server" "$out/bin/codex-exec-server"
+    fi
     ln -s ${codex}/share "$out/share"
   '';
 in

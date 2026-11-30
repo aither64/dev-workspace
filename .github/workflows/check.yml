@@ -19,6 +19,11 @@ jobs:
           extra_nix_config: |
             extra-substituters = https://cache.numtide.com
             extra-trusted-public-keys = niks3.numtide.com-1:DTx8wZduET09hRmMtKdQDxNNthLQETkc/yaX7M4qK0g=
+      - name: Require cached native Codex
+        run: >-
+          nix build --no-link --print-build-logs --no-write-lock-file
+          --max-jobs 0 --builders '' --option fallback false
+          --option allow-import-from-derivation false .#codex-native
       - name: Prepare patched Pi SDK source
         run: nix build --no-link --print-build-logs .#pi-sdk-source
       - name: Evaluate all checks
@@ -49,6 +54,11 @@ jobs:
           extra_nix_config: |
             extra-substituters = https://cache.numtide.com
             extra-trusted-public-keys = niks3.numtide.com-1:DTx8wZduET09hRmMtKdQDxNNthLQETkc/yaX7M4qK0g=
+      - name: Require cached native Codex
+        run: >-
+          nix build --no-link --print-build-logs --no-write-lock-file
+          --max-jobs 0 --builders '' --option fallback false
+          --option allow-import-from-derivation false .#codex-native
       - name: Full Ruby and package composition
         run: |
           nix build --no-link --print-build-logs \
@@ -71,6 +81,11 @@ jobs:
           extra_nix_config: |
             extra-substituters = https://cache.numtide.com
             extra-trusted-public-keys = niks3.numtide.com-1:DTx8wZduET09hRmMtKdQDxNNthLQETkc/yaX7M4qK0g=
+      - name: Require cached native Codex
+        run: >-
+          nix build --no-link --print-build-logs --no-write-lock-file
+          --max-jobs 0 --builders '' --option fallback false
+          --option allow-import-from-derivation false .#codex-native
       - name: Packaged browser archive, recovery and revival
         run: nix build --no-link --print-build-logs .#checks.x86_64-linux.session-archive-lifecycle
   creation:
@@ -87,6 +102,11 @@ jobs:
           extra_nix_config: |
             extra-substituters = https://cache.numtide.com
             extra-trusted-public-keys = niks3.numtide.com-1:DTx8wZduET09hRmMtKdQDxNNthLQETkc/yaX7M4qK0g=
+      - name: Require cached native Codex
+        run: >-
+          nix build --no-link --print-build-logs --no-write-lock-file
+          --max-jobs 0 --builders '' --option fallback false
+          --option allow-import-from-derivation false .#codex-native
       - name: Session creation smoke
         run: nix build --no-link --print-build-logs .#checks.x86_64-linux.session-creation
   host:
@@ -104,6 +124,11 @@ jobs:
           extra_nix_config: |
             extra-substituters = https://cache.numtide.com
             extra-trusted-public-keys = niks3.numtide.com-1:DTx8wZduET09hRmMtKdQDxNNthLQETkc/yaX7M4qK0g=
+      - name: Require cached native Codex
+        run: >-
+          nix build --no-link --print-build-logs --no-write-lock-file
+          --max-jobs 0 --builders '' --option fallback false
+          --option allow-import-from-derivation false .#codex-native
       - name: Activation, renewal, rollback and user-service boot tests
         run: |
           nix build --no-link --print-build-logs \

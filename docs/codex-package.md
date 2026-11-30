@@ -14,19 +14,43 @@ System configurations can pass their selected Codex output to the same helper.
 Each consumer supplies its own `pkgs`, so equal Codex versions can have different
 dependency closures.
 
-[`nix/codex-native.nix`](../nix/codex-native.nix) selects Codex 0.172.0 through
-an override of the pinned numtide package. It pins the upstream source and paired
-Codex-built V8 archive and bindings, inherits numtide's build hooks and immutable
-store daemon packaging fixes, and adds the standalone executor. The override
-applies only to Codex; other tools use the existing llm-agents input.
-`packages.x86_64-linux.codex-native` exposes the same raw derivation used by the
-workspace assembly and the `codex-package` check.
+The pinned Numtide `llm-agents.nix` input selects Codex 0.172.0. Its
+`packages.x86_64-linux.codex` is consumed unchanged, including its own nixpkgs,
+source, patches, Cargo dependencies and V8 inputs. The workspace's
+`packages.x86_64-linux.codex-native` exposes that exact raw derivation for the
+workspace assembly, the `codex-package` check and cache admission.
+
+## Native cache policy
+
+Each update pins an exact published Numtide revision containing the supported
+Codex version and refreshes only that input's dependency subtree. Before product
+checks, verify its complete signed native closure in `https://cache.numtide.com`
+using the published `niks3.numtide.com-1` key and demonstrate substitution into an
+initially empty store. Version text or cache metadata alone does not establish a
+successful download. Keep unrelated root nixpkgs, Pi and codex-web pins unchanged
+unless their own compatibility update is selected.
+
+Every consuming CI job first requires the raw native output with builds disabled:
+
+```sh
+nix build --no-link --print-build-logs --no-write-lock-file \
+  --max-jobs 0 --builders '' --option fallback false \
+  --option allow-import-from-derivation false .#codex-native
+```
+
+A cache miss or incompatible upstream package blocks the update. Do not silently
+override native sources, Cargo flags, vendor hashes, V8 inputs or upstream
+nixpkgs, and do not replace the public cache with a private build. Keep the
+working selection until upstream is ready or an explicit exception is approved.
+The later product checks build their ordinary application and fixture work;
+they do not compile native Codex. Changing the native derivation at the same
+version still requires new identity and affected native acceptance evidence.
 
 ## Upstream packaging and removal
 
 The helper is a downstream workaround for missing complete-package metadata
 and resources in the selected llm-agents output. It leaves Codex Rust code
-unchanged. The complete-package layout is required by the upstream native daemon. See
+unchanged. It supplies a daemon-copyable runtime layout and materialized helpers. See
 [llm-agents issue #9887](https://github.com/numtide/llm-agents.nix/issues/9887),
 [the proposed complete-layout packaging in PR #9889](https://github.com/numtide/llm-agents.nix/pull/9889)
 and [Codex issue #48050](https://github.com/openai/codex/issues/48050).
@@ -41,19 +65,19 @@ dependencies, and keep the regression coverage.
 
 ## Runtime layout
 
-For Codex 0.172.0 and newer, the package has these paths:
+The package has these paths:
 
 ```text
 bin/codex
 bin/codex-code-mode-host
-bin/codex-exec-server
+bin/codex-exec-server             only when supplied by the input
 bin/logs_client
 share/                           upstream shell completions
 libexec/codex/
   codex-package.json
   bin/codex                      native executable
   bin/codex-code-mode-host        native executable
-  bin/codex-exec-server           native executable
+  bin/codex-exec-server           optional native executable
   bin/logs_client                 native executable
   codex-path/rg
   codex-resources/bwrap
@@ -62,13 +86,21 @@ libexec/codex/
 The public Codex launcher forwards arguments to this output's native entrypoint
 and puts bubblewrap on `PATH`. The helper commands and completions keep their
 existing public interfaces. Missing required executables fail assembly.
-Retained packages before 0.172.0 keep their previous helper requirements and do
-not require `codex-exec-server`.
+The standalone `codex-exec-server` is an input capability, independent of version.
+Codex 0.172.0 also supplies `codex exec-server` through the main CLI; its daemon
+and local execution do not require the separate executable. Assembly preserves
+one when actually supplied. An input manifest declaring it must use the exact
+`bin/codex-exec-server` path and supply an executable there; missing,
+nonexecutable or unsafe declarations refuse assembly. No shim is synthesized.
+Retained packages with the standalone executable keep that interface.
 
 The manifest contains `layoutVersion = 1`, the input's `version`, the host Rust
 `target`, `variant = "codex"`, `entrypoint = "bin/codex"`,
-`resourcesDir = "codex-resources"` and `pathDir = "codex-path"`. For 0.172.0 and
-newer it also contains `execServer = "bin/codex-exec-server"`. This follows
+`resourcesDir = "codex-resources"` and `pathDir = "codex-path"`. When the input
+supplies the standalone executable it also contains
+`execServer = "bin/codex-exec-server"`; otherwise both the optional executable
+and field are absent. This follows the optional input capability rather than a
+version threshold. See
 the [upstream package layout](https://github.com/openai/codex/blob/rust-v0.172.0/scripts/codex_package/README.md).
 
 The runtime root retains resources supplied by the input. File and directory
@@ -137,8 +169,9 @@ required executable. Native daemon startup and persisted-state compatibility
 need separate probes with a private disposable `CODEX_HOME`.
 
 `checks.x86_64-linux.codex-package-fixture` exercises the same assembly script
-without compiling Codex. It covers old and new layouts with linked fixtures,
-compares copied executable and resource bytes, and rejects missing helpers.
+without compiling Codex. It covers retained older layouts and both 0.172 layouts
+with linked fixtures, compares copied executable and resource bytes, and rejects
+missing required helpers and inconsistent or unsafe standalone declarations.
 It does not replace the actual-package ELF, version and completion comparisons,
 or the native startup, daemon and retained-state compatibility checks.
 

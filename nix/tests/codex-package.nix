@@ -5,13 +5,11 @@
 }:
 let
   inherit (pkgs) lib;
-  hasExecServer = lib.versionAtLeast codex.version "0.172.0";
   executables = [
     "codex"
     "codex-code-mode-host"
     "logs_client"
-  ]
-  ++ lib.optional hasExecServer "codex-exec-server";
+  ];
   assembled = mkCodexPackage { inherit pkgs codex; };
   linkedInput = pkgs.runCommand "codex-linked-input" { version = "0.171.0"; } ''
     mkdir -p "$out/libexec/codex" "$out/payload/bin" "$out/payload/resources" \
@@ -41,10 +39,47 @@ let
     inherit pkgs;
     codex = executorInput;
   };
-  missingExecutorInput = linkedInput.overrideAttrs { version = "0.172.0"; };
+  declaredExecutorInput = executorInput.overrideAttrs (old: {
+    buildCommand = old.buildCommand + ''
+      printf '%s\n' '{"execServer":"bin/codex-exec-server"}' > "$out/libexec/codex/codex-package.json"
+    '';
+  });
+  declaredExecutorPackage = mkCodexPackage {
+    inherit pkgs;
+    codex = declaredExecutorInput;
+  };
+  cliOnlyInput = linkedInput.overrideAttrs { version = "0.172.0"; };
+  cliOnlyPackage = mkCodexPackage {
+    inherit pkgs;
+    codex = cliOnlyInput;
+  };
+  missingExecutorInput = cliOnlyInput.overrideAttrs (old: {
+    buildCommand = old.buildCommand + ''
+      printf '%s\n' '{"execServer":"bin/codex-exec-server"}' > "$out/libexec/codex/codex-package.json"
+    '';
+  });
   missingExecutorPackage = mkCodexPackage {
     inherit pkgs;
     codex = missingExecutorInput;
+  };
+  nonExecutableInput = cliOnlyInput.overrideAttrs (old: {
+    buildCommand = old.buildCommand + ''
+      cp ${pkgs.coreutils}/bin/true "$out/payload/bin/codex-exec-server"
+      chmod -x "$out/payload/bin/codex-exec-server"
+    '';
+  });
+  nonExecutablePackage = mkCodexPackage {
+    inherit pkgs;
+    codex = nonExecutableInput;
+  };
+  unsafeExecutorInput = executorInput.overrideAttrs (old: {
+    buildCommand = old.buildCommand + ''
+      printf '%s\n' '{"execServer":"../codex-exec-server"}' > "$out/libexec/codex/codex-package.json"
+    '';
+  });
+  unsafeExecutorPackage = mkCodexPackage {
+    inherit pkgs;
+    codex = unsafeExecutorInput;
   };
   missingInput = pkgs.runCommand "codex-missing-input" { version = "0.171.0"; } ''
     mkdir -p "$out/libexec/codex/bin"
@@ -65,7 +100,8 @@ let
         ];
       }
       ''
-        for runtime in ${linkedPackage}/libexec/codex ${executorPackage}/libexec/codex; do
+        for runtime in ${linkedPackage}/libexec/codex ${cliOnlyPackage}/libexec/codex \
+          ${executorPackage}/libexec/codex ${declaredExecutorPackage}/libexec/codex; do
           test -z "$(find "$runtime" -type l -print -quit)"
           for executable in codex codex-code-mode-host logs_client; do
             cmp "$runtime/bin/$executable" ${pkgs.coreutils}/bin/true
@@ -77,6 +113,10 @@ let
           variant: "codex", entrypoint: "bin/codex", resourcesDir: "codex-resources", pathDir: "codex-path"}' \
           ${linkedPackage}/libexec/codex/codex-package.json >/dev/null
         test ! -e ${linkedPackage}/bin/codex-exec-server
+        jq -e '.version == "0.172.0" and (has("execServer") | not)' \
+          ${cliOnlyPackage}/libexec/codex/codex-package.json >/dev/null
+        test ! -e ${cliOnlyPackage}/libexec/codex/bin/codex-exec-server
+        test ! -e ${cliOnlyPackage}/bin/codex-exec-server
         jq -e '. == {layoutVersion: 1, version: "0.172.0", target: "x86_64-unknown-linux-gnu",
           variant: "codex", entrypoint: "bin/codex", execServer: "bin/codex-exec-server",
           resourcesDir: "codex-resources", pathDir: "codex-path"}' \
@@ -84,6 +124,9 @@ let
         cmp ${executorPackage}/libexec/codex/bin/codex-exec-server ${pkgs.coreutils}/bin/true
         test "$(readlink -f ${executorPackage}/bin/codex-exec-server)" = \
           ${executorPackage}/libexec/codex/bin/codex-exec-server
+        cmp ${executorPackage}/libexec/codex/codex-package.json \
+          ${declaredExecutorPackage}/libexec/codex/codex-package.json
+        cmp ${declaredExecutorPackage}/libexec/codex/bin/codex-exec-server ${pkgs.coreutils}/bin/true
 
         # Execute the real assembly script without depending on failed derivations.
         if out="$TMPDIR/missing-output" ${pkgs.bash}/bin/bash ${missingPackage.assemblyScript} > missing.log 2>&1; then
@@ -93,17 +136,32 @@ let
         grep -F 'codex-package: missing required executable:' missing.log
         grep -F '/bin/logs_client' missing.log
         if out="$TMPDIR/missing-executor-output" ${pkgs.bash}/bin/bash ${missingExecutorPackage.assemblyScript} > missing-executor.log 2>&1; then
-          echo "assembly accepted a new-layout input without codex-exec-server" >&2
+          echo "assembly accepted a declared but missing codex-exec-server" >&2
           exit 1
         fi
         grep -F 'codex-package: missing required executable:' missing-executor.log
         grep -F '/bin/codex-exec-server' missing-executor.log
+        if out="$TMPDIR/nonexecutable-output" ${pkgs.bash}/bin/bash ${nonExecutablePackage.assemblyScript} > nonexecutable.log 2>&1; then
+          echo "assembly accepted a nonexecutable codex-exec-server" >&2
+          exit 1
+        fi
+        grep -F 'codex-package: missing required executable:' nonexecutable.log
+        grep -F '/bin/codex-exec-server' nonexecutable.log
+        if out="$TMPDIR/unsafe-output" ${pkgs.bash}/bin/bash ${unsafeExecutorPackage.assemblyScript} > unsafe.log 2>&1; then
+          echo "assembly accepted an unsafe execServer declaration" >&2
+          exit 1
+        fi
+        grep -F 'codex-package: invalid execServer declaration' unsafe.log
         touch "$out"
       '';
 in
 pkgs.runCommand "dev-workspace-codex-package"
   {
     passthru = { inherit fixture; };
+    exportReferencesGraph = [
+      "assembled-closure"
+      assembled
+    ];
     nativeBuildInputs = [
       pkgs.diffutils
       pkgs.findutils
@@ -112,9 +170,14 @@ pkgs.runCommand "dev-workspace-codex-package"
   }
   ''
     test -e ${fixture}
+    grep -Fx ${codex} assembled-closure
     runtime=${assembled}/libexec/codex
+    has_exec_server=false
+    if [ -x ${codex}/libexec/codex/bin/codex-exec-server ]; then
+      has_exec_server=true
+    fi
     jq -e --arg version ${pkgs.lib.escapeShellArg codex.version} \
-      --argjson hasExecServer ${lib.boolToString hasExecServer} \
+      --argjson hasExecServer "$has_exec_server" \
       --arg target ${pkgs.lib.escapeShellArg pkgs.stdenv.hostPlatform.rust.rustcTarget} '
       . == ({layoutVersion: 1, version: $version, target: $target, variant: "codex",
         entrypoint: "bin/codex", resourcesDir: "codex-resources", pathDir: "codex-path"}
@@ -123,12 +186,19 @@ pkgs.runCommand "dev-workspace-codex-package"
     test ${pkgs.lib.escapeShellArg assembled.version} = ${pkgs.lib.escapeShellArg codex.version}
     test -z "$(find "$runtime" -type l -print -quit)"
 
-    for executable in ${lib.escapeShellArgs executables}; do
+    executables=(${lib.escapeShellArgs executables})
+    if [ "$has_exec_server" = true ]; then
+      executables+=(codex-exec-server)
+    else
+      test ! -e "$runtime/bin/codex-exec-server"
+      test ! -e ${assembled}/bin/codex-exec-server
+    fi
+    for executable in "''${executables[@]}"; do
       test -x "$runtime/bin/$executable"
       cmp "$runtime/bin/$executable" ${codex}/libexec/codex/bin/$executable
       test "$(od -An -tx1 -N4 "$runtime/bin/$executable" | tr -d ' \n')" = 7f454c46
     done
-    for executable in ${lib.escapeShellArgs (lib.tail executables)}; do
+    for executable in "''${executables[@]:1}"; do
       test "$(readlink -f ${assembled}/bin/$executable)" = "$runtime/bin/$executable"
     done
     test -x "$runtime/codex-path/rg"
@@ -155,6 +225,11 @@ pkgs.runCommand "dev-workspace-codex-package"
     output_version=$(${assembled}/bin/codex --version)
     test "$input_version" = "codex-cli ${codex.version}"
     test "$output_version" = "$input_version"
+    ${lib.optionalString (lib.versionAtLeast codex.version "0.172.0") ''
+      ${codex}/libexec/codex/bin/codex exec-server --help > input-exec-server-help
+      ${assembled}/bin/codex exec-server --help > output-exec-server-help
+      cmp input-exec-server-help output-exec-server-help
+    ''}
 
     touch "$out"
   ''
