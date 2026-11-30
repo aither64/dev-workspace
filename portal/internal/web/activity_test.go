@@ -89,6 +89,63 @@ type budgetActivityObserver struct {
 	fail  bool
 }
 
+type transitionActivityObserver struct {
+	testActivityObserver
+	working atomic.Bool
+	started chan time.Time
+}
+
+func (o *transitionActivityObserver) ReadActivity(_ context.Context, thread string) (codex.ActivitySnapshot, error) {
+	o.started <- time.Now()
+	state := "idle"
+	if o.working.Load() {
+		state = "working"
+	}
+	return codex.ActivitySnapshot{ThreadID: thread, CurrentState: state}, nil
+}
+
+func TestActivityObserverRefreshesAfterEachIdleTransitionEvent(t *testing.T) {
+	s := newTestServer(t)
+	defer s.Close()
+	prepareInteractiveConversation(t, s, "example")
+	observer := &transitionActivityObserver{testActivityObserver: testActivityObserver{stopped: make(chan string, 1), events: make(chan struct{}, 1)}, started: make(chan time.Time, 4)}
+	monitor := &activityMonitor{server: s, observer: observer}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() { cancel(); monitor.wg.Wait() }()
+	monitor.wg.Add(1)
+	go monitor.observe(ctx, "example", "thread-1")
+	next := func() time.Time {
+		t.Helper()
+		select {
+		case at := <-observer.started:
+			return at
+		case <-time.After(3 * time.Second):
+			t.Fatal("transition event waited for the idle cache interval")
+			return time.Time{}
+		}
+	}
+	initial := next()
+	observer.events <- struct{}{} // A harmless event still observes idle.
+	early := next()
+	observer.working.Store(true)
+	observer.events <- struct{}{} // The actual turn follows the earlier event.
+	active := next()
+	if early.Sub(initial) < 900*time.Millisecond || active.Sub(early) < 900*time.Millisecond {
+		t.Fatal("event refresh bypassed the existing one-second observer cycle")
+	}
+	for range 100 {
+		select {
+		case observer.events <- struct{}{}:
+		default:
+		}
+	}
+	select {
+	case <-observer.started:
+		t.Fatal("active output event bypassed the normal five-second cache")
+	case <-time.After(1200 * time.Millisecond):
+	}
+}
+
 type fixedActivityObserver struct {
 	*testActivityObserver
 	snapshot codex.ActivitySnapshot
@@ -515,6 +572,89 @@ func TestActivityReadSharesSnapshotWithinStateBudget(t *testing.T) {
 		t.Fatalf("retry reads: %d", got)
 	}
 
+}
+
+type invalidatingActivityObserver struct {
+	*budgetActivityObserver
+	duringRead func()
+}
+
+func (o *invalidatingActivityObserver) ReadActivity(ctx context.Context, thread string) (codex.ActivitySnapshot, error) {
+	snapshot, err := o.budgetActivityObserver.ReadActivity(ctx, thread)
+	snapshot.WorkingMS, snapshot.ObservedAtMS = 17, 10
+	if o.duringRead != nil {
+		o.duringRead()
+	}
+	return snapshot, err
+}
+
+func TestActivityEventInvalidationCoalescesWithoutLosingReadRacesOrBackoff(t *testing.T) {
+	base, elapsed := time.Now(), time.Duration(0)
+	observer := &invalidatingActivityObserver{budgetActivityObserver: &budgetActivityObserver{testActivityObserver: &testActivityObserver{read: make(chan string, 8)}, state: "idle"}}
+	monitor := &activityMonitor{observer: observer, clock: func() time.Time { return base.Add(elapsed) }}
+	read := func(wantStale bool, wantReads int) {
+		t.Helper()
+		value, err := monitor.ReadActivity(context.Background(), "thread-1")
+		if err != nil || value.Stale != wantStale || value.WorkingMS != 17 || value.ObservedAtMS != 10 {
+			t.Fatalf("snapshot freshness/totals changed: %#v %v", value, err)
+		}
+		if got := len(observer.read); got != wantReads {
+			t.Fatalf("native reads = %d, want %d", got, wantReads)
+		}
+	}
+	read(false, 1)
+	monitor.invalidateSnapshot("thread-1")
+	monitor.invalidateSnapshot("thread-1")
+	elapsed = 500 * time.Millisecond
+	read(true, 1) // Repeated events preserve the same values and one-second floor.
+	elapsed = time.Second
+	observer.state = "working"
+	observer.duringRead = func() { monitor.invalidateSnapshot("thread-1") }
+	read(true, 2) // An event during this native read still needs a later read.
+	if !monitor.snapshotInvalidated("thread-1") {
+		t.Fatal("older read consumed a newer event")
+	}
+	elapsed = 1500 * time.Millisecond
+	read(true, 2)
+	elapsed = 2 * time.Second
+	observer.duringRead = nil
+	read(false, 3)
+	if monitor.snapshotInvalidated("thread-1") {
+		t.Fatal("successful current read did not satisfy its invalidation")
+	}
+	monitor.invalidateSnapshot("thread-1")
+	elapsed = 7 * time.Second
+	observer.fail = true
+	read(true, 4)
+	monitor.invalidateSnapshot("thread-1")
+	elapsed = 7500 * time.Millisecond
+	observer.fail = false
+	read(true, 4) // New events cannot erase a genuine failure's retry backoff.
+	elapsed = 9500 * time.Millisecond
+	read(false, 5)
+}
+
+func TestActivityActiveOutputEventsKeepFreshSnapshotAndNormalReadBudget(t *testing.T) {
+	base, elapsed := time.Now(), time.Duration(0)
+	observer := &budgetActivityObserver{testActivityObserver: &testActivityObserver{read: make(chan string, 4)}, state: "working"}
+	monitor := &activityMonitor{observer: observer, clock: func() time.Time { return base.Add(elapsed) }}
+	for i := range 100 {
+		elapsed = time.Duration(i) * 40 * time.Millisecond
+		if monitor.invalidateSnapshot("thread-1") {
+			t.Fatal("generic active output event invalidated the current observation")
+		}
+		value, err := monitor.ReadActivity(context.Background(), "thread-1")
+		if err != nil || value.Stale || value.CurrentState != "working" {
+			t.Fatalf("active output lost coherent activity: %#v %v", value, err)
+		}
+	}
+	if got := len(observer.read); got != 1 {
+		t.Fatalf("active output issued %d reads before five seconds", got)
+	}
+	elapsed = 5 * time.Second
+	if _, err := monitor.ReadActivity(context.Background(), "thread-1"); err != nil || len(observer.read) != 2 {
+		t.Fatal("ordinary active cache expiry did not refresh", err)
+	}
 }
 
 func (o *testActivityObserver) VerifyThread(_ context.Context, id, cwd string) error {

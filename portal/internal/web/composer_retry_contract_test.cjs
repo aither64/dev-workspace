@@ -53,7 +53,7 @@ module.exports = async assets => {
     // This admission fixture supplies the display collaborator; independent
     // activity/read-cycle tests exercise its projection and rendering.
     Object.assign(c, {lastSyncStatus: "", transcriptReadFailed: false, transcriptActivityRead: null, activityDisplayBinding: () => "fixture-binding",
-      updateCodexWork() {}, piWorkflows: null, refreshActivity() {}, refreshPending() {},
+      updateCodexWork() {}, piWorkflows: null, refreshActivity() {}, refreshActivityForTranscript() {}, refreshPending() {},
       scheduleHistoryRepair() {}, renderThread() {}, document: {hidden: false, getElementById: () => ({})}});
     c.conversationAssets.renderConnectionStatus = () => {};
     vm.runInContext(section("  let piDispatchRevision =", "  let bindMessageComposer =") +

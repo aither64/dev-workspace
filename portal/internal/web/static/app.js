@@ -5150,6 +5150,7 @@
   const activityDisplayBinding = () => JSON.stringify([body.dataset.sessionBackend, conversationID, selectedMember, piPageScope.scope, currentThreadId]);
   const activityPresentationState = createActivityPresentation();
   let transcriptActivityRead = null;
+  const activityTransition = {key: "", revision: 0};
   const activityBackendLabel = piBackend ? "Pi" : "Codex";
   const timingClock = createTimingClock();
   let activityRead = null;
@@ -5263,10 +5264,11 @@
     }
     if (!interactive && activitySnapshot) return Promise.resolve();
     if (activityRead?.isCurrent() && activityRead.displayBinding === activityDisplayBinding()) return activityRead.promise;
-    const interval = activityAvailable && activitySnapshot?.currentState === "idle" ? refreshPolicy.activityIdleMs : refreshPolicy.activityActiveMs;
+    const interval = () => activityAvailable && activitySnapshot?.currentState === "idle" && latestThreadPayload?.status !== "active" ?
+      refreshPolicy.activityIdleMs : refreshPolicy.activityActiveMs;
     const elapsed = Date.now() - lastActivityReadAt;
-    if (!force && elapsed < interval) {
-      scheduleActivity(interval - elapsed);
+    if (!force && elapsed < interval()) {
+      scheduleActivity(interval() - elapsed);
       return Promise.resolve();
     }
     lastActivityReadAt = Date.now();
@@ -5275,6 +5277,7 @@
     const currentActivity = () => read.isCurrent() && displayBinding === activityDisplayBinding() &&
       (!piBackend || bindingEpoch === piPageScope.epoch && piPageScope.current());
     read.displayBinding = displayBinding;
+    read.transitionRevision = activityTransition.revision;
     activityRead = read;
     let abortRead;
     const aborted = new Promise((_, reject) => {
@@ -5293,10 +5296,22 @@
       activityRead = null;
       if (!currentActivity()) return;
       if (!pageReads.paused) updateCodexWork(true);
-      scheduleActivity(activityAvailable && activitySnapshot?.currentState === "idle" ? refreshPolicy.activityIdleMs : refreshPolicy.activityActiveMs);
+      // Joining a read begun before the newest transcript cannot satisfy its
+      // transition. Coalesce changes into one follow-up; failures retain the
+      // ordinary retry cadence and their unavailable presentation.
+      if (!activityReadFailed && read.transitionRevision !== activityTransition.revision) void refreshActivity(true);
+      else scheduleActivity(interval());
     });
     updateCodexWork();
     return read.promise;
+  };
+  const refreshActivityForTranscript = () => {
+    const key = JSON.stringify([activityDisplayBinding(), latestThreadPayload?.threadId,
+      latestThreadPayload?.latestTurnId, latestThreadPayload?.status]);
+    if (key === activityTransition.key) return;
+    activityTransition.key = key;
+    ++activityTransition.revision;
+    void refreshActivity(true);
   };
   pauseTiming = () => { timingClock.pause(); updateCodexWork(); clearTimeout(activityTimer); activityTimer = null; };
   resumeTiming = () => { timingClock.resume(); void refreshActivity(true); updateCodexWork(); };
@@ -8134,6 +8149,7 @@
       if (!isCurrent()) return;
       transcriptActivityRead = null;
       transcriptReadFailed = false; updateCodexWork(true);
+      refreshActivityForTranscript();
       dispatchReadReady = true;
       void piWorkflows?.refresh();
       void refreshPending();

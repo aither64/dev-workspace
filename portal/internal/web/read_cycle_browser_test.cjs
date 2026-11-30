@@ -94,7 +94,7 @@ function lane(name, typed = false) {
     conversationAssets:{createRefreshNotice:()=>notice},reconcileCompletedArchive:()=>false,refreshLifecycleTarget(){},applyRecoveryStatus(){},
     repositoryReviewLoading:null,repositoryReview:null,selectedMember:"",updateTeamWork(){},refreshTeamLeadSettings(){},teamActivityPresentation:()=>({}),
     renderPendingEntries:entries=>applied.push(entries),sync:{pendingInvalidationSupported:typed},
-    threadActive:false,liveSettingsSaving:false,renderQueue:entries=>applied.push(entries),activitySnapshot:null,activityAvailable:false,activityReadFailed:false,activityRead:null,lastActivityReadAt:-Infinity,activityRequestMs:Infinity,activityReadBinding:"",activityDisplayBinding:()=>"fixture-binding",
+    threadActive:false,liveSettingsSaving:false,renderQueue:entries=>applied.push(entries),latestThreadPayload:null,activityTransition:{key:"",revision:0},activitySnapshot:null,activityAvailable:false,activityReadFailed:false,activityRead:null,lastActivityReadAt:-Infinity,activityRequestMs:Infinity,activityReadBinding:"",activityDisplayBinding:()=>"fixture-binding",
     timingClock:{received:()=>applied.push("received"),failed:()=>applied.push("failed")},scheduleActivity(){},updateCodexWork(){}};
   let start,end,expression;
   if(name==="details") {start=source.indexOf("  const countSnapshots =");end=source.indexOf("  const suspendPageReads",start);expression="refreshSessionDetails";}
@@ -530,10 +530,50 @@ function activityPage({pi=false}={}) {
  const snapshot=(extra={})=>({threadId:"thread-1",currentTurnId:"turn-1",currentState:"working",latestTurnStatus:"inProgress",
   observedAtMs:time,stateSinceMs:90000,startedAtMs:90000,workingMs:3000,waitingMs:1000,idleMs:2000,messages:4,toolCalls:2,...extra});
  context.renderThread=(payload,isCurrent)=>{if(isCurrent())api.transcript(payload,false);};
- return {api,context,reads,transcriptReads,elements,snapshot,setTime:value=>{time=value;},
+ return {api,context,reads,transcriptReads,elements,snapshot,timers,setTime:value=>{time=value;},
   mountSync(){const start=source.indexOf("  sync = conversationAssets.createConversationSync({",source.indexOf("  const restartConversationSync ="));const end=source.indexOf("\n  void refreshPending();",start);assert(start>0&&end>start);vm.runInNewContext(source.slice(start,end),context);return syncOptions;},
   visible:()=>Object.fromEntries(["codex-work-label","codex-work-counts","codex-work-elapsed","codex-duration"].map(id=>[id,elements.get(id).textContent]))};
 }
+
+test("new transcript transitions refresh activity and retain one follow-up behind an older read",async(t)=>{
+ for(const pi of [false,true]){
+  const h=activityPage({pi});t.after(()=>h.context.pageReads.pause());const options=h.mountSync();
+  const transcript=async payload=>{
+   const index=h.transcriptReads.length,reading=options.read(new AbortController().signal);
+   h.transcriptReads[index].resolve(payload);options.apply(await reading,{isCurrent:()=>true});
+  };
+  const idle={threadId:"thread-1",latestTurnId:"turn-1",status:"idle"};
+  h.api.transcript(idle);
+  let reading=h.api.refresh(true);h.reads[0].resolve(h.snapshot({currentState:"idle",latestTurnStatus:"completed"}));await reading;
+  reading=h.api.refresh(true); // This request began before the new turn.
+  const active={...idle,latestTurnId:"turn-2",status:"active"};
+  await transcript(active);await transcript({...active,entries:[{kind:"toolCall",itemId:"item-1"}]});
+  assert.equal(h.reads.length,2,"transition and item delta join the old read");
+  h.reads[1].resolve(h.snapshot({currentState:"idle",latestTurnStatus:"completed"}));await reading;
+  assert.equal(h.reads.length,3,"old response leaves one latest-transition follow-up");
+  const following=h.api.state().read.promise;
+  h.reads[2].resolve(h.snapshot({currentTurnId:"turn-2"}));await following;
+  assert.equal(h.api.state().display.available,true);assert.equal(h.visible()["codex-work-label"],"Working");
+  await transcript({...active,entries:[{kind:"toolCall",itemId:"item-2"}]});
+  assert.equal(h.reads.length,3,"unchanged transition key does not force per-item reads");
+  await transcript({...active,latestTurnId:"turn-3"});
+  assert.equal(h.reads.length,4,"a successor active turn refreshes immediately");
+  const next=h.api.state().read.promise;h.reads[3].resolve(h.snapshot({currentTurnId:"turn-3"}));await next;
+ }
+});
+
+test("a still-idle response to an active transcript uses active cadence without a retry loop",async(t)=>{
+ const h=activityPage();t.after(()=>h.context.pageReads.pause());const options=h.mountSync();
+ const transcript=options.read(new AbortController().signal);
+ h.transcriptReads[0].resolve({...h.context.latestThreadPayload,latestTurnId:"turn-2"});
+ options.apply(await transcript,{isCurrent:()=>true});
+ assert.equal(h.reads.length,1,"accepted transcript starts its activity read");
+ const reading=h.api.state().read.promise;
+ h.reads[0].resolve(h.snapshot({currentState:"idle",latestTurnStatus:"completed"}));await reading;
+ assert.equal(h.reads.length,1,"old idle result does not trigger an immediate loop");
+ assert.equal(h.api.state().display.available,false);assert.equal(h.visible()["codex-work-elapsed"],"Timing update unavailable");
+ assert.equal([...h.timers.values()].at(-1).delay,h.context.refreshPolicy.activityActiveMs);
+});
 
 test("unloaded idle recovery displays fresh timing without resuming execution",async(t)=>{
  for(const terminal of ["completed","failed","interrupted"]){

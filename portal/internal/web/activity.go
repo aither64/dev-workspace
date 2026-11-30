@@ -57,8 +57,10 @@ type activityReadFailure struct {
 }
 
 type activityCachedSnapshot struct {
-	value codex.ActivitySnapshot
-	at    time.Time
+	value         codex.ActivitySnapshot
+	at            time.Time
+	invalidations uint64
+	invalidated   bool
 }
 
 type activityWorker struct {
@@ -190,6 +192,27 @@ func (m *activityMonitor) readSnapshot(ctx context.Context, threadID string, for
 	return m.readSnapshotValidated(ctx, threadID, force, nil, nil)
 }
 
+func (m *activityMonitor) invalidateSnapshot(threadID string) bool {
+	m.readMu.Lock()
+	defer m.readMu.Unlock()
+	cached := m.snapshots[threadID]
+	// Subscription hints include ordinary output deltas. Only retire idle
+	// freshness here; active observations retain their normal five-second budget.
+	if cached.value.CurrentState != "idle" {
+		return false
+	}
+	cached.invalidations++
+	cached.invalidated = true
+	m.snapshots[threadID] = cached
+	return true
+}
+
+func (m *activityMonitor) snapshotInvalidated(threadID string) bool {
+	m.readMu.Lock()
+	defer m.readMu.Unlock()
+	return m.snapshots[threadID].invalidated
+}
+
 func (m *activityMonitor) readSnapshotValidated(ctx context.Context, threadID string, force bool, validate func() error, present func(codex.ActivitySnapshot) (codex.ActivitySnapshot, error)) (codex.ActivitySnapshot, error) {
 	project := func(value codex.ActivitySnapshot) (codex.ActivitySnapshot, error) {
 		if present != nil {
@@ -203,7 +226,9 @@ func (m *activityMonitor) readSnapshotValidated(ctx context.Context, threadID st
 		}
 	}
 	m.readMu.Lock()
-	cached, found := m.snapshots[threadID]
+	cached := m.snapshots[threadID]
+	found := cached.value.ThreadID != ""
+	invalidations := cached.invalidations
 	if failure, failed := m.failures[threadID]; failed && m.now().Before(failure.retryAt) {
 		m.readMu.Unlock()
 		if found {
@@ -213,6 +238,14 @@ func (m *activityMonitor) readSnapshotValidated(ctx context.Context, threadID st
 		}
 		return codex.ActivitySnapshot{}, failure.err
 	}
+	// Events retire display freshness, not the last validated values or failure
+	// backoff. Coalesce their refreshes within the observer's one-second floor.
+	if found && cached.invalidated && m.now().Sub(cached.at) < time.Second {
+		m.readMu.Unlock()
+		value := cached.value
+		value.Stale = true
+		return project(value)
+	}
 	interval := 5 * time.Second
 	if cached.value.CurrentState == "idle" {
 		interval = 30 * time.Second
@@ -220,7 +253,7 @@ func (m *activityMonitor) readSnapshotValidated(ctx context.Context, threadID st
 	if cached.value.Refreshing {
 		interval = time.Second
 	}
-	if found && !cached.value.Stale && !force && m.now().Sub(cached.at) < interval {
+	if found && !cached.invalidated && !cached.value.Stale && !force && m.now().Sub(cached.at) < interval {
 		m.readMu.Unlock()
 		return project(cached.value)
 	}
@@ -234,7 +267,14 @@ func (m *activityMonitor) readSnapshotValidated(ctx context.Context, threadID st
 		if m.snapshots == nil {
 			m.snapshots = make(map[string]activityCachedSnapshot)
 		}
-		m.snapshots[threadID] = activityCachedSnapshot{value: snapshot, at: m.now()}
+		current := m.snapshots[threadID]
+		current.value, current.at = snapshot, m.now()
+		// An event received during this read belongs to the next observation.
+		current.invalidated = current.invalidations != invalidations
+		m.snapshots[threadID] = current
+		if current.invalidated {
+			snapshot.Stale = true
+		}
 		delete(m.failures, threadID)
 
 	} else {
@@ -247,8 +287,9 @@ func (m *activityMonitor) readSnapshotValidated(ctx context.Context, threadID st
 		delay = min(60*time.Second, time.Duration(float64(delay)*(0.8+0.4*rand.Float64())))
 		m.failures[threadID] = activityReadFailure{count: previous.count, retryAt: m.now().Add(delay), err: err}
 		if found {
-			cached.value.Stale = true
-			m.snapshots[threadID] = cached
+			current := m.snapshots[threadID]
+			current.value.Stale = true
+			m.snapshots[threadID] = current
 		}
 	}
 	m.readMu.Unlock()
@@ -576,7 +617,7 @@ func (m *activityMonitor) observe(ctx context.Context, slug, threadID string) {
 	cwd := filepath.Join(m.server.config.Workspace, "work", sessionSlug)
 	nextRead := time.Time{}
 	nextActivityRead := time.Time{}
-	idleWakeUsed, forceNext, lastIdle := false, false, false
+	forceNext := false
 	for {
 		if delay := time.Until(nextRead); delay > 0 {
 			timer := time.NewTimer(delay)
@@ -616,12 +657,8 @@ func (m *activityMonitor) observe(ctx context.Context, slug, threadID string) {
 			})
 			if err == nil && snapshot.CurrentState == "idle" {
 				interval = 30 * time.Second
-				lastIdle = true
-			} else if err == nil {
-				idleWakeUsed = false
-				lastIdle = false
 			}
-			if err == nil && snapshot.Refreshing {
+			if err == nil && (snapshot.Refreshing || snapshot.Stale && m.snapshotInvalidated(threadID)) {
 				interval = time.Second
 			}
 			nextActivityRead = m.now().Add(interval)
@@ -647,9 +684,8 @@ func (m *activityMonitor) observe(ctx context.Context, slug, threadID string) {
 				}
 				unsubscribe = nil
 				events = nil
-			} else if lastIdle && !idleWakeUsed {
-				idleWakeUsed, forceNext = true, true
-				nextRead = time.Time{}
+			} else if m.invalidateSnapshot(threadID) {
+				forceNext = true
 			}
 		case <-ticker.C:
 		}
