@@ -223,19 +223,23 @@ func TestMonitorViewHTTPLegacyProviderProofAndCurrentRecheck(t *testing.T) {
 	}
 	service := monitoroperation.Service{Store: store, ResolveLead: func(context.Context, string) (monitoroperation.Owner, error) { return *owner, nil }, Resolve: func(string) (monitoroperation.Owner, error) { return *owner, nil }, LockSession: func(context.Context, string) (func(), error) { return func() {}, nil }, Admit: func(context.Context, monitoroperation.Owner) error { return nil }}
 	req := monitoroperation.StartRequest{ID: strings.Repeat("1", 32), Brief: "check", Source: monitoroperation.Source{Kind: "ci", Provider: "github", Repository: "example/project", WorkflowID: "12", RunID: "34", RunAttempt: 1, Commit: strings.Repeat("a", 40)}}
-	record, err := service.StartCIObservation(context.Background(), owner.LeadTarget(), req)
-	if err != nil {
-		t.Fatal(err)
-	}
 	now := time.Now().UTC()
 	finished := now.Add(-time.Second)
 	zero := 0
-	record.Remote = &monitoroperation.CISnapshot{Status: "in_progress", ObservedAt: now}
-	record.Poll = &monitoroperation.PollReceipt{ID: strings.Repeat("a", 32), OwnerEpoch: "current", State: "joined", StartedAt: now.Add(-2 * time.Second), FinishedAt: &finished, ExitStatus: &zero, Handle: "owned"}
-	data, _ = json.Marshal(record)
-	monitorPath := filepath.Join(s.config.UserStateRoot, "monitor-operations", fmt.Sprintf("%x", sha256.Sum256([]byte(s.config.Workspace))), "observers", req.ID+".json")
-	if err := os.WriteFile(monitorPath, data, 0600); err != nil {
-		t.Fatal(err)
+	for attempt := 1; attempt <= 2; attempt++ {
+		req.ID = strings.Repeat(fmt.Sprint(attempt), 32)
+		req.Source.RunAttempt = attempt
+		record, err := service.StartCIObservation(context.Background(), owner.LeadTarget(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		record.Remote = &monitoroperation.CISnapshot{Status: "in_progress", ObservedAt: now}
+		record.Poll = &monitoroperation.PollReceipt{ID: strings.Repeat("a", 32), OwnerEpoch: "current", State: "joined", StartedAt: now.Add(-2 * time.Second), FinishedAt: &finished, ExitStatus: &zero, Handle: "owned"}
+		data, _ = json.Marshal(record)
+		monitorPath := filepath.Join(s.config.UserStateRoot, "monitor-operations", fmt.Sprintf("%x", sha256.Sum256([]byte(s.config.Workspace))), "observers", req.ID+".json")
+		if err := os.WriteFile(monitorPath, data, 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	identity, err := monitorViewIdentity(summary)
 	if err != nil {
@@ -243,9 +247,19 @@ func TestMonitorViewHTTPLegacyProviderProofAndCurrentRecheck(t *testing.T) {
 	}
 	before := monitorHTTPFiles(t, s.config.UserStateRoot)
 	result := decodeMonitorHTTP(t, monitorHTTPRequest(t, s, identity, http.MethodGet))
-	if result.Availability != "available" || len(result.Items) != 1 || !result.Items[0].Recipient.Current || !result.Items[0].Effective {
-		t.Fatal(result)
+	assertCount := func(result monitorViewSnapshot) {
+		t.Helper()
+		count := 0
+		for _, item := range result.Items {
+			if item.Recipient.Current && item.Effective {
+				count++
+			}
+		}
+		if result.Availability != "available" || len(result.Items) != 2 || count != 2 {
+			t.Fatal("current recipient monitoring count", result, count)
+		}
 	}
+	assertCount(result)
 	if !reflect.DeepEqual(before, monitorHTTPFiles(t, s.config.UserStateRoot)) {
 		t.Fatal("current health read changed state")
 	}
@@ -253,9 +267,7 @@ func TestMonitorViewHTTPLegacyProviderProofAndCurrentRecheck(t *testing.T) {
 		t.Fatal(err)
 	}
 	result = decodeMonitorHTTP(t, monitorHTTPRequest(t, s, identity, http.MethodGet))
-	if result.Availability != "available" || len(result.Items) != 1 || !result.Items[0].Recipient.Current || !result.Items[0].Effective {
-		t.Fatal("missing native provider proof changed current CI recipient", result)
-	}
+	assertCount(result)
 }
 
 func TestMonitorViewPassivePollOwnership(t *testing.T) {

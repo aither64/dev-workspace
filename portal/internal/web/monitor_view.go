@@ -77,7 +77,7 @@ func (s *Server) monitorViewAPI(w http.ResponseWriter, r *http.Request, summary 
 		owner := monitoroperation.Owner{Slug: summary.Slug, RootThreadID: summary.Codex.ThreadID, Incarnation: identity, Socket: summary.Codex.SocketPath}
 		current := s.monitorViewCurrentOwner(summary)
 		reader.Native, _ = s.config.Codex.(monitoroperation.ViewNativeReader)
-		result.Items, err = reader.Read(ctx, monitoroperation.ViewScope{Owner: owner, Current: current}, result.ObservedAt)
+		result.Items, err = reader.Read(ctx, monitoroperation.ViewScope{Owner: owner, Current: current}, time.Now)
 		// Current execution proof can change while cold utility probes are pending.
 		after := s.monitorViewCurrentOwner(summary)
 		recheckMonitorViewItems(result.Items, current, after)
@@ -209,7 +209,7 @@ func (s *Server) readPiMonitorView(r *http.Request, binding session.BackendBindi
 		}
 		piSession := monitoroperation.PiSessionRecord{Workspace: ref.Workspace, Slug: ref.Slug, Incarnation: ref.Incarnation}
 		piLead := monitoroperation.PiConversationRecord{Session: piSession, Backend: string(lead.Backend), Member: lead.Member, Incarnation: lead.Incarnation, NativeID: lead.NativeID}
-		result.Items, err = reader.Read(scoped.Context(), monitoroperation.ViewScope{PiSession: &piSession, PiLead: &piLead}, result.ObservedAt)
+		result.Items, err = reader.Read(scoped.Context(), monitoroperation.ViewScope{PiSession: &piSession, PiLead: &piLead}, time.Now)
 		if err != nil {
 			return err
 		}

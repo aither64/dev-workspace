@@ -70,10 +70,14 @@ func viewFiles(t *testing.T, root string) map[string]string {
 	return files
 }
 
+func viewClock(at time.Time) func() time.Time {
+	return func() time.Time { return at }
+}
+
 func TestMonitorViewEmptyStrictAndReadOnly(t *testing.T) {
 	s, _, req, owner := operationFixture(t)
 	reader := ViewReader{Store: s.Store}
-	items, err := reader.Read(context.Background(), ViewScope{Owner: *owner}, time.Now())
+	items, err := reader.Read(context.Background(), ViewScope{Owner: *owner}, time.Now)
 	if err != nil || items == nil || len(items) != 0 || len(viewFiles(t, s.Store.directory)) != 0 {
 		t.Fatal(items, err)
 	}
@@ -82,7 +86,7 @@ func TestMonitorViewEmptyStrictAndReadOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := viewFiles(t, s.Store.directory)
-	items, err = reader.Read(context.Background(), ViewScope{Owner: *owner}, time.Now())
+	items, err = reader.Read(context.Background(), ViewScope{Owner: *owner}, time.Now)
 	if err != nil || len(items) != 1 || items[0].Recipient.Current || items[0].Effective {
 		t.Fatal(items, err)
 	}
@@ -99,7 +103,7 @@ func TestMonitorViewEmptyStrictAndReadOnly(t *testing.T) {
 	if err := os.WriteFile(path, []byte(`{"schema":99}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := reader.Read(context.Background(), ViewScope{Owner: *owner}, time.Now()); err == nil {
+	if _, err := reader.Read(context.Background(), ViewScope{Owner: *owner}, time.Now); err == nil {
 		t.Fatal("malformed state became empty")
 	}
 }
@@ -128,7 +132,7 @@ func TestMonitorViewNativeExactColdHealthAndTerminalPrecedence(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f.state.Status, f.state.LatestTurnID, f.state.LatestTurnStatus, f.metadataError = test.status, test.turn, test.turnStatus, test.error
-			items, err := reader.Read(context.Background(), scope, time.Now())
+			items, err := reader.Read(context.Background(), scope, time.Now)
 			if err != nil || len(items) != 1 || items[0].Effective != test.effective {
 				t.Fatal(items, err)
 			}
@@ -149,7 +153,7 @@ func TestMonitorViewNativeExactColdHealthAndTerminalPrecedence(t *testing.T) {
 	}
 	tx.Close()
 	reads := f.reads
-	items, err := reader.Read(context.Background(), scope, time.Now())
+	items, err := reader.Read(context.Background(), scope, time.Now)
 	if err != nil || items[0].Effective || f.reads != reads {
 		t.Fatal(items, err, "terminated utility was probed")
 	}
@@ -163,12 +167,12 @@ func TestMonitorViewCurrentTargetAndIncarnation(t *testing.T) {
 	current := *owner
 	current.RuntimeSchema = 3
 	current.LeadThreadID = "provider-child"
-	items, err := (ViewReader{Store: s.Store}).Read(context.Background(), ViewScope{Owner: current, Current: &current}, time.Now())
+	items, err := (ViewReader{Store: s.Store}).Read(context.Background(), ViewScope{Owner: current, Current: &current}, time.Now)
 	if err != nil || len(items) != 1 || items[0].Recipient.Current || items[0].Recipient.ThreadID != "lead" {
 		t.Fatal(items, err)
 	}
 	current.Incarnation = "replacement"
-	items, err = (ViewReader{Store: s.Store}).Read(context.Background(), ViewScope{Owner: current, Current: &current}, time.Now())
+	items, err = (ViewReader{Store: s.Store}).Read(context.Background(), ViewScope{Owner: current, Current: &current}, time.Now)
 	if err != nil || len(items) != 0 {
 		t.Fatal("previous incarnation leaked", items, err)
 	}
@@ -182,7 +186,7 @@ func TestMonitorViewCurrentTargetAndIncarnation(t *testing.T) {
 	}
 	next := *o2
 	next.LeadThreadID = "new-child"
-	items, err = (ViewReader{Store: s2.Store}).Read(context.Background(), ViewScope{Owner: next, Current: &next}, time.Now())
+	items, err = (ViewReader{Store: s2.Store}).Read(context.Background(), ViewScope{Owner: next, Current: &next}, time.Now)
 	if err != nil || len(items) != 1 || items[0].Recipient.Current || items[0].Recipient.ThreadID != "old-child" {
 		t.Fatal(items, err)
 	}
@@ -226,7 +230,7 @@ func TestMonitorViewCIAndNotificationStates(t *testing.T) {
 				t.Fatal(err)
 			}
 			before := viewFiles(t, s.Store.directory)
-			items, err := reader.Read(context.Background(), scope, now)
+			items, err := reader.Read(context.Background(), scope, viewClock(now))
 			if err != nil || len(items) != 1 || items[0].Effective != test.effective || items[0].Health.State != test.state {
 				t.Fatal(items, err)
 			}
@@ -246,10 +250,88 @@ func TestMonitorViewCIAndNotificationStates(t *testing.T) {
 		if err := writeViewObserver(s.Store, r); err != nil {
 			t.Fatal(err)
 		}
-		items, err := reader.Read(context.Background(), scope, now)
+		items, err := reader.Read(context.Background(), scope, viewClock(now))
 		if err != nil || items[0].Phase != "terminal" || items[0].Effective || items[0].Result.Outcome != "passed" || items[0].Notification.State != delivery {
 			t.Fatal(items, err)
 		}
+	}
+}
+
+func TestMonitorViewFreshnessClockFollowsBothSnapshots(t *testing.T) {
+	s, _, req, owner := operationFixture(t)
+	if _, err := s.Start(context.Background(), "lead", req); err != nil {
+		t.Fatal(err)
+	}
+	var records []ObserverRecord
+	for _, id := range []string{"2", "3"} {
+		req := ciRequest(req)
+		req.ID = strings.Repeat(id, 32)
+		record, err := s.StartCIObservation(context.Background(), "lead", req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		records = append(records, record)
+	}
+	requestStart := time.Now().UTC()
+	evaluatedAt := requestStart.Add(time.Second)
+	zero := 0
+	for i := range records {
+		finished := requestStart
+		records[i].Poll = &PollReceipt{ID: strings.Repeat("a", 32), OwnerEpoch: "poll-epoch", State: "joined", StartedAt: requestStart.Add(-time.Second), FinishedAt: &finished, ExitStatus: &zero, Handle: "owned"}
+		records[i].Remote = &CISnapshot{Status: "in_progress", ObservedAt: requestStart}
+	}
+	if err := writeViewObserver(s.Store, records[0]); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name, state, detail string
+		observedAt          time.Time
+		effectiveCount      int
+	}{
+		{"poll during read window", "current", "", requestStart.Add(500 * time.Millisecond), 2},
+		{"genuinely future", "stale", "", evaluatedAt.Add(time.Nanosecond), 1},
+		{"exact freshness cutoff", "current", "", evaluatedAt.Add(-60 * time.Second), 2},
+		{"past freshness cutoff", "stale", "", evaluatedAt.Add(-60*time.Second - time.Nanosecond), 1},
+		{"failed poll in read window", "stale", "private poll failure", requestStart.Add(500 * time.Millisecond), 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			record := records[1]
+			record.Remote = &CISnapshot{Status: "in_progress", ObservedAt: test.observedAt}
+			record.Detail = test.detail
+			if err := writeViewObserver(s.Store, record); err != nil {
+				t.Fatal(err)
+			}
+			before := viewFiles(t, s.Store.directory)
+			reads, samples := s.Store.RecordReads(), 0
+			clock := func() time.Time {
+				samples++
+				// One native record and two observer records must have completed
+				// their strict reads before the evaluation clock advances.
+				if got := s.Store.RecordReads() - reads; got != 3 {
+					t.Fatalf("clock sampled before both snapshots: %d record reads", got)
+				}
+				return evaluatedAt
+			}
+			items, err := (ViewReader{Store: s.Store}).Read(context.Background(), ViewScope{Owner: *owner, Current: owner}, clock)
+			if err != nil || len(items) != 3 || samples != 1 {
+				t.Fatal(items, err, samples)
+			}
+			count := 0
+			for _, item := range items {
+				if item.Recipient.Current && item.Effective {
+					count++
+				}
+				if item.ID == record.ID && item.Health.State != test.state {
+					t.Fatal(item.Health)
+				}
+			}
+			if count != test.effectiveCount {
+				t.Fatal("current recipient monitoring count", count, test.effectiveCount)
+			}
+			if !reflect.DeepEqual(before, viewFiles(t, s.Store.directory)) {
+				t.Fatal("read modified monitor records")
+			}
+		})
 	}
 }
 
@@ -259,7 +341,7 @@ func TestMonitorViewPiRetainsFactsWithoutHealth(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := viewFiles(t, store.directory)
-	items, err := (ViewReader{Store: store}).Read(context.Background(), ViewScope{PiSession: &p.Owner.Session, PiLead: &p.Owner.Lead}, time.Now())
+	items, err := (ViewReader{Store: store}).Read(context.Background(), ViewScope{PiSession: &p.Owner.Session, PiLead: &p.Owner.Lead}, time.Now)
 	if err != nil || len(items) != 1 || !items[0].Recipient.Current || items[0].Health.Supported || items[0].Effective {
 		t.Fatal(items, err)
 	}
@@ -268,7 +350,7 @@ func TestMonitorViewPiRetainsFactsWithoutHealth(t *testing.T) {
 	}
 	foreign := p.Owner.Session
 	foreign.Incarnation = strings.Repeat("9", 64)
-	items, err = (ViewReader{Store: store}).Read(context.Background(), ViewScope{PiSession: &foreign}, time.Now())
+	items, err = (ViewReader{Store: store}).Read(context.Background(), ViewScope{PiSession: &foreign}, time.Now)
 	if err != nil || len(items) != 0 {
 		t.Fatal(items, err)
 	}
@@ -283,7 +365,7 @@ func TestMonitorViewProbeTimeoutPreservesRows(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
-	items, err := (ViewReader{Store: s.Store, Native: &viewNativeFixture{op: op, block: true}}).Read(ctx, ViewScope{Owner: *owner, Current: owner}, time.Now())
+	items, err := (ViewReader{Store: s.Store, Native: &viewNativeFixture{op: op, block: true}}).Read(ctx, ViewScope{Owner: *owner, Current: owner}, time.Now)
 	if err != nil || len(items) != 1 || items[0].Effective || items[0].Health.State != "unknown" {
 		t.Fatal(items, err)
 	}
@@ -321,7 +403,7 @@ func TestMonitorViewNativePiTerminalParity(t *testing.T) {
 		t.Fatal(err)
 	}
 	tx.Close()
-	native, err := (ViewReader{Store: s.Store}).Read(context.Background(), ViewScope{Owner: *owner, Current: owner}, now)
+	native, err := (ViewReader{Store: s.Store}).Read(context.Background(), ViewScope{Owner: *owner, Current: owner}, viewClock(now))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -332,7 +414,7 @@ func TestMonitorViewNativePiTerminalParity(t *testing.T) {
 	if _, err := store.ReservePi(context.Background(), gate, gate.generation, p); err != nil {
 		t.Fatal(err)
 	}
-	pi, err := (ViewReader{Store: store}).Read(context.Background(), ViewScope{PiSession: &p.Owner.Session, PiLead: &p.Owner.Lead}, now)
+	pi, err := (ViewReader{Store: store}).Read(context.Background(), ViewScope{PiSession: &p.Owner.Session, PiLead: &p.Owner.Lead}, viewClock(now))
 	if err != nil || len(pi) != 1 || len(native) != 1 || !reflect.DeepEqual(pi[0].Result, native[0].Result) || pi[0].Notification != native[0].Notification || pi[0].Phase != "terminal" || pi[0].Effective || native[0].Effective {
 		t.Fatal(pi, native, err)
 	}
@@ -355,7 +437,7 @@ func TestMonitorViewMultipleAttemptsAndPartialProbe(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := viewFiles(t, s.Store.directory)
-	items, err := (ViewReader{Store: s.Store, Native: &viewNativeFixture{op: op, metadataError: true}}).Read(context.Background(), ViewScope{Owner: *owner, Current: owner}, time.Now())
+	items, err := (ViewReader{Store: s.Store, Native: &viewNativeFixture{op: op, metadataError: true}}).Read(context.Background(), ViewScope{Owner: *owner, Current: owner}, time.Now)
 	if err != nil || len(items) != 3 || items[0].Effective || items[0].Health.State != "unknown" || items[1].Source.RunAttempt != 1 || items[2].Source.RunAttempt != 2 {
 		t.Fatal(items, err)
 	}
@@ -378,7 +460,7 @@ func TestMonitorViewDetachedAndArchivedHistory(t *testing.T) {
 	if err := writeViewObserver(s.Store, r); err != nil {
 		t.Fatal(err)
 	}
-	items, err := (ViewReader{Store: s.Store}).Read(context.Background(), ViewScope{Owner: *owner, Current: owner}, at)
+	items, err := (ViewReader{Store: s.Store}).Read(context.Background(), ViewScope{Owner: *owner, Current: owner}, viewClock(at))
 	if err != nil || len(items) != 1 || items[0].Phase != "detached" || items[0].Effective {
 		t.Fatal(items, err)
 	}
@@ -411,7 +493,7 @@ func TestMonitorViewReactivatedSameRecipientKeepsIdentity(t *testing.T) {
 	current.SocketEpoch = "reactivated"
 	current.Provider = "new-provider"
 	native := &viewNativeFixture{op: op}
-	items, err := (ViewReader{Store: s.Store, Native: native}).Read(context.Background(), ViewScope{Owner: *owner, Current: &current}, now)
+	items, err := (ViewReader{Store: s.Store, Native: native}).Read(context.Background(), ViewScope{Owner: *owner, Current: &current}, viewClock(now))
 	if err != nil || len(items) != 2 || !items[0].Recipient.Current || items[0].Effective || native.reads != 0 || !items[1].Recipient.Current || !items[1].Effective {
 		t.Fatal(items, err)
 	}
@@ -429,7 +511,7 @@ func TestMonitorViewReactivatedSameRecipientKeepsIdentity(t *testing.T) {
 		}
 		for _, owned := range []bool{false, true} {
 			reader := ViewReader{Store: s.Store, OwnsPoll: func(id string, p PollReceipt) bool { return owned && id == record.ID && p.ID == record.Poll.ID }}
-			items, err := reader.Read(context.Background(), ViewScope{Owner: *owner, Current: &current}, now)
+			items, err := reader.Read(context.Background(), ViewScope{Owner: *owner, Current: &current}, viewClock(now))
 			if err != nil || items[1].Effective != owned || !items[1].Recipient.Current {
 				t.Fatal(items, err)
 			}
@@ -444,7 +526,7 @@ func TestMonitorViewUnknownProviderKeepsRecipientWithoutNativeProbe(t *testing.T
 		t.Fatal(err)
 	}
 	native := &viewNativeFixture{op: op}
-	items, err := (ViewReader{Store: s.Store, Native: native}).Read(context.Background(), ViewScope{Owner: *owner, Current: owner}, time.Now())
+	items, err := (ViewReader{Store: s.Store, Native: native}).Read(context.Background(), ViewScope{Owner: *owner, Current: owner}, time.Now)
 	if err != nil || len(items) != 1 || !items[0].Recipient.Current || items[0].Effective || items[0].Health.State != "unknown" || native.reads != 0 {
 		t.Fatal(items, err, "unknown provider must not authorize a probe")
 	}

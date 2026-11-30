@@ -85,7 +85,7 @@ type ViewReader struct {
 
 // Read uses atomic strict snapshots, never Get/status, receipt recovery or a
 // runtime loader. The caller supplies a cancellable total budget.
-func (reader ViewReader) Read(ctx context.Context, scope ViewScope, now time.Time) ([]View, error) {
+func (reader ViewReader) Read(ctx context.Context, scope ViewScope, clock func() time.Time) ([]View, error) {
 	slug := scope.Owner.Slug
 	if scope.PiSession != nil {
 		slug = scope.PiSession.Slug
@@ -98,6 +98,9 @@ func (reader ViewReader) Read(ctx context.Context, scope ViewScope, now time.Tim
 	if err != nil {
 		return nil, err
 	}
+	// An observer can publish a successful poll while either snapshot is read.
+	// Evaluate freshness afterward so that update is not mistaken for future data.
+	now := clock()
 	items := make([]View, 0, len(ops)+len(observers))
 	var probes []struct {
 		index int
