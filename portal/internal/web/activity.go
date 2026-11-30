@@ -220,44 +220,62 @@ func (m *activityMonitor) readSnapshotValidated(ctx context.Context, threadID st
 		}
 		return value, nil
 	}
-	if validate != nil {
-		if err := validate(); err != nil {
+	var cached activityCachedSnapshot
+	var found bool
+	var invalidations uint64
+	waited := false
+	for {
+		if err := ctx.Err(); err != nil {
 			return codex.ActivitySnapshot{}, err
 		}
-	}
-	m.readMu.Lock()
-	cached := m.snapshots[threadID]
-	found := cached.value.ThreadID != ""
-	invalidations := cached.invalidations
-	if failure, failed := m.failures[threadID]; failed && m.now().Before(failure.retryAt) {
-		m.readMu.Unlock()
-		if found {
-			value := cached.value
-			value.Stale = true
-			return project(value)
+		if validate != nil {
+			if err := validate(); err != nil {
+				return codex.ActivitySnapshot{}, err
+			}
 		}
-		return codex.ActivitySnapshot{}, failure.err
-	}
-	// Events retire display freshness, not the last validated values or failure
-	// backoff. Coalesce their refreshes within the observer's one-second floor.
-	if found && cached.invalidated && m.now().Sub(cached.at) < time.Second {
+		m.readMu.Lock()
+		cached = m.snapshots[threadID]
+		found = cached.value.ThreadID != ""
+		if failure, failed := m.failures[threadID]; failed && m.now().Before(failure.retryAt) {
+			m.readMu.Unlock()
+			if found {
+				value := cached.value
+				value.Stale = true
+				return project(value)
+			}
+			return codex.ActivitySnapshot{}, failure.err
+		}
+		// Keep the display read pending through the remaining idle-event floor.
+		// The per-thread gate/read slot stays held, but invalidation and other
+		// threads must remain free to use readMu. Wait once, then recheck admission,
+		// backoff and cache state before capturing the generation for this read.
+		if remaining := min(time.Second, time.Second-m.now().Sub(cached.at)); found && cached.invalidated && remaining > 0 && !waited {
+			m.readMu.Unlock()
+			timer := time.NewTimer(remaining)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return codex.ActivitySnapshot{}, ctx.Err()
+			case <-timer.C:
+			}
+			waited = true
+			continue
+		}
+		interval := 5 * time.Second
+		if cached.value.CurrentState == "idle" {
+			interval = 30 * time.Second
+		}
+		if cached.value.Refreshing {
+			interval = time.Second
+		}
+		if found && !cached.invalidated && !cached.value.Stale && !force && m.now().Sub(cached.at) < interval {
+			m.readMu.Unlock()
+			return project(cached.value)
+		}
+		invalidations = cached.invalidations
 		m.readMu.Unlock()
-		value := cached.value
-		value.Stale = true
-		return project(value)
+		break
 	}
-	interval := 5 * time.Second
-	if cached.value.CurrentState == "idle" {
-		interval = 30 * time.Second
-	}
-	if cached.value.Refreshing {
-		interval = time.Second
-	}
-	if found && !cached.invalidated && !cached.value.Stale && !force && m.now().Sub(cached.at) < interval {
-		m.readMu.Unlock()
-		return project(cached.value)
-	}
-	m.readMu.Unlock()
 	snapshot, err := m.observer.ReadActivity(ctx, threadID)
 	if err == nil && validate != nil {
 		err = validate()

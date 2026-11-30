@@ -95,6 +95,8 @@ function lane(name, typed = false) {
     repositoryReviewLoading:null,repositoryReview:null,selectedMember:"",updateTeamWork(){},refreshTeamLeadSettings(){},teamActivityPresentation:()=>({}),
     renderPendingEntries:entries=>applied.push(entries),sync:{pendingInvalidationSupported:typed},
     threadActive:false,liveSettingsSaving:false,renderQueue:entries=>applied.push(entries),latestThreadPayload:null,activityTransition:{key:"",revision:0},activitySnapshot:null,activityAvailable:false,activityReadFailed:false,activityRead:null,lastActivityReadAt:-Infinity,activityRequestMs:Infinity,activityReadBinding:"",activityDisplayBinding:()=>"fixture-binding",
+    // This slot-only fixture has no display renderer; the full activityPage below mounts it.
+    currentActivityDisplay:()=>({available:false}),
     timingClock:{received:()=>applied.push("received"),failed:()=>applied.push("failed")},scheduleActivity(){},updateCodexWork(){}};
   let start,end,expression;
   if(name==="details") {start=source.indexOf("  const countSnapshots =");end=source.indexOf("  const suspendPageReads",start);expression="refreshSessionDetails";}
@@ -511,7 +513,7 @@ function activityPage({pi=false}={}) {
   interactive:true,executionHeld:false,recoveryState:"",currentPrompts:[],answeredOffers:new Set(),
   teamStatsPayload:null,teamStatsFailed:false,teamStatsReceivedAt:0,
   latestThreadPayload:{threadId:"thread-1",latestTurnId:"turn-1",status:"active"},
-  sync:{scheduleRefresh(){},destroy(){}},refreshPolicy:{activityIdleMs:5000,activityActiveMs:1000,activityIdleFreshMs:15000,activityActiveFreshMs:15000},
+  sync:{scheduleRefresh(){},destroy(){}},refreshPolicy:{activityIdleMs:30000,activityActiveMs:5000,activityIdleFreshMs:35000,activityActiveFreshMs:15000},
   client:{activity:options=>{const read=deferred();reads.push({...read,signal:options.signal});return read.promise;},
    thread:options=>{const read=deferred();transcriptReads.push({...read,signal:options.signal});return read.promise;},eventsPath:()=>"/events"},
   conversationAssets:{createConversationSync:options=>{syncOptions=options;return context.sync;},renderConnectionStatus(){}},
@@ -575,6 +577,91 @@ test("a still-idle response to an active transcript uses active cadence without 
  assert.equal([...h.timers.values()].at(-1).delay,h.context.refreshPolicy.activityActiveMs);
 });
 
+test("initial opening and reload keep a floor-waiting read loading then show coherent idle",async(t)=>{
+ for(const pi of [false,true])for(const activityFirst of [false,true]){
+  const h=activityPage({pi});t.after(()=>h.context.pageReads.pause());const options=h.mountSync();
+  const idle={threadId:"thread-1",latestTurnId:"turn-1",status:"idle"};
+  const snapshot=()=>h.snapshot({currentState:"idle",latestTurnStatus:"completed",completedAtMs:99000,
+   scope:"sinceFork",coverageComplete:false,coverageReason:"fixture partial coverage",workingMs:3000});
+  let first=activityFirst?h.api.refresh(true):null;
+  const transcript=options.read(new AbortController().signal);
+  h.transcriptReads[0].resolve(idle);options.apply(await transcript,{isCurrent:()=>true});
+  options.onStateChange({status:"connected"});
+  first=first||h.api.refresh(true);
+  assert.equal(h.reads.length,1,"initial transcript, connected and activity reads share the lane");
+  h.setTime(100999);h.api.update();
+  assert.equal(h.visible()["codex-work-label"],"Loading activity…");
+  assert.equal(h.elements.get("codex-work").attributes["aria-busy"],"true");
+  assert.doesNotMatch(h.visible()["codex-duration"],/Update unavailable/);
+  h.setTime(101000);h.reads[0].resolve(snapshot());await first;
+  if(activityFirst){
+   assert.equal(h.reads.length,2,"older initial read leaves one transition follow-up");
+   const following=h.api.state().read.promise,before=h.visible();
+   h.setTime(101500);h.api.update();assert.deepEqual(h.visible(),before);
+   assert.equal(h.elements.get("codex-work-label").title,"Refreshing activity…");
+   h.reads[1].resolve(snapshot());await following;
+  }else assert.equal(h.reads.length,1,"a read begun after transcript application has no transition debt");
+  assert.equal(h.visible()["codex-work-label"],"Idle");
+  assert.equal(h.api.state().display.available,true);
+  assert.match(h.visible()["codex-duration"],/^Since fork · Working 3s/);
+  assert.match(h.visible()["codex-duration"],/Partial timing/);
+  assert.doesNotMatch(h.visible()["codex-duration"],/Update unavailable/);
+  assert.equal([...h.timers.values()].at(-1).delay,30000);
+  assert.equal(h.context.dispatchReadReady,true,"display recovery does not change successful transcript admission");
+ }
+});
+
+test("initial stale or wrong-turn idle and genuine failures retry in five seconds without hiding warnings",async(t)=>{
+ for(const pi of [false,true])for(const kind of ["stale","wrong-turn","failure"]){
+  const h=activityPage({pi});t.after(()=>h.context.pageReads.pause());const options=h.mountSync();
+  const first=h.api.refresh(true),transcript=options.read(new AbortController().signal);
+  h.transcriptReads[0].resolve({threadId:"thread-1",latestTurnId:"turn-1",status:"idle"});
+  options.apply(await transcript,{isCurrent:()=>true});options.onStateChange({status:"connected"});
+  const idle={currentState:"idle",latestTurnStatus:"completed",completedAtMs:99000};
+  const old=()=>h.snapshot({...idle,...(kind==="stale"?{stale:true}:{currentTurnId:"turn-old"})});
+  h.setTime(100100);
+  if(kind==="failure")h.reads[0].reject(Error("fixture 503"));else h.reads[0].resolve(old());
+  await first;
+  if(kind!=="failure"){
+   assert.equal(h.reads.length,2,"initial transition gets its single follow-up");
+   const following=h.api.state().read.promise;h.reads[1].resolve(old());await following;
+  }
+  assert.equal(h.visible()["codex-work-label"],"Activity unavailable");
+  if(kind!=="failure"){
+   assert.equal(h.visible()["codex-work-elapsed"],"Timing update unavailable");
+   assert.match(h.visible()["codex-duration"],/Update unavailable/);
+  }
+  assert.equal([...h.timers.values()].at(-1).delay,5000,"unusable HTTP200 idle cannot select 30s");
+  const count=h.reads.length,recoveryAt=kind==="failure"?105000:105100;
+  h.setTime(recoveryAt-1);await h.api.refresh();
+  assert.equal(h.reads.length,count,"local throttle uses the same five-second predicate");
+  const [id,timer]=[...h.timers.entries()].at(-1);assert.equal(timer.delay,1);
+  h.setTime(recoveryAt);h.timers.delete(id);timer.fn();
+  assert.equal(h.reads.length,count+1,"recovery is requested after five seconds, not thirty");
+  const recovering=h.api.state().read.promise;h.api.update();
+  assert.equal(h.visible()["codex-work-label"],"Activity unavailable","pending retry cannot conceal failed evidence");
+  h.reads[count].resolve(h.snapshot(idle));await recovering;
+  assert.equal(h.visible()["codex-work-label"],"Idle");
+  assert.doesNotMatch(h.visible()["codex-duration"],/Update unavailable/);
+  assert.equal([...h.timers.values()].at(-1).delay,30000);
+ }
+});
+
+test("coherent idle uses thirty seconds for both scheduling and local throttling",async(t)=>{
+ for(const pi of [false,true]){
+  const h=activityPage({pi});t.after(()=>h.context.pageReads.pause());
+  h.api.transcript({threadId:"thread-1",latestTurnId:"turn-1",status:"idle"});
+  let reading=h.api.refresh(true);h.reads[0].resolve(h.snapshot({currentState:"idle",latestTurnStatus:"completed"}));await reading;
+  assert.equal([...h.timers.values()].at(-1).delay,30000);
+  h.setTime(129999);await h.api.refresh();assert.equal(h.reads.length,1);
+  const [id,timer]=[...h.timers.entries()].at(-1);assert.equal(timer.delay,1);
+  h.setTime(130000);h.timers.delete(id);timer.fn();reading=h.api.state().read.promise;
+  assert.equal(h.reads.length,2);
+  h.reads[1].resolve(h.snapshot({currentState:"idle",latestTurnStatus:"completed"}));await reading;
+  assert.equal(h.visible()["codex-work-label"],"Idle");
+ }
+});
+
 test("unloaded idle recovery displays fresh timing without resuming execution",async(t)=>{
  for(const terminal of ["completed","failed","interrupted"]){
   const h=activityPage();t.after(()=>h.context.pageReads.pause());
@@ -613,7 +700,7 @@ test("unloaded display rejects stale timing, missing turn evidence and obsolete 
  }
  let reading=h.api.refresh(true);h.reads.at(-1).resolve(idle);await reading;
  assert.equal(h.visible()["codex-work-label"],"Idle");
- h.setTime(120000);h.api.update();assert.equal(h.visible()["codex-work-label"],"Activity unavailable");
+ h.setTime(100000+h.context.refreshPolicy.activityIdleFreshMs+1);h.api.update();assert.equal(h.visible()["codex-work-label"],"Activity unavailable");
  h.api.transcript({...transcript,status:"active"});h.api.transcript(transcript);
  h.context.threadStatusBadge.recovery(proof,{state:"idle"});
  reading=h.api.refresh(true);h.reads.at(-1).resolve(idle);await reading;

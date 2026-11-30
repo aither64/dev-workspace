@@ -57,14 +57,17 @@ of this display.
 
 Each accepted transcript turn or status transition requests fresh activity.
 If an older activity read is pending, one follow-up reads the latest transition.
-Ordinary transcript item updates do not add reads. While an active transcript
-disagrees with retained idle activity, refreshes use the active cadence.
-Subscription events invalidate cached idle activity while preserving its totals
-and observation time. Active snapshots retain their normal refresh cadence during
-ordinary output updates. Event refreshes coalesce behind the existing per-thread gate
-and one-second minimum cycle. An event received during a read keeps the cache
-invalidated for the next read. Failed reads retain their retry backoff. Invalidated
-or failed data stays stale until a successful current observation replaces it.
+Ordinary transcript item updates do not add reads. The page uses the 30-second
+refresh interval only when fresh activity and the current transcript agree that
+the thread is idle. Stale, unavailable or mismatched activity retries every five
+seconds. Subscription events invalidate cached idle activity while preserving its
+totals and observation time. Active snapshots retain their normal refresh cadence
+during ordinary output updates. If an event invalidates idle activity before the
+one-second minimum refresh interval has elapsed, the request waits for the
+remaining time and rechecks the current selection before reading. Cancellation
+ends the wait. An event received during a read keeps the cache invalidated for
+the next read. Failed reads keep their existing retry backoff. Invalidated or
+failed data stays stale until a successful current observation replaces it.
 
 An unloaded conversation can show idle timing when recovery has verified the
 selected thread as idle and fresh activity agrees with its recorded turn.

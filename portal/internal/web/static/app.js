@@ -5264,7 +5264,7 @@
     }
     if (!interactive && activitySnapshot) return Promise.resolve();
     if (activityRead?.isCurrent() && activityRead.displayBinding === activityDisplayBinding()) return activityRead.promise;
-    const interval = () => activityAvailable && activitySnapshot?.currentState === "idle" && latestThreadPayload?.status !== "active" ?
+    const interval = () => currentActivityDisplay().available && activitySnapshot?.currentState === "idle" && latestThreadPayload?.status !== "active" ?
       refreshPolicy.activityIdleMs : refreshPolicy.activityActiveMs;
     const elapsed = Date.now() - lastActivityReadAt;
     if (!force && elapsed < interval()) {

@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/aither64/codex-web/codex"
@@ -588,50 +589,171 @@ func (o *invalidatingActivityObserver) ReadActivity(ctx context.Context, thread 
 	return snapshot, err
 }
 
+func TestActivityIdleInvalidationWaitsForFloorAndSharesRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		observer := &invalidatingActivityObserver{budgetActivityObserver: &budgetActivityObserver{testActivityObserver: &testActivityObserver{read: make(chan string, 8)}, state: "idle"}}
+		monitor := &activityMonitor{observer: observer}
+		if _, err := monitor.ReadActivity(context.Background(), "thread-1"); err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		time.Sleep(250 * time.Millisecond)
+		monitor.invalidateSnapshot("thread-1")
+		type result struct {
+			value codex.ActivitySnapshot
+			err   error
+		}
+		results := make(chan result, 2)
+		for range 2 {
+			go func() {
+				value, err := monitor.ReadActivity(context.Background(), "thread-1")
+				results <- result{value, err}
+			}()
+		}
+		synctest.Wait()
+		if len(results) != 0 || len(observer.read) != 1 || len(monitor.readSlots) != 1 {
+			t.Fatal("dirty idle returned stale, read early or used duplicate global slots")
+		}
+		// These operations need readMu: the pending floor must release it.
+		if !monitor.invalidateSnapshot("thread-1") {
+			t.Fatal("event during the wait was not retained")
+		}
+		value, err := monitor.ReadActivity(context.Background(), "unrelated-thread")
+		if err != nil || value.Stale {
+			t.Fatal("pending floor blocked an unrelated thread", err)
+		}
+		time.Sleep(749 * time.Millisecond)
+		synctest.Wait()
+		if len(results) != 0 || len(observer.read) != 2 {
+			t.Fatal("read bypassed remaining floor")
+		}
+		time.Sleep(time.Millisecond)
+		synctest.Wait()
+		for range 2 {
+			got := <-results
+			if got.err != nil || got.value.Stale || got.value.WorkingMS != 17 || got.value.ObservedAtMS != 10 {
+				t.Fatalf("current refresh lost freshness/totals: %#v %v", got.value, got.err)
+			}
+		}
+		if time.Since(start) != time.Second || len(observer.read) != 3 || monitor.snapshotInvalidated("thread-1") {
+			t.Fatal("wait restarted, duplicated native read or lost wait-time generation")
+		}
+		if len(monitor.readSlots) != 0 || len(monitor.readGates) != 0 {
+			t.Fatal("completed readers retained budgets")
+		}
+	})
+}
+
+func TestActivityIdleFloorCancellationAndAdmissionRecheck(t *testing.T) {
+	for _, mode := range []string{"cancel", "admission", "backoff"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				observer := &budgetActivityObserver{testActivityObserver: &testActivityObserver{read: make(chan string, 4)}, state: "idle"}
+				monitor := &activityMonitor{observer: observer}
+				if _, err := monitor.ReadActivity(context.Background(), "thread-1"); err != nil {
+					t.Fatal(err)
+				}
+				monitor.invalidateSnapshot("thread-1")
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				admitted := true
+				var value codex.ActivitySnapshot
+				var readErr error
+				done := make(chan struct{})
+				go func() {
+					release, err := monitor.acquireRead(ctx, "thread-1")
+					if err != nil {
+						readErr = err
+						close(done)
+						return
+					}
+					defer release()
+					defer close(done)
+					value, readErr = monitor.readSnapshotValidated(ctx, "thread-1", false, func() error {
+						if !admitted {
+							return errors.New("current selection changed")
+						}
+						return nil
+					}, nil)
+				}()
+				synctest.Wait()
+				select {
+				case <-done:
+					t.Fatal("dirty read did not remain pending")
+				default:
+				}
+				if len(observer.read) != 1 {
+					t.Fatal("dirty read observed before its floor")
+				}
+				switch mode {
+				case "cancel":
+					cancel()
+				case "admission":
+					admitted = false
+					time.Sleep(time.Second)
+				case "backoff":
+					monitor.readMu.Lock()
+					monitor.failures = map[string]activityReadFailure{"thread-1": {count: 1, retryAt: time.Now().Add(10 * time.Second), err: errors.New("native failure")}}
+					monitor.readMu.Unlock()
+					time.Sleep(time.Second)
+				}
+				synctest.Wait()
+				<-done
+				if mode == "backoff" {
+					if readErr != nil || !value.Stale || monitor.failures["thread-1"].count != 1 {
+						t.Fatal("wait erased genuine failure/backoff", readErr)
+					}
+				} else if readErr == nil || mode == "cancel" && !errors.Is(readErr, context.Canceled) {
+					t.Fatal("wait ignored cancellation/current selection", readErr)
+				}
+				if len(observer.read) != 1 || len(monitor.readSlots) != 0 || len(monitor.readGates) != 0 {
+					t.Fatal("rejected wait read native state or retained budgets")
+				}
+			})
+		})
+	}
+}
+
 func TestActivityEventInvalidationCoalescesWithoutLosingReadRacesOrBackoff(t *testing.T) {
-	base, elapsed := time.Now(), time.Duration(0)
-	observer := &invalidatingActivityObserver{budgetActivityObserver: &budgetActivityObserver{testActivityObserver: &testActivityObserver{read: make(chan string, 8)}, state: "idle"}}
-	monitor := &activityMonitor{observer: observer, clock: func() time.Time { return base.Add(elapsed) }}
-	read := func(wantStale bool, wantReads int) {
-		t.Helper()
-		value, err := monitor.ReadActivity(context.Background(), "thread-1")
-		if err != nil || value.Stale != wantStale || value.WorkingMS != 17 || value.ObservedAtMS != 10 {
-			t.Fatalf("snapshot freshness/totals changed: %#v %v", value, err)
+	synctest.Test(t, func(t *testing.T) {
+		observer := &invalidatingActivityObserver{budgetActivityObserver: &budgetActivityObserver{testActivityObserver: &testActivityObserver{read: make(chan string, 8)}, state: "idle"}}
+		monitor := &activityMonitor{observer: observer}
+		read := func(wantStale bool, wantReads int) {
+			t.Helper()
+			value, err := monitor.ReadActivity(context.Background(), "thread-1")
+			if err != nil || value.Stale != wantStale || value.WorkingMS != 17 || value.ObservedAtMS != 10 {
+				t.Fatalf("snapshot freshness/totals changed: %#v %v", value, err)
+			}
+			if got := len(observer.read); got != wantReads {
+				t.Fatalf("native reads = %d, want %d", got, wantReads)
+			}
 		}
-		if got := len(observer.read); got != wantReads {
-			t.Fatalf("native reads = %d, want %d", got, wantReads)
+		read(false, 1)
+		monitor.invalidateSnapshot("thread-1")
+		monitor.invalidateSnapshot("thread-1")
+		observer.duringRead = func() { monitor.invalidateSnapshot("thread-1") }
+		read(true, 2) // An event during the native read still needs a later read.
+		if !monitor.snapshotInvalidated("thread-1") {
+			t.Fatal("older read consumed a newer event")
 		}
-	}
-	read(false, 1)
-	monitor.invalidateSnapshot("thread-1")
-	monitor.invalidateSnapshot("thread-1")
-	elapsed = 500 * time.Millisecond
-	read(true, 1) // Repeated events preserve the same values and one-second floor.
-	elapsed = time.Second
-	observer.state = "working"
-	observer.duringRead = func() { monitor.invalidateSnapshot("thread-1") }
-	read(true, 2) // An event during this native read still needs a later read.
-	if !monitor.snapshotInvalidated("thread-1") {
-		t.Fatal("older read consumed a newer event")
-	}
-	elapsed = 1500 * time.Millisecond
-	read(true, 2)
-	elapsed = 2 * time.Second
-	observer.duringRead = nil
-	read(false, 3)
-	if monitor.snapshotInvalidated("thread-1") {
-		t.Fatal("successful current read did not satisfy its invalidation")
-	}
-	monitor.invalidateSnapshot("thread-1")
-	elapsed = 7 * time.Second
-	observer.fail = true
-	read(true, 4)
-	monitor.invalidateSnapshot("thread-1")
-	elapsed = 7500 * time.Millisecond
-	observer.fail = false
-	read(true, 4) // New events cannot erase a genuine failure's retry backoff.
-	elapsed = 9500 * time.Millisecond
-	read(false, 5)
+		observer.duringRead = nil
+		read(false, 3)
+		if monitor.snapshotInvalidated("thread-1") {
+			t.Fatal("successful current read did not satisfy its invalidation")
+		}
+		monitor.invalidateSnapshot("thread-1")
+		observer.fail = true
+		read(true, 4)
+		monitor.invalidateSnapshot("thread-1")
+		observer.fail = false
+		before := time.Now()
+		read(true, 4) // New events cannot erase a genuine failure's retry backoff.
+		if !time.Now().Equal(before) {
+			t.Fatal("genuine backoff waited for the event floor")
+		}
+		time.Sleep(3 * time.Second)
+		read(false, 5)
+	})
 }
 
 func TestActivityActiveOutputEventsKeepFreshSnapshotAndNormalReadBudget(t *testing.T) {
