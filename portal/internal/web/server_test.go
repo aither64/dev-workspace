@@ -4339,7 +4339,7 @@ func TestMonitorTranscriptNativeHistoryHTTP(t *testing.T) {
 			t.Fatalf("%s: %d %s", path, response.Code, response.Body.String())
 		}
 		entry := transcript.Entries[0]
-		if entry.Kind != "userMessage" || entry.Text != text || entry.ClientUserMessageID != "original" || entry.ClientUserMessageDigest != "digest" || entry.Activity == nil || entry.Activity.Status != "passed" || entry.DisplayText == nil || strings.Contains(*entry.DisplayText, monitorOutcomePrefix) || entry.Details != text {
+		if entry.Kind != "userMessage" || entry.Text != text || entry.ClientUserMessageID != "original" || entry.ClientUserMessageDigest != "digest" || entry.Activity == nil || entry.Activity.Action != "monitorOutcome" || entry.Activity.Status != "passed" || entry.DisplayText == nil || strings.Contains(*entry.DisplayText, monitorOutcomePrefix) || entry.Details != text {
 			t.Fatal("full/live/older-page notification changed canonical input or lost presentation", entry)
 		}
 	}

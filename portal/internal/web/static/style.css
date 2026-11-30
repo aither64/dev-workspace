@@ -307,6 +307,7 @@ a.icon-button { display: inline-flex; align-items: center; justify-content: cent
 .message.markdown table { width: 100%; border-collapse: collapse; }
 .message.markdown th, .message.markdown td { border: 1px solid var(--line); padding: .45rem .55rem; text-align: left; }
 .message.event { color: var(--muted); border: 1px solid var(--line); font-family: ui-monospace, monospace; font-size: .78rem; }
+.message.monitor-outcome { color: var(--text); border: 1px solid #355f86; background: #162b45; }
 .message details { min-width: 0; }
 .message details > summary { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; cursor: pointer; }
 .message details[open] > summary { overflow: visible; white-space: pre-wrap; }
@@ -641,7 +642,7 @@ button.icon-button:focus-visible { outline: 2px solid var(--accent); outline-off
 .monitor-indicator { font-size: .8rem; overflow-wrap: anywhere; }
 .monitor-activity { display: flex; flex: 1; min-width: 0; }
 .monitor-activity:has(.monitor-indicator:not([hidden])) #codex-work-label { flex: 0 1 auto; }
-.monitor-activity .monitor-indicator { flex: 0 1 auto; }
+.monitor-activity .monitor-indicator { flex: 0 1 auto; white-space: pre-wrap; }
 [data-monitor-history] { margin-top: 1rem; }
 @media (max-width: 700px) {
   .monitor-table { min-width: 600px; }

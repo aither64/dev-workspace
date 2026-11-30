@@ -153,7 +153,7 @@ func presentMonitorTranscriptEntry(entry *codex.TranscriptEntry) {
 	}
 	if view, ok := parseMonitorTranscript(entry.Text); ok {
 		entry.Summary, entry.DisplayText, entry.Details = view.summary, &view.body, entry.Text
-		entry.Activity = &codex.TranscriptActivity{Status: view.outcome}
+		entry.Activity = &codex.TranscriptActivity{Action: "monitorOutcome", Status: view.outcome}
 		if view.url != "" {
 			entry.Activity.Links = []codex.ActivityLink{{URL: view.url, Title: "View workflow run"}}
 		}
@@ -166,7 +166,7 @@ func presentPiMonitorTranscriptEntry(entry *backend.TranscriptEntry) {
 	}
 	if view, ok := parseMonitorTranscript(entry.Text); ok {
 		entry.Summary, entry.DisplayText, entry.Details = view.summary, &view.body, entry.Text
-		entry.Activity = &backend.TranscriptActivity{Status: view.outcome}
+		entry.Activity = &backend.TranscriptActivity{Action: "monitorOutcome", Status: view.outcome}
 		if view.url != "" {
 			entry.Activity.Links = []backend.ActivityLink{{URL: view.url, Title: "View workflow run"}}
 		}

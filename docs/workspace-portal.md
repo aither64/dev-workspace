@@ -2021,11 +2021,12 @@ controls, wake behavior or persisted schema.
 ### Monitor notification presentation
 
 Runtime monitor notifications appear in Activity and All with a readable result
-and expandable Details. Messages excludes these notifications. Copy returns the
-complete original notification. The exact runtime envelope is a display hint, so
-a pasted valid envelope receives the same formatting. Malformed notifications
-and ordinary JSON keep their existing display. These results do not establish
-notification acceptance or worker resumption.
+and expandable Details. Monitor results use a blue background. Messages excludes
+these notifications. Copy returns the complete original notification. The exact
+runtime envelope is a display hint, so a pasted valid envelope receives the same
+formatting. Malformed notifications and ordinary JSON keep their existing
+display. These results do not establish notification acceptance or worker
+resumption.
 
 ### Monitor reporting helper compatibility
 

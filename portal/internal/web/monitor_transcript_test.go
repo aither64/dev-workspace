@@ -60,6 +60,9 @@ func TestMonitorTranscriptProjection(t *testing.T) {
 			neutral := backend.TranscriptEntry{Kind: "userMessage", Text: text, TurnID: "turn", ItemID: "item", ClientUserMessageID: "input", ClientUserMessageDigest: "digest", Timestamp: native.Timestamp, Attachments: []backend.Attachment{{ID: "attachment"}}}
 			presentMonitorTranscriptEntry(&native)
 			presentPiMonitorTranscriptEntry(&neutral)
+			if native.Activity == nil || neutral.Activity == nil || native.Activity.Action != "monitorOutcome" || neutral.Activity.Action != "monitorOutcome" {
+				t.Fatal("monitor semantic action missing from native/Pi projection")
+			}
 			if native.Kind != "userMessage" || native.Text != text || native.ItemID != "item" || native.ClientUserMessageID != "input" || native.ClientUserMessageDigest != "digest" || native.TurnID != "turn" || native.Timestamp != neutral.Timestamp || len(native.Attachments) != 1 || len(neutral.Attachments) != 1 || native.Details != text || neutral.Details != text || native.DisplayText == nil || neutral.DisplayText == nil || *native.DisplayText != *neutral.DisplayText || native.Activity.Status != neutral.Activity.Status {
 				t.Fatal("canonical identity or backend parity changed")
 			}
@@ -125,17 +128,27 @@ func TestMonitorTranscriptSharedConsumer(t *testing.T) {
 	}
 	asset := httptest.NewRecorder()
 	s.Handler().ServeHTTP(asset, httptest.NewRequest("GET", "/codex/assets/conversation.js", nil))
-	input, _ := json.Marshal(map[string]any{"source": asset.Body.String(), "entries": entries})
+	appSource, _ := assets.ReadFile("static/app.js")
+	css, _ := assets.ReadFile("static/style.css")
+	input, _ := json.Marshal(map[string]any{"source": asset.Body.String(), "appSource": string(appSource), "css": string(css), "entries": entries})
 	script := `const assert=require("node:assert/strict"),fs=require("node:fs");
-const {source,entries}=JSON.parse(fs.readFileSync(0,"utf8"));
+const input=JSON.parse(fs.readFileSync(0,"utf8")),{source,appSource,entries}=input;
+function consumer(source,appSource){
 const start=source.indexOf("function createElement("),end=source.indexOf("// Copy source fields",start);
 const copyStart=source.indexOf("export function transcriptEntryCopyText("),copyEnd=source.indexOf("export function createCopyButton(",copyStart);
-assert(start>=0&&end>start&&copyStart>=0&&copyEnd>copyStart);
-const shared=new Function(source.slice(start,end).replaceAll("export ","")+source.slice(copyStart,copyEnd).replaceAll("export ","")+"return {transcriptEntryVisible,createTranscriptActivity,transcriptEntryCopyText}")();
-class Element {constructor(name){this.name=name;this.children=[];this.textContent="";this.attributes={};}get childNodes(){return this.children;}setAttribute(k,v){this.attributes[k]=v;}append(...nodes){this.children.push(...nodes);}all(){return [this,...this.children.flatMap(n=>n.all())];}}
-global.document={createElement:name=>new Element(name)};
+const appendStart=appSource.indexOf("  const appendMessage = ("),appendEnd=appSource.indexOf("\n  const renderTranscriptEntries =",appendStart);
+if(!(start>=0&&end>start&&copyStart>=0&&copyEnd>copyStart&&appendStart>=0&&appendEnd>appendStart))throw new Error("Actual consumer anchors missing");
+const shared=new Function(source.slice(start,end).replaceAll("export ","")+source.slice(copyStart,copyEnd).replaceAll("export ","")+"return {transcriptEntryPresentation,transcriptEntryVisible,createTranscriptActivity,transcriptEntryCopyText}")();
+const append=new Function("conversationAssets","transcriptEntryPresentation","transcriptDisplayKey","renderMessageMarkdown",
+ appSource.slice(appendStart,appendEnd)+";return appendMessage;")(shared,shared.transcriptEntryPresentation,()=>"fixture",(el,{text})=>{el.textContent=text;});
+return {...shared,append:entry=>append(entry,0,[],new Map(),true)};
+}
+class Element {constructor(name){this.name=name;this.children=[];this.textContent="";this.attributes={};this.dataset={};this.nodeType=1;this.className="";this.classList={add:name=>{this.className+=" "+name;}};}get childNodes(){return this.children;}setAttribute(k,v){this.attributes[k]=v;}append(...nodes){this.children.push(...nodes);}all(){return [this,...this.children.flatMap(n=>n.all())];}matches(name){return this.name===name;}querySelectorAll(name){return this.all().slice(1).filter(n=>n.name===name);}querySelector(name){return this.querySelectorAll(name)[0]||null;}}
+global.document={createElement:name=>new Element(name)};global.Node={TEXT_NODE:3};
+const shared=consumer(source,appSource);
 for(const entry of entries){
  assert.equal(entry.kind,"userMessage");assert.equal(entry.clientUserMessageId,"original");assert.equal(entry.clientUserMessageDigest,"digest");
+ assert.equal(entry.activity.action,"monitorOutcome");
  for(const [filter,visible]of Object.entries({all:true,activity:true,messages:false,team:false}))assert.equal(shared.transcriptEntryVisible(entry,filter),visible);
  const body=shared.createTranscriptActivity(entry),nodes=body.all();
  assert(nodes.some(n=>n.textContent===entry.displayText));assert(!nodes.some(n=>n.name==="p"&&n.textContent===entry.text));
@@ -145,10 +158,43 @@ for(const entry of entries){
  for(const link of links){assert.match(link.attributes.href,/^https:\/\/github.com\/owner\/project\/actions\/runs\/34\/attempts\/2$/);assert.equal(link.attributes.rel,"noopener noreferrer");}
  if(entry.summary==="CI monitor")assert.match(entry.displayText,/^(?:Update\n)?other-ci\n/);
  assert.equal(entry.details,entry.text);
-}`
+ const mounted=shared.append(entry);assert.equal(mounted.className,"message event monitor-outcome");
+ assert(mounted.all().some(n=>n.name==="pre"&&n.textContent===entry.text));
+}
+const ordinary=[{kind:"userMessage",text:"Ordinary request"},{kind:"userMessage",text:'{"outcome":"passed"}'},
+ {kind:"userMessage",text:"Monitoring operation outcome (runtime-owned):\n\n{}"},
+ {kind:"toolResult",text:"Other activity",activity:{status:"completed"}}];
+for(const entry of ordinary)assert(!shared.append(entry).className.includes("monitor-outcome"));
+if(process.env.PORTAL_BROWSER_TEST==="1") (async()=>{
+ const {chromium}=require("@playwright/test"),browser=await chromium.launch({headless:true,channel:"chromium"});
+ try{
+  const page=await browser.newPage({viewport:{width:1365,height:900}});
+  await page.setContent("<style>"+input.css+"</style>");
+  await page.evaluate(({factory,input,ordinary})=>{
+   const api=new Function("return ("+factory+")")()(input.source,input.appSource);
+   for(const entry of [...input.entries,...ordinary])document.body.append(api.append(entry));
+   const asUser=document.querySelector(".monitor-outcome").cloneNode(true);asUser.classList.remove("event");asUser.classList.add("user");document.body.append(asUser);
+  },{factory:consumer.toString(),input,ordinary});
+  for(const width of [1365,390]){
+   await page.setViewportSize({width,height:900});
+   const colors=await page.evaluate(()=>[...document.querySelectorAll(".message")].map(e=>{
+    const s=getComputedStyle(e);return {monitor:e.classList.contains("monitor-outcome"),user:e.classList.contains("user"),background:s.backgroundColor,color:s.color,border:s.borderTopColor,width:e.getBoundingClientRect().width};
+   }));
+   const luminance=color=>{const c=color.match(/[\d.]+/g).slice(0,3).map(v=>{v=Number(v)/255;return v<=.04045?v/12.92:((v+.055)/1.055)**2.4;});return c[0]*.2126+c[1]*.7152+c[2]*.0722;};
+   for(const c of colors){
+    if(c.monitor){assert.equal(c.background,"rgb(22, 43, 69)");assert.equal(c.border,"rgb(53, 95, 134)");assert(c.width<=width);assert((luminance(c.color)+.05)/(luminance(c.background)+.05)>=4.5);}
+    else if(c.user)assert.equal(c.background,"rgb(24, 51, 40)");
+    else assert.notEqual(c.background,"rgb(22, 43, 69)");
+   }
+   console.log("M4 rendered colors/contrast passed at "+width+"px for "+colors.length+" actual append results");
+  }
+ }finally{await browser.close();}
+})().catch(error=>{console.error(error);process.exitCode=1;});`
 	command := exec.Command("node", "-e", script)
 	command.Stdin = strings.NewReader(string(input))
 	if output, err := command.CombinedOutput(); err != nil {
 		t.Fatalf("shipped shared monitor consumer: %v\n%s", err, output)
+	} else if len(output) != 0 {
+		t.Log(string(output))
 	}
 }

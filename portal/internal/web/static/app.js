@@ -5878,6 +5878,7 @@
     const element = document.createElement("div");
     const activityElement = conversationAssets.createTranscriptActivity(entry);
     element.className = `message ${kind}`;
+    if (entry.activity?.action === "monitorOutcome") element.classList.add("monitor-outcome");
     element.dataset.transcriptEntryKey = entryKey;
     if (entry.kind === "error") {
       appendError(element, entry, entryKey, disclosureStates);

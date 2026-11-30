@@ -1287,7 +1287,7 @@ func TestPiTranscriptUsesSharedSanitizedMarkdownForFullPageAndLive(t *testing.T)
 			t.Fatal("existing metadata or ordinary message changed")
 		}
 		projectedMonitor := transcript.Entries[len(transcript.Entries)-1]
-		if projectedMonitor.Activity == nil || projectedMonitor.Activity.Status != "passed" || projectedMonitor.Text != monitor || projectedMonitor.ClientUserMessageDigest != piruntime.MessageDigest(monitor) || projectedMonitor.DisplayText == nil || projectedMonitor.Details != monitor {
+		if projectedMonitor.Activity == nil || projectedMonitor.Activity.Action != "monitorOutcome" || projectedMonitor.Activity.Status != "passed" || projectedMonitor.Text != monitor || projectedMonitor.ClientUserMessageDigest != piruntime.MessageDigest(monitor) || projectedMonitor.DisplayText == nil || projectedMonitor.Details != monitor {
 			t.Fatal("Pi full/live monitor projection lost identity or presentation")
 		}
 		input, err := json.Marshal(map[string]any{"source": asset.Body.String(), "entries": transcript.Entries})
