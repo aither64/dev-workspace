@@ -2447,6 +2447,10 @@ func (s *Server) sessionAPIForSummary(
 		s.teamStatsAPI(w, r, summary)
 		return
 	}
+	if len(parts) == 2 && parts[1] == "monitors" {
+		s.monitorViewAPI(w, r, summary)
+		return
+	}
 	if len(parts) == 2 && parts[1] == "communication" {
 		s.communicationAPI(w, r, summary, invocation...)
 		return

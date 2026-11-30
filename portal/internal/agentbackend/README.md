@@ -194,6 +194,16 @@ communication CLI. A native `session_communication` tool would require a separat
 update to the retained tool policy and its upgrade path. Transcript display
 changes do not add that capability.
 
+### Monitor inventory
+
+Monitor inventory reads use the common projection and current
+session/conversation admission. Pi exposes retained source, result and
+notification facts. Its utility controller has no passive live-activity read,
+so `health.supported` and `effective` are false. Lookup or an accepted submission
+cannot establish current execution; viewing an inventory must not call `Bind`
+or `Load`. See [monitor inventory](../../../docs/workspace-portal.md#read-only-monitor-inventory)
+for the shared read contract.
+
 ### Adding or removing a backend
 
 Implement the existing identity and optional operation contracts needed by the

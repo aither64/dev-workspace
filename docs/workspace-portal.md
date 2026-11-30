@@ -1971,6 +1971,42 @@ package; there is no destructive down-conversion or automatic record deletion.
 Recovery stays forward-only and retains pending lifecycle and native submission
 obligations.
 
+### Read-only monitor inventory
+
+`GET /api/sessions/{slug}/monitors` returns a read-only inventory bound to the
+page's `X-Session-Observation` identity. Availability is `available`, `unavailable`
+or `unsupported`; an available inventory may be empty. Each item distinguishes
+its saved recipient, source, result and notification status from the observer's
+current activity.
+
+Resources → Monitors shows active monitors and those needing attention first,
+with completed monitors in an expandable section. Links beside conversation and
+Team status count monitors for that exact current recipient. Results awaiting
+notification appear separately as Result ready or Results ready.
+
+The session page shares one monitor read. It refreshes when the relevant section
+is first shown, on focus and every 15 seconds while that section is visible.
+Pausing the page or changing the selection aborts old reads. After 30 seconds
+without a successful snapshot, or after a failed read or page pause, the page
+marks retained rows as out of date and excludes them from the healthy monitoring
+count. If an older server lacks the route, the page shows monitor visibility as
+unsupported.
+
+Native and direct-CI monitors contribute to the monitoring count only when their
+saved recipient is the verified current recipient. A monitor saved for a previous
+recipient remains attached to that recipient. Direct CI health uses the last
+successful observation with a 60-second freshness budget; failed updates preserve
+the last known result. Native health uses cold reads of the exact saved utility
+and accepted turn. The read has a five-second total budget and at most four
+concurrent native probes. It does not load workers, poll GitHub, reconcile
+receipts or change monitor records.
+
+Pi records use the same projection for retained source, result and notification
+facts. Its utility lookup proves submission but cannot establish current
+activity, so live health is unsupported. A terminal result or accepted
+notification does not prove the recipient resumed. The inventory adds no
+controls, wake behavior or persisted schema.
+
 ### Monitor reporting helper compatibility
 
 The App Server can start `team_reporting` from a different package than
