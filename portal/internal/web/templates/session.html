@@ -7,7 +7,7 @@
   <meta name="style-nonce" content="{{.StyleNonce}}">
   <title>{{.Session.Slug}} · Workspace</title>
   <link rel="stylesheet" href="/codex/assets/conversation.css?v=13">
-  <link rel="stylesheet" href="/static/style.css?v=30">
+  <link rel="stylesheet" href="/static/style.css?v=31">
   <link rel="stylesheet" href="/codex/assets/uploads.css?v=3">
 </head>
 <body class="session-body" data-session="{{.Session.Slug}}" data-session-backend="{{.SessionBackend}}" data-conversation-scope="{{.ConversationScope}}" data-pi-team-scope="{{.PiTeamScope}}" data-pi-workflow="{{.PiWorkflow}}" data-session-observation="{{.Session.ObservationIdentity}}" data-thread-id="{{if .SelectedThreadID}}{{.SelectedThreadID}}{{else}}{{.Session.Codex.ThreadID}}{{end}}" data-root-thread-id="{{.Session.Codex.ThreadID}}" data-conversation-id="{{.ConversationID}}" data-selected-member="{{.SelectedMember}}" data-lifecycle-target-id="{{.LifecycleTargetID}}" data-target-identity-version="2" data-archived="{{.Session.Archived}}" data-interactive="{{.ConversationInteractive}}" data-execution-held="{{.ConversationHeld}}" data-lifecycle="{{.Session.Lifecycle}}" data-pending-lifecycle="{{.PendingLifecycle}}">
@@ -74,6 +74,7 @@
           <button id="resource-tab-clusters" type="button" class="quiet active" role="tab" aria-controls="clusters" aria-selected="true" tabindex="0" data-resource-tab="clusters">Clusters <span class="badge" data-resource-count="clusters" data-count-known="{{.ClusterCount.Known}}" data-count-value="{{.ClusterCount.Value}}" data-count-stale="{{.ClusterCount.Stale}}" data-count-observed-at="{{.ClusterCount.ObservedAt}}" title="{{.ClusterCount.Description "Clusters"}}" aria-label="{{.ClusterCount.Description "Clusters"}}"><span data-count-text>{{.ClusterCount.Display}}</span></span></button>
           <button id="resource-tab-reservations" type="button" class="quiet" role="tab" aria-controls="reservations" aria-selected="false" tabindex="-1" data-resource-tab="reservations">Reservations <span class="badge" data-resource-count="reservations" title="Held machines: count unavailable" aria-label="Held machines: count unavailable"><span data-count-text>?</span></span></button>
           <button id="resource-tab-services" type="button" class="quiet" role="tab" aria-controls="services" aria-selected="false" tabindex="-1" data-resource-tab="services">Services <span class="badge" data-resource-count="services" data-count-known="{{.ServiceCount.Known}}" data-count-value="{{.ServiceCount.Value}}" data-count-stale="{{.ServiceCount.Stale}}" data-count-observed-at="{{.ServiceCount.ObservedAt}}" title="{{.ServiceCount.Description "Services"}}" aria-label="{{.ServiceCount.Description "Services"}}"><span data-count-text>{{.ServiceCount.Display}}</span></span></button>
+          <button id="resource-tab-monitors" type="button" class="quiet" role="tab" aria-controls="monitors" aria-selected="false" tabindex="-1" data-resource-tab="monitors">Monitors</button>
         </div>
         <section id="clusters" class="resource-panel" role="tabpanel" aria-labelledby="resource-tab-clusters">{{template "clusters" .}}</section>
       <section id="reservations" class="resource-panel" hidden role="tabpanel" aria-labelledby="resource-tab-reservations">
@@ -84,6 +85,14 @@
         <div data-coordination data-coordination-session="{{.Session.Slug}}" data-coordination-observation="{{.Session.ObservationIdentity}}" class="coordination-layout">Loading reservations…</div>
       </section>
         <section id="services" class="resource-panel" role="tabpanel" aria-labelledby="resource-tab-services" hidden>{{template "services" .}}</section>
+        <section id="monitors" class="resource-panel" role="tabpanel" aria-labelledby="resource-tab-monitors" hidden>
+          <div class="section-heading"><h2>Monitors</h2></div>
+          <p class="muted">See registered monitors, their results and notification status.</p>
+          <p data-monitor-warning class="notice warning" role="status" hidden></p>
+          <p data-monitor-status class="muted" role="status">Loading monitors…</p>
+          <div data-monitor-current class="table-scroll" hidden></div>
+          <details data-monitor-history hidden><summary data-monitor-history-label>Completed monitors</summary><div data-monitor-completed class="table-scroll"></div></details>
+        </section>
       </section>
       <section id="settings" class="tab-panel" role="tabpanel" aria-labelledby="session-tab-settings">
         <div class="section-heading"><h2>Settings</h2></div>
@@ -186,7 +195,7 @@
         </section>
         {{if .ConversationInteractive}}<p id="queue-status" class="lane-status" role="status" hidden><span></span> <button id="queue-retry" type="button" class="quiet" hidden>Retry</button></p>{{end}}
         {{end}}
-        <div id="codex-work" class="codex-work" aria-live="polite" hidden><span id="codex-work-label">Working</span><span id="codex-work-counts"></span><time id="codex-work-elapsed"></time></div>
+        <div id="codex-work" class="codex-work" aria-live="polite" hidden><span class="monitor-activity"><span id="codex-work-label">Working</span><span data-monitor-indicator class="monitor-indicator" hidden></span></span><span id="codex-work-counts"></span><time id="codex-work-elapsed"></time></div>
         <button id="new-output" type="button" class="new-output" hidden>New output ↓</button>
         {{if .ConversationInteractive}}
         <section id="plan-actions" class="plan-actions" hidden>
@@ -336,7 +345,7 @@
       <div class="dialog-actions"><button type="button" class="quiet" data-dialog-close>Cancel</button><button type="submit" class="danger">Delete session</button></div>
     </form>
   </dialog>
-  <script src="/static/app.js?v=86" defer></script>
+  <script src="/static/app.js?v=88" defer></script>
   <script src="/static/session-attention-store.js?v=4" defer></script>
   <script src="/static/browser-notifications.js?v=6" defer></script>
   <script src="/static/session-attention.js?v=3" defer></script>
@@ -373,9 +382,9 @@
 {{end}}
 
 {{define "team-table-header"}}<thead><tr><th scope="col">Member</th><th scope="col">Activity</th><th scope="col" class="team-number">Sent</th><th scope="col" class="team-number">Received</th><th scope="col" class="team-number">Tools</th><th scope="col" class="team-number">Working</th><th scope="col" class="team-number">Waiting</th><th scope="col" class="team-number">Idle</th><th scope="col">Saved model/reasoning</th><th scope="col">Actions</th></tr></thead>{{end}}
-{{define "team-statistic-cells"}}<td><span data-team-metric="activity">Loading…</span><small class="team-coverage muted" tabindex="0" hidden>Partial</small></td><td class="team-number" data-team-metric="sent">-</td><td class="team-number" data-team-metric="received">-</td><td class="team-number" data-team-metric="tools">-</td><td class="team-number" data-team-metric="working">-</td><td class="team-number" data-team-metric="waiting">-</td><td class="team-number" data-team-metric="idle">-</td>{{end}}
+{{define "team-statistic-cells"}}<td><span data-team-metric="activity">Loading…</span><span data-monitor-indicator class="monitor-indicator" hidden></span><small class="team-coverage muted" tabindex="0" hidden>Partial</small></td><td class="team-number" data-team-metric="sent">-</td><td class="team-number" data-team-metric="received">-</td><td class="team-number" data-team-metric="tools">-</td><td class="team-number" data-team-metric="working">-</td><td class="team-number" data-team-metric="waiting">-</td><td class="team-number" data-team-metric="idle">-</td>{{end}}
 {{define "settings-edit-icon"}}<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="m15 5 4 4M4 20l4-1L20 7a2.8 2.8 0 0 0-4-4L4 15z"/></svg>{{end}}
 {{define "team-thread-id"}}{{if .}}<div class="team-thread"><code title="{{.}}">{{shortThread .}}</code><button type="button" class="quiet icon-button" data-copy data-copy-value="{{.}}" title="Copy thread ID" aria-label="Copy thread ID"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V4H4v12h4"/></svg></button><span class="copy-feedback visually-hidden" role="status"></span></div>{{end}}{{end}}
 {{define "team-member-row"}}
-<tr{{if .Stats}} data-team-stats="{{.Address}}"{{end}}><td>{{if .URL}}<a href="{{.URL}}"><code>{{.Address}}</code></a>{{else}}<code>{{.Address}}</code>{{end}}<small class="team-member-detail muted">{{.StateLabel}} · Saved: {{if eq .Access "workspace_write"}}Workspace write{{else if eq .Access "read_only"}}Read only{{else}}Access unrecorded{{end}}</small>{{template "team-thread-id" .Thread}}</td>{{if .Stats}}{{template "team-statistic-cells"}}{{else}}<td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td>{{end}}<td><div class="team-settings"><span data-team-settings-summary="{{.Address}}">{{if .Model}}{{.Model}} · {{.Effort}}{{else}}Loading settings…{{end}}</span><button type="button" class="quiet icon-button" data-team-settings="{{.Address}}" data-model="{{.Model}}" data-effort="{{.Effort}}" data-conversation-scope="{{.Scope}}" data-generation="{{.Generation}}" aria-label="Edit {{.Address}} settings" title="{{if .CanSettings}}Edit {{.Address}} settings{{else}}{{.SettingsReason}}{{end}}" aria-haspopup="dialog" aria-controls="team-settings-dialog"{{if not .CanSettings}} disabled{{end}}>{{template "settings-edit-icon"}}</button></div></td><td>{{if .CanRemove}}<button type="button" class="quiet team-action" data-team-remove="{{.Address}}">Remove</button>{{end}}{{if .CanRetry}}<button type="button" class="quiet team-action" data-team-retry="{{.Address}}">Retry</button>{{end}}</td></tr>
+<tr{{if .Stats}} data-team-stats="{{.Address}}" data-monitor-thread="{{.Thread}}"{{end}}><td>{{if .URL}}<a href="{{.URL}}"><code>{{.Address}}</code></a>{{else}}<code>{{.Address}}</code>{{end}}<small class="team-member-detail muted">{{.StateLabel}} · Saved: {{if eq .Access "workspace_write"}}Workspace write{{else if eq .Access "read_only"}}Read only{{else}}Access unrecorded{{end}}</small>{{template "team-thread-id" .Thread}}</td>{{if .Stats}}{{template "team-statistic-cells"}}{{else}}<td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td>{{end}}<td><div class="team-settings"><span data-team-settings-summary="{{.Address}}">{{if .Model}}{{.Model}} · {{.Effort}}{{else}}Loading settings…{{end}}</span><button type="button" class="quiet icon-button" data-team-settings="{{.Address}}" data-model="{{.Model}}" data-effort="{{.Effort}}" data-conversation-scope="{{.Scope}}" data-generation="{{.Generation}}" aria-label="Edit {{.Address}} settings" title="{{if .CanSettings}}Edit {{.Address}} settings{{else}}{{.SettingsReason}}{{end}}" aria-haspopup="dialog" aria-controls="team-settings-dialog"{{if not .CanSettings}} disabled{{end}}>{{template "settings-edit-icon"}}</button></div></td><td>{{if .CanRemove}}<button type="button" class="quiet team-action" data-team-remove="{{.Address}}">Remove</button>{{end}}{{if .CanRetry}}<button type="button" class="quiet team-action" data-team-retry="{{.Address}}">Retry</button>{{end}}</td></tr>
 {{end}}

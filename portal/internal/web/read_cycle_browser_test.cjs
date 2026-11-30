@@ -312,7 +312,7 @@ function historyLane({gap = true, citationsPending = false} = {}) {
   const retained = {rows: [{node: {}}], olderCursor: "older-1", repairCursor: "repair-1", repairVersion: 1,
     hasOlder: true, gap, citationsPending};
   const draft = {message: "Unsent draft", attachments: ["upload-1"]};
-  const context = {AbortController, DOMException, document: {hidden: false, getElementById: id => elements.get(id)},
+  const context = {AbortController, DOMException, monitorView: null, document: {hidden: false, getElementById: id => elements.get(id)},
     setTimeout: (fn, delay) => {timers.set(++timerID, {fn, delay}); return timerID;}, clearTimeout: id => timers.delete(id),
     refreshPolicy: {transcriptDeadlineMs: 35000, historyPageMs: 40, retryInitialMs: 2000, retryMaxMs: 30000},
     transcriptHistory: retained, pagingUnavailable: false, currentThreadId: "thread-1", draft,

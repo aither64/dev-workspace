@@ -1918,9 +1918,11 @@
   let reconcilePiPendingMessages = async () => {};
   let bindMessageComposer = () => {}, deactivateMessageComposer = () => {};
   let piLiveEntries = [], clearPiLiveDisplay = () => {};
+  let monitorView = null;
   const invalidatePiConversation = () => {
     if (!piBackend) return;
     consumePiIdle(); piPageScope.invalidate(); completionRefreshMarker = ""; deactivateMessageComposer(); piWorkflows?.destroy();
+    monitorView?.selectionChanged();
     piLiveEntries = []; clearPiLiveDisplay();
     composerReady = false; interactive = false; executionHeld = true;
   };
@@ -4520,6 +4522,26 @@
   if (artifactList) { updateFileControls(); resumeFiles(); }
 
   const pageReads = createReadScope();
+  if (document.getElementById("monitors")) {
+    const monitorGeneration = () => piBackend ? document.querySelector(
+      `[data-team-settings="${selectedMember || "lead"}"]`)?.dataset.generation || "" : "";
+    const monitorRequest = piBackend ? (path, options = {}) => {
+      const headers = new Headers(options.headers);
+      headers.set("X-Workspace-Pi-Generation", monitorGeneration());
+      return createRequest(piPageScope.fetch)(path, {...options, headers});
+    } : request;
+    void import("/static/monitors.mjs?v=1").then(({mountMonitors}) => {
+      monitorView = mountMonitors({slug, request: monitorRequest,
+        reads: pageReads, createNotice: conversationAssets.createRefreshNotice,
+        selection: () => ({observation: body.dataset.sessionObservation || "", member: selectedMember,
+          threadId: currentThreadId, current: client.isCurrentConversation(),
+          scope: piPageScope.scope, generation: monitorGeneration()}),
+      });
+    }).catch(() => {
+      const warning = document.querySelector("[data-monitor-warning]");
+      warning.hidden = false; warning.textContent = "Monitor visibility could not be loaded. Reload the page to try again.";
+    });
+  }
   let pageLeaving = false, pauseTiming = () => {}, resumeTiming = () => {}, resumeHistory = () => {};
   let pauseConversationReads = () => {}, resumeConversationReads = () => {};
   let repositoryReview = null;
@@ -4698,6 +4720,7 @@
           const removedOpen = teamStatus.querySelector(".removed-members")?.open || false;
           const addForm = teamStatus.querySelector('[data-direct-team-form][data-action="add"]');
           teamStatus.innerHTML = payload.teamHTML;
+          monitorView?.selectionChanged();
           if (addForm) teamStatus.querySelector('[data-direct-team-form][data-action="add"]')?.replaceWith(addForm);
           lastTeamHTML = payload.teamHTML;
           applyTeamCount(payload.teamCount);
@@ -4761,12 +4784,13 @@
     pageReads.pause(); pauseFiles(); clearTimeout(detailsTimer); detailsTimer = null;
     pauseConversationReads();
     teamStatsReceivedAt = 0;
-    repositoryReview?.suspend(); pauseTiming();
+    repositoryReview?.suspend(); monitorView?.suspend(); pauseTiming();
   };
   const resumePageReads = () => {
     if (document.hidden || pageLeaving) return;
     const wasPaused = pageReads.paused;
     pageReads.resume(); resumeFiles();
+    monitorView?.resume();
     if (wasPaused) resumeConversationReads();
     if (wasPaused) { resumeTiming(); repositoryReview?.resume(); }
     resumeHistory();
@@ -6119,6 +6143,7 @@
       historyError = ""; historyFailure = null;
     }
     currentThreadId = payload.threadId;
+    monitorView?.selectionChanged();
     if (piBackend) bindMessageComposer();
     threadStatusBadge.selectThread(currentThreadId);
     loadMessageReceipts();
