@@ -22,6 +22,7 @@ import (
 
 	"github.com/aither64/codex-web/codex"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
+	"github.com/aither64/dev-workspace/portal/internal/workspacecodex"
 	"golang.org/x/sys/unix"
 )
 
@@ -151,9 +152,11 @@ func TestNativeWorkspaceReportingWarmUpgrade(t *testing.T) {
 	}
 	var mu sync.Mutex
 	sequence := 0
+	toolSurfaces := map[string][]string{}
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var request struct {
 			Input []map[string]any `json:"input"`
+			Tools []map[string]any `json:"tools"`
 		}
 		if json.NewDecoder(r.Body).Decode(&request) != nil {
 			http.Error(w, "bad fixture request", 400)
@@ -172,6 +175,27 @@ func TestNativeWorkspaceReportingWarmUpgrade(t *testing.T) {
 			}
 		}
 		mu.Lock()
+		var names []string
+		var collect func(any)
+		collect = func(value any) {
+			switch value := value.(type) {
+			case map[string]any:
+				if name, ok := value["name"].(string); ok {
+					names = append(names, name)
+				}
+				for _, child := range value {
+					collect(child)
+				}
+			case []any:
+				for _, child := range value {
+					collect(child)
+				}
+			}
+		}
+		for _, tool := range request.Tools {
+			collect(tool)
+		}
+		toolSurfaces[text] = names
 		sequence++
 		n := sequence
 		mu.Unlock()
@@ -195,6 +219,7 @@ func TestNativeWorkspaceReportingWarmUpgrade(t *testing.T) {
 	}))
 	defer backend.Close()
 	config := "model_provider=\"fixture\"\nmodel=\"gpt-5.5\"\napproval_policy=\"never\"\n[model_providers.fixture]\nname=\"Fixture\"\nwire_api=\"responses\"\nsupports_websockets=false\nenv_key=\"OPENAI_API_KEY\"\nbase_url=" + strconv.Quote(backend.URL+"/v1") + "\n"
+	config += "[agents]\nenabled=true\n[features]\nmulti_agent_v2=true\n"
 	unrelatedArgs, _ := json.Marshal([]string{"-test.run=^TestNativeReportingHelper$", "--", "team-mcp", "--user-state-root", state, "--workspace", root, "--host-profile", profile})
 	config += "[mcp_servers.unrelated]\ncommand=" + strconv.Quote(binary) + "\nargs=" + string(unrelatedArgs) + "\nenabled_tools=[\"report_to_lead\"]\n"
 	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(config), 0600); err != nil {
@@ -259,6 +284,31 @@ func TestNativeWorkspaceReportingWarmUpgrade(t *testing.T) {
 	}
 	start(false)
 	settings := codex.ThreadSettings{Model: "gpt-5.5", ReasoningEffort: "low", Policy: codex.ThreadPolicy{Sandbox: "read-only"}}
+	guardedSettings := workspacecodex.ManagedTeamSettings(settings)
+	assertTools := func(marker string, nativeAgents bool) {
+		t.Helper()
+		mu.Lock()
+		var names []string
+		for text, surface := range toolSurfaces {
+			if strings.Contains(text, marker) {
+				names = append(names, surface...)
+			}
+		}
+		mu.Unlock()
+		if len(names) == 0 {
+			t.Fatal("provider did not expose actual tool surface for", marker)
+		}
+		found := false
+		for _, name := range names {
+			if name == "spawn_agent" {
+				found = true
+			}
+		}
+		if found != nativeAgents {
+			t.Fatalf("%s native agents=%t, want %t; actual tools=%v", marker, found, nativeAgents, names)
+		}
+		t.Logf("actual tool surface %s: %v", marker, names)
+	}
 	store, err := teamruntime.NewStore(state, root)
 	if err != nil {
 		t.Fatal(err)
@@ -289,6 +339,7 @@ func TestNativeWorkspaceReportingWarmUpgrade(t *testing.T) {
 		ids = append(ids, id)
 		seed(id, "materialize-predecessor")
 	}
+	assertTools("materialize-predecessor", true)
 	// Warm members were materialized before the reporting server existed.
 	for i, id := range ids {
 		slug := fmt.Sprintf("session-%d", i)
@@ -307,8 +358,24 @@ func TestNativeWorkspaceReportingWarmUpgrade(t *testing.T) {
 	}
 	stop()
 	start(true)
-	for _, id := range ids {
-		if _, err := client.ResumeThreadWithSettings(ctx, id, root, map[string]string{}, settings); err != nil {
+	for i, id := range ids {
+		if i == 0 {
+			// Representative provider-owned cold load: keep the raw client and
+			// decorate only after this fixture owner's exact saved-member proof.
+			roster, err := store.Load("session-0", "lead-0")
+			if err != nil || len(roster.Members) != 1 || roster.Members[0].Thread != id {
+				t.Fatal("provider participant proof changed", err)
+			}
+			var response struct {
+				Thread struct {
+					ID string `json:"id"`
+				} `json:"thread"`
+			}
+			params := providerManagedLoadParams(map[string]any{"threadId": id, "cwd": root, "excludeTurns": true}, true)
+			if err := client.Request(ctx, "thread/resume", params, &response); err != nil || response.Thread.ID != id {
+				t.Fatal("provider cold load", err)
+			}
+		} else if _, err := client.ResumeThreadWithSettings(ctx, id, root, map[string]string{}, guardedSettings); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -323,6 +390,7 @@ func TestNativeWorkspaceReportingWarmUpgrade(t *testing.T) {
 
 	for i, id := range ids {
 		seed(id, "send-report "+strings.Repeat(strconv.Itoa(i+1), 32))
+		assertTools("send-report "+strings.Repeat(strconv.Itoa(i+1), 32), false)
 	}
 	check := func(count int) {
 		t.Helper()
@@ -361,7 +429,7 @@ func TestNativeWorkspaceReportingWarmUpgrade(t *testing.T) {
 	client.Close()
 	client = codex.NewWithOptions(socket, codex.ClientOptions{PreserveThreadInstructionsOnResume: true})
 	for i, id := range ids {
-		if _, err := client.ResumeThreadWithSettings(ctx, id, root, map[string]string{}, settings); err != nil {
+		if _, err := client.ResumeThreadWithSettings(ctx, id, root, map[string]string{}, guardedSettings); err != nil {
 			t.Fatal(err)
 		}
 		var result map[string]any
@@ -377,7 +445,7 @@ func TestNativeWorkspaceReportingWarmUpgrade(t *testing.T) {
 	stop()
 	start(true)
 	for i, id := range ids {
-		if _, err := client.ResumeThreadWithSettings(ctx, id, root, map[string]string{}, settings); err != nil {
+		if _, err := client.ResumeThreadWithSettings(ctx, id, root, map[string]string{}, guardedSettings); err != nil {
 			t.Fatal(err)
 		}
 		seed(id, "send-report "+strings.Repeat(strconv.Itoa(i+1), 32))
@@ -390,6 +458,26 @@ func TestNativeWorkspaceReportingWarmUpgrade(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	managedRoot, err := client.StartThreadWithSettings(ctx, root, map[string]string{}, guardedSettings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed(managedRoot, "guarded-root-create")
+	assertTools("guarded-root-create", false)
+	// An independent utility is not guarded; a warm subscribed resume may ignore
+	// new configuration. Observe that limit without forcing a load or restart.
+	seed(fresh, "independent-utility-before-policy")
+	assertTools("independent-utility-before-policy", true)
+	_, unsubscribe, err := client.Subscribe(ctx, fresh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unsubscribe()
+	if _, err := client.ResumeThreadWithSettings(ctx, fresh, root, map[string]string{}, guardedSettings); err != nil {
+		t.Fatal(err)
+	}
+	seed(fresh, "warm-subscribed-policy-limit")
+	assertTools("warm-subscribed-policy-limit", true)
 	fork, err := client.ForkThread(ctx, ids[0], root, map[string]string{}, settings)
 	if err != nil {
 		t.Fatal(err)

@@ -42,14 +42,19 @@ func TestScopedProviderSwitchKeepsOtherSessionsAndRecoversLostCloseReply(t *test
 				}
 				path := filepath.Join(workspace, "switch.json")
 				operation := "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
-				snapshot := scopedProviderSnapshot{providerInventory: providerInventory{Schema: 1, Workspace: workspace, Threads: []providerThread{}, Loaded: []string{"busy", "idle"}, Blockers: []string{}}, Operation: operation, Target: "openai", Sessions: []string{slug}, Intents: map[string]*scopedThreadIntent{}}
+				snapshot := scopedProviderSnapshot{providerInventory: providerInventory{Schema: 1, Workspace: workspace, Threads: []providerThread{}, Loaded: []string{"busy", "idle", "worker"}, Blockers: []string{}}, Operation: operation, Target: "openai", Sessions: []string{slug}, Intents: map[string]*scopedThreadIntent{}}
 				collaboration, collaborationUpdates := publicCollaborationMode("plan", nil), 0
 				original := func(id, provider string) map[string]any {
 					return map[string]any{"thread": map[string]any{"id": id, "canAcceptDirectInput": true}, "cwd": cwd, "model": "fixture-model", "modelProvider": provider, "reasoningEffort": "low", "approvalPolicy": "never", "approvalsReviewer": "user", "sandbox": map[string]any{"type": "dangerFullAccess"}, "runtimeWorkspaceRoots": []any{workspace}, "activePermissionProfile": nil, "serviceTier": nil, "collaborationMode": publicCollaborationMode("default", nil)}
 				}
-				for _, id := range []string{"busy", "idle"} {
+				for index, id := range []string{"busy", "idle", "worker"} {
 					snapshot.Threads = append(snapshot.Threads, providerThread{ID: id, Slug: slug, Cwd: cwd, Settings: codex.ThreadSettings{Model: "fixture-model", ReasoningEffort: "low"}, Original: original(id, "pool")})
-					snapshot.Intents[id] = &scopedThreadIntent{Active: id == "busy", GoalActive: id == "busy", GoalOwned: id == "busy", PauseTurnID: id + "-turn", Continuation: operation}
+					if id == "idle" {
+						snapshot.Threads[len(snapshot.Threads)-1].MemberAddress = "reviewer0"
+					} else if id == "worker" {
+						snapshot.Threads[len(snapshot.Threads)-1].MemberAddress = "implementer0"
+					}
+					snapshot.Intents[id] = &scopedThreadIntent{Active: id == "busy" || goalEnd == "before-close", GoalActive: id == "busy", GoalOwned: id == "busy", PauseTurnID: id + "-turn", Continuation: fmt.Sprintf("aaaaaaaa-aaaa-4aaa-8aaa-%012d", index+1)}
 				}
 				if err := providerAtomicJSON(path, snapshot); err != nil {
 					t.Fatal(err)
@@ -58,11 +63,13 @@ func TestScopedProviderSwitchKeepsOtherSessionsAndRecoversLostCloseReply(t *test
 				archived := map[string]bool{}
 				stopped := map[string]bool{}
 				continuations := 0
-				providers := map[string]string{"busy": "pool", "idle": "pool", "unrelated": "pool", "child": "pool"}
+				coldContinuations := 0
+				providers := map[string]string{"busy": "pool", "idle": "pool", "worker": "pool", "unrelated": "pool", "child": "pool"}
 				closes := map[string]int{}
 				goalActive := true
 				lost := false
 				socket := threadCommandAppServer(t, func(connection *websocket.Conn) error {
+					defer connection.CloseNow()
 					if err := threadCommandHandshake(connection); err != nil {
 						return err
 					}
@@ -106,12 +113,25 @@ func TestScopedProviderSwitchKeepsOtherSessionsAndRecoversLostCloseReply(t *test
 						case "thread/unarchive":
 							archived[id] = false
 						case "thread/resume":
+							config, _ := params["config"].(map[string]any)
+							if config["agents.enabled"] != false || config["features.multi_agent_v2"] != false {
+								mu.Unlock()
+								return fmt.Errorf("scoped managed load lacks guard: %v", params)
+							}
 							if archived[id] {
 								mu.Unlock()
 								return fmt.Errorf("archived thread resumed")
 							}
 							if provider, _ := params["modelProvider"].(string); provider != "" {
 								providers[id] = provider
+							} else {
+								// A separate continuation invocation has no SDK residency
+								// proof. Its implicit cold load must carry only the guard.
+								if len(config) != 2 || params["developerInstructions"] != nil || params["model"] != nil {
+									mu.Unlock()
+									return fmt.Errorf("continuation changed retained load policy: %v", params)
+								}
+								coldContinuations++
 							}
 							result = original(id, providers[id])
 							if id == "busy" && closeFault == "none" && goalEnd == "active" {
@@ -126,7 +146,7 @@ func TestScopedProviderSwitchKeepsOtherSessionsAndRecoversLostCloseReply(t *test
 							}
 						case "thread/turns/list":
 							status := "completed"
-							if id == "busy" {
+							if id == "busy" || goalEnd == "before-close" {
 								status = "inProgress"
 								if stopped[id] {
 									status = "interrupted"
@@ -185,13 +205,26 @@ func TestScopedProviderSwitchKeepsOtherSessionsAndRecoversLostCloseReply(t *test
 					t.Fatal(err)
 				}
 				roots, _ := json.Marshal(map[string]string{slug: "busy"})
+				store, err := teamruntime.NewStore(workspace, workspace)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := store.Update(context.Background(), slug, "busy", true, func(r *teamruntime.Roster) error {
+					r.Members = []teamruntime.Member{
+						{Address: "reviewer0", Role: "reviewer", Thread: "idle", State: "ready", Model: "fixture-model", Effort: "low", Behavior: "reviewer", Access: "read_only", AddedAt: time.Now().UTC()},
+						{Address: "implementer0", Role: "implementer", Thread: "worker", State: "ready", Model: "fixture-model", Effort: "low", Behavior: "implementer", Access: "workspace_write", AddedAt: time.Now().UTC()},
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
 				if _, err := session.Find(workspace, slug); err != nil {
 					t.Fatal(err)
 				}
 				run := func(action string) error {
 					return scopedProviderCommand(ctx, client, action, workspace, workspace, socket, workspace, authority, path, "openai", operation, slug, string(roots))
 				}
-				err := run("scoped-switch")
+				err = run("scoped-switch")
 				if closeFault != "none" {
 					if err == nil {
 						t.Fatal("injected lost reply succeeded")
@@ -215,21 +248,24 @@ func TestScopedProviderSwitchKeepsOtherSessionsAndRecoversLostCloseReply(t *test
 				}
 				wantedContinuations := 0
 				if goalEnd == "before-close" {
-					wantedContinuations = 1
+					wantedContinuations = 3
 				}
-				if continuations != wantedContinuations {
-					t.Fatalf("continuations=%d, want %d", continuations, wantedContinuations)
+				if continuations != wantedContinuations || coldContinuations != wantedContinuations {
+					t.Fatalf("continuations=%d cold loads=%d, want %d", continuations, coldContinuations, wantedContinuations)
 				}
 				if closeFault == "none" && goalEnd == "active" && (collaborationUpdates != 1 || collaboration["settings"].(map[string]any)["developer_instructions"] != "") {
 					t.Fatal("scoped restoration materialized preset instructions")
 				}
-				if providers["busy"] != "openai" || providers["idle"] != "openai" || providers["unrelated"] != "pool" || providers["child"] != "pool" || closes["child"] != 0 || goalActive == goalFinishes || closes["busy"] != wantedCloses || closes["idle"] != 1 || archived["busy"] || archived["idle"] {
+				if providers["busy"] != "openai" || providers["idle"] != "openai" || providers["worker"] != "openai" || providers["unrelated"] != "pool" || providers["child"] != "pool" || closes["child"] != 0 || goalActive == goalFinishes || closes["busy"] != wantedCloses || closes["idle"] != 1 || closes["worker"] != 1 || archived["busy"] || archived["idle"] || archived["worker"] {
 					t.Fatalf("providers=%v closes=%v archived=%v goal=%v", providers, closes, archived, goalActive)
 				}
 				var saved scopedProviderSnapshot
 				data, _ := os.ReadFile(path)
-				if json.Unmarshal(data, &saved) != nil || !saved.Intents["busy"].Continued || !saved.Intents["idle"].Continued {
+				if json.Unmarshal(data, &saved) != nil || !saved.Intents["busy"].Continued || !saved.Intents["idle"].Continued || !saved.Intents["worker"].Continued {
 					t.Fatal("continuation receipt missing")
+				}
+				if !reflect.DeepEqual(saved.Threads, snapshot.Threads) {
+					t.Fatal("transient load policy changed the accepted snapshot")
 				}
 			})
 		}
@@ -249,6 +285,7 @@ type forkProviderFixture struct {
 	callbacks                      providerForkCallbacks
 	mu                             sync.Mutex
 	forks                          map[string]int
+	guardedLoads                   map[string]int
 	forkRequests                   int
 	fault, busy, childReadFailure  string
 	observedSettings               map[string]any
@@ -270,7 +307,7 @@ func newForkProviderFixture(t *testing.T) *forkProviderFixture {
 
 func newForkProviderFixtureSettings(t *testing.T, settings map[string]any, member ...bool) *forkProviderFixture {
 	t.Helper()
-	f := &forkProviderFixture{t: t, root: t.TempDir(), forks: map[string]int{}, names: map[string]string{}, observedSettings: settings}
+	f := &forkProviderFixture{t: t, root: t.TempDir(), forks: map[string]int{}, guardedLoads: map[string]int{}, names: map[string]string{}, observedSettings: settings}
 	f.retainedMember = len(member) > 0 && member[0]
 	f.authority = filepath.Join(f.root, "authority")
 	if err := os.MkdirAll(f.authority, 0700); err != nil {
@@ -382,7 +419,19 @@ func newForkProviderFixtureSettings(t *testing.T, settings map[string]any, membe
 				}
 				f.names[id] = "retained title"
 			case "thread/resume":
-				if len(params) != 2 || params["excludeTurns"] != true {
+				plain := make(map[string]any, len(params))
+				for k, v := range params {
+					plain[k] = v
+				}
+				if config, ok := plain["config"].(map[string]any); ok {
+					if len(config) != 2 || config["agents.enabled"] != false || config["features.multi_agent_v2"] != false {
+						f.mu.Unlock()
+						return fmt.Errorf("load decoration changed frozen settings: %v", params)
+					}
+					delete(plain, "config")
+					f.guardedLoads[id]++
+				}
+				if len(plain) != 2 || params["excludeTurns"] != true {
 					f.mu.Unlock()
 					return fmt.Errorf("source observation repaired settings: %v", params)
 				}
@@ -463,6 +512,10 @@ func newForkProviderFixtureSettings(t *testing.T, settings map[string]any, membe
 					return errors.New("fork lost explicit retained fields")
 				}
 				config, _ := params["config"].(map[string]any)
+				if config["agents.enabled"] != false || config["features.multi_agent_v2"] != false {
+					f.mu.Unlock()
+					return errors.New("managed fork lacks native tool guard")
+				}
 				env := config["shell_environment_policy"].(map[string]any)["set"].(map[string]any)
 				slug := id
 				if id == "one-member" {
@@ -766,6 +819,9 @@ func TestProviderForkTransaction(t *testing.T) {
 				}
 				if f.state.Active != "pool" || f.forks["one"] != 1 || f.forks["two"] != 1 {
 					t.Fatalf("incomplete publication: %v", f.forks)
+				}
+				if f.guardedLoads["one"] == 0 || f.guardedLoads["two"] == 0 {
+					t.Fatal("fork source captures lost transient load policy", f.guardedLoads)
 				}
 				return
 			}
@@ -1141,6 +1197,9 @@ func TestProviderForkSavedRecoveryCollaboration(t *testing.T) {
 			afterProof, _ := os.ReadFile(f.path + ".proof-1")
 			if !bytes.Equal(frozen, after) || !bytes.Equal(proof, afterProof) || len(f.settingsUpdates) != wantUpdates || f.forks["one"] != 1 || f.forks["one-member"] != 1 || f.forks["two"] != 1 || f.state.Active != "pool" || f.state.Operation.Phase != "applied" {
 				t.Fatal("verified recovery rewrote source/proof/settings, reforked or lost routing")
+			}
+			if f.guardedLoads["one-child"] == 0 || f.guardedLoads["one-member-child"] == 0 {
+				t.Fatal("known/committed child readback lost load guard", f.guardedLoads)
 			}
 		})
 	}

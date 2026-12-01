@@ -171,9 +171,13 @@ func deliveryDiagnostics(event codex.DeliveryEvent) {
 }
 
 func rootThreadSettings(model, effort, slug, workspace, leadInstructions string) codex.ThreadSettings {
-	return codex.ThreadSettings{
+	settings := codex.ThreadSettings{
 		Model: model, ReasoningEffort: effort, Policy: workspacecodex.LeadThreadPolicy(slug, workspace, leadInstructions),
 	}
+	if session.ValidSlug(slug) && filepath.IsAbs(workspace) && filepath.Clean(workspace) == workspace {
+		settings = workspacecodex.ManagedTeamSettings(settings)
+	}
+	return settings
 }
 
 const version = "0.1.0"

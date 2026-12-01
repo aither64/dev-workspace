@@ -4628,6 +4628,7 @@ func TestMemberConversationUsesOnlyReadySessionMember(t *testing.T) {
 	if _, err := store.Update(context.Background(), "example", "thread-1", true, func(roster *teamruntime.Roster) error {
 		roster.Members = append(roster.Members,
 			teamruntime.Member{Address: "implementer0", Role: "implementer", Thread: "member-thread", Model: "gpt-6-sol", Effort: "xhigh", Behavior: "implementer", Access: "workspace_write", State: "ready", AddedAt: time.Now().UTC()},
+			teamruntime.Member{Address: "reviewer1", Role: "reviewer", Index: 1, Thread: "saved-reviewer-uuid", Model: "gpt-6-sol", Effort: "xhigh", Behavior: "reviewer", Access: "read_only", State: "ready", AddedAt: time.Now().UTC()},
 			teamruntime.Member{Address: "reviewer0", Role: "reviewer", Thread: "old-reviewer", State: "removed", AddedAt: time.Now().UTC()},
 		)
 		return nil
@@ -4646,6 +4647,11 @@ func TestMemberConversationUsesOnlyReadySessionMember(t *testing.T) {
 	if err != nil || target.ThreadID != "member-thread" {
 		t.Fatalf("ready member resolution = %#v, %v", target, err)
 	}
+	secondTarget, err := server.resolveConversation(context.Background(), conversation.ResolveRequest{ID: "example~reviewer1", Operation: "thread"})
+	if err != nil || secondTarget.ThreadID != "saved-reviewer-uuid" {
+		t.Fatalf("second saved member resolution = %#v, %v", secondTarget, err)
+	}
+	secondTarget.Release()
 	if _, ok := target.Client.(conversation.PromptResponder); !ok {
 		t.Fatal("member conversation lost token-bound prompt responses")
 	}
@@ -4676,7 +4682,7 @@ func TestMemberConversationUsesOnlyReadySessionMember(t *testing.T) {
 	if err != nil || pageResult.Model != "gpt-6-sol" || pageResult.ReasoningEffort != "xhigh" || probe.calls != 1 {
 		t.Fatalf("member page policy = %#v, %v; reads = %d", pageResult, err, probe.calls)
 	}
-	if _, err := pagedClient.ReadThreadPage(context.Background(), "other-thread", ""); err == nil || probe.calls != 1 {
+	if _, err := pagedClient.ReadThreadPage(context.Background(), "native-child-implementer0", ""); err == nil || probe.calls != 1 {
 		t.Fatalf("member page accepted a different thread: %v; reads = %d", err, probe.calls)
 	}
 	firstOptions, err := memberClient.turnOptions("message", "message-1", "")

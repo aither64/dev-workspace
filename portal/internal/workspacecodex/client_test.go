@@ -23,6 +23,73 @@ import (
 	"github.com/coder/websocket"
 )
 
+func TestManagedTeamResumeGuardsOnlySavedUUIDs(t *testing.T) {
+	t.Setenv("DEV_WORKSPACE_NAME", "")
+	workspace := t.TempDir()
+	cwd := filepath.Join(workspace, "work", "example")
+	managed := map[string]bool{"root-uuid": true, "reviewer-uuid": true, "implementer-uuid": true}
+	socket := serveUnixWebsocket(t, func(conn *websocket.Conn) error {
+		if err := handshake(conn); err != nil {
+			return err
+		}
+		for {
+			request, err := readObject(conn)
+			if err != nil {
+				return nil
+			}
+			params := request["params"].(map[string]any)
+			id := params["threadId"].(string)
+			result := map[string]any{"thread": map[string]any{"id": id, "cwd": cwd, "source": "vscode", "name": "implementer0", "ephemeral": false, "status": map[string]any{"type": "idle"}}}
+			switch request["method"] {
+			case "thread/read":
+			case "thread/resume":
+				config := params["config"].(map[string]any)
+				if managed[id] {
+					if config["agents.enabled"] != false || config["features.multi_agent_v2"] != false || !strings.Contains(fmt.Sprint(params["developerInstructions"]), ManagedTeamRoutingInstructions) {
+						return fmt.Errorf("managed load missing policy: %#v", params)
+					}
+				} else if config["agents.enabled"] != nil || config["features.multi_agent_v2"] != nil || params["developerInstructions"] != nil {
+					return fmt.Errorf("changed independent thread: %#v", params)
+				}
+				if params["model"] != "saved-model" || config["model_reasoning_effort"] != "xhigh" {
+					return fmt.Errorf("changed retained settings: %#v", params)
+				}
+			default:
+				return fmt.Errorf("unexpected lifecycle action: %v", request["method"])
+			}
+			if err := writeObject(conn, map[string]any{"id": request["id"], "result": result}); err != nil {
+				return nil
+			}
+		}
+	})
+	if err := os.MkdirAll(cwd, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for name, text := range map[string]string{"portal.yml": fmt.Sprintf("schema: 1\nslug: example\ncodex:\n  thread_id: root-uuid\n  socket_path: %s\n  client_version: 0.172.0\n", socket), "plan.md": "fixture", "state.md": "---\nlifecycle: active\n---\n"} {
+		if err := os.WriteFile(filepath.Join(cwd, name), []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := session.Find(workspace, "example"); err != nil {
+		t.Fatal("invalid managed fixture provenance", err)
+	}
+	client := NewWithOptions(socket, workspace, codex.ClientOptions{})
+	defer client.Close()
+	client.RetryPolicyResolver = func(_ context.Context, id string) (codex.ThreadPolicy, error) {
+		if !managed[id] {
+			return codex.ThreadPolicy{}, errors.New("outside saved roster")
+		}
+		return codex.ThreadPolicy{DeveloperInstructions: "exact retained role " + id}, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for _, id := range []string{"root-uuid", "reviewer-uuid", "implementer-uuid", "colliding-native-child", "independent-utility"} {
+		if got, err := client.ResumeThreadWithSettings(ctx, id, cwd, nil, codex.ThreadSettings{Model: "saved-model", ReasoningEffort: "xhigh"}); err != nil || got != id {
+			t.Fatal(id, got, err)
+		}
+	}
+}
+
 func TestAcceptedBoundForkHasOneExactProviderPurpose(t *testing.T) {
 	for _, fault := range []string{"none", "wrong-method", "source", "destination", "revision", "source-provider", "destination-provider", "package", "fence", "guard-discard"} {
 		t.Run(fault, func(t *testing.T) {
@@ -1707,7 +1774,7 @@ func TestRecoverCreatingThreadAdoptsLoadedUnmaterializedRootWithoutResume(t *tes
 					var result map[string]any
 					switch step {
 					case 0:
-						if err := checkRecoveryFixturePolicy(params, environment, policy); err != nil {
+						if err := checkRecoveryFixturePolicy(params, environment, policy, false); err != nil {
 							return err
 						}
 						if params["cwd"] != cwd || params["model"] != "frozen-full-lead" || params["config"].(map[string]any)["model_reasoning_effort"] != "xhigh" {
@@ -1874,11 +1941,18 @@ func recoveryFixturePolicy() codex.ThreadPolicy {
 	return policy
 }
 
-func checkRecoveryFixturePolicy(params map[string]any, environment map[string]string, policy codex.ThreadPolicy) error {
-	if params["developerInstructions"] != recoveryFixtureLifecycleInstructions+"\n\n"+policy.DeveloperInstructions {
+func checkRecoveryFixturePolicy(params map[string]any, environment map[string]string, policy codex.ThreadPolicy, managed bool) error {
+	instructions := recoveryFixtureLifecycleInstructions + "\n\n" + policy.DeveloperInstructions
+	if managed {
+		instructions += "\n\n" + ManagedTeamRoutingInstructions
+	}
+	if params["developerInstructions"] != instructions {
 		return fmt.Errorf("root lifecycle or frozen lead instructions changed: %#v", params)
 	}
 	config := params["config"].(map[string]any)
+	if managed && (config["agents.enabled"] != false || config["features.multi_agent_v2"] != false) {
+		return fmt.Errorf("retained root resume lost managed load policy: %#v", config)
+	}
 	set := config["shell_environment_policy"].(map[string]any)["set"].(map[string]any)
 	if len(set) != len(environment) {
 		return fmt.Errorf("root environment changed: %#v", set)
@@ -1955,7 +2029,7 @@ func TestRecoverCreatingThreadResumesPersistedOwnerWithRuntimeConfiguration(t *t
 			params["cwd"] != "/workspace/work/example" || params["excludeTurns"] != true {
 			return fmt.Errorf("invalid persisted resume params: %#v", params)
 		}
-		if err := checkRecoveryFixturePolicy(params, environment, policy); err != nil {
+		if err := checkRecoveryFixturePolicy(params, environment, policy, true); err != nil {
 			return err
 		}
 		if _, exists := params["model"]; exists {

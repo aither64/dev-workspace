@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -8,12 +9,131 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aither64/codex-web/codex"
 	"github.com/aither64/dev-workspace/portal/internal/agentteams"
+	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 	"github.com/coder/websocket"
 )
+
+func TestProviderManagedLoadPreservesFrozenParticipantAndParams(t *testing.T) {
+	workspace, stateRoot := t.TempDir(), t.TempDir()
+	cwd, socket := filepath.Join(workspace, "work", "example"), "/private/fixture.sock"
+	if err := os.MkdirAll(cwd, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for name, text := range map[string]string{"portal.yml": "schema: 1\nslug: example\ncodex:\n  thread_id: root\n  socket_path: " + socket + "\n  client_version: 0.172.0\n", "plan.md": "fixture", "state.md": "---\nlifecycle: active\n---\n"} {
+		if err := os.WriteFile(filepath.Join(cwd, name), []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := session.Find(workspace, "example"); err != nil {
+		t.Fatal(err)
+	}
+	store, err := teamruntime.NewStore(stateRoot, workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Update(context.Background(), "example", "root", true, func(r *teamruntime.Roster) error {
+		r.Members = []teamruntime.Member{
+			{Address: "implementer0", Role: "implementer", Thread: "saved-implementer", State: "ready", Model: "fixture-model", Effort: "xhigh", Behavior: "implementer", Access: "workspace_write", AddedAt: time.Now().UTC()},
+			{Address: "reviewer0", Role: "reviewer", Thread: "saved-reviewer", State: "ready", Model: "fixture-model", Effort: "xhigh", Behavior: "reviewer", Access: "read_only", AddedAt: time.Now().UTC()},
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		id, member, monitor string
+		managed             bool
+	}{
+		{"root", "", "", true}, {"saved-implementer", "implementer0", "", true}, {"saved-reviewer", "reviewer0", "", true},
+		{"utility", "", "independent-monitor", false}, {"native-child-implementer0", "implementer0", "", false}, {"same-cwd-child", "", "", false},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			thread := providerThread{ID: tc.id, Slug: "example", Cwd: cwd, MemberAddress: tc.member, MonitorOperationID: tc.monitor, Settings: codex.ThreadSettings{Model: "retained", ReasoningEffort: "xhigh"}, Original: map[string]any{"developerInstructions": "captured role", "collaborationMode": publicCollaborationMode("plan", nil)}}
+			params := map[string]any{"threadId": tc.id, "modelProvider": "original-direction", "developerInstructions": "captured role", "config": map[string]any{"model_reasoning_effort": "xhigh", "shell_environment_policy": map[string]any{"set": map[string]string{"owned": "value"}}, "sandbox_workspace_write": map[string]any{"network_access": false}}}
+			before, _ := json.Marshal(thread)
+			original, _ := json.Marshal(params)
+			managed := providerManagedParticipant(workspace, stateRoot, socket, thread)
+			if managed != tc.managed {
+				t.Fatal("incorrect participant proof", tc, managed)
+			}
+			{
+				out := providerManagedLoadParams(params, managed)
+				config := out["config"].(map[string]any)
+				if managed {
+					if config["agents.enabled"] != false || config["features.multi_agent_v2"] != false {
+						t.Fatal(out)
+					}
+					delete(config, "agents.enabled")
+					delete(config, "features.multi_agent_v2")
+				}
+				wire, _ := json.Marshal(out)
+				if string(wire) != string(original) {
+					t.Fatal("changed captured settings", out)
+				}
+			}
+			after, _ := json.Marshal(thread)
+			now, _ := json.Marshal(params)
+			if string(before) != string(after) || string(original) != string(now) {
+				t.Fatal("mutated frozen participant/request")
+			}
+		})
+	}
+}
+
+func TestProviderManagedContinuationLoadsOnlyAdmittedIDs(t *testing.T) {
+	admitted := map[string]bool{"root": true, "saved-implementer": true, "saved-reviewer": true}
+	socket := threadCommandAppServer(t, func(connection *websocket.Conn) error {
+		defer connection.CloseNow()
+		if err := threadCommandHandshake(connection); err != nil {
+			return err
+		}
+		for {
+			request, err := threadCommandReadObject(connection)
+			if err != nil {
+				return nil
+			}
+			params := request["params"].(map[string]any)
+			id := params["threadId"].(string)
+			config := params["config"].(map[string]any)
+			if id == "root" || id == "saved-implementer" || id == "saved-reviewer" {
+				if len(config) != 3 || config["agents.enabled"] != false || config["features.multi_agent_v2"] != false {
+					t.Error("admitted cold continuation lacks guard", params)
+				}
+			} else if len(config) != 1 {
+				t.Error("continuation guarded an unadmitted utility or child", params)
+			}
+			if params["modelProvider"] != "original-direction" || params["developerInstructions"] != "captured role" || config["model_reasoning_effort"] != "xhigh" {
+				t.Error("continuation changed captured policy", params)
+			}
+			if err := threadCommandWriteObject(connection, map[string]any{"id": request["id"], "result": map[string]any{"thread": map[string]any{"id": id}, "modelProvider": params["modelProvider"]}}); err != nil {
+				return err
+			}
+		}
+	})
+	client := providerCodexClientWithManagedLoads(socket, t.TempDir(), admitted)
+	defer client.Close()
+	// Admission is frozen for this invocation, not widened by a later mapping.
+	admitted["native-child-implementer0"] = true
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for _, id := range []string{"root", "saved-implementer", "saved-reviewer", "utility", "native-child-implementer0"} {
+		params := map[string]any{"threadId": id, "modelProvider": "original-direction", "developerInstructions": "captured role", "config": map[string]any{"model_reasoning_effort": "xhigh"}}
+		before, _ := json.Marshal(params)
+		var result any
+		if err := client.Request(ctx, "thread/resume", params, &result); err != nil {
+			t.Fatal(err)
+		}
+		after, _ := json.Marshal(params)
+		if string(before) != string(after) {
+			t.Fatal("continuation changed caller-owned params")
+		}
+	}
+}
 
 func publicCollaborationMode(mode string, instructions any) map[string]any {
 	return map[string]any{"mode": mode, "settings": map[string]any{"model": "fixture-model", "reasoning_effort": "low", "developer_instructions": instructions}}
@@ -73,12 +193,14 @@ func TestProviderCollaborationRetention(t *testing.T) {
 
 func TestProviderResumeRetainsCollaborationInstructions(t *testing.T) {
 	root := t.TempDir()
+	cwd := filepath.Join(root, "work", "example")
 	wanted, current := publicCollaborationMode("default", nil), publicCollaborationMode("plan", nil)
 	updates := 0
 	response := func() map[string]any {
-		return map[string]any{"thread": map[string]any{"id": "one"}, "cwd": root, "model": "fixture-model", "reasoningEffort": "low", "modelProvider": "openai", "sandbox": map[string]any{"type": "dangerFullAccess"}, "collaborationMode": current}
+		return map[string]any{"thread": map[string]any{"id": "one"}, "cwd": cwd, "model": "fixture-model", "reasoningEffort": "low", "modelProvider": "openai", "sandbox": map[string]any{"type": "dangerFullAccess"}, "approvalPolicy": "never", "approvalsReviewer": "user", "runtimeWorkspaceRoots": []any{root}, "collaborationMode": current}
 	}
 	socket := threadCommandAppServer(t, func(connection *websocket.Conn) error {
+		defer connection.CloseNow()
 		if err := threadCommandHandshake(connection); err != nil {
 			return err
 		}
@@ -90,7 +212,13 @@ func TestProviderResumeRetainsCollaborationInstructions(t *testing.T) {
 			params, _ := r["params"].(map[string]any)
 			result := any(map[string]any{})
 			switch r["method"] {
+			case "thread/read":
+				result = map[string]any{"thread": map[string]any{"id": "one", "cwd": cwd, "source": "vscode", "modelProvider": "openai", "status": map[string]any{"type": "idle"}}}
 			case "thread/resume":
+				config, _ := params["config"].(map[string]any)
+				if config["agents.enabled"] != false || config["features.multi_agent_v2"] != false {
+					return errors.New("ordinary managed capture/recovery lacks guard")
+				}
 				result = response()
 			case "thread/settings/update":
 				updates++
@@ -110,14 +238,33 @@ func TestProviderResumeRetainsCollaborationInstructions(t *testing.T) {
 	original := response()
 	original["collaborationMode"] = wanted
 	path := filepath.Join(root, "snapshot.json")
-	if err := providerAtomicJSON(path, providerInventory{Schema: 1, Workspace: root, Threads: []providerThread{{ID: "one", Cwd: root, Settings: codex.ThreadSettings{Model: "fixture-model", ReasoningEffort: "low"}, Original: original}}}); err != nil {
+	if err := os.MkdirAll(cwd, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for name, text := range map[string]string{"portal.yml": "schema: 1\nslug: example\ncodex:\n  thread_id: one\n  socket_path: " + socket + "\n  client_version: 0.172.0\n", "state.md": "---\nlifecycle: active\n---\n", "plan.md": "fixture"} {
+		if err := os.WriteFile(filepath.Join(cwd, name), []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// This accepted legacy snapshot has no new policy fields. The executor's
+	// transient load decoration must leave its exact serialized bytes unchanged.
+	if err := providerAtomicJSON(path, providerInventory{Schema: 1, Workspace: root, Loaded: []string{"one"}, Threads: []providerThread{{ID: "one", Slug: "example", Cwd: cwd, Settings: codex.ThreadSettings{Model: "fixture-model", ReasoningEffort: "low"}, Original: original}}}); err != nil {
 		t.Fatal(err)
 	}
 	before, _ := os.ReadFile(path)
-	for i := 0; i < 2; i++ {
-		if err := codexProviderCommand([]string{"resume", "--workspace", root, "--state-root", root, "--socket", socket, "--snapshot", path}); err != nil {
+	for _, command := range []string{"resume", "resume", "verify"} {
+		if err := codexProviderCommand([]string{command, "--workspace", root, "--state-root", root, "--socket", socket, "--snapshot", path}); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if err := codexProviderCommand([]string{"capture", "--workspace", root, "--state-root", root, "--socket", socket, "--snapshot", path, "--target", "openai"}); err != nil {
+		t.Fatal(err)
+	}
+	client := providerCodexClient(socket, root)
+	defer client.Close()
+	participant := providerThread{ID: "one", Slug: "example", Cwd: cwd, Settings: codex.ThreadSettings{Model: "fixture-model", ReasoningEffort: "low"}}
+	if err := captureScopedProviderThread(context.Background(), client, &participant, "openai", providerManagedParticipant(root, root, socket, participant)); err != nil {
+		t.Fatal(err)
 	}
 	after, _ := os.ReadFile(path)
 	if updates != 1 || current["settings"].(map[string]any)["developer_instructions"] != "" || string(before) != string(after) {

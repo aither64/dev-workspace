@@ -39,6 +39,38 @@ type providerForkSource struct {
 	History        providerForkHistory             `json:"history"`
 	BrowserRecords *web.ProviderForkBrowserRecords `json:"browserRecords"`
 }
+
+// Callers have already validated this operation's Current/ResolveCurrent and
+// frozen roster. Do not substitute today's roster for a retained fork lineage.
+func providerForkManagedParticipant(p providerForkSource) bool {
+	k := p.Current.Key
+	return p.Thread.MonitorOperationID == "" && p.Current.Eligible && k.RootThreadID != "" && k.OriginalThreadID != "" &&
+		k.Workspace != "" && k.Slug == p.Thread.Slug && p.Thread.Cwd == filepath.Join(k.Workspace, "work", k.Slug) &&
+		(k.Member == "lead" && p.Thread.MemberAddress == "" || k.Member != "" && k.Member == p.Thread.MemberAddress)
+}
+
+func providerForkManagedChild(source providerForkSnapshot, journal codexproviders.ForkJournal, index int) bool {
+	p, saved := source.Participants[index], journal.Participants[index]
+	child := saved.ChildThreadID
+	if !providerForkManagedParticipant(p) || child == "" || saved.Current.Key != p.Current.Key || saved.SourceThreadID != p.Thread.ID {
+		return false
+	}
+	// Do not decorate an unproved alias before the original ordered refusal.
+	for _, binding := range source.State.Bindings {
+		for original, current := range binding.Conversations {
+			if child == original || child == current.ThreadID {
+				return false
+			}
+		}
+	}
+	for other, row := range journal.Participants {
+		if child == row.SourceThreadID || other != index && child == row.ChildThreadID {
+			return false
+		}
+	}
+	return true
+}
+
 type providerForkHistory struct {
 	Turns []json.RawMessage `json:"turns"`
 	Items []json.RawMessage `json:"items"`
@@ -607,7 +639,7 @@ func captureProviderForkThread(ctx context.Context, client *workspacecodex.Clien
 		}
 	}
 	var original map[string]any
-	if err := client.Request(ctx, "thread/resume", params, &original); err != nil {
+	if err := client.Request(ctx, "thread/resume", providerManagedLoadParams(params, providerForkManagedParticipant(*p)), &original); err != nil {
 		return err
 	}
 	p.Thread.Original = original
@@ -1287,7 +1319,7 @@ func verifyProviderForkChild(ctx context.Context, client *workspacecodex.Client,
 			return "", err
 		}
 		var refreshed map[string]any
-		if err := client.Request(ctx, "thread/resume", map[string]any{"threadId": child, "excludeTurns": true}, &refreshed); err != nil {
+		if err := client.Request(ctx, "thread/resume", providerManagedLoadParams(map[string]any{"threadId": child, "excludeTurns": true}, providerForkManagedParticipant(p)), &refreshed); err != nil {
 			return "", err
 		}
 		effective = refreshed
@@ -1470,7 +1502,7 @@ func runProviderFork(ctx context.Context, client *workspacecodex.Client, path, s
 					return err
 				}
 				var effective map[string]any
-				if err := client.Request(ctx, "thread/resume", map[string]any{"threadId": p.ChildThreadID, "excludeTurns": true}, &effective); err != nil {
+				if err := client.Request(ctx, "thread/resume", providerManagedLoadParams(map[string]any{"threadId": p.ChildThreadID, "excludeTurns": true}, providerForkManagedChild(source, journal, n)), &effective); err != nil {
 					return err
 				}
 				if _, err := verifyProviderForkChild(ctx, client, source.Participants[n], p.ChildThreadID, source.State.Operation.Target, effective, source.Socket, epoch, p.VerificationDigest); err != nil {
@@ -1642,7 +1674,7 @@ func runProviderFork(ctx context.Context, client *workspacecodex.Client, path, s
 				if err := requireProviderForkEpoch(source.Socket, attemptEpoch); err != nil {
 					return err
 				}
-				if err := client.Request(ctx, "thread/fork", params, &effective); err != nil {
+				if err := client.Request(ctx, "thread/fork", providerManagedLoadParams(params, providerForkManagedParticipant(source.Participants[n])), &effective); err != nil {
 					return fmt.Errorf("fork outcome unknown: %w", err)
 				}
 				thread, _ := effective["thread"].(map[string]any)
@@ -1659,7 +1691,7 @@ func runProviderFork(ctx context.Context, client *workspacecodex.Client, path, s
 				if err := requireProviderForkEpoch(source.Socket, attemptEpoch); err != nil {
 					return err
 				}
-				if err := client.Request(ctx, "thread/resume", map[string]any{"threadId": p.ChildThreadID, "excludeTurns": true}, &effective); err != nil {
+				if err := client.Request(ctx, "thread/resume", providerManagedLoadParams(map[string]any{"threadId": p.ChildThreadID, "excludeTurns": true}, providerForkManagedChild(source, journal, n)), &effective); err != nil {
 					return err
 				}
 			}
@@ -2060,7 +2092,7 @@ func scopedProviderCommand(ctx context.Context, client *workspacecodex.Client, a
 			if err != nil {
 				return err
 			}
-			if err := captureScopedProviderThread(ctx, client, thread, target); err != nil {
+			if err := captureScopedProviderThread(ctx, client, thread, target, providerManagedParticipant(workspace, stateRoot, socket, *thread)); err != nil {
 				return err
 			}
 			digest := sha256.Sum256([]byte(operation + ":" + thread.ID))
@@ -2172,6 +2204,7 @@ func scopedProviderCommand(ctx context.Context, client *workspacecodex.Client, a
 				return err
 			}
 			var effective map[string]any
+			params = providerManagedLoadParams(params, providerManagedParticipant(workspace, stateRoot, socket, thread))
 			if err := client.Request(ctx, "thread/resume", params, &effective); err != nil {
 				return err
 			}
@@ -2218,6 +2251,14 @@ func scopedProviderCommand(ctx context.Context, client *workspacecodex.Client, a
 			}
 		}
 	} else if action == "scoped-continue" {
+		managed := map[string]bool{}
+		for _, thread := range snapshot.Threads {
+			if providerManagedParticipant(workspace, stateRoot, socket, thread) {
+				managed[thread.ID] = true
+			}
+		}
+		continuation := providerCodexClientWithManagedLoads(socket, stateRoot, managed)
+		defer continuation.Close()
 		for index, thread := range snapshot.Threads {
 			intent := snapshot.Intents[thread.ID]
 			if !intent.Verified {
@@ -2233,10 +2274,10 @@ func scopedProviderCommand(ctx context.Context, client *workspacecodex.Client, a
 			// state. Do not replay goal/set: that could reactivate completed
 			// work after an uncertain response. Non-goal work uses a receipt.
 			if intent.Active && !intent.GoalOwned && !intent.GoalActive {
-				if err := client.ConfirmRetryBinding(ctx, thread.ID, thread.Settings.Policy); err != nil {
+				if err := continuation.ConfirmRetryBinding(ctx, thread.ID, thread.Settings.Policy); err != nil {
 					return err
 				}
-				if _, err := client.Send(ctx, thread.ID, "Continue the work interrupted by the provider switch. Check the last tool results before retrying any action. Ask again for any unanswered question or approval.", intent.Continuation, "provider-switch:"+operation); err != nil {
+				if _, err := continuation.Send(ctx, thread.ID, "Continue the work interrupted by the provider switch. Check the last tool results before retrying any action. Ask again for any unanswered question or approval.", intent.Continuation, "provider-switch:"+operation); err != nil {
 					return err
 				}
 			}
@@ -2303,7 +2344,7 @@ func scopedThreadArchived(ctx context.Context, client *workspacecodex.Client, th
 	return filepath.Base(filepath.Dir(*response.Thread.Path)) == "archived_sessions", nil
 }
 
-func captureScopedProviderThread(ctx context.Context, client *workspacecodex.Client, thread *providerThread, target string) error {
+func captureScopedProviderThread(ctx context.Context, client *workspacecodex.Client, thread *providerThread, target string, managed bool) error {
 	fail := func(reason string, err error) error { return &scopedProviderFailure{Reason: reason, Err: err} }
 	var metadata struct {
 		Thread struct {
@@ -2329,7 +2370,7 @@ func captureScopedProviderThread(ctx context.Context, client *workspacecodex.Cli
 			return fail("cold_permissions_unsupported", err)
 		}
 	}
-	if err := client.Request(ctx, "thread/resume", params, &thread.Original); err != nil {
+	if err := client.Request(ctx, "thread/resume", providerManagedLoadParams(params, managed), &thread.Original); err != nil {
 		return fail("native_settings_resume_failed", err)
 	}
 	if err := validateProviderResponse(*thread, thread.Original, ""); err != nil {

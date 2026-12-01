@@ -42,9 +42,13 @@ func TestRootThreadSettingsKeepLeadPolicySeparateFromModel(t *testing.T) {
 	} {
 		settings := rootThreadSettings(selected.model, selected.effort, "example", "/workspace", "")
 		if settings.Model != selected.model || settings.ReasoningEffort != selected.effort ||
-			settings.Policy != workspacecodex.LeadThreadPolicy("example", "/workspace", "") {
+			settings.Policy != workspacecodex.LeadThreadPolicy("example", "/workspace", "") ||
+			!settings.DisableNativeAgents || settings.RuntimeInstructions != workspacecodex.ManagedTeamRoutingInstructions {
 			t.Fatalf("root settings = %#v", settings)
 		}
+	}
+	if settings := rootThreadSettings("", "", "", "", "standalone"); settings.DisableNativeAgents || settings.RuntimeInstructions != "" {
+		t.Fatal("unguarded standalone settings changed", settings)
 	}
 }
 
@@ -178,11 +182,12 @@ func threadCommandInitialAppServer(t *testing.T, cwd string) string {
 	t.Helper()
 	rollout := filepath.Join(t.TempDir(), "rollout.jsonl")
 	return threadCommandAppServer(t, func(connection *websocket.Conn) error {
+		defer connection.CloseNow()
 		if err := threadCommandHandshake(connection); err != nil {
 			return err
 		}
 		started := false
-		for requestNumber := 0; requestNumber < 5; requestNumber++ {
+		for {
 			request, err := threadCommandReadObject(connection)
 			if err != nil {
 				return err
@@ -222,8 +227,10 @@ func threadCommandInitialAppServer(t *testing.T, cwd string) string {
 			if err := threadCommandWriteObject(connection, map[string]any{"id": request["id"], "result": result}); err != nil {
 				return err
 			}
+			if request["method"] == "thread/turns/list" {
+				return nil
+			}
 		}
-		return nil
 	})
 }
 

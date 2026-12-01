@@ -204,7 +204,7 @@ func TestColdAssignmentAndProgressReceiptsRemainKnownAfterExecutionWithoutBrowse
 							}
 							servers, _ := config["mcp_servers"].(map[string]any)
 							server, _ := servers["team"].(map[string]any)
-							if params["threadId"] != "member" || params["developerInstructions"] != "common lifecycle\n\nretained member" || params["sandbox"] != "danger-full-access" || params["approvalPolicy"] != "never" || server["command"] != policy.MCPServer.Command || fmt.Sprint(server["args"]) != "[team-mcp --slug example]" {
+							if params["threadId"] != "member" || params["developerInstructions"] != "common lifecycle\n\nretained member\n\n"+ManagedTeamRoutingInstructions || params["sandbox"] != "danger-full-access" || params["approvalPolicy"] != "never" || server["command"] != policy.MCPServer.Command || fmt.Sprint(server["args"]) != "[team-mcp --slug example]" || config["agents.enabled"] != false || config["features.multi_agent_v2"] != false {
 								t.Error("cold resume lost original member policy", params)
 							}
 							loaded = true

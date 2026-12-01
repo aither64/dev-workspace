@@ -2506,6 +2506,47 @@ func TestRosterAddressesAndAssignmentsAreSessionScoped(t *testing.T) {
 	}
 }
 
+func TestManagedDispatchKeepsTwoSavedMembersSeparateFromNativeChild(t *testing.T) {
+	workspace := t.TempDir()
+	store, err := NewStore(t.TempDir(), workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &testClient{}
+	service := Service{Store: store, Client: client, Workspace: workspace}
+	cwd := filepath.Join(workspace, "work", "example")
+	ctx := context.Background()
+	first, err := service.Add(ctx, "example", "saved-root", cwd, nil, "implementer", "saved-model", "xhigh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := service.Add(ctx, "example", "saved-root", cwd, nil, "reviewer", "saved-model", "xhigh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// This native child occupies the same directory/task spelling, never a saved
+	// member UUID. List results cannot change the roster's assignment destination.
+	client.threads = append(client.threads, codex.ThreadMetadata{ID: "native-child-implementer0", Cwd: cwd, Source: "subAgent", ForkedFromID: "saved-root"})
+	for i, member := range []Member{first, second} {
+		id := fmt.Sprintf("00000000-0000-4000-8000-%012d", i+1)
+		if _, err := service.Assign(ctx, "example", "saved-root", "lead", member.Address, "work", "", "", id); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasPrefix(client.sends[i], member.Thread) || strings.Contains(client.sends[i], "native-child") {
+			t.Fatal("assignment escaped saved UUID", client.sends)
+		}
+	}
+	for _, settings := range client.starts {
+		if !settings.DisableNativeAgents || settings.RuntimeInstructions != workspacecodex.ManagedTeamRoutingInstructions {
+			t.Fatal("member creation lacks load guard", settings)
+		}
+	}
+	roster, err := store.Load("example", "saved-root")
+	if err != nil || len(roster.Members) != 2 || roster.Members[0].Thread != first.Thread || roster.Members[1].Thread != second.Thread {
+		t.Fatal("native child changed saved roster", roster, err)
+	}
+}
+
 func TestRemovedMemberStaysRemovedAcrossLifecycleAndFork(t *testing.T) {
 	workspace := filepath.Join(t.TempDir(), "workspace")
 	store, err := NewStore(t.TempDir(), workspace)

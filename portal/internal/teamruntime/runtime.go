@@ -1792,7 +1792,7 @@ func (service Service) retryCreatingLocked(ctx context.Context, slug, rootThread
 				return Member{}, err
 			}
 			threadID, err = service.Client.StartThreadWithSettings(ctx, cwd, memberEnvironment,
-				codex.ThreadSettings{Model: pending.Model, ReasoningEffort: pending.Effort, Policy: policy, ProjectID: pending.ProjectID})
+				workspacecodex.ManagedTeamSettings(codex.ThreadSettings{Model: pending.Model, ReasoningEffort: pending.Effort, Policy: policy, ProjectID: pending.ProjectID}))
 			if err != nil {
 				threadID, err = service.findStartedMember(ctx, pending.ProjectID, cwd)
 				if err != nil {
@@ -1858,7 +1858,7 @@ func (service Service) retryCreatingLocked(ctx context.Context, slug, rootThread
 		if err != nil {
 			return Member{}, fmt.Errorf("bind %s report tool: %w", address, err)
 		}
-		settings := codex.ThreadSettings{Model: pending.Model, ReasoningEffort: pending.Effort, Policy: boundPolicy}
+		settings := workspacecodex.ManagedTeamSettings(codex.ThreadSettings{Model: pending.Model, ReasoningEffort: pending.Effort, Policy: boundPolicy})
 		var resumeErr error
 		if marked {
 			state, authority, member, err := service.memberOriginContext(slug, rootThreadID, address, true)
@@ -3738,7 +3738,7 @@ func (service Service) forkLocked(ctx context.Context, source *Roster, slug, roo
 				memberEnvironment[key] = value
 			}
 			memberEnvironment["DEV_SESSION_MEMBER_ADDRESS"] = old.Address
-			settings := codex.ThreadSettings{Model: old.Model, ReasoningEffort: old.Effort, Policy: policy}
+			settings := workspacecodex.ManagedTeamSettings(codex.ThreadSettings{Model: old.Model, ReasoningEffort: old.Effort, Policy: policy})
 			if capture != nil {
 				threadID, err = boundClient.ForkAcceptedBoundSource(ctx, boundProof, memberEnvironment, settings)
 			} else {

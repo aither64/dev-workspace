@@ -79,7 +79,7 @@ func newWithOptions(socket, workspace string, options codex.ClientOptions, trans
 	} else {
 		options.AllowImplicitResume = client.allowImplicitResume
 	}
-	options.LifecycleRequestSettings = client.providerRequestSettings
+	options.LifecycleRequestSettings = client.lifecycleRequestSettings
 	client.submissionLedgerPath = options.SubmissionLedgerPath
 	client.Client = codex.NewWithOptions(socket, options)
 	return client
@@ -250,7 +250,7 @@ type creatingMemberResumeKey struct{}
 
 func (c *Client) ResumeRegisteredCreatingThread(ctx context.Context, proof CreatingMemberResume, environment map[string]string, settings codex.ThreadSettings) (string, error) {
 	ctx = context.WithValue(ctx, creatingMemberResumeKey{}, proof)
-	return c.Client.ResumeThreadWithSettings(ctx, proof.Key.OriginalThreadID, filepath.Join(proof.Key.Workspace, "work", proof.Key.Slug), environment, settings)
+	return c.Client.ResumeThreadWithSettings(ctx, proof.Key.OriginalThreadID, filepath.Join(proof.Key.Workspace, "work", proof.Key.Slug), environment, ManagedTeamSettings(settings))
 }
 
 func (c *Client) creatingMemberProviderSettings(ctx context.Context, request codex.LifecycleRequest, proof CreatingMemberResume) (codex.ThreadSettings, error) {
@@ -442,7 +442,7 @@ func (c *Client) ResumeRetainedRoot(ctx context.Context, proof RetainedRootRecov
 		return "", err
 	}
 	scoped := context.WithValue(ctx, retainedRootRecoveryKey{}, proof)
-	id, err := c.Client.ResumeThreadWithSettings(scoped, proof.NativeThreadID, filepath.Join(c.workspace, "work", proof.Key.Slug), environment, settings)
+	id, err := c.Client.ResumeThreadWithSettings(scoped, proof.NativeThreadID, filepath.Join(c.workspace, "work", proof.Key.Slug), environment, ManagedTeamSettings(settings))
 	if err == nil && id != proof.NativeThreadID {
 		return "", errors.New("retained resume returned another native target")
 	}
@@ -496,7 +496,7 @@ func (c *Client) RecoverArchivedRetainedRoot(ctx context.Context, proof Retained
 			return "", errors.New("retained unarchive returned another native identity")
 		}
 	}
-	id, err := c.Client.ResumeThreadWithSettings(scoped, proof.NativeThreadID, filepath.Join(c.workspace, "work", proof.Key.Slug), environment, settings)
+	id, err := c.Client.ResumeThreadWithSettings(scoped, proof.NativeThreadID, filepath.Join(c.workspace, "work", proof.Key.Slug), environment, ManagedTeamSettings(settings))
 	if err == nil && id != proof.NativeThreadID {
 		return "", errors.New("retained recovery returned another native target")
 	}
@@ -734,7 +734,40 @@ func (c *Client) ForkAcceptedBoundSource(ctx context.Context, proof AcceptedBoun
 		return "", err
 	}
 	scoped := context.WithValue(ctx, acceptedBoundForkKey{}, proof)
-	return c.Client.ForkThread(scoped, proof.SourceThreadID, filepath.Join(c.workspace, "work", proof.DestinationSlug), environment, settings)
+	return c.Client.ForkThread(scoped, proof.SourceThreadID, filepath.Join(c.workspace, "work", proof.DestinationSlug), environment, ManagedTeamSettings(settings))
+}
+
+// This policy is applied at the lifecycle RPC boundary, not to accepted sends.
+// A resume can request it for a warm thread, but native may ignore the config;
+// never interrupt, reload or resend a message to manufacture enforcement.
+func (c *Client) lifecycleRequestSettings(ctx context.Context, request codex.LifecycleRequest) (codex.ThreadSettings, error) {
+	settings, err := c.providerRequestSettings(ctx, request)
+	if err != nil || request.Method != "thread/resume" || request.ThreadID == "" || c.RetryPolicyResolver == nil {
+		return settings, err
+	}
+	// The resolver validates the exact saved root/member UUID and current binding.
+	// Same-directory native children and independent utilities are not members.
+	policy, err := c.RetryPolicyResolver(ctx, request.ThreadID)
+	if err != nil {
+		return settings, nil
+	}
+	metadata, err := c.ReadThreadMetadata(ctx, request.ThreadID, false)
+	if err != nil || metadata.ID != request.ThreadID || request.Cwd != "" && request.Cwd != metadata.Cwd {
+		return settings, err
+	}
+	slug := filepath.Base(metadata.Cwd)
+	if !session.ValidSlug(slug) || metadata.Cwd != filepath.Join(c.workspace, "work", slug) {
+		return settings, nil
+	}
+	summary, err := session.Find(c.workspace, slug)
+	if err != nil || summary.Archived || summary.Codex.ThreadID == "" || summary.Codex.SocketPath != c.socket {
+		return settings, nil
+	}
+	settings = ManagedTeamSettings(settings)
+	// An implicit resume preserves live access settings. Carry the retained role
+	// beside routing without replaying the explicit owner's sandbox/approval.
+	settings.Policy = codex.ThreadPolicy{DeveloperInstructions: policy.DeveloperInstructions}
+	return settings, nil
 }
 
 func (c *Client) providerRequestSettings(ctx context.Context, request codex.LifecycleRequest) (codex.ThreadSettings, error) {
@@ -1041,7 +1074,7 @@ func (c *Client) RecoverCreatingThreadWithOptions(
 			// This proven fresh root still has its original policy and environment.
 			return candidateID, nil
 		}
-		return c.ResumeThreadWithSettings(ctx, candidateID, cwd, environment, codex.ThreadSettings{Policy: policy})
+		return c.ResumeThreadWithSettings(ctx, candidateID, cwd, environment, ManagedTeamSettings(codex.ThreadSettings{Policy: policy}))
 	}
 	if options.RetainedRoster {
 		return "", errors.New("retained team roster prevents root thread replacement")

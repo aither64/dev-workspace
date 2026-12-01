@@ -627,6 +627,34 @@ settings still apply. Fork, archive, delete, and revive
 apply the corresponding Codex operation to all roster members with the root
 session.
 
+Managed-team assignments and browser conversations resolve the saved root/member
+UUID. Native child-agent task names belong to a separate registry: a child named
+`implementer0` is not that saved member. Do not copy its history or activity into
+the roster, adopt it, or resend an accepted assignment to change its policy.
+
+Managed root/member creation and verified cold resume request
+`agents.enabled=false` and `features.multi_agent_v2=false`, with a short routing
+instruction alongside the retained role. These load settings are separate from
+durable message options, so queued requests, client IDs and accepted receipts
+keep their original equality checks. Independent utility threads and runtime CI
+observers keep their existing routes and settings.
+
+Provider-owned cold loads apply the same two config keys only after the
+operation proves its exact managed participant or fork destination. The executor
+copies outgoing parameters without changing accepted snapshots, settings,
+instructions, operation IDs or receipts. A retained operation pinned to an older
+source package keeps that executor and its recovery contract; it does not gain
+retroactive suppression. Utilities and unrelated children remain outside this
+provider load policy.
+
+A loaded, subscribed or running native thread can ignore resume configuration.
+A successful resume is therefore not proof that its native child tools are
+disabled. Preserve current turns, children and transcripts; do not interrupt or
+restart them to apply this policy. A later managed native transition requires its
+ordinary ownership and recovery proofs. After profile selection, use the original
+source, operation UUID and journal for forward recovery, or use a reviewed
+corrected successor. Do not select an older profile for rollback.
+
 The root conversation is the lead in both the portal and tmux. The selected
 catalog prompt and retained instructions determine design and application
 ownership. A Solo lead can investigate, design and edit application code without

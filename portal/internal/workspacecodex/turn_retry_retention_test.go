@@ -113,11 +113,11 @@ func (r *retryRetentionWire) serve(w *retrySettingsWire, conn *websocket.Conn) e
 		case method == "thread/read" && r.activated && r.bindingFailure && p["excludeTurns"] == true:
 			r.bindingFailure = false
 			failure = "synthetic post-activation binding failure"
-		case method == "thread/resume" && w.bound && p["developerInstructions"] != nil:
+		case method == "thread/resume" && w.bound && p["sandbox"] != nil:
 			config, _ := p["config"].(map[string]any)
 			servers, _ := config["mcp_servers"].(map[string]any)
 			server, _ := servers["team"].(map[string]any)
-			if p["developerInstructions"] != "common lifecycle\n\n"+w.policy.DeveloperInstructions || p["sandbox"] != w.policy.Sandbox || p["approvalPolicy"] != w.policy.ApprovalPolicy || server["command"] != w.policy.MCPServer.Command {
+			if p["developerInstructions"] != "common lifecycle\n\n"+w.policy.DeveloperInstructions+"\n\n"+ManagedTeamRoutingInstructions || p["sandbox"] != w.policy.Sandbox || p["approvalPolicy"] != w.policy.ApprovalPolicy || server["command"] != w.policy.MCPServer.Command || config["agents.enabled"] != false || config["features.multi_agent_v2"] != false {
 				w.t.Error("explicit prepared send changed authorized instructions/MCP/access", p)
 			}
 			w.resumes++

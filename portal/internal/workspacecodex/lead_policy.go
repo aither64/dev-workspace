@@ -8,6 +8,20 @@ import (
 	"github.com/aither64/codex-web/codex"
 )
 
+// ManagedTeamRoutingInstructions is load policy, not immutable message policy.
+// Native task names are not saved roster member identities.
+const ManagedTeamRoutingInstructions = "Assign managed-team work through dev-session team assign for this exact session and saved roster address. " +
+	"Native child-agent task names do not identify saved team members. Keep existing child work and history separate; never adopt or rebind it as a roster member. " +
+	"Independent verification/review utilities use their existing supported thread routes."
+
+// ManagedTeamSettings is used only by verified root/member creation owners.
+// Existing send options, retained role instructions and their digests stay exact.
+func ManagedTeamSettings(settings codex.ThreadSettings) codex.ThreadSettings {
+	settings.DisableNativeAgents = true
+	settings.RuntimeInstructions = ManagedTeamRoutingInstructions
+	return settings
+}
+
 const leadDeveloperInstructions = "You are the lead and user contact of this development session. " +
 	"At the start of each new substantive work item, inspect the live same-session roster with " +
 	"dev-session team list \"$DEV_SESSION_SLUG\" --as-is. Use retained purposes, access and settings. " +

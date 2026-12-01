@@ -48,6 +48,50 @@ type providerInventory struct {
 	Blockers  []string         `json:"blockers"`
 }
 
+// The provider owner supplies positive participant proof. Decorate only the
+// outgoing load; accepted snapshots and captured instructions remain exact.
+func providerManagedLoadParams(params map[string]any, managed bool) map[string]any {
+	if !managed {
+		return params
+	}
+	result := maps.Clone(params)
+	config, _ := params["config"].(map[string]any)
+	config = maps.Clone(config)
+	if config == nil {
+		config = map[string]any{}
+	}
+	config["agents.enabled"], config["features.multi_agent_v2"] = false, false
+	result["config"] = config
+	return result
+}
+
+func providerManagedParticipant(workspace, stateRoot, socket string, thread providerThread) bool {
+	if thread.MonitorOperationID != "" || !session.ValidSlug(thread.Slug) || thread.Cwd != filepath.Join(workspace, "work", thread.Slug) {
+		return false
+	}
+	summary, err := session.Find(workspace, thread.Slug)
+	if err != nil || summary.Archived || summary.Codex.ThreadID == "" || summary.Codex.SocketPath != socket {
+		return false
+	}
+	if thread.MemberAddress == "" {
+		return thread.ID == summary.Codex.ThreadID
+	}
+	store, err := teamruntime.NewStore(stateRoot, workspace)
+	if err != nil {
+		return false
+	}
+	roster, err := store.Load(thread.Slug, summary.Codex.ThreadID)
+	if err != nil {
+		return false
+	}
+	for _, member := range roster.Members {
+		if member.Address == thread.MemberAddress && member.Thread == thread.ID && member.State == "ready" && member.RemovedAt == nil && member.RetireIntent == "" {
+			return true
+		}
+	}
+	return false
+}
+
 func codexProviderCommand(args []string) error {
 	if len(args) == 0 {
 		return errors.New("codex-provider requires a helper operation")
@@ -227,7 +271,7 @@ func codexProviderCommand(args []string) error {
 					return err
 				}
 			}
-			if err := client.Request(ctx, "thread/resume", params, &original); err != nil {
+			if err := client.Request(ctx, "thread/resume", providerManagedLoadParams(params, providerManagedParticipant(*workspace, *stateRoot, *socket, *thread)), &original); err != nil {
 				return err
 			}
 			if err := validateProviderResponse(*thread, original, ""); err != nil {
@@ -275,6 +319,7 @@ func codexProviderCommand(args []string) error {
 			return err
 		}
 		var result map[string]any
+		params = providerManagedLoadParams(params, providerManagedParticipant(*workspace, *stateRoot, *socket, thread))
 		if err := client.Request(ctx, "thread/resume", params, &result); err != nil {
 			return err
 		}
@@ -326,18 +371,31 @@ func codexProviderCommand(args []string) error {
 }
 
 func providerCodexClient(socket, stateRoot string) *workspacecodex.Client {
+	return providerCodexClientWithManagedLoads(socket, stateRoot, nil)
+}
+
+func providerCodexClientWithManagedLoads(socket, stateRoot string, managed map[string]bool) *workspacecodex.Client {
 	// Retained utility provenance accepts only application-owned sources. Keep
 	// this raw client: inventory must not implicitly resume or install routing,
 	// watches or automatic question answers for a reserved operation.
 	identity := sha256.Sum256([]byte(socket))
-	return &workspacecodex.Client{Client: codex.NewWithOptions(socket, codex.ClientOptions{
+	options := codex.ClientOptions{
 		ThreadSourceKinds:                  []string{"vscode"},
 		PreserveThreadInstructionsOnResume: true,
 		AllowImplicitResume:                func(string) bool { return false },
 		SubmissionLedgerPath:               filepath.Join(stateRoot, "submissions", hex.EncodeToString(identity[:])+".json"),
 		SubmissionDatabasePath:             filepath.Join(stateRoot, "submissions", hex.EncodeToString(identity[:])+".sqlite"),
 		LegacySubmissionLedgerPath:         socket + ".submission-attempts-v3.json",
-	}), CodexHome: os.Getenv("DEV_WORKSPACE_CODEX_HOME")}
+	}
+	if len(managed) != 0 {
+		// Only the continuation owner supplies these validated participant IDs.
+		// A later Send can cold-load even after a previously verified reopen.
+		admitted := maps.Clone(managed)
+		options.LifecycleRequestSettings = func(_ context.Context, request codex.LifecycleRequest) (codex.ThreadSettings, error) {
+			return codex.ThreadSettings{DisableNativeAgents: request.Method == "thread/resume" && admitted[request.ThreadID]}, nil
+		}
+	}
+	return &workspacecodex.Client{Client: codex.NewWithOptions(socket, options), CodexHome: os.Getenv("DEV_WORKSPACE_CODEX_HOME")}
 }
 
 func buildProviderInventory(ctx context.Context, client *workspacecodex.Client, workspace, stateRoot, socket, profile string) (providerInventory, error) {

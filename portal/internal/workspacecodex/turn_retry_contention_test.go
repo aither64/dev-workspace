@@ -84,13 +84,13 @@ func (b *retryContentionWire) serve(w *retrySettingsWire, conn *websocket.Conn) 
 		switch {
 		case armed && method == "thread/items/list" && b.hideHistory.Load():
 			result = map[string]any{"data": []any{}, "nextCursor": nil}
-		case armed && method == "thread/resume":
+		case armed && method == "thread/resume" && p["sandbox"] != nil:
 			// This is the ordinary explicit manual path, which may apply its
 			// authorized policy. Automatic continuation must never take it.
 			config, _ := p["config"].(map[string]any)
 			servers, _ := config["mcp_servers"].(map[string]any)
 			server, _ := servers["team"].(map[string]any)
-			if server["command"] != w.policy.MCPServer.Command || p["developerInstructions"] != "common lifecycle\n\n"+w.policy.DeveloperInstructions {
+			if server["command"] != w.policy.MCPServer.Command || p["developerInstructions"] != "common lifecycle\n\n"+w.policy.DeveloperInstructions+"\n\n"+ManagedTeamRoutingInstructions || config["agents.enabled"] != false || config["features.multi_agent_v2"] != false {
 				w.t.Error("manual resume lost authorized role/MCP", p)
 			}
 			result = map[string]any{"thread": map[string]any{"id": w.thread}}

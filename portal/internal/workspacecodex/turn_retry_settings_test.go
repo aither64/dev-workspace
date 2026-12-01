@@ -214,18 +214,24 @@ func (w *retrySettingsWire) reply(req map[string]any) (any, string, any) {
 		return map[string]any{"data": []any{map[string]any{"id": w.turn, "status": w.status, "error": map[string]any{"codexErrorInfo": w.failureCode, "message": w.failureMessage, "additionalDetails": nil, "misalignment": nil}}}}, "", nil
 	case "thread/resume":
 		w.resumes++
+		config, _ := p["config"].(map[string]any)
+		if config["agents.enabled"] != false || config["features.multi_agent_v2"] != false || p["developerInstructions"] != "common lifecycle\n\n"+w.policy.DeveloperInstructions+"\n\n"+ManagedTeamRoutingInstructions {
+			w.t.Errorf("managed resume lost load policy or retained role: %#v", p)
+		}
 		if !w.bound {
-			config, _ := p["config"].(map[string]any)
 			servers, _ := config["mcp_servers"].(map[string]any)
 			server, _ := servers["team"].(map[string]any)
 			tools, _ := server["tools"].(map[string]any)
 			tool, _ := tools["report_to_lead"].(map[string]any)
-			if p["developerInstructions"] != "common lifecycle\n\n"+w.policy.DeveloperInstructions || p["approvalPolicy"] != "never" || p["sandbox"] != "danger-full-access" || server["command"] != w.policy.MCPServer.Command || fmt.Sprint(server["args"]) != "[team-mcp --slug example]" || fmt.Sprint(server["enabled_tools"]) != "[report_to_lead]" || server["required"] != true || tool["approval_mode"] != "approve" {
+			if p["approvalPolicy"] != "never" || p["sandbox"] != "danger-full-access" || server["command"] != w.policy.MCPServer.Command || fmt.Sprint(server["args"]) != "[team-mcp --slug example]" || fmt.Sprint(server["enabled_tools"]) != "[report_to_lead]" || server["required"] != true || tool["approval_mode"] != "approve" {
 				w.t.Errorf("explicit owner lost inherited policy/MCP: %#v", p)
 			}
 			w.bound = true
 		} else {
-			for _, key := range []string{"config", "developerInstructions", "sandbox", "approvalPolicy", "model", "effort", "collaborationMode"} {
+			if len(config) != 2 {
+				w.t.Errorf("implicit resume changed configuration beyond load policy: %#v", p)
+			}
+			for _, key := range []string{"sandbox", "approvalPolicy", "model", "effort", "collaborationMode"} {
 				if _, present := p[key]; present {
 					w.t.Errorf("implicit warm settings resume changed %s: %#v", key, p)
 				}
