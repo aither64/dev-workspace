@@ -133,6 +133,9 @@ func (l Lifecycle) assessLocalSafety(ctx context.Context, slug, root string, ope
 			view.Reason = reason
 			var detail *DiagnosticError
 			if errors.As(proof, &detail) {
+				if detail.FirstCause == "" {
+					detail.FirstCause = DiagnosticCause(proof)
+				}
 				view.Diagnostic = detail
 			}
 		}

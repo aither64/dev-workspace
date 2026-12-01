@@ -16,9 +16,20 @@ module DevWorkspaceHost
       submission-write submission-transaction send admission
     ].freeze
 
+    MAINTENANCE_MONITOR_STAGES = %w[
+      inventory-store owner-identity owner-match receipt-proof native-project
+      native-thread native-bootstrap native-archive-state native-idle unknown
+    ].freeze
+    MAINTENANCE_ARCHIVE_SUBSTEPS = %w[
+      identity home metadata-initial metadata-identity rollout-path active-file
+      metadata-active-recheck active-file-recheck archive-directory archive-file
+      archive-open archive-header archive-header-identity cancel-check
+      archive-file-recheck metadata-archive-recheck metadata-equality archive-final-file unknown
+    ].freeze
+
     private
 
-    # Keep only the existing delivery observer's fixed fields, never raw stderr.
+    # Keep only fixed delivery/proof fields, never raw stderr or cause text.
     # The source owner may be forwarded through an unselected candidate process.
     def maintenance_control_diagnostics(errors)
       prefix = errors.read(MAINTENANCE_DIAGNOSTIC_LIMIT + 1).to_s.b
@@ -30,6 +41,21 @@ module DevWorkspaceHost
       summary = +''
       prefix.each_line do |line|
         next unless line.end_with?("\n")
+        monitor = /\A(?:[0-9]{4}\/[0-9]{2}\/[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} )?maintenance_monitor stage=(\S+) cause=(\S+) substep=(\S+) owner_elapsed_ms=(-1|[0-9]{1,6}) owner_remaining_ms=(-1|[0-9]{1,6}) proof_elapsed_ms=(-1|[0-9]{1,6}) proof_entry_remaining_ms=(-1|[0-9]{1,6}) proof_exit_remaining_ms=(-1|[0-9]{1,6})\n\z/n.match(line)
+        if monitor
+          stage, cause, substep, *times = monitor.captures
+          next unless MAINTENANCE_MONITOR_STAGES.include?(stage) && %w[deadline cancelled proof-refused unknown].include?(cause) &&
+                      MAINTENANCE_ARCHIVE_SUBSTEPS.include?(substep) && times.all? { |value| value.to_i <= 600_000 }
+          safe = "maintenance_monitor stage=#{stage} cause=#{cause} substep=#{substep} " \
+                 "owner_elapsed_ms=#{times[0]} owner_remaining_ms=#{times[1]} proof_elapsed_ms=#{times[2]} " \
+                 "proof_entry_remaining_ms=#{times[3]} proof_exit_remaining_ms=#{times[4]}\n"
+          if summary.bytesize + safe.bytesize > MAINTENANCE_DIAGNOSTIC_LIMIT
+            truncated = true
+            break
+          end
+          summary << safe
+          next
+        end
         fields = /\A(?:[0-9]{4}\/[0-9]{2}\/[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} )?delivery stage=(\S+) thread=([^ ]*) attempt=([^ ]*) duration=(\S+) failed=(true|false)\n\z/n.match(line)
         next unless fields && MAINTENANCE_DELIVERY_STAGES.include?(fields[1])
         stage, thread, attempt, duration, failed = fields.captures

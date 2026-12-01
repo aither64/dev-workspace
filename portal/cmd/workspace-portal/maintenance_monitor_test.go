@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -607,5 +609,42 @@ func TestMaintenanceCompletedMonitorOwnerRetainsProofWithoutLaunchAuthority(t *t
 	}
 	if native.mutations != before {
 		t.Fatal("maintenance changed native state")
+	}
+}
+
+func TestMaintenanceMonitorFirstCauseProjectionAndExpiredEntry(t *testing.T) {
+	first := &monitoroperation.DiagnosticError{Stage: "native-archive-state", FirstCause: "proof-refused", Substep: "metadata-initial", Err: errors.New("PRIVATE /path"), ProofTiming: true, ProofElapsed: time.Millisecond, ProofEntryRemaining: 3 * time.Second, ProofExitRemaining: 2 * time.Second}
+	joined := errors.Join(first, context.DeadlineExceeded)
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	line := maintenanceMonitorDiagnostic(ctx, time.Now(), joined)
+	for _, want := range []string{"stage=native-archive-state", "cause=proof-refused", "substep=metadata-initial", "owner_remaining_ms=0", "proof_elapsed_ms=1", "proof_entry_remaining_ms=3000", "proof_exit_remaining_ms=2000"} {
+		if !strings.Contains(line, want) {
+			t.Fatal(line, want)
+		}
+	}
+	if strings.Contains(line, "PRIVATE") || !strings.Contains(maintenanceMonitorReason("blocked", joined), "monitor-category=deadline") {
+		t.Fatal("changed original aggregate reason or leaked cause", line)
+	}
+	first.Stage, first.FirstCause, first.Substep = "PRIVATE", "PRIVATE", "PRIVATE"
+	first.ProofElapsed = 24 * time.Hour
+	line = maintenanceMonitorDiagnostic(ctx, time.Now(), first)
+	if strings.Contains(line, "PRIVATE") || !strings.Contains(line, "proof_elapsed_ms=600000") || !strings.Contains(line, "substep=unknown") {
+		t.Fatal(line)
+	}
+
+	_, o, service, f, _, summary := maintenanceMonitorFixture(t)
+	before := f.mutations
+	beforeReads := map[string]int{}
+	for stage, count := range f.reads {
+		beforeReads[stage] = count
+	}
+	var output bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&output)
+	defer log.SetOutput(old)
+	_, err := maintenanceMonitorInventory(ctx, service.Store, summary, o.Services[0].Socket, f)
+	if !errors.Is(err, context.DeadlineExceeded) || f.mutations != before || !reflect.DeepEqual(f.reads, beforeReads) || !strings.Contains(output.String(), "stage=inventory-store cause=deadline") || !strings.Contains(output.String(), "owner_remaining_ms=0") {
+		t.Fatal("expired entry changed proof/effects or lost timing", err, f.reads, output.String())
 	}
 }

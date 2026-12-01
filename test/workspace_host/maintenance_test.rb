@@ -366,6 +366,16 @@ class WorkspaceHostTest < Minitest::Test
     end
   end
 
+  def test_maintenance_control_first_cause_projection_is_fixed_and_bounded
+    valid = "maintenance_monitor stage=native-archive-state cause=proof-refused substep=metadata-initial owner_elapsed_ms=5000 owner_remaining_ms=0 proof_elapsed_ms=1 proof_entry_remaining_ms=3000 proof_exit_remaining_ms=2999\n"
+    diagnostic = valid + valid.sub('proof-refused', 'PRIVATE') + valid.sub('5000', '999999') + valid.sub('metadata-initial', 'PRIVATE') + valid.sub("\n", " PRIVATE\n")
+    response = JSON.generate('schema' => 1, 'status' => 'refused', 'reason' => 'deadline')
+    with_maintenance_control_transport(response, diagnostics: diagnostic) do |host, _, _|
+      assert_raises(DevWorkspaceHost::Error) { host.send(:maintenance_control, {'action' => 'prepare'}) }
+      assert_equal("maintenance control diagnostics truncated=false\n" + valid, host.instance_variable_get(:@err).string)
+    end
+  end
+
   def test_maintenance_control_diagnostics_bound_and_drain_large_stderr_before_join
     diagnostic = "delivery stage=rpc:thread/read thread= attempt= duration=1s failed=true\n" \
                  + ('PRIVATE-STDERR' * 100_000) \

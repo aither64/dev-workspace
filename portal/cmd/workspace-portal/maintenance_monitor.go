@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
+	"log"
 	"regexp"
 	"time"
 
@@ -17,9 +19,65 @@ import (
 // It cannot launch,
 // resume, cancel, archive or manufacture a continuation for a utility.
 func maintenanceMonitorInventory(ctx context.Context, store *monitoroperation.Store, summary session.Summary, socket string, client monitoroperation.LifecycleClient) (monitoroperation.Inventory, error) {
+	started := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	return (monitoroperation.Lifecycle{Store: store, Client: client}).MaintenanceInventory(ctx, summary.Slug, summary.Codex.ThreadID, socket)
+	view, err := (monitoroperation.Lifecycle{Store: store, Client: client}).MaintenanceInventory(ctx, summary.Slug, summary.Codex.ThreadID, socket)
+	if err != nil {
+		log.Print(maintenanceMonitorDiagnostic(ctx, started, err))
+	}
+	return view, err
+}
+
+// This stderr-only projection is separate from the unchanged refusal reason.
+// The first proof cause is not overwritten by an eventual inventory deadline.
+func maintenanceMonitorDiagnostic(ctx context.Context, started time.Time, err error) string {
+	stage, cause, substep := "unknown", "proof-refused", "unknown"
+	elapsed, entry, exit := time.Duration(-1), time.Duration(-1), time.Duration(-1)
+	var detail *monitoroperation.DiagnosticError
+	if errors.As(err, &detail) {
+		switch detail.Stage {
+		case "inventory-store", "owner-identity", "owner-match", "receipt-proof", "native-project", "native-thread", "native-bootstrap", "native-archive-state", "native-idle":
+			stage = detail.Stage
+		}
+		cause = detail.FirstCause
+		if cause == "" {
+			cause = monitoroperation.DiagnosticCause(detail)
+		}
+		switch detail.Substep {
+		case "identity", "home", "metadata-initial", "metadata-identity", "rollout-path", "active-file", "metadata-active-recheck", "active-file-recheck", "archive-directory", "archive-file", "archive-open", "archive-header", "archive-header-identity", "cancel-check", "archive-file-recheck", "metadata-archive-recheck", "metadata-equality", "archive-final-file":
+			substep = detail.Substep
+		}
+		if detail.ProofTiming {
+			elapsed, entry, exit = detail.ProofElapsed, detail.ProofEntryRemaining, detail.ProofExitRemaining
+		}
+	}
+	switch cause {
+	case "deadline", "cancelled", "proof-refused":
+	default:
+		cause = "unknown"
+	}
+	remaining := time.Duration(-1)
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining = time.Until(deadline)
+		if remaining < 0 {
+			remaining = 0
+		}
+	}
+	return fmt.Sprintf("maintenance_monitor stage=%s cause=%s substep=%s owner_elapsed_ms=%d owner_remaining_ms=%d proof_elapsed_ms=%d proof_entry_remaining_ms=%d proof_exit_remaining_ms=%d", stage, cause, substep, maintenanceDiagnosticMillis(time.Since(started)), maintenanceDiagnosticMillis(remaining), maintenanceDiagnosticMillis(elapsed), maintenanceDiagnosticMillis(entry), maintenanceDiagnosticMillis(exit))
+}
+
+// -1 means unavailable; nonnegative values are truncated milliseconds and
+// capped at ten minutes for this diagnostic only. Zero can include a sub-ms span.
+func maintenanceDiagnosticMillis(duration time.Duration) int64 {
+	if duration < 0 {
+		return -1
+	}
+	value := duration.Milliseconds()
+	if value > 600000 {
+		return 600000
+	}
+	return value
 }
 
 var maintenanceMonitorUUID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)

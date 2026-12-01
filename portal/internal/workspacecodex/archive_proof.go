@@ -75,25 +75,45 @@ func (reader archiveIdleMetadataReader) ReadThreadMetadata(ctx context.Context, 
 	return metadata, nil
 }
 
-func ProveArchivedThread(ctx context.Context, reader ThreadMetadataReader, expected ArchivedThreadIdentity) (ArchiveState, error) {
+// ArchiveProofError adds only a transient fixed substep to the original error.
+// It never retains native metadata, file contents or additional error text.
+type ArchiveProofError struct {
+	Substep string
+	Err     error
+}
+
+func (e *ArchiveProofError) Error() string { return e.Err.Error() }
+func (e *ArchiveProofError) Unwrap() error { return e.Err }
+
+func ProveArchivedThread(ctx context.Context, reader ThreadMetadataReader, expected ArchivedThreadIdentity) (state ArchiveState, proofErr error) {
+	substep := "identity"
+	defer func() {
+		if proofErr != nil {
+			proofErr = &ArchiveProofError{Substep: substep, Err: proofErr}
+		}
+	}()
 	if reader == nil || !archiveThreadIDPattern.MatchString(expected.ThreadID) ||
 		!canonicalArchivePath(expected.Cwd) || !canonicalArchivePath(expected.CodexHome) {
 		return ArchiveUnknown, errors.New("archive proof requires a retained thread, canonical directory and Codex home")
 	}
+	substep = "home"
 	resolvedHome, err := filepath.EvalSymlinks(expected.CodexHome)
 	if err != nil || resolvedHome != expected.CodexHome {
 		return ArchiveUnknown, errors.New("archive proof Codex home is not canonical")
 	}
+	substep = "metadata-initial"
 	metadata, err := reader.ReadThreadMetadata(ctx, expected.ThreadID, false)
 	if err != nil {
 		return ArchiveUnknown, fmt.Errorf("read exact Codex thread metadata: %w", err)
 	}
+	substep = "metadata-identity"
 	if err := validateArchiveMetadata(metadata, expected); err != nil {
 		return ArchiveUnknown, err
 	}
 	if metadata.Path == nil {
 		return ArchiveFresh, nil
 	}
+	substep = "rollout-path"
 	path := *metadata.Path
 	if !canonicalArchivePath(path) {
 		return ArchiveUnknown, errors.New("Codex thread has an invalid rollout path")
@@ -103,6 +123,7 @@ func ProveArchivedThread(ctx context.Context, reader ThreadMetadataReader, expec
 		return ArchiveUnknown, errors.New("rollout filename does not match the retained thread")
 	}
 	if archivePathWithin(filepath.Join(expected.CodexHome, "sessions"), path) {
+		substep = "active-file"
 		resolvedParent, err := filepath.EvalSymlinks(filepath.Dir(path))
 		if err != nil || resolvedParent != filepath.Dir(path) {
 			return ArchiveUnknown, errors.New("active rollout directory is not canonical")
@@ -115,10 +136,12 @@ func ProveArchivedThread(ctx context.Context, reader ThreadMetadataReader, expec
 			return ArchiveUnknown, errors.New("active rollout has an invalid file identity")
 		}
 		if expected.RequireActiveFile {
+			substep = "metadata-active-recheck"
 			again, readErr := reader.ReadThreadMetadata(ctx, expected.ThreadID, false)
 			if readErr != nil {
 				return ArchiveUnknown, fmt.Errorf("recheck materialized Codex metadata: %w", readErr)
 			}
+			substep = "active-file-recheck"
 			current, statErr := os.Lstat(path)
 			if readErr != nil || !reflect.DeepEqual(metadata, again) || statErr != nil || !os.SameFile(info, current) {
 				return ArchiveUnknown, errors.New("active rollout changed during materialization proof")
@@ -129,10 +152,12 @@ func ProveArchivedThread(ctx context.Context, reader ThreadMetadataReader, expec
 	if !archivePathWithin(filepath.Join(expected.CodexHome, "archived_sessions"), path) {
 		return ArchiveUnknown, errors.New("Codex thread path is outside this authority's archive")
 	}
+	substep = "archive-directory"
 	resolvedParent, err := filepath.EvalSymlinks(filepath.Dir(path))
 	if err != nil || resolvedParent != filepath.Dir(path) {
 		return ArchiveUnknown, errors.New("archived rollout directory is not canonical")
 	}
+	substep = "archive-file"
 	before, err := os.Lstat(path)
 	if err != nil {
 		return ArchiveUnknown, fmt.Errorf("inspect archived rollout: %w", err)
@@ -140,6 +165,7 @@ func ProveArchivedThread(ctx context.Context, reader ThreadMetadataReader, expec
 	if !before.Mode().IsRegular() || before.Mode()&os.ModeSymlink != 0 {
 		return ArchiveUnknown, errors.New("archived rollout is not a regular non-symlink file")
 	}
+	substep = "archive-open"
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return ArchiveUnknown, fmt.Errorf("open archived rollout: %w", err)
@@ -150,16 +176,20 @@ func ProveArchivedThread(ctx context.Context, reader ThreadMetadataReader, expec
 	if err != nil || !os.SameFile(before, opened) || !opened.Mode().IsRegular() {
 		return ArchiveUnknown, errors.New("archived rollout changed while opening")
 	}
+	substep = "archive-header"
 	first, err := readArchiveHeader(file)
 	if err != nil {
 		return ArchiveUnknown, err
 	}
+	substep = "archive-header-identity"
 	if first.ID != expected.ThreadID || first.Cwd != nil && *first.Cwd != expected.Cwd {
 		return ArchiveUnknown, errors.New("archived rollout header has the wrong thread identity")
 	}
+	substep = "cancel-check"
 	if err := ctx.Err(); err != nil {
 		return ArchiveUnknown, err
 	}
+	substep = "archive-file-recheck"
 	end, err := file.Stat()
 	if err != nil || !os.SameFile(before, end) || end.Size() != before.Size() || !end.ModTime().Equal(before.ModTime()) {
 		return ArchiveUnknown, errors.New("archived rollout changed during proof")
@@ -168,13 +198,16 @@ func ProveArchivedThread(ctx context.Context, reader ThreadMetadataReader, expec
 	if err != nil || !os.SameFile(before, current) || current.Size() != before.Size() || !current.ModTime().Equal(before.ModTime()) {
 		return ArchiveUnknown, errors.New("archived rollout was replaced during proof")
 	}
+	substep = "metadata-archive-recheck"
 	again, err := reader.ReadThreadMetadata(ctx, expected.ThreadID, false)
 	if err != nil {
 		return ArchiveUnknown, fmt.Errorf("recheck archived Codex metadata: %w", err)
 	}
+	substep = "metadata-equality"
 	if err != nil || !reflect.DeepEqual(metadata, again) {
 		return ArchiveUnknown, errors.New("Codex thread metadata changed during archive proof")
 	}
+	substep = "archive-final-file"
 	current, err = os.Lstat(path)
 	if err != nil || !os.SameFile(before, current) || current.Size() != before.Size() || !current.ModTime().Equal(before.ModTime()) {
 		return ArchiveUnknown, errors.New("archived rollout changed during metadata recheck")
