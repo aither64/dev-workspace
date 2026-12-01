@@ -5,7 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"regexp"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/maintenance"
@@ -22,9 +25,12 @@ func maintenanceMonitorInventory(ctx context.Context, store *monitoroperation.St
 	started := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	view, err := (monitoroperation.Lifecycle{Store: store, Client: client}).MaintenanceInventory(ctx, summary.Slug, summary.Codex.ThreadID, socket)
+	timing := monitoroperation.NewMaintenanceTiming(started)
+	view, err := (monitoroperation.Lifecycle{Store: store, Client: client, MaintenanceTiming: timing}).MaintenanceInventory(ctx, summary.Slug, summary.Codex.ThreadID, socket)
 	if err != nil {
-		log.Print(maintenanceMonitorDiagnostic(ctx, started, err))
+		diagnostic := maintenanceMonitorDiagnostic(ctx, started, err)
+		log.Print(diagnostic)
+		err = &maintenanceMonitorBudgetError{err: err, diagnostic: diagnostic, timing: *timing}
 	}
 	return view, err
 }
@@ -131,4 +137,51 @@ func maintenanceMonitorBlockers(blockers []string, first error) error {
 	result.Err = &maintenance.ProofError{Reason: maintenanceMonitorReason(proof.Reason, first)}
 	result.Cause = first
 	return &result
+}
+
+// This wrapper carries a completed, transient snapshot to the existing owner
+// loop. Error identity/text and the first diagnostic cause stay unchanged.
+type maintenanceMonitorBudgetError struct {
+	err        error
+	diagnostic string
+	timing     monitoroperation.MaintenanceTiming
+}
+
+func (e *maintenanceMonitorBudgetError) Error() string { return e.err.Error() }
+func (e *maintenanceMonitorBudgetError) Unwrap() error { return e.err }
+
+const maintenanceBudgetOrdinalMax = 999999999
+
+var maintenanceInventorySequence atomic.Uint64
+
+// Saturation is unavailable (-1), never a duplicate clamped identity.
+func nextMaintenanceInvocation() int64 {
+	for {
+		prior := maintenanceInventorySequence.Load()
+		if prior >= maintenanceBudgetOrdinalMax {
+			return -1
+		}
+		if maintenanceInventorySequence.CompareAndSwap(prior, prior+1) {
+			return int64(prior + 1)
+		}
+	}
+}
+func maintenanceBudgetOrdinal(value int64) int64 {
+	if value < 0 || value > maintenanceBudgetOrdinalMax {
+		return -1
+	}
+	return value
+}
+func maintenanceMonitorBudgetDiagnostic(invocation, owner int64, selected bool, err error) string {
+	var detail *maintenanceMonitorBudgetError
+	if !errors.As(err, &detail) {
+		return ""
+	}
+	t := detail.timing
+	line := fmt.Sprintf("maintenance_monitor_budget process=%d invocation=%d owner=%d selected_first=%t %s", maintenanceBudgetOrdinal(int64(os.Getpid())), maintenanceBudgetOrdinal(invocation), maintenanceBudgetOrdinal(owner), selected, strings.TrimPrefix(detail.diagnostic, "maintenance_monitor "))
+	for i, phase := range []string{"store_list", "operation_projection", "observer_list", "observer_projection", "owner_checks", "utility_loop", "observer_recheck", "observer_checks"} {
+		line += fmt.Sprintf(" %s_ms=%d", phase, maintenanceDiagnosticMillis(t.Phases[i]))
+	}
+	line += fmt.Sprintf(" prefix_count=%d prefix_elapsed_ms=%d slowest_ordinal=%d slowest_elapsed_ms=%d first_proof_ordinal=%d total_count=%d total_elapsed_ms=%d first_block_offset_ms=%d tail_elapsed_ms=%d", maintenanceBudgetOrdinal(t.PrefixCount), maintenanceDiagnosticMillis(t.PrefixElapsed), maintenanceBudgetOrdinal(t.SlowestOrdinal), maintenanceDiagnosticMillis(t.SlowestElapsed), maintenanceBudgetOrdinal(t.FirstProofOrdinal), maintenanceBudgetOrdinal(t.TotalCount), maintenanceDiagnosticMillis(t.TotalElapsed), maintenanceDiagnosticMillis(t.FirstBlockOffset), maintenanceDiagnosticMillis(t.TailElapsed))
+	return line
 }

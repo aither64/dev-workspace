@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"github.com/coder/websocket"
 	"io"
+	"log"
 	"net"
 	"os"
 	"os/exec"
@@ -749,6 +750,8 @@ func maintenanceUUID(seed string) string {
 }
 
 func (m maintenanceControl) inventory(ctx context.Context, o *maintenance.Operation) error {
+	invocation := nextMaintenanceInvocation()
+	var ownerOrdinal int64
 	o.Participants = []maintenance.Participant{}
 	o.Blockers = []string{}
 	o.Children = []maintenance.Child{}
@@ -793,8 +796,16 @@ func (m maintenanceControl) inventory(ctx context.Context, o *maintenance.Operat
 				return &maintenance.ProofError{Reason: "prepare-inventory-ownership-ambiguous"}
 			}
 			retained[base.Thread] = base
+			if ownerOrdinal >= maintenanceBudgetOrdinalMax {
+				ownerOrdinal = -1
+			} else if ownerOrdinal >= 0 {
+				ownerOrdinal++
+			}
 			view, proofErr := maintenanceMonitorInventory(ctx, monitorStore, summary, s.Socket, proofClient)
 			if proofErr != nil {
+				if line := maintenanceMonitorBudgetDiagnostic(invocation, ownerOrdinal, firstMonitorFailure == nil, proofErr); line != "" {
+					log.Print(line)
+				}
 				if firstMonitorFailure == nil {
 					firstMonitorFailure = proofErr
 				}
