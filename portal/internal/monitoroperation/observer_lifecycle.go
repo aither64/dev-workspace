@@ -126,10 +126,13 @@ func (l Lifecycle) AssessLocalSafety(ctx context.Context, slug, root string) (Lo
 // Reuse is private to one maintenance call. The post-native observer scan stays
 // fresh: polls, receipts and new observer records can change during native RPCs.
 func (l Lifecycle) assessLocalSafety(ctx context.Context, slug, root string, operations []Operation, listObservers func(context.Context, string) ([]ObserverRecord, error)) (LocalSafety, error) {
+	phase := l.MaintenanceTiming.begin()
+	l.MaintenanceTiming.startProofs()
 	view := LocalSafety{State: "quiescent", OperationIDs: []string{}}
 	var blockedIDs, attachedIDs []string
 	block := func(id, reason string, proof error) {
 		if len(blockedIDs) == 0 {
+			l.MaintenanceTiming.block(-1)
 			view.Reason = reason
 			var detail *DiagnosticError
 			if errors.As(proof, &detail) {
@@ -153,11 +156,17 @@ func (l Lifecycle) assessLocalSafety(ctx context.Context, slug, root string, ope
 			block(op.ID, "native monitor local effects require original resolution", lifecycleDiagnostic(op, "receipt-proof", "uncertain-state", errors.New("native monitor local effects require original resolution"), nil))
 			continue
 		}
-		if err := l.ProveQuiescent(ctx, op); err != nil {
+		proofStart := l.MaintenanceTiming.begin()
+		err := l.ProveQuiescent(ctx, op)
+		l.MaintenanceTiming.proof(proofStart, err != nil)
+		if err != nil {
 			block(op.ID, err.Error(), err)
 		}
 	}
+	l.MaintenanceTiming.end(5, phase)
+	phase = l.MaintenanceTiming.begin()
 	records, err := listObservers(ctx, slug)
+	l.MaintenanceTiming.end(6, phase)
 	if err != nil {
 		storeErr := &DiagnosticError{Stage: "inventory-store", Category: "unavailable-proof", Err: err}
 		if len(blockedIDs) != 0 {
@@ -171,6 +180,8 @@ func (l Lifecycle) assessLocalSafety(ctx context.Context, slug, root string, ope
 		}
 		return view, storeErr
 	}
+	phase = l.MaintenanceTiming.begin()
+	defer func() { l.MaintenanceTiming.end(7, phase) }()
 	for _, record := range records {
 		if record.Owner.RootThreadID != root {
 			block(record.ID, "observer retained owner changed", lifecycleDiagnostic(Operation{ID: record.ID, Owner: record.Owner}, "owner-match", "identity-mismatch", errors.New("observer retained owner changed"), nil))

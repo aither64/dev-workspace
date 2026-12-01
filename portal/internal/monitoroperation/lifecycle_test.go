@@ -546,3 +546,49 @@ func TestMonitorFirstProofCauseSurvivesLaterObserverDeadline(t *testing.T) {
 		t.Fatal(client.calls)
 	}
 }
+
+func TestMaintenanceTimingFrozenPrefixAndTail(t *testing.T) {
+	now := time.Now()
+	timing := NewMaintenanceTiming(now)
+	timing.now = func() time.Time { return now }
+	advance := func(ms int) { now = now.Add(time.Duration(ms) * time.Millisecond) }
+	start := timing.begin()
+	advance(3)
+	timing.end(0, start)
+	timing.startProofs()
+	for _, ms := range []int{20, 20, 7} {
+		start = timing.begin()
+		advance(ms)
+		timing.proof(start, false)
+	}
+	start = timing.begin()
+	advance(11)
+	timing.proof(start, true)
+	timing.block(-1) // The existing block callback must not replace the first proof.
+	start = timing.begin()
+	advance(30)
+	timing.proof(start, false)
+	advance(5)
+	timing.finish()
+	if timing.PrefixCount != 3 || timing.PrefixElapsed != 47*time.Millisecond || timing.SlowestOrdinal != 1 || timing.SlowestElapsed != 20*time.Millisecond || timing.FirstProofOrdinal != 4 || timing.TotalCount != 5 || timing.TotalElapsed != 88*time.Millisecond || timing.FirstBlockOffset != 61*time.Millisecond || timing.TailElapsed != 35*time.Millisecond {
+		t.Fatalf("wrong frozen summary: %+v", timing)
+	}
+	if timing.Phases[0] != 3*time.Millisecond || timing.Phases[1] != -1 {
+		t.Fatal("unreached phase became zero", timing.Phases)
+	}
+	initial := NewMaintenanceTiming(now)
+	initial.now = timing.now
+	initial.block(-1)
+	advance(2)
+	initial.finish()
+	if initial.PrefixCount != -1 || initial.TotalCount != -1 || initial.FirstProofOrdinal != -1 || initial.TailElapsed != 2*time.Millisecond {
+		t.Fatalf("initial refusal invented proofs: %+v", initial)
+	}
+	timing.TotalCount, timing.PrefixCount = 999999999, 999999999
+	timing.blocked = time.Time{}
+	timing.proof(timing.begin(), false)
+	timing.proof(timing.begin(), false)
+	if timing.TotalCount != -1 || timing.PrefixCount != -1 {
+		t.Fatal("overflow counter regained identity")
+	}
+}

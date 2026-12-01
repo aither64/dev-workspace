@@ -106,12 +106,14 @@ type LifecycleClient interface {
 // never acquires a session lock, resumes a utility, interrupts a command, or
 // performs session lifecycle actions. Completed utilities retain their history.
 type Lifecycle struct {
-	Store            *Store
-	Client           LifecycleClient
-	Observer         CIObserver
-	AuthorizeArchive func(context.Context, ArchiveAuthority) error
-	Now              func() time.Time
-	PiProof          PiLifecycleVerifier
+	// MaintenanceTiming is optional and confined to one MaintenanceInventory call.
+	MaintenanceTiming *MaintenanceTiming
+	Store             *Store
+	Client            LifecycleClient
+	Observer          CIObserver
+	AuthorizeArchive  func(context.Context, ArchiveAuthority) error
+	Now               func() time.Time
+	PiProof           PiLifecycleVerifier
 }
 
 // Pi lifecycle proof is domain tagged and current, never the legacy absence of

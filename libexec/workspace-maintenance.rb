@@ -27,10 +27,43 @@ module DevWorkspaceHost
       archive-file-recheck metadata-archive-recheck metadata-equality archive-final-file unknown
     ].freeze
 
+    # Complete fixed format only: no identity strings, optional tails or raw
+    # errors. Older maintenance_monitor lines retain their parser unchanged.
+    MAINTENANCE_BUDGET_COUNTERS = %w[process invocation owner prefix_count slowest_ordinal first_proof_ordinal total_count].freeze
+    MAINTENANCE_BUDGET_TIMES = %w[
+      owner_elapsed_ms owner_remaining_ms proof_elapsed_ms proof_entry_remaining_ms proof_exit_remaining_ms
+      store_list_ms operation_projection_ms observer_list_ms observer_projection_ms owner_checks_ms
+      utility_loop_ms observer_recheck_ms observer_checks_ms prefix_elapsed_ms slowest_elapsed_ms
+      total_elapsed_ms first_block_offset_ms tail_elapsed_ms
+    ].freeze
+    MAINTENANCE_BUDGET_KEYS = (%w[process invocation owner selected_first stage cause substep] +
+                             MAINTENANCE_BUDGET_TIMES.first(5) + MAINTENANCE_BUDGET_TIMES[5, 8] +
+                             %w[prefix_count prefix_elapsed_ms slowest_ordinal slowest_elapsed_ms first_proof_ordinal
+                                total_count total_elapsed_ms first_block_offset_ms tail_elapsed_ms]).freeze
+
     private
 
     # Keep only fixed delivery/proof fields, never raw stderr or cause text.
     # The source owner may be forwarded through an unselected candidate process.
+    def maintenance_budget_diagnostic(line)
+      return nil if line.bytesize > 2048
+      body = line.sub(/\A(?:[0-9]{4}\/[0-9]{2}\/[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} )?maintenance_monitor_budget /n, '').chomp
+      pairs = body.split(' ').map { |field| field.split('=', -1) }
+      return nil unless pairs.all? { |pair| pair.length == 2 } && pairs.map(&:first) == MAINTENANCE_BUDGET_KEYS
+      return nil unless body == pairs.map { |key, value| "#{key}=#{value}" }.join(' ')
+      fields = pairs.to_h
+      return nil unless MAINTENANCE_MONITOR_STAGES.include?(fields['stage']) &&
+                        %w[deadline cancelled proof-refused unknown].include?(fields['cause']) &&
+                        MAINTENANCE_ARCHIVE_SUBSTEPS.include?(fields['substep']) &&
+                        %w[true false].include?(fields['selected_first'])
+      return nil unless (MAINTENANCE_BUDGET_COUNTERS + MAINTENANCE_BUDGET_TIMES).all? do |key|
+        value = fields[key]
+        limit = MAINTENANCE_BUDGET_COUNTERS.include?(key) ? 999_999_999 : 600_000
+        value.match?(/\A(?:-1|0|[1-9][0-9]{0,8})\z/n) && value.to_i <= limit
+      end
+      "maintenance_monitor_budget #{body}\n"
+    end
+
     def maintenance_control_diagnostics(errors)
       prefix = errors.read(MAINTENANCE_DIAGNOSTIC_LIMIT + 1).to_s.b
       truncated = prefix.bytesize > MAINTENANCE_DIAGNOSTIC_LIMIT
@@ -41,6 +74,16 @@ module DevWorkspaceHost
       summary = +''
       prefix.each_line do |line|
         next unless line.end_with?("\n")
+        if line.match?(/\A(?:[0-9]{4}\/[0-9]{2}\/[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} )?maintenance_monitor_budget /n)
+          safe = maintenance_budget_diagnostic(line)
+          next unless safe
+          if summary.bytesize + safe.bytesize > MAINTENANCE_DIAGNOSTIC_LIMIT
+            truncated = true
+            break
+          end
+          summary << safe
+          next
+        end
         monitor = /\A(?:[0-9]{4}\/[0-9]{2}\/[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} )?maintenance_monitor stage=(\S+) cause=(\S+) substep=(\S+) owner_elapsed_ms=(-1|[0-9]{1,6}) owner_remaining_ms=(-1|[0-9]{1,6}) proof_elapsed_ms=(-1|[0-9]{1,6}) proof_entry_remaining_ms=(-1|[0-9]{1,6}) proof_exit_remaining_ms=(-1|[0-9]{1,6})\n\z/n.match(line)
         if monitor
           stage, cause, substep, *times = monitor.captures

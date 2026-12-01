@@ -376,6 +376,38 @@ class WorkspaceHostTest < Minitest::Test
     end
   end
 
+  def maintenance_budget_fixture
+    values = DevWorkspaceHost::WorkspaceMaintenanceHost::MAINTENANCE_BUDGET_KEYS.to_h { |key| [key, '0'] }
+    values.merge!('process' => '42', 'invocation' => '1', 'owner' => '2', 'selected_first' => 'true',
+                  'stage' => 'native-bootstrap', 'cause' => 'deadline', 'substep' => 'unknown',
+                  'proof_entry_remaining_ms' => '10', 'prefix_count' => '1', 'slowest_ordinal' => '1',
+                  'first_proof_ordinal' => '2', 'total_count' => '3', 'observer_checks_ms' => '-1')
+    "maintenance_monitor_budget #{values.map { |key, value| "#{key}=#{value}" }.join(' ')}\n"
+  end
+
+  def test_maintenance_budget_projection_rejects_malformed_and_retains_bounds
+    valid = maintenance_budget_fixture
+    malformed = [valid.sub('owner=2', 'owner=PRIVATE'), valid.sub('owner=2', 'owner=1000000000'),
+                 valid.sub('prefix_count=1', 'prefix_count=-2'), valid.sub('cause=deadline', 'cause=PRIVATE'),
+                 valid.sub('selected_first=true', 'selected_first=1'), valid.sub('owner=2', 'extra=2'),
+                 valid.sub('owner=2', 'owner=02'), valid.sub('owner=2', 'owner=2 owner=2'),
+                 valid.sub("\n", " PRIVATE\n"), valid.sub('process=42', 'process=42\t'),
+                 valid.sub('proof_entry_remaining_ms=10', 'proof_entry_remaining_ms=600001'),
+                 valid.sub('process=42', "process=#{'9' * 2100}")]
+    response = JSON.generate('schema' => 1, 'status' => 'refused', 'reason' => 'deadline')
+    with_maintenance_control_transport(response, diagnostics: valid + malformed.join) do |host, _, _|
+      assert_raises(DevWorkspaceHost::Error) { host.send(:maintenance_control, {'action' => 'prepare'}) }
+      assert_equal("maintenance control diagnostics truncated=false\n" + valid, host.instance_variable_get(:@err).string)
+      assert_operator(valid.bytesize, :<, 2048)
+    end
+    with_maintenance_control_transport(response, diagnostics: valid * 1000) do |host, _, _|
+      assert_raises(DevWorkspaceHost::Error) { host.send(:maintenance_control, {'action' => 'prepare'}) }
+      safe = host.instance_variable_get(:@err).string
+      assert_includes(safe, 'truncated=true')
+      assert_operator(safe.bytesize, :<=, 16 * 1024 + 64)
+    end
+  end
+
   def test_maintenance_control_diagnostics_bound_and_drain_large_stderr_before_join
     diagnostic = "delivery stage=rpc:thread/read thread= attempt= duration=1s failed=true\n" \
                  + ('PRIVATE-STDERR' * 100_000) \
@@ -396,7 +428,7 @@ class WorkspaceHostTest < Minitest::Test
   end
 
   def test_candidate_maintenance_transport_keeps_forwarded_source_refusal_before_selection
-    diagnostic = "delivery stage=rpc:thread/read thread= attempt= duration=5s failed=true\n"
+    diagnostic = "delivery stage=rpc:thread/read thread= attempt= duration=5s failed=true\n" + maintenance_budget_fixture
     response = JSON.generate('schema' => 1, 'status' => 'refused', 'reason' => 'monitor-operation-unresolved')
     with_maintenance_control_transport(response, diagnostics: diagnostic, forwarded: true, transition: true) do |host, record, witness|
       profile = host.instance_variable_get(:@profile)
@@ -418,6 +450,7 @@ class WorkspaceHostTest < Minitest::Test
       assert_equal('PRIVATE-INVOCATION', sent.fetch('request').fetch('invocation'))
       assert_includes(sent.fetch('argv'), '--worker')
       assert_includes(host.instance_variable_get(:@err).string, 'stage=rpc:thread/read')
+      assert_includes(host.instance_variable_get(:@err).string, maintenance_budget_fixture)
       assert_equal('retained evidence', File.read(witness))
       refute(host.events.drop(before).any? { |event| event.first == :profile_set || event.last.to_s.start_with?('workspace-maintenance@') })
     end

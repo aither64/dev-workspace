@@ -133,6 +133,10 @@ func TestMaintenanceInventoryReuseLateObserverFreshness(t *testing.T) {
 			}
 			once.Do(func() { close(release) })
 			<-joined
+			var timing *maintenanceMonitorBudgetError
+			if !errors.As(proofErr, &timing) || timing.timing.TotalCount != 1 || timing.timing.PrefixCount != 1 || timing.timing.FirstProofOrdinal != -1 || timing.timing.Phases[6] < 0 || timing.timing.Phases[7] != -1 && timing.timing.Phases[7] < 0 {
+				t.Fatal("late observer failure lost whole-proof attribution", proofErr)
+			}
 			if proofErr == nil || native.mutations != mutations {
 				t.Fatal("late change was reused away or changed native effects", proofErr)
 			}

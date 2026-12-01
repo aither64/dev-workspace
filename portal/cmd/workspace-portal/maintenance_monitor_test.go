@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
@@ -293,9 +294,17 @@ func TestMaintenanceMonitorInventoryRetainsTypedNativeCause(t *testing.T) {
 
 func TestMaintenanceInventoryRetainsMonitorDiagnosticWithoutChangingBlockers(t *testing.T) {
 	m, o, _, f, _, _ := maintenanceMonitorFixture(t)
+	var budgetOutput bytes.Buffer
+	oldWriter := log.Writer()
+	log.SetOutput(&budgetOutput)
+	defer log.SetOutput(oldWriter)
 	before := f.mutations
 	err := m.inventory(context.Background(), &o)
 	reason := maintenanceControlFailureReason(err)
+	if strings.Count(budgetOutput.String(), "maintenance_monitor_budget ") != 1 || strings.Count(budgetOutput.String(), "selected_first=true") != 1 {
+		t.Fatal("missing selected first owner summary", budgetOutput.String())
+	}
+
 	if !strings.HasPrefix(reason, "prepare-inventory-blocked:monitor-operation-unresolved;") || !strings.Contains(reason, ";monitor-stage=receipt-proof;monitor-category=uncertain-state;monitor-id=unknown;owner-slug=actor") {
 		t.Fatal(reason)
 	}
@@ -323,6 +332,10 @@ func TestMaintenanceMonitorPreRecordDiagnostics(t *testing.T) {
 			var detail *monitoroperation.DiagnosticError
 			if err == nil || !errors.As(err, &detail) || detail.Stage != stage || detail.MonitorID != "" || detail.OwnerSlug != "" || f.mutations != before {
 				t.Fatalf("misattributed pre-record failure: %v", err)
+			}
+			var budget *maintenanceMonitorBudgetError
+			if !errors.As(err, &budget) || budget.timing.PrefixCount != -1 || budget.timing.TotalCount != -1 || budget.timing.FirstProofOrdinal != -1 || budget.timing.Phases[0] < 0 || budget.timing.Phases[5] != -1 {
+				t.Fatal("initial failure invented utility timing", err)
 			}
 			if stage == "inventory-store" && !errors.Is(err, context.Canceled) {
 				t.Fatal("lost cancellation", err)
@@ -548,6 +561,23 @@ func TestMaintenanceMonitorSharedProofBudget(t *testing.T) {
 				return callCtx.Err()
 			}
 			_, err := maintenanceMonitorInventory(ctx, service.Store, summary, o.Services[0].Socket, f)
+			var budget *maintenanceMonitorBudgetError
+			if !errors.As(err, &budget) || budget.err == nil || budget.Error() != budget.err.Error() || !errors.Is(err, budget.err) {
+				t.Fatal("timing wrapper changed original error", err)
+			}
+			wantPrefix, wantFirst, wantTotal := int64(0), int64(1), int64(1)
+			if mode == "earlier-consumer" {
+				wantPrefix, wantFirst, wantTotal = 1, 2, 2
+			}
+			if mode == "first-nondeadline" {
+				wantTotal = 2
+			}
+			if budget.timing.PrefixCount != wantPrefix || budget.timing.FirstProofOrdinal != wantFirst || budget.timing.TotalCount != wantTotal || budget.timing.Phases[5] < 0 || budget.timing.Phases[6] < 0 || budget.timing.TailElapsed < 0 {
+				t.Fatalf("wrong prefix/total/tail: %+v", budget.timing)
+			}
+			if mode == "earlier-consumer" && budget.timing.SlowestOrdinal != 1 {
+				t.Fatal("earlier successful proof not attributed")
+			}
 			var detail *monitoroperation.DiagnosticError
 			foundDiagnostic := errors.As(err, &detail)
 			stage, category, id, owner := "", "", "", ""
@@ -646,5 +676,95 @@ func TestMaintenanceMonitorFirstCauseProjectionAndExpiredEntry(t *testing.T) {
 	_, err := maintenanceMonitorInventory(ctx, service.Store, summary, o.Services[0].Socket, f)
 	if !errors.Is(err, context.DeadlineExceeded) || f.mutations != before || !reflect.DeepEqual(f.reads, beforeReads) || !strings.Contains(output.String(), "stage=inventory-store cause=deadline") || !strings.Contains(output.String(), "owner_remaining_ms=0") {
 		t.Fatal("expired entry changed proof/effects or lost timing", err, f.reads, output.String())
+	}
+}
+
+func TestMaintenanceMonitorBudgetProjectionCorrelation(t *testing.T) {
+	private := errors.New("PRIVATE identity/path")
+	original := errors.Join(&monitoroperation.DiagnosticError{Stage: "native-bootstrap", FirstCause: "proof-refused", Err: private}, context.DeadlineExceeded)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	timing := monitoroperation.NewMaintenanceTiming(time.Now())
+	wrapped := &maintenanceMonitorBudgetError{err: original, diagnostic: maintenanceMonitorDiagnostic(ctx, time.Now(), original), timing: *timing}
+	for invocation := 1; invocation <= 2; invocation++ {
+		for owner := 1; owner <= 2; owner++ {
+			line := maintenanceMonitorBudgetDiagnostic(int64(invocation), int64(owner), owner == 1, wrapped)
+			if len(line) >= 2048 || strings.Contains(line, "PRIVATE") || !strings.Contains(line, fmt.Sprintf("invocation=%d owner=%d selected_first=%t", invocation, owner, owner == 1)) || !strings.Contains(line, "prefix_count=-1") || !strings.Contains(line, "store_list_ms=-1") {
+				t.Fatal(line)
+			}
+		}
+	}
+	if !errors.Is(wrapped, private) || !errors.Is(wrapped, context.DeadlineExceeded) || wrapped.Unwrap() != original || wrapped.Error() != original.Error() {
+		t.Fatal("changed error chain")
+	}
+	wrapped.timing.TotalCount = maintenanceBudgetOrdinalMax + 1
+	wrapped.timing.TotalElapsed = 24 * time.Hour
+	line := maintenanceMonitorBudgetDiagnostic(maintenanceBudgetOrdinalMax+1, -1, true, wrapped)
+	if !strings.Contains(line, "invocation=-1 owner=-1") || !strings.Contains(line, "total_count=-1 total_elapsed_ms=600000") {
+		t.Fatal(line)
+	}
+	prior := maintenanceInventorySequence.Load()
+	defer maintenanceInventorySequence.Store(prior)
+	maintenanceInventorySequence.Store(maintenanceBudgetOrdinalMax)
+	if nextMaintenanceInvocation() != -1 || nextMaintenanceInvocation() != -1 {
+		t.Fatal("overflow invocation duplicated identity")
+	}
+}
+
+func TestMaintenanceMonitorBudgetSelectsOneOwnerPerInvocation(t *testing.T) {
+	m, o, service, native, _, _ := maintenanceMonitorFixture(t)
+	cwd := filepath.Join(m.workspace, "work", "second")
+	if err := os.MkdirAll(cwd, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for name, text := range map[string]string{
+		"plan.md": "Disposable second owner\n", "state.md": "---\nlifecycle: active\n---\n",
+		"portal.yml": fmt.Sprintf("schema: 1\nslug: second\nrepositories: []\nartifacts: []\ncodex:\n  thread_id: second-root\n  socket_path: %s\n  client_version: 0.165.0\n", o.Services[0].Socket),
+	} {
+		if err := os.WriteFile(filepath.Join(cwd, name), []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	owner, err := monitoroperation.IdentityFor(m.workspace, "second")
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner.Socket, owner.SocketEpoch, owner.OriginTurnID, owner.RuntimeSchema = o.Services[0].Socket, o.Services[0].SocketEpoch, "second-origin", 1
+	second := *service
+	second.ResolveLead = func(context.Context, string) (monitoroperation.Owner, error) { return owner, nil }
+	second.Resolve = func(string) (monitoroperation.Owner, error) { return owner, nil }
+	native.operation, native.cwd = strings.Repeat("2", 32), cwd
+	if _, err := second.Start(context.Background(), owner.RootThreadID, monitoroperation.StartRequest{ID: native.operation, Brief: "Disposable second owner proof", Source: monitoroperation.Source{Kind: "local", Argv: []string{"fixture"}, Cwd: m.workspace, InputIdentity: "fixture", Revision: "fixture", InvocationID: native.operation}}); err != nil {
+		t.Fatal(err)
+	}
+	before, mutations := maintenanceMonitorProofBytes(t, m.store.Root), native.mutations
+	var output bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&output)
+	defer log.SetOutput(old)
+	previousInvocation := ""
+	for i := 0; i < 2; i++ {
+		output.Reset()
+		if err := m.inventory(context.Background(), &o); err == nil {
+			t.Fatal("lost original refusal")
+		}
+		lines := []string{}
+		for _, line := range strings.Split(output.String(), "\n") {
+			if strings.Contains(line, "maintenance_monitor_budget ") {
+				lines = append(lines, line)
+			}
+		}
+		if len(lines) != 2 || strings.Count(strings.Join(lines, "\n"), "selected_first=true") != 1 || !strings.Contains(lines[0], "owner=1 selected_first=true") || !strings.Contains(lines[1], "owner=2 selected_first=false") {
+			t.Fatal("wrong owner/selected correlation", output.String())
+		}
+		first := strings.Fields(strings.Split(lines[0], "maintenance_monitor_budget ")[1])[1]
+		last := strings.Fields(strings.Split(lines[1], "maintenance_monitor_budget ")[1])[1]
+		if first != last || first == previousInvocation {
+			t.Fatal("invocation not shared/unique", lines)
+		}
+		previousInvocation = first
+	}
+	if native.mutations != mutations || !reflect.DeepEqual(before, maintenanceMonitorProofBytes(t, m.store.Root)) {
+		t.Fatal("diagnostics changed records/native effects")
 	}
 }
