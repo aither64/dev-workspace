@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -590,5 +591,138 @@ func TestMaintenanceTimingFrozenPrefixAndTail(t *testing.T) {
 	timing.proof(timing.begin(), false)
 	if timing.TotalCount != -1 || timing.PrefixCount != -1 {
 		t.Fatal("overflow counter regained identity")
+	}
+}
+
+// Controlled costs are accounting evidence, not a filesystem/native latency claim.
+type maintenanceViewProofClient struct {
+	LifecycleClient
+	operations map[string]Operation
+	calls      []string
+	elapsed    time.Duration
+}
+
+func (f *maintenanceViewProofClient) ReadProject(ctx context.Context, id string) (codex.ProjectMetadata, error) {
+	op := f.operations[id]
+	f.calls = append(f.calls, "project:"+op.ID)
+	return codex.ProjectMetadata{ID: id, Name: "monitor " + op.ID}, ctx.Err()
+}
+func (f *maintenanceViewProofClient) ReadThreadMetadata(ctx context.Context, id string, _ bool) (codex.ThreadMetadata, error) {
+	op := f.operations[id]
+	f.calls = append(f.calls, "thread:"+op.ID)
+	project := op.Launch.ProjectID
+	return codex.ThreadMetadata{ID: id, Cwd: filepath.Join(op.Workspace, "work", op.Owner.Slug), ProjectID: &project, Source: "vscode"}, ctx.Err()
+}
+func (f *maintenanceViewProofClient) VerifyHeadlessBootstrap(ctx context.Context, id, _, _, _ string) error {
+	f.calls = append(f.calls, "bootstrap:"+f.operations[id].ID)
+	return ctx.Err()
+}
+func (f *maintenanceViewProofClient) ProveArchivedThread(ctx context.Context, id, _, _ string) (workspacecodex.ArchiveState, error) {
+	f.calls = append(f.calls, "archive:"+f.operations[id].ID)
+	return workspacecodex.ArchiveActive, ctx.Err()
+}
+func (f *maintenanceViewProofClient) RequireArchiveThreadIdle(ctx context.Context, id, _ string, _ workspacecodex.ArchiveState) error {
+	f.calls = append(f.calls, "idle:"+f.operations[id].ID)
+	f.elapsed += 70 * time.Millisecond
+	return ctx.Err()
+}
+func (*maintenanceViewProofClient) ArchiveThread(context.Context, string) error {
+	panic("read view cannot archive")
+}
+
+func TestMaintenanceReadViewColdAndSecondOwnerSixtyProofs(t *testing.T) {
+	service, native, request, owner := operationFixture(t)
+	request.ID = fmt.Sprintf("%032x", 1)
+	request.Source.InvocationID = request.ID
+	native.opID = request.ID
+	first, err := service.Start(context.Background(), owner.RootThreadID, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Both retained owners share one service/store and get one immutable prep view.
+	owners := []Owner{}
+	for _, slug := range []string{"first", "second"} {
+		directory := filepath.Join(service.Store.workspace, "work", slug)
+		if err := os.MkdirAll(directory, 0700); err != nil {
+			t.Fatal(err)
+		}
+		for name, text := range map[string]string{"plan.md": "Disposable accounting fixture\n", "state.md": "---\nlifecycle: active\n---\n", "portal.yml": fmt.Sprintf("schema: 1\nslug: %s\nrepositories: []\nartifacts: []\ncodex:\n  thread_id: %s-root\n  socket_path: %s\n  client_version: 0.172.0\n", slug, slug, owner.Socket)} {
+			if err := os.WriteFile(filepath.Join(directory, name), []byte(text), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		current, err := IdentityFor(service.Store.workspace, slug)
+		if err != nil {
+			t.Fatal(err)
+		}
+		current.Socket, current.SocketEpoch, current.OriginTurnID, current.RuntimeSchema = owner.Socket, owner.SocketEpoch, owner.OriginTurnID, 1
+		owners = append(owners, current)
+	}
+	*owner = owners[0]
+	client := &maintenanceViewProofClient{operations: map[string]Operation{}}
+	expected := map[string][]string{}
+	for index, current := range owners {
+		for i := 0; i < 60; i++ {
+			op := maintenanceVariant(first, fmt.Sprintf("%032x", index*60+i+1))
+			op.Owner = current
+			at := time.Now()
+			op.Launch.TerminatedAt = &at
+			op.Resolution = &Resolution{ID: strings.Repeat("e", 32), At: at, LeadThreadID: current.RootThreadID, Evidence: []string{"synthetic joined proof"}, Detail: "disposable accounting"}
+			if err := service.Store.save(op); err != nil {
+				t.Fatal(err)
+			}
+			client.operations[op.Launch.ProjectID] = op
+			client.operations[op.Launch.ThreadID] = op
+			expected[current.Slug] = append(expected[current.Slug], op.ID)
+		}
+	}
+	before := viewFiles(t, service.Store.directory)
+	reads := service.Store.RecordReads()
+	view, err := PrepareMaintenanceReadView(context.Background(), service.Store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view.decodes != 120 || view.reads != 120 || view.observers.decodes != 0 {
+		t.Fatal("cold strict decode not confined to prep", view.decodes, view.reads)
+	}
+	// The measured-shape model assigns 2.2s to the one cold strict preparation;
+	// each owner still performs all fresh reads plus its serial 60*70ms proofs.
+	cold := 2200 * time.Millisecond
+	for _, current := range owners {
+		client.calls = nil
+		client.elapsed = 0
+		prior := view.decodes
+		beforeReads := view.reads
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, err := (Lifecycle{Store: service.Store, Client: client}).MaintenanceInventoryWithView(ctx, current.Slug, current.RootThreadID, current.Socket, view)
+		cancel()
+		if err != nil {
+			t.Fatal(current.Slug, err)
+		}
+		if view.decodes != prior || len(client.calls) != 300 || client.elapsed != 4200*time.Millisecond {
+			t.Fatal("owner repeated strict decode or skipped proofs", view.decodes, len(client.calls), client.elapsed)
+		}
+		for i, id := range expected[current.Slug] {
+			want := []string{"project:" + id, "thread:" + id, "bootstrap:" + id, "archive:" + id, "idle:" + id}
+			if !reflect.DeepEqual(client.calls[i*5:(i+1)*5], want) {
+				t.Fatal("native call order changed", client.calls[i*5:(i+1)*5])
+			}
+		}
+		// Deterministic accounting, not a real-world latency guarantee.
+		freshReads := view.reads - beforeReads
+		ownerCost := client.elapsed + time.Duration(freshReads)*2500*time.Microsecond
+		if freshReads != 120 || ownerCost != 4500*time.Millisecond || ownerCost >= 5*time.Second || cold+ownerCost <= 5*time.Second {
+			t.Fatal("model did not distinguish prep/owner accounting")
+		}
+	}
+	if service.Store.RecordReads()-reads != 360 || view.decodes != 120 || !reflect.DeepEqual(before, viewFiles(t, service.Store.directory)) {
+		t.Fatal("fresh read count/record bytes changed", service.Store.RecordReads()-reads)
+	}
+	other, err := NewStore(t.TempDir(), service.Store.workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = (Lifecycle{Store: other, Client: client}).MaintenanceInventoryWithView(context.Background(), owners[0].Slug, owners[0].RootThreadID, owners[0].Socket, view); err == nil {
+		t.Fatal("view escaped its captured service/store")
 	}
 }

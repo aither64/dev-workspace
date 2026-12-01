@@ -781,6 +781,7 @@ func (m maintenanceControl) inventory(ctx context.Context, o *maintenance.Operat
 			client.Close()
 			return maintenancePrepareFailure("prepare-inventory-metadata-unavailable", e)
 		}
+		var monitorView *monitoroperation.MaintenanceReadView
 		for _, summary := range summaries {
 			if summary.Archived || summary.Codex.ThreadID == "" || summary.Codex.SocketPath != s.Socket {
 				continue
@@ -796,12 +797,19 @@ func (m maintenanceControl) inventory(ctx context.Context, o *maintenance.Operat
 				return &maintenance.ProofError{Reason: "prepare-inventory-ownership-ambiguous"}
 			}
 			retained[base.Thread] = base
+			if monitorView == nil {
+				monitorView, e = prepareMaintenanceMonitorView(ctx, monitorStore)
+				if e != nil {
+					client.Close()
+					return maintenanceMonitorBlockers([]string{"monitor-operation-unresolved"}, e)
+				}
+			}
 			if ownerOrdinal >= maintenanceBudgetOrdinalMax {
 				ownerOrdinal = -1
 			} else if ownerOrdinal >= 0 {
 				ownerOrdinal++
 			}
-			view, proofErr := maintenanceMonitorInventory(ctx, monitorStore, summary, s.Socket, proofClient)
+			view, proofErr := maintenanceMonitorInventoryWithView(ctx, monitorStore, summary, s.Socket, proofClient, monitorView)
 			if proofErr != nil {
 				if line := maintenanceMonitorBudgetDiagnostic(invocation, ownerOrdinal, firstMonitorFailure == nil, proofErr); line != "" {
 					log.Print(line)
