@@ -8,7 +8,72 @@ module DevWorkspaceHost
   # The Go controller alone interprets and writes private maintenance state.
   # Ruby retains the existing profile/systemd/claim ownership and lock ordering.
   module WorkspaceMaintenanceHost
+    MAINTENANCE_DIAGNOSTIC_LIMIT = 16 * 1024
+    MAINTENANCE_DELIVERY_STAGES = %w[
+      rpc:initialize rpc:project/read rpc:thread/read rpc:thread/turns/list
+      rpc:thread/items/list rpc:thread/list rpc:thread/loaded/list rpc:thread/queue/list
+      writer-lock writer-acquisition transmission submission-lock legacy-ledger-load
+      submission-write submission-transaction send admission
+    ].freeze
+
+    MAINTENANCE_MONITOR_STAGES = %w[
+      inventory-store owner-identity owner-match receipt-proof native-project
+      native-thread native-bootstrap native-archive-state native-idle unknown
+    ].freeze
+    MAINTENANCE_ARCHIVE_SUBSTEPS = %w[
+      identity home metadata-initial metadata-identity rollout-path active-file
+      metadata-active-recheck active-file-recheck archive-directory archive-file
+      archive-open archive-header archive-header-identity cancel-check
+      archive-file-recheck metadata-archive-recheck metadata-equality archive-final-file unknown
+    ].freeze
+
     private
+
+    # Keep only fixed delivery/proof fields, never raw stderr or cause text.
+    # The source owner may be forwarded through an unselected candidate process.
+    def maintenance_control_diagnostics(errors)
+      prefix = errors.read(MAINTENANCE_DIAGNOSTIC_LIMIT + 1).to_s.b
+      truncated = prefix.bytesize > MAINTENANCE_DIAGNOSTIC_LIMIT
+      prefix = prefix.byteslice(0, MAINTENANCE_DIAGNOSTIC_LIMIT)
+      while errors.read(4096)
+        truncated = true
+      end
+      summary = +''
+      prefix.each_line do |line|
+        next unless line.end_with?("\n")
+        monitor = /\A(?:[0-9]{4}\/[0-9]{2}\/[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} )?maintenance_monitor stage=(\S+) cause=(\S+) substep=(\S+) owner_elapsed_ms=(-1|[0-9]{1,6}) owner_remaining_ms=(-1|[0-9]{1,6}) proof_elapsed_ms=(-1|[0-9]{1,6}) proof_entry_remaining_ms=(-1|[0-9]{1,6}) proof_exit_remaining_ms=(-1|[0-9]{1,6})\n\z/n.match(line)
+        if monitor
+          stage, cause, substep, *times = monitor.captures
+          next unless MAINTENANCE_MONITOR_STAGES.include?(stage) && %w[deadline cancelled proof-refused unknown].include?(cause) &&
+                      MAINTENANCE_ARCHIVE_SUBSTEPS.include?(substep) && times.all? { |value| value.to_i <= 600_000 }
+          safe = "maintenance_monitor stage=#{stage} cause=#{cause} substep=#{substep} " \
+                 "owner_elapsed_ms=#{times[0]} owner_remaining_ms=#{times[1]} proof_elapsed_ms=#{times[2]} " \
+                 "proof_entry_remaining_ms=#{times[3]} proof_exit_remaining_ms=#{times[4]}\n"
+          if summary.bytesize + safe.bytesize > MAINTENANCE_DIAGNOSTIC_LIMIT
+            truncated = true
+            break
+          end
+          summary << safe
+          next
+        end
+        fields = /\A(?:[0-9]{4}\/[0-9]{2}\/[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} )?delivery stage=(\S+) thread=([^ ]*) attempt=([^ ]*) duration=(\S+) failed=(true|false)\n\z/n.match(line)
+        next unless fields && MAINTENANCE_DELIVERY_STAGES.include?(fields[1])
+        stage, thread, attempt, duration, failed = fields.captures
+        next unless duration.bytesize <= 64 && duration.match?(/\A(?:[0-9]+(?:\.[0-9]+)?(?:ns|us|ms|s|m|h|\xC2\xB5s))+\z/n)
+        thread, attempt = [thread, attempt].map do |identity|
+          identity.match?(/\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z/n) ? identity : 'unknown'
+        end
+        safe = "delivery stage=#{stage} thread=#{thread} attempt=#{attempt} duration=#{duration} failed=#{failed}\n"
+        if summary.bytesize + safe.bytesize > MAINTENANCE_DIAGNOSTIC_LIMIT
+          truncated = true
+          break
+        end
+        summary << safe
+      end
+      return '' if summary.empty? && !truncated
+
+      "maintenance control diagnostics truncated=#{truncated}\n#{summary}"
+    end
 
     def maintenance_control(request, worker: true, workspace: nil)
       workspace ||= registry.entries.first&.fetch('root')
@@ -20,13 +85,14 @@ module DevWorkspaceHost
       command.concat(['--repair-cancellation-source', @maintenance_cancel_repair]) if @maintenance_cancel_repair
       output = nil
       status = nil
+      diagnostics = ''
       Open3.popen3(*command) do |input, result, errors, waiter|
+        diagnostic = Thread.new { maintenance_control_diagnostics(errors) }
         input.write(JSON.generate(request.merge('schema' => 1, 'invocation' => @env.fetch('INVOCATION_ID', ''))))
         input.close
-        diagnostic = Thread.new { errors.read(16 * 1024); errors.each_line { |_line| } }
         output = result.read(4 * 1024 * 1024 + 1) || ''
         status = waiter.value
-        diagnostic.value
+        diagnostics = diagnostic.value
       end
       raise Error, 'maintenance control failed; retain its journal for recovery' unless status.success?
       raise Error, 'maintenance control response exceeds bounds' if output.bytesize > 4 * 1024 * 1024
@@ -44,6 +110,9 @@ module DevWorkspaceHost
       end
 
       response
+    rescue Error, JSON::ParserError
+      @err.print(diagnostics) if diagnostics && !diagnostics.empty?
+      raise
     end
 
     def maintenance_command(argv)

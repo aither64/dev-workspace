@@ -250,3 +250,35 @@ func TestProveArchivedThreadRejectsMetadataAndFileRaces(t *testing.T) {
 		}
 	})
 }
+
+func TestArchiveProofDiagnosticSubstepsPreserveOriginalReadsAndCause(t *testing.T) {
+	for _, tc := range []struct {
+		name, substep string
+		read          int
+	}{
+		{"initial", "metadata-initial", 1}, {"final", "metadata-archive-recheck", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			identity, reader, _ := archiveProofFixture(t)
+			cause := errors.New("PRIVATE native content")
+			reader.onRead = func(n int) {
+				if n == tc.read {
+					reader.err = cause
+				}
+			}
+			state, err := ProveArchivedThread(context.Background(), reader, identity)
+			var detail *ArchiveProofError
+			if state != ArchiveUnknown || !errors.Is(err, cause) || !errors.As(err, &detail) || detail.Substep != tc.substep || reader.reads != tc.read {
+				t.Fatalf("changed proof or lost substep: %v %v reads=%d", state, err, reader.reads)
+			}
+		})
+	}
+	identity, reader, _ := archiveProofFixture(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := ProveArchivedThread(ctx, reader, identity)
+	var detail *ArchiveProofError
+	if !errors.Is(err, context.Canceled) || !errors.As(err, &detail) || detail.Substep != "cancel-check" || reader.reads != 1 {
+		t.Fatal("moved the original cancellation boundary", err, reader.reads)
+	}
+}

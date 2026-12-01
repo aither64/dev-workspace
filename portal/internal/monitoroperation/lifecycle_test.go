@@ -521,3 +521,28 @@ func TestMaintenanceObserverViewRechecksAfterNativeProof(t *testing.T) {
 		})
 	}
 }
+
+func TestMonitorFirstProofCauseSurvivesLaterObserverDeadline(t *testing.T) {
+	service, native, lifecycle, op := lifecycleFixture(t)
+	zero := 0
+	var err error
+	op, err = service.Report(context.Background(), op.Launch.ThreadID, ReportRequest{Slot: "terminal", Outcome: "passed", ExitStatus: &zero})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cause := errors.New("PRIVATE first proof error")
+	client := &diagnosticLifecycleClient{LifecycleClient: native, stage: "native-archive-state", failure: errors.Join(cause, context.DeadlineExceeded)}
+	lifecycle.Client = client
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	view, err := lifecycle.assessLocalSafety(ctx, op.Owner.Slug, op.Owner.RootThreadID, []Operation{op}, func(context.Context, string) ([]ObserverRecord, error) {
+		return nil, context.DeadlineExceeded
+	})
+	var detail *DiagnosticError
+	if !errors.Is(err, cause) || !errors.Is(err, context.DeadlineExceeded) || !errors.As(err, &detail) || detail != view.Diagnostic || detail.FirstCause != "proof-refused" || detail.Stage != "native-archive-state" || !detail.ProofTiming || detail.ProofElapsed < 0 || detail.ProofEntryRemaining != -1 || detail.ProofExitRemaining != -1 {
+		t.Fatalf("lost first cause/timing or changed joined causes: %+v %v", detail, err)
+	}
+	if !reflect.DeepEqual(client.calls, []string{"native-project", "native-thread", "native-bootstrap", "native-archive-state"}) {
+		t.Fatal(client.calls)
+	}
+}

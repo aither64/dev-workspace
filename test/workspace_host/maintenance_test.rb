@@ -317,9 +317,11 @@ class WorkspaceHostTest < Minitest::Test
   end
 
   def test_maintenance_control_transport_preserves_success_and_validation
+    diagnostic = "delivery stage=rpc:thread/read thread= attempt= duration=1s failed=true\n"
     response = {'schema' => 1, 'status' => 'pending', 'startup' => {'pending' => true}}
-    with_maintenance_control_transport(JSON.generate(response)) do |host, _record, witness|
+    with_maintenance_control_transport(JSON.generate(response), diagnostics: diagnostic) do |host, _record, witness|
       assert_equal(response, host.send(:maintenance_control, {'action' => 'startup-status'}, worker: false))
+      assert_empty(host.instance_variable_get(:@err).string)
       assert_equal('retained evidence', File.read(witness))
       assert_empty(host.events)
     end
@@ -327,13 +329,97 @@ class WorkspaceHostTest < Minitest::Test
      ['not JSON', 0, JSON::ParserError, nil],
      ['{"schema":2,"status":"pending"}', 0, DevWorkspaceHost::Error, 'invalid response'],
      ['x' * (4 * 1024 * 1024 + 1), 0, DevWorkspaceHost::Error, 'exceeds bounds']].each do |output, status, type, message|
-      with_maintenance_control_transport(output, status: status) do |host, _record, witness|
+      with_maintenance_control_transport(output, status: status, diagnostics: diagnostic) do |host, _record, witness|
         error = assert_raises(type) { host.send(:maintenance_control, {'action' => 'startup-status'}) }
         assert_includes(error.message, message) if message
         refute_includes(error.message, 'PRIVATE-STDERR')
+        assert_includes(host.instance_variable_get(:@err).string, 'stage=rpc:thread/read')
         assert_equal('retained evidence', File.read(witness))
         assert_empty(host.events)
       end
+    end
+  end
+
+  def test_maintenance_control_diagnostics_keep_order_and_redact_untrusted_fields
+    thread = '11223344-1122-4122-8122-112233441122'
+    diagnostic = "2026/12/01 10:11:12 delivery stage=rpc:thread/read thread=#{thread} attempt= duration=251.5ms failed=true\n" \
+                 "delivery stage=submission-transaction thread=PRIVATE-PROMPT attempt=PRIVATE-LEDGER duration=5s failed=true\n" \
+                 "delivery stage=rpc:thread/queue/list thread= attempt= duration=12µs failed=false\n" \
+                 "delivery stage=PRIVATE-OUTPUT thread= attempt= duration=1s failed=true\n" \
+                 "delivery stage=rpc:thread/read thread= attempt= duration=PRIVATE-ERROR failed=true\n" \
+                 "delivery stage=rpc:thread/read thread= attempt= duration=1s failed=true PRIVATE-TAIL\n" \
+                 "\xFFPRIVATE-MALFORMED\n"
+    response = JSON.generate('schema' => 1, 'status' => 'refused', 'reason' => 'deadline')
+    with_maintenance_control_transport(response, diagnostics: diagnostic) do |host, record, witness|
+      request = {'action' => 'prepare', 'private' => 'PRIVATE-REQUEST'}
+      error = assert_raises(DevWorkspaceHost::Error) { host.send(:maintenance_control, request) }
+      assert_equal('maintenance control refused: deadline (action=prepare operation=unknown)', error.message)
+      safe = host.instance_variable_get(:@err).string
+      assert_equal("maintenance control diagnostics truncated=false\n" \
+                   "delivery stage=rpc:thread/read thread=#{thread} attempt=unknown duration=251.5ms failed=true\n" \
+                   "delivery stage=submission-transaction thread=unknown attempt=unknown duration=5s failed=true\n" \
+                   "delivery stage=rpc:thread/queue/list thread=unknown attempt=unknown duration=12µs failed=false\n", safe)
+      refute_includes(safe, 'PRIVATE')
+      assert_equal(request.merge('schema' => 1, 'invocation' => 'PRIVATE-INVOCATION'), JSON.parse(File.read(record)).fetch('request'))
+      assert_equal('retained evidence', File.read(witness))
+      assert_empty(host.events)
+    end
+  end
+
+  def test_maintenance_control_first_cause_projection_is_fixed_and_bounded
+    valid = "maintenance_monitor stage=native-archive-state cause=proof-refused substep=metadata-initial owner_elapsed_ms=5000 owner_remaining_ms=0 proof_elapsed_ms=1 proof_entry_remaining_ms=3000 proof_exit_remaining_ms=2999\n"
+    diagnostic = valid + valid.sub('proof-refused', 'PRIVATE') + valid.sub('5000', '999999') + valid.sub('metadata-initial', 'PRIVATE') + valid.sub("\n", " PRIVATE\n")
+    response = JSON.generate('schema' => 1, 'status' => 'refused', 'reason' => 'deadline')
+    with_maintenance_control_transport(response, diagnostics: diagnostic) do |host, _, _|
+      assert_raises(DevWorkspaceHost::Error) { host.send(:maintenance_control, {'action' => 'prepare'}) }
+      assert_equal("maintenance control diagnostics truncated=false\n" + valid, host.instance_variable_get(:@err).string)
+    end
+  end
+
+  def test_maintenance_control_diagnostics_bound_and_drain_large_stderr_before_join
+    diagnostic = "delivery stage=rpc:thread/read thread= attempt= duration=1s failed=true\n" \
+                 + ('PRIVATE-STDERR' * 100_000) \
+                 + "\ndelivery stage=submission-transaction thread= attempt= duration=9s failed=true\n"
+    response = JSON.generate('schema' => 1, 'status' => 'refused', 'reason' => 'deadline')
+    [diagnostic, "delivery stage=rpc:thread/read thread= attempt= duration=1s failed=true\n" * 1000].each do |stderr|
+      with_maintenance_control_transport(response, diagnostics: stderr) do |host, _, _|
+        # The child fills stderr before reading a request larger than a pipe.
+        assert_raises(DevWorkspaceHost::Error) { host.send(:maintenance_control, {'action' => 'prepare', 'private' => 'PRIVATE-REQUEST' * 10_000}) }
+        safe = host.instance_variable_get(:@err).string
+        assert_includes(safe, 'diagnostics truncated=true')
+        assert_includes(safe, 'stage=rpc:thread/read')
+        refute_includes(safe, 'PRIVATE')
+        refute_includes(safe, 'submission-transaction')
+        assert_operator(safe.bytesize, :<=, 16 * 1024 + 64)
+      end
+    end
+  end
+
+  def test_candidate_maintenance_transport_keeps_forwarded_source_refusal_before_selection
+    diagnostic = "delivery stage=rpc:thread/read thread= attempt= duration=5s failed=true\n"
+    response = JSON.generate('schema' => 1, 'status' => 'refused', 'reason' => 'monitor-operation-unresolved')
+    with_maintenance_control_transport(response, diagnostics: diagnostic, forwarded: true, transition: true) do |host, record, witness|
+      profile = host.instance_variable_get(:@profile)
+      selected = File.realpath(profile)
+      contract = File.join(selected, 'share/workspace-portal/runtime-contract.json')
+      File.write(contract, JSON.generate(JSON.parse(File.read(contract)).merge(
+        'maintenanceStateSchema' => 2, 'maintenancePolicy' => 2, 'maintenanceHeldCompletionPolicy' => 1)))
+      host.define_singleton_method(:codex_restart_required?) { |*, **| true }
+      source = File.join(File.dirname(selected), 'source')
+      before = host.events.length
+      assert_equal(1, host.run('workspace-host', ['switch', '--source', source, '--from-candidate', '--enable-maintenance']))
+      assert_equal(selected, File.realpath(profile))
+      assert_includes(host.instance_variable_get(:@err).string, 'maintenance control refused: monitor-operation-unresolved')
+      sent = JSON.parse(File.read(record))
+      assert_equal(File.join(selected, 'bin/workspace-portal'), sent.fetch('source'))
+      assert_equal('prepare', sent.fetch('request').fetch('action'))
+      assert_equal(selected, sent.fetch('request').fetch('operation').fetch('sourcePackage'))
+      assert_equal(host.candidate, sent.fetch('request').fetch('operation').fetch('candidatePackage'))
+      assert_equal('PRIVATE-INVOCATION', sent.fetch('request').fetch('invocation'))
+      assert_includes(sent.fetch('argv'), '--worker')
+      assert_includes(host.instance_variable_get(:@err).string, 'stage=rpc:thread/read')
+      assert_equal('retained evidence', File.read(witness))
+      refute(host.events.drop(before).any? { |event| event.first == :profile_set || event.last.to_s.start_with?('workspace-maintenance@') })
     end
   end
 
@@ -897,24 +983,36 @@ class WorkspaceHostTest < Minitest::Test
     end
   end
 
-  def with_maintenance_control_transport(output, status: 0)
-    with_transition_host do |host, paths|
+  def with_maintenance_control_transport(output, status: 0, diagnostics: 'PRIVATE-STDERR is not JSON', forwarded: false, transition: false)
+    fixture = transition ? method(:with_maintenance_transition_host) : method(:with_transition_host)
+    fixture.call do |host, paths|
       host.executing_package = host.candidate
       host.instance_variable_set(:@env, host.instance_variable_get(:@env).merge('INVOCATION_ID' => 'PRIVATE-INVOCATION'))
       record = File.join(paths.fetch(:root), 'request.json')
       witness = File.join(paths.fetch(:root), 'retained-evidence')
       File.write(witness, 'retained evidence')
       helper = File.join(host.candidate, 'bin/workspace-portal')
-      File.write(helper, <<~RUBY)
+      source = forwarded ? File.join(File.realpath(host.instance_variable_get(:@profile)), 'bin/workspace-portal') : helper
+      File.write(source, <<~RUBY)
         #!#{RbConfig.ruby}
         require 'json'
-        File.write(#{record.dump}, JSON.generate('request' => JSON.parse(STDIN.read), 'argv' => ARGV))
-        STDERR.write('PRIVATE-STDERR is not JSON')
+        if ARGV.first == 'pi-team-preflight'
+          puts JSON.generate('schema' => 1, 'required' => false, 'sessions' => [])
+          exit
+        end
+        STDERR.write(#{diagnostics.dump})
+        File.write(#{record.dump}, JSON.generate('request' => JSON.parse(STDIN.read), 'argv' => ARGV, 'source' => __FILE__, 'pid' => Process.pid))
         STDOUT.write(#{output.dump})
         exit #{status}
       RUBY
-      File.chmod(0o755, helper)
+      File.chmod(0o755, source)
+      if forwarded
+        File.write(helper, "#!#{RbConfig.ruby}\nexec(#{source.dump}, *ARGV)\n")
+        File.chmod(0o755, helper)
+      end
       yield host, record, witness
+      pid = JSON.parse(File.read(record)).fetch('pid')
+      assert_raises(Errno::ECHILD) { Process.waitpid(pid, Process::WNOHANG) }
     end
   end
 

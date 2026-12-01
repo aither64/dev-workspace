@@ -12,10 +12,14 @@ import (
 )
 
 // DiagnosticError retains a fixed proof boundary without changing the existing
-// error text. Operator projections must validate its metadata and omit causes.
+// error text. Operator projections validate metadata and omit raw cause text.
 type DiagnosticError struct {
 	Stage, Category, MonitorID, OwnerSlug string
 	Err, Cause                            error
+	FirstCause, Substep                   string
+	// Proof timing spans the whole utility proof, not an individual RPC/substep.
+	ProofTiming                                           bool
+	ProofElapsed, ProofEntryRemaining, ProofExitRemaining time.Duration
 }
 
 func (e *DiagnosticError) Error() string { return e.Err.Error() }
@@ -25,7 +29,68 @@ func lifecycleDiagnostic(op Operation, stage, category string, err, cause error)
 	if cause != nil {
 		category = "unavailable-proof"
 	}
-	return &DiagnosticError{Stage: stage, Category: category, MonitorID: op.ID, OwnerSlug: op.Owner.Slug, Err: err, Cause: cause}
+	detail := &DiagnosticError{Stage: stage, Category: category, MonitorID: op.ID, OwnerSlug: op.Owner.Slug, Err: err, Cause: cause}
+	if cause != nil {
+		detail.FirstCause = DiagnosticCause(cause)
+	} else {
+		detail.FirstCause = DiagnosticCause(err)
+	}
+	var archive *workspacecodex.ArchiveProofError
+	if errors.As(err, &archive) {
+		detail.Substep = archive.Substep
+	}
+	return detail
+}
+
+// DiagnosticCause classifies only this proof's own error chain before a later
+// inventory failure can be joined to it. It does not interpret raw error text.
+func DiagnosticCause(err error) string {
+	// Joined errors preserve order. Classify the original first cause, rather
+	// than allowing a later context error to replace it in this projection.
+	for depth := 0; err != nil && depth < 32; depth++ {
+		if err == context.DeadlineExceeded {
+			return "deadline"
+		}
+		if err == context.Canceled {
+			return "cancelled"
+		}
+		if detail, ok := err.(*DiagnosticError); ok {
+			if detail.FirstCause != "" {
+				return detail.FirstCause
+			}
+			if detail.Cause != nil {
+				err = detail.Cause
+			} else {
+				err = detail.Err
+			}
+			continue
+		}
+		if joined, ok := err.(interface{ Unwrap() []error }); ok {
+			causes := joined.Unwrap()
+			if len(causes) == 0 {
+				break
+			}
+			err = causes[0]
+			continue
+		}
+		wrapped := errors.Unwrap(err)
+		if wrapped == nil {
+			break
+		}
+		err = wrapped
+	}
+	return "proof-refused"
+}
+
+func proofRemaining(ctx context.Context) time.Duration {
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining := time.Until(deadline)
+		if remaining < 0 {
+			return 0
+		}
+		return remaining
+	}
+	return -1
 }
 
 type LifecycleClient interface {
@@ -99,7 +164,17 @@ func (l Lifecycle) State(ctx context.Context, op Operation) (workspacecodex.Arch
 // ProveQuiescent ignores only the external-effects fence, so an exact lead can
 // attach evidence without pretending an unknown launch or native send ended.
 // It is safe inside Service.CheckResolution's existing operation transaction.
-func (l Lifecycle) ProveQuiescent(ctx context.Context, op Operation) error {
+func (l Lifecycle) ProveQuiescent(ctx context.Context, op Operation) (proofErr error) {
+	started, entryRemaining := time.Now(), proofRemaining(ctx)
+	defer func() {
+		var detail *DiagnosticError
+		if errors.As(proofErr, &detail) {
+			copy := *detail
+			copy.ProofTiming = true
+			copy.ProofElapsed, copy.ProofEntryRemaining, copy.ProofExitRemaining = time.Since(started), entryRemaining, proofRemaining(ctx)
+			proofErr = &copy
+		}
+	}()
 	if op.Pi != nil {
 		if op.Pi.Validate() != nil || op.Pi.Settlement == nil || op.Pi.Settlement.State != "settled" || op.Pi.Launch.TerminatedAt == nil {
 			return ErrPiUtilityUnavailable
