@@ -102,6 +102,10 @@ func (s *Store) ListObservers(ctx context.Context, slug string) ([]ObserverRecor
 }
 
 func (s *Store) listObservers(ctx context.Context, slug string, read func(string) (ObserverRecord, error)) ([]ObserverRecord, error) {
+	return s.listObserversWithNative(ctx, slug, read, s.read)
+}
+
+func (s *Store) listObserversWithNative(ctx context.Context, slug string, read func(string) (ObserverRecord, error), readNative func(string) (Operation, error)) ([]ObserverRecord, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -140,7 +144,7 @@ func (s *Store) listObservers(ctx context.Context, slug string, read func(string
 		// wait on their external calls; mutators still lock and revalidate.
 		// This snapshot alone does not prove that an admitted effect settled.
 		var native *Operation
-		if op, err := s.read(nativePath); err == nil {
+		if op, err := readNative(nativePath); err == nil {
 			native = &op
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return nil, err
@@ -175,6 +179,7 @@ func cloneObserver(record ObserverRecord) ObserverRecord {
 // Only the strict decode of an identical file's identical bytes can be reused.
 type observerView struct {
 	store          *Store
+	retention      *maintenanceViewCapacity
 	validated      map[string]validatedObserver
 	reads, decodes uint64
 }
@@ -191,8 +196,17 @@ func (v *observerView) list(ctx context.Context, slug string) ([]ObserverRecord,
 	return v.store.listObservers(ctx, slug, v.read)
 }
 func (v *observerView) read(path string) (ObserverRecord, error) {
+	return v.readContext(context.Background(), path)
+}
+func (v *observerView) readContext(ctx context.Context, path string) (ObserverRecord, error) {
+	if err := ctx.Err(); err != nil {
+		return ObserverRecord{}, err
+	}
 	data, info, err := v.store.readObserverBytes(path)
 	if err != nil {
+		return ObserverRecord{}, err
+	}
+	if err := ctx.Err(); err != nil {
 		return ObserverRecord{}, err
 	}
 	v.reads++
@@ -204,8 +218,13 @@ func (v *observerView) read(path string) (ObserverRecord, error) {
 	if err != nil {
 		return ObserverRecord{}, err
 	}
+	if err := ctx.Err(); err != nil {
+		return ObserverRecord{}, err
+	}
 	// The returned record never aliases the private validated snapshot.
-	v.validated[path] = validatedObserver{info: info, data: data, record: copyObserverSnapshot(record)}
+	if _, exists := v.validated[path]; v.retention == nil || !exists && v.retention.keep(len(data)) {
+		v.validated[path] = validatedObserver{info: info, data: data, record: copyObserverSnapshot(record)}
+	}
 	return record, nil
 }
 func (s *Store) readObserver(path string) (ObserverRecord, error) {
@@ -272,9 +291,14 @@ func copyObserverSnapshot(record ObserverRecord) ObserverRecord {
 		record.LocalProof.Evidence = slices.Clone(record.LocalProof.Evidence)
 	}
 	record.CanceledAt = observerSnapshotPointer(record.CanceledAt)
-	record.Events = slices.Clone(record.Events)
-	for i := range record.Events {
-		event := &record.Events[i]
+	record.Events = copyMonitorEvents(record.Events)
+	return record
+}
+
+func copyMonitorEvents(events []Event) []Event {
+	events = slices.Clone(events)
+	for i := range events {
+		event := &events[i]
 		event.Report.ExitStatus = observerSnapshotPointer(event.Report.ExitStatus)
 		event.Report.Evidence = slices.Clone(event.Report.Evidence)
 		event.Delivery.Receipt = observerSnapshotPointer(event.Delivery.Receipt)
@@ -288,7 +312,7 @@ func copyObserverSnapshot(record ObserverRecord) ObserverRecord {
 			}
 		}
 	}
-	return record
+	return events
 }
 
 // DecodeObserverRecord validates retained observer bytes without storage or locks.

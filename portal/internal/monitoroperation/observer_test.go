@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -764,138 +765,151 @@ func TestObserverListSnapshotCancellationOrderAndAbsentStore(t *testing.T) {
 }
 
 func TestMaintenanceObserverViewFreshReadsAndInvalidation(t *testing.T) {
-	for _, mode := range []string{"unchanged", "changed", "replaced", "inserted", "deleted", "malformed-foreign", "new-malformed-foreign", "oversize", "duplicate", "schema", "unknown", "trailing", "mode", "collision", "cancelled", "expired"} {
-		t.Run(mode, func(t *testing.T) {
-			ctx := context.Background()
-			service, _, request, _ := operationFixture(t)
-			record, err := service.StartCIObservation(ctx, "lead", ciRequest(request))
-			if err != nil {
-				t.Fatal(err)
-			}
-			path, _ := service.Store.observerPath(record.ID)
-			original, _ := os.ReadFile(path)
-			view := newObserverView(service.Store)
-			initial, err := view.list(ctx, "")
-			if err != nil || len(initial) != 1 || view.reads != 1 || view.decodes != 1 {
-				t.Fatal(initial, err, view.reads, view.decodes)
-			}
-			expected, expectedDecodes := 1, uint64(1)
-			bad := false
-			switch mode {
-			case "changed":
-				record.Detail = "Changed after initial proof"
-				data, _ := json.Marshal(record)
-				if err := os.WriteFile(path, data, 0600); err != nil {
-					t.Fatal(err)
-				}
-				expectedDecodes = 2
-			case "replaced":
-				replacement := path + ".replacement"
-				if err := os.WriteFile(replacement, original, 0600); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.Rename(replacement, path); err != nil {
-					t.Fatal(err)
-				}
-				expectedDecodes = 2
-			case "inserted":
-				request.ID = strings.Repeat("9", 32)
-				if _, err := service.StartCIObservation(ctx, "lead", ciRequest(request)); err != nil {
-					t.Fatal(err)
-				}
-				expected, expectedDecodes = 2, 2
-			case "deleted":
-				if err := os.Remove(path); err != nil {
-					t.Fatal(err)
-				}
-				expected = 0
-			case "new-malformed-foreign":
-				if err := os.WriteFile(filepath.Join(filepath.Dir(path), strings.Repeat("b", 32)+".json"), []byte("{"), 0600); err != nil {
-					t.Fatal(err)
-				}
-				bad = true
-			case "oversize":
-				if err := os.WriteFile(path, bytes.Repeat([]byte(" "), maxOperationBytes+1), 0600); err != nil {
-					t.Fatal(err)
-				}
-				bad = true
-			case "malformed-foreign", "duplicate", "schema", "unknown", "trailing":
-				data := original
-				switch mode {
-				case "malformed-foreign":
-					data = []byte("{")
-				case "duplicate":
-					data = bytes.Replace(original, []byte(`"schema":1`), []byte(`"schema":1,"schema":1`), 1)
-				case "schema":
-					data = bytes.Replace(original, []byte(`"schema":1`), []byte(`"schema":2`), 1)
-				case "unknown":
-					data = bytes.Replace(original, []byte(`"schema":1`), []byte(`"schema":1,"unexpected":true`), 1)
-				case "trailing":
-					data = append(append([]byte{}, original...), []byte(" {}")...)
-				}
-				if err := os.WriteFile(path, data, 0600); err != nil {
-					t.Fatal(err)
-				}
-				bad = true
-			case "mode":
-				if err := os.Chmod(path, 0644); err != nil {
-					t.Fatal(err)
-				}
-				bad = true
-			case "collision":
-				other, _, legacyRequest, _ := operationFixture(t)
-				op, err := other.Start(ctx, "lead", ciRequest(legacyRequest))
+	for _, prepared := range []bool{false, true} {
+		for _, mode := range []string{"unchanged", "changed", "replaced", "inserted", "deleted", "malformed-foreign", "new-malformed-foreign", "oversize", "duplicate", "schema", "unknown", "trailing", "mode", "collision", "cancelled", "expired"} {
+			t.Run(fmt.Sprintf("prepared=%t/%s", prepared, mode), func(t *testing.T) {
+				ctx := context.Background()
+				service, _, request, _ := operationFixture(t)
+				record, err := service.StartCIObservation(ctx, "lead", ciRequest(request))
 				if err != nil {
 					t.Fatal(err)
 				}
-				op.Workspace, op.ID = service.Store.workspace, record.ID
-				if err := service.Store.save(op); err != nil {
-					t.Fatal(err)
+				path, _ := service.Store.observerPath(record.ID)
+				original, _ := os.ReadFile(path)
+				view := newObserverView(service.Store)
+				list := view.list
+				expectedReads := uint64(1)
+				if prepared {
+					shared, err := PrepareMaintenanceReadView(ctx, service.Store)
+					if err != nil {
+						t.Fatal(err)
+					}
+					view = shared.observers
+					list = shared.listObservers
+					expectedReads = 2
 				}
-				bad = true
-			case "cancelled":
-				var cancel context.CancelFunc
-				ctx, cancel = context.WithCancel(ctx)
-				cancel()
-				bad = true
-			case "expired":
-				var cancel context.CancelFunc
-				ctx, cancel = context.WithDeadline(ctx, time.Now().Add(-time.Second))
-				defer cancel()
-				bad = true
-			}
-			// A foreign slug must not hide changed malformed/colliding records.
-			slug := ""
-			if bad {
-				slug = "unrelated-owner"
-			}
-			final, err := view.list(ctx, slug)
-			if bad {
-				if err == nil {
-					t.Fatal("invalid fresh state reused a validated snapshot")
+				initial, err := list(ctx, "")
+				if err != nil || len(initial) != 1 || view.reads != expectedReads || view.decodes != 1 {
+					t.Fatal(initial, err, view.reads, view.decodes)
 				}
-				if mode == "cancelled" && !errors.Is(err, context.Canceled) {
-					t.Fatal(err)
+				expected, expectedDecodes := 1, uint64(1)
+				bad := false
+				switch mode {
+				case "changed":
+					record.Detail = "Changed after initial proof"
+					data, _ := json.Marshal(record)
+					if err := os.WriteFile(path, data, 0600); err != nil {
+						t.Fatal(err)
+					}
+					expectedDecodes = 2
+				case "replaced":
+					replacement := path + ".replacement"
+					if err := os.WriteFile(replacement, original, 0600); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Rename(replacement, path); err != nil {
+						t.Fatal(err)
+					}
+					expectedDecodes = 2
+				case "inserted":
+					request.ID = strings.Repeat("9", 32)
+					if _, err := service.StartCIObservation(ctx, "lead", ciRequest(request)); err != nil {
+						t.Fatal(err)
+					}
+					expected, expectedDecodes = 2, 2
+				case "deleted":
+					if err := os.Remove(path); err != nil {
+						t.Fatal(err)
+					}
+					expected = 0
+				case "new-malformed-foreign":
+					if err := os.WriteFile(filepath.Join(filepath.Dir(path), strings.Repeat("b", 32)+".json"), []byte("{"), 0600); err != nil {
+						t.Fatal(err)
+					}
+					bad = true
+				case "oversize":
+					if err := os.WriteFile(path, bytes.Repeat([]byte(" "), maxOperationBytes+1), 0600); err != nil {
+						t.Fatal(err)
+					}
+					bad = true
+				case "malformed-foreign", "duplicate", "schema", "unknown", "trailing":
+					data := original
+					switch mode {
+					case "malformed-foreign":
+						data = []byte("{")
+					case "duplicate":
+						data = bytes.Replace(original, []byte(`"schema":1`), []byte(`"schema":1,"schema":1`), 1)
+					case "schema":
+						data = bytes.Replace(original, []byte(`"schema":1`), []byte(`"schema":2`), 1)
+					case "unknown":
+						data = bytes.Replace(original, []byte(`"schema":1`), []byte(`"schema":1,"unexpected":true`), 1)
+					case "trailing":
+						data = append(append([]byte{}, original...), []byte(" {}")...)
+					}
+					if err := os.WriteFile(path, data, 0600); err != nil {
+						t.Fatal(err)
+					}
+					bad = true
+				case "mode":
+					if err := os.Chmod(path, 0644); err != nil {
+						t.Fatal(err)
+					}
+					bad = true
+				case "collision":
+					other, _, legacyRequest, _ := operationFixture(t)
+					op, err := other.Start(ctx, "lead", ciRequest(legacyRequest))
+					if err != nil {
+						t.Fatal(err)
+					}
+					op.Workspace, op.ID = service.Store.workspace, record.ID
+					if err := service.Store.save(op); err != nil {
+						t.Fatal(err)
+					}
+					bad = true
+				case "cancelled":
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithCancel(ctx)
+					cancel()
+					bad = true
+				case "expired":
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithDeadline(ctx, time.Now().Add(-time.Second))
+					defer cancel()
+					bad = true
 				}
-				if mode == "expired" && !errors.Is(err, context.DeadlineExceeded) {
-					t.Fatal(err)
+				// A foreign slug must not hide changed malformed/colliding records.
+				slug := ""
+				if bad {
+					slug = "unrelated-owner"
 				}
-				return
-			}
-			cold, err := service.Store.ListObservers(ctx, slug)
-			if err != nil || !reflect.DeepEqual(final, cold) || len(final) != expected || view.decodes != expectedDecodes {
-				t.Fatal("snapshot differs from cold scan", final, cold, err, view.decodes)
-			}
-			if mode == "unchanged" && view.reads != 2 {
-				t.Fatal("identical cache hit skipped fresh read", view.reads)
-			}
-			if mode == "changed" && final[0].Detail != record.Detail {
-				t.Fatal("changed content hidden")
-			}
-		})
+				final, err := list(ctx, slug)
+				if bad {
+					if err == nil {
+						t.Fatal("invalid fresh state reused a validated snapshot")
+					}
+					if mode == "cancelled" && !errors.Is(err, context.Canceled) {
+						t.Fatal(err)
+					}
+					if mode == "expired" && !errors.Is(err, context.DeadlineExceeded) {
+						t.Fatal(err)
+					}
+					return
+				}
+				cold, err := service.Store.ListObservers(ctx, slug)
+				if err != nil || !reflect.DeepEqual(final, cold) || len(final) != expected || view.decodes != expectedDecodes {
+					t.Fatal("snapshot differs from cold scan", final, cold, err, view.decodes)
+				}
+				if mode == "unchanged" && view.reads != expectedReads+1 {
+					t.Fatal("identical cache hit skipped fresh read", view.reads)
+				}
+				if mode == "changed" && final[0].Detail != record.Detail {
+					t.Fatal("changed content hidden")
+				}
+			})
+		}
 	}
-}
 
+}
 func TestMaintenanceObserverViewSnapshotDoesNotAlias(t *testing.T) {
 	service, _, request, _ := operationFixture(t)
 	record, err := service.StartCIObservation(context.Background(), "lead", ciRequest(request))
@@ -937,5 +951,216 @@ func TestMaintenanceObserverViewSnapshotDoesNotAlias(t *testing.T) {
 	cold, err := service.Store.readObserver(path)
 	if err != nil || !reflect.DeepEqual(view.validated[path].record, cold) {
 		t.Fatal("cached snapshot aliased final result", err)
+	}
+}
+
+func maintenanceVariant(op Operation, id string) Operation {
+	op = copyOperationSnapshot(op)
+	op.ID = id
+	op.Source.InvocationID = id
+	op.RequestDigest = digest(StartRequest{ID: op.ID, Brief: op.Brief, Source: op.Source, CancellationScope: op.CancellationScope})
+	op.Launch.MessageID = derivedID(id, "launch")
+	op.Launch.ProjectID = "project-" + id
+	op.Launch.ThreadID = "utility-" + id
+	if op.Launch.Receipt != nil {
+		op.Launch.Receipt.ClientUserMessageID = op.Launch.MessageID
+		op.Launch.Receipt.TurnID = "turn-" + id
+	}
+	return op
+}
+
+func TestMaintenanceReadViewNativeFreshnessAndFallback(t *testing.T) {
+	for _, mode := range []string{"unchanged", "changed", "replaced", "new", "deleted", "corrupt", "duplicate", "unknown", "workspace", "filename", "root", "receipt", "mode", "oversize", "collision", "capacity", "byte-capacity"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			service, _, request, _ := operationFixture(t)
+			op, err := service.Start(ctx, "lead", request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			path, _ := service.Store.path(op.ID)
+			original, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			view := newMaintenanceReadView(service.Store)
+			fallback := mode == "capacity" || mode == "byte-capacity"
+			if mode == "capacity" {
+				view.capacity.records = 256
+			} else if mode == "byte-capacity" {
+				view.capacity.bytes = 16 * 1024 * 1024
+			}
+			if _, err = view.prepare(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if !view.capacity.frozen || view.decodes != 1 {
+				t.Fatal("initial decode not prepared once", view.decodes)
+			}
+			initial, err := view.list(ctx, "")
+			if err != nil || len(initial) != 1 {
+				t.Fatal(initial, err)
+			}
+			if !fallback && view.decodes != 1 {
+				t.Fatal("cold owner repeated strict decode")
+			}
+			initial[0].Source.Argv[0] = "caller-mutation"
+			if !fallback && view.native[path].record.Source.Argv[0] == "caller-mutation" {
+				t.Fatal("snapshot aliased owner")
+			}
+			bad := false
+			switch mode {
+			case "changed":
+				op.UtilityPolicy.Instructions = "changed current instructions"
+			case "root":
+				op.Owner.RootThreadID = "changed-root"
+			case "receipt":
+				op.Launch.Receipt.TurnID = "changed-receipt"
+			case "replaced":
+				replacement := path + ".replacement"
+				if err = os.WriteFile(replacement, original, 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err = os.Rename(replacement, path); err != nil {
+					t.Fatal(err)
+				}
+			case "new":
+				if err = service.Store.save(maintenanceVariant(op, strings.Repeat("4", 32))); err != nil {
+					t.Fatal(err)
+				}
+			case "deleted":
+				if err = os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+			case "corrupt":
+				if err = os.WriteFile(path, []byte("{"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				bad = true
+			case "duplicate":
+				if err = os.WriteFile(path, []byte(strings.Replace(string(original), `"schema":1`, `"schema":1,"schema":1`, 1)), 0600); err != nil {
+					t.Fatal(err)
+				}
+				bad = true
+			case "unknown":
+				if err = os.WriteFile(path, []byte(strings.Replace(string(original), `"schema":1`, `"unexpected":1,"schema":1`, 1)), 0600); err != nil {
+					t.Fatal(err)
+				}
+				bad = true
+			case "workspace":
+				op.Workspace += "/changed"
+				bad = true
+			case "filename":
+				if err = os.Rename(path, filepath.Join(filepath.Dir(path), strings.Repeat("4", 32)+".json")); err != nil {
+					t.Fatal(err)
+				}
+				bad = true
+			case "mode":
+				if err = os.Chmod(path, 0644); err != nil {
+					t.Fatal(err)
+				}
+				bad = true
+			case "oversize":
+				if err = os.WriteFile(path, bytes.Repeat([]byte(" "), maxOperationBytes+1), 0600); err != nil {
+					t.Fatal(err)
+				}
+				bad = true
+			case "collision":
+				observer, err := service.StartCIObservation(ctx, "lead", ciRequest(StartRequest{ID: strings.Repeat("4", 32), Brief: request.Brief, Source: request.Source}))
+				if err != nil {
+					t.Fatal(err)
+				}
+				observer.ID = op.ID
+				data, _ := json.Marshal(observer)
+				buddy, _ := service.Store.observerPath(op.ID)
+				if err = os.WriteFile(buddy, data, 0600); err != nil {
+					t.Fatal(err)
+				}
+				bad = true
+			}
+			if mode == "changed" || mode == "root" || mode == "receipt" || mode == "workspace" {
+				data, _ := json.Marshal(op)
+				if err = os.WriteFile(path, data, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := viewFiles(t, service.Store.directory)
+			priorDecodes := view.decodes
+			result, err := view.list(ctx, "")
+			if (err != nil) != bad {
+				t.Fatal("fresh read did not preserve refusal", mode, err)
+			}
+			if !reflect.DeepEqual(before, viewFiles(t, service.Store.directory)) {
+				t.Fatal("read view changed records")
+			}
+			if !bad && mode != "deleted" {
+				if len(result) == 0 || result[0].Source.Argv[0] == "caller-mutation" {
+					t.Fatal("stale/mutable snapshot")
+				}
+				if mode == "root" && result[0].Owner.RootThreadID != "changed-root" || mode == "receipt" && result[0].Launch.Receipt.TurnID != "changed-receipt" {
+					t.Fatal("changed semantics reused")
+				}
+				if mode != "unchanged" && view.decodes <= priorDecodes {
+					t.Fatal("changed/replaced/new/fallback record skipped decoder")
+				}
+			}
+			if fallback {
+				if len(view.native) != 0 {
+					t.Fatal("capacity miss retained data")
+				}
+				if err := os.WriteFile(path, []byte("{"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := view.list(ctx, ""); err == nil {
+					t.Fatal("capacity fallback skipped strict validation")
+				}
+				if err := os.WriteFile(path, original, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !bad {
+				fresh, err := PrepareMaintenanceReadView(ctx, service.Store)
+				if err != nil || fresh == view || fresh.decodes == 0 && mode != "deleted" {
+					t.Fatal("next invocation reused old cache", err)
+				}
+			}
+		})
+	}
+}
+
+type maintenancePreparationContext struct {
+	context.Context
+	calls, limit int
+	cause        error
+}
+
+func (c *maintenancePreparationContext) Err() error {
+	c.calls++
+	if c.calls >= c.limit {
+		return c.cause
+	}
+	return nil
+}
+func TestMaintenanceReadViewPreparationCancellation(t *testing.T) {
+	for _, format := range []string{"native", "observer"} {
+		for _, cause := range []error{context.Canceled, context.DeadlineExceeded} {
+			service, _, request, _ := operationFixture(t)
+			limit := 5 // checkpoint following native strict decode
+			var err error
+			if format == "native" {
+				_, err = service.Start(context.Background(), "lead", request)
+			} else {
+				_, err = service.StartCIObservation(context.Background(), "lead", ciRequest(request))
+				limit = 10 // checkpoint following observer strict decode
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			before := viewFiles(t, service.Store.directory)
+			ctx := &maintenancePreparationContext{Context: context.Background(), limit: limit, cause: cause}
+			view, err := PrepareMaintenanceReadView(ctx, service.Store)
+			if view != nil || !errors.Is(err, cause) || !reflect.DeepEqual(before, viewFiles(t, service.Store.directory)) {
+				t.Fatal("prep failure retained a view or changed records", format, err)
+			}
+		}
 	}
 }

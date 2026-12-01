@@ -72,10 +72,14 @@ func TestMaintenanceInventoryReuseLateObserverFreshness(t *testing.T) {
 				}
 				return ctx.Err()
 			}
+			prepared, err := prepareMaintenanceMonitorView(context.Background(), service.Store)
+			if err != nil {
+				t.Fatal(err)
+			}
 			mutations := native.mutations
 			go func() {
 				defer close(joined)
-				_, proofErr = maintenanceMonitorInventory(context.Background(), service.Store, summary, o.Services[0].Socket, native)
+				_, proofErr = maintenanceMonitorInventoryWithView(context.Background(), service.Store, summary, o.Services[0].Socket, native, prepared)
 			}()
 			defer func() { once.Do(func() { close(release) }); <-joined }()
 			select {
@@ -287,6 +291,33 @@ func TestMaintenanceInventoryReuseForeignValidationBeforeNative(t *testing.T) {
 					t.Fatal("foreign validation ran native proof or changed state")
 				}
 			})
+		}
+	}
+}
+
+func TestMaintenancePreparedViewFailureBeforeNativeAndJournal(t *testing.T) {
+	for _, cause := range []error{context.Canceled, context.DeadlineExceeded} {
+		m, o, service, native, _, _ := maintenanceMonitorFixture(t)
+		native.reads = nil
+		before, mutations := maintenanceMonitorProofBytes(t, m.store.Root), native.mutations
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		var parent context.Context = ctx
+		if cause == context.DeadlineExceeded {
+			parent = &maintenanceSyntheticDeadline{Context: context.Background(), done: make(chan struct{})}
+			parent.(*maintenanceSyntheticDeadline).expire()
+		}
+		view, err := prepareMaintenanceMonitorView(parent, service.Store)
+		var detail *monitoroperation.DiagnosticError
+		if view != nil || !errors.Is(err, cause) || !errors.As(err, &detail) || detail.Stage != "inventory-store" {
+			t.Fatal("prep lost typed original cause", err)
+		}
+		err = m.inventory(parent, &o)
+		if !errors.Is(err, cause) || !errors.As(err, &detail) || detail.Stage != "inventory-store" {
+			t.Fatal("inventory bypassed prep failure", err)
+		}
+		if len(native.reads) != 0 || native.mutations != mutations || !reflect.DeepEqual(before, maintenanceMonitorProofBytes(t, m.store.Root)) {
+			t.Fatal("failed prep ran native work or wrote a journal")
 		}
 	}
 }

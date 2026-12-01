@@ -59,6 +59,22 @@ positive grace period, defaulting to 90 seconds. Preparation saves that value;
 the worker records one absolute deadline before it sends any pause notice.
 Recovery uses the same deadline.
 
+Before creating an operation, monitor inventory prepares a strict local read
+view once per captured workspace/service, in service order. This preparation
+has a separate cooperative five-second allowance under the invocation context.
+It performs no native proof. Each owner then has its own five-second allowance
+for fresh discovery and bounded reads, identity and receipt checks, projections,
+all serial native proofs, and the final fresh observer scan. Only strict decode
+of the same file's unchanged bytes is reused. Changed or uncached records still
+receive strict validation within the owner's allowance. A failed preparation
+creates no journal and performs no native proof; owner exhaustion still refuses
+the update. Views are private to that invocation and discarded afterward.
+
+Initial inventory has no encompassing deadline. These allowances do not renew
+one another or change the saved pause deadline, which starts later on entry to
+pausing. Cooperative local checkpoints cannot preempt an individual filesystem
+call or JSON decode.
+
 Each native pause request, including any nested reconciliation, has a
 five-second limit and cannot extend the saved grace deadline. Interruption and
 notice reconciliation then share a 30-second allowance. Explicit recovery after

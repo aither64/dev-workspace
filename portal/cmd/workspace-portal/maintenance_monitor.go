@@ -22,11 +22,26 @@ import (
 // It cannot launch,
 // resume, cancel, archive or manufacture a continuation for a utility.
 func maintenanceMonitorInventory(ctx context.Context, store *monitoroperation.Store, summary session.Summary, socket string, client monitoroperation.LifecycleClient) (monitoroperation.Inventory, error) {
+	return maintenanceMonitorInventoryWithView(ctx, store, summary, socket, client, nil)
+}
+
+// This is a separate, once-per-service cooperative local preparation allowance.
+// It does not reset owner proof budgets or the later saved pause deadline.
+func prepareMaintenanceMonitorView(ctx context.Context, store *monitoroperation.Store) (*monitoroperation.MaintenanceReadView, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	view, err := monitoroperation.PrepareMaintenanceReadView(ctx, store)
+	if err != nil {
+		return nil, &monitoroperation.DiagnosticError{Stage: "inventory-store", Category: "unavailable-proof", Err: err}
+	}
+	return view, nil
+}
+func maintenanceMonitorInventoryWithView(ctx context.Context, store *monitoroperation.Store, summary session.Summary, socket string, client monitoroperation.LifecycleClient, prepared *monitoroperation.MaintenanceReadView) (monitoroperation.Inventory, error) {
 	started := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	timing := monitoroperation.NewMaintenanceTiming(started)
-	view, err := (monitoroperation.Lifecycle{Store: store, Client: client, MaintenanceTiming: timing}).MaintenanceInventory(ctx, summary.Slug, summary.Codex.ThreadID, socket)
+	view, err := (monitoroperation.Lifecycle{Store: store, Client: client, MaintenanceTiming: timing}).MaintenanceInventoryWithView(ctx, summary.Slug, summary.Codex.ThreadID, socket, prepared)
 	if err != nil {
 		diagnostic := maintenanceMonitorDiagnostic(ctx, started, err)
 		log.Print(diagnostic)

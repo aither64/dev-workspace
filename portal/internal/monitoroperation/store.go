@@ -155,27 +155,39 @@ func cloneOperation(op Operation) Operation {
 }
 
 func (s *Store) read(path string) (Operation, error) {
-	var op Operation
+	data, _, err := s.readOperationBytes(path)
+	if err != nil {
+		return Operation{}, err
+	}
+	return s.decodeOperation(path, data)
+}
+
+func (s *Store) readOperationBytes(path string) ([]byte, os.FileInfo, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return op, err
+		return nil, nil, err
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
-		return op, err
+		return nil, nil, err
 	}
 	if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() > maxOperationBytes {
-		return op, errors.New("monitor operation state must be a bounded private regular file")
+		return nil, nil, errors.New("monitor operation state must be a bounded private regular file")
 	}
 	s.recordReads.Add(1)
 	data, err := io.ReadAll(io.LimitReader(f, maxOperationBytes+1))
 	if err != nil {
-		return op, err
+		return nil, nil, err
 	}
 	if len(data) > maxOperationBytes {
-		return op, errors.New("monitor operation state exceeds bound")
+		return nil, nil, errors.New("monitor operation state exceeds bound")
 	}
+	return data, info, nil
+}
+
+func (s *Store) decodeOperation(path string, data []byte) (Operation, error) {
+	var op Operation
 	if err := uniqueJSONKeys(json.NewDecoder(bytes.NewReader(data))); err != nil {
 		return op, err
 	}
@@ -282,6 +294,10 @@ func (s *Store) save(op Operation) error {
 }
 
 func (s *Store) List(ctx context.Context, slug string) ([]Operation, error) {
+	return s.list(ctx, slug, s.read, s.readObserver)
+}
+
+func (s *Store) list(ctx context.Context, slug string, read func(string) (Operation, error), readObserver func(string) (ObserverRecord, error)) ([]Operation, error) {
 	entries, err := os.ReadDir(s.directory)
 	if errors.Is(err, os.ErrNotExist) {
 		return []Operation{}, nil
@@ -306,12 +322,12 @@ func (s *Store) List(ctx context.Context, slug string) ([]Operation, error) {
 		}
 		// Atomic publication permits a validated snapshot without waiting on
 		// another operation's native RPC. Mutators revalidate under Lock.
-		op, err := s.read(path)
+		op, err := read(path)
 		if err != nil {
 			return nil, err
 		}
 		observerPath, _ := s.observerPath(op.ID)
-		if record, err := s.readObserver(observerPath); err == nil {
+		if record, err := readObserver(observerPath); err == nil {
 			if err := validateObserverPair(&op, record); err != nil {
 				return nil, err
 			}

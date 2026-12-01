@@ -531,6 +531,10 @@ func TestMaintenanceMonitorSharedProofBudget(t *testing.T) {
 				completeMaintenanceMonitorProof(t, service, f, last)
 			}
 			completeMaintenanceObserverProof(t, service, first.Owner)
+			prepared, err := prepareMaintenanceMonitorView(context.Background(), service.Store)
+			if err != nil {
+				t.Fatal(err)
+			}
 			before, mutations := maintenanceMonitorProofBytes(t, m.store.Root), f.mutations
 			ctx := &maintenanceSyntheticDeadline{Context: context.Background(), done: make(chan struct{})}
 			defer ctx.expire()
@@ -560,7 +564,7 @@ func TestMaintenanceMonitorSharedProofBudget(t *testing.T) {
 				}
 				return callCtx.Err()
 			}
-			_, err := maintenanceMonitorInventory(ctx, service.Store, summary, o.Services[0].Socket, f)
+			_, err = maintenanceMonitorInventoryWithView(ctx, service.Store, summary, o.Services[0].Socket, f, prepared)
 			var budget *maintenanceMonitorBudgetError
 			if !errors.As(err, &budget) || budget.err == nil || budget.Error() != budget.err.Error() || !errors.Is(err, budget.err) {
 				t.Fatal("timing wrapper changed original error", err)
