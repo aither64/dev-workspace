@@ -36,12 +36,24 @@ func prepareMaintenanceMonitorView(ctx context.Context, store *monitoroperation.
 	}
 	return view, nil
 }
+
+const (
+	maintenanceMonitorOwnerLimit = 30 * time.Second
+	maintenanceMonitorProofLimit = 5 * time.Second
+)
+
 func maintenanceMonitorInventoryWithView(ctx context.Context, store *monitoroperation.Store, summary session.Summary, socket string, client monitoroperation.LifecycleClient, prepared *monitoroperation.MaintenanceReadView) (monitoroperation.Inventory, error) {
+	return maintenanceMonitorInventoryWithLimits(ctx, store, summary, socket, client, prepared, maintenanceMonitorOwnerLimit, maintenanceMonitorProofLimit)
+}
+
+// Limits are injected only by focused context tests; production uses the fixed
+// owner budget once and a child budget for each complete serial utility proof.
+func maintenanceMonitorInventoryWithLimits(ctx context.Context, store *monitoroperation.Store, summary session.Summary, socket string, client monitoroperation.LifecycleClient, prepared *monitoroperation.MaintenanceReadView, ownerLimit, proofLimit time.Duration) (monitoroperation.Inventory, error) {
 	started := time.Now()
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, ownerLimit)
 	defer cancel()
 	timing := monitoroperation.NewMaintenanceTiming(started)
-	view, err := (monitoroperation.Lifecycle{Store: store, Client: client, MaintenanceTiming: timing}).MaintenanceInventoryWithView(ctx, summary.Slug, summary.Codex.ThreadID, socket, prepared)
+	view, err := (monitoroperation.Lifecycle{Store: store, Client: client, MaintenanceTiming: timing, MaintenanceProofLimit: proofLimit}).MaintenanceInventoryWithView(ctx, summary.Slug, summary.Codex.ThreadID, socket, prepared)
 	if err != nil {
 		diagnostic := maintenanceMonitorDiagnostic(ctx, started, err)
 		log.Print(diagnostic)

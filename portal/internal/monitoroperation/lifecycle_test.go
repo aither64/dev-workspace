@@ -726,3 +726,36 @@ func TestMaintenanceReadViewColdAndSecondOwnerSixtyProofs(t *testing.T) {
 		t.Fatal("view escaped its captured service/store")
 	}
 }
+
+// Ordinary lifecycle callers do not inherit maintenance's per-proof policy.
+func TestMonitorLifecycleOrdinaryProofKeepsCallerContext(t *testing.T) {
+	_, native, lifecycle, op := lifecycleFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	client := &maintenanceProofContextClient{lifecycleFixtureClient: native}
+	lifecycle.Client = client
+	if err := lifecycle.ProveQuiescent(ctx, op); err != nil || client.ctx != ctx || ctx.Err() != nil {
+		t.Fatal("maintenance policy escaped into ordinary lifecycle", err)
+	}
+	lifecycle.MaintenanceProofLimit = 10 * time.Millisecond
+	client.wait = true
+	err := lifecycle.ProveQuiescent(ctx, op)
+	var detail *DiagnosticError
+	if !errors.Is(err, context.DeadlineExceeded) || !errors.As(err, &detail) || client.ctx == ctx || ctx.Err() != nil || detail.ProofEntryRemaining > lifecycle.MaintenanceProofLimit || detail.ProofExitRemaining != 0 {
+		t.Fatal("maintenance whole-proof deadline or child timing lost", err)
+	}
+}
+
+type maintenanceProofContextClient struct {
+	*lifecycleFixtureClient
+	ctx  context.Context
+	wait bool
+}
+
+func (c *maintenanceProofContextClient) RequireArchiveThreadIdle(ctx context.Context, _, _ string, _ workspacecodex.ArchiveState) error {
+	c.ctx = ctx
+	if c.wait {
+		<-ctx.Done()
+	}
+	return nil
+}
