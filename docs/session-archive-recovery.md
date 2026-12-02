@@ -601,6 +601,11 @@ session locks. The candidate's ordinary archive executor then completes the
 saved operation, including conversation and runtime retirement. Its generation
 check remains bound to the selected predecessor while the host holds the
 transition lock. The profile and Codex executable remain selected throughout.
+Native helper generation checks use the explicitly verified candidate executor;
+the CLI's host-profile arguments continue to validate the selected predecessor.
+The host lends its held transition descriptor to the candidate CLI. Communication
+cleanup uses the selected predecessor helper with that invocation proof; native
+archive work uses the verified candidate. The child preserves the parent's lock.
 This path cannot start an archive or remove a remaining checkout; resume those
 operations with their ordinary capable executor.
 If interruption leaves only the completed schema-3 cleanup receipt, candidate

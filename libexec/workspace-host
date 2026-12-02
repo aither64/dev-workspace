@@ -909,7 +909,7 @@ module DevWorkspaceHost
       selected_codex = File.realpath(active_codex)
       selected_version = codex_version(selected_codex)
       check_codex(selected_codex)
-      with_transition_lock do
+      with_transition_lock do |transition|
         unless observed_token == profile_link_token && File.symlink?(@profile) &&
                File.realpath(@profile) == predecessor && File.realpath(active_codex) == selected_codex
           raise Error, 'selected workspace package or Codex changed before archive recovery'
@@ -958,7 +958,8 @@ module DevWorkspaceHost
         request << '--abandoned' if journal.fetch('mode') == 'abandoned'
         executor = modern ? candidate : predecessor
         invocation_environment, command, arguments = dev_session_invocation(
-          entry, request, transition_lock: false, package: executor
+          entry, request, transition_lock: false, package: executor,
+          borrowed_transition: modern ? transition : nil
         )
         # The candidate is an explicit recovery executor, not a selected profile.
         arguments[arguments.index('--expected-host-generation') + 1] = predecessor
@@ -967,7 +968,11 @@ module DevWorkspaceHost
           raise Error, 'selected lifecycle invocation has no expected portal helper'
         end
         arguments[index + 1] = helper
-        system_env_interactive!(invocation_environment, command, *arguments)
+        # Native helpers validate the explicitly admitted recovery executor.
+        # The CLI's --host-profile and expected generation still name the
+        # predecessor, which remains selected under our transition lock.
+        invocation_environment['DEV_WORKSPACES_PROFILE'] = candidate
+        system_env_interactive!(invocation_environment, command, *arguments, pass_fds: modern ? [transition] : [])
         unless observed_token == profile_link_token && File.symlink?(@profile) &&
                File.realpath(@profile) == predecessor && File.realpath(active_codex) == selected_codex &&
                !File.exist?(journal_path) && !File.symlink?(journal_path) &&
@@ -4421,8 +4426,8 @@ module DevWorkspaceHost
       end
     end
 
-    def system_env_interactive!(environment, *argv)
-      return if system(environment, *argv)
+    def system_env_interactive!(environment, *argv, pass_fds: [])
+      return if system(environment, *argv, **pass_fds.to_h { |file| [file.fileno, file] })
 
       raise Error, "command failed: #{argv.map(&:shellescape).join(' ')}"
     end

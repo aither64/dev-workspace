@@ -317,8 +317,17 @@ class WorkspaceHostTest < Minitest::Test
       super
     end
 
-    def system_env_interactive!(environment, command, *arguments)
+    def system_env_interactive!(environment, command, *arguments, pass_fds: [])
       events << [:archive_executor, environment, command, arguments]
+      if arguments.include?('--transition-lock-fd')
+        fd = arguments.fetch(arguments.index('--transition-lock-fd') + 1)
+        raise 'missing borrowed transition descriptor' unless pass_fds.length == 1 && pass_fds.first.fileno.to_s == fd
+        File.open(pass_fds.first.path, File::RDWR) do |probe|
+          raise 'recovery lost exclusive transition lock' if probe.flock(File::LOCK_SH | File::LOCK_NB)
+        end
+      else
+        raise 'unexpected transition descriptor' unless pass_fds.empty?
+      end
       raise DevWorkspaceHost::Error, 'injected lifecycle interruption' if fail_recovery_executor
 
       File.unlink(recovery_journal)
@@ -340,6 +349,7 @@ class WorkspaceHostTest < Minitest::Test
       assert(preflights.all? { |event| event.fetch(1).fetch('DEV_WORKSPACE_CODEX_HOME') == paths.fetch(:codex_home) })
       execution = host.events.find { |event| event.first == :archive_executor }
       refute_nil(execution)
+      assert_equal(paths.fetch(:candidate), execution.fetch(1).fetch('DEV_WORKSPACES_PROFILE'))
       assert_equal(File.join(paths.fetch(:predecessor), 'libexec/workspace-portal/dev-session'), execution.fetch(2))
       entry = host.send(:registry).find('example-workspace')
       _, expected_command, expected_arguments = host.send(
@@ -382,7 +392,10 @@ class WorkspaceHostTest < Minitest::Test
         assert_equal(0, recover_archive(host, paths), phase)
         execution = host.events.find { |event| event.first == :archive_executor }
         assert_equal(executor, execution.fetch(2))
+        assert_equal(paths.fetch(:candidate), execution.fetch(1).fetch('DEV_WORKSPACES_PROFILE'))
         arguments = execution.fetch(3)
+        assert_includes(arguments, '--transition-lock-fd')
+        assert_equal(host.instance_variable_get(:@profile), arguments.fetch(arguments.index('--host-profile') + 1))
         assert_equal(paths.fetch(:predecessor), arguments.fetch(arguments.index('--expected-host-generation') + 1))
         assert_equal(File.join(paths.fetch(:candidate), 'bin/workspace-portal'), arguments.fetch(arguments.index('--portal-command') + 1))
         assert_equal(token, host.send(:profile_link_token))
@@ -413,7 +426,7 @@ class WorkspaceHostTest < Minitest::Test
       refute(host.events.any? { |event| event.first == :archive_executor })
       sidecar['completed'] = true
       cleanup.send(:write, sidecar)
-      host.define_singleton_method(:system_env_interactive!) do |environment, command, *arguments|
+      host.define_singleton_method(:system_env_interactive!) do |environment, command, *arguments, pass_fds: []|
         events << [:archive_executor, environment, command, arguments]
         File.unlink(cleanup.path)
       end

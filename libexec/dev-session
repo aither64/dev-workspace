@@ -261,7 +261,7 @@ module DevSession
   # A synchronous child borrows this exact File. Only its parent owns flock and
   # lifetime. No environment value or cached approval substitutes for the File.
   class CommunicationInvocation
-    attr_reader :file
+    attr_reader :file, :package
 
     def self.profile_identity(path)
       stat = File.lstat(path)
@@ -2201,9 +2201,11 @@ module DevSession
       return unless File.file?(File.join(directory, 'state.json'))
 
       raise Error, 'workspace-portal is required to retire communication' unless @portal_command && !@portal_command.empty?
-      command = [*@portal_command, 'communication', '--workspace', workspace,
-                 '--user-state-root', @workspace_state_root, '--session-slug', slug, '--expire']
       invocation = @communication_invocation
+      helper = @portal_command.dup
+      helper[0] = File.join(invocation.package, 'bin/workspace-portal') if invocation
+      command = [*helper, 'communication', '--workspace', workspace,
+                 '--user-state-root', @workspace_state_root, '--session-slug', slug, '--expire']
       command.concat(invocation.arguments) if invocation
       @command_runner.capture(command, pass_fds: invocation ? [invocation.file] : [])
     end

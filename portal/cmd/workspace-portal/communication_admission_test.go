@@ -253,32 +253,34 @@ directory = File.join(root, 'session-communication', Digest::SHA256.hexdigest(ro
 FileUtils.mkdir_p(directory, mode: 0700)
 File.write(File.join(directory, 'state.json'), '{}')
 source = File.join(ENV.fetch('P2_COMMUNICATION_REPO'), 'libexec/dev-session')
-argv = [child, source, '--workspace', root, '--authority-dir', File.join(root,'authority'), '--portal-command', [helper, '-test.run=^TestCommunicationAdmissionRealBorrowedDescriptor$', '-test.v'].shelljoin, '--host-profile', profile, '--expected-host-generation', package, '--expected-host-profile-token', DevWorkspaceProfileIdentity.token(profile), '--transition-lock', lock, '--transition-lock-fd', borrowed.fileno.to_s, '--', 'archive', 'fixture']
-host.send(:system_env!, ENV.to_h.merge('DEV_WORKSPACES_STATE'=>root), RbConfig.ruby, *argv, pass_fds: [borrowed])
+argv = [child, source, '--workspace', root, '--authority-dir', File.join(root,'authority'), '--portal-command', [File.join(root,'unselected-helper'), '-test.run=^TestCommunicationAdmissionRealBorrowedDescriptor$', '-test.v'].shelljoin, '--host-profile', profile, '--expected-host-generation', package, '--expected-host-profile-token', DevWorkspaceProfileIdentity.token(profile), '--transition-lock', lock, '--transition-lock-fd', borrowed.fileno.to_s, '--', 'archive', 'fixture']
+host.send(ENV.fetch('P2_HOST_DISPATCH'), ENV.to_h.merge('DEV_WORKSPACES_STATE'=>root), RbConfig.ruby, *argv, pass_fds: [borrowed])
 abort 'host closed parent descriptor' if borrowed.closed?
 `
-	for _, fail := range []bool{false, true} {
-		cmd := exec.Command(ruby, "-e", script, repo, repo, filepath.Dir(o.lockPath), o.packageRoot, o.profile, o.lockPath, target)
-		cmd.ExtraFiles = []*os.File{lock}
-		cmd.Env = append(os.Environ(), "P2_COMMUNICATION_ADMISSION_CHILD=1", "P2_COMMUNICATION_ADMISSION_TUPLE="+string(wire), "P2_COMMUNICATION_REPO="+repo)
-		if fail {
-			cmd.Env = append(cmd.Env, "P2_COMMUNICATION_ADMISSION_FAIL=1")
-		}
-		out, err := cmd.CombinedOutput()
-		if !fail && err != nil {
-			t.Fatalf("host->CLI->Go: %v %s", err, out)
-		}
-		if fail && err == nil {
-			t.Fatal("child failure disappeared through Ruby chain")
-		}
-		probe, err := os.OpenFile(lock.Name(), os.O_RDWR, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		err = unix.Flock(int(probe.Fd()), unix.LOCK_SH|unix.LOCK_NB)
-		_ = probe.Close()
-		if !errors.Is(err, unix.EWOULDBLOCK) {
-			t.Fatalf("Ruby chain changed parent EX: %v", err)
+	for _, method := range []string{"system_env!", "system_env_interactive!"} {
+		for _, fail := range []bool{false, true} {
+			cmd := exec.Command(ruby, "-e", script, repo, repo, filepath.Dir(o.lockPath), o.packageRoot, o.profile, o.lockPath, target)
+			cmd.ExtraFiles = []*os.File{lock}
+			cmd.Env = append(os.Environ(), "P2_HOST_DISPATCH="+method, "P2_COMMUNICATION_ADMISSION_CHILD=1", "P2_COMMUNICATION_ADMISSION_TUPLE="+string(wire), "P2_COMMUNICATION_REPO="+repo)
+			if fail {
+				cmd.Env = append(cmd.Env, "P2_COMMUNICATION_ADMISSION_FAIL=1")
+			}
+			out, err := cmd.CombinedOutput()
+			if !fail && err != nil {
+				t.Fatalf("host->CLI->Go: %v %s", err, out)
+			}
+			if fail && err == nil {
+				t.Fatal("child failure disappeared through Ruby chain")
+			}
+			probe, err := os.OpenFile(lock.Name(), os.O_RDWR, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = unix.Flock(int(probe.Fd()), unix.LOCK_SH|unix.LOCK_NB)
+			_ = probe.Close()
+			if !errors.Is(err, unix.EWOULDBLOCK) {
+				t.Fatalf("Ruby chain changed parent EX: %v", err)
+			}
 		}
 	}
 }
