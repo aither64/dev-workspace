@@ -165,6 +165,10 @@ catch children spawned during shutdown, then retires children before parents.
 Threadless sessions still require proof that no conversations or retained team
 contradict their recorded ownership.
 
+Native monitor retirement has a three-minute budget for the retained utility
+batch. It preserves partial retirement on timeout; retry the original archive
+to reconcile uncertain outcomes and continue the remaining retirement.
+
 A threadless session can retain its verified shell until tracking is saved.
 The capture journal exists before the full conversation absence check, so fresh
 CLI attempts and browser attempts use the same accepted operation proof. A failed

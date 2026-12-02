@@ -274,7 +274,13 @@ func monitorLifecycleCommand(args []string) error {
 	client := construct(*socket, *workspace, *stateRoot)
 	defer client.Close()
 	lifecycle := monitoroperation.Lifecycle{Store: store, Client: client}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	limit := 30 * time.Second
+	if action == "archive" {
+		// Retirement proves and archives every retained utility. Large sessions
+		// need the native retirement budget, not the short status-read budget.
+		limit = 3 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
 	if action == "begin-archive" || action == "complete-archive" {
 		return monitorAcceptedArchive(ctx, action, *workspace, *stateRoot, *authorityDir, *slug, *root, *socket,
