@@ -32,8 +32,10 @@ import (
 	"github.com/aither64/codex-web/codex"
 	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
 	"github.com/aither64/dev-workspace/portal/internal/creationprogress"
+	"github.com/aither64/dev-workspace/portal/internal/providerfallback"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
+	"github.com/aither64/dev-workspace/portal/internal/turnretry"
 	"github.com/aither64/dev-workspace/portal/internal/workspacecodex"
 	"github.com/coder/websocket"
 )
@@ -43,6 +45,7 @@ import (
 func TestManagedProviderForkPortalIntegration(t *testing.T) {
 	t.Log("phase=provider_setup")
 	f := newManagedProviderFork(t)
+	f.requireCyberFallbackPolicy()
 	const target, control = "2026-11-25-portal-fork", "2026-11-25-portal-control"
 	f.cli("start", target, "--as-is", "--no-attach", "--team", "solo", "--model", "gpt-5.5", "--effort", "low", "--provider", "openai", "--goal-file", f.goal("PORTAL_ROOT_SEED"))
 	f.cli("team", "add", target, "implementer", "--as-is", "--model", "gpt-5.5", "--effort", "low")
@@ -158,10 +161,267 @@ func TestManagedProviderForkPortalIntegration(t *testing.T) {
 	if f.forkCount(root) != 1 || f.forkCount(member.Thread) != 1 || f.forkCount(firstRoot) != 1 || f.forkCount(firstMember) != 1 || f.forkCount(controlRoot) != 0 {
 		t.Fatal("participant fork counts do not match the two original operations")
 	}
+	f.automaticCyberFallback("cross", "codex-lb", "high", 1)
+	f.automaticCyberFallback("same", "openai", "xhigh", 0)
 	if f.smoke.proxyFailure.Load() || !f.smoke.checkEgressCount(f.smoke.counter("final_body"), t.Error) {
 		t.Fatal("transport or denied-egress boundary failed")
 	}
 	t.Log("public session inherit A->B and default B->A; original links, known-child before-commit recovery, exact parents/history, managed terminal and member continuation")
+}
+
+func (f *managedProviderFork) requireCyberFallbackPolicy() {
+	path := filepath.Join(f.smoke.manifest.PackageRoot, "share/dev-workspace/provider-fallback.json")
+	config, err := providerfallback.Read(path)
+	info, statErr := os.Stat(path)
+	if err != nil || statErr != nil || info.Mode().Perm() != 0444 {
+		f.t.Fatal("configured immutable provider fallback policy is required")
+	}
+	for _, provider := range []string{"codex-lb", "openai"} {
+		selection := config.Match(providerfallback.FailureEvent{Backend: "codex", Provider: provider, Model: "gpt-5.5", ReasoningEffort: "xhigh", Category: providerfallback.CyberPolicy}, 0)
+		if selection == nil || selection.Target.Provider != "openai" || selection.Target.Model != "gpt-daybreak-blue-latest" || selection.ReasoningEffort != "xhigh" || !selection.Continue {
+			f.t.Fatal("candidate policy does not supply the two required cyber routes")
+		}
+	}
+}
+
+// All writes here use managed CLI/public policy operations. The native source
+// failure, scheduler's provider intent and continuation are never seeded by the
+// test. Its only fault is one scoped synthetic Responses error.
+func (f *managedProviderFork) automaticCyberFallback(label, provider, effort string, endpoint int) {
+	f.t.Helper()
+	f.t.Log("phase=automatic_cyber_" + label)
+	slug := "2026-12-02-cyber-" + label
+	marker := "AUTOMATIC_CYBER_" + label
+	f.cli("start", slug, "--as-is", "--no-attach", "--team", "solo", "--model", "gpt-5.5", "--effort", "low", "--provider", provider, "--goal-file", f.goal("CYBER_ROOT_"+label))
+	f.cli("team", "add", slug, "implementer", "--as-is", "--model", "gpt-5.5", "--effort", effort)
+	root := f.summary(slug).Codex.ThreadID
+	store, err := teamruntime.NewStore(f.state, f.workspace)
+	if err != nil {
+		f.t.Fatal("automatic fixture roster unavailable")
+	}
+	roster, err := store.Load(slug, root)
+	if err != nil || len(roster.Members) != 1 || roster.Members[0].State != "ready" {
+		f.t.Fatal("automatic fixture member unavailable")
+	}
+	member := roster.Members[0]
+	f.assign(slug, member.Address, "CYBER_MEMBER_SEED_"+label)
+	f.history(root, "CYBER_ROOT_"+label)
+	f.history(member.Thread, "CYBER_MEMBER_SEED_"+label)
+	sibling := f.threadSnapshot(root)
+	before := f.providerStateForFallback()
+	f.enableCyberFallback(slug)
+	observation := &providerFallbackNativeObservation{Scope: turnretry.Scope{Workspace: f.workspace, Slug: slug, Root: root, Thread: member.Thread, Socket: f.socket}, Marker: marker, Effort: effort}
+	f.mu.Lock()
+	f.fallback = observation
+	f.mu.Unlock()
+	f.providers[endpoint].armCyber(marker, "gpt-5.5")
+	f.assign(slug, member.Address, marker)
+
+	retries := turnretry.Store{Root: f.state, Workspace: f.workspace}
+	var source, destination turnretry.State
+	var applied codexproviders.State
+	var child, continued string
+	managedSmokeAwait(f.t, f.smoke.context(), 60*time.Second, "automatic_cyber_"+label, func(ctx context.Context) bool {
+		var loadErr error
+		source, loadErr = retries.Load(observation.Scope)
+		if loadErr != nil || source.Fallback == nil || source.Fallback.Destination == nil {
+			return false
+		}
+		child = source.Fallback.Destination.Thread
+		destination, loadErr = retries.Load(*source.Fallback.Destination)
+		if loadErr != nil || destination.Fallback == nil || destination.Fallback.Direction != "destination" {
+			return false
+		}
+		state, readErr := f.smoke.ordinary.ReadTurnState(ctx, child)
+		if readErr == nil && state.LatestTurnID != source.Fallback.Failure.Turn && state.LatestTurnStatus == "completed" {
+			continued = state.LatestTurnID
+			return true
+		}
+		return false
+	})
+	applied = f.providerStateForFallback()
+	transition := source.Fallback
+	if transition.SourceProof == nil || transition.SourceProof.Provider != provider || transition.SourceProof.Options.Model != "gpt-5.5" || transition.SourceProof.Options.ReasoningEffort != effort || transition.Selection.ReasoningEffort != effort {
+		f.t.Fatal("automatic fallback lost the actual source model/provider/effort")
+	}
+	o := applied.Operation
+	if o == nil || o.ID != transition.ID || o.Phase != "applied" || o.Strategy != "fork-v2" || o.Automatic == nil || *o.Automatic != source.FallbackGuard() || o.Worker == nil || *o.Worker != transition.Key || source.Transitions != 1 || destination.Transitions != 1 || source.Pending != nil || source.ValidateFallbackSource(source.FallbackGuard()) == nil {
+		f.t.Fatal("automatic source did not release its one exact guarded transition")
+	}
+	if applied.Active != before.Active || !reflect.DeepEqual(applied.Sessions, before.Sessions) || applied.Provider(slug, root) != provider || applied.WorkerProvider(transition.Key) != "openai" {
+		f.t.Fatal("worker fallback changed a session/workspace default")
+	}
+	binding := applied.Bindings[slug]
+	if binding.Conversations[root].ThreadID != root || binding.Conversations[root].Provider != provider || binding.Conversations[member.Thread].ThreadID != child || child == member.Thread || !reflect.DeepEqual(sibling, f.threadSnapshot(root)) || f.forkCount(root) != 0 || f.forkCount(member.Thread) != 1 {
+		f.t.Fatal("automatic fallback changed a sibling or repeated its worker fork")
+	}
+	afterRoster, err := store.Load(slug, root)
+	if err != nil || len(afterRoster.Members) != 1 || afterRoster.Members[0].Thread != member.Thread || afterRoster.Members[0].Model != "gpt-daybreak-blue-latest" || afterRoster.Members[0].Effort != effort {
+		f.t.Fatal("automatic worker settings projection lost original identity/effort")
+	}
+	var frozen providerForkSnapshot
+	if _, err := readProviderForkJSON(f.operationPath(transition.ID), &frozen); err != nil || len(frozen.Participants) != 1 || frozen.Participants[0].Current.Key != transition.Key {
+		f.t.Fatal("automatic frozen worker scope is not exact")
+	}
+	ctx, cancel := context.WithTimeout(f.smoke.context(), 5*time.Second)
+	defer cancel()
+	unchanged, err := readProviderForkHistory(ctx, &workspacecodex.Client{Client: f.smoke.ordinary}, member.Thread)
+	if err != nil || !reflect.DeepEqual(unchanged, frozen.Participants[0].History) {
+		f.t.Fatal("automatic source history changed after capture")
+	}
+	inherited, err := readProviderForkHistory(ctx, &workspacecodex.Client{Client: f.smoke.ordinary}, child)
+	if err != nil || len(inherited.Turns) != len(unchanged.Turns)+1 || len(inherited.Items) < len(unchanged.Items) || !reflect.DeepEqual(inherited.Turns[:len(unchanged.Turns)], unchanged.Turns) || !reflect.DeepEqual(inherited.Items[:len(unchanged.Items)], unchanged.Items) {
+		f.t.Fatal("automatic child changed inherited history or added another turn")
+	}
+	page, err := f.smoke.ordinary.ReadThreadPage(ctx, child, "")
+	if err != nil || page.HasOlder || page.Model != "gpt-daybreak-blue-latest" || page.ReasoningEffort != effort {
+		f.t.Fatal("automatic child settings or bounded native receipt page unavailable")
+	}
+	counts := map[string]int{}
+	for _, entry := range page.Entries {
+		if entry.Kind != "userMessage" {
+			continue
+		}
+		counts[entry.ClientUserMessageID]++
+		if entry.ClientUserMessageID == transition.ContinuationID && (entry.TurnID != continued || entry.ClientUserMessageDigest != fmt.Sprintf("%x", sha256.Sum256([]byte(turnretry.Continuation)))) {
+			f.t.Fatal("automatic continuation native receipt changed its fixed tuple")
+		}
+	}
+	f.mu.Lock()
+	starts, continuations, sourceID, observedErr := observation.SourceStarts, observation.ContinuationStarts, observation.SourceMessageID, observation.Failure
+	f.fallback = nil
+	f.mu.Unlock()
+	if observedErr != "" || starts != 1 || continuations != 1 || sourceID == "" || counts[sourceID] != 1 || counts[transition.ContinuationID] != 1 {
+		f.t.Fatalf("automatic input receipts were duplicated or unproved: source=%d continuation=%d proof=%s", starts, continuations, observedErr)
+	}
+	f.providers[endpoint].mu.Lock()
+	failures := f.providers[endpoint].cyberFailures
+	f.providers[endpoint].mu.Unlock()
+	if failures != 1 {
+		f.t.Fatal("automatic native cyber response did not occur exactly once")
+	}
+	f.t.Log("automatic cyber route=" + provider + "->openai/Blue effort=" + effort + " fixed continuation accepted once")
+}
+
+func (f *managedProviderFork) providerStateForFallback() codexproviders.State {
+	catalog, err := codexproviders.ReadCatalog(filepath.Join(f.smoke.root, "registry", "providers.json"))
+	if err != nil {
+		f.t.Fatal("fixture catalog unavailable")
+	}
+	state, err := codexproviders.ReadState(f.state, f.name, f.workspace, f.socket, catalog)
+	if err != nil {
+		f.t.Fatal("fixture strict provider state unavailable")
+	}
+	return state
+}
+
+func (f *managedProviderFork) enableCyberFallback(slug string) {
+	path := "/api/sessions/" + slug + "/retry-policy"
+	status, data, err := f.smoke.http(f.smoke.context(), f.portal, http.MethodGet, path, nil)
+	var policy struct{ Revision string }
+	if err != nil || status != http.StatusOK || json.Unmarshal(data, &policy) != nil || policy.Revision == "" {
+		f.t.Fatal("public retry policy revision unavailable before failure")
+	}
+	if err := f.requestResult(f.smoke.context(), path, map[string]any{"capacity": true, "cybersecurity": true, "expectedRevision": policy.Revision}, http.StatusOK); err != nil {
+		f.t.Fatal("public retry policy enrollment failed before failure")
+	}
+}
+
+type providerFallbackNativeObservation struct {
+	Scope                                    turnretry.Scope
+	Marker, Effort, SourceMessageID, Failure string
+	SourceStarts, ContinuationStarts         int
+}
+
+// Observe the real effect boundary, without writing retry state or issuing a
+// model request. The source must already be ineligible and the child must have
+// its independently admitted proof before the continuation reaches native.
+func (f *managedProviderFork) observeFallbackStart(parent context.Context, raw []byte) (result error) {
+	var request struct {
+		Params struct {
+			ThreadID, ClientUserMessageID, Model, Effort string
+			Input                                        []struct{ Type, Text string }
+		}
+	}
+	if err := json.Unmarshal(raw, &request); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	observation := f.fallback
+	f.mu.Unlock()
+	if observation == nil {
+		return nil
+	}
+	defer func() {
+		if result != nil {
+			f.mu.Lock()
+			observation.Failure = result.Error()
+			f.mu.Unlock()
+		}
+	}()
+	params := request.Params
+	var text strings.Builder
+	for _, part := range params.Input {
+		if part.Type == "text" {
+			text.WriteString(part.Text)
+		}
+	}
+	if params.ThreadID == observation.Scope.Thread && strings.Contains(text.String(), observation.Marker) {
+		f.mu.Lock()
+		observation.SourceStarts++
+		observation.SourceMessageID = params.ClientUserMessageID
+		f.mu.Unlock()
+		return nil
+	}
+	if text.String() != turnretry.Continuation {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+	defer cancel()
+	store := turnretry.Store{Root: f.state, Workspace: f.workspace}
+	source, err := store.Load(observation.Scope)
+	if err != nil || source.Fallback == nil {
+		return errors.New("continuation reached native without its durable source")
+	}
+	transition := source.Fallback
+	if transition.Direction != "source" || transition.Phase != "released" || transition.Destination == nil || transition.Destination.Thread != params.ThreadID || source.Pending != nil || source.ValidateFallbackSource(source.FallbackGuard()) == nil {
+		return errors.New("continuation reached native before source dispatch was fenced")
+	}
+	destination, err := store.Load(*transition.Destination)
+	if err != nil || destination.Fallback == nil || destination.Fallback.Direction != "destination" || destination.Fallback.ID != transition.ID || destination.Pending == nil {
+		return errors.New("continuation has no independent destination ledger")
+	}
+	pending := destination.Pending
+	proof := pending.Snapshot
+	action := "provider-fallback:" + transition.ID + ":" + transition.EvidenceDigest + ":" + proof.Digest + ":" + transition.ContinuationID
+	if pending.ID != transition.ContinuationID || pending.Failure != transition.Failure.Turn || pending.Action != action || params.ClientUserMessageID != pending.ID || proof.Origin != "provider-fallback" || !proof.Proven || proof.Provider != "openai" || proof.Options.Model != "gpt-daybreak-blue-latest" || proof.Options.ReasoningEffort != observation.Effort || params.Model != proof.Options.Model || params.Effort != observation.Effort || len(params.Input) != 1 || params.Input[0].Type != "text" {
+		return errors.New("continuation lost its exact fresh proof/settings/receipt tuple")
+	}
+	failed, err := f.smoke.ordinary.ReadTurnState(ctx, observation.Scope.Thread)
+	if err != nil || failed.LatestTurnID != transition.Failure.Turn || failed.LatestTurnStatus != "failed" || failed.TerminalFailure == nil || failed.TerminalFailure.Code != "cyberPolicy" {
+		return errors.New("source has no actual latest native cybersecurity failure")
+	}
+	nativeContext, err := f.smoke.ordinary.ReadTurnContext(ctx, observation.Scope.Thread, transition.Failure.Turn)
+	if err != nil || nativeContext.Model != "gpt-5.5" || nativeContext.ReasoningEffort != observation.Effort {
+		return errors.New("failed native turn did not retain the captured source effort")
+	}
+	child, err := f.smoke.ordinary.ReadTurnState(ctx, params.ThreadID)
+	if err != nil || !child.IsLoadedFailedTurn(transition.Failure.Turn) || child.TerminalFailure == nil || child.TerminalFailure.Code != "cyberPolicy" {
+		return errors.New("child did not inherit the exact native failed turn")
+	}
+	client := &workspacecodex.Client{Client: f.smoke.ordinary}
+	original, err := readProviderForkHistory(ctx, client, observation.Scope.Thread)
+	if err != nil {
+		return errors.New("native source history unavailable at continuation")
+	}
+	inherited, err := readProviderForkHistory(ctx, client, params.ThreadID)
+	if err != nil || !reflect.DeepEqual(original, inherited) {
+		return errors.New("native child history differs before continuation")
+	}
+	f.mu.Lock()
+	observation.ContinuationStarts++
+	f.mu.Unlock()
+	return nil
 }
 
 type managedProviderForkView struct {
@@ -181,6 +441,8 @@ type managedProviderFork struct {
 	providers                                                       [2]*managedSmokeProvider
 	mu                                                              sync.Mutex
 	forks                                                           map[string]int
+	historyRPC                                                      *providerForkHistoryRPC
+	fallback                                                        *providerFallbackNativeObservation
 	cutOperation                                                    string
 	cut                                                             chan codexproviders.ForkParticipant
 	nativeImage                                                     providerForkNativeImage
@@ -264,7 +526,7 @@ func newManagedProviderForkNative(t *testing.T) *managedProviderFork {
 	managedSmokeWrite(t, filepath.Join(home, "config.toml"), "model_provider = \"openai\"\nmodel = \"gpt-5.5\"\nmodel_reasoning_effort = \"low\"\napproval_policy = \"never\"\nopenai_base_url = "+strconv.Quote(f.providers[0].url)+"\n[notice.model_migrations]\n\"gpt-5.5\" = \"gpt-6-sol\"\n", 0600)
 	token := filepath.Join(root, "registry", "pool.token")
 	managedSmokeWrite(t, token, "synthetic-fixture-only\n", 0600)
-	catalog, _ := json.Marshal(map[string]any{"schema": 1, "initialProvider": "pool-b", "providers": []any{map[string]any{"id": "openai", "label": "Fixture A", "kind": "subscription"}, map[string]any{"id": "pool-b", "label": "Fixture B", "kind": "codex-lb", "baseURL": f.providers[1].url, "tokenFile": token}}})
+	catalog, _ := json.Marshal(map[string]any{"schema": 1, "initialProvider": "pool-b", "providers": []any{map[string]any{"id": "openai", "label": "Fixture A", "kind": "subscription"}, map[string]any{"id": "pool-b", "label": "Fixture B", "kind": "codex-lb", "baseURL": f.providers[1].url, "tokenFile": token}, map[string]any{"id": "codex-lb", "label": "Automatic fixture source", "kind": "codex-lb", "baseURL": f.providers[1].url, "tokenFile": token}}})
 	catalogPath := filepath.Join(root, "registry", "providers.json")
 	managedSmokeWrite(t, catalogPath, string(catalog), 0600)
 	f.env = managedSmokeEnvironment(root, home)
@@ -550,7 +812,7 @@ func (f *managedProviderFork) startNative(phase string) {
 	}
 	f.smoke.proxyFailure.Store(false)
 	f.smoke.startProxy(f.upstream)
-	f.smoke.ordinary = codex.New(f.socket)
+	f.smoke.ordinary = codex.NewWithOptions(f.socket, codex.ClientOptions{DeliveryObserver: f.observeHistoryRPC})
 }
 
 func providerForkNativeJournal(ctx context.Context, unit string) ([]byte, error) {
@@ -3307,6 +3569,11 @@ func (f *managedProviderFork) observe(ctx context.Context, raw []byte) error {
 	if err := json.Unmarshal(raw, &request); err != nil {
 		return err
 	}
+	if request.Method == "turn/start" {
+		if err := f.observeFallbackStart(ctx, raw); err != nil {
+			return err
+		}
+	}
 	f.mu.Lock()
 	if request.Method == "thread/fork" {
 		f.forks[request.Params.ThreadID]++
@@ -3355,7 +3622,7 @@ func (f *managedProviderFork) request(path string, body map[string]any, expected
 
 // This mutation is issued once. A failed transport can follow peer acceptance;
 // neither readiness nor the idempotency key permits an automatic retry here.
-func (f *managedProviderFork) requestResult(parent context.Context, path string, body map[string]any) error {
+func (f *managedProviderFork) requestResult(parent context.Context, path string, body map[string]any, success ...int) error {
 	data, _ := json.Marshal(body)
 	ctx, cancel := context.WithTimeout(parent, 18*time.Second)
 	defer cancel()
@@ -3390,7 +3657,11 @@ func (f *managedProviderFork) requestResult(parent context.Context, path string,
 	if managedSmokeExpired(ctx) != nil {
 		return managedSmokeFailure(fmt.Sprintf("http=late_result context=%s status_known=true status=%d", managedSmokeContextResult(ctx.Err()), response.StatusCode))
 	}
-	if response.StatusCode != http.StatusAccepted {
+	wantStatus := http.StatusAccepted
+	if len(success) == 1 {
+		wantStatus = success[0]
+	}
+	if response.StatusCode != wantStatus {
 		return managedSmokeFailure(fmt.Sprintf("http=refused context=%s status_known=true status=%d", managedSmokeContextResult(ctx.Err()), response.StatusCode))
 	}
 	return nil
@@ -3767,19 +4038,266 @@ func (f *managedProviderFork) threadSnapshot(id string) any {
 func (f *managedProviderFork) history(id, marker string) {
 	f.t.Helper()
 	f.t.Log("phase=history")
+	started := time.Now()
+	var last providerForkHistorySample
+	returned := false
+	defer func() {
+		if !returned && f.t.Failed() {
+			f.t.Log("phase=history_last_returned " + last.text(time.Now()))
+		}
+	}()
 	managedSmokeAwait(f.t, f.smoke.context(), 8*time.Second, "history", func(parent context.Context) bool {
 		ctxRead, stopRead := context.WithTimeout(parent, 3*time.Second)
 		defer stopRead()
-		history, err := readProviderForkHistory(ctxRead, &workspacecodex.Client{Client: f.smoke.ordinary}, id)
+		readStarted := time.Now()
+		history, rpc, err := f.readHistory(ctxRead, id)
 		if err != nil {
-			f.t.Fatalf("phase=history %s", managedSmokeRPCFailure(ctxRead, err))
+			at := time.Now()
+			original := "phase=history " + managedSmokeRPCFailure(ctxRead, err)
+			f.t.Log(original)
+			f.t.Logf("phase=history_read_failure history_elapsed_ms=%d read_elapsed_ms=%d %s %s %s %s", at.Sub(started).Milliseconds(), at.Sub(readStarted).Milliseconds(), rpc.text(), providerForkHistoryDeadline("scenario", f.smoke.context(), at), providerForkHistoryDeadline("await", parent, at), providerForkHistoryDeadline("read", ctxRead, at))
+			f.historyNativeSample()
+			f.t.Fatal(original)
 		}
 		data, _ := json.Marshal(history)
 		ctx, cancel := context.WithTimeout(parent, time.Second)
 		defer cancel()
-		return bytes.Contains(data, []byte(marker)) && bytes.Contains(data, []byte("ordinary-smoke-completed")) && f.smoke.ordinary.RequireThreadTurnsIdle(ctx, id) == nil
+		ready, sample := providerForkHistoryPredicate(ctx, history, data, marker, func(ctx context.Context) error {
+			return f.smoke.ordinary.RequireThreadTurnsIdle(ctx, id)
+		})
+		sample.count, sample.at = last.count+1, time.Now()
+		sample.elapsed = sample.at.Sub(readStarted)
+		last = sample // Only a fully returned predicate replaces the prior value.
+		return ready
 	})
+	returned = true
 }
+
+type providerForkHistorySample struct {
+	count, turns, items            int
+	at                             time.Time
+	elapsed                        time.Duration
+	marker, completion, idleCalled bool
+	idleResult, idleContext        string
+}
+
+func providerForkHistoryPredicate(ctx context.Context, history providerForkHistory, data []byte, marker string, idle func(context.Context) error) (bool, providerForkHistorySample) {
+	sample := providerForkHistorySample{count: 1, turns: len(history.Turns), items: len(history.Items), marker: bytes.Contains(data, []byte(marker)), completion: bytes.Contains(data, []byte("ordinary-smoke-completed"))}
+	if !sample.marker || !sample.completion {
+		return false, sample
+	}
+	sample.idleCalled = true
+	err := idle(ctx)
+	sample.idleResult, sample.idleContext = "success", managedSmokeContextResult(ctx.Err())
+	if err != nil {
+		sample.idleResult = managedSmokeContextResult(err)
+		var transport *codex.TransportError
+		if errors.As(err, &transport) {
+			sample.idleResult = "transport_error"
+		}
+	}
+	return err == nil, sample
+}
+
+func (sample providerForkHistorySample) text(at time.Time) string {
+	if sample.count == 0 {
+		return "sampled=false completed_samples=0"
+	}
+	idleResult, idleContext := sample.idleResult, sample.idleContext
+	if !sample.idleCalled {
+		idleResult, idleContext = "not_called", "not_called"
+	}
+	return fmt.Sprintf("sampled=true completed_samples=%d sample_age_ms=%d sample_elapsed_ms=%d turns=%d items=%d marker_present=%t completion_present=%t idle_called=%t idle_result=%s idle_context=%s", sample.count, at.Sub(sample.at).Milliseconds(), sample.elapsed.Milliseconds(), sample.turns, sample.items, sample.marker, sample.completion, sample.idleCalled, idleResult, idleContext)
+}
+
+// DeliveryObserver reports completed connected RPCs, including failures. Keep
+// only these fixed history stages while the existing reader is running; no
+// request/response data or cursor is retained. A failure before an RPC reaches
+// this observer remains unobserved, rather than an inferred method or page.
+type providerForkHistoryRPC struct {
+	method                         string
+	page, turnReplies, itemReplies int
+	duration                       time.Duration
+	failed                         bool
+}
+
+func (f *managedProviderFork) observeHistoryRPC(event codex.DeliveryEvent) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	rpc := f.historyRPC
+	if rpc == nil {
+		return
+	}
+	var completed *int
+	switch event.Stage {
+	case "rpc:thread/turns/list":
+		completed = &rpc.turnReplies
+	case "rpc:thread/items/list":
+		completed = &rpc.itemReplies
+	default:
+		return
+	}
+	rpc.method, rpc.page = strings.TrimPrefix(event.Stage, "rpc:"), *completed+1
+	rpc.duration, rpc.failed = event.Duration, event.Failed
+	if !event.Failed {
+		*completed++
+	}
+}
+
+func (rpc providerForkHistoryRPC) text() string {
+	method := rpc.method
+	if method == "" {
+		method = "unobserved"
+	}
+	return fmt.Sprintf("rpc_observed=%t last_rpc_method=%s last_rpc_page=%d rpc_elapsed_ms=%d failed_rpc_observed=%t completed_turn_rpcs=%d completed_item_rpcs=%d", rpc.method != "", method, rpc.page, rpc.duration.Milliseconds(), rpc.failed, rpc.turnReplies, rpc.itemReplies)
+}
+
+func (f *managedProviderFork) readHistory(ctx context.Context, id string) (providerForkHistory, providerForkHistoryRPC, error) {
+	var rpc providerForkHistoryRPC
+	f.mu.Lock()
+	f.historyRPC = &rpc
+	f.mu.Unlock()
+	history, err := readProviderForkHistory(ctx, &workspacecodex.Client{Client: f.smoke.ordinary}, id)
+	f.mu.Lock()
+	f.historyRPC = nil
+	observed := rpc
+	f.mu.Unlock()
+	return history, observed, err
+}
+
+func providerForkHistoryDeadline(label string, ctx context.Context, at time.Time) string {
+	deadline, known := ctx.Deadline()
+	remaining := int64(-1)
+	if known {
+		remaining = deadline.Sub(at).Milliseconds()
+	}
+	return fmt.Sprintf("%s_context=%s %s_remaining_known=%t %s_remaining_ms=%d", label, managedSmokeContextResult(managedSmokeExpired(ctx)), label, known, label, remaining)
+}
+
+func (f *managedProviderFork) historyNativeSample() {
+	if managedSmokeExpired(f.smoke.context()) != nil {
+		f.t.Log("phase=history_native_sample result=not_sampled_deadline")
+		return
+	}
+	started := time.Now()
+	target := providerForkNativeTarget{main: f.units["native"].main, image: f.nativeImage, socket: f.upstream}
+	facts := target.facts()
+	nativeSame := f.nativeEntry.verify(f.nativeEntryPath, "native_holder") == nil
+	publicSame := f.smoke.proxyEntry.verify(f.smoke.ordinarySocket, "public") == nil
+	// These are later bounded local identity reads, not an RPC liveness proof or
+	// a sample at the expired request's cutoff. No command or native RPC runs.
+	f.t.Logf("phase=history_native_sample sample_elapsed_ms=%d process=%s executable=%s native_socket=%s state=%s native_entry_same=%t public_entry_same=%t rpc_liveness=unobserved", time.Since(started).Milliseconds(), facts.process, facts.executable, facts.socket, facts.state, nativeSame, publicSame)
+}
+
+func TestManagedProviderForkHistoryRPC(t *testing.T) {
+	for _, fault := range []string{"none", "turn_page_two", "items", "before_rpc", "missing_marker", "missing_completion", "idle_refused", "idle_canceled"} {
+		t.Run(fault, func(t *testing.T) {
+			requests := make(chan string, 4)
+			socket := threadCommandAppServer(t, func(connection *websocket.Conn) error {
+				defer connection.CloseNow()
+				if err := threadCommandHandshake(connection); err != nil {
+					return err
+				}
+				for {
+					request, err := threadCommandReadObject(connection)
+					if err != nil {
+						return nil
+					}
+					method, _ := request["method"].(string)
+					params, _ := request["params"].(map[string]any)
+					requests <- method
+					fail := fault == "turn_page_two" && params["cursor"] == "private-cursor" || fault == "items" && method == "thread/items/list"
+					if fail {
+						if err := threadCommandWriteObject(connection, map[string]any{"id": request["id"], "error": map[string]any{"code": -32000, "message": "private-rpc-refusal"}}); err != nil {
+							return err
+						}
+						continue
+					}
+					text := "private-marker ordinary-smoke-completed private-history-content"
+					if fault == "missing_marker" {
+						text = "ordinary-smoke-completed private-history-content"
+					} else if fault == "missing_completion" {
+						text = "private-marker private-history-content"
+					}
+					result := map[string]any{"data": []any{map[string]any{"text": text}}, "nextCursor": nil}
+					if method == "thread/turns/list" && params["cursor"] == nil {
+						result["nextCursor"] = "private-cursor"
+					}
+					if err := threadCommandWriteObject(connection, map[string]any{"id": request["id"], "result": result}); err != nil {
+						return err
+					}
+				}
+			})
+			f := &managedProviderFork{smoke: &managedSmokeHarness{}}
+			f.smoke.ordinary = codex.NewWithOptions(socket, codex.ClientOptions{DeliveryObserver: f.observeHistoryRPC})
+			t.Cleanup(f.smoke.ordinary.Close)
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			if fault == "before_rpc" {
+				cancel()
+			}
+			history, rpc, err := f.readHistory(ctx, "private-thread")
+			var sample providerForkHistorySample
+			ready, idleCalls := false, 0
+			if err == nil {
+				data, _ := json.Marshal(history)
+				ready, sample = providerForkHistoryPredicate(ctx, history, data, "private-marker", func(call context.Context) error {
+					idleCalls++
+					if call != ctx {
+						t.Fatal("history predicate replaced the original idle context")
+					}
+					if fault == "idle_refused" {
+						return errors.New("private-idle-refusal")
+					}
+					if fault == "idle_canceled" {
+						cancel()
+						return ctx.Err()
+					}
+					return nil
+				})
+			}
+			wantTurns, wantItems, wantPage, wantRequests := 2, 1, 1, 3
+			wantMethod := "thread/items/list"
+			switch fault {
+			case "none", "missing_marker", "missing_completion", "idle_refused", "idle_canceled":
+				if err != nil || len(history.Turns) != 2 || len(history.Items) != 1 {
+					t.Fatal("diagnostic changed the production history reader result")
+				}
+			case "turn_page_two":
+				wantTurns, wantItems, wantPage, wantRequests, wantMethod = 1, 0, 2, 2, "thread/turns/list"
+			case "items":
+				wantItems = 0
+			case "before_rpc":
+				wantTurns, wantItems, wantPage, wantRequests, wantMethod = 0, 0, 0, 0, ""
+				if !errors.Is(err, context.Canceled) {
+					t.Fatal("pre-RPC cancellation lost its original cause")
+				}
+			}
+			readFailed := fault == "turn_page_two" || fault == "items" || fault == "before_rpc"
+			if (err != nil) != readFailed || rpc.failed != (fault == "turn_page_two" || fault == "items") || rpc.method != wantMethod || rpc.page != wantPage || rpc.turnReplies != wantTurns || rpc.itemReplies != wantItems || len(requests) != wantRequests || f.historyRPC != nil {
+				t.Fatal("history witness lost method/page progress, retried or retained an active sample")
+			}
+			wantIdle := !readFailed && fault != "missing_marker" && fault != "missing_completion"
+			wantIdleCalls := 0
+			if wantIdle {
+				wantIdleCalls = 1
+			}
+			if ready != (fault == "none") || sample.idleCalled != wantIdle || idleCalls != wantIdleCalls || (sample.count != 0) != !readFailed {
+				t.Fatal("history predicate changed success, short-circuiting or no-sample evidence")
+			}
+			if !readFailed && (sample.turns != 2 || sample.items != 1 || sample.marker != (fault != "missing_marker") || sample.completion != (fault != "missing_completion")) {
+				t.Fatal("returned history sample lost actual predicate categories")
+			}
+			if fault == "idle_refused" && (sample.idleResult != "refused" || sample.idleContext != "active") || fault == "idle_canceled" && (sample.idleResult != "canceled" || sample.idleContext != "canceled") {
+				t.Fatal("history predicate lost the existing idle outcome or context")
+			}
+			if strings.Contains(rpc.text()+sample.text(time.Now()), "private") {
+				t.Fatal("history witness exposed request, cursor or response content")
+			}
+		})
+	}
+}
+
 func (f *managedProviderFork) checkSwitch(slug, root string, member teamruntime.Member, original *teamruntime.Roster, state codexproviders.State, provider, previousRoot, previousMember string) (string, string) {
 	f.t.Helper()
 	if f.summary(slug).Codex.ThreadID != root {
@@ -3830,12 +4348,28 @@ func (f *managedProviderFork) continueTerminal(slug, child, marker string, provi
 	})
 	count := func(p *managedSmokeProvider) int { p.mu.Lock(); defer p.mu.Unlock(); return p.posts }
 	before, other := count(f.providers[provider]), count(f.providers[1-provider])
-	tmux("send-keys", "-t", pane, "-l", marker)
-	tmux("send-keys", "-t", pane, "Enter")
+	var input providerForkTerminalInput
+	defer func() {
+		if f.t.Failed() {
+			f.t.Logf("phase=terminal_history_returned_steps selected_child_prechecks_returned=true readiness_returned=true literal_send_returned=%t enter_send_returned=%t native_input_ack=unobserved target_provider_post_delta=%d other_provider_post_delta=%d provider_posts_scope=aggregate thread_dispatch=unobserved", input.literalReturned, input.enterReturned, count(f.providers[provider])-before, count(f.providers[1-provider])-other)
+		}
+	}()
+	input.send(tmux, pane, marker)
 	f.history(child, marker)
 	if count(f.providers[provider]) != before+1 || count(f.providers[1-provider]) != other {
 		f.t.Fatal("terminal continuation used the wrong provider")
 	}
+}
+
+type providerForkTerminalInput struct{ literalReturned, enterReturned bool }
+
+func (input *providerForkTerminalInput) send(tmux func(...string) string, pane, marker string) {
+	// The selected TUI supports explicit bracketed paste. Unframed rapid keys
+	// can absorb the following Enter into its paste-burst buffer as a newline.
+	tmux("send-keys", "-t", pane, "-l", "\x1b[200~"+marker+"\x1b[201~")
+	input.literalReturned = true
+	tmux("send-keys", "-t", pane, "Enter")
+	input.enterReturned = true
 }
 
 type providerForkTerminalReadyEvidence struct {
@@ -3964,6 +4498,34 @@ func TestManagedProviderForkTerminalReadyEvidence(t *testing.T) {
 		input = true
 		return
 	}
+	t.Run("bracketed_paste_submission", func(t *testing.T) {
+		const marker = "PORTAL_TERMINAL_B"
+		var input providerForkTerminalInput
+		calls := 0
+		input.send(func(args ...string) string {
+			calls++
+			switch calls {
+			case 1:
+				if len(args) != 5 || !slices.Equal(args[:4], []string{"send-keys", "-t", pane, "-l"}) || input.literalReturned || input.enterReturned {
+					t.Fatal("terminal input changed literal command or returned-step order")
+				}
+				payload := args[4]
+				if !strings.HasPrefix(payload, "\x1b[200~") || !strings.HasSuffix(payload, "\x1b[201~") || strings.TrimSuffix(strings.TrimPrefix(payload, "\x1b[200~"), "\x1b[201~") != marker || strings.ContainsAny(payload, "\r\n") {
+					t.Fatal("terminal payload lacks exact explicit-paste framing or changed marker")
+				}
+			case 2:
+				if !slices.Equal(args, []string{"send-keys", "-t", pane, "Enter"}) || !input.literalReturned || input.enterReturned {
+					t.Fatal("terminal input changed its separate single Enter or returned-step order")
+				}
+			default:
+				t.Fatal("terminal input added a command or repeated submission")
+			}
+			return ""
+		}, pane, marker)
+		if calls != 2 || !input.literalReturned || !input.enterReturned {
+			t.Fatal("terminal input did not complete exactly the original two commands")
+		}
+	})
 	t.Run("display_negatives", func(t *testing.T) {
 		for _, invalid := range []string{
 			strings.Replace(normalScreens[0], "GPT-5.5", "gpt-5.5", 1),

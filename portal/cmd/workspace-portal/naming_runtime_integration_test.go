@@ -16,6 +16,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
@@ -39,11 +40,11 @@ import (
 // This fixture owns only disposable synthetic processes and state in that VM.
 // It never discovers an installed profile or registers a workspace.
 // Upstream rust-v0.172.0: 3d86e43b075adeba2193ec5c22ac92f55afd82e6.
-// The measured numtide artifact retains daemon-nix-store.patch SHA-256
-// 5956d86812387d67a377a853e1939f90f4fdf886440ed80b2326e43c99d4cc1a
-// and inherited packaging/build adjustments, without a provider/TUI/settings patch.
+// Measured stock numtide artifact from llm-agents
+// e1a90eec444a532409ed3f7d30895291630c04d9, without local native overrides.
+// Its byte hash differs from the former custom 0.172 build.
 const managedSmokeCatalogHash = "8e13505e9735049a6fd25579d30525bb8c3a1d016b00d9a0cdf98d804fa579b8"
-const managedSmokeNativeHash = "f73aeb0f2b64a1b8ad9b45705722ad9fd34fc1a59ea3ed08460a010766fc7dcd"
+const managedSmokeNativeHash = "7b396f7f81860a63bf7da45a67328b3ba61c9796f38efd05ba8ce8738c201dbe"
 const managedSmokeOrigin = "https://managed-smoke.example.test"
 const managedSmokeCanaryPort = "39991"
 
@@ -90,6 +91,8 @@ type managedSmokeProvider struct {
 	mu                             sync.Mutex
 	posts, active, peak, cancelled int
 	failure                        string
+	cyberMarker, cyberModel        string
+	cyberFailures                  int
 	toolCount                      int
 	toolSchemaSHA256               string
 	names                          map[string]bool
@@ -902,6 +905,11 @@ func (p *managedSmokeProvider) respond(w http.ResponseWriter, r *http.Request) {
 		}
 		p.names[name] = true
 	}
+	cyber := p.ordinary && p.cyberMarker != "" && request["model"] == p.cyberModel && strings.Contains(managedSmokeLatestUserText(request), p.cyberMarker)
+	if cyber {
+		p.cyberMarker = ""
+		p.cyberFailures++
+	}
 	hold := p.hold
 	p.mu.Unlock()
 	defer func() { p.mu.Lock(); p.active--; p.mu.Unlock() }()
@@ -910,6 +918,10 @@ func (p *managedSmokeProvider) respond(w http.ResponseWriter, r *http.Request) {
 	event(map[string]any{"type": "response.created", "response": map[string]any{"id": fmt.Sprintf("smoke-response-%d", index)}})
 	if flush, ok := w.(http.Flusher); ok {
 		flush.Flush()
+	}
+	if cyber {
+		event(map[string]any{"type": "response.failed", "sequence_number": 3, "response": map[string]any{"id": fmt.Sprintf("smoke-response-%d", index), "object": "response", "created_at": 1759771626, "status": "failed", "background": false, "error": map[string]any{"code": "cyber_policy", "message": "Synthetic managed cybersecurity failure"}, "incomplete_details": nil}})
+		return
 	}
 	select {
 	case p.entered <- struct{}{}:
@@ -939,6 +951,66 @@ func (p *managedSmokeProvider) respond(w http.ResponseWriter, r *http.Request) {
 	}
 	event(map[string]any{"type": "response.output_item.done", "item": map[string]any{"type": "message", "role": "assistant", "id": fmt.Sprintf("smoke-answer-%d", index), "phase": "final_answer", "content": []any{map[string]any{"type": "output_text", "text": answer}}}})
 	event(map[string]any{"type": "response.completed", "response": map[string]any{"id": fmt.Sprintf("smoke-response-%d", index), "usage": map[string]any{"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}}})
+}
+
+// Match only the newest user message, not an inherited marker in Responses
+// history. The one-shot fault never changes an unarmed provider's behavior.
+func managedSmokeLatestUserText(request map[string]any) string {
+	input, _ := request["input"].([]any)
+	for i := len(input) - 1; i >= 0; i-- {
+		message, _ := input[i].(map[string]any)
+		if message["role"] != "user" {
+			continue
+		}
+		if text, ok := message["content"].(string); ok {
+			return text
+		}
+		content, _ := message["content"].([]any)
+		var text strings.Builder
+		for _, raw := range content {
+			part, _ := raw.(map[string]any)
+			if value, ok := part["text"].(string); ok {
+				text.WriteString(value)
+			}
+		}
+		return text.String()
+	}
+	return ""
+}
+
+func (p *managedSmokeProvider) armCyber(marker, model string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.cyberMarker, p.cyberModel = marker, model
+}
+
+func TestManagedSmokeCyberResponseScope(t *testing.T) {
+	p := &managedSmokeProvider{ordinary: true, names: map[string]bool{}, entered: make(chan struct{}, 16)}
+	message := func(text string) any {
+		return map[string]any{"type": "message", "role": "user", "content": []any{map[string]any{"type": "input_text", "text": text}}}
+	}
+	request := func(model string, input ...any) string {
+		data, _ := json.Marshal(map[string]any{"model": model, "input": input})
+		w := httptest.NewRecorder()
+		p.respond(w, httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(data)))
+		return w.Body.String()
+	}
+	if !strings.Contains(request("source", message("CYBER_ONCE")), "response.completed") {
+		t.Fatal("unarmed ordinary response changed")
+	}
+	p.armCyber("CYBER_ONCE", "source")
+	for _, data := range []string{request("blue", message("CYBER_ONCE")), request("source", message("CYBER_ONCE"), message("new user input")), request("source", map[string]any{"role": "assistant", "content": "CYBER_ONCE"})} {
+		if !strings.Contains(data, "response.completed") || strings.Contains(data, "cyber_policy") {
+			t.Fatal("fault escaped source model/latest user scope")
+		}
+	}
+	failed := request("source", message("Team assignment: CYBER_ONCE"))
+	if !strings.Contains(failed, "response.failed") || !strings.Contains(failed, `"code":"cyber_policy"`) || strings.Contains(failed, "response.completed") {
+		t.Fatal("one-shot response did not produce the native transport error")
+	}
+	if !strings.Contains(request("source", message("CYBER_ONCE")), "response.completed") || p.cyberFailures != 1 {
+		t.Fatal("fault replayed after its one accepted request")
+	}
 }
 
 func (p *managedSmokeProvider) barrier() {
