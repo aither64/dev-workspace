@@ -221,6 +221,11 @@ The portal can discover an archive started by the CLI. Its status receipt keeps
 the journal's captured tracking target rather than a browser confirmation target.
 Native retirement validates that target with the same original journal, retained
 root and immutable journal evidence, including after tracking moves to `archive/`.
+Monitor shutdown retains the original CLI binding and inherited exclusive session
+lock. A discovered status receipt does not become a browser confirmation. After
+tracking moves, the CLI supplies the same directory identity at its original
+`work/` location; the monitor helper checks it against the journal and any saved
+observer binding, including when the session has no observer records.
 
 Codex archives use schema-4 journals and schema-3 cleanup sidecars. Pi archives
 use schema-5 journals and schema-4 cleanup sidecars, which retain the exact Pi

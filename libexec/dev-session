@@ -2228,10 +2228,19 @@ module DevSession
         return operation_id
       end
       receipt = request[:receipt]
+      if receipt && receipt.dig('options', 'targetId').to_s.empty?
+        unless request[:journal] && receipt.dig('options', 'journalId') == request[:journal]
+          raise Error, 'discovered archive receipt requires its original journal'
+        end
+        # Discovery records CLI progress; it does not replace the original CLI
+        # monitor binding with a browser confirmation. Keep the receipt on the
+        # lifecycle request, but use the inherited exclusive lock here.
+        receipt = nil
+      end
       target = if receipt
                  receipt.fetch('options').fetch('targetId')
                elsif !path_exists?(work_dir(slug)) && request[:journal]
-                 '' # The adapter may only select an existing exact moved binding.
+                 lifecycle_access_target(slug, origin: 'work')
                else
                  request[:target] || lifecycle_access_target(slug, origin: 'work')
                end

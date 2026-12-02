@@ -4,9 +4,10 @@ require_relative '../support/dev_session_test_case'
 
 class DevSessionTest < Minitest::Test
   class MonitorArchiveTransport
-    attr_reader :calls
+    attr_reader :calls, :authorities
     def initialize(test, hard_refusal: false)
       @test, @hard_refusal, @calls, @completes = test, hard_refusal, [], 0
+      @authorities = []
     end
     def capture(argv, env:, pass_fds:)
       flag = ->(name) { argv.fetch(argv.index(name) + 1) }
@@ -23,6 +24,7 @@ class DevSessionTest < Minitest::Test
       authority = {'slug' => flag.call('--session-slug'), 'rootThreadId' => flag.call('--root-thread-id'),
                    'operationId' => selected || 'd' * 64, 'receiptId' => flag.call('--receipt-id'),
                    'targetId' => flag.call('--target-id'), 'mode' => flag.call('--archive-mode')}
+      @authorities << authority
       @completes += 1 if action == 'complete-archive'
       pending = action == 'complete-archive' && @completes == 1 && !@hard_refusal
       state = @hard_refusal || pending ? 'blocked' : (action == 'begin-archive' ? 'quiesceable' : 'quiescent')
@@ -100,6 +102,67 @@ class DevSessionTest < Minitest::Test
       error = assert_raises(DevSession::Error) { runner.archive(slug, as_is: true, explicit: true) }
       assert_includes(error.message, 'Native receipt is unknown')
       assert_equal(2, transport.calls.length)
+    end
+  end
+
+  def test_discovered_receipt_keeps_original_cli_monitor_binding_after_tracking_moves
+    with_monitor_archive_parent do |runner, workspace, slug, transport, _admitted, _selected|
+      target = runner.send(:lifecycle_access_target, slug)
+      FileUtils.mkdir_p(File.join(workspace, 'archive'))
+      File.rename(File.join(workspace, 'work', slug), File.join(workspace, 'archive', slug))
+      receipt = {'receiptId' => 'a' * 64, 'options' => {'journalId' => 'd' * 64, 'journalTargetId' => 'b' * 64}}
+      runner.send(:with_lifecycle_access, slug, 'archive', operation_id: 'd' * 64) do
+        runner.send(:with_slug_lock, slug) do
+          request = runner.instance_variable_get(:@lifecycle_access)
+          request.merge!(receipt:, journal: 'd' * 64, admitted: true)
+          assert_raises(DevSession.const_get(:MonitorArchivePending)) do
+            runner.send(:quiesce_archive_observers!, slug, mode: 'archived', operation_id: 'd' * 64)
+          end
+          assert_same(receipt, request[:receipt])
+        end
+      end
+      assert_equal(2, transport.authorities.length)
+      transport.authorities.each do |authority|
+        assert_equal('', authority.fetch('receiptId'))
+        assert_equal(target, authority.fetch('targetId'))
+        assert_equal('d' * 64, authority.fetch('operationId'))
+      end
+    end
+  end
+
+  def test_monitor_browser_receipt_retains_its_target_and_receipt_identity
+    with_monitor_archive_parent do |runner, _workspace, slug, transport, _admitted, _selected|
+      receipt = {'receiptId' => 'a' * 64, 'options' => {'journalId' => 'd' * 64, 'targetId' => 'b' * 64}}
+      runner.send(:with_lifecycle_access, slug, 'archive', operation_id: 'd' * 64) do
+        runner.send(:with_slug_lock, slug) do
+          runner.instance_variable_get(:@lifecycle_access).merge!(receipt:, admitted: true)
+          assert_raises(DevSession.const_get(:MonitorArchivePending)) do
+            runner.send(:quiesce_archive_observers!, slug, mode: 'archived', operation_id: 'd' * 64)
+          end
+        end
+      end
+      transport.authorities.each do |authority|
+        assert_equal('a' * 64, authority.fetch('receiptId'))
+        assert_equal('b' * 64, authority.fetch('targetId'))
+      end
+    end
+  end
+
+  def test_discovered_receipt_without_original_journal_refuses_before_monitor_dispatch
+    [nil, 'c' * 64].each do |journal|
+      with_monitor_archive_parent do |runner, _workspace, slug, transport, _admitted, _selected|
+        receipt = {'receiptId' => 'a' * 64, 'options' => {'journalId' => 'd' * 64}}
+        runner.send(:with_lifecycle_access, slug, 'archive', operation_id: 'd' * 64) do
+          runner.send(:with_slug_lock, slug) do
+            runner.instance_variable_get(:@lifecycle_access).merge!(receipt:, journal:, admitted: true)
+            error = assert_raises(DevSession::Error) do
+              runner.send(:quiesce_archive_observers!, slug, mode: 'archived', operation_id: 'd' * 64)
+            end
+            assert_includes(error.message, 'requires its original journal')
+            assert_empty(transport.calls)
+          end
+        end
+      end
     end
   end
 end
