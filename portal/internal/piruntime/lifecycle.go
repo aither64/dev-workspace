@@ -190,11 +190,54 @@ func (m *Manager) Retire(ctx context.Context, ref RuntimeRef, members []agentbac
 	if !sameExecution(result.Observation, status.Observation) && !status.Observation.StopRequested {
 		return status, ErrScope
 	}
-	observed, err := stopper.Stop(ctx, ref, status.Observation)
-	if err != nil {
-		return RuntimeStatus{Runtime: ref, Phase: "unknown", Observation: observed, ObservedAt: time.Now().UTC()}, err
+	observed := status.Observation
+	if !observed.StopRequested {
+		observed, err = stopper.Stop(ctx, ref, observed)
+		if err != nil {
+			return RuntimeStatus{Runtime: ref, Phase: "unknown", Observation: observed, ObservedAt: time.Now().UTC()}, err
+		}
 	}
-	result, err = m.inspectObservation(ctx, current, observed)
+	return m.awaitLifecycleStop(ctx, current, status.Observation, observed)
+}
+
+// The host Stop queues a systemd job. Observe that exact job's invocation until
+// it drains; a pending stop is neither a failure nor permission to issue another
+// Stop. Bound this native wait even when the lifecycle caller has no deadline.
+func (m *Manager) awaitLifecycleStop(ctx context.Context, current runtimeRecord, original, observed HostObservation) (RuntimeStatus, error) {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	defer cancel()
+	ref := current.Runtime
+	for {
+		result := RuntimeStatus{Runtime: ref, Phase: "unknown", Observation: observed, ObservedAt: time.Now().UTC()}
+		if err := ctx.Err(); err != nil {
+			return result, err
+		}
+		if observed.LaunchRequest != launchFor(current.Start, ref) || observed.Digest != ref.Digest ||
+			observed.BootID != original.BootID || observed.InvocationID != original.InvocationID || observed.ControlGroup != original.ControlGroup {
+			return result, ErrScope
+		}
+		if observed.Outcome == "stopped" {
+			break
+		}
+		if !observed.StopRequested || observed.ErrorCode != "" ||
+			(observed.Outcome != "starting" && observed.Outcome != "running") ||
+			(observed.Phase != "stopping" && observed.Phase != "running") {
+			return result, ErrHeld
+		}
+		timer := time.NewTimer(100 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return result, ctx.Err()
+		case <-timer.C:
+		}
+		var err error
+		observed, err = m.config.Host.Inspect(ctx, ref)
+		if err != nil {
+			return result, err
+		}
+	}
+	result, err := m.inspectObservation(ctx, current, observed)
 	if err != nil {
 		return result, err
 	}

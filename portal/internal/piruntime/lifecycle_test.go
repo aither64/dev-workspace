@@ -199,8 +199,8 @@ func TestRetireSharedRuntimeAndRetry(t *testing.T) {
 	if err != nil || result.Phase != "stopped" || result.Runtime != first.Runtime || host.stops != 1 || host.starts != 1 {
 		t.Fatal(result, err, host.stops, host.starts)
 	}
-	if attachmentCalls < 1 {
-		t.Fatal("live attachment omitted")
+	if attachmentCalls != 0 {
+		t.Fatal("verified live attachment was replaced")
 	}
 	mu.Lock()
 	defer mu.Unlock()
@@ -1014,5 +1014,124 @@ func TestLifecycleUnloadedMemberKeepsOrdinaryAttachment(t *testing.T) {
 	err = m.InterruptLifecycle(ctx, runtime.Runtime, []agentbackend.ConversationRef{c.record.Conversation}, func(context.Context, RuntimeRef, HostCallbackConnector) error { calls++; return ErrUnavailable })
 	if !errors.Is(err, ErrUnavailable) || calls != 1 || len(w.operations) != 0 {
 		t.Fatal("unloaded owner bypassed ordinary ensure", err, calls, w.operations)
+	}
+}
+
+// Model the shipped host helper's asynchronous systemd Stop response. The
+// existing fixture still performs actual worker unload and terminal capture.
+type pendingRetirementHost struct {
+	*upgradeFixtureHost
+	pending  *HostObservation
+	reads    int
+	changed  bool
+	hold     bool
+	canceled context.CancelFunc
+	bounded  bool
+}
+
+func (h *pendingRetirementHost) Stop(ctx context.Context, ref RuntimeRef, observed HostObservation) (HostObservation, error) {
+	terminal, err := h.upgradeFixtureHost.Stop(ctx, ref, observed)
+	if err != nil {
+		return terminal, err
+	}
+	pending := observed
+	pending.Outcome, pending.Phase, pending.ActiveState, pending.Job = "starting", "stopping", "deactivating", "42"
+	pending.StopRequested = true
+	h.pending = &pending
+	if h.canceled != nil {
+		h.canceled()
+	}
+	return pending, nil
+}
+func (h *pendingRetirementHost) Inspect(ctx context.Context, ref RuntimeRef) (HostObservation, error) {
+	if h.pending != nil {
+		h.reads++
+		deadline, ok := ctx.Deadline()
+		h.bounded = ok && time.Until(deadline) <= 3*time.Minute
+		if h.changed {
+			result := *h.pending
+			result.InvocationID = strings.Repeat("f", 32)
+			return result, nil
+		}
+		if h.hold || h.reads < 3 {
+			return *h.pending, nil
+		}
+	}
+	return h.upgradeFixtureHost.Inspect(ctx, ref)
+}
+func TestRetireWaitsForOriginalAsynchronousStop(t *testing.T) {
+	for _, scenario := range []string{"complete", "cancel-and-retry", "deadline-and-retry", "changed-invocation"} {
+		t.Run(scenario, func(t *testing.T) {
+			m, base, start, ctx := supervisorFixture(t)
+			base.metadata.Protocol = 2
+			host := &pendingRetirementHost{upgradeFixtureHost: newUpgradeFixtureHost(base)}
+			m.config.Host = host
+			first, err := m.Ensure(ctx, start)
+			if err != nil {
+				t.Fatal(err)
+			}
+			attachFixture(t, m, base.s, ctx, first.Runtime, &workflowFixtureHandler{invalidated: func(WorkflowInvalidation) {}})
+			awaitWorkflowAttachment(t, base.s, ctx)
+			policy := policyTarget("default", 1, []string{}, []string{})
+			state, err := m.Create(ctx, first.Runtime, CreateRequest{Session: start.Session, Member: "lead", Incarnation: strings.Repeat("b", 64), CreationID: "33333333-3333-4333-8333-333333333333", Settings: settingsFixture(), ToolPolicy: &policy})
+			if err != nil {
+				t.Fatal(err)
+			}
+			handle := agentbackend.ExecutionHandle{Conversation: state.Conversation, Generation: first.Runtime.Generation}
+			if _, err := m.Deliver(ctx, handle, backend.SendRequest{Message: "retained", ClientUserMessageID: strings.Repeat("d", 32)}); err != nil {
+				t.Fatal(err)
+			}
+			waitIdle(t, m, ctx, handle)
+			m.config.verifyDrain = func(o HostObservation) error {
+				if !validTerminalReceipt(runtimeRecord{Start: start, Runtime: first.Runtime}, o) {
+					t.Fatal("invalid terminal proof")
+				}
+				return nil
+			}
+			call, cancel := context.WithCancel(ctx)
+			if scenario == "complete" {
+				cancel()
+				call, cancel = context.WithCancel(context.WithoutCancel(ctx))
+			}
+			if scenario == "deadline-and-retry" {
+				cancel()
+				call, cancel = context.WithTimeout(ctx, 2*time.Second)
+				host.hold = true
+			}
+			defer cancel()
+			if scenario == "cancel-and-retry" {
+				host.canceled = cancel
+			}
+			host.changed = scenario == "changed-invocation"
+			members := []agentbackend.ConversationRef{state.Conversation}
+			hook := func(context.Context, RuntimeRef, HostCallbackConnector) error { return nil }
+			status, err := m.Retire(call, first.Runtime, members, hook)
+			if scenario == "changed-invocation" {
+				if !errors.Is(err, ErrScope) || host.stops != 1 {
+					t.Fatal(status, err, host.stops)
+				}
+				return
+			}
+			if scenario == "cancel-and-retry" || scenario == "deadline-and-retry" {
+				expected := context.Canceled
+				if scenario == "deadline-and-retry" {
+					expected = context.DeadlineExceeded
+				}
+				if !errors.Is(err, expected) || host.stops != 1 {
+					t.Fatal(status, err)
+				}
+				host.hold = false
+				if err := m.InterruptLifecycle(ctx, first.Runtime, members, hook); err != nil {
+					t.Fatal("pending stop could not resume lifecycle", err)
+				}
+				status, err = m.Retire(ctx, first.Runtime, members, hook)
+			}
+			if err != nil || status.Phase != "stopped" || host.stops != 1 || host.starts != 1 || host.reads < 3 {
+				t.Fatal(status, err, host.stops, host.starts, host.reads)
+			}
+			if scenario == "complete" && !host.bounded {
+				t.Fatal("native stop observation has no bounded context")
+			}
+		})
 	}
 }

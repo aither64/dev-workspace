@@ -144,6 +144,12 @@ records to clear a refusal.
 
 ### Shutdown and retained content
 
+Pi runtime retirement waits for the exact asynchronous host stop to finish.
+It observes the original runtime, boot, invocation and cgroup without issuing
+another stop while that request is pending. A three-minute native wait deadline,
+cancellation, or an unavailable or changed observation leaves the original operation retryable. Completion still
+requires the terminal receipt and a fresh proof that the cgroup is empty.
+
 Explicit archival stops the managed terminal client, pauses active goals,
 interrupts retained agents and their proven loaded native descendants, and saves
 queued prompts with their complete structured input in private `archived-prompts/`

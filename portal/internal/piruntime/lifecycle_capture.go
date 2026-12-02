@@ -129,6 +129,9 @@ func (m *Manager) CheckLifecycle(ctx context.Context, ref RuntimeRef, members []
 		return err
 	}
 	if status.Phase != "ready" && status.Phase != "stopped" {
+		if status.Phase == "starting" && status.Observation.StopRequested && status.Observation.Phase == "stopping" {
+			return m.assertRuntimeSettled(ctx, records)
+		}
 		return ErrHeld
 	}
 	return nil
@@ -145,7 +148,7 @@ func (m *Manager) InterruptLifecycle(ctx context.Context, ref RuntimeRef, member
 	if err != nil {
 		return err
 	}
-	if status.Phase == "stopped" {
+	if status.Phase == "stopped" || status.Observation.StopRequested {
 		return nil
 	}
 	if ensure == nil {
