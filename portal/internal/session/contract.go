@@ -84,6 +84,7 @@ func AgentTeamRegistration() AgentTeamRegistrationContract {
 }
 
 type runtimeContract struct {
+	TurnRetryProviderFallback      int                           `json:"turnRetryProviderFallback"`
 	PiFork                         int                           `json:"piFork"`
 	MonitorObserverStateSchema     int                           `json:"monitorObserverStateSchema"`
 	MonitorObserverLifecyclePolicy int                           `json:"monitorObserverLifecyclePolicy"`
@@ -103,6 +104,8 @@ type runtimeContract struct {
 var sharedRuntimeContract = mustLoadRuntimeContract()
 
 func PiForkVersion() int { return sharedRuntimeContract.PiFork }
+
+func TurnRetryProviderFallback() int { return sharedRuntimeContract.TurnRetryProviderFallback }
 
 func TurnRetrySessionPolicy() int { return sharedRuntimeContract.TurnRetrySessionPolicy }
 
@@ -134,6 +137,9 @@ func mustLoadRuntimeContract() runtimeContract {
 	}
 	if contract.TrackingMaxBytes != TrackingMaxSize {
 		panic("workspace runtime contract has a mismatched tracking limit")
+	}
+	if contract.TurnRetryProviderFallback != 1 {
+		panic("unsupported retry provider fallback contract")
 	}
 	if contract.TurnRetrySessionPolicy != 1 {
 		panic("workspace runtime contract has an unsupported retry session policy")

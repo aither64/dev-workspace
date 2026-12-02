@@ -82,7 +82,7 @@ func (s *Server) prepareMonitorLead(ctx context.Context, owner monitoroperation.
 	if err != nil || summary.Codex.ThreadID != owner.RootThreadID {
 		return codex.TurnOptions{}, errors.New("lead identity changed")
 	}
-	if summary.Codex.BindingSchema == 3 || owner.RuntimeSchema == 3 {
+	if summary.Codex.BindingSchema >= 3 || owner.RuntimeSchema >= 3 {
 		current, err := (monitoroperation.NativeAuthority{Workspace: s.config.Workspace, StateRoot: s.config.UserStateRoot, AuthorityDir: s.config.AuthorityDir, Socket: s.config.CodexSocket}).Resolve(owner.Slug)
 		if err != nil || !monitoroperation.SameLeadOwner(owner, current) {
 			return codex.TurnOptions{}, errors.New("saved monitor lead target changed")

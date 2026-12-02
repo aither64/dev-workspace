@@ -46,12 +46,17 @@ func TestArchivePreparationTeamProcess(t *testing.T) {
 }
 
 func TestArchivePreparationFreshRubyReceiptRegression(t *testing.T) {
-	for _, kind := range []string{"legacy", "marked", "identity-error", "receipt-drift", "target-drift"} {
+	for _, kind := range []string{"legacy", "marked", "worker", "worker-authority", "identity-error", "receipt-drift", "target-drift"} {
 		t.Run(kind, func(t *testing.T) { testArchivePreparationFreshRuby(t, kind) })
 	}
 }
 
 func testArchivePreparationFreshRuby(t *testing.T, kind string) {
+	marked := kind == "marked" || strings.HasPrefix(kind, "worker")
+	bindingSchema := 3
+	if strings.HasPrefix(kind, "worker") {
+		bindingSchema = 4
+	}
 	root := t.TempDir()
 	slug, thread := "archive-reader", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 	cwd := filepath.Join(root, "work", slug)
@@ -74,7 +79,7 @@ func testArchivePreparationFreshRuby(t *testing.T, kind string) {
 	changes := map[string]string{}
 	allowed := map[string]bool{thread: true}
 	nativeRoot, nativeMember, originalMember := "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "cccccccc-cccc-4ccc-8ccc-cccccccccccc", "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
-	if kind == "marked" {
+	if marked {
 		allowed[nativeRoot] = true
 		allowed[nativeMember] = true
 		allowed[originalMember] = true
@@ -157,7 +162,7 @@ func testArchivePreparationFreshRuby(t *testing.T, kind string) {
 				continue
 			}
 			metadata := map[string]any{"id": id, "cwd": cwd, "source": "vscode", "path": nil, "status": map[string]any{"type": "idle"}}
-			if kind == "marked" {
+			if marked {
 				metadata["path"] = filepath.Join(root, "sessions", "rollout-2026-11-28T12-00-00-"+id+".jsonl")
 			}
 			if err := threadCommandWriteObject(c, map[string]any{"id": req["id"], "result": map[string]any{"thread": metadata}}); err != nil {
@@ -234,8 +239,8 @@ func testArchivePreparationFreshRuby(t *testing.T, kind string) {
 		t.Fatal(copyErr, closeErr)
 	}
 	var targets *session.CodexTargets
-	if kind == "marked" {
-		manifest = strings.Replace(manifest, "schema: 1", "schema: 6", 1) + "  binding_schema: 3\n  binding_origin_schema: 1\n"
+	if marked {
+		manifest = strings.Replace(manifest, "schema: 1", fmt.Sprintf("schema: %d", bindingSchema+3), 1) + fmt.Sprintf("  binding_schema: %d\n  binding_origin_schema: 1\n", bindingSchema)
 		if err := os.WriteFile(filepath.Join(cwd, "portal.yml"), []byte(manifest), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -256,7 +261,10 @@ func testArchivePreparationFreshRuby(t *testing.T, kind string) {
 		}
 		sealed, _ := json.Marshal(evidence)
 		sum := sha256.Sum256(sealed)
-		providerState := codexproviders.State{Schema: 3, Workspace: name, Root: root, Socket: socket, Active: "openai", BindingRevision: 2, Bindings: map[string]codexproviders.SessionBinding{slug: {RootThreadID: thread, Incarnation: inc, Revision: 2, Conversations: map[string]codexproviders.ConversationBinding{thread: {Member: "lead", ThreadID: nativeRoot, Provider: "openai", OperationID: op, EvidenceDigest: hex.EncodeToString(sum[:])}, originalMember: {Member: "implementer0", ThreadID: nativeMember, Provider: "openai", OperationID: op, EvidenceDigest: hex.EncodeToString(sum[:])}}}}}
+		providerState := codexproviders.State{Schema: bindingSchema, Workspace: name, Root: root, Socket: socket, Active: "openai", BindingRevision: 2, Bindings: map[string]codexproviders.SessionBinding{slug: {RootThreadID: thread, Incarnation: inc, Revision: 2, Conversations: map[string]codexproviders.ConversationBinding{thread: {Member: "lead", ThreadID: nativeRoot, Provider: "openai", OperationID: op, EvidenceDigest: hex.EncodeToString(sum[:])}, originalMember: {Member: "implementer0", ThreadID: nativeMember, Provider: "openai", OperationID: op, EvidenceDigest: hex.EncodeToString(sum[:])}}}}}
+		if bindingSchema == 4 {
+			providerState.Workers = map[string]codexproviders.WorkerSelection{}
+		}
 		pd := filepath.Join(state, "providers", name)
 		if err := os.MkdirAll(pd, 0700); err != nil {
 			t.Fatal(err)
@@ -269,7 +277,11 @@ func testArchivePreparationFreshRuby(t *testing.T, kind string) {
 		t.Setenv("DEV_WORKSPACES_CODEX_PROVIDERS", filepath.Join(state, "catalog.json"))
 		t.Setenv("DEV_WORKSPACES_STATE", state)
 		t.Setenv("DEV_WORKSPACE_NAME", name)
-		authorityData, _ = json.Marshal(session.RuntimeAuthority{Schema: 3, State: "ready", Slug: slug, Workspace: root, TmuxSocket: filepath.Join(root, "tmux.sock"), TmuxSessionID: "$1", TmuxIdentity: inc, CodexThreadID: thread, CodexActiveThreadID: nativeRoot, CodexBindingRevision: 2, CodexSocketPath: socket, CodexClientVersion: "0.172.0"})
+		authoritySchema := bindingSchema
+		if kind == "worker-authority" {
+			authoritySchema = 3
+		}
+		authorityData, _ = json.Marshal(session.RuntimeAuthority{Schema: authoritySchema, State: "ready", Slug: slug, Workspace: root, TmuxSocket: filepath.Join(root, "tmux.sock"), TmuxSessionID: "$1", TmuxIdentity: inc, CodexThreadID: thread, CodexActiveThreadID: nativeRoot, CodexBindingRevision: 2, CodexSocketPath: socket, CodexClientVersion: "0.172.0"})
 		if err := os.WriteFile(filepath.Join(authority, slug+".json"), authorityData, 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -287,7 +299,7 @@ func testArchivePreparationFreshRuby(t *testing.T, kind string) {
 		if err := os.WriteFile(filepath.Join(dir, "archive-preparations", slug+".json"), mustArchiveJSON(t, preparation), 0600); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(options.packageRoot, "share/workspace-portal/runtime-contract.json"), []byte(`{"codexProviderBindingStateSchema":3,"codexProviderForkTransitionPolicy":1,"codexRuntimeAuthoritySchema":3}`), 0600); err != nil {
+		if err := os.WriteFile(filepath.Join(options.packageRoot, "share/workspace-portal/runtime-contract.json"), []byte(`{"codexProviderBindingStateSchema":4,"codexProviderForkTransitionPolicy":2,"codexRuntimeAuthoritySchema":4}`), 0600); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.Mkdir(filepath.Join(root, "sessions"), 0700); err != nil {
@@ -337,6 +349,8 @@ class ArchivePreparationRubySeam < DevSessionTest
    blocker=result.fetch('blockers').find{|b|b['code']=='conversation'}
    if preparation
     case kind
+    when 'worker-authority'
+     refute_nil(blocker)
     when 'identity-error'
      assert_includes(blocker.fetch('message'),'identity-read-sentinel')
     when 'receipt-drift'
@@ -348,7 +362,9 @@ class ArchivePreparationRubySeam < DevSessionTest
     end
    else
     refute_nil(blocker)
-    assert_includes(blocker.fetch('message'),kind=='marked' ? 'bound lifecycle requires its saved input and admitted parent' : 'accepted lifecycle command receipt changed or is complete')
+    unless kind=='worker-authority'
+     assert_includes(blocker.fetch('message'),(kind=='marked' || kind.start_with?('worker')) ? 'bound lifecycle requires its saved input and admitted parent' : 'accepted lifecycle command receipt changed or is complete')
+    end
    end
    assert_nil(r.instance_variable_get(:@lifecycle_access))
    assert_nil(r.instance_variable_get(:@communication_invocation))
@@ -381,10 +397,14 @@ end
 	if err != nil {
 		t.Fatalf("fresh Ruby -> real team receipt regression: %v\n%s", err, output)
 	}
-	if reads.Load() == 0 {
+	if kind == "worker-authority" {
+		if reads.Load() != 0 {
+			t.Fatal("mismatched authority reached native identity reads")
+		}
+	} else if reads.Load() == 0 {
 		t.Fatal("identity was not read")
 	}
-	if kind == "marked" && len(seen) != 4 {
+	if marked && kind != "worker-authority" && len(seen) != 4 {
 		t.Fatal("incomplete sealed lead/member lineage", seen)
 	}
 	after := archivePreparationFileSnapshot(t, root, authority)

@@ -268,6 +268,11 @@ func (t *Transaction) saveEvidence() error {
 	if candidate.evidence == nil || revision != candidate.evidence.revision {
 		return errors.New("retry evidence revision changed")
 	}
+	if candidate.providerFallbackDependent() {
+		if err := t.store.requireProviderFallbackMarker(t.scope); err != nil {
+			return err
+		}
+	}
 	present := map[string]string{}
 	retired := map[string]bool{}
 	for _, p := range candidate.Snapshots {

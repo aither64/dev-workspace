@@ -3,7 +3,8 @@
   "valid": [
     "runtime-authority-valid-creating.json",
     "runtime-authority-valid-ready.json",
-    "runtime-authority-valid-tmux-identity.json"
+    "runtime-authority-valid-tmux-identity.json",
+    "runtime-authority-valid-worker-binding.json"
   ],
   "invalid": [
     "runtime-authority-invalid-empty-codex.json",

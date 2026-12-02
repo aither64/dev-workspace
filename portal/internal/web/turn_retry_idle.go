@@ -67,7 +67,7 @@ func (g *retryIdleGate) prune(ids []string) {
 }
 
 func retryCanSettle(state turnretry.State, now time.Time) bool {
-	return state.Enrolled && !state.Uncertain() &&
+	return state.Enrolled && !state.Uncertain() && (state.Fallback == nil || state.Fallback.Direction == "destination") &&
 		!(state.Phase == "scheduled" && state.Pending != nil && max(now.UnixMilli(), state.ClockMS) >= state.DeadlineMS)
 }
 
@@ -176,6 +176,21 @@ func (s *Server) retryIdleCandidate(ctx context.Context, client turnRetryClient,
 		if thread == "" {
 			return empty, false, nil
 		}
+	}
+	if summary.Codex.BindingSchema >= 3 {
+		_, bindings, err := s.providerState()
+		if err != nil {
+			return empty, false, err
+		}
+		member := address
+		if member == "" {
+			member = "lead"
+		}
+		current, err := authority.ResolveCodexBinding(summary, bindings, member, thread, true)
+		if err != nil {
+			return empty, false, err
+		}
+		thread = current.ThreadID
 	}
 	scope := turnretry.Scope{Workspace: s.config.Workspace, Slug: slug, Root: summary.Codex.ThreadID, Thread: thread, Socket: s.config.CodexSocket}
 	actual, err := client.RetryScope(ctx, thread)

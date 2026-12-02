@@ -227,7 +227,7 @@ func LoadRuntimeAuthority(directory, slug, workspace string) (RuntimeAuthority, 
 			return RuntimeAuthority{}, errors.New("invalid runtime tmux identity")
 		}
 	}
-	if authority.Schema != 3 && (raw["codex_active_thread_id"] != nil || raw["codex_binding_revision"] != nil) {
+	if authority.Schema < 3 && (raw["codex_active_thread_id"] != nil || raw["codex_binding_revision"] != nil) {
 		return RuntimeAuthority{}, errors.New("binding authority fields require schema3")
 	}
 	if err := authority.Validate(slug, workspace); err != nil {
@@ -237,14 +237,14 @@ func LoadRuntimeAuthority(directory, slug, workspace string) (RuntimeAuthority, 
 }
 
 func (a RuntimeAuthority) Validate(slug, workspace string) error {
-	if a.Schema == 3 {
+	if a.Schema >= 3 {
 		if a.CodexThreadID == "" || a.CodexActiveThreadID == "" || len(a.CodexActiveThreadID) > 512 || strings.ContainsAny(a.CodexActiveThreadID, "\x00\t\r\n ") || a.CodexBindingRevision == 0 || a.TmuxIdentity == "" {
 			return errors.New("invalid binding runtime authority")
 		}
 	} else if a.CodexActiveThreadID != "" || a.CodexBindingRevision != 0 {
 		return errors.New("binding authority fields require schema3")
 	}
-	if (a.Schema != 1 && a.Schema != 3) || (a.State != "creating" && a.State != "ready") ||
+	if (a.Schema != 1 && a.Schema != 3 && a.Schema != 4) || (a.State != "creating" && a.State != "ready") ||
 		a.Slug != slug || a.Workspace != workspace ||
 		!validSocketPath(a.TmuxSocket) || len(a.TmuxSessionID) < 2 ||
 		a.TmuxSessionID[0] != '$' || strings.Trim(a.TmuxSessionID[1:], "0123456789") != "" ||
@@ -312,7 +312,7 @@ func (a RuntimeAuthority) tmuxFields(ctx context.Context, tmux string) ([]string
 	socketMatches := len(fields) == 12 && (fields[6] == a.TmuxSocket ||
 		(a.TmuxIdentity != "" && fields[11] == a.TmuxIdentity))
 	target := a.CodexThreadID
-	if a.Schema == 3 {
+	if a.Schema >= 3 {
 		target = a.CodexActiveThreadID
 	}
 	if !socketMatches || fields[0] != a.TmuxSessionID || fields[1] != a.Slug ||
@@ -340,13 +340,13 @@ func isLowerHex(value string, length int) bool {
 // execution target. Eligibility must come from the owning current roster reader;
 // this function does not authenticate a caller or authorize historical receipts.
 func (a RuntimeAuthority) ResolveCodexBinding(summary *Summary, state codexproviders.State, member, original string, eligible bool) (codexproviders.ResolvedBinding, error) {
-	if summary == nil || summary.Codex.ThreadID == "" || a.State != "ready" || a.Slug != summary.Slug || a.Workspace != summary.Workspace || a.CodexThreadID != summary.Codex.ThreadID || a.CodexSocketPath != summary.Codex.SocketPath || state.Root != summary.Workspace || state.Socket != a.CodexSocketPath {
+	if summary == nil || summary.Codex.ThreadID == "" || a.State != "ready" || a.Slug != summary.Slug || a.Workspace != summary.Workspace || a.CodexThreadID != summary.Codex.ThreadID || a.CodexSocketPath != summary.Codex.SocketPath || state.Root != summary.Workspace || state.Socket != a.CodexSocketPath || summary.Codex.BindingSchema >= 3 && state.Schema < summary.Codex.BindingSchema {
 		return codexproviders.ResolvedBinding{}, errors.New("current Codex origin authority changed")
 	}
-	required := summary.Codex.BindingSchema == 3
+	required := summary.Codex.BindingSchema >= 3
 	_, bound := state.Bindings[summary.Slug]
-	if required || bound || a.Schema == 3 {
-		if !required || !bound || a.Schema != 3 {
+	if required || bound || a.Schema >= 3 {
+		if !required || !bound || a.Schema != summary.Codex.BindingSchema {
 			return codexproviders.ResolvedBinding{}, errors.New("Codex binding projection is incomplete")
 		}
 	}
@@ -356,7 +356,7 @@ func (a RuntimeAuthority) ResolveCodexBinding(summary *Summary, state codexprovi
 		}
 		return codexproviders.ResolvedBinding{Key: codexproviders.BindingKey{Workspace: summary.Workspace, Slug: summary.Slug, Incarnation: a.TmuxIdentity, RootThreadID: summary.Codex.ThreadID, Member: member, OriginalThreadID: original}, ThreadID: original, Provider: state.Provider(summary.Slug, summary.Codex.ThreadID), Socket: a.CodexSocketPath}, nil
 	}
-	current := codexproviders.CurrentBinding{Key: codexproviders.BindingKey{Workspace: summary.Workspace, Slug: summary.Slug, Incarnation: a.TmuxIdentity, RootThreadID: summary.Codex.ThreadID, Member: member, OriginalThreadID: original}, BindingRequired: required, ExpectedRevision: a.CodexBindingRevision, Provider: state.Provider(summary.Slug, summary.Codex.ThreadID), Socket: a.CodexSocketPath, Eligible: eligible}
+	current := codexproviders.CurrentBinding{Key: codexproviders.BindingKey{Workspace: summary.Workspace, Slug: summary.Slug, Incarnation: a.TmuxIdentity, RootThreadID: summary.Codex.ThreadID, Member: member, OriginalThreadID: original}, BindingRequired: required, ExpectedRevision: a.CodexBindingRevision, Provider: state.WorkerProvider(codexproviders.BindingKey{Workspace: summary.Workspace, Slug: summary.Slug, Incarnation: a.TmuxIdentity, RootThreadID: summary.Codex.ThreadID, Member: member, OriginalThreadID: original}), Socket: a.CodexSocketPath, Eligible: eligible}
 	result, err := state.ResolveCurrent(current)
 	if err != nil {
 		return result, err
@@ -365,6 +365,7 @@ func (a RuntimeAuthority) ResolveCodexBinding(summary *Summary, state codexprovi
 		lead := current
 		lead.Key.Member = "lead"
 		lead.Key.OriginalThreadID = summary.Codex.ThreadID
+		lead.Provider = state.WorkerProvider(lead.Key)
 		root, err := state.ResolveCurrent(lead)
 		if err != nil || root.ThreadID != a.CodexActiveThreadID {
 			return codexproviders.ResolvedBinding{}, errors.New("current Codex active authority changed")

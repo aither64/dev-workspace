@@ -12,6 +12,99 @@ The
 [portal guide](workspace-portal.md#automatic-turn-retries) describes the controls
 and schedule. This guide covers durable state, admission and recovery.
 
+## Configured provider and model fallback
+
+An optional package policy can change the provider or model for the
+worker whose managed turn failed. It runs in the existing retry worker before
+ordinary retry on the same route, including while the browser is closed. Other
+workers and the session default keep their selections. The selected destination
+remains in effect until a manual change.
+
+Pass `providerFallbackConfig` to `lib.mkPackage` or its package override. The
+package validates it and installs `share/dev-workspace/provider-fallback.json`.
+Omitting the argument disables new automatic routing. For example, with these
+provider IDs in the host catalog:
+
+```nix
+providerFallbackConfig = {
+  schema = 1;
+  maxTransitionsPerChain = 1;
+  rules = [{
+    id = "cyber-to-subscription-daybreak";
+    backend = "codex";
+    from.providers = [ "codex-lb" "openai" ];
+    on = [ "cyber_policy" ];
+    target = {
+      provider = "openai";
+      model = "gpt-daybreak-blue-latest";
+    };
+    continue = true;
+  }];
+};
+```
+
+Rules are ordered: the first exact provider/model/category match selects the
+target. Optional `from.models` limits a rule to listed exact model IDs. A target
+already equal to the current provider and model is skipped. This version permits
+one charged transition per logical retry chain. A new independent managed input
+can start another chain; repeated failures, notifications, restarts and provider
+forks cannot replenish the transition budget. There are no automatic return
+switches or alternate targets after a failed preflight.
+
+Only a fresh latest failed turn with the exact native `cyberPolicy` discriminator
+normalizes to `cyber_policy`. Exact native `usageLimitExceeded` normalizes to
+`usage_exhausted` and needs an explicit rule containing that category. Cyber rules
+also require the session's cybersecurity preference; usage rules require its
+Capacity and usage preference. Enabling a rule or preference does not revive a
+previously consumed terminal failure. `rateLimitExceeded`, HTTP 429, usage
+previews, other budget codes, intermediate errors and refusal text do not prove
+usage exhaustion. Usage exhaustion never becomes an ordinary same-route capacity
+retry. The policy contains provider/model IDs and categories, without endpoints,
+credentials, commands or reasoning-effort overrides. Unknown fields, duplicate
+rule IDs and invalid budgets are refused.
+
+Fallback captures the failed turn's actual execution effort, including low,
+high or xhigh, and validates that unchanged effort against the exact destination
+model. Hidden model discovery is scoped to the selected destination provider;
+normal model pickers keep their existing filtering. Metadata discovery does not
+prove inference entitlement. Missing source effort, unavailable models or
+unsupported effort hold the operation before native switch effects. The target's
+default effort is never substituted for the captured effort.
+
+The source retry ledger saves one provider-operation identity before asking the
+existing one-worker fork transaction to switch. That owner rechecks the exact
+source failure, original worker identity, settings, policy and epoch under its
+runtime/team locks. The retry worker releases its admission locks before invoking
+the provider owner. New input, a manual selection, changed configuration or
+unresolved effects prevent unstarted work. Queued input, pending requests and
+active goals remain ordinary admission holds.
+
+After the switch commits and settings projections finish, destination admission
+requires the exact sealed source-to-child lineage and inherited failed turn.
+Reference-backed children need not contain the inherited execution context in
+their local rollout: the original source context remains historical evidence and
+is checked against the captured source proof. Current destination routing,
+model/effort, managed access/instructions, loaded latest failure and ordinary
+queue/request/goal/submission fences independently authorize continuation. Missing
+or inconsistent evidence holds the selected destination for manual recovery.
+
+The source record becomes ineligible to submit before a fresh destination record
+can submit. The destination keeps the chain, deadline, prior charges and consumed
+transition, but obtains a new settings proof and submission tuple. It uses the
+same fixed continuation instruction and exact receipt reconciliation described
+below; it never replays the original prompt or moves an old pending submission
+into a child namespace. Lost switch or persistence acknowledgements recover the
+original identity. An unknown continuation acknowledgement retains its exact
+tuple and cannot produce another send.
+
+Retry activity distinguishes target unavailability, switch waiting/recovery,
+and a committed switch whose continuation is held. Stop retrying remains available
+for the exact source chain while the provider owner holds its runtime lock. This
+control can persist cancellation only; it cannot start work, accelerate the
+provider switch or roll back native effects already accepted. A pending or
+uncertain provider journal keeps its original recovery identity. A committed
+provider selection alone does not establish successful task recovery.
+
 When session retry policy is available, **Settings → Automation** contains separate switches for
 capacity and cybersecurity errors. Both apply to the lead and all current and
 future retained team members. The conversation notice shows the current or
@@ -332,6 +425,26 @@ capability. State-inspection failures refuse the transition. Keep policy
 sidecars with retry ledgers and receipts during supported recovery. Do not
 delete or rewrite policy to select an incompatible package. Recover forward
 with a compatible package.
+
+Packages with provider fallback publish `turnRetryProviderFallback: 1`. Before
+writing fallback-dependent metadata or a fallback-origin proof, each source and
+destination ledger first writes `providerFallback: 1` into its existing schema-3
+JSON marker and syncs the marker file and its directory. Preparation and activation
+require the new capability for that marked state. A marker written before an interrupted metadata
+save already establishes this forward-recovery boundary. The marker remains after
+completion, cancellation or a later ordinary write.
+
+Valid old-only schema-1, schema-2 and schema-3 records retain their original package
+requirements and meaning. Ordinary writes without fallback state preserve the
+predecessor marker shape. Malformed, unknown or unreadable markers refuse package
+inspection; declaring the new capability does not make them valid.
+Fallback-dependent metadata without its marker is also refused. No eager migration or replacement receipt
+store is introduced.
+
+Keep both source and destination retry records, sealed provider evidence and
+native receipts together. Disabling the policy preserves them and does not settle
+uncertain effects. Recover new marked state with a compatible forward package;
+never erase its marker or transition evidence to select an older package.
 
 Recover by repeating the supported workspace switch or selecting a corrected
 newer compatible package. Keep retry records and submission receipts together.

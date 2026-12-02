@@ -10,10 +10,11 @@ import (
 )
 
 type evidenceMarker struct {
-	Schema int    `json:"schema"`
-	Scope  Scope  `json:"scope"`
-	Source string `json:"source"`
-	Ready  bool   `json:"ready"`
+	Schema           int    `json:"schema"`
+	Scope            Scope  `json:"scope"`
+	Source           string `json:"source"`
+	Ready            bool   `json:"ready"`
+	ProviderFallback int    `json:"providerFallback,omitempty"`
 }
 
 func (s Store) databasePath(scope Scope) string { return s.path(scope) + ".sqlite" }
@@ -59,7 +60,45 @@ func decodeMarker(scope Scope, data []byte) (evidenceMarker, error) {
 	if m.Schema != Schema || m.Scope != scope || (m.Source != "empty" && m.Source != "legacy") {
 		return m, errors.New("retry evidence marker identity changed")
 	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(data, &fields) != nil {
+		return m, errors.New("invalid retry evidence marker")
+	}
+	for _, field := range []string{"schema", "scope", "source", "ready"} {
+		if len(fields[field]) == 0 || bytes.Equal(bytes.TrimSpace(fields[field]), []byte("null")) {
+			return m, errors.New("retry evidence marker field is missing")
+		}
+	}
+	if value, present := fields["providerFallback"]; present && (m.ProviderFallback != 1 || !bytes.Equal(bytes.TrimSpace(value), []byte("1"))) {
+		return m, errors.New("unsupported provider fallback evidence marker")
+	}
 	return m, nil
+}
+
+// Publish the incompatible marker before any fallback-dependent SQLite write.
+// This executes under the existing admission lock. A lost acknowledgement or
+// crash after marker publication remains forward-only; never remove this flag.
+func (s Store) requireProviderFallbackMarker(scope Scope) error {
+	data, err := readPrivateRecord(s.path(scope))
+	if err != nil {
+		return err
+	}
+	marker, err := decodeMarker(scope, data)
+	if err != nil {
+		return err
+	}
+	if marker.ProviderFallback == 1 {
+		return nil
+	}
+	if !marker.Ready {
+		return ErrMigrationPending
+	}
+	marker.ProviderFallback = 1
+	data, err = json.Marshal(marker)
+	if err != nil {
+		return err
+	}
+	return atomicPrivateFile(s.path(scope), append(data, '\n'))
 }
 
 // Cutover is fail-closed for old writers: the incompatible marker is durable

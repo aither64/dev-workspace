@@ -1,0 +1,10 @@
+schema: 6
+slug: 2026-09-03-example
+repositories: []
+artifacts: []
+codex:
+  thread_id: original-root
+  socket_path: /run/workspace/app-server.sock
+  client_version: 0.172.0
+  binding_schema: 4
+  binding_origin_schema: 1

@@ -165,7 +165,7 @@ func sessionCommand(args []string) error {
 		if err != nil {
 			return current, err
 		}
-		if summary.Codex.BindingSchema == 3 {
+		if summary.Codex.BindingSchema >= 3 {
 			catalog, err := codexproviders.ReadCatalog(codexproviders.CatalogPath())
 			if err != nil {
 				return current, err

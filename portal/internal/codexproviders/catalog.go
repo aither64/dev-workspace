@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -105,24 +106,31 @@ func (c Catalog) Find(id string) (Provider, error) {
 }
 
 type Operation struct {
-	ID              string            `json:"id"`
-	Target          string            `json:"target"`
-	CatalogDigest   string            `json:"catalogDigest"`
-	Phase           string            `json:"phase"`
-	Blockers        []string          `json:"blockers"`
-	CreatedAt       string            `json:"createdAt"`
-	UpdatedAt       string            `json:"updatedAt"`
-	Snapshot        string            `json:"snapshot,omitempty"`
-	Message         string            `json:"message,omitempty"`
-	Stage           string            `json:"stage,omitempty"`
-	PreviousActive  string            `json:"previousActive,omitempty"`
-	Strategy        string            `json:"strategy,omitempty"`
-	Session         string            `json:"session,omitempty"`
-	Sessions        []string          `json:"sessions,omitempty"`
-	Inherit         bool              `json:"inherit,omitempty"`
-	CancelRequested bool              `json:"-"`
-	Dismissed       bool              `json:"-"`
-	Roots           map[string]string `json:"roots,omitempty"`
+	ID                    string            `json:"id"`
+	Target                string            `json:"target"`
+	CatalogDigest         string            `json:"catalogDigest"`
+	Phase                 string            `json:"phase"`
+	Blockers              []string          `json:"blockers"`
+	CreatedAt             string            `json:"createdAt"`
+	UpdatedAt             string            `json:"updatedAt"`
+	Snapshot              string            `json:"snapshot,omitempty"`
+	Message               string            `json:"message,omitempty"`
+	Stage                 string            `json:"stage,omitempty"`
+	PreviousActive        string            `json:"previousActive,omitempty"`
+	Strategy              string            `json:"strategy,omitempty"`
+	Session               string            `json:"session,omitempty"`
+	Sessions              []string          `json:"sessions,omitempty"`
+	Inherit               bool              `json:"inherit,omitempty"`
+	CancelRequested       bool              `json:"-"`
+	Dismissed             bool              `json:"-"`
+	Roots                 map[string]string `json:"roots,omitempty"`
+	Worker                *BindingKey       `json:"worker,omitempty"`
+	ExpectedRevision      uint64            `json:"expectedRevision,omitempty"`
+	Model                 string            `json:"model,omitempty"`
+	ReasoningEffort       string            `json:"reasoningEffort,omitempty"`
+	SourceModel           string            `json:"sourceModel,omitempty"`
+	SourceReasoningEffort string            `json:"sourceReasoningEffort,omitempty"`
+	Automatic             *AutomaticGuard   `json:"automatic,omitempty"`
 }
 
 func (o *Operation) Reserved() bool {
@@ -130,16 +138,17 @@ func (o *Operation) Reserved() bool {
 }
 
 type State struct {
-	Schema          int                       `json:"schema"`
-	Workspace       string                    `json:"workspace"`
-	Root            string                    `json:"root"`
-	Socket          string                    `json:"socket"`
-	Active          string                    `json:"active"`
-	Operation       *Operation                `json:"operation,omitempty"`
-	Receipts        map[string]RequestReceipt `json:"receipts,omitempty"`
-	Sessions        map[string]Selection      `json:"sessions,omitempty"`
-	BindingRevision uint64                    `json:"bindingRevision,omitempty"`
-	Bindings        map[string]SessionBinding `json:"bindings,omitempty"`
+	Schema          int                        `json:"schema"`
+	Workspace       string                     `json:"workspace"`
+	Root            string                     `json:"root"`
+	Socket          string                     `json:"socket"`
+	Active          string                     `json:"active"`
+	Operation       *Operation                 `json:"operation,omitempty"`
+	Receipts        map[string]RequestReceipt  `json:"receipts,omitempty"`
+	Sessions        map[string]Selection       `json:"sessions,omitempty"`
+	BindingRevision uint64                     `json:"bindingRevision,omitempty"`
+	Bindings        map[string]SessionBinding  `json:"bindings,omitempty"`
+	Workers         map[string]WorkerSelection `json:"workers,omitempty"`
 }
 
 // Selection binds a session override to its exact retained root. During fresh
@@ -164,6 +173,9 @@ func (s State) BlocksSession(slug, root string) bool {
 	if !s.Operation.Reserved() {
 		return false
 	}
+	if s.Operation.Strategy == "fork-v2" {
+		return slices.Contains(s.Operation.Sessions, slug)
+	}
 	if s.Operation.Strategy != "scoped-v1" {
 		return true
 	}
@@ -178,10 +190,17 @@ func (s State) BlocksSession(slug, root string) bool {
 }
 
 type RequestReceipt struct {
-	Target        string `json:"target"`
-	CatalogDigest string `json:"catalogDigest"`
-	Session       string `json:"session,omitempty"`
-	Inherit       bool   `json:"inherit,omitempty"`
+	Target                string          `json:"target"`
+	CatalogDigest         string          `json:"catalogDigest"`
+	Session               string          `json:"session,omitempty"`
+	Inherit               bool            `json:"inherit,omitempty"`
+	Worker                *BindingKey     `json:"worker,omitempty"`
+	ExpectedRevision      uint64          `json:"expectedRevision,omitempty"`
+	Model                 string          `json:"model,omitempty"`
+	ReasoningEffort       string          `json:"reasoningEffort,omitempty"`
+	SourceModel           string          `json:"sourceModel,omitempty"`
+	SourceReasoningEffort string          `json:"sourceReasoningEffort,omitempty"`
+	Automatic             *AutomaticGuard `json:"automatic,omitempty"`
 }
 
 func StatePath(stateRoot, name string) (string, error) {
@@ -207,7 +226,7 @@ func ReadState(stateRoot, name, root, socket string, catalog Catalog) (State, er
 	if decode(data, &state) != nil {
 		return State{}, errors.New("Codex provider state does not match the registered workspace")
 	}
-	if state.Schema == 3 || hasBindingFields(data) || state.Operation != nil && state.Operation.Strategy == "fork-v1" {
+	if state.Schema >= 3 || hasBindingFields(data) || state.Operation != nil && IsForkStrategy(state.Operation.Strategy) {
 		state, err = DecodeBindingState(data, name, root, socket, catalog)
 		if err != nil {
 			return State{}, err
@@ -281,6 +300,9 @@ func validateRoutingState(state State, catalog Catalog) error {
 		return errors.New("provider receipt retention exceeds bounds")
 	}
 	for id, receipt := range state.Receipts {
+		if err := validateWorkerIntent(Operation{ID: id, Session: receipt.Session, Worker: receipt.Worker, ExpectedRevision: receipt.ExpectedRevision, Model: receipt.Model, ReasoningEffort: receipt.ReasoningEffort, SourceModel: receipt.SourceModel, SourceReasoningEffort: receipt.SourceReasoningEffort, Automatic: receipt.Automatic}, state.Root); err != nil {
+			return err
+		}
 		if !operationID.MatchString(id) || !identifier.MatchString(receipt.Target) || !digestID.MatchString(receipt.CatalogDigest) || (receipt.Session != "" && !identifier.MatchString(receipt.Session)) || receipt.Inherit && receipt.Session == "" {
 			return errors.New("invalid provider request receipt")
 		}
@@ -305,7 +327,7 @@ func validateRoutingState(state State, catalog Catalog) error {
 		default:
 			return errors.New("invalid provider operation phase")
 		}
-		if o.Strategy != "" && ((state.Schema != 2 && state.Schema != 3) || o.Strategy != "scoped-v1" || (o.Session != "" && !identifier.MatchString(o.Session))) {
+		if o.Strategy != "" && ((state.Schema < 2 || state.Schema > 4) || o.Strategy != "scoped-v1" || (o.Session != "" && !identifier.MatchString(o.Session))) {
 			return errors.New("unsupported scoped provider operation")
 		}
 

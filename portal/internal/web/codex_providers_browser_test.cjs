@@ -9,6 +9,102 @@ const moduleURL = pathToFileURL(__dirname + "/static/codex-providers.js");
 const catalog = {active:"openai",providers:[{id:"openai",label:"Subscription"},{id:"pool",label:"Pool"}]};
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
+const workerSelection = (providerId = "pool", revision = "revision-one") => ({revision, providerId,
+  inherited:true, defaultProviderId:"pool", model:"source-model", reasoningEffort:"xhigh",
+  choices:[{id:"openai",label:"Subscription"},{id:"pool",label:"Pool"}]});
+
+test("worker settings retire late reads/models for a different dialog worker", async () => {
+  const {createWorkerProviderSettings} = await import(moduleURL);
+  for (const fail of [false,true]) {
+    let resolve, reject, models;
+    const first = {workerProvider:() => new Promise((ok,no) => {resolve=ok;reject=no;}),
+      workerProviderModels:() => new Promise(ok => {models=ok;})};
+    const second = {workerProvider:async () => workerSelection("openai","second")};
+    const control = createWorkerProviderSettings({onChange(){}});
+    const old = control.open(first,"one");
+    await control.open(second,"two");
+    if (fail) reject(Error("old worker")); else resolve(workerSelection());
+    await old; assert.equal(control.state().current.revision,"second"); assert.equal(control.state().error,"");
+    await control.open({...first,workerProvider:async()=>workerSelection()},"one");
+    const oldModels = control.models("pool"); await control.open(second,"two");
+    models([{model:"wrong-worker"}]); assert.equal(await oldModels,null);
+  }
+});
+
+test("worker switch keeps confirmed selection and exact ID after uncertain acceptance", async () => {
+  const {createWorkerProviderSettings} = await import(moduleURL);
+  const sent = [], original = workerSelection(); let completed = false;
+  const client = {workerProvider:async()=>original,
+    changeWorkerProvider:async request => {sent.push(request); if(sent.length===1) throw Error("lost reply");
+      return {operationId:request.operationId,state:"waiting",requested:request};},
+    workerProviderOperation:async operationId => ({operationId,state:completed?"completed":"waiting",
+      requested:sent[0],...(completed?{applied:{...workerSelection("openai","applied"),inherited:false}}:{})})};
+  const control = createWorkerProviderSettings({onChange(){},randomUUID:()=>"stable-id"});
+  await control.open(client,"member");
+  await assert.rejects(control.change("openai"),/lost reply/);
+  assert(control.state().pending); assert.equal(control.state().current.providerId,"pool");
+  await control.change("openai"); assert.deepEqual(sent[0],sent[1]);
+  assert.deepEqual(sent[0],{operationId:"stable-id",expectedRevision:"revision-one",providerId:"openai"});
+  assert.equal(control.state().current.reasoningEffort,"xhigh");
+  await assert.rejects(control.change("pool"),/previous provider request/);
+  completed=true; await control.refresh();
+  assert.equal(control.state().current.providerId,"openai"); assert.equal(control.state().pending,false);
+});
+
+test("worker inheritance request includes only explicit settings and unsupported stays explicit", async () => {
+  const {createWorkerProviderSettings} = await import(moduleURL); let sent;
+  const control = createWorkerProviderSettings({onChange(){},randomUUID:()=>"id"});
+  await control.open({workerProvider:async()=>workerSelection(),changeWorkerProvider:async change=>{
+    sent=change;return {operationId:change.operationId,state:"waiting",requested:change};}},"one");
+  await control.change("",{model:"chosen-model"});
+  assert.deepEqual(sent,{operationId:"id",expectedRevision:"revision-one",inherit:true,model:"chosen-model"});
+  control.close();
+  await control.open({workerProvider:async()=>{throw Object.assign(Error("unsupported"),{status:501,code:"worker_provider_unsupported"});}},"pi");
+  assert.equal(control.state().unsupported,true); assert.equal(control.state().current,null);
+  assert.match(control.state().error,/unavailable for this worker/);
+});
+
+test("worker feedback names all-worker and exact-worker scope and never implies rollback", async () => {
+  const {workerProviderOperationText,providerOperationText} = await import(moduleURL);
+  assert.match(providerOperationText({phase:"waiting",target:"openai",session:"one",worker:"implementer0"},catalog.providers),/implementer0 in session one/);
+  assert.match(workerProviderOperationText({state:"recovery_required"}),/recovery.*accepted switch/);
+  assert.match(workerProviderOperationText({state:"failed",reason:"operation_superseded"}),/later provider request.*current selection/);
+});
+
+test("the shipped settings popup switches a worker without resaving or defaulting its settings", async () => {
+  const helpers = await import(moduleURL);
+  const source = readFileSync(__dirname+"/static/app.js","utf8");
+  const start = source.indexOf("  const createSettingsPopup = ");
+  const end = source.indexOf("  const editButton = ",start);
+  const element = () => ({value:"",options:[],disabled:false,hidden:false,textContent:"",parentElement:{hidden:false},listeners:{},
+    replaceChildren(...options){this.options=options;},addEventListener(type,fn){this.listeners[type]=fn;},
+    emit(type){return this.listeners[type]?.({preventDefault(){}});}});
+  const nodes = new Map(["settings-dialog","model","effort","settings-status","settings-save","settings-close","worker-provider","provider","provider-confirmed","provider-status"].map(name=>[`test-${name}`,element()]));
+  const dialog=nodes.get("test-settings-dialog");
+  dialog.showModal=()=>{dialog.open=true;};dialog.close=()=>{dialog.open=false;dialog.emit("close");};
+  const sent=[],saves=[];let completed=false;
+  const selected={...workerSelection(),model:"hidden-source",reasoningEffort:"xhigh"};
+  const client={workerProvider:async()=>selected,workerProviderModels:async()=>[],settings:async()=>{throw Error("unexpected settings write");},
+    changeWorkerProvider:async change=>{sent.push(change);return {operationId:change.operationId,state:"waiting",requested:change};},
+    workerProviderOperation:async operationId=>({operationId,state:completed?"completed":"waiting",requested:sent[0],
+      ...(completed?{applied:{...selected,inherited:false,providerId:"openai",revision:"applied"}}:{})})};
+  const context={...helpers,createWorkerProviderSettings:options=>helpers.createWorkerProviderSettings({...options,randomUUID:()=>"stable-id"}),crypto:{randomUUID:()=>"stable-id"},models:[],conversationID:"one",piBackend:false,executionHeld:false,interactive:true,
+    document:{getElementById:id=>nodes.get(id),createElement:element,dispatchEvent(){}},CustomEvent:class{},
+    selectModelCatalogs:new Map(),restoreDraftSelect(){},populateEfforts(){}};
+  const make=vm.runInNewContext(source.slice(start,end)+'\ncreateSettingsPopup',context);
+  const controller=make({prefix:"test",editable:()=>true,targetClient:()=>client,onConfirm(){},onSaved:value=>saves.push(value),loadCatalog(){}});
+  controller.open("hidden-source","xhigh");await tick();
+  nodes.get("test-provider").value="openai";await nodes.get("test-provider").emit("change");
+  assert.equal(nodes.get("test-model").value,"hidden-source");assert.equal(nodes.get("test-effort").value,"xhigh");
+  assert.equal(nodes.get("test-settings-save").disabled,false);
+  await controller.apply();
+  assert.deepEqual(JSON.parse(JSON.stringify(sent)),[{operationId:"stable-id",expectedRevision:"revision-one",providerId:"openai"}]);
+  assert.equal(dialog.open,true);assert.equal(saves.length,0);
+  assert.match(nodes.get("test-provider-confirmed").textContent,/Pool.*session default/);
+  completed=true;controller.refreshProvider();await tick();
+  assert.equal(dialog.open,false);assert.equal(saves[0].reasoningEffort,"xhigh");
+});
+
 function creationSelectionHelpers() {
   const source=readFileSync(__dirname+"/static/app.js","utf8");
   const anchors=["  const isPiCreation = ","  const creationSelectionEpochs = ",
@@ -88,7 +184,7 @@ test("session scope changes ignore an outstanding catalog for the old scope", as
 test("operation status distinguishes waiting, applying and recovery", async () => {
   const {providerOperationText} = await import(moduleURL);
   assert.match(providerOperationText({phase:"waiting",target:"pool",blockers:["Session creation."]},catalog.providers),/switching to Pool.*Session creation/);
-  assert.match(providerOperationText({phase:"applying",target:"pool",session:"one",stage:"closing",completed:1,total:2},catalog.providers),/Session one.*Closing threads \(1\/2\)/);
+  assert.match(providerOperationText({phase:"applying",target:"pool",session:"one",stage:"closing",completed:1,total:2},catalog.providers),/All workers in session one.*Closing threads \(1\/2\)/);
   assert.equal(providerOperationText({phase:"recovery-required",target:"pool",message:"Recover this workspace."},catalog.providers),"Recover this workspace.");
   assert.equal(providerOperationText({phase:"failed",target:"pool",message:"Target unavailable."},catalog.providers),"Target unavailable.");
   assert.equal(providerOperationText({phase:"applied",target:"pool",message:"Some terminal clients need dev-session sync."},catalog.providers),"Some terminal clients need dev-session sync.");
@@ -122,7 +218,7 @@ async function popup(backend) {
   dialog.close = () => {dialog.open=false;dialog.emit("close");};
   let poll;
   const context = {dialog,...helpers,slug:"",providers:null,providerBusy:false,providerAttempt:null,observedActiveProvider:"",
-    limitsSnapshot:null,limitsLeaving:false,limits:{invalidate(){},refresh:async()=>{}},renderAccountDetails(){},
+    client:{},limitsSnapshot:null,limitsLeaving:false,limits:{invalidate(){},refresh:async()=>{}},renderAccountDetails(){},
     crypto:{randomUUID},document:{addEventListener(){},hidden:false,createElement:control,dispatchEvent(){}},CustomEvent:class {},
     setInterval:fn => {poll=fn;return 1;},clearInterval(){},addEventListener(){},
     request:async (url,options) => {
@@ -207,7 +303,7 @@ test("sidebar follows its session after a default switch while the dialog previe
     request:async url=>{calls.push(url);return url.includes("codex-providers") ? {active:"pool",session:"page-session"} : {provider:{id:"pool"},windows:[]};}};
   const source=readFileSync(__dirname+"/static/app.js","utf8");
   const start=source.indexOf("    limits = createCodexLimitsReader(request,");
-  const end=source.indexOf('\n    }\n    // Existing native provider mutations',start);
+  const end=source.indexOf('\n    }\n    document.addEventListener("workspace-provider-changed"',start);
   assert(start>=0 && end>start);
   const api=vm.runInNewContext(source.slice(start,end)+'\n({refresh:()=>limits.refresh(true)})',context);
   await api.refresh();await tick();

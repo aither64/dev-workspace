@@ -65,6 +65,7 @@ func codexProviderCommand(args []string) error {
 	operation := flags.String("operation", "", "durable provider operation identity")
 	scopes := flags.String("sessions", "", "trusted session scope")
 	roots := flags.String("roots", "", "accepted session root identities")
+	includeHidden := flags.Bool("include-hidden", false, "include hidden models for a trusted exact target")
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -90,13 +91,19 @@ func codexProviderCommand(args []string) error {
 	client := providerCodexClient(*socket, *stateRoot)
 	defer client.Close()
 	if command == "models" {
-		models, err := client.ListModels(ctx)
+		models, err := client.ListModelsWithOptions(ctx, codex.ModelListOptions{IncludeHidden: *includeHidden})
 		if err != nil {
 			return err
 		}
 		return json.NewEncoder(os.Stdout).Encode(models)
 	}
 	if command == "fork-run" {
+		// Keep explicit provider RPCs raw: the ordinary lifecycle hook would
+		// rewrite a source resume while this transaction only observes it.
+		executor := newCodexClientWithHistory(*socket, *workspace, nil, *stateRoot)
+		executor.Client.Close()
+		executor.Client = client.Client
+		client = executor
 		catalog, err := codexproviders.ReadCatalog(*catalogPath)
 		if err != nil {
 			return err
@@ -404,7 +411,17 @@ func buildProviderInventoryAdmission(ctx context.Context, client *workspacecodex
 			if err != nil {
 				return err
 			}
-			if err := requireProviderForkIdle(ctx, client, thread); err != nil {
+			if !fork.selected(thread.ID) {
+				return nil
+			}
+			guard := fork.State.Operation.Automatic
+			if guard==nil {if err:=client.CancelAutomaticRetry(ctx,thread.ID,"settings_changed");err!=nil{return err}}
+			if guard != nil {
+				if err := client.RequireProviderFallbackSource(ctx, fork.Currents[thread.ID], thread.ID, *guard); err != nil {
+					return err
+				}
+			}
+			if err := requireProviderForkIdle(ctx, client, thread, guard != nil); err != nil {
 				return err
 			}
 		}
@@ -467,28 +484,30 @@ func buildProviderInventoryAdmission(ctx context.Context, client *workspacecodex
 		if err := add(providerThread{ID: summary.Codex.ThreadID, Slug: summary.Slug, Cwd: cwd, Settings: codex.ThreadSettings{Policy: workspacecodex.LeadThreadPolicy(summary.Slug, workspace, instructions)}}); err != nil {
 			return result, err
 		}
-		inventory, err := monitorStore.Inventory(ctx, summary.Slug, summary.Codex.ThreadID)
-		if err != nil {
-			return result, err
-		}
-		result.Blockers = append(result.Blockers, inventory.Unresolved...)
-		result.Blockers = append(result.Blockers, inventory.Blockers...)
-		for _, utility := range inventory.Threads {
-			op, err := monitorStore.Get(ctx, utility.OperationID)
+		if fork == nil || fork.includesLead(summary.Slug) {
+			inventory, err := monitorStore.Inventory(ctx, summary.Slug, summary.Codex.ThreadID)
 			if err != nil {
 				return result, err
 			}
-			state, err := monitors.State(ctx, op)
-			if err != nil {
-				return result, err
-			}
-			if monitoroperation.HasUnresolvedEffects(op) {
-				result.Blockers = append(result.Blockers, utility.OperationID+": external work remains unresolved")
-			}
-			if state != workspacecodex.ArchiveArchived {
-				if err := add(providerThread{ID: utility.ThreadID, Slug: summary.Slug, Cwd: utility.Cwd,
-					MonitorOperationID: utility.OperationID, Settings: utility.Settings}); err != nil {
+			result.Blockers = append(result.Blockers, inventory.Unresolved...)
+			result.Blockers = append(result.Blockers, inventory.Blockers...)
+			for _, utility := range inventory.Threads {
+				op, err := monitorStore.Get(ctx, utility.OperationID)
+				if err != nil {
 					return result, err
+				}
+				state, err := monitors.State(ctx, op)
+				if err != nil {
+					return result, err
+				}
+				if monitoroperation.HasUnresolvedEffects(op) {
+					result.Blockers = append(result.Blockers, utility.OperationID+": external work remains unresolved")
+				}
+				if state != workspacecodex.ArchiveArchived {
+					if err := add(providerThread{ID: utility.ThreadID, Slug: summary.Slug, Cwd: utility.Cwd,
+						MonitorOperationID: utility.OperationID, Settings: utility.Settings}); err != nil {
+						return result, err
+					}
 				}
 			}
 		}

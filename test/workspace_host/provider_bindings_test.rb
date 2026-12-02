@@ -6,6 +6,10 @@ class ProviderBindingsTest < Minitest::Test
   B = DevWorkspaceHost::ProviderBindings
   CORPUS = JSON.parse(File.binread(File.expand_path('../fixtures/codex-provider-bindings/corpus.json', __dir__))).freeze
 
+  def test_worker_identity_key_matches_shared_cross_language_encoding
+    CORPUS.fetch('workerIdentityCases').each { |test| assert_equal test.fetch('id'), B.worker_selection_id(test.fetch('key')), test.fetch('name') }
+  end
+
   CORPUS.fetch('forkCases').each do |test|
     define_method("test_fork_journal_#{test.fetch('name').tr('-', '_')}") do
       doc = Marshal.load(Marshal.dump(CORPUS.fetch('fork')))
@@ -130,7 +134,7 @@ class ProviderBindingsTest < Minitest::Test
     end
   end
 
-  def test_production_admission_remains_off
+  def test_production_uses_strict_binding_codec
     Dir.mktmpdir('provider-bindings-test-') do |dir|
       host = DevWorkspaceHost::Host.allocate
       host.instance_variable_set(:@state, dir)
@@ -138,18 +142,17 @@ class ProviderBindingsTest < Minitest::Test
       entry = {'name' => 'work', 'root' => '/workspace'}
       path = File.join(dir, 'providers/work/state.json')
       FileUtils.mkdir_p(File.dirname(path), mode: 0o700)
-      [1, 2, 3].each do |schema|
+      catalog = CORPUS.fetch('base').fetch('catalog')
+      host.define_singleton_method(:provider_catalog) { {'catalog' => catalog} }
+      [1, 2, 3, 4].each do |schema|
         state = Marshal.load(Marshal.dump(CORPUS.fetch('base').fetch('state')))
         state['schema'] = schema
+        state['workers'] = {} if schema == 4
         state.delete('bindingRevision') if schema < 3
         state.delete('bindings') if schema < 3
         state.delete('sessions') if schema == 1
         File.write(path, JSON.generate(state), mode: 'w', perm: 0o600)
-        if schema == 3
-          assert_raises(DevWorkspaceHost::Error) { host.send(:provider_state, entry) }
-        else
-          assert_equal schema, host.send(:provider_state, entry)['schema']
-        end
+        assert_equal schema, host.send(:provider_state, entry)['schema']
       end
     end
   end

@@ -335,6 +335,13 @@ func newMonitorService(workspace, state, authorityDir, socket, packageRoot strin
 				return "", err
 			}
 			if provider != nil {
+				if summary.Codex.BindingSchema >= 3 {
+					b, ok := provider.Bindings[slug]
+					if !ok {
+						return "", errors.New("monitor lead binding missing")
+					}
+					return provider.WorkerProvider(codexproviders.BindingKey{Workspace: workspace, Slug: slug, Incarnation: b.Incarnation, RootThreadID: summary.Codex.ThreadID, Member: "lead", OriginalThreadID: summary.Codex.ThreadID}), nil
+				}
 				return provider.Provider(slug, summary.Codex.ThreadID), nil
 			}
 			// The reusable settings projection omits modelProvider. Read only

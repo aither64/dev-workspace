@@ -27,6 +27,10 @@
     threadPage: conversation?.threadPage,
     activity: conversation?.activity,
     provider: conversation?.provider,
+    workerProvider: conversation?.workerProvider,
+    workerProviderModels: conversation?.workerProviderModels,
+    changeWorkerProvider: conversation?.changeWorkerProvider,
+    workerProviderOperation: conversation?.workerProviderOperation,
     pending: conversation?.pending,
     modes: () => request("/api/collaboration-modes"),
     queue: conversation?.queue,
@@ -1575,7 +1579,7 @@
         updatedAt: info.usage?.observedAt || info.observedAt};
     }, render, {...options, acceptSnapshot: snapshot => {
       const info = snapshot.providerInfo;
-      if (options.isCurrent?.() === false || info.threadId !== options.threadId) return false;
+      if (options.isCurrent?.() === false || info.threadId !== (typeof options.threadId === "function" ? options.threadId() : options.threadId)) return false;
       if (generation === undefined) generation = info.generation;
       return info.generation === generation;
     }});
@@ -1792,7 +1796,7 @@
     return;
   }
 
-  const conversationAssets = await import("/codex/assets/conversation.js?v=33");
+  const conversationAssets = await import("/codex/assets/conversation.js?v=34");
   sharedTranscriptPresentation = conversationAssets.transcriptEntryPresentation;
   sharedTranscriptVisible = conversationAssets.transcriptEntryVisible;
   refreshPolicy = conversationAssets.refreshPolicy;
@@ -1951,6 +1955,8 @@
     conversation, body.dataset.selectedMember || "", body.dataset.sessionObservation || "");
   client.isCurrentConversation = () => !piBackend || piPageScope.current();
 
+  let currentThreadId = body.dataset.threadId || "";
+  let selectedWorkerProviderLabel = "";
   const limitsPanel = document.getElementById("codex-limits-panel");
   if (limitsPanel) {
     const toggle = document.querySelector(".codex-limits-toggle");
@@ -2168,18 +2174,18 @@
       renderAccountDetails();
     }});
     if (slug && client.provider) {
-      const scope = body.dataset.conversationScope, threadId = body.dataset.threadId;
+      const scope = body.dataset.conversationScope;
       limits = createScopedProviderReader(client, (snapshot, failed, error) => {
         if (failed) notice.failure(error);
-        else { limitsSnapshot = snapshot; notice.success(); }
-      }, {threadId, isCurrent: () => body.dataset.threadId === threadId && body.dataset.conversationScope === scope && client.isCurrentConversation(),
+        else { limitsSnapshot = snapshot; selectedWorkerProviderLabel = snapshot?.provider?.label || ""; notice.success(); document.dispatchEvent(new CustomEvent("workspace-worker-provider-observed")); }
+      }, {threadId: () => currentThreadId, isCurrent: () => body.dataset.conversationScope === scope && client.isCurrentConversation(),
         freshnessMs: refreshPolicy.limitsMs, deadlineMs: refreshPolicy.limitsDeadlineMs,
         retryInitialMs: refreshPolicy.retryInitialMs, retryMaxMs: refreshPolicy.retryMaxMs,
         isVisible: () => !document.hidden, onStart: () => notice.begin()});
     } else {
     limits = createCodexLimitsReader(request, (snapshot, failed, error) => {
       if (failed) notice.failure(error);
-      else { limitsSnapshot = snapshot; notice.success(); }
+      else { limitsSnapshot = snapshot; selectedWorkerProviderLabel = snapshot?.provider?.label || ""; notice.success(); document.dispatchEvent(new CustomEvent("workspace-worker-provider-observed")); }
     }, {url:slug ? `/api/codex-limits?session=${encodeURIComponent(slug)}` : "/api/codex-limits", freshnessMs: refreshPolicy.limitsMs, deadlineMs: refreshPolicy.limitsDeadlineMs,
       retryInitialMs: refreshPolicy.retryInitialMs, retryMaxMs: refreshPolicy.retryMaxMs,
       isVisible: () => !document.hidden, onStart: () => notice.begin(),
@@ -2196,6 +2202,7 @@
         }).catch(() => {});
       }});
     }
+    document.addEventListener("workspace-provider-changed", () => {limits.invalidate({clearSnapshot:true}); if (!document.hidden) void limits.refresh(true);});
     // Existing native provider mutations are advertised by their owning adapter.
     if (limitsPanel.dataset.nativeControls === "true") {
     const {createResetCreditAction} = await import("/static/reset-credits.js?v=1");
@@ -2214,7 +2221,7 @@
     resetAction = createResetCreditAction({request, store, withLock,
       confirm: message => globalThis.confirm(message), randomUUID: () => crypto.randomUUID(),
       refresh: async () => {limits.invalidate(); await limits.refresh(true);}, onChange: renderAccountDetails});
-    const {createProviderPreview, renderProviderOperation} = await import("/static/codex-providers.js?v=5");
+    const {createProviderPreview, renderProviderOperation} = await import("/static/codex-providers.js?v=6");
     const providerControls = dialog.querySelector("[data-provider-controls]");
     const providerSelect = dialog.querySelector("[data-provider-select]");
     const providerScope = dialog.querySelector("[data-provider-scope]");
@@ -2228,7 +2235,7 @@
     const dismissProvider = dialog.querySelector("[data-provider-dismiss]");
     const providerActionError = dialog.querySelector("[data-provider-action-error]");
     const providerStatus = dialog.querySelector("[data-provider-status]");
-    let providerFeedbackOperationId = "";
+    let providerFeedbackOperationId = "", observedProviderOperation = "";
     const renderProviderStatus = preview => {
       renderProviderOperation(providerStatus, preview.catalog?.operation, preview.catalog?.providers || [], providerFeedbackOperationId, tag => document.createElement(tag));
     };
@@ -2243,10 +2250,10 @@
       }
       providerSelect.value = preview.selected;
       const active = catalog.providers.find(provider => provider.id === catalog.active);
-      dialog.querySelector("[data-provider-active]").textContent = `${catalog.session ? "Session provider" : "Workspace default"}: ${active.label}${catalog.session && catalog.inherited ? " (inherited)" : ""}`;
+      dialog.querySelector("[data-provider-active]").textContent = `${catalog.session ? "Session default for all workers" : "Workspace default"}: ${active.label}${catalog.session && catalog.inherited ? " (inherited)" : ""}`;
       const pending = ["waiting", "applying", "recovery-required"].includes(catalog.operation?.phase);
-      switchProvider.disabled = providerBusy || pending || !preview.selected || preview.selected === catalog.active && (!catalog.session || !catalog.inherited);
-      inheritProvider.hidden = !catalog.session || catalog.inherited;
+      switchProvider.disabled = providerBusy || pending || !preview.selected || preview.selected === catalog.active && (!catalog.session || !catalog.inherited && !catalog.workerOverrides);
+      inheritProvider.hidden = !catalog.session || catalog.inherited && !catalog.workerOverrides;
       inheritProvider.disabled = providerBusy || pending;
       recoverProvider.hidden = catalog.operation?.phase !== "recovery-required";
       recoverProvider.disabled = providerBusy;
@@ -2259,7 +2266,10 @@
       if ((catalog.session || "") === (slug || "")) {
         const activeChanged = observedActiveProvider && observedActiveProvider !== catalog.active;
         observedActiveProvider = catalog.active;
-        if (activeChanged || (limitsSnapshot?.provider && limitsSnapshot.provider.id !== catalog.active)) {
+        const completedOperation = catalog.operation?.phase === "applied" ? catalog.operation.id : "";
+        const appliedChanged = completedOperation && completedOperation !== observedProviderOperation;
+        if (completedOperation) observedProviderOperation = completedOperation;
+        if (activeChanged || appliedChanged || (!client.provider && limitsSnapshot?.provider && limitsSnapshot.provider.id !== catalog.active)) {
           limits.invalidate({clearSnapshot:true}); void limits.refresh(true);
           document.dispatchEvent(new CustomEvent("workspace-provider-changed"));
         }
@@ -3042,7 +3052,7 @@
   let currentModel = "";
   let currentEffort = "";
   let currentMode = "";
-  let currentThreadId = body.dataset.threadId || "";
+
   // The page's client stays scoped to this conversation and selected member.
   const threadStatusBadge = createThreadStatusBadge(document.getElementById("codex-status"), currentThreadId,
     () => updateCodexWork(true));
@@ -4636,6 +4646,7 @@
     warning.hidden = !state.warning;
   }});
   const refreshSessionDetails = async () => {
+    liveSettingsController?.refreshProvider(); teamSettingsController?.refreshProvider();
     if (detailsRead?.isCurrent() || pageReads.paused || document.hidden || !artifactList) return;
     if (detailsTimer !== null) clearTimeout(detailsTimer);
     const read = pageReads.begin(refreshPolicy.detailsDeadlineMs);
@@ -6158,7 +6169,9 @@
       pendingMessages.clear(); transcriptHistory?.clear(payload.threadId); piLiveEntries = [];
       historyError = ""; historyFailure = null;
     }
+    const bindingChanged = currentThreadId && currentThreadId !== payload.threadId;
     currentThreadId = payload.threadId;
+    if (bindingChanged) document.dispatchEvent(new CustomEvent("workspace-provider-changed"));
     monitorView?.selectionChanged();
     if (piBackend) bindMessageComposer();
     threadStatusBadge.selectThread(currentThreadId);
@@ -7837,8 +7850,9 @@
     }
   });
 
+  const {createWorkerProviderSettings, workerProviderOperationText} = await import("/static/codex-providers.js?v=6");
   // Both settings popups share the same draft, validation and uncertain-save rules.
-  const createSettingsPopup = ({prefix, editable, targetClient, onConfirm, onSaved, onBusy = () => {}, catalog = () => models, loadCatalog = null}) => {
+  const createSettingsPopup = ({prefix, editable, targetClient, onConfirm, onSaved, onBusy = () => {}, catalog = () => models, loadCatalog = null, targetKey = () => conversationID, onProviderConfirmed = () => {}}) => {
     const dialog = document.getElementById(`${prefix}-settings-dialog`);
     if (!dialog) return null;
     const modelSelect = document.getElementById(`${prefix}-model`);
@@ -7847,14 +7861,29 @@
     const save = document.getElementById(`${prefix}-settings-save`);
     const close = document.getElementById(`${prefix}-settings-close`);
     const pair = {model: "", effort: ""}, draft = {model: "", effort: ""};
-    let dirty = false, saving = false, notice = "";
-    const validPair = () => catalog().some(model => model.model === draft.model &&
+    const providerField = document.getElementById(`${prefix}-worker-provider`);
+    const providerSelect = document.getElementById(`${prefix}-provider`);
+    const providerConfirmed = document.getElementById(`${prefix}-provider-confirmed`);
+    const providerStatus = document.getElementById(`${prefix}-provider-status`);
+    let dirty = false, saving = false, notice = "", providerDirty = false, providerSelection = "";
+    let providerModels = null, providerCatalogRead = 0, providerCatalogLoading = false;
+    let workerState = {}, worker = null, completedOperation = "";
+    const effectiveCatalog = () => providerModels || catalog();
+    const validPair = () => (providerDirty && draft.model === pair.model && draft.effort === pair.effort) || effectiveCatalog().some(model => model.model === draft.model &&
       model.supportedReasoningEfforts?.some(option => option.reasoningEffort === draft.effort));
     const controller = {
       render() {
-        save.disabled = !editable() || saving || !dirty || !validPair();
+        const switching = ["pending", "waiting", "running", "recovery_required"].includes(workerState.operation?.state);
+        save.disabled = !editable() || saving || switching || providerCatalogLoading || !(dirty || providerDirty || workerState.pending) || !validPair();
+        if (providerSelect) providerSelect.disabled = saving || switching || workerState.loading || !workerState.current || workerState.unsupported;
+        if (providerStatus) providerStatus.textContent = workerState.error || workerProviderOperationText(workerState.operation);
+        if (providerConfirmed && workerState.current) {
+          const confirmed = workerState.current;
+          const label = confirmed.choices.find(choice => choice.id === confirmed.providerId)?.label || confirmed.providerId;
+          providerConfirmed.textContent = `Confirmed: ${label}${confirmed.inherited ? " (session default)" : " (worker selection)"}.`;
+        }
         close.disabled = saving;
-        modelSelect.disabled = !editable() || saving || !catalog().length;
+        modelSelect.disabled = !editable() || saving || switching || !effectiveCatalog().length;
         effortSelect.disabled = modelSelect.disabled;
         restoreDraftSelect(modelSelect, draft.model, "Selected model is unavailable");
         if (draft.model) modelSelect.value = draft.model;
@@ -7863,10 +7892,12 @@
         restoreDraftSelect(effortSelect, draft.effort, "Selected reasoning effort is unavailable");
         if (draft.effort) effortSelect.value = draft.effort;
         else effortSelect.selectedIndex = -1;
-        modelSelect.disabled = !editable() || saving;
-        effortSelect.disabled = !editable() || saving || !catalog().some(model => model.model === draft.model);
+        modelSelect.disabled = !editable() || saving || switching;
+        effortSelect.disabled = !editable() || saving || switching || !effectiveCatalog().some(model => model.model === draft.model);
         if (!saving) status.textContent = notice;
       },
+      catalogRevision() { return providerCatalogRead; },
+      catalogCurrent(revision) { return revision === providerCatalogRead && dialog.open; },
       catalogFailed() { notice = "Models could not be loaded. Close settings and try again."; this.render(); },
       confirm(model, effort) {
         if (!model || !effort) return;
@@ -7877,7 +7908,7 @@
       },
       modelChanged() {
         draft.model = modelSelect.value;
-        const selected = catalog().find(model => model.model === draft.model);
+        const selected = effectiveCatalog().find(model => model.model === draft.model);
         if (!selected?.supportedReasoningEfforts?.some(option => option.reasoningEffort === draft.effort)) {
           draft.effort = selected?.defaultReasoningEffort || "";
         }
@@ -7886,17 +7917,19 @@
       effortChanged() { draft.effort = effortSelect.value; notice = ""; dirty = true; this.render(); },
       cancel() {
         if (saving) return;
-        Object.assign(draft, pair); notice = ""; dirty = false; this.render();
+        Object.assign(draft, pair); notice = ""; dirty = false; providerDirty = false; providerModels = null; providerCatalogLoading = false; ++providerCatalogRead; this.render();
       },
       open(model = pair.model, effort = pair.effort) {
         if (saving) return;
         pair.model = model || ""; pair.effort = effort || "";
         this.cancel(); dialog.showModal();
+        const selectedClient = targetClient();
+        if (selectedClient?.workerProvider) void worker.open(selectedClient, targetKey());
         if (loadCatalog) void loadCatalog(this);
-        else if (!catalog().length) void loadModels(dialog);
+        else if (!effectiveCatalog().length) void loadModels(dialog);
       },
       async apply() {
-        if (!editable() || saving || !dirty || !validPair()) return;
+        if (!editable() || saving || !(dirty || providerDirty || workerState.pending) || !validPair()) return;
         const selected = {...draft}, client = targetClient();
         if (!client) return;
         saving = true; status.textContent = "Saving settings…"; this.render(); onBusy(true);
@@ -7906,6 +7939,17 @@
           notice = !piBackend && (executionHeld || !interactive) ? "Saved for activation." : "Saved for the next turn.";
           onSaved(saved); dialog.close();
         };
+        if (providerDirty || workerState.pending) {
+          try {
+            await worker.change(providerSelection, {
+              ...(selected.model !== pair.model ? {model:selected.model} : {}),
+              ...(selected.effort !== pair.effort ? {reasoningEffort:selected.effort} : {}),
+            });
+            notice = workerProviderOperationText(worker.state().operation);
+          } catch (error) { notice = `The provider update could not be confirmed: ${error.message}`; }
+          finally {saving = false; this.render(); onBusy(false);}
+          return;
+        }
         try {
           const saved = await client.settings(selected.model, selected.effort);
           if (saved.model !== selected.model || saved.reasoningEffort !== selected.effort) {
@@ -7925,10 +7969,54 @@
         } finally { saving = false; this.render(); onBusy(false); }
       },
     };
+    worker = createWorkerProviderSettings({onChange(state) {
+      workerState = state;
+      if (providerField) providerField.hidden = false;
+      if (!state.current && providerSelect) {providerSelect.replaceChildren(); providerConfirmed.textContent = "";}
+      if (providerSelect?.parentElement) providerSelect.parentElement.hidden = state.unsupported;
+      if (state.current) onProviderConfirmed(state.current);
+      if (state.current && (!providerDirty || state.pending)) {
+        providerSelection = state.requested ? (state.requested.inherit ? "" : state.requested.providerId) : state.current.inherited ? "" : state.current.providerId;
+        if (providerSelect) {
+          const inherited = document.createElement("option"); inherited.value = "";
+          const defaultLabel = state.current.choices.find(choice => choice.id === state.current.defaultProviderId)?.label || state.current.defaultProviderId;
+          inherited.textContent = `Session default (${defaultLabel})`;
+          providerSelect.replaceChildren(inherited, ...state.current.choices.map(choice => {
+            const option = document.createElement("option"); option.value = choice.id; option.textContent = choice.label; return option;
+          }));
+          providerSelect.value = providerSelection;
+        }
+        if (!state.pending) controller.confirm(state.current.model, state.current.reasoningEffort);
+      }
+      if (state.operation?.state === "completed" && state.operation.applied && completedOperation !== state.operation.operationId) {
+        completedOperation = state.operation.operationId;
+        const applied = state.operation.applied;
+        providerDirty = dirty = false;
+        controller.confirm(applied.model, applied.reasoningEffort); Object.assign(draft, pair);
+        onSaved(applied); document.dispatchEvent(new CustomEvent("workspace-provider-changed")); dialog.close();
+      }
+      controller.render();
+    }});
+    providerSelect?.addEventListener("change", async () => {
+      providerSelection = providerSelect.value;
+      const current = workerState.current;
+      if (!current) return;
+      providerDirty = providerSelection !== (current.inherited ? "" : current.providerId);
+      const revision = ++providerCatalogRead;
+      providerCatalogLoading = true; notice = ""; controller.render();
+      try {
+        const available = await worker.models(providerSelection || current.defaultProviderId);
+        if (revision !== providerCatalogRead || !dialog.open || !available) return;
+        providerModels = available; selectModelCatalogs.set(modelSelect, available);
+        modelSelect.replaceChildren(...available.map(model => {const option = document.createElement("option"); option.value = model.model; option.textContent = model.displayName || model.model; return option;}));
+      } catch (error) {if (revision === providerCatalogRead) notice = error.message;}
+      finally {if (revision === providerCatalogRead) {providerCatalogLoading = false; controller.render();}}
+    });
+    controller.refreshProvider = () => {if (dialog.open) void worker.refresh();};
     save.addEventListener("click", () => { void controller.apply(); });
     close.addEventListener("click", () => { if (!saving) {controller.cancel(); dialog.close();} });
     dialog.addEventListener("cancel", event => { if (saving) event.preventDefault(); else controller.cancel(); });
-    dialog.addEventListener("close", () => controller.cancel());
+    dialog.addEventListener("close", () => {worker.close(); ++providerCatalogRead; controller.cancel();});
     controller.render();
     return controller;
   };
@@ -7936,20 +8024,21 @@
   const renderCodexSettingsSummary = () => {
     const summary = document.getElementById("codex-settings-summary");
     const selected = portalDeliverySupported ? portalDeliveryBaseline?.settings : null;
-    if (summary) summary.textContent = [selected?.model || currentModel,selected ? selected.reasoningEffort : currentEffort,selected?.collaborationMode].filter(Boolean).join(" · ") || "Settings unavailable";
+    if (summary) summary.textContent = [selectedWorkerProviderLabel,selected?.model || currentModel,selected ? selected.reasoningEffort : currentEffort,selected?.collaborationMode].filter(Boolean).join(" · ") || "Settings unavailable";
     if (editButton) editButton.disabled = !document.getElementById("message-form") || liveSettingsSaving;
   };
+  document.addEventListener("workspace-worker-provider-observed", renderCodexSettingsSummary);
   let piSettingsModels = [], piSettingsCatalogCurrent = false, piSettingsCatalogRead = 0;
   const piSettingsEditable = () => piSettingsCatalogCurrent && piSendReady() && canSubmitExplicitInput() &&
     !threadActive && !messageDispatchInFlight && !planImplementationInFlight &&
     !messageDispatcher?.entries.length && ![...pendingMessages.values()].some(entry =>
       !entry.dropped && !["accepted", "observed"].includes(entry.state));
   const loadPiSettingsModels = async controller => {
-    const selectedClient = client, revision = ++piSettingsCatalogRead;
+    const selectedClient = client, revision = ++piSettingsCatalogRead, catalogRevision = controller.catalogRevision();
     piSettingsCatalogCurrent = false; controller.render();
     try {
       const available = await selectedClient.models();
-      if (revision !== piSettingsCatalogRead || selectedClient !== client || !piPageScope.current() ||
+      if (!controller.catalogCurrent(catalogRevision) || revision !== piSettingsCatalogRead || selectedClient !== client || (piBackend && !piPageScope.current()) ||
           !(selectedClient.isCurrentConversation?.() ?? true)) return;
       piSettingsModels = available; piSettingsCatalogCurrent = true;
       const select = document.getElementById("codex-model");
@@ -7960,12 +8049,16 @@
       }));
       controller.render();
     } catch (_) {
-      if (revision === piSettingsCatalogRead) { piSettingsModels = []; controller.catalogFailed(); }
+      if (controller.catalogCurrent(catalogRevision) && revision === piSettingsCatalogRead) { piSettingsModels = []; controller.catalogFailed(); }
     }
   };
   liveSettingsController = createSettingsPopup({prefix: "codex",
     editable: () => Boolean(document.getElementById("message-form")) && (!piBackend || piSettingsEditable()), targetClient: () => client,
-    ...(piBackend ? {catalog: () => piSettingsModels, loadCatalog: loadPiSettingsModels} : {}),
+    catalog: () => piSettingsModels, loadCatalog: loadPiSettingsModels,
+    onProviderConfirmed(selected) {
+      selectedWorkerProviderLabel = selected.choices.find(choice => choice.id === selected.providerId)?.label || selected.providerId;
+      renderCodexSettingsSummary();
+    },
     onConfirm(model, effort) { currentModel = model; currentEffort = effort; renderCodexSettingsSummary(); },
     onSaved(saved) { recordSettingsWrite(); scheduleRefresh(0); if (piBackend) void rearmPortalDeliverySelection(saved); },
     onBusy(busy) { if (busy) invalidatePortalDeliveryConfirmation(); liveSettingsSaving = busy; renderCodexSettingsSummary(); updateMessageActions(); applyCurrentSettings(); if (!busy) void messageDispatcher?.drain(); },
@@ -7990,32 +8083,59 @@
     });
   };
   const refreshTeamLeadSettings = async () => {
-    if (!document.querySelector('[data-team-stats="lead"]') || teamLeadSettingsRead?.isCurrent() || !document.getElementById("team")?.classList.contains("active") || pageReads.paused || document.hidden) return;
+    if (teamLeadSettingsRead?.isCurrent() || !document.getElementById("team")?.classList.contains("active") || pageReads.paused || document.hidden) return;
     const read = pageReads.begin(), generation = teamSettingsGeneration;
     teamLeadSettingsRead = read;
+    const controls = [...document.querySelectorAll("[data-team-settings]")].filter(button => !button.disabled);
     try {
-      const observed = await teamConversation("lead").thread({signal: read.signal});
-      if (read.isCurrent() && !read.signal.aborted && generation === teamSettingsGeneration) showTeamSettings("lead", observed.model, observed.reasoningEffort);
-    } catch (_) { /* Retain the last confirmed values when refresh is unavailable. */ }
-    finally { read.finish(); if (teamLeadSettingsRead === read && read.isCurrent()) teamLeadSettingsRead = null; }
+      await Promise.all(controls.map(async button => {
+        const address = button.dataset.teamSettings, target = teamConversation(address, button);
+        const current = () => read.isCurrent() && !read.signal.aborted && generation === teamSettingsGeneration && button.isConnected;
+        let providerLabel = "";
+        try {
+          const selected = await target.workerProvider({signal:read.signal});
+          if (!current()) return;
+          const label = selected.choices.find(choice => choice.id === selected.providerId)?.label || selected.providerId;
+          providerLabel = `${label}${selected.inherited ? " (session default)" : " (worker selection)"}`;
+          showTeamSettings(address, selected.model, selected.reasoningEffort);
+        } catch (error) {
+          if (error.code === "worker_provider_unsupported" || error.status === 501) {
+            try {
+              const selected = await target.provider({signal:read.signal});
+              providerLabel = selected.providerLabel || selected.providerId;
+            } catch (_) { /* Keep the last confirmed provider on a failed read. */ }
+          }
+          if (address === "lead") {
+            const observed = await target.thread({signal:read.signal});
+            if (current()) showTeamSettings(address, observed.model, observed.reasoningEffort);
+          }
+        }
+        if (current() && providerLabel) {
+          const summary = button.closest("tr")?.querySelector("[data-team-provider-summary]");
+          if (summary) summary.textContent = providerLabel;
+        }
+      }));
+    } catch (_) { /* Retain confirmed values while refresh is unavailable. */ }
+    finally {read.finish(); if (teamLeadSettingsRead === read && read.isCurrent()) teamLeadSettingsRead = null;}
   };
-  let teamSettingsModels = [], teamCatalogCurrent = false;
+  let teamSettingsModels = [];
   const loadTeamSettingsModels = async controller => {
-    const target = teamSettingsTarget;
-    teamCatalogCurrent = false; teamSettingsModels = []; controller.render();
+    const target = teamSettingsTarget, catalogRevision = controller.catalogRevision();
+    teamSettingsModels = []; controller.render();
     try {
       const available = await target.client.models();
-      if (target !== teamSettingsTarget) return;
-      teamSettingsModels = available; teamCatalogCurrent = true;
+      if (target !== teamSettingsTarget || !controller.catalogCurrent(catalogRevision)) return;
+      teamSettingsModels = available;
       const select = document.getElementById("team-model");
       selectModelCatalogs.set(select, available);
       select.replaceChildren(...available.map(model => {const option = document.createElement("option");option.value=model.model;option.textContent=model.displayName||model.model;return option;}));
       controller.render();
-    } catch (_) {if(target===teamSettingsTarget)controller.catalogFailed();}
+    } catch (_) {if(target===teamSettingsTarget && controller.catalogCurrent(catalogRevision))controller.catalogFailed();}
   };
   teamSettingsController = createSettingsPopup({prefix: "team",
-    editable: () => Boolean(teamSettingsTarget) && teamCatalogCurrent, targetClient: () => teamSettingsTarget?.client,
+    editable: () => Boolean(teamSettingsTarget), targetClient: () => teamSettingsTarget?.client,
     catalog: () => teamSettingsModels, loadCatalog: loadTeamSettingsModels,
+    targetKey: () => `${slug}~${teamSettingsTarget?.address || "lead"}`,
     onConfirm(model, effort) { showTeamSettings(teamSettingsTarget.address, model, effort); },
     onBusy(busy) { if (busy) ++teamSettingsReadGeneration; },
     onSaved(saved) {

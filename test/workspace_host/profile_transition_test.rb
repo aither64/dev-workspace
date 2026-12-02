@@ -538,7 +538,8 @@ class WorkspaceHostTest < Minitest::Test
       set_retry_policy_capability(candidate, 1)
       legacy = File.join(host.instance_variable_get(:@state), 'turn-retries', 'workspace', 'session', 'thread.json')
       FileUtils.mkdir_p(File.dirname(legacy))
-      File.binwrite(legacy, 'legacy retained bytes')
+      File.binwrite(legacy, legacy_retry_marker_payload)
+      File.chmod(0600, legacy)
       error = assert_raises(DevWorkspaceHost::Error) { host.send(:require_compatible_session_recovery!, candidate) }
       assert_includes(error.message, 'automatic turn retry state')
       path = File.join(candidate, 'share/workspace-portal/runtime-contract.json')
@@ -549,7 +550,7 @@ class WorkspaceHostTest < Minitest::Test
       error = assert_raises(DevWorkspaceHost::Error) { host.send(:require_compatible_session_recovery!, candidate) }
       assert_includes(error.message, 'session-wide automatic retry policy')
       assert_equal('{}', File.binread(policy))
-      assert_equal('legacy retained bytes', File.binread(legacy))
+      assert_equal(legacy_retry_marker_payload, File.binread(legacy))
     end
   end
 
@@ -606,6 +607,52 @@ class WorkspaceHostTest < Minitest::Test
     end
   end
 
+  def legacy_retry_marker_payload
+    JSON.generate('schema' => 3, 'scope' => {'workspace' => '/workspace', 'slug' => 'session', 'root' => 'root', 'thread' => 'thread', 'socket' => '/runtime/codex.sock'},
+      'source' => 'empty', 'ready' => false)
+  end
+
+  def test_provider_fallback_marker_requires_capability_and_preserves_legacy_support
+    with_transition_host do |host, paths|
+      candidate = make_package(paths.fetch(:root), 'fallback-marker-contract')
+      contract_path = File.join(candidate, 'share/workspace-portal/runtime-contract.json')
+      contract = JSON.parse(File.read(contract_path)).merge('turnRetryStateSchema' => 1, 'turnRetryManagedTurnProof' => 1, 'turnRetryEvidenceSQLite' => 1)
+      contract.delete('turnRetryProviderFallback')
+      File.write(contract_path, JSON.generate(contract))
+      record = File.join(host.instance_variable_get(:@state), 'turn-retries', 'workspace', 'session', 'thread.json')
+      FileUtils.mkdir_p(File.dirname(record))
+      marker = JSON.parse(legacy_retry_marker_payload)
+      File.write(record, JSON.generate(marker), perm: 0600)
+      host.send(:require_compatible_turn_retries!, candidate)
+      marker['providerFallback'] = 1
+      [false, true].each do |ready|
+        marker['ready'] = ready
+        bytes = JSON.generate(marker)
+        File.write(record, bytes)
+        assert_raises(DevWorkspaceHost::Error) { host.send(:require_compatible_turn_retries!, candidate) }
+        [nil, 0, 2, 1.0, true, '1'].each do |unsupported|
+          File.write(contract_path, JSON.generate(contract.merge('turnRetryProviderFallback' => unsupported)))
+          assert_raises(DevWorkspaceHost::Error) { host.send(:require_compatible_turn_retries!, candidate) }
+        end
+        File.write(contract_path, JSON.generate(contract.merge('turnRetryProviderFallback' => 1)))
+        host.send(:require_compatible_turn_retries!, candidate)
+        assert_equal bytes, File.binread(record)
+        File.write(contract_path, JSON.generate(contract))
+      end
+      File.write(contract_path, JSON.generate(contract.merge('turnRetryProviderFallback' => 1)))
+      malformed = [marker.merge('extra' => true), marker.merge('source' => 'unknown'), marker.merge('ready' => nil), marker.merge('scope' => marker['scope'].merge('endpoint' => '/unexpected'))]
+      malformed += [nil, 0, 2, 1.0, '1'].map { |flag| marker.merge('providerFallback' => flag) }
+      malformed.each do |value|
+        bytes = JSON.generate(value)
+        File.write(record, bytes)
+        assert_raises(DevWorkspaceHost::Error) { host.send(:require_compatible_turn_retries!, candidate) }
+        assert_equal bytes, File.binread(record)
+      end
+      File.write(record, '{')
+      assert_raises(DevWorkspaceHost::Error) { host.send(:require_compatible_turn_retries!, candidate) }
+    end
+  end
+
   def test_retry_records_require_a_compatible_forward_package
     with_transition_host do |host, paths|
       candidate = make_package(paths.fetch(:root), 'retry-contract')
@@ -613,7 +660,7 @@ class WorkspaceHostTest < Minitest::Test
       record = File.join(host.instance_variable_get(:@state), 'turn-retries', 'workspace', 'session', 'thread.json')
       host.send(:require_compatible_session_recovery!, candidate)
       FileUtils.mkdir_p(File.dirname(record), mode: 0o700)
-      File.write(record, '{}', perm: 0o600)
+      File.write(record, legacy_retry_marker_payload, perm: 0o600)
       error = assert_raises(DevWorkspaceHost::Error) do
         host.send(:require_compatible_session_recovery!, candidate)
       end
@@ -630,7 +677,7 @@ class WorkspaceHostTest < Minitest::Test
         contract['turnRetryManagedTurnProof'] = incapable
         File.write(contract_path, JSON.generate(contract))
         assert_raises(DevWorkspaceHost::Error) { host.send(:require_compatible_session_recovery!, candidate) }
-        assert_equal('{}', File.binread(record))
+        assert_equal(legacy_retry_marker_payload, File.binread(record))
       end
       contract['turnRetryManagedTurnProof'] = 1
       contract['turnRetryEvidenceSQLite'] = 1
@@ -638,7 +685,7 @@ class WorkspaceHostTest < Minitest::Test
         contract['turnRetryEvidenceSQLite'] = incapable
         File.write(contract_path, JSON.generate(contract))
         assert_raises(DevWorkspaceHost::Error) { host.send(:require_compatible_session_recovery!, candidate) }
-        assert_equal('{}', File.binread(record))
+        assert_equal(legacy_retry_marker_payload, File.binread(record))
       end
       contract['turnRetryEvidenceSQLite'] = 1
       contract['turnRetryStateSchema'] = 2
@@ -661,6 +708,7 @@ class WorkspaceHostTest < Minitest::Test
       FileUtils.mkdir_p(File.dirname(record))
       ['', '{malformed', JSON.generate('schema' => 1, 'phase' => 'cancelled'), JSON.generate('schema' => 2)].each do |payload|
         File.binwrite(record, payload)
+        File.chmod(0600, record)
         error = assert_raises(DevWorkspaceHost::Error) { host.send(:prepare_profile, ['--source', paths.fetch(:source)]) }
         assert_includes(error.message, 'automatic turn retry state')
         error = assert_raises(DevWorkspaceHost::Error) { host.send(:activate_candidate, candidate, prepared:) }
@@ -687,14 +735,15 @@ class WorkspaceHostTest < Minitest::Test
       File.write(path, JSON.generate(contract))
       record = File.join(host.instance_variable_get(:@state), 'turn-retries', 'workspace', 'session', 'thread.json')
       FileUtils.mkdir_p(File.dirname(record))
-      File.binwrite(record, 'retained schema-2 bytes')
+      File.binwrite(record, legacy_retry_marker_payload)
+      File.chmod(0600, record)
       errors = StringIO.new
       environment = host.instance_variable_get(:@env).merge('DEV_WORKSPACE_ACTIVATION' => '1')
       activation = ActivationGuardHost.new(package: candidate, env: environment, out: StringIO.new, err: errors)
       assert_equal(1, activation.run('workspace-host', ['_activate']))
       refute(activation.configured)
       assert_includes(errors.string, 'automatic turn retry state')
-      assert_equal('retained schema-2 bytes', File.binread(record))
+      assert_equal(legacy_retry_marker_payload, File.binread(record))
     end
   end
 

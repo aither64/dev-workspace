@@ -11,6 +11,11 @@ const baseURL = process.argv[2];
     const saved = [];
     const savedSettings = [];
     let modelCatalogReads = 0;
+    const providerRequests = [], workerProviders = new Map(), providerOperations = new Map();
+    let completeProviderSwitch = false;
+    const providerState = address => ({revision:`${address}-${JSON.stringify(address === "lead" ? serverPair : memberPair)}`,
+      providerId:workerProviders.get(address) || "pool", inherited:!workerProviders.has(address), defaultProviderId:"pool",
+      ...(address === "lead" ? serverPair : memberPair), choices:[{id:"pool",label:"Pool"},{id:"openai",label:"Subscription"}]});
     let serverPair = {model: "model-1", reasoningEffort: "medium"};
     let memberPair = {model: "model-1", reasoningEffort: "medium"};
     let fixtureTeamHTML = "";
@@ -31,6 +36,27 @@ const baseURL = process.argv[2];
         supportedReasoningEfforts: [{reasoningEffort: "medium"}, {reasoningEffort: "high"}]},
     ];
     page.on("pageerror", error => errors.push(error.message));
+    await page.route(url => /\/(?:api\/sessions\/example|codex\/conversations\/example(?:~[a-z0-9]+)?)\/worker-provider(?:\/(?:models|operation))?$/.test(url.pathname), async route => {
+      const url = new URL(route.request().url()), address = /example~([a-z0-9]+)/.exec(url.pathname)?.[1] || "lead";
+      if (url.pathname.endsWith("/models")) return route.fulfill({json:fixtureModels});
+      if (route.request().method() === "POST") {
+        const requested = route.request().postDataJSON(); providerRequests.push({address,requested});
+        const operation = {operationId:requested.operationId,state:"waiting",requested};
+        providerOperations.set(requested.operationId,{address,operation});
+        return route.fulfill({status:202,json:operation});
+      }
+      if (url.pathname.endsWith("/operation")) {
+        const record = providerOperations.get(url.searchParams.get("operationId"));
+        if (!record || record.address !== address) return route.fulfill({status:404,json:{error:"Unknown operation"}});
+        if (completeProviderSwitch) {
+          if (record.operation.requested.inherit) workerProviders.delete(address);
+          else workerProviders.set(address,record.operation.requested.providerId);
+          return route.fulfill({json:{...record.operation,state:"completed",applied:providerState(address)}});
+        }
+        return route.fulfill({json:record.operation});
+      }
+      return route.fulfill({json:providerState(address)});
+    });
     await page.route(url => url.pathname === "/api/models" && url.searchParams.get("session") === "example" &&
       url.searchParams.size === 1, route => {
       modelCatalogReads++;
@@ -42,7 +68,9 @@ const baseURL = process.argv[2];
       {mode: "default", name: "Default"}, {mode: "plan", name: "Plan"},
     ]}));
     await page.route("**/api/sessions/example/**", async route => {
+      if (new URL(route.request().url()).pathname.includes("/worker-provider")) return route.fallback();
       const operation = new URL(route.request().url()).pathname.split("/").at(-1);
+      if (operation === "models") {modelCatalogReads++; return route.fulfill({json:fixtureModels});}
       if (operation === "thread" || operation === "page") {
         threadReads++;
         if (holdStalePoll) {
@@ -68,7 +96,7 @@ const baseURL = process.argv[2];
         serverPair = pair;
         return route.fulfill({json: pair});
       }
-      if (operation === "team-stats") return route.fulfill({json:{members:[{address:"architect0",state:"ready",snapshot:{currentState:"working",sentMessages:37,receivedMessages:12,totalToolCalls:81,workingMs:9000,idleMs:3000,waitingMs:1000,coverageComplete:false,unclassifiedMs:5000}}, {address:"reviewer-with-long-address0", state:"ready", snapshot:{currentState:"idle",sentMessages:654321,receivedMessages:456789,totalToolCalls:987654,workingMs:360000000,waitingMs:36000000,idleMs:360000000}}, {address:"lead",state:"ready",snapshot:{currentState:"waiting",waitReason:"subagents",sentMessages:12,receivedMessages:2,totalToolCalls:20}}]}});
+      if (operation === "team-stats") return route.fulfill({json:{members:[{address:"architect0",state:"ready",snapshot:{threadId:"01a10c52-451d-78b2-a8f9-63da636e13fd",currentState:"working",sentMessages:37,receivedMessages:12,totalToolCalls:81,workingMs:9000,idleMs:3000,waitingMs:1000,coverageComplete:false,unclassifiedMs:5000}}, {address:"reviewerwithalongeraddress0", state:"ready", snapshot:{threadId:"01a12617-e2db-7a50-8e60-9ba7687670d3",currentState:"idle",sentMessages:654321,receivedMessages:456789,totalToolCalls:987654,workingMs:360000000,waitingMs:36000000,idleMs:360000000}}, {address:"lead",state:"ready",snapshot:{threadId:"thread-1",currentState:"waiting",waitReason:"subagents",sentMessages:12,receivedMessages:2,totalToolCalls:20}}]}});
       if (operation === "details") {
         detailsReads++;
         if (!fixtureTeamHTML) fixtureTeamHTML = await (await page.request.get(baseURL + "/fixture/team")).text();
@@ -89,7 +117,7 @@ const baseURL = process.argv[2];
       memberPair = route.request().postDataJSON();
       return route.fulfill({json: memberPair});
     });
-    await page.route("**/codex/conversations/example~architect0/thread", route => route.fulfill({json: {threadId: "member-thread", status: "active", ...memberPair, entries: []}}));
+    await page.route("**/codex/conversations/example~architect0/thread", route => route.fulfill({json: {threadId: "01a10c52-451d-78b2-a8f9-63da636e13fd", status: "active", ...memberPair, entries: []}}));
     await page.route("**/codex/conversations/example/thread", route => route.fulfill({json: {threadId: "thread-1", status: threadStatus, ...serverPair, entries: []}}));
     await page.route("**/codex/conversations/example/settings", route => {
       serverPair = route.request().postDataJSON(); savedSettings.push(serverPair);
@@ -267,6 +295,27 @@ const baseURL = process.argv[2];
     await expect(page.locator("#team-settings-dialog")).not.toBeVisible();
     await page.locator(".removed-members summary").click();
     await checkTeamLayout();
+    await page.getByRole("button", {name: "Edit architect0 settings"}).click();
+    const workerProvider = page.locator("#team-provider");
+    await expect(workerProvider).toBeEnabled(); await expect(workerProvider).toHaveValue("");
+    await expect(page.locator("#team-provider-confirmed")).toContainText("Pool (session default)");
+    const beforeProviderPair = {...memberPair};
+    await workerProvider.selectOption("openai"); await expect(teamSave).toBeEnabled(); await teamSave.click();
+    await expect.poll(() => providerRequests.length).toBe(1);
+    assert.equal(providerRequests[0].address,"architect0");
+    assert.equal(providerRequests[0].requested.providerId,"openai");
+    assert(!Object.hasOwn(providerRequests[0].requested,"model"));
+    assert(!Object.hasOwn(providerRequests[0].requested,"reasoningEffort"));
+    await expect(page.locator("#team-provider-status")).toContainText("Waiting to switch");
+    await expect(page.locator("#team-provider-confirmed")).toContainText("Pool");
+    await page.locator("#team-settings-close").click();
+    await page.getByRole("button", {name: "Edit architect0 settings"}).click();
+    await expect(page.locator("#team-provider-status")).toContainText("Waiting to switch");
+    completeProviderSwitch = true;
+    await page.evaluate(() => dispatchEvent(new Event("focus")));
+    await expect(page.locator("#team-settings-dialog")).toBeHidden();
+    assert.deepEqual(memberPair,beforeProviderPair);
+    assert.equal(workerProviders.get("architect0"),"openai"); assert(!workerProviders.has("lead"));
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();

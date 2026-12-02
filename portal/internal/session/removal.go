@@ -341,7 +341,7 @@ func completedRemovalCandidate(
 		if err := manifest.Validate(slug); err != nil || manifest.Codex.ThreadID != target.originalRoot {
 			return nil, errors.New("completed removal original root changed")
 		}
-		if captured != nil && (manifest.Schema != 6 || manifest.Codex.BindingSchema != 3 || manifest.Backend != nil) {
+		if captured != nil && ((manifest.Schema != 6 && manifest.Schema != 7) || manifest.Codex.BindingSchema < 3 || manifest.Backend != nil) {
 			return nil, errors.New("captured removal has no Codex binding origin")
 		}
 	}

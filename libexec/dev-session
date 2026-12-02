@@ -1315,7 +1315,7 @@ module DevSession
             seed_goal(slug, goal_file)
           end
 
-          thread_id = @selected_authority && (@selected_authority['schema'] == 3 ? @selected_authority.fetch('codex_active_thread_id') : @selected_authority['codex_thread_id'])
+          thread_id = @selected_authority && ([3, 4].include?(@selected_authority['schema']) ? @selected_authority.fetch('codex_active_thread_id') : @selected_authority['codex_thread_id'])
           if binding_identity && thread_id && thread_id != current_thread
             raise Error, "terminal authority differs from current provider binding: #{slug}"
           end
@@ -1534,7 +1534,7 @@ module DevSession
             current_manifest['creation']['state'] = 'ready'
             current_manifest['creation'].delete('initial_goal_attempted')
             clear_preserved_tracking_metadata!(current_manifest)
-            current_manifest['schema'] = 1 unless current_manifest['schema'] == 6
+            current_manifest['schema'] = 1 unless [6, 7].include?(current_manifest['schema'])
             write_portal_manifest(slug, current_manifest)
             write_session_authority(slug, current, state: 'ready')
             mark_creation_journal_ready(slug, creation_journal) if creation_journal&.fetch('state') == 'creating'
@@ -1627,7 +1627,7 @@ module DevSession
             # clearing it never adopts a differently named live terminal.
             delete_session_authority(slug) if @selected_authority
             journal ||= prepare_start_journal!(slug, preferred_identity: binding_identity)
-            if manifest['schema'] == 6
+            if [6, 7].include?(manifest['schema'])
               manifest['codex'].merge!(codex_metadata(original_thread))
             else
               manifest['codex'] = codex_metadata(thread)
@@ -4067,9 +4067,9 @@ module DevSession
         schema state slug workspace tmux_socket tmux_session_id codex_thread_id
         codex_socket_path codex_client_version tmux_identity
       ]
-      keys += %w[codex_active_thread_id codex_binding_revision] if record['schema'] == 3
+      keys += %w[codex_active_thread_id codex_binding_revision] if [3, 4].include?(record['schema'])
       validate_mapping_keys!(record, keys, 'session authority', path)
-      unless record['schema'].is_a?(Integer) && [1,3].include?(record['schema']) &&
+      unless record['schema'].is_a?(Integer) && [1,3,4].include?(record['schema']) &&
              %w[creating ready].include?(record['state']) &&
              record['slug'] == slug && record['workspace'] == workspace &&
              valid_socket_path?(record['tmux_socket']) &&
@@ -4082,7 +4082,7 @@ module DevSession
       end
       codex_keys = %w[codex_thread_id codex_socket_path codex_client_version]
       present = codex_keys.count { |key| record.key?(key) }
-      if record['schema'] == 3
+      if [3, 4].include?(record['schema'])
         unless present == codex_keys.length && record['codex_active_thread_id'].is_a?(String) &&
             !record['codex_active_thread_id'].empty? && record['codex_active_thread_id'].bytesize <= 512 &&
             !record['codex_active_thread_id'].match?(/[\x00\s]/) && record['codex_binding_revision'].is_a?(Integer) &&
@@ -4135,11 +4135,11 @@ module DevSession
         )
       end
       manifest = load_portal_manifest(portal_file(slug), required: false)
-      if manifest && manifest['schema'] == 6
+      if manifest && [6, 7].include?(manifest['schema'])
         binding = provider_binding_for_manifest!(slug, manifest, record.fetch('tmux_identity'))
         active = binding.fetch('conversations').fetch(manifest.dig('codex','thread_id')).fetch('threadId')
         raise Error, 'terminal current binding changed' unless session.codex_thread_id == active
-        record.merge!('schema'=>3, 'codex_thread_id'=>manifest.dig('codex','thread_id'), 'codex_active_thread_id'=>active, 'codex_binding_revision'=>binding.fetch('revision'))
+        record.merge!('schema'=>manifest.dig('codex','binding_schema'), 'codex_thread_id'=>manifest.dig('codex','thread_id'), 'codex_active_thread_id'=>active, 'codex_binding_revision'=>binding.fetch('revision'))
       end
       write_session_authority_record!(slug,record)
     end
@@ -4172,7 +4172,7 @@ module DevSession
     def provider_binding_for_manifest!(slug,manifest,incarnation)
       state = WorkspaceProviderAdmission.binding_state(@env,workspace,manifest.dig('codex','socket_path'))
       binding = state.fetch('bindings').fetch(slug)
-      unless state['schema'] == 3 && binding.values_at('rootThreadId','incarnation') == [manifest.dig('codex','thread_id'),incarnation]
+      unless [3, 4].include?(state['schema']) && state['schema'] >= manifest.dig('codex','binding_schema') && binding.values_at('rootThreadId','incarnation') == [manifest.dig('codex','thread_id'),incarnation]
         raise Error, 'manifest provider binding changed'
       end
       binding
@@ -4184,7 +4184,7 @@ module DevSession
     # manifest root remains provenance; this proof selects only its committed
     # current native target and immutable identity for a new terminal/effect.
     def bound_provider_route!(slug, manifest)
-      return [manifest.dig('codex', 'thread_id'), nil] unless manifest['schema'] == 6
+      return [manifest.dig('codex', 'thread_id'), nil] unless [6, 7].include?(manifest['schema'])
       state = WorkspaceProviderAdmission.binding_state(@env, workspace, manifest.dig('codex', 'socket_path'))
       binding = state.fetch('bindings').fetch(slug)
       root = manifest.dig('codex', 'thread_id')
@@ -4197,7 +4197,7 @@ module DevSession
       codec = DevWorkspaceHost::ProviderBindings
       targets = codec.receipt_targets(state, key, true, ->(op) { WorkspaceProviderAdmission.binding_evidence(@env, op) })
       selection = state.fetch('sessions', {})[slug]
-      provider = selection && selection['rootThreadId'] == root ? selection['provider'] : state['active']
+      provider = codec.worker_provider(state, key)
       raise Error, 'bound session provider changed' unless targets.first.fetch('provider') == provider
       [targets.first.fetch('threadId'), binding.fetch('incarnation')]
     rescue KeyError, DevWorkspaceHost::ProviderBindings::Error => e
@@ -4236,7 +4236,7 @@ module DevSession
       end
       contract = JSON.parse(read_bounded_file(File.join(selected, 'share/workspace-portal/runtime-contract.json'),
         'bound runtime contract', max_size: 64 * 1024), object_class: StrictJSONHash)
-      required = {'codexProviderBindingStateSchema' => 3, 'codexProviderForkTransitionPolicy' => 1, 'codexRuntimeAuthoritySchema' => 3}
+      required = {'codexProviderBindingStateSchema' => 4, 'codexProviderForkTransitionPolicy' => 2, 'codexRuntimeAuthoritySchema' => 4}
       unless required.all? { |key, value| contract[key].is_a?(Integer) && contract[key] == value && RUNTIME_CONTRACT[key] == value }
         raise Error, 'bound command consumers are unavailable'
       end
@@ -4261,7 +4261,7 @@ module DevSession
       with_slug_lock(slug, wait:) do
         require_codex_session_backend!(slug)
         manifest = load_portal_manifest(portal_file(slug), required: true)
-        if manifest['schema'] == 6
+        if [6, 7].include?(manifest['schema'])
           state = require_bound_command_package!
           require_bound_scope!(state, slug, manifest.dig('codex', 'thread_id'))
           bound_provider_route!(slug, manifest)
@@ -4291,7 +4291,7 @@ module DevSession
         else
           manifest = load_portal_manifest(portal_file(source_slug), required: true)
           root = manifest.dig('codex', 'thread_id')
-          unless manifest['schema'] == 6 && state.dig('bindings', source_slug, 'rootThreadId') == root &&
+          unless [6, 7].include?(manifest['schema']) && state.dig('bindings', source_slug, 'rootThreadId') == root &&
               state.dig('bindings', source_slug, 'incarnation') == capture['incarnation'] &&
               state.dig('bindings', source_slug, 'revision') == capture['revision']
             raise Error, 'fresh fork source preparation identity changed'
@@ -4323,7 +4323,7 @@ module DevSession
     # values to exact durable bytes and resolves only the frozen native map.
     # Call under source runtime ownership before taking destination locks.
     def capture_source_fork!(slug, manifest)
-      return nil unless manifest['schema'] == 6
+      return nil unless [6, 7].include?(manifest['schema'])
       with_source_fork_team_lock(slug) { capture_source_fork_locked!(slug, manifest) }
     end
 
@@ -4334,7 +4334,7 @@ module DevSession
         native, incarnation = bound_provider_route!(slug, manifest)
         authority = load_session_authority(slug, required: true)
         unless authority.values_at('schema', 'state', 'codex_thread_id', 'codex_active_thread_id', 'codex_binding_revision', 'tmux_identity') ==
-            [3, 'ready', root, native, binding.fetch('revision'), incarnation]
+            [manifest.dig('codex','binding_schema'), 'ready', root, native, binding.fetch('revision'), incarnation]
           raise Error, 'fork source authority changed'
         end
         path = direct_team_state_path(slug)
@@ -4426,16 +4426,16 @@ module DevSession
     end
 
     # Called only by the provider's runtime/team owner, without lock reentry.
-    def project_provider_manifest!(slug,root,origin_schema,socket)
+    def project_provider_manifest!(slug,root,origin_schema,socket,binding_schema=3)
       manifest = load_portal_manifest(portal_file(slug),required:true)
       unless manifest.dig('codex','thread_id') == root && manifest.dig('codex','socket_path') == socket &&
-          (manifest['schema'] == 6 ? manifest.dig('codex','binding_origin_schema') == origin_schema : manifest['schema'] == origin_schema && [1,2,3].include?(origin_schema))
+          ([6, 7].include?(manifest['schema']) ? manifest.dig('codex','binding_origin_schema') == origin_schema : manifest['schema'] == origin_schema && [1,2,3].include?(origin_schema))
         raise Error, 'frozen manifest origin changed'
       end
-      return manifest if manifest['schema'] == 6
+      return manifest if manifest['schema'] == binding_schema + 3
       # load_portal_manifest validated the actual original before wrapping it.
-      manifest['codex'].merge!('binding_schema'=>3,'binding_origin_schema'=>origin_schema)
-      manifest['schema']=6
+      manifest['codex'].merge!('binding_schema'=>binding_schema,'binding_origin_schema'=>origin_schema)
+      manifest['schema']=binding_schema+3
       write_portal_manifest(slug,manifest)
       manifest
     end
@@ -4444,19 +4444,19 @@ module DevSession
       manifest=load_portal_manifest(portal_file(slug),required:true)
       record=load_session_authority(slug,required:true)
       root=binding.fetch('rootThreadId')
-      unless manifest['schema']==6 && manifest.dig('codex','thread_id')==root && manifest.dig('codex','socket_path')==socket &&
+      unless [6,7].include?(manifest['schema']) && manifest.dig('codex','thread_id')==root && manifest.dig('codex','socket_path')==socket &&
           record.values_at('codex_thread_id','tmux_identity','codex_socket_path')==[root,binding.fetch('incarnation'),socket]
         raise Error,'provider authority origin changed'
       end
       active=binding.fetch('conversations').fetch(root).fetch('threadId')
-      record.merge!('schema'=>3,'codex_active_thread_id'=>active,'codex_binding_revision'=>binding.fetch('revision'))
+      record.merge!('schema'=>manifest.dig('codex','binding_schema'),'codex_active_thread_id'=>active,'codex_binding_revision'=>binding.fetch('revision'))
       write_session_authority_record!(slug,record)
     end
 
     def project_provider_terminal!(slug,binding,source,provider_arguments,model,effort)
       record=load_session_authority(slug,required:true)
       root=binding.fetch('rootThreadId'); child=binding.fetch('conversations').fetch(root).fetch('threadId')
-      unless record['schema']==3 && record.values_at('codex_thread_id','codex_active_thread_id','codex_binding_revision','tmux_identity')==[root,child,binding.fetch('revision'),binding.fetch('incarnation')]
+      unless [3,4].include?(record['schema']) && record.values_at('codex_thread_id','codex_active_thread_id','codex_binding_revision','tmux_identity')==[root,child,binding.fetch('revision'),binding.fetch('incarnation')]
         raise Error,'terminal binding authority changed'
       end
       selected=@tmux.session_by_id(record.fetch('tmux_session_id'))
@@ -4500,7 +4500,7 @@ module DevSession
       previous = @env['DEV_WORKSPACE_PROVIDER_TERMINAL_SNAPSHOT']
       record = load_session_authority(slug, required: true)
       root = binding.fetch('rootThreadId')
-      unless record['schema'] == 3 && record.values_at('codex_thread_id', 'codex_active_thread_id', 'codex_binding_revision', 'tmux_identity') ==
+      unless [3, 4].include?(record['schema']) && record.values_at('codex_thread_id', 'codex_active_thread_id', 'codex_binding_revision', 'tmux_identity') ==
           [root, source, binding.fetch('revision'), binding.fetch('incarnation')]
         raise Error, 'provider source pause authority changed'
       end
@@ -5820,8 +5820,8 @@ module DevSession
         end
         return manifest
       end
-      validate_portal_manifest!(manifest, slug, portal_file(slug)) if manifest && manifest['schema'] == 6
-      unless manifest && [1, 3, 6].include?(manifest['schema'])
+      validate_portal_manifest!(manifest, slug, portal_file(slug)) if manifest && [6, 7].include?(manifest['schema'])
+      unless manifest && [1, 3, 6, 7].include?(manifest['schema'])
         raise Error, "explicit ordinary tracking is required; repair unresolved metadata offline: #{slug}"
       end
       if manifest.key?('creation')
@@ -5832,7 +5832,7 @@ module DevSession
         end
         return manifest
       end
-      if manifest['schema'] == 6 && ![1, 3].include?(manifest.dig('codex', 'binding_origin_schema'))
+      if [6, 7].include?(manifest['schema']) && ![1, 3].include?(manifest.dig('codex', 'binding_origin_schema'))
         raise Error, 'creation-less bound tracking has an unresolved original creation'
       end
       unless %w[repositories artifacts].all? { |key| manifest[key].is_a?(Array) } &&
@@ -6099,9 +6099,9 @@ module DevSession
     end
 
     def validate_portal_manifest!(manifest, expected_slug, path)
-      if manifest.is_a?(Hash) && manifest['schema'] == 6
+      if manifest.is_a?(Hash) && [6, 7].include?(manifest['schema'])
         codex = manifest['codex']
-        unless codex.is_a?(Hash) && codex['binding_schema'] == 3 && codex['binding_schema'].is_a?(Integer) &&
+        unless codex.is_a?(Hash) && codex['binding_schema'] == manifest['schema'] - 3 && codex['binding_schema'].is_a?(Integer) &&
             codex['binding_origin_schema'].is_a?(Integer) && [1, 2, 3].include?(codex['binding_origin_schema']) &&
             codex['thread_id'].is_a?(String) && !codex['thread_id'].empty? &&
             valid_socket_path?(codex['socket_path']) && valid_client_version?(codex['client_version']) &&
@@ -6798,7 +6798,7 @@ module DevSession
       return unless manifest
 
       if @explicit_archive_operation_id || @pi_archive_operation_id
-        manifest['schema'] = 3 unless [4, 5, 6].include?(manifest['schema'])
+        manifest['schema'] = 3 unless [4, 5, 6, 7].include?(manifest['schema'])
         manifest['archive_operation_id'] = @explicit_archive_operation_id || @pi_archive_operation_id
         manifest['finalized_at'] = finalized_at
         manifest.fetch('repositories', []).each do |repository|
@@ -8844,10 +8844,10 @@ module DevSession
 
     def apply_revived_portal_transition!(manifest, slug, path, plan_sha256:, state_sha256:)
       if manifest['schema'] == 3
-            manifest['schema'] = 1 unless manifest['schema'] == 6
+            manifest['schema'] = 1 unless [6, 7].include?(manifest['schema'])
         manifest.delete('archive_operation_id')
       end
-      manifest.delete('archive_operation_id') if [4, 5, 6].include?(manifest['schema'])
+      manifest.delete('archive_operation_id') if [4, 5, 6, 7].include?(manifest['schema'])
       manifest.delete('finalized_at')
       manifest.fetch('repositories', []).each { |repository| repository.delete('final_head_sha') }
       creation = manifest['creation']
@@ -9546,10 +9546,10 @@ module DevSession
       request[:operation_id] ||= expected_id if expected_id
       owners, targets = saved_lifecycle_codex_targets!(operation, records)
       manifest = lifecycle_origin_manifest(slug, records)
-      return WorkspaceProviderAdmission.require!(@env, workspace, @codex_socket, slug:) unless manifest && manifest['schema'] == 6 || targets
+      return WorkspaceProviderAdmission.require!(@env, workspace, @codex_socket, slug:) unless manifest && [6, 7].include?(manifest['schema']) || targets
 
       state = require_bound_command_package!
-      raise Error, 'bound lifecycle original tracking is unavailable' unless manifest && manifest['schema'] == 6
+      raise Error, 'bound lifecycle original tracking is unavailable' unless manifest && [6, 7].include?(manifest['schema'])
       root = manifest.dig('codex', 'thread_id')
       binding = state.fetch('bindings').fetch(slug)
       unless manifest.dig('codex', 'socket_path') == @codex_socket && binding['rootThreadId'] == root &&
@@ -9624,7 +9624,7 @@ module DevSession
       end
       return WorkspaceCodexTargets.copy(request[:codex_targets]) if request && request.key?(:codex_targets)
       manifest = lifecycle_origin_manifest(slug, records)
-      return nil unless manifest && manifest['schema'] == 6
+      return nil unless manifest && [6, 7].include?(manifest['schema'])
       lock = @held_slug_lock
       unless request && request.values_at(:slug, :operation) == [slug, operation] && lock && lock[:slug] == slug && lock[:mode] == File::LOCK_EX
         raise Error, 'fresh lifecycle capture has no retained runtime owner'
@@ -10660,7 +10660,7 @@ module DevSession
       codex_keys = %w[codex_thread_id codex_socket_path codex_client_version]
       return unless codex_keys.all? { |key| record.key?(key) }
 
-      target = record['schema'] == 3 ? record.fetch('codex_active_thread_id') : record['codex_thread_id']
+      target = [3, 4].include?(record['schema']) ? record.fetch('codex_active_thread_id') : record['codex_thread_id']
       unless session.codex_thread_id == target &&
              session.codex_socket_path == record['codex_socket_path'] &&
              session.codex_client_version == record['codex_client_version']
@@ -11468,11 +11468,11 @@ module DevSession
       unless target == session.codex_thread_id
         raise Error, "session Codex thread does not match the portal manifest for #{slug}"
       end
-      if manifest['schema'] == 6
+      if [6, 7].include?(manifest['schema'])
         authority = load_session_authority(slug, required: true)
         binding = provider_binding_for_manifest!(slug, manifest, authority.fetch('tmux_identity'))
         unless authority.values_at('schema', 'codex_thread_id', 'codex_active_thread_id', 'codex_binding_revision') ==
-            [3, manifest.dig('codex', 'thread_id'), target, binding.fetch('revision')]
+            [manifest.dig('codex','binding_schema'), manifest.dig('codex', 'thread_id'), target, binding.fetch('revision')]
           raise Error, 'terminal provider authority changed'
         end
       end

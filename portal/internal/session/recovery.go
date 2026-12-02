@@ -14,6 +14,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
 	"golang.org/x/sys/unix"
 	"gopkg.in/yaml.v3"
 )
@@ -235,6 +236,63 @@ func (s RecoveryStore) ProjectCodexBinding(ctx context.Context, slug, root, sock
 			return errors.New("binding recovery has unresolved original input")
 		}
 		record.ActiveThreads = []string{}
+		return nil
+	})
+}
+
+// CodexBindingChange is supplied only by the owner of the verified committed
+// fork. The recovery store does not derive execution permission from lineage.
+type CodexBindingChange struct {
+	Source, Destination codexproviders.ResolvedBinding
+}
+
+// ProjectCodexWorkerBindings preserves unaffected grants and atomically removes
+// changed sources. Transfer requires the caller's current automatic-policy/Stop
+// admission and a source permission still present in this exact socket epoch.
+// Retrying a lost acknowledgement preserves an existing child grant; neither
+// old history nor a missing/revoked source can create a new permission.
+func (s RecoveryStore) ProjectCodexWorkerBindings(ctx context.Context, slug, root, socket, expectedEpoch string, changes []CodexBindingChange, transfer bool) error {
+	sources, children := map[string]bool{}, map[string]bool{}
+	for _, change := range changes {
+		a, b := change.Source, change.Destination
+		if a.Key != b.Key || a.Key.Workspace != s.Workspace || a.Key.Slug != slug || a.Key.RootThreadID != root || !isLowerHex(a.Key.Incarnation, 64) || a.Key.Member == "" || a.Key.OriginalThreadID == "" || a.Socket != socket || b.Socket != socket || a.ThreadID == "" || b.ThreadID == "" || a.ThreadID == b.ThreadID || b.Revision <= a.Revision || sources[a.ThreadID] || children[b.ThreadID] {
+			return errors.New("worker recovery projection identity changed")
+		}
+		sources[a.ThreadID], children[b.ThreadID] = true, true
+	}
+	for id := range children {
+		if sources[id] {
+			return errors.New("worker recovery projection targets overlap")
+		}
+	}
+	if _, err := s.Load(slug); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	return s.Update(ctx, slug, func(record *Recovery) error {
+		if record.ThreadID != root || record.SocketPath != socket || record.Continuation != nil {
+			return errors.New("worker recovery origin or pending input changed")
+		}
+		epoch, err := SocketIdentity(socket)
+		if err != nil || expectedEpoch == "" || epoch != expectedEpoch {
+			return errors.New("worker recovery socket generation changed")
+		}
+		previous := record.ActiveThreads
+		active := make([]string, 0, len(previous))
+		for _, id := range previous {
+			if !sources[id] {
+				active = append(active, id)
+			}
+		}
+		if transfer && record.SocketIdentity == epoch {
+			for _, change := range changes {
+				if slices.Contains(previous, change.Source.ThreadID) && !slices.Contains(active, change.Destination.ThreadID) {
+					active = append(active, change.Destination.ThreadID)
+				}
+			}
+		}
+		record.ActiveThreads = active
 		return nil
 	})
 }

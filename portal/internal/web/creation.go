@@ -70,7 +70,7 @@ func (s *Server) acceptedForkOperation(receipt creationReceipt) (acceptedForkOwn
 	data, err := os.ReadFile(filepath.Join(selected, "share/workspace-portal/runtime-contract.json"))
 	var contract map[string]json.RawMessage
 	if err != nil || session.DecodePiCreationJSON(data, &contract, 64<<10) != nil ||
-		string(contract["codexProviderBindingStateSchema"]) != "3" || string(contract["codexProviderForkTransitionPolicy"]) != "1" || string(contract["codexRuntimeAuthoritySchema"]) != "3" {
+		!supportsProviderContract(contract, 3) {
 		return owner, errors.New("accepted fork consumers are unavailable")
 	}
 	owner.catalog, err = codexproviders.ReadCatalog(codexproviders.CatalogPath())
@@ -78,6 +78,9 @@ func (s *Server) acceptedForkOperation(receipt creationReceipt) (acceptedForkOwn
 		return owner, err
 	}
 	owner.state, err = codexproviders.ReadBindingState(s.config.UserStateRoot, s.config.WorkspaceName, s.config.Workspace, s.config.CodexSocket, owner.catalog)
+	if err == nil && owner.state.Schema >= 3 && !supportsProviderContract(contract, owner.state.Schema) {
+		return owner, errors.New("accepted fork binding consumers are unavailable")
+	}
 	if err != nil {
 		return owner, err
 	}
@@ -507,7 +510,7 @@ func (s *Server) creationForkSource(ctx context.Context, slug string) (*session.
 	if err != nil {
 		return nil, "", nil, err
 	}
-	if source.Codex.BindingSchema != 3 {
+	if source.Codex.BindingSchema < 3 {
 		return source, identity, nil, nil
 	}
 	runtime, err := session.LockRuntimeSharedContext(ctx, s.config.AuthorityDir, slug)
@@ -1483,7 +1486,7 @@ func (s *Server) earlyCreationRequest(w http.ResponseWriter, r *http.Request, pa
 				return
 			}
 			kind := agentbackend.Codex
-			if source.Schema == 6 && source.Codex.BindingSchema == 3 {
+			if (source.Schema == 6 || source.Schema == 7) && source.Codex.BindingSchema >= 3 {
 				// The strict manifest and marked admission identify this Codex
 				// origin. Keep the legacy/Pi workflow classifier unchanged.
 				err = s.requireCodexSessionBackend(source.Slug)

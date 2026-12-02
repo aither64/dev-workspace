@@ -160,8 +160,8 @@ func validSocketPath(path string) bool {
 }
 
 func (m *Manifest) Validate(expectedSlug string) error {
-	if m.Schema == 6 {
-		if m.Codex.BindingSchema != 3 || m.Codex.BindingOriginSchema < 1 || m.Codex.BindingOriginSchema > 3 || m.Codex.ThreadID == "" || m.Codex.SocketPath == "" || m.Codex.ClientVersion == "" || m.Backend != nil {
+	if m.Schema == 6 || m.Schema == 7 {
+		if m.Codex.BindingSchema != m.Schema-3 || m.Codex.BindingOriginSchema < 1 || m.Codex.BindingOriginSchema > 3 || m.Codex.ThreadID == "" || m.Codex.SocketPath == "" || m.Codex.ClientVersion == "" || m.Backend != nil {
 			return errors.New("invalid Codex binding requirement")
 		}
 		// Origin is immutable provenance. Lifecycle changes validate the current
@@ -613,7 +613,7 @@ func validateManifestNode(root *yaml.Node) error {
 	if err := optionalString(fields, "archive_operation_id"); err != nil {
 		return err
 	}
-	if schema == 6 && fields["archive_operation_id"] != nil && fields["archive_operation_id"].Value == "" {
+	if (schema == 6 || schema == 7) && fields["archive_operation_id"] != nil && fields["archive_operation_id"].Value == "" {
 		return errors.New("bound archive identity must not be empty")
 	}
 	if node := fields["sensitive"]; node != nil {
@@ -630,7 +630,7 @@ func validateManifestNode(root *yaml.Node) error {
 	if node := fields["codex"]; node != nil {
 		allowed := []string{"thread_id", "socket_path", "client_version"}
 		required := []string{}
-		if schema == 6 {
+		if schema == 6 || schema == 7 {
 			allowed = append(allowed, "binding_schema", "binding_origin_schema")
 			required = []string{"thread_id", "socket_path", "client_version", "binding_schema", "binding_origin_schema"}
 		}
@@ -638,7 +638,7 @@ func validateManifestNode(root *yaml.Node) error {
 		if err != nil {
 			return fmt.Errorf("codex: %w", err)
 		}
-		if schema == 6 {
+		if schema == 6 || schema == 7 {
 			for _, key := range []string{"binding_schema", "binding_origin_schema"} {
 				if err := scalarTag(items[key], "!!int", key); err != nil {
 					return err

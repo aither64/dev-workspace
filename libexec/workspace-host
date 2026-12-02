@@ -2832,7 +2832,7 @@ module DevWorkspaceHost
              (stat.mode & 0o777) == 0o600 && stat.size <= maximum
         raise Error, "#{label} is not a private bounded regular file: #{path}"
       end
-      data = File.binread(path, maximum + 1)
+      data = File.binread(path, maximum + 1) || ''
       raise Error, "#{label} exceeds its size limit: #{path}" if data.bytesize > maximum
 
       data
@@ -3569,18 +3569,56 @@ module DevWorkspaceHost
     end
 
     def require_compatible_turn_retries!(package)
-      return unless retry_json_state?('turn-retries',
-                                      'cannot inspect automatic turn retry state; preserve retained state and resolve the inspection error before retrying')
+      fallback = false
+      present = retry_json_state?('turn-retries',
+        'cannot inspect automatic turn retry state; preserve retained state and resolve the inspection error before retrying') do |record|
+        marked = retry_provider_fallback_marker?(record)
+        fallback = marked || fallback
+      end
+      return unless present
 
       path = File.join(package, 'share/workspace-portal/runtime-contract.json')
       contract = parse_strict_json_object(File.binread(path), 'turn retry contract', 64 * 1024)
-      return if %w[turnRetryStateSchema turnRetryManagedTurnProof turnRetryEvidenceSQLite].all? do |field|
+      fields = %w[turnRetryStateSchema turnRetryManagedTurnProof turnRetryEvidenceSQLite]
+      fields << 'turnRetryProviderFallback' if fallback
+      return if fields.all? do |field|
         contract[field].is_a?(Integer) && contract[field] == RUNTIME_CONTRACT.fetch(field)
       end
 
       raise Error, 'target workspace package cannot preserve automatic turn retry state; recover forward with a compatible package'
     rescue SystemCallError
       raise Error, 'target workspace package has no readable turn retry contract'
+    end
+
+    # Inspect the existing JSON discriminator only; Go retains full legacy state
+    # and indexed-evidence validation. Never open or rewrite the SQLite database.
+    def retry_provider_fallback_marker?(path)
+      data = read_private_json_file!(path, 'automatic turn retry state', maximum: 1024 * 1024)
+      record = parse_strict_json_object(data, 'automatic turn retry state', 1024 * 1024)
+      schema = record['schema']
+      raise Error, 'automatic turn retry state has an unsupported schema' unless schema.is_a?(Integer) && [1, 2, 3].include?(schema)
+      if schema < 3
+        fields = %w[epoch schema scope enabled enrolled boundary baseline baselineActive handled chain class phase reason attempt capacity deadlineMs clockMs cyber cancelled pending snapshots binding managedTurn]
+        raise Error, 'automatic turn retry state has unknown legacy fields' unless (record.keys - fields).empty?
+        return false
+      end
+      required = %w[schema scope source ready]
+      unless (required - record.keys).empty? && (record.keys - required - ['providerFallback']).empty? &&
+          %w[empty legacy].include?(record['source']) && [true, false].include?(record['ready'])
+        raise Error, 'automatic turn retry state has an invalid evidence marker'
+      end
+      scope = record['scope']
+      fields = %w[workspace slug root thread socket]
+      unless scope.is_a?(Hash) && scope.keys.sort == fields.sort && fields.all? { |key| scope[key].is_a?(String) && !scope[key].empty? } &&
+          scope['workspace'].start_with?('/') && scope['socket'].start_with?('/') && scope['thread'].bytesize <= 4096 &&
+          !%w[. ..].include?(scope['slug']) && !scope['slug'].match?(/[\\\/]/)
+        raise Error, 'automatic turn retry state has an invalid marker scope'
+      end
+      return false unless record.key?('providerFallback')
+      unless record['providerFallback'].is_a?(Integer) && record['providerFallback'] == 1
+        raise Error, 'automatic turn retry state has an unsupported provider fallback marker'
+      end
+      true
     end
 
     def require_compatible_turn_retry_policy!(package)
@@ -3597,8 +3635,8 @@ module DevWorkspaceHost
       raise Error, 'target workspace package has no readable session retry policy contract'
     end
 
-    # Go owns retry validation. Even an empty or malformed committed record
-    # requires support; a failed inventory must not look like absent state.
+    # Callers may inspect every discriminator. A failed inventory never proves
+    # absence; the policy-only caller retains its existing presence gate.
     def retry_json_state?(name, inspection_error)
       root = File.join(@state, name)
       begin
@@ -3611,6 +3649,7 @@ module DevWorkspaceHost
       end
 
       directories = [root]
+      present = false
       until directories.empty?
         directory = directories.pop
         Dir.children(directory).each do |name|
@@ -3619,13 +3658,15 @@ module DevWorkspaceHost
           if entry.directory?
             directories << path
           elsif name.end_with?('.json')
-            return true
+            return true unless block_given?
+            present = true
+            yield path
           elsif entry.symlink?
             raise Error, inspection_error
           end
         end
       end
-      false
+      present
     rescue SystemCallError
       raise Error, inspection_error
     end

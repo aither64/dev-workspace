@@ -59,13 +59,18 @@ class ForkProviderTestHost < ScopedProviderTestHost
 end
 
 class WorkspaceHostTest
-  def with_fork_provider
+  def with_fork_provider(version: 1, selection_only: false)
     with_scoped_provider_host(host_class: ForkProviderTestHost) do |host, entry|
       operation = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
       socket = host.send(:instance_runtime, entry).fetch(:codex)
       path = File.join(host.send(:provider_directory, entry), "#{operation}.snapshot.json")
       o = {'id' => operation, 'target' => 'pool', 'catalogDigest' => 'a' * 64, 'phase' => 'waiting', 'stage' => 'accepted', 'strategy' => 'fork-v1',
         'session' => 'one', 'sessions' => ['one'], 'roots' => {'one' => 'root-one'}, 'blockers' => [], 'createdAt' => '2026-11-25T00:00:00Z', 'updatedAt' => '2026-11-25T00:00:00Z'}
+      if version == 2
+        key = {'workspace' => entry['root'], 'slug' => 'one', 'incarnation' => 'c' * 64, 'rootThreadId' => 'root-one', 'member' => 'implementer0', 'originalThreadId' => 'member-one'}
+        o.merge!('strategy' => 'fork-v2', 'worker' => key, 'expectedRevision' => 0, 'sourceModel' => 'fixture-model', 'sourceReasoningEffort' => 'low')
+        o['target'] = 'openai' if selection_only
+      end
       state = {'schema' => 2, 'workspace' => entry['name'], 'root' => entry['root'], 'socket' => socket, 'active' => 'openai', 'sessions' => {}, 'receipts' => {}, 'operation' => o}
       host.send(:provider_locked, entry) { host.send(:provider_write_state, entry, state) }
       raw = File.binread(host.send(:provider_state_path, entry))
@@ -76,10 +81,16 @@ class WorkspaceHostTest
       end
       candidate = host.send(:provider_fork_origin_reservation, state, participants.map { |p| p['current'] })
       candidate['operation'] = o.merge('phase' => 'applying', 'stage' => 'preparing', 'snapshot' => path)
-      proof = {'schema' => 1, 'strategy' => 'fork-v1', 'operationId' => operation, 'workspace' => entry['name'], 'root' => entry['root'], 'socket' => socket,
+      proof = {'schema' => version, 'strategy' => o.fetch('strategy'), 'operationId' => operation, 'workspace' => entry['name'], 'root' => entry['root'], 'socket' => socket,
         'sourcePackage' => '/nix/store/frozen-package', 'catalogDigest' => 'a' * 64, 'previousStateDigest' => Digest::SHA256.hexdigest(raw),
         'socketIdentity' => 'synthetic-generation', 'rosters' => {'one' => {'rootThreadId' => 'root-one', 'incarnation' => 'c' * 64, 'revision' => 0, 'bindingOriginSchema'=>1}},
         'state' => candidate, 'selection' => {'scope' => 'session', 'session' => 'one', 'provider' => 'pool'}, 'sessions' => ['one'], 'participants' => participants}
+      if version == 2
+        proof['selection'] = {'scope' => 'worker', 'session' => 'one', 'provider' => o['target'], 'worker' => o['worker']}
+        proof['origins'] = participants
+        proof['participants'] = selection_only ? [] : [participants[1]]
+        proof['unchanged'] = selection_only ? [participants[1]] : []
+      end
       bytes = JSON.generate(proof)
       host.send(:atomic_private_file, path, bytes)
       yield host, entry, operation, path, Digest::SHA256.hexdigest(bytes), proof
@@ -91,9 +102,79 @@ class WorkspaceHostTest
     %w[manifest authority].each { |kind| host.send(:provider_fork_project, entry, operation, path, digest, 'one', kind) {} }
   end
 
+  def test_worker_fork_writer_reserves_siblings_and_recovers_exact_seal
+    [false, true].each do |selection_only|
+      with_fork_provider(version: 2, selection_only:) do |host, entry, operation, path, digest, source|
+        verified_digest = verified_fork_fixture(host, entry, operation, path, digest, source)
+        original, = host.send(:provider_fork_state, entry)
+        assert_equal 4, original['schema']
+        assert_equal %w[member-one root-one], original['bindings']['one']['conversations'].keys.sort
+        assert_equal({}, original['workers'])
+        once = true
+        host.after_write = ->(p, _) { if once && p.end_with?('.evidence'); once = false; raise 'seal-before-state'; end }
+        assert_raises(RuntimeError) { host.send(:provider_fork_commit, entry, operation, path + '.verified', verified_digest) }
+        assert_equal original['bindings'], host.send(:provider_fork_state, entry).first['bindings']
+        seal = File.binread(path + '.evidence')
+        committed = host.send(:provider_fork_commit, entry, operation, path + '.verified', verified_digest)
+        assert_equal seal, File.binread(path + '.evidence')
+        assert_equal 2, committed['bindingRevision']
+        assert_equal 'openai', committed['active']
+        assert_equal({}, committed['sessions'])
+        assert_equal original['bindings']['one']['conversations']['root-one'], committed['bindings']['one']['conversations']['root-one']
+        key = source['selection']['worker']
+        assert_equal selection_only ? 'openai' : 'pool', DevWorkspaceHost::ProviderBindings.worker_override(committed, key)
+        assert_equal selection_only ? 'member-one' : 'member-one-child', committed['bindings']['one']['conversations']['member-one']['threadId']
+        evidence = JSON.parse(seal)
+        assert_equal 2, evidence['schema']
+        assert_equal selection_only ? 0 : 1, evidence['participants'].length
+        %w[authority recovery terminal].each { |kind| host.send(:provider_fork_project, entry, operation, path, digest, 'one', kind) {} }
+        assert_equal 'applied', host.send(:provider_fork_state, entry).first.dig('operation', 'phase')
+        if selection_only
+          assert_equal original['bindings']['one']['conversations'], committed['bindings']['one']['conversations']
+        else
+          targets = DevWorkspaceHost::ProviderBindings.receipt_targets(committed, key, true, ->(_) { seal })
+          assert_equal %w[member-one-child member-one], targets.map { |r| r['threadId'] }
+        end
+      end
+    end
+  end
+
+  def test_worker_state_requires_forward_compatible_package
+    with_fork_provider(version: 2) do |host, entry, operation, path, digest, source|
+      verified_digest = verified_fork_fixture(host, entry, operation, path, digest, source)
+      host.send(:provider_fork_commit, entry, operation, path + '.verified', verified_digest)
+      %w[authority recovery terminal].each { |kind| host.send(:provider_fork_project, entry, operation, path, digest, 'one', kind) {} }
+      package = make_package(File.dirname(entry['root']), 'worker-binding-target')
+      contract_path = File.join(package, 'share/workspace-portal/runtime-contract.json')
+      contract = JSON.parse(File.read(contract_path)).merge('codexProviderScopedStateSchema' => 2, 'codexProviderScopedTransitionPolicy' => 1,
+        'codexProviderBindingStateSchema' => 3, 'codexProviderForkTransitionPolicy' => 1, 'codexRuntimeAuthoritySchema' => 3)
+      File.write(contract_path, JSON.generate(contract))
+      assert_raises(DevWorkspaceHost::Error) { host.send(:require_compatible_provider_state!, package) }
+      contract.merge!('codexProviderBindingStateSchema' => 4, 'codexProviderForkTransitionPolicy' => 2, 'codexRuntimeAuthoritySchema' => 4)
+      File.write(contract_path, JSON.generate(contract))
+      host.send(:require_compatible_provider_state!, package)
+    end
+  end
+
+  def test_worker_schema_empty_workspace_selection_advances_cas_once
+    with_scoped_provider_host(host_class: ForkProviderTestHost) do |host, entry|
+      state = {'schema' => 4, 'workspace' => entry['name'], 'root' => entry['root'], 'socket' => host.send(:instance_runtime, entry).fetch(:codex),
+        'active' => 'openai', 'bindingRevision' => 1, 'bindings' => {}, 'workers' => {}}
+      host.send(:provider_locked, entry) { host.send(:provider_write_state, entry, state) }
+      operation = {'id' => 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'target' => 'pool', 'catalogDigest' => 'a' * 64,
+        'createdAt' => '2026-12-02T00:00:00Z', 'updatedAt' => '2026-12-02T00:00:00Z'}
+      selection = {'scope' => 'workspace', 'provider' => 'pool'}
+      first = host.send(:provider_fork_selection_only, entry, operation, selection, [])
+      assert_equal [4, 2, 'pool'], first.values_at('schema', 'bindingRevision', 'active')
+      assert_equal first, host.send(:provider_fork_selection_only, entry, operation, selection, [])
+      operation = operation.merge('id' => 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb')
+      assert_equal 3, host.send(:provider_fork_selection_only, entry, operation, selection, [])['bindingRevision']
+    end
+  end
+
   def verified_fork_fixture(host, entry, operation, path, digest, source)
     reserve_fork_fixture(host, entry, operation, path, digest)
-    host.send(:provider_fork_first_intent, entry, operation, path, digest)
+    host.send(:provider_fork_first_intent, entry, operation, path, digest) unless source.fetch('participants').empty?
     journal = JSON.parse(File.binread(path + '.journal'))
     proofs = journal['participants'].map do |p|
       p['state'], p['childThreadId'] = 'verified', p['sourceThreadId'] + '-child'
@@ -888,9 +969,9 @@ end
 class WorkspaceHostTest
   def test_creation_writers_preserve_sealed_state_and_refuse_changed_package_or_owner
     original_contract = DevWorkspaceHost::RUNTIME_CONTRACT
-    required = {'codexProviderBindingStateSchema' => 3, 'codexProviderForkTransitionPolicy' => 1, 'codexRuntimeAuthoritySchema' => 3}
+    required = {'codexProviderBindingStateSchema' => 4, 'codexProviderForkTransitionPolicy' => 2, 'codexRuntimeAuthoritySchema' => 4}
     faults = %w[explicit inherited generation committing scope selection-incarnation binding-incarnation selection-root selection-provider]
-    required.each_key { |key| [nil, 'wrong', 3.0].each { |value| faults << [key, value] } }
+    required.each { |key, expected| [nil, 'wrong', expected.to_f].each { |value| faults << [key, value] } }
     faults.each do |fault|
       with_fork_provider do |host, entry, operation, path, digest, source|
         verified_digest = verified_fork_fixture(host, entry, operation, path, digest, source)

@@ -719,7 +719,7 @@ func TestAssignmentUsesConfiguredMemberSettings(t *testing.T) {
 // authority primitive. Native creation/bootstrap/name and the unchanged catalog
 // subprocess are doubled; the real paired binding codec validates its state.
 func TestBoundMemberRegistrationComposition(t *testing.T) {
-	for _, fault := range []string{"none", "lost-ack", "state-before-authority", "stale-roster", "changed-proof", "wrong-package", "capability-off", "committing-fence", "missing-resume-owner"} {
+	for _, fault := range []string{"none", "worker-default", "lost-ack", "state-before-authority", "stale-roster", "changed-proof", "wrong-package", "capability-off", "committing-fence", "missing-resume-owner"} {
 		t.Run(fault, func(t *testing.T) {
 			store, err := NewStore(t.TempDir(), t.TempDir())
 			if err != nil {
@@ -745,6 +745,40 @@ func TestBoundMemberRegistrationComposition(t *testing.T) {
 			var original codexproviders.State
 			if err := json.Unmarshal(stateBytes, &original); err != nil {
 				t.Fatal(err)
+			}
+			if fault == "worker-default" {
+				original.Schema = 4
+				original.Workers = map[string]codexproviders.WorkerSelection{}
+				binding := original.Bindings["bound"]
+				lead := binding.Conversations["origin-root"]
+				lead.Provider = "pool"
+				binding.Conversations["origin-root"] = lead
+				original.Bindings["bound"] = binding
+				key := codexproviders.BindingKey{Workspace: store.workspace, Slug: "bound", Incarnation: binding.Incarnation, RootThreadID: "origin-root", Member: "lead", OriginalThreadID: "origin-root"}
+				original.Workers[codexproviders.WorkerSelectionID(key)] = codexproviders.WorkerSelection{Key: key, Provider: "pool"}
+				data, _ := json.Marshal(original)
+				if err := os.WriteFile(statePath, data, 0600); err != nil {
+					t.Fatal(err)
+				}
+				path := filepath.Join(store.workspace, "work", "bound", "portal.yml")
+				data, _ = os.ReadFile(path)
+				text := strings.Replace(string(data), "schema: 6", "schema: 7", 1)
+				text = strings.Replace(text, "binding_schema: 3", "binding_schema: 4", 1)
+				if err := os.WriteFile(path, []byte(text), 0600); err != nil {
+					t.Fatal(err)
+				}
+				data, _ = os.ReadFile(authorityPath)
+				var a session.RuntimeAuthority
+				json.Unmarshal(data, &a)
+				a.Schema = 4
+				data, _ = json.Marshal(a)
+				if err := os.WriteFile(authorityPath, data, 0600); err != nil {
+					t.Fatal(err)
+				}
+				data = []byte(`{"schema":1,"initialProvider":"openai","providers":[{"id":"openai","label":"OpenAI","kind":"subscription"},{"id":"pool","label":"Pool","kind":"codex-lb","baseURL":"https://pool.invalid/v1","tokenFile":"/private/token"}]}`)
+				if err := os.WriteFile(os.Getenv("DEV_WORKSPACES_CODEX_PROVIDERS"), data, 0600); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if fault == "committing-fence" {
 				original.Operation = &codexproviders.Operation{ID: "dddddddd-dddd-4ddd-8ddd-dddddddddddd", Target: "openai", CatalogDigest: strings.Repeat("d", 64), Strategy: "fork-v1", Phase: "applying", Stage: "committing", Sessions: []string{"other"}, Roots: map[string]string{"other": "other-root"}, Blockers: []string{}, CreatedAt: "2026-11-25T00:00:00Z", UpdatedAt: "2026-11-25T00:00:00Z"}
@@ -790,9 +824,9 @@ func TestBoundMemberRegistrationComposition(t *testing.T) {
 				delete(contract, "codexProviderForkTransitionPolicy")
 				delete(contract, "codexRuntimeAuthoritySchema")
 			} else {
-				contract["codexProviderBindingStateSchema"] = 3
-				contract["codexProviderForkTransitionPolicy"] = 1
-				contract["codexRuntimeAuthoritySchema"] = 3
+				contract["codexProviderBindingStateSchema"] = 4
+				contract["codexProviderForkTransitionPolicy"] = 2
+				contract["codexRuntimeAuthoritySchema"] = 4
 			}
 			b, _ = json.Marshal(contract)
 			if err := os.WriteFile(filepath.Join(pkg, "share/workspace-portal/runtime-contract.json"), b, 0600); err != nil {
@@ -910,7 +944,7 @@ exit h.run('workspace-host',ARGV)
 				}
 			}
 			recoverable := fault == "lost-ack" || fault == "state-before-authority"
-			if fault != "none" {
+			if fault != "none" && fault != "worker-default" {
 				if err == nil || len(client.bootstrapCalls) != 0 {
 					t.Fatalf("fault dispatched bootstrap: %v %#v", err, client.bootstrapCalls)
 				}
@@ -947,6 +981,9 @@ exit h.run('workspace-host',ARGV)
 			}
 			if _, e = store.ResolveConversation("bound", "origin-root", "implementer1", "known-member"); e != nil {
 				t.Fatal("ready registered member unavailable", e)
+			}
+			if fault == "worker-default" && (state.Bindings["bound"].Conversations["known-member"].Provider != "openai" || client.creatingResumes[0].Provider != "openai" || len(state.Workers) != 1) {
+				t.Fatal("new worker inherited lead individual choice", state, client.creatingResumes)
 			}
 			if len(client.creatingResumes) != 1 || client.creatingResumes[0].RosterRevision != roster.Revision-1 || client.creatingResumes[0].ExpectedRevision != 3 || client.creatingResumes[0].Key.OriginalThreadID != "known-member" {
 				t.Fatal("creating resume reused pre-bootstrap roster proof", client.creatingResumes, roster)
@@ -3420,7 +3457,7 @@ func TestBoundForkCaptureFreezesOriginalAndNativeSources(t *testing.T) {
 			if err := os.MkdirAll(filepath.Dir(contract), 0700); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(contract, []byte(`{"codexProviderBindingStateSchema":3,"codexProviderForkTransitionPolicy":1,"codexRuntimeAuthoritySchema":3}`), 0600); err != nil {
+			if err := os.WriteFile(contract, []byte(`{"codexProviderBindingStateSchema":4,"codexProviderForkTransitionPolicy":2,"codexRuntimeAuthoritySchema":4}`), 0600); err != nil {
 				t.Fatal(err)
 			}
 			destinationCwd := filepath.Join(store.workspace, "work", "destination")

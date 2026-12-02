@@ -121,7 +121,7 @@ module DevWorkspaceHost
       end
       raw = read_private_json_file!(path, 'workspace provider state', maximum: 1024 * 1024)
       data = JSON.parse(raw)
-      if data.is_a?(Hash) && (data['schema'] == 3 || data.key?('bindings') || data.key?('bindingRevision') || data.dig('operation', 'strategy') == 'fork-v1')
+      if data.is_a?(Hash) && (data['schema'] >= 3 || data.key?('bindings') || data.key?('bindingRevision') || DevWorkspaceHost::ProviderBindings.fork_strategy?(data.dig('operation', 'strategy')))
         catalog ||= provider_catalog
         data = JSON.parse(JSON.generate(ProviderBindings.decode_binding_state(raw, workspace: entry.fetch('name'), root: entry.fetch('root'),
           socket: instance_runtime(entry).fetch(:codex), catalog: catalog.fetch('catalog'))))
@@ -167,7 +167,7 @@ module DevWorkspaceHost
       if (operation = data['operation'])
         control_path = File.join(provider_directory(entry), "#{operation.fetch('id')}.control.json")
         if File.exist?(control_path)
-          control = if data['schema'] == 3 || operation['strategy'] == 'fork-v1'
+          control = if data['schema'] >= 3 || ProviderBindings.fork_strategy?(operation['strategy'])
                       provider_fork_control(entry, operation.fetch('id'))
                     else
                       JSON.parse(read_private_json_file!(control_path, 'provider control', maximum: 4096))
@@ -227,14 +227,14 @@ module DevWorkspaceHost
       return require_provider_admission!(entry) unless File.exist?(provider_state_path(entry))
 
       state, = provider_fork_state(entry)
-      return require_provider_admission!(entry) unless state['schema'] == 3
+      return require_provider_admission!(entry) unless state['schema'] >= 3 || provider_worker_requirement?(entry)
 
       source = preselection_session_package
       unless profile_selects_package?(source) && [File.realpath(source), File.realpath(target)].include?(File.realpath(package_root))
         raise Error, 'workspace package transition source generation changed'
       end
       contract = parse_strict_json_object(File.binread(File.join(target, 'share/workspace-portal/runtime-contract.json'), 64 * 1024 + 1), 'provider contract', 64 * 1024)
-      require_codex_binding_contract!(contract)
+      require_codex_binding_contract!(contract, worker: provider_worker_requirement?(entry))
       if %w[applying recovery-required].include?(state.dig('operation', 'phase'))
         raise Error, 'workspace provider transition is reserved; wait or run workspace-host provider recover'
       end
@@ -255,7 +255,7 @@ module DevWorkspaceHost
       return unless binding_required || scoped_creations || registry.entries.any? { |entry| File.exist?(provider_state_path(entry)) }
       path = File.join(package, 'share/workspace-portal/runtime-contract.json')
       data = parse_strict_json_object(File.binread(path, 64 * 1024 + 1), 'provider contract', 64 * 1024)
-      require_codex_binding_contract!(data) if binding_required
+      require_codex_binding_contract!(data, worker: registry.entries.any? { |entry| provider_worker_requirement?(entry) }) if binding_required
       required = binding_required || scoped_creations || registry.entries.any? { |entry| File.exist?(provider_state_path(entry)) && provider_state(entry)['schema'] == 2 } ? 2 : 1
       supported = if required == 2
                     data['codexProviderScopedStateSchema'] == 2 && data['codexProviderScopedTransitionPolicy'] == 1
@@ -274,10 +274,22 @@ module DevWorkspaceHost
       raise Error, 'target workspace package has no supported Codex provider contract'
     end
 
-    def require_codex_binding_contract!(contract)
-      expected = {'codexProviderBindingStateSchema' => 3, 'codexProviderForkTransitionPolicy' => 1, 'codexRuntimeAuthoritySchema' => 3}
-      unless expected.all? { |key, value| contract[key].is_a?(Integer) && contract[key] == value }
+    def require_codex_binding_contract!(contract, worker: false)
+      fields = %w[codexProviderBindingStateSchema codexProviderForkTransitionPolicy codexRuntimeAuthoritySchema]
+      supported = worker ? [[4, 2, 4]] : [[3, 1, 3], [4, 2, 4]]
+      unless supported.include?(contract.values_at(*fields)) && fields.all? { |key| contract[key].is_a?(Integer) }
         raise Error, 'target workspace package cannot preserve Codex conversation bindings'
+      end
+    end
+
+    def provider_worker_requirement?(entry)
+      if File.exist?(provider_state_path(entry))
+        raw = read_private_json_file!(provider_state_path(entry), 'provider worker state', maximum: ProviderBindings::STATE_LIMIT)
+        state = JSON.parse(raw, object_class: ProviderBindings::UniqueObject)
+        return true if state['schema'] == 4 || state.dig('operation', 'strategy') == 'fork-v2' || state.fetch('receipts', {}).values.any? { |r| r['worker'] }
+      end
+      %w[work archive].any? do |area|
+        Dir[File.join(entry.fetch('root'), area, '*', 'portal.yml')].any? { |path| read_portal_manifest(path)['schema'] == 7 }
       end
     end
 
@@ -286,7 +298,7 @@ module DevWorkspaceHost
       if File.exist?(provider_state_path(entry))
         raw = read_private_json_file!(provider_state_path(entry), 'provider state', maximum: ProviderBindings::STATE_LIMIT)
         state = JSON.parse(raw, object_class: ProviderBindings::UniqueObject, create_additions: false)
-        if state['schema'] == 3 || state.dig('operation', 'strategy') == 'fork-v1'
+        if state['schema'] >= 3 || ProviderBindings.fork_strategy?(state.dig('operation', 'strategy')) || state.fetch('receipts', {}).values.any? { |r| r['worker'] }
           provider_fork_state(entry) # The marker never repairs an invalid state.
           required = true
         end
@@ -335,7 +347,7 @@ module DevWorkspaceHost
       state.fetch('operation')['blockers'] = []
     end
 
-    def provider_helper(entry, action, snapshot: nil, target: nil, socket: nil)
+    def provider_helper(entry, action, snapshot: nil, target: nil, socket: nil, include_hidden: false)
       arguments = [
         'codex-provider', action, '--workspace', entry.fetch('root'),
         '--state-root', @state, '--socket', socket || instance_runtime(entry).fetch(:codex),
@@ -343,6 +355,7 @@ module DevWorkspaceHost
       ]
       arguments.concat(['--snapshot', snapshot]) if snapshot
       arguments.concat(['--target', target]) if target
+      arguments << '--include-hidden' if include_hidden
       output = capture_env!(codex_environment(entry), File.join(package_root, 'bin/workspace-portal'), *arguments)
       raise Error, 'provider helper response exceeds bounds' if output.bytesize > 16 * 1024 * 1024
       JSON.parse(output)
@@ -470,7 +483,7 @@ module DevWorkspaceHost
           provider_worker_pause
           next
         end
-        if operation['strategy'] == 'fork-v1'
+        if ProviderBindings.fork_strategy?(operation['strategy'])
           provider_fork_run_helper(entry, operation)
           provider_worker_pause
           next

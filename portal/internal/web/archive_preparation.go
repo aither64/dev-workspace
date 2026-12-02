@@ -197,7 +197,7 @@ func ValidateArchivePreparationRead(workspace, stateRoot string, expected Archiv
 	if summary.Archived || summary.Codex.ThreadID != expected.OriginalRoot {
 		return errors.New("archive preparation original root changed")
 	}
-	if summary.Codex.BindingSchema == 3 {
+	if summary.Codex.BindingSchema >= 3 {
 		if expected.CodexTargets == nil || p.Thread != expected.CodexTargets.ThreadID {
 			return errors.New("archive preparation bound lead changed")
 		}
@@ -781,7 +781,7 @@ func (s *Server) requireArchivePreparationReadTarget(op lifecycleOperation, p ar
 	if summary.Archived || summary.Codex.ThreadID != "" && summary.Codex.SocketPath != s.config.CodexSocket {
 		return errors.New("archive lead identity changed")
 	}
-	if summary.Codex.BindingSchema == 3 {
+	if summary.Codex.BindingSchema >= 3 {
 		store, err := teamruntime.NewStore(s.config.UserStateRoot, s.config.Workspace)
 		if err != nil {
 			return err

@@ -35,7 +35,7 @@ func recoveryCommand(args []string) error {
 	origin := *thread
 	marked := false
 	var teams *teamruntime.Store
-	if summary, err := session.Find(*workspace, *slug); err == nil && summary.Codex.BindingSchema == 3 {
+	if summary, err := session.Find(*workspace, *slug); err == nil && summary.Codex.BindingSchema >= 3 {
 		marked = true
 		origin = summary.Codex.ThreadID
 		if summary.Codex.SocketPath != *socket {

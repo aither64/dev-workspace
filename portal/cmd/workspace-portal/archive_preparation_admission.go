@@ -137,13 +137,13 @@ func (a *archivePreparationAdmission) recheck() error {
 		authority.CodexClientVersion != summary.Codex.ClientVersion || summary.Codex.SocketPath != a.socket {
 		return errors.New("archive preparation ready authority changed")
 	}
-	if summary.Codex.BindingSchema == 3 {
-		if a.expected.CodexTargets == nil || authority.Schema != 3 || authority.TmuxIdentity != a.expected.CodexTargets.Incarnation || authority.CodexBindingRevision != a.expected.CodexTargets.Revision || authority.CodexActiveThreadID != a.expected.CodexTargets.ThreadID {
+	if summary.Codex.BindingSchema >= 3 {
+		if a.expected.CodexTargets == nil || authority.Schema != summary.Codex.BindingSchema || authority.TmuxIdentity != a.expected.CodexTargets.Incarnation || authority.CodexBindingRevision != a.expected.CodexTargets.Revision || authority.CodexActiveThreadID != a.expected.CodexTargets.ThreadID {
 			return errors.New("archive preparation binding authority changed")
 		}
 		data, err := os.ReadFile(filepath.Join(a.parent.options.packageRoot, "share/workspace-portal/runtime-contract.json"))
 		var contract map[string]json.RawMessage
-		if err != nil || session.DecodePiCreationJSON(data, &contract, 64<<10) != nil || string(contract["codexProviderBindingStateSchema"]) != "3" || string(contract["codexProviderForkTransitionPolicy"]) != "1" || string(contract["codexRuntimeAuthoritySchema"]) != "3" {
+		if err != nil || session.DecodePiCreationJSON(data, &contract, 64<<10) != nil || string(contract["codexProviderBindingStateSchema"]) != "4" || string(contract["codexProviderForkTransitionPolicy"]) != "2" || string(contract["codexRuntimeAuthoritySchema"]) != "4" {
 			return errors.New("archive preparation binding consumers are unavailable")
 		}
 	}
@@ -156,14 +156,14 @@ func (a *archivePreparationAdmission) recheck() error {
 	}
 	_, stateErr := os.Lstat(statePath)
 	catalog, err := codexproviders.ReadCatalog(codexproviders.CatalogPath())
-	if errors.Is(err, os.ErrNotExist) && errors.Is(stateErr, os.ErrNotExist) && summary.Codex.BindingSchema != 3 {
+	if errors.Is(err, os.ErrNotExist) && errors.Is(stateErr, os.ErrNotExist) && summary.Codex.BindingSchema < 3 {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
 	var state codexproviders.State
-	if summary.Codex.BindingSchema == 3 {
+	if summary.Codex.BindingSchema >= 3 {
 		state, err = codexproviders.ReadBindingState(a.stateRoot, name, a.workspace, a.socket, catalog)
 	} else {
 		state, err = codexproviders.ReadState(a.stateRoot, name, a.workspace, a.socket, catalog)
@@ -171,7 +171,7 @@ func (a *archivePreparationAdmission) recheck() error {
 	if err != nil {
 		return err
 	}
-	if summary.Codex.BindingSchema == 3 {
+	if summary.Codex.BindingSchema >= 3 {
 		binding, ok := state.Bindings[a.slug]
 		if !ok || binding.RootThreadID != a.expected.OriginalRoot {
 			return errors.New("archive preparation original binding changed")

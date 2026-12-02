@@ -1,0 +1,288 @@
+package web
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/aither64/codex-web/codex"
+	"github.com/aither64/codex-web/conversation"
+	"github.com/aither64/codex-web/conversation/backend"
+	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
+	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
+)
+
+type workerProviderTestCodex struct {
+	*browserContractCodex
+	actual codex.ThreadSettings
+}
+
+func (c *workerProviderTestCodex) ReadThreadSettings(context.Context, string) (codex.ThreadSettings, error) {
+	return c.actual, nil
+}
+
+func workerProviderFixture(t *testing.T) (*Server, *workerProviderTestCodex, codexWorkerProvider, backend.Identity) {
+	t.Helper()
+	s := newTestServer(t)
+	prepareInteractiveConversation(t, s, "example")
+	providerTestCatalog(t, s, "http://127.0.0.1:1")
+	c := &workerProviderTestCodex{browserContractCodex: &browserContractCodex{}, actual: codex.ThreadSettings{Model: "model-1", ReasoningEffort: "high"}}
+	s.config.Codex = c
+	var err error
+	s.conversation, err = conversation.NewHandler(conversation.Options{BasePath: "/codex", AllowedOrigins: s.trustedOrigins, Shutdown: s.stopping, Resolver: conversation.ResolverFunc(s.resolveConversation)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := codexWorkerProvider{server: s, slug: "example", address: "lead", identity: "example"}
+	return s, c, p, backend.Identity{ConversationID: "example"}
+}
+
+func TestWorkerProviderCASRejectsChangedSourceSettingsBeforeHostEffects(t *testing.T) {
+	s, c, p, id := workerProviderFixture(t)
+	ctx := context.Background()
+	source, err := p.ReadWorkerProvider(ctx, id)
+	if err != nil || source.ProviderID != "pool" || !source.Inherited || source.DefaultProviderID != "pool" || len(source.Revision) != 64 {
+		t.Fatal(source, err)
+	}
+	bin := filepath.Join(s.config.HostProfile, "bin")
+	if err := os.MkdirAll(bin, 0700); err != nil {
+		t.Fatal(err)
+	}
+	calls := filepath.Join(t.TempDir(), "calls")
+	if err := os.WriteFile(filepath.Join(bin, "workspace-host"), []byte("#!/bin/sh\nprintf '%s\\n' \"$@\" > '"+calls+"'\nexit 1\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	provider := "openai"
+	change := backend.WorkerProviderChange{OperationID: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", ExpectedRevision: source.Revision, ProviderID: &provider}
+	c.actual.ReasoningEffort = "medium"
+	_, err = p.ChangeWorkerProvider(ctx, id, change)
+	var disposition *backend.WorkerProviderError
+	if !errors.As(err, &disposition) || disposition.Code != "stale_revision" {
+		t.Fatal("changed effort admitted", err)
+	}
+	if _, err := os.Stat(calls); !os.IsNotExist(err) {
+		t.Fatal("stale source reached host", err)
+	}
+	source, err = p.ReadWorkerProvider(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	change.ExpectedRevision = source.Revision
+	_, _ = p.ChangeWorkerProvider(ctx, id, change)
+	data, err := os.ReadFile(calls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"provider", "request", s.config.WorkspaceName, "openai", change.OperationID, "--session", "example", "--worker", "lead", "--worker-identity", codexproviders.WorkerSelectionID(codexproviders.BindingKey{Workspace: s.config.Workspace, Slug: "example", Incarnation: strings.Repeat("a", 64), RootThreadID: "thread-1", Member: "lead", OriginalThreadID: "thread-1"}), "--expected-revision", "0", "--source-model", "model-1", "--source-reasoning-effort", "medium"}
+	if !reflect.DeepEqual(strings.Split(strings.TrimSpace(string(data)), "\n"), want) {
+		t.Fatal("host source/CAS tuple changed", string(data))
+	}
+}
+
+func TestWorkerProviderReceiptSeparatesIntentFromConfirmedProjection(t *testing.T) {
+	_, _, p, id := workerProviderFixture(t)
+	snapshot, err := p.snapshot(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opID := "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	receipt := codexproviders.RequestReceipt{Target: "openai", Worker: &snapshot.key, Session: "example", ExpectedRevision: 7, SourceModel: "model-1", SourceReasoningEffort: "high"}
+	snapshot.state.Receipts = map[string]codexproviders.RequestReceipt{opID: receipt}
+	snapshot.state.Operation = &codexproviders.Operation{ID: opID, Phase: "waiting"}
+	result, err := p.operation(context.Background(), id, opID, snapshot)
+	if err != nil || result.State != "waiting" || result.Applied != nil || result.Requested.ExpectedRevision != workerProviderRevision(snapshot.key, 7, "model-1", "high") || result.Requested.Model != nil || result.Requested.ReasoningEffort != nil {
+		t.Fatal(result, err)
+	}
+	snapshot.state.Operation.Phase = "applied"
+	result, err = p.operation(context.Background(), id, opID, snapshot)
+	if err != nil || result.State != "failed" || result.Reason != "operation_result_unavailable" || result.Applied != nil {
+		t.Fatal("requested provider was presented as applied", result, err)
+	}
+	snapshot.view.ProviderID, snapshot.view.Inherited = "openai", false
+	result, err = p.operation(context.Background(), id, opID, snapshot)
+	if err != nil || result.State != "completed" || result.Applied == nil {
+		t.Fatal(result, err)
+	}
+	snapshot.state.Operation.ID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+	result, err = p.operation(context.Background(), id, opID, snapshot)
+	if err != nil || result.Reason != "operation_superseded" || result.Applied != nil {
+		t.Fatal("superseded result fabricated projection", result, err)
+	}
+	other := receipt
+	key := *receipt.Worker
+	key.Incarnation = strings.Repeat("b", 64)
+	other.Worker = &key
+	snapshot.state.Receipts[opID] = other
+	if _, err := p.operation(context.Background(), id, opID, snapshot); err == nil {
+		t.Fatal("receipt from another incarnation was admitted")
+	}
+}
+
+func TestWorkerProviderDispatchDoesNotTakeConversationRuntimeLock(t *testing.T) {
+	s, _, _, _ := workerProviderFixture(t)
+	// An accepted host switch needs this exclusive lock. Resolution must remain
+	// possible so both receipt reads and exact-ID recovery can reach the host.
+	lock, err := session.LockRuntimeExclusiveContext(context.Background(), s.config.AuthorityDir, "example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	ctx, stop := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer stop()
+	target, err := s.resolveConversation(ctx, conversation.ResolveRequest{ID: "example", Operation: "worker-provider", Method: http.MethodPost, Mutation: true})
+	if err != nil || !target.Capabilities.WorkerProvider || target.WorkerProvider == nil || target.Release != nil {
+		t.Fatal(target.Capabilities, err)
+	}
+}
+
+func TestWorkerProviderHTTPHidesNativeIdentityAndRequiresTrustedOrigin(t *testing.T) {
+	s, _, _, _ := workerProviderFixture(t)
+	for _, path := range []string{"/codex/conversations/example/worker-provider", "/api/sessions/example/worker-provider"} {
+		response := httptest.NewRecorder()
+		s.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
+		var selection backend.WorkerProviderState
+		if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &selection) != nil || selection.ProviderID != "pool" {
+			t.Fatal(response.Code, response.Body.String())
+		}
+		for _, private := range []string{s.config.Workspace, "thread-1", "baseURL", "tokenFile", "app-server.sock"} {
+			if strings.Contains(response.Body.String(), private) {
+				t.Fatal("worker selection exposed native routing", private)
+			}
+		}
+	}
+	response := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/codex/conversations/example/worker-provider", strings.NewReader(`{}`))
+	request.Header.Set("Origin", "https://foreign.example.test")
+	s.Handler().ServeHTTP(response, request)
+	if response.Code != http.StatusForbidden {
+		t.Fatal("foreign provider change admitted", response.Code)
+	}
+}
+
+func TestWorkerProviderMixedWorkerReadsAndNewWorkerDefault(t *testing.T) {
+	s, _, p, id := workerProviderFixture(t)
+	ctx := context.Background()
+	initial, err := p.snapshot(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selected, err := filepath.EvalSymlinks(s.config.HostProfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.config.PackageRoot = selected
+	oldSocket, oldAuthorityDir := s.config.CodexSocket, s.config.AuthorityDir
+	bindingRuntime := filepath.Join(t.TempDir(), s.config.WorkspaceName)
+	s.config.CodexSocket = filepath.Join(bindingRuntime, "app-server.sock")
+	s.config.AuthorityDir = filepath.Join(bindingRuntime, "authority")
+	write := func(path string, value any) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		data, _ := json.Marshal(value)
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	manifestPath := filepath.Join(s.config.Workspace, "work/example/portal.yml")
+	data, _ := os.ReadFile(manifestPath)
+	manifest := strings.Replace(strings.Replace(string(data), oldSocket, s.config.CodexSocket, 1), "schema: 1", "schema: 7", 1)
+	manifest = strings.Replace(manifest, "  client_version:", "  binding_schema: 4\n  binding_origin_schema: 1\n  client_version:", 1)
+	if err := os.WriteFile(manifestPath, []byte(manifest), 0600); err != nil {
+		t.Fatal(err)
+	}
+	write(filepath.Join(selected, "share/workspace-portal/runtime-contract.json"), map[string]int{"codexProviderBindingStateSchema": 4, "codexProviderForkTransitionPolicy": 2, "codexRuntimeAuthoritySchema": 4})
+	authorityPath := filepath.Join(s.config.AuthorityDir, "example.json")
+	data, _ = os.ReadFile(filepath.Join(oldAuthorityDir, "example.json"))
+	var authority session.RuntimeAuthority
+	_ = json.Unmarshal(data, &authority)
+	authority.Schema, authority.CodexActiveThreadID, authority.CodexBindingRevision = 4, "thread-1", 1
+	authority.CodexSocketPath = s.config.CodexSocket
+	write(authorityPath, authority)
+	memberKey := initial.key
+	memberKey.Member, memberKey.OriginalThreadID = "implementer0", "member-origin"
+	state := initial.state
+	state.Socket = s.config.CodexSocket
+	state.Schema, state.BindingRevision = 4, 1
+	state.Bindings = map[string]codexproviders.SessionBinding{"example": {RootThreadID: "thread-1", Incarnation: initial.key.Incarnation, Revision: 1,
+		Conversations: map[string]codexproviders.ConversationBinding{"thread-1": {Member: "lead", ThreadID: "thread-1", Provider: "pool"}, "member-origin": {Member: "implementer0", ThreadID: "member-origin", Provider: "openai"}}}}
+	state.Workers = map[string]codexproviders.WorkerSelection{codexproviders.WorkerSelectionID(memberKey): {Key: memberKey, Provider: "openai"}}
+	statePath, _ := codexproviders.StatePath(s.config.UserStateRoot, s.config.WorkspaceName)
+	write(statePath, state)
+	store, err := teamruntime.NewStore(s.config.UserStateRoot, s.config.Workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Update(ctx, "example", "thread-1", true, func(roster *teamruntime.Roster) error {
+		roster.Members = []teamruntime.Member{{Address: "implementer0", Role: "implementer", Thread: "member-origin", State: "ready", Behavior: "general", Purpose: "general", Instructions: "Worker fixture.", Model: "model-1", Effort: "high", Access: "workspace_write", AddedAt: time.Now().UTC()}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for address, want := range map[string]string{"lead": "pool", "implementer0": "openai"} {
+		provider, err := s.providerForWorker("example", address)
+		if err != nil || provider != want {
+			t.Fatal(address, provider, err)
+		}
+	}
+	member := codexWorkerProvider{server: s, slug: "example", address: "implementer0", identity: "example~implementer0"}
+	view, err := member.ReadWorkerProvider(ctx, backend.Identity{ConversationID: member.identity})
+	if err != nil || view.ProviderID != "openai" || view.Inherited || view.DefaultProviderID != "pool" {
+		t.Fatal(view, err)
+	}
+	bin := filepath.Join(selected, "bin")
+	if err := os.MkdirAll(bin, 0700); err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\nprintf '[{\"model\":\"%s-model\"}]\\n' \"$4\"\n"
+	if err := os.WriteFile(filepath.Join(bin, "workspace-host"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	models, err := s.modelsForWorker(ctx, "example", "implementer0")
+	if err != nil || len(models) != 1 || models[0].Model != "openai-model" {
+		t.Fatal(models, err)
+	}
+	// An individual lead choice cannot become the default used to add workers.
+	delete(state.Workers, codexproviders.WorkerSelectionID(memberKey))
+	state.Workers[codexproviders.WorkerSelectionID(initial.key)] = codexproviders.WorkerSelection{Key: initial.key, Provider: "openai"}
+	binding := state.Bindings["example"]
+	row := binding.Conversations["thread-1"]
+	row.Provider = "openai"
+	binding.Conversations["thread-1"] = row
+	row = binding.Conversations["member-origin"]
+	row.Provider = "pool"
+	binding.Conversations["member-origin"] = row
+	state.Bindings["example"] = binding
+	write(statePath, state)
+	models, err = s.modelsForSession(ctx, "example", "")
+	if err != nil || len(models) != 1 || models[0].Model != "pool-model" {
+		t.Fatal("new-worker default followed lead override", models, err)
+	}
+}
+
+func TestWorkerProviderVersionReaderRequiresCompleteMatchingContract(t *testing.T) {
+	for _, test := range []struct {
+		binding, fork, authority, required int
+		allowed                            bool
+	}{
+		{3, 1, 3, 3, true}, {4, 2, 4, 3, true}, {4, 2, 4, 4, true}, {3, 1, 3, 4, false},
+		{4, 1, 4, 4, false}, {4, 2, 3, 4, false}, {3, 2, 4, 3, false},
+	} {
+		data, _ := json.Marshal(map[string]int{"codexProviderBindingStateSchema": test.binding, "codexProviderForkTransitionPolicy": test.fork, "codexRuntimeAuthoritySchema": test.authority})
+		var contract map[string]json.RawMessage
+		_ = json.Unmarshal(data, &contract)
+		if supportsProviderContract(contract, test.required) != test.allowed {
+			t.Fatal(test)
+		}
+	}
+}

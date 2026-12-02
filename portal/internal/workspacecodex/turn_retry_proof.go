@@ -144,6 +144,9 @@ func (b retryBackend) Check(ctx context.Context, scope turnretry.Scope, proof tu
 	if state.Binding == nil || state.Epoch != proof.Epoch || state.Binding.Epoch != state.Epoch || state.Binding.Digest != proof.BindingDigest || !proof.Proven {
 		return turnretry.ErrMissingProof
 	}
+	if proof.Origin == "provider-fallback" {
+		return b.client.checkFallbackDestination(ctx, scope, proof, state)
+	}
 	epoch, err := session.SocketIdentity(scope.Socket)
 	if err != nil || epoch != proof.SocketIdentity || !b.client.allowImplicitResume(scope.Thread) {
 		return errors.New("retry execution permission is held")

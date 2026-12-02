@@ -76,7 +76,7 @@ func ResolveLead(workspace, thread string) (Owner, error) {
 		}
 		matched = true
 		// A schema3 root is provenance, not positive legacy authority.
-		if summary.Codex.BindingSchema != 3 {
+		if summary.Codex.BindingSchema < 3 {
 			slug = summary.Slug
 		}
 	}
@@ -107,7 +107,7 @@ func (n NativeAuthority) Resolve(slug string) (Owner, error) {
 	if err != nil {
 		return Owner{}, err
 	}
-	if n.Socket == "" && summary.Codex.BindingSchema == 3 {
+	if n.Socket == "" && summary.Codex.BindingSchema >= 3 {
 		n.Socket = summary.Codex.SocketPath
 		if !canonicalPath(n.Socket) || filepath.Base(n.Socket) != "app-server.sock" || !codexproviders.ValidID(filepath.Base(filepath.Dir(n.Socket))) {
 			return Owner{}, errors.New("monitor binding locator changed")
@@ -123,7 +123,7 @@ func (n NativeAuthority) Resolve(slug string) (Owner, error) {
 		return Owner{}, err
 	}
 	owner.Socket, owner.SocketEpoch, owner.RuntimeSchema = n.Socket, epoch, authority.Schema
-	if summary.Codex.BindingSchema == 3 {
+	if summary.Codex.BindingSchema >= 3 {
 		if filepath.Base(n.Socket) != "app-server.sock" || !codexproviders.ValidID(filepath.Base(filepath.Dir(n.Socket))) {
 			return Owner{}, errors.New("monitor binding locator changed")
 		}
@@ -150,7 +150,7 @@ func (n NativeAuthority) Resolve(slug string) (Owner, error) {
 	if n.Provider != nil {
 		provider, providerErr := n.Provider(slug)
 		err = providerErr
-		if owner.RuntimeSchema == 3 && provider != owner.Provider {
+		if owner.RuntimeSchema >= 3 && provider != owner.Provider {
 			return Owner{}, errors.New("monitor current provider changed")
 		}
 		owner.Provider = provider

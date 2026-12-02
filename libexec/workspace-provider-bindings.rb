@@ -26,14 +26,16 @@ module DevWorkspaceHost
     CONVERSATION = {'member' => String, 'threadId' => String, 'provider' => String, 'operationId?' => String, 'evidenceDigest?' => String}.freeze
     SESSION = {'rootThreadId' => String, 'incarnation' => String, 'revision' => :uint, 'conversations' => [:map, CONVERSATION]}.freeze
     SELECTION = {'provider' => String, 'rootThreadId?' => String, 'creationId?' => String}.freeze
-    RECEIPT = {'target' => String, 'catalogDigest' => String, 'session?' => String, 'inherit?' => :bool}.freeze
+    GUARD = {'transitionId' => String, 'failedTurnId' => String, 'proofDigest' => String, 'retryEpoch' => :uint}.freeze
+    WORKER_FIELDS = {'worker?' => KEY, 'expectedRevision?' => :uint, 'model?' => String, 'reasoningEffort?' => String, 'sourceModel?' => String, 'sourceReasoningEffort?' => String, 'automatic?' => GUARD}.freeze
+    RECEIPT = {'target' => String, 'catalogDigest' => String, 'session?' => String, 'inherit?' => :bool}.merge(WORKER_FIELDS).freeze
     OP = {'id' => String, 'target' => String, 'catalogDigest' => String, 'phase' => String, 'blockers' => [:array, String], 'createdAt' => String, 'updatedAt' => String,
-          'snapshot?' => String, 'message?' => String, 'stage?' => String, 'previousActive?' => String, 'strategy?' => String, 'session?' => String, 'sessions?' => [:array, String], 'inherit?' => :bool, 'roots?' => [:map, String]}.freeze
-    STATE = {'schema' => Integer, 'workspace' => String, 'root' => String, 'socket' => String, 'active' => String, 'operation?' => OP, 'receipts?' => [:map, RECEIPT], 'sessions?' => [:map, SELECTION], 'bindingRevision?' => :uint, 'bindings?' => [:map, SESSION]}.freeze
+          'snapshot?' => String, 'message?' => String, 'stage?' => String, 'previousActive?' => String, 'strategy?' => String, 'session?' => String, 'sessions?' => [:array, String], 'inherit?' => :bool, 'roots?' => [:map, String]}.merge(WORKER_FIELDS).freeze
+    STATE = {'schema' => Integer, 'workspace' => String, 'root' => String, 'socket' => String, 'active' => String, 'operation?' => OP, 'receipts?' => [:map, RECEIPT], 'sessions?' => [:map, SELECTION], 'bindingRevision?' => :uint, 'bindings?' => [:map, SESSION], 'workers?' => [:map, {'key' => KEY, 'provider' => String}]}.freeze
     CURRENT = {'key' => KEY, 'bindingRequired' => :bool, 'expectedRevision' => :uint, 'provider' => String, 'socket' => String, 'eligible' => :bool}.freeze
     PARTICIPANT = {'key' => KEY, 'oldThreadId' => String, 'newThreadId' => String, 'oldProvider' => String, 'newProvider' => String, 'previousOperationId?' => String, 'previousEvidenceDigest?' => String}.freeze
     EVIDENCE = {'schema' => Integer, 'operationId' => String, 'workspace' => String, 'root' => String, 'socket' => String, 'previousBindingRevision' => :uint, 'committedBindingRevision' => :uint, 'snapshotDigest' => String, 'participants' => [:array, PARTICIPANT]}.freeze
-    SELECTION_CHANGE = {'scope' => String, 'session?' => String, 'provider' => String, 'inherit?' => :bool}.freeze
+    SELECTION_CHANGE = {'scope' => String, 'session?' => String, 'provider' => String, 'inherit?' => :bool, 'worker?' => KEY}.freeze
     FORK_PARTICIPANT = {'current' => CURRENT, 'sourceThreadId' => String, 'state' => String, 'childThreadId?' => String, 'verificationDigest?' => String}.freeze
     FORK_PROJECTION = %w[manifest authority recovery terminal].to_h { |key| [key, :bool] }.freeze
     FORK_JOURNAL = {'schema' => Integer, 'strategy' => String, 'operationId' => String, 'workspace' => String, 'root' => String, 'socket' => String,
@@ -95,12 +97,13 @@ module DevWorkspaceHost
 
     def validate_bindings(state, catalog:)
       shape!(state, STATE)
-      refuse! unless [1, 2, 3].include?(state['schema']) && id?(state['workspace']) && path?(state['root']) && path?(state['socket'])
+      refuse! unless [1, 2, 3, 4].include?(state['schema']) && id?(state['workspace']) && path?(state['root']) && path?(state['socket'])
       providers = catalog.fetch('providers').map { |p| p.fetch('id') }
       refuse!('provider unavailable') unless providers.include?(state['active'])
       receipts = state.fetch('receipts', {})
       refuse! if receipts.length > 2048
       receipts.each do |id, r|
+        validate_worker_intent(r.merge('id' => id), state['root'])
         refuse! unless OPERATION.match?(id) && id?(r['target']) && digest?(r['catalogDigest']) && (!r.key?('session') || id?(r['session'])) && (!r['inherit'] || r['session'])
       end
       selections = state.fetch('sessions', {})
@@ -110,17 +113,18 @@ module DevWorkspaceHost
       end
       if (o = state['operation'])
         refuse! unless id?(o['target']) && OPERATION.match?(o['id']) && digest?(o['catalogDigest']) && %w[waiting applying applied canceled failed recovery-required].include?(o['phase'])
-        if o['strategy'] == 'fork-v1'
+        if fork_strategy?(o['strategy'])
           validate_fork_operation(state)
         elsif o['strategy'] && !o['strategy'].empty?
-          refuse! unless [2, 3].include?(state['schema']) && o['strategy'] == 'scoped-v1' && (!o['session'] || id?(o['session']))
+          refuse! unless [2, 3, 4].include?(state['schema']) && o['strategy'] == 'scoped-v1' && (!o['session'] || id?(o['session']))
           reserved = %w[applying recovery-required].include?(o['phase'])
           refuse! unless (%w[accepted waiting-creation waiting-package].include?(o['stage']) && !reserved) || %w[quiescing preparing switching resuming restoring-terminals].include?(o['stage'])
           sessions, roots = o.fetch('sessions', []), o.fetch('roots', {})
           refuse! unless sessions.length <= 4096 && sessions.uniq == sessions && roots.length == sessions.length && (!o['inherit'] || o['session']) && (!o['session'] || sessions == [o['session']]) && sessions.all? { |slug| id?(slug) && thread?(roots[slug]) }
         end
       end
-      if state['schema'] != 3
+      validate_workers(state, catalog: catalog)
+      if state['schema'] < 3
         refuse!('legacy state has binding fields') if state.key?('bindings') || state.key?('bindingRevision')
         return true
       end
@@ -147,10 +151,16 @@ module DevWorkspaceHost
     def validate_fork_operation(state)
       o = state.fetch('operation')
       sessions, roots = o.values_at('sessions', 'roots')
-      refuse!('invalid fork operation scope') unless [2, 3].include?(state['schema']) && o['strategy'] == 'fork-v1' &&
+      refuse!('invalid fork operation scope') unless [2, 3, 4].include?(state['schema']) && fork_strategy?(o['strategy']) &&
         OPERATION.match?(o['id']) && id?(o['target']) && digest?(o['catalogDigest']) && sessions.is_a?(Array) && sessions.length <= 4096 &&
         sessions.sort == sessions && sessions.uniq == sessions && roots.is_a?(Hash) && roots.keys.sort == sessions &&
         sessions.all? { |slug| id?(slug) && thread?(roots[slug]) } && (!o['session'] || sessions == [o['session']]) && (!o['inherit'] || o['session'])
+      if o['strategy'] == 'fork-v1'
+        refuse!('legacy fork has worker fields') unless (o.keys & WORKER_FIELDS.keys.map { |k| k.delete_suffix('?') }).empty?
+      else
+        validate_worker_intent(o, state['root'])
+        refuse!('invalid worker fork scope') unless (state['schema'] == 4 || o['phase'] == 'waiting') && (!o['worker'] || key?(o['worker']) && o['worker']['workspace'] == state['root'] && o['worker']['slug'] == o['session'] && o['roots'][o['session']] == o['worker']['rootThreadId']) && (!(o['model'] || o['reasoningEffort']) || o['worker'])
+      end
       waiting = %w[accepted waiting-creation waiting-package draining].include?(o['stage'])
       applying = %w[preparing forking verifying committing restoring-terminals].include?(o['stage'])
       refuse!('invalid fork operation stage') unless (waiting || applying) && (o['phase'] != 'waiting' || waiting) &&
@@ -164,13 +174,13 @@ module DevWorkspaceHost
       validate_bindings(source, catalog: catalog)
       o = source.fetch('operation')
       s = j['selection']
-      refuse!('fork journal identity differs from source reservation') unless o['strategy'] == 'fork-v1' && j['schema'] == 1 && j['strategy'] == o['strategy'] &&
+      refuse!('fork journal identity differs from source reservation') unless fork_strategy?(o['strategy']) && j['schema'] == fork_format(o['strategy']) && j['strategy'] == o['strategy'] &&
         j['operationId'] == o['id'] && j.values_at('workspace', 'root', 'socket') == source.values_at('workspace', 'root', 'socket') &&
         j['catalogDigest'] == o['catalogDigest'] && path?(j['sourcePackage']) && digest?(j['sourceSnapshotDigest']) &&
         j['reservationRevision'].positive? && j['reservationRevision'] == source['bindingRevision'] && j['sessions'] == o['sessions'] &&
         s['provider'] == o['target'] && s['session'] == o['session'] && (s['inherit'] == true) == (o['inherit'] == true) &&
-        %w[session workspace].include?(s['scope']) && (s['scope'] == 'session') == !o['session'].nil? &&
-        !j['participants'].empty? && j['projections'].keys.sort == j['sessions']
+        %w[session workspace worker].include?(s['scope']) && (s['scope'] != 'workspace') == !o['session'].nil? && s['worker'] == o['worker'] &&
+        (!j['participants'].empty? || o['strategy'] == 'fork-v2') && j['projections'].keys.sort == j['sessions']
       staged = source.merge('operation' => o.merge('stage' => j['stage'], 'phase' => 'applying'))
       validate_fork_operation(staged)
       keys, sources, children, verified, leads = [], {}, Hash.new(0), {}, {}
@@ -201,7 +211,7 @@ module DevWorkspaceHost
         session['conversations'].each { |original, c| refuse!('fork child aliases retained history') if verified[original] || verified[c['threadId']] }
       end
       refuse!('verified fork child aliases source or child') unless (sources.keys & verified.keys).empty? && verified.keys.all? { |id| children[id] == 1 }
-      refuse!('fork scope lacks lead') unless j['sessions'].all? { |slug| leads[slug] }
+      refuse!('fork scope lacks lead') unless (o['worker'] ? j['participants'].length <= 1 && (j['participants'].empty? || j['participants'][0]['current']['key'] == o['worker']) : o['strategy'] == 'fork-v2' || j['sessions'].all? { |slug| leads[slug] })
       j['projections'].each_value do |p|
         refuse!('fork projection order changed') if p['authority'] && !p['manifest'] || p['recovery'] && !p['authority'] ||
           p['terminal'] && !p['recovery'] || (p['recovery'] || p['terminal']) && j['stage'] != 'restoring-terminals'
@@ -224,7 +234,7 @@ module DevWorkspaceHost
       shape!(current, CURRENT)
       refuse!('current binding preconditions changed') unless current['eligible'] && current['socket'] == state['socket'] && id?(current['provider'])
       selection = state.fetch('sessions', {})[current['key']['slug']]
-      effective = selection && selection['rootThreadId'] == current['key']['rootThreadId'] ? selection['provider'] : state['active']
+      effective = worker_provider(state, current['key'])
       refuse!('current provider selection changed') unless effective == current['provider']
       c, revision = binding(state, current['key'])
       unless c
@@ -242,7 +252,7 @@ module DevWorkspaceHost
       refuse!('sealed evidence exceeds bounds') unless data.is_a?(String) && data.bytesize <= EVIDENCE_LIMIT
       refuse!('sealed evidence digest changed') unless Digest::SHA256.hexdigest(data) == digest
       e = parse(data, EVIDENCE_LIMIT, EVIDENCE)
-      refuse! unless e['schema'] == 1 && e['operationId'] == operation && OPERATION.match?(operation) && e.values_at('workspace', 'root', 'socket') == state.values_at('workspace', 'root', 'socket') && digest?(e['snapshotDigest']) && e['previousBindingRevision'] < UINT64_MAX && e['committedBindingRevision'] == e['previousBindingRevision'] + 1 && e['committedBindingRevision'] <= state['bindingRevision'] && !e['participants'].empty?
+      refuse! unless [1, 2].include?(e['schema']) && e['operationId'] == operation && OPERATION.match?(operation) && e.values_at('workspace', 'root', 'socket') == state.values_at('workspace', 'root', 'socket') && digest?(e['snapshotDigest']) && e['previousBindingRevision'] < UINT64_MAX && e['committedBindingRevision'] == e['previousBindingRevision'] + 1 && e['committedBindingRevision'] <= state['bindingRevision'] && (!e['participants'].empty? || e['schema'] == 2)
       keys, old, targets = [], {}, {}
       e['participants'].each do |p|
         k = p['key']
@@ -283,13 +293,137 @@ module DevWorkspaceHost
       end
     end
 
+    def fork_strategy?(strategy) = %w[fork-v1 fork-v2].include?(strategy)
+    def fork_format(strategy) = strategy == 'fork-v2' ? 2 : 1
+    def worker_selection_id(key)
+      # Match Go encoding/json's canonical field order and HTML/line escaping.
+      data = JSON.generate(KEY.keys.to_h { |name| [name, key.fetch(name)] }).gsub(/[<>&\u2028\u2029]/) { |c| format('\\u%04x', c.ord) }
+      Digest::SHA256.hexdigest(data)
+    end
+    def worker_override(state, key)
+      row = state.fetch('workers', {})[worker_selection_id(key)]
+      row && row['key'] == key ? row['provider'] : nil
+    end
+    def session_provider(state, key)
+      selection = state.fetch('sessions', {})[key['slug']]
+      selection && selection['rootThreadId'] == key['rootThreadId'] ? selection['provider'] : state['active']
+    end
+    def worker_provider(state, key) = worker_override(state, key) || session_provider(state, key)
+
+    def validate_worker_intent(o, root)
+      unless o['worker']
+        refuse!('worker intent has no original worker') unless (o.keys & (WORKER_FIELDS.keys.map { |k| k.delete_suffix('?') } - ['expectedRevision'])).empty? && o.fetch('expectedRevision', 0).zero?
+        return
+      end
+      key = o['worker']
+      refuse!('invalid worker settings intent') unless key?(key) && key['workspace'] == root && key['slug'] == o['session'] &&
+        thread?(o['sourceModel']) && thread?(o['sourceReasoningEffort']) && %w[model reasoningEffort].all? { |name| !o.key?(name) || thread?(o[name]) }
+      if (guard = o['automatic'])
+        refuse!('invalid automatic provider guard') unless guard['transitionId'] == o['id'] && thread?(guard['failedTurnId']) && digest?(guard['proofDigest']) && guard['retryEpoch'].positive? &&
+          o['model'] && o['reasoningEffort'] == o['sourceReasoningEffort']
+      end
+    end
+
+    def validate_workers(state, catalog:)
+      unless state['schema'] == 4
+        refuse!('legacy state has worker selections') if state.key?('workers')
+        return
+      end
+      rows = state['workers']
+      refuse!('invalid worker selection map') unless rows && rows.length <= 65_536
+      rows.each do |id, row|
+        key = row['key']
+        refuse!('worker selection identity changed') unless key?(key) && key['workspace'] == state['root'] && id == worker_selection_id(key)
+        current, = binding(state, key)
+        refuse!('worker selection binding missing') unless current
+        refuse!('worker provider unavailable') unless catalog['providers'].any? { |p| p['id'] == row['provider'] }
+      end
+    end
+
+    def prepare_worker_binding_commit(state, expected_revision:, participants:, updates:, selection:, evidence:, catalog:)
+      validate_bindings(state, catalog: catalog)
+      shape!(participants, [:array, CURRENT]); shape!(selection, SELECTION_CHANGE)
+      shape!(updates, [:array, {'key' => KEY, 'threadId' => String, 'provider' => String}])
+      refuse! unless state['schema'] == 4 && expected_revision == state['bindingRevision'] && expected_revision < UINT64_MAX &&
+        !participants.empty? && participants.length == updates.length && catalog['providers'].any? { |p| p['id'] == selection['provider'] }
+      worker, provider = selection.values_at('worker', 'provider')
+      case selection['scope']
+      when 'worker'
+        refuse! unless worker && selection['session'] == worker['slug'] && participants.length == 1 && participants.first['key'] == worker &&
+          (!selection['inherit'] || provider == session_provider(state, worker))
+      when 'session'
+        refuse! unless !worker && id?(selection['session']) && (!selection['inherit'] || provider == state['active'])
+      when 'workspace'
+        refuse! unless !worker && !selection.key?('session') && !selection['inherit']
+      else
+        refuse!
+      end
+      current, changes = {}, {}
+      participants.each do |p|
+        key = p['key']
+        refuse! if current.key?(key) || selection['scope'] != 'workspace' && key['slug'] != selection['session']
+        if selection['scope'] == 'workspace'
+          explicit = state.fetch('sessions', {})[key['slug']]
+          refuse! if worker_override(state, key) || explicit && explicit['rootThreadId'] == key['rootThreadId']
+        end
+        current[key] = resolve_current(state, p)
+      end
+      updates.each do |u|
+        key = u['key']; r = current[key]
+        refuse! unless r && !changes.key?(key) && thread?(u['threadId']) && u['provider'] == provider &&
+          (u['threadId'] != r['threadId'] || u['provider'] == r['provider'])
+        changes[key] = u
+      end
+      changed = changes.select { |key, u| u['threadId'] != current[key]['threadId'] }
+      candidate = JSON.parse(JSON.generate(state))
+      case selection['scope']
+      when 'worker'
+        id = worker_selection_id(worker)
+        selection['inherit'] ? candidate['workers'].delete(id) : candidate['workers'][id] = {'key' => worker, 'provider' => provider}
+      when 'session'
+        candidate['sessions'] ||= {}
+        selection['inherit'] ? candidate['sessions'].delete(selection['session']) : candidate['sessions'][selection['session']] = {'provider' => provider, 'rootThreadId' => participants.first['key']['rootThreadId']}
+        candidate['workers'].delete_if { |_, row| row['key']['slug'] == selection['session'] && row['key']['rootThreadId'] == participants.first['key']['rootThreadId'] }
+      when 'workspace'
+        candidate['active'] = provider
+      end
+      candidate['bindingRevision'] += 1
+      participants.each { |p| candidate['bindings'][p['key']['slug']]['revision'] = candidate['bindingRevision'] }
+      if changed.empty?
+        if evidence
+          seal = decode_evidence(candidate, evidence, JSON.parse(evidence)['operationId'], Digest::SHA256.hexdigest(evidence))
+          refuse! unless seal['schema'] == 2 && seal['participants'].empty? && seal['previousBindingRevision'] == expected_revision
+        end
+      else
+        refuse!('fork evidence missing') unless evidence
+        digest = Digest::SHA256.hexdigest(evidence)
+        operation = JSON.parse(evidence)['operationId']
+        seal = decode_evidence(candidate, evidence, operation, digest)
+        refuse! unless seal['previousBindingRevision'] == expected_revision && seal['participants'].length == changed.length
+        seen = []
+        seal['participants'].each do |p|
+          key = p['key']; r = current[key]; u = changed[key]
+          prior = state.dig('bindings', key['slug'], 'conversations', key['originalThreadId'])
+          refuse! unless r && u && !seen.include?(key) && p.values_at('oldThreadId', 'newThreadId', 'oldProvider', 'newProvider') ==
+            [r['threadId'], u['threadId'], r['provider'], u['provider']] &&
+            p.values_at('previousOperationId', 'previousEvidenceDigest') == prior.values_at('operationId', 'evidenceDigest')
+          seen << key
+          candidate['bindings'][key['slug']]['conversations'][key['originalThreadId']] = {'member' => key['member'], 'threadId' => u['threadId'],
+            'provider' => u['provider'], 'operationId' => operation, 'evidenceDigest' => digest}
+        end
+      end
+      validate_bindings(candidate, catalog: catalog)
+      candidate
+    end
+
     def prepare_binding_commit(state, expected_revision:, participants:, updates:, selection:, evidence: nil, catalog:)
+      return prepare_worker_binding_commit(state, expected_revision: expected_revision, participants: participants, updates: updates, selection: selection, evidence: evidence, catalog: catalog) if state['schema'] == 4 || selection['scope'] == 'worker'
       validate_bindings(state, catalog: catalog)
       shape!(expected_revision, :uint)
       shape!(participants, [:array, CURRENT])
       shape!(updates, [:array, {'key' => KEY, 'threadId' => String, 'provider' => String}])
       refuse! unless expected_revision == state.fetch('bindingRevision', 0) && !participants.empty? && participants.length == updates.length
-      shape!(selection, {'scope' => String, 'session?' => String, 'provider' => String, 'inherit?' => :bool})
+      shape!(selection, SELECTION_CHANGE)
       provider = selection['provider']
       refuse! unless catalog['providers'].any? { |p| p['id'] == provider } && %w[session workspace].include?(selection['scope']) && (selection['scope'] != 'session' || id?(selection['session'])) && (selection['scope'] != 'workspace' || !selection.key?('session') && !selection['inherit']) && (!selection['inherit'] || provider == state['active'])
       current, changes = {}, {}

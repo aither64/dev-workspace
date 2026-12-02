@@ -814,7 +814,7 @@ func TestBoundRootForkCLIJournalAndInheritedOwner(t *testing.T) {
 			if err := json.Unmarshal(data, &contract); err != nil {
 				t.Fatal(err)
 			}
-			contract["codexProviderBindingStateSchema"], contract["codexProviderForkTransitionPolicy"], contract["codexRuntimeAuthoritySchema"] = 3, 1, 3
+			contract["codexProviderBindingStateSchema"], contract["codexProviderForkTransitionPolicy"], contract["codexRuntimeAuthoritySchema"] = 4, 2, 4
 			encoded, _ := json.Marshal(contract)
 			write(filepath.Join(pkg, "share/workspace-portal/runtime-contract.json"), encoded, 0600)
 			write(filepath.Join(pkg, "share/dev-workspace/package.json"), []byte(`{"schema":1,"activationEnvironmentAliases":[],"routerSocket":"/run/test-router.sock","userNamespace":"dev-workspaces","agent_teams":{"managed":false}}`), 0600)
@@ -1552,7 +1552,7 @@ func testLifecycleComposition(t *testing.T, mode string) {
 	if err := json.Unmarshal(contractBytes, &contract); err != nil {
 		t.Fatal(err)
 	}
-	contract["codexProviderBindingStateSchema"], contract["codexProviderForkTransitionPolicy"], contract["codexRuntimeAuthoritySchema"] = 3, 1, 3
+	contract["codexProviderBindingStateSchema"], contract["codexProviderForkTransitionPolicy"], contract["codexRuntimeAuthoritySchema"] = 4, 2, 4
 	encoded, _ := json.Marshal(contract)
 	write(filepath.Join(pkg, "share/workspace-portal/runtime-contract.json"), encoded, 0600)
 	write(filepath.Join(pkg, "share/dev-workspace/package.json"), []byte(`{"schema":1,"activationEnvironmentAliases":[],"routerSocket":"/run/test-router.sock","userNamespace":"dev-workspaces","agent_teams":{"managed":false}}`), 0600)

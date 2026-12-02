@@ -124,7 +124,7 @@ const activity = (overrides = {}) => ({
         }
         if (operation === "pending" || operation === "queue") return json([]);
         if (operation === "reconcile") return json({ok: true});
-        if (operation === "activity") return json({currentState: "idle", workingMs: 30000, waitingMs: 10000, idleMs: 10000, coverageComplete: true, stateSinceMs: Date.now(), observedAtMs: Date.now()});
+        if (operation === "activity") return json({threadId: url.pathname.includes("~") ? "member-thread" : "thread-1", currentState: "idle", workingMs: 30000, waitingMs: 10000, idleMs: 10000, coverageComplete: true, stateSinceMs: Date.now(), observedAtMs: Date.now()});
         if (operation === "details") return json({repositoriesHTML: "", artifactsHTML: ""});
         return route.continue();
       };
@@ -389,7 +389,7 @@ const activity = (overrides = {}) => ({
       await expect(policyPanel).toBeVisible();
       await expect(policyPanel.getByRole("switch")).toHaveCount(2);
       await expect(policyPanel).toContainText("lead and all current and future retained team members");
-      const capacity = policyPanel.getByRole("switch", {name: /Retry capacity errors/});
+      const capacity = policyPanel.getByRole("switch", {name: /Capacity and usage/});
       const cyber = policyPanel.getByRole("switch", {name: /Retry cybersecurity errors/});
       await expect(capacity).toBeChecked();
       await capacity.focus(); await page.keyboard.press("Space");

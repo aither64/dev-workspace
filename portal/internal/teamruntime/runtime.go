@@ -741,7 +741,7 @@ func (store *Store) codexBindingContext(summary *session.Summary) (*codexprovide
 }
 
 func (store *Store) codexBindingState(summary *session.Summary) (*codexproviders.State, error) {
-	if summary.Codex.BindingSchema != 3 {
+	if summary.Codex.BindingSchema < 3 {
 		return nil, nil
 	}
 	socket := summary.Codex.SocketPath
@@ -756,6 +756,9 @@ func (store *Store) codexBindingState(summary *session.Summary) (*codexproviders
 	state, err := codexproviders.ReadBindingState(store.stateRoot, name, store.workspace, socket, catalog)
 	if err != nil {
 		return nil, err
+	}
+	if state.Schema < summary.Codex.BindingSchema {
+		return nil, errors.New("provider state cannot satisfy manifest binding version")
 	}
 	return &state, nil
 }
@@ -798,15 +801,14 @@ func (store *Store) historyConversationTargets(slug, root, member, original stri
 	if !ok {
 		return codexproviders.ResolvedBinding{}, nil, errors.New("history binding is missing")
 	}
-	current := codexproviders.CurrentBinding{Key: codexproviders.BindingKey{Workspace: store.workspace, Slug: slug, RootThreadID: root, Incarnation: b.Incarnation, Member: member, OriginalThreadID: original},
-		BindingRequired: true, ExpectedRevision: b.Revision, Provider: state.Provider(slug, root), Socket: summary.Codex.SocketPath, Eligible: true}
-	resolved, err := state.ResolveCurrent(current)
-	if err != nil {
-		return resolved, nil, err
-	}
-	targets, err := state.ReceiptTargets(current.Key, true, func(op string) ([]byte, error) {
+	key := codexproviders.BindingKey{Workspace: store.workspace, Slug: slug, RootThreadID: root, Incarnation: b.Incarnation, Member: member, OriginalThreadID: original}
+	targets, err := state.ReceiptTargets(key, true, func(op string) ([]byte, error) {
 		return codexproviders.ReadBindingEvidence(store.stateRoot, state.Workspace, op)
 	})
+	if err != nil || len(targets) == 0 {
+		return codexproviders.ResolvedBinding{}, nil, err
+	}
+	resolved := codexproviders.ResolvedBinding{Key: key, ThreadID: targets[0].ThreadID, Provider: targets[0].Provider, Revision: b.Revision, Socket: state.Socket}
 	return resolved, targets, err
 }
 
@@ -999,7 +1001,7 @@ func (store *Store) CaptureSourceFork(slug, root string) (*SourceFork, error) {
 	if err != nil || summary.Codex.ThreadID != root {
 		return nil, errors.New("fork source origin changed")
 	}
-	if summary.Codex.BindingSchema != 3 {
+	if summary.Codex.BindingSchema < 3 {
 		return nil, nil
 	}
 	if summary.Archived || session.RequireRetainedReady(summary, summary.Codex.SocketPath) != nil {
@@ -1920,14 +1922,14 @@ func (service Service) memberCreationMarked(slug, root string) (bool, error) {
 	if err != nil || summary.Archived || summary.Codex.ThreadID != root {
 		return false, errors.New("member creation session changed")
 	}
-	return summary.Codex.BindingSchema == 3, nil
+	return summary.Codex.BindingSchema >= 3, nil
 }
 
 // A creating row reserves identity only. It is never made an eligible current
 // execution principal to register or look up its provider.
 func (service Service) memberOriginContext(slug, root, address string, registered bool) (*codexproviders.State, session.RuntimeAuthority, Member, error) {
 	summary, err := session.Find(service.Store.workspace, slug)
-	if err != nil || summary.Archived || summary.Codex.BindingSchema != 3 || summary.Codex.ThreadID != root {
+	if err != nil || summary.Archived || summary.Codex.BindingSchema < 3 || summary.Codex.ThreadID != root {
 		return nil, session.RuntimeAuthority{}, Member{}, errors.New("member origin session changed")
 	}
 	state, authority, err := service.Store.codexBindingContext(summary)
@@ -1935,7 +1937,7 @@ func (service Service) memberOriginContext(slug, root, address string, registere
 		return nil, authority, Member{}, err
 	}
 	binding, ok := state.Bindings[slug]
-	if !ok || state.BlocksSession(slug, root) || authority.Schema != 3 || authority.State != "ready" ||
+	if !ok || state.BlocksSession(slug, root) || authority.Schema != summary.Codex.BindingSchema || authority.State != "ready" ||
 		authority.Workspace != service.Store.workspace || authority.CodexThreadID != root || authority.CodexSocketPath != summary.Codex.SocketPath ||
 		authority.TmuxIdentity != binding.Incarnation || binding.RootThreadID != root || authority.CodexActiveThreadID != binding.Conversations[root].ThreadID ||
 		authority.CodexBindingRevision > binding.Revision || (registered && authority.CodexBindingRevision != binding.Revision) {
@@ -1976,7 +1978,7 @@ func (service Service) registerMemberOrigin(ctx context.Context, slug, root, add
 	data, err := os.ReadFile(filepath.Join(selected, "share/workspace-portal/runtime-contract.json"))
 	var contract map[string]json.RawMessage
 	if err != nil || len(data) > 64<<10 || json.Unmarshal(data, &contract) != nil ||
-		string(contract["codexProviderBindingStateSchema"]) != "3" || string(contract["codexProviderForkTransitionPolicy"]) != "1" || string(contract["codexRuntimeAuthoritySchema"]) != "3" {
+		string(contract["codexProviderBindingStateSchema"]) != "4" || string(contract["codexProviderForkTransitionPolicy"]) != "2" || string(contract["codexRuntimeAuthoritySchema"]) != "4" {
 		return errors.New("member binding consumers are unavailable")
 	}
 	roster, err := service.Store.Load(slug, root)
@@ -2265,7 +2267,7 @@ func (service Service) RequireArchiveIdentitiesAll(ctx context.Context, slug, ro
 	}
 	cwd := filepath.Join(service.Store.workspace, "work", slug)
 	summary, summaryErr := session.Find(service.Store.workspace, slug)
-	if summaryErr == nil && summary.Codex.BindingSchema == 3 {
+	if summaryErr == nil && summary.Codex.BindingSchema >= 3 {
 		rows := roster
 		if rows == nil {
 			rows = &Roster{}
@@ -2524,7 +2526,7 @@ func (service Service) lifecycleMemberTargets(slug, root string, roster *Roster,
 		return nil, false, err
 	}
 	summary, err := session.Find(service.Store.workspace, slug)
-	if err != nil || summary.Codex.ThreadID != root || summary.Codex.BindingSchema != 3 {
+	if err != nil || summary.Codex.ThreadID != root || summary.Codex.BindingSchema < 3 {
 		return nil, false, errors.New("captured lifecycle original root changed")
 	}
 	state, err := service.Store.codexBindingState(summary)
@@ -3057,7 +3059,7 @@ func (service Service) Configure(ctx context.Context, slug, rootThreadID, addres
 		for _, member := range roster.Members {
 			if member.Address == address {
 				thread := member.Thread
-				if summary, findErr := session.Find(service.Store.workspace, slug); findErr == nil && summary.Codex.BindingSchema == 3 {
+				if summary, findErr := session.Find(service.Store.workspace, slug); findErr == nil && summary.Codex.BindingSchema >= 3 {
 					current, err := service.Store.ResolveConversation(slug, rootThreadID, address, member.Thread)
 					if err != nil {
 						return err
@@ -3120,7 +3122,7 @@ func (service Service) UpdateAccess(ctx context.Context, slug, rootThreadID, add
 			return nil
 		}
 		thread := member.Thread
-		if summary, findErr := session.Find(service.Store.workspace, slug); findErr == nil && summary.Codex.BindingSchema == 3 {
+		if summary, findErr := session.Find(service.Store.workspace, slug); findErr == nil && summary.Codex.BindingSchema >= 3 {
 			current, err := service.Store.ResolveConversation(slug, rootThreadID, address, member.Thread)
 			if err != nil {
 				return err
@@ -3214,7 +3216,7 @@ func (service Service) assignLocked(ctx context.Context, slug, rootThreadID, fro
 	// changes, and a known binding never enters legacy fresh-member replacement.
 	targetThread := target.Thread
 	var currentBinding *codexproviders.ResolvedBinding
-	if summary, findErr := session.Find(service.Store.workspace, slug); findErr == nil && summary.Codex.BindingSchema == 3 {
+	if summary, findErr := session.Find(service.Store.workspace, slug); findErr == nil && summary.Codex.BindingSchema >= 3 {
 		resolved, err := service.Store.ResolveConversation(slug, rootThreadID, to, target.Thread)
 		if err != nil {
 			return codex.SendReceipt{}, err
@@ -3401,7 +3403,7 @@ func (service Service) savedForkOwner(slug, root string, frozen *ForkSourceSnaps
 	}
 	data, err = os.ReadFile(filepath.Join(selected, "share/workspace-portal/runtime-contract.json"))
 	var contract map[string]json.RawMessage
-	if err != nil || session.DecodePiCreationJSON(data, &contract, 64<<10) != nil || string(contract["codexProviderBindingStateSchema"]) != "3" || string(contract["codexProviderForkTransitionPolicy"]) != "1" || string(contract["codexRuntimeAuthoritySchema"]) != "3" {
+	if err != nil || session.DecodePiCreationJSON(data, &contract, 64<<10) != nil || string(contract["codexProviderBindingStateSchema"]) != "4" || string(contract["codexProviderForkTransitionPolicy"]) != "2" || string(contract["codexRuntimeAuthoritySchema"]) != "4" {
 		return errors.New("saved fork consumers are unavailable")
 	}
 	summary, err := session.Find(service.Store.workspace, slug)

@@ -33,11 +33,14 @@ import (
 
 // The fork worker freezes one accepted operation and uses same-package writers.
 type providerForkSource struct {
-	Current        codexproviders.CurrentBinding   `json:"current"`
-	Thread         providerThread                  `json:"thread"`
-	Title          string                          `json:"title"`
-	History        providerForkHistory             `json:"history"`
-	BrowserRecords *web.ProviderForkBrowserRecords `json:"browserRecords"`
+	Automatic             *codexproviders.AutomaticGuard  `json:"automatic,omitempty"`
+	TargetModel           string                          `json:"targetModel,omitempty"`
+	TargetReasoningEffort string                          `json:"targetReasoningEffort,omitempty"`
+	Current               codexproviders.CurrentBinding   `json:"current"`
+	Thread                providerThread                  `json:"thread"`
+	Title                 string                          `json:"title"`
+	History               providerForkHistory             `json:"history"`
+	BrowserRecords        *web.ProviderForkBrowserRecords `json:"browserRecords"`
 }
 type providerForkHistory struct {
 	Turns []json.RawMessage `json:"turns"`
@@ -65,6 +68,8 @@ type providerForkSnapshot struct {
 	SocketIdentity      string                         `json:"socketIdentity"`
 	Rosters             map[string]providerForkRoster  `json:"rosters"`
 	Participants        []providerForkSource           `json:"participants"`
+	Origins             []providerForkSource           `json:"origins,omitempty"`
+	Unchanged           []providerForkSource           `json:"unchanged,omitempty"`
 }
 
 const providerForkSettingsEvidenceSuffix = ".settings-mismatch.json"
@@ -245,11 +250,12 @@ func retainProviderForkSettingsDiagnostic(path string, source providerForkSnapsh
 }
 
 type providerForkAdmission struct {
-	State     codexproviders.State
-	Authority string
-	Required  map[string]bool // Supplied by the owning manifest reader, never inferred from absence.
-	Currents  map[string]codexproviders.CurrentBinding
-	Rosters   map[string]providerForkRoster
+	State         codexproviders.State
+	Authority     string
+	Required      map[string]bool // Supplied by the owning manifest reader, never inferred from absence.
+	OriginThreads map[string]providerThread
+	Currents      map[string]codexproviders.CurrentBinding
+	Rosters       map[string]providerForkRoster
 }
 
 func (a *providerForkAdmission) resolve(ctx context.Context, thread providerThread, store *teamruntime.Store) (providerThread, error) {
@@ -285,11 +291,11 @@ func (a *providerForkAdmission) resolve(ctx context.Context, thread providerThre
 		return thread, errors.New("fork lead origin changed")
 	}
 	summary, err := session.Find(a.State.Root, thread.Slug)
-	if err != nil || summary.Codex.ThreadID != keyRoot || required != (summary.Codex.BindingSchema == 3) {
+	if err != nil || summary.Codex.ThreadID != keyRoot || required != (summary.Codex.BindingSchema >= 3) {
 		return thread, errors.New("fork manifest origin is unavailable")
 	}
 	origin := summary.Schema
-	if origin == 6 {
+	if origin == 6 || origin == 7 {
 		origin = summary.Codex.BindingOriginSchema
 	}
 	if origin < 1 || origin > 3 {
@@ -304,7 +310,7 @@ func (a *providerForkAdmission) resolve(ctx context.Context, thread providerThre
 	if b, ok := a.State.Bindings[thread.Slug]; ok {
 		expected = b.Revision
 	}
-	current := codexproviders.CurrentBinding{Key: codexproviders.BindingKey{Workspace: a.State.Root, Slug: thread.Slug, Incarnation: authority.TmuxIdentity, RootThreadID: keyRoot, Member: member, OriginalThreadID: thread.ID}, BindingRequired: required, ExpectedRevision: expected, Provider: a.State.Provider(thread.Slug, keyRoot), Socket: a.State.Socket, Eligible: true}
+	current := codexproviders.CurrentBinding{Key: codexproviders.BindingKey{Workspace: a.State.Root, Slug: thread.Slug, Incarnation: authority.TmuxIdentity, RootThreadID: keyRoot, Member: member, OriginalThreadID: thread.ID}, BindingRequired: required, ExpectedRevision: expected, Provider: a.State.WorkerProvider(codexproviders.BindingKey{Workspace: a.State.Root, Slug: thread.Slug, Incarnation: authority.TmuxIdentity, RootThreadID: keyRoot, Member: member, OriginalThreadID: thread.ID}), Socket: a.State.Socket, Eligible: true}
 	r, err := a.State.ResolveCurrent(current)
 	if err != nil {
 		return thread, err
@@ -314,6 +320,10 @@ func (a *providerForkAdmission) resolve(ctx context.Context, thread providerThre
 	}
 	a.Currents[r.ThreadID] = current
 	thread.ID = r.ThreadID
+	if a.OriginThreads == nil {
+		a.OriginThreads = map[string]providerThread{}
+	}
+	a.OriginThreads[r.ThreadID] = thread
 	return thread, nil
 }
 
@@ -355,15 +365,28 @@ func withProviderForkLocks(ctx context.Context, authority, stateRoot, workspace 
 	return run()
 }
 
-func requireProviderForkIdle(ctx context.Context, client *workspacecodex.Client, thread providerThread) error {
+func requireProviderForkIdle(ctx context.Context, client *workspacecodex.Client, thread providerThread, guardedFailure ...bool) error {
+	guarded := len(guardedFailure) == 1 && guardedFailure[0]
 	metadata, err := client.ReadThreadMetadata(ctx, thread.ID, true)
 	if err != nil {
 		return err
 	}
-	if metadata.Cwd != thread.Cwd || len(metadata.Status) != 1 || (metadata.Status["type"] != "idle" && metadata.Status["type"] != "notLoaded") {
+	terminalFailure := guarded
+	if metadata.Status["type"] == "systemError" && !guarded {
+		state, err := client.Client.ReadTurnState(ctx, thread.ID)
+		if err != nil || state.ThreadID != thread.ID || !state.IsLoadedFailedTurn(state.LatestTurnID) {
+			return errors.New("manual provider source has no exact loaded terminal failure")
+		}
+		terminalFailure = true
+	}
+	if metadata.Cwd != thread.Cwd || len(metadata.Status) != 1 || (metadata.Status["type"] != "idle" && metadata.Status["type"] != "notLoaded" && !(terminalFailure && metadata.Status["type"] == "systemError")) {
 		return errors.New("fork source has unproved native execution state")
 	}
-	if err := client.RequireThreadIdle(ctx, thread.ID, thread.Cwd); err != nil {
+	idle := client.RequireThreadIdle
+	if guarded {
+		idle = client.Client.RequireThreadIdle
+	}
+	if err := idle(ctx, thread.ID, thread.Cwd); err != nil {
 		return err
 	}
 	goal, err := client.HasActiveGoal(ctx, thread.ID)
@@ -408,7 +431,7 @@ func prepareProviderForkOrigins(state codexproviders.State, participants []provi
 	}
 	for _, p := range participants {
 		c, k := p.Current, p.Current.Key
-		if seen[k] || !c.Eligible || c.Socket != state.Socket || c.Provider != state.Provider(k.Slug, k.RootThreadID) {
+		if seen[k] || !c.Eligible || c.Socket != state.Socket || c.Provider != state.WorkerProvider(k) {
 			return state, errors.New("unproved fork origin reservation")
 		}
 		seen[k] = true
@@ -446,12 +469,22 @@ func prepareProviderForkOrigins(state codexproviders.State, participants []provi
 			return state, errors.New("fork revision exhausted")
 		}
 		candidate.Schema = 3
+		if state.Schema == 4 || state.Operation != nil && state.Operation.Strategy == "fork-v2" {
+			candidate.Schema = 4
+			if candidate.Workers == nil {
+				candidate.Workers = map[string]codexproviders.WorkerSelection{}
+			}
+		}
 		candidate.BindingRevision++
 		for slug := range changed {
 			b := candidate.Bindings[slug]
 			b.Revision = candidate.BindingRevision
 			candidate.Bindings[slug] = b
 		}
+	}
+	if state.Operation != nil && state.Operation.Strategy == "fork-v2" && candidate.Schema != 4 {
+		candidate.Schema = 4
+		candidate.Workers = map[string]codexproviders.WorkerSelection{}
 	}
 	if err := codexproviders.ValidateBindings(candidate, catalog); err != nil {
 		return state, err
@@ -481,7 +514,7 @@ func captureProviderFork(ctx context.Context, client *workspacecodex.Client, pat
 	if err != nil {
 		return err
 	}
-	if state.Operation == nil || state.Operation.Strategy != "fork-v1" || state.Operation.Phase != "waiting" || len(state.Operation.Sessions) == 0 || state.Operation.CatalogDigest != catalog.Digest || !filepath.IsAbs(sourcePackage) {
+	if state.Operation == nil || !codexproviders.IsForkStrategy(state.Operation.Strategy) || state.Operation.Phase != "waiting" || len(state.Operation.Sessions) == 0 || state.Operation.CatalogDigest != catalog.Digest || !filepath.IsAbs(sourcePackage) {
 		return errors.New("fork capture requires an exact pending operation")
 	}
 	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
@@ -504,20 +537,8 @@ func captureProviderFork(ctx context.Context, client *workspacecodex.Client, pat
 		if err != nil {
 			return err
 		}
-		selection := codexproviders.SelectionChange{Scope: "workspace", Provider: state.Operation.Target}
-		if state.Operation.Session != "" {
-			selection.Scope = "session"
-			selection.Session = state.Operation.Session
-			selection.Inherit = state.Operation.Inherit
-		}
-		source := providerForkSnapshot{Schema: 1, Strategy: "fork-v1", OperationID: state.Operation.ID, Workspace: state.Workspace, Root: state.Root, Socket: state.Socket, CatalogDigest: catalog.Digest, SourcePackage: sourcePackage, PreviousStateDigest: providerForkDigest(previous), Selection: selection, Sessions: state.Operation.Sessions, SocketIdentity: identity, Rosters: admission.Rosters, Participants: []providerForkSource{}}
-		changing := false
-		for _, current := range admission.Currents {
-			changing = changing || current.Provider != state.Operation.Target
-		}
-		if !changing {
-			return errors.New("unchanged provider uses the selection-only writer")
-		}
+		selection := providerForkSelection(state.Operation)
+		source := providerForkSnapshot{Schema: providerForkFormat(state.Operation.Strategy), Strategy: state.Operation.Strategy, OperationID: state.Operation.ID, Workspace: state.Workspace, Root: state.Root, Socket: state.Socket, CatalogDigest: catalog.Digest, SourcePackage: sourcePackage, PreviousStateDigest: providerForkDigest(previous), Selection: selection, Sessions: state.Operation.Sessions, SocketIdentity: identity, Rosters: admission.Rosters, Participants: []providerForkSource{}}
 		for _, thread := range inventory.Threads {
 			current := admission.Currents[thread.ID]
 			env, err := environment(current)
@@ -531,9 +552,15 @@ func captureProviderFork(ctx context.Context, client *workspacecodex.Client, pat
 			if err := validateProviderForkEnvironment(thread, current, state); err != nil {
 				return err
 			}
-			participant := providerForkSource{Current: current, Thread: thread}
+			participant := providerForkSource{Current: current, Thread: thread, Automatic: state.Operation.Automatic}
 			if err := captureProviderForkThread(ctx, client, &participant, current.Provider); err != nil {
 				return err
+			}
+			if state.Operation.Worker != nil {
+				if state.Operation.SourceModel != "" && participant.Thread.Settings.Model != state.Operation.SourceModel || state.Operation.SourceReasoningEffort != "" && participant.Thread.Settings.ReasoningEffort != state.Operation.SourceReasoningEffort {
+					return errors.New("worker source settings changed")
+				}
+				participant.TargetModel, participant.TargetReasoningEffort = state.Operation.Model, state.Operation.ReasoningEffort
 			}
 			records, err := web.FreezeProviderForkBrowserRecords(stateRoot, state.Root, current.Key.Slug, current.Key.RootThreadID, thread.ID)
 			if err != nil {
@@ -543,9 +570,32 @@ func captureProviderFork(ctx context.Context, client *workspacecodex.Client, pat
 			if err := validateProviderResumePayloads(participant.Thread, state.Operation.Target); err != nil {
 				return err
 			}
+			if state.Operation.Strategy == "fork-v2" {
+				destination := providerForkDestination(participant, state.Operation)
+				if current.Provider == state.Operation.Target && destination.Settings.Model == participant.Thread.Settings.Model && destination.Settings.ReasoningEffort == participant.Thread.Settings.ReasoningEffort {
+					source.Unchanged = append(source.Unchanged, participant)
+					continue
+				}
+			}
 			source.Participants = append(source.Participants, participant)
 		}
-		candidate, err := prepareProviderForkOrigins(state, source.Participants, catalog)
+		origins := source.Participants
+		if state.Operation.Strategy == "fork-v2" {
+			for id, current := range admission.Currents {
+				thread := admission.OriginThreads[id]
+				env, err := environment(current)
+				if err != nil {
+					return err
+				}
+				thread.Environment = env
+				source.Origins = append(source.Origins, providerForkSource{Current: current, Thread: thread})
+			}
+			slices.SortFunc(source.Origins, func(a, b providerForkSource) int {
+				return strings.Compare(a.Current.Key.OriginalThreadID, b.Current.Key.OriginalThreadID)
+			})
+			origins = source.Origins
+		}
+		candidate, err := prepareProviderForkOrigins(state, origins, catalog)
 		if err != nil {
 			return err
 		}
@@ -633,22 +683,17 @@ func captureProviderForkThread(ctx context.Context, client *workspacecodex.Clien
 func validateProviderForkSnapshot(source providerForkSnapshot, path string, catalog codexproviders.Catalog) error {
 	state := source.State
 	o := state.Operation
-	if source.Schema != 1 || source.Strategy != "fork-v1" || o == nil || source.OperationID != o.ID || path != o.Snapshot || source.Workspace != state.Workspace || source.Root != state.Root || source.Socket != state.Socket || source.CatalogDigest != o.CatalogDigest || source.CatalogDigest != catalog.Digest || !slices.Equal(source.Sessions, o.Sessions) || len(source.Rosters) != len(source.Sessions) || !canonicalAbsolutePath(source.SourcePackage) || len(source.PreviousStateDigest) != 64 || len(source.Participants) == 0 {
+	if source.Schema != providerForkFormat(source.Strategy) || !codexproviders.IsForkStrategy(source.Strategy) || o == nil || source.OperationID != o.ID || path != o.Snapshot || source.Workspace != state.Workspace || source.Root != state.Root || source.Socket != state.Socket || source.CatalogDigest != o.CatalogDigest || source.CatalogDigest != catalog.Digest || !slices.Equal(source.Sessions, o.Sessions) || len(source.Rosters) != len(source.Sessions) || !canonicalAbsolutePath(source.SourcePackage) || len(source.PreviousStateDigest) != 64 || len(source.Participants) == 0 && source.Strategy != "fork-v2" {
 		return errors.New("fork source ownership changed")
 	}
 	if err := codexproviders.ValidateBindings(state, catalog); err != nil {
 		return err
 	}
-	expected := codexproviders.SelectionChange{Scope: "workspace", Provider: o.Target}
-	if o.Session != "" {
-		expected.Scope = "session"
-		expected.Session = o.Session
-		expected.Inherit = o.Inherit
-	}
-	if expected != source.Selection {
+	expected := providerForkSelection(o)
+	if !reflect.DeepEqual(expected, source.Selection) {
 		return errors.New("fork frozen selection changed")
 	}
-	if expected.Inherit && expected.Provider != state.Active {
+	if expected.Inherit && expected.Provider != providerForkInheritedProvider(state, expected) {
 		return errors.New("fork inherited target differs from workspace default")
 	}
 	for _, slug := range source.Sessions {
@@ -660,8 +705,45 @@ func validateProviderForkSnapshot(source providerForkSnapshot, path string, cata
 		}
 	}
 
+	if source.Strategy == "fork-v1" && (source.Origins != nil || source.Unchanged != nil) {
+		return errors.New("legacy fork has partial scope fields")
+	}
+	if source.Strategy == "fork-v2" {
+		if len(source.Origins) == 0 || len(providerForkTargets(source)) == 0 {
+			return errors.New("worker fork origin or target scope is missing")
+		}
+		if o.Worker != nil && (len(providerForkTargets(source)) != 1 || providerForkTargets(source)[0].Current.Key != *o.Worker) {
+			return errors.New("worker fork target changed")
+		}
+		origins := map[codexproviders.BindingKey]bool{}
+		for _, p := range source.Origins {
+			k := p.Current.Key
+			if origins[k] || k.RootThreadID != o.Roots[k.Slug] || k.Incarnation != source.Rosters[k.Slug].Incarnation {
+				return errors.New("worker fork origin identity changed")
+			}
+			origins[k] = true
+			c := p.Current
+			c.BindingRequired = true
+			c.ExpectedRevision = state.Bindings[k.Slug].Revision
+			r, err := state.ResolveCurrent(c)
+			if err != nil || r.ThreadID != p.Thread.ID {
+				return errors.New("worker fork origin binding changed")
+			}
+		}
+		for _, p := range providerForkTargets(source) {
+			if !origins[p.Current.Key] || p.TargetModel != o.Model || p.TargetReasoningEffort != o.ReasoningEffort || !reflect.DeepEqual(p.Automatic, o.Automatic) {
+				return errors.New("worker fork target settings changed")
+			}
+		}
+		for _, p := range source.Unchanged {
+			d := providerForkDestination(p, o)
+			if p.Current.Provider != o.Target || d.Settings.Model != p.Thread.Settings.Model || d.Settings.ReasoningEffort != p.Thread.Settings.ReasoningEffort {
+				return errors.New("unchanged fork target changes execution settings")
+			}
+		}
+	}
 	seen := map[codexproviders.BindingKey]bool{}
-	for _, p := range source.Participants {
+	for _, p := range providerForkTargets(source) {
 		k := p.Current.Key
 		binding, ok := state.Bindings[k.Slug]
 		if !ok || seen[k] || p.Thread.Slug != k.Slug || p.Thread.Cwd != filepath.Join(state.Root, "work", k.Slug) || p.Thread.MemberAddress != "" && p.Thread.MemberAddress != k.Member || p.Thread.MemberAddress == "" && k.Member != "lead" {
@@ -745,7 +827,7 @@ func providerForkHostCallbacks(source providerForkSnapshot, stateRoot, profile s
 	}
 	var contract map[string]json.RawMessage
 	data, err := os.ReadFile(filepath.Join(selected, "share/workspace-portal/runtime-contract.json"))
-	if err != nil || session.DecodePiCreationJSON(data, &contract, 64<<10) != nil || string(contract["codexProviderBindingStateSchema"]) != "3" || string(contract["codexProviderForkTransitionPolicy"]) != "1" || string(contract["codexRuntimeAuthoritySchema"]) != "3" {
+	if err != nil || session.DecodePiCreationJSON(data, &contract, 64<<10) != nil || string(contract["codexProviderBindingStateSchema"]) != "4" || string(contract["codexProviderForkTransitionPolicy"]) != "2" || string(contract["codexRuntimeAuthoritySchema"]) != "4" {
 		return providerForkCallbacks{}, errors.New("fork binding consumers are unavailable")
 	}
 	call := func(ctx context.Context, action, step, path, digest string) error {
@@ -836,8 +918,14 @@ func providerForkCommand(ctx context.Context, client *workspacecodex.Client, pat
 			return err
 		}
 		state, err = codexproviders.DecodeBindingState(previous, name, workspace, socket, catalog)
-		if err != nil || state.Operation == nil || state.Operation.ID != operation || state.Operation.Target != target || state.Operation.Strategy != "fork-v1" || state.Operation.Phase != "waiting" || state.Operation.Snapshot != path {
+		if err != nil || state.Operation == nil || state.Operation.ID != operation || state.Operation.Target != target || !codexproviders.IsForkStrategy(state.Operation.Strategy) || state.Operation.Phase != "waiting" || state.Operation.Snapshot != path {
 			return errors.New("fork capture requires its original waiting operation")
+		}
+		if state.Operation.Worker != nil && state.Operation.ExpectedRevision != state.BindingRevision {
+			return errors.New("worker selection revision changed before capture")
+		}
+		if err := configureProviderForkGuard(client, state, stateRoot, authority, profile); err != nil {
+			return err
 		}
 		for _, retained := range []string{path + ".journal", path + ".verified"} {
 			if _, err := os.Lstat(retained); !errors.Is(err, os.ErrNotExist) {
@@ -854,7 +942,7 @@ func providerForkCommand(ctx context.Context, client *workspacecodex.Client, pat
 			if err != nil || summary.Archived || summary.Codex.ThreadID != state.Operation.Roots[slug] {
 				return errors.New("fork accepted session changed before capture")
 			}
-			required[slug] = summary.Codex.BindingSchema == 3
+			required[slug] = summary.Codex.BindingSchema >= 3
 		}
 		environment := func(current codexproviders.CurrentBinding) (map[string]string, error) {
 			values := map[string]string{}
@@ -885,22 +973,52 @@ func providerForkCommand(ctx context.Context, client *workspacecodex.Client, pat
 	if source.Root != workspace || source.Socket != socket || source.OperationID != operation || source.State.Operation == nil || source.State.Operation.Target != target {
 		return errors.New("fork helper ownership changed")
 	}
+	if err := configureProviderForkGuard(client, source.State, stateRoot, authority, profile); err != nil {
+		return err
+	}
 	callbacks, err := providerForkHostCallbacks(source, stateRoot, profile, catalog)
 	if err != nil {
 		return err
 	}
-	firstIntent := callbacks.FirstIntent
-	callbacks.FirstIntent = func(ctx context.Context, path, digest string) error {
-		models, err := codexproviders.ReadModels(ctx, profile, workspace, source.Workspace, target)
+	validateDestination := func(ctx context.Context) error {
+		models, err := codexproviders.ReadModelsWithOptions(ctx, profile, workspace, source.Workspace, target, codex.ModelListOptions{IncludeHidden: true})
 		if err != nil {
 			return err
 		}
-		for _, participant := range source.Participants {
-			if _, err := workspacecodex.ResolveNewThreadSettings(models, participant.Thread.Settings); err != nil {
+		for _, p := range providerForkTargets(source) {
+			if _, err := codex.ResolveForkThreadSettings(models, p.Thread.Settings, providerForkDestination(p, source.State.Operation).Settings); err != nil {
 				return err
 			}
 		}
+		return nil
+	}
+	firstIntent := callbacks.FirstIntent
+	callbacks.FirstIntent = func(ctx context.Context, path, digest string) error {
+		if err := validateDestination(ctx); err != nil {
+			return err
+		}
+		if guard := source.State.Operation.Automatic; guard != nil {
+			if len(source.Participants) != 1 {
+				return errors.New("automatic provider intent must name one worker")
+			}
+			p := source.Participants[0]
+			return client.WithProviderFallbackSource(ctx, p.Current, p.Thread.ID, *guard, func() error { return firstIntent(ctx, path, digest) })
+		}
 		return firstIntent(ctx, path, digest)
+	}
+	if source.Strategy == "fork-v2" && len(source.Participants) == 0 {
+		current, err := callbacks.ReadState()
+		if err != nil {
+			return err
+		}
+		if current.Operation == nil || current.Operation.ID != operation {
+			return errors.New("selection-only operation changed")
+		}
+		if current.Operation.Stage != "restoring-terminals" {
+			if err := validateDestination(ctx); err != nil {
+				return err
+			}
+		}
 	}
 	if err := runProviderFork(ctx, client, path, stateRoot, authority, catalog, callbacks); err != nil {
 		return err
@@ -989,7 +1107,8 @@ func readProviderForkHistory(ctx context.Context, client *workspacecodex.Client,
 	return result, nil
 }
 
-func recheckProviderForkScope(ctx context.Context, client *workspacecodex.Client, source providerForkSnapshot, stateRoot, authority string, verify func(context.Context, session.RuntimeAuthority) error, expectedEpoch, checkpoint string) error {
+func recheckProviderForkScope(ctx context.Context, client *workspacecodex.Client, source providerForkSnapshot, stateRoot, authority string, verify func(context.Context, session.RuntimeAuthority) error, expectedEpoch, checkpoint string, authorizeNative ...bool) error {
+	newIntent := len(authorizeNative) == 0 || authorizeNative[0]
 	if verify == nil {
 		return errors.New("fork current runtime proof is unavailable")
 	}
@@ -1011,7 +1130,7 @@ func recheckProviderForkScope(ctx context.Context, client *workspacecodex.Client
 			return errors.New("fork session origin changed")
 		}
 		origin := summary.Schema
-		if origin == 6 {
+		if origin == 6 || origin == 7 {
 			origin = summary.Codex.BindingOriginSchema
 		}
 		if origin != frozen.BindingOriginSchema {
@@ -1050,8 +1169,24 @@ func recheckProviderForkScope(ctx context.Context, client *workspacecodex.Client
 				members[m.Thread] = m.Address
 			}
 		}
+		if source.Strategy == "fork-v2" {
+			originCount := 0
+			for _, p := range source.Origins {
+				k := p.Current.Key
+				if k.Slug != slug {
+					continue
+				}
+				originCount++
+				if members[k.OriginalThreadID] != k.Member || k.Incarnation != frozen.Incarnation || k.RootThreadID != frozen.Root {
+					return errors.New("fork original roster changed")
+				}
+			}
+			if originCount != len(members) {
+				return errors.New("fork original roster is incomplete")
+			}
+		}
 		count := 0
-		for ordinal, p := range source.Participants {
+		for ordinal, p := range providerForkTargets(source) {
 			if p.Current.Key.Slug != slug {
 				continue
 			}
@@ -1060,7 +1195,12 @@ func recheckProviderForkScope(ctx context.Context, client *workspacecodex.Client
 			if members[k.OriginalThreadID] != k.Member || k.RootThreadID != frozen.Root || k.Incarnation != frozen.Incarnation {
 				return errors.New("fork participant is not current roster identity")
 			}
-			if err := requireProviderForkIdle(ctx, client, p.Thread); err != nil {
+			if guard := source.State.Operation.Automatic; guard != nil && newIntent {
+				if err := client.RequireProviderFallbackSource(ctx, p.Current, p.Thread.ID, *guard); err != nil {
+					return err
+				}
+			}
+			if err := requireProviderForkIdle(ctx, client, p.Thread, source.State.Operation.Automatic != nil); err != nil {
 				return err
 			}
 			records, err := web.FreezeProviderForkBrowserRecords(stateRoot, source.Root, slug, frozen.Root, p.Thread.ID)
@@ -1102,11 +1242,19 @@ func recheckProviderForkScope(ctx context.Context, client *workspacecodex.Client
 			if err != nil && !errors.Is(err, os.ErrNotExist) {
 				return err
 			}
-			if err == nil && retry.Owned() {
+			if guard := source.State.Operation.Automatic; guard != nil && !newIntent {
+				if err != nil {
+					return errors.New("accepted fallback recovery source is missing")
+				}
+				if err := retry.ValidateFallbackRecovery(*guard); err != nil {
+					return err
+				}
+			}
+			if err == nil && retry.Owned() && source.State.Operation.Automatic == nil {
 				return errors.New("fork source has unresolved retry work")
 			}
 		}
-		if count != len(members) {
+		if source.Strategy == "fork-v1" && count != len(members) {
 			return errors.New("fork frozen roster is incomplete")
 		}
 		recovery, err := (session.RecoveryStore{Root: stateRoot, Workspace: source.Root}).Load(slug)
@@ -1137,6 +1285,9 @@ func recheckProviderForkTemporaryWork(ctx context.Context, client *workspacecode
 		return err
 	}
 	for _, slug := range source.Sessions {
+		if source.Strategy == "fork-v2" && !slices.ContainsFunc(providerForkTargets(source), func(p providerForkSource) bool { return p.Current.Key.Slug == slug && p.Current.Key.Member == "lead" }) {
+			continue
+		}
 		inventory, err := store.Inventory(ctx, slug, source.Rosters[slug].Root)
 		if err != nil {
 			return err
@@ -1158,9 +1309,15 @@ func recheckProviderForkTemporaryWork(ctx context.Context, client *workspacecode
 	metadata := map[string]codex.ThreadMetadata{}
 	affected := map[string]bool{}
 	cwds := map[string]bool{}
-	for _, p := range source.Participants {
+	for _, p := range providerForkTargets(source) {
 		affected[p.Thread.ID] = true
 		cwds[p.Thread.Cwd] = true
+	}
+	unrelated := map[string]bool{}
+	for _, p := range source.Origins {
+		if !affected[p.Thread.ID] {
+			unrelated[p.Thread.ID] = true
+		}
 	}
 	for _, id := range ids {
 		if affected[id] {
@@ -1192,7 +1349,7 @@ func recheckProviderForkTemporaryWork(ctx context.Context, client *workspacecode
 	for id, m := range metadata {
 		seen := map[string]bool{}
 		parent := parents[id]
-		for parent != "" && !affected[parent] && !seen[parent] {
+		for parent != "" && !affected[parent] && !unrelated[parent] && !seen[parent] {
 			seen[parent] = true
 			parent = parents[parent]
 		}
@@ -1200,7 +1357,7 @@ func recheckProviderForkTemporaryWork(ctx context.Context, client *workspacecode
 			if err := requireProviderForkIdle(ctx, client, providerThread{ID: id, Cwd: m.Cwd}); err != nil {
 				return err
 			}
-		} else if parents[id] != "" {
+		} else if parents[id] != "" && !unrelated[parent] {
 			return errors.New("fork descendant ancestry is incomplete")
 		}
 	}
@@ -1234,9 +1391,9 @@ func verifyProviderForkChild(ctx context.Context, client *workspacecodex.Client,
 		if err := requireProviderForkEpoch(socket, expectedEpoch); err != nil {
 			return err
 		}
-		copy := p.Thread
+		copy := providerForkDestination(p, nil)
 		copy.ID = child
-		if err := requireProviderForkIdle(ctx, client, copy); err != nil {
+		if err := requireProviderForkIdle(ctx, client, copy, p.Automatic != nil); err != nil {
 			return err
 		}
 		if err := validateProviderResponse(copy, effective, target); err != nil {
@@ -1265,8 +1422,9 @@ func verifyProviderForkChild(ctx context.Context, client *workspacecodex.Client,
 	keys := providerForkChildSettingsKeys
 	update := map[string]any{"threadId": child}
 	for _, key := range keys {
-		if !providerRetainedSettingMatches(key, p.Thread.Original[key], effective[key]) {
-			value, present := p.Thread.Original[key]
+		if !providerRetainedSettingMatches(key, providerForkRetainedSetting(p, key), effective[key]) {
+			_, present := p.Thread.Original[key]
+			value := providerForkRetainedSetting(p, key)
 			if savedVerification != "" || !present {
 				checkpoint := "participant-child-absent"
 				if savedVerification != "" {
@@ -1295,7 +1453,7 @@ func verifyProviderForkChild(ctx context.Context, client *workspacecodex.Client,
 			return "", err
 		}
 		for _, key := range keys {
-			if !providerRetainedSettingMatches(key, p.Thread.Original[key], effective[key]) {
+			if !providerRetainedSettingMatches(key, providerForkRetainedSetting(p, key), effective[key]) {
 				return "", providerForkChildSettingsMismatch(p, effective, key, "participant-child-readback")
 			}
 		}
@@ -1482,7 +1640,7 @@ func runProviderFork(ctx context.Context, client *workspacecodex.Client, path, s
 			} else if !reflect.DeepEqual(saved, current) {
 				return errors.New("fork committed proof changed during admission")
 			}
-			return finishProviderForkProjections(ctx, source, path, stateRoot, catalog, callbacks, load, attemptEpoch)
+			return finishProviderForkProjections(ctx, client, source, path, stateRoot, catalog, callbacks, load, attemptEpoch)
 		}
 		if state.Operation != nil && state.Operation.Phase == "waiting" && journal.Stage == "preparing" {
 			if err := callbacks.Reserve(ctx, path, digest); err != nil {
@@ -1574,7 +1732,8 @@ func runProviderFork(ctx context.Context, client *workspacecodex.Client, path, s
 				return err
 			}
 		}
-		if err := recheckProviderForkScope(ctx, client, source, stateRoot, authority, callbacks.VerifyAuthority, attemptEpoch, "before-participants"); err != nil {
+		needsIntent := slices.ContainsFunc(journal.Participants, func(p codexproviders.ForkParticipant) bool { return p.State == "not-attempted" })
+		if err := recheckProviderForkScope(ctx, client, source, stateRoot, authority, callbacks.VerifyAuthority, attemptEpoch, "before-participants", needsIntent); err != nil {
 			return err
 		}
 		for n := range journal.Participants {
@@ -1635,7 +1794,7 @@ func runProviderFork(ctx context.Context, client *workspacecodex.Client, path, s
 				if !liveIntent {
 					return errors.New("fork intent cannot authorize another native request")
 				}
-				params, err := providerResumeParams(source.Participants[n].Thread, source.State.Operation.Target)
+				params, err := providerResumeParams(providerForkDestination(source.Participants[n], source.State.Operation), source.State.Operation.Target)
 				if err != nil {
 					return err
 				}
@@ -1692,7 +1851,7 @@ func runProviderFork(ctx context.Context, client *workspacecodex.Client, path, s
 				return err
 			}
 		}
-		if err := recheckProviderForkScope(ctx, client, source, stateRoot, authority, callbacks.VerifyAuthority, attemptEpoch, "final-recheck"); err != nil {
+		if err := recheckProviderForkScope(ctx, client, source, stateRoot, authority, callbacks.VerifyAuthority, attemptEpoch, "final-recheck", false); err != nil {
 			return err
 		}
 		proofs := []string{}
@@ -1707,7 +1866,7 @@ func runProviderFork(ctx context.Context, client *workspacecodex.Client, path, s
 			}
 			proofs = append(proofs, proof)
 		}
-		verified := map[string]any{"schema": 1, "strategy": "fork-v1", "operationId": source.OperationID, "workspace": source.Workspace, "root": source.Root, "socket": source.Socket, "catalogDigest": source.CatalogDigest, "sourcePackage": source.SourcePackage, "sourceSnapshotDigest": digest, "proofs": proofs}
+		verified := map[string]any{"schema": source.Schema, "strategy": source.Strategy, "operationId": source.OperationID, "workspace": source.Workspace, "root": source.Root, "socket": source.Socket, "catalogDigest": source.CatalogDigest, "sourcePackage": source.SourcePackage, "sourceSnapshotDigest": digest, "proofs": proofs}
 		verifiedPath := path + ".verified"
 		verifiedBytes, err := json.Marshal(verified)
 		if err != nil {
@@ -1724,11 +1883,75 @@ func runProviderFork(ctx context.Context, client *workspacecodex.Client, path, s
 		} else {
 			return err
 		}
-		return finishProviderForkProjections(ctx, source, path, stateRoot, catalog, callbacks, load, attemptEpoch)
+		return finishProviderForkProjections(ctx, client, source, path, stateRoot, catalog, callbacks, load, attemptEpoch)
 	})
 }
 
-func finishProviderForkProjections(ctx context.Context, source providerForkSnapshot, path, stateRoot string, catalog codexproviders.Catalog, callbacks providerForkCallbacks, load func() (codexproviders.ForkJournal, error), expectedEpoch string) error {
+func projectProviderForkRecovery(ctx context.Context, client *workspacecodex.Client, source providerForkSnapshot, state codexproviders.State, journal codexproviders.ForkJournal, slug, stateRoot, expectedEpoch string) error {
+	store := session.RecoveryStore{Root: stateRoot, Workspace: source.Root}
+	root := source.Rosters[slug].Root
+	if source.Strategy == "fork-v1" {
+		return store.ProjectCodexBinding(ctx, slug, root, source.Socket)
+	}
+	changes := []session.CodexBindingChange{}
+	for n, row := range journal.Participants {
+		if row.Current.Key.Slug != slug {
+			continue
+		}
+		p := source.Participants[n]
+		binding := state.Bindings[slug]
+		child := binding.Conversations[p.Current.Key.OriginalThreadID]
+		if row.State != "verified" || row.ChildThreadID == "" || row.VerificationDigest == "" || child.ThreadID != row.ChildThreadID || child.OperationID != source.OperationID {
+			return errors.New("recovery projection has no exact verified committed child")
+		}
+		changes = append(changes, session.CodexBindingChange{
+			Source:      codexproviders.ResolvedBinding{Key: p.Current.Key, ThreadID: p.Thread.ID, Provider: p.Current.Provider, Revision: p.Current.ExpectedRevision, Socket: source.Socket},
+			Destination: codexproviders.ResolvedBinding{Key: p.Current.Key, ThreadID: child.ThreadID, Provider: child.Provider, Revision: binding.Revision, Socket: source.Socket},
+		})
+		if guard := source.State.Operation.Automatic; guard != nil {
+			if err := requireProviderForkEpoch(source.Socket, expectedEpoch); err != nil {
+				return err
+			}
+			loaded, err := client.Client.ReadTurnState(ctx, child.ThreadID)
+			if err != nil || !loaded.IsLoadedFailedTurn(guard.FailedTurnID) {
+				return errors.New("automatic grant child is not the loaded exact failed turn")
+			}
+			settings, err := client.Client.ReadThreadSettings(ctx, child.ThreadID)
+			target := providerForkDestination(p, source.State.Operation).Settings
+			if err != nil || settings.Model != target.Model || settings.ReasoningEffort != target.ReasoningEffort {
+				return errors.New("automatic grant child settings changed")
+			}
+			history, err := readProviderForkHistory(ctx, client, child.ThreadID)
+			if err != nil || !reflect.DeepEqual(history, p.History) {
+				return errors.New("automatic grant child history changed")
+			}
+		}
+	}
+	publish := func(transfer bool) error {
+		return store.ProjectCodexWorkerBindings(ctx, slug, root, source.Socket, expectedEpoch, changes, transfer)
+	}
+	if guard := source.State.Operation.Automatic; guard != nil {
+		if len(changes) != 1 {
+			return errors.New("automatic grant must name exactly one committed worker")
+		}
+		invoked := false
+		err := client.WithProviderFallbackCommittedPublication(ctx, changes[0].Source, changes[0].Destination, *guard, func() error {
+			invoked = true
+			return publish(true)
+		})
+		if invoked {
+			return err // An uncertain write is reread on the original journal retry.
+		}
+		if err == nil {
+			return errors.New("automatic publication did not inspect its recovery record")
+		}
+		// Stop or another admission hold does not orphan accepted route effects.
+		// Revoke changed source permission, retaining only an existing child grant.
+	}
+	return publish(false)
+}
+
+func finishProviderForkProjections(ctx context.Context, client *workspacecodex.Client, source providerForkSnapshot, path, stateRoot string, catalog codexproviders.Catalog, callbacks providerForkCallbacks, load func() (codexproviders.ForkJournal, error), expectedEpoch string) error {
 	if err := requireProviderForkEpoch(source.Socket, expectedEpoch); err != nil {
 		return err
 	}
@@ -1785,6 +2008,9 @@ func finishProviderForkProjections(ctx context.Context, source providerForkSnaps
 		if projection.Recovery {
 			continue
 		}
+		if err := projectProviderForkSettings(ctx, source, stateRoot, slug); err != nil {
+			return err
+		}
 		for _, p := range source.Participants {
 			if p.Current.Key.Slug != slug {
 				continue
@@ -1798,11 +2024,18 @@ func finishProviderForkProjections(ctx context.Context, source providerForkSnaps
 			if child == "" || p.BrowserRecords == nil {
 				return errors.New("known child browser proof is missing")
 			}
-			if err := web.ProjectProviderForkBrowserRecords(stateRoot, source.Root, slug, p.Current.Key.RootThreadID, p.Thread.ID, child, *p.BrowserRecords); err != nil {
+			records := *p.BrowserRecords
+			if records.NextSettings != nil && (p.TargetModel != "" || p.TargetReasoningEffort != "") {
+				next := *records.NextSettings
+				destination := providerForkDestination(p, nil)
+				next.Model, next.Effort = destination.Settings.Model, destination.Settings.ReasoningEffort
+				records.NextSettings = &next
+			}
+			if err := web.ProjectProviderForkBrowserRecords(stateRoot, source.Root, slug, p.Current.Key.RootThreadID, p.Thread.ID, child, records); err != nil {
 				return err
 			}
 		}
-		if err := (session.RecoveryStore{Root: stateRoot, Workspace: source.Root}).ProjectCodexBinding(ctx, slug, source.Rosters[slug].Root, source.Socket); err != nil {
+		if err := projectProviderForkRecovery(ctx, client, source, state, journal, slug, stateRoot, expectedEpoch); err != nil {
 			return err
 		}
 		// Reconcile exact affected bindings after effects; unrelated global
@@ -1858,6 +2091,22 @@ func verifyProviderForkCommit(state codexproviders.State, journal codexproviders
 	selection := journal.Selection
 	if selection.Scope == "workspace" && state.Active != selection.Provider || selection.Scope == "session" && selection.Inherit && (state.Active != selection.Provider || state.Sessions[selection.Session].Provider != "") || selection.Scope == "session" && !selection.Inherit && state.Sessions[selection.Session] != (codexproviders.Selection{Provider: selection.Provider, RootThreadID: state.Operation.Roots[selection.Session]}) {
 		return errors.New("fork collective selection changed")
+	}
+	if selection.Scope == "worker" {
+		if selection.Worker == nil {
+			return errors.New("committed worker selection is missing")
+		}
+		provider, explicit := state.WorkerOverride(*selection.Worker)
+		if selection.Inherit && (explicit || state.Provider(selection.Worker.Slug, selection.Worker.RootThreadID) != selection.Provider) || !selection.Inherit && (!explicit || provider != selection.Provider) {
+			return errors.New("fork worker selection changed")
+		}
+	}
+	for _, p := range source.Unchanged {
+		k := p.Current.Key
+		b := state.Bindings[k.Slug]
+		if b.Revision != sealed.CommittedBindingRevision || !reflect.DeepEqual(b.Conversations[k.OriginalThreadID], source.State.Bindings[k.Slug].Conversations[k.OriginalThreadID]) {
+			return errors.New("selection-only native binding changed")
+		}
 	}
 	for n, p := range journal.Participants {
 		b, ok := state.Bindings[p.Current.Key.Slug]

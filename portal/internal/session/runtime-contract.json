@@ -1,7 +1,7 @@
 {
-  "codexProviderBindingStateSchema": 3,
-  "codexProviderForkTransitionPolicy": 1,
-  "codexRuntimeAuthoritySchema": 3,
+  "codexProviderBindingStateSchema": 4,
+  "codexProviderForkTransitionPolicy": 2,
+  "codexRuntimeAuthoritySchema": 4,
   "maintenanceHeldCompletionPolicy": 1,
   "maintenanceStateSchema": 2,
   "maintenancePolicy": 2,
@@ -54,6 +54,7 @@
   "turnRetryStateSchema": 1,
   "turnRetryManagedTurnProof": 1,
   "turnRetryEvidenceSQLite": 1,
+  "turnRetryProviderFallback": 1,
   "turnRetrySessionPolicy": 1,
   "archiveRecoveryPolicy": 3,
   "trackingSyncPolicy": 1,

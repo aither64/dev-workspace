@@ -105,19 +105,38 @@ type EvidenceReader func(operationID string) ([]byte, error)
 // not gain binding fields, and a nil map is not repaired into an empty one.
 func (s State) MarshalJSON() ([]byte, error) {
 	type wireState State
-	if s.Schema != 3 {
-		legacy := wireState(s)
-		legacy.BindingRevision, legacy.Bindings = 0, nil
-		return json.Marshal(legacy)
+	var revision *uint64
+	var bindings *map[string]SessionBinding
+	var workers *map[string]WorkerSelection
+	var sessions *map[string]Selection
+	var receipts *map[string]RequestReceipt
+	if s.Schema >= 3 {
+		if s.BindingRevision == 0 || s.Bindings == nil {
+			return nil, errors.New("invalid binding revision or missing map")
+		}
+		revision = &s.BindingRevision
+		bindings = &s.Bindings
 	}
-	if s.BindingRevision == 0 || s.Bindings == nil {
-		return nil, errors.New("invalid schema-3 binding revision or missing map")
+	if s.Schema == 4 {
+		if s.Workers == nil {
+			return nil, errors.New("schema-4 workers map is missing")
+		}
+		workers = &s.Workers
+	}
+	if s.Sessions != nil {
+		sessions = &s.Sessions
+	}
+	if s.Receipts != nil {
+		receipts = &s.Receipts
 	}
 	return json.Marshal(struct {
 		wireState
-		BindingRevision uint64                    `json:"bindingRevision"`
-		Bindings        map[string]SessionBinding `json:"bindings"`
-	}{wireState(s), s.BindingRevision, s.Bindings})
+		BindingRevision *uint64                     `json:"bindingRevision,omitempty"`
+		Bindings        *map[string]SessionBinding  `json:"bindings,omitempty"`
+		Workers         *map[string]WorkerSelection `json:"workers,omitempty"`
+		Sessions        *map[string]Selection       `json:"sessions,omitempty"`
+		Receipts        *map[string]RequestReceipt  `json:"receipts,omitempty"`
+	}{wireState(s), revision, bindings, workers, sessions, receipts})
 }
 
 // DecodeBindingState is the strict codec shared by ordinary and owning readers.
@@ -150,11 +169,14 @@ func validEvidencePair(op, digest string) bool {
 }
 
 func ValidateBindings(state State, catalog Catalog) error {
-	if state.Schema < 1 || state.Schema > 3 || !ValidID(state.Workspace) || !canonicalBindingPath(state.Root) || !canonicalBindingPath(state.Socket) {
+	if state.Schema < 1 || state.Schema > 4 || !ValidID(state.Workspace) || !canonicalBindingPath(state.Root) || !canonicalBindingPath(state.Socket) {
 		return errors.New("invalid binding state identity")
 	}
+	if err := validateWorkerSelections(state, catalog); err != nil {
+		return err
+	}
 	routing := state
-	if state.Operation != nil && state.Operation.Strategy == "fork-v1" {
+	if state.Operation != nil && IsForkStrategy(state.Operation.Strategy) {
 		if err := ValidateForkOperation(state); err != nil {
 			return err
 		}
@@ -163,7 +185,7 @@ func ValidateBindings(state State, catalog Catalog) error {
 	if err := validateRoutingState(routing, catalog); err != nil {
 		return err
 	}
-	if state.Schema != 3 {
+	if state.Schema < 3 {
 		if state.BindingRevision != 0 || state.Bindings != nil {
 			return errors.New("legacy state has binding fields")
 		}
@@ -244,11 +266,19 @@ type ForkProjection struct {
 
 func (o Operation) MarshalJSON() ([]byte, error) {
 	type wire Operation
-	if o.Strategy != "fork-v1" {
+	if !IsForkStrategy(o.Strategy) {
 		return json.Marshal(wire(o))
 	}
 	if o.Sessions == nil || o.Roots == nil {
 		return nil, errors.New("fork operation requires explicit scope")
+	}
+	if o.Worker != nil {
+		return json.Marshal(struct {
+			wire
+			Sessions         []string          `json:"sessions"`
+			Roots            map[string]string `json:"roots"`
+			ExpectedRevision uint64            `json:"expectedRevision"`
+		}{wire(o), o.Sessions, o.Roots, o.ExpectedRevision})
 	}
 	return json.Marshal(struct {
 		wire
@@ -259,11 +289,22 @@ func (o Operation) MarshalJSON() ([]byte, error) {
 
 func ValidateForkOperation(state State) error {
 	o := state.Operation
-	if o == nil || o.Strategy != "fork-v1" || state.Schema < 2 || state.Schema > 3 ||
+	if o == nil || !IsForkStrategy(o.Strategy) || state.Schema < 2 || state.Schema > 4 ||
 		!operationID.MatchString(o.ID) || !ValidID(o.Target) || !digestID.MatchString(o.CatalogDigest) ||
 		len(o.Sessions) > 4096 || len(o.Roots) != len(o.Sessions) || !slices.IsSorted(o.Sessions) ||
 		o.Session != "" && (len(o.Sessions) != 1 || o.Sessions[0] != o.Session) || o.Inherit && o.Session == "" {
 		return errors.New("invalid fork operation identity or scope")
+	}
+	if o.Strategy == "fork-v1" && (o.Worker != nil || o.ExpectedRevision != 0 || o.Model != "" || o.ReasoningEffort != "" || o.SourceModel != "" || o.SourceReasoningEffort != "" || o.Automatic != nil) {
+		return errors.New("legacy fork has worker fields")
+	}
+	if o.Strategy == "fork-v2" {
+		if err := validateWorkerIntent(*o, state.Root); err != nil {
+			return err
+		}
+		if (state.Schema != 4 && o.Phase != "waiting") || o.Worker != nil && (!validBindingKey(*o.Worker) || o.Worker.Workspace != state.Root || o.Worker.Slug != o.Session || o.Roots[o.Session] != o.Worker.RootThreadID) || (o.Model != "" || o.ReasoningEffort != "") && o.Worker == nil {
+			return errors.New("invalid worker fork scope")
+		}
 	}
 	for n, slug := range o.Sessions {
 		if !ValidID(slug) || n > 0 && o.Sessions[n-1] == slug || !threadIdentity(o.Roots[slug]) {
@@ -289,14 +330,17 @@ func DecodeForkJournal(data []byte, source State, catalog Catalog) (ForkJournal,
 		return j, err
 	}
 	o := source.Operation
-	if o == nil || o.Strategy != "fork-v1" || j.Schema != 1 || j.Strategy != o.Strategy || j.OperationID != o.ID ||
+	if o == nil || !IsForkStrategy(o.Strategy) || j.Schema != forkFormat(o.Strategy) || j.Strategy != o.Strategy || j.OperationID != o.ID ||
 		j.Workspace != source.Workspace || j.Root != source.Root || j.Socket != source.Socket || j.CatalogDigest != o.CatalogDigest ||
 		!canonicalBindingPath(j.SourcePackage) || !digestID.MatchString(j.SourceSnapshotDigest) ||
 		j.ReservationRevision == 0 || j.ReservationRevision != source.BindingRevision || !slices.Equal(j.Sessions, o.Sessions) ||
 		j.Selection.Provider != o.Target || j.Selection.Session != o.Session || j.Selection.Inherit != o.Inherit ||
-		(j.Selection.Scope == "session") != (o.Session != "") || !slices.Contains([]string{"session", "workspace"}, j.Selection.Scope) ||
-		len(j.Participants) == 0 || len(j.Projections) != len(j.Sessions) {
+		!reflect.DeepEqual(j.Selection.Worker, o.Worker) || (j.Selection.Scope != "workspace") != (o.Session != "") || !slices.Contains([]string{"session", "workspace", "worker"}, j.Selection.Scope) ||
+		len(j.Participants) == 0 && o.Strategy != "fork-v2" || len(j.Projections) != len(j.Sessions) {
 		return j, errors.New("fork journal identity differs from source reservation")
+	}
+	if o.Worker != nil && (len(j.Participants) > 1 || len(j.Participants) == 1 && j.Participants[0].Current.Key != *o.Worker) {
+		return j, errors.New("worker fork participant differs from target")
 	}
 	stage := source
 	operation := *o
@@ -354,7 +398,7 @@ func DecodeForkJournal(data []byte, source State, catalog Catalog) (ForkJournal,
 	}
 	for _, slug := range j.Sessions {
 		p, ok := j.Projections[slug]
-		if !ok || !leads[slug] || p.Authority && !p.Manifest || p.Recovery && !p.Authority || p.Terminal && !p.Recovery || (p.Recovery || p.Terminal) && j.Stage != "restoring-terminals" {
+		if !ok || o.Strategy == "fork-v1" && !leads[slug] || p.Authority && !p.Manifest || p.Recovery && !p.Authority || p.Terminal && !p.Recovery || (p.Recovery || p.Terminal) && j.Stage != "restoring-terminals" {
 			return j, errors.New("fork scope lacks lead or projection")
 		}
 	}
@@ -380,7 +424,7 @@ func (s State) binding(k BindingKey) (ConversationBinding, uint64, bool, error) 
 }
 
 func (s State) ResolveCurrent(current CurrentBinding) (ResolvedBinding, error) {
-	if !current.Eligible || current.Socket != s.Socket || !ValidID(current.Provider) || current.Provider != s.Provider(current.Key.Slug, current.Key.RootThreadID) {
+	if !current.Eligible || current.Socket != s.Socket || !ValidID(current.Provider) || current.Provider != s.WorkerProvider(current.Key) {
 		return ResolvedBinding{}, errors.New("current binding preconditions changed")
 	}
 	c, revision, exists, err := s.binding(current.Key)
@@ -388,7 +432,7 @@ func (s State) ResolveCurrent(current CurrentBinding) (ResolvedBinding, error) {
 		return ResolvedBinding{}, err
 	}
 	if !exists {
-		if current.BindingRequired || current.ExpectedRevision != 0 || s.Provider(current.Key.Slug, current.Key.RootThreadID) != current.Provider {
+		if current.BindingRequired || current.ExpectedRevision != 0 || s.WorkerProvider(current.Key) != current.Provider {
 			return ResolvedBinding{}, errors.New("required binding is missing")
 		}
 		c = ConversationBinding{Member: current.Key.Member, ThreadID: current.Key.OriginalThreadID, Provider: current.Provider}
@@ -411,7 +455,7 @@ func (s State) decodeEvidence(data []byte, op, digest string) (BindingEvidence, 
 	if err := decodeBindingJSON(data, bindingEvidenceLimit, &evidence); err != nil {
 		return evidence, err
 	}
-	if evidence.Schema != 1 || evidence.OperationID != op || !operationID.MatchString(op) || evidence.Workspace != s.Workspace || evidence.Root != s.Root || evidence.Socket != s.Socket || !digestID.MatchString(evidence.SnapshotDigest) || evidence.PreviousBindingRevision == math.MaxUint64 || evidence.CommittedBindingRevision != evidence.PreviousBindingRevision+1 || evidence.CommittedBindingRevision > s.BindingRevision || len(evidence.Participants) == 0 {
+	if (evidence.Schema != 1 && evidence.Schema != 2) || evidence.OperationID != op || !operationID.MatchString(op) || evidence.Workspace != s.Workspace || evidence.Root != s.Root || evidence.Socket != s.Socket || !digestID.MatchString(evidence.SnapshotDigest) || evidence.PreviousBindingRevision == math.MaxUint64 || evidence.CommittedBindingRevision != evidence.PreviousBindingRevision+1 || evidence.CommittedBindingRevision > s.BindingRevision || len(evidence.Participants) == 0 && evidence.Schema != 2 {
 		return evidence, errors.New("invalid sealed evidence identity or revision")
 	}
 	keys, oldIDs, newIDs := map[BindingKey]bool{}, map[string]bool{}, map[string]bool{}
@@ -498,13 +542,17 @@ type BindingUpdate struct {
 	Provider string     `json:"provider"`
 }
 type SelectionChange struct {
-	Scope    string `json:"scope"`
-	Session  string `json:"session,omitempty"`
-	Provider string `json:"provider"`
-	Inherit  bool   `json:"inherit,omitempty"`
+	Worker   *BindingKey `json:"worker,omitempty"`
+	Scope    string      `json:"scope"`
+	Session  string      `json:"session,omitempty"`
+	Provider string      `json:"provider"`
+	Inherit  bool        `json:"inherit,omitempty"`
 }
 
 func (s State) PrepareBindingCommit(commit BindingCommit, catalog Catalog) (State, error) {
+	if s.Schema == 4 || commit.Selection.Scope == "worker" {
+		return s.prepareWorkerBindingCommit(commit, catalog)
+	}
 	fail := func() (State, error) { return State{}, errors.New("binding commit preconditions changed") }
 	if ValidateBindings(s, catalog) != nil || commit.ExpectedRevision != s.BindingRevision || len(commit.Participants) == 0 || len(commit.Participants) != len(commit.Updates) {
 		return fail()
@@ -763,7 +811,7 @@ func bindingShape(v any, t reflect.Type) error {
 		if t == reflect.TypeOf(Selection{}) {
 			identities = []string{"rootThreadId", "creationId"}
 		}
-		if t == reflect.TypeOf(Operation{}) && m["strategy"] == "fork-v1" {
+		if t == reflect.TypeOf(Operation{}) && (m["strategy"] == "fork-v1" || m["strategy"] == "fork-v2") {
 			for _, name := range []string{"sessions", "roots", "stage"} {
 				if _, ok := m[name]; !ok {
 					return errors.New("fork operation scope is missing")
@@ -833,7 +881,7 @@ func hasBindingFields(data []byte) bool {
 		return true
 	}
 	for name := range fields {
-		if strings.EqualFold(name, "bindingRevision") || strings.EqualFold(name, "bindings") {
+		if strings.EqualFold(name, "bindingRevision") || strings.EqualFold(name, "bindings") || strings.EqualFold(name, "workers") {
 			return true
 		}
 	}

@@ -82,7 +82,7 @@ const reasons = {session_identity_changed:"The retained session conversation cha
 export function providerOperationText(operation, providers, feedbackOperationId = "") {
   if (!operation || operation.dismissed) return "";
   const target = providers.find(provider => provider.id === operation.target)?.label || operation.target;
-  const scope = operation.session ? `Session ${operation.session}` : "Sessions using the workspace default";
+  const scope = operation.worker ? `${operation.worker} in session ${operation.session}` : operation.session ? `All workers in session ${operation.session}` : "Sessions using the workspace default";
   const progress = `${stages[operation.stage] || operation.stage || "Starting"}${operation.total > 0 ? ` (${operation.completed}/${operation.total})` : ""}${operation.thread ? ` · ${operation.thread}` : ""}`;
   const running = ["waiting", "applying"].includes(operation.phase);
   const end = running ? Date.now() : Date.parse(operation.finishedAt || operation.updatedAt || "");
@@ -109,7 +109,7 @@ export function providerOperationView(operation, providers, feedbackOperationId 
   const title = operation.cancelRequested && running ? "Canceling provider switch" :
     ({failed:"Provider switch failed", "recovery-required":"Provider switch paused", applied:"Provider changed", canceled:"Provider switch canceled."}[operation.phase] || `Switching to ${target}`);
   return {
-    title, target, scope: operation.session || "Sessions using the workspace default",
+    title, target, scope: operation.worker ? `${operation.worker} in session ${operation.session}` : operation.session ? `All workers in session ${operation.session}` : "Sessions using the workspace default",
     message: operation.message || "", stage: stages[operation.stage] || operation.stage || "",
     count: operation.total > 0 ? `${operation.completed || 0} of ${operation.total}` : "",
     thread: operation.thread || "", threadLabel: operation.threadLabel || "",
@@ -160,4 +160,99 @@ export function renderProviderOperation(container, operation, providers, feedbac
     details.append(node("summary", "Technical details"), node("code", view.thread));
     container.append(details);
   }
+}
+
+export function workerProviderOperationText(operation) {
+  if (!operation) return "";
+  if (operation.reason === "operation_superseded") return "A later provider request replaced this result. Reload settings to see the current selection.";
+  if (operation.reason === "operation_result_unavailable") return "This result could not be confirmed. Reload settings to see the current selection.";
+  return ({pending:"Provider request accepted. The confirmed provider is shown until the switch finishes.",
+    waiting:"Waiting to switch this worker. The confirmed provider is shown until the switch finishes.",
+    running:"Switching this worker. The confirmed provider is shown until the switch finishes.",
+    completed:"Provider changed.", failed:"The provider switch failed. Check Provider and limits for details.",
+    recovery_required:"The provider switch needs recovery. Open Provider and limits to retry the accepted switch.",
+    cancelled:"Provider switch canceled."})[operation.state] || "Provider switch status is unavailable.";
+}
+
+// Shares the settings dialog's refresh cycle; it starts no polling or background
+// tasks. A pending/uncertain request keeps its original ID and exact intent.
+export function createWorkerProviderSettings({onChange, randomUUID = () => crypto.randomUUID()}) {
+  let generation = 0, selectedClient = null, scope = "", current = null, operation = null;
+  let loading = false, unsupported = false, error = "";
+  const attempts = new Map();
+  const state = () => ({current, operation, loading, unsupported, error, requested:attempts.get(scope),
+    pending: Boolean(attempts.get(scope) && !["completed", "failed", "cancelled"].includes(operation?.state))});
+  const changed = () => onChange(state());
+  const active = (ticket, client) => ticket === generation && client === selectedClient;
+  const observeOperation = async (ticket, client) => {
+    const attempt = attempts.get(scope);
+    if (!attempt) return;
+    const value = await client.workerProviderOperation(attempt.operationId);
+    if (!active(ticket, client)) return;
+    operation = value;
+    if (value.state === "completed" && value.applied) current = value.applied;
+    if (["completed", "failed", "cancelled"].includes(value.state)) attempts.delete(scope);
+  };
+  const controller = {
+    state,
+    async open(client, key) {
+      const ticket = ++generation;
+      selectedClient = client; scope = key; current = operation = null;
+      loading = true; unsupported = false; error = ""; changed();
+      try {
+        const value = await client.workerProvider();
+        if (!active(ticket, client)) return;
+        current = value;
+        await observeOperation(ticket, client);
+      } catch (failure) {
+        if (!active(ticket, client)) return;
+        unsupported = failure.code === "worker_provider_unsupported" || failure.status === 501;
+        error = unsupported ? "Provider changes are unavailable for this worker." : failure.message;
+      } finally {
+        if (active(ticket, client)) {loading = false; changed();}
+      }
+    },
+    async models(providerId) {
+      const ticket = generation, client = selectedClient;
+      const available = await client.workerProviderModels(providerId);
+      return active(ticket, client) ? available : null;
+    },
+    async change(selection, settings = {}) {
+      const ticket = generation, client = selectedClient, key = scope;
+      if (!current || !client) throw new Error("Reload the worker settings before switching provider.");
+      const intent = {expectedRevision: current.revision,
+        ...(selection ? {providerId:selection} : {inherit:true}), ...settings};
+      let attempt = attempts.get(key);
+      if (attempt) {
+        const {operationId, ...accepted} = attempt;
+        if (JSON.stringify(accepted) !== JSON.stringify(intent)) throw new Error("Confirm the previous provider request before changing its target.");
+      } else {
+        attempt = {operationId:randomUUID(), ...intent}; attempts.set(key, attempt);
+      }
+      error = ""; changed();
+      try {
+        const value = await client.changeWorkerProvider(attempt);
+        if (!active(ticket, client)) return null;
+        operation = value;
+        if (value.state === "completed" && value.applied) current = value.applied;
+        if (["completed", "failed", "cancelled"].includes(value.state)) attempts.delete(key);
+        changed(); return value;
+      } catch (failure) {
+        if (!active(ticket, client)) return null;
+        // These explicit pre-admission rejections prove that no intent was saved.
+        if (["stale_revision", "invalid_target", "operation_conflict"].includes(failure.code)) attempts.delete(key);
+        error = failure.message; changed(); throw failure;
+      }
+    },
+    async refresh() {
+      const ticket = generation, client = selectedClient;
+      if (!client || loading || !attempts.has(scope)) return;
+      loading = true;
+      try {await observeOperation(ticket, client); if (active(ticket, client)) error = "";}
+      catch (failure) {if (active(ticket, client)) error = failure.message;}
+      finally {if (active(ticket, client)) {loading = false; changed();}}
+    },
+    close() {++generation; selectedClient = null;},
+  };
+  return controller;
 }

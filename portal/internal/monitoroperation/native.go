@@ -43,7 +43,7 @@ func ResolveDeliveryOwner(workspace, slug string, authorities ...NativeAuthority
 	if summary.Archived || summary.Codex.ThreadID == "" || summary.Creation.State == "creating" {
 		return Owner{}, errors.New("monitor owner is unavailable")
 	}
-	if summary.Codex.BindingSchema == 3 {
+	if summary.Codex.BindingSchema >= 3 {
 		if len(authorities) != 1 || authorities[0].Workspace != workspace {
 			return Owner{}, errors.New("monitor current binding context is unavailable")
 		}
@@ -59,7 +59,7 @@ func ResolveDeliveryOwner(workspace, slug string, authorities ...NativeAuthority
 
 func (n NativeDelivery) requireCurrentLead(owner Owner) error {
 	summary, err := session.Find(n.Workspace, owner.Slug)
-	if owner.RuntimeSchema != 3 && (err != nil || summary.Codex.BindingSchema != 3) {
+	if owner.RuntimeSchema < 3 && (err != nil || summary.Codex.BindingSchema < 3) {
 		return nil
 	}
 	current, err := (NativeAuthority{Workspace: n.Workspace, StateRoot: n.StateRoot, AuthorityDir: n.AuthorityDir, Socket: n.Socket}).Resolve(owner.Slug)

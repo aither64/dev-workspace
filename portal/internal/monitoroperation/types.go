@@ -31,7 +31,7 @@ type Owner struct {
 // LeadTarget is immutable accepted native provenance. Legacy owners always
 // retain their saved original target; it is never resolved to a newer child.
 func (owner Owner) LeadTarget() string {
-	if owner.RuntimeSchema == 3 {
+	if owner.RuntimeSchema == 3 || owner.RuntimeSchema == 4 {
 		return owner.LeadThreadID
 	}
 	return owner.RootThreadID
@@ -39,7 +39,7 @@ func (owner Owner) LeadTarget() string {
 
 func validOwnerLead(owner Owner) bool {
 	valid := owner.LeadThreadID != "" && len(owner.LeadThreadID) <= 512 && !strings.ContainsAny(owner.LeadThreadID, " \t\r\n\x00")
-	if owner.RuntimeSchema == 3 {
+	if owner.RuntimeSchema == 3 || owner.RuntimeSchema == 4 {
 		return valid
 	}
 	return owner.LeadThreadID == ""
@@ -61,7 +61,7 @@ func (owner *Owner) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	_, present := fields["leadThreadId"]
-	if !validOwnerLead(Owner(value)) || present != (value.RuntimeSchema == 3) {
+	if !validOwnerLead(Owner(value)) || present != (value.RuntimeSchema == 3 || value.RuntimeSchema == 4) {
 		return errors.New("invalid monitor saved lead target")
 	}
 	*owner = Owner(value)

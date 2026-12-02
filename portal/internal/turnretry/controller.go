@@ -27,11 +27,12 @@ type Backend interface {
 }
 
 type Controller struct {
-	Store   Store
-	Backend Backend
-	Clock   func() time.Time
-	Random  func() float64
-	Policy  PolicyAuthority
+	Store    Store
+	Backend  Backend
+	Clock    func() time.Time
+	Random   func() float64
+	Policy   PolicyAuthority
+	Fallback FallbackPlanner
 }
 
 func (c Controller) now() time.Time {
@@ -144,6 +145,11 @@ func (c Controller) Step(ctx context.Context, scope Scope) error {
 	if err := c.checkBoundary(ctx, tx); err != nil {
 		return err
 	}
+	if s.Fallback != nil && s.Fallback.Direction == "source" && !s.Cancelled {
+		// The outer scheduler owns the existing host switch after all Step
+		// locks are released. Source records can never dispatch continuation.
+		return nil
+	}
 	// Reconcile before current-failure/policy checks: a receipt remains valid
 	// after a newer user turn, opt-out, stop or generation recovery.
 	if s.Uncertain() {
@@ -249,7 +255,8 @@ func (c Controller) Step(ctx context.Context, scope Scope) error {
 			return err
 		}
 	}
-	if o.Status == "failed" && decision.Eligible(s, o) && o.Turn != s.Handled && (o.Turn != s.Baseline || s.BaselineActive) {
+	fallbackEligible := c.Fallback != nil && s.Transitions == 0 && decision.FallbackEligible(s, o)
+	if o.Status == "failed" && (decision.Eligible(s, o) || fallbackEligible) && o.Turn != s.Handled && (o.Turn != s.Baseline || s.BaselineActive) {
 		if err := c.Backend.Prove(ctx, scope, s, o.Turn); err != nil {
 			s.Phase, s.Reason = "blocked", "settings_unproven"
 			if errors.Is(err, ErrMissingProof) {
@@ -259,6 +266,25 @@ func (c Controller) Step(ctx context.Context, scope Scope) error {
 				return saveErr
 			}
 			return err
+		}
+	}
+	if fallbackEligible && o.Turn != s.Handled && (o.Turn != s.Baseline || s.BaselineActive) {
+		plan, err := c.Fallback.PlanFallback(ctx, scope, s, o)
+		if err != nil {
+			s.Handled, s.Phase, s.Reason = o.Turn, "blocked", "fallback_target_unavailable"
+			if saveErr := tx.Save(); saveErr != nil {
+				return saveErr
+			}
+			return err
+		}
+		if plan != nil {
+			if err := s.PrepareFallback(*plan, o, c.now(), decision); err != nil {
+				return err
+			}
+			if err := tx.Save(); err != nil {
+				return err
+			}
+			return c.Policy.Checkpoint(ctx, s, nil, c.now(), true)
 		}
 	}
 	previousChain := s.Chain

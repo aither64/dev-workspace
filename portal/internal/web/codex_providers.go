@@ -19,19 +19,20 @@ import (
 )
 
 type providerView struct {
-	Providers []codexproviders.PublicProvider `json:"providers"`
-	Active    string                          `json:"active"`
-	Operation *publicProviderOperation        `json:"operation,omitempty"`
-	Default   string                          `json:"default"`
-	Session   string                          `json:"session,omitempty"`
-	Inherited bool                            `json:"inherited"`
+	Providers       []codexproviders.PublicProvider `json:"providers"`
+	Active          string                          `json:"active"`
+	Operation       *publicProviderOperation        `json:"operation,omitempty"`
+	Default         string                          `json:"default"`
+	Session         string                          `json:"session,omitempty"`
+	Inherited       bool                            `json:"inherited"`
+	WorkerOverrides bool                            `json:"workerOverrides,omitempty"`
 }
 
 // The legacy native resolver registers this adapter. Shared portal reads never
 // choose a native global endpoint from a backend name.
 type codexScopedProviderInfo struct {
-	server       *Server
-	slug, thread string
+	server                *Server
+	slug, address, thread string
 }
 
 func (p codexScopedProviderInfo) ReadProvider(ctx context.Context, id backend.Identity) (backend.ProviderInfo, error) {
@@ -41,6 +42,9 @@ func (p codexScopedProviderInfo) ReadProvider(ctx context.Context, id backend.Id
 	result := backend.ProviderInfo{ThreadID: id.ConversationID, Generation: id.Generation,
 		ObservedAt: time.Now().UTC(), Usage: backend.ProviderUsage{State: "unavailable", Reason: "usage_unavailable"}}
 	view, err := p.server.providerSessionView(p.slug)
+	if err == nil {
+		view.Active, err = p.server.providerForWorker(p.slug, p.address)
+	}
 	limitsID := view.Active
 	if errors.Is(err, os.ErrNotExist) {
 		// Legacy hosts without a route catalog use the native subscription.
@@ -68,6 +72,7 @@ type publicProviderOperation struct {
 	Blockers        []string `json:"blockers"`
 	Message         string   `json:"message,omitempty"`
 	Session         string   `json:"session,omitempty"`
+	Worker          string   `json:"worker,omitempty"`
 	Stage           string   `json:"stage,omitempty"`
 	Thread          string   `json:"thread,omitempty"`
 	ThreadLabel     string   `json:"threadLabel,omitempty"`
@@ -109,14 +114,23 @@ func (s *Server) providerSessionView(slug string) (providerView, error) {
 		view.Active = state.Provider(slug, summary.Codex.ThreadID)
 		selection, selected := state.Sessions[slug]
 		view.Inherited = !selected || selection.RootThreadID != summary.Codex.ThreadID
+		for _, worker := range state.Workers {
+			if worker.Key.Slug == slug && worker.Key.RootThreadID == summary.Codex.ThreadID {
+				view.WorkerOverrides = true
+				break
+			}
+		}
 	}
 	for _, provider := range catalog.Providers {
 		view.Providers = append(view.Providers, provider.Public())
 	}
 	if o := state.Operation; o != nil {
 		view.Operation = &publicProviderOperation{ID: o.ID, Target: o.Target, Phase: o.Phase, Blockers: o.Blockers, Message: o.Message, Session: o.Session, Stage: o.Stage, CreatedAt: o.CreatedAt, UpdatedAt: o.UpdatedAt}
+		if o.Worker != nil {
+			view.Operation.Worker = o.Worker.Member
+		}
 		view.Operation.CancelRequested, view.Operation.Dismissed = o.CancelRequested, o.Dismissed
-		view.Operation.CanCancel = !o.CancelRequested && (o.Phase == "waiting" || o.Strategy == "scoped-v1" && o.Phase == "applying" && (o.Stage == "quiescing" || o.Stage == "preparing") || o.Strategy == "fork-v1" && (o.Phase == "applying" || o.Phase == "recovery-required") && o.Stage == "preparing")
+		view.Operation.CanCancel = !o.CancelRequested && (o.Phase == "waiting" || o.Strategy == "scoped-v1" && o.Phase == "applying" && (o.Stage == "quiescing" || o.Stage == "preparing") || codexproviders.IsForkStrategy(o.Strategy) && (o.Phase == "applying" || o.Phase == "recovery-required") && o.Stage == "preparing")
 		if o.Phase == "applied" || o.Phase == "failed" || o.Phase == "canceled" {
 			view.Operation.FinishedAt = o.UpdatedAt
 		}
@@ -280,7 +294,7 @@ func (s *Server) requireProviderAdmission(slugs ...string) error {
 			return err
 		}
 		summaries[slug] = summary
-		if summary.Codex.BindingSchema == 3 {
+		if summary.Codex.BindingSchema >= 3 && (marked == nil || summary.Codex.BindingSchema > marked.Codex.BindingSchema) {
 			marked = summary
 		}
 	}
@@ -292,7 +306,7 @@ func (s *Server) requireProviderAdmission(slugs ...string) error {
 		}
 		data, err := os.ReadFile(filepath.Join(selected, "share", "workspace-portal", "runtime-contract.json"))
 		var contract map[string]json.RawMessage
-		if err != nil || session.DecodePiCreationJSON(data, &contract, 64<<10) != nil || string(contract["codexProviderBindingStateSchema"]) != "3" || string(contract["codexProviderForkTransitionPolicy"]) != "1" || string(contract["codexRuntimeAuthoritySchema"]) != "3" {
+		if err != nil || session.DecodePiCreationJSON(data, &contract, 64<<10) != nil || !supportsProviderContract(contract, marked.Codex.BindingSchema) {
 			return errors.New("selected package cannot admit Codex bindings")
 		}
 		catalog, err := codexproviders.ReadCatalog(codexproviders.CatalogPath())
@@ -300,6 +314,9 @@ func (s *Server) requireProviderAdmission(slugs ...string) error {
 			return err
 		}
 		state, err := codexproviders.ReadBindingState(s.config.UserStateRoot, s.config.WorkspaceName, s.config.Workspace, s.config.CodexSocket, catalog)
+		if err == nil && !supportsProviderContract(contract, state.Schema) {
+			return errors.New("selected package cannot read current Codex bindings")
+		}
 		if err != nil {
 			return err
 		}
@@ -308,9 +325,9 @@ func (s *Server) requireProviderAdmission(slugs ...string) error {
 			if summary == nil {
 				return errors.New("marked admission scope is incomplete")
 			}
-			if summary.Codex.BindingSchema == 3 {
+			if summary.Codex.BindingSchema >= 3 {
 				binding, ok := state.Bindings[slug]
-				if summary.Schema != 6 || summary.Codex.SocketPath != s.config.CodexSocket || !ok || binding.RootThreadID != summary.Codex.ThreadID {
+				if (summary.Schema != 6 && summary.Schema != 7) || summary.Codex.SocketPath != s.config.CodexSocket || !ok || binding.RootThreadID != summary.Codex.ThreadID {
 					return errors.New("marked admission origin changed")
 				}
 			} else if _, ok := state.Bindings[slug]; ok {
@@ -367,6 +384,18 @@ func (s *Server) requireProviderAdmission(slugs ...string) error {
 		return errors.New("workspace provider transition is reserved; wait for completion or recover it")
 	}
 	return nil
+}
+
+// New packages admit the retained uniform schema as well as mixed workers;
+// marked schema-4 sessions require all three matching reader capabilities.
+func supportsProviderContract(contract map[string]json.RawMessage, required int) bool {
+	modern := string(contract["codexProviderBindingStateSchema"]) == "4" &&
+		string(contract["codexProviderForkTransitionPolicy"]) == "2" &&
+		string(contract["codexRuntimeAuthoritySchema"]) == "4"
+	legacy := string(contract["codexProviderBindingStateSchema"]) == "3" &&
+		string(contract["codexProviderForkTransitionPolicy"]) == "1" &&
+		string(contract["codexRuntimeAuthoritySchema"]) == "3"
+	return modern || required == 3 && legacy
 }
 
 func (s *Server) validateCreationProvider(id string) error {

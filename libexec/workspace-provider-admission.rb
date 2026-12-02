@@ -94,14 +94,15 @@ module WorkspaceProviderAdmission
     stat = File.lstat(path)
     raise 'invalid workspace provider state' unless stat.file? && stat.uid == Process.euid && (stat.mode & 0o777) == 0o600 && stat.size <= 1024 * 1024
     data = JSON.parse(File.binread(path, 1024 * 1024 + 1))
-    data = binding_state(environment, workspace, socket) if data['schema'] == 3 || data.key?('bindings') || data.key?('bindingRevision') || data.dig('operation', 'strategy') == 'fork-v1'
-    unless [1, 2, 3].include?(data['schema']) && data['workspace'] == name && data['root'] == workspace && data['socket'] == socket
+    data = binding_state(environment, workspace, socket) if data['schema'] >= 3 || data.key?('bindings') || data.key?('bindingRevision') || DevWorkspaceHost::ProviderBindings.fork_strategy?(data.dig('operation', 'strategy'))
+    unless [1, 2, 3, 4].include?(data['schema']) && data['workspace'] == name && data['root'] == workspace && data['socket'] == socket
       raise 'workspace provider state has a different ownership identity'
     end
     operation = data['operation']
     return unless operation
     raise 'invalid workspace provider operation' unless %w[waiting applying applied canceled failed recovery-required].include?(operation['phase'])
     if %w[applying recovery-required].include?(operation['phase'])
+      return if operation['strategy'] == 'fork-v2' && slug && !operation.fetch('sessions').include?(slug)
       if operation['strategy'] == 'scoped-v1'
         return unless slug
         if operation['session']

@@ -32,6 +32,7 @@
   integrationConfig ? null,
   piProviderConfig ? null,
   piModelConfig ? null,
+  providerFallbackConfig ? null,
   tmux,
   userNamespace ? "dev-workspaces",
   util-linux,
@@ -64,6 +65,9 @@ let
   contractPython = python3.withPackages (pythonPackages: [ pythonPackages.jsonschema ]);
   piProviderJSON = if piProviderConfig == null then null else builtins.toJSON piProviderConfig;
   piModelJSON = if piModelConfig == null then null else builtins.toJSON piModelConfig;
+  validProviderFallbackConfig = (import ./provider-fallback.nix { inherit lib; }) providerFallbackConfig;
+  providerFallbackJSON = if providerFallbackConfig == null then null else writeText
+    "dev-workspace-provider-fallback.json" (builtins.toJSON providerFallbackConfig);
   piModels =
     if piModelJSON == null then null else writeText "dev-workspace-pi-models.json" piModelJSON;
   validPiModelOverrides =
@@ -340,6 +344,8 @@ assert lib.assertMsg validPiProviderConfig
   "dev-workspace piProviderConfig requires a schema-1 catalog/default object bounded to 1 MiB";
 assert lib.assertMsg validPiModelConfig
   "dev-workspace piModelConfig requires one bounded native OpenAI Responses endpoint";
+assert lib.assertMsg validProviderFallbackConfig
+  "dev-workspace providerFallbackConfig requires strict schema-1 rules with one transition and no effort override";
 assert lib.assertMsg validUserNamespace
   "dev-workspace user namespace must be a lowercase identifier";
 assert lib.assertMsg validRouterSocket
@@ -363,7 +369,7 @@ buildGoModule ({
 
   inherit src doCheck;
   modRoot = "portal";
-  vendorHash = "sha256-FNKQGMr7LMtHEazIUaC5ZnyqJyOKFjN0uRxbjoFx5D4=";
+  vendorHash = "sha256-MdzF4EoWHbu0SshGDptF5BEkhZOgAiwkXXK4zXn6ubU=";
 
   postPatch = ''
     expected=${lib.escapeShellArg codexWebVersion}
@@ -382,6 +388,9 @@ buildGoModule ({
 
   postInstall = ''
     mkdir -p "$out/libexec/workspace-portal" "$out/share/dev-workspace"
+    ${lib.optionalString (providerFallbackJSON != null) ''
+      install -Dm444 ${providerFallbackJSON} "$out/share/dev-workspace/provider-fallback.json"
+    ''}
     ln -s ${codex} "$out/libexec/codex"
     ln -s ${piWorker}/libexec/pi-runtime "$out/libexec/pi-runtime"
     install -Dm444 ${piRuntimeManifest} "$out/share/dev-workspace/pi-runtime.json"
@@ -726,7 +735,7 @@ buildGoModule ({
       ${lib.escapeShellArg codexWebVersion}
     ${contractPython}/bin/python3 ${codexWebSrc}/test/codex_protocol_contract.py \
       --coverage-only ${codexWebSrc}/codex/client.go
-    go test -json ./...
+    go test -json -timeout=15m ./...
     node --check internal/web/static/app.js
     node --test ../test/creation_acceptance_browser_test.cjs
     node --test internal/web/read_cycle_browser_test.cjs

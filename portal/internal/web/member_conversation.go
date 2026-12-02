@@ -231,7 +231,7 @@ func (client memberConversationClient) UpdateThreadSettings(ctx context.Context,
 	if update.ReasoningEffort != nil {
 		effort = *update.ReasoningEffort
 	}
-	if err := client.server.validateModelSettings(ctx, codex.ThreadSettings{Model: model, ReasoningEffort: effort}, false, client.slug); err != nil {
+	if err := client.server.validateWorkerModelSettings(ctx, codex.ThreadSettings{Model: model, ReasoningEffort: effort}, client.slug, client.address); err != nil {
 		return codex.ThreadSettings{}, err
 	}
 	settings, err := client.Client.UpdateThreadSettings(ctx, threadID, update)
@@ -242,7 +242,7 @@ func (client memberConversationClient) UpdateThreadSettings(ctx context.Context,
 		_, err = client.service.Store.Update(ctx, client.slug, client.rootThreadID, false, func(roster *teamruntime.Roster) error {
 			for index := range roster.Members {
 				current := &roster.Members[index]
-				if current.Address == client.address && current.State == "ready" && current.Thread == threadID && current.RetireIntent == "" {
+				if current.Address == client.address && current.State == "ready" && current.Thread == member.Thread && current.RemovedAt == nil && current.RetireIntent == "" {
 					current.Model, current.Effort = model, effort
 					return nil
 				}

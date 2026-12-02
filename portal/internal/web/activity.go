@@ -356,7 +356,7 @@ func (s *Server) allowActivityFinalPersistence(thread string) bool {
 		return s.requireProviderAdmission() == nil
 	}
 	op := state.Operation
-	if op == nil || op.Strategy != "fork-v1" || op.Snapshot == "" || op.Phase != "waiting" && !op.Reserved() {
+	if op == nil || !codexproviders.IsForkStrategy(op.Strategy) || op.Snapshot == "" || op.Phase != "waiting" && !op.Reserved() {
 		return true
 	}
 	owner, err := s.recoveryStore().ThreadOwner(thread)
@@ -499,7 +499,7 @@ func (m *activityMonitor) owns(summary session.Summary) bool {
 		authority.CodexSocketPath != config.CodexSocket {
 		return false
 	}
-	if summary.Codex.BindingSchema == 3 {
+	if summary.Codex.BindingSchema >= 3 {
 		if _, err := m.currentActivityThread(&summary, "lead", summary.Codex.ThreadID); err != nil {
 			return false
 		}
@@ -509,7 +509,7 @@ func (m *activityMonitor) owns(summary session.Summary) bool {
 }
 
 func (m *activityMonitor) currentActivityThread(summary *session.Summary, member, original string) (string, error) {
-	if summary.Codex.BindingSchema != 3 {
+	if summary.Codex.BindingSchema < 3 {
 		return original, nil
 	}
 	store, err := teamruntime.NewStore(m.server.config.UserStateRoot, m.server.config.Workspace)
@@ -541,7 +541,7 @@ func (m *activityMonitor) activityTarget(conversationID string) (codexproviders.
 		}
 		original, member = row.Thread, address
 	}
-	if summary.Codex.BindingSchema != 3 {
+	if summary.Codex.BindingSchema < 3 {
 		return codexproviders.ResolvedBinding{ThreadID: original}, nil
 	}
 	store, err := teamruntime.NewStore(m.server.config.UserStateRoot, m.server.config.Workspace)

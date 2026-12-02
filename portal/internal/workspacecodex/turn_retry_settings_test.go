@@ -23,28 +23,30 @@ import (
 // This fixture drives the production wrappers and exact rollout/history reader.
 // It models native warm-object retention, not a native compatibility test.
 type retrySettingsWire struct {
-	mu                                     sync.Mutex
-	t                                      *testing.T
-	client                                 *Client
-	scope                                  turnretry.Scope
-	cwd, rollout                           string
-	thread, turn, status, loaded, provider string
-	model, effort, mode                    string
-	policy                                 codex.ThreadPolicy
-	bound                                  bool
-	queue                                  []codex.QueueEntry
-	items                                  []any
-	resumes, settings, policyUpdates       int
-	starts                                 int
-	failureCode                            string
-	failureMessage                         string
-	explicitInput                          string
-	pendingQuestion                        bool
-	boundary                               bool
-	change                                 string
-	recordDirectory                        string
-	retryPageLimit, retryPageCalls         int
-	retryNextCursor                        string
+	mu                                                                     sync.Mutex
+	t                                                                      *testing.T
+	client                                                                 *Client
+	scope                                                                  turnretry.Scope
+	cwd, rollout                                                           string
+	thread, turn, status, loaded, provider                                 string
+	model, effort, mode                                                    string
+	policy                                                                 codex.ThreadPolicy
+	bound                                                                  bool
+	queue                                                                  []codex.QueueEntry
+	items                                                                  []any
+	resumes, settings, policyUpdates                                       int
+	starts                                                                 int
+	failureCode                                                            string
+	failureMessage                                                         string
+	explicitInput                                                          string
+	pendingQuestion                                                        bool
+	boundary                                                               bool
+	change                                                                 string
+	recordDirectory                                                        string
+	retryPageLimit, retryPageCalls                                         int
+	retryNextCursor                                                        string
+	historicalThread, historicalRollout, historicalModel, historicalEffort string
+	goalActive                                                             bool
 }
 
 func newRetrySettingsWire(t *testing.T, member bool, initialMode string) *retrySettingsWire {
@@ -206,6 +208,9 @@ func (w *retrySettingsWire) reply(req map[string]any) (any, string, any) {
 	p, _ := req["params"].(map[string]any)
 	switch req["method"] {
 	case "thread/read":
+		if w.historicalThread != "" && p["threadId"] == w.historicalThread {
+			return map[string]any{"thread": map[string]any{"id": w.historicalThread, "cwd": w.cwd, "source": "vscode", "path": w.historicalRollout, "modelProvider": "fixture", "model": w.historicalModel, "reasoningEffort": w.historicalEffort, "status": map[string]any{"type": "notLoaded"}}}, "", nil
+		}
 		if w.boundary && w.change == "postcheck-error" {
 			return nil, "synthetic postcheck failure", nil
 		}
@@ -324,6 +329,11 @@ func (w *retrySettingsWire) reply(req map[string]any) (any, string, any) {
 			entries = append(entries, map[string]any{"id": entry.ID, "clientUserMessageId": entry.ClientUserMessageID, "input": []any{map[string]any{"type": "text", "text": entry.Text}}})
 		}
 		return map[string]any{"data": entries, "nextCursor": nil}, "", nil
+	case "thread/goal/get":
+		if w.goalActive {
+			return map[string]any{"goal": map[string]any{"threadId": w.thread, "status": "active"}}, "", nil
+		}
+		return map[string]any{"goal": nil}, "", nil
 	case "turn/start":
 		w.starts++
 		text := p["input"].([]any)[0].(map[string]any)["text"].(string)

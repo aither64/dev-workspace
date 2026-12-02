@@ -33,38 +33,53 @@ type retryProvider struct {
 func retryView(state turnretry.State, now time.Time) conversation.RetryStatus {
 	clock := max(now.UnixMilli(), state.ClockMS)
 	status := conversation.RetryStatus{Enabled: state.Enabled, Class: state.Class, Phase: state.Phase, Attempt: int(min(state.Attempt, uint64(1<<53))), ServerNowMS: now.UnixMilli(), CyberUsed: state.CyberUsed(clock), CyberLimit: turnretry.CyberLimit}
+	if state.Phase == "fallback" {
+		status.Phase = "scheduled"
+	}
 	if state.DeadlineMS > 0 {
 		v := state.DeadlineMS
 		status.NextAttemptAtMS = &v
 	}
 	// Internal reason codes never become user-visible protocol text.
 	status.Reason = map[string]string{
-		"proof_pending":        "Automatic retry is checking the conversation history. You can send a message while it waits.",
-		"proof_unavailable":    "Automatic retry is waiting for conversation history. You can continue manually.",
-		"evidence_unavailable": "Automatic retry settings are unavailable. You can continue manually.",
-		"settings_unproven":    "The failed turn's settings could not be verified. Continue manually.",
-		"cyber_limit":          "Automatic retries stopped after 30 attempts within 5 minutes. Continue manually to try again.",
-		"outcome_unknown":      "Waiting to confirm whether the retry started.",
-		"admission_held":       "Automatic retry is waiting for the conversation to become available.",
-		"dispatch_refused":     "The conversation changed before the retry could start. Continue manually.",
-		"identity_changed":     "The session changed. Continue manually.",
-		"binding_changed":      "Settings changed. Continue manually.",
-		"settings_changed":     "Settings changed. Continue manually.",
-		"manual_input":         "New input cancelled the pending retry.",
-		"superseded":           "New input cancelled the pending retry.",
-		"disabled":             "Automatic retry is off.",
-		"cancelled":            "Automatic retry cancelled.",
-		"lifecycle":            "Automatic retry cancelled.",
-		"interrupted":          "Automatic retry cancelled.",
-		"activated":            "New input cancelled the pending retry.",
-		"queue_started":        "New input cancelled the pending retry.",
+		"proof_pending":               "Automatic retry is checking the conversation history. You can send a message while it waits.",
+		"proof_unavailable":           "Automatic retry is waiting for conversation history. You can continue manually.",
+		"evidence_unavailable":        "Automatic retry settings are unavailable. You can continue manually.",
+		"settings_unproven":           "The failed turn's settings could not be verified. Continue manually.",
+		"cyber_limit":                 "Automatic retries stopped after 30 attempts within 5 minutes. Continue manually to try again.",
+		"outcome_unknown":             "Waiting to confirm whether the retry started.",
+		"admission_held":              "Automatic retry is waiting for the conversation to become available.",
+		"dispatch_refused":            "The conversation changed before the retry could start. Continue manually.",
+		"identity_changed":            "The session changed. Continue manually.",
+		"binding_changed":             "Settings changed. Continue manually.",
+		"settings_changed":            "Settings changed. Continue manually.",
+		"manual_input":                "New input cancelled the pending retry.",
+		"superseded":                  "New input cancelled the pending retry.",
+		"disabled":                    "Automatic retry is off.",
+		"cancelled":                   "Automatic retry cancelled.",
+		"lifecycle":                   "Automatic retry cancelled.",
+		"interrupted":                 "Automatic retry cancelled.",
+		"activated":                   "New input cancelled the pending retry.",
+		"queue_started":               "New input cancelled the pending retry.",
+		"fallback_prepared":           "Automatic fallback is preparing the configured provider and model.",
+		"fallback_target_unavailable": "The configured fallback is unavailable. Check the provider and model settings before continuing manually.",
+		"fallback_policy_changed":     "The fallback policy changed. Continue manually.",
+		"fallback_switch_waiting":     "Automatic fallback is waiting for the provider switch.",
+		"fallback_switch_recovery":    "The provider switch needs recovery before automatic continuation can proceed.",
+		"fallback_handoff":            "The provider changed. Checking whether automatic continuation can proceed.",
+		"fallback_continuation_held":  "The provider changed, but automatic continuation is held. Inspect the conversation and continue manually.",
 	}[state.Reason]
 	return status
 }
 
-func (p retryProvider) ReadRetry(_ context.Context, thread string) (conversation.RetryStatus, error) {
+func (p retryProvider) ReadRetry(ctx context.Context, thread string) (conversation.RetryStatus, error) {
 	if thread != p.scope.Thread {
 		return conversation.RetryStatus{}, errors.New("retry target changed")
+	}
+	var ownerErr error
+	p, ownerErr = p.fallbackOwner(ctx)
+	if ownerErr != nil {
+		return conversation.RetryStatus{}, ownerErr
 	}
 	state, err := p.client.RetryStore().Load(p.scope)
 	if errors.Is(err, os.ErrNotExist) {
@@ -200,6 +215,9 @@ func (s *Server) stepTurnRetry(ctx context.Context, client turnRetryClient, id s
 }
 
 func (s *Server) stepTurnRetryCapturing(ctx context.Context, client turnRetryClient, id string, settlement *retrySettlement) error {
+	if err := s.advanceProviderFallback(ctx, client, id); err != nil {
+		return err
+	}
 	if err := s.reconcileTurnRetry(ctx, client, id); err != nil {
 		return err
 	}
@@ -248,6 +266,9 @@ func (s *Server) stepTurnRetryCapturing(ctx context.Context, client turnRetryCli
 		authority = settlement
 	}
 	controller := turnretry.Controller{Store: client.RetryStore(), Backend: client.RetryBackend(), Random: rand.Float64, Policy: authority}
+	if managed, ok := client.(*workspacecodex.Client); ok {
+		controller.Fallback = retryFallbackPlanner{server: s, client: managed, id: id}
+	}
 	err = controller.Step(ctx, scope)
 	if err != nil && settlement != nil {
 		settlement.token = nil
@@ -299,13 +320,20 @@ func (s *Server) reconcileTurnRetry(ctx context.Context, client turnRetryClient,
 	}
 	defer operation()
 	thread, project := summary.Codex.ThreadID, ""
+	memberAddress := "lead"
 	if address != "" {
 		member, err := readyConversationMember(service.Store, slug, thread, address)
 		if err != nil {
 			return err
 		}
 		thread, project = member.Thread, member.ProjectID
+		memberAddress = address
 	}
+	current, err := service.Store.ResolveConversation(slug, summary.Codex.ThreadID, memberAddress, thread)
+	if err != nil {
+		return err
+	}
+	thread = current.ThreadID
 	conversation := s.messageLock(id)
 	if err := conversation.Lock(ctx); err != nil {
 		return err

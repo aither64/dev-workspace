@@ -145,7 +145,7 @@ func (s *Server) monitorViewCurrentOwner(summary *session.Summary) *monitoropera
 	if err != nil || owner.Socket != s.config.CodexSocket {
 		return nil
 	}
-	if owner.RuntimeSchema != 3 {
+	if owner.RuntimeSchema < 3 {
 		// ReadState can synthesize the catalog's initial selection on absence.
 		// Missing proof leaves native health unknown, not recipient identity.
 		// Ordinary admission above still rejects malformed/conflicting state.

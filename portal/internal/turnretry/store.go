@@ -159,6 +159,20 @@ func (s Store) Load(scope Scope) (State, error) {
 			}
 			return State{}, errors.New("retry evidence database is missing")
 		}
+		if err == nil && marker.ProviderFallback != 1 {
+			if state.providerFallbackDependent() {
+				return State{}, errors.New("provider fallback metadata has no capability marker")
+			}
+			// Use the existing indexed evidence reader, including rows outside
+			// the working batch. No unmarked fallback proof may load as legacy.
+			proofs, proofErr := state.readEvidence("p.origin=?", []any{"provider-fallback"}, 1)
+			if proofErr != nil {
+				return State{}, proofErr
+			}
+			if len(proofs) != 0 {
+				return State{}, errors.New("provider fallback proof has no capability marker")
+			}
+		}
 		return state, err
 	}
 	return decodeState(scope, data)
@@ -245,7 +259,7 @@ func validate(scope Scope, state State) error {
 		return errors.New("retry state identity or bounds changed")
 	}
 	switch state.Phase {
-	case "idle", "scheduled", "submitting", "reconciling", "running", "cancelled", "exhausted", "blocked":
+	case "idle", "scheduled", "submitting", "reconciling", "running", "cancelled", "exhausted", "blocked", "fallback":
 	default:
 		return errors.New("unsupported retry phase")
 	}
@@ -286,6 +300,9 @@ func validate(scope Scope, state State) error {
 		}
 	}
 	if err := state.validateManagedTurn(); err != nil {
+		return err
+	}
+	if err := state.validateFallback(); err != nil {
 		return err
 	}
 	if state.Pending != nil {

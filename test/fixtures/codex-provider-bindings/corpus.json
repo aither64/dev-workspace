@@ -2580,6 +2580,908 @@
           "value": null
         }
       ]
+    },
+    {
+      "name": "worker-empty-map",
+      "action": "decode",
+      "valid": true,
+      "patches": [
+        {
+          "target": "state",
+          "path": [
+            "schema"
+          ],
+          "value": 4
+        },
+        {
+          "target": "state",
+          "path": [
+            "workers"
+          ],
+          "value": {}
+        }
+      ]
+    },
+    {
+      "name": "worker-missing-map",
+      "action": "decode",
+      "valid": false,
+      "patches": [
+        {
+          "target": "state",
+          "path": [
+            "schema"
+          ],
+          "value": 4
+        },
+        {
+          "target": "state",
+          "path": [
+            "workers"
+          ],
+          "value": {}
+        },
+        {
+          "target": "state",
+          "path": [
+            "workers"
+          ],
+          "remove": true
+        }
+      ]
+    },
+    {
+      "name": "worker-legacy-map",
+      "action": "decode",
+      "valid": false,
+      "patches": [
+        {
+          "target": "state",
+          "path": [
+            "schema"
+          ],
+          "value": 4
+        },
+        {
+          "target": "state",
+          "path": [
+            "workers"
+          ],
+          "value": {}
+        },
+        {
+          "target": "state",
+          "path": [
+            "schema"
+          ],
+          "value": 3
+        }
+      ]
+    },
+    {
+      "name": "worker-explicit-same-provider",
+      "action": "decode",
+      "valid": true,
+      "patches": [
+        {
+          "target": "state",
+          "path": [
+            "schema"
+          ],
+          "value": 4
+        },
+        {
+          "target": "state",
+          "path": [
+            "workers"
+          ],
+          "value": {}
+        },
+        {
+          "target": "state",
+          "path": [
+            "workers"
+          ],
+          "value": {
+            "ce339ce3cc9faff9d3592769d9699c89ec90692b46e2d4ff3a45c2c3ba4efdf5": {
+              "key": {
+                "workspace": "/workspace",
+                "slug": "alpha",
+                "incarnation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "rootThreadId": "lead-a",
+                "member": "implementer0",
+                "originalThreadId": "member-a"
+              },
+              "provider": "openai"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "worker-wrong-map-key",
+      "action": "decode",
+      "valid": false,
+      "patches": [
+        {
+          "target": "state",
+          "path": [
+            "schema"
+          ],
+          "value": 4
+        },
+        {
+          "target": "state",
+          "path": [
+            "workers"
+          ],
+          "value": {}
+        },
+        {
+          "target": "state",
+          "path": [
+            "workers"
+          ],
+          "value": {
+            "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc": {
+              "key": {
+                "workspace": "/workspace",
+                "slug": "alpha",
+                "incarnation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "rootThreadId": "lead-a",
+                "member": "implementer0",
+                "originalThreadId": "member-a"
+              },
+              "provider": "openai"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "worker-wrong-incarnation",
+      "action": "decode",
+      "valid": false,
+      "patches": [
+        {
+          "target": "state",
+          "path": [
+            "schema"
+          ],
+          "value": 4
+        },
+        {
+          "target": "state",
+          "path": [
+            "workers"
+          ],
+          "value": {}
+        },
+        {
+          "target": "state",
+          "path": [
+            "workers"
+          ],
+          "value": {
+            "f810b91c572c87f78d7026f23729ef18a73aa56c2407010e22ff1705a785931a": {
+              "key": {
+                "workspace": "/workspace",
+                "slug": "alpha",
+                "incarnation": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                "rootThreadId": "lead-a",
+                "member": "implementer0",
+                "originalThreadId": "member-a"
+              },
+              "provider": "openai"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "worker-reused-address",
+      "action": "decode",
+      "valid": false,
+      "patches": [
+        {
+          "target": "state",
+          "path": [
+            "schema"
+          ],
+          "value": 4
+        },
+        {
+          "target": "state",
+          "path": [
+            "workers"
+          ],
+          "value": {}
+        },
+        {
+          "target": "state",
+          "path": [
+            "workers"
+          ],
+          "value": {
+            "bd3a6cd60055274f1d2d4340ddce074136ea63dff6773b0da246c526cc5a97ce": {
+              "key": {
+                "workspace": "/workspace",
+                "slug": "alpha",
+                "incarnation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "rootThreadId": "lead-a",
+                "member": "implementer1",
+                "originalThreadId": "member-a"
+              },
+              "provider": "openai"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "worker-unavailable-provider",
+      "action": "decode",
+      "valid": false,
+      "patches": [
+        {
+          "target": "state",
+          "path": [
+            "schema"
+          ],
+          "value": 4
+        },
+        {
+          "target": "state",
+          "path": [
+            "workers"
+          ],
+          "value": {}
+        },
+        {
+          "target": "state",
+          "path": [
+            "workers"
+          ],
+          "value": {
+            "ce339ce3cc9faff9d3592769d9699c89ec90692b46e2d4ff3a45c2c3ba4efdf5": {
+              "key": {
+                "workspace": "/workspace",
+                "slug": "alpha",
+                "incarnation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "rootThreadId": "lead-a",
+                "member": "implementer0",
+                "originalThreadId": "member-a"
+              },
+              "provider": "missing"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "worker-mixed-resolve",
+      "action": "resolve",
+      "valid": true,
+      "patches": [
+        {
+          "target": "state",
+          "path": [
+            "schema"
+          ],
+          "value": 4
+        },
+        {
+          "target": "state",
+          "path": [
+            "workers"
+          ],
+          "value": {}
+        },
+        {
+          "target": "state",
+          "path": [
+            "workers"
+          ],
+          "value": {
+            "ce339ce3cc9faff9d3592769d9699c89ec90692b46e2d4ff3a45c2c3ba4efdf5": {
+              "key": {
+                "workspace": "/workspace",
+                "slug": "alpha",
+                "incarnation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "rootThreadId": "lead-a",
+                "member": "implementer0",
+                "originalThreadId": "member-a"
+              },
+              "provider": "pool"
+            }
+          }
+        },
+        {
+          "target": "state",
+          "path": [
+            "bindings",
+            "alpha",
+            "conversations",
+            "member-a",
+            "provider"
+          ],
+          "value": "pool"
+        },
+        {
+          "target": "document",
+          "path": [
+            "current"
+          ],
+          "value": {
+            "key": {
+              "workspace": "/workspace",
+              "slug": "alpha",
+              "incarnation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "rootThreadId": "lead-a",
+              "member": "implementer0",
+              "originalThreadId": "member-a"
+            },
+            "bindingRequired": true,
+            "expectedRevision": 3,
+            "provider": "pool",
+            "socket": "/runtime/codex.sock",
+            "eligible": true
+          }
+        }
+      ],
+      "thread": "member-c"
+    },
+    {
+      "name": "worker-explicit-selection-only",
+      "action": "commit",
+      "valid": true,
+      "patches": [
+        {
+          "target": "state",
+          "path": [
+            "schema"
+          ],
+          "value": 4
+        },
+        {
+          "target": "state",
+          "path": [
+            "workers"
+          ],
+          "value": {}
+        },
+        {
+          "target": "document",
+          "path": [
+            "commit"
+          ],
+          "value": {
+            "expectedRevision": 3,
+            "participants": [
+              {
+                "key": {
+                  "workspace": "/workspace",
+                  "slug": "alpha",
+                  "incarnation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "rootThreadId": "lead-a",
+                  "member": "implementer0",
+                  "originalThreadId": "member-a"
+                },
+                "bindingRequired": true,
+                "expectedRevision": 3,
+                "provider": "openai",
+                "socket": "/runtime/codex.sock",
+                "eligible": true
+              }
+            ],
+            "updates": [
+              {
+                "key": {
+                  "workspace": "/workspace",
+                  "slug": "alpha",
+                  "incarnation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "rootThreadId": "lead-a",
+                  "member": "implementer0",
+                  "originalThreadId": "member-a"
+                },
+                "threadId": "member-c",
+                "provider": "openai"
+              }
+            ],
+            "selection": {
+              "scope": "worker",
+              "session": "alpha",
+              "provider": "openai",
+              "worker": {
+                "workspace": "/workspace",
+                "slug": "alpha",
+                "incarnation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "rootThreadId": "lead-a",
+                "member": "implementer0",
+                "originalThreadId": "member-a"
+              }
+            }
+          }
+        },
+        {
+          "target": "document",
+          "path": [
+            "commitEvidence"
+          ],
+          "remove": true
+        }
+      ],
+      "revision": 4,
+      "schema": 4
+    },
+    {
+      "name": "worker-clear-selection-only",
+      "action": "commit",
+      "valid": true,
+      "patches": [
+        {
+          "target": "state",
+          "path": [
+            "schema"
+          ],
+          "value": 4
+        },
+        {
+          "target": "state",
+          "path": [
+            "workers"
+          ],
+          "value": {}
+        },
+        {
+          "target": "state",
+          "path": [
+            "workers"
+          ],
+          "value": {
+            "ce339ce3cc9faff9d3592769d9699c89ec90692b46e2d4ff3a45c2c3ba4efdf5": {
+              "key": {
+                "workspace": "/workspace",
+                "slug": "alpha",
+                "incarnation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "rootThreadId": "lead-a",
+                "member": "implementer0",
+                "originalThreadId": "member-a"
+              },
+              "provider": "openai"
+            }
+          }
+        },
+        {
+          "target": "document",
+          "path": [
+            "commit"
+          ],
+          "value": {
+            "expectedRevision": 3,
+            "participants": [
+              {
+                "key": {
+                  "workspace": "/workspace",
+                  "slug": "alpha",
+                  "incarnation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "rootThreadId": "lead-a",
+                  "member": "implementer0",
+                  "originalThreadId": "member-a"
+                },
+                "bindingRequired": true,
+                "expectedRevision": 3,
+                "provider": "openai",
+                "socket": "/runtime/codex.sock",
+                "eligible": true
+              }
+            ],
+            "updates": [
+              {
+                "key": {
+                  "workspace": "/workspace",
+                  "slug": "alpha",
+                  "incarnation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "rootThreadId": "lead-a",
+                  "member": "implementer0",
+                  "originalThreadId": "member-a"
+                },
+                "threadId": "member-c",
+                "provider": "openai"
+              }
+            ],
+            "selection": {
+              "scope": "worker",
+              "session": "alpha",
+              "provider": "openai",
+              "worker": {
+                "workspace": "/workspace",
+                "slug": "alpha",
+                "incarnation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "rootThreadId": "lead-a",
+                "member": "implementer0",
+                "originalThreadId": "member-a"
+              },
+              "inherit": true
+            }
+          }
+        },
+        {
+          "target": "document",
+          "path": [
+            "commitEvidence"
+          ],
+          "remove": true
+        }
+      ],
+      "revision": 4,
+      "schema": 4
+    },
+    {
+      "name": "worker-explicit-stale-revision",
+      "action": "commit",
+      "valid": false,
+      "patches": [
+        {
+          "target": "state",
+          "path": [
+            "schema"
+          ],
+          "value": 4
+        },
+        {
+          "target": "state",
+          "path": [
+            "workers"
+          ],
+          "value": {}
+        },
+        {
+          "target": "document",
+          "path": [
+            "commit"
+          ],
+          "value": {
+            "expectedRevision": 2,
+            "participants": [
+              {
+                "key": {
+                  "workspace": "/workspace",
+                  "slug": "alpha",
+                  "incarnation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "rootThreadId": "lead-a",
+                  "member": "implementer0",
+                  "originalThreadId": "member-a"
+                },
+                "bindingRequired": true,
+                "expectedRevision": 3,
+                "provider": "openai",
+                "socket": "/runtime/codex.sock",
+                "eligible": true
+              }
+            ],
+            "updates": [
+              {
+                "key": {
+                  "workspace": "/workspace",
+                  "slug": "alpha",
+                  "incarnation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "rootThreadId": "lead-a",
+                  "member": "implementer0",
+                  "originalThreadId": "member-a"
+                },
+                "threadId": "member-c",
+                "provider": "openai"
+              }
+            ],
+            "selection": {
+              "scope": "worker",
+              "session": "alpha",
+              "provider": "openai",
+              "worker": {
+                "workspace": "/workspace",
+                "slug": "alpha",
+                "incarnation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "rootThreadId": "lead-a",
+                "member": "implementer0",
+                "originalThreadId": "member-a"
+              }
+            }
+          }
+        },
+        {
+          "target": "document",
+          "path": [
+            "commitEvidence"
+          ],
+          "remove": true
+        }
+      ]
+    },
+    {
+      "name": "worker-partial-member-fork",
+      "action": "commit",
+      "valid": true,
+      "patches": [
+        {
+          "target": "state",
+          "path": [
+            "schema"
+          ],
+          "value": 4
+        },
+        {
+          "target": "state",
+          "path": [
+            "workers"
+          ],
+          "value": {}
+        },
+        {
+          "target": "document",
+          "path": [
+            "commit"
+          ],
+          "value": {
+            "expectedRevision": 3,
+            "participants": [
+              {
+                "key": {
+                  "workspace": "/workspace",
+                  "slug": "alpha",
+                  "incarnation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "rootThreadId": "lead-a",
+                  "member": "implementer0",
+                  "originalThreadId": "member-a"
+                },
+                "bindingRequired": true,
+                "expectedRevision": 3,
+                "provider": "openai",
+                "socket": "/runtime/codex.sock",
+                "eligible": true
+              }
+            ],
+            "updates": [
+              {
+                "key": {
+                  "workspace": "/workspace",
+                  "slug": "alpha",
+                  "incarnation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "rootThreadId": "lead-a",
+                  "member": "implementer0",
+                  "originalThreadId": "member-a"
+                },
+                "threadId": "member-d",
+                "provider": "pool"
+              }
+            ],
+            "selection": {
+              "scope": "worker",
+              "session": "alpha",
+              "provider": "pool",
+              "worker": {
+                "workspace": "/workspace",
+                "slug": "alpha",
+                "incarnation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "rootThreadId": "lead-a",
+                "member": "implementer0",
+                "originalThreadId": "member-a"
+              }
+            }
+          }
+        },
+        {
+          "target": "document",
+          "path": [
+            "commitEvidence"
+          ],
+          "value": "{\"schema\":2,\"operationId\":\"33333333-3333-4333-8333-333333333333\",\"workspace\":\"work\",\"root\":\"/workspace\",\"socket\":\"/runtime/codex.sock\",\"previousBindingRevision\":3,\"committedBindingRevision\":4,\"snapshotDigest\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"participants\":[{\"key\":{\"workspace\":\"/workspace\",\"slug\":\"alpha\",\"incarnation\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"rootThreadId\":\"lead-a\",\"member\":\"implementer0\",\"originalThreadId\":\"member-a\"},\"oldThreadId\":\"member-c\",\"newThreadId\":\"member-d\",\"oldProvider\":\"openai\",\"newProvider\":\"pool\",\"previousOperationId\":\"22222222-2222-4222-8222-222222222222\",\"previousEvidenceDigest\":\"96fc195f18a633e4bedd53470a83755ad35367b910398eeea38c7a9e1ecb510a\"}]}"
+        }
+      ],
+      "revision": 4,
+      "schema": 4
+    },
+    {
+      "name": "worker-commit-target-mismatch",
+      "action": "commit",
+      "valid": false,
+      "patches": [
+        {
+          "target": "state",
+          "path": [
+            "schema"
+          ],
+          "value": 4
+        },
+        {
+          "target": "state",
+          "path": [
+            "workers"
+          ],
+          "value": {}
+        },
+        {
+          "target": "document",
+          "path": [
+            "commit"
+          ],
+          "value": {
+            "expectedRevision": 3,
+            "participants": [
+              {
+                "key": {
+                  "workspace": "/workspace",
+                  "slug": "alpha",
+                  "incarnation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "rootThreadId": "lead-a",
+                  "member": "implementer0",
+                  "originalThreadId": "member-a"
+                },
+                "bindingRequired": true,
+                "expectedRevision": 3,
+                "provider": "openai",
+                "socket": "/runtime/codex.sock",
+                "eligible": true
+              }
+            ],
+            "updates": [
+              {
+                "key": {
+                  "workspace": "/workspace",
+                  "slug": "alpha",
+                  "incarnation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "rootThreadId": "lead-a",
+                  "member": "implementer0",
+                  "originalThreadId": "member-a"
+                },
+                "threadId": "member-c",
+                "provider": "openai"
+              }
+            ],
+            "selection": {
+              "scope": "worker",
+              "session": "alpha",
+              "provider": "openai",
+              "worker": {
+                "workspace": "/workspace",
+                "slug": "alpha",
+                "incarnation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "rootThreadId": "lead-a",
+                "member": "lead",
+                "originalThreadId": "lead-a"
+              }
+            }
+          }
+        },
+        {
+          "target": "document",
+          "path": [
+            "commitEvidence"
+          ],
+          "remove": true
+        }
+      ]
+    },
+    {
+      "name": "worker-all-worker-selection-reset",
+      "action": "commit",
+      "valid": true,
+      "patches": [
+        {
+          "target": "state",
+          "path": [
+            "schema"
+          ],
+          "value": 4
+        },
+        {
+          "target": "state",
+          "path": [
+            "workers"
+          ],
+          "value": {}
+        },
+        {
+          "target": "state",
+          "path": [
+            "workers"
+          ],
+          "value": {
+            "ce339ce3cc9faff9d3592769d9699c89ec90692b46e2d4ff3a45c2c3ba4efdf5": {
+              "key": {
+                "workspace": "/workspace",
+                "slug": "alpha",
+                "incarnation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "rootThreadId": "lead-a",
+                "member": "implementer0",
+                "originalThreadId": "member-a"
+              },
+              "provider": "openai"
+            }
+          }
+        },
+        {
+          "target": "document",
+          "path": [
+            "commit"
+          ],
+          "value": {
+            "expectedRevision": 3,
+            "participants": [
+              {
+                "key": {
+                  "workspace": "/workspace",
+                  "slug": "alpha",
+                  "incarnation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "rootThreadId": "lead-a",
+                  "member": "lead",
+                  "originalThreadId": "lead-a"
+                },
+                "bindingRequired": true,
+                "expectedRevision": 3,
+                "provider": "openai",
+                "socket": "/runtime/codex.sock",
+                "eligible": true
+              },
+              {
+                "key": {
+                  "workspace": "/workspace",
+                  "slug": "alpha",
+                  "incarnation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "rootThreadId": "lead-a",
+                  "member": "implementer0",
+                  "originalThreadId": "member-a"
+                },
+                "bindingRequired": true,
+                "expectedRevision": 3,
+                "provider": "openai",
+                "socket": "/runtime/codex.sock",
+                "eligible": true
+              }
+            ],
+            "updates": [
+              {
+                "key": {
+                  "workspace": "/workspace",
+                  "slug": "alpha",
+                  "incarnation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "rootThreadId": "lead-a",
+                  "member": "lead",
+                  "originalThreadId": "lead-a"
+                },
+                "threadId": "lead-c",
+                "provider": "openai"
+              },
+              {
+                "key": {
+                  "workspace": "/workspace",
+                  "slug": "alpha",
+                  "incarnation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "rootThreadId": "lead-a",
+                  "member": "implementer0",
+                  "originalThreadId": "member-a"
+                },
+                "threadId": "member-c",
+                "provider": "openai"
+              }
+            ],
+            "selection": {
+              "scope": "session",
+              "session": "alpha",
+              "provider": "openai"
+            }
+          }
+        },
+        {
+          "target": "document",
+          "path": [
+            "commitEvidence"
+          ],
+          "remove": true
+        }
+      ],
+      "revision": 4,
+      "schema": 4
     }
   ],
   "fork": {
@@ -3420,6 +4322,32 @@
           "value": "exact-returned-child"
         }
       ]
+    }
+  ],
+  "workerIdentityCases": [
+    {
+      "name": "ascii",
+      "key": {
+        "workspace": "/workspace",
+        "slug": "alpha",
+        "incarnation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "rootThreadId": "lead-a",
+        "member": "implementer0",
+        "originalThreadId": "member-a"
+      },
+      "id": "ce339ce3cc9faff9d3592769d9699c89ec90692b46e2d4ff3a45c2c3ba4efdf5"
+    },
+    {
+      "name": "unicode-html",
+      "key": {
+        "workspace": "/workspace/<&>é",
+        "slug": "alpha",
+        "incarnation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "rootThreadId": "lead-a",
+        "member": "implementer0",
+        "originalThreadId": "member-  "
+      },
+      "id": "5d36e64f9b1b304bf340bbeb2191a8934531948085e3539b5d45b619c5366437"
     }
   ]
 }

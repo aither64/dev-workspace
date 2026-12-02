@@ -353,7 +353,7 @@ func TestBoundRetainedRootCommandKeepsExactCurrentAndOriginalProvenance(t *testi
 			}
 			portal := filepath.Join(pkg, "bin", "workspace-portal")
 			contractPath := filepath.Join(pkg, "share", "workspace-portal", "runtime-contract.json")
-			for path, body := range map[string]string{portal: "fixture command owner", contractPath: `{"codexProviderBindingStateSchema":3,"codexProviderForkTransitionPolicy":1,"codexRuntimeAuthoritySchema":3}`} {
+			for path, body := range map[string]string{portal: "fixture command owner", contractPath: `{"codexProviderBindingStateSchema":4,"codexProviderForkTransitionPolicy":2,"codexRuntimeAuthoritySchema":4}`} {
 				if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 					t.Fatal(err)
 				}

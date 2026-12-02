@@ -37,6 +37,59 @@ type bindingCorpus struct {
 	} `json:"cases"`
 }
 
+func TestWorkerIdentitySharedEncoding(t *testing.T) {
+	data, err := os.ReadFile("../../../test/fixtures/codex-provider-bindings/corpus.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var corpus struct {
+		Cases []struct {
+			Name string     `json:"name"`
+			Key  BindingKey `json:"key"`
+			ID   string     `json:"id"`
+		} `json:"workerIdentityCases"`
+	}
+	corpusJSON(t, data, &corpus)
+	for _, c := range corpus.Cases {
+		if got := WorkerSelectionID(c.Key); got != c.ID {
+			t.Fatalf("%s identity=%s want=%s", c.Name, got, c.ID)
+		}
+	}
+}
+
+func TestWorkerIntentRetainsZeroCASAndEmptyRoutingMaps(t *testing.T) {
+	c := loadBindingCorpus(t)
+	var doc struct {
+		State   State      `json:"state"`
+		Catalog Catalog    `json:"catalog"`
+		Key     BindingKey `json:"key"`
+	}
+	corpusJSON(t, c.Base, &doc)
+	s := doc.State
+	s.Schema = 2
+	s.BindingRevision = 0
+	s.Bindings = nil
+	op := "44444444-4444-4444-8444-444444444444"
+	s.Operation = &Operation{ID: op, Target: "openai", CatalogDigest: strings.Repeat("a", 64), Phase: "waiting", Stage: "accepted", Strategy: "fork-v2", Session: "alpha", Sessions: []string{"alpha"}, Roots: map[string]string{"alpha": doc.Key.RootThreadID}, Worker: &doc.Key, SourceModel: "source", SourceReasoningEffort: "high", Blockers: []string{}}
+	s.Receipts = map[string]RequestReceipt{op: {Target: "openai", CatalogDigest: strings.Repeat("a", 64), Session: "alpha", Worker: &doc.Key, SourceModel: "source", SourceReasoningEffort: "high"}}
+	data, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]any
+	corpusJSON(t, data, &fields)
+	if fields["sessions"] == nil || fields["operation"].(map[string]any)["expectedRevision"] != json.Number("0") || fields["receipts"].(map[string]any)[op].(map[string]any)["expectedRevision"] != json.Number("0") {
+		t.Fatal("first worker reservation lost exact wire preconditions", string(data))
+	}
+	decoded, err := DecodeBindingState(data, s.Workspace, s.Root, s.Socket, doc.Catalog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(s, decoded) {
+		t.Fatal("read-only worker intent round trip changed source snapshot")
+	}
+}
+
 func corpusJSON(t *testing.T, data []byte, result any) {
 	t.Helper()
 	d := json.NewDecoder(bytes.NewReader(data))

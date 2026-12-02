@@ -25,13 +25,111 @@ import (
 	"github.com/aither64/codex-web/conversation"
 	"github.com/aither64/dev-workspace/portal/internal/agentteams"
 	"github.com/aither64/dev-workspace/portal/internal/cluster"
+	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
 	"github.com/aither64/dev-workspace/portal/internal/monitoroperation"
 	"github.com/aither64/dev-workspace/portal/internal/repository"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
+	"github.com/aither64/dev-workspace/portal/internal/turnretry"
 	"github.com/aither64/dev-workspace/portal/internal/workspacecodex"
 	"golang.org/x/sys/unix"
 )
+
+type currentInstructionRecordingCodex struct {
+	*cpuFixtureNative
+	calls   int
+	current codexproviders.ResolvedBinding
+	policy  codex.ThreadPolicy
+}
+
+func (c *currentInstructionRecordingCodex) ReconcileCurrentLeadInstructions(_ context.Context, current codexproviders.ResolvedBinding, _ string, policy codex.ThreadPolicy) error {
+	c.calls++
+	c.current, c.policy = current, policy
+	return nil
+}
+
+func TestCurrentLeadInstructionAuthorityMatchesBinding(t *testing.T) {
+	for _, bindingSchema := range []int{3, 4} {
+		for _, fault := range []string{"none", "authority-schema", "revision", "incarnation"} {
+			t.Run(fmt.Sprintf("binding%d/%s", bindingSchema, fault), func(t *testing.T) {
+				s, store, _, statePath := lifecycleBoundCaptureFixture(t)
+				if err := os.WriteFile(filepath.Join(s.config.PackageRoot, "share/workspace-portal/runtime-contract.json"), []byte(`{"codexProviderBindingStateSchema":4,"codexProviderForkTransitionPolicy":2,"codexRuntimeAuthoritySchema":4}`), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := store.Update(context.Background(), "example", "thread-1", false, func(r *teamruntime.Roster) error {
+					r.PresetID, r.CatalogDigest, r.TeamDigest = "solo", strings.Repeat("a", 64), strings.Repeat("b", 64)
+					r.LeadModel, r.LeadEffort = "fixture-model", "high"
+					r.LeadInstructions = "Retain the original lead task and access."
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				data, err := os.ReadFile(statePath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var state codexproviders.State
+				if err := json.Unmarshal(data, &state); err != nil {
+					t.Fatal(err)
+				}
+				if bindingSchema == 4 {
+					state.Schema, state.Workers = 4, map[string]codexproviders.WorkerSelection{}
+					data, _ = json.Marshal(state)
+					if err := os.WriteFile(statePath, data, 0600); err != nil {
+						t.Fatal(err)
+					}
+					manifest := filepath.Join(s.config.Workspace, "work/example/portal.yml")
+					data, err = os.ReadFile(manifest)
+					if err != nil {
+						t.Fatal(err)
+					}
+					text := strings.Replace(string(data), "schema: 6", "schema: 7", 1)
+					text = strings.Replace(text, "binding_schema: 3", "binding_schema: 4", 1)
+					if err := os.WriteFile(manifest, []byte(text), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				authority, err := session.LoadRuntimeAuthority(s.config.AuthorityDir, "example", s.config.Workspace)
+				if err != nil {
+					t.Fatal(err)
+				}
+				authority.Schema = bindingSchema
+				switch fault {
+				case "authority-schema":
+					authority.Schema = 7 - bindingSchema
+				case "revision":
+					authority.CodexBindingRevision--
+				case "incarnation":
+					authority.TmuxIdentity = strings.Repeat("d", 64)
+				}
+				data, _ = json.Marshal(authority)
+				if err := os.WriteFile(filepath.Join(s.config.AuthorityDir, "example.json"), data, 0600); err != nil {
+					t.Fatal(err)
+				}
+				// Reuse the existing semantic-read double with the complete sealed
+				// current/history set, rather than a recovery-only metadata reader.
+				base := s.config.Codex.(*boundRecoveryTestCodex)
+				scopes := map[string]turnretry.Scope{}
+				for _, thread := range []string{"thread-1", "root-child", "member-origin", "member-child"} {
+					scopes[thread] = turnretry.Scope{Workspace: s.config.Workspace, Slug: "example", Root: "thread-1", Thread: thread, Socket: s.config.CodexSocket}
+				}
+				client := &currentInstructionRecordingCodex{cpuFixtureNative: &cpuFixtureNative{Client: base.boundMemberCodex.Client, scopes: scopes}}
+				s.config.Codex = client
+				completed := false
+				err = s.reconcileCurrentLeadInstructions(context.Background(), "example", "thread-1", func() { completed = true })
+				if fault != "none" {
+					if err == nil || completed || client.calls != 0 {
+						t.Fatalf("changed authority reached reconciliation: error=%v completed=%t calls=%d", err, completed, client.calls)
+					}
+					return
+				}
+				if err != nil || !completed || client.calls != 1 || client.current.ThreadID != "root-child" || client.current.Key.OriginalThreadID != "thread-1" || !strings.Contains(client.policy.DeveloperInstructions, "Retain the original lead task and access.") {
+					t.Fatalf("current lead/original policy reconciliation failed: error=%v completed=%t calls=%d target=%+v", err, completed, client.calls, client.current)
+				}
+			})
+		}
+	}
+}
 
 func TestTeamRequestPreservesOptionalSettingsPairPresence(t *testing.T) {
 	for _, test := range []struct {

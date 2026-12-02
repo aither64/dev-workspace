@@ -26,11 +26,22 @@ func (b *modelOutput) Write(p []byte) (int, error) {
 // ReadModels is shared by CLI validation and the portal's cached reader. Only
 // trusted runtime identities reach the model-only host helper.
 func ReadModels(ctx context.Context, profile, workspace, name, provider string) ([]codex.Model, error) {
+	return ReadModelsWithOptions(ctx, profile, workspace, name, provider, codex.ModelListOptions{})
+}
+
+func ReadModelsWithOptions(ctx context.Context, profile, workspace, name, provider string, options codex.ModelListOptions) ([]codex.Model, error) {
 	if !filepath.IsAbs(profile) || !filepath.IsAbs(workspace) || !ValidID(name) || !ValidID(provider) {
 		return nil, errors.New("provider model catalog has an invalid identity")
 	}
 	var out modelOutput
-	command := exec.Command(filepath.Join(profile, "bin/workspace-host"), "provider", "models", name, provider)
+	if options.ModelProvider != "" && options.ModelProvider != provider {
+		return nil, errors.New("provider model catalog scope differs from provider")
+	}
+	args := []string{"provider", "models", name, provider}
+	if options.IncludeHidden {
+		args = append(args, "--include-hidden")
+	}
+	command := exec.Command(filepath.Join(profile, "bin/workspace-host"), args...)
 	command.Dir, command.Stdout = workspace, &out
 	if processgroup.Run(ctx, command) != nil {
 		return nil, errors.New("selected provider model catalog is unavailable")

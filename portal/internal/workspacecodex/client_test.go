@@ -112,7 +112,7 @@ func TestAcceptedBoundForkHasOneExactProviderPurpose(t *testing.T) {
 			if err := os.MkdirAll(filepath.Dir(contractPath), 0700); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(contractPath, []byte(`{"codexProviderBindingStateSchema":3,"codexProviderForkTransitionPolicy":1,"codexRuntimeAuthoritySchema":3}`), 0600); err != nil {
+			if err := os.WriteFile(contractPath, []byte(`{"codexProviderBindingStateSchema":4,"codexProviderForkTransitionPolicy":2,"codexRuntimeAuthoritySchema":4}`), 0600); err != nil {
 				t.Fatal(err)
 			}
 			profile := filepath.Join(stateRoot, "profile")

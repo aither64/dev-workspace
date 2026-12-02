@@ -49,7 +49,7 @@ func (c recoveryConversationClient) UpdateThreadSettings(ctx context.Context, th
 	}
 	if update.Model != nil {
 		settings.Model, settings.ReasoningEffort = *update.Model, *update.ReasoningEffort
-		if err := c.server.validateModelSettings(ctx, settings, false, c.slug); err != nil {
+		if err := c.server.validateWorkerModelSettings(ctx, settings, c.slug, c.address); err != nil {
 			return codex.ThreadSettings{}, err
 		}
 	}

@@ -6,6 +6,33 @@ require_relative '../support/pi_creation_fixture'
 class DevSessionTest < Minitest::Test
   include PiCreationFixture
 
+  def test_worker_binding_marker_and_authority_preserve_untouched_lead
+    with_workspace do |workspace|
+      slug, root, socket, incarnation = 'bound', 'original-root', '/run/work/app-server.sock', 'a' * 64
+      tmux = Object.new
+      tmux.define_singleton_method(:method_missing) { |name, *_| raise "untouched terminal was called: #{name}" }
+      runner = runner_for(workspace, tmux:, authority_dir: File.join(workspace, '.authority'))
+      runner.ensure_tracking_files(slug)
+      original = {'schema' => 1, 'slug' => slug, 'repositories' => [], 'codex' => {'thread_id' => root, 'socket_path' => socket, 'client_version' => '0.172.0'}}
+      runner.send(:write_portal_manifest, slug, original)
+      authority = {'schema' => 1, 'state' => 'ready', 'slug' => slug, 'workspace' => workspace, 'tmux_socket' => '/run/work/tmux.sock',
+        'tmux_session_id' => '$1', 'tmux_identity' => incarnation, 'codex_thread_id' => root, 'codex_socket_path' => socket, 'codex_client_version' => '0.172.0'}
+      runner.send(:write_session_authority_record!, slug, authority)
+      runner.send(:project_provider_manifest!, slug, root, 1, socket, 4)
+      manifest = runner.send(:load_portal_manifest, runner.send(:portal_file, slug), required: true)
+      assert_equal [7, 4, 1, root], [manifest['schema'], manifest.dig('codex', 'binding_schema'), manifest.dig('codex', 'binding_origin_schema'), manifest.dig('codex', 'thread_id')]
+      binding = {'rootThreadId' => root, 'incarnation' => incarnation, 'revision' => 2, 'conversations' => {
+        root => {'member' => 'lead', 'threadId' => root, 'provider' => 'openai'},
+        'original-member' => {'member' => 'implementer0', 'threadId' => 'member-child', 'provider' => 'pool'}}}
+      runner.send(:project_provider_authority!, slug, binding, socket)
+      active = runner.send(:load_session_authority, slug, required: true)
+      assert_equal [4, root, root, 2, incarnation], active.values_at('schema', 'codex_thread_id', 'codex_active_thread_id', 'codex_binding_revision', 'tmux_identity')
+      bytes = File.binread(runner.send(:portal_file, slug))
+      runner.send(:project_provider_manifest!, slug, root, 1, socket, 4)
+      assert_equal bytes, File.binread(runner.send(:portal_file, slug))
+    end
+  end
+
   def test_provider_binding_owning_manifest_authority_and_terminal_projections
     with_workspace do |workspace|
       slug,root,incarnation='bound','original-root','a'*64

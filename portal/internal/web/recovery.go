@@ -14,6 +14,7 @@ import (
 
 	"github.com/aither64/codex-web/codex"
 	"github.com/aither64/codex-web/conversation"
+	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 	"github.com/aither64/dev-workspace/portal/internal/workspacecodex"
@@ -59,7 +60,7 @@ func (s *Server) recoveryCurrentTarget(slug, root, address string) (string, erro
 		}
 		original, member = row.Thread, address
 	}
-	if summary.Codex.BindingSchema != 3 {
+	if summary.Codex.BindingSchema < 3 {
 		return original, nil
 	}
 	current, err := store.ResolveConversation(slug, root, member, original)
@@ -111,7 +112,7 @@ func (s *Server) recoveryHeld(slug, thread string) bool {
 	if err != nil || summary.Codex.ThreadID != record.ThreadID {
 		return true
 	}
-	if summary.Codex.BindingSchema == 3 {
+	if summary.Codex.BindingSchema >= 3 {
 		if _, err := s.requireRecoveryCurrentThread(slug, record.ThreadID, thread); err != nil {
 			return true
 		}
@@ -332,7 +333,7 @@ func (s *Server) seedLiveRecovery(parent context.Context, summary *session.Summa
 	}
 	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
-	if summary.Codex.BindingSchema == 3 {
+	if summary.Codex.BindingSchema >= 3 {
 		lock, err := session.LockRuntimeSharedContext(ctx, s.config.AuthorityDir, summary.Slug)
 		if err != nil {
 			return err
@@ -625,7 +626,26 @@ func (s *Server) loadRecovery(ctx context.Context, slug, root, thread, address s
 		if !ok {
 			return errors.New("activation with saved settings is unavailable")
 		}
-		if err := s.validateModelSettings(ctx, settings, false, slug); err != nil {
+		lookup, stop := context.WithTimeout(ctx, 10*time.Second)
+		defer stop()
+		if err := s.requireCurrentHostProfileFor(slug); err != nil {
+			return err
+		}
+		provider, err := s.providerForWorker(slug, address)
+		if errors.Is(err, os.ErrNotExist) {
+			// Hosts without a provider catalog retain native subscription validation.
+			err = s.validateModelSettings(lookup, settings, false, slug)
+		} else if err == nil {
+			// Retained settings can name a hidden model such as Daybreak Blue.
+			// Keep picker filtering separate from this exact worker activation.
+			var models []codex.Model
+			models, err = codexproviders.ReadModelsWithOptions(lookup, s.config.HostProfile,
+				s.config.Workspace, s.config.WorkspaceName, provider, codex.ModelListOptions{IncludeHidden: true})
+			if err == nil {
+				err = validateModelMembership(models, settings, false)
+			}
+		}
+		if err != nil {
 			return err
 		}
 		if err := activator.ActivateThreadWithSettings(ctx, thread, settings); err != nil {

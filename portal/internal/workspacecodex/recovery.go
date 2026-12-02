@@ -20,7 +20,7 @@ func (c *Client) allowImplicitResume(thread string) bool {
 		return false
 	}
 	store := session.RecoveryStore{Root: c.RecoveryRoot, Workspace: c.workspace}
-	if owner, err := store.ThreadOwner(thread); err == nil && owner.Codex.BindingSchema == 3 {
+	if owner, err := store.ThreadOwner(thread); err == nil && owner.Codex.BindingSchema >= 3 {
 		if c.requireCurrentBindingPackage() != nil || owner.Archived || session.RequireRetainedReady(owner, c.socket) != nil {
 			return false
 		}

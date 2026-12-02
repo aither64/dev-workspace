@@ -1,10 +1,12 @@
 # Codex providers
 
-Each session can use its own provider or inherit the workspace default. Open
-the limits dialog, choose **This session** or **Workspace default**, preview a
-provider, then choose **Switch to this provider**. Changing the preview only
-reads limits. **Use workspace default** removes a session's explicit selection.
-Changing the default applies to inherited sessions; explicit selections stay put.
+Each worker can inherit the session default or use its own provider. The session
+default can be explicit or inherited from the workspace. Open **Provider and
+limits**, choose **All workers in this session** or **Workspace default**, preview
+a provider, then choose **Switch to this provider**. Changing the preview only
+reads limits. The all-worker action sets the session default and clears worker
+overrides. **Use workspace default** clears both session and worker selections.
+Changing the workspace default retains explicit session and worker choices.
 
 The switch requires affected conversations to be idle and drained. It forks
 their retained histories with the selected provider and preserves one visible
@@ -13,11 +15,21 @@ manifest and roster IDs stay fixed; a private binding selects each current nativ
 child. Queued input, active goals and unresolved submissions must settle before
 the fork. Other sessions keep working.
 The shared native daemon, portal, tmux and development clusters keep running.
-The lead and every retained team member switch, including idle members.
-Temporary subagents stop when their parent is closed. Their saved history remains,
-but interrupted delegated tasks may need to be assigned again. New subagents
-inherit their parent's selected provider. Switching uses the selected upstream
+An all-worker action includes the lead and retained team members. A worker action
+changes only its exact retained target, including when that target is the lead.
+Unrelated siblings can keep running. Temporary native descendants must drain
+before their parent changes; they do not become retained worker targets. New
+subagents inherit their parent's current route. Switching uses the selected upstream
 Codex binary without an additional provider-switching patch or rebuild.
+
+## Worker settings
+
+The existing conversation and Team settings buttons expose an individual
+worker's provider and **Session default** choice beside its model and reasoning
+controls. Provider-only changes preserve model and effort. The dialog shows the
+confirmed route separately from a pending request, with recovery through the
+existing provider dialog. See [Worker provider settings](worker-provider-settings.md)
+for the controls, inheritance, pending requests and confirmed settings.
 
 New-session, plan and fork forms show the provider directly in the form.
 **Workspace default (Codex subscription)** follows the current workspace default;
@@ -37,7 +49,8 @@ cannot change it by omitting or replacing the flag. An explicit selection binds
 to the accepted creation incarnation, then to its exact root thread. Creation
 retries retain that selection. Browser drafts keep the provider through model
 refresh and reload; an accepted request keeps its exact submitted provider. Reusing a deleted session name cannot inherit
-the previous session's override. Retained members use their session's provider.
+the previous session's override. New and replacement workers inherit the session
+default, independently of any individual selection on the lead or a removed worker.
 
 Browser creation drafts use schema 3. The current portal reads older schema-2
 requests and preserves their submitted bytes. Older portals refuse schema-3
@@ -53,8 +66,9 @@ cannot start with these receipts. Finishing pending forks alone does not remove
 this boundary. Retain a compatible package and recovery evidence; never remove
 journals or receipts to bypass a refusal.
 
-The sidebar shows limits for the current session's provider. The dialog can
-preview either provider independently. Subscription previews use the native
+The sidebar shows limits for the selected worker's applied provider. Its model
+picker uses that provider's catalog. The dialog previews other providers
+independently. Subscription previews use the native
 account's limits. Load balancer previews separate API-key and upstream aggregate
 quotas, account pool remaining percentages, and reported request, token and cost
 totals. Missing metrics are unavailable, rather than unlimited capacity.
@@ -92,8 +106,8 @@ default switch's root inventory and its durable applying fence.
 **Cancel switch** cancels the exact request while it is waiting or preparing.
 Cancellation interrupts preparation checks and restores terminal clients before
 releasing the affected scope. The control disappears when native switching begins;
-its journal then owns completion and recovery. A failure before any native
-close leaves routing unchanged. **Dismiss** hides a terminal result while retaining
+its journal then owns completion and recovery. A failure before native intent
+leaves routing unchanged. **Dismiss** hides a terminal result while retaining
 its failure evidence. Finished attempts show their final duration instead of a
 running timer. Status separates the current step, retained member, count and reason;
 raw thread IDs appear under technical details. A later failure shows **recovery-required** for
@@ -113,6 +127,26 @@ Use a fresh operation UUID for a new request and retain it when retrying the
 same request. Omit `--session` to change the workspace default. To return a
 session to inheritance, request the current default provider with
 `--session SLUG --inherit`. Status and receipts distinguish those intentions.
+
+A worker request identifies a retained address, then the host resolves its full
+original identity. The trusted adapter supplies the identity digest, current
+binding revision and actual source model/effort; these are not browser-native
+IDs. Optional `--model` and `--reasoning-effort` values belong to the same
+transaction as the provider. A same-provider model change still forks and
+verifies the destination. A same-provider selection-only change keeps native IDs.
+Use the portal for this request; the internal host form is:
+
+```sh
+workspace-host provider request WORKSPACE PROVIDER UUID --session SLUG \
+  --worker ADDRESS --worker-identity IDENTITY_SHA256 \
+  --expected-revision REVISION --source-model MODEL \
+  --source-reasoning-effort EFFORT [--inherit] [--model TARGET_MODEL] \
+  [--reasoning-effort TARGET_EFFORT]
+```
+
+The operation receipt binds the resolved original worker, scope, inheritance and
+requested/source settings. Retrying an accepted UUID retains that exact intent.
+It cannot select a replacement worker at the same address.
 
 Terminal clients restore automatically. A terminal restoration failure leaves
 the selected provider in place and reports that `dev-session sync SLUG --as-is`
@@ -266,9 +300,10 @@ fixture environment:
 ## Binding codec
 
 The Go `codexproviders` package and Ruby `ProviderBindings` module provide the
-schema-3 codec and typed binding resolution used by ordinary provider readers.
-The package advertises binding state schema 3, fork transition policy 1 and runtime
-authority schema 3. Reading state alone grants no native execution permission.
+schema-3 and schema-4 codecs and typed resolution used by provider readers.
+The package advertises binding state schema 4, fork transition policy 2 and runtime
+authority schema 4, retaining the preceding formats and journals. Reading state
+alone grants no native execution permission.
 Accepted schema-1 and scoped operations retain their original recovery engines;
 Pi keeps its own identities and lifecycle contracts.
 
@@ -300,10 +335,11 @@ session binding exists, a missing conversation or identity mismatch causes an
 error without fallback. Historical lookup does not require current readiness,
 authorize execution or prove that a native receipt is absent.
 
-Lineage uses schema-1 sealed documents in the existing private provider operation
-directory. Exact-byte SHA-256 seals bind the operation, workspace/root/socket,
-previous and committed revisions, native snapshot digest and complete participant
-rows. Each row binds the original key, old and new IDs and providers, and the
+Lineage uses schema-1 and schema-2 sealed documents in the existing private
+provider operation directory. Exact-byte SHA-256 seals bind the operation,
+workspace/root/socket, previous and committed revisions, native snapshot digest
+and the actual fork participant rows. Each row binds the original key, old and
+new IDs and providers, and the
 preceding seal. Missing or corrupt evidence, identity mismatches, conflicting
 targets, cycles or nondecreasing revisions cause an error. Callers must still check
 original send options, attempted/unknown outcomes and native receipts at every
@@ -316,15 +352,19 @@ selection intent. It returns one bounded candidate or an error without modifying
 the input or performing I/O. The owning writer must prove roster completeness and
 revalidate the same preconditions under locks. A binding change increments the
 global revision once and stamps only affected sessions; unrelated bindings and
-receipts remain unchanged. Selection-only changes preserve IDs, lineage and
-binding revisions. Recording an explicit session selection may use the existing
-schema-1-to-schema-2 conversion; a workspace no-op retains schema 1. Neither
-operation creates schema-3 bindings. The codec accepts original identity
+receipts remain unchanged. Selection-only changes under schemas 1 through 3
+preserve IDs, lineage and binding revisions.
+Schema-4 requests also advance the selection/binding revision when native IDs
+stay unchanged, invalidating stale worker selections. In retained legacy writer
+paths, an explicit session selection may use the existing schema-1-to-schema-2
+conversion, and a workspace no-op retains schema 1. Those legacy operations do
+not create schema-3 bindings. A new `fork-v2` selection-only request reserves
+complete original bindings in schema 4. The codec accepts original identity
 rows, but it does not create initial reservations or registrations. Those belong
 to the writer. An unchanged candidate does not establish a migration. The strict
 operation codec retains legacy and `scoped-v1` shapes and validates
-`fork-v1` operations and their strict journals. Ordinary readers use the strict
-codec for marked state and fork operations, including control overlays.
+`fork-v1` and `fork-v2` operations and their strict journals. Ordinary readers
+use the strict codec for marked state and fork operations, including control overlays.
 
 Both languages use the same corpus of valid and malformed inputs. State is
 bounded to 1 MiB, sealed evidence to 16 MiB, sessions to 4,096, and receipt
@@ -333,6 +373,56 @@ keys, unknown fields, null or coerced revisions, and uint64 overflow. A package
 managing marked state must support the worker, manifest requirements, execution
 and receipt consumers, package compatibility and forward recovery.
 Loading a package does not migrate live state.
+
+### Worker selections and compatibility
+
+Schema 4 adds a required `workers` map. Its key is the SHA-256 digest of the
+canonical JSON `BindingKey`; each value retains that full key and provider.
+The key includes canonical workspace root, session slug/incarnation, original
+root, retained address and original thread. Address reuse cannot inherit an old
+selection. Binding rows remain the applied routing authority; the map records
+explicit provider intent. `Provider(slug, root)` remains the session default;
+`WorkerProvider(key)` resolves the individual choice. Read-only history follows
+sealed applied rows, including removed workers, without granting execution.
+
+A worker selection changes or clears only that key. A session switch sets or
+clears its default and clears all of that session incarnation's worker overrides.
+A workspace-default change preserves explicit session and worker selections.
+Only workers whose execution tuple changes fork. An unchanged provider with a
+new model/effort is a tuple change. Selection-only requests retain native IDs and
+lineage. First mutation reserves complete original lead/member rows before the
+partial target is committed; an untouched sibling cannot become a new thread by
+accident. Reads never migrate state.
+
+`fork-v2` uses snapshot/journal schema 2 with complete original reservations,
+actual fork participants and unchanged selected targets. Its sealed schema-2
+evidence contains only actual native changes; a selection-only seal has no
+participants or self-links. Existing `fork-v1` snapshot/journal/evidence formats
+and their recovery rules keep their meaning. The all-worker and workspace
+controls use the same writer and atomic commit.
+
+New touched sessions use manifest schema 7 with `binding_schema: 4` and runtime
+authority schema 4. Their `binding_origin_schema` still names the validated
+original manifest format. Unchanged schema-6/binding-3/authority-3 sessions remain
+readable in the same schema-4 provider state. Package preparation and activation
+require integer capabilities `codexProviderBindingStateSchema: 4`,
+`codexProviderForkTransitionPolicy: 2` and `codexRuntimeAuthoritySchema: 4` once
+worker state or a versioned worker intent exists. An old uniform-only package
+must refuse it. No bulk session conversion occurs at package selection.
+
+Before new state exists, the preceding package remains subject to ordinary
+package compatibility. After it exists, recover with a compatible forward
+package. Disabling automatic fallback stops new routing but does not erase
+accepted provider operations, bindings or receipts. Recover an uncertain switch
+using its original UUID and target; do not delete records, downgrade schemas or
+rewrite histories to make an older package load them. Stopping automatic retry
+prevents another accepted native intent and any automatic continuation.
+A known child from an earlier acknowledged intent still
+finishes verification and route/settings projection under the original operation;
+Stop does not promise to undo accepted provider effects. An unknown fork outcome
+stays fenced and never authorizes a replacement fork. Automatic continuation has
+its separate [retry authority](turn-retry-recovery.md); a provider commit alone never
+proves continuation acceptance.
 
 ### Collective provider fork
 
@@ -355,8 +445,8 @@ and reservation. An unknown owner or unreadable provider authority skips the
 optional save. A terminal operation permits later refreshes; a cancellation
 request alone does not release the baseline.
 
-After capture, the reserve callback records and pauses the exact owned terminal
-panes while Go retains the runtime and team locks. After its one respawn, it
+After capture, the reserve callback records and pauses only affected lead
+terminal panes while Go retains the runtime and team locks. After its one respawn, it
 observes shell completion for up to two seconds, checking the exact session and
 pane ownership on every sample. Only the recognized native command or the new
 tmux child's pre-exec command may remain transiently visible. The latter is
@@ -394,22 +484,40 @@ immutable native proof and publishes all bindings and selections in one state
 write. Recovery after a lost state acknowledgement reuses the original seal and
 reconciles the exact state. Projections recover forward at the committed child
 IDs; terminal restoration failure keeps committed routing in place. Empty
-workspace scope, no-op and inheritance changes that need only a selection update
-preserve the existing schema and bindings without creating a self-link.
+workspace scope retains the legacy selection writer. Worker selection-only
+changes use the versioned transaction, preserve native IDs and lineage, and
+complete the required projections without creating a self-link.
+
+`fork-v2` recovery preserves unaffected workers' execution grants and revokes
+grants for replaced source threads. An automatic transition can transfer a
+source grant to its verified committed child only if the source remains
+permitted in the same socket generation. Policy and Stop checks run under source
+retry admission, which stays held through the atomic recovery write. Stop before
+publication allows route recovery without a new grant; Stop afterward still
+prevents automatic continuation. Manual switches create no child grant through
+this projection, and selection-only requests retain unchanged permissions.
+Existing `fork-v1` recovery keeps its original grant invalidation behavior.
+
+A projection retry retains an exact already-published child grant. Missing or
+revoked permission cannot be recreated from a snapshot, journal or history.
+The route can remain committed while continuation is held. Fresh destination
+admission still requires the current child's grant, settings, failure and policy;
+a switch receipt alone grants no permission to continue.
 
 The public dispatcher accepts an immutable UUID, target, scope and catalog
 receipt, then the worker freezes the affected roots under creation ownership.
 The package-internal Go owner captures the accepted source under runtime and team
 locks before synchronous Ruby callbacks publish reservation, intent and commit.
 Retries consume that exact snapshot; missing evidence after reservation refuses.
-Same-provider selections keep the current native IDs and binding revisions.
+Same-provider selections keep current native IDs when their model/effort is
+unchanged. Schema-4 requests advance the selection/binding revision.
 Existing legacy and `scoped-v1` recovery retain their original engines.
 
 ### Consumers of retained bindings
 
 A marked session keeps the original manifest root and roster member IDs. Its
-current native IDs come from the strict binding state and ready schema-3 runtime
-authority. The portal resolves the same visible conversation to those current
+current native IDs come from the strict binding state and matching ready runtime
+authority (schema 3 or 4). The portal resolves the same visible conversation to those current
 IDs under package, runtime and team ownership. Current resume preserves native
 model and effort, verifies provider and roster eligibility, and rejects stale
 authority or a reserved operation. Startup instruction reconciliation uses the
@@ -436,6 +544,7 @@ exclusion. A named package-transition reader validates retained binding state
 and reservations while preserving the lifecycle, Pi, recovery, cluster and claim
 guards. Retained marked manifests, state and captures require integer contract
 values `codexProviderBindingStateSchema: 3`,
-`codexProviderForkTransitionPolicy: 1` and `codexRuntimeAuthoritySchema: 3`, in
+`codexProviderForkTransitionPolicy: 1` and `codexRuntimeAuthoritySchema: 3` for
+retained uniform-only state, or the schema-4 capability triple above for new state, in
 addition to the applicable legacy, scoped and creation capabilities. Preparation
 is read-only preflight; its result cannot replace activation's fresh checks.

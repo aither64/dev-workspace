@@ -77,6 +77,9 @@ func (c *Client) CancelAutomaticRetry(ctx context.Context, thread, reason string
 	if !c.RetryAvailable() {
 		return nil
 	}
+	if err := c.cancelProviderFallbackSource(ctx, thread, reason); err != nil {
+		return err
+	}
 	scope, err := c.RetryScope(ctx, thread)
 	if err != nil {
 		return err
@@ -155,6 +158,9 @@ func (c *Client) retryAdmissionUnfenced(ctx context.Context, thread string) (*tu
 	if c.RetryPolicyResolver == nil || c.RecoveryRoot == "" {
 		return nil, codex.ThreadPolicy{}, nil
 	}
+	if err := c.cancelProviderFallbackSource(ctx, thread, "manual_input"); err != nil {
+		return nil, codex.ThreadPolicy{}, err
+	}
 	policy, err := c.RetryPolicyResolver(ctx, thread)
 	if err != nil {
 		return nil, policy, err
@@ -221,6 +227,9 @@ func (c *Client) captureRetry(ctx context.Context, tx *turnretry.Transaction, po
 		return nil
 	}
 	tx.State.Cancel("manual_input")
+	if !tx.State.Uncertain() {
+		tx.State.Fallback, tx.State.Transitions = nil, 0
+	}
 	if err := tx.Save(); err != nil {
 		return err
 	}

@@ -94,7 +94,8 @@ function lane(name, typed = false) {
     conversationAssets:{createRefreshNotice:()=>notice},reconcileCompletedArchive:()=>false,refreshLifecycleTarget(){},applyRecoveryStatus(){},
     repositoryReviewLoading:null,repositoryReview:null,selectedMember:"",updateTeamWork(){},refreshTeamLeadSettings(){},teamActivityPresentation:()=>({}),
     renderPendingEntries:entries=>applied.push(entries),sync:{pendingInvalidationSupported:typed},
-    threadActive:false,liveSettingsSaving:false,renderQueue:entries=>applied.push(entries),latestThreadPayload:null,activityTransition:{key:"",revision:0},activitySnapshot:null,activityAvailable:false,activityReadFailed:false,activityRead:null,lastActivityReadAt:-Infinity,activityRequestMs:Infinity,activityReadBinding:"",activityDisplayBinding:()=>"fixture-binding",
+    threadActive:false,liveSettingsSaving:false,liveSettingsController:null,teamSettingsController:null,
+    renderQueue:entries=>applied.push(entries),latestThreadPayload:null,activityTransition:{key:"",revision:0},activitySnapshot:null,activityAvailable:false,activityReadFailed:false,activityRead:null,lastActivityReadAt:-Infinity,activityRequestMs:Infinity,activityReadBinding:"",activityDisplayBinding:()=>"fixture-binding",
     // This slot-only fixture has no display renderer; the full activityPage below mounts it.
     currentActivityDisplay:()=>({available:false}),
     timingClock:{received:()=>applied.push("received"),failed:()=>applied.push("failed")},scheduleActivity(){},updateCodexWork(){}};
@@ -114,6 +115,18 @@ test("Pi never starts the unsupported pending or queue lane", async () => {
   const h=lane(kind);h.context.codexBackend=false;await h.api.refresh(true);
   assert.equal(h.reads.length,0);assert.equal(h.failures.length,0);assert.equal(h.timers.size,0);
  }
+});
+
+test("details refresh observes both mounted worker settings controllers", async (t) => {
+  const h=lane("details"), refreshed=[];
+  t.after(()=>h.context.pageReads.pause());
+  h.context.liveSettingsController={refreshProvider:()=>refreshed.push("conversation")};
+  h.context.teamSettingsController={refreshProvider:()=>refreshed.push("team")};
+  const reading=h.api.refresh();
+  assert.deepEqual(refreshed,["conversation","team"]);
+  assert.equal(h.reads.length,1);
+  h.reads[0].resolve({});await reading;
+  assert.deepEqual(h.failures,[]);
 });
 
 function lifecycleDetails(pendingLifecycle = "") {

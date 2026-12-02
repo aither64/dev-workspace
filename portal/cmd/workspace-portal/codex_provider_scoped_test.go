@@ -240,27 +240,29 @@ func TestScopedProviderSwitchKeepsOtherSessionsAndRecoversLostCloseReply(t *test
 // and team locks, real strict journal codec and real R1 collective constructor.
 // The host callbacks themselves are tested separately by the Ruby writer suite.
 type forkProviderFixture struct {
-	t                              *testing.T
-	root, authority, path          string
-	source                         providerForkSnapshot
-	state                          codexproviders.State
-	catalog                        codexproviders.Catalog
-	client                         *workspacecodex.Client
-	callbacks                      providerForkCallbacks
-	mu                             sync.Mutex
-	forks                          map[string]int
-	forkRequests                   int
-	fault, busy, childReadFailure  string
-	observedSettings               map[string]any
-	childSettings                  map[string]any
-	settingsUpdates                []map[string]any
-	settingsFault                  string
-	childReadback                  map[string]any
-	retainedMember, nativeSettings bool
-	settingsAfterLastChild         bool
-	reserved, firstAcknowledged    bool
-	names                          map[string]string
-	crossProcess                   bool
+	t                                           *testing.T
+	root, authority, path                       string
+	source                                      providerForkSnapshot
+	state                                       codexproviders.State
+	catalog                                     codexproviders.Catalog
+	client                                      *workspacecodex.Client
+	callbacks                                   providerForkCallbacks
+	mu                                          sync.Mutex
+	forks                                       map[string]int
+	forkRequests                                int
+	fault, busy, childReadFailure               string
+	targetProvider, targetModel, targetEffort   string
+	failedSource, unprovedFailure, newerHistory bool
+	observedSettings                            map[string]any
+	childSettings                               map[string]any
+	settingsUpdates                             []map[string]any
+	settingsFault                               string
+	childReadback                               map[string]any
+	retainedMember, nativeSettings              bool
+	settingsAfterLastChild                      bool
+	reserved, firstAcknowledged                 bool
+	names                                       map[string]string
+	crossProcess                                bool
 }
 
 func newForkProviderFixture(t *testing.T) *forkProviderFixture {
@@ -309,9 +311,19 @@ func newForkProviderFixtureSettings(t *testing.T, settings map[string]any, membe
 			if base == "one-member" {
 				cwd = filepath.Join(f.root, "work", "one")
 			}
+			targetProvider, targetModel, targetEffort := "pool", "fixture-model", "low"
+			if f.targetProvider != "" {
+				targetProvider = f.targetProvider
+			}
+			if f.targetModel != "" {
+				targetModel = f.targetModel
+			}
+			if f.targetEffort != "" {
+				targetEffort = f.targetEffort
+			}
 			provider := "openai"
 			if id != base {
-				provider = "pool"
+				provider = targetProvider
 			}
 			if f.fault == "wrong-known-provider" && id == "one-child" {
 				provider = "openai"
@@ -323,6 +335,9 @@ func newForkProviderFixtureSettings(t *testing.T, settings map[string]any, membe
 					approval = "on-request"
 				}
 				result := map[string]any{"thread": map[string]any{"id": thread, "forkedFromId": base}, "cwd": cwd, "model": "fixture-model", "modelProvider": provider, "reasoningEffort": "low", "approvalPolicy": approval, "approvalsReviewer": "user", "sandbox": map[string]any{"type": "dangerFullAccess"}, "runtimeWorkspaceRoots": []any{f.root}, "activePermissionProfile": nil, "serviceTier": nil}
+				if strings.HasSuffix(thread, "-child") {
+					result["model"], result["reasoningEffort"] = targetModel, targetEffort
+				}
 				if thread == settingsSource {
 					for key, value := range f.observedSettings {
 						result[key] = value
@@ -342,6 +357,9 @@ func newForkProviderFixtureSettings(t *testing.T, settings map[string]any, membe
 					break
 				}
 				status := "idle"
+				if f.failedSource && id == settingsSource {
+					status = "systemError"
+				}
 				if id == f.busy {
 					status = "active"
 				}
@@ -458,7 +476,7 @@ func newForkProviderFixtureSettings(t *testing.T, settings map[string]any, membe
 				if f.fault == "changed-policy" {
 					approval = "on-request"
 				}
-				if params["modelProvider"] != "pool" || params["model"] != "fixture-model" || params["sandbox"] != "danger-full-access" || params["approvalPolicy"] != approval || params["excludeTurns"] != true {
+				if params["modelProvider"] != targetProvider || params["model"] != targetModel || params["sandbox"] != "danger-full-access" || params["approvalPolicy"] != approval || params["excludeTurns"] != true {
 					f.mu.Unlock()
 					return errors.New("fork lost explicit retained fields")
 				}
@@ -468,7 +486,7 @@ func newForkProviderFixtureSettings(t *testing.T, settings map[string]any, membe
 				if id == "one-member" {
 					slug = "one"
 				}
-				if env["DEV_SESSION_SLUG"] != slug || config["model_reasoning_effort"] != "low" {
+				if env["DEV_SESSION_SLUG"] != slug || config["model_reasoning_effort"] != targetEffort {
 					f.mu.Unlock()
 					return errors.New("fork lost frozen environment/effort")
 				}
@@ -477,7 +495,7 @@ func newForkProviderFixtureSettings(t *testing.T, settings map[string]any, membe
 					f.mu.Unlock()
 					return errors.New("duplicate native fork")
 				}
-				provider = "pool"
+				provider = targetProvider
 				if f.fault == "guard-"+id {
 					provider = "openai"
 				}
@@ -489,7 +507,17 @@ func newForkProviderFixtureSettings(t *testing.T, settings map[string]any, membe
 					result.(map[string]any)["thread"].(map[string]any)["id"] = "two"
 				}
 			case "thread/turns/list":
-				result = map[string]any{"data": []any{map[string]any{"id": "retained-turn", "status": "completed"}}}
+				turn, status := "retained-turn", "completed"
+				if f.failedSource && (id == settingsSource || id == settingsChild) {
+					status = "failed"
+				}
+				if f.unprovedFailure && id == settingsSource {
+					status = "completed"
+				}
+				if f.newerHistory && id == settingsSource {
+					turn = "newer-turn"
+				}
+				result = map[string]any{"data": []any{map[string]any{"id": turn, "status": status}}}
 			case "thread/items/list":
 				result = map[string]any{"data": []any{map[string]any{"id": "retained-item", "type": "userMessage"}}}
 			case "thread/queue/list":
@@ -610,7 +638,11 @@ func newForkProviderFixtureSettings(t *testing.T, settings map[string]any, membe
 				_, err = codexproviders.DecodeForkJournal(data, f.source.State, f.catalog)
 				return err
 			}
-			journal := codexproviders.ForkJournal{Schema: 1, Strategy: "fork-v1", OperationID: operation, Workspace: "work", Root: f.root, Socket: socket, CatalogDigest: f.catalog.Digest, SourcePackage: f.source.SourcePackage, Selection: f.source.Selection, Sessions: o.Sessions, SourceSnapshotDigest: digest, ReservationRevision: 1, Stage: "preparing", Projections: map[string]codexproviders.ForkProjection{}}
+			journal := codexproviders.ForkJournal{Schema: f.source.Schema, Strategy: f.source.Strategy, OperationID: operation, Workspace: "work", Root: f.root, Socket: socket, CatalogDigest: f.catalog.Digest, SourcePackage: f.source.SourcePackage, Selection: f.source.Selection, Sessions: f.source.Sessions, SourceSnapshotDigest: digest, ReservationRevision: 1, Stage: "preparing", Projections: map[string]codexproviders.ForkProjection{}}
+			journal.Participants = []codexproviders.ForkParticipant{}
+			for _, slug := range f.source.Sessions {
+				journal.Projections[slug] = codexproviders.ForkProjection{Manifest: true, Authority: true}
+			}
 			for _, p := range f.source.Participants {
 				journal.Participants = append(journal.Participants, codexproviders.ForkParticipant{Current: p.Current, SourceThreadID: p.Thread.ID, State: "not-attempted"})
 				journal.Projections[p.Current.Key.Slug] = codexproviders.ForkProjection{Manifest: true, Authority: true}
@@ -677,13 +709,20 @@ func newForkProviderFixtureSettings(t *testing.T, settings map[string]any, membe
 			if err := writeProviderForkJournal(f.path+".journal", j, f.source, f.catalog); err != nil {
 				return err
 			}
-			evidence := codexproviders.BindingEvidence{Schema: 1, OperationID: operation, Workspace: "work", Root: f.root, Socket: socket, PreviousBindingRevision: f.state.BindingRevision, CommittedBindingRevision: f.state.BindingRevision + 1, SnapshotDigest: digest}
+			evidence := codexproviders.BindingEvidence{Schema: f.source.Schema, OperationID: operation, Workspace: "work", Root: f.root, Socket: socket, PreviousBindingRevision: f.state.BindingRevision, CommittedBindingRevision: f.state.BindingRevision + 1, SnapshotDigest: digest}
 			var currents []codexproviders.CurrentBinding
 			var updates []codexproviders.BindingUpdate
 			for _, p := range j.Participants {
 				currents = append(currents, p.Current)
-				updates = append(updates, codexproviders.BindingUpdate{Key: p.Current.Key, ThreadID: p.ChildThreadID, Provider: "pool"})
-				evidence.Participants = append(evidence.Participants, codexproviders.BindingParticipant{Key: p.Current.Key, OldThreadID: p.SourceThreadID, NewThreadID: p.ChildThreadID, OldProvider: p.Current.Provider, NewProvider: "pool"})
+				updates = append(updates, codexproviders.BindingUpdate{Key: p.Current.Key, ThreadID: p.ChildThreadID, Provider: f.source.Selection.Provider})
+				evidence.Participants = append(evidence.Participants, codexproviders.BindingParticipant{Key: p.Current.Key, OldThreadID: p.SourceThreadID, NewThreadID: p.ChildThreadID, OldProvider: p.Current.Provider, NewProvider: f.source.Selection.Provider})
+			}
+			if evidence.Participants == nil {
+				evidence.Participants = []codexproviders.BindingParticipant{}
+			}
+			for _, p := range f.source.Unchanged {
+				currents = append(currents, p.Current)
+				updates = append(updates, codexproviders.BindingUpdate{Key: p.Current.Key, ThreadID: p.Thread.ID, Provider: p.Current.Provider})
 			}
 			seal, _ := json.Marshal(evidence)
 			if err := providerAtomicJSON(f.path+".evidence", evidence); err != nil {
@@ -1706,15 +1745,15 @@ func TestProviderForkHostComposition(t *testing.T) {
 				t.Fatal(err)
 			}
 			if fault != "capability-off" {
-				contract["codexProviderBindingStateSchema"] = 3
-				contract["codexProviderForkTransitionPolicy"] = 1
+				contract["codexProviderBindingStateSchema"] = 4
+				contract["codexProviderForkTransitionPolicy"] = 2
 			} else {
 				delete(contract, "codexProviderBindingStateSchema")
 				delete(contract, "codexProviderForkTransitionPolicy")
 				delete(contract, "codexRuntimeAuthoritySchema")
 			}
 			if fault == "capability-wrong" {
-				contract["codexProviderForkTransitionPolicy"] = 2
+				contract["codexProviderForkTransitionPolicy"] = 3
 			}
 			if err := providerAtomicJSON(filepath.Join(pkg, "share/workspace-portal/runtime-contract.json"), contract); err != nil {
 				t.Fatal(err)

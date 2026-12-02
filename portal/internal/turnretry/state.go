@@ -122,6 +122,8 @@ type State struct {
 	Snapshots      []Snapshot   `json:"snapshots"`
 	Binding        *Binding     `json:"binding,omitempty"`
 	ManagedTurn    *ManagedTurn `json:"managedTurn,omitempty"`
+	Fallback       *Fallback    `json:"fallback,omitempty"`
+	Transitions    uint64       `json:"transitions,omitempty"`
 }
 
 type Observation struct{ Turn, Status, Code string }
@@ -158,7 +160,9 @@ func (s *State) SetEnabled(enabled bool, baseline Observation) {
 func (s *State) Uncertain() bool {
 	return s.Pending != nil && (s.Phase == "submitting" || s.Phase == "reconciling")
 }
-func (s *State) Owned() bool { return s.Phase == "scheduled" || s.Uncertain() }
+func (s *State) Owned() bool {
+	return s.Phase == "scheduled" || s.Phase == "fallback" && !s.Cancelled || s.Uncertain()
+}
 
 func (s *State) Cancel(reason string) {
 	s.Cancelled, s.DeadlineMS, s.Reason = true, 0, reason
@@ -306,6 +310,7 @@ func (s *State) Observe(o Observation, now time.Time, random float64, decision D
 	continuing := s.Pending != nil && s.Pending.ResultTurn == o.Turn && !s.Cancelled
 	if !continuing {
 		s.Chain, s.Attempt, s.Capacity, s.Cancelled = o.Turn, 0, 0, false
+		s.Transitions, s.Fallback = 0, nil
 	}
 	s.Class = class
 	proof := s.Proof(o.Turn)

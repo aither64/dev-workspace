@@ -11,8 +11,8 @@ module DevWorkspaceHost
     # The package-internal writers consume exact operation/digest proof from
     # the Go runtime/team owner; their acknowledgement precedes dispatch.
     def provider_fork_write_command(entry, action, argv)
-      raise Error, 'fork binding consumers are unavailable' unless RUNTIME_CONTRACT['codexProviderBindingStateSchema'] == 3 &&
-        RUNTIME_CONTRACT['codexProviderForkTransitionPolicy'] == 1
+      raise Error, 'fork binding consumers are unavailable' unless RUNTIME_CONTRACT['codexProviderBindingStateSchema'] == 4 &&
+        RUNTIME_CONTRACT['codexProviderForkTransitionPolicy'] == 2
       raise Error, 'fork writer requires exact operation and proof' unless argv.length == 4
       operation, path, digest, step = argv
       raise Error, 'invalid fork writer step' unless (action == 'fork-reserve' && %w[reserve first-intent].include?(step)) ||
@@ -35,9 +35,9 @@ module DevWorkspaceHost
     end
 
     def provider_fork_session_runner(entry,source,slug)
-      raise Error,'Codex binding authority capability is unavailable' unless RUNTIME_CONTRACT['codexRuntimeAuthoritySchema']==3
+      raise Error,'Codex binding authority capability is unavailable' unless RUNTIME_CONTRACT['codexRuntimeAuthoritySchema']==4
       load_archive_recovery_executor!
-      participant=source.fetch('participants').find { |p| p.dig('current','key','slug')==slug && p.dig('current','key','member')=='lead' }
+      participant=source.fetch(source['strategy'] == 'fork-v2' ? 'origins' : 'participants').find { |p| p.dig('current','key','slug')==slug && p.dig('current','key','member')=='lead' }
       raise Error,'fork lead environment is missing' unless participant
       environment=participant.fetch('thread').fetch('environment').merge('DEV_WORKSPACES_STATE'=>@state,'DEV_WORKSPACE_NAME'=>entry.fetch('name'),
         'DEV_WORKSPACES_CODEX_PROVIDERS'=>@env.fetch('DEV_WORKSPACES_CODEX_PROVIDERS','/etc/dev-workspaces/codex-providers.json'))
@@ -53,7 +53,7 @@ module DevWorkspaceHost
         runner=provider_fork_session_runner(entry,source,slug)
         provider_fork_project(entry,operation,path,digest,slug,'manifest') do
           frozen=source.fetch('rosters').fetch(slug)
-          runner.send(:project_provider_manifest!,slug,frozen.fetch('rootThreadId'),frozen.fetch('bindingOriginSchema'),source.fetch('socket'))
+          runner.send(:project_provider_manifest!,slug,frozen.fetch('rootThreadId'),frozen.fetch('bindingOriginSchema'),source.fetch('socket'), source['strategy'] == 'fork-v2' ? 4 : 3)
         end
         provider_fork_project(entry,operation,path,digest,slug,'authority') do
           state,=provider_fork_state(entry)
@@ -80,8 +80,9 @@ module DevWorkspaceHost
         provider_fork_project(entry,operation,path,digest,slug,'terminal') do
           state,=provider_fork_state(entry)
           participant=source.fetch('participants').find { |p| p.dig('current','key','slug')==slug && p.dig('current','key','member')=='lead' }
+          next unless participant
           runner.send(:project_provider_terminal!,slug,state.fetch('bindings').fetch(slug),participant.fetch('thread').fetch('id'),
-            provider_argv(entry,selected:source.fetch('selection').fetch('provider')),participant.fetch('thread').fetch('settings').fetch('model'),participant.fetch('thread').fetch('settings').fetch('reasoningEffort'))
+            provider_argv(entry,selected:source.fetch('selection').fetch('provider')),participant['targetModel'] || participant.fetch('thread').fetch('settings').fetch('model'),participant['targetReasoningEffort'] || participant.fetch('thread').fetch('settings').fetch('reasoningEffort'))
         end
       end
     end
@@ -102,6 +103,7 @@ module DevWorkspaceHost
           frozen
         end
         participant = source.fetch('participants').find { |p| p.dig('current', 'key', 'slug') == slug && p.dig('current', 'key', 'member') == 'lead' }
+        next unless participant || source['strategy'] == 'fork-v1'
         raise Error, 'provider source pause lead is missing' unless participant
         provider_fork_session_runner(entry, source, slug).send(:project_provider_source_pause!, slug, binding, participant.fetch('thread').fetch('id'), terminal_path)
       end
@@ -114,7 +116,7 @@ module DevWorkspaceHost
         operation = provider_locked(entry) do
           state = provider_state(entry)
           current = state.fetch('operation')
-          raise Error, 'fork worker operation changed' unless current['id'] == operation['id'] && current['strategy'] == 'fork-v1'
+          raise Error, 'fork worker operation changed' unless current['id'] == operation['id'] && ProviderBindings.fork_strategy?(current['strategy'])
           path = File.join(provider_directory(entry), "#{current.fetch('id')}.snapshot.json")
           raise Error, 'fork snapshot path changed' if current['snapshot'] && current['snapshot'] != path
           if current['phase'] == 'waiting' && !File.exist?(path)
@@ -206,7 +208,7 @@ module DevWorkspaceHost
 
     def provider_fork_binding_write_allowed!(state, operation = nil)
       o = state['operation']
-      if o && o['strategy'] == 'fork-v1' && o['stage'] == 'committing' && o['id'] != operation
+      if o && ProviderBindings.fork_strategy?(o['strategy']) && o['stage'] == 'committing' && o['id'] != operation
         raise Error, 'sealed provider commit requires its original operation'
       end
     end
@@ -221,7 +223,7 @@ module DevWorkspaceHost
         b.shape!(current, b::CURRENT)
         k = current.fetch('key')
         selection = state.fetch('sessions', {})[k['slug']]
-        effective = selection && selection['rootThreadId'] == k['rootThreadId'] ? selection['provider'] : state['active']
+        effective = b.worker_provider(state, k)
         b.refuse!('unproved origin reservation') unless b.key?(k) && k['workspace'] == state['root'] && current['eligible'] &&
           current['socket'] == state['socket'] && !keys.include?(k) && current['provider'] == effective
         keys << k
@@ -246,8 +248,12 @@ module DevWorkspaceHost
       unless changed.empty?
         revision = state.fetch('bindingRevision', 0)
         b.refuse!('binding revision exhausted') unless revision < b::UINT64_MAX
-        candidate['schema'], candidate['bindingRevision'] = 3, revision + 1
+        candidate['schema'], candidate['bindingRevision'] = (state['schema'] == 4 || state.dig('operation', 'strategy') == 'fork-v2' ? 4 : 3), revision + 1
         changed.each_key { |slug| candidate['bindings'][slug]['revision'] = revision + 1 }
+      end
+      if state.dig('operation', 'strategy') == 'fork-v2'
+        candidate['schema'] = 4
+        candidate['workers'] ||= {}
       end
       b.validate_bindings(candidate, catalog: catalog)
       # Reserve room for every maximum-size returned ID and seal reference before
@@ -264,8 +270,9 @@ module DevWorkspaceHost
       fields = %w[schema strategy operationId workspace root socket catalogDigest sourcePackage]
       fields += verified ? %w[sourceSnapshotDigest proofs] : %w[previousStateDigest state selection sessions socketIdentity rosters participants]
       proof = ProviderBindings.parse(raw, ProviderBindings::EVIDENCE_LIMIT, Hash)
+      fields += %w[origins unchanged].select { |key| proof.key?(key) } if !verified && proof['strategy'] == 'fork-v2'
       raise Error, 'fork proof fields changed' unless proof.keys.sort == fields.sort
-      raise Error, 'fork proof ownership changed' unless proof['schema'] == 1 && proof['strategy'] == 'fork-v1' &&
+      raise Error, 'fork proof ownership changed' unless ProviderBindings.fork_strategy?(proof['strategy']) && proof['schema'] == ProviderBindings.fork_format(proof['strategy']) &&
         proof['operationId'] == operation && proof['workspace'] == entry.fetch('name') && proof['root'] == entry.fetch('root') &&
         proof['socket'] == instance_runtime(entry).fetch(:codex) && proof['catalogDigest'] == provider_catalog.fetch('digest') &&
         proof['sourcePackage'] == preselection_session_package
@@ -282,7 +289,7 @@ module DevWorkspaceHost
     end
 
     def provider_fork_operation!(state, source)
-      fields = %w[id strategy target catalogDigest session sessions roots inherit snapshot]
+      fields = %w[id strategy target catalogDigest session sessions roots inherit snapshot worker expectedRevision model reasoningEffort sourceModel sourceReasoningEffort automatic]
       raise Error, 'fork operation or scope changed' unless state['operation'] && source['state']['operation'] &&
         state['operation'].values_at(*fields) == source['state']['operation'].values_at(*fields)
     end
@@ -299,11 +306,11 @@ module DevWorkspaceHost
     # daemon startup and committed-recovery acknowledgement. No child is promoted.
     def provider_fork_daemon_startup!(entry)
       raise Error, 'fork startup capability is unavailable' unless RUNTIME_CONTRACT.values_at(
-        'codexProviderBindingStateSchema', 'codexProviderForkTransitionPolicy', 'codexRuntimeAuthoritySchema') == [3, 1, 3]
+        'codexProviderBindingStateSchema', 'codexProviderForkTransitionPolicy', 'codexRuntimeAuthoritySchema') == [4, 2, 4]
       state, = provider_fork_state(entry)
       operation = state.fetch('operation')
       completed = operation['phase'] == 'applied' && operation['stage'] == 'restoring-terminals'
-      raise Error, 'fork startup has no saved reservation' unless operation['strategy'] == 'fork-v1' &&
+      raise Error, 'fork startup has no saved reservation' unless ProviderBindings.fork_strategy?(operation['strategy']) &&
         (%w[applying recovery-required].include?(operation['phase']) || completed)
       path = operation.fetch('snapshot')
       raw = read_private_json_file!(path, 'fork source proof', maximum: ProviderBindings::EVIDENCE_LIMIT)
@@ -324,9 +331,7 @@ module DevWorkspaceHost
         raise Error, 'fork startup commit proof changed' unless seal['snapshotDigest'] == Digest::SHA256.hexdigest(verified_raw) &&
           seal['participants'].length == journal['participants'].length
         selection = source.fetch('selection')
-        selected = selection['scope'] == 'workspace' ? state['active'] == selection['provider'] :
-          (selection['inherit'] ? !state.fetch('sessions', {}).key?(selection['session']) && state['active'] == selection['provider'] :
-            state.dig('sessions', selection['session']) == {'rootThreadId' => operation['roots'][selection['session']], 'provider' => selection['provider']})
+        selected = provider_fork_selection_applied?(state, selection)
         raise Error, 'fork startup committed selection changed' unless selected
         journal['participants'].zip(seal['participants']).each do |participant, row|
           key = participant.fetch('current').fetch('key')
@@ -354,7 +359,7 @@ module DevWorkspaceHost
       provider_locked(entry) do
         state, raw = provider_fork_state(entry)
         provider_fork_binding_write_allowed!(state, operation)
-        raise Error, 'fork operation changed' unless state.dig('operation', 'id') == operation && state.dig('operation', 'strategy') == 'fork-v1'
+        raise Error, 'fork operation changed' unless state.dig('operation', 'id') == operation && ProviderBindings.fork_strategy?(state.dig('operation', 'strategy'))
         if state.dig('operation', 'stage') == 'restoring-terminals'
           # The original commit writer alone may reconcile a lagging journal.
           # This acknowledgement checks its sealed current routes, without
@@ -385,7 +390,7 @@ module DevWorkspaceHost
         end
         raise ProviderCanceled if provider_fork_control(entry, operation)['cancelRequested'] || %w[canceled failed].include?(state.dig('operation', 'phase'))
         raise Error, 'fork source changed before reservation' unless Digest::SHA256.hexdigest(raw) == proof['previousStateDigest'] && state.dig('operation', 'phase') == 'waiting'
-        participants = proof.fetch('participants').map { |p| p.fetch('current') }
+        participants = proof.fetch(proof['strategy'] == 'fork-v2' ? 'origins' : 'participants').map { |p| p.fetch('current') }
         candidate = provider_fork_origin_reservation(state, participants)
         candidate['operation'] = state.fetch('operation').merge('phase' => 'applying', 'stage' => 'preparing', 'snapshot' => path)
         raise Error, 'fork origin candidate differs from locked proof' unless candidate == proof.fetch('state')
@@ -397,7 +402,7 @@ module DevWorkspaceHost
           raise Error, 'fork source thread changed' unless resolved['threadId'] == p.fetch('thread').fetch('id')
           {'current' => current, 'sourceThreadId' => resolved['threadId'], 'state' => 'not-attempted'}
         end
-        journal = {'schema' => 1, 'strategy' => 'fork-v1', 'operationId' => operation, 'workspace' => proof['workspace'], 'root' => proof['root'],
+        journal = {'schema' => proof.fetch('schema'), 'strategy' => proof.fetch('strategy'), 'operationId' => operation, 'workspace' => proof['workspace'], 'root' => proof['root'],
           'socket' => proof['socket'], 'catalogDigest' => proof['catalogDigest'], 'sourcePackage' => proof['sourcePackage'], 'selection' => proof.fetch('selection'),
           'sessions' => proof.fetch('sessions'), 'sourceSnapshotDigest' => digest, 'reservationRevision' => candidate.fetch('bindingRevision'),
           'stage' => 'preparing', 'participants' => rows, 'projections' => proof.fetch('sessions').to_h { |slug| [slug, %w[manifest authority recovery terminal].to_h { |key| [key, false] }] }}
@@ -426,7 +431,7 @@ module DevWorkspaceHost
       provider_locked(entry) do
         state, = provider_fork_state(entry)
         provider_fork_binding_write_allowed!(state, operation)
-        raise Error, 'fork commit operation changed' unless state.dig('operation', 'id') == operation && state.dig('operation', 'strategy') == 'fork-v1'
+        raise Error, 'fork commit operation changed' unless state.dig('operation', 'id') == operation && ProviderBindings.fork_strategy?(state.dig('operation', 'strategy'))
         journal, journal_path = provider_fork_journal(entry, operation, source, source_digest)
         provider_fork_operation!(state, source)
         rows = journal.fetch('participants')
@@ -461,9 +466,7 @@ module DevWorkspaceHost
               state.dig('bindings', k['slug'], 'revision') == seal['committedBindingRevision']
           end
           selection = journal['selection']
-          selected = selection['scope'] == 'workspace' ? state['active'] == selection['provider'] :
-            (selection['inherit'] ? !state.fetch('sessions', {}).key?(selection['session']) && state['active'] == selection['provider'] :
-              state.dig('sessions', selection['session']) == {'rootThreadId' => state['operation']['roots'][selection['session']], 'provider' => selection['provider']})
+          selected = provider_fork_selection_applied?(state, selection)
           if committed && selected && state.dig('operation', 'stage') == 'restoring-terminals'
             journal['stage'] = 'restoring-terminals'
             atomic_private_file(journal_path, JSON.generate(journal))
@@ -490,15 +493,15 @@ module DevWorkspaceHost
             row.merge!('previousOperationId' => prior['operationId'], 'previousEvidenceDigest' => prior['evidenceDigest']) if prior['operationId']
             row
           end
-          sealed = JSON.generate('schema' => 1, 'operationId' => operation, 'workspace' => source['workspace'], 'root' => source['root'], 'socket' => source['socket'],
+          sealed = JSON.generate('schema' => source.fetch('schema'), 'operationId' => operation, 'workspace' => source['workspace'], 'root' => source['root'], 'socket' => source['socket'],
             'previousBindingRevision' => state.fetch('bindingRevision'), 'committedBindingRevision' => state.fetch('bindingRevision') + 1,
             'snapshotDigest' => digest, 'participants' => participants)
           # The request mutex and durable committing fence exclude all binding
           # writers. Existing sealed bytes are never rewritten on recovery.
           atomic_private_file(seal_path, sealed)
         end
-        updates = rows.map { |p| {'key' => p['current']['key'], 'threadId' => p['childThreadId'], 'provider' => journal['selection']['provider']} }
-        candidate = ProviderBindings.prepare_binding_commit(state, expected_revision: state.fetch('bindingRevision'), participants: rows.map { |p| p['current'] },
+        currents, updates = provider_fork_commit_inputs(source, rows)
+        candidate = ProviderBindings.prepare_binding_commit(state, expected_revision: state.fetch('bindingRevision'), participants: currents,
           updates: updates, selection: journal.fetch('selection'), evidence: sealed, catalog: provider_catalog.fetch('catalog'))
         candidate['operation']['stage'] = 'restoring-terminals'
         provider_write_state(entry, candidate) # The sole collective route write.
@@ -506,6 +509,40 @@ module DevWorkspaceHost
         atomic_private_file(journal_path, JSON.generate(journal))
         candidate
       end
+    end
+
+    def provider_fork_selection_applied?(state, selection)
+      provider = selection.fetch('provider')
+      case selection.fetch('scope')
+      when 'worker'
+        key = selection.fetch('worker')
+        selection['inherit'] ? !ProviderBindings.worker_override(state, key) && ProviderBindings.session_provider(state, key) == provider :
+          ProviderBindings.worker_override(state, key) == provider
+      when 'workspace'
+        state['active'] == provider
+      when 'session'
+        selected = selection['inherit'] ? !state.fetch('sessions', {}).key?(selection['session']) && state['active'] == provider :
+          state.dig('sessions', selection['session']) == {'rootThreadId' => state['operation']['roots'][selection['session']], 'provider' => provider}
+        selected && state.fetch('workers', {}).values.none? { |w| w['key']['slug'] == selection['session'] && w['key']['rootThreadId'] == state['operation']['roots'][selection['session']] }
+      else
+        false
+      end
+    end
+
+    def provider_fork_commit_inputs(source, rows)
+      return [rows.map { |p| p['current'] }, rows.map { |p| {'key' => p['current']['key'], 'threadId' => p['childThreadId'], 'provider' => source['selection']['provider']} }] unless source['strategy'] == 'fork-v2'
+      targets = source.fetch('participants') + source.fetch('unchanged', [])
+      currents, updates = [], []
+      targets.each do |p|
+        current = JSON.parse(JSON.generate(p.fetch('current')))
+        key = current.fetch('key')
+        current['bindingRequired'] = true
+        current['expectedRevision'] = source.fetch('state').fetch('bindings').fetch(key['slug']).fetch('revision')
+        row = rows.find { |r| r['current']['key'] == key }
+        currents << current
+        updates << {'key' => key, 'threadId' => row ? row.fetch('childThreadId') : p.fetch('thread').fetch('id'), 'provider' => source['selection']['provider']}
+      end
+      [currents, updates]
     end
 
     def provider_fork_worker_ownership(entry, operation)
@@ -550,6 +587,10 @@ module DevWorkspaceHost
           raise Error, 'selection provider unavailable' unless catalog['catalog']['providers'].any? { |p| p['id'] == selection['provider'] }
           candidate = Marshal.load(Marshal.dump(state))
           candidate['active'] = selection['provider']
+          if candidate['schema'] == 4
+            raise Error, 'binding revision exhausted' unless candidate['bindingRevision'] < b::UINT64_MAX
+            candidate['bindingRevision'] += 1
+          end
         else
           updates = participants.map do |current|
             r = b.resolve_current(state, current)
@@ -677,7 +718,7 @@ module DevWorkspaceHost
     def provider_scoped_cancelable?(operation)
       operation['phase'] == 'waiting' ||
         operation['strategy'] == 'scoped-v1' && operation['phase'] == 'applying' && %w[quiescing preparing].include?(operation['stage']) ||
-        operation['strategy'] == 'fork-v1' && %w[applying recovery-required].include?(operation['phase']) && operation['stage'] == 'preparing'
+        ProviderBindings.fork_strategy?(operation['strategy']) && %w[applying recovery-required].include?(operation['phase']) && operation['stage'] == 'preparing'
     end
 
     def provider_control(entry, action, argv)
@@ -685,7 +726,7 @@ module DevWorkspaceHost
       pending = nil
       with_current_generation_lock(mode: File::LOCK_SH) do
         pending = provider_locked(entry) { provider_state(entry)['operation'] }
-        if pending && action == 'cancel' && pending['id'] == argv.first && pending['strategy'] == 'fork-v1' && pending['phase'] != 'waiting' && provider_scoped_cancelable?(pending)
+        if pending && action == 'cancel' && pending['id'] == argv.first && ProviderBindings.fork_strategy?(pending['strategy']) && pending['phase'] != 'waiting' && provider_scoped_cancelable?(pending)
           path = pending.fetch('snapshot')
           raw = read_private_json_file!(path, 'fork source proof', maximum: ProviderBindings::EVIDENCE_LIMIT)
           provider_fork_cancel(entry, pending.fetch('id'), path, Digest::SHA256.hexdigest(raw))
@@ -710,7 +751,7 @@ module DevWorkspaceHost
           provider_write_state(entry, state)
         end
       end
-      provider_fork_restore_canceled(entry, pending) if pending && pending['strategy'] == 'fork-v1'
+      provider_fork_restore_canceled(entry, pending) if pending && ProviderBindings.fork_strategy?(pending['strategy'])
       @out.puts JSON.generate(provider_public_status(entry))
     end
 
@@ -768,12 +809,13 @@ module DevWorkspaceHost
       return provider_fork_write_command(entry, action, argv) if %w[fork-reserve fork-commit].include?(action)
       return provider_control(entry, action, argv) if %w[cancel dismiss].include?(action)
       if action == 'models'
-        raise Error, 'provider models requires a catalog provider ID' unless argv.length == 1
+        raise Error, 'provider models requires a catalog provider ID and optional --include-hidden' unless argv.length == 1 || argv.length == 2 && argv.last == '--include-hidden'
         target = argv.first
+        include_hidden = argv.last == '--include-hidden'
         raise Error, 'model provider is unavailable' unless provider_catalog.fetch('catalog').fetch('providers').any? { |p| p.fetch('id') == target }
         with_current_generation_lock(mode: File::LOCK_SH) do
           provider_private_server(entry, target, process_group: false) do |socket|
-            models = provider_helper(entry, 'models', socket:)
+            models = provider_helper(entry, 'models', socket:, include_hidden:)
             @out.puts JSON.generate(models)
           end
         end
@@ -797,7 +839,7 @@ module DevWorkspaceHost
             if state.dig('operation', 'strategy') == 'scoped-v1' && state.dig('operation', 'phase') == 'recovery-required'
               state.fetch('operation')['phase'] = 'applying'
               provider_write_state(entry, state)
-            elsif state.dig('operation', 'strategy') == 'fork-v1' && state.dig('operation', 'phase') == 'recovery-required' && state.dig('operation', 'stage') == 'preparing'
+            elsif ProviderBindings.fork_strategy?(state.dig('operation', 'strategy')) && state.dig('operation', 'phase') == 'recovery-required' && state.dig('operation', 'stage') == 'preparing'
               operation = state.fetch('operation')
               path = operation.fetch('snapshot')
               raw = read_private_json_file!(path, 'fork source proof', maximum: ProviderBindings::EVIDENCE_LIMIT)
@@ -814,15 +856,8 @@ module DevWorkspaceHost
         return
       end
 
-      inherit = argv.last == '--inherit'
-      argv = argv[0...-1] if inherit
-      unless argv.length == 2 || argv.length == 4 && argv[2] == '--session'
-        raise Error, 'provider request requires provider ID, operation UUID and optional --session SLUG'
-      end
-      target, identity, _, slug = argv
-      raise Error, 'inheriting the workspace default requires a session' if inherit && !slug
-      raise Error, 'invalid provider operation UUID' unless identity.match?(PROVIDER_OPERATION_ID)
-      raise Error, 'invalid provider session slug' if slug && !slug.match?(PROVIDER_ID)
+      options = provider_worker_request_options(argv)
+      target, identity, slug, inherit = options.values_at('target', 'id', 'session', 'inherit')
       provider_request_checkpoint('begin')
       with_current_generation_lock(mode: File::LOCK_SH | File::LOCK_NB) do
         catalog = provider_catalog
@@ -832,29 +867,40 @@ module DevWorkspaceHost
           provider_request_checkpoint('request_lock_acquired')
           state = provider_state(entry, catalog)
           receipts = state['receipts'] ||= {}
+          worker = options['member'] && provider_worker_key(entry, state, slug, options['member'])
+          raise Error, 'worker original identity changed' if worker && ProviderBindings.worker_selection_id(worker) != options['workerIdentity']
+          receipt = {'target' => target, 'catalogDigest' => catalog.fetch('digest')}
+          receipt['session'] = slug if slug
+          receipt['inherit'] = true if inherit
+          receipt['worker'] = worker if worker
+          receipt.merge!(options.slice('expectedRevision', 'model', 'reasoningEffort', 'sourceModel', 'sourceReasoningEffort', 'automatic'))
           if (saved = receipts[identity])
-            raise Error, 'provider request UUID has a different target or scope' unless saved['target'] == target && saved['session'] == slug && (saved['inherit'] == true) == inherit
+            receipt['catalogDigest'] = saved['catalogDigest'] # A retained request keeps its original catalog interpretation.
+            raise Error, 'provider request UUID has a different target or scope' unless saved == receipt
           else
             if %w[waiting applying recovery-required].include?(state.dig('operation', 'phase'))
               raise Error, 'another provider request is pending; inspect its progress or cancel it'
             end
             sessions = slug ? provider_scoped_sessions(entry, state, slug) : {}
-            raise Error, 'workspace default changed; refresh before selecting it' if inherit && target != state['active']
+            inherited = worker ? ProviderBindings.session_provider(state, worker) : state['active']
+            raise Error, 'provider default changed; refresh before selecting it' if inherit && target != inherited
+            raise Error, 'worker selection revision changed' if worker && options['expectedRevision'] != state.fetch('bindingRevision', 0)
             raise Error, 'provider request retention limit reached' if receipts.length >= 2048
-            state['schema'] = 2 unless state['schema'] == 3
-            receipts[identity] = {'target' => target, 'catalogDigest' => catalog.fetch('digest'), 'session' => slug}.compact
-            receipts[identity]['inherit'] = true if inherit
+            state['schema'] = 2 if state['schema'] == 1
+            receipts[identity] = receipt
             now = Time.now.utc.iso8601
             state['operation'] = {
               'id' => identity, 'target' => target, 'catalogDigest' => catalog.fetch('digest'),
-              'phase' => 'waiting', 'strategy' => 'fork-v1', 'session' => slug,
+              'phase' => 'waiting', 'strategy' => (worker || state['schema'] == 4 || receipts.values.any? { |r| r['worker'] } ? 'fork-v2' : 'fork-v1'), 'session' => slug,
               'sessions' => sessions.keys.sort, 'stage' => 'accepted', 'blockers' => [],
               'roots' => sessions,
               'createdAt' => now, 'updatedAt' => now
             }.compact
             state['operation']['inherit'] = true if inherit
+            state['operation']['worker'] = worker if worker
+            state['operation'].merge!(options.slice('expectedRevision', 'model', 'reasoningEffort', 'sourceModel', 'sourceReasoningEffort', 'automatic'))
             current = slug ? provider_session_selection(entry, state, slug) : state.fetch('active')
-            if current == target
+            if current == target && state['operation']['strategy'] == 'fork-v1'
               if slug
                 state['sessions'] ||= {}
                 if inherit
@@ -884,6 +930,77 @@ module DevWorkspaceHost
       @err.flush
     end
 
+    def provider_worker_request_options(argv)
+      target, identity = argv.shift(2)
+      raise Error, 'invalid provider operation UUID' unless identity.is_a?(String) && identity.match?(PROVIDER_OPERATION_ID)
+      result = {'target' => target, 'id' => identity, 'inherit' => false}
+      names = {'--session' => 'session', '--worker' => 'member', '--worker-identity' => 'workerIdentity', '--expected-revision' => 'expectedRevision', '--model' => 'model',
+        '--reasoning-effort' => 'reasoningEffort', '--source-model' => 'sourceModel', '--source-reasoning-effort' => 'sourceReasoningEffort',
+        '--retry-transition' => 'transitionId', '--source-failed-turn' => 'failedTurnId', '--source-proof-digest' => 'proofDigest', '--retry-epoch' => 'retryEpoch'}
+      until argv.empty?
+        option = argv.shift
+        if option == '--inherit'
+          raise Error, 'duplicate provider inheritance flag' if result['inherit']
+          result['inherit'] = true
+          next
+        end
+        key = names[option]
+        raise Error, 'invalid or duplicate provider request option' unless key && !result.key?(key) && !argv.empty?
+        result[key] = argv.shift
+      end
+      raise Error, 'invalid provider session scope' if result['session'] && !ProviderBindings.id?(result['session'])
+      if result['member']
+        raise Error, 'invalid provider worker scope' unless result['session'] && ProviderBindings.id?(result['member']) && result.key?('expectedRevision') &&
+          result['sourceModel'] && result['sourceReasoningEffort'] && ProviderBindings.digest?(result['workerIdentity'])
+      elsif (result.keys & %w[workerIdentity expectedRevision model reasoningEffort sourceModel sourceReasoningEffort transitionId failedTurnId proofDigest retryEpoch]).any?
+        raise Error, 'provider settings and preconditions require one worker'
+      end
+      raise Error, 'provider inheritance requires a session' if result['inherit'] && !result['session']
+      %w[model reasoningEffort sourceModel sourceReasoningEffort].each do |key|
+        raise Error, 'invalid provider worker setting' if result.key?(key) && !ProviderBindings.thread?(result[key])
+      end
+      %w[expectedRevision retryEpoch].each do |key|
+        next unless result.key?(key)
+        raw = result[key]
+        raise Error, 'invalid provider revision' unless raw.match?(/\A(?:0|[1-9][0-9]*)\z/) && raw.to_i <= ProviderBindings::UINT64_MAX
+        result[key] = raw.to_i
+      end
+      guard_keys = %w[transitionId failedTurnId proofDigest retryEpoch]
+      unless (guard_keys & result.keys).empty?
+        guard = result.slice(*guard_keys)
+        raise Error, 'invalid automatic provider guard' unless guard.keys.sort == guard_keys.sort && guard['transitionId'] == identity &&
+          ProviderBindings.thread?(guard['failedTurnId']) && ProviderBindings.digest?(guard['proofDigest']) && guard['retryEpoch'].positive?
+        result['automatic'] = guard
+        guard_keys.each { |key| result.delete(key) }
+      end
+      result
+    end
+
+    def provider_worker_key(entry, state, slug, member)
+      load_archive_recovery_executor!
+      runner = DevSession::Runner.new(workspace: entry.fetch('root'), authority_dir: instance_runtime(entry).fetch(:authority),
+        codex_socket: instance_runtime(entry).fetch(:codex), host_profile: @profile, env: @env.to_h, require_runtime: false)
+      manifest = runner.send(:load_portal_manifest, File.join(entry.fetch('root'), 'work', slug, 'portal.yml'), required: true)
+      authority = runner.send(:load_session_authority, slug, required: true)
+      root = manifest.dig('codex', 'thread_id')
+      raise Error, 'worker provider origin is unavailable' unless root && manifest.dig('codex', 'socket_path') == state['socket'] &&
+        authority.values_at('state', 'codex_thread_id', 'codex_socket_path') == ['ready', root, state['socket']]
+      original = root
+      unless member == 'lead'
+        bytes = read_private_json_file!(runner.send(:direct_team_state_path, slug), 'provider worker roster', maximum: 256 * 1024)
+        roster = JSON.parse(bytes, object_class: ProviderBindings::UniqueObject)
+        matches = roster.fetch('members').select { |m| m['address'] == member }
+        row = matches.first
+        raise Error, 'provider worker is no longer retained' unless roster.values_at('workspace', 'slug', 'rootThreadId') == [entry.fetch('root'), slug, root] &&
+          matches.length == 1 && row['state'] == 'ready' && !row['retireIntent'] && !row['removedAt']
+        original = row.fetch('threadId')
+      end
+      key = {'workspace' => entry.fetch('root'), 'slug' => slug, 'incarnation' => authority.fetch('tmux_identity'), 'rootThreadId' => root,
+        'member' => member, 'originalThreadId' => original}
+      raise Error, 'provider worker identity is invalid' unless ProviderBindings.key?(key)
+      key
+    end
+
     def provider_scoped_sessions(entry, state, selected_slug)
       sessions = {}
       paths = selected_slug ? [File.join(entry.fetch('root'), 'work', selected_slug, 'portal.yml')] : Dir[File.join(entry.fetch('root'), 'work', '*', 'portal.yml')].sort
@@ -908,16 +1025,17 @@ module DevWorkspaceHost
     def provider_session_selection(entry, state, slug)
       raise Error, 'invalid provider session slug' unless slug.match?(PROVIDER_ID)
       manifest = read_portal_manifest(File.join(entry.fetch('root'), 'work', slug, 'portal.yml'))
-      if manifest['schema'] == 6 || manifest.dig('codex', 'binding_schema')
+      if [6, 7].include?(manifest['schema']) || manifest.dig('codex', 'binding_schema')
         root = manifest.dig('codex', 'thread_id')
         binding = state.fetch('bindings', {})[slug]
-        raise Error, 'marked provider selection has no exact binding' unless manifest['schema'] == 6 && manifest.dig('codex', 'binding_schema') == 3 &&
+        raise Error, 'marked provider selection has no exact binding' unless [6, 7].include?(manifest['schema']) && manifest.dig('codex', 'binding_schema') == manifest['schema'] - 3 &&
           manifest.dig('codex', 'socket_path') == instance_runtime(entry).fetch(:codex) && binding && binding['rootThreadId'] == root
         selection = state.fetch('sessions', {})[slug]
         effective = selection && selection['rootThreadId'] == root ? selection['provider'] : state.fetch('active')
         current = {'key' => {'workspace' => entry.fetch('root'), 'slug' => slug, 'incarnation' => binding.fetch('incarnation'),
           'rootThreadId' => root, 'member' => 'lead', 'originalThreadId' => root}, 'bindingRequired' => true,
           'expectedRevision' => binding.fetch('revision'), 'provider' => effective, 'socket' => instance_runtime(entry).fetch(:codex), 'eligible' => true}
+        current['provider'] = ProviderBindings.worker_provider(state, current['key'])
         return ProviderBindings.resolve_current(state, current).fetch('provider')
       end
       selection = state.fetch('sessions', {})[slug]
@@ -955,8 +1073,8 @@ module DevWorkspaceHost
       path = provider_state_path(entry)
       if File.exist?(path)
         marker = JSON.parse(read_private_json_file!(path, 'provider creation state', maximum: ProviderBindings::STATE_LIMIT), object_class: ProviderBindings::UniqueObject)
-        if marker['schema'] == 3 || marker.key?('bindings') || marker.key?('bindingRevision')
-          expected = {'codexProviderBindingStateSchema' => 3, 'codexProviderForkTransitionPolicy' => 1, 'codexRuntimeAuthoritySchema' => 3}
+        if marker['schema'] >= 3 || marker.key?('bindings') || marker.key?('bindingRevision')
+          expected = {'codexProviderBindingStateSchema' => 4, 'codexProviderForkTransitionPolicy' => 2, 'codexRuntimeAuthoritySchema' => 4}
           unless expected.all? { |key, value| RUNTIME_CONTRACT[key].is_a?(Integer) && RUNTIME_CONTRACT[key] == value }
             raise Error, 'provider creation binding consumers are unavailable'
           end
@@ -998,7 +1116,7 @@ module DevWorkspaceHost
           raise Error, 'creation provider differs from its retained intent' if selected && selected != journal['provider']
           selected = journal['provider']
           old = state.fetch('sessions', {})[slug]
-          if state['schema'] == 3 && old && old['creationId'] != incarnation
+          if state['schema'] >= 3 && old && old['creationId'] != incarnation
             raise Error, 'provider creation cannot replace another selection incarnation'
           end
           return unless old || selected
@@ -1010,11 +1128,11 @@ module DevWorkspaceHost
           if selected
             raise Error, 'creation provider is unavailable' unless catalog.fetch('providers').any? { |p| p.fetch('id') == selected }
           end
-          state['schema'] = 2 unless state['schema'] == 3
+          state['schema'] = 2 unless state['schema'] >= 3
           state['sessions'] ||= {}
           state['sessions'].delete(slug)
           state['sessions'][slug] = {'provider' => selected, 'creationId' => incarnation} if selected
-          ProviderBindings.validate_bindings(state, catalog: catalog) if state['schema'] == 3
+          ProviderBindings.validate_bindings(state, catalog: catalog) if state['schema'] >= 3
           provider_write_state(entry, state)
         end
       end
@@ -1048,20 +1166,20 @@ module DevWorkspaceHost
           return unless selection && selection['creationId']
           manifest = read_portal_manifest(File.join(entry.fetch('root'), 'work', slug, 'portal.yml'))
           raise Error, 'provider root has a different creation incarnation' unless journal['state'] == 'creating' && journal['tmux_identity'] == selection['creationId']
-          if state['schema'] == 3 && (selection['provider'] != journal['provider'] || selection['rootThreadId'] && selection['rootThreadId'] != root)
+          if state['schema'] >= 3 && (selection['provider'] != journal['provider'] || selection['rootThreadId'] && selection['rootThreadId'] != root)
             raise Error, 'provider root differs from its accepted creation selection'
           end
           raise Error, 'provider root does not match its creation manifest' unless manifest.dig('codex', 'thread_id') == root && manifest.dig('codex', 'socket_path') == instance_runtime(entry).fetch(:codex)
           selection['rootThreadId'] = root
-          ProviderBindings.validate_bindings(state, catalog: provider_catalog.fetch('catalog')) if state['schema'] == 3
+          ProviderBindings.validate_bindings(state, catalog: provider_catalog.fetch('catalog')) if state['schema'] >= 3
           provider_write_state(entry, state)
         end
       end
     end
 
     def provider_bind_member(entry, argv)
-      unless RUNTIME_CONTRACT['codexProviderBindingStateSchema'] == 3 && RUNTIME_CONTRACT['codexProviderForkTransitionPolicy'] == 1 &&
-          RUNTIME_CONTRACT['codexRuntimeAuthoritySchema'] == 3
+      unless RUNTIME_CONTRACT['codexProviderBindingStateSchema'] == 4 && RUNTIME_CONTRACT['codexProviderForkTransitionPolicy'] == 2 &&
+          RUNTIME_CONTRACT['codexRuntimeAuthoritySchema'] == 4
         raise Error, 'member binding consumers are unavailable'
       end
       slug, root, _, digest = argv
@@ -1103,7 +1221,7 @@ module DevWorkspaceHost
           raise Error, 'member registration is fenced by a provider operation'
         end
         binding = state.fetch('bindings').fetch(slug)
-        raise Error, 'member registration binding changed' unless state['schema'] == 3 &&
+        raise Error, 'member registration binding changed' unless state['schema'] >= 3 &&
           binding.values_at('rootThreadId', 'incarnation') == key.values_at('rootThreadId', 'incarnation')
         selection = state.fetch('sessions', {})[slug]
         provider = selection && selection['rootThreadId'] == root ? selection['provider'] : state['active']
@@ -1111,9 +1229,9 @@ module DevWorkspaceHost
         manifest = runner.send(:load_portal_manifest, File.join(entry.fetch('root'), 'work', slug, 'portal.yml'), required: true)
         authority = runner.send(:load_session_authority, slug, required: true)
         active_root = binding.fetch('conversations').fetch(root).fetch('threadId')
-        unless manifest['schema'] == 6 && manifest.dig('codex', 'thread_id') == root && manifest.dig('codex', 'socket_path') == state['socket'] &&
+        unless [6, 7].include?(manifest['schema']) && manifest.dig('codex', 'thread_id') == root && manifest.dig('codex', 'socket_path') == state['socket'] &&
             authority.values_at('schema', 'state', 'codex_thread_id', 'codex_active_thread_id', 'tmux_identity', 'codex_socket_path') ==
-            [3, 'ready', root, active_root, key['incarnation'], state['socket']] && authority.fetch('codex_binding_revision') <= binding.fetch('revision')
+            [manifest.dig('codex','binding_schema'), 'ready', root, active_root, key['incarnation'], state['socket']] && authority.fetch('codex_binding_revision') <= binding.fetch('revision')
           raise Error, 'member registration manifest or authority changed'
         end
         roster_bytes = read_private_json_file!(runner.send(:direct_team_state_path, slug), 'member registration roster', maximum: 256 * 1024)

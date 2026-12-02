@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
@@ -25,6 +26,122 @@ import (
 type settingsRecoveryCodex struct {
 	*recoveryTestCodex
 	activated codex.ThreadSettings
+}
+
+type workerSettingsRecoveryCodex struct {
+	*boundRecoveryTestCodex
+	thread   string
+	settings codex.ThreadSettings
+	calls    int
+}
+
+func (c *workerSettingsRecoveryCodex) ActivateThreadWithSettings(_ context.Context, thread string, settings codex.ThreadSettings) error {
+	c.thread, c.settings = thread, settings
+	c.calls++
+	return nil
+}
+
+func TestColdSettingsMixedWorkerHiddenModelActivation(t *testing.T) {
+	for _, worker := range []string{"lead", "implementer0"} {
+		for _, fault := range []string{"none", "model", "effort", "provider", "stale", "ineligible"} {
+			if worker == "lead" && fault == "ineligible" {
+				continue
+			}
+			t.Run(worker+"/"+fault, func(t *testing.T) {
+				s, store, state, statePath := boundWorkerReaderFixture(t, 4, 4)
+				c := &workerSettingsRecoveryCodex{boundRecoveryTestCodex: s.config.Codex.(*boundRecoveryTestCodex)}
+				s.config.Codex = c
+				catalog, err := codexproviders.ReadCatalog(codexproviders.CatalogPath())
+				if err != nil {
+					t.Fatal(err)
+				}
+				catalog.InitialProvider = "pool"
+				catalog.Providers = append(catalog.Providers, codexproviders.Provider{ID: "pool", Label: "Pool", Kind: "codex-lb", BaseURL: "http://127.0.0.1:1/v1", TokenFile: "/not-read-token"})
+				writeWorkerReaderJSON(t, codexproviders.CatalogPath(), catalog)
+				state.Active = "pool"
+				binding := state.Bindings["example"]
+				for original, row := range binding.Conversations {
+					row.Provider = "pool"
+					if row.Member == worker {
+						row.Provider = "openai"
+						key := codexproviders.BindingKey{Workspace: s.config.Workspace, Slug: "example", Incarnation: binding.Incarnation, RootThreadID: "thread-1", Member: worker, OriginalThreadID: original}
+						state.Workers[codexproviders.WorkerSelectionID(key)] = codexproviders.WorkerSelection{Key: key, Provider: "openai"}
+					}
+					binding.Conversations[original] = row
+				}
+				state.Bindings["example"] = binding
+				writeWorkerReaderJSON(t, statePath, state)
+				effort, thread, address := "high", "root-child", ""
+				if worker != "lead" {
+					effort, thread, address = "xhigh", "member-child", worker
+				}
+				if _, err := store.Update(context.Background(), "example", "thread-1", false, func(r *teamruntime.Roster) error {
+					r.Members[0].Model, r.Members[0].Effort = "gpt-daybreak-blue-latest", effort
+					if worker != "lead" && fault == "ineligible" {
+						now := time.Now().UTC()
+						r.Members[0].State, r.Members[0].RemovedAt = "removed", &now
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if worker == "lead" {
+					if err := s.saveThreadRecord("next-settings", thread, coldSettings{Slug: "example", Root: "thread-1", Thread: thread, Model: "gpt-daybreak-blue-latest", Effort: effort}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if fault == "stale" {
+					thread = "thread-1"
+					if worker != "lead" {
+						thread = "member-origin"
+					}
+				}
+				trace := filepath.Join(t.TempDir(), "model-arguments")
+				models := `[{"model":"gpt-daybreak-blue-latest","supportedReasoningEfforts":[{"reasoningEffort":"high"},{"reasoningEffort":"xhigh"}]}]`
+				if fault == "model" {
+					models = `[{"model":"different-model"}]`
+				}
+				if fault == "effort" {
+					models = `[{"model":"gpt-daybreak-blue-latest","supportedReasoningEfforts":[{"reasoningEffort":"low"}]}]`
+				}
+				bin := filepath.Join(s.config.HostProfile, "bin")
+				if err := os.MkdirAll(bin, 0700); err != nil {
+					t.Fatal(err)
+				}
+				script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '" + trace + "'\n"
+				if fault == "provider" {
+					script += "exit 1\n"
+				} else {
+					script += "if [ \"$4\" = openai ] && [ \"$5\" = --include-hidden ]; then\ncat <<'MODELS'\n" + models + "\nMODELS\nelse\nprintf '%s\\n' '[{\"model\":\"pool-picker-only\"}]'\nfi\n"
+				}
+				if err := os.WriteFile(filepath.Join(bin, "workspace-host"), []byte(script), 0700); err != nil {
+					t.Fatal(err)
+				}
+				before, err := s.recoveryStore().Load("example")
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = s.activateRecovery(context.Background(), "example", "thread-1", thread, address)
+				if fault != "none" {
+					if err == nil || c.calls != 0 {
+						t.Fatal("invalid saved tuple reached activation", err, c.calls)
+					}
+					after, readErr := s.recoveryStore().Load("example")
+					if readErr != nil || !reflect.DeepEqual(before, after) {
+						t.Fatal("failed activation published a grant", readErr)
+					}
+					return
+				}
+				if err != nil || c.calls != 1 || c.thread != thread || c.settings.Model != "gpt-daybreak-blue-latest" || c.settings.ReasoningEffort != effort {
+					t.Fatal("exact worker saved settings not activated", err, c.thread, c.settings)
+				}
+				arguments, err := os.ReadFile(trace)
+				if err != nil || string(arguments) != "provider models registered openai --include-hidden\n" {
+					t.Fatal("activation used a picker or session-default catalog", string(arguments), err)
+				}
+			})
+		}
+	}
 }
 
 func (c *settingsRecoveryCodex) ActivateThreadWithSettings(_ context.Context, thread string, settings codex.ThreadSettings) error {

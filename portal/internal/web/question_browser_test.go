@@ -313,11 +313,11 @@ func TestQuestionBrowser(t *testing.T) {
 		if r.URL.Path == "/fixture/team" {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			data := pageData{
-				Session:   &session.Summary{Manifest: session.Manifest{Slug: "example", Codex: session.Codex{ThreadID: "01a12199-96b2-7773-8d2a-4f54a78c7f6e"}}, Interactive: true},
+				Session:   &session.Summary{Manifest: session.Manifest{Slug: "example", Codex: session.Codex{ThreadID: "thread-1"}}, Interactive: true},
 				TeamRoles: teamRoles(teamruntime.Presets()),
 				DirectTeam: &teamruntime.Roster{Members: []teamruntime.Member{
 					{Address: "architect0", State: "ready", Access: "workspace_write", Model: "model-1", Effort: "medium", Thread: "01a10c52-451d-78b2-a8f9-63da636e13fd"},
-					{Address: "reviewer-with-long-address0", State: "ready", Access: "read_only", Model: "gpt-6.1-sol-with-a-long-model-name", Effort: "xhigh", Thread: "01a12617-e2db-7a50-8e60-9ba7687670d3"},
+					{Address: "reviewerwithalongeraddress0", State: "ready", Access: "read_only", Model: "gpt-6.1-sol-with-a-long-model-name", Effort: "xhigh", Thread: "01a12617-e2db-7a50-8e60-9ba7687670d3"},
 				}},
 				RemovedMembers: []teamruntime.Member{{Address: "removed0", State: "removed", Model: "model-1", Effort: "medium", Thread: "01a1265c-f81e-7100-8915-dda1ef347a0e"}},
 			}

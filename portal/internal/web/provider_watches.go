@@ -25,7 +25,7 @@ func (s *Server) providerThreadResumeAllowed(thread string) bool {
 	if err != nil {
 		return false
 	}
-	if state.Schema == 3 {
+	if state.Schema >= 3 {
 		owner, err := s.recoveryStore().ThreadOwner(thread)
 		if err != nil || owner.Archived || s.requireCurrentHostProfileFor(owner.Slug) != nil || session.RequireRetainedReady(owner, s.config.CodexSocket) != nil || !s.recoveryStore().AllowsImplicitResume(s.config.CodexSocket, thread) {
 			return false
@@ -64,7 +64,7 @@ func (s *Server) providerWatchState() (codexproviders.State, error) {
 		return codexproviders.State{}, err
 	}
 	state, err := codexproviders.ReadBindingState(s.config.UserStateRoot, s.config.WorkspaceName, s.config.Workspace, s.config.CodexSocket, catalog)
-	if err != nil || state.Schema != 3 {
+	if err != nil || state.Schema < 3 {
 		return state, err
 	}
 	identity, err := readHostProfileIdentity(s.config.HostProfile)
@@ -74,7 +74,7 @@ func (s *Server) providerWatchState() (codexproviders.State, error) {
 	}
 	data, err := os.ReadFile(filepath.Join(selected, "share", "workspace-portal", "runtime-contract.json"))
 	var contract map[string]json.RawMessage
-	if err != nil || session.DecodePiCreationJSON(data, &contract, 64<<10) != nil || string(contract["codexProviderBindingStateSchema"]) != "3" || string(contract["codexProviderForkTransitionPolicy"]) != "1" || string(contract["codexRuntimeAuthoritySchema"]) != "3" {
+	if err != nil || session.DecodePiCreationJSON(data, &contract, 64<<10) != nil || !supportsProviderContract(contract, state.Schema) {
 		return state, errors.New("watch recovery package cannot read bindings")
 	}
 	return state, nil
@@ -136,7 +136,7 @@ func (s *Server) startProviderWatchRecovery() {
 						ID, Slug, Cwd, MemberAddress, MonitorOperationID string
 					} `json:"threads"`
 				}
-				if err != nil || rejectDuplicateCreationJSONKeys(data) != nil || json.Unmarshal(data, &snapshot) != nil || snapshot.Schema != 1 || snapshot.Threads == nil || snapshot.Operation != marker.Operation || snapshot.Workspace != s.config.Workspace || state.Schema == 3 && (state.Operation == nil || state.Operation.ID != marker.Operation || state.Operation.Phase != "applied") {
+				if err != nil || rejectDuplicateCreationJSONKeys(data) != nil || json.Unmarshal(data, &snapshot) != nil || snapshot.Schema != 1 || snapshot.Threads == nil || snapshot.Operation != marker.Operation || snapshot.Workspace != s.config.Workspace || state.Schema >= 3 && (state.Operation == nil || state.Operation.ID != marker.Operation || state.Operation.Phase != "applied") {
 					continue
 				}
 				complete := true
@@ -161,7 +161,7 @@ func (s *Server) startProviderWatchRecovery() {
 					}
 					target := thread.ID
 					var unlockTeam func()
-					if state.Schema == 3 {
+					if state.Schema >= 3 {
 						err = s.requireCurrentHostProfileFor(thread.Slug)
 						store, storeErr := teamruntime.NewStore(s.config.UserStateRoot, s.config.Workspace)
 						if err == nil {
@@ -172,7 +172,7 @@ func (s *Server) startProviderWatchRecovery() {
 						}
 						if err == nil {
 							currentState, stateErr := s.providerWatchState()
-							if stateErr != nil || currentState.Schema != 3 || currentState.Operation == nil || currentState.Operation.ID != marker.Operation || currentState.Operation.Phase != "applied" {
+							if stateErr != nil || currentState.Schema < 3 || currentState.Operation == nil || currentState.Operation.ID != marker.Operation || currentState.Operation.Phase != "applied" {
 								err = errors.New("saved watch operation changed")
 							} else {
 								err = s.requireCurrentHostProfileFor(thread.Slug)

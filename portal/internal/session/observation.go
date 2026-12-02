@@ -100,7 +100,7 @@ func RequireRetainedReady(summary *Summary, socket string) error {
 		return nil
 	}
 	ordinary := summary.Schema == 1 || summary.Schema == 3
-	if summary.Schema == 6 {
+	if summary.Schema == 6 || summary.Schema == 7 {
 		ordinary = (summary.Codex.BindingOriginSchema == 1 || summary.Codex.BindingOriginSchema == 3) && summary.Manifest.Validate(summary.Slug) == nil
 	}
 	if !ordinary || summary.ForkedFrom != "" ||

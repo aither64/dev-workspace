@@ -41,8 +41,7 @@ func (s *Server) admitSavedLifecycleOutcome(expected lifecycleOperation) (lifecy
 	}
 	data, err := os.ReadFile(filepath.Join(selected, "share/workspace-portal/runtime-contract.json"))
 	var contract map[string]json.RawMessage
-	if err != nil || session.DecodePiCreationJSON(data, &contract, 64<<10) != nil || string(contract["codexProviderBindingStateSchema"]) != "3" ||
-		string(contract["codexProviderForkTransitionPolicy"]) != "1" || string(contract["codexRuntimeAuthoritySchema"]) != "3" {
+	if err != nil || session.DecodePiCreationJSON(data, &contract, 64<<10) != nil || !supportsProviderContract(contract, 3) {
 		return lifecycleOperation{}, errors.New("saved lifecycle result consumers are unavailable")
 	}
 	catalog, err := codexproviders.ReadCatalog(codexproviders.CatalogPath())
@@ -50,6 +49,9 @@ func (s *Server) admitSavedLifecycleOutcome(expected lifecycleOperation) (lifecy
 		return lifecycleOperation{}, err
 	}
 	state, err := codexproviders.ReadBindingState(s.config.UserStateRoot, s.config.WorkspaceName, s.config.Workspace, s.config.CodexSocket, catalog)
+	if err == nil && state.Schema >= 3 && !supportsProviderContract(contract, state.Schema) {
+		return lifecycleOperation{}, errors.New("saved lifecycle binding consumers are unavailable")
+	}
 	if err != nil {
 		return lifecycleOperation{}, err
 	}
@@ -133,7 +135,7 @@ func (s *Server) captureLifecycleTargets(summary *session.Summary, kind string) 
 		}
 		return session.RequireNoPendingRemoval(s.config.Workspace, summary.Slug, s.config.UserStateRoot)
 	}
-	if summary.Codex.BindingSchema != 3 {
+	if summary.Codex.BindingSchema < 3 {
 		return nil, func() {}, requireNoAuxiliaryOwner()
 	}
 	if err := s.requireCurrentHostProfileFor(summary.Slug); err != nil {

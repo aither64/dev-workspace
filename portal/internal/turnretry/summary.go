@@ -61,6 +61,9 @@ func (a SessionPolicy) Checkpoint(ctx context.Context, s *State, observation *Ob
 			}
 		}
 		v.Phase, v.Outcome = s.Phase, ""
+		if s.Phase == "fallback" {
+			v.Phase = "scheduled"
+		}
 		switch s.Phase {
 		case "cancelled":
 			v.Phase, v.Outcome = "terminal", "stopped"

@@ -74,7 +74,7 @@ func (store *Store) retainedObservationRoutes(slug, root string, roster *Roster)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	marked := err == nil && summary.Codex.BindingSchema == 3
+	marked := err == nil && summary.Codex.BindingSchema >= 3
 	rows := []Member{{Address: "lead", Thread: root, State: "ready"}}
 	members := append([]Member(nil), roster.Members...)
 	sort.Slice(members, func(i, j int) bool { return members[i].Address < members[j].Address })

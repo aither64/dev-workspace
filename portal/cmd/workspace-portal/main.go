@@ -126,7 +126,7 @@ func configuredCodexClient(socket, workspace string, history codex.HistoryReader
 			return codex.ThreadPolicy{}, err
 		}
 		lead := summary.Codex.ThreadID == thread || summary.Codex.ThreadID == ""
-		if summary.Codex.BindingSchema == 3 {
+		if summary.Codex.BindingSchema >= 3 {
 			current, err := store.ResolveConversation(slug, summary.Codex.ThreadID, "lead", summary.Codex.ThreadID)
 			if err != nil {
 				return codex.ThreadPolicy{}, err
@@ -146,7 +146,7 @@ func configuredCodexClient(socket, workspace string, history codex.HistoryReader
 					continue
 				}
 				currentThread := member.Thread
-				if summary.Codex.BindingSchema == 3 {
+				if summary.Codex.BindingSchema >= 3 {
 					current, err := store.ResolveConversation(slug, summary.Codex.ThreadID, member.Address, member.Thread)
 					if err != nil {
 						return codex.ThreadPolicy{}, err
@@ -351,7 +351,7 @@ func admitLifecycleCommand(workspace, stateRoot, authorityDir, slug, socket, nat
 	}
 	operation := os.Getenv("DEV_SESSION_LIFECYCLE_OPERATION")
 	if operation != "archive" && operation != "delete" && operation != "revive" {
-		if summary.Codex.BindingSchema == 3 || progress != nil && progress.CodexTargets != nil {
+		if summary.Codex.BindingSchema >= 3 || progress != nil && progress.CodexTargets != nil {
 			return nil, nil, errors.New("bound lifecycle requires its saved input and admitted parent")
 		}
 		// A legacy invocation cannot hide an active browser receipt by omitting ID.
@@ -372,7 +372,7 @@ func admitLifecycleCommand(workspace, stateRoot, authorityDir, slug, socket, nat
 		parent.Close()
 		return nil, nil, err
 	}
-	if summary.Codex.SocketPath != "" && summary.Codex.SocketPath != socket || input.Targets != nil && (summary.Codex.BindingSchema != 3 || summary.Codex.SocketPath != socket) {
+	if summary.Codex.SocketPath != "" && summary.Codex.SocketPath != socket || input.Targets != nil && (summary.Codex.BindingSchema < 3 || summary.Codex.SocketPath != socket) {
 		return fail(errors.New("lifecycle original socket/manifest changed"))
 	}
 	expected := portalweb.LifecycleCommandExpectation{Kind: operation, OperationID: input.OperationID, OriginalRoot: summary.Codex.ThreadID, NativeCommand: nativeCommand, Force: force, Targets: input.Targets}
@@ -444,7 +444,7 @@ func admitLifecycleCommand(workspace, stateRoot, authorityDir, slug, socket, nat
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return fail(err)
 	}
-	if summary.Codex.BindingSchema == 3 {
+	if summary.Codex.BindingSchema >= 3 {
 		if err := monitorArchiveGeneration(stateRoot); err != nil {
 			return fail(err)
 		}
@@ -458,7 +458,7 @@ func admitLifecycleCommand(workspace, stateRoot, authorityDir, slug, socket, nat
 		}
 		data, err := os.ReadFile(filepath.Join(selected, "share", "workspace-portal", "runtime-contract.json"))
 		var contract map[string]json.RawMessage
-		if err != nil || session.DecodePiCreationJSON(data, &contract, 64<<10) != nil || string(contract["codexProviderBindingStateSchema"]) != "3" || string(contract["codexProviderForkTransitionPolicy"]) != "1" || string(contract["codexRuntimeAuthoritySchema"]) != "3" {
+		if err != nil || session.DecodePiCreationJSON(data, &contract, 64<<10) != nil || string(contract["codexProviderBindingStateSchema"]) != "4" || string(contract["codexProviderForkTransitionPolicy"]) != "2" || string(contract["codexRuntimeAuthoritySchema"]) != "4" {
 			return fail(errors.New("lifecycle binding consumers are unavailable"))
 		}
 		catalog, err := codexproviders.ReadCatalog(codexproviders.CatalogPath())
@@ -654,7 +654,7 @@ func acceptedRootFork(ctx context.Context, client *workspacecodex.Client, runtim
 	}
 	data, err := os.ReadFile(filepath.Join(selected, "share", "workspace-portal", "runtime-contract.json"))
 	var contract map[string]json.RawMessage
-	if err != nil || session.DecodePiCreationJSON(data, &contract, 64<<10) != nil || string(contract["codexProviderBindingStateSchema"]) != "3" || string(contract["codexProviderForkTransitionPolicy"]) != "1" || string(contract["codexRuntimeAuthoritySchema"]) != "3" {
+	if err != nil || session.DecodePiCreationJSON(data, &contract, 64<<10) != nil || string(contract["codexProviderBindingStateSchema"]) != "4" || string(contract["codexProviderForkTransitionPolicy"]) != "2" || string(contract["codexRuntimeAuthoritySchema"]) != "4" {
 		return "", true, release, errors.New("bound root consumers are unavailable")
 	}
 	model, effort := "", ""
@@ -1503,7 +1503,7 @@ func teamCommand(args []string) error {
 				}
 				contractBytes, err := os.ReadFile(filepath.Join(selected, "share", "workspace-portal", "runtime-contract.json"))
 				var contract map[string]json.RawMessage
-				if err != nil || session.DecodePiCreationJSON(contractBytes, &contract, 64<<10) != nil || string(contract["codexProviderBindingStateSchema"]) != "3" || string(contract["codexProviderForkTransitionPolicy"]) != "1" || string(contract["codexRuntimeAuthoritySchema"]) != "3" {
+				if err != nil || session.DecodePiCreationJSON(contractBytes, &contract, 64<<10) != nil || string(contract["codexProviderBindingStateSchema"]) != "4" || string(contract["codexProviderForkTransitionPolicy"]) != "2" || string(contract["codexRuntimeAuthoritySchema"]) != "4" {
 					return errors.New("team fork binding consumers are unavailable")
 				}
 				catalog, err := codexproviders.ReadCatalog(codexproviders.CatalogPath())
@@ -1747,7 +1747,7 @@ func threadCommand(args []string) error {
 		if summaryErr != nil && !errors.Is(summaryErr, os.ErrNotExist) {
 			return summaryErr
 		}
-		if summaryErr == nil && summary.Codex.BindingSchema == 3 {
+		if summaryErr == nil && summary.Codex.BindingSchema >= 3 {
 			if *recoverCreating || *threadID == "" || summary.Codex.SocketPath != *socket || *cwd != filepath.Join(*workspace, "work", *sessionSlug) {
 				return errors.New("bound retained root requires its exact current recovery target")
 			}
@@ -1761,7 +1761,7 @@ func threadCommand(args []string) error {
 			}
 			data, err := os.ReadFile(filepath.Join(selected, "share", "workspace-portal", "runtime-contract.json"))
 			var contract map[string]json.RawMessage
-			if err != nil || session.DecodePiCreationJSON(data, &contract, 64<<10) != nil || string(contract["codexProviderBindingStateSchema"]) != "3" || string(contract["codexProviderForkTransitionPolicy"]) != "1" || string(contract["codexRuntimeAuthoritySchema"]) != "3" {
+			if err != nil || session.DecodePiCreationJSON(data, &contract, 64<<10) != nil || string(contract["codexProviderBindingStateSchema"]) != "4" || string(contract["codexProviderForkTransitionPolicy"]) != "2" || string(contract["codexRuntimeAuthoritySchema"]) != "4" {
 				return errors.New("selected package cannot recover bound roots")
 			}
 			retainedStore, err = teamruntime.NewStore(*userStateRoot, *workspace)

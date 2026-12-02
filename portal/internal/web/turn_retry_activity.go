@@ -26,8 +26,13 @@ func (p retryProvider) policy() (turnretry.PolicyScope, turnretry.Policy, error)
 	return scope, policy, err
 }
 
-func (p retryProvider) ReadRetryActivity(_ context.Context, thread string) (conversation.RetryActivityStatus, error) {
+func (p retryProvider) ReadRetryActivity(ctx context.Context, thread string) (conversation.RetryActivityStatus, error) {
 	if thread != p.scope.Thread {
+		return conversation.RetryActivityStatus{}, activityError(conversation.RetryActivityUnavailable)
+	}
+	var ownerErr error
+	p, ownerErr = p.fallbackOwner(ctx)
+	if ownerErr != nil {
 		return conversation.RetryActivityStatus{}, activityError(conversation.RetryActivityUnavailable)
 	}
 	scope, policy, err := p.policy()
@@ -78,6 +83,8 @@ func retryActivityView(scope turnretry.PolicyScope, policy turnretry.Policy, sta
 	// Presentation cannot resurrect actions or old active state from a stale
 	// optional checkpoint. Current ledger identity is always authoritative.
 	switch state.Phase {
+	case "fallback":
+		v.Phase, v.Outcome, v.FinishedAtMS = "scheduled", "", nil
 	case "scheduled", "submitting", "reconciling", "running":
 		v.Phase, v.Outcome, v.FinishedAtMS = state.Phase, "", nil
 	case "cancelled":
@@ -141,6 +148,12 @@ func (p retryProvider) activityAction(ctx context.Context, thread, token string,
 	if thread != p.scope.Thread {
 		return conversation.RetryActivityStatus{}, activityError(conversation.RetryActionStale)
 	}
+	var ownerErr error
+	p, ownerErr = p.fallbackOwner(ctx)
+	if ownerErr != nil {
+		return conversation.RetryActivityStatus{}, activityError(conversation.RetryActivityUnavailable)
+	}
+	thread = p.scope.Thread
 	identity, policy, err := p.policy()
 	if err != nil {
 		return conversation.RetryActivityStatus{}, activityError(conversation.RetryActivityUnavailable)

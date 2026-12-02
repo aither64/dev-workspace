@@ -951,7 +951,7 @@ func (s *Server) requireSavedPreparationBookkeeping(record sessionPreparation) e
 		return s.requireCurrentHostProfile()
 	}
 	state, err := codexproviders.ReadBindingState(s.config.UserStateRoot, s.config.WorkspaceName, s.config.Workspace, s.config.CodexSocket, catalog)
-	if err != nil || state.Schema != 3 {
+	if err != nil || state.Schema < 3 {
 		return s.requireCurrentHostProfile()
 	}
 	selected, err := filepath.EvalSymlinks(s.config.HostProfile)
@@ -960,7 +960,7 @@ func (s *Server) requireSavedPreparationBookkeeping(record sessionPreparation) e
 	}
 	data, err := os.ReadFile(filepath.Join(selected, "share", "workspace-portal", "runtime-contract.json"))
 	var contract map[string]json.RawMessage
-	if err != nil || session.DecodePiCreationJSON(data, &contract, 64<<10) != nil || string(contract["codexProviderBindingStateSchema"]) != "3" || string(contract["codexProviderForkTransitionPolicy"]) != "1" || string(contract["codexRuntimeAuthoritySchema"]) != "3" {
+	if err != nil || session.DecodePiCreationJSON(data, &contract, 64<<10) != nil || !supportsProviderContract(contract, state.Schema) {
 		return errors.New("saved preparation consumers are unavailable")
 	}
 	if record.Slug == "" && state.Operation.Reserved() || state.BlocksSession(record.Slug, "") {

@@ -696,7 +696,7 @@ func (s *Server) reconcileThreadInstructions() {
 		current := make(map[string]string)
 		currentSummaries := make(map[string]*session.Summary)
 		for _, summary := range summaries {
-			if !summary.Archived && summary.Codex.ThreadID != "" && (summary.Codex.BindingSchema == 3 || !s.recoveryHeld(summary.Slug, summary.Codex.ThreadID)) {
+			if !summary.Archived && summary.Codex.ThreadID != "" && (summary.Codex.BindingSchema >= 3 || !s.recoveryHeld(summary.Slug, summary.Codex.ThreadID)) {
 				current[summary.Slug] = summary.Codex.ThreadID
 				currentSummaries[summary.Slug] = &summary
 			}
@@ -724,7 +724,7 @@ func (s *Server) reconcileThreadInstructions() {
 			if err != nil && current[slug] == "" {
 				continue
 			}
-			if summary := currentSummaries[slug]; summary != nil && summary.Codex.BindingSchema == 3 {
+			if summary := currentSummaries[slug]; summary != nil && summary.Codex.BindingSchema >= 3 {
 				attemptCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 				attemptErr := s.reconcileCurrentLeadInstructions(attemptCtx, slug, threadID, func() {
 					delete(pending, slug)
@@ -813,7 +813,7 @@ func (s *Server) reconcileCurrentLeadInstructions(ctx context.Context, slug, ori
 		return err
 	}
 	summary, err := session.Find(s.config.Workspace, slug)
-	if err != nil || summary.Archived || summary.Schema != 6 || summary.Codex.BindingSchema != 3 || summary.Codex.ThreadID != originalRoot || session.RequireRetainedReady(summary, s.config.CodexSocket) != nil {
+	if err != nil || summary.Archived || (summary.Schema != 6 && summary.Schema != 7) || summary.Codex.BindingSchema < 3 || summary.Codex.ThreadID != originalRoot || session.RequireRetainedReady(summary, s.config.CodexSocket) != nil {
 		return errors.New("current instruction origin is not ready")
 	}
 	if owner, err := session.PendingLifecycle(s.config.Workspace, slug); err != nil || owner != "" {
@@ -857,7 +857,7 @@ func (s *Server) reconcileCurrentLeadInstructions(ctx context.Context, slug, ori
 		return err
 	}
 	authority, err := session.LoadRuntimeAuthority(s.config.AuthorityDir, slug, s.config.Workspace)
-	if err != nil || authority.Schema != 3 || authority.State != "ready" {
+	if err != nil || authority.Schema != summary.Codex.BindingSchema || authority.State != "ready" {
 		return errors.New("current instruction ready authority is unavailable")
 	}
 	if err := authority.VerifyTmux(ctx, s.config.Tmux); err != nil {
@@ -2341,7 +2341,7 @@ func sessionAPIPath(requestURL *url.URL) ([]string, bool) {
 	if len(parts) > 3 {
 		return nil, false
 	}
-	if len(parts) == 3 && !(parts[1] == "file" && parts[2] == "download") && parts[1] != "queue" && !(parts[1] == "retry" && (parts[2] == "enabled" || parts[2] == "cancel" || parts[2] == "activity" || parts[2] == "now" || parts[2] == "stop")) && !(parts[1] == "thread" && parts[2] == "page") &&
+	if len(parts) == 3 && !(parts[1] == "file" && parts[2] == "download") && parts[1] != "queue" && !(parts[1] == "retry" && (parts[2] == "enabled" || parts[2] == "cancel" || parts[2] == "activity" || parts[2] == "now" || parts[2] == "stop")) && !(parts[1] == "thread" && parts[2] == "page") && !(parts[1] == "worker-provider" && (parts[2] == "models" || parts[2] == "operation")) &&
 		!((parts[1] == "operation" || parts[1] == "creation") && parts[2] == "retry") {
 		return nil, false
 	}
@@ -2349,14 +2349,17 @@ func sessionAPIPath(requestURL *url.URL) ([]string, bool) {
 }
 
 func legacyConversationPath(parts []string, method string) string {
+	if len(parts) == 3 && parts[1] == "worker-provider" && (parts[2] == "models" || parts[2] == "operation") && method == http.MethodGet {
+		return "/codex/conversations/" + strings.Join(parts, "/")
+	}
 	if len(parts) == 2 {
 		allowed := map[string]map[string]bool{
 			http.MethodGet: {
-				"activity": true, "events": true, "pending": true, "provider": true, "queue": true, "thread": true, "retry": true,
+				"activity": true, "events": true, "pending": true, "provider": true, "queue": true, "thread": true, "retry": true, "models": true, "worker-provider": true,
 			},
 			http.MethodPost: {
 				"interrupt": true, "message": true, "message-ack": true,
-				"queue": true, "respond": true, "settings": true,
+				"queue": true, "respond": true, "settings": true, "worker-provider": true,
 			},
 		}
 		if allowed[method][parts[1]] {
@@ -4120,7 +4123,7 @@ func (s *Server) normalizeInteractivity(parent context.Context, summary *session
 	nativeTarget := persisted.ThreadID
 	var current codexproviders.ResolvedBinding
 	var bindingStore *teamruntime.Store
-	if persisted.BindingSchema == 3 {
+	if persisted.BindingSchema >= 3 {
 		var err error
 		bindingStore, err = teamruntime.NewStore(s.config.UserStateRoot, s.config.Workspace)
 		if err != nil {
@@ -4288,6 +4291,12 @@ func (s *Server) resolveConversation(
 			return conversation.Target{}, err
 		}
 	}
+	if target, handled, err := s.resolveProviderFallbackControl(ctx, request, slug, address); handled {
+		return target, err
+	}
+	if strings.HasPrefix(request.Operation, "worker-provider") {
+		return s.resolveWorkerProvider(request, slug, address)
+	}
 	var releases []func()
 	release := func() {
 		for index := len(releases) - 1; index >= 0; index-- {
@@ -4436,7 +4445,7 @@ func (s *Server) resolveConversation(
 	}
 	conversationClient := conversation.Client(s.config.Codex)
 	threadID := summary.Codex.ThreadID
-	if summary.Codex.BindingSchema == 3 && address == "" {
+	if summary.Codex.BindingSchema >= 3 && address == "" {
 		store, err := teamruntime.NewStore(s.config.UserStateRoot, s.config.Workspace)
 		if err != nil {
 			return conversation.Target{}, err
@@ -4461,7 +4470,7 @@ func (s *Server) resolveConversation(
 		}
 		threadID = current.ThreadID
 	}
-	if address == "" && summary.Codex.BindingSchema != 3 && (request.Operation == "automatic-retry" || request.Operation == "retry/stop" || request.Operation == "retry/now") {
+	if address == "" && summary.Codex.BindingSchema < 3 && (request.Operation == "automatic-retry" || request.Operation == "retry/stop" || request.Operation == "retry/now") {
 		service, err := s.teamService(summary.Slug)
 		if err != nil {
 			return conversation.Target{}, err
@@ -4489,7 +4498,7 @@ func (s *Server) resolveConversation(
 			return conversation.Target{}, memberErr
 		}
 		threadID = member.Thread
-		if summary.Codex.BindingSchema == 3 {
+		if summary.Codex.BindingSchema >= 3 {
 			resolve := service.Store.ResolveHistoryConversation
 			if request.Mutation || request.Operation == "activity" {
 				resolve = service.Store.ResolveConversation
@@ -4575,20 +4584,20 @@ func (s *Server) resolveConversation(
 		}
 	}
 	activity := s.activityProvider()
-	if summary.Codex.BindingSchema == 3 && s.activity != nil {
+	if summary.Codex.BindingSchema >= 3 && s.activity != nil {
 		activity = boundActivityProvider{monitor: s.activity, conversationID: request.ID, thread: threadID}
 	}
 	failed = false
 	return conversation.Target{
 		Attachments:  attachments,
-		ModelCatalog: func(ctx context.Context) ([]codex.Model, error) { return s.modelsForSession(ctx, slug, "") },
+		ModelCatalog: func(ctx context.Context) ([]codex.Model, error) { return s.modelsForWorker(ctx, slug, address) },
 		Client:       conversationClient, ThreadID: threadID, Directory: expectedCwd,
 		Capabilities: capabilities, MutationLock: s.messageLock(request.ID),
 		Retry:             retries,
 		RetryActivity:     retryActivity,
 		PresentTranscript: s.presentTranscript,
 		Activity:          activity,
-		ProviderInfo:      codexScopedProviderInfo{server: s, slug: slug, thread: threadID},
+		ProviderInfo:      codexScopedProviderInfo{server: s, slug: slug, address: address, thread: threadID},
 		Release:           func() { once.Do(release) },
 	}, nil
 }

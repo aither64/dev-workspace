@@ -139,7 +139,7 @@ func (c *Client) bindingReceiptTargets(thread string) (*bindingReceiptLineage, e
 	if err != nil {
 		return nil, err
 	}
-	if state.Schema != 3 {
+	if state.Schema < 3 {
 		return nil, nil
 	}
 	for slug, binding := range state.Bindings {
@@ -148,17 +148,11 @@ func (c *Client) bindingReceiptTargets(thread string) (*bindingReceiptLineage, e
 				continue
 			}
 			summary, err := session.Find(c.workspace, slug)
-			if err != nil || summary.Schema != 6 || summary.Codex.BindingSchema != 3 || summary.Codex.ThreadID != binding.RootThreadID || summary.Codex.SocketPath != c.socket {
+			if err != nil || (summary.Schema != 6 && summary.Schema != 7) || summary.Codex.BindingSchema < 3 || state.Schema < summary.Codex.BindingSchema || summary.Codex.ThreadID != binding.RootThreadID || summary.Codex.SocketPath != c.socket {
 				return nil, errors.New("receipt binding origin changed")
 			}
-			authority, err := session.LoadRuntimeAuthority(filepath.Join(filepath.Dir(c.socket), "authority"), slug, c.workspace)
-			if err != nil {
-				return nil, err
-			}
-			current, err := authority.ResolveCodexBinding(summary, state, conversation.Member, original, true)
-			if err != nil || current.ThreadID != thread {
-				return nil, errors.New("receipt current binding changed")
-			}
+			key := codexproviders.BindingKey{Workspace: c.workspace, Slug: slug, Incarnation: binding.Incarnation, RootThreadID: binding.RootThreadID, Member: conversation.Member, OriginalThreadID: original}
+			current := codexproviders.ResolvedBinding{Key: key, ThreadID: conversation.ThreadID, Provider: conversation.Provider, Revision: binding.Revision, Socket: state.Socket}
 			targets, err := state.ReceiptTargets(current.Key, true, func(operation string) ([]byte, error) {
 				return codexproviders.ReadBindingEvidence(c.RecoveryRoot, name, operation)
 			})
@@ -184,7 +178,7 @@ func (c *Client) requireCurrentBindingPackage() error {
 	}
 	data, err := os.ReadFile(filepath.Join(selected, "share", "workspace-portal", "runtime-contract.json"))
 	var contract map[string]json.RawMessage
-	if err != nil || session.DecodePiCreationJSON(data, &contract, 64<<10) != nil || string(contract["codexProviderBindingStateSchema"]) != "3" || string(contract["codexProviderForkTransitionPolicy"]) != "1" || string(contract["codexRuntimeAuthoritySchema"]) != "3" {
+	if err != nil || session.DecodePiCreationJSON(data, &contract, 64<<10) != nil || string(contract["codexProviderBindingStateSchema"]) != "4" || string(contract["codexProviderForkTransitionPolicy"]) != "2" || string(contract["codexRuntimeAuthoritySchema"]) != "4" {
 		return errors.New("current provider package cannot admit bindings")
 	}
 	return nil
@@ -212,7 +206,7 @@ func (c *Client) markedResumeSettings(ctx context.Context, request codex.Lifecyc
 	if err != nil {
 		return codex.ThreadSettings{}, false, err
 	}
-	if summary.Codex.BindingSchema != 3 {
+	if summary.Codex.BindingSchema < 3 {
 		return codex.ThreadSettings{}, true, errors.New("current provider manifest requirement changed")
 	}
 	if request.Cwd != "" && request.Cwd != metadata.Cwd || metadata.ID != request.ThreadID || !workspaceThread(metadata.Source) || metadata.Ephemeral == nil || *metadata.Ephemeral || summary.Archived || session.RequireRetainedReady(summary, c.socket) != nil {
@@ -260,7 +254,7 @@ func (c *Client) creatingMemberProviderSettings(ctx context.Context, request cod
 		return codex.ThreadSettings{}, errors.New("creating member resume purpose changed")
 	}
 	summary, err := session.Find(c.workspace, k.Slug)
-	if err != nil || summary.Archived || summary.Schema != 6 || summary.Codex.BindingSchema != 3 || summary.Codex.ThreadID != k.RootThreadID || summary.Codex.SocketPath != c.socket {
+	if err != nil || summary.Archived || (summary.Schema != 6 && summary.Schema != 7) || summary.Codex.BindingSchema < 3 || summary.Codex.ThreadID != k.RootThreadID || summary.Codex.SocketPath != c.socket {
 		return codex.ThreadSettings{}, errors.New("creating member origin changed")
 	}
 	catalog, err := codexproviders.ReadCatalog(codexproviders.CatalogPath())
@@ -277,9 +271,9 @@ func (c *Client) creatingMemberProviderSettings(ctx context.Context, request cod
 	}
 	b, ok := state.Bindings[k.Slug]
 	member, found := b.Conversations[k.OriginalThreadID]
-	if !ok || !found || state.Schema != 3 || state.BlocksSession(k.Slug, k.RootThreadID) || b.RootThreadID != k.RootThreadID || b.Incarnation != k.Incarnation || b.Revision != proof.ExpectedRevision ||
-		state.Provider(k.Slug, k.RootThreadID) != proof.Provider || member.Member != k.Member || member.ThreadID != k.OriginalThreadID || member.Provider != proof.Provider || member.OperationID != "" || member.EvidenceDigest != "" ||
-		authority.Schema != 3 || authority.State != "ready" || authority.CodexThreadID != k.RootThreadID || authority.CodexSocketPath != c.socket || authority.TmuxIdentity != k.Incarnation ||
+	if !ok || !found || state.Schema < 3 || state.BlocksSession(k.Slug, k.RootThreadID) || b.RootThreadID != k.RootThreadID || b.Incarnation != k.Incarnation || b.Revision != proof.ExpectedRevision ||
+		state.WorkerProvider(k) != proof.Provider || member.Member != k.Member || member.ThreadID != k.OriginalThreadID || member.Provider != proof.Provider || member.OperationID != "" || member.EvidenceDigest != "" ||
+		authority.Schema != summary.Codex.BindingSchema || authority.State != "ready" || authority.CodexThreadID != k.RootThreadID || authority.CodexSocketPath != c.socket || authority.TmuxIdentity != k.Incarnation ||
 		authority.CodexBindingRevision != b.Revision || authority.CodexActiveThreadID != b.Conversations[k.RootThreadID].ThreadID {
 		return codex.ThreadSettings{}, errors.New("creating member registration changed")
 	}
@@ -321,11 +315,11 @@ func (c *Client) validateCurrentLeadInstructions(ctx context.Context, proof curr
 	}
 	data, err := os.ReadFile(filepath.Join(selected, "share", "workspace-portal", "runtime-contract.json"))
 	var contract map[string]json.RawMessage
-	if err != nil || session.DecodePiCreationJSON(data, &contract, 64<<10) != nil || string(contract["codexProviderBindingStateSchema"]) != "3" || string(contract["codexProviderForkTransitionPolicy"]) != "1" || string(contract["codexRuntimeAuthoritySchema"]) != "3" {
+	if err != nil || session.DecodePiCreationJSON(data, &contract, 64<<10) != nil || string(contract["codexProviderBindingStateSchema"]) != "4" || string(contract["codexProviderForkTransitionPolicy"]) != "2" || string(contract["codexRuntimeAuthoritySchema"]) != "4" {
 		return errors.New("current instruction package cannot admit bindings")
 	}
 	summary, err := session.Find(c.workspace, key.Slug)
-	if err != nil || summary.Archived || summary.Schema != 6 || summary.Codex.BindingSchema != 3 || summary.Codex.ThreadID != key.RootThreadID || session.RequireRetainedReady(summary, c.socket) != nil {
+	if err != nil || summary.Archived || (summary.Schema != 6 && summary.Schema != 7) || summary.Codex.BindingSchema < 3 || summary.Codex.ThreadID != key.RootThreadID || session.RequireRetainedReady(summary, c.socket) != nil {
 		return errors.New("current instruction origin changed")
 	}
 	if owner, err := session.PendingLifecycle(c.workspace, key.Slug); err != nil || owner != "" {
@@ -340,7 +334,7 @@ func (c *Client) validateCurrentLeadInstructions(ctx context.Context, proof curr
 		return errors.New("current instruction binding is unavailable or fenced")
 	}
 	authority, err := session.LoadRuntimeAuthority(filepath.Join(filepath.Dir(c.socket), "authority"), key.Slug, c.workspace)
-	if err != nil || authority.Schema != 3 {
+	if err != nil || authority.Schema != summary.Codex.BindingSchema {
 		return errors.New("current instruction requires ready binding authority")
 	}
 	again, err := authority.ResolveCodexBinding(summary, state, "lead", key.RootThreadID, true)
@@ -388,7 +382,7 @@ func (c *Client) retainedRootRecoveryProof(proof RetainedRootRecovery) error {
 		return errors.New("retained root recovery purpose changed")
 	}
 	summary, err := session.Find(c.workspace, k.Slug)
-	if err != nil || summary.Archived || summary.Schema != 6 || summary.Codex.BindingSchema != 3 || summary.Codex.ThreadID != k.RootThreadID || summary.Codex.SocketPath != c.socket || summary.HasCreation() && (summary.Creation.State != "ready" || summary.Creation.GoalSHA256 != "" && !summary.Creation.InitialGoalSent) {
+	if err != nil || summary.Archived || (summary.Schema != 6 && summary.Schema != 7) || summary.Codex.BindingSchema < 3 || summary.Codex.ThreadID != k.RootThreadID || summary.Codex.SocketPath != c.socket || summary.HasCreation() && (summary.Creation.State != "ready" || summary.Creation.GoalSHA256 != "" && !summary.Creation.InitialGoalSent) {
 		return errors.New("retained root recovery origin changed")
 	}
 	catalog, err := codexproviders.ReadCatalog(codexproviders.CatalogPath())
@@ -404,7 +398,7 @@ func (c *Client) retainedRootRecoveryProof(proof RetainedRootRecovery) error {
 		return err
 	}
 	b, ok := state.Bindings[k.Slug]
-	if !ok || b.RootThreadID != k.RootThreadID || b.Incarnation != k.Incarnation || b.Revision != proof.ExpectedRevision || state.Provider(k.Slug, k.RootThreadID) != proof.Provider || state.BlocksSession(k.Slug, k.RootThreadID) {
+	if !ok || b.RootThreadID != k.RootThreadID || b.Incarnation != k.Incarnation || b.Revision != proof.ExpectedRevision || state.WorkerProvider(k) != proof.Provider || state.BlocksSession(k.Slug, k.RootThreadID) {
 		return errors.New("retained root binding changed or is fenced")
 	}
 	targets, err := state.ReceiptTargets(k, true, func(op string) ([]byte, error) { return codexproviders.ReadBindingEvidence(c.RecoveryRoot, name, op) })
@@ -418,7 +412,7 @@ func (c *Client) retainedRootRecoveryProof(proof RetainedRootRecovery) error {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if err == nil && (authority.Schema != 3 || authority.State != "ready" || authority.CodexThreadID != k.RootThreadID || authority.CodexActiveThreadID != proof.NativeThreadID || authority.CodexBindingRevision != b.Revision || authority.TmuxIdentity != k.Incarnation || authority.CodexSocketPath != c.socket) {
+	if err == nil && (authority.Schema != summary.Codex.BindingSchema || authority.State != "ready" || authority.CodexThreadID != k.RootThreadID || authority.CodexActiveThreadID != proof.NativeThreadID || authority.CodexBindingRevision != b.Revision || authority.TmuxIdentity != k.Incarnation || authority.CodexSocketPath != c.socket) {
 		return errors.New("retained recovery authority changed")
 	}
 	return nil
@@ -630,7 +624,7 @@ func (c *Client) acceptedBoundForkProof(proof AcceptedBoundFork) error {
 	}
 	data, err := os.ReadFile(filepath.Join(selected, "share", "workspace-portal", "runtime-contract.json"))
 	var contract map[string]json.RawMessage
-	if err != nil || session.DecodePiCreationJSON(data, &contract, 64<<10) != nil || string(contract["codexProviderBindingStateSchema"]) != "3" || string(contract["codexProviderForkTransitionPolicy"]) != "1" || string(contract["codexRuntimeAuthoritySchema"]) != "3" {
+	if err != nil || session.DecodePiCreationJSON(data, &contract, 64<<10) != nil || string(contract["codexProviderBindingStateSchema"]) != "4" || string(contract["codexProviderForkTransitionPolicy"]) != "2" || string(contract["codexRuntimeAuthoritySchema"]) != "4" {
 		return errors.New("accepted fork consumers are unavailable")
 	}
 	catalog, err := codexproviders.ReadCatalog(codexproviders.CatalogPath())
@@ -646,11 +640,11 @@ func (c *Client) acceptedBoundForkProof(proof AcceptedBoundFork) error {
 		return err
 	}
 	source, err := session.Find(c.workspace, k.Slug)
-	if err != nil || source.Schema != 6 || source.Archived || source.Codex.BindingSchema != 3 || source.Codex.ThreadID != k.RootThreadID || source.Codex.SocketPath != c.socket || session.RequireRetainedReady(source, c.socket) != nil {
+	if err != nil || (source.Schema != 6 && source.Schema != 7) || source.Archived || source.Codex.BindingSchema < 3 || source.Codex.ThreadID != k.RootThreadID || source.Codex.SocketPath != c.socket || session.RequireRetainedReady(source, c.socket) != nil {
 		return errors.New("accepted fork source origin changed")
 	}
 	binding, ok := state.Bindings[k.Slug]
-	if !ok || binding.RootThreadID != k.RootThreadID || binding.Incarnation != k.Incarnation || binding.Revision != proof.SourceRevision || state.Provider(k.Slug, k.RootThreadID) != proof.SourceProvider || state.BlocksSession(k.Slug, k.RootThreadID) || state.BlocksSession(proof.DestinationSlug, proof.DestinationRootThreadID) {
+	if !ok || binding.RootThreadID != k.RootThreadID || binding.Incarnation != k.Incarnation || binding.Revision != proof.SourceRevision || state.WorkerProvider(k) != proof.SourceProvider || state.BlocksSession(k.Slug, k.RootThreadID) || state.BlocksSession(proof.DestinationSlug, proof.DestinationRootThreadID) {
 		return errors.New("accepted fork binding changed or is fenced")
 	}
 	authority, err := session.LoadRuntimeAuthority(filepath.Join(filepath.Dir(c.socket), "authority"), k.Slug, c.workspace)
@@ -789,14 +783,14 @@ func (c *Client) providerRequestSettings(ctx context.Context, request codex.Life
 	if state == nil {
 		return codex.ThreadSettings{}, nil
 	}
-	if state.Schema == 3 && request.Method == "thread/fork" && request.ThreadID != "" {
+	if state.Schema >= 3 && request.Method == "thread/fork" && request.ThreadID != "" {
 		metadata, err := c.ReadThreadMetadata(ctx, request.ThreadID, false)
 		if err != nil {
 			return codex.ThreadSettings{}, err
 		}
 		slug := filepath.Base(metadata.Cwd)
 		source, err := session.Find(c.workspace, slug)
-		if err != nil || metadata.Cwd != filepath.Join(c.workspace, "work", slug) || source.Codex.BindingSchema == 3 {
+		if err != nil || metadata.Cwd != filepath.Join(c.workspace, "work", slug) || source.Codex.BindingSchema >= 3 {
 			return codex.ThreadSettings{}, errors.New("marked source fork requires its exact accepted operation")
 		}
 		if _, bound := state.Bindings[slug]; bound {
@@ -868,7 +862,7 @@ func (c *Client) providerRequestSettings(ctx context.Context, request codex.Life
 		if state.BlocksSession(slug, fenceRoot) {
 			return codex.ThreadSettings{}, errors.New("this session is changing provider; its work will resume automatically")
 		}
-		if summary.Codex.BindingSchema == 3 {
+		if summary.Codex.BindingSchema >= 3 {
 			authority, err := session.LoadRuntimeAuthority(filepath.Join(filepath.Dir(c.socket), "authority"), slug, c.workspace)
 			if err != nil {
 				return codex.ThreadSettings{}, err
@@ -892,6 +886,7 @@ func (c *Client) providerRequestSettings(ctx context.Context, request codex.Life
 					if err != nil || current.ThreadID != thread {
 						return codex.ThreadSettings{}, errors.New("current conversation binding changed")
 					}
+					provider = current.Provider
 					matched = true
 				}
 				if !matched {
