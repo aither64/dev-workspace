@@ -544,7 +544,7 @@ func TestMaintenanceMonitorSharedProofBudget(t *testing.T) {
 			if mode == "archive" {
 				gateStage, wantStage = "native-archive-state", "native-archive-state"
 			} else if mode == "earlier-consumer" {
-				gateThread, wantStage, wantID = first.Launch.ThreadID, "native-project", last.ID
+				gateThread, wantStage, wantID = first.Launch.ThreadID, "unknown", first.ID
 			} else if mode == "first-nondeadline" {
 				wantStage = "native-archive-state"
 			}
@@ -559,7 +559,7 @@ func TestMaintenanceMonitorSharedProofBudget(t *testing.T) {
 					ctx.expire()
 					<-callCtx.Done()
 					if mode == "earlier-consumer" {
-						return nil // Earlier proof completes at the shared deadline.
+						return nil // A nil result at expiry must fail closed on this proof.
 					}
 				}
 				return callCtx.Err()
@@ -571,16 +571,13 @@ func TestMaintenanceMonitorSharedProofBudget(t *testing.T) {
 			}
 			wantPrefix, wantFirst, wantTotal := int64(0), int64(1), int64(1)
 			if mode == "earlier-consumer" {
-				wantPrefix, wantFirst, wantTotal = 1, 2, 2
+				wantTotal = 2
 			}
 			if mode == "first-nondeadline" {
 				wantTotal = 2
 			}
 			if budget.timing.PrefixCount != wantPrefix || budget.timing.FirstProofOrdinal != wantFirst || budget.timing.TotalCount != wantTotal || budget.timing.Phases[5] < 0 || budget.timing.Phases[6] < 0 || budget.timing.TailElapsed < 0 {
 				t.Fatalf("wrong prefix/total/tail: %+v", budget.timing)
-			}
-			if mode == "earlier-consumer" && budget.timing.SlowestOrdinal != 1 {
-				t.Fatal("earlier successful proof not attributed")
 			}
 			var detail *monitoroperation.DiagnosticError
 			foundDiagnostic := errors.As(err, &detail)
@@ -770,5 +767,130 @@ func TestMaintenanceMonitorBudgetSelectsOneOwnerPerInvocation(t *testing.T) {
 	}
 	if native.mutations != mutations || !reflect.DeepEqual(before, maintenanceMonitorProofBytes(t, m.store.Root)) {
 		t.Fatal("diagnostics changed records/native effects")
+	}
+}
+
+func TestMaintenanceMonitorOwnerAndWholeProofLimits(t *testing.T) {
+	if maintenanceMonitorOwnerLimit != 30*time.Second || maintenanceMonitorProofLimit != 5*time.Second {
+		t.Fatal("production maintenance policy changed")
+	}
+	for _, mode := range []string{"timely-serial", "stalled-child", "owner-clips-late-proof", "caller-cancels", "nil-after-expiry", "first-failure", "production"} {
+		t.Run(mode, func(t *testing.T) {
+			m, o, service, native, first, summary := maintenanceMonitorFixture(t, "completed", "11111111-1111-4111-8111-111111111111")
+			completeMaintenanceMonitorProof(t, service, native, first)
+			native.operation = "22222222-2222-4222-8222-222222222222"
+			second, err := service.Start(context.Background(), first.Owner.RootThreadID, monitoroperation.StartRequest{ID: native.operation, Brief: "Second disposable proof", Source: monitoroperation.Source{Kind: "local", Argv: []string{"fixture"}, Cwd: m.workspace, InputIdentity: "fixture", Revision: "fixture", InvocationID: native.operation}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			completeMaintenanceMonitorProof(t, service, native, second)
+			prepared, err := prepareMaintenanceMonitorView(context.Background(), service.Store)
+			if err != nil {
+				t.Fatal(err)
+			}
+			before, mutations := maintenanceMonitorProofBytes(t, m.store.Root), native.mutations
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			ownerLimit, proofLimit := 500*time.Millisecond, 60*time.Millisecond
+			if mode == "owner-clips-late-proof" {
+				ownerLimit, proofLimit = 100*time.Millisecond, 300*time.Millisecond
+			}
+			var calls []string
+			var proofContexts []context.Context
+			var lateRemaining time.Duration
+			private := errors.New("PRIVATE original first failure")
+			native.readHook = func(callCtx context.Context, stage, id string) error {
+				if stage == "native-project" {
+					proofContexts = append(proofContexts, callCtx)
+					if len(proofContexts) == 2 && proofContexts[0].Err() == nil {
+						t.Fatal("previous proof child survived next record")
+					}
+				}
+				if len(proofContexts) == 0 || callCtx != proofContexts[len(proofContexts)-1] {
+					t.Fatal("native substep reset the complete proof context")
+				}
+				if stage != "native-idle" {
+					return callCtx.Err()
+				}
+				calls = append(calls, id)
+				deadline, ok := callCtx.Deadline()
+				if !ok {
+					t.Fatal("maintenance proof lost its child deadline")
+				}
+				lateRemaining = time.Until(deadline)
+				if mode == "production" {
+					if lateRemaining <= 4*time.Second || lateRemaining > maintenanceMonitorProofLimit {
+						t.Fatal("production child is not five seconds", lateRemaining)
+					}
+					return nil
+				}
+				if mode == "timely-serial" || mode == "owner-clips-late-proof" && id == first.Launch.ThreadID {
+					select {
+					case <-time.After(40 * time.Millisecond):
+						return nil
+					case <-callCtx.Done():
+						return callCtx.Err()
+					}
+				}
+				if mode == "first-failure" && id == first.Launch.ThreadID {
+					return private
+				}
+				if mode == "caller-cancels" {
+					cancel()
+				}
+				<-callCtx.Done() // Synchronous join of every admitted fixture call.
+				if mode == "nil-after-expiry" {
+					return nil
+				}
+				return callCtx.Err()
+			}
+			started := time.Now()
+			if mode == "production" {
+				_, err = maintenanceMonitorInventoryWithView(ctx, service.Store, summary, o.Services[0].Socket, native, prepared)
+			} else {
+				_, err = maintenanceMonitorInventoryWithLimits(ctx, service.Store, summary, o.Services[0].Socket, native, prepared, ownerLimit, proofLimit)
+			}
+			if mode == "timely-serial" || mode == "production" {
+				if err != nil || !reflect.DeepEqual(calls, []string{first.Launch.ThreadID, second.Launch.ThreadID}) {
+					t.Fatal("serial terminal resolved history was skipped or refused", calls, err)
+				}
+				if mode == "timely-serial" && time.Since(started) <= proofLimit {
+					t.Fatal("fixture did not exceed former aggregate allowance")
+				}
+			} else {
+				var detail *monitoroperation.DiagnosticError
+				if err == nil || !errors.As(err, &detail) || !detail.ProofTiming {
+					t.Fatal("lost typed fail-closed proof timing", err)
+				}
+				switch mode {
+				case "caller-cancels":
+					if !errors.Is(err, context.Canceled) {
+						t.Fatal("caller cancellation lost", err)
+					}
+				case "first-failure":
+					if !errors.Is(err, private) || detail.FirstCause != "proof-refused" || detail.MonitorID != first.ID {
+						t.Fatal("later child expiry replaced original first failure", err)
+					}
+				default:
+					if !errors.Is(err, context.DeadlineExceeded) {
+						t.Fatal("proof expiry lost", err)
+					}
+				}
+				if mode == "nil-after-expiry" && (detail.Stage != "unknown" || detail.Substep != "" || detail.FirstCause != "deadline" || detail.ProofExitRemaining != 0) {
+					t.Fatal("nil-after-expiry fabricated a native boundary", detail)
+				}
+				if mode == "owner-clips-late-proof" && (lateRemaining <= 0 || lateRemaining >= proofLimit/2 || detail.MonitorID != second.ID) {
+					t.Fatal("late proof renewed owner deadline", lateRemaining, detail)
+				}
+			}
+			for _, child := range proofContexts {
+				if child.Err() == nil {
+					t.Fatal("proof child survived inventory return")
+				}
+			}
+			if native.mutations != mutations || !reflect.DeepEqual(before, maintenanceMonitorProofBytes(t, m.store.Root)) {
+				t.Fatal("maintenance proof mutated retained records/effects")
+			}
+		})
 	}
 }

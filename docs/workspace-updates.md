@@ -61,19 +61,31 @@ Recovery uses the same deadline.
 
 Before creating an operation, monitor inventory prepares a strict local read
 view once per captured workspace/service, in service order. This preparation
-has a separate cooperative five-second allowance under the invocation context.
-It performs no native proof. Each owner then has its own five-second allowance
-for fresh discovery and bounded reads, identity and receipt checks, projections,
-all serial native proofs, and the final fresh observer scan. Only strict decode
-of the same file's unchanged bytes is reused. Changed or uncached records still
-receive strict validation within the owner's allowance. A failed preparation
-creates no journal and performs no native proof; owner exhaustion still refuses
-the update. Views are private to that invocation and discarded afterward.
+has a separate cooperative five-second allowance under the invocation context
+and performs no native proof. Each owner then has one 30-second allowance for
+fresh discovery and bounded reads, identity and receipt checks, projections,
+all serial native proofs, and the final fresh observer scan. Each complete
+fresh utility proof has a five-second child allowance, shortened by the owner
+deadline or caller cancellation. All substeps share that child allowance.
+Neither substeps nor subsequent records reset the owner deadline. Terminal
+monitor records receive the same fresh proof coverage. A failed or expired
+proof refuses the update even if later proofs succeed.
 
-Initial inventory has no encompassing deadline. These allowances do not renew
-one another or change the saved pause deadline, which starts later on entry to
-pausing. Cooperative local checkpoints cannot preempt an individual filesystem
-call or JSON decode.
+Only strict decoding of the same file's unchanged bytes is reused. Changed or
+uncached records still receive strict validation within the owner's allowance.
+A failed preparation creates no journal and performs no native proof. Views
+are private to the invocation and discarded afterward. Diagnostic owner timing
+refers to the aggregate owner allowance; proof entry and exit remaining time
+refers to the effective child allowance.
+
+Initial inventory has no encompassing deadline. With S prepared services and
+O owner calls, these components allow up to 5*S + 30*O seconds, shortened by
+caller deadlines or cancellation. Other inventory work is outside that
+expression. Thirty seconds provides headroom; it does not guarantee successful
+admission. These allowances do not change the saved pause deadline. The pause
+grace period is 90 seconds by default and starts later, on entry to pausing.
+Cooperative local checkpoints cannot preempt an individual filesystem call or
+JSON decode.
 
 Each native pause request, including any nested reconciliation, has a
 five-second limit and cannot extend the saved grace deadline. Interruption and

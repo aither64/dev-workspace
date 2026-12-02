@@ -108,12 +108,15 @@ type LifecycleClient interface {
 type Lifecycle struct {
 	// MaintenanceTiming is optional and confined to one MaintenanceInventory call.
 	MaintenanceTiming *MaintenanceTiming
-	Store             *Store
-	Client            LifecycleClient
-	Observer          CIObserver
-	AuthorizeArchive  func(context.Context, ArchiveAuthority) error
-	Now               func() time.Time
-	PiProof           PiLifecycleVerifier
+	// MaintenanceProofLimit bounds one complete proof only during maintenance.
+	// Ordinary lifecycle, archive and resolution callers leave it unset.
+	MaintenanceProofLimit time.Duration
+	Store                 *Store
+	Client                LifecycleClient
+	Observer              CIObserver
+	AuthorizeArchive      func(context.Context, ArchiveAuthority) error
+	Now                   func() time.Time
+	PiProof               PiLifecycleVerifier
 }
 
 // Pi lifecycle proof is domain tagged and current, never the legacy absence of
@@ -167,8 +170,18 @@ func (l Lifecycle) State(ctx context.Context, op Operation) (workspacecodex.Arch
 // attach evidence without pretending an unknown launch or native send ended.
 // It is safe inside Service.CheckResolution's existing operation transaction.
 func (l Lifecycle) ProveQuiescent(ctx context.Context, op Operation) (proofErr error) {
+	if l.MaintenanceProofLimit > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, l.MaintenanceProofLimit)
+		defer cancel()
+	}
 	started, entryRemaining := time.Now(), proofRemaining(ctx)
 	defer func() {
+		if l.MaintenanceProofLimit > 0 && proofErr == nil && ctx.Err() != nil {
+			// A cooperative client can return nil at expiry. Refuse without
+			// inventing a native stage or replacing an earlier proof error.
+			proofErr = lifecycleDiagnostic(op, "unknown", "unavailable-proof", ctx.Err(), nil)
+		}
 		var detail *DiagnosticError
 		if errors.As(proofErr, &detail) {
 			copy := *detail
