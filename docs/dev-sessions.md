@@ -611,6 +611,11 @@ dev-session team add api-token-rotation implementer --model gpt-6-sol --effort x
 dev-session team assign api-token-rotation --to implementer0 --message 'Implement the approved plan.'
 ```
 
+In a Codex session, a team assignment waits for shared runtime access, such as
+an activity read, to finish before sending the message. If an exclusive command
+already holds the session lock, the assignment returns a busy refusal. If delivery
+is refused or cannot be confirmed, retry with the same message ID and exact text.
+
 The member roster is isolated to the session. Its compact addresses are stable,
 for example `architect0`, `implementer0`, and `reviewer0`; members from another
 session cannot be addressed. A site can configure another role, such as

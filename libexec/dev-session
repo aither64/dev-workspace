@@ -2351,7 +2351,7 @@ module DevSession
 		return invoke_team_command(slug, action:, archive_preparation_input:, preset:, role:, address:, access:, from:, to:, message:, message_id:, model:, effort:, source_slug:, source_root_thread:)
 	  end
 
-	  with_slug_lock(slug) do
+	  with_slug_lock(slug, wait_for_readers: action == 'assign') do
 		select_tmux_for_slug!(slug)
 		reject_conflicting_lifecycle_journal!(slug)
 		raise Error, "session is archived: #{slug}" unless path_exists?(work_dir(slug))

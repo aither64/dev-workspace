@@ -1,8 +1,9 @@
 # frozen_string_literal: true
 
 require_relative '../support/dev_session_test_case'
+require 'timeout'
 
-class TeamMcpBindingTest < DevSessionTest
+class DevSessionTest < Minitest::Test
   class RecordingCapture
     attr_reader :calls
 
@@ -99,6 +100,92 @@ class TeamMcpBindingTest < DevSessionTest
     assert_equal(1, recorder.calls.length)
   end
 
+  def test_assignment_waits_for_shared_access_before_forwarding_exact_message
+    with_workspace do |workspace|
+      slug = 'member-report'
+      capture = RecordingCapture.new
+      runner = team_runner(workspace, slug, 'lead-thread', command_runner: capture)
+      prepare_team_manifest(runner, slug, 'lead-thread')
+
+      with_waiting_assignment(runner, slug) do |holder, worker|
+        assert_empty(capture.calls)
+        holder.flock(File::LOCK_UN)
+        assert_equal('', Timeout.timeout(5) { worker.value })
+      end
+
+      assert_equal(1, capture.calls.length)
+      argv, input = capture.calls.fetch(0)
+      assert_equal('Private report text', input)
+      assert_equal('d' * 32, argv.fetch(argv.index('--message-id') + 1))
+      assert_equal('/dev/stdin', argv.fetch(argv.index('--input-file') + 1))
+    end
+  end
+
+  def test_assignment_refuses_exclusive_access_and_retries_with_same_message
+    with_workspace do |workspace|
+      slug = 'member-report'
+      capture = RecordingCapture.new
+      runner = team_runner(workspace, slug, 'lead-thread', command_runner: capture)
+      prepare_team_manifest(runner, slug, 'lead-thread')
+      path = runner.send(:session_lock_file, slug)
+      options = {action: 'assign', from: 'reviewer0', to: 'lead',
+                 message: 'Private report text', message_id: 'd' * 32}
+
+      File.open(path, File::RDWR | File::CREAT, 0o600) do |holder|
+        holder.flock(File::LOCK_EX)
+        error = Timeout.timeout(5) do
+          assert_raises(DevSession::SessionBusyError) { runner.team(slug, **options) }
+        end
+        assert_includes(error.message, 'another dev-session command is changing')
+        assert_empty(capture.calls)
+      end
+
+      assert_equal('', runner.team(slug, **options))
+      assert_equal(1, capture.calls.length)
+      argv, input = capture.calls.fetch(0)
+      assert_equal(options.fetch(:message), input)
+      assert_equal(options.fetch(:message_id), argv.fetch(argv.index('--message-id') + 1))
+    end
+  end
+
+  def test_assignment_rechecks_lead_identity_after_waiting_for_shared_access
+    with_workspace do |workspace|
+      slug = 'member-report'
+      capture = RecordingCapture.new
+      runner = team_runner(workspace, slug, 'lead-thread', command_runner: capture)
+      prepare_team_manifest(runner, slug, 'lead-thread')
+
+      with_waiting_assignment(runner, slug) do |holder, worker|
+        assert_empty(capture.calls)
+        prepare_team_manifest(runner, slug, 'replacement-lead-thread')
+        holder.flock(File::LOCK_UN)
+        error = Timeout.timeout(5) { worker.value }
+        assert_instance_of(DevSession::Error, error)
+        assert_includes(error.message, 'lead thread changed')
+        assert_empty(capture.calls)
+      end
+    end
+  end
+
+  def test_other_team_mutations_still_refuse_shared_access
+    with_workspace do |workspace|
+      slug = 'member-report'
+      capture = RecordingCapture.new
+      runner = team_runner(workspace, slug, 'lead-thread', command_runner: capture)
+      prepare_team_manifest(runner, slug, 'lead-thread')
+
+      File.open(runner.send(:session_lock_file, slug), File::RDWR | File::CREAT, 0o600) do |holder|
+        holder.flock(File::LOCK_SH)
+        Timeout.timeout(5) do
+          assert_raises(DevSession::SessionBusyError) do
+            runner.team(slug, action: 'remove', address: 'reviewer0')
+          end
+        end
+        assert_empty(capture.calls)
+      end
+    end
+  end
+
   def test_pi_team_uses_registered_portal_without_codex_thread_or_command_lock
     with_workspace do |workspace|
       slug = '2026-11-18-pi-team'
@@ -175,6 +262,25 @@ class TeamMcpBindingTest < DevSessionTest
   end
 
   private
+
+  def with_waiting_assignment(runner, slug)
+    waiting = Queue.new
+    runner.define_singleton_method(:lifecycle_access_waiting) { |value| waiting << value }
+    File.open(runner.send(:session_lock_file, slug), File::RDWR | File::CREAT, 0o600) do |holder|
+      holder.flock(File::LOCK_SH)
+      worker = Thread.new do
+        runner.team(slug, action: 'assign', from: 'reviewer0', to: 'lead',
+                    message: 'Private report text', message_id: 'd' * 32)
+      rescue StandardError => error
+        error
+      end
+      assert_equal(slug, Timeout.timeout(5) { waiting.pop })
+      yield holder, worker
+    ensure
+      holder.flock(File::LOCK_UN)
+      assert(worker.join(5), 'assignment did not finish after shared access was released') if worker
+    end
+  end
 
   def team_runner(workspace, slug, expected_root, command_runner: nil)
     DevSession::Runner.new(workspace:, tmux: Object.new, portal_command: [RbConfig.ruby, '-e', ''],
