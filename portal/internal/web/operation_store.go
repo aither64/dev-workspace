@@ -92,8 +92,20 @@ func ValidateLifecycleCommandReceipt(workspace, stateRoot, slug string, expected
 	if err != nil || summary.Codex.ThreadID != expected.OriginalRoot {
 		return false, errors.New("accepted lifecycle command original tracking is unavailable or changed")
 	}
-	identity, err := lifecycleTargetIdentityAt(summary, op.Options.TargetLocation)
-	if err != nil || identity != op.Options.TargetID {
+	target, location := op.Options.TargetID, op.Options.TargetLocation
+	if expected.Kind == "archive" && target == "" && op.Options.JournalExpected {
+		// Status discovery can record a CLI-owned operation after it starts.
+		// That receipt has a journal target, not a browser confirmation target.
+		progress, err := session.PendingLifecycleProgress(workspace, slug)
+		if err != nil || progress == nil || op.Options.JournalEvidence == "" || progress.Operation != expected.Kind || progress.JournalID != expected.OperationID ||
+			!progress.RootRecorded || !observationRootMatches(expected.OriginalRoot, progress.RetainedThreadID) ||
+			!lifecycleJournalEvidenceMatches(workspace, op, *progress) {
+			return false, errors.New("accepted lifecycle command journal changed")
+		}
+		target, location = op.Options.JournalTargetID, op.Options.JournalTargetLocation
+	}
+	identity, err := lifecycleTargetIdentityAt(summary, location)
+	if err != nil || identity != target {
 		return false, errors.New("accepted lifecycle command original target changed")
 	}
 	return true, nil

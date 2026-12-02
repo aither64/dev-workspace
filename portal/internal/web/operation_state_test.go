@@ -1726,6 +1726,80 @@ func TestLifecycleCommandReceiptIsExpectedDataOnly(t *testing.T) {
 	}
 }
 
+func TestLifecycleCommandDiscoveredCLIArchiveKeepsJournalTarget(t *testing.T) {
+	for _, fault := range []string{"equal", "missing-journal", "changed-journal", "missing-evidence", "changed-target", "missing-target", "browser-target"} {
+		t.Run(fault, func(t *testing.T) {
+			server, _, prelude, value := serviceHandoffFixture(t)
+			journal := publishServiceOrdinaryJournal(t, server, value)
+			if err := os.Remove(prelude); err != nil {
+				t.Fatal(err)
+			}
+			progress, err := session.PendingLifecycleProgress(server.config.Workspace, "example")
+			if err != nil {
+				t.Fatal(err)
+			}
+			op := operationFromProgress("example", *progress)
+			server.bindLifecycleJournalTarget(&op, *progress)
+			if op.Options.TargetID != "" || op.Options.JournalTargetID == "" {
+				t.Fatal("fixture did not discover a CLI-owned journal", op)
+			}
+			if err := os.MkdirAll(filepath.Join(server.config.Workspace, "archive"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(filepath.Join(server.config.Workspace, "work", "example"), filepath.Join(server.config.Workspace, "archive", "example")); err != nil {
+				t.Fatal(err)
+			}
+			writeWebTrackingFiles(t, filepath.Join(server.config.Workspace, "archive", "example"), "archived")
+			manifest := filepath.Join(server.config.Workspace, "archive", "example", "portal.yml")
+			data, err := os.ReadFile(manifest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(manifest, append(data, []byte("finalized_at: '2026-12-02T22:37:13Z'\n")...), 0600); err != nil {
+				t.Fatal(err)
+			}
+			switch fault {
+			case "missing-journal":
+				if err := os.Remove(journal); err != nil {
+					t.Fatal(err)
+				}
+			case "changed-journal":
+				op.Options.JournalEvidence = strings.Repeat("f", 64)
+			case "missing-evidence":
+				op.Options.JournalEvidence = ""
+			case "changed-target":
+				op.Options.JournalTargetID = strings.Repeat("f", 64)
+			case "missing-target":
+				op.Options.JournalTargetID, op.Options.JournalTargetLocation = "", ""
+			case "browser-target":
+				op.Options.TargetID, op.Options.TargetLocation = strings.Repeat("f", 64), "work"
+				op.TargetIdentityVersion = lifecycleTargetIdentityVersion
+			}
+			if err := server.operationStore.save(map[string]lifecycleOperation{"example": op}); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.ReadFile(server.operationStore.path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			found, err := ValidateLifecycleCommandReceipt(server.config.Workspace, server.config.UserStateRoot, "example", LifecycleCommandExpectation{
+				Kind: "archive", OperationID: op.Options.JournalID, OriginalRoot: "thread-1", NativeCommand: "team/archive-explicit",
+			})
+			if fault == "equal" {
+				if err != nil || !found {
+					t.Fatal("discovered CLI archive could not retire its original root", found, err)
+				}
+			} else if err == nil || found {
+				t.Fatal("changed lifecycle proof accepted", found, err)
+			}
+			after, _ := os.ReadFile(server.operationStore.path)
+			if string(before) != string(after) {
+				t.Fatal("validation changed the receipt")
+			}
+		})
+	}
+}
+
 func TestLifecycleBrowserCannotCaptureOverAuxiliaryArchiveOwner(t *testing.T) {
 	server, _, summary, statePath := lifecycleBoundCaptureFixture(t)
 	target, err := lifecycleTargetIdentity(summary)

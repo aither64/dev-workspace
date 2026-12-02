@@ -213,6 +213,11 @@ retryable with its recovery contents retained.
 
 ### Journals and revival
 
+The portal can discover an archive started by the CLI. Its status receipt keeps
+the journal's captured tracking target rather than a browser confirmation target.
+Native retirement validates that target with the same original journal, retained
+root and immutable journal evidence, including after tracking moves to `archive/`.
+
 Codex archives use schema-4 journals and schema-3 cleanup sidecars. Pi archives
 use schema-5 journals and schema-4 cleanup sidecars, which retain the exact Pi
 session, runtime and member capture. Their `tracking_saved` phase proves a durable
