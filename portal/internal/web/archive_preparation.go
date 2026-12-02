@@ -261,7 +261,8 @@ func (s *Server) runArchivePreparationCheck(ctx context.Context, op lifecycleOpe
 	// Threadless and Pi preparation have no Codex identity helper. Preserve
 	// their ordinary archive-check path rather than inventing a Codex owner.
 	if summary.Codex.ThreadID == "" {
-		return s.runDevSession(ctx, 30*time.Second, "archive-check", p.Slug, "--as-is", "--json")
+		command := exec.Command(s.config.DevSession, "archive-check", p.Slug, "--as-is", "--json")
+		return runDevSessionCommand(ctx, command)
 	}
 	expected := ArchivePreparationInput{Workspace: s.config.Workspace, Slug: p.Slug, OriginalRoot: summary.Codex.ThreadID, ReceiptID: op.ReceiptID, Attempt: op.Attempt, JournalID: op.Options.JournalID, TargetID: op.Options.TargetID, CodexTargets: op.Options.CodexTargets.Clone()}
 	data, err := json.Marshal(expected)
@@ -271,11 +272,9 @@ func (s *Server) runArchivePreparationCheck(ctx context.Context, op lifecycleOpe
 	if _, err = DecodeArchivePreparationInput(data); err != nil {
 		return "", "", err
 	}
-	commandCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
 	command := exec.Command(s.config.DevSession, "archive-check", p.Slug, "--as-is", "--json", "--archive-preparation-input")
 	command.Stdin = bytes.NewReader(data)
-	return runDevSessionCommand(commandCtx, command)
+	return runDevSessionCommand(ctx, command)
 }
 
 type archivePreparationStatus struct {
@@ -728,11 +727,13 @@ func (s *Server) withArchivePreparationAdmission(ctx context.Context, op lifecyc
 	}
 }
 
-// No admission lock survives a model turn or a polling interval.
+// No admission lock survives a model turn or a polling interval. Only lock
+// acquisition has a shared deadline: filesystem readiness can take longer than
+// a native call. Native repair and monitor actions own their bounded contexts.
 func (s *Server) tryArchivePreparationAdmission(ctx context.Context, op lifecycleOperation, p archivePreparation, action func(context.Context) error) error {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	lockCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	_, unlock, err := s.acquireTransitionContext(ctx, unix.LOCK_SH)
+	_, unlock, err := s.acquireTransitionContext(lockCtx, unix.LOCK_SH)
 	if err != nil {
 		return err
 	}
@@ -810,11 +811,40 @@ func (s *Server) requireArchivePreparationReadTarget(op lifecycleOperation, p ar
 	return nil
 }
 
+type archivePreparationWorker struct {
+	receiptID string
+	attempt   int
+	cancel    context.CancelFunc
+}
+
 func (s *Server) runArchivePreparation(ctx context.Context, op lifecycleOperation) error {
 	p, ok := s.archivePreparationFor(op.Slug)
 	if !ok || !p.matches(op) {
 		return nil
 	} // Existing journal/legacy operation.
+	// Register cancellation under the same lock as the browser cancellation
+	// route. A canceled or superseded attempt must not start a new command.
+	s.operationMu.Lock()
+	current, exists := s.operations[op.Slug]
+	if s.closing || !exists || !p.matches(current) || current.State != "running" {
+		s.operationMu.Unlock()
+		return errors.New("archive request changed")
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	worker := &archivePreparationWorker{receiptID: op.ReceiptID, attempt: op.Attempt, cancel: cancel}
+	if s.archivePrepWorkers == nil {
+		s.archivePrepWorkers = make(map[string]*archivePreparationWorker)
+	}
+	s.archivePrepWorkers[op.Slug] = worker
+	s.operationMu.Unlock()
+	defer func() {
+		cancel()
+		s.operationMu.Lock()
+		if s.archivePrepWorkers[op.Slug] == worker {
+			delete(s.archivePrepWorkers, op.Slug)
+		}
+		s.operationMu.Unlock()
+	}()
 	if p.State == "paused" {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -854,6 +884,8 @@ func (s *Server) runArchivePreparation(ctx context.Context, op lifecycleOperatio
 		if p.MessageID != "" {
 			var complete bool
 			err := s.withArchivePreparationAdmission(ctx, op, p, func(call context.Context) error {
+				call, cancel := context.WithTimeout(call, 3*time.Minute)
+				defer cancel()
 				message := s.messageLock(p.Slug)
 				if err := message.Lock(call); err != nil {
 					return err
@@ -1042,6 +1074,8 @@ func (s *Server) runArchivePreparation(ctx context.Context, op lifecycleOperatio
 			return fail(errors.New("Archive checks found blockers, but this session has no retained lead. Fix the listed paths and retry."))
 		}
 		err = s.withArchivePreparationAdmission(ctx, op, p, func(call context.Context) error {
+			call, cancel := context.WithTimeout(call, 3*time.Minute)
+			defer cancel()
 			client, ok := s.config.Codex.(archiveRepairClient)
 			if !ok {
 				return errors.New("The retained lead is unavailable for archive cleanup.")
@@ -1123,6 +1157,9 @@ func (s *Server) cancelArchivePreparation(w http.ResponseWriter, r *http.Request
 		s.writeJSON(w, 500, map[string]string{"error": err.Error()})
 		return
 	}
+	if worker := s.archivePrepWorkers[slug]; worker != nil && worker.receiptID == p.ReceiptID && worker.attempt == p.Attempt {
+		worker.cancel()
+	}
 	op.State = "failed"
 	op.Phase = "checking"
 	op.Error = p.Error
@@ -1138,6 +1175,8 @@ const archiveMonitorWaitMessage = "Waiting for local CI observation to stop. Arc
 // Called immediately after the ordinary readiness check in the same admission.
 // No record lock is held while the original request owner cancels and joins.
 func (s *Server) quiescePreparationMonitors(ctx context.Context, op lifecycleOperation, p archivePreparation, result *archiveCheckResult) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	defer cancel()
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}

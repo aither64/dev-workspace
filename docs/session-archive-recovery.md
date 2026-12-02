@@ -30,6 +30,13 @@ create an archive journal. The executor repeats validation under lifecycle locks
 File operations and checks that require stopped writers can still fail later;
 resume those operations through their existing archive journal.
 
+Filesystem readiness has no aggregate wall-clock deadline, because checking
+large worktrees and generated directories can take longer than a native call.
+Cancellation still terminates and joins the readiness command. Transition-lock
+acquisition remains bounded; native identity checks, repair calls and monitor
+checks retain their own deadlines. A completed filesystem scan does not consume
+the budget for the following native check.
+
 The portal prepares explicit archival in the background. If checks fail, it asks
 the retained lead to repair session-owned local blockers and checks again after
 the repair turn completes. The lead keeps its saved model and reasoning effort.
@@ -101,7 +108,7 @@ The check remains read-only and does not stop a request or infer that CI ended.
 
 The browser consumes a validated `quiescent` result immediately within the same
 session admission, without repeating the native monitor proof. This avoids
-spending the shared readiness deadline twice on retained utility history. An
+repeating an expensive proof over retained utility history. An
 absent monitor result still requires a local assessment. The result is not cached
 or reused across admissions; the executor performs its own fresh validation
 before shutdown or removal. Cancellation still prevents preparation from

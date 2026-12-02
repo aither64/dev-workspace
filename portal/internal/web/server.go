@@ -186,6 +186,7 @@ type Server struct {
 
 	archivePrepMu          sync.Mutex
 	archivePreparations    map[string]archivePreparation
+	archivePrepWorkers     map[string]*archivePreparationWorker // guarded by operationMu
 	closeCatalog           func()
 	recoveryMu             sync.Mutex
 	recoveryOperations     map[string]recoveryStatus

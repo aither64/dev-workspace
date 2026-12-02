@@ -20,6 +20,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/monitoroperation"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/workspacecodex"
+	"golang.org/x/sys/unix"
 )
 
 type delayedArchiveSendLock struct {
@@ -1248,5 +1249,109 @@ func TestArchivePreparationThreadlessCheckKeepsOrdinaryCommand(t *testing.T) {
 	output, _, err := s.runArchivePreparationCheck(context.Background(), op, p)
 	if err != nil || output != "ordinary-threadless-check" {
 		t.Fatal(output, err)
+	}
+}
+
+func TestArchivePreparationReadinessExceedsNativeDeadline(t *testing.T) {
+	s, op, _, _ := archivePreparationFixture(t)
+	p, _ := s.archivePreparationFor(op.Slug)
+	helper := filepath.Join(t.TempDir(), "dev-session")
+	if err := os.WriteFile(helper, []byte("#!/bin/sh\ncat >/dev/null\nsleep 31\nprintf ready\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	s.config.DevSession = helper
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	err := s.withArchivePreparationAdmission(ctx, op, p, func(call context.Context) error {
+		output, _, err := s.runArchivePreparationCheck(call, op, p)
+		if err == nil && output != "ready" {
+			t.Fatalf("incomplete readiness output: %q", output)
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal("filesystem readiness inherited short native deadline", err)
+	}
+}
+
+func TestArchivePreparationCheckCancellationJoinsCommand(t *testing.T) {
+	s, op, _, _ := archivePreparationFixture(t)
+	p, _ := s.archivePreparationFor(op.Slug)
+	helper := filepath.Join(t.TempDir(), "dev-session")
+	if err := os.WriteFile(helper, []byte("#!/bin/sh\ncat >/dev/null\necho started\nexec sleep 60\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	s.config.DevSession = helper
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	output, _, err := s.runArchivePreparationCheck(ctx, op, p)
+	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(output, "started") || time.Since(start) > 10*time.Second {
+		t.Fatalf("canceled command was not joined promptly: %q %v", output, err)
+	}
+}
+
+func TestArchivePreparationBrowserCancellationJoinsReadiness(t *testing.T) {
+	s, op, _, _ := archivePreparationFixture(t)
+	directory := t.TempDir()
+	started := filepath.Join(directory, "started")
+	helper := filepath.Join(directory, "dev-session")
+	if err := os.WriteFile(helper, []byte(fmt.Sprintf("#!/bin/sh\ncat >/dev/null\nprintf '%%s' $$ > %q\nexec sleep 60\n", started)), 0700); err != nil {
+		t.Fatal(err)
+	}
+	s.config.DevSession = helper
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ended := make(chan error, 1)
+	go func() { ended <- s.runArchivePreparation(ctx, op) }()
+	for {
+		if _, err := os.Stat(started); err == nil {
+			break
+		}
+		select {
+		case err := <-ended:
+			t.Fatal("readiness exited before cancellation", err)
+		case <-ctx.Done():
+			t.Fatal("readiness never started")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	response := httptest.NewRecorder()
+	s.cancelArchivePreparation(response, httptest.NewRequest(http.MethodPost, "/", strings.NewReader(fmt.Sprintf(`{"receiptId":%q}`, op.ReceiptID))), op.Slug)
+	if response.Code != http.StatusOK {
+		t.Fatal(response.Code, response.Body.String())
+	}
+	select {
+	case err := <-ended:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal("readiness was not canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("browser cancellation did not join readiness")
+	}
+	pidBytes, err := os.ReadFile(started)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pid int
+	if _, err := fmt.Sscanf(string(pidBytes), "%d", &pid); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Kill(pid, 0); !errors.Is(err, unix.ESRCH) {
+		t.Fatal("readiness process remains", err)
+	}
+	runtime, err := session.LockRuntimeExclusive(s.config.AuthorityDir, op.Slug)
+	if err != nil {
+		t.Fatal("readiness retained runtime lock", err)
+	}
+	defer runtime.Close()
+	_, unlock, err := s.acquireTransitionContext(ctx, unix.LOCK_EX)
+	if err != nil {
+		t.Fatal("readiness retained transition lock", err)
+	}
+	unlock()
+	p, _ := s.archivePreparationFor(op.Slug)
+	if p.State != "canceled" {
+		t.Fatal("worker overwrote cancellation", p.State)
 	}
 }
