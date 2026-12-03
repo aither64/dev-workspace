@@ -905,7 +905,15 @@ func (p *managedSmokeProvider) respond(w http.ResponseWriter, r *http.Request) {
 		}
 		p.names[name] = true
 	}
-	cyber := p.ordinary && p.cyberMarker != "" && request["model"] == p.cyberModel && strings.Contains(managedSmokeLatestUserText(request), p.cyberMarker)
+	compaction := false
+	if input, ok := request["input"].([]any); p.ordinary && ok {
+		for _, raw := range input {
+			if item, ok := raw.(map[string]any); ok && item["type"] == "compaction_trigger" {
+				compaction = true
+			}
+		}
+	}
+	cyber := !compaction && p.ordinary && p.cyberMarker != "" && request["model"] == p.cyberModel && strings.Contains(managedSmokeLatestUserText(request), p.cyberMarker)
 	if cyber {
 		p.cyberMarker = ""
 		p.cyberFailures++
@@ -915,12 +923,22 @@ func (p *managedSmokeProvider) respond(w http.ResponseWriter, r *http.Request) {
 	defer func() { p.mu.Lock(); p.active--; p.mu.Unlock() }()
 	w.Header().Set("Content-Type", "text/event-stream")
 	event := func(value any) { encoded, _ := json.Marshal(value); _, _ = fmt.Fprintf(w, "data: %s\n\n", encoded) }
+	completed := func() {
+		event(map[string]any{"type": "response.completed", "response": map[string]any{"id": fmt.Sprintf("smoke-response-%d", index), "usage": map[string]any{"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}}})
+	}
 	event(map[string]any{"type": "response.created", "response": map[string]any{"id": fmt.Sprintf("smoke-response-%d", index)}})
 	if flush, ok := w.(http.Flusher); ok {
 		flush.Flush()
 	}
 	if cyber {
 		event(map[string]any{"type": "response.failed", "sequence_number": 3, "response": map[string]any{"id": fmt.Sprintf("smoke-response-%d", index), "object": "response", "created_at": 1759771626, "status": "failed", "background": false, "error": map[string]any{"code": "cyber_policy", "message": "Synthetic managed cybersecurity failure"}, "incomplete_details": nil}})
+		return
+	}
+	if compaction {
+		// Native0.172 compacts when inherited and selected model hashes differ.
+		// Its V2 collector requires one opaque compaction item, not an answer.
+		event(map[string]any{"type": "response.output_item.done", "item": map[string]any{"type": "compaction", "encrypted_content": "ANNOTATED_V2_COMPACTION_SUMMARY"}})
+		completed()
 		return
 	}
 	select {
@@ -950,7 +968,7 @@ func (p *managedSmokeProvider) respond(w http.ResponseWriter, r *http.Request) {
 		answer = string(encoded)
 	}
 	event(map[string]any{"type": "response.output_item.done", "item": map[string]any{"type": "message", "role": "assistant", "id": fmt.Sprintf("smoke-answer-%d", index), "phase": "final_answer", "content": []any{map[string]any{"type": "output_text", "text": answer}}}})
-	event(map[string]any{"type": "response.completed", "response": map[string]any{"id": fmt.Sprintf("smoke-response-%d", index), "usage": map[string]any{"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}}})
+	completed()
 }
 
 // Match only the newest user message, not an inherited marker in Responses
@@ -1010,6 +1028,83 @@ func TestManagedSmokeCyberResponseScope(t *testing.T) {
 	}
 	if !strings.Contains(request("source", message("CYBER_ONCE")), "response.completed") || p.cyberFailures != 1 {
 		t.Fatal("fault replayed after its one accepted request")
+	}
+}
+
+func TestManagedSmokeCompactionResponseScope(t *testing.T) {
+	message := func(text string) any {
+		return map[string]any{"type": "message", "role": "user", "content": []any{map[string]any{"type": "input_text", "text": text}}}
+	}
+	trigger := map[string]any{"type": "compaction_trigger"}
+	type event struct {
+		Type string
+		Item struct {
+			Type             string
+			EncryptedContent string `json:"encrypted_content"`
+			Content          []struct{ Text string }
+		} `json:"item"`
+	}
+	request := func(t *testing.T, p *managedSmokeProvider, input ...any) []event {
+		t.Helper()
+		data, err := json.Marshal(map[string]any{"model": "gpt-5.5", "input": input})
+		if err != nil {
+			t.Fatal("synthetic request unavailable")
+		}
+		w := httptest.NewRecorder()
+		p.respond(w, httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(data)))
+		if w.Code != http.StatusOK || w.Header().Get("Content-Type") != "text/event-stream" {
+			t.Fatal("synthetic response framing changed")
+		}
+		var events []event
+		for _, frame := range strings.Split(strings.TrimSpace(w.Body.String()), "\n\n") {
+			var value event
+			if !strings.HasPrefix(frame, "data: ") || json.Unmarshal([]byte(strings.TrimPrefix(frame, "data: ")), &value) != nil {
+				t.Fatal("synthetic response event invalid")
+			}
+			events = append(events, value)
+		}
+		return events
+	}
+	for _, tc := range []struct {
+		name       string
+		input      []any
+		compaction bool
+	}{
+		{"trigger", []any{trigger}, true},
+		{"inherited-history", []any{message("CYBER_ONCE"), map[string]any{"type": "message", "role": "assistant", "content": "inherited response"}, trigger}, true},
+		{"text-mention", []any{message("compaction_trigger")}, false},
+		{"nested-trigger", []any{map[string]any{"type": "message", "role": "user", "content": []any{trigger}}}, false},
+		{"similar-type", []any{map[string]any{"type": "compaction_trigger_extra"}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &managedSmokeProvider{ordinary: true, names: map[string]bool{}, entered: make(chan struct{}, 16)}
+			p.armCyber("CYBER_ONCE", "gpt-5.5")
+			events := request(t, p, tc.input...)
+			if len(events) != 3 || events[0].Type != "response.created" || events[1].Type != "response.output_item.done" || events[2].Type != "response.completed" {
+				t.Fatal("synthetic success must contain one output item followed by completion")
+			}
+			item := events[1].Item
+			entered := 1
+			if tc.compaction {
+				entered = 0
+				if item.Type != "compaction" || item.EncryptedContent != "ANNOTATED_V2_COMPACTION_SUMMARY" || len(item.Content) != 0 {
+					t.Fatal("V2 compaction did not return its one opaque item")
+				}
+			} else if item.Type != "message" || item.EncryptedContent != "" || len(item.Content) != 1 || item.Content[0].Text != "ordinary-smoke-completed" {
+				t.Fatal("a trigger mention changed the ordinary response")
+			}
+			if p.posts != 1 || p.active != 0 || p.peak != 1 || p.failure != "" || p.cyberFailures != 0 || p.cyberMarker != "CYBER_ONCE" || len(p.entered) != entered {
+				t.Fatal("response changed transport counts or consumed ordinary fault/control state")
+			}
+			failed := request(t, p, message("CYBER_ONCE"))
+			if len(failed) != 2 || failed[1].Type != "response.failed" || p.posts != 2 || p.cyberFailures != 1 || len(p.entered) != entered {
+				t.Fatal("the armed CyberPolicy outcome was lost or consumed by compaction")
+			}
+			ordinary := request(t, p, message("CYBER_ONCE"))
+			if len(ordinary) != 3 || ordinary[1].Item.Type != "message" || ordinary[2].Type != "response.completed" || p.posts != 3 || p.cyberFailures != 1 || len(p.entered) != entered+1 {
+				t.Fatal("ordinary success or the one-shot CyberPolicy response changed")
+			}
+		})
 	}
 }
 

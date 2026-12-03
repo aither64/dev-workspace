@@ -169,6 +169,14 @@ func TestManagedProviderForkPortalIntegration(t *testing.T) {
 	t.Log("public session inherit A->B and default B->A; original links, known-child before-commit recovery, exact parents/history, managed terminal and member continuation")
 }
 
+// Isolate the selected-native automatic protocol from the manual/restart prefix.
+// Full acceptance still requires TestManagedProviderForkPortalIntegration.
+func TestManagedProviderForkContinuationDiagnostic(t *testing.T) {
+	f := newManagedProviderFork(t)
+	f.requireCyberFallbackPolicy()
+	f.automaticCyberFallback("cross", "codex-lb", "high", 1)
+}
+
 func (f *managedProviderFork) requireCyberFallbackPolicy() {
 	path := filepath.Join(f.smoke.manifest.PackageRoot, "share/dev-workspace/provider-fallback.json")
 	config, err := providerfallback.Read(path)
