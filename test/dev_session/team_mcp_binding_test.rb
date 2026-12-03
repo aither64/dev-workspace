@@ -167,6 +167,85 @@ class DevSessionTest < Minitest::Test
     end
   end
 
+  def test_add_waits_for_shared_access_before_forwarding_exact_request
+    with_workspace do |workspace|
+      slug = 'member-add'
+      capture = RecordingCapture.new
+      runner = team_runner(workspace, slug, 'lead-thread', command_runner: capture, reporter: false)
+      prepare_team_manifest(runner, slug, 'lead-thread')
+      options = {action: 'add', role: 'implementer', model: 'gpt-5.5', effort: 'high'}.freeze
+
+      with_waiting_team_command(runner, slug, **options) do |holder, worker|
+        assert_empty(capture.calls)
+        holder.flock(File::LOCK_UN)
+        assert_equal('', Timeout.timeout(5) { worker.value })
+      end
+
+      assert_equal(1, capture.calls.length)
+      argv, input = capture.calls.fetch(0)
+      assert_equal(['team', 'add'], argv[3, 2])
+      {'--session-slug' => slug, '--root-thread-id' => 'lead-thread',
+       '--cwd' => File.join(workspace, 'work', slug), '--role' => options.fetch(:role),
+       '--model' => options.fetch(:model), '--effort' => options.fetch(:effort)}.each do |flag, expected|
+        assert_equal(expected, argv.fetch(argv.index(flag) + 1))
+      end
+      assert_nil(input)
+    end
+  end
+
+  def test_add_refuses_exclusive_access_without_forwarding
+    with_workspace do |workspace|
+      slug = 'member-add'
+      capture = RecordingCapture.new
+      runner = team_runner(workspace, slug, 'lead-thread', command_runner: capture, reporter: false)
+      prepare_team_manifest(runner, slug, 'lead-thread')
+
+      File.open(runner.send(:session_lock_file, slug), File::RDWR | File::CREAT, 0o600) do |holder|
+        holder.flock(File::LOCK_EX)
+        error = Timeout.timeout(5) do
+          assert_raises(DevSession::SessionBusyError) do
+            runner.team(slug, action: 'add', role: 'implementer', model: 'gpt-5.5', effort: 'high')
+          end
+        end
+        assert_includes(error.message, 'another dev-session command is changing')
+        assert_empty(capture.calls)
+      end
+    end
+  end
+
+  def test_add_rechecks_identity_creation_and_lifecycle_after_shared_access
+    %w[identity creation lifecycle].each do |drift|
+      with_workspace do |workspace|
+        slug = 'member-add'
+        capture = RecordingCapture.new
+        runner = team_runner(workspace, slug, 'lead-thread', command_runner: capture, reporter: false)
+        prepare_team_manifest(runner, slug, 'lead-thread')
+
+        with_waiting_team_command(runner, slug, action: 'add', role: 'implementer', model: 'gpt-5.5', effort: 'high') do |holder, worker|
+          assert_empty(capture.calls)
+          expected = case drift
+                     when 'identity'
+                       prepare_team_manifest(runner, slug, 'replacement-lead-thread')
+                       'lead thread changed'
+                     when 'creation'
+                       manifest = runner.send(:load_portal_manifest, runner.send(:portal_file, slug), required: true)
+                       manifest.fetch('creation')['state'] = 'creating'
+                       runner.send(:write_portal_manifest, slug, manifest)
+                       'session creation is incomplete'
+                     when 'lifecycle'
+                       File.write(runner.send(:start_journal_file, slug), '{}', mode: 'w', perm: 0o600)
+                       'session start is unfinished'
+                     end
+          holder.flock(File::LOCK_UN)
+          error = Timeout.timeout(5) { worker.value }
+          assert_instance_of(DevSession::Error, error)
+          assert_includes(error.message, expected)
+          assert_empty(capture.calls)
+        end
+      end
+    end
+  end
+
   def test_other_team_mutations_still_refuse_shared_access
     with_workspace do |workspace|
       slug = 'member-report'
@@ -264,32 +343,43 @@ class DevSessionTest < Minitest::Test
   private
 
   def with_waiting_assignment(runner, slug)
+    with_waiting_team_command(runner, slug, action: 'assign', from: 'reviewer0', to: 'lead',
+                              message: 'Private report text', message_id: 'd' * 32) do |holder, worker|
+      yield holder, worker
+    end
+  end
+
+  def with_waiting_team_command(runner, slug, **options)
     waiting = Queue.new
     runner.define_singleton_method(:lifecycle_access_waiting) { |value| waiting << value }
     File.open(runner.send(:session_lock_file, slug), File::RDWR | File::CREAT, 0o600) do |holder|
       holder.flock(File::LOCK_SH)
+      File.open(runner.send(:session_lock_file, slug), File::RDWR) do |probe|
+        refute(probe.flock(File::LOCK_EX | File::LOCK_NB), 'shared owner did not exclude the initial exclusive attempt')
+      end
       worker = Thread.new do
-        runner.team(slug, action: 'assign', from: 'reviewer0', to: 'lead',
-                    message: 'Private report text', message_id: 'd' * 32)
+        runner.team(slug, **options)
       rescue StandardError => error
         error
       end
       assert_equal(slug, Timeout.timeout(5) { waiting.pop })
+      current = File.stat(runner.send(:session_lock_file, slug))
+      assert_equal([holder.stat.dev, holder.stat.ino], [current.dev, current.ino])
       yield holder, worker
     ensure
       holder.flock(File::LOCK_UN)
-      assert(worker.join(5), 'assignment did not finish after shared access was released') if worker
+      assert(worker.join(5), 'team command did not finish after shared access was released') if worker
     end
   end
 
-  def team_runner(workspace, slug, expected_root, command_runner: nil)
+  def team_runner(workspace, slug, expected_root, command_runner: nil, reporter: true)
     DevSession::Runner.new(workspace:, tmux: Object.new, portal_command: [RbConfig.ruby, '-e', ''],
                            command_runner:, out: StringIO.new, err: StringIO.new, env: {
       'XDG_STATE_HOME' => File.join(workspace, '.xdg-state'),
       DevSession::ENV_SLUG => slug,
-      DevSession::ENV_MEMBER_ADDRESS => 'reviewer0',
       DevSession::ENV_EXPECTED_ROOT_THREAD_ID => expected_root,
-      DevSession::ENV_EXPECTED_MEMBER_THREAD_ID => 'actual-member-thread'
+      **(reporter ? {DevSession::ENV_MEMBER_ADDRESS => 'reviewer0',
+                     DevSession::ENV_EXPECTED_MEMBER_THREAD_ID => 'actual-member-thread'} : {})
     })
   end
 
