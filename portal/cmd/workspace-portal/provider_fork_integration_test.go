@@ -221,24 +221,26 @@ func (f *managedProviderFork) automaticCyberFallback(label, provider, effort str
 	var source, destination turnretry.State
 	var applied codexproviders.State
 	var child, continued string
+	var last providerForkAutomaticSample
+	returned := false
+	defer func() {
+		if !returned && f.t.Failed() {
+			f.mu.Lock()
+			starts, continuations := observation.SourceStarts, observation.ContinuationStarts
+			f.mu.Unlock()
+			f.providers[endpoint].mu.Lock()
+			posts, cyber := f.providers[endpoint].posts, f.providers[endpoint].cyberFailures
+			f.providers[endpoint].mu.Unlock()
+			providerForkAutomaticReport(false, last, starts, continuations, posts, cyber, f.t.Log)
+		}
+	}()
 	managedSmokeAwait(f.t, f.smoke.context(), 60*time.Second, "automatic_cyber_"+label, func(ctx context.Context) bool {
-		var loadErr error
-		source, loadErr = retries.Load(observation.Scope)
-		if loadErr != nil || source.Fallback == nil || source.Fallback.Destination == nil {
-			return false
-		}
-		child = source.Fallback.Destination.Thread
-		destination, loadErr = retries.Load(*source.Fallback.Destination)
-		if loadErr != nil || destination.Fallback == nil || destination.Fallback.Direction != "destination" {
-			return false
-		}
-		state, readErr := f.smoke.ordinary.ReadTurnState(ctx, child)
-		if readErr == nil && state.LatestTurnID != source.Fallback.Failure.Turn && state.LatestTurnStatus == "completed" {
-			continued = state.LatestTurnID
-			return true
-		}
-		return false
+		result, sample, ready := providerForkAutomaticPredicate(ctx, observation.Scope, retries.Load, f.smoke.ordinary.ReadTurnState)
+		source, destination, child, continued = result.source, result.destination, result.child, result.continued
+		last = sample // A shorter evaluation replaces every prior observation.
+		return ready
 	})
+	returned = true
 	applied = f.providerStateForFallback()
 	transition := source.Fallback
 	if transition.SourceProof == nil || transition.SourceProof.Provider != provider || transition.SourceProof.Options.Model != "gpt-5.5" || transition.SourceProof.Options.ReasoningEffort != effort || transition.Selection.ReasoningEffort != effort {
@@ -301,6 +303,249 @@ func (f *managedProviderFork) automaticCyberFallback(label, provider, effort str
 		f.t.Fatal("automatic native cyber response did not occur exactly once")
 	}
 	f.t.Log("automatic cyber route=" + provider + "->openai/Blue effort=" + effort + " fixed continuation accepted once")
+}
+
+// Only scalar categories from one actual returned evaluation are retained.
+// No ledger, native object, identity or raw error is part of this sample.
+type providerForkAutomaticSample struct {
+	sampled                                                                    bool
+	stage, reason, context                                                     string
+	sourceRead, sourcePhase, sourceFallback, sourceHandoff, destinationRef     string
+	destinationRead, destinationPhase, destinationFallback, destinationHandoff string
+	direction, childRead, childStatus, childTurn                               string
+}
+
+type providerForkAutomaticResult struct {
+	source, destination turnretry.State
+	child, continued    string
+}
+
+func providerForkAutomaticPredicate(ctx context.Context, scope turnretry.Scope, load func(turnretry.Scope) (turnretry.State, error), readChild func(context.Context, string) (codex.TurnState, error)) (result providerForkAutomaticResult, sample providerForkAutomaticSample, ready bool) {
+	sample = providerForkAutomaticSample{
+		sampled: true, stage: "source", reason: "read_error", context: "unobserved",
+		sourceRead: "unobserved", sourcePhase: "unobserved", sourceFallback: "unobserved", sourceHandoff: "unobserved", destinationRef: "unobserved",
+		destinationRead: "unobserved", destinationPhase: "unobserved", destinationFallback: "unobserved", destinationHandoff: "unobserved",
+		direction: "unobserved", childRead: "unobserved", childStatus: "unobserved", childTurn: "unobserved",
+	}
+	defer func() { sample.context = managedSmokeContextResult(managedSmokeExpired(ctx)) }()
+	readStatus := func(err error) string {
+		if err == nil {
+			return "returned"
+		}
+		if errors.Is(err, os.ErrNotExist) {
+			return "absent"
+		}
+		return "read_error"
+	}
+	var err error
+	result.source, err = load(scope)
+	sample.sourceRead = readStatus(err)
+	if err != nil {
+		sample.reason = sample.sourceRead
+		return
+	}
+	sample.sourcePhase = providerForkCutEnum(result.source.Phase, "idle", "running", "scheduled", "submitting", "reconciling", "fallback", "blocked", "exhausted", "cancelled")
+	sample.sourceFallback = "absent"
+	if result.source.Fallback == nil {
+		sample.reason = "no_destination"
+		return
+	}
+	sample.sourceFallback = "present"
+	sample.sourceHandoff = providerForkCutEnum(result.source.Fallback.Phase, "prepared", "switching", "released", "admitted")
+	sample.destinationRef = "absent"
+	if result.source.Fallback.Destination == nil {
+		sample.reason = "no_destination"
+		return
+	}
+	sample.destinationRef, sample.stage = "present", "destination"
+	result.child = result.source.Fallback.Destination.Thread
+	result.destination, err = load(*result.source.Fallback.Destination)
+	sample.destinationRead = readStatus(err)
+	if err != nil {
+		sample.reason = sample.destinationRead
+		return
+	}
+	sample.destinationPhase = providerForkCutEnum(result.destination.Phase, "idle", "running", "scheduled", "submitting", "reconciling", "fallback", "blocked", "exhausted", "cancelled")
+	sample.destinationFallback = "absent"
+	if result.destination.Fallback == nil {
+		sample.reason = "wrong_direction"
+		return
+	}
+	sample.destinationFallback = "present"
+	sample.destinationHandoff = providerForkCutEnum(result.destination.Fallback.Phase, "prepared", "switching", "released", "admitted")
+	sample.direction = providerForkCutEnum(result.destination.Fallback.Direction, "source", "destination")
+	if result.destination.Fallback.Direction != "destination" {
+		sample.reason = "wrong_direction"
+		return
+	}
+	sample.stage = "child"
+	state, readErr := readChild(ctx, result.child)
+	sample.childRead = readStatus(readErr)
+	if readErr != nil {
+		sample.reason = "child_read_error"
+		return
+	}
+	sample.childStatus = providerForkCutEnum(state.LatestTurnStatus, "completed", "failed", "interrupted", "inProgress")
+	sample.childTurn = "same"
+	if state.LatestTurnID != result.source.Fallback.Failure.Turn {
+		sample.childTurn = "different"
+	}
+	sample.reason = "not_completed"
+	if state.LatestTurnID != result.source.Fallback.Failure.Turn && state.LatestTurnStatus == "completed" {
+		result.continued, ready, sample.reason = state.LatestTurnID, true, "satisfied"
+	}
+	return
+}
+
+func (sample providerForkAutomaticSample) text() string {
+	observed := func(value string) string {
+		if value == "" {
+			return "unobserved"
+		}
+		return value
+	}
+	return fmt.Sprintf("sampled=%t stage=%s reason=%s context=%s source_read=%s source_phase=%s source_fallback=%s source_handoff=%s destination_ref=%s destination_read=%s destination_phase=%s destination_fallback=%s destination_handoff=%s direction=%s child_read=%s child_status=%s child_turn=%s", sample.sampled, observed(sample.stage), observed(sample.reason), observed(sample.context), observed(sample.sourceRead), observed(sample.sourcePhase), observed(sample.sourceFallback), observed(sample.sourceHandoff), observed(sample.destinationRef), observed(sample.destinationRead), observed(sample.destinationPhase), observed(sample.destinationFallback), observed(sample.destinationHandoff), observed(sample.direction), observed(sample.childRead), observed(sample.childStatus), observed(sample.childTurn))
+}
+
+func providerForkAutomaticReport(success bool, last providerForkAutomaticSample, starts, continuations, posts, cyber int, report func(...any)) {
+	if success {
+		return
+	}
+	bounded := func(value int) int { return min(max(value, 0), 1<<20) }
+	report("phase=automatic_last_returned " + last.text())
+	report(fmt.Sprintf("phase=automatic_local_counters observation=after_refusal non_atomic=true source_marker_rpc_starts=%d guarded_continuation_rpc_starts=%d selected_provider_aggregate_posts=%d selected_provider_marker_cyber_responses=%d counts_prove_native_ack=false", bounded(starts), bounded(continuations), bounded(posts), bounded(cyber)))
+}
+
+func TestManagedProviderForkAutomaticPredicate(t *testing.T) {
+	const canary = "private-canary-not-for-output"
+	scope := turnretry.Scope{Thread: canary + "-source"}
+	childScope := turnretry.Scope{Thread: canary + "-child"}
+	for _, mode := range []string{"source_absent", "source_error", "no_fallback", "no_destination", "destination_absent", "destination_error", "destination_no_fallback", "wrong_direction", "child_error", "not_completed", "same_turn", "completed"} {
+		t.Run(mode, func(t *testing.T) {
+			source := turnretry.State{Phase: "fallback", Fallback: &turnretry.Fallback{Phase: "released", Destination: &childScope, Failure: turnretry.Observation{Turn: canary}}}
+			destination := turnretry.State{Phase: "running", Fallback: &turnretry.Fallback{Phase: "admitted", Direction: "destination"}}
+			state := codex.TurnState{LatestTurnID: canary + "-continued", LatestTurnStatus: "completed", TerminalFailure: &codex.TerminalFailure{Message: canary}}
+			var sourceErr, destinationErr, childErr error
+			wantStage, wantReason, wantCalls := "source", "no_destination", []string{"source"}
+			switch mode {
+			case "source_absent":
+				sourceErr, wantReason = fmt.Errorf("%s: %w", canary, os.ErrNotExist), "absent"
+			case "source_error":
+				sourceErr, wantReason = errors.New(canary), "read_error"
+			case "no_fallback":
+				source.Fallback = nil
+			case "no_destination":
+				source.Fallback.Destination = nil
+			default:
+				wantStage, wantReason, wantCalls = "destination", "wrong_direction", []string{"source", "destination"}
+				switch mode {
+				case "destination_absent":
+					destinationErr, wantReason = fmt.Errorf("%s: %w", canary, os.ErrNotExist), "absent"
+				case "destination_error":
+					destinationErr, wantReason = errors.New(canary), "read_error"
+				case "destination_no_fallback":
+					destination.Fallback = nil
+				case "wrong_direction":
+					destination.Fallback.Direction = canary
+				default:
+					wantStage, wantReason, wantCalls = "child", "not_completed", []string{"source", "destination", "child"}
+					if mode == "child_error" {
+						childErr, wantReason = errors.New(canary), "child_read_error"
+					} else if mode == "not_completed" {
+						state.LatestTurnStatus = "failed"
+					} else if mode == "same_turn" {
+						state.LatestTurnID = canary
+					} else {
+						wantReason = "satisfied"
+					}
+				}
+			}
+			var calls []string
+			load := func(got turnretry.Scope) (turnretry.State, error) {
+				if len(calls) == 0 {
+					if got != scope {
+						t.Fatal("source read parameters changed")
+					}
+					calls = append(calls, "source")
+					return source, sourceErr
+				}
+				if got != childScope {
+					t.Fatal("destination read parameters changed")
+				}
+				calls = append(calls, "destination")
+				return destination, destinationErr
+			}
+			ctx := context.Background()
+			result, sample, ready := providerForkAutomaticPredicate(ctx, scope, load, func(got context.Context, thread string) (codex.TurnState, error) {
+				if got != ctx || thread != childScope.Thread {
+					t.Fatal("child read parameters/context changed")
+				}
+				calls = append(calls, "child")
+				return state, childErr
+			})
+			if !slices.Equal(calls, wantCalls) || sample.stage != wantStage || sample.reason != wantReason || ready != (mode == "completed") {
+				t.Fatal("automatic predicate changed its control flow", calls, sample.text(), ready)
+			}
+			if wantStage == "source" && (sample.destinationRead != "unobserved" || sample.childRead != "unobserved") || wantStage == "destination" && sample.childRead != "unobserved" {
+				t.Fatal("short circuit borrowed an unperformed observation")
+			}
+			if ready && (result.source.Fallback == nil || result.destination.Fallback == nil || result.child != childScope.Thread || result.continued != state.LatestTurnID) {
+				t.Fatal("success lost the original returned assertion inputs")
+			}
+			frozen := sample.text()
+			source.Phase = canary
+			if source.Fallback != nil {
+				source.Fallback.Phase = canary
+			}
+			if sample.text() != frozen || strings.Contains(frozen, canary) {
+				t.Fatal("sample retained mutable data or private values")
+			}
+			_, shorter, _ := providerForkAutomaticPredicate(ctx, scope, func(turnretry.Scope) (turnretry.State, error) { return turnretry.State{}, errors.New(canary) }, func(context.Context, string) (codex.TurnState, error) {
+				t.Fatal("shorter evaluation reached child")
+				return state, nil
+			})
+			if shorter.destinationRead != "unobserved" || shorter.childRead != "unobserved" || shorter.reason != "read_error" {
+				t.Fatal("later early return retained stale fields")
+			}
+		})
+	}
+	t.Run("expiry_and_reporting", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		var last providerForkAutomaticSample
+		err := managedSmokeWait(ctx, 0, func(context.Context) (bool, error) { t.Fatal("expired parent evaluated predicate"); return true, nil })
+		if !errors.Is(err, context.Canceled) || last.sampled || !strings.Contains(last.text(), "stage=unobserved") {
+			t.Fatal("no evaluation became a sample")
+		}
+		late, stop := context.WithCancel(context.Background())
+		defer stop()
+		err = managedSmokeWait(late, 0, func(ctx context.Context) (bool, error) {
+			_, sample, ready := providerForkAutomaticPredicate(ctx, scope, func(got turnretry.Scope) (turnretry.State, error) {
+				if got == scope {
+					return turnretry.State{Fallback: &turnretry.Fallback{Destination: &childScope}}, nil
+				}
+				return turnretry.State{Fallback: &turnretry.Fallback{Direction: "destination"}}, nil
+			}, func(context.Context, string) (codex.TurnState, error) {
+				stop()
+				return codex.TurnState{LatestTurnID: canary, LatestTurnStatus: "completed"}, nil
+			})
+			last = sample
+			return ready, nil
+		})
+		if !errors.Is(err, context.Canceled) || last.reason != "satisfied" || last.context != "canceled" {
+			t.Fatal("late readiness changed expiry precedence", err, last.text())
+		}
+		var output []string
+		report := func(values ...any) { output = append(output, fmt.Sprint(values...)) }
+		providerForkAutomaticReport(true, last, 1, 2, 3, 4, report)
+		if len(output) != 0 {
+			t.Fatal("successful wait emitted a diagnostic")
+		}
+		providerForkAutomaticReport(false, last, 1, 2, 3, 4, report)
+		if len(output) != 2 || strings.Contains(strings.Join(output, ""), canary) || !strings.Contains(output[1], "selected_provider_aggregate_posts=3") || !strings.Contains(output[1], "counts_prove_native_ack=false") {
+			t.Fatal("failure reporting lost local scope or exposed payload data")
+		}
+	})
 }
 
 func (f *managedProviderFork) providerStateForFallback() codexproviders.State {
