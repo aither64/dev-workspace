@@ -137,6 +137,7 @@ class WorkspaceHostTest < Minitest::Test
       [host.candidate, make_package(paths.fetch(:root), 'package-two')].each do |package|
         contract = File.join(package, 'share/workspace-portal/runtime-contract.json')
         File.write(contract, JSON.generate(JSON.parse(File.read(contract)).merge('workspaceReportingPolicy' => reporting_policy,
+          'codexProviderBindingStateSchema' => 3, 'codexRuntimeAuthoritySchema' => 3,
           'livePackageSwitchPolicy' => live_switch_policy)))
       end
       host.define_singleton_method(:registration_plan_for) do |entry, package: package_root|
@@ -223,7 +224,8 @@ class WorkspaceHostTest < Minitest::Test
       assert_equal('mcp_servers.team_reporting.enabled_tools=["report_to_lead","session_communication","monitor_operation"]', plan.argv[7])
       host.candidate = make_package(paths.fetch(:root), 'policy-two-followup')
       path = File.join(host.candidate, 'share/workspace-portal/runtime-contract.json')
-      File.write(path, JSON.generate(JSON.parse(File.read(path)).merge('workspaceReportingPolicy' => 3, 'livePackageSwitchPolicy' => 2)))
+      File.write(path, JSON.generate(JSON.parse(File.read(path)).merge('workspaceReportingPolicy' => 3, 'livePackageSwitchPolicy' => 2,
+        'codexProviderBindingStateSchema' => 3, 'codexRuntimeAuthoritySchema' => 3)))
       host.busy = ['active lead']
       host.events.clear
       assert_equal(0, host.run('workspace-host', ['switch', '--source', paths.fetch(:source)]))

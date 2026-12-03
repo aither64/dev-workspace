@@ -138,7 +138,9 @@ class WorkspaceHostTest < Minitest::Test
     Dir.mktmpdir do |directory|
       package, entry, host = registration_host(directory, argv: [])
       contract_path = File.join(package, 'share/workspace-portal/runtime-contract.json')
-      contract = JSON.parse(File.read(contract_path))
+      contract = JSON.parse(File.read(contract_path)).merge(
+        'codexProviderBindingStateSchema' => 3, 'codexRuntimeAuthoritySchema' => 3
+      )
       invocation = host.send(:reporting_server_invocation, entry, package:)
       values = [['command', invocation.first], ['args', invocation.drop(1)], ['required', true],
                 ['enabled_tools', ['report_to_lead']], ['tools.report_to_lead.approval_mode', 'approve']]
@@ -163,6 +165,122 @@ class WorkspaceHostTest < Minitest::Test
       host.responses = { entry.fetch('name') => registration_response(argv: encode.call(values)) }
       equivalent_plan = host.send(:registration_plan_for, entry, package: equivalent)
       refute host.send(:registration_restart_required?, [[entry, equivalent_plan]], codex)
+    end
+  end
+
+  def test_reporting_package_path_compatibility_requires_matching_declared_readers
+    [
+      [[3, 3], [4, 4], true],
+      [[3, 4], [4, 4], true],
+      [[4, 3], [4, 4], true],
+      [[3, 3], [3, 3], false],
+      [[4, 4], [4, 4], false],
+      [[1, 1], [1, 1], false]
+    ].each do |old_readers, new_readers, restart|
+      Dir.mktmpdir do |directory|
+        package, entry, host = registration_host(directory)
+        predecessor = make_package(directory, 'predecessor')
+        old = reporting_registration_plan(host, entry, predecessor, readers: old_readers)
+        plan = reporting_registration_plan(host, entry, package, readers: new_readers)
+        assert_equal(old.argv.map { |value| value.sub(predecessor, package) }, plan.argv)
+        codex = File.realpath(host.send(:active_codex))
+        host.send(:write_registration_marker, entry, codex, old)
+        marker_path = host.send(:registration_marker_path, entry)
+        original = File.binread(marker_path)
+
+        assert_equal(restart, host.send(:registration_restart_required?, [[entry, plan]], codex),
+          "reader contracts #{old_readers.inspect} -> #{new_readers.inspect}")
+        assert_equal(original, File.binread(marker_path))
+      end
+    end
+  end
+
+  def test_reporting_package_path_compatibility_rejects_unproved_reader_contracts
+    invalid = {
+      'missing' => ->(c) { JSON.generate(c.reject { |key, _| key.start_with?('codex') }) },
+      'missing-authority' => ->(c) { JSON.generate(c.reject { |key, _| key == 'codexRuntimeAuthoritySchema' }) },
+      'string-binding' => ->(c) { JSON.generate(c.merge('codexProviderBindingStateSchema' => '4')) },
+      'float-binding' => ->(c) { JSON.generate(c.merge('codexProviderBindingStateSchema' => 4.0)) },
+      'future-binding' => ->(c) { JSON.generate(c.merge('codexProviderBindingStateSchema' => 5)) },
+      'null-authority' => ->(c) { JSON.generate(c.merge('codexRuntimeAuthoritySchema' => nil)) },
+      'unsupported-authority' => ->(c) { JSON.generate(c.merge('codexRuntimeAuthoritySchema' => 2)) },
+      'future-authority' => ->(c) { JSON.generate(c.merge('codexRuntimeAuthoritySchema' => 5)) },
+      'duplicate' => ->(c) { JSON.generate(c).sub('{', '{"codexRuntimeAuthoritySchema":4,') },
+      'malformed' => ->(_) { '{broken' },
+      'array' => ->(_) { '[]' },
+      'oversized' => ->(c) { JSON.generate(c.merge('extra' => 'x' * (64 * 1024))) }
+    }
+    invalid.each do |label, encode|
+      %w[retained selected both].each do |side|
+        Dir.mktmpdir do |directory|
+          package, entry, host = registration_host(directory)
+          predecessor = make_package(directory, 'predecessor')
+          old = reporting_registration_plan(host, entry, predecessor)
+          plan = reporting_registration_plan(host, entry, package)
+          codex = File.realpath(host.send(:active_codex))
+          host.send(:write_registration_marker, entry, codex, old)
+          targets = side == 'both' ? [predecessor, package] : [side == 'retained' ? predecessor : package]
+          targets.each do |target|
+            path = File.join(target, 'share/workspace-portal/runtime-contract.json')
+            File.write(path, encode.call(JSON.parse(File.read(path))))
+          end
+
+          assert(host.send(:registration_restart_required?, [[entry, plan]], codex), "#{side}: #{label}")
+        end
+      end
+    end
+  end
+
+  def test_legacy_reporting_policies_without_reader_declarations_keep_exact_launch_validation
+    [1, 2, 3, 4].each do |policy|
+      Dir.mktmpdir do |directory|
+        package, entry, host = registration_host(directory)
+        predecessor = make_package(directory, 'predecessor')
+        old = reporting_registration_plan(host, entry, predecessor, policy:, readers: nil)
+        plan = reporting_registration_plan(host, entry, package, policy:, readers: nil)
+        codex = File.realpath(host.send(:active_codex))
+        host.send(:write_registration_marker, entry, codex, old)
+
+        refute(host.send(:registration_restart_required?, [[entry, old]], codex))
+        assert(host.send(:registration_restart_required?, [[entry, plan]], codex))
+        refute(host.send(:valid_reporting_registration_argv?, old.argv + ['-c', 'agents.unowned=1'], entry, predecessor))
+      end
+    end
+  end
+
+  def test_reader_contract_cutover_defers_busy_then_replaces_once_with_exact_marker
+    [false, true].each do |defer_busy|
+      Dir.mktmpdir do |directory|
+        package, entry, host = registration_host(directory)
+        predecessor = make_package(directory, 'predecessor')
+        old = reporting_registration_plan(host, entry, predecessor, readers: [3, 3])
+        plan = reporting_registration_plan(host, entry, package, readers: [4, 4])
+        codex = File.realpath(host.send(:active_codex))
+        host.send(:write_registration_marker, entry, codex, old)
+        marker_path = host.send(:registration_marker_path, entry)
+        original = File.binread(marker_path)
+        host.busy = host.portal_running = true
+
+        if defer_busy
+          refute(host.send(:reconcile_codex_update, defer_busy:))
+        else
+          error = assert_raises(DevWorkspaceHost::Error) { host.send(:reconcile_codex_update, defer_busy:) }
+          assert_includes(error.message, 'waiting for idle sessions')
+        end
+        assert_equal(original, File.binread(marker_path))
+        assert_equal(package, host.send(:pending_codex_update).fetch('package_root'))
+        assert_includes(host.events, [:portal_stopped, 'workspace-portal@example-workspace.service'])
+        assert_includes(host.events, [:portal_started, 'workspace-portal@example-workspace.service'])
+        assert(host.portal_running)
+        refute(host.events.any? { |event| %i[adopted restarted].include?(event.first) })
+
+        host.busy = false
+        assert(host.send(:reconcile_codex_update, defer_busy:))
+        assert_equal(1, host.events.count { |event| event.first == :restarted })
+        assert_nil(host.send(:pending_codex_update))
+        assert_equal(host.send(:registration_marker, entry, codex, plan), host.send(:load_registration_marker, entry))
+        assert(host.send(:marker_matches_plan?, entry, host.send(:load_registration_marker, entry), codex, plan))
+      end
     end
   end
 
@@ -392,7 +510,8 @@ class WorkspaceHostTest < Minitest::Test
   class RegistrationExecStop < StandardError; end
 
   class RegistrationHost < DevWorkspaceHost::Host
-    attr_accessor :responses, :active_override, :before_inventory_write, :fail_marker_verification
+    attr_accessor :responses, :active_override, :before_inventory_write, :fail_marker_verification,
+                  :busy, :portal_running
     attr_reader :events, :helper_invocations, :execution
 
     def initialize(package:, responses:, **options)
@@ -432,18 +551,22 @@ class WorkspaceHostTest < Minitest::Test
 
     def system!(*argv)
       portals = registry.entries.map { |entry| "workspace-portal@#{entry.fetch('name')}.service" }
-      unless argv.length == 4 && argv.take(3) == ['systemctl', '--user', 'stop'] && portals.include?(argv.last)
+      unless argv.length == 4 && argv.take(2) == ['systemctl', '--user'] &&
+             %w[start stop].include?(argv[2]) && portals.include?(argv.last)
         raise DevWorkspaceHost::Error, "unexpected registration fixture command: #{argv.inspect}"
       end
-      @events << [:portal_stopped, argv.last]
+      self.portal_running = argv[2] == 'start'
+      @events << [portal_running ? :portal_started : :portal_stopped, argv.last]
     end
 
     def portal_service_state(_unit)
-      {'ActiveState' => 'inactive', 'MainPID' => '0', 'ControlPID' => '0'}
+      {'ActiveState' => portal_running ? 'active' : 'inactive', 'MainPID' => portal_running ? '123' : '0', 'ControlPID' => '0'}
     end
 
     def quiesce_sessions(**)
       @events << [:quiesced]
+      raise DevWorkspaceHost::Error, 'retained native turn is active' if busy
+
       []
     end
 
@@ -1333,6 +1456,22 @@ class WorkspaceHostTest < Minitest::Test
       'schema' => 1, 'policy' => 1, 'digest' => digest, 'argv' => argv,
       'required_native_child_threads' => argv.empty? ? 0 : 1, 'states' => states
     )
+  end
+
+  def reporting_registration_plan(host, entry, package, policy: 4, readers: [4, 4])
+    path = File.join(package, 'share/workspace-portal/runtime-contract.json')
+    contract = JSON.parse(File.read(path)).merge('workspaceReportingPolicy' => policy, 'runtimeAuthoritySchema' => 2)
+    if readers
+      contract.merge!('codexProviderBindingStateSchema' => readers[0], 'codexRuntimeAuthoritySchema' => readers[1])
+    end
+    File.write(path, JSON.generate(contract))
+    invocation = host.send(:reporting_server_invocation, entry, package:)
+    tools = %w[report_to_lead session_communication monitor_operation].first([policy, 3].min)
+    values = [['command', invocation.first], ['args', invocation.drop(1)], ['required', true], ['enabled_tools', tools]]
+    values.concat(tools.map { |tool| ["tools.#{tool}.approval_mode", 'approve'] })
+    argv = values.flat_map { |key, value| ['-c', "mcp_servers.team_reporting.#{key}=#{JSON.generate(value)}"] }
+    host.responses = {entry.fetch('name') => registration_response(argv:)}
+    host.send(:registration_plan_for, entry, package:)
   end
 
   def registered_state(workspace, package)

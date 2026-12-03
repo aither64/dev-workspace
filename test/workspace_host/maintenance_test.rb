@@ -246,7 +246,10 @@ class WorkspaceHostTest < Minitest::Test
     with_reporting_transition_host(reporting_policy: 4, live_switch_policy: 2) do |host, paths|
       source = host.candidate
       source_contract = DevWorkspaceHost::RUNTIME_CONTRACT.merge('livePackageSwitchPolicy' => 2)
-      File.write(File.join(source, 'share/workspace-portal/runtime-contract.json'), JSON.generate(source_contract))
+      # The initial live comparison keeps the same supported reader contract.
+      [source, File.join(paths.fetch(:root), 'package-two')].each do |package|
+        File.write(File.join(package, 'share/workspace-portal/runtime-contract.json'), JSON.generate(source_contract))
+      end
       host.extend(DevWorkspaceHost::LiveSwitchPolicyTwo)
       assert_equal(0, host.run('workspace-host', ['switch', '--source', paths.fetch(:source)]))
       entry = host.send(:registry).entries.first

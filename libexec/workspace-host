@@ -2013,9 +2013,22 @@ module DevWorkspaceHost
       payload = File.binread(path, 64 * 1024 + 1)
       return nil if payload.bytesize > 64 * 1024
 
-      policy = JSON.parse(payload)['workspaceReportingPolicy']
+      policy = parse_strict_json_object(payload, 'reporting startup contract', 64 * 1024)['workspaceReportingPolicy']
       policy if policy.is_a?(Integer) && [1, 2, 3, 4].include?(policy)
-    rescue JSON::ParserError, SystemCallError
+    rescue Error, SystemCallError
+      nil
+    end
+
+    def reporting_reader_contract(package)
+      path = File.join(package, 'share/workspace-portal/runtime-contract.json')
+      contract = parse_strict_json_object(File.binread(path, 64 * 1024 + 1), 'reporting reader contract', 64 * 1024)
+      binding = contract['codexProviderBindingStateSchema']
+      authority = contract['codexRuntimeAuthoritySchema']
+      return nil unless binding.is_a?(Integer) && [1, 2, 3, 4].include?(binding) &&
+                        authority.is_a?(Integer) && [1, 3, 4].include?(authority)
+
+      [binding, authority]
+    rescue Error, SystemCallError
       nil
     end
 
@@ -2031,9 +2044,7 @@ module DevWorkspaceHost
     def valid_reporting_registration_argv?(argv, entry, package)
       return false unless canonical_absolute_path?(package) && argv.is_a?(Array)
 
-      path = File.join(package, 'share/workspace-portal/runtime-contract.json')
-      contract = File.file?(path) ? JSON.parse(File.binread(path, 64 * 1024)) : {}
-      policy = contract['workspaceReportingPolicy']
+      policy = reporting_startup_policy(package)
       return false unless [1, 2, 3, 4].include?(policy)
 
       tools = ['report_to_lead']
@@ -2260,9 +2271,14 @@ module DevWorkspaceHost
       return false if (old_policy == 4) != (new_policy == 4)
       return true if launch['argv'] == plan.argv
 
-      # Compatible reporting processes resolve the selected profile on every
-      # report. Only their package-dependent executable path may differ. Check
-      # both complete invocations so authority or tool-policy changes still
+      # The retained helper decodes inventory before selected-profile dispatch.
+      # Only matching declared readers can justify a package-path-only change.
+      # Missing legacy declarations retain exact-argv handling above, but cannot
+      # establish reader compatibility with a different package.
+      readers = reporting_reader_contract(launch['package_root'])
+      return false unless readers && readers == reporting_reader_contract(plan.package_root)
+
+      # Check both complete invocations so authority or tool-policy changes still
       # require the ordinary idle restart. Keep the actual launch marker intact.
       entry = marker.fetch('workspace')
       reporting_startup_contract?(launch['package_root']) && reporting_startup_contract?(plan.package_root) &&

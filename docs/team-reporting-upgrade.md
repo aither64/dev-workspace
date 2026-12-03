@@ -12,15 +12,30 @@ Complete review, verification, exact builds and snapshot preparation before
 activation. Keep the normal system-before-profile order and machine reservation.
 
 A package-only MCP command-path change is compatible when both complete
-invocations retain the same reporting policy, authorities and tools. The host
-preserves the actual launch marker and the retained helper dispatches each
-report through the selected profile. A reporting-policy change requires daemon
-replacement even when the native executable is unchanged. When maintenance is
+invocations retain the same reporting policy, authorities, tools and declared
+Codex reader contracts. The relevant runtime-contract fields are
+`codexProviderBindingStateSchema` and `codexRuntimeAuthoritySchema`; the generic
+`runtimeAuthoritySchema` does not establish this compatibility. A helper declaring
+3/3 needs ordinary replacement when the selected package declares 4/4, even if
+the reporting policy and native executable are unchanged. The retained helper
+decodes inventory before dispatching through the selected profile.
+
+Missing, malformed or unsupported reader declarations cannot establish
+compatibility for a command-path change. Legacy startup policies retain their
+exact invocation and tool validation. The host preserves the actual launch
+marker until a real replacement starts with the selected command. A
+reporting-policy change also requires daemon replacement. When maintenance is
 available, the ordinary update uses the pause, interruption and resume workflow
 in [Workspace package updates](workspace-updates.md). Otherwise, reconciliation
 requires idle conversations and defers a busy cutover. Preserve ownership and
 reservation checks on both paths. Browser clients reconnect after replacement;
 provider transitions retain their original policy and forward recovery.
+
+The public `workspace-host reconcile-codex` entry uses that ordinary cutover.
+Busy admission retains the pending target and restores drained portal services
+without replacing the native process. Idle admission performs the replacement
+and verifies its exact launch marker before clearing the pending record. A
+helper reload alone does not replace a retained startup command override.
 
 After cutover, assign bounded checks through the actual lead to retained members
 that were already materialized before the upgrade, then verify a new team.
