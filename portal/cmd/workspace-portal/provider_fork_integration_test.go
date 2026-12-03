@@ -849,9 +849,13 @@ func (f *managedProviderFork) defineUnit(key, name, action string) {
 	f.units[key] = &managedSmokeUnit{name: name, root: f.smoke.root}
 }
 func providerForkSystemctl(parent context.Context, args ...string) ([]byte, error) {
+	return providerForkSystemctlWithOutput(parent, nil, args...)
+}
+func providerForkSystemctlWithOutput(parent context.Context, capture *managedSmokeCommandOutput, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(parent, 6*time.Second)
 	defer cancel()
-	return managedSmokeCommandResult(ctx, exec.CommandContext(ctx, "/run/current-system/sw/bin/systemctl", append([]string{"--user"}, args...)...))
+	data, _, err := managedSmokeRunWithOutput(ctx, exec.CommandContext(ctx, "/run/current-system/sw/bin/systemctl", append([]string{"--user"}, args...)...), capture)
+	return data, err
 }
 func (f *managedProviderFork) systemctlContext(ctx context.Context, args ...string) []byte {
 	f.t.Helper()
@@ -1761,6 +1765,12 @@ func TestManagedProviderForkCLIChildFixture(t *testing.T) {
 		fmt.Fprint(os.Stdout, "private-stdout-canary")
 		fmt.Fprint(os.Stderr, "private-stderr-canary"+creationprogress.Prefix+"{private-stderr-canary")
 		os.Exit(7)
+	case "stderr_overflow", "failure_overflow":
+		fmt.Fprint(os.Stdout, "ordinary stdout\n")
+		_, _ = os.Stderr.Write(bytes.Repeat([]byte("e"), 64*1024+1))
+		if mode == "failure_overflow" {
+			os.Exit(7)
+		}
 	case "limit", "overflow":
 		count := 32 * 1024
 		if mode == "overflow" {
@@ -5034,23 +5044,246 @@ func (f *managedProviderFork) close() {
 	if !accounted {
 		return
 	} // Retain private state/unit definitions for uncertain effects.
+	if err := f.finishUnitFiles(ctx, f.unitFileQuery); err != nil {
+		f.t.Error(managedSmokeFailureText(err))
+		return
+	}
+	_ = os.RemoveAll(f.smoke.root)
+}
+
+func (f *managedProviderFork) unitFileQuery(ctx context.Context, args ...string) ([]byte, error) {
+	unit := f.units["provider"]
+	if unit == nil || !slices.Equal(args, []string{"disable", "--no-reload", unit.name}) {
+		return providerForkSystemctl(ctx, args...)
+	}
+	var output managedSmokeCommandOutput
+	data, err := providerForkSystemctlWithOutput(ctx, &output, args...)
+	if err != nil {
+		f.t.Log("phase=provider_cleanup_evidence outcome=" + f.handoffProviderDisable(unit.name, err, output))
+	}
+	return data, err
+}
+
+type providerForkDisableEvidence struct {
+	Schema       int      `json:"schema"`
+	Phase        string   `json:"phase"`
+	Executable   string   `json:"executable"`
+	Args         []string `json:"args"`
+	Unit         string   `json:"unit"`
+	Failure      string   `json:"failure"`
+	OutputStatus string   `json:"outputStatus"`
+	Stdout       *[]byte  `json:"stdout,omitempty"`
+	Stderr       *[]byte  `json:"stderr,omitempty"`
+}
+
+func (f *managedProviderFork) handoffProviderDisable(unit string, failure error, output managedSmokeCommandOutput) string {
+	if failure == nil {
+		return "not_needed"
+	}
+	directory := os.Getenv("MANAGED_PROVIDER_NATIVE_EVIDENCE_DIR")
+	info, err := os.Lstat(directory)
+	if err != nil || !filepath.IsAbs(directory) || filepath.Clean(directory) != directory || !info.IsDir() || info.Mode().Perm() != 0700 || f.hard == nil || managedSmokeExpired(f.hard) != nil {
+		return "unavailable"
+	}
+	owner, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || int(owner.Uid) != os.Geteuid() {
+		return "unavailable"
+	}
+	evidence := providerForkDisableEvidence{Schema: 1, Phase: "provider_unit_disable_joined_output", Executable: output.executable, Args: output.args, Unit: unit, Failure: managedSmokeFailureText(failure), OutputStatus: "unavailable_unobserved"}
+	if output.overflow {
+		evidence.OutputStatus = "unavailable_overflow"
+	} else if output.observed {
+		stdout, stderr := append([]byte{}, output.stdout...), append([]byte{}, output.stderr...)
+		evidence.OutputStatus, evidence.Stdout, evidence.Stderr = "retained", &stdout, &stderr
+	}
+	data, err := json.Marshal(evidence)
+	if err != nil || len(data) > providerForkSettingsEvidenceLimit || managedSmokeExpired(f.hard) != nil || providerForkWriteFirstPrivate(filepath.Join(directory, "provider-disable.json"), data) != nil {
+		return "unavailable"
+	}
+	return "available"
+}
+
+func (f *managedProviderFork) finishUnitFiles(ctx context.Context, query func(context.Context, ...string) ([]byte, error)) error {
 	if unit := f.units["provider"]; unit != nil {
-		if _, err := providerForkSystemctl(ctx, "disable", unit.name); err != nil {
-			f.t.Error("phase=provider_cleanup result=unaccounted")
-			return
+		if _, err := query(ctx, "disable", "--no-reload", unit.name); err != nil {
+			return managedSmokeFailure("phase=provider_cleanup result=unaccounted " + managedSmokeFailureText(err))
 		}
 	}
 	for _, path := range f.unitFiles {
 		if err := os.Remove(path); err != nil {
-			f.t.Error("phase=provider_cleanup result=unaccounted")
-			return
+			return managedSmokeFailure("phase=provider_cleanup result=unaccounted")
 		}
 	}
 	if len(f.unitFiles) > 0 {
-		if _, err := providerForkSystemctl(ctx, "daemon-reload"); err != nil {
-			f.t.Error("phase=provider_cleanup result=unaccounted")
-			return
+		if _, err := query(ctx, "daemon-reload"); err != nil {
+			return managedSmokeFailure("phase=provider_cleanup result=unaccounted")
 		}
 	}
-	_ = os.RemoveAll(f.smoke.root)
+	return nil
+}
+
+func TestManagedProviderForkUnitFileCleanup(t *testing.T) {
+	const canary = "private-unit-error-must-not-be-logged"
+	const facts = "cutoff=active context=active elapsed_ms=1 process=exited exit=1 signal=0 result=run_failed wait_delay=false overflow=false"
+	for _, tc := range []struct {
+		name, failedAction, evidence string
+		failure                      error
+	}{
+		{name: "success"},
+		{name: "disable-facts", failedAction: "disable", evidence: facts, failure: managedSmokeFailure(facts)},
+		{name: "disable-opaque", failedAction: "disable", evidence: "result=unavailable", failure: errors.New(canary)},
+		{name: "final-reload", failedAction: "daemon-reload", failure: errors.New(canary)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			files := []string{filepath.Join(root, "provider.service"), filepath.Join(root, "native.service")}
+			for _, path := range files {
+				managedSmokeWrite(t, path, "owned fixture unit", 0600)
+			}
+			f := &managedProviderFork{units: map[string]*managedSmokeUnit{"provider": {name: "fixture.service"}}, unitFiles: files}
+			ctx := context.Background()
+			var calls [][]string
+			err := f.finishUnitFiles(ctx, func(got context.Context, args ...string) ([]byte, error) {
+				if got != ctx {
+					t.Fatal("unit-file cleanup changed its context")
+				}
+				calls = append(calls, append([]string(nil), args...))
+				for _, path := range files {
+					_, err := os.Stat(path)
+					if args[0] == "disable" && err != nil || args[0] == "daemon-reload" && !os.IsNotExist(err) {
+						t.Fatal("unit-file removal crossed its disable/reload boundary")
+					}
+				}
+				if args[0] == tc.failedAction {
+					return nil, tc.failure
+				}
+				return nil, nil
+			})
+			want := [][]string{{"disable", "--no-reload", "fixture.service"}}
+			if tc.failedAction != "disable" {
+				want = append(want, []string{"daemon-reload"})
+			}
+			if !reflect.DeepEqual(calls, want) || (err != nil) != (tc.failure != nil) {
+				t.Fatal("unit-file cleanup changed its sequence or swallowed a failure")
+			}
+			if err != nil {
+				text := managedSmokeFailureText(err)
+				if !strings.HasPrefix(text, "phase=provider_cleanup result=unaccounted") || strings.Contains(text, canary) || tc.evidence != "" && !strings.Contains(text, tc.evidence) {
+					t.Fatal("unit-file cleanup lost safe failure facts or exposed private text")
+				}
+			}
+			for _, path := range files {
+				_, statErr := os.Stat(path)
+				if tc.failedAction == "disable" && statErr != nil || tc.failedAction != "disable" && !os.IsNotExist(statErr) {
+					t.Fatal("failed disable did not retain owned unit files")
+				}
+			}
+		})
+	}
+}
+
+func TestManagedProviderForkDisableEvidence(t *testing.T) {
+	const unit = "private-unit-canary.service"
+	commandFor := func(t *testing.T, ctx context.Context, mode string) *exec.Cmd {
+		t.Helper()
+		dir := t.TempDir()
+		command := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestManagedProviderForkCLIChildFixture$", "--", "--user", "disable", "--no-reload", unit)
+		command.Dir = dir
+		command.Env = append(os.Environ(), creationprogress.Environment+"=0", "MANAGED_PROVIDER_CLI_FIXTURE="+mode, "MANAGED_PROVIDER_CLI_CWD="+dir, "MANAGED_PROVIDER_CLI_OPTIONS=0", "MANAGED_PROVIDER_CLI_ARGS="+strings.Join(command.Args[3:], "\n"), "GORACE="+os.Getenv("GORACE")+" atexit_sleep_ms=0")
+		return command
+	}
+	for _, mode := range []string{"failure", "failure_overflow", "success", "limit", "overflow", "stderr_overflow", "unstarted"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if mode == "unstarted" {
+				cancel()
+			}
+			plain := commandFor(t, ctx, mode)
+			oldOutput, _, oldErr := managedSmokeRun(ctx, plain)
+			command := commandFor(t, ctx, mode)
+			var captured managedSmokeCommandOutput
+			output, facts, err := managedSmokeRunWithOutput(ctx, command, &captured)
+			failed := mode == "failure" || mode == "failure_overflow" || mode == "unstarted"
+			if (err != nil) != failed || (oldErr != nil) != failed || !bytes.Equal(output, oldOutput) || command.WaitDelay != 2*time.Second || captured.observed != (mode != "unstarted") {
+				t.Fatal("optional output capture changed the original command outcome or join facts")
+			}
+			if captured.executable != command.Path || !slices.Equal(captured.args, command.Args[1:]) || strings.Contains(facts, "canary") || strings.Contains(managedSmokeFailureText(err), "canary") {
+				t.Fatal("command capture lost invocation binding or leaked private output")
+			}
+			if captured.overflow != (mode == "failure_overflow" || mode == "overflow" || mode == "stderr_overflow") {
+				t.Fatal("capture changed its per-stream or combined output boundary")
+			}
+			if mode == "failure" && (!strings.Contains(facts, "process=exited exit=7") || string(captured.stdout) != "private-stdout-canary" || string(captured.stderr) != "private-stderr-canary"+creationprogress.Prefix+"{private-stderr-canary") {
+				t.Fatal("unknown refusal did not retain both actual joined streams")
+			}
+			directory := t.TempDir()
+			if os.Chmod(directory, 0700) != nil {
+				t.Fatal("private evidence directory unavailable")
+			}
+			t.Setenv("MANAGED_PROVIDER_NATIVE_EVIDENCE_DIR", directory)
+			f := &managedProviderFork{hard: context.Background()}
+			outcome := f.handoffProviderDisable(unit, err, captured)
+			path := filepath.Join(directory, "provider-disable.json")
+			if !failed {
+				if _, statErr := os.Lstat(path); outcome != "not_needed" || !os.IsNotExist(statErr) {
+					t.Fatal("successful command published failure evidence")
+				}
+				if mode == "stderr_overflow" && !captured.overflow {
+					t.Fatal("diagnostic stderr overflow was not observed independently of success")
+				}
+				return
+			}
+			data, readErr := os.ReadFile(path)
+			info, statErr := os.Stat(path)
+			var evidence providerForkDisableEvidence
+			if outcome != "available" || readErr != nil || statErr != nil || info.Mode().Perm() != 0600 || len(data) > providerForkSettingsEvidenceLimit || json.Unmarshal(data, &evidence) != nil || evidence.Schema != 1 || evidence.Phase != "provider_unit_disable_joined_output" || evidence.Executable != command.Path || !slices.Equal(evidence.Args, command.Args[1:]) || evidence.Unit != unit || evidence.Failure != managedSmokeFailureText(err) {
+				t.Fatal("private systemctl evidence lost its actual invocation or failure binding")
+			}
+			status := "retained"
+			if mode == "failure_overflow" {
+				status = "unavailable_overflow"
+			} else if mode == "unstarted" {
+				status = "unavailable_unobserved"
+			}
+			if evidence.OutputStatus != status {
+				t.Fatal("private evidence misrepresented output availability")
+			}
+			if status == "retained" {
+				if evidence.Stdout == nil || evidence.Stderr == nil || !bytes.Equal(*evidence.Stdout, captured.stdout) || !bytes.Equal(*evidence.Stderr, captured.stderr) {
+					t.Fatal("private evidence did not preserve the joined refusal")
+				}
+			} else if evidence.Stdout != nil || evidence.Stderr != nil {
+				t.Fatal("unobserved or overflowing output was represented as complete")
+			}
+			if f.handoffProviderDisable(unit, err, captured) != "unavailable" {
+				t.Fatal("private evidence was overwritten")
+			}
+			after, _ := os.ReadFile(path)
+			if !bytes.Equal(data, after) {
+				t.Fatal("first private evidence changed")
+			}
+		})
+	}
+	for _, mode := range []string{"missing", "expired"} {
+		t.Run(mode, func(t *testing.T) {
+			directory := t.TempDir()
+			if os.Chmod(directory, 0700) != nil {
+				t.Fatal("private evidence directory unavailable")
+			}
+			hard, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if mode == "missing" {
+				directory = filepath.Join(directory, "absent")
+			} else {
+				cancel()
+			}
+			t.Setenv("MANAGED_PROVIDER_NATIVE_EVIDENCE_DIR", directory)
+			f := &managedProviderFork{hard: hard}
+			outcome := f.handoffProviderDisable(unit, errors.New("private-error-canary"), managedSmokeCommandOutput{observed: true})
+			if _, err := os.Lstat(filepath.Join(directory, "provider-disable.json")); outcome != "unavailable" || !os.IsNotExist(err) {
+				t.Fatal("missing or expired evidence sink admitted publication")
+			}
+		})
+	}
 }

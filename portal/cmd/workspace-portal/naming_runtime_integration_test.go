@@ -367,9 +367,24 @@ func managedSmokeCommandResult(ctx context.Context, command *exec.Cmd) ([]byte, 
 }
 
 func managedSmokeRun(ctx context.Context, command *exec.Cmd) ([]byte, string, error) {
+	return managedSmokeRunWithOutput(ctx, command, nil)
+}
+
+type managedSmokeCommandOutput struct {
+	executable     string
+	args           []string
+	observed       bool
+	stdout, stderr []byte
+	overflow       bool
+}
+
+func managedSmokeRunWithOutput(ctx context.Context, command *exec.Cmd, capture *managedSmokeCommandOutput) ([]byte, string, error) {
 	command.WaitDelay = 2 * time.Second
-	var output managedSmokeOutput
+	var output, stderr managedSmokeOutput
 	command.Stdout, command.Stderr = &output, io.Discard
+	if capture != nil {
+		command.Stderr = &stderr
+	}
 	started := time.Now()
 	// Do not start even a read-only control command after its owner has expired.
 	err := managedSmokeExpired(ctx)
@@ -378,6 +393,16 @@ func managedSmokeRun(ctx context.Context, command *exec.Cmd) ([]byte, string, er
 	}
 	contextErr, elapsed := ctx.Err(), time.Since(started)
 	facts := fmt.Sprintf("cutoff=%s %s", managedSmokeContextResult(managedSmokeExpired(ctx)), managedSmokeCommandFailure(contextErr, elapsed, command, err, output.overflow))
+	if capture != nil {
+		// Run has joined its stream writers. WaitDelay can close incomplete
+		// pipes, so it cannot establish complete empty or truncated output.
+		*capture = managedSmokeCommandOutput{
+			executable: command.Path, args: append([]string(nil), command.Args[1:]...),
+			observed: command.ProcessState != nil && !errors.Is(err, exec.ErrWaitDelay),
+			stdout:   append([]byte{}, output.data...), stderr: append([]byte{}, stderr.data...),
+			overflow: output.overflow || stderr.overflow || len(output.data)+len(stderr.data) > 64*1024,
+		}
+	}
 	if err != nil || managedSmokeExpired(ctx) != nil || output.overflow {
 		return nil, facts, managedSmokeFailure(facts)
 	}
