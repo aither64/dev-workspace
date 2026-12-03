@@ -165,9 +165,18 @@ module DevWorkspaceHost
         environment.merge!('DEV_WORKSPACES_STATE' => @state, 'DEV_WORKSPACE_NAME' => entry.fetch('name'), 'DEV_WORKSPACES_PROFILE' => @profile)
         output = capture_env!(environment, File.join(preselection_session_package, 'bin/workspace-portal'), *args)
         raise Error, 'fork helper acknowledgement exceeds bounds' if output.bytesize > 4096
-        result = ProviderBindings.parse(output, 4096, {'schema' => Integer, 'operationId' => String, 'verified' => :bool})
-        raise Error, 'fork helper acknowledgement changed' unless result['schema'] == 1 && result['operationId'] == operation['id'] && result['verified']
-        result
+        base = {'schema' => Integer, 'operationId' => String, 'verified' => :bool}
+        result = ProviderBindings.parse(output, 4096, base.merge('previousStateDigest?' => String, 'reason?' => String))
+        raise Error, 'fork helper acknowledgement changed' unless result['schema'] == 1 && result['operationId'] == operation['id']
+        if result['verified']
+          ProviderBindings.shape!(result, base)
+          result
+        else
+          ProviderBindings.shape!(result, base.merge('previousStateDigest' => String, 'reason' => String))
+          raise Error, 'fork capture readiness proof changed' unless ProviderBindings.digest?(result['previousStateDigest']) &&
+            %w[source_active source_unproved source_queued].include?(result['reason'])
+          provider_fork_capture_wait(entry, operation, result)
+        end
       end
     rescue StandardError
       provider_fork_restore_canceled(entry, operation)
@@ -179,6 +188,38 @@ module DevWorkspaceHost
         end
       end
       raise
+    end
+
+    # This observation is not a reservation or native result. Only the exact
+    # still-waiting request may receive feedback; newer work retains authority.
+    def provider_fork_capture_wait(entry, operation, result)
+      provider_locked(entry) do
+        state = provider_state(entry)
+        current = state['operation']
+        raw = read_private_json_file!(provider_state_path(entry), 'fork provider state', maximum: ProviderBindings::STATE_LIMIT)
+        next unless current == operation && current['phase'] == 'waiting' && !current['cancelRequested'] &&
+          Digest::SHA256.hexdigest(raw) == result['previousStateDigest']
+        path = File.join(provider_directory(entry), "#{current.fetch('id')}.snapshot.json")
+        raise Error, 'fork capture waiting path changed' unless current['snapshot'] == path
+        retained = ['', '.journal', '.verified', '.evidence', '.terminals', '.progress', '.settings-mismatch.json'].any? do |suffix|
+          begin
+            File.lstat(path + suffix)
+            true
+          rescue Errno::ENOENT
+            false
+          end
+        end
+        next if retained
+        current['stage'] = 'draining'
+        current['blockers'] = [{
+          'source_active' => 'Waiting for source work to finish.',
+          'source_unproved' => 'Source readiness could not be verified. The provider switch is held.',
+          'source_queued' => 'Waiting for queued work to finish. The switch has not moved or removed it.'
+        }.fetch(result['reason'])]
+        current['updatedAt'] = Time.now.utc.iso8601
+        provider_write_state(entry, state)
+      end
+      nil
     end
 
     def provider_fork_restore_canceled(entry, operation)

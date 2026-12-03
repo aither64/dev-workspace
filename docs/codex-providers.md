@@ -509,6 +509,16 @@ receipt, then the worker freezes the affected roots under creation ownership.
 The package-internal Go owner captures the accepted source under runtime and team
 locks before synchronous Ruby callbacks publish reservation, intent and commit.
 Retries consume that exact snapshot; missing evidence after reservation refuses.
+Before a snapshot exists, the worker waits for active source work to finish.
+If it can read native state but cannot verify source readiness, it holds the
+switch and shows the reason. The existing worker loop rechecks readiness for
+the same request. This status does not mean the provider has changed.
+A concurrent cancellation or newer operation takes precedence. Malformed state,
+identity mismatches and transport errors remain errors. A retained snapshot or
+native intent requires the original recovery path.
+Queued source work also blocks the switch until the queue is empty. The switch
+does not start, move or remove queued items. The worker rechecks the queue in its
+existing loop; work queued behind a failed provider may remain blocked.
 Same-provider selections keep current native IDs when their model/effort is
 unchanged. Schema-4 requests advance the selection/binding revision.
 Existing legacy and `scoped-v1` recovery retain their original engines.

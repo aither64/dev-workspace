@@ -8,6 +8,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -142,15 +143,32 @@ func TestWorkerProviderSnapshotRejectsReplacedIdentity(t *testing.T) {
 }
 
 func TestManualWorkerSwitchRequiresExactTerminalFailure(t *testing.T) {
-	for _, fault := range []string{"none", "unproved-system-error", "newer-turn", "unresolved-submission"} {
+	for _, fault := range []string{"none", "none-cyber", "none-usage", "none-transient", "none-capacity", "none-unknown", "unproved-system-error", "newer-turn", "unresolved-submission"} {
 		t.Run(fault, func(t *testing.T) {
 			f := workerForkFixture(t, "pool", "", false)
+			f.rawErrorInfo = manualProviderErrors[strings.TrimPrefix(fault, "none-")]
 			f.failedSource = true
+			leadBefore := f.state.Bindings["one"].Conversations["one"]
+			if f.rawErrorInfo != nil {
+				f.busy = "one"
+			}
 			p := f.source.Participants[0]
 			if err := captureProviderForkThread(context.Background(), f.client, &p, p.Current.Provider); err != nil {
 				t.Fatal(err)
 			}
 			f.source.Participants[0] = p
+			if f.rawErrorInfo != nil {
+				state, err := f.client.Client.ReadTurnState(context.Background(), p.Thread.ID)
+				var turn struct {
+					Error map[string]any `json:"error"`
+				}
+				if err != nil || !state.IsLoadedFailedTurn(state.LatestTurnID) || state.TerminalFailure == nil || state.TerminalFailure.Message != "synthetic provider error" || len(p.History.Turns) != 1 || json.Unmarshal(p.History.Turns[0], &turn) != nil || !reflect.DeepEqual(turn.Error, map[string]any{"message": "synthetic provider error", "codexErrorInfo": f.rawErrorInfo}) {
+					t.Fatalf("manual worker lost actual raw failed-turn projection/history: %v", err)
+				}
+				if code, ok := f.rawErrorInfo.(string); ok && state.TerminalFailure.Code != code {
+					t.Fatal("raw error discriminator changed")
+				}
+			}
 			if err := providerAtomicJSON(f.path, f.source); err != nil {
 				t.Fatal(err)
 			}
@@ -165,9 +183,12 @@ func TestManualWorkerSwitchRequiresExactTerminalFailure(t *testing.T) {
 				}
 			}
 			err := f.run()
-			if fault == "none" {
+			if fault == "none" || strings.HasPrefix(fault, "none-") {
 				if err != nil || f.forkRequests != 1 {
 					t.Fatalf("terminal failed source refused: %v", err)
+				}
+				if f.rawErrorInfo != nil && (f.source.State.Operation.Automatic != nil || f.state.Operation.ID != f.source.OperationID || f.state.Operation.Phase != "applied" || f.state.Bindings["one"].Conversations["one"] != leadBefore || f.state.Active != "openai" || len(f.state.Sessions) != 0) {
+					t.Fatal("manual provider error required enrollment or changed worker scope")
 				}
 			} else if err == nil || f.forkRequests != 0 {
 				t.Fatalf("unsafe failure proof admitted: err=%v forks=%d", err, f.forkRequests)

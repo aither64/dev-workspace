@@ -69,6 +69,10 @@ test("worker feedback names all-worker and exact-worker scope and never implies 
   assert.match(providerOperationText({phase:"waiting",target:"openai",session:"one",worker:"implementer0"},catalog.providers),/implementer0 in session one/);
   assert.match(workerProviderOperationText({state:"recovery_required"}),/recovery.*accepted switch/);
   assert.match(workerProviderOperationText({state:"failed",reason:"operation_superseded"}),/later provider request.*current selection/);
+  const held = providerOperationText({phase:"waiting",stage:"draining",target:"pool",blockers:["Source readiness could not be verified. The provider switch is held."]},catalog.providers);
+  assert.match(held,/Waiting for source readiness/);
+  assert.match(held,/switch is held/);
+  assert.doesNotMatch(held,/Request accepted|now uses/);
 });
 
 test("the shipped settings popup switches a worker without resaving or defaulting its settings", async () => {

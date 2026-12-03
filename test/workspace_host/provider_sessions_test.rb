@@ -59,6 +59,95 @@ class ForkProviderTestHost < ScopedProviderTestHost
 end
 
 class WorkspaceHostTest
+  def test_fork_capture_readiness_updates_only_the_exact_unstarted_operation
+    [1, 2].each do |version|
+      %w[active unproved queued stale-digest changed-operation changed-request canceled advanced snapshot journal verified evidence terminals progress settings].each do |mode|
+        with_fork_provider(version:) do |host, entry, operation, path, _digest, source|
+          File.unlink(path)
+          provider_session_fixture(host, entry, 'one', 'root-one')
+          host.define_singleton_method(:provider_thread_environment) { |*| {} }
+          expected = nil
+          test = self
+          host.define_singleton_method(:capture_env!) do |*|
+            state = provider_state(entry)
+            raw = File.binread(provider_state_path(entry))
+            result = {'schema' => 1, 'operationId' => operation, 'verified' => false,
+              'previousStateDigest' => Digest::SHA256.hexdigest(raw), 'reason' => {'unproved' => 'source_unproved', 'queued' => 'source_queued'}.fetch(mode, 'source_active')}
+            test.assert_equal(File::LOCK_SH, lock_modes.last)
+            File.open(File.join(provider_directory(entry), 'fork-worker.lock'), File::RDWR) do |probe|
+              test.refute(probe.flock(File::LOCK_EX | File::LOCK_NB), 'capture lost worker ownership')
+            end
+            case mode
+            when 'stale-digest' then result['previousStateDigest'] = 'f' * 64
+            when 'changed-operation'
+              state['operation']['id'] = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+              provider_write_state(entry, state)
+            when 'changed-request'
+              state['operation']['target'] = 'openai'
+              provider_write_state(entry, state)
+            when 'canceled'
+              atomic_private_file(File.join(provider_directory(entry), operation + '.control.json'), JSON.generate('operation' => operation, 'cancelRequested' => true))
+            when 'advanced'
+              state['operation'].merge!('phase' => 'applying', 'stage' => 'preparing')
+              state.merge!('schema' => 4, 'workers' => {}, 'bindings' => {}, 'bindingRevision' => 1) if version == 2
+              provider_write_state(entry, state)
+            when 'snapshot' then atomic_private_file(path, JSON.generate(source))
+            when 'journal', 'verified', 'evidence', 'terminals', 'progress', 'settings'
+              suffix = mode == 'settings' ? '.settings-mismatch.json' : '.' + mode
+              atomic_private_file(path + suffix, '{}')
+            end
+            expected = File.binread(provider_state_path(entry))
+            JSON.generate(result)
+          end
+          catch(:worker_stopped) { host.send(:run_provider_worker, [entry.fetch('name')]) }
+          raw = File.binread(host.send(:provider_state_path, entry))
+          if %w[active unproved queued].include?(mode)
+            current = host.send(:provider_state, entry).fetch('operation')
+            assert_equal([operation, 'waiting', 'draining'], current.values_at('id', 'phase', 'stage'), mode)
+            assert_equal(source.fetch('state').fetch('operation')['createdAt'], current['createdAt'])
+            assert_equal(source.fetch('state').fetch('operation')['roots'], current['roots'])
+            assert_equal(1, current['blockers'].length)
+            assert_match({'unproved' => /held/, 'queued' => /queue/}.fetch(mode, /work to finish/), current['blockers'].first)
+            refute_equal('2026-11-25T00:00:00Z', current['updatedAt'])
+            assert_empty(Dir[path + '*'])
+          else
+            assert_equal(expected, raw, "stale capture overwrote #{mode} fork-v#{version}")
+          end
+        end
+      end
+    end
+  end
+
+  def test_fork_capture_readiness_does_not_swallow_invalid_results_or_helper_errors
+    %w[error invalid-json wrong-operation missing-digest unknown-reason extra-field success-extra-field oversized].each do |mode|
+      with_fork_provider do |host, entry, operation, path|
+        File.unlink(path)
+        provider_session_fixture(host, entry, 'one', 'root-one')
+        host.define_singleton_method(:provider_thread_environment) { |*| {} }
+        expected = nil
+        host.define_singleton_method(:capture_env!) do |*|
+          expected = File.binread(provider_state_path(entry))
+          raise DevWorkspaceHost::Error, 'fork source has unproved native execution state' if mode == 'error'
+          result = {'schema' => 1, 'operationId' => operation, 'verified' => false,
+            'previousStateDigest' => Digest::SHA256.hexdigest(expected), 'reason' => 'source_active'}
+          case mode
+          when 'invalid-json' then return '{'
+          when 'wrong-operation' then result['operationId'] = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+          when 'missing-digest' then result.delete('previousStateDigest')
+          when 'unknown-reason' then result['reason'] = 'arbitrary_private_error'
+          when 'extra-field' then result['thread'] = 'private-thread'
+          when 'success-extra-field' then result['verified'] = true
+          when 'oversized' then return ' ' * 4097
+          end
+          JSON.generate(result)
+        end
+        assert_raises(StandardError, mode) { host.send(:run_provider_worker, [entry.fetch('name')]) }
+        assert_equal(expected, File.binread(host.send(:provider_state_path, entry)), mode)
+        assert_empty(Dir[path + '*'])
+      end
+    end
+  end
+
   def with_fork_provider(version: 1, selection_only: false)
     with_scoped_provider_host(host_class: ForkProviderTestHost) do |host, entry|
       operation = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'

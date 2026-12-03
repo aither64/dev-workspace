@@ -240,6 +240,8 @@ func TestScopedProviderSwitchKeepsOtherSessionsAndRecoversLostCloseReply(t *test
 // and team locks, real strict journal codec and real R1 collective constructor.
 // The host callbacks themselves are tested separately by the Ruby writer suite.
 type forkProviderFixture struct {
+	queueMode                                   string
+	queueReads                                  int
 	t                                           *testing.T
 	root, authority, path                       string
 	source                                      providerForkSnapshot
@@ -253,6 +255,7 @@ type forkProviderFixture struct {
 	fault, busy, childReadFailure               string
 	targetProvider, targetModel, targetEffort   string
 	failedSource, unprovedFailure, newerHistory bool
+	rawErrorInfo                                any
 	observedSettings                            map[string]any
 	childSettings                               map[string]any
 	settingsUpdates                             []map[string]any
@@ -263,6 +266,14 @@ type forkProviderFixture struct {
 	reserved, firstAcknowledged                 bool
 	names                                       map[string]string
 	crossProcess                                bool
+}
+
+var manualProviderErrors = map[string]any{
+	"cyber":     "cyberPolicy",
+	"usage":     "usageLimitExceeded",
+	"transient": map[string]any{"httpConnectionFailed": map[string]any{}},
+	"capacity":  "serverOverloaded",
+	"unknown":   "futureProviderError",
 }
 
 func newForkProviderFixture(t *testing.T) *forkProviderFixture {
@@ -375,6 +386,12 @@ func newForkProviderFixtureSettings(t *testing.T, settings map[string]any, membe
 				}
 
 				result = map[string]any{"thread": map[string]any{"id": id, "cwd": cwd, "source": source, "path": filepath.Join(f.root, id+".jsonl"), "status": map[string]any{"type": status}, "model": "fixture-model", "reasoningEffort": "low", "ephemeral": false, "modelProvider": provider, "historyMode": "paginated", "name": "retained title", "forkedFromId": base}}
+				if status == "active" && f.fault != "malformed-source-status" {
+					result.(map[string]any)["thread"].(map[string]any)["status"].(map[string]any)["activeFlags"] = []any{}
+				}
+				if f.fault == "source-cwd" && id == "one" {
+					result.(map[string]any)["thread"].(map[string]any)["cwd"] = f.root
+				}
 				if strings.HasPrefix(f.fault, "title") && strings.HasSuffix(id, "-child") {
 					name := f.names[id]
 					if name == "" {
@@ -517,11 +534,28 @@ func newForkProviderFixtureSettings(t *testing.T, settings map[string]any, membe
 				if f.newerHistory && id == settingsSource {
 					turn = "newer-turn"
 				}
-				result = map[string]any{"data": []any{map[string]any{"id": turn, "status": status}}}
+				row := map[string]any{"id": turn, "status": status}
+				if status == "failed" && f.rawErrorInfo != nil {
+					row["error"] = map[string]any{"message": "synthetic provider error", "codexErrorInfo": f.rawErrorInfo}
+				}
+				result = map[string]any{"data": []any{row}}
 			case "thread/items/list":
 				result = map[string]any{"data": []any{map[string]any{"id": "retained-item", "type": "userMessage"}}}
 			case "thread/queue/list":
 				result = map[string]any{"data": []any{}}
+				if id == settingsSource {
+					f.queueReads++
+					switch f.queueMode {
+					case "rpc":
+						rpcError = "synthetic queue read refusal"
+					case "malformed":
+						result = map[string]any{"data": []any{map[string]any{"id": "queue-one"}}}
+					case "queued", "late":
+						if f.queueMode == "queued" || f.queueReads > 1 {
+							result = map[string]any{"data": []any{map[string]any{"id": "queue-one", "clientUserMessageId": "queued-client-one", "input": []any{map[string]any{"type": "text", "text": "synthetic queued work"}}}}}
+						}
+					}
+				}
 			case "thread/goal/get":
 				result = map[string]any{"goal": nil}
 			case "thread/loaded/list":
@@ -1672,6 +1706,70 @@ func TestProviderForkSettingsDiagnostic(t *testing.T) {
 	})
 }
 
+func TestProviderForkCaptureReadiness(t *testing.T) {
+	for _, mode := range []string{"active", "unproved", "idle", "failed", "malformed", "identity", "rpc", "queue-idle", "queue-failed", "queue-malformed", "queue-rpc", "queue-late", "queue-saved"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newForkProviderFixture(t)
+			switch mode {
+			case "active", "malformed", "identity":
+				f.busy = "one"
+			case "unproved", "failed":
+				f.failedSource = true
+				f.unprovedFailure = mode == "unproved"
+			case "rpc":
+				f.childReadFailure = "one"
+			}
+			if mode == "malformed" {
+				f.fault = "malformed-source-status"
+			}
+			if mode == "identity" {
+				f.fault = "source-cwd"
+			}
+			if strings.HasPrefix(mode, "queue-") {
+				f.queueReads = 0
+				f.queueMode = strings.TrimPrefix(mode, "queue-")
+				if mode == "queue-idle" || mode == "queue-failed" || mode == "queue-saved" {
+					f.queueMode = "queued"
+				}
+				f.failedSource = mode == "queue-failed"
+			}
+			err := requireProviderForkIdle(context.Background(), f.client, f.source.Participants[0].Thread)
+			if mode == "queue-saved" {
+				before, readErr := os.ReadFile(f.path)
+				if readErr != nil {
+					t.Fatal(readErr)
+				}
+				err = f.run()
+				after, readErr := os.ReadFile(f.path)
+				if err == nil || readErr != nil || !bytes.Equal(before, after) || f.forkRequests != 0 {
+					t.Fatal("saved queue refusal changed source or dispatched native work")
+				}
+				return
+			}
+			var readiness *providerForkCaptureReadiness
+			waiting := errors.As(err, &readiness)
+			if mode == "active" || mode == "unproved" || mode == "queue-idle" || mode == "queue-failed" {
+				want := map[string]string{"active": "source_active", "unproved": "source_unproved", "queue-idle": "source_queued", "queue-failed": "source_queued"}[mode]
+				if !waiting || readiness.Reason != want {
+					t.Fatalf("wrong capture disposition: %v", err)
+				}
+			} else if mode == "idle" || mode == "failed" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || waiting {
+				t.Fatal("generic refusal became capture waiting")
+			}
+			if mode == "queue-late" && f.queueReads < 2 {
+				t.Fatal("combined idle lost its second queue observation")
+			}
+			if f.forkRequests != 0 {
+				t.Fatal("readiness observation forked")
+			}
+		})
+	}
+}
+
 func TestProviderForkCommandProcess(t *testing.T) {
 	if os.Getenv("DEV_WORKSPACE_TEST_FORK_COMMAND") != "1" {
 		return
@@ -1694,9 +1792,10 @@ func TestProviderForkCommandProcess(t *testing.T) {
 // A real Ruby parent owns worker/package admission while this already-compiled
 // Go command invokes the exact copied package's real Ruby write dispatcher.
 func TestProviderForkHostComposition(t *testing.T) {
-	for _, fault := range []string{"public", "none", "go-projectors", "go-continuation", "go-conflicting-child", "reserve-lost", "reserve-changed", "reserve-canceled", "reserve-unrelated", "intent-lost", "intent-journal-crash", "commit-lost", "commit-stderr-closed", "cancel-first", "intent-first", "capability-off", "capability-wrong"} {
+	for _, fault := range []string{"public", "public-active-idle", "public-active-failed", "public-unproved-failed", "public-queued-idle", "public-queued-failed", "public-active-failed-cyber", "public-active-failed-usage", "public-active-failed-transient", "public-active-failed-capacity", "public-active-failed-unknown", "none", "go-projectors", "go-continuation", "go-conflicting-child", "reserve-lost", "reserve-changed", "reserve-canceled", "reserve-unrelated", "intent-lost", "intent-journal-crash", "commit-lost", "commit-stderr-closed", "cancel-first", "intent-first", "capability-off", "capability-wrong"} {
 		t.Run(fault, func(t *testing.T) {
 			f := newForkProviderFixture(t)
+			f.rawErrorInfo = manualProviderErrors[strings.TrimPrefix(fault, "public-active-failed-")]
 			f.crossProcess = true
 			for _, dir := range []string{"repos", "worktrees"} {
 				if err := os.MkdirAll(filepath.Join(f.root, dir), 0700); err != nil {
@@ -1980,7 +2079,7 @@ puts [a['tmux_session_id'],a['slug'],'1',a['slug'],a['workspace'],a['slug'],a['t
 			if err := providerAtomicJSON(f.path, f.source); err != nil {
 				t.Fatal(err)
 			}
-			if fault == "public" {
+			if strings.HasPrefix(fault, "public") {
 				if err := os.Remove(f.path); err != nil {
 					t.Fatal(err)
 				}
@@ -2010,11 +2109,11 @@ class PublicForkEntry < DevWorkspaceHost::Host
  end
  def provider_worker_pause = throw(:worker_stopped)
 end
-h=ENV['FORK_TEST_FAULT']=='public' ? PublicForkEntry.new : DevWorkspaceHost::Host.new
+h=ENV['FORK_TEST_FAULT'].start_with?('public') ? PublicForkEntry.new : DevWorkspaceHost::Host.new
 registry=h.send(:registry)
 registry.register(name:name,root:root,hostname:'fixture.example.test',aliases:[],replace:false) unless registry.find(name)
 entry=registry.find(name)
-if ENV['FORK_TEST_FAULT']=='public'
+if ENV['FORK_TEST_FAULT'].start_with?('public')
  h.send(:provider_command,['request',name,'pool',File.basename(source,'.snapshot.json')])
  catch(:worker_stopped) { h.send(:run_provider_worker,[name]) }
 else
@@ -2029,11 +2128,54 @@ end
 				cmd.Env = append(env, "FORK_TEST_WORKSPACE_NAME="+name)
 				return cmd.CombinedOutput()
 			}
+			if strings.HasPrefix(fault, "public-active") {
+				f.busy = "one"
+			}
+			if fault == "public-unproved-failed" {
+				f.failedSource, f.unprovedFailure = true, true
+			}
+			if strings.HasPrefix(fault, "public-queued-") {
+				f.queueReads = 0
+				f.queueMode = "queued"
+				f.failedSource = fault == "public-queued-failed"
+				if f.failedSource {
+					f.rawErrorInfo = "cyberPolicy"
+				}
+			}
 			output, runErr := invoke()
+			if strings.HasPrefix(fault, "public-") {
+				if runErr != nil {
+					t.Fatalf("capture waiting escaped worker: %v\n%s", runErr, output)
+				}
+				statePath := filepath.Join(directory, "state.json")
+				waitingBytes, err := os.ReadFile(statePath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var waiting codexproviders.State
+				if json.Unmarshal(waitingBytes, &waiting) != nil || waiting.Operation.ID != f.source.OperationID || waiting.Operation.Phase != "waiting" || waiting.Operation.Stage != "draining" || len(waiting.Operation.Blockers) != 1 || f.forkRequests != 0 {
+					t.Fatal("capture refusal lost same-operation waiting feedback or dispatched native work")
+				}
+				if fault == "public-unproved-failed" && !strings.Contains(waiting.Operation.Blockers[0], "held") {
+					t.Fatal("unproved readiness presented as active work")
+				}
+				if strings.HasPrefix(fault, "public-queued-") && (!strings.Contains(waiting.Operation.Blockers[0], "queue") || f.queueReads == 0) {
+					t.Fatal("queued source lost its specific same-operation blocker")
+				}
+				if paths, _ := filepath.Glob(f.path + "*"); len(paths) != 0 {
+					t.Fatal("capture refusal created fork evidence")
+				}
+				f.mu.Lock()
+				f.busy, f.unprovedFailure = "", false
+				f.failedSource = fault != "public-active-idle" && fault != "public-queued-idle"
+				f.queueMode = "" // The fixture clears independently; the switch never drains it.
+				f.mu.Unlock()
+				output, runErr = invoke()
+			}
 			if fault == "commit-lost" && (!strings.Contains(string(output), "public-writer-stderr-sentinel") || !strings.Contains(string(output), "fork writer commit acknowledgement failed: exit status 1")) {
 				t.Fatal("failed writer lost stderr or changed its original categorical exit error")
 			}
-			if fault == "public" || fault == "none" || fault == "intent-first" || fault == "go-projectors" {
+			if strings.HasPrefix(fault, "public") || fault == "none" || fault == "intent-first" || fault == "go-projectors" {
 				if runErr != nil {
 					data, _ := os.ReadFile(trace + ".error")
 					t.Fatalf("composition: %v\n%s\ncallback: %s", runErr, output, data)
@@ -2060,6 +2202,31 @@ end
 			current, err := codexproviders.DecodeBindingState(data, name, f.root, socket, catalog)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if f.rawErrorInfo != nil {
+				var captured providerForkSnapshot
+				if _, err := readProviderForkJSON(f.path, &captured); err != nil {
+					t.Fatal(err)
+				}
+				if captured.State.Operation.Automatic != nil || current.Operation.ID != f.source.OperationID || current.Operation.Phase != "applied" || f.forkRequests != 2 || f.forks["one"] != 1 || f.forks["two"] != 1 {
+					t.Fatal("manual provider error required automatic enrollment, changed operation or replayed a fork")
+				}
+				found := false
+				for _, p := range captured.Participants {
+					if p.Thread.ID != "one" {
+						continue
+					}
+					var turn struct {
+						Error map[string]any `json:"error"`
+					}
+					if len(p.History.Turns) != 1 || json.Unmarshal(p.History.Turns[0], &turn) != nil || !reflect.DeepEqual(turn.Error, map[string]any{"message": "synthetic provider error", "codexErrorInfo": f.rawErrorInfo}) {
+						t.Fatal("manual whole-session capture lost the raw provider error")
+					}
+					found = true
+				}
+				if !found {
+					t.Fatal("manual failed source missing from whole-session capture")
+				}
 			}
 			if fault == "go-continuation" || fault == "go-conflicting-child" {
 				if current.Operation.Phase != "recovery-required" || current.Bindings["one"].Conversations["one"].ThreadID != "one-child" {

@@ -365,22 +365,59 @@ func withProviderForkLocks(ctx context.Context, authority, stateRoot, workspace 
 	return run()
 }
 
+// Only capture may turn this finite refusal into a waiting disposition. Once a
+// snapshot exists, the same refusal remains an error under ordinary recovery.
+type providerForkCaptureReadiness struct{ Reason string }
+
+func (e *providerForkCaptureReadiness) Error() string { return "fork source readiness: " + e.Reason }
+
 func requireProviderForkIdle(ctx context.Context, client *workspacecodex.Client, thread providerThread, guardedFailure ...bool) error {
 	guarded := len(guardedFailure) == 1 && guardedFailure[0]
 	metadata, err := client.ReadThreadMetadata(ctx, thread.ID, true)
 	if err != nil {
 		return err
 	}
+	if metadata.Cwd != thread.Cwd {
+		return errors.New("fork source working directory changed")
+	}
+	if metadata.Status["type"] == "active" {
+		flags, ok := metadata.Status["activeFlags"].([]any)
+		if !ok || len(metadata.Status) != 2 {
+			return errors.New("fork source has malformed active state")
+		}
+		for _, flag := range flags {
+			if flag != "waitingOnApproval" && flag != "waitingOnUserInput" {
+				return errors.New("fork source has malformed active state")
+			}
+		}
+		return &providerForkCaptureReadiness{Reason: "source_active"}
+	}
+	if len(metadata.Status) != 1 {
+		return errors.New("fork source has malformed native execution state")
+	}
 	terminalFailure := guarded
 	if metadata.Status["type"] == "systemError" && !guarded {
 		state, err := client.Client.ReadTurnState(ctx, thread.ID)
-		if err != nil || state.ThreadID != thread.ID || !state.IsLoadedFailedTurn(state.LatestTurnID) {
-			return errors.New("manual provider source has no exact loaded terminal failure")
+		if err != nil {
+			return err
+		}
+		if state.ThreadID != thread.ID {
+			return errors.New("manual provider source terminal identity changed")
+		}
+		if !state.IsLoadedFailedTurn(state.LatestTurnID) {
+			return &providerForkCaptureReadiness{Reason: "source_unproved"}
 		}
 		terminalFailure = true
 	}
 	if metadata.Cwd != thread.Cwd || len(metadata.Status) != 1 || (metadata.Status["type"] != "idle" && metadata.Status["type"] != "notLoaded" && !(terminalFailure && metadata.Status["type"] == "systemError")) {
 		return errors.New("fork source has unproved native execution state")
+	}
+	queued, err := client.ListQueue(ctx, thread.ID)
+	if err != nil {
+		return err
+	}
+	if len(queued) != 0 {
+		return &providerForkCaptureReadiness{Reason: "source_queued"}
 	}
 	idle := client.RequireThreadIdle
 	if guarded {
@@ -394,14 +431,7 @@ func requireProviderForkIdle(ctx context.Context, client *workspacecodex.Client,
 		return err
 	}
 	if goal {
-		return errors.New("fork source has an active goal")
-	}
-	queued, err := client.ListQueue(ctx, thread.ID)
-	if err != nil {
-		return err
-	}
-	if len(queued) != 0 {
-		return errors.New("fork source has queued work")
+		return &providerForkCaptureReadiness{Reason: "source_active"}
 	}
 	if _, err := client.ExportSubmissionAttempts(thread.ID); err != nil {
 		return err
@@ -927,7 +957,8 @@ func providerForkCommand(ctx context.Context, client *workspacecodex.Client, pat
 		if err := configureProviderForkGuard(client, state, stateRoot, authority, profile); err != nil {
 			return err
 		}
-		for _, retained := range []string{path + ".journal", path + ".verified"} {
+		for _, suffix := range []string{".journal", ".verified", ".evidence", ".terminals", ".progress", providerForkSettingsEvidenceSuffix} {
+			retained := path + suffix
 			if _, err := os.Lstat(retained); !errors.Is(err, os.ErrNotExist) {
 				return errors.New("missing fork snapshot has retained operation evidence")
 			}
@@ -961,6 +992,10 @@ func providerForkCommand(ctx context.Context, client *workspacecodex.Client, pat
 			return values, nil
 		}
 		if err := captureProviderFork(ctx, client, path, stateRoot, authority, profile, selected, previous, catalog, required, environment, func(ctx context.Context, a session.RuntimeAuthority) error { return a.VerifyTmux(ctx, "") }); err != nil {
+			var readiness *providerForkCaptureReadiness
+			if errors.As(err, &readiness) {
+				return json.NewEncoder(os.Stdout).Encode(map[string]any{"schema": 1, "operationId": operation, "verified": false, "previousStateDigest": providerForkDigest(previous), "reason": readiness.Reason})
+			}
 			return err
 		}
 	} else if err != nil {
