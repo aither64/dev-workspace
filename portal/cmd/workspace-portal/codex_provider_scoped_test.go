@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1774,6 +1775,16 @@ func TestProviderForkCommandProcess(t *testing.T) {
 	if os.Getenv("DEV_WORKSPACE_TEST_FORK_COMMAND") != "1" {
 		return
 	}
+	if phase := os.Getenv("FORK_TEST_WORKER_COMPLETION"); phase != "" {
+		checks := 0
+		path := filepath.Join(os.Getenv("DEV_WORKSPACES_STATE"), "providers", os.Getenv("FORK_TEST_WORKSPACE_NAME"), "fork-worker.lock")
+		ready, err := providerForkWorkerCompleted(path, func() (bool, error) { checks++; return true, nil })
+		if err != nil || phase != "held" && phase != "released" || ready != (phase == "released") || checks != map[string]int{"held": 0, "released": 1}[phase] {
+			fmt.Fprintln(os.Stderr, "owning worker completion boundary failed", err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 	if os.Getenv("FORK_TEST_FAULT") == "commit-stderr-closed" {
 		_ = os.Stderr.Close()
 	}
@@ -1789,10 +1800,50 @@ func TestProviderForkCommandProcess(t *testing.T) {
 	os.Exit(2)
 }
 
+type providerForkOperationError string
+
+func (err providerForkOperationError) Error() string { return string(err) }
+
+// The provider parent owns this existing inode through helper join and strict
+// acknowledgement. Observe only its release, without waiting or creating a lock.
+func providerForkWorkerCompleted(path string, check func() (bool, error)) (bool, error) {
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return false, providerForkOperationError("worker_lock_unavailable")
+	}
+	defer file.Close()
+	owned := func(info os.FileInfo) bool {
+		stat, ok := info.Sys().(*syscall.Stat_t)
+		return ok && info.Mode().IsRegular() && info.Mode().Perm() == 0600 && stat.Uid == uint32(os.Geteuid())
+	}
+	before, err := file.Stat()
+	current, pathErr := os.Lstat(path)
+	if err != nil || pathErr != nil || !owned(before) || !owned(current) || !os.SameFile(before, current) {
+		return false, providerForkOperationError("worker_lock_identity")
+	}
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_SH|syscall.LOCK_NB); err != nil {
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			return false, nil
+		}
+		return false, providerForkOperationError("worker_lock_refused")
+	}
+	defer syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
+	ready, checkErr := check()
+	after, statErr := file.Stat()
+	current, pathErr = os.Lstat(path)
+	if checkErr != nil {
+		return false, checkErr
+	}
+	if statErr != nil || pathErr != nil || !owned(after) || !owned(current) || !os.SameFile(before, after) || !os.SameFile(before, current) {
+		return false, providerForkOperationError("worker_lock_identity")
+	}
+	return ready, nil
+}
+
 // A real Ruby parent owns worker/package admission while this already-compiled
 // Go command invokes the exact copied package's real Ruby write dispatcher.
 func TestProviderForkHostComposition(t *testing.T) {
-	for _, fault := range []string{"public", "public-active-idle", "public-active-failed", "public-unproved-failed", "public-queued-idle", "public-queued-failed", "public-active-failed-cyber", "public-active-failed-usage", "public-active-failed-transient", "public-active-failed-capacity", "public-active-failed-unknown", "none", "go-projectors", "go-continuation", "go-conflicting-child", "reserve-lost", "reserve-changed", "reserve-canceled", "reserve-unrelated", "intent-lost", "intent-journal-crash", "commit-lost", "commit-stderr-closed", "cancel-first", "intent-first", "capability-off", "capability-wrong"} {
+	for _, fault := range []string{"public", "public-active-idle", "public-active-failed", "public-unproved-failed", "public-queued-idle", "public-queued-failed", "public-active-failed-cyber", "public-active-failed-usage", "public-active-failed-transient", "public-active-failed-capacity", "public-active-failed-unknown", "none", "applied-admission", "go-projectors", "go-continuation", "go-conflicting-child", "reserve-lost", "reserve-changed", "reserve-canceled", "reserve-unrelated", "intent-lost", "intent-journal-crash", "commit-lost", "commit-stderr-closed", "cancel-first", "intent-first", "capability-off", "capability-wrong"} {
 		t.Run(fault, func(t *testing.T) {
 			f := newForkProviderFixture(t)
 			f.rawErrorInfo = manualProviderErrors[strings.TrimPrefix(fault, "public-active-failed-")]
@@ -1825,7 +1876,7 @@ func TestProviderForkHostComposition(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			files = append(files, filepath.Join(repository, "libexec/workspace-host"))
+			files = append(files, filepath.Join(repository, "libexec/workspace-host"), filepath.Join(repository, "libexec/dev-session"))
 			for _, path := range files {
 				data, err := os.ReadFile(path)
 				if err != nil {
@@ -1856,6 +1907,17 @@ func TestProviderForkHostComposition(t *testing.T) {
 			}
 			if err := providerAtomicJSON(filepath.Join(pkg, "share/workspace-portal/runtime-contract.json"), contract); err != nil {
 				t.Fatal(err)
+			}
+			if fault == "applied-admission" {
+				// Ruby sources are copied in their source layout above. The real
+				// Runner resolves its contract from that layout, unlike workspace-host.
+				contractDir := filepath.Join(pkg, "portal/internal/session")
+				if err := os.MkdirAll(contractDir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := providerAtomicJSON(filepath.Join(contractDir, "runtime-contract.json"), contract); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if err := os.MkdirAll(filepath.Join(pkg, "share/dev-workspace"), 0700); err != nil {
 				t.Fatal(err)
@@ -1934,6 +1996,9 @@ class ForkCompositionHost < DevWorkspaceHost::Host
   end
   return unless journal.fetch('projections').values.all? { |p| p['recovery'] }
   source.fetch('sessions').each { |slug| provider_fork_project(entry,op,path,digest,slug,'terminal') { File.open(ENV.fetch('FORK_TEST_TRACE'),'a') { |f| f.puts 'terminal:'+slug } } }
+  if ENV['FORK_TEST_FAULT']=='applied-admission'
+   raise 'applied-boundary assignment proof failed' unless system(File.join(package_root,'bin/assignment-proof'),'held')
+  end
  end
  def provider_fork_reserve(*)
   result=super
@@ -2027,6 +2092,62 @@ puts [a['tmux_session_id'],a['slug'],'1',a['slug'],a['workspace'],a['slug'],a['t
 			if err := os.WriteFile(filepath.Join(pkg, "bin/tmux"), []byte("#!"+ruby+"\n"+tmux), 0700); err != nil {
 				t.Fatal(err)
 			}
+			if fault == "applied-admission" {
+				// Use ordinary creation-ready tracking, as the assignment fixture does.
+				// Native terminal startup remains doubled by this composition fixture.
+				for _, slug := range f.source.Sessions {
+					path := filepath.Join(f.root, "work", slug, "portal.yml")
+					data, err := os.ReadFile(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(path, append(data, []byte("creation:\n  state: ready\n")...), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				assignment := `load File.expand_path('../libexec/dev-session',__dir__)
+require 'stringio'
+root=ENV.fetch('DEV_WORKSPACES_STATE');slug='one';trace=ENV.fetch('FORK_TEST_TRACE')+'.assignment'
+capture=Object.new
+capture.define_singleton_method(:capture) do |argv,input:nil|
+ raise 'assignment forwarded more than once' if File.exist?(trace)
+ File.write(trace,JSON.generate({'argv'=>argv,'input'=>input}),mode:'w',perm:0600)
+ ['', '', nil]
+end
+environment=ENV.to_h.slice('DEV_WORKSPACES_STATE','DEV_WORKSPACES_PROFILE','DEV_WORKSPACES_CODEX_PROVIDERS','PATH').merge('DEV_WORKSPACE_NAME'=>ENV.fetch('FORK_TEST_WORKSPACE_NAME'),DevSession::ENV_EXPECTED_ROOT_THREAD_ID=>slug)
+raise 'owning worker completion observation failed' unless system({'FORK_TEST_WORKER_COMPLETION'=>ARGV.fetch(0)},File.join(File.dirname(__dir__),'libexec/portal-test'),'-test.run=^TestProviderForkCommandProcess$')
+runner=DevSession::Runner.new(workspace:root,authority_dir:ENV.fetch('FORK_TEST_AUTHORITY'),codex_socket:ENV.fetch('FORK_TEST_SOCKET'),tmux:Object.new,portal_command:[File.join(File.dirname(__dir__),'bin/workspace-portal')],command_runner:capture,env:environment,out:StringIO.new,err:StringIO.new)
+lock=runner.send(:session_lock_file,slug)
+raise 'assignment used another lock path' unless JSON.parse(ENV.fetch('FORK_TEST_LOCK_PATHS')).first==lock
+stat=File.stat(lock);identity=[stat.dev,stat.ino]
+state=WorkspaceProviderAdmission.binding_state(environment,root,ENV.fetch('FORK_TEST_SOCKET'))
+journal=JSON.parse(File.read(state.fetch('operation').fetch('snapshot')+'.journal'))
+raise 'completion observer not ready' unless state.dig('operation','phase')=='applied' && journal.fetch('projections').values.all? { |p| p.values.all? }
+options={action:'assign',from:'lead',to:'implementer0',message:'Synthetic post-switch assignment',message_id:'d'*32}
+if ARGV.fetch(0)=='held'
+ JSON.parse(ENV.fetch('FORK_TEST_LOCK_PATHS')).each do |path|
+  File.open(path,File::RDWR) { |f| raise 'callback released runtime/team exclusion early' if f.flock(File::LOCK_EX|File::LOCK_NB) }
+ end
+ begin
+  runner.team(slug,**options)
+  raise 'applied observation admitted assignment while callback owned EX'
+ rescue DevSession::SessionBusyError
+  raise 'refused assignment forwarded its message' if File.exist?(trace)
+ end
+ File.write(trace+'.held',JSON.generate(identity),mode:'w',perm:0600)
+elsif ARGV.fetch(0)=='released'
+ raise 'held-boundary proof missing or inode changed' unless JSON.parse(File.read(trace+'.held'))==identity && !File.exist?(trace)
+ raise 'assignment result changed' unless runner.team(slug,**options)==''
+ forwarded=JSON.parse(File.read(trace));argv=forwarded.fetch('argv')
+ raise 'assignment identity or message changed' unless forwarded.fetch('input')==options.fetch(:message) && argv.fetch(argv.index('--message-id')+1)==options.fetch(:message_id) && argv.fetch(argv.index('--root-thread-id')+1)==slug
+else
+ raise 'unknown assignment proof phase'
+end
+`
+				if err := os.WriteFile(filepath.Join(pkg, "bin/assignment-proof"), []byte("#!"+ruby+"\n"+assignment), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
 			state := f.source.State
 			op := *state.Operation
 			op.Phase = "waiting"
@@ -2096,7 +2217,7 @@ puts [a['tmux_session_id'],a['slug'],'1',a['slug'],a['workspace'],a['slug'],a['t
 			}
 			lockJSON, _ := json.Marshal(locks)
 			recoveryHash := sha256.Sum256([]byte(f.root))
-			env := append(os.Environ(), "DEV_WORKSPACE_TEST_FORK_COMMAND=1", "DEV_WORKSPACES_CONFIG="+config, "DEV_WORKSPACES_STATE="+f.root, "DEV_WORKSPACES_PROFILE="+profile, "DEV_WORKSPACES_RUNTIME_DIR="+runtimeRoot, "DEV_WORKSPACES_CODEX_PROVIDERS="+catalogPath, "FORK_TEST_AUTHORITY="+f.authority, "FORK_TEST_LOCK_PATHS="+string(lockJSON), "FORK_TEST_TRACE="+trace, "FORK_TEST_ONCE="+filepath.Join(f.root, "fault-once"), "FORK_TEST_FAULT="+fault, "FORK_TEST_RECOVERY_PATH="+filepath.Join(f.root, "session-recovery", hex.EncodeToString(recoveryHash[:]), "one.json"), "PATH="+filepath.Join(pkg, "bin")+":"+os.Getenv("PATH"))
+			env := append(os.Environ(), "DEV_WORKSPACE_TEST_FORK_COMMAND=1", "DEV_WORKSPACES_CONFIG="+config, "DEV_WORKSPACES_STATE="+f.root, "DEV_WORKSPACES_PROFILE="+profile, "DEV_WORKSPACES_RUNTIME_DIR="+runtimeRoot, "DEV_WORKSPACES_CODEX_PROVIDERS="+catalogPath, "FORK_TEST_AUTHORITY="+f.authority, "FORK_TEST_LOCK_PATHS="+string(lockJSON), "FORK_TEST_TRACE="+trace, "FORK_TEST_ONCE="+filepath.Join(f.root, "fault-once"), "FORK_TEST_FAULT="+fault, "FORK_TEST_RECOVERY_PATH="+filepath.Join(f.root, "session-recovery", hex.EncodeToString(recoveryHash[:]), "one.json"), "FORK_TEST_SOCKET="+socket, "PATH="+filepath.Join(pkg, "bin")+":"+os.Getenv("PATH"))
 			parent := `load File.join(ARGV.shift,'libexec/workspace-host')
 root,name,source=ARGV
 class PublicForkEntry < DevWorkspaceHost::Host
@@ -2175,7 +2296,7 @@ end
 			if fault == "commit-lost" && (!strings.Contains(string(output), "public-writer-stderr-sentinel") || !strings.Contains(string(output), "fork writer commit acknowledgement failed: exit status 1")) {
 				t.Fatal("failed writer lost stderr or changed its original categorical exit error")
 			}
-			if strings.HasPrefix(fault, "public") || fault == "none" || fault == "intent-first" || fault == "go-projectors" {
+			if strings.HasPrefix(fault, "public") || fault == "none" || fault == "applied-admission" || fault == "intent-first" || fault == "go-projectors" {
 				if runErr != nil {
 					data, _ := os.ReadFile(trace + ".error")
 					t.Fatalf("composition: %v\n%s\ncallback: %s", runErr, output, data)
@@ -2184,6 +2305,18 @@ end
 				if runErr == nil {
 					t.Fatal("fault composition succeeded")
 				}
+			}
+			if fault == "applied-admission" {
+				// invoke has joined the helper, including its final state read and
+				// deferred runtime/team unlocks. Only now forward the same request.
+				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				defer cancel()
+				cmd := exec.CommandContext(ctx, filepath.Join(pkg, "bin/assignment-proof"), "released")
+				cmd.Env = append(env, "FORK_TEST_WORKSPACE_NAME="+name)
+				if output, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("post-release assignment: %v\n%s", err, output)
+				}
+				t.Log("applied and complete projections observed inside final Commit: assignment refused without forwarding; helper joined: same-inode same-ID assignment forwarded once")
 			}
 			if fault == "capability-off" || fault == "capability-wrong" {
 				if f.forkRequests != 0 {

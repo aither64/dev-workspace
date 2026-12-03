@@ -2121,11 +2121,17 @@ func (f *managedProviderFork) cutState(expected providerForkCutRequest) string {
 // Reuse the real transaction fixture's frozen source and durable known child;
 // only relocate its artifacts to the managed fixture's existing exact paths.
 func managedProviderForkCutFixture(t *testing.T) (*managedProviderFork, providerForkCutRequest, providerForkSnapshot, codexproviders.ForkJournal) {
+	return managedProviderForkTransactionFixture(t, false)
+}
+
+func managedProviderForkTransactionFixture(t *testing.T, complete bool) (*managedProviderFork, providerForkCutRequest, providerForkSnapshot, codexproviders.ForkJournal) {
 	t.Helper()
 	transaction := newForkProviderFixture(t)
-	transaction.childReadFailure = "one-child"
-	if err := transaction.run(); err == nil {
-		t.Fatal("synthetic dependent read unexpectedly succeeded")
+	if !complete {
+		transaction.childReadFailure = "one-child"
+	}
+	if err := transaction.run(); (err == nil) != complete {
+		t.Fatal("synthetic transaction completion changed", err)
 	}
 	journal := transaction.journal()
 	f := &managedProviderFork{t: t, state: transaction.root, workspace: transaction.root, name: "work", socket: transaction.source.Socket, cut: make(chan codexproviders.ForkParticipant, 1)}
@@ -2683,6 +2689,110 @@ func (ctx *providerForkAdmissionBoundaryContext) Deadline() (time.Time, bool) {
 }
 
 func TestManagedProviderForkOperationWait(t *testing.T) {
+	t.Run("worker_completion", func(t *testing.T) {
+		for _, mode := range []string{"released", "busy_expiry", "missing", "unsafe", "replaced", "read_error", "operation_drift", "state_unavailable", "journal_drift", "journal_unavailable", "projection_incomplete"} {
+			t.Run(mode, func(t *testing.T) {
+				f, expected, _, journal := managedProviderForkTransactionFixture(t, true)
+				path := filepath.Join(filepath.Dir(f.operationPath(expected.operation)), "fork-worker.lock")
+				owner, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer owner.Close()
+				state, ready, err := f.operationState(expected)
+				if err != nil || !ready {
+					t.Fatal("real completed transaction is not an applied candidate", err)
+				}
+				statePath, _ := codexproviders.StatePath(f.state, f.name)
+				switch mode {
+				case "busy_expiry":
+					if err := syscall.Flock(int(owner.Fd()), syscall.LOCK_EX); err != nil {
+						t.Fatal(err)
+					}
+					ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+					defer cancel()
+					last, err := providerForkOperationWait(ctx, func(context.Context) (bool, error) {
+						_, ready, err := f.completedOperationState(expected)
+						return ready, err
+					})
+					if !errors.Is(err, context.DeadlineExceeded) || !last.sampled || last.ready {
+						t.Fatal("owning worker was accepted before release or deadline changed", err)
+					}
+					if err := syscall.Flock(int(owner.Fd()), syscall.LOCK_UN); err != nil {
+						t.Fatal(err)
+					}
+					last, err = providerForkOperationWait(ctx, func(context.Context) (bool, error) {
+						t.Fatal("expired wait observed a newly released worker")
+						return true, nil
+					})
+					if !errors.Is(err, context.DeadlineExceeded) || last.sampled {
+						t.Fatal("worker release renewed an expired wait")
+					}
+					return
+				case "missing":
+					if err := os.Remove(path); err != nil {
+						t.Fatal(err)
+					}
+				case "unsafe":
+					if err := os.Chmod(path, 0644); err != nil {
+						t.Fatal(err)
+					}
+				case "replaced", "read_error":
+					sentinel := errors.New("synthetic protected read failure")
+					ready, err := providerForkWorkerCompleted(path, func() (bool, error) {
+						if mode == "read_error" {
+							return false, sentinel
+						}
+						if err := os.Rename(path, path+".original"); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.WriteFile(path, nil, 0600); err != nil {
+							t.Fatal(err)
+						}
+						return true, nil
+					})
+					if ready || err == nil || mode == "read_error" && !errors.Is(err, sentinel) {
+						t.Fatal("protected read or replaced inode became completion", err)
+					}
+					if err := syscall.Flock(int(owner.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+						t.Fatal("refusal retained its shared lock", err)
+					}
+					return
+				case "operation_drift":
+					state.Operation.ID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+					if err := providerAtomicJSON(statePath, state); err != nil {
+						t.Fatal(err)
+					}
+				case "state_unavailable":
+					if err := os.Remove(statePath); err != nil {
+						t.Fatal(err)
+					}
+				case "journal_drift", "projection_incomplete":
+					if mode == "journal_drift" {
+						journal.OperationID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+					} else {
+						projection := journal.Projections[journal.Sessions[0]]
+						projection.Terminal = false
+						journal.Projections[journal.Sessions[0]] = projection
+					}
+					if err := providerAtomicJSON(f.operationPath(expected.operation)+".journal", journal); err != nil {
+						t.Fatal(err)
+					}
+				case "journal_unavailable":
+					if err := os.Remove(f.operationPath(expected.operation) + ".journal"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				_, ready, err = f.completedOperationState(expected)
+				if ready != (mode == "released") || (err == nil) != (mode == "released" || mode == "state_unavailable") {
+					t.Fatal("completion accepted changed/missing proof or rejected the completed owner", ready, err)
+				}
+				if err := syscall.Flock(int(owner.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+					t.Fatal("completion observation retained its shared lock", err)
+				}
+			})
+		}
+	})
 	t.Run("deadline_ownership", func(t *testing.T) {
 		hard, stop := context.WithTimeout(context.Background(), 31*time.Second)
 		defer stop()
@@ -3815,10 +3925,6 @@ func (f *managedProviderFork) portalStartupSample(phase string, unit *managedSmo
 // Read only strict local state while waiting. Unavailable/rejected evidence is
 // unknown; validated terminal or wrong-request state refuses promptly. No GET
 // helper starts a new worker or extends the original fork-run context.
-type providerForkOperationError string
-
-func (err providerForkOperationError) Error() string { return string(err) }
-
 func (f *managedProviderFork) operationState(expected providerForkCutRequest) (codexproviders.State, bool, error) {
 	catalog, err := codexproviders.ReadCatalog(filepath.Join(f.smoke.root, "registry", "providers.json"))
 	if err != nil {
@@ -3846,6 +3952,38 @@ func (f *managedProviderFork) operationState(expected providerForkCutRequest) (c
 	default:
 		return state, false, nil
 	}
+}
+
+// Applied routing is durable before the owning parent finishes its synchronous
+// helper acknowledgement. Observe that parent's existing completion boundary
+// before admitting this fixture's next terminal action or one CLI assignment.
+func (f *managedProviderFork) completedOperationState(expected providerForkCutRequest) (state codexproviders.State, ready bool, err error) {
+	ready, err = providerForkWorkerCompleted(filepath.Join(filepath.Dir(f.operationPath(expected.operation)), "fork-worker.lock"), func() (bool, error) {
+		var applied bool
+		state, applied, err = f.operationState(expected)
+		if err != nil || !applied {
+			return false, err
+		}
+		var journal codexproviders.ForkJournal
+		data, readErr := managedSmokeRead(f.operationPath(expected.operation)+".journal", 16<<20)
+		if readErr != nil || json.Unmarshal(data, &journal) != nil {
+			return false, providerForkOperationError("operation_projection_unavailable")
+		}
+		if journal.OperationID != expected.operation || journal.Selection.Provider != expected.target || journal.Selection.Session != expected.session || journal.Selection.Inherit != expected.inherit || journal.Workspace != f.name || journal.Root != f.workspace || journal.Socket != f.socket || journal.SourcePackage != f.smoke.manifest.PackageRoot || journal.Stage != "restoring-terminals" || !slices.Equal(journal.Sessions, state.Operation.Sessions) || journal.CatalogDigest != state.Operation.CatalogDigest {
+			return false, providerForkOperationError("operation_projection_identity")
+		}
+		if len(journal.Projections) != len(journal.Sessions) {
+			return false, providerForkOperationError("operation_projection_incomplete")
+		}
+		for _, slug := range journal.Sessions {
+			projection := journal.Projections[slug]
+			if !projection.Manifest || !projection.Authority || !projection.Recovery || !projection.Terminal {
+				return false, providerForkOperationError("operation_projection_incomplete")
+			}
+		}
+		return true, nil
+	})
+	return
 }
 
 // Only the last completed actual predicate is retained. This adds no reads or
@@ -3994,16 +4132,14 @@ func (f *managedProviderFork) applied(expected providerForkCutRequest) codexprov
 		var ready bool
 		var err error
 		state, ready, err = f.operationState(expected)
+		if err == nil && ready {
+			state, ready, err = f.completedOperationState(expected)
+		}
 		return ready, err
 	})
 	contextAtReturn := managedSmokeExpired(f.smoke.context())
 	if err != nil {
 		f.operationFailureAt("operation_apply", "result="+managedSmokeContextResult(err)+" refusal="+providerForkOperationRefusal(err), contextAtReturn, last, providerForkSystemctl, func() { f.operationSample(expected) })
-	}
-	for _, projection := range f.journal(expected).Projections {
-		if !projection.Manifest || !projection.Authority || !projection.Recovery || !projection.Terminal {
-			f.operationFailure("operation_projection", expected, "result=incomplete_projection")
-		}
 	}
 	return state
 }
