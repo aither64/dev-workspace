@@ -1672,13 +1672,15 @@ func TestSessionWithoutAThreadExplainsHowToStartSharedSessions(t *testing.T) {
 	}
 }
 
-func TestWorkflowPageBackendRequiresSupportedLegacyManifest(t *testing.T) {
+func TestWorkflowPageBackendRequiresSupportedCodexManifest(t *testing.T) {
 	for _, test := range []struct {
 		name, manifest string
 		schema         int
 		valid          bool
 	}{
 		{"legacy", "schema: 1\nslug: example\ncodex: {}\n", 1, true},
+		{"provider-binding-v3", "schema: 6\nslug: example\ncodex:\n  thread_id: original-root\n  socket_path: /run/codex.sock\n  client_version: 0.172.0\n  binding_schema: 3\n  binding_origin_schema: 1\n", 6, true},
+		{"worker-binding-v4", "schema: 7\nslug: example\ncodex:\n  thread_id: original-root\n  socket_path: /run/codex.sock\n  client_version: 0.172.0\n  binding_schema: 4\n  binding_origin_schema: 1\n", 7, true},
 		{"archived", "schema: 3\nslug: example\ncodex: {}\narchive_operation_id: " + strings.Repeat("a", 64) + "\nfinalized_at: '2026-11-12T00:00:00Z'\n", 3, true},
 		{"zero", "schema: 0\nslug: example\n", 0, false},
 		{"unknown", "schema: 99\nslug: example\n", 99, false},
@@ -1687,6 +1689,7 @@ func TestWorkflowPageBackendRequiresSupportedLegacyManifest(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			server := newTestServer(t)
+			server.config.VerifyThread = func(context.Context, string, string) error { return nil }
 			root, lifecycle := "work", "active"
 			if test.schema == 3 {
 				root, lifecycle = "archive", "complete"
@@ -1695,7 +1698,8 @@ func TestWorkflowPageBackendRequiresSupportedLegacyManifest(t *testing.T) {
 			if err := os.MkdirAll(directory, 0755); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(filepath.Join(directory, "portal.yml"), []byte(test.manifest), 0644); err != nil {
+			manifest := strings.ReplaceAll(test.manifest, "/run/codex.sock", server.config.CodexSocket)
+			if err := os.WriteFile(filepath.Join(directory, "portal.yml"), []byte(manifest), 0644); err != nil {
 				t.Fatal(err)
 			}
 			writeWebTrackingFiles(t, directory, lifecycle)
@@ -1717,7 +1721,20 @@ func TestWorkflowPageBackendRequiresSupportedLegacyManifest(t *testing.T) {
 			}
 			kind, binding, err := server.workflowPageBackend(summary)
 			if err != nil || kind != "codex" || binding != nil {
-				t.Fatalf("validated legacy classification = %s %#v %v", kind, binding, err)
+				t.Fatalf("validated Codex classification = %s %#v %v", kind, binding, err)
+			}
+			if test.schema == 6 || test.schema == 7 {
+				for _, path := range []string{"/example/", "/api/sessions/example/details"} {
+					response := httptest.NewRecorder()
+					server.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
+					if response.Code != http.StatusOK {
+						t.Fatalf("bound session page %s = %d %s", path, response.Code, response.Body.String())
+					}
+				}
+				server.normalizeInteractivity(context.Background(), summary)
+				if summary.Interactive || summary.RecoveryReady {
+					t.Fatal("page classification granted execution without binding authority")
+				}
 			}
 		})
 	}

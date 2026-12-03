@@ -1074,10 +1074,18 @@ func (s *Server) workflowPageBackend(summary *session.Summary) (agentbackend.Kin
 	if _, err := session.LoadRuntimeAuthority(s.config.AuthorityDir, summary.Slug, s.config.Workspace); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return "", nil, err
 	}
-	if summary.Manifest.Schema != 1 && summary.Manifest.Schema != 2 && summary.Manifest.Schema != 3 {
+	if summary.Manifest.Backend != nil {
 		return "", nil, agentbackend.ErrUnsupportedBinding
 	}
-	return agentbackend.Codex, nil, nil
+	// Provider switches retain Codex ownership in the bound manifest formats.
+	// The loaded manifest is already validated; the display summary may have
+	// had unavailable runtime fields cleared by normalizeInteractivity.
+	switch summary.Manifest.Schema {
+	case 1, 2, 3, 6, 7:
+		return agentbackend.Codex, nil, nil
+	default:
+		return "", nil, agentbackend.ErrUnsupportedBinding
+	}
 }
 
 func (s *Server) setWorkflowPageData(data *pageData) {
