@@ -22,10 +22,23 @@ const baseURL = process.argv[2];
         {id: "reset-3", title: "Unknown fixture reset", resetType: "unknown", status: "available", expiresAt: null},
       ]}});
     // Every account read and mutation is intercepted. This fixture never uses a live reset.
-    let mockedSessionLimits = false;
+    let mockedScopedLimits = false, mockedProviderLimits = false, rawSessionReads = 0;
+    await context.route(url=>url.pathname==="/api/codex-providers",route=>route.fulfill({json:{
+      providers:[{id:"openai",label:"Subscription"},{id:"pool",label:"Pool"}],active:"openai",default:"openai",inherited:true,
+      session:new URL(route.request().url()).searchParams.get("session")||""}}));
+    await context.route(url=>["/api/sessions/example/provider","/codex/conversations/example/provider"].includes(url.pathname),route=>{
+      mockedScopedLimits=true;
+      const common={threadId:"thread-1",generation:"fixture-generation",providerId:"openai",providerLabel:"Subscription",observedAt:new Date().toISOString(),
+        usage:{state:"available",metrics:{windows:snapshot().windows,credits}}};
+      assert(!Object.hasOwn(common,"accountScope"));
+      return route.fulfill({json:common});
+    });
     await context.route(url => url.pathname === "/api/codex-limits", async route => {
-      await route.fulfill({json: snapshot()});
-      if (new URL(route.request().url()).searchParams.get("session") === "example") mockedSessionLimits = true;
+      const url=new URL(route.request().url()),id=url.searchParams.get("provider")||"openai";
+      if(url.searchParams.has("session"))rawSessionReads++;
+      if(id==="openai")mockedProviderLimits=true;
+      await route.fulfill({json:{...snapshot(),provider:{id,label:id==="openai"?"Subscription":"Pool"},
+        ...(id==="pool"?{canReset:false,accountScope:"b".repeat(64),rateLimitResetCredits:null}:{})}});
     });
     await context.route("**/api/codex-limits/reset", route => {
       attempts.push(route.request().postDataJSON());
@@ -36,21 +49,19 @@ const baseURL = process.argv[2];
       return route.fulfill({json: {outcome: "alreadyRedeemed"}});
     });
     await page.goto(baseURL + "/example/");
-    await expect.poll(() => mockedSessionLimits).toBe(true);
-    await expect(page.locator(".limits-account-summary")).toContainText("13 credits");
-    await expect(page.locator(".limits-account-summary")).toContainText("3 banked resets");
-    const summaryLayout = await page.locator("[data-limits-content]").evaluate(content => {
-      const summary = content.querySelector(".limits-account-summary");
-      const windows = content.querySelectorAll(".limits-window");
-      const summaryStyle = getComputedStyle(summary);
-      return {tag: summary.tagName, lines: summary.children.length,
-        gap: summary.getBoundingClientRect().top - windows[windows.length - 1].getBoundingClientRect().bottom,
-        color: summaryStyle.color, metadataColor: getComputedStyle(content.querySelector(".limits-reset")).color,
-        weight: summaryStyle.fontWeight};
+    await expect.poll(() => mockedScopedLimits && mockedProviderLimits).toBe(true);
+    assert.equal(rawSessionReads,0,"session uses the common provider read and native provider-ID details");
+    const primaryCard=page.locator('[data-provider-card="openai"]');
+    await expect(primaryCard).toContainText("13 credits");
+    await expect(primaryCard).toContainText("3 resets");
+    const summaryLayout = await primaryCard.evaluate(card => {
+      const credits=card.querySelector(".provider-card-credits"),resets=card.querySelector(".provider-card-resets"),usage=card.querySelector(".provider-card-usage");
+      return {tag:card.tagName,creditsTop:credits.getBoundingClientRect().top,usageBottom:usage.getBoundingClientRect().bottom,
+        resetsTop:resets.getBoundingClientRect().top,creditsBottom:credits.getBoundingClientRect().bottom,weight:getComputedStyle(credits).fontWeight};
     });
-    assert.equal(summaryLayout.tag, "DIV"); assert.equal(summaryLayout.lines, 2);
-    assert(summaryLayout.gap >= 12, JSON.stringify(summaryLayout));
-    assert.equal(summaryLayout.color, summaryLayout.metadataColor); assert.equal(summaryLayout.weight, "400");
+    assert.equal(summaryLayout.tag,"BUTTON");assert.equal(summaryLayout.weight,"400");
+    assert(summaryLayout.creditsTop>=summaryLayout.usageBottom,JSON.stringify(summaryLayout));
+    assert(summaryLayout.resetsTop>=summaryLayout.creditsBottom,JSON.stringify(summaryLayout));
     const detailsButton = page.getByRole("button", {name: "Account details", exact: true});
     await expect(detailsButton).toHaveText("");
     assert.equal(await detailsButton.locator("svg").count(), 1);
@@ -63,27 +74,40 @@ const baseURL = process.argv[2];
     for (const [balance, expected] of [["1234.567890123456", "1,235"], [null, "Available"]]) {
       credits = {hasCredits: true, unlimited: false, balance};
       await page.reload();
-      await expect(page.locator(".limits-account-summary")).toContainText(balance == null ? "Credits available" : `${expected} credits`);
+      await expect(primaryCard).toContainText(balance == null ? "Credits available" : `${expected} credits`);
       await detailsButton.click(); await expect(dialog).toContainText(`Credits: ${expected}`);
       await dialog.getByRole("button", {name: "Close", exact: true}).click();
     }
     credits = {hasCredits: true, unlimited: true};
-    await page.reload(); await expect(page.locator(".limits-account-summary")).toContainText("Unlimited credits");
+    await page.reload(); await expect(primaryCard).toContainText("Unlimited credits");
     await detailsButton.click(); await expect(dialog).toContainText("Unlimited credits");
     await page.setViewportSize({width:390, height:844});
     await expect(dialog.locator('[data-limit-duration="300"]')).toContainText('65% left');
     await expect(dialog.locator('[data-limit-duration="10080"]')).toContainText('80% left');
     await expect(dialog.locator('time')).toHaveCount(2);
     await dialog.getByRole("button", {name:"Close", exact:true}).click();
-    await page.locator('.codex-limits-toggle').click();
+    await primaryCard.click();
     await expect(dialog.locator('[data-limit-duration="300"]')).toBeVisible();
     await page.setViewportSize({width:1280, height:900});
     await expect(dialog.getByRole("button", {name: "Use reset…"}).nth(0)).toBeDisabled();
     const available = dialog.locator(".reset-credit").filter({hasText: "Available fixture reset"}).getByRole("button");
+    let staleConfirmations=0;
+    const rejectStale=prompt=>{staleConfirmations++;void prompt.dismiss();};
+    page.on("dialog",rejectStale);
+    await available.evaluate(button=>{window.staleResetButton=button;});
+    await dialog.locator("[data-provider-select]").selectOption("openai");
+    await page.evaluate(()=>window.staleResetButton.click());
+    assert.equal(attempts.length,0);assert.equal(staleConfirmations,0);
+    await available.evaluate(button=>{window.staleResetButton=button;});
+    await dialog.locator("[data-provider-select]").selectOption("pool");
+    await page.evaluate(()=>window.staleResetButton.click());
+    assert.equal(attempts.length,0);assert.equal(staleConfirmations,0);
+    await dialog.locator("[data-provider-select]").selectOption("openai");
+    page.off("dialog",rejectStale);
     // Two already-open pages share the native lock and durable pending record.
     const peer = await context.newPage();
     await peer.goto(baseURL + "/example/");
-    await expect(peer.locator(".limits-account-summary")).toContainText("3 banked resets");
+    await expect(peer.locator('[data-provider-card="openai"]')).toContainText("3 resets");
     await peer.evaluate(() => new Promise(resolve => {
       navigator.locks.request(`workspace-portal.reset-attempt.${location.origin}`, async () => {
         resolve(); await new Promise(release => {window.releaseResetLock = release;});
@@ -103,14 +127,21 @@ const baseURL = process.argv[2];
     await peer.getByRole("button", {name:"Account details", exact:true}).click();
     await expect(peer.getByRole("button", {name:"Retry saved attempt", exact:true})).toBeEnabled();
     for (const button of await peer.locator("#codex-limits-dialog").getByRole("button", {name:"Use reset…"}).all()) await expect(button).toBeDisabled();
+    const savedReset=await page.evaluate(()=>JSON.parse(localStorage.getItem(`workspace-portal.reset-attempt.${location.origin}`)));
+    assert.deepEqual(savedReset,{id:attempts[0].idempotencyKey,creditId:attempts[0].creditId,accountScope:attempts[0].accountScope});
     await peer.close(); await page.bringToFront();
-    await page.reload(); await page.getByRole("button", {name: "Account details", exact: true}).click();
+    await page.reload();
+    // The card exists only after the async app has mounted and its raw read completed.
+    await expect(primaryCard).toContainText("2 resets");
+    assert.deepEqual(await page.evaluate(()=>JSON.parse(localStorage.getItem(`workspace-portal.reset-attempt.${location.origin}`))),savedReset);
+    await primaryCard.click();await expect(dialog).toBeVisible();
     await expect(dialog.getByRole("button", {name: "Retry saved attempt"})).toBeEnabled();
     await dialog.getByRole("button", {name: "Retry saved attempt"}).click();
     await expect(page.locator("[data-reset-status]")).toHaveText("This reset attempt already completed.");
     assert.equal(attempts.length, 2); assert.deepEqual(attempts[1], attempts[0]);
     assert.equal(attempts[0].creditId, "reset-1");
-    await expect(page.locator(".limits-account-summary")).toContainText("2 banked resets");
+    assert.equal(attempts[0].accountScope,accountScope,"only guarded raw account scope reaches the reset POST");
+    await expect(primaryCard).toContainText("2 resets");
     await dialog.getByRole("button", {name: "Close", exact: true}).click();
 
     const input = page.locator("#message-form textarea");
@@ -239,6 +270,41 @@ const baseURL = process.argv[2];
       "workspace-portal.creation-draft")).body), frozenCreationBody);
     assert.equal(creationBody, frozenCreationBody, "recovery reuses the exact submitted body");
     assert.equal(draftWrites.length, writesBeforeLockedPaste, "locked recovery cannot upload more files");
+    // Configured provider cards reuse the same details dialog and never mutate routes.
+    const cardEffects=[];
+    page.on("request",request=>{if(request.method()==="POST" && /\/(?:codex-providers|settings|worker-provider)/.test(new URL(request.url()).pathname))cardEffects.push(request.url());});
+    const configured=[{id:"openai",label:"Subscription"},{id:"pool",label:"Pool"}];
+    await context.route(url=>url.pathname==="/api/codex-providers",route=>route.fulfill({json:{providers:[...configured,configured[0]],active:"pool",default:"pool",inherited:true,session:new URL(route.request().url()).searchParams.get("session")||"",workerOverrides:true}}));
+    await context.route(url=>url.pathname==="/api/codex-limits" && url.searchParams.has("provider"),route=>{
+      const id=new URL(route.request().url()).searchParams.get("provider");
+      return route.fulfill({json:{provider:{id,label:configured.find(provider=>provider.id===id).label},updatedAt:Date.now(),
+        ...(id==="openai"?{windows:[{windowDurationMins:300,usedPercent:90}],credits:{hasCredits:true,balance:"0"},
+          rateLimitResetCredits:{availableCount:3,credits:[{status:"available",resetType:"codexRateLimits",expiresAt:Math.floor(Date.now()/1000)+4*86400}]}}:
+          {metrics:{keyQuotas:[{remaining_value:250,limit_type:"tokens",limit_window:"day"}]}})}});
+    });
+    await page.goto(baseURL+"/example/");
+    const subscriptionCard=page.locator('[data-provider-card="openai"]'),poolCard=page.locator('[data-provider-card="pool"]');
+    await expect(page.locator("[data-provider-card]")).toHaveCount(2);
+    await expect(subscriptionCard).toContainText("10%");await expect(subscriptionCard).toContainText("0 credits");
+    await expect(subscriptionCard).toContainText("3 resets (4d reported)");
+    await expect(subscriptionCard.locator(".provider-card-usage")).toHaveAttribute("data-urgency","critical");
+    await expect(subscriptionCard.locator(".provider-card-resets")).toHaveAttribute("data-urgency","warning");
+    await expect(subscriptionCard).toHaveAttribute("aria-label",/Earliest reported expiry.*incomplete/);
+    await expect(poolCard).toContainText("250 tokens");await expect(poolCard).toContainText("Resets unavailable");
+    for(const width of [1280,390]) {
+      await page.setViewportSize({width,height:844});
+      await expect(subscriptionCard).toBeVisible();await expect(poolCard).toBeVisible();
+      await subscriptionCard.focus();await page.keyboard.press("Enter");
+      await expect(dialog).toBeVisible();await expect(dialog.locator("#codex-limits-title")).toContainText("Subscription");
+      await expect(dialog).toContainText("Credits: 0");await expect(dialog).toContainText("Earliest reported expiry");
+      await dialog.getByRole("button",{name:"Close",exact:true}).click();
+      await poolCard.click();await expect(dialog.locator("#codex-limits-title")).toContainText("Pool");
+      await expect(dialog).toContainText("250 of Not reported remaining");
+      await expect(dialog).toContainText("Reset information is unavailable");
+      await dialog.getByRole("button",{name:"Close",exact:true}).click();
+      assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+    }
+    assert.deepEqual(cardEffects,[]);assert.equal(attempts.length,2,"card views never redeem resets");
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 })().catch(error => {console.error(error); process.exitCode = 1;});

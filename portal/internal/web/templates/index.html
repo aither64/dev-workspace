@@ -5,7 +5,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Workspace</title>
-  <link rel="stylesheet" href="/static/style.css?v=20">
+  <link rel="stylesheet" href="/static/style.css?v=21">
   <link rel="stylesheet" href="/codex/assets/uploads.css?v=3">
 </head>
 <body data-index data-index-generated-at="{{.IndexGeneratedAt}}">
@@ -101,7 +101,7 @@
   <script src="/static/session-attention-store.js?v=4" defer></script>
   <script src="/static/browser-notifications.js?v=6" defer></script>
   <script src="/static/preparation.js?v=7" defer></script>
-  <script src="/static/app.js?v=92" defer></script>
+  <script src="/static/app.js?v=93" defer></script>
   <script src="/static/coordination.js?v=7" defer></script>
 </body>
 </html>
@@ -129,6 +129,7 @@
   <div id="codex-limits-panel" class="codex-limits-panel" data-native-controls="{{if or (not .SessionBackend) (eq .SessionBackend "codex")}}true{{else}}false{{end}}">
     <div class="limits-heading"><h2>Provider and limits</h2><button type="button" class="quiet icon-button" data-limits-details title="Account details" aria-label="Account details" aria-haspopup="dialog" aria-controls="codex-limits-dialog"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7v1"/></svg></button></div>
     <p data-limits-provider class="muted"></p><div data-limits-content></div>
+    <div data-provider-cards class="provider-cards" aria-label="Configured providers" hidden></div>
   </div>
 </section>
 <dialog id="codex-limits-dialog" aria-labelledby="codex-limits-title">
