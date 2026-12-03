@@ -37,63 +37,297 @@ import (
 
 type currentInstructionRecordingCodex struct {
 	*cpuFixtureNative
-	calls   int
-	current codexproviders.ResolvedBinding
-	policy  codex.ThreadPolicy
+	calls           int
+	current         codexproviders.ResolvedBinding
+	policy          codex.ThreadPolicy
+	observe         func(context.Context) error
+	beforeReconcile func() error
+}
+
+func (c *currentInstructionRecordingCodex) ObserveThreadIdentity(ctx context.Context, id, cwd, project string, state workspacecodex.ArchiveState) (workspacecodex.ThreadObservation, error) {
+	if c.observe != nil {
+		if err := c.observe(ctx); err != nil {
+			return workspacecodex.ThreadObservation{}, err
+		}
+	}
+	return c.cpuFixtureNative.ObserveThreadIdentity(ctx, id, cwd, project, state)
 }
 
 func (c *currentInstructionRecordingCodex) ReconcileCurrentLeadInstructions(_ context.Context, current codexproviders.ResolvedBinding, _ string, policy codex.ThreadPolicy) error {
 	c.calls++
 	c.current, c.policy = current, policy
+	if c.beforeReconcile != nil {
+		return c.beforeReconcile()
+	}
 	return nil
+}
+
+func currentInstructionFixture(t *testing.T, bindingSchema int) (*Server, *currentInstructionRecordingCodex, *teamruntime.Store, string) {
+	t.Helper()
+	s, store, _, statePath := lifecycleBoundCaptureFixture(t)
+	if err := os.WriteFile(filepath.Join(s.config.PackageRoot, "share/workspace-portal/runtime-contract.json"), []byte(`{"codexProviderBindingStateSchema":4,"codexProviderForkTransitionPolicy":2,"codexRuntimeAuthoritySchema":4}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Update(context.Background(), "example", "thread-1", false, func(r *teamruntime.Roster) error {
+		r.PresetID, r.CatalogDigest, r.TeamDigest = "solo", strings.Repeat("a", 64), strings.Repeat("b", 64)
+		r.LeadModel, r.LeadEffort = "fixture-model", "high"
+		r.LeadInstructions = "Retain the original lead task and access."
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var state codexproviders.State
+	if err := json.Unmarshal(data, &state); err != nil {
+		t.Fatal(err)
+	}
+	if bindingSchema == 4 {
+		state.Schema, state.Workers = 4, map[string]codexproviders.WorkerSelection{}
+		data, _ = json.Marshal(state)
+		if err := os.WriteFile(statePath, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		manifest := filepath.Join(s.config.Workspace, "work/example/portal.yml")
+		data, err = os.ReadFile(manifest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := strings.Replace(string(data), "schema: 6", "schema: 7", 1)
+		text = strings.Replace(text, "binding_schema: 3", "binding_schema: 4", 1)
+		if err := os.WriteFile(manifest, []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	authority, err := session.LoadRuntimeAuthority(s.config.AuthorityDir, "example", s.config.Workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authority.Schema = bindingSchema
+	data, _ = json.Marshal(authority)
+	if err := os.WriteFile(filepath.Join(s.config.AuthorityDir, "example.json"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	base := s.config.Codex.(*boundRecoveryTestCodex)
+	scopes := map[string]turnretry.Scope{}
+	for _, thread := range []string{"thread-1", "root-child", "member-origin", "member-child"} {
+		scopes[thread] = turnretry.Scope{Workspace: s.config.Workspace, Slug: "example", Root: "thread-1", Thread: thread, Socket: s.config.CodexSocket}
+	}
+	client := &currentInstructionRecordingCodex{cpuFixtureNative: &cpuFixtureNative{Client: base.boundMemberCodex.Client, scopes: scopes}}
+	s.config.Codex = client
+	return s, client, store, statePath
+}
+
+func currentInstructionResult(t *testing.T, done <-chan error) error {
+	t.Helper()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(5 * time.Second):
+		t.Fatal("current instruction attempt did not finish")
+		return nil
+	}
+}
+
+func TestCurrentLeadInstructionPreflightLeavesRuntimeAvailable(t *testing.T) {
+	for _, disposition := range []string{"unavailable", "cancelled"} {
+		t.Run(disposition, func(t *testing.T) {
+			s, client, _, _ := currentInstructionFixture(t, 4)
+			initial, err := session.LockRuntimeExclusive(s.config.AuthorityDir, "example")
+			if err != nil {
+				t.Fatal(err)
+			}
+			initial.Close()
+			entered, release := make(chan struct{}), make(chan struct{})
+			client.observe = func(ctx context.Context) error {
+				close(entered)
+				select {
+				case <-release:
+					return errors.New("synthetic observation unavailable")
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			completed := false
+			done := make(chan error, 1)
+			go func() {
+				done <- s.reconcileCurrentLeadInstructions(ctx, "example", "thread-1", func() { completed = true })
+			}()
+			select {
+			case <-entered:
+			case <-ctx.Done():
+				t.Fatal("preflight did not enter observation")
+			}
+			path := filepath.Join(s.config.AuthorityDir, "example.lock")
+			before, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// This is an independent writer on the very same lock inode while
+			// native observation remains blocked, not an unlocked fake seam.
+			writer, err := session.LockRuntimeExclusive(s.config.AuthorityDir, "example")
+			if err != nil {
+				close(release)
+				t.Fatal("unavailable preflight occupied runtime EX", err)
+			}
+			defer writer.Close()
+			after, err := os.Stat(path)
+			if err != nil || !os.SameFile(before, after) {
+				t.Fatal("writer did not acquire the original inode", err)
+			}
+			if disposition == "cancelled" {
+				cancel()
+			} else {
+				close(release)
+			}
+			if err := currentInstructionResult(t, done); err == nil || completed || client.calls != 0 {
+				t.Fatalf("failed preflight reached native reconciliation: err=%v completed=%t calls=%d", err, completed, client.calls)
+			}
+			writer.Close()
+		})
+	}
+}
+
+func TestCurrentLeadInstructionPreflightRepeatsProtectedProof(t *testing.T) {
+	s, client, store, _ := currentInstructionFixture(t, 4)
+	unlocked, protected := 0, 0
+	client.observe = func(context.Context) error {
+		probe, err := session.LockRuntimeExclusive(s.config.AuthorityDir, "example")
+		if err == nil {
+			unlocked++
+			probe.Close()
+		} else {
+			protected++
+		}
+		return nil
+	}
+	owned := func() error {
+		if lock, err := session.LockRuntimeShared(s.config.AuthorityDir, "example"); err == nil {
+			lock.Close()
+			return errors.New("native reconciliation lost runtime EX")
+		}
+		if release, err := store.TryLockOperation("example"); err == nil {
+			release()
+			return errors.New("native reconciliation lost team ownership")
+		}
+		return nil
+	}
+	client.beforeReconcile = owned
+	completed := false
+	err := s.reconcileCurrentLeadInstructions(context.Background(), "example", "thread-1", func() {
+		if err := owned(); err != nil {
+			t.Error(err)
+		}
+		completed = true
+	})
+	if err != nil || !completed || client.calls != 1 || unlocked == 0 || protected != unlocked {
+		t.Fatalf("proof/ownership changed: err=%v completed=%t calls=%d preflight=%d protected=%d", err, completed, client.calls, unlocked, protected)
+	}
+	if lock, err := session.LockRuntimeExclusive(s.config.AuthorityDir, "example"); err != nil {
+		t.Fatal("runtime ownership leaked", err)
+	} else {
+		lock.Close()
+	}
+	if release, err := store.TryLockOperation("example"); err != nil {
+		t.Fatal("team ownership leaked", err)
+	} else {
+		release()
+	}
+}
+
+func TestCurrentLeadInstructionPreflightCannotAuthorizeDrift(t *testing.T) {
+	for _, drift := range []string{"profile", "readiness", "route", "cancelled"} {
+		t.Run(drift, func(t *testing.T) {
+			s, client, store, statePath := currentInstructionFixture(t, 4)
+			// Hold final admission while the unprivileged preflight completes.
+			writer, err := session.LockRuntimeExclusive(s.config.AuthorityDir, "example")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer writer.Close()
+			entered := make(chan struct{})
+			var once sync.Once
+			client.observe = func(context.Context) error { once.Do(func() { close(entered) }); return nil }
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			completed := false
+			done := make(chan error, 1)
+			go func() {
+				done <- s.reconcileCurrentLeadInstructions(ctx, "example", "thread-1", func() { completed = true })
+			}()
+			select {
+			case <-entered:
+			case <-ctx.Done():
+				t.Fatal("preflight waited on runtime EX")
+			}
+			// ObserveRetained owns the team lock for its whole proof. Its release
+			// proves preflight ended; our writer still excludes the final pass.
+			for {
+				if release, err := store.TryLockOperation("example"); err == nil {
+					release()
+					break
+				}
+				select {
+				case <-ctx.Done():
+					t.Fatal("preflight did not release team ownership")
+				case <-time.After(time.Millisecond):
+				}
+			}
+			switch drift {
+			case "profile":
+				target, err := os.Readlink(s.config.HostProfile)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(target, s.config.HostProfile+".replacement"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Rename(s.config.HostProfile+".replacement", s.config.HostProfile); err != nil {
+					t.Fatal(err)
+				}
+			case "readiness":
+				authority, err := session.LoadRuntimeAuthority(s.config.AuthorityDir, "example", s.config.Workspace)
+				if err != nil {
+					t.Fatal(err)
+				}
+				authority.State = "creating"
+				data, _ := json.Marshal(authority)
+				if err := os.WriteFile(filepath.Join(s.config.AuthorityDir, "example.json"), data, 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "route":
+				data, err := os.ReadFile(statePath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				data = bytes.ReplaceAll(data, []byte(`"root-child"`), []byte(`"changed-root"`))
+				if err := os.WriteFile(statePath, data, 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "cancelled":
+				cancel()
+			}
+			writer.Close()
+			if err := currentInstructionResult(t, done); err == nil || completed || client.calls != 0 {
+				t.Fatalf("positive preflight authorized changed state: err=%v completed=%t calls=%d", err, completed, client.calls)
+			}
+		})
+	}
 }
 
 func TestCurrentLeadInstructionAuthorityMatchesBinding(t *testing.T) {
 	for _, bindingSchema := range []int{3, 4} {
 		for _, fault := range []string{"none", "authority-schema", "revision", "incarnation"} {
 			t.Run(fmt.Sprintf("binding%d/%s", bindingSchema, fault), func(t *testing.T) {
-				s, store, _, statePath := lifecycleBoundCaptureFixture(t)
-				if err := os.WriteFile(filepath.Join(s.config.PackageRoot, "share/workspace-portal/runtime-contract.json"), []byte(`{"codexProviderBindingStateSchema":4,"codexProviderForkTransitionPolicy":2,"codexRuntimeAuthoritySchema":4}`), 0600); err != nil {
-					t.Fatal(err)
-				}
-				if _, err := store.Update(context.Background(), "example", "thread-1", false, func(r *teamruntime.Roster) error {
-					r.PresetID, r.CatalogDigest, r.TeamDigest = "solo", strings.Repeat("a", 64), strings.Repeat("b", 64)
-					r.LeadModel, r.LeadEffort = "fixture-model", "high"
-					r.LeadInstructions = "Retain the original lead task and access."
-					return nil
-				}); err != nil {
-					t.Fatal(err)
-				}
-				data, err := os.ReadFile(statePath)
-				if err != nil {
-					t.Fatal(err)
-				}
-				var state codexproviders.State
-				if err := json.Unmarshal(data, &state); err != nil {
-					t.Fatal(err)
-				}
-				if bindingSchema == 4 {
-					state.Schema, state.Workers = 4, map[string]codexproviders.WorkerSelection{}
-					data, _ = json.Marshal(state)
-					if err := os.WriteFile(statePath, data, 0600); err != nil {
-						t.Fatal(err)
-					}
-					manifest := filepath.Join(s.config.Workspace, "work/example/portal.yml")
-					data, err = os.ReadFile(manifest)
-					if err != nil {
-						t.Fatal(err)
-					}
-					text := strings.Replace(string(data), "schema: 6", "schema: 7", 1)
-					text = strings.Replace(text, "binding_schema: 3", "binding_schema: 4", 1)
-					if err := os.WriteFile(manifest, []byte(text), 0600); err != nil {
-						t.Fatal(err)
-					}
-				}
+				s, client, _, _ := currentInstructionFixture(t, bindingSchema)
 				authority, err := session.LoadRuntimeAuthority(s.config.AuthorityDir, "example", s.config.Workspace)
 				if err != nil {
 					t.Fatal(err)
 				}
-				authority.Schema = bindingSchema
 				switch fault {
 				case "authority-schema":
 					authority.Schema = 7 - bindingSchema
@@ -102,19 +336,10 @@ func TestCurrentLeadInstructionAuthorityMatchesBinding(t *testing.T) {
 				case "incarnation":
 					authority.TmuxIdentity = strings.Repeat("d", 64)
 				}
-				data, _ = json.Marshal(authority)
+				data, _ := json.Marshal(authority)
 				if err := os.WriteFile(filepath.Join(s.config.AuthorityDir, "example.json"), data, 0600); err != nil {
 					t.Fatal(err)
 				}
-				// Reuse the existing semantic-read double with the complete sealed
-				// current/history set, rather than a recovery-only metadata reader.
-				base := s.config.Codex.(*boundRecoveryTestCodex)
-				scopes := map[string]turnretry.Scope{}
-				for _, thread := range []string{"thread-1", "root-child", "member-origin", "member-child"} {
-					scopes[thread] = turnretry.Scope{Workspace: s.config.Workspace, Slug: "example", Root: "thread-1", Thread: thread, Socket: s.config.CodexSocket}
-				}
-				client := &currentInstructionRecordingCodex{cpuFixtureNative: &cpuFixtureNative{Client: base.boundMemberCodex.Client, scopes: scopes}}
-				s.config.Codex = client
 				completed := false
 				err = s.reconcileCurrentLeadInstructions(context.Background(), "example", "thread-1", func() { completed = true })
 				if fault != "none" {

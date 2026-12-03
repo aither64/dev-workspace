@@ -795,7 +795,10 @@ func (s *Server) reconcileCurrentLeadInstructions(ctx context.Context, slug, ori
 		return err
 	}
 	defer unlockTransition()
-	if err := s.requireCurrentHostProfileFor(slug); err != nil {
+	// This result grants no execution authority. An unavailable observation must
+	// leave runtime EX free for ordinary session commands; the protected path
+	// below repeats every candidate and observation check after acquisition.
+	if _, _, err := s.observeCurrentLeadInstructionOrigin(ctx, slug, originalRoot); err != nil {
 		return err
 	}
 	lock, err := session.LockRuntimeExclusiveContext(ctx, s.config.AuthorityDir, slug)
@@ -803,45 +806,8 @@ func (s *Server) reconcileCurrentLeadInstructions(ctx context.Context, slug, ori
 		return err
 	}
 	defer lock.Close()
-	if err := s.requireCurrentHostProfileFor(slug); err != nil {
-		return err
-	}
-	if err := s.requireMaintenanceAdmission(); err != nil {
-		return err
-	}
-	if err := s.requireCodexSessionBackend(slug); err != nil {
-		return err
-	}
-	summary, err := session.Find(s.config.Workspace, slug)
-	if err != nil || summary.Archived || (summary.Schema != 6 && summary.Schema != 7) || summary.Codex.BindingSchema < 3 || summary.Codex.ThreadID != originalRoot || session.RequireRetainedReady(summary, s.config.CodexSocket) != nil {
-		return errors.New("current instruction origin is not ready")
-	}
-	if owner, err := session.PendingLifecycle(s.config.Workspace, slug); err != nil || owner != "" {
-		return errors.New("current instruction has an unfinished lifecycle")
-	}
-	if s.config.RecoverSessions {
-		record, err := s.recoveryStore().Load(slug)
-		if err != nil || record.ThreadID != originalRoot || record.SocketPath != s.config.CodexSocket || record.Continuation != nil {
-			return errors.New("current instruction origin is held for recovery")
-		}
-	}
-	if err := RequireObservationReceipts(summary, s.config.UserStateRoot, "", ""); err != nil {
-		return err
-	}
-	service, err := s.teamService(slug)
+	summary, service, err := s.observeCurrentLeadInstructionOrigin(ctx, slug, originalRoot)
 	if err != nil {
-		return err
-	}
-	if summary.HasCreation() {
-		identity, err := session.ObservationIdentity(summary.Workspace, slug, filepath.Join(summary.Workspace, summary.Root, slug), originalRoot)
-		if err != nil {
-			return err
-		}
-		observation, err := service.ObserveRetained(ctx, slug, originalRoot, identity)
-		if err != nil || !observation.ActivityKnown {
-			return errors.New("current instruction retained observation is unavailable")
-		}
-	} else if err := s.requireOrdinaryRetainedMutation(ctx, summary); err != nil {
 		return err
 	}
 	unlockTeam, err := service.Store.LockOperation(ctx, slug)
@@ -898,6 +864,53 @@ func (s *Server) reconcileCurrentLeadInstructions(ctx context.Context, slug, ori
 	}
 	completed()
 	return nil
+}
+
+// The observer owns and closes its team operation lock. Both the unprivileged
+// preflight and final runtime-locked pass use the same fresh candidate checks.
+func (s *Server) observeCurrentLeadInstructionOrigin(ctx context.Context, slug, originalRoot string) (*session.Summary, teamruntime.Service, error) {
+	if err := s.requireCurrentHostProfileFor(slug); err != nil {
+		return nil, teamruntime.Service{}, err
+	}
+	if err := s.requireMaintenanceAdmission(); err != nil {
+		return nil, teamruntime.Service{}, err
+	}
+	if err := s.requireCodexSessionBackend(slug); err != nil {
+		return nil, teamruntime.Service{}, err
+	}
+	summary, err := session.Find(s.config.Workspace, slug)
+	if err != nil || summary.Archived || (summary.Schema != 6 && summary.Schema != 7) || summary.Codex.BindingSchema < 3 || summary.Codex.ThreadID != originalRoot || session.RequireRetainedReady(summary, s.config.CodexSocket) != nil {
+		return nil, teamruntime.Service{}, errors.New("current instruction origin is not ready")
+	}
+	if owner, err := session.PendingLifecycle(s.config.Workspace, slug); err != nil || owner != "" {
+		return nil, teamruntime.Service{}, errors.New("current instruction has an unfinished lifecycle")
+	}
+	if s.config.RecoverSessions {
+		record, err := s.recoveryStore().Load(slug)
+		if err != nil || record.ThreadID != originalRoot || record.SocketPath != s.config.CodexSocket || record.Continuation != nil {
+			return nil, teamruntime.Service{}, errors.New("current instruction origin is held for recovery")
+		}
+	}
+	if err := RequireObservationReceipts(summary, s.config.UserStateRoot, "", ""); err != nil {
+		return nil, teamruntime.Service{}, err
+	}
+	service, err := s.teamService(slug)
+	if err != nil {
+		return nil, teamruntime.Service{}, err
+	}
+	if summary.HasCreation() {
+		identity, err := session.ObservationIdentity(summary.Workspace, slug, filepath.Join(summary.Workspace, summary.Root, slug), originalRoot)
+		if err != nil {
+			return nil, teamruntime.Service{}, err
+		}
+		observation, err := service.ObserveRetained(ctx, slug, originalRoot, identity)
+		if err != nil || !observation.ActivityKnown {
+			return nil, teamruntime.Service{}, errors.New("current instruction retained observation is unavailable")
+		}
+	} else if err := s.requireOrdinaryRetainedMutation(ctx, summary); err != nil {
+		return nil, teamruntime.Service{}, err
+	}
+	return summary, service, nil
 }
 
 func (s *Server) Close() {
