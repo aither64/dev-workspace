@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -15,11 +17,12 @@ import (
 	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/monitoroperation"
 	"github.com/aither64/dev-workspace/portal/internal/piruntime"
+	"golang.org/x/sys/unix"
 )
 
 type endpointPiTransport struct {
 	mu               sync.Mutex
-	t                *testing.T
+	t                testing.TB
 	store            *Store
 	phase            string
 	err              error
@@ -28,6 +31,7 @@ type endpointPiTransport struct {
 	last             PiMessageRecord
 	entered, release chan struct{}
 	prepares         int
+	onLookup         func()
 }
 
 func (f *endpointPiTransport) Prepare(context.Context, EndpointRecord) (PiPreparation, error) {
@@ -88,12 +92,30 @@ func (f *endpointPiTransport) Lookup(_ context.Context, m PiMessageRecord) (piru
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.lookups++
+	if f.onLookup != nil {
+		f.onLookup()
+	}
 	return f.receipt(m), f.err
 }
 
-func endpointServiceFixture(t *testing.T) (Service, map[string]EndpointRecord, *testTransport, *endpointPiTransport) {
+func endpointServiceFixture(t testing.TB) (Service, map[string]EndpointRecord, *testTransport, *endpointPiTransport) {
 	t.Helper()
-	s, legacy, native := fixture(t)
+	store, err := NewStore(t.TempDir(), "/workspace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := map[string]Identity{}
+	for _, slug := range []string{"a", "b", "c"} {
+		legacy[slug] = Identity{slug, "thread-" + slug, "incarnation-" + slug}
+	}
+	native := &testTransport{receipts: map[string]codex.SendReceipt{}}
+	s := Service{Store: store, Resolve: func(slug string) (Identity, error) {
+		v, ok := legacy[slug]
+		if !ok {
+			return Identity{}, errors.New("session missing")
+		}
+		return v, nil
+	}, Lock: func(context.Context, string) (func(), error) { return func() {}, nil }, Transport: native}
 	endpoints := map[string]EndpointRecord{}
 	for _, slug := range []string{"a", "b"} {
 		value := legacy[slug]
@@ -119,6 +141,219 @@ func endpointServiceFixture(t *testing.T) (Service, map[string]EndpointRecord, *
 	pi := &endpointPiTransport{t: t, store: s.Store, phase: "Accepted"}
 	s.Pi = pi
 	return s, endpoints, native, pi
+}
+
+func capturedPiFixture(t testing.TB, text string) (Service, string, *endpointPiTransport) {
+	t.Helper()
+	s, ids, _, pi := endpointServiceFixture(t)
+	ctx := context.Background()
+	if _, err := s.RunEndpoint(ctx, ids["a"], Request{Action: "allow", Peer: "p", Approval: "explicit user reference"}); err != nil {
+		t.Fatal(err)
+	}
+	id := strings.Repeat("e", 32)
+	if _, err := s.RunEndpoint(ctx, ids["a"], Request{Action: "send", Peer: "p", MessageID: id, Message: text}); err != nil {
+		t.Fatal(err)
+	}
+	pi.err = errors.New("lost acknowledgement")
+	if err := s.Dispatch(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	pi.err, pi.phase = nil, "Unknown"
+	return s, id, pi
+}
+
+func capturedLedgerSnapshot(t testing.TB, store *Store) (communicationStamp, []byte) {
+	t.Helper()
+	stamp, err := store.communicationStamp()
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(store.directory, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return stamp, data
+}
+
+func TestTypedPiReconciliationNoOpKeepsFreshLookup(t *testing.T) {
+	for _, lookupError := range []bool{false, true} {
+		t.Run(fmt.Sprint("lookup-error-", lookupError), func(t *testing.T) {
+			s, id, pi := capturedPiFixture(t, "original")
+			if lookupError {
+				pi.err = errors.New("lookup unavailable")
+			}
+			admissions := 0
+			s.Store.Schema2Write = func(_ context.Context, run func() error) error { admissions++; return run() }
+			if _, err := s.PendingEndpointIDs(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			pendingReads, reads := s.Store.pendingReads, s.Store.RecordReads()
+			stamp, data := capturedLedgerSnapshot(t, s.Store)
+			for i := 0; i < 3; i++ {
+				if err := s.Dispatch(context.Background(), id); err != nil {
+					t.Fatal(err)
+				}
+				gotStamp, gotData := capturedLedgerSnapshot(t, s.Store)
+				if gotStamp != stamp || string(gotData) != string(data) {
+					t.Fatal("identical reconciliation replaced the ledger")
+				}
+			}
+			if pi.lookups != 3 || pi.sends != 1 || admissions != 6 || s.Store.RecordReads()-reads < 12 {
+				t.Fatal("no-op bypassed fresh lookup/admission/reads or resent", pi.lookups, pi.sends, admissions)
+			}
+			if ids, err := s.PendingEndpointIDs(context.Background()); err != nil || len(ids) != 1 || ids[0] != id || s.Store.pendingReads != pendingReads {
+				t.Fatal("unchanged retry invalidated the pending selection", ids, err)
+			}
+		})
+	}
+}
+
+func TestTypedPiReconciliationPersistsChanges(t *testing.T) {
+	for _, change := range []string{"Accepted", "NotSubmitted", "detail", "status"} {
+		t.Run(change, func(t *testing.T) {
+			s, id, pi := capturedPiFixture(t, "original")
+			if change == "detail" || change == "status" {
+				if err := s.Store.locked(context.Background(), true, func(st *state) error {
+					if change == "detail" {
+						st.Pi.Messages[0].Detail = "another unresolved detail"
+					} else {
+						st.Pi.Messages[0].Status = "submitting"
+					}
+					return s.Store.save(st)
+				}); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				pi.phase = change
+			}
+			stamp, data := capturedLedgerSnapshot(t, s.Store)
+			if err := s.Dispatch(context.Background(), id); err != nil {
+				t.Fatal(err)
+			}
+			gotStamp, gotData := capturedLedgerSnapshot(t, s.Store)
+			st, err := s.Store.read() // Ordinary strict reload of the real-change path.
+			if err != nil {
+				t.Fatal(err)
+			}
+			m := st.aggregate().Messages[0]
+			outcome, status, detail := "unknown", "held", "Delivery is unconfirmed"
+			if change == "Accepted" {
+				outcome, status, detail = "accepted", "delivered", ""
+			} else if change == "NotSubmitted" {
+				outcome = "not_submitted"
+			}
+			if gotStamp == stamp || string(gotData) == string(data) || m.PiDelivery.Outcome != outcome || m.Status != status || m.Detail != detail || pi.sends != 1 || pi.lookups != 1 {
+				t.Fatal("changed reconciliation was lost", m.Status, m.Detail, m.PiDelivery.Outcome)
+			}
+			if err := s.Dispatch(context.Background(), id); err != nil {
+				t.Fatal(err)
+			}
+			finalStamp, finalData := capturedLedgerSnapshot(t, s.Store)
+			expectedLookups := 1
+			if outcome == "unknown" {
+				expectedLookups++
+			}
+			if finalStamp != gotStamp || string(finalData) != string(gotData) || pi.sends != 1 || pi.lookups != expectedLookups {
+				t.Fatal("terminal/retry semantics changed", pi.lookups, pi.sends)
+			}
+		})
+	}
+}
+
+func TestTypedPiReconciliationNoOpRetainsCASAndAdmission(t *testing.T) {
+	for _, refusal := range []string{"drift", "admission", "skipped", "lock-cancel"} {
+		t.Run(refusal, func(t *testing.T) {
+			s, id, pi := capturedPiFixture(t, "original")
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			stamp, data := capturedLedgerSnapshot(t, s.Store)
+			want := piruntime.ErrConflict
+			admissions := 0
+			s.Store.Schema2Write = func(_ context.Context, run func() error) error {
+				admissions++
+				if admissions == 2 {
+					switch refusal {
+					case "admission":
+						return piruntime.ErrHeld
+					case "skipped":
+						return nil
+					case "lock-cancel":
+						cancel()
+					}
+				}
+				return run()
+			}
+			if refusal == "drift" {
+				pi.onLookup = func() {
+					if err := s.Store.lockedAdmitted(ctx, true, true, func(st *state) error {
+						st.Pi.Messages[0].Detail = "concurrent detail"
+						return s.Store.save(st)
+					}); err != nil {
+						t.Fatal(err)
+					}
+					stamp, data = capturedLedgerSnapshot(t, s.Store)
+				}
+			} else if refusal == "lock-cancel" {
+				var lock *os.File
+				t.Cleanup(func() {
+					if lock != nil {
+						lock.Close()
+					}
+				})
+				pi.onLookup = func() {
+					var err error
+					lock, err = os.OpenFile(filepath.Join(s.Store.directory, "state.lock"), os.O_RDWR, 0600)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+						t.Fatal(err)
+					}
+				}
+				want = context.Canceled
+			} else if refusal == "admission" {
+				want = piruntime.ErrHeld
+			} else {
+				want = piruntime.ErrUnavailable
+			}
+			if err := s.Dispatch(ctx, id); !errors.Is(err, want) {
+				t.Fatal("no-op bypassed refusal", err, want)
+			}
+			gotStamp, gotData := capturedLedgerSnapshot(t, s.Store)
+			if gotStamp != stamp || string(gotData) != string(data) || admissions != 2 || pi.lookups != 1 || pi.sends != 1 {
+				t.Fatal("refused reconciliation changed the ledger or resent")
+			}
+		})
+	}
+}
+
+func BenchmarkCapturedPiUnchangedReconciliation(b *testing.B) {
+	s, id, pi := capturedPiFixture(b, strings.Repeat("x", 8*1024))
+	ctx := context.Background()
+	admissions := 0
+	s.Store.Schema2Write = func(_ context.Context, run func() error) error { admissions++; return run() }
+	stamp, _ := capturedLedgerSnapshot(b, s.Store)
+	writes := 0
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := s.Dispatch(ctx, id); err != nil {
+			b.Fatal(err)
+		}
+		next, err := s.Store.communicationStamp()
+		if err != nil {
+			b.Fatal(err)
+		}
+		if next != stamp {
+			writes++
+		}
+		stamp = next
+	}
+	b.StopTimer()
+	if admissions != 2*b.N || pi.lookups != b.N || pi.sends != 1 {
+		b.Fatal("benchmark bypassed the full reconciliation path")
+	}
+	b.ReportMetric(float64(writes)/float64(b.N), "writes/op")
 }
 
 func TestTypedCommunicationFourDirections(t *testing.T) {

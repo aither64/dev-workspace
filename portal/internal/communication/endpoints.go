@@ -597,7 +597,6 @@ func (s Service) reconcileCapturedPi(ctx context.Context, id string) error {
 	}
 	return s.writeEndpoints(ctx, true, func(st *state) error {
 		p := st.aggregate()
-		old, _ := json.Marshal(p)
 		for i := range p.Messages {
 			m := &p.Messages[i]
 			if m.ID != id {
@@ -609,13 +608,23 @@ func (s Service) reconcileCapturedPi(ctx context.Context, id string) error {
 			if m.PiDelivery == nil {
 				return piruntime.ErrConflict
 			}
-			m.PiDelivery.Outcome = outcome
-			m.Status = "held"
-			m.Detail = "Delivery is unconfirmed"
+			next := *m
+			delivery := *m.PiDelivery
+			next.PiDelivery = &delivery
+			next.PiDelivery.Outcome = outcome
+			next.Status = "held"
+			next.Detail = "Delivery is unconfirmed"
 			if outcome == "accepted" {
-				m.Status = "delivered"
-				m.Detail = ""
+				next.Status = "delivered"
+				next.Detail = ""
 			}
+			// Fresh lookup, admission and the original-record CAS still run on
+			// every retry. An identical result needs no ledger reconstruction.
+			if reflect.DeepEqual(next, *m) {
+				return nil
+			}
+			old, _ := json.Marshal(p)
+			*m = next
 			if err := validatePiCommunicationTransition(old, p); err != nil {
 				return err
 			}
