@@ -31,6 +31,7 @@ module DevWorkspaceHost
         target, identity = argv
         raise Error, 'invalid provider operation UUID' unless identity.match?(PROVIDER_OPERATION_ID)
         with_current_generation_lock(mode: File::LOCK_SH) do
+          require_no_foreign_maintenance!
           catalog = provider_catalog
           raise Error, 'provider is unavailable' unless catalog.fetch('catalog').fetch('providers').any? { |p| p.fetch('id') == target }
           provider_locked(entry) do
@@ -76,6 +77,7 @@ module DevWorkspaceHost
       when 'recover'
         raise Error, 'provider recovery takes only a workspace name' unless argv.empty?
         with_current_generation_lock(mode: File::LOCK_SH) do
+          require_no_foreign_maintenance!
           system! 'systemctl', '--user', 'start', provider_worker_unit(entry)
         end
       else
@@ -490,7 +492,10 @@ module DevWorkspaceHost
         end
         if operation['strategy'] == 'scoped-v1'
           begin
-            with_current_generation_lock(mode: File::LOCK_SH | File::LOCK_NB) { provider_run_scoped(entry) }
+            with_current_generation_lock(mode: File::LOCK_SH | File::LOCK_NB) do
+              require_no_foreign_maintenance!
+              provider_run_scoped(entry)
+            end
           rescue Error => error
             raise unless error.message == 'workspace package transition is in progress; retry shortly'
             provider_locked(entry) do
@@ -506,7 +511,10 @@ module DevWorkspaceHost
           next
         end
         if operation.fetch('phase') != 'waiting'
-          with_current_generation_lock { provider_recover(entry) }
+          with_current_generation_lock do
+            require_no_foreign_maintenance!
+            provider_recover(entry)
+          end
           provider_worker_pause
           next
         end
@@ -516,6 +524,7 @@ module DevWorkspaceHost
         inventory = nil
         blockers = []
         with_current_generation_lock(mode: File::LOCK_SH) do
+          require_no_foreign_maintenance!
           begin
             require_no_unfinished_lifecycle_operations!([entry], operation: 'provider switch')
             inventory = provider_helper(entry, 'inventory')
@@ -541,6 +550,7 @@ module DevWorkspaceHost
           next
         end
         with_current_generation_lock do
+          require_no_foreign_maintenance!
           provider_locked(entry) do
             state = provider_state(entry)
             next unless state.dig('operation', 'id') == operation.fetch('id') && state.dig('operation', 'phase') == 'waiting'
@@ -586,6 +596,9 @@ module DevWorkspaceHost
         end
         # Stay available after terminal phases. A request accepted while this
         # service is active must not miss an exiting worker's final observation.
+        provider_worker_pause
+      rescue Error => error
+        raise unless error.message == 'workspace maintenance must finish or recover before another transition'
         provider_worker_pause
       end
     end

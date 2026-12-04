@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative '../support/workspace_host_test_case'
+require 'timeout'
 
 class ScopedProviderTestHost < DevWorkspaceHost::Host
   attr_accessor :scoped_failure, :catalog
@@ -59,6 +60,171 @@ class ForkProviderTestHost < ScopedProviderTestHost
 end
 
 class WorkspaceHostTest
+  def test_provider_maintenance_fences_all_effect_entries_before_provider_locks
+    with_scoped_provider_host do |host, entry|
+      profile = host.instance_variable_get(:@profile)
+      FileUtils.mkdir_p(File.dirname(profile))
+      File.symlink(host.send(:package_root), profile)
+      generation = DevWorkspaceHost::Host.instance_method(:with_current_generation_lock)
+      host.define_singleton_method(:with_current_generation_lock) do |**options, &block|
+        @lock_modes << options.fetch(:mode, File::LOCK_EX)
+        generation.bind_call(self, **options, &block)
+      end
+      id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+      host.send(:provider_command, ['request', 'example', 'pool', id])
+      state_path = host.send(:provider_state_path, entry)
+      original = File.binread(state_path)
+      area = File.join(host.instance_variable_get(:@state), 'maintenance')
+      FileUtils.mkdir_p(area)
+      File.write(File.join(area, 'fixture.json'), '{}')
+      active = {'phase' => 'pausing', 'operationId' => 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'}
+      checks = 0
+      test = self
+      host.define_singleton_method(:maintenance_control) do |request, **|
+        raise 'unexpected maintenance mutation' unless request == {'action' => 'active'}
+        checks += 1
+        File.open(transition_lock_file, File::RDWR) { |lock| test.refute(lock.flock(File::LOCK_EX | File::LOCK_NB), 'maintenance check preceded generation ownership') }
+        File.open(File.join(provider_directory(entry), 'request.lock'), File::RDWR) { |lock| test.assert(lock.flock(File::LOCK_EX | File::LOCK_NB), 'maintenance check followed provider mutex') }
+        {'status' => active.fetch('phase'), 'operation' => active}
+      end
+      proof = {'schema' => 1, 'kind' => 'member-origin', 'sourcePackage' => host.send(:package_root), 'workspace' => entry.fetch('name'),
+        'root' => entry.fetch('root'), 'socket' => host.send(:instance_runtime, entry).fetch(:codex),
+        'key' => {'workspace' => entry.fetch('root'), 'slug' => 'one', 'incarnation' => 'c' * 64, 'rootThreadId' => 'root-one', 'member' => 'implementer0', 'originalThreadId' => 'member-one'},
+        'expectedRevision' => 1, 'provider' => 'pool', 'rosterRevision' => 1, 'rosterDigest' => 'd' * 64, 'projectId' => id}
+      bytes = JSON.generate(proof)
+      entries = [
+        -> { host.send(:provider_command, ['request', 'example', 'pool', 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee']) },
+        -> { host.send(:provider_command, ['recover', 'example', id]) },
+        -> { host.send(:provider_command, ['cancel', 'example', id]) },
+        -> { host.send(:legacy_provider_command, ['request', 'example', 'pool', id]) },
+        -> { host.send(:legacy_provider_command, ['recover', 'example']) },
+        -> { host.send(:provider_bind_creation, entry, ['one', 'c' * 64, 'pool']) },
+        -> { host.send(:provider_bind_root, entry, ['one', 'root-one']) },
+        -> { host.instance_variable_set(:@input, StringIO.new(bytes)); host.send(:provider_bind_member, entry, ['one', 'root-one', '--member-registration', Digest::SHA256.hexdigest(bytes)]) },
+        -> { host.send(:provider_fork_write_command, entry, 'fork-reserve', [id, '/unused-proof', 'd' * 64, 'reserve']) },
+        -> { host.send(:provider_fork_write_command, entry, 'fork-reserve', [id, '/unused-proof', 'd' * 64, 'first-intent']) },
+        -> { host.send(:provider_fork_write_command, entry, 'fork-commit', [id, '/unused-proof', 'd' * 64, 'commit']) },
+        -> { host.send(:provider_fork_worker_ownership, entry, {}) { flunk 'worker admitted' } },
+        -> { host.send(:provider_fork_run_helper, entry, JSON.parse(original).fetch('operation')) },
+        -> { host.send(:provider_fork_restore_canceled, entry, {}) }
+      ]
+      host.calls.clear
+      entries.each do |call|
+        error = assert_raises(DevWorkspaceHost::Error, &call)
+        assert_equal('workspace maintenance must finish or recover before another transition', error.message)
+        assert_equal(original, File.binread(state_path))
+      end
+      %i[provider_fork_reserve provider_fork_first_intent provider_fork_commit provider_fork_selection_only].each do |method|
+        host.send(:with_current_generation_lock, mode: File::LOCK_SH) do
+          error = assert_raises(DevWorkspaceHost::Error) { host.send(method, entry, id, '/unused-proof', 'd' * 64) }
+          assert_equal('workspace maintenance must finish or recover before another transition', error.message)
+        end
+      end
+      assert_operator(checks, :>=, entries.length + 4)
+      assert_empty(host.calls)
+      refute_path_exists(File.join(host.send(:provider_directory, entry), 'fork-worker.lock'))
+      refute_path_exists(File.join(host.send(:provider_directory, entry), 'creation-admission.lock'))
+      host.send(:provider_command, ['status', 'example'])
+      active['phase'] = 'complete'
+      host.send(:provider_command, ['recover', 'example', id])
+      assert_equal(original, File.binread(state_path))
+      assert_includes(host.calls, ['systemctl', '--user', 'start', host.send(:provider_worker_unit, entry)])
+    end
+  end
+
+  def test_provider_maintenance_hold_preserves_worker_request_and_recovery
+    %w[fork-v1 scoped-v1 legacy].each do |strategy|
+      with_scoped_provider_host do |host, entry|
+        profile = host.instance_variable_get(:@profile)
+        FileUtils.mkdir_p(File.dirname(profile))
+        File.symlink(host.send(:package_root), profile)
+        id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+        host.send(:provider_command, ['request', 'example', 'pool', id])
+        state = host.send(:provider_state, entry)
+        if strategy == 'legacy'
+          state['operation'] = state.fetch('operation').slice('id', 'target', 'catalogDigest', 'phase', 'blockers', 'createdAt', 'updatedAt')
+        else
+          state['operation']['strategy'] = strategy
+        end
+        host.send(:provider_write_state, entry, state)
+        original = File.binread(host.send(:provider_state_path, entry))
+        area = File.join(host.instance_variable_get(:@state), 'maintenance')
+        FileUtils.mkdir_p(area); File.write(File.join(area, 'fixture.json'), '{}')
+        host.define_singleton_method(:maintenance_control) { |*, **| {'status' => 'pausing', 'operation' => {'phase' => 'pausing', 'operationId' => 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'}} }
+        host.calls.clear
+        catch(:worker_stopped) { host.send(:run_provider_worker, ['example']) }
+        assert_equal(original, File.binread(host.send(:provider_state_path, entry)), strategy)
+        assert_empty(host.calls)
+        refute_path_exists(File.join(host.send(:provider_directory, entry), 'fork-worker.lock'))
+      end
+    end
+  end
+
+  def test_provider_maintenance_generation_join_and_old_waiter_refusal
+    with_scoped_provider_host do |host, entry|
+      profile = host.instance_variable_get(:@profile)
+      FileUtils.mkdir_p(File.dirname(profile)); File.symlink(host.send(:package_root), profile)
+      generation = DevWorkspaceHost::Host.instance_method(:with_current_generation_lock)
+      host.define_singleton_method(:with_current_generation_lock) { |**options, &block| generation.bind_call(self, **options, &block) }
+      admitted, release, preparing = Queue.new, Queue.new, Queue.new
+      host.define_singleton_method(:provider_request_checkpoint) do |stage|
+        if stage == 'service_start_wait'
+          admitted << true
+          release.pop
+        end
+      end
+      id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+      request = Thread.new { host.send(:provider_command, ['request', 'example', 'pool', id]) }
+      Timeout.timeout(3) { admitted.pop }
+      owner_error = nil
+      writer = Thread.new do
+        preparing << true
+        host.send(:with_transition_lock) do
+          begin
+            host.send(:require_provider_package_transition_admission!, entry, host.send(:package_root))
+          rescue DevWorkspaceHost::Error => error
+            owner_error = error.message
+          end
+        end
+      end
+      Timeout.timeout(3) { preparing.pop }
+      refute(writer.join(0.05), 'prepare EX did not join admitted provider SH')
+      release << true
+      Timeout.timeout(3) { request.value; writer.value }
+      assert_nil(owner_error, 'waiting request without native intent must remain eligible to be held')
+      assert_equal('waiting', host.send(:provider_state, entry).dig('operation', 'phase'))
+      original = File.binread(host.send(:provider_state_path, entry))
+      transition = host.method(:with_transition_lock)
+      transition.call do
+        error = assert_raises(DevWorkspaceHost::Error) { host.send(:provider_command, ['request', 'example', 'pool', id]) }
+        assert_equal('workspace package transition is in progress; retry shortly', error.message)
+      end
+      assert_equal(original, File.binread(host.send(:provider_state_path, entry)))
+      waiting = Queue.new
+      host.define_singleton_method(:with_transition_lock) do |mode = File::LOCK_EX, &block|
+        waiting << true if mode == File::LOCK_SH
+        transition.call(mode, &block)
+      end
+      command = nil
+      failure = nil
+      transition.call do
+        command = Thread.new do
+          host.send(:provider_command, ['recover', 'example', id])
+        rescue DevWorkspaceHost::Error => error
+          failure = error.message
+        end
+        Timeout.timeout(3) { waiting.pop }
+        File.unlink(profile); File.symlink(File.dirname(profile), profile)
+      end
+      Timeout.timeout(3) { command.value }
+      assert_equal('workspace package transition completed while this command waited; rerun it', failure)
+      assert_equal(original, File.binread(host.send(:provider_state_path, entry)))
+    ensure
+      release << true if request&.alive?
+      request&.join(3); writer&.join(3); command&.join(3)
+    end
+  end
+
   def test_fork_capture_readiness_updates_only_the_exact_unstarted_operation
     [1, 2].each do |version|
       %w[active unproved queued stale-digest changed-operation changed-request canceled advanced snapshot journal verified evidence terminals progress settings].each do |mode|

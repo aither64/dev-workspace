@@ -48,18 +48,25 @@ func (c Controller) Cancel(ctx context.Context, id string) (Response, error) {
 }
 func (c Controller) SuppressResume(ctx context.Context, r Request) (Response, error) {
 	_, err := c.Store.Update(ctx, r.OperationID, 0, func(o *Operation) error {
+		matched := -1
 		for i := range o.Participants {
-			p := &o.Participants[i]
-			if p.Thread == r.ThreadID {
-				p.StopRevision++
-				if p.ContinuationDisposition == "pending" {
-					p.ContinuationDisposition = "suppressed"
+			if o.Participants[i].MatchesThread(r.ThreadID) {
+				if matched >= 0 {
+					return errors.New("maintenance stop participant is ambiguous")
 				}
-				p.Reason = "user-stop"
-				return nil
+				matched = i
 			}
 		}
-		return errors.New("maintenance stop participant changed")
+		if matched < 0 {
+			return errors.New("maintenance stop participant changed")
+		}
+		p := &o.Participants[matched]
+		p.StopRevision++
+		if p.ContinuationDisposition == "pending" {
+			p.ContinuationDisposition = "suppressed"
+		}
+		p.Reason = "user-stop"
+		return nil
 	})
 	return response("suppressed", ""), err
 }

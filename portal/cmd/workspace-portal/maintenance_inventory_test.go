@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -255,5 +258,522 @@ func TestMaintenancePrepareMixedInventoryBlockersAreBoundedAndDeterministic(t *t
 	}
 	if _, err := os.Stat(filepath.Join(m.store.Root, "maintenance", "startup.json")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("inventory wrote startup", err)
+	}
+}
+
+// The only native seam is the existing disposable App Server. Provider authority,
+// original roster, execution resolver and private operation store are real.
+type maintenanceBindingTest struct {
+	m                        maintenanceControl
+	o                        maintenance.Operation
+	state                    codexproviders.State
+	authority                session.RuntimeAuthority
+	statePath, authorityPath string
+	active                   map[string]bool
+	loaded                   []string
+	children                 []string
+	childPages               map[string][]string
+	events                   []string
+	mu                       sync.Mutex
+}
+
+func maintenanceBindingFixture(t *testing.T, active bool) *maintenanceBindingTest {
+	t.Helper()
+	f := &maintenanceBindingTest{active: map[string]bool{"current-root": active, "current-member": active}, loaded: []string{"origin-root", "origin-member", "current-root", "current-member"}}
+	f.m, f.o = maintenanceWorkerFixture(t, false)
+	cwd := filepath.Join(f.m.workspace, "work", "actor")
+	if err := os.MkdirAll(cwd, 0700); err != nil {
+		t.Fatal(err)
+	}
+	socket := threadCommandAppServer(t, func(c *websocket.Conn) error {
+		if err := threadCommandHandshake(c); err != nil {
+			return err
+		}
+		for {
+			r, err := threadCommandReadObject(c)
+			if err != nil {
+				return nil
+			}
+			p, _ := r["params"].(map[string]any)
+			thread, _ := p["threadId"].(string)
+			f.mu.Lock()
+			var result any
+			switch r["method"] {
+			case "thread/loaded/list":
+				result = map[string]any{"data": f.loaded}
+			case "thread/list":
+				rows := []any{}
+				ids := f.children
+				if f.childPages != nil {
+					ids = f.childPages[fmt.Sprint(p["ancestorThreadId"])]
+				}
+				for _, id := range ids {
+					if id == p["ancestorThreadId"] {
+						continue
+					}
+					rows = append(rows, map[string]any{"id": id})
+				}
+				result = map[string]any{"data": rows}
+			case "thread/read", "thread/resume":
+				row := threadCommandFreshMetadata(thread, cwd, filepath.Join(cwd, "rollout.jsonl"))
+				if f.active[thread] {
+					row["status"] = map[string]any{"type": "active"}
+				}
+				result = map[string]any{"thread": row}
+			case "thread/turns/list":
+				status := "completed"
+				if f.active[thread] {
+					status = "inProgress"
+				}
+				result = map[string]any{"data": []any{map[string]any{"id": "turn-" + thread, "status": status, "completedAt": 101}}}
+			case "thread/items/list", "thread/queue/list":
+				result = map[string]any{"data": []any{}}
+			case "turn/steer":
+				f.events = append(f.events, "steer:"+thread+":"+fmt.Sprint(p["expectedTurnId"]))
+				f.active[thread] = false
+				result = map[string]any{"turnId": "turn-" + thread}
+			case "turn/interrupt":
+				f.events = append(f.events, "interrupt:"+thread)
+				f.active[thread] = false
+				result = map[string]any{}
+			case "turn/start":
+				f.events = append(f.events, "send:"+thread+":"+fmt.Sprint(p["clientUserMessageId"]))
+				result = map[string]any{"turn": map[string]any{"id": "resume-" + thread, "status": "inProgress"}}
+			default:
+				f.mu.Unlock()
+				return fmt.Errorf("unexpected bound maintenance RPC %s", r["method"])
+			}
+			f.mu.Unlock()
+			if err := threadCommandWriteObject(c, map[string]any{"id": r["id"], "result": result}); err != nil {
+				return err
+			}
+		}
+	})
+	for name, body := range map[string]string{
+		"portal.yml": fmt.Sprintf("schema: 7\nslug: actor\nrepositories: []\ncodex:\n  thread_id: origin-root\n  socket_path: %s\n  client_version: 0.172.0\n  binding_schema: 4\n  binding_origin_schema: 1\n", socket),
+		"state.md":   "---\nlifecycle: active\n---\n", "plan.md": "Bound maintenance fixture\n",
+	} {
+		if err := os.WriteFile(filepath.Join(cwd, name), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store, err := teamruntime.NewStore(f.m.store.Root, f.m.workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = store.Update(context.Background(), "actor", "origin-root", true, func(r *teamruntime.Roster) error {
+		r.Members = []teamruntime.Member{{Address: "implementer0", Role: "implementer", Thread: "origin-member", State: "ready", AddedAt: time.Now().UTC(), Behavior: "implementer", Access: "workspace_write"}}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog := filepath.Join(f.m.store.Root, "catalog.json")
+	if err := os.WriteFile(catalog, []byte(`{"schema":1,"initialProvider":"openai","providers":[{"id":"openai","label":"Source","kind":"subscription"},{"id":"pool","label":"Target","kind":"codex-lb","baseURL":"https://pool.invalid/v1","tokenFile":"/private/token"}]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DEV_WORKSPACES_CODEX_PROVIDERS", catalog)
+	incarnation := strings.Repeat("a", 64)
+	key := codexproviders.BindingKey{Workspace: f.m.workspace, Slug: "actor", RootThreadID: "origin-root", Member: "implementer0", OriginalThreadID: "origin-member", Incarnation: incarnation}
+	op := "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+	f.state = codexproviders.State{Schema: 4, Workspace: filepath.Base(filepath.Dir(socket)), Root: f.m.workspace, Socket: socket, Active: "openai", BindingRevision: 2,
+		Workers: map[string]codexproviders.WorkerSelection{codexproviders.WorkerSelectionID(key): {Key: key, Provider: "pool"}},
+		Bindings: map[string]codexproviders.SessionBinding{"actor": {RootThreadID: "origin-root", Incarnation: incarnation, Revision: 2, Conversations: map[string]codexproviders.ConversationBinding{
+			"origin-root":   {Member: "lead", ThreadID: "current-root", Provider: "openai", OperationID: op, EvidenceDigest: strings.Repeat("c", 64)},
+			"origin-member": {Member: "implementer0", ThreadID: "current-member", Provider: "pool", OperationID: op, EvidenceDigest: strings.Repeat("c", 64)},
+		}}}}
+	f.statePath, err = codexproviders.StatePath(f.m.store.Root, f.state.Workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.authorityPath = filepath.Join(filepath.Dir(socket), "authority", "actor.json")
+	f.authority = session.RuntimeAuthority{Schema: 4, State: "ready", Slug: "actor", Workspace: f.m.workspace, TmuxSocket: "/run/tmux.sock", TmuxSessionID: "$1", TmuxIdentity: incarnation, CodexThreadID: "origin-root", CodexActiveThreadID: "current-root", CodexBindingRevision: 2, CodexSocketPath: socket, CodexClientVersion: "0.172.0"}
+	f.writeBinding(t)
+	epoch, err := session.SocketIdentity(socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity, err := processIdentity(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	exe, err := os.Readlink("/proc/self/exe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.o.CutoverIntent, f.o.SourcesStopped, f.o.Phase = false, false, "prepared"
+	f.o.Preparation = json.RawMessage(`{"pauseTimeout":90}`)
+	f.o.Services = []maintenance.Service{{Workspace: f.m.workspace, Unit: "source", PID: os.Getpid(), ProcessIdentity: identity, Native: exe, Socket: socket, SocketEpoch: epoch}}
+	return f
+}
+func (f *maintenanceBindingTest) writeBinding(t *testing.T) {
+	t.Helper()
+	for path, value := range map[string]any{f.statePath: f.state, f.authorityPath: f.authority} {
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		data, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+func (f *maintenanceBindingTest) capture(t *testing.T) {
+	t.Helper()
+	if err := f.m.inventory(context.Background(), &f.o); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.m.store.Update(context.Background(), f.o.OperationID, 0, func(o *maintenance.Operation) error { *o = f.o; return nil }); err != nil {
+		t.Fatal(err)
+	}
+}
+func TestMaintenanceBoundInventoryAndCurrentEffects(t *testing.T) {
+	for _, active := range []bool{false, true} {
+		t.Run(fmt.Sprint(active), func(t *testing.T) {
+			f := maintenanceBindingFixture(t, active)
+			f.capture(t)
+			if len(f.o.Participants) != map[bool]int{false: 0, true: 2}[active] {
+				t.Fatal(f.o.Participants)
+			}
+			if !active {
+				return
+			}
+			for _, p := range f.o.Participants {
+				if p.Root != "origin-root" || p.Binding == nil || p.Thread != p.Binding.Current.ThreadID || p.SourceTurn != "turn-"+p.Thread {
+					t.Fatal(p)
+				}
+				if p.Member == "implementer0" && p.Binding.Current.Provider != "pool" {
+					t.Fatal("mixed provider lost", p)
+				}
+			}
+			if _, err := f.m.pause(context.Background(), f.o.OperationID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.m.store.Update(context.Background(), f.o.OperationID, 0, func(o *maintenance.Operation) error { o.CancelRequested = true; return nil }); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.m.continueParticipants(context.Background(), f.o.OperationID); err != nil {
+				t.Fatal(err)
+			}
+			log := fmt.Sprint(f.events)
+			if !strings.Contains(log, "steer:current-root:turn-current-root") || !strings.Contains(log, "steer:current-member:turn-current-member") || strings.Contains(log, "origin-") {
+				t.Fatal(log)
+			}
+			before := len(f.events)
+			if _, err := f.m.store.Update(context.Background(), f.o.OperationID, 0, func(o *maintenance.Operation) error {
+				o.ContinuationsSettled = false
+				for i := range o.Participants {
+					o.Participants[i].ContinuationDisposition = "unknown"
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.m.continueParticipants(context.Background(), f.o.OperationID); err != nil || len(f.events) != before {
+				t.Fatal("receipt recovery replayed", err, f.events)
+			}
+			recovery := session.RecoveryStore{Root: f.m.store.Root, Workspace: f.m.workspace}
+			record, err := recovery.Load("actor")
+			if err != nil || record.ThreadID != "origin-root" || !slices.Contains(record.ActiveThreads, "current-root") || !slices.Contains(record.ActiveThreads, "current-member") {
+				t.Fatal(record, err)
+			}
+		})
+	}
+}
+func TestMaintenanceBoundInventoryRefusesUnknownOrActiveOrigin(t *testing.T) {
+	for _, fault := range []string{"unknown", "active-origin", "duplicate", "unfinished"} {
+		t.Run(fault, func(t *testing.T) {
+			f := maintenanceBindingFixture(t, false)
+			switch fault {
+			case "unknown":
+				f.loaded = append(f.loaded, "foreign")
+			case "active-origin":
+				f.active["origin-member"] = true
+			case "duplicate":
+				b := f.state.Bindings["actor"]
+				v := b.Conversations["origin-member"]
+				v.ThreadID = "current-root"
+				b.Conversations["origin-member"] = v
+				f.state.Bindings["actor"] = b
+				f.writeBinding(t)
+			case "unfinished":
+				f.state.Operation = &codexproviders.Operation{ID: "dddddddd-dddd-4ddd-8ddd-dddddddddddd", Target: "pool", CatalogDigest: strings.Repeat("d", 64), Strategy: "fork-v1", Phase: "waiting", Stage: "waiting", Sessions: []string{"actor"}, Roots: map[string]string{"actor": "origin-root"}, Blockers: []string{}, CreatedAt: "2026-12-01T00:00:00Z", UpdatedAt: "2026-12-01T00:00:00Z"}
+				f.writeBinding(t)
+			}
+			if err := f.m.inventory(context.Background(), &f.o); err == nil {
+				t.Fatal("invalid ownership admitted")
+			}
+			if len(f.events) != 0 {
+				t.Fatal(f.events)
+			}
+		})
+	}
+}
+func TestMaintenanceFrozenBindingRefusesDriftBeforeEffects(t *testing.T) {
+	for _, fault := range []string{"revision", "provider", "target", "incarnation", "removed", "retiring", "tracking", "socket", "missing-proof"} {
+		t.Run(fault, func(t *testing.T) {
+			f := maintenanceBindingFixture(t, true)
+			f.capture(t)
+			p := f.o.Participants[0]
+			for _, actor := range f.o.Participants {
+				if actor.Member == "implementer0" {
+					p = actor
+				}
+			}
+			b := f.state.Bindings["actor"]
+			v := b.Conversations["origin-member"]
+			switch fault {
+			case "revision":
+				b.Revision++
+				f.state.BindingRevision++
+				f.authority.CodexBindingRevision++
+			case "provider":
+				v.Provider = "openai"
+				delete(f.state.Workers, codexproviders.WorkerSelectionID(p.Binding.Current.Key))
+			case "target":
+				v.ThreadID = "later-member"
+			case "incarnation":
+				b.Incarnation = strings.Repeat("e", 64)
+				f.authority.TmuxIdentity = b.Incarnation
+			case "removed", "retiring":
+				store, _ := teamruntime.NewStore(f.m.store.Root, f.m.workspace)
+				_, err := store.Update(context.Background(), "actor", "origin-root", false, func(r *teamruntime.Roster) error {
+					if fault == "removed" {
+						r.Members = nil
+					} else {
+						r.Members[0].RetireIntent = "remove"
+						r.Members[0].ProjectID = "11111111-1111-4111-8111-111111111111"
+					}
+					return nil
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+			case "tracking":
+				p.Incarnation = "another-inode"
+			case "socket":
+				p.Binding.Current.Socket = "/other/app-server.sock"
+			case "missing-proof":
+				p.Binding = nil
+			}
+			b.Conversations["origin-member"] = v
+			f.state.Bindings["actor"] = b
+			f.writeBinding(t)
+			if err := f.m.identity(context.Background(), f.o, p); err == nil {
+				t.Fatal("drift accepted")
+			}
+			if fault != "tracking" && fault != "socket" && fault != "missing-proof" {
+				if _, err := f.m.store.Update(context.Background(), f.o.OperationID, 0, func(o *maintenance.Operation) error {
+					o.CancelRequested = true
+					o.Participants = []maintenance.Participant{p}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := f.m.continueParticipants(context.Background(), f.o.OperationID); err == nil {
+					t.Fatal("drift recovery retargeted")
+				}
+			}
+			if len(f.events) != 0 {
+				t.Fatal(f.events)
+			}
+		})
+	}
+}
+
+func TestMaintenanceBoundIdleMemberNeverBecomesInterruptedChild(t *testing.T) {
+	f := maintenanceBindingFixture(t, true)
+	f.active["current-member"] = false
+	f.children = []string{"current-member"}
+	f.capture(t)
+	if len(f.o.Participants) != 1 || f.o.Participants[0].Thread != "current-root" {
+		t.Fatal(f.o.Participants)
+	}
+	if _, err := f.m.store.Update(context.Background(), f.o.OperationID, 0, func(o *maintenance.Operation) error { o.PauseDeadline = time.Now().Add(-time.Second); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.m.pause(context.Background(), f.o.OperationID); err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(f.events) != "[interrupt:current-root]" {
+		t.Fatal(f.events)
+	}
+}
+func TestMaintenanceBoundAncestryUnionAndPause(t *testing.T) {
+	f := maintenanceBindingFixture(t, true)
+	f.childPages = map[string][]string{
+		"origin-root":  {"origin-child", "shared-child", "origin-member"},
+		"current-root": {"current-child", "shared-child", "current-member"},
+	}
+	f.loaded = append(f.loaded, "origin-child", "shared-child", "current-child")
+	f.capture(t)
+	expected := []maintenance.Child{
+		{Workspace: f.m.workspace, Parent: "current-root", Thread: "current-child"},
+		{Workspace: f.m.workspace, Parent: "current-root", Thread: "origin-child"},
+		{Workspace: f.m.workspace, Parent: "current-root", Thread: "shared-child"},
+	}
+	if !reflect.DeepEqual(f.o.Children, expected) {
+		t.Fatal("ancestry union or dedup changed", f.o.Children)
+	}
+	// A child created after capture uses the same original anchor at pause time.
+	f.childPages["origin-root"] = append(f.childPages["origin-root"], "late-child")
+	f.active["late-child"] = true
+	if _, err := f.m.store.Update(context.Background(), f.o.OperationID, 0, func(o *maintenance.Operation) error { o.PauseDeadline = time.Now().Add(-time.Second); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.m.pause(context.Background(), f.o.OperationID); err != nil {
+		t.Fatal(err)
+	}
+	got := append([]string(nil), f.events...)
+	slices.Sort(got)
+	want := []string{"interrupt:current-member", "interrupt:current-root", "interrupt:late-child"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatal("pause changed frozen targets or missed original child", got)
+	}
+}
+
+func TestMaintenanceBoundAncestryPriorityAndAmbiguity(t *testing.T) {
+	for _, ambiguous := range []bool{false, true} {
+		t.Run(fmt.Sprint(ambiguous), func(t *testing.T) {
+			f := maintenanceBindingFixture(t, false)
+			f.childPages = map[string][]string{
+				"origin-root":  {"child", "utility", "origin-member", "current-member"},
+				"current-root": {"child"},
+			}
+			if ambiguous {
+				f.childPages["origin-member"] = []string{"child"}
+			}
+			actors := map[string]maintenance.Participant{}
+			for _, identity := range []struct{ member, thread string }{{"", "origin-root"}, {"implementer0", "origin-member"}} {
+				inc, _ := trackingIncarnation(f.m.workspace, "actor")
+				actor, err := f.m.captureParticipant(maintenance.Participant{Workspace: f.m.workspace, Slug: "actor", Root: "origin-root", Thread: identity.thread, Member: identity.member, Incarnation: inc}, f.o.Services[0])
+				if err != nil {
+					t.Fatal(err)
+				}
+				actors[actor.Thread] = actor
+			}
+			client := f.m.client(f.o, maintenance.Participant{Workspace: f.m.workspace})
+			defer client.Close()
+			children, err := maintenanceChildren(context.Background(), client, actors, map[string]bool{"utility": true})
+			if ambiguous {
+				if err == nil || err.Error() != "ambiguous native child ownership" {
+					t.Fatal(children, err)
+				}
+				return
+			}
+			if err != nil || !reflect.DeepEqual(children, []maintenance.Child{{Parent: "current-root", Thread: "child"}}) {
+				t.Fatal("independent actor/utility lost priority", children, err)
+			}
+			if len(f.events) != 0 {
+				t.Fatal("discovery emitted native effects", f.events)
+			}
+		})
+	}
+}
+
+func TestMaintenanceBoundTerminalSyncKeepsOriginalRootAndLeadStop(t *testing.T) {
+	for _, mode := range []string{"active", "idle", "stopped", "drift"} {
+		t.Run(mode, func(t *testing.T) {
+			f := maintenanceBindingFixture(t, mode != "idle")
+			f.capture(t)
+			selected := t.TempDir()
+			if err := os.Symlink(selected, f.m.store.Profile); err != nil {
+				t.Fatal(err)
+			}
+			inc, _ := trackingIncarnation(f.m.workspace, "actor")
+			if _, err := f.m.store.Update(context.Background(), f.o.OperationID, 0, func(o *maintenance.Operation) error {
+				o.SourcePackage = selected
+				o.CancelRequested = true
+				o.WorkerInvocation = "owner"
+				o.ContinuationsSettled = true
+				o.NoticeCleanupComplete = true
+				o.TerminalIntents = []maintenance.TerminalIntent{{Workspace: f.m.workspace, Slug: "actor", Root: "origin-root", Incarnation: inc}}
+				for i := range o.Participants {
+					o.Participants[i].ContinuationDisposition = "suppressed"
+					o.Participants[i].NoticeDisposition = "skipped"
+					if mode == "stopped" && o.Participants[i].Member == "" {
+						o.Participants[i].StopRevision = 1
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := (maintenance.Controller{Store: f.m.store, WorkerInvocation: "owner"}).BeginRestoration(context.Background(), f.o.OperationID, maintenance.RestorationIntent{Outcome: "cancelled", Package: selected, ProfileToken: f.o.SourceProfileToken}); err != nil {
+				t.Fatal(err)
+			}
+			recovery := session.RecoveryStore{Root: f.m.store.Root, Workspace: f.m.workspace}
+			if err := recovery.Set(context.Background(), "actor", "origin-root", f.state.Socket, true, false); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "drift" {
+				b := f.state.Bindings["actor"]
+				b.Revision++
+				f.state.Bindings["actor"] = b
+				f.state.BindingRevision++
+				f.authority.CodexBindingRevision++
+				f.writeBinding(t)
+			}
+			f.m.invocation = "owner"
+			response, err := f.m.terminalSync(context.Background(), maintenance.Request{Schema: 1, OperationID: f.o.OperationID, Invocation: "owner", Slug: "actor", ThreadID: "origin-root"})
+			if mode == "drift" {
+				if err == nil {
+					t.Fatal("terminal followed drift")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			record, err := recovery.Load("actor")
+			if err != nil || record.ThreadID != "origin-root" {
+				t.Fatal(record, err)
+			}
+			if mode == "stopped" {
+				if response.Status != "terminal-sync-suppressed" || slices.Contains(record.ActiveThreads, "current-root") {
+					t.Fatal(response, record)
+				}
+			} else if response.Status != "terminal-sync-admitted" || !slices.Contains(record.ActiveThreads, "current-root") {
+				t.Fatal(response, record)
+			}
+		})
+	}
+}
+func TestMaintenanceBoundDestinationIdentityKeepsFrozenRoute(t *testing.T) {
+	f := maintenanceBindingFixture(t, true)
+	f.capture(t)
+	selected := t.TempDir()
+	if err := os.Symlink(selected, f.m.store.Profile); err != nil {
+		t.Fatal(err)
+	}
+	native, _ := os.Readlink("/proc/self/exe")
+	marker, _ := json.Marshal(map[string]any{"launch": map[string]string{"codex_path": native}})
+	if err := os.WriteFile(filepath.Join(filepath.Dir(f.state.Socket), "registration.json"), marker, 0600); err != nil {
+		t.Fatal(err)
+	}
+	o := f.o
+	o.ActivationPackage = selected
+	o.ActivationNative = native
+	service := o.Services[0]
+	service.DestinationEpoch = service.SocketEpoch
+	service.SocketEpoch = "old-epoch"
+	service.DestinationPID, service.DestinationProcessIdentity, service.DestinationNative = service.PID, service.ProcessIdentity, service.Native
+	o.Services[0] = service
+	p := o.Participants[0]
+	p.SocketEpoch = "old-epoch"
+	if epoch, err := f.m.destinationIdentity(o, p); err != nil || epoch != service.DestinationEpoch {
+		t.Fatal(epoch, err)
+	}
+	b := f.state.Bindings["actor"]
+	b.Revision++
+	f.state.Bindings["actor"] = b
+	f.state.BindingRevision++
+	f.authority.CodexBindingRevision++
+	f.writeBinding(t)
+	if _, err := f.m.destinationIdentity(o, p); err == nil {
+		t.Fatal("destination rewrote frozen proof")
 	}
 }

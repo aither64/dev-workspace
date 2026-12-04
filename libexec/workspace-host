@@ -1615,6 +1615,9 @@ module DevWorkspaceHost
       system! 'systemctl', '--user', 'enable', *portals if defer_portals && !portals.empty?
       system! 'systemctl', '--user', 'try-restart', 'workspace-router.service', *(defer_portals ? [] : portals)
       system! 'systemctl', '--user', 'try-restart', 'workspace-coordinator.service' if common.include?('workspace-coordinator.service')
+      registry.entries.each do |entry|
+        system! 'systemctl', '--user', 'try-restart', provider_worker_unit(entry) if File.exist?(provider_state_path(entry))
+      end
     end
 
     def status(argv)

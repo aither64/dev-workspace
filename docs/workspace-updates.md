@@ -59,6 +59,37 @@ positive grace period, defaulting to 90 seconds. Preparation saves that value;
 the worker records one absolute deadline before it sends any pause notice.
 Recovery uses the same deadline.
 
+When the selected source's maintenance readers cannot load provider-bound
+participants, upgrade active workers in two steps. Run both selections under
+the owning session's held typed machine claim. First select a control-plane
+repair built on the selected source's lineage. It must preserve that source's
+native package, Codex client, catalog, reporting and registration contracts,
+and native-preserving comparison. This selection refreshes the portal readers
+and the exact registered provider worker while native execution continues.
+Verify the new portal and provider-worker generations, unchanged native process
+and socket identity, and byte-identical actual launch marker. The reporting
+helper keeps its original executable and known limitations during this step.
+
+Run the full target's
+`workspace-host switch --source FINAL_SOURCE --from-candidate` outside the
+native service being replaced. The final candidate checks helper-reader
+compatibility and starts ordinary managed maintenance. The selected repair is
+the actual immutable source owner. It freezes current execution bindings,
+pauses active work, interrupts work remaining at the grace deadline, upgrades
+and resumes participants using the existing stable delivery IDs. This path
+handles active work without waiting for global idleness. An idle-only
+preparation repair cannot replace either step. Provider mutation entries check
+maintenance after generation admission and before taking their effect locks.
+Preparation joins work already admitted; later route changes remain held
+without consuming the original provider request.
+
+Keep the original source, the repair package and the saved maintenance
+operation. A partial first selection uses normal forward profile and pending
+recovery. Cancelling the second selection before cutover restores the selected
+repair and its saved token. After shutdown or final selection, recover that same
+managed operation. Do not hand an unfinished bound operation to an older strict
+reader or start another switch to replace an uncertain operation.
+
 Before creating an operation, monitor inventory prepares a strict local read
 view once per captured workspace/service, in service order. This preparation
 has a separate cooperative five-second allowance under the invocation context
@@ -103,6 +134,13 @@ The worker records active session roots and active, ready team members, binding
 each to its workspace, session incarnation, thread and Stop state. Each active
 member is a separate participant. Native descendants remain owned children.
 Preparation refuses unknown or ambiguous ownership of loaded threads.
+Provider-bound sessions keep their original root and member identities while
+maintenance resolves each current native target through the execution binding.
+An active participant freezes that binding, including its provider, session
+revision and socket. Pause, continuation, recovery and terminal restoration
+revalidate the same proof; a changed route refuses rather than selecting a later
+child. A sibling change can invalidate the saved session revision. Idle original
+threads remain recognizable, but an active superseded original blocks admission.
 Independent monitor operations keep their existing reporting and cleanup
 contract and receive no maintenance resume command.
 Completed sessions retain the same monitor ownership, receipt and native-idle
@@ -327,6 +365,15 @@ New operation journals use schema2. The package descriptor declares
 `maintenanceHeldCompletionPolicy = 1`. New native launches do not register the
 dedicated maintenance MCP server. General reporting and independent monitor
 MCP configuration remain unchanged.
+
+Bound participants add an optional private binding proof to schema2. Existing
+proof-free operations retain their original interpretation and owner. Older
+strict readers reject the new field: operation schema2 alone does not establish
+compatibility. Before creating a bound operation, its corrected immutable source
+owner and compatible admission, status and Stop readers must be available.
+Keep that owner through completion and recovery; rollback cannot hand an
+unfinished bound operation to an older reader. This does not migrate an existing
+operation or make ordinary candidate preparation override source ownership.
 
 Maintenance checks the actual target for those exact integer values during
 preparation, fresh validation and activation admission, including recovery to

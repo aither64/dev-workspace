@@ -24,6 +24,64 @@ class WorkspaceHostTest < Minitest::Test
     end
   end
 
+  def test_control_repair_public_switch_and_activate_preserve_complete_launch
+    with_reporting_transition_host(reporting_policy: 3) do |host, paths|
+      assert_equal(0, host.run('workspace-host', ['switch', '--source', paths.fetch(:source)]))
+      entry = host.send(:registry).entries.first
+      marker_path = host.send(:registration_marker_path, entry)
+      native = File.realpath(host.send(:active_codex))
+      old = host.candidate
+      host.candidate = File.join(paths.fetch(:root), 'package-two')
+      host.busy = ['active bound lead, member and owned child']
+      # The selected source and repair declare current readers, while the actual
+      # retained helper was started by an older package. Its launch stays intact.
+      retained_helper = make_package(paths.fetch(:root), 'retained-helper')
+      [[old, 4], [host.candidate, 4], [retained_helper, 3]].each do |package, reader|
+        contract = DevWorkspaceHost::RUNTIME_CONTRACT.merge('workspaceReportingPolicy' => 3,
+          'codexProviderBindingStateSchema' => reader, 'codexRuntimeAuthoritySchema' => reader)
+        File.write(File.join(package, 'share/workspace-portal/runtime-contract.json'), JSON.generate(contract))
+      end
+      host.send(:write_registration_marker, entry, native, host.send(:registration_plan_for, entry, package: retained_helper))
+      launch = File.binread(marker_path)
+      host.define_singleton_method(:provider_catalog) do
+        {'digest' => 'a' * 64, 'catalog' => {'schema' => 1, 'initialProvider' => 'openai',
+          'providers' => [{'id' => 'openai', 'label' => 'Source', 'kind' => 'subscription'}]}}
+      end
+      state_path = host.send(:provider_state_path, entry)
+      FileUtils.mkdir_p(File.dirname(state_path), mode: 0700)
+      File.write(state_path, JSON.generate('schema' => 1, 'workspace' => entry.fetch('name'), 'root' => entry.fetch('root'), 'socket' => host.send(:instance_runtime, entry).fetch(:codex), 'active' => 'openai', 'receipts' => {}), mode: 'w', perm: 0600)
+      state = File.binread(state_path)
+      configure = DevWorkspaceHost::Host.instance_method(:configure_user_services)
+      host.define_singleton_method(:configure_user_services) { |**options| configure.bind_call(self, **options) }
+      activate = DevWorkspaceHost::Host.instance_method(:activate_installed)
+      host.define_singleton_method(:activate_installed) { |command| activate.bind_call(self, command) }
+      activated = []
+      host.define_singleton_method(:system_env!) do |environment, command, *argv|
+        raise 'unexpected target entry' unless command == File.join(candidate, 'bin/workspace-host') && argv == ['_activate']
+        previous = @env
+        @env = environment
+        activated << candidate
+        send(:activate, [])
+      ensure
+        @env = previous
+      end
+      plans = host.send(:registration_plans, package: host.candidate)
+      refute(host.send(:codex_restart_required?, plans, native, package: host.candidate, predecessor: old))
+      host.events.clear
+      assert_equal(0, host.run('workspace-host', ['switch', '--source', paths.fetch(:source)]), host.instance_variable_get(:@err).string)
+      assert_equal([host.candidate], activated)
+      assert_equal(host.candidate, File.realpath(host.instance_variable_get(:@profile)))
+      assert_equal(native, File.realpath(host.send(:active_codex)))
+      assert_equal(launch, File.binread(marker_path), 'actual launch tuple must remain byte-identical')
+      assert_equal(state, File.binread(state_path), 'provider request/recovery state changed')
+      commands = host.events.filter_map { |event| event.drop(1) if event.first == :command }
+      assert_includes(commands, ['systemctl', '--user', 'try-restart', host.send(:provider_worker_unit, entry)])
+      assert(commands.any? { |command| command.include?('try-restart') && command.include?('workspace-portal@example-workspace.service') })
+      refute(host.events.any? { |event| %i[sessions_quiesced consumers_restarted].include?(event.first) || event.last.to_s.start_with?('workspace-maintenance@') })
+      assert_nil(host.send(:pending_codex_update))
+    end
+  end
+
   def test_storage_restart_authority
     %w[exact missing wrong absent malformed].each do |storage|
       Dir.mktmpdir do |directory|

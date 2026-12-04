@@ -59,26 +59,33 @@ func SuppressActive(ctx context.Context, root, profile, workspace, thread string
 	if o.Terminal() {
 		return nil
 	}
-	for _, p := range o.Participants {
-		if p.Workspace == workspace && p.Thread == thread {
-			if o.Schema != Schema {
-				identity := Identity{Schema: o.Schema, OperationID: o.OperationID, Profile: o.Profile, SourcePackage: o.SourcePackage}
-				data, err := store.ownerControl(ctx, identity, "suppress-resume", workspace, thread)
-				if err != nil {
-					return err
-				}
-				var result struct {
-					Schema int    `json:"schema"`
-					Status string `json:"status"`
-				}
-				if DecodeEnvelope(data, &result) != nil || result.Schema != TransportSchema || result.Status != "suppressed" {
-					return errors.New("retained owner Stop refused")
-				}
-				return nil
+	matched := -1
+	for i, p := range o.Participants {
+		if p.Workspace == workspace && p.MatchesThread(thread) {
+			if matched >= 0 {
+				return errors.New("maintenance stop participant is ambiguous")
 			}
-			_, e = (Controller{Store: store}).SuppressResume(ctx, Request{OperationID: o.OperationID, ThreadID: thread})
-			return e
+			matched = i
 		}
+	}
+	if matched >= 0 {
+		if o.Schema != Schema {
+			identity := Identity{Schema: o.Schema, OperationID: o.OperationID, Profile: o.Profile, SourcePackage: o.SourcePackage}
+			data, err := store.ownerControl(ctx, identity, "suppress-resume", workspace, thread)
+			if err != nil {
+				return err
+			}
+			var result struct {
+				Schema int    `json:"schema"`
+				Status string `json:"status"`
+			}
+			if DecodeEnvelope(data, &result) != nil || result.Schema != TransportSchema || result.Status != "suppressed" {
+				return errors.New("retained owner Stop refused")
+			}
+			return nil
+		}
+		_, e = (Controller{Store: store}).SuppressResume(ctx, Request{OperationID: o.OperationID, ThreadID: thread})
+		return e
 	}
 	return nil
 }
