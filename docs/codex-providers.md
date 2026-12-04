@@ -346,6 +346,12 @@ original send options, attempted/unknown outcomes and native receipts at every
 returned target; read errors are not absence. No receipts or histories are copied
 to the active child.
 
+Native message identity checks use the client's read-only item lookup, without
+transcript formatting, timestamps or citation lookup. This keeps receipt checks
+independent of display work on long conversations. A native match without its
+original local options owner still blocks replay; the lookup never imports a
+receipt or grants permission to send.
+
 `PrepareBindingCommit` checks expected global and per-session revisions, the
 complete supplied frozen current participant set, one-to-one updates and explicit
 selection intent. It returns one bounded candidate or an error without modifying

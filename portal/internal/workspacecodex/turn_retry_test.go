@@ -130,18 +130,11 @@ func TestBindingReceiptPagePresenceRequiresCanonicalIdentityAndCompleteLineage(t
 					thread, _ := params["threadId"].(string)
 					result := map[string]any{}
 					switch req["method"] {
-					case "thread/read":
+					case "thread/items/list":
 						reads[thread]++
-						result["thread"] = map[string]any{"id": thread, "cwd": workspace, "path": rollout, "source": "vscode", "historyMode": "paginated", "status": map[string]any{"type": "idle"}}
-					case "thread/turns/list":
-						result["data"] = []any{}
-						if fault != "absent" && fault != "read-failure" {
-							result["data"] = []any{map[string]any{"id": "original-turn", "status": "completed"}}
-						}
 						if fault == "read-failure" && thread == "origin" {
 							return writeObject(conn, map[string]any{"id": req["id"], "error": map[string]any{"code": -32000, "message": "fixture unavailable"}})
 						}
-					case "thread/items/list":
 						itemID := "original-item"
 						if fault == "missing-item" {
 							itemID = ""
@@ -150,7 +143,10 @@ func TestBindingReceiptPagePresenceRequiresCanonicalIdentityAndCompleteLineage(t
 						if fault == "wrong-digest" {
 							text = "different"
 						}
-						result["data"] = []any{map[string]any{"turnId": "original-turn", "item": map[string]any{"id": itemID, "type": "userMessage", "clientId": "request", "content": []any{map[string]any{"type": "text", "text": text}}}}}
+						result["data"] = []any{}
+						if fault != "absent" && fault != "read-failure" {
+							result["data"] = []any{map[string]any{"turnId": "original-turn", "item": map[string]any{"id": itemID, "type": "userMessage", "clientId": "request", "content": []any{map[string]any{"type": "text", "text": text}}}}}
+						}
 						if fault == "cursor-failure" {
 							result["nextCursor"] = "same"
 						}

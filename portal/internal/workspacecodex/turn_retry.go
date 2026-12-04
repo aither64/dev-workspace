@@ -440,44 +440,22 @@ func (c *Client) OriginalSendOptions(thread, text, id, action string) (codex.Tur
 	return options, owner != "", err
 }
 
-// Page reads do not import receipts. Native client IDs without a local options
-// owner fence replay, including identical inherited copies in descendants.
+// Native identity reads avoid transcript display work and do not import receipts.
+// Client IDs without a local options owner fence replay, including identical
+// inherited copies in descendants.
 func (c *Client) bindingNativeSendPresent(ctx context.Context, lineage *bindingReceiptLineage, text, id string) (bool, error) {
-	var turn, item string
+	var identity codex.MessageIdentity
 	present := false
 	for _, target := range lineage.Targets {
-		cursor := ""
-		seen := map[string]bool{}
-		for {
-			page, err := c.Client.ReadThreadPage(ctx, target.ThreadID, cursor)
-			if err != nil {
-				return false, err
+		current, found, err := c.Client.FindMessageIdentity(ctx, target.ThreadID, id, text)
+		if err != nil {
+			return false, err
+		}
+		if found {
+			if present && identity != current {
+				return false, errors.New("native message identity is malformed or conflicting")
 			}
-			// MetadataPending covers asynchronous display mode/timestamps; native
-			// item/cursor completeness is enforced by ReadThreadPage itself.
-			if page.ThreadID != target.ThreadID {
-				return false, errors.New("receipt history is incomplete")
-			}
-			for _, entry := range page.Entries {
-				if entry.ClientUserMessageID != id {
-					continue
-				}
-				if entry.ClientUserMessageDigest != textHash(text) || entry.TurnID == "" || entry.ItemID == "" || (present && (entry.TurnID != turn || entry.ItemID != item)) {
-					return false, errors.New("native message identity is malformed or conflicting")
-				}
-				present, turn, item = true, entry.TurnID, entry.ItemID
-			}
-			if !page.HasOlder {
-				if page.OlderCursor != nil {
-					return false, errors.New("receipt history cursor is inconsistent")
-				}
-				break
-			}
-			if page.OlderCursor == nil || *page.OlderCursor == "" || seen[*page.OlderCursor] {
-				return false, errors.New("receipt history cursor did not progress")
-			}
-			cursor = *page.OlderCursor
-			seen[cursor] = true
+			identity, present = current, true
 		}
 	}
 	return present, nil
