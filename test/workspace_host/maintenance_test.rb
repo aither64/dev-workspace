@@ -319,6 +319,24 @@ class WorkspaceHostTest < Minitest::Test
     end
   end
 
+  def test_idle_preparation_bridge_selector_is_initial_prepare_only
+    with_maintenance_control_transport(JSON.generate('schema' => 1, 'status' => 'prepared')) do |host, record, _|
+      source = File.realpath(host.candidate)
+      host.instance_variable_set(:@maintenance_idle_preparation_source, source)
+      host.send(:maintenance_control, {'action' => 'prepare', 'operationId' => SecureRandom.uuid})
+      sent = JSON.parse(File.read(record))
+      index = sent.fetch('argv').index('--repair-idle-preparation-source')
+      assert_equal(source, sent.fetch('argv')[index + 1])
+      before = File.binread(record)
+      assert_raises(DevWorkspaceHost::Error) { host.send(:maintenance_control, {'action' => 'inspect'}) }
+      assert_raises(DevWorkspaceHost::Error) { host.send(:maintenance_control, {'action' => 'prepare'}, worker: false) }
+      assert_equal(before, File.binread(record))
+      host.instance_variable_set(:@maintenance_idle_preparation_source, nil)
+      host.send(:maintenance_control, {'action' => 'inspect'})
+      refute_includes(JSON.parse(File.read(record)).fetch('argv'), '--repair-idle-preparation-source')
+    end
+  end
+
   def test_maintenance_control_transport_preserves_success_and_validation
     diagnostic = "delivery stage=rpc:thread/read thread= attempt= duration=1s failed=true\n"
     response = {'schema' => 1, 'status' => 'pending', 'startup' => {'pending' => true}}

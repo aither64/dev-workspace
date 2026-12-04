@@ -35,6 +35,7 @@ type maintenanceControl struct {
 	pauseCallTimeout, pauseRecoveryTimeout time.Duration
 	pauseState                             *maintenancePauseState
 	continuationTimeout                    time.Duration
+	idlePreparation                        bool
 }
 
 func maintenanceControlCommand(args []string, input io.Reader, output io.Writer) error {
@@ -44,6 +45,7 @@ func maintenanceControlCommand(args []string, input io.Reader, output io.Writer)
 	workspace := f.String("workspace", "", "registered workspace")
 	worker := f.Bool("worker", false, "host worker actions")
 	repairSource := f.String("repair-cancellation-source", "", "exact source of a pre-cutover cancellation repair")
+	idleSource := f.String("repair-idle-preparation-source", "", "exact selected source of an initial idle preparation repair")
 	if e := f.Parse(args); e != nil {
 		return e
 	}
@@ -77,7 +79,11 @@ func maintenanceControlCommand(args []string, input io.Reader, output io.Writer)
 	if err != nil {
 		return err
 	}
-	if *repairSource != "" {
+	if *idleSource != "" {
+		if !*worker || *repairSource != "" || routing.Action != "prepare" || owner != *idleSource {
+			return errors.New("idle preparation repair requires initial worker preparation for its exact source")
+		}
+	} else if *repairSource != "" {
 		if !*worker || owner == "" || owner != *repairSource {
 			return errors.New("cancellation repair requires its exact retained source")
 		}
@@ -105,6 +111,20 @@ func maintenanceControlCommand(args []string, input io.Reader, output io.Writer)
 	ctx, stop := context.WithCancel(context.Background())
 	defer stop()
 	m := maintenanceControl{store: maintenance.Store{Root: *root, Profile: *profile}, workspace: *workspace}
+	if *idleSource != "" {
+		executable, err := os.Executable()
+		if err != nil {
+			return err
+		}
+		current, err := filepath.EvalSymlinks(executable)
+		if err != nil {
+			return err
+		}
+		if err := maintenanceIdlePreparation(m.store, r, *idleSource, filepath.Dir(filepath.Dir(current))); err != nil {
+			return err
+		}
+		m.idlePreparation = true
+	}
 	var result maintenance.Response
 	if *worker {
 		result, e = m.worker(ctx, r)
@@ -115,6 +135,37 @@ func maintenanceControlCommand(args []string, input io.Reader, output io.Writer)
 		result = maintenance.Response{Schema: 1, Status: "refused", Reason: maintenanceControlFailureReason(e)}
 	}
 	return json.NewEncoder(output).Encode(result)
+}
+
+// Ruby holds transition exclusion and revalidates the actual typed claim and
+// preparation. This exception changes only the initial reader; the unchanged
+// old source remains the owner of the empty, legacy-compatible operation.
+func maintenanceIdlePreparation(store maintenance.Store, r maintenance.Request, source, executor string) error {
+	if r.Action != "prepare" || r.Operation == nil || r.OperationID != r.Operation.OperationID {
+		return errors.New("idle preparation repair is initial-prepare only")
+	}
+	o := r.Operation
+	selected, err := filepath.EvalSymlinks(store.Profile)
+	if err != nil || selected != source || source != o.SourcePackage || o.Profile != store.Profile || executor != o.CandidatePackage || executor == source {
+		return errors.New("idle preparation source or candidate changed")
+	}
+	var prepared struct {
+		Source, SourcePackage, CandidatePackage, ProfileToken, PlansDigest, SwitchOperationID string
+		CoordinationEnvironment                                                               map[string]string
+	}
+	if json.Unmarshal(o.Preparation, &prepared) != nil || !canonicalAbsolutePath(prepared.Source) || prepared.SourcePackage != source || prepared.CandidatePackage != executor || prepared.ProfileToken == "" || prepared.ProfileToken != o.SourceProfileToken || prepared.PlansDigest != o.PlansDigest || prepared.SwitchOperationID != o.OperationID || prepared.CoordinationEnvironment["DEV_WORKSPACE_CLAIM_ID"] == "" || !session.ValidSlug(prepared.CoordinationEnvironment["DEV_SESSION_SLUG"]) || !canonicalAbsolutePath(prepared.CoordinationEnvironment["DEV_SESSION_WORKSPACE"]) {
+		return errors.New("idle preparation context changed")
+	}
+	if _, err := os.Lstat(filepath.Dir(store.Path(o.OperationID))); !errors.Is(err, os.ErrNotExist) {
+		return errors.New("idle preparation requires an absent operation directory")
+	}
+	if active, err := store.Active(); err == nil && !active.Terminal() || err != nil && !errors.Is(err, os.ErrNotExist) {
+		return errors.New("idle preparation conflicts with maintenance ownership")
+	}
+	if startup, err := store.Startup(); err != nil || startup.Pending {
+		return errors.New("idle preparation conflicts with startup recovery")
+	}
+	return nil
 }
 
 // An explicit operator repair may finish cancellation on the unchanged source.
@@ -522,6 +573,22 @@ func (m maintenanceControl) worker(ctx context.Context, r maintenance.Request) (
 		}
 		if e := m.inventory(ctx, &o); e != nil {
 			return maintenance.Response{}, maintenancePrepareFailure("prepare-inventory-failed", e)
+		}
+		if m.idlePreparation {
+			if len(o.Participants) != 0 {
+				return maintenance.Response{}, &maintenance.ProofError{Reason: "prepare-repair-requires-idle"}
+			}
+			for _, child := range o.Children {
+				client := m.client(o, maintenance.Participant{Workspace: child.Workspace})
+				state, err := client.ReadTurnState(ctx, child.Thread)
+				client.Close()
+				if err != nil {
+					return maintenance.Response{}, maintenancePrepareFailure("prepare-inventory-native-proof-unavailable", err)
+				}
+				if state.LatestTurnStatus == "inProgress" {
+					return maintenance.Response{}, &maintenance.ProofError{Reason: "prepare-repair-requires-idle"}
+				}
+			}
 		}
 		if e := m.store.Create(ctx, o); e != nil {
 			return maintenance.Response{}, maintenancePrepareFailure("prepare-create-failed", e)

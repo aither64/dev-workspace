@@ -485,7 +485,7 @@ module DevWorkspaceHost
         Usage:
           workspace-host register NAME ROOT [--hostname HOST] [--alias HOST] [--replace]
           workspace-host unregister NAME
-          workspace-host switch --source PATH [--from-candidate]
+          workspace-host switch --source PATH [--from-candidate [--repair-idle-preparation]]
           workspace-host recover-failed-creation-delete --source PATH --workspace NAME --session SLUG --request-id UUID
           workspace-host recover-delete --source PATH --workspace NAME --session SLUG --operation-id ID
           workspace-host rollback
@@ -630,12 +630,23 @@ module DevWorkspaceHost
     end
 
     def switch(argv, from_candidate: false)
+      repair_idle_preparation = argv.delete('--repair-idle-preparation')
+      if repair_idle_preparation && (!from_candidate || @env['DEV_WORKSPACE_CLAIM_ID'].to_s.empty?)
+        raise Error, 'idle preparation repair requires --from-candidate and a held machine claim'
+      end
       prepared = prepare_profile(argv, from_candidate:)
       if coordination_machine_policy.profile_resource && !@env['DEV_WORKSPACE_CLAIM_ID']
         raise Error, 'profile activation requires a held machine claim through coordination acquire' if claim_workflow_selected?
         return coordinated_profile_switch(prepared, from_candidate:)
       end
       admission = require_profile_transition_sessions!(prepared.fetch('candidatePackage'), maintenance_target: prepared.fetch('maintenanceTarget'))
+      if repair_idle_preparation
+        if admission.fetch(:preserved) || !maintenance_switch_required?(prepared)
+          raise Error, 'idle preparation repair requires an initial maintenance switch'
+        end
+        @maintenance_idle_preparation = true
+        return start_maintenance_switch(prepared)
+      end
       return if !admission.fetch(:preserved) && start_maintenance_switch(prepared)
       activation = nil
       action = lambda do
@@ -654,6 +665,8 @@ module DevWorkspaceHost
         end
       end
       complete_candidate_activation(activation)
+    ensure
+      @maintenance_idle_preparation = nil
     end
 
     def prepare_profile(argv, from_candidate: false)

@@ -3,6 +3,8 @@
 require 'minitest/autorun'
 require 'tmpdir'
 require 'rbconfig'
+require 'stringio'
+load File.expand_path('../libexec/workspace-host', __dir__) unless defined?(DevWorkspaceHost::Host)
 require_relative '../libexec/workspace-coordination-execution'
 require_relative '../libexec/workspace-coordination-claims-host'
 require_relative 'support/coordination_fixture'
@@ -80,6 +82,110 @@ class MachineIdentityTest < Minitest::Test
     @catalog['profileMachine'] = 'host'
     install_catalog
     @engine = engine
+  end
+
+  def test_idle_preparation_bridge_direct_switch_uses_actual_typed_claim
+    person = person('idle-bridge')
+    held = typed(person)
+    policy(profile: held.fetch('machineBindings').first.fetch('identity'))
+    environment = {'DEV_WORKSPACE_CLAIM_ID' => held.fetch('id'), 'DEV_SESSION_SLUG' => person.fetch('slug'),
+                   'DEV_SESSION_WORKSPACE' => @workspace}
+    @engine.instance_variable_set(:@env, environment)
+    candidate = File.join(@tmp, 'candidate')
+    FileUtils.cp_r(@package, candidate)
+    File.write(File.join(candidate, 'share/dev-workspace/coordination-contract.json'), JSON.generate(WorkspaceCoordination::CONTRACT))
+    FileUtils.mkdir_p(File.join(candidate, 'share/workspace-portal'))
+    File.write(File.join(candidate, 'share/workspace-portal/runtime-contract.json'), JSON.generate(
+      'maintenancePolicy' => 2, 'maintenanceStateSchema' => 2, 'maintenanceHeldCompletionPolicy' => 1))
+    source = File.join(@tmp, 'source')
+    FileUtils.mkdir_p(source)
+    entry = @entry.merge('root' => @workspace)
+    registry = Object.new
+    registry.define_singleton_method(:entries) { [entry] }
+    registry.define_singleton_method(:select) { |**| entry }
+    runtime_engine = @engine
+    host = DevWorkspaceHost::Host.allocate
+    {env: environment, state: @state, profile: @profile, home: @tmp, out: StringIO.new, err: StringIO.new}.each do |key, value|
+      host.instance_variable_set("@#{key}", value)
+    end
+    host.define_singleton_method(:registry) { registry }
+    host.define_singleton_method(:package_root) { candidate }
+    host.define_singleton_method(:coordination_catalog) { runtime_engine.catalog }
+    host.define_singleton_method(:coordination_machine_policy) { runtime_engine.machine_policy }
+    host.define_singleton_method(:coordination_engine) { |_| runtime_engine }
+    host.define_singleton_method(:coordination_store) { runtime_engine.store }
+    # External package/session contracts use the existing empty-host seam. The
+    # actual preparation digests, transition lock and typed claim remain real.
+    host.define_singleton_method(:require_profile_transition_sessions!) { |*, **| {preserved: false} }
+    %i[require_compatible_development_cluster_helpers! require_compatible_runtime_authorities!
+       require_compatible_session_recovery! require_compatible_sensitive_sessions! require_compatible_maintenance!].each do |method|
+      host.define_singleton_method(method) { |_| nil }
+    end
+    native = File.realpath(RbConfig.ruby)
+    host.define_singleton_method(:codex_for_package) { |_| native }
+    host.define_singleton_method(:active_codex) { native }
+    plan = Struct.new(:digest).new('exact-plan')
+    host.define_singleton_method(:registration_plans) { |**| [[entry, plan]] }
+    host.define_singleton_method(:maintenance_switch_required?) { |_| true }
+    host.define_singleton_method(:maintenance_startup_selection) { {'pending' => false, 'enabled' => false} }
+    host.define_singleton_method(:portal_service_state) { |_| {'ActiveState' => 'inactive', 'MainPID' => '0'} }
+    prepared = {'schema' => 1, 'source' => source, 'sourceIdentity' => host.send(:coordination_source_identity, source),
+      'sourcePackage' => @package, 'candidatePackage' => candidate, 'candidateCodex' => native,
+      'switchOperationId' => SecureRandom.uuid, 'maintenanceTarget' => true,
+      'profileToken' => host.send(:profile_link_token), 'plansDigest' => WorkspaceCoordination.digest([[entry, plan.digest]]),
+      'sourceCodex' => native, 'sourcePlansDigest' => WorkspaceCoordination.digest([[entry, plan.digest]]),
+      'registryDigest' => WorkspaceCoordination.digest(registry.entries), 'coordinationEnvironment' => environment.dup}
+    host.define_singleton_method(:prepare_profile) do |argv, from_candidate:|
+      raise 'wrong direct preparation' unless from_candidate && argv == ['--source', source, '--from-candidate']
+      prepared
+    end
+    requests = []
+    host.define_singleton_method(:maintenance_control) do |request, **|
+      # Prove this is still the existing exclusive transition section.
+      File.open(transition_lock_file, File::RDWR) { |lock| raise 'missing transition exclusion' if lock.flock(File::LOCK_EX | File::LOCK_NB) }
+      requests << [request, @maintenance_idle_preparation_source]
+      raise DevWorkspaceHost::Error, 'fixture stops after initial preparation'
+    end
+    argv = ['--source', source, '--from-candidate', '--repair-idle-preparation']
+    original_claim = JSON.generate(@engine.store.claims)
+    error = assert_raises(DevWorkspaceHost::Error) { host.send(:switch, argv.dup, from_candidate: true) }
+    assert_equal('fixture stops after initial preparation', error.message)
+    assert_equal(1, requests.length)
+    request, selector = requests.pop
+    assert_equal(@package, selector)
+    assert_equal(@package, request.fetch('operation').fetch('sourcePackage'))
+    assert_equal(prepared, request.fetch('operation').fetch('preparation'))
+    refute(prepared.keys.any? { |key| key.include?('repair') })
+    assert_nil(host.instance_variable_get(:@maintenance_idle_preparation_source))
+    assert_nil(host.instance_variable_get(:@maintenance_idle_preparation))
+    assert_equal(original_claim, JSON.generate(@engine.store.claims))
+    assert_empty(@engine.store.read.fetch('jobs'))
+    assert_empty(@engine.store.read.fetch('reservations'))
+
+    faults = {
+      'missing claim' => -> { environment.delete('DEV_WORKSPACE_CLAIM_ID') },
+      'foreign owner' => -> { environment['DEV_SESSION_SLUG'] = 'foreign' },
+      'unknown claim' => -> { environment['DEV_WORKSPACE_CLAIM_ID'] = SecureRandom.uuid },
+      'changed mapping' => -> { resolver(label: 'different-machine') },
+      'stale token' => -> { prepared['profileToken'] = 'changed' },
+      'registry' => -> { prepared['registryDigest'] = 'changed' },
+      'plans' => -> { prepared['plansDigest'] = 'changed' },
+      'source plans' => -> { prepared['sourcePlansDigest'] = 'changed' }
+    }
+    faults.each do |name, change|
+      saved = Marshal.load(Marshal.dump(prepared)); saved_env = environment.dup
+      change.call
+      assert_raises(DevWorkspaceHost::Error, WorkspaceCoordination::Error, name) { host.send(:switch, argv.dup, from_candidate: true) }
+      assert_empty(requests, name)
+      prepared.replace(saved); environment.replace(saved_env); resolver
+    end
+    @engine.store.lock do
+      claims = @engine.store.claims
+      claims.fetch('claims').fetch(held.fetch('id'))['state'] = 'released'
+      @engine.store.write_claims(claims)
+    end
+    assert_raises(WorkspaceCoordination::Error) { host.send(:switch, argv.dup, from_candidate: true) }
+    assert_empty(requests)
   end
 
   def test_fixed_key_and_display_vectors_ignore_object_key_order

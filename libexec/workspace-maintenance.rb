@@ -126,6 +126,10 @@ module DevWorkspaceHost
                  '--user-state-root', @state, '--host-profile', @profile, '--workspace', workspace]
       command << '--worker' if worker
       command.concat(['--repair-cancellation-source', @maintenance_cancel_repair]) if @maintenance_cancel_repair
+      if @maintenance_idle_preparation_source
+        raise Error, 'idle preparation repair is prepare-only' unless worker && request['action'] == 'prepare'
+        command.concat(['--repair-idle-preparation-source', @maintenance_idle_preparation_source])
+      end
       output = nil
       status = nil
       diagnostics = ''
@@ -646,7 +650,25 @@ module DevWorkspaceHost
           raise Error, 'maintenance source changed during preparation; prepare again'
         end
         require_coordination_profile_claim!(prepared.fetch('candidatePackage'))
-        maintenance_control({'action' => 'prepare', 'operationId' => operation.fetch('operationId'), 'operation' => operation})
+        if @maintenance_idle_preparation
+          unless @env['DEV_WORKSPACE_CLAIM_ID'] && File.realpath(package_root) == prepared.fetch('candidatePackage') &&
+                 !profile_selects_package?(prepared.fetch('candidatePackage'))
+            raise Error, 'idle preparation repair requires the exact unselected candidate and held machine claim'
+          end
+          validate_candidate_preparation!(prepared.fetch('candidatePackage'), prepared: prepared)
+          source_plans = registration_plans(package: operation.fetch('sourcePackage'))
+          unless prepared.fetch('sourceCodex') == File.realpath(active_codex) &&
+                 prepared.fetch('sourcePlansDigest') == WorkspaceCoordination.digest(source_plans.map { |entry, plan| [entry, plan.digest] })
+            raise Error, 'maintenance source registration changed during preparation; prepare again'
+          end
+          raise Error, 'pending maintenance startup requires its original forward recovery' if maintenance_startup_selection.fetch('pending')
+          @maintenance_idle_preparation_source = operation.fetch('sourcePackage')
+        end
+        begin
+          maintenance_control({'action' => 'prepare', 'operationId' => operation.fetch('operationId'), 'operation' => operation})
+        ensure
+          @maintenance_idle_preparation_source = nil
+        end
       end
       {'source' => operation.fetch('sourcePackage'), 'candidate' => operation.fetch('candidatePackage')}.each do |name, package|
         root_codex(File.join(package, 'bin/workspace-host'), File.join(@state, 'maintenance', operation.fetch('operationId'), "#{name}-root"))

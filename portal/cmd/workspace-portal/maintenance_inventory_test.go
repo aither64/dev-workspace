@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -698,5 +700,185 @@ func TestMaintenanceBoundDestinationIdentityKeepsFrozenRoute(t *testing.T) {
 	f.writeBinding(t)
 	if _, err := f.m.destinationIdentity(o, p); err == nil {
 		t.Fatal("destination rewrote frozen proof")
+	}
+}
+
+func TestMaintenanceIdlePreparationBridge(t *testing.T) {
+	for _, mode := range []string{"idle", "participant", "child", "unknown", "binding", "source", "executor", "token", "claim", "preparation", "partial", "startup", "active", "action"} {
+		t.Run(mode, func(t *testing.T) {
+			f := maintenanceBindingFixture(t, false)
+			// Only the disposable fixture's initially created journal is removed.
+			if err := os.RemoveAll(filepath.Join(f.m.store.Root, "maintenance")); err != nil {
+				t.Fatal(err)
+			}
+			f.o.SourcePackage = filepath.Join(f.m.store.Root, "source-package")
+			legacy := os.Getenv("MAINTENANCE_LEGACY_PACKAGE")
+			if mode == "idle" && legacy != "" {
+				f.o.SourcePackage = legacy
+			}
+			f.o.CandidatePackage = filepath.Join(f.m.store.Root, "candidate-package")
+			writeHeldTarget(t, f.o.CandidatePackage, `1`)
+			if err := os.MkdirAll(f.o.SourcePackage, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(f.o.SourcePackage, f.m.store.Profile); err != nil {
+				t.Fatal(err)
+			}
+			prepared := map[string]any{"pauseTimeout": 90, "source": f.m.workspace, "sourcePackage": f.o.SourcePackage, "candidatePackage": f.o.CandidatePackage, "profileToken": f.o.SourceProfileToken, "plansDigest": f.o.PlansDigest, "switchOperationId": f.o.OperationID, "coordinationEnvironment": map[string]string{"DEV_WORKSPACE_CLAIM_ID": controlOperationID, "DEV_SESSION_SLUG": "actor", "DEV_SESSION_WORKSPACE": f.m.workspace}}
+			source, executor := f.o.SourcePackage, f.o.CandidatePackage
+			action := "prepare"
+			switch mode {
+			case "participant":
+				f.active["current-member"] = true
+			case "child":
+				// Unknown active descendants are tested through the same ancestry seam
+				// with only the lead retained, avoiding ambiguous parent ownership.
+				roster, _ := teamruntime.NewStore(f.m.store.Root, f.m.workspace)
+				_, err := roster.Update(context.Background(), "actor", "origin-root", false, func(r *teamruntime.Roster) error { r.Members = nil; return nil })
+				if err != nil {
+					t.Fatal(err)
+				}
+				f.children = []string{"child"}
+				f.active["child"] = true
+				f.loaded = []string{"current-root", "origin-root", "child"}
+			case "unknown":
+				f.loaded = append(f.loaded, "foreign")
+			case "binding":
+				delete(f.state.Bindings, "actor")
+				f.writeBinding(t)
+			case "source":
+				source = f.m.workspace
+			case "executor":
+				executor = f.m.workspace
+			case "token":
+				prepared["profileToken"] = "changed"
+			case "claim":
+				prepared["coordinationEnvironment"] = map[string]string{}
+			case "preparation":
+				prepared["switchOperationId"] = maintenanceUUID("changed")
+			case "partial":
+				if err := os.MkdirAll(filepath.Dir(f.m.store.Path(f.o.OperationID)), 0700); err != nil {
+					t.Fatal(err)
+				}
+			case "startup":
+				if err := f.m.store.StageStartup(context.Background(), maintenanceUUID("startup"), f.o.CandidatePackage, "token", true); err != nil {
+					t.Fatal(err)
+				}
+			case "active":
+				other := f.o
+				other.OperationID = maintenanceUUID("active")
+				other.Participants = []maintenance.Participant{}
+				if err := f.m.store.Create(context.Background(), other); err != nil {
+					t.Fatal(err)
+				}
+			case "action":
+				action = "inspect"
+			}
+			f.o.Preparation, _ = json.Marshal(prepared)
+			request := maintenance.Request{Schema: 1, Action: action, OperationID: f.o.OperationID, Operation: &f.o}
+			err := maintenanceIdlePreparation(f.m.store, request, source, executor)
+			if err == nil {
+				if mode == "idle" {
+					// Run the actual command routing seam from the candidate's bin
+					// directory, with this test executable as its disposable control.
+					bin := filepath.Join(executor, "bin")
+					if err := os.MkdirAll(bin, 0700); err != nil {
+						t.Fatal(err)
+					}
+					binary, err := os.Executable()
+					if err != nil {
+						t.Fatal(err)
+					}
+					linked := filepath.Join(bin, "controller")
+					if err := os.Link(binary, linked); err != nil {
+						t.Fatal(err)
+					}
+					if legacy == "" {
+						if err := os.MkdirAll(filepath.Join(source, "bin"), 0700); err != nil {
+							t.Fatal(err)
+						}
+						for _, name := range []string{"workspace-portal", "workspace-host"} {
+							if err := os.WriteFile(filepath.Join(source, "bin", name), []byte("#!/bin/sh\nexit 64\n"), 0700); err != nil {
+								t.Fatal(err)
+							}
+						}
+					}
+					raw, _ := json.Marshal(request)
+					command := exec.Command(linked, "-test.run=^TestStartupControlTransportHelper$", "--", "maintenance-control", "--user-state-root", f.m.store.Root, "--host-profile", f.m.store.Profile, "--workspace", f.m.workspace, "--worker", "--repair-idle-preparation-source", source)
+					command.Env = append(os.Environ(), "STARTUP_CONTROL_TRANSPORT_HELPER=1")
+					command.Stdin = bytes.NewReader(raw)
+					output, callErr := command.CombinedOutput()
+					var response maintenance.Response
+					if callErr != nil || json.Unmarshal(output, &response) != nil || response.Status != "prepared" {
+						t.Fatalf("candidate prepare routing refused: %s %v", output, callErr)
+					}
+				} else {
+					f.m.idlePreparation = true
+					_, err = f.m.worker(context.Background(), request)
+				}
+			}
+			if mode != "idle" {
+				if err == nil {
+					t.Fatal("unsafe bridge accepted", mode)
+				}
+				if _, err := os.Stat(f.m.store.Path(f.o.OperationID)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("refusal created operation", err)
+				}
+				if len(f.events) != 0 {
+					t.Fatal("refusal sent native effect", f.events)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			saved, err := f.m.store.Load(f.o.OperationID)
+			if err != nil || len(saved.Participants) != 0 || saved.SourcePackage != source || string(saved.Preparation) != string(f.o.Preparation) {
+				t.Fatal(saved, err)
+			}
+			encoded, _ := os.ReadFile(f.m.store.Path(f.o.OperationID))
+			if bytes.Contains(encoded, []byte(`"binding"`)) {
+				t.Fatal("new proof escaped idle bridge")
+			}
+			if err := maintenanceIdlePreparation(f.m.store, request, source, executor); err == nil {
+				t.Fatal("bridge reused after Create")
+			}
+			if err := maintenance.RequireAdmission(f.m.store.Root, f.m.store.Profile, f.m.workspace); err == nil {
+				t.Fatal("created operation did not fence work")
+			}
+			if legacy != "" {
+				for _, action := range []string{"status", "active", "worker-claim", "source-current", "pause", "writers-drained", "stop-intent", "cancel"} {
+					request := maintenance.Request{Schema: 1, Action: action, OperationID: saved.OperationID, Invocation: "legacy-fixture", Operation: &saved}
+					raw, _ := json.Marshal(request)
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					args := []string{"maintenance-control", "--user-state-root", f.m.store.Root, "--host-profile", f.m.store.Profile, "--workspace", f.m.workspace}
+					if action != "status" && action != "cancel" {
+						args = append(args, "--worker")
+					}
+					command := exec.CommandContext(ctx, filepath.Join(legacy, "bin/workspace-portal"), args...)
+					command.Stdin = bytes.NewReader(raw)
+					output, err := command.CombinedOutput()
+					cancel()
+					var response maintenance.Response
+					if err != nil || json.Unmarshal(output, &response) != nil || response.Status == "refused" {
+						t.Fatalf("retained owner %s refused: %s %v", action, output, err)
+					}
+				}
+				// The effectful cutover belongs to Ruby and is never executed by this test.
+				if len(f.events) != 0 {
+					t.Fatal("legacy empty participant worker emitted effects", f.events)
+				}
+				return
+			}
+			if _, err := (maintenance.Controller{Store: f.m.store}).Cancel(context.Background(), saved.OperationID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.m.pause(context.Background(), saved.OperationID); err != nil {
+				t.Fatal(err)
+			}
+			if len(f.events) != 0 {
+				t.Fatal("empty bridge emitted participant effects", f.events)
+			}
+		})
 	}
 }
