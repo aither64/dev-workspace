@@ -1781,6 +1781,194 @@ func TestSessionCreationPassesOnlyPublicArgumentsToTheInstalledCommand(t *testin
 	}
 }
 
+// Keep the real page, binding, HTTP and receipt paths; the existing native
+// submission double records effects without contacting an App Server.
+type composerProjectionCodex struct {
+	*boundRecoveryTestCodex
+	target string
+	sent   []string
+}
+
+func (c *composerProjectionCodex) ReadThread(_ context.Context, thread string) (codex.Transcript, error) {
+	return codex.Transcript{ThreadID: thread, Status: "idle", Entries: []codex.TranscriptEntry{}}, nil
+}
+func (c *composerProjectionCodex) ReadThreadPage(_ context.Context, thread, _ string) (codex.TranscriptPage, error) {
+	return codex.TranscriptPage{Transcript: codex.Transcript{ThreadID: thread, Status: "idle", Entries: []codex.TranscriptEntry{}}}, nil
+}
+func (c *composerProjectionCodex) PrepareSend(thread, text, id, action string, steered bool) error {
+	if thread != c.target {
+		return errors.New("unexpected composer target")
+	}
+	return c.native.PrepareSend("thread-1", text, id, action, steered)
+}
+func (c *composerProjectionCodex) Send(ctx context.Context, thread, text, id, action string) (codex.SendReceipt, error) {
+	if thread != c.target {
+		return codex.SendReceipt{}, errors.New("unexpected composer target")
+	}
+	if receipt, found, err := c.native.ReconcileSend(ctx, "thread-1", text, id, action); err != nil || found {
+		return receipt, err
+	}
+	c.sent = append(c.sent, thread)
+	return c.native.Send(ctx, "thread-1", text, id, action)
+}
+func (c *composerProjectionCodex) SendWithOptions(ctx context.Context, thread, text, id, action string, _ codex.TurnOptions) (codex.SendReceipt, error) {
+	return c.Send(ctx, thread, text, id, action)
+}
+func (c *composerProjectionCodex) ReconcileSend(ctx context.Context, thread, text, id, action string) (codex.SendReceipt, bool, error) {
+	if thread != c.target {
+		return codex.SendReceipt{}, false, errors.New("unexpected composer target")
+	}
+	return c.native.ReconcileSend(ctx, "thread-1", text, id, action)
+}
+func (c *composerProjectionCodex) SendAttempted(ctx context.Context, thread, text, id, action string) (bool, error) {
+	if thread != c.target {
+		return false, errors.New("unexpected composer target")
+	}
+	return c.native.SendAttempted(ctx, "thread-1", text, id, action)
+}
+func (c *composerProjectionCodex) SendAttemptedWithOptions(ctx context.Context, thread, text, id, action string, _ codex.TurnOptions) (bool, error) {
+	return c.SendAttempted(ctx, thread, text, id, action)
+}
+
+func TestSessionPageSeedsCurrentComposerTarget(t *testing.T) {
+	for _, versions := range [][2]int{{3, 3}, {4, 3}, {4, 4}} {
+		for _, member := range []string{"", "implementer0"} {
+			t.Run(fmt.Sprintf("state%d-binding%d/member=%s", versions[0], versions[1], member), func(t *testing.T) {
+				s, store, _, _ := boundWorkerReaderFixture(t, versions[0], versions[1])
+				target, url, id := "root-child", "/example/", "example"
+				if member != "" {
+					target, url, id = "member-child", url+"?member="+member, teamConversationID(id, member)
+				}
+				if _, err := store.Update(context.Background(), "example", "thread-1", false, func(r *teamruntime.Roster) error {
+					r.Members[0].Model, r.Members[0].Effort = "model-1", "high"
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.recoveryStore().Update(context.Background(), "example", func(r *session.Recovery) error {
+					r.ActiveThreads = append(r.ActiveThreads, "member-child")
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				client := &composerProjectionCodex{boundRecoveryTestCodex: s.config.Codex.(*boundRecoveryTestCodex), target: target}
+				s.config.Codex = client
+				// Retained-input admission separately verifies the immutable
+				// origin's cwd; all four actual identities exist in this fixture.
+				s.config.VerifyThread = func(_ context.Context, thread, cwd string) error {
+					if !slices.Contains([]string{"thread-1", "root-child", "member-origin", "member-child"}, thread) || cwd != filepath.Join(s.config.Workspace, "work/example") {
+						return errors.New("unexpected session identity")
+					}
+					return nil
+				}
+
+				manifestPath := filepath.Join(s.config.Workspace, "work/example/portal.yml")
+				before, err := os.ReadFile(manifestPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				summary, err := session.Find(s.config.Workspace, "example")
+				if err != nil {
+					t.Fatal(err)
+				}
+				lifecycleID, err := lifecycleTargetIdentity(summary)
+				if err != nil {
+					t.Fatal(err)
+				}
+				page := httptest.NewRecorder()
+				s.Handler().ServeHTTP(page, httptest.NewRequest(http.MethodGet, url, nil))
+				for _, marker := range []string{`data-thread-id="` + target + `"`, `data-root-thread-id="thread-1"`, `data-interactive="true"`, `id="message-form"`, `data-lifecycle-target-id="` + lifecycleID + `"`} {
+					if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), marker) {
+						t.Fatalf("current composer page missing %s: %d %s", marker, page.Code, page.Body.String())
+					}
+				}
+				transcript := httptest.NewRecorder()
+				s.Handler().ServeHTTP(transcript, httptest.NewRequest(http.MethodGet, "/codex/conversations/"+id+"/thread", nil))
+				var observed codex.Transcript
+				if err := json.Unmarshal(transcript.Body.Bytes(), &observed); err != nil || transcript.Code != http.StatusOK || observed.ThreadID != target {
+					t.Fatalf("transcript does not match composer: %d %s (%v)", transcript.Code, transcript.Body.String(), err)
+				}
+				resolved, resolveErr := s.resolveConversation(context.Background(), conversation.ResolveRequest{ID: id, Operation: "message", Method: http.MethodPost, Mutation: true})
+				if resolveErr != nil {
+					t.Fatalf("current send admission: %v", resolveErr)
+				}
+				if resolved.ThreadID != target {
+					t.Fatalf("send target %s differs from page %s", resolved.ThreadID, target)
+				}
+				resolved.Release()
+				body := `{"message":"Current worker input","clientUserMessageId":"00000000-0000-4000-8000-000000000001"}`
+				first := postCreation(t, s, "/codex/conversations/"+id+"/message", body, "application/json")
+				retry := postCreation(t, s, "/codex/conversations/"+id+"/message", strings.TrimSuffix(body, "}")+`,"retry":true}`, "application/json")
+				if first.Code != http.StatusAccepted || retry.Code != http.StatusAccepted || first.Body.String() != retry.Body.String() ||
+					len(client.sent) != 1 || client.sent[0] != target || client.native.messageID != "00000000-0000-4000-8000-000000000001" {
+					t.Fatalf("current submit/retry changed target or receipt: %d %s; %d %s; sends=%v", first.Code, first.Body.String(), retry.Code, retry.Body.String(), client.sent)
+				}
+				after, err := os.ReadFile(manifestPath)
+				roster, rosterErr := store.Load("example", "thread-1")
+				if err != nil || !bytes.Equal(before, after) || rosterErr != nil || roster.Members[0].Thread != "member-origin" {
+					t.Fatal("page/send changed original identity", err, rosterErr)
+				}
+			})
+		}
+	}
+}
+
+func TestSessionPageRefusesUnprovedComposerTarget(t *testing.T) {
+	for _, fault := range []string{"stale-authority", "malformed-binding", "reserved", "removed", "retiring", "replaced-member", "unknown-member"} {
+		t.Run(fault, func(t *testing.T) {
+			s, store, state, statePath := boundWorkerReaderFixture(t, 4, 4)
+			url := "/example/?member=implementer0"
+			switch fault {
+			case "stale-authority":
+				authority, err := session.LoadRuntimeAuthority(s.config.AuthorityDir, "example", s.config.Workspace)
+				if err != nil {
+					t.Fatal(err)
+				}
+				authority.CodexBindingRevision--
+				writeWorkerReaderJSON(t, filepath.Join(s.config.AuthorityDir, "example.json"), authority)
+			case "malformed-binding":
+				binding := state.Bindings["example"]
+				row := binding.Conversations["member-origin"]
+				row.EvidenceDigest = "invalid"
+				binding.Conversations["member-origin"] = row
+				state.Bindings["example"] = binding
+				writeWorkerReaderJSON(t, statePath, state)
+			case "reserved":
+				catalog, err := codexproviders.ReadCatalog(codexproviders.CatalogPath())
+				if err != nil {
+					t.Fatal(err)
+				}
+				state.Operation = &codexproviders.Operation{ID: "dddddddd-dddd-4ddd-8ddd-dddddddddddd", Target: "openai", CatalogDigest: catalog.Digest, Phase: "applying", Strategy: "fork-v2", Stage: "accepted", Blockers: []string{}, Sessions: []string{"example"}, Roots: map[string]string{"example": "thread-1"}}
+				writeWorkerReaderJSON(t, statePath, state)
+			case "unknown-member":
+				url = "/example/?member=reviewer0"
+			default:
+				if _, err := store.Update(context.Background(), "example", "thread-1", false, func(r *teamruntime.Roster) error {
+					switch fault {
+					case "removed":
+						now := time.Now().UTC()
+						r.Members[0].State = "removed"
+						r.Members[0].RemovedAt = &now
+					case "retiring":
+						r.Members[0].RetireIntent = "remove"
+						r.Members[0].ProjectID = "00000000-0000-4000-8000-000000000001"
+					case "replaced-member":
+						r.Members[0].Thread = "replacement-original"
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			page := httptest.NewRecorder()
+			s.Handler().ServeHTTP(page, httptest.NewRequest(http.MethodGet, url, nil))
+			if page.Code == http.StatusOK && (strings.Contains(page.Body.String(), `data-interactive="true"`) || strings.Contains(page.Body.String(), `id="message-form"`)) {
+				t.Fatalf("unproved selection enabled a composer: status %d body=%s form=%t", page.Code, regexp.MustCompile(`<body[^>]*>`).FindString(page.Body.String()), strings.Contains(page.Body.String(), `id="message-form"`))
+			}
+		})
+	}
+}
+
 func TestSessionPageUsesOnlyTrustedLiveRuntimeAuthority(t *testing.T) {
 	for _, testCase := range []struct {
 		name         string
