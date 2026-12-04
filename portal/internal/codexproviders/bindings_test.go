@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -290,6 +291,9 @@ func bindingWireFixture(t testing.TB) (State, Catalog) {
 }
 
 func TestBindingWireValidationFreshResultAndContext(t *testing.T) {
+	bindingWireSlot.Lock()
+	bindingWireSlot.pair = nil
+	bindingWireSlot.Unlock()
 	state, catalog := bindingWireFixture(t)
 	data := corpusBytes(state)
 	original := bytes.Clone(data)
@@ -309,6 +313,11 @@ func TestBindingWireValidationFreshResultAndContext(t *testing.T) {
 	next, err := DecodeBindingState(original, state.Workspace, state.Root, state.Socket, catalog)
 	if err != nil || !bytes.Equal(corpusBytes(next), original) {
 		t.Fatal("warm typed result aliased a previous result", err)
+	}
+	next.Bindings["changed-warm-result"] = SessionBinding{}
+	again, err := DecodeBindingState(original, state.Workspace, state.Root, state.Socket, catalog)
+	if err != nil || !bytes.Equal(corpusBytes(again), original) {
+		t.Fatal("warm result contaminated the stored template", err)
 	}
 	// An in-place case alias remains valid to json.Unmarshal, but must miss the
 	// owned slot and fail the original exact-field wire validator.
@@ -343,15 +352,19 @@ func TestBindingWireValidationFreshResultAndContext(t *testing.T) {
 func TestBindingWireValidationConcurrentInputs(t *testing.T) {
 	state, catalog := bindingWireFixture(t)
 	original := corpusBytes(state)
-	inputs := [][]byte{original, append([]byte(" \n"), original...)}
+	alternate := state
+	alternate.Workspace += "-other"
+	inputs := [][]byte{original, corpusBytes(alternate)}
+	workspaces := []string{state.Workspace, alternate.Workspace}
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
 			for j := 0; j < 4; j++ {
-				value, err := DecodeBindingState(inputs[(i+j)%2], state.Workspace, state.Root, state.Socket, catalog)
-				if err != nil || !bytes.Equal(corpusBytes(value), original) {
+				index := (i + j) % 2
+				value, err := DecodeBindingState(inputs[index], workspaces[index], state.Root, state.Socket, catalog)
+				if err != nil || !bytes.Equal(corpusBytes(value), inputs[index]) {
 					t.Error("concurrent exact-byte decoding changed state", err)
 				}
 			}
@@ -412,6 +425,9 @@ func BenchmarkBindingStateReader(b *testing.B) {
 	b.StopTimer()
 	b.ReportMetric(1, "reader-calls/op")
 	b.ReportMetric(float64(len(data)), "state-bytes")
+	bindingWireMemoryMetrics(b, len(data))
+	runtime.KeepAlive(read)
+	runtime.KeepAlive(data)
 }
 
 func TestBindingForkJournalSharedCorpus(t *testing.T) {

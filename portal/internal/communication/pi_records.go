@@ -13,7 +13,6 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/monitoroperation"
 	"github.com/aither64/dev-workspace/portal/internal/piruntime"
 	"github.com/aither64/dev-workspace/portal/internal/session"
-	"github.com/aither64/dev-workspace/portal/internal/userstate"
 )
 
 type PiEndpoint struct {
@@ -175,26 +174,27 @@ func (p PiCommunicationState) Validate() error {
 	return nil
 }
 
-// This fixed codec's private slot retains at most 16 MiB. It shares no entry
-// with nested endpoint decoders and never retains a typed grant or delivery.
-var communicationWireValidation = userstate.NewWireValidation(maxStateBytes)
-
 func DecodePiCommunication(data []byte) (PiCommunicationState, error) {
-	var p PiCommunicationState
-	warm := communicationWireValidation.Matches(data)
-	var err error
-	if warm {
-		err = json.Unmarshal(data, &p)
-	} else {
-		err = monitoroperation.DecodeMixedPiRecord(data, &p, maxStateBytes)
+	if p, hit, err := decodeCommunicationWireHit(data); hit {
+		return p, err
 	}
+	var p PiCommunicationState
+	err := monitoroperation.DecodeMixedPiRecord(data, &p, maxStateBytes)
 	if err == nil {
 		err = p.Validate()
 	}
-	if err == nil && !warm {
-		communicationWireValidation.Publish(data)
+	if err == nil {
+		publishCommunicationWire(data, p)
 	}
 	return p, err
+}
+
+func decodeCommunicationWireHit(data []byte) (PiCommunicationState, bool, error) {
+	p, hit := loadCommunicationWire(data)
+	if !hit {
+		return p, false, nil
+	}
+	return p, true, p.Validate()
 }
 
 type legacyState state
@@ -211,17 +211,7 @@ func (s *state) UnmarshalJSON(data []byte) error {
 		if err != nil {
 			return err
 		}
-		*s = state{Schema: 2, Workspace: p.Workspace, Pi: &p, Grants: []Grant{}, Messages: []Message{}}
-		for _, g := range p.Grants {
-			if g.A.Codex != nil && g.B.Codex != nil {
-				s.Grants = append(s.Grants, Grant{ID: g.ID, A: *g.A.Codex, B: *g.B.Codex, ApprovedBy: g.ApprovedBy, Approval: g.Approval, CreatedAt: g.CreatedAt, RevokedAt: g.RevokedAt, Reason: g.Reason})
-			}
-		}
-		for _, m := range p.Messages {
-			if m.From.Codex != nil && m.To.Codex != nil {
-				s.Messages = append(s.Messages, Message{ID: m.ID, GrantID: m.GrantID, From: *m.From.Codex, To: *m.To.Codex, Text: m.Text, ReplyTo: m.ReplyTo, CreatedAt: m.CreatedAt, Status: m.Status, Detail: m.Detail, Envelope: m.Envelope, Options: m.Options, Receipt: m.Receipt})
-			}
-		}
+		s.assignPi(p)
 		return nil
 	}
 	if h.Schema != 1 {
@@ -238,6 +228,22 @@ func (s *state) UnmarshalJSON(data []byte) error {
 	}
 	*s = state(l)
 	return nil
+}
+
+// Both cold decoding and an early certified schema-2 read use this same detached
+// Pi/legacy projection. The caller has already run current domain validation.
+func (s *state) assignPi(p PiCommunicationState) {
+	*s = state{Schema: 2, Workspace: p.Workspace, Pi: &p, Grants: []Grant{}, Messages: []Message{}}
+	for _, g := range p.Grants {
+		if g.A.Codex != nil && g.B.Codex != nil {
+			s.Grants = append(s.Grants, Grant{ID: g.ID, A: *g.A.Codex, B: *g.B.Codex, ApprovedBy: g.ApprovedBy, Approval: g.Approval, CreatedAt: g.CreatedAt, RevokedAt: g.RevokedAt, Reason: g.Reason})
+		}
+	}
+	for _, m := range p.Messages {
+		if m.From.Codex != nil && m.To.Codex != nil {
+			s.Messages = append(s.Messages, Message{ID: m.ID, GrantID: m.GrantID, From: *m.From.Codex, To: *m.To.Codex, Text: m.Text, ReplyTo: m.ReplyTo, CreatedAt: m.CreatedAt, Status: m.Status, Detail: m.Detail, Envelope: m.Envelope, Options: m.Options, Receipt: m.Receipt})
+		}
+	}
 }
 func (s *state) aggregate() PiCommunicationState {
 	p := PiCommunicationState{Schema: 2, Workspace: s.Workspace, Grants: []PiGrantRecord{}, Messages: []PiMessageRecord{}}

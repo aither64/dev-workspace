@@ -390,7 +390,7 @@ func (s Service) dispatchEndpoint(ctx context.Context, id string) error {
 	mixed := original.From.Pi != nil || original.To.Pi != nil
 	err = s.writeEndpoints(ctx, mixed, func(st *state) error {
 		p := st.aggregate()
-		old, _ := json.Marshal(p)
+		var old []byte
 		var m *PiMessageRecord
 		for i := range p.Messages {
 			if p.Messages[i].ID == id {
@@ -432,6 +432,9 @@ func (s Service) dispatchEndpoint(ctx context.Context, id string) error {
 		if m.To.Pi != nil && m.PiDelivery != nil {
 			return errPiLookupRequired
 		}
+		// Captured Pi lookup makes no mutation in this callback. All remaining
+		// paths retain the old aggregate BEFORE modifying it or any alias.
+		old, _ = json.Marshal(p)
 		if m.To.Codex != nil && (m.Status == "submitting" || m.From.Pi != nil && m.Options != nil) {
 			if s.Transport == nil {
 				return errors.New("communication transport unavailable")

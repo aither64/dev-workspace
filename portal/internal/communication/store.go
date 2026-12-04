@@ -2,6 +2,7 @@
 package communication
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -169,12 +170,30 @@ func (s *Store) read() (*state, error) {
 		return nil, errors.New("invalid communication state file")
 	}
 	s.recordReads.Add(1)
-	d := json.NewDecoder(io.LimitReader(f, maxStateBytes+1))
-	d.DisallowUnknownFields()
-	if err := d.Decode(value); err != nil {
+	data, err := readCommunicationBytes(f, info.Size())
+	if err != nil {
 		return nil, err
 	}
-	if d.Decode(new(any)) != io.EOF || (value.Schema != 1 && value.Schema != 2) || value.Workspace != s.workspace {
+	if len(data) > maxStateBytes {
+		return nil, errors.New("invalid communication state file")
+	}
+	if p, hit, err := decodeCommunicationWireHit(data); hit {
+		if err != nil {
+			return nil, err
+		}
+		value.assignPi(p)
+	} else {
+		// Preserve the original strict framing/header/legacy path on a miss.
+		d := json.NewDecoder(bytes.NewReader(data))
+		d.DisallowUnknownFields()
+		if err := d.Decode(value); err != nil {
+			return nil, err
+		}
+		if d.Decode(new(any)) != io.EOF {
+			return nil, errors.New("unsupported communication state")
+		}
+	}
+	if (value.Schema != 1 && value.Schema != 2) || value.Workspace != s.workspace {
 		return nil, errors.New("unsupported communication state")
 	}
 	if err := value.validate(); err != nil {

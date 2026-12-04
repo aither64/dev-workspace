@@ -223,20 +223,28 @@ func ReadState(stateRoot, name, root, socket string, catalog Catalog) (State, er
 		return State{}, err
 	}
 	var state State
-	if decode(data, &state) != nil {
-		return State{}, errors.New("Codex provider state does not match the registered workspace")
-	}
-	if state.Schema >= 3 || hasBindingFields(data) || state.Operation != nil && IsForkStrategy(state.Operation.Strategy) {
-		state, err = DecodeBindingState(data, name, root, socket, catalog)
+	pair := matchingBindingWire(data)
+	if pair != nil && pair.bindingRoute {
+		state, err = decodeCertifiedBinding(data, pair, name, root, socket, catalog)
 		if err != nil {
 			return State{}, err
 		}
 	} else {
-		if (state.Schema != 1 && state.Schema != 2) || state.Workspace != name || state.Root != root || state.Socket != socket {
+		if decode(data, &state) != nil {
 			return State{}, errors.New("Codex provider state does not match the registered workspace")
 		}
-		if err := validateRoutingState(state, catalog); err != nil {
-			return State{}, err
+		if state.Schema >= 3 || hasBindingFields(data) || state.Operation != nil && IsForkStrategy(state.Operation.Strategy) {
+			state, err = DecodeBindingState(data, name, root, socket, catalog)
+			if err != nil {
+				return State{}, err
+			}
+		} else {
+			if (state.Schema != 1 && state.Schema != 2) || state.Workspace != name || state.Root != root || state.Socket != socket {
+				return State{}, errors.New("Codex provider state does not match the registered workspace")
+			}
+			if err := validateRoutingState(state, catalog); err != nil {
+				return State{}, err
+			}
 		}
 	}
 	if o := state.Operation; o != nil {
@@ -406,7 +414,7 @@ func readBounded(path string, max int64, private bool) ([]byte, error) {
 		return nil, err
 	}
 	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, max+1))
+	data, err := readProviderBytes(f, info.Size(), max)
 	if err != nil {
 		return nil, err
 	}

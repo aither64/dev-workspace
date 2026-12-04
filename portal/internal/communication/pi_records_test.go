@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -198,6 +199,9 @@ func communicationWireFixture(t testing.TB) []byte {
 func TestPiCommunicationWireValidationFreshResultAndChangedInput(t *testing.T) {
 	data := communicationWireFixture(t)
 	original := bytes.Clone(data)
+	communicationWireSlot.Lock()
+	communicationWireSlot.pair = nil
+	communicationWireSlot.Unlock()
 	first, err := DecodePiCommunication(data)
 	if err != nil {
 		t.Fatal(err)
@@ -215,6 +219,12 @@ func TestPiCommunicationWireValidationFreshResultAndChangedInput(t *testing.T) {
 	encoded, _ := json.Marshal(value)
 	if err != nil || !bytes.Equal(encoded, original) {
 		t.Fatal("warm result aliased previous nested options/delivery", err)
+	}
+	value.Messages[0].Text = "changed warm result"
+	again, err := DecodePiCommunication(original)
+	encoded, _ = json.Marshal(again)
+	if err != nil || !bytes.Equal(encoded, original) {
+		t.Fatal("warm result contaminated the stored template", err)
 	}
 	i := bytes.Index(data, []byte(`"schema"`))
 	if i < 0 {
@@ -252,16 +262,26 @@ func TestPiCommunicationWireValidationFreshResultAndChangedInput(t *testing.T) {
 
 func TestPiCommunicationWireValidationConcurrentInputs(t *testing.T) {
 	original := communicationWireFixture(t)
-	inputs := [][]byte{original, append([]byte(" \n"), original...)}
+	var alternate PiCommunicationState
+	if err := json.Unmarshal(original, &alternate); err != nil {
+		t.Fatal(err)
+	}
+	alternate.Messages[0].Text = "different pending payload"
+	other, err := json.Marshal(alternate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inputs := [][]byte{original, other}
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
 			for j := 0; j < 4; j++ {
-				value, err := DecodePiCommunication(inputs[(i+j)%2])
+				index := (i + j) % 2
+				value, err := DecodePiCommunication(inputs[index])
 				encoded, _ := json.Marshal(value)
-				if err != nil || !bytes.Equal(encoded, original) {
+				if err != nil || !bytes.Equal(encoded, inputs[index]) {
 					t.Error("concurrent decoding changed the full typed result", err)
 				}
 			}
@@ -322,4 +342,6 @@ func BenchmarkCommunicationLargeCapturedDispatch(b *testing.B) {
 	b.ReportMetric(float64(pi.lookups-lookups)/float64(b.N), "lookups/op")
 	b.ReportMetric(float64(writes)/float64(b.N), "writes/op")
 	b.ReportMetric(float64(stamp.size), "state-bytes")
+	communicationWireMemoryMetrics(b, int(stamp.size))
+	runtime.KeepAlive(s)
 }

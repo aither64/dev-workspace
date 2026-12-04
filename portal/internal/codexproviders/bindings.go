@@ -14,17 +14,11 @@ import (
 	"slices"
 	"strings"
 	"unicode/utf8"
-
-	"github.com/aither64/dev-workspace/portal/internal/userstate"
 )
 
 const bindingStateLimit = 1 << 20
 const bindingEvidenceLimit = 16 << 20
 const bindingLineageLimit = 2048
-
-// One private input slot for this concrete codec only, bounded to 1 MiB.
-// Typed results and current catalog/identity decisions are never retained.
-var bindingWireValidation = userstate.NewWireValidation(bindingStateLimit)
 
 // BindingKey contains origin identities supplied by the owning session/roster
 // readers. Workspace is their canonical root, not the registration's name.
@@ -148,30 +142,45 @@ func (s State) MarshalJSON() ([]byte, error) {
 // DecodeBindingState is the strict codec shared by ordinary and owning readers.
 // Decoding state does not establish current execution authority.
 func DecodeBindingState(data []byte, workspace, root, socket string, catalog Catalog) (State, error) {
-	var state State
-	warm := bindingWireValidation.Matches(data)
-	var err error
-	if warm {
-		err = json.Unmarshal(data, &state)
-	} else {
-		err = decodeBindingJSON(data, bindingStateLimit, &state)
+	if pair := matchingBindingWire(data); pair != nil {
+		return decodeCertifiedBinding(data, pair, workspace, root, socket, catalog)
 	}
+	var state State
+	if err := decodeBindingJSON(data, bindingStateLimit, &state); err != nil {
+		return State{}, err
+	}
+	if err := validateBindingRead(data, state, workspace, root, socket, catalog); err != nil {
+		return State{}, err
+	}
+	size, err := bindingCanonicalSize(state)
 	if err != nil {
 		return State{}, err
 	}
-	if state.Schema < 3 && hasBindingFields(data) {
-		return State{}, errors.New("legacy state has binding fields")
-	}
-	if state.Workspace != workspace || state.Root != root || state.Socket != socket {
-		return State{}, errors.New("binding workspace identity changed")
-	}
-	if err := ValidateBindings(state, catalog); err != nil {
+	publishBindingWire(data, state, size)
+	return state, nil
+}
+
+func decodeCertifiedBinding(data []byte, pair *bindingWirePair, workspace, root, socket string, catalog Catalog) (State, error) {
+	state := cloneBindingWire(pair.value)
+	if err := validateBindingRead(data, state, workspace, root, socket, catalog); err != nil {
 		return State{}, err
 	}
-	if !warm {
-		bindingWireValidation.Publish(data)
+	// This pure size property belongs to the SAME immutable exact-byte pair.
+	// Mutable callers still use ValidateBindings, which serializes their value.
+	if pair.canonicalSize < 0 || pair.canonicalSize > bindingStateLimit {
+		return State{}, errors.New("binding state exceeds bounds")
 	}
 	return state, nil
+}
+
+func validateBindingRead(data []byte, state State, workspace, root, socket string, catalog Catalog) error {
+	if state.Schema < 3 && hasBindingFields(data) {
+		return errors.New("legacy state has binding fields")
+	}
+	if state.Workspace != workspace || state.Root != root || state.Socket != socket {
+		return errors.New("binding workspace identity changed")
+	}
+	return validateBindingContents(state, catalog)
 }
 
 func canonicalBindingPath(p string) bool {
@@ -185,6 +194,14 @@ func validEvidencePair(op, digest string) bool {
 }
 
 func ValidateBindings(state State, catalog Catalog) error {
+	if err := validateBindingContents(state, catalog); err != nil {
+		return err
+	}
+	_, err := bindingCanonicalSize(state)
+	return err
+}
+
+func validateBindingContents(state State, catalog Catalog) error {
 	if state.Schema < 1 || state.Schema > 4 || !ValidID(state.Workspace) || !canonicalBindingPath(state.Root) || !canonicalBindingPath(state.Socket) {
 		return errors.New("invalid binding state identity")
 	}
@@ -238,11 +255,20 @@ func ValidateBindings(state State, catalog Catalog) error {
 			}
 		}
 	}
+	return nil
+}
+
+func bindingCanonicalSize(state State) (int, error) {
+	// Legacy validation returned before the canonical-size tail. Preserve that
+	// contract; the ordinary input reader still enforces its own byte bound.
+	if state.Schema < 3 {
+		return 0, nil
+	}
 	b, err := json.Marshal(state)
 	if err != nil || len(b) > bindingStateLimit {
-		return errors.New("binding state exceeds bounds")
+		return 0, errors.New("binding state exceeds bounds")
 	}
-	return nil
+	return len(b), nil
 }
 
 // ForkJournal records transaction progress, not lineage authority. Its source
