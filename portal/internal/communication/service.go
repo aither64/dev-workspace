@@ -176,6 +176,11 @@ func (s Service) PendingEndpoints(ctx context.Context) ([]PiMessageRecord, error
 	return s.Store.pendingMessages(ctx)
 }
 
+// PendingEndpointIDs enumerates candidates only; Dispatch revalidates authority.
+func (s Service) PendingEndpointIDs(ctx context.Context) ([]string, error) {
+	return s.Store.pendingMessageIDs(ctx)
+}
+
 func (s Service) Dispatch(ctx context.Context, id string) error { return s.dispatchEndpoint(ctx, id) }
 
 // Refuse inconsistent durable records rather than submitting ambiguous traffic.

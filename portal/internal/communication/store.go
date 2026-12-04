@@ -293,54 +293,54 @@ func (s *Store) communicationStamp() (communicationStamp, error) {
 	return communicationStamp{true, uint64(st.Dev), st.Ino, uint64(st.Nlink), st.Mode, st.Uid, st.Gid, st.Size, st.Mtim, st.Ctim}, nil
 }
 
-// pendingMessages retains only actionable messages, never the settled ledger.
-// Dispatch still rereads the ledger under its original admission and locks.
-func (s *Store) pendingMessages(ctx context.Context) ([]PiMessageRecord, error) {
+// withPendingSelection owns the actionable view through projection. Projections
+// must detach their results; Dispatch retains its fresh admission and reads.
+func (s *Store) withPendingSelection(ctx context.Context, project func([]PiMessageRecord) error) error {
 	s.pendingMu.Lock()
 	defer s.pendingMu.Unlock()
 	f, err := os.OpenFile(filepath.Join(s.directory, "state.lock"), os.O_RDWR, 0600)
 	if errors.Is(err, os.ErrNotExist) {
 		s.pendingValid = false
 		s.pending = nil
-		return nil, nil
+		return project(nil)
 	}
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer f.Close()
 	for {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return err
 		}
 		err = unix.Flock(int(f.Fd()), unix.LOCK_SH|unix.LOCK_NB)
 		if err == nil {
 			break
 		}
 		if !errors.Is(err, unix.EAGAIN) && !errors.Is(err, unix.EWOULDBLOCK) {
-			return nil, err
+			return err
 		}
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return ctx.Err()
 		case <-time.After(20 * time.Millisecond):
 		}
 	}
 	before, err := s.communicationStamp()
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if !s.pendingValid || before != s.pendingStamp {
 		value, err := s.read()
 		s.pendingReads++
 		if err != nil {
-			return nil, err
+			return err
 		}
 		after, err := s.communicationStamp()
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if before != after {
-			return nil, errors.New("communication scheduling state changed while reading")
+			return errors.New("communication scheduling state changed while reading")
 		}
 		pending := []PiMessageRecord{}
 		for _, m := range value.aggregate().Messages {
@@ -351,17 +351,41 @@ func (s *Store) pendingMessages(ctx context.Context) ([]PiMessageRecord, error) 
 		s.pendingStamp, s.pending, s.pendingValid = after, pending, true
 	}
 	if len(s.pending) == 0 {
-		return nil, nil
+		return project(nil)
 	}
+	return project(s.pending)
+}
+
+func (s *Store) pendingMessages(ctx context.Context) ([]PiMessageRecord, error) {
+	var result []PiMessageRecord
 	// Eligibility is retried even without a file change: recipient readiness is
 	// external. Detach the returned messages from the private selection view.
-	data, err := json.Marshal(s.pending)
-	if err != nil {
-		return nil, err
-	}
-	var result []PiMessageRecord
-	err = json.Unmarshal(data, &result)
+	err := s.withPendingSelection(ctx, func(pending []PiMessageRecord) error {
+		if len(pending) == 0 {
+			return nil
+		}
+		data, err := json.Marshal(pending)
+		if err != nil {
+			return err
+		}
+		return json.Unmarshal(data, &result)
+	})
 	return result, err
+}
+
+func (s *Store) pendingMessageIDs(ctx context.Context) ([]string, error) {
+	var ids []string
+	err := s.withPendingSelection(ctx, func(pending []PiMessageRecord) error {
+		if len(pending) == 0 {
+			return nil
+		}
+		ids = make([]string, len(pending))
+		for i, message := range pending {
+			ids[i] = message.ID
+		}
+		return nil
+	})
+	return ids, err
 }
 
 // RecordReads counts real ledger decoder reads, including authoritative actions.
