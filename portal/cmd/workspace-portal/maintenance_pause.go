@@ -21,8 +21,29 @@ type maintenanceTurnClient interface {
 // thread/list's ancestor filter identifies native children. Retained participants
 // and independent monitor threads always win over ancestry; they are not disposable.
 func maintenanceChildren(ctx context.Context, c maintenanceTurnClient, actors map[string]maintenance.Participant, utilities map[string]bool) ([]maintenance.Child, error) {
+	// An original is an ownership-discovery anchor, never a replacement effect
+	// target. Both anchors retain the same current actor as the saved child owner.
+	anchors := map[string]string{}
+	for current, actor := range actors {
+		ids := []string{current}
+		if actor.Binding != nil {
+			ids = append(ids, actor.Binding.Current.Key.OriginalThreadID)
+		}
+		for _, id := range ids {
+			if owner := anchors[id]; owner != "" && owner != current {
+				return nil, errors.New("ambiguous native child ownership")
+			}
+			anchors[id] = current
+		}
+	}
+	parents := make([]string, 0, len(anchors))
+	for parent := range anchors {
+		parents = append(parents, parent)
+	}
+	sort.Strings(parents)
 	children := map[string]string{}
-	for parent := range actors {
+	for _, parent := range parents {
+		owner := anchors[parent]
 		cursor := ""
 		seen := map[string]bool{}
 		for {
@@ -46,16 +67,16 @@ func maintenanceChildren(ctx context.Context, c maintenanceTurnClient, actors ma
 				if child.ID == "" || child.ID == parent {
 					return nil, errors.New("invalid native child identity")
 				}
-				if _, known := actors[child.ID]; known {
+				if _, known := anchors[child.ID]; known {
 					continue
 				}
 				if utilities[child.ID] {
 					continue
 				}
-				if owner := children[child.ID]; owner != "" && owner != parent {
+				if prior := children[child.ID]; prior != "" && prior != owner {
 					return nil, errors.New("ambiguous native child ownership")
 				}
-				children[child.ID] = parent
+				children[child.ID] = owner
 				if len(children) > 4096 {
 					return nil, errors.New("native child inventory exceeds bound")
 				}

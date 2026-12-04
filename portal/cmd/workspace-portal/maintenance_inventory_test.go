@@ -274,6 +274,7 @@ type maintenanceBindingTest struct {
 	active                   map[string]bool
 	loaded                   []string
 	children                 []string
+	childPages               map[string][]string
 	events                   []string
 	mu                       sync.Mutex
 }
@@ -304,7 +305,11 @@ func maintenanceBindingFixture(t *testing.T, active bool) *maintenanceBindingTes
 				result = map[string]any{"data": f.loaded}
 			case "thread/list":
 				rows := []any{}
-				for _, id := range f.children {
+				ids := f.children
+				if f.childPages != nil {
+					ids = f.childPages[fmt.Sprint(p["ancestorThreadId"])]
+				}
+				for _, id := range ids {
 					if id == p["ancestorThreadId"] {
 						continue
 					}
@@ -599,6 +604,78 @@ func TestMaintenanceBoundIdleMemberNeverBecomesInterruptedChild(t *testing.T) {
 		t.Fatal(f.events)
 	}
 }
+func TestMaintenanceBoundAncestryUnionAndPause(t *testing.T) {
+	f := maintenanceBindingFixture(t, true)
+	f.childPages = map[string][]string{
+		"origin-root":  {"origin-child", "shared-child", "origin-member"},
+		"current-root": {"current-child", "shared-child", "current-member"},
+	}
+	f.loaded = append(f.loaded, "origin-child", "shared-child", "current-child")
+	f.capture(t)
+	expected := []maintenance.Child{
+		{Workspace: f.m.workspace, Parent: "current-root", Thread: "current-child"},
+		{Workspace: f.m.workspace, Parent: "current-root", Thread: "origin-child"},
+		{Workspace: f.m.workspace, Parent: "current-root", Thread: "shared-child"},
+	}
+	if !reflect.DeepEqual(f.o.Children, expected) {
+		t.Fatal("ancestry union or dedup changed", f.o.Children)
+	}
+	// A child created after capture uses the same original anchor at pause time.
+	f.childPages["origin-root"] = append(f.childPages["origin-root"], "late-child")
+	f.active["late-child"] = true
+	if _, err := f.m.store.Update(context.Background(), f.o.OperationID, 0, func(o *maintenance.Operation) error { o.PauseDeadline = time.Now().Add(-time.Second); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.m.pause(context.Background(), f.o.OperationID); err != nil {
+		t.Fatal(err)
+	}
+	got := append([]string(nil), f.events...)
+	slices.Sort(got)
+	want := []string{"interrupt:current-member", "interrupt:current-root", "interrupt:late-child"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatal("pause changed frozen targets or missed original child", got)
+	}
+}
+
+func TestMaintenanceBoundAncestryPriorityAndAmbiguity(t *testing.T) {
+	for _, ambiguous := range []bool{false, true} {
+		t.Run(fmt.Sprint(ambiguous), func(t *testing.T) {
+			f := maintenanceBindingFixture(t, false)
+			f.childPages = map[string][]string{
+				"origin-root":  {"child", "utility", "origin-member", "current-member"},
+				"current-root": {"child"},
+			}
+			if ambiguous {
+				f.childPages["origin-member"] = []string{"child"}
+			}
+			actors := map[string]maintenance.Participant{}
+			for _, identity := range []struct{ member, thread string }{{"", "origin-root"}, {"implementer0", "origin-member"}} {
+				inc, _ := trackingIncarnation(f.m.workspace, "actor")
+				actor, err := f.m.captureParticipant(maintenance.Participant{Workspace: f.m.workspace, Slug: "actor", Root: "origin-root", Thread: identity.thread, Member: identity.member, Incarnation: inc}, f.o.Services[0])
+				if err != nil {
+					t.Fatal(err)
+				}
+				actors[actor.Thread] = actor
+			}
+			client := f.m.client(f.o, maintenance.Participant{Workspace: f.m.workspace})
+			defer client.Close()
+			children, err := maintenanceChildren(context.Background(), client, actors, map[string]bool{"utility": true})
+			if ambiguous {
+				if err == nil || err.Error() != "ambiguous native child ownership" {
+					t.Fatal(children, err)
+				}
+				return
+			}
+			if err != nil || !reflect.DeepEqual(children, []maintenance.Child{{Parent: "current-root", Thread: "child"}}) {
+				t.Fatal("independent actor/utility lost priority", children, err)
+			}
+			if len(f.events) != 0 {
+				t.Fatal("discovery emitted native effects", f.events)
+			}
+		})
+	}
+}
+
 func TestMaintenanceBoundTerminalSyncKeepsOriginalRootAndLeadStop(t *testing.T) {
 	for _, mode := range []string{"active", "idle", "stopped", "drift"} {
 		t.Run(mode, func(t *testing.T) {
@@ -704,7 +781,7 @@ func TestMaintenanceBoundDestinationIdentityKeepsFrozenRoute(t *testing.T) {
 }
 
 func TestMaintenanceIdlePreparationBridge(t *testing.T) {
-	for _, mode := range []string{"idle", "participant", "child", "unknown", "binding", "source", "executor", "token", "claim", "preparation", "partial", "startup", "active", "action"} {
+	for _, mode := range []string{"idle", "origin-idle-child", "origin-active-child", "participant", "child", "unknown", "binding", "source", "executor", "token", "claim", "preparation", "partial", "startup", "active", "action"} {
 		t.Run(mode, func(t *testing.T) {
 			f := maintenanceBindingFixture(t, false)
 			// Only the disposable fixture's initially created journal is removed.
@@ -713,7 +790,8 @@ func TestMaintenanceIdlePreparationBridge(t *testing.T) {
 			}
 			f.o.SourcePackage = filepath.Join(f.m.store.Root, "source-package")
 			legacy := os.Getenv("MAINTENANCE_LEGACY_PACKAGE")
-			if mode == "idle" && legacy != "" {
+			accepted := mode == "idle" || mode == "origin-idle-child"
+			if accepted && legacy != "" {
 				f.o.SourcePackage = legacy
 			}
 			f.o.CandidatePackage = filepath.Join(f.m.store.Root, "candidate-package")
@@ -728,6 +806,10 @@ func TestMaintenanceIdlePreparationBridge(t *testing.T) {
 			source, executor := f.o.SourcePackage, f.o.CandidatePackage
 			action := "prepare"
 			switch mode {
+			case "origin-idle-child", "origin-active-child":
+				f.childPages = map[string][]string{"origin-root": {"origin-child"}}
+				f.loaded = append(f.loaded, "origin-child")
+				f.active["origin-child"] = mode == "origin-active-child"
 			case "participant":
 				f.active["current-member"] = true
 			case "child":
@@ -778,7 +860,7 @@ func TestMaintenanceIdlePreparationBridge(t *testing.T) {
 			request := maintenance.Request{Schema: 1, Action: action, OperationID: f.o.OperationID, Operation: &f.o}
 			err := maintenanceIdlePreparation(f.m.store, request, source, executor)
 			if err == nil {
-				if mode == "idle" {
+				if accepted {
 					// Run the actual command routing seam from the candidate's bin
 					// directory, with this test executable as its disposable control.
 					bin := filepath.Join(executor, "bin")
@@ -817,7 +899,7 @@ func TestMaintenanceIdlePreparationBridge(t *testing.T) {
 					_, err = f.m.worker(context.Background(), request)
 				}
 			}
-			if mode != "idle" {
+			if !accepted {
 				if err == nil {
 					t.Fatal("unsafe bridge accepted", mode)
 				}
@@ -835,6 +917,9 @@ func TestMaintenanceIdlePreparationBridge(t *testing.T) {
 			saved, err := f.m.store.Load(f.o.OperationID)
 			if err != nil || len(saved.Participants) != 0 || saved.SourcePackage != source || string(saved.Preparation) != string(f.o.Preparation) {
 				t.Fatal(saved, err)
+			}
+			if mode == "origin-idle-child" && !reflect.DeepEqual(saved.Children, []maintenance.Child{{Workspace: f.m.workspace, Parent: "current-root", Thread: "origin-child"}}) {
+				t.Fatal("original child ownership lost", saved.Children)
 			}
 			encoded, _ := os.ReadFile(f.m.store.Path(f.o.OperationID))
 			if bytes.Contains(encoded, []byte(`"binding"`)) {
