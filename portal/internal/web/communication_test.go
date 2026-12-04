@@ -349,6 +349,68 @@ func (f *communicationWakeTransport) Reconcile(_ context.Context, m communicatio
 	return codex.SendReceipt{ClientUserMessageID: m.ID, TurnID: "turn-" + m.ID}, true, nil
 }
 
+func TestCommunicationPassIDRotationAndCancellation(t *testing.T) {
+	ctx := context.Background()
+	store, err := communication.NewStore(t.TempDir(), "/workspace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	from := communication.Identity{Slug: "a", Thread: "a", Incarnation: "a"}
+	to := communication.Identity{Slug: "b", Thread: "b", Incarnation: "b"}
+	service := communication.Service{Store: store,
+		Resolve: func(slug string) (communication.Identity, error) {
+			if slug == "a" {
+				return from, nil
+			}
+			return to, nil
+		},
+		Lock: func(context.Context, string) (func(), error) { return func() {}, nil }}
+	next, calls := 0, []string{}
+	dispatch := func(_ context.Context, id string) error { calls = append(calls, id); return nil }
+	if err := runCommunicationPass(ctx, service, &next, dispatch); err != nil || len(calls) != 0 || next != 0 {
+		t.Fatal("empty selection dispatched", err)
+	}
+	if _, err := service.Run(ctx, from, communication.Request{Action: "allow", Peer: "b", Approval: "fixture approval"}); err != nil {
+		t.Fatal(err)
+	}
+	ids := []string{}
+	for i := 1; i <= 19; i++ {
+		id := fmt.Sprintf("%032x", i)
+		if _, err := service.Run(ctx, from, communication.Request{Action: "send", Peer: "b", MessageID: id, Message: "fixture"}); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	if err := runCommunicationPass(ctx, service, &next, dispatch); err != nil || !reflect.DeepEqual(calls, ids[:16]) || next != 16 {
+		t.Fatal("first pass changed selection order or limit", err)
+	}
+	calls = nil
+	want := append(append([]string{}, ids[16:]...), ids[:13]...)
+	if err := runCommunicationPass(ctx, service, &next, dispatch); err != nil || !reflect.DeepEqual(calls, want) || next != 32 {
+		t.Fatal("next pass did not rotate through unchanged pending IDs", err)
+	}
+	calls = nil
+	canceled, cancel := context.WithCancel(ctx)
+	defer cancel()
+	err = runCommunicationPass(canceled, service, &next, func(_ context.Context, id string) error {
+		calls = append(calls, id)
+		cancel()
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) || len(calls) != 1 || next != 33 {
+		t.Fatal("canceled pass continued dispatching", err)
+	}
+	failure := errors.New("fixture dispatch failure")
+	calls = nil
+	err = runCommunicationPass(ctx, service, &next, func(_ context.Context, id string) error {
+		calls = append(calls, id)
+		return failure
+	})
+	if !errors.Is(err, failure) || len(calls) != 1 || next != 34 {
+		t.Fatal("pass did not retain first-error return", err)
+	}
+}
+
 func TestCommunicationWorkerWakeAndRecovery(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

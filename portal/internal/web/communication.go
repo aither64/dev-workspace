@@ -257,17 +257,17 @@ func (s *Server) dispatchCommunication(ctx context.Context, id string) error {
 }
 
 func runCommunicationPass(ctx context.Context, service communication.Service, next *int, dispatch func(context.Context, string) error) error {
-	messages, err := service.PendingEndpoints(ctx)
+	ids, err := service.PendingEndpointIDs(ctx)
 	if err != nil {
 		return err
 	}
-	for count := 0; count < len(messages) && count < 16; count++ {
+	for count := 0; count < len(ids) && count < 16; count++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		m := messages[*next%len(messages)]
+		id := ids[*next%len(ids)]
 		*next++
-		if err := dispatch(ctx, m.ID); err != nil {
+		if err := dispatch(ctx, id); err != nil {
 			return err
 		}
 	}
