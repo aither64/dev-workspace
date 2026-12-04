@@ -1,10 +1,16 @@
 package maintenance
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -158,5 +164,158 @@ func TestMissingActivePointerFencesUntilExactCreateRetry(t *testing.T) {
 	changed.SourcePackage = "/other"
 	if e = c.Store.Create(context.Background(), changed); e == nil {
 		t.Fatal("create accepted changed source")
+	}
+}
+
+func TestBoundParticipantPrivateProofAndCorrectedControl(t *testing.T) {
+	c, _ := fixture(t)
+	_, err := c.Store.Update(context.Background(), testID, 0, func(o *Operation) error {
+		p := &o.Participants[0]
+		p.Binding = &ParticipantBinding{Current: codexproviders.ResolvedBinding{Key: codexproviders.BindingKey{Workspace: p.Workspace, Slug: p.Slug, Incarnation: strings.Repeat("a", 64), RootThreadID: p.Root, Member: "lead", OriginalThreadID: p.Root}, ThreadID: p.Thread, Provider: "openai", Revision: 0, Socket: o.Services[0].Socket}, BindingRequired: true}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	original, err := os.ReadFile(c.Store.Path(testID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, err := c.Store.Load(testID)
+	if err != nil || o.Participants[0].Binding == nil || o.Participants[0].Binding.Current.Revision != 0 {
+		t.Fatal(o, err)
+	}
+	status, err := c.Status(testID)
+	if err != nil || status.Operation.Participants[0].Binding == nil {
+		t.Fatal(status, err)
+	}
+	if _, err := c.SuppressResume(context.Background(), Request{OperationID: testID, ThreadID: "thread"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Cancel(context.Background(), testID); err != nil {
+		t.Fatal(err)
+	}
+	o, err = c.Store.Load(testID)
+	if err != nil || o.Participants[0].StopRevision != 1 || !o.CancelRequested {
+		t.Fatal(o, err)
+	}
+	for _, fault := range []string{"partial", "revision", "required", "key", "member", "target", "socket", "provider", "incarnation"} {
+		t.Run(fault, func(t *testing.T) {
+			var raw map[string]any
+			if err := json.Unmarshal(original, &raw); err != nil {
+				t.Fatal(err)
+			}
+			p := raw["participants"].([]any)[0].(map[string]any)
+			b := p["binding"].(map[string]any)
+			current := b["current"].(map[string]any)
+			switch fault {
+			case "partial":
+				p["binding"] = map[string]any{}
+			case "revision":
+				delete(current, "revision")
+			case "required":
+				delete(b, "bindingRequired")
+			case "key":
+				delete(current, "key")
+			case "member":
+				current["key"].(map[string]any)["member"] = "implementer0"
+			case "target":
+				current["threadId"] = "later"
+			case "socket":
+				current["socket"] = "/other"
+			case "provider":
+				current["provider"] = ""
+			case "incarnation":
+				current["key"].(map[string]any)["incarnation"] = ""
+			}
+			data, _ := json.Marshal(raw)
+			if err := os.WriteFile(c.Store.Path(testID), data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.Store.Load(testID); err == nil {
+				t.Fatal("malformed binding accepted")
+			}
+		})
+	}
+	// The predecessor's Participant fields are exactly the same except Binding.
+	// Its strict decoder must refuse the new field despite the retained schema2.
+	oldFields := []reflect.StructField{}
+	typ := reflect.TypeOf(Participant{})
+	for i := 0; i < typ.NumField(); i++ {
+		field := typ.Field(i)
+		if field.Name != "Binding" {
+			oldFields = append(oldFields, field)
+		}
+	}
+	var raw map[string]json.RawMessage
+	json.Unmarshal(original, &raw)
+	var actors []json.RawMessage
+	json.Unmarshal(raw["participants"], &actors)
+	decoder := json.NewDecoder(bytes.NewReader(actors[0]))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(reflect.New(reflect.StructOf(oldFields)).Interface()); err == nil || !strings.Contains(err.Error(), "binding") {
+		t.Fatal("old strict reader did not reject", err)
+	}
+	if err := os.WriteFile(c.Store.Path(testID), original, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBoundParticipantStopMatchesFrozenOriginAndCurrent(t *testing.T) {
+	for _, target := range []string{"root", "thread", "same"} {
+		for _, admission := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/admission=%t", target, admission), func(t *testing.T) {
+				c, _ := fixture(t)
+				_, err := c.Store.Update(context.Background(), testID, 0, func(o *Operation) error {
+					p := &o.Participants[0]
+					if target == "same" {
+						p.Root, p.Thread = "same", "same"
+					}
+					p.Binding = &ParticipantBinding{Current: codexproviders.ResolvedBinding{Key: codexproviders.BindingKey{Workspace: p.Workspace, Slug: p.Slug, Incarnation: strings.Repeat("a", 64), RootThreadID: p.Root, Member: "lead", OriginalThreadID: p.Root}, ThreadID: p.Thread, Provider: "openai", Socket: o.Services[0].Socket}, BindingRequired: true}
+					return nil
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				before, _ := c.Store.Load(testID)
+				if admission {
+					err = SuppressActive(context.Background(), c.Store.Root, c.Store.Profile, before.Services[0].Workspace, target)
+				} else {
+					_, err = c.SuppressResume(context.Background(), Request{OperationID: testID, ThreadID: target})
+				}
+				after, loadErr := c.Store.Load(testID)
+				if err != nil || loadErr != nil || after.Participants[0].StopRevision != 1 || after.Participants[0].ContinuationDisposition != "suppressed" || after.Participants[0].Thread != before.Participants[0].Thread || !reflect.DeepEqual(after.Participants[0].Binding, before.Participants[0].Binding) {
+					t.Fatal(after, err, loadErr)
+				}
+			})
+		}
+	}
+	for _, admission := range []bool{false, true} {
+		c, _ := fixture(t)
+		_, err := c.Store.Update(context.Background(), testID, 0, func(o *Operation) error {
+			p := &o.Participants[0]
+			p.Binding = &ParticipantBinding{Current: codexproviders.ResolvedBinding{Key: codexproviders.BindingKey{Workspace: p.Workspace, Slug: p.Slug, Incarnation: strings.Repeat("a", 64), RootThreadID: p.Root, Member: "lead", OriginalThreadID: p.Root}, ThreadID: p.Thread, Provider: "openai", Socket: o.Services[0].Socket}, BindingRequired: true}
+			second := *p
+			second.Binding = nil
+			second.Root = "other"
+			second.Thread = p.Root
+			second.NoticeID = testAck
+			second.ContinuationID = testID
+			o.Participants = append(o.Participants, second)
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		before, _ := os.ReadFile(c.Store.Path(testID))
+		if admission {
+			err = SuppressActive(context.Background(), c.Store.Root, c.Store.Profile, filepath.Join(c.Store.Root, "workspace"), "root")
+		} else {
+			_, err = c.SuppressResume(context.Background(), Request{OperationID: testID, ThreadID: "root"})
+		}
+		after, _ := os.ReadFile(c.Store.Path(testID))
+		if err == nil || !bytes.Equal(before, after) {
+			t.Fatal("ambiguous Stop changed operation", err)
+		}
 	}
 }

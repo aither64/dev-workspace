@@ -103,6 +103,13 @@ The worker records active session roots and active, ready team members, binding
 each to its workspace, session incarnation, thread and Stop state. Each active
 member is a separate participant. Native descendants remain owned children.
 Preparation refuses unknown or ambiguous ownership of loaded threads.
+Provider-bound sessions keep their original root and member identities while
+maintenance resolves each current native target through the execution binding.
+An active participant freezes that binding, including its provider, session
+revision and socket. Pause, continuation, recovery and terminal restoration
+revalidate the same proof; a changed route refuses rather than selecting a later
+child. A sibling change can invalidate the saved session revision. Idle original
+threads remain recognizable, but an active superseded original blocks admission.
 Independent monitor operations keep their existing reporting and cleanup
 contract and receive no maintenance resume command.
 Completed sessions retain the same monitor ownership, receipt and native-idle
@@ -327,6 +334,15 @@ New operation journals use schema2. The package descriptor declares
 `maintenanceHeldCompletionPolicy = 1`. New native launches do not register the
 dedicated maintenance MCP server. General reporting and independent monitor
 MCP configuration remain unchanged.
+
+Bound participants add an optional private binding proof to schema2. Existing
+proof-free operations retain their original interpretation and owner. Older
+strict readers reject the new field: operation schema2 alone does not establish
+compatibility. Before creating a bound operation, its corrected immutable source
+owner and compatible admission, status and Stop readers must be available.
+Keep that owner through completion and recovery; rollback cannot hand an
+unfinished bound operation to an older reader. This does not migrate an existing
+operation or make ordinary candidate preparation override source ownership.
 
 Maintenance checks the actual target for those exact integer values during
 preparation, fresh validation and activation admission, including recovery to

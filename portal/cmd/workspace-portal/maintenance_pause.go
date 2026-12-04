@@ -427,7 +427,19 @@ func (m maintenanceControl) pausePass(ctx context.Context, id string, o maintena
 			if summary.Archived || summary.Codex.SocketPath != s.Socket {
 				continue
 			}
-			protected[summary.Codex.ThreadID] = true
+			inc, identityErr := trackingIncarnation(s.Workspace, summary.Slug)
+			if identityErr != nil {
+				c.Close()
+				return false, identityErr
+			}
+			base := maintenance.Participant{Workspace: s.Workspace, Slug: summary.Slug, Root: summary.Codex.ThreadID, Thread: summary.Codex.ThreadID, Incarnation: inc}
+			lead, identityErr := m.captureParticipant(base, s)
+			if identityErr != nil {
+				c.Close()
+				return false, identityErr
+			}
+			protected[lead.Thread] = true
+			protected[base.Thread] = true
 			roster, rosterErr := rosters.Load(summary.Slug, summary.Codex.ThreadID)
 			if rosterErr != nil && !errors.Is(rosterErr, os.ErrNotExist) {
 				c.Close()
@@ -435,6 +447,17 @@ func (m maintenanceControl) pausePass(ctx context.Context, id string, o maintena
 			}
 			if roster != nil {
 				for _, member := range roster.Members {
+					if member.State != "ready" || member.RetireIntent != "" || member.RemovedAt != nil {
+						continue
+					}
+					actor := base
+					actor.Member, actor.Thread = member.Address, member.Thread
+					current, identityErr := m.captureParticipant(actor, s)
+					if identityErr != nil {
+						c.Close()
+						return false, identityErr
+					}
+					protected[current.Thread] = true
 					protected[member.Thread] = true
 				}
 			}

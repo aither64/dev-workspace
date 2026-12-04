@@ -5,6 +5,8 @@ package maintenance
 import (
 	"encoding/json"
 	"time"
+
+	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
 )
 
 const (
@@ -34,26 +36,38 @@ type Child struct {
 }
 
 type Participant struct {
-	Workspace               string `json:"workspace"`
-	Slug                    string `json:"slug"`
-	Incarnation             string `json:"incarnation"`
-	Root                    string `json:"root"`
-	Member                  string `json:"member,omitempty"`
-	Thread                  string `json:"thread"`
-	Cwd                     string `json:"cwd"`
-	SourceTurn              string `json:"sourceTurn"`
-	SocketEpoch             string `json:"socketEpoch"`
-	NoticeID                string `json:"noticeId"`
-	NoticeText              string `json:"noticeText"`
-	NoticeAction            string `json:"noticeAction"`
-	NoticeDisposition       string `json:"noticeDisposition"`
-	NoticeRetirementIntent  bool   `json:"noticeRetirementIntent"`
-	NoticeCleanupAccepted   bool   `json:"noticeCleanupAccepted"`
-	NoticeRetired           bool   `json:"noticeRetired"`
-	StopRevision            uint64 `json:"stopRevision"`
-	ContinuationID          string `json:"continuationId"`
-	ContinuationDisposition string `json:"continuationDisposition"`
-	Reason                  string `json:"reason,omitempty"`
+	Workspace               string              `json:"workspace"`
+	Slug                    string              `json:"slug"`
+	Incarnation             string              `json:"incarnation"`
+	Root                    string              `json:"root"`
+	Member                  string              `json:"member,omitempty"`
+	Thread                  string              `json:"thread"`
+	Binding                 *ParticipantBinding `json:"binding,omitempty"`
+	Cwd                     string              `json:"cwd"`
+	SourceTurn              string              `json:"sourceTurn"`
+	SocketEpoch             string              `json:"socketEpoch"`
+	NoticeID                string              `json:"noticeId"`
+	NoticeText              string              `json:"noticeText"`
+	NoticeAction            string              `json:"noticeAction"`
+	NoticeDisposition       string              `json:"noticeDisposition"`
+	NoticeRetirementIntent  bool                `json:"noticeRetirementIntent"`
+	NoticeCleanupAccepted   bool                `json:"noticeCleanupAccepted"`
+	NoticeRetired           bool                `json:"noticeRetired"`
+	StopRevision            uint64              `json:"stopRevision"`
+	ContinuationID          string              `json:"continuationId"`
+	ContinuationDisposition string              `json:"continuationDisposition"`
+	Reason                  string              `json:"reason,omitempty"`
+}
+
+// ParticipantBinding freezes execution authority without changing the retained
+// root/member identity. Only this operation's corrected immutable owner reads it.
+type ParticipantBinding struct {
+	Current         codexproviders.ResolvedBinding `json:"current"`
+	BindingRequired bool                           `json:"bindingRequired"`
+}
+
+func (p Participant) MatchesThread(thread string) bool {
+	return p.Thread == thread || p.Binding != nil && p.Binding.Current.Key.OriginalThreadID == thread
 }
 
 type Operation struct {

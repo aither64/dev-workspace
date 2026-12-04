@@ -346,35 +346,80 @@ func (m maintenanceControl) identity(ctx context.Context, o maintenance.Operatio
 	}
 	return m.retainedIdentity(p, s)
 }
-func (m maintenanceControl) retainedIdentity(p maintenance.Participant, s maintenance.Service) error {
+
+// captureParticipant resolves only current execution authority. The proof never
+// follows drift after capture, and original roots/roster threads stay unchanged.
+func (m maintenanceControl) captureParticipant(p maintenance.Participant, s maintenance.Service) (maintenance.Participant, error) {
 	summary, e := session.Find(p.Workspace, p.Slug)
 	if e != nil || summary.Archived || summary.Codex.ThreadID != p.Root || summary.Codex.SocketPath != s.Socket {
-		return &maintenance.ProofError{Reason: "session-identity-changed"}
+		return p, &maintenance.ProofError{Reason: "session-identity-changed"}
 	}
 	inc, e := trackingIncarnation(p.Workspace, p.Slug)
 	if e != nil || inc != p.Incarnation {
-		return &maintenance.ProofError{Reason: "session-incarnation-changed"}
+		return p, &maintenance.ProofError{Reason: "session-incarnation-changed"}
 	}
 	if owner, e := session.PendingLifecycle(p.Workspace, p.Slug); e != nil || owner != "" {
-		return &maintenance.ProofError{Reason: "session-lifecycle-unfinished"}
-	}
-	if p.Thread == p.Root {
-		return nil
+		return p, &maintenance.ProofError{Reason: "session-lifecycle-unfinished"}
 	}
 	store, e := teamruntime.NewStore(m.store.Root, p.Workspace)
 	if e != nil {
-		return e
+		return p, e
 	}
-	roster, e := store.Load(p.Slug, p.Root)
+	member, original := p.Member, p.Thread
+	if member == "" || member == "lead" {
+		member, original = "lead", p.Root
+	}
+	if p.Binding != nil {
+		original = p.Binding.Current.Key.OriginalThreadID
+	}
+	current, e := store.ResolveConversation(p.Slug, p.Root, member, original)
 	if e != nil {
-		return e
+		return p, &maintenance.ProofError{Reason: "participant-binding-unavailable"}
 	}
-	for _, member := range roster.Members {
-		if member.Thread == p.Thread && member.Address == p.Member && member.State == "ready" && member.RetireIntent == "" {
-			return nil
+	again, e := session.Find(p.Workspace, p.Slug)
+	if e != nil || again.Archived || again.Root != summary.Root || again.Codex != summary.Codex {
+		return p, &maintenance.ProofError{Reason: "session-identity-changed"}
+	}
+	p.Thread, p.Binding = current.ThreadID, nil
+	if summary.Codex.BindingSchema >= 3 {
+		if current.Socket != s.Socket || current.Key.Workspace != p.Workspace || current.Key.Slug != p.Slug || current.Key.RootThreadID != p.Root || current.Key.Member != member || current.Key.OriginalThreadID != original {
+			return p, &maintenance.ProofError{Reason: "participant-binding-unavailable"}
+		}
+		p.Binding = &maintenance.ParticipantBinding{Current: current, BindingRequired: true}
+	} else if current.ThreadID != original {
+		return p, &maintenance.ProofError{Reason: "participant-binding-unavailable"}
+	}
+	return p, nil
+}
+
+func (m maintenanceControl) retainedIdentity(p maintenance.Participant, s maintenance.Service) error {
+	current, err := m.captureParticipant(p, s)
+	if err != nil {
+		return err
+	}
+	if current.Thread != p.Thread || (current.Binding == nil) != (p.Binding == nil) || p.Binding != nil && *current.Binding != *p.Binding {
+		return &maintenance.ProofError{Reason: "participant-binding-changed"}
+	}
+	return nil
+}
+
+// A terminal stays keyed by its original lead, even when its native target is a
+// provider child. An idle lead has no participant and receives fresh authority.
+func (m maintenanceControl) terminalParticipant(o maintenance.Operation, intent maintenance.TerminalIntent, s maintenance.Service) (maintenance.Participant, error) {
+	p := maintenance.Participant{Workspace: intent.Workspace, Slug: intent.Slug, Root: intent.Root, Thread: intent.Root, Incarnation: intent.Incarnation}
+	found := false
+	for _, actor := range o.Participants {
+		if actor.Workspace == intent.Workspace && actor.Slug == intent.Slug && actor.Root == intent.Root && (actor.Member == "" || actor.Member == "lead") {
+			if found || actor.Incarnation != intent.Incarnation {
+				return p, errors.New("terminal participant identity changed")
+			}
+			p, found = actor, true
 		}
 	}
-	return &maintenance.ProofError{Reason: "retained-member-changed"}
+	if !found {
+		return m.captureParticipant(p, s)
+	}
+	return p, m.retainedIdentity(p, s)
 }
 
 func (m maintenanceControl) worker(ctx context.Context, r maintenance.Request) (maintenance.Response, error) {
@@ -768,6 +813,7 @@ func (m maintenanceControl) inventory(ctx context.Context, o *maintenance.Operat
 			return maintenancePrepareFailure("prepare-inventory-metadata-unavailable", e)
 		}
 		retained := map[string]maintenance.Participant{}
+		origins := map[string]bool{}
 		utilities := map[string]bool{}
 		monitorStore, e := monitoroperation.NewStore(m.store.Root, s.Workspace)
 		if e != nil {
@@ -792,7 +838,17 @@ func (m maintenanceControl) inventory(ctx context.Context, o *maintenance.Operat
 				return maintenancePrepareFailure("prepare-inventory-metadata-unavailable", e)
 			}
 			base := maintenance.Participant{Workspace: s.Workspace, Slug: summary.Slug, Incarnation: inc, Root: summary.Codex.ThreadID, Thread: summary.Codex.ThreadID, Cwd: filepath.Join(s.Workspace, "work", summary.Slug), SocketEpoch: s.SocketEpoch}
-			if prior := retained[base.Thread]; prior.Thread != "" {
+			if origins[base.Thread] {
+				client.Close()
+				return &maintenance.ProofError{Reason: "prepare-inventory-ownership-ambiguous"}
+			}
+			origins[base.Thread] = true
+			base, e = m.captureParticipant(base, s)
+			if e != nil {
+				client.Close()
+				return e
+			}
+			if prior := retained[base.Thread]; prior.Thread != "" || utilities[base.Thread] {
 				client.Close()
 				return &maintenance.ProofError{Reason: "prepare-inventory-ownership-ambiguous"}
 			}
@@ -820,7 +876,7 @@ func (m maintenanceControl) inventory(ctx context.Context, o *maintenance.Operat
 				o.Blockers = append(o.Blockers, "monitor-operation-unresolved")
 			}
 			for _, utility := range view.Threads {
-				if utilities[utility.ThreadID] || retained[utility.ThreadID].Thread != "" {
+				if utilities[utility.ThreadID] || retained[utility.ThreadID].Thread != "" || origins[utility.ThreadID] {
 					client.Close()
 					return &maintenance.ProofError{Reason: "prepare-inventory-ownership-ambiguous"}
 				}
@@ -844,7 +900,17 @@ func (m maintenanceControl) inventory(ctx context.Context, o *maintenance.Operat
 				}
 				mp := base
 				mp.Thread = member.Thread
-				mp.Member = member.Address
+				if origins[member.Thread] || utilities[member.Thread] {
+					client.Close()
+					return &maintenance.ProofError{Reason: "prepare-inventory-ownership-ambiguous"}
+				}
+				origins[member.Thread] = true
+				mp.Member, mp.Binding = member.Address, nil
+				mp, e = m.captureParticipant(mp, s)
+				if e != nil {
+					client.Close()
+					return e
+				}
 				if mp.Thread == "" || retained[mp.Thread].Thread != "" || utilities[mp.Thread] {
 					client.Close()
 					return &maintenance.ProofError{Reason: "prepare-inventory-ownership-ambiguous"}
@@ -883,6 +949,17 @@ func (m maintenanceControl) inventory(ctx context.Context, o *maintenance.Operat
 			}
 			actor, known := retained[thread]
 			if !known {
+				if origins[thread] {
+					state, err := client.ReadTurnState(ctx, thread)
+					if err != nil {
+						client.Close()
+						return maintenancePrepareFailure("prepare-inventory-native-proof-unavailable", err)
+					}
+					if state.LatestTurnStatus == "inProgress" {
+						o.Blockers = append(o.Blockers, "unowned-loaded-writer")
+					}
+					continue
+				}
 				if childIDs[thread] {
 					continue
 				}
@@ -941,7 +1018,8 @@ func (m maintenanceControl) terminalSync(ctx context.Context, r maintenance.Requ
 			if err != nil {
 				return err
 			}
-			if err := m.retainedIdentity(p, service); err != nil {
+			p, err = m.terminalParticipant(*o, intent, service)
+			if err != nil {
 				return err
 			}
 			epoch := service.SocketEpoch
@@ -955,11 +1033,9 @@ func (m maintenanceControl) terminalSync(ctx context.Context, r maintenance.Requ
 					return err
 				}
 			}
-			for _, participant := range o.Participants {
-				if participant.Workspace == intent.Workspace && participant.Thread == intent.Root && participant.StopRevision != 0 {
-					status = "terminal-sync-suppressed"
-					return checked
-				}
+			if p.StopRevision != 0 {
+				status = "terminal-sync-suppressed"
+				return checked
 			}
 			recovery := session.RecoveryStore{Root: m.store.Root, Workspace: intent.Workspace}
 			err = recovery.Update(ctx, intent.Slug, func(record *session.Recovery) error {
@@ -979,8 +1055,8 @@ func (m maintenanceControl) terminalSync(ctx context.Context, r maintenance.Requ
 					record.Continuation = nil
 				}
 				record.SocketIdentity = epoch
-				if !slices.Contains(record.ActiveThreads, intent.Root) {
-					record.ActiveThreads = append(record.ActiveThreads, intent.Root)
+				if !slices.Contains(record.ActiveThreads, p.Thread) {
+					record.ActiveThreads = append(record.ActiveThreads, p.Thread)
 				} else {
 					return checked
 				}

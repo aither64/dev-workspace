@@ -14,6 +14,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
 	"golang.org/x/sys/unix"
 	"gopkg.in/yaml.v3"
 )
@@ -26,6 +27,30 @@ var uuid = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-
 var phases = []string{"prepared", "pausing", "draining-writers", "stopping-native", "activating", "resuming", "complete", "cancelled", "recovery-required"}
 
 type Store struct{ Root, Profile string }
+
+// Zero is a valid initial binding revision. Preserve its required presence when
+// decoding rather than accepting a partial proof as a zero-revision snapshot.
+func (b *ParticipantBinding) UnmarshalJSON(data []byte) error {
+	var wire struct {
+		Current struct {
+			Key      codexproviders.BindingKey `json:"key"`
+			ThreadID string                    `json:"threadId"`
+			Provider string                    `json:"provider"`
+			Revision *uint64                   `json:"revision"`
+			Socket   string                    `json:"socket"`
+		} `json:"current"`
+		BindingRequired *bool `json:"bindingRequired"`
+	}
+	if err := decode(data, &wire); err != nil {
+		return err
+	}
+	if wire.Current.Revision == nil || wire.BindingRequired == nil {
+		return errors.New("incomplete maintenance participant binding")
+	}
+	b.Current = codexproviders.ResolvedBinding{Key: wire.Current.Key, ThreadID: wire.Current.ThreadID, Provider: wire.Current.Provider, Revision: *wire.Current.Revision, Socket: wire.Current.Socket}
+	b.BindingRequired = *wire.BindingRequired
+	return nil
+}
 
 func (s Store) directory() string     { return filepath.Join(s.Root, "maintenance") }
 func (s Store) Path(id string) string { return filepath.Join(s.directory(), id, "operation.json") }
@@ -105,6 +130,7 @@ func validate(o Operation, profile string) error {
 	}
 	seen := map[string]bool{}
 	services := map[string]string{}
+	sockets := map[string]string{}
 	for _, service := range o.Services {
 		if !filepath.IsAbs(service.Workspace) || !filepath.IsAbs(service.Socket) || !filepath.IsAbs(service.Native) || service.Unit == "" || service.PID <= 0 || service.ProcessIdentity == "" || service.SocketEpoch == "" || services[service.Workspace] != "" {
 			return errors.New("invalid maintenance service identity")
@@ -113,6 +139,7 @@ func validate(o Operation, profile string) error {
 			return errors.New("invalid destination identity")
 		}
 		services[service.Workspace] = service.SocketEpoch
+		sockets[service.Workspace] = service.Socket
 	}
 	if len(o.TerminalIntents) > 4096 {
 		return errors.New("too many maintenance terminal identities")
@@ -127,9 +154,34 @@ func validate(o Operation, profile string) error {
 		if seen[key] || p.Slug == "" || p.Incarnation == "" || p.Root == "" || p.Thread == "" || p.SourceTurn == "" || p.Cwd != filepath.Join(p.Workspace, "work", p.Slug) || services[p.Workspace] != p.SocketEpoch || !uuid.MatchString(p.NoticeID) || !uuid.MatchString(p.ContinuationID) || p.NoticeText == "" || p.NoticeAction == "" || !slices.Contains([]string{"prepared", "accepted", "unknown", "refused", "skipped"}, p.NoticeDisposition) || !slices.Contains([]string{"pending", "submitting", "accepted", "unknown", "suppressed"}, p.ContinuationDisposition) {
 			return errors.New("invalid maintenance participant identity")
 		}
+		if b := p.Binding; b != nil {
+			c, member := b.Current, p.Member
+			if member == "" {
+				member = "lead"
+			}
+			k := c.Key
+			if !b.BindingRequired || k.Workspace != p.Workspace || k.Slug != p.Slug || k.RootThreadID != p.Root || k.Member != member ||
+				!createDigestPattern.MatchString(k.Incarnation) || !codexproviders.ValidID(k.Member) || !codexproviders.ValidID(k.Slug) ||
+				!validParticipantThread(k.OriginalThreadID) || !validParticipantThread(c.ThreadID) || member == "lead" && k.OriginalThreadID != p.Root ||
+				c.ThreadID != p.Thread || !codexproviders.ValidID(c.Provider) || c.Socket != sockets[p.Workspace] {
+				return errors.New("invalid maintenance participant binding")
+			}
+		}
 		seen[key] = true
 	}
 	return nil
+}
+
+func validParticipantThread(thread string) bool {
+	if thread == "" || len(thread) > 512 {
+		return false
+	}
+	for _, r := range thread {
+		if r <= ' ' {
+			return false
+		}
+	}
+	return true
 }
 
 func privateRead(path string) ([]byte, error) {
