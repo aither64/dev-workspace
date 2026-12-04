@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative '../support/workspace_host_test_case'
+require 'timeout'
 require_relative '../support/pi_creation_fixture'
 
 class WorkspaceHostTest < Minitest::Test
@@ -1386,6 +1387,129 @@ class WorkspaceHostTest < Minitest::Test
       portal = 'workspace-portal@example-workspace.service'
       assert_includes(commands, ['systemctl', '--user', 'enable', portal])
       refute(commands.any? { |command| command.include?(portal) && (command.include?('--now') || command.include?('try-restart') || command.include?('start')) })
+    end
+  end
+
+  def test_provider_service_configuration_restarts_only_registered_state_without_starting_units
+    [false, true].each do |defer_portals|
+      with_transition_host do |host, paths|
+        entry = host.send(:registry).entries.first
+        second = make_workspace(paths.fetch(:root), 'second')
+        host.send(:registry).register(name: 'second', root: second, hostname: 'second.workspace.example.test', aliases: [], replace: false)
+        state_path = host.send(:provider_state_path, entry)
+        FileUtils.mkdir_p(File.dirname(state_path), mode: 0700)
+        original = JSON.generate('operation' => {'id' => 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', 'phase' => 'waiting', 'target' => 'daybreak',
+          'catalogDigest' => 'b' * 64, 'snapshot' => {'package_root' => host.candidate}},
+          'receipts' => {'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa' => {'target' => 'daybreak', 'catalogDigest' => 'b' * 64}})
+        File.write(state_path, original, mode: 'w', perm: 0600)
+        foreign = entry.merge('name' => 'unregistered')
+        foreign_path = host.send(:provider_state_path, foreign)
+        FileUtils.mkdir_p(File.dirname(foreign_path), mode: 0700)
+        File.write(foreign_path, original)
+
+        host.send(:with_transition_lock) do
+          DevWorkspaceHost::Host.instance_method(:configure_user_services).bind_call(host, defer_portals:)
+        end
+        commands = host.events.filter_map { |event| event.drop(1) if event.first == :command }
+        worker = host.send(:provider_worker_unit, entry)
+        provider_commands = commands.select { |command| command.any? { |arg| arg.start_with?('workspace-codex-provider@') } }
+        assert_equal([['systemctl', '--user', 'try-restart', worker]], provider_commands)
+        assert_operator(commands.index(['systemctl', '--user', 'daemon-reload']), :<, commands.index(provider_commands.first))
+        assert_equal(original, File.binread(state_path))
+        assert_equal(original, File.binread(foreign_path))
+        if defer_portals
+          portal = 'workspace-portal@example-workspace.service'
+          refute(commands.any? { |command| command.include?(portal) && (command.include?('--now') || command.include?('try-restart') || command.include?('start')) })
+        end
+      end
+    end
+  end
+
+  def test_provider_service_restart_error_retains_selected_forward_generation
+    with_transition_host do |host, paths|
+      assert_equal(0, host.run('workspace-host', ['switch', '--source', paths.fetch(:source)]))
+      entry = host.send(:registry).entries.first
+      selected = host.candidate
+      host.candidate = make_package(paths.fetch(:root), 'worker-target')
+      [selected, host.candidate].each do |package|
+        path = File.join(package, 'share/workspace-portal/runtime-contract.json')
+        File.write(path, JSON.generate(JSON.parse(File.read(path)).merge('codexProviderStateSchema' => 1, 'codexProviderTransitionPolicy' => 1)))
+      end
+      host.define_singleton_method(:provider_catalog) do
+        {'digest' => 'b' * 64, 'catalog' => {'schema' => 1, 'initialProvider' => 'openai', 'providers' => [
+          {'id' => 'openai', 'label' => 'Fixture source', 'kind' => 'subscription'},
+          {'id' => 'daybreak', 'label' => 'Fixture target', 'kind' => 'subscription'}
+        ]}}
+      end
+      identity = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'
+      host.send(:legacy_provider_command, ['request', entry.fetch('name'), 'daybreak', identity])
+      assert_equal(identity, host.send(:provider_state, entry).dig('operation', 'id'))
+      state_path = host.send(:provider_state_path, entry)
+      original = File.binread(state_path)
+      configure = DevWorkspaceHost::Host.instance_method(:configure_user_services)
+      host.define_singleton_method(:configure_user_services) { |**options| configure.bind_call(self, **options) }
+      command = host.method(:system!)
+      worker = host.send(:provider_worker_unit, entry)
+      host.define_singleton_method(:system!) do |*argv|
+        raise DevWorkspaceHost::Error, 'provider try-restart failed' if argv == ['systemctl', '--user', 'try-restart', worker]
+        command.call(*argv)
+      end
+
+      assert_equal(1, host.run('workspace-host', ['switch', '--source', paths.fetch(:source)]))
+      assert_includes(host.instance_variable_get(:@err).string, 'provider try-restart failed')
+      assert_equal(host.candidate, File.realpath(host.instance_variable_get(:@profile)))
+      assert_equal(host.candidate, host.send(:pending_codex_update).fetch('package_root'))
+      assert_equal(original, File.binread(state_path))
+    end
+  end
+
+  def test_provider_service_replacement_joins_admitted_generation_and_blocks_new_effects
+    with_transition_host do |host, paths|
+      assert_equal(0, host.run('workspace-host', ['switch', '--source', paths.fetch(:source)]))
+      entry = host.send(:registry).entries.first
+      path = host.send(:provider_state_path, entry)
+      FileUtils.mkdir_p(File.dirname(path), mode: 0700)
+      original = JSON.generate('operation' => {'id' => 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', 'target' => 'daybreak', 'phase' => 'waiting',
+        'snapshot' => {'package_root' => host.candidate}, 'catalogDigest' => 'b' * 64})
+      File.write(path, original, mode: 'w', perm: 0600)
+      worker = host.send(:provider_worker_unit, entry)
+      admitted, release, attempting = Queue.new, Queue.new, Queue.new
+      effects = 0
+      blocked = nil
+      command = host.method(:system!)
+      host.define_singleton_method(:system!) do |*argv|
+        if argv == ['systemctl', '--user', 'try-restart', worker]
+          begin
+            with_current_generation_lock(mode: File::LOCK_SH | File::LOCK_NB) { effects += 1 }
+          rescue DevWorkspaceHost::Error => error
+            blocked = error.message
+          end
+        end
+        command.call(*argv)
+      end
+      helper = Thread.new do
+        host.send(:with_current_generation_lock, mode: File::LOCK_SH) { admitted << true; release.pop }
+      end
+      Timeout.timeout(3) { admitted.pop }
+      activation = Thread.new do
+        attempting << true
+        host.send(:with_transition_lock) do
+          DevWorkspaceHost::Host.instance_method(:configure_user_services).bind_call(host, defer_portals: true)
+        end
+      end
+      Timeout.timeout(3) { attempting.pop }
+      refute(activation.join(0.05), 'service replacement did not join the admitted generation reader')
+      release << true
+      Timeout.timeout(3) { helper.value; activation.value }
+      assert_equal('workspace package transition is in progress; retry shortly', blocked)
+      assert_equal(0, effects)
+      assert_equal(original, File.binread(path))
+      host.send(:with_current_generation_lock, mode: File::LOCK_SH | File::LOCK_NB) { effects += 1 }
+      assert_equal(1, effects)
+    ensure
+      release << true if helper&.alive?
+      helper&.join(3)
+      activation&.join(3)
     end
   end
 

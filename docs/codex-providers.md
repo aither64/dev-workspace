@@ -88,6 +88,15 @@ start admission. They use `systemctl --user enable --no-reload --now UNIT`
 without reloading unit definitions. Installation, registration and profile
 activation own the required reloads.
 
+Activation and resume also try-restart registered provider workers with saved
+state after reloading the units. Inactive workers remain inactive. Transition
+ownership waits for an admitted provider helper to finish before replacing its
+worker; the new worker must acquire generation admission and pass the existing
+maintenance and native-readiness checks before acting. Saved request UUIDs,
+targets, receipts and snapshots retain their original ownership. Restarting a
+worker does not make an older snapshot portable or replay an uncertain native
+effect. A restart failure requires ordinary forward profile recovery.
+
 Complete configuration or [forward profile recovery](workspace-portal.md#user-profile-state)
 before relying on provider requests. The generation check verifies the selected
 profile, not the definitions loaded by the user manager. After failed
