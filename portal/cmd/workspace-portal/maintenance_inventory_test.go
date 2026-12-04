@@ -39,6 +39,13 @@ func maintenanceIdleHostFixture(t *testing.T, scenario string) (maintenanceContr
 				return nil
 			}
 			var result any
+			if strings.HasPrefix(scenario, "pause-utility") {
+				params, _ := r["params"].(map[string]any)
+				if params["threadId"] == "utility-"+strings.Repeat("1", 32) {
+					t.Errorf("pause classified independent utility as a child: %v", r["method"])
+					return errors.New("utility received child activity/effect request")
+				}
+			}
 			if scenario == "native-unavailable" && r["method"] == "thread/list" || scenario == "loaded-unavailable" && r["method"] == "thread/loaded/list" || scenario == "turn-unavailable" && r["method"] == "thread/turns/list" {
 				if err := threadCommandWriteObject(conn, map[string]any{"id": r["id"], "error": map[string]any{"code": -32000, "message": "ambiguous native child ownership PRIVATE-SENTINEL /peer native payload"}}); err != nil {
 					return err
@@ -66,6 +73,12 @@ func maintenanceIdleHostFixture(t *testing.T, scenario string) (maintenanceContr
 				result = map[string]any{"data": turns}
 			case "thread/loaded/list":
 				ids := []string{"thread"}
+				if strings.HasPrefix(scenario, "pause-utility") {
+					ids = append(ids, "utility-"+strings.Repeat("1", 32))
+				}
+				if scenario == "pause-utility-unknown" {
+					ids = append(ids, "unknown")
+				}
 				if scenario == "owned-child" {
 					ids = append(ids, "child")
 				}
@@ -78,6 +91,9 @@ func maintenanceIdleHostFixture(t *testing.T, scenario string) (maintenanceContr
 				result = map[string]any{"data": ids}
 			case "thread/list":
 				rows := []any{}
+				if strings.HasPrefix(scenario, "pause-utility") {
+					rows = append(rows, map[string]any{"id": "utility-" + strings.Repeat("1", 32)})
+				}
 				if scenario == "owned-child" || scenario == "child-ownership" {
 					rows = append(rows, map[string]any{"id": "child"})
 				}
@@ -274,6 +290,7 @@ type maintenanceBindingTest struct {
 	children                 []string
 	childPages               map[string][]string
 	events                   []string
+	reply                    func(*websocket.Conn, map[string]any) bool
 	mu                       sync.Mutex
 }
 
@@ -293,6 +310,9 @@ func maintenanceBindingFixture(t *testing.T, active bool) *maintenanceBindingTes
 			r, err := threadCommandReadObject(c)
 			if err != nil {
 				return nil
+			}
+			if f.reply != nil && !f.reply(c, r) {
+				continue
 			}
 			p, _ := r["params"].(map[string]any)
 			thread, _ := p["threadId"].(string)
@@ -620,6 +640,7 @@ func TestMaintenanceBoundAncestryUnionAndPause(t *testing.T) {
 	}
 	// A child created after capture uses the same original anchor at pause time.
 	f.childPages["origin-root"] = append(f.childPages["origin-root"], "late-child")
+	f.loaded = append(f.loaded, "late-child")
 	f.active["late-child"] = true
 	if _, err := f.m.store.Update(context.Background(), f.o.OperationID, 0, func(o *maintenance.Operation) error { o.PauseDeadline = time.Now().Add(-time.Second); return nil }); err != nil {
 		t.Fatal(err)

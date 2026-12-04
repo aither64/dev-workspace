@@ -6,6 +6,7 @@ import (
 	"errors"
 	"github.com/aither64/codex-web/codex"
 	"github.com/aither64/dev-workspace/portal/internal/maintenance"
+	"github.com/aither64/dev-workspace/portal/internal/monitoroperation"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 	"os"
@@ -444,6 +445,12 @@ func (m maintenanceControl) pausePass(ctx context.Context, id string, o maintena
 			c.Close()
 			return false, storeErr
 		}
+		utilityStore, storeErr := monitoroperation.NewStore(m.store.Root, s.Workspace)
+		if storeErr != nil {
+			c.Close()
+			return false, storeErr
+		}
+		utilities := map[string]bool{}
 		for _, summary := range summaries {
 			if summary.Archived || summary.Codex.SocketPath != s.Socket {
 				continue
@@ -453,14 +460,40 @@ func (m maintenanceControl) pausePass(ctx context.Context, id string, o maintena
 				c.Close()
 				return false, identityErr
 			}
-			base := maintenance.Participant{Workspace: s.Workspace, Slug: summary.Slug, Root: summary.Codex.ThreadID, Thread: summary.Codex.ThreadID, Incarnation: inc}
+			base := maintenance.Participant{Workspace: s.Workspace, Slug: summary.Slug, Root: summary.Codex.ThreadID, Thread: summary.Codex.ThreadID, Incarnation: inc, SocketEpoch: s.SocketEpoch}
 			lead, identityErr := m.captureParticipant(base, s)
 			if identityErr != nil {
 				c.Close()
 				return false, identityErr
 			}
+			if utilities[lead.Thread] || utilities[base.Thread] {
+				c.Close()
+				return false, errors.New("ambiguous native utility ownership")
+			}
+			if _, captured := actors[lead.Thread]; !captured {
+				actors[lead.Thread] = lead
+			}
 			protected[lead.Thread] = true
 			protected[base.Thread] = true
+			// This local projection protects separate utility records, not native
+			// quiescence. The existing final live proof remains mandatory.
+			var inventory monitoroperation.Inventory
+			if err := m.pauseNative(ctx, id, o.PauseDeadline, allowance, func(call context.Context) error {
+				var err error
+				inventory, err = utilityStore.Inventory(call, summary.Slug, summary.Codex.ThreadID)
+				return err
+			}); err != nil {
+				c.Close()
+				return false, err
+			}
+			for _, utility := range inventory.Threads {
+				if protected[utility.ThreadID] || actors[utility.ThreadID].Thread != "" {
+					c.Close()
+					return false, errors.New("ambiguous native utility ownership")
+				}
+				utilities[utility.ThreadID] = true
+				protected[utility.ThreadID] = true
+			}
 			roster, rosterErr := rosters.Load(summary.Slug, summary.Codex.ThreadID)
 			if rosterErr != nil && !errors.Is(rosterErr, os.ErrNotExist) {
 				c.Close()
@@ -478,6 +511,13 @@ func (m maintenanceControl) pausePass(ctx context.Context, id string, o maintena
 						c.Close()
 						return false, identityErr
 					}
+					if utilities[current.Thread] || utilities[member.Thread] {
+						c.Close()
+						return false, errors.New("ambiguous native utility ownership")
+					}
+					if _, captured := actors[current.Thread]; !captured {
+						actors[current.Thread] = current
+					}
 					protected[current.Thread] = true
 					protected[member.Thread] = true
 				}
@@ -494,16 +534,44 @@ func (m maintenanceControl) pausePass(ctx context.Context, id string, o maintena
 			c.Close()
 			return false, err
 		}
-		known := map[string]bool{}
+		known := map[string]string{}
 		for _, child := range children {
-			known[child.Thread] = true
+			known[child.Thread] = child.Parent
 		}
 		for _, child := range o.Children {
-			if child.Workspace == s.Workspace {
-				known[child.Thread] = true
+			if child.Workspace == s.Workspace && !protected[child.Thread] {
+				if parent := known[child.Thread]; parent != "" && parent != child.Parent {
+					c.Close()
+					return false, errors.New("ambiguous native child ownership")
+				}
+				known[child.Thread] = child.Parent
 			}
 		}
-		for thread := range known {
+		// The journal retains ancestry, not current activity. Read a complete
+		// fresh loaded set each pass before touching a child's turn history.
+		var loaded []string
+		err = m.pauseNative(ctx, id, o.PauseDeadline, allowance, func(call context.Context) error {
+			var e error
+			loaded, e = c.LoadedThreadIDs(call)
+			return e
+		})
+		if err != nil {
+			c.Close()
+			return false, err
+		}
+		for _, thread := range loaded {
+			if protected[thread] {
+				continue
+			}
+			owner, owned := actors[known[thread]]
+			if !owned {
+				c.Close()
+				return false, &maintenance.ProofError{Reason: "unowned-loaded-writer"}
+			}
+			if err := m.identity(ctx, o, owner); err != nil {
+				c.Close()
+				return false, err
+			}
 			var active string
 			err = m.pauseNative(ctx, id, o.PauseDeadline, allowance, func(call context.Context) error { var e error; active, e = c.ActiveTurnID(call, thread); return e })
 			if err != nil {
@@ -513,7 +581,12 @@ func (m maintenanceControl) pausePass(ctx context.Context, id string, o maintena
 			if active != "" {
 				settled = false
 				if !time.Now().Before(o.PauseDeadline) {
-					if err = m.pauseNative(ctx, id, time.Time{}, allowance, func(call context.Context) error { return maintenanceInterrupt(call, c, thread) }); err != nil {
+					if err = m.pauseNative(ctx, id, time.Time{}, allowance, func(call context.Context) error {
+						if err := m.identity(call, o, owner); err != nil {
+							return err
+						}
+						return maintenanceInterrupt(call, c, thread)
+					}); err != nil {
 						c.Close()
 						return false, err
 					}
