@@ -1,16 +1,20 @@
 package communication
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/aither64/codex-web/codex"
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/monitoroperation"
 	"github.com/aither64/dev-workspace/portal/internal/piruntime"
@@ -164,8 +168,10 @@ func TestValidateCommunicationRecordDelegatesWithoutFilesystemEffects(t *testing
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := ValidateCommunicationRecord(tc.data, tc.workspace); err == nil {
-				t.Fatal("owning malformed/scope refusal bypassed")
+			for i := 0; i < 2; i++ {
+				if err := ValidateCommunicationRecord(tc.data, tc.workspace); err == nil {
+					t.Fatal("owning malformed/scope refusal bypassed")
+				}
 			}
 		})
 	}
@@ -173,4 +179,147 @@ func TestValidateCommunicationRecordDelegatesWithoutFilesystemEffects(t *testing
 	if err != nil || len(entries) != 0 {
 		t.Fatal("pure validation created workspace/state/lock files", err)
 	}
+}
+
+func communicationWireFixture(t testing.TB) []byte {
+	t.Helper()
+	s := pendingProjectionFixture(t, "original")
+	st, err := s.Store.read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(st.aggregate())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func TestPiCommunicationWireValidationFreshResultAndChangedInput(t *testing.T) {
+	data := communicationWireFixture(t)
+	original := bytes.Clone(data)
+	first, err := DecodePiCommunication(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range first.Messages {
+		m := &first.Messages[i]
+		if m.Options != nil {
+			m.Options.AdditionalContext["fixture"] = codex.AdditionalContextEntry{Kind: "application", Value: "tampered"}
+		}
+		if m.PiDelivery != nil {
+			m.PiDelivery.Settings.Model = "tampered"
+		}
+	}
+	value, err := DecodePiCommunication(original)
+	encoded, _ := json.Marshal(value)
+	if err != nil || !bytes.Equal(encoded, original) {
+		t.Fatal("warm result aliased previous nested options/delivery", err)
+	}
+	i := bytes.Index(data, []byte(`"schema"`))
+	if i < 0 {
+		t.Fatal("fixture has no schema")
+	}
+	data[i+1] = 'S'
+	if _, err := DecodePiCommunication(data); err == nil {
+		t.Fatal("input alias contaminated exact-field validation")
+	}
+	cases := map[string][]byte{
+		"duplicate": []byte(strings.Replace(string(original), `"schema":2`, `"schema":2,"schema":2`, 1)),
+		"unknown":   []byte(strings.Replace(string(original), `"schema":2`, `"schema":2,"unknown":true`, 1)),
+		"null":      []byte(strings.Replace(string(original), `"grants":[`, `"grants":null,"discarded":[`, 1)),
+		"missing":   []byte(strings.Replace(string(original), `"workspace":"/workspace",`, ``, 1)),
+		"trailing":  append(bytes.Clone(original), []byte(`{}`)...),
+		"utf8":      append(bytes.Clone(original), 0xff),
+		"depth":     []byte(strings.Repeat("[", 33) + "0" + strings.Repeat("]", 33)),
+	}
+	for name, changed := range cases {
+		t.Run(name, func(t *testing.T) {
+			for i := 0; i < 2; i++ {
+				if _, err := DecodePiCommunication(changed); err == nil {
+					t.Fatal("changed malformed wire input was certified")
+				}
+			}
+		})
+	}
+	if err := ValidateCommunicationRecord(original, "/other-workspace"); err == nil {
+		t.Fatal("warm wire input bypassed current store workspace")
+	}
+	if err := ValidateCommunicationRecord(original, "/workspace"); err != nil {
+		t.Fatal("failed input poisoned the last successful wire validation", err)
+	}
+}
+
+func TestPiCommunicationWireValidationConcurrentInputs(t *testing.T) {
+	original := communicationWireFixture(t)
+	inputs := [][]byte{original, append([]byte(" \n"), original...)}
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			for j := 0; j < 4; j++ {
+				value, err := DecodePiCommunication(inputs[(i+j)%2])
+				encoded, _ := json.Marshal(value)
+				if err != nil || !bytes.Equal(encoded, original) {
+					t.Error("concurrent decoding changed the full typed result", err)
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+}
+
+func BenchmarkCommunicationLargeCapturedDispatch(b *testing.B) {
+	s, id, pi := capturedPiFixture(b, "original")
+	ctx := context.Background()
+	if err := s.Store.locked(ctx, true, func(st *state) error {
+		p := st.aggregate()
+		from := p.Messages[0].From
+		target := Identity{"b", "thread-b", "incarnation-b"}
+		to := EndpointRecord{Codex: &target}
+		grant := strings.Repeat("f", 32)
+		p.Grants = append(p.Grants, PiGrantRecord{ID: grant, A: from, B: to, ApprovedBy: "a", Approval: "explicit settled fixture pair", CreatedAt: p.Messages[0].CreatedAt})
+		for i := 0; i < 591; i++ {
+			messageID := fmt.Sprintf("%032x", i+1)
+			p.Messages = append(p.Messages, PiMessageRecord{ID: messageID, GrantID: grant, From: from, To: to, Text: strings.Repeat("x", 1024), Envelope: strings.Repeat("e", 1536), CreatedAt: p.Messages[0].CreatedAt, Status: "delivered", Options: &codex.TurnOptions{Model: "retained", AdditionalContext: map[string]codex.AdditionalContextEntry{"fixture": {Kind: "application", Value: strings.Repeat("v", 11*1024)}}}, Receipt: &codex.SendReceipt{ClientUserMessageID: messageID, TurnID: "settled-turn"}})
+		}
+		if err := st.replaceAggregate(p); err != nil {
+			return err
+		}
+		return s.Store.save(st)
+	}); err != nil {
+		b.Fatal(err)
+	}
+	if err := s.Dispatch(ctx, id); err != nil {
+		b.Fatal(err)
+	}
+	stamp, _ := capturedLedgerSnapshot(b, s.Store)
+	admissions, writes := 0, 0
+	s.Store.Schema2Write = func(_ context.Context, run func() error) error { admissions++; return run() }
+	reads, lookups := s.Store.RecordReads(), pi.lookups
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := s.Dispatch(ctx, id); err != nil {
+			b.Fatal(err)
+		}
+		next, err := s.Store.communicationStamp()
+		if err != nil {
+			b.Fatal(err)
+		}
+		if next != stamp {
+			writes++
+		}
+		stamp = next
+	}
+	b.StopTimer()
+	if admissions != 2*b.N || s.Store.RecordReads()-reads != uint64(4*b.N) || pi.lookups-lookups != b.N || pi.sends != 1 {
+		b.Fatal("large caller benchmark bypassed fresh reads/admission/lookup or resent")
+	}
+	b.ReportMetric(float64(admissions)/float64(b.N), "admissions/op")
+	b.ReportMetric(float64(s.Store.RecordReads()-reads)/float64(b.N), "file-reads/op")
+	b.ReportMetric(float64(pi.lookups-lookups)/float64(b.N), "lookups/op")
+	b.ReportMetric(float64(writes)/float64(b.N), "writes/op")
+	b.ReportMetric(float64(stamp.size), "state-bytes")
 }

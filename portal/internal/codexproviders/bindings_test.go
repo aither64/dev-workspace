@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -90,7 +91,7 @@ func TestWorkerIntentRetainsZeroCASAndEmptyRoutingMaps(t *testing.T) {
 	}
 }
 
-func corpusJSON(t *testing.T, data []byte, result any) {
+func corpusJSON(t testing.TB, data []byte, result any) {
 	t.Helper()
 	d := json.NewDecoder(bytes.NewReader(data))
 	d.UseNumber()
@@ -131,7 +132,7 @@ func corpusPatch(t *testing.T, value any, path []string, replacement any, remove
 	}
 	corpusPatch(t, child, path[1:], replacement, remove)
 }
-func loadBindingCorpus(t *testing.T) bindingCorpus {
+func loadBindingCorpus(t testing.TB) bindingCorpus {
 	t.Helper()
 	b, err := os.ReadFile("../../../test/fixtures/codex-provider-bindings/corpus.json")
 	if err != nil {
@@ -162,6 +163,10 @@ func TestBindingSharedCorpus(t *testing.T) {
 				data = []byte(test.RawState)
 			}
 			state, err := DecodeBindingState(data, "work", "/workspace", "/runtime/codex.sock", catalog)
+			warm, warmErr := DecodeBindingState(data, "work", "/workspace", "/runtime/codex.sock", catalog)
+			if (err == nil) != (warmErr == nil) || err == nil && !reflect.DeepEqual(state, warm) {
+				t.Fatal("warm wire validation changed the corpus result", err, warmErr)
+			}
 			before := corpusBytes(state)
 			if err == nil {
 				switch test.Action {
@@ -271,6 +276,142 @@ func TestBindingSharedCorpus(t *testing.T) {
 			}
 		})
 	}
+}
+
+func bindingWireFixture(t testing.TB) (State, Catalog) {
+	t.Helper()
+	corpus := loadBindingCorpus(t)
+	var doc struct {
+		State   State   `json:"state"`
+		Catalog Catalog `json:"catalog"`
+	}
+	corpusJSON(t, corpus.Base, &doc)
+	return doc.State, doc.Catalog
+}
+
+func TestBindingWireValidationFreshResultAndContext(t *testing.T) {
+	state, catalog := bindingWireFixture(t)
+	data := corpusBytes(state)
+	original := bytes.Clone(data)
+	first, err := DecodeBindingState(data, state.Workspace, state.Root, state.Socket, catalog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for slug, binding := range first.Bindings {
+		for key, conversation := range binding.Conversations {
+			conversation.ThreadID = "tampered"
+			binding.Conversations[key] = conversation
+			break
+		}
+		first.Bindings[slug] = binding
+		break
+	}
+	next, err := DecodeBindingState(original, state.Workspace, state.Root, state.Socket, catalog)
+	if err != nil || !bytes.Equal(corpusBytes(next), original) {
+		t.Fatal("warm typed result aliased a previous result", err)
+	}
+	// An in-place case alias remains valid to json.Unmarshal, but must miss the
+	// owned slot and fail the original exact-field wire validator.
+	i := bytes.Index(data, []byte(`"schema"`))
+	if i < 0 {
+		t.Fatal("fixture has no schema")
+	}
+	data[i+1] = 'S'
+	if _, err := DecodeBindingState(data, state.Workspace, state.Root, state.Socket, catalog); err == nil {
+		t.Fatal("caller input mutation changed wire certification")
+	}
+	for _, change := range []string{"workspace", "root", "socket", "catalog"} {
+		t.Run(change, func(t *testing.T) {
+			workspace, root, socket, current := state.Workspace, state.Root, state.Socket, catalog
+			switch change {
+			case "workspace":
+				workspace += "-other"
+			case "root":
+				root += "-other"
+			case "socket":
+				socket += "-other"
+			case "catalog":
+				current.Providers = nil
+			}
+			if _, err := DecodeBindingState(original, workspace, root, socket, current); err == nil {
+				t.Fatal("warm input bypassed current caller/catalog validation")
+			}
+		})
+	}
+}
+
+func TestBindingWireValidationConcurrentInputs(t *testing.T) {
+	state, catalog := bindingWireFixture(t)
+	original := corpusBytes(state)
+	inputs := [][]byte{original, append([]byte(" \n"), original...)}
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			for j := 0; j < 4; j++ {
+				value, err := DecodeBindingState(inputs[(i+j)%2], state.Workspace, state.Root, state.Socket, catalog)
+				if err != nil || !bytes.Equal(corpusBytes(value), original) {
+					t.Error("concurrent exact-byte decoding changed state", err)
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+}
+
+func BenchmarkBindingStateReader(b *testing.B) {
+	state, catalog := bindingWireFixture(b)
+	state.Schema, state.Operation = 3, nil
+	state.Sessions, state.Receipts = map[string]Selection{}, map[string]RequestReceipt{}
+	state.Bindings = map[string]SessionBinding{}
+	for i := 0; i < 256; i++ {
+		slug, root := fmt.Sprintf("session-%03d", i), fmt.Sprintf("root-%03d", i)
+		binding := SessionBinding{RootThreadID: root, Incarnation: strings.Repeat("a", 64), Revision: state.BindingRevision, Conversations: map[string]ConversationBinding{root: {Member: "lead", ThreadID: root, Provider: state.Active}}}
+		for j := 0; j < 3; j++ {
+			thread := fmt.Sprintf("%s-worker-%d", root, j)
+			binding.Conversations[thread] = ConversationBinding{Member: fmt.Sprintf("implementer%d", j), ThreadID: thread, Provider: state.Active}
+		}
+		state.Bindings[slug] = binding
+		state.Sessions[slug] = Selection{Provider: state.Active, RootThreadID: root}
+	}
+	if err := ValidateBindings(state, catalog); err != nil {
+		b.Fatal(err)
+	}
+	data := corpusBytes(state)
+	root := b.TempDir()
+	path, err := StatePath(root, state.Workspace)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		b.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		b.Fatal(err)
+	}
+	read := func() error {
+		current, err := ReadBindingState(root, state.Workspace, state.Root, state.Socket, catalog)
+		if err != nil {
+			return err
+		}
+		key := BindingKey{Workspace: state.Root, Slug: "session-000", Incarnation: strings.Repeat("a", 64), RootThreadID: "root-000", Member: "lead", OriginalThreadID: "root-000"}
+		_, err = current.ResolveCurrent(CurrentBinding{Key: key, BindingRequired: true, ExpectedRevision: state.BindingRevision, Provider: state.Active, Socket: state.Socket, Eligible: true})
+		return err
+	}
+	if err := read(); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := read(); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.StopTimer()
+	b.ReportMetric(1, "reader-calls/op")
+	b.ReportMetric(float64(len(data)), "state-bytes")
 }
 
 func TestBindingForkJournalSharedCorpus(t *testing.T) {

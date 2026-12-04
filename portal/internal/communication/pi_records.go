@@ -13,6 +13,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/monitoroperation"
 	"github.com/aither64/dev-workspace/portal/internal/piruntime"
 	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/userstate"
 )
 
 type PiEndpoint struct {
@@ -173,11 +174,25 @@ func (p PiCommunicationState) Validate() error {
 	}
 	return nil
 }
+
+// This fixed codec's private slot retains at most 16 MiB. It shares no entry
+// with nested endpoint decoders and never retains a typed grant or delivery.
+var communicationWireValidation = userstate.NewWireValidation(maxStateBytes)
+
 func DecodePiCommunication(data []byte) (PiCommunicationState, error) {
 	var p PiCommunicationState
-	err := monitoroperation.DecodeMixedPiRecord(data, &p, maxStateBytes)
+	warm := communicationWireValidation.Matches(data)
+	var err error
+	if warm {
+		err = json.Unmarshal(data, &p)
+	} else {
+		err = monitoroperation.DecodeMixedPiRecord(data, &p, maxStateBytes)
+	}
 	if err == nil {
 		err = p.Validate()
+	}
+	if err == nil && !warm {
+		communicationWireValidation.Publish(data)
 	}
 	return p, err
 }

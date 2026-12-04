@@ -14,11 +14,17 @@ import (
 	"slices"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/aither64/dev-workspace/portal/internal/userstate"
 )
 
 const bindingStateLimit = 1 << 20
 const bindingEvidenceLimit = 16 << 20
 const bindingLineageLimit = 2048
+
+// One private input slot for this concrete codec only, bounded to 1 MiB.
+// Typed results and current catalog/identity decisions are never retained.
+var bindingWireValidation = userstate.NewWireValidation(bindingStateLimit)
 
 // BindingKey contains origin identities supplied by the owning session/roster
 // readers. Workspace is their canonical root, not the registration's name.
@@ -143,7 +149,14 @@ func (s State) MarshalJSON() ([]byte, error) {
 // Decoding state does not establish current execution authority.
 func DecodeBindingState(data []byte, workspace, root, socket string, catalog Catalog) (State, error) {
 	var state State
-	if err := decodeBindingJSON(data, bindingStateLimit, &state); err != nil {
+	warm := bindingWireValidation.Matches(data)
+	var err error
+	if warm {
+		err = json.Unmarshal(data, &state)
+	} else {
+		err = decodeBindingJSON(data, bindingStateLimit, &state)
+	}
+	if err != nil {
 		return State{}, err
 	}
 	if state.Schema < 3 && hasBindingFields(data) {
@@ -154,6 +167,9 @@ func DecodeBindingState(data []byte, workspace, root, socket string, catalog Cat
 	}
 	if err := ValidateBindings(state, catalog); err != nil {
 		return State{}, err
+	}
+	if !warm {
+		bindingWireValidation.Publish(data)
 	}
 	return state, nil
 }
