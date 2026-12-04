@@ -35,6 +35,7 @@ type maintenanceControl struct {
 	pauseCallTimeout, pauseRecoveryTimeout time.Duration
 	pauseState                             *maintenancePauseState
 	continuationTimeout                    time.Duration
+	monitorClient                          monitoroperation.LifecycleClient
 	idlePreparation                        bool
 }
 
@@ -816,6 +817,13 @@ func (m maintenanceControl) worker(ctx context.Context, r maintenance.Request) (
 	case "pause":
 		return m.pause(ctx, o.OperationID)
 	case "stop-intent":
+		var proofErr error
+		if !o.CutoverIntent && !o.CancelRequested {
+			if o.Phase != "draining-writers" {
+				return maintenance.Response{}, errors.New("bounded pause not settled")
+			}
+			proofErr = m.proveStopUtilities(ctx, o)
+		}
 		cancelled := false
 		_, e = m.update(ctx, o.OperationID, 0, func(current *maintenance.Operation) error {
 			if current.CancelRequested {
@@ -824,6 +832,14 @@ func (m maintenanceControl) worker(ctx context.Context, r maintenance.Request) (
 			}
 			if current.Phase != "draining-writers" && !current.CutoverIntent {
 				return errors.New("bounded pause not settled")
+			}
+			if !current.CutoverIntent {
+				if proofErr != nil {
+					return proofErr
+				}
+				if current.Revision != o.Revision {
+					return errors.New("maintenance stop proof changed")
+				}
 			}
 			current.CutoverIntent = true
 			current.Phase = "stopping-native"

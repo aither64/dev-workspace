@@ -68,6 +68,8 @@ func maintenancePauseFixture(t *testing.T, cooperative bool, reply ...func(*webs
 				result = map[string]any{"data": []any{map[string]any{"id": "retained-queue", "text": "queued user work"}}, "nextCursor": nil}
 			case "thread/goal/get":
 				result = map[string]any{"goal": map[string]any{"threadId": thread, "status": "active", "objective": "retained goal"}}
+			case "thread/loaded/list":
+				result = map[string]any{"data": []string{"thread", "child"}}
 			case "thread/list":
 				result = map[string]any{"data": []any{map[string]any{"id": "child"}}, "nextCursor": nil}
 			case "turn/start":

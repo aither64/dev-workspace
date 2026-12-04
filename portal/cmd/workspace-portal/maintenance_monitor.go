@@ -25,6 +25,49 @@ func maintenanceMonitorInventory(ctx context.Context, store *monitoroperation.St
 	return maintenanceMonitorInventoryWithView(ctx, store, summary, socket, client, nil)
 }
 
+// Only first stop admission needs this final proof: local pause ownership is
+// not native quiescence. Recovery after persisted cutover keeps its old path.
+func (m maintenanceControl) proveStopUtilities(ctx context.Context, o maintenance.Operation) error {
+	for _, source := range o.Services {
+		if err := m.sourceCurrent(source); err != nil {
+			return err
+		}
+		summaries, err := session.List(source.Workspace)
+		if err != nil {
+			return err
+		}
+		store, err := monitoroperation.NewStore(m.store.Root, source.Workspace)
+		if err != nil {
+			return err
+		}
+		client := m.monitorClient
+		if client == nil {
+			native := newTransitionClient(source.Socket, source.Workspace, m.store.Root)
+			defer native.Close()
+			client = native
+		}
+		var prepared *monitoroperation.MaintenanceReadView
+		for _, summary := range summaries {
+			if summary.Archived || summary.Codex.ThreadID == "" || summary.Codex.SocketPath != source.Socket {
+				continue
+			}
+			if prepared == nil {
+				prepared, err = prepareMaintenanceMonitorView(ctx, store)
+				if err != nil {
+					return err
+				}
+			}
+			if _, err := maintenanceMonitorInventoryWithView(ctx, store, summary, source.Socket, client, prepared); err != nil {
+				return err
+			}
+		}
+		if err := m.sourceCurrent(source); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // This is a separate, once-per-service cooperative local preparation allowance.
 // It does not reset owner proof budgets or the later saved pause deadline.
 func prepareMaintenanceMonitorView(ctx context.Context, store *monitoroperation.Store) (*monitoroperation.MaintenanceReadView, error) {
