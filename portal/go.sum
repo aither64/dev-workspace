@@ -4,6 +4,8 @@ github.com/aither64/codex-web v0.0.0-20261130150437-3360e1bc6b8a h1:C6mZdZtC5RpS
 github.com/aither64/codex-web v0.0.0-20261130150437-3360e1bc6b8a/go.mod h1:z4to20c2m2G4k2YusCQCw3g7z1g63EugO4dmjTgo+dM=
 github.com/aither64/codex-web v0.0.0-20261202152730-e1c19b879fc8 h1:Txn8gREgJ5yQHZEpypF6F5ipDYs14UMSABB1r6QXuOE=
 github.com/aither64/codex-web v0.0.0-20261202152730-e1c19b879fc8/go.mod h1:z4to20c2m2G4k2YusCQCw3g7z1g63EugO4dmjTgo+dM=
+github.com/aither64/codex-web v0.0.0-20261204223934-b045941efb7b h1:H8AcuCGCZYgFgEs6Yje5hJzA6vgQrfSYjOP0dtbqUOo=
+github.com/aither64/codex-web v0.0.0-20261204223934-b045941efb7b/go.mod h1:z4to20c2m2G4k2YusCQCw3g7z1g63EugO4dmjTgo+dM=
 github.com/aymerick/douceur v0.2.0 h1:Mv+mAeH1Q+n9Fr+oyamOlAkUNPWPlA8PPGR0QAaYuPk=
 github.com/aymerick/douceur v0.2.0/go.mod h1:wlT5vV2O3h55X9m7iVYN0TBM0NH/MmbLnd30/FjWUq4=
 github.com/coder/websocket v1.8.14 h1:9L0p0iKiNOibykf283eHkKUHHrpG7f65OE3BhhO7v9g=
