@@ -5,6 +5,42 @@ require_relative '../support/live_switch_policy_one'
 require_relative '../support/live_switch_policy_two'
 
 class WorkspaceHostTest < Minitest::Test
+  def test_repaired_source_final_candidate_public_switch_uses_managed_restart
+    with_maintenance_transition_host do |host, paths, source|
+      contract = File.join(source, 'share/workspace-portal/runtime-contract.json')
+      File.write(contract, JSON.generate(DevWorkspaceHost::RUNTIME_CONTRACT.merge('workspaceReportingPolicy' => 3,
+        'livePackageSwitchPolicy' => 2, 'codexProviderBindingStateSchema' => 3, 'codexRuntimeAuthoritySchema' => 3)))
+      entry = host.send(:registry).entries.first
+      native = File.realpath(host.send(:active_codex))
+      source_plan = host.send(:registration_plan_for, entry, package: source)
+      host.send(:write_registration_marker, entry, native, source_plan)
+      marker = host.send(:load_registration_marker, entry)
+      host.busy = ['active bound lead, member and legacy child']
+      # The selected intermediate keeps its old comparator. The final candidate
+      # must instead use its own strict reader contract before source-owned prepare.
+      host.executing_package = host.candidate
+      contract = File.join(host.candidate, 'share/workspace-portal/runtime-contract.json')
+      File.write(contract, JSON.generate(DevWorkspaceHost::RUNTIME_CONTRACT))
+      prepared_operation = nil
+      host.define_singleton_method(:maintenance_control) do |request, **|
+        raise 'unexpected maintenance action' unless request.fetch('action') == 'prepare'
+        raise 'idle repair selector leaked' if @maintenance_idle_preparation_source || @maintenance_idle_preparation
+        prepared_operation = request.fetch('operation')
+        raise DevWorkspaceHost::Error, 'fixture captured ordinary managed prepare'
+      end
+      host.events.clear
+      assert_equal(1, host.run('workspace-host', ['switch', '--source', paths.fetch(:source), '--from-candidate']))
+      assert_includes(host.instance_variable_get(:@err).string, 'fixture captured ordinary managed prepare')
+      assert_equal(source, prepared_operation.fetch('sourcePackage'))
+      assert_equal(host.candidate, prepared_operation.fetch('candidatePackage'))
+      assert_equal(source, prepared_operation.fetch('preparation').fetch('sourcePackage'))
+      assert_equal(host.send(:profile_link_token), prepared_operation.fetch('sourceProfileToken'))
+      assert_equal(source, File.realpath(host.instance_variable_get(:@profile)))
+      assert_equal(marker, host.send(:load_registration_marker, entry))
+      refute(host.events.any? { |event| %i[sessions_quiesced consumers_restarted profile_set].include?(event.first) })
+    end
+  end
+
   def test_maintenance_activation_starts_granted_native_before_target_claim_check
     with_maintenance_worker do |host, operation, _events|
       host.instance_variable_set(:@maintenance_operation, operation.fetch('operationId'))

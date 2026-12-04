@@ -59,20 +59,36 @@ positive grace period, defaulting to 90 seconds. Preparation saves that value;
 the worker records one absolute deadline before it sends any pause notice.
 Recovery uses the same deadline.
 
-If the selected source cannot recognize current provider-bound workers during
-initial preparation, an operator can use the corrected candidate with
-`workspace-host switch --source SOURCE --from-candidate --repair-idle-preparation`
-and the owning session's held typed machine claim. Run it outside the native
-service being replaced, after preparation turns have finished. The candidate
-rechecks the source, profile token, preparation and claim under transition
-exclusion, then requires fresh proof that all participants, owned descendants
-and managed utilities are idle. The repair refuses unknown ownership, incomplete
-bindings, pending startup recovery and an existing directory for the requested
-operation. It creates an operation with no participants in the old source's
-existing format. That source still owns the worker, cutover and recovery. Later
-activity can still block cutover. The option never retries a refused switch or repairs an existing
-journal: reconcile the actual result and use the original operation's recovery
-when one was created.
+When the selected source's maintenance readers cannot load provider-bound
+participants, upgrade active workers in two steps. Run both selections under
+the owning session's held typed machine claim. First select a control-plane
+repair built on the selected source's lineage. It must preserve that source's
+native package, Codex client, catalog, reporting and registration contracts,
+and native-preserving comparison. This selection refreshes the portal readers
+and the exact registered provider worker while native execution continues.
+Verify the new portal and provider-worker generations, unchanged native process
+and socket identity, and byte-identical actual launch marker. The reporting
+helper keeps its original executable and known limitations during this step.
+
+Run the full target's
+`workspace-host switch --source FINAL_SOURCE --from-candidate` outside the
+native service being replaced. The final candidate checks helper-reader
+compatibility and starts ordinary managed maintenance. The selected repair is
+the actual immutable source owner. It freezes current execution bindings,
+pauses active work, interrupts work remaining at the grace deadline, upgrades
+and resumes participants using the existing stable delivery IDs. This path
+handles active work without waiting for global idleness. An idle-only
+preparation repair cannot replace either step. Provider mutation entries check
+maintenance after generation admission and before taking their effect locks.
+Preparation joins work already admitted; later route changes remain held
+without consuming the original provider request.
+
+Keep the original source, the repair package and the saved maintenance
+operation. A partial first selection uses normal forward profile and pending
+recovery. Cancelling the second selection before cutover restores the selected
+repair and its saved token. After shutdown or final selection, recover that same
+managed operation. Do not hand an unfinished bound operation to an older strict
+reader or start another switch to replace an uncertain operation.
 
 Before creating an operation, monitor inventory prepares a strict local read
 view once per captured workspace/service, in service order. This preparation

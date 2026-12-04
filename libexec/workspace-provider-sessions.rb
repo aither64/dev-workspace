@@ -18,6 +18,7 @@ module DevWorkspaceHost
       raise Error, 'invalid fork writer step' unless (action == 'fork-reserve' && %w[reserve first-intent].include?(step)) ||
         (action == 'fork-commit' && step == 'commit')
       with_current_generation_lock(mode: File::LOCK_SH) do
+        require_no_foreign_maintenance!
         if step == 'reserve'
           journal = provider_fork_reserve(entry, operation, path, digest)
           unless %w[committing restoring-terminals].include?(journal['stage'])
@@ -112,7 +113,9 @@ module DevWorkspaceHost
     # The parent owns package/worker/creation admission, never request.lock,
     # while Go keeps runtime/team ownership across both synchronous callbacks.
     def provider_fork_run_helper(entry, operation)
+      admitted = false
       provider_fork_worker_ownership(entry, operation) do
+        admitted = true
         operation = provider_locked(entry) do
           state = provider_state(entry)
           current = state.fetch('operation')
@@ -179,6 +182,7 @@ module DevWorkspaceHost
         end
       end
     rescue StandardError
+      raise unless admitted
       provider_fork_restore_canceled(entry, operation)
       provider_locked(entry) do
         state,=provider_fork_state(entry)
@@ -224,6 +228,7 @@ module DevWorkspaceHost
 
     def provider_fork_restore_canceled(entry, operation)
       with_current_generation_lock(mode: File::LOCK_SH) do
+        require_no_foreign_maintenance!
         File.open(File.join(provider_directory(entry), 'fork-worker.lock'), File::RDWR | File::CREAT, 0600) do |worker|
           return unless worker.flock(File::LOCK_EX | File::LOCK_NB)
           current = provider_locked(entry) { provider_state(entry)['operation'] }
@@ -396,6 +401,7 @@ module DevWorkspaceHost
     # replacement state. Its acknowledgement follows the durable fence write.
     def provider_fork_reserve(entry, operation, path, digest)
       require_current_package_generation!
+      require_no_foreign_maintenance!
       proof, = provider_fork_proof(entry, operation, path, digest)
       provider_locked(entry) do
         state, raw = provider_fork_state(entry)
@@ -465,6 +471,7 @@ module DevWorkspaceHost
 
     def provider_fork_commit(entry, operation, path, digest)
       require_current_package_generation!
+      require_no_foreign_maintenance!
       verified, = provider_fork_proof(entry, operation, path, digest, verified: true)
       source_path = File.join(provider_directory(entry), "#{operation}.snapshot.json")
       source_digest = verified.fetch('sourceSnapshotDigest')
@@ -588,6 +595,7 @@ module DevWorkspaceHost
 
     def provider_fork_worker_ownership(entry, operation)
       with_current_generation_lock(mode: File::LOCK_SH) do
+        require_no_foreign_maintenance!
         directory = provider_directory(entry)
         File.open(File.join(directory, 'fork-worker.lock'), File::RDWR | File::CREAT, 0o600) do |worker|
           raise Error, 'fork worker is already owned' unless worker.flock(File::LOCK_EX | File::LOCK_NB)
@@ -605,6 +613,7 @@ module DevWorkspaceHost
 
     def provider_fork_selection_only(entry, operation, selection, participants)
       require_current_package_generation!
+      require_no_foreign_maintenance!
       provider_locked(entry) do
         state, = provider_fork_state(entry)
         provider_fork_binding_write_allowed!(state)
@@ -664,6 +673,7 @@ module DevWorkspaceHost
     # never dispatch permission, even if the earlier acknowledgement was lost.
     def provider_fork_first_intent(entry, operation, path, digest)
       require_current_package_generation!
+      require_no_foreign_maintenance!
       source, = provider_fork_proof(entry, operation, path, digest)
       provider_locked(entry) do
         state, = provider_fork_state(entry)
@@ -766,6 +776,7 @@ module DevWorkspaceHost
       raise Error, 'provider control requires the exact operation UUID' unless argv.length == 1 && argv.first.match?(PROVIDER_OPERATION_ID)
       pending = nil
       with_current_generation_lock(mode: File::LOCK_SH) do
+        require_no_foreign_maintenance!
         pending = provider_locked(entry) { provider_state(entry)['operation'] }
         if pending && action == 'cancel' && pending['id'] == argv.first && ProviderBindings.fork_strategy?(pending['strategy']) && pending['phase'] != 'waiting' && provider_scoped_cancelable?(pending)
           path = pending.fetch('snapshot')
@@ -874,6 +885,7 @@ module DevWorkspaceHost
       if action == 'recover'
         raise Error, 'provider recovery takes an optional exact operation UUID' unless argv.empty? || argv.length == 1 && argv.first.match?(PROVIDER_OPERATION_ID)
         with_current_generation_lock(mode: File::LOCK_SH) do
+          require_no_foreign_maintenance!
           provider_locked(entry) do
             state = provider_state(entry)
             raise Error, 'provider recovery operation identity changed' if argv.first && state.dig('operation', 'id') != argv.first
@@ -901,6 +913,7 @@ module DevWorkspaceHost
       target, identity, slug, inherit = options.values_at('target', 'id', 'session', 'inherit')
       provider_request_checkpoint('begin')
       with_current_generation_lock(mode: File::LOCK_SH | File::LOCK_NB) do
+        require_no_foreign_maintenance!
         catalog = provider_catalog
         raise Error, 'provider is unavailable' unless catalog.fetch('catalog').fetch('providers').any? { |p| p.fetch('id') == target }
         provider_request_checkpoint('request_lock_wait')
@@ -1150,6 +1163,7 @@ module DevWorkspaceHost
       slug, incarnation, selected = argv
       raise Error, 'invalid provider creation identity' unless slug.match?(PROVIDER_ID) && incarnation.match?(SHA256_HEX)
       with_current_generation_lock(mode: File::LOCK_SH) do
+        require_no_foreign_maintenance!
         provider_locked(entry) do
           journal = provider_creation_journal(entry, slug)
           state = provider_creation_state(entry, slug, journal)
@@ -1200,6 +1214,7 @@ module DevWorkspaceHost
       raise Error, 'invalid provider session slug' unless slug.match?(PROVIDER_ID)
       raise Error, 'invalid provider root thread' unless provider_thread_identity?(root)
       with_current_generation_lock(mode: File::LOCK_SH) do
+        require_no_foreign_maintenance!
         provider_locked(entry) do
           journal = provider_creation_journal(entry, slug)
           state = provider_creation_state(entry, slug, journal)
@@ -1234,6 +1249,7 @@ module DevWorkspaceHost
       })
       revision = with_current_generation_lock(mode: File::LOCK_SH) do
         require_current_package_generation!
+        require_no_foreign_maintenance!
         provider_register_member(entry, slug, root, proof)
       end
       @out.puts JSON.generate('schema' => 1, 'kind' => 'member-origin', 'proofDigest' => digest, 'revision' => revision)
