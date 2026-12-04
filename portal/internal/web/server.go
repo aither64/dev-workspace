@@ -1572,10 +1572,15 @@ func (s *Server) sessionPage(w http.ResponseWriter, r *http.Request, slug string
 		data.TeamRoles = teamRoles(data.TeamPresets)
 		data.TeamRoleDefaults = s.roleDefaults(data.DirectTeam, data.TeamRoles)
 		data.SelectedThreadID = summary.Codex.ThreadID
+		if summary.Interactive {
+			// normalizeInteractivity already proved this execution target. Keep
+			// the persisted root separate from the composer's native thread.
+			data.SelectedThreadID = summary.Tmux.CodexThreadID
+		}
 		data.ConversationID = summary.Slug
 		if data.DirectTeam != nil {
 			for _, member := range data.DirectTeam.Members {
-				if member.State == "ready" && member.RetireIntent == "" && member.Thread != "" && summary.RecoveryReady {
+				if member.State == "ready" && member.RemovedAt == nil && member.RetireIntent == "" && member.Thread != "" && summary.RecoveryReady {
 					data.ReadyMembers = append(data.ReadyMembers, member)
 				}
 			}
@@ -1586,14 +1591,29 @@ func (s *Server) sessionPage(w http.ResponseWriter, r *http.Request, slug string
 					data.SelectedMember = address
 					data.SelectedThreadID = member.Thread
 					data.ConversationID = teamConversationID(summary.Slug, address)
+					if summary.Interactive && summary.Codex.BindingSchema >= 3 {
+						store, err := teamruntime.NewStore(s.config.UserStateRoot, s.config.Workspace)
+						var current codexproviders.ResolvedBinding
+						if err == nil {
+							current, err = store.ResolveConversation(summary.Slug, summary.Codex.ThreadID, address, member.Thread)
+						}
+						if err != nil {
+							summary.Interactive, summary.RecoveryReady, summary.ExecutionHeld = false, false, true
+						} else {
+							data.SelectedThreadID = current.ThreadID
+						}
+					}
 					break
 				}
 			}
 			if data.SelectedMember == "" {
 				data.MemberNotice = "That team member is no longer available. Showing lead."
+				summary.Interactive, summary.RecoveryReady, summary.ExecutionHeld = false, false, true
 			}
 		}
-		summary.ExecutionHeld = s.recoveryHeld(summary.Slug, data.SelectedThreadID)
+		if summary.Interactive {
+			summary.ExecutionHeld = s.recoveryHeld(summary.Slug, data.SelectedThreadID)
+		}
 		data.Recovery, _ = s.selectedRecoveryStatus(summary, data.SelectedMember)
 	}
 	if lifecycleIdentityErr != nil {

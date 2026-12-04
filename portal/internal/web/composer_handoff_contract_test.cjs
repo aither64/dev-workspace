@@ -23,7 +23,7 @@ function fixture(attachmentIds = [], saved = storage(), retained = {}) {
   const dispatch = action => (...args) => {
     calls.push({action, args: json(args)}); return new Promise((resolve, reject) => held.push({resolve, reject, id: args[1]}));
   };
-  const context = vm.createContext({portalDeliverySupported:false, deliveryRetries: null, crypto: {randomUUID}, currentThreadId: "thread-1", conversationID: "conversation", slug: "example",
+  const context = vm.createContext({portalDeliverySupported:false, deliveryRetries: null, crypto: {randomUUID}, currentThreadId: retained.threadId || "thread-1", conversationID: "conversation", slug: "example",
     client: {message: dispatch("send"), queueMessage: dispatch("queue")}, interactive: true, executionHeld: false,
     canSubmitExplicitInput: () => context.interactive && !context.inputBlockedReason,
     piBackend: retained.pi === true, isTerminalPiSend: helpers.isTerminalPiSend, isPiDelivery: helpers.isPiDelivery, isPendingPiSend: helpers.isPendingPiSend, piReady: true,
@@ -32,7 +32,9 @@ function fixture(attachmentIds = [], saved = storage(), retained = {}) {
     piDeliveryReady: () => context.piBackend && context.piInputDeliverySupported && context.piReady,
     piAttemptReady: () => !context.piBackend || context.piReady,
     composerUploadReady: true, liveSettingsSaving: false, threadActive: true, messageDispatchInFlight: false, planImplementationInFlight: false, messageDispatcher: null,
-    document: {hidden: false}, navigator: {onLine: true}, pageReads: {paused: false}, dispatchReadReady: true,
+    document: {hidden: false,dispatchEvent(){}},CustomEvent:class{},piWorkflows:null,resetMode(){},
+    requestInputDrafts:new Map(),promptStatuses:new Map(),answeredOffers:new Set(),transcriptHistory:null,piLiveEntries:[],historyError:"",historyFailure:null,
+    navigator: {onLine: true}, pageReads: {paused: false}, dispatchReadReady: true,
     retryFailedMessage: null, discardFailedMessage: null, dropPendingMessage: null, replaceFailedWithDraft: null, enqueueMessageCopy: null, confirm: () => true, failedMessageDrafts: new Map(),
     form, textarea, composerUploads: uploads, pendingMessages, receiptEnquiries: new Set(), inFlightMessageIDs: new Set(),
     queueAttemptStorage: {}, sendAttemptStorage: Object.assign(saved, retained.pi ? {conversationScope:"fixture-pi"} : {}), createMessageDispatch: helpers.createMessageDispatch,
@@ -62,6 +64,8 @@ function fixture(attachmentIds = [], saved = storage(), retained = {}) {
     pendingMessages.clear();
     for (const entry of helpers.loadSendAttempts(context.sendAttemptStorage, "example", "thread-1") || []) pendingMessages.set(entry.id, {...entry, state: entry.state || "unknown"});
   }
+  // Keep the extracted renderer out of the shared VM's collaborator bindings.
+  vm.runInContext("(() => {"+section("  const renderThread = ", "    monitorView?.selectionChanged();")+"};\nglobalThis.observeThread=renderThread;})();",context);
   vm.runInContext("let draftGeneration = 0;\n" +
     section("  const markMessageOutcomeUnknown =", "  const recoverPlanAttempts =") +
     section("    const dispatchThreadID =", "    textarea.addEventListener(\"keydown\"") +
@@ -425,6 +429,29 @@ if (require.main === module) (async () => {
   void confirmed.context.retry(confirmed.calls[0].args[1]); await settle(); await settle();
   assert.equal(confirmed.calls.length, 1, "retry saving cannot resend confirmed content");
   assert.equal(confirmed.context.messageDispatcher.entries.length, 0);
+  const currentChild=fixture([],storage(),{threadId:"provider-current-child"});
+  currentChild.context.observeThread({threadId:"provider-current-child"});
+  await currentChild.context.submit(false);await settle();
+  assert.equal(currentChild.calls.length,1,"matching refreshed seed and transcript permit one normal submit");
+  const currentID=currentChild.calls[0].args[1];assert(currentID);
+  assert.equal(currentChild.records.get(currentID).id,currentID);
+  await currentChild.accept();
+  assert.equal(currentChild.calls.length,1);assert.equal(currentChild.failures.length,0);
+  // A refreshed provider-bound page must seed the current child. Once bound,
+  // neither a changed transcript nor a retired worker can retarget its sender.
+  for (const drift of ["thread", "worker-generation"]) {
+    const id=randomUUID(), original={id,message:"Original pending input",action:"send",context:"",state:"unknown",attachmentIds:[]};
+    const pending=fixture([],storage(),{records:new Map([[id,original]])});
+    const beforeRecords=json([...pending.records]),beforePending=json([...pending.pendingMessages]),beforeStorage=json([...pending.saved.values]);
+    if(drift==="thread")pending.context.observeThread({threadId:"provider-current-child"});
+    else pending.context.client.isCurrentConversation=()=>false;
+    await pending.context.submit(false);await settle();
+    assert.equal(pending.calls.length,0,"stale page refuses before any submission or enquiry");
+    assert.deepEqual(json([...pending.records]),beforeRecords);
+    if(drift!=="thread")assert.deepEqual(json([...pending.pendingMessages]),beforePending);
+    assert.deepEqual(json([...pending.saved.values]),beforeStorage,"no receipt is cleared or rebound");
+    assert.match(pending.failures.at(-1).message,/conversation changed.*Refresh before sending/);
+  }
   const switched = fixture(); await switched.context.submit(false); switched.context.currentThreadId = "replacement";
   switched.pendingMessages.clear(); switched.textarea.value = "Replacement draft"; await switched.accept();
   assert.equal(switched.pendingMessages.size, 0); assert.equal(switched.textarea.value, "Replacement draft");
