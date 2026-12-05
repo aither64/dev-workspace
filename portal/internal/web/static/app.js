@@ -2203,9 +2203,9 @@
       const activeLabel = catalog?.providers.find(provider => provider.id === catalog.active)?.label;
       const providerLabel = limitsPanel.querySelector("[data-limits-provider]");
       providerLabel.textContent = snapshot?.provider?.label || activeLabel || "";
-      providerLabel.hidden = Boolean(catalog);
+      providerLabel.hidden = Boolean(catalog || slug);
       content.replaceChildren();
-      content.hidden = Boolean(catalog);
+      content.hidden = Boolean(catalog || slug);
       const windows = snapshot?.windows || [];
       const summaries = renderLimitWindows(content, windows);
       if (snapshot?.providerInfo?.accountRef) {
@@ -2360,6 +2360,7 @@
     };
     updateLimitsOverviewMode();
     const cardNodes = new Map();
+    let rejectedMemberCounts = null;
     const relativeReset = epoch => {
       const difference = epoch * 1000 - Date.now(), absolute = Math.abs(difference);
       const [unit, divisor] = absolute < 3600000 ? ["minute", 60000] : absolute < 86400000 ? ["hour", 3600000] : ["day", 86400000];
@@ -2367,10 +2368,17 @@
     };
     const renderProviderCards = preview => {
       if (!cardContainer || !preview.catalog) return;
-      cardContainer.hidden = false;
-      const ids = new Set(preview.cards.map(card => card.provider.id));
+      const memberIdentity = body.dataset.sessionObservation || "";
+      const confirmed = slug && preview.memberCountsState === "known" && !preview.memberCountsFailed && memberIdentity &&
+        preview.memberCounts?.session === slug && preview.memberCounts?.identity === memberIdentity ? preview.memberCounts : null;
+      if (confirmed && selectedMemberProviderID && !(confirmed.counts?.[selectedMemberProviderID] > 0)) rejectedMemberCounts = confirmed;
+      else if (confirmed && confirmed !== rejectedMemberCounts) rejectedMemberCounts = null;
+      const counts = confirmed && confirmed !== rejectedMemberCounts ? confirmed.counts : null;
+      const cards = slug ? (counts ? preview.cards.filter(card => counts[card.provider.id] > 0) : []) : preview.cards;
+      cardContainer.hidden = cards.length === 0;
+      const ids = new Set(cards.map(card => card.provider.id));
       for (const [id, nodes] of cardNodes) if (!ids.has(id)) {nodes.group.remove(); cardNodes.delete(id);}
-      for (const [index, card] of preview.cards.entries()) {
+      for (const [index, card] of cards.entries()) {
         const {id, label} = card.provider;
         let nodes = cardNodes.get(id);
         if (!nodes) {
@@ -2389,7 +2397,7 @@
         }
         if (cardContainer.children[index] !== nodes.group) cardContainer.insertBefore(nodes.group, cardContainer.children[index] || null);
         const usage = providerUsageSummary(card.snapshot), reset = providerResetSummary(card.snapshot?.rateLimitResetCredits);
-        const count = preview.memberCounts?.counts?.[id];
+        const count = counts?.[id];
         nodes.name.textContent = label;
         nodes.members.textContent = Number.isInteger(count) ? `${count} ${count === 1 ? "member" : "members"}` : "";
         const selectedMemberRoute = selectedMemberProviderID === id;

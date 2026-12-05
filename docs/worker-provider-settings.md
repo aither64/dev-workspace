@@ -32,17 +32,20 @@ Changing the workspace default retains explicit session and worker choices.
 New and replacement workers inherit the session default, including when the lead
 has its own provider selection.
 
-The conversation's model picker uses that worker's applied provider. The sidebar
-shows every configured provider together. Each provider can show the lowest
-reported remaining percentage and the last confirmed number of current team
-members using it. A green dot beside the provider name marks the applied provider
-for the member you are viewing; its tooltip reads **Selected member's provider**.
-If the member route cannot be verified, the UI does not guess. A team count stays
-blank until an authoritative read succeeds, including after a page reload. A
-last confirmed count remains only while it still belongs to the same session.
+The conversation's model picker uses that worker's applied provider. The session
+sidebar shows only providers that a complete authoritative count confirms are in
+use by current team members. Each visible provider can show its lowest reported
+remaining percentage and confirmed member count. The sidebar stays empty after a
+page reload until that count succeeds, and it hides the groups if a later result
+cannot be confirmed. It does not infer a provider or a zero count from partial
+data. A green dot beside the provider name marks the applied provider for the
+member you are viewing; its tooltip reads **Selected member's provider**. If the
+member route cannot be verified, the UI does not guess.
 
 In the compact sidebar, the limits button opens the same provider overview at a
-readable width. The information button then opens the provider details dialog.
+readable width. The information button then opens the provider details dialog,
+which lists every configured provider, including providers that no current team
+member uses.
 
 A percentage meter is based on the usage window with the least remaining
 capacity. Remaining limits of 20% or less are a warning;

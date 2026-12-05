@@ -22,8 +22,10 @@ const baseURL = process.argv[2];
         {id: "reset-3", title: "Unknown fixture reset", resetType: "unknown", status: "available", expiresAt: null},
       ]}} : {})});
     // Every account read and mutation is intercepted. This fixture never uses a live reset.
-    let mockedScopedLimits = false, mockedProviderLimits = false, rawSessionReads = 0;
-    await context.route(url=>url.pathname==="/api/codex-providers",route=>{const query=new URL(route.request().url()).searchParams;return route.fulfill({json:{
+    let mockedScopedLimits = false, mockedProviderLimits = false, rawSessionReads = 0, releaseInitialCatalog, holdInitialCatalog = true;
+    await context.route(url=>url.pathname==="/api/codex-providers",async route=>{const query=new URL(route.request().url()).searchParams;
+      if(query.get("memberSession")&&holdInitialCatalog){holdInitialCatalog=false;await new Promise(resolve=>{releaseInitialCatalog=resolve;});}
+      return route.fulfill({json:{
       providers:[{id:"openai",label:"Subscription"},{id:"pool",label:"Pool"}],active:"openai",default:"openai",inherited:true,
       session:query.get("session")||"",...(query.get("memberSession")?{memberCounts:{session:query.get("memberSession"),identity:query.get("memberIdentity"),state:"known",counts:{openai:2,pool:0},rosterRevision:"4",bindingRevision:"7",generation:"b".repeat(64)}}:{})}});});
     await context.route(url=>["/api/sessions/example/provider","/codex/conversations/example/provider"].includes(url.pathname),route=>{
@@ -49,6 +51,12 @@ const baseURL = process.argv[2];
       return route.fulfill({json: {outcome: "alreadyRedeemed"}});
     });
     await page.goto(baseURL + "/example/");
+    await expect.poll(()=>typeof releaseInitialCatalog).toBe("function");
+    await expect(page.locator("[data-provider-card]")).toHaveCount(0);
+    await expect(page.locator("#codex-limits-panel").getByRole("heading",{name:"Provider and limits",exact:true})).toBeVisible();
+    await expect(page.getByRole("button",{name:"Account details",exact:true})).toBeVisible();
+    await expect(page.locator(".codex-limits-toggle")).not.toHaveAttribute("hidden","");
+    releaseInitialCatalog();
     await expect.poll(() => mockedScopedLimits && mockedProviderLimits).toBe(true);
     assert.equal(rawSessionReads,0,"session uses the common provider read and native provider-ID details");
     const archiveAction=page.getByRole("button",{name:"Archive session",exact:true}),sessionActions=page.getByRole("button",{name:"More session actions",exact:true}),sessionActionPopover=page.locator("#session-actions");
@@ -61,6 +69,7 @@ const baseURL = process.argv[2];
     await expect(page.locator("#archive-session-dialog")).toBeVisible();
     await page.locator("#archive-session-dialog").getByRole("button",{name:"Cancel",exact:true}).click();await expect(archiveAction).toBeFocused();
     const primaryCard=page.locator('[data-provider-card="openai"]'),primaryPanel=primaryCard;
+    await expect(page.locator("[data-provider-card]")).toHaveCount(1);await expect(page.locator('[data-provider-card="pool"]')).toHaveCount(0);
     await expect(primaryCard).toContainText("2 members");await expect(primaryCard).not.toContainText("Selected member");
     await expect(primaryCard.locator(".provider-route-dot")).toHaveAttribute("title","Selected member's provider");
     await expect(primaryPanel).toContainText("13 credits");
@@ -98,6 +107,8 @@ const baseURL = process.argv[2];
     await page.getByRole("button", {name: "Account details", exact: true}).click();
     const dialog = page.locator("#codex-limits-dialog");
     await expect(dialog).toBeVisible();
+    await expect(dialog.locator("[data-provider-select] option")).toHaveCount(2);
+    await expect(dialog.locator('[data-provider-select] option[value="pool"]')).toHaveText("Pool");
     await expect(dialog).toContainText("Credits: 13");
     await expect(dialog).toContainText("Expires");
     await dialog.getByRole("button", {name: "Close", exact: true}).click();

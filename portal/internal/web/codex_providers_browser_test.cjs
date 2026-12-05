@@ -217,7 +217,7 @@ test("session scope changes ignore an outstanding catalog for the old scope", as
 test("member counts keep their fixed scope and refuse stale or incomplete revisions", async () => {
   const {createProviderPreview}=await import(moduleURL);
   const identity="a".repeat(64), generation="b".repeat(64), calls=[];
-  let answer={...catalog,memberCounts:{session:"one",identity,state:"known",counts:{openai:1,pool:2},rosterRevision:"7",bindingRevision:"9",generation}};
+  let answer={...catalog,memberCounts:{session:"one",identity,state:"unavailable",reason:"busy"}};
   const preview=createProviderPreview({session:"one",memberSession:"one",memberIdentity:identity,onChange:()=>{},request:async url=>{
     calls.push(url);
     if(url.startsWith("/api/codex-providers"))return answer;
@@ -225,9 +225,18 @@ test("member counts keep their fixed scope and refuse stale or incomplete revisi
   }});
   await preview.refresh();
   assert.match(calls[0],/session=one/);assert.match(calls[0],/memberSession=one/);assert.match(calls[0],new RegExp(`memberIdentity=${identity}`));
+  assert.equal(preview.state().memberCounts,null);assert.equal(preview.state().memberCountsState,"unavailable");
+  answer={...catalog,memberCounts:{session:"one",identity,state:"known",counts:{openai:1,pool:2},rosterRevision:"7",bindingRevision:"9",generation}};
+  await preview.refresh();
   assert.deepEqual(preview.state().memberCounts.counts,{openai:1,pool:2});assert.equal(preview.state().memberCountsState,"known");
   answer={...catalog,memberCounts:{session:"one",identity,state:"unavailable",reason:"busy"}};
-  await preview.refresh();assert.equal(preview.state().memberCounts.counts.pool,2);assert.equal(preview.state().memberCountsFailed,true);
+  await preview.refresh();assert.equal(preview.state().memberCounts.counts.pool,2);assert.equal(preview.state().memberCountsState,"unavailable");assert.equal(preview.state().memberCountsFailed,true);
+  answer={...catalog,memberCounts:{session:"one",identity:"c".repeat(64),state:"known",counts:{openai:1,pool:2},rosterRevision:"8",bindingRevision:"9",generation}};
+  await preview.refresh();assert.equal(preview.state().memberCounts,null);assert.equal(preview.state().memberCountsState,"unavailable");
+  answer={...catalog,memberCounts:{session:"one",identity,state:"known",counts:{openai:1},rosterRevision:"8",bindingRevision:"9",generation}};
+  await preview.refresh();assert.equal(preview.state().memberCounts,null);assert.equal(preview.state().memberCountsState,"unavailable");
+  answer={...catalog,memberCounts:{session:"one",identity,state:"known",counts:{openai:1,pool:2},rosterRevision:"8",bindingRevision:"9",generation}};
+  await preview.refresh();assert.equal(preview.state().memberCountsState,"known");
   answer={...catalog,memberCounts:{session:"one",identity,state:"known",counts:{openai:2,pool:1},rosterRevision:"6",bindingRevision:"9",generation}};
   await preview.refresh();assert.equal(preview.state().memberCounts.counts.pool,2,"regressed revision replaced a confirmed count");
   answer={...catalog,memberCounts:{session:"one",identity,state:"known",counts:{openai:3,pool:0},rosterRevision:"1",bindingRevision:"1",generation:"c".repeat(64)}};
@@ -593,7 +602,7 @@ test("scoped credits reach both real renderers without losing zero or availabili
   ]) {
     const details=control(),content=control(),provider=control(),toggle=control();toggle.hidden=false;
     let context;
-    context={...(await import(moduleURL)),details,content,toggle,compactLabel:control(),compactValue:control(),providers:{state:()=>({catalog,snapshot:context.limitsSnapshot,selected:"route"})},resetAction:null,limitsSnapshot:null,
+    context={...(await import(moduleURL)),details,content,toggle,compactLabel:control(),compactValue:control(),slug:"fixture",providers:{state:()=>({catalog,snapshot:context.limitsSnapshot,selected:"route"})},resetAction:null,limitsSnapshot:null,
       document:{createElement:control},limitsPanel:{querySelector:()=>provider},resetDetailContext:()=>"fixture-context"};
     const api=vm.runInNewContext(slice("    const creditFormatter = ","    const openDetails = ")+
       slice("    const renderAccountDetails = ","    const content = ")+
@@ -603,6 +612,7 @@ test("scoped credits reach both real renderers without losing zero or availabili
     const reader=createScopedProviderReader({provider:async()=>info},value=>{snapshot=value;api.render(value);},{threadId:"member",isCurrent:()=>true});
     await reader.refresh(); assert.deepEqual(snapshot.credits,credits);
     assert.equal(toggle.hidden,false,"catalog limits render hid the compact overview opener");
+    assert.equal(content.hidden,true,"session raw limits fallback remained visible beside the confirmed overview");
     if(detail)assert(details.textContent.includes(detail));else assert(!/credit/i.test(details.textContent));
     if(compact)assert(content.textContent.includes(compact));else assert(!/credits/i.test(content.textContent));
     info={...info,usage:{state:"unavailable",reason:"usage_unavailable"}};
@@ -686,49 +696,58 @@ test("actual configured provider overview stays stable and keeps selected-member
   const start=source.indexOf("    const cardNodes = "),end=source.indexOf("    providers = createProviderPreview",start);
   assert(stateStart>0&&stateEnd>stateStart&&start>0&&end>start);
   const node=()=>({dataset:{},children:[],textContent:"",listeners:{},hidden:false,
-    append(...children){this.children.push(...children);},replaceChildren(...children){this.children=children;this.textContent="";},
-    insertBefore(child,before){this.children=this.children.filter(value=>value!==child);const at=before?this.children.indexOf(before):-1;if(at<0)this.children.push(child);else this.children.splice(at,0,child);},
-    addEventListener(name,fn){this.listeners[name]=fn;},setAttribute(name,value){this[name]=value;},removeAttribute(name){delete this[name];},remove(){this.removed=true;}});
+    append(...children){for(const child of children)if(child&&typeof child==="object")child.parentNode=this;this.children.push(...children);},
+    replaceChildren(...children){for(const child of children)if(child&&typeof child==="object")child.parentNode=this;this.children=children;this.textContent="";},
+    insertBefore(child,before){child.parentNode=this;this.children=this.children.filter(value=>value!==child);const at=before?this.children.indexOf(before):-1;if(at<0)this.children.push(child);else this.children.splice(at,0,child);},
+    addEventListener(name,fn){this.listeners[name]=fn;},setAttribute(name,value){this[name]=value;},removeAttribute(name){delete this[name];},
+    remove(){if(this.parentNode)this.parentNode.children=this.parentNode.children.filter(value=>value!==this);this.parentNode=null;this.removed=true;}});
   const container=node(),document={createElement:node};
-  const context={...helpers,document,cardContainer:container,body:{dataset:{sessionObservation:"a".repeat(64)},classList:{contains:name=>name==="compact-sidebar"}},content:node(),toggle:node(),
+  const identity="a".repeat(64),context={...helpers,document,cardContainer:container,body:{dataset:{sessionObservation:identity},classList:{contains:name=>name==="compact-sidebar"}},content:node(),toggle:node(),
     providerCatalogSnapshot:{session:"one",active:"pool"},slug:"",selectedMember:"",currentThreadId:"",limitsSnapshot:{provider:{id:"openai"}},
     providers:{select(){throw Error("overview must not select a provider");}},formatCreditBalance:value=>value??null};
   const api=vm.runInNewContext(source.slice(stateStart,stateEnd)+source.slice(start,end)+
     '\n({render:renderProviderCards,apply:applySelectedMemberProvider,marker:()=>selectedMemberProviderID})',context);
-  const state={catalog:{session:"one",active:"pool",providers:catalog.providers},selected:"openai",memberCountsState:"known",memberCounts:{counts:{pool:2,openai:1}},cards:[
-    {provider:{id:"pool",label:"Pool"},snapshot:{provider:{id:"pool"},metrics:{keyQuotas:[{remaining_value:5,limit_type:"requests",limit_window:"day"}]},credits:{}}},
+  const state={catalog:{session:"one",active:"pool",providers:catalog.providers},selected:"openai",memberCountsState:"unavailable",memberCounts:null,memberCountsFailed:true,memberCountsLoading:false,cards:[
     {provider:{id:"openai",label:"Subscription"},snapshot:{provider:{id:"openai"},windows:[{usedPercent:91,windowDurationMins:300,resetsAt:1700003600}],credits:{balance:"0"},rateLimitResetCredits:{availableCount:2,credits:[{status:"available",resetType:"codexRateLimits",expiresAt:1700345600}]}}},
+    {provider:{id:"pool",label:"Pool"},snapshot:{provider:{id:"pool"},metrics:{keyQuotas:[{remaining_value:5,limit_type:"requests",limit_window:"day"}]},credits:{}}},
   ]};
   assert.equal(api.apply({provider:{id:"pool"}},false),true,"global limits snapshot was rejected rather than retained without member authority");
-  api.render(state);assert.equal(api.marker(),"");assert.equal(container.children.length,2);
+  api.render(state);assert.equal(api.marker(),"");assert.deepEqual(container.children.map(group=>group["aria-label"]),["Subscription","Pool"]);
   assert.equal(context.toggle.hidden,false,"configured provider render hid the compact overview opener");
-  assert.equal(container.children[0].children[0].children[1].dataset.selected,"false");assert.equal(container.children[1].children[0].children[1]["aria-hidden"],"true");
-  assert.equal(container.children[0].children[4].children[0].textContent,"","empty credit object fabricated a zero value");
+  assert(container.children.every(group=>group.children[1].children[0].textContent===""),"workspace overview fabricated session counts");
   context.slug="one";context.currentThreadId="thread-1";
-  assert.equal(api.apply({providerInfo:{threadId:"thread-1"},provider:{id:"openai"}},false),true);
-  api.render(state);assert.equal(container.children.length,2);const groups=[...container.children];
-  assert.equal(groups[0]["aria-label"],"Pool");assert.equal(groups[0].children[1].children[0].textContent,"2 members");
-  assert.equal(groups[1]["aria-label"],"Subscription");assert.equal(groups[1].children[1].children[0].textContent,"1 member");
-  const selectedDot=groups[1].children[0].children[1];assert.equal(selectedDot.dataset.selected,"true");assert.equal(selectedDot.title,"Selected member's provider");assert.equal(selectedDot["aria-label"],"Selected member's provider");assert.equal(selectedDot.textContent,"");
-  assert.equal(groups[0].hidden,false);assert.equal(groups[1].hidden,false);
-  assert.equal(groups[1].children[2].children[0].children[1].textContent,"9% remaining");
-  assert.equal(groups[1].children[2].children[1].value,9,"remaining meter was not rendered");
-  assert.match(groups[1].children[4].children[1].title,/Earliest reported expiry.*incomplete/);
-  assert.equal(groups.flatMap(group=>group.children).some(child=>child.textContent==="Provider details"),false);
-  const stable=[...groups],shape=groups.map(group=>group.children.length);
-  state.memberCountsLoading=true;state.memberCountsFailed=true;api.render(state);
-  assert.deepEqual(container.children,stable);assert.deepEqual(container.children.map(group=>group.children.length),shape);
-  state.memberCounts=null;api.render(state);assert.equal(groups[0].children[1].children[0].textContent,"");
-  state.memberCounts={counts:{pool:0}};api.render(state);assert.equal(groups[0].children[1].children[0].textContent,"0 members");
+  state.memberCountsState="loading";state.memberCountsFailed=false;api.render(state);
+  assert.equal(container.children.length,0);assert.equal(container.hidden,true);assert.equal(context.content.hidden,true);assert.equal(context.toggle.hidden,false);
+  assert.equal(api.apply({providerInfo:{threadId:"thread-1"},provider:{id:"pool"}},false),true);
+  const known=counts=>{state.memberCountsState="known";state.memberCountsFailed=false;state.memberCountsLoading=false;state.memberCounts={session:"one",identity,counts,rosterRevision:"7",bindingRevision:"9",generation:"b".repeat(64)};};
+  known({openai:0,pool:3});api.render(state);
+  assert.equal(container.hidden,false);assert.equal(container.children.length,1);assert.equal(container.children[0]["aria-label"],"Pool");
+  assert.equal(container.children[0].children[1].children[0].textContent,"3 members");
+  let selectedDot=container.children[0].children[0].children[1];assert.equal(selectedDot.dataset.selected,"true");assert.equal(selectedDot.title,"Selected member's provider");
+  const retainedPool=container.children[0];state.memberCountsLoading=true;api.render(state);assert.deepEqual(container.children,[retainedPool]);
+  known({openai:1,pool:2});api.render(state);assert.deepEqual(container.children.map(group=>group["aria-label"]),["Subscription","Pool"]);assert.equal(container.children[1],retainedPool);
+  assert.equal(container.children[0].children[1].children[0].textContent,"1 member");assert.equal(container.children[1].children[1].children[0].textContent,"2 members");
+  assert.equal(container.children[0].children[2].children[0].children[1].textContent,"9% remaining");assert.equal(container.children[0].children[2].children[1].value,9);
+  assert.match(container.children[0].children[4].children[1].title,/Earliest reported expiry.*incomplete/);
+  assert.equal(container.children.flatMap(group=>group.children).some(child=>child.textContent==="Provider details"),false);
+  assert.equal(api.apply({providerInfo:{threadId:"thread-1"},provider:{id:"openai"}},false),true);api.render(state);
+  selectedDot=container.children[0].children[0].children[1];assert.equal(selectedDot.dataset.selected,"true");
+  known({openai:0,pool:3});api.render(state);assert.equal(container.children.length,0,"route/count contradiction exposed a partial subset");
+  assert.equal(api.apply(null,true),true);api.render(state);assert.equal(api.marker(),"");assert.equal(container.children.length,0,"same rejected count returned after route proof cleared");
+  known({openai:0,pool:3});api.render(state);assert.equal(container.children.length,1);assert.equal(container.children[0]["aria-label"],"Pool");
+  assert.equal(container.children[0].children[0].children[1].dataset.selected,"false");
+  known({openai:2,pool:1});api.render(state);assert.deepEqual(container.children.map(group=>group["aria-label"]),["Subscription","Pool"]);
+  const retainedCounts=state.memberCounts;state.memberCountsState="unavailable";state.memberCountsFailed=true;state.memberCountsLoading=false;api.render(state);
+  assert.equal(state.memberCounts,retainedCounts);assert.equal(container.children.length,0,"retained unavailable counts were rendered");
+  known({openai:2,pool:1});api.render(state);assert.deepEqual(container.children.map(group=>group["aria-label"]),["Subscription","Pool"]);
+  state.memberCounts={...retainedCounts,identity:"c".repeat(64)};api.render(state);assert.equal(container.children.length,0,"wrong-scope counts were rendered");
+  known({openai:0,pool:0});api.render(state);assert.equal(container.children.length,0,"all-zero counts became an in-use claim");
+  known({openai:0,pool:3});state.cards[1].failed=true;state.cards[1].snapshot=null;api.render(state);
+  assert.equal(container.children.length,1);assert.equal(container.children[0].children[5].textContent,"Limits couldn't be loaded.");
   context.selectedMember="implementer1";context.currentThreadId="thread-2";
-  assert.equal(api.apply(null,true),true);api.render(state);assert.equal(api.marker(),"");assert.equal(selectedDot.dataset.selected,"false");assert.equal(selectedDot["aria-hidden"],"true");assert.equal(selectedDot.title,undefined);
-  assert.equal(api.apply({providerInfo:{threadId:"thread-2"},provider:{id:"openai"}},false),true);
-  api.render(state);assert.equal(selectedDot.dataset.selected,"true");assert.equal(selectedDot["aria-hidden"],undefined);
-  assert.equal(api.apply({providerInfo:{threadId:"thread-1"},provider:{id:"pool"}},false),false,"late old member response was accepted");
-  assert.equal(api.apply({providerInfo:{threadId:"thread-1"},provider:{id:"pool"}},true),false,"late old member failure was accepted");
-  assert.equal(api.marker(),"openai");
-  state.cards[0].failed=true;state.cards[0].snapshot=null;api.render(state);
-  assert.equal(groups[0].children[5].textContent,"Limits couldn't be loaded.");assert.deepEqual(container.children,stable);
+  assert.equal(api.apply({providerInfo:{threadId:"thread-2"},provider:{id:"pool"}},false),true);api.render(state);assert.equal(container.children[0].children[0].children[1].dataset.selected,"true");
+  assert.equal(api.apply({providerInfo:{threadId:"thread-1"},provider:{id:"openai"}},false),false,"late old member response was accepted");
+  assert.equal(api.apply({providerInfo:{threadId:"thread-1"},provider:{id:"openai"}},true),false,"late old member failure was accepted");
 });
 
 test("terminal provider errors retain explicit manual switching without releasing uncertain intents", async () => {
