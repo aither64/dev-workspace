@@ -60,12 +60,12 @@ const baseURL = process.argv[2];
     await sessionActions.click();await sessionActionPopover.getByRole("button",{name:"Archive session",exact:true}).click();
     await expect(page.locator("#archive-session-dialog")).toBeVisible();
     await page.locator("#archive-session-dialog").getByRole("button",{name:"Cancel",exact:true}).click();await expect(sessionActions).toBeFocused();
-    const primaryCard=page.locator('[data-provider-card="openai"]'),primaryPanel=page.locator("#provider-panel-openai");
+    const primaryCard=page.locator('[data-provider-card="openai"]'),primaryPanel=primaryCard;
     await expect(primaryCard).toContainText("2 members");await expect(primaryCard).toContainText("Selected member");
     await expect(primaryPanel).toContainText("13 credits");
     await expect(primaryPanel).toContainText("3 resets");
     const summaryLayout = await primaryPanel.evaluate(panel => {
-      const credits=panel.querySelector(".provider-panel-credits"),resets=panel.querySelector(".provider-panel-resets"),usage=panel.querySelector(".provider-panel-usage");
+      const credits=panel.querySelector(".provider-card-credits"),resets=panel.querySelector(".provider-card-resets"),usage=panel.querySelector(".provider-card-limits");
       return {tag:panel.tagName,creditsTop:credits.getBoundingClientRect().top,usageBottom:usage.getBoundingClientRect().bottom,
         resetsTop:resets.getBoundingClientRect().top,creditsBottom:credits.getBoundingClientRect().bottom,weight:getComputedStyle(credits).fontWeight};
     });
@@ -96,7 +96,7 @@ const baseURL = process.argv[2];
     await expect(dialog.locator('[data-limit-duration="10080"]')).toContainText('80% left');
     await expect(dialog.locator('time')).toHaveCount(2);
     await dialog.getByRole("button", {name:"Close", exact:true}).click();
-    await primaryPanel.getByRole("button",{name:"Provider details",exact:true}).click();
+    await detailsButton.click();
     await expect(dialog.locator('[data-limit-duration="300"]')).toBeVisible();
     await page.setViewportSize({width:1280, height:900});
     await expect(dialog.getByRole("button", {name: "Use reset…"}).nth(0)).toBeDisabled();
@@ -117,7 +117,7 @@ const baseURL = process.argv[2];
     // Two already-open pages share the native lock and durable pending record.
     const peer = await context.newPage();
     await peer.goto(baseURL + "/example/");
-    await expect(peer.locator('#provider-panel-openai')).toContainText("3 resets");
+    await expect(peer.locator('[data-provider-card="openai"]')).toContainText("3 resets");
     await peer.evaluate(() => new Promise(resolve => {
       navigator.locks.request(`workspace-portal.reset-attempt.${location.origin}`, async () => {
         resolve(); await new Promise(release => {window.releaseResetLock = release;});
@@ -141,10 +141,10 @@ const baseURL = process.argv[2];
     assert.deepEqual(savedReset,{id:attempts[0].idempotencyKey,creditId:attempts[0].creditId,accountScope:attempts[0].accountScope});
     await peer.close(); await page.bringToFront();
     await page.reload();
-    // The selected detail panel exists only after the async app has mounted and its raw read completed.
+    // The provider overview exists only after the async app has mounted and its raw read completed.
     await expect(primaryPanel).toContainText("2 resets");
     assert.deepEqual(await page.evaluate(()=>JSON.parse(localStorage.getItem(`workspace-portal.reset-attempt.${location.origin}`))),savedReset);
-    await primaryPanel.getByRole("button",{name:"Provider details",exact:true}).click();await expect(dialog).toBeVisible();
+    await detailsButton.click();await expect(dialog).toBeVisible();
     await expect(dialog.getByRole("button", {name: "Retry saved attempt"})).toBeEnabled();
     await dialog.getByRole("button", {name: "Retry saved attempt"}).click();
     await expect(page.locator("[data-reset-status]")).toHaveText("This reset attempt already completed.");
@@ -295,23 +295,23 @@ const baseURL = process.argv[2];
     });
     await page.goto(baseURL+"/example/");
     const subscriptionCard=page.locator('[data-provider-card="openai"]'),poolCard=page.locator('[data-provider-card="pool"]');
-    const subscriptionPanel=page.locator("#provider-panel-openai"),poolPanel=page.locator("#provider-panel-pool");
+    const subscriptionPanel=subscriptionCard,poolPanel=poolCard;
     await expect(page.locator("[data-provider-card]")).toHaveCount(2);
     await expect(subscriptionCard).toContainText("10% remaining");await expect(subscriptionCard).toContainText("1 member");await expect(subscriptionCard).toContainText("Selected member");
     await expect(subscriptionPanel).toContainText("0 credits");await expect(subscriptionPanel).toContainText("3 resets (4d)");
     await expect(subscriptionPanel.locator("meter")).toHaveAttribute("data-urgency","critical");
-    await expect(subscriptionPanel.locator(".provider-panel-resets")).toHaveAttribute("data-urgency","warning");
-    await expect(subscriptionPanel.locator(".provider-panel-resets")).toHaveAttribute("title",/Earliest reported expiry.*incomplete/);
-    await poolCard.click();await expect(poolPanel).toContainText("250 tokens");await expect(poolPanel).not.toContainText("unavailable");
+    await expect(subscriptionPanel.locator(".provider-card-resets")).toHaveAttribute("data-urgency","warning");
+    await expect(subscriptionPanel.locator(".provider-card-resets")).toHaveAttribute("title",/Earliest reported expiry.*incomplete/);
+    await expect(poolPanel).toContainText("250 tokens");await expect(poolPanel).not.toContainText("unavailable");
     for(const width of [1280,390]) {
       await page.setViewportSize({width,height:844});
       await expect(subscriptionCard).toBeVisible();await expect(poolCard).toBeVisible();
-      await subscriptionCard.focus();await page.keyboard.press("Enter");await expect(subscriptionPanel).toBeVisible();
-      await subscriptionPanel.getByRole("button",{name:"Provider details",exact:true}).click();
+      await page.getByRole("button",{name:"Account details",exact:true}).click();
+      await dialog.locator("[data-provider-select]").selectOption("openai");
       await expect(dialog).toBeVisible();await expect(dialog.locator("#codex-limits-title")).toContainText("Subscription");
       await expect(dialog).toContainText("Credits: 0");await expect(dialog).toContainText("Earliest reported expiry");
       await dialog.getByRole("button",{name:"Close",exact:true}).click();
-      await poolCard.click();await poolPanel.getByRole("button",{name:"Provider details",exact:true}).click();await expect(dialog.locator("#codex-limits-title")).toContainText("Pool");
+      await page.getByRole("button",{name:"Account details",exact:true}).click();await dialog.locator("[data-provider-select]").selectOption("pool");await expect(dialog.locator("#codex-limits-title")).toContainText("Pool");
       await expect(dialog).toContainText("250 of Not reported remaining");
       await expect(dialog).not.toContainText("Reset information is unavailable");
       await dialog.getByRole("button",{name:"Close",exact:true}).click();

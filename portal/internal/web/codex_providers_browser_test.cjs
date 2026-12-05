@@ -677,7 +677,7 @@ test("usage and reset summaries preserve unavailable, quantities and exact thres
   assert.equal(reset({availableCount:1,credits:[{...credit(1),resetType:"unknown"}]},now).text,"1 reset");
 });
 
-test("actual configured provider tabs keep stable inspection and selected-member identity", async () => {
+test("actual configured provider overview stays stable and keeps selected-member authority", async () => {
   const helpers=await import(moduleURL), source=readFileSync(__dirname+"/static/app.js","utf8");
   const stateStart=source.indexOf("  let selectedMemberProviderID = "),stateEnd=source.indexOf("  let providerCatalogSnapshot = ",stateStart);
   const start=source.indexOf("    const cardContainer = "),end=source.indexOf("    providers = createProviderPreview",start);
@@ -685,41 +685,44 @@ test("actual configured provider tabs keep stable inspection and selected-member
   const node=()=>({dataset:{},children:[],textContent:"",listeners:{},hidden:false,
     append(...children){this.children.push(...children);},replaceChildren(...children){this.children=children;this.textContent="";},
     insertBefore(child,before){this.children=this.children.filter(value=>value!==child);const at=before?this.children.indexOf(before):-1;if(at<0)this.children.push(child);else this.children.splice(at,0,child);},
-    addEventListener(name,fn){this.listeners[name]=fn;},setAttribute(name,value){this[name]=value;},remove(){this.removed=true;},focus(){document.activeElement=this;},
-    querySelectorAll(selector){return selector==='[role="tab"]'?this.children.filter(child=>child.role==="tab"):[];}});
-  const tabs=node(),panels=node(),status=node(),container=node();
-  container.querySelector=selector=>selector==="[data-provider-tabs]"?tabs:selector==="[data-provider-panels]"?panels:null;
-  const writes=[],opened=[],document={activeElement:null,createElement:node};
-  const context={...helpers,document,body:{dataset:{sessionObservation:"a".repeat(64)}},limitsPanel:{querySelector:selector=>selector==="[data-provider-cards]"?container:selector==="[data-provider-count-status]"?status:null},content:node(),toggle:node(),
+    addEventListener(name,fn){this.listeners[name]=fn;},setAttribute(name,value){this[name]=value;},remove(){this.removed=true;}});
+  const container=node(),document={createElement:node};
+  const context={...helpers,document,body:{dataset:{sessionObservation:"a".repeat(64)}},limitsPanel:{querySelector:selector=>selector==="[data-provider-cards]"?container:null},content:node(),toggle:node(),
     providerCatalogSnapshot:{session:"one",active:"pool"},slug:"",selectedMember:"",currentThreadId:"",limitsSnapshot:{provider:{id:"openai"}},
-    providers:{select:id=>writes.push(id)},openDetails:()=>opened.push(writes.at(-1)),formatCreditBalance:value=>value??null};
+    providers:{select(){throw Error("overview must not select a provider");}},formatCreditBalance:value=>value??null};
   const api=vm.runInNewContext(source.slice(stateStart,stateEnd)+source.slice(start,end)+
     '\n({render:renderProviderCards,apply:applySelectedMemberProvider,marker:()=>selectedMemberProviderID})',context);
   const state={catalog:{session:"one",active:"pool",providers:catalog.providers},selected:"openai",memberCountsState:"known",memberCounts:{counts:{pool:2,openai:1}},cards:[
-    {provider:{id:"pool",label:"Pool"},snapshot:{provider:{id:"pool"},metrics:{keyQuotas:[{remaining_value:5,limit_type:"requests",limit_window:"day"}]}}},
-    {provider:{id:"openai",label:"Subscription"},snapshot:{provider:{id:"openai"},windows:[{usedPercent:91,windowDurationMins:300,resetsAt:Number.MAX_VALUE}],credits:{balance:"0"},rateLimitResetCredits:{availableCount:0,credits:null}}},
+    {provider:{id:"pool",label:"Pool"},snapshot:{provider:{id:"pool"},metrics:{keyQuotas:[{remaining_value:5,limit_type:"requests",limit_window:"day"}]},credits:{}}},
+    {provider:{id:"openai",label:"Subscription"},snapshot:{provider:{id:"openai"},windows:[{usedPercent:91,windowDurationMins:300,resetsAt:1700003600}],credits:{balance:"0"},rateLimitResetCredits:{availableCount:2,credits:[{status:"available",resetType:"codexRateLimits",expiresAt:1700345600}]}}},
   ]};
   assert.equal(api.apply({provider:{id:"pool"}},false),true,"global limits snapshot was rejected rather than retained without member authority");
-  api.render(state);assert.equal(api.marker(),"");assert.equal(tabs.children.length,2);
-  assert.doesNotMatch(tabs.children[0]["aria-label"],/Selected member/);assert.doesNotMatch(tabs.children[1]["aria-label"],/Selected member/);
-  assert.equal(panels.children[1].children[0].children.length,2,"unrepresentable reset rendered a reset row");
+  api.render(state);assert.equal(api.marker(),"");assert.equal(container.children.length,2);
+  assert.doesNotMatch(container.children[0]["aria-label"],/Selected member/);assert.doesNotMatch(container.children[1]["aria-label"],/Selected member/);
+  assert.equal(container.children[0].children[5].children[0].textContent,"","empty credit object fabricated a zero value");
   context.slug="one";context.currentThreadId="thread-1";
   assert.equal(api.apply({providerInfo:{threadId:"thread-1"},provider:{id:"openai"}},false),true);
-  api.render(state);assert.equal(tabs.children.length,2);assert.equal(panels.children.length,2);const buttons=[...tabs.children];
-  assert.match(buttons[0]["aria-label"],/Pool.*2 members/);assert.doesNotMatch(buttons[0]["aria-label"],/Selected member|Session default/);
-  assert.match(buttons[1]["aria-label"],/Subscription.*9% remaining.*1 member.*Selected member/);
-  assert.equal(panels.children[0].hidden,true);assert.equal(panels.children[1].hidden,false);assert.equal(writes.length,0);
-  buttons[0].listeners.click();assert.deepEqual(writes,["pool"]);state.selected="pool";api.render(state);
+  api.render(state);assert.equal(container.children.length,2);const groups=[...container.children];
+  assert.match(groups[0]["aria-label"],/Pool.*2 members/);assert.doesNotMatch(groups[0]["aria-label"],/Selected member|Session default/);
+  assert.match(groups[1]["aria-label"],/Subscription.*9% remaining.*1 member.*Selected member/);
+  assert.equal(groups[0].hidden,false);assert.equal(groups[1].hidden,false);
+  assert.equal(groups[1].children[3].children[1].value,9,"remaining meter was not rendered");
+  assert.match(groups[1].children[5].children[1].title,/Earliest reported expiry.*incomplete/);
+  assert.equal(groups.flatMap(group=>group.children).some(child=>child.textContent==="Provider details"),false);
+  const stable=[...groups],shape=groups.map(group=>group.children.length);
+  state.memberCountsLoading=true;state.memberCountsFailed=true;api.render(state);
+  assert.deepEqual(container.children,stable);assert.deepEqual(container.children.map(group=>group.children.length),shape);
+  state.memberCounts=null;api.render(state);assert.equal(groups[0].children[2].children[0].textContent,"");assert.doesNotMatch(groups[0]["aria-label"],/0 members/);
+  state.memberCounts={counts:{pool:0}};api.render(state);assert.equal(groups[0].children[2].children[0].textContent,"0 members");
   context.selectedMember="implementer1";context.currentThreadId="thread-2";
+  assert.equal(api.apply(null,true),true);api.render(state);assert.equal(api.marker(),"");assert.doesNotMatch(groups[1]["aria-label"],/Selected member/);
   assert.equal(api.apply({providerInfo:{threadId:"thread-2"},provider:{id:"openai"}},false),true);
-  api.render(state);assert.deepEqual(writes,["pool","openai"],"new member route activates its provider exactly once");
-  state.selected="openai";api.render(state);assert.deepEqual(writes,["pool","openai"]);
+  api.render(state);assert.match(groups[1]["aria-label"],/Selected member/);
   assert.equal(api.apply({providerInfo:{threadId:"thread-1"},provider:{id:"pool"}},false),false,"late old member response was accepted");
   assert.equal(api.apply({providerInfo:{threadId:"thread-1"},provider:{id:"pool"}},true),false,"late old member failure was accepted");
   assert.equal(api.marker(),"openai");
-  panels.children[1].children.at(-1).listeners.click();assert.deepEqual(opened,["openai"]);
-  const stable=buttons[1];state.cards[1].failed=true;api.render(state);assert.equal(tabs.children[1],stable,"refresh preserves keyboard focus target");
-  assert.equal(writes.length,3,"renders cause no provider or member mutation");
+  state.cards[0].failed=true;state.cards[0].snapshot=null;api.render(state);
+  assert.equal(groups[0].children[6].textContent,"Limits couldn't be loaded.");assert.deepEqual(container.children,stable);
 });
 
 test("terminal provider errors retain explicit manual switching without releasing uncertain intents", async () => {

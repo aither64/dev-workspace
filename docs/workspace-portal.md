@@ -1537,10 +1537,11 @@ helpers. Invalidation fences late results, and all snapshots disappear on restar
 
 ## Session actions
 
-The session sidebar groups Fork, Archive, Revive and Delete under **Session
-actions**. The disclosure changes only where these controls appear. Each action
-keeps its existing availability, confirmation, retry and permission checks.
-Closing an action dialog returns keyboard focus to the Session actions button.
+The compact ellipsis button labelled **Session actions** groups Fork, Archive,
+Revive and Delete in the session sidebar. The disclosure changes only where
+these controls appear. Each action keeps its existing availability,
+confirmation, retry and permission checks. Closing an action dialog returns
+keyboard focus to the Session actions button.
 
 ## Automatic archival overview
 

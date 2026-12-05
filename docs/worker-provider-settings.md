@@ -33,16 +33,16 @@ New and replacement workers inherit the session default, including when the lead
 has its own provider selection.
 
 The conversation's model picker uses that worker's applied provider. The sidebar
-keeps every configured provider in a tab. Each tab can show the lowest reported
-remaining percentage and the number of current team members using that provider.
-The applied provider for the member you are viewing is marked **Selected member**.
-Browsing the tabs changes only the limits being inspected. It does not change a
-member's provider. If the member route or team count cannot be verified, the UI
-does not guess a provider or display a zero count.
+shows every configured provider together. Each provider can show the lowest
+reported remaining percentage and the last confirmed number of current team
+members using it. The applied provider for the member you are viewing is marked
+**Selected member**. If the member route cannot be verified, the UI does not
+guess. If a team count is unavailable, it is omitted rather than shown as zero;
+a last confirmed count remains only while it still belongs to the same session.
 
-The selected tab shows one provider's limits and opens the existing details
-dialog for that provider. A percentage meter is based on the usage window with
-the least remaining capacity. Remaining limits of 20% or less are a warning;
+The information button opens the existing provider details dialog. A percentage
+meter is based on the usage window with the least remaining capacity. Remaining
+limits of 20% or less are a warning;
 10% or less are critical. A reported quota quantity stays a quantity rather than
 being converted to a percentage. Missing values are omitted. A failed update can
 retain the last value only when it is marked as stale.

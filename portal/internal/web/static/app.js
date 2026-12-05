@@ -1975,19 +1975,19 @@
   let currentThreadId = body.dataset.threadId || "";
   let selectedWorkerProviderLabel = "";
   let selectedMemberProviderID = "";
-  const memberTabState = {route:"", initialized:false, manual:false};
-  const selectedMemberTabRouteIdentity = () => JSON.stringify([selectedMember || "lead", currentThreadId]);
-  const bindSelectedMemberTabRoute = () => {
-    const route = selectedMemberTabRouteIdentity();
-    if (memberTabState.route === route) return false;
-    memberTabState.route = route; memberTabState.initialized = false; memberTabState.manual = false; selectedMemberProviderID = "";
+  let selectedMemberProviderRoute = "";
+  const selectedMemberProviderRouteIdentity = () => JSON.stringify([selectedMember || "lead", currentThreadId]);
+  const bindSelectedMemberProviderRoute = () => {
+    const route = selectedMemberProviderRouteIdentity();
+    if (selectedMemberProviderRoute === route) return false;
+    selectedMemberProviderRoute = route; selectedMemberProviderID = "";
     return true;
   };
   const applySelectedMemberProvider = (snapshot, failed) => {
     const scoped = Boolean(slug && currentThreadId);
     const provedThread = snapshot?.providerInfo?.threadId || "";
     if (scoped && provedThread && provedThread !== currentThreadId) return false;
-    bindSelectedMemberTabRoute();
+    bindSelectedMemberProviderRoute();
     selectedMemberProviderID = !scoped || !provedThread || failed ? "" : snapshot?.provider?.id || "";
     return true;
   };
@@ -2315,57 +2315,41 @@
     const clearProviderFeedback = () => {providerFeedbackOperationId = ""; providerActionError.hidden = true; renderProviderStatus(providers.state());};
     dialog.addEventListener("close", clearProviderFeedback);
     const cardContainer = limitsPanel.querySelector("[data-provider-cards]");
-    const providerTabs = cardContainer?.querySelector("[data-provider-tabs]");
-    const providerPanels = cardContainer?.querySelector("[data-provider-panels]");
-    const memberCountStatus = limitsPanel.querySelector("[data-provider-count-status]");
     const cardNodes = new Map();
     const relativeReset = epoch => {
       const difference = epoch * 1000 - Date.now(), absolute = Math.abs(difference);
       const [unit, divisor] = absolute < 3600000 ? ["minute", 60000] : absolute < 86400000 ? ["hour", 3600000] : ["day", 86400000];
       return new Intl.RelativeTimeFormat(undefined, {numeric:"auto"}).format(Math.round(difference / divisor), unit);
     };
-    const inspectProvider = (id, manual = true) => {
-      if (manual) memberTabState.manual = true;
-      providers.select(id);
-    };
     const renderProviderCards = preview => {
-      if (!cardContainer || !providerTabs || !providerPanels || !preview.catalog) return;
-      if (!memberTabState.initialized && !memberTabState.manual && selectedMemberProviderID && preview.catalog.providers.some(provider => provider.id === selectedMemberProviderID)) {
-        memberTabState.initialized = true;
-        if (preview.selected !== selectedMemberProviderID) {inspectProvider(selectedMemberProviderID, false); return;}
-      }
+      if (!cardContainer || !preview.catalog) return;
       cardContainer.hidden = false;
       const ids = new Set(preview.cards.map(card => card.provider.id));
-      for (const [id, nodes] of cardNodes) if (!ids.has(id)) {nodes.tab.remove(); nodes.panel.remove(); cardNodes.delete(id);}
+      for (const [id, nodes] of cardNodes) if (!ids.has(id)) {nodes.group.remove(); cardNodes.delete(id);}
       for (const [index, card] of preview.cards.entries()) {
         const {id, label} = card.provider;
         let nodes = cardNodes.get(id);
         if (!nodes) {
-          const tab = document.createElement("button"); tab.type = "button"; tab.className = "provider-tab quiet";
-          tab.id = `provider-tab-${id}`; tab.dataset.providerCard = id; tab.setAttribute("role", "tab"); tab.setAttribute("aria-controls", `provider-panel-${id}`);
-          const name = document.createElement("strong"), tabUsage = document.createElement("span"), members = document.createElement("span"), marker = document.createElement("span");
-          name.className = "provider-tab-name"; tabUsage.className = "provider-tab-usage"; members.className = "provider-tab-members"; marker.className = "provider-tab-marker";
-          tab.append(name, tabUsage, members, marker);
-          const panel = document.createElement("section"); panel.id = `provider-panel-${id}`; panel.className = "provider-panel"; panel.setAttribute("role", "tabpanel"); panel.setAttribute("aria-labelledby", tab.id);
-          const usage = document.createElement("div"), quantity = document.createElement("p"), credits = document.createElement("p"), resets = document.createElement("p"), stale = document.createElement("p");
-          usage.className = "provider-panel-usage"; quantity.className = "provider-panel-quantity"; credits.className = "provider-panel-credits"; resets.className = "provider-panel-resets"; stale.className = "provider-panel-stale";
-          const detailsButton = document.createElement("button"); detailsButton.type = "button"; detailsButton.className = "quiet"; detailsButton.textContent = "Provider details";
-          tab.addEventListener("click", () => inspectProvider(id));
-          detailsButton.addEventListener("click", () => {inspectProvider(id); openDetails();});
-          panel.append(usage, quantity, credits, resets, stale, detailsButton);
-          nodes = {tab, panel, name, tabUsage, members, marker, usage, quantity, credits, resets, stale, detailsButton};
-          cardNodes.set(id, nodes); providerTabs.append(tab); providerPanels.append(panel);
+          const group = document.createElement("section"); group.className = "provider-card"; group.dataset.providerCard = id;
+          const name = document.createElement("strong"), compactUsage = document.createElement("span"), metadata = document.createElement("span");
+          const members = document.createElement("span"), marker = document.createElement("span"), usage = document.createElement("div");
+          const quantity = document.createElement("span"), account = document.createElement("div"), credits = document.createElement("span"), resets = document.createElement("span"), stale = document.createElement("span");
+          name.className = "provider-card-name"; compactUsage.className = "provider-card-usage"; metadata.className = "provider-card-metadata";
+          members.className = "provider-card-members"; marker.className = "provider-card-marker"; usage.className = "provider-card-limits";
+          quantity.className = "provider-card-quantity"; account.className = "provider-card-account limits-account-summary";
+          credits.className = "provider-card-credits"; resets.className = "provider-card-resets"; stale.className = "provider-card-stale";
+          metadata.append(members, marker); account.append(credits, resets); group.append(name, compactUsage, metadata, usage, quantity, account, stale);
+          nodes = {group, name, compactUsage, metadata, members, marker, usage, quantity, account, credits, resets, stale};
+          cardNodes.set(id, nodes); cardContainer.append(group);
         }
-        if (providerTabs.children[index] !== nodes.tab) providerTabs.insertBefore(nodes.tab, providerTabs.children[index] || null);
-        if (providerPanels.children[index] !== nodes.panel) providerPanels.insertBefore(nodes.panel, providerPanels.children[index] || null);
+        if (cardContainer.children[index] !== nodes.group) cardContainer.insertBefore(nodes.group, cardContainer.children[index] || null);
         const usage = providerUsageSummary(card.snapshot), reset = providerResetSummary(card.snapshot?.rateLimitResetCredits);
-        const selected = preview.selected === id, count = preview.memberCounts?.counts?.[id];
+        const count = preview.memberCounts?.counts?.[id];
         nodes.name.textContent = label;
-        nodes.tabUsage.textContent = usage.known ? `${usage.remaining}% remaining` : "";
+        nodes.compactUsage.textContent = usage.known ? `${usage.remaining}% remaining` : "";
         nodes.members.textContent = Number.isInteger(count) ? `${count} ${count === 1 ? "member" : "members"}` : "";
         nodes.marker.textContent = selectedMemberProviderID === id ? "Selected member" : "";
-        nodes.tab.setAttribute("aria-selected", String(selected)); nodes.tab.tabIndex = selected ? 0 : -1;
-        nodes.panel.hidden = !selected;
+        nodes.metadata.dataset.empty = String(!nodes.members.textContent && !nodes.marker.textContent);
         nodes.usage.replaceChildren();
         if (usage.known) {
           const line = document.createElement("p"), meter = document.createElement("meter");
@@ -2378,33 +2362,21 @@
             time.setAttribute("aria-label", `Resets ${time.title}`); resetLine.append("Resets ", time); nodes.usage.append(resetLine);
           }
         }
+        nodes.usage.hidden = !usage.known;
         nodes.quantity.textContent = usage.quantity || ""; nodes.quantity.hidden = !usage.quantity;
         const credit = card.snapshot?.credits, balance = formatCreditBalance(credit?.balance);
-        nodes.credits.textContent = credit?.unlimited ? "Unlimited credits" : balance != null ? `${balance} credits` : credit?.hasCredits ? "Credits available" : credit ? "No credits" : "";
+        nodes.credits.textContent = credit?.unlimited ? "Unlimited credits" : balance != null ? `${balance} credits` :
+          credit?.hasCredits === true ? "Credits available" : credit?.hasCredits === false ? "No credits" : "";
         nodes.credits.hidden = !nodes.credits.textContent;
         nodes.resets.textContent = reset.text; nodes.resets.hidden = !reset.known; nodes.resets.dataset.urgency = reset.urgency; nodes.resets.title = reset.label;
+        nodes.account.hidden = nodes.credits.hidden && nodes.resets.hidden;
         nodes.stale.textContent = card.failed ? card.snapshot ? "Update failed. Showing the last available limits." : "Limits couldn't be loaded." : card.loading && !card.snapshot ? "Loading limits…" : "";
         nodes.stale.hidden = !nodes.stale.textContent;
-        const labels = [label, nodes.tabUsage.textContent, nodes.members.textContent, nodes.marker.textContent].filter(Boolean);
-        nodes.tab.setAttribute("aria-label", labels.join(". "));
-      }
-      if (memberCountStatus) {
-        const scoped = Boolean(slug && body.dataset.sessionObservation);
-        memberCountStatus.textContent = !scoped ? "" : preview.memberCountsLoading && !preview.memberCounts ? "Loading member counts…" :
-          preview.memberCountsLoading ? "Updating member counts…" : preview.memberCountsFailed && preview.memberCounts ? "Member counts couldn't be loaded. Showing the last confirmed counts." :
-          preview.memberCountsState !== "known" ? "Member counts couldn't be loaded." : "";
-        memberCountStatus.hidden = !memberCountStatus.textContent;
+        const labels = [label, nodes.compactUsage.textContent, nodes.members.textContent, nodes.marker.textContent].filter(Boolean);
+        nodes.group.setAttribute("aria-label", labels.join(". "));
       }
       content.hidden = true; toggle.hidden = true;
     };
-    providerTabs?.addEventListener("keydown", event => {
-      const tabs = [...providerTabs.querySelectorAll('[role="tab"]')];
-      const current = tabs.indexOf(document.activeElement);
-      if (current < 0 || !["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
-      event.preventDefault();
-      const next = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : (current + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
-      inspectProvider(tabs[next].dataset.providerCard); tabs[next].focus();
-    });
     providers = createProviderPreview({request, includeCards:true, session:selectedProviderSession(), memberSession:slug || "", memberIdentity:body.dataset.sessionObservation || "", onChange: preview => {
       const catalog = preview.catalog;
       if (!catalog) return;
@@ -6342,7 +6314,11 @@
     }
     const bindingChanged = currentThreadId && currentThreadId !== payload.threadId;
     currentThreadId = payload.threadId;
-    if (bindingChanged) document.dispatchEvent(new CustomEvent("workspace-provider-changed"));
+    if (bindingChanged) {
+      bindSelectedMemberProviderRoute();
+      document.dispatchEvent(new CustomEvent("workspace-worker-provider-observed"));
+      document.dispatchEvent(new CustomEvent("workspace-provider-changed"));
+    }
     monitorView?.selectionChanged();
     if (piBackend) bindMessageComposer();
     threadStatusBadge.selectThread(currentThreadId);
