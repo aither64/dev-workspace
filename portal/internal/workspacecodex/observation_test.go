@@ -2,9 +2,12 @@ package workspacecodex
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -103,5 +106,102 @@ func TestObserveArchivedSemanticActivityPreservesColdQueueBoundary(t *testing.T)
 	}
 	if loadedReads < 2 || turnReads < 4 {
 		t.Fatalf("archived reads not bracketed: loaded=%d turns=%d", loadedReads, turnReads)
+	}
+}
+
+func TestObservationReadFailureSafeMetadataPreservesErrorContract(t *testing.T) {
+	secret := "secret-thread /private/path token=NEVER_LOG"
+	for _, tc := range []struct {
+		name        string
+		err         error
+		cause, code string
+	}{
+		{"deadline", context.DeadlineExceeded, "deadline", "submission_unverified"},
+		{"canceled", context.Canceled, "canceled", "submission_unverified"},
+		{"transport deadline", &codex.TransportError{Err: context.DeadlineExceeded}, "deadline", "transport_unavailable"},
+		{"transport", &codex.TransportError{Err: errors.New(secret)}, "transport", "transport_unavailable"},
+		{"observation", &ObservationError{Code: "identity_unverified", Message: secret}, "observation", "submission_unverified"},
+		{"opaque", errors.New(secret), "unclassified", "submission_unverified"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := observationReadFailure(tc.err, "submission_unverified", "safe existing message")
+			var got *ObservationError
+			if !errors.As(err, &got) || got.Code != tc.code {
+				t.Fatal("existing error classification changed", err)
+			}
+			expectedMessage := "safe existing message"
+			if tc.code == "transport_unavailable" {
+				expectedMessage = "Conversation transport is temporarily unavailable."
+			}
+			if err.Error() != expectedMessage {
+				t.Fatal("existing error text changed")
+			}
+			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+				t.Fatal("metadata added error unwrapping")
+			}
+			var transport *codex.TransportError
+			if errors.As(err, &transport) {
+				t.Fatal("metadata changed errors.As")
+			}
+			details := ObservationFailureOf(err)
+			if details.Code != "submission_unverified" || details.Cause != tc.cause || details.Stage != "" {
+				t.Fatal(details)
+			}
+			encoded, _ := json.Marshal(details)
+			if string(encoded) != "{}" || strings.Contains(string(encoded), secret) {
+				t.Fatal("metadata entered JSON", string(encoded))
+			}
+			again := observationReadFailure(err, "identity_changed", "another safe message")
+			if ObservationFailureOf(again) != details {
+				t.Fatal("first diagnostic facts overwritten")
+			}
+		})
+	}
+	invalid := ObservationFailureOf(&ObservationError{Code: secret, Message: secret})
+	if invalid.Code != "unclassified" || !ValidObservationFailure(invalid) {
+		t.Fatal("dynamic observation code retained", invalid)
+	}
+}
+
+func TestObservationSubmissionTimeoutKeepsSafeSubstageWithoutExtraCalls(t *testing.T) {
+	calls := []string{}
+	cwd := "/workspace/work/example"
+	socket := serveUnixWebsocket(t, func(conn *websocket.Conn) error {
+		if err := handshake(conn); err != nil {
+			return err
+		}
+		for _, method := range []string{"thread/read", "thread/turns/list", "thread/queue/list"} {
+			req, err := readObject(conn)
+			if err != nil {
+				return err
+			}
+			actual, _ := req["method"].(string)
+			calls = append(calls, actual)
+			if actual != method {
+				return fmt.Errorf("unexpected method %s", actual)
+			}
+			result := map[string]any{"data": []any{}, "nextCursor": nil}
+			if method == "thread/read" {
+				result = map[string]any{"thread": map[string]any{"id": "root", "cwd": cwd, "source": "vscode", "updatedAt": 100, "ephemeral": false}}
+			}
+			if err := writeObject(conn, map[string]any{"id": req["id"], "result": result}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	client := NewWithOptions(socket, "", codex.ClientOptions{ObserverOnly: true})
+	defer client.Close()
+	known := 0
+	_, err := client.observeThreadIdentity(context.Background(), "root", cwd, "", ArchiveActive, func(context.Context, string) error {
+		known++
+		return &codex.TransportError{Err: context.DeadlineExceeded}
+	})
+	details := ObservationFailureOf(err)
+	if details.Code != "submission_unverified" || details.Cause != "deadline" || known != 1 {
+		t.Fatal(details, known, err)
+	}
+	if !reflect.DeepEqual(calls, []string{"thread/read", "thread/turns/list", "thread/queue/list"}) {
+		t.Fatal("new native proof calls", calls)
 	}
 }

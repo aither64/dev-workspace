@@ -780,6 +780,23 @@ func (s *Server) reconcileThreadInstructions() {
 	}
 }
 
+// Format only closed process-local metadata; unknown tuples retain the old
+// generic refusal. Never format the underlying error or observation subjects.
+func retainedInstructionObservationFailure(failure *workspacecodex.ObservationFailure) error {
+	const generic = "current instruction retained observation is unavailable"
+	if failure == nil || !workspacecodex.ValidObservationFailure(*failure) {
+		return errors.New(generic)
+	}
+	switch failure.Stage {
+	case "team_ownership", "roster_initial", "routes_initial", "route_identity", "route_activity",
+		"monitor_inventory", "monitor_identity", "monitor_activity", "active_set", "monitor_final",
+		"roster_final", "routes_final", "route_identity_final":
+		return fmt.Errorf("%s (stage=%s code=%s cause=%s)", generic, failure.Stage, failure.Code, failure.Cause)
+	default:
+		return errors.New(generic)
+	}
+}
+
 // Each attempt resolves current from the logical pending origin. Runtime EX
 // spans the self-locking retained observation and the final team owner, which
 // stays held through native settings/resume and managed retry publication.
@@ -839,7 +856,7 @@ func (s *Server) reconcileCurrentLeadInstructions(ctx context.Context, slug, ori
 		}
 		observation, err := service.ObserveRetained(ctx, slug, originalRoot, identity)
 		if err != nil || !observation.ActivityKnown {
-			return errors.New("current instruction retained observation is unavailable")
+			return retainedInstructionObservationFailure(observation.Failure)
 		}
 	} else if err := s.requireOrdinaryRetainedMutation(ctx, summary); err != nil {
 		return err

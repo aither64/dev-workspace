@@ -2981,6 +2981,7 @@ type instructionReconcilingCodex struct {
 	threadIDs    []string
 	policies     []codex.ThreadPolicy
 	failures     int
+	failureErr   error
 	deadlines    int
 	afterFailure func()
 }
@@ -2997,6 +2998,9 @@ func (client *instructionReconcilingCodex) ReconcileThreadInstructionsWithPolicy
 		client.failures--
 		if client.afterFailure != nil {
 			client.afterFailure()
+		}
+		if client.failureErr != nil {
+			return client.failureErr
 		}
 		return errors.New("temporary reconciliation failure")
 	}
@@ -5207,5 +5211,52 @@ func TestPiNewSessionFormBrowser(t *testing.T) {
 				t.Log(string(output))
 			}
 		})
+	}
+}
+
+func TestRetainedInstructionFailureFormatsOnlyClosedMetadata(t *testing.T) {
+	generic := "current instruction retained observation is unavailable"
+	safe := &workspacecodex.ObservationFailure{Stage: "route_activity", Code: "submission_unverified", Cause: "deadline"}
+	want := generic + " (stage=route_activity code=submission_unverified cause=deadline)"
+	if got := retainedInstructionObservationFailure(safe).Error(); got != want {
+		t.Fatal(got)
+	}
+	for _, value := range []*workspacecodex.ObservationFailure{nil, {},
+		{Stage: "secret-path token=NEVER_LOG", Code: "submission_unverified", Cause: "deadline"},
+		{Stage: "route_activity", Code: "secret-thread", Cause: "deadline"},
+		{Stage: "route_activity", Code: "submission_unverified", Cause: "raw error NEVER_LOG"},
+	} {
+		if got := retainedInstructionObservationFailure(value).Error(); got != generic {
+			t.Fatal("untrusted tuple entered log", got)
+		}
+	}
+	// The existing per-subject suppression compares the complete error text;
+	// repeated finite tuples stay identical despite distinct raw causes.
+	one := workspacecodex.ObservationFailureOf(&codex.TransportError{Err: errors.New("secret-first")})
+	two := workspacecodex.ObservationFailureOf(&codex.TransportError{Err: errors.New("secret-second")})
+	one.Stage, two.Stage = "route_activity", "route_activity"
+	if retainedInstructionObservationFailure(&one).Error() != retainedInstructionObservationFailure(&two).Error() {
+		t.Fatal("raw cause changed duplicate suppression key")
+	}
+}
+
+func TestRetainedInstructionFailureKeepsStartupDuplicateSuppression(t *testing.T) {
+	server := newTestServer(t)
+	prepareInteractiveConversation(t, server, "example")
+	var output bytes.Buffer
+	server.config.Logger = log.New(&output, "", 0)
+	failure := retainedInstructionObservationFailure(&workspacecodex.ObservationFailure{Stage: "route_activity", Code: "submission_unverified", Cause: "deadline"})
+	controller := &instructionReconcilingCodex{browserContractCodex: &browserContractCodex{}, failures: 2, failureErr: failure}
+	server.config.Codex = controller
+	server.operationWG.Add(1)
+	server.reconcileThreadInstructions()
+	if len(controller.threadIDs) != 3 || controller.deadlines != 3 {
+		t.Fatal("retry/pending/deadline behavior changed", controller.threadIDs, controller.deadlines)
+	}
+	if strings.Count(output.String(), failure.Error()) != 1 {
+		t.Fatal("duplicate natural retry failure logged", output.String())
+	}
+	if strings.Contains(output.String(), "NEVER_LOG") {
+		t.Fatal("raw diagnostic text logged")
 	}
 }

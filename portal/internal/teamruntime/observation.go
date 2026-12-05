@@ -33,6 +33,7 @@ type ObservationSubject struct {
 }
 
 type Observation struct {
+	Failure        *workspacecodex.ObservationFailure     `json:"-"`
 	Schema         int                                    `json:"schema"`
 	Workspace      string                                 `json:"workspace"`
 	Slug           string                                 `json:"slug"`
@@ -143,6 +144,15 @@ func (service Service) observeRetained(ctx context.Context, slug, rootThreadID, 
 	if !ok {
 		return result, errors.New("semantic conversation observer is unavailable")
 	}
+	stage := "team_ownership"
+	markFailure := func(err error) {
+		if result.Failure != nil {
+			return
+		}
+		details := workspacecodex.ObservationFailureOf(err)
+		details.Stage = stage
+		result.Failure = &details
+	}
 	err := service.Store.withOperationLock(ctx, slug, func() error {
 		load := func() (*Roster, error) {
 			roster, err := service.Store.Load(slug, rootThreadID)
@@ -151,6 +161,7 @@ func (service Service) observeRetained(ctx context.Context, slug, rootThreadID, 
 			}
 			return roster, err
 		}
+		stage = "roster_initial"
 		roster, err := load()
 		if err != nil {
 			return err
@@ -158,6 +169,7 @@ func (service Service) observeRetained(ctx context.Context, slug, rootThreadID, 
 		identities := retainedObservationIdentities(roster)
 		teamIdentities := append([][3]string{}, identities...)
 		cwd := filepath.Join(service.Store.workspace, "work", slug)
+		stage = "routes_initial"
 		routes, err := service.Store.retainedObservationRoutes(slug, rootThreadID, roster)
 		if err != nil {
 			return err
@@ -225,10 +237,12 @@ func (service Service) observeRetained(ctx context.Context, slug, rootThreadID, 
 		}
 		currentRoot := rootThreadID
 		for _, route := range routes {
+			stage = "route_identity"
 			state, err := routeState(route)
 			if err != nil {
 				return err
 			}
+			stage = "route_activity"
 			if err := add(route.Address, route.Thread, route.Project, state); err != nil {
 				return err
 			}
@@ -243,6 +257,7 @@ func (service Service) observeRetained(ctx context.Context, slug, rootThreadID, 
 				identities = append(identities, [3]string{route.Address, route.Thread, route.Project})
 			}
 		}
+		stage = "monitor_inventory"
 		monitor, err := service.monitorLifecycle()
 		if err != nil {
 			return err
@@ -255,6 +270,7 @@ func (service Service) observeRetained(ctx context.Context, slug, rootThreadID, 
 			return errors.New("monitor launch, submission or retirement cannot be verified")
 		}
 		for _, thread := range monitorInventory.Threads {
+			stage = "monitor_identity"
 			op, err := monitor.Store.Get(ctx, thread.OperationID)
 			if err != nil {
 				return err
@@ -264,6 +280,7 @@ func (service Service) observeRetained(ctx context.Context, slug, rootThreadID, 
 				return err
 			}
 			address := "monitor:" + thread.OperationID
+			stage = "monitor_activity"
 			if err := add(address, thread.ThreadID, thread.ProjectID, state); err != nil {
 				return err
 			}
@@ -278,22 +295,30 @@ func (service Service) observeRetained(ctx context.Context, slug, rootThreadID, 
 				result.Idle = false
 			}
 		}
+		stage = "active_set"
 		if err := workspacecodex.RequireExactActiveConversations(ctx, service.Client, cwd, currentRoot, active); err != nil {
 			return err
 		}
+		stage = "monitor_final"
 		monitorAgain, err := monitor.Store.Inventory(ctx, slug, rootThreadID)
 		if err != nil || !reflect.DeepEqual(monitorInventory, monitorAgain) {
+			markFailure(err)
 			return errors.New("monitor ownership changed during observation")
 		}
+		stage = "roster_final"
 		after, err := load()
 		if err != nil || !reflect.DeepEqual(teamIdentities, retainedObservationIdentities(after)) {
+			markFailure(err)
 			return errors.New("retained team identity changed during observation")
 		}
+		stage = "routes_final"
 		again, err := service.Store.retainedObservationRoutes(slug, rootThreadID, after)
 		if err != nil || !reflect.DeepEqual(routes, again) {
+			markFailure(err)
 			return errors.New("retained binding changed during observation")
 		}
 		for _, route := range routes {
+			stage = "route_identity_final"
 			state, err := routeState(route)
 			if err != nil {
 				return err
@@ -322,6 +347,7 @@ func (service Service) observeRetained(ctx context.Context, slug, rootThreadID, 
 		return nil
 	})
 	if err != nil {
+		markFailure(err)
 		code := "retained_set_unverified"
 		var transport *codex.TransportError
 		if errors.As(err, &transport) {

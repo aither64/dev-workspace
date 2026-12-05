@@ -18,14 +18,20 @@ import (
 
 type semanticTestClient struct {
 	*testClient
-	tokens       map[string]string
-	failure      string
-	busy         string
-	afterObserve func(string)
-	rootStates   []workspacecodex.ArchiveState
+	tokens         map[string]string
+	failure        string
+	busy           string
+	afterObserve   func(string)
+	rootStates     []workspacecodex.ArchiveState
+	rootFailure    error
+	observeFailure error
+	observed       int
 }
 
 func (client *semanticTestClient) ProveArchivedRootThread(ctx context.Context, id, cwd string) (workspacecodex.ArchiveState, error) {
+	if client.rootFailure != nil {
+		return workspacecodex.ArchiveUnknown, client.rootFailure
+	}
 	if len(client.rootStates) > 0 {
 		value := client.rootStates[0]
 		client.rootStates = client.rootStates[1:]
@@ -34,6 +40,10 @@ func (client *semanticTestClient) ProveArchivedRootThread(ctx context.Context, i
 	return client.ProveArchivedThread(ctx, id, cwd, "")
 }
 func (client *semanticTestClient) ObserveThreadIdentity(_ context.Context, id, cwd, project string, _ workspacecodex.ArchiveState) (workspacecodex.ThreadObservation, error) {
+	client.observed++
+	if client.observeFailure != nil {
+		return workspacecodex.ThreadObservation{}, client.observeFailure
+	}
 	if client.afterObserve != nil {
 		client.afterObserve(id)
 	}
@@ -305,5 +315,93 @@ func TestObserveRetainedUnknownSubmissionAndForeignSourceFailClosed(t *testing.T
 		if !reflect.DeepEqual(options.SourceKinds, workspacecodex.ArchiveDiscoverySourceKinds()) {
 			t.Fatalf("incomplete discovery sources: %#v", options)
 		}
+	}
+}
+
+func TestRetainedObservationSafeFailureBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name, stage, code, cause string
+		observed                 int
+	}{
+		{"ownership", "team_ownership", "retained_set_unverified", "canceled", 0},
+		{"roster", "roster_initial", "retained_set_unverified", "unclassified", 0},
+		{"routes", "routes_initial", "retained_set_unverified", "unclassified", 0},
+		{"native identity", "route_identity", "retained_set_unverified", "deadline", 0},
+		{"native activity", "route_activity", "submission_unverified", "observation", 1},
+		{"monitor", "monitor_inventory", "retained_set_unverified", "unclassified", 3},
+		{"active set", "active_set", "retained_set_unverified", "unclassified", 3},
+		{"final roster", "roster_final", "retained_set_unverified", "unclassified", 3},
+		{"final routes", "routes_final", "retained_set_unverified", "unclassified", 3},
+		{"final identity", "route_identity_final", "retained_set_unverified", "unclassified", 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service, base, members := archivePreflightFixture(t, false)
+			client := &semanticTestClient{testClient: base, tokens: map[string]string{"root-one": "root", members[0].Thread: "one", members[1].Thread: "two"}}
+			service.Client = client
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			secret := "secret-thread token=NEVER_LOG /private/raw-error"
+			switch tc.name {
+			case "ownership":
+				cancel()
+			case "roster":
+				os.WriteFile(service.Store.path("one"), []byte(secret), 0600)
+			case "routes":
+				_, err := service.Store.Update(ctx, "one", "root-one", false, func(r *Roster) error { r.Members[0].State = "creating"; return nil })
+				if err != nil {
+					t.Fatal(err)
+				}
+			case "native identity":
+				client.rootFailure = &codex.TransportError{Err: context.DeadlineExceeded}
+			case "native activity":
+				client.observeFailure = &workspacecodex.ObservationError{Code: "submission_unverified", Message: secret}
+			case "monitor":
+				hash := sha256.Sum256([]byte(service.Store.workspace))
+				dir := filepath.Join(service.Store.stateRoot, "monitor-operations", hex.EncodeToString(hash[:]))
+				os.MkdirAll(dir, 0700)
+				os.WriteFile(filepath.Join(dir, strings.Repeat("1", 32)+".json"), []byte(secret), 0600)
+			case "active set":
+				base.threads = append(base.threads, codex.ThreadMetadata{ID: "foreign", Cwd: base.threads[0].Cwd, Source: "exec"})
+			case "final roster":
+				client.afterObserve = func(id string) {
+					if id == members[1].Thread {
+						_, err := service.Store.Update(ctx, "one", "root-one", false, func(r *Roster) error { r.Members[0].Thread = "changed-thread"; return nil })
+						if err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+			case "final routes":
+				client.afterObserve = func(id string) {
+					if id == members[1].Thread {
+						dir := filepath.Join(service.Store.workspace, "work", "one")
+						os.MkdirAll(dir, 0700)
+						os.WriteFile(filepath.Join(dir, "portal.yml"), []byte("not: [yaml"), 0600)
+					}
+				}
+			case "final identity":
+				client.rootStates = []workspacecodex.ArchiveState{workspacecodex.ArchiveActive, workspacecodex.ArchiveArchived}
+			}
+			got, err := service.ObserveRetained(ctx, "one", "root-one", "target")
+			if err != nil || got.ActivityKnown || got.Idle || got.ActivityToken != "" || got.Failure == nil {
+				t.Fatal("unknown/refusal changed", got, err)
+			}
+			want := workspacecodex.ObservationFailure{Stage: tc.stage, Code: tc.code, Cause: tc.cause}
+			if *got.Failure != want {
+				t.Fatalf("safe tuple=%+v want=%+v", *got.Failure, want)
+			}
+			if client.observed != tc.observed {
+				t.Fatalf("activity calls=%d want=%d", client.observed, tc.observed)
+			}
+			before, _ := json.Marshal(got)
+			got.Failure = nil
+			after, _ := json.Marshal(got)
+			if string(before) != string(after) || strings.Contains(string(before), secret) {
+				t.Fatal("metadata or raw error entered JSON")
+			}
+			if len(base.archives)+len(base.resumes)+len(base.deleted)+len(base.clearedThreads) != 0 {
+				t.Fatal("failure exposure created effects")
+			}
+		})
 	}
 }

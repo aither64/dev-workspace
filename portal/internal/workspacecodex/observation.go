@@ -26,7 +26,70 @@ type ObservationDiagnostic struct {
 	Message  string `json:"message"`
 }
 
-type ObservationError struct{ Code, Message string }
+// ObservationFailure contains only finite process-local diagnostic facts. It
+// carries no cause object or subject identity and is never part of wire JSON.
+type ObservationFailure struct {
+	Stage string `json:"-"`
+	Code  string `json:"-"`
+	Cause string `json:"-"`
+}
+
+type ObservationError struct {
+	Code, Message string
+	failure       ObservationFailure
+}
+
+// ObservationFailureOf reads typed facts without adding error wrapping or
+// changing errors.Is/As. A lost deeper cause remains explicitly unclassified.
+func ObservationFailureOf(err error) ObservationFailure {
+	var observation *ObservationError
+	if errors.As(err, &observation) && observation.failure.Code != "" {
+		return observation.failure
+	}
+	cause := "unclassified"
+	var transport *codex.TransportError
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		cause = "deadline"
+	case errors.Is(err, context.Canceled):
+		cause = "canceled"
+	case errors.As(err, &transport):
+		cause = "transport"
+	case errors.As(err, &observation):
+		cause = "observation"
+	}
+	code := "retained_set_unverified"
+	if observation != nil {
+		code = safeObservationCode(observation.Code)
+	}
+	return ObservationFailure{Code: code, Cause: cause}
+}
+
+func safeObservationCode(code string) string {
+	switch code {
+	case "activity_changed", "archived_idle_unverified", "history_invalid", "history_unavailable",
+		"identity_changed", "identity_invalid", "identity_unverified", "persistence_unverified",
+		"queue_invalid", "queue_unbounded", "queue_unverified", "requests_invalid", "requests_unbounded", "requests_unverified",
+		"retry_unverified", "submission_unverified", "transport_unavailable", "absence_unavailable",
+		"conversation_residue", "loaded_conversation_residue", "loaded_identity_unverified", "submission_residue", "retained_set_unverified", "unclassified":
+		return code
+	default:
+		return "unclassified"
+	}
+}
+
+// ValidObservationFailure excludes arbitrary codes/causes at the log owner.
+// The retained-operation owner separately validates its finite stage names.
+func ValidObservationFailure(f ObservationFailure) bool {
+	if f.Code == "" || safeObservationCode(f.Code) != f.Code {
+		return false
+	}
+	switch f.Cause {
+	case "deadline", "canceled", "transport", "observation", "unclassified":
+		return true
+	}
+	return false
+}
 
 func (e *ObservationError) Error() string { return e.Message }
 
@@ -58,10 +121,15 @@ func observationFailure(code, message string) error {
 // when the observation crosses the Go/Ruby recovery helper boundary.
 func observationReadFailure(err error, code, message string) error {
 	var transport *codex.TransportError
-	if errors.As(err, &transport) {
-		return observationFailure("transport_unavailable", "Conversation transport is temporarily unavailable.")
+	failure := ObservationFailureOf(err)
+	var earlier *ObservationError
+	if !errors.As(err, &earlier) || earlier.failure.Code == "" {
+		failure.Code = safeObservationCode(code)
 	}
-	return observationFailure(code, message)
+	if errors.As(err, &transport) {
+		return &ObservationError{Code: "transport_unavailable", Message: "Conversation transport is temporarily unavailable.", failure: failure}
+	}
+	return &ObservationError{Code: code, Message: message, failure: failure}
 }
 
 func observationID(value string, required bool) bool {

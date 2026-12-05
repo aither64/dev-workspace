@@ -2,11 +2,13 @@ package teamruntime
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
 	"github.com/aither64/codex-web/codex"
 	"github.com/aither64/dev-workspace/portal/internal/monitoroperation"
+	"github.com/aither64/dev-workspace/portal/internal/workspacecodex"
 )
 
 type semanticMonitorClient struct{ *semanticTestClient }
@@ -67,6 +69,33 @@ func TestRetainedObservationIncludesUtilityWithoutRosterAdoption(t *testing.T) {
 	observation, err := service.ObserveRetained(ctx, "one", "root-one", "fixture-target")
 	if err != nil || !observation.ActivityKnown || observation.Idle || len(observation.Subjects) != 4 {
 		t.Fatal("utility was hidden or external effects were treated as idle", observation, err)
+	}
+
+	for _, fault := range []string{"identity", "activity"} {
+		beforeCalls := len(base.archives) + len(base.resumes) + len(base.deleted) + len(base.clearedThreads)
+		if fault == "activity" {
+			client.failure = op.Launch.ThreadID
+		} else {
+			client.afterObserve = func(id string) {
+				if id == members[1].Thread {
+					base.readError = errors.New("secret native response /private/path NEVER_LOG")
+				}
+			}
+		}
+		result, err := service.ObserveRetained(ctx, "one", "root-one", "fixture-target")
+		stage, code, cause := "monitor_identity", "retained_set_unverified", "unclassified"
+		if fault == "activity" {
+			stage, code, cause = "monitor_activity", "submission_unverified", "observation"
+		}
+		if err != nil || result.ActivityKnown || result.Failure == nil || *result.Failure != (workspacecodex.ObservationFailure{Stage: stage, Code: code, Cause: cause}) {
+			t.Fatal("monitor failure metadata changed refusal", result.Failure, err)
+		}
+		if after := len(base.archives) + len(base.resumes) + len(base.deleted) + len(base.clearedThreads); beforeCalls != after {
+			t.Fatal("monitor observation added effects")
+		}
+		client.failure = ""
+		client.afterObserve = nil
+		base.readError = nil
 	}
 	utility := observation.Subjects[3]
 	if utility.Address != "monitor:"+op.ID || utility.ThreadID != op.Launch.ThreadID || utility.ProjectID != op.Launch.ProjectID {
