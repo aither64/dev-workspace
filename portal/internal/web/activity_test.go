@@ -1216,6 +1216,7 @@ func testActivityRetainedMembers(t *testing.T, held bool) {
 	observer := &testActivityObserver{verified: make(chan string, 8), read: make(chan string, 8), stopped: make(chan string, 8)}
 	monitor := &activityMonitor{server: s, observer: observer, workers: make(map[string]activityWorker)}
 	ctx, cancel := context.WithCancel(context.Background())
+	defer func() { cancel(); monitor.wg.Wait() }()
 	if held {
 		s.config.RecoverSessions = true
 		// A held lead must not suppress an explicitly activated member.
@@ -1235,12 +1236,15 @@ func testActivityRetainedMembers(t *testing.T, held bool) {
 	if held {
 		count = 1
 	}
+	// The lead and member share team ownership. One may yield and take the
+	// one-second contention retry; this test checks membership, not scheduling.
+	deadline := time.NewTimer(3 * time.Second)
+	defer deadline.Stop()
 	for range count {
 		select {
 		case id := <-observer.read:
 			seen[id] = true
-		case <-time.After(time.Second):
-			cancel()
+		case <-deadline.C:
 			t.Fatal("missing member observation")
 		}
 	}
