@@ -2128,11 +2128,16 @@ if ARGV.fetch(0)=='held'
  JSON.parse(ENV.fetch('FORK_TEST_LOCK_PATHS')).each do |path|
   File.open(path,File::RDWR) { |f| raise 'callback released runtime/team exclusion early' if f.flock(File::LOCK_EX|File::LOCK_NB) }
  end
+ # The callback owns EX until this subprocess returns. Observe the actual
+ # waiting boundary, then cancel this predispatch attempt so the callback can
+ # finish. The Ruby assignment tests exercise blocking through owner release.
+ waiting=Class.new(StandardError)
+ runner.define_singleton_method(:lifecycle_access_waiting) { |_| raise waiting }
  begin
   runner.team(slug,**options)
   raise 'applied observation admitted assignment while callback owned EX'
- rescue DevSession::SessionBusyError
-  raise 'refused assignment forwarded its message' if File.exist?(trace)
+ rescue waiting
+  raise 'waiting assignment forwarded its message' if File.exist?(trace)
  end
  File.write(trace+'.held',JSON.generate(identity),mode:'w',perm:0600)
 elsif ARGV.fetch(0)=='released'
@@ -2316,7 +2321,7 @@ end
 				if output, err := cmd.CombinedOutput(); err != nil {
 					t.Fatalf("post-release assignment: %v\n%s", err, output)
 				}
-				t.Log("applied and complete projections observed inside final Commit: assignment refused without forwarding; helper joined: same-inode same-ID assignment forwarded once")
+				t.Log("applied and complete projections observed inside final Commit: assignment reached wait boundary without forwarding; helper joined: same-inode same-ID assignment forwarded once")
 			}
 			if fault == "capability-off" || fault == "capability-wrong" {
 				if f.forkRequests != 0 {
