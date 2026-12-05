@@ -369,3 +369,45 @@ func TestResolveReporterRefusesMalformedMixedRosters(t *testing.T) {
 		})
 	}
 }
+
+func TestUnrelatedBindingProjectionDoesNotBlockReporter(t *testing.T) {
+	for _, phase := range []string{"applying", "recovery-required", "applied"} {
+		t.Run(phase, func(t *testing.T) {
+			store, err := NewStore(t.TempDir(), t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			statePath, authorityPath := boundReportingFixture(t, store)
+			reportingFixture(t, store, "other", "other-root", "other-member")
+			data, err := os.ReadFile(statePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var state codexproviders.State
+			if err := json.Unmarshal(data, &state); err != nil {
+				t.Fatal(err)
+			}
+			catalog, err := codexproviders.ReadCatalog(codexproviders.CatalogPath())
+			if err != nil {
+				t.Fatal(err)
+			}
+			state.Operation = &codexproviders.Operation{ID: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", Target: "openai", CatalogDigest: catalog.Digest, Phase: phase, Stage: "restoring-terminals", Strategy: "fork-v1", Session: "bound", Sessions: []string{"bound"}, Roots: map[string]string{"bound": "origin-root"}, Blockers: []string{}}
+			data, _ = json.Marshal(state)
+			if err := os.WriteFile(statePath, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if phase == "applied" {
+				if err := os.Remove(authorityPath); err != nil {
+					t.Fatal(err)
+				}
+			}
+			reporter, err := store.ResolveReporter("other-member")
+			if err != nil || reporter.Slug != "other" {
+				t.Fatal("unrelated projection rejected caller", err)
+			}
+			if _, err := store.ResolveReporter("current-member"); err == nil {
+				t.Fatal("affected caller escaped its own transition/authority fence")
+			}
+		})
+	}
+}

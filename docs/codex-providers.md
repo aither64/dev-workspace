@@ -544,7 +544,11 @@ Existing legacy and `scoped-v1` recovery retain their original engines.
 
 Provider reservations for `fork-v2` apply only to the inventoried sessions,
 including when another session still has an original, unmarked manifest. Team
-commands perform admission for their selected session under its lock.
+commands perform admission for their selected session under its lock. Native
+reporting discovers a caller from committed identities, then checks the matching
+session's runtime authority; another session's pending switch or projection does
+not make that caller inactive. Malformed binding state and ambiguous callers
+still refuse reporting.
 
 A marked session keeps the original manifest root and roster member IDs. Its
 current native IDs come from the strict binding state and matching ready runtime

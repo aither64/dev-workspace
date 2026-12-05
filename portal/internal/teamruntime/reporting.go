@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/aither64/dev-workspace/portal/internal/monitoroperation"
@@ -52,18 +53,29 @@ func (store *Store) ResolveReporter(threadID string) (Reporter, error) {
 		if summary.Archived || summary.Terminal || summary.Codex.ThreadID != roster.RootThreadID {
 			continue
 		}
-		state, authority, err := store.codexBindingContext(summary)
+		state, err := store.codexBindingState(summary)
 		if err != nil {
 			return Reporter{}, err
-		}
-		if state != nil && state.BlocksSession(slug, roster.RootThreadID) {
-			return Reporter{}, errors.New("session binding transition is unfinished")
 		}
 		for _, member := range roster.Members {
 			current := member.Thread
 			if state != nil {
 				if member.State != "ready" || member.RemovedAt != nil || member.RetireIntent != "" {
 					continue
+				}
+				// Discovery uses the committed row only to identify a candidate.
+				// An unrelated session may be between binding commit and runtime
+				// projection; its readiness cannot invalidate this native caller.
+				row, ok := state.Bindings[slug].Conversations[member.Thread]
+				if !ok || row.ThreadID != threadID {
+					continue
+				}
+				if state.BlocksSession(slug, roster.RootThreadID) {
+					return Reporter{}, errors.New("session binding transition is unfinished")
+				}
+				authority, err := session.LoadRuntimeAuthority(filepath.Join(filepath.Dir(summary.Codex.SocketPath), "authority"), slug, store.workspace)
+				if err != nil {
+					return Reporter{}, err
 				}
 				resolved, err := authority.ResolveCodexBinding(summary, *state, member.Address, member.Thread, true)
 				if err != nil {
