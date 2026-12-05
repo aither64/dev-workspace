@@ -451,6 +451,16 @@ and reservation. An unknown owner or unreadable provider authority skips the
 optional save. A terminal operation permits later refreshes; a cancellation
 request alone does not release the baseline.
 
+Complete native histories and their private source snapshots have no aggregate
+byte limit. Conversation growth must not block a provider switch. Pagination,
+JSON validation, private-file ownership, frozen-history comparisons and retry
+identity checks still apply; control records and individual RPC replies retain
+their separate limits. Capture still needs enough memory and disk for the full
+snapshot and fails without truncating history if those resources are exhausted.
+The snapshot format is unchanged. Older packages with a 16 MiB snapshot limit
+cannot recover larger snapshots; retain a compatible forward package and the
+original operation until recovery finishes.
+
 After capture, the reserve callback records and pauses only affected lead
 terminal panes while Go retains the runtime and team locks. After its one respawn, it
 observes shell completion for up to two seconds, checking the exact session and

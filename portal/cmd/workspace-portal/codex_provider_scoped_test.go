@@ -2480,3 +2480,76 @@ end
 		})
 	}
 }
+
+// Exercise pagination and both persistence directions beyond the former 16 MiB
+// ceiling. No history may be truncated to make a provider switch fit.
+func TestProviderForkLargeHistorySnapshot(t *testing.T) {
+	const pages = 17
+	payload := strings.Repeat("x", 1<<20)
+	socket := threadCommandAppServer(t, func(connection *websocket.Conn) error {
+		if err := threadCommandHandshake(connection); err != nil {
+			return err
+		}
+		for {
+			request, err := threadCommandReadObject(connection)
+			if err != nil {
+				return nil
+			}
+			method, _ := request["method"].(string)
+			params, _ := request["params"].(map[string]any)
+			var result any
+			switch method {
+			case "thread/turns/list":
+				result = map[string]any{"data": []any{}}
+			case "thread/items/list":
+				n := 0
+				if cursor, ok := params["cursor"].(string); ok {
+					if _, err := fmt.Sscanf(cursor, "page-%d", &n); err != nil {
+						return err
+					}
+				}
+				page := map[string]any{"data": []any{map[string]any{"id": fmt.Sprintf("item-%d", n), "type": "agentMessage", "text": payload}}}
+				if n+1 < pages {
+					page["nextCursor"] = fmt.Sprintf("page-%d", n+1)
+				}
+				result = page
+			default:
+				return fmt.Errorf("unexpected large-history request %s", method)
+			}
+			if err := threadCommandWriteObject(connection, map[string]any{"id": request["id"], "result": result}); err != nil {
+				return err
+			}
+		}
+	})
+	client := &workspacecodex.Client{Client: codex.NewWithOptions(socket, codex.ClientOptions{})}
+	defer client.Close()
+	history, err := readProviderForkHistory(context.Background(), client, "large-thread")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(history.Items) != pages {
+		t.Fatalf("history truncated: %d items", len(history.Items))
+	}
+	source := providerForkSnapshot{Participants: []providerForkSource{{History: history}}}
+	path := filepath.Join(t.TempDir(), "source.json")
+	if err := providerAtomicJSONLimit(path, source, 0); err != nil {
+		t.Fatal(err)
+	}
+	var saved providerForkSnapshot
+	data, err := readProviderForkJSONLimit(path, &saved, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) <= 16<<20 || !reflect.DeepEqual(saved, source) {
+		t.Fatal("large snapshot changed during persistence")
+	}
+	if _, err := readProviderForkJSON(path, &saved); err == nil {
+		t.Fatal("control record limit was removed")
+	}
+	if err := os.Chmod(path, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readProviderForkJSONLimit(path, &saved, 0); err == nil {
+		t.Fatal("public source snapshot accepted")
+	}
+}

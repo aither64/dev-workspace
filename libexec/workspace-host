@@ -2832,11 +2832,11 @@ module DevWorkspaceHost
     def read_private_json_file!(path, label, maximum:)
       stat = File.stat(path)
       unless stat.file? && stat.uid == Process.euid &&
-             (stat.mode & 0o777) == 0o600 && stat.size <= maximum
+             (stat.mode & 0o777) == 0o600 && (!maximum || stat.size <= maximum)
         raise Error, "#{label} is not a private bounded regular file: #{path}"
       end
-      data = File.binread(path, maximum + 1) || ''
-      raise Error, "#{label} exceeds its size limit: #{path}" if data.bytesize > maximum
+      data = File.binread(path, maximum && maximum + 1) || ''
+      raise Error, "#{label} exceeds its size limit: #{path}" if maximum && data.bytesize > maximum
 
       data
     end

@@ -235,7 +235,7 @@ module DevWorkspaceHost
           return unless current && current['id'] == operation['id'] && current['phase'] == 'canceled' && current['snapshot']
           path = current.fetch('snapshot')
           return unless File.exist?(path + '.terminals')
-          raw = read_private_json_file!(path, 'fork source proof', maximum: ProviderBindings::EVIDENCE_LIMIT)
+          raw = read_private_json_file!(path, 'fork source proof', maximum: nil)
           source, = provider_fork_proof(entry, current.fetch('id'), path, Digest::SHA256.hexdigest(raw))
           journal, = provider_fork_journal(entry, current.fetch('id'), source, Digest::SHA256.hexdigest(raw))
           raise Error, 'canceled fork has unresolved native intent' unless journal['participants'].all? { |p| p['state'] == 'not-attempted' } &&
@@ -311,11 +311,12 @@ module DevWorkspaceHost
     def provider_fork_proof(entry, operation, path, digest, verified: false)
       expected = File.join(provider_directory(entry), "#{operation}.snapshot.json") + (verified ? '.verified' : '')
       raise Error, 'fork proof identity changed' unless operation.match?(PROVIDER_OPERATION_ID) && path == expected && digest.match?(SHA256_HEX)
-      raw = read_private_json_file!(path, 'fork source proof', maximum: ProviderBindings::EVIDENCE_LIMIT)
+      maximum = verified ? ProviderBindings::EVIDENCE_LIMIT : nil
+      raw = read_private_json_file!(path, 'fork source proof', maximum:)
       raise Error, 'fork proof digest changed' unless Digest::SHA256.hexdigest(raw) == digest
       fields = %w[schema strategy operationId workspace root socket catalogDigest sourcePackage]
       fields += verified ? %w[sourceSnapshotDigest proofs] : %w[previousStateDigest state selection sessions socketIdentity rosters participants]
-      proof = ProviderBindings.parse(raw, ProviderBindings::EVIDENCE_LIMIT, Hash)
+      proof = ProviderBindings.parse(raw, maximum, Hash)
       fields += %w[origins unchanged].select { |key| proof.key?(key) } if !verified && proof['strategy'] == 'fork-v2'
       raise Error, 'fork proof fields changed' unless proof.keys.sort == fields.sort
       raise Error, 'fork proof ownership changed' unless ProviderBindings.fork_strategy?(proof['strategy']) && proof['schema'] == ProviderBindings.fork_format(proof['strategy']) &&
@@ -359,7 +360,7 @@ module DevWorkspaceHost
       raise Error, 'fork startup has no saved reservation' unless ProviderBindings.fork_strategy?(operation['strategy']) &&
         (%w[applying recovery-required].include?(operation['phase']) || completed)
       path = operation.fetch('snapshot')
-      raw = read_private_json_file!(path, 'fork source proof', maximum: ProviderBindings::EVIDENCE_LIMIT)
+      raw = read_private_json_file!(path, 'fork source proof', maximum: nil)
       source, = provider_fork_proof(entry, operation.fetch('id'), path, Digest::SHA256.hexdigest(raw))
       provider_fork_operation!(state, source)
       raise Error, 'fork startup receipt changed' unless state.fetch('receipts', {})[operation['id']] ==
@@ -780,7 +781,7 @@ module DevWorkspaceHost
         pending = provider_locked(entry) { provider_state(entry)['operation'] }
         if pending && action == 'cancel' && pending['id'] == argv.first && ProviderBindings.fork_strategy?(pending['strategy']) && pending['phase'] != 'waiting' && provider_scoped_cancelable?(pending)
           path = pending.fetch('snapshot')
-          raw = read_private_json_file!(path, 'fork source proof', maximum: ProviderBindings::EVIDENCE_LIMIT)
+          raw = read_private_json_file!(path, 'fork source proof', maximum: nil)
           provider_fork_cancel(entry, pending.fetch('id'), path, Digest::SHA256.hexdigest(raw))
           next
         end
@@ -895,7 +896,7 @@ module DevWorkspaceHost
             elsif ProviderBindings.fork_strategy?(state.dig('operation', 'strategy')) && state.dig('operation', 'phase') == 'recovery-required' && state.dig('operation', 'stage') == 'preparing'
               operation = state.fetch('operation')
               path = operation.fetch('snapshot')
-              raw = read_private_json_file!(path, 'fork source proof', maximum: ProviderBindings::EVIDENCE_LIMIT)
+              raw = read_private_json_file!(path, 'fork source proof', maximum: nil)
               source, = provider_fork_proof(entry, operation.fetch('id'), path, Digest::SHA256.hexdigest(raw))
               provider_fork_operation!(state, source)
               journal, = provider_fork_journal(entry, operation.fetch('id'), source, Digest::SHA256.hexdigest(raw))

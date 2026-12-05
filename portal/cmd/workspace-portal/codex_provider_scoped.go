@@ -641,7 +641,7 @@ func captureProviderFork(ctx context.Context, client *workspacecodex.Client, pat
 		if err := recheckProviderForkScope(ctx, client, source, stateRoot, authority, verify, source.SocketIdentity, "capture"); err != nil {
 			return err
 		}
-		return providerAtomicJSON(path, source)
+		return providerAtomicJSONLimit(path, source, 0)
 	})
 }
 
@@ -1002,7 +1002,7 @@ func providerForkCommand(ctx context.Context, client *workspacecodex.Client, pat
 		return err
 	}
 	var source providerForkSnapshot
-	if _, err := readProviderForkJSON(path, &source); err != nil {
+	if _, err := readProviderForkJSONLimit(path, &source, 0); err != nil {
 		return err
 	}
 	if source.Root != workspace || source.Socket != socket || source.OperationID != operation || source.State.Operation == nil || source.State.Operation.Target != target {
@@ -1062,11 +1062,17 @@ func providerForkCommand(ctx context.Context, client *workspacecodex.Client, pat
 }
 
 func readProviderForkJSON(path string, out any) ([]byte, error) {
+	return readProviderForkJSONLimit(path, out, 16<<20)
+}
+
+// A zero maximum is reserved for private source snapshots containing complete
+// native histories. Their size grows with ordinary conversation use.
+func readProviderForkJSONLimit(path string, out any, maximum int64) ([]byte, error) {
 	info, err := os.Lstat(path)
 	if err != nil {
 		return nil, err
 	}
-	if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() > 16<<20 {
+	if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || (maximum > 0 && info.Size() > maximum) {
 		return nil, errors.New("fork record is not private and bounded")
 	}
 	data, err := os.ReadFile(path)
@@ -1086,7 +1092,6 @@ func readProviderForkJSON(path string, out any) ([]byte, error) {
 
 func readProviderForkHistory(ctx context.Context, client *workspacecodex.Client, thread string) (providerForkHistory, error) {
 	result := providerForkHistory{Turns: []json.RawMessage{}, Items: []json.RawMessage{}}
-	bytesRead := 0
 	for _, method := range []string{"thread/turns/list", "thread/items/list"} {
 		cursor := ""
 		seen := map[string]bool{}
@@ -1109,10 +1114,6 @@ func readProviderForkHistory(ctx context.Context, client *workspacecodex.Client,
 				return result, errors.New("fork history page is absent")
 			}
 			for _, raw := range *page.Data {
-				bytesRead += len(raw)
-				if bytesRead > 16<<20 {
-					return result, errors.New("fork history exceeds snapshot bounds")
-				}
 				var value any
 				d := json.NewDecoder(bytes.NewReader(raw))
 				d.UseNumber()
@@ -1546,7 +1547,7 @@ func verifyProviderForkChild(ctx context.Context, client *workspacecodex.Client,
 // operation/digest-bound; the private command retains its selected package owner.
 func runProviderFork(ctx context.Context, client *workspacecodex.Client, path, stateRoot, authority string, catalog codexproviders.Catalog, callbacks providerForkCallbacks) (resultErr error) {
 	var source providerForkSnapshot
-	sourceBytes, err := readProviderForkJSON(path, &source)
+	sourceBytes, err := readProviderForkJSONLimit(path, &source, 0)
 	if err != nil {
 		return err
 	}
@@ -2200,11 +2201,15 @@ func (e *scopedProviderFailure) Error() string { return e.Err.Error() }
 func (e *scopedProviderFailure) Unwrap() error { return e.Err }
 
 func providerAtomicJSON(path string, value any) error {
+	return providerAtomicJSONLimit(path, value, 16<<20)
+}
+
+func providerAtomicJSONLimit(path string, value any, maximum int) error {
 	data, err := json.Marshal(value)
 	if err != nil {
 		return err
 	}
-	if len(data) > 16*1024*1024 {
+	if maximum > 0 && len(data) > maximum {
 		return errors.New("provider snapshot exceeds bounds")
 	}
 	file, err := os.CreateTemp(filepath.Dir(path), ".provider-*")

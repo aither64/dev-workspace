@@ -80,7 +80,7 @@ module DevWorkspaceHost
     end
 
     def parse(data, maximum, specification)
-      refuse!('binding JSON exceeds bounds or invalid UTF-8') unless data.is_a?(String) && data.bytesize <= maximum && data.dup.force_encoding(Encoding::UTF_8).valid_encoding?
+      refuse!('binding JSON exceeds bounds or invalid UTF-8') unless data.is_a?(String) && (!maximum || data.bytesize <= maximum) && data.dup.force_encoding(Encoding::UTF_8).valid_encoding?
       value = JSON.parse(data, object_class: UniqueObject, max_nesting: 64, create_additions: false)
       shape!(value, specification)
       value

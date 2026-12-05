@@ -314,6 +314,20 @@ class WorkspaceHostTest
     end
   end
 
+  def test_fork_source_proof_accepts_complete_large_history
+    with_fork_provider(version: 2) do |host, entry, operation, path, _, source|
+      source['participants'][0]['history'] = {'turns' => [], 'items' => [{'id' => 'large-item', 'text' => 'x' * (17 * 1024 * 1024)}]}
+      bytes = JSON.generate(source)
+      host.send(:atomic_private_file, path, bytes)
+      digest = Digest::SHA256.hexdigest(bytes)
+      restored, = host.send(:provider_fork_proof, entry, operation, path, digest)
+      assert_equal source, restored
+      assert_raises(DevWorkspaceHost::Error) { host.send(:provider_fork_proof, entry, operation, path, '0' * 64) }
+      File.chmod(0644, path)
+      assert_raises(DevWorkspaceHost::Error) { host.send(:provider_fork_proof, entry, operation, path, digest) }
+    end
+  end
+
   def with_fork_provider(version: 1, selection_only: false)
     with_scoped_provider_host(host_class: ForkProviderTestHost) do |host, entry|
       operation = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
