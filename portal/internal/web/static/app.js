@@ -2202,10 +2202,11 @@
       const catalog = providers?.state().catalog;
       const activeLabel = catalog?.providers.find(provider => provider.id === catalog.active)?.label;
       const providerLabel = limitsPanel.querySelector("[data-limits-provider]");
+      const nativeOverview = Boolean(slug && limitsPanel.dataset.nativeControls === "true");
       providerLabel.textContent = snapshot?.provider?.label || activeLabel || "";
-      providerLabel.hidden = Boolean(catalog || slug);
+      providerLabel.hidden = Boolean(catalog || nativeOverview);
       content.replaceChildren();
-      content.hidden = Boolean(catalog || slug);
+      content.hidden = Boolean(catalog || nativeOverview);
       const windows = snapshot?.windows || [];
       const summaries = renderLimitWindows(content, windows);
       if (snapshot?.providerInfo?.accountRef) {

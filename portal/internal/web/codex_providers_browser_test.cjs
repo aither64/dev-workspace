@@ -603,7 +603,7 @@ test("scoped credits reach both real renderers without losing zero or availabili
     const details=control(),content=control(),provider=control(),toggle=control();toggle.hidden=false;
     let context;
     context={...(await import(moduleURL)),details,content,toggle,compactLabel:control(),compactValue:control(),slug:"fixture",providers:{state:()=>({catalog,snapshot:context.limitsSnapshot,selected:"route"})},resetAction:null,limitsSnapshot:null,
-      document:{createElement:control},limitsPanel:{querySelector:()=>provider},resetDetailContext:()=>"fixture-context"};
+      document:{createElement:control},limitsPanel:{dataset:{nativeControls:"true"},querySelector:()=>provider},resetDetailContext:()=>"fixture-context"};
     const api=vm.runInNewContext(slice("    const creditFormatter = ","    const openDetails = ")+
       slice("    const renderAccountDetails = ","    const content = ")+
       slice("    const formatLimitDate = ","    const notice = ")+"\n({render:s=>{limitsSnapshot=s;renderLimits(s,false);renderAccountDetails();}})",context);
@@ -618,6 +618,18 @@ test("scoped credits reach both real renderers without losing zero or availabili
     info={...info,usage:{state:"unavailable",reason:"usage_unavailable"}};
     await reader.refresh(true);assert.equal(snapshot.credits,undefined);assert.match(details.textContent,/Usage is unavailable/);assert(!/credit/i.test(details.textContent));
     assert(!content.textContent.includes("0 credits"));reader.pause();
+  }
+  {
+    const details=control(),content=control(),provider=control(),toggle=control();
+    const context={...(await import(moduleURL)),details,content,toggle,compactLabel:control(),compactValue:control(),slug:"fixture",providers:null,resetAction:null,limitsSnapshot:null,
+      document:{createElement:control},limitsPanel:{dataset:{nativeControls:"false"},querySelector:()=>provider},resetDetailContext:()=>"fixture-context"};
+    const api=vm.runInNewContext(slice("    const creditFormatter = ","    const openDetails = ")+
+      slice("    const renderAccountDetails = ","    const content = ")+
+      slice("    const formatLimitDate = ","    const notice = ")+"\n({render:s=>{limitsSnapshot=s;renderLimits(s,false);}})",context);
+    api.render({provider:{id:"pi",label:"Pi provider"},providerInfo:{usage:{state:"unavailable"}},windows:[]});
+    assert.equal(provider.hidden,false,"Pi provider label was hidden without a native provider overview");
+    assert.equal(content.hidden,false,"Pi provider usage was hidden without a native provider overview");
+    assert.equal(provider.textContent,"Pi provider");assert.match(content.textContent,/Usage is unavailable/);
   }
 });
 
