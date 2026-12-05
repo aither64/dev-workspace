@@ -28,6 +28,26 @@ type semanticTestClient struct {
 	observed       int
 }
 
+type semanticOriginTestClient struct {
+	*memberOriginTestClient
+	tokens       map[string]string
+	failure      string
+	busy         string
+	afterObserve func(string)
+	observed     int
+}
+
+func (client *semanticOriginTestClient) ObserveThreadIdentity(_ context.Context, id, cwd, project string, _ workspacecodex.ArchiveState) (workspacecodex.ThreadObservation, error) {
+	client.observed++
+	if client.afterObserve != nil {
+		client.afterObserve(id)
+	}
+	if id == client.failure {
+		return workspacecodex.ThreadObservation{}, &workspacecodex.ObservationError{Code: "submission_unverified", Message: "opaque failure"}
+	}
+	return workspacecodex.ThreadObservation{Schema: 1, ThreadID: id, Cwd: cwd, ActivityKnown: true, Idle: id != client.busy, ActivityToken: client.tokens[id], Diagnostics: []workspacecodex.ObservationDiagnostic{}}, nil
+}
+
 func (client *semanticTestClient) ProveArchivedRootThread(ctx context.Context, id, cwd string) (workspacecodex.ArchiveState, error) {
 	if client.rootFailure != nil {
 		return workspacecodex.ArchiveUnknown, client.rootFailure
@@ -133,14 +153,146 @@ func boundLineageFixture(t *testing.T, store *Store, hops int) (string, string) 
 	return statePath, authorityPath
 }
 
+func rewriteBoundEvidence(t *testing.T, statePath, operation string, change func(*codexproviders.BindingEvidence)) {
+	t.Helper()
+	raw, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var state codexproviders.State
+	if err := json.Unmarshal(raw, &state); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(filepath.Dir(statePath), operation+".snapshot.json.evidence")
+	raw, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var evidence codexproviders.BindingEvidence
+	if err := json.Unmarshal(raw, &evidence); err != nil {
+		t.Fatal(err)
+	}
+	change(&evidence)
+	sealed, err := json.Marshal(evidence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(sealed)
+	digest := hex.EncodeToString(sum[:])
+	binding := state.Bindings["bound"]
+	for original, conversation := range binding.Conversations {
+		if conversation.OperationID == operation {
+			conversation.EvidenceDigest = digest
+			binding.Conversations[original] = conversation
+		}
+	}
+	state.Bindings["bound"] = binding
+	encoded, err := json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, sealed, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(statePath, encoded, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestBoundRetainedObservationUsesCurrentAndSealedHistoryOnly(t *testing.T) {
-	for _, fault := range []string{"none", "busy-ancestor", "unknown-ancestor", "foreign-ancestor", "stale-binding", "archived-no-authority", "foreign-unsealed"} {
-		t.Run(fault, func(t *testing.T) {
+	tests := []struct {
+		name  string
+		hops  int
+		fault string
+	}{
+		{"one-hop", 1, "none"},
+		{"two-hop", 2, "none"},
+		{"busy-ancestor", 2, "busy-ancestor"},
+		{"unknown-ancestor", 2, "unknown-ancestor"},
+		{"foreign-ancestor", 2, "foreign-ancestor"},
+		{"stale-binding", 2, "stale-binding"},
+		{"final-parent-evidence-drift", 2, "final-parent-evidence-drift"},
+		{"missing-parent-evidence", 2, "missing-parent-evidence"},
+		{"unsealed-parent-evidence", 2, "unsealed-parent-evidence"},
+		{"wrong-parent", 2, "wrong-parent"},
+		{"mismatched-key", 2, "mismatched-key"},
+		{"ambiguous-evidence", 2, "ambiguous-evidence"},
+		{"original-key-mismatch", 2, "original-key-mismatch"},
+		{"retired-current", 2, "retired-current"},
+		{"archived-no-authority", 2, "archived-no-authority"},
+		{"foreign-unsealed", 2, "foreign-unsealed"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
 			store, err := NewStore(t.TempDir(), t.TempDir())
 			if err != nil {
 				t.Fatal(err)
 			}
-			statePath, authorityPath := boundLineageFixture(t, store, 2)
+			statePath, authorityPath := boundLineageFixture(t, store, test.hops)
+			latestOperation := "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+			if test.hops == 2 {
+				latestOperation = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+			}
+			switch test.fault {
+			case "missing-parent-evidence":
+				if err := os.Remove(filepath.Join(filepath.Dir(statePath), latestOperation+".snapshot.json.evidence")); err != nil {
+					t.Fatal(err)
+				}
+			case "unsealed-parent-evidence":
+				if err := os.WriteFile(filepath.Join(filepath.Dir(statePath), latestOperation+".snapshot.json.evidence"), []byte("{}"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "wrong-parent":
+				rewriteBoundEvidence(t, statePath, latestOperation, func(evidence *codexproviders.BindingEvidence) {
+					for i := range evidence.Participants {
+						if evidence.Participants[i].Key.Member == "implementer0" {
+							evidence.Participants[i].OldThreadID = "wrong-parent"
+						}
+					}
+				})
+			case "mismatched-key":
+				rewriteBoundEvidence(t, statePath, latestOperation, func(evidence *codexproviders.BindingEvidence) {
+					for i := range evidence.Participants {
+						if evidence.Participants[i].Key.Member == "implementer0" {
+							evidence.Participants[i].Key.Member = "implementer1"
+						}
+					}
+				})
+			case "ambiguous-evidence":
+				rewriteBoundEvidence(t, statePath, latestOperation, func(evidence *codexproviders.BindingEvidence) {
+					for _, participant := range evidence.Participants {
+						if participant.Key.Member == "implementer0" {
+							evidence.Participants = append(evidence.Participants, participant)
+							break
+						}
+					}
+				})
+			case "original-key-mismatch":
+				raw, err := os.ReadFile(statePath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var state codexproviders.State
+				if err := json.Unmarshal(raw, &state); err != nil {
+					t.Fatal(err)
+				}
+				binding := state.Bindings["bound"]
+				conversation := binding.Conversations["origin-member"]
+				conversation.Member = "implementer1"
+				binding.Conversations["origin-member"] = conversation
+				state.Bindings["bound"] = binding
+				raw, _ = json.Marshal(state)
+				if err := os.WriteFile(statePath, raw, 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "retired-current":
+				if _, err := store.Update(context.Background(), "bound", "origin-root", false, func(roster *Roster) error {
+					roster.Members[0].RetireIntent = "remove"
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
 			raw, err := os.ReadFile(statePath)
 			if err != nil {
 				t.Fatal(err)
@@ -153,7 +305,11 @@ func TestBoundRetainedObservationUsesCurrentAndSealedHistoryOnly(t *testing.T) {
 			cwd := filepath.Join(store.workspace, "work", "bound")
 			base := &testClient{archived: map[string]bool{}}
 			tokens := map[string]string{}
-			for _, id := range []string{"current-root", "middle-origin-root", "origin-root", "current-member", "middle-origin-member", "origin-member"} {
+			ids := []string{"current-root", "origin-root", "current-member", "origin-member"}
+			if test.hops == 2 {
+				ids = []string{"current-root", "middle-origin-root", "origin-root", "current-member", "middle-origin-member", "origin-member"}
+			}
+			for _, id := range ids {
 				source := "vscode"
 				var p *string
 				if strings.Contains(id, "member") {
@@ -163,20 +319,25 @@ func TestBoundRetainedObservationUsesCurrentAndSealedHistoryOnly(t *testing.T) {
 				base.threads = append(base.threads, codex.ThreadMetadata{ID: id, Cwd: cwd, Source: source, ProjectID: p})
 				tokens[id] = id + "-token"
 			}
-			client := &semanticTestClient{testClient: base, tokens: tokens}
-			if fault == "busy-ancestor" {
+			parents := map[string]string{"current-member": "origin-member"}
+			if test.hops == 2 {
+				parents = map[string]string{"current-member": "middle-origin-member", "middle-origin-member": "origin-member"}
+			}
+			origin := &memberOriginTestClient{testClient: base, cwd: cwd, project: project, parents: parents}
+			client := &semanticOriginTestClient{memberOriginTestClient: origin, tokens: tokens}
+			if test.fault == "busy-ancestor" {
 				client.busy = "origin-root"
 			}
-			if fault == "unknown-ancestor" {
+			if test.fault == "unknown-ancestor" {
 				client.failure = "middle-origin-member"
 			}
-			if fault == "foreign-ancestor" {
+			if test.fault == "foreign-ancestor" {
 				base.threads[1].Cwd += "-foreign"
 			}
-			if fault == "foreign-unsealed" {
+			if test.fault == "foreign-unsealed" {
 				base.threads = append(base.threads, codex.ThreadMetadata{ID: "unsealed", Cwd: cwd, Source: "exec"})
 			}
-			if fault == "stale-binding" {
+			if test.fault == "stale-binding" {
 				client.afterObserve = func(string) {
 					state.BindingRevision = 4
 					b := state.Bindings["bound"]
@@ -188,7 +349,24 @@ func TestBoundRetainedObservationUsesCurrentAndSealedHistoryOnly(t *testing.T) {
 					}
 				}
 			}
-			if fault == "archived-no-authority" {
+			if test.fault == "final-parent-evidence-drift" {
+				drifted := false
+				client.afterObserve = func(string) {
+					if drifted {
+						return
+					}
+					drifted = true
+					path := filepath.Join(filepath.Dir(statePath), latestOperation+".snapshot.json.evidence")
+					sealed, err := os.ReadFile(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(path, append(sealed, '\n'), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if test.fault == "archived-no-authority" {
 				manifest, err := os.ReadFile(filepath.Join(cwd, "portal.yml"))
 				if err != nil {
 					t.Fatal(err)
@@ -218,23 +396,70 @@ func TestBoundRetainedObservationUsesCurrentAndSealedHistoryOnly(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if fault == "none" || fault == "archived-no-authority" || fault == "busy-ancestor" {
-				if !result.ActivityKnown || len(result.Subjects) != 6 || result.Subjects[0].ThreadID != "current-root" {
+			if test.fault == "none" || test.fault == "archived-no-authority" || test.fault == "busy-ancestor" {
+				wantSubjects := 4
+				if test.hops == 2 {
+					wantSubjects = 6
+				}
+				if !result.ActivityKnown || len(result.Subjects) != wantSubjects || result.Subjects[0].ThreadID != "current-root" {
 					t.Fatal("retained lineage not proved", result)
 				}
-				if result.Idle == (fault == "busy-ancestor") {
+				if result.Idle == (test.fault == "busy-ancestor") {
 					t.Fatal("ancestor activity omitted", result)
 				}
+				want := []string{"fork:current-member:" + parents["current-member"], "fork:current-member:" + parents["current-member"]}
+				if test.fault == "archived-no-authority" {
+					want = nil
+				}
+				if !reflect.DeepEqual(origin.checks, want) {
+					t.Fatal("current route lost sealed parent", origin.checks)
+				}
 			} else if result.ActivityKnown || result.Idle {
-				t.Fatal("unsafe retained proof", fault, result)
+				t.Fatal("unsafe retained proof", test.fault, result)
 			}
 			if len(base.archives) != 0 || len(base.resumes) != 0 || len(base.sends) != 0 {
 				t.Fatal("observation performed native effects", base)
 			}
-			if fault == "archived-no-authority" {
+			if test.fault == "archived-no-authority" {
 				if _, err := store.ResolveConversation("bound", "origin-root", "lead", "origin-root"); err == nil {
 					t.Fatal("archived observation granted execution")
 				}
+			}
+		})
+	}
+}
+
+func TestRetainedObservationIgnoresFrozenForkSourceAsRouteParent(t *testing.T) {
+	for _, native := range []bool{false, true} {
+		t.Run(map[bool]string{false: "provenance-only", true: "native-snapshot"}[native], func(t *testing.T) {
+			store, err := NewStore(t.TempDir(), t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			reportingFixture(t, store, "legacy", "origin-root", "origin-member")
+			if _, err := store.Update(context.Background(), "legacy", "origin-root", false, func(roster *Roster) error {
+				source := &ForkSourceSnapshot{Workspace: store.workspace, Slug: "source", RootThreadID: "source-root", Revision: 1, Digest: strings.Repeat("d", 64), Members: []ForkSourceMember{{Address: "implementer0", Thread: "source-member"}}}
+				if native {
+					source.SourceNativeThreadID = "snapshot-root"
+					source.Members[0].SourceNativeThreadID = "snapshot-member"
+				}
+				roster.ForkSource = source
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			cwd := filepath.Join(store.workspace, "work", "legacy")
+			project := "11111111-1111-1111-1111-111111111111"
+			base := &testClient{threads: []codex.ThreadMetadata{{ID: "origin-root", Cwd: cwd, Source: "vscode"}, {ID: "origin-member", Cwd: cwd, Source: "appServer", ProjectID: &project}}}
+			origin := &memberOriginTestClient{testClient: base, cwd: cwd, project: project, parents: map[string]string{}}
+			client := &semanticOriginTestClient{memberOriginTestClient: origin, tokens: map[string]string{"origin-root": "root-token", "origin-member": "member-token"}}
+			service := Service{Store: store, Client: client, Workspace: store.workspace}
+			result, err := service.ObserveRetained(context.Background(), "legacy", "origin-root", "retained-identity")
+			if err != nil || !result.ActivityKnown || len(result.Subjects) != 2 {
+				t.Fatal("ordinary origin not observed", result, err)
+			}
+			if !reflect.DeepEqual(origin.checks, []string{"fresh:origin-member", "fresh:origin-member"}) || len(base.forkChecks) != 0 {
+				t.Fatal("frozen fork snapshot promoted to route authority", origin.checks, base.forkChecks)
 			}
 		})
 	}

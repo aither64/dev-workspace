@@ -68,6 +68,7 @@ type retainedObservationRoute struct {
 	Address, Member, Thread, Project string
 	History                          bool
 	Binding                          codexproviders.ResolvedBinding
+	parent                           string
 }
 
 func (store *Store) retainedObservationRoutes(slug, root string, roster *Roster) ([]retainedObservationRoute, error) {
@@ -107,6 +108,14 @@ func (store *Store) retainedObservationRoutes(slug, root string, roster *Roster)
 			if err != nil {
 				return nil, err
 			}
+			binding, ok := state.Bindings[slug]
+			if !ok || len(targets) == 0 || targets[0].ThreadID != resolved.ThreadID || targets[0].Provider != resolved.Provider ||
+				resolved.Key.Workspace != store.workspace || resolved.Key.Slug != slug || resolved.Key.RootThreadID != root ||
+				resolved.Key.Member != member.Address || resolved.Key.OriginalThreadID != member.Thread ||
+				resolved.Key.Incarnation != binding.Incarnation || resolved.Revision != binding.Revision || resolved.Socket != state.Socket ||
+				targets[len(targets)-1].ThreadID != member.Thread {
+				return nil, errors.New("retained route binding changed during selection")
+			}
 		}
 		for i, target := range targets {
 			if seen[target.ThreadID] {
@@ -117,7 +126,14 @@ func (store *Store) retainedObservationRoutes(slug, root string, roster *Roster)
 			if i > 0 {
 				address = "history:" + member.Address + ":" + target.ThreadID
 			}
-			routes = append(routes, retainedObservationRoute{Address: address, Member: member.Address, Thread: target.ThreadID, Project: member.ProjectID, History: i > 0, Binding: resolved})
+			parent := ""
+			if i == 0 && member.Address != "lead" && target.ThreadID != member.Thread {
+				if len(targets) < 2 || targets[1].ThreadID == "" || targets[1].ThreadID == target.ThreadID {
+					return nil, errors.New("retained current member has no sealed immediate parent")
+				}
+				parent = targets[1].ThreadID
+			}
+			routes = append(routes, retainedObservationRoute{Address: address, Member: member.Address, Thread: target.ThreadID, Project: member.ProjectID, History: i > 0, Binding: resolved, parent: parent})
 		}
 	}
 	return routes, nil
@@ -183,8 +199,10 @@ func (service Service) observeRetained(ctx context.Context, slug, rootThreadID, 
 			if !route.History {
 				for _, member := range roster.Members {
 					if member.Address == route.Member {
+						// Selecting a provider child must retain the sealed parent
+						// proof; replacing Thread alone makes it look original.
 						member.Thread = route.Thread
-						archived, err := service.retainedMemberArchiveState(ctx, member, cwd)
+						archived, err := service.retainedMemberArchiveState(ctx, member, cwd, route.parent)
 						if err != nil {
 							return workspacecodex.ArchiveUnknown, err
 						}

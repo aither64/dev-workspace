@@ -2271,7 +2271,7 @@ func (service Service) RequireArchiveIdentitiesAll(ctx context.Context, slug, ro
 				if row == nil || row.ProjectID != route.Project {
 					return errors.New("retained member original identity changed")
 				}
-				if _, err := service.retainedNativeMemberArchiveState(ctx, slug, rootThreadID, *row, route.Thread, cwd); err != nil {
+				if _, err := service.retainedNativeMemberArchiveState(ctx, slug, rootThreadID, *row, route.Thread, cwd, route.parent); err != nil {
 					return fmt.Errorf("verify retained %s identity: %w", route.Address, err)
 				}
 			}
@@ -2312,7 +2312,7 @@ func (service Service) RequireArchiveIdentitiesAll(ctx context.Context, slug, ro
 			if member.State == "removed" {
 				continue
 			}
-			if _, err := service.retainedMemberArchiveState(ctx, member, cwd); err != nil {
+			if _, err := service.retainedMemberArchiveState(ctx, member, cwd, ""); err != nil {
 				return fmt.Errorf("verify retained %s identity: %w", member.Address, err)
 			}
 		}
@@ -2371,7 +2371,7 @@ func (service Service) RequireArchiveReadyAll(ctx context.Context, slug, rootThr
 			if member.State == "removed" {
 				continue
 			}
-			archived, err := service.retainedNativeMemberArchiveState(ctx, slug, rootThreadID, member, native[member.Address], cwd)
+			archived, err := service.retainedNativeMemberArchiveState(ctx, slug, rootThreadID, member, native[member.Address], cwd, "")
 			if err != nil {
 				return fmt.Errorf("verify retained %s: %w", member.Address, err)
 			}
@@ -2385,7 +2385,7 @@ func (service Service) RequireArchiveReadyAll(ctx context.Context, slug, rootThr
 			if err := service.Client.RequireArchiveThreadIdle(ctx, native[member.Address], cwd, state); err != nil {
 				return fmt.Errorf("member %s is not idle: %w", member.Address, err)
 			}
-			again, err := service.retainedNativeMemberArchiveState(ctx, slug, rootThreadID, member, native[member.Address], cwd)
+			again, err := service.retainedNativeMemberArchiveState(ctx, slug, rootThreadID, member, native[member.Address], cwd, "")
 			if err != nil {
 				return fmt.Errorf("recheck retained %s: %w", member.Address, err)
 			}
@@ -2651,7 +2651,7 @@ func (service Service) archiveAllLocked(ctx context.Context, slug, rootThreadID 
 				continue
 			}
 			if member.State == "archived" {
-				if _, err := service.retainedNativeMemberArchiveState(ctx, slug, rootThreadID, member, native[member.Address], cwd); err != nil {
+				if _, err := service.retainedNativeMemberArchiveState(ctx, slug, rootThreadID, member, native[member.Address], cwd, ""); err != nil {
 					return fmt.Errorf("verify retired %s: %w", member.Address, err)
 				}
 				if err := service.Client.RequireSubmissionAttemptsResolved(ctx, native[member.Address]); err != nil {
@@ -2659,7 +2659,7 @@ func (service Service) archiveAllLocked(ctx context.Context, slug, rootThreadID 
 				}
 				continue
 			}
-			if _, err := service.retainedNativeMemberArchiveState(ctx, slug, rootThreadID, member, native[member.Address], cwd); err != nil {
+			if _, err := service.retainedNativeMemberArchiveState(ctx, slug, rootThreadID, member, native[member.Address], cwd, ""); err != nil {
 				return fmt.Errorf("verify retained %s: %w", member.Address, err)
 			}
 		}
@@ -2728,7 +2728,7 @@ func (service Service) archiveAllLocked(ctx context.Context, slug, rootThreadID 
 		}
 		archivedMembers[member.Address] = archived
 		if retainedOnly && !force && !archived {
-			if _, err := service.retainedNativeMemberArchiveState(ctx, slug, rootThreadID, member, native[member.Address], cwd); err != nil {
+			if _, err := service.retainedNativeMemberArchiveState(ctx, slug, rootThreadID, member, native[member.Address], cwd, ""); err != nil {
 				return fmt.Errorf("recheck retained %s: %w", member.Address, err)
 			}
 		}
@@ -2770,7 +2770,7 @@ func (service Service) archiveAllLocked(ctx context.Context, slug, rootThreadID 
 			}
 		}
 		if retainedOnly && !force && !archivedMembers[member.Address] {
-			archived, err := service.retainedNativeMemberArchiveState(ctx, slug, rootThreadID, member, native[member.Address], cwd)
+			archived, err := service.retainedNativeMemberArchiveState(ctx, slug, rootThreadID, member, native[member.Address], cwd, "")
 			if err != nil {
 				return fmt.Errorf("recheck retained %s before archive: %w", member.Address, err)
 			}
@@ -2821,12 +2821,13 @@ func (service Service) memberThreadMaterialized(ctx context.Context, slug, root 
 	return false, errors.New("member target is not in sealed lineage")
 }
 
-// This original-only path needs no selected-target lineage lookup.
-func (service Service) retainedMemberArchiveState(ctx context.Context, member Member, cwd string) (bool, error) {
-	return service.retainedNativeMemberArchiveState(ctx, "", "", member, member.Thread, cwd)
+// An explicit observation parent is already sealed by the route reader; an
+// empty parent preserves the original-only path without another lineage read.
+func (service Service) retainedMemberArchiveState(ctx context.Context, member Member, cwd, parent string) (bool, error) {
+	return service.retainedNativeMemberArchiveState(ctx, "", "", member, member.Thread, cwd, parent)
 }
 
-func (service Service) retainedNativeMemberArchiveState(ctx context.Context, slug, rootThreadID string, member Member, native, cwd string) (bool, error) {
+func (service Service) retainedNativeMemberArchiveState(ctx context.Context, slug, rootThreadID string, member Member, native, cwd, parent string) (bool, error) {
 	if member.Thread == "" || native == "" || member.RetireIntent != "" ||
 		(member.State != "ready" && member.State != "archived") {
 		return false, errors.New("member has no stable retained thread identity")
@@ -2847,8 +2848,13 @@ func (service Service) retainedNativeMemberArchiveState(ctx context.Context, slu
 	if state != workspacecodex.ArchiveActive {
 		return false, errors.New("retained member is not a materialized active thread")
 	}
-	if member.ProjectID != "" {
-		materialized, err := service.memberThreadMaterialized(ctx, slug, rootThreadID, member, native, cwd)
+	if parent != "" || member.ProjectID != "" {
+		var materialized bool
+		if parent != "" {
+			materialized, err = service.Client.ForkedHeadlessThreadMaterialized(ctx, native, cwd, parent)
+		} else {
+			materialized, err = service.memberThreadMaterialized(ctx, slug, rootThreadID, member, native, cwd)
+		}
 		if err != nil {
 			return false, fmt.Errorf("retained member is not materialized: %w", err)
 		}
@@ -2977,7 +2983,7 @@ func (service Service) reviveAllLocked(ctx context.Context, slug, rootThreadID s
 			continue
 		}
 		if captured {
-			if _, err := service.retainedNativeMemberArchiveState(ctx, slug, rootThreadID, member, native[member.Address], cwd); err != nil {
+			if _, err := service.retainedNativeMemberArchiveState(ctx, slug, rootThreadID, member, native[member.Address], cwd, ""); err != nil {
 				return fmt.Errorf("prove retained revive %s: %w", member.Address, err)
 			}
 		}
