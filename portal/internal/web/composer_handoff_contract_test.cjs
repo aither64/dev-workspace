@@ -33,6 +33,7 @@ function fixture(attachmentIds = [], saved = storage(), retained = {}) {
     piAttemptReady: () => !context.piBackend || context.piReady,
     composerUploadReady: true, liveSettingsSaving: false, threadActive: true, messageDispatchInFlight: false, planImplementationInFlight: false, messageDispatcher: null,
     document: {hidden: false,dispatchEvent(){}},CustomEvent:class{},piWorkflows:null,resetMode(){},
+    selectedMemberProviderID:"",bindSelectedMemberProviderRoute(){context.selectedMemberProviderID="";return true;},
     requestInputDrafts:new Map(),promptStatuses:new Map(),answeredOffers:new Set(),transcriptHistory:null,piLiveEntries:[],historyError:"",historyFailure:null,
     navigator: {onLine: true}, pageReads: {paused: false}, dispatchReadReady: true,
     retryFailedMessage: null, discardFailedMessage: null, dropPendingMessage: null, replaceFailedWithDraft: null, enqueueMessageCopy: null, confirm: () => true, failedMessageDrafts: new Map(),
@@ -443,7 +444,11 @@ if (require.main === module) (async () => {
     const id=randomUUID(), original={id,message:"Original pending input",action:"send",context:"",state:"unknown",attachmentIds:[]};
     const pending=fixture([],storage(),{records:new Map([[id,original]])});
     const beforeRecords=json([...pending.records]),beforePending=json([...pending.pendingMessages]),beforeStorage=json([...pending.saved.values]);
-    if(drift==="thread")pending.context.observeThread({threadId:"provider-current-child"});
+    if(drift==="thread") {
+      pending.context.selectedMemberProviderID="provider-before-drift";
+      pending.context.observeThread({threadId:"provider-current-child"});
+      assert.equal(pending.context.selectedMemberProviderID,"","thread drift clears the selected-member provider marker");
+    }
     else pending.context.client.isCurrentConversation=()=>false;
     await pending.context.submit(false);await settle();
     assert.equal(pending.calls.length,0,"stale page refuses before any submission or enquiry");
