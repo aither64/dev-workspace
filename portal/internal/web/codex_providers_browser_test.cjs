@@ -591,8 +591,9 @@ test("scoped credits reach both real renderers without losing zero or availabili
     [{hasCredits:false,unlimited:false,balance:null},"No credits",null],
     [undefined,null,null],
   ]) {
-    const details=control(),content=control(),provider=control(),toggle=control();
-    const context={...(await import(moduleURL)),details,content,toggle,compactLabel:control(),compactValue:control(),providers:null,resetAction:null,limitsSnapshot:null,
+    const details=control(),content=control(),provider=control(),toggle=control();toggle.hidden=false;
+    let context;
+    context={...(await import(moduleURL)),details,content,toggle,compactLabel:control(),compactValue:control(),providers:{state:()=>({catalog,snapshot:context.limitsSnapshot,selected:"route"})},resetAction:null,limitsSnapshot:null,
       document:{createElement:control},limitsPanel:{querySelector:()=>provider},resetDetailContext:()=>"fixture-context"};
     const api=vm.runInNewContext(slice("    const creditFormatter = ","    const openDetails = ")+
       slice("    const renderAccountDetails = ","    const content = ")+
@@ -601,6 +602,7 @@ test("scoped credits reach both real renderers without losing zero or availabili
     let snapshot;
     const reader=createScopedProviderReader({provider:async()=>info},value=>{snapshot=value;api.render(value);},{threadId:"member",isCurrent:()=>true});
     await reader.refresh(); assert.deepEqual(snapshot.credits,credits);
+    assert.equal(toggle.hidden,false,"catalog limits render hid the compact overview opener");
     if(detail)assert(details.textContent.includes(detail));else assert(!/credit/i.test(details.textContent));
     if(compact)assert(content.textContent.includes(compact));else assert(!/credits/i.test(content.textContent));
     info={...info,usage:{state:"unavailable",reason:"usage_unavailable"}};
@@ -688,7 +690,7 @@ test("actual configured provider overview stays stable and keeps selected-member
     insertBefore(child,before){this.children=this.children.filter(value=>value!==child);const at=before?this.children.indexOf(before):-1;if(at<0)this.children.push(child);else this.children.splice(at,0,child);},
     addEventListener(name,fn){this.listeners[name]=fn;},setAttribute(name,value){this[name]=value;},removeAttribute(name){delete this[name];},remove(){this.removed=true;}});
   const container=node(),document={createElement:node};
-  const context={...helpers,document,cardContainer:container,body:{dataset:{sessionObservation:"a".repeat(64)}},content:node(),toggle:node(),
+  const context={...helpers,document,cardContainer:container,body:{dataset:{sessionObservation:"a".repeat(64)},classList:{contains:name=>name==="compact-sidebar"}},content:node(),toggle:node(),
     providerCatalogSnapshot:{session:"one",active:"pool"},slug:"",selectedMember:"",currentThreadId:"",limitsSnapshot:{provider:{id:"openai"}},
     providers:{select(){throw Error("overview must not select a provider");}},formatCreditBalance:value=>value??null};
   const api=vm.runInNewContext(source.slice(stateStart,stateEnd)+source.slice(start,end)+
@@ -699,6 +701,7 @@ test("actual configured provider overview stays stable and keeps selected-member
   ]};
   assert.equal(api.apply({provider:{id:"pool"}},false),true,"global limits snapshot was rejected rather than retained without member authority");
   api.render(state);assert.equal(api.marker(),"");assert.equal(container.children.length,2);
+  assert.equal(context.toggle.hidden,false,"configured provider render hid the compact overview opener");
   assert.equal(container.children[0].children[0].children[1].dataset.selected,"false");assert.equal(container.children[1].children[0].children[1]["aria-hidden"],"true");
   assert.equal(container.children[0].children[4].children[0].textContent,"","empty credit object fabricated a zero value");
   context.slug="one";context.currentThreadId="thread-1";

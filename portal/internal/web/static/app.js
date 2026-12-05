@@ -2206,7 +2206,6 @@
       providerLabel.hidden = Boolean(catalog);
       content.replaceChildren();
       content.hidden = Boolean(catalog);
-      toggle.hidden = Boolean(catalog);
       const windows = snapshot?.windows || [];
       const summaries = renderLimitWindows(content, windows);
       if (snapshot?.providerInfo?.accountRef) {
@@ -2430,7 +2429,7 @@
         nodes.stale.hidden = !nodes.stale.textContent;
         nodes.group.setAttribute("aria-label", label);
       }
-      content.hidden = true; toggle.hidden = true;
+      content.hidden = true;
     };
     providers = createProviderPreview({request, includeCards:true, session:selectedProviderSession(), memberSession:slug || "", memberIdentity:body.dataset.sessionObservation || "", onChange: preview => {
       const catalog = preview.catalog;
