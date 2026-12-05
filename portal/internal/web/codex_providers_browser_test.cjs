@@ -242,6 +242,8 @@ test("provider summaries omit unknown values and retain exact reset qualificatio
   assert.deepEqual(providerUsageSummary({windows:[]}),{known:false,text:"",label:"",urgency:""});
   const usage=providerUsageSummary({windows:[{windowDurationMins:300,usedPercent:35,resetsAt:1900000000},{windowDurationMins:10080,usedPercent:81,resetsAt:2000000000}]});
   assert.equal(usage.remaining,19);assert.equal(usage.window,"Weekly");assert.equal(usage.resetsAt,2000000000);assert.equal(usage.urgency,"warning");
+  const invalidReset=providerUsageSummary({windows:[{windowDurationMins:300,usedPercent:35,resetsAt:Number.MAX_VALUE}]});
+  assert.equal(invalidReset.remaining,65);assert.equal(invalidReset.resetsAt,null);
   assert.equal(providerResetSummary(null).text,"");
   const reset=providerResetSummary({availableCount:2,credits:[{status:"available",resetType:"codexRateLimits",expiresAt:9*86400}]},0);
   assert.equal(reset.text,"2 resets (9d)");assert.match(reset.label,/Earliest reported expiry/);assert.match(reset.label,/incomplete/);
@@ -689,14 +691,19 @@ test("actual configured provider tabs keep stable inspection and selected-member
   container.querySelector=selector=>selector==="[data-provider-tabs]"?tabs:selector==="[data-provider-panels]"?panels:null;
   const writes=[],opened=[],document={activeElement:null,createElement:node};
   const context={...helpers,document,body:{dataset:{sessionObservation:"a".repeat(64)}},limitsPanel:{querySelector:selector=>selector==="[data-provider-cards]"?container:selector==="[data-provider-count-status]"?status:null},content:node(),toggle:node(),
-    providerCatalogSnapshot:{session:"one",active:"pool"},slug:"one",selectedMember:"",currentThreadId:"thread-1",limitsSnapshot:{provider:{id:"openai"}},
+    providerCatalogSnapshot:{session:"one",active:"pool"},slug:"",selectedMember:"",currentThreadId:"",limitsSnapshot:{provider:{id:"openai"}},
     providers:{select:id=>writes.push(id)},openDetails:()=>opened.push(writes.at(-1)),formatCreditBalance:value=>value??null};
   const api=vm.runInNewContext(source.slice(stateStart,stateEnd)+source.slice(start,end)+
     '\n({render:renderProviderCards,apply:applySelectedMemberProvider,marker:()=>selectedMemberProviderID})',context);
   const state={catalog:{session:"one",active:"pool",providers:catalog.providers},selected:"openai",memberCountsState:"known",memberCounts:{counts:{pool:2,openai:1}},cards:[
     {provider:{id:"pool",label:"Pool"},snapshot:{provider:{id:"pool"},metrics:{keyQuotas:[{remaining_value:5,limit_type:"requests",limit_window:"day"}]}}},
-    {provider:{id:"openai",label:"Subscription"},snapshot:{provider:{id:"openai"},windows:[{usedPercent:91,windowDurationMins:300}],credits:{balance:"0"},rateLimitResetCredits:{availableCount:0,credits:null}}},
+    {provider:{id:"openai",label:"Subscription"},snapshot:{provider:{id:"openai"},windows:[{usedPercent:91,windowDurationMins:300,resetsAt:Number.MAX_VALUE}],credits:{balance:"0"},rateLimitResetCredits:{availableCount:0,credits:null}}},
   ]};
+  assert.equal(api.apply({provider:{id:"pool"}},false),true,"global limits snapshot was rejected rather than retained without member authority");
+  api.render(state);assert.equal(api.marker(),"");assert.equal(tabs.children.length,2);
+  assert.doesNotMatch(tabs.children[0]["aria-label"],/Selected member/);assert.doesNotMatch(tabs.children[1]["aria-label"],/Selected member/);
+  assert.equal(panels.children[1].children[0].children.length,2,"unrepresentable reset rendered a reset row");
+  context.slug="one";context.currentThreadId="thread-1";
   assert.equal(api.apply({providerInfo:{threadId:"thread-1"},provider:{id:"openai"}},false),true);
   api.render(state);assert.equal(tabs.children.length,2);assert.equal(panels.children.length,2);const buttons=[...tabs.children];
   assert.match(buttons[0]["aria-label"],/Pool.*2 members/);assert.doesNotMatch(buttons[0]["aria-label"],/Selected member|Session default/);

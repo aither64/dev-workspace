@@ -291,7 +291,7 @@ func (s *Server) providerMemberCounts(ctx context.Context, slug, identity string
 		result.Reason = "generation_changed"
 		return result
 	}
-	generationInput := strings.Join([]string{s.config.PackageRoot, counts.Incarnation, identity, strconv.FormatUint(counts.BindingRevision, 10)}, "\x00")
+	generationInput := strings.Join([]string{s.config.PackageRoot, counts.Incarnation, identity}, "\x00")
 	generationSum := sha256.Sum256([]byte(generationInput))
 	return &providerMemberCountsView{
 		Session: slug, Identity: identity, State: "known", Counts: known,

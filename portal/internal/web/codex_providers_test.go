@@ -3,6 +3,8 @@ package web
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"log"
@@ -157,6 +159,11 @@ func TestProviderMemberCountsOptionalScope(t *testing.T) {
 	var view providerView
 	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &view) != nil || view.MemberCounts == nil || view.MemberCounts.State != "known" || view.MemberCounts.Session != "bound" || view.MemberCounts.Identity != identity || view.MemberCounts.Counts["openai"] != 2 || view.MemberCounts.RosterRevision == "" || view.MemberCounts.BindingRevision != "2" || !messageDigestPattern.MatchString(view.MemberCounts.Generation) {
 		t.Fatalf("member counts = %d %s", response.Code, response.Body.String())
+	}
+	generationInput := strings.Join([]string{fixture.s.config.PackageRoot, fixture.state.Bindings["bound"].Incarnation, identity}, "\x00")
+	generation := sha256.Sum256([]byte(generationInput))
+	if view.MemberCounts.Generation != hex.EncodeToString(generation[:]) {
+		t.Fatalf("member count generation includes revision-varying input: %s", view.MemberCounts.Generation)
 	}
 	store, err := teamruntime.NewStore(fixture.s.config.UserStateRoot, fixture.s.config.Workspace)
 	if err != nil {

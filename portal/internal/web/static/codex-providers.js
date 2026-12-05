@@ -120,13 +120,15 @@ export function createProviderPreview({request, onChange, session = "", memberSe
 }
 
 const windowLabel = minutes => minutes === 10080 ? "Weekly" : minutes === 300 ? "5h" : `${minutes}m`;
+const representableEpochSeconds = value => typeof value === "number" && Number.isFinite(value) &&
+  Number.isFinite(new Date(value * 1000).getTime());
 export function providerUsageSummary(snapshot) {
   const windows = (snapshot?.windows || []).filter(window => typeof window.usedPercent === "number" && Number.isFinite(window.usedPercent));
   if (windows.length) {
     const window = windows.reduce((lowest, value) => value.usedPercent > lowest.usedPercent ? value : lowest);
     const remaining = Math.max(0, Math.min(100, 100 - window.usedPercent));
     return {known:true, text:`${remaining}%`, label:`${windowLabel(window.windowDurationMins)}: ${remaining}% remaining`, remaining,
-      window:windowLabel(window.windowDurationMins), resetsAt:Number.isFinite(window.resetsAt) ? window.resetsAt : null,
+      window:windowLabel(window.windowDurationMins), resetsAt:representableEpochSeconds(window.resetsAt) ? window.resetsAt : null,
       urgency:remaining <= 10 ? "critical" : remaining <= 20 ? "warning" : ""};
   }
   const quota = (snapshot?.metrics?.keyQuotas || []).find(row => typeof row.remaining_value === "number" && Number.isFinite(row.remaining_value));
