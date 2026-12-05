@@ -656,7 +656,8 @@ func TestActivityIdleFloorCancellationAndAdmissionRecheck(t *testing.T) {
 				monitor.invalidateSnapshot("thread-1")
 				ctx, cancel := context.WithCancel(context.Background())
 				defer cancel()
-				admitted := true
+				var admitted atomic.Bool
+				admitted.Store(true)
 				var value codex.ActivitySnapshot
 				var readErr error
 				done := make(chan struct{})
@@ -670,7 +671,7 @@ func TestActivityIdleFloorCancellationAndAdmissionRecheck(t *testing.T) {
 					defer release()
 					defer close(done)
 					value, readErr = monitor.readSnapshotValidated(ctx, "thread-1", false, func() error {
-						if !admitted {
+						if !admitted.Load() {
 							return errors.New("current selection changed")
 						}
 						return nil
@@ -689,7 +690,7 @@ func TestActivityIdleFloorCancellationAndAdmissionRecheck(t *testing.T) {
 				case "cancel":
 					cancel()
 				case "admission":
-					admitted = false
+					admitted.Store(false)
 					time.Sleep(time.Second)
 				case "backoff":
 					monitor.readMu.Lock()

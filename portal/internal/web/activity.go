@@ -529,26 +529,18 @@ func (m *activityMonitor) activityTarget(conversationID string) (codexproviders.
 	if err != nil || summary.Archived {
 		return codexproviders.ResolvedBinding{}, errors.New("activity session is unavailable")
 	}
-	original, member := summary.Codex.ThreadID, "lead"
+	member := "lead"
 	if address != "" {
-		store, err := teamruntime.NewStore(m.server.config.UserStateRoot, m.server.config.Workspace)
-		if err != nil {
-			return codexproviders.ResolvedBinding{}, err
-		}
-		row, err := readyConversationMember(store, slug, summary.Codex.ThreadID, address)
-		if err != nil {
-			return codexproviders.ResolvedBinding{}, err
-		}
-		original, member = row.Thread, address
+		member = address
 	}
-	if summary.Codex.BindingSchema < 3 {
-		return codexproviders.ResolvedBinding{ThreadID: original}, nil
+	if summary.Codex.BindingSchema < 3 && member == "lead" {
+		return codexproviders.ResolvedBinding{ThreadID: summary.Codex.ThreadID}, nil
 	}
 	store, err := teamruntime.NewStore(m.server.config.UserStateRoot, m.server.config.Workspace)
 	if err != nil {
 		return codexproviders.ResolvedBinding{}, err
 	}
-	return store.ResolveConversation(slug, summary.Codex.ThreadID, member, original)
+	return store.ResolveReadyConversation(slug, summary.Codex.ThreadID, member)
 }
 
 func (m *activityMonitor) validateActivityTarget(conversationID, thread string) error {

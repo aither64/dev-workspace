@@ -48,56 +48,25 @@ func (s *Server) recoveryCurrentTarget(slug, root, address string) (string, erro
 	if err != nil || summary.Codex.ThreadID != root {
 		return "", errors.New("recovery origin changed")
 	}
-	original, member := root, "lead"
+	member := "lead"
+	if address != "" {
+		member = address
+	}
 	store, err := teamruntime.NewStore(s.config.UserStateRoot, s.config.Workspace)
 	if err != nil {
 		return "", err
 	}
-	if address != "" {
-		row, err := readyConversationMember(store, slug, root, address)
-		if err != nil {
-			return "", err
-		}
-		original, member = row.Thread, address
-	}
-	if summary.Codex.BindingSchema < 3 {
-		return original, nil
-	}
-	current, err := store.ResolveConversation(slug, root, member, original)
+	current, err := store.ResolveReadyConversation(slug, root, member)
 	return current.ThreadID, err
 }
 
 func (s *Server) requireRecoveryCurrentThread(slug, root, thread string) (string, error) {
-	currentRoot, err := s.recoveryCurrentTarget(slug, root, "")
+	store, err := teamruntime.NewStore(s.config.UserStateRoot, s.config.Workspace)
 	if err != nil {
 		return "", err
 	}
-	if thread == currentRoot {
-		return currentRoot, nil
-	}
-	summary, err := session.Find(s.config.Workspace, slug)
-	if err != nil {
-		return "", err
-	}
-	roster, err := s.loadTeamRoster(summary)
-	if err != nil {
-		return "", err
-	}
-	if roster != nil {
-		for _, member := range roster.Members {
-			if member.State != "ready" || member.RemovedAt != nil || member.RetireIntent != "" {
-				continue
-			}
-			current, err := s.recoveryCurrentTarget(slug, root, member.Address)
-			if err != nil {
-				return "", err
-			}
-			if current == thread {
-				return currentRoot, nil
-			}
-		}
-	}
-	return "", errors.New("recovery target is not current")
+	current, err := store.ResolveCurrentThread(slug, root, thread)
+	return current.ThreadID, err
 }
 
 func (s *Server) recoveryHeld(slug, thread string) bool {

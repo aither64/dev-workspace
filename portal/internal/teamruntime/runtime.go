@@ -815,36 +815,11 @@ func (store *Store) historyConversationTargets(slug, root, member, original stri
 // ResolveConversation grants no roster membership: roots are session anchors,
 // and members must match their exact current ready original roster entry.
 func (store *Store) ResolveConversation(slug, root, member, original string) (codexproviders.ResolvedBinding, error) {
-	summary, err := session.Find(store.workspace, slug)
-	if err != nil || summary.Codex.ThreadID != root {
-		return codexproviders.ResolvedBinding{}, errors.New("conversation origin session changed")
-	}
-	eligible := member == "lead" && original == root
-	if member != "lead" {
-		roster, err := store.Load(slug, root)
-		if err != nil {
-			return codexproviders.ResolvedBinding{}, err
-		}
-		for _, m := range roster.Members {
-			if m.Address == member && m.Thread == original && m.State == "ready" && m.RemovedAt == nil && m.RetireIntent == "" {
-				eligible = true
-			}
-		}
-	}
-	if !eligible {
-		return codexproviders.ResolvedBinding{}, errors.New("conversation member is not current")
-	}
-	state, authority, err := store.codexBindingContext(summary)
+	read, err := store.readCurrentRoutes(slug, root)
 	if err != nil {
 		return codexproviders.ResolvedBinding{}, err
 	}
-	if state == nil {
-		return codexproviders.ResolvedBinding{ThreadID: original}, nil
-	}
-	if state.BlocksSession(slug, root) {
-		return codexproviders.ResolvedBinding{}, errors.New("session binding transition is unfinished")
-	}
-	return authority.ResolveCodexBinding(summary, *state, member, original, true)
+	return read.resolve(member, original)
 }
 
 func (store *Store) path(slug string) string     { return filepath.Join(store.directory, slug+".json") }
