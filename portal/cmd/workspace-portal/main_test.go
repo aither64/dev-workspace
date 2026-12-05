@@ -2423,10 +2423,17 @@ func TestLifecycleCLIArchiveOperandsMatchSavedMode(t *testing.T) {
 		{"complete", "thread/retire", boolPointer(false), true}, {"complete", "thread/retire", boolPointer(true), false},
 		{"complete", "team/archive-explicit", nil, false}, {"archived", "team/archive-retained", nil, false},
 		{"archived", "thread/retire", boolPointer(true), true}, {"archived", "thread/retire", boolPointer(false), false},
+		{"", "team/require-archive-ready", nil, true}, {"", "team/require-archive-identities", nil, true},
+		{"", "thread/retire", boolPointer(false), false}, {"", "team/archive-retained", nil, false},
 	} {
 		t.Run(test.mode+"/"+test.command+fmt.Sprint(test.force != nil && *test.force), func(t *testing.T) {
 			data, _ := json.Marshal(map[string]any{"workspace": workspace, "slug": slug, "operation_id": id, "phase": "tracking_committed", "mode": test.mode, "retained_thread_id": "origin-root"})
-			if err := os.WriteFile(filepath.Join(locks, slug+".archive.json"), data, 0600); err != nil {
+			journalPath := filepath.Join(locks, slug+".archive.json")
+			if test.mode == "" {
+				if err := os.Remove(journalPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+					t.Fatal(err)
+				}
+			} else if err := os.WriteFile(journalPath, data, 0600); err != nil {
 				t.Fatal(err)
 			}
 			reader, writer, err := os.Pipe()

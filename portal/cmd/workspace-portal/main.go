@@ -430,7 +430,10 @@ func admitLifecycleCommand(workspace, stateRoot, authorityDir, slug, socket, nat
 		}
 	} else {
 		explicitQuiesce := operation == "archive" && (nativeCommand == "thread/quiesce-explicit" || nativeCommand == "team/archive-explicit")
-		readOnlyArchive := operation == "archive" && receipt && (nativeCommand == "team/require-archive-ready" || nativeCommand == "team/require-archive-identities")
+		// CLI and automatic archive also prove readiness before creating their
+		// journal. The inherited exclusive parent lock admits these reads;
+		// a browser receipt is optional, but is validated above when present.
+		readOnlyArchive := operation == "archive" && (nativeCommand == "team/require-archive-ready" || nativeCommand == "team/require-archive-identities")
 		if !explicitQuiesce && !readOnlyArchive {
 			return fail(errors.New("lifecycle command has no owning journal phase"))
 		}

@@ -439,6 +439,12 @@ every automatic tier. Automatic archival still requires its normal inactivity,
 hold, ownership, cleanliness, publication and merge proofs. The local receipt makes the transition durable while Git bookkeeping is
 pending. Older synchronous journals retain their saved
 commit requirements.
+
+CLI and automatic archive executors check conversation readiness before writing
+their journal. These read-only helpers inherit the executor's exclusive session
+lock; they do not require a browser receipt. If a browser receipt exists, it must
+still match the operation. Native retirement continues to require its accepted
+journal phase.
 The per-workspace retry timer commits only owned paths under the existing shared
 tracking lock. Each attempt has a 60-second deadline covering lock waits, fetches
 and hooks; fetches also retain their 30-second limit. Timed-out commands receive
