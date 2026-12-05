@@ -452,7 +452,8 @@ optional save. A terminal operation permits later refreshes; a cancellation
 request alone does not release the baseline.
 
 Complete native histories and their private source snapshots have no aggregate
-byte limit. Conversation growth must not block a provider switch. Pagination,
+byte limit, including when the portal reads the frozen activity baseline after
+the switch. Conversation growth must not block a provider switch. Pagination,
 JSON validation, private-file ownership, frozen-history comparisons and retry
 identity checks still apply; control records and individual RPC replies retain
 their separate limits. Capture still needs enough memory and disk for the full

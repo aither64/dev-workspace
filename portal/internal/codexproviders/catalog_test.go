@@ -7,8 +7,39 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
+
+func TestBindingSourceSnapshotPreservesPrivacyAndControlLimits(t *testing.T) {
+	root, name, operation := t.TempDir(), "workspace", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	statePath, err := StatePath(root, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(statePath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(filepath.Dir(statePath), operation+".snapshot.json")
+	large := []byte(strings.Repeat("x", (16<<20)+1))
+	for _, suffix := range []string{"", ".verified"} {
+		if err := os.WriteFile(path+suffix, large, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if data, err := ReadBindingSnapshot(root, name, operation, false); err != nil || len(data) != len(large) {
+		t.Fatal("complete source snapshot was not read", len(data), err)
+	}
+	if _, err := ReadBindingSnapshot(root, name, operation, true); err == nil {
+		t.Fatal("oversized verification record was accepted")
+	}
+	if err := os.Chmod(path, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadBindingSnapshot(root, name, operation, false); err == nil {
+		t.Fatal("nonprivate source snapshot was accepted")
+	}
+}
 
 func TestScopedReservationsPreserveOtherSessionsAndExactRootSelections(t *testing.T) {
 	state := State{Schema: 2, Active: "openai", Sessions: map[string]Selection{"explicit": {Provider: "pool", RootThreadID: "explicit-root"}}, Operation: &Operation{Strategy: "scoped-v1", Session: "one", Phase: "applying"}}

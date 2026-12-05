@@ -293,10 +293,14 @@ func ReadBindingSnapshot(stateRoot, name, operation string, verified bool) ([]by
 		return nil, err
 	}
 	suffix := ".snapshot.json"
+	// Source snapshots contain complete history; only the verification record
+	// has a fixed control-record limit.
+	var maximum int64
 	if verified {
 		suffix += ".verified"
+		maximum = 16 << 20
 	}
-	return readBounded(filepath.Join(filepath.Dir(path), operation+suffix), 16<<20, true)
+	return readBounded(filepath.Join(filepath.Dir(path), operation+suffix), maximum, true)
 }
 
 // validateRoutingState is shared by the offline binding codec and legacy reader.
@@ -406,7 +410,7 @@ func readBounded(path string, max int64, private bool) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !info.Mode().IsRegular() || info.Size() > max || (private && info.Mode().Perm()&0077 != 0) {
+	if !info.Mode().IsRegular() || (max > 0 && info.Size() > max) || (private && info.Mode().Perm()&0077 != 0) {
 		return nil, fmt.Errorf("invalid provider file permissions or size")
 	}
 	f, err := os.Open(path)
@@ -414,6 +418,9 @@ func readBounded(path string, max int64, private bool) ([]byte, error) {
 		return nil, err
 	}
 	defer f.Close()
+	if max == 0 {
+		return io.ReadAll(f)
+	}
 	data, err := readProviderBytes(f, info.Size(), max)
 	if err != nil {
 		return nil, err

@@ -292,7 +292,9 @@ func TestProviderForkActivityFrozenBaselineSurvivesRefreshAndRestart(t *testing.
 	op, inc := "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", strings.Repeat("a", 64)
 	key := codexproviders.BindingKey{Workspace: s.config.Workspace, Slug: "bound", RootThreadID: "origin", Incarnation: inc, Member: "lead", OriginalThreadID: "origin"}
 	baseline := codex.ActivitySnapshot{ThreadID: "origin", Scope: "thread", SentMessages: 3, WorkingMS: 11, CountsComplete: true, CoverageComplete: true}
-	source := map[string]any{"operationId": op, "root": s.config.Workspace, "socket": socket, "participants": []any{map[string]any{"current": codexproviders.CurrentBinding{Key: key}, "thread": map[string]any{"id": "origin"}, "browserRecords": ProviderForkBrowserRecords{ActivityFinal: &baseline}, "history": map[string]any{"turns": []any{}, "items": []any{}}}}}
+	// Activity must read the same complete source snapshot as fork recovery,
+	// including histories larger than the former aggregate limit.
+	source := map[string]any{"operationId": op, "root": s.config.Workspace, "socket": socket, "participants": []any{map[string]any{"current": codexproviders.CurrentBinding{Key: key}, "thread": map[string]any{"id": "origin"}, "browserRecords": ProviderForkBrowserRecords{ActivityFinal: &baseline}, "history": map[string]any{"turns": []any{}, "items": []any{map[string]any{"text": strings.Repeat("history ", 3<<20)}}}}}}
 	sourceBytes, _ := json.Marshal(source)
 	hash := func(data []byte) string { sum := sha256.Sum256(data); return hex.EncodeToString(sum[:]) }
 	verifiedBytes, _ := json.Marshal(map[string]any{"operationId": op, "sourceSnapshotDigest": hash(sourceBytes)})
