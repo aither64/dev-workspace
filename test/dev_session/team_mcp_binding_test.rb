@@ -132,30 +132,39 @@ class DevSessionTest < Minitest::Test
     end
   end
 
-  def test_assignment_refuses_exclusive_access_and_retries_with_same_message
+  def test_assignment_waits_for_exclusive_access_before_forwarding_exact_message
     with_workspace do |workspace|
       slug = 'member-report'
       capture = RecordingCapture.new
       runner = team_runner(workspace, slug, 'lead-thread', command_runner: capture)
       prepare_team_manifest(runner, slug, 'lead-thread')
-      path = runner.send(:session_lock_file, slug)
-      options = {action: 'assign', from: 'reviewer0', to: 'lead',
-                 message: 'Private report text', message_id: 'd' * 32}
 
-      File.open(path, File::RDWR | File::CREAT, 0o600) do |holder|
-        holder.flock(File::LOCK_EX)
-        error = Timeout.timeout(5) do
-          assert_raises(DevSession::SessionBusyError) { runner.team(slug, **options) }
-        end
-        assert_includes(error.message, 'another dev-session command is changing')
+      with_waiting_assignment(runner, slug, lock_mode: File::LOCK_EX) do |holder, worker|
         assert_empty(capture.calls)
+        holder.flock(File::LOCK_UN)
+        assert_equal('', Timeout.timeout(5) { worker.value })
       end
-
-      assert_equal('', runner.team(slug, **options))
       assert_equal(1, capture.calls.length)
       argv, input = capture.calls.fetch(0)
-      assert_equal(options.fetch(:message), input)
-      assert_equal(options.fetch(:message_id), argv.fetch(argv.index('--message-id') + 1))
+      assert_equal('Private report text', input)
+      assert_equal('d' * 32, argv.fetch(argv.index('--message-id') + 1))
+    end
+  end
+
+  def test_assignment_rechecks_lifecycle_after_exclusive_access
+    with_workspace do |workspace|
+      slug = 'member-report'
+      capture = RecordingCapture.new
+      runner = team_runner(workspace, slug, 'lead-thread', command_runner: capture)
+      prepare_team_manifest(runner, slug, 'lead-thread')
+      with_waiting_assignment(runner, slug, lock_mode: File::LOCK_EX) do |holder, worker|
+        File.write(runner.send(:start_journal_file, slug), '{}', mode: 'w', perm: 0o600)
+        holder.flock(File::LOCK_UN)
+        error = Timeout.timeout(5) { worker.value }
+        assert_instance_of(DevSession::Error, error)
+        assert_includes(error.message, 'session start is unfinished')
+        assert_empty(capture.calls)
+      end
     end
   end
 
@@ -353,20 +362,20 @@ class DevSessionTest < Minitest::Test
 
   private
 
-  def with_waiting_assignment(runner, slug)
-    with_waiting_team_command(runner, slug, action: 'assign', from: 'reviewer0', to: 'lead',
+  def with_waiting_assignment(runner, slug, lock_mode: File::LOCK_SH)
+    with_waiting_team_command(runner, slug, lock_mode:, action: 'assign', from: 'reviewer0', to: 'lead',
                               message: 'Private report text', message_id: 'd' * 32) do |holder, worker|
       yield holder, worker
     end
   end
 
-  def with_waiting_team_command(runner, slug, **options)
+  def with_waiting_team_command(runner, slug, lock_mode: File::LOCK_SH, **options)
     waiting = Queue.new
     runner.define_singleton_method(:lifecycle_access_waiting) { |value| waiting << value }
     File.open(runner.send(:session_lock_file, slug), File::RDWR | File::CREAT, 0o600) do |holder|
-      holder.flock(File::LOCK_SH)
+      holder.flock(lock_mode)
       File.open(runner.send(:session_lock_file, slug), File::RDWR) do |probe|
-        refute(probe.flock(File::LOCK_EX | File::LOCK_NB), 'shared owner did not exclude the initial exclusive attempt')
+        refute(probe.flock(File::LOCK_EX | File::LOCK_NB), 'owner did not exclude the initial exclusive attempt')
       end
       worker = Thread.new do
         runner.team(slug, **options)

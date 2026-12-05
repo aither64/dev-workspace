@@ -1782,7 +1782,8 @@ for the initial request; portal uploads are not transferred to the CLI.
 Removing a member is permanent for that roster address: archive/revive and
 fork retain it as removed rather than making it active again. Session lifecycle
 operations and team mutations share the runtime lock, so an active lifecycle
-transition rejects an add, removal, configuration change, or assignment.
+transition rejects an add, removal or configuration change. Assignments wait for
+the lock and then recheck lifecycle and recipient identity before delivery.
 Removal clears that member thread's submission attempts only after the exact
 thread is proved archived or deleted and ordinary submission attempts are
 resolved. Archiving a session applies the same rule to each member before
