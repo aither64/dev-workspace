@@ -74,21 +74,20 @@ const baseURL = process.argv[2];
     await expect(primaryCard.locator(".provider-route-dot")).toHaveAttribute("title","Selected member's provider");
     await expect(primaryPanel).toContainText("13 credits");
     await expect(primaryPanel).toContainText("3 resets");
-    await expect(page.locator("[data-provider-card]")).toHaveCount(2);
     const summaryLayout = await primaryPanel.evaluate(panel => {
       const account=panel.querySelector(".provider-card-account"),credits=panel.querySelector(".provider-card-credits"),resets=panel.querySelector(".provider-card-resets"),usage=panel.querySelector(".provider-card-limits"),next=panel.nextElementSibling;
-      const accountStyle=getComputedStyle(account),nextStyle=getComputedStyle(next),usageReset=usage.querySelector(".limits-reset");
+      const accountStyle=getComputedStyle(account),panelStyle=getComputedStyle(panel),usageReset=usage.querySelector(".limits-reset");
       return {tag:panel.tagName,creditsTop:credits.getBoundingClientRect().top,usageBottom:usage.getBoundingClientRect().bottom,
         resetsTop:resets.getBoundingClientRect().top,weight:getComputedStyle(credits).fontWeight,
         accountDisplay:accountStyle.display,accountWrap:accountStyle.flexWrap,accountFits:account.scrollWidth<=account.clientWidth,
-        separator:getComputedStyle(resets,"::before").content,nextMarginTop:nextStyle.marginTop,nextPaddingTop:nextStyle.paddingTop,
-        nextBorderTop:nextStyle.borderTopWidth,usageResetInWindow:usageReset?.parentElement===usage};
+        separator:getComputedStyle(resets,"::before").content,hasNext:Boolean(next),panelMarginTop:panelStyle.marginTop,
+        panelPaddingTop:panelStyle.paddingTop,panelBorderTop:panelStyle.borderTopWidth,usageResetInWindow:usageReset?.parentElement===usage};
     });
     assert.equal(summaryLayout.tag,"SECTION");assert.equal(summaryLayout.weight,"400");
     assert(summaryLayout.creditsTop>=summaryLayout.usageBottom,JSON.stringify(summaryLayout));
     assert(Math.abs(summaryLayout.resetsTop-summaryLayout.creditsTop)<=1,JSON.stringify(summaryLayout));
     assert.equal(summaryLayout.accountDisplay,"flex");assert.equal(summaryLayout.accountWrap,"wrap");assert.equal(summaryLayout.accountFits,true);
-    assert.match(summaryLayout.separator,/·/);assert.equal(summaryLayout.nextMarginTop,"16px");assert.equal(summaryLayout.nextPaddingTop,"16px");assert.equal(summaryLayout.nextBorderTop,"1px");
+    assert.match(summaryLayout.separator,/·/);assert.equal(summaryLayout.hasNext,false);assert.equal(summaryLayout.panelMarginTop,"0px");assert.equal(summaryLayout.panelPaddingTop,"0px");assert.equal(summaryLayout.panelBorderTop,"0px");
     assert.equal(summaryLayout.usageResetInWindow,true);
     const accountState = () => primaryPanel.locator(".provider-card-account").evaluate(account => {
       const credits=account.querySelector(".provider-card-credits"),resets=account.querySelector(".provider-card-resets");
