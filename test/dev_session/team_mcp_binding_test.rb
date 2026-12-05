@@ -34,6 +34,17 @@ class DevSessionTest < Minitest::Test
     end
   end
 
+  def test_team_parser_leaves_provider_admission_to_scoped_runner
+    recorder = RecordingTeamRunner.new
+    command = ['team', 'assign', 'member-report', '--as-is', '--to', 'lead',
+               '--message-stdin', '--message-id', 'c' * 32]
+    cli = DevSession::CLI.new(command, input: StringIO.new('Report'), out: StringIO.new, err: StringIO.new)
+    cli.instance_variable_set(:@runner, recorder)
+    cli.define_singleton_method(:validate_host_generation!) { raise 'unscoped provider admission' }
+    assert_equal(0, cli.run)
+    assert_equal('member-report', recorder.calls.fetch(0).fetch(0))
+  end
+
   def test_report_refuses_recreated_slug_with_a_different_lead_thread
     with_workspace do |workspace|
       slug = 'member-report'

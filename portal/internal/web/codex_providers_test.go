@@ -622,3 +622,39 @@ func TestAcceptedForkModelsKeepDestinationPurposeAcrossWarmCacheAndSavedRecovery
 		t.Fatal("warm-cache admission launched another provider", string(out), err)
 	}
 }
+
+func TestLegacySessionAdmissionIgnoresUnrelatedWorkerSwitch(t *testing.T) {
+	s := newTestServer(t)
+	defer s.Close()
+	providerTestCatalog(t, s, "http://127.0.0.1:1")
+	catalog, err := codexproviders.ReadCatalog(codexproviders.CatalogPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, slug := range []string{"switching", "unrelated"} {
+		dir := filepath.Join(s.config.Workspace, "work", slug)
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		for name, body := range map[string]string{"state.md": "---\nlifecycle: active\n---\n", "plan.md": "Scoped admission fixture\n"} {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(dir, "portal.yml"), []byte("schema: 1\nslug: "+slug+"\ncodex:\n  thread_id: root-"+slug+"\nrepositories: []\nartifacts: []\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	state := codexproviders.State{Schema: 4, Workspace: s.config.WorkspaceName, Root: s.config.Workspace, Socket: s.config.CodexSocket, Active: "pool", BindingRevision: 1, Bindings: map[string]codexproviders.SessionBinding{}, Workers: map[string]codexproviders.WorkerSelection{}, Operation: &codexproviders.Operation{ID: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", Target: "openai", CatalogDigest: catalog.Digest, Phase: "applying", Stage: "forking", Strategy: "fork-v2", Session: "switching", Blockers: []string{}, Sessions: []string{"switching"}, Roots: map[string]string{"switching": "root-switching"}}}
+	path, _ := codexproviders.StatePath(s.config.UserStateRoot, s.config.WorkspaceName)
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeWorkerReaderJSON(t, path, state)
+	if err := s.requireProviderAdmission("unrelated"); err != nil {
+		t.Fatal("unrelated legacy session blocked", err)
+	}
+	if err := s.requireProviderAdmission("switching"); err == nil {
+		t.Fatal("affected session admitted")
+	}
+}

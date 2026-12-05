@@ -542,6 +542,10 @@ Existing legacy and `scoped-v1` recovery retain their original engines.
 
 ### Consumers of retained bindings
 
+Provider reservations for `fork-v2` apply only to the inventoried sessions,
+including when another session still has an original, unmarked manifest. Team
+commands perform admission for their selected session under its lock.
+
 A marked session keeps the original manifest root and roster member IDs. Its
 current native IDs come from the strict binding state and matching ready runtime
 authority (schema 3 or 4). The portal resolves the same visible conversation to those current

@@ -11947,7 +11947,7 @@ module DevSession
     # These parsers establish intent before their locked Runner owner performs
     # provider admission. Routing here grants no mutation permission.
     def validate_command_generation!
-      if %w[fork start resume archive delete revive].include?(@command)
+      if %w[fork start resume archive delete revive team].include?(@command)
         validate_selected_generation!
       else
         validate_host_generation!

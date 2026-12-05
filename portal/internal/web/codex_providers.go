@@ -363,7 +363,7 @@ func (s *Server) requireProviderAdmission(slugs ...string) error {
 		}
 	}
 	if state.Operation.Reserved() {
-		if state.Operation.Strategy == "scoped-v1" {
+		if state.Operation.Strategy == "scoped-v1" || state.Operation.Strategy == "fork-v2" {
 			if len(slugs) == 0 {
 				return nil
 			}
