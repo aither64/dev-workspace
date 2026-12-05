@@ -350,7 +350,13 @@ Native message identity checks use the client's read-only item lookup, without
 transcript formatting, timestamps or citation lookup. This keeps receipt checks
 independent of display work on long conversations. A native match without its
 original local options owner still blocks replay; the lookup never imports a
-receipt or grants permission to send.
+receipt or grants permission to send. The resumable lookup shares a disposable
+user-message identity index across submissions on each exact thread. It validates
+native metadata, connection and rollout identity, then checks newly appended
+native pages through the prior head. A canceled scan resumes from validated pages;
+source changes invalidate it. Once the lineage has proved absence, attempted-send
+checking rereads local ownership rather than rescanning the current thread. The
+request deadline and original-options/uncertain-delivery rules remain unchanged.
 
 `PrepareBindingCommit` checks expected global and per-session revisions, the
 complete supplied frozen current participant set, one-to-one updates and explicit

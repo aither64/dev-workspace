@@ -457,7 +457,7 @@ func (c *Client) bindingNativeSendPresent(ctx context.Context, lineage *bindingR
 	var identity codex.MessageIdentity
 	present := false
 	for _, target := range lineage.Targets {
-		current, found, err := c.Client.FindMessageIdentity(ctx, target.ThreadID, id, text)
+		current, found, err := c.Client.FindMessageIdentityResumable(ctx, target.ThreadID, id, text)
 		if err != nil {
 			return false, err
 		}
@@ -529,6 +529,14 @@ func (c *Client) SendAttemptedWithOptions(ctx context.Context, thread, text, id,
 		if err != nil || found {
 			return found, err
 		}
+		// Reconciliation has already proved native absence at every target.
+		// Preserve prepared/local attempts without another current-thread scan
+		// or importing descendant options for an ownerless native identity.
+		_, found, err = c.Client.ReconcileSendWithOptions(ctx, thread, text, id, action, options)
+		if err != nil || found {
+			return found, err
+		}
+		return c.Client.IsPreparedSendWithOptions(thread, text, id, action, options)
 	}
 	// Retain the SDK's exact current-source/append-catching negative proof.
 	return c.Client.SendAttemptedWithOptionsResumable(ctx, thread, text, id, action, options)

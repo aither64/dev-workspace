@@ -130,6 +130,8 @@ func TestBindingReceiptPagePresenceRequiresCanonicalIdentityAndCompleteLineage(t
 					thread, _ := params["threadId"].(string)
 					result := map[string]any{}
 					switch req["method"] {
+					case "thread/read":
+						result["thread"] = map[string]any{"id": thread, "cwd": workspace, "path": rollout, "createdAt": 1, "source": "vscode", "historyMode": "persisted"}
 					case "thread/items/list":
 						reads[thread]++
 						if fault == "read-failure" && thread == "origin" {

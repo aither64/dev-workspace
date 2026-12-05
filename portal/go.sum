@@ -1,11 +1,7 @@
 github.com/SherClockHolmes/webpush-go v1.4.0 h1:ocnzNKWN23T9nvHi6IfyrQjkIc0oJWv1B1pULsf9i3s=
 github.com/SherClockHolmes/webpush-go v1.4.0/go.mod h1:XSq8pKX11vNV8MJEMwjrlTkxhAj1zKfxmyhdV7Pd6UA=
-github.com/aither64/codex-web v0.0.0-20261130150437-3360e1bc6b8a h1:C6mZdZtC5RpSyAmf6vgGEkfzwsakqb70P3Ci3t4QCM8=
-github.com/aither64/codex-web v0.0.0-20261130150437-3360e1bc6b8a/go.mod h1:z4to20c2m2G4k2YusCQCw3g7z1g63EugO4dmjTgo+dM=
-github.com/aither64/codex-web v0.0.0-20261202152730-e1c19b879fc8 h1:Txn8gREgJ5yQHZEpypF6F5ipDYs14UMSABB1r6QXuOE=
-github.com/aither64/codex-web v0.0.0-20261202152730-e1c19b879fc8/go.mod h1:z4to20c2m2G4k2YusCQCw3g7z1g63EugO4dmjTgo+dM=
-github.com/aither64/codex-web v0.0.0-20261204232524-842ba1681ab7 h1:eJVlpzWWI3tabqAFkbyRzvK35o3eX7167WBeSsHpRcs=
-github.com/aither64/codex-web v0.0.0-20261204232524-842ba1681ab7/go.mod h1:z4to20c2m2G4k2YusCQCw3g7z1g63EugO4dmjTgo+dM=
+github.com/aither64/codex-web v0.0.0-20261205101210-083bd1b313ac h1:znEkpztutruPYZbsO4207rGY0r+mG5Jj5M4KA/OBdaI=
+github.com/aither64/codex-web v0.0.0-20261205101210-083bd1b313ac/go.mod h1:z4to20c2m2G4k2YusCQCw3g7z1g63EugO4dmjTgo+dM=
 github.com/aymerick/douceur v0.2.0 h1:Mv+mAeH1Q+n9Fr+oyamOlAkUNPWPlA8PPGR0QAaYuPk=
 github.com/aymerick/douceur v0.2.0/go.mod h1:wlT5vV2O3h55X9m7iVYN0TBM0NH/MmbLnd30/FjWUq4=
 github.com/coder/websocket v1.8.14 h1:9L0p0iKiNOibykf283eHkKUHHrpG7f65OE3BhhO7v9g=

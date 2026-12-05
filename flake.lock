@@ -37,17 +37,17 @@
     "codex-web": {
       "flake": false,
       "locked": {
-        "lastModified": 1796426724,
-        "narHash": "sha256-hrruH/cAsWGgqLS9qGdQV31FE1+3k9bNMvxL7tYPmG4=",
+        "lastModified": 1796465530,
+        "narHash": "sha256-wG5Q4jj6JRZg2j4QhLbzxclcwcvlv7LPCekYMOl0/DQ=",
         "owner": "aither64",
         "repo": "codex-web",
-        "rev": "842ba1681ab7c18747a6d7df1d02f5775fc4b932",
+        "rev": "083bd1b313acfa9a8e706d0047be56b7a5f4b006",
         "type": "github"
       },
       "original": {
         "owner": "aither64",
         "repo": "codex-web",
-        "rev": "842ba1681ab7c18747a6d7df1d02f5775fc4b932",
+        "rev": "083bd1b313acfa9a8e706d0047be56b7a5f4b006",
         "type": "github"
       }
     },
