@@ -2250,8 +2250,12 @@ extending its time. Missing snapshots show statistics unavailable.
 
 The Codex activity observer watches ready members without a browser connection and
 never answers requests or starts turns. Its reads share a four-request limit and
-per-thread cache. Team polling updates statistics cells without replacing settings
-forms. The read-only `GET /api/sessions/<slug>/team-stats` resolves every live member
+per-thread cache. Background observers wait for read capacity without retaining
+session or team locks. Once admitted, they try those locks without waiting and
+yield capacity on contention, so queued statistics cannot block input, lifecycle
+operations or provider capture. Observation and snapshot persistence still retain
+both locks until the read finishes. Team polling updates statistics cells without
+replacing settings forms. The read-only `GET /api/sessions/<slug>/team-stats` resolves every live member
 through the normal conversation authorization. Pi uses its admitted Activity port
 without loading a conversation or sending input. Unsupported or unavailable
 observations show unavailable statistics. A member awaiting its first assignment

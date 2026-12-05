@@ -1007,6 +1007,42 @@ func TestActivityMonitorBoundsStartupAndBrowserReads(t *testing.T) {
 	if count := observer.checks.Load(); count != activityReadConcurrency {
 		t.Fatalf("unbounded startup verification: %d", count)
 	}
+	// An unrelated history can exhaust capacity for longer than the message
+	// budget. Sessions queued behind it must remain available for cold input
+	// (runtime EX) and team operations throughout that wait.
+	deadline := time.Now().Add(time.Second)
+	for {
+		monitor.readMu.Lock()
+		queued := len(monitor.readGates)
+		monitor.readMu.Unlock()
+		if queued == workers {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("startup workers did not enter the capacity queue")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	store, err := teamruntime.NewStore(s.config.UserStateRoot, s.config.Workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < workers; i++ {
+		if seen[fmt.Sprintf("thread-%d", i)] {
+			continue
+		}
+		slug := fmt.Sprintf("session-%d", i)
+		lock, err := session.LockRuntimeExclusive(s.config.AuthorityDir, slug)
+		if err != nil {
+			t.Fatalf("queued activity blocks cold input for %s: %v", slug, err)
+		}
+		unlock, err := store.TryLockOperation(slug)
+		lock.Close()
+		if err != nil {
+			t.Fatalf("queued activity blocks team operations for %s: %v", slug, err)
+		}
+		unlock()
+	}
 	for i := 0; i < workers; i++ {
 		observer.advance <- struct{}{}
 	}
@@ -1023,6 +1059,59 @@ func TestActivityMonitorBoundsStartupAndBrowserReads(t *testing.T) {
 	}
 	if peak := observer.peak.Load(); peak > activityReadConcurrency {
 		t.Fatalf("concurrent history reads: %d", peak)
+	}
+}
+
+func TestActivityMonitorYieldsCapacityToBusySessionOwner(t *testing.T) {
+	s := newTestServer(t)
+	prepareInteractiveConversation(t, s, "example")
+	observer := &limitedActivityObserver{
+		testActivityObserver: testActivityObserver{stopped: make(chan string, 1)},
+		started:              make(chan string, 1), advance: make(chan struct{}, 1),
+	}
+	m := &activityMonitor{server: s, observer: observer}
+	store, err := teamruntime.NewStore(s.config.UserStateRoot, s.config.Workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := store.LockOperation(context.Background(), "example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var once sync.Once
+	releaseOwner := func() { once.Do(unlock) }
+	defer releaseOwner()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() { cancel(); m.wg.Wait() }()
+	m.wg.Add(1)
+	go m.observe(ctx, "example", "thread-1")
+	// A busy team owner cannot make the observer retain runtime SH or read
+	// capacity. Exercise the same fail-fast ownership function deterministically.
+	if release, err := m.lockActivityObservation(ctx, "example", "thread-1"); !errors.Is(err, unix.EWOULDBLOCK) {
+		if release != nil {
+			release()
+		}
+		t.Fatalf("busy team did not yield: %v", err)
+	}
+	lock, err := session.LockRuntimeExclusiveContext(ctx, s.config.AuthorityDir, "example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Fork/lifecycle owners may need a read slot while holding runtime EX.
+	readCtx, stop := context.WithTimeout(ctx, time.Second)
+	releaseRead, err := m.acquireRead(readCtx, "thread-1")
+	stop()
+	if err != nil {
+		lock.Close()
+		t.Fatal("observer retained read capacity while waiting for ownership", err)
+	}
+	releaseRead()
+	lock.Close()
+	releaseOwner()
+	select {
+	case <-observer.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("observer did not retry after ownership contention")
 	}
 }
 

@@ -17,6 +17,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
+	"golang.org/x/sys/unix"
 )
 
 // Activity observation belongs to the portal service, independently of browser
@@ -586,11 +587,14 @@ func (p boundActivityProvider) ReadActivity(ctx context.Context, thread string) 
 }
 
 func (m *activityMonitor) lockActivityObservation(ctx context.Context, conversationID, thread string) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	slug, _, ok := parseTeamConversationID(conversationID)
 	if !ok {
 		return nil, errors.New("activity session identity is invalid")
 	}
-	runtimeLock, err := session.LockRuntimeSharedContext(ctx, m.server.config.AuthorityDir, slug)
+	runtimeLock, err := session.LockRuntimeShared(m.server.config.AuthorityDir, slug)
 	if err != nil {
 		return nil, err
 	}
@@ -599,7 +603,7 @@ func (m *activityMonitor) lockActivityObservation(ctx context.Context, conversat
 		runtimeLock.Close()
 		return nil, err
 	}
-	unlock, err := store.LockOperation(ctx, slug)
+	unlock, err := store.TryLockOperation(slug)
 	if err != nil {
 		runtimeLock.Close()
 		return nil, err
@@ -638,15 +642,20 @@ func (m *activityMonitor) observe(ctx context.Context, slug, threadID string) {
 			case <-timer.C:
 			}
 		}
-		// Runtime -> team -> read/cache ownership matches the fork writer.
-		// Release each observation cycle before waiting on subscriptions/timers.
-		releaseOwner, err := m.lockActivityObservation(ctx, slug, threadID)
+		// Queue for read capacity without retaining runtime/team ownership.
+		// The fork writer takes those locks before reading, so observation must
+		// only TRY ownership here and release capacity immediately on contention.
+		release, err := m.acquireRead(ctx, threadID)
 		if err != nil {
 			return
 		}
-		release, err := m.acquireRead(ctx, threadID)
+		releaseOwner, err := m.lockActivityObservation(ctx, slug, threadID)
 		if err != nil {
-			releaseOwner()
+			release()
+			if errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN) {
+				nextRead = m.now().Add(time.Second)
+				continue
+			}
 			return
 		}
 		readContext, cancel := context.WithTimeout(ctx, 4*time.Second)
