@@ -2,10 +2,20 @@ package teamruntime
 
 import (
 	"errors"
+	"os"
 
 	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 )
+
+// ProviderMemberCounts is one detached, all-or-nothing projection of current
+// logical team membership. It contains no member or conversation identities.
+type ProviderMemberCounts struct {
+	Counts          map[string]int
+	RosterRevision  uint64
+	BindingRevision uint64
+	Incarnation     string
+}
 
 // A currentRouteRead exists only on one synchronous method's stack. It shares
 // freshly read inputs, never a resolved decision or a permission to act. Every
@@ -142,4 +152,88 @@ func (store *Store) ResolveCurrentThread(slug, root, target string) (codexprovid
 		}
 	}
 	return codexproviders.ResolvedBinding{}, errors.New("recovery target is not current")
+}
+
+// CurrentProviderMemberCounts resolves every current logical team member from
+// one fresh route read. The caller owns runtime and team admission for the
+// whole call; this method performs no native reads or effects.
+func (store *Store) CurrentProviderMemberCounts(slug, root string) (ProviderMemberCounts, error) {
+	read, err := store.readCurrentRoutes(slug, root)
+	if err != nil {
+		return ProviderMemberCounts{}, err
+	}
+	lead, err := read.resolve("lead", root)
+	if err != nil || read.state == nil || read.summary.Codex.BindingSchema < 3 {
+		return ProviderMemberCounts{}, errors.New("current provider membership is unsupported")
+	}
+	if lead.Provider == "" || lead.ThreadID == "" {
+		return ProviderMemberCounts{}, errors.New("current lead provider is unavailable")
+	}
+	result := ProviderMemberCounts{
+		Counts:          map[string]int{lead.Provider: 1},
+		BindingRevision: lead.Revision,
+		Incarnation:     lead.Key.Incarnation,
+	}
+	logical := map[string]bool{"lead": true}
+	originals := map[string]bool{root: true}
+	destinations := map[string]bool{lead.ThreadID: true}
+
+	if err := read.loadRoster(); err != nil {
+		if !errors.Is(err, os.ErrNotExist) || read.summary.Archived || read.summary.HasCreation() {
+			return ProviderMemberCounts{}, err
+		}
+		binding, ok := read.state.Bindings[slug]
+		if !ok || binding.Revision != result.BindingRevision || binding.Incarnation != result.Incarnation || len(binding.Conversations) != 1 {
+			return ProviderMemberCounts{}, errors.New("team roster is missing for retained member bindings")
+		}
+		rootBinding, ok := binding.Conversations[root]
+		if !ok || rootBinding.Member != "lead" {
+			return ProviderMemberCounts{}, errors.New("solo lead binding is incomplete")
+		}
+		return result, nil
+	}
+	result.RosterRevision = read.roster.Revision
+	for _, row := range read.roster.Members {
+		if row.State != "ready" || row.RemovedAt != nil || row.RetireIntent != "" {
+			continue
+		}
+		if row.Address == "" || row.Thread == "" || logical[row.Address] || originals[row.Thread] {
+			return ProviderMemberCounts{}, errors.New("current team membership is ambiguous")
+		}
+		logical[row.Address], originals[row.Thread] = true, true
+		current, err := read.resolveEligible(row.Address, row.Thread)
+		if err != nil {
+			return ProviderMemberCounts{}, err
+		}
+		if current.Provider == "" || current.ThreadID == "" || destinations[current.ThreadID] || current.Revision != result.BindingRevision || current.Key.Incarnation != result.Incarnation {
+			return ProviderMemberCounts{}, errors.New("current provider membership is inconsistent")
+		}
+		destinations[current.ThreadID] = true
+		result.Counts[current.Provider]++
+	}
+	return result, nil
+}
+
+// ValidateCurrentProviderMemberCounts repeats only the owning read identities
+// after the aggregate is complete. It does not resolve every member again.
+func (store *Store) ValidateCurrentProviderMemberCounts(slug, root string, expected ProviderMemberCounts) error {
+	read, err := store.readCurrentRoutes(slug, root)
+	if err != nil {
+		return err
+	}
+	lead, err := read.resolve("lead", root)
+	if err != nil || read.state == nil || lead.Revision != expected.BindingRevision || lead.Key.Incarnation != expected.Incarnation {
+		return errors.New("current provider membership changed")
+	}
+	err = read.loadRoster()
+	if expected.RosterRevision == 0 {
+		if !errors.Is(err, os.ErrNotExist) {
+			return errors.New("current team roster changed")
+		}
+		return nil
+	}
+	if err != nil || read.roster.Revision != expected.RosterRevision {
+		return errors.New("current team roster changed")
+	}
+	return nil
 }

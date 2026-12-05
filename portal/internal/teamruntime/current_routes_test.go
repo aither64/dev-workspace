@@ -161,3 +161,88 @@ func TestCurrentRouteReadLegacyDoesNotRequireProviderInputs(t *testing.T) {
 		t.Fatal("legacy explicit origin changed")
 	}
 }
+
+func TestCurrentProviderMemberCounts(t *testing.T) {
+	store, err := NewStore(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	statePath, _ := boundReportingFixture(t, store)
+	catalogPath := os.Getenv("DEV_WORKSPACES_CODEX_PROVIDERS")
+	if err := os.WriteFile(catalogPath, []byte(`{"schema":1,"initialProvider":"openai","providers":[{"id":"openai","label":"OpenAI","kind":"subscription"},{"id":"other","label":"Other","kind":"codex-lb","baseURL":"https://example.test/v1","tokenFile":"/run/other-token"}]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var state codexproviders.State
+	if err := json.Unmarshal(data, &state); err != nil {
+		t.Fatal(err)
+	}
+	binding := state.Bindings["bound"]
+	member := binding.Conversations["origin-member"]
+	member.Provider = "other"
+	binding.Conversations["origin-member"] = member
+	state.Bindings["bound"] = binding
+	state.Schema = 4
+	key := codexproviders.BindingKey{Workspace: store.workspace, Slug: "bound", Incarnation: binding.Incarnation, RootThreadID: "origin-root", Member: "implementer0", OriginalThreadID: "origin-member"}
+	state.Workers = map[string]codexproviders.WorkerSelection{codexproviders.WorkerSelectionID(key): {Key: key, Provider: "other"}}
+	data, _ = json.Marshal(state)
+	if err := os.WriteFile(statePath, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = store.Update(context.Background(), "bound", "origin-root", false, func(roster *Roster) error {
+		archived := roster.Members[0]
+		archived.Address, archived.Thread, archived.Index, archived.State = "implementer1", "archived-origin", 1, "archived"
+		retiring := roster.Members[0]
+		retiring.Address, retiring.Thread, retiring.Index, retiring.RetireIntent = "implementer2", "retiring-origin", 2, "remove"
+		roster.Members = append(roster.Members, archived, retiring)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.CurrentProviderMemberCounts("bound", "origin-root")
+	if err != nil || got.Counts["openai"] != 1 || got.Counts["other"] != 1 || len(got.Counts) != 2 || got.RosterRevision == 0 || got.BindingRevision != 2 || got.Incarnation == "" {
+		t.Fatalf("member counts = %#v, %v", got, err)
+	}
+	if err := store.ValidateCurrentProviderMemberCounts("bound", "origin-root", got); err != nil {
+		t.Fatal(err)
+	}
+	_, err = store.Update(context.Background(), "bound", "origin-root", false, func(*Roster) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ValidateCurrentProviderMemberCounts("bound", "origin-root", got); err == nil {
+		t.Fatal("changed roster revision retained a captured count")
+	}
+
+	_, err = store.Update(context.Background(), "bound", "origin-root", false, func(roster *Roster) error {
+		duplicate := roster.Members[0]
+		duplicate.Index = 3
+		roster.Members = append(roster.Members, duplicate)
+		return nil
+	})
+	if err == nil {
+		t.Fatal("roster validator accepted duplicate logical member")
+	}
+
+	if err := os.Remove(store.path("bound")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CurrentProviderMemberCounts("bound", "origin-root"); err == nil {
+		t.Fatal("missing roster with retained member binding was counted as solo")
+	}
+	delete(binding.Conversations, "origin-member")
+	state.Schema, state.Workers = 3, nil
+	state.Bindings["bound"] = binding
+	data, _ = json.Marshal(state)
+	if err := os.WriteFile(statePath, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err = store.CurrentProviderMemberCounts("bound", "origin-root")
+	if err != nil || got.Counts["openai"] != 1 || got.RosterRevision != 0 {
+		t.Fatalf("solo count = %#v, %v", got, err)
+	}
+}

@@ -33,14 +33,22 @@ New and replacement workers inherit the session default, including when the lead
 has its own provider selection.
 
 The conversation's model picker uses that worker's applied provider. The sidebar
-lists configured providers, with badges for confirmed session-default and
-selected-worker routes. Each card opens the details dialog for its own provider.
-Compact cards show the lowest reported remaining percentage, or a reported quota
-quantity. Remaining limits of 20% or less are a warning; 10% or less are critical.
-Missing usage is unavailable; failed updates retain explicitly stale values.
+keeps every configured provider in a tab. Each tab can show the lowest reported
+remaining percentage and the number of current team members using that provider.
+The applied provider for the member you are viewing is marked **Selected member**.
+Browsing the tabs changes only the limits being inspected. It does not change a
+member's provider. If the member route or team count cannot be verified, the UI
+does not guess a provider or display a zero count.
+
+The selected tab shows one provider's limits and opens the existing details
+dialog for that provider. A percentage meter is based on the usage window with
+the least remaining capacity. Remaining limits of 20% or less are a warning;
+10% or less are critical. A reported quota quantity stays a quantity rather than
+being converted to a percentage. Missing values are omitted. A failed update can
+retain the last value only when it is marked as stale.
 
 Reset counts are separate from spend credits and quota-window reset times.
-Reported zero is shown as zero; missing reset data is unavailable. Reset lists
+Reported zero is shown as zero; missing reset data is omitted. Reset lists
 may be partial even when their length matches the count. The summary qualifies
 an expiry as the earliest reported expiry, rather than a deadline for the whole
 balance. A reported expiry within seven days warns and within one day is

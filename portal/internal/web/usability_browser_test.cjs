@@ -23,9 +23,9 @@ const baseURL = process.argv[2];
       ]}});
     // Every account read and mutation is intercepted. This fixture never uses a live reset.
     let mockedScopedLimits = false, mockedProviderLimits = false, rawSessionReads = 0;
-    await context.route(url=>url.pathname==="/api/codex-providers",route=>route.fulfill({json:{
+    await context.route(url=>url.pathname==="/api/codex-providers",route=>{const query=new URL(route.request().url()).searchParams;return route.fulfill({json:{
       providers:[{id:"openai",label:"Subscription"},{id:"pool",label:"Pool"}],active:"openai",default:"openai",inherited:true,
-      session:new URL(route.request().url()).searchParams.get("session")||""}}));
+      session:query.get("session")||"",...(query.get("memberSession")?{memberCounts:{session:query.get("memberSession"),identity:query.get("memberIdentity"),state:"known",counts:{openai:2,pool:0},rosterRevision:"4",bindingRevision:"7",generation:"b".repeat(64)}}:{})}});});
     await context.route(url=>["/api/sessions/example/provider","/codex/conversations/example/provider"].includes(url.pathname),route=>{
       mockedScopedLimits=true;
       const common={threadId:"thread-1",generation:"fixture-generation",providerId:"openai",providerLabel:"Subscription",observedAt:new Date().toISOString(),
@@ -51,15 +51,25 @@ const baseURL = process.argv[2];
     await page.goto(baseURL + "/example/");
     await expect.poll(() => mockedScopedLimits && mockedProviderLimits).toBe(true);
     assert.equal(rawSessionReads,0,"session uses the common provider read and native provider-ID details");
-    const primaryCard=page.locator('[data-provider-card="openai"]');
-    await expect(primaryCard).toContainText("13 credits");
-    await expect(primaryCard).toContainText("3 resets");
-    const summaryLayout = await primaryCard.evaluate(card => {
-      const credits=card.querySelector(".provider-card-credits"),resets=card.querySelector(".provider-card-resets"),usage=card.querySelector(".provider-card-usage");
-      return {tag:card.tagName,creditsTop:credits.getBoundingClientRect().top,usageBottom:usage.getBoundingClientRect().bottom,
+    const sessionActions=page.getByRole("button",{name:"Session actions",exact:true}),sessionActionPopover=page.locator("#session-actions");
+    await sessionActions.click();await expect(sessionActionPopover).toBeVisible();
+    await expect(sessionActionPopover.getByRole("button",{name:"Fork session",exact:true})).toBeVisible();
+    await expect(sessionActionPopover.getByRole("button",{name:"Archive session",exact:true})).toBeVisible();
+    await expect(sessionActionPopover.getByRole("button",{name:"Delete session",exact:true})).toBeVisible();
+    await page.keyboard.press("Escape");await expect(sessionActions).toBeFocused();
+    await sessionActions.click();await sessionActionPopover.getByRole("button",{name:"Archive session",exact:true}).click();
+    await expect(page.locator("#archive-session-dialog")).toBeVisible();
+    await page.locator("#archive-session-dialog").getByRole("button",{name:"Cancel",exact:true}).click();await expect(sessionActions).toBeFocused();
+    const primaryCard=page.locator('[data-provider-card="openai"]'),primaryPanel=page.locator("#provider-panel-openai");
+    await expect(primaryCard).toContainText("2 members");await expect(primaryCard).toContainText("Selected member");
+    await expect(primaryPanel).toContainText("13 credits");
+    await expect(primaryPanel).toContainText("3 resets");
+    const summaryLayout = await primaryPanel.evaluate(panel => {
+      const credits=panel.querySelector(".provider-panel-credits"),resets=panel.querySelector(".provider-panel-resets"),usage=panel.querySelector(".provider-panel-usage");
+      return {tag:panel.tagName,creditsTop:credits.getBoundingClientRect().top,usageBottom:usage.getBoundingClientRect().bottom,
         resetsTop:resets.getBoundingClientRect().top,creditsBottom:credits.getBoundingClientRect().bottom,weight:getComputedStyle(credits).fontWeight};
     });
-    assert.equal(summaryLayout.tag,"BUTTON");assert.equal(summaryLayout.weight,"400");
+    assert.equal(summaryLayout.tag,"SECTION");assert.equal(summaryLayout.weight,"400");
     assert(summaryLayout.creditsTop>=summaryLayout.usageBottom,JSON.stringify(summaryLayout));
     assert(summaryLayout.resetsTop>=summaryLayout.creditsBottom,JSON.stringify(summaryLayout));
     const detailsButton = page.getByRole("button", {name: "Account details", exact: true});
@@ -74,19 +84,19 @@ const baseURL = process.argv[2];
     for (const [balance, expected] of [["1234.567890123456", "1,235"], [null, "Available"]]) {
       credits = {hasCredits: true, unlimited: false, balance};
       await page.reload();
-      await expect(primaryCard).toContainText(balance == null ? "Credits available" : `${expected} credits`);
+      await expect(primaryPanel).toContainText(balance == null ? "Credits available" : `${expected} credits`);
       await detailsButton.click(); await expect(dialog).toContainText(`Credits: ${expected}`);
       await dialog.getByRole("button", {name: "Close", exact: true}).click();
     }
     credits = {hasCredits: true, unlimited: true};
-    await page.reload(); await expect(primaryCard).toContainText("Unlimited credits");
+    await page.reload(); await expect(primaryPanel).toContainText("Unlimited credits");
     await detailsButton.click(); await expect(dialog).toContainText("Unlimited credits");
     await page.setViewportSize({width:390, height:844});
     await expect(dialog.locator('[data-limit-duration="300"]')).toContainText('65% left');
     await expect(dialog.locator('[data-limit-duration="10080"]')).toContainText('80% left');
     await expect(dialog.locator('time')).toHaveCount(2);
     await dialog.getByRole("button", {name:"Close", exact:true}).click();
-    await primaryCard.click();
+    await primaryPanel.getByRole("button",{name:"Provider details",exact:true}).click();
     await expect(dialog.locator('[data-limit-duration="300"]')).toBeVisible();
     await page.setViewportSize({width:1280, height:900});
     await expect(dialog.getByRole("button", {name: "Use reset…"}).nth(0)).toBeDisabled();
@@ -107,7 +117,7 @@ const baseURL = process.argv[2];
     // Two already-open pages share the native lock and durable pending record.
     const peer = await context.newPage();
     await peer.goto(baseURL + "/example/");
-    await expect(peer.locator('[data-provider-card="openai"]')).toContainText("3 resets");
+    await expect(peer.locator('#provider-panel-openai')).toContainText("3 resets");
     await peer.evaluate(() => new Promise(resolve => {
       navigator.locks.request(`workspace-portal.reset-attempt.${location.origin}`, async () => {
         resolve(); await new Promise(release => {window.releaseResetLock = release;});
@@ -274,7 +284,8 @@ const baseURL = process.argv[2];
     const cardEffects=[];
     page.on("request",request=>{if(request.method()==="POST" && /\/(?:codex-providers|settings|worker-provider)/.test(new URL(request.url()).pathname))cardEffects.push(request.url());});
     const configured=[{id:"openai",label:"Subscription"},{id:"pool",label:"Pool"}];
-    await context.route(url=>url.pathname==="/api/codex-providers",route=>route.fulfill({json:{providers:[...configured,configured[0]],active:"pool",default:"pool",inherited:true,session:new URL(route.request().url()).searchParams.get("session")||"",workerOverrides:true}}));
+    await context.route(url=>url.pathname==="/api/codex-providers",route=>{const query=new URL(route.request().url()).searchParams;return route.fulfill({json:{providers:[...configured,configured[0]],active:"pool",default:"pool",inherited:true,session:query.get("session")||"",workerOverrides:true,
+      ...(query.get("memberSession")?{memberCounts:{session:query.get("memberSession"),identity:query.get("memberIdentity"),state:"known",counts:{openai:1,pool:2},rosterRevision:"5",bindingRevision:"8",generation:"c".repeat(64)}}:{})}});});
     await context.route(url=>url.pathname==="/api/codex-limits" && url.searchParams.has("provider"),route=>{
       const id=new URL(route.request().url()).searchParams.get("provider");
       return route.fulfill({json:{provider:{id,label:configured.find(provider=>provider.id===id).label},updatedAt:Date.now(),
@@ -284,23 +295,25 @@ const baseURL = process.argv[2];
     });
     await page.goto(baseURL+"/example/");
     const subscriptionCard=page.locator('[data-provider-card="openai"]'),poolCard=page.locator('[data-provider-card="pool"]');
+    const subscriptionPanel=page.locator("#provider-panel-openai"),poolPanel=page.locator("#provider-panel-pool");
     await expect(page.locator("[data-provider-card]")).toHaveCount(2);
-    await expect(subscriptionCard).toContainText("10%");await expect(subscriptionCard).toContainText("0 credits");
-    await expect(subscriptionCard).toContainText("3 resets (4d reported)");
-    await expect(subscriptionCard.locator(".provider-card-usage")).toHaveAttribute("data-urgency","critical");
-    await expect(subscriptionCard.locator(".provider-card-resets")).toHaveAttribute("data-urgency","warning");
-    await expect(subscriptionCard).toHaveAttribute("aria-label",/Earliest reported expiry.*incomplete/);
-    await expect(poolCard).toContainText("250 tokens");await expect(poolCard).toContainText("Resets unavailable");
+    await expect(subscriptionCard).toContainText("10% remaining");await expect(subscriptionCard).toContainText("1 member");await expect(subscriptionCard).toContainText("Selected member");
+    await expect(subscriptionPanel).toContainText("0 credits");await expect(subscriptionPanel).toContainText("3 resets (4d)");
+    await expect(subscriptionPanel.locator("meter")).toHaveAttribute("data-urgency","critical");
+    await expect(subscriptionPanel.locator(".provider-panel-resets")).toHaveAttribute("data-urgency","warning");
+    await expect(subscriptionPanel.locator(".provider-panel-resets")).toHaveAttribute("title",/Earliest reported expiry.*incomplete/);
+    await poolCard.click();await expect(poolPanel).toContainText("250 tokens");await expect(poolPanel).not.toContainText("unavailable");
     for(const width of [1280,390]) {
       await page.setViewportSize({width,height:844});
       await expect(subscriptionCard).toBeVisible();await expect(poolCard).toBeVisible();
-      await subscriptionCard.focus();await page.keyboard.press("Enter");
+      await subscriptionCard.focus();await page.keyboard.press("Enter");await expect(subscriptionPanel).toBeVisible();
+      await subscriptionPanel.getByRole("button",{name:"Provider details",exact:true}).click();
       await expect(dialog).toBeVisible();await expect(dialog.locator("#codex-limits-title")).toContainText("Subscription");
       await expect(dialog).toContainText("Credits: 0");await expect(dialog).toContainText("Earliest reported expiry");
       await dialog.getByRole("button",{name:"Close",exact:true}).click();
-      await poolCard.click();await expect(dialog.locator("#codex-limits-title")).toContainText("Pool");
+      await poolCard.click();await poolPanel.getByRole("button",{name:"Provider details",exact:true}).click();await expect(dialog.locator("#codex-limits-title")).toContainText("Pool");
       await expect(dialog).toContainText("250 of Not reported remaining");
-      await expect(dialog).toContainText("Reset information is unavailable");
+      await expect(dialog).not.toContainText("Reset information is unavailable");
       await dialog.getByRole("button",{name:"Close",exact:true}).click();
       assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
     }

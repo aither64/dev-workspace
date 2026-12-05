@@ -19,6 +19,7 @@ import (
 	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
 	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 )
 
 func TestProviderRequestFailureRetainsPrivateHostFacts(t *testing.T) {
@@ -134,6 +135,63 @@ func TestProviderPreviewUsesIndependentLimitsAndHidesPrivateCatalog(t *testing.T
 		if response.Code != http.StatusForbidden {
 			t.Fatalf("foreign origin accepted: %d", response.Code)
 		}
+	}
+}
+
+func TestProviderMemberCountsOptionalScope(t *testing.T) {
+	fixture := newCurrentRouteFixture(t, 1)
+	summary, err := session.Find(fixture.s.config.Workspace, "bound")
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity, err := session.ObservationIdentity(summary.Workspace, summary.Slug, filepath.Join(summary.Workspace, summary.Root, summary.Slug), summary.Codex.ThreadID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := func(path string) *httptest.ResponseRecorder {
+		response := httptest.NewRecorder()
+		fixture.s.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
+		return response
+	}
+	response := read("/api/codex-providers?memberSession=bound&memberIdentity=" + identity)
+	var view providerView
+	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &view) != nil || view.MemberCounts == nil || view.MemberCounts.State != "known" || view.MemberCounts.Session != "bound" || view.MemberCounts.Identity != identity || view.MemberCounts.Counts["openai"] != 2 || view.MemberCounts.RosterRevision == "" || view.MemberCounts.BindingRevision != "2" || !messageDigestPattern.MatchString(view.MemberCounts.Generation) {
+		t.Fatalf("member counts = %d %s", response.Code, response.Body.String())
+	}
+	store, err := teamruntime.NewStore(fixture.s.config.UserStateRoot, fixture.s.config.Workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release, err := store.TryLockOperation("bound")
+	if err != nil {
+		t.Fatal(err)
+	}
+	response = read("/api/codex-providers?memberSession=bound&memberIdentity=" + identity)
+	release()
+	view = providerView{}
+	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &view) != nil || view.MemberCounts == nil || view.MemberCounts.State != "unavailable" || view.MemberCounts.Reason != "busy" || view.Active != "openai" {
+		t.Fatalf("busy member count changed catalog response = %d %s", response.Code, response.Body.String())
+	}
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if got := fixture.s.providerMemberCounts(canceled, "bound", identity, []codexproviders.PublicProvider{{ID: "openai"}}); got.Reason != "canceled" {
+		t.Fatalf("canceled member count = %#v", got)
+	}
+	if response := read("/api/codex-providers?memberSession=bound"); response.Code != http.StatusBadRequest {
+		t.Fatalf("unpaired member scope = %d %s", response.Code, response.Body.String())
+	}
+	response = read("/api/codex-providers?memberSession=bound&memberIdentity=" + strings.Repeat("f", 64))
+	view = providerView{}
+	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &view) != nil || view.MemberCounts == nil || view.MemberCounts.State != "unavailable" || view.MemberCounts.Counts != nil || view.MemberCounts.Reason != "identity_changed" {
+		t.Fatalf("changed member identity = %d %s", response.Code, response.Body.String())
+	}
+	if err := os.WriteFile(filepath.Join(summary.Workspace, summary.Root, summary.Slug, "state.md"), []byte("---\nlifecycle: archived\n---\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	response = read("/api/codex-providers?memberSession=bound&memberIdentity=" + identity)
+	view = providerView{}
+	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &view) != nil || view.MemberCounts == nil || view.MemberCounts.State != "unsupported" || view.MemberCounts.Reason != "unsupported_scope" {
+		t.Fatalf("archived member scope = %d %s", response.Code, response.Body.String())
 	}
 }
 

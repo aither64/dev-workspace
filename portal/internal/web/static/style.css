@@ -401,6 +401,9 @@ a.icon-button { display: inline-flex; align-items: center; justify-content: cent
 .sidebar-menu-toggle { flex: none; padding: .25rem .6rem; font-size: 1.4rem; line-height: 1; }
 .sidebar-menu[popover] { max-height: calc(100vh - 1rem); overflow-y: auto; position: fixed; inset: auto; margin: 0; padding: .35rem; max-width: calc(100vw - 1rem); border: 1px solid var(--line); border-radius: 10px; background: var(--panel); color: var(--text); box-shadow: 0 8px 32px #0008; }
 .sidebar-menu a { display: block; padding: .65rem .8rem; border-radius: 6px; }
+.session-actions-popover { min-width: 13rem; }
+.session-actions-popover button { display: flex; width: 100%; align-items: center; gap: .7rem; padding: .65rem .8rem; border: 0; border-radius: 6px; text-align: left; }
+.session-actions-popover button:hover, .session-actions-popover button:focus-visible { background: var(--panel-2); }
 .menu-notifications { max-width: 100%; padding: .6rem .8rem .3rem; border-top: 1px solid var(--line); }
 .menu-notifications p { margin: .45rem 0; overflow-wrap: anywhere; }
 .menu-notifications .checkbox { margin: 0 0 .45rem; color: var(--text); }
@@ -488,9 +491,11 @@ a.icon-button { display: inline-flex; align-items: center; justify-content: cent
 .compact-sidebar .codex-limits-panel:not([popover]) { display: none; }
 .compact-sidebar .codex-limits-panel[popover] { position: fixed; inset: auto auto 1rem 68px; width: min(260px, calc(100vw - 80px)); max-height: calc(100dvh - 2rem); overflow-y: auto; margin: 0; padding: 1rem; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); box-shadow: 0 8px 32px #0008; }
 .session-body.compact-sidebar .sidebar-heading h1, .session-body.compact-sidebar .rail-label, .session-body.compact-sidebar .sidebar-actions > .badge { display: none; }
+.session-body.compact-sidebar .session-actions-popover .rail-label { display: inline; }
 .session-body.compact-sidebar .sidebar-heading { padding: 0; }
 .session-body.compact-sidebar .sidebar-toolbar { flex-direction: column; }
 .compact-sidebar .sidebar-home, .compact-sidebar .tab, .compact-sidebar .sidebar-actions button { justify-content: center; padding: .7rem .35rem; }
+.compact-sidebar .session-actions-popover button { justify-content: flex-start; padding: .65rem .8rem; }
 .session-body.compact-sidebar .sidebar-actions { gap: .45rem; }
 
 @media (max-width: 760px) {
@@ -651,20 +656,24 @@ button.icon-button:focus-visible { outline: 2px solid var(--accent); outline-off
 .session-body.compact-sidebar .tabs [data-session-tab="resources"] { flex-wrap: wrap; gap: .25rem; }
 .session-body.compact-sidebar .resource-counts { margin-left: 0; justify-content: center; font-size: .65rem; gap: .15rem; }
 
-/* Configured provider cards share the existing provider-details dialog. */
-.provider-cards { display: grid; gap: .45rem; margin-top: .5rem; }
-.provider-cards[hidden] { display: none; }
-.provider-card { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .2rem .4rem; width: 100%; padding: .5rem; border: 1px solid var(--line); text-align: left; font-size: .75rem; font-weight: 400; }
-.provider-card-name, .provider-card-usage { min-width: 0; overflow-wrap: anywhere; }
-.provider-card-badge, .provider-card-stale { grid-column: 1 / -1; color: var(--muted); font-size: .65rem; }
-.provider-card-credits, .provider-card-resets { grid-column: 1 / -1; overflow-wrap: anywhere; }
-.provider-card [data-urgency="warning"], .provider-card[data-stale="true"] .provider-card-stale { color: var(--warning); }
-.provider-card [data-urgency="critical"] { color: var(--danger); }
-.compact-sidebar .codex-limits-panel:has(.provider-cards:not([hidden])) { display: block; padding: .4rem 0 0; }
-.compact-sidebar .codex-limits-panel:has(.provider-cards:not([hidden])) > :not(.provider-cards) { display: none; }
-.compact-sidebar .provider-card { grid-template-columns: minmax(0, 1fr); justify-items: center; padding: .4rem .1rem; text-align: center; font-size: .6rem; }
-.compact-sidebar .provider-card-name { font-size: .58rem; }
-.compact-sidebar .provider-card-usage { font-size: .8rem; font-weight: 600; }
-.compact-sidebar .provider-card-badge, .compact-sidebar .provider-card-credits, .compact-sidebar .provider-card-stale { display: none; }
-.compact-sidebar .provider-card-resets { font-size: .55rem; }
+/* Configured providers share one tab owner and the existing details dialog. */
+.provider-browser { display: grid; gap: .5rem; margin-top: .5rem; }
+.provider-browser[hidden] { display: none; }
+.provider-count-status { margin: .4rem 0 0; font-size: .72rem; }
+.provider-tabs { display: flex; flex-wrap: wrap; gap: .35rem; }
+.provider-tab { display: grid; flex: 1 1 8rem; gap: .1rem; min-width: 0; padding: .5rem; border: 1px solid var(--line); text-align: left; font-size: .72rem; font-weight: 400; }
+.provider-tab[aria-selected="true"] { border-color: var(--accent); background: var(--panel-2); }
+.provider-tab-name, .provider-tab-usage, .provider-tab-members, .provider-tab-marker { min-width: 0; overflow-wrap: anywhere; }
+.provider-tab-marker { color: var(--accent); font-size: .65rem; }
+.provider-panel { padding: .55rem; border: 1px solid var(--line); border-radius: 8px; }
+.provider-panel[hidden] { display: none; }
+.provider-panel p { margin: .25rem 0; overflow-wrap: anywhere; }
+.provider-panel meter { width: 100%; }
+.provider-panel [data-urgency="warning"], .provider-panel-stale { color: var(--warning); }
+.provider-panel [data-urgency="critical"] { accent-color: var(--danger); color: var(--danger); }
+.compact-sidebar .codex-limits-panel:has(.provider-browser:not([hidden])) { display: block; padding: .4rem 0 0; }
+.compact-sidebar .codex-limits-panel:has(.provider-browser:not([hidden])) > :not(.provider-browser, .provider-count-status) { display: none; }
+.compact-sidebar .provider-tabs { flex-direction: column; }
+.compact-sidebar .provider-tab { flex-basis: auto; padding: .4rem; font-size: .62rem; }
+.compact-sidebar .provider-panel { font-size: .65rem; }
 [id$="-worker-provider"] { margin-bottom: 1rem; padding-bottom: 1rem; border-bottom: 1px solid var(--line); }

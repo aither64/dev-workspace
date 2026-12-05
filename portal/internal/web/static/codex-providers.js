@@ -1,10 +1,11 @@
 // Provider reads share the existing catalog/visibility refresh owner.
-export function createProviderPreview({request, onChange, session = "", now = Date.now, freshnessMs = 30000, deadlineMs = 10000, includeCards = false}) {
+export function createProviderPreview({request, onChange, session = "", memberSession = "", memberIdentity = "", now = Date.now, freshnessMs = 30000, deadlineMs = 10000, includeCards = false}) {
   let catalog = null, selected = "", snapshot = null, failed = false, loading = false;
   let stopped = false, paused = false, generation = 0, catalogRead = null, catalogFailed = false;
+  let memberCounts = null, memberCountsState = memberSession ? "loading" : "unsupported", memberCountsFailed = false, memberCountsLoading = Boolean(memberSession);
   const cache = new Map(), reads = new Map(), failures = new Set();
   const configured = () => [...new Map((catalog?.providers || []).map(provider => [provider.id, provider])).values()];
-  const state = () => ({catalog, selected, snapshot, failed, loading, cards: configured().map(provider =>
+  const state = () => ({catalog, selected, snapshot, failed, loading, memberCounts, memberCountsState, memberCountsFailed, memberCountsLoading, cards: configured().map(provider =>
     ({provider, snapshot:cache.get(provider.id)?.value || null, failed:catalogFailed || failures.has(provider.id), loading:reads.has(provider.id)}))});
   const changed = () => { if (!stopped && !paused) onChange(state()); };
   const begin = () => {
@@ -60,28 +61,59 @@ export function createProviderPreview({request, onChange, session = "", now = Da
   const refresh = () => {
     if (stopped || paused) return Promise.resolve();
     if (catalogRead?.current()) return catalogRead.promise;
-    const read = begin(), scope = session; catalogRead = read;
+    const read = begin(), scope = session, countScope = memberSession, countIdentity = memberIdentity; catalogRead = read;
+    if (countScope) memberCountsLoading = true;
+    changed();
     read.promise = (async () => {
       try {
-        const next = await request(`/api/codex-providers${scope ? `?session=${encodeURIComponent(scope)}` : ""}`, {signal: read.signal});
-        if (!read.current() || read.signal.aborted || scope !== session) return;
+        const query = new URLSearchParams();
+        if (scope) query.set("session", scope);
+        if (countScope && countIdentity) {query.set("memberSession", countScope); query.set("memberIdentity", countIdentity);}
+        const encoded = query.toString();
+        const next = await request(`/api/codex-providers${encoded ? `?${encoded}` : ""}`, {signal: read.signal});
+        if (!read.current() || read.signal.aborted || scope !== session || countScope !== memberSession || countIdentity !== memberIdentity) return;
         if (!Array.isArray(next.providers) || !next.providers.some(provider => provider.id === next.active)) throw new Error("Invalid provider catalog");
         const wasActive = catalog?.active;
         catalog = next; catalogFailed = false;
+        if (countScope) {
+          const value = next.memberCounts;
+          const ids = new Set(next.providers.map(provider => provider.id));
+          const revisions = value && /^\d+$/.test(value.rosterRevision || "") && /^\d+$/.test(value.bindingRevision || "");
+          const known = value?.state === "known" && value.session === countScope && value.identity === countIdentity &&
+            /^[0-9a-f]{64}$/.test(value.generation || "") && revisions && value.counts && typeof value.counts === "object" &&
+            Object.keys(value.counts).length === ids.size && [...ids].every(id => Number.isInteger(value.counts[id]) && value.counts[id] >= 0);
+          if (known) {
+            const sameGeneration = memberCounts?.generation === value.generation;
+            if (sameGeneration && (BigInt(value.rosterRevision) < BigInt(memberCounts.rosterRevision) || BigInt(value.bindingRevision) < BigInt(memberCounts.bindingRevision))) {
+              memberCountsFailed = true; memberCountsState = "unavailable";
+            } else {
+              if (!sameGeneration) memberCounts = null;
+              memberCounts = value; memberCountsState = "known"; memberCountsFailed = false;
+            }
+          } else if (value?.session === countScope && value.identity === countIdentity && ["unavailable", "unsupported"].includes(value.state)) {
+            memberCountsState = value.state; memberCountsFailed = value.state === "unavailable";
+            if (value.state === "unsupported") memberCounts = null;
+          } else if (value == null) {
+            memberCounts = null; memberCountsState = "unsupported"; memberCountsFailed = false;
+          } else {
+            memberCounts = null; memberCountsState = "unavailable"; memberCountsFailed = true;
+          }
+        }
         if (wasActive && wasActive !== catalog.active) {cache.clear(); failures.clear(); retireReads(); snapshot = null;}
         const ids = new Set(configured().map(provider => provider.id));
         for (const id of cache.keys()) if (!ids.has(id)) cache.delete(id);
         for (const [id, pending] of reads) if (!ids.has(id)) {pending.cancel(); reads.delete(id);}
         if (!ids.has(selected)) select(catalog.active); else changed();
         await Promise.all((includeCards ? configured().map(provider => provider.id) : [selected]).map(id => readProvider(id)));
-      } catch (_) {if (read.current()) {catalogFailed = true; failed = true; changed();}}
-      finally {read.finish(); if (catalogRead === read && read.current()) catalogRead = null;}
+      } catch (_) {if (read.current()) {catalogFailed = true; failed = true; if (countScope) {memberCountsState = "unavailable"; memberCountsFailed = true;} changed();}}
+      finally {read.finish(); if (catalogRead === read && read.current()) {catalogRead = null; memberCountsLoading = false; changed();}}
     })();
     return read.promise;
   };
   return {state, select, refresh, refreshPreview,
     refreshProvider: (id, force = false) => configured().some(provider => provider.id === id) ? readProvider(id, force) : Promise.resolve(),
     async setSession(value) {if (session === value) return refresh(); retire(); session=value; catalog=null; selected=""; snapshot=null; failed=false; catalogFailed=false; cache.clear(); failures.clear(); changed(); return refresh();},
+    async setMemberScope(scope, identity) {if (memberSession === scope && memberIdentity === identity) return refresh(); retire(); memberSession=scope; memberIdentity=identity; memberCounts=null; memberCountsState=scope ? "loading" : "unsupported"; memberCountsFailed=false; memberCountsLoading=Boolean(scope); changed(); return refresh();},
     pause() {paused=true; retire();}, resume() {paused=false; return refresh();},
     stop() {stopped=true; retire();},
   };
@@ -93,26 +125,27 @@ export function providerUsageSummary(snapshot) {
   if (windows.length) {
     const window = windows.reduce((lowest, value) => value.usedPercent > lowest.usedPercent ? value : lowest);
     const remaining = Math.max(0, Math.min(100, 100 - window.usedPercent));
-    return {text:`${remaining}%`, label:`${windowLabel(window.windowDurationMins)}: ${remaining}% remaining`,
+    return {known:true, text:`${remaining}%`, label:`${windowLabel(window.windowDurationMins)}: ${remaining}% remaining`, remaining,
+      window:windowLabel(window.windowDurationMins), resetsAt:Number.isFinite(window.resetsAt) ? window.resetsAt : null,
       urgency:remaining <= 10 ? "critical" : remaining <= 20 ? "warning" : ""};
   }
   const quota = (snapshot?.metrics?.keyQuotas || []).find(row => typeof row.remaining_value === "number" && Number.isFinite(row.remaining_value));
   if (quota) {
     const text = `${new Intl.NumberFormat(undefined, {maximumFractionDigits:2}).format(quota.remaining_value)} ${quota.limit_type}`;
-    return {text, label:`${text} remaining · ${quota.limit_window}${quota.model_filter ? ` · ${quota.model_filter}` : ""}`, urgency:""};
+    return {known:false, text, quantity:text, label:`${text} remaining · ${quota.limit_window}${quota.model_filter ? ` · ${quota.model_filter}` : ""}`, urgency:""};
   }
-  return {text:"?", label:"Usage unavailable", urgency:""};
+  return {known:false, text:"", label:"", urgency:""};
 }
 
 export function providerResetSummary(resets, now = Date.now()) {
-  if (!resets || !Number.isInteger(resets.availableCount) || resets.availableCount < 0) return {text:"Resets unavailable", label:"Reset information is unavailable", urgency:""};
+  if (!resets || !Number.isInteger(resets.availableCount) || resets.availableCount < 0) return {known:false, text:"", label:"", urgency:""};
   const count = `${resets.availableCount} ${resets.availableCount === 1 ? "reset" : "resets"}`;
   const finite = (resets.credits || []).filter(credit => credit.status === "available" && credit.resetType === "codexRateLimits" &&
     typeof credit.expiresAt === "number" && Number.isFinite(credit.expiresAt));
-  if (!finite.length) return {text:count, label:`${count}. Expiry details may be incomplete.`, urgency:""};
+  if (!finite.length) return {known:true, text:count, label:`${count}. Expiry details may be incomplete.`, urgency:""};
   const expiry = Math.min(...finite.map(credit => credit.expiresAt)) * 1000, remaining = expiry - now;
   const duration = remaining <= 0 ? "expired" : remaining < 86400000 ? `${Math.ceil(remaining / 3600000)}h` : `${Math.ceil(remaining / 86400000)}d`;
-  return {text:`${count} (${duration} reported)`, label:`${count}. Earliest reported expiry: ${new Date(expiry).toLocaleString()}. Details may be incomplete.`,
+  return {known:true, text:`${count} (${duration})`, label:`${count}. Earliest reported expiry: ${new Date(expiry).toLocaleString()}. Details may be incomplete.`,
     urgency:remaining <= 86400000 ? "critical" : remaining <= 7 * 86400000 ? "warning" : "", expiry};
 }
 

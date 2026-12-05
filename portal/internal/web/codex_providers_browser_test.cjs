@@ -214,6 +214,39 @@ test("session scope changes ignore an outstanding catalog for the old scope", as
   assert.equal(preview.state().catalog.session,"two");assert.equal(preview.state().selected,"pool");
 });
 
+test("member counts keep their fixed scope and refuse stale or incomplete revisions", async () => {
+  const {createProviderPreview}=await import(moduleURL);
+  const identity="a".repeat(64), generation="b".repeat(64), calls=[];
+  let answer={...catalog,memberCounts:{session:"one",identity,state:"known",counts:{openai:1,pool:2},rosterRevision:"7",bindingRevision:"9",generation}};
+  const preview=createProviderPreview({session:"one",memberSession:"one",memberIdentity:identity,onChange:()=>{},request:async url=>{
+    calls.push(url);
+    if(url.startsWith("/api/codex-providers"))return answer;
+    return {provider:{id:new URL(url,"http://fixture").searchParams.get("provider")},windows:[]};
+  }});
+  await preview.refresh();
+  assert.match(calls[0],/session=one/);assert.match(calls[0],/memberSession=one/);assert.match(calls[0],new RegExp(`memberIdentity=${identity}`));
+  assert.deepEqual(preview.state().memberCounts.counts,{openai:1,pool:2});assert.equal(preview.state().memberCountsState,"known");
+  answer={...catalog,memberCounts:{session:"one",identity,state:"unavailable",reason:"busy"}};
+  await preview.refresh();assert.equal(preview.state().memberCounts.counts.pool,2);assert.equal(preview.state().memberCountsFailed,true);
+  answer={...catalog,memberCounts:{session:"one",identity,state:"known",counts:{openai:2,pool:1},rosterRevision:"6",bindingRevision:"9",generation}};
+  await preview.refresh();assert.equal(preview.state().memberCounts.counts.pool,2,"regressed revision replaced a confirmed count");
+  answer={...catalog,memberCounts:{session:"one",identity,state:"known",counts:{openai:3,pool:0},rosterRevision:"1",bindingRevision:"1",generation:"c".repeat(64)}};
+  await preview.refresh();assert.deepEqual(preview.state().memberCounts.counts,{openai:3,pool:0},"new admitted generation did not replace its prior snapshot");
+  const before=calls.length;await preview.setSession("");
+  const fixed=calls.slice(before).find(call=>call.startsWith("/api/codex-providers"));
+  assert.match(fixed,/memberSession=one/);assert.doesNotMatch(fixed,/[?&]session=/);
+});
+
+test("provider summaries omit unknown values and retain exact reset qualifications", async () => {
+  const {providerUsageSummary,providerResetSummary}=await import(moduleURL);
+  assert.deepEqual(providerUsageSummary({windows:[]}),{known:false,text:"",label:"",urgency:""});
+  const usage=providerUsageSummary({windows:[{windowDurationMins:300,usedPercent:35,resetsAt:1900000000},{windowDurationMins:10080,usedPercent:81,resetsAt:2000000000}]});
+  assert.equal(usage.remaining,19);assert.equal(usage.window,"Weekly");assert.equal(usage.resetsAt,2000000000);assert.equal(usage.urgency,"warning");
+  assert.equal(providerResetSummary(null).text,"");
+  const reset=providerResetSummary({availableCount:2,credits:[{status:"available",resetType:"codexRateLimits",expiresAt:9*86400}]},0);
+  assert.equal(reset.text,"2 resets (9d)");assert.match(reset.label,/Earliest reported expiry/);assert.match(reset.label,/incomplete/);
+});
+
 test("operation status distinguishes waiting, applying and recovery", async () => {
   const {providerOperationText} = await import(moduleURL);
   assert.match(providerOperationText({phase:"waiting",target:"pool",blockers:["Session creation."]},catalog.providers),/switching to Pool.*Session creation/);
@@ -250,7 +283,8 @@ async function popup(backend) {
   dialog.querySelector = selector => controls.get(selector.match(/\[data-provider-(.*)\]/)[1]);
   dialog.close = () => {dialog.open=false;dialog.emit("close");};
   let poll;
-  const context = {dialog,...helpers,slug:"",providers:null,providerBusy:false,providerAttempt:null,observedActiveProvider:"",
+  const context = {dialog,...helpers,slug:"",body:{dataset:{}},providers:null,providerBusy:false,providerAttempt:null,observedActiveProvider:"",
+    applySelectedMemberProvider:()=>true,
     client:{},providerCatalogSnapshot:null,limitsPanel:{querySelector:()=>null},limitsSnapshot:null,limitsLeaving:false,limits:{invalidate(){},refresh:async()=>{}},renderAccountDetails(){},
     crypto:{randomUUID},document:{addEventListener(){},hidden:false,createElement:control,dispatchEvent(){},querySelector:()=>null,getElementById:control},CustomEvent:class {},
     setInterval:fn => {poll=fn;return 1;},clearInterval(){},addEventListener(){},
@@ -328,6 +362,7 @@ test("sidebar follows its session after a default switch while the dialog previe
   const calls = [], events = [];
   const context = {createCodexLimitsReader,slug:"page-session",observedActiveProvider:"openai",
     limits:null,limitsSnapshot:null,notice:{failure(){},success(){},begin(){}},
+    applySelectedMemberProvider:()=>true,
     refreshPolicy:{limitsMs:0,limitsDeadlineMs:1000,retryInitialMs:0},
     document:{addEventListener(){},hidden:false,dispatchEvent:event=>events.push(event.type)},CustomEvent:class {constructor(type){this.type=type;}},
     // The preview is deliberately a different scope and must not supply the
@@ -563,10 +598,10 @@ test("scoped credits reach both real renderers without losing zero or availabili
     let snapshot;
     const reader=createScopedProviderReader({provider:async()=>info},value=>{snapshot=value;api.render(value);},{threadId:"member",isCurrent:()=>true});
     await reader.refresh(); assert.deepEqual(snapshot.credits,credits);
-    if(detail)assert(details.textContent.includes(detail));else assert.match(details.textContent,/Credits were not reported/);
+    if(detail)assert(details.textContent.includes(detail));else assert(!/credit/i.test(details.textContent));
     if(compact)assert(content.textContent.includes(compact));else assert(!/credits/i.test(content.textContent));
     info={...info,usage:{state:"unavailable",reason:"usage_unavailable"}};
-    await reader.refresh(true);assert.equal(snapshot.credits,undefined);assert.match(details.textContent,/Usage is unavailable/);assert.match(details.textContent,/Credits were not reported/);
+    await reader.refresh(true);assert.equal(snapshot.credits,undefined);assert.match(details.textContent,/Usage is unavailable/);assert(!/credit/i.test(details.textContent));
     assert(!content.textContent.includes("0 credits"));reader.pause();
   }
 });
@@ -621,10 +656,10 @@ test("usage and reset summaries preserve unavailable, quantities and exact thres
     const result=usage({windows:[{usedPercent:0,windowDurationMins:10080},{usedPercent:100-remaining,windowDurationMins:300}]});
     assert.equal(result.text,`${remaining}%`);assert.equal(result.urgency,urgency);assert.match(result.label,/5h/);
   }
-  assert.equal(usage({windows:[{usedPercent:null},{usedPercent:NaN}]}).text,"?");
+  assert.equal(usage({windows:[{usedPercent:null},{usedPercent:NaN}]}).text,"");
   const units=usage({metrics:{keyQuotas:[{remaining_value:250,limit_type:"tokens",limit_window:"day"}]}});
   assert.equal(units.text,"250 tokens");assert.equal(units.urgency,"");
-  assert.equal(reset(null).text,"Resets unavailable");
+  assert.equal(reset(null).text,"");
   assert.equal(reset({availableCount:0,credits:null}).text,"0 resets");
   assert.equal(reset({availableCount:8,credits:null}).text,"8 resets");
   const now=1700000000000,day=86400000;
@@ -636,32 +671,48 @@ test("usage and reset summaries preserve unavailable, quantities and exact thres
     if(delta<0)assert.match(result.text,/expired/);
   }
   const partial=reset({availableCount:5,credits:[credit((now+4*day)/1000),{...credit(1),status:"redeemed"}]},now);
-  assert.equal(partial.text,"5 resets (4d reported)");
+  assert.equal(partial.text,"5 resets (4d)");
   assert.equal(reset({availableCount:1,credits:[{...credit(1),resetType:"unknown"}]},now).text,"1 reset");
 });
 
-test("actual configured cards keep stable controls, provider detail identity and qualified reset labels", async () => {
+test("actual configured provider tabs keep stable inspection and selected-member identity", async () => {
   const helpers=await import(moduleURL), source=readFileSync(__dirname+"/static/app.js","utf8");
+  const stateStart=source.indexOf("  let selectedMemberProviderID = "),stateEnd=source.indexOf("  let providerCatalogSnapshot = ",stateStart);
   const start=source.indexOf("    const cardContainer = "),end=source.indexOf("    providers = createProviderPreview",start);
-  assert(start>0&&end>start);
-  const node=()=>({dataset:{},children:[],textContent:"",listeners:{},append(...children){this.children.push(...children);},
-    addEventListener(name,fn){this.listeners[name]=fn;},setAttribute(name,value){this[name]=value;},remove(){}});
-  const container=node(),writes=[],opened=[];
-  const context={...helpers,document:{createElement:node},limitsPanel:{querySelector:()=>container},content:node(),toggle:node(),
-    providerCatalogSnapshot:{session:"one",active:"pool"},slug:"one",limitsSnapshot:{provider:{id:"openai"}},
+  assert(stateStart>0&&stateEnd>stateStart&&start>0&&end>start);
+  const node=()=>({dataset:{},children:[],textContent:"",listeners:{},hidden:false,
+    append(...children){this.children.push(...children);},replaceChildren(...children){this.children=children;this.textContent="";},
+    insertBefore(child,before){this.children=this.children.filter(value=>value!==child);const at=before?this.children.indexOf(before):-1;if(at<0)this.children.push(child);else this.children.splice(at,0,child);},
+    addEventListener(name,fn){this.listeners[name]=fn;},setAttribute(name,value){this[name]=value;},remove(){this.removed=true;},focus(){document.activeElement=this;},
+    querySelectorAll(selector){return selector==='[role="tab"]'?this.children.filter(child=>child.role==="tab"):[];}});
+  const tabs=node(),panels=node(),status=node(),container=node();
+  container.querySelector=selector=>selector==="[data-provider-tabs]"?tabs:selector==="[data-provider-panels]"?panels:null;
+  const writes=[],opened=[],document={activeElement:null,createElement:node};
+  const context={...helpers,document,body:{dataset:{sessionObservation:"a".repeat(64)}},limitsPanel:{querySelector:selector=>selector==="[data-provider-cards]"?container:selector==="[data-provider-count-status]"?status:null},content:node(),toggle:node(),
+    providerCatalogSnapshot:{session:"one",active:"pool"},slug:"one",selectedMember:"",currentThreadId:"thread-1",limitsSnapshot:{provider:{id:"openai"}},
     providers:{select:id=>writes.push(id)},openDetails:()=>opened.push(writes.at(-1)),formatCreditBalance:value=>value??null};
-  const render=vm.runInNewContext(source.slice(start,end)+'\nrenderProviderCards',context);
-  const state={catalog:{session:"one",active:"pool"},cards:[
+  const api=vm.runInNewContext(source.slice(stateStart,stateEnd)+source.slice(start,end)+
+    '\n({render:renderProviderCards,apply:applySelectedMemberProvider,marker:()=>selectedMemberProviderID})',context);
+  const state={catalog:{session:"one",active:"pool",providers:catalog.providers},selected:"openai",memberCountsState:"known",memberCounts:{counts:{pool:2,openai:1}},cards:[
     {provider:{id:"pool",label:"Pool"},snapshot:{provider:{id:"pool"},metrics:{keyQuotas:[{remaining_value:5,limit_type:"requests",limit_window:"day"}]}}},
     {provider:{id:"openai",label:"Subscription"},snapshot:{provider:{id:"openai"},windows:[{usedPercent:91,windowDurationMins:300}],credits:{balance:"0"},rateLimitResetCredits:{availableCount:0,credits:null}}},
   ]};
-  render(state);assert.equal(container.children.length,2);const buttons=[...container.children];
-  assert.match(buttons[0]["aria-label"],/Pool.*5 requests.*Reset information is unavailable.*Session default/);
-  assert.match(buttons[1]["aria-label"],/Subscription.*9% remaining.*0 resets.*Selected worker/);
-  assert.equal(buttons[1].children[1].dataset.urgency,"critical");
-  assert.equal(writes.length,0);buttons[1].listeners.click();assert.deepEqual(opened,["openai"]);
-  state.cards[1].failed=true;render(state);assert.equal(container.children[1],buttons[1],"refresh preserves keyboard focus target");
-  assert.match(buttons[1]["aria-label"],/Stale/);assert.equal(writes.length,1,"renders cause no provider/model mutation");
+  assert.equal(api.apply({providerInfo:{threadId:"thread-1"},provider:{id:"openai"}},false),true);
+  api.render(state);assert.equal(tabs.children.length,2);assert.equal(panels.children.length,2);const buttons=[...tabs.children];
+  assert.match(buttons[0]["aria-label"],/Pool.*2 members/);assert.doesNotMatch(buttons[0]["aria-label"],/Selected member|Session default/);
+  assert.match(buttons[1]["aria-label"],/Subscription.*9% remaining.*1 member.*Selected member/);
+  assert.equal(panels.children[0].hidden,true);assert.equal(panels.children[1].hidden,false);assert.equal(writes.length,0);
+  buttons[0].listeners.click();assert.deepEqual(writes,["pool"]);state.selected="pool";api.render(state);
+  context.selectedMember="implementer1";context.currentThreadId="thread-2";
+  assert.equal(api.apply({providerInfo:{threadId:"thread-2"},provider:{id:"openai"}},false),true);
+  api.render(state);assert.deepEqual(writes,["pool","openai"],"new member route activates its provider exactly once");
+  state.selected="openai";api.render(state);assert.deepEqual(writes,["pool","openai"]);
+  assert.equal(api.apply({providerInfo:{threadId:"thread-1"},provider:{id:"pool"}},false),false,"late old member response was accepted");
+  assert.equal(api.apply({providerInfo:{threadId:"thread-1"},provider:{id:"pool"}},true),false,"late old member failure was accepted");
+  assert.equal(api.marker(),"openai");
+  panels.children[1].children.at(-1).listeners.click();assert.deepEqual(opened,["openai"]);
+  const stable=buttons[1];state.cards[1].failed=true;api.render(state);assert.equal(tabs.children[1],stable,"refresh preserves keyboard focus target");
+  assert.equal(writes.length,3,"renders cause no provider or member mutation");
 });
 
 test("terminal provider errors retain explicit manual switching without releasing uncertain intents", async () => {

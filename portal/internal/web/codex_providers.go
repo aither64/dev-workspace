@@ -2,6 +2,8 @@ package web
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,6 +19,8 @@ import (
 	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
 	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
+	"golang.org/x/sys/unix"
 )
 
 type providerView struct {
@@ -26,6 +31,18 @@ type providerView struct {
 	Session         string                          `json:"session,omitempty"`
 	Inherited       bool                            `json:"inherited"`
 	WorkerOverrides bool                            `json:"workerOverrides,omitempty"`
+	MemberCounts    *providerMemberCountsView       `json:"memberCounts,omitempty"`
+}
+
+type providerMemberCountsView struct {
+	Session         string         `json:"session"`
+	Identity        string         `json:"identity"`
+	State           string         `json:"state"`
+	Counts          map[string]int `json:"counts,omitempty"`
+	RosterRevision  string         `json:"rosterRevision,omitempty"`
+	BindingRevision string         `json:"bindingRevision,omitempty"`
+	Generation      string         `json:"generation,omitempty"`
+	Reason          string         `json:"reason,omitempty"`
 }
 
 // The legacy native resolver registers this adapter. Shared portal reads never
@@ -171,7 +188,116 @@ func (s *Server) codexProviders(w http.ResponseWriter, r *http.Request) {
 		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Providers unavailable"})
 		return
 	}
+	memberSession, memberIdentity := r.URL.Query().Get("memberSession"), r.URL.Query().Get("memberIdentity")
+	if (memberSession == "") != (memberIdentity == "") || memberSession != "" && (!session.ValidSlug(memberSession) || !messageDigestPattern.MatchString(memberIdentity)) {
+		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid provider member scope"})
+		return
+	}
+	if memberSession != "" {
+		view.MemberCounts = s.providerMemberCounts(r.Context(), memberSession, memberIdentity, view.Providers)
+	}
 	s.writeJSON(w, http.StatusOK, view)
+}
+
+func unavailableProviderMemberCounts(slug, identity, reason string) *providerMemberCountsView {
+	return &providerMemberCountsView{Session: slug, Identity: identity, State: "unavailable", Reason: reason}
+}
+
+func (s *Server) providerMemberCounts(ctx context.Context, slug, identity string, providers []codexproviders.PublicProvider) *providerMemberCountsView {
+	result := unavailableProviderMemberCounts(slug, identity, "validation_failed")
+	_, unlockTransition, err := s.acquireTransitionContext(ctx, unix.LOCK_SH)
+	if err != nil {
+		if ctx.Err() != nil {
+			result.Reason = "canceled"
+		} else {
+			result.Reason = "busy"
+		}
+		return result
+	}
+	defer unlockTransition()
+	if err := s.requireCurrentHostProfileFor(slug); err != nil {
+		result.Reason = "generation_changed"
+		return result
+	}
+	summary, err := session.Find(s.config.Workspace, slug)
+	if err != nil {
+		result.Reason = "identity_changed"
+		return result
+	}
+	if summary.Archived || summary.Lifecycle == "archived" || summary.Codex.ThreadID == "" || summary.Backend != nil || summary.Codex.BindingSchema < 3 {
+		return &providerMemberCountsView{Session: slug, Identity: identity, State: "unsupported", Reason: "unsupported_scope"}
+	}
+	directory := filepath.Join(summary.Workspace, summary.Root, summary.Slug)
+	observed, err := session.ObservationIdentity(summary.Workspace, summary.Slug, directory, summary.Codex.ThreadID)
+	if err != nil || observed != identity {
+		result.Reason = "identity_changed"
+		return result
+	}
+	runtimeLock, err := session.LockRuntimeShared(s.config.AuthorityDir, slug)
+	if err != nil {
+		result.Reason = "busy"
+		return result
+	}
+	defer runtimeLock.Close()
+	store, err := teamruntime.NewStore(s.config.UserStateRoot, s.config.Workspace)
+	if err != nil {
+		return result
+	}
+	release, err := store.TryLockOperation(slug)
+	if err != nil {
+		result.Reason = "busy"
+		return result
+	}
+	defer release()
+	if ctx.Err() != nil {
+		result.Reason = "canceled"
+		return result
+	}
+	if err := s.requireCurrentHostProfileFor(slug); err != nil {
+		result.Reason = "generation_changed"
+		return result
+	}
+	counts, err := store.CurrentProviderMemberCounts(slug, summary.Codex.ThreadID)
+	if err != nil {
+		result.Reason = "route_unavailable"
+		return result
+	}
+	known := make(map[string]int, len(providers))
+	for _, provider := range providers {
+		known[provider.ID] = 0
+	}
+	for provider, count := range counts.Counts {
+		if _, ok := known[provider]; !ok || count < 0 {
+			result.Reason = "provider_changed"
+			return result
+		}
+		known[provider] = count
+	}
+	again, err := session.Find(s.config.Workspace, slug)
+	if err != nil || again.Root != summary.Root || again.Codex != summary.Codex || again.Archived != summary.Archived {
+		result.Reason = "identity_changed"
+		return result
+	}
+	after, err := session.ObservationIdentity(again.Workspace, again.Slug, filepath.Join(again.Workspace, again.Root, again.Slug), again.Codex.ThreadID)
+	if err != nil || after != identity || ctx.Err() != nil {
+		result.Reason = "identity_changed"
+		return result
+	}
+	if err := store.ValidateCurrentProviderMemberCounts(slug, summary.Codex.ThreadID, counts); err != nil {
+		result.Reason = "route_changed"
+		return result
+	}
+	if err := s.requireCurrentHostProfileFor(slug); err != nil {
+		result.Reason = "generation_changed"
+		return result
+	}
+	generationInput := strings.Join([]string{s.config.PackageRoot, counts.Incarnation, identity, strconv.FormatUint(counts.BindingRevision, 10)}, "\x00")
+	generationSum := sha256.Sum256([]byte(generationInput))
+	return &providerMemberCountsView{
+		Session: slug, Identity: identity, State: "known", Counts: known,
+		RosterRevision: strconv.FormatUint(counts.RosterRevision, 10), BindingRevision: strconv.FormatUint(counts.BindingRevision, 10),
+		Generation: hex.EncodeToString(generationSum[:]),
+	}
 }
 
 func (s *Server) providerMutation(w http.ResponseWriter, r *http.Request, cancel bool) {

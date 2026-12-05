@@ -1535,6 +1535,13 @@ existing output bounds. A departing browser cancels only its own wait; the last
 waiter or portal shutdown cancels the helper process group. Shutdown joins those
 helpers. Invalidation fences late results, and all snapshots disappear on restart.
 
+## Session actions
+
+The session sidebar groups Fork, Archive, Revive and Delete under **Session
+actions**. The disclosure changes only where these controls appear. Each action
+keeps its existing availability, confirmation, retry and permission checks.
+Closing an action dialog returns keyboard focus to the Session actions button.
+
 ## Automatic archival overview
 
 The ⋮ menu at the top of the workspace and session sidebars contains

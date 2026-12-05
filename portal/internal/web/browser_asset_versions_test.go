@@ -38,6 +38,17 @@ func TestBrowserAssetVersionsForRetryAndQuestionUI(t *testing.T) {
 	session := read("templates/session.html")
 	versionAfter(session, "/codex/assets/conversation.css", 11)
 	versionAfter(session, "/static/style.css", 24)
+	for _, identity := range []string{`id="session-actions-toggle"`, `id="session-actions"`, `popover="auto"`, `id="fork-open"`, `id="archive-session-open"`, `id="revive-session-open"`, `id="delete-session-open"`} {
+		if strings.Count(session, identity) != 1 {
+			t.Fatalf("session actions must retain one %s", identity)
+		}
+	}
+	limits := read("templates/index.html")
+	for _, identity := range []string{"data-provider-count-status", "data-provider-tabs", "data-provider-panels"} {
+		if strings.Count(limits, identity) != 1 {
+			t.Fatalf("provider tabs must retain one %s", identity)
+		}
+	}
 	// All consumers of the changed app entry point select the same fresh
 	// bytes, including navigation from index/archival to the conversation.
 	var appVersion int
