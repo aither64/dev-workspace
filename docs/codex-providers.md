@@ -550,6 +550,13 @@ session's runtime authority; another session's pending switch or projection does
 not make that caller inactive. Malformed binding state and ambiguous callers
 still refuse reporting.
 
+Profile activation updates portal and CLI code, but an existing native process
+can retain a package-pinned `team-mcp` command. Verify the serving helper as well
+as the selected profile before declaring reporting repaired. Reloading an
+unchanged pinned command still starts the old executable. Use the supported
+runtime maintenance or MCP configuration refresh path and verify an actual
+member report with its receipt; preserve active work through the cutover.
+
 A marked session keeps the original manifest root and roster member IDs. Its
 current native IDs come from the strict binding state and matching ready runtime
 authority (schema 3 or 4). The portal resolves the same visible conversation to those current
