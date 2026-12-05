@@ -1809,6 +1809,9 @@
   const sidebarMenuToggle = document.querySelector(".sidebar-menu-toggle");
   const sessionActions = document.getElementById("session-actions");
   const sessionActionsToggle = document.getElementById("session-actions-toggle");
+  const sessionPrimaryActions = ["archive-session-open", "revive-session-open", "revive-session-retry"]
+    .map(id => document.getElementById(id)).filter(Boolean);
+  let sessionDialogOpener = sessionActionsToggle;
   const positionPopover = (popover, toggle) => {
     if (!popover?.matches(":popover-open") || !toggle) return;
     const button = toggle.getBoundingClientRect();
@@ -1826,18 +1829,29 @@
     event.preventDefault(); sessionActions.hidePopover(); sessionActionsToggle?.focus();
   });
   sessionActions?.addEventListener("click", event => {
-    if (event.target.closest("button")) sessionActions.hidePopover();
+    if (event.target.closest("button")) {
+      sessionDialogOpener = sessionActionsToggle;
+      sessionActions.hidePopover();
+    }
   }, {capture:true});
+  for (const control of sessionPrimaryActions) control.addEventListener("click", () => {sessionDialogOpener = control;}, {capture:true});
+  const focusSessionActionOpener = () => queueMicrotask(() => {
+    const control = [sessionDialogOpener, ...sessionPrimaryActions, sessionActionsToggle]
+      .find(candidate => candidate && !candidate.hidden && !candidate.disabled);
+    control?.focus();
+  });
   for (const id of ["fork-dialog", "archive-session-dialog", "revive-session-dialog", "delete-session-dialog"]) {
-    document.getElementById(id)?.addEventListener("close", () => sessionActionsToggle?.focus());
+    document.getElementById(id)?.addEventListener("close", focusSessionActionOpener);
   }
   window.addEventListener("resize", positionSidebarMenu);
   document.querySelector(".sidebar-content")?.addEventListener("scroll", positionSidebarMenu, {passive: true});
   const narrowSidebar = globalThis.matchMedia("(max-width: 760px)");
   let comparisonOpen = false;
+  let updateLimitsOverviewMode = () => {};
   const updateSidebar = () => {
     const reviewing = comparisonOpen && document.getElementById("repositories")?.classList.contains("active");
     body.classList.toggle("compact-sidebar", narrowSidebar.matches || Boolean(reviewing));
+    updateLimitsOverviewMode();
     positionSidebarMenu();
   };
   narrowSidebar.addEventListener("change", updateSidebar);
@@ -2007,14 +2021,24 @@
       const value = Number(balance);
       return Number.isFinite(value) ? creditFormatter.format(value) : null;
     };
-    const openDetails = () => { renderAccountDetails(); dialog.showModal(); void limits?.refresh(); void providers?.refresh(); };
-    limitsPanel.querySelector("[data-limits-details]").addEventListener("click", openDetails);
+    const detailsButton = limitsPanel.querySelector("[data-limits-details]");
+    let detailsOpener = detailsButton;
+    const openDetails = event => {
+      detailsOpener = event?.currentTarget || detailsButton;
+      if (limitsPanel.matches(":popover-open")) limitsPanel.hidePopover();
+      renderAccountDetails(); dialog.showModal(); void limits?.refresh(); void providers?.refresh();
+    };
+    detailsButton.addEventListener("click", openDetails);
     dialog.querySelector("[data-limits-close]").addEventListener("click", () => dialog.close());
     toggle.removeAttribute("popovertarget");
     toggle.setAttribute("aria-controls", dialog.id); toggle.setAttribute("aria-haspopup", "dialog");
-    toggle.addEventListener("click", openDetails);
-    dialog.addEventListener("close", () => toggle.setAttribute("aria-expanded", "false"));
-    dialog.addEventListener("toggle", event => toggle.setAttribute("aria-expanded", String(event.newState === "open")));
+    toggle.addEventListener("click", event => {if (!limitsPanel.hasAttribute("popover")) openDetails(event);});
+    dialog.addEventListener("close", () => {
+      toggle.setAttribute("aria-expanded", "false");
+      const opener = body.classList.contains("compact-sidebar") ? toggle : detailsOpener;
+      if (opener && !opener.hidden && !opener.disabled) queueMicrotask(() => opener.focus());
+    });
+    dialog.addEventListener("toggle", event => {if (!limitsPanel.hasAttribute("popover")) toggle.setAttribute("aria-expanded", String(event.newState === "open"));});
     const resetFeedback = outcome => {
       if (!outcome) return;
       resetStatus.textContent = ({reset: "Reset used.",
@@ -2315,6 +2339,27 @@
     const clearProviderFeedback = () => {providerFeedbackOperationId = ""; providerActionError.hidden = true; renderProviderStatus(providers.state());};
     dialog.addEventListener("close", clearProviderFeedback);
     const cardContainer = limitsPanel.querySelector("[data-provider-cards]");
+    limitsPanel.addEventListener("toggle", event => {
+      toggle.setAttribute("aria-expanded", String(event.newState === "open"));
+      if (event.newState === "closed") queueMicrotask(() => {if (!dialog.open && body.classList.contains("compact-sidebar")) toggle.focus();});
+    });
+    updateLimitsOverviewMode = () => {
+      const compact = body.classList.contains("compact-sidebar");
+      if (compact) {
+        limitsPanel.setAttribute("popover", "auto");
+        toggle.setAttribute("popovertarget", limitsPanel.id);
+        toggle.setAttribute("aria-controls", limitsPanel.id);
+        toggle.removeAttribute("aria-haspopup");
+      } else {
+        if (limitsPanel.matches(":popover-open")) limitsPanel.hidePopover();
+        limitsPanel.removeAttribute("popover");
+        toggle.removeAttribute("popovertarget");
+        toggle.setAttribute("aria-controls", dialog.id);
+        toggle.setAttribute("aria-haspopup", "dialog");
+        toggle.setAttribute("aria-expanded", "false");
+      }
+    };
+    updateLimitsOverviewMode();
     const cardNodes = new Map();
     const relativeReset = epoch => {
       const difference = epoch * 1000 - Date.now(), absolute = Math.abs(difference);
@@ -2331,33 +2376,44 @@
         let nodes = cardNodes.get(id);
         if (!nodes) {
           const group = document.createElement("section"); group.className = "provider-card"; group.dataset.providerCard = id;
-          const name = document.createElement("strong"), compactUsage = document.createElement("span"), metadata = document.createElement("span");
-          const members = document.createElement("span"), marker = document.createElement("span"), usage = document.createElement("div");
+          const heading = document.createElement("div"), name = document.createElement("strong"), marker = document.createElement("span"), metadata = document.createElement("span");
+          const members = document.createElement("span"), usage = document.createElement("div");
           const quantity = document.createElement("span"), account = document.createElement("div"), credits = document.createElement("span"), resets = document.createElement("span"), stale = document.createElement("span");
-          name.className = "provider-card-name"; compactUsage.className = "provider-card-usage"; metadata.className = "provider-card-metadata";
-          members.className = "provider-card-members"; marker.className = "provider-card-marker"; usage.className = "provider-card-limits";
+          heading.className = "provider-card-heading"; name.className = "provider-card-name"; marker.className = "provider-route-dot"; metadata.className = "provider-card-metadata";
+          marker.dataset.selected = "false"; marker.setAttribute("role", "img"); marker.setAttribute("aria-hidden", "true");
+          members.className = "provider-card-members"; usage.className = "provider-card-limits limits-window";
           quantity.className = "provider-card-quantity"; account.className = "provider-card-account limits-account-summary";
           credits.className = "provider-card-credits"; resets.className = "provider-card-resets"; stale.className = "provider-card-stale";
-          metadata.append(members, marker); account.append(credits, resets); group.append(name, compactUsage, metadata, usage, quantity, account, stale);
-          nodes = {group, name, compactUsage, metadata, members, marker, usage, quantity, account, credits, resets, stale};
+          heading.append(name, marker); metadata.append(members); account.append(credits, resets); group.append(heading, metadata, usage, quantity, account, stale);
+          nodes = {group, heading, name, metadata, members, marker, usage, quantity, account, credits, resets, stale};
           cardNodes.set(id, nodes); cardContainer.append(group);
         }
         if (cardContainer.children[index] !== nodes.group) cardContainer.insertBefore(nodes.group, cardContainer.children[index] || null);
         const usage = providerUsageSummary(card.snapshot), reset = providerResetSummary(card.snapshot?.rateLimitResetCredits);
         const count = preview.memberCounts?.counts?.[id];
         nodes.name.textContent = label;
-        nodes.compactUsage.textContent = usage.known ? `${usage.remaining}% remaining` : "";
         nodes.members.textContent = Number.isInteger(count) ? `${count} ${count === 1 ? "member" : "members"}` : "";
-        nodes.marker.textContent = selectedMemberProviderID === id ? "Selected member" : "";
-        nodes.metadata.dataset.empty = String(!nodes.members.textContent && !nodes.marker.textContent);
+        const selectedMemberRoute = selectedMemberProviderID === id;
+        nodes.marker.dataset.selected = String(selectedMemberRoute);
+        if (selectedMemberRoute) {
+          nodes.marker.title = "Selected member's provider";
+          nodes.marker.setAttribute("aria-label", "Selected member's provider");
+          nodes.marker.removeAttribute("aria-hidden");
+        } else {
+          nodes.marker.removeAttribute("title");
+          nodes.marker.removeAttribute("aria-label");
+          nodes.marker.setAttribute("aria-hidden", "true");
+        }
         nodes.usage.replaceChildren();
         if (usage.known) {
-          const line = document.createElement("p"), meter = document.createElement("meter");
-          line.textContent = `${usage.window}: ${usage.remaining}% remaining`; meter.min = 0; meter.max = 100; meter.value = usage.remaining;
+          const windowHeading = document.createElement("div"), windowName = document.createElement("strong"), amount = document.createElement("span"), meter = document.createElement("meter");
+          windowHeading.className = "limits-window-heading"; windowName.textContent = usage.window; amount.textContent = `${usage.remaining}% remaining`;
+          windowHeading.append(windowName, amount); meter.min = 0; meter.max = 100; meter.value = usage.remaining;
           meter.dataset.urgency = usage.urgency; meter.setAttribute("aria-label", `${usage.window}: ${usage.remaining}% remaining`);
-          nodes.usage.append(line, meter);
+          nodes.usage.append(windowHeading, meter);
           if (usage.resetsAt != null) {
             const resetLine = document.createElement("p"), time = document.createElement("time"), date = new Date(usage.resetsAt * 1000);
+            resetLine.className = "limits-reset";
             time.dateTime = date.toISOString(); time.textContent = relativeReset(usage.resetsAt); time.title = date.toLocaleString(undefined, {timeZoneName:"short"});
             time.setAttribute("aria-label", `Resets ${time.title}`); resetLine.append("Resets ", time); nodes.usage.append(resetLine);
           }
@@ -2372,8 +2428,7 @@
         nodes.account.hidden = nodes.credits.hidden && nodes.resets.hidden;
         nodes.stale.textContent = card.failed ? card.snapshot ? "Update failed. Showing the last available limits." : "Limits couldn't be loaded." : card.loading && !card.snapshot ? "Loading limits…" : "";
         nodes.stale.hidden = !nodes.stale.textContent;
-        const labels = [label, nodes.compactUsage.textContent, nodes.members.textContent, nodes.marker.textContent].filter(Boolean);
-        nodes.group.setAttribute("aria-label", labels.join(". "));
+        nodes.group.setAttribute("aria-label", label);
       }
       content.hidden = true; toggle.hidden = true;
     };

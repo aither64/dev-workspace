@@ -401,6 +401,13 @@ a.icon-button { display: inline-flex; align-items: center; justify-content: cent
 .sidebar-menu-toggle { flex: none; padding: .25rem .6rem; font-size: 1.4rem; line-height: 1; }
 .sidebar-menu[popover] { max-height: calc(100vh - 1rem); overflow-y: auto; position: fixed; inset: auto; margin: 0; padding: .35rem; max-width: calc(100vw - 1rem); border: 1px solid var(--line); border-radius: 10px; background: var(--panel); color: var(--text); box-shadow: 0 8px 32px #0008; }
 .sidebar-menu a { display: block; padding: .65rem .8rem; border-radius: 6px; }
+.session-action-split { display: inline-flex; align-items: stretch; align-self: flex-start; }
+.session-action-split > button { min-width: 24px; border-radius: 0; background: transparent; color: var(--text); }
+.session-action-split > button:not(:disabled):hover, .session-action-split > button:not(:disabled):focus-visible { background: var(--panel-2); color: var(--text); }
+.session-action-split > button:focus-visible { position: relative; z-index: 1; outline: 2px solid var(--accent); outline-offset: 2px; }
+.session-action-split > .session-action-primary { border-radius: 8px 0 0 8px; }
+.session-action-split > .session-action-more { margin-left: -1px; padding: .55rem .65rem; border-radius: 0 8px 8px 0; }
+.session-action-split:not(:has(.session-action-primary:not([hidden]))) > .session-action-more { margin-left: 0; border-radius: 8px; }
 .session-actions-popover { min-width: 13rem; }
 .session-actions-popover button { display: flex; width: 100%; align-items: center; gap: .7rem; padding: .65rem .8rem; border: 0; border-radius: 6px; background: transparent; color: var(--text); text-align: left; }
 .session-actions-popover button:not(:disabled):hover, .session-actions-popover button:not(:disabled):focus-visible { background: var(--panel-2); color: var(--text); }
@@ -497,6 +504,9 @@ a.icon-button { display: inline-flex; align-items: center; justify-content: cent
 .session-body.compact-sidebar .sidebar-heading { padding: 0; }
 .session-body.compact-sidebar .sidebar-toolbar { flex-direction: column; }
 .compact-sidebar .sidebar-home, .compact-sidebar .tab, .compact-sidebar .sidebar-actions button { justify-content: center; padding: .7rem .35rem; }
+.compact-sidebar .session-action-split { width: 52px; }
+.compact-sidebar .session-action-split > .session-action-primary { width: 28px; padding: .55rem .2rem; }
+.compact-sidebar .session-action-split > .session-action-more { width: 24px; padding: .55rem .1rem; }
 .compact-sidebar .session-actions-popover button { justify-content: flex-start; padding: .65rem .8rem; }
 .session-body.compact-sidebar .sidebar-actions { gap: .45rem; }
 
@@ -659,24 +669,21 @@ button.icon-button:focus-visible { outline: 2px solid var(--accent); outline-off
 .session-body.compact-sidebar .resource-counts { margin-left: 0; justify-content: center; font-size: .65rem; gap: .15rem; }
 
 /* Configured providers stay visible together; the heading icon owns details. */
-.provider-cards { display: grid; gap: .45rem; margin-top: .5rem; }
+.provider-cards { display: grid; gap: 0; margin-top: .75rem; }
 .provider-cards[hidden] { display: none; }
-.provider-card { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .2rem .4rem; min-width: 0; padding: .45rem 0 0; border-top: 1px solid var(--line); font-size: .75rem; font-weight: 400; }
+.provider-card { min-width: 0; padding: 1.25rem 0 0; border-top: 1px solid var(--line); font-weight: 400; }
 .provider-card:first-child { padding-top: 0; border-top: 0; }
-.provider-card-name, .provider-card-usage, .provider-card-metadata { min-width: 0; overflow-wrap: anywhere; }
-.provider-card-metadata { display: flex; grid-column: 1 / -1; min-height: .9rem; gap: 0; color: var(--muted); font-size: .65rem; }
-.provider-card-members:not(:empty) + .provider-card-marker:not(:empty)::before { content: " · "; }
-.provider-card-marker { color: var(--accent); }
-.provider-card-limits, .provider-card-quantity, .provider-card-account, .provider-card-stale { grid-column: 1 / -1; min-width: 0; }
-.provider-card-limits p { margin: .2rem 0; overflow-wrap: anywhere; }
-.provider-card-limits meter { width: 100%; }
-.provider-card-account { margin-top: 0; }
+.provider-card-heading { display: flex; align-items: center; gap: .4rem; min-width: 0; }
+.provider-card-name { min-width: 0; color: var(--muted); font-size: 1rem; font-weight: 500; overflow-wrap: anywhere; }
+.provider-route-dot { width: .45rem; height: .45rem; flex: none; border-radius: 999px; background: var(--accent); visibility: hidden; }
+.provider-route-dot[data-selected="true"] { visibility: visible; }
+.provider-card-metadata { min-height: .95rem; margin-top: .2rem; color: var(--muted); font-size: .68rem; overflow-wrap: anywhere; }
+.provider-card-limits { min-width: 0; margin-top: 1rem; }
+.provider-card-limits meter { margin: .4rem 0; }
+.provider-card-limits .limits-reset { margin-top: .5rem; }
+.provider-card-quantity { display: block; margin-top: .8rem; color: var(--muted); font-size: .68rem; overflow-wrap: anywhere; }
+.provider-card-account { margin-top: .8rem; gap: .4rem; }
+.provider-card-stale { display: block; min-width: 0; margin-top: .8rem; font-size: .68rem; overflow-wrap: anywhere; }
 .provider-card [data-urgency="warning"], .provider-card-stale { color: var(--warning); }
 .provider-card [data-urgency="critical"] { accent-color: var(--danger); color: var(--danger); }
-.compact-sidebar .codex-limits-panel:has(.provider-cards:not([hidden])) { display: block; padding: .4rem 0 0; }
-.compact-sidebar .codex-limits-panel:has(.provider-cards:not([hidden])) > :not(.limits-heading, .provider-cards) { display: none; }
-.compact-sidebar .codex-limits-panel:has(.provider-cards:not([hidden])) .limits-heading { justify-content: center; }
-.compact-sidebar .codex-limits-panel:has(.provider-cards:not([hidden])) .limits-heading h2 { display: none; }
-.compact-sidebar .provider-card { grid-template-columns: minmax(0, 1fr); justify-items: center; padding-top: .4rem; text-align: center; font-size: .62rem; }
-.compact-sidebar .provider-card-usage, .compact-sidebar .provider-card-metadata, .compact-sidebar .provider-card-limits, .compact-sidebar .provider-card-quantity, .compact-sidebar .provider-card-account, .compact-sidebar .provider-card-stale { grid-column: 1; }
 [id$="-worker-provider"] { margin-bottom: 1rem; padding-bottom: 1rem; border-bottom: 1px solid var(--line); }

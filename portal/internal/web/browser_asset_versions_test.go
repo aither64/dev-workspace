@@ -37,14 +37,14 @@ func TestBrowserAssetVersionsForRetryAndQuestionUI(t *testing.T) {
 	versionAfter(read("static/app.js"), "/codex/assets/conversation.js", 25)
 	session := read("templates/session.html")
 	versionAfter(session, "/codex/assets/conversation.css", 11)
-	versionAfter(session, "/static/style.css", 34)
-	for _, identity := range []string{`id="session-actions-toggle"`, `id="session-actions"`, `popover="auto"`, `id="fork-open"`, `id="archive-session-open"`, `id="revive-session-open"`, `id="delete-session-open"`} {
+	versionAfter(session, "/static/style.css", 35)
+	for _, identity := range []string{`id="session-actions-toggle"`, `aria-label="More session actions"`, `id="session-actions"`, `popover="auto"`, `id="fork-open"`, `id="archive-session-open"`, `id="revive-session-open"`, `id="delete-session-open"`} {
 		if strings.Count(session, identity) != 1 {
 			t.Fatalf("session actions must retain one %s", identity)
 		}
 	}
 	limits := read("templates/index.html")
-	versionAfter(limits, "/static/style.css", 22)
+	versionAfter(limits, "/static/style.css", 23)
 	for _, identity := range []string{"data-provider-cards", "data-limits-details"} {
 		if strings.Count(limits, identity) != 1 {
 			t.Fatalf("provider overview must retain one %s", identity)
