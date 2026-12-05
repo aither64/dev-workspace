@@ -158,6 +158,34 @@ class DevSessionTest < Minitest::Test
     end
   end
 
+  def test_automatic_archive_status_reads_both_scopes_under_transition_lock
+    Dir.mktmpdir('automatic-status-transition') do |directory|
+      path = File.join(directory, 'transition.lock')
+      command = Object.new
+      test = self
+      read = lambda do |scope|
+        test.assert(test.subprocess_can_lock?(path, File::LOCK_SH))
+        test.refute(test.subprocess_can_lock?(path, File::LOCK_EX))
+        { 'scope' => scope }
+      end
+      command.define_singleton_method(:auto_archive_workspace_status) { read.call('workspace') }
+      command.define_singleton_method(:resolve_slug) { |slug, as_is:| slug if as_is }
+      command.define_singleton_method(:auto_archive_status) { |slug| read.call(slug) }
+      { [] => 'workspace', %w[example --as-is] => 'example' }.each do |arguments, scope|
+        output = StringIO.new
+        errors = StringIO.new
+        cli = DevSession::CLI.new(
+          ['--transition-lock', path, 'auto-archive', 'status', *arguments, '--json'],
+          out: output, err: errors
+        )
+        cli.define_singleton_method(:runner) { command }
+        assert_equal(0, cli.run)
+        assert_equal({ 'scope' => scope }, JSON.parse(output.string))
+        assert_empty(errors.string)
+      end
+    end
+  end
+
   def test_automatic_archive_uses_completed_and_empty_session_modes
     { 'complete' => [86_400, 'complete'], 'active' => [1_209_600, 'abandoned'] }.each do |lifecycle, (period, outcome)|
       with_workspace do |workspace|

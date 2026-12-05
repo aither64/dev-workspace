@@ -12489,7 +12489,7 @@ module DevSession
                      runner.auto_archive_status(slug)
                    end
                  end
-                 @transition_lock ? with_transition_lock(File::LOCK_SH, &read) : read.call
+                 @transition_lock ? with_transition_lock(File::LOCK_SH) { read.call } : read.call
                else
                  raise Error, 'usage: auto-archive scan|enable|disable|hold|release|status [SLUG] [--dry-run] [--json] [--as-is]'
                end
