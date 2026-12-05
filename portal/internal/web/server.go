@@ -4310,6 +4310,35 @@ func (s *Server) requireOrdinaryRetainedMutationExceptPrepared(ctx context.Conte
 func (s *Server) resolveConversation(
 	ctx context.Context, request conversation.ResolveRequest,
 ) (conversation.Target, error) {
+	if !fallbackInputRequest(request) {
+		return s.resolveConversationOnce(ctx, request)
+	}
+	for {
+		err := s.pendingConversationFallback(ctx, request.ID)
+		if err == nil {
+			var target conversation.Target
+			target, err = s.resolveConversationOnce(ctx, request)
+			if err == nil || !errors.Is(err, workspacecodex.ErrProviderFallbackPending) {
+				return target, err
+			}
+		} else if !errors.Is(err, workspacecodex.ErrProviderFallbackPending) {
+			return conversation.Target{}, err
+		}
+		// No runtime, team or retry lock survives this wait. The provider
+		// worker must finish before this request resolves its new native route.
+		timer := time.NewTimer(250 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return conversation.Target{}, ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+func (s *Server) resolveConversationOnce(
+	ctx context.Context, request conversation.ResolveRequest,
+) (conversation.Target, error) {
 	defer readStage(ctx, "resolve")()
 	slug, address, valid := parseTeamConversationID(request.ID)
 	if !valid {
@@ -4600,11 +4629,11 @@ func (s *Server) resolveConversation(
 		attachments = backend
 	}
 	var once sync.Once
-	if request.Mutation && request.Operation != "automatic-retry" && !strings.HasPrefix(request.Operation, "retry") {
+	if fallbackInputRequest(request) {
 		if client, ok := s.config.Codex.(interface {
-			CancelAutomaticRetry(context.Context, string, string) error
+			RequireProviderFallbackInput(context.Context, string) error
 		}); ok {
-			if err := client.CancelAutomaticRetry(ctx, threadID, "manual_input"); err != nil {
+			if err := client.RequireProviderFallbackInput(ctx, threadID); err != nil {
 				return conversation.Target{}, err
 			}
 		}

@@ -151,15 +151,20 @@ func (c *Client) retryAdmission(ctx context.Context, thread string) (*turnretry.
 	if err := c.maintenanceAdmission(); err != nil {
 		return nil, codex.ThreadPolicy{}, err
 	}
-	return c.retryAdmissionUnfenced(ctx, thread)
+	tx, policy, err := c.retryAdmissionUnfenced(ctx, thread)
+	if err != nil || tx == nil {
+		return tx, policy, err
+	}
+	if err := c.requireProviderFallbackInput(ctx, thread, tx.State); err != nil {
+		tx.Close()
+		return nil, policy, err
+	}
+	return tx, policy, nil
 }
 
 func (c *Client) retryAdmissionUnfenced(ctx context.Context, thread string) (*turnretry.Transaction, codex.ThreadPolicy, error) {
 	if c.RetryPolicyResolver == nil || c.RecoveryRoot == "" {
 		return nil, codex.ThreadPolicy{}, nil
-	}
-	if err := c.cancelProviderFallbackSource(ctx, thread, "manual_input"); err != nil {
-		return nil, codex.ThreadPolicy{}, err
 	}
 	policy, err := c.RetryPolicyResolver(ctx, thread)
 	if err != nil {
@@ -225,6 +230,11 @@ func (c *Client) captureRetry(ctx context.Context, tx *turnretry.Transaction, po
 			return errors.New("managed admission identity changed")
 		}
 		return nil
+	}
+	// Only real new input supersedes the admitted continuation. Passive
+	// reconciliation must not cancel the source during destination handoff.
+	if err := c.cancelProviderFallbackSource(ctx, tx.State.Scope.Thread, "manual_input"); err != nil {
+		return err
 	}
 	tx.State.Cancel("manual_input")
 	if !tx.State.Uncertain() {
@@ -818,6 +828,9 @@ func (c *Client) cancelRetryAdmission(ctx context.Context, thread, reason string
 	var tx *turnretry.Transaction
 	var err error
 	if reason == "interrupted" {
+		if err := c.cancelProviderFallbackSource(ctx, thread, reason); err != nil {
+			return err
+		}
 		tx, _, err = c.retryAdmissionUnfenced(ctx, thread)
 	} else {
 		tx, _, err = c.retryAdmission(ctx, thread)
@@ -924,6 +937,9 @@ func (c *Client) retrySettingsBindingUnchanged(ctx context.Context, scope turnre
 }
 func (c *Client) Interrupt(ctx context.Context, thread string) error {
 	if err := maintenance.SuppressActive(ctx, c.RecoveryRoot, c.maintenanceProfile(), c.workspace, thread); err != nil {
+		return err
+	}
+	if err := c.cancelProviderFallbackSource(ctx, thread, "interrupted"); err != nil {
 		return err
 	}
 	tx, _, err := c.retryAdmissionUnfenced(ctx, thread)

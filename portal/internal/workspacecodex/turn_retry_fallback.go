@@ -15,6 +15,67 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/turnretry"
 )
 
+var ErrProviderFallbackPending = errors.New("provider switch is pending; retry the same input after completion")
+
+// RequireProviderFallbackInput is a read-only hint for callers that can wait
+// outside their runtime and team locks. Managed admission repeats this check
+// under the retry lock before any native input or settings mutation.
+func (c *Client) RequireProviderFallbackInput(ctx context.Context, thread string) error {
+	if !c.RetryAvailable() {
+		return nil
+	}
+	scope, err := c.RetryScope(ctx, thread)
+	if err != nil {
+		return err
+	}
+	state, err := c.RetryStore().Load(scope)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return c.requireProviderFallbackInput(ctx, thread, state)
+}
+
+func (c *Client) requireProviderFallbackInput(ctx context.Context, thread string, state turnretry.State) error {
+	if state.Fallback != nil && state.Fallback.Direction == "source" && !state.Cancelled {
+		return ErrProviderFallbackPending
+	}
+	source, err := c.ProviderFallbackSource(ctx, thread)
+	if err != nil || source == nil || source.Cancelled {
+		return err
+	}
+	if state.Fallback == nil || state.Fallback.Direction != "destination" || state.Fallback.ID != source.Fallback.ID {
+		return ErrProviderFallbackPending
+	}
+	return nil
+}
+
+// Rebase an unaccepted intent after an unrelated binding writer advances the
+// workspace CAS. The exact source proof remains required; an accepted request
+// keeps its original revision and recovery identity.
+func (c *Client) RefreshProviderFallbackRevision(ctx context.Context, scope turnretry.Scope, id string, current codexproviders.ResolvedBinding, revision uint64) error {
+	tx, err := c.RetryStore().Lock(ctx, scope)
+	if err != nil {
+		return err
+	}
+	defer tx.Close()
+	f := tx.State.Fallback
+	if f == nil || f.ID != id || tx.State.ValidateFallbackSource(tx.State.FallbackGuard()) != nil || f.Key != current.Key || scope.Thread != current.ThreadID || f.SourceProof.Provider != current.Provider {
+		return errors.New("fallback revision source changed")
+	}
+	state, err := c.providerState()
+	if err != nil || state == nil || state.BindingRevision != revision {
+		return errors.New("fallback revision changed")
+	}
+	if _, accepted := state.Receipts[id]; accepted || state.Operation != nil && state.Operation.ID == id {
+		return errors.New("accepted fallback revision cannot change")
+	}
+	if err := c.checkProviderFallbackSource(ctx, tx.State); err != nil {
+		return err
+	}
+	f.Revision = revision
+	return tx.Save()
+}
+
 func (c *Client) ProviderFallbackConfig() (providerfallback.Config, error) {
 	if c.PackageRoot == "" {
 		return providerfallback.Config{}, nil

@@ -217,3 +217,67 @@ func TestFallbackStopWhileProviderOwnsRuntime(t *testing.T) {
 		})
 	}
 }
+
+func TestPassivePortalRequestsPreserveFallback(t *testing.T) {
+	for _, member := range []bool{false, true} {
+		f := newPlanDeliveryFixture(t)
+		scope, _, policy, _, id := prepareHTTPRetry(t, f, member)
+		tx, err := f.client.RetryStore().Lock(context.Background(), scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx.State.Pending, tx.State.Handled, tx.State.Phase = nil, "", "idle"
+		address := "lead"
+		if member {
+			address = "implementer0"
+		}
+		key := codexproviders.BindingKey{Workspace: scope.Workspace, Slug: scope.Slug, Incarnation: strings.Repeat("a", 64), RootThreadID: scope.Root, Member: address, OriginalThreadID: scope.Thread}
+		selection := providerfallback.Selection{PolicyDigest: strings.Repeat("b", 64), RuleID: "fixture", Target: providerfallback.Target{Provider: "openai", Model: "gpt-daybreak-blue-latest"}, ReasoningEffort: "xhigh", Continue: true}
+		if err := tx.State.PrepareFallback(turnretry.FallbackPlan{Key: key, Selection: selection}, turnretry.Observation{Turn: "failed", Status: "failed", Code: "cyberPolicy"}, time.Now(), turnretry.Decision{Revision: policy.Revision, Capacity: true, Cybersecurity: true}); err != nil {
+			t.Fatal(err)
+		}
+		guard := tx.State.FallbackGuard()
+		if err := tx.Save(); err != nil {
+			t.Fatal(err)
+		}
+		tx.Close()
+		for _, operation := range []string{"queue/reconcile", "message-ack"} {
+			response := retryRequest(f.s, context.Background(), "POST", retryActivityPath(id)+"/"+operation, `{}`)
+			if response.Code >= 500 {
+				t.Fatal(operation, response.Code, response.Body.String())
+			}
+			saved, err := f.client.RetryStore().Load(scope)
+			if err != nil || saved.Cancelled || saved.FallbackGuard() != guard {
+				t.Fatal("passive request cancelled fallback", operation, err)
+			}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		target, err := f.s.resolveConversation(ctx, conversation.ResolveRequest{ID: id, Operation: "message", Method: "POST", Mutation: true})
+		cancel()
+		if target.Release != nil {
+			target.Release()
+		}
+		if err != context.DeadlineExceeded {
+			t.Fatal("input did not wait for switch", err)
+		}
+		saved, err := f.client.RetryStore().Load(scope)
+		if err != nil || saved.Cancelled || saved.FallbackGuard() != guard {
+			t.Fatal("waiting input cancelled fallback", err)
+		}
+		// Waiting released every lock: the original Stop action can still finish.
+		tx, err = f.client.RetryStore().Lock(context.Background(), scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx.State.Cancel("interrupted")
+		if err := tx.Save(); err != nil {
+			t.Fatal(err)
+		}
+		tx.Close()
+		target, err = f.s.resolveConversation(context.Background(), conversation.ResolveRequest{ID: id, Operation: "message", Method: "POST", Mutation: true})
+		if err != nil {
+			t.Fatal("input stayed blocked after explicit stop", err)
+		}
+		target.Release()
+	}
+}

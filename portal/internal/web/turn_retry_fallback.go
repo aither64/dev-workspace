@@ -26,6 +26,58 @@ type retryFallbackPlanner struct {
 	id     string
 }
 
+func fallbackInputRequest(request conversation.ResolveRequest) bool {
+	if request.Method != http.MethodPost && request.Method != http.MethodPatch {
+		return false
+	}
+	switch request.Operation {
+	case "message", "queue", "queue/start", "settings":
+		return true
+	}
+	return false
+}
+
+// This is only a wait hint. Ordinary resolution and managed admission still
+// validate package, runtime, current binding and retry state before dispatch.
+func (s *Server) pendingConversationFallback(ctx context.Context, id string) error {
+	client, ok := s.config.Codex.(interface {
+		RequireProviderFallbackInput(context.Context, string) error
+	})
+	if !ok {
+		return nil
+	}
+	slug, address, valid := parseTeamConversationID(id)
+	if !valid {
+		return errors.New("invalid session identity")
+	}
+	summary, err := session.Find(s.config.Workspace, slug)
+	if err != nil {
+		return err
+	}
+	store, err := teamruntime.NewStore(s.config.UserStateRoot, s.config.Workspace)
+	if err != nil {
+		return err
+	}
+	thread := summary.Codex.ThreadID
+	if address == "" {
+		address = "lead"
+	} else {
+		member, err := readyConversationMember(store, slug, summary.Codex.ThreadID, address)
+		if err != nil {
+			return err
+		}
+		thread = member.Thread
+	}
+	if summary.Codex.BindingSchema >= 3 {
+		current, err := store.ResolveHistoryConversation(slug, summary.Codex.ThreadID, address, thread)
+		if err != nil {
+			return err
+		}
+		thread = current.ThreadID
+	}
+	return client.RequireProviderFallbackInput(ctx, thread)
+}
+
 // resolveProviderFallbackControl preserves exact-token cancellation while the
 // provider owner holds runtime EX. It returns only reads and Stop for the exact
 // accepted original worker/source ledger. It cannot load, send, retry now,
@@ -261,7 +313,7 @@ func (s *Server) advanceProviderFallback(ctx context.Context, client turnRetryCl
 			return s.holdProviderFallback(ctx, client, source.Scope, f.ID, "fallback_switch_recovery")
 		}
 		if _, accepted := worker.state.Receipts[f.ID]; !accepted && (worker.state.Operation == nil || worker.state.Operation.ID != f.ID) && worker.state.BindingRevision != f.Revision {
-			return s.cancelProviderFallback(ctx, client, source.Scope, f.ID, "settings_changed")
+			return managed.RefreshProviderFallbackRevision(ctx, source.Scope, f.ID, worker.current, worker.state.BindingRevision)
 		}
 		tx, err := client.RetryStore().Lock(ctx, source.Scope)
 		if err != nil {

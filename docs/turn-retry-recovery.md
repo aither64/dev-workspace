@@ -75,9 +75,20 @@ The source retry ledger saves one provider-operation identity before asking the
 existing one-worker fork transaction to switch. That owner rechecks the exact
 source failure, original worker identity, settings, policy and epoch under its
 runtime/team locks. The retry worker releases its admission locks before invoking
-the provider owner. New input, a manual selection, changed configuration or
-unresolved effects prevent unstarted work. Queued input, pending requests and
-active goals remain ordinary admission holds.
+the provider owner. After preparation, new browser input waits outside the
+runtime and team locks until the switch and destination admission finish, then
+resolves the current destination. If the request times out, retry its original
+message identity; the timeout does not cancel the switch or prove delivery.
+Managed CLI/team input also refuses dispatch during that handoff and can be
+retried with the same identity. Queue reconciliation and message acknowledgements
+do not cancel automatic work. Explicit Stop, a manual selection, changed
+configuration and unresolved effects retain their existing fences. Input already
+queued before preparation, pending requests and active goals remain ordinary
+admission holds.
+
+An unrelated session's switch may advance the workspace selection revision. An
+unaccepted fallback revalidates its exact source before refreshing that revision;
+an accepted request always retains its original identity and revision.
 
 After the switch commits and settings projections finish, destination admission
 requires the exact sealed source-to-child lineage and inherited failed turn.

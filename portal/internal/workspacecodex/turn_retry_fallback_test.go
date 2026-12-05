@@ -2,8 +2,11 @@ package workspacecodex
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -510,5 +513,185 @@ func TestFallbackDestinationReferenceHistoryAndFreshEffort(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+func TestFallbackInputCannotCancelPreparedSwitch(t *testing.T) {
+	for _, operation := range []string{"send", "queue", "settings", "instructions", "activate", "start-queue"} {
+		t.Run(operation, func(t *testing.T) {
+			w, source := fallbackWireSource(t, "xhigh", "openai")
+			ctx := context.Background()
+			var err error
+			switch operation {
+			case "send":
+				_, err = w.client.Send(ctx, w.thread, "new input", "new-input", "")
+			case "queue":
+				_, err = w.client.Queue(ctx, w.thread, "new input", "new-input")
+			case "settings":
+				_, err = w.client.UpdateThreadSettings(ctx, w.thread, codex.ThreadSettingsUpdate{})
+			case "instructions":
+				err = w.client.ReconcileThreadInstructionsWithPolicy(ctx, w.thread, w.policy)
+			case "activate":
+				err = w.client.ActivateThread(ctx, w.thread, w.policy)
+			case "start-queue":
+				err = w.client.StartQueue(ctx, w.thread, "new-input")
+			}
+			if !errors.Is(err, ErrProviderFallbackPending) {
+				t.Fatalf("expected pending switch, got %v", err)
+			}
+			saved, err := w.client.RetryStore().Load(w.scope)
+			if err != nil || saved.Cancelled || saved.FallbackGuard() != source.FallbackGuard() || saved.Phase != "fallback" {
+				t.Fatalf("input changed fallback: %+v %v", saved, err)
+			}
+			if err := w.client.CancelAutomaticRetry(ctx, w.thread, "interrupted"); err != nil {
+				t.Fatal(err)
+			}
+			saved, err = w.client.RetryStore().Load(w.scope)
+			if err != nil || !saved.Cancelled {
+				t.Fatal("explicit stop did not cancel", err)
+			}
+		})
+	}
+}
+
+func TestFallbackInputWaitsForCommittedDestinationAdmission(t *testing.T) {
+	w, source := fallbackWireSource(t, "xhigh", "openai")
+	contractPath := filepath.Join(w.client.PackageRoot, "share/workspace-portal/runtime-contract.json")
+	if err := os.MkdirAll(filepath.Dir(contractPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(contractPath, []byte(`{"codexProviderBindingStateSchema":4,"codexProviderForkTransitionPolicy":2,"codexRuntimeAuthoritySchema":4}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	w.client.HostProfile = filepath.Join(t.TempDir(), "profile")
+	if err := os.Symlink(w.client.PackageRoot, w.client.HostProfile); err != nil {
+		t.Fatal(err)
+	}
+
+	original, current, _ := fallbackWirePublication(t, w, source)
+	ctx := context.Background()
+	name := "fixture-workspace"
+	t.Setenv("DEV_WORKSPACE_NAME", name)
+	catalog := filepath.Join(t.TempDir(), "catalog.json")
+	if err := os.WriteFile(catalog, []byte(`{"schema":1,"initialProvider":"fixture","providers":[{"id":"openai","label":"OpenAI","kind":"subscription"},{"id":"fixture","label":"Fixture","kind":"codex-lb","baseURL":"https://fixture.test/v1","tokenFile":"/token"}]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DEV_WORKSPACES_CODEX_PROVIDERS", catalog)
+	op := source.Fallback.ID
+	evidence := codexproviders.BindingEvidence{Schema: 1, OperationID: op, Workspace: name, Root: w.scope.Workspace, Socket: w.scope.Socket, PreviousBindingRevision: 1, CommittedBindingRevision: 2, SnapshotDigest: strings.Repeat("e", 64), Participants: []codexproviders.BindingParticipant{{Key: original.Key, OldThreadID: original.ThreadID, NewThreadID: current.ThreadID, OldProvider: original.Provider, NewProvider: current.Provider}}}
+	data, err := json.Marshal(evidence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(data)
+	digest := hex.EncodeToString(sum[:])
+	statePath, err := codexproviders.StatePath(w.client.RecoveryRoot, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(statePath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(filepath.Dir(statePath), op+".snapshot.json.evidence"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	current.Revision = 2
+	state := codexproviders.State{Schema: 3, Workspace: name, Root: w.scope.Workspace, Socket: w.scope.Socket, Active: "fixture", BindingRevision: 2, Bindings: map[string]codexproviders.SessionBinding{w.scope.Slug: {RootThreadID: w.scope.Root, Incarnation: original.Key.Incarnation, Revision: 2, Conversations: map[string]codexproviders.ConversationBinding{original.ThreadID: {Member: "lead", ThreadID: current.ThreadID, Provider: current.Provider, OperationID: op, EvidenceDigest: digest}}}}}
+	data, err = json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(statePath, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	manifest := fmt.Sprintf("schema: 6\nslug: example\nrepositories: []\nartifacts: []\ncodex:\n  thread_id: %s\n  socket_path: %s\n  client_version: 0.172.0\n  binding_schema: 3\n  binding_origin_schema: 1\n", w.scope.Root, w.scope.Socket)
+	if err := os.WriteFile(filepath.Join(w.cwd, "portal.yml"), []byte(manifest), 0600); err != nil {
+		t.Fatal(err)
+	}
+	w.mu.Lock()
+	w.historicalThread, w.historicalRollout, w.historicalModel, w.historicalEffort = w.thread, w.rollout, w.model, w.effort
+	w.thread, w.rollout, w.model, w.provider = current.ThreadID, filepath.Join(t.TempDir(), "child.jsonl"), "gpt-daybreak-blue-latest", "openai"
+	w.writeRollout(w.turn)
+	w.mu.Unlock()
+	if err := w.client.RequireProviderFallbackInput(ctx, current.ThreadID); !errors.Is(err, ErrProviderFallbackPending) {
+		t.Fatal("commit-to-admission window admitted input", err)
+	}
+	recovery := session.RecoveryStore{Root: w.client.RecoveryRoot, Workspace: w.scope.Workspace}
+	if err := recovery.ProjectCodexWorkerBindings(ctx, w.scope.Slug, w.scope.Root, w.scope.Socket, source.Fallback.SourceProof.SocketIdentity, []session.CodexBindingChange{{Source: original, Destination: current}}, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.client.AdmitProviderFallback(ctx, w.scope, current, digest); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.client.RequireProviderFallbackInput(ctx, current.ThreadID); err != nil {
+		t.Fatal("admitted destination still blocked", err)
+	}
+	// Actual input capture retires the predecessor only after successful adoption.
+	tx, policy, err := w.client.retryAdmission(ctx, current.ThreadID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = w.client.captureRetry(ctx, tx, policy, "new independent input", "fresh-input", "send", codex.TurnOptions{})
+	tx.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved, err := w.client.RetryStore().Load(w.scope)
+	if err != nil || !saved.Cancelled {
+		t.Fatal("fresh input did not retire predecessor", err)
+	}
+}
+
+func TestFallbackRefreshesOnlyUnacceptedRevision(t *testing.T) {
+	for _, fault := range []string{"unrelated", "accepted", "source-changed"} {
+		t.Run(fault, func(t *testing.T) {
+			w, source := fallbackWireSource(t, "xhigh", "openai")
+			original, _, _ := fallbackWirePublication(t, w, source)
+			name := "fixture-workspace"
+			t.Setenv("DEV_WORKSPACE_NAME", name)
+			catalog := filepath.Join(t.TempDir(), "catalog.json")
+			if err := os.WriteFile(catalog, []byte(`{"schema":1,"initialProvider":"fixture","providers":[{"id":"openai","label":"OpenAI","kind":"subscription"},{"id":"fixture","label":"Fixture","kind":"codex-lb","baseURL":"https://fixture.test/v1","tokenFile":"/token"}]}`), 0600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("DEV_WORKSPACES_CODEX_PROVIDERS", catalog)
+			state := codexproviders.State{Schema: 3, Workspace: name, Root: w.scope.Workspace, Socket: w.scope.Socket, Active: "fixture", BindingRevision: 2, Bindings: map[string]codexproviders.SessionBinding{}}
+			if fault == "accepted" {
+				state.Receipts = map[string]codexproviders.RequestReceipt{source.Fallback.ID: {Target: "openai", CatalogDigest: strings.Repeat("a", 64)}}
+			}
+			path, err := codexproviders.StatePath(w.client.RecoveryRoot, name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+				t.Fatal(err)
+			}
+			data, err := json.Marshal(state)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if fault == "source-changed" {
+				w.mu.Lock()
+				w.model = "changed-model"
+				w.mu.Unlock()
+			}
+			err = w.client.RefreshProviderFallbackRevision(context.Background(), w.scope, source.Fallback.ID, original, 2)
+			if (err == nil) != (fault == "unrelated") {
+				t.Fatal(fault, err)
+			}
+			saved, err := w.client.RetryStore().Load(w.scope)
+			if err != nil {
+				t.Fatal(err)
+			}
+			expected := source.Fallback.Revision
+			if fault == "unrelated" {
+				expected = 2
+			}
+			if saved.Cancelled || saved.Fallback.Revision != expected || saved.FallbackGuard() != source.FallbackGuard() {
+				t.Fatal("refresh changed source identity")
+			}
+		})
 	}
 }
