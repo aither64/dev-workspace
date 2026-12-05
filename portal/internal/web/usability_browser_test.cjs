@@ -141,17 +141,17 @@ const baseURL = process.argv[2];
     assert.deepEqual(savedReset,{id:attempts[0].idempotencyKey,creditId:attempts[0].creditId,accountScope:attempts[0].accountScope});
     await peer.close(); await page.bringToFront();
     await page.reload();
-    // The card exists only after the async app has mounted and its raw read completed.
-    await expect(primaryCard).toContainText("2 resets");
+    // The selected detail panel exists only after the async app has mounted and its raw read completed.
+    await expect(primaryPanel).toContainText("2 resets");
     assert.deepEqual(await page.evaluate(()=>JSON.parse(localStorage.getItem(`workspace-portal.reset-attempt.${location.origin}`))),savedReset);
-    await primaryCard.click();await expect(dialog).toBeVisible();
+    await primaryPanel.getByRole("button",{name:"Provider details",exact:true}).click();await expect(dialog).toBeVisible();
     await expect(dialog.getByRole("button", {name: "Retry saved attempt"})).toBeEnabled();
     await dialog.getByRole("button", {name: "Retry saved attempt"}).click();
     await expect(page.locator("[data-reset-status]")).toHaveText("This reset attempt already completed.");
     assert.equal(attempts.length, 2); assert.deepEqual(attempts[1], attempts[0]);
     assert.equal(attempts[0].creditId, "reset-1");
     assert.equal(attempts[0].accountScope,accountScope,"only guarded raw account scope reaches the reset POST");
-    await expect(primaryCard).toContainText("2 resets");
+    await expect(primaryPanel).toContainText("2 resets");
     await dialog.getByRole("button", {name: "Close", exact: true}).click();
 
     const input = page.locator("#message-form textarea");
