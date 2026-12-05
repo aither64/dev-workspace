@@ -37,9 +37,9 @@ shows every configured provider together. Each provider can show the lowest
 reported remaining percentage and the last confirmed number of current team
 members using it. A green dot beside the provider name marks the applied provider
 for the member you are viewing; its tooltip reads **Selected member's provider**.
-If the member route cannot be verified, the UI does not guess. If a team count is
-unavailable, it is omitted rather than shown as zero; a last confirmed count
-remains only while it still belongs to the same session.
+If the member route cannot be verified, the UI does not guess. A team count stays
+blank until an authoritative read succeeds, including after a page reload. A
+last confirmed count remains only while it still belongs to the same session.
 
 In the compact sidebar, the limits button opens the same provider overview at a
 readable width. The information button then opens the provider details dialog.

@@ -11,16 +11,16 @@ const baseURL = process.argv[2];
     const page = await context.newPage(), errors = [], attempts = [];
     page.on("pageerror", error => errors.push(error.message));
     const accountScope = "a".repeat(64);
-    let count = 3, consumed = false;
+    let count = 3, consumed = false, resetCreditsVisible = true;
     let credits = {hasCredits: true, unlimited: false, balance: "12.5"};
     const snapshot = () => ({windows: [{windowDurationMins: 10080, usedPercent: 20, resetsAt: 1900000000},
       {windowDurationMins: 300, usedPercent: 35, resetsAt: 1900000300}],
       updatedAt: Date.now(), credits,
-      accountScope, canReset: true, rateLimitResetCredits: {availableCount: count, credits: [
+      accountScope, canReset: true, ...(resetCreditsVisible ? {rateLimitResetCredits: {availableCount: count, credits: [
         {id: "reset-1", title: "Available fixture reset", resetType: "codexRateLimits", status: consumed ? "redeemed" : "available", expiresAt: Math.floor(Date.now() / 1000) + 86400},
         {id: "reset-2", title: "Expired fixture reset", resetType: "codexRateLimits", status: "available", expiresAt: 1},
         {id: "reset-3", title: "Unknown fixture reset", resetType: "unknown", status: "available", expiresAt: null},
-      ]}});
+      ]}} : {})});
     // Every account read and mutation is intercepted. This fixture never uses a live reset.
     let mockedScopedLimits = false, mockedProviderLimits = false, rawSessionReads = 0;
     await context.route(url=>url.pathname==="/api/codex-providers",route=>{const query=new URL(route.request().url()).searchParams;return route.fulfill({json:{
@@ -65,14 +65,33 @@ const baseURL = process.argv[2];
     await expect(primaryCard.locator(".provider-route-dot")).toHaveAttribute("title","Selected member's provider");
     await expect(primaryPanel).toContainText("13 credits");
     await expect(primaryPanel).toContainText("3 resets");
+    await expect(page.locator("[data-provider-card]")).toHaveCount(2);
     const summaryLayout = await primaryPanel.evaluate(panel => {
-      const credits=panel.querySelector(".provider-card-credits"),resets=panel.querySelector(".provider-card-resets"),usage=panel.querySelector(".provider-card-limits");
+      const account=panel.querySelector(".provider-card-account"),credits=panel.querySelector(".provider-card-credits"),resets=panel.querySelector(".provider-card-resets"),usage=panel.querySelector(".provider-card-limits"),next=panel.nextElementSibling;
+      const accountStyle=getComputedStyle(account),nextStyle=getComputedStyle(next),usageReset=usage.querySelector(".limits-reset");
       return {tag:panel.tagName,creditsTop:credits.getBoundingClientRect().top,usageBottom:usage.getBoundingClientRect().bottom,
-        resetsTop:resets.getBoundingClientRect().top,creditsBottom:credits.getBoundingClientRect().bottom,weight:getComputedStyle(credits).fontWeight};
+        resetsTop:resets.getBoundingClientRect().top,weight:getComputedStyle(credits).fontWeight,
+        accountDisplay:accountStyle.display,accountWrap:accountStyle.flexWrap,accountFits:account.scrollWidth<=account.clientWidth,
+        separator:getComputedStyle(resets,"::before").content,nextMarginTop:nextStyle.marginTop,nextPaddingTop:nextStyle.paddingTop,
+        nextBorderTop:nextStyle.borderTopWidth,usageResetInWindow:usageReset?.parentElement===usage};
     });
     assert.equal(summaryLayout.tag,"SECTION");assert.equal(summaryLayout.weight,"400");
     assert(summaryLayout.creditsTop>=summaryLayout.usageBottom,JSON.stringify(summaryLayout));
-    assert(summaryLayout.resetsTop>=summaryLayout.creditsBottom,JSON.stringify(summaryLayout));
+    assert(Math.abs(summaryLayout.resetsTop-summaryLayout.creditsTop)<=1,JSON.stringify(summaryLayout));
+    assert.equal(summaryLayout.accountDisplay,"flex");assert.equal(summaryLayout.accountWrap,"wrap");assert.equal(summaryLayout.accountFits,true);
+    assert.match(summaryLayout.separator,/·/);assert.equal(summaryLayout.nextMarginTop,"16px");assert.equal(summaryLayout.nextPaddingTop,"16px");assert.equal(summaryLayout.nextBorderTop,"1px");
+    assert.equal(summaryLayout.usageResetInWindow,true);
+    const accountState = () => primaryPanel.locator(".provider-card-account").evaluate(account => {
+      const credits=account.querySelector(".provider-card-credits"),resets=account.querySelector(".provider-card-resets");
+      return {hidden:account.hidden,creditsHidden:credits.hidden,resetsHidden:resets.hidden,separator:getComputedStyle(resets,"::before").content};
+    });
+    const originalCredits=credits;
+    credits=undefined;await page.reload();await expect(primaryPanel).toContainText("3 resets");
+    let isolated=await accountState();assert.equal(isolated.creditsHidden,true);assert.equal(isolated.resetsHidden,false);assert.doesNotMatch(isolated.separator,/·/);
+    credits=originalCredits;resetCreditsVisible=false;await page.reload();await expect(primaryPanel).toContainText("13 credits");
+    isolated=await accountState();assert.equal(isolated.creditsHidden,false);assert.equal(isolated.resetsHidden,true);assert.doesNotMatch(isolated.separator,/·/);
+    credits=undefined;await page.reload();isolated=await accountState();assert.equal(isolated.hidden,true);assert.doesNotMatch(isolated.separator,/·/);
+    credits=originalCredits;resetCreditsVisible=true;await page.reload();await expect(primaryPanel).toContainText("13 credits");await expect(primaryPanel).toContainText("3 resets");
     const detailsButton = page.getByRole("button", {name: "Account details", exact: true});
     await expect(detailsButton).toHaveText("");
     assert.equal(await detailsButton.locator("svg").count(), 1);
@@ -98,6 +117,7 @@ const baseURL = process.argv[2];
     await expect(dialog.locator('time')).toHaveCount(2);
     await dialog.getByRole("button", {name:"Close", exact:true}).click();
     await page.locator(".codex-limits-toggle").click();await expect(page.locator("#codex-limits-panel")).toBeVisible();
+    assert.equal(await primaryPanel.locator(".provider-card-account").evaluate(account=>account.scrollWidth<=account.clientWidth),true);
     await detailsButton.click();
     await expect(dialog.locator('[data-limit-duration="300"]')).toBeVisible();
     await page.setViewportSize({width:1280, height:900});

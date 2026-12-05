@@ -671,8 +671,8 @@ button.icon-button:focus-visible { outline: 2px solid var(--accent); outline-off
 /* Configured providers stay visible together; the heading icon owns details. */
 .provider-cards { display: grid; gap: 0; margin-top: .75rem; }
 .provider-cards[hidden] { display: none; }
-.provider-card { min-width: 0; padding: 1.25rem 0 0; border-top: 1px solid var(--line); font-weight: 400; }
-.provider-card:first-child { padding-top: 0; border-top: 0; }
+.provider-card { min-width: 0; margin-top: 1rem; padding: 1rem 0 0; border-top: 1px solid var(--line); font-weight: 400; }
+.provider-card:first-child { margin-top: 0; padding-top: 0; border-top: 0; }
 .provider-card-heading { display: flex; align-items: center; gap: .4rem; min-width: 0; }
 .provider-card-name { min-width: 0; color: var(--muted); font-size: 1rem; font-weight: 500; overflow-wrap: anywhere; }
 .provider-route-dot { width: .45rem; height: .45rem; flex: none; border-radius: 999px; background: var(--accent); visibility: hidden; }
@@ -682,7 +682,8 @@ button.icon-button:focus-visible { outline: 2px solid var(--accent); outline-off
 .provider-card-limits meter { margin: .4rem 0; }
 .provider-card-limits .limits-reset { margin-top: .5rem; }
 .provider-card-quantity { display: block; margin-top: .8rem; color: var(--muted); font-size: .68rem; overflow-wrap: anywhere; }
-.provider-card-account { margin-top: .8rem; gap: .4rem; }
+.provider-card-account { display: flex; flex-wrap: wrap; gap: 0; margin-top: .8rem; }
+.provider-card-account > span:not([hidden]) + span:not([hidden])::before { content: " · "; }
 .provider-card-stale { display: block; min-width: 0; margin-top: .8rem; font-size: .68rem; overflow-wrap: anywhere; }
 .provider-card [data-urgency="warning"], .provider-card-stale { color: var(--warning); }
 .provider-card [data-urgency="critical"] { accent-color: var(--danger); color: var(--danger); }

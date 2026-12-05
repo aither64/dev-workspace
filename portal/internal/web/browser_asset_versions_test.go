@@ -37,14 +37,14 @@ func TestBrowserAssetVersionsForRetryAndQuestionUI(t *testing.T) {
 	versionAfter(read("static/app.js"), "/codex/assets/conversation.js", 25)
 	session := read("templates/session.html")
 	versionAfter(session, "/codex/assets/conversation.css", 11)
-	versionAfter(session, "/static/style.css", 35)
+	versionAfter(session, "/static/style.css", 36)
 	for _, identity := range []string{`id="session-actions-toggle"`, `aria-label="More session actions"`, `id="session-actions"`, `popover="auto"`, `id="fork-open"`, `id="archive-session-open"`, `id="revive-session-open"`, `id="delete-session-open"`} {
 		if strings.Count(session, identity) != 1 {
 			t.Fatalf("session actions must retain one %s", identity)
 		}
 	}
 	limits := read("templates/index.html")
-	versionAfter(limits, "/static/style.css", 23)
+	versionAfter(limits, "/static/style.css", 24)
 	for _, identity := range []string{"data-provider-cards", "data-limits-details"} {
 		if strings.Count(limits, identity) != 1 {
 			t.Fatalf("provider overview must retain one %s", identity)
@@ -68,7 +68,7 @@ func TestBrowserAssetVersionsForRetryAndQuestionUI(t *testing.T) {
 	// A new parent module still needs a new child URL: a browser may already
 	// hold the old retry_activity bytes under the child's independent cache key.
 	server := newTestServer(t)
-	for _, path := range []string{"/codex/assets/conversation.css?v=12", "/static/style.css?v=25"} {
+	for _, path := range []string{"/codex/assets/conversation.css?v=12", "/static/style.css?v=37", "/static/style.css?v=25"} {
 		response := httptest.NewRecorder()
 		server.Handler().ServeHTTP(response, httptest.NewRequest("GET", path, nil))
 		if response.Code != http.StatusOK || !strings.HasPrefix(response.Header().Get("Content-Type"), "text/css") {
