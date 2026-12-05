@@ -2050,12 +2050,13 @@
       limitsSnapshot?.providerInfo?.threadId || "", limitsSnapshot?.providerInfo?.generation || ""]);
     const currentResetDetail = admission => {
       const preview = providers?.state(), snapshot = preview?.catalog ? preview.snapshot : limitsSnapshot;
+      // Reset authority follows the workspace account, not the session-selected provider.
       return dialog.open && limitsPanel.dataset.nativeControls === "true" &&
         client.isCurrentConversation?.() !== false && details.resetRevision === admission.revision &&
         resetDetailContext() === admission.context && snapshot === admission.snapshot &&
         snapshot?.accountScope === admission.accountScope && snapshot?.canReset && Boolean(admission.accountScope) && !preview?.failed &&
         (!preview?.catalog || preview.selected === admission.providerId && snapshot.provider?.id === admission.providerId &&
-          snapshot.provider.id === preview.catalog.active && !["applying", "recovery-required"].includes(preview.catalog.operation?.phase));
+          snapshot.provider.id === preview.catalog.default && !["applying", "recovery-required"].includes(preview.catalog.operation?.phase));
     };
     const redeem = async (admission, credit) => {
       const state = resetAction?.state(), resets = admission.snapshot.rateLimitResetCredits;
@@ -2115,8 +2116,9 @@
       const resetSummary = providerResetSummary(resets);
       if (resetSummary.label) line(resetSummary.label);
       const state = resetAction?.state();
+      // A configured preview can reset only the verified workspace account.
       const canReset = snapshot.canReset && !preview?.failed && (!preview?.catalog ||
-        snapshot.provider?.id === preview.catalog.active && !["applying", "recovery-required"].includes(preview.catalog.operation?.phase));
+        snapshot.provider?.id === preview.catalog.default && !["applying", "recovery-required"].includes(preview.catalog.operation?.phase));
       const blocked = !canReset || !snapshot.accountScope || !state || state.busy || state.unavailable || Boolean(state.pending);
       if (state?.pending) {
         line("A saved reset attempt has an unconfirmed outcome. Resolve it before using another reset.");

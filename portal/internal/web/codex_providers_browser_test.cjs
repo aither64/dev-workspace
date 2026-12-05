@@ -780,13 +780,17 @@ test("real detail handlers use the guarded raw scope and reject retired contexts
   const helpers=await import(moduleURL),{createResetCreditAction}=await import(pathToFileURL(__dirname+"/static/reset-credits.js"));
   const source=readFileSync(__dirname+"/static/app.js","utf8"),start=source.indexOf("    const resetDetailContext = "),end=source.indexOf("    const content = ",start);
   assert(start>0&&end>start);
-  for(const mode of ["named","next","stale-handler","different-provider","worker","generation","failed-read","expired","frozen-input","restored-pending","restored-other-account","restored-stale","restored-provider"])await t.test(mode,async()=>{
+  for(const mode of ["named","next","matching-default","legacy","missing-default","default-mismatch","cannot-reset","applying","recovery-required","stale-handler","different-provider","worker","generation","failed-read","expired","frozen-input","restored-pending","restored-other-account","restored-stale","restored-provider"])await t.test(mode,async()=>{
     const node=()=>({children:[],textContent:"",listeners:{},append(...children){this.children.push(...children);},replaceChildren(...children){this.children=children;},
       addEventListener(name,fn){this.listeners[name]=fn;}});
     const details=node(),posts=[],saved=[],prompts=[],refreshes=[],records=new Map();let release;
-    const raw={provider:{id:"openai"},canReset:true,accountScope:"a".repeat(64),updatedAt:Date.now(),
+    const raw={provider:{id:"openai"},canReset:mode!=="cannot-reset",accountScope:"a".repeat(64),updatedAt:Date.now(),
       rateLimitResetCredits:{availableCount:2,credits:mode==="next"?null:[{id:"raw-credit",title:"Raw reset",status:"available",resetType:"codexRateLimits",expiresAt:null}]}};
-    const preview={catalog:{active:"openai"},selected:"openai",snapshot:raw,failed:false};
+    const catalog={active:mode==="matching-default"?"openai":"pool",default:"openai"};
+    if(mode==="missing-default")delete catalog.default;
+    if(mode==="default-mismatch")catalog.default="pool";
+    if(["applying","recovery-required"].includes(mode))catalog.operation={phase:mode};
+    const preview={catalog,selected:"openai",snapshot:raw,failed:false},legacy=mode==="legacy";
     const restored=mode.startsWith("restored-");
     const original={id:"original-attempt",creditId:"original-credit",accountScope:"a".repeat(64)};
     if(restored){records.set(original.id,{...original});preview.snapshot=null;}
@@ -795,7 +799,7 @@ test("real detail handlers use the guarded raw scope and reject retired contexts
     assert(!Object.hasOwn(common,"accountScope"));
     const context={...helpers,details,dialog:{open:true},limitsPanel:{dataset:{nativeControls:"true"}},client:{isCurrentConversation:()=>true},
       conversationID:"one",currentThreadId:"thread-1",body:{dataset:{conversationScope:"original-worker",piGeneration:""}},
-      limitsSnapshot:common,providers:{state:()=>preview,refreshProvider:async id=>refreshes.push(id)},resetStatus:node(),resetFeedback(){},
+      limitsSnapshot:legacy?raw:common,providers:legacy?null:{state:()=>preview,refreshProvider:async id=>refreshes.push(id)},resetStatus:node(),resetFeedback(){},
       document:{createElement:node},renderLimitWindows(){},formatCreditBalance:()=>null,creditFormatter:new Intl.NumberFormat()};
     const api=vm.runInNewContext(source.slice(start,end)+'\n({render:renderAccountDetails})',context);
     const locked=mode==="frozen-input"?new Promise(resolve=>{release=resolve;}):Promise.resolve();
@@ -823,7 +827,8 @@ test("real detail handlers use the guarded raw scope and reject retired contexts
       return;
     }
     const buttons=()=>details.children.flatMap(child=>child.children||[]).concat(details.children).filter(child=>child.textContent===(mode==="next"?"Use next available reset…":"Use reset…"));
-    const button=buttons()[0];assert(button);assert.equal(button.disabled,false);
+    const button=buttons()[0],initiallyRefused=["missing-default","default-mismatch","cannot-reset","applying","recovery-required"].includes(mode);
+    assert(button);assert.equal(button.disabled,initiallyRefused);
     if(mode==="stale-handler")api.render();
     if(mode==="different-provider"){preview.selected="pool";preview.snapshot={...raw,provider:{id:"pool"},accountScope:"b".repeat(64)};}
     if(mode==="worker")context.currentThreadId="replacement-worker";
@@ -835,10 +840,10 @@ test("real detail handlers use the guarded raw scope and reject retired contexts
       preview.selected="pool";preview.snapshot={...raw,provider:{id:"pool"},accountScope:"b".repeat(64)};
       release();await tick();
     }
-    if(["named","next","frozen-input"].includes(mode)){
+    if(["named","next","matching-default","legacy","frozen-input"].includes(mode)){
       assert.equal(saved.length,1);assert.equal(posts.length,1);assert.equal(prompts.length,1);
       assert.deepEqual(posts[0],{path:"/api/codex-limits/reset",body:{idempotencyKey:"exact-attempt",creditId:mode==="next"?"":"raw-credit",accountScope:"a".repeat(64)}});
-      assert.deepEqual(refreshes,["openai"],"confirmed reset refreshes its original provider key");
+      assert.deepEqual(refreshes,legacy?[]:["openai"],"confirmed reset refreshes its original provider key");
     }else{assert.equal(saved.length,0);assert.equal(posts.length,0);assert.equal(prompts.length,0);}
   });
 });

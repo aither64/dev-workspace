@@ -26,7 +26,7 @@ const baseURL = process.argv[2];
     await context.route(url=>url.pathname==="/api/codex-providers",async route=>{const query=new URL(route.request().url()).searchParams;
       if(query.get("memberSession")&&holdInitialCatalog){holdInitialCatalog=false;await new Promise(resolve=>{releaseInitialCatalog=resolve;});}
       return route.fulfill({json:{
-      providers:[{id:"openai",label:"Subscription"},{id:"pool",label:"Pool"}],active:"openai",default:"openai",inherited:true,
+      providers:[{id:"openai",label:"Subscription"},{id:"pool",label:"Pool"}],active:"pool",default:"openai",inherited:false,
       session:query.get("session")||"",...(query.get("memberSession")?{memberCounts:{session:query.get("memberSession"),identity:query.get("memberIdentity"),state:"known",counts:{openai:2,pool:0},rosterRevision:"4",bindingRevision:"7",generation:"b".repeat(64)}}:{})}});});
     await context.route(url=>["/api/sessions/example/provider","/codex/conversations/example/provider"].includes(url.pathname),route=>{
       mockedScopedLimits=true;
@@ -108,6 +108,7 @@ const baseURL = process.argv[2];
     await expect(dialog).toBeVisible();
     await expect(dialog.locator("[data-provider-select] option")).toHaveCount(2);
     await expect(dialog.locator('[data-provider-select] option[value="pool"]')).toHaveText("Pool");
+    await dialog.locator("[data-provider-select]").selectOption("openai");
     await expect(dialog).toContainText("Credits: 13");
     await expect(dialog).toContainText("Expires");
     await dialog.getByRole("button", {name: "Close", exact: true}).click();
@@ -115,12 +116,12 @@ const baseURL = process.argv[2];
       credits = {hasCredits: true, unlimited: false, balance};
       await page.reload();
       await expect(primaryPanel).toContainText(balance == null ? "Credits available" : `${expected} credits`);
-      await detailsButton.click(); await expect(dialog).toContainText(`Credits: ${expected}`);
+      await detailsButton.click(); await dialog.locator("[data-provider-select]").selectOption("openai"); await expect(dialog).toContainText(`Credits: ${expected}`);
       await dialog.getByRole("button", {name: "Close", exact: true}).click();
     }
     credits = {hasCredits: true, unlimited: true};
     await page.reload(); await expect(primaryPanel).toContainText("Unlimited credits");
-    await detailsButton.click(); await expect(dialog).toContainText("Unlimited credits");
+    await detailsButton.click(); await dialog.locator("[data-provider-select]").selectOption("openai"); await expect(dialog).toContainText("Unlimited credits");
     await page.setViewportSize({width:390, height:844});
     await expect(dialog.locator('[data-limit-duration="300"]')).toContainText('65% left');
     await expect(dialog.locator('[data-limit-duration="10080"]')).toContainText('80% left');
@@ -129,6 +130,7 @@ const baseURL = process.argv[2];
     await page.locator(".codex-limits-toggle").click();await expect(page.locator("#codex-limits-panel")).toBeVisible();
     assert.equal(await primaryPanel.locator(".provider-card-account").evaluate(account=>account.scrollWidth<=account.clientWidth),true);
     await detailsButton.click();
+    await dialog.locator("[data-provider-select]").selectOption("openai");
     await expect(dialog.locator('[data-limit-duration="300"]')).toBeVisible();
     await page.setViewportSize({width:1280, height:900});
     await expect(dialog.getByRole("button", {name: "Use reset…"}).nth(0)).toBeDisabled();
@@ -167,6 +169,7 @@ const baseURL = process.argv[2];
     assert.equal(attempts.length, 1);
     await peer.bringToFront();
     await peer.getByRole("button", {name:"Account details", exact:true}).click();
+    await peer.locator("#codex-limits-dialog [data-provider-select]").selectOption("openai");
     await expect(peer.getByRole("button", {name:"Retry saved attempt", exact:true})).toBeEnabled();
     for (const button of await peer.locator("#codex-limits-dialog").getByRole("button", {name:"Use reset…"}).all()) await expect(button).toBeDisabled();
     const savedReset=await page.evaluate(()=>JSON.parse(localStorage.getItem(`workspace-portal.reset-attempt.${location.origin}`)));
@@ -176,7 +179,7 @@ const baseURL = process.argv[2];
     // The provider overview exists only after the async app has mounted and its raw read completed.
     await expect(primaryPanel).toContainText("2 resets");
     assert.deepEqual(await page.evaluate(()=>JSON.parse(localStorage.getItem(`workspace-portal.reset-attempt.${location.origin}`))),savedReset);
-    await detailsButton.click();await expect(dialog).toBeVisible();
+    await detailsButton.click();await expect(dialog).toBeVisible();await dialog.locator("[data-provider-select]").selectOption("openai");
     await expect(dialog.getByRole("button", {name: "Retry saved attempt"})).toBeEnabled();
     await dialog.getByRole("button", {name: "Retry saved attempt"}).click();
     await expect(page.locator("[data-reset-status]")).toHaveText("This reset attempt already completed.");

@@ -59,8 +59,9 @@ may be partial even when their length matches the count. The summary qualifies
 an expiry as the earliest reported expiry, rather than a deadline for the whole
 balance. A reported expiry within seven days warns and within one day is
 critical; expired entries are marked expired. Resets marked as nonexpiring have
-no expiry deadline. These summaries do not change reset confirmation,
-account checks or redemption.
+no expiry deadline. These summaries do not change redemption. A reset uses the
+verified workspace subscription account even when the session uses a different
+provider, and keeps the existing confirmation, account checks and recovery.
 
 Team readouts distinguish a session default from a worker selection. A late
 response for a different dialog worker cannot replace its settings or preview.
