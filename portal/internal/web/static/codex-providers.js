@@ -1,9 +1,11 @@
-// Preview state is independent of the active sidebar limits reader.
-export function createProviderPreview({request, onChange, session = "", now = Date.now, freshnessMs = 30000, deadlineMs = 10000}) {
+// Provider reads share the existing catalog/visibility refresh owner.
+export function createProviderPreview({request, onChange, session = "", now = Date.now, freshnessMs = 30000, deadlineMs = 10000, includeCards = false}) {
   let catalog = null, selected = "", snapshot = null, failed = false, loading = false;
-  let stopped = false, paused = false, generation = 0, revision = 0, catalogRead = null, previewRead = null;
-  const cache = new Map();
-  const state = () => ({catalog, selected, snapshot, failed, loading});
+  let stopped = false, paused = false, generation = 0, catalogRead = null, catalogFailed = false;
+  const cache = new Map(), reads = new Map(), failures = new Set();
+  const configured = () => [...new Map((catalog?.providers || []).map(provider => [provider.id, provider])).values()];
+  const state = () => ({catalog, selected, snapshot, failed, loading, cards: configured().map(provider =>
+    ({provider, snapshot:cache.get(provider.id)?.value || null, failed:catalogFailed || failures.has(provider.id), loading:reads.has(provider.id)}))});
   const changed = () => { if (!stopped && !paused) onChange(state()); };
   const begin = () => {
     const abort = new AbortController(), ticket = generation;
@@ -12,39 +14,47 @@ export function createProviderPreview({request, onChange, session = "", now = Da
       current: () => !stopped && !paused && ticket === generation,
       finish: () => clearTimeout(timer), promise: null};
   };
+  const retireReads = () => {for (const read of reads.values()) read.cancel(); reads.clear();};
   const retire = () => {
-    ++generation; ++revision;
-    catalogRead?.cancel(); previewRead?.cancel();
-    catalogRead = null; previewRead = null; loading = false;
+    ++generation; catalogRead?.cancel(); catalogRead = null; retireReads(); loading = false;
   };
-  const refreshPreview = (force = false) => {
-    const id = selected, selection = revision;
+  const readProvider = (id, force = false) => {
     if (!id || stopped || paused) return Promise.resolve();
     const saved = cache.get(id);
     if (!force && saved && now() - saved.at < freshnessMs) {
-      snapshot = saved.value; failed = false; loading = false; changed(); return Promise.resolve();
+      if (selected === id) {snapshot = saved.value; failed = failures.has(id); loading = false;}
+      changed(); return Promise.resolve();
     }
-    if (previewRead?.current()) return previewRead.promise;
-    const read = begin(); previewRead = read; loading = true; changed();
+    if (reads.get(id)?.current()) return reads.get(id).promise;
+    const read = begin(); reads.set(id, read);
+    if (selected === id) loading = true;
+    changed();
     read.promise = (async () => {
       try {
         const value = await request(`/api/codex-limits?provider=${encodeURIComponent(id)}`, {signal: read.signal});
-        if (!read.current() || read.signal.aborted || selection !== revision || selected !== id) return;
+        if (!read.current() || read.signal.aborted || reads.get(id) !== read) return;
         if (value.provider?.id !== id) throw new Error("Provider limits identity changed.");
-        cache.set(id, {at: now(), value}); snapshot = value; failed = false;
+        cache.set(id, {at: now(), value}); failures.delete(id);
+        if (selected === id) {snapshot = value; failed = false;}
       } catch (_) {
-        if (read.current() && selection === revision && selected === id) {snapshot = saved?.value || null; failed = true;}
+        if (read.current() && reads.get(id) === read) {
+          failures.add(id);
+          if (selected === id) {snapshot = saved?.value || null; failed = true;}
+        }
       } finally {
         read.finish();
-        if (previewRead === read && read.current()) {previewRead = null; loading = false; changed();}
+        if (reads.get(id) === read && read.current()) {
+          reads.delete(id); if (selected === id) loading = false; changed();
+        }
       }
     })();
     return read.promise;
   };
+  const refreshPreview = (force = false) => readProvider(selected, force);
   const select = id => {
     if (!catalog?.providers.some(provider => provider.id === id)) return;
-    previewRead?.cancel(); previewRead = null;
-    selected = id; revision++; snapshot = cache.get(id)?.value || null; failed = false;
+    if (!includeCards) {reads.get(selected)?.cancel(); reads.delete(selected);}
+    selected = id; snapshot = cache.get(id)?.value || null; failed = failures.has(id); loading = reads.has(id);
     changed(); void refreshPreview();
   };
   const refresh = () => {
@@ -57,22 +67,53 @@ export function createProviderPreview({request, onChange, session = "", now = Da
         if (!read.current() || read.signal.aborted || scope !== session) return;
         if (!Array.isArray(next.providers) || !next.providers.some(provider => provider.id === next.active)) throw new Error("Invalid provider catalog");
         const wasActive = catalog?.active;
-        catalog = next;
-        if (wasActive && wasActive !== catalog.active) {cache.clear(); revision++; previewRead?.cancel(); previewRead = null; snapshot = null;}
-        if (!catalog.providers.some(provider => provider.id === selected)) select(catalog.active);
-        else changed();
-        await refreshPreview();
-      } catch (_) { if (read.current()) {failed = true; changed();} }
+        catalog = next; catalogFailed = false;
+        if (wasActive && wasActive !== catalog.active) {cache.clear(); failures.clear(); retireReads(); snapshot = null;}
+        const ids = new Set(configured().map(provider => provider.id));
+        for (const id of cache.keys()) if (!ids.has(id)) cache.delete(id);
+        for (const [id, pending] of reads) if (!ids.has(id)) {pending.cancel(); reads.delete(id);}
+        if (!ids.has(selected)) select(catalog.active); else changed();
+        await Promise.all((includeCards ? configured().map(provider => provider.id) : [selected]).map(id => readProvider(id)));
+      } catch (_) {if (read.current()) {catalogFailed = true; failed = true; changed();}}
       finally {read.finish(); if (catalogRead === read && read.current()) catalogRead = null;}
     })();
     return read.promise;
   };
   return {state, select, refresh, refreshPreview,
-    setSession(value) {retire(); session = value || ""; catalog = null; selected = ""; snapshot = null; changed(); return refresh();},
-    invalidate() {retire(); cache.clear(); snapshot = null;},
-    pause() {paused = true; retire();},
-    resume() {if (!paused || stopped) return Promise.resolve(); paused = false; return refresh();},
-    stop() {stopped = true; retire();}};
+    refreshProvider: (id, force = false) => configured().some(provider => provider.id === id) ? readProvider(id, force) : Promise.resolve(),
+    async setSession(value) {if (session === value) return refresh(); retire(); session=value; catalog=null; selected=""; snapshot=null; failed=false; catalogFailed=false; cache.clear(); failures.clear(); changed(); return refresh();},
+    pause() {paused=true; retire();}, resume() {paused=false; return refresh();},
+    stop() {stopped=true; retire();},
+  };
+}
+
+const windowLabel = minutes => minutes === 10080 ? "Weekly" : minutes === 300 ? "5h" : `${minutes}m`;
+export function providerUsageSummary(snapshot) {
+  const windows = (snapshot?.windows || []).filter(window => typeof window.usedPercent === "number" && Number.isFinite(window.usedPercent));
+  if (windows.length) {
+    const window = windows.reduce((lowest, value) => value.usedPercent > lowest.usedPercent ? value : lowest);
+    const remaining = Math.max(0, Math.min(100, 100 - window.usedPercent));
+    return {text:`${remaining}%`, label:`${windowLabel(window.windowDurationMins)}: ${remaining}% remaining`,
+      urgency:remaining <= 10 ? "critical" : remaining <= 20 ? "warning" : ""};
+  }
+  const quota = (snapshot?.metrics?.keyQuotas || []).find(row => typeof row.remaining_value === "number" && Number.isFinite(row.remaining_value));
+  if (quota) {
+    const text = `${new Intl.NumberFormat(undefined, {maximumFractionDigits:2}).format(quota.remaining_value)} ${quota.limit_type}`;
+    return {text, label:`${text} remaining · ${quota.limit_window}${quota.model_filter ? ` · ${quota.model_filter}` : ""}`, urgency:""};
+  }
+  return {text:"?", label:"Usage unavailable", urgency:""};
+}
+
+export function providerResetSummary(resets, now = Date.now()) {
+  if (!resets || !Number.isInteger(resets.availableCount) || resets.availableCount < 0) return {text:"Resets unavailable", label:"Reset information is unavailable", urgency:""};
+  const count = `${resets.availableCount} ${resets.availableCount === 1 ? "reset" : "resets"}`;
+  const finite = (resets.credits || []).filter(credit => credit.status === "available" && credit.resetType === "codexRateLimits" &&
+    typeof credit.expiresAt === "number" && Number.isFinite(credit.expiresAt));
+  if (!finite.length) return {text:count, label:`${count}. Expiry details may be incomplete.`, urgency:""};
+  const expiry = Math.min(...finite.map(credit => credit.expiresAt)) * 1000, remaining = expiry - now;
+  const duration = remaining <= 0 ? "expired" : remaining < 86400000 ? `${Math.ceil(remaining / 3600000)}h` : `${Math.ceil(remaining / 86400000)}d`;
+  return {text:`${count} (${duration} reported)`, label:`${count}. Earliest reported expiry: ${new Date(expiry).toLocaleString()}. Details may be incomplete.`,
+    urgency:remaining <= 86400000 ? "critical" : remaining <= 7 * 86400000 ? "warning" : "", expiry};
 }
 
 const stages = {accepted:"Request accepted",draining:"Waiting for source readiness",preparing:"Preparing the switch","waiting-package":"Waiting for the workspace package update","waiting-creation":"Waiting for session creation","starting-provider-check":"Starting the provider check","checking-provider":"Checking provider authentication and models","locking-sessions":"Waiting for session access","capturing-settings":"Saving thread settings",quiescing:"Pausing terminal clients",pausing:"Pausing work",closing:"Closing threads",reopening:"Applying the provider",resuming:"Restoring work","resuming-work":"Resuming work","restoring-terminals":"Restoring terminal clients",complete:"Threads restored"};

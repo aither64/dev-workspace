@@ -75,38 +75,67 @@ test("worker feedback names all-worker and exact-worker scope and never implies 
   assert.doesNotMatch(held,/Request accepted|now uses/);
 });
 
-test("the shipped settings popup switches a worker without resaving or defaulting its settings", async () => {
+test("the shipped settings popup submits provider and model drafts independently", async (t) => {
   const helpers = await import(moduleURL);
   const source = readFileSync(__dirname+"/static/app.js","utf8");
-  const start = source.indexOf("  const createSettingsPopup = ");
-  const end = source.indexOf("  const editButton = ",start);
-  const element = () => ({value:"",options:[],disabled:false,hidden:false,textContent:"",parentElement:{hidden:false},listeners:{},
-    replaceChildren(...options){this.options=options;},addEventListener(type,fn){this.listeners[type]=fn;},
-    emit(type){return this.listeners[type]?.({preventDefault(){}});}});
-  const nodes = new Map(["settings-dialog","model","effort","settings-status","settings-save","settings-close","worker-provider","provider","provider-confirmed","provider-status"].map(name=>[`test-${name}`,element()]));
-  const dialog=nodes.get("test-settings-dialog");
-  dialog.showModal=()=>{dialog.open=true;};dialog.close=()=>{dialog.open=false;dialog.emit("close");};
-  const sent=[],saves=[];let completed=false;
-  const selected={...workerSelection(),model:"hidden-source",reasoningEffort:"xhigh"};
-  const client={workerProvider:async()=>selected,workerProviderModels:async()=>[],settings:async()=>{throw Error("unexpected settings write");},
-    changeWorkerProvider:async change=>{sent.push(change);return {operationId:change.operationId,state:"waiting",requested:change};},
-    workerProviderOperation:async operationId=>({operationId,state:completed?"completed":"waiting",requested:sent[0],
-      ...(completed?{applied:{...selected,inherited:false,providerId:"openai",revision:"applied"}}:{})})};
-  const context={...helpers,createWorkerProviderSettings:options=>helpers.createWorkerProviderSettings({...options,randomUUID:()=>"stable-id"}),crypto:{randomUUID:()=>"stable-id"},models:[],conversationID:"one",piBackend:false,executionHeld:false,interactive:true,
-    document:{getElementById:id=>nodes.get(id),createElement:element,dispatchEvent(){}},CustomEvent:class{},
-    selectModelCatalogs:new Map(),restoreDraftSelect(){},populateEfforts(){}};
-  const make=vm.runInNewContext(source.slice(start,end)+'\ncreateSettingsPopup',context);
-  const controller=make({prefix:"test",editable:()=>true,targetClient:()=>client,onConfirm(){},onSaved:value=>saves.push(value),loadCatalog(){}});
-  controller.open("hidden-source","xhigh");await tick();
-  nodes.get("test-provider").value="openai";await nodes.get("test-provider").emit("change");
-  assert.equal(nodes.get("test-model").value,"hidden-source");assert.equal(nodes.get("test-effort").value,"xhigh");
-  assert.equal(nodes.get("test-settings-save").disabled,false);
-  await controller.apply();
-  assert.deepEqual(JSON.parse(JSON.stringify(sent)),[{operationId:"stable-id",expectedRevision:"revision-one",providerId:"openai"}]);
-  assert.equal(dialog.open,true);assert.equal(saves.length,0);
-  assert.match(nodes.get("test-provider-confirmed").textContent,/Pool.*session default/);
-  completed=true;controller.refreshProvider();await tick();
-  assert.equal(dialog.open,false);assert.equal(saves[0].reasoningEffort,"xhigh");
+  const start = source.indexOf("  const createSettingsPopup = "), end = source.indexOf("  const editButton = ",start);
+  for (const submit of ["provider", "model", "model-error"]) await t.test(submit, async () => {
+    const element = () => ({value:"",options:[],disabled:false,hidden:false,ownText:"",children:[],parentElement:{hidden:false},listeners:{},
+      get textContent(){return this.ownText+this.children.map(child=>child.textContent||"").join("");},
+      set textContent(value){this.ownText=value;this.children=[];},
+      append(...children){this.children.push(...children);},setAttribute(){},
+      replaceChildren(...options){this.options=options;this.children=options;this.ownText="";},addEventListener(type,fn){this.listeners[type]=fn;},
+      emit(type){return this.listeners[type]?.({preventDefault(){}});}});
+    const nodes = new Map(["settings-dialog","model","effort","settings-status","settings-save","settings-close","worker-provider","provider","provider-confirmed","provider-status","provider-save"].map(name=>[`test-${name}`,element()]));
+    const dialog=nodes.get("test-settings-dialog");
+    dialog.showModal=()=>{dialog.open=true;};dialog.close=()=>{dialog.open=false;dialog.emit("close");};
+    const sent=[],settings=[],saves=[],events={};let completed=false;
+    const selected={...workerSelection(),model:"hidden-source",reasoningEffort:"xhigh"};
+    const available=[{model:"draft-model",supportedReasoningEfforts:[{reasoningEffort:"xhigh"}],defaultReasoningEffort:"xhigh"}];
+    const client={workerProvider:async()=>selected,workerProviderModels:async()=>{throw Error("provider draft must not load a model catalog");},
+      settings:async(model,reasoningEffort)=>{settings.push({model,reasoningEffort});if(submit==="model-error")throw Error("ordinary model failure");return {model,reasoningEffort};},
+      thread:async()=>selected,
+      changeWorkerProvider:async change=>{sent.push(change);return {operationId:change.operationId,state:"waiting",requested:change};},
+      workerProviderOperation:async operationId=>({operationId,state:completed?"completed":"waiting",requested:sent[0],
+        ...(completed?{applied:{...selected,inherited:false,providerId:"openai",revision:"applied"}}:{})})};
+    const context={...helpers,createWorkerProviderSettings:options=>helpers.createWorkerProviderSettings({...options,randomUUID:()=>"stable-id"}),crypto:{randomUUID:()=>"stable-id"},models:available,conversationID:"one",providerCatalogSnapshot:null,piBackend:false,executionHeld:false,interactive:true,
+      document:{getElementById:id=>nodes.get(id),createElement:element,dispatchEvent(){},addEventListener:(name,fn)=>{events[name]=fn;}},CustomEvent:class{},
+      selectModelCatalogs:new Map(),restoreDraftSelect(){},populateEfforts(){}};
+    const make=vm.runInNewContext(source.slice(start,end)+'\ncreateSettingsPopup',context);
+    const controller=make({prefix:"test",editable:()=>true,targetClient:()=>client,onConfirm(){},onSaved:value=>saves.push(value),loadCatalog(){}});
+    controller.open("hidden-source","xhigh");await tick();
+    nodes.get("test-provider").value="openai";await nodes.get("test-provider").emit("change");
+    assert.equal(nodes.get("test-model").value,"hidden-source");assert.equal(nodes.get("test-effort").value,"xhigh");
+    assert.equal(nodes.get("test-settings-save").disabled,true);assert.equal(nodes.get("test-provider-save").disabled,false);
+    nodes.get("test-model").value="draft-model";controller.modelChanged();
+    assert.equal(nodes.get("test-settings-save").disabled,false);
+    assert.equal(sent.length,0);assert.equal(settings.length,0);
+    if(submit!=="provider") {
+      await controller.apply();
+      assert.deepEqual(settings,[{model:"draft-model",reasoningEffort:"xhigh"}]);assert.equal(sent.length,0);
+      assert.equal(dialog.open,true,"independent provider draft remains available");
+      if(submit==="model-error")assert.match(nodes.get("test-settings-status").textContent,/ordinary model failure/);
+      assert.equal(nodes.get("test-provider-save").disabled,false);
+    }
+    await controller.applyProvider();
+    assert.deepEqual(JSON.parse(JSON.stringify(sent)),[{operationId:"stable-id",expectedRevision:"revision-one",providerId:"openai"}]);
+    assert.equal(settings.length,submit==="provider"?0:1,"provider submit must never write settings");
+    assert.equal(dialog.open,true);assert.match(nodes.get("test-provider-confirmed").textContent,/Pool.*session default/);
+    assert.equal(nodes.get("test-settings-save").disabled,true,"pending route serializes model writes");
+    await controller.apply();assert.equal(settings.length,submit==="provider"?0:1);
+    assert.match(nodes.get("test-provider-status").textContent,/Waiting/);
+    assert.doesNotMatch(nodes.get("test-settings-status").textContent,/Waiting/);
+    context.providerCatalogSnapshot={providers:catalog.providers,operation:{id:"sibling",session:"one",worker:"lead",phase:"waiting",target:"openai",stage:"draining",blockers:["unrelated"]}};
+    events["workspace-provider-operation-observed"]();assert.doesNotMatch(nodes.get("test-provider-status").textContent,/unrelated/);
+    context.providerCatalogSnapshot.operation={...context.providerCatalogSnapshot.operation,id:"stable-id",worker:"other",blockers:["wrong worker"]};
+    events["workspace-provider-operation-observed"]();assert.doesNotMatch(nodes.get("test-provider-status").textContent,/wrong worker/);
+    context.providerCatalogSnapshot.operation={...context.providerCatalogSnapshot.operation,worker:"lead",blockers:["exact worker"]};
+    events["workspace-provider-operation-observed"]();assert.match(nodes.get("test-provider-status").textContent,/exact worker/);
+    completed=true;controller.refreshProvider();await tick();
+    assert.equal(settings.length,submit==="provider"?0:1);assert.equal(saves.at(-1).reasoningEffort,"xhigh");
+    if(submit!=="model") {assert.equal(dialog.open,true);assert.equal(nodes.get("test-model").value,"draft-model","provider completion retains explicit model draft");}
+    else assert.equal(dialog.open,false);
+  });
 });
 
 function creationSelectionHelpers() {
@@ -222,8 +251,8 @@ async function popup(backend) {
   dialog.close = () => {dialog.open=false;dialog.emit("close");};
   let poll;
   const context = {dialog,...helpers,slug:"",providers:null,providerBusy:false,providerAttempt:null,observedActiveProvider:"",
-    client:{},limitsSnapshot:null,limitsLeaving:false,limits:{invalidate(){},refresh:async()=>{}},renderAccountDetails(){},
-    crypto:{randomUUID},document:{addEventListener(){},hidden:false,createElement:control,dispatchEvent(){}},CustomEvent:class {},
+    client:{},providerCatalogSnapshot:null,limitsPanel:{querySelector:()=>null},limitsSnapshot:null,limitsLeaving:false,limits:{invalidate(){},refresh:async()=>{}},renderAccountDetails(){},
+    crypto:{randomUUID},document:{addEventListener(){},hidden:false,createElement:control,dispatchEvent(){},querySelector:()=>null,getElementById:control},CustomEvent:class {},
     setInterval:fn => {poll=fn;return 1;},clearInterval(){},addEventListener(){},
     request:async (url,options) => {
       if (url === "/api/codex-providers") return {...catalog,operation:backend.operation ? {...backend.operation} : null};
@@ -525,8 +554,8 @@ test("scoped credits reach both real renderers without losing zero or availabili
     [undefined,null,null],
   ]) {
     const details=control(),content=control(),provider=control(),toggle=control();
-    const context={details,content,toggle,compactLabel:control(),compactValue:control(),providers:null,resetAction:null,limitsSnapshot:null,
-      document:{createElement:control},limitsPanel:{querySelector:()=>provider}};
+    const context={...(await import(moduleURL)),details,content,toggle,compactLabel:control(),compactValue:control(),providers:null,resetAction:null,limitsSnapshot:null,
+      document:{createElement:control},limitsPanel:{querySelector:()=>provider},resetDetailContext:()=>"fixture-context"};
     const api=vm.runInNewContext(slice("    const creditFormatter = ","    const openDetails = ")+
       slice("    const renderAccountDetails = ","    const content = ")+
       slice("    const formatLimitDate = ","    const notice = ")+"\n({render:s=>{limitsSnapshot=s;renderLimits(s,false);renderAccountDetails();}})",context);
@@ -534,7 +563,7 @@ test("scoped credits reach both real renderers without losing zero or availabili
     let snapshot;
     const reader=createScopedProviderReader({provider:async()=>info},value=>{snapshot=value;api.render(value);},{threadId:"member",isCurrent:()=>true});
     await reader.refresh(); assert.deepEqual(snapshot.credits,credits);
-    if(detail)assert(details.textContent.includes(detail));else assert(!/credits/i.test(details.textContent));
+    if(detail)assert(details.textContent.includes(detail));else assert.match(details.textContent,/Credits were not reported/);
     if(compact)assert(content.textContent.includes(compact));else assert(!/credits/i.test(content.textContent));
     info={...info,usage:{state:"unavailable",reason:"usage_unavailable"}};
     await reader.refresh(true);assert.equal(snapshot.credits,undefined);assert.match(details.textContent,/Usage is unavailable/);assert.match(details.textContent,/Credits were not reported/);
@@ -561,4 +590,157 @@ test("provider cancellation retires a late original read", async () => {
   const original=reader.refresh();reader.pause();assert(reads[0].signal.aborted);
   reads[0].resolve({threadId:"member",generation:"g1",providerId:"old",usage:{state:"available"}});await original;
   assert.deepEqual(rendered,[]);
+});
+
+test("configured card reads deduplicate provider IDs and retain exact out-of-order details", async () => {
+  const {createProviderPreview}=await import(moduleURL);
+  const calls=[],pending=new Map();let catalogFailure=false;
+  const control=createProviderPreview({includeCards:true,onChange(){},request:async(path,options)=>{
+    calls.push(path);assert(!options.method || options.method==="GET");
+    if(path.startsWith("/api/codex-providers")){if(catalogFailure)throw Error("catalog unavailable");return {...catalog,providers:[...catalog.providers,catalog.providers[0]]};}
+    return new Promise(resolve=>pending.set(new URL(path,"https://fixture").searchParams.get("provider"),resolve));
+  }});
+  const reading=control.refresh();await tick();
+  assert.equal(control.state().cards.length,2);
+  assert.equal(calls.filter(path=>path.includes("provider=openai")).length,1);
+  assert.equal(calls.filter(path=>path.includes("provider=pool")).length,1);
+  control.select("pool");await tick();
+  pending.get("openai")({provider:{id:"openai"},credits:{balance:"99"}});await tick();
+  assert.equal(control.state().snapshot,null,"another provider cannot fill selected details");
+  pending.get("pool")({provider:{id:"pool"},credits:{balance:"7"}});await reading;
+  assert.equal(control.state().snapshot.provider.id,"pool");
+  assert.equal(control.state().cards.find(card=>card.provider.id==="openai").snapshot.credits.balance,"99");
+  await control.refresh();assert.equal(calls.filter(path=>path.includes("/api/codex-limits")).length,2,"warm keyed reads are shared");
+  catalogFailure=true;await control.refresh();assert(control.state().cards.every(card=>card.failed && card.snapshot),"catalog failure keeps cached cards explicitly stale");
+  control.pause();control.stop();
+});
+
+test("usage and reset summaries preserve unavailable, quantities and exact threshold semantics", async () => {
+  const {providerUsageSummary:usage,providerResetSummary:reset}=await import(moduleURL);
+  for(const [remaining,urgency] of [[21,""],[20,"warning"],[11,"warning"],[10,"critical"],[0,"critical"]]) {
+    const result=usage({windows:[{usedPercent:0,windowDurationMins:10080},{usedPercent:100-remaining,windowDurationMins:300}]});
+    assert.equal(result.text,`${remaining}%`);assert.equal(result.urgency,urgency);assert.match(result.label,/5h/);
+  }
+  assert.equal(usage({windows:[{usedPercent:null},{usedPercent:NaN}]}).text,"?");
+  const units=usage({metrics:{keyQuotas:[{remaining_value:250,limit_type:"tokens",limit_window:"day"}]}});
+  assert.equal(units.text,"250 tokens");assert.equal(units.urgency,"");
+  assert.equal(reset(null).text,"Resets unavailable");
+  assert.equal(reset({availableCount:0,credits:null}).text,"0 resets");
+  assert.equal(reset({availableCount:8,credits:null}).text,"8 resets");
+  const now=1700000000000,day=86400000;
+  const credit=expiresAt=>({status:"available",resetType:"codexRateLimits",expiresAt});
+  assert.equal(reset({availableCount:3,credits:[credit(null)]},now).text,"3 resets");
+  for(const [delta,urgency] of [[7*day+1000,""],[7*day,"warning"],[day+1000,"warning"],[day,"critical"],[-1,"critical"]]) {
+    const result=reset({availableCount:3,credits:[credit((now+delta)/1000)]},now);
+    assert.equal(result.urgency,urgency);assert.match(result.label,/Earliest reported expiry/);assert.match(result.label,/incomplete/);
+    if(delta<0)assert.match(result.text,/expired/);
+  }
+  const partial=reset({availableCount:5,credits:[credit((now+4*day)/1000),{...credit(1),status:"redeemed"}]},now);
+  assert.equal(partial.text,"5 resets (4d reported)");
+  assert.equal(reset({availableCount:1,credits:[{...credit(1),resetType:"unknown"}]},now).text,"1 reset");
+});
+
+test("actual configured cards keep stable controls, provider detail identity and qualified reset labels", async () => {
+  const helpers=await import(moduleURL), source=readFileSync(__dirname+"/static/app.js","utf8");
+  const start=source.indexOf("    const cardContainer = "),end=source.indexOf("    providers = createProviderPreview",start);
+  assert(start>0&&end>start);
+  const node=()=>({dataset:{},children:[],textContent:"",listeners:{},append(...children){this.children.push(...children);},
+    addEventListener(name,fn){this.listeners[name]=fn;},setAttribute(name,value){this[name]=value;},remove(){}});
+  const container=node(),writes=[],opened=[];
+  const context={...helpers,document:{createElement:node},limitsPanel:{querySelector:()=>container},content:node(),toggle:node(),
+    providerCatalogSnapshot:{session:"one",active:"pool"},slug:"one",limitsSnapshot:{provider:{id:"openai"}},
+    providers:{select:id=>writes.push(id)},openDetails:()=>opened.push(writes.at(-1)),formatCreditBalance:value=>value??null};
+  const render=vm.runInNewContext(source.slice(start,end)+'\nrenderProviderCards',context);
+  const state={catalog:{session:"one",active:"pool"},cards:[
+    {provider:{id:"pool",label:"Pool"},snapshot:{provider:{id:"pool"},metrics:{keyQuotas:[{remaining_value:5,limit_type:"requests",limit_window:"day"}]}}},
+    {provider:{id:"openai",label:"Subscription"},snapshot:{provider:{id:"openai"},windows:[{usedPercent:91,windowDurationMins:300}],credits:{balance:"0"},rateLimitResetCredits:{availableCount:0,credits:null}}},
+  ]};
+  render(state);assert.equal(container.children.length,2);const buttons=[...container.children];
+  assert.match(buttons[0]["aria-label"],/Pool.*5 requests.*Reset information is unavailable.*Session default/);
+  assert.match(buttons[1]["aria-label"],/Subscription.*9% remaining.*0 resets.*Selected worker/);
+  assert.equal(buttons[1].children[1].dataset.urgency,"critical");
+  assert.equal(writes.length,0);buttons[1].listeners.click();assert.deepEqual(opened,["openai"]);
+  state.cards[1].failed=true;render(state);assert.equal(container.children[1],buttons[1],"refresh preserves keyboard focus target");
+  assert.match(buttons[1]["aria-label"],/Stale/);assert.equal(writes.length,1,"renders cause no provider/model mutation");
+});
+
+test("terminal provider errors retain explicit manual switching without releasing uncertain intents", async () => {
+  const {createWorkerProviderSettings}=await import(moduleURL);
+  for(const reason of ["usage_exhausted","cyber_policy","unclassified_provider_error"]) {
+    const sent=[];let serial=0;
+    const client={workerProvider:async()=>workerSelection(),changeWorkerProvider:async requested=>{
+      sent.push(requested);return {operationId:requested.operationId,state:"failed",reason,requested};}};
+    const control=createWorkerProviderSettings({onChange(){},randomUUID:()=>`intent-${++serial}`});
+    await control.open(client,"worker");await control.change("openai");
+    assert.equal(control.state().pending,false);
+    await control.change("pool");assert.equal(sent.length,2);assert.notEqual(sent[0].operationId,sent[1].operationId);
+    assert.equal(control.state().current.providerId,"pool");control.close();
+  }
+});
+
+test("real detail handlers use the guarded raw scope and reject retired contexts before an attempt", async (t) => {
+  const helpers=await import(moduleURL),{createResetCreditAction}=await import(pathToFileURL(__dirname+"/static/reset-credits.js"));
+  const source=readFileSync(__dirname+"/static/app.js","utf8"),start=source.indexOf("    const resetDetailContext = "),end=source.indexOf("    const content = ",start);
+  assert(start>0&&end>start);
+  for(const mode of ["named","next","stale-handler","different-provider","worker","generation","failed-read","expired","frozen-input","restored-pending","restored-other-account","restored-stale","restored-provider"])await t.test(mode,async()=>{
+    const node=()=>({children:[],textContent:"",listeners:{},append(...children){this.children.push(...children);},replaceChildren(...children){this.children=children;},
+      addEventListener(name,fn){this.listeners[name]=fn;}});
+    const details=node(),posts=[],saved=[],prompts=[],refreshes=[],records=new Map();let release;
+    const raw={provider:{id:"openai"},canReset:true,accountScope:"a".repeat(64),updatedAt:Date.now(),
+      rateLimitResetCredits:{availableCount:2,credits:mode==="next"?null:[{id:"raw-credit",title:"Raw reset",status:"available",resetType:"codexRateLimits",expiresAt:null}]}};
+    const preview={catalog:{active:"openai"},selected:"openai",snapshot:raw,failed:false};
+    const restored=mode.startsWith("restored-");
+    const original={id:"original-attempt",creditId:"original-credit",accountScope:"a".repeat(64)};
+    if(restored){records.set(original.id,{...original});preview.snapshot=null;}
+    if(mode==="restored-other-account")raw.accountScope="b".repeat(64);
+    const common={providerInfo:{threadId:"thread-1",generation:"g1",usage:{state:"available"}}};
+    assert(!Object.hasOwn(common,"accountScope"));
+    const context={...helpers,details,dialog:{open:true},limitsPanel:{dataset:{nativeControls:"true"}},client:{isCurrentConversation:()=>true},
+      conversationID:"one",currentThreadId:"thread-1",body:{dataset:{conversationScope:"original-worker",piGeneration:""}},
+      limitsSnapshot:common,providers:{state:()=>preview,refreshProvider:async id=>refreshes.push(id)},resetStatus:node(),resetFeedback(){},
+      document:{createElement:node},renderLimitWindows(){},formatCreditBalance:()=>null,creditFormatter:new Intl.NumberFormat()};
+    const api=vm.runInNewContext(source.slice(start,end)+'\n({render:renderAccountDetails})',context);
+    const locked=mode==="frozen-input"?new Promise(resolve=>{release=resolve;}):Promise.resolve();
+    context.resetAction=createResetCreditAction({request:async(path,options)=>{posts.push({path,body:JSON.parse(options.body)});return {outcome:"reset"};},
+      store:{load:()=>[...records.values()],available:()=>true,store:attempt=>{saved.push({...attempt});records.set(attempt.id,attempt);return true;},remove:id=>records.delete(id)},
+      withLock:async operation=>{await locked;return operation();},refresh:async()=>{},onChange:()=>api.render(),confirm:prompt=>{prompts.push(prompt);return true;},randomUUID:()=>"exact-attempt"});
+    api.render();
+    if(restored){
+      assert.equal(details.children.filter(child=>child.textContent==="Retry saved attempt").length,0,"no raw account snapshot yet");
+      assert.deepEqual(context.resetAction.state().pending,original,"raw read availability never clears the saved attempt");
+      preview.snapshot=raw;api.render();
+      const retry=details.children.find(child=>child.textContent==="Retry saved attempt");
+      assert(retry,"restored pending attempt is rendered after its raw account snapshot arrives");
+      assert.equal(retry.disabled,mode==="restored-other-account");
+      if(mode==="restored-stale")common.providerInfo.generation="replacement";
+      if(mode==="restored-provider"){preview.selected="pool";preview.snapshot={...raw,provider:{id:"pool"},accountScope:"b".repeat(64)};}
+      await retry.listeners.click();await tick();
+      assert.equal(saved.length,0,"retry never creates another attempt");assert.equal(prompts.length,0,"saved retry keeps original confirmation");
+      if(mode==="restored-pending"){
+        assert.deepEqual(posts,[{path:"/api/codex-limits/reset",body:{idempotencyKey:original.id,creditId:original.creditId,accountScope:original.accountScope}}]);
+        assert.equal(records.size,0);assert.deepEqual(refreshes,["openai"]);
+      }else{
+        assert.equal(posts.length,0);assert.deepEqual([...records.values()],[original],"different account/context cannot clear or rebind pending input");
+      }
+      return;
+    }
+    const buttons=()=>details.children.flatMap(child=>child.children||[]).concat(details.children).filter(child=>child.textContent===(mode==="next"?"Use next available reset…":"Use reset…"));
+    const button=buttons()[0];assert(button);assert.equal(button.disabled,false);
+    if(mode==="stale-handler")api.render();
+    if(mode==="different-provider"){preview.selected="pool";preview.snapshot={...raw,provider:{id:"pool"},accountScope:"b".repeat(64)};}
+    if(mode==="worker")context.currentThreadId="replacement-worker";
+    if(mode==="generation")common.providerInfo.generation="g2";
+    if(mode==="failed-read")preview.failed=true;
+    if(mode==="expired")raw.rateLimitResetCredits.credits[0].expiresAt=1;
+    button.listeners.click();await tick();
+    if(mode==="frozen-input"){
+      preview.selected="pool";preview.snapshot={...raw,provider:{id:"pool"},accountScope:"b".repeat(64)};
+      release();await tick();
+    }
+    if(["named","next","frozen-input"].includes(mode)){
+      assert.equal(saved.length,1);assert.equal(posts.length,1);assert.equal(prompts.length,1);
+      assert.deepEqual(posts[0],{path:"/api/codex-limits/reset",body:{idempotencyKey:"exact-attempt",creditId:mode==="next"?"":"raw-credit",accountScope:"a".repeat(64)}});
+      assert.deepEqual(refreshes,["openai"],"confirmed reset refreshes its original provider key");
+    }else{assert.equal(saved.length,0);assert.equal(posts.length,0);assert.equal(prompts.length,0);}
+  });
 });

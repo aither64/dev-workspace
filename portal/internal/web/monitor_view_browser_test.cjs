@@ -112,8 +112,8 @@ const monitor = (id, extra = {}) => ({id, label: `Check ${id}`, createdAt: new D
       const page = await browser.newPage({ignoreHTTPSErrors: true, viewport: {width: 1280, height: 800}});
       await page.clock.install();
       const errors = [], writes = [];
-      let items = [], availability = "available", fail = false, wrongObservation = false, requests = 0, threadId = "thread-1";
-      let hold = false, release = null, held = 0;
+      let items = [], availability = "unavailable", fail = false, wrongObservation = false, requests = 0, threadId = "thread-1";
+      let hold = true, release = null, held = 0;
       const transcriptReads = [];
       page.on("pageerror", error => errors.push(error.message));
       await page.addInitScript(() => {
@@ -147,6 +147,16 @@ const monitor = (id, extra = {}) => ({id, label: `Check ${id}`, createdAt: new D
       await page.route("**/api/collaboration-modes", route => route.fulfill({json: [{mode: "default", name: "Default"}]}));
       await page.goto(`${baseURL}/fixture/monitors#monitors`);
       const status = page.locator("[data-monitor-status]"), warning = page.locator("[data-monitor-warning]");
+      await expect.poll(() => held).toBe(1);
+      await expect(status).toHaveText("");
+      await expect(status).toBeHidden();
+      release();
+      await expect(status).toHaveText("Monitor status unavailable.");
+      await expect(status).toBeVisible();
+      held = 0; availability = "available";
+      const initialUnavailable = requests;
+      await page.evaluate(() => dispatchEvent(new Event("focus")));
+      await expect.poll(() => requests).toBeGreaterThan(initialUnavailable);
       await expect(status).toHaveText("No registered monitors.");
       const refresh = async () => {
         const before = requests; await page.evaluate(() => dispatchEvent(new Event("focus")));

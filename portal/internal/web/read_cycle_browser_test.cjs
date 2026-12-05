@@ -604,6 +604,9 @@ test("initial opening and reload keep a floor-waiting read loading then show coh
   assert.equal(h.reads.length,1,"initial transcript, connected and activity reads share the lane");
   h.setTime(100999);h.api.update();
   assert.equal(h.visible()["codex-work-label"],"Loading activity…");
+  assert.equal(h.visible()["codex-work-elapsed"],"Loading timing…");
+  assert.equal(h.visible()["codex-duration"],"Loading timing…");
+  assert.equal(h.elements.get("codex-work-elapsed").attributes["aria-label"],"Loading timing…");
   assert.equal(h.elements.get("codex-work").attributes["aria-busy"],"true");
   assert.doesNotMatch(h.visible()["codex-duration"],/Update unavailable/);
   h.setTime(101000);h.reads[0].resolve(snapshot());await first;

@@ -1957,6 +1957,7 @@
 
   let currentThreadId = body.dataset.threadId || "";
   let selectedWorkerProviderLabel = "";
+  let providerCatalogSnapshot = null;
   const limitsPanel = document.getElementById("codex-limits-panel");
   if (limitsPanel) {
     const toggle = document.querySelector(".codex-limits-toggle");
@@ -1965,6 +1966,7 @@
     const resetStatus = dialog.querySelector("[data-reset-status]");
     let limitsSnapshot = null, resetAction = null, limits = null, limitsLeaving = false, providers = null;
     let providerBusy = false, providerAttempt = null, observedActiveProvider = "";
+    const {providerUsageSummary, providerResetSummary} = await import("/static/codex-providers.js?v=7");
     const creditFormatter = new Intl.NumberFormat(undefined, {maximumFractionDigits: 0});
     const formatCreditBalance = balance => {
       if (balance == null || String(balance).trim() === "") return null;
@@ -1985,20 +1987,43 @@
         alreadyRedeemed: "This reset attempt already completed.",
         nothingToReset: "No limit is eligible for a reset.", noCredit: "No banked resets are available."})[outcome];
     };
-    const redeem = async credit => {
+    const resetDetailContext = () => JSON.stringify([conversationID, currentThreadId,
+      body.dataset.conversationScope || "", body.dataset.piGeneration || "",
+      limitsSnapshot?.providerInfo?.threadId || "", limitsSnapshot?.providerInfo?.generation || ""]);
+    const currentResetDetail = admission => {
+      const preview = providers?.state(), snapshot = preview?.catalog ? preview.snapshot : limitsSnapshot;
+      return dialog.open && limitsPanel.dataset.nativeControls === "true" &&
+        client.isCurrentConversation?.() !== false && details.resetRevision === admission.revision &&
+        resetDetailContext() === admission.context && snapshot === admission.snapshot &&
+        snapshot?.accountScope === admission.accountScope && snapshot?.canReset && Boolean(admission.accountScope) && !preview?.failed &&
+        (!preview?.catalog || preview.selected === admission.providerId && snapshot.provider?.id === admission.providerId &&
+          snapshot.provider.id === preview.catalog.active && !["applying", "recovery-required"].includes(preview.catalog.operation?.phase));
+    };
+    const redeem = async (admission, credit) => {
+      const state = resetAction?.state(), resets = admission.snapshot.rateLimitResetCredits;
+      if (!currentResetDetail(admission) || !state || state.busy || state.unavailable || state.pending || !(resets?.availableCount > 0)) return;
+      if (credit ? !resets.credits?.includes(credit) || credit.status !== "available" || credit.resetType !== "codexRateLimits" ||
+          credit.expiresAt != null && credit.expiresAt * 1000 <= Date.now() :
+          resets.credits != null && resets.credits.length >= resets.availableCount) return;
       resetStatus.textContent = "";
       try {
         const expires = credit?.expiresAt != null ? ` (expires ${new Date(credit.expiresAt * 1000).toLocaleString()})` : "";
-        resetFeedback(await resetAction.use({creditId: credit?.id || "", accountScope: limitsSnapshot?.accountScope,
-          description: credit ? `${credit.title || "this reset"}${expires}` : "the next available reset"}));
+        // Primitives are captured before the existing lock/confirmation can wait.
+        const input = Object.freeze({creditId: credit?.id || "", accountScope: admission.accountScope,
+          description: credit ? `${credit.title || "this reset"}${expires}` : "the next available reset"});
+        const outcome = await resetAction.use(input);
+        resetFeedback(outcome);
+        if (outcome) await providers?.refreshProvider(admission.providerId, true);
       } catch (error) { resetStatus.textContent = error.message; }
     };
     const renderAccountDetails = () => {
+      const revision = details.resetRevision = (details.resetRevision || 0) + 1;
       details.replaceChildren();
       const preview = providers?.state();
       const snapshot = preview?.catalog ? preview.snapshot : limitsSnapshot;
       const line = text => { const p = document.createElement("p"); p.textContent = text; details.append(p); };
       if (!snapshot) { line("Account details are unavailable."); return; }
+      const admission = {snapshot, revision, context:resetDetailContext(), accountScope:snapshot.accountScope, providerId:preview?.selected || snapshot.provider?.id || ""};
       if (preview?.failed) line(`Update failed. Last updated ${new Date(snapshot.updatedAt).toLocaleString()}.`);
       if (snapshot.providerInfo) {
         line(snapshot.providerInfo.providerLabel);
@@ -2026,20 +2051,25 @@
         if (snapshot.metrics.requests != null) line(`Reported requests: ${creditFormatter.format(snapshot.metrics.requests)}`);
         if (snapshot.metrics.tokens != null) line(`Reported tokens: ${creditFormatter.format(snapshot.metrics.tokens)}`);
         if (snapshot.metrics.costUSD != null) line(`Reported estimated cost: $${snapshot.metrics.costUSD.toFixed(2)}`);
-        line(`Updated ${new Date(snapshot.updatedAt).toLocaleString()}`); return;
+        line(`Updated ${new Date(snapshot.updatedAt).toLocaleString()}`);
       }
       if (!credits) line("Credits were not reported.");
       const resets = snapshot.rateLimitResetCredits;
-      line(resets ? `Banked resets: ${resets.availableCount}` : "Banked resets were not reported.");
+      line(providerResetSummary(resets).label);
       const state = resetAction?.state();
-      const canReset = snapshot.canReset && (!preview?.catalog ||
+      const canReset = snapshot.canReset && !preview?.failed && (!preview?.catalog ||
         snapshot.provider?.id === preview.catalog.active && !["applying", "recovery-required"].includes(preview.catalog.operation?.phase));
       const blocked = !canReset || !snapshot.accountScope || !state || state.busy || state.unavailable || Boolean(state.pending);
       if (state?.pending) {
         line("A saved reset attempt has an unconfirmed outcome. Resolve it before using another reset.");
         const retry = document.createElement("button"); retry.type = "button"; retry.textContent = "Retry saved attempt";
         retry.disabled = !canReset || state.busy || state.unavailable || state.pending.accountScope !== snapshot.accountScope;
-        retry.addEventListener("click", async () => { try { resetFeedback(await resetAction.retry()); } catch (error) { resetStatus.textContent = error.message; } });
+        retry.addEventListener("click", async () => {
+          const pending = resetAction.state();
+          if (!currentResetDetail(admission) || pending.busy || pending.unavailable || pending.pending?.accountScope !== admission.accountScope) return;
+          try {resetFeedback(await resetAction.retry()); await providers?.refreshProvider(admission.providerId, true);}
+          catch (error) {resetStatus.textContent = error.message;}
+        });
         details.append(retry);
         if (state.pending.accountScope !== snapshot.accountScope) line("The saved attempt belongs to a different Codex account.");
       }
@@ -2055,12 +2085,12 @@
           const button = document.createElement("button"); button.type = "button"; button.textContent = "Use reset…";
           button.disabled = blocked || credit.status !== "available" || credit.resetType !== "codexRateLimits" ||
             credit.expiresAt != null && credit.expiresAt * 1000 <= Date.now();
-          button.addEventListener("click", () => { void redeem(credit); });
+          button.addEventListener("click", () => { void redeem(admission, credit); });
           row.append(text, button); details.append(row);
         }
         if (resets.credits == null || resets.credits.length < resets.availableCount) {
           const next = document.createElement("button"); next.type = "button"; next.textContent = "Use next available reset…";
-          next.disabled = blocked; next.addEventListener("click", () => { void redeem(); }); details.append(next);
+          next.disabled = blocked; next.addEventListener("click", () => { void redeem(admission); }); details.append(next);
         }
         if (!snapshot.canReset) line("Reset redemption is unavailable until the current account can be verified.");
       }
@@ -2075,8 +2105,9 @@
     const renderLimitWindows = (target, windows) => {
       const summaries = [];
       for (const window of windows) {
+        if (typeof window.usedPercent !== "number" || !Number.isFinite(window.usedPercent)) continue;
         const remaining = Math.max(0, Math.min(100, 100 - window.usedPercent));
-        const label = window.windowDurationMins === 10080 ? "Weekly" : "5h";
+        const label = window.windowDurationMins === 10080 ? "Weekly" : window.windowDurationMins === 300 ? "5h" : `${window.windowDurationMins}m`;
         summaries.push(`${label}: ${remaining}% left`);
         const item = document.createElement("div");
         item.className = "limits-window";
@@ -2114,6 +2145,8 @@
       const activeLabel = catalog?.providers.find(provider => provider.id === catalog.active)?.label;
       limitsPanel.querySelector("[data-limits-provider]").textContent = snapshot?.provider?.label || activeLabel || "";
       content.replaceChildren();
+      content.hidden = Boolean(catalog);
+      toggle.hidden = Boolean(catalog);
       const windows = snapshot?.windows || [];
       const summaries = renderLimitWindows(content, windows);
       if (snapshot?.providerInfo?.accountRef) {
@@ -2145,7 +2178,7 @@
         if (balance != null) extra.push(`${balance} credits`);
         else if (credits.hasCredits) extra.push("Credits available");
       }
-      if (resets?.availableCount > 0) extra.push(`${resets.availableCount} banked resets`);
+      extra.push(providerResetSummary(resets).text);
       if (extra.length) {
         const summary = document.createElement("div"); summary.className = "limits-account-summary";
         for (const text of extra) {
@@ -2221,7 +2254,7 @@
     resetAction = createResetCreditAction({request, store, withLock,
       confirm: message => globalThis.confirm(message), randomUUID: () => crypto.randomUUID(),
       refresh: async () => {limits.invalidate(); await limits.refresh(true);}, onChange: renderAccountDetails});
-    const {createProviderPreview, renderProviderOperation} = await import("/static/codex-providers.js?v=6");
+    const {createProviderPreview, renderProviderOperation} = await import("/static/codex-providers.js?v=7");
     const providerControls = dialog.querySelector("[data-provider-controls]");
     const providerSelect = dialog.querySelector("[data-provider-select]");
     const providerScope = dialog.querySelector("[data-provider-scope]");
@@ -2241,16 +2274,55 @@
     };
     const clearProviderFeedback = () => {providerFeedbackOperationId = ""; providerActionError.hidden = true; renderProviderStatus(providers.state());};
     dialog.addEventListener("close", clearProviderFeedback);
-    providers = createProviderPreview({request, session:selectedProviderSession(), onChange: preview => {
+    const cardContainer = limitsPanel.querySelector("[data-provider-cards]"), cardNodes = new Map();
+    const renderProviderCards = preview => {
+      if (!cardContainer || !preview.catalog) return;
+      cardContainer.hidden = false;
+      const ids = new Set(preview.cards.map(card => card.provider.id));
+      for (const [id, nodes] of cardNodes) if (!ids.has(id)) {nodes.button.remove(); cardNodes.delete(id);}
+      for (const [index, card] of preview.cards.entries()) {
+        const {id, label} = card.provider;
+        let nodes = cardNodes.get(id);
+        if (!nodes) {
+          const button = document.createElement("button"); button.type = "button"; button.className = "provider-card quiet";
+          button.dataset.providerCard = id;
+          const name = document.createElement("strong"), usage = document.createElement("span"), badge = document.createElement("span");
+          const credits = document.createElement("span"), resets = document.createElement("span"), stale = document.createElement("span");
+          name.className = "provider-card-name"; usage.className = "provider-card-usage"; badge.className = "provider-card-badge";
+          credits.className = "provider-card-credits"; resets.className = "provider-card-resets"; stale.className = "provider-card-stale";
+          button.append(name, usage, badge, credits, resets, stale);
+          button.addEventListener("click", () => {providers.select(id); openDetails();});
+          nodes = {button, name, usage, badge, credits, resets, stale}; cardNodes.set(id, nodes); cardContainer.append(button);
+        }
+        if (cardContainer.children[index] !== nodes.button) cardContainer.insertBefore(nodes.button, cardContainer.children[index] || null);
+        const usage = providerUsageSummary(card.snapshot), resets = providerResetSummary(card.snapshot?.rateLimitResetCredits);
+        nodes.name.textContent = label; nodes.usage.textContent = usage.text; nodes.usage.dataset.urgency = usage.urgency;
+        nodes.badge.textContent = [providerCatalogSnapshot?.session === slug && slug && providerCatalogSnapshot.active === id ? "Session default" : "",
+          slug && limitsSnapshot?.provider?.id === id ? "Selected worker" : ""].filter(Boolean).join(" · ");
+        const credits = card.snapshot?.credits, balance = formatCreditBalance(credits?.balance);
+        nodes.credits.textContent = credits?.unlimited ? "Unlimited credits" : balance != null ? `${balance} credits` : credits?.hasCredits ? "Credits available" : credits ? "No credits" : "Credits unavailable";
+        nodes.resets.textContent = resets.text; nodes.resets.dataset.urgency = resets.urgency; nodes.resets.title = resets.label;
+        nodes.stale.textContent = card.failed ? card.snapshot ? "Update failed · stale" : "Limits unavailable" : card.loading && !card.snapshot ? "Loading limits…" : "";
+        nodes.button.dataset.stale = String(card.failed);
+        nodes.button.title = `${label}. ${usage.label}. ${resets.label}${card.failed ? " Stale or unavailable data." : ""}`;
+        nodes.button.setAttribute("aria-label", `${nodes.button.title} ${nodes.badge.textContent}. Open provider details.`);
+      }
+      content.hidden = true; toggle.hidden = true;
+    };
+    providers = createProviderPreview({request, includeCards:true, session:selectedProviderSession(), onChange: preview => {
       const catalog = preview.catalog;
       if (!catalog) return;
+      // Popup progress consumes only an exact matching operation below.
+      providerCatalogSnapshot = catalog;
+      document.dispatchEvent(new CustomEvent("workspace-provider-operation-observed"));
+      renderProviderCards(preview);
       providerControls.hidden = false;
       if (JSON.stringify([...providerSelect.options].map(option => [option.value, option.textContent])) !== JSON.stringify(catalog.providers.map(provider => [provider.id, provider.label]))) {
         providerSelect.replaceChildren(...catalog.providers.map(provider => {const option = document.createElement("option"); option.value = provider.id; option.textContent = provider.label; return option;}));
       }
       providerSelect.value = preview.selected;
       const active = catalog.providers.find(provider => provider.id === catalog.active);
-      dialog.querySelector("[data-provider-active]").textContent = `${catalog.session ? "Session default for all workers" : "Workspace default"}: ${active.label}${catalog.session && catalog.inherited ? " (inherited)" : ""}`;
+      dialog.querySelector("[data-provider-active]").textContent = `${catalog.session ? "Session default" : "Workspace default"}: ${active.label}${catalog.session && catalog.inherited ? " (inherited)" : ""}${catalog.workerOverrides ? ". Some workers have individual provider settings." : ""}`;
       const pending = ["waiting", "applying", "recovery-required"].includes(catalog.operation?.phase);
       switchProvider.disabled = providerBusy || pending || !preview.selected || preview.selected === catalog.active && (!catalog.session || !catalog.inherited && !catalog.workerOverrides);
       inheritProvider.hidden = !catalog.session || catalog.inherited && !catalog.workerOverrides;
@@ -2274,8 +2346,11 @@
           document.dispatchEvent(new CustomEvent("workspace-provider-changed"));
         }
       }
+      document.getElementById("codex-limits-title").textContent = `Provider and limits · ${catalog.providers.find(provider => provider.id === preview.selected)?.label || ""}`;
       renderAccountDetails();
     }});
+    document.addEventListener("workspace-worker-provider-refresh", () => {void providers.refresh();});
+    document.addEventListener("workspace-worker-provider-observed", () => {renderProviderCards(providers.state());});
     providerSelect.addEventListener("change", () => {clearProviderFeedback(); providers.select(providerSelect.value);});
     providerScope.addEventListener("change", () => {providerAttempt = null; clearProviderFeedback(); void providers.setSession(selectedProviderSession());});
     const providerMutation = async (action, inherit = false) => {
@@ -2307,7 +2382,7 @@
     globalThis.addEventListener("pagehide", () => {providerLeaving = true; refreshVisibleProviders();});
     globalThis.addEventListener("pageshow", () => {providerLeaving = false; refreshVisibleProviders();});
     if (document.hidden) providers.pause(); else void providers.refresh();
-    const providerPoll = globalThis.setInterval(() => {if (!document.hidden && !providerLeaving && (dialog.open || ["waiting", "applying"].includes(providers.state().catalog?.operation?.phase))) void providers.refresh();}, 1000);
+    const providerPoll = globalThis.setInterval(() => {if (!document.hidden && !providerLeaving && (dialog.open || document.querySelector("#codex-settings-dialog[open], #team-settings-dialog[open]") || ["waiting", "applying"].includes(providers.state().catalog?.operation?.phase))) void providers.refresh();}, 1000);
     globalThis.addEventListener("pagehide", event => {if (!event.persisted) {globalThis.clearInterval(providerPoll); providers.stop();}});
     globalThis.addEventListener("storage", event => {
       if (event.key === resetStorageKey || event.key === null) resetAction.reload();
@@ -2319,7 +2394,7 @@
     globalThis.addEventListener("pageshow", () => { limitsLeaving = false; refreshVisibleLimits(); });
     document.addEventListener("visibilitychange", refreshVisibleLimits);
     globalThis.addEventListener("focus", refreshVisibleLimits);
-    globalThis.setInterval(refreshVisibleLimits, refreshPolicy.limitsMs);
+    globalThis.setInterval(() => {refreshVisibleLimits(); if (!document.hidden && !limitsLeaving) void providers?.refresh();}, refreshPolicy.limitsMs);
     refreshVisibleLimits();
   }
 
@@ -4540,7 +4615,7 @@
       headers.set("X-Workspace-Pi-Generation", monitorGeneration());
       return createRequest(piPageScope.fetch)(path, {...options, headers});
     } : request;
-    void import("/static/monitors.mjs?v=1").then(({mountMonitors}) => {
+    void import("/static/monitors.mjs?v=2").then(({mountMonitors}) => {
       monitorView = mountMonitors({slug, request: monitorRequest,
         reads: pageReads, createNotice: conversationAssets.createRefreshNotice,
         selection: () => ({observation: body.dataset.sessionObservation || "", member: selectedMember,
@@ -5251,10 +5326,10 @@
     codexWorkLabel.setAttribute("aria-label", detail);
     codexWorkCounts.textContent = shown.loading ? "" : shown.value.counts;
     codexWorkCounts.title = codexWorkCounts.textContent;
-    codexWorkElapsed.textContent = shown.loading ? "Timing unavailable" : shown.value.elapsed;
+    codexWorkElapsed.textContent = shown.loading ? "Loading timing…" : shown.value.elapsed;
     codexWorkElapsed.title = codexWorkElapsed.textContent;
     codexWorkElapsed.setAttribute("aria-label", codexWorkElapsed.textContent);
-    durationSummary.textContent = shown.loading ? "Timing unavailable" : shown.value.duration;
+    durationSummary.textContent = shown.loading ? "Loading timing…" : shown.value.duration;
     durationSummary.title = shown.value.durationTitle;
     updateCodexWaitingIndicator(display);
   };
@@ -7850,7 +7925,7 @@
     }
   });
 
-  const {createWorkerProviderSettings, workerProviderOperationText} = await import("/static/codex-providers.js?v=6");
+  const {createWorkerProviderSettings, workerProviderOperationText, renderProviderOperation} = await import("/static/codex-providers.js?v=7");
   // Both settings popups share the same draft, validation and uncertain-save rules.
   const createSettingsPopup = ({prefix, editable, targetClient, onConfirm, onSaved, onBusy = () => {}, catalog = () => models, loadCatalog = null, targetKey = () => conversationID, onProviderConfirmed = () => {}}) => {
     const dialog = document.getElementById(`${prefix}-settings-dialog`);
@@ -7865,25 +7940,41 @@
     const providerSelect = document.getElementById(`${prefix}-provider`);
     const providerConfirmed = document.getElementById(`${prefix}-provider-confirmed`);
     const providerStatus = document.getElementById(`${prefix}-provider-status`);
+    const providerSave = document.getElementById(`${prefix}-provider-save`);
+    let providerSaving = false;
     let dirty = false, saving = false, notice = "", providerDirty = false, providerSelection = "";
-    let providerModels = null, providerCatalogRead = 0, providerCatalogLoading = false;
+    let providerCatalogRead = 0;
     let workerState = {}, worker = null, completedOperation = "";
-    const effectiveCatalog = () => providerModels || catalog();
-    const validPair = () => (providerDirty && draft.model === pair.model && draft.effort === pair.effort) || effectiveCatalog().some(model => model.model === draft.model &&
+    const effectiveCatalog = () => catalog();
+    const validPair = () => effectiveCatalog().some(model => model.model === draft.model &&
       model.supportedReasoningEfforts?.some(option => option.reasoningEffort === draft.effort));
     const controller = {
       render() {
         const switching = ["pending", "waiting", "running", "recovery_required"].includes(workerState.operation?.state);
-        save.disabled = !editable() || saving || switching || providerCatalogLoading || !(dirty || providerDirty || workerState.pending) || !validPair();
-        if (providerSelect) providerSelect.disabled = saving || switching || workerState.loading || !workerState.current || workerState.unsupported;
-        if (providerStatus) providerStatus.textContent = workerState.error || workerProviderOperationText(workerState.operation);
+        const busy = saving || providerSaving, pending = workerState.pending;
+        save.disabled = !editable() || busy || switching || pending || workerState.loading || !dirty || !validPair();
+        if (providerSave) providerSave.disabled = !editable() || busy || switching || workerState.loading || !workerState.current || workerState.unsupported || !(providerDirty || pending);
+        if (providerSelect) providerSelect.disabled = busy || switching || pending || workerState.loading || !workerState.current || workerState.unsupported;
+        if (providerStatus) {
+          const operation = providerCatalogSnapshot?.operation, key = targetKey();
+          const accepted = workerState.operation?.operationId || workerState.requested?.operationId;
+          const matching = accepted && operation?.id === accepted && operation.session === key.split("~")[0] && operation.worker === (key.split("~")[1] || "lead");
+          if (matching && !workerState.error) {
+            renderProviderOperation(providerStatus, operation, providerCatalogSnapshot.providers || [], "", tag => document.createElement(tag));
+          } else {
+            providerStatus.className = "lane-status";
+            providerStatus.providerViewKey = null; providerStatus.providerElapsed = null;
+            providerStatus.textContent = workerState.error || workerProviderOperationText(workerState.operation);
+            providerStatus.hidden = !providerStatus.textContent;
+          }
+        }
         if (providerConfirmed && workerState.current) {
           const confirmed = workerState.current;
           const label = confirmed.choices.find(choice => choice.id === confirmed.providerId)?.label || confirmed.providerId;
           providerConfirmed.textContent = `Confirmed: ${label}${confirmed.inherited ? " (session default)" : " (worker selection)"}.`;
         }
-        close.disabled = saving;
-        modelSelect.disabled = !editable() || saving || switching || !effectiveCatalog().length;
+        close.disabled = busy;
+        modelSelect.disabled = !editable() || busy || switching || pending || !effectiveCatalog().length;
         effortSelect.disabled = modelSelect.disabled;
         restoreDraftSelect(modelSelect, draft.model, "Selected model is unavailable");
         if (draft.model) modelSelect.value = draft.model;
@@ -7892,8 +7983,8 @@
         restoreDraftSelect(effortSelect, draft.effort, "Selected reasoning effort is unavailable");
         if (draft.effort) effortSelect.value = draft.effort;
         else effortSelect.selectedIndex = -1;
-        modelSelect.disabled = !editable() || saving || switching;
-        effortSelect.disabled = !editable() || saving || switching || !effectiveCatalog().some(model => model.model === draft.model);
+        modelSelect.disabled = !editable() || busy || switching || pending;
+        effortSelect.disabled = !editable() || busy || switching || pending || !effectiveCatalog().some(model => model.model === draft.model);
         if (!saving) status.textContent = notice;
       },
       catalogRevision() { return providerCatalogRead; },
@@ -7916,11 +8007,11 @@
       },
       effortChanged() { draft.effort = effortSelect.value; notice = ""; dirty = true; this.render(); },
       cancel() {
-        if (saving) return;
-        Object.assign(draft, pair); notice = ""; dirty = false; providerDirty = false; providerModels = null; providerCatalogLoading = false; ++providerCatalogRead; this.render();
+        if (saving || providerSaving) return;
+        Object.assign(draft, pair); notice = ""; dirty = false; providerDirty = false; ++providerCatalogRead; this.render();
       },
       open(model = pair.model, effort = pair.effort) {
-        if (saving) return;
+        if (saving || providerSaving) return;
         pair.model = model || ""; pair.effort = effort || "";
         this.cancel(); dialog.showModal();
         const selectedClient = targetClient();
@@ -7928,8 +8019,16 @@
         if (loadCatalog) void loadCatalog(this);
         else if (!effectiveCatalog().length) void loadModels(dialog);
       },
+      async applyProvider() {
+        if (!editable() || saving || providerSaving || !workerState.current || !(providerDirty || workerState.pending) ||
+            ["pending", "waiting", "running", "recovery_required"].includes(workerState.operation?.state)) return;
+        providerSaving = true; this.render(); onBusy(true);
+        try {await worker.change(providerSelection);}
+        catch (_) { /* The single provider surface retains the exact request/error. */ }
+        finally {providerSaving = false; this.render(); onBusy(false); document.dispatchEvent(new CustomEvent("workspace-worker-provider-refresh"));}
+      },
       async apply() {
-        if (!editable() || saving || !(dirty || providerDirty || workerState.pending) || !validPair()) return;
+        if (!editable() || saving || providerSaving || workerState.pending || workerState.loading || !dirty || !validPair()) return;
         const selected = {...draft}, client = targetClient();
         if (!client) return;
         saving = true; status.textContent = "Saving settings…"; this.render(); onBusy(true);
@@ -7937,19 +8036,8 @@
           this.confirm(saved.model, saved.reasoningEffort);
           Object.assign(draft, pair); dirty = false;
           notice = !piBackend && (executionHeld || !interactive) ? "Saved for activation." : "Saved for the next turn.";
-          onSaved(saved); dialog.close();
+          onSaved(saved); if (providerDirty) void worker.open(client, targetKey()); else dialog.close();
         };
-        if (providerDirty || workerState.pending) {
-          try {
-            await worker.change(providerSelection, {
-              ...(selected.model !== pair.model ? {model:selected.model} : {}),
-              ...(selected.effort !== pair.effort ? {reasoningEffort:selected.effort} : {}),
-            });
-            notice = workerProviderOperationText(worker.state().operation);
-          } catch (error) { notice = `The provider update could not be confirmed: ${error.message}`; }
-          finally {saving = false; this.render(); onBusy(false);}
-          return;
-        }
         try {
           const saved = await client.settings(selected.model, selected.effort);
           if (saved.model !== selected.model || saved.reasoningEffort !== selected.effort) {
@@ -7975,8 +8063,8 @@
       if (!state.current && providerSelect) {providerSelect.replaceChildren(); providerConfirmed.textContent = "";}
       if (providerSelect?.parentElement) providerSelect.parentElement.hidden = state.unsupported;
       if (state.current) onProviderConfirmed(state.current);
-      if (state.current && (!providerDirty || state.pending)) {
-        providerSelection = state.requested ? (state.requested.inherit ? "" : state.requested.providerId) : state.current.inherited ? "" : state.current.providerId;
+      if (state.current) {
+        if (!providerDirty || state.pending) providerSelection = state.requested ? (state.requested.inherit ? "" : state.requested.providerId) : state.current.inherited ? "" : state.current.providerId;
         if (providerSelect) {
           const inherited = document.createElement("option"); inherited.value = "";
           const defaultLabel = state.current.choices.find(choice => choice.id === state.current.defaultProviderId)?.label || state.current.defaultProviderId;
@@ -7991,31 +8079,28 @@
       if (state.operation?.state === "completed" && state.operation.applied && completedOperation !== state.operation.operationId) {
         completedOperation = state.operation.operationId;
         const applied = state.operation.applied;
-        providerDirty = dirty = false;
-        controller.confirm(applied.model, applied.reasoningEffort); Object.assign(draft, pair);
-        onSaved(applied); document.dispatchEvent(new CustomEvent("workspace-provider-changed")); dialog.close();
+        providerDirty = false;
+        controller.confirm(applied.model, applied.reasoningEffort);
+        onSaved(applied); document.dispatchEvent(new CustomEvent("workspace-provider-changed"));
+        ++providerCatalogRead;
+        if (loadCatalog) void loadCatalog(controller); else void loadModels(dialog);
+        if (!dirty) dialog.close();
       }
       controller.render();
     }});
-    providerSelect?.addEventListener("change", async () => {
+    providerSelect?.addEventListener("change", () => {
       providerSelection = providerSelect.value;
       const current = workerState.current;
       if (!current) return;
       providerDirty = providerSelection !== (current.inherited ? "" : current.providerId);
-      const revision = ++providerCatalogRead;
-      providerCatalogLoading = true; notice = ""; controller.render();
-      try {
-        const available = await worker.models(providerSelection || current.defaultProviderId);
-        if (revision !== providerCatalogRead || !dialog.open || !available) return;
-        providerModels = available; selectModelCatalogs.set(modelSelect, available);
-        modelSelect.replaceChildren(...available.map(model => {const option = document.createElement("option"); option.value = model.model; option.textContent = model.displayName || model.model; return option;}));
-      } catch (error) {if (revision === providerCatalogRead) notice = error.message;}
-      finally {if (revision === providerCatalogRead) {providerCatalogLoading = false; controller.render();}}
+      controller.render();
     });
+    document.addEventListener("workspace-provider-operation-observed", () => {if (dialog.open) controller.render();});
+    providerSave?.addEventListener("click", () => {void controller.applyProvider();});
     controller.refreshProvider = () => {if (dialog.open) void worker.refresh();};
     save.addEventListener("click", () => { void controller.apply(); });
-    close.addEventListener("click", () => { if (!saving) {controller.cancel(); dialog.close();} });
-    dialog.addEventListener("cancel", event => { if (saving) event.preventDefault(); else controller.cancel(); });
+    close.addEventListener("click", () => { if (!saving && !providerSaving) {controller.cancel(); dialog.close();} });
+    dialog.addEventListener("cancel", event => { if (saving || providerSaving) event.preventDefault(); else controller.cancel(); });
     dialog.addEventListener("close", () => {worker.close(); ++providerCatalogRead; controller.cancel();});
     controller.render();
     return controller;

@@ -650,3 +650,21 @@ button.icon-button:focus-visible { outline: 2px solid var(--accent); outline-off
 }
 .session-body.compact-sidebar .tabs [data-session-tab="resources"] { flex-wrap: wrap; gap: .25rem; }
 .session-body.compact-sidebar .resource-counts { margin-left: 0; justify-content: center; font-size: .65rem; gap: .15rem; }
+
+/* Configured provider cards share the existing provider-details dialog. */
+.provider-cards { display: grid; gap: .45rem; margin-top: .5rem; }
+.provider-cards[hidden] { display: none; }
+.provider-card { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .2rem .4rem; width: 100%; padding: .5rem; border: 1px solid var(--line); text-align: left; font-size: .75rem; font-weight: 400; }
+.provider-card-name, .provider-card-usage { min-width: 0; overflow-wrap: anywhere; }
+.provider-card-badge, .provider-card-stale { grid-column: 1 / -1; color: var(--muted); font-size: .65rem; }
+.provider-card-credits, .provider-card-resets { grid-column: 1 / -1; overflow-wrap: anywhere; }
+.provider-card [data-urgency="warning"], .provider-card[data-stale="true"] .provider-card-stale { color: var(--warning); }
+.provider-card [data-urgency="critical"] { color: var(--danger); }
+.compact-sidebar .codex-limits-panel:has(.provider-cards:not([hidden])) { display: block; padding: .4rem 0 0; }
+.compact-sidebar .codex-limits-panel:has(.provider-cards:not([hidden])) > :not(.provider-cards) { display: none; }
+.compact-sidebar .provider-card { grid-template-columns: minmax(0, 1fr); justify-items: center; padding: .4rem .1rem; text-align: center; font-size: .6rem; }
+.compact-sidebar .provider-card-name { font-size: .58rem; }
+.compact-sidebar .provider-card-usage { font-size: .8rem; font-weight: 600; }
+.compact-sidebar .provider-card-badge, .compact-sidebar .provider-card-credits, .compact-sidebar .provider-card-stale { display: none; }
+.compact-sidebar .provider-card-resets { font-size: .55rem; }
+[id$="-worker-provider"] { margin-bottom: 1rem; padding-bottom: 1rem; border-bottom: 1px solid var(--line); }

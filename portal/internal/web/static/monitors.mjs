@@ -155,10 +155,11 @@ export function mountMonitors({slug, request, reads, selection, createNotice, do
     const retained = new Set(items.map(item => item.id));
     for (const [id] of rowCache) if (!retained.has(id)) rowCache.delete(id);
     const message = availability === "unsupported" ? "Monitor visibility is not supported by this server." :
-      !saved ? availability === "loading" ? "Loading monitors…" : "Monitor status unavailable." :
+      !saved ? availability === "loading" ? "" : "Monitor status unavailable." :
         stale() ? "Monitor status is out of date. Showing the last known status." : items.length ?
           `${items.length} ${items.length === 1 ? "monitor" : "monitors"} · Updated ${time(saved.observedAt)}` : "No registered monitors.";
     text(status, message);
+    status.hidden = !message;
     root.classList.toggle("monitor-stale", Boolean(saved) && stale());
     page.querySelectorAll("[data-monitor-indicator]").forEach(element => {
       const row = element.closest("[data-team-stats]");

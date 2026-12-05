@@ -28,13 +28,13 @@ import (
 )
 
 func TestProviderForkActivityUsesDisjointImmutableSegments(t *testing.T) {
-	original := codex.ActivitySnapshot{ThreadID: "origin", Scope: "thread", SentMessages: 3, ReceivedMessages: 4, TotalToolCalls: 5, WorkingMS: 11, WaitingMS: 13, BetweenTurnsMS: 17, IdleMS: 900, OpenWaitingMS: 800, CurrentTurnID: "old-turn", CountsComplete: true, CoverageComplete: true, CoverageStartMS: 10}
+	original := codex.ActivitySnapshot{ThreadID: "origin", Scope: "thread", SentMessages: 3, ReceivedMessages: 4, TotalToolCalls: 5, WorkingMS: 11, WaitingMS: 13, BetweenTurnsMS: 17, UnclassifiedMS: 31, IdleMS: 900, OpenWaitingMS: 800, CurrentTurnID: "old-turn", CountsComplete: true, CoverageComplete: false, CoverageStartMS: 10, TimingApproximate: true}
 	b := codex.ActivitySnapshot{ThreadID: "b-child", Scope: "sinceFork", Messages: 2, ToolCalls: 3, SentMessages: 2, ReceivedMessages: 1, TotalToolCalls: 7, WorkingMS: 19, WaitingMS: 23, BetweenTurnsMS: 29, IdleMS: 5, OpenWaitingMS: 6, CurrentTurnID: "b-turn", CurrentState: "waiting", ObservedAtMS: 100, StateSinceMS: 90, CountsComplete: true, CoverageComplete: true, CoverageStartMS: 50}
 	logicalB, err := composeProviderForkActivity(&original, b, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if logicalB.SentMessages != 5 || logicalB.WorkingMS != 30 || logicalB.WaitingMS != 36 || logicalB.BetweenTurnsMS != 46 || logicalB.IdleMS != 22 || logicalB.OpenWaitingMS != 6 || logicalB.CurrentTurnID != "b-turn" || logicalB.Messages != 2 || logicalB.ToolCalls != 3 || logicalB.CoverageComplete || logicalB.CoverageStartMS != 10 {
+	if logicalB.SentMessages != 5 || logicalB.WorkingMS != 30 || logicalB.WaitingMS != 36 || logicalB.BetweenTurnsMS != 46 || logicalB.UnclassifiedMS != 31 || logicalB.IdleMS != 22 || logicalB.OpenWaitingMS != 6 || logicalB.CurrentTurnID != "b-turn" || logicalB.Messages != 2 || logicalB.ToolCalls != 3 || logicalB.CoverageComplete || !logicalB.TimingApproximate || logicalB.CoverageStartMS != 10 {
 		t.Fatal("ancestor live/latest timing was added", logicalB)
 	}
 	a := codex.ActivitySnapshot{ThreadID: "a-child", Scope: "sinceFork", SentMessages: 1, ReceivedMessages: 2, TotalToolCalls: 3, WorkingMS: 4, WaitingMS: 5, BetweenTurnsMS: 6, CountsComplete: true, CurrentTurnID: "new-a-turn", OpenWaitingMS: 7, ObservedAtMS: 200}
@@ -43,11 +43,11 @@ func TestProviderForkActivityUsesDisjointImmutableSegments(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if logicalA.SentMessages != 6 || logicalA.WorkingMS != 34 || logicalA.WaitingMS != 41 || logicalA.OpenWaitingMS != 7 || logicalA.CurrentTurnID != "new-a-turn" || logicalA.ObservedAtMS != 200 {
+		if logicalA.SentMessages != 6 || logicalA.WorkingMS != 34 || logicalA.WaitingMS != 41 || logicalA.UnclassifiedMS != 31 || logicalA.OpenWaitingMS != 7 || logicalA.CurrentTurnID != "new-a-turn" || logicalA.ObservedAtMS != 200 || !logicalA.TimingApproximate {
 			t.Fatal("refresh/restart accumulated inherited history", logicalA)
 		}
 	}
-	if original.WorkingMS != 11 || b.WorkingMS != 19 || logicalB.WorkingMS != 30 {
+	if original.WorkingMS != 11 || original.UnclassifiedMS != 31 || b.WorkingMS != 19 || logicalB.WorkingMS != 30 {
 		t.Fatal("frozen predecessor or raw segment mutated")
 	}
 	for _, fault := range []string{"unknown-child", "unknown-parent", "negative", "overflow-count", "overflow-time"} {

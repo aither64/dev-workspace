@@ -26,8 +26,9 @@ Codex binary without an additional provider-switching patch or rebuild.
 
 The existing conversation and Team settings buttons expose an individual
 worker's provider and **Session default** choice beside its model and reasoning
-controls. Provider-only changes preserve model and effort. The dialog shows the
-confirmed route separately from a pending request, with recovery through the
+controls. Separate provider and model/reasoning buttons submit independent
+changes; provider requests omit model and reasoning overrides. The dialog shows
+the confirmed route separately from a pending request, with recovery through the
 existing provider dialog. See [Worker provider settings](worker-provider-settings.md)
 for the controls, inheritance, pending requests and confirmed settings.
 
