@@ -244,6 +244,74 @@ test("member-count recovery applies bounded backoff and excludes hard refusals",
   await transient.resume();assert.equal(transientReads,2);assert.equal(transient.state().memberCountsState,"known");transient.stop();
 });
 
+test("cold transient catalog failures retain the bounded member-count retry", async () => {
+  const {createProviderPreview}=await import(moduleURL);
+  const identity="a".repeat(64),generation="b".repeat(64);
+  for(const [name,failure] of [
+    ["timeout",()=>new DOMException("deadline","TimeoutError")],
+    ["server",()=>Object.assign(Error("temporary"),{status:503})],
+  ]) {
+    let time=0,reads=0;
+    const preview=createProviderPreview({session:"one",memberSession:"one",memberIdentity:identity,now:()=>time,onChange:()=>{},request:async url=>{
+      if(url.startsWith("/api/codex-providers")&&reads++===0)throw failure();
+      if(url.startsWith("/api/codex-providers"))return {...catalog,memberCounts:{session:"one",identity,state:"known",counts:{openai:1,pool:0},rosterRevision:"7",bindingRevision:"9",generation}};
+      return {provider:{id:"openai"},windows:[]};
+    }});
+    await preview.refresh();
+    assert.equal(preview.state().confirmedMemberCounts,null,`${name} fabricated a cold display`);
+    assert.equal(preview.state().memberCountsState,"unavailable");
+    time=1999;assert.equal(preview.retryIfDue(),null,`${name} retried before the existing due time`);
+    time=2000;await preview.retryIfDue();
+    assert.equal(reads,2,`${name} did not use the bounded recovery tick`);
+    assert.equal(preview.state().memberCountsState,"known");
+    preview.stop();
+  }
+});
+
+test("member-count invalidation fences a delayed catalog response and starts a fresh read", async () => {
+  const {createProviderPreview}=await import(moduleURL);
+  const identity="a".repeat(64),generation="b".repeat(64),pending=[];
+  let catalogReads=0;
+  const known=counts=>({...catalog,memberCounts:{session:"one",identity,state:"known",counts,rosterRevision:"7",bindingRevision:"9",generation}});
+  const preview=createProviderPreview({session:"one",memberSession:"one",memberIdentity:identity,onChange:()=>{},request:(url,options)=>{
+    if(url.startsWith("/api/codex-providers")) {
+      catalogReads++;
+      if(catalogReads===1)return Promise.resolve(known({openai:1,pool:0}));
+      return new Promise(resolve=>pending.push({resolve,signal:options.signal}));
+    }
+    return Promise.resolve({provider:{id:"openai"},windows:[]});
+  }});
+  await preview.refresh();
+  const delayed=preview.refresh();await tick();assert.equal(catalogReads,2);
+  preview.invalidateMemberCounts();assert.equal(pending[0].signal.aborted,true);
+  const fresh=preview.refresh();await tick();assert.equal(catalogReads,3,"invalidation coalesced with the retired catalog read");
+  pending[0].resolve(known({openai:0,pool:1}));await delayed;
+  assert.equal(preview.state().memberCounts,null,"late pre-invalidation counts were installed");
+  assert.equal(preview.retryIfDue(),null,"late pre-invalidation counts rearmed recovery");
+  pending[1].resolve(known({openai:1,pool:0}));await fresh;
+  assert.equal(preview.state().memberCountsState,"known");assert.deepEqual(preview.state().memberCounts.counts,{openai:1,pool:0});
+  preview.stop();
+});
+
+test("hard scoped catalog refusal survives a late successful raw-limits read", async () => {
+  const {createProviderPreview}=await import(moduleURL);
+  const identity="a".repeat(64),generation="b".repeat(64);let catalogReads=0,limitReads=0,finishLimit;
+  const preview=createProviderPreview({session:"one",memberSession:"one",memberIdentity:identity,onChange:()=>{},request:url=>{
+    if(url.startsWith("/api/codex-providers")) {
+      if(catalogReads++===0)return Promise.resolve({...catalog,memberCounts:{session:"one",identity,state:"known",counts:{openai:1,pool:0},rosterRevision:"7",bindingRevision:"9",generation}});
+      return Promise.reject(Object.assign(Error("refused"),{status:403}));
+    }
+    if(limitReads++===0)return Promise.resolve({provider:{id:"openai"},canReset:true,accountScope:"a".repeat(64),windows:[]});
+    return new Promise(resolve=>{finishLimit=resolve;});
+  }});
+  await preview.refresh();assert.equal(preview.state().failed,false);
+  const lateLimit=preview.refreshProvider("openai",true);await tick();
+  await preview.refresh();assert.equal(preview.state().failed,true);
+  finishLimit({provider:{id:"openai"},canReset:true,accountScope:"a".repeat(64),windows:[]});await lateLimit;
+  assert.equal(preview.state().failed,true,"late raw success cleared the hard catalog refusal");
+  preview.stop();
+});
+
 test("preview selection makes only reads and ignores an earlier provider response", async () => {
   const {createProviderPreview} = await import(moduleURL);
   const reads = new Map(), calls = [];
@@ -911,17 +979,18 @@ test("real detail handlers use the guarded raw scope and reject retired contexts
   const helpers=await import(moduleURL),{createResetCreditAction}=await import(pathToFileURL(__dirname+"/static/reset-credits.js"));
   const source=readFileSync(__dirname+"/static/app.js","utf8"),start=source.indexOf("    const resetDetailContext = "),end=source.indexOf("    const content = ",start);
   assert(start>0&&end>start);
-  for(const mode of ["named","next","matching-default","legacy","missing-default","default-mismatch","cannot-reset","applying","recovery-required","stale-handler","different-provider","worker","generation","failed-read","expired","frozen-input","restored-pending","restored-other-account","restored-stale","restored-provider"])await t.test(mode,async()=>{
+  for(const mode of ["named","next","matching-default","legacy","missing-default","default-mismatch","cannot-reset","applying","recovery-required","hard-catalog-named","hard-catalog-next","stale-handler","different-provider","worker","generation","failed-read","expired","frozen-input","restored-pending","restored-hard-catalog","restored-other-account","restored-stale","restored-provider"])await t.test(mode,async()=>{
     const node=()=>({children:[],textContent:"",listeners:{},append(...children){this.children.push(...children);},replaceChildren(...children){this.children=children;},
       addEventListener(name,fn){this.listeners[name]=fn;}});
     const details=node(),posts=[],saved=[],prompts=[],refreshes=[],records=new Map();let release;
     const raw={provider:{id:"openai"},canReset:mode!=="cannot-reset",accountScope:"a".repeat(64),updatedAt:Date.now(),
-      rateLimitResetCredits:{availableCount:2,credits:mode==="next"?null:[{id:"raw-credit",title:"Raw reset",status:"available",resetType:"codexRateLimits",expiresAt:null}]}};
+      rateLimitResetCredits:{availableCount:2,credits:["next","hard-catalog-next"].includes(mode)?null:[{id:"raw-credit",title:"Raw reset",status:"available",resetType:"codexRateLimits",expiresAt:null}]}};
     const catalog={active:mode==="matching-default"?"openai":"pool",default:"openai"};
     if(mode==="missing-default")delete catalog.default;
     if(mode==="default-mismatch")catalog.default="pool";
     if(["applying","recovery-required"].includes(mode))catalog.operation={phase:mode};
     const preview={catalog,selected:"openai",snapshot:raw,failed:false},legacy=mode==="legacy";
+    if(mode.includes("hard-catalog"))preview.failed=true;
     const restored=mode.startsWith("restored-");
     const original={id:"original-attempt",creditId:"original-credit",accountScope:"a".repeat(64)};
     if(restored){records.set(original.id,{...original});preview.snapshot=null;}
@@ -944,7 +1013,7 @@ test("real detail handlers use the guarded raw scope and reject retired contexts
       preview.snapshot=raw;api.render();
       const retry=details.children.find(child=>child.textContent==="Retry saved attempt");
       assert(retry,"restored pending attempt is rendered after its raw account snapshot arrives");
-      assert.equal(retry.disabled,mode==="restored-other-account");
+      assert.equal(retry.disabled,["restored-hard-catalog","restored-other-account"].includes(mode));
       if(mode==="restored-stale")common.providerInfo.generation="replacement";
       if(mode==="restored-provider"){preview.selected="pool";preview.snapshot={...raw,provider:{id:"pool"},accountScope:"b".repeat(64)};}
       await retry.listeners.click();await tick();
@@ -957,8 +1026,8 @@ test("real detail handlers use the guarded raw scope and reject retired contexts
       }
       return;
     }
-    const buttons=()=>details.children.flatMap(child=>child.children||[]).concat(details.children).filter(child=>child.textContent===(mode==="next"?"Use next available reset…":"Use reset…"));
-    const button=buttons()[0],initiallyRefused=["missing-default","default-mismatch","cannot-reset","applying","recovery-required"].includes(mode);
+    const buttons=()=>details.children.flatMap(child=>child.children||[]).concat(details.children).filter(child=>child.textContent===(mode.includes("next")?"Use next available reset…":"Use reset…"));
+    const button=buttons()[0],initiallyRefused=["missing-default","default-mismatch","cannot-reset","applying","recovery-required","hard-catalog-named","hard-catalog-next"].includes(mode);
     assert(button);assert.equal(button.disabled,initiallyRefused);
     if(mode==="stale-handler")api.render();
     if(mode==="different-provider"){preview.selected="pool";preview.snapshot={...raw,provider:{id:"pool"},accountScope:"b".repeat(64)};}

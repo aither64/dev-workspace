@@ -3,7 +3,7 @@ export function createProviderPreview({request, onChange, session = "", memberSe
   let catalog = null, selected = "", snapshot = null, failed = false, loading = false;
   let stopped = false, paused = false, generation = 0, catalogRead = null, catalogFailed = false;
   let memberCounts = null, confirmedMemberCounts = null, memberCountsState = memberSession ? "loading" : "unsupported", memberCountsFailed = false, memberCountsLoading = Boolean(memberSession);
-  let memberRetryAt = 0, memberRetryDelay = retryInitialMs;
+  let memberRetryAt = 0, memberRetryDelay = retryInitialMs, memberCountsEpoch = 0;
   const cache = new Map(), reads = new Map(), failures = new Set();
   const hardMemberReasons = new Set(["identity_changed", "generation_changed", "route_changed", "route_unavailable", "provider_changed", "validation_failed", "unsupported_scope"]);
   const softCatalogFailure = error => error?.status >= 500 || ["AbortError", "TimeoutError", "TypeError"].includes(error?.name);
@@ -28,7 +28,7 @@ export function createProviderPreview({request, onChange, session = "", memberSe
     return true;
   };
   const configured = () => [...new Map((catalog?.providers || []).map(provider => [provider.id, provider])).values()];
-  const state = () => ({catalog, selected, snapshot, failed, loading, memberCounts, confirmedMemberCounts, memberCountsState, memberCountsFailed, memberCountsLoading, cards: configured().map(provider =>
+  const state = () => ({catalog, selected, snapshot, failed:failed || catalogFailed, loading, memberCounts, confirmedMemberCounts, memberCountsState, memberCountsFailed, memberCountsLoading, cards: configured().map(provider =>
     ({provider, snapshot:cache.get(provider.id)?.value || null, failed:catalogFailed || failures.has(provider.id), loading:reads.has(provider.id)}))});
   const changed = () => { if (!stopped && !paused) onChange(state()); };
   const begin = () => {
@@ -95,7 +95,7 @@ export function createProviderPreview({request, onChange, session = "", memberSe
   const refresh = () => {
     if (stopped || paused) return Promise.resolve();
     if (catalogRead?.current()) return catalogRead.promise;
-    const read = begin(), scope = session, countScope = memberSession, countIdentity = memberIdentity; catalogRead = read;
+    const read = begin(), scope = session, countScope = memberSession, countIdentity = memberIdentity, countEpoch = memberCountsEpoch; catalogRead = read;
     consumeMemberRetry();
     if (countScope) memberCountsLoading = true;
     changed();
@@ -114,7 +114,7 @@ export function createProviderPreview({request, onChange, session = "", memberSe
         if (countScope && countIdentity) {query.set("memberSession", countScope); query.set("memberIdentity", countIdentity);}
         const encoded = query.toString();
         const next = await request(`/api/codex-providers${encoded ? `?${encoded}` : ""}`, {signal: read.signal});
-        if (!read.current() || read.signal.aborted || scope !== session || countScope !== memberSession || countIdentity !== memberIdentity) return;
+        if (!read.current() || read.signal.aborted || countEpoch !== memberCountsEpoch || scope !== session || countScope !== memberSession || countIdentity !== memberIdentity) return;
         const providerIDs = catalogIDs(next);
         if (!providerIDs) throw new Error("Invalid provider catalog");
         const wasActive = catalog?.active;
@@ -148,14 +148,17 @@ export function createProviderPreview({request, onChange, session = "", memberSe
         if (!ids.has(selected)) select(catalog.active); else changed();
         releaseCatalogRead();
         await Promise.all((includeCards ? configured().map(provider => provider.id) : [selected]).map(id => readProvider(id)));
-      } catch (error) {if (read.current()) {
-        const soft = Boolean(countScope && confirmedMemberCounts && softCatalogFailure(error));
-        catalogFailed = !soft;
+      } catch (error) {if (read.current() && countEpoch === memberCountsEpoch) {
+        const retryable = Boolean(countScope && softCatalogFailure(error));
+        const retainConfirmed = Boolean(retryable && confirmedMemberCounts);
+        catalogFailed = countScope ? !retryable : true;
         if (!countScope) failed = true;
         if (countScope) {
           memberCountsState = "unavailable"; memberCountsFailed = true;
-          if (soft) scheduleMemberRetry();
-          else {clearConfirmedMemberCounts(); clearMemberRetry();}
+          if (retryable) {
+            if (!retainConfirmed) clearConfirmedMemberCounts();
+            scheduleMemberRetry();
+          } else {clearConfirmedMemberCounts(); clearMemberRetry();}
         }
         changed();
       }}
@@ -169,7 +172,11 @@ export function createProviderPreview({request, onChange, session = "", memberSe
     refreshProvider: (id, force = false) => configured().some(provider => provider.id === id) ? readProvider(id, force) : Promise.resolve(),
     async setSession(value) {if (session === value) return refresh(); retire(); session=value; catalog=null; selected=""; snapshot=null; failed=false; catalogFailed=false; cache.clear(); failures.clear(); changed(); return refresh();},
     async setMemberScope(scope, identity) {if (memberSession === scope && memberIdentity === identity) return refresh(); retire(); memberSession=scope; memberIdentity=identity; clearConfirmedMemberCounts(); memberCountsState=scope ? "loading" : "unsupported"; memberCountsFailed=false; memberCountsLoading=Boolean(scope); changed(); return refresh();},
-    invalidateMemberCounts() {clearConfirmedMemberCounts(); memberCountsState=memberSession ? "unavailable" : "unsupported"; memberCountsFailed=Boolean(memberSession); clearMemberRetry(); changed();},
+    invalidateMemberCounts() {
+      ++memberCountsEpoch;
+      catalogRead?.cancel(); catalogRead=null; memberCountsLoading=false;
+      clearConfirmedMemberCounts(); memberCountsState=memberSession ? "unavailable" : "unsupported"; memberCountsFailed=Boolean(memberSession); clearMemberRetry(); changed();
+    },
     pause() {paused=true; retire();}, resume() {paused=false; return refresh();},
     stop() {stopped=true; retire();},
   };
