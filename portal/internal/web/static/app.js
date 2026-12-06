@@ -2014,7 +2014,7 @@
     const resetStatus = dialog.querySelector("[data-reset-status]");
     let limitsSnapshot = null, resetAction = null, limits = null, limitsLeaving = false, providers = null;
     let providerBusy = false, providerAttempt = null, observedActiveProvider = "";
-    const {providerUsageSummary, providerResetSummary} = await import("/static/codex-providers.js?v=9");
+    const {providerUsageSummary, providerResetSummary} = await import("/static/codex-providers.js?v=10");
     const creditFormatter = new Intl.NumberFormat(undefined, {maximumFractionDigits: 0});
     const formatCreditBalance = balance => {
       if (balance == null || String(balance).trim() === "") return null;
@@ -2320,7 +2320,7 @@
     resetAction = createResetCreditAction({request, store, withLock,
       confirm: message => globalThis.confirm(message), randomUUID: () => crypto.randomUUID(),
       refresh: async () => {limits.invalidate(); await limits.refresh(true);}, onChange: renderAccountDetails});
-    const {createProviderPreview, renderProviderOperation} = await import("/static/codex-providers.js?v=9");
+    const {createProviderPreview, renderProviderOperation} = await import("/static/codex-providers.js?v=10");
     const providerControls = dialog.querySelector("[data-provider-controls]");
     const providerSelect = dialog.querySelector("[data-provider-select]");
     const providerScope = dialog.querySelector("[data-provider-scope]");
@@ -2442,7 +2442,8 @@
       }
       content.hidden = true;
     };
-    providers = createProviderPreview({request, includeCards:true, session:selectedProviderSession(), memberSession:slug || "", memberIdentity:body.dataset.sessionObservation || "", onChange: preview => {
+    providers = createProviderPreview({request, includeCards:true, session:selectedProviderSession(), memberSession:slug || "", memberIdentity:body.dataset.sessionObservation || "",
+      retryInitialMs:refreshPolicy.retryInitialMs, retryMaxMs:refreshPolicy.retryMaxMs, onChange: preview => {
       const catalog = preview.catalog;
       if (!catalog) return;
       // Popup progress consumes only an exact matching operation below.
@@ -2515,7 +2516,12 @@
     globalThis.addEventListener("pagehide", () => {providerLeaving = true; refreshVisibleProviders();});
     globalThis.addEventListener("pageshow", () => {providerLeaving = false; refreshVisibleProviders();});
     if (document.hidden) providers.pause(); else void providers.refresh();
-    const providerPoll = globalThis.setInterval(() => {if (!document.hidden && !providerLeaving && (dialog.open || document.querySelector("#codex-settings-dialog[open], #team-settings-dialog[open]") || ["waiting", "applying"].includes(providers.state().catalog?.operation?.phase))) void providers.refresh();}, 1000);
+    const providerPoll = globalThis.setInterval(() => {
+      if (document.hidden || providerLeaving) return;
+      const retry = providers.retryIfDue();
+      if (retry) void retry;
+      else if (dialog.open || document.querySelector("#codex-settings-dialog[open], #team-settings-dialog[open]") || ["waiting", "applying"].includes(providers.state().catalog?.operation?.phase)) void providers.refresh();
+    }, 1000);
     globalThis.addEventListener("pagehide", event => {if (!event.persisted) {globalThis.clearInterval(providerPoll); providers.stop();}});
     globalThis.addEventListener("storage", event => {
       if (event.key === resetStorageKey || event.key === null) resetAction.reload();
@@ -8062,7 +8068,7 @@
     }
   });
 
-  const {createWorkerProviderSettings, workerProviderOperationText, renderProviderOperation} = await import("/static/codex-providers.js?v=9");
+  const {createWorkerProviderSettings, workerProviderOperationText, renderProviderOperation} = await import("/static/codex-providers.js?v=10");
   // Both settings popups share the same draft, validation and uncertain-save rules.
   const createSettingsPopup = ({prefix, editable, targetClient, onConfirm, onSaved, onBusy = () => {}, catalog = () => models, loadCatalog = null, targetKey = () => conversationID, onProviderConfirmed = () => {}}) => {
     const dialog = document.getElementById(`${prefix}-settings-dialog`);

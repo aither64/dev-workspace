@@ -38,8 +38,10 @@ use by current team members. Each visible provider can show its lowest reported
 remaining percentage and confirmed member count. The sidebar stays empty after a
 page reload until that count succeeds, and it hides the groups if a later result
 cannot be confirmed. It does not infer a provider or a zero count from partial
-data. A green dot beside the provider name marks the applied provider for the
-member you are viewing; its tooltip reads **Selected member's provider**. If the
+data. Temporary count failures use the existing bounded retry schedule; the
+unknown groups stay hidden while the reader recovers. A green dot beside the
+provider name marks the applied provider for the member you are viewing; its
+tooltip reads **Selected member's provider**. If the
 member route cannot be verified, the UI does not guess.
 
 In the compact sidebar, the limits button opens the same provider overview at a

@@ -1,8 +1,9 @@
 // Provider reads share the existing catalog/visibility refresh owner.
-export function createProviderPreview({request, onChange, session = "", memberSession = "", memberIdentity = "", now = Date.now, freshnessMs = 30000, deadlineMs = 10000, includeCards = false}) {
+export function createProviderPreview({request, onChange, session = "", memberSession = "", memberIdentity = "", now = Date.now, freshnessMs = 30000, deadlineMs = 10000, retryInitialMs = 2000, retryMaxMs = 30000, includeCards = false}) {
   let catalog = null, selected = "", snapshot = null, failed = false, loading = false;
   let stopped = false, paused = false, generation = 0, catalogRead = null, catalogFailed = false;
   let memberCounts = null, memberCountsState = memberSession ? "loading" : "unsupported", memberCountsFailed = false, memberCountsLoading = Boolean(memberSession);
+  let memberRetryAt = 0, memberRetryDelay = retryInitialMs;
   const cache = new Map(), reads = new Map(), failures = new Set();
   const configured = () => [...new Map((catalog?.providers || []).map(provider => [provider.id, provider])).values()];
   const state = () => ({catalog, selected, snapshot, failed, loading, memberCounts, memberCountsState, memberCountsFailed, memberCountsLoading, cards: configured().map(provider =>
@@ -15,9 +16,16 @@ export function createProviderPreview({request, onChange, session = "", memberSe
       current: () => !stopped && !paused && ticket === generation,
       finish: () => clearTimeout(timer), promise: null};
   };
+  const clearMemberRetry = () => {memberRetryAt = 0; memberRetryDelay = retryInitialMs;};
+  const consumeMemberRetry = () => {memberRetryAt = 0;};
+  const scheduleMemberRetry = () => {
+    if (!memberSession || stopped || paused) return;
+    memberRetryAt = now() + memberRetryDelay;
+    memberRetryDelay = Math.min(retryMaxMs, memberRetryDelay * 2);
+  };
   const retireReads = () => {for (const read of reads.values()) read.cancel(); reads.clear();};
   const retire = () => {
-    ++generation; catalogRead?.cancel(); catalogRead = null; retireReads(); loading = false;
+    ++generation; catalogRead?.cancel(); catalogRead = null; retireReads(); loading = false; memberCountsLoading = false; clearMemberRetry();
   };
   const readProvider = (id, force = false) => {
     if (!id || stopped || paused) return Promise.resolve();
@@ -62,8 +70,17 @@ export function createProviderPreview({request, onChange, session = "", memberSe
     if (stopped || paused) return Promise.resolve();
     if (catalogRead?.current()) return catalogRead.promise;
     const read = begin(), scope = session, countScope = memberSession, countIdentity = memberIdentity; catalogRead = read;
+    consumeMemberRetry();
     if (countScope) memberCountsLoading = true;
     changed();
+    const releaseCatalogRead = () => {
+      read.finish();
+      if (catalogRead === read && read.current()) {
+        catalogRead = null;
+        memberCountsLoading = false;
+        changed();
+      }
+    };
     read.promise = (async () => {
       try {
         const query = new URLSearchParams();
@@ -86,17 +103,21 @@ export function createProviderPreview({request, onChange, session = "", memberSe
             const sameGeneration = memberCounts?.generation === value.generation;
             if (sameGeneration && (BigInt(value.rosterRevision) < BigInt(memberCounts.rosterRevision) || BigInt(value.bindingRevision) < BigInt(memberCounts.bindingRevision))) {
               memberCountsFailed = true; memberCountsState = "unavailable";
+              scheduleMemberRetry();
             } else {
               if (!sameGeneration) memberCounts = null;
               memberCounts = value; memberCountsState = "known"; memberCountsFailed = false;
+              clearMemberRetry();
             }
           } else if (value?.session === countScope && value.identity === countIdentity && ["unavailable", "unsupported"].includes(value.state)) {
             memberCountsState = value.state; memberCountsFailed = value.state === "unavailable";
             if (value.state === "unsupported") memberCounts = null;
+            if (value.state === "unavailable" && !["identity_changed", "generation_changed"].includes(value.reason)) scheduleMemberRetry();
+            else clearMemberRetry();
           } else if (value == null) {
-            memberCounts = null; memberCountsState = "unsupported"; memberCountsFailed = false;
+            memberCounts = null; memberCountsState = "unsupported"; memberCountsFailed = false; clearMemberRetry();
           } else {
-            memberCounts = null; memberCountsState = "unavailable"; memberCountsFailed = true;
+            memberCounts = null; memberCountsState = "unavailable"; memberCountsFailed = true; scheduleMemberRetry();
           }
         }
         if (wasActive && wasActive !== catalog.active) {cache.clear(); failures.clear(); retireReads(); snapshot = null;}
@@ -104,13 +125,15 @@ export function createProviderPreview({request, onChange, session = "", memberSe
         for (const id of cache.keys()) if (!ids.has(id)) cache.delete(id);
         for (const [id, pending] of reads) if (!ids.has(id)) {pending.cancel(); reads.delete(id);}
         if (!ids.has(selected)) select(catalog.active); else changed();
+        releaseCatalogRead();
         await Promise.all((includeCards ? configured().map(provider => provider.id) : [selected]).map(id => readProvider(id)));
-      } catch (_) {if (read.current()) {catalogFailed = true; failed = true; if (countScope) {memberCountsState = "unavailable"; memberCountsFailed = true;} changed();}}
-      finally {read.finish(); if (catalogRead === read && read.current()) {catalogRead = null; memberCountsLoading = false; changed();}}
+      } catch (error) {if (read.current()) {catalogFailed = true; failed = true; if (countScope) {memberCountsState = "unavailable"; memberCountsFailed = true; if (![401, 403].includes(error?.status)) scheduleMemberRetry(); else clearMemberRetry();} changed();}}
+      finally {releaseCatalogRead();}
     })();
     return read.promise;
   };
   return {state, select, refresh, refreshPreview,
+    retryIfDue() {return !stopped && !paused && memberRetryAt > 0 && now() >= memberRetryAt ? refresh() : null;},
     refreshProvider: (id, force = false) => configured().some(provider => provider.id === id) ? readProvider(id, force) : Promise.resolve(),
     async setSession(value) {if (session === value) return refresh(); retire(); session=value; catalog=null; selected=""; snapshot=null; failed=false; catalogFailed=false; cache.clear(); failures.clear(); changed(); return refresh();},
     async setMemberScope(scope, identity) {if (memberSession === scope && memberIdentity === identity) return refresh(); retire(); memberSession=scope; memberIdentity=identity; memberCounts=null; memberCountsState=scope ? "loading" : "unsupported"; memberCountsFailed=false; memberCountsLoading=Boolean(scope); changed(); return refresh();},

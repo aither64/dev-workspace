@@ -168,6 +168,82 @@ test("20 one-second ticks coalesce catalog reads; pause retires old success/erro
   }
 });
 
+test("member-count recovery releases the catalog gate while provider limits remain pending", async () => {
+  const {createProviderPreview}=await import(moduleURL);
+  const identity="a".repeat(64),generation="b".repeat(64),calls=[];
+  let time=0,catalogReads=0,releaseSlow;
+  const preview=createProviderPreview({session:"one",memberSession:"one",memberIdentity:identity,includeCards:true,now:()=>time,onChange:()=>{},request:url=>{
+    calls.push(url);
+    if(url.startsWith("/api/codex-providers")) {
+      catalogReads++;
+      return Promise.resolve({...catalog,memberCounts:catalogReads===1?
+        {session:"one",identity,state:"unavailable",reason:"busy"}:
+        {session:"one",identity,state:"known",counts:{openai:1,pool:1},rosterRevision:"7",bindingRevision:"9",generation}});
+    }
+    const id=new URL(url,"http://fixture").searchParams.get("provider");
+    if(id==="openai") return new Promise(resolve=>{releaseSlow=resolve;});
+    return Promise.resolve({provider:{id},windows:[]});
+  }});
+  const initial=preview.refresh();await tick();
+  assert.equal(catalogReads,1);assert.equal(preview.state().memberCountsState,"unavailable");
+  assert.equal(preview.retryIfDue(),null);time=1999;assert.equal(preview.retryIfDue(),null);
+  time=2000;const recovery=preview.retryIfDue();assert(recovery);await tick();
+  assert.equal(preview.retryIfDue(),null,"a due tick launched a duplicate catalog read");
+  assert.equal(catalogReads,2,"pending provider limits kept the catalog gate occupied");
+  assert.equal(preview.state().memberCountsState,"known");
+  assert.equal(calls.filter(url=>url.includes("provider=openai")).length,1,"recovery duplicated the pending provider read");
+  assert.equal(calls.filter(url=>url.includes("provider=pool")).length,1,"recovery bypassed the fresh provider cache");
+  time=60000;assert.equal(preview.retryIfDue(),null,"known counts retained recovery polling");
+  releaseSlow({provider:{id:"openai"},windows:[]});await Promise.all([initial,recovery]);preview.stop();
+});
+
+test("member-count recovery applies bounded backoff and excludes hard refusals", async () => {
+  const {createProviderPreview}=await import(moduleURL);
+  const identity="a".repeat(64),generation="b".repeat(64);
+  let time=0,reads=0,known=false;
+  const preview=createProviderPreview({session:"one",memberSession:"one",memberIdentity:identity,now:()=>time,onChange:()=>{},request:async url=>{
+    if(url.startsWith("/api/codex-providers")) {
+      reads++;
+      return {...catalog,memberCounts:known?
+        {session:"one",identity,state:"known",counts:{openai:1,pool:0},rosterRevision:"7",bindingRevision:"9",generation}:
+        {session:"one",identity,state:"unavailable",reason:"busy"}};
+    }
+    return {provider:{id:new URL(url,"http://fixture").searchParams.get("provider")},windows:[]};
+  }});
+  await preview.refresh();
+  for(const due of [2000,6000,14000,30000,60000,90000]) {
+    time=due-1;assert.equal(preview.retryIfDue(),null);
+    time=due;await preview.retryIfDue();
+  }
+  assert.equal(reads,7);known=true;time=120000;await preview.retryIfDue();
+  assert.equal(preview.state().memberCountsState,"known");time=999999;assert.equal(preview.retryIfDue(),null);
+  preview.stop();
+  for(const memberCounts of [
+    {session:"one",identity,state:"unsupported",reason:"unsupported_scope"},
+    {session:"one",identity,state:"unavailable",reason:"identity_changed"},
+    {session:"one",identity,state:"unavailable",reason:"generation_changed"},
+  ]) {
+    let clock=0;
+    const hard=createProviderPreview({session:"one",memberSession:"one",memberIdentity:identity,now:()=>clock,onChange:()=>{},request:async url=>
+      url.startsWith("/api/codex-providers")?{...catalog,memberCounts}:{provider:{id:"openai"},windows:[]}});
+    await hard.refresh();clock=60000;assert.equal(hard.retryIfDue(),null);hard.stop();
+  }
+  let clock=0;
+  const auth=createProviderPreview({session:"one",memberSession:"one",memberIdentity:identity,now:()=>clock,onChange:()=>{},request:async url=>{
+    if(url.startsWith("/api/codex-providers")) throw Object.assign(Error("refused"),{status:403});
+    return {provider:{id:"openai"},windows:[]};
+  }});
+  await auth.refresh();clock=60000;assert.equal(auth.retryIfDue(),null);auth.stop();
+  clock=0;let transientReads=0;
+  const transient=createProviderPreview({session:"one",memberSession:"one",memberIdentity:identity,now:()=>clock,onChange:()=>{},request:async url=>{
+    if(url.startsWith("/api/codex-providers") && transientReads++===0) throw new DOMException("deadline","TimeoutError");
+    if(url.startsWith("/api/codex-providers")) return {...catalog,memberCounts:{session:"one",identity,state:"known",counts:{openai:1,pool:0},rosterRevision:"7",bindingRevision:"9",generation}};
+    return {provider:{id:"openai"},windows:[]};
+  }});
+  await transient.refresh();transient.pause();clock=2000;assert.equal(transient.retryIfDue(),null,"paused preview retained due work");
+  await transient.resume();assert.equal(transientReads,2);assert.equal(transient.state().memberCountsState,"known");transient.stop();
+});
+
 test("preview selection makes only reads and ignores an earlier provider response", async () => {
   const {createProviderPreview} = await import(moduleURL);
   const reads = new Map(), calls = [];
@@ -290,19 +366,27 @@ async function popup(backend) {
       replaceChildren(...options) {this.ownText="";this.options=options;this.children=options;}};
   };
   const controls = new Map(["controls","select","scope","switch","inherit","cancel","recover","dismiss","action-error","status","active"].map(name => [name,control()]));
-  const dialog = control(); dialog.open=true;
+  const dialog = control(); dialog.open=backend.dialogOpen??true;
   dialog.querySelector = selector => controls.get(selector.match(/\[data-provider-(.*)\]/)[1]);
   dialog.close = () => {dialog.open=false;dialog.emit("close");};
   const limitsPanel=control();limitsPanel.querySelector=()=>null;limitsPanel.id="codex-limits-panel";
   let poll;
-  const context = {dialog,...helpers,slug:"",body:{dataset:{},classList:{contains:()=>false}},providers:null,providerBusy:false,providerAttempt:null,observedActiveProvider:"",
+  const context = {dialog,...helpers,createProviderPreview:options=>helpers.createProviderPreview({...options,now:()=>backend.now??Date.now()}),
+    slug:backend.slug||"",body:{dataset:{sessionObservation:backend.memberIdentity||""},classList:{contains:()=>false}},refreshPolicy:{retryInitialMs:2000,retryMaxMs:30000},providers:null,providerBusy:false,providerAttempt:null,observedActiveProvider:"",
     applySelectedMemberProvider:()=>true,
     client:{},providerCatalogSnapshot:null,limitsPanel,toggle:control(),updateLimitsOverviewMode(){},limitsSnapshot:null,limitsLeaving:false,limits:{invalidate(){},refresh:async()=>{}},renderAccountDetails(){},
     crypto:{randomUUID},document:{addEventListener(){},hidden:false,createElement:control,dispatchEvent(){},querySelector:()=>null,getElementById:control},CustomEvent:class {},
     setInterval:fn => {poll=fn;return 1;},clearInterval(){},addEventListener(){},
     request:async (url,options) => {
-      if (url === "/api/codex-providers") return {...catalog,operation:backend.operation ? {...backend.operation} : null};
-      if (url.startsWith("/api/codex-limits?")) return {provider:{id:new URL(url,"http://fixture").searchParams.get("provider")},windows:[]};
+      if (url === "/api/codex-providers" || url.startsWith("/api/codex-providers?")) {
+        backend.catalogCalls=(backend.catalogCalls||0)+1;
+        return backend.catalog ? backend.catalog(url) : {...catalog,operation:backend.operation ? {...backend.operation} : null};
+      }
+      if (url.startsWith("/api/codex-limits?")) {
+        const id=new URL(url,"http://fixture").searchParams.get("provider");
+        backend.limitCalls??={};backend.limitCalls[id]=(backend.limitCalls[id]||0)+1;
+        return backend.limit ? backend.limit(id) : {provider:{id},windows:[]};
+      }
       const body=JSON.parse(options.body);
       if (url.endsWith("/switch")) backend.operation={id:body.idempotencyKey,target:body.providerId,phase:"waiting"};
       else if(url.endsWith("/dismiss")) backend.operation={...backend.operation,dismissed:true};
@@ -318,11 +402,27 @@ async function popup(backend) {
   const start=source.indexOf('    const providerControls = dialog.querySelector("[data-provider-controls]");');
   const end=source.indexOf('    globalThis.addEventListener("storage"',start);
   assert(start>=0 && end>start);
-  const api=vm.runInNewContext(source.slice(start,end)+'\n({refresh:()=>providers.refresh()})',context);
+  const api=vm.runInNewContext(source.slice(start,end)+'\n({refresh:()=>providers.refresh(),state:()=>providers.state()})',context);
   await tick();
-  return {dialog,...Object.fromEntries(controls),refresh:api.refresh,poll:async()=>{poll();await tick();},
+  return {dialog,...Object.fromEntries(controls),refresh:api.refresh,state:api.state,poll:async()=>{poll();await tick();},
     selectProvider:async id=>{controls.get("select").value=id;controls.get("select").emit("change");await tick();}};
 }
+
+test("closed sidebar recovers member counts on the existing poll while one provider limit stays pending", async () => {
+  const identity="a".repeat(64),generation="b".repeat(64);let releaseSlow;
+  const backend={dialogOpen:false,slug:"one",memberIdentity:identity,now:0,
+    catalog(){return {...catalog,session:"one",memberCounts:this.catalogCalls===1?
+      {session:"one",identity,state:"unavailable",reason:"busy"}:
+      {session:"one",identity,state:"known",counts:{openai:1,pool:1},rosterRevision:"7",bindingRevision:"9",generation}};},
+    limit(id){return id==="openai"?new Promise(resolve=>{releaseSlow=resolve;}):Promise.resolve({provider:{id},windows:[]});}};
+  const view=await popup(backend);
+  assert.equal(backend.catalogCalls,1);assert.equal(view.state().memberCountsState,"unavailable");
+  backend.now=1000;await view.poll();assert.equal(backend.catalogCalls,1);
+  backend.now=2000;await view.poll();assert.equal(backend.catalogCalls,2);
+  assert.equal(view.state().memberCountsState,"known");assert.deepEqual(view.state().memberCounts.counts,{openai:1,pool:1});
+  assert.deepEqual(backend.limitCalls,{openai:1,pool:1});
+  releaseSlow({provider:{id:"openai"},windows:[]});await tick();
+});
 
 test("historical and other-tab cancellations stay hidden on load and polling", async () => {
   const backend={operation:{id:"verification",target:"pool",phase:"canceled"}};

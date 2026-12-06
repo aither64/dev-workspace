@@ -34,7 +34,17 @@ func TestBrowserAssetVersionsForRetryAndQuestionUI(t *testing.T) {
 	// for five minutes and lack the current retry notice presentation.
 	// A fresh page must select a new module URL even after an older page
 	// warmed that cache. Do not replace this with a missing-export fallback.
-	versionAfter(read("static/app.js"), "/codex/assets/conversation.js", 25)
+	app := read("static/app.js")
+	versionAfter(app, "/codex/assets/conversation.js", 25)
+	providerHelpers := regexp.MustCompile(`/static/codex-providers[.]js[?]v=([0-9]+)`).FindAllStringSubmatch(app, -1)
+	if len(providerHelpers) != 3 {
+		t.Fatalf("expected three provider helper imports, got %d", len(providerHelpers))
+	}
+	for _, helper := range providerHelpers {
+		if helper[1] != "10" {
+			t.Fatalf("provider helper import did not select v10: %s", helper[0])
+		}
+	}
 	session := read("templates/session.html")
 	versionAfter(session, "/codex/assets/conversation.css", 11)
 	versionAfter(session, "/static/style.css", 36)
@@ -59,7 +69,7 @@ func TestBrowserAssetVersionsForRetryAndQuestionUI(t *testing.T) {
 	// bytes, including navigation from index/archival to the conversation.
 	var appVersion int
 	for _, name := range []string{"session.html", "index.html", "automatic-archival.html"} {
-		version := versionAfter(read("templates/"+name), "/static/app.js", 99)
+		version := versionAfter(read("templates/"+name), "/static/app.js", 100)
 		if appVersion != 0 && version != appVersion {
 			t.Fatalf("%s selects app v%d, expected v%d", name, version, appVersion)
 		}

@@ -155,7 +155,7 @@ func TestProviderMemberCountsOptionalScope(t *testing.T) {
 		fixture.s.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
 		return response
 	}
-	response := read("/api/codex-providers?memberSession=bound&memberIdentity=" + identity)
+	response := read("/api/codex-providers?session=bound&memberSession=bound&memberIdentity=" + identity)
 	var view providerView
 	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &view) != nil || view.MemberCounts == nil || view.MemberCounts.State != "known" || view.MemberCounts.Session != "bound" || view.MemberCounts.Identity != identity || view.MemberCounts.Counts["openai"] != 2 || view.MemberCounts.RosterRevision == "" || view.MemberCounts.BindingRevision != "2" || !messageDigestPattern.MatchString(view.MemberCounts.Generation) {
 		t.Fatalf("member counts = %d %s", response.Code, response.Body.String())
@@ -173,11 +173,16 @@ func TestProviderMemberCountsOptionalScope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	response = read("/api/codex-providers?memberSession=bound&memberIdentity=" + identity)
+	response = read("/api/codex-providers?session=bound&memberSession=bound&memberIdentity=" + identity)
 	release()
 	view = providerView{}
 	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &view) != nil || view.MemberCounts == nil || view.MemberCounts.State != "unavailable" || view.MemberCounts.Reason != "busy" || view.Active != "openai" {
 		t.Fatalf("busy member count changed catalog response = %d %s", response.Code, response.Body.String())
+	}
+	response = read("/api/codex-providers?session=bound&memberSession=bound&memberIdentity=" + identity)
+	view = providerView{}
+	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &view) != nil || view.MemberCounts == nil || view.MemberCounts.State != "known" || view.MemberCounts.Counts["openai"] != 2 {
+		t.Fatalf("released member count did not recover = %d %s", response.Code, response.Body.String())
 	}
 	canceled, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -199,6 +204,116 @@ func TestProviderMemberCountsOptionalScope(t *testing.T) {
 	view = providerView{}
 	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &view) != nil || view.MemberCounts == nil || view.MemberCounts.State != "unsupported" || view.MemberCounts.Reason != "unsupported_scope" {
 		t.Fatalf("archived member scope = %d %s", response.Code, response.Body.String())
+	}
+}
+
+func providerMemberCountsFullCaller(t testing.TB, members int) (*currentRouteFixture, string) {
+	t.Helper()
+	fixture := newCurrentRouteFixture(t, members)
+	catalog := codexproviders.Catalog{Schema: 1, InitialProvider: "openai", Providers: []codexproviders.Provider{
+		{ID: "openai", Label: "Subscription", Kind: "subscription"},
+		{ID: "pool", Label: "Pool", Kind: "codex-lb", BaseURL: "http://127.0.0.1:1/v1", TokenFile: filepath.Join(t.TempDir(), "unused-token")},
+	}}
+	data, err := json.Marshal(catalog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fixture.paths["catalog"], data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	summary, err := session.Find(fixture.s.config.Workspace, "bound")
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity, err := session.ObservationIdentity(summary.Workspace, summary.Slug, filepath.Join(summary.Workspace, summary.Root, summary.Slug), summary.Codex.ThreadID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fixture, identity
+}
+
+func readProviderMemberCounts(t testing.TB, fixture *currentRouteFixture, identity string, members int) providerView {
+	t.Helper()
+	response := httptest.NewRecorder()
+	path := "/api/codex-providers?session=bound&memberSession=bound&memberIdentity=" + identity
+	fixture.s.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
+	var view providerView
+	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &view) != nil || view.MemberCounts == nil || view.MemberCounts.State != "known" ||
+		view.MemberCounts.Counts["openai"] != members+1 || view.MemberCounts.Counts["pool"] != 0 {
+		t.Fatalf("full provider member-count response = %d %s", response.Code, response.Body.String())
+	}
+	return view
+}
+
+func providerMemberCountWatchPaths(t testing.TB, fixture *currentRouteFixture) map[string]string {
+	t.Helper()
+	display := fixture.s.operationStore.directory
+	if err := os.MkdirAll(display, 0700); err != nil {
+		t.Fatal(err)
+	}
+	hash := sha256.Sum256([]byte(fixture.s.config.Workspace))
+	recovery := filepath.Join(fixture.s.config.UserStateRoot, "session-recovery", hex.EncodeToString(hash[:]))
+	return map[string]string{
+		"roster": fixture.paths["roster"], "binding": fixture.paths["binding"], "authority": fixture.paths["authority"],
+		"catalog": fixture.paths["catalog"], "manifest": fixture.paths["manifest"], "contract": fixture.paths["contract"],
+		"baseline": fixture.paths["baseline"], "display": display, "recovery": recovery,
+	}
+}
+
+func TestProviderMemberCountsFullCallerReadsStayConstant(t *testing.T) {
+	var expected map[string]int
+	for _, members := range []int{1, 47} {
+		t.Run(strconv.Itoa(members), func(t *testing.T) {
+			fixture, identity := providerMemberCountsFullCaller(t, members)
+			watch := watchRouteFiles(t, providerMemberCountWatchPaths(t, fixture))
+			watch.drain(t)
+			readProviderMemberCounts(t, fixture, identity, members)
+			counts := watch.drain(t)
+			if fixture.observer.reads != 0 || counts["baseline"] != 0 || counts["display-writes"] != 0 || counts["recovery-writes"] != 0 {
+				t.Fatalf("member-count GET gained native, history or persistence effects: native=%d counts=%v", fixture.observer.reads, counts)
+			}
+			for _, key := range []string{"roster", "binding", "authority", "catalog", "manifest", "contract"} {
+				if counts[key] == 0 {
+					t.Fatalf("member-count GET did not exercise %s: %v", key, counts)
+				}
+			}
+			if expected == nil {
+				expected = counts
+			} else if !reflect.DeepEqual(counts, expected) {
+				t.Fatalf("file reads changed with member count: one=%v current=%v", expected, counts)
+			}
+		})
+	}
+}
+
+func BenchmarkProviderMemberCountsFullCaller(b *testing.B) {
+	for _, members := range []int{1, 47} {
+		b.Run(strconv.Itoa(members), func(b *testing.B) {
+			fixture, identity := providerMemberCountsFullCaller(b, members)
+			watch := watchRouteFiles(b, providerMemberCountWatchPaths(b, fixture))
+			readProviderMemberCounts(b, fixture, identity, members)
+			watch.drain(b)
+			counts := map[string]int{}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				readProviderMemberCounts(b, fixture, identity, members)
+				b.StopTimer()
+				for key, count := range watch.drain(b) {
+					counts[key] += count
+				}
+				b.StartTimer()
+			}
+			b.StopTimer()
+			for _, key := range []string{"roster", "binding", "authority", "catalog", "manifest", "contract", "baseline", "display-writes", "recovery-writes"} {
+				b.ReportMetric(float64(counts[key])/float64(b.N), key+"/op")
+			}
+			b.ReportMetric(float64(fixture.observer.reads)/float64(b.N), "native-reads/op")
+			b.ReportMetric(float64(members), "members")
+			if fixture.observer.reads != 0 || counts["baseline"] != 0 || counts["display-writes"] != 0 || counts["recovery-writes"] != 0 {
+				b.Fatal("member-count GET gained native, history or persistence effects", fixture.observer.reads, counts)
+			}
+		})
 	}
 }
 
