@@ -3,9 +3,12 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,6 +28,102 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 	"golang.org/x/sys/unix"
 )
+
+const nativeReportingRolloutReadLimit = 64 * 1024 * 1024
+
+func nativeReportingSavedCollaborationMode(path string) (string, error) {
+	if path == "" || !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return "", errors.New("thread/read returned an invalid rollout path")
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return "", fmt.Errorf("open native reporting rollout: %w", err)
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", errors.New("native reporting rollout is not a regular file")
+	}
+	offset := int64(0)
+	if info.Size() > nativeReportingRolloutReadLimit {
+		offset = info.Size() - nativeReportingRolloutReadLimit
+		if _, err := file.Seek(offset, io.SeekStart); err != nil {
+			return "", fmt.Errorf("seek native reporting rollout: %w", err)
+		}
+	}
+	reader := bufio.NewReader(io.LimitReader(file, info.Size()-offset))
+	if offset > 0 {
+		for {
+			_, err := reader.ReadSlice('\n')
+			if err == nil {
+				break
+			}
+			if errors.Is(err, bufio.ErrBufferFull) {
+				continue
+			}
+			if errors.Is(err, io.EOF) {
+				return "", errors.New("native reporting rollout tail has no complete record")
+			}
+			return "", fmt.Errorf("read native reporting rollout tail: %w", err)
+		}
+	}
+	mode := ""
+	scanner := bufio.NewScanner(reader)
+	scanner.Buffer(make([]byte, 64*1024), nativeReportingRolloutReadLimit)
+	for scanner.Scan() {
+		var entry struct {
+			Type    string `json:"type"`
+			Payload struct {
+				Type              string `json:"type"`
+				CollaborationMode struct {
+					Mode string `json:"mode"`
+				} `json:"collaboration_mode"`
+				ThreadSettings struct {
+					CollaborationMode struct {
+						Mode string `json:"mode"`
+					} `json:"collaboration_mode"`
+				} `json:"thread_settings"`
+			} `json:"payload"`
+		}
+		if json.Unmarshal(scanner.Bytes(), &entry) != nil {
+			continue
+		}
+		candidate := ""
+		if entry.Type == "turn_context" {
+			candidate = entry.Payload.CollaborationMode.Mode
+		} else if entry.Type == "event_msg" && entry.Payload.Type == "thread_settings_applied" {
+			candidate = entry.Payload.ThreadSettings.CollaborationMode.Mode
+		}
+		if candidate != "" && len(candidate) <= 1024 {
+			mode = candidate
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return "", fmt.Errorf("scan native reporting rollout: %w", err)
+	}
+	if mode == "" {
+		return "", errors.New("native reporting rollout has no collaboration mode")
+	}
+	return mode, nil
+}
+
+func TestNativeReportingSavedCollaborationModeUsesLatestValidatedRecord(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "rollout.jsonl")
+	records := "{malformed\n" +
+		`{"type":"turn_context","payload":{"collaboration_mode":{"mode":"default"}}}` + "\n" +
+		`{"type":"event_msg","payload":{"type":"thread_settings_applied","thread_settings":{"collaboration_mode":{"mode":"plan"}}}}` + "\n" +
+		`{"type":"event_msg","payload":{"type":"unrelated","thread_settings":{"collaboration_mode":{"mode":"ignored"}}}}` + "\n"
+	if err := os.WriteFile(path, []byte(records), 0600); err != nil {
+		t.Fatal(err)
+	}
+	mode, err := nativeReportingSavedCollaborationMode(path)
+	if err != nil || mode != "plan" {
+		t.Fatalf("latest saved collaboration mode = %q, %v", mode, err)
+	}
+}
 
 // Child roles use only disposable fixture state. The dispatcher stands in for
 // the stable profile CLI; ordinary CLI locks/deduplication are covered separately.
@@ -104,22 +204,40 @@ func TestNativeReportingHelper(t *testing.T) {
 	os.Exit(0)
 }
 
-func TestNativeWorkspaceReportingWarmUpgrade(t *testing.T) {
-	native := os.Getenv("LIVE_SWITCH_CODEX")
-	if !filepath.IsAbs(native) {
-		t.Fatal("LIVE_SWITCH_CODEX must select pinned native")
+func nativeReportingRequireBinary(t *testing.T, path, version, digest string) {
+	t.Helper()
+	if !filepath.IsAbs(path) {
+		t.Fatal("state-upgrade fixture requires absolute native paths")
 	}
-	version, err := exec.Command(native, "--version").Output()
+	file, err := os.Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("native %s", bytes.TrimSpace(version))
+	hash := sha256.New()
+	_, copyErr := io.Copy(hash, file)
+	closeErr := file.Close()
+	if copyErr != nil || closeErr != nil || fmt.Sprintf("%x", hash.Sum(nil)) != digest {
+		t.Fatal("state-upgrade fixture native identity mismatch")
+	}
+	output, err := exec.Command(path, "--version").Output()
+	if err != nil || string(output) != "codex-cli "+version+"\n" {
+		t.Fatal("state-upgrade fixture native version mismatch", err)
+	}
+}
+
+func TestNativeWorkspaceReportingStateUpgrade(t *testing.T) {
+	native := os.Getenv("LIVE_SWITCH_CODEX")
+	previousNative := os.Getenv("LIVE_SWITCH_PREVIOUS_CODEX")
+	nativeReportingRequireBinary(t, native, "0.174.0", "76b6b93cf41c2733651133b109914e6cccb80a5e782564ee26e7c39e7590a186")
+	nativeReportingRequireBinary(t, previousNative, "0.172.0", "7b396f7f81860a63bf7da45a67328b3ba61c9796f38efd05ba8ce8738c201dbe")
+	t.Log("native state upgrade 0.172.0 -> 0.174.0")
 	root := t.TempDir()
 	home := filepath.Join(root, "home")
 	state := filepath.Join(root, "state")
 	profile := filepath.Join(root, "custom-profile")
 	trace := filepath.Join(root, "host-reports.json")
-	for _, dir := range []string{home, filepath.Join(profile, "bin")} {
+	receipts := filepath.Join(root, "client-receipts")
+	for _, dir := range []string{home, filepath.Join(profile, "bin"), receipts} {
 		if err := os.MkdirAll(dir, 0700); err != nil {
 			t.Fatal(err)
 		}
@@ -211,6 +329,14 @@ func TestNativeWorkspaceReportingWarmUpgrade(t *testing.T) {
 	var daemon *exec.Cmd
 	var client *codex.Client
 	var reportingArgv []string
+	clientReceiptRoot := receipts
+	newClient := func() *codex.Client {
+		return codex.NewWithOptions(socket, codex.ClientOptions{
+			PreserveThreadInstructionsOnResume: true,
+			SubmissionDatabasePath:             filepath.Join(clientReceiptRoot, "submissions.sqlite"),
+			SubmissionLedgerPath:               filepath.Join(clientReceiptRoot, "predecessor.json"),
+		})
+	}
 	stop := func() {
 		if client != nil {
 			client.Close()
@@ -223,7 +349,7 @@ func TestNativeWorkspaceReportingWarmUpgrade(t *testing.T) {
 		}
 	}
 	defer stop()
-	start := func(reporting bool) {
+	start := func(selectedNative, selectedHome string, reporting bool) {
 		t.Helper()
 		os.Remove(socket)
 		argv := []string{}
@@ -237,8 +363,8 @@ func TestNativeWorkspaceReportingWarmUpgrade(t *testing.T) {
 			reportingArgv = append([]string(nil), argv...)
 		}
 		argv = append(argv, "app-server", "--listen", "unix://"+socket)
-		daemon = exec.CommandContext(ctx, native, argv...)
-		daemon.Env = []string{"HOME=" + root, "CODEX_HOME=" + home, "PATH=" + os.Getenv("PATH"), "OPENAI_API_KEY=synthetic-only"}
+		daemon = exec.CommandContext(ctx, selectedNative, argv...)
+		daemon.Env = []string{"HOME=" + root, "CODEX_HOME=" + selectedHome, "PATH=" + os.Getenv("PATH"), "OPENAI_API_KEY=synthetic-only"}
 		daemon.Dir = root
 		daemon.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		daemon.Stdout = log
@@ -255,21 +381,22 @@ func TestNativeWorkspaceReportingWarmUpgrade(t *testing.T) {
 			}
 			time.Sleep(20 * time.Millisecond)
 		}
-		client = codex.NewWithOptions(socket, codex.ClientOptions{PreserveThreadInstructionsOnResume: true})
+		client = newClient()
 	}
-	start(false)
-	settings := codex.ThreadSettings{Model: "gpt-5.5", ReasoningEffort: "low", Policy: codex.ThreadPolicy{Sandbox: "read-only"}}
+	start(previousNative, home, false)
+	settings := codex.ThreadSettings{Model: "gpt-5.5", ModelProvider: "fixture", ReasoningEffort: "low", CollaborationMode: "default", Policy: codex.ThreadPolicy{Sandbox: "read-only"}}
+	resumeSettings := codex.ThreadSettings{Policy: settings.Policy}
 	store, err := teamruntime.NewStore(state, root)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ids := []string{}
-	seed := func(id, text string) {
+	type predecessorState struct {
+		id, project, text string
+		receipt           codex.SendReceipt
+		settings          codex.ThreadSettings
+	}
+	waitIdle := func(id string) {
 		t.Helper()
-		var result map[string]any
-		if err := client.Request(ctx, "turn/start", map[string]any{"threadId": id, "input": []any{map[string]any{"type": "text", "text": text}}, "model": "gpt-5.5", "effort": "low"}, &result); err != nil {
-			t.Fatal(err)
-		}
 		for {
 			if client.RequireThreadIdle(ctx, id, root) == nil {
 				return
@@ -281,14 +408,168 @@ func TestNativeWorkspaceReportingWarmUpgrade(t *testing.T) {
 			time.Sleep(20 * time.Millisecond)
 		}
 	}
-	for i := 0; i < 2; i++ {
-		id, err := client.StartThreadWithSettings(ctx, root, map[string]string{}, settings)
+	seed := func(id, text string) {
+		t.Helper()
+		var result map[string]any
+		if err := client.Request(ctx, "turn/start", map[string]any{"threadId": id, "input": []any{map[string]any{"type": "text", "text": text}}, "model": "gpt-5.5", "effort": "low"}, &result); err != nil {
+			t.Fatal(err)
+		}
+		waitIdle(id)
+	}
+	requireHistory := func(id string, expected ...string) {
+		t.Helper()
+		transcript, err := client.ReadThread(ctx, id)
 		if err != nil {
 			t.Fatal(err)
 		}
-		ids = append(ids, id)
-		seed(id, "materialize-predecessor")
+		for _, text := range expected {
+			found := false
+			for _, entry := range transcript.Entries {
+				if entry.Text == text {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Fatalf("predecessor history %q missing from thread %s: %+v", text, id, transcript.Entries)
+			}
+		}
 	}
+	requirePredecessor := func(predecessor predecessorState) {
+		t.Helper()
+		var response struct {
+			Thread struct {
+				ID, Cwd, Model, ModelProvider, ReasoningEffort string
+				ProjectID                                      *string `json:"projectId"`
+				Path                                           *string `json:"path"`
+			} `json:"thread"`
+		}
+		if err := client.Request(ctx, "thread/read", map[string]any{"threadId": predecessor.id, "excludeTurns": true}, &response); err != nil {
+			t.Fatal(err)
+		}
+		thread := response.Thread
+		if thread.ID != predecessor.id || thread.Cwd != root || thread.ProjectID == nil || *thread.ProjectID != predecessor.project ||
+			thread.Model != predecessor.settings.Model || thread.ModelProvider != predecessor.settings.ModelProvider ||
+			thread.ReasoningEffort != predecessor.settings.ReasoningEffort {
+			t.Fatalf("saved predecessor identity/settings changed: %+v want %+v", thread, predecessor)
+		}
+		project, err := client.ReadProject(ctx, predecessor.project)
+		if err != nil || project.ID != predecessor.project {
+			t.Fatalf("saved predecessor project changed: %+v %v", project, err)
+		}
+		saved, err := client.ReadThreadSettings(ctx, predecessor.id)
+		if err != nil || saved.Model != predecessor.settings.Model || saved.ReasoningEffort != predecessor.settings.ReasoningEffort {
+			t.Fatalf("saved predecessor thread settings changed: %+v %v", saved, err)
+		}
+		if response.Thread.Path == nil {
+			t.Fatal("saved predecessor has no rollout path")
+		}
+		mode, err := nativeReportingSavedCollaborationMode(*response.Thread.Path)
+		if err != nil || mode != predecessor.settings.CollaborationMode {
+			t.Fatalf("saved predecessor collaboration mode = %q, want %q: %v", mode, predecessor.settings.CollaborationMode, err)
+		}
+		requireHistory(predecessor.id, predecessor.text)
+		receipt, found, err := client.ReconcileSend(ctx, predecessor.id, predecessor.text, predecessor.receipt.ClientUserMessageID, "")
+		if err != nil || !found || receipt != predecessor.receipt {
+			t.Fatalf("saved predecessor receipt changed: %+v want %+v found=%v: %v", receipt, predecessor.receipt, found, err)
+		}
+	}
+	newPredecessor := func(label, text string) predecessorState {
+		t.Helper()
+		project, err := client.CreateProject(ctx, "Native reporting upgrade "+label, "native-reporting-upgrade-"+label)
+		if err != nil {
+			t.Fatal(err)
+		}
+		selected := settings
+		selected.ProjectID = project.ID
+		id, err := client.StartThreadWithSettings(ctx, root, map[string]string{}, selected)
+		if err != nil {
+			t.Fatal(err)
+		}
+		receipt, err := client.Send(ctx, id, text, "native-reporting-upgrade-"+label+"-message", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitIdle(id)
+		predecessor := predecessorState{id: id, project: project.ID, text: text, receipt: receipt, settings: selected}
+		requirePredecessor(predecessor)
+		return predecessor
+	}
+	predecessors := []predecessorState{
+		newPredecessor("member-zero", "distinct predecessor history zero"),
+		newPredecessor("member-one", "distinct predecessor history one"),
+		newPredecessor("held", "distinct predecessor history held"),
+	}
+	ids := []string{predecessors[0].id, predecessors[1].id}
+	heldID := predecessors[2].id
+	var ignored any
+	if err := client.Request(ctx, "thread/unsubscribe", map[string]any{"threadId": heldID}, &ignored); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		loaded, err := client.LoadedThreadIDs(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, id := range loaded {
+			found = found || id == heldID
+		}
+		if !found {
+			break
+		}
+		if ctx.Err() != nil {
+			t.Fatal(ctx.Err())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	heldQueue := make([]codex.QueueEntry, 0, 2)
+	for i, text := range []string{"held upgrade request first", "held upgrade request second"} {
+		entry, err := client.Queue(ctx, heldID, text, fmt.Sprintf("native-reporting-held-%d", i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		heldQueue = append(heldQueue, entry)
+	}
+	requireHeldQueue := func() {
+		t.Helper()
+		queue, err := client.ListQueue(ctx, heldID)
+		if err != nil || !reflect.DeepEqual(queue, heldQueue) {
+			t.Fatalf("held queue identity/order changed: %+v want %+v: %v", queue, heldQueue, err)
+		}
+		loaded, err := client.LoadedThreadIDs(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range loaded {
+			if id == heldID {
+				t.Fatalf("held queue thread was loaded: %v", loaded)
+			}
+		}
+	}
+	requireFork := func(id string, parent predecessorState) {
+		t.Helper()
+		metadata, err := client.ReadThreadMetadata(ctx, id, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if metadata.ID != id || metadata.Cwd != root || metadata.ForkedFromID != parent.id {
+			t.Fatalf("fork identity/history parent changed: %+v", metadata)
+		}
+		var response struct {
+			Thread struct {
+				Model, ModelProvider, ReasoningEffort string
+			} `json:"thread"`
+		}
+		if err := client.Request(ctx, "thread/read", map[string]any{"threadId": id, "excludeTurns": true}, &response); err != nil {
+			t.Fatal(err)
+		}
+		if response.Thread.Model != parent.settings.Model || response.Thread.ModelProvider != parent.settings.ModelProvider || response.Thread.ReasoningEffort != parent.settings.ReasoningEffort {
+			t.Fatalf("fork did not retain predecessor settings: %+v", response.Thread)
+		}
+		requireHistory(id, parent.text)
+	}
+	requireHeldQueue()
 	// Warm members were materialized before the reporting server existed.
 	for i, id := range ids {
 		slug := fmt.Sprintf("session-%d", i)
@@ -306,9 +587,13 @@ func TestNativeWorkspaceReportingWarmUpgrade(t *testing.T) {
 		}
 	}
 	stop()
-	start(true)
+	start(native, home, true)
+	for _, predecessor := range predecessors {
+		requirePredecessor(predecessor)
+	}
+	requireHeldQueue()
 	for _, id := range ids {
-		if _, err := client.ResumeThreadWithSettings(ctx, id, root, map[string]string{}, settings); err != nil {
+		if _, err := client.ResumeThreadWithSettings(ctx, id, root, map[string]string{}, resumeSettings); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -359,9 +644,13 @@ func TestNativeWorkspaceReportingWarmUpgrade(t *testing.T) {
 	// A forged _meta is overwritten by native; duplicate ID gets the same receipt
 	// and does not produce another host message. Reconnect resumes a warm member.
 	client.Close()
-	client = codex.NewWithOptions(socket, codex.ClientOptions{PreserveThreadInstructionsOnResume: true})
+	client = newClient()
+	for _, predecessor := range predecessors {
+		requirePredecessor(predecessor)
+	}
+	requireHeldQueue()
 	for i, id := range ids {
-		if _, err := client.ResumeThreadWithSettings(ctx, id, root, map[string]string{}, settings); err != nil {
+		if _, err := client.ResumeThreadWithSettings(ctx, id, root, map[string]string{}, resumeSettings); err != nil {
 			t.Fatal(err)
 		}
 		var result map[string]any
@@ -375,9 +664,13 @@ func TestNativeWorkspaceReportingWarmUpgrade(t *testing.T) {
 	}
 	check(2)
 	stop()
-	start(true)
+	start(native, home, true)
+	for _, predecessor := range predecessors {
+		requirePredecessor(predecessor)
+	}
+	requireHeldQueue()
 	for i, id := range ids {
-		if _, err := client.ResumeThreadWithSettings(ctx, id, root, map[string]string{}, settings); err != nil {
+		if _, err := client.ResumeThreadWithSettings(ctx, id, root, map[string]string{}, resumeSettings); err != nil {
 			t.Fatal(err)
 		}
 		seed(id, "send-report "+strings.Repeat(strconv.Itoa(i+1), 32))
@@ -390,10 +683,11 @@ func TestNativeWorkspaceReportingWarmUpgrade(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fork, err := client.ForkThread(ctx, ids[0], root, map[string]string{}, settings)
+	fork, err := client.ForkThread(ctx, ids[0], root, map[string]string{}, resumeSettings)
 	if err != nil {
 		t.Fatal(err)
 	}
+	requireFork(fork, predecessors[0])
 	for i, id := range []string{fresh, fork} {
 		slug := fmt.Sprintf("new-%d", i)
 		dir := filepath.Join(root, "work", slug)
@@ -424,4 +718,42 @@ func TestNativeWorkspaceReportingWarmUpgrade(t *testing.T) {
 		}
 	}
 	check(4)
+	// Prove the fork, predecessor receipts/history/settings and held queue again
+	// after a second 0.174 process start, before supplying any saved settings.
+	stop()
+	start(native, home, true)
+	for _, predecessor := range predecessors {
+		requirePredecessor(predecessor)
+	}
+	requireHeldQueue()
+	requireFork(fork, predecessors[0])
+
+	// An old-reader probe uses a full disposable snapshot. It can establish
+	// readability only; the upgraded writer's home is never reopened by 0.172.
+	stop()
+	readerHome := filepath.Join(root, "old-reader-snapshot")
+	if err := os.Mkdir(readerHome, 0700); err != nil {
+		t.Fatal(err)
+	}
+	copySnapshot := exec.Command("cp", "-a", home+"/.", readerHome)
+	if output, err := copySnapshot.CombinedOutput(); err != nil {
+		t.Fatalf("copy full old-reader snapshot: %v %s", err, output)
+	}
+	readerReceipts := filepath.Join(root, "old-reader-client-receipts")
+	if err := os.Mkdir(readerReceipts, 0700); err != nil {
+		t.Fatal(err)
+	}
+	copyReceipts := exec.Command("cp", "-a", receipts+"/.", readerReceipts)
+	if output, err := copyReceipts.CombinedOutput(); err != nil {
+		t.Fatalf("copy full old-reader client receipt snapshot: %v %s", err, output)
+	}
+	clientReceiptRoot = readerReceipts
+	start(previousNative, readerHome, false)
+	if _, err := client.ResumeThreadWithSettings(ctx, ids[0], root, map[string]string{}, resumeSettings); err != nil {
+		t.Fatal("retained 0.172 reader could not resume the upgraded snapshot", err)
+	}
+	if state, err := client.ReadTurnState(ctx, ids[0]); err != nil || state.Status == "" {
+		t.Fatal("retained 0.172 reader could not read the upgraded snapshot", state, err)
+	}
+	stop()
 }

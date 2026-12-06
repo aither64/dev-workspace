@@ -14,7 +14,7 @@ System configurations can pass their selected Codex output to the same helper.
 Each consumer supplies its own `pkgs`, so equal Codex versions can have different
 dependency closures.
 
-The pinned Numtide `llm-agents.nix` input selects Codex 0.172.0. Its
+The pinned Numtide `llm-agents.nix` input selects Codex 0.174.0. Its
 `packages.x86_64-linux.codex` is consumed unchanged, including its own nixpkgs,
 source, patches, Cargo dependencies and V8 inputs. The workspace's
 `packages.x86_64-linux.codex-native` exposes that exact raw derivation for the
@@ -71,37 +71,45 @@ The package has these paths:
 bin/codex
 bin/codex-code-mode-host
 bin/codex-exec-server             only when supplied by the input
-bin/logs_client
+bin/logs_client                   only when supplied by the input
 share/                           upstream shell completions
 libexec/codex/
   codex-package.json
   bin/codex                      native executable
   bin/codex-code-mode-host        native executable
   bin/codex-exec-server           optional native executable
-  bin/logs_client                 native executable
+  bin/logs_client                 optional native executable
   codex-path/rg
   codex-resources/bwrap
 ```
 
 The public Codex launcher forwards arguments to this output's native entrypoint
 and puts bubblewrap on `PATH`. The helper commands and completions keep their
-existing public interfaces. Missing required executables fail assembly.
+existing public interfaces. Missing required `codex` or
+`codex-code-mode-host` executables fail assembly.
 The standalone `codex-exec-server` is an input capability, independent of version.
-Codex 0.172.0 also supplies `codex exec-server` through the main CLI; its daemon
+Codex 0.174.0 also supplies `codex exec-server` through the main CLI; its daemon
 and local execution do not require the separate executable. Assembly preserves
 one when actually supplied. An input manifest declaring it must use the exact
 `bin/codex-exec-server` path and supply an executable there; missing,
 nonexecutable or unsafe declarations refuse assembly. No shim is synthesized.
 Retained packages with the standalone executable keep that interface.
+`logs_client` is also an optional input capability. When present, it must be an
+executable regular-file target and is copied byte-for-byte to both runtime and
+public paths. An input manifest may declare only `logsClient = "bin/logs_client"`;
+missing, nonexecutable, dangling or unsafe declarations refuse assembly. When
+the input omits the capability, both paths and the manifest field are absent.
+The helper never borrows an older binary or synthesizes a replacement.
 
 The manifest contains `layoutVersion = 1`, the input's `version`, the host Rust
 `target`, `variant = "codex"`, `entrypoint = "bin/codex"`,
 `resourcesDir = "codex-resources"` and `pathDir = "codex-path"`. When the input
 supplies the standalone executable it also contains
 `execServer = "bin/codex-exec-server"`; otherwise both the optional executable
-and field are absent. This follows the optional input capability rather than a
-version threshold. See
-the [upstream package layout](https://github.com/openai/codex/blob/rust-v0.172.0/scripts/codex_package/README.md).
+and field are absent. A supplied log client similarly adds
+`logsClient = "bin/logs_client"`. These fields follow input capabilities rather
+than version thresholds. See
+the [upstream package layout](https://github.com/openai/codex/blob/rust-v0.174.0/scripts/codex_package/README.md).
 
 The runtime root retains resources supplied by the input. File and directory
 links are dereferenced during copying; no symlinks remain anywhere below
@@ -169,9 +177,10 @@ required executable. Native daemon startup and persisted-state compatibility
 need separate probes with a private disposable `CODEX_HOME`.
 
 `checks.x86_64-linux.codex-package-fixture` exercises the same assembly script
-without compiling Codex. It covers retained older layouts and both 0.172 layouts
-with linked fixtures, compares copied executable and resource bytes, and rejects
-missing required helpers and inconsistent or unsafe standalone declarations.
+without compiling Codex. It covers retained older layouts, optional log-client
+present/absent cases and standalone exec-server cases with linked fixtures. It
+compares copied executable and resource bytes and rejects missing required
+executables, malformed optional declarations and dangling or nonexecutable targets.
 It does not replace the actual-package ELF, version and completion comparisons,
 or the native startup, daemon and retained-state compatibility checks.
 
@@ -196,7 +205,7 @@ any changed invocation require idle sessions; see
 ## Session naming release boundary
 
 The portal's session namer uses a portal-owned, naming-only App Server with
-exact Codex 0.172.0 and `gpt-6-luna`/`high` through codex-web's
+exact Codex 0.174.0 and `gpt-6-luna`/`high` through codex-web's
 `RunPromptedEphemeralTurn`. The package installs codex-web's derived Luna catalog
 as `share/workspace-portal/codex-models.json`. The
 [preparation contract](session-preparations.md#naming-and-reservation) defines
@@ -215,15 +224,15 @@ trusted serving-instance policy. CodeModeOnly models are unsupported because
 yielded cells can survive completed turns without a supported scoped stop/join
 operation. Codex-web's strict `RunEphemeralTurn` API retains its separate
 supported 0.163 contract. Earlier 0.163/0.164/0.165 callers retain their original
-catalogs. The selected 0.172 resource is `ephemeral_luna_models_0172.json`,
+catalogs. The selected 0.174 runtime reuses `ephemeral_luna_models_0172.json`,
 62,432 bytes, SHA-256
 `8e13505e9735049a6fd25579d30525bb8c3a1d016b00d9a0cdf98d804fa579b8`.
-It preserves upstream 0.172 Luna metadata with the three utility transformations
+Its bytes match upstream 0.174 and preserve its Luna metadata with the three utility transformations
 defined in the preparation contract. The catalog hash does not identify the
 executable's version or establish native tool isolation.
 
 Naming startup also requires the ordinary App Server version supplied by the
-host through `--codex-version` to be exactly `0.172.0`. A missing or mismatched
+host through `--codex-version` to be exactly `0.174.0`. A missing or mismatched
 version leaves naming unavailable without running the bundled executable,
 including its version probe. This prevents different native versions from
 writing the shared Codex home during the supported
@@ -231,10 +240,17 @@ writing the shared Codex home during the supported
 The child's own exact-version probe remains required.
 
 Each managed native fixture applies to its recorded executable hash, source,
-catalog and version. A retained 0.165 fixture cannot certify 0.172. When updating
+catalog and version. A retained older fixture cannot certify 0.174. When updating
 a fixture, bind all four identities to the measured selected package and review
 the complete change before native verification. An official reference artifact
 cannot substitute for the selected numtide package.
+
+The tagged reporting/state-upgrade fixture takes the exact 0.174 executable in
+`LIVE_SWITCH_CODEX` and the retained exact 0.172 executable in
+`LIVE_SWITCH_PREVIOUS_CODEX`. It creates messages, settings and thread identities
+with 0.172, then resumes and forks them with 0.174 one native process at a time.
+Its old-reader check runs only on a full disposable snapshot taken after the
+upgrade; it establishes readability, not downgrade write safety.
 
 Before enabling a candidate deployment, run the codex-web protocol corpus and
 fixed restriction-key/type validator against that candidate's App Server schema,
