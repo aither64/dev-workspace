@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -104,16 +105,33 @@ func TestNativeReportingHelper(t *testing.T) {
 	os.Exit(0)
 }
 
-func TestNativeWorkspaceReportingWarmUpgrade(t *testing.T) {
-	native := os.Getenv("LIVE_SWITCH_CODEX")
-	if !filepath.IsAbs(native) {
-		t.Fatal("LIVE_SWITCH_CODEX must select pinned native")
+func nativeReportingRequireBinary(t *testing.T, path, version, digest string) {
+	t.Helper()
+	if !filepath.IsAbs(path) {
+		t.Fatal("state-upgrade fixture requires absolute native paths")
 	}
-	version, err := exec.Command(native, "--version").Output()
+	file, err := os.Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("native %s", bytes.TrimSpace(version))
+	hash := sha256.New()
+	_, copyErr := io.Copy(hash, file)
+	closeErr := file.Close()
+	if copyErr != nil || closeErr != nil || fmt.Sprintf("%x", hash.Sum(nil)) != digest {
+		t.Fatal("state-upgrade fixture native identity mismatch")
+	}
+	output, err := exec.Command(path, "--version").Output()
+	if err != nil || string(output) != "codex-cli "+version+"\n" {
+		t.Fatal("state-upgrade fixture native version mismatch", err)
+	}
+}
+
+func TestNativeWorkspaceReportingStateUpgrade(t *testing.T) {
+	native := os.Getenv("LIVE_SWITCH_CODEX")
+	previousNative := os.Getenv("LIVE_SWITCH_PREVIOUS_CODEX")
+	nativeReportingRequireBinary(t, native, "0.174.0", "76b6b93cf41c2733651133b109914e6cccb80a5e782564ee26e7c39e7590a186")
+	nativeReportingRequireBinary(t, previousNative, "0.172.0", "7b396f7f81860a63bf7da45a67328b3ba61c9796f38efd05ba8ce8738c201dbe")
+	t.Log("native state upgrade 0.172.0 -> 0.174.0")
 	root := t.TempDir()
 	home := filepath.Join(root, "home")
 	state := filepath.Join(root, "state")
@@ -223,7 +241,7 @@ func TestNativeWorkspaceReportingWarmUpgrade(t *testing.T) {
 		}
 	}
 	defer stop()
-	start := func(reporting bool) {
+	start := func(selectedNative, selectedHome string, reporting bool) {
 		t.Helper()
 		os.Remove(socket)
 		argv := []string{}
@@ -237,8 +255,8 @@ func TestNativeWorkspaceReportingWarmUpgrade(t *testing.T) {
 			reportingArgv = append([]string(nil), argv...)
 		}
 		argv = append(argv, "app-server", "--listen", "unix://"+socket)
-		daemon = exec.CommandContext(ctx, native, argv...)
-		daemon.Env = []string{"HOME=" + root, "CODEX_HOME=" + home, "PATH=" + os.Getenv("PATH"), "OPENAI_API_KEY=synthetic-only"}
+		daemon = exec.CommandContext(ctx, selectedNative, argv...)
+		daemon.Env = []string{"HOME=" + root, "CODEX_HOME=" + selectedHome, "PATH=" + os.Getenv("PATH"), "OPENAI_API_KEY=synthetic-only"}
 		daemon.Dir = root
 		daemon.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		daemon.Stdout = log
@@ -257,7 +275,7 @@ func TestNativeWorkspaceReportingWarmUpgrade(t *testing.T) {
 		}
 		client = codex.NewWithOptions(socket, codex.ClientOptions{PreserveThreadInstructionsOnResume: true})
 	}
-	start(false)
+	start(previousNative, home, false)
 	settings := codex.ThreadSettings{Model: "gpt-5.5", ReasoningEffort: "low", Policy: codex.ThreadPolicy{Sandbox: "read-only"}}
 	store, err := teamruntime.NewStore(state, root)
 	if err != nil {
@@ -306,7 +324,7 @@ func TestNativeWorkspaceReportingWarmUpgrade(t *testing.T) {
 		}
 	}
 	stop()
-	start(true)
+	start(native, home, true)
 	for _, id := range ids {
 		if _, err := client.ResumeThreadWithSettings(ctx, id, root, map[string]string{}, settings); err != nil {
 			t.Fatal(err)
@@ -375,7 +393,7 @@ func TestNativeWorkspaceReportingWarmUpgrade(t *testing.T) {
 	}
 	check(2)
 	stop()
-	start(true)
+	start(native, home, true)
 	for i, id := range ids {
 		if _, err := client.ResumeThreadWithSettings(ctx, id, root, map[string]string{}, settings); err != nil {
 			t.Fatal(err)
@@ -424,4 +442,24 @@ func TestNativeWorkspaceReportingWarmUpgrade(t *testing.T) {
 		}
 	}
 	check(4)
+
+	// An old-reader probe uses a full disposable snapshot. It can establish
+	// readability only; the upgraded writer's home is never reopened by 0.172.
+	stop()
+	readerHome := filepath.Join(root, "old-reader-snapshot")
+	if err := os.Mkdir(readerHome, 0700); err != nil {
+		t.Fatal(err)
+	}
+	copySnapshot := exec.Command("cp", "-a", home+"/.", readerHome)
+	if output, err := copySnapshot.CombinedOutput(); err != nil {
+		t.Fatalf("copy full old-reader snapshot: %v %s", err, output)
+	}
+	start(previousNative, readerHome, false)
+	if _, err := client.ResumeThreadWithSettings(ctx, ids[0], root, map[string]string{}, settings); err != nil {
+		t.Fatal("retained 0.172 reader could not resume the upgraded snapshot", err)
+	}
+	if state, err := client.ReadTurnState(ctx, ids[0]); err != nil || state.Status == "" {
+		t.Fatal("retained 0.172 reader could not read the upgraded snapshot", state, err)
+	}
+	stop()
 }

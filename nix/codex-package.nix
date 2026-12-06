@@ -11,10 +11,9 @@
 { pkgs, codex }:
 let
   inherit (pkgs) lib;
-  executables = [
+  requiredExecutables = [
     "codex"
     "codex-code-mode-host"
-    "logs_client"
   ];
   manifest = pkgs.writeText "codex-package.json" (
     builtins.toJSON ({
@@ -39,24 +38,33 @@ let
       fi
     }
 
-    for executable in ${lib.escapeShellArgs executables}; do
+    for executable in ${lib.escapeShellArgs requiredExecutables}; do
       require_executable "$source/bin/$executable"
     done
-    # The CLI provides `codex exec-server`; a standalone executable is optional.
-    # An advertised standalone path must still identify the real executable.
+    # Optional helper declarations must name their exact conventional paths.
+    # Undeclared files are still preserved as input capabilities.
     has_exec_server=false
+    has_logs_client=false
     if [ -e "$source/codex-package.json" ] || [ -L "$source/codex-package.json" ]; then
       if ! ${pkgs.jq}/bin/jq -e '
-        type == "object" and ((has("execServer") | not) or .execServer == "bin/codex-exec-server")
+        type == "object" and
+        ((has("execServer") | not) or .execServer == "bin/codex-exec-server") and
+        ((has("logsClient") | not) or .logsClient == "bin/logs_client")
       ' "$source/codex-package.json" >/dev/null; then
-        echo "codex-package: invalid execServer declaration" >&2
+        echo "codex-package: invalid optional executable declaration" >&2
         exit 1
       fi
       has_exec_server=$(${pkgs.jq}/bin/jq -r 'has("execServer")' "$source/codex-package.json")
+      has_logs_client=$(${pkgs.jq}/bin/jq -r 'has("logsClient")' "$source/codex-package.json")
     fi
+    # The CLI provides `codex exec-server`; a standalone executable is optional.
     if [ "$has_exec_server" = true ] || [ -e "$source/bin/codex-exec-server" ] || [ -L "$source/bin/codex-exec-server" ]; then
       require_executable "$source/bin/codex-exec-server"
       has_exec_server=true
+    fi
+    if [ "$has_logs_client" = true ] || [ -e "$source/bin/logs_client" ] || [ -L "$source/bin/logs_client" ]; then
+      require_executable "$source/bin/logs_client"
+      has_logs_client=true
     fi
     require_executable ${pkgs.ripgrep}/bin/rg
     ${lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
@@ -73,8 +81,10 @@ let
       cp -L --remove-destination ${pkgs.bubblewrap}/bin/bwrap "$runtime/codex-resources/bwrap"
     ''}
     rm -f "$runtime/codex-package.json"
-    ${pkgs.jq}/bin/jq --argjson hasExecServer "$has_exec_server" '
+    ${pkgs.jq}/bin/jq --argjson hasExecServer "$has_exec_server" \
+      --argjson hasLogsClient "$has_logs_client" '
       . + (if $hasExecServer then {execServer: "bin/codex-exec-server"} else {} end)
+        + (if $hasLogsClient then {logsClient: "bin/logs_client"} else {} end)
     ' ${manifest} > "$runtime/codex-package.json"
     if [ -n "$(find "$runtime" -type l -print -quit)" ]; then
       echo "codex-package: runtime root still contains a symlink" >&2
@@ -85,9 +95,10 @@ let
       ${lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
         --prefix PATH : ${lib.makeBinPath [ pkgs.bubblewrap ]}
       ''}
-    for executable in ${lib.escapeShellArgs (lib.tail executables)}; do
-      ln -s "$runtime/bin/$executable" "$out/bin/$executable"
-    done
+    ln -s "$runtime/bin/codex-code-mode-host" "$out/bin/codex-code-mode-host"
+    if [ "$has_logs_client" = true ]; then
+      ln -s "$runtime/bin/logs_client" "$out/bin/logs_client"
+    fi
     if [ "$has_exec_server" = true ]; then
       ln -s "$runtime/bin/codex-exec-server" "$out/bin/codex-exec-server"
     fi

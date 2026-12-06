@@ -48,16 +48,19 @@ consumer. A new manifest or closed upstream issue alone does not remove it.
 Treat the standalone `codex-exec-server` as an actual optional input capability,
 not a version requirement. Preserve a supplied executable and manifest field;
 omit both when absent, and reject a declared missing/nonexecutable or unsafe
-path. Codex 0.172 provides `codex exec-server` in its main CLI; do not compile a
+path. Current Codex provides `codex exec-server` in its main CLI; do not compile a
 different native package or synthesize a shim just to add the standalone path.
-Keep the required main/code-mode/log helpers, native bytes/ELF, completions,
+Keep the required main and code-mode executables. Treat `logs_client` as an
+optional input capability: preserve and validate it byte-for-byte when supplied,
+omit its paths and manifest field when absent, and reject malformed declarations.
+Keep native bytes/ELF, completions,
 materialized resources and original package reference retention checks.
 
 Update naming's exact native version/source prerequisites, model catalog hash
 and byte-length assertions, and actual-binary fixtures together. Preserve old
-version fixtures that test retained installations. For the 0.172 selection,
-require the ordinary host version to be exactly 0.172.0 before executing even
-the bundled version probe. Require the probe to return exactly 0.172.0 as well.
+version fixtures that test retained installations. For the selected release,
+require the ordinary host version to match exactly before executing even the
+bundled version probe. Require the probe to return that exact version as well.
 Select `ephemeral_luna_models_0172.json`, 62,432 bytes, SHA-256
 `8e13505e9735049a6fd25579d30525bb8c3a1d016b00d9a0cdf98d804fa579b8`, at child
 startup and preserve the immutable-file and `cmp` checks. Keep the local-only

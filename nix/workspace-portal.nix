@@ -369,7 +369,7 @@ buildGoModule ({
 
   inherit src doCheck;
   modRoot = "portal";
-  vendorHash = "sha256-KLE3CVGYWHUry24aolViFamEBalrFGcEy8gqD4d+udY=";
+  vendorHash = "sha256-vttur6/oNgjCO+HVRbXCgpoZEdBsD4SDK/Xxy6DLXfA=";
 
   postPatch = ''
     expected=${lib.escapeShellArg codexWebVersion}
@@ -617,7 +617,7 @@ buildGoModule ({
     cmp ${codexModelCatalog} "$out/share/workspace-portal/codex-models.json"
     test "$(sha256sum "$out/share/workspace-portal/codex-models.json" | cut -d' ' -f1)" = 8e13505e9735049a6fd25579d30525bb8c3a1d016b00d9a0cdf98d804fa579b8
     test "$(wc -c < "$out/share/workspace-portal/codex-models.json")" -eq 62432
-    test "$("$out/libexec/codex/libexec/codex/bin/codex" --version)" = "codex-cli 0.172.0"
+    test "$("$out/libexec/codex/libexec/codex/bin/codex" --version)" = "codex-cli 0.174.0"
     mkdir -p "$TMPDIR/agent-team-state" "$TMPDIR/agent-team-workspace"
     printf '{"schema":1}\n' | ${coreutils}/bin/env -i PATH=/empty HOME="$TMPDIR" \
       "$out/bin/workspace-portal" agent-teams registration \
