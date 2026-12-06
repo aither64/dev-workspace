@@ -333,7 +333,7 @@ func (s *Server) readProviderMemberCounts(ctx context.Context, slug, identity st
 	if err != nil {
 		return invalidate("identity_changed")
 	}
-	if summary.Archived || summary.Lifecycle == "archived" || summary.Codex.ThreadID == "" || summary.Backend != nil || summary.Codex.BindingSchema < 3 {
+	if summary.Archived || summary.Lifecycle == "archived" || summary.Codex.ThreadID == "" || summary.Backend != nil {
 		s.providerCountsCache.invalidate(key)
 		return &providerMemberCountsView{Session: slug, Identity: identity, State: "unsupported", Reason: "unsupported_scope"}, false
 	}

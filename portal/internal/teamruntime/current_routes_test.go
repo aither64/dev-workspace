@@ -3,12 +3,14 @@ package teamruntime
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
+	"github.com/aither64/dev-workspace/portal/internal/session"
 )
 
 func TestCurrentRouteReadFreshAndExplicitOriginal(t *testing.T) {
@@ -244,5 +246,224 @@ func TestCurrentProviderMemberCounts(t *testing.T) {
 	got, err = store.CurrentProviderMemberCounts("bound", "origin-root")
 	if err != nil || got.Counts["openai"] != 1 || got.RosterRevision != 0 {
 		t.Fatalf("solo count = %#v, %v", got, err)
+	}
+}
+
+func legacyProviderCountsFixture(t *testing.T, store *Store, members int) (string, string) {
+	t.Helper()
+	statePath, authorityPath := boundReportingFixture(t, store)
+	catalogPath := os.Getenv("DEV_WORKSPACES_CODEX_PROVIDERS")
+	if err := os.WriteFile(catalogPath, []byte(`{"schema":1,"initialProvider":"openai","providers":[{"id":"openai","label":"OpenAI","kind":"subscription"},{"id":"other","label":"Other","kind":"codex-lb","baseURL":"https://example.test/v1","tokenFile":"/run/other-token"}]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var authority session.RuntimeAuthority
+	data, err := os.ReadFile(authorityPath)
+	if err != nil || json.Unmarshal(data, &authority) != nil {
+		t.Fatal("read authority", err)
+	}
+	authority.Schema, authority.CodexActiveThreadID, authority.CodexBindingRevision = 1, "", 0
+	data, err = json.Marshal(authority)
+	if err != nil {
+		t.Fatal("write authority", err)
+	}
+	if err := os.WriteFile(authorityPath, data, 0600); err != nil {
+		t.Fatal("write authority", err)
+	}
+	manifest := fmt.Sprintf("schema: 1\nslug: bound\nrepositories: []\ncreation:\n  state: ready\n  initial_goal_sent: true\ncodex:\n  thread_id: origin-root\n  socket_path: %s\n  client_version: 0.172.0\n", authority.CodexSocketPath)
+	if err := os.WriteFile(filepath.Join(store.workspace, "work", "bound", "portal.yml"), []byte(manifest), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var state codexproviders.State
+	data, err = os.ReadFile(statePath)
+	if err != nil || json.Unmarshal(data, &state) != nil {
+		t.Fatal("read state", err)
+	}
+	otherBinding := state.Bindings["bound"]
+	state.Schema = 4
+	state.Active = "openai"
+	state.Bindings = map[string]codexproviders.SessionBinding{"other-session": otherBinding}
+	state.Workers = map[string]codexproviders.WorkerSelection{}
+	state.Sessions = map[string]codexproviders.Selection{"bound": {Provider: "other", RootThreadID: "origin-root"}}
+	data, err = json.Marshal(state)
+	if err != nil {
+		t.Fatal("write state", err)
+	}
+	if err := os.WriteFile(statePath, data, 0600); err != nil {
+		t.Fatal("write state", err)
+	}
+	if members < 1 {
+		members = 1
+	}
+	_, err = store.Update(context.Background(), "bound", "origin-root", false, func(roster *Roster) error {
+		for i := 1; i < members; i++ {
+			roster.Members = append(roster.Members, Member{
+				Address: fmt.Sprintf("implementer%d", i), Role: "implementer", Thread: fmt.Sprintf("origin-member-%d", i),
+				State: "ready", AddedAt: roster.Members[0].AddedAt, Behavior: "implementer", Access: "workspace_write",
+				ProjectID: fmt.Sprintf("%08d-1111-4111-8111-111111111111", i+1), Index: uint64(i),
+			})
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return statePath, authorityPath
+}
+
+func TestCurrentProviderMemberCountsLegacyUnbound(t *testing.T) {
+	store, err := NewStore(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	statePath, authorityPath := legacyProviderCountsFixture(t, store, 8)
+	got, err := store.CurrentProviderMemberCounts("bound", "origin-root")
+	if err != nil || got.Counts["other"] != 9 || got.Counts["openai"] != 0 || len(got.Counts) != 1 || got.RosterRevision == 0 || got.BindingRevision != 0 || got.Incarnation == "" || got.legacyToken == "" {
+		t.Fatalf("legacy member counts = %#v, %v", got, err)
+	}
+	if err := store.ValidateCurrentProviderMemberCounts("bound", "origin-root", got); err != nil {
+		t.Fatal(err)
+	}
+	authorityData, err := os.ReadFile(authorityPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var authority session.RuntimeAuthority
+	if err := json.Unmarshal(authorityData, &authority); err != nil {
+		t.Fatal(err)
+	}
+	authority.TmuxIdentity = strings.Repeat("d", 64)
+	changedAuthority, _ := json.Marshal(authority)
+	if err := os.WriteFile(authorityPath, changedAuthority, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ValidateCurrentProviderMemberCounts("bound", "origin-root", got); err == nil {
+		t.Fatal("legacy authority change retained captured aggregate")
+	}
+	if err := os.WriteFile(authorityPath, authorityData, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	data, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var state codexproviders.State
+	if err := json.Unmarshal(data, &state); err != nil {
+		t.Fatal(err)
+	}
+	explicit := state
+	explicit.Sessions["bound"] = codexproviders.Selection{Provider: "openai", RootThreadID: "origin-root"}
+	data, _ = json.Marshal(explicit)
+	if err := os.WriteFile(statePath, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ValidateCurrentProviderMemberCounts("bound", "origin-root", got); err == nil {
+		t.Fatal("same-revision provider change retained legacy aggregate")
+	}
+	delete(explicit.Sessions, "bound")
+	data, _ = json.Marshal(explicit)
+	if err := os.WriteFile(statePath, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	inherited, err := store.CurrentProviderMemberCounts("bound", "origin-root")
+	if err != nil || inherited.Counts["openai"] != 9 || inherited.BindingRevision != 0 || inherited.legacyToken == got.legacyToken {
+		t.Fatalf("inherited legacy counts = %#v, %v", inherited, err)
+	}
+
+	_, err = store.Update(context.Background(), "bound", "origin-root", false, func(roster *Roster) error {
+		roster.Members = []Member{}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	solo, err := store.CurrentProviderMemberCounts("bound", "origin-root")
+	if err != nil || solo.Counts["openai"] != 1 || solo.RosterRevision == 0 {
+		t.Fatalf("explicit empty legacy roster = %#v, %v", solo, err)
+	}
+	emptyRoster, err := os.ReadFile(store.path("bound"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(store.path("bound")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CurrentProviderMemberCounts("bound", "origin-root"); err == nil {
+		t.Fatal("missing legacy roster accepted as an empty team")
+	}
+
+	if err := os.WriteFile(store.path("bound"), emptyRoster, 0600); err != nil {
+		t.Fatal(err)
+	}
+	partial := explicit
+	delete(partial.Sessions, "bound")
+	partial.Bindings = map[string]codexproviders.SessionBinding{"bound": state.Bindings["other-session"]}
+	data, _ = json.Marshal(partial)
+	if err := os.WriteFile(statePath, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CurrentProviderMemberCounts("bound", "origin-root"); err == nil {
+		t.Fatal("partial legacy binding projection was accepted")
+	}
+}
+
+func TestCurrentProviderMemberCountsLegacyUnboundRefusals(t *testing.T) {
+	for _, fault := range []string{"missing-state", "malformed-state", "state-root", "state-socket", "authority-origin", "catalog", "partial-binding"} {
+		t.Run(fault, func(t *testing.T) {
+			store, err := NewStore(t.TempDir(), t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			statePath, authorityPath := legacyProviderCountsFixture(t, store, 2)
+			switch fault {
+			case "missing-state":
+				err = os.Remove(statePath)
+			case "malformed-state":
+				err = os.WriteFile(statePath, []byte("{"), 0600)
+			case "state-root", "state-socket", "partial-binding":
+				data, readErr := os.ReadFile(statePath)
+				if readErr != nil {
+					t.Fatal(readErr)
+				}
+				var state codexproviders.State
+				if err := json.Unmarshal(data, &state); err != nil {
+					t.Fatal(err)
+				}
+				switch fault {
+				case "state-root":
+					state.Root += "-other"
+				case "state-socket":
+					state.Socket = "/run/other/app-server.sock"
+				case "partial-binding":
+					state.Bindings = map[string]codexproviders.SessionBinding{"bound": state.Bindings["other-session"]}
+				}
+				data, err = json.Marshal(state)
+				if err == nil {
+					err = os.WriteFile(statePath, data, 0600)
+				}
+			case "authority-origin":
+				data, readErr := os.ReadFile(authorityPath)
+				if readErr != nil {
+					t.Fatal(readErr)
+				}
+				var authority session.RuntimeAuthority
+				if err := json.Unmarshal(data, &authority); err != nil {
+					t.Fatal(err)
+				}
+				authority.CodexThreadID = "other-root"
+				data, err = json.Marshal(authority)
+				if err == nil {
+					err = os.WriteFile(authorityPath, data, 0600)
+				}
+			case "catalog":
+				err = os.WriteFile(os.Getenv("DEV_WORKSPACES_CODEX_PROVIDERS"), []byte("{}"), 0600)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, err := store.CurrentProviderMemberCounts("bound", "origin-root"); err == nil {
+				t.Fatalf("%s accepted legacy aggregate: %#v", fault, got)
+			}
+		})
 	}
 }

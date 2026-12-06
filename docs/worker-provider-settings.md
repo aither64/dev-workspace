@@ -42,6 +42,11 @@ An identity, route, provider or authority change clears it immediately, and a
 later busy response cannot restore it. The UI never infers a provider or zero
 count from partial data.
 
+Validated sessions that have not yet forked a worker use their committed
+session or inherited workspace provider route for this count. They do not need
+a binding marker, and this does not change the cache or authorize a provider
+action.
+
 After a reload, the portal can seed the sidebar from a bounded process cache.
 It first validates the cached aggregate against the current session, package,
 catalog, authority, binding and roster. A cold or rejected cache stays empty

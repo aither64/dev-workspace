@@ -444,6 +444,24 @@ test("validated page seed renders immediately and starts each raw provider read 
   preview.stop();
 });
 
+test("validated pre-fork member counts retain binding revision zero", async () => {
+  const {createProviderPreview}=await import(moduleURL);
+  const identity="a".repeat(64),generation="b".repeat(64);
+  const counts={session:"one",identity,state:"known",counts:{openai:0,pool:3},rosterRevision:"7",bindingRevision:"0",generation};
+  let answer={...catalog,session:"one",memberCounts:counts};
+  const preview=createProviderPreview({session:"one",memberSession:"one",memberIdentity:identity,
+    initial:answer,includeCards:true,onChange:()=>{},request:async url=>url.startsWith("/api/codex-providers")?
+      answer:{provider:{id:new URL(url,"http://fixture").searchParams.get("provider")},windows:[]}});
+  assert.equal(preview.state().memberCountsState,"known");
+  assert.deepEqual(preview.state().confirmedMemberCounts.counts,{openai:0,pool:3});
+  await preview.start();await preview.refresh();
+  assert.equal(preview.state().confirmedMemberCounts.bindingRevision,"0");
+  answer={...catalog,session:"one",memberCounts:{session:"one",identity,state:"unsupported",reason:"unsupported_scope"}};
+  await preview.refresh();
+  assert.equal(preview.state().memberCounts,null);assert.equal(preview.state().confirmedMemberCounts,null);
+  assert.equal(preview.state().memberCountsState,"unsupported");preview.stop();
+});
+
 test("provider summaries omit unknown values and retain exact reset qualifications", async () => {
   const {providerUsageSummary,providerResetSummary}=await import(moduleURL);
   assert.deepEqual(providerUsageSummary({windows:[]}),{known:false,text:"",label:"",urgency:""});

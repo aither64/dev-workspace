@@ -1656,7 +1656,7 @@ func (s *Server) sessionPage(w http.ResponseWriter, r *http.Request, slug string
 		}
 		data.Error += receipt.Phase
 	}
-	if pageBackend == agentbackend.Codex && summary.Codex.BindingSchema >= 3 {
+	if pageBackend == agentbackend.Codex {
 		data.ProviderOverviewJSON = s.providerOverviewJSON(r.Context(), summary.Slug, summary.ObservationIdentity)
 	}
 	s.render(w, "session", data)

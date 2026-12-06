@@ -744,6 +744,22 @@ func (store *Store) codexBindingState(summary *session.Summary) (*codexproviders
 	if summary.Codex.BindingSchema < 3 {
 		return nil, nil
 	}
+	return store.codexProviderState(summary)
+}
+
+// providerCountContext is the count-only legacy route reader. Unlike the
+// generic binding context, it validates committed provider state and runtime
+// authority before a session has acquired a binding marker.
+func (store *Store) providerCountContext(summary *session.Summary) (*codexproviders.State, session.RuntimeAuthority, error) {
+	state, err := store.codexProviderState(summary)
+	if err != nil {
+		return nil, session.RuntimeAuthority{}, err
+	}
+	authority, err := session.LoadRuntimeAuthority(filepath.Join(filepath.Dir(summary.Codex.SocketPath), "authority"), summary.Slug, store.workspace)
+	return state, authority, err
+}
+
+func (store *Store) codexProviderState(summary *session.Summary) (*codexproviders.State, error) {
 	socket := summary.Codex.SocketPath
 	name := filepath.Base(filepath.Dir(socket))
 	if !filepath.IsAbs(socket) || filepath.Clean(socket) != socket || filepath.Base(socket) != "app-server.sock" || !codexproviders.ValidID(name) {

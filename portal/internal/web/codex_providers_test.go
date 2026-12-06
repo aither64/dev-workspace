@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -384,15 +385,138 @@ func providerMemberCountsFullCaller(t testing.TB, members int) (*currentRouteFix
 	return fixture, identity
 }
 
+func providerMemberCountsLegacyFullCaller(t testing.TB, members int) (*currentRouteFixture, string) {
+	t.Helper()
+	fixture, _ := providerMemberCountsFullCaller(t, members)
+	binding := fixture.state.Bindings["bound"]
+	fixture.state.Schema = 4
+	fixture.state.Active = "openai"
+	fixture.state.Bindings = map[string]codexproviders.SessionBinding{"other-session": binding}
+	fixture.state.Workers = map[string]codexproviders.WorkerSelection{}
+	fixture.state.Sessions = map[string]codexproviders.Selection{"bound": {Provider: "pool", RootThreadID: "origin"}}
+	data, err := json.Marshal(fixture.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fixture.paths["binding"], data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	fixture.authority.Schema = 1
+	fixture.authority.CodexActiveThreadID = ""
+	fixture.authority.CodexBindingRevision = 0
+	data, err = json.Marshal(fixture.authority)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fixture.paths["authority"], data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	manifest := fmt.Sprintf("schema: 1\nslug: bound\nrepositories: []\ncreation:\n  state: ready\n  initial_goal_sent: true\ncodex:\n  thread_id: origin\n  socket_path: %s\n  client_version: 0.172.0\n", fixture.state.Socket)
+	if err := os.WriteFile(fixture.paths["manifest"], []byte(manifest), 0600); err != nil {
+		t.Fatal(err)
+	}
+	summary, err := session.Find(fixture.s.config.Workspace, "bound")
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity, err := session.ObservationIdentity(summary.Workspace, summary.Slug, filepath.Join(summary.Workspace, summary.Root, summary.Slug), summary.Codex.ThreadID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fixture, identity
+}
+
+func TestProviderMemberCountsLegacyUnboundCacheAndSeed(t *testing.T) {
+	fixture, identity := providerMemberCountsLegacyFullCaller(t, 8)
+	if seed := fixture.s.providerOverviewJSON(context.Background(), "bound", identity); seed != "" {
+		t.Fatalf("cold legacy overview produced a seed: %s", seed)
+	}
+	read := func() providerView {
+		response := httptest.NewRecorder()
+		path := "/api/codex-providers?session=bound&memberSession=bound&memberIdentity=" + identity
+		fixture.s.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
+		var view providerView
+		if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &view) != nil {
+			t.Fatalf("legacy member-count response = %d %s", response.Code, response.Body.String())
+		}
+		return view
+	}
+	view := read()
+	if view.MemberCounts == nil || view.MemberCounts.State != "known" || view.MemberCounts.Counts["pool"] != 9 || view.MemberCounts.Counts["openai"] != 0 || view.MemberCounts.BindingRevision != "0" || view.MemberCounts.RosterRevision == "" {
+		t.Fatalf("legacy member counts = %#v", view.MemberCounts)
+	}
+	store, err := teamruntime.NewStore(fixture.s.config.UserStateRoot, fixture.s.config.Workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release, err := store.TryLockOperation("bound")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := fixture.s.providerOverviewJSON(context.Background(), "bound", identity)
+	release()
+	var seeded providerView
+	if seed == "" || json.Unmarshal([]byte(seed), &seeded) != nil || seeded.MemberCounts == nil || seeded.MemberCounts.State != "known" || seeded.MemberCounts.Counts["pool"] != 9 || seeded.MemberCounts.BindingRevision != "0" {
+		t.Fatalf("validated legacy warm seed = %q", seed)
+	}
+
+	fixture.state.Sessions["bound"] = codexproviders.Selection{Provider: "openai", RootThreadID: "origin"}
+	data, err := json.Marshal(fixture.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fixture.paths["binding"], data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	release, err = store.TryLockOperation("bound")
+	if err != nil {
+		t.Fatal(err)
+	}
+	view = read()
+	release()
+	if view.MemberCounts == nil || view.MemberCounts.State != "unavailable" || view.MemberCounts.Reason != "route_changed" {
+		t.Fatalf("same-revision legacy route change = %#v", view.MemberCounts)
+	}
+	view = read()
+	if view.MemberCounts == nil || view.MemberCounts.State != "known" || view.MemberCounts.Counts["openai"] != 9 || view.MemberCounts.Counts["pool"] != 0 || view.MemberCounts.BindingRevision != "0" {
+		t.Fatalf("legacy route recovery = %#v", view.MemberCounts)
+	}
+
+	manifest := fmt.Sprintf("schema: 6\nslug: bound\nrepositories: []\ncodex:\n  thread_id: origin\n  socket_path: %s\n  client_version: 0.172.0\n  binding_schema: 3\n  binding_origin_schema: 1\n", fixture.state.Socket)
+	if err := os.WriteFile(fixture.paths["manifest"], []byte(manifest), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fixture.authority.Schema = 3
+	fixture.authority.CodexActiveThreadID = "root-child"
+	fixture.authority.CodexBindingRevision = fixture.state.BindingRevision
+	data, _ = json.Marshal(fixture.authority)
+	if err := os.WriteFile(fixture.paths["authority"], data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	counts, ok := fixture.s.cachedProviderMemberCounts(context.Background(), "bound", identity, view.Providers)
+	if ok || counts.State != "unavailable" || counts.Reason != "generation_changed" {
+		t.Fatalf("legacy-to-bound transition retained cache = %#v, ok=%t", counts, ok)
+	}
+}
+
 func readProviderMemberCounts(t testing.TB, fixture *currentRouteFixture, identity string, members int) providerView {
+	return readProviderMemberCountsExpected(t, fixture, identity, "openai", members)
+}
+
+func readProviderMemberCountsExpected(t testing.TB, fixture *currentRouteFixture, identity, provider string, members int) providerView {
 	t.Helper()
 	response := httptest.NewRecorder()
 	path := "/api/codex-providers?session=bound&memberSession=bound&memberIdentity=" + identity
 	fixture.s.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
 	var view providerView
 	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &view) != nil || view.MemberCounts == nil || view.MemberCounts.State != "known" ||
-		view.MemberCounts.Counts["openai"] != members+1 || view.MemberCounts.Counts["pool"] != 0 {
+		view.MemberCounts.Counts[provider] != members+1 || len(view.MemberCounts.Counts) != 2 {
 		t.Fatalf("full provider member-count response = %d %s", response.Code, response.Body.String())
+	}
+	for id, count := range view.MemberCounts.Counts {
+		if id != provider && count != 0 {
+			t.Fatalf("unexpected provider count %s=%d in %d %s", id, count, response.Code, response.Body.String())
+		}
 	}
 	return view
 }
@@ -433,6 +557,29 @@ func TestProviderMemberCountsFullCallerReadsStayConstant(t *testing.T) {
 				expected = counts
 			} else if !reflect.DeepEqual(counts, expected) {
 				t.Fatalf("file reads changed with member count: one=%v current=%v", expected, counts)
+			}
+		})
+	}
+	var legacyExpected map[string]int
+	for _, members := range []int{1, 47} {
+		t.Run("legacy-"+strconv.Itoa(members), func(t *testing.T) {
+			fixture, identity := providerMemberCountsLegacyFullCaller(t, members)
+			watch := watchRouteFiles(t, providerMemberCountWatchPaths(t, fixture))
+			watch.drain(t)
+			readProviderMemberCountsExpected(t, fixture, identity, "pool", members)
+			counts := watch.drain(t)
+			if fixture.observer.reads != 0 || counts["baseline"] != 0 || counts["display-writes"] != 0 || counts["recovery-writes"] != 0 {
+				t.Fatalf("legacy member-count GET gained native, history or persistence effects: native=%d counts=%v", fixture.observer.reads, counts)
+			}
+			for _, key := range []string{"roster", "binding", "authority", "catalog", "manifest"} {
+				if counts[key] == 0 {
+					t.Fatalf("legacy member-count GET did not exercise %s: %v", key, counts)
+				}
+			}
+			if legacyExpected == nil {
+				legacyExpected = counts
+			} else if !reflect.DeepEqual(counts, legacyExpected) {
+				t.Fatalf("legacy file reads changed with member count: one=%v current=%v", legacyExpected, counts)
 			}
 		})
 	}
