@@ -293,23 +293,47 @@ test("member-count invalidation fences a delayed catalog response and starts a f
   preview.stop();
 });
 
-test("hard scoped catalog refusal survives a late successful raw-limits read", async () => {
-  const {createProviderPreview}=await import(moduleURL);
-  const identity="a".repeat(64),generation="b".repeat(64);let catalogReads=0,limitReads=0,finishLimit;
-  const preview=createProviderPreview({session:"one",memberSession:"one",memberIdentity:identity,onChange:()=>{},request:url=>{
-    if(url.startsWith("/api/codex-providers")) {
-      if(catalogReads++===0)return Promise.resolve({...catalog,memberCounts:{session:"one",identity,state:"known",counts:{openai:1,pool:0},rosterRevision:"7",bindingRevision:"9",generation}});
-      return Promise.reject(Object.assign(Error("refused"),{status:403}));
-    }
-    if(limitReads++===0)return Promise.resolve({provider:{id:"openai"},canReset:true,accountScope:"a".repeat(64),windows:[]});
-    return new Promise(resolve=>{finishLimit=resolve;});
-  }});
-  await preview.refresh();assert.equal(preview.state().failed,false);
-  const lateLimit=preview.refreshProvider("openai",true);await tick();
-  await preview.refresh();assert.equal(preview.state().failed,true);
-  finishLimit({provider:{id:"openai"},canReset:true,accountScope:"a".repeat(64),windows:[]});await lateLimit;
-  assert.equal(preview.state().failed,true,"late raw success cleared the hard catalog refusal");
-  preview.stop();
+test("hard scoped catalog refusal stays latched through transient failure until a valid catalog", async t => {
+  const helpers=await import(moduleURL),{createResetCreditAction}=await import(pathToFileURL(__dirname+"/static/reset-credits.js"));
+  const source=readFileSync(__dirname+"/static/app.js","utf8"),start=source.indexOf("    const resetDetailContext = "),end=source.indexOf("    const content = ",start);
+  assert(start>0&&end>start);
+  for(const [name,transient] of [
+    ["timeout",()=>new DOMException("deadline","TimeoutError")],
+    ["server",()=>Object.assign(Error("temporary"),{status:503})],
+  ])await t.test(name,async()=>{
+    const identity="a".repeat(64),generation="b".repeat(64),providerCatalog={...catalog,default:"openai"};
+    const known={session:"one",identity,state:"known",counts:{openai:1,pool:0},rosterRevision:"7",bindingRevision:"9",generation};
+    const raw={provider:{id:"openai"},canReset:true,accountScope:"a".repeat(64),updatedAt:Date.now(),windows:[],rateLimitResetCredits:{availableCount:1,credits:[{id:"raw-credit",status:"available",resetType:"codexRateLimits",expiresAt:null}]}};
+    let catalogReads=0,limitReads=0,finishLimit;
+    const preview=helpers.createProviderPreview({session:"one",memberSession:"one",memberIdentity:identity,onChange:()=>{},request:url=>{
+      if(url.startsWith("/api/codex-providers")) {
+        catalogReads++;
+        if(catalogReads===1||catalogReads===4)return Promise.resolve({...providerCatalog,memberCounts:known});
+        if(catalogReads===2)return Promise.reject(Object.assign(Error("refused"),{status:403}));
+        return Promise.reject(transient());
+      }
+      if(limitReads++===0)return Promise.resolve(raw);
+      return new Promise(resolve=>{finishLimit=resolve;});
+    }});
+    await preview.refresh();assert.equal(preview.state().failed,false);
+    const lateLimit=preview.refreshProvider("openai",true);await tick();
+    await preview.refresh();assert.equal(preview.state().failed,true);
+    await preview.refresh();assert.equal(preview.state().failed,true,`${name} cleared the hard catalog refusal`);
+    finishLimit({...raw,updatedAt:Date.now()+1});await lateLimit;
+    assert.equal(preview.state().failed,true,`${name} allowed late raw success to clear the hard refusal`);
+
+    const node=()=>({children:[],textContent:"",listeners:{},append(...children){this.children.push(...children);},replaceChildren(...children){this.children=children;},addEventListener(type,fn){this.listeners[type]=fn;}});
+    const details=node(),posts=[],saved=[],prompts=[],records=new Map(),context={...helpers,details,dialog:{open:true},limitsPanel:{dataset:{nativeControls:"true"}},client:{isCurrentConversation:()=>true},conversationID:"one",currentThreadId:"thread-1",body:{dataset:{conversationScope:"original-worker",piGeneration:""}},limitsSnapshot:null,providers:preview,resetStatus:node(),resetFeedback(){},document:{createElement:node},renderLimitWindows(){},formatCreditBalance:()=>null,creditFormatter:new Intl.NumberFormat()};
+    const api=vm.runInNewContext(source.slice(start,end)+'\n({render:renderAccountDetails})',context);
+    context.resetAction=createResetCreditAction({request:async(path,options)=>{posts.push({path,body:JSON.parse(options.body)});return {outcome:"reset"};},store:{load:()=>[...records.values()],available:()=>true,store:value=>{saved.push(value);records.set(value.id,value);return true;},remove:id=>records.delete(id)},withLock:operation=>operation(),refresh:async()=>{},onChange:()=>api.render(),confirm:prompt=>{prompts.push(prompt);return true;},randomUUID:()=>"exact-attempt"});
+    api.render();const button=details.children.flatMap(child=>child.children||[]).concat(details.children).find(child=>child.textContent==="Use reset…");
+    assert(button);assert.equal(button.disabled,true);await button.listeners.click();await tick();
+    assert.deepEqual([prompts.length,saved.length,posts.length],[0,0,0],`${name} hard refusal admitted a reset`);
+    await preview.refresh();assert.equal(preview.state().failed,false,`${name} did not recover after a fresh valid catalog`);
+    api.render();const recovered=details.children.flatMap(child=>child.children||[]).concat(details.children).find(child=>child.textContent==="Use reset…");
+    assert(recovered);assert.equal(recovered.disabled,false);
+    preview.stop();
+  });
 });
 
 test("preview selection makes only reads and ignores an earlier provider response", async () => {

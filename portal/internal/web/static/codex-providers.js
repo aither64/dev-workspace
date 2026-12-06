@@ -151,7 +151,7 @@ export function createProviderPreview({request, onChange, session = "", memberSe
       } catch (error) {if (read.current() && countEpoch === memberCountsEpoch) {
         const retryable = Boolean(countScope && softCatalogFailure(error));
         const retainConfirmed = Boolean(retryable && confirmedMemberCounts);
-        catalogFailed = countScope ? !retryable : true;
+        if (!retryable) catalogFailed = true;
         if (!countScope) failed = true;
         if (countScope) {
           memberCountsState = "unavailable"; memberCountsFailed = true;
