@@ -176,13 +176,29 @@ func TestProviderMemberCountsOptionalScope(t *testing.T) {
 	response = read("/api/codex-providers?session=bound&memberSession=bound&memberIdentity=" + identity)
 	release()
 	view = providerView{}
-	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &view) != nil || view.MemberCounts == nil || view.MemberCounts.State != "unavailable" || view.MemberCounts.Reason != "busy" || view.Active != "openai" {
-		t.Fatalf("busy member count changed catalog response = %d %s", response.Code, response.Body.String())
+	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &view) != nil || view.MemberCounts == nil || view.MemberCounts.State != "known" || view.MemberCounts.Counts["openai"] != 2 || view.Active != "openai" {
+		t.Fatalf("validated warm member count waited for team admission = %d %s", response.Code, response.Body.String())
+	}
+	if _, err := store.Update(context.Background(), "bound", "origin", false, func(*teamruntime.Roster) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	release, err = store.TryLockOperation("bound")
+	if err != nil {
+		t.Fatal(err)
+	}
+	response = read("/api/codex-providers?session=bound&memberSession=bound&memberIdentity=" + identity)
+	release()
+	view = providerView{}
+	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &view) != nil || view.MemberCounts == nil || view.MemberCounts.State != "unavailable" || view.MemberCounts.Reason != "route_changed" || view.Active != "openai" {
+		t.Fatalf("changed warm member count bypassed cold admission = %d %s", response.Code, response.Body.String())
 	}
 	response = read("/api/codex-providers?session=bound&memberSession=bound&memberIdentity=" + identity)
 	view = providerView{}
 	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &view) != nil || view.MemberCounts == nil || view.MemberCounts.State != "known" || view.MemberCounts.Counts["openai"] != 2 {
 		t.Fatalf("released member count did not recover = %d %s", response.Code, response.Body.String())
+	}
+	if view.MemberCounts.ObservedAt == "" {
+		t.Fatal("known member count omitted its observation time")
 	}
 	canceled, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -205,6 +221,142 @@ func TestProviderMemberCountsOptionalScope(t *testing.T) {
 	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &view) != nil || view.MemberCounts == nil || view.MemberCounts.State != "unsupported" || view.MemberCounts.Reason != "unsupported_scope" {
 		t.Fatalf("archived member scope = %d %s", response.Code, response.Body.String())
 	}
+}
+
+func TestProviderMemberCountsWarmPageSeed(t *testing.T) {
+	fixture, identity := providerMemberCountsFullCaller(t, 3)
+	readProviderMemberCounts(t, fixture, identity, 3)
+	store, err := teamruntime.NewStore(fixture.s.config.UserStateRoot, fixture.s.config.Workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release, err := store.TryLockOperation("bound")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := fixture.s.providerOverviewJSON(context.Background(), "bound", identity)
+	release()
+	var view providerView
+	if seed == "" || json.Unmarshal([]byte(seed), &view) != nil || view.MemberCounts == nil || view.MemberCounts.State != "known" || view.MemberCounts.Counts["openai"] != 4 {
+		t.Fatalf("validated warm page seed = %q", seed)
+	}
+	if _, err := store.Update(context.Background(), "bound", "origin", false, func(*teamruntime.Roster) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	release, err = store.TryLockOperation("bound")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed = fixture.s.providerOverviewJSON(context.Background(), "bound", identity)
+	release()
+	if seed != "" {
+		t.Fatalf("changed cached aggregate seeded a page without cold admission: %s", seed)
+	}
+}
+
+func TestProviderOverviewSeedIsEscapedInSessionPage(t *testing.T) {
+	server := newTestServer(t)
+	response := httptest.NewRecorder()
+	server.render(response, "session", pageData{
+		Session: &session.Summary{Manifest: session.Manifest{Slug: "bound"}}, SessionBackend: "codex",
+		ProviderOverviewJSON: `{"providers":[{"id":"openai","label":"</div><script>private</script>"}]}`,
+	})
+	body := response.Body.String()
+	if response.Code != http.StatusOK || strings.Count(body, "data-provider-overview=") != 1 || strings.Contains(body, "<script>private</script>") || !strings.Contains(body, `data-provider-overview="{`) {
+		t.Fatalf("provider seed was missing or unescaped: %d %s", response.Code, body)
+	}
+}
+
+func TestProviderMemberCountsWarmCacheHardInvalidation(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		reason string
+		change func(*testing.T, *currentRouteFixture)
+	}{
+		{
+			name: "package", reason: "generation_changed",
+			change: func(t *testing.T, fixture *currentRouteFixture) { fixture.s.config.PackageRoot = t.TempDir() },
+		},
+		{
+			name: "observation", reason: "identity_changed",
+			change: func(t *testing.T, fixture *currentRouteFixture) {
+				directory := filepath.Join(fixture.s.config.Workspace, "work", "bound")
+				replacement := directory + ".previous"
+				if err := os.Rename(directory, replacement); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(directory, 0700); err != nil {
+					t.Fatal(err)
+				}
+				for _, name := range []string{"portal.yml", "plan.md", "state.md"} {
+					data, err := os.ReadFile(filepath.Join(replacement, name))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(directory, name), data, 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			},
+		},
+		{
+			name: "authority", reason: "route_changed",
+			change: func(t *testing.T, fixture *currentRouteFixture) {
+				fixture.authority.CodexBindingRevision++
+				data, err := json.Marshal(fixture.authority)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(fixture.paths["authority"], data, 0600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "roster-removed", reason: "route_changed",
+			change: func(t *testing.T, fixture *currentRouteFixture) {
+				if err := os.Remove(fixture.paths["roster"]); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "binding-malformed", reason: "generation_changed",
+			change: func(t *testing.T, fixture *currentRouteFixture) {
+				if err := os.WriteFile(fixture.paths["binding"], []byte("{"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fixture, identity := providerMemberCountsFullCaller(t, 3)
+			readProviderMemberCounts(t, fixture, identity, 3)
+			view, err := fixture.s.providerSessionView("bound")
+			if err != nil {
+				t.Fatal(err)
+			}
+			test.change(t, fixture)
+			counts, ok := fixture.s.cachedProviderMemberCounts(context.Background(), "bound", identity, view.Providers)
+			if ok || counts.State != "unavailable" || counts.Reason != test.reason {
+				t.Fatalf("changed warm aggregate = %#v, ok=%t", counts, ok)
+			}
+			key := providerMemberCountsCacheKey{workspace: fixture.s.config.Workspace, slug: "bound"}
+			if _, ok := fixture.s.providerCountsCache.lookup(key); ok {
+				t.Fatal("hard-invalidated aggregate remained cached")
+			}
+		})
+	}
+
+	t.Run("catalog-provider-set", func(t *testing.T) {
+		fixture, identity := providerMemberCountsFullCaller(t, 3)
+		readProviderMemberCounts(t, fixture, identity, 3)
+		providers := []codexproviders.PublicProvider{{ID: "openai"}, {ID: "pool"}, {ID: "other"}}
+		counts, ok := fixture.s.cachedProviderMemberCounts(context.Background(), "bound", identity, providers)
+		if ok || counts.Reason != "provider_changed" {
+			t.Fatalf("changed provider set = %#v, ok=%t", counts, ok)
+		}
+	})
 }
 
 func providerMemberCountsFullCaller(t testing.TB, members int) (*currentRouteFixture, string) {
@@ -314,6 +466,34 @@ func BenchmarkProviderMemberCountsFullCaller(b *testing.B) {
 				b.Fatal("member-count GET gained native, history or persistence effects", fixture.observer.reads, counts)
 			}
 		})
+	}
+}
+
+func BenchmarkProviderMemberCountsWarmPageSeed(b *testing.B) {
+	fixture, identity := providerMemberCountsFullCaller(b, 47)
+	readProviderMemberCounts(b, fixture, identity, 47)
+	watch := watchRouteFiles(b, providerMemberCountWatchPaths(b, fixture))
+	watch.drain(b)
+	counts := map[string]int{}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if seed := fixture.s.providerOverviewJSON(context.Background(), "bound", identity); seed == "" {
+			b.Fatal("validated warm cache did not seed the provider overview")
+		}
+		b.StopTimer()
+		for key, count := range watch.drain(b) {
+			counts[key] += count
+		}
+		b.StartTimer()
+	}
+	b.StopTimer()
+	for _, key := range []string{"roster", "binding", "authority", "catalog", "manifest", "contract", "baseline", "display-writes", "recovery-writes"} {
+		b.ReportMetric(float64(counts[key])/float64(b.N), key+"/op")
+	}
+	b.ReportMetric(float64(fixture.observer.reads)/float64(b.N), "native-reads/op")
+	if fixture.observer.reads != 0 || counts["baseline"] != 0 || counts["display-writes"] != 0 || counts["recovery-writes"] != 0 {
+		b.Fatal("warm seed gained native, history or persistence effects", fixture.observer.reads, counts)
 	}
 }
 

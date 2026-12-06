@@ -41,8 +41,8 @@ func TestBrowserAssetVersionsForRetryAndQuestionUI(t *testing.T) {
 		t.Fatalf("expected three provider helper imports, got %d", len(providerHelpers))
 	}
 	for _, helper := range providerHelpers {
-		if helper[1] != "10" {
-			t.Fatalf("provider helper import did not select v10: %s", helper[0])
+		if helper[1] != "11" {
+			t.Fatalf("provider helper import did not select v11: %s", helper[0])
 		}
 	}
 	session := read("templates/session.html")

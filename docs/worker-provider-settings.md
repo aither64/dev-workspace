@@ -35,14 +35,21 @@ has its own provider selection.
 The conversation's model picker uses that worker's applied provider. The session
 sidebar shows only providers that a complete authoritative count confirms are in
 use by current team members. Each visible provider can show its lowest reported
-remaining percentage and confirmed member count. The sidebar stays empty after a
-page reload until that count succeeds, and it hides the groups if a later result
-cannot be confirmed. It does not infer a provider or a zero count from partial
-data. Temporary count failures use the existing bounded retry schedule; the
-unknown groups stay hidden while the reader recovers. A green dot beside the
-provider name marks the applied provider for the member you are viewing; its
-tooltip reads **Selected member's provider**. If the
-member route cannot be verified, the UI does not guess.
+remaining percentage and confirmed member count. A temporary busy, timeout or
+network failure keeps the last confirmed groups visible while the existing
+bounded retry runs. The count is still marked as last confirmed, not current.
+An identity, route, provider or authority change clears it immediately, and a
+later busy response cannot restore it. The UI never infers a provider or zero
+count from partial data.
+
+After a reload, the portal can seed the sidebar from a bounded process cache.
+It first validates the cached aggregate against the current session, package,
+catalog, authority, binding and roster. A cold or rejected cache stays empty
+until the ordinary count read succeeds. The cache is discarded when the portal
+process restarts and is never used to authorize provider or reset actions. A
+green dot beside the provider name marks the applied provider for the member you
+are viewing; its tooltip reads **Selected member's provider**. If the member
+route cannot be verified, the UI does not guess.
 
 In the compact sidebar, the limits button opens the same provider overview at a
 readable width. The information button then opens the provider details dialog,

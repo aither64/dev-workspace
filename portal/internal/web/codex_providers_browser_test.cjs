@@ -293,10 +293,10 @@ test("session scope changes ignore an outstanding catalog for the old scope", as
 test("member counts keep their fixed scope and refuse stale or incomplete revisions", async () => {
   const {createProviderPreview}=await import(moduleURL);
   const identity="a".repeat(64), generation="b".repeat(64), calls=[];
-  let answer={...catalog,memberCounts:{session:"one",identity,state:"unavailable",reason:"busy"}};
+  let failure=null,answer={...catalog,memberCounts:{session:"one",identity,state:"unavailable",reason:"busy"}};
   const preview=createProviderPreview({session:"one",memberSession:"one",memberIdentity:identity,onChange:()=>{},request:async url=>{
     calls.push(url);
-    if(url.startsWith("/api/codex-providers"))return answer;
+    if(url.startsWith("/api/codex-providers")){if(failure)throw failure;return answer;}
     return {provider:{id:new URL(url,"http://fixture").searchParams.get("provider")},windows:[]};
   }});
   await preview.refresh();
@@ -306,20 +306,50 @@ test("member counts keep their fixed scope and refuse stale or incomplete revisi
   await preview.refresh();
   assert.deepEqual(preview.state().memberCounts.counts,{openai:1,pool:2});assert.equal(preview.state().memberCountsState,"known");
   answer={...catalog,memberCounts:{session:"one",identity,state:"unavailable",reason:"busy"}};
-  await preview.refresh();assert.equal(preview.state().memberCounts.counts.pool,2);assert.equal(preview.state().memberCountsState,"unavailable");assert.equal(preview.state().memberCountsFailed,true);
+  await preview.refresh();assert.equal(preview.state().memberCounts.counts.pool,2);assert.equal(preview.state().confirmedMemberCounts.counts.pool,2);assert.equal(preview.state().memberCountsState,"unavailable");assert.equal(preview.state().memberCountsFailed,true);
+  failure=new DOMException("deadline","TimeoutError");await preview.refresh();assert.equal(preview.state().confirmedMemberCounts.counts.pool,2,"deadline discarded last confirmed counts");
+  failure=Object.assign(Error("temporary"),{status:503});await preview.refresh();assert.equal(preview.state().confirmedMemberCounts.counts.pool,2,"5xx discarded last confirmed counts");
+  failure=new SyntaxError("malformed");await preview.refresh();assert.equal(preview.state().confirmedMemberCounts,null,"malformed response retained last confirmed counts");
+  failure=null;answer={...catalog,memberCounts:{session:"one",identity,state:"unavailable",reason:"busy"}};
+  await preview.refresh();assert.equal(preview.state().confirmedMemberCounts,null,"busy response revived malformed-invalidated counts");
+  answer={...catalog,memberCounts:{session:"one",identity,state:"known",counts:{openai:1,pool:2},rosterRevision:"8",bindingRevision:"9",generation}};
+  await preview.refresh();assert.equal(preview.state().memberCountsState,"known");
   answer={...catalog,memberCounts:{session:"one",identity:"c".repeat(64),state:"known",counts:{openai:1,pool:2},rosterRevision:"8",bindingRevision:"9",generation}};
-  await preview.refresh();assert.equal(preview.state().memberCounts,null);assert.equal(preview.state().memberCountsState,"unavailable");
+  await preview.refresh();assert.equal(preview.state().memberCounts,null);assert.equal(preview.state().confirmedMemberCounts,null);assert.equal(preview.state().memberCountsState,"unavailable");
+  answer={...catalog,memberCounts:{session:"one",identity,state:"unavailable",reason:"busy"}};
+  await preview.refresh();assert.equal(preview.state().confirmedMemberCounts,null,"busy response revived hard-invalidated counts");
   answer={...catalog,memberCounts:{session:"one",identity,state:"known",counts:{openai:1},rosterRevision:"8",bindingRevision:"9",generation}};
   await preview.refresh();assert.equal(preview.state().memberCounts,null);assert.equal(preview.state().memberCountsState,"unavailable");
   answer={...catalog,memberCounts:{session:"one",identity,state:"known",counts:{openai:1,pool:2},rosterRevision:"8",bindingRevision:"9",generation}};
   await preview.refresh();assert.equal(preview.state().memberCountsState,"known");
   answer={...catalog,memberCounts:{session:"one",identity,state:"known",counts:{openai:2,pool:1},rosterRevision:"6",bindingRevision:"9",generation}};
-  await preview.refresh();assert.equal(preview.state().memberCounts.counts.pool,2,"regressed revision replaced a confirmed count");
+  await preview.refresh();assert.equal(preview.state().memberCounts,null,"regressed revision retained an invalid confirmed count");assert.equal(preview.state().confirmedMemberCounts,null);
   answer={...catalog,memberCounts:{session:"one",identity,state:"known",counts:{openai:3,pool:0},rosterRevision:"1",bindingRevision:"1",generation:"c".repeat(64)}};
   await preview.refresh();assert.deepEqual(preview.state().memberCounts.counts,{openai:3,pool:0},"new admitted generation did not replace its prior snapshot");
   const before=calls.length;await preview.setSession("");
   const fixed=calls.slice(before).find(call=>call.startsWith("/api/codex-providers"));
   assert.match(fixed,/memberSession=one/);assert.doesNotMatch(fixed,/[?&]session=/);
+});
+
+test("validated page seed renders immediately and starts each raw provider read once", async () => {
+  const {createProviderPreview}=await import(moduleURL);
+  const identity="a".repeat(64),generation="b".repeat(64),calls=[];
+  const initial={...catalog,session:"one",memberCounts:{session:"one",identity,state:"known",counts:{openai:1,pool:1},rosterRevision:"7",bindingRevision:"9",generation,observedAt:"2026-12-06T00:00:00Z"}};
+  let releaseCatalog;
+  const preview=createProviderPreview({session:"one",memberSession:"one",memberIdentity:identity,initial,includeCards:true,onChange:()=>{},request:url=>{
+    calls.push(url);
+    if(url.startsWith("/api/codex-providers"))return new Promise(resolve=>{releaseCatalog=resolve;});
+    return Promise.resolve({provider:{id:new URL(url,"http://fixture").searchParams.get("provider")},windows:[]});
+  }});
+  assert.equal(preview.state().memberCountsState,"known");assert.deepEqual(preview.state().confirmedMemberCounts.counts,{openai:1,pool:1});
+  await preview.start();
+  assert.equal(calls.filter(url=>url.includes("/api/codex-limits")).length,2,"seed duplicated or omitted raw provider reads");
+  const refresh=preview.refresh();await tick();
+  assert.equal(preview.state().memberCountsState,"known","pending normal refresh hid the seeded subset");
+  releaseCatalog({...catalog,session:"one",memberCounts:{session:"one",identity,state:"unavailable",reason:"busy"}});await refresh;
+  assert.equal(preview.state().memberCountsState,"unavailable");assert.deepEqual(preview.state().confirmedMemberCounts.counts,{openai:1,pool:1});
+  assert.equal(calls.filter(url=>url.includes("/api/codex-limits")).length,2,"normal refresh duplicated seeded raw provider reads");
+  preview.stop();
 });
 
 test("provider summaries omit unknown values and retain exact reset qualifications", async () => {
@@ -819,7 +849,7 @@ test("actual configured provider overview stays stable and keeps selected-member
     providers:{select(){throw Error("overview must not select a provider");}},formatCreditBalance:value=>value??null};
   const api=vm.runInNewContext(source.slice(stateStart,stateEnd)+source.slice(start,end)+
     '\n({render:renderProviderCards,apply:applySelectedMemberProvider,marker:()=>selectedMemberProviderID})',context);
-  const state={catalog:{session:"one",active:"pool",providers:catalog.providers},selected:"openai",memberCountsState:"unavailable",memberCounts:null,memberCountsFailed:true,memberCountsLoading:false,cards:[
+  const state={catalog:{session:"one",active:"pool",providers:catalog.providers},selected:"openai",memberCountsState:"unavailable",memberCounts:null,confirmedMemberCounts:null,memberCountsFailed:true,memberCountsLoading:false,cards:[
     {provider:{id:"openai",label:"Subscription"},snapshot:{provider:{id:"openai"},windows:[{usedPercent:91,windowDurationMins:300,resetsAt:1700003600}],credits:{balance:"0"},rateLimitResetCredits:{availableCount:2,credits:[{status:"available",resetType:"codexRateLimits",expiresAt:1700345600}]}}},
     {provider:{id:"pool",label:"Pool"},snapshot:{provider:{id:"pool"},metrics:{keyQuotas:[{remaining_value:5,limit_type:"requests",limit_window:"day"}]},credits:{}}},
   ]};
@@ -831,7 +861,7 @@ test("actual configured provider overview stays stable and keeps selected-member
   state.memberCountsState="loading";state.memberCountsFailed=false;api.render(state);
   assert.equal(container.children.length,0);assert.equal(container.hidden,true);assert.equal(context.content.hidden,true);assert.equal(context.toggle.hidden,false);
   assert.equal(api.apply({providerInfo:{threadId:"thread-1"},provider:{id:"pool"}},false),true);
-  const known=counts=>{state.memberCountsState="known";state.memberCountsFailed=false;state.memberCountsLoading=false;state.memberCounts={session:"one",identity,counts,rosterRevision:"7",bindingRevision:"9",generation:"b".repeat(64)};};
+  const known=counts=>{state.memberCountsState="known";state.memberCountsFailed=false;state.memberCountsLoading=false;state.memberCounts={session:"one",identity,counts,rosterRevision:"7",bindingRevision:"9",generation:"b".repeat(64)};state.confirmedMemberCounts=state.memberCounts;};
   known({openai:0,pool:3});api.render(state);
   assert.equal(container.hidden,false);assert.equal(container.children.length,1);assert.equal(container.children[0]["aria-label"],"Pool");
   assert.equal(container.children[0].children[1].children[0].textContent,"3 members");
@@ -850,9 +880,10 @@ test("actual configured provider overview stays stable and keeps selected-member
   assert.equal(container.children[0].children[0].children[1].dataset.selected,"false");
   known({openai:2,pool:1});api.render(state);assert.deepEqual(container.children.map(group=>group["aria-label"]),["Subscription","Pool"]);
   const retainedCounts=state.memberCounts;state.memberCountsState="unavailable";state.memberCountsFailed=true;state.memberCountsLoading=false;api.render(state);
-  assert.equal(state.memberCounts,retainedCounts);assert.equal(container.children.length,0,"retained unavailable counts were rendered");
+  assert.equal(state.memberCounts,retainedCounts);assert.equal(container.children.length,2,"last confirmed counts disappeared during a soft refresh failure");
+  assert.match(container.children[0].children[1].children[0].title,/Last confirmed session membership/);
   known({openai:2,pool:1});api.render(state);assert.deepEqual(container.children.map(group=>group["aria-label"]),["Subscription","Pool"]);
-  state.memberCounts={...retainedCounts,identity:"c".repeat(64)};api.render(state);assert.equal(container.children.length,0,"wrong-scope counts were rendered");
+  state.memberCounts={...retainedCounts,identity:"c".repeat(64)};state.confirmedMemberCounts=null;api.render(state);assert.equal(container.children.length,0,"wrong-scope counts were rendered");
   known({openai:0,pool:0});api.render(state);assert.equal(container.children.length,0,"all-zero counts became an in-use claim");
   known({openai:0,pool:3});state.cards[1].failed=true;state.cards[1].snapshot=null;api.render(state);
   assert.equal(container.children.length,1);assert.equal(container.children[0].children[5].textContent,"Limits couldn't be loaded.");

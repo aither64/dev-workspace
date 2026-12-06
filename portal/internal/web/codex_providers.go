@@ -43,6 +43,7 @@ type providerMemberCountsView struct {
 	BindingRevision string         `json:"bindingRevision,omitempty"`
 	Generation      string         `json:"generation,omitempty"`
 	Reason          string         `json:"reason,omitempty"`
+	ObservedAt      string         `json:"observedAt,omitempty"`
 }
 
 // The legacy native resolver registers this adapter. Shared portal reads never
@@ -204,7 +205,117 @@ func unavailableProviderMemberCounts(slug, identity, reason string) *providerMem
 }
 
 func (s *Server) providerMemberCounts(ctx context.Context, slug, identity string, providers []codexproviders.PublicProvider) *providerMemberCountsView {
+	result, _ := s.readProviderMemberCounts(ctx, slug, identity, providers, true)
+	return result
+}
+
+func (s *Server) cachedProviderMemberCounts(ctx context.Context, slug, identity string, providers []codexproviders.PublicProvider) (*providerMemberCountsView, bool) {
+	return s.readProviderMemberCounts(ctx, slug, identity, providers, false)
+}
+
+func (s *Server) providerOverviewJSON(ctx context.Context, slug, identity string) string {
+	view, err := s.providerSessionView(slug)
+	if err != nil {
+		return ""
+	}
+	counts, ok := s.cachedProviderMemberCounts(ctx, slug, identity, view.Providers)
+	if !ok || counts.State != "known" {
+		return ""
+	}
+	view.MemberCounts = counts
+	data, err := json.Marshal(view)
+	if err != nil {
+		return ""
+	}
+	return string(data)
+}
+
+func providerMemberCountIDsEqual(left, right []string) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for i := range left {
+		if left[i] != right[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func providerMemberCountMap(counts teamruntime.ProviderMemberCounts, providers []codexproviders.PublicProvider) (map[string]int, bool) {
+	known := make(map[string]int, len(providers))
+	for _, provider := range providers {
+		if provider.ID == "" {
+			return nil, false
+		}
+		if _, exists := known[provider.ID]; exists {
+			return nil, false
+		}
+		known[provider.ID] = 0
+	}
+	for provider, count := range counts.Counts {
+		if _, ok := known[provider]; !ok || count < 0 {
+			return nil, false
+		}
+		known[provider] = count
+	}
+	return known, len(known) > 0
+}
+
+func (s *Server) providerMemberCountsKnown(slug, identity string, counts teamruntime.ProviderMemberCounts, providers []codexproviders.PublicProvider, observedAt time.Time) (*providerMemberCountsView, bool) {
+	known, ok := providerMemberCountMap(counts, providers)
+	if !ok {
+		return unavailableProviderMemberCounts(slug, identity, "provider_changed"), false
+	}
+	generationInput := strings.Join([]string{s.config.PackageRoot, counts.Incarnation, identity}, "\x00")
+	generationSum := sha256.Sum256([]byte(generationInput))
+	return &providerMemberCountsView{
+		Session: slug, Identity: identity, State: "known", Counts: known,
+		RosterRevision: strconv.FormatUint(counts.RosterRevision, 10), BindingRevision: strconv.FormatUint(counts.BindingRevision, 10),
+		Generation: hex.EncodeToString(generationSum[:]), ObservedAt: observedAt.UTC().Format(time.RFC3339Nano),
+	}, true
+}
+
+func (s *Server) validateProviderMemberCountContext(ctx context.Context, slug, identity string, summary *session.Summary, store *teamruntime.Store, counts teamruntime.ProviderMemberCounts, providerIDs []string) string {
+	if ctx.Err() != nil {
+		return "canceled"
+	}
+	again, err := session.Find(s.config.Workspace, slug)
+	if err != nil || again.Root != summary.Root || again.Codex != summary.Codex || again.Archived != summary.Archived {
+		return "identity_changed"
+	}
+	after, err := session.ObservationIdentity(again.Workspace, again.Slug, filepath.Join(again.Workspace, again.Root, again.Slug), again.Codex.ThreadID)
+	if err != nil || after != identity {
+		return "identity_changed"
+	}
+	if err := store.ValidateCurrentProviderMemberCounts(slug, summary.Codex.ThreadID, counts); err != nil {
+		return "route_changed"
+	}
+	if err := s.requireCurrentHostProfileFor(slug); err != nil {
+		return "generation_changed"
+	}
+	fresh, err := s.providerView()
+	if err != nil {
+		return "provider_changed"
+	}
+	freshProviderIDs, ok := providerMemberCountsProviderIDs(fresh.Providers)
+	if !ok || !providerMemberCountIDsEqual(freshProviderIDs, providerIDs) {
+		return "provider_changed"
+	}
+	if ctx.Err() != nil {
+		return "canceled"
+	}
+	return ""
+}
+
+func (s *Server) readProviderMemberCounts(ctx context.Context, slug, identity string, providers []codexproviders.PublicProvider, allowCold bool) (*providerMemberCountsView, bool) {
 	result := unavailableProviderMemberCounts(slug, identity, "validation_failed")
+	key := providerMemberCountsCacheKey{workspace: s.config.Workspace, slug: slug}
+	invalidate := func(reason string) (*providerMemberCountsView, bool) {
+		s.providerCountsCache.invalidate(key)
+		result.Reason = reason
+		return result, false
+	}
 	_, unlockTransition, err := s.acquireTransitionContext(ctx, unix.LOCK_SH)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -212,92 +323,109 @@ func (s *Server) providerMemberCounts(ctx context.Context, slug, identity string
 		} else {
 			result.Reason = "busy"
 		}
-		return result
+		return result, false
 	}
 	defer unlockTransition()
 	if err := s.requireCurrentHostProfileFor(slug); err != nil {
-		result.Reason = "generation_changed"
-		return result
+		return invalidate("generation_changed")
 	}
 	summary, err := session.Find(s.config.Workspace, slug)
 	if err != nil {
-		result.Reason = "identity_changed"
-		return result
+		return invalidate("identity_changed")
 	}
 	if summary.Archived || summary.Lifecycle == "archived" || summary.Codex.ThreadID == "" || summary.Backend != nil || summary.Codex.BindingSchema < 3 {
-		return &providerMemberCountsView{Session: slug, Identity: identity, State: "unsupported", Reason: "unsupported_scope"}
+		s.providerCountsCache.invalidate(key)
+		return &providerMemberCountsView{Session: slug, Identity: identity, State: "unsupported", Reason: "unsupported_scope"}, false
 	}
 	directory := filepath.Join(summary.Workspace, summary.Root, summary.Slug)
 	observed, err := session.ObservationIdentity(summary.Workspace, summary.Slug, directory, summary.Codex.ThreadID)
 	if err != nil || observed != identity {
-		result.Reason = "identity_changed"
-		return result
+		return invalidate("identity_changed")
 	}
 	runtimeLock, err := session.LockRuntimeShared(s.config.AuthorityDir, slug)
 	if err != nil {
 		result.Reason = "busy"
-		return result
+		return result, false
 	}
 	defer runtimeLock.Close()
 	store, err := teamruntime.NewStore(s.config.UserStateRoot, s.config.Workspace)
 	if err != nil {
-		return result
+		return invalidate("validation_failed")
 	}
+	providerIDs, ok := providerMemberCountsProviderIDs(providers)
+	if !ok {
+		return invalidate("provider_changed")
+	}
+	changed := false
+	if cached, found := s.providerCountsCache.lookup(key); found {
+		reason := ""
+		if cached.identity != identity || cached.root != summary.Codex.ThreadID {
+			reason = "identity_changed"
+		} else if cached.packageRoot != s.config.PackageRoot {
+			reason = "generation_changed"
+		} else if !providerMemberCountIDsEqual(cached.providerIDs, providerIDs) {
+			reason = "provider_changed"
+		} else if _, valid := providerMemberCountMap(cached.counts, providers); !valid {
+			reason = "provider_changed"
+		} else {
+			reason = s.validateProviderMemberCountContext(ctx, slug, identity, summary, store, cached.counts, providerIDs)
+		}
+		if reason == "" {
+			view, valid := s.providerMemberCountsKnown(slug, identity, cached.counts, providers, cached.observedAt)
+			return view, valid
+		}
+		if reason == "canceled" {
+			result.Reason = reason
+			return result, false
+		}
+		s.providerCountsCache.invalidate(key)
+		result.Reason, changed = reason, true
+	}
+	if !allowCold {
+		return result, false
+	}
+	token := s.providerCountsCache.begin(key)
 	release, err := store.TryLockOperation(slug)
 	if err != nil {
-		result.Reason = "busy"
-		return result
+		if changed {
+			result.Reason = "route_changed"
+		} else {
+			result.Reason = "busy"
+		}
+		return result, false
 	}
 	defer release()
 	if ctx.Err() != nil {
 		result.Reason = "canceled"
-		return result
+		return result, false
 	}
 	if err := s.requireCurrentHostProfileFor(slug); err != nil {
-		result.Reason = "generation_changed"
-		return result
+		return invalidate("generation_changed")
 	}
 	counts, err := store.CurrentProviderMemberCounts(slug, summary.Codex.ThreadID)
 	if err != nil {
-		result.Reason = "route_unavailable"
-		return result
+		return invalidate("route_unavailable")
 	}
-	known := make(map[string]int, len(providers))
-	for _, provider := range providers {
-		known[provider.ID] = 0
+	if _, valid := providerMemberCountMap(counts, providers); !valid {
+		return invalidate("provider_changed")
 	}
-	for provider, count := range counts.Counts {
-		if _, ok := known[provider]; !ok || count < 0 {
-			result.Reason = "provider_changed"
-			return result
+	if reason := s.validateProviderMemberCountContext(ctx, slug, identity, summary, store, counts, providerIDs); reason != "" {
+		if reason == "canceled" {
+			result.Reason = reason
+			return result, false
 		}
-		known[provider] = count
+		return invalidate(reason)
 	}
-	again, err := session.Find(s.config.Workspace, slug)
-	if err != nil || again.Root != summary.Root || again.Codex != summary.Codex || again.Archived != summary.Archived {
-		result.Reason = "identity_changed"
-		return result
+	entry := providerMemberCountsCacheEntry{
+		counts: cloneProviderMemberCounts(counts), identity: identity, root: summary.Codex.ThreadID,
+		packageRoot: s.config.PackageRoot, providerIDs: append([]string(nil), providerIDs...), observedAt: time.Now().UTC(),
 	}
-	after, err := session.ObservationIdentity(again.Workspace, again.Slug, filepath.Join(again.Workspace, again.Root, again.Slug), again.Codex.ThreadID)
-	if err != nil || after != identity || ctx.Err() != nil {
-		result.Reason = "identity_changed"
-		return result
-	}
-	if err := store.ValidateCurrentProviderMemberCounts(slug, summary.Codex.ThreadID, counts); err != nil {
+	if !s.providerCountsCache.publish(key, token, entry) {
 		result.Reason = "route_changed"
-		return result
+		return result, false
 	}
-	if err := s.requireCurrentHostProfileFor(slug); err != nil {
-		result.Reason = "generation_changed"
-		return result
-	}
-	generationInput := strings.Join([]string{s.config.PackageRoot, counts.Incarnation, identity}, "\x00")
-	generationSum := sha256.Sum256([]byte(generationInput))
-	return &providerMemberCountsView{
-		Session: slug, Identity: identity, State: "known", Counts: known,
-		RosterRevision: strconv.FormatUint(counts.RosterRevision, 10), BindingRevision: strconv.FormatUint(counts.BindingRevision, 10),
-		Generation: hex.EncodeToString(generationSum[:]),
-	}
+	view, valid := s.providerMemberCountsKnown(slug, identity, counts, providers, entry.observedAt)
+	return view, valid
 }
 
 func (s *Server) providerMutation(w http.ResponseWriter, r *http.Request, cancel bool) {

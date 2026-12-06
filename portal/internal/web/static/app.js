@@ -2014,7 +2014,7 @@
     const resetStatus = dialog.querySelector("[data-reset-status]");
     let limitsSnapshot = null, resetAction = null, limits = null, limitsLeaving = false, providers = null;
     let providerBusy = false, providerAttempt = null, observedActiveProvider = "";
-    const {providerUsageSummary, providerResetSummary} = await import("/static/codex-providers.js?v=10");
+    const {providerUsageSummary, providerResetSummary} = await import("/static/codex-providers.js?v=11");
     const creditFormatter = new Intl.NumberFormat(undefined, {maximumFractionDigits: 0});
     const formatCreditBalance = balance => {
       if (balance == null || String(balance).trim() === "") return null;
@@ -2320,7 +2320,7 @@
     resetAction = createResetCreditAction({request, store, withLock,
       confirm: message => globalThis.confirm(message), randomUUID: () => crypto.randomUUID(),
       refresh: async () => {limits.invalidate(); await limits.refresh(true);}, onChange: renderAccountDetails});
-    const {createProviderPreview, renderProviderOperation} = await import("/static/codex-providers.js?v=10");
+    const {createProviderPreview, renderProviderOperation} = await import("/static/codex-providers.js?v=11");
     const providerControls = dialog.querySelector("[data-provider-controls]");
     const providerSelect = dialog.querySelector("[data-provider-select]");
     const providerScope = dialog.querySelector("[data-provider-scope]");
@@ -2364,6 +2364,8 @@
     updateLimitsOverviewMode();
     const cardNodes = new Map();
     let rejectedMemberCounts = null;
+    let initialProviderOverview = null;
+    try { initialProviderOverview = JSON.parse(limitsPanel.dataset.providerOverview || "null"); } catch (_) {}
     const relativeReset = epoch => {
       const difference = epoch * 1000 - Date.now(), absolute = Math.abs(difference);
       const [unit, divisor] = absolute < 3600000 ? ["minute", 60000] : absolute < 86400000 ? ["hour", 3600000] : ["day", 86400000];
@@ -2372,8 +2374,8 @@
     const renderProviderCards = preview => {
       if (!cardContainer || !preview.catalog) return;
       const memberIdentity = body.dataset.sessionObservation || "";
-      const confirmed = slug && preview.memberCountsState === "known" && !preview.memberCountsFailed && memberIdentity &&
-        preview.memberCounts?.session === slug && preview.memberCounts?.identity === memberIdentity ? preview.memberCounts : null;
+      const currentCounts = preview.memberCountsState === "known" && !preview.memberCountsFailed ? preview.memberCounts : preview.confirmedMemberCounts;
+      const confirmed = slug && currentCounts && memberIdentity && currentCounts.session === slug && currentCounts.identity === memberIdentity ? currentCounts : null;
       if (confirmed && selectedMemberProviderID && !(confirmed.counts?.[selectedMemberProviderID] > 0)) rejectedMemberCounts = confirmed;
       else if (confirmed && confirmed !== rejectedMemberCounts) rejectedMemberCounts = null;
       const counts = confirmed && confirmed !== rejectedMemberCounts ? confirmed.counts : null;
@@ -2403,6 +2405,8 @@
         const count = counts?.[id];
         nodes.name.textContent = label;
         nodes.members.textContent = Number.isInteger(count) ? `${count} ${count === 1 ? "member" : "members"}` : "";
+        const lastConfirmed = Boolean(confirmed && preview.memberCountsState !== "known");
+        nodes.members.title = lastConfirmed ? `Last confirmed session membership${confirmed.observedAt ? ` · ${new Date(confirmed.observedAt).toLocaleString()}` : ""}` : "";
         const selectedMemberRoute = selectedMemberProviderID === id;
         nodes.marker.dataset.selected = String(selectedMemberRoute);
         if (selectedMemberRoute) {
@@ -2442,7 +2446,7 @@
       }
       content.hidden = true;
     };
-    providers = createProviderPreview({request, includeCards:true, session:selectedProviderSession(), memberSession:slug || "", memberIdentity:body.dataset.sessionObservation || "",
+    providers = createProviderPreview({request, includeCards:true, session:selectedProviderSession(), memberSession:slug || "", memberIdentity:body.dataset.sessionObservation || "", initial:initialProviderOverview,
       retryInitialMs:refreshPolicy.retryInitialMs, retryMaxMs:refreshPolicy.retryMaxMs, onChange: preview => {
       const catalog = preview.catalog;
       if (!catalog) return;
@@ -2475,6 +2479,7 @@
         const completedOperation = catalog.operation?.phase === "applied" ? catalog.operation.id : "";
         const appliedChanged = completedOperation && completedOperation !== observedProviderOperation;
         if (completedOperation) observedProviderOperation = completedOperation;
+        if ((activeChanged || appliedChanged) && preview.memberCountsState !== "known") queueMicrotask(() => providers.invalidateMemberCounts());
         if (activeChanged || appliedChanged || (!client.provider && limitsSnapshot?.provider && limitsSnapshot.provider.id !== catalog.active)) {
           limits.invalidate({clearSnapshot:true}); void limits.refresh(true);
           document.dispatchEvent(new CustomEvent("workspace-provider-changed"));
@@ -2483,7 +2488,7 @@
       document.getElementById("codex-limits-title").textContent = `Provider and limits · ${catalog.providers.find(provider => provider.id === preview.selected)?.label || ""}`;
       renderAccountDetails();
     }});
-    document.addEventListener("workspace-worker-provider-refresh", () => {void providers.refresh();});
+    document.addEventListener("workspace-worker-provider-refresh", () => {providers.invalidateMemberCounts(); void providers.refresh();});
     document.addEventListener("workspace-worker-provider-observed", () => {renderProviderCards(providers.state());});
     providerSelect.addEventListener("change", () => {clearProviderFeedback(); providers.select(providerSelect.value);});
     providerScope.addEventListener("change", () => {providerAttempt = null; clearProviderFeedback(); void providers.setSession(selectedProviderSession());});
@@ -2515,6 +2520,7 @@
     document.addEventListener("visibilitychange", refreshVisibleProviders);
     globalThis.addEventListener("pagehide", () => {providerLeaving = true; refreshVisibleProviders();});
     globalThis.addEventListener("pageshow", () => {providerLeaving = false; refreshVisibleProviders();});
+    void providers.start();
     if (document.hidden) providers.pause(); else void providers.refresh();
     const providerPoll = globalThis.setInterval(() => {
       if (document.hidden || providerLeaving) return;
@@ -8068,7 +8074,7 @@
     }
   });
 
-  const {createWorkerProviderSettings, workerProviderOperationText, renderProviderOperation} = await import("/static/codex-providers.js?v=10");
+  const {createWorkerProviderSettings, workerProviderOperationText, renderProviderOperation} = await import("/static/codex-providers.js?v=11");
   // Both settings popups share the same draft, validation and uncertain-save rules.
   const createSettingsPopup = ({prefix, editable, targetClient, onConfirm, onSaved, onBusy = () => {}, catalog = () => models, loadCatalog = null, targetKey = () => conversationID, onProviderConfirmed = () => {}}) => {
     const dialog = document.getElementById(`${prefix}-settings-dialog`);

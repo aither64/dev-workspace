@@ -222,6 +222,7 @@ type Server struct {
 	codexLimitsGeneration  uint64
 	providerLimits         map[string]*codexLimitsCall
 	providerModels         map[string]*providerModelsCall
+	providerCountsCache    providerMemberCountsCache
 	codexResetMu           sync.Mutex
 	messageMu              sync.Mutex
 	messageLocks           map[string]conversation.MutationLocker
@@ -321,6 +322,7 @@ type pageData struct {
 	MemberNotice            string
 	Recovery                recoveryStatus
 	SourceFileAPI           string
+	ProviderOverviewJSON    string
 }
 
 type teamRoleOption struct {
@@ -1653,6 +1655,9 @@ func (s *Server) sessionPage(w http.ResponseWriter, r *http.Request, slug string
 			data.Error += " "
 		}
 		data.Error += receipt.Phase
+	}
+	if pageBackend == agentbackend.Codex && summary.Codex.BindingSchema >= 3 {
+		data.ProviderOverviewJSON = s.providerOverviewJSON(r.Context(), summary.Slug, summary.ObservationIdentity)
 	}
 	s.render(w, "session", data)
 }
