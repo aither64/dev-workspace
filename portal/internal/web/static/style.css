@@ -683,7 +683,7 @@ button.icon-button:focus-visible { outline: 2px solid var(--accent); outline-off
 .provider-card-limits .limits-reset { margin-top: .5rem; }
 .provider-card-quantity { display: block; margin-top: .8rem; color: var(--muted); font-size: .68rem; overflow-wrap: anywhere; }
 .provider-card-account { display: flex; flex-wrap: wrap; gap: 0; margin-top: .8rem; }
-.provider-card-account > span:not([hidden]) + span:not([hidden])::before { content: " · "; }
+.provider-card-account > span:not([hidden]) + span:not([hidden])::before { content: "·"; margin-inline: .4em; }
 .provider-card-stale { display: block; min-width: 0; margin-top: .8rem; font-size: .68rem; overflow-wrap: anywhere; }
 .provider-card [data-urgency="warning"], .provider-card-stale { color: var(--warning); }
 .provider-card [data-urgency="critical"] { accent-color: var(--danger); color: var(--danger); }
