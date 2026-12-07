@@ -4478,7 +4478,7 @@ module DevSession
       command_matches=provider_terminal_command_matches?(selected.codex_pane_id,command)
       current=@tmux.pane_current_command(selected.codex_pane_id)
       return selected if selected.codex_thread_id==child && command_matches && native_client_process_names.include?(current)
-      unless native_client_process_names.include?(current) || current==File.basename(@shell_command)
+      unless native_client_process_names.include?(current) || native_client_shell?(current)
         raise Error,'terminal projection pane is running an unrelated command'
       end
       # Replace only the owned CLI pane. This neither cancels nor unloads a
@@ -4533,7 +4533,7 @@ module DevSession
         current = @tmux.pane_current_command(selected.codex_pane_id)
         remaining = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
         raise Error, 'provider source terminal remains unpaused' if remaining <= 0
-        break if current == File.basename(@shell_command)
+        break if native_client_shell?(current)
         # A successfully respawned tmux child retains tmux's argv until exec.
         # Already-paused calls have no such pending child to recognize.
         unless native_client_process_names.include?(current) || (respawned && current == 'tmux')
@@ -11374,7 +11374,7 @@ module DevSession
         raise Error, "managed Codex pane does not belong to #{slug}"
       end
       current = @tmux.pane_current_command(session.codex_pane_id)
-      return if current == File.basename(@shell_command)
+      return if native_client_shell?(current)
       unless native_client_process_names.include?(current)
         raise Error,
               "managed Codex pane for #{slug} is running unexpected command #{current.inspect}"
@@ -11434,8 +11434,7 @@ module DevSession
       current = @tmux.pane_current_command(session.codex_pane_id)
       return session if native_client_process_names.include?(current)
 
-      shell_name = File.basename(@shell_command)
-      unless current == shell_name
+      unless native_client_shell?(current)
         raise Error,
               "managed Codex pane for #{slug} is running unexpected command #{current.inspect}"
       end
@@ -11446,6 +11445,12 @@ module DevSession
       session
     rescue StandardError => e
       raise Error, "unable to reconcile terminal Codex client for #{slug}: #{e.message}"
+    end
+
+    def native_client_shell?(command)
+      # An earlier helper without SHELL parks the client in /bin/sh. Its
+      # fallback remains valid when a detached worker has a different SHELL.
+      command == File.basename(@shell_command) || command == 'sh'
     end
 
     def native_client_process_names

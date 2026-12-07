@@ -376,6 +376,24 @@ class DevSessionTest < Minitest::Test
     end
   end
 
+  def test_maintenance_recognizes_a_retained_fallback_shell_from_another_caller
+    shell = ENV.fetch('SHELL')
+    refute_equal('sh', File.basename(shell))
+    with_maintenance_terminal_fixture(action: 'terminal-sync', response: '{"status":"terminal-sync-admitted"}', shell:) do |runner, tmux, slug, _log, effects|
+      selected = tmux.session(slug)
+      assert_nil(runner.send(:quiesce_native_client!, slug, selected))
+      assert_empty(effects)
+      runner.send(:reconcile_native_client!, slug, selected)
+      assert_equal(1, tmux.sent_commands.length)
+      assert_includes(tmux.sent_commands.first, 'resume root')
+      prior_effects = effects.dup
+      tmux.define_singleton_method(:pane_current_command) { |_pane| 'editor' }
+      assert_raises(DevSession::Error) { runner.send(:quiesce_native_client!, slug, selected) }
+      assert_raises(DevSession::Error) { runner.send(:reconcile_native_client!, slug, selected) }
+      assert_equal(prior_effects, effects)
+    end
+  end
+
   def test_maintenance_terminal_sync_reads_permission_after_owned_admission
     with_maintenance_terminal_fixture(action: 'terminal-sync', response: '{"status":"terminal-sync-admitted"}', held: true, transfer: true) do |runner, tmux, slug, log, effects|
       selected = tmux.session(slug)
@@ -652,7 +670,7 @@ class DevSessionTest < Minitest::Test
 
   private
 
-  def with_maintenance_terminal_fixture(action:, response:, exit_status: 0, held: false, running: false, transfer: false)
+  def with_maintenance_terminal_fixture(action:, response:, exit_status: 0, held: false, running: false, transfer: false, shell: '/bin/sh')
     with_workspace do |workspace|
       slug = '2026-06-06-demo'
       state = File.join(workspace, 'state')
@@ -708,7 +726,7 @@ class DevSessionTest < Minitest::Test
       runner = DevSession::Runner.new(workspace:, tmux:, tmux_socket:, authority_dir: File.join(workspace, 'authority'),
         codex_socket: socket, codex_version: '0.164.0', codex_command: codex, require_runtime: true,
         portal_command: [RbConfig.ruby, portal], out: StringIO.new, err: StringIO.new,
-        env: {'SHELL' => '/bin/sh', 'DEV_WORKSPACES_STATE' => state, 'INVOCATION_ID' => 'fixture-invocation', flag => operation})
+        env: {'SHELL' => shell, 'DEV_WORKSPACES_STATE' => state, 'INVOCATION_ID' => 'fixture-invocation', flag => operation})
       runner.ensure_tracking_files(slug)
       manifest = runner.send(:ensure_portal_manifest, slug)
       manifest['codex'] = {'thread_id' => 'root', 'socket_path' => socket, 'client_version' => '0.164.0'}
