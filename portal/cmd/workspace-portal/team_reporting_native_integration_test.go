@@ -31,27 +31,27 @@ import (
 
 const nativeReportingRolloutReadLimit = 64 * 1024 * 1024
 
-func nativeReportingSavedCollaborationMode(path string) (string, error) {
+func nativeReportingScanRollout(path string, visit func([]byte)) error {
 	if path == "" || !filepath.IsAbs(path) || filepath.Clean(path) != path {
-		return "", errors.New("thread/read returned an invalid rollout path")
+		return errors.New("thread/read returned an invalid rollout path")
 	}
 	file, err := os.Open(path)
 	if err != nil {
-		return "", fmt.Errorf("open native reporting rollout: %w", err)
+		return fmt.Errorf("open native reporting rollout: %w", err)
 	}
 	defer file.Close()
 	info, err := file.Stat()
 	if err != nil {
-		return "", err
+		return err
 	}
 	if !info.Mode().IsRegular() {
-		return "", errors.New("native reporting rollout is not a regular file")
+		return errors.New("native reporting rollout is not a regular file")
 	}
 	offset := int64(0)
 	if info.Size() > nativeReportingRolloutReadLimit {
 		offset = info.Size() - nativeReportingRolloutReadLimit
 		if _, err := file.Seek(offset, io.SeekStart); err != nil {
-			return "", fmt.Errorf("seek native reporting rollout: %w", err)
+			return fmt.Errorf("seek native reporting rollout: %w", err)
 		}
 	}
 	reader := bufio.NewReader(io.LimitReader(file, info.Size()-offset))
@@ -65,15 +65,25 @@ func nativeReportingSavedCollaborationMode(path string) (string, error) {
 				continue
 			}
 			if errors.Is(err, io.EOF) {
-				return "", errors.New("native reporting rollout tail has no complete record")
+				return errors.New("native reporting rollout tail has no complete record")
 			}
-			return "", fmt.Errorf("read native reporting rollout tail: %w", err)
+			return fmt.Errorf("read native reporting rollout tail: %w", err)
 		}
 	}
-	mode := ""
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, 64*1024), nativeReportingRolloutReadLimit)
 	for scanner.Scan() {
+		visit(scanner.Bytes())
+	}
+	if err := scanner.Err(); err != nil {
+		return fmt.Errorf("scan native reporting rollout: %w", err)
+	}
+	return nil
+}
+
+func nativeReportingSavedCollaborationMode(path string) (string, error) {
+	mode := ""
+	err := nativeReportingScanRollout(path, func(record []byte) {
 		var entry struct {
 			Type    string `json:"type"`
 			Payload struct {
@@ -88,8 +98,8 @@ func nativeReportingSavedCollaborationMode(path string) (string, error) {
 				} `json:"thread_settings"`
 			} `json:"payload"`
 		}
-		if json.Unmarshal(scanner.Bytes(), &entry) != nil {
-			continue
+		if json.Unmarshal(record, &entry) != nil {
+			return
 		}
 		candidate := ""
 		if entry.Type == "turn_context" {
@@ -100,14 +110,76 @@ func nativeReportingSavedCollaborationMode(path string) (string, error) {
 		if candidate != "" && len(candidate) <= 1024 {
 			mode = candidate
 		}
-	}
-	if err := scanner.Err(); err != nil {
-		return "", fmt.Errorf("scan native reporting rollout: %w", err)
+	})
+	if err != nil {
+		return "", err
 	}
 	if mode == "" {
 		return "", errors.New("native reporting rollout has no collaboration mode")
 	}
 	return mode, nil
+}
+
+func nativeReportingRequireSavedForkSettings(path, childID string, expected codex.ThreadSettings) error {
+	if childID == "" {
+		return errors.New("fork child identity is empty")
+	}
+	var latest json.RawMessage
+	err := nativeReportingScanRollout(path, func(record []byte) {
+		var entry struct {
+			Type    string `json:"type"`
+			Payload struct {
+				Type           string          `json:"type"`
+				ThreadID       string          `json:"thread_id"`
+				ThreadSettings json.RawMessage `json:"thread_settings"`
+			} `json:"payload"`
+		}
+		if json.Unmarshal(record, &entry) != nil || entry.Type != "event_msg" ||
+			entry.Payload.Type != "thread_settings_applied" || entry.Payload.ThreadID != childID {
+			return
+		}
+		latest = append(latest[:0], entry.Payload.ThreadSettings...)
+	})
+	if err != nil {
+		return err
+	}
+	if len(latest) == 0 {
+		return errors.New("fork rollout has no child-owned settings snapshot")
+	}
+	var saved struct {
+		Model             *string `json:"model"`
+		ModelProviderID   *string `json:"model_provider_id"`
+		ReasoningEffort   *string `json:"reasoning_effort"`
+		CollaborationMode *struct {
+			Mode     *string `json:"mode"`
+			Settings *struct {
+				Model           *string `json:"model"`
+				ReasoningEffort *string `json:"reasoning_effort"`
+			} `json:"settings"`
+		} `json:"collaboration_mode"`
+	}
+	if err := json.Unmarshal(latest, &saved); err != nil {
+		return fmt.Errorf("decode child-owned settings snapshot: %w", err)
+	}
+	if saved.Model == nil || saved.ModelProviderID == nil || saved.ReasoningEffort == nil ||
+		saved.CollaborationMode == nil || saved.CollaborationMode.Mode == nil ||
+		saved.CollaborationMode.Settings == nil || saved.CollaborationMode.Settings.Model == nil ||
+		saved.CollaborationMode.Settings.ReasoningEffort == nil {
+		return errors.New("child-owned settings snapshot is incomplete")
+	}
+	if *saved.Model == "" || *saved.ModelProviderID == "" || *saved.ReasoningEffort == "" ||
+		*saved.CollaborationMode.Mode == "" || *saved.CollaborationMode.Settings.Model == "" ||
+		*saved.CollaborationMode.Settings.ReasoningEffort == "" {
+		return errors.New("child-owned settings snapshot contains an empty selection")
+	}
+	if *saved.Model != expected.Model || *saved.ModelProviderID != expected.ModelProvider ||
+		*saved.ReasoningEffort != expected.ReasoningEffort ||
+		*saved.CollaborationMode.Mode != expected.CollaborationMode ||
+		*saved.CollaborationMode.Settings.Model != expected.Model ||
+		*saved.CollaborationMode.Settings.ReasoningEffort != expected.ReasoningEffort {
+		return fmt.Errorf("child-owned settings snapshot does not match the saved selection")
+	}
+	return nil
 }
 
 func TestNativeReportingSavedCollaborationModeUsesLatestValidatedRecord(t *testing.T) {
@@ -533,6 +605,7 @@ func TestNativeWorkspaceReportingStateUpgrade(t *testing.T) {
 		var response struct {
 			Thread struct {
 				Model, ModelProvider, ReasoningEffort string
+				Path                                  *string `json:"path"`
 			} `json:"thread"`
 		}
 		if err := client.Request(ctx, "thread/read", map[string]any{"threadId": id, "excludeTurns": true}, &response); err != nil {
@@ -540,6 +613,12 @@ func TestNativeWorkspaceReportingStateUpgrade(t *testing.T) {
 		}
 		if response.Thread.Model != parent.settings.Model || response.Thread.ModelProvider != parent.settings.ModelProvider || response.Thread.ReasoningEffort != parent.settings.ReasoningEffort {
 			t.Fatalf("fork did not retain predecessor settings: %+v", response.Thread)
+		}
+		if response.Thread.Path == nil {
+			t.Fatal("fork has no saved rollout path")
+		}
+		if err := nativeReportingRequireSavedForkSettings(*response.Thread.Path, id, parent.settings); err != nil {
+			t.Fatalf("fork child-owned saved settings: %v", err)
 		}
 		if err := nativeReportingRequireSavedPredecessor(ctx, client, id, parent); err != nil {
 			t.Fatal(err)
@@ -660,7 +739,7 @@ func TestNativeWorkspaceReportingStateUpgrade(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fork, err := client.ForkThread(ctx, ids[0], root, map[string]string{}, resumeSettings)
+	fork, err := nativeReportingForkThread(ctx, client, predecessors[0], root, map[string]string{}, settings.Policy)
 	if err != nil {
 		t.Fatal(err)
 	}

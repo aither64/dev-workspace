@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -23,6 +24,22 @@ type nativeReportingPredecessor struct {
 	id, project, text, bootstrap, bootstrapTurn string
 	receipt                                     codex.SendReceipt
 	settings                                    codex.ThreadSettings
+}
+
+func nativeReportingForkThread(
+	ctx context.Context,
+	client *codex.Client,
+	parent nativeReportingPredecessor,
+	cwd string,
+	environment map[string]string,
+	policy codex.ThreadPolicy,
+) (string, error) {
+	// Resume intentionally supplies policy only. An ordinary fork is a new
+	// configuration, so its already-validated parent selection must be explicit.
+	return client.ForkThread(ctx, parent.id, cwd, environment, codex.ThreadSettings{
+		Model: parent.settings.Model, ModelProvider: parent.settings.ModelProvider,
+		ReasoningEffort: parent.settings.ReasoningEffort, Policy: policy,
+	})
 }
 
 func nativeReportingNewPredecessor(
@@ -172,12 +189,12 @@ type predecessorWireTurn struct {
 }
 
 type predecessorWireThread struct {
-	id, cwd, project, rollout string
-	model, provider, effort   string
-	materialized, loaded      bool
-	revision                  int
-	turns                     []predecessorWireTurn
-	queue                     []codex.QueueEntry
+	id, cwd, project, rollout, forkedFrom  string
+	model, provider, effort, collaboration string
+	materialized, loaded                   bool
+	revision                               int
+	turns                                  []predecessorWireTurn
+	queue                                  []codex.QueueEntry
 }
 
 type predecessorWireConnection struct {
@@ -193,27 +210,32 @@ func (c *predecessorWireConnection) write(value any) error {
 }
 
 type predecessorWire struct {
-	mu              sync.Mutex
-	dir             string
-	projects        map[string]codex.ProjectMetadata
-	threads         map[string]*predecessorWireThread
-	methods         map[string][]string
-	connections     map[*websocket.Conn]*predecessorWireConnection
-	next            int
-	failBootstrap   bool
-	forgetBootstrap bool
-	cancelBootstrap context.CancelFunc
-	gateNextTurn    bool
-	acceptedTurn    chan struct{}
-	releaseTurn     chan struct{}
-	committedTurn   chan struct{}
-	eventsBeforeRPC bool
-	silentCommit    bool
-	wrongTarget     bool
-	wrongClient     bool
-	duplicateTurn   bool
-	missingUser     bool
-	turnStatus      string
+	mu                       sync.Mutex
+	dir                      string
+	projects                 map[string]codex.ProjectMetadata
+	threads                  map[string]*predecessorWireThread
+	methods                  map[string][]string
+	connections              map[*websocket.Conn]*predecessorWireConnection
+	next                     int
+	failBootstrap            bool
+	forgetBootstrap          bool
+	cancelBootstrap          context.CancelFunc
+	gateNextTurn             bool
+	acceptedTurn             chan struct{}
+	releaseTurn              chan struct{}
+	committedTurn            chan struct{}
+	eventsBeforeRPC          bool
+	silentCommit             bool
+	wrongTarget              bool
+	wrongClient              bool
+	duplicateTurn            bool
+	missingUser              bool
+	turnStatus               string
+	forkDefaults             codex.ThreadSettings
+	forkCalls                int
+	forkParams               []map[string]any
+	failFork                 bool
+	revisionAcknowledgements chan nativeReportingRevisionAcknowledgement
 }
 
 func newPredecessorWire(t *testing.T) *predecessorWire {
@@ -221,6 +243,49 @@ func newPredecessorWire(t *testing.T) *predecessorWire {
 		dir: t.TempDir(), projects: make(map[string]codex.ProjectMetadata),
 		threads: make(map[string]*predecessorWireThread), methods: make(map[string][]string),
 		connections: make(map[*websocket.Conn]*predecessorWireConnection),
+		forkDefaults: codex.ThreadSettings{
+			Model: "server-default-model", ModelProvider: "server-default-provider",
+			ReasoningEffort: "medium", CollaborationMode: "default",
+		},
+	}
+}
+
+func newPredecessorCommitBarrier(
+	ctx context.Context, wire *predecessorWire, socket string,
+) (*nativeReportingCommitBarrier, error) {
+	barrier, err := newNativeReportingCommitBarrier(ctx, socket)
+	if err != nil {
+		return nil, err
+	}
+	acknowledgements := make(chan nativeReportingRevisionAcknowledgement, nativeReportingCommitEventLimit)
+	if err := barrier.acknowledgeRevisions(acknowledgements); err != nil {
+		barrier.close()
+		return nil, err
+	}
+	wire.mu.Lock()
+	wire.revisionAcknowledgements = acknowledgements
+	wire.mu.Unlock()
+	return barrier, nil
+}
+
+func (w *predecessorWire) awaitRevisionAcknowledgement(thread, revision string) error {
+	w.mu.Lock()
+	acknowledgements := w.revisionAcknowledgements
+	w.mu.Unlock()
+	if acknowledgements == nil {
+		return nil
+	}
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case acknowledgement := <-acknowledgements:
+			if acknowledgement.thread == thread && acknowledgement.revision == revision {
+				return nil
+			}
+		case <-timer.C:
+			return fmt.Errorf("commit observer did not acknowledge initial revision %s for %s", revision, thread)
+		}
 	}
 }
 
@@ -285,7 +350,11 @@ func (w *predecessorWire) appServer(t *testing.T) string {
 				resultMap, _ := result.(map[string]any)
 				threadMap, _ := resultMap["thread"].(map[string]any)
 				if threadID := fmt.Sprint(threadMap["id"]); threadID != "" {
-					if err := w.broadcast(predecessorWireReadStateNotification(threadID, "revision-0")); err != nil {
+					const revision = "revision-0"
+					if err := w.broadcast(predecessorWireReadStateNotification(threadID, revision)); err != nil {
+						return err
+					}
+					if err := w.awaitRevisionAcknowledgement(threadID, revision); err != nil {
 						return err
 					}
 				}
@@ -354,7 +423,7 @@ func (w *predecessorWire) handleTurnStart(client *predecessorWireConnection, req
 			return errors.New("turn thread disappeared before commit")
 		}
 		if bootstrap && !forget {
-			if err := os.WriteFile(thread.rollout, []byte("{}\n"), 0o600); err != nil {
+			if err := os.WriteFile(thread.rollout, predecessorWireSettingsRecord(thread), 0o600); err != nil {
 				w.mu.Unlock()
 				return err
 			}
@@ -410,6 +479,28 @@ func (w *predecessorWire) handleTurnStart(client *predecessorWireConnection, req
 		return commit()
 	}
 	return nil
+}
+
+func predecessorWireSettingsRecord(thread *predecessorWireThread) []byte {
+	record, err := json.Marshal(map[string]any{
+		"type": "event_msg",
+		"payload": map[string]any{
+			"type":      "thread_settings_applied",
+			"thread_id": thread.id,
+			"thread_settings": map[string]any{
+				"model": thread.model, "model_provider_id": thread.provider,
+				"reasoning_effort": thread.effort,
+				"collaboration_mode": map[string]any{
+					"mode":     thread.collaboration,
+					"settings": map[string]any{"model": thread.model, "reasoning_effort": thread.effort},
+				},
+			},
+		},
+	})
+	if err != nil {
+		panic(err)
+	}
+	return append(record, '\n')
 }
 
 func predecessorWireReadStateNotification(thread, revision string) map[string]any {
@@ -486,10 +577,57 @@ func (w *predecessorWire) request(request map[string]any) (any, int, string, err
 		effort, _ := config["model_reasoning_effort"].(string)
 		thread = &predecessorWireThread{
 			id: id, cwd: fmt.Sprint(params["cwd"]), project: project,
-			rollout: filepath.Join(w.dir, id+".jsonl"), model: model, provider: provider, effort: effort, loaded: true,
+			rollout: filepath.Join(w.dir, id+".jsonl"), model: model, provider: provider, effort: effort,
+			collaboration: "default", loaded: true,
 		}
 		w.threads[id] = thread
 		return map[string]any{"modelProvider": provider, "thread": map[string]any{"id": id, "cwd": thread.cwd, "projectId": project}}, 0, "", nil
+	case "thread/fork":
+		w.forkCalls++
+		w.forkParams = append(w.forkParams, params)
+		if w.failFork {
+			return nil, -32600, "synthetic fork refusal", nil
+		}
+		if thread == nil || !thread.materialized {
+			return nil, -32600, "missing source rollout", nil
+		}
+		w.next++
+		id := fmt.Sprintf("thread-%d", w.next)
+		config, _ := params["config"].(map[string]any)
+		model, _ := params["model"].(string)
+		provider, _ := params["modelProvider"].(string)
+		effort, _ := config["model_reasoning_effort"].(string)
+		if model == "" {
+			model = w.forkDefaults.Model
+		}
+		if provider == "" {
+			provider = w.forkDefaults.ModelProvider
+		}
+		if effort == "" {
+			effort = w.forkDefaults.ReasoningEffort
+		}
+		collaboration := w.forkDefaults.CollaborationMode
+		if collaboration == "" {
+			collaboration = "default"
+		}
+		child := &predecessorWireThread{
+			id: id, cwd: fmt.Sprint(params["cwd"]), project: thread.project,
+			rollout: filepath.Join(w.dir, id+".jsonl"), forkedFrom: thread.id,
+			model: model, provider: provider, effort: effort, collaboration: collaboration,
+			materialized: true, loaded: true, revision: thread.revision,
+			turns: append([]predecessorWireTurn(nil), thread.turns...),
+		}
+		prefix, err := os.ReadFile(thread.rollout)
+		if err != nil {
+			return nil, 0, "", err
+		}
+		if err := os.WriteFile(child.rollout, append(prefix, predecessorWireSettingsRecord(child)...), 0o600); err != nil {
+			return nil, 0, "", err
+		}
+		w.threads[id] = child
+		return map[string]any{"modelProvider": provider, "thread": map[string]any{
+			"id": id, "cwd": child.cwd, "forkedFromId": thread.id,
+		}}, 0, "", nil
 	case "thread/resume":
 		if thread == nil || !thread.materialized {
 			return nil, -32600, "missing source rollout", nil
@@ -559,9 +697,10 @@ func predecessorWireConnectionEnded(err error) bool {
 func (w *predecessorWire) threadMetadata(thread *predecessorWireThread) map[string]any {
 	return map[string]any{
 		"id": thread.id, "cwd": thread.cwd, "projectId": thread.project, "path": thread.rollout,
-		"preview": "", "source": "vscode", "ephemeral": false, "historyMode": "paginated",
+		"forkedFromId": thread.forkedFrom,
+		"preview":      "", "source": "vscode", "ephemeral": false, "historyMode": "paginated",
 		"status": map[string]any{"type": "idle"}, "turns": []any{}, "model": thread.model,
-		"reasoningEffort": thread.effort,
+		"modelProvider": thread.provider, "reasoningEffort": thread.effort,
 	}
 }
 
@@ -596,6 +735,195 @@ func predecessorWireTurnObject(turn predecessorWireTurn) map[string]any {
 	return map[string]any{"id": turn.id, "status": status, "items": items}
 }
 
+func TestNativeReportingForkSettings(t *testing.T) {
+	settings := codex.ThreadSettings{
+		Model: "gpt-5.5", ModelProvider: "fixture", ReasoningEffort: "low",
+		CollaborationMode: "default", Policy: codex.ThreadPolicy{Sandbox: "read-only"},
+	}
+	newFixture := func(t *testing.T) (*predecessorWire, string, *nativeReportingCommitBarrier, *codex.Client, nativeReportingPredecessor) {
+		t.Helper()
+		wire := newPredecessorWire(t)
+		socket := wire.appServer(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		t.Cleanup(cancel)
+		barrier, err := newPredecessorCommitBarrier(ctx, wire, socket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(barrier.close)
+		receipts := filepath.Join(t.TempDir(), "submissions.sqlite")
+		client := codex.NewWithOptions(socket, codex.ClientOptions{SubmissionDatabasePath: receipts})
+		t.Cleanup(client.Close)
+		parent, err := nativeReportingNewPredecessor(ctx, client, barrier, wire.dir, settings, "fork-parent", "fork parent receipt")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return wire, receipts, barrier, client, parent
+	}
+	requireChild := func(t *testing.T, ctx context.Context, client *codex.Client, child string, parent nativeReportingPredecessor) {
+		t.Helper()
+		var response struct {
+			Thread struct {
+				ID, Cwd, ForkedFromID, Model, ModelProvider, ReasoningEffort string
+				Path                                                         *string `json:"path"`
+			} `json:"thread"`
+		}
+		if err := client.Request(ctx, "thread/read", map[string]any{"threadId": child, "excludeTurns": true}, &response); err != nil {
+			t.Fatal(err)
+		}
+		thread := response.Thread
+		if thread.ID != child || thread.Cwd == "" || thread.ForkedFromID != parent.id ||
+			thread.Model != parent.settings.Model || thread.ModelProvider != parent.settings.ModelProvider ||
+			thread.ReasoningEffort != parent.settings.ReasoningEffort || thread.Path == nil {
+			t.Fatalf("fork identity/settings = %+v, parent=%+v", thread, parent)
+		}
+		if err := nativeReportingRequireSavedForkSettings(*thread.Path, child, parent.settings); err != nil {
+			t.Fatal(err)
+		}
+		if err := nativeReportingRequireSavedPredecessor(ctx, client, child, parent); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("explicit saved selection survives fork and reconnect", func(t *testing.T) {
+		wire, receipts, _, client, parent := newFixture(t)
+		ctx := context.Background()
+		child, err := nativeReportingForkThread(ctx, client, parent, wire.dir, map[string]string{}, settings.Policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireChild(t, ctx, client, child, parent)
+		client.Close()
+		client = codex.NewWithOptions(wire.appServer(t), codex.ClientOptions{SubmissionDatabasePath: receipts})
+		defer client.Close()
+		requireChild(t, ctx, client, child, parent)
+
+		wire.mu.Lock()
+		defer wire.mu.Unlock()
+		if wire.forkCalls != 1 || len(wire.forkParams) != 1 {
+			t.Fatalf("fork calls = %d params=%d", wire.forkCalls, len(wire.forkParams))
+		}
+		params := wire.forkParams[0]
+		config, _ := params["config"].(map[string]any)
+		if params["threadId"] != parent.id || params["cwd"] != wire.dir || params["model"] != settings.Model ||
+			params["modelProvider"] != settings.ModelProvider || params["sandbox"] != "read-only" ||
+			params["excludeTurns"] != true || params["deferGoalContinuation"] != true ||
+			config["model_reasoning_effort"] != settings.ReasoningEffort {
+			t.Fatalf("fork request = %#v", params)
+		}
+		if _, ok := params["projectId"]; ok {
+			t.Fatalf("fork request copied parent project: %#v", params)
+		}
+		if slices.Contains(wire.methods[child], "thread/settings/update") || slices.Contains(wire.methods[child], "turn/start") {
+			t.Fatalf("fork was repaired after creation: %v", wire.methods[child])
+		}
+		parentThread := wire.threads[parent.id]
+		if parentThread.model != settings.Model || parentThread.provider != settings.ModelProvider ||
+			parentThread.effort != settings.ReasoningEffort || len(parentThread.turns) != 2 {
+			t.Fatalf("fork changed source thread: %+v", parentThread)
+		}
+	})
+
+	t.Run("policy only fork uses independent defaults", func(t *testing.T) {
+		wire, _, _, client, parent := newFixture(t)
+		ctx := context.Background()
+		child, err := client.ForkThread(ctx, parent.id, wire.dir, map[string]string{}, codex.ThreadSettings{Policy: settings.Policy})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var response struct {
+			Thread struct {
+				Model, ModelProvider, ReasoningEffort string
+				Path                                  *string `json:"path"`
+			} `json:"thread"`
+		}
+		if err := client.Request(ctx, "thread/read", map[string]any{"threadId": child, "excludeTurns": true}, &response); err != nil {
+			t.Fatal(err)
+		}
+		if response.Thread.Model != wire.forkDefaults.Model || response.Thread.ModelProvider != wire.forkDefaults.ModelProvider ||
+			response.Thread.ReasoningEffort != wire.forkDefaults.ReasoningEffort {
+			t.Fatalf("policy-only fork settings = %+v", response.Thread)
+		}
+		if response.Thread.Path == nil || nativeReportingRequireSavedForkSettings(*response.Thread.Path, child, parent.settings) == nil {
+			t.Fatal("policy-only fork passed the parent saved-selection proof")
+		}
+	})
+
+	t.Run("child owned snapshot is strict", func(t *testing.T) {
+		record := func(owner string, mutate func(map[string]any)) []byte {
+			snapshot := map[string]any{
+				"model": settings.Model, "model_provider_id": settings.ModelProvider,
+				"reasoning_effort": settings.ReasoningEffort,
+				"collaboration_mode": map[string]any{
+					"mode":     settings.CollaborationMode,
+					"settings": map[string]any{"model": settings.Model, "reasoning_effort": settings.ReasoningEffort},
+				},
+			}
+			if mutate != nil {
+				mutate(snapshot)
+			}
+			encoded, err := json.Marshal(map[string]any{"type": "event_msg", "payload": map[string]any{
+				"type": "thread_settings_applied", "thread_id": owner, "thread_settings": snapshot,
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return append(encoded, '\n')
+		}
+		changedEffort := func(snapshot map[string]any) { snapshot["reasoning_effort"] = "medium" }
+		for _, testCase := range []struct {
+			name    string
+			records []byte
+			ok      bool
+		}{
+			{name: "matching", records: record("child", nil), ok: true},
+			{name: "copied parent only", records: record("parent", nil)},
+			{name: "wrong owner", records: record("other-child", nil)},
+			{name: "missing effort", records: record("child", func(snapshot map[string]any) { delete(snapshot, "reasoning_effort") })},
+			{name: "null effort", records: record("child", func(snapshot map[string]any) { snapshot["reasoning_effort"] = nil })},
+			{name: "changed effort", records: record("child", changedEffort)},
+			{name: "model mismatch", records: record("child", func(snapshot map[string]any) { snapshot["model"] = "other" })},
+			{name: "provider mismatch", records: record("child", func(snapshot map[string]any) { snapshot["model_provider_id"] = "other" })},
+			{name: "latest child record wins", records: append(record("child", nil), record("child", changedEffort)...)},
+		} {
+			t.Run(testCase.name, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "rollout.jsonl")
+				if err := os.WriteFile(path, testCase.records, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := nativeReportingRequireSavedForkSettings(path, "child", settings); (err == nil) != testCase.ok {
+					t.Fatalf("saved settings proof error = %v, want success=%v", err, testCase.ok)
+				}
+			})
+		}
+	})
+
+	t.Run("cancellation and RPC refusal do not retry", func(t *testing.T) {
+		wire, _, _, client, parent := newFixture(t)
+		canceled, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := nativeReportingForkThread(canceled, client, parent, wire.dir, map[string]string{}, settings.Policy); !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled fork error = %v", err)
+		}
+		wire.mu.Lock()
+		if wire.forkCalls != 0 {
+			wire.mu.Unlock()
+			t.Fatalf("canceled fork calls = %d", wire.forkCalls)
+		}
+		wire.failFork = true
+		beforeThreads := len(wire.threads)
+		wire.mu.Unlock()
+		if _, err := nativeReportingForkThread(context.Background(), client, parent, wire.dir, map[string]string{}, settings.Policy); err == nil {
+			t.Fatal("synthetic fork refusal was accepted")
+		}
+		wire.mu.Lock()
+		defer wire.mu.Unlock()
+		if wire.forkCalls != 1 || len(wire.threads) != beforeThreads {
+			t.Fatalf("refused fork calls=%d threads=%d want=%d", wire.forkCalls, len(wire.threads), beforeThreads)
+		}
+	})
+}
+
 func TestNativeReportingPredecessorSetup(t *testing.T) {
 	t.Run("unmaterialized ordinary send is refused", func(t *testing.T) {
 		wire := newPredecessorWire(t)
@@ -626,7 +954,7 @@ func TestNativeReportingPredecessorSetup(t *testing.T) {
 	t.Run("materialized receipts survive reconnect and held queue", func(t *testing.T) {
 		wire := newPredecessorWire(t)
 		socket := wire.appServer(t)
-		barrier, err := newNativeReportingCommitBarrier(context.Background(), socket)
+		barrier, err := newPredecessorCommitBarrier(context.Background(), wire, socket)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -678,6 +1006,9 @@ func TestNativeReportingPredecessorSetup(t *testing.T) {
 				}()
 				<-accepted
 				arm := <-barrier.waiting
+				if arm.revision == "" {
+					t.Fatal("initial read-state revision was not acknowledged before commit-barrier arm")
+				}
 				wire.mu.Lock()
 				methods := append([]string(nil), wire.methods[arm.thread]...)
 				connections, observers := len(wire.connections), 0
@@ -773,7 +1104,7 @@ func TestNativeReportingPredecessorSetup(t *testing.T) {
 		socket := wire.appServer(t)
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		barrier, err := newNativeReportingCommitBarrier(ctx, socket)
+		barrier, err := newPredecessorCommitBarrier(ctx, wire, socket)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -832,7 +1163,7 @@ func TestNativeReportingPredecessorSetup(t *testing.T) {
 		socket := wire.appServer(t)
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		barrier, err := newNativeReportingCommitBarrier(ctx, socket)
+		barrier, err := newPredecessorCommitBarrier(ctx, wire, socket)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -887,7 +1218,7 @@ func TestNativeReportingPredecessorSetup(t *testing.T) {
 			socket := wire.appServer(t)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			barrier, err := newNativeReportingCommitBarrier(ctx, socket)
+			barrier, err := newPredecessorCommitBarrier(ctx, wire, socket)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -915,7 +1246,7 @@ func TestNativeReportingPredecessorSetup(t *testing.T) {
 				socket := wire.appServer(t)
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
-				barrier, err := newNativeReportingCommitBarrier(ctx, socket)
+				barrier, err := newPredecessorCommitBarrier(ctx, wire, socket)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -954,7 +1285,7 @@ func TestNativeReportingPredecessorSetup(t *testing.T) {
 		socket := wire.appServer(t)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		barrier, err := newNativeReportingCommitBarrier(ctx, socket)
+		barrier, err := newPredecessorCommitBarrier(ctx, wire, socket)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1002,7 +1333,7 @@ func TestNativeReportingPredecessorSetup(t *testing.T) {
 			defer cancel()
 			testCase.configure(wire, cancel)
 			socket := wire.appServer(t)
-			barrier, barrierErr := newNativeReportingCommitBarrier(ctx, socket)
+			barrier, barrierErr := newPredecessorCommitBarrier(ctx, wire, socket)
 			if barrierErr != nil {
 				t.Fatal(barrierErr)
 			}

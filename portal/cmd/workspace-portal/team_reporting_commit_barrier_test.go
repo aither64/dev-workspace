@@ -26,18 +26,23 @@ type nativeReportingCommitArm struct {
 	thread, revision     string
 }
 
+type nativeReportingRevisionAcknowledgement struct {
+	thread, revision string
+}
+
 // nativeReportingCommitBarrier observes only native publication boundaries. It
 // never subscribes, resumes, or mutates read state; the ordinary fixture client
 // remains the sole owner of submissions and the one final cold history proof.
 type nativeReportingCommitBarrier struct {
 	client *codex.Client
 
-	mu         sync.Mutex
-	events     []nativeReportingCommitEvent
-	notify     chan struct{}
-	waiting    chan nativeReportingCommitArm
-	generation uint64
-	invalid    error
+	mu                       sync.Mutex
+	events                   []nativeReportingCommitEvent
+	notify                   chan struct{}
+	waiting                  chan nativeReportingCommitArm
+	generation               uint64
+	invalid                  error
+	revisionAcknowledgements chan<- nativeReportingRevisionAcknowledgement
 }
 
 func newNativeReportingCommitBarrier(ctx context.Context, socket string) (*nativeReportingCommitBarrier, error) {
@@ -117,11 +122,32 @@ func (b *nativeReportingCommitBarrier) observe(event codex.ObserverEvent) {
 			b.invalid = fmt.Errorf("commit observer invalidated: %s", observed.reason)
 		}
 	}
+	acknowledgements := b.revisionAcknowledgements
 	b.mu.Unlock()
+	if observed.kind == codex.ObserverNotification && observed.revision != "" && acknowledgements != nil {
+		// The fake transport provisions one slot per bounded observer event, so
+		// this cannot block while acknowledging that ObserveEvent consumed it.
+		acknowledgements <- nativeReportingRevisionAcknowledgement{
+			thread: observed.thread, revision: observed.revision,
+		}
+	}
 	select {
 	case b.notify <- struct{}{}:
 	default:
 	}
+}
+
+func (b *nativeReportingCommitBarrier) acknowledgeRevisions(ch chan<- nativeReportingRevisionAcknowledgement) error {
+	if ch == nil || cap(ch) < nativeReportingCommitEventLimit {
+		return errors.New("commit observer revision acknowledgement channel is not bounded")
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.revisionAcknowledgements != nil {
+		return errors.New("commit observer revision acknowledgements are already configured")
+	}
+	b.revisionAcknowledgements = ch
+	return nil
 }
 
 func (b *nativeReportingCommitBarrier) arm(thread string) (nativeReportingCommitArm, error) {
