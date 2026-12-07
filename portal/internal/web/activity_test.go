@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -295,12 +296,19 @@ func TestProviderForkActivityFrozenBaselineSurvivesRefreshAndRestart(t *testing.
 	// Activity must read the same complete source snapshot as fork recovery,
 	// including histories larger than the former aggregate limit.
 	source := map[string]any{"operationId": op, "root": s.config.Workspace, "socket": socket, "participants": []any{map[string]any{"current": codexproviders.CurrentBinding{Key: key}, "thread": map[string]any{"id": "origin"}, "browserRecords": ProviderForkBrowserRecords{ActivityFinal: &baseline}, "history": map[string]any{"turns": []any{}, "items": []any{map[string]any{"text": strings.Repeat("history ", 3<<20)}}}}}}
+	memberKey := key
+	memberKey.Member, memberKey.OriginalThreadID = "implementer1", "member-origin"
+	memberBaseline := baseline
+	memberBaseline.ThreadID, memberBaseline.SentMessages = "member-origin", 7
+	source["participants"] = append(source["participants"].([]any), map[string]any{"current": codexproviders.CurrentBinding{Key: memberKey}, "thread": map[string]any{"id": "member-origin"}, "browserRecords": ProviderForkBrowserRecords{ActivityFinal: &memberBaseline}, "history": map[string]any{"turns": []any{}, "items": []any{}}})
 	sourceBytes, _ := json.Marshal(source)
 	hash := func(data []byte) string { sum := sha256.Sum256(data); return hex.EncodeToString(sum[:]) }
 	verifiedBytes, _ := json.Marshal(map[string]any{"operationId": op, "sourceSnapshotDigest": hash(sourceBytes)})
 	seal := codexproviders.BindingEvidence{Schema: 1, OperationID: op, Workspace: "registered", Root: s.config.Workspace, Socket: socket, PreviousBindingRevision: 1, CommittedBindingRevision: 2, SnapshotDigest: hash(verifiedBytes), Participants: []codexproviders.BindingParticipant{{Key: key, OldThreadID: "origin", NewThreadID: "child", OldProvider: "openai", NewProvider: "openai"}}}
+	seal.Participants = append(seal.Participants, codexproviders.BindingParticipant{Key: memberKey, OldThreadID: "member-origin", NewThreadID: "member-child", OldProvider: "openai", NewProvider: "openai"})
 	sealBytes, _ := json.Marshal(seal)
 	state := codexproviders.State{Schema: 3, Workspace: "registered", Root: s.config.Workspace, Socket: socket, Active: "openai", BindingRevision: 2, Bindings: map[string]codexproviders.SessionBinding{"bound": {RootThreadID: "origin", Incarnation: inc, Revision: 2, Conversations: map[string]codexproviders.ConversationBinding{"origin": {Member: "lead", ThreadID: "child", Provider: "openai", OperationID: op, EvidenceDigest: hash(sealBytes)}}}}}
+	state.Bindings["bound"].Conversations["member-origin"] = codexproviders.ConversationBinding{Member: "implementer1", ThreadID: "member-child", Provider: "openai", OperationID: op, EvidenceDigest: hash(sealBytes)}
 	authority := session.RuntimeAuthority{Schema: 3, State: "ready", Slug: "bound", Workspace: s.config.Workspace, TmuxSocket: "/run/tmux.sock", TmuxSessionID: "$1", TmuxIdentity: inc, CodexThreadID: "origin", CodexActiveThreadID: "child", CodexBindingRevision: 2, CodexSocketPath: socket, CodexClientVersion: "0.172.0"}
 	statePath, err := codexproviders.StatePath(s.config.UserStateRoot, "registered")
 	if err != nil {
@@ -321,8 +329,9 @@ func TestProviderForkActivityFrozenBaselineSurvivesRefreshAndRestart(t *testing.
 		}
 	}
 	observer := &fixedActivityObserver{testActivityObserver: &testActivityObserver{}, snapshot: codex.ActivitySnapshot{ThreadID: "child", Scope: "sinceFork", SentMessages: 2, WorkingMS: 19, CountsComplete: true}}
+	var m *activityMonitor
 	for restart := 0; restart < 2; restart++ {
-		m := &activityMonitor{server: s, observer: observer}
+		m = &activityMonitor{server: s, observer: observer}
 		release, err := m.lockActivityObservation(context.Background(), "bound", "child")
 		if err != nil {
 			t.Fatal(err)
@@ -337,13 +346,93 @@ func TestProviderForkActivityFrozenBaselineSurvivesRefreshAndRestart(t *testing.
 		if m.snapshots["child"].value.SentMessages != 2 {
 			t.Fatal("logical aggregate entered raw activity cache")
 		}
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		for refresh := 0; refresh < 4; refresh++ {
+			if _, err := provider.ReadActivity(context.Background(), "child"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		runtime.ReadMemStats(&after)
+		if allocated := after.TotalAlloc - before.TotalAlloc; allocated >= uint64(len(sourceBytes)) {
+			t.Fatalf("warm activity refresh reread full history: allocated %d bytes for %d-byte source", allocated, len(sourceBytes))
+		}
 		release()
 	}
-	if err := os.WriteFile(basePath, append(sourceBytes, ' '), 0600); err != nil {
+	// Cold concurrent reads share the same monitor while each binding retains
+	// its own derived counters. A new monitor also models process restart.
+	concurrent := &activityMonitor{server: s}
+	var readers sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		readers.Add(1)
+		go func(i int) {
+			defer readers.Done()
+			current := codexproviders.ResolvedBinding{Key: key, ThreadID: "child", Provider: "openai", Revision: 2, Socket: socket}
+			want := baseline
+			if i%2 == 1 {
+				current.Key, current.ThreadID, want = memberKey, "member-child", memberBaseline
+			}
+			for refresh := 0; refresh < 3; refresh++ {
+				got, empty, err := concurrent.providerForkActivityBaseline(current)
+				if err != nil || empty != (i%2 == 1) || got == nil || !reflect.DeepEqual(*got, want) {
+					t.Errorf("concurrent baseline: got %v empty=%v err=%v, want %v", got, empty, err, want)
+					return
+				}
+			}
+		}(i)
+	}
+	readers.Wait()
+	provider := boundActivityProvider{monitor: m, conversationID: "bound", thread: "child"}
+	// Atomic replacement must invalidate a warm entry even at the same size
+	// and mtime. Restore the source and warm it again before testing chmod.
+	replacement := append([]byte(nil), sourceBytes...)
+	replacement[len(replacement)-1] = ' '
+	info, err := os.Stat(basePath)
+	if err != nil {
 		t.Fatal(err)
 	}
-	m := &activityMonitor{server: s, observer: observer}
-	provider := boundActivityProvider{monitor: m, conversationID: "bound", thread: "child"}
+	if err := os.WriteFile(basePath+".replacement", replacement, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(basePath+".replacement", info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(basePath+".replacement", basePath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := provider.ReadActivity(context.Background(), "child"); err == nil {
+		t.Fatal("replaced frozen source was accepted")
+	}
+	if err := os.WriteFile(basePath, sourceBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := provider.ReadActivity(context.Background(), "child"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(basePath, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := provider.ReadActivity(context.Background(), "child"); err == nil {
+		t.Fatal("public frozen source was accepted from warm cache")
+	}
+	if err := os.Chmod(basePath, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := provider.ReadActivity(context.Background(), "child"); err != nil {
+		t.Fatal(err)
+	}
+	info, err = os.Stat(basePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// An in-place same-size edit with restored mtime must invalidate the cache.
+	sourceBytes[len(sourceBytes)-1] = ' '
+	if err := os.WriteFile(basePath, sourceBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(basePath, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := provider.ReadActivity(context.Background(), "child"); err == nil {
 		t.Fatal("changed frozen source was accepted")
 	}

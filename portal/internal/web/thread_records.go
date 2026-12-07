@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"syscall"
 
 	"github.com/aither64/codex-web/codex"
 	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
@@ -177,7 +178,24 @@ func ProjectProviderForkBrowserRecords(stateRoot, workspace, slug, root, source,
 
 // Recover the ONE predecessor display baseline from the immutable sealed source.
 // Current activity-final may already be an aggregate and must never be its base.
-func providerForkActivityBaseline(stateRoot, workspace string, current codexproviders.ResolvedBinding) (*codex.ActivitySnapshot, bool, error) {
+type activityBaseline struct {
+	file   os.FileInfo
+	digest string
+	value  *codex.ActivitySnapshot
+	empty  bool
+}
+
+func sameActivitySource(a, b os.FileInfo) bool {
+	if a == nil || b == nil || !os.SameFile(a, b) || a.Size() != b.Size() || a.Mode() != b.Mode() || !a.ModTime().Equal(b.ModTime()) {
+		return false
+	}
+	x, xok := a.Sys().(*syscall.Stat_t)
+	y, yok := b.Sys().(*syscall.Stat_t)
+	return xok && yok && x.Ctim == y.Ctim
+}
+
+func (m *activityMonitor) providerForkActivityBaseline(current codexproviders.ResolvedBinding) (*codex.ActivitySnapshot, bool, error) {
+	stateRoot, workspace := m.server.config.UserStateRoot, m.server.config.Workspace
 	name := filepath.Base(filepath.Dir(current.Socket))
 	if filepath.Base(current.Socket) != "app-server.sock" || !codexproviders.ValidID(name) {
 		return nil, false, errors.New("activity binding socket identity changed")
@@ -232,6 +250,19 @@ func providerForkActivityBaseline(stateRoot, workspace string, current codexprov
 	if verified.OperationID != first.OperationID {
 		return nil, false, errors.New("activity operation proof changed")
 	}
+	// Revalidate the live binding and small proof records above on every read.
+	// Only the derived counters are cached, never history or operation authority.
+	m.baselineMu.Lock()
+	defer m.baselineMu.Unlock()
+	info, err := codexproviders.StatBindingSnapshot(stateRoot, name, first.OperationID)
+	if err != nil {
+		delete(m.baselines, current)
+		return nil, false, err
+	}
+	if cached, ok := m.baselines[current]; ok && cached.digest == verified.SourceSnapshotDigest && sameActivitySource(cached.file, info) {
+		return cached.value, cached.empty, nil
+	}
+	delete(m.baselines, current)
 	sourceBytes, err := codexproviders.ReadBindingSnapshot(stateRoot, name, first.OperationID, false)
 	if err != nil {
 		return nil, false, err
@@ -278,6 +309,14 @@ func providerForkActivityBaseline(stateRoot, workspace string, current codexprov
 	if !found {
 		return nil, false, errors.New("activity predecessor proof is missing")
 	}
+	after, err := codexproviders.StatBindingSnapshot(stateRoot, name, first.OperationID)
+	if err != nil || !sameActivitySource(info, after) {
+		return nil, false, errors.New("activity frozen source changed during read")
+	}
+	if len(m.baselines) >= 128 || m.baselines == nil {
+		m.baselines = make(map[codexproviders.ResolvedBinding]activityBaseline)
+	}
+	m.baselines[current] = activityBaseline{file: after, digest: verified.SourceSnapshotDigest, value: baseline, empty: empty}
 	return baseline, empty, nil
 }
 

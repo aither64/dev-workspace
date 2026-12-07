@@ -30,18 +30,20 @@ type activityObserver interface {
 }
 
 type activityMonitor struct {
-	server    *Server
-	observer  activityObserver
-	recorder  *codex.ActivityRecorder
-	workers   map[string]activityWorker
-	wg        sync.WaitGroup
-	readOnce  sync.Once
-	readSlots chan struct{}
-	readMu    sync.Mutex
-	readGates map[string]*activityReadGate
-	failures  map[string]activityReadFailure
-	snapshots map[string]activityCachedSnapshot
-	clock     func() time.Time
+	server     *Server
+	observer   activityObserver
+	recorder   *codex.ActivityRecorder
+	workers    map[string]activityWorker
+	wg         sync.WaitGroup
+	readOnce   sync.Once
+	readSlots  chan struct{}
+	readMu     sync.Mutex
+	readGates  map[string]*activityReadGate
+	failures   map[string]activityReadFailure
+	snapshots  map[string]activityCachedSnapshot
+	clock      func() time.Time
+	baselineMu sync.Mutex
+	baselines  map[codexproviders.ResolvedBinding]activityBaseline
 }
 
 const activityReadConcurrency = 4
@@ -560,7 +562,7 @@ func (m *activityMonitor) presentBoundActivity(conversationID, thread string, ra
 	if current.Key.Incarnation == "" || current.ThreadID == current.Key.OriginalThreadID {
 		return raw, nil
 	}
-	baseline, empty, err := providerForkActivityBaseline(m.server.config.UserStateRoot, m.server.config.Workspace, current)
+	baseline, empty, err := m.providerForkActivityBaseline(current)
 	if err != nil {
 		return codex.ActivitySnapshot{}, err
 	}

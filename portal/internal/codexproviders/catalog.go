@@ -285,22 +285,49 @@ func ReadBindingEvidence(stateRoot, name, operation string) ([]byte, error) {
 }
 
 func ReadBindingSnapshot(stateRoot, name, operation string, verified bool) ([]byte, error) {
-	if !operationID.MatchString(operation) {
-		return nil, errors.New("invalid binding snapshot operation")
-	}
-	path, err := StatePath(stateRoot, name)
+	path, err := bindingSnapshotPath(stateRoot, name, operation, verified)
 	if err != nil {
 		return nil, err
 	}
-	suffix := ".snapshot.json"
 	// Source snapshots contain complete history; only the verification record
 	// has a fixed control-record limit.
 	var maximum int64
 	if verified {
-		suffix += ".verified"
 		maximum = 16 << 20
 	}
-	return readBounded(filepath.Join(filepath.Dir(path), operation+suffix), maximum, true)
+	return readBounded(path, maximum, true)
+}
+
+// StatBindingSnapshot lets display readers reuse an unchanged sealed source
+// without retaining or decoding its complete history on every refresh.
+func StatBindingSnapshot(stateRoot, name, operation string) (os.FileInfo, error) {
+	path, err := bindingSnapshotPath(stateRoot, name, operation, false)
+	if err != nil {
+		return nil, err
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+		return nil, errors.New("invalid provider snapshot permissions or type")
+	}
+	return info, nil
+}
+
+func bindingSnapshotPath(stateRoot, name, operation string, verified bool) (string, error) {
+	if !operationID.MatchString(operation) {
+		return "", errors.New("invalid binding snapshot operation")
+	}
+	path, err := StatePath(stateRoot, name)
+	if err != nil {
+		return "", err
+	}
+	suffix := ".snapshot.json"
+	if verified {
+		suffix += ".verified"
+	}
+	return filepath.Join(filepath.Dir(path), operation+suffix), nil
 }
 
 // validateRoutingState is shared by the offline binding codec and legacy reader.
