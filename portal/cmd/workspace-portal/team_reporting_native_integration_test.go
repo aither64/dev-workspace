@@ -313,7 +313,8 @@ func TestNativeWorkspaceReportingStateUpgrade(t *testing.T) {
 	}))
 	defer backend.Close()
 	config := "model_provider=\"fixture\"\nmodel=\"gpt-5.5\"\napproval_policy=\"never\"\n[model_providers.fixture]\nname=\"Fixture\"\nwire_api=\"responses\"\nsupports_websockets=false\nenv_key=\"OPENAI_API_KEY\"\nbase_url=" + strconv.Quote(backend.URL+"/v1") + "\n"
-	unrelatedArgs, _ := json.Marshal([]string{"-test.run=^TestNativeReportingHelper$", "--", "team-mcp", "--user-state-root", state, "--workspace", root, "--host-profile", profile})
+	unrelatedInvocation := []string{binary, "-test.run=^TestNativeReportingHelper$", "--", "team-mcp", "--user-state-root", state, "--workspace", root, "--host-profile", profile}
+	unrelatedArgs, _ := json.Marshal(unrelatedInvocation[1:])
 	config += "[mcp_servers.unrelated]\ncommand=" + strconv.Quote(binary) + "\nargs=" + string(unrelatedArgs) + "\nenabled_tools=[\"report_to_lead\"]\n"
 	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(config), 0600); err != nil {
 		t.Fatal(err)
@@ -604,9 +605,10 @@ func TestNativeWorkspaceReportingStateUpgrade(t *testing.T) {
 	assertRestartOwnership := func() {
 		t.Helper()
 		argv, _ := json.Marshal(reportingArgv)
+		unrelatedArgv, _ := json.Marshal(unrelatedInvocation)
 		guard := exec.CommandContext(ctx, "ruby", "../../../test/fixtures/native_reporting_restart_guard.rb",
 			"../../../libexec/workspace-host", root, state, profile, packageRoot, native,
-			strconv.Itoa(daemon.Process.Pid), string(argv))
+			strconv.Itoa(daemon.Process.Pid), string(argv), string(unrelatedArgv))
 		if output, err := guard.CombinedOutput(); err != nil {
 			t.Fatalf("real provider restart ownership: %v %s", err, output)
 		} else {
