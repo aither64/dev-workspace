@@ -159,7 +159,7 @@ func (s *Store) read(path string) (Operation, error) {
 	if err != nil {
 		return Operation{}, err
 	}
-	return s.decodeOperation(path, data)
+	return operationDecodes.read(s, path, data)
 }
 
 func (s *Store) readOperationBytes(path string) ([]byte, os.FileInfo, error) {
