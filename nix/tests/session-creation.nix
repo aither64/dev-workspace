@@ -699,7 +699,12 @@ pkgs.testers.runNixOSTest {
     resume_text = "Resume the work paused for the workspace update. Inspect your saved checkpoint, current state and partial effects before retrying any action. Restart an interrupted child only if you decide it is needed."
 
     def host(arguments):
-        return user("cd " + root + " && " + shlex.join([profile + "/bin/workspace-host"] + arguments))
+        command = "cd " + root + " && " + shlex.join([profile + "/bin/workspace-host"] + arguments)
+        status, output = machine.execute(user_prefix + "sh -c " + shlex.quote(command) + " 2>/tmp/creation-host.stderr")
+        if status != 0:
+            _, stderr = machine.execute("cat /tmp/creation-host.stderr")
+            raise AssertionError((arguments, status, output, stderr))
+        return output
 
     def native_request(method, **params):
         return json.loads(user(shlex.join(["${python}/bin/python", "${../../test/creation_transport.py}",
@@ -853,7 +858,7 @@ pkgs.testers.runNixOSTest {
             user("touch " + target_hold)
             command = ("echo \"$MAINPID\" \"$INVOCATION_ID\" > " + target_entered
                 + "; while test -e " + target_hold + "; do sleep 0.1; done")
-            contents = "[Service]\nExecStartPost=${pkgs.coreutils}/bin/timeout 60 ${pkgs.runtimeShell} -c " + shlex.quote(command) + "\n"
+            contents = "[Service]\nTimeoutStartSec=150s\nExecStartPost=${pkgs.coreutils}/bin/timeout 120 ${pkgs.runtimeShell} -c " + shlex.quote(command) + "\n"
         user("mkdir -p " + shlex.quote(path.rsplit("/", 1)[0]))
         user("printf %s " + shlex.quote(contents) + " > " + shlex.quote(path))
         user("systemctl --user daemon-reload")
@@ -1055,7 +1060,11 @@ pkgs.testers.runNixOSTest {
 
     def maintenance_case(label, target, cooperative=False, stop=False, fail=False):
         record = checkpoint("automatic")
-        # Source setup only: restoration below must be independently observed.
+        # Source setup only: registration may have left this idle terminal
+        # behind a native-restart recovery hold. Start clears that hold after
+        # reconciliation, so sync again to launch the source client. Target
+        # restoration below must still be independently observed.
+        session_source(profile, record["slug"], start=True)
         session_source(profile, record["slug"])
         source_package = user("readlink -f " + profile).strip()
         source_native = package_native_identity(source_package)
@@ -1203,7 +1212,9 @@ pkgs.testers.runNixOSTest {
             member_status = next(t["status"] for t in member_history["turns"] if t["id"] == member_turn)
             assert member_status == ("completed" if cooperative else "interrupted"), member_history
             # Source completion/interruption comes from actual retained native history.
-            assert time.monotonic() - barrier_clock < 40, "bounded target inspection exceeded fixture budget"
+            # Serial native history/queue/goal reads include connection setup
+            # and evidence exports. Keep inspection bounded inside the hold.
+            assert time.monotonic() - barrier_clock < 80, "bounded target inspection exceeded fixture budget"
             assert unit_state(router_unit)["ActiveState"] == "activating", "target barrier expired before release"
             release_target()
             fault_installed = False
@@ -1696,6 +1707,22 @@ pkgs.testers.runNixOSTest {
                 print("same-package startup recovery", json.dumps({"operationId": startup_id,
                     "initialFailure": enable_output, "startup": recovered, "nativeBefore": before_enable,
                     "nativeAfter": unit_state(native_unit)}))
+                # A second registered service has independently initialized
+                # settings/home. Register it before introducing a stale worktree:
+                # registration restores clients through ordinary repository sync.
+                # The maintenance worker must resolve each service home.
+                second_root = "/home/developer/second-workspace"
+                second_home = state + "/codex-homes/second"
+                user("mkdir -p " + second_root + "/repos " + second_root + "/work " + second_root
+                    + "/worktrees " + second_home + " && git init --initial-branch=master " + second_root)
+                user("printf %s " + shlex.quote(config + "\n# Independent second workspace settings\n")
+                    + " > " + second_home + "/config.toml")
+                second_settings = user("cat " + second_home + "/config.toml")
+                host(["register", "second", second_root, "--hostname", "second.workspace.example.test"])
+                second_unit = "workspace-codex@second.service"
+                machine.wait_until_succeeds(user_prefix + "systemctl --user is-active " + second_unit)
+                second_before = unit_state(second_unit)
+                user("test ! -e " + state + "/codex/pending")
                 # A separate idle terminal takes a real provider child before
                 # maintenance; its manifest must retain the original root.
                 browser("create", "maintenance-bound", provider="primary")
@@ -1730,12 +1757,21 @@ pkgs.testers.runNixOSTest {
                 user("git -C " + shlex.quote(bound_worktree) + " branch -m maintenance-stale")
                 normal_sync = user_prefix + "sh -c " + shlex.quote("cd " + root + " && "
                     + shlex.join([profile + "/bin/dev-session", "sync", bound_record["slug"], "--as-is"]))
-                refused, refusal = machine.execute(normal_sync + " 2>&1")
+                # Ordinary sync is fail-fast while portal observations hold
+                # the session lock. Wait only for that admission contention;
+                # the repository mismatch must still be the final refusal.
+                sync_deadline = time.monotonic() + 60
+                while True:
+                    refused, refusal = machine.execute(normal_sync + " 2>&1")
+                    if refused != 1 or refusal.strip() != "error: another dev-session command is changing " + bound_record["slug"]:
+                        break
+                    assert time.monotonic() < sync_deadline, (refused, refusal)
+                    time.sleep(0.25)
                 assert refused == 1 and "portal repository branch does not match worktree" in refusal, (refused, refusal)
                 bound_manifest = user("cat " + shlex.quote(bound_manifest_path))
                 bound_git_before = user("git -C " + shlex.quote(bound_worktree) + " status --porcelain=v1 && git -C "
                     + shlex.quote(bound_worktree) + " symbolic-ref HEAD")
-                bound_windows_before = user("tmux -S " + runtime + "/tmux.sock list-windows -t ="
+                bound_windows_before = user("${pkgs.tmux}/bin/tmux -S " + runtime + "/tmux.sock list-windows -t ="
                     + bound_record["slug"] + ": -F '#{window_id}:#{window_name}:#{@dev_session_window_kind}'")
                 bound_settings = user("cat " + state + "/codex-homes/fixture/config.toml")
                 # First select a new control plane through ordinary native-
@@ -1748,19 +1784,6 @@ pkgs.testers.runNixOSTest {
                 assert unit_state(native_unit)["MainPID"] == control_before["MainPID"]
                 assert user("cat " + runtime + "/registration.json") == marker_before
                 assert maintenance_status() is None
-                # A second registered service has independently initialized
-                # settings/home. The same worker must resolve each service home.
-                second_root = "/home/developer/second-workspace"
-                second_home = state + "/codex-homes/second"
-                user("mkdir -p " + second_root + "/repos " + second_root + "/work " + second_root
-                    + "/worktrees " + second_home + " && git init --initial-branch=master " + second_root)
-                user("printf %s " + shlex.quote(config + "\n# Independent second workspace settings\n")
-                    + " > " + second_home + "/config.toml")
-                second_settings = user("cat " + second_home + "/config.toml")
-                host(["register", "second", second_root, "--hostname", "second.workspace.example.test"])
-                second_unit = "workspace-codex@second.service"
-                machine.wait_until_succeeds(user_prefix + "systemctl --user is-active " + second_unit)
-                second_before = unit_state(second_unit)
                 # Additional local scan units have no native thread/client and
                 # must never become restoration intents or resume participants.
                 scan_script = ("import pathlib; root=pathlib.Path(" + repr(root) + ")\n"
@@ -1790,7 +1813,7 @@ pkgs.testers.runNixOSTest {
                 assert user("cat " + state + "/codex-homes/fixture/config.toml") == bound_settings
                 assert user("git -C " + shlex.quote(bound_worktree) + " status --porcelain=v1 && git -C "
                     + shlex.quote(bound_worktree) + " symbolic-ref HEAD") == bound_git_before
-                assert user("tmux -S " + runtime + "/tmux.sock list-windows -t =" + bound_record["slug"]
+                assert user("${pkgs.tmux}/bin/tmux -S " + runtime + "/tmux.sock list-windows -t =" + bound_record["slug"]
                     + ": -F '#{window_id}:#{window_name}:#{@dev_session_window_kind}'") == bound_windows_before
                 # Observe the actual pane process, using the existing read-only
                 # transport helper without its unbound-root-only assertion.

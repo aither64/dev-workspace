@@ -180,11 +180,13 @@ if (require.main === module) (async () => {
     return projection;
   };
   async function openConversation(destination, slug) {
+    // Include cold document/module loading and the browser's bounded read retry
+    // in the VM allowance; neither phase establishes a fork or plan result.
     const [hydrated] = await Promise.all([
       page.waitForResponse(response => response.request().method() === "GET" &&
         [`/api/sessions/${slug}/thread`, `/api/sessions/${slug}/thread/page`]
-          .includes(new URL(response.url()).pathname)),
-      page.goto(origin + destination),
+          .includes(new URL(response.url()).pathname), {timeout: 90000}),
+      page.goto(origin + destination, {timeout: 90000}),
     ]);
     assert(hydrated.ok());
   }
