@@ -329,6 +329,7 @@ func TestNativeWorkspaceReportingStateUpgrade(t *testing.T) {
 	defer log.Close()
 	var daemon *exec.Cmd
 	var client *codex.Client
+	var commitBarrier *nativeReportingCommitBarrier
 	var reportingArgv []string
 	clientReceiptRoot := receipts
 	newClient := func() *codex.Client {
@@ -339,6 +340,10 @@ func TestNativeWorkspaceReportingStateUpgrade(t *testing.T) {
 		})
 	}
 	stop := func() {
+		if commitBarrier != nil {
+			commitBarrier.close()
+			commitBarrier = nil
+		}
 		if client != nil {
 			client.Close()
 			client = nil
@@ -383,6 +388,11 @@ func TestNativeWorkspaceReportingStateUpgrade(t *testing.T) {
 			time.Sleep(20 * time.Millisecond)
 		}
 		client = newClient()
+		barrier, err := newNativeReportingCommitBarrier(ctx, socket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		commitBarrier = barrier
 	}
 	start(previousNative, home, false)
 	settings := codex.ThreadSettings{Model: "gpt-5.5", ModelProvider: "fixture", ReasoningEffort: "low", CollaborationMode: "default", Policy: codex.ThreadPolicy{Sandbox: "read-only"}}
@@ -391,30 +401,21 @@ func TestNativeWorkspaceReportingStateUpgrade(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	waitIdle := func(id string) {
-		t.Helper()
-		for {
-			if client.RequireThreadIdle(ctx, id, root) == nil {
-				return
-			}
-			if ctx.Err() != nil {
-				body, _ := os.ReadFile(log.Name())
-				t.Fatalf("native turn: %v %s", ctx.Err(), body)
-			}
-			time.Sleep(20 * time.Millisecond)
-		}
-	}
 	seed := func(id, text string) {
 		t.Helper()
-		var result map[string]any
+		arm, err := commitBarrier.arm(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var result struct {
+			Turn struct {
+				ID string `json:"id"`
+			} `json:"turn"`
+		}
 		if err := client.Request(ctx, "turn/start", map[string]any{"threadId": id, "input": []any{map[string]any{"type": "text", "text": text}}, "model": "gpt-5.5", "effort": "low"}, &result); err != nil {
 			t.Fatal(err)
 		}
-		waitIdle(id)
-	}
-	requireHistory := func(id string, expected ...string) {
-		t.Helper()
-		if err := nativeReportingRequireHistory(ctx, client, id, expected...); err != nil {
+		if err := commitBarrier.awaitCommittedTurn(ctx, client, arm, result.Turn.ID, text, "", nil, 0); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -451,7 +452,9 @@ func TestNativeWorkspaceReportingStateUpgrade(t *testing.T) {
 		if err != nil || mode != predecessor.settings.CollaborationMode {
 			t.Fatalf("saved predecessor collaboration mode = %q, want %q: %v", mode, predecessor.settings.CollaborationMode, err)
 		}
-		requireHistory(predecessor.id, predecessor.bootstrap, predecessor.text)
+		if err := nativeReportingRequireSavedPredecessor(ctx, client, predecessor.id, predecessor); err != nil {
+			t.Fatal(err)
+		}
 		receipt, found, err := client.ReconcileSend(ctx, predecessor.id, predecessor.text, predecessor.receipt.ClientUserMessageID, "")
 		if err != nil || !found || receipt != predecessor.receipt {
 			t.Fatalf("saved predecessor receipt changed: %+v want %+v found=%v: %v", receipt, predecessor.receipt, found, err)
@@ -459,10 +462,7 @@ func TestNativeWorkspaceReportingStateUpgrade(t *testing.T) {
 	}
 	newPredecessor := func(label, text string) nativeReportingPredecessor {
 		t.Helper()
-		predecessor, err := nativeReportingNewPredecessor(ctx, client, root, settings, label, text, func(id string) error {
-			waitIdle(id)
-			return nil
-		})
+		predecessor, err := nativeReportingNewPredecessor(ctx, client, commitBarrier, root, settings, label, text)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -541,7 +541,9 @@ func TestNativeWorkspaceReportingStateUpgrade(t *testing.T) {
 		if response.Thread.Model != parent.settings.Model || response.Thread.ModelProvider != parent.settings.ModelProvider || response.Thread.ReasoningEffort != parent.settings.ReasoningEffort {
 			t.Fatalf("fork did not retain predecessor settings: %+v", response.Thread)
 		}
-		requireHistory(id, parent.text)
+		if err := nativeReportingRequireSavedPredecessor(ctx, client, id, parent); err != nil {
+			t.Fatal(err)
+		}
 	}
 	requireHeldQueue()
 	// Warm members were materialized before the reporting server existed.

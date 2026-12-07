@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/aither64/codex-web/codex"
 	"github.com/coder/websocket"
@@ -27,10 +28,10 @@ type nativeReportingPredecessor struct {
 func nativeReportingNewPredecessor(
 	ctx context.Context,
 	client *codex.Client,
+	barrier *nativeReportingCommitBarrier,
 	cwd string,
 	settings codex.ThreadSettings,
 	label, text string,
-	waitIdle func(string) error,
 ) (nativeReportingPredecessor, error) {
 	fail := func(stage string, err error) (nativeReportingPredecessor, error) {
 		return nativeReportingPredecessor{}, fmt.Errorf("predecessor %s %s: %w", label, stage, err)
@@ -53,6 +54,10 @@ func nativeReportingNewPredecessor(
 	}
 	// A fresh thread has no durable rollout. Establish one direct first turn
 	// before the ordinary receipt-bearing Send, whose contract resumes history.
+	bootstrapArm, err := barrier.arm(id)
+	if err != nil {
+		return fail("bootstrap_arm", err)
+	}
 	if err := client.Request(ctx, "turn/start", map[string]any{
 		"threadId": id,
 		"input":    []any{map[string]any{"type": "text", "text": bootstrap}},
@@ -64,8 +69,8 @@ func nativeReportingNewPredecessor(
 	if started.Turn.ID == "" {
 		return fail("bootstrap_receipt", errors.New("turn/start returned no turn"))
 	}
-	if err := waitIdle(id); err != nil {
-		return fail("bootstrap_idle", err)
+	if err := barrier.awaitCommittedTurn(ctx, client, bootstrapArm, started.Turn.ID, bootstrap, "", nil, 1); err != nil {
+		return fail("bootstrap_commit", err)
 	}
 	materialized, err := client.HistoryMaterialized(ctx, id, cwd)
 	if err != nil {
@@ -81,18 +86,19 @@ func nativeReportingNewPredecessor(
 		return fail("before_receipt", err)
 	}
 	clientID := "native-reporting-upgrade-" + label + "-message"
+	receiptArm, err := barrier.arm(id)
+	if err != nil {
+		return fail("receipt_arm", err)
+	}
 	receipt, err := client.Send(ctx, id, text, clientID, "")
 	if err != nil {
 		return fail("receipt_send", err)
 	}
-	if err := waitIdle(id); err != nil {
-		return fail("receipt_idle", err)
-	}
 	if receipt.TurnID == "" || receipt.TurnID == started.Turn.ID || receipt.ClientUserMessageID != clientID || receipt.QueuedSubmissionID != "" || receipt.Steered {
 		return fail("receipt_identity", fmt.Errorf("unexpected receipt %+v", receipt))
 	}
-	if err := nativeReportingRequireHistory(ctx, client, id, bootstrap, text); err != nil {
-		return fail("receipt_history", err)
+	if err := barrier.awaitCommittedTurn(ctx, client, receiptArm, receipt.TurnID, text, clientID, &receipt, 1); err != nil {
+		return fail("receipt_commit", err)
 	}
 	return nativeReportingPredecessor{
 		id: id, project: project.ID, text: text, bootstrap: bootstrap, bootstrapTurn: started.Turn.ID,
@@ -119,16 +125,71 @@ func nativeReportingRequireHistory(ctx context.Context, client *codex.Client, id
 	return nil
 }
 
+func nativeReportingRequireSavedPredecessor(
+	ctx context.Context, client *codex.Client, threadID string, predecessor nativeReportingPredecessor,
+) error {
+	transcript, err := client.ReadThread(ctx, threadID)
+	if err != nil {
+		return err
+	}
+	if transcript.ThreadID != threadID {
+		return fmt.Errorf("saved predecessor history returned thread %s, want %s", transcript.ThreadID, threadID)
+	}
+	bootstrapText, bootstrapTuple := 0, 0
+	receiptText, receiptClient, receiptTuple := 0, 0, 0
+	for _, entry := range transcript.Entries {
+		if entry.Kind != "userMessage" {
+			continue
+		}
+		if entry.Text == predecessor.bootstrap {
+			bootstrapText++
+		}
+		if entry.TurnID == predecessor.bootstrapTurn && entry.TurnStatus == "completed" &&
+			entry.Text == predecessor.bootstrap && entry.ClientUserMessageID == "" {
+			bootstrapTuple++
+		}
+		if entry.Text == predecessor.text {
+			receiptText++
+		}
+		if entry.ClientUserMessageID == predecessor.receipt.ClientUserMessageID {
+			receiptClient++
+		}
+		if entry.TurnID == predecessor.receipt.TurnID && entry.TurnStatus == "completed" &&
+			entry.Text == predecessor.text && entry.ClientUserMessageID == predecessor.receipt.ClientUserMessageID {
+			receiptTuple++
+		}
+	}
+	if bootstrapText != 1 || bootstrapTuple != 1 || receiptText != 1 || receiptClient != 1 || receiptTuple != 1 {
+		return fmt.Errorf("saved predecessor tuple counts bootstrapText=%d bootstrap=%d receiptText=%d receiptClient=%d receipt=%d",
+			bootstrapText, bootstrapTuple, receiptText, receiptClient, receiptTuple)
+	}
+	return nil
+}
+
 type predecessorWireTurn struct {
-	id, text, clientID string
+	id, text, clientID, status string
+	missingUser                bool
 }
 
 type predecessorWireThread struct {
 	id, cwd, project, rollout string
 	model, provider, effort   string
 	materialized, loaded      bool
+	revision                  int
 	turns                     []predecessorWireTurn
 	queue                     []codex.QueueEntry
+}
+
+type predecessorWireConnection struct {
+	connection *websocket.Conn
+	observer   bool
+	mu         sync.Mutex
+}
+
+func (c *predecessorWireConnection) write(value any) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return threadCommandWriteObject(c.connection, value)
 }
 
 type predecessorWire struct {
@@ -137,24 +198,63 @@ type predecessorWire struct {
 	projects        map[string]codex.ProjectMetadata
 	threads         map[string]*predecessorWireThread
 	methods         map[string][]string
+	connections     map[*websocket.Conn]*predecessorWireConnection
 	next            int
 	failBootstrap   bool
 	forgetBootstrap bool
 	cancelBootstrap context.CancelFunc
+	gateNextTurn    bool
+	acceptedTurn    chan struct{}
+	releaseTurn     chan struct{}
+	committedTurn   chan struct{}
+	eventsBeforeRPC bool
+	silentCommit    bool
+	wrongTarget     bool
+	wrongClient     bool
+	duplicateTurn   bool
+	missingUser     bool
+	turnStatus      string
 }
 
 func newPredecessorWire(t *testing.T) *predecessorWire {
 	return &predecessorWire{
 		dir: t.TempDir(), projects: make(map[string]codex.ProjectMetadata),
 		threads: make(map[string]*predecessorWireThread), methods: make(map[string][]string),
+		connections: make(map[*websocket.Conn]*predecessorWireConnection),
 	}
 }
 
 func (w *predecessorWire) appServer(t *testing.T) string {
 	return threadCommandAppServer(t, func(connection *websocket.Conn) error {
-		if err := threadCommandHandshake(connection); err != nil {
+		request, err := threadCommandReadObject(connection)
+		if err != nil {
 			return err
 		}
+		params, _ := request["params"].(map[string]any)
+		capabilities, _ := params["capabilities"].(map[string]any)
+		clientInfo, _ := params["clientInfo"].(map[string]any)
+		if request["method"] != "initialize" || capabilities["experimentalApi"] != true {
+			return fmt.Errorf("invalid predecessor App Server initialization: %#v", request)
+		}
+		client := &predecessorWireConnection{connection: connection, observer: fmt.Sprint(clientInfo["name"]) == "dev-workspace-native-reporting-commit-observer"}
+		if err := client.write(map[string]any{"id": request["id"], "result": map[string]any{"userAgent": "codex-cli/99.0.0"}}); err != nil {
+			return err
+		}
+		initialized, err := threadCommandReadObject(connection)
+		if err != nil {
+			return err
+		}
+		if initialized["method"] != "initialized" {
+			return fmt.Errorf("invalid predecessor initialized notification: %#v", initialized)
+		}
+		w.mu.Lock()
+		w.connections[connection] = client
+		w.mu.Unlock()
+		defer func() {
+			w.mu.Lock()
+			delete(w.connections, connection)
+			w.mu.Unlock()
+		}()
 		for {
 			request, err := threadCommandReadObject(connection)
 			if err != nil {
@@ -162,6 +262,15 @@ func (w *predecessorWire) appServer(t *testing.T) string {
 					return nil
 				}
 				return err
+			}
+			if request["method"] == "turn/start" {
+				if err := w.handleTurnStart(client, request); err != nil {
+					if predecessorWireConnectionEnded(err) {
+						return nil
+					}
+					return err
+				}
+				continue
 			}
 			result, rpcCode, rpcMessage, err := w.request(request)
 			if err != nil {
@@ -172,7 +281,16 @@ func (w *predecessorWire) appServer(t *testing.T) string {
 				delete(response, "result")
 				response["error"] = map[string]any{"code": rpcCode, "message": rpcMessage}
 			}
-			if err := threadCommandWriteObject(connection, response); err != nil {
+			if request["method"] == "thread/start" && rpcCode == 0 {
+				resultMap, _ := result.(map[string]any)
+				threadMap, _ := resultMap["thread"].(map[string]any)
+				if threadID := fmt.Sprint(threadMap["id"]); threadID != "" {
+					if err := w.broadcast(predecessorWireReadStateNotification(threadID, "revision-0")); err != nil {
+						return err
+					}
+				}
+			}
+			if err := client.write(response); err != nil {
 				if predecessorWireConnectionEnded(err) {
 					return nil
 				}
@@ -180,6 +298,162 @@ func (w *predecessorWire) appServer(t *testing.T) string {
 			}
 		}
 	})
+}
+
+func (w *predecessorWire) handleTurnStart(client *predecessorWireConnection, request map[string]any) error {
+	params, _ := request["params"].(map[string]any)
+	threadID, _ := params["threadId"].(string)
+	w.mu.Lock()
+	w.methods[threadID] = append(w.methods[threadID], "turn/start")
+	thread := w.threads[threadID]
+	if thread == nil {
+		w.mu.Unlock()
+		return errors.New("turn/start used unknown thread")
+	}
+	text := predecessorWireInputText(params["input"])
+	clientID, _ := params["clientUserMessageId"].(string)
+	bootstrap := !thread.materialized
+	if bootstrap && w.failBootstrap {
+		w.mu.Unlock()
+		return client.write(map[string]any{"id": request["id"], "error": map[string]any{"code": -32600, "message": "synthetic bootstrap refusal"}})
+	}
+	if bootstrap && clientID != "" {
+		w.mu.Unlock()
+		return client.write(map[string]any{"id": request["id"], "error": map[string]any{"code": -32600, "message": "missing source rollout"}})
+	}
+	turnID := threadID + "-bootstrap"
+	if !bootstrap {
+		turnID = fmt.Sprintf("%s-turn-%d", threadID, len(thread.turns)+1)
+	}
+	gate, accepted, release, committed := w.gateNextTurn, w.acceptedTurn, w.releaseTurn, w.committedTurn
+	early := w.eventsBeforeRPC
+	w.gateNextTurn, w.eventsBeforeRPC = false, false
+	w.acceptedTurn, w.releaseTurn, w.committedTurn = nil, nil, nil
+	if !gate {
+		accepted, release, committed = nil, nil, nil
+	}
+	forget, cancel := w.forgetBootstrap && bootstrap, w.cancelBootstrap
+	wrongTarget, wrongClient, duplicate := w.wrongTarget, w.wrongClient, w.duplicateTurn
+	missingUser, turnStatus := w.missingUser, w.turnStatus
+	silentCommit := w.silentCommit
+	w.wrongTarget, w.wrongClient, w.duplicateTurn = false, false, false
+	w.missingUser, w.turnStatus = false, ""
+	w.silentCommit = false
+	w.mu.Unlock()
+
+	// An idle notification without a newly published read-state revision is not
+	// evidence for this turn. Every real commit below publishes both boundaries.
+	if err := w.broadcast(predecessorWireStatusNotification(threadID, "idle")); err != nil {
+		return err
+	}
+	commit := func() error {
+		w.mu.Lock()
+		thread := w.threads[threadID]
+		if thread == nil {
+			w.mu.Unlock()
+			return errors.New("turn thread disappeared before commit")
+		}
+		if bootstrap && !forget {
+			if err := os.WriteFile(thread.rollout, []byte("{}\n"), 0o600); err != nil {
+				w.mu.Unlock()
+				return err
+			}
+			thread.materialized = true
+		}
+		if !forget {
+			committedID, committedClient := turnID, clientID
+			if wrongTarget {
+				committedID += "-wrong"
+			}
+			if wrongClient {
+				committedClient += "-wrong"
+			}
+			turn := predecessorWireTurn{id: committedID, text: text, clientID: committedClient, status: turnStatus, missingUser: missingUser}
+			thread.turns = append(thread.turns, turn)
+			if duplicate {
+				thread.turns = append(thread.turns, turn)
+			}
+		}
+		thread.revision++
+		revision := fmt.Sprintf("revision-%d", thread.revision)
+		w.mu.Unlock()
+		if committed != nil {
+			close(committed)
+		}
+		if silentCommit {
+			return nil
+		}
+		if err := w.broadcast(predecessorWireReadStateNotification(threadID, revision)); err != nil {
+			return err
+		}
+		return w.broadcast(predecessorWireStatusNotification(threadID, "idle"))
+	}
+	response := map[string]any{"id": request["id"], "result": map[string]any{"modelProvider": thread.provider, "turn": map[string]any{"id": turnID}}}
+	if early {
+		if err := commit(); err != nil {
+			return err
+		}
+	}
+	if err := client.write(response); err != nil {
+		return err
+	}
+	if cancel != nil {
+		cancel()
+	}
+	if accepted != nil {
+		close(accepted)
+	}
+	if gate && release != nil {
+		<-release
+	}
+	if !early {
+		return commit()
+	}
+	return nil
+}
+
+func predecessorWireReadStateNotification(thread, revision string) map[string]any {
+	return map[string]any{"method": "thread/readState/changed", "params": map[string]any{
+		"threadId": thread, "readState": map[string]any{"revision": revision, "firstUnread": nil},
+	}}
+}
+
+func predecessorWireStatusNotification(thread, status string) map[string]any {
+	return map[string]any{"method": "thread/status/changed", "params": map[string]any{
+		"threadId": thread, "status": map[string]any{"type": status},
+	}}
+}
+
+func (w *predecessorWire) broadcast(value any) error {
+	w.mu.Lock()
+	connections := make([]*predecessorWireConnection, 0, len(w.connections))
+	for _, connection := range w.connections {
+		connections = append(connections, connection)
+	}
+	w.mu.Unlock()
+	for _, connection := range connections {
+		if err := connection.write(value); err != nil && !predecessorWireConnectionEnded(err) {
+			return err
+		}
+	}
+	return nil
+}
+
+func (w *predecessorWire) closeObserver() bool {
+	w.mu.Lock()
+	var observer *predecessorWireConnection
+	for _, connection := range w.connections {
+		if connection.observer {
+			observer = connection
+			break
+		}
+	}
+	w.mu.Unlock()
+	if observer == nil {
+		return false
+	}
+	observer.connection.CloseNow()
+	return true
 }
 
 func (w *predecessorWire) request(request map[string]any) (any, int, string, error) {
@@ -216,34 +490,6 @@ func (w *predecessorWire) request(request map[string]any) (any, int, string, err
 		}
 		w.threads[id] = thread
 		return map[string]any{"modelProvider": provider, "thread": map[string]any{"id": id, "cwd": thread.cwd, "projectId": project}}, 0, "", nil
-	case "turn/start":
-		if thread == nil {
-			return nil, 0, "", errors.New("turn/start used unknown thread")
-		}
-		text := predecessorWireInputText(params["input"])
-		clientID, _ := params["clientUserMessageId"].(string)
-		if !thread.materialized {
-			if w.failBootstrap {
-				return nil, -32600, "synthetic bootstrap refusal", nil
-			}
-			if clientID != "" {
-				return nil, -32600, "missing source rollout", nil
-			}
-			if w.cancelBootstrap != nil {
-				w.cancelBootstrap()
-			}
-			if !w.forgetBootstrap {
-				if err := os.WriteFile(thread.rollout, []byte("{}\n"), 0o600); err != nil {
-					return nil, 0, "", err
-				}
-				thread.materialized = true
-				thread.turns = append(thread.turns, predecessorWireTurn{id: thread.id + "-bootstrap", text: text})
-			}
-			return map[string]any{"modelProvider": thread.provider, "turn": map[string]any{"id": thread.id + "-bootstrap"}}, 0, "", nil
-		}
-		turnID := fmt.Sprintf("%s-turn-%d", thread.id, len(thread.turns)+1)
-		thread.turns = append(thread.turns, predecessorWireTurn{id: turnID, text: text, clientID: clientID})
-		return map[string]any{"modelProvider": thread.provider, "turn": map[string]any{"id": turnID}}, 0, "", nil
 	case "thread/resume":
 		if thread == nil || !thread.materialized {
 			return nil, -32600, "missing source rollout", nil
@@ -261,8 +507,12 @@ func (w *predecessorWire) request(request map[string]any) (any, int, string, err
 		if thread == nil || !thread.materialized {
 			return nil, -32600, "thread " + threadID + " is not materialized yet; thread/turns/list is unavailable before first user message", nil
 		}
-		turns := make([]any, 0, len(thread.turns))
-		for index := len(thread.turns) - 1; index >= 0; index-- {
+		limit := len(thread.turns)
+		if requested, ok := params["limit"].(float64); ok && requested >= 0 && int(requested) < limit {
+			limit = int(requested)
+		}
+		turns := make([]any, 0, limit)
+		for index := len(thread.turns) - 1; index >= 0 && len(turns) < limit; index-- {
 			turns = append(turns, predecessorWireTurnObject(thread.turns[index]))
 		}
 		return map[string]any{"modelProvider": thread.provider, "data": turns}, 0, "", nil
@@ -301,7 +551,9 @@ func (w *predecessorWire) request(request map[string]any) (any, int, string, err
 }
 
 func predecessorWireConnectionEnded(err error) bool {
-	return websocket.CloseStatus(err) != -1 || strings.Contains(err.Error(), "EOF") || strings.Contains(err.Error(), "broken pipe")
+	return websocket.CloseStatus(err) != -1 || strings.Contains(err.Error(), "EOF") ||
+		strings.Contains(err.Error(), "broken pipe") || strings.Contains(err.Error(), "connection reset by peer") ||
+		strings.Contains(err.Error(), "use of closed network connection")
 }
 
 func (w *predecessorWire) threadMetadata(thread *predecessorWireThread) map[string]any {
@@ -333,7 +585,15 @@ func predecessorWireItem(turn predecessorWireTurn) map[string]any {
 }
 
 func predecessorWireTurnObject(turn predecessorWireTurn) map[string]any {
-	return map[string]any{"id": turn.id, "status": "completed", "items": []any{predecessorWireItem(turn)}}
+	status := turn.status
+	if status == "" {
+		status = "completed"
+	}
+	items := []any{predecessorWireItem(turn)}
+	if turn.missingUser {
+		items = []any{}
+	}
+	return map[string]any{"id": turn.id, "status": status, "items": items}
 }
 
 func TestNativeReportingPredecessorSetup(t *testing.T) {
@@ -366,6 +626,11 @@ func TestNativeReportingPredecessorSetup(t *testing.T) {
 	t.Run("materialized receipts survive reconnect and held queue", func(t *testing.T) {
 		wire := newPredecessorWire(t)
 		socket := wire.appServer(t)
+		barrier, err := newNativeReportingCommitBarrier(context.Background(), socket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer barrier.close()
 		receipts := t.TempDir()
 		newClient := func() *codex.Client {
 			return codex.NewWithOptions(socket, codex.ClientOptions{
@@ -382,10 +647,74 @@ func TestNativeReportingPredecessorSetup(t *testing.T) {
 			}
 		}()
 		settings := codex.ThreadSettings{Model: "gpt-5.5", ModelProvider: "fixture", ReasoningEffort: "low", CollaborationMode: "default", Policy: codex.ThreadPolicy{Sandbox: "read-only"}}
-		waitIdle := func(id string) error { return client.RequireThreadTurnsIdle(ctx, id) }
 		predecessors := make([]nativeReportingPredecessor, 0, 3)
 		for _, label := range []string{"member-zero", "member-one", "held"} {
-			predecessor, err := nativeReportingNewPredecessor(ctx, client, wire.dir, settings, label, "distinct predecessor history "+label, waitIdle)
+			var predecessor nativeReportingPredecessor
+			var err error
+			if label == "member-zero" {
+				wire.eventsBeforeRPC = true
+				predecessor, err = nativeReportingNewPredecessor(ctx, client, barrier, wire.dir, settings, label, "distinct predecessor history "+label)
+			} else if label == "member-one" {
+				for {
+					select {
+					case <-barrier.waiting:
+						continue
+					default:
+					}
+					break
+				}
+				accepted, release := make(chan struct{}), make(chan struct{})
+				wire.mu.Lock()
+				wire.gateNextTurn, wire.acceptedTurn, wire.releaseTurn = true, accepted, release
+				wire.mu.Unlock()
+				type predecessorResult struct {
+					predecessor nativeReportingPredecessor
+					err         error
+				}
+				result := make(chan predecessorResult, 1)
+				go func() {
+					value, setupErr := nativeReportingNewPredecessor(ctx, client, barrier, wire.dir, settings, label, "distinct predecessor history "+label)
+					result <- predecessorResult{value, setupErr}
+				}()
+				<-accepted
+				arm := <-barrier.waiting
+				wire.mu.Lock()
+				methods := append([]string(nil), wire.methods[arm.thread]...)
+				connections, observers := len(wire.connections), 0
+				for _, connection := range wire.connections {
+					if connection.observer {
+						observers++
+					}
+				}
+				wire.mu.Unlock()
+				if slices.Contains(methods, "thread/read") || slices.Contains(methods, "thread/turns/list") {
+					t.Fatalf("generic idle advanced commit barrier: %v", methods)
+				}
+				if connections != 2 || observers != 1 {
+					t.Fatalf("commit fixture connections = %d observers=%d, want two initialized clients and one observer", connections, observers)
+				}
+				for _, notification := range []map[string]any{
+					predecessorWireReadStateNotification("wrong-thread", "revision-99"),
+					predecessorWireStatusNotification("wrong-thread", "idle"),
+					predecessorWireReadStateNotification(arm.thread, arm.revision),
+					predecessorWireReadStateNotification(arm.thread, arm.revision),
+					predecessorWireStatusNotification(arm.thread, "idle"),
+				} {
+					if err := wire.broadcast(notification); err != nil {
+						t.Fatal(err)
+					}
+				}
+				select {
+				case completed := <-result:
+					t.Fatalf("old, duplicate, or wrong-thread event completed predecessor: %+v", completed)
+				default:
+				}
+				close(release)
+				completed := <-result
+				predecessor, err = completed.predecessor, completed.err
+			} else {
+				predecessor, err = nativeReportingNewPredecessor(ctx, client, barrier, wire.dir, settings, label, "distinct predecessor history "+label)
+			}
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -407,7 +736,7 @@ func TestNativeReportingPredecessorSetup(t *testing.T) {
 		client.Close()
 		client = newClient()
 		for _, predecessor := range predecessors {
-			if err := nativeReportingRequireHistory(ctx, client, predecessor.id, predecessor.bootstrap, predecessor.text); err != nil {
+			if err := nativeReportingRequireSavedPredecessor(ctx, client, predecessor.id, predecessor); err != nil {
 				t.Fatal(err)
 			}
 			receipt, found, err := client.ReconcileSend(ctx, predecessor.id, predecessor.text, predecessor.receipt.ClientUserMessageID, "")
@@ -439,13 +768,232 @@ func TestNativeReportingPredecessorSetup(t *testing.T) {
 		}
 	})
 
+	t.Run("repeated direct report text binds each returned turn", func(t *testing.T) {
+		wire := newPredecessorWire(t)
+		socket := wire.appServer(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		barrier, err := newNativeReportingCommitBarrier(ctx, socket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer barrier.close()
+		client := codex.NewWithOptions(socket, codex.ClientOptions{SubmissionDatabasePath: filepath.Join(t.TempDir(), "submissions.sqlite")})
+		defer client.Close()
+		predecessor, err := nativeReportingNewPredecessor(ctx, client, barrier, wire.dir,
+			codex.ThreadSettings{Model: "gpt-5.5", ReasoningEffort: "low"}, "repeat", "unique receipt text")
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := "send-report " + strings.Repeat("1", 32)
+		seed := func() string {
+			t.Helper()
+			arm, err := barrier.arm(predecessor.id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var started struct {
+				Turn struct {
+					ID string `json:"id"`
+				} `json:"turn"`
+			}
+			if err := client.Request(ctx, "turn/start", map[string]any{
+				"threadId": predecessor.id, "input": []any{map[string]any{"type": "text", "text": text}},
+				"model": "gpt-5.5", "effort": "low",
+			}, &started); err != nil {
+				t.Fatal(err)
+			}
+			if err := barrier.awaitCommittedTurn(ctx, client, arm, started.Turn.ID, text, "", nil, 0); err != nil {
+				t.Fatal(err)
+			}
+			return started.Turn.ID
+		}
+		first, second := seed(), seed()
+		if first == "" || second == "" || first == second {
+			t.Fatalf("repeated report turn identities = %q, %q", first, second)
+		}
+		transcript, err := client.ReadThread(ctx, predecessor.id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		turns := make(map[string]bool)
+		for _, entry := range transcript.Entries {
+			if entry.Kind == "userMessage" && entry.Text == text && entry.TurnStatus == "completed" {
+				turns[entry.TurnID] = true
+			}
+		}
+		if len(turns) != 2 || !turns[first] || !turns[second] {
+			t.Fatalf("repeated report history turns = %v, want %s and %s", turns, first, second)
+		}
+	})
+
+	t.Run("saved predecessor rejects rewritten native identities", func(t *testing.T) {
+		wire := newPredecessorWire(t)
+		socket := wire.appServer(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		barrier, err := newNativeReportingCommitBarrier(ctx, socket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer barrier.close()
+		client := codex.NewWithOptions(socket, codex.ClientOptions{SubmissionDatabasePath: filepath.Join(t.TempDir(), "submissions.sqlite")})
+		defer client.Close()
+		predecessor, err := nativeReportingNewPredecessor(ctx, client, barrier, wire.dir,
+			codex.ThreadSettings{Model: "gpt-5.5", ReasoningEffort: "low"}, "rewritten", "preserved receipt text")
+		if err != nil {
+			t.Fatal(err)
+		}
+		wire.mu.Lock()
+		thread := wire.threads[predecessor.id]
+		for index := range thread.turns {
+			turn := &thread.turns[index]
+			switch turn.id {
+			case predecessor.bootstrapTurn:
+				turn.id += "-rewritten"
+			case predecessor.receipt.TurnID:
+				turn.id += "-rewritten"
+				turn.clientID += "-rewritten"
+			}
+		}
+		beforeRead := strings.Count(strings.Join(wire.methods[predecessor.id], ","), "thread/read")
+		beforeTurns := strings.Count(strings.Join(wire.methods[predecessor.id], ","), "thread/turns/list")
+		wire.mu.Unlock()
+		if err := nativeReportingRequireSavedPredecessor(ctx, client, predecessor.id, predecessor); err == nil {
+			t.Fatal("rewritten native turn and client identities were accepted")
+		}
+		wire.mu.Lock()
+		defer wire.mu.Unlock()
+		methods := strings.Join(wire.methods[predecessor.id], ",")
+		if strings.Count(methods, "thread/read") != beforeRead+1 || strings.Count(methods, "thread/turns/list") != beforeTurns+1 {
+			t.Fatalf("saved tuple validator native reads = %v", wire.methods[predecessor.id])
+		}
+	})
+
+	for _, testCase := range []struct {
+		name      string
+		configure func(*predecessorWire)
+	}{
+		{name: "committed wrong target", configure: func(w *predecessorWire) { w.wrongTarget = true }},
+		{name: "committed wrong client", configure: func(w *predecessorWire) { w.wrongClient = true }},
+		{name: "committed duplicate user", configure: func(w *predecessorWire) { w.duplicateTurn = true }},
+		{name: "committed missing user", configure: func(w *predecessorWire) { w.missingUser = true }},
+		{name: "committed failed turn", configure: func(w *predecessorWire) { w.turnStatus = "failed" }},
+		{name: "committed interrupted turn", configure: func(w *predecessorWire) { w.turnStatus = "interrupted" }},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			wire := newPredecessorWire(t)
+			testCase.configure(wire)
+			socket := wire.appServer(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			barrier, err := newNativeReportingCommitBarrier(ctx, socket)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer barrier.close()
+			client := codex.NewWithOptions(socket, codex.ClientOptions{SubmissionDatabasePath: filepath.Join(t.TempDir(), "submissions.sqlite")})
+			defer client.Close()
+			_, err = nativeReportingNewPredecessor(ctx, client, barrier, wire.dir, codex.ThreadSettings{Model: "gpt-5.5", ReasoningEffort: "low"}, "invalid", "receipt text")
+			if err == nil || !strings.Contains(err.Error(), "bootstrap_commit") {
+				t.Fatalf("committed invalid turn error = %v", err)
+			}
+			wire.mu.Lock()
+			defer wire.mu.Unlock()
+			for _, methods := range wire.methods {
+				if strings.Count(strings.Join(methods, ","), "turn/start") != 1 || slices.Contains(methods, "thread/resume") || slices.Contains(methods, "thread/queue/add") {
+					t.Fatalf("invalid committed turn performed later work: %v", methods)
+				}
+			}
+		})
+	}
+
+	t.Run("observer coverage failures stop before reads", func(t *testing.T) {
+		for _, mode := range []string{"cancellation", "disconnect", "generation"} {
+			t.Run(mode, func(t *testing.T) {
+				wire := newPredecessorWire(t)
+				socket := wire.appServer(t)
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				barrier, err := newNativeReportingCommitBarrier(ctx, socket)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer barrier.close()
+				client := codex.NewWithOptions(socket, codex.ClientOptions{SubmissionDatabasePath: filepath.Join(t.TempDir(), "submissions.sqlite")})
+				defer client.Close()
+				arm, err := barrier.arm("unread-thread")
+				if err != nil {
+					t.Fatal(err)
+				}
+				switch mode {
+				case "cancellation":
+					cancel()
+				case "disconnect":
+					if !wire.closeObserver() {
+						t.Fatal("observer connection unavailable")
+					}
+				case "generation":
+					barrier.observe(codex.ObserverEvent{Kind: codex.ObserverConnected, Generation: arm.generation + 1, Sequence: arm.sequence + 1})
+				}
+				err = barrier.awaitCommittedTurn(ctx, client, arm, "unread-turn", "unread text", "", nil, 0)
+				if err == nil {
+					t.Fatal("observer coverage loss accepted")
+				}
+				wire.mu.Lock()
+				defer wire.mu.Unlock()
+				if len(wire.methods[arm.thread]) != 0 {
+					t.Fatalf("coverage failure performed native reads: %v", wire.methods[arm.thread])
+				}
+			})
+		}
+	})
+
+	t.Run("missing publication stops without another read or submit", func(t *testing.T) {
+		wire := newPredecessorWire(t)
+		socket := wire.appServer(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		barrier, err := newNativeReportingCommitBarrier(ctx, socket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer barrier.close()
+		client := codex.NewWithOptions(socket, codex.ClientOptions{SubmissionDatabasePath: filepath.Join(t.TempDir(), "submissions.sqlite")})
+		defer client.Close()
+		accepted, release, committed := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		wire.mu.Lock()
+		wire.gateNextTurn, wire.acceptedTurn, wire.releaseTurn, wire.committedTurn = true, accepted, release, committed
+		wire.silentCommit = true
+		wire.mu.Unlock()
+		result := make(chan error, 1)
+		go func() {
+			_, setupErr := nativeReportingNewPredecessor(ctx, client, barrier, wire.dir, codex.ThreadSettings{Model: "gpt-5.5", ReasoningEffort: "low"}, "missing-publication", "receipt text")
+			result <- setupErr
+		}()
+		<-accepted
+		arm := <-barrier.waiting
+		close(release)
+		<-committed
+		cancel()
+		if err := <-result; !errors.Is(err, context.Canceled) {
+			t.Fatalf("missing publication error = %v, want cancellation", err)
+		}
+		wire.mu.Lock()
+		defer wire.mu.Unlock()
+		methods := wire.methods[arm.thread]
+		if strings.Count(strings.Join(methods, ","), "turn/start") != 1 || slices.Contains(methods, "thread/read") || slices.Contains(methods, "thread/turns/list") {
+			t.Fatalf("missing publication performed another read or submit: %v", methods)
+		}
+	})
+
 	for _, testCase := range []struct {
 		name, stage  string
 		cancellation bool
 		configure    func(*predecessorWire, context.CancelFunc)
 	}{
 		{name: "bootstrap RPC failure", stage: "bootstrap_request", configure: func(w *predecessorWire, _ context.CancelFunc) { w.failBootstrap = true }},
-		{name: "missing persisted bootstrap", stage: "bootstrap_materialization", configure: func(w *predecessorWire, _ context.CancelFunc) { w.forgetBootstrap = true }},
+		{name: "missing persisted bootstrap", stage: "bootstrap_commit", configure: func(w *predecessorWire, _ context.CancelFunc) { w.forgetBootstrap = true }},
 		{name: "cancellation", cancellation: true, configure: func(w *predecessorWire, cancel context.CancelFunc) { w.cancelBootstrap = cancel }},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
@@ -453,19 +1001,17 @@ func TestNativeReportingPredecessorSetup(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			testCase.configure(wire, cancel)
-			client := codex.NewWithOptions(wire.appServer(t), codex.ClientOptions{
+			socket := wire.appServer(t)
+			barrier, barrierErr := newNativeReportingCommitBarrier(ctx, socket)
+			if barrierErr != nil {
+				t.Fatal(barrierErr)
+			}
+			defer barrier.close()
+			client := codex.NewWithOptions(socket, codex.ClientOptions{
 				SubmissionDatabasePath: filepath.Join(t.TempDir(), "submissions.sqlite"),
 			})
 			defer client.Close()
-			_, err := nativeReportingNewPredecessor(ctx, client, wire.dir, codex.ThreadSettings{Model: "gpt-5.5", ReasoningEffort: "low"}, "failure", "receipt text", func(id string) error {
-				if wire.forgetBootstrap {
-					return nil
-				}
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				return client.RequireThreadTurnsIdle(ctx, id)
-			})
+			_, err := nativeReportingNewPredecessor(ctx, client, barrier, wire.dir, codex.ThreadSettings{Model: "gpt-5.5", ReasoningEffort: "low"}, "failure", "receipt text")
 			if testCase.cancellation && !errors.Is(err, context.Canceled) {
 				t.Fatalf("setup error = %v, want context cancellation", err)
 			}
