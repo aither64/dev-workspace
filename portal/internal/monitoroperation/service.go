@@ -324,7 +324,11 @@ func (s *Service) ResolveEffects(ctx context.Context, caller string, req Resolut
 	if op.Launch.TerminatedAt == nil {
 		op.Launch.TerminatedAt = &now
 		op.Launch.Termination = "quiescent"
-		op.Launch.State = "terminated"
+		// A canceled preparation has no launch receipt. Retain its exact unsent
+		// state so later inventory and native proofs can recognize that fact.
+		if op.Launch.State != "canceled-unsent" && op.Launch.State != "unsubmitted" {
+			op.Launch.State = "terminated"
+		}
 	}
 	if op.CanceledAt == nil {
 		op.CanceledAt = &now
@@ -566,7 +570,7 @@ func (s *Store) inventoryOperations(ops []Operation, slug, root string) (Invento
 			threads[op.Launch.ThreadID], projects[op.Launch.ProjectID] = true, true
 			view.Threads = append(view.Threads, OwnedThread{OperationID: op.ID, ProjectID: op.Launch.ProjectID, ThreadID: op.Launch.ThreadID, Cwd: filepath.Join(s.workspace, "work", slug), Settings: utilitySettings(op), Disposition: op.Disposition})
 		}
-		if op.Disposition == "archiving" || op.Launch.CreateAttempted && op.Launch.ThreadID == "" || op.Launch.BootstrapAttempted && op.Launch.Receipt == nil && op.Launch.State != "canceled-unsent" && op.Launch.State != "unsubmitted" {
+		if op.Disposition == "archiving" || op.Launch.CreateAttempted && op.Launch.ThreadID == "" || op.Launch.BootstrapAttempted && op.Launch.Receipt == nil && op.Launch.State != "canceled-unsent" && op.Launch.State != "unsubmitted" && !canceledPreparation(op) {
 			view.Unresolved = append(view.Unresolved, op.ID)
 		}
 		if op.Launch.TerminatedAt == nil {

@@ -169,15 +169,19 @@ module DevWorkspaceHost
         output = capture_env!(environment, File.join(preselection_session_package, 'bin/workspace-portal'), *args)
         raise Error, 'fork helper acknowledgement exceeds bounds' if output.bytesize > 4096
         base = {'schema' => Integer, 'operationId' => String, 'verified' => :bool}
-        result = ProviderBindings.parse(output, 4096, base.merge('previousStateDigest?' => String, 'reason?' => String))
+        result = ProviderBindings.parse(output, 4096, base.merge('previousStateDigest?' => String, 'reason?' => String, 'monitorOperationId?' => String))
         raise Error, 'fork helper acknowledgement changed' unless result['schema'] == 1 && result['operationId'] == operation['id']
         if result['verified']
           ProviderBindings.shape!(result, base)
           result
         else
-          ProviderBindings.shape!(result, base.merge('previousStateDigest' => String, 'reason' => String))
+          ProviderBindings.shape!(result, base.merge('previousStateDigest' => String, 'reason' => String, 'monitorOperationId?' => String))
           raise Error, 'fork capture readiness proof changed' unless ProviderBindings.digest?(result['previousStateDigest']) &&
-            %w[source_active source_unproved source_queued].include?(result['reason'])
+            %w[source_active source_unproved source_queued monitor_unproved].include?(result['reason'])
+          if result.key?('monitorOperationId')
+            raise Error, 'fork monitor identity is invalid' unless result['reason'] == 'monitor_unproved' &&
+              result['monitorOperationId'].match?(/\A(?:[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\z/)
+          end
           provider_fork_capture_wait(entry, operation, result)
         end
       end
@@ -218,8 +222,10 @@ module DevWorkspaceHost
         current['blockers'] = [{
           'source_active' => 'Waiting for source work to finish.',
           'source_unproved' => 'Source readiness could not be verified. The provider switch is held.',
-          'source_queued' => 'Waiting for queued work to finish. The switch has not moved or removed it.'
+          'source_queued' => 'Waiting for queued work to finish. The switch has not moved or removed it.',
+          'monitor_unproved' => 'Monitoring work has not been proved finished. Check the original monitor operation before retrying.'
         }.fetch(result['reason'])]
+        current['blockers'][0] += " Monitor: #{result['monitorOperationId']}." if result['monitorOperationId']
         current['updatedAt'] = Time.now.utc.iso8601
         provider_write_state(entry, state)
       end
@@ -1196,6 +1202,7 @@ module DevWorkspaceHost
 
     def provider_operation_view(entry, operation)
       view = operation.slice('id', 'target', 'phase', 'blockers', 'message', 'stage', 'session', 'sessions', 'createdAt', 'updatedAt', 'cancelRequested', 'dismissed')
+      view['blockers'] = [] if ProviderBindings.fork_strategy?(operation['strategy']) && operation['phase'] == 'applying'
       view['canCancel'] = provider_scoped_cancelable?(operation) && !operation['cancelRequested']
       view['finishedAt'] = operation['updatedAt'] if %w[applied failed canceled].include?(operation['phase'])
       if operation['strategy'] == 'scoped-v1'

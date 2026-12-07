@@ -202,6 +202,48 @@ func TestMonitorLifecycleCanceledPreparationUsesOnlyExactReadOnlyException(t *te
 	}
 }
 
+func TestCanceledUnsubmittedResolutionPreservesFreshProofAndInventory(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		t.Run(fmt.Sprint("legacy=", legacy), func(t *testing.T) {
+			service, client, lifecycle, op := lifecycleFixture(t)
+			client.accepted, client.prepared = false, true
+			client.idleError = errors.New("ordinary idle refuses prepared input")
+			now := time.Now().UTC()
+			op.CanceledAt = &now
+			op.Launch.Receipt, op.Launch.State = nil, "unsubmitted"
+			if err := service.Store.save(op); err != nil {
+				t.Fatal(err)
+			}
+			resolved, err := service.ResolveEffects(context.Background(), "lead", ResolutionRequest{
+				OperationID: op.ID, ResolutionID: strings.Repeat("d", 32), Evidence: []string{"no source launch"}, Detail: "Canceled before submission",
+			})
+			if err != nil || resolved.Launch.State != "canceled-unsent" || resolved.Launch.TerminatedAt == nil || resolved.Launch.Receipt != nil {
+				t.Fatalf("resolution lost unsent provenance: %+v %v", resolved.Launch, err)
+			}
+			if legacy {
+				resolved.Launch.State = "terminated"
+				if err := service.Store.save(resolved); err != nil {
+					t.Fatal(err)
+				}
+			}
+			inventory, err := service.Store.Inventory(context.Background(), op.Owner.Slug, op.Owner.RootThreadID)
+			if err != nil || len(inventory.Unresolved) != 0 || len(inventory.Blockers) != 0 {
+				t.Fatal("resolved preparation remains fenced", inventory, err)
+			}
+			if err := lifecycle.RequireIdle(context.Background(), op.Owner.Slug, op.Owner.RootThreadID, false); err != nil {
+				t.Fatal(err)
+			}
+			client.prepared = false
+			if err := lifecycle.RequireIdle(context.Background(), op.Owner.Slug, op.Owner.RootThreadID, false); err == nil {
+				t.Fatal("resolution replaced fresh receipt proof")
+			}
+			if client.archives != 0 || client.starts != 1 || client.sends != 1 {
+				t.Fatal("resolution caused native effects")
+			}
+		})
+	}
+}
+
 func TestMonitorLifecycleCanceledBeforeBootstrapRequiresExactFreshProof(t *testing.T) {
 	_, client, lifecycle, op := lifecycleFixture(t)
 	now := time.Now().UTC()

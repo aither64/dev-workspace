@@ -415,7 +415,11 @@ func buildProviderInventoryAdmission(ctx context.Context, client *workspacecodex
 				return nil
 			}
 			guard := fork.State.Operation.Automatic
-			if guard==nil {if err:=client.CancelAutomaticRetry(ctx,thread.ID,"settings_changed");err!=nil{return err}}
+			if guard == nil {
+				if err := client.CancelAutomaticRetry(ctx, thread.ID, "settings_changed"); err != nil {
+					return err
+				}
+			}
 			if guard != nil {
 				if err := client.RequireProviderFallbackSource(ctx, fork.Currents[thread.ID], thread.ID, *guard); err != nil {
 					return err
@@ -485,28 +489,37 @@ func buildProviderInventoryAdmission(ctx context.Context, client *workspacecodex
 			return result, err
 		}
 		if fork == nil || fork.includesLead(summary.Slug) {
-			inventory, err := monitorStore.Inventory(ctx, summary.Slug, summary.Codex.ThreadID)
-			if err != nil {
-				return result, err
-			}
-			result.Blockers = append(result.Blockers, inventory.Unresolved...)
-			result.Blockers = append(result.Blockers, inventory.Blockers...)
-			for _, utility := range inventory.Threads {
-				op, err := monitorStore.Get(ctx, utility.OperationID)
+			if fork != nil {
+				// Utilities keep their original provider and ownership. Their own
+				// lifecycle proof handles canceled, definitely-unsent preparations;
+				// roster-thread readiness cannot interpret those retained receipts.
+				if err := requireProviderForkMonitors(ctx, monitorStore, client, summary.Slug, summary.Codex.ThreadID); err != nil {
+					return result, err
+				}
+			} else {
+				inventory, err := monitorStore.Inventory(ctx, summary.Slug, summary.Codex.ThreadID)
 				if err != nil {
 					return result, err
 				}
-				state, err := monitors.State(ctx, op)
-				if err != nil {
-					return result, err
-				}
-				if monitoroperation.HasUnresolvedEffects(op) {
-					result.Blockers = append(result.Blockers, utility.OperationID+": external work remains unresolved")
-				}
-				if state != workspacecodex.ArchiveArchived {
-					if err := add(providerThread{ID: utility.ThreadID, Slug: summary.Slug, Cwd: utility.Cwd,
-						MonitorOperationID: utility.OperationID, Settings: utility.Settings}); err != nil {
+				result.Blockers = append(result.Blockers, inventory.Unresolved...)
+				result.Blockers = append(result.Blockers, inventory.Blockers...)
+				for _, utility := range inventory.Threads {
+					op, err := monitorStore.Get(ctx, utility.OperationID)
+					if err != nil {
 						return result, err
+					}
+					state, err := monitors.State(ctx, op)
+					if err != nil {
+						return result, err
+					}
+					if monitoroperation.HasUnresolvedEffects(op) {
+						result.Blockers = append(result.Blockers, utility.OperationID+": external work remains unresolved")
+					}
+					if state != workspacecodex.ArchiveArchived {
+						if err := add(providerThread{ID: utility.ThreadID, Slug: summary.Slug, Cwd: utility.Cwd,
+							MonitorOperationID: utility.OperationID, Settings: utility.Settings}); err != nil {
+							return result, err
+						}
 					}
 				}
 			}

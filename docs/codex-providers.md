@@ -95,7 +95,14 @@ activation, a request may use an old definition or fail to find one. Requests
 do not repair that state. After manual unit changes, reload the user manager
 before making a provider request.
 
-Native checks use metadata without loading transcript pages. The worker locks
+Canceled monitor preparations do not block a switch when fresh native and
+submission checks prove that they never launched. Uncertain utility execution,
+unfinished external work and unknown message receipts still hold the switch.
+Status identifies monitoring work as the blocker; inspect the original monitor
+operation and resolve its effects only when the evidence is complete. Utilities
+keep their original provider, owner and history.
+
+Readiness checks use metadata without loading transcript pages. The worker locks
 only affected session runtimes and shares the package-generation lock. A session
 switch does not wait for unrelated turns, goals, queued input, stale submission
 receipts, utility threads or VM processes. A workspace-default change waits for

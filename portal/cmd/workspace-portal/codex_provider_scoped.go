@@ -367,9 +367,71 @@ func withProviderForkLocks(ctx context.Context, authority, stateRoot, workspace 
 
 // Only capture may turn this finite refusal into a waiting disposition. Once a
 // snapshot exists, the same refusal remains an error under ordinary recovery.
-type providerForkCaptureReadiness struct{ Reason string }
+type providerForkCaptureReadiness struct {
+	Reason    string
+	Cause     error
+	MonitorID string
+}
 
 func (e *providerForkCaptureReadiness) Error() string { return "fork source readiness: " + e.Reason }
+func (e *providerForkCaptureReadiness) Unwrap() error { return e.Cause }
+
+type providerMonitorClient interface {
+	monitoroperation.LifecycleClient
+	HasActiveGoal(context.Context, string) (bool, error)
+}
+
+func requireProviderForkMonitors(ctx context.Context, store *monitoroperation.Store, client providerMonitorClient, slug, root string) error {
+	monitors := monitoroperation.Lifecycle{Store: store, Client: client}
+	monitorID := ""
+	blocked := func(err error) error {
+		return &providerForkCaptureReadiness{Reason: "monitor_unproved", Cause: err, MonitorID: monitorID}
+	}
+	inventory, err := monitors.Store.Inventory(ctx, slug, root)
+	if err != nil {
+		return blocked(err)
+	}
+	if len(inventory.Unresolved) > 0 {
+		if id := strings.SplitN(inventory.Unresolved[0], ":", 2)[0]; queueOperationID(id) || len(id) == 32 && strings.Trim(id, "0123456789abcdef") == "" {
+			monitorID = id
+		}
+		return blocked(errors.New("monitor launch or delivery remains unresolved"))
+	}
+	operations, err := monitors.Store.List(ctx, slug)
+	if err != nil {
+		return blocked(err)
+	}
+	for _, op := range operations {
+		if op.Disposition == "archived" {
+			continue
+		}
+		monitorID = op.ID
+		if op.Owner.RootThreadID != root || monitoroperation.HasUnresolvedEffects(op) || op.Launch.TerminatedAt == nil && op.CanceledAt == nil {
+			return blocked(errors.New("monitor execution or external effects remain unresolved"))
+		}
+		// Fresh native/receipt proof may settle a canceled, unsent preparation
+		// without a termination receipt. No watcher or continuation is launched.
+		if err := monitors.ProveQuiescent(ctx, op); err != nil {
+			return blocked(err)
+		}
+		if op.Launch.ThreadID != "" {
+			state, err := monitors.State(ctx, op)
+			if err != nil {
+				return blocked(err)
+			}
+			if state != workspacecodex.ArchiveArchived {
+				active, err := client.HasActiveGoal(ctx, op.Launch.ThreadID)
+				if err != nil {
+					return blocked(err)
+				}
+				if active {
+					return blocked(errors.New("monitor retains an active goal"))
+				}
+			}
+		}
+	}
+	return nil
+}
 
 func requireProviderForkIdle(ctx context.Context, client *workspacecodex.Client, thread providerThread, guardedFailure ...bool) error {
 	guarded := len(guardedFailure) == 1 && guardedFailure[0]
@@ -994,7 +1056,11 @@ func providerForkCommand(ctx context.Context, client *workspacecodex.Client, pat
 		if err := captureProviderFork(ctx, client, path, stateRoot, authority, profile, selected, previous, catalog, required, environment, func(ctx context.Context, a session.RuntimeAuthority) error { return a.VerifyTmux(ctx, "") }); err != nil {
 			var readiness *providerForkCaptureReadiness
 			if errors.As(err, &readiness) {
-				return json.NewEncoder(os.Stdout).Encode(map[string]any{"schema": 1, "operationId": operation, "verified": false, "previousStateDigest": providerForkDigest(previous), "reason": readiness.Reason})
+				result := map[string]any{"schema": 1, "operationId": operation, "verified": false, "previousStateDigest": providerForkDigest(previous), "reason": readiness.Reason}
+				if readiness.MonitorID != "" {
+					result["monitorOperationId"] = readiness.MonitorID
+				}
+				return json.NewEncoder(os.Stdout).Encode(result)
 			}
 			return err
 		}
@@ -1324,17 +1390,8 @@ func recheckProviderForkTemporaryWork(ctx context.Context, client *workspacecode
 		if source.Strategy == "fork-v2" && !slices.ContainsFunc(providerForkTargets(source), func(p providerForkSource) bool { return p.Current.Key.Slug == slug && p.Current.Key.Member == "lead" }) {
 			continue
 		}
-		inventory, err := store.Inventory(ctx, slug, source.Rosters[slug].Root)
-		if err != nil {
+		if err := requireProviderForkMonitors(ctx, store, client, slug, source.Rosters[slug].Root); err != nil {
 			return err
-		}
-		if len(inventory.Unresolved) > 0 || len(inventory.Blockers) > 0 {
-			return errors.New("fork scope has unresolved utility work")
-		}
-		for _, thread := range inventory.Threads {
-			if err := requireProviderForkIdle(ctx, client, providerThread{ID: thread.ThreadID, Cwd: thread.Cwd}); err != nil {
-				return err
-			}
 		}
 	}
 	ids, err := client.LoadedThreadIDs(ctx)

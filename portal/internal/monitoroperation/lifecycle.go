@@ -223,6 +223,16 @@ func knownMonitorReceipts(op Operation) error {
 	return nil
 }
 
+func canceledPreparation(op Operation) bool {
+	if op.CanceledAt == nil || op.Launch.Receipt != nil {
+		return false
+	}
+	return op.Launch.State == "canceled-unsent" || op.Launch.State == "unsubmitted" ||
+		// Older resolutions replaced the unsent state with terminated. Their
+		// evidence still needs the same fresh, exact prepared-send proof.
+		op.Launch.State == "terminated" && op.Launch.Termination == "quiescent" && op.Launch.TerminatedAt != nil && op.Resolution != nil
+}
+
 func (l Lifecycle) proveUtilityQuiescent(ctx context.Context, op Operation) error {
 	if op.Launch.ThreadID == "" {
 		if op.Launch.CreateAttempted {
@@ -235,7 +245,7 @@ func (l Lifecycle) proveUtilityQuiescent(ctx context.Context, op Operation) erro
 		return err
 	}
 	cwd := filepath.Join(l.Store.workspace, "work", op.Owner.Slug)
-	if op.CanceledAt != nil && (op.Launch.State == "canceled-unsent" || op.Launch.State == "unsubmitted") {
+	if canceledPreparation(op) {
 		// Preserve a definitely-unsubmitted preparation instead of deleting its
 		// receipt identity. This exception is exact; other attempts remain fenced.
 		if observer, ok := l.Client.(interface {
