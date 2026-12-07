@@ -390,11 +390,6 @@ func TestNativeWorkspaceReportingStateUpgrade(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	type predecessorState struct {
-		id, project, text string
-		receipt           codex.SendReceipt
-		settings          codex.ThreadSettings
-	}
 	waitIdle := func(id string) {
 		t.Helper()
 		for {
@@ -418,24 +413,11 @@ func TestNativeWorkspaceReportingStateUpgrade(t *testing.T) {
 	}
 	requireHistory := func(id string, expected ...string) {
 		t.Helper()
-		transcript, err := client.ReadThread(ctx, id)
-		if err != nil {
+		if err := nativeReportingRequireHistory(ctx, client, id, expected...); err != nil {
 			t.Fatal(err)
 		}
-		for _, text := range expected {
-			found := false
-			for _, entry := range transcript.Entries {
-				if entry.Text == text {
-					found = true
-					break
-				}
-			}
-			if !found {
-				t.Fatalf("predecessor history %q missing from thread %s: %+v", text, id, transcript.Entries)
-			}
-		}
 	}
-	requirePredecessor := func(predecessor predecessorState) {
+	requirePredecessor := func(predecessor nativeReportingPredecessor) {
 		t.Helper()
 		var response struct {
 			Thread struct {
@@ -468,34 +450,25 @@ func TestNativeWorkspaceReportingStateUpgrade(t *testing.T) {
 		if err != nil || mode != predecessor.settings.CollaborationMode {
 			t.Fatalf("saved predecessor collaboration mode = %q, want %q: %v", mode, predecessor.settings.CollaborationMode, err)
 		}
-		requireHistory(predecessor.id, predecessor.text)
+		requireHistory(predecessor.id, predecessor.bootstrap, predecessor.text)
 		receipt, found, err := client.ReconcileSend(ctx, predecessor.id, predecessor.text, predecessor.receipt.ClientUserMessageID, "")
 		if err != nil || !found || receipt != predecessor.receipt {
 			t.Fatalf("saved predecessor receipt changed: %+v want %+v found=%v: %v", receipt, predecessor.receipt, found, err)
 		}
 	}
-	newPredecessor := func(label, text string) predecessorState {
+	newPredecessor := func(label, text string) nativeReportingPredecessor {
 		t.Helper()
-		project, err := client.CreateProject(ctx, "Native reporting upgrade "+label, "native-reporting-upgrade-"+label)
+		predecessor, err := nativeReportingNewPredecessor(ctx, client, root, settings, label, text, func(id string) error {
+			waitIdle(id)
+			return nil
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		selected := settings
-		selected.ProjectID = project.ID
-		id, err := client.StartThreadWithSettings(ctx, root, map[string]string{}, selected)
-		if err != nil {
-			t.Fatal(err)
-		}
-		receipt, err := client.Send(ctx, id, text, "native-reporting-upgrade-"+label+"-message", "")
-		if err != nil {
-			t.Fatal(err)
-		}
-		waitIdle(id)
-		predecessor := predecessorState{id: id, project: project.ID, text: text, receipt: receipt, settings: selected}
 		requirePredecessor(predecessor)
 		return predecessor
 	}
-	predecessors := []predecessorState{
+	predecessors := []nativeReportingPredecessor{
 		newPredecessor("member-zero", "distinct predecessor history zero"),
 		newPredecessor("member-one", "distinct predecessor history one"),
 		newPredecessor("held", "distinct predecessor history held"),
@@ -547,7 +520,7 @@ func TestNativeWorkspaceReportingStateUpgrade(t *testing.T) {
 			}
 		}
 	}
-	requireFork := func(id string, parent predecessorState) {
+	requireFork := func(id string, parent nativeReportingPredecessor) {
 		t.Helper()
 		metadata, err := client.ReadThreadMetadata(ctx, id, true)
 		if err != nil {
