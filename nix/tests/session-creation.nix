@@ -127,6 +127,11 @@ let
       };
     };
   };
+  # Separate control-plane generation, preserving the exact native package.
+  # The later target has a different native path and needs managed maintenance.
+  maintenanceControlPlane = package.overrideAttrs (old: {
+    pname = old.pname + "-control-plane-fixture";
+  });
   maintenanceTarget = package.override (previous: {
     codex = previous.codex.overrideAttrs (old: {
       name = old.name + "-maintenance-fixture";
@@ -216,7 +221,7 @@ pkgs.testers.runNixOSTest {
         package
         pkgs.playwright-driver
         (pkgs.lib.getBin pkgs.openssl)
-      ] ++ pkgs.lib.optional extended maintenanceTarget;
+      ] ++ pkgs.lib.optionals extended [ maintenanceControlPlane maintenanceTarget ];
     };
     system.stateVersion = "26.05";
   };
@@ -233,7 +238,7 @@ pkgs.testers.runNixOSTest {
     pi_tls = "${piTLS}"
     tls_openssl = "${pkgs.lib.getBin pkgs.openssl}/bin/openssl"
     extended = ${if extended then "True" else "False"}
-    maintenance_packages = {"original": package}${pkgs.lib.optionalString extended '' | {"target": "${maintenanceTarget}"}''}
+    maintenance_packages = {"original": package}${pkgs.lib.optionalString extended '' | {"control": "${maintenanceControlPlane}", "target": "${maintenanceTarget}"}''}
     root = "/home/developer/workspace"
     state = "/home/developer/.local/state/dev-workspaces"
     runtime = "/run/user/1000/dev-workspaces/fixture"
@@ -774,8 +779,10 @@ pkgs.testers.runNixOSTest {
         previous = maintenance_status()
         assert not previous or previous["phase"] == "complete", previous
         # Distinct packaged paths require restart; executable bytes stay stock.
+        timeout_args = [] if pause is None else ["--pause-timeout", str(pause)]
+        expected_pause = 300 if pause is None else pause
         prepared = json.loads(host(["prepare", "--source", maintenance_packages[target],
-            "--enable-maintenance", "--pause-timeout", str(pause), "--json"]))
+            "--enable-maintenance"] + timeout_args + ["--json"]))
         assert prepared["source"] == maintenance_packages[target], prepared
         assert prepared["candidatePackage"] == maintenance_packages[target], prepared
         target_native = package_native_identity(prepared["candidatePackage"])
@@ -785,9 +792,11 @@ pkgs.testers.runNixOSTest {
         assert_native_variant(source_native, target_native)
         assert prepared["sourcePlansDigest"] != prepared["plansDigest"], prepared
         command_unit = "creation-maintenance-" + label
+        # No shell home exports or systemd manager overrides are available.
         user(shlex.join(["systemd-run", "--user", "--unit=" + command_unit, "--property=Type=exec",
-            profile + "/bin/workspace-host", "switch", "--source", maintenance_packages[target],
-            "--enable-maintenance", "--pause-timeout", str(pause)]))
+            "--property=WorkingDirectory=" + root, "env", "-u", "CODEX_HOME", "-u", "CODEX_SQLITE_HOME",
+            "-u", "DEV_WORKSPACE_CODEX_HOME", profile + "/bin/workspace-host", "switch",
+            "--source", maintenance_packages[target], "--enable-maintenance"] + timeout_args))
         current = maintenance_wait("new " + label, lambda o: o and
             o["phase"] not in ["cancelled", "recovery-required"] and
             (not previous or o["operationId"] != previous["operationId"]),
@@ -796,7 +805,7 @@ pkgs.testers.runNixOSTest {
         assert current["preparation"]["sourceIdentity"] == prepared["sourceIdentity"], current
         assert current["sourcePackage"] == prepared["sourcePackage"], current
         assert current["candidatePackage"] == maintenance_packages[target], current
-        assert current["preparation"]["pauseTimeout"] == pause, current
+        assert current["preparation"]["pauseTimeout"] == expected_pause, current
         assert current["preparation"]["switchOperationId"] == current["operationId"], current
         return current, command_unit + ".service", target_native
 
@@ -1673,8 +1682,118 @@ pkgs.testers.runNixOSTest {
                 print("same-package startup recovery", json.dumps({"operationId": startup_id,
                     "initialFailure": enable_output, "startup": recovered, "nativeBefore": before_enable,
                     "nativeAfter": unit_state(native_unit)}))
-                operation, command_unit, target_native = switch_start("target", "bootstrap")
+                # A separate idle terminal takes a real provider child before
+                # maintenance; its manifest must retain the original root.
+                browser("create", "maintenance-bound", provider="primary")
+                bound_record = checkpoint("maintenance-bound")
+                session_source(profile, bound_record["slug"])
+                provider_operation = str(uuid.uuid4())
+                host(["provider", "request", "fixture", "alternate", provider_operation,
+                    "--session", bound_record["slug"]])
+                provider_deadline = time.monotonic() + 60
+                while True:
+                    provider_status = json.loads(host(["provider", "status", "fixture"]))
+                    pending = provider_status.get("operation", {})
+                    assert pending.get("id") == provider_operation, provider_status
+                    if pending.get("phase") == "applied":
+                        break
+                    assert pending.get("phase") not in ("failed", "recovery-required", "canceled"), provider_status
+                    assert time.monotonic() < provider_deadline, provider_status
+                    time.sleep(0.25)
+                authority_path = runtime + "/authority/" + bound_record["slug"] + ".json"
+                bound_authority = json.loads(user("cat " + shlex.quote(authority_path)))
+                bound_current = bound_authority["codex_active_thread_id"]
+                assert bound_current != bound_record["threadId"], bound_authority
+                bound_manifest_path = root + "/work/" + bound_record["slug"] + "/portal.yml"
+                bound_manifest = user("cat " + shlex.quote(bound_manifest_path))
+                bound_history = native(bound_current)["thread"]
+                bound_original_history = native(bound_record["threadId"])["thread"]
+                # Add a normal registered worktree, then make its recorded branch
+                # stale. Only ordinary repository sync should refuse that state.
+                user("cd " + root + " && " + shlex.join([profile + "/bin/dev-session", "worktree", "add",
+                    bound_record["slug"], "workspace", "--as-is", "--branch", "maintenance-recorded"]))
+                bound_worktree = root + "/worktrees/" + bound_record["slug"] + "/workspace"
+                user("git -C " + shlex.quote(bound_worktree) + " branch -m maintenance-stale")
+                normal_sync = user_prefix + "sh -c " + shlex.quote("cd " + root + " && "
+                    + shlex.join([profile + "/bin/dev-session", "sync", bound_record["slug"], "--as-is"]))
+                refused, refusal = machine.execute(normal_sync + " 2>&1")
+                assert refused == 1 and "portal repository branch does not match worktree" in refusal, (refused, refusal)
+                bound_manifest = user("cat " + shlex.quote(bound_manifest_path))
+                bound_git_before = user("git -C " + shlex.quote(bound_worktree) + " status --porcelain=v1 && git -C "
+                    + shlex.quote(bound_worktree) + " symbolic-ref HEAD")
+                bound_windows_before = user("tmux -S " + runtime + "/tmux.sock list-windows -t ="
+                    + bound_record["slug"] + ": -F '#{window_id}:#{window_name}:#{@dev_session_window_kind}'")
+                bound_settings = user("cat " + state + "/codex-homes/fixture/config.toml")
+                # First select a new control plane through ordinary native-
+                # preserving admission. That selection does not own an operation.
+                control_before = unit_state(native_unit)
+                marker_before = user("cat " + runtime + "/registration.json")
+                host(["switch", "--source", maintenance_packages["control"]])
+                assert user("readlink -f " + profile).strip() == maintenance_packages["control"]
+                assert unit_state(native_unit)["InvocationID"] == control_before["InvocationID"]
+                assert unit_state(native_unit)["MainPID"] == control_before["MainPID"]
+                assert user("cat " + runtime + "/registration.json") == marker_before
+                assert maintenance_status() is None
+                # A second registered service has independently initialized
+                # settings/home. The same worker must resolve each service home.
+                second_root = "/home/developer/second-workspace"
+                second_home = state + "/codex-homes/second"
+                user("mkdir -p " + second_root + "/repos " + second_root + "/work " + second_root
+                    + "/worktrees " + second_home + " && git init --initial-branch=master " + second_root)
+                user("printf %s " + shlex.quote(config + "\n# Independent second workspace settings\n")
+                    + " > " + second_home + "/config.toml")
+                second_settings = user("cat " + second_home + "/config.toml")
+                host(["register", "second", second_root, "--hostname", "second.workspace.example.test"])
+                second_unit = "workspace-codex@second.service"
+                machine.wait_until_succeeds(user_prefix + "systemctl --user is-active " + second_unit)
+                second_before = unit_state(second_unit)
+                # Additional local scan units have no native thread/client and
+                # must never become restoration intents or resume participants.
+                scan_script = ("import pathlib; root=pathlib.Path(" + repr(root) + ")\n"
+                    + "for i in range(128):\n"
+                    + " p=root/'work'/('maintenance-scan-%03d'%i);p.mkdir();\n"
+                    + " (p/'plan.md').write_text('Finite local scan fixture\\n');\n"
+                    + " (p/'state.md').write_text('---\\nlifecycle: active\\n---\\n');\n"
+                    + " (p/'portal.yml').write_text('schema: 1\\nslug: '+p.name+'\\nrepositories: []\\nartifacts: []\\ncodex: {}\\n')\n")
+                user("${python}/bin/python -c " + shlex.quote(scan_script))
+                operation, command_unit, target_native = switch_start("target", "bootstrap", pause=None)
+                assert operation["sourcePackage"] == maintenance_packages["control"], operation
+                assert {service["workspace"] for service in operation["services"]} == {root, second_root}, operation
                 completed = switch_done(operation["operationId"], command_unit)
+                assert unit_state(second_unit)["InvocationID"] != second_before["InvocationID"]
+                assert user("cat " + second_home + "/config.toml") == second_settings
+                assert not any(t["workspace"] == second_root for t in completed["terminalIntents"])
+                bound_intents = [t for t in completed["terminalIntents"] if t["slug"] == bound_record["slug"]]
+                assert len(bound_intents) == 1 and bound_intents[0]["root"] == bound_record["threadId"], completed
+                assert user("cat " + shlex.quote(bound_manifest_path)) == bound_manifest
+                assert json.loads(user("cat " + shlex.quote(authority_path)))["codex_active_thread_id"] == bound_current
+                def retained_bound_history(metadata):
+                    return {"cwd": metadata["cwd"], "turns": [turn["id"] for turn in metadata["turns"]],
+                        "messages": user_texts(metadata), "modelProvider": metadata["modelProvider"],
+                        "model": metadata.get("model"), "reasoningEffort": metadata.get("reasoningEffort")}
+                assert retained_bound_history(native(bound_current)["thread"]) == retained_bound_history(bound_history)
+                assert retained_bound_history(native(bound_record["threadId"])["thread"]) == retained_bound_history(bound_original_history)
+                assert user("cat " + state + "/codex-homes/fixture/config.toml") == bound_settings
+                assert user("git -C " + shlex.quote(bound_worktree) + " status --porcelain=v1 && git -C "
+                    + shlex.quote(bound_worktree) + " symbolic-ref HEAD") == bound_git_before
+                assert user("tmux -S " + runtime + "/tmux.sock list-windows -t =" + bound_record["slug"]
+                    + ": -F '#{window_id}:#{window_name}:#{@dev_session_window_kind}'") == bound_windows_before
+                # Observe the actual pane process, using the existing read-only
+                # transport helper without its unbound-root-only assertion.
+                observation = ("import json,runpy; h=runpy.run_path('${../../test/creation_transport.py}'); "
+                    + "o=h['client_observation'](" + repr(runtime + "/tmux.sock") + "," + repr(bound_record["slug"])
+                    + "); clients=[p for p in o['processes'] if p['executable']==" + repr(target_native["executable"])
+                    + "]; assert len(clients)==1,o; assert clients[0]['argv'][-1]==" + repr(bound_current)
+                    + "; print(json.dumps(o))")
+                machine.wait_until_succeeds(user_prefix + "sh -c " + shlex.quote("PATH=${pkgs.tmux}/bin:$PATH ${python}/bin/python -c "
+                    + shlex.quote(observation)), timeout=20)
+                # Repair only the disposable stale branch after proving it never
+                # blocked recorded restoration; later cases can use normal sync.
+                user("git -C " + shlex.quote(bound_worktree) + " branch -m maintenance-recorded")
+                assert not any(t["slug"].startswith("maintenance-scan-") for t in completed["terminalIntents"])
+                assert not any(p["slug"].startswith("maintenance-scan-") for p in completed["participants"])
+                user("${python}/bin/python -c " + shlex.quote("import pathlib,shutil; root=pathlib.Path(" + repr(root)
+                    + "); [shutil.rmtree(root/'work'/('maintenance-scan-%03d'%i)) for i in range(128)]"))
                 for name, retained in proxy_roots.items():
                     record = checkpoint(name)
                     intent = {"workspace": root, "slug": record["slug"], "root": record["threadId"],

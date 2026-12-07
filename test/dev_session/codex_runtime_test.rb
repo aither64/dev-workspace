@@ -559,6 +559,61 @@ class DevSessionTest < Minitest::Test
     end
   end
 
+  def test_maintenance_sync_uses_manifest_root_and_only_restores_current_terminal
+    %w[terminal-sync-admitted terminal-sync-suppressed refused].each do |status|
+      with_workspace do |workspace|
+        slug = '2026-06-06-demo'
+        codex = File.join(workspace, 'codex')
+        File.write(codex, "#!/bin/sh\necho 'codex-cli 0.153.2'\n")
+        File.chmod(0o755, codex)
+        tmux = ManagedTmux.new(slug, workspace:, socket_path: '/run/workspace/tmux.sock',
+          codex_thread_id: 'current-B', codex_socket_path: '/run/workspace/codex.sock',
+          codex_client_version: '0.153.2', pane_current_command: 'sh')
+        record = File.join(workspace, 'terminal-request.json')
+        portal = File.join(workspace, 'portal')
+        File.write(portal, <<~RUBY)
+          #!#{RbConfig.ruby}
+          require 'json'
+          File.write(#{record.dump}, STDIN.read)
+          puts JSON.generate('schema' => 1, 'status' => #{status.dump})
+        RUBY
+        File.chmod(0o755, portal)
+        runner = DevSession::Runner.new(workspace:, tmux:, codex_socket: '/run/workspace/codex.sock',
+          codex_version: '0.153.2', codex_command: codex, portal_command: [portal],
+          host_profile: File.join(workspace, 'profile'),
+          out: StringIO.new, err: StringIO.new, env: {'SHELL' => '/bin/sh',
+            'DEV_WORKSPACES_STATE' => File.join(workspace, 'state'),
+            'DEV_WORKSPACE_MAINTENANCE_RESTORATION' => 'operation', 'INVOCATION_ID' => 'worker'})
+        runner.singleton_class.class_eval do
+          define_method(:load_portal_manifest) { |*, **| {'codex' => {'thread_id' => 'original-A'}} }
+          define_method(:require_ordinary_manifest_ready!) { |*| nil }
+          define_method(:select_tmux_for_slug!) { |*| nil }
+          define_method(:reject_conflicting_lifecycle_journal!) { |*| nil }
+          define_method(:sync_slug) { |*, **| raise DevSession::Error, 'stale repository branch' }
+          define_method(:recovery_held?) { |*| false }
+          define_method(:require_reconcilable_portal_thread!) { |*, **| nil }
+        end
+        if status == 'refused'
+          assert_raises(DevSession::Error) { runner.sync(slug, as_is: true) }
+        else
+          runner.sync(slug, as_is: true)
+        end
+        assert_equal 'original-A', JSON.parse(File.read(record)).fetch('threadId')
+        if status == 'terminal-sync-admitted'
+          assert_equal 1, tmux.sent_commands.length
+          assert_includes tmux.sent_commands.first, 'resume current-B'
+          runner.sync(slug, as_is: true)
+          assert_equal 1, tmux.sent_commands.length, 'replay duplicated a running terminal'
+        else
+          assert_empty tmux.sent_commands
+        end
+        runner.instance_variable_set(:@env, {'SHELL' => '/bin/sh'})
+        error = assert_raises(DevSession::Error) { runner.sync(slug, as_is: true) }
+        assert_includes error.message, 'stale repository branch'
+      end
+    end
+  end
+
   def test_creation_launches_terminal_with_configured_provider_arguments
     with_workspace do |workspace|
       slug = '2026-06-06-provider-start'

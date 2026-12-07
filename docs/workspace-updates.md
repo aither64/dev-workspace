@@ -24,6 +24,14 @@ behavior. Selecting a package alone does not prove the helper was replaced.
 If the switch is interrupted, use the original maintenance operation and its
 recovery commands.
 
+A candidate does not repair the selected predecessor's maintenance controller or
+worker. When that source needs a control-plane repair, first select a compatible
+repair through ordinary native-preserving admission, keeping the native package,
+client/helper contracts and workspace settings unchanged. Confirm native and
+socket continuity before starting a fresh managed update owned by the repair.
+If the predecessor cannot admit that first selection, keep its source-bound
+recovery state and resolve that admission gap before proceeding.
+
 Before upgrading an observer-unaware source, settle its retained monitor
 obligations through that source's supported commands. The target's local-proof
 capability does not override an older source's incomplete-effects fence or its
@@ -55,9 +63,18 @@ request.
 
 Use `workspace-host switch --source SOURCE`. To enable bounded pause and resume,
 add `--enable-maintenance`. `--pause-timeout SECONDS` selects a
-positive grace period, defaulting to 90 seconds. Preparation saves that value;
+positive grace period, defaulting to 300 seconds. Preparation saves that value;
 the worker records one absolute deadline before it sends any pause notice.
-Recovery uses the same deadline.
+Recovery uses the same deadline, including preparations saved with a 90-second
+or explicitly selected allowance. The new default does not extend saved work.
+
+Maintenance resolves Codex homes from the registered workspace and host state
+root, and passes them explicitly to its controller subprocesses. Detached callers
+and restarted systemd workers need no shell exports or manager overrides.
+`CODEX_HOME` and `CODEX_SQLITE_HOME` use the workspace home; a conflicting explicit
+`DEV_WORKSPACE_CODEX_HOME` claim refuses. Cold utility proofs use each service's
+own registered workspace home, even when an update spans several workspaces.
+No settings or credentials are copied between homes.
 
 When the selected source's maintenance readers cannot load provider-bound
 participants, upgrade active workers in two steps. Run both selections under
@@ -114,7 +131,7 @@ O owner calls, these components allow up to 5*S + 30*O seconds, shortened by
 caller deadlines or cancellation. Other inventory work is outside that
 expression. Thirty seconds provides headroom; it does not guarantee successful
 admission. These allowances do not change the saved pause deadline. The pause
-grace period is 90 seconds by default and starts later, on entry to pausing.
+grace period is 300 seconds by default and starts later, on entry to pausing.
 Cooperative local checkpoints cannot preempt an individual filesystem call or
 JSON decode.
 
@@ -122,8 +139,10 @@ Each native pause request, including any nested reconciliation, has a
 five-second limit and cannot extend the saved grace deadline. Interruption and
 notice reconciliation then share a 30-second allowance. Explicit recovery after
 that allowance expires gets one bounded attempt without restarting the grace
-period. The worker checks Cancel between requests and before advancing the
-operation. An unanswered request, interruption timeout or uncertain pause
+period. The worker checks Cancel between requests, between local session, member
+and child scan units, and before advancing the operation. Local scans share the
+same fixed allowance; another record does not renew it. An unanswered request,
+interruption timeout or uncertain pause
 delivery fails the update. Before native shutdown, the worker attempts to cancel
 the update, reconcile its notices and resume participants on the unchanged
 source. Successful cancellation restores portal interaction; the update still
@@ -217,7 +236,13 @@ checks or retries that same submission. It never creates a new ID for the same
 resume. Stop suppresses a resume that has not yet been admitted; after admission,
 Stop interrupts work through its ordinary path. The operation then restores the
 clients it actually stopped and releases the hold on new work. It does not wait
-for a particular terminal-pane presentation.
+for a particular terminal-pane presentation. Recorded terminal restoration uses
+`dev-session sync` in a maintenance-only mode: it validates the session, trusted
+tmux authority, frozen native binding and controller permission, then reconciles
+only that terminal. It does not enumerate repositories or change worktree windows.
+Ordinary sync keeps its repository and branch checks. Restoration is admitted by
+the original manifest root and resumes the frozen current thread; it never
+selects a later provider child or creates an unrecorded client.
 
 ## Status, cancellation and recovery
 

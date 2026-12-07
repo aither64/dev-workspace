@@ -2066,7 +2066,14 @@ module DevSession
         require_ordinary_manifest_ready!(slug, load_portal_manifest(portal_file(slug), required: true))
         select_tmux_for_slug!(slug)
         reject_conflicting_lifecycle_journal!(slug)
-        session = sync_slug(slug, require_session: true)
+        session = if @env['DEV_WORKSPACE_MAINTENANCE_RESTORATION']
+                    # The marker selects terminal-only reconciliation. Admission
+                    # still comes from terminal-sync's exact operation proof.
+                    selected = ensure_managed_session!(slug)
+                    revalidate_session!(selected)
+                  else
+                    sync_slug(slug, require_session: true)
+                  end
         reconcile_native_client!(slug, session)
       end
     end
@@ -11408,7 +11415,8 @@ module DevSession
       return session if !maintenance && !allow_creating && recovery_held?(slug, session.codex_thread_id)
       if maintenance
         request = {'schema' => 1, 'action' => 'terminal-sync',
-                   'operationId' => maintenance, 'slug' => slug, 'threadId' => session.codex_thread_id,
+                   'operationId' => maintenance, 'slug' => slug,
+                   'threadId' => load_portal_manifest(portal_file(slug), required: true).fetch('codex').fetch('thread_id'),
                    'invocation' => @env.fetch('INVOCATION_ID', '')}
         command = [*@portal_command, 'maintenance-control', '--user-state-root', @workspace_state_root,
                    '--host-profile', @host_profile, '--workspace', workspace, '--worker']
