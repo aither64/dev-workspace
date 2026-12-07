@@ -119,8 +119,7 @@ module DevWorkspaceHost
     end
 
     def maintenance_control(request, worker: true, workspace: nil)
-      workspace ||= registry.entries.first&.fetch('root')
-      raise Error, 'maintenance requires a registered workspace' unless workspace
+      environment, workspace = maintenance_control_environment(request, workspace)
 
       command = [File.join(package_root, 'bin/workspace-portal'), 'maintenance-control',
                  '--user-state-root', @state, '--host-profile', @profile, '--workspace', workspace]
@@ -129,7 +128,7 @@ module DevWorkspaceHost
       output = nil
       status = nil
       diagnostics = ''
-      Open3.popen3(*command) do |input, result, errors, waiter|
+      Open3.popen3(environment, *command) do |input, result, errors, waiter|
         diagnostic = Thread.new { maintenance_control_diagnostics(errors) }
         input.write(JSON.generate(request.merge('schema' => 1, 'invocation' => @env.fetch('INVOCATION_ID', ''))))
         input.close
@@ -156,6 +155,108 @@ module DevWorkspaceHost
     rescue Error, JSON::ParserError
       @err.print(diagnostics) if diagnostics && !diagnostics.empty?
       raise
+    end
+
+    # This projection only selects the child environment. The controller still
+    # validates the complete retained journal before any proof or effect.
+    def maintenance_control_environment(request, workspace)
+      read_only = %w[active status inspect startup-status].include?(request['action'])
+      operation = request['operation']
+      raise Error, 'invalid maintenance authority' if operation && !operation.is_a?(Hash)
+      identity = request['operationId']
+      if !identity && %w[active status].include?(request['action'])
+        pointer = File.join(@state, 'maintenance', 'active.json')
+        if File.file?(pointer)
+          pointer_bytes = File.binread(pointer, 4097)
+          raise Error, 'maintenance pointer exceeds bounds' if pointer_bytes.bytesize > 4096
+          saved_pointer = JSON.parse(pointer_bytes)
+          raise Error, 'maintenance profile authority changed' unless saved_pointer.is_a?(Hash) && saved_pointer['profile'] == @profile
+          identity = saved_pointer['operationId']
+        end
+      end
+      if (!operation || !operation.key?('preparation')) && identity.is_a?(String) && identity.match?(/\A[0-9a-f-]{36}\z/)
+        path = File.join(@state, 'maintenance', identity, 'operation.json')
+        if File.file?(path)
+          bytes = File.binread(path, 4 * 1024 * 1024 + 1)
+          raise Error, 'maintenance authority exceeds bounds' if bytes.bytesize > 4 * 1024 * 1024
+          operation = JSON.parse(bytes)
+          unless operation['operationId'] == identity && operation['profile'] == @profile
+            raise Error, 'maintenance workspace authority changed'
+          end
+        end
+      end
+      saved = operation&.dig('preparation', 'coordinationEnvironment') || {}
+      raise Error, 'invalid maintenance coordination environment' unless saved.is_a?(Hash) && saved.all? { |key, value| key.is_a?(String) && value.is_a?(String) }
+      environment = @env.to_h.dup
+      %w[DEV_WORKSPACE_NAME DEV_SESSION_WORKSPACE].each do |key|
+        if !read_only && saved[key] && environment[key] && saved[key] != environment[key]
+          raise Error, 'maintenance workspace identity conflicts with retained operation'
+        end
+      end
+      environment.merge!(saved.slice('DEV_WORKSPACE_CLAIM_ID', 'DEV_WORKSPACE_NAME', 'DEV_SESSION_SLUG', 'DEV_SESSION_WORKSPACE'))
+      entries = registry.entries
+      # Status does not prove a live source or authorize startup. Historical
+      # services and coordination owners may no longer be registered; the Go
+      # controller retains journal/source ownership and exact effect admission.
+      selection_environment = read_only ? @env.to_h : environment
+      services = read_only ? [] : operation&.fetch('services', []) || []
+      raise Error, 'invalid maintenance services' unless services.is_a?(Array) && services.all? { |service| service.is_a?(Hash) }
+      services.each do |service|
+        entry = entries.find { |item| item.fetch('root') == service['workspace'] }
+        unless entry && service['unit'] == "workspace-codex@#{entry.fetch('name')}.service" &&
+               service['socket'] == instance_runtime(entry).fetch(:codex)
+          raise Error, 'maintenance registered service identity changed'
+        end
+      end
+      claimed_root = selection_environment['DEV_SESSION_WORKSPACE'] unless read_only && workspace
+      claimed_name = selection_environment['DEV_WORKSPACE_NAME'] unless read_only && workspace
+      claimed = entries.find { |entry| entry.fetch('root') == claimed_root } if claimed_root
+      if claimed_root && (!claimed || claimed_name && !claimed_name.empty? && claimed.fetch('name') != claimed_name)
+        raise Error, 'maintenance workspace identity conflicts with registry authority'
+      end
+      requested_root = workspace || request.dig('grant', 'workspace')
+      # An operation can span workspaces. A registered captured service (or
+      # startup grant, independently validated by Go) owns its execution home;
+      # the saved coordination environment still identifies the original owner.
+      service_request = services.any? { |service| service['workspace'] == requested_root }
+      grant = request['grant']
+      if grant
+        target = entries.find { |entry| entry.fetch('root') == grant['workspace'] }
+        unless target && grant['unit'] == "workspace-codex@#{target.fetch('name')}.service"
+          raise Error, 'maintenance startup workspace identity changed'
+        end
+        service_request ||= requested_root == grant['workspace']
+      end
+      if requested_root && claimed_root && requested_root != claimed_root && !service_request
+        raise Error, 'maintenance workspace roots conflict'
+      end
+      selected = if requested_root || claimed_root
+                   entries.find { |entry| entry.fetch('root') == (requested_root || claimed_root) }
+                 elsif claimed_name && !claimed_name.empty?
+                   entries.find { |entry| entry.fetch('name') == claimed_name }
+                 elsif !services.empty?
+                   entries.find { |entry| entry.fetch('root') == services.first.fetch('workspace') }
+                 elsif read_only
+                   # Profile status reads no native state. Background services
+                   # have neither a workspace CWD nor a session environment;
+                   # any registered home supplies the controller's CLI context.
+                   # Effectful requests still require their exact authority.
+                   entries.first
+                 else
+                   registry.select(environment_name: nil)
+                 end
+      unless selected && (service_request || !claimed_name || claimed_name.empty? ||
+                          claimed_name == selected.fetch('name'))
+        raise Error, 'maintenance requires an unambiguous registered workspace'
+      end
+      expected = codex_home(selected)
+      if environment['DEV_WORKSPACE_CODEX_HOME'] && environment['DEV_WORKSPACE_CODEX_HOME'] != expected
+        raise Error, 'maintenance workspace Codex home conflicts with registry authority'
+      end
+      environment = codex_environment(selected).merge(environment.reject do |key, _|
+        %w[CODEX_HOME CODEX_SQLITE_HOME DEV_WORKSPACE_CODEX_HOME].include?(key)
+      end)
+      [environment, selected.fetch('root')]
     end
 
     def maintenance_command(argv)
@@ -558,7 +659,7 @@ module DevWorkspaceHost
     def maintenance_native_admission!(entry)
       return if Dir.glob(File.join(@state, 'maintenance', '**', '*.json')).empty?
 
-      response = maintenance_control({'action' => 'active'})
+      response = maintenance_control({'action' => 'active'}, workspace: entry.fetch('root'))
       return if response.fetch('status') == 'none'
       operation = response.fetch('operation')
       return if %w[complete cancelled].include?(operation.fetch('phase'))
@@ -584,7 +685,7 @@ module DevWorkspaceHost
                            'grant' => {'unit' => "workspace-codex@#{entry.fetch('name')}.service",
                                        'workspace' => entry.fetch('root'), 'native' => native, 'argvDigest' => plan.digest},
                            'startup' => {'candidatePackage' => File.realpath(@profile),
-                                         'authorizedProfileToken' => profile_link_token}})
+                                         'authorizedProfileToken' => profile_link_token}}, workspace: entry.fetch('root'))
     end
 
     def maintenance_activation_target!(held: false)

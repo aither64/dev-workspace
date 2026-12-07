@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync/atomic"
@@ -14,7 +15,31 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/maintenance"
 	"github.com/aither64/dev-workspace/portal/internal/monitoroperation"
 	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/workspacecodex"
 )
+
+// Cold proofs use the registered service's home, independent of the caller's
+// workspace. startupTarget also checks the retained unit/root/socket tuple.
+func (m maintenanceControl) maintenanceProofHome(o maintenance.Operation, source maintenance.Service) (string, error) {
+	binding, _, captured, err := startupTarget(&o, maintenance.StartupGrant{Workspace: source.Workspace, Unit: source.Unit})
+	if err != nil {
+		return "", err
+	}
+	if captured == nil || captured.Socket != source.Socket {
+		return "", errors.New("maintenance proof service changed")
+	}
+	return filepath.Join(m.store.Root, "codex-homes", binding.Name), nil
+}
+
+func (m maintenanceControl) maintenanceProofClient(o maintenance.Operation, source maintenance.Service) (*workspacecodex.Client, error) {
+	home, err := m.maintenanceProofHome(o, source)
+	if err != nil {
+		return nil, err
+	}
+	client := newTransitionClient(source.Socket, source.Workspace, m.store.Root)
+	client.CodexHome = home
+	return client, nil
+}
 
 // Utilities are owned execution, never cooperative maintenance participants.
 // Their original reports, receipt uncertainty and native effects retain the
@@ -42,7 +67,10 @@ func (m maintenanceControl) proveStopUtilities(ctx context.Context, o maintenanc
 		}
 		client := m.monitorClient
 		if client == nil {
-			native := newTransitionClient(source.Socket, source.Workspace, m.store.Root)
+			native, err := m.maintenanceProofClient(o, source)
+			if err != nil {
+				return err
+			}
 			defer native.Close()
 			client = native
 		}
@@ -60,6 +88,9 @@ func (m maintenanceControl) proveStopUtilities(ctx context.Context, o maintenanc
 			if _, err := maintenanceMonitorInventoryWithView(ctx, store, summary, source.Socket, client, prepared); err != nil {
 				return err
 			}
+		}
+		if _, err := m.maintenanceProofHome(o, source); err != nil {
+			return err
 		}
 		if err := m.sourceCurrent(source); err != nil {
 			return err

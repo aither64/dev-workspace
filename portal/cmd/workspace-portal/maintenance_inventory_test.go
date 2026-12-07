@@ -22,6 +22,23 @@ import (
 	"github.com/coder/websocket"
 )
 
+func maintenanceRegisterProofFixture(t *testing.T, m maintenanceControl, socket string) string {
+	t.Helper()
+	name := filepath.Base(filepath.Dir(socket))
+	registry := workspaceRegistry{Schema: 1, Workspaces: []workspaceBinding{{Name: name, Root: m.workspace, Hostname: "fixture.example.test"}}}
+	data, err := json.Marshal(registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(m.store.Root, "proof-registry.json")
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DEV_WORKSPACES_CONFIG", path)
+	t.Setenv("DEV_WORKSPACES_RUNTIME_DIR", filepath.Dir(filepath.Dir(socket)))
+	return "workspace-codex@" + name + ".service"
+}
+
 func maintenanceIdleHostFixture(t *testing.T, scenario string) (maintenanceControl, maintenance.Operation) {
 	t.Helper()
 	m, o := maintenanceWorkerFixture(t, false)
@@ -134,7 +151,7 @@ func maintenanceIdleHostFixture(t *testing.T, scenario string) (maintenanceContr
 		t.Fatal(err)
 	}
 	o.CutoverIntent, o.Phase = false, "pausing"
-	o.Services = []maintenance.Service{{Workspace: m.workspace, Unit: "source", PID: os.Getpid(), ProcessIdentity: process, Native: exe, Socket: socket, SocketEpoch: epoch}}
+	o.Services = []maintenance.Service{{Workspace: m.workspace, Unit: maintenanceRegisterProofFixture(t, m, socket), PID: os.Getpid(), ProcessIdentity: process, Native: exe, Socket: socket, SocketEpoch: epoch}}
 	o.Participants = []maintenance.Participant{{Workspace: m.workspace, Slug: "actor", Incarnation: inc, Root: "thread", Thread: "thread", Cwd: cwd, SocketEpoch: epoch, SourceTurn: "captured", NoticeID: controlOperationID, NoticeText: "notice", NoticeAction: "maintenance", NoticeDisposition: "skipped", ContinuationID: controlOperationID, ContinuationDisposition: "suppressed"}}
 	if scenario == "cold-empty" {
 		o.Participants = []maintenance.Participant{}
@@ -423,7 +440,7 @@ func maintenanceBindingFixture(t *testing.T, active bool) *maintenanceBindingTes
 	}
 	f.o.CutoverIntent, f.o.SourcesStopped, f.o.Phase = false, false, "prepared"
 	f.o.Preparation = json.RawMessage(`{"pauseTimeout":90}`)
-	f.o.Services = []maintenance.Service{{Workspace: f.m.workspace, Unit: "source", PID: os.Getpid(), ProcessIdentity: identity, Native: exe, Socket: socket, SocketEpoch: epoch}}
+	f.o.Services = []maintenance.Service{{Workspace: f.m.workspace, Unit: maintenanceRegisterProofFixture(t, f.m, socket), PID: os.Getpid(), ProcessIdentity: identity, Native: exe, Socket: socket, SocketEpoch: epoch}}
 	return f
 }
 func (f *maintenanceBindingTest) writeBinding(t *testing.T) {

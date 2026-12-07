@@ -836,7 +836,11 @@ func (m maintenanceControl) inventory(ctx context.Context, o *maintenance.Operat
 			client.Close()
 			return maintenancePrepareFailure("prepare-inventory-metadata-unavailable", e)
 		}
-		proofClient := newTransitionClient(s.Socket, s.Workspace, m.store.Root)
+		proofClient, e := m.maintenanceProofClient(*o, s)
+		if e != nil {
+			client.Close()
+			return maintenancePrepareFailure("prepare-inventory-metadata-unavailable", e)
+		}
 		defer proofClient.Close()
 		store, e := teamruntime.NewStore(m.store.Root, s.Workspace)
 		if e != nil {
@@ -999,6 +1003,10 @@ func (m maintenanceControl) inventory(ctx context.Context, o *maintenance.Operat
 			actor.ContinuationDisposition = "pending"
 			actor.NoticeText = "A prepared workspace update will restart this workspace. Save useful context and a checkpoint, settle or interrupt your owned children, and finish your current turn without starting more work. Remaining work will be interrupted at the pause deadline. Leave queued prompts and goal state intact. After activation you will receive a resume command; inspect saved state and partial effects before retrying."
 			o.Participants = append(o.Participants, actor)
+		}
+		if _, e := m.maintenanceProofHome(*o, s); e != nil {
+			client.Close()
+			return e
 		}
 		client.Close()
 	}

@@ -291,6 +291,220 @@ class WorkspaceHostTest < Minitest::Test
     end
   end
 
+  def test_maintenance_child_environment_is_explicit_for_clean_detached_and_worker_callers
+    %w[cli detached worker].each do |mode|
+      with_maintenance_control_transport(JSON.generate('schema' => 1, 'status' => 'none')) do |host, record, _|
+        entry = host.send(:registry).entries.first
+        expected = host.send(:codex_home, entry)
+        environment = host.instance_variable_get(:@env).reject { |key, _| key.include?('CODEX_HOME') || key == 'CODEX_SQLITE_HOME' }
+        environment['CODEX_HOME'] = '/stock/home'
+        environment['DEV_WORKSPACE_NAME'] = entry.fetch('name')
+        environment['DEV_SESSION_WORKSPACE'] = entry.fetch('root')
+        environment['DEV_SESSION_SLUG'] = 'saved-owner'
+        environment['DEV_WORKSPACE_CLAIM_ID'] = 'saved-claim'
+        host.instance_variable_set(:@env, environment)
+        if mode == 'worker'
+          identity = '11223344-1122-4122-8122-112233441122'
+          directory = File.join(host.instance_variable_get(:@state), 'maintenance', identity)
+          FileUtils.mkdir_p(directory)
+          saved = environment.slice('DEV_WORKSPACE_NAME', 'DEV_SESSION_WORKSPACE', 'DEV_SESSION_SLUG', 'DEV_WORKSPACE_CLAIM_ID')
+          File.write(File.join(directory, 'operation.json'), JSON.generate('operationId' => identity,
+            'profile' => host.instance_variable_get(:@profile), 'services' => [],
+            'preparation' => {'coordinationEnvironment' => saved}))
+          host.instance_variable_set(:@env, environment.reject { |key, _| saved.key?(key) })
+          request = {'action' => 'worker-claim', 'operationId' => identity, 'operation' => {'sourcePackage' => host.candidate}}
+        else
+          request = {'action' => 'active'}
+        end
+        if mode == 'detached'
+          pid = fork { host.send(:maintenance_control, request); exit! 0 }
+          assert Process.wait2(pid).last.success?
+        else
+          host.send(:maintenance_control, request)
+        end
+        actual = JSON.parse(File.read(record)).fetch('environment')
+        %w[CODEX_HOME CODEX_SQLITE_HOME DEV_WORKSPACE_CODEX_HOME].each { |key| assert_equal expected, actual.fetch(key), mode }
+        %w[DEV_WORKSPACE_NAME DEV_SESSION_WORKSPACE DEV_SESSION_SLUG DEV_WORKSPACE_CLAIM_ID].each do |key|
+          assert_equal environment.fetch(key), actual.fetch(key), mode
+        end
+        host.instance_variable_set(:@env, environment.merge('DEV_WORKSPACE_CODEX_HOME' => '/wrong/workspace'))
+        assert_raises(DevWorkspaceHost::Error) { host.send(:maintenance_control, request) }
+      end
+    end
+  end
+
+  def test_profile_status_from_background_services_with_multiple_workspaces
+    with_maintenance_control_transport(JSON.generate('schema' => 1, 'status' => 'none')) do |host, record, _|
+      first = host.send(:registry).entries.first
+      second_root = make_workspace(File.dirname(first.fetch('root')), 'second-workspace')
+      second = host.send(:registry).register(name: 'second', root: second_root,
+        hostname: 'second.example.test', aliases: [], replace: false)
+      environment = host.instance_variable_get(:@env).reject do |key, _|
+        %w[DEV_WORKSPACE_NAME DEV_SESSION_WORKSPACE DEV_WORKSPACE_CODEX_HOME].include?(key)
+      end
+      host.instance_variable_set(:@env, environment)
+      Dir.chdir(File.dirname(first.fetch('root'))) do
+        %w[active status inspect startup-status].each do |action|
+          host.send(:maintenance_control, {'action' => action})
+          observed = JSON.parse(File.read(record))
+          assert_equal first.fetch('root'), observed.fetch('argv')[observed.fetch('argv').index('--workspace') + 1]
+          assert_equal host.send(:codex_home, first), observed.fetch('environment').fetch('DEV_WORKSPACE_CODEX_HOME')
+        end
+        host.send(:maintenance_control, {'action' => 'active'}, workspace: second_root)
+        observed = JSON.parse(File.read(record))
+        assert_equal host.send(:codex_home, second), observed.fetch('environment').fetch('DEV_WORKSPACE_CODEX_HOME')
+        before = File.read(record)
+        assert_raises(DevWorkspaceHost::Error) { host.send(:maintenance_control, {'action' => 'pause'}) }
+        assert_equal before, File.read(record), 'ambiguous effect reached the controller'
+      end
+    end
+  end
+
+  def test_maintenance_environment_rejects_wrong_registry_claims_before_subprocess
+    with_maintenance_control_transport(JSON.generate('schema' => 1, 'status' => 'none')) do |host, record, _|
+      entry = host.send(:registry).entries.first
+      environment = host.instance_variable_get(:@env)
+      host.send(:maintenance_control, {'action' => 'active'})
+      before = File.read(record)
+      [environment.merge('DEV_WORKSPACE_NAME' => 'unknown'),
+       environment.merge('DEV_SESSION_WORKSPACE' => '/wrong-root'),
+       environment.merge('DEV_WORKSPACE_NAME' => entry.fetch('name'), 'DEV_SESSION_WORKSPACE' => '/wrong-root')].each do |claim|
+        host.instance_variable_set(:@env, claim)
+        assert_raises(DevWorkspaceHost::Error) { host.send(:maintenance_control, {'action' => 'active'}) }
+        assert_equal before, File.read(record)
+      end
+      host.instance_variable_set(:@env, environment)
+      service = {'workspace' => entry.fetch('root'), 'unit' => "workspace-codex@#{entry.fetch('name')}.service",
+                 'socket' => host.send(:instance_runtime, entry).fetch(:codex)}
+      %w[workspace unit socket].each do |field|
+        request = {'action' => 'prepare', 'operation' => {'services' => [service.merge(field => '/wrong-identity')]}}
+        assert_raises(DevWorkspaceHost::Error) { host.send(:maintenance_control, request) }
+        assert_equal before, File.read(record)
+      end
+    end
+  end
+
+  def test_maintenance_service_home_does_not_replace_saved_coordination_owner
+    with_maintenance_control_transport(JSON.generate('schema' => 1, 'status' => 'none')) do |host, record, _|
+      first = host.send(:registry).entries.first
+      second_root = File.join(File.dirname(first.fetch('root')), 'second-workspace')
+      %w[repos work worktrees].each { |name| FileUtils.mkdir_p(File.join(second_root, name)) }
+      host.send(:registry).register(name: 'second', root: second_root, hostname: 'second.example.test', aliases: [], replace: false)
+      second = host.send(:registry).find('second')
+      saved = {'DEV_WORKSPACE_NAME' => first.fetch('name'), 'DEV_SESSION_WORKSPACE' => first.fetch('root'),
+               'DEV_SESSION_SLUG' => 'original-owner', 'DEV_WORKSPACE_CLAIM_ID' => 'original-claim'}
+      operation = {'preparation' => {'coordinationEnvironment' => saved}, 'services' => [
+        {'workspace' => second_root, 'unit' => 'workspace-codex@second.service',
+         'socket' => host.send(:instance_runtime, second).fetch(:codex)}]}
+      host.send(:maintenance_control, {'action' => 'prepare', 'operation' => operation}, workspace: second_root)
+      actual = JSON.parse(File.read(record)).fetch('environment')
+      assert_equal host.send(:codex_home, second), actual.fetch('DEV_WORKSPACE_CODEX_HOME')
+      saved.each { |key, value| assert_equal value, actual.fetch(key) }
+    end
+  end
+
+  def test_maintenance_inactive_target_lookup_keeps_exact_startup_grant_admission
+    identity = '11223344-1122-4122-8122-112233441122'
+    %w[root-and-name name-only].product([false, true]).each do |claim, mismatching|
+      operation = {'schema' => 2, 'operationId' => identity, 'phase' => 'activating', 'activationIntent' => true}
+      startup = {'pending' => true, 'operationId' => mismatching ? 'wrong-operation' : identity}
+      response = JSON.generate('schema' => 1, 'status' => 'activating', 'operation' => operation, 'startup' => startup)
+      with_maintenance_control_transport(response) do |host, record, _|
+        first = host.send(:registry).entries.first
+        second_root = make_workspace(File.dirname(first.fetch('root')), 'inactive-workspace')
+        second = host.send(:registry).register(name: 'inactive', root: second_root,
+          hostname: 'inactive.example.test', aliases: [], replace: false)
+        saved = {'DEV_WORKSPACE_NAME' => first.fetch('name'), 'DEV_SESSION_SLUG' => 'original-owner'}
+        saved['DEV_SESSION_WORKSPACE'] = first.fetch('root') if claim == 'root-and-name'
+        host.instance_variable_set(:@env, host.instance_variable_get(:@env).merge(saved))
+        operation['profile'] = host.instance_variable_get(:@profile)
+        operation['preparation'] = {'coordinationEnvironment' => saved}
+        operation['services'] = [{'workspace' => first.fetch('root'),
+          'unit' => "workspace-codex@#{first.fetch('name')}.service",
+          'socket' => host.send(:instance_runtime, first).fetch(:codex)}]
+        directory = File.join(host.instance_variable_get(:@state), 'maintenance')
+        FileUtils.mkdir_p(File.join(directory, identity))
+        File.write(File.join(directory, identity, 'operation.json'), JSON.generate(operation))
+        File.write(File.join(directory, 'active.json'), JSON.generate('schema' => 2,
+          'operationId' => identity, 'profile' => operation.fetch('profile')))
+        File.write(File.join(directory, 'startup.json'), JSON.generate(startup))
+        File.symlink(host.candidate, operation.fetch('profile'))
+
+        host.send(:maintenance_control, {'action' => 'active'}, workspace: second_root)
+        observed = JSON.parse(File.read(record))
+        assert_equal second_root, observed.fetch('argv')[observed.fetch('argv').index('--workspace') + 1]
+        assert_equal host.send(:codex_home, second), observed.fetch('environment').fetch('DEV_WORKSPACE_CODEX_HOME')
+        saved.each { |key, value| assert_equal value, observed.fetch('environment').fetch(key) }
+        if mismatching
+          assert_raises(DevWorkspaceHost::Error) { host.send(:maintenance_native_admission!, second) }
+          refute_equal 'startup-launch', JSON.parse(File.read(record)).dig('request', 'action')
+        else
+          host.send(:maintenance_native_admission!, second)
+          plan = Struct.new(:digest).new('exact-plan')
+          host.send(:maintenance_native_startup, second, '/exact-native', plan)
+          observed = JSON.parse(File.read(record))
+          assert_equal 'startup-launch', observed.dig('request', 'action')
+          assert_equal({'unit' => 'workspace-codex@inactive.service', 'workspace' => second_root,
+            'native' => '/exact-native', 'argvDigest' => 'exact-plan'}, observed.dig('request', 'grant'))
+          assert_equal host.send(:codex_home, second), observed.fetch('environment').fetch('DEV_WORKSPACE_CODEX_HOME')
+          before = File.read(record)
+          request = observed.fetch('request').merge('grant' => observed.dig('request', 'grant').merge('unit' => 'workspace-codex@foreign.service'))
+          assert_raises(DevWorkspaceHost::Error) { host.send(:maintenance_control, request, workspace: second_root) }
+          assert_equal before, File.read(record), 'mismatched grant reached the controller subprocess'
+        end
+        refute host.events.any? { |event| event.first == :command }, 'home lookup changed native services'
+      end
+    end
+  end
+
+  def test_maintenance_terminal_history_survives_source_and_owner_unregistration
+    identity = '11223344-1122-4122-8122-112233441122'
+    %w[complete cancelled].product([false, true]).each do |phase, removed_owner|
+      operation = {'schema' => 2, 'operationId' => identity, 'phase' => phase}
+      response = JSON.generate('schema' => 1, 'status' => phase, 'operation' => operation)
+      with_maintenance_control_transport(response) do |host, record, _|
+        first = host.send(:registry).entries.first
+        second_root = make_workspace(File.dirname(first.fetch('root')), 'retired-workspace')
+        second = host.send(:registry).register(name: 'retired', root: second_root,
+          hostname: 'retired.example.test', aliases: [], replace: false)
+        current = {'DEV_WORKSPACE_NAME' => first.fetch('name'), 'DEV_SESSION_WORKSPACE' => first.fetch('root')}
+        host.instance_variable_set(:@env, host.instance_variable_get(:@env).merge(current))
+        former = removed_owner ? second : first
+        operation['preparation'] = {'coordinationEnvironment' => {'DEV_WORKSPACE_NAME' => former.fetch('name'),
+          'DEV_SESSION_WORKSPACE' => former.fetch('root'), 'DEV_SESSION_SLUG' => 'historical-owner'}}
+        operation['profile'] = host.instance_variable_get(:@profile)
+        operation['services'] = [first, second].map do |entry|
+          {'workspace' => entry.fetch('root'), 'unit' => "workspace-codex@#{entry.fetch('name')}.service",
+           'socket' => host.send(:instance_runtime, entry).fetch(:codex)}
+        end
+        directory = File.join(host.instance_variable_get(:@state), 'maintenance')
+        FileUtils.mkdir_p(File.join(directory, identity))
+        journal = File.join(directory, identity, 'operation.json')
+        pointer = File.join(directory, 'active.json')
+        File.write(journal, JSON.generate(operation))
+        File.write(pointer, JSON.generate('schema' => 2, 'operationId' => identity, 'profile' => operation.fetch('profile')))
+        retained = [journal, pointer].to_h { |path| [path, File.binread(path)] }
+        File.symlink(host.candidate, operation.fetch('profile'))
+
+        # Use the normal unregister path, including its maintenance hold check.
+        assert_equal 0, host.run('workspace-host', ['unregister', 'retired'])
+        assert_nil host.send(:registry).find('retired')
+        %w[active status inspect startup-status].each do |action|
+          host.send(:maintenance_control, {'action' => action, 'operationId' => identity}, workspace: first.fetch('root'))
+          observed = JSON.parse(File.read(record))
+          assert_equal host.send(:codex_home, first), observed.fetch('environment').fetch('DEV_WORKSPACE_CODEX_HOME')
+        end
+        host.send(:maintenance_command, ['status', identity])
+        host.send(:maintenance_native_admission!, first)
+        refute host.send(:maintenance_completion_held?)
+        retained.each { |path, bytes| assert_equal bytes, File.binread(path) }
+        before = File.read(record)
+        assert_raises(DevWorkspaceHost::Error) { host.send(:maintenance_control, {'action' => 'pause', 'operationId' => identity}) }
+        assert_equal before, File.read(record), 'historical lookup relaxed live proof/effect selection'
+      end
+    end
+  end
+
   def test_maintenance_control_refusal_retains_safe_request_correlation
     identity = '11223344-1122-4122-8122-112233441122'
     requests = [
@@ -1034,7 +1248,7 @@ class WorkspaceHostTest < Minitest::Test
           exit
         end
         STDERR.write(#{diagnostics.dump})
-        File.write(#{record.dump}, JSON.generate('request' => JSON.parse(STDIN.read), 'argv' => ARGV, 'source' => __FILE__, 'pid' => Process.pid))
+        File.write(#{record.dump}, JSON.generate('request' => JSON.parse(STDIN.read), 'argv' => ARGV, 'source' => __FILE__, 'pid' => Process.pid, 'environment' => ENV.to_h.select { |key, _| %w[CODEX_HOME CODEX_SQLITE_HOME DEV_WORKSPACE_CODEX_HOME DEV_WORKSPACE_NAME DEV_SESSION_WORKSPACE DEV_SESSION_SLUG DEV_WORKSPACE_CLAIM_ID INVOCATION_ID].include?(key) }))
         STDOUT.write(#{output.dump})
         exit #{status}
       RUBY
