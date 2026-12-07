@@ -163,7 +163,12 @@ func testArchivePreparationFreshRuby(t *testing.T, kind string) {
 			}
 			metadata := map[string]any{"id": id, "cwd": cwd, "source": "vscode", "path": nil, "status": map[string]any{"type": "idle"}}
 			if marked {
-				metadata["path"] = filepath.Join(root, "sessions", "rollout-2026-11-28T12-00-00-"+id+".jsonl")
+				metadata = threadCommandFreshMetadata(id, cwd, filepath.Join(root, "sessions", "rollout-2026-11-28T12-00-00-"+id+".jsonl"))
+				if id == nativeRoot {
+					metadata["forkedFromId"] = thread
+				} else if id == nativeMember {
+					metadata["forkedFromId"] = originalMember
+				}
 			}
 			if err := threadCommandWriteObject(c, map[string]any{"id": req["id"], "result": map[string]any{"thread": metadata}}); err != nil {
 				return err

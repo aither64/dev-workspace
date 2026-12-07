@@ -510,7 +510,10 @@ if (require.main === module) (async () => {
           await page.locator("#message-send").click();
           await page.locator("#plan-implement-new").waitFor({state: "visible", timeout: 45000});
           await page.locator("#plan-implement-new").click();
-        } else await page.locator("#fork-open:not([disabled])").click();
+        } else {
+          await page.locator("#session-actions-toggle").click();
+          await page.locator("#fork-open:not([disabled])").click();
+        }
         const form = page.locator(action === "fork" ? "#fork-form" : "#plan-session-form");
         await settings(form);
         await form.locator("[name=name]").fill(name + "-" + action);
@@ -536,16 +539,30 @@ if (require.main === module) (async () => {
         fs.writeFileSync(filename, JSON.stringify(source, null, 2));
       } else if (action === "delete-stale") {
         await openConversation(record.destination, record.slug);
+        await page.locator("#session-actions-toggle").click();
         await page.locator("#delete-session-open").click();
-        await page.locator("#delete-session-form button[type=submit]").click();
+        const [accepted] = await Promise.all([
+          page.waitForResponse(response => response.request().method() === "POST" &&
+            new URL(response.url()).pathname === `/api/sessions/${record.slug}/delete`),
+          page.locator("#delete-session-form button[type=submit]").click(),
+        ]);
+        assert.equal(accepted.status(), 202, await accepted.text());
+        const deletion = await accepted.json();
+        assert.equal(deletion.kind, "delete");
+        assert.equal(deletion.slug, record.slug);
+        assert(deletion.receiptId, "deletion receipt missing");
         const deadline = Date.now() + 60000;
         let removed = false;
         while (Date.now() < deadline) {
+          const operation = await get(`/api/sessions/${record.slug}/operation`);
+          if (operation.receiptId !== deletion.receiptId) { await pause(250); continue; }
+          assert.equal(operation.kind, "delete");
+          assert(!["failed", "paused"].includes(operation.state), JSON.stringify(operation));
+          // A creation status can change before asynchronous deletion finishes.
+          if (operation.state !== "complete") { await pause(250); continue; }
           const response = await context.request.get(origin + statusPath());
           const status = await response.json();
           if (["gone", "conflict"].includes(status.state)) { removed = true; break; }
-          const operation = await get(`/api/sessions/${record.slug}/operation`);
-          assert(!["failed", "paused"].includes(operation.state), JSON.stringify(operation));
           await pause(250);
         }
         assert(removed, "fixture deletion did not finish");

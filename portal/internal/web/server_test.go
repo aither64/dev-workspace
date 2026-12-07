@@ -48,6 +48,16 @@ func (c *currentInstructionRecordingCodex) ReconcileCurrentLeadInstructions(_ co
 	return nil
 }
 
+func (c *currentInstructionRecordingCodex) ForkedHeadlessThreadMaterialized(ctx context.Context, thread, cwd, source string) (bool, error) {
+	if map[string]string{"root-child": "thread-1", "member-child": "member-origin"}[thread] != source || source == "" {
+		return false, fmt.Errorf("unexpected synthetic fork %q from %q", thread, source)
+	}
+	if err := c.VerifyThread(ctx, thread, cwd); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func TestCurrentLeadInstructionAuthorityMatchesBinding(t *testing.T) {
 	for _, bindingSchema := range []int{3, 4} {
 		for _, fault := range []string{"none", "authority-schema", "revision", "incarnation"} {
@@ -116,7 +126,9 @@ func TestCurrentLeadInstructionAuthorityMatchesBinding(t *testing.T) {
 				client := &currentInstructionRecordingCodex{cpuFixtureNative: &cpuFixtureNative{Client: base.boundMemberCodex.Client, scopes: scopes}}
 				s.config.Codex = client
 				completed := false
-				err = s.reconcileCurrentLeadInstructions(context.Background(), "example", "thread-1", func() { completed = true })
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				err = s.reconcileCurrentLeadInstructions(ctx, "example", "thread-1", func() { completed = true })
 				if fault != "none" {
 					if err == nil || completed || client.calls != 0 {
 						t.Fatalf("changed authority reached reconciliation: error=%v completed=%t calls=%d", err, completed, client.calls)
