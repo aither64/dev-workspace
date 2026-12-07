@@ -83,6 +83,12 @@ func codexProviderCommand(args []string) error {
 		return errors.New("provider helper requires canonical identities")
 	}
 	deadline := 3 * time.Minute
+	if command == "fork-run" {
+		// Forks capture and recheck complete retained histories and run the
+		// journal's writer callbacks. The small inventory budget can expire
+		// between those phases even when each one is making progress.
+		deadline = 15 * time.Minute
+	}
 	if command == "health" {
 		deadline = time.Second
 	}

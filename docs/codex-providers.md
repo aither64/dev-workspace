@@ -95,6 +95,11 @@ activation, a request may use an old definition or fail to find one. Requests
 do not repair that state. After manual unit changes, reload the user manager
 before making a provider request.
 
+A fork worker attempt has a fifteen-minute budget for capturing and rechecking
+complete conversation histories and committing its journal. If it expires,
+recover the original operation; do not remove its snapshot or create a replacement
+request. Large retained histories can take several minutes to process.
+
 Canceled monitor preparations do not block a switch when fresh native and
 submission checks prove that they never launched. Uncertain utility execution,
 unfinished external work and unknown message receipts still hold the switch.
