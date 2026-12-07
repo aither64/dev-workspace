@@ -893,6 +893,12 @@ raise 'fabricated operation' if !negative && File.exist?(File.join(c.fetch('stat
 puts JSON.generate({'mode'=>c['mode'],'startup'=>state,'effects'=>effects})
 `
 			command := exec.Command("ruby", "-e", script, source, configPath)
+			// A multi-workspace operator invocation needs an authoritative lookup
+			// context; the controller must not silently choose the first entry.
+			command.Dir = f.registry.Workspaces[0].Root
+			if err := os.MkdirAll(command.Dir, 0700); err != nil {
+				t.Fatal(err)
+			}
 			command.Env = append(os.Environ(), "STARTUP_CONTROL_TRANSPORT_HELPER=1")
 			output, err := command.CombinedOutput()
 			if err != nil {
