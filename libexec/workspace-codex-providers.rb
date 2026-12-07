@@ -232,7 +232,8 @@ module DevWorkspaceHost
       return require_provider_admission!(entry) unless state['schema'] >= 3 || provider_worker_requirement?(entry)
 
       source = preselection_session_package
-      unless profile_selects_package?(source) && [File.realpath(source), File.realpath(target)].include?(File.realpath(package_root))
+      executor_current = [File.realpath(source), File.realpath(target)].include?(File.realpath(package_root))
+      unless profile_selects_package?(source) && (executor_current || maintenance_provider_recovery?(target))
         raise Error, 'workspace package transition source generation changed'
       end
       contract = parse_strict_json_object(File.binread(File.join(target, 'share/workspace-portal/runtime-contract.json'), 64 * 1024 + 1), 'provider contract', 64 * 1024)

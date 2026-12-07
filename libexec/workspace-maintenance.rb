@@ -435,6 +435,24 @@ module DevWorkspaceHost
         startup['sourceProfileToken'] == operation['sourceProfileToken']
     end
 
+    # After selection, the retained source worker still owns forward recovery.
+    # Ordinary commands from that superseded generation remain inadmissible.
+    def maintenance_provider_recovery?(target)
+      return false unless @maintenance_operation && profile_selects_package?(target)
+
+      operation = maintenance_control({'action' => 'inspect', 'operationId' => @maintenance_operation}).fetch('operation')
+      prepared = operation.fetch('preparation')
+      invocation = @env.fetch('INVOCATION_ID', '')
+      operation['schema'] == 2 && operation['operationId'] == @maintenance_operation &&
+        prepared['switchOperationId'] == @maintenance_operation && operation['profile'] == @profile &&
+        operation['sourcePackage'] == File.realpath(package_root) && prepared['sourcePackage'] == operation['sourcePackage'] &&
+        operation['candidatePackage'] == target && prepared['candidatePackage'] == target &&
+        operation['cutoverIntent'] && operation['sourcesStopped'] && operation['activationIntent'] &&
+        operation['activationPackage'] == target && !operation['sourceRecovered'] &&
+        !%w[complete cancelled].include?(operation['phase']) &&
+        !invocation.empty? && operation['workerInvocation'] == invocation
+    end
+
     def start_maintenance_native(plans)
       units = plans.map { |entry, _plan| "workspace-codex@#{entry.fetch('name')}.service" }
       return if units.empty?

@@ -60,6 +60,55 @@ class ForkProviderTestHost < ScopedProviderTestHost
 end
 
 class WorkspaceHostTest
+  def test_provider_transition_recovery_retains_original_maintenance_worker
+    with_scoped_provider_host do |host, entry|
+      source = host.send(:package_root)
+      host.define_singleton_method(:provider_worker_requirement?) { |_| true }
+      profile = host.instance_variable_get(:@profile)
+      FileUtils.mkdir_p(File.dirname(profile))
+      File.symlink(source, profile)
+      host.send(:provider_command, ['request', 'example', 'pool', 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'])
+      state_path = host.send(:provider_state_path, entry)
+      original = File.binread(state_path)
+      target = make_package(File.dirname(profile), 'forward-target')
+      contract = File.join(target, 'share/workspace-portal/runtime-contract.json')
+      File.write(contract, JSON.generate(DevWorkspaceHost::RUNTIME_CONTRACT))
+      File.unlink(profile)
+      File.symlink(target, profile)
+      identity = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+      invocation = 'c' * 32
+      operation = {'schema' => 2, 'operationId' => identity, 'profile' => profile,
+                   'sourcePackage' => source, 'candidatePackage' => target,
+                   'cutoverIntent' => true, 'sourcesStopped' => true, 'activationIntent' => true,
+                   'activationPackage' => target, 'phase' => 'recovery-required', 'workerInvocation' => invocation,
+                   'preparation' => {'switchOperationId' => identity, 'sourcePackage' => source, 'candidatePackage' => target}}
+      host.instance_variable_get(:@env)['INVOCATION_ID'] = invocation
+      host.define_singleton_method(:maintenance_control) do |request, **|
+        raise 'unexpected maintenance effect' unless request == {'action' => 'inspect', 'operationId' => identity}
+        {'operation' => operation}
+      end
+      # The ordinary superseded source cannot use the selected target as authority.
+      assert_raises(DevWorkspaceHost::Error) { host.send(:require_provider_package_transition_admission!, entry, target) }
+      host.instance_variable_set(:@maintenance_operation, identity)
+      host.send(:require_provider_package_transition_admission!, entry, target)
+      assert_equal(original, File.binread(state_path))
+      {'workerInvocation' => 'd' * 32, 'sourcePackage' => target, 'candidatePackage' => source,
+       'sourcesStopped' => false, 'phase' => 'complete'}.each do |field, value|
+        saved = operation[field]
+        operation[field] = value
+        assert_raises(DevWorkspaceHost::Error, field) { host.send(:require_provider_package_transition_admission!, entry, target) }
+        operation[field] = saved
+      end
+      # Owning package recovery never releases an unfinished provider operation.
+      state = JSON.parse(original)
+      state.fetch('operation')['phase'] = 'applying'
+      state.fetch('operation')['stage'] = 'preparing'
+      File.write(state_path, JSON.generate(state))
+      error = assert_raises(DevWorkspaceHost::Error) { host.send(:require_provider_package_transition_admission!, entry, target) }
+      assert_includes(error.message, 'workspace provider transition is reserved')
+    end
+  end
+
   def test_provider_maintenance_fences_all_effect_entries_before_provider_locks
     with_scoped_provider_host do |host, entry|
       profile = host.instance_variable_get(:@profile)
