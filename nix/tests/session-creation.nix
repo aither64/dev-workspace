@@ -143,6 +143,20 @@ let
   ]);
 in
 pkgs.testers.runNixOSTest {
+  # The extended script exceeds Linux's single environment-entry limit. Keep
+  # the framework's type/lint checks while passing its exact bytes as a file.
+  imports = [
+    {
+      options.driver = pkgs.lib.mkOption {
+        apply = driver: driver.overrideAttrs (old: {
+          passAsFile = (old.passAsFile or [ ]) ++ [ "testScript" ];
+          buildCommand =
+            assert pkgs.lib.hasInfix ''echo -n "$testScript"'' old.buildCommand;
+            pkgs.lib.replaceStrings [ ''echo -n "$testScript"'' ] [ ''cat "$testScriptPath"'' ] old.buildCommand;
+        });
+      };
+    }
+  ];
   name = "dev-workspace-session-creation${pkgs.lib.optionalString extended "-extended"}";
   nodes.machine = {
     imports = [ self.nixosModules.host ];
