@@ -21,11 +21,25 @@ type maintenanceTurnClient interface {
 
 // thread/list's ancestor filter identifies native children. Retained participants
 // and independent monitor threads always win over ancestry; they are not disposable.
-func maintenanceChildren(ctx context.Context, c maintenanceTurnClient, actors map[string]maintenance.Participant, utilities map[string]bool) ([]maintenance.Child, error) {
+func maintenanceChildren(ctx context.Context, c maintenanceTurnClient, actors map[string]maintenance.Participant, utilities map[string]bool, checkpoints ...func() error) ([]maintenance.Child, error) {
+	check := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		for _, checkpoint := range checkpoints {
+			if err := checkpoint(); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	// An original is an ownership-discovery anchor, never a replacement effect
 	// target. Both anchors retain the same current actor as the saved child owner.
 	anchors := map[string]string{}
 	for current, actor := range actors {
+		if err := check(); err != nil {
+			return nil, err
+		}
 		ids := []string{current}
 		if actor.Binding != nil {
 			ids = append(ids, actor.Binding.Current.Key.OriginalThreadID)
@@ -44,6 +58,9 @@ func maintenanceChildren(ctx context.Context, c maintenanceTurnClient, actors ma
 	sort.Strings(parents)
 	children := map[string]string{}
 	for _, parent := range parents {
+		if err := check(); err != nil {
+			return nil, err
+		}
 		owner := anchors[parent]
 		cursor := ""
 		seen := map[string]bool{}
@@ -65,6 +82,9 @@ func maintenanceChildren(ctx context.Context, c maintenanceTurnClient, actors ma
 				return nil, errors.New("native child inventory unavailable")
 			}
 			for _, child := range *page.Data {
+				if err := check(); err != nil {
+					return nil, err
+				}
 				if child.ID == "" || child.ID == parent {
 					return nil, errors.New("invalid native child identity")
 				}
@@ -99,6 +119,9 @@ func maintenanceChildren(ctx context.Context, c maintenanceTurnClient, actors ma
 	sort.Strings(ids)
 	out := []maintenance.Child{}
 	for _, thread := range ids {
+		if err := check(); err != nil {
+			return nil, err
+		}
 		out = append(out, maintenance.Child{Parent: children[thread], Thread: thread})
 	}
 	return out, nil
@@ -339,10 +362,23 @@ func (m maintenanceControl) pause(ctx context.Context, id string) (result mainte
 		}
 	}
 }
+
+// Local scans share the same absolute allowance as native interruption. These
+// cooperative checks cannot preempt a single filesystem read or JSON decode.
+func (m maintenanceControl) checkPauseProgress(ctx context.Context, id string, allowance time.Time) error {
+	if err := m.checkPause(ctx, id); err != nil {
+		return err
+	}
+	if !time.Now().Before(allowance) {
+		return &maintenance.ProofError{Reason: "pause-interrupt-timeout"}
+	}
+	return nil
+}
+
 func (m maintenanceControl) pausePass(ctx context.Context, id string, o maintenance.Operation, allowance time.Time) (bool, error) {
 	settled := true
 	for i, p := range o.Participants {
-		if err := m.checkPause(ctx, id); err != nil {
+		if err := m.checkPauseProgress(ctx, id, allowance); err != nil {
 			return false, err
 		}
 		if err := m.identity(ctx, o, p); err != nil {
@@ -422,12 +458,16 @@ func (m maintenanceControl) pausePass(ctx context.Context, id string, o maintena
 		}
 	}
 	for _, s := range o.Services {
-		if err := m.checkPause(ctx, id); err != nil {
+		if err := m.checkPauseProgress(ctx, id, allowance); err != nil {
 			return false, err
 		}
 		c := m.client(o, maintenance.Participant{Workspace: s.Workspace})
 		actors := map[string]maintenance.Participant{}
 		for _, p := range o.Participants {
+			if err := m.checkPauseProgress(ctx, id, allowance); err != nil {
+				c.Close()
+				return false, err
+			}
 			if p.Workspace == s.Workspace {
 				actors[p.Thread] = p
 			}
@@ -452,6 +492,10 @@ func (m maintenanceControl) pausePass(ctx context.Context, id string, o maintena
 		}
 		utilities := map[string]bool{}
 		for _, summary := range summaries {
+			if err := m.checkPauseProgress(ctx, id, allowance); err != nil {
+				c.Close()
+				return false, err
+			}
 			if summary.Archived || summary.Codex.SocketPath != s.Socket {
 				continue
 			}
@@ -487,6 +531,10 @@ func (m maintenanceControl) pausePass(ctx context.Context, id string, o maintena
 				return false, err
 			}
 			for _, utility := range inventory.Threads {
+				if err := m.checkPauseProgress(ctx, id, allowance); err != nil {
+					c.Close()
+					return false, err
+				}
 				if protected[utility.ThreadID] || actors[utility.ThreadID].Thread != "" {
 					c.Close()
 					return false, errors.New("ambiguous native utility ownership")
@@ -501,6 +549,10 @@ func (m maintenanceControl) pausePass(ctx context.Context, id string, o maintena
 			}
 			if roster != nil {
 				for _, member := range roster.Members {
+					if err := m.checkPauseProgress(ctx, id, allowance); err != nil {
+						c.Close()
+						return false, err
+					}
 					if member.State != "ready" || member.RetireIntent != "" || member.RemovedAt != nil {
 						continue
 					}
@@ -527,7 +579,7 @@ func (m maintenanceControl) pausePass(ctx context.Context, id string, o maintena
 		var children []maintenance.Child
 		err := m.pauseNative(ctx, id, o.PauseDeadline, allowance, func(call context.Context) error {
 			var e error
-			children, e = maintenanceChildren(call, c, actors, protected)
+			children, e = maintenanceChildren(call, c, actors, protected, func() error { return m.checkPauseProgress(call, id, allowance) })
 			return e
 		})
 		if err != nil {
@@ -536,9 +588,17 @@ func (m maintenanceControl) pausePass(ctx context.Context, id string, o maintena
 		}
 		known := map[string]string{}
 		for _, child := range children {
+			if err := m.checkPauseProgress(ctx, id, allowance); err != nil {
+				c.Close()
+				return false, err
+			}
 			known[child.Thread] = child.Parent
 		}
 		for _, child := range o.Children {
+			if err := m.checkPauseProgress(ctx, id, allowance); err != nil {
+				c.Close()
+				return false, err
+			}
 			if child.Workspace == s.Workspace && !protected[child.Thread] {
 				if parent := known[child.Thread]; parent != "" && parent != child.Parent {
 					c.Close()
@@ -560,6 +620,10 @@ func (m maintenanceControl) pausePass(ctx context.Context, id string, o maintena
 			return false, err
 		}
 		for _, thread := range loaded {
+			if err := m.checkPauseProgress(ctx, id, allowance); err != nil {
+				c.Close()
+				return false, err
+			}
 			if protected[thread] {
 				continue
 			}
@@ -594,6 +658,9 @@ func (m maintenanceControl) pausePass(ctx context.Context, id string, o maintena
 			}
 		}
 		c.Close()
+	}
+	if err := m.checkPauseProgress(ctx, id, allowance); err != nil {
+		return false, err
 	}
 	return settled, nil
 }

@@ -355,3 +355,60 @@ func TestMaintenancePauseUtilityProjectionKeepsFinalLiveProof(t *testing.T) {
 		})
 	}
 }
+
+// Scale the operational 90/300-second contrast to millisecond allowances; no live
+// latency assertion or multi-minute sleep belongs in this regression.
+func TestMaintenanceFiniteLocalScanSharesFixedAllowance(t *testing.T) {
+	for _, mode := range []string{"progress", "exhausted", "cancel", "caller"} {
+		t.Run(mode, func(t *testing.T) {
+			m, o := maintenanceWorkerFixture(t, false)
+			m.pauseState = &maintenancePauseState{}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			started := time.Now()
+			allowance := started.Add(300 * time.Millisecond)
+			old := started.Add(9 * time.Millisecond)
+			if mode == "exhausted" {
+				allowance = old
+			}
+			var err error
+			for unit := 0; unit < 3; unit++ {
+				time.Sleep(5 * time.Millisecond)
+				if unit == 1 {
+					if mode == "cancel" {
+						_, err = m.store.Update(ctx, o.OperationID, 0, func(saved *maintenance.Operation) error { saved.CancelRequested = true; return nil })
+						if err != nil {
+							t.Fatal(err)
+						}
+					}
+					if mode == "caller" {
+						cancel()
+					}
+				}
+				err = m.checkPauseProgress(ctx, o.OperationID, allowance)
+				if err != nil {
+					break
+				}
+			}
+			switch mode {
+			case "progress":
+				if err != nil || time.Now().Before(old) {
+					t.Fatal("finite scan did not use additional headroom", err)
+				}
+			case "exhausted":
+				var proof *maintenance.ProofError
+				if !errors.As(err, &proof) || proof.Reason != "pause-interrupt-timeout" {
+					t.Fatal("aggregate scan exhaustion admitted", err)
+				}
+			case "cancel":
+				if !errors.Is(err, errMaintenancePauseCancelled) {
+					t.Fatal("scan missed Cancel", err)
+				}
+			case "caller":
+				if !errors.Is(err, context.Canceled) {
+					t.Fatal("scan missed caller cancellation", err)
+				}
+			}
+		})
+	}
+}

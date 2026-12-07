@@ -237,7 +237,7 @@ class WorkspaceHostTest < Minitest::Test
       assert(host.send(:maintenance_switch_required?, prepared), 'same-native policy boundary requires ordinary maintenance')
       assert_equal(source, prepared.fetch('sourcePackage'))
       assert_equal(codex, prepared.fetch('candidateCodex'))
-      assert_equal(90, prepared.fetch('pauseTimeout'))
+      assert_equal(300, prepared.fetch('pauseTimeout'))
       refute(host.events.any? { |event| event.last.to_s.start_with?('workspace-maintenance@') })
     end
   end
