@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -41,21 +42,57 @@ func (c *retryHTTPClient) RetryBackend() turnretry.Backend { return c.backend }
 
 func TestTurnRetryWorkersReserveEachConversationUntilCompletion(t *testing.T) {
 	queue := retryJobs{jobs: make(chan string, 2), active: make(map[string]bool)}
-	if !queue.enqueue("slow") || <-queue.jobs != "slow" {
+	if !queue.enqueue("slow", time.Now()) || <-queue.jobs != "slow" {
 		t.Fatal("first conversation not admitted")
 	}
 	for i := 0; i < 10; i++ {
-		queue.enqueue("slow")
+		queue.enqueue("slow", time.Now())
 	}
-	if !queue.enqueue("other") || <-queue.jobs != "other" {
+	if !queue.enqueue("other", time.Now()) || <-queue.jobs != "other" {
 		t.Fatal("slow conversation monopolized workers")
 	}
 	if len(queue.jobs) != 0 {
 		t.Fatal("duplicate conversation queued")
 	}
-	queue.done("slow")
-	if !queue.enqueue("slow") || <-queue.jobs != "slow" {
+	queue.done("slow", nil, time.Now())
+	if !queue.enqueue("slow", time.Now()) || <-queue.jobs != "slow" {
 		t.Fatal("completed conversation cannot be scheduled again")
+	}
+}
+
+func TestTurnRetryFailureDelayLeavesHealthyWorkRunnable(t *testing.T) {
+	queue := retryJobs{jobs: make(chan string, 2), active: make(map[string]bool)}
+	now := time.Now()
+	queue.enqueue("unavailable", now)
+	<-queue.jobs
+	queue.done("unavailable", errors.New("observation unavailable"), now)
+	for second := 0; second < 30; second++ {
+		tick := now.Add(time.Duration(second) * time.Second)
+		queue.prune(tick)
+		if !queue.enqueue("unavailable", tick) {
+			t.Fatal("backoff must not stop queue traversal")
+		}
+		if !queue.enqueue("healthy", tick) || <-queue.jobs != "healthy" {
+			t.Fatal("unavailable conversation blocked healthy work")
+		}
+		queue.done("healthy", nil, tick)
+		if len(queue.jobs) != 0 {
+			t.Fatal("failed conversation retried before its delay")
+		}
+	}
+	now = now.Add(30 * time.Second)
+	queue.prune(now)
+	if !queue.enqueue("unavailable", now) || <-queue.jobs != "unavailable" {
+		t.Fatal("failed conversation did not become eligible")
+	}
+	queue.done("unavailable", nil, now)
+	if !queue.enqueue("unavailable", now) || <-queue.jobs != "unavailable" {
+		t.Fatal("successful recovery retained failure delay")
+	}
+	queue.done("unavailable", errors.New("unavailable again"), now)
+	queue.prune(now.Add(time.Minute))
+	if len(queue.retryAt) != 0 {
+		t.Fatal("expired conversation retained indefinitely")
 	}
 }
 

@@ -102,15 +102,16 @@ func (p retryProvider) CancelRetry(context.Context, string) (conversation.RetryS
 // Retain a reservation from enqueue until completion. A slow conversation
 // cannot occupy both workers through repeated scheduler ticks.
 type retryJobs struct {
-	mu     sync.Mutex
-	active map[string]bool
-	jobs   chan string
+	mu      sync.Mutex
+	active  map[string]bool
+	jobs    chan string
+	retryAt map[string]time.Time
 }
 
-func (j *retryJobs) enqueue(id string) bool {
+func (j *retryJobs) enqueue(id string, now time.Time) bool {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if j.active[id] {
+	if j.active[id] || now.Before(j.retryAt[id]) {
 		return true
 	}
 	select {
@@ -122,10 +123,30 @@ func (j *retryJobs) enqueue(id string) bool {
 	}
 }
 
-func (j *retryJobs) done(id string) {
+func (j *retryJobs) done(id string, err error, now time.Time) {
 	j.mu.Lock()
+	defer j.mu.Unlock()
 	delete(j.active, id)
-	j.mu.Unlock()
+	if err != nil {
+		if j.retryAt == nil {
+			j.retryAt = make(map[string]time.Time)
+		}
+		// Unavailable observation or admission cannot make progress on every
+		// scheduler tick. Keep healthy conversations responsive while it settles.
+		j.retryAt[id] = now.Add(30 * time.Second)
+	} else {
+		delete(j.retryAt, id)
+	}
+}
+
+func (j *retryJobs) prune(now time.Time) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	for id, retryAt := range j.retryAt {
+		if !now.Before(retryAt) {
+			delete(j.retryAt, id)
+		}
+	}
 }
 
 func (s *Server) startTurnRetries() {
@@ -158,7 +179,7 @@ func (s *Server) startTurnRetries() {
 					}
 					diagnostics.Unlock()
 					cancel()
-					queue.done(id)
+					queue.done(id, err, time.Now())
 				}
 			}()
 		}
@@ -190,11 +211,13 @@ func (s *Server) startTurnRetries() {
 				}
 			}
 			settled.prune(ids)
+			now := time.Now()
+			queue.prune(now)
 			if len(ids) > 0 {
 				start := next
 				for count := 0; count < len(ids); count++ {
 					index := (start + count) % len(ids)
-					if queue.enqueue(ids[index]) {
+					if queue.enqueue(ids[index], now) {
 						next = (index + 1) % len(ids)
 					} else {
 						count = len(ids)

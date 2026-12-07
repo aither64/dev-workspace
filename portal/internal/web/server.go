@@ -669,13 +669,15 @@ func (s *Server) reconcileThreadInstructions() {
 	lastErrors := make(map[string]string)
 	initialized := false
 	var listError string
+	retryDelay := 2 * time.Second
 	waitForRetry := func() bool {
-		timer := time.NewTimer(2 * time.Second)
+		timer := time.NewTimer(retryDelay)
 		defer timer.Stop()
 		select {
 		case <-ctx.Done():
 			return false
 		case <-timer.C:
+			retryDelay = min(2*retryDelay, 30*time.Second)
 			return true
 		}
 	}
@@ -716,6 +718,7 @@ func (s *Server) reconcileThreadInstructions() {
 				} else if currentThreadID != threadID {
 					pending[slug] = currentThreadID
 					delete(lastErrors, slug)
+					retryDelay = 2 * time.Second
 				}
 			}
 		}
@@ -731,6 +734,7 @@ func (s *Server) reconcileThreadInstructions() {
 				attemptErr := s.reconcileCurrentLeadInstructions(attemptCtx, slug, threadID, func() {
 					delete(pending, slug)
 					delete(lastErrors, slug)
+					retryDelay = 2 * time.Second
 				})
 				cancel()
 				if attemptErr != nil && ctx.Err() != nil {
@@ -766,6 +770,7 @@ func (s *Server) reconcileThreadInstructions() {
 			if err == nil {
 				delete(pending, slug)
 				delete(lastErrors, slug)
+				retryDelay = 2 * time.Second
 			} else if ctx.Err() != nil {
 				return
 			} else if lastErrors[slug] != err.Error() {
