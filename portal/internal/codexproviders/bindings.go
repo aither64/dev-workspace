@@ -156,21 +156,27 @@ func DecodeBindingState(data []byte, workspace, root, socket string, catalog Cat
 	if err != nil {
 		return State{}, err
 	}
-	publishBindingWire(data, state, size)
+	publishBindingWire(data, state, size, catalog)
 	return state, nil
 }
 
 func decodeCertifiedBinding(data []byte, pair *bindingWirePair, workspace, root, socket string, catalog Catalog) (State, error) {
-	state := cloneBindingWire(pair.value)
-	if err := validateBindingRead(data, state, workspace, root, socket, catalog); err != nil {
-		return State{}, err
+	if pair.value.Workspace != workspace || pair.value.Root != root || pair.value.Socket != socket {
+		return State{}, errors.New("binding workspace identity changed")
+	}
+	// Exact input bytes and an owned equal catalog retain the pure validation
+	// result. File access, caller identity and execution admission stay current.
+	if !pair.matchesCatalog(catalog) {
+		if err := validateBindingRead(data, pair.value, workspace, root, socket, catalog); err != nil {
+			return State{}, err
+		}
 	}
 	// This pure size property belongs to the SAME immutable exact-byte pair.
 	// Mutable callers still use ValidateBindings, which serializes their value.
 	if pair.canonicalSize < 0 || pair.canonicalSize > bindingStateLimit {
 		return State{}, errors.New("binding state exceeds bounds")
 	}
-	return state, nil
+	return cloneBindingWire(pair.value), nil
 }
 
 func validateBindingRead(data []byte, state State, workspace, root, socket string, catalog Catalog) error {

@@ -27,6 +27,7 @@ type bindingWirePair struct {
 	value         State
 	canonicalSize int
 	bindingRoute  bool
+	catalog       Catalog
 }
 
 // One immutable wire pair, never a resolved route or authority decision. Its
@@ -47,18 +48,25 @@ func matchingBindingWire(data []byte) *bindingWirePair {
 	return pair
 }
 
-func publishBindingWire(data []byte, value State, canonicalSize int) {
+func publishBindingWire(data []byte, value State, canonicalSize int, catalog Catalog) {
 	// This separate copy precedes returning the cold result or applying any
 	// ReadState operation-control sidecar. The pair is never changed afterward.
 	pair := &bindingWirePair{
 		certificate: userstate.NewWireValidation(bindingStateLimit), value: cloneBindingWire(value),
 		canonicalSize: canonicalSize,
 		bindingRoute:  value.Schema >= 3 || value.Operation != nil && IsForkStrategy(value.Operation.Strategy),
+		catalog:       catalog,
 	}
+	pair.catalog.Providers = slices.Clone(catalog.Providers)
 	pair.certificate.Publish(data)
 	bindingWireSlot.Lock()
 	bindingWireSlot.pair = pair
 	bindingWireSlot.Unlock()
+}
+
+func (pair *bindingWirePair) matchesCatalog(catalog Catalog) bool {
+	return pair.catalog.Schema == catalog.Schema && pair.catalog.InitialProvider == catalog.InitialProvider &&
+		pair.catalog.Digest == catalog.Digest && slices.Equal(pair.catalog.Providers, catalog.Providers)
 }
 
 func cloneBindingKey(value *BindingKey) *BindingKey {

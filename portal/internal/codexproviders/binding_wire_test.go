@@ -49,6 +49,36 @@ func TestBindingWireCloneMutableFamilies(t *testing.T) {
 	}
 }
 
+func TestBindingWireValidationUsesOwnedFullCatalog(t *testing.T) {
+	state, catalog := bindingWireFixture(t)
+	data := corpusBytes(state)
+	if _, err := DecodeBindingState(data, state.Workspace, state.Root, state.Socket, catalog); err != nil {
+		t.Fatal(err)
+	}
+	// Retaining the same Digest cannot certify a changed provider list. Mutate
+	// the caller's backing slice too, to detect an unowned catalog snapshot.
+	for i := range catalog.Providers {
+		catalog.Providers[i].ID = "removed"
+	}
+	if _, err := DecodeBindingState(data, state.Workspace, state.Root, state.Socket, catalog); err == nil {
+		t.Fatal("changed catalog borrowed validation of the old providers")
+	}
+	_, catalog = bindingWireFixture(t)
+	got, err := DecodeBindingState(data, state.Workspace, state.Root, state.Socket, catalog)
+	if err != nil {
+		t.Fatal("rejected catalog poisoned the valid pair", err)
+	}
+	got.Active = "removed"
+	if err := ValidateBindings(got, catalog); err == nil {
+		t.Fatal("mutable state borrowed wire validation")
+	}
+	for _, identity := range [][3]string{{"wrong", state.Root, state.Socket}, {state.Workspace, state.Root + "-other", state.Socket}, {state.Workspace, state.Root, state.Socket + "-other"}} {
+		if _, err := DecodeBindingState(data, identity[0], identity[1], identity[2], catalog); err == nil {
+			t.Fatal("current caller identity was not checked", identity)
+		}
+	}
+}
+
 func TestBindingWireCloneFieldCoverage(t *testing.T) {
 	cases := map[reflect.Type][]string{
 		reflect.TypeOf(State{}):               {"Operation", "Receipts", "Sessions", "Bindings", "Workers"},
