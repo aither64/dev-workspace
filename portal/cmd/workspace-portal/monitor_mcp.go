@@ -5,8 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/monitoroperation"
@@ -38,7 +43,7 @@ func monitorMCPTool() map[string]any {
 			"required": []string{"action"}, "additionalProperties": false}}
 }
 
-func (binding teamMCPBinding) monitor(ctx context.Context, raw, meta json.RawMessage, run func(context.Context, teamMCPInvocation) error) any {
+func (binding teamMCPBinding) monitor(ctx context.Context, raw, meta json.RawMessage, run func(context.Context, teamMCPInvocation) error, diagnostics io.Writer) any {
 	if binding.slug != "" {
 		return teamMCPToolResult("Legacy member reporting cannot manage monitor operations.", true)
 	}
@@ -78,15 +83,16 @@ func (binding teamMCPBinding) monitor(ctx context.Context, raw, meta json.RawMes
 	}
 	invocation.environment = append(environment, "DEV_SESSION_EXPECTED_MONITOR_THREAD_ID="+thread)
 	invocation.message, invocation.receipt, invocation.outputLimit = string(raw), new(bytes.Buffer), 1024*1024
+	invocation.monitorStderr = true
 	if err := run(bounded, invocation); err != nil {
-		return teamMCPToolResult("Monitor action was not confirmed. Inspect status and retry the unchanged start or report; do not launch another watcher or rerun the command.", true)
+		return monitorFailureResult("Monitor action was not confirmed. Inspect status and retry the unchanged start or report; do not launch another watcher or rerun the command.", monitorInvocationDiagnostic(err), diagnostics)
 	}
 	var header struct {
 		ExecutionOwner string `json:"executionOwner"`
 		Driver         string `json:"driver"`
 	}
 	if json.Unmarshal(invocation.receipt.Bytes(), &header) != nil {
-		return teamMCPToolResult("Monitor acknowledgement could not be verified. Inspect status before retrying.", true)
+		return monitorFailureResult("Monitor acknowledgement could not be verified. Inspect status before retrying.", "stage=acknowledgement kind=decode reason=unknown", diagnostics)
 	}
 	var operation monitoroperation.Operation
 	valid := false
@@ -110,7 +116,7 @@ func (binding teamMCPBinding) monitor(ctx context.Context, raw, meta json.RawMes
 		(request.Action == "status" && request.ID == "" && operation.Launch.ThreadID != thread) ||
 		(request.Action == "report" && operation.Launch.ThreadID != thread) ||
 		(request.Action == "resolve" && operation.ID != request.Resolution.OperationID) {
-		return teamMCPToolResult("Monitor acknowledgement could not be verified. Inspect status before retrying.", true)
+		return monitorFailureResult("Monitor acknowledgement could not be verified. Inspect status before retrying.", "stage=acknowledgement kind=identity reason=unknown", diagnostics)
 	}
 	return teamMCPToolResult(strings.TrimSpace(invocation.receipt.String()), false)
 }
@@ -129,4 +135,60 @@ func monitorRequestHint(raw json.RawMessage) string {
 		}
 	}
 	return "Invalid monitor operation request."
+}
+
+// Never publish stderr, argv, request text or a partial acknowledgement. Only
+// exact fixed CLI refusals are named; every other child diagnostic stays private.
+func monitorInvocationDiagnostic(err error) string {
+	stage, kind, reason := "completion", "unknown", "unknown"
+	status := ""
+	var failure *monitorInvocationError
+	if errors.As(err, &failure) {
+		switch {
+		case errors.Is(failure.contextErr, context.DeadlineExceeded):
+			kind = "deadline"
+		case errors.Is(failure.contextErr, context.Canceled):
+			kind = "cancelled"
+		case failure.missingReceipt:
+			stage, kind = "acknowledgement", "missing_receipt"
+		default:
+			var exited *exec.ExitError
+			if errors.As(failure.cause, &exited) {
+				kind = "exit"
+				if wait, ok := exited.Sys().(syscall.WaitStatus); ok && wait.Signaled() {
+					kind, status = "signal", fmt.Sprintf(" signal=%d", wait.Signal())
+				} else {
+					status = fmt.Sprintf(" status=%d", exited.ExitCode())
+				}
+			} else {
+				var pathErr *os.PathError
+				var execErr *exec.Error
+				if errors.As(failure.cause, &pathErr) || errors.As(failure.cause, &execErr) {
+					stage, kind = "dispatch", "launch"
+					var errno syscall.Errno
+					if errors.As(failure.cause, &errno) {
+						status = fmt.Sprintf(" errno=%d", errno)
+					}
+				}
+			}
+		}
+		if !failure.truncated {
+			switch strings.TrimPrefix(strings.TrimSpace(failure.stderr), "error: ") {
+			case "monitor action requires an exact native caller and session binding":
+				reason = "native_binding_required"
+			case "monitor caller does not own this session":
+				reason = "owner_rejected"
+			case "monitor owner lead changed":
+				reason = "owner_changed"
+			}
+		}
+	}
+	return "stage=" + stage + " kind=" + kind + status + " reason=" + reason
+}
+
+func monitorFailureResult(message, safe string, diagnostics io.Writer) any {
+	if diagnostics != nil {
+		fmt.Fprintln(diagnostics, "team-mcp: monitor "+safe)
+	}
+	return teamMCPToolResult(message+" ("+safe+")", true)
 }
