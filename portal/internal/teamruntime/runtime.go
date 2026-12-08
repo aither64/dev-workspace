@@ -1069,9 +1069,11 @@ func (store *Store) load(slug, rootThreadID string, discover bool) (*Roster, err
 	if len(data) > maxRosterBytes {
 		return nil, errors.New("team roster exceeds 256 KiB")
 	}
-	var roster Roster
-	if err := json.Unmarshal(data, &roster); err != nil {
-		return nil, fmt.Errorf("decode team roster: %w", err)
+	roster, cached := decodedRosters.get(data)
+	if !cached {
+		if err := json.Unmarshal(data, &roster); err != nil {
+			return nil, fmt.Errorf("decode team roster: %w", err)
+		}
 	}
 	if discover {
 		rootThreadID = roster.RootThreadID
@@ -1081,6 +1083,9 @@ func (store *Store) load(slug, rootThreadID string, discover bool) (*Roster, err
 	}
 	if err := roster.Validate(store.workspace, slug, rootThreadID); err != nil {
 		return nil, err
+	}
+	if !cached {
+		decodedRosters.put(data, roster)
 	}
 	return &roster, nil
 }
