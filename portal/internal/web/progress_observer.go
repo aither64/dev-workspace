@@ -46,6 +46,11 @@ func boundedProgressText(s string, limit int) string {
 }
 func (s *Server) progressTranscript(ctx context.Context, thread string) (codex.Transcript, error) {
 	if reader, ok := s.config.Codex.(interface {
+		ReadRecentThread(context.Context, string) (codex.Transcript, error)
+	}); ok {
+		return reader.ReadRecentThread(ctx, thread)
+	}
+	if reader, ok := s.config.Codex.(interface {
 		ReadThreadPage(context.Context, string, string) (codex.TranscriptPage, error)
 	}); ok {
 		page, err := reader.ReadThreadPage(ctx, thread, "")

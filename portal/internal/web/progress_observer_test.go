@@ -24,6 +24,34 @@ type progressSend struct {
 	thread, id, message string
 	options             codex.TurnOptions
 }
+
+type recentProgressClient struct {
+	*progressTestClient
+	reads int
+}
+
+func (c *recentProgressClient) ReadRecentThread(ctx context.Context, thread string) (codex.Transcript, error) {
+	c.reads++
+	return c.progressTestClient.ReadThread(ctx, thread)
+}
+
+func (c *recentProgressClient) ReadThreadPage(context.Context, string, string) (codex.TranscriptPage, error) {
+	return codex.TranscriptPage{}, errors.New("observer requested display enrichment")
+}
+
+func TestProgressTranscriptPrefersRecentReader(t *testing.T) {
+	s, client, _, _ := progressFixture(t)
+	recent := &recentProgressClient{progressTestClient: client}
+	s.config.Codex = recent
+	got, err := s.progressTranscript(context.Background(), "thread-1")
+	if err != nil || got.LatestTurnID != "work" || len(got.Entries) != 1 || recent.reads != 1 {
+		t.Fatal("recent observer read failed", got, err, recent.reads)
+	}
+	if _, err := s.progressTranscript(context.Background(), "missing"); err == nil {
+		t.Fatal("failed recent read was hidden by a fallback")
+	}
+}
+
 type progressTestClient struct {
 	*workspacecodex.Client
 	transcripts  map[string]codex.Transcript
@@ -58,6 +86,9 @@ func (c *progressTestClient) ReadThread(_ context.Context, thread string) (codex
 func (c *progressTestClient) ReadThreadPage(ctx context.Context, thread, _ string) (codex.TranscriptPage, error) {
 	v, err := c.ReadThread(ctx, thread)
 	return codex.TranscriptPage{Transcript: v}, err
+}
+func (c *progressTestClient) ReadRecentThread(ctx context.Context, thread string) (codex.Transcript, error) {
+	return c.ReadThread(ctx, thread)
 }
 func (c *progressTestClient) CompactAcceptedSendOptions(string) error { return nil }
 func (c *progressTestClient) SendWithOptions(_ context.Context, thread, message, id, _ string, opts codex.TurnOptions) (codex.SendReceipt, error) {
