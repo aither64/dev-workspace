@@ -42,6 +42,11 @@ only interfaces needed by current features without a speculative framework.
 
 ## Development commands
 
+Before changing portal polling, background workers, status reads, native history
+reads or retained-state decoding, read [portal performance](docs/how-to/portal-performance.md).
+Include a cost/scaling assessment and an appropriate deterministic regression
+check. Preserve fresh authority and recovery checks when reducing repeated work.
+
 Use the repository's Nix environment. `nix build .#default` builds the application
 without running source test suites. Run
 `nix build --no-link --print-build-logs .#checks.x86_64-linux.package` for application

@@ -53,6 +53,8 @@ The [workspace update guide](docs/workspace-updates.md) covers bounded pause,
 interruption, activation, stable resume delivery and exact-operation recovery.
 The [maintenance workflow note](docs/maintenance-mcp.md) covers agent instructions
 and recovery of older operations.
+See [portal performance](docs/how-to/portal-performance.md) for contributor checks,
+profiling and performance regression tests.
 
 ## Nix interfaces
 
