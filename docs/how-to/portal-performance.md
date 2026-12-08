@@ -63,6 +63,19 @@ described in the [development instructions](../../README.md#development).
 Run the application check with `nix build --no-link --print-build-logs
 .#checks.x86_64-linux.package` after the required review.
 
+## Portal execution parallelism
+
+At startup, `workspace-portal serve` caps Go execution parallelism at eight when
+`GOMAXPROCS` is absent and Go selected a larger value. Smaller runtime values stay
+unchanged. This limits scheduler and garbage-collection overhead on large hosts;
+concurrent I/O and application worker counts keep their existing behavior.
+
+Set `GOMAXPROCS` in the portal service environment to override this default.
+Applying the cap fixes Go parallelism for that process and disables automatic
+runtime adjustments. An explicitly present value leaves Go's own interpretation
+in control. Compare CPU, memory and response latency before changing this setting;
+eight workers can still consume more than one CPU.
+
 ## Measure material changes
 
 Use a focused benchmark for parser, allocation or hot-loop changes:

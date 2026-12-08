@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -935,7 +936,20 @@ func newServeFlagSet() (*flag.FlagSet, *serveOptions) {
 	return flags, options
 }
 
+// Large hosts otherwise spread modest portal work and GC across every CPU.
+// Keep explicit operator settings and smaller runtime defaults. Applying the
+// cap fixes parallelism for this process; standard GOMAXPROCS opts out.
+func configurePortalParallelism() {
+	if _, explicit := os.LookupEnv("GOMAXPROCS"); explicit {
+		return
+	}
+	if runtime.GOMAXPROCS(0) > 8 {
+		runtime.GOMAXPROCS(8)
+	}
+}
+
 func serve(args []string) error {
+	configurePortalParallelism()
 	flags, options := newServeFlagSet()
 	if err := flags.Parse(args); err != nil {
 		return err
