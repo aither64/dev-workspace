@@ -856,6 +856,17 @@ func (s *Server) reconcileCurrentLeadInstructions(ctx context.Context, slug, ori
 	if err != nil {
 		return err
 	}
+	// An active lead cannot accept instruction reconciliation. Avoid scanning
+	// every retained conversation and receipt until its latest turn is idle.
+	// This is only an early refusal: resolve and validate everything again on
+	// the original path below, including the adapter's final idle check.
+	preflight, err := service.Store.ResolveConversation(slug, originalRoot, "lead", originalRoot)
+	if err != nil {
+		return err
+	}
+	if err := service.Client.RequireThreadTurnsIdle(ctx, preflight.ThreadID); err != nil {
+		return errors.New("current instruction lead is busy or unavailable")
+	}
 	if summary.HasCreation() {
 		identity, err := session.ObservationIdentity(summary.Workspace, slug, filepath.Join(summary.Workspace, summary.Root, slug), originalRoot)
 		if err != nil {

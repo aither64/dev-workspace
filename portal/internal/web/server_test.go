@@ -37,9 +37,26 @@ import (
 
 type currentInstructionRecordingCodex struct {
 	*cpuFixtureNative
-	calls   int
-	current codexproviders.ResolvedBinding
-	policy  codex.ThreadPolicy
+	calls          int
+	current        codexproviders.ResolvedBinding
+	policy         codex.ThreadPolicy
+	turnsErr       error
+	turnChecks     []string
+	observationErr error
+	observed       int
+}
+
+func (c *currentInstructionRecordingCodex) RequireThreadTurnsIdle(_ context.Context, thread string) error {
+	c.turnChecks = append(c.turnChecks, thread)
+	return c.turnsErr
+}
+
+func (c *currentInstructionRecordingCodex) ObserveThreadIdentity(ctx context.Context, id, cwd, project string, state workspacecodex.ArchiveState) (workspacecodex.ThreadObservation, error) {
+	c.observed++
+	if c.observationErr != nil {
+		return workspacecodex.ThreadObservation{}, c.observationErr
+	}
+	return c.cpuFixtureNative.ObserveThreadIdentity(ctx, id, cwd, project, state)
 }
 
 func (c *currentInstructionRecordingCodex) ReconcileCurrentLeadInstructions(_ context.Context, current codexproviders.ResolvedBinding, _ string, policy codex.ThreadPolicy) error {
@@ -140,6 +157,58 @@ func TestCurrentLeadInstructionAuthorityMatchesBinding(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestCurrentLeadInstructionBusyPreflightAvoidsRetainedScans(t *testing.T) {
+	for _, mode := range []string{"busy", "unavailable", "observation-fails"} {
+		t.Run(mode, func(t *testing.T) {
+			s, _, _, _ := lifecycleBoundCaptureFixture(t)
+			base := s.config.Codex.(*boundRecoveryTestCodex)
+			scopes := map[string]turnretry.Scope{}
+			for _, thread := range []string{"thread-1", "root-child", "member-origin", "member-child"} {
+				scopes[thread] = turnretry.Scope{Workspace: s.config.Workspace, Slug: "example", Root: "thread-1", Thread: thread, Socket: s.config.CodexSocket}
+			}
+			client := &currentInstructionRecordingCodex{cpuFixtureNative: &cpuFixtureNative{Client: base.boundMemberCodex.Client, scopes: scopes}}
+			s.config.Codex = client
+			completed := 0
+			attempt := func() error {
+				return s.reconcileCurrentLeadInstructions(context.Background(), "example", "thread-1", func() { completed++ })
+			}
+			switch mode {
+			case "busy", "unavailable":
+				client.turnsErr = errors.New("active turn")
+				if mode == "unavailable" {
+					client.turnsErr = context.DeadlineExceeded
+				}
+				for i := 0; i < 20; i++ {
+					if err := attempt(); err == nil {
+						t.Fatal("busy or unavailable lead was reconciled")
+					}
+				}
+				if len(client.turnChecks) != 20 || client.observed != 0 || client.calls != 0 || completed != 0 {
+					t.Fatalf("busy passes repeated retained work: turns=%d observed=%d calls=%d completed=%d", len(client.turnChecks), client.observed, client.calls, completed)
+				}
+				client.turnsErr = nil
+			case "observation-fails":
+				client.observationErr = errors.New("retained evidence changed")
+				if err := attempt(); err == nil || client.observed == 0 || client.calls != 0 || completed != 0 {
+					t.Fatalf("idle preflight bypassed retained evidence: error=%v observed=%d calls=%d completed=%d", err, client.observed, client.calls, completed)
+				}
+				client.observationErr = nil
+			}
+			if err := attempt(); err != nil || completed != 1 || client.calls != 1 || client.observed == 0 || client.current.ThreadID != "root-child" {
+				t.Fatalf("idle lead did not receive complete reconciliation: error=%v observed=%d calls=%d completed=%d target=%s", err, client.observed, client.calls, completed, client.current.ThreadID)
+			}
+			if len(client.turnChecks) == 0 {
+				t.Fatal("missing current lead preflight")
+			}
+			for _, thread := range client.turnChecks {
+				if thread != "root-child" {
+					t.Fatalf("preflight used historical root: %s", thread)
+				}
+			}
+		})
 	}
 }
 
