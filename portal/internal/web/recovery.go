@@ -184,10 +184,12 @@ func (s *Server) startRecovery() {
 
 // recoverRuntimeSession is one step of the existing automatic recovery sweep.
 func (s *Server) recoverRuntimeSession(ctx context.Context, summary session.Summary, retryAt time.Time, slots chan struct{}) bool {
-	if s.requireCodexSessionBackend(summary.Slug) != nil {
+	// Reject inactive inventory entries before reading their backend receipts.
+	// The catalog includes archived sessions in every recovery sweep.
+	if summary.Archived || summary.Codex.ThreadID == "" || summary.Codex.SocketPath != s.config.CodexSocket {
 		return false
 	}
-	if summary.Archived || summary.Codex.ThreadID == "" || summary.Codex.SocketPath != s.config.CodexSocket {
+	if s.requireCodexSessionBackend(summary.Slug) != nil {
 		return false
 	}
 	if s.requireProviderAdmission(summary.Slug) != nil {
