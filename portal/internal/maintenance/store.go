@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
+	"github.com/aither64/dev-workspace/portal/internal/userstate"
 	"golang.org/x/sys/unix"
 	"gopkg.in/yaml.v3"
 )
@@ -27,6 +28,12 @@ var uuid = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-
 var phases = []string{"prepared", "pausing", "draining-writers", "stopping-native", "activating", "resuming", "complete", "cancelled", "recovery-required"}
 
 type Store struct{ Root, Profile string }
+
+// Repeated admission reads usually see the same operation. Retain only its
+// successful duplicate/alias validation, bounded independently of MaxBytes.
+// File privacy, JSON types/unknown fields and current identity/meaning are
+// checked on every read. No decoded state or admission decision is retained.
+var operationWire = userstate.NewWireValidation(1 << 20)
 
 // Zero is a valid initial binding revision. Preserve its required presence when
 // decoding rather than accepting a partial proof as a zero-revision snapshot.
@@ -56,6 +63,24 @@ func (s Store) directory() string     { return filepath.Join(s.Root, "maintenanc
 func (s Store) Path(id string) string { return filepath.Join(s.directory(), id, "operation.json") }
 
 func decode(data []byte, value any) error {
+	if err := validateWire(data); err != nil {
+		return err
+	}
+	return decodeJSON(data, value)
+}
+
+func decodeOperation(data []byte, value any) error {
+	if operationWire.Matches(data) {
+		return decodeJSON(data, value)
+	}
+	if err := decode(data, value); err != nil {
+		return err
+	}
+	operationWire.Publish(data)
+	return nil
+}
+
+func validateWire(data []byte) error {
 	var node yaml.Node
 	if err := yaml.Unmarshal(data, &node); err != nil {
 		return err
@@ -82,9 +107,10 @@ func decode(data []byte, value any) error {
 		}
 		return nil
 	}
-	if err := unique(&node); err != nil {
-		return err
-	}
+	return unique(&node)
+}
+
+func decodeJSON(data []byte, value any) error {
 	d := json.NewDecoder(bytes.NewReader(data))
 	d.DisallowUnknownFields()
 	if err := d.Decode(value); err != nil {
@@ -218,7 +244,7 @@ func (s Store) Load(id string) (Operation, error) {
 		return Operation{}, err
 	}
 	var o Operation
-	if err = decode(data, &o); err != nil {
+	if err = decodeOperation(data, &o); err != nil {
 		return o, err
 	}
 	if o.OperationID != id {
@@ -489,7 +515,7 @@ func (s Store) Identity(id string) (Identity, error) {
 		return Identity{}, err
 	}
 	var fields map[string]json.RawMessage
-	if err = decode(data, &fields); err != nil {
+	if err = decodeOperation(data, &fields); err != nil {
 		return Identity{}, err
 	}
 	var o Identity
