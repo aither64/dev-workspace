@@ -122,11 +122,11 @@ func TestBoundMonitorMCPAndCommandLockUseCurrentLeadWithOriginalRoot(t *testing.
 	raw := monitorLocalStart()
 	for _, caller := range []string{"lead-thread", "member-child", "foreign"} {
 		meta, _ := json.Marshal(map[string]string{"threadId": caller})
-		if result := binding.monitor(context.Background(), raw, meta, run).(map[string]any); result["isError"] != true || called != 0 {
+		if result := binding.monitor(context.Background(), raw, meta, run, nil).(map[string]any); result["isError"] != true || called != 0 {
 			t.Fatal("noncurrent caller reached host", caller, result)
 		}
 	}
-	result := binding.monitor(context.Background(), raw, json.RawMessage(`{"threadId":"lead-child"}`), run).(map[string]any)
+	result := binding.monitor(context.Background(), raw, json.RawMessage(`{"threadId":"lead-child"}`), run, nil).(map[string]any)
 	if result["isError"] != false || called != 1 {
 		t.Fatal("current lead was not dispatched", result)
 	}
@@ -163,7 +163,7 @@ func TestBoundMonitorMCPAndCommandLockUseCurrentLeadWithOriginalRoot(t *testing.
 		monitorRPCError(t, binding.monitor(context.Background(), raw, json.RawMessage(`{"threadId":"lead-child"}`), func(context.Context, teamMCPInvocation) error {
 			t.Fatal("unproved schema3 caller reached host")
 			return nil
-		}).(map[string]any), want)
+		}, nil).(map[string]any), want)
 	}
 	bad := filepath.Join(binding.workspace, "work", "unreadable-session")
 	if err := os.Mkdir(bad, 0700); err != nil {
@@ -179,7 +179,7 @@ func TestBoundMonitorMCPAndCommandLockUseCurrentLeadWithOriginalRoot(t *testing.
 	refuse(raw, inventory)
 	recovered := binding.monitor(context.Background(), status, json.RawMessage(`{"threadId":"lead-child"}`), func(_ context.Context, inv teamMCPInvocation) error {
 		return json.NewEncoder(inv.receipt).Encode(saved)
-	}).(map[string]any)
+	}, nil).(map[string]any)
 	if recovered["isError"] != false {
 		t.Fatal("schema3 retained owner could not recover exact receipt", recovered)
 	}
@@ -303,7 +303,7 @@ func monitorRPCCall(t *testing.T, binding teamMCPBinding, raw json.RawMessage, m
 	if err := teamMCPCommand(args, strings.NewReader(teamMCPRequestLine(t, 1, "tools/call", params)), &out, &diagnostics, teamMCPDependencies{run: run}); err != nil {
 		t.Fatal(err)
 	}
-	if diagnostics.Len() != 0 {
+	if diagnostics.Len() != 0 && !strings.HasPrefix(diagnostics.String(), "team-mcp: monitor stage=") {
 		t.Fatalf("unexpected monitor stderr: %q", diagnostics.String())
 	}
 	return teamMCPResult(t, teamMCPResponses(t, out.String())[0])
@@ -443,7 +443,7 @@ func TestMonitorMCPRefusesBeforeDispatchAndPreservesUncertainty(t *testing.T) {
 	monitorRPCError(t, monitorRPCCall(t, binding, raw, lead, false, func(context.Context, teamMCPInvocation) error {
 		calls++
 		return errors.New("fixture-private-child-error")
-	}), "Monitor action was not confirmed. Inspect status and retry the unchanged start or report; do not launch another watcher or rerun the command.")
+	}), "Monitor action was not confirmed. Inspect status and retry the unchanged start or report; do not launch another watcher or rerun the command. (stage=completion kind=unknown reason=unknown)")
 	if calls != 1 {
 		t.Fatal("uncertain reply did not reach host exactly once")
 	}
@@ -544,7 +544,7 @@ func TestMonitorMCPBindsRetainedOperationToOriginalOwner(t *testing.T) {
 	}); result["isError"] != false {
 		t.Fatal("original owner could not inspect registered operation", result)
 	}
-	const unconfirmed = "Monitor action was not confirmed. Inspect status and retry the unchanged start or report; do not launch another watcher or rerun the command."
+	const unconfirmed = "Monitor action was not confirmed. Inspect status and retry the unchanged start or report; do not launch another watcher or rerun the command. (stage=completion kind=unknown reason=unknown)"
 	rejectedByService := func(meta, wantCaller string, raw json.RawMessage) {
 		t.Helper()
 		calls := 0
@@ -704,7 +704,7 @@ func TestMonitorMCPAcknowledgesDirectOwnerWithoutNativeLaunch(t *testing.T) {
 			}
 			return json.NewEncoder(inv.receipt).Encode(value)
 		}
-		result := binding.monitor(context.Background(), raw, json.RawMessage(`{"threadId":"lead-thread"}`), run).(map[string]any)
+		result := binding.monitor(context.Background(), raw, json.RawMessage(`{"threadId":"lead-thread"}`), run, nil).(map[string]any)
 		if called != 1 || result["isError"] != (kind != "direct") {
 			t.Fatal(kind, result, called)
 		}
@@ -763,7 +763,7 @@ func TestMonitorMCPRejectsUnboundNativeAcknowledgement(t *testing.T) {
 				_, err := invocation.receipt.Write(ack)
 				return err
 			}
-			result := binding.monitor(context.Background(), raw, json.RawMessage(`{"threadId":"lead-thread"}`), run).(map[string]any)
+			result := binding.monitor(context.Background(), raw, json.RawMessage(`{"threadId":"lead-thread"}`), run, nil).(map[string]any)
 			if called != 1 || result["isError"] != true {
 				t.Fatal("unbound native acknowledgement adopted", result, called)
 			}
@@ -786,5 +786,81 @@ func TestMonitorMalformedUtilityRequestsExplainSelectorsWithoutDispatch(t *testi
 	}
 	if _, err := decodeMonitorRequest([]byte(`{"action":"report","slot":"terminal","outcome":"incomplete","detail":"Canceled before command launch","evidence":["no source attempt; cells joined"]}`)); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestMonitorMCPSubprocessDiagnosticsStayBoundedAndPrivate(t *testing.T) {
+	for _, tc := range []struct{ name, script, want string }{
+		{"launch", "", "stage=dispatch kind=launch errno=2 reason=unknown"},
+		{"exit", "printf 'error: monitor action requires an exact native caller and session binding' >&2; exit 7", "stage=completion kind=exit status=7 reason=native_binding_required"},
+		{"unknown stderr", "cat >&2; printf 'secret-stderr-SENTINEL' >&2; exit 9", "stage=completion kind=exit status=9 reason=unknown"},
+		{"signal", "kill -TERM $$", "stage=completion kind=signal signal=15 reason=unknown"},
+		{"deadline", "exec sleep 10", "stage=completion kind=deadline reason=unknown"},
+		{"cancel", "exec sleep 10", "stage=completion kind=cancelled reason=unknown"},
+		{"overflow", "head -c 100000 /dev/zero | tr '\\000' x >&2; printf 'secret-stderr-SENTINEL' >&2; exit 3", "stage=completion kind=exit status=3 reason=unknown"},
+		{"missing receipt", "printf 'secret-stderr-SENTINEL' >&2", "stage=acknowledgement kind=missing_receipt reason=unknown"},
+		{"invalid receipt", "printf '{secret-ack-SENTINEL'", "stage=acknowledgement kind=decode reason=unknown"},
+		{"mismatched receipt", `printf '{"executionOwner":"native","schema":1,"id":"secret-ack-SENTINEL"}'`, "stage=acknowledgement kind=identity reason=unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			binding := monitorLeadFixture(t)
+			if tc.name == "launch" {
+				binding.devSession = filepath.Join(t.TempDir(), "missing")
+			} else if err := os.WriteFile(binding.devSession, []byte("#!/bin/sh\n"+tc.script+"\n"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tc.name == "deadline" {
+				var stop context.CancelFunc
+				ctx, stop = context.WithTimeout(ctx, 50*time.Millisecond)
+				defer stop()
+			}
+			if tc.name == "cancel" {
+				timer := time.AfterFunc(50*time.Millisecond, cancel)
+				defer timer.Stop()
+			}
+			run := teamMCPDependencies{}.withDefaults().run
+			var diagnostics bytes.Buffer
+			raw := json.RawMessage(strings.ReplaceAll(string(monitorLocalStart()), "two words", "secret-request-SENTINEL"))
+			result := binding.monitor(ctx, raw, json.RawMessage(`{"threadId":"lead-thread"}`), func(ctx context.Context, inv teamMCPInvocation) error {
+				if !inv.monitorStderr {
+					t.Fatal("monitor did not opt into capture")
+				}
+				err := run(ctx, inv)
+				if tc.name == "overflow" {
+					var failure *monitorInvocationError
+					if !errors.As(err, &failure) || !failure.truncated || len(failure.stderr) != 8*1024 {
+						t.Fatal("stderr was not drained with bounded retention")
+					}
+				}
+				return err
+			}, &diagnostics).(map[string]any)
+			encoded, _ := json.Marshal(result)
+			if result["isError"] != true || !bytes.Contains(encoded, []byte(tc.want)) || diagnostics.String() != "team-mcp: monitor "+tc.want+"\n" {
+				t.Fatalf("wrong safe failure: %s / %q", encoded, diagnostics.String())
+			}
+			for _, secret := range []string{"secret-stderr-SENTINEL", "secret-request-SENTINEL", "secret-ack-SENTINEL", binding.devSession} {
+				if bytes.Contains(encoded, []byte(secret)) || strings.Contains(diagnostics.String(), secret) {
+					t.Fatal("private data escaped")
+				}
+			}
+		})
+	}
+}
+
+func TestMonitorDiagnosticReasonsRequireExactUntruncatedText(t *testing.T) {
+	for _, text := range []string{
+		"monitor owner lead changed secret-SENTINEL",
+		"prefix monitor owner lead changed", "monitor owner lead changed\nsecret-SENTINEL",
+	} {
+		got := monitorInvocationDiagnostic(&monitorInvocationError{stderr: text})
+		if got != "stage=completion kind=unknown reason=unknown" {
+			t.Fatalf("unrecognized reason: %s", got)
+		}
+	}
+	got := monitorInvocationDiagnostic(&monitorInvocationError{stderr: "monitor owner lead changed", truncated: true})
+	if got != "stage=completion kind=unknown reason=unknown" {
+		t.Fatal("truncated text gained a reason")
 	}
 }

@@ -47,6 +47,7 @@ type teamMCPInvocation struct {
 	message           string
 	receipt           *bytes.Buffer
 	outputLimit       int
+	monitorStderr     bool
 }
 
 type teamMCPDependencies struct {
@@ -67,10 +68,19 @@ func (dependencies teamMCPDependencies) withDefaults() teamMCPDependencies {
 				limit = teamMCPMaxLineBytes / 2
 			}
 			command.Stdout, command.Stderr = boundedMCPWriter{invocation.receipt, limit}, io.Discard
-			if err := command.Run(); err != nil {
+			var stderr monitorStderrWriter
+			if invocation.monitorStderr {
+				command.Stderr = &stderr
+			}
+			err := command.Run()
+			missing := err == nil && (invocation.receipt == nil || invocation.receipt.Len() == 0)
+			if invocation.monitorStderr && (err != nil || missing) {
+				return &monitorInvocationError{cause: err, contextErr: ctx.Err(), stderr: stderr.String(), truncated: stderr.truncated, missingReceipt: missing}
+			}
+			if err != nil {
 				return err
 			}
-			if invocation.receipt == nil || invocation.receipt.Len() == 0 {
+			if missing {
 				return errors.New("missing host delivery receipt")
 			}
 			return nil
@@ -78,6 +88,35 @@ func (dependencies teamMCPDependencies) withDefaults() teamMCPDependencies {
 	}
 	return dependencies
 }
+
+// Only monitor dispatch opts into stderr retention. Excess bytes are drained,
+// never returned as a writer failure that could block or terminate the child.
+type monitorStderrWriter struct {
+	buffer    bytes.Buffer
+	truncated bool
+}
+
+func (w *monitorStderrWriter) Write(p []byte) (int, error) {
+	n := len(p)
+	remaining := 8*1024 - w.buffer.Len()
+	if len(p) > remaining {
+		p = p[:remaining]
+		w.truncated = true
+	}
+	_, _ = w.buffer.Write(p)
+	return n, nil
+}
+
+func (w *monitorStderrWriter) String() string { return w.buffer.String() }
+
+type monitorInvocationError struct {
+	cause, contextErr         error
+	stderr                    string
+	truncated, missingReceipt bool
+}
+
+func (e *monitorInvocationError) Error() string { return "monitor subprocess was not confirmed" }
+func (e *monitorInvocationError) Unwrap() error { return e.cause }
 
 func teamMCPCommand(args []string, input io.Reader, output, diagnostics io.Writer, dependencies teamMCPDependencies) error {
 	dependencies = dependencies.withDefaults()
@@ -289,7 +328,7 @@ func (binding teamMCPBinding) call(ctx context.Context, raw json.RawMessage, dia
 		return binding.communicate(ctx, params.Arguments, params.Meta, run)
 	}
 	if params.Name == "monitor_operation" {
-		return binding.monitor(ctx, params.Arguments, params.Meta, run)
+		return binding.monitor(ctx, params.Arguments, params.Meta, run, diagnostics)
 	}
 	if params.Name != "report_to_lead" {
 		return teamMCPToolResult("Unknown tool or invalid tool call.", true)
