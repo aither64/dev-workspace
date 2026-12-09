@@ -107,7 +107,7 @@ func TestFallbackMetadataCannotLoadWithoutMarkerOrSaveAfterMarkerFailure(t *test
 	if err := tx.Save(); err == nil {
 		t.Fatal("saved new metadata after marker failure")
 	}
-	before, err := store.loadEvidence(source.Scope)
+	before, err := store.loadEvidence(source.Scope, true)
 	if err != nil || before.Fallback != nil {
 		t.Fatal("marker failure wrote SQLite metadata", err)
 	}

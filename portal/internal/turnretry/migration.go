@@ -132,7 +132,7 @@ func (s Store) migrateEvidence(scope Scope, create bool) error {
 				if marker.Ready {
 					return nil
 				}
-				if _, err := s.loadEvidence(scope); err != nil {
+				if _, err := s.loadEvidence(scope, true); err != nil {
 					return err
 				}
 				marker.Ready = true

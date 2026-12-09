@@ -370,7 +370,9 @@ func (s *Server) reconcileTurnRetry(ctx context.Context, client turnRetryClient,
 	if scope != expected {
 		return errors.New("retry target changed")
 	}
-	state, err := client.RetryStore().Load(scope)
+	// Only uncertainty selects reconciliation; ReconcileOnly reloads full evidence
+	// under the retry admission lock before processing an exact receipt.
+	state, err := client.RetryStore().LoadMetadata(scope)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}

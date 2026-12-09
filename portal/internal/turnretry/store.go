@@ -134,6 +134,18 @@ func (t *Transaction) Close() error {
 }
 
 func (s Store) Load(scope Scope) (State, error) {
+	return s.load(scope, true)
+}
+
+// LoadMetadata omits SQLite's eager snapshot working set for passive scheduling.
+// Metadata and marker checks are unchanged, including pending execution proof.
+// Use EvidenceRevision to detect changes to unloaded evidence; action admission
+// must still use Lock and its full Load. Legacy JSON keeps its complete read.
+func (s Store) LoadMetadata(scope Scope) (State, error) {
+	return s.load(scope, false)
+}
+
+func (s Store) load(scope Scope, snapshots bool) (State, error) {
 	if !s.validScope(scope) {
 		return State{}, errors.New("invalid retry scope")
 	}
@@ -152,7 +164,7 @@ func (s Store) Load(scope Scope) (State, error) {
 		if err != nil {
 			return State{}, err
 		}
-		state, err := s.loadEvidence(scope)
+		state, err := s.loadEvidence(scope, snapshots)
 		if errors.Is(err, os.ErrNotExist) {
 			if !marker.Ready {
 				return State{}, ErrMigrationPending

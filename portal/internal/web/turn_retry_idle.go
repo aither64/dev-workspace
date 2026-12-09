@@ -201,7 +201,7 @@ func (s *Server) retryIdleCandidate(ctx context.Context, client turnRetryClient,
 	if err != nil {
 		return empty, false, nil
 	}
-	state, err := client.RetryStore().Load(scope)
+	state, err := client.RetryStore().LoadMetadata(scope)
 	if errors.Is(err, os.ErrNotExist) || errors.Is(err, turnretry.ErrMigrationPending) {
 		return empty, false, nil
 	}
@@ -257,6 +257,12 @@ func (s *Server) stepTurnRetrySettled(ctx context.Context, client turnRetryClien
 }
 
 func retryStateDigest(state turnretry.State) [32]byte {
+	// SQLite revisions cover all evidence writes, including unloaded rows. The
+	// partial working set varies between passive reads and admitted checkpoints.
+	// Legacy JSON has no revision, so its snapshots remain part of the digest.
+	if state.EvidenceRevision() >= 0 {
+		state.Snapshots = nil
+	}
 	return retryDigest(struct {
 		State            turnretry.State
 		EvidenceRevision int64

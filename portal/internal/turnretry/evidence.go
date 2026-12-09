@@ -320,7 +320,7 @@ func (t *Transaction) saveEvidence() error {
 	return nil
 }
 
-func (s Store) loadEvidence(scope Scope) (State, error) {
+func (s Store) loadEvidence(scope Scope, snapshots bool) (State, error) {
 	db, err := openEvidence(s.databasePath(scope), false)
 	if err != nil {
 		return State{}, err
@@ -344,6 +344,9 @@ func (s Store) loadEvidence(scope Scope) (State, error) {
 		return State{}, errors.New("invalid retry evidence metadata")
 	}
 	state.evidence = &evidenceView{path: s.databasePath(scope), revision: revision, original: map[string]string{}}
+	if !snapshots {
+		return state, nil
+	}
 	rows, err := tx.Query("SELECT p.body,c.body FROM retry_snapshots p JOIN retry_settings c ON c.id=p.settings_id ORDER BY p.rowid LIMIT ?", snapshotReadBatch)
 	if err != nil {
 		return State{}, err
@@ -376,7 +379,7 @@ func (t *Transaction) BindUnboundSnapshots(b Binding) error {
 	}
 	cursor := ""
 	for {
-		state, err := t.store.loadEvidence(t.scope)
+		state, err := t.store.loadEvidence(t.scope, true)
 		if err != nil {
 			return err
 		}

@@ -585,6 +585,10 @@ func TestRetryIdleDigestIncludesUnloadedEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	before, _ := store.Load(scope)
+	metadata, err := store.LoadMetadata(scope)
+	if err != nil || retryStateDigest(before) != retryStateDigest(metadata) {
+		t.Fatal("full checkpoint and passive metadata disagree", err)
+	}
 	tx.Close()
 	tx, _ = store.Lock(context.Background(), scope)
 	p, err := tx.State.Snapshot("69")
@@ -600,6 +604,10 @@ func TestRetryIdleDigestIncludesUnloadedEvidence(t *testing.T) {
 	}
 	tx.Close()
 	after, _ := store.Load(scope)
+	metadata, err = store.LoadMetadata(scope)
+	if err != nil || retryStateDigest(after) != retryStateDigest(metadata) {
+		t.Fatal("changed evidence has inconsistent scheduling digest", err)
+	}
 	if retryDigest(before) != retryDigest(after) {
 		t.Fatal("fixture changed the initially loaded rows")
 	}
@@ -650,6 +658,96 @@ func TestSchedulerRecoversInterruptedEvidenceMigration(t *testing.T) {
 			}
 			if source == "legacy" && (!saved.Uncertain() || saved.Pending.ID != id || f.client.backend.sends != 1) {
 				t.Fatal("recovery lost or resent uncertain identity")
+			}
+		})
+	}
+}
+
+func TestRetryIdleLegacyDigestIncludesSnapshots(t *testing.T) {
+	state := turnretry.New(turnretry.Scope{})
+	state.Schema = 2
+	before := retryStateDigest(state)
+	state.Snapshots = append(state.Snapshots, turnretry.Snapshot{ID: "legacy-input"})
+	if retryStateDigest(state) == before {
+		t.Fatal("legacy evidence without a database revision was ignored")
+	}
+}
+
+func TestSettledRetryEvidenceChangeResumesAdmission(t *testing.T) {
+	f := newIdleRetryFixture(t, 1, 0)
+	id, now := f.ids[0], time.Now()
+	f.step(t, id, now)
+	checks := f.checks
+	tx, err := f.client.store.Lock(context.Background(), f.scope(id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 70; i++ {
+		p := turnretry.Snapshot{Epoch: tx.State.Epoch, Version: 1, ID: fmt.Sprint(i)}
+		p.Digest, _ = p.Hash()
+		if err := tx.State.AddSnapshot(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Save(); err != nil {
+		t.Fatal(err)
+	}
+	tx.Close()
+	f.step(t, id, now)
+	if f.checks == checks || f.client.backend.sends != 0 {
+		t.Fatal("evidence changes did not resume admission")
+	}
+	checks = f.checks
+	f.step(t, id, now)
+	if f.checks != checks {
+		t.Fatal("unchanged evidence did not settle again")
+	}
+}
+
+func TestSettledRetryMetadataReadCost(t *testing.T) {
+	for _, path := range []string{"idle", "reconciliation"} {
+		t.Run(path, func(t *testing.T) {
+			f := newIdleRetryFixture(t, 1, 0)
+			id, now := f.ids[0], time.Now()
+			f.step(t, id, now)
+			measure := func() float64 {
+				return testing.AllocsPerRun(10, func() {
+					if path == "idle" {
+						f.step(t, id, now)
+					} else if err := f.s.reconcileTurnRetry(context.Background(), f.client, id); err != nil {
+						t.Fatal(err)
+					}
+				})
+			}
+			empty := measure()
+			tx, err := f.client.store.Lock(context.Background(), f.scope(id))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := 0; i < 64; i++ {
+				p := turnretry.Snapshot{Epoch: tx.State.Epoch, Version: 1, ID: fmt.Sprint(i), CommonInstructions: strings.Repeat("instructions ", 200)}
+				p.Digest, _ = p.Hash()
+				if err := tx.State.AddSnapshot(p); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := tx.Save(); err != nil {
+				t.Fatal(err)
+			}
+			tx.Close()
+			f.step(t, id, now) // Process changed evidence under full admission first.
+			checks, reads := f.checks, f.client.backend.reads
+			populated := measure()
+			t.Logf("passive allocations: empty=%.0f populated=%.0f", empty, populated)
+			if populated > empty*1.25 {
+				t.Fatal("passive worker materialized retained snapshots")
+			}
+			wantReads := 0
+			if path == "idle" {
+				wantReads = 11
+			}
+			if f.checks != checks || f.client.backend.reads-reads != wantReads || f.client.backend.sends != 0 {
+				t.Fatal("passive cost check changed observation or entered admission")
 			}
 		})
 	}

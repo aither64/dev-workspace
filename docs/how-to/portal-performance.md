@@ -18,6 +18,12 @@ uncertain receipt must still receive the required work. Keep recovery and
 execution admission fresh. Increasing a polling interval changes reaction latency
 and needs an explicit latency assessment.
 
+For persisted evidence, a passive scheduler can compare validated metadata and a
+revision that changes on every write. It need not reconstruct all retained proofs
+on each tick. The revision must cover evidence outside the loaded working set,
+and actual actions must still load and validate their required proof under the
+normal admission lock. Formats without that revision need their full comparison.
+
 Scope guards to the operation they protect. A lead-only instruction update needs
 the current lead's identity, idle state and submission checks; inspecting every
 retained member and monitor adds unrelated history work. Session-wide operations
@@ -48,6 +54,8 @@ Existing checks provide examples:
 | Check | Regression it catches |
 | --- | --- |
 | `TestSettledRetryIdleScaleKeepsPassiveReadsWithoutAdmission` in `portal/internal/web/turn_retry_idle_test.go` | Repeated full admission, tmux calls or sends during settled idle passes; loss of passive observation |
+| `TestSettledRetryMetadataReadCost` in `portal/internal/web/turn_retry_idle_test.go` | Snapshot-dependent allocation growth in settled scheduling and receipt prefilters |
+| `TestRetryMetadataReadAllocationBudget` in `portal/internal/turnretry/metadata_test.go` | Eager snapshot decoding in metadata reads, at small and larger evidence counts |
 | `TestMaintenanceUnchangedReadAllocationBudget` in `portal/internal/maintenance/performance_test.go` | Rebuilding the strict syntax tree on every unchanged operation read, at small and larger participant counts |
 | `TestMaintenanceWarmReadsKeepValidationFresh` in the same file | Reuse that hides changed data, permissions or caller identity, or weakens typed validation |
 
