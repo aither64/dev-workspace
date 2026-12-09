@@ -222,7 +222,7 @@ func (s *Server) recoverRuntimeSession(ctx context.Context, summary session.Summ
 		return false
 	}
 	checked := summary
-	s.normalizeInteractivity(ctx, &checked)
+	s.normalizeRuntimePresence(ctx, &checked)
 	if checked.Interactive {
 		s.retireTemporaryRecovery(ctx, &summary, previous)
 		return false
@@ -276,7 +276,7 @@ func (s *Server) retireTemporaryRecovery(parent context.Context, expected *sessi
 	if err != nil || !record.Automatic || record.ThreadID != current.Codex.ThreadID || record.SocketPath != current.Codex.SocketPath {
 		return
 	}
-	s.normalizeInteractivity(ctx, current)
+	s.normalizeRuntimePresence(ctx, current)
 	if !current.Interactive || ctx.Err() != nil {
 		return
 	}

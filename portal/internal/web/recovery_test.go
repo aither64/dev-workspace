@@ -3,6 +3,8 @@ package web
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -254,6 +256,117 @@ func TestRecoveryTemporaryFailureRetiresAfterRuntimeBecomesLive(t *testing.T) {
 			}
 			if data, err := os.ReadFile(calls); err != nil || !bytes.Equal(data, []byte("resume example --as-is\n")) {
 				t.Fatal("helper was replayed", string(data), err)
+			}
+		})
+	}
+}
+
+func TestRecoverySweepReadsPermissionOnce(t *testing.T) {
+	for _, bound := range []bool{false, true} {
+		for _, temporary := range []bool{false, true} {
+			t.Run(fmt.Sprintf("bound=%t/temporary=%t", bound, temporary), func(t *testing.T) {
+				var s *Server
+				var c *recoveryTestCodex
+				var summary *session.Summary
+				if bound {
+					s, c, summary, _, _ = boundRecoveryFixture(t)
+					selected, err := filepath.EvalSymlinks(s.config.HostProfile)
+					if err != nil {
+						t.Fatal(err)
+					}
+					s.config.PackageRoot, s.config.WorkspaceName = selected, "registered"
+					writeWorkerReaderJSON(t, filepath.Join(selected, "share/workspace-portal/runtime-contract.json"), map[string]int{
+						"codexProviderBindingStateSchema": 3, "codexProviderForkTransitionPolicy": 1, "codexRuntimeAuthoritySchema": 3,
+					})
+				} else {
+					s, c, summary = recoveryNoticeTestServer(t)
+				}
+				if err := s.requireProviderAdmission(summary.Slug); err != nil {
+					t.Fatal("fixture cannot enter recovery sweep", err)
+				}
+				ctx := context.Background()
+				if err := s.recoveryStore().Update(ctx, summary.Slug, func(record *session.Recovery) error {
+					record.Automatic = true
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				before, err := s.recoveryStore().Load(summary.Slug)
+				if err != nil {
+					t.Fatal(err)
+				}
+				digest := sha256.Sum256([]byte(s.config.Workspace))
+				path := filepath.Join(s.config.UserStateRoot, "session-recovery", hex.EncodeToString(digest[:]), summary.Slug+".json")
+				watch := watchRouteFiles(t, map[string]string{"recovery": path})
+				verify, verifies := s.config.VerifyThread, 0
+				s.config.VerifyThread = func(ctx context.Context, thread, cwd string) error {
+					verifies++
+					return verify(ctx, thread, cwd)
+				}
+				wantReads, wantVerifies := 1, 2
+				if temporary {
+					wantReads, wantVerifies = 2, 4
+				}
+				for range 4 {
+					if temporary {
+						s.setRecoveryStatus(summary.Slug, recoveryStatus{State: "failed", Retry: true, ExecutionHeld: true, Error: "temporary runtime refusal"})
+					}
+					verifies = 0
+					if s.recoverRuntimeSession(ctx, *summary, time.Now().Add(time.Hour), make(chan struct{}, 2)) {
+						t.Fatal("live runtime launched another restore")
+					}
+					if got := watch.drain(t)["recovery"]; got != wantReads {
+						t.Fatalf("recovery reads = %d, want %d; runtime observation repeated execution-hold work", got, wantReads)
+					}
+					if verifies != wantVerifies || s.recoveryOperations[summary.Slug].State != "" {
+						t.Fatalf("runtime observation or temporary retirement skipped: verifies=%d status=%+v", verifies, s.recoveryOperations[summary.Slug])
+					}
+				}
+				after, err := s.recoveryStore().Load(summary.Slug)
+				if err != nil || !reflect.DeepEqual(before, after) || len(c.calls) != 0 || c.sendCount != 0 {
+					t.Fatal("passive recovery changed permission or executed work", before, after, c.calls, err)
+				}
+			})
+		}
+	}
+}
+
+func TestRuntimePresenceLeavesExecutionHoldToControls(t *testing.T) {
+	for _, bound := range []bool{false, true} {
+		t.Run(fmt.Sprintf("bound=%t", bound), func(t *testing.T) {
+			var s *Server
+			var summary *session.Summary
+			target := "thread-1"
+			if bound {
+				s, _, summary, _, _ = boundRecoveryFixture(t)
+				target = "root-child"
+			} else {
+				s, _, summary = recoveryNoticeTestServer(t)
+			}
+			epoch, err := session.SocketIdentity(s.config.CodexSocket)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, active := range []bool{false, true, false} {
+				if err := s.recoveryStore().Update(context.Background(), summary.Slug, func(record *session.Recovery) error {
+					record.SocketIdentity = epoch
+					record.ActiveThreads = []string{}
+					if active {
+						record.ActiveThreads = append(record.ActiveThreads, target)
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				checked := *summary
+				s.normalizeRuntimePresence(context.Background(), &checked)
+				if !checked.Interactive || !checked.ExecutionHeld || checked.Tmux.CodexThreadID != target {
+					t.Fatal("runtime presence computed or granted execution permission", checked)
+				}
+				s.normalizeInteractivity(context.Background(), &checked)
+				if !checked.Interactive || checked.ExecutionHeld == active || checked.Tmux.CodexThreadID != target {
+					t.Fatal("full normalization lost the fresh current-target hold", checked)
+				}
 			}
 		})
 	}

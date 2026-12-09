@@ -58,6 +58,7 @@ Existing checks provide examples:
 | `TestRetryMetadataReadAllocationBudget` in `portal/internal/turnretry/metadata_test.go` | Eager snapshot decoding in metadata reads, at small and larger evidence counts |
 | `TestMaintenanceUnchangedReadAllocationBudget` in `portal/internal/maintenance/performance_test.go` | Rebuilding the strict syntax tree on every unchanged operation read, at small and larger participant counts |
 | `TestMaintenanceWarmReadsKeepValidationFresh` in the same file | Reuse that hides changed data, permissions or caller identity, or weakens typed validation |
+| `TestRecoverySweepReadsPermissionOnce` in `portal/internal/web/recovery_test.go` | Repeated execution-hold reads during live runtime observation, or loss of fresh runtime verification |
 
 The maintenance budget compares real warm file reads against the cold strict
 parser in the same process, with broad headroom. It is an allocation gate, not a

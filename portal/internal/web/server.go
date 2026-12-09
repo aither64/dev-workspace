@@ -4141,6 +4141,16 @@ func (s *Server) forkSession(w http.ResponseWriter, r *http.Request, source *ses
 }
 
 func (s *Server) normalizeInteractivity(parent context.Context, summary *session.Summary) {
+	s.normalizeRuntimePresence(parent, summary)
+	if summary.Interactive {
+		summary.ExecutionHeld = s.recoveryHeld(summary.Slug, summary.Tmux.CodexThreadID)
+	}
+}
+
+// normalizeRuntimePresence verifies the live runtime without loading execution
+// permission. Recovery observers only need Interactive; controls and display
+// callers use normalizeInteractivity to resolve the current execution hold too.
+func (s *Server) normalizeRuntimePresence(parent context.Context, summary *session.Summary) {
 	if s.requireCodexSessionBackend(summary.Slug) != nil {
 		summary.Interactive, summary.RecoveryReady = false, false
 		summary.ExecutionHeld = true
@@ -4236,7 +4246,6 @@ func (s *Server) normalizeInteractivity(parent context.Context, summary *session
 		CodexClientVersion: authority.CodexClientVersion,
 	}
 	summary.Interactive = true
-	summary.ExecutionHeld = s.recoveryHeld(summary.Slug, nativeTarget)
 }
 
 // Creation-less interaction uses the same current public root/team proof as
