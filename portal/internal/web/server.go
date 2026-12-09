@@ -787,25 +787,8 @@ func (s *Server) reconcileThreadInstructions() {
 	}
 }
 
-// Format only closed process-local metadata; unknown tuples retain the old
-// generic refusal. Never format the underlying error or observation subjects.
-func retainedInstructionObservationFailure(failure *workspacecodex.ObservationFailure) error {
-	const generic = "current instruction retained observation is unavailable"
-	if failure == nil || !workspacecodex.ValidObservationFailure(*failure) {
-		return errors.New(generic)
-	}
-	switch failure.Stage {
-	case "team_ownership", "roster_initial", "routes_initial", "route_identity", "route_activity",
-		"monitor_inventory", "monitor_identity", "monitor_activity", "active_set", "monitor_final",
-		"roster_final", "routes_final", "route_identity_final":
-		return fmt.Errorf("%s (stage=%s code=%s cause=%s)", generic, failure.Stage, failure.Code, failure.Cause)
-	default:
-		return errors.New(generic)
-	}
-}
-
 // Each attempt resolves current from the logical pending origin. Runtime EX
-// spans the self-locking retained observation and the final team owner, which
+// spans legacy ownership reconstruction and the final team owner, which
 // stays held through native settings/resume and managed retry publication.
 func (s *Server) reconcileCurrentLeadInstructions(ctx context.Context, slug, originalRoot string, completed func()) error {
 	client, ok := s.config.Codex.(interface {
@@ -856,8 +839,8 @@ func (s *Server) reconcileCurrentLeadInstructions(ctx context.Context, slug, ori
 	if err != nil {
 		return err
 	}
-	// An active lead cannot accept instruction reconciliation. Avoid scanning
-	// every retained conversation and receipt until its latest turn is idle.
+	// An active lead cannot accept instruction reconciliation. Avoid preparing
+	// its settings update until its latest turn is idle.
 	// This is only an early refusal: resolve and validate everything again on
 	// the original path below, including the adapter's final idle check.
 	preflight, err := service.Store.ResolveConversation(slug, originalRoot, "lead", originalRoot)
@@ -867,17 +850,14 @@ func (s *Server) reconcileCurrentLeadInstructions(ctx context.Context, slug, ori
 	if err := service.Client.RequireThreadTurnsIdle(ctx, preflight.ThreadID); err != nil {
 		return errors.New("current instruction lead is busy or unavailable")
 	}
-	if summary.HasCreation() {
-		identity, err := session.ObservationIdentity(summary.Workspace, slug, filepath.Join(summary.Workspace, summary.Root, slug), originalRoot)
-		if err != nil {
+	// Creation-backed ownership and the current lead are validated here and in
+	// ReconcileCurrentLeadInstructions. This operation changes only that lead;
+	// full team/history/monitor observation belongs to session-wide operations.
+	// Legacy sessions still need their retained ownership reconstruction.
+	if !summary.HasCreation() {
+		if err := s.requireOrdinaryRetainedMutation(ctx, summary); err != nil {
 			return err
 		}
-		observation, err := service.ObserveRetained(ctx, slug, originalRoot, identity)
-		if err != nil || !observation.ActivityKnown {
-			return retainedInstructionObservationFailure(observation.Failure)
-		}
-	} else if err := s.requireOrdinaryRetainedMutation(ctx, summary); err != nil {
-		return err
 	}
 	unlockTeam, err := service.Store.LockOperation(ctx, slug)
 	if err != nil {

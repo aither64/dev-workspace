@@ -43,6 +43,7 @@ type currentInstructionRecordingCodex struct {
 	turnsErr       error
 	turnChecks     []string
 	observationErr error
+	reconcileErr   error
 	observed       int
 }
 
@@ -62,7 +63,7 @@ func (c *currentInstructionRecordingCodex) ObserveThreadIdentity(ctx context.Con
 func (c *currentInstructionRecordingCodex) ReconcileCurrentLeadInstructions(_ context.Context, current codexproviders.ResolvedBinding, _ string, policy codex.ThreadPolicy) error {
 	c.calls++
 	c.current, c.policy = current, policy
-	return nil
+	return c.reconcileErr
 }
 
 func (c *currentInstructionRecordingCodex) ForkedHeadlessThreadMaterialized(ctx context.Context, thread, cwd, source string) (bool, error) {
@@ -160,8 +161,8 @@ func TestCurrentLeadInstructionAuthorityMatchesBinding(t *testing.T) {
 	}
 }
 
-func TestCurrentLeadInstructionBusyPreflightAvoidsRetainedScans(t *testing.T) {
-	for _, mode := range []string{"busy", "unavailable", "observation-fails"} {
+func TestCurrentLeadInstructionChecksOnlyItsTarget(t *testing.T) {
+	for _, mode := range []string{"busy", "unavailable", "unrelated-observation-fails", "native-identity-refuses", "target-refuses"} {
 		t.Run(mode, func(t *testing.T) {
 			s, _, _, _ := lifecycleBoundCaptureFixture(t)
 			base := s.config.Codex.(*boundRecoveryTestCodex)
@@ -190,15 +191,28 @@ func TestCurrentLeadInstructionBusyPreflightAvoidsRetainedScans(t *testing.T) {
 					t.Fatalf("busy passes repeated retained work: turns=%d observed=%d calls=%d completed=%d", len(client.turnChecks), client.observed, client.calls, completed)
 				}
 				client.turnsErr = nil
-			case "observation-fails":
-				client.observationErr = errors.New("retained evidence changed")
-				if err := attempt(); err == nil || client.observed == 0 || client.calls != 0 || completed != 0 {
-					t.Fatalf("idle preflight bypassed retained evidence: error=%v observed=%d calls=%d completed=%d", err, client.observed, client.calls, completed)
+			case "unrelated-observation-fails":
+				// A broken member/monitor observation must not gate a valid
+				// current-lead-only instruction update or trigger history reads.
+				client.observationErr = errors.New("unrelated retained evidence unavailable")
+			case "native-identity-refuses":
+				verify := s.config.VerifyThread
+				s.config.VerifyThread = func(context.Context, string, string) error {
+					return errors.New("current native identity changed")
 				}
-				client.observationErr = nil
+				if err := attempt(); err == nil || completed != 0 || client.calls != 0 {
+					t.Fatalf("native identity refusal lost: error=%v calls=%d completed=%d", err, client.calls, completed)
+				}
+				s.config.VerifyThread = verify
+			case "target-refuses":
+				client.reconcileErr = errors.New("current lead submission unresolved")
+				if err := attempt(); !errors.Is(err, client.reconcileErr) || completed != 0 || client.calls != 1 {
+					t.Fatalf("target refusal lost: error=%v calls=%d completed=%d", err, client.calls, completed)
+				}
+				client.calls, client.reconcileErr = 0, nil
 			}
-			if err := attempt(); err != nil || completed != 1 || client.calls != 1 || client.observed == 0 || client.current.ThreadID != "root-child" {
-				t.Fatalf("idle lead did not receive complete reconciliation: error=%v observed=%d calls=%d completed=%d target=%s", err, client.observed, client.calls, completed, client.current.ThreadID)
+			if err := attempt(); err != nil || completed != 1 || client.calls != 1 || client.observed != 0 || client.current.ThreadID != "root-child" {
+				t.Fatalf("idle lead did not receive target-only reconciliation: error=%v observed=%d calls=%d completed=%d target=%s", err, client.observed, client.calls, completed, client.current.ThreadID)
 			}
 			if len(client.turnChecks) == 0 {
 				t.Fatal("missing current lead preflight")
@@ -5295,38 +5309,12 @@ func TestPiNewSessionFormBrowser(t *testing.T) {
 	}
 }
 
-func TestRetainedInstructionFailureFormatsOnlyClosedMetadata(t *testing.T) {
-	generic := "current instruction retained observation is unavailable"
-	safe := &workspacecodex.ObservationFailure{Stage: "route_activity", Code: "submission_unverified", Cause: "deadline"}
-	want := generic + " (stage=route_activity code=submission_unverified cause=deadline)"
-	if got := retainedInstructionObservationFailure(safe).Error(); got != want {
-		t.Fatal(got)
-	}
-	for _, value := range []*workspacecodex.ObservationFailure{nil, {},
-		{Stage: "secret-path token=NEVER_LOG", Code: "submission_unverified", Cause: "deadline"},
-		{Stage: "route_activity", Code: "secret-thread", Cause: "deadline"},
-		{Stage: "route_activity", Code: "submission_unverified", Cause: "raw error NEVER_LOG"},
-	} {
-		if got := retainedInstructionObservationFailure(value).Error(); got != generic {
-			t.Fatal("untrusted tuple entered log", got)
-		}
-	}
-	// The existing per-subject suppression compares the complete error text;
-	// repeated finite tuples stay identical despite distinct raw causes.
-	one := workspacecodex.ObservationFailureOf(&codex.TransportError{Err: errors.New("secret-first")})
-	two := workspacecodex.ObservationFailureOf(&codex.TransportError{Err: errors.New("secret-second")})
-	one.Stage, two.Stage = "route_activity", "route_activity"
-	if retainedInstructionObservationFailure(&one).Error() != retainedInstructionObservationFailure(&two).Error() {
-		t.Fatal("raw cause changed duplicate suppression key")
-	}
-}
-
-func TestRetainedInstructionFailureKeepsStartupDuplicateSuppression(t *testing.T) {
+func TestInstructionFailureKeepsStartupDuplicateSuppression(t *testing.T) {
 	server := newTestServer(t)
 	prepareInteractiveConversation(t, server, "example")
 	var output bytes.Buffer
 	server.config.Logger = log.New(&output, "", 0)
-	failure := retainedInstructionObservationFailure(&workspacecodex.ObservationFailure{Stage: "route_activity", Code: "submission_unverified", Cause: "deadline"})
+	failure := errors.New("current instruction target unavailable")
 	controller := &instructionReconcilingCodex{browserContractCodex: &browserContractCodex{}, failures: 2, failureErr: failure}
 	server.config.Codex = controller
 	server.operationWG.Add(1)

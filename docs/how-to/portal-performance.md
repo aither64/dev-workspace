@@ -18,6 +18,11 @@ uncertain receipt must still receive the required work. Keep recovery and
 execution admission fresh. Increasing a polling interval changes reaction latency
 and needs an explicit latency assessment.
 
+Scope guards to the operation they protect. A lead-only instruction update needs
+the current lead's identity, idle state and submission checks; inspecting every
+retained member and monitor adds unrelated history work. Session-wide operations
+still need their complete ownership and activity inventory.
+
 Use the narrowest backend read that provides the required evidence. Background
 observers should not request display enrichment they never use. Receipt and
 submission decisions still need their complete identity, pagination and ambiguity
