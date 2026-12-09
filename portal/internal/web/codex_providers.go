@@ -531,9 +531,23 @@ func (s *Server) providerMutation(w http.ResponseWriter, r *http.Request, cancel
 	s.writeJSON(w, http.StatusAccepted, view)
 }
 
+// providerAdmissionObservation is local to one read. It must not be retained as
+// permission for a later action, which needs its own fresh admission.
+type providerAdmissionObservation struct {
+	summaries map[string]*session.Summary
+	state     codexproviders.State
+}
+
 func (s *Server) requireProviderAdmission(slugs ...string) error {
+	_, err := s.observeProviderAdmission(slugs...)
+	return err
+}
+
+func (s *Server) observeProviderAdmission(slugs ...string) (providerAdmissionObservation, error) {
+	var observation providerAdmissionObservation
 	var marked *session.Summary
 	summaries := map[string]*session.Summary{}
+	observation.summaries = summaries
 	for _, slug := range slugs {
 		if slug == "" {
 			continue
@@ -545,7 +559,7 @@ func (s *Server) requireProviderAdmission(slugs ...string) error {
 			continue
 		}
 		if err != nil {
-			return err
+			return observation, err
 		}
 		summaries[slug] = summary
 		if summary.Codex.BindingSchema >= 3 && (marked == nil || summary.Codex.BindingSchema > marked.Codex.BindingSchema) {
@@ -556,42 +570,43 @@ func (s *Server) requireProviderAdmission(slugs ...string) error {
 		identity, err := readHostProfileIdentity(s.config.HostProfile)
 		selected, selectErr := filepath.EvalSymlinks(s.config.HostProfile)
 		if err != nil || selectErr != nil || identity != s.hostProfile || s.config.PackageRoot == "" || selected != s.config.PackageRoot {
-			return errors.New("marked admission package generation changed")
+			return observation, errors.New("marked admission package generation changed")
 		}
 		data, err := os.ReadFile(filepath.Join(selected, "share", "workspace-portal", "runtime-contract.json"))
 		var contract map[string]json.RawMessage
 		if err != nil || session.DecodePiCreationJSON(data, &contract, 64<<10) != nil || !supportsProviderContract(contract, marked.Codex.BindingSchema) {
-			return errors.New("selected package cannot admit Codex bindings")
+			return observation, errors.New("selected package cannot admit Codex bindings")
 		}
 		catalog, err := codexproviders.ReadCatalog(codexproviders.CatalogPath())
 		if err != nil {
-			return err
+			return observation, err
 		}
 		state, err := codexproviders.ReadBindingState(s.config.UserStateRoot, s.config.WorkspaceName, s.config.Workspace, s.config.CodexSocket, catalog)
 		if err == nil && !supportsProviderContract(contract, state.Schema) {
-			return errors.New("selected package cannot read current Codex bindings")
+			return observation, errors.New("selected package cannot read current Codex bindings")
 		}
 		if err != nil {
-			return err
+			return observation, err
 		}
+		observation.state = state
 		for _, slug := range slugs {
 			summary := summaries[slug]
 			if summary == nil {
-				return errors.New("marked admission scope is incomplete")
+				return observation, errors.New("marked admission scope is incomplete")
 			}
 			if summary.Codex.BindingSchema >= 3 {
 				binding, ok := state.Bindings[slug]
 				if (summary.Schema != 6 && summary.Schema != 7) || summary.Codex.SocketPath != s.config.CodexSocket || !ok || binding.RootThreadID != summary.Codex.ThreadID {
-					return errors.New("marked admission origin changed")
+					return observation, errors.New("marked admission origin changed")
 				}
 			} else if _, ok := state.Bindings[slug]; ok {
-				return errors.New("binding has no marked manifest")
+				return observation, errors.New("binding has no marked manifest")
 			}
 			if state.BlocksSession(slug, summary.Codex.ThreadID) {
-				return errors.New("workspace provider transition is reserved; wait for completion or recover it")
+				return observation, errors.New("workspace provider transition is reserved; wait for completion or recover it")
 			}
 		}
-		return nil
+		return observation, nil
 	}
 
 	_, state, err := s.providerState()
@@ -600,44 +615,45 @@ func (s *Server) requireProviderAdmission(slugs ...string) error {
 		path, pathErr := codexproviders.StatePath(s.config.UserStateRoot, s.config.WorkspaceName)
 		if pathErr != nil {
 			if s.config.WorkspaceName == "" {
-				return nil
+				return observation, nil
 			}
-			return pathErr
+			return observation, pathErr
 		}
 		if _, stateErr := os.Lstat(path); errors.Is(stateErr, os.ErrNotExist) {
-			return nil
+			return observation, nil
 		}
 	}
 	if err != nil {
-		return err
+		return observation, err
 	}
+	observation.state = state
 	for _, slug := range slugs {
 		if _, bound := state.Bindings[slug]; bound {
-			return errors.New("retained binding has no marked manifest")
+			return observation, errors.New("retained binding has no marked manifest")
 		}
 	}
 	if state.Operation.Reserved() {
 		if state.Operation.Strategy == "scoped-v1" || state.Operation.Strategy == "fork-v2" {
 			if len(slugs) == 0 {
-				return nil
+				return observation, nil
 			}
 			for _, slug := range slugs {
 				if slug == "" {
-					return errors.New("provider admission scope is incomplete")
+					return observation, errors.New("provider admission scope is incomplete")
 				}
 				summary := summaries[slug]
 				if summary == nil {
-					return errors.New("provider admission scope is unavailable")
+					return observation, errors.New("provider admission scope is unavailable")
 				}
 				if state.BlocksSession(slug, summary.Codex.ThreadID) {
-					return errors.New("workspace provider transition is reserved; wait for completion or recover it")
+					return observation, errors.New("workspace provider transition is reserved; wait for completion or recover it")
 				}
 			}
-			return nil
+			return observation, nil
 		}
-		return errors.New("workspace provider transition is reserved; wait for completion or recover it")
+		return observation, errors.New("workspace provider transition is reserved; wait for completion or recover it")
 	}
-	return nil
+	return observation, nil
 }
 
 // New packages admit the retained uniform schema as well as mixed workers;

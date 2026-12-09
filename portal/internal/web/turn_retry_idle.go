@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
+	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/turnretry"
 )
@@ -139,11 +141,12 @@ func (s *Server) retryIdleCandidate(ctx context.Context, client turnRetryClient,
 	if err := s.requireCurrentHostProfile(); err != nil {
 		return empty, false, nil
 	}
-	if err := s.requireProviderAdmission(slug); err != nil {
+	admission, err := s.observeProviderAdmission(slug)
+	if err != nil {
 		return empty, false, nil
 	}
-	summary, err := session.Find(s.config.Workspace, slug)
-	if err != nil {
+	summary := admission.summaries[slug]
+	if summary == nil {
 		return empty, false, nil
 	}
 	if summary.Archived || summary.Lifecycle != "active" || session.RequireRetainedReady(summary, s.config.CodexSocket) != nil {
@@ -178,15 +181,23 @@ func (s *Server) retryIdleCandidate(ctx context.Context, client turnRetryClient,
 		}
 	}
 	if summary.Codex.BindingSchema >= 3 {
-		_, bindings, err := s.providerState()
-		if err != nil {
-			return empty, false, err
+		// Admission already read the strict binding document. Preserve the
+		// control-sidecar validation of providerState without decoding it again.
+		// Resolution uses no cancel/dismiss fields from that display projection.
+		if op := admission.state.Operation; op != nil {
+			path, err := codexproviders.StatePath(s.config.UserStateRoot, s.config.WorkspaceName)
+			if err != nil {
+				return empty, false, err
+			}
+			if _, err := codexproviders.ReadOperationControl(filepath.Dir(path), op.ID); err != nil {
+				return empty, false, err
+			}
 		}
 		member := address
 		if member == "" {
 			member = "lead"
 		}
-		current, err := authority.ResolveCodexBinding(summary, bindings, member, thread, true)
+		current, err := authority.ResolveCodexBinding(summary, admission.state, member, thread, true)
 		if err != nil {
 			return empty, false, err
 		}

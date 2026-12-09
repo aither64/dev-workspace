@@ -752,3 +752,163 @@ func TestSettledRetryMetadataReadCost(t *testing.T) {
 		})
 	}
 }
+
+// Reuse the bound route fixture so passive reads exercise strict marked-session
+// admission and current child identity, including larger retained rosters.
+func boundIdleRetryFixture(t *testing.T, members int) (*currentRouteFixture, *idleRetryClient, string) {
+	t.Helper()
+	f := newCurrentRouteFixture(t, members)
+	manifest, err := os.ReadFile(f.paths["manifest"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f.paths["manifest"], append(manifest, []byte("artifacts: []\n")...), 0600); err != nil {
+		t.Fatal(err)
+	}
+	summary, err := session.Find(f.s.config.Workspace, "bound")
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity, err := policyScope(summary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := turnretry.Scope{Workspace: f.s.config.Workspace, Slug: "bound", Root: "origin", Thread: f.target, Socket: f.s.config.CodexSocket}
+	b := &idleRetryBackend{scopes: map[string]turnretry.Scope{f.target: scope}, boundaries: map[string]string{"bound": identity.Incarnation}, observations: map[string]turnretry.Observation{}}
+	c := &idleRetryClient{store: turnretry.Store{Root: f.s.config.UserStateRoot, Workspace: f.s.config.Workspace}, backend: b}
+	f.s.config.Codex = c
+	tx, err := c.store.Lock(context.Background(), scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Close()
+	tx.State.Enroll(turnretry.Observation{})
+	tx.State.Boundary = identity.Incarnation
+	if err := tx.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := policyStore(c).Update(context.Background(), identity, true, func(p *turnretry.Policy) error {
+		return turnretry.PreparePolicy(p, []turnretry.PolicyThread{{State: tx.State}}, true, true, "", true)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	id := "bound"
+	if f.address != "" {
+		id = teamConversationID("bound", f.address)
+	}
+	return f, c, id
+}
+
+func TestRetryIdleReusesScopedAdmissionReads(t *testing.T) {
+	for _, members := range []int{0, 16} {
+		t.Run(fmt.Sprint(members), func(t *testing.T) {
+			f, client, id := boundIdleRetryFixture(t, members)
+			watch := watchRouteFiles(t, map[string]string{"manifest": f.paths["manifest"], "catalog": f.paths["catalog"], "binding": f.paths["binding"], "authority": f.paths["authority"], "roster": f.paths["roster"]})
+			for pass := 0; pass < 3; pass++ {
+				_, complete, err := f.s.retryIdleCandidate(context.Background(), client, id, time.Now())
+				if err != nil || !complete {
+					t.Fatal("passive candidate unavailable", complete, err)
+				}
+				counts := watch.drain(t)
+				for _, name := range []string{"manifest", "catalog", "binding", "authority", "roster"} {
+					want := 1
+					if name == "catalog" || name == "binding" {
+						want = 3 // Host/creation guards plus strict scoped admission.
+					}
+					if counts[name] != want {
+						t.Errorf("pass %d: %s opened %d times, want %d", pass, name, counts[name], want)
+					}
+				}
+			}
+			if client.backend.reads != 3 || client.backend.sends != 0 {
+				t.Fatal("passive observation stopped or sent input", client.backend.reads, client.backend.sends)
+			}
+		})
+	}
+	t.Run("legacy", func(t *testing.T) {
+		f := newIdleRetryFixture(t, 1, 1)
+		watch := watchRouteFiles(t, map[string]string{"manifest": filepath.Join(f.s.config.Workspace, "work/idle0/portal.yml")})
+		for pass := 0; pass < 3; pass++ {
+			for _, id := range f.ids {
+				_, complete, err := f.s.retryIdleCandidate(context.Background(), f.client, id, time.Now())
+				if err != nil || !complete {
+					t.Fatal(complete, err)
+				}
+				if counts := watch.drain(t); counts["manifest"] != 1 {
+					t.Fatal("legacy manifest reads", counts)
+				}
+			}
+		}
+		if f.client.backend.reads != 6 || f.client.backend.sends != 0 {
+			t.Fatal("legacy passive observation changed", f.client.backend.reads, f.client.backend.sends)
+		}
+	})
+}
+
+func TestRetryIdleAdmissionObservationsStayFresh(t *testing.T) {
+	for _, change := range []string{"reservation", "binding", "binding-permissions", "missing-binding", "catalog", "manifest", "contract", "control", "observation"} {
+		t.Run(change, func(t *testing.T) {
+			f, client, id := boundIdleRetryFixture(t, 1)
+			// A non-reserved operation also exercises the control-sidecar read.
+			f.state.Operation = &codexproviders.Operation{ID: "44444444-4444-4444-8444-444444444444", Target: "openai", CatalogDigest: strings.Repeat("a", 64), Phase: "waiting", Blockers: []string{}}
+			write := func(path string, value any) {
+				t.Helper()
+				data, err := json.Marshal(value)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, data, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write(f.paths["binding"], f.state)
+			before, complete, err := f.s.retryIdleCandidate(context.Background(), client, id, time.Now())
+			if err != nil || !complete {
+				t.Fatal("initial candidate unavailable", complete, err)
+			}
+			switch change {
+			case "reservation":
+				f.state.Operation.Phase = "applying"
+				write(f.paths["binding"], f.state)
+				if err := f.s.requireProviderAdmission("bound"); err == nil {
+					t.Fatal("action admission ignored new reservation")
+				}
+			case "binding":
+				f.state.BindingRevision++
+				binding := f.state.Bindings["bound"]
+				binding.Revision++
+				f.state.Bindings["bound"] = binding
+				write(f.paths["binding"], f.state)
+			case "binding-permissions":
+				if err := os.Chmod(f.paths["binding"], 0644); err != nil {
+					t.Fatal(err)
+				}
+			case "missing-binding":
+				if err := os.Remove(f.paths["binding"]); err != nil {
+					t.Fatal(err)
+				}
+			case "catalog", "contract":
+				write(f.paths[change], map[string]any{})
+			case "manifest":
+				if err := os.WriteFile(filepath.Join(f.s.config.Workspace, "work/bound/state.md"), []byte("---\nlifecycle: complete\n---\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "control":
+				write(filepath.Join(filepath.Dir(f.paths["binding"]), f.state.Operation.ID+".control.json"), map[string]any{"operation": "wrong"})
+			case "observation":
+				client.backend.observations[f.target] = turnretry.Observation{Turn: "new-turn", Status: "inProgress"}
+			}
+			after, complete, err := f.s.retryIdleCandidate(context.Background(), client, id, time.Now())
+			if change == "observation" {
+				if err != nil || !complete || before == after || client.backend.reads != 2 {
+					t.Fatal("native observation did not invalidate candidate", complete, err)
+				}
+			} else if err == nil && complete {
+				t.Fatal("changed admission input remained eligible")
+			}
+			if client.backend.sends != 0 {
+				t.Fatal("passive observation sent input")
+			}
+		})
+	}
+}
