@@ -241,6 +241,8 @@ func TestScopedProviderSwitchKeepsOtherSessionsAndRecoversLostCloseReply(t *test
 // and team locks, real strict journal codec and real R1 collective constructor.
 // The host callbacks themselves are tested separately by the Ruby writer suite.
 type forkProviderFixture struct {
+	historyReads                                map[string]int
+	historyChangedAfterFork                     string
 	queueMode                                   string
 	queueReads                                  int
 	t                                           *testing.T
@@ -284,7 +286,7 @@ func newForkProviderFixture(t *testing.T) *forkProviderFixture {
 
 func newForkProviderFixtureSettings(t *testing.T, settings map[string]any, member ...bool) *forkProviderFixture {
 	t.Helper()
-	f := &forkProviderFixture{t: t, root: t.TempDir(), forks: map[string]int{}, names: map[string]string{}, observedSettings: settings}
+	f := &forkProviderFixture{t: t, root: t.TempDir(), forks: map[string]int{}, historyReads: map[string]int{}, names: map[string]string{}, observedSettings: settings}
 	f.retainedMember = len(member) > 0 && member[0]
 	f.authority = filepath.Join(f.root, "authority")
 	if err := os.MkdirAll(f.authority, 0700); err != nil {
@@ -541,7 +543,12 @@ func newForkProviderFixtureSettings(t *testing.T, settings map[string]any, membe
 				}
 				result = map[string]any{"data": []any{row}}
 			case "thread/items/list":
-				result = map[string]any{"data": []any{map[string]any{"id": "retained-item", "type": "userMessage"}}}
+				f.historyReads[id]++
+				item := "retained-item"
+				if id == f.historyChangedAfterFork && f.forkRequests > 0 {
+					item = "changed-item"
+				}
+				result = map[string]any{"data": []any{map[string]any{"id": item, "type": "userMessage"}}}
 			case "thread/queue/list":
 				result = map[string]any{"data": []any{}}
 				if id == settingsSource {

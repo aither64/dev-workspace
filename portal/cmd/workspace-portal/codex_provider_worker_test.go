@@ -196,3 +196,82 @@ func TestManualWorkerSwitchRequiresExactTerminalFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestProviderForkHistoryReadScaling(t *testing.T) {
+	for _, scope := range []string{"worker", "session", "workspace"} {
+		t.Run(scope, func(t *testing.T) {
+			var f *forkProviderFixture
+			if scope == "worker" {
+				f = workerForkFixture(t, "pool", "", false)
+			} else {
+				f = newForkProviderFixtureSettings(t, nil, true)
+			}
+			// Use the shared schema-2 writer for a whole-session selection, including
+			// its unchanged roster origins, as well as the multi-session scope.
+			if scope == "session" {
+				f.source.Schema, f.source.Strategy = 2, "fork-v2"
+				f.source.Sessions = []string{"one"}
+				f.source.Rosters = map[string]providerForkRoster{"one": f.source.Rosters["one"]}
+				f.source.Participants = f.source.Participants[:2]
+				f.source.Origins = append([]providerForkSource{}, f.source.Participants...)
+				f.state.Schema = 4
+				f.state.Workers = map[string]codexproviders.WorkerSelection{}
+				o := f.state.Operation
+				o.Strategy, o.Session, o.Sessions, o.Roots = "fork-v2", "one", []string{"one"}, map[string]string{"one": "one"}
+				f.source.Selection, f.source.State = providerForkSelection(o), f.state
+				if err := providerAtomicJSON(f.path, f.source); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.historyReads = map[string]int{}
+			if err := f.run(); err != nil {
+				t.Fatal(err)
+			}
+			for n, p := range f.source.Participants {
+				want := 2 // After pause, before commit.
+				if n > 0 {
+					want++
+				} // Only this next source between participants.
+				if got := f.historyReads[p.Thread.ID]; got != want {
+					t.Fatalf("source %s read %d full histories, want %d", p.Thread.ID, got, want)
+				}
+				if f.historyReads[p.Thread.ID+"-child"] == 0 {
+					t.Fatal("child history was not verified")
+				}
+			}
+		})
+	}
+}
+
+func TestProviderForkFinalHistoryRecheckPreventsPublication(t *testing.T) {
+	f := newForkProviderFixtureSettings(t, nil, true)
+	f.historyChangedAfterFork = "one"
+	err := f.run()
+	if err == nil || !strings.Contains(err.Error(), "source history/title changed") {
+		t.Fatalf("changed source: %v", err)
+	}
+	if f.state.Operation.Stage == "restoring-terminals" || f.state.Operation.Phase == "applied" {
+		t.Fatal("changed source routes published")
+	}
+}
+
+func TestProviderForkPostPauseHistoryRecheckPreventsIntent(t *testing.T) {
+	f := newForkProviderFixture(t)
+	reserve := f.callbacks.Reserve
+	f.callbacks.Reserve = func(ctx context.Context, path, digest string) error {
+		if err := reserve(ctx, path, digest); err != nil {
+			return err
+		}
+		f.mu.Lock()
+		f.newerHistory = true
+		f.mu.Unlock()
+		return nil
+	}
+	err := f.run()
+	if err == nil || !strings.Contains(err.Error(), "source history/title changed") {
+		t.Fatalf("changed source: %v", err)
+	}
+	if f.forkRequests != 0 {
+		t.Fatal("source changed during preparation but a fork was sent")
+	}
+}

@@ -700,7 +700,7 @@ func captureProviderFork(ctx context.Context, client *workspacecodex.Client, pat
 		if err := validateProviderForkSnapshot(source, path, catalog); err != nil {
 			return err
 		}
-		if err := recheckProviderForkScope(ctx, client, source, stateRoot, authority, verify, source.SocketIdentity, "capture"); err != nil {
+		if err := recheckProviderForkScopeHistory(ctx, client, source, stateRoot, authority, verify, source.SocketIdentity, "capture", []string{}, true); err != nil {
 			return err
 		}
 		return providerAtomicJSONLimit(path, source, 0)
@@ -722,6 +722,18 @@ func validateProviderForkEnvironment(thread providerThread, current codexprovide
 }
 
 func captureProviderForkThread(ctx context.Context, client *workspacecodex.Client, p *providerForkSource, provider string) error {
+	if err := captureProviderForkMetadata(ctx, client, p, provider); err != nil {
+		return err
+	}
+	history, err := readProviderForkHistory(ctx, client, p.Thread.ID)
+	if err != nil {
+		return err
+	}
+	p.History = history
+	return nil
+}
+
+func captureProviderForkMetadata(ctx context.Context, client *workspacecodex.Client, p *providerForkSource, provider string) error {
 	var metadata struct {
 		Thread map[string]any `json:"thread"`
 	}
@@ -764,11 +776,6 @@ func captureProviderForkThread(ctx context.Context, client *workspacecodex.Clien
 	if !supportedProviderPermissionProfile(p.Thread.Original["activePermissionProfile"]) {
 		return errors.New("fork permission profile is unsupported")
 	}
-	history, err := readProviderForkHistory(ctx, client, p.Thread.ID)
-	if err != nil {
-		return err
-	}
-	p.History = history
 	return nil
 }
 
@@ -1210,7 +1217,15 @@ func readProviderForkHistory(ctx context.Context, client *workspacecodex.Client,
 }
 
 func recheckProviderForkScope(ctx context.Context, client *workspacecodex.Client, source providerForkSnapshot, stateRoot, authority string, verify func(context.Context, session.RuntimeAuthority) error, expectedEpoch, checkpoint string, authorizeNative ...bool) error {
-	newIntent := len(authorizeNative) == 0 || authorizeNative[0]
+	return recheckProviderForkScopeHistory(ctx, client, source, stateRoot, authority, verify, expectedEpoch, checkpoint, nil, len(authorizeNative) == 0 || authorizeNative[0])
+}
+
+// nil selects all histories; an empty selection checks metadata only. Capture
+// and reservation do not authorize a fork: the full post-pause comparison must
+// succeed before first intent. Between participants, read only the next source.
+// All targets still get fresh settings, title, idle and admission checks. The final complete
+// history comparison is mandatory before publishing any child routes.
+func recheckProviderForkScopeHistory(ctx context.Context, client *workspacecodex.Client, source providerForkSnapshot, stateRoot, authority string, verify func(context.Context, session.RuntimeAuthority) error, expectedEpoch, checkpoint string, historyTargets []string, newIntent bool) error {
 	if verify == nil {
 		return errors.New("fork current runtime proof is unavailable")
 	}
@@ -1310,7 +1325,11 @@ func recheckProviderForkScope(ctx context.Context, client *workspacecodex.Client
 				return errors.New("fork frozen browser records changed")
 			}
 			observed := p
-			if err := captureProviderForkThread(ctx, client, &observed, p.Current.Provider); err != nil {
+			capture := captureProviderForkThread
+			if historyTargets != nil && !slices.Contains(historyTargets, p.Thread.ID) {
+				capture = captureProviderForkMetadata
+			}
+			if err := capture(ctx, client, &observed, p.Current.Provider); err != nil {
 				return err
 			}
 			if observed.Title != p.Title || !reflect.DeepEqual(observed.History, p.History) {
@@ -1633,7 +1652,7 @@ func runProviderFork(ctx context.Context, client *workspacecodex.Client, path, s
 			return j, err
 		}
 		if _, err := os.Lstat(journalPath); errors.Is(err, os.ErrNotExist) {
-			if err := recheckProviderForkScope(ctx, client, source, stateRoot, authority, callbacks.VerifyAuthority, attemptEpoch, "before-participants"); err != nil {
+			if err := recheckProviderForkScopeHistory(ctx, client, source, stateRoot, authority, callbacks.VerifyAuthority, attemptEpoch, "before-participants", []string{}, true); err != nil {
 				return err
 			}
 			if err := callbacks.Reserve(ctx, path, digest); err != nil {
@@ -1847,7 +1866,7 @@ func runProviderFork(ctx context.Context, client *workspacecodex.Client, path, s
 					if err := callbacks.Reserve(ctx, path, digest); err != nil {
 						return err
 					}
-					if err := recheckProviderForkScope(ctx, client, source, stateRoot, authority, callbacks.VerifyAuthority, attemptEpoch, "between-participants"); err != nil {
+					if err := recheckProviderForkScopeHistory(ctx, client, source, stateRoot, authority, callbacks.VerifyAuthority, attemptEpoch, "between-participants", []string{p.SourceThreadID}, true); err != nil {
 						return err
 					}
 				}
