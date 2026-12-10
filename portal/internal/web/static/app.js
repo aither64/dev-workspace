@@ -626,11 +626,63 @@
       wrapper.append(table);
     }
   };
+  const decorateMessageImages = (container) => {
+    const doc = container.ownerDocument, linkedToolbars = new Map();
+    const icon = path => `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="${path}"/></svg>`;
+    for (const image of container.querySelectorAll("img")) {
+      if (!image.getAttribute("src") || image.closest(".message-image")) continue;
+      const wrapper = doc.createElement("span");
+      wrapper.className = "message-image";
+      const link = image.closest("a");
+      // Text and multi-image links retain their original navigation and name.
+      const imageOnlyLink = link && link.querySelectorAll("img").length === 1 && !link.textContent.trim();
+      const mixedLink = link && !imageOnlyLink;
+      const trigger = imageOnlyLink ? link : doc.createElement("button");
+      if (!imageOnlyLink) trigger.type = "button";
+      trigger.classList.add("message-image-trigger");
+      trigger.setAttribute("aria-label", image.alt ? `Expand image: ${image.alt}` : "Expand image");
+      trigger.setAttribute("title", "Expand image");
+      trigger.setAttribute("aria-haspopup", "dialog");
+      trigger.setAttribute("aria-controls", "chat-image-dialog");
+      if (imageOnlyLink) trigger.setAttribute("role", "button");
+      const actions = doc.createElement("span");
+      actions.className = "message-image-actions";
+      if (mixedLink) {
+        image.before(wrapper); wrapper.append(image);
+        image.classList.add("message-linked-image");
+        trigger.classList.add("quiet", "icon-button");
+        trigger.dataset.imageSource = image.getAttribute("src"); trigger.dataset.imageAlt = image.alt;
+        trigger.innerHTML = icon("M9 3H3v6m12-6h6v6M3 15v6h6m12-6v6h-6");
+        actions.setAttribute("role", "group"); actions.setAttribute("aria-label", image.alt);
+        actions.append(trigger);
+        (linkedToolbars.get(link) || link).after(actions);
+        linkedToolbars.set(link, actions);
+      } else {
+        (link || image).before(wrapper);
+        if (!link) trigger.append(image);
+        wrapper.append(trigger, actions);
+      }
+      for (const [label, path, download] of [
+        ["Download image", "M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5", true],
+        ["Open original image in new tab", "M14 3h7v7m0-7L10 14M10 3H3v18h18v-7", false],
+      ]) {
+        const action = doc.createElement("a");
+        action.className = "button-link icon-button";
+        action.href = image.getAttribute("src");
+        action.title = label; action.setAttribute("aria-label", label);
+        if (download) action.setAttribute("download", "");
+        else { action.target = "_blank"; action.rel = "noopener noreferrer"; }
+        action.innerHTML = icon(path);
+        actions.append(action);
+      }
+    }
+  };
   const renderMessageMarkdown = (element, {html = "", text = ""}) => {
     element.classList.toggle("markdown", Boolean(html));
     if (html) {
       element.innerHTML = html;
       wrapMarkdownTables(element);
+      decorateMessageImages(element);
     } else element.textContent = text;
   };
   const resourceCountPresentation = (snapshot, previous = null) => {
@@ -1805,6 +1857,36 @@
   sharedTranscriptVisible = conversationAssets.transcriptEntryVisible;
   refreshPolicy = conversationAssets.refreshPolicy;
   const body = document.body;
+  const imageDialog = document.getElementById("chat-image-dialog");
+  const resetImageViewer = () => {
+    if (!imageDialog) return;
+    if (imageDialog.open) imageDialog.close();
+    const image = imageDialog.querySelector("img");
+    image.removeAttribute("src"); image.alt = "";
+    imageDialog.querySelectorAll("a").forEach(action => action.removeAttribute("href"));
+  };
+  if (imageDialog) {
+    imageDialog.querySelector("button").addEventListener("click", () => imageDialog.close());
+    imageDialog.addEventListener("close", () => { if (!imageDialog.open) resetImageViewer(); });
+    document.addEventListener("click", event => {
+      if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      const trigger = event.target.closest?.(".message.markdown .message-image-trigger");
+      const image = event.target.closest?.(".message.markdown img.message-linked-image") || trigger?.querySelector("img");
+      const source = image?.getAttribute("src") || trigger?.dataset.imageSource;
+      if (!source) return;
+      event.preventDefault();
+      const expanded = imageDialog.querySelector("img");
+      expanded.src = source; expanded.alt = image?.alt ?? trigger.dataset.imageAlt;
+      imageDialog.querySelectorAll("a").forEach(action => action.setAttribute("href", source));
+      imageDialog.showModal();
+    });
+    document.addEventListener("keydown", event => {
+      if (event.key === " " && event.target.matches?.("a.message-image-trigger")) {
+        event.preventDefault(); event.target.click();
+      }
+    });
+    addEventListener("pagehide", resetImageViewer);
+  }
   const codexBackend = body.dataset.sessionBackend === "codex";
   const piBackend = body.dataset.sessionBackend === "pi";
   const piPageScope = createPiConversationScope({body, fetchRequest: globalThis.fetch.bind(globalThis)});
@@ -1960,6 +2042,7 @@
   let monitorView = null;
   const invalidatePiConversation = () => {
     if (!piBackend) return;
+    resetImageViewer();
     consumePiIdle(); piPageScope.invalidate(); completionRefreshMarker = ""; deactivateMessageComposer(); piWorkflows?.destroy();
     monitorView?.selectionChanged();
     piLiveEntries = []; clearPiLiveDisplay();
@@ -3962,6 +4045,7 @@
     if (document.getElementById("settings")?.classList.contains("active")) void refreshPolicy();
   }
   document.getElementById("codex-member")?.addEventListener("change", (event) => {
+    resetImageViewer();
     const target = new URL(location.href);
     const member = event.target.value;
     if (member === "lead") target.searchParams.delete("member");
@@ -6387,6 +6471,7 @@
     if (piBackend && !composerReady && kind !== "newest") return;
     const threadChanged = Boolean(currentThreadId && currentThreadId !== payload.threadId);
     if (threadChanged) {
+      resetImageViewer();
       piWorkflows?.invalidate();
       resetMode();
       requestInputDrafts.clear(); promptStatuses.clear(); answeredOffers.clear();

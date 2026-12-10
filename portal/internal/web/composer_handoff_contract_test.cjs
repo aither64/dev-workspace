@@ -32,7 +32,7 @@ function fixture(attachmentIds = [], saved = storage(), retained = {}) {
     piDeliveryReady: () => context.piBackend && context.piInputDeliverySupported && context.piReady,
     piAttemptReady: () => !context.piBackend || context.piReady,
     composerUploadReady: true, liveSettingsSaving: false, threadActive: true, messageDispatchInFlight: false, planImplementationInFlight: false, messageDispatcher: null,
-    document: {hidden: false,dispatchEvent(){}},CustomEvent:class{},piWorkflows:null,resetMode(){},
+    document: {hidden: false,dispatchEvent(){}},CustomEvent:class{},piWorkflows:null,resetMode(){},resetImageViewer(){},
     selectedMemberProviderID:"",bindSelectedMemberProviderRoute(){context.selectedMemberProviderID="";return true;},
     requestInputDrafts:new Map(),promptStatuses:new Map(),answeredOffers:new Set(),transcriptHistory:null,piLiveEntries:[],historyError:"",historyFailure:null,
     navigator: {onLine: true}, pageReads: {paused: false}, dispatchReadReady: true,

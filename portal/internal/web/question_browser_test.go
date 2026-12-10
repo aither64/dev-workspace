@@ -7,6 +7,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"image"
+	"image/color"
+	"image/draw"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -186,17 +190,34 @@ func TestQuestionBrowser(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	image, imageErr := base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=")
+	previewPNG, imageErr := base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=")
 	if imageErr != nil {
 		t.Fatal(imageErr)
 	}
 	for name, data := range map[string][]byte{
-		"preview.png": image,
+		"preview.png": previewPNG,
 		"passive.svg": []byte(`<svg xmlns="http://www.w3.org/2000/svg" onload="window.passiveFileExecuted=true"></svg>`),
 		"long.md":     []byte(strings.Repeat("## Scrollable preview\n\nOriginal long file bytes.\n\n", 100)),
 	} {
 		if err := os.WriteFile(filepath.Join(directory, name), data, 0644); err != nil {
 			t.Fatal(err)
+		}
+	}
+	for name, bounds := range map[string]image.Rectangle{
+		"wide.png":  image.Rect(0, 0, 3200, 900),
+		"tall.png":  image.Rect(0, 0, 600, 3600),
+		"small.png": image.Rect(0, 0, 24, 16),
+	} {
+		file, err := os.Create(filepath.Join(directory, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		raster := image.NewRGBA(bounds)
+		draw.Draw(raster, bounds, image.NewUniform(color.RGBA{R: 72, G: 130, B: 190, A: 255}), image.Point{}, draw.Src)
+		encodeErr := png.Encode(file, raster)
+		closeErr := file.Close()
+		if encodeErr != nil || closeErr != nil {
+			t.Fatalf("synthetic image: encode %v, close %v", encodeErr, closeErr)
 		}
 	}
 	writeWebRuntimeAuthority(t, server, "example")
@@ -412,9 +433,9 @@ func TestQuestionBrowser(t *testing.T) {
 	})
 	httpServer.StartTLS()
 	defer httpServer.Close()
-	for _, script := range []string{"fork_settings_browser_test.cjs", "transcript_exact_visibility_browser_test.cjs", "communication_browser_test.cjs", "pending_drop_browser_test.cjs", "message_delivery_browser_test.cjs", "portal_delivery_browser_test.cjs", "portal_improvements_browser_test.cjs", "question_browser_test.cjs", "optional_questions_browser_test.cjs", "page_lifecycle_browser_test.cjs", "presentation_browser_test.cjs", "team_settings_browser_test.cjs", "team_activity_browser_test.cjs", "usability_browser_test.cjs", "repository_review_live_browser_test.cjs", "paging_browser_live_test.cjs", "mode_refresh_browser_test.cjs", "cluster_controls_browser_test.cjs", "recovery_display_browser_test.cjs", "retry_activity_browser_test.cjs", "composer_handoff_browser_test.cjs", "required_question_keyboard_browser_test.cjs"} {
+	for _, script := range []string{"chat_images_browser_test.cjs", "fork_settings_browser_test.cjs", "transcript_exact_visibility_browser_test.cjs", "communication_browser_test.cjs", "pending_drop_browser_test.cjs", "message_delivery_browser_test.cjs", "portal_delivery_browser_test.cjs", "portal_improvements_browser_test.cjs", "question_browser_test.cjs", "optional_questions_browser_test.cjs", "page_lifecycle_browser_test.cjs", "presentation_browser_test.cjs", "team_settings_browser_test.cjs", "team_activity_browser_test.cjs", "usability_browser_test.cjs", "repository_review_live_browser_test.cjs", "paging_browser_live_test.cjs", "mode_refresh_browser_test.cjs", "cluster_controls_browser_test.cjs", "recovery_display_browser_test.cjs", "retry_activity_browser_test.cjs", "composer_handoff_browser_test.cjs", "required_question_keyboard_browser_test.cjs"} {
 		t.Run(script, func(t *testing.T) {
-			if script == "retry_activity_browser_test.cjs" || script == "composer_handoff_browser_test.cjs" {
+			if script == "chat_images_browser_test.cjs" || script == "retry_activity_browser_test.cjs" || script == "composer_handoff_browser_test.cjs" {
 				store, err := teamruntime.NewStore(server.config.UserStateRoot, server.config.Workspace)
 				if err != nil {
 					t.Fatal(err)
