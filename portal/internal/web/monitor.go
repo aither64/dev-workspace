@@ -99,8 +99,11 @@ func (s *Server) prepareMonitorLead(ctx context.Context, owner monitoroperation.
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return codex.TurnOptions{}, err
 	}
-	return codex.TurnOptions{Model: settings.Model, ReasoningEffort: settings.ReasoningEffort,
-		ThreadPolicy: workspacecodex.LeadThreadPolicy(owner.Slug, s.config.Workspace, instructions)}, nil
+	policy, err := workspacecodex.CurrentLeadThreadPolicy(ctx, s.config.UserStateRoot, s.config.Workspace, owner.Slug, owner.RootThreadID, instructions)
+	if err != nil {
+		return codex.TurnOptions{}, err
+	}
+	return codex.TurnOptions{Model: settings.Model, ReasoningEffort: settings.ReasoningEffort, ThreadPolicy: policy}, nil
 }
 
 func (s *Server) startMonitorOperations() {

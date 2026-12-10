@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -16,6 +17,7 @@ import (
 	"github.com/aither64/codex-web/codex"
 	"github.com/aither64/codex-web/conversation"
 	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/userstate"
 )
 
 func TestRecoveryUndismissedIdleRecordProjectsIdleWithoutPermission(t *testing.T) {
@@ -276,5 +278,248 @@ func TestRecoveryColdRefusalUsesExistingGuaranteedUnsentResponse(t *testing.T) {
 	_ = json.Unmarshal(w.Body.Bytes(), &result)
 	if w.Code != http.StatusServiceUnavailable || result.Code != "message_not_sent" || !result.NotSent || result.Retryable || len(c.calls) != 0 {
 		t.Fatal(w.Code, w.Body.String(), c.calls)
+	}
+}
+
+func recoveryInputGoalPolicy(t *testing.T, s *Server, enabled, pending bool) (userstate.GoalPolicyStore, userstate.GoalPolicy) {
+	t.Helper()
+	store := userstate.GoalPolicyStore{Root: s.config.UserStateRoot, Workspace: s.config.Workspace}
+	policy := userstate.GoalPolicy{Schema: 1, Scope: userstate.GoalPolicyScope{Workspace: s.config.Workspace, Slug: "example", Root: "thread-1", Thread: "thread-1"}, Enabled: enabled, Pending: pending}
+	if err := store.Save(policy); err != nil {
+		t.Fatal(err)
+	}
+	return store, policy
+}
+
+func TestRecoveryInputPolicyBeforeNewPreparation(t *testing.T) {
+	for _, kind := range []string{"absent", "off", "enabled", "pending-off", "pending-enabled", "foreign", "malformed", "unavailable"} {
+		t.Run(kind, func(t *testing.T) {
+			s, c := recoveryTestServer(t)
+			// Unmarked local policy must not acquire a provider-catalog dependency.
+			t.Setenv("DEV_WORKSPACES_CODEX_PROVIDERS", filepath.Join(t.TempDir(), "absent-catalog"))
+			if kind != "absent" {
+				store, policy := recoveryInputGoalPolicy(t, s, strings.Contains(kind, "enabled"), strings.HasPrefix(kind, "pending"))
+				if kind == "foreign" {
+					policy.Scope.Thread = "foreign"
+					if err := store.Save(policy); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if kind == "malformed" || kind == "unavailable" {
+					paths, err := filepath.Glob(filepath.Join(userstate.WorkspaceDirectory(s.config.UserStateRoot, "goal-policy", s.config.Workspace), "example", "*.json"))
+					if err != nil || len(paths) != 1 {
+						t.Fatal(paths, err)
+					}
+					if kind == "malformed" {
+						err = os.WriteFile(paths[0], []byte("{"), 0600)
+					} else {
+						err = os.Chmod(paths[0], 0644)
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			ctx := context.Background()
+			before, err := s.recoveryStore().Load("example")
+			if err != nil {
+				t.Fatal(err)
+			}
+			selected := coldSettings{Slug: "example", Root: "thread-1", Thread: "thread-1", Mode: "plan"}
+			if err := s.saveThreadRecord("next-settings", "thread-1", selected); err != nil {
+				t.Fatal(err)
+			}
+			client := recoveryConversationClient{Client: c, server: s, slug: "example", root: "thread-1", thread: "thread-1"}
+			receipt, err := client.Send(ctx, "thread-1", "new text", "new-id", "")
+			allowed := kind == "absent" || kind == "off" || kind == "enabled"
+			if allowed {
+				if err != nil || receipt.ClientUserMessageID != "new-id" || c.preparations != 1 || c.sendCount != 1 {
+					t.Fatal("effective or absent policy changed normal delivery", receipt, err, c.preparations, c.calls)
+				}
+				return
+			}
+			var unsent *codex.MessageNotSentError
+			if !errors.As(err, &unsent) || unsent.Retryable || c.preparations != 0 || c.sendCount != 0 || len(c.calls) != 0 {
+				t.Fatal("policy refusal prepared or activated new input", err, c.preparations, c.calls)
+			}
+			if strings.HasPrefix(kind, "pending") && !errors.Is(err, userstate.ErrGoalPolicyPending) {
+				t.Fatal("pending refusal lost its cause", err)
+			}
+			after, readErr := s.recoveryStore().Load("example")
+			saved, settingsErr := s.coldSettings("example", "thread-1", "thread-1")
+			if readErr != nil || settingsErr != nil || !reflect.DeepEqual(before, after) || saved == nil || *saved != selected {
+				t.Fatal("refusal changed recovery permission or bound settings", after, saved, readErr, settingsErr)
+			}
+		})
+	}
+}
+
+// Reuse the native recovery double, adding only exact original-option/receipt
+// controls needed to distinguish pending from unknown or accepted input.
+type recoveryInputReceiptCodex struct {
+	*recoveryTestCodex
+	receipt      codex.SendReceipt
+	found        bool
+	reconcileErr error
+	proofErr     error
+	options      []codex.TurnOptions
+}
+
+func (c *recoveryInputReceiptCodex) ReconcileSendWithOptions(context.Context, string, string, string, string, codex.TurnOptions) (codex.SendReceipt, bool, error) {
+	return c.receipt, c.found, c.reconcileErr
+}
+func (c *recoveryInputReceiptCodex) IsPreparedSendWithOptions(thread, text, id, action string, options codex.TurnOptions) (bool, error) {
+	c.options = append(c.options, options)
+	if c.proofErr != nil {
+		return false, c.proofErr
+	}
+	return !c.notPrepared && thread == "thread-1" && c.messageID == id && c.message == text && c.actionContext == action, nil
+}
+func (c *recoveryInputReceiptCodex) SendRecoveredWithOptions(ctx context.Context, thread, text, id, action string, options codex.TurnOptions) (codex.SendReceipt, error) {
+	c.options = append(c.options, options)
+	return c.recoveryTestCodex.SendRecoveredWithOptions(ctx, thread, text, id, action, options)
+}
+
+func TestRecoveryInputPendingOriginalReceiptOrdering(t *testing.T) {
+	for _, kind := range []string{"accepted", "queued", "old-epoch", "submitting-unknown", "queued-unknown", "malformed", "reconcile-error", "missing-proof", "proof-error", "prepared", "request-conflict", "mode-conflict"} {
+		t.Run(kind, func(t *testing.T) {
+			s, base := recoveryTestServer(t)
+			c := &recoveryInputReceiptCodex{recoveryTestCodex: base}
+			s.config.Codex = c
+			store, policy := recoveryInputGoalPolicy(t, s, true, true)
+			ctx := context.Background()
+			epoch, err := session.SocketIdentity(s.config.CodexSocket)
+			if err != nil {
+				t.Fatal(err)
+			}
+			saved := coldSettings{Slug: "example", Root: "thread-1", Thread: "thread-1", Mode: "plan", RequestID: "original-id", Epoch: epoch}
+			if kind == "old-epoch" {
+				saved.Epoch = "old-epoch"
+			}
+			if err := s.saveThreadRecord("next-settings", "thread-1", saved); err != nil {
+				t.Fatal(err)
+			}
+			var originalErr error
+			switch kind {
+			case "accepted", "old-epoch":
+				c.receipt, c.found = codex.SendReceipt{TurnID: "accepted-turn", ClientUserMessageID: "original-id"}, true
+			case "queued":
+				c.receipt, c.found = codex.SendReceipt{QueuedSubmissionID: "accepted-queue", ClientUserMessageID: "original-id"}, true
+			case "submitting-unknown", "queued-unknown":
+				originalErr = &codex.UnknownSendOutcomeError{Err: errors.New(kind)}
+				c.reconcileErr = originalErr
+			case "malformed", "reconcile-error":
+				originalErr = errors.New(kind)
+				c.reconcileErr = originalErr
+			case "proof-error":
+				originalErr = errors.New("original proof unavailable")
+				c.proofErr = originalErr
+			case "prepared", "request-conflict", "mode-conflict":
+				if err := c.PrepareSendWithOptions("thread-1", "original text", "original-id", "", false, codex.TurnOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			beforePreparations := c.preparations
+			before, err := s.recoveryStore().Load("example")
+			if err != nil {
+				t.Fatal(err)
+			}
+			client := recoveryConversationClient{Client: c, server: s, slug: "example", root: "thread-1", thread: "thread-1"}
+			id, mode := "original-id", "plan"
+			if kind == "request-conflict" {
+				id = "different-id"
+			} else if kind == "mode-conflict" {
+				mode = "default"
+			}
+			receipt, err := client.sendCold(ctx, "original text", id, "", mode)
+			if c.preparations != beforePreparations || c.sendCount != 0 || len(c.calls) != 0 {
+				t.Fatal("pending original was prepared or dispatched", kind, err, c.preparations, c.calls)
+			}
+			if c.found {
+				if err != nil || receipt != c.receipt || s.recoveryHeld("example", "thread-1") != (kind == "old-epoch") {
+					t.Fatal("accepted receipt or epoch rules changed", receipt, err)
+				}
+				return
+			}
+			var unknown *codex.UnknownSendOutcomeError
+			var unsent *codex.MessageNotSentError
+			switch {
+			case originalErr != nil:
+				if err != originalErr || errors.As(err, &unsent) {
+					t.Fatal("original error was reclassified by pending", err, originalErr)
+				}
+			case kind == "missing-proof":
+				if !errors.As(err, &unknown) || errors.As(err, &unsent) {
+					t.Fatal("missing proof became guaranteed-unsent", err)
+				}
+			case kind == "prepared":
+				if !errors.As(err, &unsent) || unsent.Retryable || !errors.Is(err, userstate.ErrGoalPolicyPending) {
+					t.Fatal("proven unsent input did not remain fenced", err)
+				}
+			default:
+				if !errors.As(err, &unsent) || errors.Is(err, userstate.ErrGoalPolicyPending) || !strings.Contains(err.Error(), "Recover the pending original input") {
+					t.Fatal("request/mode conflict lost precedence", err)
+				}
+			}
+			after, readErr := s.recoveryStore().Load("example")
+			afterSettings, settingsErr := s.coldSettings("example", "thread-1", "thread-1")
+			afterPolicy, policyErr := store.Load(policy.Scope)
+			if readErr != nil || settingsErr != nil || policyErr != nil || !reflect.DeepEqual(before, after) || afterSettings == nil || *afterSettings != saved || afterPolicy != policy {
+				t.Fatal("refused original changed permission, binding or policy", afterSettings, readErr, settingsErr, policyErr)
+			}
+			if kind == "prepared" {
+				policy.Pending = false
+				if err := store.Save(policy); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := client.sendCold(ctx, "original text", "original-id", "", "plan"); err != nil || c.preparations != beforePreparations || c.sendCount != 1 {
+					t.Fatal("effective policy did not retain original same-ID recovery", err, c.preparations, c.calls)
+				}
+			}
+			for _, options := range c.options {
+				if !reflect.DeepEqual(options, codex.TurnOptions{}) {
+					t.Fatal("policy gate changed the original turn options", options)
+				}
+			}
+		})
+	}
+}
+
+func TestRecoveryInputPendingHTTPHasNoPreparation(t *testing.T) {
+	s, c, _ := recoveryNoticeTestServer(t)
+	c.status = map[string]any{"type": "idle"}
+	store, policy := recoveryInputGoalPolicy(t, s, true, true)
+	before, err := s.recoveryStore().Load("example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest("POST", "/codex/conversations/example/message", strings.NewReader(`{"message":"new pending work","clientUserMessageId":"00000000-0000-4000-8000-000000000123"}`))
+	r.Header.Set("Origin", s.config.BaseURL)
+	r.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, r)
+	var result struct {
+		Code               string
+		NotSent, Retryable bool
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &result)
+	after, readErr := s.recoveryStore().Load("example")
+	afterPolicy, policyErr := store.Load(policy.Scope)
+	saved, settingsErr := s.coldSettings("example", "thread-1", "thread-1")
+	if w.Code != 503 || result.Code != "message_not_sent" || !result.NotSent || result.Retryable || strings.Contains(w.Body.String(), userstate.ErrGoalPolicyPending.Error()) || c.preparations != 0 || c.sendCount != 0 || len(c.calls) != 0 || saved != nil || readErr != nil || settingsErr != nil || policyErr != nil || afterPolicy != policy || !reflect.DeepEqual(before, after) {
+		t.Fatal("pending HTTP created deferred work or changed its public disposition", w.Code, w.Body.String(), c.preparations, saved, readErr, settingsErr, policyErr)
+	}
+}
+
+func TestRecoveryInputMemberPolicyDoesNotInheritLeadPending(t *testing.T) {
+	s, c, _, _, _ := boundRecoveryFixture(t)
+	store := userstate.GoalPolicyStore{Root: s.config.UserStateRoot, Workspace: s.config.Workspace}
+	policy := userstate.GoalPolicy{Schema: 1, Scope: userstate.GoalPolicyScope{Workspace: s.config.Workspace, Slug: "example", Root: "thread-1", Thread: "root-child"}, Enabled: true, Pending: true}
+	if err := store.Save(policy); err != nil {
+		t.Fatal(err)
+	}
+	member, err := s.recoveryPolicy("example", "thread-1", "implementer0")
+	if err != nil || !strings.Contains(member.DeveloperInstructions, "Retained member task.") || len(c.calls) != 0 {
+		t.Fatal("lead pending preference replaced member admission", member, err, c.calls)
 	}
 }

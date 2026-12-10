@@ -9,6 +9,9 @@ name is the resolved slug, and the tool follows the workspace layout from
 Pi creation identity and recovery are described in
 [Pi creation authority](pi-creation.md).
 
+The [automatic goal policy](automatic-goals.md) describes Codex authorization,
+private settings and package compatibility.
+
 ## Starting a session
 
 Pass a short name by default:

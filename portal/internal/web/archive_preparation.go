@@ -1110,7 +1110,11 @@ func (s *Server) runArchivePreparation(ctx context.Context, op lifecycleOperatio
 			digest := sha256.Sum256([]byte(fmt.Sprintf("%s:%d", p.JournalID, p.Round+1)))
 			id := hex.EncodeToString(digest[:16])
 			id = fmt.Sprintf("%s-%s-%s-%s-%s", id[:8], id[8:12], id[12:16], id[16:20], id[20:])
-			options := codex.TurnOptions{Model: settings.Model, ReasoningEffort: settings.ReasoningEffort, ThreadPolicy: workspacecodex.LeadThreadPolicy(p.Slug, s.config.Workspace, instructions)}
+			policy, err := workspacecodex.CurrentLeadThreadPolicy(ctx, s.config.UserStateRoot, s.config.Workspace, p.Slug, summary.Codex.ThreadID, instructions)
+			if err != nil {
+				return err
+			}
+			options := codex.TurnOptions{Model: settings.Model, ReasoningEffort: settings.ReasoningEffort, ThreadPolicy: policy}
 			p, err = s.updateArchivePreparation(p, func(value *archivePreparation) {
 				value.Round++
 				value.MessageID = id

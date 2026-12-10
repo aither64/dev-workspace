@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -558,6 +559,10 @@ func (s *Server) acceptCreation(request creationRequest) (creationReceipt, error
 // Exact-owner installation must not retire or adopt an equal-content receipt.
 // Call with operationMu and, for preparations, both destination locks held.
 func (s *Server) installCreationLocked(request creationRequest, receiptID, expectedEpoch string, destinationLocked bool) (creationReceipt, error) {
+	if request.AutomaticGoals != nil && (request.Backend == "pi" || !s.codexAutomaticGoalsSupported()) {
+		return creationReceipt{}, errors.New("automatic goal preparation is unavailable")
+	}
+
 	if request.Backend == "pi" {
 		if request.Kind == "fork" {
 			return s.installPiForkLocked(request)
@@ -681,6 +686,13 @@ func sameCreationRequest(left, right creationRequest) bool {
 		return false
 	}
 	left.BrowserNotificationsEnabled, right.BrowserNotificationsEnabled = nil, nil
+	if (left.AutomaticGoals == nil) != (right.AutomaticGoals == nil) {
+		return false
+	}
+	if left.AutomaticGoals != nil && *left.AutomaticGoals != *right.AutomaticGoals {
+		return false
+	}
+	left.AutomaticGoals, right.AutomaticGoals = nil, nil
 	left.directTeam = nil
 	right.directTeam = nil
 	left.piForkSource, right.piForkSource = nil, nil
@@ -1379,6 +1391,9 @@ func (s *Server) initializeCreation(receipt *creationReceipt) error {
 		}
 		args = []string{"start", request.Slug, "--as-is", "--exclusive", "--no-attach", "--goal-file", file.Name(), "--json"}
 	}
+	if request.AutomaticGoals != nil {
+		args = append(args, "--automatic-goals", strconv.FormatBool(*request.AutomaticGoals))
+	}
 	if request.Sensitive {
 		args = append(args, "--sensitive")
 	}
@@ -1579,6 +1594,7 @@ func (s *Server) readCreationBinding(receipt creationReceipt) (bool, error) {
 		SourceThread           string                  `json:"source_thread"`
 		SourceFork             *teamruntime.SourceFork `json:"source_fork,omitempty"`
 		SourceIdentity         string                  `json:"source_identity"`
+		AutomaticGoals         *bool                   `json:"automatic_goals,omitempty"`
 		GoalSHA256             *string                 `json:"goal_sha256"`
 		Model                  string                  `json:"model"`
 		Effort                 string                  `json:"effort"`
@@ -1597,7 +1613,7 @@ func (s *Server) readCreationBinding(receipt creationReceipt) (bool, error) {
 	}
 	if !receipt.Validated || binding.Schema != receipt.Schema || binding.Workspace != s.config.Workspace || binding.Slug != receipt.Request.Slug || binding.Kind != kind ||
 		binding.ReceiptID != receipt.ReceiptID || binding.SourceThread != receipt.Request.SourceThreadID || binding.SourceIdentity != receipt.Request.SourceIdentity || !reflect.DeepEqual(binding.SourceFork, receipt.Request.SourceFork) ||
-		!goalMatches || binding.Model != receipt.Model || binding.Effort != receipt.Effort || binding.DeletionHistorySHA256 != receipt.DeletionHistorySHA256 {
+		!reflect.DeepEqual(binding.AutomaticGoals, receipt.Request.AutomaticGoals) || !goalMatches || binding.Model != receipt.Model || binding.Effort != receipt.Effort || binding.DeletionHistorySHA256 != receipt.DeletionHistorySHA256 {
 		return false, errors.New("creation binding does not match the recorded request")
 	}
 	if receipt.Schema == 2 {

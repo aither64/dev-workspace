@@ -198,7 +198,11 @@ func (n Native) Prepare(ctx context.Context, id Identity) (codex.TurnOptions, er
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return codex.TurnOptions{}, err
 	}
-	return codex.TurnOptions{ThreadPolicy: workspacecodex.LeadThreadPolicy(id.Slug, n.Workspace, instructions)}, nil
+	policy, err := workspacecodex.CurrentLeadThreadPolicy(ctx, n.StateRoot, n.Workspace, id.Slug, id.Thread, instructions)
+	if err != nil {
+		return codex.TurnOptions{}, err
+	}
+	return codex.TurnOptions{ThreadPolicy: policy}, nil
 }
 
 func (n Native) Send(ctx context.Context, m Message) (codex.SendReceipt, error) {

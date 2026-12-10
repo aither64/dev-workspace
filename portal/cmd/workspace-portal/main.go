@@ -139,6 +139,9 @@ func configuredCodexClient(socket, workspace string, history codex.HistoryReader
 			if roster != nil {
 				instructions = roster.LeadInstructions
 			}
+			if stateRoot != "" && summary.Codex.ThreadID != "" {
+				return workspacecodex.LeadThreadPolicyWithGoals(ctx, stateRoot, workspace, slug, summary.Codex.ThreadID, thread, instructions)
+			}
 			return workspacecodex.LeadThreadPolicy(slug, workspace, instructions), nil
 		}
 		if roster != nil {
@@ -212,8 +215,14 @@ func (runtime threadRuntime) environment() map[string]string {
 
 // Fork uses the existing inherited lock descriptor mechanism with its own
 // operation identity. Closing this duplicate never unlocks the parent's OFD.
-func inheritedForkParentLock(workspace, authorityDir, slug string) (*os.File, error) {
-	if os.Getenv("DEV_SESSION_LIFECYCLE_OPERATION") != "fork" || !session.ValidSlug(slug) || !canonicalAbsolutePath(workspace) {
+func inheritedForkParentLock(workspace, authorityDir, slug string, expectedOperation ...string) (*os.File, error) {
+	operation := "fork"
+	if len(expectedOperation) == 1 && expectedOperation[0] == "creation-goal-policy" {
+		operation = expectedOperation[0]
+	} else if len(expectedOperation) != 0 {
+		return nil, errors.New("unsupported parent lock purpose")
+	}
+	if os.Getenv("DEV_SESSION_LIFECYCLE_OPERATION") != operation || !session.ValidSlug(slug) || !canonicalAbsolutePath(workspace) {
 		return nil, errors.New("bound root fork requires its admitted parent")
 	}
 	fd, err := strconv.Atoi(os.Getenv("DEV_SESSION_LIFECYCLE_LOCK_FD"))
@@ -1617,17 +1626,18 @@ func threadCommand(args []string) error {
 	recoverCreating := flags.Bool("recover-creating", false, "reconcile a creating thread by working directory")
 	recoverArchived := flags.Bool("recover-archived", false, "restore the exact thread retained by revived tracking")
 	startUnmaterialized := flags.Bool("start-unmaterialized", false, "allow the first turn on a proven fresh thread")
+	automaticGoals := flags.String("automatic-goals", "", "private accepted creation goal preference")
 	force := flags.Bool("force", false, "interrupt an active thread before retiring it")
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
 	}
-	if command == "create" || command == "fork" || command == "ensure-initial" {
+	if command == "create" || command == "fork" || command == "ensure-initial" || command == "prepare-goal-policy" {
 		if err := maintenance.RequireAdmission(*userStateRoot, filepath.Join(*userStateRoot, "profile"), *workspace); err != nil {
 			return err
 		}
 	}
 	construct := newCodexClient
-	if command == "require-execution-idle" {
+	if command == "require-execution-idle" || command == "prepare-goal-policy" {
 		construct = newTransitionClient
 	}
 	client := construct(*socket, *workspace, *userStateRoot)
@@ -1916,6 +1926,16 @@ func threadCommand(args []string) error {
 			return errors.New("thread set-name requires --thread-id and --name")
 		}
 		return client.SetName(ctx, *threadID, *name)
+	case "prepare-goal-policy":
+		if !*requireRuntime || !runtime.complete() || (*automaticGoals != "true" && *automaticGoals != "false") || *threadID == "" {
+			return errors.New("goal preparation requires its accepted destination and frozen choice")
+		}
+		parent, err := inheritedForkParentLock(*workspace, *authorityDir, *sessionSlug, "creation-goal-policy")
+		if err != nil {
+			return err
+		}
+		defer parent.Close()
+		return prepareCreationGoalPolicy(ctx, client, runtime, *userStateRoot, *threadID, *automaticGoals == "true")
 	case "ensure-initial":
 		if *threadID == "" || *cwd == "" || *inputFile == "" {
 			return errors.New("thread ensure-initial requires --thread-id, --cwd and --input-file")

@@ -944,6 +944,9 @@ func (c *Client) retrySettingsBindingUnchanged(ctx context.Context, scope turnre
 	return err == nil && provider == binding.Provider
 }
 func (c *Client) Interrupt(ctx context.Context, thread string) error {
+	// Pending goal preferences fence new work, never this safety path. The
+	// resolver returns a disabled policy solely within this interrupt call.
+	ctx = context.WithValue(ctx, goalPolicySafetyKey{}, thread)
 	if err := maintenance.SuppressActive(ctx, c.RecoveryRoot, c.maintenanceProfile(), c.workspace, thread); err != nil {
 		return err
 	}

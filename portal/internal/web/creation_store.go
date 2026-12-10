@@ -45,6 +45,7 @@ type creationRequest struct {
 	PlanSHA256                  string                  `json:"planSha256,omitempty"`
 	PlanText                    string                  `json:"planText,omitempty"`
 	BrowserNotificationsEnabled *bool                   `json:"browserNotificationsEnabled,omitempty"`
+	AutomaticGoals              *bool                   `json:"automaticGoals,omitempty"`
 	// Team and CatalogDigest identify a schema-2 virtual receipt or a schema-3
 	// direct-thread receipt. Schema 3 retains its exact resolved roster below.
 	// Empty advanced model/effort fields remain absent via omitempty.
@@ -480,7 +481,7 @@ func validateCreationReceiptShape(raw map[string]json.RawMessage) error {
 	}
 	if schema == 1 {
 		requestAllowed := map[string]bool{}
-		for _, field := range []string{"kind", "slug", "goal", "model", "effort", "provider", "destinationSettings", "source", "sourceThreadId", "sourceFork", "sourceIdentity", "planTurnId", "planSha256", "planText", "team", "catalogDigest", "sensitive", "browserNotificationsEnabled"} {
+		for _, field := range []string{"kind", "slug", "goal", "model", "effort", "provider", "destinationSettings", "source", "sourceThreadId", "sourceFork", "sourceIdentity", "planTurnId", "planSha256", "planText", "team", "catalogDigest", "sensitive", "browserNotificationsEnabled", "automaticGoals"} {
 			requestAllowed[field] = true
 		}
 		for field := range request {
@@ -493,7 +494,7 @@ func validateCreationReceiptShape(raw map[string]json.RawMessage) error {
 				return fmt.Errorf("creation receipt request lacks %q", field)
 			}
 		}
-		if err := rejectCreationNulls(request, "kind", "slug", "goal", "model", "effort", "source", "sourceThreadId", "sourceIdentity", "planTurnId", "planSha256", "planText", "team", "catalogDigest", "browserNotificationsEnabled"); err != nil {
+		if err := rejectCreationNulls(request, "kind", "slug", "goal", "model", "effort", "source", "sourceThreadId", "sourceIdentity", "planTurnId", "planSha256", "planText", "team", "catalogDigest", "browserNotificationsEnabled", "automaticGoals"); err != nil {
 			return err
 		}
 		if _, ok := raw["agentTeamBinding"]; ok {
@@ -630,7 +631,7 @@ func validateManagedCreationRequestShape(request map[string]json.RawMessage) err
 	default:
 		return errors.New("schema-2 creation request has an invalid kind")
 	}
-	optional = append(optional, "browserNotificationsEnabled", "provider")
+	optional = append(optional, "browserNotificationsEnabled", "automaticGoals", "provider")
 	if kind == "plan" {
 		optional = append(optional, "destinationSettings")
 	}
@@ -887,6 +888,11 @@ func (s *Server) saveCreation(receipt creationReceipt) error {
 }
 
 func validateBrowserNotificationPreference(request map[string]json.RawMessage) error {
+	if raw, present := request["automaticGoals"]; present {
+		if string(bytes.TrimSpace(raw)) != "true" && string(bytes.TrimSpace(raw)) != "false" {
+			return errors.New("automatic goal preference must be a boolean")
+		}
+	}
 	if raw, present := request["browserNotificationsEnabled"]; present {
 		if string(bytes.TrimSpace(raw)) != "true" && string(bytes.TrimSpace(raw)) != "false" {
 			return errors.New("browser notification preference must be a boolean")

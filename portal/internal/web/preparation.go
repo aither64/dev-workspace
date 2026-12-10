@@ -238,7 +238,7 @@ func (s *Server) preparationStatusFromSnapshot(id string, snapshot preparationSt
 
 func preparationCreationRequest(record sessionPreparation) creationRequest {
 	input := record.Snapshot.Input
-	request := creationRequest{Backend: input.Backend, BrowserNotificationsEnabled: input.BrowserNotificationsEnabled, Kind: "new", Slug: record.Slug, Goal: record.Snapshot.Goal, Sensitive: input.Sensitive,
+	request := creationRequest{Backend: input.Backend, BrowserNotificationsEnabled: input.BrowserNotificationsEnabled, AutomaticGoals: input.AutomaticGoals, Kind: "new", Slug: record.Slug, Goal: record.Snapshot.Goal, Sensitive: input.Sensitive,
 		Model: strings.TrimSpace(input.Model.Value), Effort: strings.TrimSpace(input.Effort.Value), Provider: input.Provider}
 	if record.Snapshot.Preset != nil {
 		request.Team, request.CatalogDigest = record.Snapshot.Preset.ID, record.Snapshot.Preset.CatalogDigest
@@ -349,7 +349,7 @@ func preparationForm(r *http.Request) (string, preparationInput, error) {
 			return "", input, errors.New("duplicate session request field")
 		}
 		switch key {
-		case "backend", "piProviderDigest", "clientRequestId", "goal", "creation_date", "name", "uploadScope", "attachmentIds", "team", "catalogDigest", "model", "effort", "sensitive", "browserNotificationsEnabled", "provider":
+		case "backend", "piProviderDigest", "clientRequestId", "goal", "creation_date", "name", "uploadScope", "attachmentIds", "team", "catalogDigest", "model", "effort", "sensitive", "browserNotificationsEnabled", "automaticGoals", "provider":
 		default:
 			return "", input, errors.New("unknown session request field")
 		}
@@ -379,6 +379,13 @@ func preparationForm(r *http.Request) (string, preparationInput, error) {
 		}
 		enabled := value[0] == "true"
 		input.BrowserNotificationsEnabled = &enabled
+	}
+	if values, found := r.Form["automaticGoals"]; found {
+		if input.Backend != "" || len(values) != 1 || (values[0] != "true" && values[0] != "false") {
+			return "", input, errors.New("invalid automatic goal preference")
+		}
+		enabled := values[0] == "true"
+		input.AutomaticGoals = &enabled
 	}
 	return id, input, nil
 }

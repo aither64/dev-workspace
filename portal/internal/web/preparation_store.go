@@ -54,6 +54,7 @@ type preparationInput struct {
 	Model                       preparationValue `json:"model"`
 	Effort                      preparationValue `json:"effort"`
 	BrowserNotificationsEnabled *bool            `json:"browserNotificationsEnabled,omitempty"`
+	AutomaticGoals              *bool            `json:"automaticGoals,omitempty"`
 	Provider                    string           `json:"provider,omitempty"`
 }
 

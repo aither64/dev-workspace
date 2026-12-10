@@ -12,6 +12,28 @@ import (
 //go:embed runtime-contract.json
 var runtimeContractJSON []byte
 
+// DecodeCodexAutomaticGoals is additive package support, never session consent.
+// Absence keeps the exact predecessor registration; unknown values fail closed.
+func DecodeCodexAutomaticGoals(data []byte) (bool, error) {
+	var contract map[string]json.RawMessage
+	if err := DecodePiCreationJSON(data, &contract, 64<<10); err != nil {
+		return false, err
+	}
+	raw, present := contract["codexAutomaticGoals"]
+	if !present {
+		return false, nil
+	}
+	var policy int
+	if json.Unmarshal(raw, &policy) != nil || policy != 1 {
+		return false, fmt.Errorf("unsupported Codex automatic goal contract")
+	}
+	var reporting int
+	if json.Unmarshal(contract["workspaceReportingPolicy"], &reporting) != nil || reporting != 4 {
+		return false, fmt.Errorf("Codex automatic goals require reporting policy 4")
+	}
+	return true, nil
+}
+
 // PiTeamRecordsContract describes retained codec/transition support only. It
 // provides no native writer, runtime or tool capability.
 type PiTeamRecordsContract struct {

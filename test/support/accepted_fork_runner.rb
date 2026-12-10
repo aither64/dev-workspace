@@ -79,6 +79,12 @@ module AcceptedForkFixture
         AcceptedForkFixture.event(argv.include?('--recover-creating') ? 'native_recover' : 'native_start',
           slug: option(argv, '--session-slug'))
         output = JSON.generate('threadId' => 'thread-fork')
+      elsif argv[0, 3] == ['fixture-portal', 'thread', 'prepare-goal-policy']
+        slug, thread = %w[--session-slug --thread-id].map { |key| option(argv, key) }
+        manifest = YAML.safe_load(File.read(File.join(option(argv, '--workspace'), 'work', slug, 'portal.yml')))
+        raise DevSession::Error, 'goal policy preceded durable native acceptance' unless manifest.dig('codex', 'thread_id') == thread
+        AcceptedForkFixture.event('native_goal_policy', slug:, threadId: thread, enabled: option(argv, '--automatic-goals'))
+        raise DevSession::Error, 'fixture goal policy ACK lost' if ACCEPTED_FORK_CONFIG['failGoalPolicy']
       elsif argv[0, 3] == ['fixture-portal', 'thread', 'ensure-initial']
         AcceptedForkFixture.event('native_send', goal: File.read(option(argv, '--input-file')))
       elsif argv[0, 3] == ['fixture-portal', 'thread', 'require-materialized']

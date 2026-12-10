@@ -2038,10 +2038,15 @@ module DevWorkspaceHost
       contract = File.file?(path) ? JSON.parse(File.binread(path, 64 * 1024)) : {}
       policy = contract['workspaceReportingPolicy']
       return false unless [1, 2, 3, 4].include?(policy)
+      goal_policy = contract['codexAutomaticGoals']
+      return false if contract.key?('codexAutomaticGoals') &&
+                      (!goal_policy.is_a?(Integer) || goal_policy != 1)
+      return false if goal_policy == 1 && policy != 4
 
       tools = ['report_to_lead']
       tools << 'session_communication' if [2, 3, 4].include?(policy)
       tools << 'monitor_operation' if [3, 4].include?(policy)
+      tools << 'maintain_goal' if goal_policy == 1
       invocation = reporting_server_invocation(entry, package:)
       expected = [
         ['team_reporting.command', invocation.first], ['team_reporting.args', invocation.drop(1)],
@@ -2050,6 +2055,7 @@ module DevWorkspaceHost
       ]
       expected << ['team_reporting.tools.session_communication.approval_mode', 'approve'] if [2, 3, 4].include?(policy)
       expected << ['team_reporting.tools.monitor_operation.approval_mode', 'approve'] if [3, 4].include?(policy)
+      expected << ['team_reporting.tools.maintain_goal.approval_mode', 'approve'] if goal_policy == 1
       return false unless argv.length == expected.length * 2
 
       argv.each_slice(2).zip(expected).all? do |(flag, value), (key, wanted)|
@@ -2268,10 +2274,19 @@ module DevWorkspaceHost
       # both complete invocations so authority or tool-policy changes still
       # require the ordinary idle restart. Keep the actual launch marker intact.
       entry = marker.fetch('workspace')
-      reporting_startup_contract?(launch['package_root']) && reporting_startup_contract?(plan.package_root) &&
-        valid_reporting_registration_argv?(launch['argv'], entry, launch['package_root']) &&
-        valid_reporting_registration_argv?(plan.argv, entry, plan.package_root) &&
-        normalized_reporting_argv(launch['argv']) == normalized_reporting_argv(plan.argv)
+      return false unless reporting_startup_contract?(launch['package_root']) && reporting_startup_contract?(plan.package_root) &&
+                          valid_reporting_registration_argv?(launch['argv'], entry, launch['package_root']) &&
+                          valid_reporting_registration_argv?(plan.argv, entry, plan.package_root)
+
+      # Goal callbacks verify their own helper against the selected package.
+      # Preserve that authority check by cutting over even with the same Codex.
+      if launch['package_root'] != plan.package_root
+        return false if [launch['package_root'], plan.package_root].any? do |package|
+          contract = JSON.parse(File.binread(File.join(package, 'share/workspace-portal/runtime-contract.json'), 64 * 1024))
+          contract['codexAutomaticGoals'] == 1
+        end
+      end
+      normalized_reporting_argv(launch['argv']) == normalized_reporting_argv(plan.argv)
     end
 
     def marker_matches_plan?(entry, marker, codex, plan)

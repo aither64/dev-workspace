@@ -1080,6 +1080,7 @@ module DevSession
       lifecycle_operation_id: nil,
       creation_receipt_id: nil,
       creation_evidence: nil,
+      automatic_goals: nil,
       team: nil,
       team_binding: nil,
 	  team_preset: nil,
@@ -1102,7 +1103,7 @@ module DevSession
 	  direct_team = team_preset && load_direct_team_preset!(team_preset)
 	  receipt = creation_receipt_options(
         creation_receipt_id, creation_evidence,
-        expected_source:, expected_source_thread:, expected_source_identity:, team_binding:
+        expected_source:, expected_source_thread:, expected_source_identity:, team_binding:, automatic_goals:
       )
 	  if receipt && receipt['agent_team_binding'] && team_binding &&
 	     receipt['agent_team_binding'] != team_binding
@@ -1368,6 +1369,7 @@ module DevSession
                                 manifest.dig('creation', 'state') == 'creating' &&
                                 !manifest.dig('creation', 'initial_goal_sent')
           if recovering_creation
+            prepare_portal_goal_policy!(slug, persisted_thread, receipt) if persisted_thread
             if thread_id && !thread_id.empty? && thread_id != persisted_thread
               raise Error, "creating session authority does not match the manifest for #{slug}"
             end
@@ -1426,6 +1428,9 @@ module DevSession
           end
           if exclusive && run_codex && (thread_id.nil? || thread_id.empty?)
             raise Error, "unable to create a Codex thread for #{slug}"
+          end
+          if run_codex && thread_id && manifest.dig('creation', 'state') == 'creating'
+            prepare_portal_goal_policy!(slug, thread_id, receipt)
           end
           goal_pending = run_codex && thread_id && goal_file &&
                          !manifest.dig('creation', 'initial_goal_sent')
@@ -1674,7 +1679,7 @@ module DevSession
 
     def fork(
       source_input, destination_input, as_is:, json:, model: nil, effort: nil, provider: nil, sensitive: nil, member: nil,
-      creation_receipt_id: nil, creation_evidence: nil,
+      creation_receipt_id: nil, creation_evidence: nil, automatic_goals: nil,
       expected_source: nil, expected_source_thread: nil, expected_source_identity: nil
     )
       pi_destination = resolve_fork_destination_slug(destination_input, as_is:)
@@ -1696,7 +1701,7 @@ module DevSession
           rescue Error => lookup_error
             receipt = creation_receipt_options(
               creation_receipt_id, creation_evidence,
-              expected_source:, expected_source_thread:, expected_source_identity:
+              expected_source:, expected_source_thread:, expected_source_identity:, automatic_goals:
             )
             with_creation_lock(pi_destination) do
               with_slug_lock(pi_destination) do
@@ -1710,7 +1715,7 @@ module DevSession
         end
       end
       if source_binding
-        raise Error, 'Pi forks inherit saved settings; overrides are unavailable' if model || effort || provider || creation_receipt_id || creation_evidence || expected_source || expected_source_thread || expected_source_identity
+        raise Error, 'Pi forks inherit saved settings; overrides are unavailable' if model || effort || provider || creation_receipt_id || creation_evidence || !automatic_goals.nil? || expected_source || expected_source_thread || expected_source_identity
         destination_slug = resolve_fork_destination_slug(destination_input, as_is:)
         unless @portal_command && @codex_socket && @authority_dir == File.join(File.dirname(@codex_socket), 'authority')
           raise Error, 'Pi fork requires the registered portal socket'
@@ -1735,7 +1740,7 @@ module DevSession
       end
       receipt = creation_receipt_options(
         creation_receipt_id, creation_evidence,
-        expected_source:, expected_source_thread:, expected_source_identity:
+        expected_source:, expected_source_thread:, expected_source_identity:, automatic_goals:
       )
       preparation_started = creation_progress_begin('prepare')
       destination_slug = resolve_fork_destination_slug(destination_input, as_is:)
@@ -1902,6 +1907,7 @@ module DevSession
             end
           end
           if selected
+            prepare_portal_goal_policy!(destination_slug, manifest.dig('codex', 'thread_id'), receipt)
             terminal_started = creation_progress_begin('terminal')
             selected = ensure_managed_session!(destination_slug, session: selected)
             selected = reconcile_fork_terminal!(destination_slug, selected, fork_journal)
@@ -1940,6 +1946,7 @@ module DevSession
             write_portal_manifest(destination_slug, manifest)
             name_portal_thread(destination_slug, thread_id)
           end
+          prepare_portal_goal_policy!(destination_slug, thread_id, receipt)
           if @portal_command && codex_provenance_configured?
             require_portal_thread_materialized(destination_slug, thread_id)
           end
@@ -2018,6 +2025,7 @@ module DevSession
             raise Error, "incomplete fork has unexpected worktrees: #{destination_slug}"
           end
           require_current_codex_provenance!(destination_slug, manifest, thread_id)
+          prepare_portal_goal_policy!(destination_slug, thread_id, receipt)
           if @portal_command && codex_provenance_configured?
             require_portal_thread_materialized(destination_slug, thread_id)
           end
@@ -5256,7 +5264,13 @@ module DevSession
 
     # Private receipt metadata is additive: strict runtime and fork journals
     # remain readable by the preceding package generation.
-    def creation_receipt_options(id, evidence, expected_source:, expected_source_thread:, expected_source_identity:, team_binding: nil)
+    def creation_receipt_options(id, evidence, expected_source:, expected_source_thread:, expected_source_identity:, team_binding: nil, automatic_goals: nil)
+      unless automatic_goals.nil? || [true, false].include?(automatic_goals)
+        raise Error, 'automatic goal preference must be a boolean'
+      end
+      if !automatic_goals.nil? && (id.nil? || evidence.nil?)
+        raise Error, '--automatic-goals is private to an accepted portal creation receipt'
+      end
       values = [id, evidence, expected_source, expected_source_thread, expected_source_identity]
       return nil if values.all?(&:nil?)
       unless id.is_a?(String) && id.match?(/\A[0-9a-f]{64}\z/) &&
@@ -5289,7 +5303,7 @@ module DevSession
         'source' => expected_source, 'source_thread' => expected_source_thread,
         'source_identity' => expected_source_identity,
         'agent_team_binding' => team_binding,
-        'agent_team_binding_digest' => binding_digest
+        'agent_team_binding_digest' => binding_digest, 'automatic_goals' => automatic_goals
       }.compact
     end
 
@@ -5385,6 +5399,7 @@ module DevSession
         'goal_sha256' => goal && Digest::SHA256.hexdigest(goal),
         'model' => model, 'effort' => effort
       }
+      binding['automatic_goals'] = receipt['automatic_goals'] if receipt.key?('automatic_goals')
       binding['source_fork'] = receipt.fetch('source_fork') if receipt.key?('source_fork')
 	  if team_binding
 		binding['agent_team_binding'] = team_binding
@@ -5424,6 +5439,10 @@ module DevSession
              current['request']['slug'] == slug && current['deletionHistorySha256'].is_a?(String) &&
              current['deletionHistorySha256'].match?(/\A[0-9a-f]{64}\z/)
         raise Error, 'creation request is no longer current; start a new request'
+      end
+      unless current['request']['automaticGoals'] == receipt['automatic_goals'] &&
+             current['request'].key?('automaticGoals') == receipt.key?('automatic_goals')
+        raise Error, 'automatic goal preference does not match the accepted request'
       end
       unless valid_creation_provider?(current['request']) && current['request']['provider'] == provider
         raise Error, 'creation provider does not match the accepted request'
@@ -5482,12 +5501,13 @@ module DevSession
 	  allowed.concat(%w[planText destinationSettings]) if request['kind'] == 'plan'
 	  # An explicit lead override remains in the accepted browser request as
 	  # provenance. Its resolved, immutable values live in directTeam.
-      allowed.concat(%w[model effort provider sensitive browserNotificationsEnabled])
+      allowed.concat(%w[model effort provider sensitive browserNotificationsEnabled automaticGoals])
       unless required.any? && request.keys.all? { |key| allowed.include?(key) } &&
              (required - request.keys).empty? && request['slug'] == slug &&
              request['team'] == direct_team['id'] && request['catalogDigest'] == direct_team['catalogDigest'] &&
              (!request.key?('destinationSettings') || [true, false].include?(request['destinationSettings'])) &&
-             (!request.key?('browserNotificationsEnabled') || [true, false].include?(request['browserNotificationsEnabled']))
+             (!request.key?('browserNotificationsEnabled') || [true, false].include?(request['browserNotificationsEnabled'])) &&
+             (!request.key?('automaticGoals') || [true, false].include?(request['automaticGoals']))
         raise Error, 'direct team creation request is no longer current; start a new request'
       end
     end
@@ -5529,7 +5549,7 @@ module DevSession
       end
 
       common = %w[catalogDigest kind slug team]
-      optional = %w[model effort sensitive]
+      optional = %w[model effort sensitive automaticGoals]
       kind = request['kind']
       kind_required = if kind == 'new'
                         common + ['goal']
@@ -6529,6 +6549,29 @@ module DevSession
       @command_runner.capture(command)
     rescue CommandError => e
       @err.puts "warning: unable to name shared Codex thread: #{e.message}"
+    end
+
+    # The existing creation/fork owner has durably retained this exact native
+    # ID and owns EX. No initial input, terminal resume or ready publication may
+    # precede this checkpoint. The private portal choice is immutable in .request.
+    def prepare_portal_goal_policy!(slug, thread_id, receipt)
+      return unless @portal_command && codex_provenance_configured? && @workspace_state_root
+      lock = @held_slug_lock
+      unless lock && lock.fetch(:slug) == slug && lock.fetch(:mode) == File::LOCK_EX
+        raise Error, 'goal policy preparation requires the accepted destination owner'
+      end
+      file = lock.fetch(:file)
+      command = [*@portal_command, 'thread', 'prepare-goal-policy', '--thread-id', thread_id,
+                 '--user-state-root', @workspace_state_root, '--automatic-goals', (receipt&.fetch('automatic_goals', false) || false).to_s]
+      environment = session_environment(slug)
+      THREAD_ENV_ARGUMENTS.each do |name, argument|
+        command += [argument, environment.fetch(name)] if environment.key?(name)
+      end
+      command << '--require-runtime'
+      inherited = @env.merge('DEV_SESSION_LIFECYCLE_OPERATION' => 'creation-goal-policy',
+        'DEV_SESSION_LIFECYCLE_LOCK_FD' => file.fileno.to_s,
+        'DEV_SESSION_LIFECYCLE_LOCK_PATH' => lock.fetch(:path))
+      creation_capture(command, env: inherited, pass_fds: [file])
     end
 
     def send_portal_goal(slug, thread_id, goal_file, start_unmaterialized:)
@@ -12124,6 +12167,10 @@ module DevSession
     end
 
     def parse_creation_receipt_options(parser, opts)
+      parser.on('--automatic-goals BOOLEAN') do |value|
+        raise Error, 'automatic goal preference must be true or false' unless %w[true false].include?(value)
+        opts[:automatic_goals] = value == 'true'
+      end
       parser.on('--creation-receipt-id ID') { |value| opts[:creation_receipt_id] = value }
       parser.on('--creation-evidence FILE') { |value| opts[:creation_evidence] = value }
       parser.on('--expected-source SLUG') { |value| opts[:expected_source] = value }

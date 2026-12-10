@@ -758,11 +758,15 @@ class WorkspaceHostTest < Minitest::Test
       host.define_singleton_method(:registration_plan_for) do |entry, package: package_root|
         plan = super(entry, package:)
         if send(:reporting_startup_contract?, package)
+          contract = JSON.parse(File.read(File.join(package, 'share/workspace-portal/runtime-contract.json')))
+          tools = %w[report_to_lead session_communication monitor_operation]
+          tools << 'maintain_goal' if contract['codexAutomaticGoals'] == 1
           values = {'command' => File.join(package, 'bin/workspace-portal'),
             'args' => ['team-mcp', '--user-state-root', @state, '--workspace', entry.fetch('root'), '--host-profile', @profile],
-            'required' => true, 'enabled_tools' => %w[report_to_lead session_communication monitor_operation],
+            'required' => true, 'enabled_tools' => tools,
             'tools.report_to_lead.approval_mode' => 'approve', 'tools.session_communication.approval_mode' => 'approve',
             'tools.monitor_operation.approval_mode' => 'approve'}
+          values['tools.maintain_goal.approval_mode'] = 'approve' if tools.include?('maintain_goal')
           plan.argv = values.flat_map { |key, value| ['-c', "mcp_servers.team_reporting.#{key}=#{JSON.generate(value)}"] }
         end
         plan

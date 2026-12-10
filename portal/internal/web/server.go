@@ -29,6 +29,7 @@ import (
 
 	"github.com/aither64/codex-web/codex"
 	"github.com/aither64/codex-web/conversation"
+	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/agentteams"
 	"github.com/aither64/dev-workspace/portal/internal/cluster"
@@ -42,6 +43,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 	"github.com/aither64/dev-workspace/portal/internal/turnretry"
 	"github.com/aither64/dev-workspace/portal/internal/uploads"
+	"github.com/aither64/dev-workspace/portal/internal/userstate"
 	"github.com/aither64/dev-workspace/portal/internal/workspacecodex"
 	"github.com/microcosm-cc/bluemonday"
 	"github.com/yuin/goldmark"
@@ -268,61 +270,65 @@ type hostProfileIdentity struct {
 }
 
 type pageData struct {
-	TeamView                *teamManagementView
-	ForkAvailable           bool
-	ForkInheritsSettings    bool
-	PiCreation              *piCreationPage
-	SessionBackend          string
-	PiWorkflow              string
-	ConversationScope       string
-	HasConversation         bool
-	ConversationReady       bool
-	ConversationInteractive bool
-	ConversationHeld        bool
-	InitialRequest          string
-	Preparation             *preparationStatus
-	StyleNonce              string
-	BaseURL                 string
-	DisplayLabel            string
-	HostLabel               string
-	SSHHost                 string
-	CreationDate            string
-	IndexGeneratedAt        string
-	MaxMessageBytes         int
-	Error                   string
-	Active                  []session.Summary
-	Archived                []session.Summary
-	Session                 *session.Summary
-	Repositories            []repository.Status
-	RepositoryWarning       string
-	Clusters                []cluster.Status
-	ClusterCount            countSnapshot
-	Services                *serviceProjection
-	ServiceCount            countSnapshot
-	TeamCount               countSnapshot
-	Artifacts               []session.Artifact
-	PendingLifecycle        string
-	LifecycleOnly           bool
-	LifecycleTargetID       string
-	AgentTeams              *agentTeamsPage
-	TeamStatusError         string
-	DirectTeam              *teamruntime.Roster
-	TeamExecutionAccess     string
-	RemovedMembers          []teamruntime.Member
-	TeamPresets             []teamruntime.Preset
-	PiTeam                  *teamruntime.PiRoster
-	PiDerivedSolo           *PiDerivedSolo
-	PiTeamScope             string
-	TeamRoles               []teamRoleOption
-	TeamRoleDefaults        []teamRoleDefault
-	ReadyMembers            []teamruntime.Member
-	SelectedMember          string
-	SelectedThreadID        string
-	ConversationID          string
-	MemberNotice            string
-	Recovery                recoveryStatus
-	SourceFileAPI           string
-	ProviderOverviewJSON    string
+	TeamView                     *teamManagementView
+	ForkAvailable                bool
+	ForkInheritsSettings         bool
+	PiCreation                   *piCreationPage
+	SessionBackend               string
+	PiWorkflow                   string
+	ConversationScope            string
+	HasConversation              bool
+	CodexAutomaticGoalsSupported bool
+	GoalReadSupported            bool
+	GoalWriteSupported           bool
+	GoalPolicySupported          bool
+	ConversationReady            bool
+	ConversationInteractive      bool
+	ConversationHeld             bool
+	InitialRequest               string
+	Preparation                  *preparationStatus
+	StyleNonce                   string
+	BaseURL                      string
+	DisplayLabel                 string
+	HostLabel                    string
+	SSHHost                      string
+	CreationDate                 string
+	IndexGeneratedAt             string
+	MaxMessageBytes              int
+	Error                        string
+	Active                       []session.Summary
+	Archived                     []session.Summary
+	Session                      *session.Summary
+	Repositories                 []repository.Status
+	RepositoryWarning            string
+	Clusters                     []cluster.Status
+	ClusterCount                 countSnapshot
+	Services                     *serviceProjection
+	ServiceCount                 countSnapshot
+	TeamCount                    countSnapshot
+	Artifacts                    []session.Artifact
+	PendingLifecycle             string
+	LifecycleOnly                bool
+	LifecycleTargetID            string
+	AgentTeams                   *agentTeamsPage
+	TeamStatusError              string
+	DirectTeam                   *teamruntime.Roster
+	TeamExecutionAccess          string
+	RemovedMembers               []teamruntime.Member
+	TeamPresets                  []teamruntime.Preset
+	PiTeam                       *teamruntime.PiRoster
+	PiDerivedSolo                *PiDerivedSolo
+	PiTeamScope                  string
+	TeamRoles                    []teamRoleOption
+	TeamRoleDefaults             []teamRoleDefault
+	ReadyMembers                 []teamruntime.Member
+	SelectedMember               string
+	SelectedThreadID             string
+	ConversationID               string
+	MemberNotice                 string
+	Recovery                     recoveryStatus
+	SourceFileAPI                string
+	ProviderOverviewJSON         string
 }
 
 type teamRoleOption struct {
@@ -763,9 +769,10 @@ func (s *Server) reconcileThreadInstructions() {
 				}
 			}
 			attemptCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			err := s.config.Codex.ReconcileThreadInstructionsWithPolicy(
-				attemptCtx, threadID, workspacecodex.LeadThreadPolicy(slug, s.config.Workspace, leadInstructions),
-			)
+			policy, err := workspacecodex.CurrentLeadThreadPolicy(attemptCtx, s.config.UserStateRoot, s.config.Workspace, slug, threadID, leadInstructions)
+			if err == nil {
+				err = s.config.Codex.ReconcileThreadInstructionsWithPolicy(attemptCtx, threadID, policy)
+			}
 			cancel()
 			if err == nil {
 				delete(pending, slug)
@@ -790,7 +797,11 @@ func (s *Server) reconcileThreadInstructions() {
 // Each attempt resolves current from the logical pending origin. Runtime EX
 // spans legacy ownership reconstruction and the final team owner, which
 // stays held through native settings/resume and managed retry publication.
-func (s *Server) reconcileCurrentLeadInstructions(ctx context.Context, slug, originalRoot string, completed func()) error {
+func (s *Server) reconcileCurrentLeadInstructions(ctx context.Context, slug, originalRoot string, completed func(), goalChange ...*goalPolicyRequest) error {
+	if len(goalChange) > 1 {
+		return userstate.ErrGoalPolicyUnavailable
+	}
+	goalOnly := len(goalChange) == 1 && goalChange[0] != nil
 	client, ok := s.config.Codex.(interface {
 		ReconcileCurrentLeadInstructions(context.Context, codexproviders.ResolvedBinding, string, codex.ThreadPolicy) error
 	})
@@ -820,7 +831,7 @@ func (s *Server) reconcileCurrentLeadInstructions(ctx context.Context, slug, ori
 		return err
 	}
 	summary, err := session.Find(s.config.Workspace, slug)
-	if err != nil || summary.Archived || (summary.Schema != 6 && summary.Schema != 7) || summary.Codex.BindingSchema < 3 || summary.Codex.ThreadID != originalRoot || session.RequireRetainedReady(summary, s.config.CodexSocket) != nil {
+	if err != nil || summary.Archived || !goalOnly && ((summary.Schema != 6 && summary.Schema != 7) || summary.Codex.BindingSchema < 3) || summary.Codex.ThreadID != originalRoot || session.RequireRetainedReady(summary, s.config.CodexSocket) != nil {
 		return errors.New("current instruction origin is not ready")
 	}
 	if owner, err := session.PendingLifecycle(s.config.Workspace, slug); err != nil || owner != "" {
@@ -872,14 +883,20 @@ func (s *Server) reconcileCurrentLeadInstructions(ctx context.Context, slug, ori
 		return err
 	}
 	authority, err := session.LoadRuntimeAuthority(s.config.AuthorityDir, slug, s.config.Workspace)
-	if err != nil || authority.Schema != summary.Codex.BindingSchema || authority.State != "ready" {
+	if err != nil || !goalOnly && authority.Schema != summary.Codex.BindingSchema || authority.State != "ready" {
 		return errors.New("current instruction ready authority is unavailable")
 	}
 	if err := authority.VerifyTmux(ctx, s.config.Tmux); err != nil {
 		return err
 	}
 	current, err := service.Store.ResolveConversation(slug, originalRoot, "lead", originalRoot)
-	if err != nil || s.recoveryHeld(slug, current.ThreadID) {
+	if goalOnly {
+		current, err = workspacecodex.ResolveGoalPolicyLead(s.config.UserStateRoot, s.config.Workspace, slug, originalRoot, s.config.CodexSocket)
+		if err == nil && current.Key.Incarnation != authority.TmuxIdentity {
+			return errors.New("current goal runtime changed")
+		}
+	}
+	if err != nil || !goalOnly && s.recoveryHeld(slug, current.ThreadID) {
 		return errors.New("current instruction route is unavailable or held")
 	}
 	if s.config.VerifyThread == nil {
@@ -908,8 +925,19 @@ func (s *Server) reconcileCurrentLeadInstructions(ctx context.Context, slug, ori
 			return err
 		}
 	}
-	if err := client.ReconcileCurrentLeadInstructions(ctx, current, s.config.PackageRoot, workspacecodex.LeadThreadPolicy(slug, s.config.Workspace, leadInstructions)); err != nil {
-		return err
+	basePolicy := workspacecodex.LeadThreadPolicy(slug, s.config.Workspace, leadInstructions)
+	if goalOnly {
+		if err := s.applyGoalPolicyChange(ctx, current, basePolicy, goalChange[0]); err != nil {
+			return err
+		}
+	} else {
+		policy, err := workspacecodex.LeadThreadPolicyWithGoals(ctx, s.config.UserStateRoot, s.config.Workspace, slug, originalRoot, current.ThreadID, leadInstructions)
+		if err != nil {
+			return err
+		}
+		if err := client.ReconcileCurrentLeadInstructions(ctx, current, s.config.PackageRoot, policy); err != nil {
+			return err
+		}
 	}
 	completed()
 	return nil
@@ -1264,7 +1292,7 @@ func (s *Server) index(w http.ResponseWriter, _ *http.Request) {
 	data := pageData{
 		BaseURL: s.config.BaseURL, CreationDate: now.Format(time.DateOnly),
 		IndexGeneratedAt: now.Format(time.RFC3339Nano), MaxMessageBytes: session.MaxMessageBytes,
-		AgentTeams: s.agentTeamsPage(), PiCreation: s.piCreationPage(),
+		AgentTeams: s.agentTeamsPage(), PiCreation: s.piCreationPage(), CodexAutomaticGoalsSupported: s.codexAutomaticGoalsSupported(),
 	}
 	if !cached.created.IsZero() {
 		data.IndexGeneratedAt = cached.created.Format(time.RFC3339Nano)
@@ -1563,9 +1591,9 @@ func (s *Server) sessionPage(w http.ResponseWriter, r *http.Request, slug string
 	data := pageData{
 		BaseURL: s.config.BaseURL, Session: summary,
 		CreationDate: time.Now().Format(time.DateOnly), MaxMessageBytes: session.MaxMessageBytes,
-		LifecycleTargetID: lifecycleTargetID,
-		AgentTeams:        s.agentTeamsPage(),
-		TeamPresets:       s.directTeamPresets(),
+		LifecycleTargetID: lifecycleTargetID, CodexAutomaticGoalsSupported: s.codexAutomaticGoalsSupported(),
+		AgentTeams:  s.agentTeamsPage(),
+		TeamPresets: s.directTeamPresets(),
 	}
 	if pageBackend == agentbackend.Pi {
 		if err := s.configurePiSessionPage(r.Context(), &data, r.URL.Query()["member"]); err != nil {
@@ -1654,6 +1682,14 @@ func (s *Server) sessionPage(w http.ResponseWriter, r *http.Request, slug string
 	}
 	if pageBackend == agentbackend.Codex {
 		data.ProviderOverviewJSON = s.providerOverviewJSON(r.Context(), summary.Slug, summary.ObservationIdentity)
+		if data.SelectedMember == "" && data.SelectedThreadID != "" && !summary.Archived {
+			goals := s.codexGoalOperations(summary.Slug, summary.Codex.ThreadID, data.SelectedThreadID, summary.Interactive && !summary.ExecutionHeld, summary.Interactive)
+			data.GoalReadSupported, data.GoalWriteSupported = goals.GoalRead != nil, goals.GoalWrite != nil
+			_, data.GoalPolicySupported = s.config.Codex.(interface {
+				ReconcileCurrentLeadGoalPolicy(context.Context, codexproviders.ResolvedBinding, string, codex.ThreadPolicy) error
+			})
+			data.GoalPolicySupported = data.GoalPolicySupported && data.GoalReadSupported && s.codexAutomaticGoalsSupported()
+		}
 	}
 	s.render(w, "session", data)
 }
@@ -2274,7 +2310,7 @@ func (s *Server) sessionAPI(w http.ResponseWriter, r *http.Request) {
 		s.piRuntimeUpgradeAPI(w, r, parts[0])
 		return
 	}
-	if len(parts) == 2 && parts[1] == "retry-policy" {
+	if len(parts) == 2 && (parts[1] == "retry-policy" || parts[1] == "goal-policy") {
 		s.sessionAPIResolved(w, r, parts)
 		return
 	}
@@ -2393,11 +2429,11 @@ func legacyConversationPath(parts []string, method string) string {
 	if len(parts) == 2 {
 		allowed := map[string]map[string]bool{
 			http.MethodGet: {
-				"activity": true, "events": true, "pending": true, "provider": true, "queue": true, "thread": true, "retry": true, "models": true, "worker-provider": true,
+				"activity": true, "events": true, "pending": true, "provider": true, "queue": true, "thread": true, "retry": true, "models": true, "worker-provider": true, "goal": true,
 			},
 			http.MethodPost: {
 				"interrupt": true, "message": true, "message-ack": true,
-				"queue": true, "respond": true, "settings": true, "worker-provider": true,
+				"queue": true, "respond": true, "settings": true, "worker-provider": true, "goal": true,
 			},
 		}
 		if allowed[method][parts[1]] {
@@ -2442,6 +2478,10 @@ func (s *Server) sessionAPIForSummary(
 	}
 	if len(parts) == 2 && parts[1] == "retry-policy" {
 		s.retryPolicyAPI(w, r, summary)
+		return
+	}
+	if len(parts) == 2 && parts[1] == "goal-policy" {
+		s.goalPolicyAPI(w, r, summary)
 		return
 	}
 	if len(parts) == 2 && parts[1] == "attention" {
@@ -3011,6 +3051,7 @@ type implementPlanRequest struct {
 	Name                        string  `json:"name"`
 	CreationDate                string  `json:"creationDate"`
 	BrowserNotificationsEnabled *bool   `json:"browserNotificationsEnabled,omitempty"`
+	AutomaticGoals              *bool   `json:"automaticGoals,omitempty"`
 }
 
 func (s *Server) decodeImplementPlanRequest(w http.ResponseWriter, r *http.Request) (implementPlanRequest, bool) {
@@ -3071,7 +3112,7 @@ func (s *Server) implementPlanRequest(w http.ResponseWriter, r *http.Request, su
 		}
 
 		request := creationRequest{Provider: body.Provider, DestinationSettings: true,
-			BrowserNotificationsEnabled: body.BrowserNotificationsEnabled, Sensitive: body.Sensitive, Kind: "plan", Slug: destination, PlanTurnID: strings.TrimSpace(body.PlanTurnID),
+			BrowserNotificationsEnabled: body.BrowserNotificationsEnabled, AutomaticGoals: body.AutomaticGoals, Sensitive: body.Sensitive, Kind: "plan", Slug: destination, PlanTurnID: strings.TrimSpace(body.PlanTurnID),
 			PlanSHA256: strings.TrimSpace(body.PlanSHA256), PlanText: body.PlanText,
 		}
 		if body.Model != nil {
@@ -4087,6 +4128,7 @@ func (s *Server) forkSession(w http.ResponseWriter, r *http.Request, source *ses
 		ReasoningEffort             string `json:"reasoningEffort"`
 		Provider                    string `json:"provider,omitempty"`
 		BrowserNotificationsEnabled *bool  `json:"browserNotificationsEnabled,omitempty"`
+		AutomaticGoals              *bool  `json:"automaticGoals,omitempty"`
 	}
 	if !s.decodeJSON(w, r, &body) {
 		return
@@ -4129,7 +4171,7 @@ func (s *Server) forkSession(w http.ResponseWriter, r *http.Request, source *ses
 		return
 	}
 	receipt, err := s.acceptCreation(creationRequest{
-		BrowserNotificationsEnabled: body.BrowserNotificationsEnabled, Sensitive: body.Sensitive, Kind: "fork", Slug: body.CreationDate + "-" + body.Name,
+		BrowserNotificationsEnabled: body.BrowserNotificationsEnabled, AutomaticGoals: body.AutomaticGoals, Sensitive: body.Sensitive, Kind: "fork", Slug: body.CreationDate + "-" + body.Name,
 		Source: current.Slug, SourceThreadID: current.Codex.ThreadID, SourceIdentity: identity, SourceFork: capture,
 		Model: body.Model, Effort: body.ReasoningEffort, Provider: body.Provider,
 	})
@@ -4663,8 +4705,14 @@ func (s *Server) resolveConversationOnce(
 	if summary.Codex.BindingSchema >= 3 && s.activity != nil {
 		activity = boundActivityProvider{monitor: s.activity, conversationID: request.ID, thread: threadID}
 	}
+	var goals backend.Operations
+	if address == "" && !summary.Archived {
+		goals = s.codexGoalOperations(slug, summary.Codex.ThreadID, threadID, interactive && !held, capabilities.Interrupt)
+		capabilities.GoalRead, capabilities.GoalWrite = goals.GoalRead != nil, goals.GoalWrite != nil
+	}
 	failed = false
 	return conversation.Target{
+		GoalRead: goals.GoalRead, GoalWrite: goals.GoalWrite, Stop: goals.Stop,
 		Attachments:  attachments,
 		ModelCatalog: func(ctx context.Context) ([]codex.Model, error) { return s.modelsForWorker(ctx, slug, address) },
 		Client:       conversationClient, ThreadID: threadID, Directory: expectedCwd,
