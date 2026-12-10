@@ -35,7 +35,10 @@ responsible for interpreting chat consent: the approval reference is an audit
 record, not an automatic proof of natural-language authorization. The local
 operator is trusted, as elsewhere in dev-workspace; the CLI is an administrative
 interface. Browser mutations use the portal's authenticated, same-origin route.
-MCP calls bind the caller using native thread metadata and accept only leads.
+MCP calls bind the caller using native thread metadata and accept only the
+current lead. A provider switch keeps the session grant and routes subsequent
+delivery and replies through the new lead thread. Former leads and team members
+cannot use that grant as the caller.
 
 An active runtime-verified grant for the exact pair authorizes either lead to
 send or reply. The receiving lead does not need approval again in its own chat
@@ -73,7 +76,7 @@ Pi leads use the CLI; their runtime does not expose a native
 `session_communication` tool. Commands that change communication state for a Pi
 session go through the serving portal, which rechecks the source session, scope
 and package generation. The CLI preserves the supplied approval text and
-user-message reference. Forwarded Codex MCP calls retain their native root proof.
+user-message reference. Forwarded Codex MCP calls retain their current native caller proof.
 
 The equivalent operator CLI is:
 
@@ -105,7 +108,9 @@ open. A working lead receives a steer; an eligible idle lead starts a turn.
 Delivery retains the recipient's model, reasoning effort, collaboration mode,
 role instructions and current task. Stopped sessions, execution recovery holds,
 provider pauses, and user-input or approval waits hold delivery. Use the ordinary
-session resume or user-response controls to clear the hold.
+session resume or user-response controls to clear the hold. The status detail
+identifies the blocking condition and recovery action. Missing or inconsistent
+runtime state stays held until it can be verified; delivery retries automatically.
 
 Each message moves through `pending`, `held`, `submitting`, and `delivered`, or
 ends as `canceled`. Before native submission, the worker saves the exact envelope
@@ -125,7 +130,11 @@ it cannot recall an accepted message. An uncertain submission remains
 available for reconciliation even after revocation, without authorizing a new
 send.
 
-Grants bind both exact leads and their session directory identities. Pi identity
+Codex grants bind the stable original leads and their session directory
+identities; a provider switch within the same session preserves that identity.
+Receipt recovery checks the provider lineage while retaining the original
+message ID, envelope and options. An uncertain ancestor submission remains on
+receipt lookup and cannot be sent again to the current lead. Pi identity
 also includes the lead incarnation and native conversation ID. Archive and
 delete revoke grants before retiring the session. Revival, forks and reused
 slugs require new approval. Reapproval never revives canceled messages.

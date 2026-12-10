@@ -55,9 +55,9 @@ func IdentityFor(workspace, slug string, archived bool) (Identity, error) {
 	return Identity{slug, summary.Codex.ThreadID, incarnation}, err
 }
 
-// ResolveLead accepts only a unique retained root, never a team member or a
-// thread ID supplied as a tool argument.
-func ResolveLead(workspace, thread string) (Identity, error) {
+// ResolveLead authenticates a current native lead and returns its stable grant
+// identity. A former lead or a team member cannot act for the session.
+func ResolveLead(workspace, thread string, stateRoots ...string) (Identity, error) {
 	if thread == "" {
 		return Identity{}, errors.New("native caller thread is required")
 	}
@@ -67,7 +67,19 @@ func ResolveLead(workspace, thread string) (Identity, error) {
 	}
 	var found Identity
 	for _, summary := range summaries {
-		if summary.Codex.ThreadID == thread {
+		candidate := summary.Codex.ThreadID
+		if summary.Codex.BindingSchema >= 3 {
+			// Select with small authority records; fully resolve only a match.
+			authority, err := session.LoadRuntimeAuthority(filepath.Join(filepath.Dir(summary.Codex.SocketPath), "authority"), summary.Slug, workspace)
+			if err != nil || authority.CodexActiveThreadID != thread || len(stateRoots) != 1 {
+				continue
+			}
+			candidate, err = (Native{Workspace: workspace, StateRoot: stateRoots[0]}).CurrentLeadThread(Identity{Slug: summary.Slug, Thread: summary.Codex.ThreadID})
+			if err != nil {
+				return Identity{}, err
+			}
+		}
+		if candidate == thread {
 			if found.Thread != "" {
 				return Identity{}, errors.New("ambiguous calling lead")
 			}
@@ -81,6 +93,26 @@ func ResolveLead(workspace, thread string) (Identity, error) {
 		return Identity{}, errors.New("only a current session lead can communicate with other sessions")
 	}
 	return found, nil
+}
+
+// Grants retain their original session identity across provider forks. Runtime
+// locks keep the route stable during dispatch; resolving it grants no permission.
+func (n Native) CurrentLeadThread(id Identity) (string, error) {
+	store, err := teamruntime.NewStore(n.StateRoot, n.Workspace)
+	if err != nil {
+		return "", err
+	}
+	current, err := store.ResolveReadyConversation(id.Slug, id.Thread, "lead")
+	return current.ThreadID, err
+}
+
+// RequireCurrentCaller rechecks native caller metadata after session-lock waits.
+func (n Native) RequireCurrentCaller(id Identity, thread string) error {
+	current, err := n.CurrentLeadThread(id)
+	if err != nil || current != thread {
+		return errors.New("calling lead is no longer current")
+	}
+	return nil
 }
 
 func (n Native) Service() (Service, error) {
@@ -103,34 +135,53 @@ func (n Native) Service() (Service, error) {
 func (n Native) Ready(ctx context.Context, id Identity) (string, error) {
 	if n.Admission != nil {
 		if err := n.Admission(id); err != nil {
-			return "Recipient provider is paused or changing", nil
+			return "Recipient provider is paused or changing. Check its provider status; delivery will retry when the operation clears.", nil
 		}
 	}
 	authority, err := session.LoadRuntimeAuthority(n.AuthorityDir, id.Slug, n.Workspace)
 	if err != nil || authority.State != "ready" || authority.CodexThreadID != id.Thread || authority.CodexSocketPath != n.Socket {
-		return "Recipient is stopped or unavailable", nil
+		return "Recipient runtime is stopped or unavailable. Open the recipient session and resume it if execution is authorized.", nil
+	}
+	thread, err := n.CurrentLeadThread(id)
+	if err != nil {
+		return "Recipient lead binding cannot be verified. Check its provider operation; an operator must repair an inconsistent binding.", nil
 	}
 	recovery, err := (session.RecoveryStore{Root: n.StateRoot, Workspace: n.Workspace}).Load(id.Slug)
 	if err != nil {
-		return "Recipient execution is held", nil
+		if errors.Is(err, os.ErrNotExist) {
+			return "Recipient has no saved execution permission. Open the recipient session and use Resume if execution is authorized.", nil
+		}
+		return "Recipient execution permission cannot be read. An operator must repair recovery state; delivery will retry.", nil
 	}
 	epoch, err := session.SocketIdentity(n.Socket)
-	if err != nil || recovery.ThreadID != id.Thread || recovery.SocketPath != n.Socket || !recovery.Active(id.Thread, epoch) {
-		return "Recipient execution is held", nil
-	}
-	metadata, err := n.Client.ReadThreadMetadata(ctx, id.Thread, false)
-	if err != nil || metadata.ID != id.Thread || metadata.Cwd != filepath.Join(n.Workspace, "work", id.Slug) {
-		return "Recipient conversation identity cannot be verified", nil
-	}
-	activity, err := n.Client.ReadActivity(ctx, id.Thread)
 	if err != nil {
-		return "", err
+		return "Recipient runtime socket is unavailable. An operator must restore the runtime; delivery will retry.", nil
 	}
-	if activity.WaitReason == "userInput" || activity.WaitReason == "approval" {
-		return "Recipient is waiting for the user", nil
+	if recovery.ThreadID != id.Thread || recovery.SocketPath != n.Socket {
+		return "Recipient recovery identity does not match the session. An operator must repair recovery state; delivery remains held.", nil
+	}
+	if recovery.SocketIdentity != epoch {
+		return "Recipient execution permission belongs to an earlier runtime. Open the recipient session and use Resume if execution is authorized.", nil
+	}
+	if !recovery.Active(thread, epoch) {
+		return "Recipient lead execution is held. Open the recipient session and use Resume if execution is authorized; delivery will retry.", nil
+	}
+	metadata, err := n.Client.ReadThreadMetadata(ctx, thread, false)
+	if err != nil || metadata.ID != thread || metadata.Cwd != filepath.Join(n.Workspace, "work", id.Slug) {
+		return "Recipient conversation identity cannot be verified. An operator must check the current lead binding; delivery remains held.", nil
+	}
+	activity, err := n.Client.ReadActivity(ctx, thread)
+	if err != nil || activity.Stale || activity.ThreadID != thread {
+		return "Recipient activity is unavailable. Delivery will retry when fresh activity can be read.", nil
+	}
+	if activity.WaitReason == "userInput" {
+		return "Recipient is waiting for an answer. Respond in the recipient session; delivery will retry afterward.", nil
+	}
+	if activity.WaitReason == "approval" {
+		return "Recipient is waiting for approval. Approve or deny the request in the recipient session; delivery will retry afterward.", nil
 	}
 	if activity.CurrentState != "idle" && activity.CurrentState != "working" && activity.CurrentState != "waiting" {
-		return "Recipient activity is unavailable", nil
+		return "Recipient activity is unavailable. Delivery will retry when fresh activity can be read.", nil
 	}
 	return "", nil
 }
@@ -151,14 +202,30 @@ func (n Native) Prepare(ctx context.Context, id Identity) (codex.TurnOptions, er
 }
 
 func (n Native) Send(ctx context.Context, m Message) (codex.SendReceipt, error) {
-	return n.Client.SendWithOptions(ctx, m.To.Thread, m.Envelope, m.ID, "communication:"+m.GrantID, *m.Options)
+	thread, err := n.CurrentLeadThread(m.To)
+	if err != nil {
+		return codex.SendReceipt{}, err
+	}
+	return n.Client.SendWithOptions(ctx, thread, m.Envelope, m.ID, "communication:"+m.GrantID, *m.Options)
 }
 
 func (n Native) Reconcile(ctx context.Context, m Message) (codex.SendReceipt, bool, error) {
 	if m.Options == nil {
 		return codex.SendReceipt{}, false, errors.New("missing saved delivery options")
 	}
-	return n.Client.ReconcileSendWithOptions(ctx, m.To.Thread, m.Envelope, m.ID, "communication:"+m.GrantID, *m.Options)
+	store, err := teamruntime.NewStore(n.StateRoot, n.Workspace)
+	if err != nil {
+		return codex.SendReceipt{}, false, err
+	}
+	// Receipt lookup stays available after Stop/archive and during transitions.
+	// This history-only route grants no execution or resubmission permission.
+	current, err := store.ResolveHistoryConversation(m.To.Slug, m.To.Thread, "lead", m.To.Thread)
+	if err != nil {
+		return codex.SendReceipt{}, false, err
+	}
+	// The managed client finds the original owner across provider history and
+	// refuses to dispatch an unresolved ancestor reservation.
+	return n.Client.ReconcileSendWithOptions(ctx, current.ThreadID, m.Envelope, m.ID, "communication:"+m.GrantID, *m.Options)
 }
 
 func (n Native) CanSubmitOriginal(ctx context.Context, m Message) (bool, error) {
@@ -169,7 +236,11 @@ func (n Native) CanSubmitOriginal(ctx context.Context, m Message) (bool, error) 
 	if !ok || m.Options == nil || m.Envelope == "" {
 		return false, errors.New("original submission proof unavailable")
 	}
-	attempted, err := proof.SendAttemptedWithOptionsResumable(ctx, m.To.Thread, m.Envelope, m.ID, "communication:"+m.GrantID, *m.Options)
+	thread, err := n.CurrentLeadThread(m.To)
+	if err != nil {
+		return false, err
+	}
+	attempted, err := proof.SendAttemptedWithOptionsResumable(ctx, thread, m.Envelope, m.ID, "communication:"+m.GrantID, *m.Options)
 	if err != nil {
 		return false, err
 	}
@@ -179,7 +250,7 @@ func (n Native) CanSubmitOriginal(ctx context.Context, m Message) (bool, error) 
 	if !attempted {
 		return true, nil
 	}
-	prepared, err := proof.IsPreparedSendWithOptions(m.To.Thread, m.Envelope, m.ID, "communication:"+m.GrantID, *m.Options)
+	prepared, err := proof.IsPreparedSendWithOptions(thread, m.Envelope, m.ID, "communication:"+m.GrantID, *m.Options)
 	if canceled := ctx.Err(); canceled != nil {
 		return false, canceled
 	}

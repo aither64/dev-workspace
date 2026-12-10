@@ -17,7 +17,7 @@ import (
 
 // Administrative forwarding retains the source lead's identity and parent
 // invocation. A Unix socket/scope header is never native tool-origin proof.
-func forwardCommunication(ctx context.Context, workspace, stateRoot, authorityDir, socket, originText string, caller communication.EndpointRecord, request communication.Request, admission *communicationAdmission, output io.Writer) error {
+func forwardCommunication(ctx context.Context, workspace, stateRoot, authorityDir, socket, originText string, caller communication.EndpointRecord, request communication.Request, admission *communicationAdmission, output io.Writer, nativeCallers ...string) error {
 	if admission == nil {
 		return errors.New("communication parent invocation is required")
 	}
@@ -60,6 +60,9 @@ func forwardCommunication(ctx context.Context, workspace, stateRoot, authorityDi
 	forward.Header.Set("Content-Type", "application/json")
 	forward.Header.Set("Accept", "application/json")
 	forward.Header.Set("X-Workspace-Conversation-Scope", scope)
+	if len(nativeCallers) == 1 && nativeCallers[0] != "" {
+		forward.Header.Set("X-Workspace-Codex-Caller", nativeCallers[0])
+	}
 	if generation != "" {
 		forward.Header.Set("X-Workspace-Pi-Generation", generation)
 	}

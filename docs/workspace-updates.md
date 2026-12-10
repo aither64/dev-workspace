@@ -15,8 +15,10 @@ Policy 2 requires the observer-aware monitor response format. Policy 3 requires
 that the helper advertise `local` and `ci` monitor sources and verify caller
 ownership and start arguments before dispatch. The transitions from 1 to 2 and
 from 2 to 3 require a daemon restart even when the Codex executable and
-validated startup arguments are unchanged. Compatible updates within policy 3
-can keep the daemon running.
+validated startup arguments are unchanged. Policy 4 requires current-lead
+communication caller resolution after provider switches. Moving from policy 3 to 4 also requires a daemon/helper cutover; the
+reporting policy and stored state formats stay unchanged. Compatible updates
+within policy 4 can keep the daemon running.
 
 Start the ordinary switch from the selected source package. After cutover,
 verify the new launch marker, the serving helper executable, and monitor tool

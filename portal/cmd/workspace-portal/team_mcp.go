@@ -411,7 +411,7 @@ func (binding teamMCPBinding) communicate(ctx context.Context, raw, meta json.Ra
 	if err != nil {
 		return teamMCPToolResult("Native caller identity is required.", true)
 	}
-	caller, err := communication.ResolveLead(binding.workspace, thread)
+	caller, err := communication.ResolveLead(binding.workspace, thread, binding.stateRoot)
 	if err != nil {
 		return teamMCPToolResult("Only a current session lead can communicate with another session.", true)
 	}
@@ -420,12 +420,12 @@ func (binding teamMCPBinding) communicate(ctx context.Context, raw, meta json.Ra
 		return teamMCPToolResult("Invalid communication request.", true)
 	}
 	binding.slug = caller.Slug
-	binding.rootThreadID = caller.Thread
+	binding.rootThreadID = thread
 	binding.workDir = filepath.Join(binding.workspace, "work", caller.Slug)
 	invocation := binding.invocation("", "")
 	invocation.args = []string{"communication", request.Action, caller.Slug, "--as-is", "--request-stdin", "--json"}
-	// A lead has no member identity. Keep the native root binding in the host
-	// environment, where dev-session revalidates it before recording anything.
+	// A lead has no member identity. Carry the actual native caller, which may
+	// differ from the stable grant origin, for revalidation under runtime locks.
 	environment := []string{}
 	for _, entry := range invocation.environment {
 		if !strings.HasPrefix(entry, "DEV_SESSION_MEMBER_ADDRESS=") && !strings.HasPrefix(entry, "DEV_SESSION_EXPECTED_MEMBER_THREAD_ID=") {

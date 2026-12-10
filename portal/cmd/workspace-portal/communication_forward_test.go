@@ -41,7 +41,9 @@ func TestCommunicationForwardKeepsOwningScopeAndExactApproval(t *testing.T) {
 				id := communication.Identity{Slug: "source", Thread: "source-root", Incarnation: "source-observation"}
 				caller := communication.EndpointRecord{Codex: &id}
 				scope, generation := id.Incarnation, ""
+				nativeCaller := "current-source"
 				if backend == "pi" {
+					nativeCaller = ""
 					b := session.BackendBinding{Schema: 1, Backend: agentbackend.Pi, BackendContract: 1, Workspace: workspace, Slug: "source", SessionIncarnation: strings.Repeat("a", 64), CreationReceiptID: strings.Repeat("b", 64), Revision: 1, State: "creating", Conversations: []session.BackendConversation{{Address: "lead", Incarnation: strings.Repeat("c", 64), State: "creating"}}}
 					store := session.BackendBindingStore{Root: root, Workspace: workspace}
 					b, err = store.Create(ctx, b)
@@ -86,7 +88,7 @@ func TestCommunicationForwardKeepsOwningScopeAndExactApproval(t *testing.T) {
 				var count atomic.Int32
 				server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					count.Add(1)
-					if r.Method != "POST" || r.URL.Path != "/api/sessions/source/communication" || r.Header.Get("Origin") != "https://portal.fixture" || r.Header.Get("X-Workspace-Conversation-Scope") != scope || r.Header.Get("X-Workspace-Pi-Generation") != generation {
+					if r.Method != "POST" || r.URL.Path != "/api/sessions/source/communication" || r.Header.Get("Origin") != "https://portal.fixture" || r.Header.Get("X-Workspace-Conversation-Scope") != scope || r.Header.Get("X-Workspace-Pi-Generation") != generation || r.Header.Get("X-Workspace-Codex-Caller") != nativeCaller {
 						t.Error("forwarded source/origin changed")
 					}
 					var got communication.Request
@@ -116,7 +118,7 @@ func TestCommunicationForwardKeepsOwningScopeAndExactApproval(t *testing.T) {
 					admission.expire()
 				}
 				var output bytes.Buffer
-				err = forwardCommunication(ctx, workspace, root, authority, socket, "https://portal.fixture", caller, request, admission, &output)
+				err = forwardCommunication(ctx, workspace, root, authority, socket, "https://portal.fixture", caller, request, admission, &output, nativeCaller)
 				if (outcome == "ready") != (err == nil) {
 					t.Fatal(outcome, err)
 				}

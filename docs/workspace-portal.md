@@ -1232,6 +1232,13 @@ supported. Later policy-4 package-path changes preserve the existing equivalence
 optimization when authorities, tools and native caller contracts match. No
 roster, grant, message or receipt migration is required.
 
+Live-package policy 4 also resolves session communication through the current lead
+after a provider switch. Its tool arguments remain unchanged, but live-package
+policies 3 and 4 require separate helper launches. The ordinary transition replaces the
+helper through idle reconciliation or managed maintenance. Later compatible
+policy-4 package updates can preserve the native process. See
+[communication recovery](session-communication-upgrade.md#current-leads-after-provider-switches).
+
 `livePackageSwitchPolicy = 2` requires one ordinary daemon/helper cutover from
 policy 1, even with the same native executable and reporting-policy-3 arguments.
 The MCP helper keeps its compiled tool schema and acknowledgement decoder, so a

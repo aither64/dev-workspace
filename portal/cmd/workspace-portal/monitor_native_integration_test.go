@@ -1044,7 +1044,7 @@ func TestNativeMonitorOperation(t *testing.T) {
 		LivePolicy      int `json:"livePackageSwitchPolicy"`
 		ReportingPolicy int `json:"workspaceReportingPolicy"`
 	}
-	if err != nil || json.Unmarshal(contractBytes, &contract) != nil || contract.LivePolicy != 3 || contract.ReportingPolicy != 4 {
+	if err != nil || json.Unmarshal(contractBytes, &contract) != nil || contract.LivePolicy != 4 || contract.ReportingPolicy != 4 {
 		t.Fatalf("native monitor acceptance requires compiled monitor helper policy3/reporting4: %v", err)
 	}
 	version, err := exec.Command(native, "--version").Output()

@@ -62,7 +62,7 @@ func TestCommunicationPortalApprovalAndRevocationFromEitherSide(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	post := func(slug, body string) *httptest.ResponseRecorder {
+	post := func(slug, body string, nativeCaller ...string) *httptest.ResponseRecorder {
 		t.Helper()
 		summary, err := session.Find(s.config.Workspace, slug)
 		if err != nil {
@@ -74,6 +74,9 @@ func TestCommunicationPortalApprovalAndRevocationFromEitherSide(t *testing.T) {
 			t.Fatal(err)
 		}
 		r.Header.Set("X-Workspace-Conversation-Scope", identity.Incarnation)
+		if len(nativeCaller) == 1 {
+			r.Header.Set("X-Workspace-Codex-Caller", nativeCaller[0])
+		}
 		w := httptest.NewRecorder()
 		s.communicationAPI(w, r, summary)
 		return w
@@ -81,7 +84,10 @@ func TestCommunicationPortalApprovalAndRevocationFromEitherSide(t *testing.T) {
 	if w := post("a", `{"action":"send","peer":"b","message":"hello","messageId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`); w.Code != http.StatusConflict {
 		t.Fatalf("unapproved: %d %s", w.Code, w.Body)
 	}
-	if w := post("a", `{"action":"allow","peer":"b","approval":"  exact user approval; chat reference 17  "}`); w.Code != 200 || !strings.Contains(w.Body.String(), "  exact user approval; chat reference 17  ") {
+	if w := post("a", `{"action":"allow","peer":"b","approval":"user approved pair"}`, "former-a"); w.Code != http.StatusConflict {
+		t.Fatalf("former native caller: %d %s", w.Code, w.Body)
+	}
+	if w := post("a", `{"action":"allow","peer":"b","approval":"  exact user approval; chat reference 17  "}`, "lead-a"); w.Code != 200 || !strings.Contains(w.Body.String(), "  exact user approval; chat reference 17  ") {
 		t.Fatalf("allow: %d %s", w.Code, w.Body)
 	}
 	if w := post("b", `{"action":"send","peer":"a","message":"**hello** <script>alert(1)</script>","messageId":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}`); w.Code != 200 {
@@ -674,5 +680,31 @@ func TestCommunicationOriginalManagedDelivery(t *testing.T) {
 				t.Fatal("wrong native effect", f.wire.starts, f.wire.queues, f.wire.sendMethod)
 			}
 		})
+	}
+}
+
+// A managed client's embedded SDK cannot prove absence on provider ancestors.
+type communicationLineageProof struct {
+	communicationTestClient
+	managed, sdk bool
+}
+
+func (f *communicationLineageProof) SendAttemptedWithOptions(context.Context, string, string, string, string, codex.TurnOptions) (bool, error) {
+	f.managed = true
+	return false, errors.New("ancestor reservation remains uncertain")
+}
+func (f *communicationLineageProof) SendAttemptedWithOptionsResumable(context.Context, string, string, string, string, codex.TurnOptions) (bool, error) {
+	f.sdk = true
+	return false, nil
+}
+func (f *communicationLineageProof) IsPreparedSendWithOptions(string, string, string, string, codex.TurnOptions) (bool, error) {
+	return false, nil
+}
+func TestCommunicationPrefersManagedLineageProof(t *testing.T) {
+	f := &communicationLineageProof{}
+	client := communicationClient{NativeClient: f}
+	attempted, err := client.SendAttemptedWithOptionsResumable(context.Background(), "current", "original", "id", "communication:grant", codex.TurnOptions{})
+	if attempted || err == nil || !f.managed || f.sdk {
+		t.Fatal(attempted, err, f.managed, f.sdk)
 	}
 }

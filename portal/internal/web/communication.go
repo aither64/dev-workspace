@@ -3,13 +3,13 @@ package web
 import (
 	"context"
 	"errors"
-	"github.com/aither64/dev-workspace/portal/internal/piruntime"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/aither64/codex-web/codex"
 	"github.com/aither64/dev-workspace/portal/internal/communication"
+	"github.com/aither64/dev-workspace/portal/internal/piruntime"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 )
 
@@ -38,6 +38,13 @@ func (c communicationClient) ReadActivity(ctx context.Context, thread string) (c
 }
 
 func (c communicationClient) SendAttemptedWithOptionsResumable(ctx context.Context, thread, text, id, action string, options codex.TurnOptions) (bool, error) {
+	// Prefer the managed client's provider-lineage proof to its embedded SDK
+	// method, which only knows one native thread's receipt namespace.
+	if proof, ok := c.NativeClient.(interface {
+		SendAttemptedWithOptions(context.Context, string, string, string, string, codex.TurnOptions) (bool, error)
+	}); ok {
+		return proof.SendAttemptedWithOptions(ctx, thread, text, id, action, options)
+	}
 	proof, ok := c.NativeClient.(communication.NativeOriginalProof)
 	if !ok {
 		return false, errors.New("original submission proof unavailable")
@@ -99,6 +106,29 @@ func (s *Server) communicationAPI(w http.ResponseWriter, r *http.Request, summar
 	if err != nil {
 		s.writeError(w, r, http.StatusConflict, err.Error())
 		return
+	}
+	// The operator CLI carries native caller metadata separately from the stable
+	// grant scope. Recheck it inside the service's sorted session locks too.
+	callers := r.Header.Values("X-Workspace-Codex-Caller")
+	if len(callers) > 1 || len(callers) == 1 && (callers[0] == "" || caller.Codex == nil) {
+		s.writeError(w, r, http.StatusConflict, "Invalid communication caller.")
+		return
+	}
+	if len(callers) == 1 {
+		native := communication.Native{Workspace: s.config.Workspace, StateRoot: s.config.UserStateRoot}
+		if err := native.RequireCurrentCaller(*caller.Codex, callers[0]); err != nil {
+			s.writeError(w, r, http.StatusConflict, err.Error())
+			return
+		}
+		previous := service.AuthorizeEndpoint
+		service.AuthorizeEndpoint = func(ctx context.Context, endpoint communication.EndpointRecord) error {
+			if endpoint.Slug() == caller.Slug() {
+				if err := native.RequireCurrentCaller(*endpoint.Codex, callers[0]); err != nil {
+					return err
+				}
+			}
+			return previous(ctx, endpoint)
+		}
 	}
 	if r.Method == http.MethodGet {
 		if err := s.checkCommunicationSource(r, caller, false); err != nil {

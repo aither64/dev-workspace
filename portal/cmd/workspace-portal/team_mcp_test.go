@@ -72,7 +72,8 @@ func teamMCPFixture(t *testing.T) (teamMCPBinding, teamMCPDependencies, []string
 	return binding, deps, args
 }
 
-func TestTeamMCPReadyRevalidatesCurrentChildCaller(t *testing.T) {
+func currentChildMCPFixture(t *testing.T) (teamMCPBinding, string) {
+	t.Helper()
 	binding, _, _ := teamMCPFixture(t)
 	socket := threadCommandAppServer(t, func(conn *websocket.Conn) error {
 		if err := threadCommandHandshake(conn); err != nil {
@@ -127,6 +128,11 @@ func TestTeamMCPReadyRevalidatesCurrentChildCaller(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	return binding, socket
+}
+
+func TestTeamMCPReadyRevalidatesCurrentChildCaller(t *testing.T) {
+	binding, socket := currentChildMCPFixture(t)
 	for _, tc := range []struct {
 		name, caller, slug, address string
 		valid                       bool
@@ -154,7 +160,7 @@ func TestTeamMCPReadyRevalidatesCurrentChildCaller(t *testing.T) {
 			t.Fatalf("current policy target %s valid=%v: %v", target.thread, target.valid, err)
 		}
 	}
-	_, err = binding.store.Update(context.Background(), binding.slug, binding.rootThreadID, false, func(r *teamruntime.Roster) error {
+	_, err := binding.store.Update(context.Background(), binding.slug, binding.rootThreadID, false, func(r *teamruntime.Roster) error {
 		now := time.Now().UTC()
 		r.Members[0].RemovedAt = &now
 		r.Members[0].State = "removed"
@@ -608,5 +614,30 @@ func TestCommunicationMCPKeepsTypedMixedReplyReceipt(t *testing.T) {
 	result := teamMCPResult(t, teamMCPResponses(t, output.String())[0])
 	if result["isError"] != false || !strings.Contains(output.String(), "native-peer") || !strings.Contains(output.String(), "mixed reply") {
 		t.Fatal("mixed receipt lost/rejected", output.String(), diagnostics.String())
+	}
+}
+
+func TestCommunicationMCPUsesCurrentChildAndKeepsCallerProof(t *testing.T) {
+	binding, _ := currentChildMCPFixture(t)
+	mixedPiMCPFixture(t, binding)
+	binding.slug = ""
+	for _, caller := range []string{"current-lead", "lead-thread", "current-member", "member-thread", "unknown"} {
+		calls := 0
+		meta, _ := json.Marshal(map[string]string{"threadId": caller})
+		result := binding.communicate(context.Background(), json.RawMessage(`{"action":"list"}`), meta, func(_ context.Context, call teamMCPInvocation) error {
+			calls++
+			env := strings.Join(call.environment, "\n")
+			if !strings.Contains(env, "DEV_SESSION_EXPECTED_ROOT_THREAD_ID=current-lead") || strings.Contains(env, "DEV_SESSION_MEMBER_ADDRESS=") || strings.Contains(env, "DEV_SESSION_EXPECTED_MEMBER_THREAD_ID=") {
+				t.Fatal("current native caller proof lost", env)
+			}
+			if strings.Join(call.args, " ") != "communication list test-session --as-is --request-stdin --json" {
+				t.Fatal(call.args)
+			}
+			_, err := call.receipt.WriteString(`{"grants":[],"messages":[]}`)
+			return err
+		}).(map[string]any)
+		if result["isError"] != (caller != "current-lead") || (calls == 1) != (caller == "current-lead") {
+			t.Fatal(caller, result, calls)
+		}
 	}
 }

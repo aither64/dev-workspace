@@ -72,8 +72,16 @@ func communicationCommand(args []string) error {
 	if err != nil {
 		return err
 	}
-	if *expected != "" && (caller.Codex == nil || caller.Codex.Thread != *expected) {
+	if *expected != "" && (caller.Codex == nil || native.RequireCurrentCaller(*caller.Codex, *expected) != nil) {
 		return errors.New("calling lead identity changed")
+	}
+	if *expected != "" {
+		service.AuthorizeEndpoint = func(_ context.Context, endpoint communication.EndpointRecord) error {
+			if endpoint.Slug() == caller.Slug() {
+				return native.RequireCurrentCaller(*endpoint.Codex, *expected)
+			}
+			return nil
+		}
 	}
 	service.ResolveEndpoint = func(slug string) (communication.EndpointRecord, error) {
 		return communication.EndpointFor(*workspace, *state, slug, false)
@@ -102,7 +110,7 @@ func communicationCommand(args []string) error {
 			if err := admission.recheck(); err != nil {
 				return err
 			}
-			return forwardCommunication(ctx, *workspace, *state, *authority, *portalSocket, *portalOrigin, caller, request, admission, os.Stdout)
+			return forwardCommunication(ctx, *workspace, *state, *authority, *portalSocket, *portalOrigin, caller, request, admission, os.Stdout, *expected)
 		}
 	}
 	view, err := service.RunEndpoint(ctx, caller, request)

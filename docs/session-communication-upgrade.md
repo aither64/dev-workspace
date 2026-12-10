@@ -101,3 +101,26 @@ tool ceiling. A portal update does not replace retained workers. Pi leads that
 lack the trusted conversation binding need an ordinary eligible runtime upgrade
 before invoking the CLI from their conversation. Do not bypass holds or upgrade
 busy or unsettled workers.
+
+## Current leads after provider switches
+
+Live-package policy 4 resolves communication callers through the current lead
+binding. The tool arguments and stored communication schemas are unchanged.
+Delivery checks the current lead's execution permission and activity, while
+existing grants keep their original session identity.
+
+Updating the portal alone does not replace a running MCP helper. Moving from
+live-package policy 3 to 4 requires the ordinary daemon/helper cutover described in
+[workspace updates](workspace-updates.md). Use managed maintenance for active
+work and retain its original operation through recovery. After activation,
+verify live-package policy 4 in the actual native launch package and verify
+the serving helper executable. Later compatible policy-4 updates can preserve that helper.
+
+Existing held messages remain queued and retry with their original IDs. Inspect
+the recipient's current lead, recovery permission and the reported reason. A
+missing permission or permission from an earlier native runtime requires an
+authorized Resume. An unreadable record or inconsistent binding requires operator
+repair. Answer or resolve a pending approval in the recipient session before
+expecting delivery. Do not copy permission from the former lead, edit message
+records, or resend with a new ID. An older compatible worker can still read the
+state but may restore the original routing failure.

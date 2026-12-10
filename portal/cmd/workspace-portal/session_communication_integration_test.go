@@ -179,8 +179,8 @@ type communicationNativeRPC struct {
 func (c *communicationNativeRPC) ReadThreadMetadata(_ context.Context, thread string, _ bool) (codex.ThreadMetadata, error) {
 	return codex.ThreadMetadata{ID: thread, Cwd: filepath.Join(c.root, "work", c.ids[thread].Slug)}, nil
 }
-func (*communicationNativeRPC) ReadActivity(context.Context, string) (codex.ActivitySnapshot, error) {
-	return codex.ActivitySnapshot{CurrentState: "idle"}, nil
+func (*communicationNativeRPC) ReadActivity(_ context.Context, thread string) (codex.ActivitySnapshot, error) {
+	return codex.ActivitySnapshot{ThreadID: thread, CurrentState: "idle"}, nil
 }
 func (c *communicationNativeRPC) SendWithOptions(_ context.Context, thread, text, id, source string, options codex.TurnOptions) (codex.SendReceipt, error) {
 	c.calls = append(c.calls, communicationNativeCall{thread, text, id, source, options})
