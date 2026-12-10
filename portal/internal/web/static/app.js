@@ -882,15 +882,19 @@
     // selected thread's recovery proof without changing its native status.
     const unloadedIdle = transcript.status === "notLoaded" && verifiedIdle &&
       (turn || "") === (observedTurn || "");
-    const active = transcript.status === "active", idle = transcript.status === "idle" || unloadedIdle;
     const state = activity.currentState, status = activity.latestTurnStatus;
     const terminal = ["completed", "failed", "interrupted"].includes(status);
+    const completedTurn = terminal && turn && observedTurn === turn &&
+      Number.isFinite(activity.completedAtMs) && activity.completedAtMs > 0 &&
+      Number.isFinite(activity.observedAtMs) && activity.completedAtMs <= activity.observedAtMs;
+    // A failed native turn can leave systemError while fresh activity is idle.
+    // Keep that native error; this projection only supplies its finished timing.
+    const failedIdle = transcript.status === "systemError" && status === "failed" && completedTurn;
+    const active = transcript.status === "active", idle = transcript.status === "idle" || unloadedIdle || failedIdle;
     const activityActive = ["working", "waiting"].includes(state) && (!status || status === "inProgress") ||
       state === "unclassified" && status === "inProgress";
     const activityIdle = state === "idle" && (!status || terminal);
-    if (active && activityIdle && terminal && turn && observedTurn === turn &&
-        Number.isFinite(activity.completedAtMs) && activity.completedAtMs > 0 &&
-        Number.isFinite(activity.observedAtMs) && activity.completedAtMs <= activity.observedAtMs) {
+    if (active && activityIdle && completedTurn) {
       return {...unavailable, completion: [threadId, turn, activity.completedAtMs]};
     }
     if (!(active && activityActive || idle && activityIdle)) return unavailable;

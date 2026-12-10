@@ -678,6 +678,44 @@ test("coherent idle uses thirty seconds for both scheduling and local throttling
  }
 });
 
+test("failed native thread displays matching idle timing without clearing its error or hold",async(t)=>{
+ const h=activityPage();t.after(()=>h.context.pageReads.pause());
+ h.context.executionHeld=true;h.context.recoveryState="idle";h.context.dispatchReadReady=false;
+ const transcript={threadId:"thread-1",latestTurnId:"turn-1",status:"systemError"};
+ h.api.transcript(transcript);
+ const idle=h.snapshot({currentState:"idle",latestTurnStatus:"failed",completedAtMs:99000});
+ let reading=h.api.refresh(true);h.reads[0].resolve(idle);await reading;
+ assert.equal(h.visible()["codex-work-label"],"Idle");
+ assert.match(h.visible()["codex-work-elapsed"],/ idle$/);
+ assert.doesNotMatch(h.visible()["codex-duration"],/Update unavailable/);
+ assert.equal(h.context.latestThreadPayload.status,"systemError");
+ assert.equal(h.context.executionHeld,true);assert.equal(h.context.dispatchReadReady,false);
+ assert.equal([...h.timers.values()].at(-1).delay,30000);
+ h.api.transcript({...transcript,status:"active",latestTurnId:"turn-2"});
+ assert.equal(h.visible()["codex-work-label"],"Activity unavailable","previous failure cannot describe a new turn");
+ reading=h.api.refresh(true);h.reads[1].resolve(h.snapshot({currentTurnId:"turn-2"}));await reading;
+ assert.equal(h.visible()["codex-work-label"],"Working");
+});
+
+test("system error timing requires fresh matching failed-turn completion",()=>{
+ const {projectActivityDisplay}=require("./static/app.js");
+ const transcript={threadId:"thread-1",latestTurnId:"turn-1",status:"systemError"};
+ const activity={threadId:"thread-1",currentTurnId:"turn-1",currentState:"idle",
+  latestTurnStatus:"failed",completedAtMs:90,observedAtMs:100};
+ const input={threadId:"thread-1",transcript,activity,requestMs:10,timing:{stale:false,elapsed:0}};
+ assert.equal(projectActivityDisplay(input).available,true);
+ for(const change of [{currentTurnId:""},{currentTurnId:"other"},{threadId:"other"},
+  {latestTurnStatus:""},{latestTurnStatus:"completed"},{latestTurnStatus:"interrupted"},
+  {currentState:"working",latestTurnStatus:"inProgress"},{stale:true},
+  {completedAtMs:undefined},{completedAtMs:0},{completedAtMs:101},{observedAtMs:undefined}]){
+  assert.equal(projectActivityDisplay({...input,activity:{...activity,...change}}).available,false,JSON.stringify(change));
+ }
+ for(const change of [{transcript:{...transcript,latestTurnId:""}},{activityFailed:true},
+  {transcriptFailed:true},{current:false},{timing:{stale:true,elapsed:0}},{requestMs:16000}]){
+  assert.equal(projectActivityDisplay({...input,...change}).available,false,JSON.stringify(change));
+ }
+});
+
 test("unloaded idle recovery displays fresh timing without resuming execution",async(t)=>{
  for(const terminal of ["completed","failed","interrupted"]){
   const h=activityPage();t.after(()=>h.context.pageReads.pause());
