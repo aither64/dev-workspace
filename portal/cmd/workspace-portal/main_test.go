@@ -30,6 +30,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 	"github.com/aither64/dev-workspace/portal/internal/uploads"
+	"github.com/aither64/dev-workspace/portal/internal/userstate"
 	portalweb "github.com/aither64/dev-workspace/portal/internal/web"
 	"github.com/aither64/dev-workspace/portal/internal/workspacecodex"
 	"github.com/coder/websocket"
@@ -673,6 +674,7 @@ func TestBoundRootForkCLIJournalAndInheritedOwner(t *testing.T) {
 				destinationProvider = "pool"
 			}
 			var native atomic.Int32
+			var preparationResumes, policyInjections atomic.Int32
 			var authorityDir string
 			socket := threadCommandAppServer(t, func(conn *websocket.Conn) error {
 				if err := threadCommandHandshake(conn); err != nil {
@@ -688,10 +690,22 @@ func TestBoundRootForkCLIJournalAndInheritedOwner(t *testing.T) {
 					switch request["method"] {
 					case "thread/turns/list":
 						result["data"] = []any{}
+					case "thread/queue/list", "thread/goal/get":
+						if !strings.HasPrefix(fault, "browser-member") || params["threadId"] != "saved-child" {
+							return fmt.Errorf("goal preparation inspected another thread: %#v", request)
+						}
+						if request["method"] == "thread/queue/list" {
+							result["data"] = []any{}
+						} else {
+							result["goal"] = nil // This fork fixture has no copied native goal.
+						}
 					case "thread/fork":
 						native.Add(1)
 						parent, child, model := "current-root", "saved-child", "saved-model"
 						if params["threadId"] == "current-member" && strings.HasPrefix(fault, "browser-member") {
+							if preparationResumes.Load() != 1 || policyInjections.Load() != 1 {
+								return errors.New("member fork preceded root goal-policy preparation")
+							}
 							parent, child, model = "current-member", "saved-member", "member-model"
 						}
 						if params["threadId"] != parent || params["cwd"] != filepath.Join(workspace, "work", destination) || params["modelProvider"] != destinationProvider || params["model"] != model {
@@ -737,24 +751,52 @@ func TestBoundRootForkCLIJournalAndInheritedOwner(t *testing.T) {
 					case "thread/read":
 						id, _ := params["threadId"].(string)
 						if id == "saved-member" && strings.HasPrefix(fault, "browser-member") {
-							result["thread"] = map[string]any{"id": id, "cwd": filepath.Join(workspace, "work", destination), "forkedFromId": "current-member", "source": "vscode", "ephemeral": false, "historyMode": "paginated", "path": filepath.Join(stateRoot, "member-rollout.jsonl"), "preview": "", "status": map[string]any{"type": "idle"}, "turns": []any{}}
+							result["thread"] = map[string]any{"id": id, "cwd": filepath.Join(workspace, "work", destination), "forkedFromId": "current-member", "source": "vscode", "ephemeral": false, "historyMode": "paginated", "path": filepath.Join(stateRoot, "member-rollout.jsonl"), "model": "member-model", "modelProvider": destinationProvider, "reasoningEffort": "high", "preview": "", "status": map[string]any{"type": "idle"}, "turns": []any{}}
 							break
 						}
 						if id != "saved-child" {
 							return fmt.Errorf("known retry reselected source: %#v", params)
 						}
-						result["thread"] = map[string]any{"id": "saved-child", "cwd": filepath.Join(workspace, "work", destination), "forkedFromId": "current-root", "source": "vscode", "ephemeral": false}
-					case "thread/inject_items":
-						if !strings.HasPrefix(fault, "browser-member") || params["threadId"] != "saved-member" {
-							return fmt.Errorf("unexpected bootstrap %#v", params)
+						result["thread"] = map[string]any{"id": "saved-child", "cwd": filepath.Join(workspace, "work", destination), "forkedFromId": "current-root", "source": "vscode", "ephemeral": false, "path": filepath.Join(stateRoot, "root-rollout.jsonl"), "model": "saved-model", "modelProvider": destinationProvider, "reasoningEffort": "high", "status": map[string]any{"type": "idle"}}
+					case "thread/resume":
+						config, _ := params["config"].(map[string]any)
+						if !strings.HasPrefix(fault, "browser-member") || params["threadId"] != "saved-child" || params["cwd"] != filepath.Join(workspace, "work", destination) || params["model"] != "saved-model" || params["modelProvider"] != destinationProvider || config["model_reasoning_effort"] != "high" {
+							return fmt.Errorf("goal preparation changed accepted root/settings: %#v", params)
 						}
+						for _, field := range []string{"developerInstructions", "approvalPolicy", "sandbox"} {
+							if _, present := params[field]; present {
+								return fmt.Errorf("goal preparation replaced retained %s", field)
+							}
+						}
+						preparationResumes.Add(1)
+						result["modelProvider"] = destinationProvider
+						result["thread"] = map[string]any{"id": "saved-child", "cwd": filepath.Join(workspace, "work", destination)}
+					case "thread/inject_items":
 						items, ok := params["items"].([]any)
 						if !ok || len(items) != 1 {
 							return errors.New("invalid bootstrap item")
 						}
-						meta, _ := json.Marshal(map[string]any{"type": "session_meta", "payload": map[string]string{"id": "saved-member"}})
-						item, _ := json.Marshal(map[string]any{"type": "response_item", "payload": items[0]})
-						if err := os.WriteFile(filepath.Join(stateRoot, "member-rollout.jsonl"), append(append(meta, '\n'), append(item, '\n')...), 0600); err != nil {
+						if !strings.HasPrefix(fault, "browser-member") {
+							return fmt.Errorf("unexpected bootstrap %#v", params)
+						}
+						id, rollout, payload := "saved-member", "member-rollout.jsonl", items[0]
+						if params["threadId"] == "saved-child" {
+							// Root policy is retained; the member's original raw bootstrap
+							// below remains a separate exact-history materialization.
+							text := workspacecodex.GoalPolicyInstructions(userstate.GoalPolicyScope{Workspace: workspace, Slug: destination, Root: "saved-child", Thread: "saved-child"}, false)
+							developer := map[string]any{"type": "message", "role": "developer", "content": []any{map[string]any{"type": "input_text", "text": text}}}
+							expected := map[string]any{"item": developer, "retention": "alwaysInThread"}
+							if preparationResumes.Load() != 1 || !reflect.DeepEqual(items[0], expected) {
+								return fmt.Errorf("root preparation did not retain exact default-off policy: %#v", params)
+							}
+							policyInjections.Add(1)
+							id, rollout, payload = "saved-child", "root-rollout.jsonl", developer
+						} else if params["threadId"] != "saved-member" {
+							return fmt.Errorf("unexpected bootstrap %#v", params)
+						}
+						meta, _ := json.Marshal(map[string]any{"type": "session_meta", "payload": map[string]string{"id": id}})
+						item, _ := json.Marshal(map[string]any{"type": "response_item", "payload": payload})
+						if err := os.WriteFile(filepath.Join(stateRoot, rollout), append(append(meta, '\n'), append(item, '\n')...), 0600); err != nil {
 							return err
 						}
 					case "thread/name/set":
@@ -1028,6 +1070,9 @@ func TestBoundRootForkCLIJournalAndInheritedOwner(t *testing.T) {
 					t.Fatal("browser fork count", native.Load(), want)
 				}
 				if strings.HasPrefix(fault, "browser-member") {
+					if preparationResumes.Load() != 1 || policyInjections.Load() != 1 {
+						t.Fatal("root goal-policy checkpoint count", preparationResumes.Load(), policyInjections.Load())
+					}
 					checks, err := os.ReadFile(filepath.Join(stateRoot, "parent-checks"))
 					if err != nil || string(checks) != "root\nteam\n" {
 						t.Fatal("team child did not preserve parent OFD", string(checks), err)

@@ -18,6 +18,8 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
+	"github.com/aither64/dev-workspace/portal/internal/userstate"
+	"github.com/aither64/dev-workspace/portal/internal/workspacecodex"
 )
 
 type nativeFixture struct {
@@ -277,6 +279,62 @@ func boundCommunicationFixture(t *testing.T) (Native, Identity, *nativeFixture, 
 	}
 	client := &nativeFixture{metadata: codex.ThreadMetadata{ID: "current", Cwd: filepath.Join(root, "work", "receiver")}, activity: codex.ActivitySnapshot{ThreadID: "current", CurrentState: "idle"}}
 	return Native{Workspace: root, StateRoot: root, AuthorityDir: authorityDir, Socket: socket, Client: client}, id, client, recovery
+}
+
+func TestNativePrepareCurrentLeadGoalPolicy(t *testing.T) {
+	n, receiver, client, _ := boundCommunicationFixture(t)
+	ctx := context.Background()
+	store, err := teamruntime.NewStore(n.StateRoot, n.Workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const role = "Keep this retained recipient role."
+	if _, err := store.Update(ctx, receiver.Slug, receiver.Thread, true, func(r *teamruntime.Roster) error {
+		r.PresetID, r.CatalogDigest, r.TeamDigest = "solo", strings.Repeat("a", 64), strings.Repeat("b", 64)
+		r.LeadModel, r.LeadEffort, r.LeadInstructions = "retained-model", "xhigh", role
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Communication keeps the original grant identity; goal permission belongs
+	// to its exact current native lead and durable provider-binding incarnation.
+	scope, err := workspacecodex.GoalPolicyScope(n.Workspace, receiver.Slug, receiver.Thread, "current", n.StateRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policies := userstate.GoalPolicyStore{Root: n.StateRoot, Workspace: n.Workspace}
+	base := workspacecodex.LeadThreadPolicy(receiver.Slug, n.Workspace, role)
+	for _, tc := range []struct {
+		name             string
+		enabled, pending bool
+		instruction      string
+	}{
+		{"enabled", true, false, "Automatic goal maintenance is enabled for this exact session lead."},
+		{"off", false, false, "Automatic goal maintenance is disabled for this session lead."},
+		{"pending", true, true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := policies.Save(userstate.GoalPolicy{Schema: 1, Scope: scope, Enabled: tc.enabled, Pending: tc.pending}); err != nil {
+				t.Fatal(err)
+			}
+			options, err := n.Prepare(ctx, receiver)
+			if tc.pending {
+				if !errors.Is(err, userstate.ErrGoalPolicyPending) {
+					t.Fatal("pending current-lead policy admitted communication", options, err)
+				}
+				return
+			}
+			if err != nil || !strings.Contains(options.ThreadPolicy.DeveloperInstructions, tc.instruction) || !strings.Contains(options.ThreadPolicy.DeveloperInstructions, role) {
+				t.Fatal("current native lead setting or retained role missing", options, err)
+			}
+			if options.Model != "" || options.ReasoningEffort != "" || options.ThreadPolicy.Sandbox != base.Sandbox || options.ThreadPolicy.ApprovalPolicy != base.ApprovalPolicy || options.ThreadPolicy.MCPServer != base.MCPServer {
+				t.Fatal("goal preparation replaced retained settings or access", options)
+			}
+		})
+	}
+	if len(client.reads) != 0 || len(client.sends) != 0 || len(client.reconciles) != 0 {
+		t.Fatal("policy preparation touched native execution or receipts", client)
+	}
 }
 
 func TestNativeCurrentLeadKeepsGrantAndQueuedDelivery(t *testing.T) {

@@ -95,8 +95,11 @@ func coordinationNotify(args []string) error {
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		options := codex.TurnOptions{Model: settings.Model, ReasoningEffort: settings.ReasoningEffort,
-			ThreadPolicy: workspacecodex.LeadThreadPolicy(request.Slug, request.Workspace, instructions)}
+		policy, err := workspacecodex.CurrentLeadThreadPolicy(ctx, request.StateRoot, request.Workspace, request.Slug, request.Thread, instructions)
+		if err != nil {
+			return err
+		}
+		options := codex.TurnOptions{Model: settings.Model, ReasoningEffort: settings.ReasoningEffort, ThreadPolicy: policy}
 		return json.NewEncoder(os.Stdout).Encode(map[string]any{"schema": 1, "options": options})
 	}
 	if request.Action != "send" || request.Options == nil || request.MessageID == "" || request.Text == "" || request.ActionContext == "" {

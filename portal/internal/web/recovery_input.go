@@ -156,6 +156,29 @@ func (c recoveryConversationClient) sendCold(ctx context.Context, text, id, acti
 	if settings.RequestID != "" && (settings.RequestID != id || (requestedMode != "" && requestedMode != settings.Mode)) {
 		return codex.SendReceipt{}, unsentRecovery(errors.New("Recover the pending original input before changing its request or mode."))
 	}
+	// An existing bound input must retain its exact never-submitted proof even
+	// when policy currently refuses new work. Pending cannot make it known-unsent.
+	checkPrepared := func() error {
+		prepared, err := client.IsPreparedSendWithOptions(c.thread, text, id, action, options)
+		if err != nil {
+			return err
+		}
+		if !prepared {
+			return &codex.UnknownSendOutcomeError{Err: errors.New("The original attempt is not proven unsent; recover its receipt before trying again.")}
+		}
+		return nil
+	}
+	if settings.RequestID != "" {
+		if err := checkPrepared(); err != nil {
+			return codex.SendReceipt{}, err
+		}
+	}
+	// This local policy read grants no execution and must precede any NEW input
+	// preparation or deferred settings. Keep the final loadRecovery recheck and
+	// the original options; policy here is admission, not a new options owner.
+	if _, err := s.recoveryPolicy(c.slug, c.root, c.address); err != nil {
+		return codex.SendReceipt{}, unsentRecovery(err)
+	}
 	if settings.RequestID == "" {
 		if err := client.PrepareSendWithOptions(c.thread, text, id, action, false, options); err != nil {
 			return codex.SendReceipt{}, err
@@ -163,12 +186,8 @@ func (c recoveryConversationClient) sendCold(ctx context.Context, text, id, acti
 	}
 	// A bound original can cross epochs only with its existing exact prepared
 	// proof. Never recreate a missing preparation to justify that rebind.
-	prepared, err := client.IsPreparedSendWithOptions(c.thread, text, id, action, options)
-	if err != nil {
+	if err := checkPrepared(); err != nil {
 		return codex.SendReceipt{}, err
-	}
-	if !prepared {
-		return codex.SendReceipt{}, &codex.UnknownSendOutcomeError{Err: errors.New("The original attempt is not proven unsent; recover its receipt before trying again.")}
 	}
 	summary, err := session.Find(s.config.Workspace, c.slug)
 	if err != nil || summary.Codex.ThreadID != c.root {

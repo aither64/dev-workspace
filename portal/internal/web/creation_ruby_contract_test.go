@@ -29,7 +29,7 @@ func TestCreationReceiptRubyInitializerContract(t *testing.T) {
 						Attempt: 1, State: "failed", Phase: "Initializing", StartedAt: now, UpdatedAt: now,
 						Validated: true, Goal: "Accepted request", Model: "model-1", Effort: "high",
 						Request: creationRequest{Kind: kind, Slug: "2026-10-19-ruby-contract", Provider: provider,
-							BrowserNotificationsEnabled: &notifications}}
+							BrowserNotificationsEnabled: &notifications, AutomaticGoals: &notifications}}
 					if kind == "new" {
 						receipt.Request.Goal = receipt.Goal
 					} else {
@@ -59,7 +59,7 @@ runner = DevSession::Runner.new(workspace: current.fetch('workspace'),
   env: {'DEV_WORKSPACES_STATE' => ARGV.fetch(3)})
 receipt = runner.send(:creation_receipt_options, current.fetch('receiptId'), ARGV.fetch(2),
   expected_source: request['source'], expected_source_thread: request['sourceThreadId'],
-  expected_source_identity: request['sourceIdentity'])
+  expected_source_identity: request['sourceIdentity'], automatic_goals: request['automaticGoals'])
 runner.send(:prepare_portal_creation_receipt!, receipt, request.fetch('slug'),
   request.fetch('kind') == 'fork' ? 'fork' : 'start',
   goal: request.fetch('kind') == 'fork' ? nil : current.fetch('goal'),

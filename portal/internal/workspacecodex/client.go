@@ -20,6 +20,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
 	"github.com/aither64/dev-workspace/portal/internal/creationprogress"
 	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/userstate"
 )
 
 const threadSourceKind = "vscode"
@@ -303,7 +304,9 @@ type currentLeadInstructionsKey struct{}
 
 func (c *Client) validateCurrentLeadInstructions(ctx context.Context, proof currentLeadInstructions) error {
 	current, key := proof.Current, proof.Current.Key
-	if key.Workspace != c.workspace || !session.ValidSlug(key.Slug) || key.Member != "lead" || key.OriginalThreadID != key.RootThreadID || key.RootThreadID == "" || current.Socket != c.socket || current.ThreadID == "" || current.Revision == 0 || !c.RetryAvailable() {
+	refresh, goalOnly := ctx.Value(goalPolicyRefreshKey{}).(userstate.GoalPolicyScope)
+	goalOnly = goalOnly && refresh.Workspace == c.workspace && refresh.Slug == key.Slug && refresh.Root == key.RootThreadID && refresh.Thread == current.ThreadID
+	if key.Workspace != c.workspace || !session.ValidSlug(key.Slug) || key.Member != "lead" || key.OriginalThreadID != key.RootThreadID || key.RootThreadID == "" || current.Socket != c.socket || current.ThreadID == "" || current.Revision == 0 && !goalOnly || !c.RetryAvailable() {
 		return errors.New("current instruction purpose is incomplete")
 	}
 	if err := c.maintenanceAdmission(); err != nil {
@@ -319,27 +322,34 @@ func (c *Client) validateCurrentLeadInstructions(ctx context.Context, proof curr
 		return errors.New("current instruction package cannot admit bindings")
 	}
 	summary, err := session.Find(c.workspace, key.Slug)
-	if err != nil || summary.Archived || (summary.Schema != 6 && summary.Schema != 7) || summary.Codex.BindingSchema < 3 || summary.Codex.ThreadID != key.RootThreadID || session.RequireRetainedReady(summary, c.socket) != nil {
+	if err != nil || summary.Archived || !goalOnly && ((summary.Schema != 6 && summary.Schema != 7) || summary.Codex.BindingSchema < 3) || summary.Codex.ThreadID != key.RootThreadID || session.RequireRetainedReady(summary, c.socket) != nil {
 		return errors.New("current instruction origin changed")
 	}
 	if owner, err := session.PendingLifecycle(c.workspace, key.Slug); err != nil || owner != "" {
 		return errors.New("current instruction has an unfinished lifecycle")
 	}
-	catalog, err := codexproviders.ReadCatalog(codexproviders.CatalogPath())
-	if err != nil {
-		return err
-	}
-	state, err := codexproviders.ReadBindingState(c.RecoveryRoot, filepath.Base(filepath.Dir(c.socket)), c.workspace, c.socket, catalog)
-	if err != nil || state.BlocksSession(key.Slug, key.RootThreadID) {
-		return errors.New("current instruction binding is unavailable or fenced")
-	}
-	authority, err := session.LoadRuntimeAuthority(filepath.Join(filepath.Dir(c.socket), "authority"), key.Slug, c.workspace)
-	if err != nil || authority.Schema != summary.Codex.BindingSchema {
-		return errors.New("current instruction requires ready binding authority")
-	}
-	again, err := authority.ResolveCodexBinding(summary, state, "lead", key.RootThreadID, true)
-	if err != nil || again != current {
-		return errors.New("current instruction route changed")
+	if goalOnly {
+		again, err := ResolveGoalPolicyLead(c.RecoveryRoot, c.workspace, key.Slug, key.RootThreadID, c.socket)
+		if err != nil || again != current {
+			return errors.New("current goal route changed")
+		}
+	} else {
+		catalog, err := codexproviders.ReadCatalog(codexproviders.CatalogPath())
+		if err != nil {
+			return err
+		}
+		state, err := codexproviders.ReadBindingState(c.RecoveryRoot, filepath.Base(filepath.Dir(c.socket)), c.workspace, c.socket, catalog)
+		if err != nil || state.BlocksSession(key.Slug, key.RootThreadID) {
+			return errors.New("current instruction binding is unavailable or fenced")
+		}
+		authority, err := session.LoadRuntimeAuthority(filepath.Join(filepath.Dir(c.socket), "authority"), key.Slug, c.workspace)
+		if err != nil || authority.Schema != summary.Codex.BindingSchema {
+			return errors.New("current instruction requires ready binding authority")
+		}
+		again, err := authority.ResolveCodexBinding(summary, state, "lead", key.RootThreadID, true)
+		if err != nil || again != current {
+			return errors.New("current instruction route changed")
+		}
 	}
 	policy, err := c.RetryPolicyResolver(ctx, current.ThreadID)
 	if err != nil || !reflect.DeepEqual(policy, proof.Policy) {

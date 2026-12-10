@@ -4,8 +4,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/aither64/dev-workspace/portal/internal/session"
 )
 
 const RegistrationPolicyVersion = 1
@@ -78,6 +81,16 @@ func (plan RegistrationPlan) WithWorkspaceReporting(packageRoot, stateRoot, work
 			return RegistrationPlan{}, errors.New("reporting registration requires canonical absolute authorities")
 		}
 	}
+	goals := false
+	contract, err := os.ReadFile(filepath.Join(packageRoot, "share/workspace-portal/runtime-contract.json"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) { return RegistrationPlan{}, err }
+	if err == nil {
+		if len(contract) > 64<<10 { return RegistrationPlan{}, errors.New("runtime contract exceeds bound") }
+		goals, err = session.DecodeCodexAutomaticGoals(contract)
+		if err != nil { return RegistrationPlan{}, err }
+	}
+	tools := []string{"report_to_lead", "session_communication", "monitor_operation"}
+	if goals { tools = append(tools, "maintain_goal") }
 	values := []struct {
 		key   string
 		value any
@@ -85,11 +98,12 @@ func (plan RegistrationPlan) WithWorkspaceReporting(packageRoot, stateRoot, work
 		{"command", filepath.Join(packageRoot, "bin", "workspace-portal")},
 		{"args", []string{"team-mcp", "--user-state-root", stateRoot, "--workspace", workspace, "--host-profile", hostProfile}},
 		{"required", true},
-		{"enabled_tools", []string{"report_to_lead", "session_communication", "monitor_operation"}},
+		{"enabled_tools", tools},
 		{"tools.report_to_lead.approval_mode", "approve"},
 		{"tools.session_communication.approval_mode", "approve"},
 		{"tools.monitor_operation.approval_mode", "approve"},
 	}
+	if goals { values = append(values, struct{key string; value any}{"tools.maintain_goal.approval_mode", "approve"}) }
 	for _, value := range values {
 		encoded, err := json.Marshal(value.value)
 		if err != nil {

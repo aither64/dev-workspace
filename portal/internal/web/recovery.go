@@ -524,7 +524,7 @@ func (s *Server) recoveryPolicy(slug, root, address string) (codex.ThreadPolicy,
 	if roster != nil {
 		instructions = roster.LeadInstructions
 	}
-	return workspacecodex.LeadThreadPolicy(slug, s.config.Workspace, instructions), nil
+	return workspacecodex.CurrentLeadThreadPolicy(context.Background(), s.config.UserStateRoot, s.config.Workspace, slug, root, instructions)
 }
 
 func (s *Server) activateRecovery(ctx context.Context, slug, root, thread, address string) error {

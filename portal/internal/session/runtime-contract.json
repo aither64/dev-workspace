@@ -1,4 +1,5 @@
 {
+  "codexAutomaticGoals": 1,
   "codexProviderBindingStateSchema": 4,
   "codexProviderForkTransitionPolicy": 2,
   "codexRuntimeAuthoritySchema": 4,

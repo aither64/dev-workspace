@@ -18,7 +18,10 @@ from 2 to 3 require a daemon restart even when the Codex executable and
 validated startup arguments are unchanged. Policy 4 requires current-lead
 communication caller resolution after provider switches. Moving from policy 3 to 4 also requires a daemon/helper cutover; the
 reporting policy and stored state formats stay unchanged. Compatible updates
-within policy 4 can keep the daemon running.
+within policy 4 can keep the daemon running unless goal management is enabled in
+the launch contract. Goal-management callbacks are tied to the helper package,
+so changing that package requires a daemon/helper cutover even when the native
+binary is unchanged.
 
 Start the ordinary switch from the selected source package. After cutover,
 verify the new launch marker, the serving helper executable, and monitor tool
