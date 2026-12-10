@@ -244,9 +244,10 @@ type forkProviderFixture struct {
 	historyReads                                map[string]int
 	historyChangedAfterFork                     string
 	queueMode                                   string
+	queueThread                                 string
 	queueReads                                  int
 	t                                           *testing.T
-	root, authority, path                       string
+	root, authority, path, profile              string
 	source                                      providerForkSnapshot
 	state                                       codexproviders.State
 	catalog                                     codexproviders.Catalog
@@ -269,6 +270,11 @@ type forkProviderFixture struct {
 	reserved, firstAcknowledged                 bool
 	names                                       map[string]string
 	crossProcess                                bool
+	goals                                       map[string]*codex.Goal
+	goalPolicyItems                             map[string][]map[string]any
+	goalPolicyFault                             string
+	goalPauses                                  int
+	goalPolicyCheckpoint                        func(string) error
 }
 
 var manualProviderErrors = map[string]any{
@@ -286,7 +292,7 @@ func newForkProviderFixture(t *testing.T) *forkProviderFixture {
 
 func newForkProviderFixtureSettings(t *testing.T, settings map[string]any, member ...bool) *forkProviderFixture {
 	t.Helper()
-	f := &forkProviderFixture{t: t, root: t.TempDir(), forks: map[string]int{}, historyReads: map[string]int{}, names: map[string]string{}, observedSettings: settings}
+	f := &forkProviderFixture{t: t, root: t.TempDir(), forks: map[string]int{}, historyReads: map[string]int{}, names: map[string]string{}, observedSettings: settings, goals: map[string]*codex.Goal{}, goalPolicyItems: map[string][]map[string]any{}}
 	f.retainedMember = len(member) > 0 && member[0]
 	f.authority = filepath.Join(f.root, "authority")
 	if err := os.MkdirAll(f.authority, 0700); err != nil {
@@ -551,7 +557,7 @@ func newForkProviderFixtureSettings(t *testing.T, settings map[string]any, membe
 				result = map[string]any{"data": []any{map[string]any{"id": item, "type": "userMessage"}}}
 			case "thread/queue/list":
 				result = map[string]any{"data": []any{}}
-				if id == settingsSource {
+				if id == settingsSource || f.queueThread != "" && id == f.queueThread {
 					f.queueReads++
 					switch f.queueMode {
 					case "rpc":
@@ -565,7 +571,29 @@ func newForkProviderFixtureSettings(t *testing.T, settings map[string]any, membe
 					}
 				}
 			case "thread/goal/get":
-				result = map[string]any{"goal": nil}
+				result = map[string]any{"goal": f.goals[id]}
+			case "thread/goal/set":
+				if f.goals[id] == nil || params["status"] != "paused" || params["origin"] != "user" || len(params) != 3 {
+					f.mu.Unlock()
+					return errors.New("provider goal policy changed more than copied goal status")
+				}
+				f.goalPauses++
+				f.goals[id].Status = codex.GoalPaused
+				result = map[string]any{"goal": f.goals[id]}
+				if f.goalPolicyFault == "pause-ack" {
+					rpcError = "synthetic pause acknowledgement lost"
+				}
+			case "thread/inject_items":
+				if f.goalPolicyCheckpoint != nil {
+					if err := f.goalPolicyCheckpoint(id); err != nil {
+						f.mu.Unlock()
+						return err
+					}
+				}
+				f.goalPolicyItems[id] = append(f.goalPolicyItems[id], params)
+				if f.goalPolicyFault == "append-ack" {
+					rpcError = "synthetic retained overlay acknowledgement lost"
+				}
 			case "thread/loaded/list":
 				ids := []any{"one", "two"}
 				if f.retainedMember {
@@ -829,7 +857,7 @@ func (f *forkProviderFixture) journal() codexproviders.ForkJournal {
 func (f *forkProviderFixture) run() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
-	return runProviderFork(ctx, f.client, f.path, f.root, f.authority, f.catalog, f.callbacks)
+	return runProviderFork(ctx, f.client, f.path, f.root, f.authority, f.profile, f.catalog, f.callbacks)
 }
 
 func TestProviderForkTransaction(t *testing.T) {
@@ -1469,7 +1497,7 @@ func TestProviderForkRejectsPolicyObservationDrift(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 			defer cancel()
 			err = withProviderForkLocks(ctx, f.authority, f.root, f.root, f.source.Sessions, func() error {
-				return recheckProviderForkScope(ctx, f.client, f.source, f.root, f.authority, f.callbacks.VerifyAuthority, f.source.SocketIdentity, "before-participants")
+				return recheckProviderForkScope(ctx, f.client, f.source, f.root, f.authority, f.profile, f.callbacks.VerifyAuthority, f.source.SocketIdentity, "before-participants")
 			})
 			expected := "fork effective policy is incomplete"
 			if fault == "changed-policy" {
@@ -1543,7 +1571,7 @@ func TestProviderForkSourceTierComparison(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
 			err = withProviderForkLocks(ctx, f.authority, f.root, f.root, source.Sessions, func() error {
-				return recheckProviderForkScope(ctx, f.client, source, f.root, f.authority, f.callbacks.VerifyAuthority, source.SocketIdentity, "before-participants")
+				return recheckProviderForkScope(ctx, f.client, source, f.root, f.authority, f.profile, f.callbacks.VerifyAuthority, source.SocketIdentity, "before-participants")
 			})
 			if tc.wantDifference == "" {
 				if err != nil {
@@ -1643,7 +1671,7 @@ func TestProviderForkSettingsDiagnostic(t *testing.T) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		if err := recheckProviderForkScope(ctx, f.client, saved, f.root, f.authority, f.callbacks.VerifyAuthority, saved.SocketIdentity, "before-participants"); err != nil {
+		if err := recheckProviderForkScope(ctx, f.client, saved, f.root, f.authority, f.profile, f.callbacks.VerifyAuthority, saved.SocketIdentity, "before-participants"); err != nil {
 			t.Fatal("persisted and recaptured nested policy differ")
 		}
 		f.observedSettings = map[string]any{"collaborationMode": map[string]any{"mode": "private-new-mode-canary", "settings": map[string]any{"nested": []any{false, float64(9), nil}}}, "disabledPluginIds": []any{}, "multiAgentMode": true}
@@ -1671,14 +1699,14 @@ func TestProviderForkSettingsDiagnostic(t *testing.T) {
 		f.observedSettings = map[string]any{"disabledPluginIds": nil}
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
-		if err := recheckProviderForkScope(ctx, f.client, f.source, f.root, f.authority, f.callbacks.VerifyAuthority, f.source.SocketIdentity, "capture"); err != nil {
+		if err := recheckProviderForkScope(ctx, f.client, f.source, f.root, f.authority, f.profile, f.callbacks.VerifyAuthority, f.source.SocketIdentity, "capture"); err != nil {
 			t.Fatal("absent and null no longer have the original equality semantics")
 		}
 		f.observedSettings = map[string]any{"collaborationMode": map[string]any{"private-canary": []any{true, float64(7), nil}}}
 		if os.Remove(f.path) != nil {
 			t.Fatal("pre-snapshot control unavailable")
 		}
-		err := recheckProviderForkScope(ctx, f.client, f.source, f.root, f.authority, f.callbacks.VerifyAuthority, f.source.SocketIdentity, "capture")
+		err := recheckProviderForkScope(ctx, f.client, f.source, f.root, f.authority, f.profile, f.callbacks.VerifyAuthority, f.source.SocketIdentity, "capture")
 		var mismatch *providerForkSettingsMismatch
 		if !errors.As(err, &mismatch) || mismatch.Checkpoint != "capture" || !strings.Contains(err.Error(), "collaborationMode:absent/object") || strings.Contains(err.Error(), "private-canary") {
 			t.Fatal("capture guard lost private nested type evidence")

@@ -15,6 +15,16 @@ manifest and roster IDs stay fixed; a private binding selects each current nativ
 child. Queued input, active goals and unresolved submissions must settle before
 the fork. Other sessions keep working.
 The shared native daemon, portal, tmux and development clusters keep running.
+Automatic goals keep their current on/off setting when a provider or model
+change replaces the lead. Finish a pending automatic-goals change first. When on,
+the running Codex connection must have the goal tool registered before the switch
+can start; see [Automatic goals](automatic-goals.md#package-compatibility). The
+replacement policy is confirmed before terminal access or recovery permissions
+are restored. If preparation fails after the child was accepted, **Retry provider
+switch** resumes the original operation with that same child.
+Sessions with no saved automatic-goal policy keep their existing default behavior
+and policy.
+
 An all-worker action includes the lead and retained team members. A worker action
 changes only its exact retained target, including when that target is the lead.
 Unrelated siblings can keep running. Temporary native descendants must drain
@@ -53,10 +63,11 @@ refresh and reload; an accepted request keeps its exact submitted provider. Reus
 the previous session's override. New and replacement workers inherit the session
 default, independently of any individual selection on the lead or a removed worker.
 
-Browser creation drafts use schema 3. The current portal reads older schema-2
-requests and preserves their submitted bytes. Older portals refuse schema-3
-drafts before submission, including editable drafts. After a rollback, keep the
-tab's storage and restore a compatible portal to continue the saved request.
+Codex drafts with an explicit automatic-goals choice use schema 6. The current
+portal also reads older schema-2/3 requests and preserves their submitted bytes.
+Older portals refuse unsupported draft schemas before submission, including
+editable drafts. Keep the tab's storage and restore a compatible portal to
+continue the saved request.
 
 Explicit forks retain provider intent in a schema-2 fork journal; inherited
 forks keep schema 1. Both use the existing provider-state format. A package must
