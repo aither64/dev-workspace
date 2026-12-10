@@ -35,6 +35,10 @@ func TestBrowserAssetVersionsForRetryAndQuestionUI(t *testing.T) {
 	// A fresh page must select a new module URL even after an older page
 	// warmed that cache. Do not replace this with a missing-export fallback.
 	app := read("static/app.js")
+	goalHelpers := regexp.MustCompile(`/static/goal-ui[.]js[?]v=([0-9]+)`).FindAllStringSubmatch(app, -1)
+	if len(goalHelpers) != 2 || goalHelpers[0][1] != "3" || goalHelpers[1][1] != "3" {
+		t.Fatalf("both goal imports must select fresh v3 bytes: %v", goalHelpers)
+	}
 	versionAfter(app, "/codex/assets/conversation.js", 25)
 	providerHelpers := regexp.MustCompile(`/static/codex-providers[.]js[?]v=([0-9]+)`).FindAllStringSubmatch(app, -1)
 	if len(providerHelpers) != 3 {
@@ -47,13 +51,14 @@ func TestBrowserAssetVersionsForRetryAndQuestionUI(t *testing.T) {
 	}
 	session := read("templates/session.html")
 	versionAfter(session, "/codex/assets/conversation.css", 11)
-	versionAfter(session, "/static/style.css", 37)
+	versionAfter(session, "/static/style.css", 38)
 	for _, identity := range []string{`id="session-actions-toggle"`, `aria-label="More session actions"`, `id="session-actions"`, `popover="auto"`, `id="fork-open"`, `id="archive-session-open"`, `id="revive-session-open"`, `id="delete-session-open"`} {
 		if strings.Count(session, identity) != 1 {
 			t.Fatalf("session actions must retain one %s", identity)
 		}
 	}
 	limits := read("templates/index.html")
+	versionAfter(limits, "/static/preparation.js", 7)
 	versionAfter(limits, "/static/style.css", 24)
 	for _, identity := range []string{"data-provider-cards", "data-limits-details"} {
 		if strings.Count(limits, identity) != 1 {
@@ -69,7 +74,7 @@ func TestBrowserAssetVersionsForRetryAndQuestionUI(t *testing.T) {
 	// bytes, including navigation from index/archival to the conversation.
 	var appVersion int
 	for _, name := range []string{"session.html", "index.html", "automatic-archival.html"} {
-		version := versionAfter(read("templates/"+name), "/static/app.js", 103)
+		version := versionAfter(read("templates/"+name), "/static/app.js", 106)
 		if appVersion != 0 && version != appVersion {
 			t.Fatalf("%s selects app v%d, expected v%d", name, version, appVersion)
 		}
@@ -78,7 +83,7 @@ func TestBrowserAssetVersionsForRetryAndQuestionUI(t *testing.T) {
 	// A new parent module still needs a new child URL: a browser may already
 	// hold the old retry_activity bytes under the child's independent cache key.
 	server := newTestServer(t)
-	for _, path := range []string{"/codex/assets/conversation.css?v=12", "/static/style.css?v=38", "/static/style.css?v=25"} {
+	for _, path := range []string{"/codex/assets/conversation.css?v=12", "/static/style.css?v=39", "/static/style.css?v=25"} {
 		response := httptest.NewRecorder()
 		server.Handler().ServeHTTP(response, httptest.NewRequest("GET", path, nil))
 		if response.Code != http.StatusOK || !strings.HasPrefix(response.Header().Get("Content-Type"), "text/css") {

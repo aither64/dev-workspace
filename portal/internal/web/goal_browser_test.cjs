@@ -1,0 +1,619 @@
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+const {pathToFileURL} = require("node:url");
+const {test} = require("node:test");
+const moduleSource = fs.readFileSync(path.join(__dirname, "static/goal-ui.js"), "utf8");
+const viewModule = import(`data:text/javascript;base64,${Buffer.from(moduleSource + "\n//# sourceURL=goal-ui.js").toString("base64")}`);
+const goal = (extra = {}) => ({threadId: "thread-1", objective: "Ship the requested change", status: "active",
+  tokenBudget: null, tokensUsed: 120, timeUsedSeconds: 30, createdAt: 1, updatedAt: 2, ...extra});
+
+function fixture() {
+  const elements = new Map();
+  for (const id of ["strip", "set", "dialog", "summary", "objective", "details", "state", "tokens", "budget", "time", "status", "close",
+    "warning", "edit-form", "draft", "budget-mode", "budget-custom", "budget-default-hint", "budget-draft", "edit", "save", "edit-cancel", "pause", "resume", "clear", "idle-hint"]) {
+    elements.set(`goal-${id}`, {hidden: false, textContent: "", value: "", listeners: {}, attributes: new Map(),
+      setAttribute(name, value) { this.attributes.set(name, String(value)); },
+      getAttribute(name) { return this.attributes.get(name) ?? null; },
+      removeAttribute(name) { this.attributes.delete(name); },
+      addEventListener(type, handler) { this.listeners[type] = handler; },
+      click() { this.listeners.click?.(); }, focus() { document.activeElement = this; },
+      showModal() { this.open = true; }, close() { this.open = false; this.listeners.close?.(); }});
+  }
+  elements.get("goal-budget-mode").value = "default";
+  const document = {getElementById: id => elements.get(id), activeElement: null};
+  return {document, get: id => elements.get(`goal-${id}`)};
+}
+
+test("goal view uses native state, literal text and no empty row", async () => {
+  const {mountGoalView} = await viewModule, f = fixture();
+  const view = mountGoalView({document: f.document, isCurrent: () => true});
+  assert.equal(f.get("strip").hidden, true);
+  view.apply({snapshot: {threadId: "thread-1", goal: null}});
+  assert.equal(f.get("strip").hidden, true);
+  const objective = "<img src=x onerror=alert(1)>\n" + "x".repeat(800);
+  view.apply({snapshot: {threadId: "thread-1", goal: goal({objective, tokenBudget: 500})}});
+  assert.equal(f.get("summary").textContent, objective);
+  assert.equal(f.get("objective").textContent, objective);
+  assert.equal(f.get("budget").textContent, "500 tokens");
+  assert.equal(f.get("state").textContent, "Active");
+  f.get("strip").click(); assert.equal(f.get("dialog").open, true);
+  f.get("close").click(); assert.equal(f.document.activeElement, f.get("strip"));
+  view.apply({snapshot: {threadId: "thread-1", goal: goal({status: "complete"})}});
+  assert.equal(f.get("state").textContent, "Complete");
+});
+
+const settled = () => new Promise(resolve => setImmediate(resolve));
+test("Set goal opens an empty idle form and saves one fresh-null create with native budget defaults", async () => {
+  const {mountGoalView} = await viewModule;
+  for (const tokenBudget of [null, 500]) {
+    const f = fixture(), writes = []; let native = null, reads = 0, release, writeSignal;
+    const view = mountGoalView({document: f.document, isCurrent: () => true, canWrite: () => true,
+      readGoal: async () => {reads++; return {threadId: "thread-1", goal: native};},
+      writeGoal: (change, {signal}) => {writes.push(change); writeSignal = signal; return new Promise(resolve => {release = resolve;});}});
+    assert.equal(f.get("set").hidden, true); f.get("set").click(); assert.equal(f.get("dialog").open, undefined);
+    view.apply({snapshot: {threadId: "thread-1", goal: null}}, {idle: true});
+    assert.equal(f.get("strip").hidden, true); assert.equal(f.get("set").hidden, false); assert.equal(f.get("set").disabled, false);
+    f.get("set").click(); assert.equal(reads, 0); assert.equal(writes.length, 0);
+    assert.equal(f.get("dialog").open, true); assert.equal(f.get("edit-form").hidden, false);
+    assert.equal(f.get("close").hidden, true); assert.equal(f.get("save").hidden, false); assert.equal(f.get("edit-cancel").hidden, false);
+    assert.equal(f.get("draft").value, ""); assert.equal(f.get("budget-draft").value, ""); assert.equal(f.document.activeElement, f.get("draft"));
+    f.get("draft").value = "😀".repeat(4001); f.get("draft").listeners.input(); assert.equal(f.get("save").disabled, true);
+    f.get("draft").value = "  Explicit goal  "; f.get("budget-draft").value = tokenBudget === null ? "" : String(tokenBudget);
+    f.get("budget-mode").value = tokenBudget === null ? "default" : "custom"; f.get("budget-mode").listeners.change();
+    f.get("draft").listeners.input(); assert.equal(f.get("save").disabled, false);
+    f.get("edit-form").listeners.submit({preventDefault() {}}); await settled();
+    f.get("edit-form").listeners.submit({preventDefault() {}}); await settled();
+    assert.equal(reads, 1); assert.equal(writes.length, 1); assert.equal(writeSignal.aborted, false);
+    assert.deepEqual(writes[0], {action: "create", expectedGoal: null, expectedThreadId: "thread-1", objective: "Explicit goal",
+      ...(tokenBudget === null ? {} : {tokenBudget})});
+    assert.equal(f.get("close").disabled, true); assert.equal(f.get("set").disabled, true);
+    let canceled = false; f.get("dialog").listeners.cancel({preventDefault() {canceled = true;}}); assert(canceled);
+    native = goal({objective: "Explicit goal", tokenBudget}); release({threadId: "thread-1", goal: native}); await settled();
+    assert.equal(f.get("set").hidden, true); assert.equal(f.get("strip").hidden, false);
+    assert.equal(view.hasActiveGoal(), true); assert.equal(f.get("status").textContent, "Goal saved.");
+    f.get("close").click(); assert.equal(f.document.activeElement, f.get("strip"));
+  }
+});
+
+test("manual creation denies unknown, held, nonidle and stale access without a write", async () => {
+  const {mountGoalView} = await viewModule, f = fixture(); let writable = false, writes = 0, reads = 0;
+  const view = mountGoalView({document: f.document, isCurrent: () => true, canWrite: () => writable,
+    readGoal: async () => {reads++; return {threadId: "thread-1", goal: null};}, writeGoal: () => {writes++;}});
+  view.apply({error: Error("unavailable")}, {idle: true});
+  assert.equal(f.get("summary").textContent, "Information unavailable"); assert.equal(f.get("warning").hidden, true);
+  assert.equal(f.get("set").hidden, true); f.get("set").click(); assert.equal(reads, 0);
+  view.apply({snapshot: {threadId: "thread-1", goal: null}}, {idle: true});
+  assert.equal(f.get("set").disabled, true); f.get("set").click(); assert.equal(f.get("dialog").open, undefined);
+  writable = true; view.refreshAccess(); f.get("set").click(); f.get("draft").value = "Keep draft";
+  view.apply({snapshot: {threadId: "thread-1", goal: null}}, {idle: false});
+  assert.equal(f.get("save").disabled, true); f.get("edit-form").listeners.submit({preventDefault() {}}); await settled();
+  assert.equal(reads, 0); assert.equal(writes, 0); assert.equal(f.get("draft").value, "Keep draft");
+  view.apply({snapshot: {threadId: "thread-1", goal: null}}, {idle: true});
+  writable = false; view.refreshAccess(); f.get("edit-form").listeners.submit({preventDefault() {}}); await settled();
+  assert.equal(reads, 0); assert.equal(writes, 0);
+  writable = true; view.refreshAccess(); f.get("edit-cancel").click(); assert.equal(f.document.activeElement, f.get("set"));
+  f.get("set").click(); assert.equal(f.get("draft").value, ""); f.get("edit-cancel").click();
+  assert.equal(f.get("dialog").open, false); assert.equal(f.document.activeElement, f.get("set"));
+});
+
+test("fresh create checks preserve drafts on an existing goal, unavailable read or changed thread", async () => {
+  const {mountGoalView} = await viewModule;
+  for (const failure of ["existing", "complete", "unavailable", "changed-thread"]) {
+    const f = fixture(); let writes = 0;
+    const fresh = failure === "changed-thread" ? {threadId: "thread-2", goal: null} :
+      {threadId: "thread-1", goal: goal({status: failure === "complete" ? "complete" : "active"})};
+    const view = mountGoalView({document: f.document, isCurrent: () => true, canWrite: () => true,
+      readGoal: async () => {if (failure === "unavailable") throw Error("unavailable"); return fresh;}, writeGoal: () => {writes++;}});
+    view.apply({snapshot: {threadId: "thread-1", goal: null}}, {idle: true}); f.get("set").click();
+    f.get("draft").value = "Preserve create draft"; f.get("edit-form").listeners.submit({preventDefault() {}}); await settled();
+    assert.equal(writes, 0); assert.equal(f.get("draft").value, "Preserve create draft");
+    assert.equal(f.get("dialog").open, true); assert.equal(f.get("edit-form").hidden, false);
+    assert.equal(f.get("save").disabled, true);
+    if (["existing", "complete"].includes(failure)) {
+      assert.match(f.get("status").textContent, /goal changed/); assert.equal(f.get("summary").textContent, fresh.goal.objective);
+      f.get("edit-form").listeners.submit({preventDefault() {}}); await settled(); assert.equal(writes, 0);
+    } else assert.equal(f.get("warning").hidden, true, "no duplicate unavailable suffix without a real objective");
+  }
+});
+
+test("uncertain create reconciles once without replay or converting the retained draft to Edit", async () => {
+  const {mountGoalView} = await viewModule, f = fixture(); let native = null, reads = 0, writes = 0;
+  const view = mountGoalView({document: f.document, isCurrent: () => true, canWrite: () => true,
+    readGoal: async () => {reads++; return {threadId: "thread-1", goal: native};},
+    writeGoal: async () => {writes++; native = goal({objective: "Possibly created"}); throw Error("reply lost");}});
+  view.apply({snapshot: {threadId: "thread-1", goal: null}}, {idle: true}); f.get("set").click();
+  f.get("draft").value = "Retain uncertain draft"; f.get("budget-mode").value = "custom"; f.get("budget-draft").value = "275"; f.get("budget-mode").listeners.change();
+  f.get("edit-form").listeners.submit({preventDefault() {}}); await settled();
+  assert.equal(writes, 1); assert.equal(reads, 2); assert.equal(f.get("draft").value, "Retain uncertain draft");
+  assert.equal(f.get("budget-mode").value, "custom"); assert.equal(f.get("budget-draft").value, "275");
+  assert.equal(f.get("save").disabled, true); assert.match(f.get("status").textContent, /Could not confirm/);
+  view.apply({snapshot: {threadId: "thread-1", goal: native}}, {idle: true});
+  f.get("edit-form").listeners.submit({preventDefault() {}}); await settled(); assert.equal(writes, 1);
+});
+
+test("thread retirement aborts a pending create read and clears its draft before a late null response", async () => {
+  const {mountGoalView} = await viewModule, f = fixture(); let release, signal, writes = 0;
+  const view = mountGoalView({document: f.document, isCurrent: () => true, canWrite: () => true,
+    readGoal: options => {signal = options.signal; return new Promise(resolve => {release = resolve;});}, writeGoal: () => {writes++;}});
+  view.apply({snapshot: {threadId: "thread-1", goal: null}}, {idle: true}); f.get("set").click(); f.get("draft").value = "Old identity draft";
+  f.get("edit-form").listeners.submit({preventDefault() {}}); view.invalidate({reloadRequired: true});
+  assert(signal.aborted); assert.equal(f.get("draft").value, ""); assert.equal(f.get("set").hidden, true);
+  release({threadId: "thread-1", goal: null}); await settled(); assert.equal(writes, 0);
+  assert.equal(f.get("summary").textContent, "Conversation changed. Reload this page.");
+});
+
+test("idle editor preserves Unicode drafts, uses fresh intent and omits unchanged budget", async () => {
+  const {mountGoalView} = await viewModule, f = fixture();
+  let native = goal({tokenBudget: 500}), writes = [];
+  const view = mountGoalView({document: f.document, isCurrent: () => true, canWrite: () => true,
+    readGoal: async () => ({threadId: "thread-1", goal: native}),
+    writeGoal: async change => {writes.push(change); native = {...native, objective: change.objective, ...Object.hasOwn(change, "tokenBudget") && {tokenBudget: change.tokenBudget}}; return {threadId: "thread-1", goal: native}; }});
+  view.apply({snapshot: {threadId: "thread-1", goal: native}});
+  assert.equal(f.get("edit").disabled, true, "unknown/active state cannot edit");
+  view.apply({snapshot: {threadId: "thread-1", goal: native}}, {idle: true});
+  f.get("edit").click();
+  f.get("draft").value = "😀".repeat(4000); f.get("draft").listeners.input();
+  assert.equal(f.get("save").disabled, false, "native limit counts Unicode scalars");
+  f.get("draft").value += "😀"; f.get("draft").listeners.input(); assert.equal(f.get("save").disabled, true);
+  f.get("draft").value = "Updated objective";
+  native = {...native, tokensUsed: 200, updatedAt: 3};
+  const oldEpoch = view.capture();
+  f.get("edit-form").listeners.submit({preventDefault() {}}); await settled();
+  assert.equal(writes.length, 1); assert.equal(writes[0].expectedGoal.tokensUsed, 200);
+  assert.equal(Object.hasOwn(writes[0], "tokenBudget"), false);
+  view.apply({epoch: oldEpoch, snapshot: {threadId: "thread-1", goal: goal()}});
+  assert.equal(f.get("summary").textContent, "Updated objective", "pre-write observations cannot overwrite confirmation");
+  view.apply({snapshot: {threadId: "thread-1", goal: native}}, {idle: true});
+  f.get("edit").click(); f.get("budget-mode").value = "default"; f.get("budget-mode").listeners.change();
+  f.get("edit-form").listeners.submit({preventDefault() {}}); await settled();
+  assert.equal(writes[1].tokenBudget, null, "Default explicitly requests the native configured budget");
+});
+
+test("budget choice validates Custom only and retains its draft across Default and refresh", async () => {
+  const {mountGoalView} = await viewModule, f = fixture();
+  const view = mountGoalView({document: f.document, isCurrent: () => true, canWrite: () => true});
+  view.apply({snapshot: {threadId: "thread-1", goal: null}}, {idle: true}); f.get("set").click();
+  f.get("draft").value = "New objective"; f.get("draft").listeners.input();
+  assert.equal(f.get("budget-mode").value, "default"); assert.equal(f.get("budget-custom").hidden, true);
+  assert.equal(f.get("budget-draft").disabled, true); assert.equal(f.get("budget-default-hint").hidden, false);
+  assert.equal(f.get("budget-mode").getAttribute("aria-describedby"), "goal-budget-default-hint");
+  assert.equal(f.get("save").disabled, false);
+  f.get("budget-mode").value = "custom"; f.get("budget-mode").listeners.change();
+  assert.equal(f.get("budget-custom").hidden, false); assert.equal(f.get("budget-draft").disabled, false);
+  assert.equal(f.get("budget-mode").getAttribute("aria-describedby"), "goal-budget-hint");
+  for (const value of ["", "0", "-1", "1.5", "9007199254740992"]) {
+    f.get("budget-draft").value = value; f.get("budget-draft").listeners.input(); assert.equal(f.get("save").disabled, true, value);
+  }
+  f.get("budget-draft").value = "250"; f.get("budget-draft").listeners.input(); assert.equal(f.get("save").disabled, false);
+  f.get("budget-mode").value = "default"; f.get("budget-mode").listeners.change();
+  view.apply({snapshot: {threadId: "thread-1", goal: null}}, {idle: true});
+  assert.equal(f.get("budget-draft").value, "250"); assert.equal(f.get("save").disabled, false);
+  f.get("budget-mode").value = "custom"; f.get("budget-mode").listeners.change(); assert.equal(f.get("budget-draft").value, "250");
+});
+
+test("edit budget chooser projects effective values and sends only omitted, null or changed integer", async () => {
+  const {mountGoalView} = await viewModule;
+  for (const [initial, choice, custom, expected] of [[null,"default","",undefined], [500,"custom","500",undefined], [500,"default","500",null], [500,"custom","750",750], [null,"custom","250",250]]) {
+    const f = fixture(); let native = goal({tokenBudget: initial}), saved;
+    const view = mountGoalView({document: f.document, isCurrent: () => true, canWrite: () => true,
+      readGoal: async () => ({threadId: "thread-1", goal: native}), writeGoal: async change => {saved = change; native = {...native, tokenBudget: Object.hasOwn(change, "tokenBudget") ? change.tokenBudget : initial}; return {threadId: "thread-1", goal: native};}});
+    view.apply({snapshot: {threadId: "thread-1", goal: native}}, {idle: true}); f.get("strip").click(); f.get("edit").click();
+    assert.equal(f.get("budget-mode").value, initial === null ? "default" : "custom");
+    f.get("budget-mode").value = choice; f.get("budget-draft").value = custom; f.get("budget-mode").listeners.change();
+    f.get("edit-form").listeners.submit({preventDefault() {}}); await settled();
+    assert(saved); assert.equal(Object.hasOwn(saved, "tokenBudget"), expected !== undefined); assert.equal(saved.tokenBudget, expected);
+  }
+});
+
+test("one editor action pair closes and discards create or edit drafts with focus return", async () => {
+  const {mountGoalView} = await viewModule;
+  for (const editing of [false, true]) {
+    const f = fixture(); let writes = 0;
+    const view = mountGoalView({document: f.document, isCurrent: () => true, canWrite: () => true, writeGoal: () => {writes++;}});
+    const open = () => {if (editing) {f.get("strip").click(); f.get("edit").click();} else f.get("set").click();};
+    view.apply({snapshot: {threadId: "thread-1", goal: editing ? goal() : null}}, {idle: true}); open();
+    assert.equal(f.get("close").hidden, true); assert.equal(f.get("save").hidden, false); assert.equal(f.get("edit-cancel").hidden, false);
+    assert(["edit","pause","resume","clear"].every(id => f.get(id).hidden));
+    f.get("draft").value = "Discard this"; f.get("edit-cancel").click();
+    assert.equal(f.get("dialog").open, false); assert.equal(f.get("draft").value, ""); assert.equal(writes, 0);
+    assert.equal(f.document.activeElement, f.get(editing ? "strip" : "set"));
+    assert.equal(f.get("save").hidden, true); assert.equal(f.get("edit-cancel").hidden, true); assert.equal(f.get("close").hidden, false);
+    open(); let prevented = false; f.get("dialog").listeners.cancel({preventDefault() {prevented = true;}});
+    assert.equal(prevented, false); f.get("dialog").close();
+    assert.equal(f.document.activeElement, f.get(editing ? "strip" : "set"));
+  }
+});
+
+test("conflicts retain draft; uncertain writes reconcile once without replay", async () => {
+  const {mountGoalView} = await viewModule, f = fixture();
+  let native = goal(), writes = 0, reads = 0;
+  const view = mountGoalView({document: f.document, isCurrent: () => true, canWrite: () => true,
+    readGoal: async () => {reads++; return {threadId: "thread-1", goal: native};},
+    writeGoal: async () => {writes++; throw new TypeError("reply lost");}});
+  view.apply({snapshot: {threadId: "thread-1", goal: native}}, {idle: true});
+  f.get("edit").click(); f.get("draft").value = "Keep this draft";
+  native = {...native, objective: "Changed elsewhere"};
+  view.apply({snapshot: {threadId: "thread-1", goal: native}}, {idle: true});
+  assert.equal(f.get("draft").value, "Keep this draft");
+  f.get("edit-form").listeners.submit({preventDefault() {}}); await settled();
+  assert.equal(writes, 0); assert.match(f.get("status").textContent, /goal changed/);
+  assert.equal(f.get("draft").value, "Keep this draft");
+  f.get("edit-form").listeners.submit({preventDefault() {}}); await settled();
+  assert.equal(writes, 1); assert.equal(reads, 3);
+  assert.match(f.get("status").textContent, /Could not confirm/);
+  assert.equal(f.get("draft").value, "Keep this draft");
+});
+
+test("Pause and Clear use only goal callbacks and keep pending controls disabled", async () => {
+  const {mountGoalView} = await viewModule, f = fixture();
+  let native = goal(), completeWrite, confirmed = false, writes = [];
+  const view = mountGoalView({document: f.document, isCurrent: () => true, canWrite: () => true, confirm: () => confirmed,
+    readGoal: async () => ({threadId: "thread-1", goal: native}),
+    writeGoal: change => {writes.push(change); return new Promise(resolve => {completeWrite = resolve;});}});
+  view.apply({snapshot: {threadId: "thread-1", goal: native}});
+  f.get("pause").click(); await settled();
+  assert.equal(f.get("close").disabled, true); assert.equal(f.get("pause").disabled, true);
+  let canceled = false; f.get("dialog").listeners.cancel({preventDefault() {canceled = true;}}); assert(canceled);
+  native = goal({status: "paused"}); completeWrite({threadId: "thread-1", goal: native}); await settled();
+  assert.equal(writes[0].action, "pause"); assert.match(f.get("status").textContent, /current turn may still be running/);
+  f.get("clear").click(); await settled(); assert.equal(writes.length, 1);
+  confirmed = true; f.get("clear").click(); await settled();
+  assert.equal(writes[1].action, "clear"); completeWrite({threadId: "thread-1", goal: null}); await settled();
+  assert.equal(f.get("strip").hidden, true); assert.match(f.get("status").textContent, /not interrupted/);
+});
+
+test("Stop presentation preserves partial outcomes without a goal snapshot and accepts legacy success", () => {
+  const {stopOutcomeMessage} = require("./static/app.js");
+  assert.equal(stopOutcomeMessage({ok: true}), "");
+  assert.equal(stopOutcomeMessage({goalPaused: true, interrupted: true, idle: false}), "Stop confirmed.");
+  assert.match(stopOutcomeMessage({goalPaused: true, interrupted: false, idle: false, interruptError: "unknown"}), /current turn may still be running/);
+  assert.match(stopOutcomeMessage({goalPaused: false, interrupted: true, idle: false, pauseError: "unknown"}), /continuation may still be active/);
+  assert.match(stopOutcomeMessage({goalPaused: true, interrupted: true, idle: false, reconcileError: "unknown"}), /not be fully confirmed/);
+});
+
+function policyFixture() {
+  const nodes = new Map();
+  for (const id of ["goal-policy", "goal-policy-enabled", "goal-policy-retry", "goal-policy-status"]) {
+    nodes.set(id, {hidden: true, checked: false, textContent: "", listeners: {}, addEventListener(type, handler) {this.listeners[type] = handler;}});
+  }
+  return {document: {getElementById: id => nodes.get(id)}, toggle: nodes.get("goal-policy-enabled"),
+    retry: nodes.get("goal-policy-retry"), status: nodes.get("goal-policy-status")};
+}
+
+test("automatic policy is idle-only and pending requires explicit same-setting retry", async () => {
+  const {mountGoalPolicyView} = await viewModule, f = policyFixture();
+  let state = {enabled: true, pending: false}, fail = true; const writes = [];
+  const policy = mountGoalPolicyView({document: f.document, path: "/goal-policy", isCurrent: () => true, canChange: () => true,
+    request: async (_path, options = {}) => {
+      if (options.method === "POST") {
+        const change = JSON.parse(options.body); writes.push(change);
+        state = {enabled: change.enabled, pending: fail};
+        if (fail) {fail = false; throw Error("reply lost");}
+      }
+      return state;
+    }});
+  await policy.refresh(); assert.equal(f.toggle.disabled, true);
+  policy.setIdle(true); assert.equal(f.toggle.disabled, false);
+  f.toggle.checked = false; f.toggle.listeners.change(); await settled();
+  assert.deepEqual(writes, [{enabled: false, expectedEnabled: true, expectedPending: false}]);
+  assert.equal(f.toggle.checked, false); assert.equal(f.toggle.disabled, true); assert.equal(f.retry.hidden, false);
+  assert.match(f.status.textContent, /has not taken effect/);
+  await policy.refresh(); await settled(); assert.equal(writes.length, 1, "refresh cannot replay POST");
+  policy.setIdle(false); assert.equal(f.retry.disabled, true);
+  policy.setIdle(true); f.retry.listeners.click(); await settled();
+  assert.deepEqual(writes[1], {enabled: false, expectedEnabled: false, expectedPending: true});
+  assert.equal(f.retry.hidden, true); assert.equal(f.toggle.disabled, false);
+  assert.equal(f.status.textContent, "Automatic goals are off.");
+});
+
+test("automatic policy retires stale reads", async () => {
+  const {mountGoalPolicyView} = await viewModule, f = policyFixture();
+  let release, current = true, requests = 0;
+  const policy = mountGoalPolicyView({document: f.document, path: "/goal-policy", isCurrent: () => current, canChange: () => true,
+    request: () => {requests++; return new Promise(resolve => {release = resolve;});}});
+  const reading = policy.refresh(); policy.suspend(); current = false;
+  release({enabled: true, pending: false}); await reading;
+  assert.equal(f.toggle.disabled, true); assert.equal(f.status.textContent, ""); assert.equal(requests, 1);
+});
+
+test("held idle policy Retry uses the setting-only callback and preserves native goal hold", async () => {
+  const {mountGoalPolicyView, mountGoalView} = await viewModule, policy = policyFixture(), native = fixture();
+  native.get("strip").dataset = {goalWrite: "true"};
+  const document = {getElementById: id => policy.document.getElementById(id) || native.document.getElementById(id)};
+  const writes = [], app = fs.readFileSync(path.join(__dirname, "static/app.js"), "utf8");
+  const context = {document, mountGoalPolicyView, mountGoalView, interactive: true, executionHeld: true,
+    body: {dataset: {archived: "false"}}, goalIsCurrent: () => true, slug: "example", apiPath: () => "/goal-policy",
+    client: {goal: () => assert.fail("native read"), mutateGoal: () => assert.fail("native mutation")}, sync: null,
+    request: async (_path, options = {}) => {
+      if (options.method === "POST") {writes.push(JSON.parse(options.body)); return {enabled: false, pending: false};}
+      return {enabled: false, pending: true};
+    }};
+  for (const mount of ["goalView = mountGoalView(", "goalPolicyView = mountGoalPolicyView("]) {
+    const begin = app.indexOf(mount), end = app.indexOf("});", begin) + 3;
+    assert(begin > 0 && end > begin); vm.runInNewContext(app.slice(begin, end), context);
+  }
+  context.goalView.apply({snapshot: {threadId: "thread-1", goal: goal({status: "paused"})}}, {idle: true});
+  context.goalPolicyView.setIdle(true); await context.goalPolicyView.refresh();
+  assert.equal(policy.retry.disabled, false); assert.equal(policy.toggle.disabled, true);
+  assert.equal(native.get("edit").disabled, true); assert.equal(native.get("resume").disabled, true);
+  policy.retry.listeners.click(); await settled();
+  assert.deepEqual(writes, [{enabled: false, expectedEnabled: false, expectedPending: true}]);
+  assert.equal(context.executionHeld, true, "applying policy must not release execution recovery");
+  assert.equal(native.get("resume").disabled, true);
+  context.body.dataset.archived = "true"; context.goalPolicyView.setIdle(true);
+  assert.equal(policy.toggle.disabled, true);
+});
+
+test("goal failures retain the last snapshot and reject stale/unknown state", async () => {
+  const {mountGoalView} = await viewModule, f = fixture(); let current = true;
+  const view = mountGoalView({document: f.document, isCurrent: () => current});
+  view.apply({error: Error("unavailable")});
+  assert.equal(f.get("strip").hidden, false);
+  assert.match(f.get("status").textContent, /unavailable/);
+  view.apply({snapshot: {threadId: "thread-1", goal: goal()}});
+  view.apply({snapshot: {threadId: "thread-1", goal: goal({status: "future-state"})}});
+  assert.equal(f.get("summary").textContent, goal().objective);
+  assert.match(f.get("status").textContent, /last confirmed/);
+  current = false;
+  view.apply({snapshot: {threadId: "thread-1", goal: null}});
+  assert.equal(f.get("strip").hidden, false);
+  view.invalidate(); assert.equal(f.get("strip").hidden, true);
+  current = true;
+  view.apply({snapshot: {threadId: "thread-1", goal: goal()}});
+  assert.equal(f.get("strip").hidden, true);
+});
+
+test("thread replacement retires goals until explicit page reload restores the new binding", async () => {
+  const {mountGoalView, mountGoalPolicyView} = await viewModule, f = fixture(), p = policyFixture();
+  const app = fs.readFileSync(path.join(__dirname, "static/app.js"), "utf8");
+  let releaseGoal, goalSignal, releasePolicy, policyReads = 0, reloads = 0, writes = 0, imageResets = 0;
+  const context = {goalPageInvalid: false, currentThreadId: "thread-1", piBackend: false,
+    piWorkflows: null, resetMode() {}, resetImageViewer() {imageResets++;}, requestInputDrafts: new Map(), promptStatuses: new Map(), answeredOffers: new Map(),
+    pendingMessages: new Map(), transcriptHistory: null, piLiveEntries: [], historyError: "", historyFailure: null};
+  context.goalView = mountGoalView({document: f.document, isCurrent: () => !context.goalPageInvalid, canWrite: () => true,
+    readGoal: ({signal}) => {goalSignal = signal; return new Promise(resolve => {releaseGoal = resolve;});},
+    writeGoal: () => {writes++;}, reload: () => {reloads++;}});
+  context.goalPolicyView = mountGoalPolicyView({document: p.document, isCurrent: () => !context.goalPageInvalid,
+    canChange: () => true, path: "/goal-policy", request: () => ++policyReads === 1 ? Promise.resolve({enabled: true, pending: false}) :
+      new Promise(resolve => {releasePolicy = resolve;})});
+  context.goalView.apply({snapshot: {threadId: "thread-1", goal: goal({status: "paused"})}}, {idle: true});
+  assert.equal(f.get("strip").getAttribute("aria-haspopup"), "dialog");
+  assert.equal(f.get("strip").getAttribute("aria-controls"), "goal-dialog");
+  await context.goalPolicyView.refresh(); context.goalPolicyView.setIdle(true);
+  const policyReading = context.goalPolicyView.refresh();
+  f.get("strip").click(); f.get("edit").click(); f.get("draft").value = "Old thread draft";
+  f.get("edit-form").listeners.submit({preventDefault() {}});
+  const oldEpoch = context.goalView.capture();
+  const invalidateStart = app.indexOf("  const invalidateGoalPage = "), invalidateEnd = app.indexOf("  const sidebarMenu = ", invalidateStart);
+  const renderStart = app.indexOf("  const renderThread = "), renderEnd = app.indexOf("    if (bindingChanged) {", renderStart);
+  assert(invalidateStart > 0 && invalidateEnd > invalidateStart && renderEnd > renderStart);
+  const replace = vm.runInNewContext(app.slice(invalidateStart, invalidateEnd) + app.slice(renderStart, renderEnd) + "\n}; renderThread;", context);
+  replace({threadId: "thread-2"});
+  assert.equal(imageResets, 1);
+  assert.equal(context.currentThreadId, "thread-2"); assert(goalSignal.aborted);
+  assert.equal(f.get("dialog").open, false); assert.equal(f.get("draft").value, "");
+  assert.equal(f.get("strip").hidden, false); assert.equal(f.get("summary").textContent, "Conversation changed. Reload this page.");
+  assert.equal(f.get("strip").getAttribute("aria-haspopup"), null);
+  assert.equal(f.get("strip").getAttribute("aria-controls"), null);
+  assert.equal(p.toggle.disabled, true); assert.equal(p.retry.disabled, true);
+  assert.equal(p.status.textContent, "Reload this page to view automatic goal settings.");
+  const replacement = {threadId: "thread-2", goal: goal({threadId: "thread-2", objective: "New active goal"})};
+  releaseGoal({threadId: "thread-1", goal: goal()}); releasePolicy({enabled: false, pending: false});
+  await policyReading; await settled();
+  for (const snapshot of [{threadId: "thread-1", goal: goal()}, replacement]) context.goalView.apply({epoch: oldEpoch, snapshot}, {idle: true});
+  assert.equal(writes, 0); assert.equal(context.goalView.hasActiveGoal(), false);
+  assert.equal(f.get("summary").textContent, "Conversation changed. Reload this page.");
+  assert.equal(f.get("strip").getAttribute("aria-haspopup"), null);
+  assert.equal(f.get("strip").getAttribute("aria-controls"), null);
+  assert.equal(p.status.textContent, "Reload this page to view automatic goal settings.");
+  f.get("strip").click(); f.get("strip").click(); assert.equal(reloads, 1);
+  const fresh = fixture(), freshView = mountGoalView({document: fresh.document, isCurrent: () => true});
+  freshView.apply({snapshot: replacement}, {idle: true});
+  assert.equal(fresh.get("strip").getAttribute("aria-haspopup"), "dialog");
+  assert.equal(fresh.get("strip").getAttribute("aria-controls"), "goal-dialog");
+  assert.equal(fresh.get("summary").textContent, "New active goal"); assert(freshView.hasActiveGoal());
+  const stop = app.split("\n").find(line => line.includes("composerView?.setInterruptEnabled("));
+  let stopEnabled;
+  vm.runInNewContext(stop, {composerView: {setInterruptEnabled: value => {stopEnabled = value;}}, interactive: true,
+    executionHeld: false, threadActive: false, goalView: freshView, codexBackend: true, composerReady: true, client: {isCurrentConversation: () => true}});
+  assert.equal(stopEnabled, true, "fresh active goal enables Stop even while its thread is idle");
+});
+
+function syncFixture(supported, goalReader = null) {
+  const app = fs.readFileSync(path.join(__dirname, "static/app.js"), "utf8");
+  const start = app.indexOf("  const restartConversationSync ="), end = app.indexOf("  setInterval(() => { void refreshPending();", start);
+  let options, goalReads = 0, snapshot = goal(), failThread = false, failGoal = false;
+  const applied = [], observedGoals = [];
+  const context = {sync: null, conversationAssets: {
+    createConversationSync(value) { options = value; return {}; },
+    readTranscriptPage: async () => { if (failThread) throw Error("thread failed"); return {threadId: "thread-1", status: "idle"}; },
+  }, interactive: true, executionHeld: false, piBackend: false,
+  piPageScope: {epoch: 0}, settingsWriteGeneration: 0, piDispatchRevision: 0,
+  client: {eventsPath: () => "/events", goal: async ({signal}) => { assert(signal); goalReads++; if (goalReader) return goalReader({signal}); if (failGoal) throw Error("goal failed"); return {threadId: "thread-1", goal: snapshot}; }},
+  goalView: supported ? {apply: value => observedGoals.push(value)} : null, goalPolicyView: null, piWorkflows: null,
+  currentThreadId: "thread-1", threadActive: false, threadStatusBadge: {isVerifiedIdle: () => false},
+  renderThread: value => applied.push(value), refreshActivityForTranscript() {}, scheduleHistoryRepair() {}, updateMessageActions() {}, messageDispatcher: null,
+  activityDisplayBinding: () => "binding", updateCodexWork() {},
+  pagingHelpersAvailable: true, pagingUnavailable: false, refreshPending() {}, refreshQueue() {}, refreshActivity() {}, loadCollaborationModes() {},
+  Promise, Error};
+  vm.runInNewContext(app.slice(start, end) + "restartConversationSync();", context);
+  return {read: (signal = new AbortController().signal) => options.read(signal), count: () => goalReads,
+    apply: (value, isCurrent = () => true) => options.apply(value, {isCurrent}), applied, observedGoals,
+    setGoal: value => { snapshot = value; }, failThread: () => {failThread = true;}, failGoal: () => {failGoal = true;}};
+}
+
+test("existing sync owns one passive goal read per cycle including goal-only changes", async () => {
+  const f = syncFixture(true);
+  assert.equal((await f.read()).goalObservation.snapshot.goal.status, "active");
+  f.setGoal(goal({status: "paused"}));
+  assert.equal((await f.read()).goalObservation.snapshot.goal.status, "paused");
+  assert.equal(f.count(), 2);
+  const unsupported = syncFixture(false); await unsupported.read(); await unsupported.read();
+  assert.equal(unsupported.count(), 0);
+});
+
+const clientModule = process.env.PORTAL_GOAL_CLIENT_MODULE;
+test("shipped manual goal creation uses the ordinary lead HTTP route and refuses conflict or wrong thread", {skip: !clientModule || !process.env.PORTAL_GOAL_HTTP_ORIGIN}, async () => {
+  const {createConversationClient} = await import(pathToFileURL(clientModule));
+  const {createSessionClient} = require("./static/app.js"), requests = [];
+  const conversation = createConversationClient({id: "example", conversationPath: "/api/sessions/example",
+    fetch: (route, options = {}) => {
+      requests.push({route, method: options.method || "GET", body: options.body && JSON.parse(options.body)});
+      return fetch(new URL(route, process.env.PORTAL_GOAL_HTTP_ORIGIN), {...options,
+        headers: {...options.headers, Origin: process.env.PORTAL_GOAL_TRUSTED_ORIGIN}});
+    }});
+  const client = createSessionClient("example", () => assert.fail("goal methods must use the shared client"), conversation);
+  const {mountGoalView} = await viewModule, f = fixture(); let complete;
+  const settledWrite = new Promise(resolve => {complete = resolve;});
+  const view = mountGoalView({document: f.document, isCurrent: () => true, canWrite: () => true,
+    readGoal: options => client.goal(options), writeGoal: (change, options) => client.mutateGoal(change, options), onSettled: complete});
+  const initial = await client.goal(); assert.deepEqual(initial, {threadId: "thread-1", goal: null});
+  view.apply({snapshot: initial}, {idle: true}); f.get("set").click();
+  f.get("draft").value = "Create through the ordinary lead route";
+  f.get("edit-form").listeners.submit({preventDefault() {}}); await settledWrite;
+  assert.equal(f.get("status").textContent, "Goal saved."); assert.equal(view.hasActiveGoal(), true);
+  const create = {action: "create", expectedGoal: null, expectedThreadId: "thread-1", objective: "Create through the ordinary lead route"};
+  assert.deepEqual(requests.filter(value => value.method === "POST").map(value => value.body), [create]);
+  await assert.rejects(client.mutateGoal(create), error => error.code === "goal_conflict");
+  await assert.rejects(client.mutateGoal({...create, expectedThreadId: "foreign-thread"}), error => error.status === 400);
+  assert(requests.every(value => value.route === "/api/sessions/example/goal"));
+});
+
+test("hung optional goal reaches its client deadline while healthy transcript applies", {skip: !clientModule}, async t => {
+  const {createConversationClient, refreshPolicy} = await import(pathToFileURL(clientModule));
+  t.mock.timers.enable({apis: ["setTimeout"]});
+  let release, requests = 0;
+  const client = createConversationClient({id: "fixture", fetch: () => {requests++; return new Promise(resolve => {release = resolve;});}});
+  const f = syncFixture(true, client.goal), reading = f.read();
+  await settled();
+  t.mock.timers.tick(Math.min(refreshPolicy.readDeadlineMs, refreshPolicy.transcriptDeadlineMs / 2));
+  const value = await reading; f.apply(value);
+  assert.equal(f.applied.length, 1); assert.equal(f.applied[0].threadId, "thread-1");
+  assert.match(f.observedGoals[0].error.message, /timed out/); assert.equal(requests, 1);
+  release({ok: true, json: async () => ({threadId: "thread-1", goal: goal()})}); await settled();
+  assert.equal(f.observedGoals.length, 1, "late transport success cannot replace timeout observation");
+  assert.equal(f.count(), 1);
+});
+
+test("parent cancellation retires the joined goal observation before late transport settles", {skip: !clientModule}, async () => {
+  const {createConversationClient} = await import(pathToFileURL(clientModule));
+  let release, requests = 0;
+  const client = createConversationClient({id: "fixture", fetch: () => {requests++; return new Promise(resolve => {release = resolve;});}});
+  const f = syncFixture(true, client.goal), controller = new AbortController(), reading = f.read(controller.signal);
+  await settled(); controller.abort(new Error("page retired"));
+  const value = await reading; f.apply(value, () => false);
+  assert.equal(f.applied.length, 0); assert.equal(f.observedGoals.length, 0);
+  release({ok: true, json: async () => ({threadId: "thread-1", goal: goal()})}); await settled();
+  assert.equal(f.observedGoals.length, 0); assert.equal(requests, 1); assert.equal(f.count(), 1);
+});
+
+test("optional goal failure leaves required transcript semantics intact", async () => {
+  const f = syncFixture(true); f.failGoal();
+  const value = await f.read();
+  assert.equal(value.threadId, "thread-1"); assert(value.goalObservation.error);
+  f.failThread(); await assert.rejects(f.read(), /thread failed/);
+});
+
+const baseURL = process.argv[2]?.startsWith("https://") ? process.argv[2] : null;
+test("shipped goal markup keeps one row on desktop/touch and supports keyboard focus", {skip: !baseURL}, async () => {
+  const {chromium, expect} = require("@playwright/test");
+  const browser = await chromium.launch({headless: true, channel: "chromium"});
+  try {
+    for (const width of [1100, 360]) {
+      const context = await browser.newContext({ignoreHTTPSErrors: true, viewport: {width, height: 900}, hasTouch: width === 360});
+      const page = await context.newPage();
+      // Isolate this component while retaining shipped markup, CSS and module.
+      await page.route("**/static/app.js?*", route => route.fulfill({contentType: "text/javascript", body: ""}));
+      await page.goto(`${baseURL}/goal-fixture/?capable=true`);
+      await page.evaluate(async () => {
+        const {mountGoalView} = await import("/static/goal-ui.js?v=3");
+        window.goalCurrent = true; window.goalWrites = 0; window.goalNative = null;
+        window.goalView = mountGoalView({document, isCurrent: () => window.goalCurrent, canWrite: () => true,
+          readGoal: async () => ({threadId: "thread-1", goal: window.goalNative}),
+          writeGoal: () => {++window.goalWrites; return new Promise((_resolve, reject) => {window.rejectGoalWrite = reject;});}});
+      });
+      const activate = async id => {
+        if (width === 360) await page.locator(id).tap();
+        else {await page.locator(id).focus(); await page.keyboard.press("Enter");}
+      };
+      const editorFooter = async () => {
+        assert.equal(await page.locator("#goal-dialog .dialog-actions:visible").count(), 1);
+        assert.deepEqual(await page.locator("#goal-dialog .dialog-actions button:visible").allTextContents(), ["Cancel", "Save"]);
+        await expect(page.locator("#goal-close")).toBeHidden();
+        const cancel = await page.locator("#goal-edit-cancel").boundingBox(), save = await page.locator("#goal-save").boundingBox();
+        assert(cancel && save && Math.abs(cancel.y-save.y) < 1, "Cancel and Save share one row");
+        assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+      };
+      const textareaHeight = await page.locator("#message-form textarea").evaluate(el => el.getBoundingClientRect().height);
+      await page.evaluate(() => {
+        window.goalView.apply({snapshot: {threadId: "thread-1", goal: null}}, {idle: true});
+        document.getElementById("message-send").textContent = "Steer now";
+        document.getElementById("message-queue").hidden = false;
+      });
+      await expect(page.locator("#goal-set")).toBeVisible(); await expect(page.locator("#goal-set")).toBeEnabled();
+      assert.equal(await page.locator("#goal-strip").evaluate(el => el.getBoundingClientRect().height), 0);
+      assert(await page.locator("#goal-set").evaluate(el => el.parentElement.classList.contains("composer-actions") &&
+        el.previousElementSibling.id === "message-queue" && el.nextElementSibling.id === "codex-mode"));
+      await activate("#goal-set"); await editorFooter();
+      await expect(page.locator("#goal-draft")).toBeFocused(); await expect(page.locator("#goal-budget-mode")).toHaveValue("default");
+      await expect(page.locator("#goal-budget-custom")).toBeHidden(); await expect(page.locator("#goal-budget-draft")).toBeDisabled();
+      await expect(page.locator("#goal-budget-mode")).toHaveAttribute("aria-describedby", "goal-budget-default-hint");
+      await expect(page.locator("#goal-budget-default-hint")).toHaveText("Use the configured limit, or no budget if none is configured.");
+      await expect(page.locator("#goal-management-hint")).toHaveText("Set a goal here manually. To let the lead manage goals, use Settings → Automation.");
+      await page.locator("#goal-draft").fill("Custom draft");
+      if (width === 360) await page.locator("#goal-budget-mode").selectOption("custom");
+      else {await page.locator("#goal-budget-mode").focus(); await page.keyboard.press("ArrowDown");}
+      await expect(page.locator("#goal-budget-mode")).toHaveValue("custom");
+      await expect(page.locator("#goal-budget-draft")).toBeVisible(); await expect(page.locator("#goal-save")).toBeDisabled();
+      await expect(page.locator("#goal-budget-draft")).toHaveAttribute("aria-describedby", "goal-budget-hint");
+      await expect(page.locator("#goal-budget-hint")).toHaveText("A soft limit for the lead’s goal work. Team members’ usage is excluded.");
+      await page.locator("#goal-budget-draft").fill("1.5"); await expect(page.locator("#goal-save")).toBeDisabled();
+      await page.locator("#goal-budget-draft").fill("250"); await expect(page.locator("#goal-save")).toBeEnabled();
+      await page.locator("#goal-budget-mode").selectOption("default"); await expect(page.locator("#goal-budget-draft")).toBeHidden();
+      await page.locator("#goal-budget-mode").selectOption("custom"); await expect(page.locator("#goal-budget-draft")).toHaveValue("250");
+      await activate("#goal-edit-cancel"); await expect(page.locator("#goal-dialog")).toBeHidden(); await expect(page.locator("#goal-set")).toBeFocused();
+      await activate("#goal-set"); await expect(page.locator("#goal-draft")).toHaveValue("");
+      await page.keyboard.press("Escape"); await expect(page.locator("#goal-set")).toBeFocused();
+      assert.equal(await page.evaluate(() => window.goalWrites), 0);
+      await activate("#goal-set"); await page.locator("#goal-draft").fill("Retain uncertain draft");
+      await activate("#goal-save"); await expect(page.locator("#goal-status")).toHaveText("Saving…");
+      await expect(page.locator("#goal-save")).toBeDisabled(); await expect(page.locator("#goal-edit-cancel")).toBeDisabled();
+      await page.keyboard.press("Escape"); await expect(page.locator("#goal-dialog")).toBeVisible();
+      await page.evaluate(() => window.rejectGoalWrite(new Error("Reply lost")));
+      await expect(page.locator("#goal-status")).toHaveText("Could not confirm the change. Review the current goal before trying again.");
+      await expect(page.locator("#goal-draft")).toHaveValue("Retain uncertain draft"); await editorFooter();
+      assert.equal(await page.evaluate(() => window.goalWrites), 1); await activate("#goal-edit-cancel");
+      assert.equal(await page.locator("#message-form textarea").evaluate(el => el.getBoundingClientRect().height), textareaHeight);
+      const short = goal({tokenBudget: 500});
+      await page.evaluate(value => {window.goalNative=value; window.goalView.apply({snapshot: {threadId: "thread-1", goal: value}}, {idle: true});}, short);
+      await expect(page.locator("#goal-set")).toBeHidden();
+      const rowHeight = await page.locator("#goal-strip").evaluate(el => el.getBoundingClientRect().height);
+      const objective = "<svg onload=alert(1)>\n" + "Long objective: " + "x".repeat(2000);
+      await page.evaluate(value => {window.goalNative=value; window.goalView.apply({snapshot: {threadId: "thread-1", goal: value}}, {idle: true});}, {...short, objective});
+      assert.equal(await page.locator("#goal-strip").evaluate(el => el.getBoundingClientRect().height), rowHeight);
+      assert.equal(await page.locator("#message-form textarea").evaluate(el => el.getBoundingClientRect().height), textareaHeight);
+      assert(await page.locator("#goal-summary").evaluate(el => el.scrollWidth > el.clientWidth));
+      assert.equal(await page.locator("#goal-summary svg").count(), 0);
+      await activate("#goal-strip"); await expect(page.locator("#goal-objective")).toHaveText(objective);
+      await expect(page.locator("#goal-close")).toBeVisible(); await expect(page.locator("#goal-save")).toBeHidden();
+      await activate("#goal-edit"); await editorFooter();
+      await expect(page.locator("#goal-budget-mode")).toHaveValue("custom"); await expect(page.locator("#goal-budget-draft")).toHaveValue("500");
+      await page.locator("#goal-draft").fill("Discard edit draft"); await page.locator("#goal-budget-mode").selectOption("default");
+      await expect(page.locator("#goal-budget-draft")).toBeDisabled(); await activate("#goal-edit-cancel");
+      await expect(page.locator("#goal-dialog")).toBeHidden(); await expect(page.locator("#goal-strip")).toBeFocused();
+      await activate("#goal-strip"); await expect(page.locator("#goal-edit")).toBeVisible(); await expect(page.locator("#goal-pause")).toBeVisible();
+      await activate("#goal-edit"); await expect(page.locator("#goal-draft")).toHaveValue(objective);
+      await page.keyboard.press("Escape"); await expect(page.locator("#goal-strip")).toBeFocused();
+      assert.equal(await page.evaluate(() => window.goalWrites), 1);
+      await page.goto(`${baseURL}/goal-fixture/?capable=false`);
+      assert.equal(await page.locator("#goal-strip, #goal-dialog, #goal-set, #goal-management-hint").count(), 0);
+      await page.goto(`${baseURL}/goal-index-fixture/`);
+      assert.equal(await page.locator('#new-session-form [name="automaticGoals"]').count(), 1);
+      assert(await page.locator('#new-session-form [name="automaticGoals"]').evaluate(el => !el.closest("details") && el.checked));
+      await expect(page.locator('[data-automatic-goals] label')).toHaveText("Manage goals automatically");
+      await context.close();
+    }
+  } finally { await browser.close(); }
+});

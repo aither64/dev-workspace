@@ -44,9 +44,11 @@
     deleteQueued: conversation?.deleteQueued,
     startQueue: conversation?.startQueue,
     settings: conversation?.settings,
+    goal: conversation?.goal,
+    mutateGoal: conversation?.mutateGoal,
     models: conversation?.models,
-    fork: (name, creationDate, model, reasoningEffort, sensitive = false, browserNotificationsEnabled = true, provider = "") => request(`${apiPath(slug, "fork")}${selectedMember ? `?member=${encodeURIComponent(selectedMember)}` : ""}`, {
-      method: "POST", body: JSON.stringify({name, creationDate, ...(model === undefined ? {} : {model}), ...(reasoningEffort === undefined ? {} : {reasoningEffort}), browserNotificationsEnabled, ...(provider ? {provider} : {}), ...(sensitive ? {sensitive: true} : {})}),
+    fork: (name, creationDate, model, reasoningEffort, sensitive = false, browserNotificationsEnabled = true, provider = "", automaticGoals = undefined) => request(`${apiPath(slug, "fork")}${selectedMember ? `?member=${encodeURIComponent(selectedMember)}` : ""}`, {
+      method: "POST", body: JSON.stringify({name, creationDate, ...(model === undefined ? {} : {model}), ...(reasoningEffort === undefined ? {} : {reasoningEffort}), browserNotificationsEnabled, ...(typeof automaticGoals === "boolean" ? {automaticGoals} : {}), ...(provider ? {provider} : {}), ...(sensitive ? {sensitive: true} : {})}),
     }),
     controlCluster: (kind, action) => request(apiPath(slug, `${action}-cluster`), {
       method: "POST", body: JSON.stringify({kind}),
@@ -121,6 +123,13 @@
     return {state, reason, ready: interactive === true && !reason,
       executionHeld: typeof recovery.executionHeld === "boolean" ? recovery.executionHeld : state !== "active"};
   };
+  const stopOutcomeMessage = (result, error = null) => {
+    if (!result || typeof result.goalPaused !== "boolean") return error?.message || "";
+    if (result.goalPaused && !result.pauseError && !result.interruptError && !result.reconcileError && (result.interrupted || result.idle)) return "Stop confirmed.";
+    if (result.goalPaused && !result.pauseError && !result.interrupted && !result.idle) return "Goal paused. The current turn may still be running.";
+    if (!result.goalPaused || result.pauseError) return "Stop is incomplete. Goal continuation may still be active.";
+    return "Stop could not be fully confirmed. Check the current goal and turn.";
+  };
   const createThreadStatusBadge = (badge, initialThreadId, onRecovery = () => {}) => {
     let threadId = initialThreadId, generation = 0, nativeStatus = null, verifiedIdle = false;
     const render = () => {
@@ -167,6 +176,7 @@
     const interrupt = form.querySelector("#interrupt");
     const interruptHome = interrupt.parentElement;
     let planVisible = false;
+    let interruptBusy = false;
 
     const update = ({focusComposer = false, previousQuestion = null, previousFocus = document.activeElement} = {}) => {
       const question = pending?.querySelector(".question-approval");
@@ -209,8 +219,13 @@
       },
       setInterruptEnabled(enabled) {
         const wasFocused = document.activeElement === interrupt;
-        interrupt.disabled = !enabled;
+        interrupt.disabled = !enabled || interruptBusy;
         if (wasFocused && !enabled) update({focusComposer: true});
+      },
+      setInterruptPending(pending) {
+        interruptBusy = pending;
+        interrupt.textContent = pending ? "Stopping…" : "Stop";
+        if (pending) interrupt.disabled = true;
       },
       setPlanVisible(visible, focusComposer = false) {
         planVisible = visible;
@@ -1657,6 +1672,7 @@
       team: typeof value.team === "string" ? value.team : "",
       catalogDigest: typeof value.catalogDigest === "string" ? value.catalogDigest : "",
       ...(value.browserNotificationsEnabled === undefined ? {} : {browserNotificationsEnabled: value.browserNotificationsEnabled !== false}),
+      ...(typeof value.automaticGoals === "boolean" ? {automaticGoals: value.automaticGoals} : {}),
     };
     if (kind === "new") draft.goal = value.goal;
     return draft;
@@ -1664,6 +1680,16 @@
   const loadCreationDraft = (storage, key, kind) => {
     try { return normalizeCreationDraft(JSON.parse(storage?.getItem(key) || "null"), kind); }
     catch (_error) { return null; }
+  };
+  const automaticGoalsCreationFields = form => {
+    const field = form?.elements?.automaticGoals;
+    return field && field.dataset?.automaticGoalsPresent !== "false" && field.closest?.("[data-automatic-goals]")?.hidden !== true ? {automaticGoals: field.checked === true} : {};
+  };
+  const restoreAutomaticGoalsCreation = (form, draft) => {
+    const field = form?.elements?.automaticGoals;
+    if (!field) return;
+    field.dataset.automaticGoalsPresent = String(draft == null || typeof draft.automaticGoals === "boolean");
+    field.checked = draft == null ? field.defaultChecked : draft.automaticGoals === true;
   };
   const storeCreationDraft = (storage, key, value, kind) => {
     const draft = normalizeCreationDraft(value, kind);
@@ -1822,7 +1848,7 @@
   if (typeof module !== "undefined" && module.exports) {
     module.exports = {
       workspaceArchivePresentation, automaticReasoningLabel, createRequest, createSessionClient, createCodexLimitsReader, createScopedProviderReader, autoArchivePresentation, archiveFailurePresentation,
-      currentCompletedPlan, planIdentity, planActionContext, pendingPlanImplementation, planRecoveryRequest, recoveryInputState, createThreadStatusBadge, createComposerView,
+      currentCompletedPlan, planIdentity, planActionContext, pendingPlanImplementation, planRecoveryRequest, recoveryInputState, stopOutcomeMessage, createThreadStatusBadge, createComposerView,
       createPromptSnooze, promptIdentity, promptDraftKey, respondWithRecovery, autoResolutionLabel, beforeRequestInputAction, clearThreadStorage,
       configureDurableAttemptStore,
       deleteQueueAttempt, deleteRequestInputDraft, deleteSendAttempt,
@@ -1845,14 +1871,14 @@
       resourceCountPresentation, sessionTabFromHash, sessionTabFromLocation, activityWaitLabel, activityStatusLabel, activityStatusPresentation, teamActivityPresentation, teamWorkPresentation,
       transcriptEntriesForFilter, transcriptEntryVisible,
       transcriptErrorPresentation, wrapMarkdownTables, renderMessageMarkdown,
-      creationSubmitEligible, effortSelectionForModelRefresh, loadCreationDraft, normalizeCreationDraft,
+      creationSubmitEligible, effortSelectionForModelRefresh, loadCreationDraft, normalizeCreationDraft, automaticGoalsCreationFields, restoreAutomaticGoalsCreation,
       creationDraftCatalogRecovery, planSessionCreationSettings, planSessionDraftKey, storeCreationDraft,
       creationCLICommand, createPiWorkflowPage, createPiConversationScope, scopedConversationStorage, storageThreadSegment,
     };
     return;
   }
 
-  const conversationAssets = await import("/codex/assets/conversation.js?v=34");
+  const conversationAssets = await import("/codex/assets/conversation.js?v=35");
   sharedTranscriptPresentation = conversationAssets.transcriptEntryPresentation;
   sharedTranscriptVisible = conversationAssets.transcriptEntryVisible;
   refreshPolicy = conversationAssets.refreshPolicy;
@@ -1890,7 +1916,12 @@
   const codexBackend = body.dataset.sessionBackend === "codex";
   const piBackend = body.dataset.sessionBackend === "pi";
   const piPageScope = createPiConversationScope({body, fetchRequest: globalThis.fetch.bind(globalThis)});
-  let piWorkflows = null;
+  let piWorkflows = null, goalView = null, goalPolicyView = null, goalPageInvalid = false, goalIsCurrent = () => false;
+  const invalidateGoalPage = (options = {}) => {
+    goalPageInvalid = true;
+    goalView?.invalidate(options);
+    goalPolicyView?.suspend(options.reloadRequired ? "Reload this page to view automatic goal settings." : "");
+  };
   const sidebarMenu = document.getElementById("sidebar-menu");
   const sidebarMenuToggle = document.querySelector(".sidebar-menu-toggle");
   const sessionActions = document.getElementById("session-actions");
@@ -2074,6 +2105,23 @@
   client.isCurrentConversation = () => !piBackend || piPageScope.current();
 
   let currentThreadId = body.dataset.threadId || "";
+  const goalBinding = () => JSON.stringify([body.dataset.session, body.dataset.sessionObservation,
+    body.dataset.conversationId, body.dataset.conversationScope, body.dataset.selectedMember, currentThreadId]);
+  const initialGoalBinding = goalBinding();
+  goalIsCurrent = () => !goalPageInvalid && goalBinding() === initialGoalBinding && client.isCurrentConversation();
+  if (document.getElementById("goal-strip")) {
+    try {
+      const {mountGoalView} = await import("/static/goal-ui.js?v=3");
+      if (goalIsCurrent()) goalView = mountGoalView({document, isCurrent: goalIsCurrent,
+        canWrite: () => document.getElementById("goal-strip").dataset.goalWrite === "true" && interactive && !executionHeld,
+        readGoal: options => client.goal(options), writeGoal: (change, options) => client.mutateGoal(change, options),
+        onSettled: () => sync?.scheduleRefresh(0), confirm: message => globalThis.confirm(message)});
+    } catch (_) {
+      const strip = document.getElementById("goal-strip");
+      document.getElementById("goal-summary").textContent = "Information unavailable";
+      strip.hidden = false; strip.disabled = true;
+    }
+  }
   let selectedWorkerProviderLabel = "";
   let selectedMemberProviderID = "";
   let selectedMemberProviderRoute = "";
@@ -2998,6 +3046,14 @@
     scheduleIndexProgress();
   };
   const isPiCreation = form => form?.id === "new-session-form" && form.elements.backend?.value === "pi";
+  const updateAutomaticGoalsCreation = form => {
+    const field = form.elements.automaticGoals, row = form.querySelector("[data-automatic-goals]");
+    if (!field || !row) return;
+    const backend = form.elements.backend;
+    const supported = !backend || backend.selectedOptions?.[0]?.dataset.automaticGoalsSupported === "true";
+    row.hidden = !supported;
+    field.disabled = !supported || form.dataset.requestLocked === "true";
+  };
   const creationSelectionEpochs = new WeakMap();
   const creationSelectionEpoch = form => creationSelectionEpochs.get(form) || 0;
   const invalidateCreationSelection = form => creationSelectionEpochs.set(form, creationSelectionEpoch(form) + 1);
@@ -3026,6 +3082,7 @@
     const modelLabel = form.querySelector("[data-creation-model-label]"), effortLabel = form.querySelector("[data-creation-effort-label]");
     if (modelLabel) modelLabel.textContent = pi ? "Model" : form.elements.team ? "Lead model" : "Model";
     if (effortLabel) effortLabel.textContent = pi ? "Thinking" : form.elements.team ? "Lead reasoning effort" : "Reasoning effort";
+    updateAutomaticGoalsCreation(form);
   };
   let creationDraft = null;
   let planSessionDraft = null;
@@ -3103,6 +3160,8 @@
     });
   };
   for (const form of document.querySelectorAll("#new-session-form, #plan-session-form, #fork-form")) {
+    updateAutomaticGoalsCreation(form);
+    for (const type of ["input", "change"]) form.elements.automaticGoals?.addEventListener(type, () => { form.elements.automaticGoals.dataset.automaticGoalsPresent = "true"; });
     const select = form.elements.provider;
     if (!select) continue;
     select.dataset.providerIntent = "";
@@ -3127,6 +3186,7 @@
       const readFields = () => ({
         sensitive: form.elements.sensitive?.checked ? "true" : "", name: form.elements.name.value, goal: form.elements.goal.value, date: form.elements.creation_date.value,
         browserNotificationsEnabled: form.elements.browserNotificationsEnabled?.checked !== false,
+        ...automaticGoalsCreationFields(form),
         provider:isPiCreation(form) ? "" : creationProviderValue(form),
         ...managedDraftPolicyForStorage(form, {
           model: form.elements.model?.value || "", effort: form.elements.effort?.value || "",
@@ -3221,6 +3281,7 @@
         restoreDraftSelect(form.elements.backend, [4, 5].includes(creationDraft.schema) ? "pi" : "codex", "Pi");
         renderCreationBackend(form);
         if (form.elements.browserNotificationsEnabled) form.elements.browserNotificationsEnabled.checked = creationDraft.browserNotificationsEnabled;
+        restoreAutomaticGoalsCreation(form, creationDraft);
         for (const [key, name] of [["name", "name"], ["goal", "goal"], ["date", "creation_date"]]) {
           form.elements[name].value = creationDraft[key];
         }
@@ -3292,7 +3353,7 @@
           if (requested === "pi") {
             const input = form.elements.piProviderDigest;
             if (!input) throw new Error("Pi is unavailable for this workspace.");
-            codexPair = {model: form.elements.model.value, effort: form.elements.effort.value, provider: creationProviderValue(form)};
+            codexPair = {model: form.elements.model.value, effort: form.elements.effort.value, provider: creationProviderValue(form), ...automaticGoalsCreationFields(form)};
             savedRequest.selectBackend("pi", {piProviderDigest: input.value, model: form.elements.team?.selectedOptions?.[0]?.dataset.piLeadModel || input.dataset.piModel, effort: form.elements.team?.selectedOptions?.[0]?.dataset.piLeadEffort || input.dataset.piThinking}, 0);
             form.elements.uploadScope.value = savedRequest.draft.scope?.id || "";
             populatePiCreationSettings(form, savedRequest.draft.model, savedRequest.draft.effort);
@@ -3307,10 +3368,17 @@
             void refreshCreationProvider(form); void loadModels(form); void initCreationUploads();
           }
           creationDraft = savedRequest.draft;
+          restoreAutomaticGoalsCreation(form, creationDraft);
           renderCreationBackend(form); saveCreationDraft(); updateManagedFormSubmitEligibility(form, {uploadReady: true});
         } catch (error) { form.elements.backend.value = original; showFailure(error); }
       });
-      form.addEventListener("reset", event => { if (savedRequest.draft.schema >= 4 || savedRequest.draft.body !== null) event.preventDefault(); });
+      form.addEventListener("reset", event => {
+        if ([4, 5].includes(savedRequest.draft.schema) || savedRequest.draft.body !== null) {event.preventDefault(); return;}
+        queueMicrotask(() => {
+          if (!Object.hasOwn(savedRequest.draft, "automaticGoals")) restoreAutomaticGoalsCreation(form, savedRequest.draft);
+          saveCreationDraft();
+        });
+      });
       void initCreationUploads();
       form.addEventListener("submit", async (event) => {
         event.preventDefault();
@@ -3975,6 +4043,24 @@
       request, slug, policy: refreshPolicy, createNotice: conversationAssets.createRefreshNotice,
       readOnly: body.dataset.archived === "true" || body.dataset.lifecycle !== "active",
     }));
+  }
+  if (document.getElementById("goal-policy")) {
+    try {
+      const {mountGoalPolicyView} = await import("/static/goal-ui.js?v=3");
+      goalPolicyView = mountGoalPolicyView({document, request, path: apiPath(slug, "goal-policy"),
+        // Policy activation may finish while execution recovery remains held.
+        isCurrent: () => goalIsCurrent(), canChange: () => interactive && body.dataset.archived !== "true"});
+      const refresh = () => { if (document.getElementById("settings")?.classList.contains("active")) void goalPolicyView.refresh(); };
+      document.addEventListener("session-section-change", event => { if (event.detail === "settings") refresh(); });
+      addEventListener("focus", refresh);
+      addEventListener("pagehide", () => goalPolicyView.suspend());
+      addEventListener("pageshow", event => { if (event.persisted) refresh(); });
+      refresh();
+    } catch (_) {
+      document.getElementById("goal-policy").hidden = false;
+      const status = document.getElementById("goal-policy-status");
+      status.textContent = "Automatic goal settings are unavailable."; status.hidden = false;
+    }
   }
   const retryPolicyPanel = document.getElementById("session-retry-policy");
   if (retryPolicyPanel) {
@@ -4968,7 +5054,10 @@
     try {
       const payload = await client.details({signal: read.signal});
       if (!currentDetails() || read.signal.aborted) return;
-      if (payload.observationIdentity && payload.observationIdentity !== body.dataset.sessionObservation) throw new Error("Session identity changed. Reload the session.");
+      if (payload.observationIdentity && payload.observationIdentity !== body.dataset.sessionObservation) {
+        invalidateGoalPage();
+        throw new Error("Session identity changed. Reload the session.");
+      }
       if (piBackend) {
         if (payload.sessionBackend !== "pi" || payload.conversationScope !== piPageScope.scope) {
           rejectedBinding = true;
@@ -6023,7 +6112,7 @@
     if (queueButton) queueButton.disabled = !inputReady || !composerReady || !composerUploadReady || liveSettingsSaving;
     if (queueButton) { queueButton.textContent = "Queue next"; queueButton.hidden = !threadActive || (portalDeliverySupported ? !portalDeliveryMetadata?.deliveryModes?.includes("followUp") : piBackend && !piInputDeliverySupported); }
     if (queueStart) queueStart.disabled = !interactive || threadActive || queueStartInFlight || liveSettingsSaving;
-    composerView?.setInterruptEnabled(interactive && !executionHeld && threadActive && (codexBackend || composerReady) && (client.isCurrentConversation?.() ?? true));
+    composerView?.setInterruptEnabled(interactive && !executionHeld && (threadActive || goalView?.hasActiveGoal()) && (codexBackend || composerReady) && (client.isCurrentConversation?.() ?? true));
     const inputStatus = document.getElementById("message-input-status");
     if (inputStatus) { inputStatus.textContent = inputBlockedReason; inputStatus.hidden = !inputBlockedReason; }
   };
@@ -6472,6 +6561,7 @@
     const threadChanged = Boolean(currentThreadId && currentThreadId !== payload.threadId);
     if (threadChanged) {
       resetImageViewer();
+      invalidateGoalPage({reloadRequired: true});
       piWorkflows?.invalidate();
       resetMode();
       requestInputDrafts.clear(); promptStatuses.clear(); answeredOffers.clear();
@@ -7958,11 +8048,21 @@
     });
     listen(queueButton, "click", () => submitMessage(true));
     listen(interruptButton, "click", async () => {
-      if (!dispatchCurrent() || piBackend && (!interactive || executionHeld)) return;
+      if (!dispatchCurrent() || interruptButton.disabled || piBackend && (!interactive || executionHeld)) return;
+      const feedback = document.getElementById("message-stop-status");
+      const show = (message, failed = false) => {
+        if (feedback && dispatchCurrent()) { feedback.textContent = message; feedback.className = failed ? "notice warning" : "notice"; feedback.hidden = !message; }
+      };
+      composerView?.setInterruptPending(true);
+      show("Stopping…");
       try {
-        await client.interrupt();
-        if (dispatchCurrent()) scheduleRefresh(0);
-      } catch (error) { if (dispatchCurrent()) alert(error.message); }
+        const result = await client.interrupt();
+        if (dispatchCurrent()) show(stopOutcomeMessage(result));
+      } catch (error) { if (dispatchCurrent()) show(stopOutcomeMessage(error.stop, error), true); }
+      finally {
+        composerView?.setInterruptPending(false);
+        if (dispatchCurrent()) { updateMessageActions(); scheduleRefresh(0); }
+      }
     });
     composerReady = true;
     updateMessageActions();
@@ -8085,6 +8185,7 @@
     const draft = normalizeCreationDraft({
       name: planSessionForm.elements.name.value,
       browserNotificationsEnabled: planSessionForm.elements.browserNotificationsEnabled?.checked !== false,
+      ...automaticGoalsCreationFields(planSessionForm),
       date: planSessionForm.elements.creationDate.value,
       provider: creationProviderValue(planSessionForm),
       ...policy,
@@ -8109,6 +8210,7 @@
       planSessionDraftStorage, planSessionDraftKey(slug, planSessionSnapshot), "plan",
     );
     managedDraftRecoveries.delete(planSessionForm);
+    restoreAutomaticGoalsCreation(planSessionForm, planSessionDraft);
     if (planSessionDraft) {
       planSessionForm.elements.name.value = planSessionDraft.name;
       if (planSessionForm.elements.browserNotificationsEnabled) planSessionForm.elements.browserNotificationsEnabled.checked = planSessionDraft.browserNotificationsEnabled !== false;
@@ -8147,6 +8249,7 @@
         provider: creationProviderValue(planSessionForm),
         sensitive: Boolean(planSessionForm.elements.sensitive?.checked),
         browserNotificationsEnabled: planSessionForm.elements.browserNotificationsEnabled?.checked !== false,
+        ...automaticGoalsCreationFields(planSessionForm),
         ...planSessionSnapshot,
         name: planSessionForm.elements.name.value,
         creationDate: planSessionForm.elements.creationDate.value,
@@ -8510,6 +8613,7 @@
           Boolean(forkForm.elements.sensitive?.checked),
           forkForm.elements.browserNotificationsEnabled?.checked !== false,
           forkForm.dataset.inheritsSettings === "true" ? "" : creationProviderValue(forkForm),
+          automaticGoalsCreationFields(forkForm).automaticGoals,
         );
         progress.stop();
         location.assign(result.url);
@@ -8578,9 +8682,15 @@
       updateCodexWork();
       const reading = pagingHelpersAvailable ?
         conversationAssets.readTranscriptPage(client, {signal, legacy: pagingUnavailable}) : client.thread({signal});
-      return reading.then(payload => {
+      // Goal-only native events invalidate this same owner even when no
+      // transcript item changed. Unsupported pages perform no goal reads.
+      const goalEpoch = goalView?.capture?.();
+      const goalReading = goalView ? Promise.resolve().then(() => client.goal({signal})).then(
+        snapshot => ({snapshot, epoch: goalEpoch}), error => ({error, epoch: goalEpoch}),
+      ) : Promise.resolve(null);
+      return Promise.all([reading, goalReading]).then(([payload, goalObservation]) => {
         if (piBackend && (!piPageScope.current() || epoch !== piPageScope.epoch)) throw new Error("Session identity changed. Reload the session.");
-        return {...payload, settingsGeneration, ...(piBackend ? {piDispatchRevision: dispatchRevision} : {})};
+        return {...payload, settingsGeneration, goalObservation, ...(piBackend ? {piDispatchRevision: dispatchRevision} : {})};
       });
     },
     apply: (thread, {isCurrent}) => {
@@ -8591,6 +8701,11 @@
       const wasActive = threadActive;
       renderThread(thread, isCurrent);
       if (!isCurrent()) return;
+      goalView?.apply(thread.goalObservation?.snapshot?.threadId === currentThreadId || thread.goalObservation?.error ?
+        thread.goalObservation : {error: new Error("Goal identity changed.")},
+        {idle: thread.status === "idle" || threadStatusBadge.isVerifiedIdle(currentThreadId)});
+      goalPolicyView?.setIdle(thread.status === "idle" || threadStatusBadge.isVerifiedIdle(currentThreadId));
+      updateMessageActions();
       transcriptActivityRead = null;
       transcriptReadFailed = false; updateCodexWork(true);
       refreshActivityForTranscript();
@@ -8649,6 +8764,8 @@
     interactive = runtimeInteractive === true;
     const input = recoveryInputState(recovery, interactive);
     executionHeld = input.executionHeld;
+    goalView?.refreshAccess();
+    goalPolicyView?.setIdle(latestThreadPayload?.status === "idle" || threadStatusBadge.isVerifiedIdle(currentThreadId));
     recoveryState = input.state;
     inputBlockedReason = input.reason;
     const labels = {stopped: "This session is stopped. Resume it to restore portal access.",

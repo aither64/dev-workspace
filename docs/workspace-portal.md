@@ -581,7 +581,7 @@ An open dialog keeps its draft during polling and reconnects. Reloading starts
 from the server-confirmed pair.
 
 The Plan/Default switch sits with the attachment and Send controls on the left.
-The model summary, pencil icon and Interrupt control sit on the right, centered
+The model summary, pencil icon and Stop control sit on the right, centered
 vertically within their row.
 
 Model and reasoning settings can be saved during active, idle, interrupted and
@@ -905,6 +905,51 @@ retries metadata reads with backoff. Activity reads have a five-second budget
 while active and a thirty-second budget while idle; focus and reconnection prompt
 a fresh read.
 
+## Session goals
+
+Supported lead conversations show one goal row above the composer. Long objectives
+are shortened to fit; select the row to read the full text, status, token usage and
+budget. An absent goal reserves no row. A failed refresh keeps the last confirmed
+goal with an unavailable warning. Pi conversations do not expose goal controls.
+
+When the conversation is idle and has no goal, select **Set goal** beside **Queue
+next** to enter an objective and optional token budget. **Save** creates the goal
+and can start the lead’s goal work; opening the form does not start work.
+
+**Manage goals automatically** in **Settings → Automation** lets the lead create
+and update a goal for work you request in chat. Change the setting while the conversation
+is idle. Changing it does not start work. A pending change shows your requested
+setting, which is not yet in effect. Select **Retry change** to apply it after
+checking the current setting. Existing goals remain visible when automatic goals
+are off.
+
+When created in the portal, new Codex sessions, forks and sessions started from a
+plan offer this choice before creation. New forms start with it on. Existing
+sessions keep their saved setting, and older saved requests without this choice
+stay off.
+
+**Edit** changes the objective and optional token budget while the thread is idle.
+Objectives can contain up to 4,000 Unicode characters. An unchanged budget stays
+unchanged. Choose **Default (recommended)** to use the configured limit, or no
+budget if none is configured. Choose **Custom** to enter a token budget for the
+lead’s goal work; team members’ usage is excluded. In an existing goal, choosing
+**Default** replaces the current budget with the configured default. The dialog
+keeps an open draft during refreshes. If the goal
+changes elsewhere, review the current goal and draft before saving again. An
+uncertain save rereads the goal and retains the draft without repeating the write.
+
+**Pause** prevents future goal continuation and leaves the current turn running.
+**Resume** requests active status; a native usage or budget limit can keep the goal
+limited. **Clear** removes the goal after confirmation and leaves current work
+running. **Stop** pauses goal continuation before interrupting the current turn.
+If either step is unconfirmed, the action notice describes the partial outcome.
+Stop is also available for an idle thread with an active goal.
+
+Usage belongs to the lead's native thread and excludes separately created team
+members. At the token budget, the agent is asked to wrap up; it may use more
+tokens. Recorded time is not a deadline. Reading the goal, reloading the page and
+reconnecting do not activate a paused or unloaded conversation.
+
 ## Automatic turn retries
 
 Automatic retries start enabled for managed lead conversations and
@@ -966,9 +1011,9 @@ The server still verifies the error code, settings, queue, submission ledger
 and managed admission. It never resumes a cold thread or clears native error
 state to make a retry possible.
 
-New input, settings changes, Interrupt and session Stop cancel pending retries.
+New input, settings changes, conversation Stop and session Stop cancel pending retries.
 A cancellation after dispatch keeps checking whether that request started; it
-cannot undo an accepted continuation. Use the existing Interrupt control to
+cannot undo an accepted continuation. Use the conversation's Stop control to
 interrupt a running turn.
 
 The server schedules work while the browser is closed. The optional activity

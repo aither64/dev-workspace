@@ -1144,6 +1144,8 @@ func (s *Server) configurePiSessionPage(ctx context.Context, data *pageData, mem
 		data.ConversationID = teamConversationID(data.Session.Slug, member)
 	}
 	data.ConversationHeld = true
+	// A Pi fork inherits Pi settings, regardless of Codex package capabilities.
+	data.CodexAutomaticGoalsSupported = false
 	// Shared page structure does not give Pi the legacy fork/team/settings tools.
 	data.Session.Interactive, data.Session.RecoveryReady = false, false
 	return s.withPiSessionRead(ctx, ref.Session, func(current piSessionAdmission) error {

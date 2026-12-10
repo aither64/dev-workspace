@@ -3,7 +3,9 @@ package web
 import (
 	"fmt"
 	"net/http/httptest"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"testing"
 )
@@ -17,6 +19,14 @@ func TestSessionPreparationShippedBrowserHTTP(t *testing.T) {
 	for _, managed := range []bool{false, true} {
 		t.Run(fmt.Sprintf("managed=%t", managed), func(t *testing.T) {
 			server := creationSettingsTestServer(t)
+			server.config.PackageRoot = t.TempDir()
+			contractPath := filepath.Join(server.config.PackageRoot, "share/workspace-portal/runtime-contract.json")
+			if err := os.MkdirAll(filepath.Dir(contractPath), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(contractPath, []byte(`{"codexAutomaticGoals":1,"workspaceReportingPolicy":4}`), 0600); err != nil {
+				t.Fatal(err)
+			}
 			if !managed {
 				server.installedTeams = nil
 			}
@@ -39,6 +49,10 @@ func TestSessionPreparationShippedBrowserHTTP(t *testing.T) {
 				record, found := server.preparations[id]
 				if !found || record.Snapshot == nil || record.Snapshot.Input.Provider != provider {
 					t.Fatalf("request %s: provider not durably accepted: %#v", id, record)
+				}
+				choice := record.Snapshot.Input.AutomaticGoals
+				if index == 0 && choice != nil || index > 0 && (choice == nil || *choice != (index == 1)) {
+					t.Fatalf("request %s: automatic goal choice was not retained", id)
 				}
 			}
 		})

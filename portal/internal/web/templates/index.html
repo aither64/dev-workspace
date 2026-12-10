@@ -5,7 +5,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Workspace</title>
-  <link rel="stylesheet" href="/static/style.css?v=25">
+  <link rel="stylesheet" href="/static/style.css?v=26">
   <link rel="stylesheet" href="/codex/assets/uploads.css?v=3">
 </head>
 <body data-index data-index-generated-at="{{.IndexGeneratedAt}}">
@@ -41,7 +41,7 @@
       <div><p class="eyebrow">Start work</p><h2>New session</h2><p class="muted">Codex will decide which repositories the request affects. From {{.HostLabel}}, use <code>dev-session start &lt;short-name&gt;</code>.</p></div>
       <form id="new-session-form" method="post" action="/sessions" class="stack">
         <input type="hidden" name="creation_date" value="{{.CreationDate}}">
-        <label>Backend<select name="backend" data-creation-backend disabled><option value="codex" selected>Codex</option>{{if .PiCreation}}<option value="pi">Pi</option>{{end}}</select></label>
+        <label>Backend<select name="backend" data-creation-backend disabled><option value="codex" data-automatic-goals-supported="{{.CodexAutomaticGoalsSupported}}" selected>Codex</option>{{if .PiCreation}}<option value="pi" data-automatic-goals-supported="false">Pi</option>{{end}}</select></label>
         <p class="muted" data-pi-creation-help hidden>For Pi, select Solo and add a message or files. Leave the name blank for automatic naming. If you attach files without a message, enter a name.</p>
         {{if .PiCreation}}<input type="hidden" name="piProviderDigest" disabled value="{{.PiCreation.Digest}}" data-pi-models="{{.PiCreation.ModelsJSON}}" data-pi-model="{{.PiCreation.Model}}" data-pi-thinking="{{.PiCreation.Thinking}}"><p class="muted" data-pi-provider hidden>Provider: {{.PiCreation.Provider}}</p>{{end}}
         <label>Initial request<textarea name="goal" required maxlength="{{.MaxMessageBytes}}" rows="5" placeholder="Describe the outcome you want…"></textarea></label>
@@ -56,6 +56,7 @@
         <p class="muted" data-creation-provider-help></p>
         <label class="checkbox"><input type="checkbox" name="sensitive" value="true"> Sensitive session (records stay local)</label>
         <label class="checkbox"><input name="browserNotificationsEnabled" type="checkbox" checked> Browser notifications for this session</label>
+        {{if .CodexAutomaticGoalsSupported}}<div data-automatic-goals><label class="checkbox"><input name="automaticGoals" type="checkbox" checked> Manage goals automatically</label><p class="muted">Let the lead create and update a goal for work you request in chat.</p></div>{{end}}
         <details><summary>Options</summary>
         <div class="stack">
         <label>Custom short name (optional)<input name="name" maxlength="48" pattern="[A-Za-z0-9][A-Za-z0-9_\-]*" placeholder="api-token-rotation"></label>
@@ -68,7 +69,7 @@
           <label><span data-creation-effort-label>Reasoning effort</span><select name="effort" data-effort-select required><option value="">Loading efforts…</option></select></label>
         </div>
         {{end}}
-        <div class="cli-preview"><label>From {{.HostLabel}}, in this workspace<div class="copy-row"><input data-cli-command readonly aria-label="CLI command"><button type="button" data-copy disabled>Copy</button></div></label><p class="muted">The CLI asks for the initial request on stdin. Portal uploads are not included in this command.</p></div>
+        <div class="cli-preview"><label>From {{.HostLabel}}, in this workspace<div class="copy-row"><input data-cli-command readonly aria-label="CLI command"><button type="button" data-copy disabled>Copy</button></div></label><p class="muted">The CLI asks for the initial request on stdin. The automatic goal setting and portal uploads are not included in this command.</p></div>
         </div>
         </details>
         <p id="creation-draft-notice" class="notice warning" hidden>Files from an older draft need to be attached again to this request.</p>
@@ -100,8 +101,8 @@
   <template id="session-card-template">{{template "session-card"}}</template>
   <script src="/static/session-attention-store.js?v=4" defer></script>
   <script src="/static/browser-notifications.js?v=6" defer></script>
-  <script src="/static/preparation.js?v=7" defer></script>
-  <script src="/static/app.js?v=104" defer></script>
+  <script src="/static/preparation.js?v=8" defer></script>
+  <script src="/static/app.js?v=107" defer></script>
   <script src="/static/coordination.js?v=7" defer></script>
 </body>
 </html>
