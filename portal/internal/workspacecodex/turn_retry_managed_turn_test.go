@@ -15,6 +15,40 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/turnretry"
 )
 
+func TestRetryManagedTurnMissingContextClassification(t *testing.T) {
+	for _, partial := range []bool{false, true} {
+		t.Run(fmt.Sprint("partial=", partial), func(t *testing.T) {
+			r := &retryRetentionWire{}
+			w := newRetrySettingsWireWithServer(t, false, "default", r.serve)
+			retryRetentionSend(t, w, 0)
+			data, err := os.ReadFile(w.rollout)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Preserve session identity but omit this turn's execution context.
+			meta := strings.SplitN(string(data), "\n", 2)[0] + "\n"
+			if partial {
+				meta += `{"type":`
+			}
+			if err := os.WriteFile(w.rollout, []byte(meta), 0600); err != nil {
+				t.Fatal(err)
+			}
+			saved, err := w.client.RetryStore().Load(w.scope)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = w.client.RetryBackend().Prove(context.Background(), w.scope, &saved, w.turn)
+			stage := "context_missing"
+			if partial {
+				stage = "context_read_failed"
+			}
+			if err == nil || turnretry.Diagnostic(err) != stage || errors.Is(err, turnretry.ErrMissingProof) == partial {
+				t.Fatal("incorrect context classification", err)
+			}
+		})
+	}
+}
+
 func TestRetryManagedTurnAcceptedVolumeRemainsEligible(t *testing.T) {
 	r := &retryRetentionWire{}
 	w := newRetrySettingsWireWithServer(t, false, "default", r.serve)

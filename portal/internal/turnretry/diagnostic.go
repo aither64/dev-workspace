@@ -20,7 +20,7 @@ func Diagnostic(err error) string {
 	var proof *ProofFailure
 	if errors.As(err, &proof) {
 		switch proof.Stage {
-		case "binding_unavailable", "history_read_failed", "history_invalid", "input_unmatched", "context_read_failed":
+		case "binding_unavailable", "history_read_failed", "history_invalid", "input_unmatched", "context_read_failed", "context_missing":
 			return proof.Stage
 		}
 	}

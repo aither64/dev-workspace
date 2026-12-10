@@ -261,6 +261,9 @@ func (c Controller) Step(ctx context.Context, scope Scope) error {
 			s.Phase, s.Reason = "blocked", "settings_unproven"
 			if errors.Is(err, ErrMissingProof) {
 				s.Handled = o.Turn
+				if Diagnostic(err) == "context_missing" {
+					s.Reason = "context_missing"
+				}
 			}
 			if saveErr := tx.Save(); saveErr != nil {
 				return saveErr

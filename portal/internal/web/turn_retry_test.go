@@ -155,6 +155,15 @@ func TestTurnRetryStatusKeepsPrivateReasonAndSnapshotOutOfResponse(t *testing.T)
 	}
 }
 
+func TestTurnRetryStatusExplainsMissingContext(t *testing.T) {
+	s := turnretry.New(turnretry.Scope{})
+	s.Phase, s.Reason = "blocked", "context_missing"
+	status := retryView(s, time.Now())
+	if status.Phase != "blocked" || status.Reason != "The runtime did not save execution settings for this turn. Automatic recovery stopped." {
+		t.Fatalf("missing context notice: %+v", status)
+	}
+}
+
 func TestTurnRetryGenerationFencePreventsOldWorkerAdmission(t *testing.T) {
 	s := newTestServer(t)
 	prepareInteractiveConversation(t, s, "example")

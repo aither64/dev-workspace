@@ -70,6 +70,64 @@ func controllerFixture(t *testing.T) (Controller, *fakeBackend, *time.Time) {
 	return c, backend, &now
 }
 
+type contextFailureBackend struct {
+	*fakeBackend
+	err    error
+	proofs int
+}
+
+func (b *contextFailureBackend) Prove(context.Context, Scope, *State, string) error {
+	b.proofs++
+	return b.err
+}
+
+func TestControllerMissingContextStopsRepeatedProofReads(t *testing.T) {
+	for _, missing := range []bool{true, false} {
+		t.Run(fmt.Sprint("missing=", missing), func(t *testing.T) {
+			c, backend, _ := controllerFixture(t)
+			failure := &ProofFailure{Stage: "context_read_failed", Err: errors.New("temporary read failure")}
+			if missing {
+				failure = &ProofFailure{Stage: "context_missing", Err: ErrMissingProof}
+			}
+			b := &contextFailureBackend{fakeBackend: backend, err: failure}
+			c.Backend = b
+			fallbacks := 0
+			c.Fallback = fallbackPlannerFunc(func(context.Context, Scope, *State, Observation) (*FallbackPlan, error) {
+				fallbacks++
+				return nil, errors.New("unexpected fallback")
+			})
+			scope := fixtureScope()
+			if err := c.Step(context.Background(), scope); err != nil {
+				t.Fatal(err)
+			}
+			b.o = Observation{"failed", "failed", "usageLimitExceeded"}
+			observed := b.observed
+			for i := 0; i < 5; i++ {
+				err := c.Step(context.Background(), scope)
+				wantError := !missing || i == 0
+				if (err != nil) != wantError {
+					t.Fatalf("pass %d: %v", i, err)
+				}
+			}
+			wantProofs, reason, handled := 5, "settings_unproven", ""
+			if missing {
+				wantProofs, reason, handled = 1, "context_missing", "failed"
+			}
+			saved, err := c.Store.Load(scope)
+			if err != nil || saved.Phase != "blocked" || saved.Reason != reason || saved.Handled != handled || saved.Pending != nil {
+				t.Fatalf("blocked state: phase=%s reason=%s handled=%s error=%v", saved.Phase, saved.Reason, saved.Handled, err)
+			}
+			if b.proofs != wantProofs || b.observed-observed != 5 || b.sends != 0 || fallbacks != 0 {
+				t.Fatalf("proofs=%d observations=%d sends=%d fallbacks=%d", b.proofs, b.observed-observed, b.sends, fallbacks)
+			}
+			b.o.Turn = "new-failure"
+			if err := c.Step(context.Background(), scope); err == nil || b.proofs != wantProofs+1 || b.sends != 0 || fallbacks != 0 {
+				t.Fatal("new turn did not receive its own proof check", err)
+			}
+		})
+	}
+}
+
 func TestControllerFreshObservationsBoundObsoleteExecutedProofs(t *testing.T) {
 	c, b, _ := controllerFixture(t)
 	scope := fixtureScope()
