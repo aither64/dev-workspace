@@ -24,6 +24,10 @@ If the switch needs recovery, use **Retry provider switch** there to resume its
 original operation. An unavailable or superseded result does not imply rollback;
 reload settings to inspect the current route.
 
+The lead keeps its automatic goal setting through a provider or model
+replacement. A pending change to that setting must finish first; active work is
+subject to the existing switching checks.
+
 **All workers in this session** in **Provider and limits** changes the session
 default and clears individual provider selections. This action is available
 even when the session already uses that default and some workers have overrides.

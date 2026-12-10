@@ -671,6 +671,9 @@ func captureProviderFork(ctx context.Context, client *workspacecodex.Client, pat
 			}
 			source.Participants = append(source.Participants, participant)
 		}
+		if err := requireProviderForkGoalPolicies(source, stateRoot, profile); err != nil {
+			return err
+		}
 		origins := source.Participants
 		if state.Operation.Strategy == "fork-v2" {
 			for id, current := range admission.Currents {
@@ -700,7 +703,7 @@ func captureProviderFork(ctx context.Context, client *workspacecodex.Client, pat
 		if err := validateProviderForkSnapshot(source, path, catalog); err != nil {
 			return err
 		}
-		if err := recheckProviderForkScopeHistory(ctx, client, source, stateRoot, authority, verify, source.SocketIdentity, "capture", []string{}, true); err != nil {
+		if err := recheckProviderForkScopeHistory(ctx, client, source, stateRoot, authority, profile, verify, source.SocketIdentity, "capture", []string{}, true); err != nil {
 			return err
 		}
 		return providerAtomicJSONLimit(path, source, 0)
@@ -1128,7 +1131,7 @@ func providerForkCommand(ctx context.Context, client *workspacecodex.Client, pat
 			}
 		}
 	}
-	if err := runProviderFork(ctx, client, path, stateRoot, authority, catalog, callbacks); err != nil {
+	if err := runProviderFork(ctx, client, path, stateRoot, authority, profile, catalog, callbacks); err != nil {
 		return err
 	}
 	return json.NewEncoder(os.Stdout).Encode(map[string]any{"schema": 1, "operationId": operation, "verified": true})
@@ -1216,8 +1219,8 @@ func readProviderForkHistory(ctx context.Context, client *workspacecodex.Client,
 	return result, nil
 }
 
-func recheckProviderForkScope(ctx context.Context, client *workspacecodex.Client, source providerForkSnapshot, stateRoot, authority string, verify func(context.Context, session.RuntimeAuthority) error, expectedEpoch, checkpoint string, authorizeNative ...bool) error {
-	return recheckProviderForkScopeHistory(ctx, client, source, stateRoot, authority, verify, expectedEpoch, checkpoint, nil, len(authorizeNative) == 0 || authorizeNative[0])
+func recheckProviderForkScope(ctx context.Context, client *workspacecodex.Client, source providerForkSnapshot, stateRoot, authority, profile string, verify func(context.Context, session.RuntimeAuthority) error, expectedEpoch, checkpoint string, authorizeNative ...bool) error {
+	return recheckProviderForkScopeHistory(ctx, client, source, stateRoot, authority, profile, verify, expectedEpoch, checkpoint, nil, len(authorizeNative) == 0 || authorizeNative[0])
 }
 
 // nil selects all histories; an empty selection checks metadata only. Capture
@@ -1225,13 +1228,18 @@ func recheckProviderForkScope(ctx context.Context, client *workspacecodex.Client
 // succeed before first intent. Between participants, read only the next source.
 // All targets still get fresh settings, title, idle and admission checks. The final complete
 // history comparison is mandatory before publishing any child routes.
-func recheckProviderForkScopeHistory(ctx context.Context, client *workspacecodex.Client, source providerForkSnapshot, stateRoot, authority string, verify func(context.Context, session.RuntimeAuthority) error, expectedEpoch, checkpoint string, historyTargets []string, newIntent bool) error {
+func recheckProviderForkScopeHistory(ctx context.Context, client *workspacecodex.Client, source providerForkSnapshot, stateRoot, authority, profile string, verify func(context.Context, session.RuntimeAuthority) error, expectedEpoch, checkpoint string, historyTargets []string, newIntent bool) error {
 	if verify == nil {
 		return errors.New("fork current runtime proof is unavailable")
 	}
 	identity, err := session.SocketIdentity(source.Socket)
 	if err != nil || identity != expectedEpoch {
 		return errors.New("fork native socket generation changed")
+	}
+	if newIntent {
+		if err := requireProviderForkGoalPolicies(source, stateRoot, profile); err != nil {
+			return err
+		}
 	}
 	store, err := teamruntime.NewStore(stateRoot, source.Root)
 	if err != nil {
@@ -1621,7 +1629,7 @@ func verifyProviderForkChild(ctx context.Context, client *workspacecodex.Client,
 
 // A fresh or original-operation forward recovery. Callbacks are synchronous and
 // operation/digest-bound; the private command retains its selected package owner.
-func runProviderFork(ctx context.Context, client *workspacecodex.Client, path, stateRoot, authority string, catalog codexproviders.Catalog, callbacks providerForkCallbacks) (resultErr error) {
+func runProviderFork(ctx context.Context, client *workspacecodex.Client, path, stateRoot, authority, profile string, catalog codexproviders.Catalog, callbacks providerForkCallbacks) (resultErr error) {
 	var source providerForkSnapshot
 	sourceBytes, err := readProviderForkJSONLimit(path, &source, 0)
 	if err != nil {
@@ -1652,7 +1660,7 @@ func runProviderFork(ctx context.Context, client *workspacecodex.Client, path, s
 			return j, err
 		}
 		if _, err := os.Lstat(journalPath); errors.Is(err, os.ErrNotExist) {
-			if err := recheckProviderForkScopeHistory(ctx, client, source, stateRoot, authority, callbacks.VerifyAuthority, attemptEpoch, "before-participants", []string{}, true); err != nil {
+			if err := recheckProviderForkScopeHistory(ctx, client, source, stateRoot, authority, profile, callbacks.VerifyAuthority, attemptEpoch, "before-participants", []string{}, true); err != nil {
 				return err
 			}
 			if err := callbacks.Reserve(ctx, path, digest); err != nil {
@@ -1752,7 +1760,7 @@ func runProviderFork(ctx context.Context, client *workspacecodex.Client, path, s
 			} else if !reflect.DeepEqual(saved, current) {
 				return errors.New("fork committed proof changed during admission")
 			}
-			return finishProviderForkProjections(ctx, client, source, path, stateRoot, catalog, callbacks, load, attemptEpoch)
+			return finishProviderForkProjections(ctx, client, source, path, stateRoot, authority, profile, catalog, callbacks, load, attemptEpoch)
 		}
 		if state.Operation != nil && state.Operation.Phase == "waiting" && journal.Stage == "preparing" {
 			if err := callbacks.Reserve(ctx, path, digest); err != nil {
@@ -1845,7 +1853,7 @@ func runProviderFork(ctx context.Context, client *workspacecodex.Client, path, s
 			}
 		}
 		needsIntent := slices.ContainsFunc(journal.Participants, func(p codexproviders.ForkParticipant) bool { return p.State == "not-attempted" })
-		if err := recheckProviderForkScope(ctx, client, source, stateRoot, authority, callbacks.VerifyAuthority, attemptEpoch, "before-participants", needsIntent); err != nil {
+		if err := recheckProviderForkScope(ctx, client, source, stateRoot, authority, profile, callbacks.VerifyAuthority, attemptEpoch, "before-participants", needsIntent); err != nil {
 			return err
 		}
 		for n := range journal.Participants {
@@ -1866,7 +1874,7 @@ func runProviderFork(ctx context.Context, client *workspacecodex.Client, path, s
 					if err := callbacks.Reserve(ctx, path, digest); err != nil {
 						return err
 					}
-					if err := recheckProviderForkScopeHistory(ctx, client, source, stateRoot, authority, callbacks.VerifyAuthority, attemptEpoch, "between-participants", []string{p.SourceThreadID}, true); err != nil {
+					if err := recheckProviderForkScopeHistory(ctx, client, source, stateRoot, authority, profile, callbacks.VerifyAuthority, attemptEpoch, "between-participants", []string{p.SourceThreadID}, true); err != nil {
 						return err
 					}
 				}
@@ -1963,7 +1971,7 @@ func runProviderFork(ctx context.Context, client *workspacecodex.Client, path, s
 				return err
 			}
 		}
-		if err := recheckProviderForkScope(ctx, client, source, stateRoot, authority, callbacks.VerifyAuthority, attemptEpoch, "final-recheck", false); err != nil {
+		if err := recheckProviderForkScope(ctx, client, source, stateRoot, authority, profile, callbacks.VerifyAuthority, attemptEpoch, "final-recheck", false); err != nil {
 			return err
 		}
 		proofs := []string{}
@@ -1995,7 +2003,7 @@ func runProviderFork(ctx context.Context, client *workspacecodex.Client, path, s
 		} else {
 			return err
 		}
-		return finishProviderForkProjections(ctx, client, source, path, stateRoot, catalog, callbacks, load, attemptEpoch)
+		return finishProviderForkProjections(ctx, client, source, path, stateRoot, authority, profile, catalog, callbacks, load, attemptEpoch)
 	})
 }
 
@@ -2063,7 +2071,7 @@ func projectProviderForkRecovery(ctx context.Context, client *workspacecodex.Cli
 	return publish(false)
 }
 
-func finishProviderForkProjections(ctx context.Context, client *workspacecodex.Client, source providerForkSnapshot, path, stateRoot string, catalog codexproviders.Catalog, callbacks providerForkCallbacks, load func() (codexproviders.ForkJournal, error), expectedEpoch string) error {
+func finishProviderForkProjections(ctx context.Context, client *workspacecodex.Client, source providerForkSnapshot, path, stateRoot, authority, profile string, catalog codexproviders.Catalog, callbacks providerForkCallbacks, load func() (codexproviders.ForkJournal, error), expectedEpoch string) error {
 	if err := requireProviderForkEpoch(source.Socket, expectedEpoch); err != nil {
 		return err
 	}
@@ -2119,6 +2127,9 @@ func finishProviderForkProjections(ctx context.Context, client *workspacecodex.C
 		}
 		if projection.Recovery {
 			continue
+		}
+		if err := prepareProviderForkGoalPolicies(ctx, client, source, stateRoot, authority, profile, slug, read); err != nil {
+			return err
 		}
 		if err := projectProviderForkSettings(ctx, source, stateRoot, slug); err != nil {
 			return err

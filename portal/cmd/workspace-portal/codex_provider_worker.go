@@ -81,7 +81,7 @@ func configureProviderForkGuard(client *workspacecodex.Client, state codexprovid
 			if roster != nil {
 				instructions = roster.LeadInstructions
 			}
-			return workspacecodex.LeadThreadPolicy(key.Slug, state.Root, instructions), nil
+			return workspacecodex.LeadThreadPolicyWithGoals(ctx, stateRoot, state.Root, key.Slug, key.RootThreadID, current, instructions)
 		}
 		if roster != nil {
 			for _, m := range roster.Members {
