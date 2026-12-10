@@ -17,11 +17,15 @@ class WorkspaceHostTest < Minitest::Test
         end
         File.write(File.join(caller_home, 'config.toml'), "sqlite_home = #{caller_sqlite.dump}\nlog_dir = #{caller_logs.dump}\n")
         record = File.join(directory, 'record')
+        native_diagnostics = File.join(directory, 'native-errors')
         native = File.join(directory, 'codex')
         File.write(native, <<~RUBY)
           #!#{RbConfig.ruby}
+          STDERR.reopen(#{native_diagnostics.dump}, 'a')
           require 'socket'
           require 'json'
+          # Exercise startup slower than the test's 150 x 2ms refusal poll.
+          sleep 0.4 if ENV['PROBE_REFUSE'] == '1' && ARGV.include?('--listen')
           home = ENV.fetch('CODEX_HOME')
           config = File.read(File.join(home, 'config.toml'))
           sqlite = JSON.parse(config.lines.find { |line| line.start_with?('sqlite_home = ') }.split(' = ', 2).last)
@@ -66,9 +70,35 @@ class WorkspaceHostTest < Minitest::Test
         plan = DevWorkspaceHost::RegistrationPlan.new(package_root: directory,
           argv: ['-c', 'agents.dw_probe.config_file=/nix/store/probe.toml'],
           digest: 'a' * 64, policy: 1, required_native_child_threads: 1, states: [])
+        failure_context = lambda do |stage|
+          { refuse:, stage:,
+            records: File.exist?(record) ? File.read(record) : '(none)',
+            native_errors: File.exist?(native_diagnostics) ? File.read(native_diagnostics) : '(none)' }.inspect
+        end
         if refuse
-          host.define_singleton_method(:sleep) { |_| Kernel.sleep(0.002) }
+          expected_startups, observed_startups = 1, 0
+          wait_for_startup = lambda do |expected|
+            Timeout.timeout(5) do
+              loop do
+                # Only complete existing record lines witness initialization;
+                # the child installed its TERM trap before publishing them.
+                values = File.exist?(record) ? File.readlines(record).select { |line| line.end_with?("\n") }.map { |line| JSON.parse(line) } : []
+                break if values.count { |value| value.fetch('argv', []).include?('--listen') } >= expected
+                Kernel.sleep(0.002)
+              end
+            end
+          rescue Timeout::Error
+            flunk("native stand-in startup was not recorded: #{failure_context.call(expected == 1 ? 'registration' : 'compatibility')}")
+          end
+          host.define_singleton_method(:sleep) do |_|
+            if observed_startups < expected_startups
+              wait_for_startup.call(expected_startups)
+              observed_startups = expected_startups
+            end
+            Kernel.sleep(0.002)
+          end
           assert_raises(DevWorkspaceHost::Error) { host.send(:probe_codex_registration, native, plan) }
+          expected_startups = 2
           assert_equal(1, host.run('workspace-host', ['check-codex', '--codex', native]))
           refute_includes(output.string, 'compatible Codex:')
           assert_includes(errors.string, 'did not create its probe socket')
@@ -81,7 +111,7 @@ class WorkspaceHostTest < Minitest::Test
         assert_equal('validated', File.read(validation))
         values = File.readlines(record).map { |line| JSON.parse(line) }
         children = values.reject { |value| value.key?('terminated') }
-        assert_equal(4, children.length)
+        assert_equal(4, children.length, failure_context.call('child records'))
         registration = children[0].fetch('cwd')
         compatibility = children[1].fetch('cwd')
         assert_equal(['-c', 'agents.dw_probe.config_file=/nix/store/probe.toml', 'app-server',
