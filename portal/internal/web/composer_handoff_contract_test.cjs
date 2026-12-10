@@ -32,7 +32,7 @@ function fixture(attachmentIds = [], saved = storage(), retained = {}) {
     piDeliveryReady: () => context.piBackend && context.piInputDeliverySupported && context.piReady,
     piAttemptReady: () => !context.piBackend || context.piReady,
     composerUploadReady: true, liveSettingsSaving: false, threadActive: true, messageDispatchInFlight: false, planImplementationInFlight: false, messageDispatcher: null,
-    document: {hidden: false,dispatchEvent(){}},CustomEvent:class{},piWorkflows:null,resetMode(){},resetImageViewer(){},
+    document: {hidden: false,dispatchEvent(){}},CustomEvent:class{},piWorkflows:null,goalView:null,goalPolicyView:null,invalidateGoalPage(){},resetMode(){},resetImageViewer(){},
     selectedMemberProviderID:"",bindSelectedMemberProviderRoute(){context.selectedMemberProviderID="";return true;},
     requestInputDrafts:new Map(),promptStatuses:new Map(),answeredOffers:new Set(),transcriptHistory:null,piLiveEntries:[],historyError:"",historyFailure:null,
     navigator: {onLine: true}, pageReads: {paused: false}, dispatchReadReady: true,
@@ -138,6 +138,11 @@ if (require.main === module) (async () => {
     document.activeElement = interrupt;
     view.setInterruptEnabled(false);
     assert.equal(interrupt.disabled, true); assert.equal(document.activeElement, textarea);
+    view.setInterruptPending(true); view.setInterruptEnabled(true);
+    assert.equal(interrupt.disabled, true, "refresh cannot re-enable pending Stop");
+    assert.equal(interrupt.textContent, "Stopping…");
+    view.setInterruptPending(false); view.setInterruptEnabled(true);
+    assert.equal(interrupt.disabled, false); assert.equal(interrupt.textContent, "Stop");
     if (codex) {
       view.replacePending([question]);
       assert.equal(form.hidden, true); assert.equal(panel.hidden, true);
@@ -826,7 +831,7 @@ if (require.main === module) (async () => {
     // Display rendering is independent of this mounted admission callback.
     const c = vm.createContext({piBackend: true, piPageScope: {current: () => true}, messageDispatchInFlight: false, isPiDelivery: helpers.isPiDelivery,
       threadActive: false, transcriptReadFailed: false, transcriptActivityRead: null, AbortController, activityDisplayBinding: () => "fixture-binding",
-      updateCodexWork() {}, refreshActivityForTranscript() {}, renderThread() {}, piWorkflows: null, refreshPending() {}, refreshQueue() {},
+      updateCodexWork() {}, refreshActivityForTranscript() {}, renderThread() {}, piWorkflows: null, goalView: null, goalPolicyView: null, refreshPending() {}, refreshQueue() {},
       scheduleHistoryRepair() {}, updateMessageActions() {}, messageDispatcher: {drain() {}}});
     vm.runInContext(section("  let piDispatchRevision =", "  let bindMessageComposer =") +
       "globalThis.ready=piSendReady; globalThis.consume=consumePiIdle; globalThis.read=()=>piDispatchRevision;" +

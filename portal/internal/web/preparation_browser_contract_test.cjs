@@ -2,7 +2,7 @@
 const assert = require("node:assert/strict");
 const helpers = require("./static/preparation.js");
 const {preparationProgress, ignorePreparationStatus, createNameSelection} = require("./static/creation.js");
-const {creationCLICommand, planSessionDraftKey, storeCreationDraft, loadCreationDraft} = require("./static/app.js");
+const {creationCLICommand, planSessionDraftKey, storeCreationDraft, loadCreationDraft, automaticGoalsCreationFields, restoreAutomaticGoalsCreation, createSessionClient} = require("./static/app.js");
 const id = "00000000-0000-4000-8000-000000000001";
 const otherID = "00000000-0000-4000-8000-000000000002";
 const scope = {id: otherID, url: `/uploads/d-${otherID}`};
@@ -485,6 +485,95 @@ module.exports = async () => {
       if(url!=="/sessions")return response({},404);sent=options.body;return response({...status,backend:"pi"},202);
     }});
     await restored.submit();assert.equal(sent,legacy.body);assert.equal(restored.draft.schema,4);assert.equal(restored.draft.requestId,id);
+  });
+  for (const automaticGoals of [true, false]) await test(`schema6 freezes explicit automatic goal choice ${automaticGoals} through reload/retry`, async () => {
+    const saved = storage(), bodies = [];
+    const options = {storage: saved, fields: {...fields, automaticGoals}, randomUUID: () => id,
+      fetch: async (_url, request) => {
+        if (request.method !== "POST") return response({}, 404);
+        bodies.push(request.body); if (bodies.length === 1) throw Error("lost reply"); return response(status, 202);
+      }};
+    const draft = helpers.createRequestDraft(options); assert.equal(draft.draft.schema, 6);
+    await assert.rejects(draft.submit([], true), /lost reply/);
+    const frozen = draft.draft;
+    assert.deepEqual(new URLSearchParams(frozen.body).getAll("automaticGoals"), [String(automaticGoals)]);
+    const restored = helpers.createRequestDraft({...options, fields, randomUUID: () => assert.fail("replacement identity")});
+    assert.equal(restored.draft.automaticGoals, automaticGoals);
+    assert.throws(() => restored.update({automaticGoals: !automaticGoals}), /Recover the saved request/);
+    await restored.submit(); assert.equal(bodies[1], bodies[0]); assert.equal(restored.draft.requestId, frozen.requestId);
+  });
+  await test("old absent choice stays off and preserves exact frozen bytes and ID", async () => {
+    const saved = storage();
+    const old = helpers.createRequestDraft({storage: saved, fields, randomUUID: () => id, fetch: async () => {throw Error("lost");}});
+    await assert.rejects(old.submit([], true), /lost/);
+    const frozen = old.draft;
+    const restored = helpers.createRequestDraft({storage: saved, fields: {...fields, automaticGoals: true}, randomUUID: () => assert.fail("new ID"), fetch: async () => assert.fail("restore network")});
+    assert.equal(restored.draft.schema, 3); assert.equal(Object.hasOwn(restored.draft, "automaticGoals"), false);
+    assert.equal(restored.draft.body, frozen.body); assert.equal(restored.draft.requestId, frozen.requestId);
+    const legacy = storage(); legacy.setItem(helpers.draftKey, JSON.stringify(fields));
+    const imported = helpers.createRequestDraft({storage: legacy, fields: {...fields, automaticGoals: true}, randomUUID: () => id});
+    assert.equal(imported.draft.schema, 3); assert.equal(Object.hasOwn(imported.draft, "automaticGoals"), false);
+  });
+  await test("mixed automatic goal envelopes refuse recovery without overwriting storage", async () => {
+    const draft = helpers.createRequestDraft({storage: storage(), fields: {...fields, automaticGoals: false}, randomUUID: () => id, fetch: async () => {throw Error("lost");}});
+    await assert.rejects(draft.submit([], true), /lost/);
+    const valid = draft.draft;
+    const missing = {...valid}; delete missing.automaticGoals;
+    const missingBody = new URLSearchParams(valid.body); missingBody.delete("automaticGoals");
+    for (const invalid of [{...valid, schema: 3}, missing, {...valid, automaticGoals: "false"},
+      {...valid, schema: 5}, {...valid, body: missingBody.toString()},
+      {...valid, body: valid.body + "&automaticGoals=false"}, {...valid, body: valid.body.replace("automaticGoals=false", "automaticGoals=true")}]) {
+      assert.equal(helpers.normalizeDraft(invalid), null);
+      const saved = storage(), bytes = JSON.stringify(invalid); saved.setItem(helpers.draftKey, bytes);
+      assert.throws(() => helpers.createRequestDraft({storage: saved, fields, randomUUID: () => assert.fail("new ID"), fetch: async () => assert.fail("network")}), /unreadable/);
+      assert.equal(saved.getItem(helpers.draftKey), bytes);
+    }
+  });
+  await test("backend switch omits unsupported goal choice and restores only an explicit native choice", async () => {
+    const draft = helpers.createRequestDraft({storage: storage(), fields: {...fields, automaticGoals: true}, randomUUID: () => id});
+    draft.selectBackend("pi", {piProviderDigest: "b".repeat(64), model: "mini", effort: "off"});
+    assert.equal(draft.draft.schema, 5); assert.equal(Object.hasOwn(draft.draft, "automaticGoals"), false);
+    assert.throws(() => draft.update({automaticGoals: true}), /draft is invalid/);
+    draft.selectBackend("codex", {model: "", effort: "", provider: ""});
+    assert.equal(draft.draft.schema, 3); assert.equal(Object.hasOwn(draft.draft, "automaticGoals"), false);
+    draft.update({automaticGoals: false}); assert.equal(draft.draft.schema, 6); assert.equal(draft.draft.automaticGoals, false);
+  });
+  await test("creation controls preserve absent recovery consent and unsupported omission", async () => {
+    const row = {hidden: false}, field = {checked: true, defaultChecked: true, dataset: {}, closest: () => row}, form = {elements: {automaticGoals: field}};
+    restoreAutomaticGoalsCreation(form, null); assert.deepEqual(automaticGoalsCreationFields(form), {automaticGoals: true});
+    restoreAutomaticGoalsCreation(form, {}); assert.equal(field.checked, false); assert.deepEqual(automaticGoalsCreationFields(form), {});
+    restoreAutomaticGoalsCreation(form, {automaticGoals: false}); assert.deepEqual(automaticGoalsCreationFields(form), {automaticGoals: false});
+    row.hidden = true; assert.deepEqual(automaticGoalsCreationFields(form), {});
+    assert.deepEqual(automaticGoalsCreationFields({elements: {}}), {});
+  });
+  await test("form reset treats schema6 as native and preserves absent predecessor consent", async () => {
+    const source = require("node:fs").readFileSync("static/app.js", "utf8"), vm = require("node:vm");
+    const begin = source.indexOf('      form.addEventListener("reset", event => {'), end = source.indexOf("      void initCreationUploads();", begin);
+    assert(begin > 0 && end > begin);
+    for (const draft of [{schema: 3, body: null}, {schema: 6, automaticGoals: false, body: null}, {schema: 5, body: null}, {schema: 6, automaticGoals: true, body: "frozen"}]) {
+      const field = {checked: false, defaultChecked: true, dataset: {}, closest: () => ({hidden: false})}, tasks = [], saved = [];
+      let handler, prevented = false;
+      const form = {elements: {automaticGoals: field}, addEventListener(_type, value) {handler = value;}};
+      restoreAutomaticGoalsCreation(form, draft);
+      vm.runInNewContext(source.slice(begin, end), {form, savedRequest: {draft}, queueMicrotask: task => tasks.push(task),
+        restoreAutomaticGoalsCreation, saveCreationDraft: () => saved.push(automaticGoalsCreationFields(form))});
+      handler({preventDefault() {prevented = true;}});
+      assert.equal(prevented, draft.schema === 5 || draft.body !== null);
+      if (!prevented) {field.checked = true; tasks.forEach(task => task());}
+      if (draft.schema === 3) {assert.equal(field.checked, false); assert.deepEqual(saved, [{}]);}
+      if (draft.schema === 6 && draft.body === null) assert.deepEqual(saved, [{automaticGoals: true}]);
+    }
+  });
+  await test("destination choice survives plan drafts and member-source fork serialization", async () => {
+    const saved = storage(), snapshot = {planTurnId: "turn", planSha256: "a".repeat(64)};
+    const key = planSessionDraftKey("source", snapshot);
+    assert(storeCreationDraft(saved, key, {...fields, automaticGoals: false}, "plan"));
+    assert.equal(loadCreationDraft(saved, key, "plan").automaticGoals, false);
+    const writes = [], client = createSessionClient("source", async (path, options) => {writes.push({path, body: JSON.parse(options.body)}); return {};}, null, "implementer0");
+    await client.fork("fork", "2026-12-10", undefined, undefined, false, true, "", false);
+    assert.match(writes[0].path, /member=implementer0/); assert.equal(writes[0].body.automaticGoals, false);
+    await client.fork("fork", "2026-12-10");
+    assert.equal(Object.hasOwn(writes[1].body, "automaticGoals"), false);
   });
   console.log(`Preparation browser contracts passed: ${cases} cases`);
 };

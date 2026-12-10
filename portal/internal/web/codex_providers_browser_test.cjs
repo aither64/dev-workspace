@@ -140,7 +140,7 @@ test("the shipped settings popup submits provider and model drafts independently
 
 function creationSelectionHelpers() {
   const source=readFileSync(__dirname+"/static/app.js","utf8");
-  const anchors=["  const isPiCreation = ","  const creationSelectionEpochs = ",
+  const anchors=["  const isPiCreation = ","  const updateAutomaticGoalsCreation = ","  const creationSelectionEpochs = ",
     "  const creationSelectionEpoch = ","  const invalidateCreationSelection = ","  const piCreationModels = "];
   const offsets=anchors.map(anchor=>{
     const start=source.indexOf(anchor);
@@ -149,8 +149,8 @@ function creationSelectionHelpers() {
   });
   assert(offsets.every((offset,index)=>index===0 || offset>offsets[index-1]));
   const block=source.slice(offsets[0],offsets.at(-1));
-  assert.equal(block.match(/^  const /gm).length,4);
-  return vm.runInNewContext(block+'\n({isPiCreation,creationSelectionEpoch,invalidateCreationSelection})');
+  assert.equal(block.match(/^  const /gm).length,anchors.length-1);
+  return vm.runInNewContext(block+'\n({isPiCreation,updateAutomaticGoalsCreation,creationSelectionEpoch,invalidateCreationSelection})');
 }
 
 test("20 one-second ticks coalesce catalog reads; pause retires old success/error/finally", async () => {

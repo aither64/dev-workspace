@@ -7,7 +7,7 @@
   <meta name="style-nonce" content="{{.StyleNonce}}">
   <title>{{.Session.Slug}} · Workspace</title>
   <link rel="stylesheet" href="/codex/assets/conversation.css?v=13">
-  <link rel="stylesheet" href="/static/style.css?v=38">
+  <link rel="stylesheet" href="/static/style.css?v=39">
   <link rel="stylesheet" href="/codex/assets/uploads.css?v=3">
 </head>
 <body class="session-body" data-session="{{.Session.Slug}}" data-session-backend="{{.SessionBackend}}" data-conversation-scope="{{.ConversationScope}}" data-pi-team-scope="{{.PiTeamScope}}" data-pi-workflow="{{.PiWorkflow}}" data-session-observation="{{.Session.ObservationIdentity}}" data-thread-id="{{if .SelectedThreadID}}{{.SelectedThreadID}}{{else}}{{.Session.Codex.ThreadID}}{{end}}" data-root-thread-id="{{.Session.Codex.ThreadID}}" data-conversation-id="{{.ConversationID}}" data-selected-member="{{.SelectedMember}}" data-lifecycle-target-id="{{.LifecycleTargetID}}" data-target-identity-version="2" data-archived="{{.Session.Archived}}" data-interactive="{{.ConversationInteractive}}" data-execution-held="{{.ConversationHeld}}" data-lifecycle="{{.Session.Lifecycle}}" data-pending-lifecycle="{{.PendingLifecycle}}">
@@ -118,6 +118,11 @@
 
         </section>
         <section id="settings-automation" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-automation" hidden>
+        {{if .GoalPolicySupported}}<section id="goal-policy" class="panel" hidden>
+          <label class="settings-switch"><span><strong id="goal-policy-label">Manage goals automatically</strong><span id="goal-policy-hint" class="muted">Let the lead maintain a goal from requests in chat. You can change this setting while the conversation is idle.</span></span><input id="goal-policy-enabled" type="checkbox" role="switch" aria-labelledby="goal-policy-label" aria-describedby="goal-policy-hint goal-policy-status" disabled></label>
+          <p id="goal-policy-status" class="muted" role="status" hidden></p>
+          <button id="goal-policy-retry" type="button" class="quiet" hidden>Retry change</button>
+        </section>{{end}}
         {{if and .HasConversation (eq .SessionBackend "codex")}}
         <section id="session-retry-policy" class="panel" hidden>
           <h3>Automatic retries</h3>
@@ -212,10 +217,12 @@
         {{if and .ConversationReady (not .PendingLifecycle)}}
         <p id="message-input-status" class="notice warning" role="status" hidden></p>
         <p id="message-submission-status" class="notice warning" role="status" hidden></p>
+        <p id="message-stop-status" class="notice warning" role="status" hidden></p>
           <form id="message-form" class="chat-form">
+          {{if .GoalReadSupported}}<button id="goal-strip" type="button" class="quiet" data-goal-write="{{.GoalWriteSupported}}" aria-haspopup="dialog" aria-controls="goal-dialog" hidden>Goal: <span id="goal-summary"></span><span id="goal-warning" class="muted" hidden>· unavailable</span></button>{{end}}
           <textarea name="message" required rows="3" maxlength="{{.MaxMessageBytes}}" placeholder="Send a message or steer the current turn…"></textarea>
           <div id="message-uploads"></div>
-          <div class="chat-actions"><div class="composer-actions"><span id="message-upload-controls"></span><button id="message-send" type="submit" disabled>Send</button><button id="message-queue" type="button" class="quiet" hidden>Queue next</button><div id="codex-mode" class="mode-toggle" aria-label="{{if eq .SessionBackend "pi"}}Pi{{else}}Codex{{end}} mode" hidden></div><span id="codex-mode-status" class="lane-status" role="status" hidden></span></div><div class="composer-controls"><div class="composer-settings"><span id="codex-settings-summary" class="settings-summary">Settings unavailable</span><button id="codex-settings-open" type="button" class="quiet icon-button" title="Edit {{if eq .SessionBackend "pi"}}Pi{{else}}Codex{{end}} settings" aria-label="Edit {{if eq .SessionBackend "pi"}}Pi{{else}}Codex{{end}} settings" aria-haspopup="dialog" aria-controls="codex-settings-dialog" disabled><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="m15 5 4 4M4 20l4-1L20 7a2.8 2.8 0 0 0-4-4L4 15z"/></svg></button></div><button id="interrupt" type="button" class="danger"{{if or (not .ConversationInteractive) .ConversationHeld}} disabled{{end}}>Interrupt</button></div></div>
+          <div class="chat-actions"><div class="composer-actions"><span id="message-upload-controls"></span><button id="message-send" type="submit" disabled>Send</button><button id="message-queue" type="button" class="quiet" hidden>Queue next</button>{{if and .GoalReadSupported .GoalWriteSupported}}<button id="goal-set" type="button" class="quiet" aria-haspopup="dialog" aria-controls="goal-dialog" hidden disabled>Set goal</button>{{end}}<div id="codex-mode" class="mode-toggle" aria-label="{{if eq .SessionBackend "pi"}}Pi{{else}}Codex{{end}} mode" hidden></div><span id="codex-mode-status" class="lane-status" role="status" hidden></span></div><div class="composer-controls"><div class="composer-settings"><span id="codex-settings-summary" class="settings-summary">Settings unavailable</span><button id="codex-settings-open" type="button" class="quiet icon-button" title="Edit {{if eq .SessionBackend "pi"}}Pi{{else}}Codex{{end}} settings" aria-label="Edit {{if eq .SessionBackend "pi"}}Pi{{else}}Codex{{end}} settings" aria-haspopup="dialog" aria-controls="codex-settings-dialog" disabled><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="m15 5 4 4M4 20l4-1L20 7a2.8 2.8 0 0 0-4-4L4 15z"/></svg></button></div><button id="interrupt" type="button" class="danger"{{if or (not .ConversationInteractive) .ConversationHeld}} disabled{{end}}>Stop</button></div></div>
         </form>
         <dialog id="codex-settings-dialog" aria-labelledby="codex-settings-title">
           <div class="section-heading"><h2 id="codex-settings-title">{{if eq .SessionBackend "pi"}}Pi{{else}}Codex{{end}} settings</h2><button id="codex-settings-close" type="button" class="quiet" aria-label="Close settings">Close</button></div>
@@ -305,6 +312,7 @@
       {{end}}
       <label class="checkbox"><input type="checkbox" name="sensitive" value="true"{{if .Session.Sensitive}} checked disabled{{end}}> Sensitive session (records stay local)</label>
       <label class="checkbox"><input name="browserNotificationsEnabled" type="checkbox" checked> Browser notifications for this session</label>
+      {{if .CodexAutomaticGoalsSupported}}<div data-automatic-goals><label class="checkbox"><input name="automaticGoals" type="checkbox" checked> Manage goals automatically</label><p class="muted">Let the lead create and update a goal for work you request in chat.</p></div>{{end}}
       <label>Short name<input name="name" required maxlength="48" pattern="[A-Za-z0-9][A-Za-z0-9_\-]*" placeholder="alternate-approach"></label>
       {{if not .ForkInheritsSettings}}
       <div class="field-grid">
@@ -326,6 +334,7 @@
       <p class="muted" data-creation-provider-help></p>
       <label class="checkbox"><input type="checkbox" name="sensitive" value="true"{{if .Session.Sensitive}} checked disabled{{end}}> Sensitive session (records stay local)</label>
       <label class="checkbox"><input name="browserNotificationsEnabled" type="checkbox" checked> Browser notifications for this session</label>
+      {{if .CodexAutomaticGoalsSupported}}<div data-automatic-goals><label class="checkbox"><input name="automaticGoals" type="checkbox" checked> Manage goals automatically</label><p class="muted">Let the lead create and update a goal for work you request in chat.</p></div>{{end}}
       <label>Short name<input name="name" required maxlength="48" pattern="[A-Za-z0-9][A-Za-z0-9_\-]*" placeholder="implement-feature"></label>
       {{if .AgentTeams.Managed}}
       <input type="hidden" name="catalogDigest" value="{{.AgentTeams.CatalogDigest}}">
@@ -370,7 +379,42 @@
     </div>
     <img alt="">
   </dialog>
-  <script src="/static/app.js?v=104" defer></script>
+  {{if .GoalReadSupported}}<dialog id="goal-dialog" aria-labelledby="goal-title">
+    <h2 id="goal-title">Goal</h2>
+    <p id="goal-objective" class="goal-text"></p>
+    <dl id="goal-details">
+      <div><dt>Status</dt><dd id="goal-state"></dd></div>
+      <div><dt>Token usage</dt><dd id="goal-tokens"></dd></div>
+      <div><dt>Token budget</dt><dd id="goal-budget"></dd></div>
+      <div><dt>Time spent</dt><dd id="goal-time"></dd></div>
+    </dl>
+    <p id="goal-status" class="notice warning" role="status" hidden></p>
+    <p id="goal-idle-hint" class="muted" hidden>Wait for the current turn to finish before editing. Pause and Clear leave it running.</p>
+    <form id="goal-edit-form" hidden>
+      <label for="goal-draft">Objective</label>
+      <textarea id="goal-draft" rows="4" required aria-describedby="goal-objective-hint"></textarea>
+      <p id="goal-objective-hint" class="muted">Up to 4,000 characters.</p>
+      <label for="goal-budget-mode">Token budget (optional)</label>
+      <select id="goal-budget-mode" aria-describedby="goal-budget-default-hint"><option value="default" selected>Default (recommended)</option><option value="custom">Custom</option></select>
+      <p id="goal-budget-default-hint" class="muted">Use the configured limit, or no budget if none is configured.</p>
+      <div id="goal-budget-custom" hidden>
+        <label for="goal-budget-draft">Tokens</label>
+        <input id="goal-budget-draft" type="number" min="1" step="1" aria-describedby="goal-budget-hint" disabled>
+        <p id="goal-budget-hint" class="muted">A soft limit for the lead’s goal work. Team members’ usage is excluded.</p>
+      </div>
+    </form>
+    {{if .GoalPolicySupported}}<p id="goal-management-hint" class="muted">Set a goal here manually. To let the lead manage goals, use Settings → Automation.</p>{{end}}
+    <div class="dialog-actions">
+      <button id="goal-edit-cancel" type="button" class="quiet" hidden>Cancel</button>
+      <button id="goal-save" type="submit" form="goal-edit-form" hidden disabled>Save</button>
+      <button id="goal-edit" type="button" class="quiet" hidden>Edit</button>
+      <button id="goal-pause" type="button" class="quiet" hidden>Pause</button>
+      <button id="goal-resume" type="button" class="quiet" hidden>Resume</button>
+      <button id="goal-clear" type="button" class="danger" hidden>Clear</button>
+      <button id="goal-close" type="button" class="quiet" autofocus>Close</button>
+    </div>
+  </dialog>{{end}}
+  <script src="/static/app.js?v=107" defer></script>
   <script src="/static/session-attention-store.js?v=4" defer></script>
   <script src="/static/browser-notifications.js?v=6" defer></script>
   <script src="/static/session-attention.js?v=3" defer></script>

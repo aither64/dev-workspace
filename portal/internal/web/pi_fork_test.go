@@ -174,6 +174,8 @@ func newPiForkFixture(t *testing.T, team bool, catalogs ...piproviders.Catalog) 
 	_ = json.Unmarshal(data, &contract)
 	contract["piFork"] = 1
 	contract["piCreationSchema"] = 5
+	contract["codexAutomaticGoals"] = 1
+	contract["workspaceReportingPolicy"] = 4
 	data, _ = json.Marshal(contract)
 	if e = os.WriteFile(path, data, 0600); e != nil {
 		t.Fatal(e)
@@ -243,11 +245,20 @@ func newPiForkFixture(t *testing.T, team bool, catalogs ...piproviders.Catalog) 
 		}
 		native.sources[bound.Address] = piruntime.ForkSnapshot{Native: piruntime.NativeForkSnapshot{SourceFile: filepath.Join(s.config.UserStateRoot, bound.Address+".jsonl"), SourceCwd: filepath.Join(intent.Workspace, "work", intent.Slug), SourceNativeID: bound.NativeID, EntriesDigest: strings.Repeat("b", 64), EntryCount: 3, LeafID: "frozen-leaf"}, HistoryRef: strings.Repeat("9", 64), Settings: settings, Instructions: instructions, ToolPolicy: policy}
 	}
+	// The native/tracking fixture is ready; the real page must not be hidden
+	// behind the predecessor fixture's in-progress creation receipt.
+	source.State = "ready"
+	if e = s.updateCreation(source); e != nil {
+		t.Fatal(e)
+	}
 	return s, source, native
 }
-func frozenPiForkReceipt(t *testing.T, s *Server, source creationReceipt, selected string) creationReceipt {
+func frozenPiForkReceipt(t *testing.T, s *Server, source creationReceipt, selected string, destination ...string) creationReceipt {
 	t.Helper()
 	request := creationRequest{Backend: "pi", Kind: "fork", Source: source.Request.Slug, SelectedMember: selected, Slug: "2026-11-18-fork", Sensitive: source.Request.Sensitive}
+	if len(destination) > 0 {
+		request.Slug = destination[0]
+	}
 	i, p, e := s.capturePiFork(context.Background(), request, strings.Repeat("1", 64), strings.Repeat("2", 64))
 	if e != nil {
 		t.Fatal("capture fork", e)
@@ -375,7 +386,7 @@ func TestPiForkHTTPRejectsOverridesAndPreservesSelectedScope(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	for _, overrides := range []string{`,"model":"model"`, `,"provider":"host"`, `,"reasoningEffort":"high"`, ""} {
+	for _, overrides := range []string{`,"model":"model"`, `,"provider":"host"`, `,"reasoningEffort":"high"`, `,"automaticGoals":true`, `,"automaticGoals":false`, ""} {
 		request := httptest.NewRequest(http.MethodPost, "/api/sessions/"+source.Request.Slug+"/fork?member=reviewer0", strings.NewReader(`{"name":"fork","creationDate":"2026-11-18"`+overrides+`}`))
 		request.Header.Set("Content-Type", "application/json")
 		request.Header.Set("X-Workspace-Conversation-Scope", piWorkflowNamespace(ref))
@@ -441,16 +452,37 @@ func TestPiForkDialogInheritsSettingsAndSelectedRedirect(t *testing.T) {
 	}
 }
 
+func TestForkAutomaticGoalsDestinationCapability(t *testing.T) {
+	pi, source, _ := newPiForkFixture(t, true)
+	if !pi.codexAutomaticGoalsSupported() {
+		t.Fatal("fixture must advertise Codex automatic goals")
+	}
+	for _, member := range []string{"lead", "reviewer0"} {
+		page := retryRequest(pi, context.Background(), "GET", "/"+source.Request.Slug+"/?member="+member, "")
+		if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), `id="fork-form"`) || strings.Contains(page.Body.String(), `name="automaticGoals"`) {
+			t.Fatalf("Pi %s fork capability projection: %d %s", member, page.Code, page.Body.String())
+		}
+	}
+	// The package still supports new Codex destinations, including from the
+	// index of a workspace whose selected conversation is Pi.
+	index := retryRequest(pi, context.Background(), "GET", "/", "")
+	if index.Code != http.StatusOK || !strings.Contains(index.Body.String(), `name="automaticGoals"`) || !strings.Contains(index.Body.String(), `value="codex" data-automatic-goals-supported="true"`) {
+		t.Fatal("new Codex destination capability changed", index.Code)
+	}
+	codex := newPlanDeliveryFixture(t).s
+	codex.config.PackageRoot = pi.config.PackageRoot
+	page := retryRequest(codex, context.Background(), "GET", "/example/", "")
+	if page.Code != http.StatusOK || strings.Count(page.Body.String(), `name="automaticGoals"`) != 2 || !strings.Contains(page.Body.String(), `id="plan-session-form"`) || !strings.Contains(page.Body.String(), `id="fork-form"`) {
+		t.Fatal("Codex fork/plan destination capability changed", page.Code)
+	}
+}
+
 func TestPiForkHydratedSelectedMember(t *testing.T) {
 	if os.Getenv("PORTAL_BROWSER_TEST") != "1" {
 		t.Skip("set PORTAL_BROWSER_TEST=1 for owning Fork hydration")
 	}
 	s, source, _ := newPiForkFixture(t, true)
-	r := frozenPiForkReceipt(t, s, source, "reviewer0")
-	summary, e := session.Find(s.config.Workspace, source.Request.Slug)
-	if e != nil {
-		t.Fatal(e)
-	}
+	r := frozenPiForkReceipt(t, s, source, "reviewer0", time.Now().Format(time.DateOnly)+"-fork")
 	b, e := (session.BackendBindingStore{Root: s.config.UserStateRoot, Workspace: s.config.Workspace}).Load(source.Request.Slug)
 	if e != nil {
 		t.Fatal(e)
@@ -459,10 +491,6 @@ func TestPiForkHydratedSelectedMember(t *testing.T) {
 	handler := s.Handler()
 	host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		switch request.URL.Path {
-		case "/fixture/fork":
-			s.securityHeaders(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				s.render(w, "session", pageData{Session: summary, SessionBackend: "pi", ForkAvailable: true, ForkInheritsSettings: true, SelectedMember: "reviewer0", SelectedThreadID: ref.NativeID, ConversationID: teamConversationID(source.Request.Slug, "reviewer0"), ConversationScope: piWorkflowNamespace(ref), HasConversation: true, ConversationReady: true, CreationDate: "2026-11-18", MaxMessageBytes: session.MaxMessageBytes})
-			})).ServeHTTP(w, request)
 		case "/api/sessions/" + source.Request.Slug + "/fork":
 			s.sessionAPI(w, request)
 		case "/" + r.Request.Slug + "/":
@@ -477,7 +505,7 @@ func TestPiForkHydratedSelectedMember(t *testing.T) {
 		}
 	}))
 	defer host.Close()
-	input, _ := json.Marshal(map[string]string{"origin": host.URL, "path": "/fixture/fork", "destination": r.destinationURL(), "scope": piWorkflowNamespace(ref), "nativeId": ref.NativeID})
+	input, _ := json.Marshal(map[string]string{"origin": host.URL, "path": "/" + source.Request.Slug + "/?member=reviewer0#codex", "destination": r.destinationURL(), "creationDate": strings.TrimSuffix(r.Request.Slug, "-fork"), "scope": piWorkflowNamespace(ref), "nativeId": ref.NativeID})
 	node, e := exec.LookPath("node")
 	if e != nil {
 		t.Fatal(e)

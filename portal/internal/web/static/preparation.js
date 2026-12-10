@@ -35,13 +35,17 @@
     } catch (_) { throw storageError(); }
   };
   const fieldNames = ["name", "goal", "date", "model", "effort", "team", "catalogDigest", "sensitive", "provider"];
+  // Schema 6 is Codex consent, not a later Pi envelope. Earlier readers reject
+  // it instead of silently omitting an editable request's automatic-goal choice.
+  const piDraft = value => [4, 5].includes(value?.schema);
   const validFields = (value) => fieldNames.every((key) => typeof value[key] === "string") &&
     ["", "true"].includes(value.sensitive) && (value.provider === "" || /^[a-z0-9][a-z0-9_-]{0,62}$/.test(value.provider)) && /^\d{4}-\d{2}-\d{2}$/.test(value.date);
   const normalizeDraft = (value) => {
     if (value?.schema === 2 && value.provider === undefined) value = {...value, provider: ""};
     if (value && value.sensitive === undefined) value = {...value, sensitive: ""};
     if (value && value.browserNotificationsEnabled === undefined) value = {...value, browserNotificationsEnabled: true};
-    if (!value || ![2, 3, 4, 5].includes(value.schema) || typeof value.requestId !== "string" || !uuid.test(value.requestId) || !validFields(value) || typeof value.browserNotificationsEnabled !== "boolean" ||
+    if (!value || ![2, 3, 4, 5, 6].includes(value.schema) || typeof value.requestId !== "string" || !uuid.test(value.requestId) || !validFields(value) || typeof value.browserNotificationsEnabled !== "boolean" ||
+        (value.schema === 6 ? !Object.hasOwn(value, "automaticGoals") || typeof value.automaticGoals !== "boolean" : Object.hasOwn(value, "automaticGoals")) ||
         (value.migratedUploads !== undefined && typeof value.migratedUploads !== "boolean") ||
         (value.catalogRejected !== undefined && typeof value.catalogRejected !== "boolean") ||
         (value.scope !== null && !uploadScope(value.scope)) ||
@@ -49,8 +53,8 @@
         value.attachmentIds.some((id) => typeof id !== "string" || !uuid.test(id)) ||
         new Set(value.attachmentIds).size !== value.attachmentIds.length ||
         (value.body !== null && typeof value.body !== "string") ||
-        (value.accepted !== null && !acceptedStatus(value.accepted, value.requestId, "", value.schema >= 4 ? "pi" : ""))) return null;
-    const pi = value.schema >= 4;
+        (value.accepted !== null && !acceptedStatus(value.accepted, value.requestId, "", piDraft(value) ? "pi" : ""))) return null;
+    const pi = piDraft(value);
     const legacyPi = value.schema === 4;
     if (pi ? (value.backend !== "pi" || !/^[0-9a-f]{64}$/.test(value.piProviderDigest) || !value.model || !value.effort || value.provider !== "" || legacyPi && (value.scope !== null || value.attachmentIds.length)) :
         (Object.hasOwn(value, "backend") || Object.hasOwn(value, "piProviderDigest"))) return null;
@@ -58,13 +62,14 @@
       if (legacyPi && (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$/.test(value.name) || !value.goal.trim() || value.team !== "solo")) return null;
       if (value.attachmentIds.length && !value.scope) return null;
       const fields = new URLSearchParams(value.body);
-      const scalars = ["clientRequestId", "name", "goal", "creation_date", "model", "effort", ...(pi ? ["backend", "piProviderDigest", ...(legacyPi ? [] : ["uploadScope"])] : ["uploadScope"])];
+      const scalars = ["clientRequestId", "name", "goal", "creation_date", "model", "effort", ...(value.schema === 6 ? ["automaticGoals"] : []), ...(pi ? ["backend", "piProviderDigest", ...(legacyPi ? [] : ["uploadScope"])] : ["uploadScope"])];
       const optional = ["team", "catalogDigest", "sensitive", "browserNotificationsEnabled", "provider"];
       if (scalars.some((key) => fields.getAll(key).length !== 1) ||
           optional.some((key) => fields.getAll(key).length > 1) ||
           [...fields.keys()].some((key) => ![...scalars, ...optional, "attachmentIds"].includes(key)) ||
           fields.get("clientRequestId") !== value.requestId ||
           (fields.has("browserNotificationsEnabled") && fields.get("browserNotificationsEnabled") !== String(value.browserNotificationsEnabled)) ||
+          (value.schema === 6 && fields.get("automaticGoals") !== String(value.automaticGoals)) ||
           ((!pi || !legacyPi) && fields.get("uploadScope") !== (value.scope?.id || "")) ||
           (pi && (fields.get("backend") !== "pi" || fields.get("piProviderDigest") !== value.piProviderDigest || fields.has("provider"))) ||
           fieldNames.some((key) => (fields.get(key === "date" ? "creation_date" : key) || "") !== value[key]) ||
@@ -72,7 +77,7 @@
     } else if (value.accepted || value.attachmentIds.length) return null;
     // Older readers must reject provider-aware editable records too. Upgrade
     // only the envelope; retain attempted request IDs and body bytes.
-    return {...value, schema: pi ? value.schema : 3};
+    return {...value, schema: pi || value.schema === 6 ? value.schema : 3};
   };
   const createRequestDraft = ({storage, fields, legacyStorage, randomUUID = () => globalThis.crypto.randomUUID(), fetch: fetchRequest}) => {
     let saved;
@@ -86,6 +91,7 @@
       throw new Error("The saved session request is unreadable. Keep this tab's storage for recovery; no request was sent.");
     }
     if (!draft) {
+      if (!saved && Object.hasOwn(fields, "automaticGoals") && (typeof fields.automaticGoals !== "boolean" || fields.backend === "pi")) throw new Error("Unable to allocate a valid session request identity.");
       let migratedUploads = false;
       // Only an actual older text/settings draft may inspect the ambiguous
       // shared selection. This is a notice, never proof of upload ownership.
@@ -103,6 +109,9 @@
       const original = saved ? {...fields, ...saved} : fields;
       draft = {schema: 3, requestId: randomUUID(), ...Object.fromEntries(fieldNames.map((key) => [key, original[key] || ""])),
         browserNotificationsEnabled: original.browserNotificationsEnabled !== false, scope: null, attachmentIds: [], body: null, accepted: null, migratedUploads};
+      // Only a genuinely new supported request adopts the visible default.
+      // Imported predecessor drafts keep absence until an explicit choice.
+      if (!saved && typeof fields.automaticGoals === "boolean" && fields.backend !== "pi") draft = {...draft, schema: 6, automaticGoals: fields.automaticGoals};
       if (!saved && fields.backend === "pi") draft = {...draft, schema: 5, backend: "pi", piProviderDigest: fields.piProviderDigest};
       if (!normalizeDraft(draft)) throw new Error("Unable to allocate a valid session request identity.");
     }
@@ -124,7 +133,7 @@
         throw error;
       }
       if (!response.ok) throw new Error(status.error || `Unable to confirm session request (${response.status}).`);
-      if (!acceptedStatus(status, draft.requestId, draft.accepted?.receiptId, draft.schema >= 4 ? "pi" : "")) {
+      if (!acceptedStatus(status, draft.requestId, draft.accepted?.receiptId, piDraft(draft) ? "pi" : "")) {
         throw new Error("Unable to confirm the saved session request identity. Retry recovery.");
       }
       draft.accepted = status;
@@ -151,6 +160,10 @@
       update(fields) {
         if (draft.body !== null) throw new Error("Recover the saved request before starting another session.");
         const next = {...draft, browserNotificationsEnabled: fields.browserNotificationsEnabled ?? draft.browserNotificationsEnabled, ...Object.fromEntries(fieldNames.map((key) => [key, fields[key] ?? draft[key]]))};
+        if (Object.hasOwn(fields, "automaticGoals")) {
+          if (piDraft(draft) || typeof fields.automaticGoals !== "boolean") throw new Error("The session draft is invalid.");
+          next.schema = 6; next.automaticGoals = fields.automaticGoals;
+        }
         if (!normalizeDraft(next)) throw new Error("The session draft is invalid.");
         draft = next; persist();
       },
@@ -158,9 +171,15 @@
         if (draft.body !== null) throw new Error("Recover the saved request before starting another session.");
         if (!["codex", "pi"].includes(backend)) throw new Error("Pi is unavailable for this workspace.");
         const next = {...draft, scope: draft.scope, schema: backend === "pi" ? 5 : 3};
-        delete next.backend; delete next.piProviderDigest;
+        delete next.backend; delete next.piProviderDigest; delete next.automaticGoals;
         if (backend === "pi") Object.assign(next, {backend, piProviderDigest: fields.piProviderDigest, provider: "", model: fields.model, effort: fields.effort});
-        else Object.assign(next, {model: fields.model, effort: fields.effort, provider: fields.provider || ""});
+        else {
+          Object.assign(next, {model: fields.model, effort: fields.effort, provider: fields.provider || ""});
+          if (Object.hasOwn(fields, "automaticGoals")) {
+            if (typeof fields.automaticGoals !== "boolean") throw new Error("The session draft is invalid.");
+            next.schema = 6; next.automaticGoals = fields.automaticGoals;
+          }
+        }
         if (!normalizeDraft(next)) throw new Error("Pi is unavailable for this workspace.");
         verifyWrite(storage, draftKey, JSON.stringify(next)); draft = next;
       },
@@ -173,12 +192,13 @@
         busy = (async () => {
           if (draft.body === null) {
             if (Boolean(draft.model) !== Boolean(draft.effort)) throw new Error("Choose both a model and reasoning effort, or use the team defaults.");
-            const pi = draft.schema >= 4;
+            const pi = piDraft(draft);
             if (pi && ((!draft.goal.trim() && !attachmentIds.length) || !draft.team || !includeTeam)) throw new Error("For Pi, select a starting team, then enter an initial message or attach files.");
             if (draft.schema === 4) draft = {...draft,schema:5};
             const body = new URLSearchParams({clientRequestId: draft.requestId, name: draft.name, goal: draft.goal,
               creation_date: draft.date, model: draft.model, effort: draft.effort, uploadScope: draft.scope?.id || "", ...(pi ? {backend: "pi", piProviderDigest: draft.piProviderDigest} : {})});
             body.set("browserNotificationsEnabled", String(draft.browserNotificationsEnabled));
+            if (draft.schema === 6) body.set("automaticGoals", String(draft.automaticGoals));
             if (includeTeam) { body.set("team", draft.team); body.set("catalogDigest", draft.catalogDigest); }
             if (draft.provider) body.set("provider", draft.provider);
             if (draft.sensitive === "true") body.set("sensitive", "true");
@@ -196,7 +216,7 @@
         return busy;
       },
       clearAccepted() {
-        if (!draft.accepted || !acceptedStatus(draft.accepted, draft.requestId, "", draft.schema >= 4 ? "pi" : "")) throw new Error("The session request has not been confirmed.");
+        if (!draft.accepted || !acceptedStatus(draft.accepted, draft.requestId, "", piDraft(draft) ? "pi" : "")) throw new Error("The session request has not been confirmed.");
         persist();
         try {
           if (draft.scope) verifyRemove(storage, `workspace-portal.upload-draft.${draft.scope.id}`);
