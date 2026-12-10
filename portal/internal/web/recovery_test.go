@@ -143,6 +143,64 @@ func boundRecoveryFixture(t *testing.T) (*Server, *recoveryTestCodex, *session.S
 	return s, c, summary, store, statePath
 }
 
+func TestRecoveryStatusDuringProviderSwitch(t *testing.T) {
+	for _, phase := range []string{"applying", "recovery-required", "applied"} {
+		for _, affected := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/affected=%t", phase, affected), func(t *testing.T) {
+				s, _, summary, _, path := boundRecoveryFixture(t)
+				selected, err := filepath.EvalSymlinks(s.config.HostProfile)
+				if err != nil {
+					t.Fatal(err)
+				}
+				s.config.PackageRoot, s.config.WorkspaceName = selected, "registered"
+				writeWorkerReaderJSON(t, filepath.Join(selected, "share/workspace-portal/runtime-contract.json"), map[string]int{
+					"codexProviderBindingStateSchema": 4, "codexProviderForkTransitionPolicy": 2, "codexRuntimeAuthoritySchema": 4,
+				})
+				bytes, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var state codexproviders.State
+				if err := json.Unmarshal(bytes, &state); err != nil {
+					t.Fatal(err)
+				}
+				state.Schema, state.Workers = 4, map[string]codexproviders.WorkerSelection{}
+				slug := "other"
+				if affected {
+					slug = summary.Slug
+				}
+				state.Operation = &codexproviders.Operation{ID: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", Target: "openai", CatalogDigest: strings.Repeat("a", 64), Phase: phase, Blockers: []string{}, Strategy: "fork-v2", Session: slug, Stage: "preparing", Sessions: []string{slug}, Roots: map[string]string{slug: "thread-1"}}
+				if phase == "applied" {
+					state.Operation.Stage = "restoring-terminals"
+				}
+				writeWorkerReaderJSON(t, path, state)
+				// Real normalization loses passive routing during a reserved binding.
+				s.normalizeInteractivity(context.Background(), summary)
+				if affected && phase != "applied" && summary.Interactive {
+					t.Fatal("switch granted interactivity")
+				}
+				// Also cover genuinely stopped runtime presence for terminal/unrelated operations.
+				summary.Interactive = false
+				status := s.recoveryStatus(summary)
+				want := "stopped"
+				if affected && phase != "applied" {
+					want = "unavailable"
+				}
+				if status.State != want || !status.ExecutionHeld {
+					t.Fatalf("got %+v, want %s and held", status, want)
+				}
+				if want == "unavailable" && !strings.Contains(status.Error, "provider transition") {
+					t.Fatalf("missing switch reason: %+v", status)
+				}
+				summary.Archived = true
+				if got := s.recoveryStatus(summary); got.State != "stopped" {
+					t.Fatalf("archive changed: %+v", got)
+				}
+			})
+		}
+	}
+}
+
 func TestBoundRecoveryPublishesOnlyCurrentGrantsAndPreservesOrigin(t *testing.T) {
 	s, c, summary, _, _ := boundRecoveryFixture(t)
 	ctx := context.Background()

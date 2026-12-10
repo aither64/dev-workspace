@@ -94,6 +94,13 @@ func (s *Server) recoveryStatus(summary *session.Summary) recoveryStatus {
 	if summary.Archived {
 		return recoveryStatus{ExecutionHeld: true, State: "stopped"}
 	}
+	// Runtime resolution is intentionally unavailable while a provider owns the
+	// session. That is not evidence that it stopped, and Resume cannot help.
+	if !summary.Interactive {
+		if err := s.requireProviderAdmission(summary.Slug); err != nil {
+			return recoveryStatus{ExecutionHeld: true, State: "unavailable", Error: err.Error()}
+		}
+	}
 	if !s.config.RecoverSessions && summary.Interactive {
 		return recoveryStatus{State: "active"}
 	}
