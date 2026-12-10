@@ -398,6 +398,78 @@ class WorkspaceHostTest
     end
   end
 
+  def test_fork_writer_decodes_large_source_once_per_callback
+    [1024, 4 * 1024 * 1024].each do |size|
+      with_fork_provider(version: 2) do |host, entry, operation, path, _, source|
+        source['participants'][0]['history'] = {'turns' => [], 'items' => [{'text' => 'x' * size}]}
+        bytes = JSON.generate(source)
+        host.send(:atomic_private_file, path, bytes)
+        digest = Digest::SHA256.hexdigest(bytes)
+        runner = Object.new
+        runner.define_singleton_method(:project_provider_manifest!) { |*| nil }
+        runner.define_singleton_method(:project_provider_authority!) { |*| nil }
+        host.define_singleton_method(:provider_fork_session_runner) { |*| runner }
+        parses = 0
+        counter = TracePoint.new(:call) do |event|
+          if event.self.equal?(DevWorkspaceHost::ProviderBindings) && event.method_id == :parse && event.binding.local_variable_get(:data) == bytes
+            parses += 1
+          end
+        end
+        counter.enable do
+          host.send(:provider_fork_write_command, entry, 'fork-reserve', [operation, path, digest, 'reserve'])
+          assert_equal 1, parses, "source bytes=#{size}"
+          assert_nil host.instance_variable_get(:@provider_fork_proofs)
+          host.send(:provider_fork_write_command, entry, 'fork-reserve', [operation, path, digest, 'first-intent'])
+          assert_equal 2, parses, 'a new callback must parse its own source'
+        end
+      end
+    end
+  end
+
+  def test_fork_proof_reuse_preserves_fresh_validation_and_immutable_results
+    with_fork_provider(version: 2) do |host, entry, operation, path, digest, _|
+      bytes = File.binread(path)
+      host.send(:with_provider_fork_proofs) do
+        read = -> { host.send(:provider_fork_proof, entry, operation, path, digest).first }
+        proof = read.call
+        assert_same proof, read.call
+        assert_raises(FrozenError) { proof['participants'].first['thread'].clear }
+        assert_raises(FrozenError) { proof['participants'].clear }
+        assert_raises(FrozenError) { proof['workspace'].replace('other') }
+        File.chmod(0644, path)
+        assert_raises(DevWorkspaceHost::Error, &read)
+        File.chmod(0600, path)
+        host.send(:atomic_private_file, path, bytes + ' ')
+        assert_raises(DevWorkspaceHost::Error, &read)
+        host.send(:atomic_private_file, path, bytes)
+        original = host.catalog['digest']
+        host.catalog['digest'] = 'b' * 64
+        assert_raises(DevWorkspaceHost::Error, &read)
+        host.catalog['digest'] = original
+        assert_same proof, read.call
+        host.define_singleton_method(:preselection_session_package) { '/nix/store/changed-package' }
+        assert_raises(DevWorkspaceHost::Error, &read)
+      end
+      assert_nil host.instance_variable_get(:@provider_fork_proofs)
+    end
+  end
+
+  def test_fork_proof_cache_budget_and_failure_do_not_retain_trees
+    with_fork_provider(version: 2) do |host, entry, operation, path, digest, _|
+      assert_raises(RuntimeError) do
+        host.send(:with_provider_fork_proofs) do
+          host.instance_variable_get(:@provider_fork_proofs)[:bytes] = DevWorkspaceHost::CodexProviderHost::PROVIDER_FORK_PROOF_CACHE_BYTES
+          first, = host.send(:provider_fork_proof, entry, operation, path, digest)
+          second, = host.send(:provider_fork_proof, entry, operation, path, digest)
+          assert_equal first, second
+          refute_same first, second
+          raise 'callback failed'
+        end
+      end
+      assert_nil host.instance_variable_get(:@provider_fork_proofs)
+    end
+  end
+
   def with_fork_provider(version: 1, selection_only: false)
     with_scoped_provider_host(host_class: ForkProviderTestHost) do |host, entry|
       operation = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'

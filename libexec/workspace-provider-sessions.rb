@@ -17,19 +17,21 @@ module DevWorkspaceHost
       operation, path, digest, step = argv
       raise Error, 'invalid fork writer step' unless (action == 'fork-reserve' && %w[reserve first-intent].include?(step)) ||
         (action == 'fork-commit' && step == 'commit')
-      with_current_generation_lock(mode: File::LOCK_SH) do
-        require_no_foreign_maintenance!
-        if step == 'reserve'
-          journal = provider_fork_reserve(entry, operation, path, digest)
-          unless %w[committing restoring-terminals].include?(journal['stage'])
-            provider_fork_prepare_origins(entry, operation, path, digest) if journal['stage'] == 'preparing'
-            provider_fork_pause_sources(entry, operation, path, digest)
+      with_provider_fork_proofs do
+        with_current_generation_lock(mode: File::LOCK_SH) do
+          require_no_foreign_maintenance!
+          if step == 'reserve'
+            journal = provider_fork_reserve(entry, operation, path, digest)
+            unless %w[committing restoring-terminals].include?(journal['stage'])
+              provider_fork_prepare_origins(entry, operation, path, digest) if journal['stage'] == 'preparing'
+              provider_fork_pause_sources(entry, operation, path, digest)
+            end
+          elsif step == 'first-intent'
+            provider_fork_first_intent(entry, operation, path, digest)
+          else
+            provider_fork_commit(entry, operation, path, digest)
+            provider_fork_finish_projections(entry, operation, path, digest)
           end
-        elsif step == 'first-intent'
-          provider_fork_first_intent(entry, operation, path, digest)
-        else
-          provider_fork_commit(entry, operation, path, digest)
-          provider_fork_finish_projections(entry, operation, path, digest)
         end
       end
       @out.puts JSON.generate('schema' => 1, 'operationId' => operation, 'step' => step, 'proofDigest' => digest)
@@ -314,6 +316,29 @@ module DevWorkspaceHost
       candidate
     end
 
+    # Reuse syntax trees only within one synchronous writer callback. File reads,
+    # digest checks and live ownership/admission still run on every access. Large
+    # proofs remain supported; they simply exceed this optional retention budget.
+    PROVIDER_FORK_PROOF_CACHE_BYTES = 64 * 1024 * 1024
+
+    def with_provider_fork_proofs
+      previous = @provider_fork_proofs
+      @provider_fork_proofs = {entries: {}, bytes: 0}
+      yield
+    ensure
+      @provider_fork_proofs = previous
+    end
+
+    def freeze_provider_fork_proof(value)
+      case value
+      when Hash
+        value.each { |key, child| key.freeze; freeze_provider_fork_proof(child) }
+      when Array
+        value.each { |child| freeze_provider_fork_proof(child) }
+      end
+      value.freeze
+    end
+
     def provider_fork_proof(entry, operation, path, digest, verified: false)
       expected = File.join(provider_directory(entry), "#{operation}.snapshot.json") + (verified ? '.verified' : '')
       raise Error, 'fork proof identity changed' unless operation.match?(PROVIDER_OPERATION_ID) && path == expected && digest.match?(SHA256_HEX)
@@ -322,7 +347,16 @@ module DevWorkspaceHost
       raise Error, 'fork proof digest changed' unless Digest::SHA256.hexdigest(raw) == digest
       fields = %w[schema strategy operationId workspace root socket catalogDigest sourcePackage]
       fields += verified ? %w[sourceSnapshotDigest proofs] : %w[previousStateDigest state selection sessions socketIdentity rosters participants]
-      proof = ProviderBindings.parse(raw, maximum, Hash)
+      key = [path, digest]
+      cache = @provider_fork_proofs
+      proof = cache && cache[:entries][key]
+      unless proof
+        proof = freeze_provider_fork_proof(ProviderBindings.parse(raw, maximum, Hash))
+        if cache && cache[:bytes] + raw.bytesize <= PROVIDER_FORK_PROOF_CACHE_BYTES
+          cache[:entries][key] = proof
+          cache[:bytes] += raw.bytesize
+        end
+      end
       fields += %w[origins unchanged].select { |key| proof.key?(key) } if !verified && proof['strategy'] == 'fork-v2'
       raise Error, 'fork proof fields changed' unless proof.keys.sort == fields.sort
       raise Error, 'fork proof ownership changed' unless ProviderBindings.fork_strategy?(proof['strategy']) && proof['schema'] == ProviderBindings.fork_format(proof['strategy']) &&
@@ -338,7 +372,7 @@ module DevWorkspaceHost
             [r['nextSettings'],r['activityFinal']].all? { |v| v.nil? || v.is_a?(Hash) } &&
             (r['nextSettings'].nil? || r['nextSettings']['requestId'].to_s.empty? && r['nextSettings']['epoch'].to_s.empty?) }
       end
-      [JSON.parse(raw), raw]
+      [proof, raw]
     end
 
     def provider_fork_operation!(state, source)
