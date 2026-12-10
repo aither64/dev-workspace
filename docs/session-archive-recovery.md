@@ -486,6 +486,16 @@ explicitly false and no attempted member bootstrap or retirement. Missing flags
 do not establish this exception. Null reservations never cause native discovery
 or dispatch. Pi and legacy operations retain their existing formats and rules.
 
+Before retiring the captured root, archive and deletion also retire predecessor
+conversations retained by provider switches. Sealed switch history identifies
+those conversations for the lead and captured members, including intermediate
+switches. The command verifies their native directory and project identities
+under the lifecycle locks. Explicit archival preserves their queued prompts and
+pauses active work; ordinary archival requires them to be idle. An interrupted
+operation checks which predecessors are already archived and continues through
+the original journal. Conversations outside the verified history still cause
+the root's directory-ambiguity check to refuse retirement.
+
 The browser receipt, CLI input, prelude, cleanup sidecar, journal and removal
 metadata must agree on capture presence and contents. An accepted operation with
 no capture remains legacy; retry cannot recapture today's route. Sidecar-only or

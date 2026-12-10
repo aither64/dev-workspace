@@ -1207,6 +1207,7 @@ type Client interface {
 	CompactAcceptedSendOptions(string) error
 	ClearRetiredThreadAttempts(string) error
 	QuiesceExplicitArchive(context.Context, string, string) error
+	QuiesceHistoricalArchive(context.Context, string, string) error
 	QuiesceNativeDescendants(context.Context, string, string) error
 }
 
@@ -2415,6 +2416,15 @@ func (service Service) RequireArchiveReadyAll(ctx context.Context, slug, rootThr
 			}
 			if !archived {
 				active[native[member.Address]] = member.ProjectID
+			}
+		}
+		predecessors, err := service.lifecyclePredecessors(ctx, slug, rootThreadID, firstLifecycleSelection(selection), false)
+		if err != nil {
+			return err
+		}
+		for _, predecessor := range predecessors {
+			if predecessor.state != workspacecodex.ArchiveArchived {
+				active[predecessor.thread] = predecessor.project
 			}
 		}
 		if err := service.includeMonitorActive(ctx, slug, rootThreadID, active); err != nil {

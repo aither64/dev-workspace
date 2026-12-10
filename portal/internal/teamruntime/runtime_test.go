@@ -479,6 +479,9 @@ func (client *testClient) QuiesceExplicitArchive(_ context.Context, thread, _ st
 	client.activeTurn = ""
 	return nil
 }
+func (client *testClient) QuiesceHistoricalArchive(ctx context.Context, thread, cwd string) error {
+	return client.QuiesceExplicitArchive(ctx, thread, cwd)
+}
 func (client *testClient) QuiesceNativeDescendants(_ context.Context, thread, _ string) error {
 	client.mu.Lock()
 	defer client.mu.Unlock()

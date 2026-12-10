@@ -1690,6 +1690,12 @@ func threadCommand(args []string) error {
 			if *threadID != expectedNative {
 				return errors.New("lifecycle root native operand differs from saved target")
 			}
+			if command == "retire" {
+				service := teamruntime.Service{Store: store, Client: client}
+				if err := service.ArchiveLifecyclePredecessors(ctx, slug, summary.Codex.ThreadID, *selection, *force); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	switch command {

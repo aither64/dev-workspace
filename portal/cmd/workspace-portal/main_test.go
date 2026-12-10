@@ -1299,6 +1299,10 @@ func TestLifecycleDeleteUnstartedNullReservationHasNoNativeMember(t *testing.T) 
 func TestStartupReconcilesCurrentLeadInstructions(t *testing.T) {
 	testLifecycleComposition(t, "instructions")
 }
+func TestLifecycleArchiveRetiresProviderPredecessorsBeforeRootDiscovery(t *testing.T) {
+	testLifecycleComposition(t, "history")
+}
+
 func testLifecycleComposition(t *testing.T, mode string) {
 	workspace, stateRoot, pkg, home := t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir()
 	const slug = "2026-11-25-lifecycle"
@@ -1334,7 +1338,11 @@ func testLifecycleComposition(t *testing.T, mode string) {
 		if drift.Load() && id == nativeRoot {
 			directory = filepath.Join(cwd, "changed")
 		}
-		return map[string]any{"id": id, "cwd": directory, "source": "vscode", "ephemeral": false, "historyMode": "paginated", "preview": "fixture", "model": "fixture-model", "modelProvider": "openai", "reasoningEffort": "high", "status": map[string]any{"type": status}, "path": filepath.Join(home, where, "rollout-2026-11-25T12-00-00-"+id+".jsonl"), "turns": []any{}}
+		source := "vscode"
+		if mode != "history" && (id == originalMember || id == nativeMember) {
+			source = "appServer"
+		}
+		return map[string]any{"id": id, "cwd": directory, "source": source, "ephemeral": false, "historyMode": "paginated", "preview": "fixture", "model": "fixture-model", "modelProvider": "openai", "reasoningEffort": "high", "status": map[string]any{"type": status}, "path": filepath.Join(home, where, "rollout-2026-11-25T12-00-00-"+id+".jsonl"), "turns": []any{}}
 	}
 	socket := threadCommandAppServer(t, func(conn *websocket.Conn) error {
 		defer conn.CloseNow()
@@ -1365,7 +1373,9 @@ func testLifecycleComposition(t *testing.T, mode string) {
 			nativeMu.Lock()
 			result := map[string]any{}
 			id, _ := params["threadId"].(string)
-			if id != "" && id != nativeRoot && id != nativeMember && !(reviveStarted.Load() && id == originalRoot && (method == "thread/read" || method == "thread/turns/list" || method == "thread/queue/list" || method == "thread/goal/get")) && !(browserReadDouble && id == originalRoot && (method == "thread/read" || method == "thread/turns/list" || method == "thread/queue/list" || method == "thread/goal/get")) {
+			predecessor := id == originalRoot || id == originalMember && mode != "delete-null"
+			predecessorRead := predecessor && (method == "thread/read" || method == "thread/turns/list" || method == "thread/queue/list" || method == "thread/goal/get")
+			if id != "" && id != nativeRoot && id != nativeMember && !predecessorRead && !(mode == "history" && predecessor && method == "thread/archive") {
 				nativeMu.Unlock()
 				return fmt.Errorf("ancestor/foreign target consulted: %s %s", method, id)
 			}
@@ -1402,8 +1412,13 @@ func testLifecycleComposition(t *testing.T, mode string) {
 				if archived[nativeRoot] == wantArchived {
 					result["data"] = []any{metadata(nativeRoot)}
 				}
-				if reviveStarted.Load() && wantArchived {
-					result["data"] = append(result["data"].([]any), metadata(originalRoot))
+				for _, predecessor := range []string{originalRoot, originalMember} {
+					if mode != "history" && predecessor == originalMember {
+						continue
+					}
+					if archived[predecessor] == wantArchived {
+						result["data"] = append(result["data"].([]any), metadata(predecessor))
+					}
 				}
 			case "thread/unarchive", "thread/resume":
 				if mode != "revive" && mode != "instructions" || browserReadDouble || id == "" || mode == "instructions" && method == "thread/unarchive" {
@@ -1513,10 +1528,13 @@ func testLifecycleComposition(t *testing.T, mode string) {
 	if err := os.MkdirAll(filepath.Join(home, "archived_sessions"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if mode == "revive" || mode == "instructions" {
-		archived[originalRoot] = true
-		header, _ := json.Marshal(map[string]any{"type": "session_meta", "payload": map[string]any{"id": originalRoot, "cwd": cwd}})
-		write(metadata(originalRoot)["path"].(string), append(header, '\n'), 0600)
+	for _, predecessor := range []string{originalRoot, originalMember} {
+		if mode == "delete-null" && predecessor == originalMember {
+			continue
+		}
+		archived[predecessor] = mode != "history"
+		header, _ := json.Marshal(map[string]any{"type": "session_meta", "payload": map[string]any{"id": predecessor, "cwd": cwd}})
+		write(metadata(predecessor)["path"].(string), append(header, '\n'), 0600)
 	}
 	repo, err := filepath.Abs("../../..")
 	if err != nil {
@@ -1680,6 +1698,23 @@ func testLifecycleComposition(t *testing.T, mode string) {
 			return exec.CommandContext(ctx, devSession, "archive", slug, "--as-is").CombinedOutput()
 		}
 		output, err := invoke()
+		if mode == "history" {
+			if err != nil {
+				t.Fatalf("archive after provider switches: %v\n%s", err, output)
+			}
+			nativeMu.Lock()
+			if !reflect.DeepEqual(calls, []string{nativeMember, originalRoot, originalMember, nativeRoot}) {
+				t.Fatal("predecessors were not retired before root discovery", calls)
+			}
+			nativeMu.Unlock()
+			if progress, err := session.PendingLifecycleProgress(workspace, slug); err != nil || progress != nil {
+				t.Fatal("archive left an unfinished journal", progress, err)
+			}
+			if summary, err := session.Find(workspace, slug); err != nil || !summary.Archived {
+				t.Fatal("session was not archived", summary, err)
+			}
+			return
+		}
 		if mode == "revive" {
 			if err != nil {
 				t.Fatalf("revive archive setup: %v\n%s", err, output)
@@ -2226,7 +2261,11 @@ forwarded=ARGV.dup
 load File.join(pkg,'libexec/workspace-portal/dev-session')
 class LifecycleCompositionControl < DevSession::Runner
  private
- def ensure_archive_conversations_ready!(*,**) = nil
+ def ensure_archive_conversations_ready!(slug,**)
+  # Exercise the ordinary readiness command before predecessor retirement,
+  # even though this fixture uses explicit archive to avoid Git merge policy.
+  team(slug,action:'require-archive-ready',lifecycle:true) if @composition_mode=='history'
+ end
  def quiesce_and_require_idle!(*,**) = nil
  def retire_session_runtime!(*,**) = nil
  def require_archive_check!(*) = nil
@@ -2306,7 +2345,7 @@ WorkspaceSessionServices::Store.prepend(LifecyclePreludeInterruption)
 module LifecycleInventoryOrder
  def discover(*args,**options)
   mode=@runner.instance_variable_get(:@composition_mode)
- if %w[fresh partial prelude sidecar revive].include?(mode)
+ if %w[fresh partial prelude sidecar revive history].include?(mode)
    root=@runner.instance_variable_get(:@workspace_state_root)
    path=File.join(root,'inventory-order')
    raise 'inventory ran before quiesce' unless File.file?(path) && File.read(path).start_with?("quiesced\n")
@@ -2333,7 +2372,7 @@ actual.define_singleton_method(:capture) do |argv,**options|
    raise 'saved lifecycle owner changed' unless owners.all?{|record|record['operation_id']==expected['operation_id'] && record.key?('codex_targets')==expected.key?('codex_targets') && record['codex_targets']==expected['codex_targets']}
   else
    request=runner.instance_variable_get(:@lifecycle_access)
-   raise 'memory capture changed' unless %w[fresh partial prelude sidecar revive].include?(mode) && request[:operation_id]==expected['operation_id'] && request[:codex_targets]==expected['codex_targets']
+   raise 'memory capture changed' unless %w[fresh partial prelude sidecar revive history].include?(mode) && request[:operation_id]==expected['operation_id'] && request[:codex_targets]==expected['codex_targets']
   end
   original=operation=='archive' && journal ? journal.fetch('retained_thread_id') : runner.send(:lifecycle_origin_manifest,slug,owners).dig('codex','thread_id')
   File.open(File.join(state,'owner-captures'),'a'){|f|f.puts JSON.generate({'root'=>original,'targets'=>expected.fetch('codex_targets'),'memoryOnly'=>journal.nil?})}

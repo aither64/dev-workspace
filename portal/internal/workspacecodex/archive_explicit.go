@@ -27,6 +27,13 @@ func (c *Client) QuiesceExplicitArchive(ctx context.Context, thread, cwd string)
 	return c.quiesceExplicitArchive(ctx, thread, cwd, c.Interrupt)
 }
 
+// The admitted lifecycle owner proves this exact predecessor through sealed
+// provider lineage. It is no longer a current managed execution route, so its
+// shutdown must not require current-route admission or resume the conversation.
+func (c *Client) QuiesceHistoricalArchive(ctx context.Context, thread, cwd string) error {
+	return c.quiesceExplicitArchive(ctx, thread, cwd, c.Client.Interrupt)
+}
+
 func (c *Client) quiesceExplicitArchive(ctx context.Context, thread, cwd string, interrupt func(context.Context, string) error) error {
 	if err := c.VerifyThread(ctx, thread, cwd); err != nil {
 		return err

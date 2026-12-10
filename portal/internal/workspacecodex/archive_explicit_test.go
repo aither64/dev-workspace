@@ -15,12 +15,16 @@ import (
 )
 
 func TestExplicitArchiveHoldsFullQueueBeforeDeletingAndPausesActiveWork(t *testing.T) {
-	testExplicitArchiveRecovery(t, false)
+	testExplicitArchiveRecovery(t, false, false)
 }
 
-func TestArchiveSQLiteRecovery(t *testing.T) { testExplicitArchiveRecovery(t, true) }
+func TestArchiveSQLiteRecovery(t *testing.T) { testExplicitArchiveRecovery(t, true, false) }
 
-func testExplicitArchiveRecovery(t *testing.T, database bool) {
+func TestHistoricalArchivePreservesPromptsWithoutCurrentRouteAdmission(t *testing.T) {
+	testExplicitArchiveRecovery(t, true, true)
+}
+
+func testExplicitArchiveRecovery(t *testing.T, database, historical bool) {
 	for _, lostReply := range []bool{false, true} {
 		t.Run(fmt.Sprint("lost_delete_reply=", lostReply), func(t *testing.T) {
 			root := t.TempDir()
@@ -107,15 +111,22 @@ func testExplicitArchiveRecovery(t *testing.T, database bool) {
 				}
 			}
 			client.RecoveryRoot = root
+			quiesce := client.QuiesceExplicitArchive
+			if historical {
+				client.RetryPolicyResolver = func(context.Context, string) (codex.ThreadPolicy, error) {
+					return codex.ThreadPolicy{}, errors.New("historical conversation is not a current execution route")
+				}
+				quiesce = client.QuiesceHistoricalArchive
+			}
 			defer client.Close()
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			err := client.QuiesceExplicitArchive(ctx, "thread-1", "/workspace/work/example")
+			err := quiesce(ctx, "thread-1", "/workspace/work/example")
 			if lostReply {
 				if err == nil {
 					t.Fatal("lost reply was not reported")
 				}
-				err = client.QuiesceExplicitArchive(ctx, "thread-1", "/workspace/work/example")
+				err = quiesce(ctx, "thread-1", "/workspace/work/example")
 			}
 			if err != nil {
 				t.Fatal(err)
