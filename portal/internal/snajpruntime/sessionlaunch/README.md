@@ -51,3 +51,22 @@ real binding store and fake host and worker replies.
 ```sh
 nix develop --offline --command go -C portal test -mod=readonly ./internal/snajpruntime/sessionlaunch
 ```
+
+## Retained lead custody
+
+Use `OpenLead` with the projection of the exact accepted New receipt and the
+current retained binding while holding transition and destination ownership.
+Its read admission callback rechecks access to that receipt. The reader opens
+the original private continuation and the retained binding. It validates the
+accepted identities, frozen spec and saved phase with the creation validators.
+An original proved lead is available once the creating binding records its
+native ID at revision 2. At ready revision 3 the continuation must retain the
+exact committed initial-input receipt. An interrupted ready publication can
+have input proof while its binding still says creating.
+
+The returned spec, host request, host and supervisor observations, native
+worker request and owner describe the original creation. The caller needs
+fresh invocation and owner evidence before using a live runtime. A successor
+or teardown needs its own ownership and lifecycle proof. Each call performs
+one admission and at most two bounded retained file reads for one session,
+without native connections, process launches, scans or record writes.

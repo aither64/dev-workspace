@@ -103,11 +103,15 @@ func (c *Controller) continuationPath(spec Spec) (string, error) {
 	if err := spec.validate(c.Bindings.Workspace); err != nil {
 		return "", err
 	}
-	if !absolute(c.Bindings.Root) || c.Bindings.Root == "/" {
+	return c.continuationPathForSlug(spec.Descriptor.Slug)
+}
+
+func (c *Controller) continuationPathForSlug(slug string) (string, error) {
+	if !absolute(c.Bindings.Root) || c.Bindings.Root == "/" || !absolute(c.Bindings.Workspace) || !session.ValidSlug(slug) {
 		return "", ErrConflict
 	}
-	base := userstate.WorkspaceDirectory(c.Bindings.Root, "snajpagent", spec.Descriptor.Workspace)
-	return filepath.Join(base, "creation", spec.Descriptor.Slug+".json"), nil
+	base := userstate.WorkspaceDirectory(c.Bindings.Root, "snajpagent", c.Bindings.Workspace)
+	return filepath.Join(base, "creation", slug+".json"), nil
 }
 
 func (c *Controller) load(spec Spec) (*continuation, error) {
@@ -115,6 +119,17 @@ func (c *Controller) load(spec Spec) (*continuation, error) {
 	if err != nil {
 		return nil, err
 	}
+	record, err := readContinuation(path)
+	if err != nil {
+		return nil, err
+	}
+	if err := record.validate(spec); err != nil {
+		return nil, err
+	}
+	return record, nil
+}
+
+func readContinuation(path string) (*continuation, error) {
 	directory := filepath.Dir(path)
 	if err := privateDirectory(directory); err != nil {
 		return nil, err
@@ -145,9 +160,6 @@ func (c *Controller) load(spec Spec) (*continuation, error) {
 	canonical, err := encode(record)
 	if err != nil || !bytes.Equal(data, canonical) {
 		return nil, ErrConflict
-	}
-	if err := record.validate(spec); err != nil {
-		return nil, err
 	}
 	return &record, nil
 }
