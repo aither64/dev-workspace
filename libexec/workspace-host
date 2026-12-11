@@ -1800,6 +1800,7 @@ module DevWorkspaceHost
       environment = codex_environment(entry).merge(
         'DEV_WORKSPACE_NAME' => entry.fetch('name'),
         'DEV_WORKSPACE_CODEX_HOME' => codex_home(entry),
+        'DEV_WORKSPACES_CONFIG' => File.expand_path(@config),
         'DEV_WORKSPACES_STATE' => @state
       )
       arguments = [

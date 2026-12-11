@@ -113,6 +113,10 @@ type Config struct {
 	// construction uses the owned naming socket/catalog and resolves the accepted
 	// provider selection. Missing inputs leave naming unavailable.
 	SessionNamer func(context.Context, string, string) (string, error)
+	// CheckWorkspaceRegistration is an optional trusted, fresh read of the
+	// active workspace registry. Snajpagent intent requires this check under
+	// the controller's existing transition lock.
+	CheckWorkspaceRegistration func(ctx context.Context, name, root string) error
 }
 
 type cachedRepositories struct {

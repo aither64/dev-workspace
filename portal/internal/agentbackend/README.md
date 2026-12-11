@@ -310,6 +310,14 @@ only the binding file lock and rewrites only the binding record. Native
 invocation identity, authority and generation stay with the runtime owner.
 The internal reservation has no production creation route at this stage.
 
+The host passes the same registry path it used to select the portal's
+workspace. The portal pins the path and reads the private registry again on
+each creation admission check under the controller's transition lock. The
+exact registered name and canonical root must both match. An embedded portal
+with the existing host authority fields can supply the check through
+`web.Config.CheckWorkspaceRegistration`. When that authority is absent,
+snajpagent creation admission is unavailable.
+
 Before enabling snajpagent creation, the owning lifecycle and
 supervisor paths must verify exact receipt and runtime ownership. Package
 transitions need a target capability for preserving those records and a

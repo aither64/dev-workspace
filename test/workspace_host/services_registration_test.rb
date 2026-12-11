@@ -81,7 +81,8 @@ class WorkspaceHostTest < Minitest::Test
           'aliases' => ['workspace-file-alias.example.test']
         }
       ))
-      config = File.join(directory, 'config/registry.json')
+      namespace = 'example-host'
+      config = File.join(directory, '.config', namespace, 'registry.json')
       DevWorkspaceHost::Registry.new(config).register(
         name: 'example-workspace', root:, hostname: 'workspace.example.test',
         aliases: ['registered-alias.example.test'], replace: false
@@ -90,11 +91,14 @@ class WorkspaceHostTest < Minitest::Test
       profile = File.join(directory, 'state/profile')
       FileUtils.mkdir_p(File.dirname(profile))
       File.symlink(package, profile)
+      environment = host_environment(directory, config:).merge('DEV_WORKSPACES_NAMESPACE' => namespace)
+      environment.delete('DEV_WORKSPACES_CONFIG')
       host = PortalArgumentHost.new(
-        package_root: package, env: host_environment(directory, config:),
+        package_root: package, env: environment,
         out: StringIO.new, err: StringIO.new
       )
       host.send(:run_portal, ['example-workspace'])
+      assert_equal(config, host.execution.first.fetch('DEV_WORKSPACES_CONFIG'))
       arguments = host.execution.drop(2)
       refute_includes(arguments, '--pi-auth-dir')
       refute_includes(arguments, '--pi-host-state-root')

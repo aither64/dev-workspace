@@ -54,18 +54,12 @@ func TestSnajpagentBindingReservationRechecksRegisteredWorkspace(t *testing.T) {
 		SessionIncarnation: strings.Repeat("a", 64), CreationReceiptID: strings.Repeat("d", 64), Revision: 1, State: "creating",
 		Conversations: []session.BackendConversation{{Address: "lead", Incarnation: strings.Repeat("b", 64), State: "creating"}},
 	}
-	notRegistered := errors.New("exact workspace is not registered")
+	check := workspaceRegistrationCheck(path)
 	admit := func(_ context.Context, expected agentbackend.SessionRef, receiptID string) error {
-		registry, err := loadWorkspaceRegistry(path)
-		if err != nil {
-			return err
+		if receiptID != binding.CreationReceiptID {
+			return errors.New("unexpected receipt")
 		}
-		for _, registered := range registry.Workspaces {
-			if registered.Name == "fixture" && registered.Root == expected.Workspace && receiptID == binding.CreationReceiptID {
-				return nil
-			}
-		}
-		return notRegistered
+		return check(ctx, "fixture", expected.Workspace)
 	}
 	setRegistry := func(entry string) {
 		t.Helper()
@@ -84,16 +78,41 @@ func TestSnajpagentBindingReservationRechecksRegisteredWorkspace(t *testing.T) {
 	ready.Conversations[0].State, ready.Conversations[0].NativeID = "ready", "native-lead"
 	for _, entry := range []string{"", `{"name":"fixture","root":"/other","hostname":"workspace.example.test"}`, `{"name":"other","root":"/workspace","hostname":"workspace.example.test"}`} {
 		setRegistry(entry)
-		if _, err := store.ReserveSnajpagent(ctx, binding, admit); !errors.Is(err, notRegistered) {
+		if _, err := store.ReserveSnajpagent(ctx, binding, admit); err == nil {
 			t.Fatalf("replayed after registration changed: %v", err)
 		}
-		if _, err := store.CompareAndSwapSnajpagent(ctx, before, ready, admit); !errors.Is(err, notRegistered) {
+		if _, err := store.CompareAndSwapSnajpagent(ctx, before, ready, admit); err == nil {
 			t.Fatalf("advanced after registration changed: %v", err)
 		}
 	}
 	after, err := store.LoadRetained(slug)
 	if err != nil || after.Revision != 1 || after.State != "creating" || after.Conversations[0].NativeID != "" {
 		t.Fatalf("refused admission changed binding: %#v, %v", after, err)
+	}
+}
+
+func TestWorkspaceRegistrationCheckUsesPinnedPathAndFreshRegistry(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "registry.json")
+	check := workspaceRegistrationCheck(path)
+	if workspaceRegistrationCheck("") != nil || workspaceRegistrationCheck("registry.json") != nil {
+		t.Fatal("enabled a check without a canonical registry path")
+	}
+	if err := check(ctx, "example-workspace", "/workspace"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing registry: %v", err)
+	}
+	writeRegistry(t, path)
+	if err := check(ctx, "example-workspace", "/workspace"); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(ctx, "example-workspace", "/outside/../workspace"); err == nil {
+		t.Fatal("accepted noncanonical requested root")
+	}
+	if err := os.Chmod(path, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(ctx, "example-workspace", "/workspace"); err == nil {
+		t.Fatal("accepted a registry that no longer has private permissions")
 	}
 }
 

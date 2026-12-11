@@ -197,6 +197,32 @@ func loadWorkspaceRegistry(path string) (*workspaceRegistry, error) {
 	return &registry, nil
 }
 
+// workspaceRegistrationCheck pins the host-selected registry path. Each
+// invocation reads the current registry under its caller's transition lock.
+func workspaceRegistrationCheck(path string) func(context.Context, string, string) error {
+	if !canonicalAbsolutePath(path) {
+		return nil
+	}
+	return func(ctx context.Context, name, root string) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !workspaceNamePattern.MatchString(name) || !canonicalAbsolutePath(root) {
+			return errors.New("invalid workspace registration identity")
+		}
+		registry, err := loadWorkspaceRegistry(path)
+		if err != nil {
+			return fmt.Errorf("read workspace registry: %w", err)
+		}
+		for _, workspace := range registry.Workspaces {
+			if workspace.Name == name && workspace.Root == root {
+				return ctx.Err()
+			}
+		}
+		return errors.New("workspace registration no longer matches this portal")
+	}
+}
+
 func validWorkspaceHostname(hostname string) bool {
 	labels := strings.Split(hostname, ".")
 	if len(hostname) > 253 || len(labels) < 2 {
