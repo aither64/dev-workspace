@@ -28,7 +28,7 @@ var (
 // (the authenticated current generation) and Stopped (proved inactivity) is
 // required. The executable and dotdir are trusted absolute paths. Redactions
 // must be a caller-authorized snapshot, with an explicit empty slice allowed.
-// The caller retains its read admission through ReadHistoryPage.
+// The caller retains its read admission through certification and each read.
 type HelperAdmission struct {
 	Conversation      agentbackend.ConversationRef
 	Executable        string
@@ -75,13 +75,14 @@ type helperKey struct {
 }
 
 type helperSlot struct {
-	key     helperKey
-	ctx     context.Context
-	cancel  context.CancelFunc
-	lane    chan struct{}
-	child   *historyChild // only accessed in the exchange lane
-	waiting int           // protected by pool.mu, includes the active exchange
-	used    uint64
+	key          helperKey
+	ctx          context.Context
+	cancel       context.CancelFunc
+	lane         chan struct{}
+	child        *historyChild // only accessed in the exchange lane
+	stoppedBound Watermark     // only accessed in the exchange lane
+	waiting      int           // protected by pool.mu, includes the active exchange
+	used         uint64
 }
 
 type helperSource struct {
@@ -93,9 +94,37 @@ type helperSource struct {
 }
 
 // Source prepares one source from fresh admission without starting a child.
-// The Reader supplies the exact committed watermark in both live and stopped
-// mode. Keep the Source for this admission's lifetime.
+// The Reader supplies an already-certified watermark. Keep the Source for
+// this admission's lifetime.
 func (p *HelperPool) Source(admission HelperAdmission) (Source, error) {
+	source, err := p.source(admission)
+	if err != nil {
+		return nil, err
+	}
+	return source, nil
+}
+
+// CertifyStopped reads an admitted stopped source when the caller has no recorded
+// watermark. It returns the verified bound and its warm source for NewReader.
+// The caller must independently prove exact stopped inactivity and hold that
+// proof and the redaction admission through certification and subsequent reads.
+// Use Source for an already-known bound or when resuming an older cursor.
+func (p *HelperPool) CertifyStopped(ctx context.Context, admission HelperAdmission) (Watermark, Source, error) {
+	if !admission.Stopped {
+		return Watermark{}, nil, ErrHelperUnavailable
+	}
+	source, err := p.source(admission)
+	if err != nil {
+		return Watermark{}, nil, err
+	}
+	page, err := source.read(ctx, nil)
+	if err != nil {
+		return Watermark{}, nil, err
+	}
+	return page.Watermark, source, nil
+}
+
+func (p *HelperPool) source(admission HelperAdmission) (*helperSource, error) {
 	ref := admission.Conversation
 	if !validConversation(ref) ||
 		!canonicalPath(admission.Executable) || !canonicalPath(admission.Dotdir) ||
@@ -214,10 +243,18 @@ func (source *helperSource) ReadHistoryPage(ctx context.Context, req PageRequest
 		req.Before == 0 || req.Before > req.Watermark.Sequence+1 {
 		return NativePage{}, ErrSourceLost
 	}
+	return source.read(ctx, &req)
+}
+
+// A nil request is the stopped-only first newest-page certification.
+func (source *helperSource) read(ctx context.Context, req *PageRequest) (NativePage, error) {
+	if err := ctx.Err(); err != nil {
+		return NativePage{}, err
+	}
 	p := source.pool
 	ctx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
-	older := req.Before <= req.Watermark.Sequence
+	older := req != nil && req.Before <= req.Watermark.Sequence
 	slot, err := p.lease(source, older)
 	if err != nil {
 		return NativePage{}, err
@@ -262,21 +299,34 @@ func (source *helperSource) ReadHistoryPage(ctx context.Context, req PageRequest
 	return page, err
 }
 
-func (source *helperSource) exchange(ctx context.Context, slot *helperSlot, req PageRequest) (NativePage, error) {
+func (source *helperSource) exchange(ctx context.Context, slot *helperSlot, req *PageRequest) (NativePage, error) {
+	if req == nil && slot.stoppedBound.SHA256 != "" {
+		// A repeated certification revalidates the selected source at the
+		// already-proved prefix. Only an unbound stopped child accepts null.
+		bound := slot.stoppedBound
+		req = &PageRequest{Target: source.key.ref, Watermark: bound, Before: bound.Sequence + 1}
+	}
+	if req != nil && slot.stoppedBound.SHA256 != "" && req.Watermark != slot.stoppedBound {
+		return NativePage{}, ErrSourceLost
+	}
 	if slot.child == nil {
 		child, err := source.pool.startChild(ctx, slot)
 		if err != nil {
 			return NativePage{}, err
 		}
 		slot.child = child
-		if err := child.ready(source.startup, req.Target.NativeID); err != nil {
+		if err := child.ready(source.startup, source.key.ref.NativeID); err != nil {
 			if errors.Is(err, ErrBoundExpired) {
 				err = ErrSourceLost
 			}
 			return NativePage{}, err
 		}
 	}
-	return slot.child.page(req)
+	page, err := slot.child.page(source.key.ref, req)
+	if err == nil && slot.key.mode == "stopped" {
+		slot.stoppedBound = page.Watermark
+	}
+	return page, err
 }
 
 type historyChild struct {

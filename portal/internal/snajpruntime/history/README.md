@@ -9,9 +9,15 @@ snapshot allowed when that is the authorized state.
 
 Create one [HelperPool](helper_linux.go) per runtime and call Close at runtime
 shutdown. Use Source for each freshly admitted read, then pass the source
-and verified view to NewReader. Keep admission through the read. The helper
-uses the view's watermark for both modes. Resolve an unknown stopped
-watermark through the admitted source owner before creating the view.
+and verified view to NewReader. Keep admission through the read.
+
+For the newest page of a proved stopped source whose watermark is unknown,
+CertifyStopped returns the verified watermark and the warm source for
+NewReader. It validates the first native page before retaining the bound.
+A warm certification rechecks the same bound, and explicit reads retain
+that bound for the life of the helper. Use Source with the recorded
+watermark for live reads and older cursors. The caller owns proof of stopped
+inactivity and redaction admission throughout certification and reading.
 
 The transport follows V1 in the native repository's `design/history-helper.md`.
 Only trusted executable, state-root, exact ID and mode arguments reach the

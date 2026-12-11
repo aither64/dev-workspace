@@ -51,12 +51,28 @@ func fakeHistoryHelper(args []string) int {
 	}
 	output.Encode(map[string]any{"type": "ready", "session": readySession})
 	var latest uint64
+	requests := 0
 	for input.Scan() {
 		var request struct {
-			Watermark helperWatermark
+			Watermark *helperWatermark
 			Before    uint64
 		}
-		if json.Unmarshal(input.Bytes(), &request) != nil || request.Watermark.SHA256 == "" {
+		if json.Unmarshal(input.Bytes(), &request) != nil {
+			return 2
+		}
+		if request.Watermark == nil {
+			if mode != "stopped" || requests != 0 || request.Before != 0 {
+				return 2
+			}
+			fmt.Fprintln(log, "discover")
+			bound := helperWatermark(testView().Watermark)
+			if scenario == "header-only" {
+				bound.Sequence, bound.End = 0, 96
+			}
+			request.Watermark = &bound
+		}
+		requests++
+		if request.Watermark.SHA256 == "" {
 			return 2
 		}
 		fmt.Fprintf(log, "page %d %d\n", request.Watermark.Sequence, request.Before)
@@ -69,6 +85,17 @@ func fakeHistoryHelper(args []string) int {
 			reply["next_before"], reply["more"] = 7, true
 		}
 		switch scenario {
+		case "header-only":
+			reply["next_before"], reply["more"], reply["rows"] = 0, false, []Row{}
+		case "bad-bound":
+			request.Watermark.SHA256 = "unverified"
+		case "bad-cut":
+			reply["next_before"] = request.Watermark.Sequence + 1
+		case "revoked":
+			if requests > 1 {
+				output.Encode(map[string]string{"type": "error", "code": "reset"})
+				return 0
+			}
 		case "blocked":
 			time.Sleep(time.Hour)
 			return 2
@@ -282,17 +309,34 @@ func TestHelperBadRepliesFailClosedAndJoinChild(t *testing.T) {
 }
 
 func TestHelperCancellationJoinsActiveChild(t *testing.T) {
+	t.Run("explicit", func(t *testing.T) { testHelperCancellation(t, false) })
+	t.Run("stopped-discovery", func(t *testing.T) { testHelperCancellation(t, true) })
+}
+
+func testHelperCancellation(t *testing.T, discover bool) {
 	pool := newHelperPool(1, defaultHelperTimeout)
 	t.Cleanup(pool.Close)
 	admission := fakeAdmission(t, "blocked")
-	source := bindHelper(t, pool, admission)
-	request := newestRequest(testView())
+	var read func(context.Context) error
+	if discover {
+		admission.LiveOwner, admission.Stopped = "", true
+		read = func(ctx context.Context) error {
+			_, _, err := pool.CertifyStopped(ctx, admission)
+			return err
+		}
+	} else {
+		source := bindHelper(t, pool, admission)
+		request := newestRequest(testView())
+		read = func(ctx context.Context) error {
+			_, err := source.ReadHistoryPage(ctx, request)
+			return err
+		}
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	finished := make(chan error, 1)
 	go func() {
-		_, err := source.ReadHistoryPage(ctx, request)
-		finished <- err
+		finished <- read(ctx)
 	}()
 	tick := time.NewTicker(5 * time.Millisecond)
 	defer tick.Stop()
@@ -311,7 +355,7 @@ func TestHelperCancellationJoinsActiveChild(t *testing.T) {
 	}
 	waiting, stopWaiting := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer stopWaiting()
-	if _, err := source.ReadHistoryPage(waiting, request); !errors.Is(err, context.DeadlineExceeded) {
+	if err := read(waiting); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("waiting caller returned %v", err)
 	}
 	if err := syscall.Kill(pid, 0); err != nil {
@@ -344,7 +388,7 @@ func TestHelperRequiresFreshTrustedInputs(t *testing.T) {
 	} {
 		admission := fakeAdmission(t, "normal")
 		change(&admission)
-		if _, err := pool.Source(admission); !errors.Is(err, ErrHelperUnavailable) {
+		if source, err := pool.Source(admission); source != nil || !errors.Is(err, ErrHelperUnavailable) {
 			t.Fatalf("unproved admission returned %v", err)
 		}
 	}
@@ -358,5 +402,128 @@ func TestHelperRequiresFreshTrustedInputs(t *testing.T) {
 	}
 	if len(pool.running) != 0 {
 		t.Fatal("wrong target started a helper")
+	}
+}
+
+func TestStoppedCertificationReusesBoundAndChild(t *testing.T) {
+	pool := NewHelperPool()
+	t.Cleanup(pool.Close)
+	admission := fakeAdmission(t, "normal")
+	admission.LiveOwner, admission.Stopped = "", true
+	view := testView()
+	ctx := context.Background()
+
+	bound, source, err := pool.CertifyStopped(ctx, admission)
+	if err != nil || bound != view.Watermark {
+		t.Fatalf("initial certification = %+v, %v", bound, err)
+	}
+	view.Watermark = bound
+	reader := testReader(t, view, source)
+	page, err := reader.ReadPage(ctx, view.Identity, "")
+	if err != nil || page.OlderCursor == nil || len(page.Entries) != 1 {
+		t.Fatalf("newest page: %v", err)
+	}
+	secondBound, second, err := pool.CertifyStopped(ctx, admission)
+	if err != nil || secondBound != bound {
+		t.Fatalf("warm certification = %+v, %v", secondBound, err)
+	}
+	older, err := testReader(t, view, second).ReadPage(ctx, view.Identity, *page.OlderCursor)
+	if err != nil || len(older.Entries) != 1 || older.Entries[0].ItemID != page.Entries[0].ItemID {
+		t.Fatalf("older page: %v", err)
+	}
+	log := traffic(t, admission)
+	if strings.Count(log, "start ") != 1 || strings.Count(log, "discover\n") != 1 ||
+		strings.Count(log, "page 10 0\n") != 3 || strings.Count(log, "page 10 7\n") != 1 {
+		t.Fatalf("unexpected warm helper traffic:\n%s", log)
+	}
+
+	changed := newestRequest(view)
+	changed.Watermark.End++
+	if _, err := source.ReadHistoryPage(ctx, changed); !errors.Is(err, ErrSourceLost) {
+		t.Fatalf("retained bound was replaced: %v", err)
+	}
+	if traffic(t, admission) != log || len(pool.running) != 0 {
+		t.Fatal("bound mismatch reached the helper or left it running")
+	}
+}
+
+func TestStoppedCertificationPreservesExistingBound(t *testing.T) {
+	pool := NewHelperPool()
+	t.Cleanup(pool.Close)
+	admission := fakeAdmission(t, "normal")
+	admission.LiveOwner, admission.Stopped = "", true
+	view := testView()
+	ctx := context.Background()
+	source := bindHelper(t, pool, admission)
+	if _, err := source.ReadHistoryPage(ctx, newestRequest(view)); err != nil {
+		t.Fatal(err)
+	}
+	bound, _, err := pool.CertifyStopped(ctx, admission)
+	if err != nil || bound != view.Watermark {
+		t.Fatalf("certification = %+v, %v", bound, err)
+	}
+	log := traffic(t, admission)
+	if strings.Contains(log, "discover") || strings.Count(log, "start ") != 1 ||
+		strings.Count(log, "page 10 0\n") != 2 {
+		t.Fatalf("reopened an explicitly certified bound:\n%s", log)
+	}
+}
+
+func TestStoppedCertificationRejectsLiveBeforeLaunch(t *testing.T) {
+	pool := NewHelperPool()
+	t.Cleanup(pool.Close)
+	admission := fakeAdmission(t, "normal")
+	if bound, source, err := pool.CertifyStopped(context.Background(), admission); bound != (Watermark{}) ||
+		source != nil || !errors.Is(err, ErrHelperUnavailable) {
+		t.Fatalf("live discovery returned %+v, %v", bound, err)
+	}
+	if _, err := os.Stat(filepath.Join(admission.Dotdir, "traffic")); !errors.Is(err, os.ErrNotExist) ||
+		len(pool.slots) != 0 || len(pool.running) != 0 {
+		t.Fatal("live discovery touched the helper pool")
+	}
+}
+
+func TestStoppedCertificationHeaderOnly(t *testing.T) {
+	pool := NewHelperPool()
+	t.Cleanup(pool.Close)
+	admission := fakeAdmission(t, "header-only")
+	admission.LiveOwner, admission.Stopped = "", true
+	view := testView()
+	bound, source, err := pool.CertifyStopped(context.Background(), admission)
+	if err != nil || bound.Sequence != 0 || bound.End != 96 || bound.SHA256 != view.Watermark.SHA256 {
+		t.Fatalf("header-only bound = %+v, %v", bound, err)
+	}
+	view.Watermark = bound
+	page, err := testReader(t, view, source).ReadPage(context.Background(), view.Identity, "")
+	if err != nil || page.OlderCursor != nil || page.HasOlder || page.Entries == nil || len(page.Entries) != 0 {
+		t.Fatalf("header-only page = %+v, %v", page, err)
+	}
+	if strings.Count(traffic(t, admission), "discover\n") != 1 {
+		t.Fatal("header-only bound was rediscovered")
+	}
+}
+
+func TestStoppedCertificationRefusesUnprovedBounds(t *testing.T) {
+	for _, scenario := range []string{"bad-ready", "changed-target", "bad-bound", "bad-cut", "reset", "revoked"} {
+		t.Run(scenario, func(t *testing.T) {
+			pool := NewHelperPool()
+			t.Cleanup(pool.Close)
+			admission := fakeAdmission(t, scenario)
+			admission.LiveOwner, admission.Stopped = "", true
+			ctx := context.Background()
+			bound, source, err := pool.CertifyStopped(ctx, admission)
+			if scenario == "revoked" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				bound, source, err = pool.CertifyStopped(ctx, admission)
+			}
+			if bound != (Watermark{}) || source != nil || !errors.Is(err, ErrSourceLost) {
+				t.Fatalf("unproved stopped certification = %+v, %v", bound, err)
+			}
+			if len(pool.running) != 0 {
+				t.Fatal("failed certification left the helper running")
+			}
+		})
 	}
 }

@@ -3,9 +3,12 @@ package history
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 )
 
 const (
@@ -59,39 +62,50 @@ func (c *historyChild) ready(startup []byte, id string) error {
 	return nil
 }
 
-func (c *historyChild) page(request PageRequest) (NativePage, error) {
-	before := request.Before
-	if before == request.Watermark.Sequence+1 {
-		before = 0
+func (c *historyChild) page(target agentbackend.ConversationRef, request *PageRequest) (NativePage, error) {
+	var watermark *helperWatermark
+	var before uint64
+	if request != nil {
+		bound := helperWatermark(request.Watermark)
+		watermark = &bound
+		if request.Before <= bound.Sequence {
+			before = request.Before
+		}
 	}
 	body, err := json.Marshal(struct {
-		Watermark helperWatermark `json:"watermark"`
-		Before    uint64          `json:"before"`
-	}{helperWatermark(request.Watermark), before})
+		Watermark *helperWatermark `json:"watermark"`
+		Before    uint64           `json:"before"`
+	}{watermark, before})
 	if err != nil || len(body)+1 > helperRequestBytes {
 		return NativePage{}, ErrInvalidPage
 	}
 	reply, err := c.roundTrip(append(body, '\n'), MaxPageBytes)
 	if err != nil {
+		if request == nil && errors.Is(err, ErrBoundExpired) {
+			return NativePage{}, ErrSourceLost
+		}
 		return NativePage{}, err
 	}
-	result := NativePage{Target: request.Target}
+	result := NativePage{Target: target}
 	var session string
 	if reply.kind != "page" || len(reply.fields) != 6 ||
-		!reply.fields.read("session", &session) || session != request.Target.NativeID ||
+		!reply.fields.read("session", &session) || session != target.NativeID ||
 		!reply.fields.read("next_before", &result.NextBefore) ||
 		!reply.fields.read("more", &result.More) ||
-		result.NextBefore >= request.Before ||
 		(result.More && result.NextBefore < 2) || (!result.More && result.NextBefore != 0) {
 		return NativePage{}, ErrSourceLost
 	}
 	bound, ok := readHelperWatermark(reply.fields["watermark"])
-	if !ok || bound != request.Watermark {
+	if !ok || (request != nil && bound != request.Watermark) {
 		return NativePage{}, ErrSourceLost
+	}
+	cut := before
+	if cut == 0 {
+		cut = bound.Sequence + 1
 	}
 	result.Watermark = bound
 	result.Rows, err = readHelperRows(reply.fields["rows"])
-	if err != nil || (request.Before == 1 && len(result.Rows) != 0) {
+	if err != nil || result.NextBefore >= cut || (cut == 1 && len(result.Rows) != 0) {
 		return NativePage{}, ErrSourceLost
 	}
 	return result, nil
