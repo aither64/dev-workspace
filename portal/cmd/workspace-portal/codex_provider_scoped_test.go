@@ -618,7 +618,7 @@ func newForkProviderFixtureSettings(t *testing.T, settings map[string]any, membe
 			}
 		}
 	})
-	f.client = &workspacecodex.Client{Client: codex.NewWithOptions(socket, codex.ClientOptions{PreserveThreadInstructionsOnResume: true})}
+	f.client = providerCodexClient(socket, f.root)
 	t.Cleanup(f.client.Close)
 	identity, err := session.SocketIdentity(socket)
 	if err != nil {

@@ -107,7 +107,9 @@ func (b teamMCPBinding) maintainGoalForCaller(ctx context.Context, thread, objec
 		return codex.Goal{}, err
 	}
 	authority.Socket, authority.AuthorityDir = owner.Socket, filepath.Join(filepath.Dir(owner.Socket), "authority")
-	native := codex.NewWithOptions(owner.Socket, codex.ClientOptions{AllowImplicitResume: func(string) bool { return false }})
+	native := codex.NewWithOptions(owner.Socket, withSubmissionStorage(owner.Socket, b.stateRoot, codex.ClientOptions{
+		AllowImplicitResume: func(string) bool { return false },
+	}))
 	defer native.Close()
 	authority.Client = native
 	before, err := authority.ResolveLead(ctx, thread)

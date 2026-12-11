@@ -248,6 +248,10 @@ func testGoalCreationOrdinaryBootstrap(t *testing.T, explicit bool, fault string
 	runtime := threadRuntime{Workspace: workspace, Slug: "destination", WorkDir: cwd, CodexSocket: socket, AuthorityDir: authorityDir}
 	client := newTransitionClient(socket, workspace, stateRoot)
 	defer client.Close()
+	// An installed workspace has already migrated the socket's JSON ledger.
+	if err := client.RequireSubmissionAttemptsResolved(context.Background(), "accepted-id"); err != nil {
+		t.Fatal(err)
+	}
 	scope, err := workspacecodex.GoalPolicyScope(workspace, "destination", "accepted-id", "accepted-id", stateRoot)
 	if err != nil {
 		t.Fatal(err)

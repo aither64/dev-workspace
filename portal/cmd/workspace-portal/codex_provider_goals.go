@@ -152,7 +152,10 @@ func prepareProviderForkGoalPolicies(ctx context.Context, client *workspacecodex
 		}
 		// Transition clients are observers. This short mutable connection has no
 		// implicit load/watch and is confined to the accepted policy checkpoint.
-		native := codex.NewWithOptions(source.Socket, codex.ClientOptions{AllowImplicitResume: func(string) bool { return false }, PreserveThreadInstructionsOnResume: true})
+		native := codex.NewWithOptions(source.Socket, withSubmissionStorage(source.Socket, stateRoot, codex.ClientOptions{
+			AllowImplicitResume:                func(string) bool { return false },
+			PreserveThreadInstructionsOnResume: true,
+		}))
 		err = workspacecodex.AppendGoalPolicy(ctx, native, scope, desired.Enabled)
 		native.Close()
 		if err != nil {

@@ -82,7 +82,10 @@ func prepareCreationGoalPolicy(ctx context.Context, client *workspacecodex.Clien
 	// Bootstrap has its own original receipt/EX proof and no ready authority
 	// yet. Do not enter the ordinary managed ready/resume resolver recursively.
 	// This raw scoped connection is confined to this exact preparation call.
-	native := codex.NewWithOptions(runtime.CodexSocket, codex.ClientOptions{AllowImplicitResume: func(string) bool { return false }, PreserveThreadInstructionsOnResume: true})
+	native := codex.NewWithOptions(runtime.CodexSocket, withSubmissionStorage(runtime.CodexSocket, stateRoot, codex.ClientOptions{
+		AllowImplicitResume:                func(string) bool { return false },
+		PreserveThreadInstructionsOnResume: true,
+	}))
 	defer native.Close()
 	verifyUnstartedNewRoot := func() error {
 		if err := validate(); err != nil {

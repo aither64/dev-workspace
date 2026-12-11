@@ -63,25 +63,30 @@ func newTransitionClient(socket, workspace string, stateRoots ...string) *worksp
 	return configuredCodexClient(socket, workspace, nil, true, stateRoots...)
 }
 
+// The socket-scoped JSON ledger becomes a migration fence when the application
+// configures SQLite. All clients that inspect submissions must use its owner.
+func withSubmissionStorage(socket, stateRoot string, options codex.ClientOptions) codex.ClientOptions {
+	options.SubmissionLedgerPath = socket + ".submission-attempts-v3.json"
+	if stateRoot != "" {
+		identity := sha256.Sum256([]byte(socket))
+		base := filepath.Join(stateRoot, "submissions", hex.EncodeToString(identity[:]))
+		options.LegacySubmissionLedgerPath = options.SubmissionLedgerPath
+		options.SubmissionLedgerPath = base + ".json"
+		options.SubmissionDatabasePath = base + ".sqlite"
+	}
+	return options
+}
+
 func configuredCodexClient(socket, workspace string, history codex.HistoryReader, cold bool, stateRoots ...string) *workspacecodex.Client {
 	stateRoot := os.Getenv("DEV_WORKSPACES_STATE")
 	if len(stateRoots) > 0 {
 		stateRoot = stateRoots[0]
 	}
-	ledgerPath := socket + ".submission-attempts-v3.json"
-	legacyPath := ""
-	databasePath := ""
-	if stateRoot != "" {
-		legacyPath = ledgerPath
-		identity := sha256.Sum256([]byte(socket))
-		ledgerPath = filepath.Join(stateRoot, "submissions", hex.EncodeToString(identity[:])+".json")
-		databasePath = filepath.Join(stateRoot, "submissions", hex.EncodeToString(identity[:])+".sqlite")
-	}
 	construct := workspacecodex.NewWithOptions
 	if cold {
 		construct = workspacecodex.NewTransitionClient
 	}
-	client := construct(socket, workspace, codex.ClientOptions{
+	client := construct(socket, workspace, withSubmissionStorage(socket, stateRoot, codex.ClientOptions{
 		HistoryReader: history,
 		ObserverOnly:  cold,
 		ClientInfo: codex.ClientInfo{
@@ -89,11 +94,8 @@ func configuredCodexClient(socket, workspace string, history codex.HistoryReader
 		},
 		DeveloperInstructions:              sessionLifecycleDeveloperInstructions,
 		PreserveThreadInstructionsOnResume: true,
-		// Keep the deployed retry identity while making storage ownership explicit.
-		SubmissionLedgerPath: ledgerPath, LegacySubmissionLedgerPath: legacyPath,
-		SubmissionDatabasePath: databasePath,
-		DeliveryObserver:       deliveryDiagnostics,
-	})
+		DeliveryObserver:                   deliveryDiagnostics,
+	}))
 	client.RecoveryRoot = stateRoot
 	if executable, err := os.Executable(); err == nil {
 		if real, err := filepath.EvalSymlinks(executable); err == nil {
