@@ -546,6 +546,16 @@ func (c *Client) Send(ctx context.Context, thread, text, id, action string) (cod
 	return c.SendWithOptions(ctx, thread, text, id, action, codex.TurnOptions{})
 }
 
+// A trusted team dispatcher mints this marker only while holding team admission
+// and the exact stable recipient's cross-process mutation exclusion. Ordinary
+// sends, recovery, replacements and background continuations never mint it.
+type memberAssignmentAdmissionKey struct{}
+
+func (c *Client) SendMemberAssignmentWithOptions(ctx context.Context, thread, text, id, action string, options codex.TurnOptions) (codex.SendReceipt, error) {
+	ctx = context.WithValue(ctx, memberAssignmentAdmissionKey{}, thread)
+	return c.sendWithOptions(ctx, thread, text, id, action, options, false)
+}
+
 func (c *Client) SendWithOptions(ctx context.Context, thread, text, id, action string, options codex.TurnOptions) (codex.SendReceipt, error) {
 	return c.sendWithOptions(ctx, thread, text, id, action, options, false)
 }
@@ -611,9 +621,18 @@ func (c *Client) sendWithOptions(ctx context.Context, thread, text, id, action s
 	started = time.Now()
 	active, readErr := c.Client.ActiveTurnID(ctx, thread)
 	if readErr == nil && active == "" && (recovered || c.allowImplicitResume(thread)) {
-		if err := c.Client.ReconcileThreadInstructionsWithPolicy(ctx, thread, policy); err != nil {
-			c.observeManagedDelivery(thread, id, "policy-refresh", started, err)
-			return codex.SendReceipt{}, c.retryAdmissionError(ctx, thread, text, id, action, options, err)
+		var refreshErr error
+		unstarted := false
+		if admitted, _ := ctx.Value(memberAssignmentAdmissionKey{}).(string); admitted == thread &&
+			!recovered && origin == "team" && tx.State.Scope.Thread != tx.State.Scope.Root {
+			unstarted, refreshErr = c.Client.ReconcileUnstartedThreadInstructionsWithPolicy(ctx, thread, policy)
+		}
+		if refreshErr == nil && !unstarted {
+			refreshErr = c.Client.ReconcileThreadInstructionsWithPolicy(ctx, thread, policy)
+		}
+		if refreshErr != nil {
+			c.observeManagedDelivery(thread, id, "policy-refresh", started, refreshErr)
+			return codex.SendReceipt{}, c.retryAdmissionError(ctx, thread, text, id, action, options, refreshErr)
 		}
 		retryReceiptDiagnostic(thread, c.recordRetryBinding(ctx, tx, policy))
 	}

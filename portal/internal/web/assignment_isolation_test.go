@@ -80,6 +80,12 @@ func (c *stalledAssignmentClient) SendWithOptions(ctx context.Context, thread, _
 	}
 	return codex.SendReceipt{}, c.stall(ctx)
 }
+
+// Preserve the synthetic dispatch stall when the real team caller selects its
+// optional stable-member entry point instead of the embedded adapter's method.
+func (c *stalledAssignmentClient) SendMemberAssignmentWithOptions(ctx context.Context, thread, text, id, action string, options codex.TurnOptions) (codex.SendReceipt, error) {
+	return c.SendWithOptions(ctx, thread, text, id, action, options)
+}
 func (c *stalledAssignmentClient) ReconcileQueueDeletionsWithCompletion(_ context.Context, thread string, _ func(string) error) error {
 	if thread != "root-child" {
 		return errors.New("unexpected queue reconciliation target")

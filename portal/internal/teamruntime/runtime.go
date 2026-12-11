@@ -3409,6 +3409,16 @@ func (service Service) assignLocked(ctx context.Context, slug, rootThreadID, fro
 			return codex.SendReceipt{}, errors.New("assignment current binding changed")
 		}
 	}
+	// Only the stable, materialized member still matches the recipient EX
+	// acquired by Assign. Legacy replacement holds its old thread lock and
+	// must retain ordinary dispatch until a later assignment owns the new one.
+	if to != "lead" && materialized && targetThread == prepared.thread {
+		if client, ok := service.Client.(interface {
+			SendMemberAssignmentWithOptions(context.Context, string, string, string, string, codex.TurnOptions) (codex.SendReceipt, error)
+		}); ok {
+			return client.SendMemberAssignmentWithOptions(ctx, targetThread, envelope, messageID, action, options)
+		}
+	}
 	return service.Client.SendWithOptions(ctx, targetThread, envelope, messageID, action, options)
 }
 
