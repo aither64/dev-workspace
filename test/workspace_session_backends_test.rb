@@ -8,6 +8,47 @@ require_relative 'support/pi_creation_fixture'
 class WorkspaceSessionBackendsTest < Minitest::Test
   include PiCreationFixture
 
+  def test_retained_snajpagent_binding_is_read_only
+    Dir.mktmpdir('retained-binding-') do |root|
+      workspace, state, slug = File.join(root, 'workspace'), File.join(root, 'state'), 'example'
+      directory = WorkspaceSessionBackends.binding_directory(state, workspace)
+      assert_nil(WorkspaceSessionBackends.retained_binding(state, workspace, slug))
+      refute(File.exist?(directory))
+      FileUtils.mkdir_p(directory, mode: 0700)
+      path = File.join(directory, "#{slug}.json")
+
+      [false, true].each do |ready|
+        pi = pi_creation_records(workspace, slug:, ready:).fetch(:binding)
+        File.write(path, JSON.generate(pi), mode: 'w', perm: 0600)
+        assert_equal(pi, WorkspaceSessionBackends.retained_binding(state, workspace, slug))
+        assert_equal(pi, WorkspaceSessionBackends.binding(state, workspace, slug))
+
+        binding = pi.merge('backend' => 'snajpagent')
+        data = JSON.generate(binding)
+        File.write(path, data, mode: 'w', perm: 0600)
+        assert_equal(binding, WorkspaceSessionBackends.retained_binding(state, workspace, slug))
+        [
+          -> { WorkspaceSessionBackends.binding(state, workspace, slug) },
+          -> { WorkspaceSessionBackends.require_codex!(state, workspace, slug) },
+          -> { WorkspaceSessionBackends.binding_slugs(state, workspace) },
+          -> { WorkspaceSessionBackends.inspect_pi_state!(state, workspace, slug) }
+        ].each do |read|
+          error = assert_raises(WorkspaceSessionBackends::Error, &read)
+          assert_includes(error.message, 'unsupported or invalid session backend binding')
+        end
+        assert_equal(data, File.binread(path))
+        assert_equal(["#{slug}.json"], Dir.children(directory))
+      end
+
+      binding = WorkspaceSessionBackends.retained_binding(state, workspace, slug)
+      [{ 'backend' => 'codex' }, { 'schema' => 2 }, { 'backend_contract' => 1.0 }, { 'backend_contract' => 2 },
+        { 'workspace' => File.join(root, 'unrelated') }, { 'slug' => 'unrelated' }, { 'creation_receipt_id' => '' }].each do |change|
+        File.write(path, JSON.generate(binding.merge(change)), mode: 'w', perm: 0600)
+        assert_raises(WorkspaceSessionBackends::Error) { WorkspaceSessionBackends.retained_binding(state, workspace, slug) }
+      end
+    end
+  end
+
   def test_pi_lifecycle_capture_keeps_archived_and_removed_scopes_after_same_slug_recreation
     Dir.mktmpdir('pi-lifecycle-reader-') do |root|
       workspace, state, slug = File.join(root, 'workspace'), File.join(root, 'state'), '2026-06-06-pi-lifecycle'

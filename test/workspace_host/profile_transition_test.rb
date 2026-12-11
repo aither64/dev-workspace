@@ -268,10 +268,19 @@ class WorkspaceHostTest < Minitest::Test
   end
 
   def test_session_backend_durable_without_runtime_refuses_before_transition_effects
+    assert_session_backend_refuses_before_transition_effects('pi', 'no retained creation fence')
+  end
+
+  def test_session_backend_snajpagent_refuses_before_transition_effects
+    assert_session_backend_refuses_before_transition_effects('snajpagent', 'unsupported or invalid session backend binding')
+  end
+
+  def assert_session_backend_refuses_before_transition_effects(backend, message)
     with_transition_host do |host, paths|
       entry = host.send(:registry).entries.first
       workspace = entry.fetch('root')
       binding = session_backend_binding_fixture(workspace)
+      binding['backend'] = backend
       directory = WorkspaceSessionBackends.binding_directory(host.instance_variable_get(:@state), workspace)
       FileUtils.mkdir_p(directory, mode: 0700)
       path = File.join(directory, 'example.json')
@@ -281,7 +290,7 @@ class WorkspaceHostTest < Minitest::Test
       contract = JSON.parse(File.read(contract_path)).merge(session_backend_target_contract)
       File.write(contract_path, JSON.generate(contract))
       error = assert_raises(DevWorkspaceHost::Error) { host.send(:prepare_profile, ['--source', paths.fetch(:source)]) }
-      assert_includes(error.message, 'no retained creation fence')
+      assert_includes(error.message, message)
       assert_equal(bytes, File.binread(path))
       refute(File.exist?(host.instance_variable_get(:@profile)))
       refute_includes(host.events, [:sessions_quiesced])

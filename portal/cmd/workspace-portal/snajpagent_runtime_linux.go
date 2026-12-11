@@ -1,0 +1,25 @@
+//go:build linux
+
+package main
+
+import (
+	"context"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
+)
+
+func handleSnajpagentRuntime(args []string) error {
+	if len(args) != 11 || args[0] != "supervise" || args[1] != "--launch-request" ||
+		args[3] != "--instance" || args[5] != "--request" || args[7] != "--digest" || args[9] != "--instance-dir" {
+		return supervisor.ErrIdentity
+	}
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	return supervisor.Run(ctx, supervisor.Launch{
+		LaunchRequest: args[2], InstanceID: args[4], RequestID: args[6], Digest: args[8], InstanceDirectory: args[10],
+		CredentialsDir: os.Getenv("CREDENTIALS_DIRECTORY"), InvocationID: os.Getenv("INVOCATION_ID"),
+	})
+}

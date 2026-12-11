@@ -19,11 +19,12 @@ import (
 )
 
 const backendScalarMaxSize = 4096
+const snajpagentBindingKind agentbackend.Kind = "snajpagent"
 
 var backendMemberPattern = regexp.MustCompile(`^[a-z][a-z0-9]{0,31}[0-9]+$`)
 
-// BackendBinding is the durable Pi selector, not an execution permission. These
-// Pi-only records leave schema-1 Codex authorities and receipts unchanged.
+// BackendBinding holds retained session and member identities. Execution
+// admission also requires the backend's own runtime and ownership evidence.
 type BackendBinding struct {
 	Schema             int                   `json:"schema"`
 	Backend            agentbackend.Kind     `json:"backend"`
@@ -46,16 +47,26 @@ type BackendConversation struct {
 
 type BackendBindingStore struct{ Root, Workspace string }
 
-// Load reads session-backends/<full workspace SHA256>/<slug>.json without
-// creating directories, repairing records or adopting a legacy backend. Only
-// genuine absence wraps ErrNotBound; malformed or inaccessible state refuses.
+// Load is the Pi-compatible reader used by existing operational paths. A
+// different backend holds those paths even when LoadRetained can decode it.
 func (s BackendBindingStore) Load(slug string) (BackendBinding, error) {
+	return s.load(slug, false, nil)
+}
+
+// LoadRetained reads session-backends/<full workspace SHA256>/<slug>.json for
+// passive inspection. It never writes state. Only genuine absence wraps
+// ErrNotBound. A decoded record alone does not grant any backend capability.
+func (s BackendBindingStore) LoadRetained(slug string) (BackendBinding, error) {
+	return s.load(slug, true, nil)
+}
+
+func (s BackendBindingStore) load(slug string, retained bool, identity *bindingFileIdentity) (BackendBinding, error) {
 	if !backendCanonicalPath(s.Root) || !backendCanonicalPath(s.Workspace) || !backendSlug(slug) {
 		return BackendBinding{}, errors.New("invalid backend binding scope")
 	}
 	digest := sha256.Sum256([]byte(s.Workspace))
 	directory := filepath.Join(s.Root, "session-backends", hex.EncodeToString(digest[:]))
-	data, err := readBackendRecord(directory, slug+".json")
+	data, err := readBackendRecordIdentity(directory, slug+".json", identity)
 	if err != nil {
 		return BackendBinding{}, err
 	}
@@ -82,14 +93,19 @@ func (s BackendBindingStore) Load(slug string) (BackendBinding, error) {
 			return BackendBinding{}, errors.New("backend native_id must be omitted instead of empty")
 		}
 	}
-	if err := binding.Validate(s.Workspace, slug); err != nil {
+	if err := binding.validate(s.Workspace, slug, retained); err != nil {
 		return BackendBinding{}, err
 	}
 	return binding, nil
 }
 
 func (b BackendBinding) Validate(workspace, slug string) error {
-	if b.Schema != 1 || b.Backend != agentbackend.Pi || b.BackendContract != 1 {
+	return b.validate(workspace, slug, false)
+}
+
+func (b BackendBinding) validate(workspace, slug string, retained bool) error {
+	if b.Schema != 1 || b.BackendContract != 1 ||
+		(b.Backend != agentbackend.Pi && !(retained && b.Backend == snajpagentBindingKind)) {
 		return agentbackend.ErrUnsupportedBinding
 	}
 	if !backendCanonicalPath(workspace) || !backendSlug(slug) || b.Workspace != workspace || b.Slug != slug ||
@@ -160,6 +176,14 @@ func backendMember(value string) bool {
 }
 
 func readBackendRecord(directory, name string) ([]byte, error) {
+	return readBackendRecordIdentity(directory, name, nil)
+}
+
+type bindingFileIdentity struct {
+	device, inode uint64
+}
+
+func readBackendRecordIdentity(directory, name string, identity *bindingFileIdentity) ([]byte, error) {
 	directoryFD, err := openAuthorityDirectory(directory)
 	if err != nil {
 		return nil, backendReadError(err)
@@ -184,6 +208,9 @@ func readBackendRecord(directory, name string) ([]byte, error) {
 	}
 	if len(data) > authorityMaxSize {
 		return nil, errors.New("backend record exceeds 64 KiB")
+	}
+	if identity != nil {
+		*identity = bindingFileIdentity{device: uint64(stat.Dev), inode: uint64(stat.Ino)}
 	}
 	return data, nil
 }

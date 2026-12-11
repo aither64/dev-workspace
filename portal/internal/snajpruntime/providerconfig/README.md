@@ -1,0 +1,29 @@
+# Managed snajpagent provider configuration
+
+The host resolves an authorized gateway profile and selections before calling
+`Prepare`. The `codex` profile uses device login at the official ChatGPT Codex
+endpoint. The supervisor supplies the workspace enrollment directory through
+the native launch contract. The `codex-lb` profile uses the configured `/v1`
+gateway with an absolute reference to its separate private key file. The host
+authorizes that endpoint, transport and file and keeps the file readable only
+within the intended credential boundary.
+
+Give `Prepare` the exact primary provider ID, model and reasoning effort. An
+optional fallback selects an exact ordinary Codex model and effort. `Daybreak`
+adds `fallback_daybreak = true` to `[provider codex]`. The native owner decides
+fallback eligibility and checks the account, model and effort against its
+authenticated catalog. The caller must select a native revision that recognizes
+this key before enabling it. For upstream versions that lack the key, leave
+`Daybreak` false and the generated INI omits it.
+
+`Prepare` returns the INI for caller-owned private publication and a separate
+list of configured profile IDs and authentication kinds. The function performs
+no file or network reads. Treat profile configuration as distinct from local
+enrollment, account entitlement and a successful provider request. Keep the
+INI within the host and use the native owner for changes to a running session.
+
+`TestNativeConfigParsing` uses the pinned executables' local `login status`
+command with a disposable dotdir and a synthetic gateway key. Set
+`SNAJPAGENT_CONFIG_MASTER_BIN` to the upstream master package at `a7c2d628` and
+`SNAJPAGENT_CONFIG_DAYBREAK_BIN` to the tested native package that contains the
+fallback flag.

@@ -1,0 +1,289 @@
+package hostcontroller
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os/exec"
+	"regexp"
+	"strconv"
+	"time"
+	"unicode/utf8"
+
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
+)
+
+const (
+	replyLimit    = 4096
+	helperTimeout = 25 * time.Second
+	defaultStore  = "/nix/store"
+)
+
+var (
+	helperPathPattern = regexp.MustCompile(`^/nix/store/[a-z0-9]{32}-[^/]+/bin/workspace-snajpagent-host$`)
+	invocationPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
+	codePattern       = regexp.MustCompile(`^[a-z][a-z0-9_]{0,80}$`)
+)
+
+type Outcome string
+
+const (
+	Starting Outcome = "starting"
+	Running  Outcome = "running"
+	Stopped  Outcome = "stopped"
+	Unknown  Outcome = "unknown"
+	Rejected Outcome = "rejected"
+)
+
+// InvocationRef names an exact observed host invocation. It does not grant
+// permission to stop it.
+type InvocationRef struct {
+	RequestRef
+	BootID       string
+	InvocationID string
+	ControlGroup string
+}
+
+func (r InvocationRef) valid() bool {
+	return r.RequestRef.valid() && uuidPattern.MatchString(r.BootID) &&
+		invocationPattern.MatchString(r.InvocationID) && r.InvocationID != "00000000000000000000000000000000" &&
+		r.ControlGroup == "/system.slice/workspace-snajpagent-session@"+r.InstanceID+".service"
+}
+
+// HostObservation describes systemd's disclosed state for the request.
+// Running is a host observation. It conveys no application readiness.
+type HostObservation struct {
+	InvocationRef
+	Outcome   Outcome
+	MainPID   int
+	ErrorCode string
+}
+
+type helperRunner func(context.Context, string, []string) ([]byte, int, error)
+
+type Controller struct {
+	stateRoot string
+	storeDir  string
+	helper    string
+	run       helperRunner
+}
+
+// New uses a trusted configured layout and exact installed helper path. No
+// command or filesystem mutation occurs until an explicit operation.
+func New(stateRoot, helperPath string) (*Controller, error) {
+	if !cleanAbsolute(stateRoot) || stateRoot == "/" || !cleanAbsolute(helperPath) || !helperPathPattern.MatchString(helperPath) {
+		return nil, fmt.Errorf("%w: invalid host controller configuration", ErrIdentity)
+	}
+	return &Controller{stateRoot: stateRoot, storeDir: defaultStore, helper: helperPath, run: runInstalledHelper}, nil
+}
+
+// Start requests the same already-staged host request. A successor needs a
+// fresh exact stopped-predecessor observation. Host-side admission remains
+// authoritative. Errors after invoking the helper leave the effect unknown.
+func (c *Controller) Start(ctx context.Context, d supervisor.Descriptor, ref RequestRef, predecessor *InvocationRef) (HostObservation, error) {
+	if err := ctx.Err(); err != nil {
+		return HostObservation{}, err
+	}
+	if err := c.ValidateRequest(d, ref); err != nil {
+		return HostObservation{}, err
+	}
+	if d.ReplacesRequestID != "" {
+		if predecessor == nil || !predecessor.valid() || predecessor.InstanceID != ref.InstanceID ||
+			predecessor.RequestID != d.ReplacesRequestID {
+			return HostObservation{}, fmt.Errorf("%w: invalid predecessor reference", ErrIdentity)
+		}
+		old, err := c.Inspect(ctx, predecessor.RequestRef)
+		if err != nil {
+			return HostObservation{}, err
+		}
+		if old.Outcome != Stopped || old.InvocationRef != *predecessor {
+			return HostObservation{}, fmt.Errorf("%w: predecessor drain unproved", ErrUnavailable)
+		}
+	} else if predecessor != nil {
+		return HostObservation{}, fmt.Errorf("%w: unexpected predecessor reference", ErrIdentity)
+	}
+	return c.request(ctx, "start", ref, nil)
+}
+
+// Inspect reads only the installed helper's observation. It never writes
+// local launch state or follows an absent request with Start.
+func (c *Controller) Inspect(ctx context.Context, ref RequestRef) (HostObservation, error) {
+	return c.request(ctx, "inspect", ref, nil)
+}
+
+// Stop first compares the exact invocation against a fresh host observation,
+// then submits the helper's conditional stop. Even a stopped observation can
+// need the exact stop replay to persist the host drain receipt.
+func (c *Controller) Stop(ctx context.Context, ref InvocationRef) (HostObservation, error) {
+	if !ref.valid() {
+		return HostObservation{}, fmt.Errorf("%w: invalid stop reference", ErrIdentity)
+	}
+	current, err := c.Inspect(ctx, ref.RequestRef)
+	if err != nil {
+		return HostObservation{}, err
+	}
+	if current.Outcome == Unknown || current.Outcome == Rejected {
+		return current, fmt.Errorf("%w: exact stop target unproved", ErrUnavailable)
+	}
+	if current.InvocationRef != ref {
+		return HostObservation{}, fmt.Errorf("%w: stop reference differs from observed invocation", ErrIdentity)
+	}
+	result, err := c.request(ctx, "stop", ref.RequestRef, &ref)
+	if err == nil && result.Outcome != Rejected && result.InvocationRef != ref {
+		return HostObservation{}, fmt.Errorf("%w: stop result has no matching invocation", ErrUnavailable)
+	}
+	return result, err
+}
+
+func (c *Controller) request(ctx context.Context, verb string, ref RequestRef, stop *InvocationRef) (HostObservation, error) {
+	if !ref.valid() {
+		return HostObservation{}, fmt.Errorf("%w: invalid host request reference", ErrIdentity)
+	}
+	if err := ctx.Err(); err != nil {
+		return HostObservation{}, err
+	}
+	args := []string{verb, "--instance", ref.InstanceID, "--request", ref.RequestID, "--digest", ref.Digest}
+	if stop != nil {
+		args = append(args, "--boot-id", stop.BootID, "--invocation-id", stop.InvocationID)
+	}
+	ctx, cancel := context.WithTimeout(ctx, helperTimeout)
+	defer cancel()
+	output, exitCode, err := c.run(ctx, c.helper, args)
+	if ctx.Err() != nil {
+		return HostObservation{}, errors.Join(ErrUnavailable, ctx.Err())
+	}
+	if err != nil {
+		return HostObservation{}, ErrUnavailable
+	}
+	return decodeHostReply(output, exitCode, ref)
+}
+
+func decodeHostReply(data []byte, exitCode int, expected RequestRef) (HostObservation, error) {
+	var reply HostObservation
+	var schema int
+	fields := map[string]any{
+		"schema": &schema, "instance_id": &reply.InstanceID, "request_id": &reply.RequestID,
+		"digest": &reply.Digest, "outcome": &reply.Outcome, "boot_id": &reply.BootID,
+		"invocation_id": &reply.InvocationID, "control_group": &reply.ControlGroup,
+		"main_pid": &reply.MainPID, "error_code": &reply.ErrorCode,
+	}
+	if len(data) > replyLimit || !utf8.Valid(data) || decodeExactFields(data, fields) != nil ||
+		schema != 1 || reply.RequestRef != expected {
+		return HostObservation{}, ErrUnavailable
+	}
+	hasBoot := reply.BootID != ""
+	hasInvocation := reply.InvocationID != "" || reply.ControlGroup != ""
+	if (hasBoot && !uuidPattern.MatchString(reply.BootID)) || (hasInvocation && !reply.InvocationRef.valid()) ||
+		(reply.ErrorCode != "" && !codePattern.MatchString(reply.ErrorCode)) || reply.MainPID < 0 {
+		return HostObservation{}, ErrUnavailable
+	}
+	switch reply.Outcome {
+	case Rejected:
+		if exitCode != 1 || reply.ErrorCode == "" || hasBoot || hasInvocation || reply.MainPID != 0 {
+			return HostObservation{}, ErrUnavailable
+		}
+	case Running, Stopped:
+		if exitCode != 0 || !reply.InvocationRef.valid() || reply.ErrorCode != "" ||
+			(reply.Outcome == Running) != (reply.MainPID > 0) {
+			return HostObservation{}, ErrUnavailable
+		}
+	case Starting, Unknown:
+		if exitCode != 0 || reply.MainPID != 0 || (reply.Outcome == Starting && (!hasBoot || reply.ErrorCode != "")) {
+			return HostObservation{}, ErrUnavailable
+		}
+	default:
+		return HostObservation{}, ErrUnavailable
+	}
+	return reply, nil
+}
+
+func decodeExactFields(data []byte, fields map[string]any) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
+		return ErrUnavailable
+	}
+	for decoder.More() {
+		token, err := decoder.Token()
+		key, isString := token.(string)
+		field, found := fields[key]
+		if err != nil || !isString || !found {
+			return ErrUnavailable
+		}
+		delete(fields, key)
+		var value json.RawMessage
+		if err := decoder.Decode(&value); err != nil || bytes.Equal(value, []byte("null")) || json.Unmarshal(value, field) != nil {
+			return ErrUnavailable
+		}
+	}
+	if token, err := decoder.Token(); err != nil || token != json.Delim('}') {
+		return ErrUnavailable
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return ErrUnavailable
+	}
+	return nil
+}
+
+type boundedOutput struct {
+	buffer   bytes.Buffer
+	overflow bool
+}
+
+func (b *boundedOutput) Write(p []byte) (int, error) {
+	n := min(len(p), replyLimit-b.buffer.Len())
+	_, _ = b.buffer.Write(p[:n])
+	b.overflow = b.overflow || n != len(p)
+	return len(p), nil
+}
+
+func runInstalledHelper(ctx context.Context, helper string, args []string) ([]byte, int, error) {
+	cmd := exec.CommandContext(ctx, "/run/wrappers/bin/sudo", append([]string{"-n", "--", helper}, args...)...)
+	cmd.WaitDelay = time.Second
+	output := &boundedOutput{}
+	cmd.Stdout = output
+	err := cmd.Run()
+	if output.overflow {
+		return nil, -1, ErrUnavailable
+	}
+	var exit *exec.ExitError
+	switch {
+	case err == nil:
+		return output.buffer.Bytes(), 0, nil
+	case errors.As(err, &exit) && exit.ExitCode() == 1:
+		return output.buffer.Bytes(), 1, nil
+	default:
+		return nil, -1, ErrUnavailable
+	}
+}
+
+// AuthenticatedPeer is the handshake caller's independently obtained kernel
+// credentials and live process-start tick. No self-reported peer data belongs
+// here.
+type AuthenticatedPeer struct {
+	UID      uint32
+	PID      int
+	PIDStart string
+}
+
+// VerifyReady compares an authenticated passive supervisor reply with a
+// freshly inspected invocation and the admitted launch descriptor. The caller
+// owns socket authentication, process observation, and effect admission.
+func (c *Controller) VerifyReady(d supervisor.Descriptor, fresh HostObservation, reply supervisor.Observation, peer AuthenticatedPeer, workspaceUID uint32) error {
+	_, ref, err := c.descriptorBytes(d)
+	if err != nil {
+		return err
+	}
+	start, err := strconv.ParseUint(peer.PIDStart, 10, 64)
+	if err != nil || start == 0 || strconv.FormatUint(start, 10) != peer.PIDStart ||
+		workspaceUID == 0 || peer.UID != workspaceUID || peer.PID <= 0 ||
+		fresh.Outcome != Running || !fresh.InvocationRef.valid() || fresh.RequestRef != ref ||
+		reply.Version != 1 || reply.Descriptor != d || reply.Digest != ref.Digest ||
+		reply.BootID != fresh.BootID || reply.InvocationID != fresh.InvocationID || reply.ControlGroup != fresh.ControlGroup ||
+		reply.PID != peer.PID || reply.PID != fresh.MainPID || reply.PIDStart != peer.PIDStart {
+		return fmt.Errorf("%w: supervisor readiness evidence", ErrIdentity)
+	}
+	return nil
+}

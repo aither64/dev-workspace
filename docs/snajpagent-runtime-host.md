@@ -1,0 +1,149 @@
+# snajpagent session host boundary
+
+The optional NixOS host module provides one systemd service for each active
+snajpagent session incarnation. The service runs the supervisor under the
+configured workspace owner's real UID and groups in the host user namespace.
+The supervisor starts the lead, members and their descendants in one cgroup
+and mount namespace. The portal stays outside that unit. Application
+readiness requires a separately verified supervisor response.
+
+Enable `services.dev-workspaces.snajpagentRuntime.enable` together with
+`services.dev-workspaces.enable`. Both default to false. The snajpagent
+service is a manually admitted instance of
+`workspace-snajpagent-session@<instance>.service`. Its template has no
+automatic start or restart. The host prerequisite provides the bootstrap
+and fixed host helper. The application still comes from the independently
+selected user profile. Enabling this prerequisite only prepares the host.
+A compatible application must advertise the supervisor contract below.
+
+## Storage
+
+`services.dev-workspaces.snajpagentRuntime.stateRoot` defaults to
+`<owner-home>/.local/state/dev-workspaces/snajpagent-runtime-host`.
+Use a canonical persistent path visible from both sides of the mount
+namespace, on a writable disk-backed filesystem. The controller prepares the
+owner-private instance tree before requesting a host start.
+
+```text
+<stateRoot>/instances/<instance>/
+  tmp/
+  var-tmp/
+  requests/<request>/
+    launch.json
+    package-root
+```
+
+The instance, request and scratch directories have mode `0700`. The
+workspace owner writes `launch.json` with mode `0600` before hashing it.
+`package-root` is a symlink to the exact application closure. The controller
+registers GC protection for that closure as part of preparing the request.
+The helper checks the link target. The two scratch directories bind over
+`/tmp` and `/var/tmp` in the unit. Scratch remains after stop. History,
+worker dotdirs, sockets and the workspace credential directory stay outside
+scratch and launch snapshots.
+
+The helper keeps a root-only per-instance record in
+`/var/lib/dev-workspaces/snajpagent-runtime-host`. It publishes the exact
+launch bytes and persists intent before requesting systemd start. Systemd
+passes a read-only copy of `launch.json` via `LoadCredential=` to the
+unprivileged bootstrap. The launch snapshot is deliberately free of auth
+material and worker credentials. The per-instance host ledger is bounded.
+A full ledger refuses a new request before launch and retains existing
+proofs for inspection and stop.
+
+## Frozen launch request
+
+The version 1 request is UTF-8 JSON, at most 64 KiB, with exactly these
+fields and the optional predecessor. SHA-256 covers the complete byte string,
+including whitespace and a final newline if present.
+
+| Field | Value |
+| --- | --- |
+| `schema` | Integer `1` |
+| `workspace` | Existing canonical absolute workspace path |
+| `slug` | Dated lowercase development-session slug |
+| `session_incarnation` | 64 lowercase hexadecimal characters |
+| `binding_revision` | Positive uint64 |
+| `instance_id`, `request_id` | Lowercase UUIDs |
+| `app_store_path` | Exact canonical `/nix/store/<hash>-<name>` directory |
+| `replaces_request_id` | Optional lowercase UUID of the exact stopped predecessor |
+
+The exact application closure must include
+`share/dev-workspace/snajpagent-runtime.json` with these integer versions.
+
+```json
+{"schema":1,"host_launcher_contract":1,"launch_request_schema":1,"supervisor_protocol":1}
+```
+
+The bootstrap runs after systemd changes to the workspace UID. It checks the
+snapshot, immutable application entry and inherited systemd `INVOCATION_ID`.
+It computes the digest from the passed bytes and derives the owned instance
+directory from trusted host configuration and the instance UUID.
+
+```text
+<app>/bin/workspace-portal snajpagent-runtime supervise
+  --launch-request <CREDENTIALS_DIRECTORY>/launch.json
+  --instance <instance-uuid> --request <request-uuid> --digest <sha256>
+  --instance-dir <stateRoot>/instances/<instance-uuid>
+```
+
+The bootstrap execs this fixed entry. Application code and its children run
+with ordinary workspace-owner permissions and the host's normal tool
+semantics. The system manager carries out the mount operations.
+
+## Observation and recovery
+
+The portal verifies workspace and session authority before calling the
+installed exact-store `workspace-snajpagent-host` via the account's scoped
+sudo rule.
+
+```text
+workspace-snajpagent-host start   --instance UUID --request UUID --digest SHA256
+workspace-snajpagent-host inspect --instance UUID --request UUID --digest SHA256
+workspace-snajpagent-host stop    --instance UUID --request UUID --digest SHA256
+                                 --boot-id UUID --invocation-id HEX32
+```
+
+The helper derives the unit and paths. It serializes requests by instance
+without waiting for a competing writer. Exit 0 carries a schema 1
+`starting`, `running`, `stopped` or `unknown` result. Exit 1 carries a
+`rejected` result. The response echoes the instance, request and digest
+after argument validation. Observed identity fields include `boot_id`,
+`invocation_id`, `control_group` and `main_pid` when available. `running`
+identifies an active native process. The portal then verifies the
+supervisor protocol and exact invocation before admitting work or passing
+paths to the resource sampler.
+
+`inspect` reads the ledger and native observations only. Repeating an admitted
+start reconciles the recorded request without a second native start. A
+failure between recording intent and observing a native invocation may
+remain `unknown` even if the unit currently looks idle. Preserve the
+request and its scratch while effects are uncertain.
+
+For whole-unit teardown, fence new work before calling `stop`. The helper
+checks the boot, exact invocation and cgroup before requesting native stop.
+A completed drain requires a loaded terminal unit without a job or main
+process, and an empty or absent exact cgroup. Retry the original exact
+stop to record drain after an asynchronous stop. A stored terminal reply
+can be replayed after a later request without stopping the later unit.
+
+Ordinary resume may submit a new request naming the verified drained
+predecessor under the same retained instance. Preserve the workspace,
+session incarnation, binding revision and exact application closure. The
+helper rechecks the unit and cgroup before each new start. Broader package
+transitions and recovery of a previously unproved invocation after a boot
+change require a separate controller procedure.
+
+## Source verification
+
+```sh
+nix develop --command ruby test/snajpagent_runtime_host_test.rb
+nix eval --offline --impure --json --file nix/snajpagent-runtime-host-eval.nix
+```
+
+The source suite uses a fake manager, fixture executable and disposable
+state. The evaluation exercises enabled and disabled configurations, exact
+service settings, and coexistence with Pi. An installed NixOS VM check needs
+the real supervisor and native shared-auth selector. Verify readiness,
+host UID and namespaces, hot member addition, stale stop refusal, complete
+descendant drain and scratch retention through that path.

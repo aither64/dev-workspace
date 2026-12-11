@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -102,6 +103,46 @@ func TestBackendBindingReadsAreStrictAndDoNotPublishState(t *testing.T) {
 	}
 }
 
+func TestRetainedSnajpagentBinding(t *testing.T) {
+	for _, state := range []string{"creating", "ready"} {
+		t.Run(state, func(t *testing.T) {
+			root := t.TempDir()
+			binding := backendBindingFixture()
+			binding.Backend, binding.State = "snajpagent", state
+			if state == "creating" {
+				for i := range binding.Conversations {
+					binding.Conversations[i].State, binding.Conversations[i].NativeID = state, ""
+				}
+			}
+			store := BackendBindingStore{Root: root, Workspace: binding.Workspace}
+			if _, err := store.LoadRetained(binding.Slug); !errors.Is(err, agentbackend.ErrNotBound) {
+				t.Fatalf("absent retained binding: %v", err)
+			}
+			path := backendBindingPath(root)
+			data := backendJSON(t, binding)
+			backendWrite(t, path, data)
+			loaded, err := store.LoadRetained(binding.Slug)
+			if err != nil || !reflect.DeepEqual(loaded, binding) {
+				t.Fatalf("retained binding changed: %#v, %v", loaded, err)
+			}
+			if _, err := store.Load(binding.Slug); !errors.Is(err, agentbackend.ErrUnsupportedBinding) {
+				t.Fatalf("Pi reader admitted the binding: %v", err)
+			}
+			if _, err := loaded.Resolve("lead"); !errors.Is(err, agentbackend.ErrUnsupportedBinding) {
+				t.Fatalf("Pi resolver admitted the binding: %v", err)
+			}
+			after, err := os.ReadFile(path)
+			if err != nil || !bytes.Equal(data, after) {
+				t.Fatalf("read changed binding: %v", err)
+			}
+			entries, err := os.ReadDir(filepath.Dir(path))
+			if err != nil || len(entries) != 1 || entries[0].Name() != filepath.Base(path) {
+				t.Fatalf("read published extra state: %v, %v", entries, err)
+			}
+		})
+	}
+}
+
 func TestBackendBindingRejectsInvalidJSONAndIdentity(t *testing.T) {
 	valid := backendJSON(t, backendBindingFixture())
 	tests := []struct {
@@ -162,12 +203,15 @@ func TestBackendBindingRejectsInvalidJSONAndIdentity(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
 			backendWrite(t, backendBindingPath(root), tc.data)
-			loaded, err := (BackendBindingStore{root, "/srv/workspace"}).Load("example")
-			if err == nil || errors.Is(err, agentbackend.ErrNotBound) || loaded.Backend != "" {
-				t.Fatalf("invalid record became usable/absent: %#v, %v", loaded, err)
-			}
-			if tc.want != nil && !errors.Is(err, tc.want) {
-				t.Fatalf("got %v, want %v", err, tc.want)
+			store := BackendBindingStore{root, "/srv/workspace"}
+			for _, load := range []func(string) (BackendBinding, error){store.Load, store.LoadRetained} {
+				loaded, err := load("example")
+				if err == nil || errors.Is(err, agentbackend.ErrNotBound) || loaded.Backend != "" {
+					t.Fatalf("invalid record became usable/absent: %#v, %v", loaded, err)
+				}
+				if tc.want != nil && !errors.Is(err, tc.want) {
+					t.Fatalf("got %v, want %v", err, tc.want)
+				}
 			}
 		})
 	}
