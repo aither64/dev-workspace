@@ -15,7 +15,7 @@ const baseURL = process.argv[2];
     let completeProviderSwitch = false;
     const providerState = address => ({revision:`${address}-${JSON.stringify(address === "lead" ? serverPair : memberPair)}`,
       providerId:workerProviders.get(address) || "pool", inherited:!workerProviders.has(address), defaultProviderId:"pool",
-      ...(address === "lead" ? serverPair : memberPair), choices:[{id:"pool",label:"Pool"},{id:"openai",label:"Subscription"}]});
+      daybreak:address === "lead" ? manualDaybreak : memberDaybreak.get(address), ...(address === "lead" ? serverPair : memberPair), choices:[{id:"pool",label:"Pool"},{id:"openai",label:"Subscription"}]});
     let serverPair = {model: "model-1", reasoningEffort: "medium"};
     let memberPair = {model: "model-1", reasoningEffort: "medium"};
     let fixtureTeamHTML = "";
@@ -30,6 +30,27 @@ const baseURL = process.argv[2];
     let holdSettingsWrite = false, releaseSettingsWrite = () => {};
     const writeFailure = "Fixture write failure: " + "diagnostic-".repeat(80);
     let manualDaybreak = "off";
+    const memberDaybreak = new Map([["architect0", "on"], ["reviewerwithalongeraddress0", "off"]]);
+    let busyReviewer = true, bulkAction = false;
+    const daybreakWrites = [];
+    const workerDaybreakSettings = (route, address, pair) => {
+      const current = address === "lead" ? manualDaybreak : memberDaybreak.get(address);
+      if (bulkAction && route.request().method() === "POST") {
+        const original = {lead:"thread-1", architect0:"01a10c52-451d-78b2-a8f9-63da636e13fd", reviewerwithalongeraddress0:"01a12617-e2db-7a50-8e60-9ba7687670d3"};
+        const condition = route.request().headers()["x-workspace-worker-condition"];
+        assert.match(condition || "", /^[a-f0-9]{64}\//);
+        assert.equal(condition.split("/")[1], original[address]);
+      }
+      if (route.request().method() === "GET") return route.fulfill({json: {...pair, daybreak:current}});
+      const update = route.request().postDataJSON();
+      assert.deepEqual(Object.keys(update), ["daybreakEnabled"]);
+      daybreakWrites.push(address);
+      if (busyReviewer && address === "reviewerwithalongeraddress0") return route.fulfill({status:409, json:{error:"Worker is busy"}});
+      const choice = update.daybreakEnabled ? "on" : "off";
+      if (address === "lead") manualDaybreak = choice;
+      else memberDaybreak.set(address, choice);
+      return route.fulfill({json:{...pair, daybreak:choice}});
+    };
     const fixtureModels = [
       {model: "model-1", displayName: "gpt-6.1-sol", isDefault: true, availableAccessPrograms:{cyber:["standard","daybreakBlue"],daybreakAvailability:"available"},
         defaultReasoningEffort: "medium", supportedReasoningEfforts: [{reasoningEffort: "medium"}, {reasoningEffort: "high"}]},
@@ -120,7 +141,7 @@ const baseURL = process.argv[2];
       return route.continue();
     });
     await page.route("**/codex/conversations/example~architect0/settings", async route => {
-      if (route.request().method() === "GET") return route.fulfill({json:memberPair});
+      if (route.request().method() === "GET" || "daybreakEnabled" in route.request().postDataJSON()) return workerDaybreakSettings(route, "architect0", memberPair);
       saved.push(route.request().postDataJSON());
       if (saved.length < 3) return route.fulfill({status: 409, json: {error: "Fixture save failure"}});
       memberPair = route.request().postDataJSON();
@@ -129,10 +150,11 @@ const baseURL = process.argv[2];
     await page.route("**/codex/conversations/example~architect0/thread", route => route.fulfill({json: {threadId: "01a10c52-451d-78b2-a8f9-63da636e13fd", status: "active", ...memberPair, entries: []}}));
     await page.route("**/codex/conversations/example/thread", route => route.fulfill({json: {threadId: "thread-1", status: threadStatus, ...serverPair, entries: []}}));
     await page.route("**/codex/conversations/example/settings", route => {
-      if (route.request().method() === "GET") return route.fulfill({json:serverPair});
+      if (route.request().method() === "GET" || "daybreakEnabled" in route.request().postDataJSON()) return workerDaybreakSettings(route, "lead", serverPair);
       serverPair = route.request().postDataJSON(); savedSettings.push(serverPair);
       return route.fulfill({json: serverPair});
     });
+    await page.route("**/codex/conversations/example~reviewerwithalongeraddress0/settings", route => workerDaybreakSettings(route, "reviewerwithalongeraddress0", memberPair));
     const liveModel = page.locator("#codex-model"), liveEffort = page.locator("#codex-effort");
     const edit = page.locator("#codex-settings-open"), save = page.locator("#codex-settings-save");
     const close = page.locator("#codex-settings-close"), dialog = page.locator("#codex-settings-dialog");
@@ -188,7 +210,10 @@ const baseURL = process.argv[2];
       await expect(daybreak).toHaveText("Enable Daybreak");
       await daybreak.click();
       await expect(daybreak).toHaveText("Disable Daybreak");
+      await expect(page.locator("#worker-daybreak-badge")).toBeAttached();
+      await expect(page.locator("#worker-daybreak-badge")).not.toHaveAttribute("hidden", "");
       await daybreak.click();
+      await expect(page.locator("#worker-daybreak-badge")).toHaveAttribute("hidden", "");
       await expect(daybreak).toHaveText("Enable Daybreak"); await expect(liveModel).toHaveValue("model-1");
       await expect.poll(() => modelCatalogReads).toBeGreaterThan(0);
       await expect(liveModel.locator('option[value="model-2"]')).toHaveText("gpt-6-astra");
@@ -245,6 +270,31 @@ const baseURL = process.argv[2];
     await expect(row.locator('[data-team-metric="sent"]')).toHaveText("37");
     await expect(row.locator('[data-team-metric="received"]')).toHaveText("12");
     await expect(row.locator('[data-team-metric="tools"]')).toHaveText("81");
+    const badge = address => page.locator(`[data-current-team] [data-team-daybreak-badge="${address}"]`);
+    const allOn = page.getByRole("button", {name:"Enable Daybreak for all workers"});
+    const allOff = page.getByRole("button", {name:"Disable Daybreak for all workers"});
+    const result = page.locator("#team-daybreak-result");
+    await expect(badge("architect0")).toBeVisible();
+    await expect(badge("lead")).toBeHidden();
+    bulkAction = true;
+    await allOn.click();
+    await expect(result).toContainText("Daybreak on for 2 of 3 workers.");
+    await expect(result).toContainText("reviewerwithalongeraddress0: Worker is busy");
+    await expect(badge("lead")).toBeVisible();
+    await expect(badge("reviewerwithalongeraddress0")).toBeHidden();
+    busyReviewer = false;
+    await allOn.click();
+    await expect(result).toHaveText("Daybreak on for 3 of 3 workers.");
+    await expect(badge("reviewerwithalongeraddress0")).toBeVisible();
+    // Model a worker that never opted in and one already explicitly off.
+    manualDaybreak = undefined;
+    memberDaybreak.set("reviewerwithalongeraddress0", "off");
+    await allOff.click();
+    await expect(result).toHaveText("Daybreak off for 3 of 3 workers.");
+    await expect(badge("architect0")).toBeHidden();
+    assert.deepEqual(daybreakWrites, ["lead", "reviewerwithalongeraddress0", "reviewerwithalongeraddress0", "architect0"]);
+    assert.equal(manualDaybreak, undefined);
+    bulkAction = false;
     const checkTeamLayout = async () => {
       const layout = await page.evaluate(() => {
         const table = document.querySelector("#team .team-table");

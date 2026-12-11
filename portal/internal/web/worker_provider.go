@@ -167,7 +167,7 @@ func (p codexWorkerProvider) snapshot(ctx context.Context, id backend.Identity) 
 		Revision:   workerProviderRevision(result.key, result.state.BindingRevision, settings.Model, settings.ReasoningEffort),
 		ProviderID: result.state.WorkerProvider(result.key), Inherited: !explicit,
 		DefaultProviderID: result.state.Provider(p.slug, summary.Codex.ThreadID),
-		Model:             settings.Model, ReasoningEffort: settings.ReasoningEffort,
+		Model:             settings.Model, ReasoningEffort: settings.ReasoningEffort, Daybreak: settings.Daybreak,
 		Choices: []backend.ProviderChoice{},
 	}
 	for _, provider := range result.catalog.Providers {

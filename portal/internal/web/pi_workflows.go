@@ -1243,6 +1243,10 @@ func (s *Server) configurePiSessionPage(ctx context.Context, data *pageData, mem
 
 var _ piWorkflowRuntime = (*piruntime.Manager)(nil)
 
+// A Team action compares this page snapshot to the authorized settings target.
+// The resolver still chooses the session, worker and native route.
+type workerSettingsCondition struct{}
+
 func (s *Server) piConversationHandler(legacy http.Handler) (http.Handler, error) {
 	pi, err := conversation.NewBackendHandler(conversation.BackendOptions{Resolver: conversation.BackendResolverFunc(s.resolvePiBackend), AllowedOrigins: s.trustedOrigins, BasePath: "/codex", MaxMessageBytes: session.MaxMessageBytes, Shutdown: s.stopping, Logger: s.config.Logger})
 	if err != nil {
@@ -1270,6 +1274,14 @@ func (s *Server) piConversationHandler(legacy http.Handler) (http.Handler, error
 		if err != nil {
 			s.writeError(w, r, http.StatusConflict, "Conversation backend is unavailable.")
 			return
+		}
+		if values := r.Header.Values("X-Workspace-Worker-Condition"); len(values) != 0 {
+			_, operation, _ := strings.Cut(path, "/")
+			if len(values) != 1 || values[0] == "" || len(values[0]) > 512 || kind != agentbackend.Codex || operation != "settings" {
+				s.writeError(w, r, http.StatusPreconditionFailed, "The selected worker changed. Reload the session.")
+				return
+			}
+			r = r.WithContext(context.WithValue(r.Context(), workerSettingsCondition{}, values[0]))
 		}
 		switch kind {
 		case agentbackend.Codex:

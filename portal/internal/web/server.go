@@ -4614,7 +4614,8 @@ func (s *Server) resolveConversationOnce(
 		}
 	}
 	conversationClient := conversation.Client(s.config.Codex)
-	threadID := summary.Codex.ThreadID
+	originalThread := summary.Codex.ThreadID
+	threadID := originalThread
 	// Native mutations share roster ownership, and serialize only their own
 	// recipient below. Settings can update retained member/lead authority and
 	// keep team EX. Roster/lifecycle/provider writers retain their exclusions.
@@ -4669,7 +4670,8 @@ func (s *Server) resolveConversationOnce(
 		if memberErr != nil {
 			return conversation.Target{}, memberErr
 		}
-		threadID = member.Thread
+		originalThread = member.Thread
+		threadID = originalThread
 		if summary.Codex.BindingSchema >= 3 {
 			resolve := service.Store.ResolveHistoryConversation
 			if request.Mutation || request.Operation == "activity" {
@@ -4697,6 +4699,12 @@ func (s *Server) resolveConversationOnce(
 			} else {
 				conversationClient = memberPendingConversationClient{memberClient, forward}
 			}
+		}
+	}
+	if condition, ok := ctx.Value(workerSettingsCondition{}).(string); ok {
+		observation, err := monitorViewIdentity(summary)
+		if err != nil || originalThread == "" || condition != observation+"/"+originalThread {
+			return conversation.Target{}, errors.New("the selected worker changed")
 		}
 	}
 	if request.Mutation {

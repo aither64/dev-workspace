@@ -19,6 +19,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
+	"github.com/aither64/dev-workspace/portal/internal/workspacecodex"
 )
 
 type workerProviderTestCodex struct {
@@ -145,12 +146,13 @@ func TestWorkerProviderDispatchDoesNotTakeConversationRuntimeLock(t *testing.T) 
 }
 
 func TestWorkerProviderHTTPHidesNativeIdentityAndRequiresTrustedOrigin(t *testing.T) {
-	s, _, _, _ := workerProviderFixture(t)
+	s, native, _, _ := workerProviderFixture(t)
+	native.actual.Daybreak = "on"
 	for _, path := range []string{"/codex/conversations/example/worker-provider", "/api/sessions/example/worker-provider"} {
 		response := httptest.NewRecorder()
 		s.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
 		var selection backend.WorkerProviderState
-		if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &selection) != nil || selection.ProviderID != "pool" {
+		if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &selection) != nil || selection.ProviderID != "pool" || selection.Daybreak != "on" {
 			t.Fatal(response.Code, response.Body.String())
 		}
 		for _, private := range []string{s.config.Workspace, "thread-1", "baseURL", "tokenFile", "app-server.sock"} {
@@ -284,5 +286,77 @@ func TestWorkerProviderVersionReaderRequiresCompleteMatchingContract(t *testing.
 		if supportsProviderContract(contract, test.required) != test.allowed {
 			t.Fatal(test)
 		}
+	}
+}
+
+type workerConditionClient struct {
+	*workspacecodex.Client
+	writes []string
+}
+
+func (c *workerConditionClient) VerifyThread(context.Context, string, string) error { return nil }
+
+func (c *workerConditionClient) UpdateThreadSettings(_ context.Context, id string, update codex.ThreadSettingsUpdate) (codex.ThreadSettings, error) {
+	if update.DaybreakEnabled == nil || *update.DaybreakEnabled || update.Model != nil || update.ReasoningEffort != nil {
+		return codex.ThreadSettings{}, errors.New("unexpected settings update")
+	}
+	c.writes = append(c.writes, id)
+	return codex.ThreadSettings{Daybreak: "off", Model: "model-1", ReasoningEffort: "high"}, nil
+}
+
+func TestWorkerSettingsConditionFollowsOriginalRoster(t *testing.T) {
+	s := newTestServer(t)
+	prepareInteractiveConversation(t, s, "example")
+	client := &workerConditionClient{Client: workspacecodex.NewWithOptions(s.config.CodexSocket, s.config.Workspace, codex.ClientOptions{})}
+	t.Cleanup(client.Close)
+	s.config.Codex = client
+	summary, err := session.Find(s.config.Workspace, "example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	observation, err := monitorViewIdentity(summary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := teamruntime.NewStore(s.config.UserStateRoot, s.config.Workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setMember := func(thread string) {
+		t.Helper()
+		_, err := store.Update(context.Background(), "example", "thread-1", true, func(r *teamruntime.Roster) error {
+			r.Members = []teamruntime.Member{{Address: "implementer0", Role: "implementer", Thread: thread, State: "ready", Model: "model-1", Effort: "high", Behavior: "implementer", Access: "workspace_write", AddedAt: time.Now().UTC()}}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	setMember("first-worker")
+	check := func(target, condition string, want int) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/codex/conversations/"+target+"/settings", strings.NewReader(`{"daybreakEnabled":false}`))
+		req.Header.Set("Origin", "https://workspace.example.test")
+		req.Header.Set("X-Workspace-Worker-Condition", condition)
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, req)
+		if w.Code != want {
+			t.Fatalf("%s %d expected %d: %s", target, w.Code, want, w.Body)
+		}
+	}
+	check("example", observation+"/thread-1", http.StatusOK)
+	// Replace one address between the lead write and the next team write.
+	setMember("replacement-worker")
+	check("example~implementer0", observation+"/first-worker", http.StatusNotFound)
+	check("example~implementer0", observation+"/replacement-worker", http.StatusOK)
+	// Reuse the slug and root thread with a different tracking directory.
+	dir := filepath.Join(s.config.Workspace, "work", "example")
+	if err := os.Rename(dir, dir+"-retired"); err != nil {
+		t.Fatal(err)
+	}
+	prepareInteractiveConversation(t, s, "example")
+	check("example", observation+"/thread-1", http.StatusNotFound)
+	if !reflect.DeepEqual(client.writes, []string{"thread-1", "replacement-worker"}) {
+		t.Fatal(client.writes)
 	}
 }

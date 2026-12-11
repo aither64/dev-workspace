@@ -55,6 +55,15 @@ model advertised by the provider. When the account and model support Daybreak,
 choose **Enable Daybreak**. This saves the preference for that worker and keeps
 its model and reasoning effort. Use **Disable Daybreak** to turn it off.
 
+A **Daybreak** badge appears beside the worker in the conversation and on
+the **Team** tab when Daybreak is on. To change the lead and all current
+workers together, open **Team** and select **Enable Daybreak for all workers**
+or **Disable Daybreak for all workers**. Each worker keeps its provider, model
+and reasoning effort. The result names any workers whose setting could not
+be confirmed. You can repeat the action after a busy worker becomes idle.
+Disabling Daybreak leaves the default intact for workers that never enabled it.
+If a worker was replaced, reload the session to act on its current roster.
+
 Send new messages directly to the worker. Native queued messages cannot select
 Daybreak. Steering a running turn keeps its original settings. After a failure on a turn that used an explicit access
 program, send a new message to continue with the saved worker setting. An old alias in

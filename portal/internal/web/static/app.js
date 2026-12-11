@@ -1883,7 +1883,7 @@
     return;
   }
 
-  const conversationAssets = await import("/codex/assets/conversation.js?v=35");
+  const conversationAssets = await import("/codex/assets/conversation.js?v=36");
   sharedTranscriptPresentation = conversationAssets.transcriptEntryPresentation;
   sharedTranscriptVisible = conversationAssets.transcriptEntryVisible;
   refreshPolicy = conversationAssets.refreshPolicy;
@@ -2128,6 +2128,13 @@
     }
   }
   let selectedWorkerProviderLabel = "";
+  const setDaybreakBadge = (badge, state) => {
+    if (badge) badge.hidden = state !== "on";
+  };
+  const showWorkerDaybreak = (address, state) => {
+    if (address === (selectedMember || "lead")) setDaybreakBadge(document.getElementById("worker-daybreak-badge"), state);
+    setDaybreakBadge(document.querySelector(`[data-current-team] [data-team-daybreak-badge="${CSS.escape(address)}"]`), state);
+  };
   let selectedMemberProviderID = "";
   let selectedMemberProviderRoute = "";
   const selectedMemberProviderRouteIdentity = () => JSON.stringify([selectedMember || "lead", currentThreadId]);
@@ -5491,6 +5498,7 @@
   let historyRead = null, historyRetryTimer = null, historyError = "", historyFailure = null;
   let metadataRetryTimer = null, metadataRetryDelay = refreshPolicy.retryInitialMs;
   let latestThreadPayload = null;
+  let daybreakThread = "", currentDaybreak;
   let transcriptFilter = "messages";
   let transcriptEntries = [];
   let sessionCommunicationMessages = [];
@@ -6125,7 +6133,7 @@
     const queueButton = document.getElementById("message-queue");
     const inputReady = portalDeliverySupported ? portalDeliveryReady() : canSubmitExplicitInput();
     if (sendButton) { sendButton.textContent = messageActionLabel(threadActive && (!piBackend || piInputDeliverySupported || portalDeliverySupported)); sendButton.disabled = !inputReady || !composerReady || !composerUploadReady || liveSettingsSaving; }
-    const daybreakOn = codexBackend && latestThreadPayload?.daybreak === "on";
+    const daybreakOn = codexBackend && currentThreadId === daybreakThread && currentDaybreak === "on";
     if (queueButton) queueButton.disabled = daybreakOn || !inputReady || !composerReady || !composerUploadReady || liveSettingsSaving;
     if (queueButton) { queueButton.textContent = "Queue next"; queueButton.title = daybreakOn ? "Daybreak requires a direct send." : ""; queueButton.hidden = !threadActive || (portalDeliverySupported ? !portalDeliveryMetadata?.deliveryModes?.includes("followUp") : piBackend && !piInputDeliverySupported); }
     if (queueStart) queueStart.disabled = daybreakOn || !interactive || threadActive || queueStartInFlight || liveSettingsSaving;
@@ -6647,6 +6655,14 @@
       if (!historyFailure) {
         historyError = "";
         if (!historyRead && !transcriptHistory?.gap) historyNotice.success();
+      }
+      if (codexBackend) {
+        if (daybreakThread !== currentThreadId) {
+          daybreakThread = currentThreadId;
+          currentDaybreak = undefined;
+        }
+        if (!payload.metadataPending && (payload.settingsGeneration ?? settingsWriteGeneration) >= settingsWriteGeneration) currentDaybreak = payload.daybreak;
+        setDaybreakBadge(document.getElementById("worker-daybreak-badge"), currentDaybreak);
       }
       if (codexBackend) recoverPlanAttempts(payload.latestTurnId);
       const threadStatus = payload.status;
@@ -8285,7 +8301,7 @@
 
   const {createWorkerProviderSettings, workerProviderOperationText, renderProviderOperation} = await import("/static/codex-providers.js?v=11");
   // Both settings popups share the same draft, validation and uncertain-save rules.
-  const createSettingsPopup = ({prefix, editable, targetClient, onConfirm, onSaved, onBusy = () => {}, catalog = () => models, loadCatalog = null, targetKey = () => conversationID, onProviderConfirmed = () => {}}) => {
+  const createSettingsPopup = ({prefix, editable, targetClient, onConfirm, onSaved, onDaybreakSaved, onBusy = () => {}, catalog = () => models, loadCatalog = null, targetKey = () => conversationID, onProviderConfirmed = () => {}}) => {
     const dialog = document.getElementById(`${prefix}-settings-dialog`);
     if (!dialog) return null;
     const modelSelect = document.getElementById(`${prefix}-model`);
@@ -8480,6 +8496,7 @@
         const saved = await client.settings(undefined, undefined, undefined, enable);
         if (targetKey() !== key || saved.daybreak !== (enable ? "on" : "off")) throw new Error("Could not confirm the Daybreak setting.");
         daybreakState = saved;
+        onDaybreakSaved(saved.daybreak);
         notice = enable ? "Daybreak is on for new sends. Queued messages cannot select Daybreak." : "Daybreak is off.";
       } catch (error) { daybreakState = null; notice = error.message; }
       finally { saving = false; controller.render(); onBusy(false); }
@@ -8525,7 +8542,19 @@
       if (controller.catalogCurrent(catalogRevision) && revision === piSettingsCatalogRead) { piSettingsModels = []; controller.catalogFailed(); }
     }
   };
+  const confirmWorkerDaybreak = (address, state) => {
+    ++teamSettingsGeneration;
+    showWorkerDaybreak(address, state);
+    if (address === (selectedMember || "lead")) {
+      recordSettingsWrite();
+      daybreakThread = currentThreadId;
+      currentDaybreak = state;
+      updateMessageActions();
+      scheduleRefresh(0);
+    }
+  };
   liveSettingsController = createSettingsPopup({prefix: "codex",
+    onDaybreakSaved: state => confirmWorkerDaybreak(selectedMember || "lead", state),
     editable: () => Boolean(document.getElementById("message-form")) && (!piBackend || piSettingsEditable()), targetClient: () => client,
     catalog: () => piSettingsModels, loadCatalog: loadPiSettingsModels,
     onProviderConfirmed(selected) {
@@ -8539,12 +8568,17 @@
   editButton?.addEventListener("click", () => liveSettingsController.open());
   renderCodexSettingsSummary();
 
-  const teamConversation = (address, control = document.querySelector(`[data-team-settings="${address}"]`)) => {
+  const teamConversation = (address, control = document.querySelector(`[data-team-settings="${address}"]`), workerCondition = "") => {
     const scope = control?.dataset.conversationScope || "", generation = control?.dataset.generation || "";
+    const headers = {};
+    if (workerCondition) headers["X-Workspace-Worker-Condition"] = workerCondition;
+    if (scope) {
+      headers["X-Workspace-Conversation-Scope"] = scope;
+      headers["X-Workspace-Pi-Generation"] = generation;
+    }
     return conversationAssets.createConversationClient({
       id: address === "lead" ? slug : `${slug}~${address}`, basePath: "/codex",
-      ...(scope ? {fetch: (path, options = {}) => globalThis.fetch(path, {...options, headers: {...options.headers,
-        "X-Workspace-Conversation-Scope": scope, "X-Workspace-Pi-Generation": generation}})} : {}),
+      fetch: (path, options = {}) => globalThis.fetch(path, {...options, headers: {...options.headers, ...headers}}),
     });
   };
   const showTeamSettings = (address, model, effort) => {
@@ -8564,12 +8598,13 @@
       await Promise.all(controls.map(async button => {
         const address = button.dataset.teamSettings, target = teamConversation(address, button);
         const current = () => read.isCurrent() && !read.signal.aborted && generation === teamSettingsGeneration && button.isConnected;
-        let providerLabel = "";
+        let providerLabel = "", daybreak;
         try {
           const selected = await target.workerProvider({signal:read.signal});
           if (!current()) return;
           const label = selected.choices.find(choice => choice.id === selected.providerId)?.label || selected.providerId;
           providerLabel = `${label}${selected.inherited ? " (session default)" : " (worker selection)"}`;
+          daybreak = selected.daybreak;
           showTeamSettings(address, selected.model, selected.reasoningEffort);
         } catch (error) {
           if (error.code === "worker_provider_unsupported" || error.status === 501) {
@@ -8578,11 +8613,13 @@
               providerLabel = selected.providerLabel || selected.providerId;
             } catch (_) { /* Keep the last confirmed provider on a failed read. */ }
           }
-          if (address === "lead") {
-            const observed = await target.thread({signal:read.signal});
+          try {
+            const observed = await target.currentSettings({signal:read.signal});
+            daybreak = observed.daybreak;
             if (current()) showTeamSettings(address, observed.model, observed.reasoningEffort);
-          }
+          } catch (_) { /* No confirmed settings for this row. */ }
         }
+        if (current()) setDaybreakBadge(button.closest("tr")?.querySelector("[data-team-daybreak-badge]"), daybreak);
         if (current() && providerLabel) {
           const summary = button.closest("tr")?.querySelector("[data-team-provider-summary]");
           if (summary) summary.textContent = providerLabel;
@@ -8591,6 +8628,52 @@
     } catch (_) { /* Retain confirmed values while refresh is unavailable. */ }
     finally {read.finish(); if (teamLeadSettingsRead === read && read.isCurrent()) teamLeadSettingsRead = null;}
   };
+  const allDaybreak = document.getElementById("team-daybreak-actions");
+  allDaybreak?.addEventListener("click", async event => {
+    const action = event.target.closest("[data-team-daybreak]");
+    if (!action || action.disabled) return;
+    const choice = action.dataset.teamDaybreak, enabled = choice === "on";
+    const controls = [...allDaybreak.querySelectorAll("button")];
+    const observation = body.dataset.sessionObservation;
+    const workers = [...document.querySelectorAll("[data-current-team] [data-team-settings]")].map(button => ({
+      address: button.dataset.teamSettings, ready: !button.disabled, thread: button.closest("tr")?.dataset.monitorThread,
+    }));
+    if (!workers.length) return;
+    controls.forEach(button => { button.disabled = true; });
+    const result = document.getElementById("team-daybreak-result");
+    result.hidden = false;
+    const failures = [];
+    let confirmed = 0;
+    try {
+      for (const {address, ready, thread} of workers) {
+        result.textContent = `Updating Daybreak for ${address}…`;
+        try {
+          if (!ready) throw new Error("Worker is not ready.");
+          if (!observation || !thread) throw new Error("Reload the session to verify this worker.");
+          const target = teamConversation(address, null, `${observation}/${thread}`);
+          const current = await target.currentSettings();
+          if (!current.model || ![undefined, "on", "off"].includes(current.daybreak)) throw new Error("Worker settings are unavailable.");
+          let saved = current;
+          if ((current.daybreak === "on") !== enabled) {
+            saved = await target.settings(undefined, undefined, undefined, enabled);
+            if (saved.daybreak !== choice) throw new Error("The new setting could not be confirmed.");
+          }
+          const row = document.querySelector(`[data-current-team] [data-team-settings="${CSS.escape(address)}"]`)?.closest("tr");
+          if (observation === body.dataset.sessionObservation && row?.dataset.monitorThread === thread) {
+            confirmWorkerDaybreak(address, saved.daybreak);
+          }
+          ++confirmed;
+        } catch (error) {
+          failures.push(`${address}: ${[404, 412].includes(error.status) ? "Worker unavailable. Reload the session." : error.message}`);
+        }
+      }
+      result.textContent = `Daybreak ${choice} for ${confirmed} of ${workers.length} workers.` +
+        (failures.length ? " " + failures.join(" · ") : "");
+    } finally {
+      controls.forEach(button => { button.disabled = false; });
+      void refreshTeamLeadSettings();
+    }
+  });
   let teamSettingsModels = [];
   const loadTeamSettingsModels = async controller => {
     const target = teamSettingsTarget, catalogRevision = controller.catalogRevision();
@@ -8606,6 +8689,7 @@
     } catch (_) {if(target===teamSettingsTarget && controller.catalogCurrent(catalogRevision))controller.catalogFailed();}
   };
   teamSettingsController = createSettingsPopup({prefix: "team",
+    onDaybreakSaved: state => confirmWorkerDaybreak(teamSettingsTarget.address, state),
     editable: () => Boolean(teamSettingsTarget), targetClient: () => teamSettingsTarget?.client,
     catalog: () => teamSettingsModels, loadCatalog: loadTeamSettingsModels,
     targetKey: () => `${slug}~${teamSettingsTarget?.address || "lead"}`,
