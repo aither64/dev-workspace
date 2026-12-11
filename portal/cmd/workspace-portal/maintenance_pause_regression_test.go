@@ -15,6 +15,8 @@ import (
 
 	"github.com/aither64/codex-web/codex"
 	"github.com/aither64/dev-workspace/portal/internal/maintenance"
+	"github.com/aither64/dev-workspace/portal/internal/monitoroperation"
+	"github.com/aither64/dev-workspace/portal/internal/session"
 )
 
 func TestMaintenanceLargeSettledChildInventoryFitsPauseAllowance(t *testing.T) {
@@ -266,6 +268,9 @@ func TestMaintenancePauseUtilityProjectionKeepsFinalLiveProof(t *testing.T) {
 			m.monitorClient = native
 			o.PauseDeadline = time.Now().Add(-time.Second)
 			o.SourcesStopped = false
+			// Even stale saved ancestry must not make an independent utility
+			// interruptible after current retained ownership is reloaded.
+			o.Children = []maintenance.Child{{Workspace: m.workspace, Parent: op.Owner.RootThreadID, Thread: op.Launch.ThreadID}}
 			if _, err := m.store.Update(ctx, o.OperationID, 0, func(saved *maintenance.Operation) error { *saved = o; return nil }); err != nil {
 				t.Fatal(err)
 			}
@@ -410,5 +415,156 @@ func TestMaintenanceFiniteLocalScanSharesFixedAllowance(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// More retained owners must not multiply full monitor-store scans. Repeated
+// passes still read current input, and changed ownership must fail closed.
+func TestMaintenancePauseUtilityScanScalesOncePerServicePass(t *testing.T) {
+	for _, size := range []int{2, 12} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			summaries := make([]session.Summary, size)
+			operations := make([]monitoroperation.Operation, size)
+			for i := range summaries {
+				summaries[i].Slug = fmt.Sprintf("owner-%d", i)
+				summaries[i].Codex.ThreadID = fmt.Sprintf("root-%d", i)
+				summaries[i].Codex.SocketPath = "/socket"
+				operations[i].Owner.Slug = summaries[i].Slug
+				operations[i].Owner.RootThreadID = summaries[i].Codex.ThreadID
+				operations[i].Launch.ThreadID = fmt.Sprintf("utility-%d", i)
+				operations[i].Launch.ProjectID = fmt.Sprintf("project-%d", i)
+			}
+			calls := 0
+			list := func(ctx context.Context, slug string) ([]monitoroperation.Operation, error) {
+				calls++
+				if slug != "" || ctx.Err() != nil {
+					t.Fatal("not a current workspace read", slug, ctx.Err())
+				}
+				return operations, nil
+			}
+			for pass := 1; pass <= 2; pass++ {
+				threads, err := maintenancePauseUtilities(context.Background(), summaries, "/socket", list)
+				if err != nil || len(threads) != size || calls != pass {
+					t.Fatal("monitor scan grew with owners or stopped refreshing", size, pass, calls, threads, err)
+				}
+				for _, op := range operations {
+					if !threads[op.Launch.ThreadID] {
+						t.Fatal("utility lost protection", op.Launch.ThreadID)
+					}
+				}
+			}
+			operations[0].Owner.RootThreadID = "changed-root"
+			if _, err := maintenancePauseUtilities(context.Background(), summaries, "/socket", list); err == nil || calls != 3 {
+				t.Fatal("changed owner reused old protection", calls, err)
+			}
+			operations[0].Owner.RootThreadID = summaries[0].Codex.ThreadID
+			operations[1].Launch.ThreadID = operations[0].Launch.ThreadID
+			if _, err := maintenancePauseUtilities(context.Background(), summaries, "/socket", list); err == nil {
+				t.Fatal("ambiguous utility accepted")
+			}
+		})
+	}
+}
+
+func TestMaintenanceSavedChildInterruptPrecedesAncestryProof(t *testing.T) {
+	var rootInterrupted, childInterrupted atomic.Bool
+	var ancestryCalls atomic.Int32
+	m, o, _ := maintenancePauseFixture(t, false, func(c *websocket.Conn, r map[string]any) bool {
+		p, _ := r["params"].(map[string]any)
+		if r["method"] == "turn/interrupt" {
+			if p["threadId"] == "thread" {
+				rootInterrupted.Store(true)
+			}
+			if p["threadId"] == "child" {
+				childInterrupted.Store(true)
+			}
+		}
+		if r["method"] == "thread/list" {
+			ancestryCalls.Add(1)
+			if !rootInterrupted.Load() || !childInterrupted.Load() {
+				t.Error("ownership proof scan starved known interruption")
+			}
+			threadCommandWriteObject(c, map[string]any{"id": r["id"], "error": map[string]any{"code": -32000, "message": "ancestry proof unavailable"}})
+			return false
+		}
+		return true
+	})
+	if _, err := m.store.Update(context.Background(), o.OperationID, 0, func(saved *maintenance.Operation) error {
+		saved.PauseDeadline = time.Now().Add(-time.Second)
+		saved.Children = []maintenance.Child{{Workspace: m.workspace, Parent: "thread", Thread: "child"}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	result, err := m.pause(context.Background(), o.OperationID)
+	if err == nil || result.Status == "paused" || ancestryCalls.Load() != 1 || !rootInterrupted.Load() || !childInterrupted.Load() {
+		t.Fatal("interruption or final proof missing", result, err, ancestryCalls.Load())
+	}
+	saved, err := m.store.Load(o.OperationID)
+	if err != nil || saved.Phase == "draining-writers" || saved.CutoverIntent {
+		t.Fatal("failed proof advanced operation", saved, err)
+	}
+}
+
+func TestMaintenanceInterruptAcknowledgementRequiresFreshQuiescence(t *testing.T) {
+	for _, target := range []string{"thread", "child"} {
+		t.Run(target, func(t *testing.T) {
+			var acknowledged atomic.Bool
+			var postAckReads atomic.Int32
+			m, o, _ := maintenancePauseFixture(t, false, func(c *websocket.Conn, r map[string]any) bool {
+				p, _ := r["params"].(map[string]any)
+				if p["threadId"] != target {
+					return true
+				}
+				if r["method"] == "turn/interrupt" {
+					acknowledged.Store(true)
+					threadCommandWriteObject(c, map[string]any{"id": r["id"], "result": map[string]any{}})
+					return false // Acknowledged, but the turn is still active.
+				}
+				if r["method"] == "thread/turns/list" && acknowledged.Load() {
+					rows := []any{}
+					if postAckReads.Add(1) == 1 {
+						rows = append(rows, map[string]any{"id": "still-active", "status": "inProgress"})
+					}
+					threadCommandWriteObject(c, map[string]any{"id": r["id"], "result": map[string]any{"data": rows, "nextCursor": nil}})
+					return false
+				}
+				return true
+			})
+			if _, err := m.store.Update(context.Background(), o.OperationID, 0, func(saved *maintenance.Operation) error {
+				saved.PauseDeadline = time.Now().Add(-time.Second)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			result, err := m.pause(context.Background(), o.OperationID)
+			if err != nil || result.Status != "paused" || postAckReads.Load() < 2 {
+				t.Fatal("interrupt ack replaced quiescence", result, err, postAckReads.Load())
+			}
+		})
+	}
+}
+
+func TestMaintenanceInterruptsDoNotShareQuiescenceBudget(t *testing.T) {
+	m, o, events := maintenancePauseFixture(t, false)
+	m.pauseCallTimeout = time.Second
+	// Exhaust the aggregate verification budget deterministically. It must not
+	// be used at all until BOTH the participant and its saved child received
+	// their bounded interrupts; the old shared post-grace budget denied them.
+	m.pauseRecoveryTimeout = time.Nanosecond
+	if _, err := m.store.Update(context.Background(), o.OperationID, 0, func(saved *maintenance.Operation) error {
+		saved.PauseDeadline = time.Now().Add(-time.Hour)
+		saved.Children = []maintenance.Child{{Workspace: m.workspace, Parent: "thread", Thread: "child"}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	result, err := m.pause(context.Background(), o.OperationID)
+	if result.Status == "paused" || maintenanceControlFailureReason(err) != "pause-interrupt-timeout" || fmt.Sprint(*events) != "[interrupt:thread interrupt:child]" {
+		t.Fatal("verification budget starved a healthy interrupt or admitted unverified state", result, err, *events)
+	}
+	saved, err := m.store.Load(o.OperationID)
+	if err != nil || saved.Phase == "draining-writers" || saved.CutoverIntent {
+		t.Fatal("expired verification advanced operation", saved, err)
 	}
 }

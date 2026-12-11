@@ -156,11 +156,14 @@ func TestMaintenanceCooperativePauseUsesOrdinarySteer(t *testing.T) {
 func TestMaintenanceDeadlineSurvivesWorkerRestartAndInterruptsOwnedChild(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	var childListReached atomic.Bool
-	var starts, resumes atomic.Int32
+	var cancellationTriggered atomic.Bool
+	var noticeAccepted func() bool
+	var starts, resumes, discoveryCalls atomic.Int32
 	m, o, events := maintenancePauseFixture(t, false, func(_ *websocket.Conn, request map[string]any) bool {
 		method := request["method"].(string)
 		switch method {
+		case "thread/list":
+			discoveryCalls.Add(1)
 		case "turn/start":
 			starts.Add(1)
 		case "thread/resume":
@@ -168,15 +171,19 @@ func TestMaintenanceDeadlineSurvivesWorkerRestartAndInterruptsOwnedChild(t *test
 		}
 		// Cancel only after initialization and the pause notice, rather than
 		// racing connection initialization with an unrelated wall-clock timer.
-		if method == "thread/list" && childListReached.CompareAndSwap(false, true) {
+		if method == "thread/turns/list" && noticeAccepted != nil && noticeAccepted() && cancellationTriggered.CompareAndSwap(false, true) {
 			cancel()
 			return false
 		}
 		return true
 	})
+	noticeAccepted = func() bool {
+		saved, err := m.store.Load(o.OperationID)
+		return err == nil && saved.Participants[0].NoticeDisposition == "accepted"
+	}
 	_, err := m.pause(ctx, o.OperationID)
-	if !childListReached.Load() || !errors.Is(err, context.Canceled) {
-		t.Fatal("pause did not cancel after initialized child inventory", err)
+	if !cancellationTriggered.Load() || !errors.Is(err, context.Canceled) || discoveryCalls.Load() != 0 {
+		t.Fatal("grace polling scanned workspace or missed accepted notice", err, discoveryCalls.Load())
 	}
 	saved, err := m.store.Load(o.OperationID)
 	if err != nil || saved.PauseDeadline.IsZero() || saved.Participants[0].NoticeDisposition != "accepted" {

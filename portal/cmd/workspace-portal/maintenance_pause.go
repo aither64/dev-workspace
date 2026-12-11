@@ -213,7 +213,8 @@ func (m maintenanceControl) checkPause(ctx context.Context, id string) error {
 }
 
 // A single context covers a complete logical client operation, including its
-// nested reconciliation/pages/race recheck. The shared allowance never renews.
+// nested reconciliation/pages/race recheck. A nonzero verification allowance
+// never renews; interruption uses only the per-call and caller bounds.
 func (m maintenanceControl) pauseNative(ctx context.Context, id string, grace, allowance time.Time, run func(context.Context) error) error {
 	if err := m.checkPause(ctx, id); err != nil {
 		return err
@@ -225,7 +226,7 @@ func (m maintenanceControl) pauseNative(ctx context.Context, id string, grace, a
 	if graceBound {
 		deadline = grace
 	}
-	if allowance.Before(deadline) {
+	if !allowance.IsZero() && allowance.Before(deadline) {
 		deadline = allowance
 		graceBound = false
 	}
@@ -307,10 +308,7 @@ func (m maintenanceControl) pause(ctx context.Context, id string) (result mainte
 		}
 	}
 	_, recovery := m.pauseLimits()
-	allowance := o.PauseDeadline.Add(recovery)
-	if !time.Now().Before(allowance) {
-		allowance = time.Now().Add(recovery)
-	}
+	var quiescenceDeadline time.Time
 	for {
 		if err = m.checkPause(ctx, id); err != nil {
 			return result, err
@@ -319,10 +317,24 @@ func (m maintenanceControl) pause(ctx context.Context, id string) (result mainte
 		if err != nil {
 			return result, err
 		}
-		interruptPass := !time.Now().Before(o.PauseDeadline)
-		settled, passErr := m.pausePass(ctx, id, o, allowance)
+		inGrace := time.Now().Before(o.PauseDeadline)
+		interruptPass := !inGrace && quiescenceDeadline.IsZero()
+		allowance := quiescenceDeadline
+		passCtx, cancel := context.WithCancel(ctx)
+		if inGrace {
+			cancel()
+			passCtx, cancel = context.WithDeadline(ctx, o.PauseDeadline)
+		}
+		// Busy participants get the saved grace without repeatedly scanning the
+		// workspace. After grace, each interrupt has its own native-call bound;
+		// earlier participants or ownership discovery cannot consume its budget.
+		settled, passErr := m.pauseParticipants(passCtx, id, o, allowance, interruptPass)
+		if passErr == nil && (settled || !inGrace) {
+			settled, passErr = m.pauseServices(passCtx, id, o, allowance, settled, interruptPass)
+		}
+		cancel()
 		var refusal *maintenance.ProofError
-		if errors.Is(passErr, errMaintenanceGraceExpired) && !errors.As(passErr, &refusal) && ctx.Err() == nil {
+		if (errors.Is(passErr, errMaintenanceGraceExpired) || inGrace && errors.Is(passErr, context.DeadlineExceeded)) && !errors.As(passErr, &refusal) && ctx.Err() == nil {
 			continue
 		}
 		if passErr != nil {
@@ -331,14 +343,24 @@ func (m maintenanceControl) pause(ctx context.Context, id string) (result mainte
 		if err = m.checkPause(ctx, id); err != nil {
 			return result, err
 		}
-		if !interruptPass && !time.Now().Before(o.PauseDeadline) {
+		if interruptPass {
+			// Interrupt acceptance is not quiescence. Only after every verified
+			// remaining turn got its opportunity do passive checks share a bound.
+			quiescenceDeadline = time.Now().Add(recovery)
 			continue
 		}
-		if settled || interruptPass {
-			if !time.Now().Before(allowance) {
+		if inGrace && !time.Now().Before(o.PauseDeadline) {
+			continue
+		}
+		if settled {
+			if !allowance.IsZero() && !time.Now().Before(allowance) {
 				return result, &maintenance.ProofError{Reason: "pause-interrupt-timeout"}
 			}
-			bounded, cancel := context.WithDeadline(ctx, allowance)
+			bounded, cancel := context.WithCancel(ctx)
+			if !allowance.IsZero() {
+				cancel()
+				bounded, cancel = context.WithDeadline(ctx, allowance)
+			}
 			_, err = m.update(bounded, id, 0, func(current *maintenance.Operation) error {
 				if err := bounded.Err(); err != nil {
 					return err
@@ -363,19 +385,28 @@ func (m maintenanceControl) pause(ctx context.Context, id string) (result mainte
 	}
 }
 
-// Local scans share the same absolute allowance as native interruption. These
-// cooperative checks cannot preempt a single filesystem read or JSON decode.
+// Verification scans share one absolute allowance. Interruption scans have no
+// aggregate time budget, but still check caller cancellation between units.
+// These checks cannot preempt a single filesystem read or JSON decode.
 func (m maintenanceControl) checkPauseProgress(ctx context.Context, id string, allowance time.Time) error {
 	if err := m.checkPause(ctx, id); err != nil {
 		return err
 	}
-	if !time.Now().Before(allowance) {
+	if !allowance.IsZero() && !time.Now().Before(allowance) {
 		return &maintenance.ProofError{Reason: "pause-interrupt-timeout"}
 	}
 	return nil
 }
 
 func (m maintenanceControl) pausePass(ctx context.Context, id string, o maintenance.Operation, allowance time.Time) (bool, error) {
+	settled, err := m.pauseParticipants(ctx, id, o, allowance, true)
+	if err != nil {
+		return false, err
+	}
+	return m.pauseServices(ctx, id, o, allowance, settled, true)
+}
+
+func (m maintenanceControl) pauseParticipants(ctx context.Context, id string, o maintenance.Operation, allowance time.Time, interrupt bool) (bool, error) {
 	settled := true
 	for i, p := range o.Participants {
 		if err := m.checkPauseProgress(ctx, id, allowance); err != nil {
@@ -385,13 +416,10 @@ func (m maintenanceControl) pausePass(ctx context.Context, id string, o maintena
 			return false, err
 		}
 		c := m.client(o, p)
+		var active string
 		err := func() error {
-			var active string
 			if err := m.pauseNative(ctx, id, o.PauseDeadline, allowance, func(call context.Context) error { var e error; active, e = c.ActiveTurnID(call, p.Thread); return e }); err != nil {
 				return err
-			}
-			if active != "" {
-				settled = false
 			}
 			if p.NoticeDisposition == "prepared" || p.NoticeDisposition == "unknown" {
 				if active == p.SourceTurn && time.Now().Before(o.PauseDeadline) {
@@ -447,8 +475,10 @@ func (m maintenanceControl) pausePass(ctx context.Context, id string, o maintena
 					}
 				}
 			}
-			if active != "" && !time.Now().Before(o.PauseDeadline) {
-				return m.pauseNative(ctx, id, time.Time{}, allowance, func(call context.Context) error { return maintenanceInterrupt(call, c, p.Thread) })
+			if interrupt && active != "" && !time.Now().Before(o.PauseDeadline) {
+				if err := m.pauseNative(ctx, id, time.Time{}, allowance, func(call context.Context) error { return maintenanceInterrupt(call, c, p.Thread) }); err != nil {
+					return err
+				}
 			}
 			return nil
 		}()
@@ -456,7 +486,56 @@ func (m maintenanceControl) pausePass(ctx context.Context, id string, o maintena
 		if err != nil {
 			return false, err
 		}
+		if active != "" {
+			settled = false
+		}
 	}
+	return settled, nil
+}
+
+// Read the validated native-monitor list once for this service pass. The final
+// stop-admission proof still owns receipts, observers and native quiescence;
+// this local projection only keeps utility threads out of child interruption.
+func maintenancePauseUtilities(ctx context.Context, summaries []session.Summary, socket string, list func(context.Context, string) ([]monitoroperation.Operation, error)) (map[string]bool, error) {
+	roots := map[string]string{}
+	for _, summary := range summaries {
+		if !summary.Archived && summary.Codex.ThreadID != "" && summary.Codex.SocketPath == socket {
+			roots[summary.Slug] = summary.Codex.ThreadID
+		}
+	}
+	operations, err := list(ctx, "")
+	if err != nil {
+		return nil, err
+	}
+	utilities := map[string]bool{}
+	projects := map[string]map[string]bool{}
+	for _, op := range operations {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		root, retained := roots[op.Owner.Slug]
+		if !retained || op.Disposition == "archived" {
+			continue
+		}
+		if op.Owner.RootThreadID != root {
+			return nil, errors.New("monitor inventory has a different retained owner")
+		}
+		if op.Launch.ThreadID == "" {
+			continue
+		}
+		if projects[op.Owner.Slug] == nil {
+			projects[op.Owner.Slug] = map[string]bool{}
+		}
+		if utilities[op.Launch.ThreadID] || projects[op.Owner.Slug][op.Launch.ProjectID] {
+			return nil, errors.New("monitor inventory has ambiguous native identities")
+		}
+		utilities[op.Launch.ThreadID] = true
+		projects[op.Owner.Slug][op.Launch.ProjectID] = true
+	}
+	return utilities, nil
+}
+
+func (m maintenanceControl) pauseServices(ctx context.Context, id string, o maintenance.Operation, allowance time.Time, settled, interrupt bool) (bool, error) {
 	for _, s := range o.Services {
 		if err := m.checkPauseProgress(ctx, id, allowance); err != nil {
 			return false, err
@@ -490,13 +569,24 @@ func (m maintenanceControl) pausePass(ctx context.Context, id string, o maintena
 			c.Close()
 			return false, storeErr
 		}
-		utilities := map[string]bool{}
+		var utilities map[string]bool
+		if err := m.pauseNative(ctx, id, o.PauseDeadline, allowance, func(call context.Context) error {
+			var err error
+			utilities, err = maintenancePauseUtilities(call, summaries, s.Socket, utilityStore.List)
+			return err
+		}); err != nil {
+			c.Close()
+			return false, err
+		}
+		for thread := range utilities {
+			protected[thread] = true
+		}
 		for _, summary := range summaries {
 			if err := m.checkPauseProgress(ctx, id, allowance); err != nil {
 				c.Close()
 				return false, err
 			}
-			if summary.Archived || summary.Codex.SocketPath != s.Socket {
+			if summary.Archived || summary.Codex.ThreadID == "" || summary.Codex.SocketPath != s.Socket {
 				continue
 			}
 			inc, identityErr := trackingIncarnation(s.Workspace, summary.Slug)
@@ -519,29 +609,6 @@ func (m maintenanceControl) pausePass(ctx context.Context, id string, o maintena
 			}
 			protected[lead.Thread] = true
 			protected[base.Thread] = true
-			// This local projection protects separate utility records, not native
-			// quiescence. The existing final live proof remains mandatory.
-			var inventory monitoroperation.Inventory
-			if err := m.pauseNative(ctx, id, o.PauseDeadline, allowance, func(call context.Context) error {
-				var err error
-				inventory, err = utilityStore.Inventory(call, summary.Slug, summary.Codex.ThreadID)
-				return err
-			}); err != nil {
-				c.Close()
-				return false, err
-			}
-			for _, utility := range inventory.Threads {
-				if err := m.checkPauseProgress(ctx, id, allowance); err != nil {
-					c.Close()
-					return false, err
-				}
-				if protected[utility.ThreadID] || actors[utility.ThreadID].Thread != "" {
-					c.Close()
-					return false, errors.New("ambiguous native utility ownership")
-				}
-				utilities[utility.ThreadID] = true
-				protected[utility.ThreadID] = true
-			}
 			roster, rosterErr := rosters.Load(summary.Slug, summary.Codex.ThreadID)
 			if rosterErr != nil && !errors.Is(rosterErr, os.ErrNotExist) {
 				c.Close()
@@ -576,8 +643,78 @@ func (m maintenanceControl) pausePass(ctx context.Context, id string, o maintena
 			}
 		}
 
+		// Saved ancestry already proves ownership, but only a complete fresh
+		// loaded set and current independent-thread protection permit an effect.
+		// Interrupt these known children before potentially expensive discovery.
+		known := map[string]string{}
+		for _, child := range o.Children {
+			if err := m.checkPauseProgress(ctx, id, allowance); err != nil {
+				c.Close()
+				return false, err
+			}
+			if child.Workspace == s.Workspace && !protected[child.Thread] {
+				known[child.Thread] = child.Parent
+			}
+		}
+		var loaded []string
+		var err error
+		observeChild := func(thread, parent string) error {
+			owner, owned := actors[parent]
+			if !owned {
+				return &maintenance.ProofError{Reason: "unowned-loaded-writer"}
+			}
+			if err := m.identity(ctx, o, owner); err != nil {
+				return err
+			}
+			var active string
+			if err := m.pauseNative(ctx, id, o.PauseDeadline, allowance, func(call context.Context) error { var e error; active, e = c.ActiveTurnID(call, thread); return e }); err != nil {
+				return err
+			}
+			if interrupt && active != "" && !time.Now().Before(o.PauseDeadline) {
+				if err := m.pauseNative(ctx, id, time.Time{}, allowance, func(call context.Context) error {
+					if err := m.identity(call, o, owner); err != nil {
+						return err
+					}
+					return maintenanceInterrupt(call, c, thread)
+				}); err != nil {
+					return err
+				}
+			}
+			if active != "" {
+				settled = false
+			}
+			return nil
+		}
+		observed := map[string]bool{}
+		if interrupt && !time.Now().Before(o.PauseDeadline) && len(known) > 0 {
+			err = m.pauseNative(ctx, id, time.Time{}, allowance, func(call context.Context) error {
+				var e error
+				loaded, e = c.LoadedThreadIDs(call)
+				return e
+			})
+			if err != nil {
+				c.Close()
+				return false, err
+			}
+
+			for _, thread := range loaded {
+				if err := m.checkPauseProgress(ctx, id, allowance); err != nil {
+					c.Close()
+					return false, err
+				}
+				if protected[thread] || known[thread] == "" {
+					continue
+				}
+				if err := observeChild(thread, known[thread]); err != nil {
+					c.Close()
+					return false, err
+				}
+				observed[thread] = true
+			}
+		}
+
 		var children []maintenance.Child
-		err := m.pauseNative(ctx, id, o.PauseDeadline, allowance, func(call context.Context) error {
+		err = m.pauseNative(ctx, id, o.PauseDeadline, allowance, func(call context.Context) error {
 			var e error
 			children, e = maintenanceChildren(call, c, actors, protected, func() error { return m.checkPauseProgress(call, id, allowance) })
 			return e
@@ -586,30 +723,18 @@ func (m maintenanceControl) pausePass(ctx context.Context, id string, o maintena
 			c.Close()
 			return false, err
 		}
-		known := map[string]string{}
 		for _, child := range children {
 			if err := m.checkPauseProgress(ctx, id, allowance); err != nil {
 				c.Close()
 				return false, err
 			}
+			if parent := known[child.Thread]; parent != "" && parent != child.Parent {
+				c.Close()
+				return false, errors.New("ambiguous native child ownership")
+			}
 			known[child.Thread] = child.Parent
 		}
-		for _, child := range o.Children {
-			if err := m.checkPauseProgress(ctx, id, allowance); err != nil {
-				c.Close()
-				return false, err
-			}
-			if child.Workspace == s.Workspace && !protected[child.Thread] {
-				if parent := known[child.Thread]; parent != "" && parent != child.Parent {
-					c.Close()
-					return false, errors.New("ambiguous native child ownership")
-				}
-				known[child.Thread] = child.Parent
-			}
-		}
-		// The journal retains ancestry, not current activity. Read a complete
-		// fresh loaded set each pass before touching a child's turn history.
-		var loaded []string
+		// Read the complete loaded set after discovery to include late children.
 		err = m.pauseNative(ctx, id, o.PauseDeadline, allowance, func(call context.Context) error {
 			var e error
 			loaded, e = c.LoadedThreadIDs(call)
@@ -624,37 +749,12 @@ func (m maintenanceControl) pausePass(ctx context.Context, id string, o maintena
 				c.Close()
 				return false, err
 			}
-			if protected[thread] {
+			if protected[thread] || observed[thread] {
 				continue
 			}
-			owner, owned := actors[known[thread]]
-			if !owned {
-				c.Close()
-				return false, &maintenance.ProofError{Reason: "unowned-loaded-writer"}
-			}
-			if err := m.identity(ctx, o, owner); err != nil {
+			if err := observeChild(thread, known[thread]); err != nil {
 				c.Close()
 				return false, err
-			}
-			var active string
-			err = m.pauseNative(ctx, id, o.PauseDeadline, allowance, func(call context.Context) error { var e error; active, e = c.ActiveTurnID(call, thread); return e })
-			if err != nil {
-				c.Close()
-				return false, err
-			}
-			if active != "" {
-				settled = false
-				if !time.Now().Before(o.PauseDeadline) {
-					if err = m.pauseNative(ctx, id, time.Time{}, allowance, func(call context.Context) error {
-						if err := m.identity(call, o, owner); err != nil {
-							return err
-						}
-						return maintenanceInterrupt(call, c, thread)
-					}); err != nil {
-						c.Close()
-						return false, err
-					}
-				}
 			}
 		}
 		c.Close()

@@ -68,8 +68,9 @@ request.
 
 Use `workspace-host switch --source SOURCE`. To enable bounded pause and resume,
 add `--enable-maintenance`. `--pause-timeout SECONDS` selects a
-positive grace period, defaulting to 300 seconds. Preparation saves that value;
-the worker records one absolute deadline before it sends any pause notice.
+positive grace period, defaulting to 60 seconds for new operations. Preparation
+saves that value; the worker records one absolute deadline before it sends any
+pause notice. Existing operations retain their saved timeout and deadline.
 Recovery uses the same deadline, including preparations saved with a 90-second
 or explicitly selected allowance. The new default does not extend saved work.
 
@@ -136,20 +137,23 @@ O owner calls, these components allow up to 5*S + 30*O seconds, shortened by
 caller deadlines or cancellation. Other inventory work is outside that
 expression. Thirty seconds provides headroom; it does not guarantee successful
 admission. These allowances do not change the saved pause deadline. The pause
-grace period is 300 seconds by default and starts later, on entry to pausing.
+grace period is 60 seconds by default and starts later, on entry to pausing.
 Cooperative local checkpoints cannot preempt an individual filesystem call or
 JSON decode.
 
 Each native pause request, including any nested reconciliation, has a
-five-second limit and cannot extend the saved grace deadline. Interruption and
-notice reconciliation then share a 30-second allowance. Explicit recovery after
-that allowance expires gets one bounded attempt without restarting the grace
-period. The worker checks Cancel between requests, between local session, member
-and child scan units, and before advancing the operation. Local scans share the
-same fixed allowance; another record does not renew it. An unanswered request,
-interruption timeout or uncertain pause
-delivery fails the update. Before native shutdown, the worker attempts to cancel
-the update, reconcile its notices and resume participants on the unchanged
+five-second limit and cannot extend the saved grace deadline. After grace,
+interrupts and notice reconciliation keep that per-call limit without sharing
+one aggregate interruption budget. An earlier participant or ownership scan
+cannot consume a later turn's interrupt opportunity. Once the interruption pass
+finishes, passive quiescence verification has a separate 30-second allowance.
+Explicit recovery repeats the bounded interruption and verification without
+restarting the saved grace period. The worker checks Cancel between requests,
+between local session, member and child scan units, and before advancing the
+operation. Verification scans share the same fixed allowance; another record
+does not renew it. An unanswered request, interruption timeout or uncertain
+pause delivery fails the update. Before native shutdown, the worker attempts to
+cancel the update, reconcile its notices and resume participants on the unchanged
 source. Successful cancellation restores portal interaction; the update still
 reports failure. An uncertain cancellation remains held for recovery. Saving
 results and cleaning up cancellation notices also have time limits.
@@ -199,9 +203,16 @@ turn. No maintenance MCP call, acknowledgement or lease is required.
 The worker reads turn status to check whether participants and their owned
 children have settled. Completed, failed and interrupted turns all count. At the
 deadline it interrupts remaining active turns, including a successor on the same
-captured thread and identified owned children. These interrupts do not act as
-user Stop. Queued prompts and active goals do not extend the deadline, and the
-worker never clears their durable rows to obtain an idle result.
+captured thread and identified owned children. Captured participants are checked
+before workspace-wide discovery. Each service pass reads the validated monitor
+list once for all sessions. Current independent roots, members and utility
+threads remain protected. Loaded children with saved ownership are interrupted
+before late-child ancestry discovery, so that scan cannot delay their interrupt.
+Discovery and ownership checks must still succeed before the worker advances.
+After an interrupt acknowledgement, fresh turn status must prove quiescence.
+These interrupts do not act as user Stop. Queued prompts and active goals do not
+extend the deadline, and the worker never clears their durable rows to obtain an
+idle result.
 
 After the pause, application writers drain and managed clients quiesce. The
 worker stops its captured native services through ordinary systemd shutdown,

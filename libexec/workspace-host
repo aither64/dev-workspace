@@ -669,7 +669,7 @@ module DevWorkspaceHost
       unless options.fetch(:from_candidate, false) == from_candidate
         raise Error, 'candidate switch entry must be selected explicitly'
       end
-      pause_timeout = options.fetch(:pause_timeout, 300)
+      pause_timeout = options.fetch(:pause_timeout, 60)
       raise Error, 'pause timeout must be positive seconds' unless pause_timeout.positive?
       source = File.realpath(File.expand_path(options.fetch(:source)))
       source_identity = coordination_source_identity(source)
