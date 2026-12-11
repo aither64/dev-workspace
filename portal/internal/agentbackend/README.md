@@ -345,7 +345,22 @@ transition lock and exclusive destination locks. The public New parser
 and selector remain unchanged. Packages and embeddings without the opt-in
 refuse schema 6. The trusted composition owner still supplies the prepared
 workspace layout and verified application closure, the rendered input and
-its durable native lookup.
+its verified native endpoint.
+
+The internal initial-input owner writes one private issuance companion beside
+the accepted receipt before calling ordinary SV/1 Submit. The companion
+retains the exact rendered wire, browser and native IDs, receipt, lead and
+full native owner. The native operation ID is private to this accepted
+attempt. The trusted endpoint resolver verifies the retained owner's process
+identity and socket. The adapter checks the native session and owner instance
+again at hello.
+
+A lost reply, pending result or interruption after issuance permits only
+passive lookup on the original owner. The native ID-only reply provides
+the event, sequence and status. Payload provenance comes from joining it
+to the matching trusted issuance. A replacement owner leaves the original
+outcome unknown. Issuance files stay outside startup and legacy receipt
+enumeration.
 
 Before enabling snajpagent creation, the owning lifecycle and
 supervisor paths must verify exact receipt and runtime ownership. Package

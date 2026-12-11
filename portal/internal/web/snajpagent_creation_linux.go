@@ -133,6 +133,10 @@ func (s *Server) publishSnajpagentCreationReceipt(receipt snajpagentCreationRece
 	if err != nil {
 		return err
 	}
+	return s.publishSnajpagentCreationFile(s.creationPath(receipt.Request.Slug), data)
+}
+
+func (s *Server) publishSnajpagentCreationFile(path string, data []byte) error {
 	directory := s.creationDirectory()
 	if err := os.MkdirAll(directory, 0700); err != nil {
 		return err
@@ -154,7 +158,7 @@ func (s *Server) publishSnajpagentCreationReceipt(receipt snajpagentCreationRece
 	}
 	// Link publishes the complete private file without replacing an owner.
 	// A replay after uncertain directory durability reopens the existing path.
-	if err := os.Link(file.Name(), s.creationPath(receipt.Request.Slug)); err != nil {
+	if err := os.Link(file.Name(), path); err != nil {
 		return err
 	}
 	return syncPreparationDirectory(directory)
@@ -249,24 +253,27 @@ func (s *Server) publishSnajpagentCreationReady(ctx context.Context, receipt sna
 		return sessionlaunch.Progress{}, sessionlaunch.ErrHeld
 	}
 	return s.withSnajpagentCreationController(ctx, receipt, spec, host, worker, func(ctx context.Context, controller *sessionlaunch.Controller) (sessionlaunch.Progress, error) {
-		return controller.PublishReady(ctx, spec, func(ctx context.Context, ref sessionlaunch.InitialInputRef) (sessionview.Receipt, error) {
-			observed, err := lookup(ctx, ref)
-			if err != nil {
-				return sessionview.Receipt{}, err
-			}
-			binding, err := controller.Bindings.LoadRetained(receipt.Request.Slug)
-			if err != nil {
-				return sessionview.Receipt{}, err
-			}
-			target := agentbackend.ExecutionHandle{Conversation: ref.Conversation, Generation: ref.Owner.InstanceID}
-			if ref.OperationID != receipt.Request.InitialInput.OperationID || observed.Owner != ref.Owner ||
-				!receipt.matchesInitialInput(binding, target, observed.Observation) ||
-				observed.Native.RequestID != ref.OperationID || observed.Native.Status != sessionview.Committed ||
-				observed.Native.Event != "input_received" || observed.Native.Sequence == 0 {
-				return sessionview.Receipt{}, sessionlaunch.ErrHeld
-			}
-			return observed.Native, nil
-		})
+		return publishSnajpagentReady(ctx, controller, receipt, spec, lookup)
+	})
+}
+
+func publishSnajpagentReady(ctx context.Context, controller *sessionlaunch.Controller, receipt snajpagentCreationReceipt, spec sessionlaunch.Spec, lookup snajpagentInputLookup) (sessionlaunch.Progress, error) {
+	return controller.PublishReady(ctx, spec, func(ctx context.Context, ref sessionlaunch.InitialInputRef) (sessionview.Receipt, error) {
+		observed, err := lookup(ctx, ref)
+		if err != nil {
+			return sessionview.Receipt{}, err
+		}
+		binding, err := controller.Bindings.LoadRetained(receipt.Request.Slug)
+		if err != nil {
+			return sessionview.Receipt{}, err
+		}
+		target := agentbackend.ExecutionHandle{Conversation: ref.Conversation, Generation: ref.Owner.InstanceID}
+		if ref.OperationID != receipt.Request.InitialInput.OperationID || observed.Owner != ref.Owner ||
+			!receipt.matchesInitialInput(binding, target, observed.Observation) ||
+			!snajpagentCommittedInput(observed.Native, ref.OperationID) {
+			return sessionview.Receipt{}, sessionlaunch.ErrHeld
+		}
+		return observed.Native, nil
 	})
 }
 
