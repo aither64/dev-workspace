@@ -1,6 +1,7 @@
 package sessionview
 
 import (
+	"bytes"
 	"context"
 	"math"
 	"strings"
@@ -18,6 +19,9 @@ type State struct {
 	Model       string
 	Effort      string
 	ServiceTier string
+	// ActiveTurnID is empty when there is no active turn or an older owner
+	// has not published the ID.
+	ActiveTurnID string
 }
 
 // NextState returns the latest unread observation or waits for the owner to
@@ -68,6 +72,16 @@ func decodeState(reply message, previous State) (State, error) {
 	if (state.End == 0) != (state.Sequence == 0) ||
 		(state.End == 0 && strings.Trim(state.SHA256, "0") != "") {
 		return State{}, protocolField("journal boundary")
+	}
+	if turn, present := inner["active_turn_id"]; present {
+		if bytes.Equal(turn, []byte("null")) {
+			if state.Active {
+				return State{}, protocolField("active turn")
+			}
+		} else if !state.Active || !inner.read("active_turn_id", &state.ActiveTurnID) ||
+			!lowerHex(state.ActiveTurnID, 32) {
+			return State{}, protocolField("active turn")
+		}
 	}
 	if previous.Schema != 0 && (state.End < previous.End || state.Sequence < previous.Sequence ||
 		state.Schema < previous.Schema || (state.End == previous.End) != (state.Sequence == previous.Sequence) ||

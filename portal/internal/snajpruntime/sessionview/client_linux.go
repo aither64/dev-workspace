@@ -1,6 +1,6 @@
 // Package sessionview speaks snajpagent's Linux SV/1 owner protocol. Callers
 // resolve an authorized native owner before dialing and own submission recovery.
-// The wire reference is snajpagent a7c2d628845d's design/session-view.md and
+// The wire reference is snajpagent 9a88bb9babba's design/session-view.md and
 // src/session_view.c. The owner keeps receipt lookup in memory per instance.
 package sessionview
 
@@ -64,6 +64,7 @@ type Client struct {
 	state       State
 	stateUnread bool
 	pendingID   string
+	pendingTurn turnExpectation
 	terminal    Receipt
 }
 
@@ -192,8 +193,8 @@ func (c *Client) AcquireController(ctx context.Context) (Controller, error) {
 	return Controller{Generation: generation, UnroutedDrafts: unrouted, client: c}, nil
 }
 
-// RequestCancel acknowledges the native interrupt intent for the bound
-// controller. SV/1 has no exact-turn selector or cancellation receipt.
+// RequestCancel is the legacy generation-only interrupt intent. Use
+// CancelTurn when the caller must select and obtain a receipt for one turn.
 func (c *Client) RequestCancel(ctx context.Context, controller Controller) error {
 	done, err := c.begin(ctx, true)
 	if err != nil {

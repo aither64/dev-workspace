@@ -40,6 +40,10 @@ func (c *Client) submit(ctx context.Context, controller Controller, operation, i
 	if !validInput(id, text) {
 		return Receipt{}, ErrInvalidInput
 	}
+	return c.submitAdmission(ctx, controller, operation, id, turnExpectation{}, map[string]any{"text": text})
+}
+
+func (c *Client) submitAdmission(ctx context.Context, controller Controller, operation, id string, turn turnExpectation, request map[string]any) (Receipt, error) {
 	done, err := c.begin(ctx, true)
 	if err != nil {
 		return Receipt{}, err
@@ -52,22 +56,23 @@ func (c *Client) submit(ctx context.Context, controller Controller, operation, i
 		return Receipt{}, ErrPendingReceipt
 	}
 	unknown := Receipt{RequestID: id, Status: Unknown}
-	reply, err := c.sendSubmission(ctx, operation, id, text)
+	request["type"], request["generation"], request["id"] = operation, c.generation, id
+	reply, err := c.sendSubmission(ctx, request, id)
 	if err != nil {
 		return unknown, err
 	}
-	receipt, err := decodeReceipt(reply, id)
-	if err != nil || receipt.Status == Unknown {
+	receipt, err := decodeReceipt(reply, id, turn, false)
+	if err != nil || (receipt.Status == Unknown && turn == (turnExpectation{})) {
 		return unknown, c.fail(ctx, ErrProtocol)
 	}
 	if receipt.Status == Pending {
-		c.pendingID = id
+		c.pendingID, c.pendingTurn = id, turn
 	}
 	return receipt, nil
 }
 
-func (c *Client) sendSubmission(ctx context.Context, operation, id, text string) (message, error) {
-	data, err := json.Marshal(map[string]any{"type": operation, "generation": c.generation, "id": id, "text": text})
+func (c *Client) sendSubmission(ctx context.Context, request map[string]any, id string) (message, error) {
+	data, err := json.Marshal(request)
 	if err != nil {
 		return nil, err
 	}
@@ -100,12 +105,16 @@ func (c *Client) AwaitReceipt(ctx context.Context, id string) (Receipt, error) {
 	if !lowerHex(id, 32) {
 		return Receipt{}, ErrInvalidInput
 	}
+	return c.awaitReceipt(ctx, id, turnExpectation{})
+}
+
+func (c *Client) awaitReceipt(ctx context.Context, id string, turn turnExpectation) (Receipt, error) {
 	unknown := Receipt{RequestID: id, Status: Unknown}
 	if err := c.lock(ctx); err != nil {
 		return unknown, err
 	}
 	defer c.mu.Unlock()
-	if c.pendingID != id {
+	if c.pendingID != id || c.pendingTurn != turn {
 		return unknown, ErrInvalidInput
 	}
 	if c.terminal.Status == "" {
@@ -123,7 +132,7 @@ func (c *Client) AwaitReceipt(ctx context.Context, id string) (Receipt, error) {
 		}
 	}
 	receipt := c.terminal
-	c.pendingID, c.terminal = "", Receipt{}
+	c.pendingID, c.pendingTurn, c.terminal = "", turnExpectation{}, Receipt{}
 	return receipt, nil
 }
 
@@ -133,13 +142,17 @@ func (c *Client) LookupReceipt(ctx context.Context, id string) (Receipt, error) 
 	if !lowerHex(id, 32) {
 		return Receipt{}, ErrInvalidInput
 	}
+	return c.lookupReceipt(ctx, id, turnExpectation{})
+}
+
+func (c *Client) lookupReceipt(ctx context.Context, id string, turn turnExpectation) (Receipt, error) {
 	unknown := Receipt{RequestID: id, Status: Unknown}
 	done, err := c.begin(ctx, true)
 	if err != nil {
 		return unknown, err
 	}
 	defer done()
-	if !c.Supports("receipts") {
+	if !c.Supports("receipts") || (turn.operation != "" && !c.Supports(string(turn.operation))) {
 		return unknown, ErrUnsupported
 	}
 	if c.pendingID != "" {
@@ -152,7 +165,7 @@ func (c *Client) LookupReceipt(ctx context.Context, id string) (Receipt, error) 
 	if err != nil {
 		return unknown, err
 	}
-	receipt, err := decodeReceipt(reply, id)
+	receipt, err := decodeReceipt(reply, id, turn, true)
 	if err != nil {
 		return unknown, c.fail(ctx, err)
 	}
@@ -163,31 +176,52 @@ func (c *Client) retainTerminal(reply message) error {
 	if c.pendingID == "" || c.terminal.Status != "" {
 		return ErrProtocol
 	}
-	receipt, err := decodeReceipt(reply, c.pendingID)
-	if err != nil || receipt.Status == Unknown || receipt.Status == Pending {
+	receipt, err := decodeReceipt(reply, c.pendingID, c.pendingTurn, false)
+	if err != nil || (receipt.Status == Unknown && c.pendingTurn == (turnExpectation{})) || receipt.Status == Pending {
 		return ErrProtocol
 	}
 	c.terminal = receipt
 	return nil
 }
 
-func decodeReceipt(reply message, id string) (Receipt, error) {
+func decodeReceipt(reply message, id string, turn turnExpectation, lookup bool) (Receipt, error) {
 	var receipt Receipt
 	if !reply.read("id", &receipt.RequestID) || receipt.RequestID != id || !lowerHex(id, 32) ||
 		!reply.read("status", &receipt.Status) {
 		return Receipt{}, protocolField("receipt identity")
 	}
-	switch receipt.Status {
-	case Pending, Unknown:
-		if len(reply) != 3 {
+	exact := turn.operation != ""
+	basicFields := 3
+	if exact {
+		if receipt.Status == Unknown && lookup && len(reply) == basicFields {
+			// A passive miss has the original bare shape. It proves no
+			// exact identity beyond the ID on this owner's connection.
+			return receipt, nil
+		}
+		var echoedTurn string
+		if !reply.read("turn_id", &echoedTurn) || echoedTurn != turn.id {
+			return Receipt{}, protocolField("receipt turn")
+		}
+		basicFields++
+	}
+	if receipt.Status == Pending || (receipt.Status == Unknown && !exact) {
+		if len(reply) != basicFields {
 			return Receipt{}, ErrProtocol
 		}
-	case Committed, Discarded, Rejected:
+		return receipt, nil
+	}
+	switch receipt.Status {
+	case Committed, Discarded, Rejected, Unknown:
 		var sequence, draftCleared uint64
 		var event string
-		if len(reply) != 6 || !reply.read("seq", &sequence) || sequence > math.MaxInt64 ||
+		if len(reply) != basicFields+3 || !reply.read("seq", &sequence) || sequence > math.MaxInt64 ||
 			!reply.read("event", &event) || !reply.read("draft_cleared", &draftCleared) || draftCleared > math.MaxInt64 {
 			return Receipt{}, ErrProtocol
+		}
+		if exact && (draftCleared != 0 || receipt.Status == Discarded ||
+			(receipt.Status == Committed && event != turn.operation.witness()) ||
+			(receipt.Status != Committed && sequence != 0)) {
+			return Receipt{}, protocolField("exact turn admission")
 		}
 		if receipt.Status == Committed {
 			if sequence == 0 || !journalEventName(event) {
