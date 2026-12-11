@@ -29,13 +29,25 @@ func TestGoalMCPProductionAdmissionChild(t *testing.T) {
 	b := teamMCPBinding{workspace: os.Getenv("P2_GOAL_WORKSPACE"), stateRoot: os.Getenv("P2_GOAL_STATE"), hostProfile: os.Getenv("P2_GOAL_PROFILE")}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	goal, err := b.maintainGoalForCaller(ctx, os.Getenv("P2_GOAL_CALLER"), "Amended authorized objective")
+	status := codex.GoalActive
+	proposal := os.Getenv("P2_GOAL_PROPOSAL") == "1"
+	if proposal {
+		status = codex.GoalComplete
+	}
+	result, err := b.maintainGoalForCaller(ctx, os.Getenv("P2_GOAL_CALLER"), workspacecodex.GoalReconciliation{Action: "revise", ExpectedObjective: "Original", ExpectedCreatedAt: 10, ExpectedStatus: status, Objective: "Amended authorized objective"})
+	goal := result.Goal
 	expected := os.Getenv("P2_GOAL_SUCCESS") == "1"
 	if (err == nil) != expected {
 		t.Fatalf("success=%t goal=%+v error=%v", expected, goal, err)
 	}
-	if expected && (goal.Objective != "Amended authorized objective" || goal.Status != codex.GoalActive || goal.TokensUsed != 300 || goal.CreatedAt != 10 || goal.TokenBudget == nil || *goal.TokenBudget != 800) {
-		t.Fatal("production callback lost native accounting", goal)
+	if expected {
+		wantObjective, wantOutcome := "Amended authorized objective", "applied"
+		if proposal {
+			wantObjective, wantOutcome = "Original", "successor_proposal"
+		}
+		if result.Outcome != wantOutcome || result.ReconciledObjective != "Amended authorized objective" || goal.Objective != wantObjective || goal.Status != status || goal.TokensUsed != 300 || goal.TimeUsedSeconds != 20 || goal.CreatedAt != 10 || goal.UpdatedAt != 11 || goal.TokenBudget == nil || *goal.TokenBudget != 800 {
+			t.Fatal("production callback lost native accounting or proposal distinction", result)
+		}
 	}
 }
 func TestGoalMCPProductionExactLeadPolicyAndRuntimeLock(t *testing.T) {
@@ -186,10 +198,11 @@ func testGoalMCPProductionAdmission(t *testing.T, unmarked bool) {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
-		name, caller                                      string
-		enabled, pending, held, paused, success, creating bool
+		name, caller                                                string
+		enabled, pending, held, paused, success, creating, complete bool
 	}{
 		{name: "enabled", caller: "current-lead", enabled: true, success: true},
+		{name: "complete-proposal", caller: "current-lead", enabled: true, complete: true, success: true},
 		{name: "disabled", caller: "current-lead"},
 		{name: "pending", caller: "current-lead", enabled: true, pending: true},
 		{name: "member", caller: "member-thread", enabled: true},
@@ -213,7 +226,11 @@ func testGoalMCPProductionAdmission(t *testing.T, unmarked bool) {
 			active(!tc.held)
 			mu.Lock()
 			before := sets
+			goal.Objective = "Original"
 			goal.Status = codex.GoalActive
+			if tc.complete {
+				goal.Status = codex.GoalComplete
+			}
 			if tc.paused {
 				goal.Status = codex.GoalPaused
 			}
@@ -223,13 +240,16 @@ func testGoalMCPProductionAdmission(t *testing.T, unmarked bool) {
 			if tc.success {
 				command.Env = append(command.Env, "P2_GOAL_SUCCESS=1")
 			}
+			if tc.complete {
+				command.Env = append(command.Env, "P2_GOAL_PROPOSAL=1")
+			}
 			if output, err := command.CombinedOutput(); err != nil {
 				t.Fatalf("production callback child: %v\n%s", err, output)
 			}
 			mu.Lock()
 			defer mu.Unlock()
 			want := before
-			if tc.success {
+			if tc.success && !tc.complete {
 				want++
 			}
 			if sets != want {

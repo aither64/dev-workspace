@@ -13,46 +13,104 @@ type goalObjectiveClient interface {
 	SetGoal(context.Context, string, codex.GoalSetParams) (codex.Goal, error)
 }
 
+const goalExtensionDelimiter = " | Additional requirements: "
+
+var ErrGoalReconciliationConflict = errors.New("the goal changed; read the current goal before reconciling")
+
+type GoalReconciliation struct {
+	Action            string
+	ExpectedObjective string
+	ExpectedCreatedAt int64
+	ExpectedStatus    codex.GoalStatus
+	Objective         string
+}
+
+func (r GoalReconciliation) Validate() error {
+	if (r.Action != "extend" && r.Action != "revise") || r.ExpectedCreatedAt < 0 ||
+		(r.ExpectedStatus != codex.GoalActive && r.ExpectedStatus != codex.GoalComplete) {
+		return errors.New("invalid goal reconciliation")
+	}
+	if err := codex.ValidateGoalObjective(r.ExpectedObjective); err != nil {
+		return err
+	}
+	return codex.ValidateGoalObjective(strings.TrimSpace(r.Objective))
+}
+
+type GoalReconciliationResult struct {
+	Outcome             string     `json:"outcome,omitempty"`
+	Goal                codex.Goal `json:"goal"`
+	ReconciledObjective string     `json:"reconciledObjective,omitempty"`
+}
+
 // MaintainGoalObjective is a single native amendment, not an execution or goal
 // state owner. The scoped caller holds ordinary admission and supplies a fresh
 // exact-lead/settings check. It must not hold a model-turn lock across callback.
-func MaintainGoalObjective(ctx context.Context, native goalObjectiveClient, thread, objective string, check func() error) (codex.Goal, error) {
+func MaintainGoalObjective(ctx context.Context, native goalObjectiveClient, thread string, request GoalReconciliation, check func() error) (GoalReconciliationResult, error) {
+	result := GoalReconciliationResult{}
 	if check == nil || native == nil || thread == "" {
-		return codex.Goal{}, errors.New("scoped goal maintenance is unavailable")
+		return result, errors.New("scoped goal maintenance is unavailable")
 	}
-	objective = strings.TrimSpace(objective)
+	if err := request.Validate(); err != nil {
+		return result, err
+	}
+	if err := check(); err != nil {
+		return result, err
+	}
+	read := func() error {
+		goal, err := native.GetGoal(ctx, thread)
+		if err != nil {
+			return err
+		}
+		if goal == nil || goal.Validate(thread) != nil {
+			return errors.New("a current native goal is required")
+		}
+		result.Goal = *goal
+		if goal.Objective != request.ExpectedObjective || goal.CreatedAt != request.ExpectedCreatedAt || goal.Status != request.ExpectedStatus {
+			return ErrGoalReconciliationConflict
+		}
+		return nil
+	}
+	if err := read(); err != nil {
+		return result, err
+	}
+	objective := strings.TrimSpace(request.Objective)
+	if request.Action == "extend" {
+		objective = result.Goal.Objective + goalExtensionDelimiter + objective
+	}
 	if err := codex.ValidateGoalObjective(objective); err != nil {
-		return codex.Goal{}, err
+		return result, err
 	}
 	if err := check(); err != nil {
-		return codex.Goal{}, err
+		return result, err
 	}
-	goal, err := native.GetGoal(ctx, thread)
-	if err != nil {
-		return codex.Goal{}, err
+	// This fresh read catches changes during admission. Native has no public CAS;
+	// a writer outside the workspace locks can still race the following Set.
+	if err := read(); err != nil {
+		return result, err
 	}
-	if goal == nil || goal.Validate(thread) != nil || goal.Status != codex.GoalActive {
-		return codex.Goal{}, errors.New("only an existing active goal can be amended; use the user Resume control for inactive work")
+	result.ReconciledObjective = objective
+	if result.Goal.Objective == objective {
+		result.Outcome = "unchanged"
+		return result, nil
 	}
-	if err := check(); err != nil {
-		return codex.Goal{}, err
-	}
-	if goal.Objective == objective {
-		return *goal, nil // Current state, not an acknowledgement of an earlier write.
+	if result.Goal.Status == codex.GoalComplete {
+		result.Outcome = "successor_proposal"
+		return result, nil // Only native create_goal can start the proposed successor.
 	}
 	// Omitting both status and budget is essential: a concurrent Stop must not
 	// be undone, and native usage/createdAt must remain owned by the same goal.
-	result, err := native.SetGoal(ctx, thread, codex.GoalSetParams{Objective: &objective, Origin: codex.GoalOriginAutomatic})
+	goal, err := native.SetGoal(ctx, thread, codex.GoalSetParams{Objective: &objective, Origin: codex.GoalOriginAutomatic})
 	if err != nil {
 		// A transport failure has no idempotency receipt. Supply a current read
 		// when available, retaining the unknown result without retrying the write.
 		if current, readErr := native.GetGoal(ctx, thread); readErr == nil && current != nil {
-			return *current, err
+			result.Goal = *current
 		}
-		return codex.Goal{}, err
+		return result, err
 	}
-	if err := result.Validate(thread); err != nil {
-		return codex.Goal{}, errors.Join(codex.ErrGoalOutcomeUnknown, err)
+	if err := goal.Validate(thread); err != nil {
+		return result, errors.Join(codex.ErrGoalOutcomeUnknown, err)
 	}
+	result.Goal, result.Outcome = goal, "applied"
 	return result, nil
 }

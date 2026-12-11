@@ -265,7 +265,7 @@ func TestGoalCallbackEXSerializesWithActualClearAndStopHTTP(t *testing.T) {
 			}
 			defer lock.Close()
 			if action == "clear" {
-				if _, err := workspacecodex.MaintainGoalObjective(context.Background(), native, "thread-1", "Follow up", func() error { return nil }); err == nil || len(native.writes) != 0 {
+				if _, err := workspacecodex.MaintainGoalObjective(context.Background(), native, "thread-1", workspacecodex.GoalReconciliation{Action: "extend", ExpectedObjective: "Current", ExpectedCreatedAt: 1, ExpectedStatus: codex.GoalActive, Objective: "Follow up"}, func() error { return nil }); err == nil || len(native.writes) != 0 {
 					t.Fatal("post-clear callback recreated goal", err, native.writes)
 				}
 			} else if native.stops != 1 {

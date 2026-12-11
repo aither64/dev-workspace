@@ -282,6 +282,45 @@ func TestTeamMCPProtocolAndBoundHostInvocation(t *testing.T) {
 	}
 }
 
+func TestTeamMCPGoalReconciliationSchemaAndStrictArguments(t *testing.T) {
+	tool := goalMCPTool()
+	schema := tool["inputSchema"].(map[string]any)
+	properties := schema["properties"].(map[string]any)
+	if len(properties) != 5 || len(schema["required"].([]string)) != 5 || schema["additionalProperties"] != false {
+		t.Fatal("goal reconciliation schema widened", schema)
+	}
+	valid := `{"action":"extend","expectedObjective":"Original task","expectedCreatedAt":10,"expectedStatus":"complete","objective":"Add keyboard support"}`
+	request, err := decodeGoalReconciliation(json.RawMessage(valid))
+	if err != nil || request.Action != "extend" || request.ExpectedCreatedAt != 10 || request.ExpectedStatus != "complete" {
+		t.Fatal(request, err)
+	}
+	for _, raw := range []string{
+		`{"objective":"Latest fragment"}`, `null`, `[]`,
+		strings.Replace(valid, `"action":"extend",`, "", 1),
+		strings.Replace(valid, `"expectedObjective":"Original task",`, "", 1),
+		strings.Replace(valid, `"expectedCreatedAt":10,`, "", 1),
+		strings.Replace(valid, `"expectedStatus":"complete",`, "", 1),
+		strings.Replace(valid, `"action":"extend"`, `"action":"replace"`, 1),
+		strings.Replace(valid, `"expectedCreatedAt":10`, `"expectedCreatedAt":-1`, 1),
+		strings.Replace(valid, `"expectedCreatedAt":10`, `"expectedCreatedAt":1.5`, 1),
+		strings.Replace(valid, `"expectedCreatedAt":10`, `"expectedCreatedAt":null`, 1),
+		strings.Replace(valid, `"expectedStatus":"complete"`, `"expectedStatus":"paused"`, 1),
+		strings.Replace(valid, `"objective":"Add keyboard support"`, `"objective":" "`, 1),
+		strings.Replace(valid, `"objective":"Add keyboard support"`, `"objective":true`, 1),
+		strings.Replace(valid, `"action":"extend"`, `"action":"extend","action":"revise"`, 1),
+		strings.Replace(valid, `"objective":"Add keyboard support"`, `"objective":"Add keyboard support","status":"active"`, 1),
+	} {
+		if _, err := decodeGoalReconciliation(json.RawMessage(raw)); err == nil {
+			t.Errorf("invalid goal request accepted: %s", raw)
+		}
+	}
+	for _, required := range []string{"Informational or status", "successor_proposal", "completed results", "not protected", "explicit correction"} {
+		if !strings.Contains(tool["description"].(string), required) {
+			t.Errorf("tool omitted reconciliation constraint %q", required)
+		}
+	}
+}
+
 func TestTeamMCPRejectsInvalidCallsAndChangedBinding(t *testing.T) {
 	binding, deps, args := teamMCPFixture(t)
 	called := 0

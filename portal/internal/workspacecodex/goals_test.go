@@ -28,7 +28,7 @@ func TestGoalPolicyPreservesRoleAndAccessAndRevokesPriorAutomaticPermission(t *t
 			t.Fatal("disabled policy only removed the tool instead of revoking built-in creation permission")
 		}
 		if enabled {
-			for _, required := range []string{"clear actionable request", "Informational questions", "maintain_goal", "genuine new task after completion", "Never automatically reactivate", "use Resume", "does not authorize any session lifecycle action"} {
+			for _, required := range []string{"clear actionable request", "Informational questions", "maintain_goal", "genuine new task after completion", "Never automatically reactivate", "use Resume", "does not authorize any session lifecycle action", "FULL reconciledObjective", "successor_proposal", "completed results", "status or other informational messages require no goal write", "Never mark unfinished work complete", "Never copy a previous budget silently", "expectedCreatedAt"} {
 				if !strings.Contains(policy.DeveloperInstructions, required) {
 					t.Errorf("missing goal policy constraint %q", required)
 				}

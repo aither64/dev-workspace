@@ -24,6 +24,7 @@ type goalPolicyRequest struct {
 	Enabled         *bool `json:"enabled"`
 	ExpectedEnabled *bool `json:"expectedEnabled"`
 	ExpectedPending *bool `json:"expectedPending"`
+	Refresh         bool  `json:"refresh,omitempty"`
 }
 
 var errGoalPolicyChanged = errors.New("automatic goal preference changed")
@@ -74,7 +75,13 @@ func (s *Server) goalPolicyAPI(w http.ResponseWriter, r *http.Request, summary *
 		}
 		d := json.NewDecoder(bytes.NewReader(payload))
 		d.DisallowUnknownFields()
-		if d.Decode(&change) != nil || d.Decode(new(any)) != io.EOF || change.Enabled == nil || change.ExpectedEnabled == nil || change.ExpectedPending == nil {
+		var fields struct {
+			Refresh json.RawMessage `json:"refresh"`
+		}
+		_ = json.Unmarshal(payload, &fields)
+		refresh := bytes.TrimSpace(fields.Refresh)
+		invalidRefresh := len(refresh) != 0 && !bytes.Equal(refresh, []byte("true")) && !bytes.Equal(refresh, []byte("false"))
+		if d.Decode(&change) != nil || d.Decode(new(any)) != io.EOF || change.Enabled == nil || change.ExpectedEnabled == nil || change.ExpectedPending == nil || invalidRefresh {
 			s.writeJSON(w, 400, map[string]string{"error": "the automatic goal setting and its expected state are required"})
 			return
 		}
@@ -126,7 +133,10 @@ func (s *Server) applyGoalPolicyChange(ctx context.Context, current codexprovide
 	if p.Enabled != *change.ExpectedEnabled || p.Pending != *change.ExpectedPending || p.Pending && p.Enabled != *change.Enabled {
 		return errGoalPolicyChanged
 	}
-	if !p.Pending && p.Enabled == *change.Enabled {
+	if change.Refresh && p.Enabled != *change.Enabled {
+		return errGoalPolicyChanged
+	}
+	if !change.Refresh && !p.Pending && p.Enabled == *change.Enabled {
 		return nil
 	}
 	p.Schema, p.Enabled, p.Pending = 1, *change.Enabled, true

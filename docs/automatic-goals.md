@@ -48,10 +48,43 @@ policy is pending. A queued original input keeps its existing recovery owner.
 
 When enabled, the lead may use native `create_goal` for a clear actionable user
 request. Questions, quoted text and peer reports do not by themselves authorize
-a new task. Follow-up requirements amend an existing active objective through
-`maintain_goal`; that tool accepts only the objective and sends native
-`origin: automatic`, omitting status and budget. A missing or inactive goal is refused; the tool accepts no create or resume
-action. Paused, blocked and limited work requires an explicit user Resume.
+a new task. Progress, status and informational messages require no goal write.
+Paused, blocked and limited work requires an explicit user Resume.
+
+For an actionable follow-up, the lead reads native `get_goal` and reconciles the
+request through `maintain_goal`. All five fields are required:
+
+| Field | Meaning |
+| --- | --- |
+| `action` | `extend` for added scope; `revise` for an explicit correction, removal or replacement. |
+| `expectedObjective` | The exact current native objective. |
+| `expectedCreatedAt` | The current native `createdAt` value. |
+| `expectedStatus` | The current native status, either `active` or `complete`. |
+| `objective` | Added requirements for `extend`; the complete replacement objective for `revise`. |
+
+For `extend`, the server keeps the full current objective and appends the added
+requirements. It refuses a combined objective longer than 4000 Unicode scalars
+without truncating or summarizing it. A revision must preserve unaffected scope;
+the model interprets whether the user authorized a correction or replacement.
+The action field cannot establish that intent by itself. Canceling all work uses
+existing status controls, not an empty objective or false completion.
+
+An active goal returns `applied` after one native objective update with
+`origin: automatic`, omitting status and budget. An identical revision returns
+`unchanged` without a write. A completed goal returns `successor_proposal` with
+the observed goal and full `reconciledObjective`; it leaves native completion,
+budget and accounting unchanged. The lead may then pass that full proposal to
+native `create_goal` for newly requested or reopened work. The previous objective
+supplies task identity and constraints: continue from completed results and do
+only the new or reopened work. It does not authorize repeating completed work.
+A truly unrelated task after completion may have its own objective.
+
+The lead must not complete unfinished work merely to recreate it. Native
+`create_goal` starts normal fresh accounting. A successor budget is supplied
+only when the user explicitly requests one; otherwise it uses the native default
+without copying the previous budget. The reconciliation tool accepts no status,
+budget, create, clear or resume action, and refuses missing or other inactive
+goals.
 
 The callback binds native `_meta.threadId` to the exact current lead and active
 turn. It rechecks current execution permission and effective opt-in under the
@@ -60,10 +93,20 @@ their operation, so Clear cannot race between the callback's read and setter.
 The Send path releases its shared lock after the native submission receipt;
 it does not hold a model-turn lock across the callback.
 
-Native clients outside these workspace locks retain native last-writer-wins
-semantics. Snapshot comparisons are best-effort conflict checks, not CAS. A
-failed goal write must be reconciled by reading current native state before a
-new decision; a matching read does not prove which actor performed a mutation.
+The tool reads the goal before and after its final admission check and compares
+objective, creation time and status. A mismatch returns `goal_conflict` and the
+freshest observed goal without applying a change. Usage, budget and update-time
+drift do not conflict and are never copied into the setter. Native clients
+outside these workspace locks retain native last-writer-wins semantics. These
+comparisons are not native compare-and-set: creation times have second
+resolution, a value can change and return to the same snapshot, and an independent
+writer can still race the final read and write. Native built-in `create_goal`
+remains interpretive and has no protection from the reconciliation tool's checks.
+
+An uncertain goal write receives at most one setter call followed by a current
+read when available. It must not be replayed automatically; a matching read does
+not prove which actor performed the mutation. The lead reads current state and
+makes a new decision.
 
 A fork copies native goal/history state. Before destination readiness or initial
 input, the existing creation owner retains its accepted native ID, leaves its
@@ -84,8 +127,32 @@ argv. A warm connection from an older registration requires the ordinary idle
 host cutover; selecting a capable package does not add a tool to it. Do not edit
 markers to claim that cutover happened.
 
-Before removing goal support, resolve pending policy, effectively revoke
-automatic authorization and leave active goals nonactive. Removing a tool does
-not revoke native built-in creation permission or stop an active goal. An older
-package must not be selected over an enabled or pending policy. Preserve native
+After a real helper cutover, existing opted-in leads also need an explicit
+retained-policy refresh. Updating the helper does not replace developer text
+already retained in a warm native thread. POST the existing setting and its exact
+current expectations to `/api/sessions/<slug>/goal-policy`, adding `refresh: true`:
+
+```json
+{"enabled":true,"expectedEnabled":true,"expectedPending":false,"refresh":true}
+```
+
+Refresh must keep the saved enabled value. It uses the same idle checks, pending
+checkpoint and positive native acknowledgement as a setting change. An active
+goal is paused before the retained instructions are refreshed and is not resumed
+automatically. An uncertain acknowledgement stays pending for an explicit retry
+of the same choice. Stop holds and queued original-input receipts keep their
+existing owners. Omitting `refresh`, or passing false, keeps the ordinary
+same-choice no-op. Refresh does not toggle permission off and on.
+
+The strict reconciliation payload is incompatible with the older objective-only
+tool: either handler refuses the other shape. Native goals and preference schema
+1 keep their existing formats; this protocol change adds no persistence schema.
+Actual package-bound helper cutover is required before using the new tool, and
+retained-policy refresh is a separate step.
+
+Before selecting an older helper, effectively disable automatic authorization
+through the existing acknowledged policy path and leave active goals nonactive.
+An older package must not be selected over an enabled or pending policy. Removing
+a tool or rolling back a package does not revoke retained native instructions,
+stop an active goal or preserve the reconciliation safeguards. Preserve native
 goals, accounting and existing creation/recovery receipts.

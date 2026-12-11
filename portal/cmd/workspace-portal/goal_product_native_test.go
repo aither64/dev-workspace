@@ -428,11 +428,12 @@ func TestNativeGoalProductComposition(t *testing.T) {
 
 	const objective = "Implement the disposable colour fixture"
 	const followup = "Also preserve the exact sapphire colour requirement."
-	const amended = objective + "; preserve the exact sapphire colour requirement"
+	const amended = objective + " | Additional requirements: " + followup
 	const budget int64 = 100000
 	requests := make(chan goalProductRequest, 8)
 	providerFailures := make(chan error, 1)
 	releaseFollowup, releaseFinal := make(chan struct{}), make(chan struct{})
+	var originalCreatedAt atomic.Int64
 	var hits atomic.Int32
 	var continuationCanceled atomic.Bool
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -496,7 +497,7 @@ func TestNativeGoalProductComposition(t *testing.T) {
 			name, args := "create_goal", map[string]any{"objective": objective, "token_budget": budget}
 			var tool string
 			if n == 4 {
-				name, args = "maintain_goal", map[string]any{"objective": amended}
+				name, args = "maintain_goal", map[string]any{"action": "extend", "expectedObjective": objective, "expectedCreatedAt": originalCreatedAt.Load(), "expectedStatus": "active", "objective": followup}
 				var err error
 				tool, err = goalProductDiscoveredNamespace(body["input"])
 				if err != nil {
@@ -779,6 +780,7 @@ func TestNativeGoalProductComposition(t *testing.T) {
 	if err != nil || original == nil || original.Objective != objective || original.Status != codex.GoalActive || original.TokenBudget == nil || *original.TokenBudget != budget {
 		t.Fatal("native offered create_goal did not create the expected goal", original, err)
 	}
+	originalCreatedAt.Store(original.CreatedAt)
 	send(followup, "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")
 	close(releaseFollowup)
 	third := next(3)
@@ -1007,8 +1009,8 @@ func goalProductAmendmentOutput(input any, amended string) error {
 		return err
 	}
 	output, err := json.Marshal(result["output"])
-	if err != nil || !bytes.Contains(output, []byte(amended)) {
-		return fmt.Errorf("correlated MCP output omitted amended objective")
+	if err != nil || !bytes.Contains(output, []byte(amended)) || !bytes.Contains(output, []byte("applied")) {
+		return fmt.Errorf("correlated MCP output omitted applied reconciliation or amended objective")
 	}
 	return nil
 }
@@ -1071,7 +1073,7 @@ func TestGoalProductToolDiscovery(t *testing.T) {
 		})
 	}
 	const amended = "Preserve sapphire"
-	const output = `{"type":"function_call_output","call_id":"goal-call-4","output":[{"type":"input_text","text":"Preserve sapphire"}]}`
+	const output = `{"type":"function_call_output","call_id":"goal-call-4","output":[{"type":"input_text","text":"{\"outcome\":\"applied\",\"reconciledObjective\":\"Preserve sapphire\"}"}]}`
 	if err := goalProductAmendmentOutput(decode(`{"input":[` + output + `]}`)["input"], amended); err != nil {
 		t.Fatal("correlated MCP output was not observed", err)
 	}

@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/aither64/dev-workspace/portal/internal/session"
-	"github.com/aither64/dev-workspace/portal/internal/turnretry"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -14,7 +12,10 @@ import (
 	"testing"
 
 	"github.com/aither64/codex-web/codex"
+	"github.com/aither64/dev-workspace/portal/internal/agentteams"
 	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
+	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/turnretry"
 	"github.com/aither64/dev-workspace/portal/internal/userstate"
 	"github.com/aither64/dev-workspace/portal/internal/workspacecodex"
 )
@@ -134,6 +135,109 @@ func TestGoalPolicyChangedDesiredStateNeverClearsPending(t *testing.T) {
 	}
 }
 
+func TestGoalPolicyExplicitRefreshKeepsChoiceAndRequiresACK(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprint(enabled), func(t *testing.T) {
+			f := newPlanDeliveryFixture(t)
+			installGoalBinding(t, f)
+			scope, err := workspacecodex.GoalPolicyScope(f.s.config.Workspace, "example", "thread-1", "thread-1", f.s.config.UserStateRoot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			store := userstate.GoalPolicyStore{Root: f.s.config.UserStateRoot, Workspace: f.s.config.Workspace}
+			if err := store.Save(userstate.GoalPolicy{Schema: 1, Scope: scope, Enabled: enabled}); err != nil {
+				t.Fatal(err)
+			}
+			// Use the normal immutable launch contract for an opted-in refresh.
+			pkg := t.TempDir()
+			f.s.config.HostProfile = filepath.Join(f.s.config.UserStateRoot, "refresh-profile")
+			if err := os.Symlink(pkg, f.s.config.HostProfile); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(pkg, "share/workspace-portal/runtime-contract.json")
+			if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(`{"workspaceReportingPolicy":4,"codexAutomaticGoals":1}`), 0600); err != nil {
+				t.Fatal(err)
+			}
+			plan, err := (agentteams.RegistrationPlan{}).WithWorkspaceReporting(pkg, f.s.config.UserStateRoot, f.s.config.Workspace, f.s.config.HostProfile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			marker := map[string]any{"schema": 1, "workspace": map[string]any{"name": f.s.config.WorkspaceName, "root": f.s.config.Workspace},
+				"launch": map[string]any{"package_root": pkg, "codex_path": "/native", "policy": 1, "digest": strings.Repeat("a", 64), "argv": plan.Argv, "storage": map[string]any{"home": "/home", "sqlite": "/sqlite", "logs": "/logs"}, "required_native_child_threads": 0}}
+			data, _ := json.Marshal(marker)
+			f.s.config.RegistrationMarker = filepath.Join(pkg, "registration.json")
+			if err := os.WriteFile(f.s.config.RegistrationMarker, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			client := &policyCheckpointClient{planDeliveryClient: f.client}
+			f.s.config.Codex = client
+			no := false
+			change := &goalPolicyRequest{Enabled: &enabled, ExpectedEnabled: &enabled, ExpectedPending: &no}
+			current := codexproviders.ResolvedBinding{ThreadID: scope.Thread, Key: codexproviders.BindingKey{Slug: scope.Slug, RootThreadID: scope.Root}}
+			if err := f.s.applyGoalPolicyChange(context.Background(), current, codex.ThreadPolicy{}, change); err != nil || client.calls != 0 {
+				t.Fatal("ordinary same-choice save lost its no-op", err, client.calls)
+			}
+			change.Refresh = true
+			client.checkpoint = func() error {
+				p, err := store.Load(scope)
+				if err != nil || !p.Pending || p.Enabled != enabled {
+					t.Fatal("refresh changed preference or skipped checkpoint", p, err)
+				}
+				return errors.New("overlay acknowledgement lost")
+			}
+			if err := f.s.applyGoalPolicyChange(context.Background(), current, codex.ThreadPolicy{}, change); err == nil || client.calls != 1 {
+				t.Fatal("unknown refresh marked effective", err)
+			}
+			p, _ := store.Load(scope)
+			if !p.Pending || p.Enabled != enabled {
+				t.Fatal("refresh lost saved choice", p)
+			}
+			if err := f.s.applyGoalPolicyChange(context.Background(), current, codex.ThreadPolicy{}, change); !errors.Is(err, errGoalPolicyChanged) {
+				t.Fatal("stale refresh replayed", err)
+			}
+			yes := true
+			change.ExpectedPending = &yes
+			client.checkpoint = func() error { return nil }
+			if err := f.s.applyGoalPolicyChange(context.Background(), current, codex.ThreadPolicy{}, change); err != nil {
+				t.Fatal(err)
+			}
+			p, _ = store.Load(scope)
+			if p.Pending || p.Enabled != enabled || client.calls != 2 {
+				t.Fatal("acknowledged refresh did not settle", p, client.calls)
+			}
+			different := !enabled
+			change.Enabled, change.ExpectedPending = &different, &no
+			if err := f.s.applyGoalPolicyChange(context.Background(), current, codex.ThreadPolicy{}, change); !errors.Is(err, errGoalPolicyChanged) || client.calls != 2 {
+				t.Fatal("refresh toggled authorization", err)
+			}
+		})
+	}
+}
+
+func TestGoalPolicyRefreshAbsentPreferenceRemainsDefaultOff(t *testing.T) {
+	f := newPlanDeliveryFixture(t)
+	installGoalBinding(t, f)
+	scope, err := workspacecodex.GoalPolicyScope(f.s.config.Workspace, "example", "thread-1", "thread-1", f.s.config.UserStateRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &policyCheckpointClient{planDeliveryClient: f.client, checkpoint: func() error { return nil }}
+	f.s.config.Codex = client
+	no := false
+	change := &goalPolicyRequest{Enabled: &no, ExpectedEnabled: &no, ExpectedPending: &no}
+	current := codexproviders.ResolvedBinding{ThreadID: scope.Thread, Key: codexproviders.BindingKey{Slug: scope.Slug, RootThreadID: scope.Root}}
+	if err := f.s.applyGoalPolicyChange(context.Background(), current, codex.ThreadPolicy{}, change); err != nil || client.calls != 0 {
+		t.Fatal(err, client.calls)
+	}
+	p, err := (userstate.GoalPolicyStore{Root: f.s.config.UserStateRoot, Workspace: f.s.config.Workspace}).Load(scope)
+	if err != nil || p.Schema != 0 || p.Enabled || p.Pending {
+		t.Fatal("default-off read wrote a preference", p, err)
+	}
+}
+
 type heldPolicyRefreshClient struct {
 	*currentInstructionRecordingCodex
 	goalCalls      int
@@ -230,7 +334,7 @@ func testGoalPolicyHeldRetry(t *testing.T, unmarked bool) {
 	}
 	no, yes := false, true
 	completed := false
-	if err := s.reconcileCurrentLeadInstructions(context.Background(), "example", "thread-1", func() { completed = true }, &goalPolicyRequest{Enabled: &no, ExpectedEnabled: &no, ExpectedPending: &yes}); err != nil {
+	if err := s.reconcileCurrentLeadInstructions(context.Background(), "example", "thread-1", func() { completed = true }, &goalPolicyRequest{Enabled: &no, ExpectedEnabled: &no, ExpectedPending: &yes, Refresh: true}); err != nil {
 		t.Fatal(err)
 	}
 	after, err := recovery.Load("example")
@@ -240,5 +344,18 @@ func testGoalPolicyHeldRetry(t *testing.T, unmarked bool) {
 	p, err := store.Load(scope)
 	if err != nil || p.Pending || p.Enabled || !completed || client.goalCalls != 1 || client.calls != 0 {
 		t.Fatal("explicit policy checkpoint did not settle independently", p, err, client.goalCalls, client.calls)
+	}
+}
+
+func TestGoalPolicyRefreshRejectsInvalidHTTPShape(t *testing.T) {
+	f := newPlanDeliveryFixture(t)
+	for _, key := range []string{"refresh", "Refresh"} {
+		for _, value := range []string{`null`, `"true"`, `1`, `{}`, `[]`} {
+			body := `{"enabled":true,"expectedEnabled":true,"expectedPending":false,"` + key + `":` + value + `}`
+			response := retryRequest(f.s, context.Background(), "POST", "/api/sessions/example/goal-policy", body)
+			if response.Code != 400 {
+				t.Fatalf("invalid %s %s: %d %s", key, value, response.Code, response.Body.String())
+			}
+		}
 	}
 }

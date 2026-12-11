@@ -3,6 +3,7 @@ package workspacecodex
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/aither64/codex-web/codex"
@@ -14,10 +15,14 @@ type objectiveFixture struct {
 	writes      []codex.GoalSetParams
 	writeError  error
 	beforeWrite func()
+	beforeRead  func(int)
 }
 
 func (f *objectiveFixture) GetGoal(context.Context, string) (*codex.Goal, error) {
 	f.reads++
+	if f.beforeRead != nil {
+		f.beforeRead(f.reads)
+	}
 	if f.goal == nil {
 		return nil, nil
 	}
@@ -41,10 +46,15 @@ func objectiveGoal() *codex.Goal {
 	return &codex.Goal{ThreadID: "native", Objective: "Original task", Status: codex.GoalActive, TokenBudget: &budget, TokensUsed: 300, TimeUsedSeconds: 10, CreatedAt: 10, UpdatedAt: 11}
 }
 
+func reconcileRequest(goal *codex.Goal, action, objective string) GoalReconciliation {
+	return GoalReconciliation{Action: action, ExpectedObjective: goal.Objective, ExpectedCreatedAt: goal.CreatedAt, ExpectedStatus: goal.Status, Objective: objective}
+}
+
 func TestGoalMaintenanceDoesNotUndoConcurrentPauseOrResetAccounting(t *testing.T) {
 	f := &objectiveFixture{goal: objectiveGoal()}
 	f.beforeWrite = func() { f.goal.Status = codex.GoalPaused }
-	result, err := MaintainGoalObjective(context.Background(), f, "native", "Task with follow-up bug", func() error { return nil })
+	reconciled, err := MaintainGoalObjective(context.Background(), f, "native", reconcileRequest(f.goal, "extend", "Task with follow-up bug"), func() error { return nil })
+	result := reconciled.Goal
 	if err != nil || len(f.writes) != 1 || result.Status != codex.GoalPaused || result.TokensUsed != 300 || result.TimeUsedSeconds != 10 || result.CreatedAt != 10 || result.TokenBudget == nil || *result.TokenBudget != 900 {
 		t.Fatalf("amendment changed status/accounting: %+v %v", result, err)
 	}
@@ -54,13 +64,17 @@ func TestGoalMaintenanceRejectsInactiveAndDisabledScopes(t *testing.T) {
 	for _, status := range []codex.GoalStatus{codex.GoalPaused, codex.GoalBlocked, codex.GoalUsageLimited, codex.GoalBudgetLimited, codex.GoalComplete} {
 		f := &objectiveFixture{goal: objectiveGoal()}
 		f.goal.Status = status
-		if _, err := MaintainGoalObjective(context.Background(), f, "native", "Follow-up", func() error { return nil }); err == nil || len(f.writes) != 0 {
+		request := reconcileRequest(f.goal, "extend", "Follow-up")
+		if status == codex.GoalComplete {
+			request.ExpectedStatus = codex.GoalActive // Completion cannot silently become a proposal.
+		}
+		if _, err := MaintainGoalObjective(context.Background(), f, "native", request, func() error { return nil }); err == nil || len(f.writes) != 0 {
 			t.Fatalf("inactive goal was amended: %s %v", status, err)
 		}
 	}
 	f := &objectiveFixture{goal: objectiveGoal()}
 	checks := 0
-	_, err := MaintainGoalObjective(context.Background(), f, "native", "Follow-up", func() error {
+	_, err := MaintainGoalObjective(context.Background(), f, "native", reconcileRequest(f.goal, "extend", "Follow-up"), func() error {
 		checks++
 		if checks == 2 {
 			return errors.New("setting disabled after read")
@@ -74,8 +88,117 @@ func TestGoalMaintenanceRejectsInactiveAndDisabledScopes(t *testing.T) {
 
 func TestGoalMaintenanceUnknownWriteOnlyReadsCurrentState(t *testing.T) {
 	f := &objectiveFixture{goal: objectiveGoal(), writeError: codex.ErrGoalOutcomeUnknown}
-	result, err := MaintainGoalObjective(context.Background(), f, "native", "Follow-up", func() error { return nil })
-	if !errors.Is(err, codex.ErrGoalOutcomeUnknown) || len(f.writes) != 1 || f.reads != 2 || result.Objective != "Follow-up" {
+	result, err := MaintainGoalObjective(context.Background(), f, "native", reconcileRequest(f.goal, "revise", "Follow-up"), func() error { return nil })
+	if !errors.Is(err, codex.ErrGoalOutcomeUnknown) || len(f.writes) != 1 || f.reads != 3 || result.Goal.Objective != "Follow-up" || result.Outcome != "" {
 		t.Fatalf("unknown write was retried or called success: writes=%d reads=%d result=%+v err=%v", len(f.writes), f.reads, result, err)
+	}
+}
+
+func TestGoalMaintenanceReconcilesActiveAndCompletedFollowups(t *testing.T) {
+	for _, status := range []codex.GoalStatus{codex.GoalActive, codex.GoalComplete} {
+		for _, action := range []string{"extend", "revise"} {
+			t.Run(string(status)+"/"+action, func(t *testing.T) {
+				f := &objectiveFixture{goal: objectiveGoal()}
+				f.goal.Status = status
+				before := *f.goal
+				request := reconcileRequest(f.goal, action, "  Add keyboard support.  ")
+				result, err := MaintainGoalObjective(context.Background(), f, "native", request, func() error { return nil })
+				want := "Add keyboard support."
+				if action == "extend" {
+					want = before.Objective + goalExtensionDelimiter + want
+				}
+				if err != nil || result.ReconciledObjective != want || f.reads != 2 {
+					t.Fatal(result, err, f.reads)
+				}
+				if status == codex.GoalComplete {
+					if result.Outcome != "successor_proposal" || len(f.writes) != 0 || result.Goal != before || *f.goal != before {
+						t.Fatal("proposal changed completed native state", result, f.writes)
+					}
+				} else if result.Outcome != "applied" || len(f.writes) != 1 || result.Goal.Objective != want {
+					t.Fatal("active reconciliation not applied", result, f.writes)
+				}
+			})
+		}
+	}
+}
+
+func TestGoalMaintenanceSameRevisionDoesNotWriteOrProposeWork(t *testing.T) {
+	for _, status := range []codex.GoalStatus{codex.GoalActive, codex.GoalComplete} {
+		f := &objectiveFixture{goal: objectiveGoal()}
+		f.goal.Status = status
+		result, err := MaintainGoalObjective(context.Background(), f, "native", reconcileRequest(f.goal, "revise", f.goal.Objective), func() error { return nil })
+		if err != nil || result.Outcome != "unchanged" || len(f.writes) != 0 || f.reads != 2 {
+			t.Fatal(result, err, f.writes)
+		}
+	}
+}
+
+func TestGoalMaintenanceStaleObjectiveCreationOrStatusNeverWrites(t *testing.T) {
+	for _, when := range []int{1, 2} {
+		for _, field := range []string{"objective", "createdAt", "status"} {
+			f := &objectiveFixture{goal: objectiveGoal()}
+			request := reconcileRequest(f.goal, "extend", "Follow-up")
+			checks := 0
+			result, err := MaintainGoalObjective(context.Background(), f, "native", request, func() error {
+				checks++
+				if checks == when {
+					switch field {
+					case "objective":
+						f.goal.Objective = "Current user correction"
+					case "createdAt":
+						f.goal.CreatedAt++
+					case "status":
+						f.goal.Status = codex.GoalComplete
+					}
+				}
+				return nil
+			})
+			if !errors.Is(err, ErrGoalReconciliationConflict) || len(f.writes) != 0 || result.Goal != *f.goal || result.Outcome != "" {
+				t.Fatal("stale goal accepted or freshest goal omitted", when, field, result, err)
+			}
+		}
+	}
+	// An expected completed goal must not become an active amendment after a race.
+	f := &objectiveFixture{goal: objectiveGoal()}
+	f.goal.Status = codex.GoalComplete
+	request := reconcileRequest(f.goal, "extend", "Next part")
+	f.beforeRead = func(n int) {
+		if n == 2 {
+			f.goal.Status = codex.GoalActive
+		}
+	}
+	if result, err := MaintainGoalObjective(context.Background(), f, "native", request, func() error { return nil }); !errors.Is(err, ErrGoalReconciliationConflict) || len(f.writes) != 0 || result.Outcome != "" {
+		t.Fatal("completed proposal became an active write", result, err)
+	}
+}
+
+func TestGoalMaintenanceAllowsAccountingAndBudgetDrift(t *testing.T) {
+	f := &objectiveFixture{goal: objectiveGoal()}
+	request := reconcileRequest(f.goal, "extend", "Follow-up")
+	f.beforeRead = func(n int) {
+		if n == 2 {
+			f.goal.TokensUsed++
+			f.goal.TimeUsedSeconds++
+			f.goal.UpdatedAt++
+			budget := int64(950)
+			f.goal.TokenBudget = &budget
+		}
+	}
+	result, err := MaintainGoalObjective(context.Background(), f, "native", request, func() error { return nil })
+	if err != nil || len(f.writes) != 1 || result.Goal.TokensUsed != 301 || *result.Goal.TokenBudget != 950 || f.writes[0].TokenBudget.Present || f.writes[0].Status != nil {
+		t.Fatal("accounting drift became a conflict or was overwritten", result, err)
+	}
+}
+
+func TestGoalMaintenanceRejectsWholeObjectiveOverflowAndMissingGoal(t *testing.T) {
+	f := &objectiveFixture{goal: objectiveGoal()}
+	f.goal.Objective = strings.Repeat("界", 3999)
+	if _, err := MaintainGoalObjective(context.Background(), f, "native", reconcileRequest(f.goal, "extend", "More"), func() error { return nil }); err == nil || len(f.writes) != 0 || len([]rune(f.goal.Objective)) != 3999 {
+		t.Fatal("overflow truncated or dropped existing scope", err)
+	}
+	request := reconcileRequest(f.goal, "revise", "Explicit replacement")
+	f.goal = nil
+	if _, err := MaintainGoalObjective(context.Background(), f, "native", request, func() error { return nil }); err == nil || len(f.writes) != 0 {
+		t.Fatal("missing goal acquired a mutation", err)
 	}
 }
