@@ -411,7 +411,10 @@ let
   ) cfg.firewall.sourceRanges;
 in
 {
-  imports = [ ./pi-runtime-host.nix ];
+  imports = [
+    ./pi-runtime-host.nix
+    ./snajpagent-runtime-host.nix
+  ];
 
   options.services.dev-workspaces = {
     enable = lib.mkEnableOption "the shared host substrate for development workspaces";
