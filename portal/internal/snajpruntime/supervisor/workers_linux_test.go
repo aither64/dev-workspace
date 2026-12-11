@@ -1,0 +1,270 @@
+//go:build linux
+
+package supervisor
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"golang.org/x/sys/unix"
+)
+
+const (
+	startID  = "b7f85f08-230d-4c7f-9f4d-5205c6e8ed72"
+	resumeID = "0c665334-5e1e-4e15-ab71-81222be8e2a2"
+	laterID  = "08d09502-fff9-453a-ae95-e4557a2eb9f9"
+)
+
+func workerFixture(t *testing.T) (WorkerScope, WorkerRequest, string) {
+	t.Helper()
+	launch, descriptor := launchFixture(t)
+	host := Observation{Version: protocolVersion, Descriptor: descriptor, Digest: launch.Digest,
+		InvocationID: launch.InvocationID, PID: os.Getpid()}
+	if err := host.identifyProcess(); err != nil {
+		t.Fatal(err)
+	}
+	scope := WorkerScope{Host: host, InstanceDirectory: launch.InstanceDirectory,
+		Executable:    "/nix/store/" + strings.Repeat("d", 32) + "-snajpagent/bin/snajpagent",
+		AuthDirectory: filepath.Join(descriptor.Workspace, "auth"), Environment: []string{"LANG=C.UTF-8"}}
+	directory := filepath.Join(scope.InstanceDirectory, "members", "lead")
+	for _, dir := range []string{filepath.Join(directory, "dotdir"), scope.AuthDirectory} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	config := []byte("[agent]\nmodel = none\n")
+	if err := os.WriteFile(filepath.Join(directory, "config.ini"), config, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return scope, WorkerRequest{ID: startID, Member: "lead", Action: WorkerStart, Name: "test owner",
+		WorkingDirectory: descriptor.Workspace, ConfigDigest: sumHex(config)}, directory
+}
+
+func workerIdentity(scope WorkerScope) ownerlaunch.Owner {
+	return ownerlaunch.Owner{SessionID: strings.Repeat("a", 32), InstanceID: strings.Repeat("b", 32),
+		PID: 1, StartTicks: 1, BootID: scope.Host.BootID}
+}
+
+func resumeWorker(prior WorkerRequest, id string, owner ownerlaunch.Owner) WorkerRequest {
+	return WorkerRequest{ID: id, Action: WorkerResume, Member: prior.Member, SessionID: owner.SessionID,
+		ConfigDigest: prior.ConfigDigest, WorkingDirectory: prior.WorkingDirectory, PreviousRequestID: prior.ID}
+}
+
+func prohibitVerify(t *testing.T) func(context.Context, string, string, ownerlaunch.Owner) error {
+	t.Helper()
+	return func(context.Context, string, string, ownerlaunch.Owner) error {
+		t.Error("unexpected passive native probe")
+		return ErrIdentity
+	}
+}
+
+func TestWorkerLaunchPersistsBeforeNativeEffectsAndFencesResume(t *testing.T) {
+	scope, request, directory := workerFixture(t)
+	if _, err := InspectWorker(scope, "lead"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("passive inspect created a record: %v", err)
+	}
+	expected := workerIdentity(scope)
+	calls := 0
+	start := func(_ context.Context, native ownerlaunch.Request) (ownerlaunch.Owner, error) {
+		calls++
+		saved, err := InspectWorker(scope, request.Member)
+		if err != nil || saved.State != WorkerPending {
+			t.Fatalf("native start preceded committed intent: %+v, %v", saved, err)
+		}
+		if native.ConfigPath != configSnapshot(directory, saved.RequestID) || native.AuthDirectory != scope.AuthDirectory ||
+			native.Dotdir != filepath.Join(directory, "dotdir") || native.WorkingDirectory != request.WorkingDirectory {
+			t.Fatalf("wrong native launch binding: %+v", native)
+		}
+		config, err := os.ReadFile(native.ConfigPath)
+		if err != nil || sumHex(config) != request.ConfigDigest {
+			t.Fatalf("wrong captured config: %v", err)
+		}
+		if saved.RequestID == request.ID && (native.Name != request.Name || native.SessionID != "") {
+			t.Fatal("named start used resume arguments")
+		}
+		if saved.RequestID == resumeID && (native.Name != "" || native.SessionID != expected.SessionID) {
+			t.Fatal("resume lost the exact native ID")
+		}
+		return expected, nil
+	}
+	verify := prohibitVerify(t)
+	ready, err := launchWorker(t.Context(), scope, request, start, verify)
+	if err != nil || ready.State != WorkerReady || ready.Owner != expected || calls != 1 {
+		t.Fatalf("start returned %+v (%d native calls), %v", ready, calls, err)
+	}
+	if again, err := launchWorker(t.Context(), scope, request, start, verify); err != nil || again != ready || calls != 1 {
+		t.Fatalf("identical retry returned %+v (%d native calls), %v", again, calls, err)
+	}
+	changed := request
+	changed.Name += " changed"
+	if _, err := launchWorker(t.Context(), scope, changed, start, verify); !errors.Is(err, ErrWorkerConflict) {
+		t.Fatalf("changed same-ID request returned %v", err)
+	}
+	resume := resumeWorker(request, resumeID, expected)
+	wrong := resume
+	wrong.SessionID = strings.Repeat("c", 32)
+	if _, err := launchWorker(t.Context(), scope, wrong, start, verify); !errors.Is(err, ErrWorkerConflict) {
+		t.Fatalf("resume of another native session returned %v", err)
+	}
+	previous := expected
+	expected.InstanceID = strings.Repeat("d", 32)
+	if result, err := launchWorker(t.Context(), scope, resume, start, verify); err != nil ||
+		result.Owner != expected || result.PreviousOwner != previous || calls != 2 {
+		t.Fatalf("exact resume returned %+v (%d native calls), %v", result, calls, err)
+	}
+	if _, err := launchWorker(t.Context(), scope, request, start, verify); !errors.Is(err, ErrWorkerConflict) {
+		t.Fatalf("old start retry returned %v", err)
+	}
+	attempt, err := InspectWorker(scope, "lead")
+	if err != nil || attempt.RequestID != resume.ID || attempt.Owner != expected || calls != 2 {
+		t.Fatalf("wrong passive current receipt: %+v, %v", attempt, err)
+	}
+}
+
+func TestWorkerUnknownReconcilesOnlyExactOriginalOwner(t *testing.T) {
+	scope, request, directory := workerFixture(t)
+	expected := workerIdentity(scope)
+	starts := 0
+	start := func(context.Context, ownerlaunch.Request) (ownerlaunch.Owner, error) {
+		starts++
+		return expected, ownerlaunch.ErrUncertain
+	}
+	verified := 0
+	permit := false
+	verify := func(_ context.Context, dotdir, executable string, original ownerlaunch.Owner) error {
+		verified++
+		if original != expected || executable != scope.Executable || dotdir != filepath.Join(directory, "dotdir") {
+			t.Fatalf("reconciliation inspected a different owner: %+v", original)
+		}
+		if !permit {
+			return ErrIdentity
+		}
+		return nil
+	}
+	result, err := launchWorker(t.Context(), scope, request, start, verify)
+	if result.State != WorkerUnknown || !errors.Is(err, ErrWorkerHeld) || starts != 1 || verified != 0 {
+		t.Fatalf("uncertain result %+v, %v", result, err)
+	}
+	if receipt, err := InspectWorker(scope, "lead"); err != nil || receipt != result || verified != 0 {
+		t.Fatalf("passive inspect tried to settle the launch: %+v, %v", receipt, err)
+	}
+	other := request
+	other.ID = laterID
+	if _, err := launchWorker(t.Context(), scope, other, start, verify); !errors.Is(err, ErrWorkerHeld) || starts != 1 || verified != 0 {
+		t.Fatalf("replacement of unknown request returned %v", err)
+	}
+	if receipt, err := launchWorker(t.Context(), scope, request, start, verify); receipt != result || !errors.Is(err, ErrWorkerHeld) || verified != 1 {
+		t.Fatalf("different observed owner settled original request: %+v, %v", receipt, err)
+	}
+	permit = true
+	if receipt, err := launchWorker(t.Context(), scope, request, start, verify); receipt.State != WorkerReady ||
+		err != nil || starts != 1 || verified != 2 || receipt.Owner != expected {
+		t.Fatalf("original receipt failed to reconcile: %+v, %v", receipt, err)
+	}
+}
+
+func TestWorkerRefusalPartialIdentityAndFlockStayHeld(t *testing.T) {
+	for _, outcome := range []struct {
+		name  string
+		state WorkerState
+		err   error
+	}{
+		{"partial", WorkerUnknown, ownerlaunch.ErrUncertain},
+		{"refused", WorkerRefused, ownerlaunch.ErrOccupied},
+	} {
+		t.Run(outcome.name, func(t *testing.T) {
+			scope, request, directory := workerFixture(t)
+			lock, err := os.Open(directory)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lock.Close()
+			if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX); err != nil {
+				t.Fatal(err)
+			}
+			var starts atomic.Int32
+			start := func(context.Context, ownerlaunch.Request) (ownerlaunch.Owner, error) {
+				starts.Add(1)
+				return ownerlaunch.Owner{SessionID: strings.Repeat("a", 32)}, outcome.err
+			}
+			if _, err := launchWorker(t.Context(), scope, request, start, prohibitVerify(t)); !errors.Is(err, ErrWorkerHeld) || starts.Load() != 0 {
+				t.Fatalf("second writer returned %v", err)
+			}
+			if err := unix.Flock(int(lock.Fd()), unix.LOCK_UN); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if receipt, err := launchWorker(t.Context(), scope, request, start, prohibitVerify(t)); receipt.State != outcome.state ||
+					!errors.Is(err, ErrWorkerHeld) || starts.Load() != 1 {
+					t.Fatalf("held receipt %+v, %v", receipt, err)
+				}
+			}
+		})
+	}
+}
+
+func TestWorkerPathsAndPreparedConfigFailClosed(t *testing.T) {
+	scope, request, directory := workerFixture(t)
+	start := func(context.Context, ownerlaunch.Request) (ownerlaunch.Owner, error) {
+		t.Fatal("unadmitted worker launched")
+		return ownerlaunch.Owner{}, nil
+	}
+	for _, mutate := range []func(*WorkerRequest){
+		func(r *WorkerRequest) { r.Member = "../lead" },
+		func(r *WorkerRequest) { r.WorkingDirectory = filepath.Dir(r.WorkingDirectory) },
+		func(r *WorkerRequest) { r.ConfigDigest = strings.Repeat("e", 64) },
+	} {
+		candidate := request
+		mutate(&candidate)
+		if _, err := launchWorker(t.Context(), scope, candidate, start, prohibitVerify(t)); err == nil {
+			t.Fatal("mismatched paths or config were accepted")
+		}
+	}
+	if err := os.Remove(filepath.Join(directory, "config.ini")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(scope.AuthDirectory, "private"), filepath.Join(directory, "config.ini")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := launchWorker(t.Context(), scope, request, start, prohibitVerify(t)); err == nil {
+		t.Fatal("symlinked config was accepted")
+	}
+	if _, err := InspectWorker(scope, "lead"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("invalid admission created launch state, %v", err)
+	}
+}
+
+func TestInterruptedWorkerIntentRemainsHeld(t *testing.T) {
+	scope, request, directory := workerFixture(t)
+	binding, err := scope.binding()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeWorkerAttempt(directory, workerAttempt{
+		Schema: 1, Binding: binding, Request: request, State: WorkerPending,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := InspectWorker(scope, request.Member)
+	if err != nil || receipt.State != WorkerPending || receipt.RequestID != request.ID {
+		t.Fatalf("interrupted launch receipt %+v, %v", receipt, err)
+	}
+	restarted := scope
+	restarted.Host.InvocationID = strings.Repeat("9", 32)
+	if _, err := InspectWorker(restarted, request.Member); !errors.Is(err, ErrWorkerHeld) {
+		t.Fatalf("successor invocation accepted an untransferred receipt: %v", err)
+	}
+	start := func(context.Context, ownerlaunch.Request) (ownerlaunch.Owner, error) {
+		t.Fatal("interrupted request started again")
+		return ownerlaunch.Owner{}, nil
+	}
+	if result, err := launchWorker(t.Context(), scope, request, start, prohibitVerify(t)); result != receipt || !errors.Is(err, ErrWorkerHeld) {
+		t.Fatalf("retry of interrupted request returned %+v, %v", result, err)
+	}
+}

@@ -73,11 +73,16 @@ func TestPublicArgumentsAndWorkingRoot(t *testing.T) {
 	}) {
 		t.Fatalf("launch cwd=%q env=%q", cmd.Dir, cmd.Environ())
 	}
+	req.AuthDirectory = filepath.Join(req.WorkingDirectory, "workspace auth")
+	withAuth := append(slices.Clone(base), "--auth-dir", req.AuthDirectory)
+	if args := req.command().Args; !slices.Equal(args, append(slices.Clone(withAuth), "--name", req.Name)) {
+		t.Fatalf("start args with shared auth %q", args)
+	}
 	req.Name, req.SessionID = "", strings.Repeat("a", 32)
 	if err := req.validate(); err != nil {
 		t.Fatal(err)
 	}
-	if args := req.command().Args; !reflect.DeepEqual(args, append(base, "--resume", req.SessionID)) {
+	if args := req.command().Args; !slices.Equal(args, append(withAuth, "--resume", req.SessionID)) {
 		t.Fatalf("resume args %q", args)
 	}
 	for _, id := range []string{"a", strings.Repeat("A", 32), "../../another"} {
@@ -221,6 +226,12 @@ func TestPinnedNativeLaunchAttachResume(t *testing.T) {
 		t.Skip("requires the pinned native fixture binary")
 	}
 	req := makeRequest(t, binary)
+	if os.Getenv("SNAJP_OWNERLAUNCH_FIXTURE_SHARED_AUTH") == "1" {
+		req.AuthDirectory = filepath.Join(t.TempDir(), "workspace auth")
+		if err := os.Mkdir(req.AuthDirectory, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
 	req.Environment = []string{"LANG=C.UTF-8"}
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
@@ -231,6 +242,9 @@ func TestPinnedNativeLaunchAttachResume(t *testing.T) {
 	t.Cleanup(func() { cleanupNativeOwner(t, owner) })
 	if !nativeID(owner.SessionID) || !nativeID(owner.InstanceID) || owner.PID <= 0 || owner.StartTicks == 0 || owner.BootID == "" {
 		t.Fatalf("incomplete launched identity: %+v", owner)
+	}
+	if err := VerifyDetached(ctx, req.Dotdir, req.Executable, owner); err != nil {
+		t.Fatalf("verify original detached owner: %v", err)
 	}
 	req.Name, req.SessionID = "", owner.SessionID
 	if _, err := Launch(ctx, req); !errors.Is(err, ErrOccupied) {
@@ -247,6 +261,12 @@ func TestPinnedNativeLaunchAttachResume(t *testing.T) {
 	t.Cleanup(func() { cleanupNativeOwner(t, resumed) })
 	if resumed.SessionID != owner.SessionID || resumed.InstanceID == owner.InstanceID || resumed.BootID != owner.BootID {
 		t.Fatalf("unexpected resumed owner %+v after %+v", resumed, owner)
+	}
+	if err := VerifyDetached(ctx, req.Dotdir, req.Executable, owner); err == nil {
+		t.Fatal("resumed owner matched the prior launch identity")
+	}
+	if err := VerifyDetached(ctx, req.Dotdir, req.Executable, resumed); err != nil {
+		t.Fatalf("verify resumed detached owner: %v", err)
 	}
 	verifyNativeAttach(t, ctx, dir, req, resumed)
 }

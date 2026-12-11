@@ -10,12 +10,49 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"golang.org/x/sys/unix"
 )
+
+// VerifyDetached checks an already-identified native owner without acquiring a
+// controller or starting a process. It never adopts a different live owner.
+func VerifyDetached(ctx context.Context, dotdir, executable string, expected Owner) error {
+	if !nativeID(expected.SessionID) || !nativeID(expected.InstanceID) ||
+		expected.PID <= 0 || expected.StartTicks == 0 || expected.BootID == "" {
+		return errors.New("native owner reconciliation requires a complete identity")
+	}
+	boot, err := currentBootID()
+	if err != nil {
+		return err
+	}
+	if boot != expected.BootID {
+		return errors.New("native owner boot identity changed")
+	}
+	observed, attached, err := observe(ctx, filepath.Join(dotdir, "sessions"), expected.SessionID, boot)
+	if err != nil {
+		return err
+	}
+	if observed != expected || attached {
+		return errors.New("native owner does not match the detached launch witness")
+	}
+	return observed.verifyExecutable(executable)
+}
+
+func currentBootID() (string, error) {
+	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		return "", fmt.Errorf("read current boot identity: %w", err)
+	}
+	bootID := strings.TrimSpace(string(boot))
+	if bootID == "" {
+		return "", errors.New("current boot identity is empty")
+	}
+	return bootID, nil
+}
 
 func openPrivateDir(path string) (*os.File, error) {
 	file, err := os.OpenFile(path, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
