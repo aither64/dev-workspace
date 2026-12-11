@@ -50,23 +50,23 @@ type BackendBindingStore struct{ Root, Workspace string }
 // Load is the Pi-compatible reader used by existing operational paths. A
 // different backend holds those paths even when LoadRetained can decode it.
 func (s BackendBindingStore) Load(slug string) (BackendBinding, error) {
-	return s.load(slug, false)
+	return s.load(slug, false, nil)
 }
 
 // LoadRetained reads session-backends/<full workspace SHA256>/<slug>.json for
 // passive inspection. It never writes state. Only genuine absence wraps
 // ErrNotBound. A decoded record alone does not grant any backend capability.
 func (s BackendBindingStore) LoadRetained(slug string) (BackendBinding, error) {
-	return s.load(slug, true)
+	return s.load(slug, true, nil)
 }
 
-func (s BackendBindingStore) load(slug string, retained bool) (BackendBinding, error) {
+func (s BackendBindingStore) load(slug string, retained bool, identity *bindingFileIdentity) (BackendBinding, error) {
 	if !backendCanonicalPath(s.Root) || !backendCanonicalPath(s.Workspace) || !backendSlug(slug) {
 		return BackendBinding{}, errors.New("invalid backend binding scope")
 	}
 	digest := sha256.Sum256([]byte(s.Workspace))
 	directory := filepath.Join(s.Root, "session-backends", hex.EncodeToString(digest[:]))
-	data, err := readBackendRecord(directory, slug+".json")
+	data, err := readBackendRecordIdentity(directory, slug+".json", identity)
 	if err != nil {
 		return BackendBinding{}, err
 	}
@@ -176,6 +176,14 @@ func backendMember(value string) bool {
 }
 
 func readBackendRecord(directory, name string) ([]byte, error) {
+	return readBackendRecordIdentity(directory, name, nil)
+}
+
+type bindingFileIdentity struct {
+	device, inode uint64
+}
+
+func readBackendRecordIdentity(directory, name string, identity *bindingFileIdentity) ([]byte, error) {
 	directoryFD, err := openAuthorityDirectory(directory)
 	if err != nil {
 		return nil, backendReadError(err)
@@ -200,6 +208,9 @@ func readBackendRecord(directory, name string) ([]byte, error) {
 	}
 	if len(data) > authorityMaxSize {
 		return nil, errors.New("backend record exceeds 64 KiB")
+	}
+	if identity != nil {
+		*identity = bindingFileIdentity{device: uint64(stat.Dev), inode: uint64(stat.Ino)}
 	}
 	return data, nil
 }

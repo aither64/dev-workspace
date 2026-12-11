@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/piruntime"
@@ -32,13 +33,8 @@ func (s BackendBindingStore) Create(ctx context.Context, binding BackendBinding)
 	if err := binding.Validate(s.Workspace, binding.Slug); err != nil {
 		return BackendBinding{}, err
 	}
-	if binding.Revision != 1 || binding.State != "creating" {
-		return BackendBinding{}, agentbackend.ErrBindingConflict
-	}
-	for _, conversation := range binding.Conversations {
-		if conversation.State != "creating" || conversation.NativeID != "" {
-			return BackendBinding{}, agentbackend.ErrBindingConflict
-		}
+	if err := validateBindingReservation(binding); err != nil {
+		return BackendBinding{}, err
 	}
 	return s.publish(ctx, binding.Slug, func(current *BackendBinding) (BackendBinding, error) {
 		if current != nil && !reflect.DeepEqual(*current, binding) {
@@ -46,6 +42,18 @@ func (s BackendBindingStore) Create(ctx context.Context, binding BackendBinding)
 		}
 		return binding, nil
 	})
+}
+
+func validateBindingReservation(binding BackendBinding) error {
+	if binding.Revision != 1 || binding.State != "creating" {
+		return agentbackend.ErrBindingConflict
+	}
+	for _, conversation := range binding.Conversations {
+		if conversation.State != "creating" || conversation.NativeID != "" {
+			return agentbackend.ErrBindingConflict
+		}
+	}
+	return nil
 }
 
 // CompareAndSwap only advances the reserved Pi conversations toward ready. The
@@ -56,21 +64,25 @@ func (s BackendBindingStore) CompareAndSwap(ctx context.Context, expected uint64
 		return BackendBinding{}, err
 	}
 	return s.publish(ctx, next.Slug, func(current *BackendBinding) (BackendBinding, error) {
-		if current == nil || expected == 0 || expected == math.MaxUint64 || current.Revision != expected || next.Revision != expected+1 ||
-			!current.sameBindingOwner(next) ||
-			len(current.Conversations) != len(next.Conversations) || (current.State == "ready" && next.State != "ready") {
-			return BackendBinding{}, agentbackend.ErrBindingConflict
-		}
-		for index, previous := range current.Conversations {
-			updated := next.Conversations[index]
-			if previous.Address != updated.Address || previous.Incarnation != updated.Incarnation ||
-				(previous.NativeID != "" && previous.NativeID != updated.NativeID) ||
-				(previous.State == "ready" && updated != previous) {
-				return BackendBinding{}, agentbackend.ErrBindingConflict
-			}
-		}
-		return next, nil
+		return next, validateBindingAdvance(current, expected, next)
 	})
+}
+
+func validateBindingAdvance(current *BackendBinding, expected uint64, next BackendBinding) error {
+	if current == nil || expected == 0 || expected == math.MaxUint64 || current.Revision != expected || next.Revision != expected+1 ||
+		!current.sameBindingOwner(next) || len(current.Conversations) != len(next.Conversations) ||
+		(current.State == "ready" && next.State != "ready") {
+		return agentbackend.ErrBindingConflict
+	}
+	for index, previous := range current.Conversations {
+		updated := next.Conversations[index]
+		if previous.Address != updated.Address || previous.Incarnation != updated.Incarnation ||
+			(previous.NativeID != "" && previous.NativeID != updated.NativeID) ||
+			(previous.State == "ready" && updated != previous) {
+			return agentbackend.ErrBindingConflict
+		}
+	}
+	return nil
 }
 
 // AppendReserved is an explicit Add CAS. Existing conversations are immutable;
@@ -98,7 +110,115 @@ func (b BackendBinding) sameBindingOwner(other BackendBinding) bool {
 		b.SessionIncarnation == other.SessionIncarnation && b.CreationReceiptID == other.CreationReceiptID
 }
 
+// SnajpagentBindingAdmission rechecks the exact registration and creation
+// receipt under locks already held by the calling controller. The controller
+// owns transition SH, destination creation EX and destination runtime EX for
+// the whole call, including after waits and on cold retry. The callback
+// reports verified evidence and does not provide or acquire those locks.
+type SnajpagentBindingAdmission func(context.Context, agentbackend.SessionRef, string) error
+
+// SnajpagentBindingSnapshot captures the validated binding and its file
+// identity at publication or replay. It carries no native invocation proof.
+type SnajpagentBindingSnapshot struct {
+	binding BackendBinding
+	file    bindingFileIdentity
+}
+
+func (s SnajpagentBindingSnapshot) Binding() BackendBinding {
+	binding := s.binding
+	binding.Conversations = slices.Clone(binding.Conversations)
+	return binding
+}
+
+// ReserveSnajpagent reserves the immutable creation receipt and its ordered
+// member slots. An exact replay returns the current binding, even if the
+// original owner already advanced it. Replay does not create a new revision.
+func (s BackendBindingStore) ReserveSnajpagent(ctx context.Context, binding BackendBinding, admit SnajpagentBindingAdmission) (SnajpagentBindingSnapshot, error) {
+	if err := s.validateSnajpagentPublication(binding); err != nil {
+		return SnajpagentBindingSnapshot{}, err
+	}
+	if err := validateBindingReservation(binding); err != nil {
+		return SnajpagentBindingSnapshot{}, err
+	}
+	if err := recheckSnajpagentAdmission(ctx, binding, admit); err != nil {
+		return SnajpagentBindingSnapshot{}, err
+	}
+	var file bindingFileIdentity
+	stored, err := s.publishBinding(ctx, binding.Slug, true, &file, func(current *BackendBinding, _ bindingFileIdentity) (BackendBinding, error) {
+		if current == nil {
+			binding.Conversations = slices.Clone(binding.Conversations)
+			return binding, nil
+		}
+		if !current.sameBindingOwner(binding) || !slices.EqualFunc(current.Conversations, binding.Conversations, func(a, b BackendConversation) bool {
+			return a.Address == b.Address && a.Incarnation == b.Incarnation
+		}) {
+			return BackendBinding{}, agentbackend.ErrBindingConflict
+		}
+		return *current, nil
+	})
+	return SnajpagentBindingSnapshot{stored, file}, err
+}
+
+// CompareAndSwapSnajpagent advances an exact snapshot of a reserved binding.
+// The controller must establish native ownership before assigning a native ID.
+// After an uncertain write, replay ReserveSnajpagent with the original receipt
+// and compare the returned binding before deciding whether to advance it.
+func (s BackendBindingStore) CompareAndSwapSnajpagent(ctx context.Context, expected SnajpagentBindingSnapshot, next BackendBinding, admit SnajpagentBindingAdmission) (SnajpagentBindingSnapshot, error) {
+	if err := s.validateSnajpagentPublication(next); err != nil {
+		return SnajpagentBindingSnapshot{}, err
+	}
+	if expected.binding.Workspace != next.Workspace || expected.binding.Slug != next.Slug {
+		return SnajpagentBindingSnapshot{}, agentbackend.ErrBindingConflict
+	}
+	if err := validateBindingAdvance(&expected.binding, expected.binding.Revision, next); err != nil {
+		return SnajpagentBindingSnapshot{}, err
+	}
+	if err := recheckSnajpagentAdmission(ctx, next, admit); err != nil {
+		return SnajpagentBindingSnapshot{}, err
+	}
+	var file bindingFileIdentity
+	stored, err := s.publishBinding(ctx, next.Slug, true, &file, func(current *BackendBinding, identity bindingFileIdentity) (BackendBinding, error) {
+		if current == nil || identity != expected.file || !reflect.DeepEqual(*current, expected.binding) {
+			return BackendBinding{}, agentbackend.ErrBindingConflict
+		}
+		next.Conversations = slices.Clone(next.Conversations)
+		return next, nil
+	})
+	return SnajpagentBindingSnapshot{stored, file}, err
+}
+
+func (s BackendBindingStore) validateSnajpagentPublication(binding BackendBinding) error {
+	if binding.Backend != snajpagentBindingKind {
+		return agentbackend.ErrUnsupportedBinding
+	}
+	if err := binding.validate(s.Workspace, binding.Slug, true); err != nil {
+		return err
+	}
+	if !isLowerHex(binding.CreationReceiptID, 64) {
+		return errors.New("snajpagent binding requires an exact creation receipt ID")
+	}
+	return nil
+}
+
+func recheckSnajpagentAdmission(ctx context.Context, binding BackendBinding, admit SnajpagentBindingAdmission) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if admit == nil {
+		return errors.New("snajpagent binding requires verified workspace creation admission")
+	}
+	return admit(ctx, agentbackend.SessionRef{
+		Workspace: binding.Workspace, Slug: binding.Slug, Incarnation: binding.SessionIncarnation,
+	}, binding.CreationReceiptID)
+}
+
 func (s BackendBindingStore) publish(ctx context.Context, slug string, change func(*BackendBinding) (BackendBinding, error)) (BackendBinding, error) {
+	return s.publishBinding(ctx, slug, false, nil, func(current *BackendBinding, _ bindingFileIdentity) (BackendBinding, error) {
+		return change(current)
+	})
+}
+
+func (s BackendBindingStore) publishBinding(ctx context.Context, slug string, retained bool, published *bindingFileIdentity, change func(*BackendBinding, bindingFileIdentity) (BackendBinding, error)) (BackendBinding, error) {
 	if err := ctx.Err(); err != nil {
 		return BackendBinding{}, err
 	}
@@ -115,23 +235,31 @@ func (s BackendBindingStore) publish(ctx context.Context, slug string, change fu
 	}
 	defer lock.Close()
 	var current *BackendBinding
-	loaded, err := s.Load(slug)
+	var identity bindingFileIdentity
+	var observed *bindingFileIdentity
+	if published != nil {
+		observed = &identity
+	}
+	loaded, err := s.load(slug, retained, observed)
 	if err == nil {
 		current = &loaded
 	} else if !errors.Is(err, agentbackend.ErrNotBound) {
 		return BackendBinding{}, err
 	}
-	next, err := change(current)
+	next, err := change(current, identity)
 	if err != nil {
 		return BackendBinding{}, err
 	}
 	if current != nil && reflect.DeepEqual(*current, next) {
+		if published != nil {
+			*published = identity
+		}
 		return *current, nil
 	}
 	if err := ctx.Err(); err != nil {
 		return BackendBinding{}, err
 	}
-	if err := writeBackendRecord(directory, slug+".json", next); err != nil {
+	if err := writeBackendRecordIdentity(directory, slug+".json", next, published); err != nil {
 		return BackendBinding{}, err
 	}
 	return next, nil
@@ -233,6 +361,10 @@ func PublishPiRuntimeUpgradeAuthority(directory string, binding BackendBinding, 
 }
 
 func writeBackendRecord(directory, name string, record any) error {
+	return writeBackendRecordIdentity(directory, name, record, nil)
+}
+
+func writeBackendRecordIdentity(directory, name string, record any, identity *bindingFileIdentity) error {
 	fd, err := openAuthorityDirectory(directory)
 	if err != nil {
 		return err
@@ -256,6 +388,13 @@ func writeBackendRecord(directory, name string, record any) error {
 	}
 	if err := file.Sync(); err != nil {
 		return err
+	}
+	if identity != nil {
+		var stat unix.Stat_t
+		if err := unix.Fstat(int(file.Fd()), &stat); err != nil {
+			return err
+		}
+		*identity = bindingFileIdentity{device: uint64(stat.Dev), inode: uint64(stat.Ino)}
 	}
 	if err := file.Close(); err != nil {
 		return err

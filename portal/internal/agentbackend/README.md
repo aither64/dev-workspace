@@ -275,9 +275,9 @@ A creating conversation cannot dispatch, whether its native ID is absent or
 already allocated. No reader advertises creation or execution support.
 
 This reader boundary preserves schema-1 Codex bytes, receipts and recovery.
-It supplies no writer, converter or migration. Pi creation and writes require
-the separate durable package/stale-wrapper fences and creation-receipt ordering;
-schema-2 reader refusal alone cannot prevent an older blind writer overwriting
+Pi creation and writes require the separate durable package/stale-wrapper
+fences and creation-receipt ordering.
+A schema-2 reader refusal alone cannot prevent an older blind writer overwriting
 runtime state. No live profile, lifecycle or native operation is needed to check
 this boundary. Run its disposable fixtures from the repository Nix environment:
 
@@ -294,7 +294,23 @@ guard refuse the explicit kind before Codex creation or attach and during the
 registered workspace's package inventory. No package capability is advertised
 for snajpagent retained recovery at this stage.
 
-Before enabling snajpagent binding publication, the owning lifecycle and
+The internal snajpagent reservation freezes the original 64-character
+hexadecimal creation receipt ID, the session incarnation and the ordered
+member slots. Replaying that exact reservation returns the current persisted
+binding, including any advancement. Advancing requires the exact snapshot,
+including the binding file's device and inode. A ready member keeps its
+original native ID.
+
+The creation controller owns the existing transition shared lock and the
+destination's creation and runtime exclusive locks for each reservation or
+advance. Its admission callback must recheck the selected package, exact
+registered workspace name and root, original creation receipt and lifecycle
+ownership under those locks, including on cold retry. The store acquires
+only the binding file lock and rewrites only the binding record. Native
+invocation identity, authority and generation stay with the runtime owner.
+The internal reservation has no production creation route at this stage.
+
+Before enabling snajpagent creation, the owning lifecycle and
 supervisor paths must verify exact receipt and runtime ownership. Package
 transitions need a target capability for preserving those records and a
 compatible recovery package. Keep retained snajpagent state discoverable

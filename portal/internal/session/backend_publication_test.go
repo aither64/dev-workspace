@@ -172,6 +172,137 @@ func TestRetainedSnajpagentBindingPublicationIsHeld(t *testing.T) {
 	}
 }
 
+func TestSnajpagentBindingReservationAndCAS(t *testing.T) {
+	ctx := context.Background()
+	store := BackendBindingStore{Root: t.TempDir(), Workspace: "/srv/workspace"}
+	reservation := snajpagentReservationFixture()
+	ref := agentbackend.SessionRef{Workspace: reservation.Workspace, Slug: reservation.Slug, Incarnation: reservation.SessionIncarnation}
+	admissions := 0
+	admit := func(_ context.Context, got agentbackend.SessionRef, receipt string) error {
+		if got != ref || receipt != reservation.CreationReceiptID {
+			t.Fatalf("admission received the wrong identity: %#v %q", got, receipt)
+		}
+		admissions++
+		return nil
+	}
+
+	first, err := store.ReserveSnajpagent(ctx, reservation, admit)
+	if err != nil || !reflect.DeepEqual(first.Binding(), reservation) || first.file.inode == 0 {
+		t.Fatalf("reserve: %#v, %v", first, err)
+	}
+	replay, err := store.ReserveSnajpagent(ctx, reservation, admit)
+	if err != nil || !reflect.DeepEqual(first, replay) {
+		t.Fatalf("exact replay: %#v, %v", replay, err)
+	}
+	differentMember := first.Binding()
+	differentMember.Conversations[1].Incarnation = strings.Repeat("e", 64)
+	if _, err := store.ReserveSnajpagent(ctx, differentMember, admit); !errors.Is(err, agentbackend.ErrBindingConflict) {
+		t.Fatalf("same receipt changed member: %v", err)
+	}
+
+	ready := first.Binding()
+	ready.State, ready.Revision = "ready", 2
+	ready.Conversations[0].State, ready.Conversations[0].NativeID = "ready", "native-lead"
+	for _, change := range []struct {
+		name string
+		edit func(*BackendBinding)
+		want error
+	}{
+		{"kind", func(b *BackendBinding) { b.Backend = agentbackend.Pi }, agentbackend.ErrUnsupportedBinding},
+		{"contract", func(b *BackendBinding) { b.BackendContract++ }, agentbackend.ErrUnsupportedBinding},
+		{"receipt", func(b *BackendBinding) { b.CreationReceiptID = strings.Repeat("e", 64) }, agentbackend.ErrBindingConflict},
+		{"incarnation", func(b *BackendBinding) { b.SessionIncarnation = strings.Repeat("e", 64) }, agentbackend.ErrBindingConflict},
+		{"member", func(b *BackendBinding) { b.Conversations[0].Incarnation = strings.Repeat("e", 64) }, agentbackend.ErrBindingConflict},
+	} {
+		t.Run(change.name, func(t *testing.T) {
+			next := ready
+			next.Conversations = append([]BackendConversation(nil), ready.Conversations...)
+			change.edit(&next)
+			if _, err := store.CompareAndSwapSnajpagent(ctx, first, next, admit); !errors.Is(err, change.want) {
+				t.Fatalf("changed identity reached CAS: %v", err)
+			}
+		})
+	}
+
+	// Replacement with the same decoded fields still invalidates an earlier
+	// observation. Replay reopens the currently retained file.
+	path := backendBindingPath(store.Root)
+	if err := writeBackendRecord(filepath.Dir(path), filepath.Base(path), reservation); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CompareAndSwapSnajpagent(ctx, first, ready, admit); !errors.Is(err, agentbackend.ErrBindingConflict) {
+		t.Fatalf("CAS adopted a replaced record: %v", err)
+	}
+	current, err := store.ReserveSnajpagent(ctx, reservation, admit)
+	if err != nil || current.file == first.file {
+		t.Fatalf("reopened replacement: %#v, %v", current, err)
+	}
+	committed, err := store.CompareAndSwapSnajpagent(ctx, current, ready, admit)
+	if err != nil || !reflect.DeepEqual(committed.Binding(), ready) || committed.file == current.file {
+		t.Fatalf("advance: %#v, %v", committed, err)
+	}
+	recovered, err := store.ReserveSnajpagent(ctx, reservation, admit)
+	if err != nil || !reflect.DeepEqual(committed, recovered) {
+		t.Fatalf("cold replay replaced an advanced session: %#v, %v", recovered, err)
+	}
+	if _, err := store.CompareAndSwapSnajpagent(ctx, current, ready, admit); !errors.Is(err, agentbackend.ErrBindingConflict) {
+		t.Fatalf("stale revision admitted: %v", err)
+	}
+	reassigned := recovered.Binding()
+	reassigned.Revision++
+	reassigned.Conversations[0].NativeID = "other-native-lead"
+	if _, err := store.CompareAndSwapSnajpagent(ctx, recovered, reassigned, admit); !errors.Is(err, agentbackend.ErrBindingConflict) {
+		t.Fatalf("native identity changed: %v", err)
+	}
+	if admissions != 8 {
+		t.Fatalf("expected fresh admission for each valid operation attempt, got %d", admissions)
+	}
+}
+
+func TestSnajpagentBindingReservationRefusesUnownedState(t *testing.T) {
+	ctx := context.Background()
+	store := BackendBindingStore{Root: t.TempDir(), Workspace: "/srv/workspace"}
+	reservation := snajpagentReservationFixture()
+	denied := errors.New("registration no longer exists")
+	reject := func(context.Context, agentbackend.SessionRef, string) error { return denied }
+	if _, err := store.ReserveSnajpagent(ctx, reservation, nil); err == nil {
+		t.Fatal("reserved without admission")
+	}
+	if _, err := store.ReserveSnajpagent(ctx, reservation, reject); !errors.Is(err, denied) {
+		t.Fatalf("reserved after a refused admission: %v", err)
+	}
+	entries, err := os.ReadDir(store.Root)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("refused admission wrote state: %v, %v", entries, err)
+	}
+
+	admit := func(context.Context, agentbackend.SessionRef, string) error { return nil }
+	path := backendBindingPath(store.Root)
+	pi := backendBindingFixture()
+	future := reservation
+	future.BackendContract++
+	for _, data := range [][]byte{backendJSON(t, pi), backendJSON(t, future), []byte(`{"schema":1}`)} {
+		backendWrite(t, path, data)
+		if _, err := store.ReserveSnajpagent(ctx, reservation, admit); err == nil {
+			t.Fatal("reserved over an incompatible record")
+		}
+		actual, err := os.ReadFile(path)
+		if err != nil || string(actual) != string(data) {
+			t.Fatalf("refused reservation changed bytes: %v", err)
+		}
+	}
+}
+
+func snajpagentReservationFixture() BackendBinding {
+	binding := backendBindingFixture()
+	binding.Backend, binding.State = "snajpagent", "creating"
+	binding.CreationReceiptID = strings.Repeat("d", 64)
+	for i := range binding.Conversations {
+		binding.Conversations[i].State, binding.Conversations[i].NativeID = "creating", ""
+	}
+	return binding
+}
+
 func TestBackendPublicationRefusesMalformedAndLegacyState(t *testing.T) {
 	store := BackendBindingStore{Root: t.TempDir(), Workspace: "/srv/workspace"}
 	reserved := backendBindingFixture()
