@@ -73,6 +73,10 @@ type questionBrowserCodex struct {
 var _ conversation.Client = (*questionBrowserCodex)(nil)
 var _ teamruntime.Client = (*questionBrowserCodex)(nil)
 
+func (client *questionBrowserCodex) ListQueue(ctx context.Context, thread string) ([]codex.QueueEntry, error) {
+	return client.browserContractCodex.ListQueue(ctx, thread)
+}
+
 func (client *questionBrowserCodex) VerifyThread(ctx context.Context, threadID, cwd string) error {
 	if threadID == "member-thread" {
 		return nil

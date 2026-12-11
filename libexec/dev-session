@@ -2377,7 +2377,11 @@ module DevSession
 		return invoke_team_command(slug, action:, archive_preparation_input:, preset:, role:, address:, access:, from:, to:, message:, message_id:, model:, effort:, source_slug:, source_root_thread:)
 	  end
 
-	  with_slug_lock(slug, wait: action == 'assign', wait_for_readers: action == 'add') do
+	  # Delivery preserves the runtime while the Go team operation lock owns
+	  # roster changes and message admission. Do not exclude portal readers for
+	  # the duration of a native send; lifecycle/provider changes still need EX.
+	  runtime_mode = action == 'assign' ? File::LOCK_SH : File::LOCK_EX
+	  with_slug_lock(slug, wait: action == 'assign', wait_for_readers: action == 'add', mode: runtime_mode) do
 		select_tmux_for_slug!(slug)
 		reject_conflicting_lifecycle_journal!(slug)
 		raise Error, "session is archived: #{slug}" unless path_exists?(work_dir(slug))
@@ -10325,7 +10329,7 @@ module DevSession
       end
     end
 
-    def with_slug_lock(slug, wait: false, wait_for_readers: false, diagnose_contention: false, &block)
+    def with_slug_lock(slug, wait: false, wait_for_readers: false, diagnose_contention: false, mode: File::LOCK_EX, &block)
       require_lock_session_backend!(slug)
       authority = load_session_authority(slug, required: false) if @authority_dir && !pi_lifecycle_lock_owner?(slug)
       path = session_lock_file(slug)
@@ -10334,13 +10338,14 @@ module DevSession
         "development session lock for #{slug}",
         wait: wait || lifecycle_access_wait?(slug) || (!@lifecycle_access && authority&.fetch('state', nil) == 'creating'),
         wait_for_readers:,
+        mode:,
         diagnose_contention:,
         on_wait: -> { lifecycle_access_waiting(slug) },
         busy_message: "another dev-session command is changing #{slug}"
       ) do |file|
         require_lock_session_backend!(slug)
         previous = @held_slug_lock
-        @held_slug_lock = { slug:, path:, file:, mode: File::LOCK_EX }
+        @held_slug_lock = { slug:, path:, file:, mode: }
         unless @env['DEV_WORKSPACE_PROVIDER_TERMINAL_SNAPSHOT']
           if @lifecycle_access
             require_lifecycle_provider_admission!(slug)

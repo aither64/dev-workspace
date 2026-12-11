@@ -855,9 +855,19 @@ func (store *Store) withOperationLock(ctx context.Context, slug string, run func
 	return run()
 }
 
-// LockOperation serializes a member conversation mutation with team commands.
-// The caller retains the lock across the App Server request and must release it.
+// LockOperation owns roster-changing commands and excludes every delivery/read.
 func (store *Store) LockOperation(ctx context.Context, slug string) (func(), error) {
+	return store.lockOperation(ctx, slug, unix.LOCK_EX)
+}
+
+// LockOperationShared preserves roster/binding authority without excluding
+// unrelated conversations. Runtime ownership still fences lifecycle/provider
+// writers; callers serialize native mutations separately by exact recipient.
+func (store *Store) LockOperationShared(ctx context.Context, slug string) (func(), error) {
+	return store.lockOperation(ctx, slug, unix.LOCK_SH)
+}
+
+func (store *Store) lockOperation(ctx context.Context, slug string, mode int) (func(), error) {
 	if ctx == nil || !session.ValidSlug(slug) {
 		return nil, errors.New("invalid team operation")
 	}
@@ -867,7 +877,21 @@ func (store *Store) LockOperation(ctx context.Context, slug string) (func(), err
 	if err := os.Chmod(store.directory, 0o700); err != nil {
 		return nil, err
 	}
-	lock, err := os.OpenFile(store.operationLockPath(slug), os.O_CREATE|os.O_RDWR, 0o600)
+	return lockTeamFile(ctx, store.operationLockPath(slug), mode)
+}
+
+// LockConversation serializes CLI and portal mutations for one native target,
+// including same-ID receipt recovery. Acquire after runtime -> team ownership.
+func (store *Store) LockConversation(ctx context.Context, slug, thread string) (func(), error) {
+	if ctx == nil || !session.ValidSlug(slug) || strings.TrimSpace(thread) == "" {
+		return nil, errors.New("invalid team conversation")
+	}
+	digest := sha256.Sum256([]byte(thread))
+	return lockTeamFile(ctx, filepath.Join(store.directory, slug+".conversation-"+hex.EncodeToString(digest[:])+".lock"), unix.LOCK_EX)
+}
+
+func lockTeamFile(ctx context.Context, path string, mode int) (func(), error) {
+	lock, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
 	}
@@ -878,7 +902,7 @@ func (store *Store) LockOperation(ctx context.Context, slug string) (func(), err
 			lock.Close()
 			return nil, err
 		}
-		err = unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+		err = unix.Flock(int(lock.Fd()), mode|unix.LOCK_NB)
 		if err == nil {
 			return func() {
 				_ = unix.Flock(int(lock.Fd()), unix.LOCK_UN)
@@ -1178,6 +1202,7 @@ type Client interface {
 	ListThreads(context.Context, codex.ThreadListOptions) ([]codex.ThreadMetadata, *string, error)
 	LoadedThreadIDs(context.Context) ([]string, error)
 	ReadThreadMetadata(context.Context, string, bool) (codex.ThreadMetadata, error)
+	ListQueue(context.Context, string) ([]codex.QueueEntry, error)
 	ProveArchivedThread(context.Context, string, string, string) (workspacecodex.ArchiveState, error)
 	ProveArchivedRootThread(context.Context, string, string) (workspacecodex.ArchiveState, error)
 	RequireRootArchiveReady(context.Context, string, string) (workspacecodex.ArchiveState, error)
@@ -3175,27 +3200,76 @@ func (service Service) Assign(ctx context.Context, slug, rootThreadID, from, to,
 	if !messageIDPattern.MatchString(messageID) {
 		return codex.SendReceipt{}, errors.New("assignment requires a stable lowercase UUID or 32-hex message ID")
 	}
-	var receipt codex.SendReceipt
-	err := service.Store.withOperationLock(ctx, slug, func() error {
-		var sendErr error
-		receipt, sendErr = service.assignLocked(ctx, slug, rootThreadID, from, to, message, model, effort, messageID)
-		return sendErr
-	})
-	return receipt, err
-}
-
-func (service Service) assignLocked(ctx context.Context, slug, rootThreadID, from, to, message, model, effort, messageID string) (codex.SendReceipt, error) {
-	roster, err := service.Store.Load(slug, rootThreadID)
+	// Snapshot authority under the normal operation lock, but do not retain
+	// team-wide exclusion while inspecting an unrelated recipient's native
+	// thread/queue. A cold or unhealthy member must not stall root activity.
+	var snapshot assignmentTarget
+	unlock, err := service.Store.LockOperationShared(ctx, slug)
 	if err != nil {
 		return codex.SendReceipt{}, err
 	}
+	snapshot, err = service.assignmentTarget(slug, rootThreadID, from, to, message)
+	unlock()
+	if err != nil {
+		return codex.SendReceipt{}, err
+	}
+	materialized, err := service.inspectAssignmentTarget(ctx, slug, rootThreadID, to, snapshot)
+	if err != nil {
+		return codex.SendReceipt{}, err
+	}
+	// Only genuine legacy fresh-member replacement can change the roster.
+	// Never upgrade SH in place or send a known current binding into recovery.
+	lock := service.Store.LockOperationShared
+	if to != "lead" && snapshot.member.ProjectID != "" && !materialized && snapshot.currentBinding == nil {
+		lock = service.Store.LockOperation
+	}
+	unlock, err = lock(ctx, slug)
+	if err != nil {
+		return codex.SendReceipt{}, err
+	}
+	defer unlock()
+	current, err := service.assignmentTarget(slug, rootThreadID, from, to, message)
+	if err != nil {
+		return codex.SendReceipt{}, err
+	}
+	if !reflect.DeepEqual(current, snapshot) {
+		return codex.SendReceipt{}, errors.New("assignment authority changed during recipient inspection")
+	}
+	// Stable sends hold team SH and only their own recipient's EX. A native
+	// stall after preflight cannot exclude another conversation's activity,
+	// queue reconciliation or send. Roster/provider writers remain fenced.
+	bounded, cancel := context.WithTimeout(ctx, assignmentTimeout)
+	defer cancel()
+	release, err := service.Store.LockConversation(bounded, slug, current.thread)
+	if err != nil {
+		return codex.SendReceipt{}, err
+	}
+	defer release()
+	return service.assignLocked(bounded, slug, rootThreadID, from, to, message, model, effort, messageID, current, materialized)
+}
+
+const assignmentTimeout = 10 * time.Second
+
+type assignmentTarget struct {
+	roster         *Roster
+	member         Member
+	thread         string
+	currentBinding *codexproviders.ResolvedBinding
+}
+
+// Only local authority reads belong here; callers hold team operation ownership.
+func (service Service) assignmentTarget(slug, rootThreadID, from, to, message string) (assignmentTarget, error) {
+	roster, err := service.Store.Load(slug, rootThreadID)
+	if err != nil {
+		return assignmentTarget{}, err
+	}
 	if service.ExpectedReporterThread != "" {
 		if from == "lead" || to != "lead" {
-			return codex.SendReceipt{}, errors.New("report identity requires a member-to-lead assignment")
+			return assignmentTarget{}, errors.New("report identity requires a member-to-lead assignment")
 		}
 		reporter, err := service.Store.ResolveReporter(service.ExpectedReporterThread)
 		if err != nil || reporter.Slug != slug || reporter.RootThreadID != rootThreadID || reporter.Member.Address != from {
-			return codex.SendReceipt{}, errors.New("report caller or lead changed before delivery")
+			return assignmentTarget{}, errors.New("report caller or lead changed before delivery")
 		}
 	}
 	if from != "lead" {
@@ -3207,7 +3281,7 @@ func (service Service) assignLocked(ctx context.Context, slug, rootThreadID, fro
 			}
 		}
 		if !found {
-			return codex.SendReceipt{}, errors.New("sender is not an active member of this team")
+			return assignmentTarget{}, errors.New("sender is not an active member of this team")
 		}
 	}
 	var target *Member
@@ -3222,7 +3296,7 @@ func (service Service) assignLocked(ctx context.Context, slug, rootThreadID, fro
 		}
 	}
 	if target == nil || target.State != "ready" {
-		return codex.SendReceipt{}, errors.New("team member is unavailable")
+		return assignmentTarget{}, errors.New("team member is unavailable")
 	}
 	// The roster remains the origin/policy identity. Only this execution target
 	// changes, and a known binding never enters legacy fresh-member replacement.
@@ -3231,28 +3305,57 @@ func (service Service) assignLocked(ctx context.Context, slug, rootThreadID, fro
 	if summary, findErr := session.Find(service.Store.workspace, slug); findErr == nil && summary.Codex.BindingSchema >= 3 {
 		resolved, err := service.Store.ResolveConversation(slug, rootThreadID, to, target.Thread)
 		if err != nil {
-			return codex.SendReceipt{}, err
+			return assignmentTarget{}, err
 		}
 		targetThread = resolved.ThreadID
 		currentBinding = &resolved
 	} else if findErr != nil && !errors.Is(findErr, os.ErrNotExist) {
-		return codex.SendReceipt{}, findErr
+		return assignmentTarget{}, findErr
 	}
 	if strings.TrimSpace(message) == "" {
-		return codex.SendReceipt{}, errors.New("assignment is empty")
+		return assignmentTarget{}, errors.New("assignment is empty")
 	}
+	if target.RetireIntent == "remove" {
+		return assignmentTarget{}, errors.New("member removal is pending")
+	}
+	return assignmentTarget{roster: roster, member: *target, thread: targetThread, currentBinding: currentBinding}, nil
+}
+
+func (service Service) inspectAssignmentTarget(ctx context.Context, slug, root, to string, target assignmentTarget) (bool, error) {
+	// A durable legacy replacement may have deleted its predecessor already.
+	// Reconcile it under team EX using the original project/deletion proofs;
+	// queue liveness of that old thread cannot admit or refuse the retry.
+	if to != "lead" && target.member.ProjectID != "" && target.member.RetireIntent == "replace" && target.currentBinding == nil {
+		return false, nil
+	}
+	bounded, cancel := context.WithTimeout(ctx, assignmentTimeout)
+	defer cancel()
+	materialized := false
+	if to != "lead" && target.member.ProjectID != "" && target.member.RetireIntent != "replace" {
+		var err error
+		materialized, err = service.memberThreadMaterialized(bounded, slug, root, target.member, target.thread, filepath.Join(service.Store.workspace, "work", slug))
+		if err != nil {
+			return false, fmt.Errorf("inspect %s thread: %w", to, err)
+		}
+	}
+	// In particular, zero turns alone must not send an unhealthy legacy
+	// recipient into fresh-member recovery while holding team-wide exclusion.
+	// This read does not reserve a message, consume a queue or grant authority.
+	if _, err := service.Client.ListQueue(bounded, target.thread); err != nil {
+		return false, fmt.Errorf("inspect %s queue: %w", to, err)
+	}
+	return materialized, nil
+}
+
+func (service Service) assignLocked(ctx context.Context, slug, rootThreadID, from, to, message, model, effort, messageID string, prepared assignmentTarget, materialized bool) (codex.SendReceipt, error) {
+	target := &prepared.member
+	targetThread, currentBinding := prepared.thread, prepared.currentBinding
+	var err error
 	if to != "lead" && target.ProjectID != "" {
 		if target.RetireIntent == "remove" {
 			return codex.SendReceipt{}, errors.New("member removal is pending")
 		}
 		cwd := filepath.Join(service.Store.workspace, "work", slug)
-		materialized := false
-		if target.RetireIntent != "replace" {
-			materialized, err = service.memberThreadMaterialized(ctx, slug, rootThreadID, *target, targetThread, cwd)
-			if err != nil {
-				return codex.SendReceipt{}, fmt.Errorf("inspect %s thread: %w", to, err)
-			}
-		}
 		if !materialized {
 			if currentBinding != nil {
 				return codex.SendReceipt{}, errors.New("current bound member is not materialized")

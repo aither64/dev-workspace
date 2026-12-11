@@ -4298,6 +4298,12 @@ func (s *Server) requireOrdinaryRetainedMutation(ctx context.Context, summary *s
 }
 
 func (s *Server) requireOrdinaryRetainedMutationExceptPrepared(ctx context.Context, summary *session.Summary, prepared *workspacecodex.PreparedSend) error {
+	return s.requireOrdinaryRetainedMutationProof(ctx, summary, prepared, false)
+}
+
+// A cold root send already holds runtime EX, team ownership and recipient EX.
+// Keep the full fresh proof without trying to upgrade its held team SH to EX.
+func (s *Server) requireOrdinaryRetainedMutationProof(ctx context.Context, summary *session.Summary, prepared *workspacecodex.PreparedSend, teamLocked bool) error {
 	if err := s.requireProviderAdmission(summary.Slug); err != nil {
 		return err
 	}
@@ -4327,7 +4333,9 @@ func (s *Server) requireOrdinaryRetainedMutationExceptPrepared(ctx context.Conte
 		return err
 	}
 	var observation teamruntime.Observation
-	if prepared != nil {
+	if prepared != nil && teamLocked {
+		observation, err = service.ObserveRetainedExceptPreparedRootLocked(ctx, summary.Slug, summary.Codex.ThreadID, identity, *prepared)
+	} else if prepared != nil {
 		observation, err = service.ObserveRetainedExceptPreparedRoot(ctx, summary.Slug, summary.Codex.ThreadID, identity, *prepared)
 	} else {
 		observation, err = service.ObserveRetained(ctx, summary.Slug, summary.Codex.ThreadID, identity)
@@ -4465,7 +4473,7 @@ func (s *Server) resolveConversationOnce(
 		if err != nil {
 			return conversation.Target{}, err
 		}
-		unlock, err := store.LockOperation(ctx, slug)
+		unlock, err := store.LockOperationShared(ctx, slug)
 		if err != nil {
 			return conversation.Target{}, err
 		}
@@ -4563,20 +4571,33 @@ func (s *Server) resolveConversationOnce(
 	}
 	conversationClient := conversation.Client(s.config.Codex)
 	threadID := summary.Codex.ThreadID
-	if summary.Codex.BindingSchema >= 3 && address == "" {
+	// Native mutations share roster ownership, and serialize only their own
+	// recipient below. Settings can update retained member/lead authority and
+	// keep team EX. Roster/lifecycle/provider writers retain their exclusions.
+	lockTeam := func(store *teamruntime.Store) (func(), error) {
+		if request.Operation == "settings" {
+			return store.LockOperation(ctx, slug)
+		}
+		return store.LockOperationShared(ctx, slug)
+	}
+	if request.Mutation && address == "" {
 		store, err := teamruntime.NewStore(s.config.UserStateRoot, s.config.Workspace)
 		if err != nil {
 			return conversation.Target{}, err
 		}
-		if request.Mutation {
-			unlock, err := store.LockOperation(ctx, slug)
-			if err != nil {
-				return conversation.Target{}, err
-			}
-			releases = append(releases, unlock)
-			if err := s.requireCurrentHostProfileFor(slug); err != nil {
-				return conversation.Target{}, err
-			}
+		unlock, err := lockTeam(store)
+		if err != nil {
+			return conversation.Target{}, err
+		}
+		releases = append(releases, unlock)
+		if err := s.requireCurrentHostProfileFor(slug); err != nil {
+			return conversation.Target{}, err
+		}
+	}
+	if summary.Codex.BindingSchema >= 3 && address == "" {
+		store, err := teamruntime.NewStore(s.config.UserStateRoot, s.config.Workspace)
+		if err != nil {
+			return conversation.Target{}, err
 		}
 		resolve := store.ResolveHistoryConversation
 		if request.Mutation || request.Operation == "activity" {
@@ -4588,24 +4609,13 @@ func (s *Server) resolveConversationOnce(
 		}
 		threadID = current.ThreadID
 	}
-	if address == "" && summary.Codex.BindingSchema < 3 && (request.Operation == "automatic-retry" || request.Operation == "retry/stop" || request.Operation == "retry/now") {
-		service, err := s.teamService(summary.Slug)
-		if err != nil {
-			return conversation.Target{}, err
-		}
-		unlock, err := service.Store.LockOperation(ctx, slug)
-		if err != nil {
-			return conversation.Target{}, err
-		}
-		releases = append(releases, unlock)
-	}
 	if address != "" {
 		service, serviceErr := s.teamService(summary.Slug)
 		if serviceErr != nil {
 			return conversation.Target{}, serviceErr
 		}
 		if request.Mutation {
-			unlock, lockErr := service.Store.LockOperation(ctx, slug)
+			unlock, lockErr := lockTeam(service.Store)
 			if lockErr != nil {
 				return conversation.Target{}, lockErr
 			}
@@ -4645,6 +4655,17 @@ func (s *Server) resolveConversationOnce(
 			}
 		}
 	}
+	if request.Mutation {
+		store, err := teamruntime.NewStore(s.config.UserStateRoot, s.config.Workspace)
+		if err != nil {
+			return conversation.Target{}, err
+		}
+		unlock, err := store.LockConversation(ctx, slug, threadID)
+		if err != nil {
+			return conversation.Target{}, err
+		}
+		releases = append(releases, unlock)
+	}
 	held := s.recoveryHeld(slug, threadID)
 	if request.Mutation && held && !coldAdmission && (request.Operation == "message" || request.Operation == "settings" || request.Operation == "queue/start") {
 		return conversation.Target{}, errors.New("execution permission changed while waiting; retry the same request")
@@ -4655,7 +4676,8 @@ func (s *Server) resolveConversationOnce(
 		} else {
 			capabilities = conversation.Capabilities{Read: true, Settings: true}
 		}
-		coldClient := recoveryConversationClient{Client: conversationClient, server: s, slug: slug, root: summary.Codex.ThreadID, thread: threadID, address: address}
+		coldClient := recoveryConversationClient{Client: conversationClient, server: s, slug: slug, root: summary.Codex.ThreadID, thread: threadID, address: address,
+			retainedTeamLocked: request.Mutation && coldAdmission && address == ""}
 		if _, ok := conversationClient.(conversation.TranscriptPageReader); ok {
 			conversationClient = recoveryPagedConversationClient{coldClient}
 		} else {

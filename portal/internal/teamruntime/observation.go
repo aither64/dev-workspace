@@ -143,14 +143,29 @@ func (store *Store) retainedObservationRoutes(slug, root string, roster *Roster)
 // It proves the current roster, project, persistence and unknown-writer state;
 // it neither adopts a discovered root nor supplies creation provenance.
 func (service Service) ObserveRetained(ctx context.Context, slug, rootThreadID, identity string) (Observation, error) {
-	return service.observeRetained(ctx, slug, rootThreadID, identity, nil)
+	return service.observeRetained(ctx, slug, rootThreadID, identity, nil, false)
 }
 
 func (service Service) ObserveRetainedExceptPreparedRoot(ctx context.Context, slug, rootThreadID, identity string, prepared workspacecodex.PreparedSend) (Observation, error) {
-	return service.observeRetained(ctx, slug, rootThreadID, identity, &prepared)
+	return service.observeRetained(ctx, slug, rootThreadID, identity, &prepared, false)
 }
 
-func (service Service) observeRetained(ctx context.Context, slug, rootThreadID, identity string, prepared *workspacecodex.PreparedSend) (Observation, error) {
+// ObserveRetainedExceptPreparedRootLocked retains every ordinary observation
+// check but does not reacquire team operation ownership. The caller must hold
+// the session runtime EX and this team's operation SH or EX throughout, plus
+// the exact root recipient EX through its original input receipt. This is only
+// for explicit cold delivery already admitted under those locks.
+func (service Service) ObserveRetainedExceptPreparedRootLocked(ctx context.Context, slug, rootThreadID, identity string, prepared workspacecodex.PreparedSend) (Observation, error) {
+	if ctx == nil || !session.ValidSlug(slug) {
+		return Observation{}, errors.New("invalid retained observation admission")
+	}
+	if err := ctx.Err(); err != nil {
+		return Observation{}, err
+	}
+	return service.observeRetained(ctx, slug, rootThreadID, identity, &prepared, true)
+}
+
+func (service Service) observeRetained(ctx context.Context, slug, rootThreadID, identity string, prepared *workspacecodex.PreparedSend, teamLocked bool) (Observation, error) {
 	if service.Store == nil || service.Client == nil {
 		return Observation{}, errors.New("retained observation runtime is unavailable")
 	}
@@ -169,7 +184,7 @@ func (service Service) observeRetained(ctx context.Context, slug, rootThreadID, 
 		details.Stage = stage
 		result.Failure = &details
 	}
-	err := service.Store.withOperationLock(ctx, slug, func() error {
+	observe := func() error {
 		load := func() (*Roster, error) {
 			roster, err := service.Store.Load(slug, rootThreadID)
 			if errors.Is(err, os.ErrNotExist) {
@@ -363,7 +378,13 @@ func (service Service) observeRetained(ctx context.Context, slug, rootThreadID, 
 		}
 		result.ActivityToken = retainedActivityToken(identities, result.Subjects)
 		return nil
-	})
+	}
+	var err error
+	if teamLocked {
+		err = observe()
+	} else {
+		err = service.Store.withOperationLock(ctx, slug, observe)
+	}
 	if err != nil {
 		markFailure(err)
 		code := "retained_set_unverified"

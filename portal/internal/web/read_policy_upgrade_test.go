@@ -267,6 +267,9 @@ func TestReadPolicyUpgradeRetainsPersistedSubmissions(t *testing.T) {
 								t.Fatal(err)
 							}
 						}
+						if kind == "assignment" && (len(c.queueReads) != 1 || c.queueReads[0] != thread) {
+							t.Fatal("assignment skipped its exact recipient queue preflight", c.queueReads)
+						}
 						if kind != "direct" {
 							if phase == "accepted" {
 								if len(c.sends) != 0 {

@@ -113,9 +113,10 @@ func coldWorkReason(work string) string {
 
 func unsentRecovery(err error) error { return &codex.MessageNotSentError{Err: err, Retryable: false} }
 
-// The resolver holds transition SH, Runtime EX, and (for a member) roster EX
-// through this method and its receipt. Native managed-pane admission is read
-// under that fence; raw operator clients are outside the managed contract.
+// The HTTP resolver holds transition SH, runtime EX, team SH and the exact
+// recipient EX through this method and its receipt. Native managed-pane
+// admission is read under that fence; raw operator clients are outside the
+// managed contract. Direct callers retain their ordinary observation lock.
 func (c recoveryConversationClient) sendCold(ctx context.Context, text, id, action, requestedMode string) (codex.SendReceipt, error) {
 	s := c.server
 	client, ok := s.config.Codex.(recoveryInputClient)
@@ -196,7 +197,7 @@ func (c recoveryConversationClient) sendCold(ctx context.Context, text, id, acti
 	checkIdentity := s.requireRetainedInputIdentity
 	if c.address == "" {
 		checkIdentity = func(ctx context.Context, summary *session.Summary) error {
-			return s.requireOrdinaryRetainedMutationExceptPrepared(ctx, summary, &workspacecodex.PreparedSend{Text: text, ID: id, Action: action, Options: options})
+			return s.requireOrdinaryRetainedMutationProof(ctx, summary, &workspacecodex.PreparedSend{Text: text, ID: id, Action: action, Options: options}, c.retainedTeamLocked)
 		}
 	}
 	if err := checkIdentity(ctx, summary); err != nil {

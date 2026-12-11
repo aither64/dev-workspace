@@ -22,13 +22,16 @@ import (
 	"github.com/aither64/codex-web/codex"
 	"github.com/aither64/codex-web/conversation"
 	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/workspacecodex"
 )
 
 const retainedInputID = "00000000-0000-4000-8000-000000000091"
 
 func (f *planDeliveryFixture) messageRequest(retry bool) *httptest.ResponseRecorder {
 	body, _ := json.Marshal(map[string]any{"message": "manual message", "clientUserMessageId": retainedInputID, "retry": retry})
-	r := httptest.NewRequest(http.MethodPost, "/api/sessions/example/message", strings.NewReader(string(body)))
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	r := httptest.NewRequest(http.MethodPost, "/api/sessions/example/message", strings.NewReader(string(body))).WithContext(ctx)
 	r.Header.Set("Origin", f.s.config.BaseURL)
 	r.Header.Set("Content-Type", "application/json")
 	out := httptest.NewRecorder()
@@ -181,6 +184,36 @@ func TestRetainedOpenInputHTTPKeepsExactOriginal(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A held-lock proof still uses the real native admission, including exact
+// prepared-input exclusion. Unknown observation must not grant Send permission.
+type retainedInputUnknownProofClient struct {
+	*planDeliveryClient
+	proofs int
+}
+
+func (c *retainedInputUnknownProofClient) ObserveThreadIdentityExceptPreparedSend(context.Context, string, string, string, workspacecodex.ArchiveState, workspacecodex.PreparedSend) (workspacecodex.ThreadObservation, error) {
+	c.proofs++
+	return workspacecodex.ThreadObservation{}, errors.New("synthetic retained proof unavailable")
+}
+
+func TestRetainedOpenInputHeldTeamProofStillRefusesUnknown(t *testing.T) {
+	f := newPlanDeliveryFixture(t)
+	prepareOpenHeldInput(t, f, "complete")
+	client := &retainedInputUnknownProofClient{planDeliveryClient: f.client}
+	f.s.config.Codex = client
+	for range 2 {
+		out := f.messageRequest(true)
+		if out.Code != http.StatusServiceUnavailable || !strings.Contains(out.Body.String(), `"code":"message_not_sent"`) {
+			t.Fatal("unknown retained proof allowed input", out.Code, out.Body.String())
+		}
+	}
+	f.wire.mu.Lock()
+	defer f.wire.mu.Unlock()
+	if client.proofs != 2 || f.wire.starts != 0 || f.wire.queues != 0 || f.wire.resumes != 0 || !f.s.recoveryHeld("example", "thread-1") {
+		t.Fatal("failed proof changed original input or released execution", client.proofs, f.wire.starts, f.wire.queues, f.wire.resumes)
 	}
 }
 

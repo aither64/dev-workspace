@@ -189,7 +189,8 @@ func TestProgressDesignLearningResolvesMistakenConcern(t *testing.T) {
 	if err := s.stepProgressObserver(context.Background(), summary, now.Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
-	if len(c.sends) != 2 || c.sends[1].thread != summary.Codex.ThreadID {
+	if len(c.sends) != 2 || c.sends[1].thread != summary.Codex.ThreadID ||
+		len(c.queueReads) != 1 || c.queueReads[0] != summary.Codex.ThreadID {
 		t.Fatal("concern notice was not delivered to lead", c.sends)
 	}
 	for _, text := range []string{"current phase and evidence", "necessary design or checks should continue", "Progress response design-stall:"} {

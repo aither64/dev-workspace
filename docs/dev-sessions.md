@@ -614,10 +614,19 @@ dev-session team add api-token-rotation implementer --model gpt-6-sol --effort x
 dev-session team assign api-token-rotation --to implementer0 --message 'Implement the approved plan.'
 ```
 
-In a Codex session, a team assignment waits for existing runtime readers and
-exclusive operations to finish before sending the message. After acquiring the
-lock it rechecks the session, lifecycle and recipient identity. A completed
-provider switch can therefore finish before the assignment resolves its route;
+In a Codex session, a team assignment shares runtime and team ownership with
+conversation reads and sends to other recipients. Native sends to the same
+recipient remain serialized, including receipt recovery. Lifecycle and provider
+changes, roster changes and member settings retain exclusive ownership. A stalled
+member therefore does not exclude the lead's activity, queue reconciliation or
+message admission.
+
+Assignment readiness reads run outside team exclusion with a ten-second limit.
+Delivery revalidates the exact roster and current recipient binding under the
+team lock. Only legacy fresh-member replacement takes team-exclusive ownership;
+a known bound member cannot enter that recovery path. Dispatch also has a
+ten-second limit and preserves its original receipt or uncertain-outcome error.
+A completed provider switch can finish before the assignment resolves its route;
 an archived or changed session still refuses delivery. If delivery is refused or
 cannot be confirmed, retry with the same message ID and exact text.
 

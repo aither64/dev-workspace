@@ -767,6 +767,7 @@ type recoveryConversationClient struct {
 	conversation.Client
 	server                      *Server
 	slug, root, thread, address string
+	retainedTeamLocked          bool // Minted only by the cold HTTP resolver.
 }
 
 type recoveryPagedConversationClient struct{ recoveryConversationClient }

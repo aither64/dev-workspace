@@ -56,6 +56,8 @@ type progressTestClient struct {
 	*workspacecodex.Client
 	transcripts  map[string]codex.Transcript
 	sends        []progressSend
+	queueReads   []string
+	queueError   error
 	interrupts   []string
 	cwd, rollout string
 	unknown      bool
@@ -90,6 +92,21 @@ func (c *progressTestClient) ReadThreadPage(ctx context.Context, thread, _ strin
 func (c *progressTestClient) ReadRecentThread(ctx context.Context, thread string) (codex.Transcript, error) {
 	return c.ReadThread(ctx, thread)
 }
+
+// The fixture owns native transcripts and sends, including their empty queues.
+// Keep Assign's readiness read in that same synthetic backend; only submission
+// option/receipt storage uses the embedded real client.
+func (c *progressTestClient) ListQueue(ctx context.Context, thread string) ([]codex.QueueEntry, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := c.VerifyThread(ctx, thread, c.cwd); err != nil {
+		return nil, err
+	}
+	c.queueReads = append(c.queueReads, thread)
+	return nil, c.queueError
+}
+
 func (c *progressTestClient) CompactAcceptedSendOptions(string) error { return nil }
 func (c *progressTestClient) SendWithOptions(_ context.Context, thread, message, id, _ string, opts codex.TurnOptions) (codex.SendReceipt, error) {
 	c.sends = append(c.sends, progressSend{thread, id, message, opts})
@@ -352,8 +369,34 @@ func TestProgressConcernsEscalateAndCaptureLeadResponse(t *testing.T) {
 		}
 	}
 	state, _ := s.progressStore().Load("thread-1")
-	if !state.Warning() || state.Concern.Response == "" || len(c.sends) != 4 || c.sends[1].thread != "thread-1" {
+	if !state.Warning() || state.Concern.Response == "" || len(c.sends) != 4 || c.sends[1].thread != "thread-1" ||
+		len(c.queueReads) != 2 || c.queueReads[0] != "thread-1" || c.queueReads[1] != "thread-1" {
 		t.Fatal("unresolved concern did not challenge again", state, c.sends)
+	}
+}
+
+func TestProgressConcernQueueFailureRetainsOriginalNotice(t *testing.T) {
+	s, c, summary, now := progressFixture(t)
+	ctx := context.Background()
+	if err := s.stepProgressObserver(ctx, summary, now); err != nil {
+		t.Fatal(err)
+	}
+	progressComplete(c, `{"status":"concern","key":"scope","summary":"Review the requested scope.","recommendation":"Check the original request."}`)
+	c.queueError = errors.New("synthetic lead queue unavailable")
+	if err := s.stepProgressObserver(ctx, summary, now.Add(time.Minute)); !errors.Is(err, c.queueError) {
+		t.Fatal("unavailable recipient queue did not refuse concern delivery", err)
+	}
+	before, err := s.progressStore().Load(summary.Codex.ThreadID)
+	if err != nil || before.Notice == nil || before.Notice.ID == "" || len(c.sends) != 1 {
+		t.Fatal("queue refusal lost the original notice or dispatched it", before, c.sends, err)
+	}
+	c.queueError = nil
+	if err := s.stepProgressObserver(ctx, summary, now.Add(2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	after, err := s.progressStore().Load(summary.Codex.ThreadID)
+	if err != nil || after.Notice != nil || len(c.sends) != 2 || c.sends[1].id != before.Notice.ID || c.sends[1].message != "Team assignment from "+before.Notice.Address+" to lead:\n\n"+before.Notice.Message {
+		t.Fatal("concern retry changed its receipt identity or original message", before, after, c.sends, err)
 	}
 }
 func TestProgressUnknownSendReconcilesWithoutReplacement(t *testing.T) {

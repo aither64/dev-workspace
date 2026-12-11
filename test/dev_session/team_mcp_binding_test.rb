@@ -111,17 +111,42 @@ class DevSessionTest < Minitest::Test
     assert_equal(1, recorder.calls.length)
   end
 
-  def test_assignment_waits_for_shared_access_before_forwarding_exact_message
+  def test_assignment_keeps_portal_readers_available_during_native_delivery
     with_workspace do |workspace|
       slug = 'member-report'
       capture = RecordingCapture.new
       runner = team_runner(workspace, slug, 'lead-thread', command_runner: capture)
       prepare_team_manifest(runner, slug, 'lead-thread')
+      entered, release = Queue.new, Queue.new
+      capture.define_singleton_method(:capture) do |argv, input: nil|
+        @calls << [argv, input]
+        entered << true
+        release.pop
+        ['', '', nil]
+      end
 
-      with_waiting_assignment(runner, slug) do |holder, worker|
-        assert_empty(capture.calls)
-        holder.flock(File::LOCK_UN)
+      File.open(runner.send(:session_lock_file, slug), File::RDWR | File::CREAT, 0o600) do |reader|
+        assert(reader.flock(File::LOCK_SH | File::LOCK_NB))
+        worker = Thread.new do
+          runner.team(slug, action: 'assign', from: 'reviewer0', to: 'lead',
+                      message: 'Private report text', message_id: 'd' * 32)
+        rescue StandardError => error
+          error
+        end
+        assert(Timeout.timeout(5) { entered.pop }, 'delivery waited for an unrelated portal reader')
+        assert_equal(File::LOCK_SH, runner.instance_variable_get(:@held_slug_lock).fetch(:mode))
+        File.open(runner.send(:session_lock_file, slug), File::RDWR) do |probe|
+          assert(probe.flock(File::LOCK_SH | File::LOCK_NB), 'native delivery excluded portal reads')
+          probe.flock(File::LOCK_UN)
+          refute(probe.flock(File::LOCK_EX | File::LOCK_NB), 'delivery allowed a lifecycle/provider/goal writer')
+        end
+        reader.flock(File::LOCK_UN)
+        release << true
         assert_equal('', Timeout.timeout(5) { worker.value })
+      ensure
+        reader.flock(File::LOCK_UN)
+        release << true
+        assert(worker.join(5), 'assignment did not finish after fixture release') if worker
       end
 
       assert_equal(1, capture.calls.length)
@@ -168,14 +193,14 @@ class DevSessionTest < Minitest::Test
     end
   end
 
-  def test_assignment_rechecks_lead_identity_after_waiting_for_shared_access
+  def test_assignment_rechecks_lead_identity_after_waiting_for_exclusive_access
     with_workspace do |workspace|
       slug = 'member-report'
       capture = RecordingCapture.new
       runner = team_runner(workspace, slug, 'lead-thread', command_runner: capture)
       prepare_team_manifest(runner, slug, 'lead-thread')
 
-      with_waiting_assignment(runner, slug) do |holder, worker|
+      with_waiting_assignment(runner, slug, lock_mode: File::LOCK_EX) do |holder, worker|
         assert_empty(capture.calls)
         prepare_team_manifest(runner, slug, 'replacement-lead-thread')
         holder.flock(File::LOCK_UN)
@@ -184,6 +209,43 @@ class DevSessionTest < Minitest::Test
         assert_includes(error.message, 'lead thread changed')
         assert_empty(capture.calls)
       end
+    end
+  end
+
+  def test_concurrent_assignments_reach_team_admission_without_runtime_exclusion
+    with_workspace do |workspace|
+      slug = 'member-report'
+      capture = RecordingCapture.new
+      entered, release = Queue.new, Queue.new
+      capture.define_singleton_method(:capture) do |argv, input: nil|
+        @calls << [argv, input]
+        entered << argv.fetch(argv.index('--message-id') + 1)
+        release.pop
+        ['', '', nil]
+      end
+      runners = 2.times.map { team_runner(workspace, slug, 'lead-thread', command_runner: capture) }
+      prepare_team_manifest(runners.first, slug, 'lead-thread')
+      workers = []
+      ids = %w[d e].map { |char| char * 32 }
+      runners.each_with_index do |runner, index|
+        workers << Thread.new do
+          runner.team(slug, action: 'assign', from: 'reviewer0', to: 'lead',
+                      message: 'Private report text', message_id: ids[index])
+        rescue StandardError => error
+          error
+        end
+      end
+      assert_equal(ids.sort, Timeout.timeout(5) { 2.times.map { entered.pop }.sort })
+      2.times { release << true }
+      workers.each { |worker| assert_equal('', Timeout.timeout(5) { worker.value }) }
+      assert_equal(2, capture.calls.length)
+      capture.calls.each do |argv, input|
+        assert_equal('Private report text', input)
+        assert_equal('actual-member-thread', argv.fetch(argv.index('--expected-member-thread-id') + 1))
+      end
+    ensure
+      2.times { release << true } if release
+      workers&.each { |worker| assert(worker.join(5), 'concurrent assignment fixture did not settle') }
     end
   end
 

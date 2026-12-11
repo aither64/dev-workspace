@@ -97,6 +97,10 @@ func (client *testClient) ForkAcceptedBoundSource(ctx context.Context, proof wor
 	return client.ForkThread(ctx, proof.SourceThreadID, filepath.Join(proof.SourceKey.Workspace, "work", proof.DestinationSlug), environment, settings)
 }
 
+func (client *testClient) ListQueue(context.Context, string) ([]codex.QueueEntry, error) {
+	return nil, nil
+}
+
 func (client *testClient) OriginalSendOptions(string, string, string, string) (codex.TurnOptions, bool, error) {
 	return codex.TurnOptions{}, false, nil
 }
