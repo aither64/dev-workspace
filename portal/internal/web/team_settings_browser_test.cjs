@@ -29,8 +29,9 @@ const baseURL = process.argv[2];
     let failSettingsWrite = false, failSettingsRead = false;
     let holdSettingsWrite = false, releaseSettingsWrite = () => {};
     const writeFailure = "Fixture write failure: " + "diagnostic-".repeat(80);
+    let manualDaybreak = "off";
     const fixtureModels = [
-      {model: "model-1", displayName: "gpt-6.1-sol", isDefault: true,
+      {model: "model-1", displayName: "gpt-6.1-sol", isDefault: true, availableAccessPrograms:{cyber:["standard","daybreakBlue"],daybreakAvailability:"available"},
         defaultReasoningEffort: "medium", supportedReasoningEfforts: [{reasoningEffort: "medium"}, {reasoningEffort: "high"}]},
       {model: "model-2", displayName: "gpt-6-astra", defaultReasoningEffort: "medium",
         supportedReasoningEfforts: [{reasoningEffort: "medium"}, {reasoningEffort: "high"}]},
@@ -83,9 +84,16 @@ const baseURL = process.argv[2];
           return;
         }
         if (failSettingsRead) return route.fulfill({status: 503, json: {error: "Fixture read failure"}});
-        return route.fulfill({json: {threadId: "thread-1", status: threadStatus, collaborationMode: "default", ...serverPair, entries: [], hasOlder: false}});
+        return route.fulfill({json: {threadId: "thread-1", status: threadStatus, daybreak:manualDaybreak, collaborationMode: "default", ...serverPair, entries: [], hasOlder: false}});
       }
+      if (operation === "settings" && route.request().method() === "GET") return route.fulfill({json:{...serverPair,daybreak:manualDaybreak}});
       if (operation === "settings" && route.request().method() === "POST") {
+        const selection = route.request().postDataJSON();
+        if (typeof selection.daybreakEnabled === "boolean") {
+          assert.deepEqual(Object.keys(selection), ["daybreakEnabled"]);
+          manualDaybreak = selection.daybreakEnabled ? "on" : "off";
+          return route.fulfill({json:{...serverPair,daybreak:manualDaybreak}});
+        }
         const pair = route.request().postDataJSON();
         savedSettings.push(pair);
         if (holdSettingsWrite) {
@@ -112,6 +120,7 @@ const baseURL = process.argv[2];
       return route.continue();
     });
     await page.route("**/codex/conversations/example~architect0/settings", async route => {
+      if (route.request().method() === "GET") return route.fulfill({json:memberPair});
       saved.push(route.request().postDataJSON());
       if (saved.length < 3) return route.fulfill({status: 409, json: {error: "Fixture save failure"}});
       memberPair = route.request().postDataJSON();
@@ -120,6 +129,7 @@ const baseURL = process.argv[2];
     await page.route("**/codex/conversations/example~architect0/thread", route => route.fulfill({json: {threadId: "01a10c52-451d-78b2-a8f9-63da636e13fd", status: "active", ...memberPair, entries: []}}));
     await page.route("**/codex/conversations/example/thread", route => route.fulfill({json: {threadId: "thread-1", status: threadStatus, ...serverPair, entries: []}}));
     await page.route("**/codex/conversations/example/settings", route => {
+      if (route.request().method() === "GET") return route.fulfill({json:serverPair});
       serverPair = route.request().postDataJSON(); savedSettings.push(serverPair);
       return route.fulfill({json: serverPair});
     });
@@ -173,7 +183,13 @@ const baseURL = process.argv[2];
       assert.equal(await edit.locator("svg").count(), 1);
       await expect(edit).toBeEnabled(); await expect(dialog).toBeHidden();
       await assertLayout();
-      await edit.click(); await expect(liveModel).toHaveValue("model-1");
+      await edit.click();
+      const daybreak = page.locator("#codex-daybreak");
+      await expect(daybreak).toHaveText("Enable Daybreak");
+      await daybreak.click();
+      await expect(daybreak).toHaveText("Disable Daybreak");
+      await daybreak.click();
+      await expect(daybreak).toHaveText("Enable Daybreak"); await expect(liveModel).toHaveValue("model-1");
       await expect.poll(() => modelCatalogReads).toBeGreaterThan(0);
       await expect(liveModel.locator('option[value="model-2"]')).toHaveText("gpt-6-astra");
       await expect(save).toBeDisabled();
@@ -329,6 +345,15 @@ const baseURL = process.argv[2];
     await expect(page.locator("#team-settings-dialog")).toBeHidden();
     assert.deepEqual(memberPair,pairAtProviderSubmit);
     assert.equal(workerProviders.get("architect0"),"openai"); assert(!workerProviders.has("lead"));
+    stopped = false;
+    manualDaybreak = "on";
+    threadStatus = "active";
+    await page.locator('[data-session-tab="codex"]').click();
+    await page.reload();
+    const queue = page.locator("#message-queue");
+    await expect(queue).toBeVisible();
+    await expect(queue).toBeDisabled();
+    await expect(queue).toHaveAttribute("title", "Daybreak requires a direct send.");
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();

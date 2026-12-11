@@ -235,6 +235,7 @@
           <label>Model<select id="codex-model" data-model-select data-existing-settings="true" required><option value="">Loading models…</option></select></label>
           <label>Reasoning<select id="codex-effort" data-effort-select data-existing-settings="true"><option value="">Loading efforts…</option></select></label>
           <p class="muted">{{.TeamManagement.SettingsHelp}}</p>
+          <button type="button" class="quiet" id="codex-daybreak" hidden disabled>Enable Daybreak</button>
           <p id="codex-settings-status" class="lane-status" role="status"></p>
           <button id="codex-settings-save" type="button" disabled>Save model and reasoning</button>
         </dialog>
@@ -268,6 +269,7 @@
           <label>Model<select id="team-model" data-model-select required><option value="">Loading models…</option></select></label>
           <label>Reasoning<select id="team-effort" data-effort-select required><option value="">Loading efforts…</option></select></label>
           <p class="muted">{{.TeamManagement.SettingsHelp}}</p>
+          <button type="button" class="quiet" id="team-daybreak" hidden disabled>Enable Daybreak</button>
           <p id="team-settings-status" class="lane-status" role="status" aria-live="polite"></p>
           <button id="team-settings-save" type="button" disabled>Save model and reasoning</button>
         </dialog>{{end}}
@@ -414,7 +416,7 @@
       <button id="goal-close" type="button" class="quiet" autofocus>Close</button>
     </div>
   </dialog>{{end}}
-  <script src="/static/app.js?v=107" defer></script>
+  <script src="/static/app.js?v=108" defer></script>
   <script src="/static/session-attention-store.js?v=4" defer></script>
   <script src="/static/browser-notifications.js?v=6" defer></script>
   <script src="/static/session-attention.js?v=3" defer></script>

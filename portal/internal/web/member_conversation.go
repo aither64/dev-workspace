@@ -224,6 +224,9 @@ func (client memberConversationClient) UpdateThreadSettings(ctx context.Context,
 	if err != nil || threadID != client.threadID {
 		return codex.ThreadSettings{}, errors.New("team member is unavailable")
 	}
+	if update.DaybreakEnabled != nil && update.Model == nil && update.ReasoningEffort == nil && update.CollaborationMode == nil {
+		return client.Client.UpdateThreadSettings(ctx, threadID, update)
+	}
 	model, effort := member.Model, member.Effort
 	if update.Model != nil {
 		model = *update.Model

@@ -45,6 +45,7 @@ func retryView(state turnretry.State, now time.Time) conversation.RetryStatus {
 		"proof_pending":               "Automatic retry is checking the conversation history. You can send a message while it waits.",
 		"proof_unavailable":           "Automatic retry is waiting for conversation history. You can continue manually.",
 		"evidence_unavailable":        "Automatic retry settings are unavailable. You can continue manually.",
+		"explicit_access_program":     "This turn used an explicit access program. Send a new message to continue with the worker’s saved setting.",
 		"settings_unproven":           "The failed turn's settings could not be verified. Continue manually.",
 		"cyber_limit":                 "Automatic retries stopped after 30 attempts within 5 minutes. Continue manually to try again.",
 		"outcome_unknown":             "Waiting to confirm whether the retry started.",

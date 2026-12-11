@@ -1118,6 +1118,25 @@ func (backend *Backend) ObserveQueue(ctx context.Context, queue []codex.QueueEnt
 		return changed, nil
 	})
 }
+
+// ReleaseRefusedQueue settles a pending binding after the native queue proved
+// this exact input was never submitted. A queued or observed binding must stay.
+func (backend *Backend) ReleaseRefusedQueue(ctx context.Context, attempt, wire string) error {
+	return backend.Store.transaction(ctx, func(data *catalog) (bool, error) {
+		key := backend.ScopeID + "/queue/" + attempt
+		entry, ok := data.Submissions[key]
+		if !ok || entry.Wire != wire || (entry.State != "pending" && entry.State != "cancelled") {
+			return false, problem(409, "The queued attachment reference changed")
+		}
+		if entry.State == "cancelled" {
+			return false, nil
+		}
+		entry.State = "cancelled"
+		data.Submissions[key] = entry
+		return true, nil
+	})
+}
+
 func (backend *Backend) QueueDeleted(ctx context.Context, id string) error {
 	return backend.Store.transaction(ctx, func(data *catalog) (bool, error) {
 		changed := false

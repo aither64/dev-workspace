@@ -3,6 +3,7 @@ package turnretry
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 )
 
 var ErrMissingProof = errors.New("managed execution settings are unproved")
+var ErrExplicitAccessProgram = fmt.Errorf("%w: continue the turn with its selected access program manually", ErrMissingProof)
 var ErrProofIncomplete = errors.New("managed turn proof is still being checked")
 
 // Backend is application-owned authority. Step never acquires an outer lock:
@@ -259,6 +261,9 @@ func (c Controller) Step(ctx context.Context, scope Scope) error {
 	if o.Status == "failed" && (decision.Eligible(s, o) || fallbackEligible) && o.Turn != s.Handled && (o.Turn != s.Baseline || s.BaselineActive) {
 		if err := c.Backend.Prove(ctx, scope, s, o.Turn); err != nil {
 			s.Phase, s.Reason = "blocked", "settings_unproven"
+			if errors.Is(err, ErrExplicitAccessProgram) {
+				s.Reason = "explicit_access_program"
+			}
 			if errors.Is(err, ErrMissingProof) {
 				s.Handled = o.Turn
 			}

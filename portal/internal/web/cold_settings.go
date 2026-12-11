@@ -43,6 +43,9 @@ func (c recoveryConversationClient) UpdateThreadSettings(ctx context.Context, th
 	if summary.Interactive && !c.server.recoveryHeld(c.slug, thread) {
 		return c.Client.UpdateThreadSettings(ctx, thread, update)
 	}
+	if update.DaybreakEnabled != nil {
+		return codex.ThreadSettings{}, errors.New("activate this worker before changing Daybreak")
+	}
 	settings := codex.ThreadSettings{Model: record.Model, ReasoningEffort: record.Effort, CollaborationMode: record.Mode}
 	if (update.Model == nil) != (update.ReasoningEffort == nil) {
 		return codex.ThreadSettings{}, errors.New("select model and reasoning effort together")

@@ -905,6 +905,20 @@ func (c *Client) UpdateThreadSettings(ctx context.Context, thread string, update
 	if err != nil {
 		return codex.ThreadSettings{}, err
 	}
+	if update.DaybreakEnabled != nil {
+		if update.Model != nil || update.ReasoningEffort != nil || update.CollaborationMode != nil {
+			return codex.ThreadSettings{}, errors.New("save the worker's model and reasoning before changing Daybreak")
+		}
+		return c.Client.SetThreadDaybreak(ctx, thread, *update.DaybreakEnabled, func() error {
+			if tx.State.Uncertain() {
+				return errors.New("automatic submission requires reconciliation")
+			}
+			if err := tx.State.InvalidateSettings(before.LatestTurnID); err != nil {
+				return err
+			}
+			return tx.Save()
+		})
+	}
 	prior := tx.State.Binding
 	warm := prior != nil && prior.Epoch == tx.State.Epoch && activeRetrySettingsTurn(before) && c.retrySettingsBindingUnchanged(ctx, tx.State.Scope, prior, policy)
 	if err := tx.State.InvalidateSettings(before.LatestTurnID); err != nil {

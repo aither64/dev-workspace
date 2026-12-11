@@ -2429,7 +2429,7 @@ func legacyConversationPath(parts []string, method string) string {
 	if len(parts) == 2 {
 		allowed := map[string]map[string]bool{
 			http.MethodGet: {
-				"activity": true, "events": true, "pending": true, "provider": true, "queue": true, "thread": true, "retry": true, "models": true, "worker-provider": true, "goal": true,
+				"activity": true, "events": true, "pending": true, "provider": true, "queue": true, "thread": true, "retry": true, "settings": true, "models": true, "worker-provider": true, "goal": true,
 			},
 			http.MethodPost: {
 				"interrupt": true, "message": true, "message-ack": true,
@@ -4732,12 +4732,23 @@ func (s *Server) resolveConversationOnce(
 		goals = s.codexGoalOperations(slug, summary.Codex.ThreadID, threadID, interactive && !held, capabilities.Interrupt)
 		capabilities.GoalRead, capabilities.GoalWrite = goals.GoalRead != nil, goals.GoalWrite != nil
 	}
+	var currentSettings func(context.Context) (codex.ThreadSettings, error)
+	if interactive && !held {
+		if reader, ok := s.config.Codex.(interface {
+			ReadThreadSettings(context.Context, string) (codex.ThreadSettings, error)
+		}); ok {
+			currentSettings = func(ctx context.Context) (codex.ThreadSettings, error) {
+				return reader.ReadThreadSettings(ctx, threadID)
+			}
+		}
+	}
 	failed = false
 	return conversation.Target{
 		GoalRead: goals.GoalRead, GoalWrite: goals.GoalWrite, Stop: goals.Stop,
-		Attachments:  attachments,
-		ModelCatalog: func(ctx context.Context) ([]codex.Model, error) { return s.modelsForWorker(ctx, slug, address) },
-		Client:       conversationClient, ThreadID: threadID, Directory: expectedCwd,
+		CurrentSettings: currentSettings,
+		Attachments:     attachments,
+		ModelCatalog:    func(ctx context.Context) ([]codex.Model, error) { return s.modelsForWorker(ctx, slug, address) },
+		Client:          conversationClient, ThreadID: threadID, Directory: expectedCwd,
 		Capabilities: capabilities, MutationLock: s.messageLock(request.ID),
 		Retry:             retries,
 		RetryActivity:     retryActivity,

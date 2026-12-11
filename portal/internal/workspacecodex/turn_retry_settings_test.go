@@ -55,6 +55,11 @@ func newRetrySettingsWire(t *testing.T, member bool, initialMode string) *retryS
 
 func newRetrySettingsWireWithServer(t *testing.T, member bool, initialMode string, serve func(*retrySettingsWire, *websocket.Conn) error, observers ...func(codex.DeliveryEvent)) *retrySettingsWire {
 	t.Helper()
+	return newManagedSettingsWire(t, member, initialMode, serve, false, observers...)
+}
+
+func newManagedSettingsWire(t *testing.T, member bool, initialMode string, serve func(*retrySettingsWire, *websocket.Conn) error, daybreak bool, observers ...func(codex.DeliveryEvent)) *retrySettingsWire {
+	t.Helper()
 	workspace := t.TempDir()
 	w := &retrySettingsWire{t: t, thread: "root", turn: "manual", status: "inProgress", loaded: "active", provider: "fixture", model: "old-model", effort: "low", mode: initialMode, failureCode: "serverOverloaded", failureMessage: "synthetic terminal error"}
 	if member {
@@ -79,7 +84,7 @@ func newRetrySettingsWireWithServer(t *testing.T, member bool, initialMode strin
 			t.Fatal(err)
 		}
 	}
-	options := codex.ClientOptions{DeveloperInstructions: "common lifecycle", PreserveThreadInstructionsOnResume: true, SubmissionLedgerPath: filepath.Join(t.TempDir(), "native.json")}
+	options := codex.ClientOptions{ManageDaybreak: daybreak, DeveloperInstructions: "common lifecycle", PreserveThreadInstructionsOnResume: true, SubmissionLedgerPath: filepath.Join(t.TempDir(), "native.json")}
 	if len(observers) > 0 {
 		options.DeliveryObserver = observers[0]
 	}
@@ -237,6 +242,11 @@ func (w *retrySettingsWire) reply(req map[string]any) (any, string, any) {
 			}
 		}
 		return map[string]any{"thread": map[string]any{"id": w.thread}}, "", nil
+	case "model/list":
+		return map[string]any{"data": []any{map[string]any{"model": w.model}}}, "", nil
+	case "thread/metadata/update":
+		w.settings++
+		return nil, "metadata write outcome unknown", nil
 	case "thread/settings/update":
 		// The explicit owner and queue permission preparation also use this RPC.
 		if p["model"] == nil && p["effort"] == nil && p["collaborationMode"] == nil {
@@ -633,5 +643,42 @@ func TestRetryRecoveredSendAfterModeConfirmation(t *testing.T) {
 	defer w.mu.Unlock()
 	if w.starts != 2 || w.resumes != resumes || w.settings != settings || w.policyUpdates != policies {
 		t.Fatal("automatic continuation changed settings or repeated input")
+	}
+}
+
+func TestManagedDaybreakInvalidatesRetryOnlyAtWrite(t *testing.T) {
+	for _, scenario := range []string{"busy", "unavailable", "write-failed"} {
+		t.Run(scenario, func(t *testing.T) {
+			w := newManagedSettingsWire(t, false, "default", nil, true)
+			if scenario != "busy" {
+				w.mu.Lock()
+				w.status, w.loaded = "completed", "idle"
+				w.mu.Unlock()
+			}
+			before, err := w.client.RetryStore().Load(w.scope)
+			if err != nil {
+				t.Fatal(err)
+			}
+			enable := scenario != "write-failed"
+			_, err = w.client.UpdateThreadSettings(context.Background(), w.thread, codex.ThreadSettingsUpdate{DaybreakEnabled: &enable})
+			var busy *codex.ThreadBusyError
+			if err == nil || scenario == "busy" && !errors.As(err, &busy) ||
+				scenario == "unavailable" && !errors.Is(err, codex.ErrAccessProgramUnavailable) {
+				t.Fatalf("unexpected %s result: %v", scenario, err)
+			}
+			after, err := w.client.RetryStore().Load(w.scope)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			if scenario == "write-failed" {
+				if after.Epoch != before.Epoch+1 || after.Binding != nil || w.settings != 1 {
+					t.Fatalf("unconfirmed write retained old settings authority: epoch %d, writes %d", after.Epoch, w.settings)
+				}
+			} else if !reflect.DeepEqual(before, after) || w.settings != 0 {
+				t.Fatal("pre-write refusal changed retry state")
+			}
+		})
 	}
 }

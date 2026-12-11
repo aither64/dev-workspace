@@ -46,6 +46,7 @@
     settings: conversation?.settings,
     goal: conversation?.goal,
     mutateGoal: conversation?.mutateGoal,
+    currentSettings: conversation?.currentSettings,
     models: conversation?.models,
     fork: (name, creationDate, model, reasoningEffort, sensitive = false, browserNotificationsEnabled = true, provider = "", automaticGoals = undefined) => request(`${apiPath(slug, "fork")}${selectedMember ? `?member=${encodeURIComponent(selectedMember)}` : ""}`, {
       method: "POST", body: JSON.stringify({name, creationDate, ...(model === undefined ? {} : {model}), ...(reasoningEffort === undefined ? {} : {reasoningEffort}), browserNotificationsEnabled, ...(typeof automaticGoals === "boolean" ? {automaticGoals} : {}), ...(provider ? {provider} : {}), ...(sensitive ? {sensitive: true} : {})}),
@@ -418,11 +419,14 @@
           paused = true;
           const notSent = attempted && original.action === "send" && error.status === 503 &&
             error.code === "message_not_sent" && error.notSent === true;
+          const refusedQueue = original.action === "queue" && attempted && error.status === 409 &&
+            error.code === "daybreak_queue_unavailable" && error.notQueued === true && error.clientUserMessageId === original.id;
           const terminalPi = backend === "pi" && !original.context && notSent && error.retryable === false;
           error.notSent = false;
-          if (!confirmed.has(original.id) && (notSent || firstDispatch && attempted && !original.retry && refusals.get(error.status)?.has(error.message))) {
+          if (!confirmed.has(original.id) && (notSent || refusedQueue || firstDispatch && attempted && !original.retry && refusals.get(error.status)?.has(error.message))) {
             try {
               persist(entries.map(entry => entry.id === original.id ? {...entry, state: notSent && !terminalPi ? "unsent" : "failed",
+                queueRefused: refusedQueue || undefined,
                 retryable: notSent && typeof error.retryable === "boolean" ? error.retryable : undefined,
                 piTerminalNotSubmitted: terminalPi || undefined} : entry));
               error.notSent = true;
@@ -5786,9 +5790,9 @@
           const retry = document.createElement("button");
           retry.type = "button";
           retry.className = "quiet";
-          retry.textContent = cleanup ? "Retry saving" : entry.piNativePending ? "Check delivery" : entry.state === "waiting" ? "Resume sending" : entry.state === "failed" ? piBackend && isTerminalPiSend(entry) ? "Send as new message" : "Retry unsent" : "Retry original";
+          retry.textContent = cleanup ? "Retry saving" : entry.piNativePending ? "Check delivery" : entry.state === "waiting" ? "Resume sending" : entry.state === "failed" ? entry.queueRefused ? "Send directly" : piBackend && isTerminalPiSend(entry) ? "Send as new message" : "Retry unsent" : "Retry original";
           const first = messageDispatcher?.entries[0];
-          retry.disabled = !canSubmitExplicitInput() || !piAttemptReady(entry) || liveSettingsSaving || messageDispatchInFlight || planImplementationInFlight || inFlightMessageIDs.has(entry.id) || receiptEnquiries.has(entry.id) ||
+          retry.disabled = (entry.queueRefused && threadActive) || !canSubmitExplicitInput() || !piAttemptReady(entry) || liveSettingsSaving || messageDispatchInFlight || planImplementationInFlight || inFlightMessageIDs.has(entry.id) || receiptEnquiries.has(entry.id) ||
             Boolean(first && first.id !== entry.id && messageDispatcher.entries.some(candidate => candidate.id === entry.id));
           retry.addEventListener("click", () => {
             if (failedDraft) retryFailedMessage?.(entry.id, failedDraft.value);
@@ -6109,9 +6113,10 @@
     const queueButton = document.getElementById("message-queue");
     const inputReady = portalDeliverySupported ? portalDeliveryReady() : canSubmitExplicitInput();
     if (sendButton) { sendButton.textContent = messageActionLabel(threadActive && (!piBackend || piInputDeliverySupported || portalDeliverySupported)); sendButton.disabled = !inputReady || !composerReady || !composerUploadReady || liveSettingsSaving; }
-    if (queueButton) queueButton.disabled = !inputReady || !composerReady || !composerUploadReady || liveSettingsSaving;
-    if (queueButton) { queueButton.textContent = "Queue next"; queueButton.hidden = !threadActive || (portalDeliverySupported ? !portalDeliveryMetadata?.deliveryModes?.includes("followUp") : piBackend && !piInputDeliverySupported); }
-    if (queueStart) queueStart.disabled = !interactive || threadActive || queueStartInFlight || liveSettingsSaving;
+    const daybreakOn = codexBackend && latestThreadPayload?.daybreak === "on";
+    if (queueButton) queueButton.disabled = daybreakOn || !inputReady || !composerReady || !composerUploadReady || liveSettingsSaving;
+    if (queueButton) { queueButton.textContent = "Queue next"; queueButton.title = daybreakOn ? "Daybreak requires a direct send." : ""; queueButton.hidden = !threadActive || (portalDeliverySupported ? !portalDeliveryMetadata?.deliveryModes?.includes("followUp") : piBackend && !piInputDeliverySupported); }
+    if (queueStart) queueStart.disabled = daybreakOn || !interactive || threadActive || queueStartInFlight || liveSettingsSaving;
     composerView?.setInterruptEnabled(interactive && !executionHeld && (threadActive || goalView?.hasActiveGoal()) && (codexBackend || composerReady) && (client.isCurrentConversation?.() ?? true));
     const inputStatus = document.getElementById("message-input-status");
     if (inputStatus) { inputStatus.textContent = inputBlockedReason; inputStatus.hidden = !inputBlockedReason; }
@@ -7793,7 +7798,7 @@
     };
     discardFailedMessage = id => {
       const attempt = messageDispatcher.entries[0];
-      if (attempt?.id !== id || attempt.state !== "failed" || messageDispatcher.active) return;
+      if (attempt?.id !== id || attempt.state !== "failed" || messageDispatcher.active || (attempt.queueRefused && threadActive)) return;
       try {
         if (!removeFailedAttempt(attempt)) throw new Error("The unsent message could not be discarded because browser storage is unavailable.");
         if (!messageDispatcher.discard(id)) return;
@@ -7818,7 +7823,7 @@
         const attachmentIds = draftSnapshot ? draftSnapshot.attachments : attempt.attachmentIds;
         if (!message && !attachmentIds.length) throw new Error("Enter a message or attach a file.");
         draftSnapshot?.validate();
-        revised = {...attempt, id: crypto.randomUUID(), message, attachmentIds: [...attachmentIds], state: "waiting", retry: false,
+        revised = {...attempt, id: crypto.randomUUID(), action: attempt.queueRefused ? "send" : attempt.action, queueRefused: undefined, message, attachmentIds: [...attachmentIds], state: "waiting", retry: false,
           retryable: undefined, piTerminalNotSubmitted: undefined, piNativePending: undefined};
         const saved = revised.action === "queue" ? storeQueueAttempt(queueAttemptStorage, slug, dispatchThreadID, revised) :
           storeSendAttempt(sendAttemptStorage, slug, dispatchThreadID, revised);
@@ -8276,6 +8281,8 @@
     const status = document.getElementById(`${prefix}-settings-status`);
     const save = document.getElementById(`${prefix}-settings-save`);
     const close = document.getElementById(`${prefix}-settings-close`);
+    const daybreakButton = document.getElementById(`${prefix}-daybreak`);
+    let daybreakState = null, daybreakLoad = 0;
     const pair = {model: "", effort: ""}, draft = {model: "", effort: ""};
     const providerField = document.getElementById(`${prefix}-worker-provider`);
     const providerSelect = document.getElementById(`${prefix}-provider`);
@@ -8313,6 +8320,14 @@
           const confirmed = workerState.current;
           const label = confirmed.choices.find(choice => choice.id === confirmed.providerId)?.label || confirmed.providerId;
           providerConfirmed.textContent = `Confirmed: ${label}${confirmed.inherited ? " (session default)" : " (worker selection)"}.`;
+        }
+        if (daybreakButton) {
+          const programs = effectiveCatalog().find(entry => entry.model === pair.model)?.availableAccessPrograms;
+          const available = programs?.cyber?.some(program => program === "daybreakBlue" || program === "daybreakRed") &&
+            !["enrollmentRequired", "unavailableForModel"].includes(programs?.daybreakAvailability);
+          daybreakButton.hidden = !daybreakState || (!available && daybreakState.daybreak !== "on");
+          daybreakButton.textContent = daybreakState?.daybreak === "on" ? "Disable Daybreak" : "Enable Daybreak";
+          daybreakButton.disabled = !editable() || busy || switching || pending || dirty || providerDirty || daybreakState?.model !== pair.model || daybreakState?.reasoningEffort !== pair.effort;
         }
         close.disabled = busy;
         modelSelect.disabled = !editable() || busy || switching || pending || !effectiveCatalog().length;
@@ -8354,8 +8369,15 @@
       open(model = pair.model, effort = pair.effort) {
         if (saving || providerSaving) return;
         pair.model = model || ""; pair.effort = effort || "";
+        daybreakState = null;
         this.cancel(); dialog.showModal();
         const selectedClient = targetClient();
+        const read = ++daybreakLoad, key = targetKey();
+        if (daybreakButton && selectedClient?.currentSettings) {
+          void selectedClient.currentSettings().then(value => {
+            if (read === daybreakLoad && dialog.open && targetKey() === key) { daybreakState = value; this.render(); }
+          }).catch(() => {});
+        }
         if (selectedClient?.workerProvider) void worker.open(selectedClient, targetKey());
         if (loadCatalog) void loadCatalog(this);
         else if (!effectiveCatalog().length) void loadModels(dialog);
@@ -8437,6 +8459,19 @@
       controller.render();
     });
     document.addEventListener("workspace-provider-operation-observed", () => {if (dialog.open) controller.render();});
+    daybreakButton?.addEventListener("click", async () => {
+      if (daybreakButton.disabled || daybreakButton.hidden || !daybreakState) return;
+      const enable = daybreakState.daybreak !== "on", key = targetKey(), client = targetClient();
+      saving = true; controller.render(); onBusy(true);
+      status.textContent = "Saving Daybreak…";
+      try {
+        const saved = await client.settings(undefined, undefined, undefined, enable);
+        if (targetKey() !== key || saved.daybreak !== (enable ? "on" : "off")) throw new Error("Could not confirm the Daybreak setting.");
+        daybreakState = saved;
+        notice = enable ? "Daybreak is on for new sends. Queued messages cannot select Daybreak." : "Daybreak is off.";
+      } catch (error) { daybreakState = null; notice = error.message; }
+      finally { saving = false; controller.render(); onBusy(false); }
+    });
     providerSave?.addEventListener("click", () => {void controller.applyProvider();});
     controller.refreshProvider = () => {if (dialog.open) void worker.refresh();};
     save.addEventListener("click", () => { void controller.apply(); });

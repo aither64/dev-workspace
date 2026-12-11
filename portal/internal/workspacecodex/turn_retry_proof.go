@@ -78,6 +78,10 @@ func proveContributors(scope turnretry.Scope, binding *turnretry.Binding, native
 	if binding == nil || binding.Epoch == 0 || native.ThreadID != scope.Thread || native.TurnID == "" || native.Cwd != filepath.Join(scope.Workspace, "work", scope.Slug) {
 		return turnretry.Snapshot{}, turnretry.ErrMissingProof
 	}
+	// An ordinary continuation cannot express the original access program.
+	if native.CyberAccessProgram != "" {
+		return turnretry.Snapshot{}, turnretry.ErrExplicitAccessProgram
+	}
 	proof := contributors[0]
 	context := map[string]codex.AdditionalContextEntry{}
 	ids := []string{}
