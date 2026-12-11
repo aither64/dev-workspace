@@ -565,6 +565,7 @@ module DevWorkspaceHost
       raise Error, "workspace is not registered: #{name}" unless entry
       require_no_unfinished_lifecycle_operations!([entry], operation: 'workspace unregister')
       require_no_development_cluster_state!([entry], operation: 'workspace unregister')
+      require_no_retained_snajpagent_for_unregister!(entry)
       require_no_pending_provider!([entry])
       blockers = coordination_store.read['owners'].values.select { |owner| owner['workspace'] == entry['root'] }.flat_map { |owner| coordination_store.session_blockers(entry['root'], owner['slug']) }
       raise Error, "workspace unregister has coordination blockers: #{blockers.join(', ')}" unless blockers.empty?
@@ -627,6 +628,12 @@ module DevWorkspaceHost
       # completes. Cleanup and success reporting must never trigger rollback.
       discard_retired_runtime(retired_runtime)
       @out.puts "unregistered #{name}"
+    end
+
+    def require_no_retained_snajpagent_for_unregister!(entry)
+      WorkspaceSessionBackends.require_no_retained_snajpagent!(@state, entry.fetch('root'))
+    rescue WorkspaceSessionBackends::Error => e
+      raise Error, "workspace unregister is blocked by #{e.message}"
     end
 
     def switch(argv, from_candidate: false)

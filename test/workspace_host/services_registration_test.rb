@@ -132,6 +132,9 @@ class WorkspaceHostTest < Minitest::Test
       authority = File.join(runtime, 'example-workspace', 'authority')
       FileUtils.mkdir_p(authority)
       File.write(File.join(authority, 'old.json'), "old authority\n")
+      pi = write_unregister_binding(state, root, backend: 'pi')
+      other_workspace = make_workspace(directory, 'other')
+      write_unregister_binding(state, other_workspace, backend: 'snajpagent')
       DevWorkspaceHost::Registry.new(config).register(
         name: 'example-workspace', root:, hostname: 'example-workspace.workspace.example.test',
         aliases: [], replace: false
@@ -150,6 +153,7 @@ class WorkspaceHostTest < Minitest::Test
 
       assert_equal(0, host.run('workspace-host', ['unregister', 'example-workspace']))
       assert_empty(DevWorkspaceHost::Registry.new(config).entries)
+      assert(File.file?(pi))
       disable = host.commands.find do |command|
         command[0, 4] == ['systemctl', '--user', 'disable', '--now']
       end
@@ -461,6 +465,56 @@ class WorkspaceHostTest < Minitest::Test
       assert_includes(error_output.string, 'example-workspace/alpha/2026-09-07-active-cluster')
       assert_empty(host.commands)
     end
+  end
+
+  def test_unregister_holds_retained_snajpagent_and_invalid_backend_inventory
+    {
+      'creating' => 'retained snajpagent session binding for retained',
+      'stopped' => 'retained snajpagent session binding for retained',
+      'malformed' => 'cannot read backend evidence',
+      'unsafe mode' => 'backend evidence is not a private bounded regular file'
+    }.each do |fixture, diagnostic|
+      Dir.mktmpdir('workspace-host-test') do |directory|
+        root = make_workspace(directory, 'workspace')
+        config = File.join(directory, 'config', 'registry.json')
+        environment = install_source_profile(host_environment(directory, config:))
+        DevWorkspaceHost::Registry.new(config).register(
+          name: 'example-workspace', root:, hostname: 'example-workspace.workspace.example.test',
+          aliases: [], replace: false
+        )
+        state = environment.fetch('DEV_WORKSPACES_STATE')
+        path = write_unregister_binding(state, root, backend: 'snajpagent', ready: fixture != 'creating')
+        File.write(path, "{\n") if fixture == 'malformed'
+        File.chmod(0644, path) if fixture == 'unsafe mode'
+        original = File.binread(path)
+        registry_bytes = File.binread(config)
+        error_output = StringIO.new
+        host = UnregisterHost.new(env: environment, out: StringIO.new, err: error_output)
+        host.define_singleton_method(:quiesce_sessions) { |_| raise 'unregister entered quiescence' }
+
+        assert_equal(1, host.run('workspace-host', ['unregister', 'example-workspace']), fixture)
+        assert_includes(error_output.string, 'workspace unregister is blocked')
+        assert_includes(error_output.string, diagnostic)
+        assert_equal(registry_bytes, File.binread(config))
+        assert_equal(original, File.binread(path))
+        assert_empty(host.commands)
+        refute(File.exist?(environment.fetch('DEV_WORKSPACES_RUNTIME_DIR')))
+      end
+    end
+  end
+
+  def write_unregister_binding(state, workspace, backend:, ready: true)
+    directory = WorkspaceSessionBackends.binding_directory(state, workspace)
+    FileUtils.mkdir_p(directory, mode: 0700)
+    path = File.join(directory, 'retained.json')
+    phase = ready ? 'ready' : 'creating'
+    lead = {'address' => 'lead', 'incarnation' => 'b' * 64, 'state' => phase}
+    lead['native_id'] = 'native-lead' if ready
+    binding = {'schema' => 1, 'backend' => backend, 'backend_contract' => 1, 'workspace' => workspace, 'slug' => 'retained',
+      'session_incarnation' => 'a' * 64, 'creation_receipt_id' => 'original', 'revision' => 1, 'state' => phase,
+      'conversations' => [lead]}
+    File.write(path, JSON.generate(binding), mode: 'w', perm: 0600)
+    path
   end
 
   def test_register_and_unregister_refuse_unfinished_lifecycle_operations

@@ -130,18 +130,35 @@ module WorkspaceSessionBackends
   private_class_method :read_binding
 
   def binding_slugs(root, workspace)
+    each_binding_slug(root, workspace) { |slug| binding(root, workspace, slug) }
+  end
+
+  # Registration keeps these retained identities in package transition scans.
+  # A stopped session still owns its binding.
+  def require_no_retained_snajpagent!(root, workspace)
+    each_binding_slug(root, workspace) do |slug|
+      selected = retained_binding(root, workspace, slug)
+      raise Error, "retained session backend binding disappeared for #{slug}" unless selected
+      if selected.fetch('backend') == 'snajpagent'
+        raise Error, "retained snajpagent session binding for #{slug}"
+      end
+    end
+  end
+
+  def each_binding_slug(root, workspace)
     directory = binding_directory(root, workspace)
     return [] unless present?(directory)
     private_directory!(directory)
     Dir.children(directory).sort.filter_map do |name|
       next unless name.end_with?('.json')
       slug = name.delete_suffix('.json')
-      binding(root, workspace, slug)
+      yield slug
       slug
     end
   rescue SystemCallError => e
     raise Error, "cannot inspect session backend state: #{e.message}"
   end
+  private_class_method :each_binding_slug
 
   def creation_paths(root, workspace, slug)
     identifier = "#{File.basename(workspace)}-#{Digest::SHA256.hexdigest(workspace)[0, 16]}"

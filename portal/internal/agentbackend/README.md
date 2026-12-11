@@ -299,8 +299,11 @@ supervisor paths must verify exact receipt and runtime ownership. Package
 transitions need a target capability for preserving those records and a
 compatible recovery package. Keep retained snajpagent state discoverable
 through archive and removal recovery. The existing inventory uses the current
-workspace registry. Fence unregister while those dependencies remain, or
-preserve their inventory independently of the registry.
+workspace registry. Under the exclusive package-transition lock, unregister
+checks the exact workspace's shared bindings before quiescing its sessions. A
+snajpagent binding holds registration even when the runtime is stopped.
+Unreadable or invalid binding evidence holds registration until it can be
+reconciled. Valid Pi bindings continue through the existing unregister checks.
 
 The host/CLI guard continuation reads the same durable binding namespace through
 `libexec/workspace-session-backends.rb`. Legacy writers, lifecycle commands and
