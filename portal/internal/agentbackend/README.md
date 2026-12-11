@@ -326,16 +326,26 @@ host and worker request identities, sensitivity and notification preference.
 The automatic-goal preference is explicit, including when false. It records
 intent for the later goal policy owner.
 
-The initial input binds its browser UUID to a separate native operation ID
-and a versioned digest of the normalized text and ordered attachment IDs.
-The future admission path must resolve those attachments under the existing
-request ownership and freeze and verify the actual native payload before
-dispatch. A recovered observation must refer to the same receipt, lead,
-native conversation, owner generation and original input operation. The
-receipt does not contain a native ID or prove input acceptance. Retry and
-recovery must resolve the existing operation before another effect is allowed.
-The schema-6 codec is internal. Existing receipt loaders and initializers
-continue to refuse the variant until its explicit creation owner is wired.
+The initial input binds its browser UUID to a separate native operation ID.
+The receipt keeps a versioned digest of the normalized prompt and ordered
+attachment IDs and a SHA-256 digest of the exact post-render native payload.
+The authorized input owner supplies the rendered bytes at New acceptance
+and verifies the same wire before dispatch. A recovered observation must
+match both IDs, the payload and full native owner and report a committed
+`input_received` event with a positive sequence. The receipt contains no
+native conversation ID. The readiness verifier only looks up the original
+operation. Unknown results hold the session in creation.
+
+An isolated Go embedding can opt into schema 6. The existing private
+creation namespace publishes the accepted receipt atomically without
+replacing a destination owner. Startup validates the stored receipt
+without running or updating it. Explicit continuation reopens the receipt
+and checks registry, package and lifecycle admission under the shared
+transition lock and exclusive destination locks. The public New parser
+and selector remain unchanged. Packages and embeddings without the opt-in
+refuse schema 6. The trusted composition owner still supplies the prepared
+workspace layout and verified application closure, the rendered input and
+its durable native lookup.
 
 Before enabling snajpagent creation, the owning lifecycle and
 supervisor paths must verify exact receipt and runtime ownership. Package

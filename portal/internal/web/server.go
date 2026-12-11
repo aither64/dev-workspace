@@ -117,6 +117,9 @@ type Config struct {
 	// active workspace registry. Snajpagent intent requires this check under
 	// the controller's existing transition lock.
 	CheckWorkspaceRegistration func(ctx context.Context, name, root string) error
+	// EnableInternalSnajpagentCreation opts an isolated embedding into the
+	// private schema-6 receipt reader and internal creation controller.
+	EnableInternalSnajpagentCreation bool
 }
 
 type cachedRepositories struct {

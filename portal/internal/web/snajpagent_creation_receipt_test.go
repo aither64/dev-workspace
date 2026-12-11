@@ -19,6 +19,7 @@ func snajpagentNewFixture() snajpagentCreationReceipt {
 		BrowserID: "44444444-4444-4444-8444-444444444444", OperationID: strings.Repeat("a", 32),
 		Text:          "Review the existing workspace.\nKeep this input exact.",
 		AttachmentIDs: []string{"55555555-5555-4555-8555-555555555555", "66666666-6666-4666-8666-666666666666"},
+		WireSHA256:    planDigest("rendered initial wire with claimed attachments"),
 	}
 	input.PayloadDigest = input.digest()
 	return snajpagentCreationReceipt{
@@ -102,6 +103,7 @@ func TestSnajpagentNewReceiptRejectsPartialOrForeignEvidence(t *testing.T) {
 		{"browser-id", receipt.Request.InitialInput.BrowserID, strings.Repeat("b", 32)},
 		{"native-id", `"operationId":"` + receipt.Request.InitialInput.OperationID + `"`, `"operationId":"` + receipt.Request.InitialInput.BrowserID + `"`},
 		{"payload-digest", receipt.Request.InitialInput.PayloadDigest, strings.Repeat("0", 64)},
+		{"wire-digest", receipt.Request.InitialInput.WireSHA256, "unproved"},
 		{"unknown-profile", `"profile":"codex-lb"`, `"profile":"default"`},
 		{"default-effort", `"effort":"high"`, `"effort":"default"`},
 	} {
@@ -131,6 +133,7 @@ func TestSnajpagentNewReceiptReplayPinsFrozenSelections(t *testing.T) {
 		func(r *snajpagentCreationReceipt) { r.Request.Effort = "medium" },
 		func(r *snajpagentCreationReceipt) { r.Snajpagent.WorkerRequestID = r.Snajpagent.HostRequestID },
 		func(r *snajpagentCreationReceipt) { r.Request.InitialInput.OperationID = strings.Repeat("7", 32) },
+		func(r *snajpagentCreationReceipt) { r.Request.InitialInput.WireSHA256 = planDigest("different wire") },
 		func(r *snajpagentCreationReceipt) {
 			input := &r.Request.InitialInput
 			input.AttachmentIDs[0], input.AttachmentIDs[1] = input.AttachmentIDs[1], input.AttachmentIDs[0]
@@ -160,7 +163,8 @@ func TestSnajpagentNewReceiptMatchesExactBoundInput(t *testing.T) {
 	}
 	target := agentbackend.ExecutionHandle{Conversation: ref, Generation: generation}
 	input := receipt.Request.InitialInput
-	exact := snajpagentInitialInputObservation{Target: target, BrowserID: input.BrowserID, OperationID: input.OperationID, PayloadDigest: input.PayloadDigest}
+	exact := snajpagentInitialInputObservation{Target: target, BrowserID: input.BrowserID, OperationID: input.OperationID,
+		PayloadDigest: input.PayloadDigest, WireSHA256: input.WireSHA256}
 	if !receipt.matchesInitialInput(binding, target, exact) {
 		t.Fatal("proved lead could not join the accepted input before readiness")
 	}
@@ -174,6 +178,7 @@ func TestSnajpagentNewReceiptMatchesExactBoundInput(t *testing.T) {
 		func(o *snajpagentInitialInputObservation) { o.BrowserID = "" },
 		func(o *snajpagentInitialInputObservation) { o.OperationID = strings.Repeat("6", 32) },
 		func(o *snajpagentInitialInputObservation) { o.PayloadDigest = strings.Repeat("7", 64) },
+		func(o *snajpagentInitialInputObservation) { o.WireSHA256 = planDigest("wrong rendered input") },
 	} {
 		other := exact
 		change(&other)

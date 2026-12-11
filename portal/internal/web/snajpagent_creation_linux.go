@@ -1,0 +1,337 @@
+package web
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+
+	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
+	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"golang.org/x/sys/unix"
+)
+
+// snajpagentPreparedNew is supplied by the already-authorized preparation
+// owner. The projection explicitly selects snajpagent. Wire is the actual
+// post-render input from the accepted input owner, independent of the raw
+// prompt and attachment IDs. The public New parser does not produce this.
+type snajpagentPreparedNew struct {
+	Preparation   sessionPreparation
+	AutomaticGoal bool
+	Wire          string
+}
+
+func (p snajpagentPreparedNew) matches(receipt snajpagentCreationReceipt) bool {
+	record, request := p.Preparation, receipt.Request
+	if record.Snapshot == nil || record.Handoff != nil || record.Workspace != receipt.Workspace ||
+		record.RequestID != request.PreparationID || record.ReceiptID != receipt.ReceiptID ||
+		record.Slug != request.Slug || record.Epoch != receipt.DeletionHistorySHA256 ||
+		record.State != "running" || record.Phase != "reserving" ||
+		record.InputDigest != versionedPreparationDigest(record.Snapshot.Input, record.InputVersion) ||
+		record.SnapshotDigest != preparationDigest(record.Snapshot) || record.SnapshotDigest != request.PreparationDigest ||
+		!validCreationRequestText(record.Snapshot.Goal, session.MaxMessageBytes) ||
+		!validCreationRequestText(p.Wire, session.MaxMessageBytes) || planDigest(p.Wire) != request.InitialInput.WireSHA256 {
+		return false
+	}
+	input := record.Snapshot.Input
+	base, err := creationDestination("session", input.Date)
+	if err != nil || !strings.HasPrefix(request.Slug, strings.TrimSuffix(base, "session")) {
+		return false
+	}
+	if input.CustomName != "" {
+		slug, err := creationDestination(input.CustomName, input.Date)
+		if err != nil || slug != request.Slug {
+			return false
+		}
+	}
+	return input.Backend == snajpagentNewBackend && input.PiProviderDigest == "" && record.Snapshot.Pi == nil &&
+		record.Snapshot.Preset == nil && input.Team == (preparationValue{}) && input.Catalog == (preparationValue{}) &&
+		(len(input.Attachments) == 0 || queueClientMessageIDPattern.MatchString(input.UploadScope)) &&
+		input.Sensitive == request.Sensitive && reflect.DeepEqual(input.BrowserNotificationsEnabled, request.BrowserNotificationsEnabled) &&
+		input.Provider == string(request.Profile) && input.Model.Present && input.Model.Value == request.Model &&
+		input.Effort.Present && input.Effort.Value == request.Effort && p.AutomaticGoal == request.AutomaticGoal &&
+		normalizedCreationGoal(input.RawPrompt) == request.InitialInput.Text && slices.Equal(input.Attachments, request.InitialInput.AttachmentIDs)
+}
+
+// acceptSnajpagentCreation is an internal handoff only. The caller owns the
+// existing New preparation authorization, visibility and input claim. The
+// private receipt becomes the immutable continuation owner before launch.
+func (s *Server) acceptSnajpagentCreation(ctx context.Context, prepared snajpagentPreparedNew, receipt snajpagentCreationReceipt) (snajpagentCreationReceipt, error) {
+	var accepted snajpagentCreationReceipt
+	slug := receipt.Request.Slug
+	if err := receipt.validate(s.config.WorkspaceName, s.config.Workspace, slug); err != nil {
+		return accepted, err
+	}
+	if !prepared.matches(receipt) {
+		return accepted, sessionlaunch.ErrConflict
+	}
+	transition, unlock, err := s.acquireSnajpagentCreationTransition(ctx)
+	if err != nil {
+		return accepted, err
+	}
+	defer unlock()
+	if err := s.uploadCreationMu.Lock(ctx); err != nil {
+		return accepted, err
+	}
+	defer s.uploadCreationMu.Unlock()
+	s.operationMu.Lock()
+	defer s.operationMu.Unlock()
+	if s.closing {
+		return accepted, sessionlaunch.ErrHeld
+	}
+	err = s.withSnajpagentDestination(ctx, transition, receipt, func() error {
+		readExisting := func() error {
+			prior, _, err := s.readSnajpagentCreationReceipt(slug)
+			if err != nil {
+				return err
+			}
+			if !prior.sameRequest(receipt) {
+				return sessionlaunch.ErrConflict
+			}
+			// A prior write may have published the file before its directory
+			// sync completed. Confirm that same identity before continuing.
+			if err := syncPreparationDirectory(s.creationDirectory()); err != nil {
+				return err
+			}
+			accepted = prior
+			return nil
+		}
+		if err := readExisting(); !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		occupied, err := s.destinationOccupiedLocked(slug, receipt.ReceiptID)
+		if err != nil {
+			return err
+		}
+		if occupied {
+			return errPreparationOccupied
+		}
+		if err := s.requireCurrentHostProfileFor(slug); err != nil {
+			return err
+		}
+		if err := s.requireCodexSessionBackend(slug); err != nil {
+			return err
+		}
+		if err := s.publishSnajpagentCreationReceipt(receipt); err != nil && !errors.Is(err, os.ErrExist) {
+			return err
+		}
+		return readExisting()
+	})
+	return accepted, err
+}
+
+func (s *Server) publishSnajpagentCreationReceipt(receipt snajpagentCreationReceipt) error {
+	data, err := receipt.encode()
+	if err != nil {
+		return err
+	}
+	directory := s.creationDirectory()
+	if err := os.MkdirAll(directory, 0700); err != nil {
+		return err
+	}
+	if err := privatePreparationDirectory(directory); err != nil {
+		return err
+	}
+	if err := syncPreparationDirectory(s.operationStore.directory); err != nil {
+		return err
+	}
+	file, err := os.CreateTemp(directory, ".creation-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	_, writeErr := file.Write(data)
+	if err := errors.Join(writeErr, file.Sync(), file.Close()); err != nil {
+		return err
+	}
+	// Link publishes the complete private file without replacing an owner.
+	// A replay after uncertain directory durability reopens the existing path.
+	if err := os.Link(file.Name(), s.creationPath(receipt.Request.Slug)); err != nil {
+		return err
+	}
+	return syncPreparationDirectory(directory)
+}
+
+func (s *Server) acquireSnajpagentCreationTransition(ctx context.Context) (*os.File, func(), error) {
+	if !s.config.EnableInternalSnajpagentCreation || s.config.TransitionLock == "" ||
+		s.config.AuthorityDir == "" || s.config.UserStateRoot == "" {
+		return nil, nil, sessionlaunch.ErrHeld
+	}
+	return s.acquireTransitionContext(ctx, unix.LOCK_SH)
+}
+
+func (s *Server) withSnajpagentDestination(ctx context.Context, transition *os.File, receipt snajpagentCreationReceipt, operation func() error) error {
+	slug := receipt.Request.Slug
+	creation, err := session.LockCreation(s.config.AuthorityDir, slug)
+	if err != nil {
+		return err
+	}
+	defer creation.Close()
+	runtime, err := session.LockRuntimeExclusiveContext(ctx, s.config.AuthorityDir, slug)
+	if err != nil {
+		return err
+	}
+	defer runtime.Close()
+	if err := s.requireSnajpagentCreationAdmission(ctx, transition, receipt); err != nil {
+		return err
+	}
+	return operation()
+}
+
+func (s *Server) requireSnajpagentCreationAdmission(ctx context.Context, transition *os.File, receipt snajpagentCreationReceipt) error {
+	slug := receipt.Request.Slug
+	if err := s.requireRegisteredWorkspace(ctx, transition); err != nil {
+		return err
+	}
+	if err := s.requireCurrentHostProfile(); err != nil {
+		return err
+	}
+	if err := s.requireMaintenanceAdmission(); err != nil {
+		return err
+	}
+	if owner, err := session.PendingLifecycle(receipt.Workspace, slug); err != nil || owner != "" {
+		return fmt.Errorf("%w: destination has unresolved lifecycle state", sessionlaunch.ErrHeld)
+	}
+	if err := session.RequireNoPendingRemoval(receipt.Workspace, slug, s.config.UserStateRoot); err != nil {
+		return err
+	}
+	epoch, err := session.CompletedRemovalHistory(receipt.Workspace, slug, s.config.UserStateRoot)
+	if err != nil {
+		return err
+	}
+	if epoch != receipt.DeletionHistorySHA256 {
+		return sessionlaunch.ErrConflict
+	}
+	return nil
+}
+
+// matchesSnajpagentSpec binds the launch controller's projection to the receipt.
+// The trusted caller still provisions and verifies the exact package root and
+// private instance directories used by every attempt.
+func matchesSnajpagentSpec(receipt snajpagentCreationReceipt, spec sessionlaunch.Spec) bool {
+	identity, descriptor, worker := receipt.Snajpagent, spec.Descriptor, spec.Worker
+	return spec.ReceiptID == receipt.ReceiptID && spec.LeadIncarnation == identity.LeadIncarnation &&
+		spec.InitialOperationID == receipt.Request.InitialInput.OperationID &&
+		descriptor.Workspace == receipt.Workspace && descriptor.Slug == receipt.Request.Slug &&
+		descriptor.Incarnation == identity.SessionIncarnation && descriptor.InstanceID == identity.HostInstanceID &&
+		descriptor.RequestID == identity.HostRequestID && worker.ID == identity.WorkerRequestID &&
+		worker.ConfigDigest == identity.ConfigDigest && worker.Name == receipt.Request.Slug &&
+		worker.WorkingDirectory == filepath.Join(receipt.Workspace, "work", receipt.Request.Slug)
+}
+
+type snajpagentObservedInput struct {
+	Observation snajpagentInitialInputObservation
+	Owner       ownerlaunch.Owner
+	Native      sessionview.Receipt
+}
+
+// snajpagentInputLookup reads the original admitted operation and its exact
+// rendered wire digest from the trusted input owner. This seam supplies no send
+// or retry method. Loss of either local or native evidence keeps creation held.
+type snajpagentInputLookup func(context.Context, sessionlaunch.InitialInputRef) (snajpagentObservedInput, error)
+
+func (s *Server) continueSnajpagentCreation(ctx context.Context, receipt snajpagentCreationReceipt, spec sessionlaunch.Spec, host sessionlaunch.Host, worker sessionlaunch.Worker) (sessionlaunch.Progress, error) {
+	return s.withSnajpagentCreationController(ctx, receipt, spec, host, worker, func(ctx context.Context, controller *sessionlaunch.Controller) (sessionlaunch.Progress, error) {
+		return controller.Continue(ctx, spec)
+	})
+}
+
+func (s *Server) publishSnajpagentCreationReady(ctx context.Context, receipt snajpagentCreationReceipt, spec sessionlaunch.Spec, host sessionlaunch.Host, worker sessionlaunch.Worker, lookup snajpagentInputLookup) (sessionlaunch.Progress, error) {
+	if lookup == nil {
+		return sessionlaunch.Progress{}, sessionlaunch.ErrHeld
+	}
+	return s.withSnajpagentCreationController(ctx, receipt, spec, host, worker, func(ctx context.Context, controller *sessionlaunch.Controller) (sessionlaunch.Progress, error) {
+		return controller.PublishReady(ctx, spec, func(ctx context.Context, ref sessionlaunch.InitialInputRef) (sessionview.Receipt, error) {
+			observed, err := lookup(ctx, ref)
+			if err != nil {
+				return sessionview.Receipt{}, err
+			}
+			binding, err := controller.Bindings.LoadRetained(receipt.Request.Slug)
+			if err != nil {
+				return sessionview.Receipt{}, err
+			}
+			target := agentbackend.ExecutionHandle{Conversation: ref.Conversation, Generation: ref.Owner.InstanceID}
+			if ref.OperationID != receipt.Request.InitialInput.OperationID || observed.Owner != ref.Owner ||
+				!receipt.matchesInitialInput(binding, target, observed.Observation) ||
+				observed.Native.RequestID != ref.OperationID || observed.Native.Status != sessionview.Committed ||
+				observed.Native.Event != "input_received" || observed.Native.Sequence == 0 {
+				return sessionview.Receipt{}, sessionlaunch.ErrHeld
+			}
+			return observed.Native, nil
+		})
+	})
+}
+
+func (s *Server) withSnajpagentCreationController(ctx context.Context, expected snajpagentCreationReceipt, spec sessionlaunch.Spec, host sessionlaunch.Host, worker sessionlaunch.Worker, operation func(context.Context, *sessionlaunch.Controller) (sessionlaunch.Progress, error)) (sessionlaunch.Progress, error) {
+	var progress sessionlaunch.Progress
+	slug := expected.Request.Slug
+	if err := expected.validate(s.config.WorkspaceName, s.config.Workspace, slug); err != nil {
+		return progress, err
+	}
+	if !matchesSnajpagentSpec(expected, spec) {
+		return progress, sessionlaunch.ErrConflict
+	}
+	s.operationMu.Lock()
+	if s.closing {
+		s.operationMu.Unlock()
+		return progress, sessionlaunch.ErrHeld
+	}
+	s.operationWG.Add(1)
+	s.operationMu.Unlock()
+	defer s.operationWG.Done()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(s.operationContext, cancel)
+	defer stop()
+
+	transition, unlock, err := s.acquireSnajpagentCreationTransition(ctx)
+	if err != nil {
+		return progress, err
+	}
+	defer unlock()
+	err = s.withSnajpagentDestination(ctx, transition, expected, func() error {
+		receipt, raw, err := s.readSnajpagentCreationReceipt(slug)
+		if err != nil {
+			return err
+		}
+		if !receipt.sameRequest(expected) {
+			return sessionlaunch.ErrConflict
+		}
+		// Confirm durability even when a prior attempt lost the return from
+		// first publication. A receipt with uncertain storage owns no effects.
+		if err := syncPreparationDirectory(s.creationDirectory()); err != nil {
+			return err
+		}
+		controller := &sessionlaunch.Controller{
+			Bindings: session.BackendBindingStore{Root: s.config.UserStateRoot, Workspace: s.config.Workspace},
+			Host:     host, Worker: worker,
+			Admit: func(ctx context.Context, ref agentbackend.SessionRef, id string) error {
+				if ref != (agentbackend.SessionRef{Workspace: receipt.Workspace, Slug: slug, Incarnation: receipt.Snajpagent.SessionIncarnation}) || id != receipt.ReceiptID {
+					return sessionlaunch.ErrConflict
+				}
+				if err := s.requireSnajpagentCreationAdmission(ctx, transition, receipt); err != nil {
+					return err
+				}
+				_, current, err := s.readSnajpagentCreationReceipt(slug)
+				if err != nil {
+					return err
+				}
+				if !bytes.Equal(raw, current) {
+					return sessionlaunch.ErrConflict
+				}
+				return nil
+			},
+		}
+		progress, err = operation(ctx, controller)
+		return err
+	})
+	return progress, err
+}
