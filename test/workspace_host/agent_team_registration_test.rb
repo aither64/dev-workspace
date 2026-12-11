@@ -389,6 +389,75 @@ class WorkspaceHostTest < Minitest::Test
     end
   end
 
+  def test_portal_creation_automatic_goals_preserves_receipt_admission
+    Dir.mktmpdir do |directory|
+      package, entry, host = registration_host(directory)
+      workspace = entry.fetch('root')
+      slug = '2026-12-11-goal-preference'
+      contract_path = File.join(package, 'share/workspace-portal/runtime-contract.json')
+      File.write(contract_path, JSON.generate(JSON.parse(File.read(contract_path)).merge(
+        'codexProviderScopedStateSchema' => 2, 'codexProviderScopedTransitionPolicy' => 1)))
+      creations = File.join(host.instance_variable_get(:@state), 'portal',
+        "#{File.basename(workspace)}-#{Digest::SHA256.hexdigest(workspace)[0, 16]}", 'creations')
+      FileUtils.mkdir_p(creations, mode: 0o700)
+      path = File.join(creations, "#{slug}.json")
+      write = lambda do |receipt|
+        bytes = JSON.generate(receipt)
+        File.write(path, bytes)
+        File.chmod(0o600, path)
+        bytes
+      end
+
+      [2, 3].product(%w[new plan]).each do |schema, kind|
+        receipt = managed_portal_creation_receipt(workspace, slug, 'c' * 64, state: 'ready')
+        receipt = direct_portal_creation_receipt(receipt) if schema == 3
+        request = receipt.fetch('request')
+        request.merge!('provider' => 'openai', 'browserNotificationsEnabled' => false)
+        if kind == 'plan'
+          request.delete('goal')
+          request.merge!('kind' => 'plan', 'source' => '2026-12-11-source',
+            'sourceThreadId' => 'source-thread', 'sourceIdentity' => 'a' * 64,
+            'planTurnId' => 'plan-turn', 'planSha256' => 'b' * 64, 'destinationSettings' => true)
+        end
+        [:omitted, true, false].each do |value|
+          value == :omitted ? request.delete('automaticGoals') : request['automaticGoals'] = value
+          %w[ready conflict running paused failed].each do |state|
+            receipt['state'] = state
+            bytes = write.call(receipt)
+            blockers = host.send(:unfinished_portal_managed_creations, entry)
+            if %w[ready conflict].include?(state)
+              assert_empty blockers
+            else
+              assert_equal ["#{entry.fetch('name')}/#{slug} (portal #{schema == 2 ? 'managed' : 'direct'} creation)"], blockers
+            end
+            assert_equal bytes, File.binread(path), 'inspection must preserve the frozen original receipt'
+          end
+          receipt['state'] = 'ready'
+          bytes = write.call(receipt)
+          assert_equal({preserved: false}, host.send(:require_profile_transition_sessions!, package))
+          assert_equal bytes, File.binread(path)
+        end
+        [nil, 'true', 'false', 0, 1, 0.0, [], {}].each do |value|
+          request['automaticGoals'] = value
+          write.call(receipt)
+          assert_raises(DevWorkspaceHost::Error) { host.send(:unfinished_portal_managed_creations, entry) }
+        end
+        request['automaticGoals'] = true
+        [nil, '', '../foreign', true, 1, [], {}].each do |value|
+          request['provider'] = value
+          write.call(receipt)
+          assert_raises(DevWorkspaceHost::Error) { host.send(:unfinished_portal_managed_creations, entry) }
+        end
+        request['provider'] = 'openai'
+        request['kind'] = 'fork'
+        write.call(receipt)
+        assert_raises(DevWorkspaceHost::Error) { host.send(:unfinished_portal_managed_creations, entry) }
+      end
+      assert_empty host.events
+      refute File.exist?(File.join(workspace, 'worktrees', '.locks', "#{slug}.creation.json"))
+    end
+  end
+
   class RegistrationExecStop < StandardError; end
 
   class RegistrationHost < DevWorkspaceHost::Host
@@ -1365,6 +1434,20 @@ class WorkspaceHostTest < Minitest::Test
         'team' => 'solo', 'catalogDigest' => 'd' * 64
       }
     }
+  end
+
+  def direct_portal_creation_receipt(receipt)
+    receipt = Marshal.load(Marshal.dump(receipt))
+    receipt.delete('agentTeamBinding')
+    receipt.delete('agentTeamBindingDigest')
+    receipt['schema'] = 3
+    receipt['directTeam'] = {
+      'id' => receipt.fetch('request').fetch('team'), 'name' => 'Solo', 'description' => 'Direct threads',
+      'catalogDigest' => receipt.fetch('request').fetch('catalogDigest'), 'teamDigest' => 'b' * 64,
+      'leadModel' => receipt.fetch('model'), 'leadEffort' => receipt.fetch('effort'),
+      'roles' => ['lead'], 'members' => []
+    }
+    receipt
   end
 
   def legacy_portal_creation_receipt(workspace, slug, receipt_id)

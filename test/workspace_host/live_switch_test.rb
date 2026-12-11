@@ -5,6 +5,37 @@ require_relative '../support/live_switch_policy_one'
 require_relative '../support/live_switch_policy_two'
 
 class WorkspaceHostTest < Minitest::Test
+  def test_automatic_goal_creation_receipt_survives_profile_preparation_without_effects
+    with_reporting_transition_host do |host, paths|
+      entry = host.send(:registry).entries.first
+      workspace = entry.fetch('root')
+      slug = '2026-12-11-goal-preference'
+      receipt = direct_portal_creation_receipt(
+        managed_portal_creation_receipt(workspace, slug, 'c' * 64, state: 'ready'))
+      receipt.fetch('request')['automaticGoals'] = true
+      creations = File.join(host.instance_variable_get(:@state), 'portal',
+        "#{File.basename(workspace)}-#{Digest::SHA256.hexdigest(workspace)[0, 16]}", 'creations')
+      FileUtils.mkdir_p(creations, mode: 0o700)
+      path = File.join(creations, "#{slug}.json")
+      bytes = JSON.generate(receipt)
+      File.write(path, bytes, mode: 'w', perm: 0o600)
+      assert_nil host.send(:profile_link_token)
+
+      prepared = host.send(:prepare_profile, ['--source', paths.fetch(:source)])
+
+      assert_equal host.candidate, prepared.fetch('candidatePackage')
+      assert_nil host.send(:profile_link_token)
+      assert_equal bytes, File.binread(path)
+      refute File.exist?(File.join(workspace, 'worktrees', '.locks', "#{slug}.creation.json"))
+      refute host.events.any? { |event| %i[profile_set configured sessions_quiesced consumers_restarted].include?(event.first) }
+      receipt['state'] = 'running'
+      File.write(path, JSON.generate(receipt))
+      error = assert_raises(DevWorkspaceHost::Error) { host.send(:prepare_profile, ['--source', paths.fetch(:source)]) }
+      assert_includes error.message, 'unfinished session operations'
+      assert_nil host.send(:profile_link_token)
+    end
+  end
+
   def test_reporting_reader_bridge_preserves_policy_three_launch
     with_reporting_transition_host(reporting_policy: 3) do |host, paths|
       assert_equal(0, host.run('workspace-host', ['switch', '--source', paths.fetch(:source)]))

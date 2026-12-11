@@ -3113,6 +3113,8 @@ module DevWorkspaceHost
     return false if request.key?('sensitive') && request['sensitive'] != true
     allowed << 'browserNotificationsEnabled'
     return false unless !request.key?('browserNotificationsEnabled') || [true, false].include?(request['browserNotificationsEnabled'])
+    allowed << 'automaticGoals'
+    return false unless !request.key?('automaticGoals') || [true, false].include?(request['automaticGoals'])
     allowed << 'provider'
     return false if request.key?('provider') && !(request['provider'].is_a?(String) && request['provider'].match?(PROVIDER_ID))
     if request['kind'] == 'plan'
