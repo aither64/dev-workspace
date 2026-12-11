@@ -1,0 +1,213 @@
+package history
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"strings"
+	"unicode/utf8"
+)
+
+const (
+	helperSetupBytes   = 32 * 1024
+	helperRequestBytes = 512
+	helperReadyBytes   = 256
+	helperTextBytes    = 16 * 1024
+	maxRedactions      = 32
+)
+
+func helperSetup(entries []string) ([]byte, error) {
+	if entries == nil || len(entries) > maxRedactions {
+		return nil, ErrHelperUnavailable
+	}
+	size := 0
+	for _, s := range entries {
+		if len(s) == 0 || len(s) > helperTextBytes || len(s) > helperSetupBytes-size ||
+			!utf8.ValidString(s) || strings.ContainsRune(s, 0) {
+			return nil, ErrHelperUnavailable
+		}
+		size += len(s)
+	}
+	var data bytes.Buffer
+	encoder := json.NewEncoder(&data)
+	encoder.SetEscapeHTML(false)
+	err := encoder.Encode(struct {
+		Entries []string `json:"redactions"`
+	}{entries})
+	if err != nil || data.Len() > helperSetupBytes {
+		return nil, ErrHelperUnavailable
+	}
+	return data.Bytes(), nil
+}
+
+type helperWatermark struct {
+	Sequence uint64 `json:"seq"`
+	End      uint64 `json:"end"`
+	SHA256   string `json:"sha256"`
+}
+
+func (c *historyChild) ready(startup []byte, id string) error {
+	reply, err := c.roundTrip(startup, helperReadyBytes)
+	if err != nil {
+		return err
+	}
+	var session string
+	if reply.kind != "ready" || len(reply.fields) != 2 ||
+		!reply.fields.read("session", &session) || session != id {
+		return ErrSourceLost
+	}
+	return nil
+}
+
+func (c *historyChild) page(request PageRequest) (NativePage, error) {
+	before := request.Before
+	if before == request.Watermark.Sequence+1 {
+		before = 0
+	}
+	body, err := json.Marshal(struct {
+		Watermark helperWatermark `json:"watermark"`
+		Before    uint64          `json:"before"`
+	}{helperWatermark(request.Watermark), before})
+	if err != nil || len(body)+1 > helperRequestBytes {
+		return NativePage{}, ErrInvalidPage
+	}
+	reply, err := c.roundTrip(append(body, '\n'), MaxPageBytes)
+	if err != nil {
+		return NativePage{}, err
+	}
+	result := NativePage{Target: request.Target}
+	var session string
+	if reply.kind != "page" || len(reply.fields) != 6 ||
+		!reply.fields.read("session", &session) || session != request.Target.NativeID ||
+		!reply.fields.read("next_before", &result.NextBefore) ||
+		!reply.fields.read("more", &result.More) ||
+		result.NextBefore >= request.Before ||
+		(result.More && result.NextBefore < 2) || (!result.More && result.NextBefore != 0) {
+		return NativePage{}, ErrSourceLost
+	}
+	bound, ok := readHelperWatermark(reply.fields["watermark"])
+	if !ok || bound != request.Watermark {
+		return NativePage{}, ErrSourceLost
+	}
+	result.Watermark = bound
+	result.Rows, err = readHelperRows(reply.fields["rows"])
+	if err != nil || (request.Before == 1 && len(result.Rows) != 0) {
+		return NativePage{}, ErrSourceLost
+	}
+	return result, nil
+}
+
+type helperReply struct {
+	kind   string
+	fields helperFields
+}
+
+func (c *historyChild) roundTrip(request []byte, maxReply int) (helperReply, error) {
+	if n, err := c.input.Write(request); err != nil || n != len(request) {
+		return helperReply{}, ErrSourceLost
+	}
+	line, err := c.output.ReadSlice('\n')
+	if err != nil || len(line) > maxReply || !utf8.Valid(line) {
+		return helperReply{}, ErrSourceLost
+	}
+	fields := readHelperObject(line)
+	var kind string
+	if !fields.read("type", &kind) {
+		return helperReply{}, ErrSourceLost
+	}
+	if kind == "error" {
+		return helperReply{}, helperError(fields)
+	}
+	return helperReply{kind: kind, fields: fields}, nil
+}
+
+func helperError(fields helperFields) error {
+	var code string
+	if len(fields) != 2 || !fields.read("code", &code) {
+		return ErrSourceLost
+	}
+	switch code {
+	case "expired":
+		return ErrBoundExpired
+	case "limit":
+		return ErrHelperLimit
+	case "unavailable":
+		return ErrHelperUnavailable
+	default:
+		return ErrSourceLost
+	}
+}
+
+func readHelperWatermark(raw json.RawMessage) (Watermark, bool) {
+	fields := readHelperObject(raw)
+	var bound Watermark
+	ok := len(fields) == 3 && fields.read("seq", &bound.Sequence) &&
+		fields.read("end", &bound.End) && fields.read("sha256", &bound.SHA256) && bound.valid()
+	return bound, ok
+}
+
+func readHelperRows(raw json.RawMessage) ([]Row, error) {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	if start, err := decoder.Token(); err != nil || start != json.Delim('[') {
+		return nil, ErrSourceLost
+	}
+	rows := make([]Row, 0, MaxEntries)
+	ids := make(map[string]bool)
+	for decoder.More() {
+		var rawRow json.RawMessage
+		if len(rows) == MaxEntries || decoder.Decode(&rawRow) != nil {
+			return nil, ErrSourceLost
+		}
+		fields := readHelperObject(rawRow)
+		var row Row
+		if len(fields) != 3 || !fields.read("id", &row.ID) || !fields.read("role", &row.Role) ||
+			!fields.read("text", &row.Text) || !validRowID(row.ID) || ids[row.ID] ||
+			len(row.Text) > helperTextBytes || !plainText(row.Text) {
+			return nil, ErrSourceLost
+		}
+		switch row.Role {
+		case "user", "assistant", "tool":
+		default:
+			return nil, ErrSourceLost
+		}
+		ids[row.ID] = true
+		rows = append(rows, row)
+	}
+	if end, err := decoder.Token(); err != nil || end != json.Delim(']') {
+		return nil, ErrSourceLost
+	}
+	return rows, nil
+}
+
+type helperFields map[string]json.RawMessage
+
+func (f helperFields) read(name string, value any) bool {
+	raw := f[name]
+	return raw != nil && !bytes.Equal(raw, []byte("null")) && json.Unmarshal(raw, value) == nil
+}
+
+// Each V1 object has exact, case-sensitive fields and unique keys.
+func readHelperObject(raw []byte) helperFields {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	if start, err := decoder.Token(); err != nil || start != json.Delim('{') {
+		return nil
+	}
+	fields := make(helperFields)
+	for decoder.More() {
+		key, err := decoder.Token()
+		name, ok := key.(string)
+		var value json.RawMessage
+		if err != nil || !ok || fields[name] != nil || len(fields) == 6 ||
+			decoder.Decode(&value) != nil {
+			return nil
+		}
+		fields[name] = value
+	}
+	if end, err := decoder.Token(); err != nil || end != json.Delim('}') {
+		return nil
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return nil
+	}
+	return fields
+}
