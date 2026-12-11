@@ -25,6 +25,7 @@
   ruby,
   runCommand,
   routerSocket,
+  snajpagentPackage ? null,
   systemd,
   teamConfig ? null,
   coordinationConfig ? null,
@@ -41,6 +42,12 @@
   src,
 }:
 let
+  snajpagentRuntimeManifest = writeText "dev-workspace-snajpagent-runtime.json" (builtins.toJSON {
+    schema = 1;
+    host_launcher_contract = 1;
+    launch_request_schema = 1;
+    supervisor_protocol = 1;
+  });
   reviewAssets = import ./review-ui.nix {
     inherit buildNpmPackage lib git doCheck;
   };
@@ -388,6 +395,10 @@ buildGoModule ({
 
   postInstall = ''
     mkdir -p "$out/libexec/workspace-portal" "$out/share/dev-workspace"
+    ${lib.optionalString (snajpagentPackage != null) ''
+      ln -s ${snajpagentPackage}/bin/snajpagent "$out/bin/snajpagent"
+      install -Dm444 ${snajpagentRuntimeManifest} "$out/share/dev-workspace/snajpagent-runtime.json"
+    ''}
     ${lib.optionalString (providerFallbackJSON != null) ''
       install -Dm444 ${providerFallbackJSON} "$out/share/dev-workspace/provider-fallback.json"
     ''}
@@ -614,6 +625,40 @@ buildGoModule ({
     grep -Fq '# Resource claims and session notifications' "$TMPDIR/installed-coordination-guide"
     grep -Fq '# Coordination operations and recovery' "$TMPDIR/installed-coordination-guide"
     test -x "$out/bin/workspace-portal"
+    ${lib.optionalString (snajpagentPackage != null) ''
+      test -x "$out/bin/snajpagent"
+      test "$(readlink "$out/bin/snajpagent")" = ${snajpagentPackage}/bin/snajpagent
+      ${ruby}/bin/ruby -r ${src}/libexec/workspace-snajpagent-host.rb - "$out" "$TMPDIR/workspace" <<'RUBY'
+      package, workspace = ARGV
+      instance = '11111111-1111-4111-8111-111111111111'
+      request = WorkspaceSnajpagentHost::Request.new(JSON.generate({
+        schema: 1, workspace: File.realpath(workspace), slug: '2026-09-03-candidate',
+        session_incarnation: 'a' * 64, binding_revision: 1, instance_id: instance,
+        request_id: '22222222-2222-4222-8222-222222222222', app_store_path: package
+      }), instance)
+      abort 'unexpected snajpagent supervisor entry point' unless request.executable == File.join(package, 'bin/workspace-portal')
+      RUBY
+      if "$out/bin/workspace-portal" snajpagent-runtime supervise >"$TMPDIR/snajpagent-supervise.log" 2>&1; then
+        echo 'snajpagent supervisor accepted a missing launch request' >&2
+        exit 1
+      fi
+      grep -F 'snajpagent supervisor launch identity mismatch' "$TMPDIR/snajpagent-supervise.log"
+
+      fixture="$TMPDIR/snajpagent-login-status"
+      mkdir -m700 "$fixture" "$fixture/dotdir" "$fixture/auth"
+      mkdir -m755 "$fixture/dotdir/auth"
+      cat >"$fixture/config.ini" <<'INI'
+      [provider codex]
+      auth = chatgpt
+      base_url = https://chatgpt.com/backend-api/codex
+      INI
+      # Use the launcher's flag order. Local status checks the explicit empty
+      # store without authenticating or contacting the provider.
+      ${coreutils}/bin/env -i HOME="$fixture" SHELL=${bash}/bin/bash \
+        "$out/bin/snajpagent" --dotdir "$fixture/dotdir" --config "$fixture/config.ini" \
+        --auth-dir "$fixture/auth" login status >"$fixture/status"
+      grep -Fx 'codex: chatgpt (not logged in)' "$fixture/status"
+    ''}
     cmp ${codexModelCatalog} "$out/share/workspace-portal/codex-models.json"
     test "$(sha256sum "$out/share/workspace-portal/codex-models.json" | cut -d' ' -f1)" = 8e13505e9735049a6fd25579d30525bb8c3a1d016b00d9a0cdf98d804fa579b8
     test "$(wc -c < "$out/share/workspace-portal/codex-models.json")" -eq 62432

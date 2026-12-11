@@ -5,7 +5,7 @@
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
     llm-agents.url = "github:numtide/llm-agents.nix/3c86edb22294daf3848ca9a86b0577276c52abb1";
     pi.url = "github:earendil-works/pi/a22b888a58fe55b668cc45b80749ec88d4eb4ddc";
-    # Pin a tested fork revision here when the native integration changes are published.
+    # Site composition can override this input with its tested fork revision.
     snajpagent.url = "github:snajpa/snajpagent/a7c2d628845d19399bb57a7c02f04aa3ab2ee38c";
     codex-web = {
       url = "github:aither64/codex-web/662375a61c6dd1618a90571ee9f4a79db5c3aa93";
@@ -73,7 +73,9 @@
           ];
         }
       );
-      mkPackage =
+      snajpagentNative = import ./nix/snajpagent-package.nix { inherit snajpagent system; };
+      mkPackageWithSnajpagent =
+        snajpagentPackage:
         {
           activationEnvironmentAliases ? [ ],
           pkgs,
@@ -98,7 +100,7 @@
           codexWebSrc = codex-web;
           codexWebVersion = "v0.0.0-${codex-web.lastModifiedDate}-${builtins.substring 0 12 codex-web.rev}";
           piWorker = mkPiWorker pkgs;
-          inherit piRuntimeManifest;
+          inherit piRuntimeManifest snajpagentPackage;
           inherit
             activationEnvironmentAliases
             extensions
@@ -113,6 +115,7 @@
             userNamespace
             ;
         };
+      mkPackage = mkPackageWithSnajpagent null;
       runtimeContract = "${self}/portal/internal/session/runtime-contract.json";
       runtimeAuthorityCorpus = "${self}/test/fixtures/runtime-authority-corpus.json";
       devWorkspace = mkPackage { inherit pkgs; };
@@ -137,7 +140,8 @@
         workspace-portal = devWorkspace;
         pi-worker = piWorker;
         pi-sdk-source = mkPiSdkSource system;
-        snajpagent = import ./nix/snajpagent-package.nix { inherit snajpagent system; };
+        snajpagent = snajpagentNative;
+        snajpagent-candidate = mkPackageWithSnajpagent snajpagentNative { inherit pkgs; };
         session-creation-extended = import ./nix/tests/session-creation.nix {
           inherit pkgs self mkPackage;
           extended = true;
