@@ -300,6 +300,42 @@ func TestQuotasAreReservedAcrossConcurrentRequests(t *testing.T) {
 	status(t, err, 507)
 }
 
+func TestRefusedQueueAttachmentCanBeDiscardedOrSentDirectly(t *testing.T) {
+	for _, direct := range []bool{false, true} {
+		_, backend := fixture(t)
+		ctx := context.Background()
+		file := create(t, backend, "document.txt", []byte("hello"))
+		ids := []string{file.ID}
+		wire, err := backend.Prepare(ctx, "queue", "queue-id", "read this", ids)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := backend.ReleaseRefusedQueue(ctx, "queue-id", "other input"); err == nil {
+			t.Fatal("wrong wire accepted")
+		}
+		status(t, backend.Delete(ctx, file.ID, false), 409)
+		for i := 0; i < 2; i++ {
+			if err := backend.ReleaseRefusedQueue(ctx, "queue-id", wire); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if direct {
+			message, err := backend.Prepare(ctx, "send", "new-id", "read this", ids)
+			if err != nil {
+				t.Fatal(err)
+			}
+			transcript := codex.Transcript{Entries: []codex.TranscriptEntry{{Kind: "userMessage", ItemID: "user-item", Text: message, ClientUserMessageID: "new-id"}}}
+			if err := backend.ObserveTranscript(ctx, &transcript); err != nil {
+				t.Fatal(err)
+			}
+			backend.CheckIdle = func(context.Context, []Scope) error { return nil }
+		}
+		if err := backend.Delete(ctx, file.ID, direct); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestExpirationScopeIsolationAndExplicitSessionRemoval(t *testing.T) {
 	store, backend := fixture(t)
 	ctx := context.Background()

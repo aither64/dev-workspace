@@ -82,8 +82,9 @@ func configuredCodexClient(socket, workspace string, history codex.HistoryReader
 		construct = workspacecodex.NewTransitionClient
 	}
 	client := construct(socket, workspace, codex.ClientOptions{
-		HistoryReader: history,
-		ObserverOnly:  cold,
+		ManageDaybreak: true,
+		HistoryReader:  history,
+		ObserverOnly:   cold,
 		ClientInfo: codex.ClientInfo{
 			Name: "dev-workspace", Title: "Development Workspace", Version: "0.1.0",
 		},

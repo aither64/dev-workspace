@@ -52,6 +52,7 @@ const baseURL = process.argv[2];
             if (wait) wait.finished = true;
             return;
           }
+          if (operation === "settings" && route.request().method() === "GET") return fulfill({model,reasoningEffort:effort});
           if (operation === "settings") {
             const body = request.postDataJSON(); settingsWrites.push(body);
             assert.deepEqual(Object.keys(body).sort(), ["model", "reasoningEffort"]);

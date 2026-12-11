@@ -293,6 +293,16 @@ func TestRetryQueueProofUsesActualExecutionSettingsAndRetainedBinding(t *testing
 	}
 }
 
+func TestExplicitProgramRequiresManualContinuation(t *testing.T) {
+	scope, binding, native, snapshot := retryProofFixture()
+	for _, program := range []string{"daybreak_blue", "daybreak_red", "standard"} {
+		native.CyberAccessProgram = program
+		if _, err := proveContributors(scope, binding, native, []turnretry.Snapshot{snapshot}); !errors.Is(err, turnretry.ErrExplicitAccessProgram) {
+			t.Fatalf("program %q: %v", program, err)
+		}
+	}
+}
+
 func TestRetryProofRejectsChangedAuthorityAndContributingContext(t *testing.T) {
 	for _, change := range []func(*turnretry.Binding, *codex.TurnContext, *turnretry.Snapshot){
 		func(b *turnretry.Binding, _ *codex.TurnContext, _ *turnretry.Snapshot) { b.Provider = "changed" },

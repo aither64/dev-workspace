@@ -103,6 +103,9 @@ func (c *Client) sendWithRecovery(ctx context.Context, thread, text, id, action 
 	if len(options.AdditionalContext) != 0 {
 		return codex.SendReceipt{}, errors.New("activate the conversation before sending additional turn context")
 	}
+	if err := c.Client.CheckQueueAccess(ctx, thread); err != nil {
+		return codex.SendReceipt{}, err
+	}
 	if err := c.Client.PrepareSendWithOptions(thread, text, id, action, false, options); err != nil {
 		return codex.SendReceipt{}, err
 	}

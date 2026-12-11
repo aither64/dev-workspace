@@ -2393,7 +2393,7 @@ func legacyConversationPath(parts []string, method string) string {
 	if len(parts) == 2 {
 		allowed := map[string]map[string]bool{
 			http.MethodGet: {
-				"activity": true, "events": true, "pending": true, "provider": true, "queue": true, "thread": true, "retry": true, "models": true, "worker-provider": true,
+				"activity": true, "events": true, "pending": true, "provider": true, "queue": true, "thread": true, "retry": true, "models": true, "settings": true, "worker-provider": true,
 			},
 			http.MethodPost: {
 				"interrupt": true, "message": true, "message-ack": true,
@@ -4663,11 +4663,22 @@ func (s *Server) resolveConversationOnce(
 	if summary.Codex.BindingSchema >= 3 && s.activity != nil {
 		activity = boundActivityProvider{monitor: s.activity, conversationID: request.ID, thread: threadID}
 	}
+	var currentSettings func(context.Context) (codex.ThreadSettings, error)
+	if interactive && !s.recoveryHeld(slug, threadID) {
+		if reader, ok := s.config.Codex.(interface {
+			ReadThreadSettings(context.Context, string) (codex.ThreadSettings, error)
+		}); ok {
+			currentSettings = func(ctx context.Context) (codex.ThreadSettings, error) {
+				return reader.ReadThreadSettings(ctx, threadID)
+			}
+		}
+	}
 	failed = false
 	return conversation.Target{
-		Attachments:  attachments,
-		ModelCatalog: func(ctx context.Context) ([]codex.Model, error) { return s.modelsForWorker(ctx, slug, address) },
-		Client:       conversationClient, ThreadID: threadID, Directory: expectedCwd,
+		CurrentSettings: currentSettings,
+		Attachments:     attachments,
+		ModelCatalog:    func(ctx context.Context) ([]codex.Model, error) { return s.modelsForWorker(ctx, slug, address) },
+		Client:          conversationClient, ThreadID: threadID, Directory: expectedCwd,
 		Capabilities: capabilities, MutationLock: s.messageLock(request.ID),
 		Retry:             retries,
 		RetryActivity:     retryActivity,

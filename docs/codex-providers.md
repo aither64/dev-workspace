@@ -22,6 +22,19 @@ before their parent changes; they do not become retained worker targets. New
 subagents inherit their parent's current route. Switching uses the selected upstream
 Codex binary without an additional provider-switching patch or rebuild.
 
+## Enable Daybreak for a worker
+
+Open the worker's model and reasoning settings. Select and save a specific
+model advertised by the provider. When the account and model support Daybreak,
+choose **Enable Daybreak**. This saves the preference for that worker and keeps
+its model and reasoning effort. Use **Disable Daybreak** to turn it off.
+
+Send new messages directly to the worker. Native queued messages cannot select
+Daybreak. Steering a running turn keeps its original settings. After a failure on a turn that used an explicit access
+program, send a new message to continue with the saved worker setting. An old alias in
+a saved selection needs an explicit replacement model from the provider's
+catalog. Previous messages and receipts keep their original identities.
+
 ## Worker settings
 
 The existing conversation and Team settings buttons expose an individual
