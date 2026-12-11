@@ -17,7 +17,7 @@ import (
 
 // Called only after proving the inherited creation owner's runtime EX. The
 // manifest is the existing durable native-ID receipt, never stdout alone.
-func prepareCreationGoalPolicy(ctx context.Context, client *workspacecodex.Client, runtime threadRuntime, stateRoot, thread string, enabled bool) error {
+func prepareCreationGoalPolicy(ctx context.Context, client *workspacecodex.Client, runtime threadRuntime, stateRoot, thread string, enabled bool, unstartedSettings ...codex.ThreadSettings) error {
 	if runtime.WorkDir != filepath.Join(runtime.Workspace, "work", runtime.Slug) {
 		return errors.New("goal preparation destination changed")
 	}
@@ -116,5 +116,10 @@ func prepareCreationGoalPolicy(ctx context.Context, client *workspacecodex.Clien
 		}
 		return validate()
 	}
-	return workspacecodex.PrepareCreationGoalPolicy(ctx, native, store, scope, enabled, runtime.environment(), validate, verifyUnstartedNewRoot)
+	return workspacecodex.PrepareCreationGoalPolicy(ctx, native, store, scope, enabled, runtime.environment(), validate, verifyUnstartedNewRoot, func() (codex.ThreadSettings, error) {
+		if len(unstartedSettings) != 1 {
+			return codex.ThreadSettings{}, userstate.ErrGoalPolicyUnavailable
+		}
+		return unstartedSettings[0], nil
+	})
 }

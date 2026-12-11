@@ -1937,7 +1937,7 @@ func threadCommand(args []string) error {
 			return err
 		}
 		defer parent.Close()
-		return prepareCreationGoalPolicy(ctx, client, runtime, *userStateRoot, *threadID, *automaticGoals == "true")
+		return prepareCreationGoalPolicy(ctx, client, runtime, *userStateRoot, *threadID, *automaticGoals == "true", codex.ThreadSettings{Model: *model, ReasoningEffort: *effort, ModelProvider: *provider})
 	case "ensure-initial":
 		if *threadID == "" || *cwd == "" || *inputFile == "" {
 			return errors.New("thread ensure-initial requires --thread-id, --cwd and --input-file")

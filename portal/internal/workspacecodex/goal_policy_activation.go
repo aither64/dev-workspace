@@ -1,8 +1,11 @@
 package workspacecodex
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"reflect"
 
@@ -151,7 +154,10 @@ func (c *Client) ReconcileCurrentLeadGoalPolicy(ctx context.Context, current cod
 func PrepareCreationGoalPolicy(ctx context.Context, native interface {
 	goalPolicyNative
 	ResumeThreadWithSettings(context.Context, string, string, map[string]string, codex.ThreadSettings) (string, error)
-}, store userstate.GoalPolicyStore, scope userstate.GoalPolicyScope, enabled bool, environment map[string]string, validate func() error, verifyUnstartedNewRoot func() error) error {
+}, store userstate.GoalPolicyStore, scope userstate.GoalPolicyScope, enabled bool, environment map[string]string, validate func() error, verifyUnstartedNewRoot func() error, unstartedSettings ...func() (codex.ThreadSettings, error)) error {
+	if len(unstartedSettings) > 1 {
+		return userstate.ErrGoalPolicyUnavailable
+	}
 	if err := validate(); err != nil {
 		return err
 	}
@@ -207,6 +213,9 @@ func PrepareCreationGoalPolicy(ctx context.Context, native interface {
 	// Resume only after copied native continuation is nonactive; keep every
 	// retained provider/model/effort/access field, never destination defaults.
 	settings, err := readGoalPreparationSettings(ctx, native, scope.Thread)
+	if err != nil && verifyFresh != nil && len(unstartedSettings) == 1 {
+		settings, err = recoverUnstartedGoalSettings(ctx, native, scope, verifyFresh, unstartedSettings[0])
+	}
 	if err != nil {
 		return err
 	}
@@ -244,6 +253,70 @@ func PrepareCreationGoalPolicy(ctx context.Context, native interface {
 	}
 	p.Pending = false
 	return store.Save(p)
+}
+
+// After an App Server restart an unstarted persisted root has no loaded model
+// or effort. Only its original creation owner may recover those accepted values;
+// a missing native setting is never permission to apply today's defaults.
+func recoverUnstartedGoalSettings(ctx context.Context, native goalPolicyNative, scope userstate.GoalPolicyScope, verify func() error, saved func() (codex.ThreadSettings, error)) (codex.ThreadSettings, error) {
+	if scope.Root != scope.Thread || saved == nil {
+		return codex.ThreadSettings{}, userstate.ErrGoalPolicyUnavailable
+	}
+	if err := verify(); err != nil {
+		return codex.ThreadSettings{}, err
+	}
+	settings, err := saved()
+	if err != nil {
+		return codex.ThreadSettings{}, err
+	}
+	if settings.Model == "" || settings.ReasoningEffort == "" ||
+		settings.ProjectID != "" || settings.CollaborationMode != "" || !reflect.DeepEqual(settings.Policy, codex.ThreadPolicy{}) {
+		return codex.ThreadSettings{}, userstate.ErrGoalPolicyUnavailable
+	}
+	var response struct {
+		Thread struct {
+			ID, Cwd, Source, ModelProvider, ForkedFromID string
+			Model, ReasoningEffort                       json.RawMessage
+			Path                                         *string
+			Ephemeral                                    *bool
+			Status                                       map[string]any
+		} `json:"thread"`
+	}
+	if err := native.Request(ctx, "thread/read", map[string]any{"threadId": scope.Thread, "excludeTurns": true}, &response); err != nil {
+		return codex.ThreadSettings{}, err
+	}
+	thread := response.Thread
+	if thread.ID != scope.Root || thread.Cwd != filepath.Join(scope.Workspace, "work", scope.Slug) ||
+		thread.Source != "vscode" || thread.ForkedFromID != "" || thread.ModelProvider == "" || settings.ModelProvider != "" && thread.ModelProvider != settings.ModelProvider ||
+		thread.Ephemeral == nil || *thread.Ephemeral || len(thread.Status) != 1 || thread.Status["type"] != "notLoaded" ||
+		!bytes.Equal(bytes.TrimSpace(thread.Model), []byte("null")) || !bytes.Equal(bytes.TrimSpace(thread.ReasoningEffort), []byte("null")) ||
+		thread.Path == nil || !filepath.IsAbs(*thread.Path) || filepath.Clean(*thread.Path) != *thread.Path {
+		return codex.ThreadSettings{}, userstate.ErrGoalPolicyUnavailable
+	}
+	info, err := os.Stat(*thread.Path)
+	if err != nil || !info.Mode().IsRegular() {
+		return codex.ThreadSettings{}, userstate.ErrGoalPolicyUnavailable
+	}
+	var turns struct {
+		Data       *[]json.RawMessage `json:"data"`
+		NextCursor *string            `json:"nextCursor"`
+	}
+	if err := native.Request(ctx, "thread/turns/list", map[string]any{"threadId": scope.Thread, "limit": 1, "sortDirection": "desc", "itemsView": "notLoaded"}, &turns); err != nil {
+		return codex.ThreadSettings{}, err
+	}
+	if turns.Data == nil || len(*turns.Data) != 0 || turns.NextCursor != nil {
+		return codex.ThreadSettings{}, userstate.ErrGoalPolicyUnavailable
+	}
+	if err := native.RequireThreadIdle(ctx, scope.Thread, thread.Cwd); err != nil {
+		return codex.ThreadSettings{}, err
+	}
+	if err := verify(); err != nil {
+		return codex.ThreadSettings{}, err
+	}
+	// An omitted provider means preserve the exact persisted native selection,
+	// not today's workspace default. Explicit creation choices must match it.
+	settings.ModelProvider = thread.ModelProvider
+	return settings, nil
 }
 
 // The ordinary settings reader exposes model/effort. Bootstrap also pins the

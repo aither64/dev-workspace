@@ -1369,7 +1369,7 @@ module DevSession
                                 manifest.dig('creation', 'state') == 'creating' &&
                                 !manifest.dig('creation', 'initial_goal_sent')
           if recovering_creation
-            prepare_portal_goal_policy!(slug, persisted_thread, receipt) if persisted_thread
+            prepare_portal_goal_policy!(slug, persisted_thread, receipt, model:, effort:, provider:) if persisted_thread
             if thread_id && !thread_id.empty? && thread_id != persisted_thread
               raise Error, "creating session authority does not match the manifest for #{slug}"
             end
@@ -1430,7 +1430,7 @@ module DevSession
             raise Error, "unable to create a Codex thread for #{slug}"
           end
           if run_codex && thread_id && manifest.dig('creation', 'state') == 'creating'
-            prepare_portal_goal_policy!(slug, thread_id, receipt)
+            prepare_portal_goal_policy!(slug, thread_id, receipt, model:, effort:, provider:)
           end
           goal_pending = run_codex && thread_id && goal_file &&
                          !manifest.dig('creation', 'initial_goal_sent')
@@ -6554,7 +6554,7 @@ module DevSession
     # The existing creation/fork owner has durably retained this exact native
     # ID and owns EX. No initial input, terminal resume or ready publication may
     # precede this checkpoint. The private portal choice is immutable in .request.
-    def prepare_portal_goal_policy!(slug, thread_id, receipt)
+    def prepare_portal_goal_policy!(slug, thread_id, receipt, model: nil, effort: nil, provider: nil)
       return unless @portal_command && codex_provenance_configured? && @workspace_state_root
       lock = @held_slug_lock
       unless lock && lock.fetch(:slug) == slug && lock.fetch(:mode) == File::LOCK_EX
@@ -6563,6 +6563,11 @@ module DevSession
       file = lock.fetch(:file)
       command = [*@portal_command, 'thread', 'prepare-goal-policy', '--thread-id', thread_id,
                  '--user-state-root', @workspace_state_root, '--automatic-goals', (receipt&.fetch('automatic_goals', false) || false).to_s]
+      # The locked creation owner already validated these frozen choices against
+      # its receipt and journal. They are only a fallback for an unstarted root.
+      command += ['--model', model] if model
+      command += ['--effort', effort] if effort
+      command += ['--provider', provider] if provider
       environment = session_environment(slug)
       THREAD_ENV_ARGUMENTS.each do |name, argument|
         command += [argument, environment.fetch(name)] if environment.key?(name)

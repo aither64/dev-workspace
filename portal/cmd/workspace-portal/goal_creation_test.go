@@ -31,6 +31,20 @@ func TestGoalCreationActualDisabledFreshRoot(t *testing.T) {
 	}
 }
 
+func TestGoalCreationUnstartedPersistedRootAfterRestart(t *testing.T) {
+	for _, explicit := range []bool{false, true} {
+		t.Run(fmt.Sprintf("explicit-provider-%t", explicit), func(t *testing.T) {
+			testGoalCreationOrdinaryBootstrap(t, explicit, "cold-restart")
+		})
+	}
+}
+
+func TestGoalCreationColdSettingsRefusesUnprovedOrChangedRoot(t *testing.T) {
+	for _, fault := range []string{"cold-attempted", "cold-forked", "cold-provider", "cold-turn", "cold-partial-settings", "cold-missing-model", "cold-missing-settings"} {
+		t.Run(fault, func(t *testing.T) { testGoalCreationOrdinaryBootstrap(t, true, fault) })
+	}
+}
+
 func TestGoalCreationActualDisabledRefusesUnprovedRoot(t *testing.T) {
 	for _, fault := range []string{"missing-marker", "attempted", "forked-manifest", "preserved", "forked-native", "wrong-native-id", "wrong-native-cwd", "changed-id", "changed-socket", "changed-proof", "journal-fork", "journal-archive", "journal-removal", "journal-revive", "unknown-rpc", "malformed"} {
 		t.Run(fault, func(t *testing.T) { testGoalCreationOrdinaryBootstrap(t, false, fault) })
@@ -49,6 +63,11 @@ func testGoalCreationOrdinaryBootstrap(t *testing.T, explicit bool, fault string
 		t.Fatal(err)
 	}
 	var mu sync.Mutex
+	cold := strings.HasPrefix(fault, "cold-")
+	rollout := filepath.Join(root, "rollout.jsonl")
+	if err := os.WriteFile(rollout, []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	budget := int64(800)
 	goal := codex.Goal{ThreadID: "accepted-id", Objective: "Copied objective", Status: codex.GoalActive, TokenBudget: &budget, TokensUsed: 300, CreatedAt: 10, UpdatedAt: 11}
 	disabled := fault != ""
@@ -79,7 +98,23 @@ func testGoalCreationOrdinaryBootstrap(t *testing.T, explicit bool, fault string
 			reply := map[string]any{"id": req["id"], "result": result}
 			switch req["method"] {
 			case "thread/read":
-				metadata := map[string]any{"id": "accepted-id", "cwd": cwd, "source": "vscode", "path": filepath.Join(root, "rollout.jsonl"), "model": "retained-model", "modelProvider": "retained-provider", "reasoningEffort": "xhigh", "status": map[string]any{"type": "idle"}}
+				metadata := map[string]any{"id": "accepted-id", "cwd": cwd, "source": "vscode", "path": rollout, "model": "retained-model", "modelProvider": "retained-provider", "reasoningEffort": "xhigh", "ephemeral": false, "status": map[string]any{"type": "idle"}}
+				// A persisted, never-started thread loses loaded settings on daemon
+				// restart. A successful resume must restore the frozen choices.
+				if cold && resumes == 0 {
+					metadata["model"], metadata["reasoningEffort"] = nil, nil
+					metadata["status"] = map[string]any{"type": "notLoaded"}
+					switch fault {
+					case "cold-forked":
+						metadata["forkedFromId"] = "copied-source"
+					case "cold-provider":
+						metadata["modelProvider"] = "foreign-provider"
+					case "cold-partial-settings":
+						metadata["reasoningEffort"] = "xhigh"
+					case "cold-missing-model":
+						delete(metadata, "model")
+					}
+				}
 				switch fault {
 				case "forked-native":
 					metadata["forkedFromId"] = "copied-source"
@@ -91,6 +126,9 @@ func testGoalCreationOrdinaryBootstrap(t *testing.T, explicit bool, fault string
 				result["thread"] = metadata
 			case "thread/turns/list", "thread/items/list", "thread/queue/list":
 				result["data"] = []any{}
+				if fault == "cold-turn" && req["method"] == "thread/turns/list" {
+					result["data"] = []any{map[string]any{"id": "previous-turn", "status": "completed"}}
+				}
 			case "thread/goal/get":
 				result["goal"] = goal
 				if disabled {
@@ -124,6 +162,10 @@ func testGoalCreationOrdinaryBootstrap(t *testing.T, explicit bool, fault string
 				if goal.Status == codex.GoalActive || params["model"] != "retained-model" || params["modelProvider"] != "retained-provider" {
 					mu.Unlock()
 					return fmt.Errorf("bootstrap resumed active goal or changed saved settings: %v", params)
+				}
+				if cold && params["config"].(map[string]any)["model_reasoning_effort"] != "xhigh" {
+					mu.Unlock()
+					return fmt.Errorf("cold retry replaced accepted effort: %v", params)
 				}
 				for _, field := range []string{"developerInstructions", "approvalPolicy", "sandbox"} {
 					if _, present := params[field]; present {
@@ -170,7 +212,7 @@ func testGoalCreationOrdinaryBootstrap(t *testing.T, explicit bool, fault string
 	switch fault {
 	case "missing-marker":
 		manifest = strings.Replace(strings.Replace(manifest, "schema: 2", "schema: 1", 1), "  initial_goal_attempted: false\n", "", 1)
-	case "attempted":
+	case "attempted", "cold-attempted":
 		manifest = strings.Replace(manifest, "initial_goal_attempted: false", "initial_goal_attempted: true", 1)
 	case "forked-manifest":
 		manifest += "forked_from: source\n"
@@ -256,7 +298,14 @@ func testGoalCreationOrdinaryBootstrap(t *testing.T, explicit bool, fault string
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := prepareCreationGoalPolicy(context.Background(), client, runtime, stateRoot, "accepted-id", false); err == nil {
+	acceptedSettings := codex.ThreadSettings{Model: "retained-model", ReasoningEffort: "xhigh"}
+	if explicit {
+		acceptedSettings.ModelProvider = "retained-provider"
+	}
+	if fault == "cold-missing-settings" {
+		acceptedSettings.Model = ""
+	}
+	if err := prepareCreationGoalPolicy(context.Background(), client, runtime, stateRoot, "accepted-id", false, acceptedSettings); err == nil {
 		t.Fatal("lost ACK or unproved root marked creation prepared")
 	}
 	store := userstate.GoalPolicyStore{Root: stateRoot, Workspace: workspace}
@@ -264,7 +313,7 @@ func testGoalCreationOrdinaryBootstrap(t *testing.T, explicit bool, fault string
 	if err != nil || !p.Pending || p.Enabled {
 		t.Fatal("lost bootstrap checkpoint", p, err)
 	}
-	if disabled && fault != "disabled" {
+	if disabled && fault != "disabled" && fault != "cold-restart" {
 		mu.Lock()
 		defer mu.Unlock()
 		wantEffects := 0
@@ -279,7 +328,7 @@ func testGoalCreationOrdinaryBootstrap(t *testing.T, explicit bool, fault string
 	mu.Lock()
 	loseACK = false
 	mu.Unlock()
-	if err := prepareCreationGoalPolicy(context.Background(), client, runtime, stateRoot, "accepted-id", false); err != nil {
+	if err := prepareCreationGoalPolicy(context.Background(), client, runtime, stateRoot, "accepted-id", false, acceptedSettings); err != nil {
 		t.Fatal(err)
 	}
 	p, err = store.Load(scope)

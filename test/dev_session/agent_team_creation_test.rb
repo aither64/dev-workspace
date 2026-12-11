@@ -3,6 +3,37 @@
 require_relative '../support/dev_session_test_case'
 
 class DevSessionTest < Minitest::Test
+  def test_goal_policy_preparation_forwards_frozen_creation_settings
+    with_workspace do |workspace|
+      runner = DevSession::Runner.new(workspace:, authority_dir: File.join(workspace, 'authority'),
+        codex_socket: '/run/test/codex.sock', codex_version: '0.174.0',
+        portal_command: ['fixture-portal'], env: {'XDG_STATE_HOME' => File.join(workspace, '.state')},
+        out: StringIO.new, err: StringIO.new)
+      captured = []
+      runner.define_singleton_method(:creation_capture) do |argv, env:, pass_fds:|
+        raise 'creation owner descriptor lost' unless pass_fds.length == 1 &&
+          env['DEV_SESSION_LIFECYCLE_LOCK_FD'] == pass_fds.first.fileno.to_s
+        captured << argv
+        ''
+      end
+      runner.send(:with_slug_lock, 'destination') do
+        [nil, 'saved-provider'].each do |provider|
+          runner.send(:prepare_portal_goal_policy!, 'destination', 'saved-root', nil,
+            model: 'saved-model', effort: 'high', provider:)
+        end
+      end
+      captured.each do |argv|
+        assert_equal(['fixture-portal', 'thread', 'prepare-goal-policy'], argv.first(3))
+        assert_equal('saved-root', argv.fetch(argv.index('--thread-id') + 1))
+        assert_equal('saved-model', argv.fetch(argv.index('--model') + 1))
+        assert_equal('high', argv.fetch(argv.index('--effort') + 1))
+        assert_includes(argv, '--require-runtime')
+      end
+      refute_includes(captured.first, '--provider')
+      assert_equal('saved-provider', captured.last.fetch(captured.last.index('--provider') + 1))
+    end
+  end
+
   def test_creation_journal_writer_rejects_oversize_before_publication
     with_workspace do |workspace|
       runner = DevSession::Runner.new(workspace:, out: StringIO.new, err: StringIO.new)
