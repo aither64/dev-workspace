@@ -1,0 +1,96 @@
+//go:build linux
+
+package supervisor
+
+import (
+	"context"
+	"errors"
+	"os"
+	"sync/atomic"
+)
+
+type workerServer struct {
+	scope  WorkerScope
+	launch func(context.Context, WorkerScope, WorkerRequest) (WorkerReceipt, error)
+	// Odd while a mutation owns the single lead writer. Passive inspection
+	// never takes this slot or the durable member lock.
+	mutation atomic.Uint64
+}
+
+func (s *workerServer) handle(ctx context.Context, wire WorkerWireRequest) WorkerWireReply {
+	reply := WorkerWireReply{Request: wire, Outcome: WorkerRejected}
+	if wire.Host != s.scope.Host.WorkerHost() {
+		return reply
+	}
+	request, err := readStagedWorker(s.scope, wire)
+	if err != nil {
+		return reply
+	}
+	if wire.Operation == WorkerWireInspect {
+		reply.Receipt, reply.Outcome = s.inspect(request)
+		return reply
+	}
+	if (wire.Operation == WorkerWireStart && request.Action != WorkerStart) ||
+		(wire.Operation == WorkerWireResume && request.Action != WorkerResume) {
+		return reply
+	}
+
+	generation := s.mutation.Load()
+	if generation%2 != 0 || !s.mutation.CompareAndSwap(generation, generation+1) {
+		reply.Outcome = WorkerHeld
+		return reply
+	}
+	defer s.mutation.Add(1)
+
+	// The supervisor owns an admitted attempt after the complete frame. A
+	// client disconnect only loses the reply; the first attempt still records
+	// its outcome. Supervisor cancellation retains the usual unknown fence.
+	receipt, err := s.launch(ctx, s.scope, request)
+	switch {
+	case err == nil:
+		reply.Receipt, reply.Outcome = &receipt, WorkerFound
+	case errors.Is(err, ErrWorkerHeld):
+		reply.Outcome = WorkerHeld
+		if receipt.RequestID == request.ID {
+			reply.Receipt = &receipt
+		}
+	case errors.Is(err, ErrWorkerConflict):
+		reply.Outcome = WorkerConflict
+	}
+	return reply
+}
+
+func (s *workerServer) inspect(request WorkerRequest) (*WorkerReceipt, WorkerOutcome) {
+	generation := s.mutation.Load()
+	if generation%2 != 0 {
+		return nil, WorkerHeld
+	}
+	attempt, err := inspectWorkerAttempt(s.scope, request.Member)
+	if s.mutation.Load() != generation {
+		// Publication of the observed receipt may overlap a directory sync.
+		return nil, WorkerHeld
+	}
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return nil, WorkerMissing
+	case err != nil:
+		return nil, WorkerHeld
+	case attempt.Request != request:
+		return nil, WorkerConflict
+	default:
+		receipt := attempt.receipt()
+		return &receipt, WorkerFound
+	}
+}
+
+// The fixed host bootstrap supplies the tool search path and host CA paths.
+// Keep its systemd invocation and credential snapshot out of the child env.
+func workerEnvironment() []string {
+	env := []string{"LANG=C.UTF-8", "LC_ALL=C.UTF-8"}
+	for _, key := range []string{"PATH", "NIX_SSL_CERT_FILE", "SSL_CERT_FILE", "LOCALE_ARCHIVE", "TMPDIR", "USER", "LOGNAME"} {
+		if value, ok := os.LookupEnv(key); ok {
+			env = append(env, key+"="+value)
+		}
+	}
+	return env
+}

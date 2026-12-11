@@ -1051,6 +1051,8 @@ func serve(args []string) error {
 		NamingSocket: namingSocket, NamingModelCatalogFile: namingCatalog,
 		ClusterProviders: options.clusterProviders,
 		Logger:           logger, Codex: codexClient,
+
+		CheckWorkspaceRegistration: workspaceRegistrationCheck(os.Getenv("DEV_WORKSPACES_CONFIG")),
 	})
 	if err != nil {
 		if stopContext.Err() != nil && errors.Is(err, stopContext.Err()) {

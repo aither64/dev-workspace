@@ -1,0 +1,482 @@
+// Package sessionlaunch continues the portal's admitted lead-only creation.
+// The caller owns authorization and holds transition SH, creation EX, and
+// runtime EX across each explicit continuation or publication.
+package sessionlaunch
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"regexp"
+	"strconv"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
+	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
+)
+
+var (
+	ErrConflict = errors.New("snajpagent creation identity differs")
+	ErrHeld     = errors.New("snajpagent creation is held")
+	uuid        = regexp.MustCompile(`^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
+	hex32       = regexp.MustCompile(`^[0-9a-f]{32}$`)
+	hex64       = regexp.MustCompile(`^[0-9a-f]{64}$`)
+)
+
+const snajpagent agentbackend.Kind = "snajpagent"
+
+// Spec is the immutable projection of the caller's verified accepted receipt.
+// The caller provisions the exact private layout and verifies the registered
+// package root before continuing. This projection carries no input contents.
+type Spec struct {
+	Descriptor         supervisor.Descriptor    `json:"descriptor"`
+	Worker             supervisor.WorkerRequest `json:"worker"`
+	ReceiptID          string                   `json:"receipt_id"`
+	LeadIncarnation    string                   `json:"lead_incarnation"`
+	InitialOperationID string                   `json:"initial_operation_id"`
+	InstanceDirectory  string                   `json:"instance_directory"`
+	PackageRoot        string                   `json:"package_root"`
+	WorkspaceUID       uint32                   `json:"workspace_uid"`
+}
+
+// Host is implemented by the committed hostcontroller.
+type Host interface {
+	Prepare(supervisor.Descriptor, string) (hostcontroller.RequestRef, error)
+	ValidateRequest(supervisor.Descriptor, hostcontroller.RequestRef) error
+	Start(context.Context, supervisor.Descriptor, hostcontroller.RequestRef, *hostcontroller.InvocationRef) (hostcontroller.HostObservation, error)
+	Inspect(context.Context, hostcontroller.RequestRef) (hostcontroller.HostObservation, error)
+	ObserveReady(context.Context, supervisor.Descriptor, hostcontroller.HostObservation, string, uint32) (supervisor.Observation, error)
+}
+
+// Worker is the composed supervisor client. Its implementation stages the
+// approved record and authenticates exchanges at the connected Unix peer.
+type Worker interface {
+	StageWorker(supervisor.Observation, supervisor.WorkerRequest) (supervisor.WorkerRequestRef, error)
+	ExchangeWorker(context.Context, hostcontroller.HostObservation, supervisor.Observation, uint32, supervisor.WorkerOperation, supervisor.WorkerRequestRef) (supervisor.WorkerWireReply, error)
+}
+
+type Controller struct {
+	Bindings session.BackendBindingStore
+	Admit    session.SnajpagentBindingAdmission
+	Host     Host
+	Worker   Worker
+}
+
+type Phase string
+
+const (
+	Accepted     Phase = "accepted"
+	HostIssued   Phase = "host-issued"
+	HostRunning  Phase = "host-running"
+	HostReady    Phase = "host-ready"
+	WorkerIssued Phase = "worker-issued"
+	LeadProved   Phase = "lead-proved"
+	InputProved  Phase = "input-proved"
+	Ready        Phase = "ready"
+)
+
+// Progress is retained creation evidence. Runtime liveness and effect
+// authority require their own verification.
+type Progress struct {
+	Phase    Phase
+	Binding  session.BackendBinding
+	Host     hostcontroller.RequestRef
+	Worker   supervisor.WorkerRequestRef
+	Lead     ownerlaunch.Owner
+	Observed supervisor.Observation
+	Input    sessionview.Receipt
+}
+
+// InitialInputRef is the exact proof request for the admitted initial input.
+// Owner.InstanceID is the native owner generation.
+type InitialInputRef struct {
+	OperationID  string
+	Conversation agentbackend.ConversationRef
+	Owner        ownerlaunch.Owner
+}
+
+// VerifyInitialInput reads the verified native receipt for the exact accepted
+// input, payload and owner. It must not submit or retry the input.
+type VerifyInitialInput func(context.Context, InitialInputRef) (sessionview.Receipt, error)
+
+func (s Spec) sessionRef() agentbackend.SessionRef {
+	d := s.Descriptor
+	return agentbackend.SessionRef{Workspace: d.Workspace, Slug: d.Slug, Incarnation: d.Incarnation}
+}
+
+func (s Spec) reservation() session.BackendBinding {
+	d := s.Descriptor
+	return session.BackendBinding{
+		Schema: 1, Backend: snajpagent, BackendContract: 1, Workspace: d.Workspace, Slug: d.Slug,
+		SessionIncarnation: d.Incarnation, CreationReceiptID: s.ReceiptID, Revision: 1, State: "creating",
+		Conversations: []session.BackendConversation{{Address: "lead", Incarnation: s.LeadIncarnation, State: "creating"}},
+	}
+}
+
+func (s Spec) validate(workspace string) error {
+	d, w := s.Descriptor, s.Worker
+	relative, err := filepath.Rel(workspace, w.WorkingDirectory)
+	if d.Schema != 1 || d.Workspace != workspace || !absolute(workspace) || !session.ValidSlug(d.Slug) ||
+		!hex64.MatchString(d.Incarnation) || d.BindingRevision != 1 || !uuid.MatchString(d.InstanceID) ||
+		!uuid.MatchString(d.RequestID) || d.ReplacesRequestID != "" || !absolute(d.AppStorePath) ||
+		!hex64.MatchString(s.ReceiptID) || !hex64.MatchString(s.LeadIncarnation) ||
+		!hex32.MatchString(s.InitialOperationID) || s.WorkspaceUID == 0 ||
+		!absolute(s.InstanceDirectory) || filepath.Base(s.InstanceDirectory) != d.InstanceID ||
+		filepath.Base(filepath.Dir(s.InstanceDirectory)) != "instances" ||
+		s.PackageRoot != filepath.Join(s.InstanceDirectory, "requests", d.RequestID, "package-root") ||
+		w.Member != "lead" || !uuid.MatchString(w.ID) || w.Action != supervisor.WorkerStart ||
+		!absolute(w.WorkingDirectory) || err != nil || relative == ".." || strings.HasPrefix(relative, "../") ||
+		!hex64.MatchString(w.ConfigDigest) || w.Name == "" || len(w.Name) > 16384 ||
+		!utf8.ValidString(w.Name) || strings.ContainsFunc(w.Name, unicode.IsControl) ||
+		w.SessionID != "" || w.PreviousRequestID != "" {
+		return ErrConflict
+	}
+	return nil
+}
+
+func absolute(path string) bool {
+	return len(path) <= 4096 && filepath.IsAbs(path) && filepath.Clean(path) == path &&
+		utf8.ValidString(path) && !strings.ContainsFunc(path, unicode.IsControl)
+}
+
+func (c *Controller) admission(ctx context.Context, spec Spec) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := spec.validate(c.Bindings.Workspace); err != nil {
+		return err
+	}
+	if c.Admit == nil {
+		return ErrHeld
+	}
+	return c.Admit(ctx, spec.sessionRef(), spec.ReceiptID)
+}
+
+// Inspect reads only the stored continuation and retained binding. It does not
+// reserve a session, call an effect, or infer readiness from a pending phase.
+func (c *Controller) Inspect(spec Spec) (Progress, error) {
+	record, err := c.load(spec)
+	if err != nil {
+		return Progress{}, err
+	}
+	binding, err := c.retainedBinding(spec, record)
+	if err != nil {
+		return Progress{}, err
+	}
+	return record.progress(binding), nil
+}
+
+// Continue stages or reconciles one host launch and one lead launch. After an
+// issued checkpoint, only exact observation can advance that attempt. The
+// native ID is pinned while the session binding remains creating.
+func (c *Controller) Continue(ctx context.Context, spec Spec) (result Progress, err error) {
+	if c.Host == nil || c.Worker == nil {
+		return Progress{}, ErrHeld
+	}
+	if err := c.admission(ctx, spec); err != nil {
+		return Progress{}, err
+	}
+	record, err := c.load(spec)
+	if errors.Is(err, os.ErrNotExist) {
+		record, err = c.begin(spec)
+	}
+	if err != nil {
+		return Progress{}, err
+	}
+	snapshot, err := c.bindingSnapshot(ctx, spec, record)
+	if err != nil {
+		return Progress{}, err
+	}
+	binding := snapshot.Binding()
+	defer func() { result = record.progress(binding) }()
+
+	fresh, ready, err := c.continueHost(ctx, record)
+	if err != nil {
+		return Progress{}, err
+	}
+	owner, err := c.continueLead(ctx, record, fresh, ready)
+	if err != nil {
+		return Progress{}, err
+	}
+	if binding.Revision == 1 {
+		next := boundLead(spec, owner)
+		updated, err := c.Bindings.CompareAndSwapSnajpagent(ctx, snapshot, next, c.Admit)
+		if err != nil {
+			return Progress{}, err
+		}
+		binding = updated.Binding()
+	}
+	return Progress{}, nil
+}
+
+// PublishReady is the explicit ready boundary. It accepts a verifier for the
+// original operation and exact bound owner, and never sends input itself.
+func (c *Controller) PublishReady(ctx context.Context, spec Spec, verify VerifyInitialInput) (result Progress, err error) {
+	if c.Host == nil || c.Worker == nil || verify == nil {
+		return Progress{}, ErrHeld
+	}
+	if err := c.admission(ctx, spec); err != nil {
+		return Progress{}, err
+	}
+	record, err := c.load(spec)
+	if err != nil {
+		return Progress{}, err
+	}
+	if record.Phase != LeadProved && record.Phase != InputProved {
+		return Progress{}, ErrHeld
+	}
+	snapshot, err := c.bindingSnapshot(ctx, spec, record)
+	if err != nil {
+		return Progress{}, err
+	}
+	binding := snapshot.Binding()
+	defer func() { result = record.progress(binding) }()
+	if binding.Revision < 2 {
+		return Progress{}, ErrHeld
+	}
+
+	fresh, ready, err := c.continueHost(ctx, record)
+	if err != nil {
+		return Progress{}, err
+	}
+	owner, err := c.continueLead(ctx, record, fresh, ready)
+	if err != nil {
+		return Progress{}, err
+	}
+	if record.Phase == LeadProved {
+		if err := c.admission(ctx, spec); err != nil {
+			return Progress{}, err
+		}
+		ref := InitialInputRef{OperationID: spec.InitialOperationID, Owner: owner, Conversation: agentbackend.ConversationRef{
+			Session: spec.sessionRef(), Backend: snajpagent, Member: "lead", Incarnation: spec.LeadIncarnation, NativeID: owner.SessionID,
+		}}
+		proof, err := verify(ctx, ref)
+		if err != nil {
+			return Progress{}, fmt.Errorf("%w: initial input admission: %w", ErrHeld, err)
+		}
+		if !inputMatches(proof, spec.InitialOperationID) {
+			return Progress{}, fmt.Errorf("%w: exact committed initial input unproved", ErrHeld)
+		}
+		if err := c.checkpoint(record, func(next *continuation) {
+			next.Phase, next.Input = InputProved, &proof
+		}); err != nil {
+			return Progress{}, err
+		}
+	}
+	if binding.Revision == 2 {
+		updated, err := c.Bindings.CompareAndSwapSnajpagent(ctx, snapshot, readyBinding(spec, owner), c.Admit)
+		if err != nil {
+			return Progress{}, err
+		}
+		binding = updated.Binding()
+	}
+	return Progress{}, nil
+}
+
+func (c *Controller) continueHost(ctx context.Context, record *continuation) (hostcontroller.HostObservation, supervisor.Observation, error) {
+	s := record.Spec
+	var fresh hostcontroller.HostObservation
+	var err error
+	if record.Phase == Accepted {
+		if err := c.admission(ctx, s); err != nil {
+			return fresh, supervisor.Observation{}, err
+		}
+		var ref hostcontroller.RequestRef
+		ref, err = c.Host.Prepare(s.Descriptor, s.PackageRoot)
+		if err != nil {
+			return fresh, supervisor.Observation{}, err
+		}
+		if !hostRefMatches(ref, s.Descriptor) {
+			return fresh, supervisor.Observation{}, ErrConflict
+		}
+		if err := c.admission(ctx, s); err != nil {
+			return fresh, supervisor.Observation{}, err
+		}
+		if err := c.checkpoint(record, func(next *continuation) {
+			next.Phase, next.Host = HostIssued, &ref
+		}); err != nil {
+			return fresh, supervisor.Observation{}, err
+		}
+		fresh, err = c.Host.Start(ctx, s.Descriptor, ref, nil)
+	} else {
+		if err := c.Host.ValidateRequest(s.Descriptor, *record.Host); err != nil {
+			return fresh, supervisor.Observation{}, err
+		}
+		fresh, err = c.Host.Inspect(ctx, *record.Host)
+	}
+	if err != nil {
+		return fresh, supervisor.Observation{}, fmt.Errorf("%w: host invocation: %w", ErrHeld, err)
+	}
+	if fresh.RequestRef != *record.Host {
+		return fresh, supervisor.Observation{}, ErrConflict
+	}
+	if fresh.Outcome != hostcontroller.Running {
+		return fresh, supervisor.Observation{}, fmt.Errorf("%w: host invocation not running", ErrHeld)
+	}
+	if !runningMatches(fresh, *record.Host) || (record.Running != nil && *record.Running != fresh) {
+		return fresh, supervisor.Observation{}, ErrConflict
+	}
+	if record.Phase == HostIssued {
+		if err := c.checkpoint(record, func(next *continuation) {
+			next.Phase, next.Running = HostRunning, &fresh
+		}); err != nil {
+			return fresh, supervisor.Observation{}, err
+		}
+	}
+	ready, err := c.Host.ObserveReady(ctx, s.Descriptor, fresh, filepath.Join(s.InstanceDirectory, "control.sock"), s.WorkspaceUID)
+	if err != nil {
+		return fresh, ready, fmt.Errorf("%w: supervisor readiness: %w", ErrHeld, err)
+	}
+	if !supervisorMatches(ready, *record.Host, s.Descriptor) || ready.BootID != fresh.BootID ||
+		ready.InvocationID != fresh.InvocationID || ready.ControlGroup != fresh.ControlGroup || ready.PID != fresh.MainPID {
+		return fresh, ready, ErrConflict
+	}
+	if record.Supervisor != nil && ready != *record.Supervisor {
+		return fresh, ready, ErrConflict
+	}
+	if record.Phase == HostRunning {
+		err = c.checkpoint(record, func(next *continuation) {
+			next.Phase, next.Supervisor = HostReady, &ready
+		})
+	}
+	return fresh, ready, err
+}
+
+func (c *Controller) continueLead(ctx context.Context, record *continuation, fresh hostcontroller.HostObservation, ready supervisor.Observation) (ownerlaunch.Owner, error) {
+	s := record.Spec
+	op := supervisor.WorkerWireInspect
+	if record.Phase == HostReady {
+		if err := c.admission(ctx, s); err != nil {
+			return ownerlaunch.Owner{}, err
+		}
+		ref, err := c.Worker.StageWorker(ready, s.Worker)
+		if err != nil {
+			return ownerlaunch.Owner{}, err
+		}
+		if !workerRefMatches(ref, s.Worker) {
+			return ownerlaunch.Owner{}, ErrConflict
+		}
+		if err := c.admission(ctx, s); err != nil {
+			return ownerlaunch.Owner{}, err
+		}
+		if err := c.checkpoint(record, func(next *continuation) {
+			next.Phase, next.Worker = WorkerIssued, &ref
+		}); err != nil {
+			return ownerlaunch.Owner{}, err
+		}
+		op = supervisor.WorkerWireStart
+	}
+	reply, err := c.Worker.ExchangeWorker(ctx, fresh, ready, s.WorkspaceUID, op, *record.Worker)
+	if err != nil {
+		return ownerlaunch.Owner{}, fmt.Errorf("%w: lead operation: %w", ErrHeld, err)
+	}
+	if reply.Request != (supervisor.WorkerWireRequest{
+		Version: supervisor.WorkerWireVersion, Operation: op, Host: ready.WorkerHost(), Worker: *record.Worker,
+	}) {
+		return ownerlaunch.Owner{}, ErrConflict
+	}
+	if reply.Outcome != supervisor.WorkerFound || reply.Receipt == nil || reply.Receipt.State != supervisor.WorkerReady {
+		return ownerlaunch.Owner{}, fmt.Errorf("%w: exact lead receipt not ready", ErrHeld)
+	}
+	owner := reply.Receipt.Owner
+	if reply.Receipt.RequestID != record.Worker.RequestID || reply.Receipt.PreviousOwner != (ownerlaunch.Owner{}) ||
+		!ownerMatches(owner, ready) || (record.Owner != nil && *record.Owner != owner) {
+		return ownerlaunch.Owner{}, ErrConflict
+	}
+	if record.Phase == WorkerIssued {
+		err = c.checkpoint(record, func(next *continuation) {
+			next.Phase, next.Owner = LeadProved, &owner
+		})
+	}
+	return owner, err
+}
+
+func (c *Controller) retainedBinding(spec Spec, record *continuation) (session.BackendBinding, error) {
+	binding, err := c.Bindings.LoadRetained(spec.Descriptor.Slug)
+	if errors.Is(err, agentbackend.ErrNotBound) && record.Phase == Accepted {
+		return session.BackendBinding{}, nil
+	}
+	if err != nil {
+		return session.BackendBinding{}, err
+	}
+	return binding, record.checkBinding(binding)
+}
+
+func (c *Controller) bindingSnapshot(ctx context.Context, spec Spec, record *continuation) (session.SnajpagentBindingSnapshot, error) {
+	if _, err := c.retainedBinding(spec, record); err != nil {
+		return session.SnajpagentBindingSnapshot{}, err
+	}
+	snapshot, err := c.Bindings.ReserveSnajpagent(ctx, spec.reservation(), c.Admit)
+	if err != nil {
+		return snapshot, err
+	}
+	return snapshot, record.checkBinding(snapshot.Binding())
+}
+
+func boundLead(spec Spec, owner ownerlaunch.Owner) session.BackendBinding {
+	binding := spec.reservation()
+	binding.Revision = 2
+	binding.Conversations[0].NativeID = owner.SessionID
+	return binding
+}
+
+func readyBinding(spec Spec, owner ownerlaunch.Owner) session.BackendBinding {
+	binding := boundLead(spec, owner)
+	binding.Revision, binding.State, binding.Conversations[0].State = 3, "ready", "ready"
+	return binding
+}
+
+func (r continuation) checkBinding(binding session.BackendBinding) error {
+	if r.Phase != InputProved && reflect.DeepEqual(binding, r.Spec.reservation()) {
+		return nil
+	}
+	if r.Owner != nil && reflect.DeepEqual(binding, boundLead(r.Spec, *r.Owner)) {
+		return nil
+	}
+	if r.Phase == InputProved && reflect.DeepEqual(binding, readyBinding(r.Spec, *r.Owner)) {
+		return nil
+	}
+	return ErrConflict
+}
+
+func hostRefMatches(ref hostcontroller.RequestRef, d supervisor.Descriptor) bool {
+	return ref.InstanceID == d.InstanceID && ref.RequestID == d.RequestID && hex64.MatchString(ref.Digest)
+}
+
+func workerRefMatches(ref supervisor.WorkerRequestRef, w supervisor.WorkerRequest) bool {
+	return ref.Member == w.Member && ref.RequestID == w.ID && hex64.MatchString(ref.Digest)
+}
+
+func runningMatches(fresh hostcontroller.HostObservation, ref hostcontroller.RequestRef) bool {
+	return fresh.Outcome == hostcontroller.Running && fresh.ErrorCode == "" && fresh.RequestRef == ref &&
+		uuid.MatchString(fresh.BootID) && hex32.MatchString(fresh.InvocationID) &&
+		strings.Trim(fresh.InvocationID, "0") != "" && fresh.MainPID > 0 &&
+		fresh.ControlGroup == "/system.slice/workspace-snajpagent-session@"+ref.InstanceID+".service"
+}
+
+func supervisorMatches(o supervisor.Observation, ref hostcontroller.RequestRef, d supervisor.Descriptor) bool {
+	ticks, err := strconv.ParseUint(o.PIDStart, 10, 64)
+	return o.Version == 1 && o.Descriptor == d && o.Digest == ref.Digest && uuid.MatchString(o.BootID) &&
+		hex32.MatchString(o.InvocationID) && strings.Trim(o.InvocationID, "0") != "" && o.PID > 0 &&
+		o.ControlGroup == "/system.slice/workspace-snajpagent-session@"+d.InstanceID+".service" &&
+		err == nil && ticks > 0 && strconv.FormatUint(ticks, 10) == o.PIDStart
+}
+
+func ownerMatches(owner ownerlaunch.Owner, ready supervisor.Observation) bool {
+	return hex32.MatchString(owner.SessionID) && hex32.MatchString(owner.InstanceID) &&
+		owner.BootID == ready.BootID && owner.PID > 0 && owner.StartTicks > 0
+}
+
+func inputMatches(receipt sessionview.Receipt, operationID string) bool {
+	return receipt.RequestID == operationID && receipt.Status == sessionview.Committed && receipt.Sequence > 0 &&
+		receipt.Event == "input_received"
+}

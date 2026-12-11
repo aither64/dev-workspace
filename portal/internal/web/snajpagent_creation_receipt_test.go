@@ -1,0 +1,192 @@
+package web
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
+	"github.com/aither64/dev-workspace/portal/internal/session"
+)
+
+func snajpagentNewFixture() snajpagentCreationReceipt {
+	input := snajpagentInitialInput{
+		BrowserID: "44444444-4444-4444-8444-444444444444", OperationID: strings.Repeat("a", 32),
+		Text:          "Review the existing workspace.\nKeep this input exact.",
+		AttachmentIDs: []string{"55555555-5555-4555-8555-555555555555", "66666666-6666-4666-8666-666666666666"},
+	}
+	input.PayloadDigest = input.digest()
+	return snajpagentCreationReceipt{
+		Schema: 6, WorkspaceName: "example", Workspace: "/workspace", ReceiptID: strings.Repeat("a", 64),
+		DeletionHistorySHA256: strings.Repeat("b", 64), AcceptedAt: "2026-12-11T12:00:00Z",
+		Request: snajpagentNewRequest{
+			Kind: "new", Backend: "snajpagent", Slug: "2026-12-11-example",
+			PreparationID: "77777777-7777-4777-8777-777777777777", PreparationDigest: strings.Repeat("c", 64),
+			Sensitive: true, Profile: "codex-lb", Model: "gpt-6", Effort: "high", InitialInput: input,
+		},
+		Snajpagent: snajpagentCreationIdentity{
+			BackendContract: 1, SessionIncarnation: strings.Repeat("d", 64), LeadIncarnation: strings.Repeat("e", 64),
+			HostInstanceID: "11111111-1111-4111-8111-111111111111", HostRequestID: "22222222-2222-4222-8222-222222222222",
+			WorkerRequestID: "33333333-3333-4333-8333-333333333333", ConfigDigest: strings.Repeat("f", 64),
+		},
+	}
+}
+
+func TestSnajpagentNewReceiptRoundTripAndLegacyRefusal(t *testing.T) {
+	receipt := snajpagentNewFixture()
+	data, err := receipt.encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	replayed, err := decodeSnajpagentCreationReceipt(data, receipt.WorkspaceName, receipt.Workspace, receipt.Request.Slug)
+	if err != nil || !receipt.sameRequest(replayed) || !reflect.DeepEqual(receipt, replayed) {
+		t.Fatalf("receipt did not decode as accepted: %v", err)
+	}
+	again, err := replayed.encode()
+	if err != nil || !bytes.Equal(data, again) {
+		t.Fatalf("receipt encoding did not preserve the accepted record: %v", err)
+	}
+	var legacyRaw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &legacyRaw); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateCreationReceiptShape(legacyRaw); err == nil {
+		t.Fatal("legacy creation reader accepted schema 6")
+	}
+	store := newTestServer(t)
+	path := store.creationPath(receipt.Request.Slug)
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.requireCodexSessionBackend(receipt.Request.Slug); !errors.Is(err, agentbackend.ErrUnsupportedBinding) {
+		t.Fatalf("legacy Codex guard did not hold accepted New: %v", err)
+	}
+	for _, scope := range [][3]string{
+		{"other", receipt.Workspace, receipt.Request.Slug},
+		{receipt.WorkspaceName, "/other", receipt.Request.Slug},
+		{receipt.WorkspaceName, receipt.Workspace, "another"},
+	} {
+		if _, err := decodeSnajpagentCreationReceipt(data, scope[0], scope[1], scope[2]); err == nil {
+			t.Fatalf("accepted a different destination: %#v", scope)
+		}
+	}
+}
+
+func TestSnajpagentNewReceiptRejectsPartialOrForeignEvidence(t *testing.T) {
+	receipt := snajpagentNewFixture()
+	data, err := receipt.encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, from, to string
+	}{
+		{"unknown-schema", `"schema":6`, `"schema":7`},
+		{"duplicate-schema", `"schema":6`, `"schema":6,"schema":6`},
+		{"codex", `"backend":"snajpagent"`, `"backend":"codex"`},
+		{"plan", `"kind":"new"`, `"kind":"plan"`},
+		{"fork-provenance", `"kind":"new"`, `"kind":"new","source":"another"`},
+		{"missing-goal-preference", `"automaticGoal":false,`, ""},
+		{"null-goal-preference", `"automaticGoal":false`, `"automaticGoal":null`},
+		{"case-alias", `"automaticGoal":false`, `"AutomaticGoal":false`},
+		{"contract", `"backendContract":1`, `"backendContract":1.0`},
+		{"native-id-in-receipt", `"backendContract":1`, `"backendContract":1,"nativeId":"unproved"`},
+		{"browser-id", receipt.Request.InitialInput.BrowserID, strings.Repeat("b", 32)},
+		{"native-id", `"operationId":"` + receipt.Request.InitialInput.OperationID + `"`, `"operationId":"` + receipt.Request.InitialInput.BrowserID + `"`},
+		{"payload-digest", receipt.Request.InitialInput.PayloadDigest, strings.Repeat("0", 64)},
+		{"unknown-profile", `"profile":"codex-lb"`, `"profile":"default"`},
+		{"default-effort", `"effort":"high"`, `"effort":"default"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mutated := bytes.Replace(data, []byte(tc.from), []byte(tc.to), 1)
+			if bytes.Equal(data, mutated) {
+				t.Fatal("fixture did not mutate")
+			}
+			if _, err := decodeSnajpagentCreationReceipt(mutated, receipt.WorkspaceName, receipt.Workspace, receipt.Request.Slug); err == nil {
+				t.Fatal("invalid receipt decoded")
+			}
+		})
+	}
+}
+
+func TestSnajpagentNewReceiptReplayPinsFrozenSelections(t *testing.T) {
+	original := snajpagentNewFixture()
+	same := snajpagentNewFixture()
+	same.AcceptedAt = "2026-12-11T12:10:00Z"
+	if !original.sameRequest(same) {
+		t.Fatal("progress time changed accepted intent")
+	}
+	for _, change := range []func(*snajpagentCreationReceipt){
+		func(r *snajpagentCreationReceipt) { r.Request.AutomaticGoal = true },
+		func(r *snajpagentCreationReceipt) { r.Request.BrowserNotificationsEnabled = new(bool) },
+		func(r *snajpagentCreationReceipt) { r.Request.Profile = "codex" },
+		func(r *snajpagentCreationReceipt) { r.Request.Effort = "medium" },
+		func(r *snajpagentCreationReceipt) { r.Snajpagent.WorkerRequestID = r.Snajpagent.HostRequestID },
+		func(r *snajpagentCreationReceipt) { r.Request.InitialInput.OperationID = strings.Repeat("7", 32) },
+		func(r *snajpagentCreationReceipt) {
+			input := &r.Request.InitialInput
+			input.AttachmentIDs[0], input.AttachmentIDs[1] = input.AttachmentIDs[1], input.AttachmentIDs[0]
+			input.PayloadDigest = input.digest()
+		},
+	} {
+		other := snajpagentNewFixture()
+		change(&other)
+		if original.sameRequest(other) {
+			t.Fatal("same request ID silently accepted changed immutable input")
+		}
+	}
+}
+
+func TestSnajpagentNewReceiptMatchesExactBoundInput(t *testing.T) {
+	receipt := snajpagentNewFixture()
+	native, generation := strings.Repeat("1", 32), strings.Repeat("2", 32)
+	ref := agentbackend.ConversationRef{
+		Session: agentbackend.SessionRef{Workspace: receipt.Workspace, Slug: receipt.Request.Slug, Incarnation: receipt.Snajpagent.SessionIncarnation},
+		Backend: "snajpagent", Member: "lead", Incarnation: receipt.Snajpagent.LeadIncarnation, NativeID: native,
+	}
+	binding := session.BackendBinding{
+		Schema: 1, Backend: "snajpagent", BackendContract: 1, Workspace: ref.Session.Workspace,
+		Slug: ref.Session.Slug, SessionIncarnation: ref.Session.Incarnation, CreationReceiptID: receipt.ReceiptID,
+		Revision: 2, State: "creating",
+		Conversations: []session.BackendConversation{{Address: "lead", Incarnation: ref.Incarnation, State: "creating", NativeID: native}},
+	}
+	target := agentbackend.ExecutionHandle{Conversation: ref, Generation: generation}
+	input := receipt.Request.InitialInput
+	exact := snajpagentInitialInputObservation{Target: target, BrowserID: input.BrowserID, OperationID: input.OperationID, PayloadDigest: input.PayloadDigest}
+	if !receipt.matchesInitialInput(binding, target, exact) {
+		t.Fatal("proved lead could not join the accepted input before readiness")
+	}
+	for _, change := range []func(*snajpagentInitialInputObservation){
+		func(o *snajpagentInitialInputObservation) { o.Target.Generation = strings.Repeat("3", 32) },
+		func(o *snajpagentInitialInputObservation) { o.Target.Conversation.NativeID = strings.Repeat("4", 32) },
+		func(o *snajpagentInitialInputObservation) { o.Target.Conversation.Session.Slug = "other" },
+		func(o *snajpagentInitialInputObservation) {
+			o.Target.Conversation.Incarnation = strings.Repeat("5", 64)
+		},
+		func(o *snajpagentInitialInputObservation) { o.BrowserID = "" },
+		func(o *snajpagentInitialInputObservation) { o.OperationID = strings.Repeat("6", 32) },
+		func(o *snajpagentInitialInputObservation) { o.PayloadDigest = strings.Repeat("7", 64) },
+	} {
+		other := exact
+		change(&other)
+		if receipt.matchesInitialInput(binding, target, other) {
+			t.Fatal("initial input matched different native or browser evidence")
+		}
+	}
+	binding.Revision, binding.State, binding.Conversations[0].State = 3, "ready", "ready"
+	if !receipt.matchesInitialInput(binding, target, exact) {
+		t.Fatal("ready publication lost the exact admission join")
+	}
+	binding.CreationReceiptID = strings.Repeat("8", 64)
+	if receipt.matchesInitialInput(binding, target, exact) {
+		t.Fatal("joined a binding from a different receipt")
+	}
+}

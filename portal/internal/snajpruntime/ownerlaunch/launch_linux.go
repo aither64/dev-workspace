@@ -29,9 +29,9 @@ var (
 )
 
 // Request contains supervisor-authorized paths and environment. Dotdir is the
-// dedicated private worker store. Credential selection belongs to the caller.
-// Ordinary CLI launches use native DOTDIR auth until the managed native
-// auth-directory selector is wired.
+// dedicated private worker store. AuthDirectory optionally selects the
+// caller-authorized private workspace credential directory. A missing
+// selector preserves native DOTDIR auth.
 // Specify Name for a new worker or the full SessionID for a retained worker.
 // WorkingDirectory sets HOME for the public CLI, which uses it as the initial
 // tool root. Resume keeps the native recorded working root, whose binding the
@@ -41,6 +41,7 @@ type Request struct {
 	WorkingDirectory string
 	Dotdir           string
 	ConfigPath       string
+	AuthDirectory    string
 	Environment      []string
 	Name             string
 	SessionID        string
@@ -91,13 +92,9 @@ func Launch(ctx context.Context, req Request) (Owner, error) {
 	if err := preflight(sessions, req.SessionID); err != nil {
 		return result, err
 	}
-	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	bootID, err := currentBootID()
 	if err != nil {
-		return result, fmt.Errorf("read current boot identity: %w", err)
-	}
-	bootID := strings.TrimSpace(string(boot))
-	if bootID == "" {
-		return result, errors.New("current boot identity is empty")
+		return result, err
 	}
 	if err := ctx.Err(); err != nil {
 		return result, err
@@ -182,7 +179,11 @@ func ownerStarting(err error) bool {
 }
 
 func (r Request) validate() error {
-	for _, path := range []string{r.Executable, r.WorkingDirectory, r.Dotdir, r.ConfigPath} {
+	paths := []string{r.Executable, r.WorkingDirectory, r.Dotdir, r.ConfigPath}
+	if r.AuthDirectory != "" {
+		paths = append(paths, r.AuthDirectory)
+	}
+	for _, path := range paths {
 		if !filepath.IsAbs(path) || filepath.Clean(path) != path || strings.ContainsRune(path, 0) {
 			return errors.New("snajpagent launch paths must be clean and absolute")
 		}
@@ -199,6 +200,9 @@ func (r Request) validate() error {
 
 func (r Request) command() *exec.Cmd {
 	args := []string{"--dotdir", r.Dotdir, "--config", r.ConfigPath}
+	if r.AuthDirectory != "" {
+		args = append(args, "--auth-dir", r.AuthDirectory)
+	}
 	if r.SessionID == "" {
 		args = append(args, "--name", r.Name)
 	} else {

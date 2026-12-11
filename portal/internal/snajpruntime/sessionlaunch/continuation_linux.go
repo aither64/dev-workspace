@@ -1,0 +1,284 @@
+package sessionlaunch
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+
+	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
+	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
+	"github.com/aither64/dev-workspace/portal/internal/userstate"
+	"golang.org/x/sys/unix"
+)
+
+const continuationLimit = 64 << 10
+
+type continuation struct {
+	Schema     int                             `json:"schema"`
+	Spec       Spec                            `json:"spec"`
+	Phase      Phase                           `json:"phase"`
+	Host       *hostcontroller.RequestRef      `json:"host,omitempty"`
+	Running    *hostcontroller.HostObservation `json:"running,omitempty"`
+	Supervisor *supervisor.Observation         `json:"supervisor,omitempty"`
+	Worker     *supervisor.WorkerRequestRef    `json:"worker,omitempty"`
+	Owner      *ownerlaunch.Owner              `json:"owner,omitempty"`
+	Input      *sessionview.Receipt            `json:"input,omitempty"`
+}
+
+func (r continuation) validate(spec Spec) error {
+	if r.Schema != 1 || r.Spec != spec {
+		return ErrConflict
+	}
+	var requireHost, requireRunning, requireSupervisor, requireWorker, requireOwner bool
+	switch r.Phase {
+	case InputProved, LeadProved:
+		requireOwner = true
+		fallthrough
+	case WorkerIssued:
+		requireWorker = true
+		fallthrough
+	case HostReady:
+		requireSupervisor = true
+		fallthrough
+	case HostRunning:
+		requireRunning = true
+		fallthrough
+	case HostIssued:
+		requireHost = true
+	case Accepted:
+	default:
+		return ErrConflict
+	}
+	if (r.Host != nil) != requireHost || (r.Running != nil) != requireRunning ||
+		(r.Supervisor != nil) != requireSupervisor ||
+		(r.Worker != nil) != requireWorker || (r.Owner != nil) != requireOwner ||
+		(r.Input != nil) != (r.Phase == InputProved) {
+		return ErrConflict
+	}
+	if (requireHost && !hostRefMatches(*r.Host, spec.Descriptor)) ||
+		(requireRunning && !runningMatches(*r.Running, *r.Host)) ||
+		(requireSupervisor && (!supervisorMatches(*r.Supervisor, *r.Host, spec.Descriptor) ||
+			r.Supervisor.BootID != r.Running.BootID || r.Supervisor.InvocationID != r.Running.InvocationID ||
+			r.Supervisor.PID != r.Running.MainPID)) ||
+		(requireWorker && !workerRefMatches(*r.Worker, spec.Worker)) ||
+		(requireOwner && !ownerMatches(*r.Owner, *r.Supervisor)) ||
+		(r.Input != nil && !inputMatches(*r.Input, spec.InitialOperationID)) {
+		return ErrConflict
+	}
+	return nil
+}
+
+func (r continuation) progress(binding session.BackendBinding) Progress {
+	out := Progress{Phase: r.Phase, Binding: binding}
+	if r.Host != nil {
+		out.Host = *r.Host
+	}
+	if r.Supervisor != nil {
+		out.Observed = *r.Supervisor
+	}
+	if r.Worker != nil {
+		out.Worker = *r.Worker
+	}
+	if r.Owner != nil {
+		out.Lead = *r.Owner
+	}
+	if r.Input != nil {
+		out.Input = *r.Input
+	}
+	if binding.Revision == 3 && binding.State == "ready" {
+		out.Phase = Ready
+	}
+	return out
+}
+
+func (c *Controller) continuationPath(spec Spec) (string, error) {
+	if err := spec.validate(c.Bindings.Workspace); err != nil {
+		return "", err
+	}
+	if !absolute(c.Bindings.Root) || c.Bindings.Root == "/" {
+		return "", ErrConflict
+	}
+	base := userstate.WorkspaceDirectory(c.Bindings.Root, "snajpagent", spec.Descriptor.Workspace)
+	return filepath.Join(base, "creation", spec.Descriptor.Slug+".json"), nil
+}
+
+func (c *Controller) load(spec Spec) (*continuation, error) {
+	path, err := c.continuationPath(spec)
+	if err != nil {
+		return nil, err
+	}
+	directory := filepath.Dir(path)
+	if err := privateDirectory(directory); err != nil {
+		return nil, err
+	}
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	file := os.NewFile(uintptr(fd), path)
+	defer file.Close()
+	var stat unix.Stat_t
+	if err := unix.Fstat(fd, &stat); err != nil {
+		return nil, err
+	}
+	if stat.Uid != uint32(os.Geteuid()) || stat.Mode&unix.S_IFMT != unix.S_IFREG || stat.Mode&0o777 != 0o600 {
+		return nil, ErrConflict
+	}
+	data, err := io.ReadAll(io.LimitReader(file, continuationLimit+1))
+	if err != nil {
+		return nil, err
+	}
+	var record continuation
+	if len(data) > continuationLimit || json.Unmarshal(data, &record) != nil {
+		return nil, ErrConflict
+	}
+	// The internal writer emits one exact encoding. Re-encoding rejects
+	// unknown, repeated, aliased or omitted fields in the private record.
+	canonical, err := encode(record)
+	if err != nil || !bytes.Equal(data, canonical) {
+		return nil, ErrConflict
+	}
+	if err := record.validate(spec); err != nil {
+		return nil, err
+	}
+	return &record, nil
+}
+
+func (c *Controller) begin(spec Spec) (*continuation, error) {
+	if _, err := c.Bindings.LoadRetained(spec.Descriptor.Slug); !errors.Is(err, agentbackend.ErrNotBound) {
+		if err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: binding has no creation continuation", ErrHeld)
+	}
+	path, err := c.continuationPath(spec)
+	if err != nil {
+		return nil, err
+	}
+	if err := ensureCreationDirectory(filepath.Dir(path)); err != nil {
+		return nil, err
+	}
+	record := continuation{Schema: 1, Spec: spec, Phase: Accepted}
+	if err := publish(path, record, true); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return c.load(spec)
+		}
+		return nil, err
+	}
+	return &record, nil
+}
+
+func (c *Controller) checkpoint(current *continuation, change func(*continuation)) error {
+	next := *current
+	change(&next)
+	if err := next.validate(current.Spec); err != nil {
+		return err
+	}
+	path, err := c.continuationPath(current.Spec)
+	if err != nil {
+		return err
+	}
+	if err := publish(path, next, false); err != nil {
+		return err
+	}
+	*current = next
+	return nil
+}
+
+func encode(record continuation) ([]byte, error) {
+	data, err := json.Marshal(record)
+	if err != nil {
+		return nil, err
+	}
+	if len(data) >= continuationLimit {
+		return nil, fmt.Errorf("%w: creation continuation exceeds its record limit", ErrConflict)
+	}
+	return append(data, '\n'), nil
+}
+
+func publish(path string, record continuation, first bool) error {
+	data, err := encode(record)
+	if err != nil {
+		return err
+	}
+	directory := filepath.Dir(path)
+	if err := privateDirectory(directory); err != nil {
+		return err
+	}
+	file, err := os.CreateTemp(directory, ".creation-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	if err := file.Chmod(0o600); err != nil {
+		_ = file.Close()
+		return err
+	}
+	_, writeErr := file.Write(data)
+	if err := errors.Join(writeErr, file.Sync(), file.Close()); err != nil {
+		return err
+	}
+	if first {
+		if err := os.Link(file.Name(), path); err != nil {
+			return err
+		}
+		if err := os.Remove(file.Name()); err != nil {
+			return err
+		}
+	} else if err := os.Rename(file.Name(), path); err != nil {
+		return err
+	}
+
+	return syncDirectory(directory)
+}
+
+func ensureCreationDirectory(directory string) error {
+	namespace := filepath.Dir(filepath.Dir(directory))
+	for _, path := range []string{namespace, filepath.Dir(directory), directory} {
+		if err := os.Mkdir(path, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+			return err
+		}
+		if err := privateDirectory(path); err != nil {
+			return err
+		}
+		if err := syncDirectory(filepath.Dir(path)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func syncDirectory(path string) error {
+	dir, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
+}
+
+func privateDirectory(path string) error {
+	name, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return err
+	}
+	if name != path {
+		return ErrConflict
+	}
+	var stat unix.Stat_t
+	if err := unix.Lstat(path, &stat); err != nil {
+		return err
+	}
+	if stat.Uid != uint32(os.Geteuid()) || stat.Mode&unix.S_IFMT != unix.S_IFDIR || stat.Mode&0o777 != 0o700 {
+		return ErrConflict
+	}
+	return nil
+}

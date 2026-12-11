@@ -434,7 +434,7 @@ module WorkspaceSnajpagentHost
     end
   end
 
-  def self.entry_args(config, instance, credentials:, invocation:, uid: Process.uid, store_root: '/nix/store')
+  def self.entry_args(config, instance, credentials:, invocation:, owner_home:, uid: Process.uid, store_root: '/nix/store')
     unless uid != 0 && uid == config.fetch('owner_uid') && Process.euid == uid &&
            match?(instance, UUID) && match?(invocation, INVOCATION) && invocation != '0' * 32 &&
            match?(credentials, %r{\A/[^[:cntrl:]]+\z})
@@ -445,9 +445,16 @@ module WorkspaceSnajpagentHost
     private_dir!(directory, uid)
     path = File.join(credentials, 'launch.json')
     launch = Request.new(read(path, REQUEST_LIMIT), instance, store_root: store_root)
+    workspace = launch.body.fetch('workspace')
+    basename = File.basename(workspace)
+    unless canonical?(owner_home) && basename != '/'
+      raise Invalid, 'invalid_owner_state_root'
+    end
+    workspace_key = "#{basename}-#{Digest::SHA256.hexdigest(workspace)[0, 16]}"
+    auth = File.join(owner_home, '.local/state/dev-workspaces/snajpagent', workspace_key, 'dotdir/auth')
     [launch.executable, 'snajpagent-runtime', 'supervise', '--launch-request', path,
      '--instance', instance, '--request', launch.body.fetch('request_id'), '--digest', launch.digest,
-     '--instance-dir', directory]
+     '--instance-dir', directory, '--auth-dir', auth]
   end
 
   def self.arguments(argv)
@@ -478,7 +485,9 @@ module WorkspaceSnajpagentHost
     if mode == 'entry'
       raise Invalid, 'invalid_unit_entry' unless argv.length == 1
 
-      exec(*entry_args(config, argv.first, credentials: ENV['CREDENTIALS_DIRECTORY'], invocation: ENV['INVOCATION_ID']))
+      # The installed wrapper sets HOME to the configured owner home after clearing the environment.
+      exec(*entry_args(config, argv.first, credentials: ENV['CREDENTIALS_DIRECTORY'],
+                       invocation: ENV['INVOCATION_ID'], owner_home: ENV['HOME']))
     end
     unless mode == 'controller' && Process.euid.zero? &&
            ['', config.fetch('owner_uid').to_s].include?(ENV.fetch('SUDO_UID', ''))

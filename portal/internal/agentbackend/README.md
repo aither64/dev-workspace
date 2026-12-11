@@ -344,6 +344,33 @@ only the binding file lock and rewrites only the binding record. Native
 invocation identity, authority and generation stay with the runtime owner.
 The internal reservation has no production creation route at this stage.
 
+The host passes the same registry path it used to select the portal's
+workspace. The portal pins the path and reads the private registry again on
+each creation admission check under the controller's transition lock. The
+exact registered name and canonical root must both match. An embedded portal
+with the existing host authority fields can supply the check through
+`web.Config.CheckWorkspaceRegistration`. When that authority is absent,
+snajpagent creation admission is unavailable.
+
+The internal accepted New receipt uses creation schema 6 and backend contract
+1. It freezes the workspace name and root, final slug and deletion epoch,
+preparation UUID and digest, creation receipt, and lead/session incarnations.
+It also freezes the resolved profile, model, effort and worker config digest,
+host and worker request identities, sensitivity and notification preference.
+The automatic-goal preference is explicit, including when false. It records
+intent for the later goal policy owner.
+
+The initial input binds its browser UUID to a separate native operation ID
+and a versioned digest of the normalized text and ordered attachment IDs.
+The future admission path must resolve those attachments under the existing
+request ownership and freeze and verify the actual native payload before
+dispatch. A recovered observation must refer to the same receipt, lead,
+native conversation, owner generation and original input operation. The
+receipt does not contain a native ID or prove input acceptance. Retry and
+recovery must resolve the existing operation before another effect is allowed.
+The schema-6 codec is internal. Existing receipt loaders and initializers
+continue to refuse the variant until its explicit creation owner is wired.
+
 Before enabling snajpagent creation, the owning lifecycle and
 supervisor paths must verify exact receipt and runtime ownership. Package
 transitions need a target capability for preserving those records and a

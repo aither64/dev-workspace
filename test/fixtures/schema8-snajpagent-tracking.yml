@@ -1,0 +1,20 @@
+---
+schema: 8
+slug: 2026-09-03-example
+backend:
+  kind: snajpagent
+  contract: 1
+  session_incarnation: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+creation:
+  state: ready
+  goal_sha256: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+  initial_goal_sent: true
+repositories:
+  - name: example
+    project: example
+    github: example-org/example
+    branch: feature
+    default_branch: master
+artifacts:
+  - label: Report
+    path: evidence/report.md

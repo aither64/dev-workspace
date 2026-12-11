@@ -12,14 +12,21 @@ import (
 )
 
 func handleSnajpagentRuntime(args []string) error {
-	if len(args) != 11 || args[0] != "supervise" || args[1] != "--launch-request" ||
+	if (len(args) != 11 && len(args) != 13) || args[0] != "supervise" || args[1] != "--launch-request" ||
 		args[3] != "--instance" || args[5] != "--request" || args[7] != "--digest" || args[9] != "--instance-dir" {
 		return supervisor.ErrIdentity
+	}
+	var auth string
+	if len(args) == 13 {
+		if args[11] != "--auth-dir" || args[12] == "" {
+			return supervisor.ErrIdentity
+		}
+		auth = args[12]
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	return supervisor.Run(ctx, supervisor.Launch{
 		LaunchRequest: args[2], InstanceID: args[4], RequestID: args[6], Digest: args[8], InstanceDirectory: args[10],
-		CredentialsDir: os.Getenv("CREDENTIALS_DIRECTORY"), InvocationID: os.Getenv("INVOCATION_ID"),
+		CredentialsDir: os.Getenv("CREDENTIALS_DIRECTORY"), InvocationID: os.Getenv("INVOCATION_ID"), AuthDirectory: auth,
 	})
 }

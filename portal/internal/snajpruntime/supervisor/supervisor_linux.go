@@ -3,6 +3,7 @@
 package supervisor
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -81,7 +83,15 @@ func run(ctx context.Context, launch Launch, verifyExecutable func(string) error
 	if err := observation.identifyProcess(); err != nil {
 		return fmt.Errorf("read supervisor process identity: %w", err)
 	}
-	return serve(ctx, dir, observation)
+	var worker *workerServer
+	if launch.AuthDirectory != "" {
+		worker = &workerServer{scope: WorkerScope{
+			Host: observation, InstanceDirectory: launch.InstanceDirectory,
+			Executable:    filepath.Join(descriptor.AppStorePath, "bin", "snajpagent"),
+			AuthDirectory: launch.AuthDirectory, Environment: workerEnvironment(),
+		}, launch: LaunchWorker}
+	}
+	return serve(ctx, dir, observation, worker)
 }
 
 func workspaceOwned(info os.FileInfo) bool {
@@ -127,7 +137,7 @@ func (o *Observation) identifyProcess() error {
 	return fmt.Errorf("%w: cgroup v2 is unavailable", ErrIdentity)
 }
 
-func serve(ctx context.Context, dir *os.File, observation Observation) error {
+func serve(ctx context.Context, dir *os.File, observation Observation, worker *workerServer) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -158,6 +168,9 @@ func serve(ctx context.Context, dir *os.File, observation Observation) error {
 	}
 	stopClose := context.AfterFunc(ctx, func() { _ = listener.Close() })
 	defer stopClose()
+	peers := make(chan struct{}, 8)
+	var active sync.WaitGroup
+	defer active.Wait()
 	for {
 		conn, err := listener.AcceptUnix()
 		if err != nil {
@@ -166,22 +179,49 @@ func serve(ctx context.Context, dir *os.File, observation Observation) error {
 			}
 			return err
 		}
-		observe(ctx, conn, data)
+		select {
+		case peers <- struct{}{}:
+			active.Add(1)
+			go func() {
+				defer active.Done()
+				defer func() { <-peers }()
+				servePeer(ctx, conn, data, worker)
+			}()
+		default:
+			_ = conn.Close()
+		}
 	}
 }
 
-func observe(ctx context.Context, conn *net.UnixConn, data []byte) {
+func servePeer(ctx context.Context, conn *net.UnixConn, data []byte, worker *workerServer) {
 	defer conn.Close()
 	stopClose := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stopClose()
 	if !sameUID(conn) || conn.SetDeadline(time.Now().Add(observeTimeout)) != nil {
 		return
 	}
-	var input [len(observeRequest)]byte
-	if _, err := io.ReadFull(conn, input[:]); err != nil || string(input[:]) != observeRequest {
+	reader := bufio.NewReaderSize(conn, WorkerWireLimit)
+	input, err := reader.ReadSlice('\n')
+	if err != nil {
 		return
 	}
-	_, _ = conn.Write(data)
+	if string(input) == observeRequest {
+		_, _ = conn.Write(data)
+		return
+	}
+	var request WorkerWireRequest
+	if worker == nil || decodeWorkerJSON(input, WorkerWireLimit, &request) != nil || !request.valid() {
+		return
+	}
+	// Worker messages end with a write-half close to exclude extra input.
+	if _, err := reader.ReadByte(); err != io.EOF {
+		return
+	}
+	reply := worker.handle(ctx, request)
+	output, err := workerJSON(reply, WorkerWireLimit)
+	if err == nil && conn.SetWriteDeadline(time.Now().Add(observeTimeout)) == nil {
+		_, _ = conn.Write(output)
+	}
 }
 
 func sameUID(conn *net.UnixConn) bool {

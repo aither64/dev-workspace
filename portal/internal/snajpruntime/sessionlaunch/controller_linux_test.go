@@ -1,0 +1,399 @@
+package sessionlaunch
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
+	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
+)
+
+const (
+	instanceID = "11111111-2222-4333-8444-555555555555"
+	hostID     = "11111111-2222-4333-8444-aaaaaaaaaaaa"
+	workerID   = "11111111-2222-4333-8444-bbbbbbbbbbbb"
+	bootID     = "11111111-2222-4333-8444-cccccccccccc"
+)
+
+var errLost = errors.New("fixture reply lost")
+
+var (
+	_ Host   = (*hostcontroller.Controller)(nil)
+	_ Worker = (*hostcontroller.Controller)(nil)
+)
+
+type peers struct {
+	t              *testing.T
+	spec           Spec
+	host           hostcontroller.HostObservation
+	supervisor     supervisor.Observation
+	worker         supervisor.WorkerRequestRef
+	owner          ownerlaunch.Owner
+	workerOutcome  supervisor.WorkerOutcome
+	hostStartErr   error
+	observeErr     error
+	workerStartErr error
+	changeReply    bool
+	calls          []string
+}
+
+func fixture(t *testing.T) (*Controller, Spec, *peers) {
+	t.Helper()
+	root, workspace := t.TempDir(), t.TempDir()
+	instance := filepath.Join(root, "instances", instanceID)
+	spec := Spec{
+		Descriptor: supervisor.Descriptor{Schema: 1, Workspace: workspace, Slug: "2026-12-11-launch",
+			Incarnation: strings.Repeat("a", 64), BindingRevision: 1, InstanceID: instanceID,
+			RequestID: hostID, AppStorePath: "/nix/store/" + strings.Repeat("b", 32) + "-fixture"},
+		Worker: supervisor.WorkerRequest{ID: workerID, Member: "lead", Action: supervisor.WorkerStart,
+			Name: "Lead", ConfigDigest: strings.Repeat("c", 64), WorkingDirectory: workspace},
+		ReceiptID: strings.Repeat("d", 64), LeadIncarnation: strings.Repeat("e", 64),
+		InitialOperationID: strings.Repeat("f", 32), InstanceDirectory: instance,
+		PackageRoot: filepath.Join(instance, "requests", hostID, "package-root"), WorkspaceUID: 1000,
+	}
+	host := hostcontroller.HostObservation{InvocationRef: hostcontroller.InvocationRef{
+		RequestRef: hostcontroller.RequestRef{InstanceID: instanceID, RequestID: hostID, Digest: strings.Repeat("8", 64)},
+		BootID:     bootID, InvocationID: strings.Repeat("9", 32),
+		ControlGroup: "/system.slice/workspace-snajpagent-session@" + instanceID + ".service",
+	}, Outcome: hostcontroller.Running, MainPID: 123}
+	p := &peers{
+		t: t, spec: spec, host: host, workerOutcome: supervisor.WorkerFound,
+		supervisor: supervisor.Observation{Version: 1, Descriptor: spec.Descriptor, Digest: host.Digest, BootID: host.BootID,
+			InvocationID: host.InvocationID, ControlGroup: host.ControlGroup, PID: host.MainPID, PIDStart: "12345"},
+		worker: supervisor.WorkerRequestRef{Member: "lead", RequestID: workerID, Digest: strings.Repeat("2", 64)},
+		owner: ownerlaunch.Owner{SessionID: strings.Repeat("3", 32), InstanceID: strings.Repeat("4", 32),
+			PID: 456, StartTicks: 23456, BootID: bootID},
+	}
+	c := &Controller{
+		Bindings: session.BackendBindingStore{Root: root, Workspace: workspace}, Host: p, Worker: p,
+		Admit: func(_ context.Context, ref agentbackend.SessionRef, receipt string) error {
+			if ref != spec.sessionRef() || receipt != spec.ReceiptID {
+				t.Fatalf("admission addressed wrong receipt: %+v %q", ref, receipt)
+			}
+			return nil
+		},
+	}
+	return c, spec, p
+}
+
+func (p *peers) Prepare(d supervisor.Descriptor, packageRoot string) (hostcontroller.RequestRef, error) {
+	p.t.Helper()
+	p.calls = append(p.calls, "host-prepare")
+	if d != p.spec.Descriptor || packageRoot != p.spec.PackageRoot {
+		p.t.Fatal("host prepare escaped accepted scope")
+	}
+	return p.host.RequestRef, nil
+}
+
+func (p *peers) ValidateRequest(d supervisor.Descriptor, ref hostcontroller.RequestRef) error {
+	p.t.Helper()
+	if d != p.spec.Descriptor || ref != p.host.RequestRef {
+		p.t.Fatal("host validation escaped accepted scope")
+	}
+	return nil
+}
+
+func (p *peers) Start(_ context.Context, d supervisor.Descriptor, ref hostcontroller.RequestRef, predecessor *hostcontroller.InvocationRef) (hostcontroller.HostObservation, error) {
+	p.t.Helper()
+	p.calls = append(p.calls, "host-start")
+	if d != p.spec.Descriptor || ref != p.host.RequestRef || predecessor != nil {
+		p.t.Fatal("host start escaped accepted scope")
+	}
+	return p.host, p.hostStartErr
+}
+
+func (p *peers) Inspect(_ context.Context, ref hostcontroller.RequestRef) (hostcontroller.HostObservation, error) {
+	p.t.Helper()
+	p.calls = append(p.calls, "host-inspect")
+	if ref != p.host.RequestRef {
+		p.t.Fatal("host inspect escaped accepted scope")
+	}
+	return p.host, nil
+}
+
+func (p *peers) ObserveReady(_ context.Context, d supervisor.Descriptor, fresh hostcontroller.HostObservation, path string, uid uint32) (supervisor.Observation, error) {
+	p.t.Helper()
+	p.calls = append(p.calls, "observe")
+	if d != p.spec.Descriptor || fresh != p.host || path != filepath.Join(p.spec.InstanceDirectory, "control.sock") || uid != p.spec.WorkspaceUID {
+		p.t.Fatal("observe escaped accepted scope")
+	}
+	return p.supervisor, p.observeErr
+}
+
+func (p *peers) StageWorker(ready supervisor.Observation, req supervisor.WorkerRequest) (supervisor.WorkerRequestRef, error) {
+	p.t.Helper()
+	p.calls = append(p.calls, "worker-stage")
+	if ready != p.supervisor || req != p.spec.Worker {
+		p.t.Fatal("worker staging escaped accepted scope")
+	}
+	return p.worker, nil
+}
+
+func (p *peers) ExchangeWorker(_ context.Context, fresh hostcontroller.HostObservation, ready supervisor.Observation, uid uint32, op supervisor.WorkerOperation, ref supervisor.WorkerRequestRef) (supervisor.WorkerWireReply, error) {
+	p.t.Helper()
+	p.calls = append(p.calls, string(op))
+	if fresh != p.host || ready != p.supervisor || uid != p.spec.WorkspaceUID || ref != p.worker {
+		p.t.Fatal("worker exchange escaped accepted scope")
+	}
+	if op == supervisor.WorkerWireStart && p.workerStartErr != nil {
+		return supervisor.WorkerWireReply{}, p.workerStartErr
+	}
+	reply := supervisor.WorkerWireReply{Request: supervisor.WorkerWireRequest{
+		Version: supervisor.WorkerWireVersion, Operation: op, Host: ready.WorkerHost(), Worker: ref,
+	}, Outcome: p.workerOutcome}
+	if p.changeReply {
+		reply.Request.Worker.Digest = strings.Repeat("5", 64)
+	}
+	if p.workerOutcome == supervisor.WorkerFound {
+		reply.Receipt = &supervisor.WorkerReceipt{RequestID: ref.RequestID, State: supervisor.WorkerReady, Owner: p.owner}
+	}
+	return reply, nil
+}
+
+func checkCalls(t *testing.T, p *peers, want ...string) {
+	t.Helper()
+	if !reflect.DeepEqual(p.calls, want) {
+		t.Fatalf("calls = %v, want %v", p.calls, want)
+	}
+	p.calls = nil
+}
+
+func cold(c *Controller) *Controller {
+	return &Controller{Bindings: c.Bindings, Admit: c.Admit, Host: c.Host, Worker: c.Worker}
+}
+
+func TestCreationEndsInExactBindingAndNeedsSeparateInputProof(t *testing.T) {
+	c, spec, p := fixture(t)
+	got, err := c.Continue(t.Context(), spec)
+	if err != nil || got.Phase != LeadProved || got.Lead != p.owner ||
+		!reflect.DeepEqual(got.Binding, boundLead(spec, p.owner)) {
+		t.Fatalf("creation = %+v, %v", got, err)
+	}
+	checkCalls(t, p, "host-prepare", "host-start", "observe", "worker-stage", "worker-start")
+	for _, controller := range []*Controller{c, cold(c)} {
+		replay, err := controller.Continue(t.Context(), spec)
+		if err != nil || !reflect.DeepEqual(replay, got) {
+			t.Fatalf("creation replay = %+v, %v", replay, err)
+		}
+		checkCalls(t, p, "host-inspect", "observe", "worker-inspect")
+	}
+	c = cold(c)
+	if _, err := c.PublishReady(t.Context(), spec, nil); !errors.Is(err, ErrHeld) {
+		t.Fatalf("missing input proof did not hold: %v", err)
+	}
+
+	verified := 0
+	proof := sessionview.Receipt{RequestID: spec.InitialOperationID, Status: sessionview.Committed, Sequence: 5, Event: "input_received"}
+	verify := func(_ context.Context, ref InitialInputRef) (sessionview.Receipt, error) {
+		verified++
+		if ref.OperationID != spec.InitialOperationID || ref.Owner != p.owner ||
+			ref.Conversation != (agentbackend.ConversationRef{
+				Session: spec.sessionRef(), Backend: "snajpagent", Member: "lead",
+				Incarnation: spec.LeadIncarnation, NativeID: p.owner.SessionID,
+			}) {
+			t.Fatalf("wrong initial input proof request: %+v", ref)
+		}
+		switch verified {
+		case 1:
+			return sessionview.Receipt{}, errLost
+		case 2:
+			other := proof
+			other.RequestID = strings.Repeat("6", 32)
+			return other, nil
+		}
+		return proof, nil
+	}
+	if got, err := c.PublishReady(t.Context(), spec, verify); got.Phase != LeadProved || !errors.Is(err, errLost) {
+		t.Fatalf("unknown initial input published readiness: %+v %v", got, err)
+	}
+	checkCalls(t, p, "host-inspect", "observe", "worker-inspect")
+	if got, err := c.PublishReady(t.Context(), spec, verify); got.Phase != LeadProved || !errors.Is(err, ErrHeld) {
+		t.Fatalf("committed receipt for another operation published readiness: %+v %v", got, err)
+	}
+	checkCalls(t, p, "host-inspect", "observe", "worker-inspect")
+	got, err = c.PublishReady(t.Context(), spec, verify)
+	if err != nil || got.Phase != Ready || got.Input != proof || !reflect.DeepEqual(got.Binding, readyBinding(spec, p.owner)) {
+		t.Fatalf("readiness with exact proof = %+v %v", got, err)
+	}
+	checkCalls(t, p, "host-inspect", "observe", "worker-inspect")
+	record, err := cold(c).Inspect(spec)
+	if err != nil || !reflect.DeepEqual(got, record) {
+		t.Fatalf("passive read after restart = %+v %v", record, err)
+	}
+	checkCalls(t, p)
+	if _, err := cold(c).PublishReady(t.Context(), spec, verify); err != nil || verified != 3 {
+		t.Fatalf("ready replay reran the input verifier: %d %v", verified, err)
+	}
+	checkCalls(t, p, "host-inspect", "observe", "worker-inspect")
+}
+
+func TestUnknownHostStartIsObservedAndNeverReissued(t *testing.T) {
+	c, spec, p := fixture(t)
+	p.hostStartErr = errLost
+	if got, err := c.Continue(t.Context(), spec); got.Phase != HostIssued || !errors.Is(err, errLost) {
+		t.Fatalf("unknown host start = %+v %v", got, err)
+	}
+	checkCalls(t, p, "host-prepare", "host-start")
+	p.host.Outcome = hostcontroller.Unknown
+	if got, err := cold(c).Continue(t.Context(), spec); got.Phase != HostIssued || !errors.Is(err, ErrHeld) {
+		t.Fatalf("host uncertainty cleared: %+v %v", got, err)
+	}
+	checkCalls(t, p, "host-inspect")
+	p.host.Outcome = hostcontroller.Running
+	if got, err := cold(c).Continue(t.Context(), spec); got.Phase != LeadProved || err != nil {
+		t.Fatalf("exact positive host inspection did not continue: %+v %v", got, err)
+	}
+	checkCalls(t, p, "host-inspect", "observe", "worker-stage", "worker-start")
+}
+
+func TestRunningHostProofSurvivesUnavailableSupervisor(t *testing.T) {
+	c, spec, p := fixture(t)
+	p.observeErr = errLost
+	if got, err := c.Continue(t.Context(), spec); got.Phase != HostRunning || !errors.Is(err, errLost) {
+		t.Fatalf("unavailable supervisor = %+v %v", got, err)
+	}
+	checkCalls(t, p, "host-prepare", "host-start", "observe")
+	p.observeErr = nil
+	p.host.InvocationID = strings.Repeat("1", 32)
+	p.supervisor.InvocationID = p.host.InvocationID
+	if got, err := cold(c).Continue(t.Context(), spec); got.Phase != HostRunning || !errors.Is(err, ErrConflict) {
+		t.Fatalf("different invocation continued old request = %+v %v", got, err)
+	}
+	checkCalls(t, p, "host-inspect")
+}
+
+func TestUnknownWorkerStartHoldsOnMissingAndAdvancesOnlyOnExactReceipt(t *testing.T) {
+	c, spec, p := fixture(t)
+	p.workerStartErr = errLost
+	if got, err := c.Continue(t.Context(), spec); got.Phase != WorkerIssued || !errors.Is(err, errLost) {
+		t.Fatalf("unknown worker start = %+v %v", got, err)
+	}
+	checkCalls(t, p, "host-prepare", "host-start", "observe", "worker-stage", "worker-start")
+	p.workerOutcome = supervisor.WorkerMissing
+	if got, err := cold(c).Continue(t.Context(), spec); got.Phase != WorkerIssued || !errors.Is(err, ErrHeld) {
+		t.Fatalf("missing receipt made continuation unsafe = %+v %v", got, err)
+	}
+	checkCalls(t, p, "host-inspect", "observe", "worker-inspect")
+	p.workerOutcome, p.changeReply = supervisor.WorkerFound, true
+	if got, err := cold(c).Continue(t.Context(), spec); got.Phase != WorkerIssued || !errors.Is(err, ErrConflict) {
+		t.Fatalf("inexact receipt = %+v %v", got, err)
+	}
+	checkCalls(t, p, "host-inspect", "observe", "worker-inspect")
+	p.changeReply = false
+	if got, err := cold(c).Continue(t.Context(), spec); got.Phase != LeadProved || err != nil {
+		t.Fatalf("exact ready receipt = %+v %v", got, err)
+	}
+	checkCalls(t, p, "host-inspect", "observe", "worker-inspect")
+}
+
+func TestRegistryDenialAndChangedSpecHaveNoEffects(t *testing.T) {
+	c, spec, p := fixture(t)
+	admit := c.Admit
+	denied := errors.New("workspace is no longer registered")
+	c.Admit = func(context.Context, agentbackend.SessionRef, string) error { return denied }
+	if _, err := c.Continue(t.Context(), spec); !errors.Is(err, denied) {
+		t.Fatalf("initial registry denial: %v", err)
+	}
+	if _, err := c.Inspect(spec); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("registry denial wrote a continuation: %v", err)
+	}
+	if _, err := c.Bindings.LoadRetained(spec.Descriptor.Slug); !errors.Is(err, agentbackend.ErrNotBound) {
+		t.Fatalf("registry denial reserved a binding: %v", err)
+	}
+	checkCalls(t, p)
+	c.Admit = admit
+	p.host.Outcome = hostcontroller.Starting
+	if got, err := c.Continue(t.Context(), spec); got.Phase != HostIssued || !errors.Is(err, ErrHeld) {
+		t.Fatalf("starting host should remain pending: %+v %v", got, err)
+	}
+	checkCalls(t, p, "host-prepare", "host-start")
+
+	changed := spec
+	changed.Worker.ConfigDigest = strings.Repeat("1", 64)
+	if _, err := cold(c).Continue(t.Context(), changed); !errors.Is(err, ErrConflict) {
+		t.Fatalf("changed accepted spec: %v", err)
+	}
+	changed = spec
+	changed.Descriptor.InstanceID = "11111111-2222-4333-8444-dddddddddddd"
+	changed.InstanceDirectory = filepath.Join(filepath.Dir(spec.InstanceDirectory), changed.Descriptor.InstanceID)
+	changed.PackageRoot = filepath.Join(changed.InstanceDirectory, "requests", changed.Descriptor.RequestID, "package-root")
+	if _, err := cold(c).Continue(t.Context(), changed); !errors.Is(err, ErrConflict) {
+		t.Fatalf("changed instance relocated the original attempt: %v", err)
+	}
+	c.Admit = func(context.Context, agentbackend.SessionRef, string) error { return denied }
+	if _, err := cold(c).Continue(t.Context(), spec); !errors.Is(err, denied) {
+		t.Fatalf("cold registry denial: %v", err)
+	}
+	checkCalls(t, p)
+}
+
+func TestMissingContinuationCannotAdoptExistingBinding(t *testing.T) {
+	c, spec, p := fixture(t)
+	if _, err := c.Bindings.ReserveSnajpagent(t.Context(), spec.reservation(), c.Admit); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Continue(t.Context(), spec); !errors.Is(err, ErrHeld) {
+		t.Fatalf("adopted reservation without launch evidence: %v", err)
+	}
+	checkCalls(t, p)
+}
+
+func TestColdReadyPublicationUsesOriginalPersistedInputProof(t *testing.T) {
+	c, spec, p := fixture(t)
+	if _, err := c.Continue(t.Context(), spec); err != nil {
+		t.Fatal(err)
+	}
+	checkCalls(t, p, "host-prepare", "host-start", "observe", "worker-stage", "worker-start")
+	admit := c.Admit
+	blocked := errors.New("publication admission unavailable")
+	verified := 0
+	c.Admit = func(ctx context.Context, ref agentbackend.SessionRef, receipt string) error {
+		if verified > 0 {
+			return blocked
+		}
+		return admit(ctx, ref, receipt)
+	}
+	proof := sessionview.Receipt{RequestID: spec.InitialOperationID, Status: sessionview.Committed, Sequence: 5, Event: "input_received"}
+	verify := func(_ context.Context, ref InitialInputRef) (sessionview.Receipt, error) {
+		verified++
+		if ref.OperationID != spec.InitialOperationID || ref.Owner != p.owner {
+			t.Fatalf("unexpected admission proof target: %+v", ref)
+		}
+		return proof, nil
+	}
+	if got, err := c.PublishReady(t.Context(), spec, verify); !errors.Is(err, blocked) ||
+		got.Phase != InputProved || got.Input != proof || got.Binding.State != "creating" {
+		t.Fatalf("interrupted publication = %+v, %v", got, err)
+	}
+	checkCalls(t, p, "host-inspect", "observe", "worker-inspect")
+	restarted := cold(c)
+	restarted.Admit = admit
+	if got, err := restarted.PublishReady(t.Context(), spec, verify); err != nil || got.Phase != Ready || verified != 1 {
+		t.Fatalf("publication replay = %+v, %v, verifications=%d", got, err, verified)
+	}
+	checkCalls(t, p, "host-inspect", "observe", "worker-inspect")
+}
+
+func TestInitialInputProofRequiresOrdinarySubmissionEvent(t *testing.T) {
+	id := strings.Repeat("a", 32)
+	proof := sessionview.Receipt{RequestID: id, Status: sessionview.Committed, Sequence: 5}
+	for _, event := range []string{"future_turn_queued", "steering_added", "input_edited", ""} {
+		proof.Event = event
+		if inputMatches(proof, id) {
+			t.Fatalf("accepted noninitial event %q", event)
+		}
+	}
+	proof.Event = "input_received"
+	if !inputMatches(proof, id) {
+		t.Fatal("ordinary initial submission proof refused")
+	}
+}
