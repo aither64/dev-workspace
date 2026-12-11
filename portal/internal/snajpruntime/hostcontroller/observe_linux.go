@@ -1,0 +1,203 @@
+package hostcontroller
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
+	"golang.org/x/sys/unix"
+)
+
+const (
+	supervisorObserve      = "{\"version\":1,\"operation\":\"observe\"}\n"
+	supervisorObserveLimit = 64 << 10
+	supervisorObserveWait  = time.Second
+)
+
+// ObserveReady makes one passive request against the already authorized
+// instance socket. The caller supplies a fresh host inspection for the exact
+// invocation. A successful result binds the reply to that inspection and the
+// live Unix peer. This observation grants no authority for later effects.
+func (c *Controller) ObserveReady(ctx context.Context, d supervisor.Descriptor, fresh HostObservation, socketPath string, workspaceUID uint32) (supervisor.Observation, error) {
+	if err := ctx.Err(); err != nil {
+		return supervisor.Observation{}, err
+	}
+	_, ref, err := c.descriptorBytes(d)
+	if err != nil {
+		return supervisor.Observation{}, err
+	}
+	expected := filepath.Join(c.stateRoot, "instances", ref.InstanceID, "control.sock")
+	if workspaceUID == 0 || !cleanAbsolute(socketPath) || socketPath != expected ||
+		fresh.Outcome != Running || !fresh.InvocationRef.valid() || fresh.RequestRef != ref || fresh.MainPID <= 0 {
+		return supervisor.Observation{}, fmt.Errorf("%w: expected supervisor socket and host invocation", ErrIdentity)
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, supervisorObserveWait)
+	defer cancel()
+	conn, err := dialSupervisor(ctx, socketPath, workspaceUID)
+	if err != nil {
+		return supervisor.Observation{}, fmt.Errorf("dial supervisor: %w", err)
+	}
+	defer conn.Close()
+	stopClose := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopClose()
+	deadline, _ := ctx.Deadline()
+	if err := conn.SetDeadline(deadline); err != nil {
+		return supervisor.Observation{}, fmt.Errorf("set supervisor deadline: %w", err)
+	}
+	peer, err := supervisorPeer(conn)
+	if err != nil {
+		return supervisor.Observation{}, fmt.Errorf("read supervisor peer credentials: %w", err)
+	}
+	if peer.UID != workspaceUID || peer.PID != fresh.MainPID {
+		return supervisor.Observation{}, fmt.Errorf("%w: supervisor socket peer", ErrIdentity)
+	}
+
+	reply, err := readSupervisorReply(conn)
+	if err != nil {
+		if ctx.Err() != nil {
+			return supervisor.Observation{}, ctx.Err()
+		}
+		return supervisor.Observation{}, err
+	}
+	peer.PIDStart, err = readPeerBirth(peer.PID)
+	if err != nil {
+		return supervisor.Observation{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return supervisor.Observation{}, err
+	}
+	if err := c.VerifyReady(d, fresh, reply, peer, workspaceUID); err != nil {
+		return supervisor.Observation{}, err
+	}
+	return reply, nil
+}
+
+func dialSupervisor(ctx context.Context, socketPath string, uid uint32) (*net.UnixConn, error) {
+	path := filepath.Dir(socketPath)
+	if err := canonicalDirectory(path, false); err != nil {
+		return nil, err
+	}
+	fd, err := unix.Open(path, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer unix.Close(fd)
+	var stat unix.Stat_t
+	if err := unix.Fstat(fd, &stat); err != nil {
+		return nil, err
+	}
+	if stat.Uid != uid || stat.Mode&0o777 != 0o700 {
+		return nil, fmt.Errorf("%w: supervisor instance directory", ErrIdentity)
+	}
+
+	// Pin the verified directory while connecting. The procfd address also
+	// avoids the Unix socket pathname length limit on persistent state roots.
+	socket := fmt.Sprintf("/proc/self/fd/%d/control.sock", fd)
+	if err := unix.Fstatat(fd, "control.sock", &stat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return nil, err
+	}
+	if stat.Uid != uid || stat.Mode&unix.S_IFMT != unix.S_IFSOCK || stat.Mode&0o777 != 0o600 {
+		return nil, fmt.Errorf("%w: supervisor socket type, owner or mode", ErrIdentity)
+	}
+	var dialer net.Dialer
+	conn, err := dialer.DialContext(ctx, "unix", socket)
+	if err != nil {
+		return nil, err
+	}
+	return conn.(*net.UnixConn), nil
+}
+
+func supervisorPeer(conn *net.UnixConn) (AuthenticatedPeer, error) {
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		return AuthenticatedPeer{}, err
+	}
+	var cred *unix.Ucred
+	var optionErr error
+	if err := raw.Control(func(fd uintptr) {
+		cred, optionErr = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
+	}); err != nil {
+		return AuthenticatedPeer{}, err
+	}
+	if optionErr != nil {
+		return AuthenticatedPeer{}, optionErr
+	}
+	return AuthenticatedPeer{UID: cred.Uid, PID: int(cred.Pid)}, nil
+}
+
+func readSupervisorReply(conn *net.UnixConn) (supervisor.Observation, error) {
+	if _, err := io.WriteString(conn, supervisorObserve); err != nil {
+		return supervisor.Observation{}, fmt.Errorf("write supervisor observe: %w", err)
+	}
+	data, err := io.ReadAll(io.LimitReader(conn, supervisorObserveLimit+1))
+	if err != nil {
+		return supervisor.Observation{}, fmt.Errorf("read supervisor observe: %w", err)
+	}
+	if len(data) == 0 || len(data) > supervisorObserveLimit || bytes.Count(data, []byte{'\n'}) != 1 ||
+		data[len(data)-1] != '\n' || !utf8.Valid(data) {
+		return supervisor.Observation{}, fmt.Errorf("%w: supervisor observe frame", ErrIdentity)
+	}
+
+	var reply supervisor.Observation
+	var descriptor json.RawMessage
+	fields := map[string]any{
+		"version": &reply.Version, "descriptor": &descriptor, "digest": &reply.Digest,
+		"boot_id": &reply.BootID, "invocation_id": &reply.InvocationID, "control_group": &reply.ControlGroup,
+		"pid": &reply.PID, "pid_start": &reply.PIDStart,
+	}
+	if err := decodeExactFields(data, fields); err != nil || len(fields) != 0 {
+		return supervisor.Observation{}, fmt.Errorf("%w: supervisor observation fields", ErrIdentity)
+	}
+	d := &reply.Descriptor
+	fields = map[string]any{
+		"schema": &d.Schema, "workspace": &d.Workspace, "slug": &d.Slug,
+		"session_incarnation": &d.Incarnation, "binding_revision": &d.BindingRevision,
+		"instance_id": &d.InstanceID, "request_id": &d.RequestID, "app_store_path": &d.AppStorePath,
+		"replaces_request_id": &d.ReplacesRequestID,
+	}
+	if err := decodeExactFields(descriptor, fields); err != nil {
+		return supervisor.Observation{}, fmt.Errorf("%w: supervisor descriptor fields", ErrIdentity)
+	}
+	_, omitted := fields["replaces_request_id"]
+	delete(fields, "replaces_request_id")
+	if len(fields) != 0 || (!omitted && d.ReplacesRequestID == "") {
+		return supervisor.Observation{}, fmt.Errorf("%w: incomplete supervisor descriptor", ErrIdentity)
+	}
+	return reply, nil
+}
+
+func readPeerBirth(pid int) (string, error) {
+	const procStatLimit = 8 << 10
+	pidText := strconv.Itoa(pid)
+	file, err := os.Open(filepath.Join("/proc", pidText, "stat"))
+	if err != nil {
+		return "", fmt.Errorf("read supervisor process identity: %w", err)
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, procStatLimit+1))
+	if err != nil {
+		return "", fmt.Errorf("read supervisor process identity: %w", err)
+	}
+	stat := string(data)
+	end := strings.LastIndex(stat, ") ")
+	if len(data) > procStatLimit || !strings.HasPrefix(stat, pidText+" (") || end < len(pidText)+2 {
+		return "", fmt.Errorf("%w: supervisor process record", ErrIdentity)
+	}
+	fields := strings.Fields(stat[end+2:])
+	// Field 3 is the state and field 22 is the process start tick.
+	if len(fields) <= 19 || fields[0] == "Z" || fields[0] == "X" || fields[0] == "x" {
+		return "", fmt.Errorf("%w: supervisor process is not live", ErrIdentity)
+	}
+	return fields[19], nil
+}
