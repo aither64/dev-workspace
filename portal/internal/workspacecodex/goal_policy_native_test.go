@@ -29,7 +29,7 @@ func TestNativeGoalPolicyRetainedOverlay(t *testing.T) {
 		t.Skip("DEV_WORKSPACE_GOAL_NATIVE is not configured")
 	}
 	version, err := exec.Command(binary, "--version").Output()
-	if err != nil || strings.TrimSpace(string(version)) != "codex-cli 0.174.0" {
+	if err != nil || strings.TrimSpace(string(version)) != "codex-cli 0.175.0" {
 		t.Fatal("wrong native", string(version), err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

@@ -39,12 +39,12 @@ import (
 // Explicit invocation requires the reviewed VM and frozen assembled package.
 // This fixture owns only disposable synthetic processes and state in that VM.
 // It never discovers an installed profile or registers a workspace.
-// Upstream rust-v0.174.0: 2d42293d1d32079068f1e4ed8aa70fdbf146ec01.
+// Upstream rust-v0.175.0: e238de1bcd1053af0d24da373a37391f5dd4df63.
 // Measured stock numtide artifact from llm-agents
-// 08b7e31f36a9e1edbbe03075e53bf384193cb41d, without local native overrides.
+// 3c86edb22294daf3848ca9a86b0577276c52abb1, without local native overrides.
 // Its byte hash is bound independently of its version text.
 const managedSmokeCatalogHash = "8e13505e9735049a6fd25579d30525bb8c3a1d016b00d9a0cdf98d804fa579b8"
-const managedSmokeNativeHash = "76b6b93cf41c2733651133b109914e6cccb80a5e782564ee26e7c39e7590a186"
+const managedSmokeNativeHash = "27c5550bc39d2f4a424cc5ab9220392c2e54bca4f0ebe56dc06b9fe802e87b59"
 const managedSmokeOrigin = "https://managed-smoke.example.test"
 const managedSmokeCanaryPort = "39991"
 
@@ -1186,7 +1186,7 @@ func newManagedSmokeHarness(t *testing.T) *managedSmokeHarness {
 	if err != nil || statErr != nil || !info.Mode().IsRegular() || info.Size() != 62432 || info.Mode().Perm()&0222 != 0 || managedSmokeHash(t, h.catalog) != managedSmokeCatalogHash {
 		managedSmokeFail(t, "fixed naming-only catalog mismatch")
 	}
-	if string(managedSmokeCommand(t, h.context(), "native_version", 2*time.Second, h.native, "--version")) != "codex-cli 0.174.0\n" {
+	if string(managedSmokeCommand(t, h.context(), "native_version", 2*time.Second, h.native, "--version")) != "codex-cli 0.175.0\n" {
 		managedSmokeFail(t, "native version mismatch")
 	}
 	h.ordinaryProvider, h.namingProvider = managedSmokeNewProvider(t, true), managedSmokeNewProvider(t, false)
@@ -1734,14 +1734,14 @@ func TestManagedNamingStartupArguments(t *testing.T) {
 	t.Setenv("NAMING_TEST_RECORD", record)
 	t.Setenv("NAMING_TEST_COUNT", filepath.Join(root, "count"))
 	t.Setenv("GORACE", os.Getenv("GORACE")+" atexit_sleep_ms=0")
-	script := "#!/bin/sh\nif [ \"$1\" = --version ]; then printf '%s\\n' " + strconv.Quote("codex-cli 0.174.0") + "; exit 0; fi\nprintf 'started\\n' >> \"$NAMING_TEST_COUNT\"\nexec " + strconv.Quote(os.Args[0]) + " -test.run=^TestNamingRuntimeChildFixture$ -- \"$@\"\n"
+	script := "#!/bin/sh\nif [ \"$1\" = --version ]; then printf '%s\\n' " + strconv.Quote("codex-cli 0.175.0") + "; exit 0; fi\nprintf 'started\\n' >> \"$NAMING_TEST_COUNT\"\nexec " + strconv.Quote(os.Args[0]) + " -test.run=^TestNamingRuntimeChildFixture$ -- \"$@\"\n"
 	if err := os.WriteFile(native, []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(catalog, []byte("synthetic catalog"), 0444); err != nil {
 		t.Fatal(err)
 	}
-	owner := startNamingRuntime(filepath.Join(root, "package"), filepath.Join(runtime, "portal.sock"), "", "0.174.0", log.New(io.Discard, "", 0))
+	owner := startNamingRuntime(filepath.Join(root, "package"), filepath.Join(runtime, "portal.sock"), "", "0.175.0", log.New(io.Discard, "", 0))
 	if owner == nil {
 		t.Fatal("synthetic startup unavailable")
 	}
@@ -2040,7 +2040,7 @@ func (h *managedSmokeHarness) startUnit(missingHome bool) *managedSmokeUnit {
 	}
 	args := []string{"--user", "--quiet", "--unit=" + unit.name, "--property=Type=simple", "--property=KillMode=mixed", "--property=TimeoutStopSec=150s", "--property=SendSIGKILL=yes", "--property=Restart=no", "--property=UMask=0077", "--", "/run/current-system/sw/bin/env", "-i"}
 	args = append(args, environment...)
-	args = append(args, filepath.Join(h.manifest.PackageRoot, "bin/workspace-portal"), "serve", "--unix-socket", unit.socket, "--workspace", filepath.Join(root, "workspace"), "--base-url", managedSmokeOrigin, "--dev-session", filepath.Join(root, "fail-dev-session"), "--authority-dir", filepath.Join(root, "authority"), "--user-state-root", filepath.Join(root, "state"), "--package-root", h.manifest.PackageRoot, "--workspace-name", "naming-smoke", "--registration-marker", filepath.Join(root, "runtime", "registration.json"), "--host-profile", filepath.Join(root, "profile"), "--transition-lock", filepath.Join(root, "transition.lock"), "--codex-socket", filepath.Join(root, "runtime", "ordinary.sock"), "--codex-version", "0.174.0", "--gh", filepath.Join(root, "fail-helper"), "--tmux", filepath.Join(root, "fail-helper"))
+	args = append(args, filepath.Join(h.manifest.PackageRoot, "bin/workspace-portal"), "serve", "--unix-socket", unit.socket, "--workspace", filepath.Join(root, "workspace"), "--base-url", managedSmokeOrigin, "--dev-session", filepath.Join(root, "fail-dev-session"), "--authority-dir", filepath.Join(root, "authority"), "--user-state-root", filepath.Join(root, "state"), "--package-root", h.manifest.PackageRoot, "--workspace-name", "naming-smoke", "--registration-marker", filepath.Join(root, "runtime", "registration.json"), "--host-profile", filepath.Join(root, "profile"), "--transition-lock", filepath.Join(root, "transition.lock"), "--codex-socket", filepath.Join(root, "runtime", "ordinary.sock"), "--codex-version", "0.175.0", "--gh", filepath.Join(root, "fail-helper"), "--tmux", filepath.Join(root, "fail-helper"))
 	managedSmokeCommand(h.t, h.context(), "unit_start", 6*time.Second, "/run/current-system/sw/bin/systemd-run", args...)
 	// serve constructs the application before binding HTTP. Use the original
 	// scenario deadline rather than imposing an unsupported startup SLA.
@@ -2565,7 +2565,7 @@ func TestNativeNamingRuntimeHTTPFailure(t *testing.T) {
 		key, value, _ := strings.Cut(entry, "=")
 		t.Setenv(key, value)
 	}
-	owner := startNamingRuntime(h.manifest.PackageRoot, socket, "", "0.174.0", log.New(io.Discard, "", 0))
+	owner := startNamingRuntime(h.manifest.PackageRoot, socket, "", "0.175.0", log.New(io.Discard, "", 0))
 	if owner == nil {
 		managedSmokeFail(t, "real native owner unavailable")
 	}
@@ -2573,7 +2573,7 @@ func TestNativeNamingRuntimeHTTPFailure(t *testing.T) {
 	child := h.probe(root)
 	ordinary := newCodexClient(filepath.Join(root, "runtime", "ordinary.sock"), filepath.Join(root, "workspace"))
 	defer ordinary.Close()
-	application, err := portalweb.New(portalweb.Config{ObserveActivity: true, CollectUploads: true, Workspace: filepath.Join(root, "workspace"), BaseURL: managedSmokeOrigin, DevSession: filepath.Join(root, "fail-dev-session"), HostProfile: filepath.Join(root, "profile"), GH: filepath.Join(root, "fail-helper"), Tmux: filepath.Join(root, "fail-helper"), AuthorityDir: filepath.Join(root, "authority"), TransitionLock: filepath.Join(root, "transition.lock"), UserStateRoot: filepath.Join(root, "state"), PackageRoot: h.manifest.PackageRoot, WorkspaceName: "naming-smoke", RegistrationMarker: filepath.Join(root, "runtime", "registration.json"), CodexSocket: filepath.Join(root, "runtime", "ordinary.sock"), CodexVersion: "0.174.0", NamingSocket: owner.socket, NamingModelCatalogFile: owner.catalog, Logger: log.New(io.Discard, "", 0), Codex: ordinary})
+	application, err := portalweb.New(portalweb.Config{ObserveActivity: true, CollectUploads: true, Workspace: filepath.Join(root, "workspace"), BaseURL: managedSmokeOrigin, DevSession: filepath.Join(root, "fail-dev-session"), HostProfile: filepath.Join(root, "profile"), GH: filepath.Join(root, "fail-helper"), Tmux: filepath.Join(root, "fail-helper"), AuthorityDir: filepath.Join(root, "authority"), TransitionLock: filepath.Join(root, "transition.lock"), UserStateRoot: filepath.Join(root, "state"), PackageRoot: h.manifest.PackageRoot, WorkspaceName: "naming-smoke", RegistrationMarker: filepath.Join(root, "runtime", "registration.json"), CodexSocket: filepath.Join(root, "runtime", "ordinary.sock"), CodexVersion: "0.175.0", NamingSocket: owner.socket, NamingModelCatalogFile: owner.catalog, Logger: log.New(io.Discard, "", 0), Codex: ordinary})
 	if err != nil {
 		managedSmokeFail(t, "owning HTTP constructor failed")
 	}

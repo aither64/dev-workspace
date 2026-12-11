@@ -155,7 +155,7 @@ func TestGoalProductNativeStartupConfig(t *testing.T) {
 		t.Skip("set DEV_WORKSPACE_GOAL_NATIVE for pinned config-only validation")
 	}
 	data, err := os.ReadFile(native)
-	if err != nil || fmt.Sprintf("%x", sha256.Sum256(data)) != "76b6b93cf41c2733651133b109914e6cccb80a5e782564ee26e7c39e7590a186" {
+	if err != nil || fmt.Sprintf("%x", sha256.Sum256(data)) != "27c5550bc39d2f4a424cc5ab9220392c2e54bca4f0ebe56dc06b9fe802e87b59" {
 		t.Fatal("config validation requires the exact pinned raw native", err)
 	}
 	cwd, args, environment := goalProductPreflight(t)
@@ -348,9 +348,9 @@ func TestGoalProductMCPStartup(t *testing.T) {
 func TestNativeGoalProductComposition(t *testing.T) {
 	native := os.Getenv("DEV_WORKSPACE_GOAL_NATIVE")
 	if native == "" {
-		t.Skip("set DEV_WORKSPACE_GOAL_NATIVE to the pinned raw 0.174.0 binary")
+		t.Skip("set DEV_WORKSPACE_GOAL_NATIVE to the pinned raw 0.175.0 binary")
 	}
-	nativeReportingRequireBinary(t, native, "0.174.0", "76b6b93cf41c2733651133b109914e6cccb80a5e782564ee26e7c39e7590a186")
+	nativeReportingRequireBinary(t, native, "0.175.0", "27c5550bc39d2f4a424cc5ab9220392c2e54bca4f0ebe56dc06b9fe802e87b59")
 	// Keep the Unix socket below sockaddr_un's bound regardless of -test.tmpdir.
 	root, err := os.MkdirTemp("/tmp", "goal-product-")
 	if err != nil {
@@ -657,7 +657,7 @@ func TestNativeGoalProductComposition(t *testing.T) {
 	// These are disposable runtime/accepted-ID fixture records, not effective
 	// policy or goal state. An accepted empty root has no initial-input receipt.
 	manifest := func(phase string) []byte {
-		return []byte(fmt.Sprintf("schema: 1\nslug: %s\nrepositories: []\nartifacts: []\ncodex:\n  thread_id: %s\n  socket_path: %s\n  client_version: 0.174.0\ncreation:\n  state: %s\n", slug, thread, socket, phase))
+		return []byte(fmt.Sprintf("schema: 1\nslug: %s\nrepositories: []\nartifacts: []\ncodex:\n  thread_id: %s\n  socket_path: %s\n  client_version: 0.175.0\ncreation:\n  state: %s\n", slug, thread, socket, phase))
 	}
 	write(filepath.Join(cwd, "portal.yml"), manifest("creating"), 0600)
 	write(filepath.Join(cwd, "state.md"), []byte("---\nlifecycle: active\n---\n"), 0600)
@@ -721,10 +721,10 @@ func TestNativeGoalProductComposition(t *testing.T) {
 		t.Fatal("preparation started a native turn", initialTurns, err)
 	}
 	write(filepath.Join(cwd, "portal.yml"), manifest("ready"), 0600)
-	authority := session.RuntimeAuthority{Schema: 1, State: "ready", Slug: slug, Workspace: workspace, TmuxSocket: filepath.Join(root, "tmux.sock"), TmuxSessionID: "$1", TmuxIdentity: incarnation, CodexThreadID: thread, CodexSocketPath: socket, CodexClientVersion: "0.174.0"}
+	authority := session.RuntimeAuthority{Schema: 1, State: "ready", Slug: slug, Workspace: workspace, TmuxSocket: filepath.Join(root, "tmux.sock"), TmuxSessionID: "$1", TmuxIdentity: incarnation, CodexThreadID: thread, CodexSocketPath: socket, CodexClientVersion: "0.175.0"}
 	writeJSON(filepath.Join(authorityDir, slug+".json"), authority)
 	tmux := filepath.Join(root, "tmux")
-	line := strings.Join([]string{"$1", slug, "1", slug, workspace, slug, authority.TmuxSocket, thread, socket, "0.174.0", "%1", incarnation}, "\t")
+	line := strings.Join([]string{"$1", slug, "1", slug, workspace, slug, authority.TmuxSocket, thread, socket, "0.175.0", "%1", incarnation}, "\t")
 	write(tmux, []byte("#!/bin/sh\ncase \"$*\" in\n*'pane_dead'*) printf '%s\\n' '%1\t$1\t1\tsh\t/bin/sh';;\n*) printf '%s\\n' '"+line+"';;\nesac\n"), 0700)
 	noLifecycle := filepath.Join(root, "no-lifecycle")
 	write(noLifecycle, []byte("#!/bin/sh\nexit 1\n"), 0700)
@@ -732,7 +732,7 @@ func TestNativeGoalProductComposition(t *testing.T) {
 	if err := recovery.Set(ctx, slug, thread, socket, true, true); err != nil {
 		t.Fatal(err)
 	}
-	server, err = portalweb.New(portalweb.Config{Workspace: workspace, BaseURL: "https://fixture.local", UserStateRoot: stateRoot, AuthorityDir: authorityDir, HostProfile: profile, TransitionLock: filepath.Join(stateRoot, "transition.lock"), DevSession: noLifecycle, Tmux: tmux, Codex: client, CodexSocket: socket, CodexVersion: "0.174.0", PackageRoot: pkg, WorkspaceName: registered, RegistrationMarker: marker, VerifyThread: client.VerifyThread, RecoverSessions: true, Logger: log.New(logFile, "portal ", 0)})
+	server, err = portalweb.New(portalweb.Config{Workspace: workspace, BaseURL: "https://fixture.local", UserStateRoot: stateRoot, AuthorityDir: authorityDir, HostProfile: profile, TransitionLock: filepath.Join(stateRoot, "transition.lock"), DevSession: noLifecycle, Tmux: tmux, Codex: client, CodexSocket: socket, CodexVersion: "0.175.0", PackageRoot: pkg, WorkspaceName: registered, RegistrationMarker: marker, VerifyThread: client.VerifyThread, RecoverSessions: true, Logger: log.New(logFile, "portal ", 0)})
 	if err != nil {
 		t.Fatal("production portal setup", err)
 	}

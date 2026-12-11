@@ -243,7 +243,7 @@ than two naming operations run concurrently per workspace; each holds its slot
 through retries and cleanup. Attachment names, paths and contents are excluded.
 
 The adapter calls codex-web's public `RunPromptedEphemeralTurn` on the package's
-exact Codex 0.174.0 with `gpt-6-luna`/`high`, fixed instructions and a bounded name
+exact Codex 0.175.0 with `gpt-6-luna`/`high`, fixed instructions and a bounded name
 schema. The instructions treat the supplied request as data and tell the model
 not to use tools, read files, run commands, browse, delegate or ask questions,
 and to return only the name JSON. These are model instructions; native tools
@@ -275,7 +275,7 @@ saved request rather than automatically repeating the whole preparation.
 
 The child uses the package's pinned native Codex executable and naming-only Luna
 model catalog at `share/workspace-portal/codex-models.json`. The catalog retains
-the selected upstream 0.174 Luna metadata with its tool mode set to `direct`,
+the selected upstream 0.175 Luna metadata with its tool mode set to `direct`,
 its experimental tool list emptied and Responses Lite disabled. The selected
 `ephemeral_luna_models_0172.json` is 62,432 bytes, SHA-256
 `8e13505e9735049a6fd25579d30525bb8c3a1d016b00d9a0cdf98d804fa579b8`.
@@ -295,9 +295,9 @@ The portal starts this child once, with its existing host-selected Codex home
 and account/provider environment, strict config loading and native remote
 control disabled for the child. It copies no credentials and does not change
 ordinary remote enrollment. Before any bundled execution, including its version
-probe, the host must report the ordinary App Server as exactly 0.174.0. A missing
+probe, the host must report the ordinary App Server as exactly 0.175.0. A missing
 or different version leaves naming unavailable. The child's probe must also
-report exactly 0.174.0. Startup runs in an empty private cwd; global user policy
+report exactly 0.175.0. Startup runs in an empty private cwd; global user policy
 remains trusted. The child imports the registered workspace's provider
 definitions through the same `workspace-host provider native-args` projection
 used by ordinary native launches. This includes providers defined only in the

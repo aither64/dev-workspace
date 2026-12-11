@@ -3,10 +3,10 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
-    llm-agents.url = "github:numtide/llm-agents.nix/08b7e31f36a9e1edbbe03075e53bf384193cb41d";
+    llm-agents.url = "github:numtide/llm-agents.nix/3c86edb22294daf3848ca9a86b0577276c52abb1";
     pi.url = "github:earendil-works/pi/a22b888a58fe55b668cc45b80749ec88d4eb4ddc";
     codex-web = {
-      url = "github:aither64/codex-web/31c0fd9aeff8781bb3b5c9c2abd5ee65f14a0ad5";
+      url = "github:aither64/codex-web/662375a61c6dd1618a90571ee9f4a79db5c3aa93";
       flake = false;
     };
   };
