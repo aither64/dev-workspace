@@ -219,12 +219,18 @@ class SnajpagentRuntimeHostTest < Minitest::Test
     Dir.mkdir(credential_dir, 0o700)
     FileUtils.cp(File.join(@instance, 'requests', REQUEST, 'launch.json'), File.join(credential_dir, 'launch.json'))
     config = { 'owner_uid' => Process.uid, 'state_root' => @owner_storage }
-    argv = Host.entry_args(config, INSTANCE, credentials: credential_dir, invocation: INVOCATION, store_root: @store_root)
+    argv = Host.entry_args(config, INSTANCE, credentials: credential_dir, invocation: INVOCATION, owner_home: @root,
+                          store_root: @store_root)
+    workspace_key = "#{File.basename(@root)}-#{Digest::SHA256.hexdigest(@root)[0, 16]}"
+    auth = File.join(@root, '.local/state/dev-workspaces/snajpagent', workspace_key, 'dotdir/auth')
     assert_equal [@entry, 'snajpagent-runtime', 'supervise',
                   '--launch-request', File.join(credential_dir, 'launch.json'),
-                  '--instance', INSTANCE, '--request', REQUEST, '--digest', digest, '--instance-dir', @instance], argv
+                  '--instance', INSTANCE, '--request', REQUEST, '--digest', digest, '--instance-dir', @instance,
+                  '--auth-dir', auth], argv
+    refute_path_exists auth
     assert_raises(Host::Invalid) do
-      Host.entry_args(config, INSTANCE, credentials: credential_dir, invocation: '0' * 32, store_root: @store_root)
+      Host.entry_args(config, INSTANCE, credentials: credential_dir, invocation: '0' * 32, owner_home: @root,
+                      store_root: @store_root)
     end
   end
 

@@ -57,6 +57,7 @@ type Launch struct {
 	RequestID         string
 	Digest            string
 	InvocationID      string
+	AuthDirectory     string
 }
 
 func (l Launch) validate() error {
@@ -64,6 +65,10 @@ func (l Launch) validate() error {
 		!digestPattern.MatchString(l.Digest) || !invocationPattern.MatchString(l.InvocationID) ||
 		strings.Trim(l.InvocationID, "0") == "" {
 		return ErrIdentity
+	}
+	if l.AuthDirectory != "" && (!validPath(l.AuthDirectory) || filepath.Base(l.AuthDirectory) != "auth" ||
+		filepath.Base(filepath.Dir(l.AuthDirectory)) != "dotdir") {
+		return fmt.Errorf("%w: invalid managed auth directory", ErrIdentity)
 	}
 	if !validPath(l.CredentialsDir) || l.LaunchRequest != filepath.Join(l.CredentialsDir, "launch.json") {
 		return fmt.Errorf("%w: launch request must be the credential snapshot", ErrIdentity)

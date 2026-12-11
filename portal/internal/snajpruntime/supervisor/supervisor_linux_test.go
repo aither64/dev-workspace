@@ -87,6 +87,7 @@ func TestLaunchRefusesMismatchedIdentityBeforeListening(t *testing.T) {
 		"wrong credential snapshot": func(_ *testing.T, l *Launch) { l.CredentialsDir = filepath.Dir(l.CredentialsDir) },
 		"wrong instance directory":  func(_ *testing.T, l *Launch) { l.InstanceDirectory = filepath.Dir(l.InstanceDirectory) },
 		"no systemd invocation":     func(_ *testing.T, l *Launch) { l.InvocationID = strings.Repeat("0", 32) },
+		"malformed auth path":       func(_ *testing.T, l *Launch) { l.AuthDirectory = "/fixture/dotdir/wrong" },
 		"oversized descriptor":      func(t *testing.T, l *Launch) { writeSnapshot(t, l, []byte(strings.Repeat(" ", descriptorLimit+1))) },
 		"inexact private mode": func(t *testing.T, l *Launch) {
 			if err := os.Chmod(l.InstanceDirectory, 0o750); err != nil {
@@ -172,6 +173,13 @@ func TestPassiveSupervisorStartupObservationAndShutdown(t *testing.T) {
 		observation.PIDStart == "" || observation.BootID == "" || !strings.HasPrefix(observation.ControlGroup, "/") {
 		t.Fatalf("unexpected observation: %+v", observation)
 	}
+	workerInput, err := (WorkerWireRequest{Version: WorkerWireVersion, Operation: WorkerWireStart,
+		Host: observation.WorkerHost(), Worker: WorkerRequestRef{Member: "lead", RequestID: startID, Digest: strings.Repeat("a", 64)},
+	}).Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	observeRequestFixture(t, address, string(workerInput), false)
 	entries, err := os.ReadDir(launch.InstanceDirectory)
 	if err != nil || len(entries) != 1 || entries[0].Name() != "control.sock" {
 		t.Fatalf("unexpected passive effects: %v, %v", entries, err)

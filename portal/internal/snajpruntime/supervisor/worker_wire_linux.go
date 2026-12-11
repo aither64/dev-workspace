@@ -1,0 +1,160 @@
+//go:build linux
+
+package supervisor
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	WorkerWireVersion    = 1
+	WorkerWireLimit      = 4096
+	WorkerWireLaunchWait = 18 * time.Second
+)
+
+type WorkerOperation string
+
+const (
+	WorkerWireStart   WorkerOperation = "worker-start"
+	WorkerWireResume  WorkerOperation = "worker-resume"
+	WorkerWireInspect WorkerOperation = "worker-inspect"
+)
+
+// WorkerHostRef binds a worker exchange to one verified supervisor process
+// and the exact host launch descriptor loaded at startup.
+type WorkerHostRef struct {
+	InstanceID   string `json:"instance_id"`
+	RequestID    string `json:"request_id"`
+	Digest       string `json:"digest"`
+	BootID       string `json:"boot_id"`
+	InvocationID string `json:"invocation_id"`
+	PID          int    `json:"pid"`
+	PIDStart     string `json:"pid_start"`
+}
+
+func (o Observation) WorkerHost() WorkerHostRef {
+	return WorkerHostRef{InstanceID: o.Descriptor.InstanceID, RequestID: o.Descriptor.RequestID, Digest: o.Digest,
+		BootID: o.BootID, InvocationID: o.InvocationID, PID: o.PID, PIDStart: o.PIDStart}
+}
+
+func (h WorkerHostRef) valid() bool {
+	start, err := strconv.ParseUint(h.PIDStart, 10, 64)
+	return idPattern.MatchString(h.InstanceID) && idPattern.MatchString(h.RequestID) && digestPattern.MatchString(h.Digest) &&
+		idPattern.MatchString(h.BootID) && invocationPattern.MatchString(h.InvocationID) && strings.Trim(h.InvocationID, "0") != "" &&
+		h.PID > 0 && err == nil && start > 0 && strconv.FormatUint(start, 10) == h.PIDStart
+}
+
+// WorkerRequestRef names one frozen worker request within an admitted host.
+type WorkerRequestRef struct {
+	Member    string `json:"member"`
+	RequestID string `json:"request_id"`
+	Digest    string `json:"digest"`
+}
+
+func (r WorkerRequestRef) valid() bool {
+	return r.Member == "lead" && idPattern.MatchString(r.RequestID) && digestPattern.MatchString(r.Digest)
+}
+
+type WorkerWireRequest struct {
+	Version   int              `json:"version"`
+	Operation WorkerOperation  `json:"operation"`
+	Host      WorkerHostRef    `json:"host"`
+	Worker    WorkerRequestRef `json:"worker"`
+}
+
+func (r WorkerWireRequest) Encode() ([]byte, error) {
+	if !r.valid() {
+		return nil, ErrIdentity
+	}
+	return workerJSON(r, WorkerWireLimit)
+}
+
+func (r WorkerWireRequest) valid() bool {
+	return r.Version == WorkerWireVersion && r.Host.valid() && r.Worker.valid() &&
+		(r.Operation == WorkerWireStart || r.Operation == WorkerWireResume || r.Operation == WorkerWireInspect)
+}
+
+type WorkerOutcome string
+
+const (
+	WorkerFound    WorkerOutcome = "found"
+	WorkerMissing  WorkerOutcome = "missing"
+	WorkerHeld     WorkerOutcome = "held"
+	WorkerConflict WorkerOutcome = "conflict"
+	WorkerRejected WorkerOutcome = "rejected"
+)
+
+type WorkerWireReply struct {
+	Request WorkerWireRequest `json:"request"`
+	Outcome WorkerOutcome     `json:"outcome"`
+	Receipt *WorkerReceipt    `json:"receipt,omitempty"`
+}
+
+// DecodeWorkerReply authenticates the binding of the returned receipt to the
+// request. The caller separately authenticates the Unix peer on this exchange.
+func DecodeWorkerReply(data []byte, request WorkerWireRequest) (WorkerWireReply, error) {
+	var reply WorkerWireReply
+	if !request.valid() || decodeWorkerJSON(data, WorkerWireLimit, &reply) != nil || reply.Request != request || !reply.valid() {
+		return WorkerWireReply{}, ErrIdentity
+	}
+	return reply, nil
+}
+
+func (r WorkerWireReply) valid() bool {
+	if r.Receipt != nil {
+		if r.Receipt.RequestID != r.Request.Worker.RequestID {
+			return false
+		}
+		switch r.Receipt.State {
+		case WorkerReady:
+			if !completeWorkerOwner(r.Receipt.Owner, r.Request.Host.BootID) {
+				return false
+			}
+		case WorkerPending, WorkerRefused, WorkerUnknown:
+		default:
+			return false
+		}
+	}
+	switch r.Outcome {
+	case WorkerFound:
+		return r.Receipt != nil && (r.Request.Operation == WorkerWireInspect || r.Receipt.State == WorkerReady)
+	case WorkerHeld:
+		return true
+	case WorkerMissing:
+		return r.Receipt == nil && r.Request.Operation == WorkerWireInspect
+	case WorkerConflict, WorkerRejected:
+		return r.Receipt == nil
+	default:
+		return false
+	}
+}
+
+func workerJSON(value any, limit int) ([]byte, error) {
+	data, err := json.Marshal(value)
+	if err != nil {
+		return nil, err
+	}
+	if len(data) >= limit {
+		return nil, fmt.Errorf("%w: worker JSON exceeds its frame limit", ErrIdentity)
+	}
+	return append(data, '\n'), nil
+}
+
+// Canonical bytes reject duplicate or unknown keys, nulls and key aliases.
+// Both trusted participants use the same encoder; no general JSON parser is
+// needed for these immutable request records and single-line frames.
+func decodeWorkerJSON(data []byte, limit int, value any) error {
+	if len(data) > limit || json.Unmarshal(data, value) != nil {
+		return ErrIdentity
+	}
+	exact, err := workerJSON(value, limit)
+	if err != nil || !bytes.Equal(data, exact) {
+		return ErrIdentity
+	}
+	return nil
+}

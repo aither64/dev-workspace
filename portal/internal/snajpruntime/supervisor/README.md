@@ -29,9 +29,8 @@ relying on readiness. A socket path or an observation alone grants no
 controller authority. Packaged activation still requires the separate
 installed application capability and host integration.
 
-Startup publishes only the control listener. Member creation, native owner
-launch, credentials and provider activity require later admitted operations.
-Only the `observe` request is supported. Work per request is constant with
+Startup publishes the control listener and waits for admitted operations. A
+passive bootstrap accepts only `observe`. Work per request is constant with
 respect to retained members and history. Each peer has a one-second deadline.
 On orderly shutdown the supervisor closes its listener and removes its own
 socket. An existing socket causes startup to fail, including a stale socket
@@ -70,3 +69,43 @@ detached owner identity. It cannot exec again. An interrupted pending attempt,
 a refusal, or an unknown attempt without that witness stays held. A different
 request cannot replace a held attempt. A later host invocation needs a
 separate retained-state transfer contract before adopting these receipts.
+
+## Worker control exchange
+
+The installed bootstrap appends `--auth-dir ABS` using the configured owner
+home and the canonical workspace path from the verified descriptor. The
+path is `$HOME/.local/state/dev-workspaces/snajpagent/<workspace basename>-<first 16 SHA-256 hex>/dotdir/auth`.
+The bootstrap derives the path without opening or creating that store. The
+supervisor selects `APP/bin/snajpagent` and the bootstrap's tool environment.
+Only the legacy observe exchange is available without the trusted auth flag.
+The candidate package must supply the fixed native executable before enabling
+worker operations.
+
+The controller first admits the lead request and publishes its canonical
+schema-1 JSON under `members/lead/requests/<worker UUID>.json`, mode `0600`.
+The record binds the worker request to the exact host invocation, descriptor
+and supervisor process. Publishing the same bytes is idempotent and changed
+bytes for that UUID are rejected. The controller retains the host and worker
+references, including the SHA-256 of the entire staged file, before dispatch.
+
+The controller validates the same Unix connection's peer UID, PID and live
+start tick against its fresh host and supervisor proof before writing. It
+sends one canonical JSON line of at most 4 KiB and closes its write half. The
+line supplies version 1, the operation (`worker-start`, `worker-resume` or
+`worker-inspect`), the exact `host` reference and the exact `worker` reference.
+The supervisor compares the startup identity, then reads and verifies the
+private staged file. The wire takes no paths, credentials or command arguments.
+The supervisor binds its reply to the entire request, returns an outcome and
+an optional exact receipt, then closes the connection. The observe frame and
+reply remain unchanged.
+
+A successful mutation returns `found` with a `ready` receipt. An inspect
+returns `found` for any exact retained receipt state. It reports `held` while
+the member writer can still be syncing an outcome. Other outcomes are
+`missing` (inspect only), `held`, `conflict` and `rejected`. After a lost
+mutation reply, use a separate exact inspect. An absent receipt does not
+settle an interrupted effect. The admitted operation is supervisor-owned
+after the complete frame and client disconnect does not cancel it. A shutdown
+retains the existing durable worker fence. The listener bounds concurrent
+peers and deadlines. Inspection reads two bounded files for a single member,
+without scans, probes or mutation.

@@ -73,28 +73,29 @@ type WorkerRequest struct {
 // WorkerReceipt describes the retained attempt, rather than current liveness.
 // Pending may include a crash before any continuation was observed.
 type WorkerReceipt struct {
-	RequestID     string
-	State         WorkerState
-	Owner         ownerlaunch.Owner
-	PreviousOwner ownerlaunch.Owner
+	RequestID     string            `json:"request_id"`
+	State         WorkerState       `json:"state"`
+	Owner         ownerlaunch.Owner `json:"owner"`
+	PreviousOwner ownerlaunch.Owner `json:"previous_owner"`
 }
 
 // InspectWorker reads this invocation's current member receipt without
 // creating directories, probing native sockets, or repairing any record.
 func InspectWorker(scope WorkerScope, member string) (WorkerReceipt, error) {
+	record, err := inspectWorkerAttempt(scope, member)
+	return record.receipt(), err
+}
+
+func inspectWorkerAttempt(scope WorkerScope, member string) (workerAttempt, error) {
 	binding, err := scope.binding()
 	if err != nil {
-		return WorkerReceipt{}, err
+		return workerAttempt{}, err
 	}
 	directory, err := scope.memberDirectory(member)
 	if err != nil {
-		return WorkerReceipt{}, err
+		return workerAttempt{}, err
 	}
-	record, err := readWorkerAttempt(directory, binding, member)
-	if err != nil {
-		return WorkerReceipt{}, err
-	}
-	return record.receipt(), nil
+	return readWorkerAttempt(directory, binding, member)
 }
 
 // LaunchWorker is the explicit admitted worker operation. A retry of the same
