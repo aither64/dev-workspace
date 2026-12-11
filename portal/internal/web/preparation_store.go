@@ -43,6 +43,7 @@ type preparationValue struct {
 type preparationInput struct {
 	Backend                     string           `json:"backend,omitempty"`
 	PiProviderDigest            string           `json:"piProviderDigest,omitempty"`
+	Daybreak                    bool             `json:"daybreak,omitempty"`
 	Sensitive                   bool             `json:"sensitive,omitempty"`
 	RawPrompt                   string           `json:"rawPrompt"`
 	Date                        string           `json:"date"`
@@ -190,6 +191,9 @@ func validatePreparation(record sessionPreparation, workspace string) error {
 		if record.Schema == 2 && record.NamingOutcome != "" && record.NamingOutcome != "custom" {
 			return errors.New("Pi preparation cannot use automatic naming")
 		}
+	}
+	if input.Daybreak && input.Backend != "" {
+		return errors.New("invalid backend for Daybreak")
 	}
 	if input.Provider != "" && !codexproviders.ValidID(input.Provider) {
 		return errors.New("preparation has an invalid provider")

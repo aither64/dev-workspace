@@ -29,6 +29,7 @@ import (
 type creationRequest struct {
 	SelectedMember              string                  `json:"selectedMember,omitempty"`
 	Backend                     string                  `json:"backend,omitempty"`
+	Daybreak                    bool                    `json:"daybreak,omitempty"`
 	Sensitive                   bool                    `json:"sensitive,omitempty"`
 	Kind                        string                  `json:"kind"`
 	Slug                        string                  `json:"slug"`
@@ -467,6 +468,9 @@ func validateCreationReceiptShape(raw map[string]json.RawMessage) error {
 			return errors.New("creation receipt has an invalid provider")
 		}
 	}
+	if selection, ok := request["daybreak"]; ok && (string(selection) != "true" || string(request["kind"]) != `"new"` || (schema != 1 && schema != 3)) {
+		return errors.New("invalid Daybreak selection in creation request")
+	}
 	if marker, ok := request["sensitive"]; ok && string(marker) != "true" {
 		return errors.New("sensitive must be true when present")
 	}
@@ -481,7 +485,7 @@ func validateCreationReceiptShape(raw map[string]json.RawMessage) error {
 	}
 	if schema == 1 {
 		requestAllowed := map[string]bool{}
-		for _, field := range []string{"kind", "slug", "goal", "model", "effort", "provider", "destinationSettings", "source", "sourceThreadId", "sourceFork", "sourceIdentity", "planTurnId", "planSha256", "planText", "team", "catalogDigest", "sensitive", "browserNotificationsEnabled", "automaticGoals"} {
+		for _, field := range []string{"kind", "slug", "goal", "model", "effort", "provider", "destinationSettings", "source", "sourceThreadId", "sourceFork", "sourceIdentity", "planTurnId", "planSha256", "planText", "team", "catalogDigest", "sensitive", "daybreak", "browserNotificationsEnabled", "automaticGoals"} {
 			requestAllowed[field] = true
 		}
 		for field := range request {
@@ -624,7 +628,7 @@ func validateManagedCreationRequestShape(request map[string]json.RawMessage) err
 	switch kind {
 	case "new":
 		required = []string{"kind", "slug", "goal", "team", "catalogDigest"}
-		optional = []string{"model", "effort", "sensitive"}
+		optional = []string{"model", "effort", "sensitive", "daybreak"}
 	case "plan":
 		required = []string{"kind", "slug", "source", "sourceThreadId", "sourceIdentity", "planTurnId", "planSha256", "team", "catalogDigest"}
 		optional = []string{"planText", "model", "effort", "sensitive"}

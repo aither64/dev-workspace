@@ -322,6 +322,12 @@ class WorkspaceHostTest < Minitest::Test
       write.call
       File.write(contract_path, JSON.generate(contract))
       host.send(:require_compatible_provider_state!, package)
+      input['daybreak'] = true
+      write.call
+      error = assert_raises(DevWorkspaceHost::Error) { host.send(:require_compatible_provider_state!, package) }
+      assert_includes(error.message, 'Daybreak')
+      File.write(contract_path, JSON.generate(contract.merge('codexDaybreakCreationPolicy' => 1)))
+      host.send(:require_compatible_provider_state!, package)
     end
   end
 
@@ -339,6 +345,14 @@ class WorkspaceHostTest < Minitest::Test
       write.call
       assert_equal journal, host.send(:read_private_creation_journal!, path, slug)
       host.send(:require_no_unfinished_lifecycle_operations!, [entry])
+      journal.merge!('daybreak' => true, 'goal_sha256' => 'a' * 64)
+      write.call
+      assert_equal(journal, host.send(:read_private_creation_journal!, path, slug))
+      host.send(:require_no_unfinished_lifecycle_operations!, [entry])
+      journal['daybreak'] = false
+      write.call
+      assert_raises(DevWorkspaceHost::Error) { host.send(:read_private_creation_journal!, path, slug) }
+      journal.delete('daybreak')
       [nil, '', '../foreign'].each do |value|
         journal['provider'] = value
         write.call
@@ -349,7 +363,7 @@ class WorkspaceHostTest < Minitest::Test
 
   def test_portal_creation_notification_preference_survives_host_inspection
     Dir.mktmpdir do |directory|
-      _package, entry, host = registration_host(directory)
+      package, entry, host = registration_host(directory)
       workspace = entry.fetch('root')
       slug = '2026-10-14-notifications'
       receipt = managed_portal_creation_receipt(workspace, slug, 'c' * 64, state: 'ready')
@@ -372,6 +386,18 @@ class WorkspaceHostTest < Minitest::Test
         File.write(path, JSON.generate(receipt))
         File.chmod(0o600, path)
       end
+      receipt.fetch('request')['daybreak'] = true
+      receipt.fetch('request')['automaticGoals'] = false
+      write.call
+      assert_empty(host.send(:unfinished_portal_managed_creations, entry))
+      contract_path = File.join(package, 'share/workspace-portal/runtime-contract.json')
+      contract = JSON.parse(File.read(contract_path))
+      File.write(contract_path, JSON.generate(contract.reject { |key| key == 'codexDaybreakCreationPolicy' }))
+      error = assert_raises(DevWorkspaceHost::Error) { host.send(:require_compatible_provider_state!, package) }
+      assert_includes(error.message, 'Daybreak')
+      File.write(contract_path, JSON.generate(contract.merge('codexDaybreakCreationPolicy' => 1)))
+      host.send(:require_compatible_provider_state!, package)
+      receipt.fetch('request').delete('daybreak')
       [true, false].each do |value|
         receipt.fetch('request')['browserNotificationsEnabled'] = value
         write.call

@@ -253,7 +253,9 @@ module DevWorkspaceHost
 
     def require_compatible_provider_state!(package)
       binding_required = registry.entries.map { |entry| provider_binding_requirement?(entry) }.any?
-      creation_policy = registry.entries.map { |entry| portal_creation_provider_policy(entry) }.max || 0
+      creations = registry.entries.map { |entry| portal_creation_requirements(entry) }
+      WorkspaceSessionBackends.require_daybreak_creation_contract!(package) if creations.any? { |requirements| requirements.fetch(:daybreak) }
+      creation_policy = creations.map { |requirements| requirements.fetch(:provider_policy) }.max || 0
       scoped_creations = creation_policy.positive?
       return unless binding_required || scoped_creations || registry.entries.any? { |entry| File.exist?(provider_state_path(entry)) }
       path = File.join(package, 'share/workspace-portal/runtime-contract.json')

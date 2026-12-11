@@ -187,6 +187,7 @@ func (source *ForkSourceSnapshot) UnmarshalJSON(data []byte) error {
 }
 
 type Member struct {
+	InitialDaybreak     bool       `json:"initialDaybreak,omitempty"`
 	Address             string     `json:"address"`
 	Role                string     `json:"role"`
 	Index               uint64     `json:"index"`
@@ -218,6 +219,21 @@ type Preset struct {
 	LeadEffort       string       `json:"leadEffort,omitempty"`
 	LeadInstructions string       `json:"leadInstructions,omitempty"`
 	Members          []MemberSpec `json:"members"`
+}
+
+// ValidateDaybreakWorkers checks the frozen team against a single provider catalog.
+func ValidateDaybreakWorkers(models []codex.Model, lead codex.ThreadSettings, members []MemberSpec) error {
+	lead.Daybreak = "on"
+	if _, err := workspacecodex.ResolveNewThreadSettings(models, lead); err != nil {
+		return fmt.Errorf("lead: %w", err)
+	}
+	for _, member := range members {
+		settings := codex.ThreadSettings{Model: member.Model, ReasoningEffort: member.Effort, Daybreak: "on"}
+		if _, err := workspacecodex.ResolveNewThreadSettings(models, settings); err != nil {
+			return fmt.Errorf("%s: %w", member.Address, err)
+		}
+	}
+	return nil
 }
 
 func (preset Preset) MemberCount() int {
@@ -1436,7 +1452,7 @@ func (service Service) ApplyPreset(ctx context.Context, slug, rootThreadID, cwd 
 // ApplyPresetSpec reserves every member before starting any thread. A retry of
 // the same immutable selection resumes only its unfinished members; it never
 // silently appends a changed preset to a team that the user has edited.
-func (service Service) ApplyPresetSpec(ctx context.Context, slug, rootThreadID, cwd string, environment map[string]string, preset Preset) (*Roster, error) {
+func (service Service) ApplyPresetSpec(ctx context.Context, slug, rootThreadID, cwd string, environment map[string]string, preset Preset, initialDaybreak bool) (*Roster, error) {
 	if service.Store == nil || service.Client == nil || preset.ID == "" || preset.CatalogDigest == "" ||
 		preset.TeamDigest == "" || preset.LeadModel == "" || preset.LeadEffort == "" || len(preset.Members) > 63 {
 		return nil, errors.New("team preset is incomplete")
@@ -1465,7 +1481,7 @@ func (service Service) ApplyPresetSpec(ctx context.Context, slug, rootThreadID, 
 				indices := make(map[string]uint64)
 				for _, member := range preset.Members {
 					roster.Members = append(roster.Members, Member{Address: member.Address, Role: member.Role,
-						Index: indices[member.Role], Model: member.Model, Effort: member.Effort,
+						InitialDaybreak: initialDaybreak, Index: indices[member.Role], Model: member.Model, Effort: member.Effort,
 						Behavior: member.Behavior, Purpose: member.Purpose, Instructions: member.Instructions,
 						Access: member.Access, PolicyCatalogDigest: preset.CatalogDigest,
 						State: "creating", AddedAt: now})
@@ -1481,7 +1497,7 @@ func (service Service) ApplyPresetSpec(ctx context.Context, slug, rootThreadID, 
 			}
 			for index, spec := range preset.Members {
 				member := roster.Members[index]
-				if member.Address != spec.Address || member.Role != spec.Role || fmt.Sprintf("%s%d", member.Role, member.Index) != spec.Address || member.Model != spec.Model ||
+				if member.InitialDaybreak != initialDaybreak || member.Address != spec.Address || member.Role != spec.Role || fmt.Sprintf("%s%d", member.Role, member.Index) != spec.Address || member.Model != spec.Model ||
 					member.Effort != spec.Effort || member.Behavior != spec.Behavior ||
 					member.Purpose != spec.Purpose || member.Instructions != spec.Instructions || member.Access != spec.Access ||
 					(member.State != "creating" && member.State != "ready") {
@@ -1815,8 +1831,11 @@ func (service Service) retryCreatingLocked(ctx context.Context, slug, rootThread
 			}); err != nil {
 				return Member{}, err
 			}
-			threadID, err = service.Client.StartThreadWithSettings(ctx, cwd, memberEnvironment,
-				codex.ThreadSettings{Model: pending.Model, ReasoningEffort: pending.Effort, Policy: policy, ProjectID: pending.ProjectID})
+			settings := codex.ThreadSettings{Model: pending.Model, ReasoningEffort: pending.Effort, Policy: policy, ProjectID: pending.ProjectID}
+			if pending.InitialDaybreak {
+				settings.Daybreak = "on"
+			}
+			threadID, err = service.Client.StartThreadWithSettings(ctx, cwd, memberEnvironment, settings)
 			if err != nil {
 				threadID, err = service.findStartedMember(ctx, pending.ProjectID, cwd)
 				if err != nil {
@@ -1844,6 +1863,11 @@ func (service Service) retryCreatingLocked(ctx context.Context, slug, rootThread
 			return Member{}, err
 		}
 		pending.Thread = threadID
+	}
+	if pending.InitialDaybreak {
+		if err := workspacecodex.RequireDaybreak(ctx, service.Client, threadID, cwd, pending.Model, pending.Effort); err != nil {
+			return Member{}, err
+		}
 	}
 	if marked {
 		if wasStarted {

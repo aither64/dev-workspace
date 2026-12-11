@@ -1728,10 +1728,11 @@
     Boolean(uploadReady) && Boolean(selectionReady) && !recoveryPending && !inFlight
   );
   const shellQuote = (value) => `'${String(value).replaceAll("'", "'\\''")}'`;
-  const creationCLICommand = ({name, team, model, effort, sensitive, provider}) => {
+  const creationCLICommand = ({name, team, model, effort, sensitive, daybreak, provider}) => {
     if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$/.test(name || "") || !model || !effort) return "";
     const args = ["dev-session start", shellQuote(name)];
     if (sensitive) args.push("--sensitive");
+    if (daybreak) args.push("--daybreak");
     if (team) args.push("--team", shellQuote(team));
     if (provider) args.push("--provider",shellQuote(provider));
     args.push("--model", shellQuote(model), "--effort", shellQuote(effort));
@@ -3076,6 +3077,13 @@
   };
   const renderCreationBackend = form => {
     const pi = isPiCreation(form);
+    const daybreak = form.elements.daybreak;
+    if (daybreak) {
+      const supported = form.elements.backend.selectedOptions[0]?.hasAttribute("data-supports-daybreak");
+      daybreak.closest("label").hidden = !supported;
+      daybreak.disabled = !supported || form.dataset.requestLocked === "true";
+      if (!supported) daybreak.checked = false;
+    }
     for (const selector of ["[data-creation-provider-label]", "[data-creation-provider-help]", ".cli-preview"]) {
       const node = form.querySelector(selector); if (node) node.hidden = pi;
     }
@@ -3188,6 +3196,7 @@
       const recoverButton = document.getElementById("new-session-recover");
       const separateRequest = document.getElementById("new-session-separate");
       const readFields = () => ({
+        daybreak: form.elements.daybreak?.checked ? "true" : "",
         sensitive: form.elements.sensitive?.checked ? "true" : "", name: form.elements.name.value, goal: form.elements.goal.value, date: form.elements.creation_date.value,
         browserNotificationsEnabled: form.elements.browserNotificationsEnabled?.checked !== false,
         ...automaticGoalsCreationFields(form),
@@ -3199,7 +3208,7 @@
       });
       const showFailure = (error) => {
         progress.hidden = false; progress.textContent = error.message;
-        if (error.catalogRejected) {
+        if (error.catalogRejected || error.daybreakRejected) {
           // The exact rejected attempt is saved as an editable draft. Reload
           // current policy before the existing explicit catalog confirmation.
           indexNavigationPending = true;
@@ -3251,6 +3260,7 @@
         const team = form.elements.team?.selectedOptions?.[0];
         const defaultPair = !form.elements.model.value && !form.elements.effort.value;
         const command = creationCLICommand({
+          daybreak: Boolean(form.elements.daybreak?.checked),
           sensitive: Boolean(form.elements.sensitive?.checked), name: form.elements.name.value.trim(), team: form.elements.team?.value || "",
           provider:creationProviderValue(form),
           model: defaultPair ? team?.dataset.leadModel : form.elements.model.value,
@@ -3292,6 +3302,7 @@
         restoreManagedCreationDraft(form, creationDraft);
         updateManagedFormSubmitEligibility(form, {storageReady: true, uploadReady: false});
         lockRequest();
+        if (creationDraft.daybreakError) showFailure(new Error(creationDraft.daybreakError));
       } catch (error) {
         updateManagedFormSubmitEligibility(form, {storageReady: false});
         showFailure(error); return;
@@ -3617,6 +3628,7 @@
     if (!form || !draft) return;
     if (form.id === "new-session-form") {
       if (form.elements.sensitive) form.elements.sensitive.checked = draft.sensitive === "true";
+      if (form.elements.daybreak) form.elements.daybreak.checked = draft.daybreak === "true";
       // An attempted request is independent of the current installed catalog.
       if (form.dataset.requestLocked === "true" || draft.body !== null) form.dataset.requestLocked = "true";
       else if (restoreManagedCatalogRecovery(form, draft)?.catalogChanged) return;

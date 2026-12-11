@@ -183,7 +183,7 @@ func threadCommandInitialAppServer(t *testing.T, cwd string) string {
 			return err
 		}
 		started := false
-		for requestNumber := 0; requestNumber < 5; requestNumber++ {
+		for {
 			request, err := threadCommandReadObject(connection)
 			if err != nil {
 				return err
@@ -223,8 +223,10 @@ func threadCommandInitialAppServer(t *testing.T, cwd string) string {
 			if err := threadCommandWriteObject(connection, map[string]any{"id": request["id"], "result": result}); err != nil {
 				return err
 			}
+			if request["method"] == "thread/turns/list" {
+				return nil
+			}
 		}
-		return nil
 	})
 }
 

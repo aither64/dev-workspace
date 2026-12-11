@@ -95,6 +95,26 @@ class WorkspaceHostTest < Minitest::Test
     end
   end
 
+  def test_daybreak_creation_journal_requires_compatible_target_after_completion
+    with_transition_host do |host, _paths|
+      workspace = host.send(:registry).entries.first.fetch('root')
+      slug = '2026-12-11-daybreak'
+      directory = File.join(workspace, 'worktrees', '.locks')
+      FileUtils.mkdir_p(directory, mode: 0o700)
+      File.write(File.join(directory, "#{slug}.creation.json"), JSON.generate(
+        'schema' => 1, 'state' => 'ready', 'slug' => slug, 'run_codex' => true,
+        'goal_sha256' => 'a' * 64, 'daybreak' => true
+      ), perm: 0o600)
+      target = File.join(host.candidate, 'share/workspace-portal/runtime-contract.json')
+      contract = JSON.parse(File.read(target)).reject { |key| key == 'codexDaybreakCreationPolicy' }
+      File.write(target, JSON.generate(contract))
+      error = assert_raises(DevWorkspaceHost::Error) { host.send(:require_compatible_session_backends!, host.candidate) }
+      assert_includes(error.message, 'Daybreak')
+      File.write(target, JSON.generate(contract.merge('codexDaybreakCreationPolicy' => 1)))
+      host.send(:require_compatible_session_backends!, host.candidate)
+    end
+  end
+
   def test_pi_preparation_target_fence_precedes_transition_effects
     with_transition_host do |host, _|
       workspace = host.send(:registry).entries.first.fetch('root')

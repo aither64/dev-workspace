@@ -5293,7 +5293,7 @@ func TestPiNewSessionFormBrowser(t *testing.T) {
 				if r.Method == http.MethodGet && r.URL.Path == "/fixture/pi-form" {
 					data := pageData{CreationDate: "2026-11-13", AgentTeams: s.agentTeamsPage(), MaxMessageBytes: session.MaxMessageBytes}
 					if r.URL.Query().Get("unavailable") == "" {
-						data.PiCreation = &piCreationPage{Provider: "Builtin fixture", Digest: strings.Repeat("b", 64), Model: "model-lead", Thinking: "xhigh", ModelsJSON: `[{"model":"model-lead","label":"Lead model","thinking":["high","xhigh"]},{"model":"model-solo","label":"Solo model","thinking":["high"]}]`}
+						data.PiCreation = &piCreationPage{Provider: "Builtin fixture", Digest: strings.Repeat("b", 64), Model: "model-lead", Thinking: "xhigh", ModelsJSON: `[{"model":"model-lead","label":"Lead model","thinking":["high","xhigh"]},{"model":"gpt-6.2-sol","label":"Solo model","thinking":["high"]}]`}
 					}
 					s.render(w, "index", data)
 					return

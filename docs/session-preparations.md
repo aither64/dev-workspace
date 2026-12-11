@@ -7,6 +7,22 @@ The server saves the accepted request before asynchronous naming and ordinary
 session initialization. Codex requests with an explicit name and no ID retain
 their existing behavior. Forks, plan sessions and CLI name syntax are unchanged.
 
+## Codex Daybreak selection
+
+`daybreak=true` applies to the lead and the selected starting team. Omit the
+field to use ordinary Codex settings. For a fresh request, the portal checks
+each worker's model and effort against the selected provider before it claims
+uploads or reserves a name. A POST response with status 409, code
+`preparation_daybreak_rejected` and the matching request ID lets the browser
+reopen the draft. The user can change the selection and submit the same name
+and files. An uncertain submission still requires exact-body recovery.
+
+A draft with Daybreak enabled uses schema 7 and can also save an explicit
+automatic-goals choice. The preparation, receipt and CLI
+journal retain the flag, including after the session becomes ready. The host
+requires `codexDaybreakCreationPolicy: 1` in the candidate package while
+these records exist.
+
 ## Pi requests
 
 Codex is the default backend. An omitted or empty backend, or explicit

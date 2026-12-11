@@ -502,6 +502,23 @@ module.exports = async () => {
     assert.throws(() => restored.update({automaticGoals: !automaticGoals}), /Recover the saved request/);
     await restored.submit(); assert.equal(bodies[1], bodies[0]); assert.equal(restored.draft.requestId, frozen.requestId);
   });
+  for (const automaticGoals of [undefined, false, true]) await test(`Daybreak draft preserves goal preference ${automaticGoals} and exact retry`, async () => {
+    const saved = storage(), bodies = [];
+    const options = {storage: saved, fields: {...fields, daybreak:"true", ...(automaticGoals === undefined ? {} : {automaticGoals})}, randomUUID: () => id,
+      fetch: async (_url, request) => {
+        if (request.method !== "POST") return response({}, 404);
+        bodies.push(request.body); if (bodies.length === 1) throw Error("lost reply"); return response(status, 202);
+      }};
+    const draft = helpers.createRequestDraft(options); assert.equal(draft.draft.schema, 7);
+    await assert.rejects(draft.submit([], true), /lost reply/);
+    const wire = new URLSearchParams(bodies[0]);
+    assert.deepEqual(wire.getAll("daybreak"), ["true"]);
+    assert.deepEqual(wire.getAll("automaticGoals"), automaticGoals === undefined ? [] : [String(automaticGoals)]);
+    if (automaticGoals === undefined) saved.setItem(helpers.draftKey, JSON.stringify({...draft.draft, schema:6}));
+    const restored = helpers.createRequestDraft(options);
+    assert.equal(restored.draft.schema, 7); assert.equal(restored.draft.automaticGoals, automaticGoals);
+    await restored.submit(); assert.deepEqual(bodies, [bodies[0], bodies[0]]);
+  });
   await test("old absent choice stays off and preserves exact frozen bytes and ID", async () => {
     const saved = storage();
     const old = helpers.createRequestDraft({storage: saved, fields, randomUUID: () => id, fetch: async () => {throw Error("lost");}});

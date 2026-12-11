@@ -1943,6 +1943,14 @@ func (s *Server) repositories(ctx context.Context, summary *session.Summary) []r
 	return statuses
 }
 
+func creationDaybreak(r *http.Request) (bool, error) {
+	values, selected := r.Form["daybreak"]
+	if selected && (len(values) != 1 || values[0] != "true" || r.FormValue("backend") == "pi") {
+		return false, errors.New("Daybreak requires a Codex session and an explicit selection")
+	}
+	return selected, nil
+}
+
 func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, session.MaxFormRequestBodyBytes)
 	if err := r.ParseForm(); err != nil {
@@ -1993,7 +2001,12 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 	}
 	_, teamSubmitted := r.Form["team"]
 	_, digestSubmitted := r.Form["catalogDigest"]
-	request := creationRequest{Sensitive: r.FormValue("sensitive") == "true", Kind: "new", Slug: creationDate + "-" + name, Goal: goal, Model: model, Effort: effort, Provider: r.FormValue("provider")}
+	daybreak, err := creationDaybreak(r)
+	if err != nil {
+		s.writeError(w, r, http.StatusBadRequest, err.Error())
+		return
+	}
+	request := creationRequest{Daybreak: daybreak, Sensitive: r.FormValue("sensitive") == "true", Kind: "new", Slug: creationDate + "-" + name, Goal: goal, Model: model, Effort: effort, Provider: r.FormValue("provider")}
 	if err := s.validateCreationProvider(request.Provider); err != nil {
 		s.writeError(w, r, http.StatusBadRequest, err.Error())
 		return
@@ -2023,9 +2036,40 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := s.uploadCreationMu.Lock(r.Context()); err != nil {
-		s.writeError(w, r, 409, "Session creation is busy; retry shortly")
-		return
+	var discoveryErr error
+	for checked := false; ; checked = true {
+		if err := s.uploadCreationMu.Lock(r.Context()); err != nil {
+			s.writeError(w, r, http.StatusConflict, "Session creation is busy; retry shortly")
+			return
+		}
+		if !request.Daybreak {
+			break
+		}
+		s.operationMu.Lock()
+		retireErr := s.retireAbsentCreation(request.Slug)
+		_, previouslyAccepted := s.creations[request.Slug]
+		s.operationMu.Unlock()
+		if retireErr != nil {
+			s.uploadCreationMu.Unlock()
+			s.writeError(w, r, http.StatusConflict, retireErr.Error())
+			return
+		}
+		if previouslyAccepted {
+			break
+		}
+		if checked {
+			if discoveryErr != nil {
+				s.uploadCreationMu.Unlock()
+				s.writeError(w, r, http.StatusBadRequest, discoveryErr.Error())
+				return
+			}
+			break
+		}
+		// Another submission can claim this slug while discovery is running.
+		// Recheck its receipt under the lock before using this result.
+		s.uploadCreationMu.Unlock()
+		lead := codex.ThreadSettings{Model: settingsModel, ReasoningEffort: settingsEffort}
+		discoveryErr = s.validateDaybreakCreation(r.Context(), request.Provider, lead, request.directTeam)
 	}
 	defer s.uploadCreationMu.Unlock()
 	if err := s.retainCreationUploads(r.Context()); err != nil {
@@ -2858,7 +2902,7 @@ func (s *Server) teamAPI(w http.ResponseWriter, r *http.Request, summary *sessio
 				var preset teamruntime.Preset
 				preset, err = teamruntime.FindCatalogPreset(*s.installedTeams.Catalog, strings.TrimSpace(request.Preset))
 				if err == nil {
-					_, err = service.ApplyPresetSpec(r.Context(), summary.Slug, summary.Codex.ThreadID, cwd, s.teamEnvironment(summary), preset)
+					_, err = service.ApplyPresetSpec(r.Context(), summary.Slug, summary.Codex.ThreadID, cwd, s.teamEnvironment(summary), preset, false)
 				}
 			} else {
 				_, err = service.ApplyPreset(r.Context(), summary.Slug, summary.Codex.ThreadID, cwd, s.teamEnvironment(summary), strings.TrimSpace(request.Preset), strings.TrimSpace(request.Model), strings.TrimSpace(request.Effort))

@@ -41,7 +41,7 @@
       <div><p class="eyebrow">Start work</p><h2>New session</h2><p class="muted">Codex will decide which repositories the request affects. From {{.HostLabel}}, use <code>dev-session start &lt;short-name&gt;</code>.</p></div>
       <form id="new-session-form" method="post" action="/sessions" class="stack">
         <input type="hidden" name="creation_date" value="{{.CreationDate}}">
-        <label>Backend<select name="backend" data-creation-backend disabled><option value="codex" data-automatic-goals-supported="{{.CodexAutomaticGoalsSupported}}" selected>Codex</option>{{if .PiCreation}}<option value="pi" data-automatic-goals-supported="false">Pi</option>{{end}}</select></label>
+        <label>Backend<select name="backend" data-creation-backend disabled><option value="codex" data-supports-daybreak data-automatic-goals-supported="{{.CodexAutomaticGoalsSupported}}" selected>Codex</option>{{if .PiCreation}}<option value="pi" data-automatic-goals-supported="false">Pi</option>{{end}}</select></label>
         <p class="muted" data-pi-creation-help hidden>For Pi, select Solo and add a message or files. Leave the name blank for automatic naming. If you attach files without a message, enter a name.</p>
         {{if .PiCreation}}<input type="hidden" name="piProviderDigest" disabled value="{{.PiCreation.Digest}}" data-pi-models="{{.PiCreation.ModelsJSON}}" data-pi-model="{{.PiCreation.Model}}" data-pi-thinking="{{.PiCreation.Thinking}}"><p class="muted" data-pi-provider hidden>Provider: {{.PiCreation.Provider}}</p>{{end}}
         <label>Initial request<textarea name="goal" required maxlength="{{.MaxMessageBytes}}" rows="5" placeholder="Describe the outcome you want…"></textarea></label>
@@ -55,6 +55,7 @@
         <label data-creation-provider-label>Provider<select name="provider" data-creation-provider disabled><option value="">Loading providers…</option></select></label>
         <p class="muted" data-creation-provider-help></p>
         <label class="checkbox"><input type="checkbox" name="sensitive" value="true"> Sensitive session (records stay local)</label>
+        <label class="checkbox"><input type="checkbox" name="daybreak" value="true"> Enable Daybreak for the lead and starting team</label>
         <label class="checkbox"><input name="browserNotificationsEnabled" type="checkbox" checked> Browser notifications for this session</label>
         {{if .CodexAutomaticGoalsSupported}}<div data-automatic-goals><label class="checkbox"><input name="automaticGoals" type="checkbox" checked> Manage goals automatically</label><p class="muted">Let the lead create and update a goal for work you request in chat.</p></div>{{end}}
         <details><summary>Options</summary>
@@ -101,8 +102,8 @@
   <template id="session-card-template">{{template "session-card"}}</template>
   <script src="/static/session-attention-store.js?v=4" defer></script>
   <script src="/static/browser-notifications.js?v=6" defer></script>
-  <script src="/static/preparation.js?v=8" defer></script>
-  <script src="/static/app.js?v=108" defer></script>
+  <script src="/static/preparation.js?v=9" defer></script>
+  <script src="/static/app.js?v=109" defer></script>
   <script src="/static/coordination.js?v=7" defer></script>
 </body>
 </html>

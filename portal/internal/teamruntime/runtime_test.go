@@ -155,7 +155,12 @@ func (client *testClient) StartThreadWithSettings(_ context.Context, cwd string,
 	client.next++
 	client.starts = append(client.starts, settings)
 	id := fmt.Sprintf("thread-%d", client.next)
-	client.threads = append(client.threads, codex.ThreadMetadata{ID: id, Cwd: cwd, ProjectID: &settings.ProjectID})
+	thread := codex.ThreadMetadata{ID: id, Cwd: cwd, ProjectID: &settings.ProjectID, Model: settings.Model, ReasoningEffort: settings.ReasoningEffort}
+	if settings.Daybreak != "" {
+		on := settings.Daybreak == "on"
+		thread.DaybreakEnabled = &on
+	}
+	client.threads = append(client.threads, thread)
 	if client.lostStart {
 		return "", errors.New("lost response")
 	}
@@ -2830,6 +2835,28 @@ func TestCatalogPresetProjectsLeadOwnedDevelopmentWithoutDesigner(t *testing.T) 
 	}
 }
 
+func TestDaybreakWorkerAvailability(t *testing.T) {
+	models := []codex.Model{
+		{Model: "lead-model", SupportedReasoningEfforts: []codex.ReasoningEffortOption{{ReasoningEffort: "high"}}, AvailableAccessPrograms: &codex.ModelAccessPrograms{Cyber: []string{"daybreakBlue"}}},
+		{Model: "review-model", SupportedReasoningEfforts: []codex.ReasoningEffortOption{{ReasoningEffort: "xhigh"}}, AvailableAccessPrograms: &codex.ModelAccessPrograms{Cyber: []string{"daybreakRed"}}},
+	}
+	lead := codex.ThreadSettings{Model: "lead-model", ReasoningEffort: "high"}
+	members := []MemberSpec{{Address: "reviewer0", Model: "review-model", Effort: "xhigh"}}
+	if err := ValidateDaybreakWorkers(models, lead, members); err != nil {
+		t.Fatal(err)
+	}
+	for _, unavailable := range []string{"enrollmentRequired", "unavailableForModel"} {
+		models[1].AvailableAccessPrograms.DaybreakAvailability = unavailable
+		if err := ValidateDaybreakWorkers(models, lead, members); err == nil || !strings.Contains(err.Error(), "reviewer0") {
+			t.Fatalf("%s: %v", unavailable, err)
+		}
+	}
+	models[1].AvailableAccessPrograms = nil
+	if err := ValidateDaybreakWorkers(models, lead, members); err == nil {
+		t.Fatal("accepted member with no advertised Daybreak program")
+	}
+}
+
 func TestCatalogPresetCreatesLeadAndReviewerOnly(t *testing.T) {
 	catalog := agentteams.Catalog{CatalogDigest: fmt.Sprintf("%064x", 1), Teams: map[string]agentteams.Team{
 		"lead_reviewed": {Description: "Lead implements; reviewer reviews.", DesignOwner: "team_lead", MaxOpenAgents: 1, Mode: "development", TeamDigest: fmt.Sprintf("%064x", 2), Roles: map[string]agentteams.Role{
@@ -2851,16 +2878,16 @@ func TestCatalogPresetCreatesLeadAndReviewerOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	client := &testClient{}
+	client := &testClient{lostStart: true}
 	service := Service{Store: store, Client: client, Workspace: workspace}
-	ready, err := service.ApplyPresetSpec(context.Background(), "one", "root-one", filepath.Join(workspace, "work", "one"), nil, preset)
+	ready, err := service.ApplyPresetSpec(context.Background(), "one", "root-one", filepath.Join(workspace, "work", "one"), nil, preset, true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(ready.Members) != 1 || ready.Members[0].Address != "reviewer0" || ready.Members[0].State != "ready" ||
 		ready.LeadInstructions != preset.LeadInstructions || len(client.starts) != 1 ||
 		client.starts[0].Model != "gpt-6-astra" || client.starts[0].ReasoningEffort != "xhigh" ||
-		client.starts[0].Policy.Sandbox != "read-only" ||
+		!ready.Members[0].InitialDaybreak || client.starts[0].Daybreak != "on" || client.starts[0].Policy.Sandbox != "read-only" ||
 		!strings.HasSuffix(client.starts[0].Policy.DeveloperInstructions, "Review independently.") {
 		t.Fatalf("created team = %#v, starts = %#v", ready, client.starts)
 	}
@@ -2998,7 +3025,7 @@ func TestSoloCanAddCatalogSpecialistAfterCatalogUpdate(t *testing.T) {
 	preset := Preset{ID: "solo", CatalogDigest: oldDigest, TeamDigest: fmt.Sprintf("%064x", 2),
 		LeadModel: "gpt-6-sol", LeadEffort: "high"}
 	cwd := filepath.Join(workspace, "work", "one")
-	if _, err := service.ApplyPresetSpec(context.Background(), "one", "root-one", cwd, nil, preset); err != nil {
+	if _, err := service.ApplyPresetSpec(context.Background(), "one", "root-one", cwd, nil, preset, false); err != nil {
 		t.Fatal(err)
 	}
 	currentDigest := fmt.Sprintf("%064x", 3)
@@ -3032,7 +3059,7 @@ func TestCatalogPresetRetryReusesPersistedThreadAndDoesNotAppend(t *testing.T) {
 				Purpose: "implementation", Instructions: "Implement this assignment.", Access: "workspace_write"},
 		}}
 	cwd := filepath.Join(workspace, "work", "one")
-	if _, err := service.ApplyPresetSpec(context.Background(), "one", "root-one", cwd, nil, preset); err == nil {
+	if _, err := service.ApplyPresetSpec(context.Background(), "one", "root-one", cwd, nil, preset, false); err == nil {
 		t.Fatal("expected injected name failure")
 	}
 	partial, err := store.Load("one", "root-one")
@@ -3040,7 +3067,7 @@ func TestCatalogPresetRetryReusesPersistedThreadAndDoesNotAppend(t *testing.T) {
 		partial.LeadInstructions != preset.LeadInstructions || partial.Members[0].Instructions != preset.Members[0].Instructions {
 		t.Fatalf("retained partial member = %#v, %v", partial, err)
 	}
-	ready, err := service.ApplyPresetSpec(context.Background(), "one", "root-one", cwd, nil, preset)
+	ready, err := service.ApplyPresetSpec(context.Background(), "one", "root-one", cwd, nil, preset, false)
 	if err != nil || len(ready.Members) != 1 || ready.Members[0].State != "ready" || client.next != 1 {
 		t.Fatalf("resumed preset = %#v, starts %d, error %v", ready, client.next, err)
 	}
@@ -3066,7 +3093,7 @@ func TestCatalogPresetRetryReusesPersistedThreadAndDoesNotAppend(t *testing.T) {
 	if _, err := service.Add(context.Background(), "one", "root-one", cwd, nil, "implementer", "gpt-6-sol", "xhigh"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := service.ApplyPresetSpec(context.Background(), "one", "root-one", cwd, nil, preset); err == nil {
+	if _, err := service.ApplyPresetSpec(context.Background(), "one", "root-one", cwd, nil, preset, false); err == nil {
 		t.Fatal("reapplication changed an edited team")
 	}
 }
@@ -3081,7 +3108,7 @@ func TestSoloPresetRetainsSelectionWithoutSpecialistThread(t *testing.T) {
 	service := Service{Store: store, Client: client, Workspace: workspace}
 	preset := Preset{ID: "solo", CatalogDigest: fmt.Sprintf("%064x", 1), TeamDigest: fmt.Sprintf("%064x", 2),
 		LeadModel: "gpt-6-sol", LeadEffort: "high"}
-	roster, err := service.ApplyPresetSpec(context.Background(), "one", "root-one", filepath.Join(workspace, "work", "one"), nil, preset)
+	roster, err := service.ApplyPresetSpec(context.Background(), "one", "root-one", filepath.Join(workspace, "work", "one"), nil, preset, false)
 	if err != nil || roster.PresetID != "solo" || len(roster.Members) != 0 || client.next != 0 {
 		t.Fatalf("solo roster = %#v, starts %d, error %v", roster, client.next, err)
 	}
@@ -3096,7 +3123,7 @@ func TestPresetRejectsInvalidRetainedLeadInstructions(t *testing.T) {
 	service := Service{Store: store, Client: &testClient{}, Workspace: workspace}
 	preset := Preset{ID: "solo", CatalogDigest: fmt.Sprintf("%064x", 1), TeamDigest: fmt.Sprintf("%064x", 2),
 		LeadModel: "gpt-6-sol", LeadEffort: "high", LeadInstructions: "bad\x00prompt"}
-	if _, err := service.ApplyPresetSpec(context.Background(), "one", "root-one", filepath.Join(workspace, "work", "one"), nil, preset); err == nil {
+	if _, err := service.ApplyPresetSpec(context.Background(), "one", "root-one", filepath.Join(workspace, "work", "one"), nil, preset, false); err == nil {
 		t.Fatal("invalid lead instructions were retained")
 	}
 }
@@ -3852,7 +3879,7 @@ func TestForkKnownThreadRetryUsesFrozenSnapshot(t *testing.T) {
 			{Role: "implementer", Address: "implementer0", Model: "model-implementation", Effort: "xhigh", Behavior: "implementer", Purpose: "implementation", Instructions: "Follow the architect brief.", Access: "workspace_write"},
 			{Role: "reviewer", Address: "reviewer0", Model: "model-review", Effort: "xhigh", Behavior: "reviewer", Purpose: "review", Instructions: "Original review instructions.", Access: "read_only"},
 		}}
-	_, err = service.ApplyPresetSpec(context.Background(), "source", "root-source", filepath.Join(workspace, "work", "source"), nil, preset)
+	_, err = service.ApplyPresetSpec(context.Background(), "source", "root-source", filepath.Join(workspace, "work", "source"), nil, preset, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3958,18 +3985,18 @@ func TestRepeatedImplementerPresetRetryForkAndAdd(t *testing.T) {
 		t.Fatalf("projection: %#v", preset)
 	}
 	cwd := filepath.Join(workspace, "work", "source")
-	if _, err := service.ApplyPresetSpec(context.Background(), "source", "root-source", cwd, nil, preset); err == nil {
+	if _, err := service.ApplyPresetSpec(context.Background(), "source", "root-source", cwd, nil, preset, false); err == nil {
 		t.Fatal("expected interrupted creation")
 	}
 	partial, err := store.Load("source", "root-source")
 	if err != nil || len(partial.Members) != 2 || partial.Members[1].Index != 1 {
 		t.Fatalf("partial: %#v, %v", partial, err)
 	}
-	ready, err := service.ApplyPresetSpec(context.Background(), "source", "root-source", cwd, nil, preset)
+	ready, err := service.ApplyPresetSpec(context.Background(), "source", "root-source", cwd, nil, preset, false)
 	if err != nil || client.next != 2 {
 		t.Fatalf("retry: %#v, starts %d, %v", ready, client.next, err)
 	}
-	if ready, err = service.ApplyPresetSpec(context.Background(), "source", "root-source", cwd, nil, preset); err != nil || client.next != 2 {
+	if ready, err = service.ApplyPresetSpec(context.Background(), "source", "root-source", cwd, nil, preset, false); err != nil || client.next != 2 {
 		t.Fatalf("idempotent retry: %v", err)
 	}
 	fork, err := service.Fork(context.Background(), ready, "target", "root-target", filepath.Join(workspace, "work", "target"), nil)

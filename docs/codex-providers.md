@@ -32,6 +32,22 @@ before their parent changes; they do not become retained worker targets. New
 subagents inherit their parent's current route. Switching uses the selected upstream
 Codex binary without an additional provider-switching patch or rebuild.
 
+## Start a session with Daybreak
+
+On **New session**, check **Enable Daybreak for the lead and starting team**.
+The box starts unchecked. The lead uses Daybreak for the initial request, and
+each starting team member uses it for assignments. Each keeps its selected
+provider, model and reasoning effort. All selected models must support Daybreak
+on that provider. The option is available for Codex sessions.
+
+From a terminal, select a team or model, for example
+`dev-session start my-task --team solo --daybreak`.
+
+Once an opted-in creation is saved, the host requires a package that can read
+the preparation, receipt and CLI journal. The journal keeps the choice after
+the session is ready. For recovery, switch to a compatible package and retry
+the saved request.
+
 ## Enable Daybreak for a worker
 
 Open the worker's model and reasoning settings. Select and save a specific
@@ -76,7 +92,8 @@ refresh and reload; an accepted request keeps its exact submitted provider. Reus
 the previous session's override. New and replacement workers inherit the session
 default, independently of any individual selection on the lead or a removed worker.
 
-Codex drafts with an explicit automatic-goals choice use schema 6. The current
+Codex drafts with an explicit automatic-goals choice use schema 6, or
+schema 7 when Daybreak is enabled. The current
 portal also reads older schema-2/3 requests and preserves their submitted bytes.
 Older portals refuse unsupported draft schemas before submission, including
 editable drafts. Keep the tab's storage and restore a compatible portal to

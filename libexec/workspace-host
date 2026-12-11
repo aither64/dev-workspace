@@ -2803,6 +2803,12 @@ module DevWorkspaceHost
         raise Error, 'invalid creation sensitivity' unless journal['sensitive'] == true
         allowed << 'sensitive'
       end
+      if journal.key?('daybreak')
+        unless [1, 3].include?(schema) && journal['daybreak'] == true && journal['run_codex'] == true && journal['goal_sha256'].is_a?(String)
+          raise Error, 'invalid Daybreak creation selection'
+        end
+        allowed << 'daybreak'
+      end
       if journal.key?('provider')
         raise Error, 'invalid creation provider' unless journal['provider'].is_a?(String) && journal['provider'].match?(PROVIDER_ID)
         allowed << 'provider'
@@ -2875,8 +2881,9 @@ module DevWorkspaceHost
 	# New receipt fields can precede provider-state adoption, including an
 	# unmanaged plan using the inherited provider. Older portals reject them.
     # 0: no provider fields; 1: scoped creation; 2: explicit fork receipts.
-    def portal_creation_provider_policy(entry)
-      policy = 0
+    def portal_creation_requirements(entry)
+      provider_policy = 0
+      daybreak = false
       directory = private_portal_creation_directory(entry)
       if directory
         Dir.children(directory).each do |name|
@@ -2889,30 +2896,36 @@ module DevWorkspaceHost
             next
           end
           request = receipt['request']
-          next unless scoped_provider_creation_fields?(request)
+          next unless scoped_provider_creation_fields?(request) || (request.is_a?(Hash) && request.key?('daybreak'))
 
           require_private_portal_creation_receipt!(path)
-          policy = [policy, request['kind'] == 'fork' && request.key?('provider') ? 2 : 1].max
+          daybreak ||= request.key?('daybreak')
+          if scoped_provider_creation_fields?(request)
+            provider_policy = [provider_policy, request['kind'] == 'fork' && request.key?('provider') ? 2 : 1].max
+          end
         end
       end
-      return policy if policy == 2
 
       # Naming/preparation can precede a receipt or provider-state write.
       directory = private_portal_creation_directory(entry, 'session-preparations')
-      return policy unless directory
+      return { provider_policy:, daybreak: } unless directory
 
       maximum = 2 * (12 * 20_000 + 16_384) + 16_384
-      preparations = Dir.children(directory).any? do |name|
-        next false unless PORTAL_CREATION_RECEIPT_NAME.match?(name)
+      Dir.children(directory).each do |name|
+        next unless PORTAL_CREATION_RECEIPT_NAME.match?(name)
 
         path = File.join(directory, name)
         data = read_private_json_file!(path, 'session preparation', maximum:)
         record = parse_strict_json_object(data, 'session preparation', maximum)
         snapshot = record['snapshot']
         input = snapshot.is_a?(Hash) ? snapshot['input'] : nil
-        scoped_provider_creation_fields?(input) || scoped_provider_creation_fields?(record['handoff'])
+        [input, record['handoff']].each do |fields|
+          next unless fields.is_a?(Hash)
+          daybreak ||= fields.key?('daybreak')
+          provider_policy = [provider_policy, 1].max if scoped_provider_creation_fields?(fields)
+        end
       end
-      preparations ? [policy, 1].max : policy
+      { provider_policy:, daybreak: }
     end
 
 	def scoped_provider_creation_fields?(value)
@@ -3045,7 +3058,7 @@ module DevWorkspaceHost
 		 [true, false].include?(receipt['validated']) &&
 		 (!receipt.key?('goal') || bounded_portal_receipt_string?(receipt['goal'], 12 * 20_000)) &&
 		 (!receipt.key?('error') || bounded_portal_receipt_string?(receipt['error'], 16_384)) &&
-		 valid_portal_managed_creation_request?(request, slug) &&
+		 valid_portal_managed_creation_request?(request, slug, direct: true) &&
 		 valid_direct_portal_preset?(direct_team) &&
 		 request['team'] == direct_team['id'] && request['catalogDigest'] == direct_team['catalogDigest'] &&
 		 receipt['model'] == direct_team['leadModel'] && receipt['effort'] == direct_team['leadEffort'] &&
@@ -3098,7 +3111,7 @@ module DevWorkspaceHost
 	  addresses.uniq.length == addresses.length && preset['roles'] == ['lead'] + addresses
 	end
 
-	def valid_portal_managed_creation_request?(request, slug)
+	def valid_portal_managed_creation_request?(request, slug, direct: false)
 	  return false unless request.is_a?(Hash) && %w[new plan].include?(request['kind'])
 
 	  common = %w[kind slug team catalogDigest]
@@ -3111,6 +3124,10 @@ module DevWorkspaceHost
 							end
     allowed << 'sensitive'
     return false if request.key?('sensitive') && request['sensitive'] != true
+    if direct && request['kind'] == 'new'
+      allowed << 'daybreak'
+      return false if request.key?('daybreak') && request['daybreak'] != true
+    end
     allowed << 'browserNotificationsEnabled'
     return false unless !request.key?('browserNotificationsEnabled') || [true, false].include?(request['browserNotificationsEnabled'])
     allowed << 'automaticGoals'
@@ -3289,6 +3306,7 @@ module DevWorkspaceHost
     end
 
     def require_compatible_session_backends!(package, entries = registry.entries, stopped_creations: nil)
+      daybreak_checked = false
       roots = entries.map { |entry| entry.fetch('root') }
       WorkspaceSessionBackends.require_empty_team_namespaces!(@state) if roots.empty?
       team = WorkspaceSessionBackends.team_preflight!(run_pi_team_preflight(roots), root: @state, workspaces: roots)
@@ -3389,8 +3407,12 @@ module DevWorkspaceHost
         WorkspaceSessionBackends.require_contract!(package) if pi_present
         slugs.uniq.each do |slug|
           _, journal_path = WorkspaceSessionBackends.creation_paths(@state, workspace, slug)
-          if WorkspaceSessionBackends.present?(journal_path) && WorkspaceSessionBackends.read!(journal_path, maximum: 1 << 20)['schema'] == 5
-            WorkspaceSessionBackends.require_fork_contract!(package)
+          next unless WorkspaceSessionBackends.present?(journal_path)
+          journal = WorkspaceSessionBackends.read!(journal_path, maximum: 1 << 20)
+          WorkspaceSessionBackends.require_fork_contract!(package) if journal['schema'] == 5
+          if !daybreak_checked && journal.key?('daybreak')
+            WorkspaceSessionBackends.require_daybreak_creation_contract!(package)
+            daybreak_checked = true
           end
         end
       end

@@ -205,7 +205,7 @@ module DevSession
     Usage:
       dev-session start <name-or-slug>
         [--as-is] [--new] [--attach] [--no-attach] [--no-codex]
-        [--goal-file FILE] [--json] [--exclusive] [--team TEAM] [--sensitive]
+        [--goal-file FILE] [--json] [--exclusive] [--team TEAM] [--sensitive] [--daybreak]
         [--model MODEL] [--effort EFFORT] [--provider PROVIDER]
       dev-session fork <source-name-or-slug> <new-name-or-slug> [--as-is] [--json]
         [--model MODEL] [--effort EFFORT] [--provider PROVIDER] [--sensitive]
@@ -1070,6 +1070,7 @@ module DevSession
       goal_file: nil,
       goal_text: nil,
       sensitive: nil,
+      daybreak: false,
       json: false,
       exclusive: false,
       model: nil,
@@ -1088,6 +1089,9 @@ module DevSession
       expected_source_thread: nil,
       expected_source_identity: nil
     )
+      if daybreak && (!run_codex || (!goal_file && !goal_text) || lifecycle_operation || expected_source)
+        raise Error, '--daybreak requires a new Codex session with an initial request'
+      end
 	  if provider && (!run_codex || !provider.match?(/\A[a-z0-9][a-z0-9_-]{0,62}\z/))
 	    raise Error, '--provider requires a configured provider and a new Codex session'
 	  end
@@ -1154,6 +1158,9 @@ module DevSession
 		# destination. Existing, preserved, and revived sessions retain their
 		# established conversation identity and are never adopted here.
 		journal_exists = path_exists?(creation_journal_file(slug))
+        if daybreak && !journal_exists && slug_state_exists?(slug)
+          raise Error, '--daybreak requires a new session destination'
+        end
 		selection_requested = team || direct_team
 		fresh_destination = selection_requested && !journal_exists && !slug_state_exists?(slug)
 		if journal_exists && recover_managed_creation!(slug, goal_file)
@@ -1183,10 +1190,13 @@ module DevSession
 		elsif journal_exists && (team || direct_team)
 		  raise Error, 'agent team selection does not match the existing session creation'
 		elsif team
-		  direct_team = resolve_current_direct_team!(team, model:, effort:, provider:)
+		  direct_team = resolve_current_direct_team!(team, model:, effort:, provider:, daybreak:)
 		  model = direct_team.fetch('leadModel')
 		  effort = direct_team.fetch('leadEffort')
 		end
+        if daybreak && !model && !direct_team
+          raise Error, 'select --model or --team to enable Daybreak'
+        end
         creation_journal = nil
         manifest = nil
         thread_id = nil
@@ -1205,7 +1215,7 @@ module DevSession
             revive_runtime_journal = prepare_revive_runtime_start!(slug, operation_id: lifecycle_operation_id)
           end
           prepare_portal_creation_receipt!(
-            receipt, slug, 'start', goal: goal_file && read_goal(goal_file), model:, effort:, provider:, team_binding:, direct_team:
+            receipt, slug, 'start', goal: goal_file && read_goal(goal_file), model:, effort:, provider:, team_binding:, direct_team:, daybreak:
           )
           # Only this locked invocation can prove that no prior submitter exists.
           # Publishing the journal destroys freshness for every subsequent retry.
@@ -1215,6 +1225,7 @@ module DevSession
             slug,
             goal_file,
             exclusive:,
+            daybreak:,
             run_codex:,
             model:,
             effort:,
@@ -1349,6 +1360,7 @@ module DevSession
           end
           recover_archived_thread = run_codex && persisted_thread &&
                                     (lifecycle_operation == 'revive' || manifest.dig('creation', 'tracking_origin') == 'revived')
+          initial_daybreak = creation_journal&.fetch('daybreak', false) == true && creation_journal['state'] == 'creating'
           lead_instructions = direct_team&.fetch('leadInstructions', nil)
           if lead_instructions.nil? && recover_archived_thread
             lead_instructions = frozen_direct_team_lead_instructions(slug, persisted_thread)
@@ -1379,6 +1391,7 @@ module DevSession
               recover_creating: true,
               model:,
               effort:,
+              daybreak: initial_daybreak,
               lead_instructions:
             )
             if recovered_thread && persisted_thread && recovered_thread != persisted_thread
@@ -1413,6 +1426,7 @@ module DevSession
               recover_archived: recover_archived_thread,
               model:,
               effort:,
+              daybreak: initial_daybreak,
               lead_instructions:
             )
             if binding_identity && thread_id != current_thread
@@ -1481,7 +1495,7 @@ module DevSession
           manifest = load_portal_manifest(portal_file(slug), required: true)
           creation_progress_finish('terminal', terminal_started)
           trusted_thread_id = thread_id
-	  apply_direct_team_preset!(slug, thread_id, direct_team) if goal_pending && direct_team
+	  apply_direct_team_preset!(slug, thread_id, direct_team, daybreak: creation_journal.fetch('daybreak', false)) if goal_pending && direct_team
           if goal_pending && !manifest.fetch('creation').key?('initial_goal_attempted')
             manifest['schema'] = 2
             manifest['creation']['initial_goal_attempted'] = true
@@ -4647,6 +4661,7 @@ module DevSession
       goal_file,
       exclusive:,
       run_codex:,
+      daybreak: false,
       model:,
       effort:,
       provider: nil,
@@ -4682,6 +4697,7 @@ module DevSession
         'goal_sha256' => goal && Digest::SHA256.hexdigest(goal),
         'run_codex' => run_codex
       }
+      expected['daybreak'] = true if daybreak
       expected['sensitive'] = true if sensitive_session?(slug)
       expected['model'] = model unless model.nil?
       expected['effort'] = effort unless effort.nil?
@@ -4697,6 +4713,13 @@ module DevSession
         actual = read_private_json_object(
           path, 'creation journal', max_size: 64 * 1024, mode: 0o600
         )
+        if goal_file && daybreak != actual.fetch('daybreak', false)
+          raise Error, 'creation retry selected a different Daybreak setting'
+        end
+        if actual.key?('daybreak')
+          raise Error, 'invalid Daybreak creation journal' unless actual['daybreak'] == true
+          expected['daybreak'] = true
+        end
         if provider && provider != actual['provider']
           raise Error, 'creation retry selected a different provider'
         end
@@ -4922,6 +4945,7 @@ module DevSession
       creating = journal['state'] == 'creating'
       ready = journal['state'] == 'ready'
       required << 'sensitive' if sensitive_session?(slug)
+      required << 'daybreak' if journal['daybreak'] == true
       required << 'provider' if journal.key?('provider')
       raise Error, 'invalid creation provider selection' unless valid_creation_provider?(journal)
       expected_keys = creating ? required + ['tmux_identity'] : required
@@ -4973,6 +4997,7 @@ module DevSession
 
       required = %w[schema slug goal_sha256 run_codex state model effort direct_team]
       required << 'sensitive' if sensitive_session?(slug)
+      required << 'daybreak' if journal['daybreak'] == true
       required << 'provider' if journal.key?('provider')
       raise Error, 'invalid creation provider selection' unless valid_creation_provider?(journal)
       unless journal.keys.sort == required.sort && journal['slug'] == slug &&
@@ -5051,9 +5076,10 @@ module DevSession
       tracking = PRESERVED_JOURNAL_TRACKING_KEYS
       allowed = required + %w[
         model effort agent_team_binding agent_team_binding_digest
-        direct_team preserve_tracking tmux_identity sensitive provider
+        direct_team preserve_tracking tmux_identity sensitive provider daybreak
       ] + tracking
       return false unless (required - journal.keys).empty? && (journal.keys - allowed).empty?
+      return false if journal.key?('daybreak') && (journal['daybreak'] != true || journal['schema'] == 2 || journal['run_codex'] != true || journal['goal_sha256'].nil?)
       return false unless valid_creation_provider?(journal)
       return false unless (journal['sensitive'] == true) == sensitive_session?(slug)
       return false unless [1, 2, 3].include?(journal['schema']) && journal['slug'] == slug &&
@@ -5114,6 +5140,7 @@ module DevSession
         tracking_origin tracking_plan_sha256 tracking_state_sha256
       ]
       allowed = required + %w[model effort tmux_identity sensitive provider]
+      allowed << 'daybreak' if journal['daybreak'] == true
       return false unless (required - journal.keys).empty? && (journal.keys - allowed).empty?
       return false unless valid_creation_provider?(journal)
       return false unless journal['schema'] == 1 && journal['slug'] == slug &&
@@ -5391,10 +5418,10 @@ module DevSession
       require_creationless_retained_ready!(slug, manifest) unless manifest.key?('creation')
     end
 
-    def prepare_portal_creation_receipt!(receipt, slug, kind, goal:, model:, effort:, team_binding: nil, direct_team: nil, provider: nil)
+    def prepare_portal_creation_receipt!(receipt, slug, kind, goal:, model:, effort:, team_binding: nil, direct_team: nil, provider: nil, daybreak: false)
       return unless receipt
       path = receipt.fetch('evidence') + '.request'
-      history = require_current_portal_creation!(receipt, slug, model:, effort:, direct_team:, provider:)
+      history = require_current_portal_creation!(receipt, slug, model:, effort:, direct_team:, provider:, daybreak:)
       binding = {
         'schema' => direct_team ? 3 : (team_binding ? 2 : 1), 'workspace' => workspace, 'slug' => slug, 'kind' => kind,
         'receipt_id' => receipt.fetch('receipt_id'), 'deletion_history_sha256' => history,
@@ -5404,6 +5431,7 @@ module DevSession
         'model' => model, 'effort' => effort
       }
       binding['automatic_goals'] = receipt['automatic_goals'] if receipt.key?('automatic_goals')
+      binding['daybreak'] = true if daybreak
       binding['source_fork'] = receipt.fetch('source_fork') if receipt.key?('source_fork')
 	  if team_binding
 		binding['agent_team_binding'] = team_binding
@@ -5431,7 +5459,7 @@ module DevSession
 
     # The current receipt is mandatory even after a CLI binding exists. Its
     # disappearance or replacement ends a worker queued before cache retirement.
-    def require_current_portal_creation!(receipt, slug, model:, effort:, direct_team: nil, provider: nil)
+    def require_current_portal_creation!(receipt, slug, model:, effort:, direct_team: nil, provider: nil, daybreak: false)
       path = File.join(File.dirname(receipt.fetch('evidence')), "#{slug}.json")
       current = read_private_json_object(
         path, 'creation receipt', max_size: 12 * MAX_MESSAGE_BYTES + 16_384, mode: 0o600,
@@ -5447,6 +5475,9 @@ module DevSession
       unless current['request']['automaticGoals'] == receipt['automatic_goals'] &&
              current['request'].key?('automaticGoals') == receipt.key?('automatic_goals')
         raise Error, 'automatic goal preference does not match the accepted request'
+      end
+      unless current['request'].fetch('daybreak', false) == daybreak
+        raise Error, 'Daybreak selection differs from the accepted request'
       end
       unless valid_creation_provider?(current['request']) && current['request']['provider'] == provider
         raise Error, 'creation provider does not match the accepted request'
@@ -5505,8 +5536,9 @@ module DevSession
 	  allowed.concat(%w[planText destinationSettings]) if request['kind'] == 'plan'
 	  # An explicit lead override remains in the accepted browser request as
 	  # provenance. Its resolved, immutable values live in directTeam.
+      allowed << 'daybreak' if request['kind'] == 'new'
       allowed.concat(%w[model effort provider sensitive browserNotificationsEnabled automaticGoals])
-      unless required.any? && request.keys.all? { |key| allowed.include?(key) } &&
+      unless (!request.key?('daybreak') || request['daybreak'] == true) && required.any? && request.keys.all? { |key| allowed.include?(key) } &&
              (required - request.keys).empty? && request['slug'] == slug &&
              request['team'] == direct_team['id'] && request['catalogDigest'] == direct_team['catalogDigest'] &&
              (!request.key?('destinationSettings') || [true, false].include?(request['destinationSettings'])) &&
@@ -5632,6 +5664,7 @@ module DevSession
         'model' => binding['model'].to_s, 'effort' => binding['effort'].to_s,
         'trackingDevice' => stat.dev, 'trackingInode' => stat.ino
       }
+      evidence['daybreak'] = true if binding['daybreak']
       evidence['source_fork'] = receipt.fetch('source_fork') if receipt.key?('source_fork')
 	  if receipt['agent_team_binding']
 		identity = selected.identity_token
@@ -6424,6 +6457,7 @@ module DevSession
       persisted_thread_id: nil,
       recover_creating: false,
       recover_archived: false,
+      daybreak: false,
       model: nil,
       effort: nil,
       lead_instructions: nil
@@ -6441,6 +6475,7 @@ module DevSession
       end
       command << '--require-runtime' if environment[ENV_REQUIRE_RUNTIME] == '1'
       command += ['--thread-id', persisted_thread_id] if persisted_thread_id
+      command << '--daybreak' if daybreak
       command << '--recover-creating' if recover_creating
       command << '--recover-archived' if recover_archived
       command += ['--model', model] if model
@@ -6618,7 +6653,7 @@ module DevSession
 	# returned object is a complete snapshot, not a capability token: creation
 	# journals retain it verbatim so later package changes cannot alter staff,
 	# addresses, lead settings, or specialist settings during recovery.
-	def resolve_current_direct_team!(team, model: nil, effort: nil, provider: nil)
+	def resolve_current_direct_team!(team, model: nil, effort: nil, provider: nil, daybreak: false)
 	  unless team.is_a?(String) && team.match?(SAFE_PART) && @portal_command && !@portal_command.empty?
 		raise Error, 'direct team selection requires the installed workspace portal'
 	  end
@@ -6628,12 +6663,13 @@ module DevSession
 	  portal = File.realpath(@portal_command.first)
 	  package = File.dirname(File.dirname(portal))
 	  command = [*@portal_command, 'team-preset', '--package-root', package, '--team', team]
-      command.concat(['--workspace', workspace]) if model || provider
+      command << '--daybreak' if daybreak
+      command.concat(['--workspace', workspace]) if model || provider || daybreak
       command.concat(['--provider', provider]) if provider
 	  if model
 		command.concat(['--model', model, '--effort', effort])
-		command.concat(['--socket', @codex_socket]) if @codex_socket
 	  end
+      command.concat(['--socket', @codex_socket]) if (model || daybreak) && @codex_socket
 	  stdout, _stderr, _status = @command_runner.capture(command)
 	  preset = JSON.parse(stdout)
 	  raise Error, 'workspace-portal returned an invalid direct team preset' unless valid_direct_team_preset?(preset)
@@ -6655,7 +6691,7 @@ module DevSession
 	  raise Error, "invalid direct team preset: #{e.message}"
 	end
 
-	def apply_direct_team_preset!(slug, root_thread_id, preset)
+	def apply_direct_team_preset!(slug, root_thread_id, preset, daybreak: false)
 	  raise Error, 'workspace-portal is required to create a direct team' unless @portal_command && !@portal_command.empty?
 	  raise Error, 'direct team creation has an invalid root thread' unless root_thread_id.is_a?(String) && root_thread_id.match?(/\A[0-9A-Za-z-]+\z/)
 	  raise Error, 'direct team preset is invalid' unless valid_direct_team_preset?(preset)
@@ -6676,6 +6712,7 @@ module DevSession
 		'--cwd', work_dir(slug),
 		'--preset-file', snapshot.path
 	  ]
+      command << '--daybreak' if daybreak
 	  command += ['--socket', @codex_socket] if @codex_socket
 	  stdout, _stderr, _status = creation_capture(command)
 	  result = JSON.parse(stdout)
@@ -7702,18 +7739,18 @@ module DevSession
       journal_path = failed_creation_recovery_record(creation_journal_file(slug), recovery, 'creation.json')
       journal = failed_creation_delete_json(journal_path, 'failed creation journal')
       journal_keys = %w[schema slug goal_sha256 run_codex state model effort direct_team tmux_identity]
-      journal_keys += %w[provider sensitive].select { |key| journal.key?(key) }
+      journal_keys += %w[provider sensitive daybreak].select { |key| journal.key?(key) }
       unless journal.keys.sort == journal_keys.sort && journal['slug'] == slug && journal['run_codex'] == true &&
              journal['schema'] == 3 && journal['state'] == 'creating' && journal['model'] == preset['leadModel'] &&
              journal['effort'] == preset['leadEffort'] && valid_creation_provider?(journal) &&
              journal['tmux_identity'].is_a?(String) && journal['tmux_identity'].match?(/\A[0-9a-f]{64}\z/) &&
-             journal['direct_team'] == preset && journal['goal_sha256'] == creation['goal_sha256'] &&
+             journal['daybreak'] == receipt.dig('request', 'daybreak') && journal['direct_team'] == preset && journal['goal_sha256'] == creation['goal_sha256'] &&
              journal.fetch('provider', nil) == receipt.fetch('request').fetch('provider', nil)
         raise Error, 'failed-creation journal changed from the accepted request'
       end
       roster_path = failed_creation_recovery_record(direct_team_state_path(slug), recovery, 'team.json')
       roster = failed_creation_delete_json(roster_path, 'failed creation roster', maximum: 256 * 1024)
-      require_failed_creation_delete_roster!(roster, slug, root, preset)
+      require_failed_creation_delete_roster!(roster, slug, root, preset, daybreak: journal.fetch('daybreak', false))
       nonce = journal.fetch('tmux_identity')
       if @codex_version && manifest.dig('codex', 'client_version') != @codex_version
         raise Error, 'failed-creation root uses a different native protocol identity'
@@ -7762,7 +7799,7 @@ module DevSession
       raise Error, "failed-creation recovery record is missing: #{name}"
     end
 
-    def require_failed_creation_delete_roster!(roster, slug, root, preset)
+    def require_failed_creation_delete_roster!(roster, slug, root, preset, daybreak: false)
       unless roster['schema'] == 1 && roster['workspace'] == workspace && roster['slug'] == slug &&
              roster['rootThreadId'] == root && !roster.key?('forkSource') &&
              roster['presetId'] == preset['id'] && roster['catalogDigest'] == preset['catalogDigest'] &&
@@ -7776,7 +7813,7 @@ module DevSession
       roster['members'].each do |member|
         raise Error, 'failed-creation roster has an invalid member' unless member.is_a?(Hash)
         spec = expected[member['address']]
-        unless spec && %w[role model reasoningEffort behavior purpose access instructions].all? { |key| member.fetch(key, '') == spec.fetch(key, '') } &&
+        unless spec && member.fetch('initialDaybreak', false) == daybreak && %w[role model reasoningEffort behavior purpose access instructions].all? { |key| member.fetch(key, '') == spec.fetch(key, '') } &&
                %w[creating ready archived removed].include?(member['state'])
           raise Error, 'failed-creation member settings or retirement state changed'
         end
@@ -12211,6 +12248,7 @@ module DevSession
         parser_opts.on('--session-incarnation ID') { |value| opts[:session_incarnation] = value }
         parser_opts.on('--binding-revision REVISION', Integer) { |value| opts[:binding_revision] = value }
         parser_opts.on('--execution-generation ID') { |value| opts[:execution_generation] = value }
+        parser_opts.on('--daybreak') { opts[:daybreak] = true }
         parser_opts.on('--sensitive') { opts[:sensitive] = true }
         parser_opts.on('--as-is') { opts[:as_is] = true }
         parser_opts.on('--new') { opts[:new] = true }
@@ -12236,7 +12274,7 @@ module DevSession
       input = @argv.fetch(0)
       if opts[:backend] == 'pi'
         unless opts[:as_is] && opts[:json] && !opts[:new] && opts[:attach].nil? && opts[:run_codex] && !opts[:exclusive] &&
-               %i[model effort provider team team_binding team_preset goal_text expected_source expected_source_thread expected_source_identity].all? { |key| opts[key].nil? }
+               %i[model effort provider daybreak team team_binding team_preset goal_text expected_source expected_source_thread expected_source_identity].all? { |key| opts[key].nil? }
           raise Error, 'Pi tracking cannot use legacy start options'
         end
         runner.pi_creation_tracking(input, phase: opts[:creation_phase], creation_receipt_id: opts[:creation_receipt_id],

@@ -921,10 +921,30 @@ func (c *Client) providerRequestSettings(ctx context.Context, request codex.Life
 	return settings, nil
 }
 
+// RequireDaybreak also checks a recovered thread, whose start response may have been lost.
+func RequireDaybreak(ctx context.Context, client interface {
+	ReadThreadMetadata(context.Context, string, bool) (codex.ThreadMetadata, error)
+}, id, cwd, model, effort string) error {
+	thread, err := client.ReadThreadMetadata(ctx, id, true)
+	if err != nil {
+		return err
+	}
+	if thread.ID != id || thread.Cwd != cwd || thread.DaybreakEnabled == nil || !*thread.DaybreakEnabled {
+		return errors.New("Codex did not confirm Daybreak on the new worker")
+	}
+	if (model != "" && thread.Model != model) || (effort != "" && thread.ReasoningEffort != effort) {
+		return errors.New("Codex returned different model settings for the new Daybreak worker")
+	}
+	return nil
+}
+
 func ResolveNewThreadSettings(
 	models []codex.Model, requested codex.ThreadSettings,
 ) (codex.ThreadSettings, error) {
 	if requested.Model == "" {
+		if requested.Daybreak == "on" {
+			return codex.ThreadSettings{}, errors.New("select a Codex model to enable Daybreak")
+		}
 		// The App Server resolves any omitted model and effort from its live
 		// configuration. An effort-only request is also server-owned because this
 		// layer does not know which configured default model will receive it.
@@ -946,6 +966,17 @@ func ResolveNewThreadSettings(
 	}
 	if selected == nil {
 		return codex.ThreadSettings{}, fmt.Errorf("Codex model %q is not available", requested.Model)
+	}
+	if requested.Daybreak == "on" {
+		// Native discovery owns enrollment and model-specific program support.
+		defaults := codex.ThreadSettings{Model: selected.Model, ReasoningEffort: selected.DefaultReasoningEffort}
+		if requested.ReasoningEffort != "" {
+			defaults.ReasoningEffort = requested.ReasoningEffort
+		}
+		if _, err := codex.ResolveNewThreadSettings(models, requested, defaults); err != nil {
+			return codex.ThreadSettings{}, err
+		}
+		return requested, nil
 	}
 	if requested.ReasoningEffort == "" {
 		return requested, nil

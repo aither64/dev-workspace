@@ -1177,7 +1177,7 @@ func TestSessionPreparationPageHasExplicitIdentityAndEscapedRawPrompt(t *testing
 	for _, expected := range []string{
 		`data-preparation="` + record.RequestID + `"`, `data-receipt-id="` + record.ReceiptID + `"`,
 		`data-accepted-at="` + record.StartedAt + `"`, "&lt;script&gt;", "Second line &amp; last.",
-		`/static/preparation.js?v=7`, `/static/creation.js?v=6`,
+		`/static/preparation.js?v=9`, `/static/creation.js?v=6`,
 	} {
 		if !strings.Contains(body, expected) {
 			t.Errorf("preparation page omits %q", expected)
@@ -1206,7 +1206,7 @@ func TestSessionPreparationIndexMakesOnlyNewSessionNameOptional(t *testing.T) {
 	if prompt < 0 || options < prompt || name < options {
 		t.Fatal("initial request must precede optional settings")
 	}
-	if !strings.Contains(body, `id="new-session-recover"`) || !strings.Contains(body, `/static/preparation.js?v=8`) {
+	if !strings.Contains(body, `id="new-session-recover"`) || !strings.Contains(body, `/static/preparation.js?v=9`) {
 		t.Fatal("index is missing durable-request recovery controls")
 	}
 	if !strings.Contains(body, `href="/" target="_blank" rel="noopener noreferrer"`) || !strings.Contains(body, `Copy saved text`) || !strings.Contains(body, `The original request may still finish.`) {
@@ -1755,6 +1755,16 @@ func TestPreparationBackendWireIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	base.Set("daybreak", "true")
+	optedIn, err := parse(base)
+	if err != nil || !optedIn.Daybreak || inputPreparationDigest(optedIn) == inputPreparationDigest(legacy) {
+		t.Fatalf("Daybreak selection was lost: %v", err)
+	}
+	snapshot := sessionPreparation{Snapshot: &preparationSnapshot{Input: optedIn}}
+	if !preparationCreationRequest(snapshot).Daybreak {
+		t.Fatal("creation handoff lost Daybreak")
+	}
+	base.Del("daybreak")
 	for _, backend := range []string{"", "codex"} {
 		fields := url.Values{}
 		for key, values := range base {
@@ -1780,6 +1790,7 @@ func TestPreparationBackendWireIdentity(t *testing.T) {
 		t.Fatal("Pi and Codex input identities collapsed")
 	}
 	for _, invalid := range []url.Values{
+		{"daybreak": {"false"}}, {"daybreak": {"true", "true"}}, {"daybreak": {"true"}, "backend": {"pi"}, "piProviderDigest": {strings.Repeat("a", 64)}},
 		{"backend": {"unknown"}}, {"backend": {"pi", "codex"}}, {"piProviderDigest": {strings.Repeat("a", 64)}},
 	} {
 		fields := url.Values{}

@@ -39,13 +39,12 @@ func TestCoordinationNotificationRetainsSettingsAndDeduplicatesNativeDelivery(t 
 					params, _ := request["params"].(map[string]any)
 					var result any = map[string]any{}
 					switch request["method"] {
-					case "thread/read":
+					case "thread/read", "thread/resume":
 						metadata := threadCommandFreshMetadata(thread, cwd, rollout)
 						metadata["modelProvider"] = "notification-fixture"
 						metadata["model"], metadata["reasoningEffort"] = "retained-model", "xhigh"
 						result = map[string]any{"thread": metadata}
-					case "thread/resume":
-						if params["threadId"] != thread || !strings.Contains(fmt.Sprint(params["developerInstructions"]), slug) {
+						if request["method"] == "thread/resume" && (params["threadId"] != thread || !strings.Contains(fmt.Sprint(params["developerInstructions"]), slug)) {
 							return fmt.Errorf("resume lost owned policy: %v", params)
 						}
 					case "thread/turns/list":

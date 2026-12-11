@@ -122,6 +122,8 @@ const baseURL = process.argv[2];
       await expect.poll(()=>conversationHeld).toBe(true);
       await expect(backend.locator('option[value="pi"]')).toHaveCount(1);
       await expect(backend,"backend must stay disabled while the real conversation import is held").toBeDisabled();
+      const daybreak = form.locator("[name=daybreak]");
+      await daybreak.check();
       const selectPi=backend.selectOption("pi");
       releaseConversation();
       await selectPi;
@@ -130,6 +132,8 @@ const baseURL = process.argv[2];
       await expect.poll(()=>typeof releaseModels).toBe("function");
       await expect(form.locator("[data-pi-creation-help]")).toBeVisible();
       await expect(form.locator("[data-pi-provider]")).toBeVisible();
+      await expect(form.locator("[name=daybreak]")).toBeHidden();
+      await expect(form.locator("[name=daybreak]")).not.toBeChecked();
       await expect(form.locator("[data-creation-provider]")).toBeHidden();
       await expect(form.locator(".cli-preview")).toBeHidden();
       await expect(form.locator("[name=team]")).toHaveValue("lead_reviewed");
@@ -203,6 +207,8 @@ const baseURL = process.argv[2];
     };
     await open();
     await page.locator(".archive-list > summary").click();
+    const daybreak = form.locator("[name=daybreak]");
+    await expect(daybreak).not.toBeChecked();
     const sensitive = form.getByRole("checkbox", {name: "Sensitive session (records stay local)", exact: true});
     for (const width of [1280, 375]) {
       await page.setViewportSize({width, height: 900});
@@ -212,7 +218,7 @@ const baseURL = process.argv[2];
         const box = input.getBoundingClientRect(), text = range.getBoundingClientRect();
         return {width: box.width, centerDelta: Math.abs(box.y + box.height / 2 - text.y - text.height / 2),
           afterTeam: Boolean(document.querySelector("[name=team]").compareDocumentPosition(input) & Node.DOCUMENT_POSITION_FOLLOWING),
-          beforeOptions: Boolean(label.nextElementSibling?.querySelector("[name=browserNotificationsEnabled]")) && label.nextElementSibling?.nextElementSibling?.tagName === "DETAILS"};
+          beforeOptions: Boolean(label.nextElementSibling?.querySelector("[name=daybreak]")) && Boolean(label.nextElementSibling?.nextElementSibling?.querySelector("[name=browserNotificationsEnabled]"))};
       });
       assert.ok(geometry.width < 24 && geometry.centerDelta < 2, JSON.stringify(geometry));
       assert.ok(geometry.afterTeam && geometry.beforeOptions, JSON.stringify(geometry));
@@ -232,6 +238,7 @@ const baseURL = process.argv[2];
         } else await expect(badge).toBeHidden();
       }
     }
+    await daybreak.check();
     await sensitive.locator("..").click();
     await expect(sensitive).toBeChecked();
     await sensitive.focus();
@@ -260,6 +267,7 @@ const baseURL = process.argv[2];
     await expect(provider).toHaveValue("pool");
     await page.reload({waitUntil:"domcontentloaded"});
     await form.locator("summary").click();
+    await expect(daybreak).toBeChecked();
     await expect(provider).toHaveValue("pool");
     await expect(model.locator("option[value=pool-marker]")).toHaveCount(1);
     await provider.selectOption("openai");
@@ -287,7 +295,7 @@ const baseURL = process.argv[2];
     // An unsent predecessor draft used an empty pair to mean the team's defaults.
     await page.evaluate(key => {
       const draft = JSON.parse(sessionStorage.getItem(key));
-      draft.model = ""; draft.effort = "";
+      draft.model = ""; draft.effort = ""; draft.daybreak = "true"; draft.schema = 6; delete draft.automaticGoals;
       sessionStorage.setItem(key, JSON.stringify(draft));
     }, draftKey);
     failModels = true;
@@ -320,10 +328,10 @@ const baseURL = process.argv[2];
     });
     const frozenBody = await page.evaluate(key => {
       const draft = JSON.parse(sessionStorage.getItem(key));
-      draft.model = ""; draft.effort = "";
+      draft.model = ""; draft.effort = ""; draft.daybreak = "true"; draft.schema = 6; delete draft.automaticGoals;
       draft.body = new URLSearchParams({clientRequestId: draft.requestId, name: draft.name,
         goal: draft.goal, creation_date: draft.date, team: draft.team, catalogDigest: draft.catalogDigest,
-        model: "", effort: "", uploadScope: draft.scope?.id || "",
+        model: "", effort: "", daybreak: "true", uploadScope: draft.scope?.id || "",
         ...(draft.sensitive === "true" ? {sensitive: "true"} : {})}).toString();
       sessionStorage.setItem(key, JSON.stringify(draft));
       return draft.body;
@@ -331,6 +339,8 @@ const baseURL = process.argv[2];
     await page.reload({waitUntil: "domcontentloaded"});
     await expect.poll(() => retryBody).toBe(frozenBody);
     await expect(team).toBeDisabled();
+    await expect(daybreak).toBeChecked();
+    await expect(daybreak).toBeDisabled();
     assert.equal(await page.evaluate(key => JSON.parse(sessionStorage.getItem(key)).body, draftKey), frozenBody);
     // A retained, rejected stale-catalog attempt becomes editable only after
     // the exact POST rejection, then preserves choices for explicit review.
@@ -347,7 +357,7 @@ const baseURL = process.argv[2];
       Object.assign(draft,{name:"retained-choice",goal:" literal saved request ",team:"solo",model:"model-lead",effort:"xhigh",
         catalogDigest:"b".repeat(64),sensitive:"true",browserNotificationsEnabled:false,provider:"pool"});
       draft.body=new URLSearchParams({clientRequestId:draft.requestId,name:draft.name,goal:draft.goal,creation_date:draft.date,
-        team:draft.team,catalogDigest:draft.catalogDigest,model:draft.model,effort:draft.effort,sensitive:"true",
+        team:draft.team,catalogDigest:draft.catalogDigest,model:draft.model,effort:draft.effort,sensitive:"true",daybreak:"true",
         browserNotificationsEnabled:"false",provider:draft.provider,uploadScope:draft.scope?.id || ""}).toString();
       sessionStorage.setItem(key,JSON.stringify(draft));
     },draftKey);
@@ -430,16 +440,34 @@ const baseURL = process.argv[2];
         defaultReasoningEffort:"high",supportedReasoningEfforts:[{reasoningEffort:"high"}]}]}));
       await actual.goto(baseURL,{waitUntil:"domcontentloaded"});
       const realForm=actual.locator("#new-session-form");
+      await expect(realForm.locator("[name=backend]")).toBeEnabled();
       await realForm.locator("[name=team]").selectOption("solo");
       const realProvider=realForm.locator("[name=provider]");
       await expect(realProvider.locator("option[value=pool]")).toHaveCount(1);
       await realProvider.selectOption(value);
+      await realForm.locator("summary").click();
+      await realForm.locator("[name=model]").selectOption("model-solo");
+      await expect(realForm.locator("[name=effort]")).toHaveValue("high");
+      if (value === "pool") await realForm.locator("[name=daybreak]").check();
       await realForm.locator("[name=goal]").fill(`Unmocked provider admission: ${value || "inherited"}`);
       await expect(realForm.locator("[type=submit]")).toBeEnabled();
+      if (value === "openai") {
+        const originalID = await actual.evaluate(key => JSON.parse(sessionStorage.getItem(key)).requestId, draftKey);
+        await realForm.locator("[name=daybreak]").check();
+        const reopened = actual.waitForEvent("load");
+        await realForm.locator("[type=submit]").click();
+        await reopened;
+        await expect(actual.locator("#new-session-progress")).toContainText("lead");
+        await expect(realForm.locator("[name=daybreak]")).toBeEnabled();
+        await expect(realForm.locator("[name=provider]")).toHaveValue(value);
+        await expect(realForm.locator("[name=goal]")).toHaveValue("Unmocked provider admission: openai");
+        assert.equal((await actual.request.get(baseURL + "/api/session-creations/" + originalID)).status(), 404);
+        await realForm.locator("[name=daybreak]").uncheck();
+      }
       const submitted=actual.waitForResponse(response=>new URL(response.url()).pathname==="/sessions" && response.request().method()==="POST");
       await realForm.locator("[type=submit]").click();
       const response=await submitted;
-      assert.equal(response.status(),202);
+      if (response.status() !== 202) throw new Error("creation " + value + " failed: " + await response.text());
       // Navigation can retire Chromium's POST response body before CDP reads
       // it. Recover the authoritative receipt using the actual submitted ID.
       const requestID=new URLSearchParams(response.request().postData()).get("clientRequestId");

@@ -35,6 +35,7 @@ type CreationJournal struct {
 	GoalSHA256   *string
 	Model        *string
 	Effort       *string
+	Daybreak     bool
 	Provider     *string
 	TMUXIdentity string
 }
@@ -107,6 +108,13 @@ func DecodeCreationJournal(data []byte, slug string) (CreationJournal, error) {
 		}
 		allowed = append(allowed, "sensitive")
 	}
+	_, daybreak := raw["daybreak"]
+	if daybreak {
+		if string(raw["daybreak"]) != "true" || header.Schema == 2 || string(raw["run_codex"]) != "true" {
+			return CreationJournal{}, errors.New("invalid creation Daybreak selection")
+		}
+		allowed = append(allowed, "daybreak")
+	}
 	if value, ok := raw["provider"]; ok {
 		var provider string
 		if json.Unmarshal(value, &provider) != nil || !codexproviders.ValidID(provider) {
@@ -166,7 +174,7 @@ func DecodeCreationJournal(data []byte, slug string) (CreationJournal, error) {
 	if err := json.Unmarshal(data, &wire); err != nil {
 		return CreationJournal{}, errors.New("creation journal has invalid values")
 	}
-	if wire.GoalSHA256 != nil && !isDigest(*wire.GoalSHA256) {
+	if (daybreak && wire.GoalSHA256 == nil) || (wire.GoalSHA256 != nil && !isDigest(*wire.GoalSHA256)) {
 		return CreationJournal{}, errors.New("creation journal has an invalid goal digest")
 	}
 	if (wire.Model != nil && !nonempty(*wire.Model, session.MaxAgentTeamPersistedScalarBytes)) ||
@@ -193,14 +201,14 @@ func DecodeCreationJournal(data []byte, slug string) (CreationJournal, error) {
 				(wire.TrackingOrigin != "revived" && wire.TrackingOrigin != "retained") || !isDigest(wire.TrackingPlan) || !isDigest(wire.TrackingState))) {
 			return CreationJournal{}, errors.New("creation journal has invalid preserved tracking")
 		}
-		return CreationJournal{Schema: wire.Schema, Slug: wire.Slug, State: wire.State, RunCodex: wire.RunCodex, GoalSHA256: wire.GoalSHA256, Model: wire.Model, Effort: wire.Effort, Provider: wire.Provider, TMUXIdentity: wire.TMUXIdentity}, nil
+		return CreationJournal{Schema: wire.Schema, Slug: wire.Slug, State: wire.State, RunCodex: wire.RunCodex, GoalSHA256: wire.GoalSHA256, Model: wire.Model, Effort: wire.Effort, Provider: wire.Provider, Daybreak: daybreak, TMUXIdentity: wire.TMUXIdentity}, nil
 	}
 	if header.Schema == 3 {
 		if !wire.RunCodex || wire.GoalSHA256 == nil || wire.Model == nil || wire.Effort == nil ||
 			validateDirectCreationTeam(wire.DirectTeam, *wire.Model, *wire.Effort) != nil {
 			return CreationJournal{}, errors.New("direct creation journal has an invalid team snapshot")
 		}
-		return CreationJournal{Schema: wire.Schema, Slug: wire.Slug, State: wire.State, RunCodex: wire.RunCodex, GoalSHA256: wire.GoalSHA256, Model: wire.Model, Effort: wire.Effort, Provider: wire.Provider, TMUXIdentity: wire.TMUXIdentity}, nil
+		return CreationJournal{Schema: wire.Schema, Slug: wire.Slug, State: wire.State, RunCodex: wire.RunCodex, GoalSHA256: wire.GoalSHA256, Model: wire.Model, Effort: wire.Effort, Provider: wire.Provider, Daybreak: daybreak, TMUXIdentity: wire.TMUXIdentity}, nil
 	}
 	if !wire.RunCodex || wire.GoalSHA256 == nil || wire.Model == nil || wire.Effort == nil ||
 		len(wire.Binding) < 5 || len(wire.Binding) > 32*1024 || !isDigest(wire.BindingDigest) ||

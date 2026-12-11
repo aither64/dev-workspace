@@ -147,7 +147,7 @@ class DevSessionTest < Minitest::Test
         end
         preset.fetch('members').each { |member| member['instructions'] = 'x' * 4096 }
         scenario = DirectCreationScenario.new
-        runner = direct_creation_runner(workspace, scenario)
+        runner = direct_creation_runner(workspace, scenario, runner_class: LostRootDirectCreationRunner)
         selections = []
         # Provider host effects and native threads are external to this Ruby
         # initialization test; receipt, binding, journal and retry are real.
@@ -175,12 +175,14 @@ class DevSessionTest < Minitest::Test
                         'team' => preset.fetch('id'), 'catalogDigest' => preset.fetch('catalogDigest'),
                         'browserNotificationsEnabled' => false}
         }
+        daybreak = provider == 'pool'
+        current['request']['daybreak'] = true if daybreak
         current['request']['provider'] = provider if provider
         path = File.join(directory, "#{slug}.json")
         File.write(path, JSON.generate(current))
         File.chmod(0o600, path)
         options = {as_is: true, new: false, attach: false, run_codex: true,
-                   goal_text: 'Work', json: true, exclusive: true, team_preset: preset_path,
+                   goal_text: 'Work', daybreak:, json: true, exclusive: true, team_preset: preset_path,
                    model: preset.fetch('leadModel'), effort: preset.fetch('leadEffort'), provider:,
                    creation_receipt_id: id, creation_evidence: File.join(directory, "#{slug}.#{id}.complete.json")}
         scenario.queue_send(:success)
@@ -191,6 +193,10 @@ class DevSessionTest < Minitest::Test
         assert_equal(1, scenario.applied_presets.length)
         journal = JSON.parse(File.read(runner.send(:creation_journal_file, slug)))
         assert_equal('ready', journal.fetch('state'))
+        assert_equal(daybreak, journal.fetch('daybreak', false))
+        assert_equal(daybreak, scenario.root_daybreak)
+        assert_equal(daybreak, scenario.team_daybreak)
+        assert_raises(DevSession::Error) { runner.start(slug, **options.merge(daybreak: !daybreak)) }
         provider ? assert_equal(provider, journal['provider']) : assert_nil(journal['provider'])
         assert_equal([provider], selections)
         [nil, 'openai', 'pool'].reject { |value| value == provider }.each do |changed|
@@ -342,7 +348,7 @@ class DevSessionTest < Minitest::Test
   # simulating the runtime implementation itself.
   class DirectCreationScenario < ManagedCreationScenario
     attr_accessor :catalog_preset, :lose_root_response
-    attr_reader :applied_presets, :member_threads, :root_settings
+    attr_reader :applied_presets, :member_threads, :root_settings, :root_daybreak, :team_daybreak
 
     def initialize
       super
@@ -356,6 +362,7 @@ class DevSessionTest < Minitest::Test
     end
 
     def root_thread_response(argv)
+      @root_daybreak = argv.include?('--daybreak')
       model = argv.fetch(argv.index('--model') + 1)
       effort = argv.fetch(argv.index('--effort') + 1)
       instructions = argv.fetch(argv.index('--lead-instructions') + 1)
@@ -376,6 +383,7 @@ class DevSessionTest < Minitest::Test
     end
 
     def apply_preset_response(argv)
+      @team_daybreak = argv.include?('--daybreak')
       preset = JSON.parse(File.read(argv.fetch(argv.index('--preset-file') + 1)))
       @applied_presets << preset
       preset.fetch('members').each do |member|

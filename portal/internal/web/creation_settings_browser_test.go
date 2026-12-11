@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -49,7 +50,7 @@ func TestNewSessionSettingsBrowser(t *testing.T) {
 		}
 		found := false
 		for _, record := range server.preparations {
-			if record.Snapshot != nil && record.Snapshot.Input.RawPrompt == "Unmocked provider admission: "+label && record.Snapshot.Input.Provider == provider {
+			if record.Snapshot != nil && record.Snapshot.Input.RawPrompt == "Unmocked provider admission: "+label && record.Snapshot.Input.Provider == provider && record.Snapshot.Input.Daybreak == (provider == "pool") {
 				found = true
 				break
 			}
@@ -76,6 +77,20 @@ func creationSettingsTestServer(t *testing.T) *Server {
 		},
 	}}
 	providerTestCatalog(t, server, "http://127.0.0.1:1")
+	server.config.Codex = &browserContractCodex{}
+	if err := os.MkdirAll(filepath.Join(server.config.HostProfile, "bin"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	const discovery = `#!/bin/sh
+if [ "$4" = pool ]; then
+  echo '[{"model":"model-solo","supportedReasoningEfforts":[{"reasoningEffort":"high"}],"availableAccessPrograms":{"cyber":["daybreakBlue"]}}]'
+else
+  echo '[{"model":"model-solo","supportedReasoningEfforts":[{"reasoningEffort":"high"}]}]'
+fi
+`
+	if err := os.WriteFile(filepath.Join(server.config.HostProfile, "bin", "workspace-host"), []byte(discovery), 0700); err != nil {
+		t.Fatal(err)
+	}
 	// Admission is real; naming is held so no native session is created.
 	server.config.SessionNamer = func(ctx context.Context, _ string, _ string) (string, error) {
 		<-ctx.Done()

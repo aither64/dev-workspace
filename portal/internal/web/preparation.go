@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aither64/codex-web/codex"
 	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
 	"github.com/aither64/dev-workspace/portal/internal/piproviders"
 	"github.com/aither64/dev-workspace/portal/internal/session"
@@ -238,7 +239,7 @@ func (s *Server) preparationStatusFromSnapshot(id string, snapshot preparationSt
 
 func preparationCreationRequest(record sessionPreparation) creationRequest {
 	input := record.Snapshot.Input
-	request := creationRequest{Backend: input.Backend, BrowserNotificationsEnabled: input.BrowserNotificationsEnabled, AutomaticGoals: input.AutomaticGoals, Kind: "new", Slug: record.Slug, Goal: record.Snapshot.Goal, Sensitive: input.Sensitive,
+	request := creationRequest{Backend: input.Backend, BrowserNotificationsEnabled: input.BrowserNotificationsEnabled, AutomaticGoals: input.AutomaticGoals, Kind: "new", Slug: record.Slug, Goal: record.Snapshot.Goal, Sensitive: input.Sensitive, Daybreak: input.Daybreak,
 		Model: strings.TrimSpace(input.Model.Value), Effort: strings.TrimSpace(input.Effort.Value), Provider: input.Provider}
 	if record.Snapshot.Preset != nil {
 		request.Team, request.CatalogDigest = record.Snapshot.Preset.ID, record.Snapshot.Preset.CatalogDigest
@@ -349,7 +350,7 @@ func preparationForm(r *http.Request) (string, preparationInput, error) {
 			return "", input, errors.New("duplicate session request field")
 		}
 		switch key {
-		case "backend", "piProviderDigest", "clientRequestId", "goal", "creation_date", "name", "uploadScope", "attachmentIds", "team", "catalogDigest", "model", "effort", "sensitive", "browserNotificationsEnabled", "automaticGoals", "provider":
+		case "backend", "piProviderDigest", "clientRequestId", "goal", "creation_date", "name", "uploadScope", "attachmentIds", "team", "catalogDigest", "model", "effort", "sensitive", "daybreak", "browserNotificationsEnabled", "automaticGoals", "provider":
 		default:
 			return "", input, errors.New("unknown session request field")
 		}
@@ -370,7 +371,11 @@ func preparationForm(r *http.Request) (string, preparationInput, error) {
 	if value := r.FormValue("sensitive"); value != "" && value != "true" {
 		return "", input, errors.New("invalid session sensitivity")
 	}
-	input = preparationInput{Backend: backend, PiProviderDigest: r.FormValue("piProviderDigest"), Sensitive: r.FormValue("sensitive") == "true", RawPrompt: r.FormValue("goal"), Date: r.FormValue("creation_date"), CustomName: strings.TrimSpace(r.FormValue("name")),
+	daybreak, err := creationDaybreak(r)
+	if err != nil {
+		return "", input, err
+	}
+	input = preparationInput{Daybreak: daybreak, Backend: backend, PiProviderDigest: r.FormValue("piProviderDigest"), Sensitive: r.FormValue("sensitive") == "true", RawPrompt: r.FormValue("goal"), Date: r.FormValue("creation_date"), CustomName: strings.TrimSpace(r.FormValue("name")),
 		UploadScope: r.FormValue("uploadScope"), Attachments: append([]string{}, r.Form["attachmentIds"]...),
 		Team: present("team"), Catalog: present("catalogDigest"), Model: present("model"), Effort: present("effort"), Provider: r.FormValue("provider")}
 	if value, found := r.Form["browserNotificationsEnabled"]; found {
@@ -404,6 +409,18 @@ func (s *Server) createPreparation(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// Saved IDs replay their frozen input. A concurrent POST may accept this
+	// ID during discovery, so decide replay and admission under the locks below.
+	var daybreakModels []codex.Model
+	var discoveryErr error
+	if input.Daybreak {
+		s.operationMu.Lock()
+		_, saved := s.preparations[id]
+		s.operationMu.Unlock()
+		if !saved {
+			daybreakModels, discoveryErr = s.daybreakCreationModels(r.Context(), input.Provider)
+		}
+	}
 	if err := s.uploadCreationMu.Lock(r.Context()); err != nil {
 		s.writeError(w, r, http.StatusServiceUnavailable, err.Error())
 		return
@@ -411,7 +428,7 @@ func (s *Server) createPreparation(w http.ResponseWriter, r *http.Request) {
 	defer s.uploadCreationMu.Unlock()
 	s.operationMu.Lock()
 	record, exists := s.preparations[id]
-	catalogRejected, piRejected := false, false
+	catalogRejected, piRejected, daybreakRejected := false, false, false
 	digest := inputPreparationDigest(input)
 	if exists {
 		digest = versionedPreparationDigest(input, record.InputVersion)
@@ -445,6 +462,14 @@ func (s *Server) createPreparation(w http.ResponseWriter, r *http.Request) {
 		if err == nil {
 			preset, err = s.freezePreparationPreset(input)
 			catalogRejected = errors.Is(err, errPreparationCatalogStale)
+		}
+		if err == nil && input.Daybreak {
+			err = discoveryErr
+			if err == nil {
+				lead := codex.ThreadSettings{Model: strings.TrimSpace(input.Model.Value), ReasoningEffort: strings.TrimSpace(input.Effort.Value)}
+				err = validateDaybreakCreationModels(daybreakModels, lead, preset)
+			}
+			daybreakRejected = err != nil
 		}
 		if err == nil && input.Backend == "pi" {
 			pi, err = s.freezePiPreparation(input, preset)
@@ -480,6 +505,10 @@ func (s *Server) createPreparation(w http.ResponseWriter, r *http.Request) {
 	}
 	s.operationMu.Unlock()
 	if err != nil {
+		if daybreakRejected {
+			s.writeJSON(w, http.StatusConflict, map[string]string{"requestId": id, "code": "preparation_daybreak_rejected", "error": err.Error()})
+			return
+		}
 		if piRejected {
 			s.writeJSON(w, http.StatusConflict, map[string]string{"requestId": id, "code": "preparation_pi_settings_stale", "piProviderDigest": input.PiProviderDigest, "error": err.Error()})
 			return

@@ -685,7 +685,7 @@ func TestDirectCreationProofAcceptsSchemaThreeJournalAndRoster(t *testing.T) {
 		t.Fatal(err)
 	}
 	roster.Members[0].Access = "workspace_write"
-	if err := rosterMatchesDirectTeam(*roster, preset); err == nil {
+	if err := rosterMatchesDirectTeam(*roster, preset, false); err == nil {
 		t.Fatal("creation proof accepted a changed member access policy")
 	}
 }
@@ -2403,21 +2403,94 @@ func TestCreationPageRetainsPromptBeforeValidationAndAfterFailure(t *testing.T) 
 	}
 }
 
+type daybreakCreationCodex struct{ browserContractCodex }
+
+func (c *daybreakCreationCodex) ListModels(ctx context.Context) ([]codex.Model, error) {
+	models, err := c.browserContractCodex.ListModels(ctx)
+	models[0].AvailableAccessPrograms = &codex.ModelAccessPrograms{Cyber: []string{"daybreakBlue"}}
+	return models, err
+}
+
+type stalledCreationCatalog struct {
+	browserContractCodex
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (c *stalledCreationCatalog) ListModels(ctx context.Context) ([]codex.Model, error) {
+	c.once.Do(func() { close(c.started) })
+	select {
+	case <-c.release:
+		return nil, errors.New("provider lookup failed")
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func TestDaybreakDiscoveryAllowsConcurrentSessionAdmission(t *testing.T) {
+	for _, path := range []string{"plain form", "preparation"} {
+		t.Run(path, func(t *testing.T) {
+			server := newTestServer(t)
+			defer server.Close()
+			catalog := &stalledCreationCatalog{started: make(chan struct{}), release: make(chan struct{})}
+			server.config.Codex = catalog
+			release := sync.OnceFunc(func() { close(catalog.release) })
+			defer release()
+
+			body := "creation_date=2026-09-13&name=concurrent&goal=Test&model=model-1&effort=high"
+			if path == "preparation" {
+				body += "&clientRequestId=" + preparationTestID(1)
+			}
+			const form = "application/x-www-form-urlencoded"
+			finished := make(chan *httptest.ResponseRecorder, 1)
+			go func() {
+				finished <- postCreation(t, server, "/sessions", body+"&daybreak=true", form)
+			}()
+			select {
+			case <-catalog.started:
+			case early := <-finished:
+				t.Fatalf("provider lookup was skipped: %d %s", early.Code, early.Body.String())
+			}
+			// While the first lookup is stalled, the unchecked submission can
+			// claim the identity. Its receipt takes precedence over lookup failure.
+			accepted := postCreation(t, server, "/sessions", body, form)
+			release()
+			conflict := <-finished
+			if accepted.Code != http.StatusSeeOther || conflict.Code != http.StatusConflict ||
+				strings.Contains(conflict.Body.String(), "preparation_daybreak_rejected") {
+				t.Fatalf("unchecked submission %d, concurrent Daybreak submission %d: %s", accepted.Code, conflict.Code, conflict.Body.String())
+			}
+		})
+	}
+}
+
 func TestCreationJSONAcceptanceIncludesDurableRequest(t *testing.T) {
 	server := newTestServer(t)
 	defer server.Close()
-	request := httptest.NewRequest(http.MethodPost, "/sessions", strings.NewReader("creation_date=2026-09-13&name=saved&goal=Keep+this+request"))
-	request.Header.Set("Origin", server.config.BaseURL)
-	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	request.Header.Set("Accept", "application/json")
-	response := httptest.NewRecorder()
-	server.Handler().ServeHTTP(response, request)
+	server.config.Codex = &daybreakCreationCodex{}
+	post := func(model string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(http.MethodPost, "/sessions", strings.NewReader("creation_date=2026-09-13&name=saved&goal=Keep+this+request&effort=high&daybreak=true&model="+model))
+		request.Header.Set("Origin", server.config.BaseURL)
+		request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		request.Header.Set("Accept", "application/json")
+		response := httptest.NewRecorder()
+		server.Handler().ServeHTTP(response, request)
+		return response
+	}
+	if rejected := post("unsupported"); rejected.Code != http.StatusBadRequest {
+		t.Fatalf("unsupported selection: %s", rejected.Body.String())
+	}
+	if _, err := os.Stat(server.creationPath("2026-09-13-saved")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("rejected session name was reserved: %v", err)
+	}
+	response := post("model-1")
 	var status creationStatus
 	if err := json.Unmarshal(response.Body.Bytes(), &status); err != nil || response.Code != 202 || status.InitialRequest != "Keep this request" || status.ReceiptID == "" {
 		t.Fatalf("acceptance: %d %s (%v)", response.Code, response.Body.String(), err)
 	}
 	var saved creationReceipt
-	if err := readCreationJSON(server.creationPath(status.Slug), &saved); err != nil || saved.ReceiptID != status.ReceiptID {
+	if err := readCreationJSON(server.creationPath(status.Slug), &saved); err != nil || saved.ReceiptID != status.ReceiptID || !saved.Request.Daybreak {
 		t.Fatalf("not durably accepted: %v", err)
 	}
 }

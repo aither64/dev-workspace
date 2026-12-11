@@ -823,6 +823,7 @@ func teamPresetCommand(args []string) error {
 	packageRoot := flags.String("package-root", "", "absolute installed package root")
 	workspace := flags.String("workspace", "", "registered workspace root")
 	provider := flags.String("provider", "", "explicit creation provider")
+	daybreak := flags.Bool("daybreak", false, "validate Daybreak for the starting team")
 	id := flags.String("team", "", "package team identifier")
 	model := flags.String("model", "", "explicit lead Codex model")
 	effort := flags.String("effort", "", "explicit lead reasoning effort")
@@ -836,8 +837,8 @@ func teamPresetCommand(args []string) error {
 	if (*model == "") != (*effort == "") {
 		return errors.New("team-preset requires --model and --effort together")
 	}
-	if *model != "" && !canonicalAbsolutePath(*socket) {
-		return errors.New("team-preset lead override requires --socket")
+	if (*model != "" || *daybreak) && !canonicalAbsolutePath(*socket) {
+		return errors.New("team-preset model validation requires --socket")
 	}
 	installed, err := agentteams.LoadInstalled(*packageRoot)
 	if err != nil {
@@ -850,7 +851,7 @@ func teamPresetCommand(args []string) error {
 	if err != nil {
 		return err
 	}
-	if *model != "" {
+	if *model != "" || *daybreak {
 		client := newCodexClient(*socket, *workspace)
 		defer client.Close()
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -859,13 +860,20 @@ func teamPresetCommand(args []string) error {
 		if err != nil {
 			return fmt.Errorf("load live Codex models: %w", err)
 		}
-		settings, err := workspacecodex.ResolveNewThreadSettings(models, codex.ThreadSettings{
-			Model: *model, ReasoningEffort: *effort,
-		})
-		if err != nil {
-			return err
+		if *model != "" {
+			settings, err := workspacecodex.ResolveNewThreadSettings(models, codex.ThreadSettings{
+				Model: *model, ReasoningEffort: *effort,
+			})
+			if err != nil {
+				return err
+			}
+			preset.LeadModel, preset.LeadEffort = settings.Model, settings.ReasoningEffort
 		}
-		preset.LeadModel, preset.LeadEffort = settings.Model, settings.ReasoningEffort
+		if *daybreak {
+			if err := teamruntime.ValidateDaybreakWorkers(models, codex.ThreadSettings{Model: preset.LeadModel, ReasoningEffort: preset.LeadEffort}, preset.Members); err != nil {
+				return err
+			}
+		}
 	}
 	if err := preset.ValidateCreationSize(); err != nil {
 		return err
@@ -1199,11 +1207,15 @@ func teamCommand(args []string) error {
 	inputFile := flags.String("input-file", "", "file containing an assignment message")
 	model := flags.String("model", "", "Codex model")
 	effort := flags.String("effort", "", "Codex reasoning effort")
+	daybreak := flags.Bool("daybreak", false, "start new workers with Daybreak enabled")
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
 	}
 	if flags.NArg() != 0 || *stateRoot == "" || *workspace == "" || !session.ValidSlug(*slug) {
 		return errors.New("team command requires --user-state-root, --workspace, --session-slug and --root-thread-id")
+	}
+	if *daybreak && command != "apply-preset" {
+		return errors.New("--daybreak requires apply-preset")
 	}
 	preparationFlagPresent := false
 	flags.Visit(func(f *flag.Flag) {
@@ -1434,7 +1446,7 @@ func teamCommand(args []string) error {
 	case "preset":
 		result, err = service.ApplyPreset(ctx, *slug, *rootThread, *cwd, environment, *preset, *model, *effort)
 	case "apply-preset":
-		result, err = service.ApplyPresetSpec(ctx, *slug, *rootThread, *cwd, environment, presetSpec)
+		result, err = service.ApplyPresetSpec(ctx, *slug, *rootThread, *cwd, environment, presetSpec, *daybreak)
 	case "add":
 		result, err = service.Add(ctx, *slug, *rootThread, *cwd, environment, *role, *model, *effort)
 	case "configure":
@@ -1621,6 +1633,7 @@ func threadCommand(args []string) error {
 	threadID := flags.String("thread-id", "", "thread id")
 	model := flags.String("model", "", "Codex model")
 	effort := flags.String("effort", "", "Codex reasoning effort")
+	daybreak := flags.Bool("daybreak", false, "start new workers with Daybreak enabled")
 	inputFile := flags.String("input-file", "", "file containing a message")
 	leadInstructions := flags.String("lead-instructions", "", "frozen lead role instructions")
 	requireRuntime := flags.Bool("require-runtime", false, "require complete deployed runtime provenance")
@@ -1633,6 +1646,9 @@ func threadCommand(args []string) error {
 	force := flags.Bool("force", false, "interrupt an active thread before retiring it")
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
+	}
+	if *daybreak && (command != "create" || *recoverArchived) {
+		return errors.New("--daybreak requires new worker creation")
 	}
 	if command == "create" || command == "fork" || command == "ensure-initial" || command == "prepare-goal-policy" {
 		if err := maintenance.RequireAdmission(*userStateRoot, filepath.Join(*userStateRoot, "profile"), *workspace); err != nil {
@@ -1767,8 +1783,11 @@ func threadCommand(args []string) error {
 		var id string
 		var err error
 		settings := rootThreadSettings(*model, *effort, runtime.Slug, runtime.Workspace, *leadInstructions)
+		if *daybreak {
+			settings.Daybreak = "on"
+		}
 		resolveSettings := func() (codex.ThreadSettings, error) {
-			if settings.Model == "" && settings.ReasoningEffort == "" {
+			if settings.Model == "" && settings.ReasoningEffort == "" && settings.Daybreak == "" {
 				return settings, nil
 			}
 			models, listErr := client.ModelsForDirectory(ctx, *cwd, filepath.Dir(filepath.Dir(*portalCommand)), "")
@@ -1865,6 +1884,11 @@ func threadCommand(args []string) error {
 		}
 		if err != nil {
 			return err
+		}
+		if *daybreak {
+			if err := workspacecodex.RequireDaybreak(ctx, client, id, *cwd, *model, *effort); err != nil {
+				return err
+			}
 		}
 		return json.NewEncoder(os.Stdout).Encode(map[string]string{"threadId": id})
 	case "fork":

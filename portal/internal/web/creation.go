@@ -949,6 +949,7 @@ func (s *Server) retryCreationReceipt(slug, receiptID string, attempt int) (crea
 // writes this exact receipt-bound evidence under its existing creation lock,
 // before deleting a fork journal or returning successful start metadata.
 type creationEvidence struct {
+	Daybreak               bool                    `json:"daybreak,omitempty"`
 	Schema                 int                     `json:"schema"`
 	Workspace              string                  `json:"workspace"`
 	Slug                   string                  `json:"slug"`
@@ -985,7 +986,7 @@ func (s *Server) proveCreation(receipt creationReceipt) error {
 	}
 	if proof.Schema != receipt.Schema || (proof.Schema != 1 && proof.Schema != 2 && proof.Schema != 3) || proof.Workspace != s.config.Workspace || proof.Slug != receipt.Request.Slug ||
 		proof.ReceiptID != receipt.ReceiptID || proof.ThreadID == "" || proof.SourceThreadID != receipt.Request.SourceThreadID || !reflect.DeepEqual(proof.SourceFork, receipt.Request.SourceFork) ||
-		proof.Model != receipt.Model || proof.Effort != receipt.Effort || !receipt.Validated {
+		proof.Daybreak != receipt.Request.Daybreak || proof.Model != receipt.Model || proof.Effort != receipt.Effort || !receipt.Validated {
 		return errors.New("creation completion evidence does not match the recorded request")
 	}
 	if receipt.Request.Kind != "fork" && proof.GoalSHA256 != creationGoalDigest(receipt.Goal) {
@@ -1033,7 +1034,7 @@ func (s *Server) proveCreation(receipt creationReceipt) error {
 		if err != nil {
 			return fmt.Errorf("load direct team roster: %w", err)
 		}
-		if err := rosterMatchesDirectTeam(*roster, *receipt.DirectTeam); err != nil {
+		if err := rosterMatchesDirectTeam(*roster, *receipt.DirectTeam, receipt.Request.Daybreak); err != nil {
 			return err
 		}
 	}
@@ -1041,7 +1042,7 @@ func (s *Server) proveCreation(receipt creationReceipt) error {
 	return nil
 }
 
-func rosterMatchesDirectTeam(roster teamruntime.Roster, preset teamruntime.Preset) error {
+func rosterMatchesDirectTeam(roster teamruntime.Roster, preset teamruntime.Preset, daybreak bool) error {
 	if roster.PresetID != preset.ID || roster.CatalogDigest != preset.CatalogDigest || roster.TeamDigest != preset.TeamDigest ||
 		roster.LeadModel != preset.LeadModel || roster.LeadEffort != preset.LeadEffort ||
 		roster.LeadInstructions != preset.LeadInstructions || len(roster.Members) != len(preset.Members) {
@@ -1053,7 +1054,7 @@ func rosterMatchesDirectTeam(roster teamruntime.Roster, preset teamruntime.Prese
 	}
 	for _, expected := range preset.Members {
 		member, ok := members[expected.Address]
-		if !ok || member.Role != expected.Role || member.Model != expected.Model || member.Effort != expected.Effort ||
+		if !ok || member.InitialDaybreak != daybreak || member.Role != expected.Role || member.Model != expected.Model || member.Effort != expected.Effort ||
 			member.Behavior != expected.Behavior || member.Access != expected.Access ||
 			member.Purpose != expected.Purpose || member.Instructions != expected.Instructions ||
 			member.Thread == "" || member.State != "ready" {
@@ -1325,6 +1326,8 @@ func (s *Server) initializeCreation(receipt *creationReceipt) error {
 			}
 		}
 	}
+	// New Daybreak sessions have no source lock to release between validation and launch.
+	recheckModels := receipt.Validated || !request.Daybreak
 	if !receipt.Validated {
 		if request.Kind == "new" {
 			receipt.Goal = request.Goal
@@ -1332,7 +1335,7 @@ func (s *Server) initializeCreation(receipt *creationReceipt) error {
 			if receipt.Schema == 2 || receipt.Schema == 3 {
 				settings = codex.ThreadSettings{Model: receipt.Model, ReasoningEffort: receipt.Effort}
 			}
-			if receipt.Schema == 1 && settings.Model != "" {
+			if receipt.Schema == 1 && settings.Model != "" && !request.Daybreak {
 				if s.config.Codex == nil {
 					return errors.New("Codex model catalog is unavailable")
 				}
@@ -1366,12 +1369,14 @@ func (s *Server) initializeCreation(receipt *creationReceipt) error {
 		unlockSnapshot()
 		unlockSnapshot = nil
 	}
-	// Revalidate availability on retries without changing the captured settings.
-	allowCapturedDefault := request.Kind == "new" &&
-		request.Model == "" && request.Effort == "" &&
-		receipt.Model == "" && receipt.Effort == ""
-	if err := s.validateCreationModels(ctx, *receipt, codex.ThreadSettings{Model: receipt.Model, ReasoningEffort: receipt.Effort}, allowCapturedDefault); err != nil {
-		return err
+	if recheckModels {
+		// Revalidate availability on retries without changing the captured settings.
+		allowCapturedDefault := request.Kind == "new" &&
+			request.Model == "" && request.Effort == "" &&
+			receipt.Model == "" && receipt.Effort == ""
+		if err := s.validateCreationModels(ctx, *receipt, codex.ThreadSettings{Model: receipt.Model, ReasoningEffort: receipt.Effort}, allowCapturedDefault); err != nil {
+			return err
+		}
 	}
 	args := []string{}
 	if request.Kind == "fork" {
@@ -1393,6 +1398,9 @@ func (s *Server) initializeCreation(receipt *creationReceipt) error {
 	}
 	if request.AutomaticGoals != nil {
 		args = append(args, "--automatic-goals", strconv.FormatBool(*request.AutomaticGoals))
+	}
+	if request.Daybreak {
+		args = append(args, "--daybreak")
 	}
 	if request.Sensitive {
 		args = append(args, "--sensitive")
@@ -1585,6 +1593,7 @@ func (s *Server) acceptPlanCreation(w http.ResponseWriter, r *http.Request, sour
 
 func (s *Server) readCreationBinding(receipt creationReceipt) (bool, error) {
 	var binding struct {
+		Daybreak               bool                    `json:"daybreak,omitempty"`
 		Schema                 int                     `json:"schema"`
 		Workspace              string                  `json:"workspace"`
 		Slug                   string                  `json:"slug"`
@@ -1613,7 +1622,7 @@ func (s *Server) readCreationBinding(receipt creationReceipt) (bool, error) {
 	}
 	if !receipt.Validated || binding.Schema != receipt.Schema || binding.Workspace != s.config.Workspace || binding.Slug != receipt.Request.Slug || binding.Kind != kind ||
 		binding.ReceiptID != receipt.ReceiptID || binding.SourceThread != receipt.Request.SourceThreadID || binding.SourceIdentity != receipt.Request.SourceIdentity || !reflect.DeepEqual(binding.SourceFork, receipt.Request.SourceFork) ||
-		!reflect.DeepEqual(binding.AutomaticGoals, receipt.Request.AutomaticGoals) || !goalMatches || binding.Model != receipt.Model || binding.Effort != receipt.Effort || binding.DeletionHistorySHA256 != receipt.DeletionHistorySHA256 {
+		!reflect.DeepEqual(binding.AutomaticGoals, receipt.Request.AutomaticGoals) || binding.Daybreak != receipt.Request.Daybreak || !goalMatches || binding.Model != receipt.Model || binding.Effort != receipt.Effort || binding.DeletionHistorySHA256 != receipt.DeletionHistorySHA256 {
 		return false, errors.New("creation binding does not match the recorded request")
 	}
 	if receipt.Schema == 2 {
@@ -1631,8 +1640,37 @@ func (s *Server) readCreationBinding(receipt creationReceipt) (bool, error) {
 }
 
 func (s *Server) validateCreationModels(ctx context.Context, receipt creationReceipt, settings codex.ThreadSettings, allowDefault bool) error {
+	if receipt.Request.Daybreak {
+		return s.validateDaybreakCreation(ctx, receipt.Request.Provider, settings, receipt.DirectTeam)
+	}
 	if receipt.Request.SourceFork != nil {
 		return s.validateAcceptedForkModelSettings(ctx, receipt, settings, allowDefault)
 	}
 	return s.validateModelSettings(ctx, settings, allowDefault, "", receipt.Request.Provider)
+}
+
+func (s *Server) validateDaybreakCreation(ctx context.Context, provider string, lead codex.ThreadSettings, preset *teamruntime.Preset) error {
+	models, err := s.daybreakCreationModels(ctx, provider)
+	if err != nil {
+		return err
+	}
+	return validateDaybreakCreationModels(models, lead, preset)
+}
+
+func (s *Server) daybreakCreationModels(ctx context.Context, provider string) ([]codex.Model, error) {
+	if s.config.Codex == nil {
+		return nil, errors.New("Codex model catalog is unavailable")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	return s.modelsForSession(ctx, "", provider)
+}
+
+func validateDaybreakCreationModels(models []codex.Model, lead codex.ThreadSettings, preset *teamruntime.Preset) error {
+	var members []teamruntime.MemberSpec
+	if preset != nil {
+		lead.Model, lead.ReasoningEffort = preset.LeadModel, preset.LeadEffort
+		members = preset.Members
+	}
+	return teamruntime.ValidateDaybreakWorkers(models, lead, members)
 }

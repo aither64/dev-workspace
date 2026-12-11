@@ -498,6 +498,13 @@ module WorkspaceSessionBackends
     raise Error, "cannot inspect session backend state: #{e.message}"
   end
 
+  def require_daybreak_creation_contract!(package)
+    contract = read!(File.join(package, 'share/workspace-portal/runtime-contract.json'), private_state: false)
+    unless contract['codexDaybreakCreationPolicy'].eql?(1)
+      raise Error, 'target workspace package cannot read retained Daybreak session creations'
+    end
+  end
+
   def require_contract!(package)
     contract = read!(File.join(package, 'share/workspace-portal/runtime-contract.json'), private_state: false)
     unless FIELDS.all? { |field, expected| contract[field].is_a?(Integer) && (contract[field] == expected || field == 'piCreationSchema' && contract[field] == 5) }

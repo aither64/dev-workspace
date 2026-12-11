@@ -1,6 +1,7 @@
 {
   "codexAutomaticGoals": 1,
   "codexProviderBindingStateSchema": 4,
+  "codexDaybreakCreationPolicy": 1,
   "codexProviderForkTransitionPolicy": 2,
   "codexRuntimeAuthoritySchema": 4,
   "maintenanceHeldCompletionPolicy": 1,
