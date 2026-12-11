@@ -3,6 +3,66 @@
 require_relative '../support/workspace_host_test_case'
 
 class WorkspaceHostTest < Minitest::Test
+  def test_goal_reporting_reader_is_strict_without_advertising_goals
+    Dir.mktmpdir do |directory|
+      package, entry, host = registration_host(directory)
+      contract_path = File.join(package, 'share/workspace-portal/runtime-contract.json')
+      contract = JSON.parse(File.read(contract_path)).merge('workspaceReportingPolicy' => 4)
+      refute(DevWorkspaceHost::RUNTIME_CONTRACT.key?('codexAutomaticGoals'))
+      invocation = host.send(:reporting_server_invocation, entry, package:)
+      encode = lambda do |tools|
+        values = [['command', invocation.first], ['args', invocation.drop(1)], ['required', true], ['enabled_tools', tools]]
+        values.concat(tools.map { |tool| ["tools.#{tool}.approval_mode", 'approve'] })
+        values.flat_map { |key, value| ['-c', "mcp_servers.team_reporting.#{key}=#{JSON.generate(value)}"] }
+      end
+      old_argv = encode.call(%w[report_to_lead session_communication monitor_operation])
+      goal_argv = encode.call(%w[report_to_lead session_communication monitor_operation maintain_goal])
+      File.write(contract_path, JSON.generate(contract))
+      host.responses = {entry.fetch('name') => registration_response(argv: old_argv)}
+      old_plan = host.send(:registration_plan_for, entry, package:)
+      native = File.realpath(host.send(:active_codex))
+      host.send(:write_registration_marker, entry, native, old_plan)
+      launch = File.binread(host.send(:registration_marker_path, entry))
+      refute(host.send(:registration_restart_required?, [[entry, old_plan]], native))
+      refute(host.send(:valid_reporting_registration_argv?, goal_argv, entry, package))
+
+      File.write(contract_path, JSON.generate(contract.merge('codexAutomaticGoals' => 1)))
+      host.responses = {entry.fetch('name') => registration_response(argv: goal_argv)}
+      goal_plan = host.send(:registration_plan_for, entry, package:)
+      assert_equal(goal_argv, goal_plan.argv)
+      assert(host.send(:registration_restart_required?, [[entry, goal_plan]], native), 'goals adds real native startup argv')
+      assert_equal(launch, File.binread(host.send(:registration_marker_path, entry)))
+      refute(host.send(:valid_reporting_registration_argv?, old_argv, entry, package))
+      bad_argv = [
+        encode.call(%w[report_to_lead session_communication maintain_goal monitor_operation]),
+        goal_argv + ['-c', 'mcp_servers.unowned.command="foreign"'],
+        goal_argv.take(goal_argv.length - 2),
+        goal_argv.map { |value| value.sub('tools.maintain_goal.approval_mode="approve"', 'tools.maintain_goal.approval_mode="deny"') },
+        goal_argv.map { |value| value.sub(host.instance_variable_get(:@profile), '/foreign/profile') },
+        goal_argv.map { |value| value.sub(entry.fetch('root'), '/foreign/workspace') },
+        goal_argv.map { |value| value.sub(package, '/foreign/package') },
+        goal_argv + goal_argv
+      ]
+      bad_argv.each do |argv|
+        host.responses = {entry.fetch('name') => registration_response(argv:)}
+        assert_raises(DevWorkspaceHost::Error) { host.send(:registration_plan_for, entry, package:) }
+      end
+      [nil, false, true, 0, 2, '1', 1.0, {}, []].each do |capability|
+        File.write(contract_path, JSON.generate(contract.merge('codexAutomaticGoals' => capability)))
+        refute(host.send(:valid_reporting_registration_argv?, goal_argv, entry, package), capability.inspect)
+        refute(host.send(:valid_reporting_registration_argv?, old_argv, entry, package), capability.inspect)
+      end
+      [1, 2, 3, 5].each do |policy|
+        File.write(contract_path, JSON.generate(contract.merge('workspaceReportingPolicy' => policy, 'codexAutomaticGoals' => 1)))
+        refute(host.send(:valid_reporting_registration_argv?, goal_argv, entry, package))
+      end
+      File.write(contract_path, JSON.generate(contract))
+      host.responses = {entry.fetch('name') => registration_response(argv: old_argv)}
+      assert_equal(old_argv, host.send(:registration_plan_for, entry, package:).argv)
+      refute(JSON.parse(File.read(contract_path)).key?('codexAutomaticGoals'))
+    end
+  end
+
   def test_monitor_startup_validates_each_retained_policy_and_requires_tool_cutover
     Dir.mktmpdir do |directory|
       package, entry, host = registration_host(directory)

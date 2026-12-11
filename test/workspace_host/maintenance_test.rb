@@ -151,6 +151,118 @@ class WorkspaceHostTest < Minitest::Test
     end
   end
 
+  def test_goal_reader_repair_preserves_launch_then_owns_pre_stop_validation
+    with_reporting_transition_host(reporting_policy: 4) do |host, paths|
+      source = host.candidate
+      repair = File.join(paths.fetch(:root), 'package-two')
+      target = make_package(paths.fetch(:root), 'goals-target')
+      [source, repair, target].each do |package|
+        contract = DevWorkspaceHost::RUNTIME_CONTRACT.dup
+        contract['codexAutomaticGoals'] = 1 if package == target
+        File.write(File.join(package, 'share/workspace-portal/runtime-contract.json'), JSON.generate(contract))
+      end
+      builder = method(:maintenance_test_argv)
+      decoded, sequence = [], []
+      # Only helper transport/effects are modeled: every plan uses the real
+      # repaired decoder, including the worker's post-pause target validation.
+      host.define_singleton_method(:run_registration_helper) do |package, selected|
+        decoded << package
+        sequence << [:decode, package]
+        contract = JSON.parse(File.read(File.join(package, 'share/workspace-portal/runtime-contract.json')))
+        argv = builder.call(package, @state, selected.fetch('root'), @profile, contract.fetch('workspaceReportingPolicy'), false)
+        if contract['codexAutomaticGoals'] == 1
+          key = 'mcp_servers.team_reporting.enabled_tools='
+          argv = argv.map do |value|
+            value.start_with?(key) ? key + JSON.generate(JSON.parse(value.delete_prefix(key)) + ['maintain_goal']) : value
+          end
+          argv += ['-c', 'mcp_servers.team_reporting.tools.maintain_goal.approval_mode="approve"']
+        end
+        JSON.generate('schema' => 1, 'argv' => argv, 'digest' => 'a' * 64,
+          'policy' => 1, 'required_native_child_threads' => 0, 'states' => [])
+      end
+      host.define_singleton_method(:registration_plan_for) do |selected, package: package_root|
+        DevWorkspaceHost::Host.instance_method(:registration_plan_for).bind_call(self, selected, package:)
+      end
+      assert_equal(0, host.run('workspace-host', ['switch', '--source', paths.fetch(:source)]))
+      entry = host.send(:registry).entries.first
+      marker_path = host.send(:registration_marker_path, entry)
+      launch = File.binread(marker_path)
+      native = File.realpath(host.send(:active_codex))
+      source_plan = host.send(:registration_plan_for, entry, package: source)
+      startup = host.send(:maintenance_startup_selection)
+      configure = DevWorkspaceHost::Host.instance_method(:configure_user_services)
+      host.define_singleton_method(:configure_user_services) { |**options| configure.bind_call(self, **options) }
+      activate = DevWorkspaceHost::Host.instance_method(:activate_installed)
+      host.define_singleton_method(:activate_installed) { |command| activate.bind_call(self, command) }
+      activated = []
+      host.define_singleton_method(:system_env!) do |environment, command, *argv|
+        raise 'unexpected target entry' unless command == File.join(candidate, 'bin/workspace-host') && argv == ['_activate']
+        previous = @env
+        @env = environment
+        activated << candidate
+        send(:activate, [])
+      ensure
+        @env = previous
+      end
+      host.candidate = repair
+      host.busy = ['active retained lead/member']
+      host.events.clear
+      assert_equal(0, host.run('workspace-host', ['switch', '--source', paths.fetch(:source)]), host.instance_variable_get(:@err).string)
+      assert_equal([repair], activated, 'public switch must execute the real repair activation entry')
+      assert_equal(repair, File.realpath(host.instance_variable_get(:@profile)))
+      assert_equal(native, File.realpath(host.send(:active_codex)))
+      assert_equal(launch, File.binread(marker_path), 'complete native/helper launch must stay byte-identical')
+      repair_plan = host.send(:registration_plan_for, entry, package: repair)
+      assert_equal(host.send(:normalized_reporting_argv, source_plan.argv), host.send(:normalized_reporting_argv, repair_plan.argv))
+      assert_equal(startup, host.send(:maintenance_startup_selection))
+      refute(JSON.parse(File.read(File.join(repair, 'share/workspace-portal/runtime-contract.json'))).key?('codexAutomaticGoals'))
+      refute(host.events.any? { |event| %i[sessions_quiesced consumers_restarted].include?(event.first) || event.last.to_s.start_with?('workspace-maintenance@') })
+      assert_nil(host.send(:pending_codex_update))
+
+      host.candidate = target
+      host.executing_package = repair
+      prepared = host.send(:prepare_profile, ['--source', paths.fetch(:source)])
+      assert_equal(repair, prepared.fetch('sourcePackage'))
+      assert(host.send(:maintenance_switch_required?, prepared))
+      operation = nil
+      host.define_singleton_method(:maintenance_control) do |request, **|
+        operation = request.fetch('operation') if request.fetch('action') == 'prepare'
+        raise DevWorkspaceHost::Error, 'fixture journal captured'
+      end
+      error = assert_raises(DevWorkspaceHost::Error) { host.send(:start_maintenance_switch, prepared) }
+      assert_equal('fixture journal captured', error.message)
+      assert_equal(repair, operation.fetch('sourcePackage'))
+      assert_equal(target, operation.fetch('candidatePackage'))
+      refute_equal(JSON.parse(launch).dig('launch', 'package_root'), operation.fetch('sourcePackage'))
+      directory = File.join(host.instance_variable_get(:@state), 'maintenance', operation.fetch('operationId'))
+      FileUtils.mkdir_p(directory, mode: 0o700)
+      host.define_singleton_method(:maintenance_control) do |request, **|
+        sequence << [request.fetch('action')]
+        case request.fetch('action')
+        when 'inspect' then {'operation' => operation}
+        when 'worker-claim'
+          raise 'wrong source worker' unless request.fetch('operation').fetch('sourcePackage') == repair
+          {'status' => 'worker-owned'}
+        when 'pause' then {'status' => 'ready'}
+        when 'writers-drained' then raise DevWorkspaceHost::Error, 'fixture goal target validated before stop'
+        when 'recovery-required' then {'status' => 'recovery-required'}
+        else raise "unexpected fixture action #{request['action']}"
+        end
+      end
+      before = decoded.count(target)
+      sequence.clear
+      host.events.clear
+      error = assert_raises(DevWorkspaceHost::Error) { host.send(:maintenance_worker_command, [operation.fetch('operationId')]) }
+      assert_equal('fixture goal target validated before stop', error.message)
+      assert_operator(decoded.count(target), :>, before)
+      assert_operator(sequence.index(['pause']), :<, sequence.index([:decode, target]))
+      assert_operator(sequence.index([:decode, target]), :<, sequence.index(['writers-drained']))
+      assert_equal(repair, File.realpath(host.instance_variable_get(:@profile)))
+      assert_equal(launch, File.binread(marker_path))
+      refute(host.events.any? { |event| %i[sessions_quiesced consumers_restarted profile_set].include?(event.first) || event.include?('stop') })
+    end
+  end
+
   def test_reporting_reader_bridge_owns_pre_stop_policy_four_validation
     with_reporting_transition_host(reporting_policy: 3) do |host, paths|
       assert_equal(0, host.run('workspace-host', ['switch', '--source', paths.fetch(:source)]))
