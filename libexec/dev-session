@@ -3415,7 +3415,7 @@ module DevSession
           if seen.key?(slug)
             raise Error, "duplicate session #{slug.inspect} in #{seen.fetch(slug)} and #{root_name}"
           end
-          manifest = load_portal_manifest(path, required: true)
+          manifest = load_portal_manifest(path, required: true, passive_snajpagent: true)
           plan = File.join(root_path, slug, 'plan.md')
           state = File.join(root_path, slug, 'state.md')
           [plan, state].each do |tracking|
@@ -6067,7 +6067,7 @@ module DevSession
       }
     end
 
-    def load_portal_manifest(path, required:, expected_slug: nil)
+    def load_portal_manifest(path, required:, expected_slug: nil, passive_snajpagent: false)
       unless path_exists?(path)
         raise Error, "portal manifest not found: #{path}" if required
 
@@ -6087,7 +6087,11 @@ module DevSession
         permitted_symbols: [],
         aliases: false
       )
-      validate_portal_manifest!(manifest, expected_slug || File.basename(File.dirname(path)), path)
+      if passive_snajpagent && manifest.is_a?(Hash) && manifest['schema'].is_a?(Integer) && manifest['schema'] == 8
+        validate_snajpagent_tracking_booleans!(stream.children.first.root, path)
+      end
+      validate_portal_manifest!(manifest, expected_slug || File.basename(File.dirname(path)), path,
+                                passive_snajpagent:)
 
       manifest
     rescue Psych::Exception => e
@@ -6162,7 +6166,7 @@ module DevSession
       end
     end
 
-    def validate_portal_manifest!(manifest, expected_slug, path)
+    def validate_portal_manifest!(manifest, expected_slug, path, passive_snajpagent: false)
       if manifest.is_a?(Hash) && [6, 7].include?(manifest['schema'])
         codex = manifest['codex']
         unless codex.is_a?(Hash) && codex['binding_schema'] == manifest['schema'] - 3 && codex['binding_schema'].is_a?(Integer) &&
@@ -6187,13 +6191,16 @@ module DevSession
         validate_portal_manifest!(current, expected_slug, path)
         return manifest
       end
-      unless manifest.is_a?(Hash) && manifest['schema'].is_a?(Integer) &&
+      snajpagent = passive_snajpagent && manifest.is_a?(Hash) && manifest['schema'].is_a?(Integer) &&
+                   manifest['schema'] == 8
+      unless snajpagent || manifest.is_a?(Hash) && manifest['schema'].is_a?(Integer) &&
              [1, 2, 3, 4, 5].include?(manifest['schema'])
         raise Error, "unsupported portal manifest: #{path}"
       end
       validate_pi_portal_manifest!(manifest, path) if [4, 5].include?(manifest['schema'])
+      validate_snajpagent_portal_manifest!(manifest, expected_slug, path) if snajpagent
       allowed = %w[schema slug forked_from codex creation repositories artifacts finalized_at archive_operation_id sensitive]
-      allowed << 'backend' if [4, 5].include?(manifest['schema'])
+      allowed << 'backend' if snajpagent || [4, 5].include?(manifest['schema'])
       validate_mapping_keys!(
         manifest,
         allowed,
@@ -6337,6 +6344,9 @@ module DevSession
            %w[. ..].include?(clean) || clean.start_with?("..#{File::SEPARATOR}")
           raise Error, "portal artifact escapes tracking directory in #{path}"
         end
+        if snajpagent && %w[plan.md state.md].include?(clean)
+          raise Error, "snajpagent artifact path is built in: #{path}"
+        end
       end
 
       if manifest['schema'] == 3
@@ -6346,6 +6356,11 @@ module DevSession
       elsif [4, 5].include?(manifest['schema']) && (manifest.key?('archive_operation_id') || manifest.key?('finalized_at'))
         unless manifest['archive_operation_id']&.match?(/\A[0-9a-f]{64}\z/) && manifest.key?('finalized_at')
           raise Error, "invalid Pi archive identity in #{path}"
+        end
+      elsif snajpagent && (manifest.key?('archive_operation_id') || manifest.key?('finalized_at'))
+        unless manifest['archive_operation_id'].is_a?(String) &&
+               manifest['archive_operation_id'].match?(/\A[0-9a-f]{64}\z/) && manifest.key?('finalized_at')
+          raise Error, "invalid snajpagent archive identity in #{path}"
         end
       elsif manifest.key?('archive_operation_id')
         raise Error, "archive identity requires portal schema 3 in #{path}"
@@ -6358,7 +6373,7 @@ module DevSession
         Time.iso8601(finalized_at)
 
         manifest.fetch('repositories', []).each do |repository|
-          next if [3, 4, 5].include?(manifest['schema']) && !repository.key?('final_head_sha')
+          next if (snajpagent || [3, 4, 5].include?(manifest['schema'])) && !repository.key?('final_head_sha')
           unless repository['final_head_sha']&.match?(/\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z/)
             raise Error,
                   "finalized portal repository has no immutable final head in #{path}"
@@ -6367,6 +6382,56 @@ module DevSession
       end
     rescue ArgumentError => e
       raise Error, "invalid portal finalized_at in #{path}: #{e.message}"
+    end
+
+    def validate_snajpagent_portal_manifest!(manifest, slug, path)
+      unless valid_part?(slug) && [portal_file(slug), File.join(archive_dir(slug), PORTAL_MANIFEST)].include?(path)
+        raise Error, "snajpagent tracking requires the exact portal manifest path: #{path}"
+      end
+      if File.symlink?(File.dirname(path)) || File.symlink?(File.dirname(File.dirname(path)))
+        raise Error, "snajpagent tracking directory is a symlink: #{path}"
+      end
+      backend = manifest['backend']
+      unless !manifest.key?('codex') && manifest['repositories'].is_a?(Array) &&
+             backend.is_a?(Hash) && backend.keys.sort == %w[contract kind session_incarnation] &&
+             backend['kind'] == 'snajpagent' && backend['contract'].is_a?(Integer) && backend['contract'] == 1 &&
+             backend['session_incarnation'].is_a?(String) && backend['session_incarnation'].match?(/\A[0-9a-f]{64}\z/)
+        raise Error, "invalid snajpagent tracking projection: #{path}"
+      end
+      creation = manifest['creation']
+      unless creation.is_a?(Hash) && %w[creating ready].include?(creation['state'])
+        raise Error, "invalid snajpagent creation state: #{path}"
+      end
+      if manifest.key?('forked_from')
+        unless creation.keys == ['state']
+          raise Error, "invalid snajpagent fork input projection: #{path}"
+        end
+      elsif creation.keys.sort != %w[goal_sha256 initial_goal_sent state] ||
+            !creation['goal_sha256'].is_a?(String) || !creation['goal_sha256'].match?(/\A[0-9a-f]{64}\z/) ||
+            creation['initial_goal_sent'] != (creation['state'] == 'ready')
+        raise Error, "invalid snajpagent initial input projection: #{path}"
+      end
+    end
+
+    # Psych also treats YAML 1.1 words such as yes and on as booleans. Keep
+    # schema 8 aligned with the Go reader without changing historical inputs.
+    def validate_snajpagent_tracking_booleans!(root, path)
+      return unless root.is_a?(Psych::Nodes::Mapping)
+
+      fields = root.children.each_slice(2).to_h { |key, value| [key.value, value] }
+      sensitivity = fields['sensitive']
+      if sensitivity && !(sensitivity.is_a?(Psych::Nodes::Scalar) && sensitivity.value == 'true')
+        raise Error, "invalid snajpagent sensitivity marker: #{path}"
+      end
+      creation = fields['creation']
+      return unless creation.is_a?(Psych::Nodes::Mapping)
+
+      creation.children.each_slice(2) do |key, value|
+        next unless key.value == 'initial_goal_sent'
+        next if value.is_a?(Psych::Nodes::Scalar) && %w[true True TRUE false False FALSE].include?(value.value)
+
+        raise Error, "invalid snajpagent initial input marker: #{path}"
+      end
     end
 
     def validate_pi_portal_manifest!(manifest, path)

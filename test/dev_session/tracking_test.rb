@@ -711,6 +711,88 @@ class DevSessionTest < Minitest::Test
     end
   end
 
+  def test_schema8_tracking_is_passive_and_codex_start_refuses_before_writing
+    with_workspace do |workspace|
+      slug = '2026-09-03-example'
+      out = StringIO.new
+      runner = runner_for(workspace, out:)
+      runner.ensure_tracking_files(slug)
+      root = File.join(workspace, 'work', slug)
+      data = File.binread(File.expand_path('../fixtures/schema8-snajpagent-tracking.yml', __dir__))
+      path = File.join(root, 'portal.yml')
+      File.binwrite(path, data)
+      names = %w[portal.yml plan.md state.md]
+      before = names.to_h { |name| [name, File.binread(File.join(root, name))] }
+
+      runner.validate
+      assert_includes(out.string, 'validated 1 portal manifest')
+      manifest = runner.send(:load_portal_manifest, path, required: true, passive_snajpagent: true)
+      assert_equal({ 'kind' => 'snajpagent', 'contract' => 1, 'session_incarnation' => 'a' * 64 }, manifest['backend'])
+      assert_equal('ready', manifest.dig('creation', 'state'))
+      assert_equal('example-org/example', manifest.fetch('repositories').first['github'])
+      assert_equal('evidence/report.md', manifest.fetch('artifacts').first['path'])
+      refute(manifest.key?('codex'))
+      assert_raises(DevSession::Error) { runner.send(:load_portal_manifest, path, required: true) }
+      assert_raises(DevSession::Error) { runner.send(:write_portal_manifest, slug, manifest) }
+      error = assert_raises(DevSession::Error) do
+        runner.start(slug, as_is: true, new: false, attach: false, run_codex: true, goal_text: 'Fixture input')
+      end
+      assert_includes(error.message, 'unsupported portal manifest')
+      assert_equal(before, names.to_h { |name| [name, File.binread(File.join(root, name))] })
+      %w[creation start].each do |kind|
+        refute(File.exist?(File.join(workspace, 'worktrees', '.locks', "#{slug}.#{kind}.json")))
+      end
+    end
+  end
+
+  def test_schema8_tracking_accepts_creation_and_archived_fork_shapes
+    data = File.binread(File.expand_path('../fixtures/schema8-snajpagent-tracking.yml', __dir__))
+    creating = data.sub('state: ready', 'state: creating').sub('initial_goal_sent: true', 'initial_goal_sent: false')
+    fork = data.sub("backend:\n", "forked_from: 2026-09-02-source\nbackend:\n")
+      .sub(/  goal_sha256: [0-9a-f]{64}\n  initial_goal_sent: true\n/, '')
+      .concat("archive_operation_id: #{'c' * 64}\nfinalized_at: '2026-09-03T12:00:00Z'\n")
+    [['work', 'active', creating], ['archive', 'archived', fork]].each do |root, lifecycle, contents|
+      with_workspace do |workspace|
+        directory = File.join(workspace, root, '2026-09-03-example')
+        FileUtils.mkdir_p(directory)
+        File.write(File.join(directory, 'plan.md'), "# Fixture\n")
+        File.write(File.join(directory, 'state.md'), "---\nlifecycle: #{lifecycle}\n---\n")
+        File.binwrite(File.join(directory, 'portal.yml'), contents)
+        out = StringIO.new
+        runner_for(workspace, out:).validate
+        assert_includes(out.string, 'validated 1 portal manifest')
+      end
+    end
+  end
+
+  def test_schema8_tracking_rejects_malformed_content_and_wrong_filename
+    with_workspace do |workspace|
+      slug = '2026-09-03-example'
+      runner = runner_for(workspace)
+      runner.ensure_tracking_files(slug)
+      path = File.join(workspace, 'work', slug, 'portal.yml')
+      data = File.binread(File.expand_path('../fixtures/schema8-snajpagent-tracking.yml', __dir__))
+      changes = {
+        slug => 'foreign-slug', 'kind: snajpagent' => 'kind: pi', 'contract: 1' => 'contract: "1"',
+        'session_incarnation: ' => 'native_id: ', "backend:\n" => "codex: {}\nbackend:\n",
+        'initial_goal_sent: true' => 'initial_goal_sent: yes', 'state: ready' => 'state: creating',
+        "  initial_goal_sent: true\n" => '', 'repositories:' => 'repo:',
+        'evidence/report.md' => '../report.md', "artifacts:\n" => "finalized_at: '2026-09-03T12:00:00Z'\nartifacts:\n"
+      }
+      changes.each do |old, replacement|
+        File.binwrite(path, data.sub(old, replacement))
+        assert_raises(DevSession::Error, old) { runner.validate }
+      end
+      File.binwrite(path, data.sub('evidence/report.md', 'plan.md'))
+      assert_raises(DevSession::Error) { runner.validate }
+      backup = path + '.backup'
+      File.binwrite(backup, data)
+      assert_raises(DevSession::Error) do
+        runner.send(:load_portal_manifest, backup, required: true, passive_snajpagent: true)
+      end
+    end
+  end
+
   def test_ruby_manifest_validator_accepts_all_shared_valid_fixtures
     fixtures = Dir[File.expand_path('../fixtures/portal-manifest-valid*.yml', __dir__)]
     assert_operator(fixtures.length, :>=, 2)
