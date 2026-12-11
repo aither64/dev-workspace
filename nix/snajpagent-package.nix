@@ -1,0 +1,60 @@
+{ snajpagent, system }:
+let
+  pkgs = import snajpagent.inputs.nixpkgs { inherit system; };
+  development = snajpagent.devShells.${system}.default;
+  revision = snajpagent.rev;
+  # GitHub flake snapshots lack tags. Preserve the pinned source's reachable version base.
+  version = "0.99.9-${builtins.substring 0 8 revision}";
+in
+pkgs.stdenv.mkDerivation {
+  pname = "snajpagent";
+  inherit version;
+  src = snajpagent;
+
+  nativeBuildInputs = [ pkgs.pkg-config ];
+  inherit (development) buildInputs;
+  enableParallelBuilding = true;
+  strictDeps = true;
+
+  preConfigure = development.shellHook;
+  configureFlags = [
+    "--with-vm"
+    "--require-av"
+    "--require-pdf"
+    "--require-audio-device"
+  ];
+  makeFlags = [
+    "BUILD_VERSION=${version}"
+    "GIT_HEAD=${revision}"
+    "UPDATE_BASE_URL="
+    # Keep upstream's command-based Office import available with an installed soffice.
+    "WITH_OFFICE_COMMANDS=1"
+  ];
+
+  postInstall = ''
+    cp -R "''${RESIDENT_SPEECH_LIB%/lib/*}/share/snajpagent-speech" "$out/share/snajpagent-speech"
+  '';
+
+  doInstallCheck = true;
+  installCheckPhase = ''
+    runHook preInstallCheck
+    actualVersion=$("$out/bin/snajpagent" -V)
+    if [ "$actualVersion" != 'snajpagent ${version}' ]; then
+      echo "Unexpected snajpagent version: $actualVersion" >&2
+      exit 1
+    fi
+    # Native workspace startup requires a UTF-8 locale, even for help.
+    LC_ALL=C.UTF-8 LOCALE_ARCHIVE=${pkgs.glibcLocales}/lib/locale/locale-archive \
+      "$out/bin/snajpagent" vm --help
+    runHook postInstallCheck
+  '';
+
+  passthru.sourceRevision = revision;
+  meta = {
+    description = "Native snajpagent CLI and terminal workspace";
+    homepage = "https://github.com/snajpa/snajpagent";
+    license = pkgs.lib.licenses.gpl2Only;
+    mainProgram = "snajpagent";
+    platforms = pkgs.lib.platforms.linux;
+  };
+}
