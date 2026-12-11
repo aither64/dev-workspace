@@ -762,6 +762,8 @@ func run(args []string) error {
 	switch args[0] {
 	case "pi-runtime":
 		return handlePiRuntime(args[1:])
+	case "snajpagent-runtime":
+		return handleSnajpagentRuntime(args[1:])
 	case "serve":
 		return serve(args[1:])
 	case "coordination-notify":

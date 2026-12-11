@@ -1,0 +1,200 @@
+//go:build linux
+
+package supervisor
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+)
+
+const (
+	protocolVersion = 1
+	observeRequest  = "{\"version\":1,\"operation\":\"observe\"}\n"
+	observeTimeout  = time.Second
+)
+
+// Observation is the passive protocol-v1 reply. A caller compares the peer's
+// kernel credentials and these identities with its admitted host invocation.
+type Observation struct {
+	Version      int        `json:"version"`
+	Descriptor   Descriptor `json:"descriptor"`
+	Digest       string     `json:"digest"`
+	BootID       string     `json:"boot_id"`
+	InvocationID string     `json:"invocation_id"`
+	ControlGroup string     `json:"control_group"`
+	PID          int        `json:"pid"`
+	PIDStart     string     `json:"pid_start"`
+}
+
+// Run validates startup before publishing the supervisor's private listener.
+// Closing the context releases only this listener. Host lifecycle and retained
+// member admission belong to the separate controller.
+func Run(ctx context.Context, launch Launch) error {
+	if os.Geteuid() == 0 || os.Getuid() != os.Geteuid() {
+		return fmt.Errorf("%w: supervisor requires the unprivileged workspace owner", ErrIdentity)
+	}
+	return run(ctx, launch, verifyAppExecutable)
+}
+
+func run(ctx context.Context, launch Launch, verifyExecutable func(string) error) error {
+	if err := launch.validate(); err != nil {
+		return err
+	}
+	descriptor, err := launch.readDescriptor()
+	if err != nil {
+		return err
+	}
+	if err := canonicalDirectory(descriptor.Workspace); err != nil {
+		return fmt.Errorf("verify descriptor workspace: %w", err)
+	}
+	if err := verifyExecutable(descriptor.AppStorePath); err != nil {
+		return fmt.Errorf("verify admitted supervisor app: %w", err)
+	}
+	if err := canonicalDirectory(launch.InstanceDirectory); err != nil {
+		return fmt.Errorf("verify supervisor instance directory: %w", err)
+	}
+	dir, err := os.OpenFile(launch.InstanceDirectory, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY, 0)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	info, err := dir.Stat()
+	if err != nil {
+		return err
+	}
+	if !workspaceOwned(info) || info.Mode().Perm() != 0o700 {
+		return fmt.Errorf("%w: supervisor instance directory must be owner-private", ErrIdentity)
+	}
+
+	observation := Observation{Version: protocolVersion, Descriptor: descriptor, Digest: launch.Digest,
+		InvocationID: launch.InvocationID, PID: os.Getpid()}
+	if err := observation.identifyProcess(); err != nil {
+		return fmt.Errorf("read supervisor process identity: %w", err)
+	}
+	return serve(ctx, dir, observation)
+}
+
+func workspaceOwned(info os.FileInfo) bool {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return ok && stat.Uid == uint32(os.Geteuid())
+}
+
+func (o *Observation) identifyProcess() error {
+	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		return err
+	}
+	o.BootID = strings.TrimSpace(string(boot))
+	if !idPattern.MatchString(o.BootID) {
+		return ErrIdentity
+	}
+	stat, err := os.ReadFile("/proc/self/stat")
+	if err != nil {
+		return err
+	}
+	end := strings.LastIndex(string(stat), ") ")
+	if end < 0 {
+		return ErrIdentity
+	}
+	fields := strings.Fields(string(stat[end+2:]))
+	if len(fields) <= 19 {
+		return ErrIdentity
+	}
+	if start, err := strconv.ParseUint(fields[19], 10, 64); err != nil || start == 0 {
+		return ErrIdentity
+	}
+	o.PIDStart = fields[19]
+	cgroup, err := os.ReadFile("/proc/self/cgroup")
+	if err != nil {
+		return err
+	}
+	for _, row := range strings.Split(string(cgroup), "\n") {
+		if group, ok := strings.CutPrefix(row, "0::"); ok && strings.HasPrefix(group, "/") {
+			o.ControlGroup = group
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: cgroup v2 is unavailable", ErrIdentity)
+}
+
+func serve(ctx context.Context, dir *os.File, observation Observation) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	data, err := json.Marshal(observation)
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	path := filepath.Join("/proc/self/fd", strconv.FormatUint(uint64(dir.Fd()), 10), "control.sock")
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		return fmt.Errorf("listen on supervisor control socket: %w", err)
+	}
+	// Never let an old listener's shutdown remove a successor's socket.
+	listener.SetUnlinkOnClose(false)
+	defer listener.Close()
+	bound, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if current, err := os.Lstat(path); err == nil && os.SameFile(bound, current) {
+			_ = os.Remove(path)
+		}
+	}()
+	if err := os.Chmod(path, 0o600); err != nil {
+		return err
+	}
+	stopClose := context.AfterFunc(ctx, func() { _ = listener.Close() })
+	defer stopClose()
+	for {
+		conn, err := listener.AcceptUnix()
+		if err != nil {
+			if errors.Is(err, net.ErrClosed) && ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		observe(ctx, conn, data)
+	}
+}
+
+func observe(ctx context.Context, conn *net.UnixConn, data []byte) {
+	defer conn.Close()
+	stopClose := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopClose()
+	if !sameUID(conn) || conn.SetDeadline(time.Now().Add(observeTimeout)) != nil {
+		return
+	}
+	var input [len(observeRequest)]byte
+	if _, err := io.ReadFull(conn, input[:]); err != nil || string(input[:]) != observeRequest {
+		return
+	}
+	_, _ = conn.Write(data)
+}
+
+func sameUID(conn *net.UnixConn) bool {
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		return false
+	}
+	allowed := false
+	if err := raw.Control(func(fd uintptr) {
+		peer, err := syscall.GetsockoptUcred(int(fd), syscall.SOL_SOCKET, syscall.SO_PEERCRED)
+		allowed = err == nil && peer.Pid > 0 && peer.Uid == uint32(os.Geteuid())
+	}); err != nil {
+		return false
+	}
+	return allowed
+}
