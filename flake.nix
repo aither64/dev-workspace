@@ -5,6 +5,8 @@
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
     llm-agents.url = "github:numtide/llm-agents.nix/92ed3c3ffc6ce4331415c5167b7f84068b9a4d46";
     pi.url = "github:earendil-works/pi/a22b888a58fe55b668cc45b80749ec88d4eb4ddc";
+    # Pin a tested fork revision here when the native integration changes are published.
+    snajpagent.url = "github:snajpa/snajpagent/a7c2d628845d19399bb57a7c02f04aa3ab2ee38c";
     codex-web = {
       url = "github:aither64/codex-web/2fb88e148acb1eb17ff89f1bdd228a1ccbab6ffb";
       flake = false;
@@ -17,6 +19,7 @@
       nixpkgs,
       llm-agents,
       pi,
+      snajpagent,
       codex-web,
       ...
     }:
@@ -134,6 +137,7 @@
         workspace-portal = devWorkspace;
         pi-worker = piWorker;
         pi-sdk-source = mkPiSdkSource system;
+        snajpagent = import ./nix/snajpagent-package.nix { inherit snajpagent system; };
         session-creation-extended = import ./nix/tests/session-creation.nix {
           inherit pkgs self mkPackage;
           extended = true;

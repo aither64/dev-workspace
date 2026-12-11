@@ -153,6 +153,22 @@
         "type": "github"
       }
     },
+    "nixpkgs_4": {
+      "locked": {
+        "lastModified": 1796288735,
+        "narHash": "sha256-T8KUB70oTLD9fjeCP0yS2gNVD4FiVTParnFUtZy42oI=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "dd3cfcafd3168dacca0c76edcb40f60247041ade",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-26.11",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
     "pi": {
       "inputs": {
         "nixpkgs": "nixpkgs_3",
@@ -178,7 +194,27 @@
         "codex-web": "codex-web",
         "llm-agents": "llm-agents",
         "nixpkgs": "nixpkgs_2",
-        "pi": "pi"
+        "pi": "pi",
+        "snajpagent": "snajpagent"
+      }
+    },
+    "snajpagent": {
+      "inputs": {
+        "nixpkgs": "nixpkgs_4"
+      },
+      "locked": {
+        "lastModified": 1797022177,
+        "narHash": "sha256-rZ0nl/phhFw55skL4fLP19YPKSVcT/wTIYtDzrY3rn8=",
+        "owner": "snajpa",
+        "repo": "snajpagent",
+        "rev": "a7c2d628845d19399bb57a7c02f04aa3ab2ee38c",
+        "type": "github"
+      },
+      "original": {
+        "owner": "snajpa",
+        "repo": "snajpagent",
+        "rev": "a7c2d628845d19399bb57a7c02f04aa3ab2ee38c",
+        "type": "github"
       }
     },
     "systems": {
