@@ -48,7 +48,7 @@ func (s BackendBindingStore) Create(ctx context.Context, binding BackendBinding)
 	})
 }
 
-// CompareAndSwap only advances the reserved conversations toward ready. The
+// CompareAndSwap only advances the reserved Pi conversations toward ready. The
 // host owns native-history/admission proof and runtime/team locks; this short
 // store lock protects file publication and never spans an external operation.
 func (s BackendBindingStore) CompareAndSwap(ctx context.Context, expected uint64, next BackendBinding) (BackendBinding, error) {
@@ -57,7 +57,7 @@ func (s BackendBindingStore) CompareAndSwap(ctx context.Context, expected uint64
 	}
 	return s.publish(ctx, next.Slug, func(current *BackendBinding) (BackendBinding, error) {
 		if current == nil || expected == 0 || expected == math.MaxUint64 || current.Revision != expected || next.Revision != expected+1 ||
-			current.SessionIncarnation != next.SessionIncarnation || current.CreationReceiptID != next.CreationReceiptID ||
+			!current.sameBindingOwner(next) ||
 			len(current.Conversations) != len(next.Conversations) || (current.State == "ready" && next.State != "ready") {
 			return BackendBinding{}, agentbackend.ErrBindingConflict
 		}
@@ -80,7 +80,9 @@ func (s BackendBindingStore) AppendReserved(ctx context.Context, expected uint64
 		return BackendBinding{}, err
 	}
 	return s.publish(ctx, next.Slug, func(current *BackendBinding) (BackendBinding, error) {
-		if current == nil || expected == 0 || expected == math.MaxUint64 || current.Revision != expected || next.Revision != expected+1 || current.State != "ready" || next.State != "ready" || current.SessionIncarnation != next.SessionIncarnation || current.CreationReceiptID != next.CreationReceiptID || len(next.Conversations) != len(current.Conversations)+1 || !reflect.DeepEqual(current.Conversations, next.Conversations[:len(current.Conversations)]) {
+		if current == nil || expected == 0 || expected == math.MaxUint64 || current.Revision != expected || next.Revision != expected+1 ||
+			!current.sameBindingOwner(next) || current.State != "ready" || next.State != "ready" ||
+			len(next.Conversations) != len(current.Conversations)+1 || !reflect.DeepEqual(current.Conversations, next.Conversations[:len(current.Conversations)]) {
 			return BackendBinding{}, agentbackend.ErrBindingConflict
 		}
 		last := next.Conversations[len(next.Conversations)-1]
@@ -89,6 +91,11 @@ func (s BackendBindingStore) AppendReserved(ctx context.Context, expected uint64
 		}
 		return next, nil
 	})
+}
+
+func (b BackendBinding) sameBindingOwner(other BackendBinding) bool {
+	return b.Backend == other.Backend && b.BackendContract == other.BackendContract &&
+		b.SessionIncarnation == other.SessionIncarnation && b.CreationReceiptID == other.CreationReceiptID
 }
 
 func (s BackendBindingStore) publish(ctx context.Context, slug string, change func(*BackendBinding) (BackendBinding, error)) (BackendBinding, error) {

@@ -516,18 +516,26 @@ class DevSessionTest < Minitest::Test
   end
 
   def test_session_backend_guard_preserves_pi_bytes_and_prevents_legacy_writer_effects
+    assert_session_backend_guard_preserves_binding('pi', 'backend conflict')
+  end
+
+  def test_session_backend_guard_preserves_snajpagent_bytes_and_prevents_legacy_writer_effects
+    assert_session_backend_guard_preserves_binding('snajpagent', 'unsupported or invalid session backend binding')
+  end
+
+  def assert_session_backend_guard_preserves_binding(backend, message)
     with_workspace do |workspace|
       root = File.join(workspace, '.test-user-state')
       authority = File.join(workspace, '.test-authority')
       runner = runner_for(workspace, env: {'DEV_WORKSPACES_STATE' => root, DevSession::ENV_AUTHORITY_DIR => authority})
-      slug = '2026-11-12-pi'
+      slug = "2026-11-12-#{backend}"
       directory = WorkspaceSessionBackends.binding_directory(root, workspace)
       FileUtils.mkdir_p(directory, mode: 0700)
       path = File.join(directory, "#{slug}.json")
-      binding = {'schema' => 1, 'backend' => 'pi', 'backend_contract' => 1,
+      binding = {'schema' => 1, 'backend' => backend, 'backend_contract' => 1,
         'workspace' => workspace, 'slug' => slug, 'session_incarnation' => 'a' * 64,
         'creation_receipt_id' => 'receipt', 'revision' => 1, 'state' => 'ready',
-        'conversations' => [{'address' => 'lead', 'incarnation' => 'b' * 64, 'state' => 'ready', 'native_id' => 'pi-session'}]}
+        'conversations' => [{'address' => 'lead', 'incarnation' => 'b' * 64, 'state' => 'ready', 'native_id' => 'native-lead'}]}
       bytes = JSON.generate(binding)
       File.write(path, bytes, mode: 'w', perm: 0600)
       [-> { runner.send(:write_session_authority, slug, Object.new, state: 'ready') },
@@ -536,7 +544,7 @@ class DevSessionTest < Minitest::Test
        -> { runner.send(:with_slug_lock, slug) { flunk('legacy runtime reached') } },
        -> { runner.start(slug, as_is: true, new: false, attach: false, run_codex: false) }].each do |operation|
         error = assert_raises(DevSession::Error, &operation)
-        assert_includes(error.message, 'backend conflict')
+        assert_includes(error.message, message)
         assert_equal(bytes, File.binread(path))
         refute(File.exist?(authority))
         refute(File.exist?(File.join(workspace, 'work', slug)))

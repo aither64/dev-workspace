@@ -69,12 +69,25 @@ func TestBackendPublicationCASAndInterruptedProjection(t *testing.T) {
 	ready.Conversations = append([]BackendConversation(nil), created.Conversations...)
 	ready.State, ready.Revision = "ready", 2
 	ready.Conversations[0].State, ready.Conversations[0].NativeID = "ready", "native-lead"
+	wrongReceipt := ready
+	wrongReceipt.CreationReceiptID = "different-owner"
+	if _, err := store.CompareAndSwap(ctx, 1, wrongReceipt); !errors.Is(err, agentbackend.ErrBindingConflict) {
+		t.Fatalf("CAS replaced the creation receipt: %v", err)
+	}
 	committed, err := store.CompareAndSwap(ctx, 1, ready)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if committed.Conversations[1].State != "creating" {
 		t.Fatal("root readiness invented a ready member")
+	}
+	added := committed
+	added.Conversations = append(append([]BackendConversation(nil), committed.Conversations...),
+		BackendConversation{Address: "implementer3", Incarnation: strings.Repeat("d", 64), State: "creating"})
+	added.Revision++
+	added.CreationReceiptID = "different-owner"
+	if _, err := store.AppendReserved(ctx, committed.Revision, added); !errors.Is(err, agentbackend.ErrBindingConflict) {
+		t.Fatalf("Add replaced the creation receipt: %v", err)
 	}
 	// Simulate the crash boundary after binding publication and before live
 	// projection. The mismatch must keep dispatch held after reopening stores.
@@ -107,6 +120,55 @@ func TestBackendPublicationCASAndInterruptedProjection(t *testing.T) {
 	stale.Generation = strings.Repeat("f", 64)
 	if err := PublishPiRuntimeAuthority(authorityDirectory, reopened, stale); !errors.Is(err, agentbackend.ErrBindingConflict) {
 		t.Fatalf("generation silently replaced: %v", err)
+	}
+}
+
+func TestRetainedSnajpagentBindingPublicationIsHeld(t *testing.T) {
+	ctx := context.Background()
+	store := BackendBindingStore{Root: t.TempDir(), Workspace: "/srv/workspace"}
+	pi := backendBindingFixture()
+	snajpagent := pi
+	snajpagent.Backend = "snajpagent"
+	reserved := snajpagent
+	reserved.State = "creating"
+	reserved.Conversations = append([]BackendConversation(nil), reserved.Conversations...)
+	for i := range reserved.Conversations {
+		reserved.Conversations[i].State, reserved.Conversations[i].NativeID = "creating", ""
+	}
+	if _, err := store.Create(ctx, reserved); !errors.Is(err, agentbackend.ErrUnsupportedBinding) {
+		t.Fatalf("Create admitted the new kind: %v", err)
+	}
+	next := snajpagent
+	next.Revision++
+	if _, err := store.CompareAndSwap(ctx, snajpagent.Revision, next); !errors.Is(err, agentbackend.ErrUnsupportedBinding) {
+		t.Fatalf("CAS admitted the new kind: %v", err)
+	}
+	next.Conversations = append(append([]BackendConversation(nil), next.Conversations...),
+		BackendConversation{Address: "implementer3", Incarnation: strings.Repeat("d", 64), State: "creating"})
+	if _, err := store.AppendReserved(ctx, snajpagent.Revision, next); !errors.Is(err, agentbackend.ErrUnsupportedBinding) {
+		t.Fatalf("Add admitted the new kind: %v", err)
+	}
+	entries, err := os.ReadDir(store.Root)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("unsupported authoring wrote state: %v, %v", entries, err)
+	}
+
+	backendWrite(t, backendBindingPath(store.Root), backendJSON(t, snajpagent))
+	next.Backend = pi.Backend
+	if _, err := store.AppendReserved(ctx, snajpagent.Revision, next); !errors.Is(err, agentbackend.ErrUnsupportedBinding) {
+		t.Fatalf("Add treated an existing snajpagent binding as Pi: %v", err)
+	}
+	next.Conversations = pi.Conversations
+	if _, err := store.CompareAndSwap(ctx, snajpagent.Revision, next); !errors.Is(err, agentbackend.ErrUnsupportedBinding) {
+		t.Fatalf("CAS treated an existing snajpagent binding as Pi: %v", err)
+	}
+	reserved.Backend = pi.Backend
+	if _, err := store.Create(ctx, reserved); !errors.Is(err, agentbackend.ErrUnsupportedBinding) {
+		t.Fatalf("Create treated an existing snajpagent binding as Pi: %v", err)
+	}
+	loaded, err := store.LoadRetained(snajpagent.Slug)
+	if err != nil || !reflect.DeepEqual(loaded, snajpagent) {
+		t.Fatalf("publication changed retained evidence: %#v, %v", loaded, err)
 	}
 }
 

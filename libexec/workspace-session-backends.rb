@@ -83,6 +83,16 @@ module WorkspaceSessionBackends
   end
 
   def binding(root, workspace, slug)
+    read_binding(root, workspace, slug, retained: false)
+  end
+
+  # The passive reader also understands retained snajpagent identity.
+  # Existing Pi, legacy-writer and package paths continue to use binding.
+  def retained_binding(root, workspace, slug)
+    read_binding(root, workspace, slug, retained: true)
+  end
+
+  def read_binding(root, workspace, slug, retained:)
     raise Error, 'invalid backend scope' unless scalar?(slug) && SLUG.match?(slug) &&
       scalar?(workspace) && Pathname.new(workspace).absolute? && File.expand_path(workspace) == workspace
     directory = binding_directory(root, workspace)
@@ -92,7 +102,8 @@ module WorkspaceSessionBackends
     return nil unless present?(path)
     value = read!(path)
     unless value.keys.sort == BINDING_KEYS.sort && value['schema'].is_a?(Integer) && value['schema'] == 1 &&
-      value['backend'] == 'pi' && value['backend_contract'].is_a?(Integer) && value['backend_contract'] == 1 &&
+      (value['backend'] == 'pi' || retained && value['backend'] == 'snajpagent') &&
+      value['backend_contract'].is_a?(Integer) && value['backend_contract'] == 1 &&
       value['workspace'] == workspace && value['slug'] == slug && hex?(value['session_incarnation']) &&
       scalar?(value['creation_receipt_id']) && value['revision'].is_a?(Integer) && value['revision'].between?(1, 2**64 - 1) &&
       %w[creating ready].include?(value['state']) && value['conversations'].is_a?(Array) && !value['conversations'].empty?
@@ -116,6 +127,7 @@ module WorkspaceSessionBackends
     end
     value
   end
+  private_class_method :read_binding
 
   def binding_slugs(root, workspace)
     directory = binding_directory(root, workspace)

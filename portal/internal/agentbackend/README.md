@@ -240,6 +240,12 @@ The adjacent `session` package owns the read APIs:
   `<UserStateRoot>/session-backends/<full lowercase workspace SHA256>/<slug>.json`.
   The hash covers the canonical workspace's UTF-8 bytes. The durable binding
   selects Pi even when runtime files are absent.
+- `BackendBindingStore.LoadRetained` and Ruby's
+  `WorkspaceSessionBackends.retained_binding` also read explicit
+  `"backend": "snajpagent"` with integer `"backend_contract": 1` from that
+  same schema and path. The stable session and member incarnations, opaque
+  native IDs, revision, and creation receipt ID have the same envelope as
+  Pi. The retained read works after the supervisor or its authority is gone.
 - `LoadPiRuntimeAuthority` reads Pi projection schema 2 from the existing
   `<AuthorityDir>/<slug>.json`. `ValidateBinding` checks the durable tuple and
   revision. A live projection is derived evidence, not the backend selector.
@@ -279,6 +285,22 @@ this boundary. Run its disposable fixtures from the repository Nix environment:
 nix develop --command go -C portal test -mod=readonly \
   ./internal/agentbackend ./internal/session
 ```
+
+Existing selectors, Pi lifecycle readers, and writers use the Pi-only binding
+decoder. They hold snajpagent records even when the passive reader accepts
+them. The binding's kind, contract, session incarnation and exact creation
+receipt remain fixed across CAS and Add. Predecessors with the shared binding
+guard refuse the explicit kind before Codex creation or attach and during the
+registered workspace's package inventory. No package capability is advertised
+for snajpagent retained recovery at this stage.
+
+Before enabling snajpagent binding publication, the owning lifecycle and
+supervisor paths must verify exact receipt and runtime ownership. Package
+transitions need a target capability for preserving those records and a
+compatible recovery package. Keep retained snajpagent state discoverable
+through archive and removal recovery. The existing inventory uses the current
+workspace registry. Fence unregister while those dependencies remain, or
+preserve their inventory independently of the registry.
 
 The host/CLI guard continuation reads the same durable binding namespace through
 `libexec/workspace-session-backends.rb`. Legacy writers, lifecycle commands and
