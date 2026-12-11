@@ -617,3 +617,58 @@ test("shipped goal markup keeps one row on desktop/touch and supports keyboard f
     }
   } finally { await browser.close(); }
 });
+
+test("goal detail metrics separate label/value rows and wrap on small screens", {skip: !baseURL}, async () => {
+  const {chromium, expect} = require("@playwright/test");
+  const browser = await chromium.launch({headless: true, channel: "chromium"});
+  try {
+    for (const width of [1100, 320]) {
+      const context = await browser.newContext({ignoreHTTPSErrors: true, viewport: {width, height: 900}});
+      const page = await context.newPage();
+      await page.route("**/static/app.js?*", route => route.fulfill({contentType: "text/javascript", body: ""}));
+      await page.goto(`${baseURL}/goal-fixture/?capable=true`);
+      await page.evaluate(async () => {
+        const {mountGoalView} = await import("/static/goal-ui.js?v=3");
+        window.metricView = mountGoalView({document, isCurrent: () => true});
+      });
+      for (const [name, value] of [["normal", goal({tokenBudget: 5000})], ["long", goal({status: "budgetLimited",
+        tokenBudget: Number.MAX_SAFE_INTEGER, tokensUsed: Number.MAX_SAFE_INTEGER, timeUsedSeconds: Number.MAX_SAFE_INTEGER})]]) {
+        await page.evaluate(value => window.metricView.apply({snapshot: {threadId: "thread-1", goal: value}}), value);
+        const weights = await page.evaluate(() => Object.fromEntries(["#goal-strip", "#goal-summary", ".transcript"].map(selector =>
+          [selector, getComputedStyle(document.querySelector(selector)).fontWeight])));
+        assert.equal(weights["#goal-strip"], "400"); assert.equal(weights["#goal-summary"], "400");
+        assert.equal(weights["#goal-summary"], weights[".transcript"], "goal objective matches ordinary transcript weight");
+        if (!await page.locator("#goal-dialog").isVisible()) await page.locator("#goal-strip").click();
+        await expect(page.locator("#goal-details dt")).toHaveText(["Status", "Token usage", "Token budget", "Time spent"]);
+        await expect(page.locator("#goal-tokens")).toHaveText(`${value.tokensUsed.toLocaleString()} tokens used`);
+        await expect(page.locator("#goal-budget")).toHaveText(`${value.tokenBudget.toLocaleString()} tokens`);
+        await expect(page.locator("#goal-time")).toHaveText(`${Math.floor(value.timeUsedSeconds).toLocaleString()} seconds`);
+        const layout = await page.locator("#goal-details").evaluate(list => {
+          const box = node => {const r = node.getBoundingClientRect(); return {x:r.x, y:r.y, right:r.right, bottom:r.bottom, height:r.height};};
+          return {rows: [...list.children].map(row => ({row:box(row), label:box(row.querySelector("dt")), value:box(row.querySelector("dd"))})),
+            lineHeight:parseFloat(getComputedStyle(list.querySelector("dd")).lineHeight),
+            overflow:list.scrollWidth > list.clientWidth || list.closest("dialog").scrollWidth > list.closest("dialog").clientWidth};
+        });
+        assert.equal(layout.rows.length, 4); assert.equal(layout.overflow, false);
+        for (const [index, row] of layout.rows.entries()) {
+          if (index) assert(row.row.y >= layout.rows[index-1].row.bottom, "metric rows remain distinct");
+          assert(row.label.x >= row.row.x && row.value.right <= row.row.right + 1, "metric contents fit their row");
+          if (width > 480) {
+            assert(Math.abs(row.label.y-row.value.y) < 1, "desktop labels and values share a baseline");
+            assert(row.value.x >= row.label.right + 8, "desktop label/value columns have a gap");
+            assert(Math.abs(row.value.x-layout.rows[0].value.x) < 1, "desktop values share an aligned column");
+          } else {
+            assert(row.value.y >= row.label.bottom + 3, "mobile values sit below their labels");
+            assert(Math.abs(row.value.x-row.label.x) < 1, "mobile label/value left edges align");
+          }
+        }
+        if (width === 320 && name === "long") assert(layout.rows.some(row => row.value.height > layout.rows[0].label.height * 1.5), "long numeric values wrap");
+        console.log(`Goal metrics ${width}px ${name}: ${JSON.stringify(layout.rows)}`);
+      }
+      await page.evaluate(() => window.metricView.apply({snapshot: {threadId: "thread-1", goal: null}}));
+      await expect(page.locator("#goal-details")).toBeHidden();
+      await expect(page.locator("#goal-strip")).toBeHidden();
+      await context.close();
+    }
+  } finally { await browser.close(); }
+});
