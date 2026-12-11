@@ -5408,7 +5408,7 @@ module DevSession
 	  binding['direct_team'] = direct_team if direct_team
       if path_exists?(path)
         unless read_private_json_object(
-          path, 'creation request binding', max_size: 16 * 1024, mode: 0o600
+          path, 'creation request binding', max_size: 12 * MAX_MESSAGE_BYTES + 16_384, mode: 0o600
         ) == binding
           raise Error, 'creation receipt does not match the recorded CLI request'
         end

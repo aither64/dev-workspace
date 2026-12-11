@@ -108,6 +108,13 @@ class DevSessionTest < Minitest::Test
       with_workspace do |workspace|
         slug = '2026-09-22-portal-provider'
         preset = recovery_direct_team_preset
+        # Large saved instructions exercise retry against a full team snapshot.
+        2.times do |i|
+          member = preset.fetch('members').last.merge('address' => "implementer#{i + 1}")
+          preset.fetch('members') << member
+          preset.fetch('roles') << member.fetch('address')
+        end
+        preset.fetch('members').each { |member| member['instructions'] = 'x' * 4096 }
         scenario = DirectCreationScenario.new
         runner = direct_creation_runner(workspace, scenario)
         selections = []
