@@ -1,0 +1,53 @@
+# Admitted snajpagent lead creation
+
+This controller continues one accepted lead-only New operation. The caller
+holds the existing shared workspace transition lock and exclusive destination
+creation and runtime locks throughout each continuation or publication.
+Supply the exact accepted receipt projection and an admission callback that
+rechecks the workspace registration and immutable accepted receipt under those
+locks. The caller provisions the private instance and worker paths, accepted
+provider configuration and verified package GC root before calling the
+controller. No input text or credential material belongs in the projection.
+
+The continuation lives under the private user-state workspace namespace at
+`snajpagent/<workspace-key>/creation/<slug>.json`. Its immutable specification
+binds the receipt, session and lead incarnations, initial input operation ID,
+host and worker requests, accepted config digest and owned paths. The slug
+locator is independent of request and instance IDs. Changed values therefore
+conflict with the original operation. A pre-existing binding without a
+matching continuation holds creation.
+
+| Checkpoint | Retained evidence and next authorized action |
+| --- | --- |
+| Accepted | Freeze the specification and reserve the lead slot at binding revision 1. Stage the host descriptor. |
+| Host issued | Retain the exact host request and digest before the first start. A retry only inspects that request. |
+| Host running | Retain the exact boot, invocation, cgroup and main PID. Require authenticated supervisor readiness for that same invocation. |
+| Host ready | Retain the exact supervisor observation, including its process start tick. Stage the lead request. |
+| Worker issued | Retain the exact worker request and digest before the first start. A retry only inspects that request over the same supervisor. |
+| Lead proved | Retain the exact native owner and pin its session ID in the creating binding at revision 2. |
+| Input proved | An explicit `PublishReady` call must first verify committed admission of the original initial input operation for the exact lead and owner generation. Persist that proof before advancing the binding to ready at revision 3. |
+
+The initial-input verifier receives the admitted operation ID, conversation
+and full owner identity. It uses the original browser and native IDs and
+verifies the exact rendered wire payload from the accepted receipt. The
+controller requires and retains a committed `input_received` receipt for
+that operation. Dispatch belongs to the caller's separate input path.
+The controller does not change manifests or arm a goal.
+
+Both native sends follow synced issuance checkpoints. If the controller
+stops after the checkpoint and before an observable submission, the retry
+holds when inspection finds no matching outcome. It needs a separate
+recovery decision before any new send. An unknown response, missing receipt
+or changed supervisor never authorizes a duplicate effect. A warm or cold
+retry can advance only on the exact host and worker records. `Inspect` only
+reads the continuation and binding. A returned ready phase describes retained
+creation evidence and makes no live owner claim.
+
+The host and worker method sets compose the installed host adapter and
+supervisor protocol. The worker client is injected while that independent
+wire package lands. Source checks use private temporary directories, the
+real binding store and fake host and worker replies.
+
+```sh
+nix develop --offline --command go -C portal test -mod=readonly ./internal/snajpruntime/sessionlaunch
+```
