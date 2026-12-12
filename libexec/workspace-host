@@ -260,8 +260,9 @@ module DevWorkspaceHost
       }
       updated = entries.reject { |entry| entry.fetch('name') == name } << replacement
       validate_entries!(updated)
-      write(updated.sort_by { |entry| entry.fetch('name') })
-      @entries = updated.sort_by { |entry| entry.fetch('name') }
+      updated.sort_by! { |entry| entry.fetch('name') }
+      write(updated) { |temporary| yield temporary, updated if block_given? }
+      @entries = updated
       replacement
     rescue Errno::ENOENT, Errno::EACCES => e
       raise Error, "cannot register workspace: #{e.message}"
@@ -361,6 +362,7 @@ module DevWorkspaceHost
           file.flush
           file.fsync
         end
+        yield temporary if block_given?
         File.rename(temporary, path)
         File.open(directory, File::RDONLY) { |handle| handle.fsync }
       ensure
@@ -533,8 +535,9 @@ module DevWorkspaceHost
         operation: 'workspace register'
       )
 
-      if File.exist?(@profile)
-        require_registration_reconciliation!
+      profile = profile_link_token
+      if File.exist?(@profile) || File.symlink?(@profile)
+        require_registration_reconciliation!(token: profile)
         require_compatible_development_cluster_helpers!(package_root)
         require_compatible_runtime_authorities!(package_root)
         require_compatible_session_backends!(package_root)
@@ -543,12 +546,15 @@ module DevWorkspaceHost
         coordination_store.require_compatible!(package_root)
       end
 
+      original = registration_inventory_identity(@config) if profile
       entry = registry.register(
         name: argv.fetch(0), root: argv.fetch(1), hostname:,
         aliases:, replace: options.fetch(:replace)
-      )
-      if File.exist?(@profile)
-        @registration_reconciliation = profile_link_token
+      ) do |temporary, entries|
+        require_prospective_registration_inventory!(temporary, entries, profile, original) if profile
+      end
+      if profile
+        @registration_reconciliation = profile
         activate_installed(File.join(@profile, 'bin/workspace-host'))
       end
       @out.puts "registered #{entry.fetch('name')}: https://#{entry.fetch('hostname')}/"
@@ -563,9 +569,9 @@ module DevWorkspaceHost
       selected_registry = registry
       entry = selected_registry.find(name)
       raise Error, "workspace is not registered: #{name}" unless entry
+      require_no_retained_snajpagent!([entry], unregister: true)
       require_no_unfinished_lifecycle_operations!([entry], operation: 'workspace unregister')
       require_no_development_cluster_state!([entry], operation: 'workspace unregister')
-      require_no_retained_snajpagent_for_unregister!(entry)
       require_no_pending_provider!([entry])
       blockers = coordination_store.read['owners'].values.select { |owner| owner['workspace'] == entry['root'] }.flat_map { |owner| coordination_store.session_blockers(entry['root'], owner['slug']) }
       raise Error, "workspace unregister has coordination blockers: #{blockers.join(', ')}" unless blockers.empty?
@@ -630,20 +636,21 @@ module DevWorkspaceHost
       @out.puts "unregistered #{name}"
     end
 
-    def require_no_retained_snajpagent_for_unregister!(entry)
-      WorkspaceSessionBackends.require_no_retained_snajpagent!(@state, entry.fetch('root'))
-    rescue WorkspaceSessionBackends::Error => e
-      raise Error, "workspace unregister is blocked by #{e.message}"
-    end
-
     def switch(argv, from_candidate: false)
+      @first_activation_hop = from_candidate && selected_activation_transition_contract == :pre_fd
       prepared = prepare_profile(argv, from_candidate:)
+      if @first_activation_hop
+        if coordination_machine_policy.profile_resource && !@env['DEV_WORKSPACE_CLAIM_ID']
+          raise Error, first_activation_hop_error
+        end
+        require_coordination_profile_claim!(prepared.fetch('candidatePackage'))
+      end
       if coordination_machine_policy.profile_resource && !@env['DEV_WORKSPACE_CLAIM_ID']
         raise Error, 'profile activation requires a held machine claim through coordination acquire' if claim_workflow_selected?
         return coordinated_profile_switch(prepared, from_candidate:)
       end
       admission = require_profile_transition_sessions!(prepared.fetch('candidatePackage'), maintenance_target: prepared.fetch('maintenanceTarget'))
-      return if !admission.fetch(:preserved) && start_maintenance_switch(prepared)
+      return if !@first_activation_hop && !admission.fetch(:preserved) && start_maintenance_switch(prepared)
       activation = nil
       action = lambda do
         unless prepared.fetch('profileToken') == profile_link_token
@@ -661,6 +668,8 @@ module DevWorkspaceHost
         end
       end
       complete_candidate_activation(activation)
+    ensure
+      @first_activation_hop = nil
     end
 
     def prepare_profile(argv, from_candidate: false)
@@ -701,9 +710,15 @@ module DevWorkspaceHost
       coordination_store.require_compatible!(candidate)
       candidate_codex = File.realpath(codex_for_package(candidate))
       current_codex = File.realpath(active_codex)
-      coordination_check_codex(candidate_host, current_codex)
-      if candidate_codex != current_codex
-        coordination_check_codex(candidate_host, candidate_codex)
+      [current_codex, candidate_codex].uniq.each do |codex|
+        if @first_activation_hop
+          # The exact direct candidate owns this one synchronous upgrade.
+          raise Error, first_activation_hop_error unless from_candidate && selected_activation_transition_contract == :pre_fd
+
+          check_first_activation_codex(codex)
+        else
+          coordination_check_codex(candidate_host, codex)
+        end
       end
 
       selected_maintenance = maintenance_startup_selection
@@ -728,7 +743,11 @@ module DevWorkspaceHost
        'registryDigest' => WorkspaceCoordination.digest(registry.entries),
        'plansDigest' => WorkspaceCoordination.digest(candidate_plans.map { |entry, plan| [entry, plan.digest] }),
        'candidateCodex' => candidate_codex}
-      require_maintenance_held_target!(candidate) if !admission.fetch(:preserved) && maintenance_switch_required?(prepared)
+      if @first_activation_hop
+        require_direct_first_activation!(candidate, current_codex, candidate_codex, candidate_plans, prepared:)
+      elsif !admission.fetch(:preserved) && maintenance_switch_required?(prepared)
+        require_maintenance_held_target!(candidate)
+      end
       prepared
     end
 
@@ -756,17 +775,99 @@ module DevWorkspaceHost
              prepared.fetch('plansDigest') == WorkspaceCoordination.digest(candidate_plans.map { |entry, plan| [entry, plan.digest] })
         raise Error, 'candidate registration changed during preparation; prepare again'
       end
-      require_maintenance_held_target!(candidate) if !admission.fetch(:preserved) && (@maintenance_operation || maintenance_switch_required?(prepared))
+      if @first_activation_hop
+        require_direct_first_activation!(candidate, current_codex, candidate_codex, candidate_plans, prepared:)
+      elsif selected_activation_transition_contract == :pre_fd && activation_transition_contract(candidate) == :compatible
+        raise Error, first_activation_candidate_instruction
+      elsif !admission.fetch(:preserved) && (@maintenance_operation || maintenance_switch_required?(prepared))
+        require_maintenance_held_target!(candidate)
+      end
       [candidate_codex, current_codex, candidate_plans]
     end
 
+    def check_first_activation_codex(codex)
+      old_out, old_err = @out, @err
+      log = WorkspaceCoordination::Command::Log.new
+      stream = Object.new
+      stream.define_singleton_method(:write) do |bytes|
+        log.append('probe', bytes) unless bytes.empty?
+        bytes.bytesize
+      end
+      @out = @err = stream
+      check_codex(codex)
+    rescue Error
+      raise Error, 'candidate Codex compatibility check failed'
+    ensure
+      @out, @err = old_out, old_err
+      @err.write(log.bytes) if log
+    end
+
+    def first_activation_candidate_instruction
+      'The selected workspace package cannot pass the activation lock. ' \
+        'For a supported first upgrade, run switch --from-candidate from the exact candidate package.'
+    end
+
+    def first_activation_hop_error
+      'This upgrade requires a direct candidate switch with unchanged Codex registration, no Codex restart and no maintenance handoff.'
+    end
+
+    def selected_activation_transition_contract
+      stat = File.lstat(@profile)
+      return :unknown unless stat.symlink?
+
+      activation_transition_contract(File.realpath(@profile))
+    rescue Errno::ENOENT
+      File.symlink?(@profile) ? :unknown : :first_install
+    rescue SystemCallError
+      :unknown
+    end
+
+    def activation_transition_contract(package)
+      path = File.join(package, 'share/workspace-portal/runtime-contract.json')
+      return :unknown if File.symlink?(path) || !File.file?(path)
+
+      contract = parse_strict_json_object(File.binread(path, 64 * 1024 + 1), 'activation lock contract', 64 * 1024)
+      capability = contract['activationTransitionFD']
+      return :compatible if capability.is_a?(Integer) && capability == 1
+
+      live_switch = contract['livePackageSwitchPolicy']
+      return :pre_fd if !contract.key?('activationTransitionFD') && live_switch.is_a?(Integer) &&
+                        live_switch == RUNTIME_CONTRACT.fetch('livePackageSwitchPolicy')
+
+      :unknown
+    rescue Error, SystemCallError
+      :unknown
+    end
+
+    def require_direct_first_activation!(candidate, current_codex, candidate_codex, plans, prepared:)
+      selected = preselection_session_package
+      startup = maintenance_startup_selection
+      unless @first_activation_hop && candidate == File.realpath(package_root) && !profile_selects_package?(candidate) &&
+             selected_activation_transition_contract == :pre_fd && activation_transition_contract(candidate) == :compatible &&
+             !@coordination_attempt && !@env['DEV_WORKSPACE_COORDINATION_ATTEMPT'] &&
+             !@maintenance_operation && !@env['DEV_WORKSPACE_MAINTENANCE_ACTIVATION'] && !startup.fetch('pending') &&
+             startup.fetch('enabled') == prepared.fetch('maintenanceTarget') &&
+             prepared.fetch('sourcePackage') == selected && prepared.fetch('profileToken') == profile_link_token &&
+             prepared.fetch('sourceIdentity') == coordination_source_identity(prepared.fetch('source')) &&
+             prepared.fetch('registryDigest') == WorkspaceCoordination.digest(registry.entries) &&
+             current_codex == candidate_codex &&
+             !codex_restart_required?(plans, candidate_codex, package: candidate, predecessor: selected)
+        raise Error, first_activation_hop_error
+      end
+    end
+
     def activate_candidate(candidate, from_candidate: false, prepared:)
+      require_available_pending_codex_update!
       candidate_host = File.join(candidate, 'bin/workspace-host')
       candidate_codex, current_codex, candidate_plans = validate_candidate_preparation!(candidate, prepared:)
+      expected_pending = pending_codex_target(candidate, candidate_codex, candidate_plans)
+      maintenance_target = prepared.fetch('maintenanceTarget', maintenance_registration_target)
       predecessor_package = preselection_session_package
       restart_required = codex_restart_required?(
         candidate_plans, candidate_codex, package: candidate, predecessor: predecessor_package
       )
+      raise Error, first_activation_hop_error if @first_activation_hop && restart_required
+
       quiesced = []
       drained = []
       if @maintenance_drained
@@ -790,6 +891,7 @@ module DevWorkspaceHost
       begin
         stop_auto_archive_services
         write_pending_codex_update(candidate, candidate_codex, candidate_plans)
+        pending_identity = pending_codex_file_identity(File.lstat(pending_codex_file))
         if @maintenance_operation || prepared.fetch('maintenanceTarget', false) != maintenance_startup_selection.fetch('enabled')
           maintenance_startup_request('startup-stage', prepared)
         end
@@ -803,7 +905,9 @@ module DevWorkspaceHost
         # The target's activation may verify the claim through native. Start
         # only its granted native services first, with all portal work held.
         start_maintenance_native(candidate_plans) if @maintenance_drained
+        require_exact_pending_codex_update!(expected_pending, identity: pending_identity)
         activate_installed(candidate_host)
+        custody = lock_pending_codex_update!(expected_pending, identity: pending_identity)
       rescue StandardError => transition_error
         if profile_selects_package?(candidate)
           # The selected generation, its retained roots, and the pending JSON
@@ -817,7 +921,16 @@ module DevWorkspaceHost
                 "#{transition_error.message}"
         end
         errors = []
-        capture_recovery_error(errors, 'failed to clear pending Codex update') { clear_pending_codex_update }
+        if pending_identity
+          capture_recovery_error(errors, 'failed to clear pending Codex update') do
+            provisional = lock_pending_codex_update!(expected_pending, identity: pending_identity)
+            begin
+              clear_pending_codex_update!
+            ensure
+              provisional.first.close
+            end
+          end
+        end
         transition_error = Error.new(([transition_error.message] + errors).join('; ')) unless errors.empty?
         begin
           reraise_after_terminal_restoration(transition_error, quiesced, package: predecessor_package)
@@ -826,22 +939,40 @@ module DevWorkspaceHost
         end
       end
       {'candidate' => candidate, 'plans' => candidate_plans, 'codex' => candidate_codex,
-       'profileToken' => profile_link_token, 'pending' => pending_codex_update,
-       'quiesced' => quiesced, 'restartRequired' => restart_required}
+       'profileToken' => profile_link_token, 'pending' => expected_pending, 'pendingCustody' => custody,
+       'maintenanceTarget' => maintenance_target, 'quiesced' => quiesced, 'restartRequired' => restart_required}
     end
 
     def complete_candidate_activation(activation)
       candidate, candidate_plans, candidate_codex = activation.values_at('candidate', 'plans', 'codex')
+      pending, custody, maintenance_target = activation.values_at('pending', 'pendingCustody', 'maintenanceTarget')
+      raise Error, pending_codex_target_changed unless pending && custody
+
       wait_for_codex_sockets
-      verify_registration_semantics!(candidate_plans, candidate_codex)
       with_transition_lock do
-        require_compatible_session_backends!(candidate)
         require_coordination_profile_claim!(candidate) if @coordination_attempt || @env['DEV_WORKSPACE_CLAIM_ID']
-        unless profile_link_token == activation.fetch('profileToken') && File.realpath(@profile) == candidate &&
-               (pending_codex_update.nil? || pending_codex_update == activation.fetch('pending'))
+        unless profile_link_token == activation.fetch('profileToken') && profile_selects_package?(candidate)
           raise Error, 'workspace activation completion was superseded; retain the selected generation recovery'
         end
+        require_exact_pending_codex_update!(pending, custody:)
+        raise Error, pending_codex_target_changed unless candidate_plans.map(&:first) == registry.entries.sort_by { |entry| entry.fetch('name') }
+
+        require_current_pending_codex_plans!(pending, candidate, candidate_codex, maintenance_target:)
+        verify_registration_semantics!(candidate_plans, candidate_codex)
+        require_no_retained_snajpagent!(registry.entries, reconcile: true)
+        require_compatible_session_backends!(candidate)
         startup = maintenance_startup_selection
+        actual_maintenance_target = startup.fetch('pending') ? startup.fetch('targetEnabled') : startup.fetch('enabled')
+        raise Error, pending_codex_target_changed unless actual_maintenance_target == maintenance_target
+
+        destination = if @maintenance_operation
+                        operation = maintenance_control({'action' => 'inspect', 'operationId' => @maintenance_operation}).fetch('operation')
+                        operation.fetch('services').map do |source|
+                          state = portal_service_state(source.fetch('unit'))
+                          raise Error, 'destination native service is not active' unless state.fetch('ActiveState') == 'active'
+                          {'workspace' => source.fetch('workspace'), 'unit' => source.fetch('unit'), 'pid' => Integer(state.fetch('MainPID'))}
+                        end
+                      end
         if startup.fetch('pending')
           unless @maintenance_operation
             require_startup_only!(startup.fetch('operationId'))
@@ -851,18 +982,12 @@ module DevWorkspaceHost
                                           'startup' => {'authorizedProfileToken' => profile_link_token}})
           raise Error, 'startup invocation readiness remains unproved' unless response.fetch('status') == 'startup-reconciled'
           configure_auto_archive_services(package: candidate) unless @maintenance_operation
-          clear_pending_codex_update
+          retire_pending_codex_update!(pending, token: activation.fetch('profileToken'), custody:, maintenance_target:)
           maintenance_control({'action' => 'startup-finish', 'operationId' => startup.fetch('operationId'),
                                'startup' => {'candidatePackage' => candidate, 'authorizedProfileToken' => profile_link_token}})
         end
-        clear_pending_codex_update unless startup.fetch('pending')
-        if @maintenance_operation
-          operation = maintenance_control({'action' => 'inspect', 'operationId' => @maintenance_operation}).fetch('operation')
-          destination = operation.fetch('services').map do |source|
-            state = portal_service_state(source.fetch('unit'))
-            raise Error, 'destination native service is not active' unless state.fetch('ActiveState') == 'active'
-            {'workspace' => source.fetch('workspace'), 'unit' => source.fetch('unit'), 'pid' => Integer(state.fetch('MainPID'))}
-          end
+        retire_pending_codex_update!(pending, token: activation.fetch('profileToken'), custody:, maintenance_target:) unless startup.fetch('pending')
+        if destination
           maintenance_control({'action' => 'destination-ready', 'operationId' => @maintenance_operation,
                                'operation' => {'services' => destination}})
         end
@@ -875,6 +1000,8 @@ module DevWorkspaceHost
         end
       end
       @out.puts "workspace package: #{candidate}"
+    ensure
+      custody&.first&.close
     end
 
     # Candidate recovery for removed modern archives and exact old no-sidecar
@@ -1305,6 +1432,7 @@ module DevWorkspaceHost
       effects_started = false
       raise Error, 'workspace activation takes no arguments' unless argv.empty?
 
+      require_current_package_generation!
       admission = require_profile_transition_sessions!(package_root, selected: true)
       require_compatible_development_cluster_helpers!(package_root)
       require_compatible_runtime_authorities!(package_root)
@@ -1318,6 +1446,11 @@ module DevWorkspaceHost
         require_registration_reconciliation!(token: @env['DEV_WORKSPACE_REGISTRATION_TOKEN'])
       else
         require_coordination_profile_claim!(package_root)
+        @selected_switch_pending = pending_codex_update
+        raise Error, pending_codex_target_changed unless @selected_switch_pending
+
+        require_available_pending_codex_update!
+        require_current_pending_codex_plans!(@selected_switch_pending, File.realpath(package_root), File.realpath(@system_codex))
       end
       # The stable dispatcher invokes this method from the selected candidate.
       # Relink package-specific commands and skills here so a successful switch
@@ -1358,6 +1491,8 @@ module DevWorkspaceHost
       raise primary_error if recovery_errors.empty?
 
       raise Error, ([primary_error.message] + recovery_errors).join('; ')
+    ensure
+      @selected_switch_pending = nil
     end
 
     def activate_installed(command)
@@ -1367,7 +1502,10 @@ module DevWorkspaceHost
       environment['DEV_WORKSPACE_MAINTENANCE_ACTIVATION'] = @maintenance_operation if @maintenance_operation
       startup = maintenance_startup_selection
       environment['DEV_WORKSPACE_MAINTENANCE_ACTIVATION'] = startup.fetch('operationId') if startup.fetch('pending')
-      system_env!(environment, command, '_activate')
+      transition = @inventory_transition || inherited_exclusive_transition_file
+      environment.delete('DEV_WORKSPACE_TRANSITION_LOCK_FD')
+      environment['DEV_WORKSPACE_TRANSITION_LOCK_FD'] = transition.fileno.to_s if transition
+      system_env!(environment, command, '_activate', pass_fds: [transition].compact)
     end
 
     def rollback(argv)
@@ -1425,6 +1563,7 @@ module DevWorkspaceHost
     def resume_services(argv)
       raise Error, 'resume takes no arguments' unless argv.empty?
       require_no_unfinished_lifecycle_operations!(operation: 'workspace resumption')
+      require_pending_codex_admission!(generic: true) if pending_codex_update
       coordination_store.require_compatible!(package_root)
       configure_user_services
       reconcile_codex_update(defer_busy: true)
@@ -2477,13 +2616,21 @@ module DevWorkspaceHost
               'Codex reconciliation pending record targets a different package; ' \
               'complete the selected forward package transition first'
       end
+      token = profile_link_token
       plans = registration_plans(package:)
+      expected = pending_codex_target(package, adopted, plans)
       restart_required = codex_restart_required?(plans, adopted, package:, active:)
+      if @selected_switch_pending
+        require_exact_pending_codex_update!(@selected_switch_pending)
+        raise Error, pending_codex_target_changed unless expected == @selected_switch_pending
+      elsif pending || restart_required
+        require_pending_codex_admission!(generic: true)
+      end
       unless restart_required
         plans.each do |entry, plan|
           refresh_registration_inventory(entry, plan)
         end
-        clear_pending_codex_update
+        retire_pending_codex_update!(pending, token:, current: expected) if pending && !@selected_switch_pending
         return true
       end
 
@@ -2501,7 +2648,7 @@ module DevWorkspaceHost
         begin
           reraise_after_portal_restoration(admission_error, drained)
         rescue StandardError => e
-          write_pending_codex_update(package, adopted, plans)
+          write_pending_codex_update(package, adopted, plans) unless @selected_switch_pending
           message = "Codex update is waiting for idle sessions: #{e.message}"
           if defer_busy
             @out.puts message
@@ -2512,7 +2659,7 @@ module DevWorkspaceHost
       end
 
       begin
-        write_pending_codex_update(package, adopted, plans)
+        write_pending_codex_update(package, adopted, plans) unless @selected_switch_pending
         adopt_codex(adopted)
         restart_codex_consumers
         wait_for_codex_sockets
@@ -2522,7 +2669,7 @@ module DevWorkspaceHost
         # recovery evidence. Never start an older package after a mutation.
         raise Error, "Codex reconciliation remains pending forward recovery: #{transition_error.message}"
       end
-      clear_pending_codex_update
+      retire_pending_codex_update!(expected, token:) unless @selected_switch_pending
       begin
         restore_quiesced_sessions(quiesced)
       rescue StandardError => restore_error
@@ -3294,6 +3441,7 @@ module DevWorkspaceHost
     # Pi creation. It preserves state only; the original retry still owns every
     # Start/Create/Send. Each transition/process boundary must derive it afresh.
     def require_profile_transition_sessions!(package, maintenance_target: nil, selected: false)
+      require_no_retained_snajpagent!(registry.entries, selected:)
       require_compatible_provider_state!(package)
       stopped = {}
       require_compatible_session_backends!(package, stopped_creations: stopped)
@@ -3431,6 +3579,193 @@ module DevWorkspaceHost
 
     # A read-only child of the proven executing package, never the target.
     # Keep stdout/stderr bounded and join the owned child on every exit path.
+    def require_no_retained_snajpagent!(entries, unregister: false, selected: false, reconcile: false)
+      transition = @inventory_transition || ((selected || reconcile) && inherited_exclusive_transition_file)
+      return if entries.empty? && (!(selected || reconcile) || (transition && @inventory_lock_mode != File::LOCK_SH))
+
+      if transition
+        mode = @inventory_lock_mode == File::LOCK_SH ? 'shared' : 'exclusive'
+        disposition = if mode == 'exclusive' || (!unregister && !selected && !reconcile)
+                        scan_retained_snajpagent(entries, transition, mode, unregister:)
+                      else
+                        'unknown'
+                      end
+      elsif unregister || selected || reconcile
+        disposition = 'unknown'
+      else
+        profile = profile_link_token
+        disposition = begin
+          with_transition_lock(File::LOCK_SH | File::LOCK_NB) do |held|
+            profile == profile_link_token ? scan_retained_snajpagent(entries, held, 'shared', unregister: false) : 'unknown'
+          end
+        rescue Error, SystemCallError
+          'unknown'
+        end
+      end
+      return if disposition == 'absent'
+
+      action = if reconcile
+                 'reconcile Codex'
+               elsif unregister
+                 'unregister the workspace'
+               else
+                 'switch workspace packages'
+               end
+      reason = if disposition == 'retained'
+                 'while snajpagent session data is retained.'
+               elsif reconcile
+                 'because the host could not verify the retained snajpagent state.'
+               else
+                 'because the retained snajpagent state could not be verified.'
+               end
+      raise Error, "Cannot #{action} #{reason}"
+    end
+
+    def registration_inventory_identity(path, mode: nil)
+      stat = File.lstat(path)
+      return false unless stat.file? && stat.uid == Process.euid && (stat.mode & 0o077).zero? &&
+                          (mode.nil? || (stat.mode & 0o777) == mode) && stat.size <= 1024 * 1024
+
+      bytes = File.binread(path, 1024 * 1024 + 1)
+      return false unless bytes.bytesize == stat.size
+
+      [stat.dev, stat.ino, stat.ctime, bytes]
+    rescue Errno::ENOENT
+      nil
+    rescue SystemCallError, IOError
+      false
+    end
+
+    # Registry supplied this private fsynced image after validating the add or
+    # replacement. The selected reader checks every prospective workspace.
+    def require_prospective_registration_inventory!(temporary, entries, profile, original)
+      message = 'Cannot register the workspace because the host could not verify the retained snajpagent state.'
+      transition = @inventory_transition
+      image = registration_inventory_identity(temporary, mode: 0o600)
+      unless transition && @inventory_lock_mode == File::LOCK_EX && image && original != false &&
+             registration_inventory_identity(@config) == original && profile_link_token == profile
+        raise Error, message
+      end
+
+      disposition = scan_retained_snajpagent(entries, transition, 'exclusive', unregister: false, prospective: temporary)
+      unless registration_inventory_identity(temporary, mode: 0o600) == image &&
+             registration_inventory_identity(@config) == original && profile_link_token == profile
+        raise Error, message
+      end
+      case disposition
+      when 'absent' then nil
+      when 'retained' then raise Error, 'Cannot register the workspace while snajpagent session data is retained.'
+      else raise Error, message
+      end
+    end
+
+    def scan_retained_snajpagent(entries, transition, mode, unregister:, prospective: nil)
+      return 'unknown' if entries.length > 1024
+
+      reader_package = File.realpath(package_root)
+      helper = File.join(reader_package, 'bin/workspace-portal')
+      return 'unknown' unless File.executable?(helper) && File.realpath(helper) == helper
+
+      registry_path = File.expand_path(prospective || @config)
+      full_registry = Registry.new(registry_path).entries
+      return 'unknown' unless (entries - full_registry).empty? &&
+                              (unregister || full_registry == entries)
+
+      profile = profile_link_token
+      profile_identity = if profile
+                           stat = File.lstat(@profile)
+                           [stat.dev, stat.ino, stat.ctime.to_i, stat.ctime.nsec,
+                            stat.mtime.to_i, stat.mtime.nsec, File.readlink(@profile)]
+                         elsif File.exist?(@profile) || File.symlink?(@profile)
+                           return 'unknown'
+                         end
+      deadline = retained_snajpagent_deadline
+      retained = false
+      entries.each do |entry|
+        args = [helper, 'snajpagent-runtime', 'retained-inventory',
+                '--workspace', entry.fetch('root'), '--workspace-name', entry.fetch('name'),
+                '--registry', registry_path, '--state-root', File.expand_path(@state),
+                '--package-root', reader_package, '--host-profile', File.expand_path(@profile),
+                '--transition-lock', File.expand_path(transition_lock_file), '--lock-mode', mode,
+                '--profile-identity', JSON.generate(profile_identity)]
+        result = run_retained_snajpagent_reader(args, transition, deadline)
+        return 'unknown' unless %w[absent retained].include?(result)
+
+        retained ||= result == 'retained'
+      end
+      return 'unknown' unless Registry.new(registry_path).entries == full_registry && profile_link_token == profile &&
+                              File.realpath(package_root) == reader_package
+
+      retained ? 'retained' : 'absent'
+    rescue Error, SystemCallError, IOError
+      'unknown'
+    end
+
+    def retained_snajpagent_deadline
+      Process.clock_gettime(Process::CLOCK_MONOTONIC) + 10
+    end
+
+    def run_retained_snajpagent_reader(args, transition, deadline)
+      input, output, diagnostic, child = Open3.popen3(*args, 4 => transition, pgroup: true, close_others: true)
+      input.close
+      data = +''.b
+      streams = [output, diagnostic]
+      until streams.empty?
+        remaining = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        return 'unknown' unless remaining.positive?
+
+        ready = IO.select(streams, nil, nil, remaining)
+        return 'unknown' unless ready
+
+        ready.first.each do |stream|
+          chunk = stream.read_nonblock(4096, exception: false)
+          if chunk.nil?
+            streams.delete(stream)
+          elsif chunk != :wait_readable
+            return 'unknown' if stream == diagnostic || data.bytesize + chunk.bytesize > 4096
+
+            data << chunk
+          end
+        end
+      end
+      remaining = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      return 'unknown' unless remaining.positive? && child.join(remaining) && child.value.success?
+
+      reply = parse_strict_json_object(data, 'snajpagent retained inventory', 4096)
+      retained_snajpagent_disposition(reply)
+    rescue Error, SystemCallError, IOError
+      'unknown'
+    ensure
+      if child && child.alive?
+        begin
+          Process.kill('KILL', -child.pid)
+        rescue Errno::ESRCH
+          nil
+        end
+        child.value
+      end
+      [input, output, diagnostic].compact.each { |io| io.close unless io.closed? }
+    end
+
+    def retained_snajpagent_disposition(reply)
+      return 'unknown' unless reply['version'].is_a?(Integer) && reply['version'] == 1 && reply['phases'].is_a?(Array)
+      if reply.keys.sort == %w[disposition phases version] && reply['disposition'] == 'absent' && reply['phases'].empty?
+        return 'absent'
+      end
+
+      phases = reply['phases']
+      allowed = %w[receipt-accepted preparation-reserving preparation-initializing accepted host-issued host-running
+                   host-ready worker-issued lead-proved input-proved binding-creating binding-lead binding-ready
+                   tracking-creating tracking-ready input-issued stop-retained archive-prepared archive-drained
+                   provider-pending provider-terminal]
+      if reply.keys.sort == %w[disposition phases reason version] && reply['disposition'] == 'retained' &&
+         reply['reason'] == 'retained' && !phases.empty? && phases.uniq == phases && (phases - allowed).empty?
+        return 'retained'
+      end
+
+      'unknown'
+    end
+
     def run_pi_team_preflight(roots)
       raise Error, 'invalid registered workspace preflight set' if roots.length > 1024 || roots.uniq != roots
       helper = File.join(package_root, 'bin/workspace-portal')
@@ -4005,6 +4340,7 @@ module DevWorkspaceHost
     end
 
     def write_pending_codex_update(package, codex, plans)
+      require_available_pending_codex_update!
       target = pending_codex_target(package, codex, plans)
       path = pending_codex_file
       FileUtils.mkdir_p(File.dirname(path), mode: 0o700)
@@ -4016,13 +4352,95 @@ module DevWorkspaceHost
       )
     end
 
-    def clear_pending_codex_update
-      path = pending_codex_file
-      return unless File.exist?(path) || File.symlink?(path)
+    def pending_codex_target_changed
+      'The pending target for Codex reconciliation has changed.'
+    end
 
-      require_safe_private_file!(path, 'Codex reconciliation pending record')
+    def pending_codex_file_identity(stat)
+      [stat.dev, stat.ino, stat.uid, stat.mode, stat.size, stat.ctime]
+    end
+
+    def lock_pending_codex_update!(expected, identity: nil)
+      file = File.open(pending_codex_file, File::RDONLY | File::NOFOLLOW | File::NONBLOCK)
+      file.close_on_exec = true
+      stat = file.stat
+      raise Error, pending_codex_target_changed unless stat.file? && stat.uid == Process.euid && (stat.mode & 0o777) == 0o600
+      unless file.flock(File::LOCK_EX | File::LOCK_NB)
+        raise Error, 'A workspace activation is already handling Codex reconciliation.'
+      end
+      custody = [file, identity || pending_codex_file_identity(stat)]
+      require_exact_pending_codex_update!(expected, custody:)
+      keep_open = true
+      custody
+    rescue SystemCallError
+      raise Error, pending_codex_target_changed
+    ensure
+      file&.close unless keep_open
+    end
+
+    def require_exact_pending_codex_update!(expected, custody: nil, identity: nil)
+      unless expected && pending_codex_update == expected
+        raise Error, pending_codex_target_changed
+      end
+      if custody
+        file, identity = custody
+        raise Error, pending_codex_target_changed unless pending_codex_file_identity(file.stat) == identity
+      end
+      if identity && pending_codex_file_identity(File.lstat(pending_codex_file)) != identity
+        raise Error, pending_codex_target_changed
+      end
+    rescue Error, SystemCallError, IOError
+      raise Error, pending_codex_target_changed
+    end
+
+    def require_available_pending_codex_update!
+      pending = pending_codex_update
+      return unless pending
+
+      file, = lock_pending_codex_update!(pending)
+      file.close
+    end
+
+    def require_pending_codex_admission!(generic: false)
+      require_available_pending_codex_update!
+      if generic && (maintenance_completion_held? || maintenance_startup_selection.fetch('pending'))
+        raise Error, 'held maintenance registration requires its owning maintenance recover; generic reconciliation is not admitted'
+      end
+
+      require_no_retained_snajpagent!(registry.entries, reconcile: true)
+    end
+
+    def require_current_pending_codex_plans!(expected, package, codex, maintenance_target: nil)
+      target = maintenance_target.nil? ? maintenance_registration_target : maintenance_target
+      plans = with_maintenance_registration_target(target) { registration_plans(package:) }
+      unless plans.map(&:first) == registry.entries.sort_by { |entry| entry.fetch('name') } &&
+             pending_codex_target(package, codex, plans) == expected
+        raise Error, pending_codex_target_changed
+      end
+    end
+
+    def retire_pending_codex_update!(expected, token:, current: expected, custody: nil, maintenance_target: nil)
+      require_available_pending_codex_update! unless custody
+      require_exact_pending_codex_update!(expected, custody:)
+      package, codex = current.values_at('package_root', 'codex_path')
+      unless token && profile_link_token == token && profile_selects_package?(package)
+        raise Error, pending_codex_target_changed
+      end
+      require_no_retained_snajpagent!(registry.entries, reconcile: true)
+      unless profile_link_token == token && profile_selects_package?(package) && File.realpath(active_codex) == codex
+        raise Error, pending_codex_target_changed
+      end
+      require_current_pending_codex_plans!(current, package, codex, maintenance_target:)
+      require_exact_pending_codex_update!(expected, custody:)
+      clear_pending_codex_update!
+    end
+
+    def clear_pending_codex_update!
+      path = pending_codex_file
       File.unlink(path)
       File.open(File.dirname(path), File::RDONLY) { |directory| directory.fsync }
+    rescue SystemCallError
+      raise Error, pending_codex_target_changed
     end
 
     def transition_lock_file
@@ -4035,7 +4453,13 @@ module DevWorkspaceHost
       raise Error, "workspace transition lock is a symlink: #{path}" if File.symlink?(path)
       File.open(path, File::RDWR | File::CREAT, 0o600) do |file|
         raise Error, 'workspace package transition is in progress; retry shortly' unless file.flock(mode)
-        yield file
+        previous_file, previous_mode = @inventory_transition, @inventory_lock_mode
+        @inventory_transition, @inventory_lock_mode = file, mode & ~File::LOCK_NB
+        begin
+          yield file
+        ensure
+          @inventory_transition, @inventory_lock_mode = previous_file, previous_mode
+        end
       end
     end
 
@@ -4129,6 +4553,13 @@ module DevWorkspaceHost
       parser = OptionParser.new { |opts| opts.on('--codex PATH') { |value| options[:codex] = value } }
       parser.parse!(argv)
       raise Error, 'check-codex requires --codex PATH' unless argv.empty? && options[:codex]
+      unless profile_selects_package?(package_root)
+        mode = selected_activation_transition_contract
+        raise Error, first_activation_candidate_instruction if mode == :pre_fd
+        unless %i[compatible first_install].include?(mode)
+          raise Error, 'Cannot verify whether the selected workspace package can pass the activation lock.'
+        end
+      end
       version = check_codex(options.fetch(:codex))
       @out.puts "compatible Codex: #{version}"
     end

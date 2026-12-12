@@ -629,6 +629,45 @@ recovery reconstructs its exact final journal identity through the cleanup
 owner, revalidates the saved state and finishes the ordinary receipt cleanup.
 An incomplete receipt without its journal remains a refusal.
 
+## Package changes with retained snajpagent sessions
+
+The host checks each registered workspace before package selection and checks
+the selected workspace before unregistering it. Only a verified empty native
+inventory passes this check. Managed New preparations, accepted receipts,
+tracking, launch and input evidence, Stop intents, archive drain checkpoints
+and provider operations all remain protected after a process exits. An
+unverified inventory also holds the operation. Leave the recovery files and
+their original package available. The read does not restart a session or
+complete its recovery.
+
+A compatible host passes its held exclusive transition lock to the selected
+package. The selected package checks that lock and rescans the inventory.
+While activation waits for services, it keeps the pending Codex target locked.
+If another switch or reconciliation needs that target, retry it after the current
+activation exits. Once the wait ends, the host verifies the selected profile,
+the workspace registrations and the original pending target. It checks the
+inventory again before clearing the target. If this check fails, the selected
+package and the original pending record remain available for forward recovery.
+
+The pending-only timer, resume command and maintenance startup recovery check
+the inventory before acting on a pending target. When a package is selected, the
+host checks every workspace in the proposed registry before saving a
+registration change. Rollback remains unavailable.
+
+The first upgrade from a host that cannot pass this lock requires an exact,
+supported package pair. The candidate must own a synchronous switch with the
+required machine claim, unchanged Codex registration, no Codex restart and no
+maintenance handoff. On eligible pairs the entry is
+`nix run .#workspace-host -- switch --source "$PWD" --from-candidate` from
+the reviewed composed source. A prepared artifact and a queued activation
+do not qualify for this first upgrade.
+
+Registration with `codexAutomaticGoals` requires a Codex restart when the
+workspace package changes, even with the same Codex binary and registration
+arguments. That configuration needs a separately reviewed upgrade path.
+If selection has already started, retain the selected generation and its
+pending state for forward recovery.
+
 ## Recovering a terminal Pi deletion before a package switch
 
 An unfinished deletion blocks package selection. If the selected executor cannot

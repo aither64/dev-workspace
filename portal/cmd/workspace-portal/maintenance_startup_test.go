@@ -17,9 +17,11 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/maintenance"
 	"github.com/aither64/dev-workspace/portal/internal/session"
+	portalweb "github.com/aither64/dev-workspace/portal/internal/web"
 	"github.com/coder/websocket"
 )
 
@@ -763,6 +765,13 @@ func TestStartupControlTransportHelper(t *testing.T) {
 		fmt.Fprintln(os.Stdout, `{"schema":1,"required":false,"sessions":[]}`)
 		os.Exit(0)
 	}
+	if len(args) >= 2 && slices.Equal(args[:2], []string{"snajpagent-runtime", "retained-inventory"}) {
+		if err := startupInventoryTransport(args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 	if len(args) > 0 && args[0] == "maintenance-control" {
 		args = args[1:]
 	}
@@ -771,6 +780,42 @@ func TestStartupControlTransportHelper(t *testing.T) {
 		os.Exit(1)
 	}
 	os.Exit(0)
+}
+
+// The synthetic app is outside the store. Keep the actual reader, closed
+// argv and custody checks while proving startup with this disposable app.
+func startupInventoryTransport(args []string) error {
+	options, err := parseRetainedInventory(args)
+	registry := os.Getenv("DEV_WORKSPACES_CONFIG")
+	root := filepath.Dir(registry)
+	candidate := filepath.Join(root, "candidate")
+	if err != nil || options.registry != registry || options.mode != "exclusive" ||
+		options.scope.UserStateRoot != filepath.Join(root, "state") ||
+		options.profile != filepath.Join(root, "profile") || options.profileIdentity == nil ||
+		(options.packageRoot != candidate && options.packageRoot != filepath.Join(root, "repair-executor")) {
+		return errSnajpagentInventory
+	}
+	checkRegistration := workspaceRegistrationCheck(registry)
+	if checkRegistration == nil {
+		return errSnajpagentInventory
+	}
+	lock := os.NewFile(retainedInventoryTransitionFD, "startup-inventory-transition")
+	defer lock.Close()
+	admit := func(ctx context.Context) error {
+		held, heldErr := lock.Stat()
+		named, namedErr := os.Lstat(options.lock)
+		identity, identityErr := readCommunicationProfileIdentity(options.profile)
+		selected, selectedErr := filepath.EvalSymlinks(options.profile)
+		if heldErr != nil || namedErr != nil || !held.Mode().IsRegular() || held.Mode().Perm() != 0600 ||
+			!os.SameFile(held, named) || !retainedInventoryHasLock(int(lock.Fd()), options.mode) ||
+			identityErr != nil || identity != *options.profileIdentity || selectedErr != nil || selected != candidate {
+			return errSnajpagentInventory
+		}
+		return checkRegistration(ctx, options.scope.WorkspaceName, options.scope.Workspace)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	return json.NewEncoder(os.Stdout).Encode(portalweb.ReadSnajpagentInventory(ctx, options.scope, admit))
 }
 
 func TestStartupOnlyRubyTransportNoRestartEnableAndPendingRecovery(t *testing.T) {
@@ -818,7 +863,7 @@ func TestStartupOnlyRubyTransportNoRestartEnableAndPendingRecovery(t *testing.T)
 			}
 			// The normal marker semantic comparison runs in Ruby; only registration
 			// planning/decoding are fixture-local, as in the existing host unit helpers.
-			config := map[string]any{"root": f.root, "package": f.candidate, "state": f.control.store.Root, "profile": f.control.store.Profile, "grants": f.grants, "entries": f.registry.Workspaces, "id": controlOperationID, "mode": mode}
+			config := map[string]any{"root": f.root, "package": f.candidate, "state": f.control.store.Root, "profile": f.control.store.Profile, "grants": f.grants, "id": controlOperationID, "mode": mode}
 			configPath := filepath.Join(f.root, "transport.json")
 			data, _ := json.Marshal(config)
 			if err := os.WriteFile(configPath, data, 0600); err != nil {
@@ -831,7 +876,7 @@ h=DevWorkspaceHost::Host.new(env:env,out:StringIO.new,err:StringIO.new)
 executor = c['mode']=='repair-executor' ? File.join(c.fetch('root'),'repair-executor') : c.fetch('package')
 if executor!=c.fetch('package'); FileUtils.mkdir_p(File.join(executor,'bin')); FileUtils.cp(File.join(c.fetch('package'),'bin/workspace-portal'),File.join(executor,'bin/workspace-portal'));end
 h.define_singleton_method(:package_root){ executor }
-entries=c.fetch('entries').map { |e| {'name'=>e.fetch('Name',e['name']), 'root'=>e.fetch('Root',e['root'])} }
+entries=h.send(:registry).entries
 plans=entries.zip(c.fetch('grants')).map { |entry,g| [entry,DevWorkspaceHost::RegistrationPlan.new(package_root:c.fetch('package'),argv:[],digest:g.fetch('argvDigest'),policy:1,required_native_child_threads:0,states:[])] }
 h.define_singleton_method(:registration_plans) { |**| plans }
 h.define_singleton_method(:load_registration_marker) { |e| JSON.parse(File.read(registration_marker_path(e))) }
@@ -857,7 +902,15 @@ if c['mode']=='consumed-launch'
  h.send(:maintenance_control,{'action'=>'startup-launch','operationId'=>c.fetch('id'),'pid'=>Integer(File.read(File.join(c.fetch('root'),'units',g.fetch('unit')))[/MainPID=(\d+)/,1]),'grant'=>g,'startup'=>{'candidatePackage'=>c.fetch('package'),'authorizedProfileToken'=>token}})
 end
 if %w[enable consumed-launch].include?(c['mode'])
- h.send(:complete_candidate_activation,{'candidate'=>c.fetch('package'),'plans'=>plans,'codex'=>prepared.fetch('candidateCodex'),'profileToken'=>token,'pending'=>nil,'restartRequired'=>false,'quiesced'=>[]})
+ activation=h.send(:with_transition_lock) do
+  h.send(:write_pending_codex_update,c.fetch('package'),prepared.fetch('candidateCodex'),plans)
+  pending=h.send(:pending_codex_update)
+  custody=h.send(:lock_pending_codex_update!,pending)
+  {'candidate'=>c.fetch('package'),'plans'=>plans,'codex'=>prepared.fetch('candidateCodex'),'profileToken'=>token,
+   'pending'=>pending,'pendingCustody'=>custody,'maintenanceTarget'=>true,'restartRequired'=>false,'quiesced'=>[]}
+ end
+ h.send(:complete_candidate_activation,activation)
+ raise 'pending target not retired' if h.send(:pending_codex_update)
 else
  h.send(:write_pending_codex_update,c.fetch('package'),prepared.fetch('candidateCodex'),plans) unless c['mode']=='absent-pending'
  if c['mode']=='malformed-pending';File.write(h.send(:pending_codex_file),'{not-json');end
@@ -896,10 +949,17 @@ puts JSON.generate({'mode'=>c['mode'],'startup'=>state,'effects'=>effects})
 			// A multi-workspace operator invocation needs an authoritative lookup
 			// context; the controller must not silently choose the first entry.
 			command.Dir = f.registry.Workspaces[0].Root
-			if err := os.MkdirAll(command.Dir, 0700); err != nil {
-				t.Fatal(err)
+			for _, entry := range f.registry.Workspaces {
+				if err := os.MkdirAll(entry.Root, 0700); err != nil {
+					t.Fatal(err)
+				}
 			}
-			command.Env = append(os.Environ(), "STARTUP_CONTROL_TRANSPORT_HELPER=1")
+			// The disposable registry and working directory supply authority.
+			// Remove any identity inherited from the invoking development session.
+			command.Env = slices.DeleteFunc(os.Environ(), func(variable string) bool {
+				return strings.HasPrefix(variable, "DEV_WORKSPACE_") || strings.HasPrefix(variable, "DEV_SESSION_")
+			})
+			command.Env = append(command.Env, "STARTUP_CONTROL_TRANSPORT_HELPER=1")
 			output, err := command.CombinedOutput()
 			if err != nil {
 				t.Fatalf("real Ruby/controller %s: %v\n%s", mode, err, output)

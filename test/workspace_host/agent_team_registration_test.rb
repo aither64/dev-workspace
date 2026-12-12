@@ -543,6 +543,7 @@ class WorkspaceHostTest < Minitest::Test
     end
 
     def adopt_codex(codex)
+      self.active_override = codex
       @events << [:adopted, File.realpath(codex)]
     end
 
@@ -949,7 +950,7 @@ class WorkspaceHostTest < Minitest::Test
       state = registered_state(entry.fetch('root'), package)
       host.responses = { entry.fetch('name') => registration_response(states: [state]) }
 
-      assert(host.send(:reconcile_codex_update, defer_busy: false))
+      assert(reconcile_registration_fixture(host, package))
 
       refute_includes(host.events, [:restarted])
       assert_equal([state], host.send(:load_registration_inventory, entry).fetch('states'))
@@ -963,16 +964,16 @@ class WorkspaceHostTest < Minitest::Test
       plan = host.send(:registration_plan_for, entry, package:)
       host.send(:write_registration_marker, entry, codex, plan)
 
-      assert(host.send(:reconcile_codex_update, defer_busy: false))
+      assert(reconcile_registration_fixture(host, package))
       refute_includes(host.events, [:restarted])
 
       host.responses = { entry.fetch('name') => registration_response(digest: 'b' * 64) }
-      assert(host.send(:reconcile_codex_update, defer_busy: false))
+      assert(reconcile_registration_fixture(host, package))
       refute_includes(host.events, [:restarted])
       assert_equal('a' * 64, host.send(:load_registration_marker, entry).dig('launch', 'digest'))
 
       host.responses = { entry.fetch('name') => registration_response(digest: 'b' * 64, argv: []) }
-      assert(host.send(:reconcile_codex_update, defer_busy: false))
+      assert(reconcile_registration_fixture(host, package))
       assert_includes(host.events, [:checked, codex])
       assert(host.events.any? { |event| event.first == :probed && event[2] == 'b' * 64 })
       assert_includes(host.events, [:quiesced])
@@ -1008,7 +1009,7 @@ class WorkspaceHostTest < Minitest::Test
       host.fail_marker_verification = true
 
       assert_raises(DevWorkspaceHost::Error) do
-        host.send(:reconcile_codex_update, defer_busy: false)
+        reconcile_registration_fixture(host, package)
       end
 
       pending = host.send(:pending_codex_update)
@@ -1030,7 +1031,7 @@ class WorkspaceHostTest < Minitest::Test
       )
       host.active_override = old_codex
 
-      assert(host.send(:reconcile_codex_update, defer_busy: false))
+      assert(reconcile_registration_fixture(host, package))
 
       assert_includes(host.events, [:checked, File.realpath(host.instance_variable_get(:@system_codex))])
       assert_includes(host.events, [:restarted])
@@ -1049,7 +1050,7 @@ class WorkspaceHostTest < Minitest::Test
       host.send(:write_registration_marker, entry, File.realpath(old_codex), plan)
       host.active_override = old_codex
 
-      assert(host.send(:reconcile_codex_update, defer_busy: false))
+      assert(reconcile_registration_fixture(host, package))
 
       assert_includes(host.events, [:restarted])
       assert_equal('a' * 64, host.send(:load_registration_marker, entry).dig('launch', 'digest'))
@@ -1411,6 +1412,17 @@ class WorkspaceHostTest < Minitest::Test
       aliases: [], replace: false
     )
     [root, entry, host_environment(directory, config:)]
+  end
+
+  def reconcile_registration_fixture(host, package)
+    profile = host.instance_variable_get(:@profile)
+    unless File.symlink?(profile)
+      FileUtils.mkdir_p(File.dirname(profile), mode: 0700)
+      File.symlink(package, profile)
+    end
+    host.send(:with_current_generation_lock) do
+      host.send(:reconcile_codex_update, defer_busy: false)
+    end
   end
 
   def registration_host(directory, argv: ['-c', 'agents.dw_example.config_file=/nix/store/example-role.toml'])

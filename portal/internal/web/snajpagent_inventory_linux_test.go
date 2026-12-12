@@ -1,0 +1,436 @@
+package web
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/primaryselection"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlifecycle"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
+	"github.com/aither64/dev-workspace/portal/internal/userstate"
+	"golang.org/x/sys/unix"
+)
+
+func inventoryFixtureScope(s *Server) SnajpagentInventoryScope {
+	return SnajpagentInventoryScope{
+		WorkspaceName: s.config.WorkspaceName, Workspace: s.config.Workspace, UserStateRoot: s.config.UserStateRoot,
+	}
+}
+
+func allowInventory(context.Context) error { return nil }
+
+func assertInventory(t *testing.T, scope SnajpagentInventoryScope, disposition string, phases ...string) {
+	t.Helper()
+	got := ReadSnajpagentInventory(t.Context(), scope, allowInventory)
+	if got.Version != 1 || got.Disposition != disposition || !reflect.DeepEqual(got.Phases, append([]string{}, phases...)) {
+		t.Fatalf("inventory = %+v, want %s %v", got, disposition, phases)
+	}
+	data, err := json.Marshal(got)
+	if err != nil || strings.Contains(string(data), scope.Workspace) || strings.Contains(string(data), "inventory-canary") {
+		t.Fatalf("unsafe private reply: %s (%v)", data, err)
+	}
+}
+
+func TestSnajpagentInventoryEmptyAndOrdinary(t *testing.T) {
+	s, _, _, _ := snajpagentCompositionFixture(t)
+	scope := inventoryFixtureScope(s)
+	assertInventory(t, scope, "absent")
+	ordinary := filepath.Join(scope.Workspace, "work", "ordinary")
+	if err := os.MkdirAll(ordinary, 0700); err != nil {
+		t.Fatal(err)
+	}
+	manifest := "schema: 1\nslug: ordinary\nrepositories: []\nartifacts: []\n"
+	if err := os.WriteFile(filepath.Join(ordinary, session.ManifestName), []byte(manifest), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{
+		"plan.md":  "# Ordinary fixture\n",
+		"state.md": "---\nlifecycle: active\n---\n",
+	} {
+		if err := os.WriteFile(filepath.Join(ordinary, name), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertInventory(t, scope, "absent")
+	after, err := os.ReadFile(filepath.Join(ordinary, session.ManifestName))
+	if err != nil || string(after) != manifest {
+		t.Fatal("ordinary tracking changed")
+	}
+}
+
+func TestSnajpagentInventoryOrdinaryGoalTemporary(t *testing.T) {
+	s, _, _, _ := snajpagentCompositionFixture(t)
+	scope := inventoryFixtureScope(s)
+	directory := s.creationDirectory()
+	if err := os.MkdirAll(directory, 0700); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.CreateTemp(directory, ".goal-*.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt := progressReceipt(s)
+	receipt.DeletionHistorySHA256 = strings.Repeat("b", 64)
+	receipt.Goal = "Private ordinary goal fixture."
+	if err := s.saveCreation(receipt); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.WriteString(receipt.Goal); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	assertInventory(t, scope, "absent")
+	assertManagedNewFile(t, file.Name(), []byte(receipt.Goal))
+	link := filepath.Join(t.TempDir(), "extra-link")
+	if err := os.Link(file.Name(), link); err != nil {
+		t.Fatal(err)
+	}
+	assertInventory(t, scope, "unknown")
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file.Name(), []byte{0}, 0600); err != nil {
+		t.Fatal(err)
+	}
+	assertInventory(t, scope, "unknown")
+	if err := os.Remove(file.Name()); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{".goal-01.txt", ".goal-4294967296.txt", ".goal-unknown.txt"} {
+		path := filepath.Join(directory, name)
+		if err := os.WriteFile(path, []byte(receipt.Goal), 0600); err != nil {
+			t.Fatal(err)
+		}
+		assertInventory(t, scope, "unknown")
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertInventory(t, scope, "absent")
+}
+
+func TestSnajpagentInventoryManifestlessWorktreePairHolds(t *testing.T) {
+	s, _, _, _ := snajpagentCompositionFixture(t)
+	scope := inventoryFixtureScope(s)
+	const slug = "2026-12-11-manifestless"
+	work := filepath.Join(scope.Workspace, "work", slug)
+	group := filepath.Join(scope.Workspace, "worktrees", slug)
+	if err := os.MkdirAll(work, 0700); err != nil {
+		t.Fatal(err)
+	}
+	assertInventory(t, scope, "absent")
+	if err := os.MkdirAll(group, 0700); err != nil {
+		t.Fatal(err)
+	}
+	assertInventory(t, scope, "unknown")
+	for name, body := range map[string]string{
+		"plan.md":  "# Restored tracking\n",
+		"state.md": "---\nlifecycle: active\n---\n",
+	} {
+		if err := os.WriteFile(filepath.Join(work, name), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertInventory(t, scope, "unknown")
+	receipt := progressReceipt(s)
+	receipt.Request.Slug = slug
+	receipt.DeletionHistorySHA256 = strings.Repeat("b", 64)
+	if err := s.saveCreation(receipt); err != nil {
+		t.Fatal(err)
+	}
+	assertInventory(t, scope, "absent")
+	if _, err := os.Stat(filepath.Join(work, session.ManifestName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("inventory wrote tracking: %v", err)
+	}
+}
+
+func TestSnajpagentInventorySealsEitherPartialTrackingPathWithReceipt(t *testing.T) {
+	s, input, runtime := managedNewFixture(t)
+	scope := inventoryFixtureScope(s)
+	record, _, err := s.handoffManagedNew(t.Context(), managedTestRequestID, input, runtime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, base := range []string{"work", "worktrees"} {
+		path := filepath.Join(scope.Workspace, base, record.Slug)
+		if err := os.MkdirAll(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+		assertInventory(t, scope, "unknown")
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertInventory(t, scope, "retained", "preparation-initializing", "receipt-accepted")
+}
+
+func TestSnajpagentInventoryColdPreparationAndReceipt(t *testing.T) {
+	s, input, runtime := managedNewFixture(t)
+	scope := inventoryFixtureScope(s)
+	record, _, err := s.handoffManagedNew(t.Context(), managedTestRequestID, input, runtime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := s.creationPath(record.Slug)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertInventory(t, scope, "retained", "preparation-initializing", "receipt-accepted")
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	assertInventory(t, scope, "unknown")
+	record.State, record.Phase = "running", "reserving"
+	if err := s.savePreparation(record); err != nil {
+		t.Fatal(err)
+	}
+	preparation := s.preparationPath(record.RequestID, false)
+	s.Close()
+	assertInventory(t, scope, "retained", "preparation-reserving")
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("read published a receipt: %v", err)
+	}
+	if _, err := os.Stat(runtime.HostStateRoot); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("read provisioned a host: %v", err)
+	}
+	if err := os.WriteFile(path, append(raw, '\n'), 0600); err != nil {
+		t.Fatal(err)
+	}
+	assertInventory(t, scope, "unknown")
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	assertInventory(t, scope, "retained", "preparation-reserving", "receipt-accepted")
+	if err := os.Remove(preparation); err != nil {
+		t.Fatal(err)
+	}
+	assertInventory(t, scope, "retained", "receipt-accepted")
+}
+
+func TestSnajpagentInventoryIndependentOrphanNamespaces(t *testing.T) {
+	for _, kind := range []string{"provider", "continuation", "stop", "manifest", "drain", "archive cleanup", "marker", "issuance", "unsafe", "fifo"} {
+		t.Run(kind, func(t *testing.T) {
+			s, _, _, _ := snajpagentCompositionFixture(t)
+			scope := inventoryFixtureScope(s)
+			name := "orphan.json"
+			root := scope.UserStateRoot
+			layout := func(namespace string) string { return userstate.WorkspaceDirectory(root, namespace, scope.Workspace) }
+			var path string
+			switch kind {
+			case "provider":
+				path = filepath.Join((primaryselection.Store{Root: root}).RetainedDirectory(scope.Workspace), managedTestRequestID+".json")
+			case "continuation":
+				path = filepath.Join(layout("snajpagent"), "creation", name)
+			case "stop":
+				path = filepath.Join(layout("snajpagent-stop"), "orphan", strings.Repeat("a", 64)+".json")
+			case "manifest":
+				path = filepath.Join(scope.Workspace, "archive", "orphan", session.ManifestName)
+			case "drain":
+				path = filepath.Join(scope.Workspace, "worktrees", ".locks", "orphan.archive.json")
+			case "archive cleanup":
+				path = filepath.Join(scope.Workspace, "worktrees", ".locks", "orphan.archive-cleanup.json")
+			case "marker":
+				path = filepath.Join(layout("sensitive-sessions"), name)
+			case "issuance":
+				path = filepath.Join(layout("portal"), "creations", "orphan."+strings.Repeat("b", 64)+".initial-input.json")
+			case "unsafe", "fifo":
+				path = filepath.Join(layout("portal"), "creations", name)
+			}
+			if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+				t.Fatal(err)
+			}
+			switch kind {
+			case "unsafe":
+				if err := os.Symlink(filepath.Join(t.TempDir(), "absent"), path); err != nil {
+					t.Fatal(err)
+				}
+			case "fifo":
+				if err := unix.Mkfifo(path, 0600); err != nil {
+					t.Fatal(err)
+				}
+			default:
+				if err := os.WriteFile(path, []byte(`{"schema":6,"unknown":"inventory-canary"}`), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before, err := retainedStamp(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertInventory(t, scope, "unknown")
+			if after, err := retainedStamp(path); err != nil || before != after {
+				t.Fatal("held reader changed retained evidence")
+			}
+		})
+	}
+}
+
+func TestSnajpagentInventoryRechecksAdmission(t *testing.T) {
+	s, _, _, _ := snajpagentCompositionFixture(t)
+	scope := inventoryFixtureScope(s)
+	calls := 0
+	got := ReadSnajpagentInventory(t.Context(), scope, func(context.Context) error {
+		calls++
+		if calls == 2 {
+			return errors.New("inventory-canary")
+		}
+		return nil
+	})
+	if got.Disposition != "unknown" || got.Reason != "unverified" || calls != 2 {
+		t.Fatalf("revoked inventory = %+v after %d admissions", got, calls)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	got = ReadSnajpagentInventory(ctx, scope, func(context.Context) error {
+		t.Fatal("expired inventory consulted authority")
+		return nil
+	})
+	if got.Disposition != "unknown" {
+		t.Fatalf("expired inventory = %+v", got)
+	}
+}
+
+type inventoryStagedHost struct {
+	*snajpagentCompositionPeer
+	controller *hostcontroller.Controller
+}
+
+func (h inventoryStagedHost) Prepare(d supervisor.Descriptor, root string) (hostcontroller.RequestRef, error) {
+	return h.controller.Prepare(d, root)
+}
+
+func (h inventoryStagedHost) ValidateRequest(d supervisor.Descriptor, ref hostcontroller.RequestRef) error {
+	return h.controller.ValidateRequest(d, ref)
+}
+
+func TestSnajpagentInventoryReadyAndArchiveDrain(t *testing.T) {
+	// Use a known existing local store closure for the staged descriptor test.
+	// This fixture neither registers a root nor invokes the host executable.
+	storePath, err := filepath.Rel("/nix/store", runtime.GOROOT())
+	if err != nil || strings.HasPrefix(storePath, "../") {
+		t.Skip("the retained descriptor fixture uses the pinned Nix Go toolchain")
+	}
+	app := filepath.Join("/nix/store", strings.SplitN(storePath, "/", 2)[0])
+	s, receipt, candidate, peer := snajpagentTrackingFixture(t, true)
+	scope := inventoryFixtureScope(s)
+	if _, err := s.runTrackedSnajpagentNew(t.Context(), receipt, candidate); !errors.Is(err, sessionlaunch.ErrHeld) || peer.started != 0 {
+		t.Fatalf("fixture tracking checkpoint: %v", err)
+	}
+	assertInventory(t, scope, "retained", "receipt-accepted", "tracking-creating")
+	candidate.AppStorePath = app
+	spec := newSnajpagentLaunchSpec(receipt, candidate)
+	if err := os.Remove(spec.PackageRoot); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(app, spec.PackageRoot); err != nil {
+		t.Fatal(err)
+	}
+	scope.HostStateRoot = candidate.HostStateRoot
+	scope.HostHelper = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-fixture/bin/workspace-snajpagent-host"
+	controller, err := hostcontroller.New(scope.HostStateRoot, scope.HostHelper)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := inventoryStagedHost{peer, controller}
+	creating, err := s.continueSnajpagentCreation(t.Context(), receipt, spec, host, peer)
+	if err != nil || creating.Binding.Revision != 2 {
+		t.Fatalf("fixture creating checkpoint: %v", err)
+	}
+	assertInventory(t, scope, "retained", "binding-lead", "lead-proved", "receipt-accepted", "tracking-creating")
+	wire, err := candidate.Render(t.Context(), receipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := snajpagentRetainedInitialInputRef(creating, receipt)
+	observed := compositionInputObservation(ref, receipt.Request.InitialInput)
+	issuance := snajpagentInitialInputIssuance{Schema: 1, ReceiptID: receipt.ReceiptID, Observation: observed.Observation, Owner: ref.Owner, Wire: wire}
+	encoded, err := json.Marshal(issuance)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := publishSnajpagentPrivateFile(s.snajpagentInitialInputPath(receipt), encoded); err != nil {
+		t.Fatal(err)
+	}
+	assertInventory(t, scope, "retained", "binding-lead", "input-issued", "lead-proved", "receipt-accepted", "tracking-creating")
+	ready, err := s.publishSnajpagentCreationReady(t.Context(), receipt, spec, host, peer, func(context.Context, sessionlaunch.InitialInputRef) (snajpagentObservedInput, error) {
+		return observed, nil
+	})
+	if err != nil || ready.Binding.Revision != 3 {
+		t.Fatalf("fixture ready checkpoint: %v", err)
+	}
+	assertInventory(t, scope, "retained", "binding-ready", "input-issued", "input-proved", "receipt-accepted", "tracking-creating")
+	tracking := filepath.Join(scope.Workspace, "work", receipt.Request.Slug, session.ManifestName)
+	raw, err := os.ReadFile(tracking)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest := strings.Replace(string(raw), "state: creating", "state: ready", 1)
+	manifest = strings.Replace(manifest, "initial_goal_sent: false", "initial_goal_sent: true", 1)
+	if err := os.WriteFile(tracking, []byte(manifest), 0600); err != nil {
+		t.Fatal(err)
+	}
+	assertInventory(t, scope, "retained", "binding-ready", "input-issued", "input-proved", "receipt-accepted", "tracking-ready")
+	statePath := filepath.Join(filepath.Dir(tracking), "state.md")
+	active, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inactive := strings.Replace(string(active), "lifecycle: active", "lifecycle: complete", 1)
+	if err := os.WriteFile(statePath, []byte(inactive), 0600); err != nil {
+		t.Fatal(err)
+	}
+	assertInventory(t, scope, "unknown")
+	if err := os.WriteFile(statePath, active, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	hostSeen, err := host.Inspect(t.Context(), ready.Host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, err := (sessionlifecycle.Retained{Binding: ready.Binding, Descriptor: spec.Descriptor, Invocation: hostSeen.InvocationRef}).Target()
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetBytes, err := json.Marshal(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lockDir := filepath.Join(scope.Workspace, "worktrees", ".locks")
+	if err := os.MkdirAll(lockDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	journal := filepath.Join(lockDir, receipt.Request.Slug+".archive.json")
+	body := fmt.Sprintf(`{"schema":6,"workspace":%q,"slug":%q,"operation_id":%q,"phase":"prepared","mode":"archived","snajpagent_stop_target":%s`,
+		scope.Workspace, receipt.Request.Slug, strings.Repeat("a", 64), targetBytes)
+	if err := os.WriteFile(journal, []byte(body+"}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	assertInventory(t, scope, "retained", "archive-prepared", "binding-ready", "input-issued", "input-proved", "receipt-accepted", "tracking-ready")
+	ack := body + `,"snajpagent_drained":` + string(targetBytes) + "}\n"
+	if err := os.WriteFile(journal, []byte(ack), 0600); err != nil {
+		t.Fatal(err)
+	}
+	assertInventory(t, scope, "retained", "archive-drained", "archive-prepared", "binding-ready", "input-issued", "input-proved", "receipt-accepted", "tracking-ready")
+	if err := os.WriteFile(journal, []byte(strings.Replace(ack, `"binding_revision":3`, `"binding_revision":2`, 1)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	assertInventory(t, scope, "unknown")
+	if peer.started != 1 || peer.workersStarted != 1 {
+		t.Fatal("inventory advanced the original host or worker")
+	}
+}

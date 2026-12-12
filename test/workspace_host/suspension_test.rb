@@ -491,7 +491,11 @@ class WorkspaceHostTest < Minitest::Test
         self.fail_activation = false
         raise DevWorkspaceHost::Error, 'injected activation failure'
       end
+      # This lightweight service fixture stands in for the selected child.
+      @selected_switch_pending = pending_codex_update unless @registration_reconciliation
       reconcile_codex_update(defer_busy: true)
+    ensure
+      @selected_switch_pending = nil
     end
 
     def quiesce_sessions(*args, **options)

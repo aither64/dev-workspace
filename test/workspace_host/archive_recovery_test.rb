@@ -743,7 +743,13 @@ class WorkspaceHostTest < Minitest::Test
         File.write(File.join(package, 'share/workspace-portal/runtime-contract.json'),
                    JSON.generate(package == predecessor ? DevWorkspaceHost::RUNTIME_CONTRACT.reject { |key, _| key.start_with?('maintenance') } : DevWorkspaceHost::RUNTIME_CONTRACT))
         helper = File.join(package, 'bin/workspace-portal')
-        File.write(helper, "#!/bin/sh\nexit 0\n")
+        File.write(helper, <<~SH)
+          #!/bin/sh
+          if [ "$1 $2" = "snajpagent-runtime retained-inventory" ]; then
+            printf '%s\n' '{"version":1,"disposition":"absent","phases":[]}'
+          fi
+          exit 0
+        SH
         File.chmod(0o755, helper)
       end
       executor = File.join(predecessor, 'libexec/workspace-portal/dev-session')

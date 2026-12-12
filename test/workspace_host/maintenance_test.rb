@@ -42,6 +42,33 @@ class WorkspaceHostTest < Minitest::Test
     end
   end
 
+  def test_maintenance_worker_interrupted_stop_checks_inventory_before_source_effects
+    [
+      [:partial, '{"version":1,"disposition":"retained","phases":["preparation-reserving"],"reason":"retained"}'],
+      [:gap, '{"version":1,"disposition":"unknown","phases":[],"reason":"unverified"}']
+    ].each do |scenario, reply|
+      with_source_checkpoint_worker(scenario) do |host, operation, events, sources|
+        package = operation.fetch('sourcePackage')
+        original = JSON.parse(JSON.generate(operation.fetch('preparation')))
+        write_snajpagent_inventory_fixture(package, reply)
+        error = assert_raises(DevWorkspaceHost::Error) { host.send(:maintenance_worker_command, [operation.fetch('operationId')]) }
+        assert_includes(error.message, 'Cannot switch workspace packages')
+        refute(operation.fetch('sourcesStopped', false))
+        refute(events.any? { |event| event.is_a?(Array) && %i[source_proof service_stop].include?(event.first) })
+        assert_empty(events & %i[source_checkpoint full_validation activation_intent profile continuation])
+        assert_equal(original, operation.fetch('preparation'))
+
+        write_snajpagent_inventory_fixture(package, '{"version":1,"disposition":"absent","phases":[]}')
+        host.send(:maintenance_worker_command, [operation.fetch('operationId')])
+        assert_equal('source-recovered', operation.fetch('outcome'))
+        assert(operation.fetch('sourcesStopped'))
+        stopped = events.select { |event| event.is_a?(Array) && event.first == :service_stop }.map(&:last)
+        assert_equal(sources.select { |_, initially_live| initially_live }.keys, stopped)
+        assert_operator(events.index(:source_checkpoint), :<, events.index(:full_validation))
+      end
+    end
+  end
+
   def test_maintenance_worker_recovery_does_not_repeat_a_stop_that_lost_its_checkpoint
     with_source_checkpoint_worker(:partial) do |host, operation, events, _sources|
       control = host.method(:maintenance_control)
@@ -979,7 +1006,7 @@ class WorkspaceHostTest < Minitest::Test
     %i[marker startup profile pending destination].each do |failure|
       with_owned_maintenance_activation(failure: failure) do |host, operation, events, fixture|
         error = assert_raises(DevWorkspaceHost::Error) { host.send(:maintenance_worker_command, [operation.fetch('operationId')]) }
-        assert_match(/markers do not match|readiness remains unproved|completion was superseded|destination native service/, error.message)
+        assert_match(/markers do not match|readiness remains unproved|completion was superseded|pending target for Codex reconciliation has changed|destination native service/, error.message)
         assert_equal('recovery-required', operation.fetch('phase'))
         refute_includes(events, :continuation)
         refute_includes(events, :terminals_restored)
@@ -1054,8 +1081,67 @@ class WorkspaceHostTest < Minitest::Test
       host.define_singleton_method(:codex_restart_required?) { |*args, **kwargs| true }
       host.define_singleton_method(:reconcile_codex_update) { |**| true }
       host.events.clear
-      host.send(:activate, [])
+      host.send(:write_pending_codex_update, host.candidate, File.realpath(host.send(:active_codex)), host.send(:registration_plans))
+      host.send(:with_transition_lock) { host.send(:activate, []) }
       assert_includes(host.events, [:command, 'systemctl', '--user', 'start', 'workspace-portal@example-workspace.service'])
+    end
+  end
+
+  def test_snajpagent_inventory_startup_recovery_checks_before_effects_and_retirement
+    with_transition_host do |host, paths|
+      assert_equal(0, host.run('workspace-host', ['switch', '--source', paths.fetch(:source)]))
+      selected = host.candidate
+      token = host.send(:profile_link_token)
+      native = File.realpath(host.send(:active_codex))
+      plans = host.send(:registration_plans, package: selected)
+      identity = '12345678-1234-4234-8234-123456789012'
+      selection = {'operationId' => identity, 'candidatePackage' => selected, 'targetEnabled' => true,
+                   'sourceProfileToken' => token, 'authorizedProfileToken' => token,
+                   'enabled' => false, 'pending' => true, 'launchGrants' => host.send(:startup_grants, plans, native)}
+      host.send(:write_pending_codex_update, selected, native, plans)
+      pending_path = host.send(:pending_codex_file)
+      bytes = File.binread(pending_path)
+      calls = []
+      host.define_singleton_method(:maintenance_startup_selection) { selection }
+      host.define_singleton_method(:portal_service_state) { |_| {'ActiveState' => 'active', 'MainPID' => '100'} }
+      host.define_singleton_method(:maintenance_control) do |request, **|
+        action = request.fetch('action')
+        calls << action
+        case action
+        when 'startup-observe-existing' then {'status' => 'startup-observed'}
+        when 'startup-reconcile' then {'status' => 'startup-reconciled'}
+        when 'startup-finish' then {'status' => 'startup-finished'}
+        else raise "unexpected fixture request #{action}"
+        end
+      end
+      test = self
+      absent = '{"version":1,"disposition":"absent","phases":[]}'
+      unknown = '{"version":1,"disposition":"unknown","phases":[],"reason":"unverified"}'
+      late_residue = false
+      host.define_singleton_method(:configure_auto_archive_services) do |package:|
+        calls << 'configure-timers'
+        test.write_snajpagent_inventory_fixture(package, unknown) if late_residue
+      end
+      args = ['maintenance', 'recover-startup', identity, '--source', paths.fetch(:source)]
+
+      write_snajpagent_inventory_fixture(selected, unknown)
+      assert_equal(1, host.run('workspace-host', args.dup))
+      assert_empty(calls)
+      assert_equal(bytes, File.binread(pending_path))
+
+      write_snajpagent_inventory_fixture(selected, absent)
+      late_residue = true
+      assert_equal(1, host.run('workspace-host', args.dup))
+      assert_equal(%w[startup-observe-existing startup-reconcile configure-timers], calls)
+      assert_equal(bytes, File.binread(pending_path))
+      assert_equal(token, host.send(:profile_link_token))
+
+      write_snajpagent_inventory_fixture(selected, absent)
+      late_residue = false
+      calls.clear
+      assert_equal(0, host.run('workspace-host', args.dup), host.instance_variable_get(:@err).string)
+      assert_equal(%w[startup-observe-existing startup-reconcile configure-timers startup-finish], calls)
+      refute(File.exist?(pending_path))
     end
   end
 
@@ -1084,7 +1170,7 @@ class WorkspaceHostTest < Minitest::Test
     end
   end
 
-  def test_maintenance_reconciliation_matching_registration_is_passive
+  def test_maintenance_reconciliation_matching_registration_keeps_owned_pending
     [false, true].each do |defer_busy|
       with_transition_host do |host, paths|
         assert_equal(0, host.run('workspace-host', ['switch', '--source', paths.fetch(:source)]))
@@ -1092,8 +1178,12 @@ class WorkspaceHostTest < Minitest::Test
         plans = host.send(:registration_plans)
         host.send(:write_pending_codex_update, host.candidate, File.realpath(host.send(:active_codex)), plans)
         host.events.clear
-        assert(host.send(:reconcile_codex_update, defer_busy: defer_busy))
-        assert_nil(host.send(:pending_codex_update))
+        pending = File.binread(host.send(:pending_codex_file))
+        error = assert_raises(DevWorkspaceHost::Error) do
+          host.send(:with_transition_lock) { host.send(:reconcile_codex_update, defer_busy: defer_busy) }
+        end
+        assert_includes(error.message, 'owning maintenance recover')
+        assert_equal(pending, File.binread(host.send(:pending_codex_file)))
         assert_empty(host.events)
       end
     end
@@ -1475,7 +1565,7 @@ class WorkspaceHostTest < Minitest::Test
         end
       end
       host.define_singleton_method(:maintenance_control, &control)
-      host.define_singleton_method(:system_env!) do |environment, command, *arguments|
+      host.define_singleton_method(:system_env!) do |environment, command, *arguments, pass_fds: []|
         raise 'unexpected candidate invocation' unless command == File.join(selected, 'bin/workspace-host') && arguments == ['_activate']
         fixture[:mutate_environment]&.call(environment)
         fixture[:environment] = environment.dup
@@ -1505,13 +1595,21 @@ class WorkspaceHostTest < Minitest::Test
         candidate.send(:workspace_host, arguments)
       end
       invoke = DevWorkspaceHost::Host.instance_method(:activate_installed).bind(host)
-      fixture[:activate] = -> { invoke.call(File.join(selected, 'bin/workspace-host')) }
+      fixture[:activate] = lambda do
+        command = File.join(selected, 'bin/workspace-host')
+        if host.instance_variable_get(:@inventory_transition)
+          invoke.call(command)
+        else
+          host.send(:with_transition_lock) { invoke.call(command) }
+        end
+      end
       host.define_singleton_method(:activate_candidate) do |candidate, **|
         raise 'unadmitted target' unless candidate == operation.fetch('activationPackage')
         unless matching_marker
           plans.each { |entry, _plan| File.unlink(send(:registration_marker_path, entry)) if File.exist?(send(:registration_marker_path, entry)) }
         end
         fixture.fetch(:activate).call
+        custody = send(:lock_pending_codex_update!, fixture.fetch(:pending))
         events << :activation_returned
         fixture[:after_activation]&.call
         plans.each { |entry, plan| send(:write_registration_marker, entry, native, plan) } unless failure == :marker
@@ -1524,6 +1622,7 @@ class WorkspaceHostTest < Minitest::Test
         end
         {'candidate' => selected, 'plans' => plans, 'codex' => native,
          'profileToken' => startup.fetch('authorizedProfileToken'), 'pending' => fixture.fetch(:pending),
+         'pendingCustody' => custody, 'maintenanceTarget' => startup.fetch('targetEnabled'),
          'quiesced' => [], 'restartRequired' => true}
       end
       fixture[:pending] = host.send(:pending_codex_update)
@@ -1565,12 +1664,13 @@ class WorkspaceHostTest < Minitest::Test
       excluded = false
       retried = false
       fault_raised = false
-      host.define_singleton_method(:with_transition_lock) do |_mode = File::LOCK_EX, &block|
+      transition_lock = host.method(:with_transition_lock)
+      host.define_singleton_method(:with_transition_lock) do |mode = File::LOCK_EX, &block|
         raise 'nested package exclusion' if excluded
         events << :exclusion
         excluded = true
         begin
-          block.call
+          transition_lock.call(mode, &block)
         ensure
           excluded = false
         end
@@ -1721,11 +1821,6 @@ end
 class WorkspaceHostTest < Minitest::Test
   def test_cancellation_resume_serializes_native_stop_after_admitted_dispatch
     with_maintenance_worker(cancel: true) do |host, operation, _events|
-      original_lock = host.method(:with_transition_lock)
-      real_lock = DevWorkspaceHost::Host.instance_method(:with_transition_lock).bind(host)
-      host.define_singleton_method(:with_transition_lock) do |mode = File::LOCK_EX, &block|
-        real_lock.call(mode) { original_lock.call(&block) }
-      end
       entered, release, stop_recorded, stop_blocked = Queue.new, Queue.new, Queue.new, Queue.new
       native = []
       original_control = host.method(:maintenance_control)

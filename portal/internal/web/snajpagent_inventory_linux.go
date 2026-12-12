@@ -1,0 +1,787 @@
+package web
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"reflect"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
+	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/primaryselection"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlifecycle"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/stop"
+	"github.com/aither64/dev-workspace/portal/internal/userstate"
+	"golang.org/x/sys/unix"
+)
+
+const retainedInventoryEntries = 32768
+
+type SnajpagentInventoryScope struct {
+	WorkspaceName, Workspace, UserStateRoot string
+	HostStateRoot, HostHelper               string
+}
+
+// SnajpagentInventoryResult contains only closed, scope-wide host diagnostics.
+type SnajpagentInventoryResult struct {
+	Version     int      `json:"version"`
+	Disposition string   `json:"disposition"`
+	Phases      []string `json:"phases"`
+	Reason      string   `json:"reason,omitempty"`
+}
+
+var retainedInventoryUnsafe = errors.New("retained inventory is unverified")
+
+type retainedInventory struct {
+	ctx context.Context
+	SnajpagentInventoryScope
+	seal    map[string]inventoryStamp
+	entries int
+	facts   map[string]*retainedSession
+	phases  map[string]bool
+}
+
+type retainedSession struct {
+	record           *snajpagentCreationReceipt
+	raw              []byte
+	prepared         *sessionPreparation
+	binding          *session.BackendBinding
+	lead             *sessionlaunch.LeadCustody
+	tracking         *session.Summary
+	issuance         string
+	marker           bool
+	archive          bool
+	archiveCleanup   bool
+	otherLifecycle   bool
+	ordinary         bool
+	manifestlessWork bool
+}
+
+type inventoryStamp struct {
+	Dev, Ino uint64
+	Mode     uint32
+	UID      uint32
+	Size     int64
+	Changed  unix.Timespec
+}
+
+func retainedStamp(path string) (inventoryStamp, error) {
+	var st unix.Stat_t
+	if err := unix.Lstat(path, &st); err != nil {
+		return inventoryStamp{}, err
+	}
+	return inventoryStamp{uint64(st.Dev), st.Ino, st.Mode, st.Uid, st.Size, st.Ctim}, nil
+}
+
+// ReadSnajpagentInventory is a passive host read. The caller must fence
+// eligible writers throughout action admission. An advisory read under SH
+// cannot replace the later EX scan.
+func ReadSnajpagentInventory(ctx context.Context, scope SnajpagentInventoryScope, admit func(context.Context) error) SnajpagentInventoryResult {
+	unknown := SnajpagentInventoryResult{Version: 1, Disposition: "unknown", Phases: []string{}, Reason: "unverified"}
+	if scope.Workspace == "/" || !(SnajpagentReceiptScope{WorkspaceName: scope.WorkspaceName, Workspace: scope.Workspace, UserStateRoot: scope.UserStateRoot, Slug: "inventory"}).valid() || ctx.Err() != nil || admit == nil || admit(ctx) != nil {
+		return unknown
+	}
+	inv := retainedInventory{ctx: ctx, SnajpagentInventoryScope: scope,
+		seal: map[string]inventoryStamp{}, facts: map[string]*retainedSession{}, phases: map[string]bool{}}
+	if inv.inspect() != nil || !inv.unchanged() || admit(ctx) != nil || ctx.Err() != nil {
+		return unknown
+	}
+	phases := make([]string, 0, len(inv.phases))
+	for phase := range inv.phases {
+		phases = append(phases, phase)
+	}
+	slices.Sort(phases)
+	if len(phases) == 0 {
+		return SnajpagentInventoryResult{Version: 1, Disposition: "absent", Phases: phases}
+	}
+	return SnajpagentInventoryResult{Version: 1, Disposition: "retained", Phases: phases, Reason: "retained"}
+}
+
+func (inv *retainedInventory) remember(path string) (inventoryStamp, error) {
+	stamp, err := retainedStamp(path)
+	if errors.Is(err, os.ErrNotExist) {
+		stamp, err = inventoryStamp{}, nil
+	}
+	if err != nil || inv.ctx.Err() != nil || len(inv.seal) >= retainedInventoryEntries*2 {
+		return inventoryStamp{}, retainedInventoryUnsafe
+	}
+	if before, exists := inv.seal[path]; exists && before != stamp {
+		return inventoryStamp{}, retainedInventoryUnsafe
+	}
+	inv.seal[path] = stamp
+	return stamp, nil
+}
+
+func (inv *retainedInventory) unchanged() bool {
+	for path, previous := range inv.seal {
+		stamp, err := retainedStamp(path)
+		if inv.ctx.Err() != nil || (err != nil && !errors.Is(err, os.ErrNotExist)) || previous != stamp {
+			return false
+		}
+	}
+	return true
+}
+
+// Verify every component beneath the trusted scope root before treating a
+// missing namespace as absent. Keep the parent and missing slot in the seal.
+func (inv *retainedInventory) directory(root, path string) (bool, error) {
+	relative, err := filepath.Rel(root, path)
+	if err != nil || relative == ".." || strings.HasPrefix(relative, "../") {
+		return false, retainedInventoryUnsafe
+	}
+	if resolved, err := filepath.EvalSymlinks(root); err != nil || resolved != root {
+		return false, retainedInventoryUnsafe
+	}
+	components := []string{root}
+	if relative != "." {
+		for _, name := range strings.Split(relative, "/") {
+			components = append(components, filepath.Join(components[len(components)-1], name))
+		}
+	}
+	for i, component := range components {
+		stamp, err := inv.remember(component)
+		if err != nil {
+			return false, err
+		}
+		if stamp == (inventoryStamp{}) && i > 0 {
+			return false, nil
+		}
+		if stamp.Mode&unix.S_IFMT != unix.S_IFDIR || stamp.UID != uint32(os.Geteuid()) || stamp.Mode&0022 != 0 {
+			return false, retainedInventoryUnsafe
+		}
+	}
+	return true, nil
+}
+
+func (inv *retainedInventory) list(root, path string) ([]string, error) {
+	exists, err := inv.directory(root, path)
+	if err != nil || !exists {
+		return nil, err
+	}
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	file := os.NewFile(uintptr(fd), path)
+	defer file.Close()
+	names, err := file.Readdirnames(retainedInventoryEntries - inv.entries + 1)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, err
+	}
+	inv.entries += len(names)
+	if inv.entries > retainedInventoryEntries {
+		return nil, retainedInventoryUnsafe
+	}
+	return names, nil
+}
+
+func (inv *retainedInventory) regular(path string, private bool, limit int64) (bool, error) {
+	stamp, err := inv.remember(path)
+	if err != nil || stamp == (inventoryStamp{}) {
+		return false, err
+	}
+	if stamp.Mode&unix.S_IFMT != unix.S_IFREG || stamp.UID != uint32(os.Geteuid()) ||
+		stamp.Mode&0022 != 0 || (private && stamp.Mode&0777 != 0600) || stamp.Size > limit {
+		return false, retainedInventoryUnsafe
+	}
+	return true, nil
+}
+
+func (inv *retainedInventory) required(path string, private bool, limit int64) error {
+	ok, err := inv.regular(path, private, limit)
+	if err != nil || !ok {
+		return retainedInventoryUnsafe
+	}
+	return nil
+}
+
+func (inv *retainedInventory) fact(slug string) *retainedSession {
+	if inv.facts[slug] == nil {
+		inv.facts[slug] = &retainedSession{}
+	}
+	return inv.facts[slug]
+}
+
+func (inv *retainedInventory) namespace(name string) string {
+	return userstate.WorkspaceDirectory(inv.UserStateRoot, name, inv.Workspace)
+}
+
+var retainedCreationCompanion = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*\.[0-9a-f]{64}\.complete\.json(\.request)?$`)
+var retainedCreationPreset = regexp.MustCompile(`^\.direct-team-[0-9]+\.json$`)
+
+func (inv *retainedInventory) inspectCreations() error {
+	path := filepath.Join(inv.namespace("portal"), "creations")
+	names, err := inv.list(inv.UserStateRoot, path)
+	if err != nil || len(names) == 0 {
+		return err
+	}
+	receiptDir, err := openRetainedSnajpagentDirectory(inv.UserStateRoot, "portal", filepath.Base(inv.namespace("portal")), "creations")
+	if err != nil {
+		return err
+	}
+	defer receiptDir.Close()
+	var goalFiles, records []string
+	for _, name := range names {
+		if suffix, goal := strings.CutPrefix(name, ".goal-"); goal && strings.HasSuffix(suffix, ".txt") {
+			number := strings.TrimSuffix(suffix, ".txt")
+			value, err := strconv.ParseUint(number, 10, 32)
+			if err != nil || strconv.FormatUint(value, 10) != number {
+				return retainedInventoryUnsafe
+			}
+			goalFiles = append(goalFiles, name)
+		} else {
+			records = append(records, name)
+		}
+	}
+	ordinaryGoals := map[string]bool{}
+	for _, name := range records {
+		if retainedCreationCompanion.MatchString(name) || retainedCreationPreset.MatchString(name) ||
+			strings.HasPrefix(name, ".") && strings.HasSuffix(name, ".tmp") {
+			continue // Ordinary owners validate these auxiliary files.
+		}
+		if err := inv.required(filepath.Join(path, name), true, maxCreationReceiptBytes); err != nil {
+			return err
+		}
+		if slug, ok := strings.CutSuffix(name, ".json"); ok && session.ValidSlug(slug) {
+			var raw map[string]json.RawMessage
+			if err := readCreationJSON(filepath.Join(path, name), &raw); err != nil {
+				return err
+			}
+			var schema int
+			if json.Unmarshal(raw["schema"], &schema) != nil {
+				return retainedInventoryUnsafe
+			}
+			fact := inv.fact(slug)
+			if schema == snajpagentNewReceiptSchema {
+				receipt, data, err := readSnajpagentCreationReceiptAt(receiptDir, inv.WorkspaceName, inv.Workspace, slug)
+				if err != nil {
+					return err
+				}
+				fact.record, fact.raw = &receipt, data
+			} else {
+				var ordinary creationReceipt
+				if validateCreationReceiptShape(raw) != nil ||
+					readCreationJSON(filepath.Join(path, name), &ordinary) != nil ||
+					validateOrdinaryCreationReceipt(ordinary, inv.Workspace, slug) != nil {
+					return retainedInventoryUnsafe
+				}
+				fact.ordinary = true
+				if len(goalFiles) > 0 && (schema == 1 || schema == 3) && ordinary.Validated &&
+					(ordinary.Request.Kind == "new" || ordinary.Request.Kind == "plan") &&
+					validCreationRequestText(ordinary.Goal, session.MaxMessageBytes) {
+					ordinaryGoals[ordinary.Goal] = true
+				}
+			}
+			continue
+		}
+		compound, ok := strings.CutSuffix(name, ".initial-input.json")
+		slug, receipt, split := strings.Cut(compound, ".")
+		if !ok || !split || !session.ValidSlug(slug) || !messageDigestPattern.MatchString(receipt) {
+			return retainedInventoryUnsafe
+		}
+		fact := inv.fact(slug)
+		if fact.issuance != "" {
+			return retainedInventoryUnsafe
+		}
+		fact.issuance = name
+	}
+	for _, name := range goalFiles {
+		if err := inv.required(filepath.Join(path, name), true, session.MaxMessageBytes); err != nil {
+			return err
+		}
+		file, err := openRetainedSnajpagentFile(receiptDir, name)
+		if err != nil {
+			return err
+		}
+		var stat unix.Stat_t
+		if err := unix.Fstat(int(file.Fd()), &stat); err != nil || stat.Nlink != 1 {
+			file.Close()
+			return retainedInventoryUnsafe
+		}
+		data, err := readSnajpagentPrivateRecord(file, session.MaxMessageBytes)
+		file.Close()
+		if err != nil || !ordinaryGoals[string(data)] {
+			return retainedInventoryUnsafe
+		}
+	}
+	return nil
+}
+
+func (inv *retainedInventory) inspectPreparations() error {
+	base := inv.namespace("portal")
+	// Seal both directory inventories before the shared parser traverses them.
+	for _, name := range []string{"session-preparations", "session-preparation-mappings"} {
+		path := filepath.Join(base, name)
+		names, err := inv.list(inv.UserStateRoot, path)
+		if err != nil {
+			return err
+		}
+		for _, file := range names {
+			if strings.HasPrefix(file, ".") && strings.HasSuffix(file, ".tmp") {
+				continue
+			}
+			if err := inv.required(filepath.Join(path, file), true, maxPreparationBytes); err != nil {
+				return err
+			}
+		}
+	}
+	records, err := readPreparations(inv.ctx, base, inv.Workspace)
+	if err != nil {
+		return err
+	}
+	for _, record := range records {
+		if !record.managedNew() {
+			continue
+		}
+		fact := inv.fact(record.Slug)
+		if fact.prepared != nil || record.Managed.WorkspaceName != inv.WorkspaceName {
+			return retainedInventoryUnsafe
+		}
+		projection := record.managedReceipt()
+		encoded, err := projection.encode()
+		if err != nil || (fact.record == nil && record.State == "handed_off") ||
+			(fact.record != nil && !bytes.Equal(encoded, fact.raw)) {
+			return retainedInventoryUnsafe
+		}
+		fact.prepared = &record
+		inv.phases["preparation-"+record.Phase] = true
+	}
+	return nil
+}
+
+func (inv *retainedInventory) inspectBindingsAndContinuations() error {
+	digest := sha256.Sum256([]byte(inv.Workspace))
+	path := filepath.Join(inv.UserStateRoot, "session-backends", hex.EncodeToString(digest[:]))
+	names, err := inv.list(inv.UserStateRoot, path)
+	if err != nil {
+		return err
+	}
+	bindings := session.BackendBindingStore{Root: inv.UserStateRoot, Workspace: inv.Workspace}
+	for _, name := range names {
+		if strings.HasPrefix(name, ".") && strings.HasSuffix(name, ".tmp") {
+			continue
+		}
+		if slug, lock := strings.CutSuffix(name, ".binding.lock"); lock {
+			if !session.ValidSlug(slug) || inv.required(filepath.Join(path, name), true, 0) != nil {
+				return retainedInventoryUnsafe
+			}
+			continue
+		}
+		slug, ok := strings.CutSuffix(name, ".json")
+		if !ok || !session.ValidSlug(slug) || inv.required(filepath.Join(path, name), true, 64<<10) != nil {
+			return retainedInventoryUnsafe
+		}
+		binding, err := bindings.LoadRetained(slug)
+		if err != nil {
+			return err
+		}
+		fact := inv.fact(slug)
+		if binding.Backend == agentbackend.Pi {
+			fact.ordinary = true
+			continue
+		}
+		fact.binding = &binding
+	}
+	path = filepath.Join(inv.namespace("snajpagent"), "creation")
+	names, err = inv.list(inv.UserStateRoot, path)
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		slug, ok := strings.CutSuffix(name, ".json")
+		if !ok || !session.ValidSlug(slug) || inv.required(filepath.Join(path, name), true, 64<<10) != nil {
+			return retainedInventoryUnsafe
+		}
+		fact := inv.fact(slug)
+		if fact.record == nil {
+			return retainedInventoryUnsafe
+		}
+		custody, err := sessionlaunch.InspectRetained(inv.ctx, bindings, slug)
+		if err != nil || !matchesSnajpagentSpec(*fact.record, custody.Spec) ||
+			(custody.Binding.Revision == 0 && fact.binding != nil) ||
+			(custody.Binding.Revision != 0 && (fact.binding == nil || !reflect.DeepEqual(*fact.binding, custody.Binding))) {
+			return retainedInventoryUnsafe
+		}
+		if p := fact.prepared; p != nil && (custody.Spec.Descriptor.AppStorePath != p.Managed.Package ||
+			filepath.Dir(filepath.Dir(custody.Spec.InstanceDirectory)) != p.Managed.HostStateRoot) {
+			return retainedInventoryUnsafe
+		}
+		fact.lead = &custody
+		inv.phases[string(custody.Phase)] = true
+		if custody.Binding.Revision == 3 {
+			inv.phases["binding-ready"] = true
+		} else if custody.Binding.Revision == 2 {
+			inv.phases["binding-lead"] = true
+		} else if custody.Binding.Revision == 1 {
+			inv.phases["binding-creating"] = true
+		}
+	}
+	return nil
+}
+
+func (inv *retainedInventory) inspectTracking() error {
+	manifests := map[string]bool{}
+	for _, root := range []string{"work", "archive"} {
+		path := filepath.Join(inv.Workspace, root)
+		names, err := inv.list(inv.Workspace, path)
+		if err != nil {
+			return err
+		}
+		for _, slug := range names {
+			if !session.ValidSlug(slug) {
+				continue
+			}
+			dir := filepath.Join(path, slug)
+			stamp, err := inv.remember(dir)
+			if err != nil || stamp.Mode&unix.S_IFMT == unix.S_IFLNK {
+				return retainedInventoryUnsafe
+			}
+			if stamp.Mode&unix.S_IFMT != unix.S_IFDIR {
+				continue
+			}
+			if ok, err := inv.directory(inv.Workspace, dir); err != nil || !ok {
+				return retainedInventoryUnsafe
+			}
+			manifest, err := inv.regular(filepath.Join(dir, session.ManifestName), false, 1<<20)
+			if err != nil {
+				return err
+			}
+			if !manifest {
+				if root == "work" {
+					inv.fact(slug).manifestlessWork = true
+				}
+				continue
+			}
+			for _, name := range []string{"plan.md", "state.md"} {
+				if _, err := inv.regular(filepath.Join(dir, name), false, session.TrackingMaxSize); err != nil {
+					return err
+				}
+			}
+			if manifests[slug] {
+				return retainedInventoryUnsafe
+			}
+			manifests[slug] = true
+		}
+	}
+	for slug := range manifests {
+		fact := inv.fact(slug)
+		summary, err := session.Find(inv.Workspace, slug)
+		if err == nil {
+			fact.ordinary = true
+			continue
+		}
+		summary, err = session.FindSnajpagentTracking(inv.Workspace, slug)
+		if err != nil || fact.record == nil {
+			return retainedInventoryUnsafe
+		}
+		fact.tracking = summary
+	}
+	path := inv.namespace("sensitive-sessions")
+	names, err := inv.list(inv.UserStateRoot, path)
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		slug, ok := strings.CutSuffix(name, ".json")
+		if !ok || !session.ValidSlug(slug) || inv.required(filepath.Join(path, name), true, 4096) != nil {
+			return retainedInventoryUnsafe
+		}
+		inv.fact(slug).marker = true
+	}
+	return nil
+}
+
+func (inv *retainedInventory) inspect() error {
+	for _, inspect := range []func() error{
+		inv.inspectCreations, inv.inspectPreparations, inv.inspectBindingsAndContinuations, inv.inspectTracking, inv.inspectLifecycle,
+	} {
+		if err := inspect(); err != nil {
+			return err
+		}
+	}
+	for slug, fact := range inv.facts {
+		if err := inv.join(slug, fact); err != nil {
+			return err
+		}
+	}
+	if err := inv.inspectStops(); err != nil {
+		return err
+	}
+	return inv.inspectProviders()
+}
+
+func (inv *retainedInventory) join(slug string, fact *retainedSession) error {
+	receipt := fact.record
+	if receipt == nil && fact.prepared != nil {
+		projected := fact.prepared.managedReceipt()
+		receipt = &projected
+	}
+	var worktree bool
+	if receipt != nil || fact.manifestlessWork {
+		var err error
+		worktree, err = inv.directory(inv.Workspace, filepath.Join(inv.Workspace, "worktrees", slug))
+		if err != nil {
+			return err
+		}
+	}
+	if receipt == nil {
+		if fact.binding != nil || fact.tracking != nil || fact.issuance != "" || fact.archive ||
+			(fact.marker || fact.archiveCleanup || (fact.manifestlessWork && worktree)) && !fact.ordinary {
+			return retainedInventoryUnsafe
+		}
+		return nil
+	}
+	if fact.ordinary || fact.otherLifecycle || fact.binding != nil && fact.lead == nil || fact.record == nil && fact.marker {
+		return retainedInventoryUnsafe
+	}
+	epoch, err := session.CompletedRemovalHistory(inv.Workspace, slug, inv.UserStateRoot)
+	if err != nil || epoch != receipt.DeletionHistorySHA256 {
+		return retainedInventoryUnsafe
+	}
+	if fact.record != nil {
+		inv.phases["receipt-accepted"] = true
+	}
+	if fact.lead != nil && fact.lead.Host != (hostcontroller.RequestRef{}) {
+		if err := inv.inspectLaunch(*fact.lead); err != nil {
+			return err
+		}
+	}
+	if fact.tracking != nil {
+		tracking := fact.tracking
+		var phase string
+		switch tracking.Creation.State {
+		case "creating":
+			phase = "prepare"
+		case "ready":
+			phase = "ready"
+		default:
+			return retainedInventoryUnsafe
+		}
+		scope := SnajpagentReceiptScope{WorkspaceName: inv.WorkspaceName, Workspace: inv.Workspace, UserStateRoot: inv.UserStateRoot, Slug: slug}
+		if !worktree || !matchesSnajpagentTracking(tracking, *receipt, phase) ||
+			fact.marker != tracking.Sensitive || !matchesRetainedSnajpagentPrivacy(scope, tracking.Sensitive) {
+			return retainedInventoryUnsafe
+		}
+		inv.phases["tracking-"+tracking.Creation.State] = true
+	} else {
+		work, err := inv.directory(inv.Workspace, filepath.Join(inv.Workspace, "work", slug))
+		if err != nil || fact.marker || work || worktree {
+			return retainedInventoryUnsafe
+		}
+	}
+	if fact.issuance != "" {
+		if fact.lead == nil || fact.lead.Binding.Revision < 2 || fact.issuance != snajpagentInitialInputName(*receipt) {
+			return retainedInventoryUnsafe
+		}
+		directory, err := openRetainedSnajpagentReceiptDirectory(SnajpagentReceiptScope{
+			Workspace: inv.Workspace, WorkspaceName: inv.WorkspaceName, UserStateRoot: inv.UserStateRoot, Slug: slug,
+		})
+		if err != nil {
+			return err
+		}
+		file, err := openRetainedSnajpagentFile(directory, fact.issuance)
+		directory.Close()
+		if err != nil {
+			return err
+		}
+		issuance, err := decodeSnajpagentInitialInput(file)
+		file.Close()
+		progress := sessionlaunch.Progress{Binding: fact.lead.Binding, Lead: fact.lead.Owner}
+		ref := snajpagentRetainedInitialInputRef(progress, *receipt)
+		if err != nil || !issuance.matches(*receipt, progress.Binding, ref) {
+			return retainedInventoryUnsafe
+		}
+		inv.phases["input-issued"] = true
+	} else if fact.lead != nil && fact.lead.Phase == sessionlaunch.InputProved {
+		return retainedInventoryUnsafe
+	}
+	if fact.tracking != nil && fact.tracking.Creation.State == "ready" &&
+		(fact.lead == nil || fact.lead.Binding.Revision != 3 || fact.lead.Phase != sessionlaunch.InputProved) {
+		return retainedInventoryUnsafe
+	}
+	if fact.archive {
+		if fact.lead == nil || fact.lead.Binding.Revision != 3 || fact.tracking == nil || fact.tracking.Creation.State != "ready" {
+			return retainedInventoryUnsafe
+		}
+		ack, err := sessionlifecycle.InspectRetainedArchiveDrain(inv.Workspace, slug, sessionlifecycle.Retained{
+			Binding: fact.lead.Binding, Descriptor: fact.lead.Spec.Descriptor, Invocation: fact.lead.Running.InvocationRef,
+		})
+		if err != nil {
+			return err
+		}
+		inv.phases["archive-prepared"] = true
+		if ack {
+			inv.phases["archive-drained"] = true
+		}
+	}
+	return nil
+}
+
+func (inv *retainedInventory) inspectLaunch(lead sessionlaunch.LeadCustody) error {
+	spec := lead.Spec
+	if spec.WorkspaceUID != uint32(os.Geteuid()) ||
+		filepath.Dir(filepath.Dir(spec.InstanceDirectory)) != inv.HostStateRoot {
+		return retainedInventoryUnsafe
+	}
+	controller, err := hostcontroller.New(inv.HostStateRoot, inv.HostHelper)
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(spec.PackageRoot)
+	if ok, err := inv.directory(inv.HostStateRoot, dir); err != nil || !ok {
+		return retainedInventoryUnsafe
+	}
+	if err := inv.required(filepath.Join(dir, "launch.json"), true, 64<<10); err != nil {
+		return err
+	}
+	if _, err := inv.remember(spec.PackageRoot); err != nil {
+		return err
+	}
+	return controller.ValidateRequest(spec.Descriptor, lead.Host)
+}
+
+func (inv *retainedInventory) inspectLifecycle() error {
+	directory := filepath.Join(inv.Workspace, "worktrees", ".locks")
+	names, err := inv.list(inv.Workspace, directory)
+	if err != nil {
+		return err
+	}
+	other := []string{".archive-cleanup.json", ".services-cleanup.json", ".creation.json", ".start.json", ".fork.json",
+		session.AgentTeamRegistration().MigrationJournalSuffix}
+	for _, entry := range session.LifecycleJournals() {
+		if entry.Name != "archive" {
+			other = append(other, "."+entry.Name+".json")
+		}
+	}
+	ordinaryProgress := map[string]bool{}
+	for _, name := range names {
+		path := filepath.Join(directory, name)
+		slug, archive := strings.CutSuffix(name, ".archive.json")
+		if !archive {
+			for _, suffix := range other {
+				slug, matches := strings.CutSuffix(name, suffix)
+				if !matches {
+					continue
+				}
+				if !session.ValidSlug(slug) || inv.required(path, true, 1<<20) != nil {
+					return retainedInventoryUnsafe
+				}
+				fact := inv.fact(slug)
+				fact.otherLifecycle = true
+				fact.archiveCleanup = suffix == ".archive-cleanup.json" || fact.archiveCleanup
+				if suffix == ".delete.json" || suffix == ".revive.json" || suffix == ".services-cleanup.json" {
+					ordinaryProgress[slug] = true
+				}
+				break
+			}
+			continue
+		}
+		if !session.ValidSlug(slug) || inv.required(path, true, 64<<10) != nil {
+			return retainedInventoryUnsafe
+		}
+		file, err := os.OpenFile(path, os.O_RDONLY|unix.O_NONBLOCK|unix.O_NOFOLLOW, 0)
+		if err != nil {
+			return err
+		}
+		data, err := readSnajpagentPrivateRecord(file, 64<<10)
+		file.Close()
+		var fields map[string]json.RawMessage
+		var schema int
+		if err != nil || decodeCreationJSON(data, &fields) != nil || json.Unmarshal(fields["schema"], &schema) != nil {
+			return retainedInventoryUnsafe
+		}
+		fact := inv.fact(slug)
+		if schema == 6 {
+			fact.archive = true
+		} else if schema < 1 || schema > 5 || fields["snajpagent_stop_target"] != nil || fields["snajpagent_drained"] != nil {
+			return retainedInventoryUnsafe
+		} else {
+			fact.otherLifecycle = true
+			ordinaryProgress[slug] = true
+		}
+	}
+	for slug := range ordinaryProgress {
+		if inv.fact(slug).archive {
+			return retainedInventoryUnsafe
+		}
+		if progress, err := session.PendingLifecycleProgress(inv.Workspace, slug); err != nil || progress == nil {
+			return retainedInventoryUnsafe
+		}
+	}
+	return nil
+}
+
+func (inv *retainedInventory) inspectStops() error {
+	root := inv.namespace("snajpagent-stop")
+	slugs, err := inv.list(inv.UserStateRoot, root)
+	if err != nil {
+		return err
+	}
+	for _, slug := range slugs {
+		if !session.ValidSlug(slug) {
+			return retainedInventoryUnsafe
+		}
+		directory := filepath.Join(root, slug)
+		names, err := inv.list(inv.UserStateRoot, directory)
+		if err != nil {
+			return err
+		}
+		for _, name := range names {
+			fact := inv.facts[slug]
+			if fact == nil || fact.record == nil || fact.lead == nil || fact.lead.Binding.Revision != 3 ||
+				inv.required(filepath.Join(directory, name), true, 16<<10) != nil {
+				return retainedInventoryUnsafe
+			}
+			progress := sessionlaunch.Progress{Binding: fact.lead.Binding, Lead: fact.lead.Owner}
+			ref := snajpagentRetainedInitialInputRef(progress, *fact.record)
+			intent, err := (stop.Store{Root: inv.UserStateRoot}).LoadRetainedEntry(ref.Conversation, name)
+			if err != nil || intent.Target.Execution != snajpagentInitialInputTarget(ref) ||
+				intent.Target.BindingRevision != fact.lead.Binding.Revision || intent.Target.Owner != fact.lead.Owner ||
+				intent.Target.OriginalRoot != fact.lead.Spec.Worker.WorkingDirectory {
+				return retainedInventoryUnsafe
+			}
+			inv.phases["stop-retained"] = true
+		}
+	}
+	return nil
+}
+
+func (inv *retainedInventory) inspectProviders() error {
+	store := primaryselection.Store{Root: inv.UserStateRoot}
+	directory := store.RetainedDirectory(inv.Workspace)
+	names, err := inv.list(inv.UserStateRoot, directory)
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		if err := inv.required(filepath.Join(directory, name), true, 64<<10); err != nil {
+			return err
+		}
+		scope, origin, terminal, err := store.InspectRetained(inv.ctx, inv.Workspace, name)
+		fact := inv.facts[scope.Session.Slug]
+		if err != nil || fact == nil || fact.record == nil || fact.lead == nil || fact.tracking == nil ||
+			fact.tracking.Creation.State != "ready" ||
+			scope.DeletionEpoch != fact.record.DeletionHistorySHA256 || scope.ReceiptSHA256 != planDigest(string(fact.raw)) ||
+			!origin.MatchesRetained(scope, *fact.lead) {
+			return retainedInventoryUnsafe
+		}
+		phase := "provider-pending"
+		if terminal {
+			phase = "provider-terminal"
+		}
+		inv.phases[phase] = true
+	}
+	return nil
+}
