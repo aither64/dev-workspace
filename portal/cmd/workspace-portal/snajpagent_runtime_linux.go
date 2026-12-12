@@ -12,6 +12,9 @@ import (
 )
 
 func handleSnajpagentRuntime(args []string) error {
+	if len(args) > 0 && args[0] == "attach-lead" {
+		return handleSnajpagentAttach(args[1:])
+	}
 	if (len(args) != 11 && len(args) != 13) || args[0] != "supervise" || args[1] != "--launch-request" ||
 		args[3] != "--instance" || args[5] != "--request" || args[7] != "--digest" || args[9] != "--instance-dir" {
 		return supervisor.ErrIdentity
