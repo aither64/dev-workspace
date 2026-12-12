@@ -1,6 +1,6 @@
 // Package sessionview speaks snajpagent's Linux SV/1 owner protocol. Callers
 // resolve an authorized native owner before dialing and own submission recovery.
-// The wire reference is snajpagent 2c3ce2674d22's design/session-view.md and
+// The wire reference is snajpagent 254b298cd135's design/session-view.md and
 // src/session_view.c. The owner keeps receipt lookup in memory per instance.
 package sessionview
 
@@ -59,15 +59,17 @@ type Client struct {
 	identity Identity
 	features map[string]bool
 
-	mu            sync.Mutex
-	generation    uint64
-	state         State
-	stateUnread   bool
-	pendingID     string
-	pendingTurn   turnExpectation
-	terminal      Receipt
-	pendingPause  GoalPauseRequest
-	terminalPause GoalPauseReceipt
+	mu             sync.Mutex
+	generation     uint64
+	state          State
+	stateUnread    bool
+	pendingID      string
+	pendingTurn    turnExpectation
+	terminal       Receipt
+	pendingPause   GoalPauseRequest
+	terminalPause  GoalPauseReceipt
+	pendingSelect  SelectPrimaryRequest
+	terminalSelect SelectPrimaryReceipt
 }
 
 // Probe performs a passive hello for the exact native session and returns the
@@ -367,7 +369,7 @@ func (c *Client) receive(ctx context.Context) (message, string, error) {
 		if c.Supports(GoalPauseCapability) {
 			goalOwner = c.identity
 		}
-		state, err := decodeState(reply, c.state, goalOwner)
+		state, err := decodeState(reply, c.state, goalOwner, c.Supports(SelectPrimaryCapability))
 		if err != nil {
 			return nil, "", c.fail(ctx, err)
 		}

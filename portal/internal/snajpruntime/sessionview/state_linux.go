@@ -19,6 +19,9 @@ type State struct {
 	Model       string
 	Effort      string
 	ServiceTier string
+	// SettingsRevision binds the primary tuple to this observation and live
+	// owner. It is empty when the owner lacks SelectPrimaryCapability.
+	SettingsRevision string
 	// ActiveTurnID is empty when there is no active turn or an older owner
 	// has not published the ID.
 	ActiveTurnID string
@@ -54,7 +57,7 @@ func (c *Client) NextState(ctx context.Context) (State, error) {
 	return c.state, nil
 }
 
-func decodeState(reply message, previous State, goalOwner Identity) (State, error) {
+func decodeState(reply message, previous State, goalOwner Identity, selectPrimary bool) (State, error) {
 	if len(reply) != 2 || reply["state"] == nil {
 		return State{}, ErrProtocol
 	}
@@ -89,6 +92,16 @@ func decodeState(reply message, previous State, goalOwner Identity) (State, erro
 		state.Schema < previous.Schema || (state.End == previous.End) != (state.Sequence == previous.Sequence) ||
 		(state.End == previous.End && state.SHA256 != previous.SHA256)) {
 		return State{}, protocolField("journal boundary regressed")
+	}
+	if selectPrimary {
+		settings := PrimarySettings{Provider: state.Provider, Model: state.Model, Effort: state.Effort}
+		if !inner.read("settings_revision", &state.SettingsRevision) ||
+			!lowerHex(state.SettingsRevision, 64) || !settings.valid() ||
+			(state.SettingsRevision == previous.SettingsRevision &&
+				(state.Sequence != previous.Sequence || state.Provider != previous.Provider ||
+					state.Model != previous.Model || state.Effort != previous.Effort)) {
+			return State{}, protocolField("primary settings")
+		}
 	}
 	if goalOwner != (Identity{}) {
 		goals := ActiveGoals{Owner: goalOwner, TurnID: state.ActiveTurnID}
