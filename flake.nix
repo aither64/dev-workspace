@@ -89,26 +89,37 @@
           piModelConfig ? null,
           providerFallbackConfig ? null,
           snajpagentTerminalAttachRevision ? null,
+          snajpagentCodexEnrollmentRevision ? null,
           userNamespace ? "dev-workspaces",
         }:
         let
-          snajpagentTerminalAttach =
-            if snajpagentTerminalAttachRevision == null then
+          lockedLinuxNative =
+            feature: revision:
+            if revision == null then
               null
             else
               assert nixpkgs.lib.assertMsg (
                 pkgs.stdenv.hostPlatform.isLinux
-                && builtins.isString snajpagentTerminalAttachRevision
-                && builtins.match "[0-9a-f]{40}" snajpagentTerminalAttachRevision != null
-                && snajpagentTerminalAttachRevision == (snajpagent.rev or null)
-              ) "snajpagent terminal attach requires the exact locked Linux native revision";
+                && builtins.isString revision
+                && builtins.match "[0-9a-f]{40}" revision != null
+                && revision == (snajpagent.rev or null)
+              ) "snajpagent ${feature} requires the exact locked Linux native revision";
+              snajpagentNative;
+          attachPackage = lockedLinuxNative "terminal attach" snajpagentTerminalAttachRevision;
+          snajpagentTerminalAttach =
+            if attachPackage == null then
+              null
+            else
               {
-                package = snajpagentNative;
+                package = attachPackage;
                 # Use the same locale archive as the native install check.
                 inherit (import snajpagent.inputs.nixpkgs { inherit system; }) glibcLocales;
               };
+          enrollmentPackage = lockedLinuxNative "Codex enrollment" snajpagentCodexEnrollmentRevision;
         in
-        pkgs.callPackage (import ./nix/workspace-portal.nix { inherit snajpagentTerminalAttach; }) {
+        pkgs.callPackage (import ./nix/workspace-portal.nix {
+          inherit snajpagentTerminalAttach enrollmentPackage;
+        }) {
           src = self;
           codex = mkCodexPackage {
             inherit pkgs;

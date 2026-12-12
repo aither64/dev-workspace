@@ -20,13 +20,31 @@ let
   checkedComposed = composed.override { doCheck = true; };
   native = self.packages.${system}.snajpagent;
   managed = self.lib.mkPackageWithSnajpagent pkgs.hello { inherit pkgs; };
-  attach = package: revision: self.lib.mkPackageWithSnajpagent package {
-    inherit pkgs;
+  managedWith = package: options: self.lib.mkPackageWithSnajpagent package ({ inherit pkgs; } // options);
+  attach = package: revision: managedWith package {
     snajpagentTerminalAttachRevision = revision;
   };
+  enroll = package: revision: managedWith package {
+    snajpagentCodexEnrollmentRevision = revision;
+  };
+  attachOnly = attach native native.sourceRevision;
+  enrollmentOnly = enroll native native.sourceRevision;
+  combined = revision: managedWith native {
+    snajpagentTerminalAttachRevision = native.sourceRevision;
+    snajpagentCodexEnrollmentRevision = revision;
+  };
+  both = combined native.sourceRevision;
   rejects = package: !(builtins.tryEval package.drvPath).success;
+  wrongRevision = lib.concatStrings (lib.replicate 40 "0");
+  mismatchedNative = pkgs.hello // { inherit (native) sourceRevision; };
   hasAttachProbe = package: lib.hasInfix "snajpagent-terminal-attach.json" package.postFixup
     || lib.hasInfix "test_session_attach_fd.py" package.postFixup;
+  hasEnrollmentMarker = package: lib.hasInfix "snajpagent-codex-enrollment.json" package.postFixup;
+  hasEnrollmentProbe = package: lib.hasInfix "--internal-codex-enrollment-v1" package.postFixup;
+  nativeLink = builtins.unsafeDiscardStringContext "${native}/bin/snajpagent";
+  usesFixedNativeLink = package:
+    lib.hasInfix "ln -s ${nativeLink}" package.postInstall
+    && lib.hasInfix ''test "$(readlink "$out/bin/snajpagent")" = ${nativeLink}'' package.postFixup;
   checkNames = builtins.attrNames self.checks.${system};
   essentialNames = [
     "package" "ruby-essential-verification" "package-check-separation"
@@ -75,11 +93,28 @@ assert (self.lib.mkPackageWithSnajpagent null { inherit pkgs; }).drvPath == pack
 assert !(lib.hasInfix "/bin/snajpagent" package.postInstall)
   && !(lib.hasInfix "snajpagent-runtime.json" package.postInstall);
 assert !(hasAttachProbe package) && !(hasAttachProbe managed) && !(hasInput managed native);
+assert (enroll pkgs.hello null).drvPath == managed.drvPath;
+assert builtins.all (candidate: !(hasEnrollmentMarker candidate || hasEnrollmentProbe candidate))
+  [ package managed attachOnly ];
+assert hasAttachProbe attachOnly && !(hasAttachProbe enrollmentOnly);
+assert hasAttachProbe both;
+assert builtins.all (candidate: hasEnrollmentMarker candidate && hasEnrollmentProbe candidate)
+  [ enrollmentOnly both ];
+assert builtins.all (candidate: !candidate.doCheck && usesFixedNativeLink candidate && hasInput candidate native)
+  [ attachOnly enrollmentOnly both ];
 assert rejects (attach null native.sourceRevision);
 assert rejects (attach native "wrong-revision");
-assert rejects (attach native (lib.concatStrings (lib.replicate 40 "0")));
-assert rejects (attach (pkgs.hello // { inherit (native) sourceRevision; }) native.sourceRevision);
-assert rejects ((attach native native.sourceRevision).override { snajpagentPackage = pkgs.hello; });
+assert rejects (attach native wrongRevision);
+assert rejects (attach mismatchedNative native.sourceRevision);
+assert rejects (attachOnly.override { snajpagentPackage = pkgs.hello; });
+assert rejects (enroll null native.sourceRevision);
+assert rejects (enroll native "wrong-revision");
+assert rejects (enroll native wrongRevision);
+assert rejects (enroll mismatchedNative native.sourceRevision);
+assert rejects (combined wrongRevision);
+assert rejects (enrollmentOnly.override { snajpagentPackage = pkgs.hello; });
+assert rejects (enrollmentOnly.override { snajpagentPackage = native // { inherit (pkgs.hello) outPath; }; });
+assert rejects (both.override { snajpagentPackage = null; });
 assert self.apps.${system}.workspace-host.program == "${package}/bin/workspace-host";
 assert checkedPackage.doCheck && self.checks.${system}.package.drvPath == checkedPackage.drvPath;
 assert package ? rubyChecks && builtins.all (name: builtins.elem name checkNames)

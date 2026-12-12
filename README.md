@@ -138,6 +138,16 @@ installed native link. It writes
 passes. The default `null` keeps the standard smoke checks and omits the
 attach marker. Verify workspace admission and private history separately.
 
+To check local Codex enrollment, pass the full revision of this flake's
+locked native package as `snajpagentCodexEnrollmentRevision` in the
+second argument set. The build tests the installed executable with a
+temporary credential store and writes
+`share/dev-workspace/snajpagent-codex-enrollment.json` only if the
+offline checks pass. The marker confirms that the package supports the
+check. It says nothing about a workspace's current login or model access.
+The option defaults to `null` and works independently of terminal attach.
+If you enable both checks, use the same revision for both.
+
 If `portal` names the dev-workspace input, setting
 `portal.inputs.snajpagent.follows = "native"` also selects the standalone
 `portal.packages.${system}.snajpagent` in that consumer graph. The stock
