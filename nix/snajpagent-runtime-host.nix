@@ -48,13 +48,26 @@ in
     };
     new = lib.mkOption {
       default = null;
-      type = lib.types.nullOr (lib.types.submodule {
-        options = {
-          workspaceName = lib.mkOption { type = lib.types.str; };
-          workspaceRoot = lib.mkOption { type = lib.types.str; };
-          gatewayProvider = lib.mkOption { type = lib.types.str; };
-        };
-      });
+      type = lib.types.nullOr (
+        lib.types.submodule {
+          options = {
+            workspaceName = lib.mkOption { type = lib.types.str; };
+            workspaceRoot = lib.mkOption { type = lib.types.str; };
+            gatewayProvider = lib.mkOption { type = lib.types.str; };
+            gatewayTextV1 = lib.mkOption {
+              type = lib.types.bool;
+              default = false;
+              description = ''
+                Allow a compatible portal to create text-only snajpagent sessions using the
+                configured gateway. First select a package whose portal, CLI attach and retained
+                inventory readers support both declaration versions. Follow the cutover procedure
+                in docs/snajpagent-runtime-host.md before changing this option in either direction.
+                On rollback, restore schema 1 before selecting a package that reads only schema 1.
+              '';
+            };
+          };
+        }
+      );
       description = "Private snajpagent New dependencies for one registered workspace and installed gateway provider.";
     };
   };
@@ -78,17 +91,20 @@ in
     environment.systemPackages = [ tools ];
     environment.etc."dev-workspaces/snajpagent-new.json" = lib.mkIf (new != null) {
       mode = "0444";
-      text = builtins.toJSON {
-        schema = 1;
-        workspace_name = new.workspaceName;
-        workspace_root = new.workspaceRoot;
-        gateway_provider = new.gatewayProvider;
-        owner_uid = owner.uid;
-        owner_home = owner.home;
-        state_root = cfg.stateRoot;
-        host_helper = "${tools}/bin/workspace-snajpagent-host";
-        nix_store = "${config.nix.package}/bin/nix-store";
-      };
+      text = builtins.toJSON (
+        {
+          schema = if new.gatewayTextV1 then 2 else 1;
+          workspace_name = new.workspaceName;
+          workspace_root = new.workspaceRoot;
+          gateway_provider = new.gatewayProvider;
+          owner_uid = owner.uid;
+          owner_home = owner.home;
+          state_root = cfg.stateRoot;
+          host_helper = "${tools}/bin/workspace-snajpagent-host";
+          nix_store = "${config.nix.package}/bin/nix-store";
+        }
+        // lib.optionalAttrs new.gatewayTextV1 { gateway_text_v1 = true; }
+      );
     };
     systemd.tmpfiles.rules = [ "d ${hostState} 0700 root root -" ];
     security.sudo.extraRules = [

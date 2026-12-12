@@ -16,6 +16,34 @@ and fixed host helper. The application still comes from the independently
 selected user profile. Enabling this prerequisite only prepares the host.
 A compatible application must advertise the supervisor contract below.
 
+## Changing the gateway declaration
+
+Leave `services.dev-workspaces.snajpagentRuntime.new.gatewayTextV1` off until
+the selected application supports the workflow. With `new` configured, the
+default writes schema 1. Enabling the option writes schema 2. First select a
+package that can read both versions in the portal, CLI attach and retained
+inventory. The declaration alone cannot authorize an action.
+
+System activation can replace the declaration while a portal is serving a
+response. Use the same procedure in both directions, even when New is disabled.
+
+1. Block new requests and CLI commands. Prevent automatic restarts, stop every
+   portal that uses the workspace and wait for its writers, helpers and child
+   processes to exit. Leave the original snajpagent session service running.
+2. Hold the workspace transition lock exclusively, then take the creation
+   authority directory lock exclusively. The locks cover participating
+   processes only. If any earlier writer can still run or you cannot verify
+   the drain, keep access closed and stop here.
+3. Replace the declaration under both locks. Verify the resulting file,
+   selected profile and registration. Release both locks before starting the
+   compatible portal. Check its executable, workspace socket and access
+   through the registered host before reopening traffic.
+4. If the change is interrupted, keep access closed. Stop and drain the portal
+   again and reconcile any pending attempts before retrying. On rollback,
+   restore and verify schema 1 under the same exclusion before selecting a
+   reader that only accepts schema 1. Retain a package that can read and
+   recover existing sessions.
+
 ## Storage
 
 `services.dev-workspaces.snajpagentRuntime.stateRoot` defaults to
