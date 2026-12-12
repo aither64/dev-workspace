@@ -133,18 +133,19 @@ func (s *Server) publishSnajpagentCreationReceipt(receipt snajpagentCreationRece
 	if err != nil {
 		return err
 	}
-	return s.publishSnajpagentCreationFile(s.creationPath(receipt.Request.Slug), data)
-}
-
-func (s *Server) publishSnajpagentCreationFile(path string, data []byte) error {
-	directory := s.creationDirectory()
-	if err := os.MkdirAll(directory, 0700); err != nil {
-		return err
-	}
-	if err := privatePreparationDirectory(directory); err != nil {
+	path := s.creationPath(receipt.Request.Slug)
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
 	if err := syncPreparationDirectory(s.operationStore.directory); err != nil {
+		return err
+	}
+	return publishSnajpagentPrivateFile(path, data)
+}
+
+func publishSnajpagentPrivateFile(path string, data []byte) error {
+	directory := filepath.Dir(path)
+	if err := privatePreparationDirectory(directory); err != nil {
 		return err
 	}
 	file, err := os.CreateTemp(directory, ".creation-*.tmp")

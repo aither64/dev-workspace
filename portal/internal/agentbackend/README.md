@@ -362,6 +362,20 @@ to the matching trusted issuance. A replacement owner leaves the original
 outcome unknown. Issuance files stay outside startup and legacy receipt
 enumeration.
 
+The Linux candidate composition takes the exact package selected by the
+portal profile, the installed host-state and helper paths, the authorized
+provider configuration and the original attachment renderer. It checks the
+accepted config and rendered input digests before provisioning. The caller
+provides the existing canonical work directory and a trusted callback for
+the exact request's Nix GC root. The callback may register the root before
+launch and only verifies it during recovery. The candidate atomically
+publishes the accepted private member configuration and uses the existing
+launch controller to stage the host and lead. The native input endpoint is
+derived from that instance, the lead dotdir and the retained native session.
+The default Linux verifier checks the original detached writer and socket
+before the adapter opens the input exchange. The public New workflow still
+needs an owner for renderer and GC registration wiring and tracking.
+
 Before enabling snajpagent creation, the owning lifecycle and
 supervisor paths must verify exact receipt and runtime ownership. Package
 transitions need a target capability for preserving those records and a

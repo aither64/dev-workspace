@@ -123,6 +123,17 @@ func (s *Server) readSnajpagentInitialInput(receipt snajpagentCreationReceipt) (
 // native operation ID is allocated exclusively to this issuance on this lead.
 // A retained or uncertain claim can never dispatch again.
 func (s *Server) dispatchSnajpagentInitialInput(ctx context.Context, receipt snajpagentCreationReceipt, spec sessionlaunch.Spec, host sessionlaunch.Host, worker sessionlaunch.Worker, wire string, endpoint snajpagentInitialInputEndpoint) error {
+	_, err := s.withSnajpagentCreationController(ctx, receipt, spec, host, worker, func(ctx context.Context, controller *sessionlaunch.Controller) (sessionlaunch.Progress, error) {
+		progress, err := controller.Inspect(spec)
+		if err != nil {
+			return progress, err
+		}
+		return progress, s.dispatchSnajpagentInitialInputLocked(ctx, controller, receipt, progress, wire, endpoint)
+	})
+	return err
+}
+
+func (s *Server) dispatchSnajpagentInitialInputLocked(ctx context.Context, controller *sessionlaunch.Controller, receipt snajpagentCreationReceipt, progress sessionlaunch.Progress, wire string, endpoint snajpagentInitialInputEndpoint) error {
 	if endpoint == nil {
 		return sessionlaunch.ErrHeld
 	}
@@ -130,52 +141,45 @@ func (s *Server) dispatchSnajpagentInitialInput(ctx context.Context, receipt sna
 	if !validCreationRequestText(wire, session.MaxMessageBytes) || planDigest(wire) != input.WireSHA256 {
 		return sessionlaunch.ErrConflict
 	}
-	_, err := s.withSnajpagentCreationController(ctx, receipt, spec, host, worker, func(ctx context.Context, controller *sessionlaunch.Controller) (sessionlaunch.Progress, error) {
-		progress, err := controller.Inspect(spec)
-		if err != nil {
-			return progress, err
+	if progress.Phase != sessionlaunch.LeadProved || progress.Binding.State != "creating" || progress.Binding.Revision != 2 {
+		return sessionlaunch.ErrHeld
+	}
+	ref := snajpagentRetainedInitialInputRef(progress, receipt)
+	issuance := snajpagentInitialInputIssuance{Schema: 1, ReceiptID: receipt.ReceiptID, Owner: ref.Owner, Wire: wire,
+		Observation: snajpagentInitialInputObservation{Target: snajpagentInitialInputTarget(ref),
+			BrowserID: input.BrowserID, OperationID: input.OperationID, PayloadDigest: input.PayloadDigest, WireSHA256: input.WireSHA256},
+	}
+	if !issuance.matches(receipt, progress.Binding, ref) {
+		return sessionlaunch.ErrConflict
+	}
+	if retained, err := s.readSnajpagentInitialInput(receipt); !errors.Is(err, os.ErrNotExist) {
+		if err != nil || retained != issuance {
+			return sessionlaunch.ErrConflict
 		}
-		if progress.Phase != sessionlaunch.LeadProved || progress.Binding.State != "creating" || progress.Binding.Revision != 2 {
-			return progress, sessionlaunch.ErrHeld
-		}
-		ref := snajpagentRetainedInitialInputRef(progress, receipt)
-		issuance := snajpagentInitialInputIssuance{Schema: 1, ReceiptID: receipt.ReceiptID, Owner: ref.Owner, Wire: wire,
-			Observation: snajpagentInitialInputObservation{Target: snajpagentInitialInputTarget(ref),
-				BrowserID: input.BrowserID, OperationID: input.OperationID, PayloadDigest: input.PayloadDigest, WireSHA256: input.WireSHA256},
-		}
-		if !issuance.matches(receipt, progress.Binding, ref) {
-			return progress, sessionlaunch.ErrConflict
-		}
-		if retained, err := s.readSnajpagentInitialInput(receipt); !errors.Is(err, os.ErrNotExist) {
-			if err != nil || retained != issuance {
-				return progress, sessionlaunch.ErrConflict
-			}
-			return progress, sessionlaunch.ErrHeld
-		}
-		adapter, identity, err := issuance.bind(ctx, ref, endpoint)
-		if err != nil {
-			return progress, err
-		}
-		if err := controller.Admit(ctx, ref.Conversation.Session, receipt.ReceiptID); err != nil {
-			return progress, err
-		}
-		data, err := json.Marshal(issuance)
-		if err != nil {
-			return progress, err
-		}
-		if err := s.publishSnajpagentCreationFile(s.snajpagentInitialInputPath(receipt), data); err != nil {
-			return progress, fmt.Errorf("%w: cannot confirm initial input issuance: %w", sessionlaunch.ErrHeld, err)
-		}
-		result, err := adapter.Dispatch(ctx, identity)
-		if err != nil {
-			return progress, fmt.Errorf("%w: initial input admission: %w", sessionlaunch.ErrHeld, err)
-		}
-		if !snajpagentCommittedInput(result.Native, ref.OperationID) {
-			return progress, sessionlaunch.ErrHeld
-		}
-		return progress, nil
-	})
-	return err
+		return sessionlaunch.ErrHeld
+	}
+	adapter, identity, err := issuance.bind(ctx, ref, endpoint)
+	if err != nil {
+		return err
+	}
+	if err := controller.Admit(ctx, ref.Conversation.Session, receipt.ReceiptID); err != nil {
+		return err
+	}
+	data, err := json.Marshal(issuance)
+	if err != nil {
+		return err
+	}
+	if err := publishSnajpagentPrivateFile(s.snajpagentInitialInputPath(receipt), data); err != nil {
+		return fmt.Errorf("%w: cannot confirm initial input issuance: %w", sessionlaunch.ErrHeld, err)
+	}
+	result, err := adapter.Dispatch(ctx, identity)
+	if err != nil {
+		return fmt.Errorf("%w: initial input admission: %w", sessionlaunch.ErrHeld, err)
+	}
+	if !snajpagentCommittedInput(result.Native, ref.OperationID) {
+		return sessionlaunch.ErrHeld
+	}
+	return nil
 }
 
 func snajpagentCommittedInput(native sessionview.Receipt, operationID string) bool {
@@ -185,35 +189,36 @@ func snajpagentCommittedInput(native sessionview.Receipt, operationID string) bo
 // Ready publication joins the private one-shot issuance to the original
 // owner's passive receipt. A native ID-only reply alone proves no payload.
 func (s *Server) reconcileSnajpagentInitialInput(ctx context.Context, receipt snajpagentCreationReceipt, spec sessionlaunch.Spec, host sessionlaunch.Host, worker sessionlaunch.Worker, endpoint snajpagentInitialInputEndpoint) (sessionlaunch.Progress, error) {
-	if endpoint == nil {
-		return sessionlaunch.Progress{}, sessionlaunch.ErrHeld
-	}
 	return s.withSnajpagentCreationController(ctx, receipt, spec, host, worker, func(ctx context.Context, controller *sessionlaunch.Controller) (sessionlaunch.Progress, error) {
 		progress, err := controller.Inspect(spec)
 		if err != nil {
 			return progress, err
 		}
-		ref := snajpagentRetainedInitialInputRef(progress, receipt)
 		issuance, err := s.readSnajpagentInitialInput(receipt)
 		if err != nil {
 			return progress, fmt.Errorf("%w: original initial input issuance unavailable: %w", sessionlaunch.ErrHeld, err)
 		}
-		if !issuance.matches(receipt, progress.Binding, ref) {
-			return progress, sessionlaunch.ErrHeld
+		return reconcileSnajpagentInitialInputLocked(ctx, controller, receipt, spec, progress, issuance, endpoint)
+	})
+}
+
+func reconcileSnajpagentInitialInputLocked(ctx context.Context, controller *sessionlaunch.Controller, receipt snajpagentCreationReceipt, spec sessionlaunch.Spec, progress sessionlaunch.Progress, issuance snajpagentInitialInputIssuance, endpoint snajpagentInitialInputEndpoint) (sessionlaunch.Progress, error) {
+	ref := snajpagentRetainedInitialInputRef(progress, receipt)
+	if endpoint == nil || !issuance.matches(receipt, progress.Binding, ref) {
+		return progress, sessionlaunch.ErrHeld
+	}
+	return publishSnajpagentReady(ctx, controller, receipt, spec, func(ctx context.Context, fresh sessionlaunch.InitialInputRef) (snajpagentObservedInput, error) {
+		if fresh != ref {
+			return snajpagentObservedInput{}, sessionlaunch.ErrHeld
 		}
-		return publishSnajpagentReady(ctx, controller, receipt, spec, func(ctx context.Context, fresh sessionlaunch.InitialInputRef) (snajpagentObservedInput, error) {
-			if fresh != ref {
-				return snajpagentObservedInput{}, sessionlaunch.ErrHeld
-			}
-			adapter, identity, err := issuance.bind(ctx, fresh, endpoint)
-			if err != nil {
-				return snajpagentObservedInput{}, err
-			}
-			result, err := adapter.Lookup(ctx, identity)
-			if err != nil {
-				return snajpagentObservedInput{}, err
-			}
-			return snajpagentObservedInput{Observation: issuance.Observation, Owner: issuance.Owner, Native: result.Native}, nil
-		})
+		adapter, identity, err := issuance.bind(ctx, fresh, endpoint)
+		if err != nil {
+			return snajpagentObservedInput{}, err
+		}
+		result, err := adapter.Lookup(ctx, identity)
+		if err != nil {
+			return snajpagentObservedInput{}, err
+		}
+		return snajpagentObservedInput{Observation: issuance.Observation, Owner: issuance.Owner, Native: result.Native}, nil
 	})
 }
