@@ -3409,10 +3409,7 @@ func (service Service) assignLocked(ctx context.Context, slug, rootThreadID, fro
 			return codex.SendReceipt{}, fmt.Errorf("member %s has no report policy: %w", to, err)
 		}
 	}
-	envelope := fmt.Sprintf("Team assignment from %s to %s:\n\n%s", from, target.Address, strings.TrimSpace(message))
-	if to != "lead" {
-		envelope += "\n\nSend results or blocking questions to lead with report_to_lead. Use a new message_id for each message; reuse it only to retry that message."
-	}
+	envelope := teamAssignmentEnvelope(from, target.Address, message)
 	action := "team:" + slug + ":" + from + ":" + to
 	options, accepted, err := ResolveReadPolicyRetry(ctx, service.Client, service.Store.workspace, slug, targetThread, envelope, messageID, action, codex.TurnOptions{Model: model, ReasoningEffort: effort, ThreadPolicy: policy})
 	if err != nil {
@@ -3444,6 +3441,14 @@ func (service Service) assignLocked(ctx context.Context, slug, rootThreadID, fro
 		}
 	}
 	return service.Client.SendWithOptions(ctx, targetThread, envelope, messageID, action, options)
+}
+
+func teamAssignmentEnvelope(from, to, message string) string {
+	envelope := fmt.Sprintf("Team assignment from %s to %s:\n\n%s", from, to, strings.TrimSpace(message))
+	if to != "lead" {
+		envelope += "\n\nSend results or blocking questions to lead with report_to_lead. Use a new message_id for each message; reuse it only to retry that message."
+	}
+	return envelope
 }
 
 // Saved-only reconciliation owns destination team exclusion and reads only the
