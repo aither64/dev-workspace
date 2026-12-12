@@ -105,7 +105,152 @@ async function mountedWriterRecovery(mode) {
   }
 }
 
+async function managedNewHTTP(sensitive) {
+  const origin = baseURL.replace(/^http:/, "https:");
+  const get = (path, headers = {}) => fetch(baseURL + path, {headers});
+  const sendManaged = (path, options = {}) => fetch(baseURL+path, {...options, headers: {Origin: origin, ...options.headers}});
+  const expectResponse = async (response, status) => {
+    const raw = await response.text();
+    assert.equal(response.status, status, raw);
+    assert.ok(!raw.includes("Sealed browser text"), "managed response disclosed the original request");
+    return raw;
+  };
+  const page = await expectResponse(await get("/"), 200);
+  assert.match(page, /value="codex"[^>]*selected/);
+  assert.match(page, /value="snajpagent" data-fixed-provider="fixture-gateway"/);
+  const shipped = await expectResponse(await get("/static/preparation.js?v=11"), 200);
+  const context = {URLSearchParams, module: {exports: {}}};
+  require("node:vm").runInNewContext(shipped, context);
+  const {createRequestDraft, normalizeDraft} = context.module.exports;
+
+  const requestId = id(1), saved = storage();
+  const fields = {name:"managed", goal:"Sealed browser text", date:"2026-10-18", model:"fixture-model",
+    effort:"low", sensitive:sensitive ? "true" : "", daybreak:"", team:"", catalogDigest:"", provider:"",
+    browserNotificationsEnabled:false};
+  const headers = {Accept:"application/json", "Content-Type":"application/x-www-form-urlencoded"};
+  let accepted, frozenBody, calls = 0;
+  const draftOptions = {storage:saved, randomUUID:()=>requestId, fields, fetch:async (path, options)=>{
+    assert.equal(path, "/sessions", "managed recovery must confirm by exact POST");
+    calls++;
+    const response = await sendManaged(path, options);
+    if (calls === 1) {
+      frozenBody = options.body;
+      accepted = JSON.parse(await expectResponse(response, 202));
+      throw new Error("lost confirmation");
+    }
+    assert.equal(options.body, frozenBody);
+    return response;
+  }};
+  const draft = createRequestDraft(draftOptions);
+  draft.bindScope({id:id(78), url:`/uploads/d-${id(78)}`}); // empty ordinary scope survives editing
+  assert.throws(() => draft.selectBackend("snajpagent", {provider:"fixture-gateway"}, 1));
+  draft.selectBackend("snajpagent", {provider:"fixture-gateway", model:"fixture-model", effort:"low", automaticGoals:false});
+  assert.equal(draft.draft.schema, 8);
+  assert.equal(draft.draft.scope.id, id(78));
+  await assert.rejects(draft.submit([id(79)],false));
+  await assert.rejects(draft.submit([],false), /lost confirmation/);
+  assert.equal(JSON.parse(saved.getItem(draftKey)).body, frozenBody);
+  assert.equal(normalizeDraft(JSON.parse(saved.getItem(draftKey))).backend, "snajpagent");
+  const parsed = new URLSearchParams(frozenBody);
+  assert.equal(parsed.get("backend"), "snajpagent");
+  assert.equal(parsed.get("provider"), "fixture-gateway");
+  assert.equal(parsed.get("uploadScope"), "");
+  assert.equal(parsed.get("automaticGoals"), "false");
+  assert.equal(parsed.get("browserNotificationsEnabled"), "false");
+  for (const field of ["piProviderDigest","team","catalogDigest","daybreak","attachmentIds"]) assert.ok(!parsed.has(field));
+  assert.equal(accepted.backend,"snajpagent");
+  assert.equal(accepted.url,`/creations/${requestId}/`);
+  assert.equal(accepted.attempt,1);
+  assert.equal(accepted.preparationAttempt,1);
+  assert.equal(accepted.phase,"initializing");
+
+  const endpoint = `/api/session-creations/${requestId}`;
+  const proof = {"X-Workspace-Preparation-Receipt":accepted.receiptId};
+  await expectResponse(await get(endpoint),404);
+  await expectResponse(await get(endpoint,{"X-Workspace-Preparation-Receipt":"a".repeat(64)}),404);
+  await expectResponse(await get(endpoint,{...proof, Origin:"https://another.invalid"}),404);
+  for (const [field,value] of [["daybreak","true"],["piProviderDigest","a".repeat(64)],["team","solo"],
+    ["attachmentIds",id(79)],["uploadScope",id(78)],["automaticGoals","true"],["provider","openai"],["name",""]]) {
+    const invalid = new URLSearchParams(frozenBody); invalid.set(field,value);
+    await expectResponse(await sendManaged("/sessions",{method:"POST", headers, body:invalid}),400);
+  }
+  await expectResponse(await sendManaged("/sessions",{method:"POST",headers:{...headers,Origin:"https://another.invalid"},body:frozenBody}),403);
+  const rawPage = await expectResponse(await get(accepted.url),200);
+  assert.match(rawPage,/data-preparation-backend="snajpagent"/);
+  assert.ok(!rawPage.includes('id="creation-name-form"'));
+  const readyState = async (state) => {
+    for (let i=0; i<80; i++) {
+      const result = await get(endpoint,proof);
+      const raw = await result.text();
+      assert.ok(!raw.includes("Sealed browser text"));
+      if (result.ok) {
+        const status = JSON.parse(raw);
+        if (status.state === state) return status;
+      }
+      await new Promise(resolve => setTimeout(resolve,40));
+    }
+    assert.fail(`progress did not reach ${state}`);
+  };
+  await readyState("running");
+  const counts = async () => (await get("/fixture/counts")).json();
+  for (let i=0; i<80 && (await counts()).submits === 0; i++) {
+    await new Promise(resolve => setTimeout(resolve,40));
+  }
+  const duringWork = await counts();
+  assert.equal(duringWork.submits,1,"original worker did not acquire the destination");
+  await readyState("running");
+  const afterPoll = await counts();
+  assert.equal(afterPoll.roots, duringWork.roots);
+  assert.equal(afterPoll.lookups, duringWork.lookups);
+  assert.ok(afterPoll.authority - duringWork.authority <= 3, "one running poll did unbounded authority work");
+  const foreign = JSON.parse(await expectResponse(await get(endpoint,{...proof,"X-Fixture-Portal":"foreign"}),503));
+  assert.equal(foreign.code,"preparation_persistence_unconfirmed");
+  const whileBusy = await sendManaged("/sessions", {method:"POST", headers, body:frozenBody});
+  const busy = JSON.parse(await expectResponse(whileBusy,503));
+  assert.equal(busy.code, "preparation_persistence_unconfirmed");
+  await expectResponse(await get("/fixture/release"),204);
+  await readyState("paused");
+
+  const secondTab = storage();
+  secondTab.setItem(draftKey, saved.getItem(draftKey));
+  const recovered = createRequestDraft({...draftOptions, storage:secondTab, randomUUID:()=>assert.fail("new ID on recovery")});
+  assert.equal((await recovered.submit([],false)).receiptId,accepted.receiptId);
+  assert.equal(recovered.clearAccepted(),accepted.url);
+  const different = new URLSearchParams(frozenBody);
+  different.set("goal","Changed browser text");
+  await expectResponse(await sendManaged("/sessions",{method:"POST",headers,body:different}),409);
+  const confirmation = await sendManaged("/sessions",{method:"POST",redirect:"manual",headers:{"Content-Type":headers["Content-Type"]},body:frozenBody});
+  assert.equal(confirmation.status,303);
+  assert.equal(confirmation.headers.get("location"),accepted.url);
+  await expectResponse(await get("/fixture/disable"),204);
+  assert.doesNotMatch(await expectResponse(await get("/"),200), /value="snajpagent"/);
+  await expectResponse(await get("/fixture/codex-reserved"),204);
+  if (sensitive) await expectResponse(await get("/fixture/codex-missing"),204);
+  const paused = await readyState("paused");
+  assert.equal(paused.canRetry,true,"issued retry remains passive when actions are off");
+  const retry = body => sendManaged(endpoint+"/retry",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+  await expectResponse(await retry({receiptId:"a".repeat(64), attempt:1}),409);
+  await expectResponse(await retry({receiptId:accepted.receiptId, attempt:1}),202);
+  const ready = await readyState("ready");
+  assert.equal(ready.canonicalUrl,"/2026-10-18-managed/");
+  await expectResponse(await retry({receiptId:accepted.receiptId, attempt:1}),409);
+  const landing = await expectResponse(await get(ready.canonicalUrl),200);
+  const scope = /data-conversation-scope="([0-9a-f]{64})"/.exec(landing)?.[1];
+  assert.ok(scope,"existing protected landing issued a scope");
+  await expectResponse(await get("/fixture/codex-clear"),204);
+  await expectResponse(await get("/fixture/disable"),204);
+  const stale = JSON.parse(await expectResponse(await get("/codex/conversations/2026-10-18-managed/thread/page",{"X-Workspace-Conversation-Scope":scope}),404));
+  assert.equal(stale.code,"conversation_scope_retired");
+  await expectResponse(await get("/fixture/revoke-read"),204);
+  await expectResponse(await get(endpoint,proof),404);
+  console.log("Managed shipped serializer, exact recovery, paused/cold progress, passive retry and protected landing passed");
+}
+
 (async () => {
+  if (process.argv[3] === "snajpagent") {
+    await managedNewHTTP(process.argv[4] === "true");
+    return;
+  }
   if (["observer-to-owner", "owner-only", "owner-loss"].includes(process.argv[3])) {
     await mountedWriterRecovery(process.argv[3]);
     return;

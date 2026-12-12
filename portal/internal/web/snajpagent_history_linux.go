@@ -812,7 +812,7 @@ func (s *Server) checkSnajpagentHistoryAuthority(ctx context.Context, transition
 		}
 		return sessionlaunch.ErrHeld
 	}
-	if s.requireRegisteredWorkspace(ctx, transition) != nil || s.requireCurrentHostProfile() != nil {
+	if s.requireRegisteredWorkspace(ctx, transition) != nil || s.requireCurrentHostProfileIdentity() != nil {
 		return held()
 	}
 	selected, err := filepath.EvalSymlinks(s.config.HostProfile)

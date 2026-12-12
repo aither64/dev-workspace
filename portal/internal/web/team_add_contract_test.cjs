@@ -29,9 +29,9 @@ const fs = require("node:fs"), vm = require("node:vm"), assert = require("node:a
     },
     setTimeout: () => {throw new Error("Add must not reload/reset the form");},
     crypto:{randomUUID: () => `11111111-1111-4111-8111-${String(++uuidCalls).padStart(12,"0")}`},
-    modelCatalogs:new Map(), selectModelCatalogs:new WeakMap(), selectModelURLs:new WeakMap(),
+    modelCatalogs:new Map(), selectModelCatalogs:new WeakMap(), selectModelReads:new WeakMap(),
     client:{models: () => {modelReads++; return new Promise((resolve, reject) => {resolveCatalog = resolve; rejectCatalog = reject;});}},
-    isPiCreation: () => false, creationSelectionEpoch: () => 0,
+    isPiCreation: () => false, textOnlyCreation: () => false, fixedCreationProvider: () => "", creationSelectionEpoch: () => 0,
     pairedEffortSelect: () => elements.effort,
     restoreManagedCreationDrafts: () => {}, updateCreationCLI: () => {},
   };

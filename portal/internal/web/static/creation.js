@@ -15,7 +15,7 @@
     return {
       destination,
       phase: next.phase === "initializing" && typeof next.detail === "string" && next.detail ? next.detail : phaseLabel(next),
-      retry: ["failed", "paused"].includes(next.state),
+      retry: next.canRetry !== false && ["failed", "paused"].includes(next.state),
       canSetName: next.canSetName === true && ["failed", "paused"].includes(next.state),
       stopped: ["gone", "conflict", "cancelled"].includes(next.state),
     };
@@ -93,7 +93,7 @@
   const nameInput = document.getElementById("creation-name");
   const nameSubmit = document.getElementById("creation-name-submit");
   let nameSelection, nameStorageError;
-  if (requestId) {
+  if (requestId && identity.backend !== "snajpagent") {
     try { nameSelection = createNameSelection({storage: window.sessionStorage, identity, fetch: globalThis.fetch, helpers: sessionPreparation}); }
     catch (failure) { nameStorageError = failure.message; }
   }
@@ -104,7 +104,7 @@
     }));
     errorCopy.append(createCopyButton({getText: () => error.textContent, label: "Copy error"}));
   }).catch(() => {});
-  let receipt, retrying = false, stopped = false;
+  let receipt, statusCurrent = false, retrying = false, stopped = false, pollGeneration = 0;
   function showError(message) {
     // Replacing an unchanged text node clears the user's selection each poll.
     if (error.textContent !== message) error.textContent = message;
@@ -113,14 +113,24 @@
   }
   async function request(url, options) {
     const response = await fetch(url, {credentials: "same-origin", cache: "no-store", ...options});
-    const result = await response.json();
+    const result = await response.json().catch(() => { throw new Error("Unable to read initialization status."); });
     if (!response.ok) throw new Error(result.error || "Unable to read initialization status.");
     return result;
   }
-  function render(next) {
+  function suspendStatus() {
+    statusCurrent = false;
+    retry.hidden = retry.disabled = true;
+    if (nameForm) nameForm.hidden = true;
+    showError("Unable to read initialization status.");
+  }
+  function render(next, actionsCurrent = true) {
     const presentation = requestId ? preparationProgress(next, identity, sessionPreparation) : null;
-    if (requestId ? ignorePreparationStatus(next, receipt) : receipt && next.attempt < receipt.attempt) return;
+    if (requestId ? ignorePreparationStatus(next, receipt) : receipt && next.attempt < receipt.attempt) {
+      suspendStatus();
+      return;
+    }
     receipt = next;
+    statusCurrent = actionsCurrent;
     if (typeof next.initialRequest === "string") {
       if (initialRequest.textContent !== next.initialRequest) initialRequest.textContent = next.initialRequest;
       requestPanel.hidden = !next.initialRequest;
@@ -143,12 +153,12 @@
     if (sourceURL) source.href = sourceURL;
     else source.removeAttribute("href");
     showError(nameStorageError || next.error || "");
-    retry.hidden = requestId ? !presentation.retry : !["failed", "paused"].includes(next.state);
+    retry.hidden = !statusCurrent || (requestId ? !presentation.retry : !["failed", "paused"].includes(next.state));
     retry.textContent = presentation?.canSetName ? "Retry naming" : requestId ? "Retry creation" : "Retry initialization";
-    retry.disabled = retrying || Boolean(nameSelection?.pending);
+    retry.disabled = !statusCurrent || retrying || Boolean(nameSelection?.pending);
     if (nameForm) {
       const pending = nameSelection?.pending;
-      nameForm.hidden = !presentation.canSetName && !pending;
+      nameForm.hidden = !statusCurrent || (!presentation.canSetName && !pending);
       if (pending) nameInput.value = pending.name;
       nameInput.disabled = retrying || Boolean(pending) || Boolean(nameStorageError);
       nameInput.required = !pending;
@@ -157,30 +167,38 @@
     }
   }
   async function poll() {
-    try { render(await request(endpoint, requestId ? {headers: {"X-Workspace-Preparation-Receipt": identity.receiptId}} : undefined)); }
-    catch (failure) { showError(failure.message); }
+    const generation = pollGeneration;
+    try {
+      if (retrying) return;
+      const next = await request(endpoint, requestId ? {headers: {"X-Workspace-Preparation-Receipt": identity.receiptId}} : undefined);
+      if (generation === pollGeneration) render(next);
+    } catch (_) {
+      if (generation === pollGeneration) suspendStatus();
+    }
     finally { if (!stopped) window.setTimeout(poll, 1000); }
   }
   retry.addEventListener("click", async () => {
-    if (!receipt || retrying || stopped || nameSelection?.pending) return;
-    retrying = true; retry.disabled = true;
+    if (!statusCurrent || retry.hidden || retrying || stopped || nameSelection?.pending) return;
+    ++pollGeneration;
+    retrying = true; render(receipt, false);
     try {
       render(await request(`${endpoint}/retry`, {
         method: "POST", headers: {"Content-Type": "application/json"},
         body: JSON.stringify({receiptId: receipt.receiptId, attempt: receipt.attempt}),
-      }));
-    } catch (failure) { showError(failure.message); }
-    finally { retrying = false; retry.disabled = false; }
+      }), false);
+    } catch (_) { suspendStatus(); }
+    finally { retrying = false; }
   });
   nameForm?.addEventListener("submit", async (event) => {
     event.preventDefault();
-    if (!receipt || retrying || stopped || !nameSelection) return;
-    retrying = true; render(receipt);
+    if (!statusCurrent || nameForm.hidden || retrying || stopped || !nameSelection) return;
+    ++pollGeneration;
+    retrying = true; render(receipt, false);
     let nameFailure;
-    try { render(await nameSelection.submit(receipt.attempt, nameInput.value)); }
+    try { render(await nameSelection.submit(receipt.attempt, nameInput.value), false); }
     catch (failure) { nameFailure = failure.message; }
     finally {
-      retrying = false; render(receipt);
+      retrying = false;
       if (nameFailure) showError(nameFailure);
     }
   });

@@ -51,7 +51,8 @@ type snajpagentNewRuntime struct {
 	provision *snajpagentProvisionGrant
 	// Private operation policy proof. Other internal fixture callers retain
 	// their existing contract.
-	managedPolicy func(context.Context, snajpagentCreationReceipt) error
+	managedPolicy  func(context.Context, snajpagentCreationReceipt) error
+	retainedPolicy func(context.Context, *os.File) error
 }
 
 func (s *Server) runSnajpagentNew(ctx context.Context, receipt snajpagentCreationReceipt, runtime snajpagentNewRuntime) (sessionlaunch.Progress, error) {
@@ -113,6 +114,19 @@ func (s *Server) continueSnajpagentNew(ctx context.Context, receipt snajpagentCr
 		return ownerlaunch.ConnectView(ctx, dotdir, executable, ref.Owner, cgroup)
 	}
 	return s.withSnajpagentCreationControllerLocks(ctx, receipt, spec, host, host, func(ctx context.Context, controller *sessionlaunch.Controller, locks snajpagentTrackingLocks) (sessionlaunch.Progress, error) {
+		if runtime.retainedPolicy != nil {
+			if err := runtime.retainedPolicy(ctx, locks.transition); err != nil {
+				return sessionlaunch.Progress{}, err
+			}
+			admit := controller.Admit
+			transition := locks.transition
+			controller.Admit = func(ctx context.Context, ref agentbackend.SessionRef, id string) error {
+				if err := admit(ctx, ref, id); err != nil {
+					return err
+				}
+				return runtime.retainedPolicy(ctx, transition)
+			}
+		}
 		receiptSHA := locks.receiptSHA256
 		if !track {
 			locks = snajpagentTrackingLocks{}

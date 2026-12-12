@@ -4,10 +4,321 @@ const {chromium, expect} = require("@playwright/test");
 const {draftKey} = require("./static/preparation.js");
 const baseURL = process.argv[2];
 
+function holdReply() {
+  let release, arrived;
+  const ready = new Promise(resolve => { arrived = resolve; });
+  const wait = new Promise(resolve => { release = resolve; });
+  return {ready, release, wait: () => { arrived(); return wait; }};
+}
+
+async function managedNewControls(page, mode) {
+  const form = page.locator("#new-session-form");
+  const backend = form.locator("[name=backend]");
+  const model = form.locator("[name=model]");
+  const submit = form.getByRole("button", {name: "Create session", exact: true});
+  const readDraft = () => page.evaluate(key => sessionStorage.getItem(key), draftKey);
+  const scopeID = "11111111-1111-4111-8111-111111111111";
+  const requestId = "00000000-0000-4000-8000-000000000001";
+  const errors = [];
+  let starts = 0;
+  page.on("pageerror", error => errors.push(error.message));
+  await page.route("**/sessions", route => {
+    starts++;
+    return route.fulfill({status: 409, json: {error: "Unexpected fixture submit"}});
+  });
+  await page.route("**/api/codex-providers*", route => route.fulfill({json: {
+    default: "openai", providers: [{id: "openai", label: "Codex fixture"}],
+  }}));
+  let modelMode = mode === "models" ? "failed" : "ready";
+  let releaseModel, noteModel;
+  const modelHeld = new Promise(resolve => { noteModel = resolve; });
+  const modelGate = new Promise(resolve => { releaseModel = resolve; });
+  const oldCatalog = holdReply();
+  let gatewayReads = 0, catalogVersion = "";
+  let releaseCodexModels;
+  const codexModelGate = new Promise(resolve => { releaseCodexModels = resolve; });
+  await page.route("**/api/models*", async route => {
+    const gateway = new URL(route.request().url()).searchParams.get("provider") === "fixture-gateway";
+    if (!gateway && mode === "uploads") await codexModelGate;
+    if (gateway) gatewayReads++;
+    const version = catalogVersion;
+    if (gateway && version === "older") {
+      await oldCatalog.wait();
+      if (mode === "catalog-old-failure") return route.fulfill({status: 503, headers: {"X-Fixture-Late-Model": "true"}, json: {}});
+    }
+    if (gateway && modelMode === "failed") return route.fulfill({status: 503, json: {}});
+    if (gateway && modelMode === "held") {
+      noteModel();
+      await modelGate;
+    }
+    const value = gateway ? "gateway-model" : "codex-model";
+    const models = [{model: value, displayName: value, isDefault: true, defaultReasoningEffort: "low",
+      supportedReasoningEfforts: [{reasoningEffort: "low"}]}];
+    if (gateway && mode === "draft-pair") models.push({model: "gateway-alternate", defaultReasoningEffort: "low",
+      supportedReasoningEfforts: [{reasoningEffort: "low"}, {reasoningEffort: "high"}]});
+    if (gateway && version) models.push({model: `gateway-${version}`, supportedReasoningEfforts: [{reasoningEffort: "low"}]});
+    const headers = gateway && version === "older" ? {"X-Fixture-Late-Model": "true"} : {};
+    return route.fulfill({headers, json: models});
+  });
+  const limits = {chunkBytes: 4194304, fileBytes: 1073741824, promptBytes: 2147483648, files: 50};
+  let file = null, releaseUpload, noteUpload;
+  const uploadGate = new Promise(resolve => { releaseUpload = resolve; });
+  const uploadStarted = new Promise(resolve => { noteUpload = resolve; });
+  await page.route("**/api/upload-drafts", route => route.fulfill({status: 201, json: {id: scopeID, url: "/uploads/d-" + scopeID}}));
+  await page.route(url => url.pathname.startsWith("/uploads/d-"), async route => {
+    const request = route.request(), path = new URL(request.url()).pathname.split("/");
+    if (request.method() === "DELETE") { file = null; return route.fulfill({json: {}}); }
+    if (request.method() === "POST" && path.length === 3) {
+      const input = request.postDataJSON();
+      file = {id: "22222222-2222-4222-8222-222222222222", name: input.name, size: input.size, offset: 0, checksums: [], state: "uploading"};
+    } else if (request.method() === "PATCH") {
+      if (mode === "uploads") {
+        noteUpload();
+        await uploadGate;
+      }
+      file.offset = file.size;
+    } else if (request.method() === "POST" && path.length === 4) file.state = "ready";
+    return route.fulfill({status: request.method() === "POST" && path.length === 3 ? 201 : 200,
+      json: path.length === 3 && request.method() === "GET" ? {files: file ? [file] : [], limits} : file});
+  });
+
+  try {
+    if (mode === "progress" || mode === "progress-retry") {
+      let response = "paused";
+      let heldPoll, retries = 0;
+      const progressURL = "/api/session-creations/" + requestId;
+      const status = (kind, state = "paused") => ({backend: "snajpagent", requestId, url: "/creations/"+requestId+"/",
+        receiptId: (kind === "wrong-receipt" ? "0" : "f").repeat(64), attempt: 1,
+        preparationAttempt: kind === "stale" ? 1 : 2,
+        startedAt: "2026-10-18T10:00:00Z", state, phase: "initializing", canRetry: true});
+      await page.route("**" + progressURL, async route => {
+        const kind = response, held = heldPoll;
+        heldPoll = null;
+        if (held) await held.wait();
+        if (kind === "html") return route.fulfill({status: 503, contentType: "text/html", body: "<h1>Restricted fixture</h1>"});
+        if (kind === "denied") return route.fulfill({status: 403, json: {error: "Restricted fixture"}});
+        return route.fulfill({json: status(kind)});
+      });
+      await page.route("**" + progressURL + "/retry", route => {
+        assert.deepEqual(route.request().postDataJSON(), {receiptId: "f".repeat(64), attempt: 1});
+        retries++;
+        return route.fulfill({status: 202, json: status("paused", "running")});
+      });
+      await page.goto(baseURL + "/fixture/progress");
+      const retry = page.locator("#creation-retry");
+      if (mode === "progress-retry") {
+        for (const obsolete of ["paused", "html"]) {
+          await expect(retry).toBeVisible();
+          await expect(retry).toBeEnabled();
+          const old = heldPoll = holdReply();
+          response = obsolete;
+          await old.ready;
+          await retry.click();
+          await expect(page.locator("#creation-title")).toHaveText("Creating session");
+          const fresh = heldPoll = holdReply();
+          response = "paused";
+          old.release();
+          try {
+            await fresh.ready;
+            await expect(page.locator("#creation-title")).toHaveText("Creating session");
+            await expect(page.locator("#creation-error")).toBeHidden();
+            await expect(retry).toBeHidden();
+          } finally { fresh.release(); }
+          await expect(retry).toBeVisible();
+        }
+        assert.equal(retries, 2);
+        return;
+      }
+      for (const invalid of ["stale", "wrong-receipt", "html", "denied"]) {
+        await expect(retry).toBeVisible();
+        response = invalid;
+        await expect(retry).toBeHidden({timeout: 3000});
+        await expect(retry).toBeDisabled();
+        await expect(page.locator("#creation-error")).toHaveText("Unable to read initialization status.");
+        response = "paused";
+      }
+      await expect(retry).toBeVisible();
+      return;
+    }
+
+    if (mode.startsWith("catalog-old-")) {
+      // Observe completion of the old response's JSON handling before
+      // checking that it had no UI or cache effect.
+      await page.addInitScript(() => {
+        const json = Response.prototype.json;
+        Response.prototype.json = function() {
+          const result = json.call(this);
+          if (!this.headers.has("X-Fixture-Late-Model")) return result;
+          return result.finally(() => setTimeout(() => { document.documentElement.dataset.fixtureLateModel = "true"; }, 0));
+        };
+      });
+    }
+    await page.goto(baseURL);
+    await expect(backend).toBeEnabled();
+    if (mode !== "uploads") await expect(model).toHaveValue("codex-model");
+    await expect(form.getByRole("button", {name:"Add attachments", exact:true})).toBeEnabled();
+    if (mode === "unavailable") {
+      const text = "Keep this unsubmitted managed draft";
+      await backend.selectOption("snajpagent");
+      await expect(model).toHaveValue("gateway-model");
+      await form.locator("[name=goal]").fill(text);
+      const frozen = await page.evaluate(key => {
+        const value = JSON.stringify(JSON.parse(sessionStorage.getItem(key)), null, 2);
+        sessionStorage.setItem(key, value);
+        return value;
+      }, draftKey);
+      assert.equal(JSON.parse(frozen).schema, 8);
+      for (const gateway of ["missing", "renamed"]) {
+        await page.setExtraHTTPHeaders({"X-Fixture-Gateway": gateway});
+        await page.reload();
+        await expect(backend).toHaveValue("snajpagent");
+        await expect(backend).toBeDisabled();
+        await expect(submit).toBeDisabled();
+        await expect(page.getByText("The saved provider is unavailable. Copy your text to start a separate request, or reload this tab when the provider is available.")).toBeVisible();
+        await expect(form.locator("[data-saved-request-text]")).toHaveValue(text);
+        const copy = form.getByRole("button", {name: "Copy saved text"});
+        await expect(copy).toBeVisible();
+        if (gateway === "missing") {
+          await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+          await copy.click();
+          assert.equal(await page.evaluate(() => navigator.clipboard.readText()), text);
+        }
+        await expect(form.getByRole("link", {name: "Start a separate request"})).toBeVisible();
+        assert.equal(await readDraft(), frozen);
+      }
+      await page.setExtraHTTPHeaders({});
+      await page.reload();
+      await expect(backend).toBeEnabled();
+      await expect(backend).toHaveValue("snajpagent");
+      assert.equal(await readDraft(), frozen);
+    } else if (mode === "models") {
+      const ordinarySchema = JSON.parse(await readDraft()).schema;
+      const name = form.locator("[name=name]");
+      await form.getByText("Options", {exact: true}).click();
+      await expect(name).toHaveAccessibleName("Custom short name (optional)");
+      await expect(name).not.toHaveAttribute("required", "");
+      await backend.selectOption("snajpagent");
+      await expect(name).toHaveAttribute("required", "");
+      await expect(name).toHaveAccessibleName("Custom short name");
+      const help = form.getByText("Enter a text request and add a custom short name under Options.", {exact: true});
+      await expect(help).toBeVisible();
+      await expect(model.locator("option")).toHaveText("Model catalog unavailable");
+      await expect(submit).toBeDisabled();
+      await expect(backend).toBeEnabled();
+      await backend.selectOption("codex", {timeout: 5000});
+      await expect(name).toHaveAccessibleName("Custom short name (optional)");
+      await expect(name).not.toHaveAttribute("required", "");
+      await expect(help).toBeHidden();
+      await expect(model).toHaveValue("codex-model");
+      modelMode = "held";
+      await backend.selectOption("snajpagent");
+      await modelHeld;
+      await backend.selectOption("codex", {timeout: 5000});
+      await expect(model).toHaveValue("codex-model");
+      const late = page.waitForResponse(response => response.url().includes("provider=fixture-gateway"));
+      releaseModel();
+      await (await late).finished();
+      await expect(model).toHaveValue("codex-model");
+      await expect(backend).toHaveValue("codex");
+      assert.equal(JSON.parse(await readDraft()).schema, ordinarySchema);
+    } else if (mode === "draft-pair") {
+      const name = form.locator("[name=name]"), effort = form.locator("[name=effort]"), text = form.locator("[name=goal]");
+      await form.getByText("Options", {exact: true}).click();
+      await backend.selectOption("snajpagent");
+      await model.selectOption("gateway-alternate");
+      await effort.selectOption("high");
+      await name.fill("preserve-model");
+      const original = JSON.parse(await readDraft());
+      assert.deepEqual([original.model, original.effort], ["gateway-alternate", "high"]);
+      const checkPair = async goal => {
+        const current = JSON.parse(await readDraft());
+        assert.deepEqual([current.requestId, current.model, current.effort, current.goal],
+          [original.requestId, "gateway-alternate", "high", goal]);
+      };
+      modelMode = "failed";
+      await page.reload();
+      await expect(model.locator('option[value=""]')).toHaveText("Model catalog unavailable");
+      await text.fill("Edit while models are unavailable");
+      await checkPair("Edit while models are unavailable");
+      await expect(submit).toBeDisabled();
+      modelMode = "held";
+      await page.reload();
+      await modelHeld;
+      await expect(text).toHaveValue("Edit while models are unavailable");
+      await text.fill("Edit while models are pending");
+      await checkPair("Edit while models are pending");
+      await expect(submit).toBeDisabled();
+      releaseModel();
+      await expect(model).toHaveValue("gateway-alternate");
+      await expect(effort).toHaveValue("high");
+      await expect(submit).toBeEnabled();
+      await checkPair("Edit while models are pending");
+    } else if (mode.startsWith("catalog-old-")) {
+      const invalidate = () => page.evaluate(() => document.dispatchEvent(new CustomEvent("workspace-provider-changed")));
+      await backend.selectOption("snajpagent");
+      await expect(model).toHaveValue("gateway-model");
+      catalogVersion = "older";
+      await invalidate();
+      await oldCatalog.ready;
+      catalogVersion = "current";
+      await invalidate();
+      const current = model.locator('option[value="gateway-current"]');
+      await expect(current).toHaveCount(1);
+      oldCatalog.release();
+      await expect(page.locator("html")).toHaveAttribute("data-fixture-late-model", "true");
+      await expect(current).toHaveCount(1);
+      await expect(model.locator('option[value="gateway-older"]')).toHaveCount(0);
+      await expect(model).toBeEnabled();
+      const reads = gatewayReads;
+      await backend.selectOption("codex");
+      await expect(model).toHaveValue("codex-model");
+      await backend.selectOption("snajpagent");
+      await expect(current).toHaveCount(1);
+      assert.equal(gatewayReads, reads, "obsolete failure must not evict the current catalog");
+    } else {
+      await form.locator("#creation-upload-controls input[type=file]").setInputFiles({
+        name: "fixture.txt", mimeType: "text/plain", buffer: Buffer.from("Fixture file"),
+      });
+      await uploadStarted;
+      const before = await readDraft();
+      await backend.selectOption("snajpagent");
+      await expect(backend).toHaveValue("codex");
+      await expect(form.getByText("Wait for uploads to finish before switching backends.")).toBeVisible();
+      assert.equal(await readDraft(), before);
+      releaseCodexModels();
+      await expect(model).toHaveValue("codex-model");
+      releaseUpload();
+      await expect(form.locator("#creation-uploads .codex-attachment")).toContainText("Ready");
+      await backend.selectOption("snajpagent");
+      await expect(backend).toHaveValue("codex");
+      await expect(form.getByText("Remove attachments before switching to this backend.")).toBeVisible();
+      await form.getByRole("button", {name: "Remove fixture.txt", exact: true}).click();
+      await expect(form.locator("#creation-uploads .codex-attachment")).toHaveCount(0);
+      await backend.selectOption("snajpagent");
+      await expect(backend).toHaveValue("snajpagent");
+      await expect(model).toHaveValue("gateway-model");
+      assert.equal(JSON.parse(await readDraft()).scope.id, scopeID);
+      await backend.selectOption("codex", {timeout: 5000});
+      await expect(form.locator("[name=uploadScope]")).toHaveValue(scopeID);
+    }
+    assert.equal(starts, 0);
+    assert.deepEqual(errors, []);
+  } finally {
+    oldCatalog.release();
+    releaseModel();
+    releaseCodexModels();
+    releaseUpload();
+  }
+}
+
 (async () => {
   const browser = await chromium.launch({headless: true, channel: "chromium"});
   try {
     const page = await browser.newPage({ignoreHTTPSErrors: true});
+    if (process.argv[3] === "snajpagent-controls") {
+      await managedNewControls(page, process.argv[4]);
+      return;
+    }
     if (process.argv[3] === "attachment-controls") {
       const errors = [], bodies = [];
       page.on("pageerror", error => errors.push(error.message));
