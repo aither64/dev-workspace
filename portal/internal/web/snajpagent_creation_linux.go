@@ -109,14 +109,14 @@ func (s *Server) acceptSnajpagentCreationWithProvision(ctx context.Context, prep
 	}
 	err = s.withSnajpagentDestination(ctx, transition, receipt, func() error {
 		var err error
-		accepted, grant, err = s.acceptSnajpagentReceiptLocked(ctx, transition, receipt)
+		accepted, grant, err = s.acceptSnajpagentReceiptLocked(ctx, transition, receipt, nil)
 		return err
 	})
 	return accepted, grant, err
 }
 
 // Caller holds transition, preparation and both destination locks.
-func (s *Server) acceptSnajpagentReceiptLocked(ctx context.Context, transition *os.File, receipt snajpagentCreationReceipt) (snajpagentCreationReceipt, *snajpagentProvisionGrant, error) {
+func (s *Server) acceptSnajpagentReceiptLocked(ctx context.Context, transition *os.File, receipt snajpagentCreationReceipt, expected *sessionPreparation) (snajpagentCreationReceipt, *snajpagentProvisionGrant, error) {
 	var zero snajpagentCreationReceipt
 	slug := receipt.Request.Slug
 	readExisting := func() (snajpagentCreationReceipt, []byte, error) {
@@ -130,29 +130,21 @@ func (s *Server) acceptSnajpagentReceiptLocked(ctx context.Context, transition *
 		// Confirm durability even if the previous publisher lost its reply.
 		return prior, data, syncPreparationDirectory(s.creationDirectory())
 	}
-	if accepted, _, err := readExisting(); !errors.Is(err, os.ErrNotExist) {
+	occupancy, err := s.readCreationOccupancy(ctx, slug, expected, func(ctx context.Context, _ string) error {
+		return s.requireSnajpagentCreationAdmission(ctx, transition, receipt)
+	})
+	if err != nil {
+		return zero, nil, err
+	}
+	if occupancy.ManagedReceipt != nil {
+		accepted, _, err := readExisting()
 		return accepted, nil, err
 	}
-	occupied, err := s.destinationOccupiedLocked(slug, receipt.ReceiptID)
-	if err != nil || occupied {
-		if occupied {
-			err = errPreparationOccupied
-		}
-		return zero, nil, err
+	if (expected == nil && occupancy.State != creationFree) || (expected != nil && occupancy.State != creationSameReservation) {
+		return zero, nil, errPreparationOccupied
 	}
-	if err := s.requireCurrentHostProfileFor(slug); err != nil {
+	if err := s.requireSnajpagentFirstReceiptAdmission(ctx, transition, receipt); err != nil {
 		return zero, nil, err
-	}
-	if err := s.requireCodexSessionBackend(slug); err != nil {
-		return zero, nil, err
-	}
-	if s.config.SnajpagentNew != nil {
-		if _, err := s.authorizeInstalledSnajpagentProvider(ctx, receipt); err != nil {
-			return zero, nil, err
-		}
-		if err := s.requireSnajpagentCreationAdmission(ctx, transition, receipt); err != nil {
-			return zero, nil, err
-		}
 	}
 	if err := s.publishSnajpagentCreationReceipt(receipt); err != nil {
 		if errors.Is(err, os.ErrExist) {
@@ -172,19 +164,52 @@ func (s *Server) acceptSnajpagentReceiptLocked(ctx context.Context, transition *
 	return accepted, &snajpagentProvisionGrant{server: s, receiptSHA: planDigest(string(raw))}, nil
 }
 
+func (s *Server) requireSnajpagentFirstReceiptAdmission(ctx context.Context, transition *os.File, receipt snajpagentCreationReceipt) error {
+	slug := receipt.Request.Slug
+	if err := s.requireCurrentHostProfileFor(slug); err != nil {
+		return err
+	}
+	if err := s.requireCodexSessionBackend(slug); err != nil {
+		return err
+	}
+	if s.config.SnajpagentNew != nil {
+		if _, err := s.authorizeInstalledSnajpagentProvider(ctx, receipt); err != nil {
+			return err
+		}
+	}
+	return s.requireSnajpagentCreationAdmission(ctx, transition, receipt)
+}
+
 func (s *Server) publishSnajpagentCreationReceipt(receipt snajpagentCreationReceipt) error {
 	data, err := receipt.encode()
 	if err != nil {
 		return err
 	}
-	path := s.creationPath(receipt.Request.Slug)
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+	return s.withCreationMetadata(func() error {
+		if err := s.requireSnajpagentReceiptSlotLocked(receipt.Request.Slug); err != nil {
+			return err
+		}
+		return s.linkSnajpagentCreationReceiptLocked(receipt.Request.Slug, data)
+	})
+}
+
+func (s *Server) requireSnajpagentReceiptSlotLocked(slug string) error {
+	if _, err := os.Lstat(s.creationPath(slug)); err == nil {
+		return os.ErrExist
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return s.requireCreationCapacityLocked()
+}
+
+func (s *Server) linkSnajpagentCreationReceiptLocked(slug string, data []byte) error {
+	if err := os.MkdirAll(s.creationDirectory(), 0700); err != nil {
 		return err
 	}
 	if err := syncPreparationDirectory(s.operationStore.directory); err != nil {
 		return err
 	}
-	return publishSnajpagentPrivateFile(path, data)
+	return publishSnajpagentPrivateFile(s.creationPath(slug), data)
 }
 
 func publishSnajpagentPrivateFile(path string, data []byte) error {
@@ -213,6 +238,9 @@ func (s *Server) acquireSnajpagentCreationTransition(ctx context.Context) (*os.F
 	if !s.config.EnableInternalSnajpagentCreation || s.config.TransitionLock == "" ||
 		s.config.AuthorityDir == "" || s.config.UserStateRoot == "" {
 		return nil, nil, sessionlaunch.ErrHeld
+	}
+	if err := s.requireCreationWriter(); err != nil {
+		return nil, nil, err
 	}
 	return s.acquireTransitionContext(ctx, unix.LOCK_SH)
 }

@@ -172,7 +172,7 @@ func (store *Store) transaction(ctx context.Context, fn func(*catalog) (bool, er
 		}
 	}
 	originalRecords, originalChunks := catalogSize(&data)
-	compacted := store.compact(&data)
+	compacted := store.compact(&data, nil)
 	changed, err := fn(&data)
 	if err != nil || (!changed && !compacted) {
 		return err
@@ -316,7 +316,7 @@ func catalogSize(data *catalog) (records, chunks int) {
 
 // compact reclaims metadata whose retry and history obligations have ended.
 // File expiry itself stays in Collect, after the caller reconciles creation receipts.
-func (store *Store) compact(data *catalog) bool {
+func (store *Store) compact(data *catalog, reclaimed map[string]bool) bool {
 	changed := false
 	for key, sub := range data.Submissions {
 		obsolete := data.Scopes[sub.Scope].Deleted
@@ -347,7 +347,7 @@ func (store *Store) compact(data *catalog) bool {
 			data.Files[id] = file
 			changed = true
 		}
-		if file.State == "deleted" && !referenced[id] && (data.Scopes[file.Scope].Deleted || store.Now().Sub(file.Updated) >= draftLifetime) {
+		if file.State == "deleted" && reclaimed[id] && !referenced[id] && (data.Scopes[file.Scope].Deleted || store.Now().Sub(file.Updated) >= draftLifetime) {
 			delete(data.Files, id)
 			changed = true
 		} else {
@@ -417,18 +417,28 @@ func (store *Store) Scope(ctx context.Context, id string) (Scope, error) {
 }
 
 func (store *Store) BindCreation(ctx context.Context, wire, slug, thread, epoch string) error {
+	if !store.ReferencesInitialUploads(wire) {
+		return nil
+	}
 	digest := sha256.Sum256([]byte(wire))
-	return store.AdoptInitial(ctx, hex.EncodeToString(digest[:]), slug, thread, epoch)
+	return store.adoptInitial(ctx, hex.EncodeToString(digest[:]), slug, thread, epoch, true)
 }
 
 // AdoptInitial also recovers initial uploads when session creation was completed
 // by the CLI or an older portal after a rollback.
 func (store *Store) AdoptInitial(ctx context.Context, digest, slug, thread, epoch string) error {
+	return store.adoptInitial(ctx, digest, slug, thread, epoch, false)
+}
+
+func (store *Store) adoptInitial(ctx context.Context, digest, slug, thread, epoch string, requireBound bool) error {
 	return store.transaction(ctx, func(data *catalog) (bool, error) {
 		changed := false
 		for key, entry := range data.Submissions {
 			hash := sha256.Sum256([]byte(entry.Wire))
 			if entry.Kind != "initial" || hex.EncodeToString(hash[:]) != digest {
+				continue
+			}
+			if requireBound && entry.State == "cancelled" {
 				continue
 			}
 			// Forks retain the initial submission as a reference. Only the
@@ -449,6 +459,14 @@ func (store *Store) AdoptInitial(ctx context.Context, digest, slug, thread, epoc
 					return false, err
 				}
 			}
+			if requireBound {
+				if changed || scope.Slug != slug || scope.Epoch != epoch || (entry.State != "pending" && entry.State != "observed") {
+					return false, problem(409, "Initial attachment ownership changed")
+				}
+				if _, err := store.verifyPreparationFiles(ctx, data.Files, entry); err != nil {
+					return false, err
+				}
+			}
 			if scope.Deleted || (scope.Slug != "" && (scope.Slug != slug || scope.Epoch != epoch)) || (!scope.Draft && scope.Thread != thread) {
 				return false, problem(409, "Initial attachment ownership changed")
 			}
@@ -460,6 +478,9 @@ func (store *Store) AdoptInitial(ctx context.Context, digest, slug, thread, epoc
 			entry.State = "observed"
 			data.Submissions[key] = entry
 			changed = true
+		}
+		if requireBound && !changed {
+			return false, problem(409, "Initial attachment submission is unavailable")
 		}
 		return changed, nil
 	})
@@ -522,14 +543,15 @@ func (store *Store) view(data *catalog, record fileRecord, scopeID, baseURL stri
 }
 
 type Backend struct {
-	Store             *Store
-	ScopeID           string
-	BaseURL           string
-	ReadOnly          bool
-	InitialInputID    string // Trusted Pi initial receipt identity; never a browser field.
-	ConversationScope string // Download links use the same opaque browser scope as events.
-	CheckIdle         func(context.Context, []Scope) error
-	LockReferences    func(context.Context, []Scope) (func(), error)
+	Store               *Store
+	ScopeID             string
+	BaseURL             string
+	ReadOnly            bool
+	InitialInputID      string // Trusted Pi initial receipt identity; never a browser field.
+	ConversationScope   string // Download links use the same opaque browser scope as events.
+	CheckIdle           func(context.Context, []Scope) error
+	LockReferences      func(context.Context, []Scope) (func(), error)
+	CheckPreparedDelete func(context.Context, Scope, string, string) error
 }
 
 func (backend *Backend) view(data *catalog, record fileRecord) conversation.Upload {
@@ -796,11 +818,21 @@ func (backend *Backend) Delete(ctx context.Context, id string, confirmed bool) e
 	store := backend.Store
 
 	lockedScopes := map[string]bool{}
+	var lockedOwner Scope
+	var lockedPreparation submission
 	if backend.LockReferences != nil {
 		scopes := map[string]Scope{}
 		err := store.transaction(ctx, func(data *catalog) (bool, error) {
 			if !accessible(data, backend.ScopeID, id) {
 				return false, problem(404, "File is unavailable")
+			}
+			if backend.CheckPreparedDelete != nil {
+				lockedOwner = data.Scopes[data.Files[id].Scope]
+				var err error
+				lockedPreparation, err = originalPreparationForDelete(data, id, data.Files[id].Scope)
+				if err != nil {
+					return false, err
+				}
 			}
 			scopes[backend.ScopeID] = data.Scopes[backend.ScopeID]
 			for _, sub := range data.Submissions {
@@ -832,7 +864,23 @@ func (backend *Backend) Delete(ctx context.Context, id string, confirmed bool) e
 		if !ok || !accessible(data, backend.ScopeID, id) {
 			return false, problem(404, "File is unavailable")
 		}
-		if record.State == "deleted" {
+		var prepared submission
+		var owner Scope
+		if backend.CheckPreparedDelete != nil {
+			owner = data.Scopes[record.Scope]
+			var err error
+			prepared, err = originalPreparationForDelete(data, id, record.Scope)
+			if err != nil {
+				return false, err
+			}
+			if backend.LockReferences != nil && (prepared.Attempt != "" || lockedPreparation.Attempt != "") &&
+				(owner != lockedOwner || prepared.Scope != lockedPreparation.Scope || prepared.Attempt != lockedPreparation.Attempt ||
+					prepared.State != lockedPreparation.State || prepared.Text != lockedPreparation.Text || prepared.Wire != lockedPreparation.Wire ||
+					!slices.Equal(prepared.Files, lockedPreparation.Files)) {
+				return false, problem(409, "File references changed; retry deletion")
+			}
+		}
+		if record.State == "deleted" && prepared.Attempt == "" {
 			return false, nil
 		}
 		scopes := map[string]Scope{}
@@ -865,6 +913,21 @@ func (backend *Backend) Delete(ctx context.Context, id string, confirmed bool) e
 				return false, err
 			}
 		}
+		if prepared.Attempt != "" {
+			if prepared.State != "observed" || owner.ID != record.Scope || owner.Draft || owner.Deleted || owner.Thread == "" {
+				return false, problem(409, "Initial files belong to an accepted session request")
+			}
+			if _, err := store.preparationFileMetadata(ctx, data.Files, prepared, true); err != nil {
+				return false, err
+			}
+			requestID := strings.TrimPrefix(prepared.Attempt, "preparation:")
+			if err := backend.CheckPreparedDelete(ctx, owner, requestID, prepared.Wire); err != nil {
+				return false, err
+			}
+			if record.State == "deleted" {
+				return false, nil
+			}
+		}
 		// Persist the tombstone before reclaiming bytes. Repeated deletion and startup
 		// collection finish cleanup if unlink is interrupted.
 		record.State = "deleted"
@@ -876,7 +939,36 @@ func (backend *Backend) Delete(ctx context.Context, id string, confirmed bool) e
 	if err != nil {
 		return err
 	}
-	return store.reclaim(ctx)
+	// This request authorized only the selected file. The collector owns
+	// reconciliation and reclamation of any other tombstones.
+	return store.reclaim(ctx, func(_ *catalog, file fileRecord) bool { return file.ID == id })
+}
+
+// Forks can observe a reference, but only the scope that owns the file can
+// supply the original preparation claim for deletion.
+func originalPreparationForDelete(data *catalog, fileID, owner string) (submission, error) {
+	var original submission
+	var referenced bool
+	for key, entry := range data.Submissions {
+		if entry.Kind != "initial" || entry.State == "cancelled" || !strings.HasPrefix(entry.Attempt, "preparation:") || !slices.Contains(entry.Files, fileID) {
+			continue
+		}
+		if key != entry.Scope+"/initial/"+entry.Attempt {
+			return submission{}, problem(409, "File references changed; retry deletion")
+		}
+		referenced = true
+		if entry.Scope != owner {
+			continue
+		}
+		if original.Attempt != "" {
+			return submission{}, problem(409, "File references changed; retry deletion")
+		}
+		original = entry
+	}
+	if referenced && original.Attempt == "" {
+		return submission{}, problem(409, "File references changed; retry deletion")
+	}
+	return original, nil
 }
 
 // preparationMutation is checked inside the catalog transaction, after any
@@ -908,10 +1000,190 @@ func (backend *Backend) Prepare(ctx context.Context, kind, attempt, text string,
 	return wire, err
 }
 
+// DirectCreationAttempt preserves the original digest of text and ordered IDs.
+func DirectCreationAttempt(text string, ids []string) string {
+	data, _ := json.Marshal([]any{text, ids})
+	return digestText(string(data))
+}
+
+// ReadDirectCreationUpload checks the original direct form submission. An
+// accepted draft or adopted session must already carry its confirmed binding.
+func (store *Store) ReadDirectCreationUpload(ctx context.Context, scopeID, slug, epoch, attempt, text, wire string, ids []string) (string, error) {
+	if !idPattern.MatchString(scopeID) || !session.ValidSlug(slug) || !validPreparationEpoch(epoch) ||
+		attempt != DirectCreationAttempt(text, ids) || len(ids) == 0 || !validPreparationText(wire) || wire == "" {
+		return "", problem(409, "Initial files do not match the accepted creation")
+	}
+	lock, err := store.lockCatalog(ctx, true)
+	if err != nil {
+		return "", err
+	}
+	defer lock.Close()
+	data, err := store.readCatalog(true)
+	if err != nil {
+		return "", err
+	}
+	entry, err := initialUploadByWire(&data, wire)
+	if err != nil {
+		return "", err
+	}
+	if entry.Scope != scopeID || entry.Attempt != attempt || entry.Text != strings.TrimSpace(text) || !slices.Equal(entry.Files, ids) {
+		return "", problem(409, "Initial files do not match the accepted creation")
+	}
+	if err := store.confirmInitialUpload(ctx, &data, entry, slug, epoch, wire); err != nil {
+		return "", err
+	}
+	return wire, nil
+}
+
+// ReferencesInitialUploads recognizes the canonical file footer made by this
+// store. A receipt can contain ordinary text without any catalog record, but
+// a receipt referring to files in this store cannot execute with missing proof.
+func (store *Store) ReferencesInitialUploads(wire string) bool {
+	index := strings.LastIndex(wire, initialAttachmentHeading)
+	if index < 0 {
+		return false
+	}
+	text := wire[:index]
+	if text != "" {
+		var separated bool
+		text, separated = strings.CutSuffix(text, "\n\n")
+		if !separated {
+			return false
+		}
+	}
+	var files []attachmentReference
+	if err := json.Unmarshal([]byte(wire[index+len(initialAttachmentHeading):]), &files); err != nil ||
+		len(files) == 0 || attachmentWire(text, files) != wire {
+		return false
+	}
+	root := filepath.Join(store.Directory, "files")
+	for _, file := range files {
+		rel, err := filepath.Rel(root, file.Path)
+		id, name, ok := strings.Cut(rel, string(filepath.Separator))
+		if err != nil || !ok || !idPattern.MatchString(id) || strings.ContainsRune(name, filepath.Separator) {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidateInitialText rejects a generated upload wire supplied without its
+// claim. Ordinary text may mention attachments without reproducing the footer.
+func (store *Store) ValidateInitialText(text string) error {
+	if store.ReferencesInitialUploads(strings.TrimSpace(text)) {
+		return problem(409, "initial attachment selection is missing")
+	}
+	return nil
+}
+
+// ConfirmCreationUploads passively verifies the original direct submission
+// or exact prepared claim at the bound slug and epoch. Inherited fork
+// references do not own their payloads and cannot satisfy this check.
+func (store *Store) ConfirmCreationUploads(ctx context.Context, wire, slug, epoch string, claim *PreparationClaim) error {
+	if !store.ReferencesInitialUploads(wire) {
+		return nil
+	}
+	lock, err := store.lockCatalog(ctx, true)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	data, err := store.readCatalog(true)
+	if err != nil {
+		return err
+	}
+	entry, err := initialUploadByWire(&data, wire)
+	if err != nil {
+		return err
+	}
+	if claim == nil {
+		if entry.Attempt != DirectCreationAttempt(entry.Text, entry.Files) {
+			return problem(409, "Initial attachment ownership changed")
+		}
+	} else if entry.Attempt != "preparation:"+claim.RequestID || entry.Scope != claim.ScopeID ||
+		entry.Text != claim.OriginalText || entry.Wire != claim.Wire || claim.Slug != slug ||
+		claim.Epoch != epoch || !slices.Equal(entry.Files, claim.FileIDs) {
+		return problem(409, "Initial attachment ownership changed")
+	}
+	return store.confirmInitialUpload(ctx, &data, entry, slug, epoch, wire)
+}
+
+func (store *Store) confirmInitialUpload(ctx context.Context, data *catalog, entry submission, slug, epoch, wire string) error {
+	scope := data.Scopes[entry.Scope]
+	if scope.ID == "" || scope.Deleted || scope.Slug != slug || scope.Epoch != epoch ||
+		entry.Kind != "initial" || (entry.State != "pending" && entry.State != "observed") || entry.Wire != wire {
+		return problem(409, "Initial attachment ownership changed")
+	}
+	if scope.Draft && activeDraftClaims(data)[scope.ID] != 1 {
+		return problem(409, "Initial files have a competing submission")
+	}
+	_, err := store.verifyPreparationFiles(ctx, data.Files, entry)
+	var payload *InitialUploadPayloadError
+	if err != nil && !errors.As(err, &payload) {
+		return err
+	}
+	if confirmErr := store.confirmUploadDirectory(); confirmErr != nil {
+		return confirmErr
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	return err
+}
+
+func (store *Store) confirmUploadDirectory() error {
+	if err := store.syncCatalogDirectory(); err != nil {
+		return fmt.Errorf("%w: %v", ErrPersistenceUnconfirmed, err)
+	}
+	return nil
+}
+
+func initialUploadByWire(data *catalog, wire string) (submission, error) {
+	var found submission
+	for _, entry := range data.Submissions {
+		if entry.Wire != wire || entry.State == "cancelled" || !ownsInitialUpload(data, entry) {
+			continue
+		}
+		if found.Scope != "" {
+			return submission{}, problem(409, "Initial attachments have competing submissions")
+		}
+		found = entry
+	}
+	if found.Scope == "" {
+		return submission{}, problem(409, "Initial attachment submission is unavailable")
+	}
+	return found, nil
+}
+
+func activeDraftClaims(data *catalog) map[string]int {
+	counts := make(map[string]int)
+	for _, entry := range data.Submissions {
+		if data.Scopes[entry.Scope].Draft && entry.State != "cancelled" && entry.State != "prepared" {
+			counts[entry.Scope]++
+		}
+	}
+	return counts
+}
+
+func ownsInitialUpload(data *catalog, entry submission) bool {
+	if entry.Kind != "initial" || len(entry.Files) == 0 {
+		return false
+	}
+	for _, id := range entry.Files {
+		if data.Files[id].Scope != entry.Scope {
+			return false
+		}
+	}
+	return true
+}
+
 // ClaimPreparation atomically freezes one exclusive initial submission. Older
 // collectors retain its pending files without understanding its request ID.
 func (store *Store) ClaimPreparation(ctx context.Context, requestID, scopeID, text string, ids []string) (string, error) {
 	if len(ids) == 0 {
+		if err := store.ValidateInitialText(text); err != nil {
+			return "", err
+		}
 		return strings.TrimSpace(text), nil
 	}
 	if !idPattern.MatchString(requestID) {
@@ -921,9 +1193,12 @@ func (store *Store) ClaimPreparation(ctx context.Context, requestID, scopeID, te
 	err := store.transaction(ctx, func(data *catalog) (bool, error) {
 		var changed bool
 		var err error
-		wire, changed, err = store.preparePreparation(data, requestID, scopeID, text, ids)
-		if err == nil && !changed {
-			err = store.confirmCatalog()
+		wire, changed, err = store.preparePreparation(ctx, data, requestID, scopeID, text, ids)
+		var unavailable *InitialUploadPayloadError
+		if !changed && (err == nil || errors.As(err, &unavailable)) {
+			if confirmErr := store.confirmCatalog(); confirmErr != nil {
+				return false, confirmErr
+			}
 		}
 		return changed, err
 	})
@@ -934,7 +1209,7 @@ func (store *Store) ClaimPreparation(ctx context.Context, requestID, scopeID, te
 // before an intent is persisted. ClaimPreparation rechecks them atomically.
 func (store *Store) ValidatePreparation(ctx context.Context, requestID, scopeID, text string, ids []string) error {
 	if len(ids) == 0 {
-		return nil
+		return store.ValidateInitialText(text)
 	}
 	return store.transaction(ctx, func(data *catalog) (bool, error) {
 		// Compaction may save this transaction even when validation reports no
@@ -942,21 +1217,23 @@ func (store *Store) ValidatePreparation(ctx context.Context, requestID, scopeID,
 		candidate := *data
 		candidate.Files = maps.Clone(data.Files)
 		candidate.Submissions = maps.Clone(data.Submissions)
-		_, _, err := store.preparePreparation(&candidate, requestID, scopeID, text, ids)
+		_, _, err := store.preparePreparation(ctx, &candidate, requestID, scopeID, text, ids)
 		return false, err
 	})
 }
 
-func (store *Store) preparePreparation(data *catalog, requestID, scopeID, text string, ids []string) (string, bool, error) {
+func (store *Store) preparePreparation(ctx context.Context, data *catalog, requestID, scopeID, text string, ids []string) (string, bool, error) {
 	key := scopeID + "/initial/preparation:" + requestID
 	if previous, ok := data.Submissions[key]; ok {
 		if err := preparationClaimConflict(data, scopeID, key); err != nil {
 			return "", false, err
 		}
-		if previous.Text != text || !slices.Equal(previous.Files, ids) || (previous.State != "pending" && previous.State != "observed") {
+		if previous.Scope != scopeID || previous.Kind != "initial" || previous.Attempt != "preparation:"+requestID ||
+			previous.Text != text || !slices.Equal(previous.Files, ids) || (previous.State != "pending" && previous.State != "observed") {
 			return "", false, problem(409, "Initial attachment request changed")
 		}
-		return previous.Wire, false, nil
+		verified, err := store.verifyPreparationFiles(ctx, data.Files, previous)
+		return verified.Wire, false, err
 	}
 	scope, ok := data.Scopes[scopeID]
 	if !ok || scope.Deleted || !scope.Draft || scope.Slug != "" {
@@ -970,7 +1247,11 @@ func (store *Store) preparePreparation(data *catalog, requestID, scopeID, text s
 			return "", false, problem(409, "Initial files already belong to another submission")
 		}
 	}
-	return store.prepareSubmission(data, scopeID, "initial", "preparation:"+requestID, text, ids, true)
+	wire, changed, err := store.prepareSubmission(data, scopeID, "initial", "preparation:"+requestID, text, ids, true)
+	if err == nil {
+		_, err = store.verifyPreparationFiles(ctx, data.Files, data.Submissions[key])
+	}
+	return wire, changed, err
 }
 
 func preparationClaimConflict(data *catalog, scopeID, ownerKey string) error {
@@ -1000,6 +1281,9 @@ func (store *Store) BindPreparation(ctx context.Context, requestID, scopeID, wir
 			(scope.Slug != "" && (scope.Slug != slug || scope.Epoch != epoch)) {
 			return false, problem(409, "Initial attachment ownership changed")
 		}
+		if _, err := store.verifyPreparationFiles(ctx, data.Files, entry); err != nil {
+			return false, err
+		}
 		scope.Slug, scope.Epoch = slug, epoch
 		data.Scopes[scopeID] = scope
 		return true, nil
@@ -1014,6 +1298,10 @@ type PreparationClaim struct {
 	OriginalText, Wire string
 	FileIDs            []string
 	Slug, Epoch        string
+	RequireBound       bool
+	// RemovalThread permits inspection of exact deleted remnants. Only a
+	// separate cold lifecycle proof may establish removal of the owner.
+	RemovalThread string
 }
 
 type PreparationFile struct {
@@ -1028,6 +1316,188 @@ type PreparationFile struct {
 type VerifiedPreparationClaim struct {
 	Wire  string
 	Files []PreparationFile
+}
+
+// ConfirmPreparationAcceptance proves the frozen claim and current files in
+// one catalog read. This path never creates, renews or binds an upload claim.
+func (store *Store) ConfirmPreparationAcceptance(ctx context.Context, claims []PreparationClaim) error {
+	unavailable, err := store.inspectPreparationAcceptance(ctx, claims, true, false)
+	if err != nil {
+		return err
+	}
+	for _, err := range unavailable {
+		return err
+	}
+	return nil
+}
+
+// ObservePreparationAcceptance confirms metadata durability for passive
+// progress. It does not confer permission to use the files.
+func (store *Store) ObservePreparationAcceptance(ctx context.Context, claims []PreparationClaim) error {
+	_, err := store.inspectPreparationAcceptance(ctx, claims, false, false)
+	return err
+}
+
+// InspectPreparationPayloads identifies only local payload failures by their
+// original request ID, after the whole batch passes ownership and durability
+// checks. Only the sole cold opener may defer these failures.
+func (store *Store) InspectPreparationPayloads(ctx context.Context, claims []PreparationClaim) (map[string]error, error) {
+	return store.inspectPreparationAcceptance(ctx, claims, true, true)
+}
+
+// ErrPreparationSelectionRemoved means the catalog matches the removal
+// helper's deleted shape. It does not prove a lifecycle operation happened.
+var ErrPreparationSelectionRemoved = errors.New("initial attachment selection is unavailable")
+
+func (store *Store) inspectPreparationAcceptance(ctx context.Context, claims []PreparationClaim, checkFiles, coldInspection bool) (map[string]error, error) {
+	if len(claims) == 0 {
+		return nil, nil
+	}
+	lock, err := store.lockCatalog(ctx, true)
+	if err != nil {
+		return nil, err
+	}
+	defer lock.Close()
+	data, err := store.readCatalog(true)
+	if err != nil {
+		return nil, err
+	}
+	// A draft can have only the one accepted live submission. Index those
+	// counts once for this catalog view rather than scanning per claim.
+	counts := make(map[string]int, len(claims))
+	for _, claim := range claims {
+		counts[claim.ScopeID] = 0
+	}
+	for _, entry := range data.Submissions {
+		if _, relevant := counts[entry.Scope]; relevant && entry.State != "cancelled" {
+			counts[entry.Scope]++
+		}
+	}
+	var unavailable map[string]error
+	var removed []PreparationClaim
+	for _, claim := range claims {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		attempt := "preparation:" + claim.RequestID
+		key := claim.ScopeID + "/initial/" + attempt
+		scope := data.Scopes[claim.ScopeID]
+		entry := data.Submissions[key]
+		if coldInspection && claim.RemovalThread != "" && (scope.ID == "" || scope.Deleted) {
+			removed = append(removed, claim)
+			continue
+		}
+		if scope.ID == "" || scope.ID != claim.ScopeID || scope.Deleted ||
+			(scope.Draft && counts[scope.ID] != 1) ||
+			(scope.Slug == "" && (claim.RequireBound || !scope.Draft || scope.Epoch != "")) ||
+			(scope.Slug != "" && (scope.Slug != claim.Slug || scope.Epoch != claim.Epoch)) ||
+			entry.Scope != scope.ID || entry.Kind != "initial" || entry.Attempt != attempt ||
+			(entry.State != "pending" && entry.State != "observed") ||
+			entry.Text != claim.OriginalText || entry.Wire != claim.Wire || !slices.Equal(entry.Files, claim.FileIDs) {
+			return nil, problem(409, "Initial attachment ownership changed")
+		}
+		if coldInspection && claim.RemovalThread != "" && (scope.Draft || scope.Thread != claim.RemovalThread || entry.State != "observed") {
+			return nil, problem(409, "Initial attachment ownership changed")
+		}
+		if checkFiles {
+			var tombstoneThread string
+			if coldInspection && claim.RequireBound && !scope.Draft && entry.State == "observed" {
+				tombstoneThread = scope.Thread
+			}
+			if _, err := store.inspectPreparationFiles(ctx, data.Files, entry, tombstoneThread); err != nil {
+				var payload *InitialUploadPayloadError
+				if !errors.As(err, &payload) {
+					return nil, err
+				}
+				if unavailable == nil {
+					unavailable = make(map[string]error)
+				}
+				unavailable[claim.RequestID] = payload
+			}
+		}
+	}
+	if len(removed) != 0 {
+		if err := store.inspectRemovedPreparationClaims(ctx, data, removed); err != nil {
+			return nil, err
+		}
+		if unavailable == nil {
+			unavailable = make(map[string]error)
+		}
+		for _, claim := range removed {
+			unavailable[claim.RequestID] = ErrPreparationSelectionRemoved
+		}
+	}
+	if err := store.confirmUploadDirectory(); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return unavailable, nil
+}
+
+func (store *Store) inspectRemovedPreparationClaims(ctx context.Context, data catalog, claims []PreparationClaim) error {
+	held := problem(409, "Initial attachment ownership changed")
+	type destination struct{ slug, epoch string }
+	scopes := make(map[string]bool, len(claims))
+	destinations := make(map[destination]bool, len(claims))
+	attempts := make(map[string]PreparationClaim, len(claims))
+	for _, claim := range claims {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		scope, hasScope := data.Scopes[claim.ScopeID]
+		if scopes[claim.ScopeID] || (hasScope && (scope.ID != claim.ScopeID || !scope.Deleted || scope.Draft || scope.Slug != claim.Slug ||
+			scope.Epoch != claim.Epoch || scope.Thread != claim.RemovalThread)) {
+			return held
+		}
+		if err := store.inspectRemovedPreparationFiles(data, claim, hasScope); err != nil {
+			return err
+		}
+		scopes[claim.ScopeID] = true
+		destinations[destination{claim.Slug, claim.Epoch}] = true
+		attempts["preparation:"+claim.RequestID] = claim
+	}
+	for _, other := range data.Scopes {
+		if !other.Deleted && destinations[destination{other.Slug, other.Epoch}] {
+			return held
+		}
+	}
+	for _, entry := range data.Submissions {
+		if scopes[entry.Scope] {
+			return held
+		}
+		// Inherited references can remain only as references to the same
+		// original selection. They do not prove ownership of its files.
+		if claim, found := attempts[entry.Attempt]; found && (entry.Kind != "initial" || entry.State != "observed" ||
+			entry.Text != claim.OriginalText || entry.Wire != claim.Wire || !slices.Equal(entry.Files, claim.FileIDs)) {
+			return held
+		}
+	}
+	return nil
+}
+
+func (store *Store) inspectRemovedPreparationFiles(data catalog, claim PreparationClaim, hasScope bool) error {
+	held := problem(409, "Initial attachment ownership changed")
+	index := strings.LastIndex(claim.Wire, initialAttachmentHeading)
+	var files []attachmentReference
+	if index < 0 || json.Unmarshal([]byte(claim.Wire[index+len(initialAttachmentHeading):]), &files) != nil ||
+		len(files) == 0 || len(files) != len(claim.FileIDs) || attachmentWire(claim.OriginalText, files) != claim.Wire {
+		return held
+	}
+	seen := make(map[string]bool, len(files))
+	for i, id := range claim.FileIDs {
+		file := files[i]
+		if !idPattern.MatchString(id) || seen[id] || file.Size < 0 || file.Path != store.filePath(fileRecord{ID: id, Name: file.Name}, false) {
+			return held
+		}
+		seen[id] = true
+		if record, ok := data.Files[id]; ok && (!hasScope || record.ID != id || record.Scope != claim.ScopeID || record.State != "deleted" ||
+			record.Name != file.Name || record.Size != file.Size || record.Offset != record.Size || len(record.Checksums) != 0) {
+			return held
+		}
+	}
+	return nil
 }
 
 // ReadPreparationClaim verifies the original claim under a shared catalog
@@ -1050,6 +1520,9 @@ func (store *Store) ReadPreparationClaim(ctx context.Context, claim PreparationC
 		// Text-only ClaimPreparation saves no upload record.
 		if strings.TrimSpace(claim.OriginalText) != claim.Wire {
 			return zero, problem(409, "Initial preparation wire changed")
+		}
+		if err := store.ValidateInitialText(claim.Wire); err != nil {
+			return zero, err
 		}
 		return VerifiedPreparationClaim{Wire: claim.Wire}, nil
 	}
@@ -1100,37 +1573,98 @@ func validPreparationEpoch(epoch string) bool {
 	return err == nil && strings.ToLower(epoch) == epoch
 }
 
+// InitialUploadPayloadError identifies a changed individual file after its
+// catalog identity, frozen wire and private directory have been checked.
+type InitialUploadPayloadError struct {
+	*conversation.UploadError
+	// Nonempty only for a valid observed tombstone found in cold inspection.
+	DeletedThread string
+}
+
+func (e *InitialUploadPayloadError) Unwrap() error { return e.UploadError }
+
 func (store *Store) verifyPreparationFiles(ctx context.Context, records map[string]fileRecord, entry submission) (VerifiedPreparationClaim, error) {
-	var zero VerifiedPreparationClaim
+	return store.inspectPreparationFiles(ctx, records, entry, "")
+}
+
+func (store *Store) preparationFileMetadata(ctx context.Context, records map[string]fileRecord, entry submission, allowDeleted bool) ([]PreparationFile, error) {
 	files := make([]PreparationFile, 0, len(entry.Files))
 	descriptions := make([]attachmentReference, 0, len(entry.Files))
 	seen := make(map[string]bool, len(entry.Files))
-	if !retainedUploadDirectory(filepath.Join(store.Directory, "files")) {
-		return zero, problem(409, "Initial attachment directory is unavailable")
-	}
 	for _, id := range entry.Files {
 		if err := ctx.Err(); err != nil {
-			return zero, err
+			return nil, err
 		}
 		record, ok := records[id]
-		if !ok || seen[id] || record.Scope != entry.Scope || record.State != "ready" || record.Offset != record.Size {
-			return zero, problem(409, "An initial attachment is unavailable")
+		completed := record.State == "ready" || (allowDeleted && record.State == "deleted" && len(record.Checksums) == 0)
+		if !ok || seen[id] || record.Scope != entry.Scope || !completed || record.Offset != record.Size {
+			return nil, problem(409, "An initial attachment is unavailable")
 		}
 		seen[id] = true
 		path := store.filePath(record, false)
-		info, err := os.Lstat(path)
-		if err != nil || info.Mode() != 0400 || !uploadOwned(info) || info.Size() != record.Size ||
-			!retainedUploadDirectory(filepath.Dir(path)) {
-			return zero, problem(409, "An initial attachment changed")
-		}
 		files = append(files, PreparationFile{ID: id, Path: path, Size: record.Size})
 		descriptions = append(descriptions, attachmentReference{record.Name, record.Size, path})
 	}
 	if attachmentWire(entry.Text, descriptions) != entry.Wire {
-		return zero, problem(409, "Initial attachment paths do not match the saved wire")
+		return nil, problem(409, "Initial attachment paths do not match the saved wire")
+	}
+	return files, nil
+}
+
+func (store *Store) inspectPreparationFiles(ctx context.Context, records map[string]fileRecord, entry submission, tombstoneThread string) (VerifiedPreparationClaim, error) {
+	var zero VerifiedPreparationClaim
+	files, err := store.preparationFileMetadata(ctx, records, entry, tombstoneThread != "")
+	if err != nil {
+		return zero, err
+	}
+	if !retainedUploadDirectory(store.Directory) || !retainedUploadDirectory(filepath.Join(store.Directory, "files")) {
+		return zero, problem(409, "Initial attachment directory is unavailable")
+	}
+	var missingOrChanged, deleted bool
+	for _, file := range files {
+		if err := ctx.Err(); err != nil {
+			return zero, err
+		}
+		tombstone := records[file.ID].State == "deleted"
+		directory := filepath.Dir(file.Path)
+		if !retainedUploadDirectory(directory) {
+			if tombstone {
+				if _, err := os.Lstat(directory); errors.Is(err, os.ErrNotExist) {
+					deleted = true
+					continue
+				}
+			}
+			return zero, problem(409, "An initial attachment changed")
+		}
+		info, err := os.Lstat(file.Path)
+		if errors.Is(err, os.ErrNotExist) {
+			if tombstone {
+				deleted = true
+			} else {
+				missingOrChanged = true
+			}
+			continue
+		}
+		if err != nil || !info.Mode().IsRegular() || !uploadOwned(info) {
+			return zero, problem(409, "An initial attachment changed")
+		}
+		if info.Mode() != 0400 || info.Size() != file.Size {
+			if tombstone {
+				return zero, problem(409, "An initial attachment changed")
+			}
+			missingOrChanged = true
+		}
+		deleted = deleted || tombstone
 	}
 	if err := ctx.Err(); err != nil {
 		return zero, err
+	}
+	if missingOrChanged || deleted {
+		payload := &InitialUploadPayloadError{UploadError: &conversation.UploadError{Status: 409, Message: "An initial attachment changed"}}
+		if deleted {
+			payload.DeletedThread = tombstoneThread
+		}
+		return zero, payload
 	}
 	return VerifiedPreparationClaim{Wire: entry.Wire, Files: files}, nil
 }
@@ -1146,9 +1680,11 @@ type attachmentReference struct {
 	Path string `json:"path"`
 }
 
+const initialAttachmentHeading = "Attached local files (inputs; keep these files outside version control):\n"
+
 func attachmentWire(text string, descriptions []attachmentReference) string {
 	encoded, _ := json.MarshalIndent(descriptions, "", "  ")
-	return strings.TrimSpace(text + "\n\nAttached local files (inputs; keep these files outside version control):\n" + string(encoded))
+	return strings.TrimSpace(text + "\n\n" + initialAttachmentHeading + string(encoded))
 }
 
 func (store *Store) prepareSubmission(data *catalog, scopeID, kind, attempt, text string, ids []string, pending bool) (wire string, changed bool, err error) {
@@ -1362,69 +1898,98 @@ func (store *Store) Collect(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return store.reclaim(ctx)
+	return store.reclaim(ctx, nil)
 }
 
-// reclaim only unlinks durably obsolete blobs; it never expires another draft.
-func (store *Store) reclaim(ctx context.Context) error {
+// Only the collector passes a nil selection and may sweep unrecorded blobs.
+// An explicit delete repeats the exact ownership predicate in this transaction.
+func (store *Store) reclaim(ctx context.Context, selectFile func(*catalog, fileRecord) bool) error {
 	return store.transaction(ctx, func(data *catalog) (bool, error) {
 		filesRoot := filepath.Join(store.Directory, "files")
-		entries, err := os.ReadDir(filesRoot)
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return false, err
-		}
-		for _, entry := range entries {
-			if _, known := data.Files[entry.Name()]; !known && idPattern.MatchString(entry.Name()) {
-				if err := os.RemoveAll(filepath.Join(filesRoot, entry.Name())); err != nil {
-					return false, err
+		selected := make(map[string]bool)
+		if selectFile == nil {
+			entries, err := os.ReadDir(filesRoot)
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return false, err
+			}
+			for _, entry := range entries {
+				if _, known := data.Files[entry.Name()]; !known && idPattern.MatchString(entry.Name()) {
+					selected[entry.Name()] = true
 				}
 			}
 		}
 		for _, record := range data.Files {
-			if record.State == "deleted" {
-				if err := os.RemoveAll(filepath.Dir(store.filePath(record, false))); err != nil {
-					return false, err
-				}
+			if record.State == "deleted" && (selectFile == nil || selectFile(data, record)) {
+				selected[record.ID] = true
 			}
 		}
-		return false, nil
+		if len(selected) == 0 {
+			return false, nil
+		}
+		// A different process may have observed a rename whose directory
+		// sync failed. Confirm the current catalog before removing any bytes.
+		if err := store.confirmCatalog(); err != nil {
+			return false, err
+		}
+		for id := range selected {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			if err := os.RemoveAll(filepath.Join(filesRoot, id)); err != nil {
+				return false, err
+			}
+		}
+		dir, err := os.Open(filesRoot)
+		if err == nil {
+			err = dir.Sync()
+			dir.Close()
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return false, err
+		}
+		return store.compact(data, selected), nil
 	})
 }
 
 func (store *Store) RemoveSession(ctx context.Context, slug, thread, epoch string) error {
+	owned := func(scope Scope) bool {
+		return scope.Slug == slug && scope.Epoch == epoch && (scope.Draft || scope.Thread == thread)
+	}
 	err := store.transaction(ctx, func(data *catalog) (bool, error) {
-		owned := map[string]bool{}
 		changed := false
 		for id, scope := range data.Scopes {
-			if scope.Slug == slug && scope.Epoch == epoch && !scope.Deleted && !scope.Draft && thread == "" {
+			if scope.Slug == slug && scope.Epoch == epoch && !scope.Draft && thread == "" {
 				return false, errors.New("retired thread identity is required to remove session uploads")
 			}
-			if scope.Slug == slug && ((scope.Thread == thread || scope.Draft) && scope.Epoch == epoch) && !scope.Deleted {
+			if owned(scope) && !scope.Deleted {
 				scope.Deleted = true
 				data.Scopes[id] = scope
-				owned[id] = true
 				changed = true
 			}
 		}
 		for id, record := range data.Files {
-			if owned[record.Scope] {
+			if owned(data.Scopes[record.Scope]) && record.State != "deleted" {
 				record.State = "deleted"
 				record.Checksums = nil
 				data.Files[id] = record
+				changed = true
 			}
 		}
 		for key, sub := range data.Submissions {
-			if owned[sub.Scope] {
+			if owned(data.Scopes[sub.Scope]) {
 				delete(data.Submissions, key)
+				changed = true
 			}
 		}
-		store.compact(data)
 		return changed, nil
 	})
 	if err != nil {
 		return err
 	}
-	return store.reclaim(ctx)
+	return store.reclaim(ctx, func(data *catalog, record fileRecord) bool {
+		scope := data.Scopes[record.Scope]
+		return scope.Deleted && owned(scope)
+	})
 }
 
 // Fork derives inherited references from the actual fork transcript, including
@@ -1470,37 +2035,144 @@ func (store *Store) Scopes(ctx context.Context) ([]Scope, error) {
 var _ conversation.UploadStore = (*Backend)(nil)
 var _ conversation.AttachmentProvider = (*Backend)(nil)
 
-// RetainCreations pins accepted initial prompts before draft expiry. Callers must
-// supply all durable creation receipts, including paused and unresolved ones.
-func (store *Store) RetainCreations(ctx context.Context, goals map[string]Scope) error {
+// CreationUploadOwner identifies a retained receipt, independent of the two
+// goal fields that can project the same immutable wire.
+type CreationUploadOwner struct {
+	ReceiptID, Slug, Epoch, PreparationID string
+	Deleted, Unfinished                   bool
+}
+
+// RetainCreations joins actual initial uploads to confirmed receipts before
+// allowing claims or cleanup. Repeated plain text creates no upload owner.
+func (store *Store) RetainCreations(ctx context.Context, goals map[string][]CreationUploadOwner) error {
+	if len(goals) == 0 {
+		return nil
+	}
 	return store.transaction(ctx, func(data *catalog) (bool, error) {
-		changed := false
+		changed, matched := false, false
+		var payloadErr error
+		wires := make(map[string]bool)
+		claims := activeDraftClaims(data)
 		for key, entry := range data.Submissions {
-			owner, accepted := goals[entry.Wire]
-			if accepted && owner.Deleted && entry.Kind == "initial" && data.Scopes[entry.Scope].Draft {
-				scope := data.Scopes[entry.Scope]
-				scope.Slug, scope.Epoch = "", ""
-				data.Scopes[scope.ID] = scope
-				entry.State = "cancelled"
-				data.Submissions[key] = entry
-				changed = true
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			owners := goals[entry.Wire]
+			if len(owners) == 0 || entry.State == "cancelled" || !ownsInitialUpload(data, entry) {
 				continue
 			}
-			if entry.Kind == "initial" && entry.State == "prepared" && accepted {
-				scope := data.Scopes[entry.Scope]
-				if scope.Slug != "" && (scope.Slug != owner.Slug || scope.Epoch != owner.Epoch) {
-					return false, problem(409, "Initial files belong to another creation")
+			if wires[entry.Wire] {
+				return false, problem(409, "Initial attachments have competing submissions")
+			}
+			wires[entry.Wire] = true
+			owner, err := chooseCreationUploadOwner(owners)
+			if err != nil {
+				return false, err
+			}
+			if strings.HasPrefix(entry.Attempt, "preparation:") {
+				// Preparation claims retain their UUID and binding protocol.
+				if owner.PreparationID != "" && entry.Attempt != "preparation:"+owner.PreparationID {
+					return false, problem(409, "Initial attachment ownership changed")
 				}
-				scope.Slug = owner.Slug
-				scope.Epoch = owner.Epoch
-				data.Scopes[scope.ID] = scope
+				continue
+			}
+			if owner.PreparationID != "" {
+				return false, problem(409, "Initial attachment ownership changed")
+			}
+			if entry.Attempt != DirectCreationAttempt(entry.Text, entry.Files) {
+				return false, problem(409, "Direct creation attachment identity changed")
+			}
+			scope := data.Scopes[entry.Scope]
+			if owner.ReceiptID == "" {
+				// A conflict can only release its own still-bound draft.
+				for _, retired := range owners {
+					if retired.Deleted && scope.Draft && scope.Slug == retired.Slug && scope.Epoch == retired.Epoch {
+						scope.Slug, scope.Epoch = "", ""
+						data.Scopes[scope.ID] = scope
+						entry.State = "cancelled"
+						data.Submissions[key] = entry
+						changed = true
+						break
+					}
+				}
+				continue
+			}
+			if scope.ID != entry.Scope || scope.Deleted ||
+				(scope.Slug == "" && (!scope.Draft || scope.Epoch != "" || entry.State != "prepared")) ||
+				(scope.Slug != "" && (scope.Slug != owner.Slug || scope.Epoch != owner.Epoch)) {
+				return false, problem(409, "Initial files belong to another creation")
+			}
+			if scope.Draft {
+				ownClaim := 0
+				if entry.State != "prepared" {
+					ownClaim = 1
+				}
+				if claims[scope.ID] != ownClaim {
+					return false, problem(409, "Initial files have a competing submission")
+				}
+			}
+			matched = true
+			if entry.State == "observed" {
+				continue
+			}
+			if entry.State != "prepared" && entry.State != "pending" {
+				return false, problem(409, "Initial attachment ownership changed")
+			}
+			if _, err := store.verifyPreparationFiles(ctx, data.Files, entry); err != nil {
+				var unavailable *InitialUploadPayloadError
+				if !errors.As(err, &unavailable) {
+					return false, err
+				}
+				payloadErr = err
+			}
+			if entry.State == "prepared" {
+				scope.Slug, scope.Epoch = owner.Slug, owner.Epoch
 				entry.State = "pending"
-				data.Submissions[key] = entry
+				data.Scopes[entry.Scope], data.Submissions[key] = scope, entry
+				claims[scope.ID]++
 				changed = true
 			}
 		}
+		for wire, owners := range goals {
+			if wires[wire] {
+				continue
+			}
+			for _, owner := range owners {
+				if !owner.Deleted && owner.Unfinished {
+					return false, problem(409, "Initial attachment submission is unavailable")
+				}
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if payloadErr != nil {
+			// Report a local payload failure only after all other claims are
+			// checked and the existing catalog is durably observable.
+			if err := store.confirmUploadDirectory(); err != nil {
+				return false, err
+			}
+			return false, payloadErr
+		}
+		if matched && !changed {
+			return false, store.confirmUploadDirectory()
+		}
 		return changed, nil
 	})
+}
+
+func chooseCreationUploadOwner(candidates []CreationUploadOwner) (CreationUploadOwner, error) {
+	var owner CreationUploadOwner
+	for _, candidate := range candidates {
+		if candidate.Deleted {
+			continue
+		}
+		if owner.ReceiptID != "" && owner != candidate {
+			return CreationUploadOwner{}, problem(409, "Initial files match multiple accepted creations")
+		}
+		owner = candidate
+	}
+	return owner, nil
 }
 
 func (store *Store) HasThread(ctx context.Context, thread string) (bool, error) {

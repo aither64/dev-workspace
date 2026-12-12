@@ -539,8 +539,8 @@ func TestSessionPreparationUploadAdmissionIntentRecoveryAndReplay(t *testing.T) 
 	if _, err := backend.Status(context.Background(), file.ID); err != nil {
 		t.Fatal("claimed file was collected", err)
 	}
-	// A plain replay never resolves the current upload catalog, even if it is
-	// temporarily unavailable; the accepted input/digest already identify it.
+	// Positive file-bearing replay requires current custody in addition to
+	// the frozen input digest. A broken catalog keeps replay unconfirmed.
 	catalog := filepath.Join(restarted.uploadStore.Directory, "catalog.json")
 	encoded, err := os.ReadFile(catalog)
 	if err != nil {
@@ -550,11 +550,14 @@ func TestSessionPreparationUploadAdmissionIntentRecoveryAndReplay(t *testing.T) 
 		t.Fatal(err)
 	}
 	replay := postPreparation(t, restarted, id, " raw attachment request ", "", extra)
-	if replay.Code != 202 {
-		t.Fatal("replay read current uploads", replay.Body.String())
+	if replay.Code != http.StatusServiceUnavailable || !strings.Contains(replay.Body.String(), "preparation_persistence_unconfirmed") {
+		t.Fatalf("file-bearing replay acknowledged an unavailable catalog: %d %s", replay.Code, replay.Body.String())
 	}
 	if err := os.WriteFile(catalog, encoded, 0600); err != nil {
 		t.Fatal(err)
+	}
+	if replay := postPreparation(t, restarted, id, " raw attachment request ", "", extra); replay.Code != http.StatusAccepted {
+		t.Fatalf("restored original replay: %d %s", replay.Code, replay.Body.String())
 	}
 }
 
@@ -1011,7 +1014,14 @@ func TestSessionPreparationCapacityReplayAndStrictReader(t *testing.T) {
 		t.Fatal(err)
 	}
 	for number := 2; number <= maxUnfinishedPreparations; number++ {
-		server.preparations[preparationTestID(number)] = fixturePreparation(t, server, number, "paused")
+		value := fixturePreparation(t, server, number, "paused")
+		data, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(server.preparationPath(value.RequestID, false), data, 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	response := postPreparation(t, server, preparationTestID(600), "new", "", nil)
 	if response.Code != 409 {
@@ -1020,15 +1030,6 @@ func TestSessionPreparationCapacityReplayAndStrictReader(t *testing.T) {
 	replay := postPreparation(t, server, record.RequestID, record.Snapshot.Input.RawPrompt, "", nil)
 	if replay.Code != 202 {
 		t.Fatalf("replay at limit=%d %s", replay.Code, replay.Body.String())
-	}
-	for number := 2; number <= maxPreparationMappings; number++ {
-		mapping := fixturePreparation(t, server, number, "paused")
-		mapping.State = "terminal"
-		server.preparations[mapping.RequestID] = mapping
-	}
-	response = postPreparation(t, server, preparationTestID(10001), "new", "", nil)
-	if response.Code != 409 {
-		t.Fatalf("mapping limit=%d", response.Code)
 	}
 	encoded, _ := json.Marshal(record)
 	for _, corrupt := range [][]byte{append(encoded[:len(encoded)-1], []byte(`,"extra":1}`)...), []byte(strings.Replace(string(encoded), `"inputDigest":"`, `"inputDigest":"f`, 1))} {
@@ -1256,7 +1257,7 @@ func TestSessionPreparationGETSnapshotDoesNotAcceptDelayedIntent(t *testing.T) {
 	}
 	// Control the exact GET gap without a callback: confirmation snapshots
 	// absence, then a delayed POST publishes an intent before GET projection.
-	snapshot, err := server.confirmPreparationStatus(context.Background(), id)
+	snapshot, err := server.confirmPreparationStatus(context.Background(), id, "", false)
 	if err != nil || snapshot.exists {
 		t.Fatalf("absent snapshot=%#v %v", snapshot, err)
 	}
@@ -1312,7 +1313,7 @@ func TestSessionPreparationStatusSnapshotKeepsConfirmedRecordAndWork(t *testing.
 			server.operationMu.Lock()
 			server.preparationWork[record.RequestID] = preparationWork{attempt: record.Attempt, dispatched: name != "pending", stopped: name == "stopped"}
 			server.operationMu.Unlock()
-			snapshot, err := server.confirmPreparationStatus(context.Background(), record.RequestID)
+			snapshot, err := server.confirmPreparationStatus(context.Background(), record.RequestID, record.ReceiptID, false)
 			if err != nil || !snapshot.exists {
 				t.Fatalf("confirmed snapshot=%#v %v", snapshot, err)
 			}

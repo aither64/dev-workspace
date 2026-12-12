@@ -30,9 +30,12 @@ const (
 )
 
 type creationOccupancyResult struct {
-	State creationOccupancy
+	State    creationOccupancy
+	Epoch    string
+	Reserved bool
 	// Legacy replay and retirement remain the ordinary writer's decision.
 	OrdinaryReceipt *creationReceipt
+	ManagedReceipt  *snajpagentCreationReceipt
 }
 
 type creationOccupancyHold string
@@ -53,15 +56,20 @@ const (
 // current generation and registration. expected, if present, is the frozen
 // reservation for this slug. Any error holds the destination and request.
 func (s *Server) readCreationOccupancy(ctx context.Context, slug string, expected *sessionPreparation, admit func(context.Context, string) error) (creationOccupancyResult, error) {
+	return s.readCreationOccupancyFrom(ctx, slug, expected, admit, nil)
+}
+
+// Naming can reuse one preliminary active-directory scan. That observation
+// can skip a positive collision. Only a fresh locked read admits publication.
+func (s *Server) readCreationOccupancyFrom(ctx context.Context, slug string, expected *sessionPreparation, admit func(context.Context, string) error, records map[string]sessionPreparation) (creationOccupancyResult, error) {
 	var zero creationOccupancyResult
-	if len(slug) < 12 || slug[10] != '-' || s.operationStore == nil ||
+	// Retained ordinary receipts can have an undated legacy slug. New names
+	// and managed reservations have already passed their destination validators.
+	if !session.ValidSlug(slug) || s.operationStore == nil ||
 		s.operationStore.workspace != s.config.Workspace ||
 		!filepath.IsAbs(s.config.Workspace) || filepath.Clean(s.config.Workspace) != s.config.Workspace ||
 		!filepath.IsAbs(s.config.AuthorityDir) || filepath.Clean(s.config.AuthorityDir) != s.config.AuthorityDir ||
 		!filepath.IsAbs(s.config.UserStateRoot) || filepath.Clean(s.config.UserStateRoot) != s.config.UserStateRoot {
-		return zero, creationScopeHeld
-	}
-	if _, err := creationDestination(slug[11:], slug[:10]); err != nil {
 		return zero, creationScopeHeld
 	}
 	if expected != nil && (expected.Slug != slug || expected.State == "terminal" ||
@@ -91,7 +99,7 @@ func (s *Server) readCreationOccupancy(ctx context.Context, slug string, expecte
 	if err != nil {
 		return zero, err
 	}
-	result, err := s.inspectCreationFiles(ctx, slug, epoch, expected)
+	result, err := s.inspectCreationFiles(ctx, slug, epoch, expected, records)
 	if err != nil {
 		return zero, err
 	}
@@ -101,12 +109,13 @@ func (s *Server) readCreationOccupancy(ctx context.Context, slug string, expecte
 		}
 		return zero, creationIdentityHeld
 	}
+	result.Epoch = epoch
 	return result, nil
 }
 
-func (s *Server) inspectCreationFiles(ctx context.Context, slug, epoch string, expected *sessionPreparation) (creationOccupancyResult, error) {
+func (s *Server) inspectCreationFiles(ctx context.Context, slug, epoch string, expected *sessionPreparation, records map[string]sessionPreparation) (creationOccupancyResult, error) {
 	var zero creationOccupancyResult
-	preparation, err := s.readCreationReservation(ctx, slug, expected)
+	preparation, err := s.readCreationReservation(ctx, slug, expected, records)
 	if err != nil {
 		return zero, err
 	}
@@ -145,21 +154,32 @@ func (s *Server) inspectCreationFiles(ctx context.Context, slug, epoch string, e
 			// belong to the same creation. Leave that to the retained owner.
 			return zero, creationIdentityHeld
 		}
-		return creationOccupancyResult{State: creationSameReservation, OrdinaryReceipt: receipt.ordinary}, nil
+		return creationOccupancyResult{State: creationSameReservation, Reserved: true, OrdinaryReceipt: receipt.ordinary, ManagedReceipt: receipt.managed}, nil
 	}
 	if preparation != nil || receipt.present() || bound || other {
-		return creationOccupancyResult{State: creationOccupied, OrdinaryReceipt: receipt.ordinary}, nil
+		return creationOccupancyResult{State: creationOccupied, Reserved: preparation != nil, OrdinaryReceipt: receipt.ordinary, ManagedReceipt: receipt.managed}, nil
 	}
 	return creationOccupancyResult{State: creationFree}, nil
 }
 
-func (s *Server) readCreationReservation(ctx context.Context, slug string, expected *sessionPreparation) (*sessionPreparation, error) {
+func (s *Server) scanCreationReservations(ctx context.Context) (map[string]sessionPreparation, error) {
 	if err := privatePreparationDirectory(s.operationStore.directory); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, creationFilesHeld
 	}
 	records, err := readPreparationDirectories(ctx, s.operationStore.directory, s.config.Workspace, []bool{false})
 	if err != nil {
 		return nil, creationFilesHeld
+	}
+	return records, nil
+}
+
+func (s *Server) readCreationReservation(ctx context.Context, slug string, expected *sessionPreparation, records map[string]sessionPreparation) (*sessionPreparation, error) {
+	if records == nil {
+		var err error
+		records, err = s.scanCreationReservations(ctx)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if expected != nil {
 		// Compact mappings own the UUID and never reserve a destination. An

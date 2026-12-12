@@ -1,20 +1,23 @@
 package session
 
 import (
+	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/aither64/dev-workspace/portal/internal/userstate"
 	"io"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/aither64/dev-workspace/portal/internal/userstate"
 	"golang.org/x/sys/unix"
 )
 
@@ -63,9 +66,15 @@ func CompletedRemovalHistory(workspace, slug, configuredStateRoot string) (strin
 	if err != nil {
 		return "", err
 	}
+	return removalHistoryDigest(removals, ""), nil
+}
+
+func removalHistoryDigest(removals []completedRemoval, exclude string) string {
 	unique := make(map[string]bool)
 	for _, removal := range removals {
-		unique[removal.OperationID] = true
+		if removal.OperationID != exclude {
+			unique[removal.OperationID] = true
+		}
 	}
 	ids := make([]string, 0, len(unique))
 	for id := range unique {
@@ -73,7 +82,242 @@ func CompletedRemovalHistory(workspace, slug, configuredStateRoot string) (strin
 	}
 	sort.Strings(ids)
 	digest := sha256.Sum256([]byte(strings.Join(ids, "\n")))
-	return hex.EncodeToString(digest[:]), nil
+	return hex.EncodeToString(digest[:])
+}
+
+// RemovedPreparationIdentity is the original tracking and thread proof from a
+// validated ready creation. It carries no authority to remove files or state.
+type RemovedPreparationIdentity struct {
+	ThreadID, GoalSHA256, Epoch   string
+	TrackingDevice, TrackingInode uint64
+	Sensitive                     bool
+	// LiveTracking allows only a passive hold of an original Delete journal.
+	LiveTracking string
+}
+
+// InspectRemovedPreparation joins the original tracking inode to its one
+// ordinary removal. The caller holds runtime admission. A false result holds
+// a still-owned deletion. Only a terminal marker with no journal can return
+// true. Earlier interruption points require the original catalog claim to
+// remain intact. Neither outcome grants cleanup authority.
+func InspectRemovedPreparation(ctx context.Context, workspace, slug, stateRoot string, original RemovedPreparationIdentity, catalogRemoved bool) (bool, error) {
+	held := errors.New("cannot verify which session was removed")
+	roots := []string{"work", "archive"}
+	switch original.LiveTracking {
+	case "":
+		roots = append(roots, "worktrees")
+	case "work", "archive":
+	default:
+		return false, held
+	}
+	for _, root := range roots {
+		if root == original.LiveTracking {
+			continue
+		}
+		if _, err := os.Lstat(filepath.Join(workspace, root, slug)); !errors.Is(err, os.ErrNotExist) {
+			if err != nil {
+				return false, err
+			}
+			return false, held
+		}
+	}
+	pending, err := PendingLifecycleProgress(workspace, slug)
+	if err != nil {
+		return false, err
+	}
+	if pending != nil && (pending.Operation != "delete" || pending.ServicePrelude) {
+		return false, held
+	}
+	if original.LiveTracking != "" && (pending == nil || catalogRemoved) {
+		return false, held
+	}
+	candidates, err := removalRecoveryCandidates(workspace, slug, stateRoot)
+	if err != nil {
+		return false, err
+	}
+	var owner removalRecoveryMarker
+	var ownerFields map[string]json.RawMessage
+	var ownerTargets *CodexTargets
+	var completed []completedRemoval
+	seenOperations := make(map[string]bool)
+	for _, directory := range candidates {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		marker, data, err := readRemovalRecoveryMarker(directory)
+		if err != nil {
+			return false, err
+		}
+		if marker.Workspace != workspace || marker.Recovery != directory ||
+			(marker.Tracking != "work" && marker.Tracking != "archive") || !validLifecycleJournalID(marker.OperationID) || seenOperations[marker.OperationID] {
+			return false, held
+		}
+		seenOperations[marker.OperationID] = true
+		if marker.Slug != slug {
+			proved, err := provedUnrelatedRemoval(directory, workspace, marker, data)
+			if err != nil {
+				return false, err
+			}
+			if !proved || (pending != nil && pending.JournalID == marker.OperationID) {
+				return false, held
+			}
+			continue
+		}
+		terminal, err := completedRemovalCandidate(directory, workspace, slug, "", time.Time{}, nil)
+		if err != nil {
+			return false, err
+		}
+		if terminal != nil {
+			completed = append(completed, *terminal)
+		}
+		trackingRoot, relativeTracking := directory, marker.Tracking
+		if original.LiveTracking != "" && marker.OperationID == pending.JournalID {
+			if marker.Tracking != original.LiveTracking || terminal != nil {
+				return false, held
+			}
+			if _, err := os.Lstat(filepath.Join(directory, marker.Tracking)); !errors.Is(err, os.ErrNotExist) {
+				if err != nil {
+					return false, err
+				}
+				return false, held
+			}
+			trackingRoot, relativeTracking = workspace, filepath.Join(marker.Tracking, slug)
+		}
+		info, err := os.Lstat(filepath.Join(trackingRoot, relativeTracking))
+		if err != nil {
+			return false, err
+		}
+		stat, ok := info.Sys().(*syscall.Stat_t)
+		if !ok || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return false, held
+		}
+		if stat.Dev != original.TrackingDevice || stat.Ino != original.TrackingInode {
+			if terminal == nil || (pending != nil && pending.JournalID == marker.OperationID) {
+				return false, held
+			}
+			continue
+		}
+		if owner.OperationID != "" || marker.Schema != 1 || len(marker.Pi) != 0 || (terminal == nil && marker.State != "prepared") {
+			return false, held
+		}
+		fields, targets, err := decodeLifecycleObject(data, removalRecoveryMaxBytes)
+		if err != nil {
+			return false, err
+		}
+		if err := verifyRemovedPreparationManifest(trackingRoot, relativeTracking, marker.Slug, original, targets); err != nil {
+			return false, err
+		}
+		owner, ownerFields, ownerTargets = marker, fields, targets
+	}
+	if owner.OperationID == "" {
+		return false, held
+	}
+	if pending != nil {
+		phasesMatch := pendingRemovalPhasesMatch(pending.Phase, owner.Phase, catalogRemoved)
+		if original.LiveTracking != "" {
+			phasesMatch = liveRemovalPhasesMatch(pending.Phase, owner.Phase)
+			var force bool
+			var created time.Time
+			if json.Unmarshal(ownerFields["force"], &force) != nil || json.Unmarshal(ownerFields["created_at"], &created) != nil {
+				return false, held
+			}
+		}
+		if pending.JournalID != owner.OperationID || !phasesMatch {
+			return false, held
+		}
+		journal, data, err := readRemovalMarkerFile(filepath.Join(workspace, "worktrees", ".locks", slug+".removal.json"))
+		if err != nil {
+			return false, err
+		}
+		fields, targets, err := decodeLifecycleObject(data, removalRecoveryMaxBytes)
+		if err != nil {
+			return false, err
+		}
+		if journal.State != "prepared" || journal.Phase != pending.Phase || !SameCodexTargets(ownerTargets, targets) {
+			return false, held
+		}
+		for _, key := range []string{"schema", "workspace", "slug", "operation_id", "created_at", "tracking", "recovery"} {
+			if len(fields[key]) == 0 || !bytes.Equal(fields[key], ownerFields[key]) {
+				return false, held
+			}
+		}
+	} else if owner.State != "removed" || owner.Phase != "removed" {
+		return false, held
+	}
+	if removalHistoryDigest(completed, owner.OperationID) != original.Epoch {
+		return false, held
+	}
+	return pending == nil, ctx.Err()
+}
+
+func liveRemovalPhasesMatch(journal, marker string) bool {
+	// Each advance publishes the marker before its journal. The live inode
+	// excludes any phase that would require tracking to have moved.
+	phases := [...]string{"prepared", "validated", "thread_retiring", "thread_retired", "clusters_released", "worktrees_removed", "runtime_retired"}
+	for i, phase := range phases {
+		if journal == phase {
+			return marker == phase || i+1 < len(phases) && marker == phases[i+1]
+		}
+	}
+	return false
+}
+
+func pendingRemovalPhasesMatch(journal, marker string, catalogRemoved bool) bool {
+	// The marker advances before the journal. Ruby can also move tracking
+	// before either write, then repair only the journal on the next retry.
+	switch journal {
+	case "runtime_retired":
+		return !catalogRemoved && (marker == "runtime_retired" || marker == "tracking_preserved")
+	case "tracking_preserved":
+		return !catalogRemoved && (marker == "runtime_retired" || marker == "tracking_preserved" || marker == "tracking_committed")
+	case "tracking_committed":
+		return marker == "tracking_committed" || marker == "removed"
+	default:
+		return false
+	}
+}
+
+// The directory lookup also finds prefix-sharing slugs. Ignore a neighbor
+// only when its private marker and generated name prove its own completion.
+func provedUnrelatedRemoval(directory, workspace string, marker removalRecoveryMarker, data []byte) (bool, error) {
+	if !ValidSlug(marker.Slug) || marker.State != "removed" || marker.Phase != "removed" {
+		return false, nil
+	}
+	stamp, tail, found := strings.Cut(filepath.Base(directory), "-")
+	pid, matches := strings.CutPrefix(tail, marker.Slug+"-")
+	process, pidErr := strconv.Atoi(pid)
+	_, stampErr := time.Parse("20060102T150405.000000Z", stamp)
+	if !found || !matches || stampErr != nil || pidErr != nil || process < 1 || strconv.Itoa(process) != pid {
+		return false, nil
+	}
+	if _, _, err := decodeLifecycleObject(data, removalRecoveryMaxBytes); err != nil {
+		return false, err
+	}
+	completed, err := completedRemovalCandidate(directory, workspace, marker.Slug, "", time.Time{}, nil)
+	return completed != nil, err
+}
+
+func verifyRemovedPreparationManifest(root, tracking, slug string, original RemovedPreparationIdentity, targets *CodexTargets) error {
+	file, info, err := OpenRegularFile(root, filepath.Join(tracking, ManifestName))
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, manifestMaxSize+1))
+	if err != nil || len(data) > manifestMaxSize || info.Size() > manifestMaxSize {
+		return errors.New("cannot read the retained session manifest")
+	}
+	var manifest Manifest
+	if err := decodeManifest(data, &manifest); err != nil {
+		return err
+	}
+	if err := manifest.Validate(slug); err != nil || manifest.Backend != nil || manifest.ForkedFrom != "" ||
+		manifest.Codex.ThreadID != original.ThreadID || manifest.Sensitive != original.Sensitive ||
+		manifest.Creation.State != "ready" || !manifest.Creation.InitialGoalSent || manifest.Creation.GoalSHA256 != original.GoalSHA256 ||
+		(targets != nil && ((manifest.Schema != 6 && manifest.Schema != 7) || manifest.Codex.BindingSchema < 3)) {
+		return errors.New("retained session manifest does not match the original creation")
+	}
+	return nil
 }
 
 // RequireNoPendingRemoval is an absence proof for a fresh lifecycle owner.
@@ -84,6 +328,8 @@ func RequireNoPendingRemoval(workspace, slug, configuredStateRoot string) error 
 	if err != nil {
 		return err
 	}
+	ownerChanged := errors.New("removal recovery candidate has a different or malformed owner")
+	seenOperations := make(map[string]bool)
 	for _, directory := range candidates {
 		info, err := os.Lstat(directory)
 		if err != nil {
@@ -103,6 +349,21 @@ func RequireNoPendingRemoval(workspace, slug, configuredStateRoot string) error 
 		if err != nil {
 			return err
 		}
+		if marker.Schema != 1 && marker.Schema != 2 || marker.Workspace != workspace || marker.Recovery != directory ||
+			!validLifecycleJournalID(marker.OperationID) || seenOperations[marker.OperationID] {
+			return ownerChanged
+		}
+		seenOperations[marker.OperationID] = true
+		if marker.Slug != slug {
+			proved, err := provedUnrelatedRemoval(directory, workspace, marker, data)
+			if err != nil {
+				return err
+			}
+			if !proved {
+				return ownerChanged
+			}
+			continue
+		}
 		_, targets, err := decodeLifecycleObject(data, removalRecoveryMaxBytes)
 		if err != nil {
 			return err
@@ -111,9 +372,6 @@ func RequireNoPendingRemoval(workspace, slug, configuredStateRoot string) error 
 			if targets.Validate(true) != nil || marker.Schema != 1 || len(marker.Pi) != 0 {
 				return errors.New("invalid removal capture reserves lifecycle acceptance")
 			}
-		}
-		if marker.Schema != 1 && marker.Schema != 2 || marker.Slug != slug || marker.Workspace != workspace || marker.Recovery != directory || !validLifecycleJournalID(marker.OperationID) {
-			return errors.New("removal recovery candidate has a different or malformed owner")
 		}
 		if marker.State != "removed" || marker.Phase != "removed" {
 			return errors.New("an accepted removal reserves this session; retry its original deletion")
@@ -231,7 +489,10 @@ func readRemovalRecoveryMarker(directory string) (removalRecoveryMarker, []byte,
 	if err := validatePrivateRemovalDirectory(info); err != nil {
 		return removalRecoveryMarker{}, nil, fmt.Errorf("removal recovery candidate is unsafe: %w", err)
 	}
-	path := filepath.Join(directory, "recovery.json")
+	return readRemovalMarkerFile(filepath.Join(directory, "recovery.json"))
+}
+
+func readRemovalMarkerFile(path string) (removalRecoveryMarker, []byte, error) {
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return removalRecoveryMarker{}, nil, fmt.Errorf("open removal recovery marker: %w", err)

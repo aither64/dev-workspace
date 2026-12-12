@@ -157,7 +157,7 @@
     }
   }
   async function poll() {
-    try { render(await request(endpoint)); }
+    try { render(await request(endpoint, requestId ? {headers: {"X-Workspace-Preparation-Receipt": identity.receiptId}} : undefined)); }
     catch (failure) { showError(failure.message); }
     finally { if (!stopped) window.setTimeout(poll, 1000); }
   }

@@ -12,9 +12,160 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
+
+func TestInspectRemovedPreparationRequiresOriginalOwner(t *testing.T) {
+	for _, variant := range []string{"pending", "changed-target", "changed-epoch", "changed-manifest", "live-successor", "residual-journal", "completed",
+		"neighboring-terminal", "neighboring-malformed", "neighboring-conflicting", "neighboring-prepared",
+		"before-rename", "before-rename-marker-ahead", "before-rename-missing-journal", "before-rename-changed-inode",
+		"before-rename-moved-phase", "before-rename-removed-claim", "before-rename-duplicate-tracking", "before-rename-malformed"} {
+		t.Run(variant, func(t *testing.T) {
+			workspace, stateRoot, slug := t.TempDir(), t.TempDir(), "example"
+			neighboring := strings.HasPrefix(variant, "neighboring-")
+			live := strings.HasPrefix(variant, "before-rename")
+			if neighboring {
+				slug = "topic"
+			}
+			locks := filepath.Join(workspace, "worktrees", ".locks")
+			root := userstate.WorkspaceDirectory(stateRoot, "removed", workspace)
+			directory := filepath.Join(root, "20261212T154501.123456Z-"+slug+"-177")
+			tracking := filepath.Join(directory, "work")
+			if live {
+				tracking = filepath.Join(workspace, "work", slug)
+			}
+			for _, path := range []string{locks, directory, tracking} {
+				if err := os.MkdirAll(path, 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var stat syscall.Stat_t
+			if err := syscall.Stat(tracking, &stat); err != nil {
+				t.Fatal(err)
+			}
+			original := RemovedPreparationIdentity{ThreadID: "origin-root", GoalSHA256: strings.Repeat("d", 64),
+				TrackingDevice: stat.Dev, TrackingInode: stat.Ino, Epoch: fmt.Sprintf("%x", sha256.Sum256(nil))}
+			if live {
+				original.LiveTracking = "work"
+			}
+			manifest := "schema: 6\nslug: " + slug + "\nrepositories: []\nartifacts: []\ncodex:\n  thread_id: origin-root\n  socket_path: /run/registered/app-server.sock\n  client_version: 0.172.0\n  binding_schema: 3\n  binding_origin_schema: 1\ncreation:\n  state: ready\n  initial_goal_sent: true\n  goal_sha256: " + original.GoalSHA256 + "\n"
+			if variant == "changed-manifest" {
+				manifest = strings.Replace(manifest, "origin-root", "different-root", 1)
+			}
+			if err := os.WriteFile(filepath.Join(tracking, ManifestName), []byte(manifest), 0600); err != nil {
+				t.Fatal(err)
+			}
+			targets := &CodexTargets{Incarnation: strings.Repeat("b", 64), Revision: 5, ThreadID: "current-root", Members: []CodexTargetMember{}}
+			now := time.Now().UTC().Format(time.RFC3339Nano)
+			marker := map[string]any{"schema": 1, "slug": slug, "workspace": workspace, "operation_id": strings.Repeat("c", 64),
+				"state": "prepared", "phase": "tracking_committed", "tracking": "work", "recovery": directory,
+				"created_at": now, "force": true, "codex_targets": targets}
+			if live {
+				marker["phase"] = "runtime_retired"
+				if variant == "before-rename-marker-ahead" {
+					marker["phase"] = "worktrees_removed"
+				}
+			}
+			if variant != "completed" && !neighboring && variant != "before-rename-missing-journal" {
+				if variant == "changed-target" {
+					marker["codex_targets"] = &CodexTargets{Incarnation: targets.Incarnation, Revision: 5, ThreadID: "different-current-root", Members: []CodexTargetMember{}}
+				}
+				data, _ := json.Marshal(marker)
+				if err := os.WriteFile(filepath.Join(locks, slug+".removal.json"), data, 0600); err != nil {
+					t.Fatal(err)
+				}
+				marker["codex_targets"] = targets
+			}
+			if variant == "completed" || variant == "residual-journal" || neighboring {
+				marker["state"], marker["phase"], marker["removed_at"] = "removed", "removed", now
+			}
+			if variant == "changed-epoch" {
+				original.Epoch = strings.Repeat("e", 64)
+			}
+			if variant == "live-successor" {
+				if err := os.MkdirAll(filepath.Join(workspace, "work", slug), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			switch variant {
+			case "before-rename-marker-ahead":
+				marker["phase"] = "runtime_retired"
+			case "before-rename-changed-inode":
+				original.TrackingInode++
+			case "before-rename-moved-phase":
+				marker["phase"] = "tracking_preserved"
+			case "before-rename-duplicate-tracking":
+				if err := os.Mkdir(filepath.Join(directory, "work"), 0700); err != nil {
+					t.Fatal(err)
+				}
+			case "before-rename-malformed":
+				marker["force"] = "true"
+			}
+			data, _ := json.Marshal(marker)
+			if err := os.WriteFile(filepath.Join(directory, "recovery.json"), data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if neighboring {
+				neighbor := filepath.Join(root, "20261212T154501.123457Z-topic-extra-178")
+				if err := os.MkdirAll(filepath.Join(neighbor, "work"), 0700); err != nil {
+					t.Fatal(err)
+				}
+				marker["slug"], marker["operation_id"], marker["recovery"] = "topic-extra", strings.Repeat("d", 64), neighbor
+				if variant == "neighboring-malformed" {
+					delete(marker, "removed_at")
+				}
+				if variant == "neighboring-conflicting" {
+					marker["operation_id"] = strings.Repeat("c", 64)
+				}
+				if variant == "neighboring-prepared" {
+					marker["state"], marker["phase"] = "prepared", "runtime_retired"
+					delete(marker, "removed_at")
+				}
+				data, _ := json.Marshal(marker)
+				if err := os.WriteFile(filepath.Join(neighbor, "recovery.json"), data, 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := RequireNoPendingRemoval(workspace, slug, stateRoot); (err == nil) != (variant == "neighboring-terminal") {
+					t.Fatalf("removal absence proof: %v", err)
+				}
+			}
+			complete, err := InspectRemovedPreparation(t.Context(), workspace, slug, stateRoot, original, variant == "before-rename-removed-claim")
+			wantComplete := variant == "completed" || variant == "neighboring-terminal"
+			positive := variant == "pending" || variant == "residual-journal" || wantComplete || variant == "before-rename" || variant == "before-rename-marker-ahead"
+			if (err == nil) != positive || complete != wantComplete {
+				t.Fatalf("removal proof: complete=%t, err=%v", complete, err)
+			}
+		})
+	}
+}
+
+func TestPendingRemovalPhasesRequireTheCorrespondingClaim(t *testing.T) {
+	for _, example := range []struct {
+		journal, marker string
+		intact, removed bool
+	}{
+		{"runtime_retired", "runtime_retired", true, false},
+		{"runtime_retired", "tracking_preserved", true, false},
+		{"tracking_preserved", "runtime_retired", true, false},
+		{"tracking_preserved", "tracking_preserved", true, false},
+		{"tracking_preserved", "tracking_committed", true, false},
+		{"tracking_committed", "tracking_committed", true, true},
+		{"tracking_committed", "removed", true, true},
+		{"runtime_retired", "tracking_committed", false, false},
+		{"tracking_preserved", "removed", false, false},
+		{"tracking_committed", "tracking_preserved", false, false},
+		{"thread_retired", "runtime_retired", false, false},
+	} {
+		if got := pendingRemovalPhasesMatch(example.journal, example.marker, false); got != example.intact {
+			t.Errorf("intact claim at %s/%s: %t", example.journal, example.marker, got)
+		}
+		if got := pendingRemovalPhasesMatch(example.journal, example.marker, true); got != example.removed {
+			t.Errorf("removed claim at %s/%s: %t", example.journal, example.marker, got)
+		}
+	}
+}
 
 func TestCompletedRemovalForTargetUsesOneExactRetainedCandidate(t *testing.T) {
 	for _, fault := range []string{"none", "unstarted-null", "legacy-absent", "wrong-root", "wrong-capture", "expected-absent", "capture-absent", "capture-null", "capture-malformed", "mixed-pi", "phase", "time", "operation", "manifest-missing", "manifest-root", "duplicate", "split-candidates", "unrelated-incomplete"} {

@@ -4,10 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"golang.org/x/sys/unix"
 	"os"
-	"path/filepath"
 	"reflect"
 	"time"
 
@@ -252,19 +250,7 @@ func (s *Server) retirePiCreation(receipt creationReceipt) error {
 	if err = s.provePiCreation(receipt); err != nil {
 		return err
 	}
-	if err = os.Remove(s.creationPath(receipt.Request.Slug)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("retire Pi cache receipt: %w", err)
-	}
-	dir, err := os.Open(filepath.Dir(s.creationPath(receipt.Request.Slug)))
-	if err != nil {
-		return err
-	}
-	defer dir.Close()
-	if err = dir.Sync(); err != nil {
-		return err
-	}
-	delete(s.creations, receipt.Request.Slug)
-	return nil
+	return s.removeCreationReceipt(receipt, false)
 }
 
 func validatePiForkEvidence(i session.PiCreationIntent, b session.BackendBinding, e piCreationEvidence) error {

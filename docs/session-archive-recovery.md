@@ -510,6 +510,13 @@ deletion without live tracking or a journal requires one exact retained removal
 candidate to prove the operation, time, original root and optional capture from
 the same retained manifest. Missing or conflicting proof leaves recovery held.
 
+If the portal starts while deletion is in progress, it can defer recovery of a
+session created with attachments. Other sessions remain available. Finish the
+original Delete operation first. If upload collection is still waiting, restart
+the portal with all other portal writers stopped so it can verify the completed
+deletion. Keep the original receipt and recovery files until verification
+succeeds.
+
 The command writes the sidecar before the ordinary journal. An interruption
 between those writes leaves a prepared intent. The matching archive command
 repeats the normal confirmation and preflight, verifies the exact source tracking and sealed

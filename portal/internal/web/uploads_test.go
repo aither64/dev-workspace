@@ -67,17 +67,17 @@ func TestDraftUploadHTTPAndCreationOwnership(t *testing.T) {
 	if response.Code != 200 || response.Body.String() != "content" {
 		t.Fatal(response.Code, response.Body.String())
 	}
-	wire, err := server.prepareCreationAttachments(context.Background(), "example", scope["id"], "", []string{file.ID})
+	wire, err := server.prepareCreationAttachments(context.Background(), scope["id"], "", []string{file.ID})
 	if err != nil || !strings.Contains(wire, "evidence.txt") || strings.Contains(wire, "content") {
 		t.Fatal(wire, err)
 	}
 	// A rejected creation stays editable and expires normally; accepted receipts
 	// retain the exact generated prompt independently of the browser response.
-	second, err := server.prepareCreationAttachments(context.Background(), "example", scope["id"], "Look at this", []string{file.ID})
+	second, err := server.prepareCreationAttachments(context.Background(), scope["id"], "Look at this", []string{file.ID})
 	if err != nil || second == wire {
 		t.Fatal(second, err)
 	}
-	if err := server.uploadStore.RetainCreations(context.Background(), map[string]uploads.Scope{wire: {Slug: "example", Epoch: "epoch"}}); err != nil {
+	if err := server.uploadStore.RetainCreations(context.Background(), map[string][]uploads.CreationUploadOwner{wire: {{ReceiptID: "original", Slug: "example", Epoch: "epoch"}}}); err != nil {
 		t.Fatal(err)
 	}
 	response = call("DELETE", path, "", nil)
@@ -120,7 +120,7 @@ func TestDraftDeletionWaitsForCreationAndReconcilesFailedRetention(t *testing.T)
 	if _, err := backend.Complete(ctx, file.ID); err != nil {
 		t.Fatal(err)
 	}
-	wire, err := server.prepareCreationAttachments(ctx, "example", scope.ID, "", []string{file.ID})
+	wire, err := server.prepareCreationAttachments(ctx, scope.ID, "", []string{file.ID})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -138,7 +138,13 @@ func TestDraftDeletionWaitsForCreationAndReconcilesFailedRetention(t *testing.T)
 	// Acceptance survived but its following catalog update did not. Deletion must
 	// recover the durable receipt before considering this prepared draft editable.
 	server.operationMu.Lock()
-	server.creations["example"] = creationReceipt{Request: creationRequest{Kind: "new", Slug: "example", Goal: wire}, Goal: wire, State: "paused", DeletionHistorySHA256: "epoch"}
+	receipt := creationReceipt{Schema: 1, Workspace: server.config.Workspace, ReceiptID: strings.Repeat("a", 64),
+		Request: creationRequest{Kind: "new", Slug: "example", Goal: wire}, Goal: wire, State: "paused", Attempt: 1, DeletionHistorySHA256: planDigest("")}
+	if err := server.saveCreation(receipt); err != nil {
+		server.operationMu.Unlock()
+		server.uploadCreationMu.Unlock()
+		t.Fatal(err)
+	}
 	server.operationMu.Unlock()
 	server.uploadCreationMu.Unlock()
 	err = <-deleted

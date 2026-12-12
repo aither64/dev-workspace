@@ -1329,9 +1329,8 @@ func TestCreationReconcilesDeployedUntrimmedPlanReceipt(t *testing.T) {
 	if err := server.proveCreation(changed); err == nil {
 		t.Fatal("normalization accepted different plan content")
 	}
-	if err := server.loadCreations(); err != nil {
-		t.Fatal(err)
-	}
+	server.Close()
+	server = reopenManagedNewServer(t, server.config)
 	server.config.DevSession = fixtureDevSessionCommand(t, server.config.Workspace, filepath.Join(t.TempDir(), "must-not-run"))
 	response := httptest.NewRecorder()
 	server.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/sessions/deployed-plan/creation", nil))
@@ -1477,9 +1476,8 @@ func TestCreationRetiresCompletedReceiptsAcrossRestartWithoutLosingRecovery(t *t
 			writeCreationProof(t, server, receipt)
 		}
 	}
-	if err := server.loadCreations(); err != nil {
-		t.Fatal(err)
-	}
+	server.Close()
+	server = reopenManagedNewServer(t, server.config)
 	if len(server.creations) != maxCreationReceipts {
 		t.Fatalf("loaded %d receipts", len(server.creations))
 	}
@@ -1500,9 +1498,8 @@ func TestCreationRetiresCompletedReceiptsAcrossRestartWithoutLosingRecovery(t *t
 	if len(server.creations) != maxCreationReceipts-1 {
 		t.Fatal("completed history did not release a creation slot")
 	}
-	if err := server.loadCreations(); err != nil {
-		t.Fatal(err)
-	}
+	server.Close()
+	server = reopenManagedNewServer(t, server.config)
 	replayed, err := server.acceptCreation(pending.Request)
 	if err != nil || replayed.ReceiptID != pending.ReceiptID || replayed.Attempt != 3 || replayed.State != "paused" {
 		t.Fatalf("pending retry identity changed: %#v, %v", replayed, err)
@@ -1992,8 +1989,12 @@ func TestCreationReclaimsDeletedReceiptsForUnrelatedAdmissionAndStartup(t *testi
 			}
 			server.operationMu.Lock()
 			defer server.operationMu.Unlock()
-			if len(server.creations) != 5 {
-				t.Fatalf("admission retained %d receipts", len(server.creations))
+			want := maxCreationReceipts
+			if restart {
+				want = 5 // Cold recovery already retired completed deletions.
+			}
+			if len(server.creations) != want {
+				t.Fatalf("admission retained %d receipts, want %d", len(server.creations), want)
 			}
 			for i := 0; i < 4; i++ {
 				receipt, ok := server.creations[fmt.Sprintf("deleted-cache-%04d", i)]

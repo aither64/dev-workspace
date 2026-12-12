@@ -258,6 +258,12 @@ type Server struct {
 	preparationUnconfirmed map[string]string
 	preparationWork        map[string]preparationWork
 	preparationSync        func(string) error
+	creationWriter         *os.File
+	creationColdAuthority  bool
+	foreignPreparations    map[string]bool
+	foreignCreations       map[string]bool
+	creationUnconfirmed    map[string]bool
+	creationStopped        map[string]string
 	namingSlots            chan struct{}
 	operations             map[string]lifecycleOperation
 	operationStore         *lifecycleOperationStore
@@ -595,13 +601,55 @@ func NewContext(ctx context.Context, config Config) (*Server, error) {
 	if config.SessionNamer == nil && (config.NamingSocket != "" || config.NamingModelCatalogFile != "") {
 		server.config.SessionNamer = server.normalSessionName
 	}
-	if err := server.loadPreparations(); err != nil {
+	transferWriter := false
+	defer func() {
+		if !transferWriter && server.creationWriter != nil {
+			server.creationWriter.Close()
+		}
+	}()
+	if config.AuthorityDir != "" {
+		startup, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		_, release, err := server.acquireTransitionContext(startup, unix.LOCK_SH)
+		if err != nil {
+			cancelOperations()
+			return nil, err
+		}
+		defer release()
+		server.creationWriter, server.creationColdAuthority, err = openCreationWriter(startup, config.AuthorityDir)
+		if err != nil {
+			cancelOperations()
+			return nil, err
+		}
+		if err := server.requireCreationWriter(); err != nil {
+			cancelOperations()
+			return nil, err
+		}
+	}
+	server.preparations = make(map[string]sessionPreparation)
+	server.preparationUnconfirmed = make(map[string]string)
+	server.preparationWork = make(map[string]preparationWork)
+	server.creations = make(map[string]creationReceipt)
+	server.creationUnconfirmed = make(map[string]bool)
+	server.creationStopped = make(map[string]string)
+	// The lifetime lock distinguishes recovery from observation. The short
+	// metadata lock makes the two-directory snapshot consistent with moves.
+	load := func() error {
+		if err := server.loadPreparations(); err != nil {
+			return err
+		}
+		return server.loadCreations()
+	}
+	if err := server.withExistingCreationMetadataContext(ctx, load); err != nil && !errors.Is(err, os.ErrNotExist) {
 		cancelOperations()
 		return nil, err
 	}
-	if err := server.loadCreations(); err != nil {
-		cancelOperations()
-		return nil, err
+	if server.creationColdAuthority {
+		if identity, err := readHostProfileIdentity(config.HostProfile); err != nil || identity != server.hostProfile {
+			cancelOperations()
+			return nil, creationAdmissionHeld
+		}
+
 	}
 	conversationHandler, err := conversation.NewHandler(conversation.Options{
 		AllowedOrigins: trustedOrigins, BasePath: "/codex", Logger: config.Logger,
@@ -622,9 +670,33 @@ func NewContext(ctx context.Context, config Config) (*Server, error) {
 		return nil, err
 	}
 	server.initNotifications()
-	if err := server.reconcilePreparations(ctx); err != nil {
-		cancelOperations()
-		return nil, err
+	if server.creationColdAuthority {
+		if err := server.recoverCreations(); err != nil {
+			cancelOperations()
+			return nil, err
+		}
+		if err := server.reconcilePreparations(ctx); err != nil {
+			cancelOperations()
+			return nil, err
+		}
+		// flock conversion can release EX before SH is granted. All recovery
+		// is complete and no dispatcher or collector exists during that gap.
+		conversion, cancel := context.WithTimeout(ctx, 15*time.Second)
+		err := flockCreationDirectory(conversion, server.creationWriter, unix.LOCK_SH)
+		cancel()
+		if err != nil {
+			cancelOperations()
+			return nil, err
+		}
+		if err := server.requireCreationWriter(); err != nil {
+			cancelOperations()
+			return nil, err
+		}
+		if identity, err := readHostProfileIdentity(config.HostProfile); err != nil || identity != server.hostProfile {
+			cancelOperations()
+			return nil, creationAdmissionHeld
+		}
+		server.creationColdAuthority = false
 	}
 	if err := ctx.Err(); err != nil {
 		cancelOperations()
@@ -634,6 +706,7 @@ func NewContext(ctx context.Context, config Config) (*Server, error) {
 		cancelOperations()
 		return nil, err
 	}
+	transferWriter = true
 	for slug, operation := range operations {
 		server.publishLifecycleSnapshot(slug, operation, time.Time{})
 	}
@@ -986,6 +1059,9 @@ func (s *Server) Close() {
 		s.closeStage("preparations", s.pausePreparationsOnClose)
 		if s.closeCatalog != nil {
 			s.closeStage("catalog", s.closeCatalog)
+		}
+		if s.creationWriter != nil {
+			s.creationWriter.Close()
 		}
 	})
 }
@@ -2077,61 +2153,106 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, http.StatusBadRequest, err.Error())
 		return
 	}
+	// Only a fresh Daybreak destination needs request-time discovery. Drop
+	// the upload and destination locks while consulting the model catalog.
+	needsDiscovery := errors.New("Daybreak discovery required")
 	var discoveryErr error
-	for checked := false; ; checked = true {
-		if err := s.uploadCreationMu.Lock(r.Context()); err != nil {
-			s.writeError(w, r, http.StatusConflict, "Session creation is busy; retry shortly")
-			return
+	discovered := false
+	var prepareErr error
+	var fresh bool
+	uploadIDs := r.Form["attachmentIds"]
+	accept := func() (creationReceipt, error) {
+		unlockUploads, err := s.lockCreationUploads(r.Context())
+		if err != nil {
+			return creationReceipt{}, errors.New("Session creation is busy; retry shortly")
 		}
-		if !request.Daybreak {
-			break
-		}
+		defer unlockUploads()
 		s.operationMu.Lock()
-		retireErr := s.retireAbsentCreation(request.Slug)
-		_, previouslyAccepted := s.creations[request.Slug]
-		s.operationMu.Unlock()
-		if retireErr != nil {
-			s.uploadCreationMu.Unlock()
-			s.writeError(w, r, http.StatusConflict, retireErr.Error())
-			return
+		defer s.operationMu.Unlock()
+		readWire := func(previous creationReceipt) (string, error) {
+			return s.readDirectCreationAttachments(r.Context(), previous, r.FormValue("uploadScope"), goal, uploadIDs)
 		}
-		if previouslyAccepted {
-			break
+		if receipt, ok, _ := s.observeOrdinaryCreation(request, nil, readWire); ok {
+			return receipt, nil
 		}
-		if checked {
-			if discoveryErr != nil {
-				s.uploadCreationMu.Unlock()
-				s.writeError(w, r, http.StatusBadRequest, discoveryErr.Error())
-				return
+		if len(uploadIDs) != 0 {
+			slot, err := s.readCreationSlot(request.Slug)
+			if err != nil {
+				return creationReceipt{}, err
 			}
-			break
+			// A passive exact replay never repairs its own uncertain claim.
+			// A new claim first protects already accepted drafts on disk.
+			if slot.ordinary == nil || s.creationReceiptAdmission(*slot.ordinary) != nil {
+				if err := s.retainCreationUploads(r.Context()); err != nil {
+					return creationReceipt{}, err
+				}
+			}
 		}
-		// Another submission can claim this slug while discovery is running.
-		// Recheck its receipt under the lock before using this result.
-		s.uploadCreationMu.Unlock()
+		if err := s.reclaimCreationCapacity(request.Slug); err != nil {
+			return creationReceipt{}, err
+		}
+		receipt, err := s.withCreationDestination(request.Slug, func() (creationReceipt, error) {
+			return s.installOrdinaryCreationLocked(request, "", "", func(previous *creationReceipt) (string, error) {
+				if previous != nil {
+					return readWire(*previous)
+				}
+				if request.Daybreak {
+					if !discovered {
+						return "", needsDiscovery
+					}
+					if discoveryErr != nil {
+						prepareErr = discoveryErr
+						return "", discoveryErr
+					}
+				}
+				fresh = true
+				var wire string
+				wire, prepareErr = s.prepareCreationAttachments(r.Context(), r.FormValue("uploadScope"), goal, uploadIDs)
+				return wire, prepareErr
+			})
+		})
+		if errors.Is(err, unix.EWOULDBLOCK) && !fresh {
+			if observed, ok, observeErr := s.observeOrdinaryCreation(request, nil, readWire); ok || observeErr != nil {
+				return observed, observeErr
+			}
+		}
+		if err != nil || !fresh {
+			return receipt, err
+		}
+		if len(uploadIDs) != 0 {
+			retainErr := s.retainCreationUploads(r.Context())
+			if retainErr == nil {
+				_, retainErr = readWire(receipt)
+			}
+			if retainErr != nil {
+				s.creationStopped[receipt.Request.Slug] = retainErr.Error()
+				return creationReceipt{}, fmt.Errorf("%w: %v", errCreationPersistenceUnconfirmed, retainErr)
+			}
+		}
+		if err := s.requireCreationReceiptVersion(receipt); err != nil {
+			s.creationStopped[receipt.Request.Slug] = err.Error()
+			return creationReceipt{}, err
+		}
+		s.launchCreationLocked(receipt)
+		return receipt, nil
+
+	}
+	receipt, err := accept()
+	if errors.Is(err, needsDiscovery) {
 		lead := codex.ThreadSettings{Model: settingsModel, ReasoningEffort: settingsEffort}
 		discoveryErr = s.validateDaybreakCreation(r.Context(), request.Provider, lead, request.directTeam)
+		discovered = true
+		receipt, err = accept()
 	}
-	defer s.uploadCreationMu.Unlock()
-	if err := s.retainCreationUploads(r.Context()); err != nil {
-		s.writeError(w, r, 500, "Unable to reconcile initial uploads")
-		return
-	}
-	preparedGoal, prepareErr := s.prepareCreationAttachments(r.Context(), creationDate+"-"+name, r.FormValue("uploadScope"), goal, r.Form["attachmentIds"])
-	if prepareErr != nil {
-		s.writeError(w, r, http.StatusBadRequest, prepareErr.Error())
-		return
-	}
-	request.Goal = preparedGoal
-	receipt, err := s.acceptCreation(request)
 	if err != nil {
-		s.writeError(w, r, http.StatusConflict, err.Error())
+		status := http.StatusConflict
+		if prepareErr != nil {
+			status = http.StatusBadRequest
+		}
+		s.writeError(w, r, status, err.Error())
 		return
 	}
-	if err := s.uploadStore.RetainCreations(r.Context(), map[string]uploads.Scope{goal: {Slug: receipt.Request.Slug, Epoch: receipt.DeletionHistorySHA256}}); err != nil {
-		s.writeError(w, r, http.StatusInternalServerError, "Session creation was accepted; reload to check its progress")
-		return
-	}
+
 	if r.Header.Get("Accept") == "application/json" {
 		s.writeJSON(w, http.StatusAccepted, receipt.status())
 		return
