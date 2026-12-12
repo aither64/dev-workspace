@@ -45,9 +45,10 @@ type preparationStatus struct {
 // A pending launch is repaired once in this process. A dispatched worker that
 // stops needs explicit retry; confirmation must never dispatch it again.
 type preparationWork struct {
-	attempt    int
-	dispatched bool
-	stopped    bool
+	attempt          int
+	dispatched       bool
+	stopped          bool
+	managedProvision *snajpagentProvisionGrant
 }
 
 // Published records replace their immutable input snapshots. Capture the record,

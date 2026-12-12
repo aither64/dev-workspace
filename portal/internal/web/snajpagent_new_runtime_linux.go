@@ -53,6 +53,7 @@ type snajpagentNewRuntime struct {
 	// their existing contract.
 	managedPolicy  func(context.Context, snajpagentCreationReceipt) error
 	retainedPolicy func(context.Context, *os.File) error
+	installedWeb   bool
 }
 
 func (s *Server) runSnajpagentNew(ctx context.Context, receipt snajpagentCreationReceipt, runtime snajpagentNewRuntime) (sessionlaunch.Progress, error) {
@@ -114,6 +115,7 @@ func (s *Server) continueSnajpagentNew(ctx context.Context, receipt snajpagentCr
 		return ownerlaunch.ConnectView(ctx, dotdir, executable, ref.Owner, cgroup)
 	}
 	return s.withSnajpagentCreationControllerLocks(ctx, receipt, spec, host, host, func(ctx context.Context, controller *sessionlaunch.Controller, locks snajpagentTrackingLocks) (sessionlaunch.Progress, error) {
+		controller.RequireInstalledStartAdmission = runtime.installedWeb
 		if runtime.retainedPolicy != nil {
 			if err := runtime.retainedPolicy(ctx, locks.transition); err != nil {
 				return sessionlaunch.Progress{}, err
@@ -128,6 +130,17 @@ func (s *Server) continueSnajpagentNew(ctx context.Context, receipt snajpagentCr
 			}
 		}
 		receiptSHA := locks.receiptSHA256
+		if grant := runtime.provision; track && runtime.installedWeb && grant != nil &&
+			grant.server == s && grant.receiptSHA == receiptSHA {
+			grant.handoffMu.Lock()
+			grant.handoffActive = true
+			grant.handoffMu.Unlock()
+			defer func() {
+				grant.handoffMu.Lock()
+				grant.handoffActive = false
+				grant.handoffMu.Unlock()
+			}()
+		}
 		if !track {
 			locks = snajpagentTrackingLocks{}
 		}
@@ -138,7 +151,7 @@ func (s *Server) continueSnajpagentNew(ctx context.Context, receipt snajpagentCr
 func newSnajpagentLaunchSpec(receipt snajpagentCreationReceipt, runtime snajpagentNewRuntime) sessionlaunch.Spec {
 	request, ids := receipt.Request, receipt.Snajpagent
 	instance := filepath.Join(runtime.HostStateRoot, "instances", ids.HostInstanceID)
-	return sessionlaunch.Spec{
+	spec := sessionlaunch.Spec{
 		Descriptor: supervisor.Descriptor{
 			Schema: 1, Workspace: receipt.Workspace, Slug: request.Slug, Incarnation: ids.SessionIncarnation,
 			BindingRevision: 1, InstanceID: ids.HostInstanceID, RequestID: ids.HostRequestID, AppStorePath: runtime.AppStorePath,
@@ -151,6 +164,10 @@ func newSnajpagentLaunchSpec(receipt snajpagentCreationReceipt, runtime snajpage
 		InstanceDirectory: instance, PackageRoot: filepath.Join(instance, "requests", ids.HostRequestID, "package-root"),
 		WorkspaceUID: uint32(os.Geteuid()),
 	}
+	if runtime.installedWeb {
+		spec.Worker.ManagedNewV1 = planDigest(request.InitialInput.OperationID + request.InitialInput.WireSHA256)
+	}
+	return spec
 }
 
 func (s *Server) runSnajpagentNewLocked(ctx context.Context, controller *sessionlaunch.Controller, receipt snajpagentCreationReceipt, spec sessionlaunch.Spec, runtime snajpagentNewRuntime, dotdir string, endpoint snajpagentInitialInputEndpoint, locks snajpagentTrackingLocks, receiptSHA string) (sessionlaunch.Progress, error) {
@@ -163,6 +180,9 @@ func (s *Server) runSnajpagentNewLocked(ctx context.Context, controller *session
 	}
 	if issuance != nil {
 		if progress.Phase == sessionlaunch.Ready {
+			if runtime.retainedPolicy != nil && !snajpagentReadyTrackingPending(receipt, progress, issuance) {
+				return progress, sessionlaunch.ErrHeld
+			}
 			return s.finishSnajpagentNewTracking(ctx, controller, receipt, spec, progress, nil, locks)
 		}
 		if err := verifySnajpagentNewRoot(ctx, runtime, spec, false); err != nil {
@@ -179,6 +199,19 @@ func (s *Server) runSnajpagentNewLocked(ctx context.Context, controller *session
 	}
 	if err := s.requireSnajpagentUnissuedWorker(receipt, progress); err != nil {
 		return progress, err
+	}
+	var originalWorker sessionlaunch.OriginalWorkerPreflight
+	if runtime.installedWeb && snajpagentMayHaveWorker(progress.Phase) {
+		// Confirm the possible original launch before any unissued work.
+		preflight, err := controller.PreflightOriginalWorker(ctx, spec, func(ctx context.Context, _ sessionlaunch.CreationRef) error {
+			return controller.Admit(ctx, agentbackend.SessionRef{
+				Workspace: receipt.Workspace, Slug: receipt.Request.Slug, Incarnation: receipt.Snajpagent.SessionIncarnation,
+			}, receipt.ReceiptID)
+		})
+		if err != nil || preflight.Phase != progress.Phase || preflight.Owner == (ownerlaunch.Owner{}) {
+			return progress, errors.Join(sessionlaunch.ErrHeld, err)
+		}
+		originalWorker = preflight
 	}
 	action := s.snajpagentActionController(controller, receipt, runtime.managedPolicy)
 	ref := agentbackend.SessionRef{Workspace: receipt.Workspace, Slug: receipt.Request.Slug, Incarnation: receipt.Snajpagent.SessionIncarnation}
@@ -246,6 +279,10 @@ func (s *Server) runSnajpagentNewLocked(ctx context.Context, controller *session
 	progress, err = action.Continue(ctx, spec)
 	if err != nil {
 		return progress, err
+	}
+	if originalWorker.Owner != (ownerlaunch.Owner{}) &&
+		(originalWorker.Owner != progress.Lead || originalWorker.Supervisor != progress.Observed || originalWorker.Worker != progress.Worker) {
+		return progress, sessionlaunch.ErrHeld
 	}
 	if err := s.dispatchSnajpagentInitialInputLocked(ctx, &action, receipt, progress, wire, endpoint); err != nil {
 		return progress, err

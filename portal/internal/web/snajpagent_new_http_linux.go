@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io/fs"
 	"net/http"
-	"net/url"
 	"os"
 	"time"
 
@@ -16,17 +15,37 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// This capability is supplied by the trusted Web embedding. Installed
-// declaration decoding and the passive history reader never supply it.
+// The installed composition and the injected HTTP fixture use the same
+// preparation routes. Installed read authority survives action withdrawal.
 type snajpagentWebNew struct {
 	gateway string
 	runtime snajpagentNewRuntime
 }
 
+func (s *Server) composeInstalledSnajpagentWebNew() {
+	installed := s.config.SnajpagentNew
+	if s.config.snajpagentWebNew != nil || !s.config.EnableInternalSnajpagentCreation ||
+		installed == nil || installed.CheckHistoryPair == nil || installed.CheckAuthority == nil {
+		return
+	}
+	history := s.snajpagentHistoryIssuer()
+	if history == nil || !history.services.protected.requireCommittedLead {
+		return
+	}
+	runtime := snajpagentNewRuntime{installedWeb: true}
+	if installed.GatewayTextV1 {
+		runtime.managedPolicy = func(ctx context.Context, receipt snajpagentCreationReceipt) error {
+			if receipt.Request.AutomaticGoal || len(receipt.Request.InitialInput.AttachmentIDs) != 0 {
+				return sessionlaunch.ErrHeld
+			}
+			return ctx.Err()
+		}
+	}
+	s.config.snajpagentWebNew = &snajpagentWebNew{gateway: installed.GatewayProvider, runtime: runtime}
+}
+
 func (s *Server) snajpagentWebIngress(r *http.Request) bool {
-	canonical, err := url.Parse(s.config.BaseURL)
-	if err != nil || canonical.Scheme != "https" || r.Host != canonical.Host ||
-		r.URL.RawPath != "" || r.URL.ForceQuery || r.URL.RawQuery != "" {
+	if !s.snajpagentCanonicalHost(r) || r.URL.RawPath != "" || r.URL.ForceQuery || r.URL.RawQuery != "" {
 		return false
 	}
 	origins := r.Header.Values("Origin")
@@ -89,13 +108,16 @@ func (s *Server) snajpagentNewGateway(r *http.Request) string {
 func (s *Server) snajpagentWebRuntime() snajpagentNewRuntime {
 	runtime := s.config.snajpagentWebNew.runtime
 	policy := runtime.managedPolicy
-	runtime.managedPolicy = func(ctx context.Context, receipt snajpagentCreationReceipt) error {
-		capability := s.snajpagentWebCapability()
-		if capability == nil || policy == nil || receipt.Request.HostProvider != capability.gateway ||
-			receipt.Request.Profile != providerconfig.Gateway {
-			return sessionlaunch.ErrHeld
+	if policy != nil && s.snajpagentWebCapability() != nil {
+		runtime.managedPolicy = func(ctx context.Context, receipt snajpagentCreationReceipt) error {
+			capability := s.snajpagentWebCapability()
+			if capability == nil || receipt.Request.HostProvider != capability.gateway || receipt.Request.Profile != providerconfig.Gateway {
+				return sessionlaunch.ErrHeld
+			}
+			return policy(ctx, receipt)
 		}
-		return policy(ctx, receipt)
+	} else {
+		runtime.managedPolicy = nil
 	}
 	runtime.retainedPolicy = func(ctx context.Context, transition *os.File) error {
 		return s.snajpagentWebRead(ctx, transition, false)
@@ -105,6 +127,7 @@ func (s *Server) snajpagentWebRuntime() snajpagentNewRuntime {
 
 func managedHTTPStatus(record sessionPreparation, state string) preparationStatus {
 	status := managedNewStatus(record, state, nil)
+	status.Slug = ""
 	status.URL = "/creations/" + record.RequestID + "/"
 	return status
 }
@@ -117,7 +140,7 @@ func (s *Server) writeManagedPreparationHold(w http.ResponseWriter, r *http.Requ
 	s.writePreparationError(w, r, id, http.StatusServiceUnavailable, errPreparationPersistenceUnconfirmed)
 }
 
-func (s *Server) createManagedPreparation(w http.ResponseWriter, r *http.Request, transition *os.File) {
+func (s *Server) createManagedPreparation(w http.ResponseWriter, r *http.Request, transition *os.File) (afterMutation func()) {
 	if !s.snajpagentWebIngress(r) || !s.snajpagentWebCanRead() {
 		http.NotFound(w, r)
 		return
@@ -139,27 +162,83 @@ func (s *Server) createManagedPreparation(w http.ResponseWriter, r *http.Request
 	if capability := s.snajpagentWebCapability(); capability == nil || capability.gateway != input.Provider {
 		runtime.managedPolicy = nil
 	}
-	start := make(chan struct{})
-	record, _, err := s.handoffManagedNewLocked(r.Context(), transition, id, input, runtime, managedNewHandoffOptions{
-		checkRead: runtime.retainedPolicy, confirm: true,
-		accept: func(record sessionPreparation, grant *snajpagentProvisionGrant) error {
-			if grant != nil {
-				return s.launchManagedNewLocked(record, runtime, grant, start)
-			}
-			return nil
-		},
-	})
-	close(start)
+	var discovery *managedNewDiscovery
+	if runtime.installedWeb && runtime.managedPolicy != nil {
+		discovery = &managedNewDiscovery{}
+	}
+	attempt := func(transition *os.File) (sessionPreparation, error) {
+		start := make(chan struct{})
+		defer close(start)
+		record, _, err := s.handoffManagedNewLocked(r.Context(), transition, id, input, runtime, managedNewHandoffOptions{
+			checkRead: runtime.retainedPolicy, confirm: true, discovery: discovery,
+			accept: func(record sessionPreparation, grant *snajpagentProvisionGrant) error {
+				if grant != nil {
+					return s.launchManagedNewLocked(record, runtime, grant, start)
+				}
+				return nil
+			},
+		})
+		return record, err
+	}
+	respond := func(record sessionPreparation, err error) {
+		if err != nil {
+			s.writeManagedPreparationHold(w, r, id, err)
+			return
+		}
+		status := managedHTTPStatus(record, "running")
+		if r.Header.Get("Accept") == "application/json" {
+			s.writeJSON(w, http.StatusAccepted, status)
+			return
+		}
+		http.Redirect(w, r, status.URL, http.StatusSeeOther)
+	}
+	record, err := attempt(transition)
+	if errors.Is(err, errManagedNewNeedsDiscovery) {
+		// The first attempt has released destination and shared metadata
+		// locks. The route also releases transition SH before discovery.
+		return func() {
+			discovery.err = s.discoverManagedNewModels(r.Context(), discovery, runtime)
+			// Even a failed discovery may have raced an exact saved winner.
+			s.withCreationMutation(w, r, func(transition *os.File) { respond(attempt(transition)) })
+		}
+	}
+	respond(record, err)
+	return
+}
+
+func (s *Server) discoverManagedNewModels(ctx context.Context, discovery *managedNewDiscovery, runtime snajpagentNewRuntime) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(s.operationContext, cancel)
+	defer stop()
+	receipt := discovery.receipt
+	check := func(ctx context.Context) error {
+		if err := s.operationContext.Err(); err != nil {
+			return err
+		}
+		lockCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+		defer cancel()
+		transition, release, err := s.acquireTransitionContext(lockCtx, unix.LOCK_SH)
+		if err != nil {
+			return err
+		}
+		defer release()
+		if err := s.snajpagentWebRead(ctx, transition, false); err != nil {
+			return err
+		}
+		return s.snajpagentFirstReceiptCheck(transition, receipt, runtime.managedPolicy)(ctx)
+	}
+	if err := check(ctx); err != nil {
+		return err
+	}
+	selected, err := s.authorizeInstalledSnajpagentProvider(ctx, receipt, check)
 	if err != nil {
-		s.writeManagedPreparationHold(w, r, id, err)
-		return
+		return err
 	}
-	status := managedHTTPStatus(record, "running")
-	if r.Header.Get("Accept") == "application/json" {
-		s.writeJSON(w, http.StatusAccepted, status)
-		return
+	if selected != discovery.config {
+		return sessionlaunch.ErrConflict
 	}
-	http.Redirect(w, r, status.URL, http.StatusSeeOther)
+	return nil
 }
 
 func (s *Server) launchManagedNewLocked(record sessionPreparation, runtime snajpagentNewRuntime, grant *snajpagentProvisionGrant, start <-chan struct{}) error {
@@ -169,7 +248,7 @@ func (s *Server) launchManagedNewLocked(record sessionPreparation, runtime snajp
 	if work := s.preparationWork[record.RequestID]; work.dispatched && !work.stopped {
 		return nil
 	}
-	work := preparationWork{attempt: record.Attempt, dispatched: true}
+	work := preparationWork{attempt: record.Attempt, dispatched: true, managedProvision: grant}
 	s.preparationWork[record.RequestID] = work
 	s.operationWG.Add(1)
 	go func() {
@@ -177,6 +256,7 @@ func (s *Server) launchManagedNewLocked(record sessionPreparation, runtime snajp
 		defer func() {
 			s.operationMu.Lock()
 			work.stopped = true
+			work.managedProvision = nil
 			s.preparationWork[record.RequestID] = work
 			s.operationMu.Unlock()
 		}()
@@ -263,6 +343,7 @@ func (s *Server) managedPreparationStatus(ctx context.Context, transition *os.Fi
 		return preparationStatus{}, err
 	}
 	status.URL = "/creations/" + record.RequestID + "/"
+	status.Slug = ""
 	canRetry := false
 	status.CanRetry = &canRetry
 	if status.State == "ready" {
@@ -278,6 +359,7 @@ func (s *Server) managedPreparationStatus(ctx context.Context, transition *os.Fi
 		if err == nil {
 			defer lead.release()
 			if lead.binding.CreationReceiptID == record.ReceiptID {
+				status.Slug = record.Slug
 				status.CanonicalURL = "/" + record.Slug + "/"
 				return status, nil
 			}
@@ -293,9 +375,13 @@ func (s *Server) managedPreparationStatus(ctx context.Context, transition *os.Fi
 			Bindings: session.BackendBindingStore{Root: s.config.UserStateRoot, Workspace: s.config.Workspace},
 		}
 		progress, _, issuance, err := s.inspectSnajpagentNewInput(controller, spec, record.managedReceipt())
-		if err == nil && progress.Phase != sessionlaunch.Ready {
-			root, rootErr := os.Readlink(spec.PackageRoot)
-			canRetry = issuance != nil || (s.snajpagentWebCapability() != nil && rootErr == nil && root == spec.Descriptor.AppStorePath)
+		if err == nil {
+			if progress.Phase == sessionlaunch.Ready {
+				canRetry = snajpagentReadyTrackingPending(record.managedReceipt(), progress, issuance)
+			} else {
+				root, rootErr := os.Readlink(spec.PackageRoot)
+				canRetry = issuance != nil || (s.snajpagentWebCapability() != nil && rootErr == nil && root == spec.Descriptor.AppStorePath)
+			}
 		}
 	}
 	return status, nil

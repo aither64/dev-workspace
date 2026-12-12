@@ -159,10 +159,16 @@ async function managedNewHTTP(sensitive) {
   assert.equal(parsed.get("browserNotificationsEnabled"), "false");
   for (const field of ["piProviderDigest","team","catalogDigest","daybreak","attachmentIds"]) assert.ok(!parsed.has(field));
   assert.equal(accepted.backend,"snajpagent");
+  assert.equal(accepted.requestId,requestId);
   assert.equal(accepted.url,`/creations/${requestId}/`);
   assert.equal(accepted.attempt,1);
   assert.equal(accepted.preparationAttempt,1);
   assert.equal(accepted.phase,"initializing");
+  const assertDestinationAbsent = status => {
+    assert.ok(!Object.hasOwn(status,"slug"));
+    assert.ok(!Object.hasOwn(status,"canonicalUrl"));
+  };
+  assertDestinationAbsent(accepted);
 
   const endpoint = `/api/session-creations/${requestId}`;
   const proof = {"X-Workspace-Preparation-Receipt":accepted.receiptId};
@@ -185,6 +191,7 @@ async function managedNewHTTP(sensitive) {
       assert.ok(!raw.includes("Sealed browser text"));
       if (result.ok) {
         const status = JSON.parse(raw);
+        if (status.state !== "ready") assertDestinationAbsent(status);
         if (status.state === state) return status;
       }
       await new Promise(resolve => setTimeout(resolve,40));
@@ -230,9 +237,32 @@ async function managedNewHTTP(sensitive) {
   assert.equal(paused.canRetry,true,"issued retry remains passive when actions are off");
   const retry = body => sendManaged(endpoint+"/retry",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
   await expectResponse(await retry({receiptId:"a".repeat(64), attempt:1}),409);
-  await expectResponse(await retry({receiptId:accepted.receiptId, attempt:1}),202);
+  await expectResponse(await get("/fixture/hold-tracking"),204);
+  assertDestinationAbsent(JSON.parse(await expectResponse(await retry({receiptId:accepted.receiptId, attempt:1}),202)));
+  await readyState("paused");
+  await expectResponse(await get("/fixture/verify-tracking-window"),204);
+  await expectResponse(await get("/fixture/disable"),204);
+  for (const [proof,readCode,retryCode] of [["tracking",200,409],["foreign",503,409],["issuance",503,503]]) {
+    const custody = `/fixture/custody?proof=${proof}`;
+    await expectResponse(await get(custody),204);
+    const status = JSON.parse(await expectResponse(await get(endpoint,{"X-Workspace-Preparation-Receipt":accepted.receiptId}),readCode));
+    assertDestinationAbsent(status);
+    if (readCode === 200) assert.equal(status.canRetry,false);
+    await expectResponse(await retry({receiptId:accepted.receiptId, attempt:1}),retryCode);
+    await expectResponse(await get(custody+"&restore=true"),204);
+  }
+  const incomplete = await readyState("paused");
+  assert.equal(incomplete.receiptId,accepted.receiptId);
+  assert.equal(incomplete.attempt,1);
+  assert.equal(incomplete.canRetry,true,"cold committed input can finish the original tracking");
+  assertDestinationAbsent(JSON.parse(await expectResponse(await retry({receiptId:accepted.receiptId, attempt:1}),202)));
   const ready = await readyState("ready");
+  assert.equal(ready.slug,"2026-10-18-managed");
   assert.equal(ready.canonicalUrl,"/2026-10-18-managed/");
+  assert.equal(ready.requestId,accepted.requestId);
+  assert.equal(ready.receiptId,accepted.receiptId);
+  assert.equal(ready.attempt,accepted.attempt);
+  assert.equal(ready.canRetry,false);
   await expectResponse(await retry({receiptId:accepted.receiptId, attempt:1}),409);
   const landing = await expectResponse(await get(ready.canonicalUrl),200);
   const scope = /data-conversation-scope="([0-9a-f]{64})"/.exec(landing)?.[1];

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
+	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 )
@@ -201,6 +202,8 @@ func testManagedNewShippedBrowserHTTP(t *testing.T, node string, sensitive bool)
 	}
 	peer := newSnajpagentCompositionPeer()
 	runtime.host = peer
+	trackingFailure := filepath.Join(t.TempDir(), "hold-ready-tracking")
+	t.Setenv("SNAJPAGENT_FIXTURE_HOLD_TRACKING", trackingFailure)
 	tracking := filepath.Join(original.config.PackageRoot, "libexec", "workspace-portal", "dev-session")
 	if err := os.MkdirAll(filepath.Dir(tracking), 0700); err != nil {
 		t.Fatal(err)
@@ -209,7 +212,10 @@ func testManagedNewShippedBrowserHTTP(t *testing.T, node string, sensitive bool)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(tracking, []byte("#!/bin/sh\nexec ruby "+strconv.Quote(source)+" \"$@\"\n"), 0700); err != nil {
+	if err := os.WriteFile(tracking, []byte(`#!/bin/sh
+for last do :; done
+if [ "$last" = ready ] && [ -f "$SNAJPAGENT_FIXTURE_HOLD_TRACKING" ]; then exit 23; fi
+`+"exec ruby "+strconv.Quote(source)+" \"$@\"\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
 	// The production tracking writer sets Git exclusions for sensitive files.
@@ -337,6 +343,70 @@ func testManagedNewShippedBrowserHTTP(t *testing.T, node string, sensitive bool)
 			}
 			current.Store(reopened)
 			w.WriteHeader(http.StatusNoContent)
+		case "/fixture/hold-tracking":
+			if err := os.WriteFile(trackingFailure, nil, 0600); err != nil {
+				http.Error(w, "tracking fixture setup", http.StatusInternalServerError)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		case "/fixture/verify-tracking-window":
+			server := current.Load()
+			record, err := server.readManagedPreparation(preparationTestID(1))
+			if err != nil {
+				http.Error(w, "missing original preparation", http.StatusInternalServerError)
+				return
+			}
+			receipt := record.managedReceipt()
+			spec := newSnajpagentLaunchSpec(receipt, runtime)
+			controller := sessionlaunch.Controller{Bindings: session.BackendBindingStore{Root: config.UserStateRoot, Workspace: config.Workspace}}
+			progress, err := controller.Inspect(spec)
+			summary, trackingErr := session.FindSnajpagentTracking(config.Workspace, record.Slug)
+			if err != nil || trackingErr != nil || progress.Phase != sessionlaunch.Ready || progress.Lead != peer.owner ||
+				progress.Input.Sequence != 25 || !matchesSnajpagentTracking(summary, receipt, "prepare") ||
+				server.proveSnajpagentReadyInput(receipt, progress) != nil {
+				http.Error(w, "fixture did not stop after original committed input", http.StatusInternalServerError)
+				return
+			}
+			if err := os.Remove(trackingFailure); err != nil {
+				http.Error(w, "tracking fixture setup", http.StatusInternalServerError)
+				return
+			}
+			foreign.Close()
+			w.WriteHeader(http.StatusNoContent)
+		case "/fixture/custody":
+			server := current.Load()
+			record, err := server.readManagedPreparation(preparationTestID(1))
+			if err != nil {
+				http.Error(w, "missing original preparation", http.StatusInternalServerError)
+				return
+			}
+			receipt := record.managedReceipt()
+			proof := r.URL.Query().Get("proof")
+			path := filepath.Join(config.Workspace, "work", record.Slug, session.ManifestName)
+			if proof == "issuance" {
+				path = server.snajpagentInitialInputPath(receipt)
+			}
+			if r.URL.Query().Get("restore") == "true" {
+				err = os.Rename(path+".fixture", path)
+			} else {
+				err = os.Rename(path, path+".fixture")
+				if err == nil && proof == "foreign" {
+					var raw []byte
+					raw, err = os.ReadFile(path + ".fixture")
+					foreign := strings.Replace(string(raw), receipt.Snajpagent.SessionIncarnation, strings.Repeat("b", 64), 1)
+					if err == nil && foreign == string(raw) {
+						err = errors.New("original incarnation missing from tracking fixture")
+					}
+					if err == nil {
+						err = os.WriteFile(path, []byte(foreign), 0600)
+					}
+				}
+			}
+			if err != nil {
+				http.Error(w, "custody fixture setup", http.StatusInternalServerError)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
 		case "/fixture/codex-reserved":
 			if err := os.MkdirAll(filepath.Dir(statePath), 0700); err != nil {
 				http.Error(w, "provider fixture setup", http.StatusInternalServerError)
@@ -412,12 +482,23 @@ func testManagedNewShippedBrowserHTTP(t *testing.T, node string, sensitive bool)
 		t.Fatal("original-owner observation did not finish")
 	}
 	s := current.Load()
-	s.Close()
 	record, err := s.readManagedPreparation(preparationTestID(1))
 	if err != nil || record.Snapshot.Input.Sensitive != sensitive || record.Snapshot.Input.BrowserNotificationsEnabled == nil ||
 		*record.Snapshot.Input.BrowserNotificationsEnabled || record.Snapshot.Input.AutomaticGoals == nil || *record.Snapshot.Input.AutomaticGoals {
 		t.Fatalf("frozen request lost presence or privacy: %v", err)
 	}
+	writeCompletedRemovalMarker(t, s, record.Slug, strings.Repeat("c", 64), time.Now())
+	readOff.Store(false)
+	goneRequest := httptest.NewRequest(http.MethodGet, s.config.BaseURL+"/api/session-creations/"+record.RequestID, nil)
+	goneRequest.Header.Set("X-Workspace-Preparation-Receipt", record.ReceiptID)
+	gone := httptest.NewRecorder()
+	s.Handler().ServeHTTP(gone, goneRequest)
+	var status preparationStatus
+	if gone.Code != http.StatusOK || json.Unmarshal(gone.Body.Bytes(), &status) != nil ||
+		status.State != "gone" || status.ReceiptID != record.ReceiptID || status.Slug != "" || status.CanonicalURL != "" {
+		t.Fatalf("gone original published destination or lost identity: %d %s", gone.Code, gone.Body.String())
+	}
+	s.Close()
 	if roots.Load() != 1 || submits.Load() != 1 || lookups.Load() != 2 || peer.started != 1 || peer.workersStarted != 1 {
 		t.Fatalf("effects: roots=%d submits=%d lookups=%d starts=%d workers=%d", roots.Load(), submits.Load(), lookups.Load(), peer.started, peer.workersStarted)
 	}

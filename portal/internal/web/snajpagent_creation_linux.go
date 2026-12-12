@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
@@ -77,6 +78,11 @@ type snajpagentProvisionGrant struct {
 	server     *Server
 	receiptSHA string
 	used       atomic.Bool
+
+	// The worker clears this before releasing its destination locks. A
+	// passive confirmation can hold the mutex for one bounded observation.
+	handoffMu     sync.Mutex
+	handoffActive bool
 }
 
 func (g *snajpagentProvisionGrant) claim(s *Server, receiptSHA string) bool {
@@ -165,8 +171,20 @@ func (s *Server) acceptSnajpagentReceiptLocked(ctx context.Context, transition *
 }
 
 func (s *Server) requireSnajpagentFirstReceiptAdmission(ctx context.Context, transition *os.File, receipt snajpagentCreationReceipt, policy func(context.Context, snajpagentCreationReceipt) error) error {
+	check := s.snajpagentFirstReceiptCheck(transition, receipt, policy)
+	if err := check(ctx); err != nil {
+		return err
+	}
+	if s.config.SnajpagentNew != nil {
+		_, err := s.authorizeInstalledSnajpagentProvider(ctx, receipt, check)
+		return err
+	}
+	return nil
+}
+
+func (s *Server) snajpagentFirstReceiptCheck(transition *os.File, receipt snajpagentCreationReceipt, policy func(context.Context, snajpagentCreationReceipt) error) func(context.Context) error {
 	slug := receipt.Request.Slug
-	check := func(ctx context.Context) error {
+	return func(ctx context.Context) error {
 		return s.checkSnajpagentNewActionPolicy(ctx, receipt, policy, func(ctx context.Context) error {
 			if err := s.requireSnajpagentCreationAdmission(ctx, transition, receipt); err != nil {
 				return err
@@ -177,14 +195,6 @@ func (s *Server) requireSnajpagentFirstReceiptAdmission(ctx context.Context, tra
 			return s.requireCodexSessionBackend(slug)
 		})
 	}
-	if err := check(ctx); err != nil {
-		return err
-	}
-	if s.config.SnajpagentNew != nil {
-		_, err := s.authorizeInstalledSnajpagentProvider(ctx, receipt, check)
-		return err
-	}
-	return nil
 }
 
 func (s *Server) publishSnajpagentCreationReceipt(receipt snajpagentCreationReceipt) error {

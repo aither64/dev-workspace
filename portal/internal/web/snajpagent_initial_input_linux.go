@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+	"time"
 
 	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
@@ -208,6 +209,14 @@ func (s *Server) dispatchSnajpagentInitialInputLocked(ctx context.Context, contr
 	if err := recheck(ctx); err != nil {
 		return err
 	}
+	if controller.RequireInstalledStartAdmission {
+		if err := observeInstalledSnajpagentInput(ctx, client, receipt.Request); err != nil {
+			return err
+		}
+		if err := recheck(ctx); err != nil {
+			return err
+		}
+	}
 	data, err := json.Marshal(issuance)
 	if err != nil {
 		return err
@@ -227,6 +236,23 @@ func (s *Server) dispatchSnajpagentInitialInputLocked(ctx context.Context, contr
 
 func snajpagentCommittedInput(native sessionview.Receipt, operationID string) bool {
 	return native.RequestID == operationID && native.Status == sessionview.Committed && native.Event == "input_received" && native.Sequence > 0
+}
+
+// Read the first observation on the connection that will acquire control.
+// The native commitment independently guards idle admission at the append.
+func observeInstalledSnajpagentInput(ctx context.Context, client *sessionview.Client, request snajpagentNewRequest) error {
+	if !client.Supports("control") || !client.Supports("submit") || !client.Supports("receipts") {
+		return sessionlaunch.ErrHeld
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	state, err := client.NextState(ctx)
+	if err != nil || !state.ManagedNewOffV1 || state.Active || state.ActiveTurnID != "" ||
+		state.ActiveGoals.Owner != client.Identity() || state.ActiveGoals.ActiveGoalCount != 0 ||
+		state.Provider != string(request.Profile) || state.Model != request.Model || state.Effort != request.Effort {
+		return errors.Join(sessionlaunch.ErrHeld, err)
+	}
+	return nil
 }
 
 // Ready publication joins the private one-shot issuance to the original
@@ -268,6 +294,16 @@ func reconcileSnajpagentInitialInputLocked(ctx context.Context, controller *sess
 		defer client.Close()
 		if live == nil {
 			return snajpagentObservedInput{}, sessionlaunch.ErrHeld
+		}
+		if controller.RequireInstalledStartAdmission {
+			// Issued recovery needs only the original live owner and off mode.
+			// The input may already be active or complete.
+			observationCtx, cancel := context.WithTimeout(ctx, time.Second)
+			state, err := client.NextState(observationCtx)
+			cancel()
+			if err != nil || !state.ManagedNewOffV1 {
+				return snajpagentObservedInput{}, errors.Join(sessionlaunch.ErrHeld, err)
+			}
 		}
 		result, err := adapter.LookupClient(ctx, identity, client, func(ctx context.Context) error {
 			if err := controller.Admit(ctx, ref.Conversation.Session, receipt.ReceiptID); err != nil {

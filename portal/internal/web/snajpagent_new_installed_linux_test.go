@@ -3,23 +3,534 @@ package web
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
+	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	"github.com/aither64/dev-workspace/portal/internal/userstate"
+	"golang.org/x/sys/unix"
 )
+
+func TestInstalledSnajpagentWebDeclarationComposition(t *testing.T) {
+	original, _, runtime := managedNewFixture(t)
+	config := original.config
+	original.Close()
+	config.BaseURL = "https://workspace.example.test"
+	const gateway = "fixture-gateway"
+	root := t.TempDir()
+	auth, key := filepath.Join(root, "auth"), filepath.Join(root, "key")
+	if err := os.Mkdir(auth, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(key, []byte("disposable fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	catalog := codexproviders.Catalog{Schema: 1, InitialProvider: "openai", Providers: []codexproviders.Provider{
+		{ID: "openai", Label: "OpenAI", Kind: "subscription"},
+		{ID: gateway, Label: "Fixture gateway", Kind: "codex-lb", BaseURL: runtime.Provider.GatewayBaseURL, TokenFile: key},
+	}}
+	raw, err := json.Marshal(catalog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalogPath := filepath.Join(root, "providers.json")
+	if err := os.WriteFile(catalogPath, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DEV_WORKSPACES_CODEX_PROVIDERS", catalogPath)
+	modelCalls := filepath.Join(root, "model-calls")
+	t.Setenv("SNAJPAGENT_FIXTURE_MODEL_CALLS", modelCalls)
+	gate := filepath.Join(root, "model-gate")
+	winnerGate := filepath.Join(root, "winner-gate")
+	t.Setenv("SNAJPAGENT_FIXTURE_MODEL_GATE", gate)
+	t.Setenv("SNAJPAGENT_FIXTURE_WINNER_GATE", winnerGate)
+	t.Setenv("SNAJPAGENT_FIXTURE_TRANSITION", config.TransitionLock)
+	t.Cleanup(func() { _ = os.Remove(gate); _ = os.Remove(winnerGate) })
+	cmd := filepath.Join(config.HostProfile, "bin", "workspace-host")
+	if err := os.MkdirAll(filepath.Dir(cmd), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cmd, []byte(`#!/bin/sh
+exec ruby - "$@" <<'RUBY'
+exit 2 unless ARGV == %w[provider models example fixture-gateway]
+gate = ENV.fetch('SNAJPAGENT_FIXTURE_MODEL_GATE')
+winner = ENV.fetch('SNAJPAGENT_FIXTURE_WINNER_GATE')
+def claim(path)
+  Dir.mkdir(path)
+  true
+rescue Errno::EEXIST
+  false
+end
+File.open(ENV.fetch('SNAJPAGENT_FIXTURE_TRANSITION'), File::RDWR) do |transition|
+  transition.flock(File::LOCK_SH)
+  File.open(ENV.fetch('SNAJPAGENT_FIXTURE_MODEL_CALLS'), 'a') { |log| log.puts 'model' }
+  if File.exist?(gate) && claim("#{gate}.started")
+    child = fork do
+      transition.close
+      File.open("#{gate}.child", File::RDWR | File::CREAT, 0600) do |proof|
+        proof.flock(File::LOCK_EX)
+        Dir.mkdir("#{gate}.entered")
+        sleep
+      end
+    end
+    begin
+      sleep(0.01) while File.exist?(gate)
+    ensure
+      Process.kill('TERM', child)
+      Process.waitpid(child)
+    end
+    exit 9
+  end
+  if File.exist?(winner) && !claim("#{winner}.http")
+    Dir.mkdir("#{winner}.entered")
+    sleep(0.01) while File.exist?(winner)
+    exit 9
+  end
+  puts '[{"model":"fixture-model","supportedReasoningEfforts":[{"reasoningEffort":"low"}]}]'
+end
+RUBY
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	var catalogReads, enrollmentReads atomic.Int32
+	var withdrawDuringModel atomic.Bool
+	installed := &SnajpagentNewServices{
+		HostStateRoot: runtime.HostStateRoot, AuthDirectory: auth, GatewayProvider: gateway,
+		HostHelper:     "/nix/store/" + strings.Repeat("x", 32) + "-fixture/bin/workspace-snajpagent-host",
+		GatewayTextV1:  true,
+		CheckAuthority: func(ctx context.Context) error { return ctx.Err() },
+		CheckHistoryPair: func(ctx context.Context) error {
+			if withdrawDuringModel.Load() {
+				if _, err := os.Stat(modelCalls); !errors.Is(err, os.ErrNotExist) {
+					return sessionlaunch.ErrHeld
+				}
+			}
+			return ctx.Err()
+		},
+		readProviderCatalog: func() (codexproviders.Catalog, error) {
+			catalogReads.Add(1)
+			return catalog, nil
+		},
+		CheckSubscriptionEnrollment: func(context.Context) (EnrollmentState, error) {
+			enrollmentReads.Add(1)
+			return EnrollmentUnknown, nil
+		},
+	}
+	config.SnajpagentNew = installed
+	s := reopenManagedNewServer(t, config)
+	get := func(s *Server, path string) *httptest.ResponseRecorder {
+		response := httptest.NewRecorder()
+		s.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, s.config.BaseURL+path, nil))
+		return response
+	}
+	form := func(id, name, effort string) url.Values {
+		return url.Values{
+			"backend": {"snajpagent"}, "clientRequestId": {id}, "name": {name}, "creation_date": {"2026-12-11"},
+			"goal": {"Private first input"}, "provider": {gateway}, "model": {"fixture-model"}, "effort": {effort},
+			"automaticGoals": {"false"}, "uploadScope": {""},
+		}
+	}
+	post := func(s *Server, input url.Values, origin string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(http.MethodPost, s.config.BaseURL+"/sessions", strings.NewReader(input.Encode()))
+		request.Header.Set("Origin", origin)
+		request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		request.Header.Set("Accept", "application/json")
+		response := httptest.NewRecorder()
+		s.Handler().ServeHTTP(response, request)
+		return response
+	}
+	waitForGate := func(path string) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			if _, err := os.Stat(path + ".entered"); err == nil {
+				break
+			} else if !errors.Is(err, os.ErrNotExist) || time.Now().After(deadline) {
+				t.Fatalf("model helper did not reach fixture gate %s: %v", path, err)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	startBlocked := func(s *Server, input url.Values) <-chan *httptest.ResponseRecorder {
+		t.Helper()
+		if err := os.WriteFile(gate, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan *httptest.ResponseRecorder, 1)
+		go func() { done <- post(s, input, s.config.BaseURL) }()
+		waitForGate(gate)
+		return done
+	}
+	receive := func(done <-chan *httptest.ResponseRecorder) *httptest.ResponseRecorder {
+		t.Helper()
+		select {
+		case result := <-done:
+			return result
+		case <-time.After(3 * time.Second):
+			t.Fatal("request blocked behind the model helper")
+			return nil
+		}
+	}
+	assertNoPreparation := func(s *Server, id, name string) {
+		t.Helper()
+		if _, err := s.readManagedPreparation(id); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("denied ID left preparation evidence: %v", err)
+		}
+		if _, err := os.Stat(s.creationPath("2026-12-11-" + name)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("denied destination left a receipt: %v", err)
+		}
+	}
+	if page := get(s, "/"); page.Code != 200 || !strings.Contains(page.Body.String(), `value="snajpagent"`) ||
+		catalogReads.Load() != 0 || enrollmentReads.Load() != 0 {
+		t.Fatalf("installed qualified form did not open passively: %d", page.Code)
+	}
+	bad := form(preparationTestID(1), "wrong-origin", "low")
+	if response := post(s, bad, "https://foreign.example.test"); response.Code != http.StatusForbidden {
+		t.Fatalf("foreign Origin response: %d", response.Code)
+	}
+	assertNoPreparation(s, bad.Get("clientRequestId"), bad.Get("name"))
+	if catalogReads.Load() != 0 {
+		t.Fatal("foreign Origin opened the gateway catalog")
+	}
+	bad = form(preparationTestID(2), "wrong-effort", "high")
+	assertPreparationUnconfirmed(t, post(s, bad, s.config.BaseURL), bad.Get("clientRequestId"))
+	assertNoPreparation(s, bad.Get("clientRequestId"), bad.Get("name"))
+	if err := os.Remove(modelCalls); err != nil {
+		t.Fatal(err)
+	}
+	withdrawDuringModel.Store(true)
+	bad = form(preparationTestID(3), "withdrawn", "low")
+	assertPreparationUnconfirmed(t, post(s, bad, s.config.BaseURL), bad.Get("clientRequestId"))
+	assertNoPreparation(s, bad.Get("clientRequestId"), bad.Get("name"))
+	withdrawDuringModel.Store(false)
+	good := form(preparationTestID(4), "qualified", "low")
+	response := post(s, good, s.config.BaseURL)
+	var accepted preparationStatus
+	if response.Code != http.StatusAccepted || json.Unmarshal(response.Body.Bytes(), &accepted) != nil ||
+		accepted.Backend != snajpagentNewBackend || accepted.RequestID != good.Get("clientRequestId") || accepted.ReceiptID == "" ||
+		accepted.Attempt != 1 || accepted.Slug != "" || accepted.CanonicalURL != "" ||
+		strings.Contains(response.Body.String(), "Private first input") {
+		t.Fatalf("installed text confirmation = %d %s", response.Code, response.Body.String())
+	}
+	record, err := s.readManagedPreparation(accepted.RequestID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt := record.managedReceipt()
+	selection, err := projectSnajpagentProvider(catalog, gateway, receipt.Request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selection.GatewayExactTokenCountOff = true
+	if config, err := snajpagentAcceptedProvider(selection, receipt); err != nil ||
+		!strings.Contains(string(config), "exact_token_count = false") {
+		t.Fatalf("accepted config did not freeze counting off: %v", err)
+	}
+	spec := newSnajpagentLaunchSpec(receipt, s.snajpagentWebRuntime())
+	if spec.Worker.ManagedNewV1 != planDigest(receipt.Request.InitialInput.OperationID+receipt.Request.InitialInput.WireSHA256) {
+		t.Fatal("accepted operation and rendered text did not bind the worker")
+	}
+	s.operationWG.Wait() // The original non-store fixture cannot launch.
+	// Let the accepted worker enter the actual destination locks. The second
+	// model gate holds it before provisioning, with a retained handoff.
+	peer := newSnajpagentCompositionPeer()
+	s.config.snajpagentWebNew.runtime.host = peer
+	var uncertainSync atomic.Bool
+	s.preparationSync = func(directory string) error {
+		if uncertainSync.Load() {
+			return errors.New("fixture cannot confirm directory sync")
+		}
+		return syncPreparationDirectory(directory)
+	}
+	defer func() { _ = os.Remove(winnerGate) }()
+	unblock := func() { _ = os.Remove(gate) }
+	defer unblock()
+	readAccepted := func(response *httptest.ResponseRecorder, requestID string) preparationStatus {
+		t.Helper()
+		var status preparationStatus
+		if response.Code != http.StatusAccepted || json.Unmarshal(response.Body.Bytes(), &status) != nil ||
+			status.RequestID != requestID || status.ReceiptID == "" || status.Attempt != 1 ||
+			status.Slug != "" || status.CanonicalURL != "" || strings.Contains(response.Body.String(), "Private first input") {
+			t.Fatalf("exact confirmation = %d %s", response.Code, response.Body.String())
+		}
+		return status
+	}
+	assertReceipt := func(response *httptest.ResponseRecorder, winner preparationStatus) {
+		t.Helper()
+		if status := readAccepted(response, winner.RequestID); status.ReceiptID != winner.ReceiptID {
+			t.Fatalf("exact confirmation changed receipt: %d %s", response.Code, response.Body.String())
+		}
+	}
+	var cancelledWinner string
+	for _, tc := range []struct {
+		name string
+		id   int
+		code int
+	}{
+		{"exact-winner", 6, http.StatusAccepted},
+		{"different-winner", 8, http.StatusConflict},
+		{"uncertain-winner", 9, http.StatusServiceUnavailable},
+	} {
+		if err := os.WriteFile(winnerGate, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		id := preparationTestID(tc.id)
+		raceForm := form(id, tc.name, "low")
+		first := startBlocked(s, raceForm)
+		other := make(chan *httptest.ResponseRecorder, 1)
+		if tc.code == http.StatusAccepted {
+			go func(server *Server) {
+				request := httptest.NewRequest(http.MethodGet, server.config.BaseURL+"/api/session-creations/"+accepted.RequestID, nil)
+				request.Header.Set("X-Workspace-Preparation-Receipt", accepted.ReceiptID)
+				status := httptest.NewRecorder()
+				server.Handler().ServeHTTP(status, request)
+				other <- status
+			}(s)
+			if status := receive(other); status.Code != http.StatusOK {
+				t.Fatalf("unrelated status held behind model discovery: %d %s", status.Code, status.Body.String())
+			}
+			if _, release, err := s.acquireTransitionContext(t.Context(), unix.LOCK_EX|unix.LOCK_NB); !errors.Is(err, unix.EWOULDBLOCK) {
+				if err == nil {
+					release()
+				}
+				t.Fatalf("model helper did not retain transition SH: %v", err)
+			}
+		}
+		winnerForm := form(id, tc.name, "low")
+		if tc.code == http.StatusConflict {
+			winnerForm.Set("goal", "Different private input")
+		}
+		go func(server *Server) { other <- post(server, winnerForm, server.config.BaseURL) }(s)
+		winner := readAccepted(receive(other), id)
+		waitForGate(winnerGate)
+		slug := "2026-12-11-" + tc.name
+		if lock, err := session.TryLockExistingRuntimeShared(s.config.AuthorityDir, slug); !errors.Is(err, unix.EWOULDBLOCK) {
+			if err == nil {
+				lock.Close()
+			}
+			t.Fatalf("winner did not hold the destination: %v", err)
+		}
+		readRetained := func() [2]string {
+			t.Helper()
+			var retained [2]string
+			for i, path := range []string{s.preparationPath(id, false), s.creationPath(slug)} {
+				raw, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				retained[i] = string(raw)
+			}
+			return retained
+		}
+		retained := readRetained()
+		uncertainSync.Store(tc.code == http.StatusServiceUnavailable)
+		unblock() // The first discovery fails while the winner still holds its locks.
+		response := receive(first)
+		uncertainSync.Store(false)
+		switch tc.code {
+		case http.StatusAccepted:
+			assertReceipt(response, winner)
+		case http.StatusServiceUnavailable:
+			assertPreparationUnconfirmed(t, response, id)
+		case http.StatusConflict:
+			if response.Code != http.StatusConflict {
+				t.Fatalf("different body redecision = %d %s", response.Code, response.Body.String())
+			}
+		}
+		if readRetained() != retained {
+			t.Fatal("redecision modified the winner's preparation or receipt")
+		}
+		for _, suffix := range []string{".entered", ".started"} {
+			if err := os.Remove(gate + suffix); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if tc.code == http.StatusServiceUnavailable {
+			cancelledWinner = slug // Close must join this still-active worker too.
+			break
+		}
+		if err := os.Remove(winnerGate); err != nil {
+			t.Fatal(err)
+		}
+		s.operationWG.Wait()
+		for _, suffix := range []string{".entered", ".http"} {
+			if err := os.Remove(winnerGate + suffix); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if tc.code == http.StatusAccepted {
+			checkForeignManagedNewHolder(t, s.config.AuthorityDir, slug, func() {
+				assertPreparationUnconfirmed(t, post(s, raceForm, s.config.BaseURL), id)
+			})
+			assertReceipt(post(s, raceForm, s.config.BaseURL), winner)
+		}
+	}
+	if calls, err := os.ReadFile(modelCalls); err != nil || strings.Count(string(calls), "\n") != 11 {
+		t.Fatalf("model calls for withdrawal, acceptance and three rounds with two contenders and one worker = %q, %v", calls, err)
+	}
+	cancelled := form(preparationTestID(7), "shutdown-discovery", "low")
+	blocked := startBlocked(s, cancelled)
+	childProof, err := os.OpenFile(gate+".child", os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer childProof.Close()
+	if err := unix.Flock(int(childProof.Fd()), unix.LOCK_EX|unix.LOCK_NB); !errors.Is(err, unix.EWOULDBLOCK) {
+		t.Fatalf("model helper did not start a live same-group descendant: %v", err)
+	}
+	// This selected app is disposable and outside /nix/store. Reopen
+	// cold with schema 1, without claiming native startup from the fixture.
+	closed := make(chan struct{})
+	go func(server *Server) { server.Close(); close(closed) }(s)
+	select {
+	case <-closed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close blocked behind the model helper")
+	}
+	assertPreparationUnconfirmed(t, receive(blocked), cancelled.Get("clientRequestId"))
+	assertNoPreparation(s, cancelled.Get("clientRequestId"), cancelled.Get("name"))
+	_, releaseTransition, err := s.acquireTransitionContext(t.Context(), unix.LOCK_EX|unix.LOCK_NB)
+	if err != nil {
+		t.Fatalf("model child retained transition SH after shutdown: %v", err)
+	}
+	releaseTransition()
+	// The leader and its descendant receive SIGKILL together. Allow the
+	// kernel to close the descendant's descriptor after the leader joins.
+	deadline := time.Now().Add(3 * time.Second)
+	if err := unix.Flock(int(childProof.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		for errors.Is(err, unix.EWOULDBLOCK) && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+			err = unix.Flock(int(childProof.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+		}
+		if err != nil {
+			t.Fatalf("same-process-group descendant survived shutdown: %v", err)
+		}
+	}
+	lock, err := session.TryLockExistingRuntimeShared(s.config.AuthorityDir, cancelledWinner)
+	if err != nil {
+		t.Fatalf("cancelled winner retained its destination locks: %v", err)
+	}
+	lock.Close()
+	if peer.started != 0 || peer.workersStarted != 0 {
+		t.Fatal("the model fixture reached provisioning or worker start")
+	}
+	unblock()
+	disabled := *installed
+	disabled.GatewayTextV1 = false
+	config.SnajpagentNew = &disabled
+	if err := os.Remove(catalogPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(modelCalls); err != nil {
+		t.Fatal(err)
+	}
+	before := catalogReads.Load()
+	s = reopenManagedNewServer(t, config)
+	if page := get(s, "/"); page.Code != 200 || strings.Contains(page.Body.String(), `value="snajpagent"`) {
+		t.Fatalf("withdrawn form still offered the backend: %d", page.Code)
+	}
+	bad = form(preparationTestID(5), "actions-off", "low")
+	assertPreparationUnconfirmed(t, post(s, bad, s.config.BaseURL), bad.Get("clientRequestId"))
+	assertNoPreparation(s, bad.Get("clientRequestId"), bad.Get("name"))
+	replay := post(s, good, s.config.BaseURL)
+	var confirmed preparationStatus
+	if replay.Code != http.StatusAccepted || json.Unmarshal(replay.Body.Bytes(), &confirmed) != nil ||
+		confirmed.ReceiptID != accepted.ReceiptID || confirmed.RequestID != accepted.RequestID ||
+		confirmed.Attempt != accepted.Attempt || confirmed.Slug != "" || confirmed.CanonicalURL != "" {
+		t.Fatalf("schema-1 exact confirmation lost the saved receipt: %d %s", replay.Code, replay.Body.String())
+	}
+	progressURL := s.config.BaseURL + "/api/session-creations/" + accepted.RequestID
+	progressRequest := httptest.NewRequest(http.MethodGet, progressURL, nil)
+	progressRequest.Header.Set("X-Workspace-Preparation-Receipt", accepted.ReceiptID)
+	status := httptest.NewRecorder()
+	s.Handler().ServeHTTP(status, progressRequest)
+	var paused preparationStatus
+	if status.Code != 200 || json.Unmarshal(status.Body.Bytes(), &paused) != nil ||
+		paused.ReceiptID != accepted.ReceiptID || paused.State != "paused" || paused.CanRetry == nil || *paused.CanRetry ||
+		paused.Slug != "" || paused.CanonicalURL != "" ||
+		strings.Contains(status.Body.String(), "Private first input") {
+		t.Fatalf("schema-1 progress did not retain the unissued hold: %d %s", status.Code, status.Body.String())
+	}
+	retry := httptest.NewRequest(http.MethodPost, progressURL+"/retry", strings.NewReader(
+		fmt.Sprintf(`{"receiptId":%q,"attempt":%d}`, accepted.ReceiptID, accepted.Attempt),
+	))
+	retry.Header.Set("Content-Type", "application/json")
+	retry.Header.Set("Origin", s.config.BaseURL)
+	refusal := httptest.NewRecorder()
+	s.Handler().ServeHTTP(refusal, retry)
+	assertPreparationUnconfirmed(t, refusal, accepted.RequestID)
+	if catalogReads.Load() != before || enrollmentReads.Load() != 0 {
+		t.Fatal("action-off requests opened a provider or subscription check")
+	}
+	if _, err := os.Stat(modelCalls); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("action-off requests started model discovery: %v", err)
+	}
+	if _, err := os.Stat(runtime.HostStateRoot); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the disclosure fixture reached native provisioning: %v", err)
+	}
+}
+
+func checkForeignManagedNewHolder(t *testing.T, authority, slug string, observe func()) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "ruby", "-e", `
+File.open(ARGV[0], File::RDWR) do |creation|
+  creation.flock(File::LOCK_EX)
+  File.open(ARGV[1], File::RDWR) do |destination|
+    destination.flock(File::LOCK_EX)
+    STDOUT.write('locked')
+    STDOUT.flush
+    STDIN.read
+  end
+end
+`, filepath.Join(authority, slug+".creation.lock"), filepath.Join(authority, slug+".lock"))
+	input, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	output, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if cmd.ProcessState == nil {
+			input.Close()
+			_ = cmd.Wait()
+		}
+	}()
+	status := make([]byte, len("locked"))
+	if _, err := io.ReadFull(output, status); err != nil || string(status) != "locked" {
+		t.Fatalf("foreign process did not hold destination locks: %q, %v", status, err)
+	}
+	observe()
+	input.Close()
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("foreign process did not release its locks: %v", err)
+	}
+}
 
 func TestInstalledSnajpagentProviderProjection(t *testing.T) {
 	auth := filepath.Join(t.TempDir(), "auth")

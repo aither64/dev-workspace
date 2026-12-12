@@ -120,8 +120,7 @@ type Config struct {
 	// EnableInternalSnajpagentCreation opts an isolated embedding into the
 	// private schema-6 receipt reader and internal creation controller.
 	EnableInternalSnajpagentCreation bool
-	// SnajpagentNew supplies installed private dependencies. The creation
-	// operation and public selection remain owned by their callers.
+	// SnajpagentNew supplies the installed dependencies and browser policy.
 	SnajpagentNew *SnajpagentNewServices
 	// SnajpagentHistory opts a trusted candidate into passive lead history.
 	SnajpagentHistory *SnajpagentHistoryServices
@@ -601,6 +600,7 @@ func NewContext(ctx context.Context, config Config) (*Server, error) {
 	}
 	server.piWorkflows = newPiWorkflowComposition(server)
 	server.snajpagentHistory = newSnajpagentHistoryRuntime(snajpagentHistoryServices(config))
+	server.composeInstalledSnajpagentWebNew()
 	if config.SessionNamer == nil && (config.NamingSocket != "" || config.NamingModelCatalogFile != "") {
 		server.config.SessionNamer = server.normalSessionName
 	}
@@ -1166,7 +1166,11 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodPost && r.URL.Path == "/api/upload-drafts":
 		s.withCreationMutation(w, r, func(*os.File) { s.newUploadDraft(w, r) })
 	case r.Method == http.MethodPost && r.URL.Path == "/sessions":
-		s.withCreationMutation(w, r, func(transition *os.File) { s.createSession(w, r, transition) })
+		var afterMutation func()
+		s.withCreationMutation(w, r, func(transition *os.File) { afterMutation = s.createSession(w, r, transition) })
+		if afterMutation != nil {
+			afterMutation()
+		}
 	case r.Method == http.MethodGet && r.URL.Path == "/api/models":
 		s.models(w, r)
 	case r.Method == http.MethodGet && r.URL.Path == "/api/codex-limits":
@@ -2078,7 +2082,7 @@ func creationDaybreak(r *http.Request) (bool, error) {
 	return selected, nil
 }
 
-func (s *Server) createSession(w http.ResponseWriter, r *http.Request, held ...*os.File) {
+func (s *Server) createSession(w http.ResponseWriter, r *http.Request, held ...*os.File) (afterMutation func()) {
 	r.Body = http.MaxBytesReader(w, r.Body, session.MaxFormRequestBodyBytes)
 	if err := r.ParseForm(); err != nil {
 		s.writeError(w, r, http.StatusBadRequest, "invalid form")
@@ -2089,8 +2093,7 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request, held ...*
 		if len(held) == 1 {
 			transition = held[0]
 		}
-		s.createManagedPreparation(w, r, transition)
-		return
+		return s.createManagedPreparation(w, r, transition)
 	}
 	if len(held) == 1 {
 		if err := s.requireCurrentHostProfile(); err != nil {
@@ -2282,6 +2285,7 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request, held ...*
 		return
 	}
 	http.Redirect(w, r, receipt.status().URL, http.StatusSeeOther)
+	return
 }
 
 func (s *Server) runDevSession(parent context.Context, timeout time.Duration, args ...string) (string, string, error) {

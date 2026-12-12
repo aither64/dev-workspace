@@ -112,6 +112,12 @@ func (s *Server) installedSnajpagentSelection(request snajpagentNewRequest) (pro
 	if installed == nil {
 		return providerconfig.Config{}, sessionlaunch.ErrHeld
 	}
+	web := s.config.snajpagentWebNew
+	countOff := web != nil && web.runtime.installedWeb
+	if countOff && (!installed.GatewayTextV1 || request.HostProvider != installed.GatewayProvider ||
+		request.Profile != providerconfig.Gateway || request.AutomaticGoal) {
+		return providerconfig.Config{}, sessionlaunch.ErrHeld
+	}
 	read := installed.readProviderCatalog
 	if read == nil {
 		read = func() (codexproviders.Catalog, error) {
@@ -122,7 +128,9 @@ func (s *Server) installedSnajpagentSelection(request snajpagentNewRequest) (pro
 	if err != nil {
 		return providerconfig.Config{}, fmt.Errorf("%w: installed provider catalog unavailable", sessionlaunch.ErrHeld)
 	}
-	return projectSnajpagentProvider(catalog, installed.GatewayProvider, request)
+	config, err := projectSnajpagentProvider(catalog, installed.GatewayProvider, request)
+	config.GatewayExactTokenCountOff = countOff
+	return config, err
 }
 
 // The gateway uses an installed file reference. Keep credential contents

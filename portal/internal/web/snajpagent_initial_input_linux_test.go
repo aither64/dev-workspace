@@ -20,6 +20,142 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 )
 
+func TestInstalledSnajpagentInitialInputUsesAttestedStateAndPassiveRecovery(t *testing.T) {
+	ctx := t.Context()
+	s, prepared, receipt, spec := snajpagentCompositionFixture(t)
+	peer := newSnajpagentCompositionPeer()
+	if _, err := s.acceptSnajpagentCreation(ctx, prepared, receipt); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.continueSnajpagentCreation(ctx, receipt, spec, peer, peer); err != nil {
+		t.Fatal(err)
+	}
+	withController := func(operation func(context.Context, *sessionlaunch.Controller, sessionlaunch.Progress) (sessionlaunch.Progress, error)) (sessionlaunch.Progress, error) {
+		return s.withSnajpagentCreationController(ctx, receipt, spec, peer, peer, func(ctx context.Context, controller *sessionlaunch.Controller) (sessionlaunch.Progress, error) {
+			progress, err := controller.Inspect(spec)
+			if err != nil {
+				return progress, err
+			}
+			controller.RequireInstalledStartAdmission = true
+			return operation(ctx, controller, progress)
+		})
+	}
+	state := func() initialInputFrame {
+		return initialInputFrame{
+			"seq": 1, "end": 64, "sha256": strings.Repeat("a", 64), "schema": 4,
+			"active": false, "active_turn_id": nil, "provider": string(receipt.Request.Profile),
+			"model": receipt.Request.Model, "effort": receipt.Request.Effort, "service_tier": "",
+			"managed_new_off_v1": 1, "active_goal_count": 0, "goal_set_revision": 0,
+		}
+	}
+	observe := func(w *initialInputWirePeer, observation initialInputFrame, goals bool) error {
+		features := []string{"observe", "control", "submit", "receipts"}
+		if goals {
+			features = append(features, sessionview.GoalPauseCapability)
+		}
+		if err := w.exchange(initialInputFrame{"type": "hello", "version": 1}, initialInputFrame{
+			"type": "capabilities", "version": 1, "session": peer.owner.SessionID, "instance": peer.owner.InstanceID, "features": features,
+		}); err != nil {
+			return err
+		}
+		return w.reply(initialInputFrame{"type": "state", "state": observation})
+	}
+	dispatch := func(endpoint snajpagentInitialInputEndpoint) error {
+		_, err := withController(func(ctx context.Context, controller *sessionlaunch.Controller, progress sessionlaunch.Progress) (sessionlaunch.Progress, error) {
+			return progress, s.dispatchSnajpagentInitialInputLocked(ctx, controller, receipt, progress, prepared.Wire, endpoint)
+		})
+		return err
+	}
+	for _, test := range []struct {
+		name, field string
+		value       any
+	}{
+		{name: "no goal observation"},
+		{name: "unmarked", field: "managed_new_off_v1"},
+		{name: "active", field: "active", value: true},
+		{name: "active goals", field: "active_goal_count", value: 1},
+		{name: "different provider", field: "provider", value: "different"},
+		{name: "different model", field: "model", value: "different"},
+		{name: "different effort", field: "effort", value: "different"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			observation := state()
+			switch test.name {
+			case "active":
+				observation["active_turn_id"] = strings.Repeat("b", 32)
+			case "active goals":
+				observation["goal_set_revision"] = 1
+			}
+			if test.value == nil {
+				delete(observation, test.field)
+			} else {
+				observation[test.field] = test.value
+			}
+			socket, done := startSnajpagentInitialInputPeer(t, func(w *initialInputWirePeer) error {
+				if err := observe(w, observation, test.name != "no goal observation"); err != nil {
+					return err
+				}
+				return w.closed()
+			})
+			if err := dispatch(initialInputFixtureEndpoint(t, receipt, peer, socket)); !errors.Is(err, sessionlaunch.ErrHeld) {
+				t.Fatalf("unqualified owner state was not held: %v", err)
+			}
+			awaitInitialInputPeer(t, done)
+			if _, err := os.Stat(s.snajpagentInitialInputPath(receipt)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("denied observation wrote an issuance: %v", err)
+			}
+		})
+	}
+	id := receipt.Request.InitialInput.OperationID
+	socket, done := startSnajpagentInitialInputPeer(t, func(w *initialInputWirePeer) error {
+		if err := observe(w, state(), true); err != nil {
+			return err
+		}
+		if err := w.exchange(initialInputFrame{"type": "reserve"}, initialInputFrame{"type": "reserved", "generation": 7}); err != nil {
+			return err
+		}
+		if err := w.exchange(initialInputFrame{"type": "commit", "generation": 7}, initialInputFrame{"type": "bound", "generation": 7, "unrouted_drafts": true}); err != nil {
+			return err
+		}
+		input := initialInputFrame{"type": "submit", "generation": 7, "id": id, "text": prepared.Wire}
+		if err := w.expect(input); err != nil {
+			return err
+		}
+		issue, err := s.readSnajpagentInitialInput(receipt)
+		if err != nil || issue.Observation.OperationID != id || issue.Wire != prepared.Wire {
+			return fmt.Errorf("Submit reached the wire without the original issuance: %v", err)
+		}
+		return w.reply(initialInputFrame{"type": "result", "id": id, "status": "pending"})
+	})
+	if err := dispatch(initialInputFixtureEndpoint(t, receipt, peer, socket)); !errors.Is(err, sessionlaunch.ErrHeld) {
+		t.Fatalf("lost response did not hold: %v", err)
+	}
+	awaitInitialInputPeer(t, done)
+	socket, done = startSnajpagentInitialInputPeer(t, func(w *initialInputWirePeer) error {
+		observation := state()
+		observation["active"], observation["active_turn_id"] = true, strings.Repeat("b", 32)
+		if err := observe(w, observation, true); err != nil {
+			return err
+		}
+		if err := w.exchange(initialInputFrame{"type": "receipt", "id": id},
+			initialInputFrame{"type": "result", "id": id, "status": "committed", "seq": 25, "event": "input_received", "draft_cleared": 0}); err != nil {
+			return err
+		}
+		return w.closed()
+	})
+	progress, err := withController(func(ctx context.Context, controller *sessionlaunch.Controller, progress sessionlaunch.Progress) (sessionlaunch.Progress, error) {
+		issue, err := s.readSnajpagentInitialInput(receipt)
+		if err != nil {
+			return progress, err
+		}
+		return reconcileSnajpagentInitialInputLocked(ctx, controller, receipt, spec, progress, issue, initialInputFixtureEndpoint(t, receipt, peer, socket))
+	})
+	if err != nil || progress.Phase != sessionlaunch.Ready || !snajpagentCommittedInput(progress.Input, id) {
+		t.Fatalf("original active owner's passive proof did not complete: %s %v", progress.Phase, err)
+	}
+	awaitInitialInputPeer(t, done)
+}
+
 func TestSnajpagentInitialInputDispatchOnceAndReconcilesOriginalOwner(t *testing.T) {
 	ctx := t.Context()
 	s, prepared, receipt, spec := snajpagentCompositionFixture(t)
