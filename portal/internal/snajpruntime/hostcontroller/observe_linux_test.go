@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -216,13 +217,14 @@ func TestObserveReadyCancelsWhileWaitingForReplyEOF(t *testing.T) {
 		}
 		cancel()
 		var input [1]byte
-		if n, err := conn.Read(input[:]); n != 0 || err != io.EOF {
-			return fmt.Errorf("expected client to close on cancellation: %v", err)
+		// Linux can reset the stream if the client closes with unread reply data.
+		if n, err := conn.Read(input[:]); n != 0 || (err != io.EOF && !errors.Is(err, syscall.ECONNRESET)) {
+			return fmt.Errorf("expected client to close on cancellation: read %d bytes, %v", n, err)
 		}
 		return nil
 	})
-	if _, err := c.ObserveReady(ctx, reply.Descriptor, host, socket, uid); !errors.Is(err, context.Canceled) {
-		t.Fatalf("reply without EOF after cancellation: %v", err)
+	if got, err := c.ObserveReady(ctx, reply.Descriptor, host, socket, uid); !errors.Is(err, context.Canceled) || got != (supervisor.Observation{}) {
+		t.Fatalf("reply without EOF after cancellation: %+v, %v", got, err)
 	}
 	if err := <-done; err != nil {
 		t.Fatal(err)

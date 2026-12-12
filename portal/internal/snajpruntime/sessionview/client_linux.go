@@ -1,6 +1,6 @@
 // Package sessionview speaks snajpagent's Linux SV/1 owner protocol. Callers
 // resolve an authorized native owner before dialing and own submission recovery.
-// The wire reference is snajpagent a7c2d628845d's design/session-view.md and
+// The wire reference is snajpagent 254b298cd135's design/session-view.md and
 // src/session_view.c. The owner keeps receipt lookup in memory per instance.
 package sessionview
 
@@ -59,12 +59,17 @@ type Client struct {
 	identity Identity
 	features map[string]bool
 
-	mu          sync.Mutex
-	generation  uint64
-	state       State
-	stateUnread bool
-	pendingID   string
-	terminal    Receipt
+	mu             sync.Mutex
+	generation     uint64
+	state          State
+	stateUnread    bool
+	pendingID      string
+	pendingTurn    turnExpectation
+	terminal       Receipt
+	pendingPause   GoalPauseRequest
+	terminalPause  GoalPauseReceipt
+	pendingSelect  SelectPrimaryRequest
+	terminalSelect SelectPrimaryReceipt
 }
 
 // Probe performs a passive hello for the exact native session and returns the
@@ -80,11 +85,17 @@ func Probe(ctx context.Context, socketPath, sessionID string) (Identity, PeerIde
 
 // Dial requires both the retained native session ID and live owner instance.
 func Dial(ctx context.Context, socketPath string, expected Identity) (*Client, error) {
-	if !lowerHex(expected.InstanceID, 32) {
-		return nil, ErrIdentity
-	}
-	client, _, err := connect(ctx, socketPath, expected)
+	client, _, err := DialWithPeer(ctx, socketPath, expected)
 	return client, err
+}
+
+// DialWithPeer returns the kernel credentials of the connection that supplied
+// the exact hello. The caller owns the connection and any process verification.
+func DialWithPeer(ctx context.Context, socketPath string, expected Identity) (*Client, PeerIdentity, error) {
+	if !lowerHex(expected.InstanceID, 32) {
+		return nil, PeerIdentity{}, ErrIdentity
+	}
+	return connect(ctx, socketPath, expected)
 }
 
 func connect(ctx context.Context, socketPath string, expected Identity) (*Client, PeerIdentity, error) {
@@ -192,8 +203,8 @@ func (c *Client) AcquireController(ctx context.Context) (Controller, error) {
 	return Controller{Generation: generation, UnroutedDrafts: unrouted, client: c}, nil
 }
 
-// RequestCancel acknowledges the native interrupt intent for the bound
-// controller. SV/1 has no exact-turn selector or cancellation receipt.
+// RequestCancel is the legacy generation-only interrupt intent. Use
+// CancelTurn when the caller must select and obtain a receipt for one turn.
 func (c *Client) RequestCancel(ctx context.Context, controller Controller) error {
 	done, err := c.begin(ctx, true)
 	if err != nil {
@@ -354,7 +365,11 @@ func (c *Client) receive(ctx context.Context) (message, string, error) {
 	}
 	switch kind {
 	case "state":
-		state, err := decodeState(reply, c.state)
+		var goalOwner Identity
+		if c.Supports(GoalPauseCapability) {
+			goalOwner = c.identity
+		}
+		state, err := decodeState(reply, c.state, goalOwner, c.Supports(SelectPrimaryCapability))
 		if err != nil {
 			return nil, "", c.fail(ctx, err)
 		}

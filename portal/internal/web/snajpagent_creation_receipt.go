@@ -4,18 +4,23 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"path/filepath"
 	"reflect"
 	"regexp"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
+	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
+	"golang.org/x/sys/unix"
 )
 
 const snajpagentNewReceiptSchema = 6
@@ -46,6 +51,7 @@ type snajpagentNewRequest struct {
 	Sensitive                   bool                     `json:"sensitive"`
 	BrowserNotificationsEnabled *bool                    `json:"browserNotificationsEnabled,omitempty"`
 	AutomaticGoal               bool                     `json:"automaticGoal"`
+	HostProvider                string                   `json:"hostProvider,omitempty"`
 	Profile                     providerconfig.ProfileID `json:"profile"`
 	Model                       string                   `json:"model"`
 	Effort                      string                   `json:"effort"`
@@ -68,6 +74,7 @@ type snajpagentInitialInput struct {
 	Text          string   `json:"text"`
 	AttachmentIDs []string `json:"attachmentIds"`
 	PayloadDigest string   `json:"payloadDigest"`
+	WireSHA256    string   `json:"wireSha256"`
 }
 
 func (i snajpagentInitialInput) digest() string {
@@ -80,8 +87,9 @@ func (i snajpagentInitialInput) digest() string {
 
 func (i snajpagentInitialInput) valid() bool {
 	if !queueClientMessageIDPattern.MatchString(i.BrowserID) || !snajpagentNativeID.MatchString(i.OperationID) ||
-		!validCreationRequestText(i.Text, session.MaxMessageBytes) || normalizedCreationGoal(i.Text) != i.Text ||
-		i.AttachmentIDs == nil || len(i.AttachmentIDs) > 100 || i.PayloadDigest != i.digest() {
+		(i.Text != "" && !validCreationRequestText(i.Text, session.MaxMessageBytes)) || normalizedCreationGoal(i.Text) != i.Text ||
+		i.AttachmentIDs == nil || len(i.AttachmentIDs) > 100 || (i.Text == "" && len(i.AttachmentIDs) == 0) ||
+		i.PayloadDigest != i.digest() || !messageDigestPattern.MatchString(i.WireSHA256) {
 		return false
 	}
 	seen := make(map[string]bool, len(i.AttachmentIDs))
@@ -121,6 +129,7 @@ func (r snajpagentCreationReceipt) validate(workspaceName, workspace, slug strin
 		return errors.New("invalid snajpagent New launch identity")
 	}
 	if (request.Profile != providerconfig.Subscription && request.Profile != providerconfig.Gateway) ||
+		(request.HostProvider != "" && !codexproviders.ValidID(request.HostProvider)) ||
 		!validSnajpagentCreationSetting(request.Model, 255) || request.Model == "none" || strings.HasPrefix(request.Model, "gpt-daybreak-") ||
 		!validSnajpagentCreationSetting(request.Effort, 63) {
 		return errors.New("invalid snajpagent New provider selection")
@@ -129,6 +138,13 @@ func (r snajpagentCreationReceipt) validate(workspaceName, workspace, slug strin
 		return errors.New("invalid snajpagent New initial input")
 	}
 	return nil
+}
+
+func (request snajpagentNewRequest) preparedProvider() string {
+	if request.HostProvider != "" {
+		return request.HostProvider
+	}
+	return string(request.Profile)
 }
 
 func (r snajpagentCreationReceipt) encode() ([]byte, error) {
@@ -156,7 +172,7 @@ func decodeSnajpagentCreationReceipt(data []byte, workspaceName, workspace, slug
 	request, err := snajpagentReceiptFields(raw["request"], []string{
 		"kind", "backend", "slug", "preparationId", "preparationDigest", "sensitive", "automaticGoal",
 		"profile", "model", "effort", "initialInput",
-	}, "browserNotificationsEnabled")
+	}, "browserNotificationsEnabled", "hostProvider")
 	if err != nil {
 		return receipt, err
 	}
@@ -165,16 +181,49 @@ func decodeSnajpagentCreationReceipt(data []byte, workspaceName, workspace, slug
 	}); err != nil {
 		return receipt, err
 	}
-	if _, err := snajpagentReceiptFields(request["initialInput"], []string{"browserId", "operationId", "text", "attachmentIds", "payloadDigest"}); err != nil {
+	if _, err := snajpagentReceiptFields(request["initialInput"], []string{"browserId", "operationId", "text", "attachmentIds", "payloadDigest", "wireSha256"}); err != nil {
 		return receipt, err
 	}
 	if err := json.Unmarshal(data, &receipt); err != nil {
 		return snajpagentCreationReceipt{}, err
 	}
+	if _, present := request["hostProvider"]; present && receipt.Request.HostProvider == "" {
+		return snajpagentCreationReceipt{}, errors.New("empty snajpagent host provider")
+	}
 	if err := receipt.validate(workspaceName, workspace, slug); err != nil {
 		return snajpagentCreationReceipt{}, err
 	}
 	return receipt, nil
+}
+
+func (s *Server) readSnajpagentCreationReceipt(slug string) (snajpagentCreationReceipt, []byte, error) {
+	var receipt snajpagentCreationReceipt
+	if !session.ValidSlug(slug) {
+		return receipt, nil, errors.New("invalid snajpagent New receipt slug")
+	}
+	if err := privatePreparationDirectory(s.creationDirectory()); err != nil {
+		return receipt, nil, err
+	}
+	file, err := os.OpenFile(s.creationPath(slug), os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return receipt, nil, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return receipt, nil, err
+	}
+	stat, owned := info.Sys().(*syscall.Stat_t)
+	if !owned || stat.Uid != uint32(os.Geteuid()) || !info.Mode().IsRegular() ||
+		info.Mode().Perm() != 0600 || info.Size() > maxCreationReceiptBytes {
+		return receipt, nil, errors.New("snajpagent New receipt must be bounded and private")
+	}
+	data, err := io.ReadAll(io.LimitReader(file, maxCreationReceiptBytes+1))
+	if err != nil {
+		return receipt, nil, err
+	}
+	receipt, err = decodeSnajpagentCreationReceipt(data, s.config.WorkspaceName, s.config.Workspace, slug)
+	return receipt, data, err
 }
 
 func snajpagentReceiptFields(data json.RawMessage, required []string, optional ...string) (map[string]json.RawMessage, error) {
@@ -210,6 +259,7 @@ type snajpagentInitialInputObservation struct {
 	BrowserID     string
 	OperationID   string
 	PayloadDigest string
+	WireSHA256    string
 }
 
 // matchesInitialInput compares an observed input with the original accepted
@@ -237,5 +287,6 @@ func (r snajpagentCreationReceipt) matchesInitialInput(binding session.BackendBi
 		Backend: snajpagentNewBackend, Member: "lead", Incarnation: lead.Incarnation, NativeID: lead.NativeID,
 	}
 	return target.Conversation == ref &&
-		observed == (snajpagentInitialInputObservation{Target: target, BrowserID: input.BrowserID, OperationID: input.OperationID, PayloadDigest: input.PayloadDigest})
+		observed == (snajpagentInitialInputObservation{Target: target, BrowserID: input.BrowserID,
+			OperationID: input.OperationID, PayloadDigest: input.PayloadDigest, WireSHA256: input.WireSHA256})
 }

@@ -60,6 +60,11 @@ in
 assert builtins.all (name: self.packages.${system}.${name}.doCheck == false) [
   "default" "dev-workspace" "workspace-host" "workspace-portal"
 ];
+assert builtins.isFunction self.lib.mkPackageWithSnajpagent;
+assert !(self.packages.${system} ? snajpagent-candidate);
+assert (self.lib.mkPackageWithSnajpagent null { inherit pkgs; }).drvPath == package.drvPath;
+assert !(lib.hasInfix "/bin/snajpagent" package.postInstall)
+  && !(lib.hasInfix "snajpagent-runtime.json" package.postInstall);
 assert self.apps.${system}.workspace-host.program == "${package}/bin/workspace-host";
 assert checkedPackage.doCheck && self.checks.${system}.package.drvPath == checkedPackage.drvPath;
 assert package ? rubyChecks && builtins.all (name: builtins.elem name checkNames)

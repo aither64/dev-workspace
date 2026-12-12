@@ -28,6 +28,15 @@ let
       "/var/tmp"
       hostState
     ];
+  new = cfg.new;
+  validNew =
+    builtins.match "[a-z0-9][a-z0-9-]{0,62}" new.workspaceName != null
+    && lib.hasPrefix "/" new.workspaceRoot
+    && builtins.match ".*[[:cntrl:]].*" new.workspaceRoot == null
+    && lib.all (part: part != "" && part != "." && part != "..") (
+      builtins.tail (lib.splitString "/" new.workspaceRoot)
+    )
+    && lib.any (provider: provider.id == new.gatewayProvider) workspace.codexProviders;
 in
 {
   options.services.dev-workspaces.snajpagentRuntime = {
@@ -37,10 +46,25 @@ in
       default = "${owner.home}/.local/state/dev-workspaces/snajpagent-runtime-host";
       description = "Workspace-owner storage for launch requests and disk-backed session scratch.";
     };
+    new = lib.mkOption {
+      default = null;
+      type = lib.types.nullOr (lib.types.submodule {
+        options = {
+          workspaceName = lib.mkOption { type = lib.types.str; };
+          workspaceRoot = lib.mkOption { type = lib.types.str; };
+          gatewayProvider = lib.mkOption { type = lib.types.str; };
+        };
+      });
+      description = "Private snajpagent New dependencies for one registered workspace and installed gateway provider.";
+    };
   };
 
   config = lib.mkIf (workspace.enable && cfg.enable) {
     assertions = [
+      {
+        assertion = new == null || validNew;
+        message = "Snajpagent New requires a canonical workspace identity and an explicitly configured gateway provider.";
+      }
       {
         assertion = owner.uid != null && owner.uid > 0;
         message = "The snajpagent host runtime requires a configured non-root owner UID.";
@@ -52,6 +76,20 @@ in
     ];
 
     environment.systemPackages = [ tools ];
+    environment.etc."dev-workspaces/snajpagent-new.json" = lib.mkIf (new != null) {
+      mode = "0444";
+      text = builtins.toJSON {
+        schema = 1;
+        workspace_name = new.workspaceName;
+        workspace_root = new.workspaceRoot;
+        gateway_provider = new.gatewayProvider;
+        owner_uid = owner.uid;
+        owner_home = owner.home;
+        state_root = cfg.stateRoot;
+        host_helper = "${tools}/bin/workspace-snajpagent-host";
+        nix_store = "${config.nix.package}/bin/nix-store";
+      };
+    };
     systemd.tmpfiles.rules = [ "d ${hostState} 0700 root root -" ];
     security.sudo.extraRules = [
       {

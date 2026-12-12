@@ -1252,21 +1252,30 @@ func (s *Server) piConversationHandler(legacy http.Handler) (http.Handler, error
 	if err != nil {
 		return nil, err
 	}
+	history, err := s.snajpagentHistoryHandler()
+	if err != nil {
+		return nil, err
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path, conversationPath := strings.CutPrefix(r.URL.EscapedPath(), "/codex/conversations/")
 		if !conversationPath {
 			legacy.ServeHTTP(w, r)
 			return
 		}
-		id, _, _ := strings.Cut(path, "/")
+		id, operation, _ := strings.Cut(path, "/")
 		id, err := url.PathUnescape(id)
-		slug, _, valid := parseTeamConversationID(id)
+		slug, member, valid := parseTeamConversationID(id)
 		if err != nil || !valid {
 			http.NotFound(w, r)
 			return
 		}
 		summary, err := session.Find(s.config.Workspace, slug)
 		if err != nil {
+			// Schema 8 is available only through the dedicated tracking reader.
+			if history != nil && member == "" && r.Method == http.MethodGet && operation == "thread/page" {
+				history.ServeHTTP(w, r)
+				return
+			}
 			http.NotFound(w, r)
 			return
 		}
@@ -1287,7 +1296,6 @@ func (s *Server) piConversationHandler(legacy http.Handler) (http.Handler, error
 		case agentbackend.Codex:
 			legacy.ServeHTTP(w, r)
 		case agentbackend.Pi:
-			_, operation, _ := strings.Cut(path, "/")
 			request, err := scopedPiConversationRequest(r, r.Method == http.MethodGet && operation == "events")
 			if err != nil {
 				s.writeError(w, r, http.StatusConflict, "The selected Pi conversation changed. Reload the session.")

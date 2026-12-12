@@ -360,16 +360,71 @@ host and worker request identities, sensitivity and notification preference.
 The automatic-goal preference is explicit, including when false. It records
 intent for the later goal policy owner.
 
-The initial input binds its browser UUID to a separate native operation ID
-and a versioned digest of the normalized text and ordered attachment IDs.
-The future admission path must resolve those attachments under the existing
-request ownership and freeze and verify the actual native payload before
-dispatch. A recovered observation must refer to the same receipt, lead,
-native conversation, owner generation and original input operation. The
-receipt does not contain a native ID or prove input acceptance. Retry and
-recovery must resolve the existing operation before another effect is allowed.
-The schema-6 codec is internal. Existing receipt loaders and initializers
-continue to refuse the variant until its explicit creation owner is wired.
+The initial input binds its browser UUID to a separate native operation ID.
+The receipt keeps a versioned digest of the normalized prompt and ordered
+attachment IDs and a SHA-256 digest of the exact post-render native payload.
+The authorized input owner supplies the rendered bytes at New acceptance
+and verifies the same wire before dispatch. A recovered observation must
+match both IDs, the payload and full native owner and report a committed
+`input_received` event with a positive sequence. The receipt contains no
+native conversation ID. The readiness verifier only looks up the original
+operation. Unknown results hold the session in creation.
+
+An isolated Go embedding can opt into schema 6. The existing private
+creation namespace publishes the accepted receipt atomically without
+replacing a destination owner. Startup validates the stored receipt
+without running or updating it. Explicit continuation reopens the receipt
+and checks registry, package and lifecycle admission under the shared
+transition lock and exclusive destination locks. The public New parser
+and selector remain unchanged. Packages and embeddings without the opt-in
+refuse schema 6. The trusted composition owner still supplies the prepared
+workspace layout and verified application closure, the rendered input and
+its verified native endpoint.
+
+The internal initial-input owner writes one private issuance companion beside
+the accepted receipt before calling ordinary SV/1 Submit. The companion
+retains the exact rendered wire, browser and native IDs, receipt, lead and
+full native owner. The native operation ID is private to this accepted
+attempt. The trusted endpoint resolver verifies the retained owner's process
+identity and socket. The adapter checks the native session and owner instance
+again at hello.
+
+A lost reply, pending result or interruption after issuance permits only
+passive lookup on the original owner. The native ID-only reply provides
+the event, sequence and status. Payload provenance comes from joining it
+to the matching trusted issuance. A replacement owner leaves the original
+outcome unknown. Issuance files stay outside startup and legacy receipt
+enumeration.
+
+The Linux candidate composition takes the exact package selected by the
+portal profile, the installed host-state and helper paths, the authorized
+provider configuration and the original attachment renderer. It checks the
+accepted config and rendered input digests before provisioning. The caller
+provides the existing canonical work directory and a trusted callback for
+the exact request's Nix GC root. The callback may register the root before
+launch and only verifies it during recovery. The candidate atomically
+publishes the accepted private member configuration and uses the existing
+launch controller to stage the host and lead. The native input endpoint is
+derived from that instance, the lead dotdir and the retained native session.
+The default Linux verifier checks the original detached writer and socket
+before the adapter opens the input exchange. The public New workflow still
+needs an owner for renderer and GC registration wiring.
+
+The tracked internal New entry prepares the ordinary work and worktree
+layout through the selected package's private tracking writer before host
+launch. The portal retains the transition and both exclusive destination
+locks through the child, which checks the exact accepted receipt and
+current profile. Sensitive preparation verifies the existing Git exclusions
+and publishes the sensitivity marker before writing tracking. A marker or
+partial directory without the matching tracking projection holds the
+attempt for recovery.
+
+Only the original committed input, retained immutable issuance and exact
+ready binding permit the writer to advance schema 8. The tracking goal
+hash covers the normalized accepted text, including empty attachment-only
+text. Rendered input retains its separate digest. A retry after ready
+binding publication reads the durable proof and preserves plan, state,
+repositories and artifacts without contacting the native owner.
 
 Before enabling snajpagent creation, the owning lifecycle and
 supervisor paths must verify exact receipt and runtime ownership. Package

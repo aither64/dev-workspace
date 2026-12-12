@@ -100,11 +100,9 @@ var (
 func NewReader(view View, source Source, key [32]byte) (*Reader, error) {
 	id, ref := view.Identity, view.Conversation
 	if source == nil || key == [32]byte{} ||
-		ref.Backend != "snajpagent" || id.BackendID != string(ref.Backend) ||
-		!validScopePart(id.ScopeKey) || id.ConversationID != ref.NativeID || !lowerHex(ref.NativeID, 32) ||
-		!canonicalPath(id.Directory) || !canonicalPath(ref.Session.Workspace) ||
-		!validScopePart(ref.Session.Slug) || !validScopePart(ref.Member) ||
-		!lowerHex(ref.Session.Incarnation, 64) || !lowerHex(ref.Incarnation, 64) ||
+		!validConversation(ref) || id.BackendID != string(ref.Backend) ||
+		!validScopePart(id.ScopeKey) || id.ConversationID != ref.NativeID ||
+		!canonicalPath(id.Directory) ||
 		!view.Watermark.valid() {
 		return nil, errors.New("invalid admitted history view")
 	}
@@ -114,6 +112,13 @@ func NewReader(view View, source Source, key [32]byte) (*Reader, error) {
 		return nil, errors.New("invalid admitted history status")
 	}
 	return &Reader{view: view, source: source, key: key, scope: cursorScope(view)}, nil
+}
+
+func validConversation(ref agentbackend.ConversationRef) bool {
+	return ref.Backend == "snajpagent" && lowerHex(ref.NativeID, 32) &&
+		canonicalPath(ref.Session.Workspace) && validScopePart(ref.Session.Slug) &&
+		lowerHex(ref.Session.Incarnation, 64) && validScopePart(ref.Member) &&
+		lowerHex(ref.Incarnation, 64)
 }
 
 // Verify compares the full identity for this admitted request. ReadPage also

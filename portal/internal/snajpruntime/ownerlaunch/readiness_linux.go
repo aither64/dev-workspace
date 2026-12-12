@@ -21,6 +21,62 @@ import (
 // VerifyDetached checks an already-identified native owner without acquiring a
 // controller or starting a process. It never adopts a different live owner.
 func VerifyDetached(ctx context.Context, dotdir, executable string, expected Owner) error {
+	if err := verifyOwnerBoot(expected); err != nil {
+		return err
+	}
+	observed, attached, err := observe(ctx, filepath.Join(dotdir, "sessions"), expected.SessionID, expected.BootID)
+	if err != nil {
+		return err
+	}
+	if observed != expected || attached {
+		return errors.New("native owner does not match the detached launch witness")
+	}
+	return observed.verifyExecutable(executable)
+}
+
+// ObserveState reads one state from the admitted owner, including while its
+// CLI is attached. The caller owns admission of the dotdir and executable.
+func ObserveState(ctx context.Context, dotdir, executable string, expected Owner) (sessionview.State, error) {
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return sessionview.State{}, err
+	}
+	if err := verifyOwnerBoot(expected); err != nil {
+		return sessionview.State{}, err
+	}
+	if !filepath.IsAbs(dotdir) || filepath.Clean(dotdir) != dotdir ||
+		!filepath.IsAbs(executable) || filepath.Clean(executable) != executable {
+		return sessionview.State{}, errors.New("native observation requires clean absolute paths")
+	}
+	sessionDir := filepath.Join(dotdir, "sessions", expected.SessionID)
+	client, peer, err := sessionview.DialWithPeer(ctx, filepath.Join(sessionDir, "view.sock"),
+		sessionview.Identity{SessionID: expected.SessionID, InstanceID: expected.InstanceID})
+	if err != nil {
+		return sessionview.State{}, err
+	}
+	defer client.Close()
+	if peer.PID != expected.PID {
+		return sessionview.State{}, fmt.Errorf("%w: native view peer PID changed", sessionview.ErrIdentity)
+	}
+	if err := verifyLiveWriter(sessionDir, executable, expected); err != nil {
+		return sessionview.State{}, err
+	}
+	state, err := client.NextState(ctx)
+	if err != nil {
+		return sessionview.State{}, err
+	}
+	// The owner must still hold the writer lock after supplying the state.
+	if err := verifyLiveWriter(sessionDir, executable, expected); err != nil {
+		return sessionview.State{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return sessionview.State{}, err
+	}
+	return state, nil
+}
+
+func verifyOwnerBoot(expected Owner) error {
 	if !nativeID(expected.SessionID) || !nativeID(expected.InstanceID) ||
 		expected.PID <= 0 || expected.StartTicks == 0 || expected.BootID == "" {
 		return errors.New("native owner reconciliation requires a complete identity")
@@ -32,14 +88,28 @@ func VerifyDetached(ctx context.Context, dotdir, executable string, expected Own
 	if boot != expected.BootID {
 		return errors.New("native owner boot identity changed")
 	}
-	observed, attached, err := observe(ctx, filepath.Join(dotdir, "sessions"), expected.SessionID, boot)
+	return nil
+}
+
+func verifyLiveWriter(sessionDir, executable string, expected Owner) error {
+	writer, err := writerPID(sessionDir)
 	if err != nil {
 		return err
 	}
-	if observed != expected || attached {
-		return errors.New("native owner does not match the detached launch witness")
+	if writer != expected.PID {
+		return fmt.Errorf("%w: snajpagent socket owner is not the native writer", sessionview.ErrIdentity)
 	}
-	return observed.verifyExecutable(executable)
+	if err := expected.verifyExecutable(executable); err != nil {
+		return fmt.Errorf("%w: %w", sessionview.ErrIdentity, err)
+	}
+	_, start, err := identifyProcess(expected.PID)
+	if err != nil {
+		return err
+	}
+	if start != expected.StartTicks {
+		return fmt.Errorf("%w: native owner process start changed", sessionview.ErrIdentity)
+	}
+	return nil
 }
 
 func currentBootID() (string, error) {
@@ -142,22 +212,7 @@ func observe(ctx context.Context, sessions, id, bootID string) (Owner, bool, err
 }
 
 func terminalStatus(ctx context.Context, directory string, pid int32) (bool, error) {
-	dir, err := openPrivateDir(directory)
-	if err != nil {
-		return false, err
-	}
-	defer dir.Close()
-	// Match the native relative-name behavior without changing process cwd or
-	// exceeding the Unix address limit in a deep persistent state directory.
-	address := fmt.Sprintf("/proc/self/fd/%d/terminal.sock", dir.Fd())
-	info, err := os.Lstat(address)
-	if err != nil {
-		return false, err
-	}
-	if info.Mode()&os.ModeSocket == 0 || !private(info) {
-		return false, fmt.Errorf("invalid private snajpagent terminal socket: %w", os.ErrPermission)
-	}
-	connection, err := (&net.Dialer{}).DialContext(ctx, "unix", address)
+	connection, err := dialTerminal(ctx, directory, pid)
 	if err != nil {
 		return false, err
 	}
@@ -169,23 +224,6 @@ func terminalStatus(ctx context.Context, directory string, pid int32) (bool, err
 	}
 	endRead := context.AfterFunc(ctx, func() { _ = connection.Close() })
 	defer endRead()
-	control, err := connection.(*net.UnixConn).SyscallConn()
-	if err != nil {
-		return false, err
-	}
-	var peer *unix.Ucred
-	var peerErr error
-	if err := control.Control(func(fd uintptr) {
-		peer, peerErr = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
-	}); err != nil {
-		return false, err
-	}
-	if peerErr != nil {
-		return false, peerErr
-	}
-	if peer.Pid != pid || peer.Uid != uint32(os.Geteuid()) {
-		return false, errors.New("snajpagent terminal and view peers differ")
-	}
 
 	// SA/5 STATUS (type 19) has no request body and replies with one boolean
 	// byte. The read-only exchange never reserves the classic attachment.
@@ -201,4 +239,53 @@ func terminalStatus(ctx context.Context, directory string, pid int32) (bool, err
 		return false, errors.New("invalid snajpagent terminal status reply")
 	}
 	return reply[8] == 1, nil
+}
+
+func dialTerminal(ctx context.Context, directory string, pid int32) (*net.UnixConn, error) {
+	dir, err := openPrivateDir(directory)
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	// Match the native relative-name behavior without changing process cwd or
+	// exceeding the Unix address limit in a deep persistent state directory.
+	address := fmt.Sprintf("/proc/self/fd/%d/terminal.sock", dir.Fd())
+	info, err := os.Lstat(address)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeSocket == 0 || !private(info) {
+		return nil, fmt.Errorf("invalid private snajpagent terminal socket: %w", os.ErrPermission)
+	}
+	connected, err := (&net.Dialer{}).DialContext(ctx, "unix", address)
+	if err != nil {
+		return nil, err
+	}
+	connection := connected.(*net.UnixConn)
+	if err := verifyTerminalPeer(connection, pid); err != nil {
+		_ = connection.Close()
+		return nil, err
+	}
+	return connection, nil
+}
+
+func verifyTerminalPeer(connection *net.UnixConn, pid int32) error {
+	control, err := connection.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var peer *unix.Ucred
+	var peerErr error
+	if err := control.Control(func(fd uintptr) {
+		peer, peerErr = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
+	}); err != nil {
+		return err
+	}
+	if peerErr != nil {
+		return peerErr
+	}
+	if peer.Pid != pid || peer.Uid != uint32(os.Geteuid()) {
+		return fmt.Errorf("%w: snajpagent terminal and view peers differ", sessionview.ErrIdentity)
+	}
+	return nil
 }

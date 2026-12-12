@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"syscall"
@@ -791,6 +792,16 @@ func (s *Server) loadCreations() error {
 		var raw map[string]json.RawMessage
 		if err := readCreationJSON(s.creationPath(slug), &raw); err != nil {
 			return fmt.Errorf("load creation %s: %w", slug, err)
+		}
+		var schema int
+		if json.Unmarshal(raw["schema"], &schema) == nil && schema == snajpagentNewReceiptSchema &&
+			runtime.GOOS == "linux" && s.config.EnableInternalSnajpagentCreation {
+			// Validate the exact passive receipt on cold start. Its explicit
+			// controller reopens it before use. Legacy workers never see it.
+			if _, _, err := s.readSnajpagentCreationReceipt(slug); err != nil {
+				return fmt.Errorf("load snajpagent creation %s: %w", slug, err)
+			}
+			continue
 		}
 		if err := validateCreationReceiptShape(raw); err != nil {
 			return fmt.Errorf("invalid session creation receipt for %s: %w", slug, err)

@@ -3,6 +3,7 @@
 package uploads
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -20,6 +21,7 @@ import (
 	"sort"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -154,67 +156,16 @@ func (store *Store) transaction(ctx context.Context, fn func(*catalog) (bool, er
 	if err := os.MkdirAll(store.Directory, 0700); err != nil {
 		return err
 	}
-	info, err := os.Lstat(store.Directory)
-	if err != nil {
-		return err
-	}
-	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0077 != 0 {
-		return errors.New("upload directory must be private")
-	}
-	lock, err := os.OpenFile(filepath.Join(store.Directory, "catalog.lock"), os.O_CREATE|os.O_RDWR|unix.O_NOFOLLOW, 0600)
+	lock, err := store.lockCatalog(ctx, false)
 	if err != nil {
 		return err
 	}
 	defer lock.Close()
-	for {
-		err = unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB)
-		if err == nil {
-			break
-		}
-		if !errors.Is(err, unix.EWOULDBLOCK) {
-			return err
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(10 * time.Millisecond):
-		}
-	}
-	defer unix.Flock(int(lock.Fd()), unix.LOCK_UN)
-	data := catalog{Schema: 1, Workspace: store.Workspace, Scopes: map[string]Scope{}, Files: map[string]fileRecord{}, Submissions: map[string]submission{}}
-	path := filepath.Join(store.Directory, "catalog.json")
-	file, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW, 0)
-	if err == nil {
-		encoded, readErr := io.ReadAll(io.LimitReader(file, maxCatalogBytes+1))
-		file.Close()
-		if readErr != nil {
-			return readErr
-		}
-		if len(encoded) > maxCatalogBytes {
-			return errors.New("upload catalog is too large")
-		}
-		decoder := json.NewDecoder(strings.NewReader(string(encoded)))
-		decoder.DisallowUnknownFields()
-		if err = decoder.Decode(&data); err != nil {
-			return err
-		}
-		if decoder.Decode(&struct{}{}) != io.EOF {
-			return errors.New("upload catalog has trailing data")
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+	data, err := store.readCatalog(false)
+	if err != nil {
 		return err
 	}
-	if data.Schema != 1 || data.Workspace != store.Workspace || data.Scopes == nil || data.Files == nil || data.Submissions == nil {
-		return errors.New("upload catalog has the wrong identity")
-	}
-	if len(data.Files) > maxRecords || len(data.Scopes) > maxRecords || len(data.Submissions) > maxRecords {
-		return errors.New("upload catalog exceeds its record limit")
-	}
-	for id, record := range data.Files {
-		if !idPattern.MatchString(id) || record.ID != id || record.Size < 0 || record.Offset < 0 || record.Offset > record.Size || len(record.Checksums) > 4096 {
-			return errors.New("invalid upload record")
-		}
-	}
+	path := filepath.Join(store.Directory, "catalog.json")
 	if store.catalogUnconfirmed.Load() {
 		if err := store.confirmCatalog(); err != nil {
 			return err
@@ -255,6 +206,104 @@ func (store *Store) transaction(ctx context.Context, fn func(*catalog) (bool, er
 	}
 	store.catalogUnconfirmed.Store(true)
 	return store.confirmCatalog()
+}
+
+func (store *Store) lockCatalog(ctx context.Context, retained bool) (*os.File, error) {
+	info, err := os.Lstat(store.Directory)
+	if err != nil {
+		return nil, err
+	}
+	if !privateUploadDirectory(info) || (retained && !uploadOwned(info)) {
+		return nil, errors.New("upload directory must be private")
+	}
+	flags, mode := os.O_CREATE|os.O_RDWR, unix.LOCK_EX
+	if retained {
+		flags, mode = os.O_RDONLY|unix.O_NONBLOCK, unix.LOCK_SH
+	}
+	lock, err := os.OpenFile(filepath.Join(store.Directory, "catalog.lock"), flags|unix.O_NOFOLLOW, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if retained {
+		info, err := lock.Stat()
+		if err != nil || info.Mode() != 0600 || !uploadOwned(info) {
+			lock.Close()
+			return nil, errors.New("retained upload catalog lock must be private")
+		}
+	}
+	for {
+		err = unix.Flock(int(lock.Fd()), mode|unix.LOCK_NB)
+		if err == nil {
+			return lock, nil
+		}
+		if !errors.Is(err, unix.EWOULDBLOCK) {
+			lock.Close()
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			lock.Close()
+			return nil, ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
+func privateUploadDirectory(info os.FileInfo) bool {
+	return info.IsDir() && info.Mode().Perm()&0077 == 0
+}
+
+func uploadOwned(info os.FileInfo) bool {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return ok && stat.Uid == uint32(os.Geteuid())
+}
+
+func (store *Store) readCatalog(retained bool) (catalog, error) {
+	data := catalog{Schema: 1, Workspace: store.Workspace, Scopes: map[string]Scope{}, Files: map[string]fileRecord{}, Submissions: map[string]submission{}}
+	path := filepath.Join(store.Directory, "catalog.json")
+	flags := os.O_RDONLY | unix.O_NOFOLLOW
+	if retained {
+		flags |= unix.O_NONBLOCK
+	}
+	file, err := os.OpenFile(path, flags, 0)
+	if err == nil {
+		defer file.Close()
+		if retained {
+			info, err := file.Stat()
+			if err != nil || info.Mode() != 0600 || !uploadOwned(info) {
+				return catalog{}, errors.New("retained upload catalog must be private")
+			}
+		}
+		encoded, readErr := io.ReadAll(io.LimitReader(file, maxCatalogBytes+1))
+		if readErr != nil {
+			return catalog{}, readErr
+		}
+		if len(encoded) > maxCatalogBytes {
+			return catalog{}, errors.New("upload catalog is too large")
+		}
+		decoder := json.NewDecoder(bytes.NewReader(encoded))
+		decoder.DisallowUnknownFields()
+		if err = decoder.Decode(&data); err != nil {
+			return catalog{}, err
+		}
+		if decoder.Decode(&struct{}{}) != io.EOF {
+			return catalog{}, errors.New("upload catalog has trailing data")
+		}
+	} else if retained || !errors.Is(err, os.ErrNotExist) {
+		return catalog{}, err
+	}
+	if data.Schema != 1 || data.Workspace != store.Workspace || data.Scopes == nil || data.Files == nil || data.Submissions == nil {
+		return catalog{}, errors.New("upload catalog has the wrong identity")
+	}
+	if len(data.Files) > maxRecords || len(data.Scopes) > maxRecords || len(data.Submissions) > maxRecords {
+		return catalog{}, errors.New("upload catalog exceeds its record limit")
+	}
+	for id, record := range data.Files {
+		if !idPattern.MatchString(id) || record.ID != id || record.Size < 0 || record.Offset < 0 || record.Offset > record.Size || len(record.Checksums) > 4096 {
+			return catalog{}, errors.New("invalid upload record")
+		}
+	}
+	return data, nil
 }
 
 func catalogSize(data *catalog) (records, chunks int) {
@@ -957,6 +1006,151 @@ func (store *Store) BindPreparation(ctx context.Context, requestID, scopeID, wir
 	})
 }
 
+// PreparationClaim identifies one original bound preparation. OriginalText
+// is the exact raw text captured by ClaimPreparation. Wire is the frozen
+// rendered text from the caller's accepted preparation.
+type PreparationClaim struct {
+	RequestID, ScopeID string
+	OriginalText, Wire string
+	FileIDs            []string
+	Slug, Epoch        string
+}
+
+type PreparationFile struct {
+	ID   string
+	Path string
+	Size int64
+}
+
+// VerifiedPreparationClaim carries the original wire and ordered locally
+// verified file paths. The caller retains destination and upload custody and
+// verifies worker-namespace access to these paths before using the wire.
+type VerifiedPreparationClaim struct {
+	Wire  string
+	Files []PreparationFile
+}
+
+// ReadPreparationClaim verifies the original claim under a shared catalog
+// lock. The caller supplies the authorized preparation and confirms its
+// binding through the existing BindPreparation operation. This read neither
+// creates an upload claim nor confirms uncertain catalog writes.
+func (store *Store) ReadPreparationClaim(ctx context.Context, claim PreparationClaim) (VerifiedPreparationClaim, error) {
+	var zero VerifiedPreparationClaim
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
+	if !idPattern.MatchString(claim.RequestID) || !session.ValidSlug(claim.Slug) ||
+		!validPreparationEpoch(claim.Epoch) ||
+		(claim.ScopeID != "" && !idPattern.MatchString(claim.ScopeID)) ||
+		!validPreparationText(claim.OriginalText) || !validPreparationText(claim.Wire) || claim.Wire == "" ||
+		len(claim.FileIDs) > DefaultPromptFiles {
+		return zero, problem(400, "Invalid accepted preparation claim")
+	}
+	if len(claim.FileIDs) == 0 {
+		// Text-only ClaimPreparation saves no upload record.
+		if strings.TrimSpace(claim.OriginalText) != claim.Wire {
+			return zero, problem(409, "Initial preparation wire changed")
+		}
+		return VerifiedPreparationClaim{Wire: claim.Wire}, nil
+	}
+	if claim.ScopeID == "" {
+		return zero, problem(400, "Missing initial attachment scope")
+	}
+	lock, err := store.lockCatalog(ctx, true)
+	if err != nil {
+		return zero, err
+	}
+	defer lock.Close()
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
+	if store.catalogUnconfirmed.Load() {
+		return zero, ErrPersistenceUnconfirmed
+	}
+	data, err := store.readCatalog(true)
+	if err != nil {
+		return zero, err
+	}
+	attempt := "preparation:" + claim.RequestID
+	key := claim.ScopeID + "/initial/" + attempt
+	if err := preparationClaimConflict(&data, claim.ScopeID, key); err != nil {
+		return zero, err
+	}
+	scope := data.Scopes[claim.ScopeID]
+	entry, ok := data.Submissions[key]
+	if !ok || scope.ID != claim.ScopeID || !scope.Draft || scope.Thread != "" ||
+		scope.Slug != claim.Slug || scope.Epoch != claim.Epoch ||
+		entry.Scope != scope.ID || entry.Kind != "initial" || entry.Attempt != attempt || entry.State != "pending" ||
+		entry.QueueID != "" || entry.ItemID != "" || entry.Text != claim.OriginalText || entry.Wire != claim.Wire ||
+		!slices.Equal(entry.Files, claim.FileIDs) {
+		return zero, problem(409, "Initial attachment ownership changed")
+	}
+	return store.verifyPreparationFiles(ctx, data.Files, entry)
+}
+
+func validPreparationText(value string) bool {
+	return len(value) <= session.MaxMessageBytes && utf8.ValidString(value) && !strings.ContainsRune(value, 0)
+}
+
+func validPreparationEpoch(epoch string) bool {
+	if len(epoch) != sha256.Size*2 {
+		return false
+	}
+	_, err := hex.DecodeString(epoch)
+	return err == nil && strings.ToLower(epoch) == epoch
+}
+
+func (store *Store) verifyPreparationFiles(ctx context.Context, records map[string]fileRecord, entry submission) (VerifiedPreparationClaim, error) {
+	var zero VerifiedPreparationClaim
+	files := make([]PreparationFile, 0, len(entry.Files))
+	descriptions := make([]attachmentReference, 0, len(entry.Files))
+	seen := make(map[string]bool, len(entry.Files))
+	if !retainedUploadDirectory(filepath.Join(store.Directory, "files")) {
+		return zero, problem(409, "Initial attachment directory is unavailable")
+	}
+	for _, id := range entry.Files {
+		if err := ctx.Err(); err != nil {
+			return zero, err
+		}
+		record, ok := records[id]
+		if !ok || seen[id] || record.Scope != entry.Scope || record.State != "ready" || record.Offset != record.Size {
+			return zero, problem(409, "An initial attachment is unavailable")
+		}
+		seen[id] = true
+		path := store.filePath(record, false)
+		info, err := os.Lstat(path)
+		if err != nil || info.Mode() != 0400 || !uploadOwned(info) || info.Size() != record.Size ||
+			!retainedUploadDirectory(filepath.Dir(path)) {
+			return zero, problem(409, "An initial attachment changed")
+		}
+		files = append(files, PreparationFile{ID: id, Path: path, Size: record.Size})
+		descriptions = append(descriptions, attachmentReference{record.Name, record.Size, path})
+	}
+	if attachmentWire(entry.Text, descriptions) != entry.Wire {
+		return zero, problem(409, "Initial attachment paths do not match the saved wire")
+	}
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
+	return VerifiedPreparationClaim{Wire: entry.Wire, Files: files}, nil
+}
+
+func retainedUploadDirectory(path string) bool {
+	info, err := os.Lstat(path)
+	return err == nil && privateUploadDirectory(info) && uploadOwned(info)
+}
+
+type attachmentReference struct {
+	Name string `json:"name"`
+	Size int64  `json:"size"`
+	Path string `json:"path"`
+}
+
+func attachmentWire(text string, descriptions []attachmentReference) string {
+	encoded, _ := json.MarshalIndent(descriptions, "", "  ")
+	return strings.TrimSpace(text + "\n\nAttached local files (inputs; keep these files outside version control):\n" + string(encoded))
+}
+
 func (store *Store) prepareSubmission(data *catalog, scopeID, kind, attempt, text string, ids []string, pending bool) (wire string, changed bool, err error) {
 	if len(ids) > store.UploadLimits.Files {
 		return "", false, problem(400, "Too many files for one prompt")
@@ -978,11 +1172,7 @@ func (store *Store) prepareSubmission(data *catalog, scopeID, kind, attempt, tex
 	if len(data.Submissions) >= maxRecords {
 		return "", false, problem(507, "Too many stored attachment submissions")
 	}
-	descriptions := []struct {
-		Name string `json:"name"`
-		Size int64  `json:"size"`
-		Path string `json:"path"`
-	}{}
+	descriptions := make([]attachmentReference, 0, len(ids))
 	var total int64
 	seen := map[string]bool{}
 	for _, id := range ids {
@@ -999,14 +1189,9 @@ func (store *Store) prepareSubmission(data *catalog, scopeID, kind, attempt, tex
 		if err != nil || !info.Mode().IsRegular() || info.Size() != record.Size {
 			return "", false, problem(409, "An uploaded file is unavailable")
 		}
-		descriptions = append(descriptions, struct {
-			Name string `json:"name"`
-			Size int64  `json:"size"`
-			Path string `json:"path"`
-		}{record.Name, record.Size, store.filePath(record, false)})
+		descriptions = append(descriptions, attachmentReference{record.Name, record.Size, store.filePath(record, false)})
 	}
-	encoded, _ := json.MarshalIndent(descriptions, "", "  ")
-	wire = strings.TrimSpace(text + "\n\nAttached local files (inputs; keep these files outside version control):\n" + string(encoded))
+	wire = attachmentWire(text, descriptions)
 	if len(wire) > session.MaxMessageBytes {
 		return "", false, problem(413, "Message and attachment references exceed the prompt limit")
 	}
