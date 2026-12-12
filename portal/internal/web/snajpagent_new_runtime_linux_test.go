@@ -8,13 +8,58 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 )
+
+func TestSnajpagentNewRuntimeProvisionsWorkerRequests(t *testing.T) {
+	receipt := snajpagentNewFixture()
+	receipt.Workspace = t.TempDir()
+	config := []byte("fixture config\n")
+	receipt.Snajpagent.ConfigDigest = planDigest(string(config))
+	runtime := snajpagentNewRuntime{
+		AppStorePath:  "/nix/store/" + strings.Repeat("x", 32) + "-fixture",
+		HostStateRoot: filepath.Join(t.TempDir(), "runtime"),
+		PackageRoot: func(_ context.Context, root, app string, register bool) error {
+			if !register {
+				t.Fatal("incomplete layout reached package root verification")
+			}
+			return os.Symlink(app, root)
+		},
+	}
+	spec := newSnajpagentLaunchSpec(receipt, runtime)
+	member := filepath.Join(spec.InstanceDirectory, "members", "lead")
+	dotdir := filepath.Join(member, "dotdir")
+	if err := provisionSnajpagentNew(t.Context(), runtime, spec, dotdir, config, true); err != nil {
+		t.Fatal(err)
+	}
+	ready := supervisor.Observation{
+		Version: 1, Descriptor: spec.Descriptor, Digest: planDigest("fixture host launch"),
+		BootID: "12345678-2222-4222-8222-123456789012", InvocationID: strings.Repeat("9", 32),
+		PID: 123, PIDStart: "12345",
+	}
+	ref, err := supervisor.StageWorker(spec.InstanceDirectory, ready, spec.Worker)
+	if err != nil || ref.Member != spec.Worker.Member || ref.RequestID != spec.Worker.ID {
+		t.Fatalf("stage worker after provisioning: %+v, %v", ref, err)
+	}
+
+	requests := filepath.Join(member, "requests")
+	if err := os.Rename(requests, filepath.Join(member, "fixture-saved-requests")); err != nil {
+		t.Fatal(err)
+	}
+	if err := provisionSnajpagentNew(t.Context(), runtime, spec, dotdir, config, false); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("verify-only accepted incomplete layout: %v", err)
+	}
+	if _, err := os.Lstat(requests); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("verify-only changed the requests directory: %v", err)
+	}
+}
 
 func TestSnajpagentNewRuntimeContinuesExactAcceptedInput(t *testing.T) {
 	s, prepared, receipt, _ := snajpagentCompositionFixture(t)

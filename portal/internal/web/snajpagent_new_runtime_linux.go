@@ -247,7 +247,7 @@ func provisionSnajpagentNew(ctx context.Context, runtime snajpagentNewRuntime, s
 	for _, directory := range []string{
 		runtime.HostStateRoot, filepath.Dir(instance), instance,
 		filepath.Join(instance, "tmp"), filepath.Join(instance, "var-tmp"), filepath.Dir(request), request,
-		filepath.Dir(member), member, dotdir,
+		filepath.Dir(member), member, dotdir, filepath.Join(member, "requests"),
 	} {
 		if err := ctx.Err(); err != nil {
 			return err
