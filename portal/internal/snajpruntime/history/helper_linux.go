@@ -69,7 +69,7 @@ const forwardMode = "forward"
 
 type helperMember struct {
 	workspace, slug, name string
-	forward               bool
+	forward, protected    bool
 }
 
 type helperKey struct {
@@ -77,6 +77,7 @@ type helperKey struct {
 	executable, dotdir, mode, owner string
 	redactionRevision               string
 	redactionHash                   [32]byte
+	protected                       protectedScope
 }
 
 func (key helperKey) sameAuthority(other helperKey) bool {
@@ -167,7 +168,7 @@ func (p *HelperPool) source(admission HelperAdmission, forward bool) (*helperSou
 	order := p.order
 	p.mu.Unlock()
 	return &helperSource{
-		pool: p, member: helperMember{ref.Session.Workspace, ref.Session.Slug, ref.Member, forward},
+		pool: p, member: helperMember{workspace: ref.Session.Workspace, slug: ref.Session.Slug, name: ref.Member, forward: forward},
 		admissionOrder: order,
 		key: helperKey{
 			ref: ref, executable: admission.Executable, dotdir: admission.Dotdir,
@@ -188,17 +189,21 @@ func (p *HelperPool) lease(source *helperSource, older bool) (*helperSlot, error
 	if source.slot != nil && (slot != source.slot || slot.ctx.Err() != nil) {
 		return nil, ErrSourceLost
 	}
-	sibling := source.member
-	sibling.forward = !sibling.forward
+	members := []helperMember{source.member}
+	if !source.member.protected {
+		sibling := source.member
+		sibling.forward = !sibling.forward
+		members = append(members, sibling)
+	}
 	// A source prepared before a different admitted authority cannot
 	// replace it, even when its own lane did not yet have a child.
-	for _, member := range []helperMember{source.member, sibling} {
+	for _, member := range members {
 		current := p.slots[member]
 		if current != nil && !source.key.sameAuthority(current.key) && source.admissionOrder < current.admissionOrder {
 			return nil, ErrSourceLost
 		}
 	}
-	for _, member := range []helperMember{source.member, sibling} {
+	for _, member := range members {
 		current := p.slots[member]
 		if current != nil && !source.key.sameAuthority(current.key) {
 			p.retireLocked(member, current)
@@ -214,7 +219,7 @@ func (p *HelperPool) lease(source *helperSource, older bool) (*helperSlot, error
 			// A cursor cannot create a new helper and re-certify an evicted view.
 			return nil, ErrSourceLost
 		}
-		if len(p.slots) == cap(p.running) && !p.evictIdle(source.member.forward) {
+		if len(p.slots) == cap(p.running) && !p.evictIdle(source.member) {
 			return nil, ErrHelperUnavailable
 		}
 		lifetime, cancel := context.WithCancel(context.Background())
@@ -233,17 +238,29 @@ func (p *HelperPool) lease(source *helperSource, older bool) (*helperSlot, error
 	return slot, nil
 }
 
-// evictIdle runs under mu. A forward read preserves admitted reverse
-// cursors. A reverse read reclaims idle forward capacity first.
-func (p *HelperPool) evictIdle(forward bool) bool {
+// Existing reverse cursors keep priority. A protected read can only reclaim
+// idle protected capacity, while other lanes may reclaim protected slots.
+func (m helperMember) priority() int {
+	if m.protected {
+		return 0
+	}
+	if m.forward {
+		return 1
+	}
+	return 2
+}
+
+// evictIdle runs under mu and evicts the oldest idle slot at the lowest
+// eligible priority.
+func (p *HelperPool) evictIdle(request helperMember) bool {
 	var victim helperMember
 	var oldest *helperSlot
 	for member, slot := range p.slots {
-		if slot.waiting != 0 || (forward && !member.forward) {
+		if slot.waiting != 0 || member.priority() > request.priority() {
 			continue
 		}
-		if oldest == nil || (member.forward && !victim.forward) ||
-			(member.forward == victim.forward && slot.used < oldest.used) {
+		if oldest == nil || member.priority() < victim.priority() ||
+			(member.priority() == victim.priority() && slot.used < oldest.used) {
 			victim, oldest = member, slot
 		}
 	}
@@ -354,7 +371,7 @@ func runHelper[T any](ctx context.Context, source *helperSource, older bool, exc
 		return zero, ErrSourceLost
 	}
 	if err != nil {
-		if source.member.forward || !errors.Is(err, ErrBoundExpired) {
+		if source.member.forward || source.member.protected || !errors.Is(err, ErrBoundExpired) {
 			p.retire(source.member, slot)
 		}
 		return zero, err
@@ -371,6 +388,9 @@ func (source *helperSource) readyChild(ctx context.Context, slot *helperSlot) er
 		return err
 	}
 	slot.child = child
+	if source.member.protected {
+		return child.readyProtected(source.key.ref.NativeID)
+	}
 	if err := child.ready(source.startup, source.key.ref.NativeID, source.member.forward); err != nil {
 		if errors.Is(err, ErrBoundExpired) {
 			return ErrSourceLost

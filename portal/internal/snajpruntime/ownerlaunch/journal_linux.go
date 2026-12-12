@@ -1,0 +1,286 @@
+package ownerlaunch
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"golang.org/x/sys/unix"
+)
+
+const maxWriterDescriptors = 256
+
+var errJournalCustody = errors.New("original native journal custody is unavailable")
+
+// JournalFileID identifies an open Linux file without giving permission to open it.
+type JournalFileID struct {
+	Device uint64
+	Inode  uint64
+}
+
+// JournalSnapshot binds the open journal and directory to the exact original
+// idle owner, its executable and one committed SV/1 bound.
+type JournalSnapshot struct {
+	Dotdir, Executable string
+	Owner              Owner
+	Directory, Journal JournalFileID
+	Sequence, End      uint64
+	SHA256             string
+}
+
+// JournalPin retains read-only descriptors for one original live source.
+// The caller retains independent authority over the session, worker and
+// supervisor. A pin cannot certify a stopped source.
+type JournalPin struct {
+	mu           sync.Mutex
+	snapshot     JournalSnapshot
+	controlGroup string
+	sessionDir   string
+	directory    *os.File
+	journal      *os.File
+}
+
+// PinJournal acquires a live, idle journal pin without taking control or
+// opening the terminal socket. The paths, original owner and supervisor cgroup
+// must come from the same admitted worker.
+func PinJournal(ctx context.Context, dotdir, executable string, expected Owner, controlGroup string) (*JournalPin, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if verifyOwnerBoot(expected) != nil || !filepath.IsAbs(dotdir) || filepath.Clean(dotdir) != dotdir ||
+		!filepath.IsAbs(executable) || filepath.Clean(executable) != executable ||
+		controlGroup == "/" || !filepath.IsAbs(controlGroup) || filepath.Clean(controlGroup) != controlGroup {
+		return nil, errJournalCustody
+	}
+	sessionDir := filepath.Join(dotdir, "sessions", expected.SessionID)
+	dir, err := openPrivateDir(sessionDir)
+	if err != nil {
+		return nil, errJournalCustody
+	}
+	fd, err := unix.Openat(int(dir.Fd()), "journal.bin", unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		dir.Close()
+		return nil, errJournalCustody
+	}
+	pin := &JournalPin{
+		sessionDir: sessionDir, controlGroup: controlGroup, directory: dir,
+		journal:  os.NewFile(uintptr(fd), "native journal"),
+		snapshot: JournalSnapshot{Dotdir: dotdir, Executable: executable, Owner: expected},
+	}
+	snapshot := &pin.snapshot
+	snapshot.Directory, err = privateJournalFD(dir, unix.S_IFDIR)
+	if err == nil {
+		snapshot.Journal, err = privateJournalFD(pin.journal, unix.S_IFREG)
+	}
+	if err != nil {
+		pin.Close()
+		return nil, errJournalCustody
+	}
+	state, err := pin.observe(ctx)
+	if err != nil {
+		pin.Close()
+		return nil, err
+	}
+	snapshot.Sequence, snapshot.End, snapshot.SHA256 = state.Sequence, state.End, state.SHA256
+	return pin, nil
+}
+
+// Snapshot returns the coordinates frozen by PinJournal. Recheck establishes
+// whether they still describe the admitted live source.
+func (pin *JournalPin) Snapshot() (JournalSnapshot, error) {
+	if pin == nil {
+		return JournalSnapshot{}, errJournalCustody
+	}
+	pin.mu.Lock()
+	defer pin.mu.Unlock()
+	if pin.directory == nil {
+		return JournalSnapshot{}, errJournalCustody
+	}
+	return pin.snapshot, nil
+}
+
+// Recheck repeats the passive writer and name join at the exact same idle bound.
+// Keep the pin and the caller's authority through publication.
+func (pin *JournalPin) Recheck(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	pin.mu.Lock()
+	defer pin.mu.Unlock()
+	if pin.directory == nil {
+		return errJournalCustody
+	}
+	state, err := pin.observe(ctx)
+	if err != nil {
+		return err
+	}
+	want := pin.snapshot
+	if state.Sequence != want.Sequence || state.End != want.End || state.SHA256 != want.SHA256 {
+		return errJournalCustody
+	}
+	return nil
+}
+
+// Close releases both descriptors. It is safe to call again.
+func (pin *JournalPin) Close() {
+	pin.mu.Lock()
+	defer pin.mu.Unlock()
+	if pin.directory != nil {
+		pin.journal.Close()
+		pin.directory.Close()
+		pin.directory = nil
+		pin.journal = nil
+	}
+}
+
+func (pin *JournalPin) observe(ctx context.Context) (sessionview.State, error) {
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return sessionview.State{}, err
+	}
+	want := pin.snapshot
+	if verifyOwnerBoot(want.Owner) != nil || !pin.currentNames() {
+		return sessionview.State{}, errJournalCustody
+	}
+	client, peer, err := sessionview.DialWithPeer(ctx, filepath.Join(pin.sessionDir, "view.sock"),
+		sessionview.Identity{SessionID: want.Owner.SessionID, InstanceID: want.Owner.InstanceID})
+	if err != nil {
+		return sessionview.State{}, journalRefusal(ctx)
+	}
+	defer client.Close()
+	if peer.PID != want.Owner.PID || !pin.currentWriter(ctx) {
+		return sessionview.State{}, journalRefusal(ctx)
+	}
+	state, err := client.NextState(ctx)
+	if err != nil || state.Active || state.Sequence == 0 || state.End == 0 ||
+		!pin.currentWriter(ctx) || !pin.currentNames() {
+		return sessionview.State{}, journalRefusal(ctx)
+	}
+	stat, err := pin.journal.Stat()
+	if err != nil || stat.Size() < int64(state.End) {
+		return sessionview.State{}, errJournalCustody
+	}
+	if err := ctx.Err(); err != nil {
+		return sessionview.State{}, err
+	}
+	return state, nil
+}
+
+func journalRefusal(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return errJournalCustody
+}
+
+func (pin *JournalPin) currentNames() bool {
+	var directory, journal unix.Stat_t
+	return unix.Lstat(pin.sessionDir, &directory) == nil &&
+		privateJournalStat(&directory, unix.S_IFDIR) &&
+		journalFileID(&directory) == pin.snapshot.Directory &&
+		unix.Fstatat(int(pin.directory.Fd()), "journal.bin", &journal, unix.AT_SYMLINK_NOFOLLOW) == nil &&
+		privateJournalStat(&journal, unix.S_IFREG) &&
+		journalFileID(&journal) == pin.snapshot.Journal
+}
+
+func privateJournalFD(file *os.File, kind uint32) (JournalFileID, error) {
+	var stat unix.Stat_t
+	if unix.Fstat(int(file.Fd()), &stat) != nil || !privateJournalStat(&stat, kind) || stat.Ino == 0 {
+		return JournalFileID{}, errJournalCustody
+	}
+	return journalFileID(&stat), nil
+}
+
+func privateJournalStat(stat *unix.Stat_t, kind uint32) bool {
+	return stat.Mode&unix.S_IFMT == kind && stat.Uid == uint32(os.Geteuid()) && stat.Mode&0o077 == 0
+}
+
+func journalFileID(stat *unix.Stat_t) JournalFileID {
+	return JournalFileID{Device: uint64(stat.Dev), Inode: stat.Ino}
+}
+
+func (pin *JournalPin) currentWriter(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	want := pin.snapshot
+	proc, err := os.Open(fmt.Sprintf("/proc/%d", want.Owner.PID))
+	if err != nil {
+		return false
+	}
+	defer proc.Close()
+	group, err := workerCgroup(want.Owner.PID)
+	return err == nil && group == pin.controlGroup && hasWriterDescriptors(ctx, proc, want.Directory, want.Journal) &&
+		verifyLiveWriter(pin.sessionDir, want.Executable, want.Owner) == nil
+}
+
+func hasWriterDescriptors(ctx context.Context, proc *os.File, directory, journal JournalFileID) bool {
+	procFD := int(proc.Fd())
+	fd, err := unix.Openat(procFD, "fd", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return false
+	}
+	fds := os.NewFile(uintptr(fd), "native writer descriptors")
+	defer fds.Close()
+	names, err := fds.Readdirnames(maxWriterDescriptors + 1)
+	if (err != nil && err != io.EOF) || len(names) > maxWriterDescriptors {
+		return false
+	}
+	var directories, journals int
+	for _, name := range names {
+		if ctx.Err() != nil {
+			return false
+		}
+		path := "fd/" + name
+		var stat unix.Stat_t
+		if err := unix.Fstatat(procFD, path, &stat, 0); err != nil {
+			return false
+		}
+		switch journalFileID(&stat) {
+		case directory:
+			if stat.Mode&unix.S_IFMT == unix.S_IFDIR {
+				directories++
+			}
+		case journal:
+			flags, ok := writerDescriptorFlags(procFD, name)
+			if !ok || unix.Fstatat(procFD, path, &stat, 0) != nil || journalFileID(&stat) != journal {
+				return false
+			}
+			if stat.Mode&unix.S_IFMT == unix.S_IFREG && flags&unix.O_PATH == 0 &&
+				(flags&unix.O_ACCMODE == unix.O_RDWR || flags&unix.O_ACCMODE == unix.O_WRONLY) {
+				journals++
+			}
+		}
+	}
+	return directories == 1 && journals == 1
+}
+
+func writerDescriptorFlags(procFD int, name string) (uint64, bool) {
+	const infoLimit = 4096
+	fd, err := unix.Openat(procFD, "fdinfo/"+name, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return 0, false
+	}
+	info := os.NewFile(uintptr(fd), "native writer descriptor metadata")
+	defer info.Close()
+	data, err := io.ReadAll(io.LimitReader(info, infoLimit+1))
+	if err != nil || len(data) > infoLimit {
+		return 0, false
+	}
+	for line := range strings.SplitSeq(string(data), "\n") {
+		if value, ok := strings.CutPrefix(line, "flags:"); ok {
+			flags, err := strconv.ParseUint(strings.TrimSpace(value), 8, 64)
+			return flags, err == nil
+		}
+	}
+	return 0, false
+}
