@@ -81,11 +81,17 @@ func Probe(ctx context.Context, socketPath, sessionID string) (Identity, PeerIde
 
 // Dial requires both the retained native session ID and live owner instance.
 func Dial(ctx context.Context, socketPath string, expected Identity) (*Client, error) {
-	if !lowerHex(expected.InstanceID, 32) {
-		return nil, ErrIdentity
-	}
-	client, _, err := connect(ctx, socketPath, expected)
+	client, _, err := DialWithPeer(ctx, socketPath, expected)
 	return client, err
+}
+
+// DialWithPeer returns the kernel credentials of the connection that supplied
+// the exact hello. The caller owns the connection and any process verification.
+func DialWithPeer(ctx context.Context, socketPath string, expected Identity) (*Client, PeerIdentity, error) {
+	if !lowerHex(expected.InstanceID, 32) {
+		return nil, PeerIdentity{}, ErrIdentity
+	}
+	return connect(ctx, socketPath, expected)
 }
 
 func connect(ctx context.Context, socketPath string, expected Identity) (*Client, PeerIdentity, error) {

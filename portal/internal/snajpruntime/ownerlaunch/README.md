@@ -26,6 +26,13 @@ instance and the kernel boot, PID, and process start identity. A successful
 return identifies that incarnation at the time of observation. The caller
 checks freshness again before using it.
 
+`ObserveState` takes the admitted dotdir, selected executable, and exact
+retained owner. It checks the kernel peer from the SV/1 connection that
+supplies the state and checks the process start, executable and native writer
+lock around the read. It works during CLI attachment. One call uses one
+Unix connection, one hello and one state under a one-second deadline.
+The history reader still verifies the advertised journal prefix.
+
 `ErrOccupied` means that launch admission found an existing worker or another
 launch on the same dotdir. Pre-exec errors leave the request unstarted.
 `ErrUncertain` means the frontend started, so it may have created or resumed

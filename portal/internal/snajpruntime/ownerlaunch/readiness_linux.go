@@ -21,6 +21,62 @@ import (
 // VerifyDetached checks an already-identified native owner without acquiring a
 // controller or starting a process. It never adopts a different live owner.
 func VerifyDetached(ctx context.Context, dotdir, executable string, expected Owner) error {
+	if err := verifyOwnerBoot(expected); err != nil {
+		return err
+	}
+	observed, attached, err := observe(ctx, filepath.Join(dotdir, "sessions"), expected.SessionID, expected.BootID)
+	if err != nil {
+		return err
+	}
+	if observed != expected || attached {
+		return errors.New("native owner does not match the detached launch witness")
+	}
+	return observed.verifyExecutable(executable)
+}
+
+// ObserveState reads one state from the admitted owner, including while its
+// CLI is attached. The caller owns admission of the dotdir and executable.
+func ObserveState(ctx context.Context, dotdir, executable string, expected Owner) (sessionview.State, error) {
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return sessionview.State{}, err
+	}
+	if err := verifyOwnerBoot(expected); err != nil {
+		return sessionview.State{}, err
+	}
+	if !filepath.IsAbs(dotdir) || filepath.Clean(dotdir) != dotdir ||
+		!filepath.IsAbs(executable) || filepath.Clean(executable) != executable {
+		return sessionview.State{}, errors.New("native observation requires clean absolute paths")
+	}
+	sessionDir := filepath.Join(dotdir, "sessions", expected.SessionID)
+	client, peer, err := sessionview.DialWithPeer(ctx, filepath.Join(sessionDir, "view.sock"),
+		sessionview.Identity{SessionID: expected.SessionID, InstanceID: expected.InstanceID})
+	if err != nil {
+		return sessionview.State{}, err
+	}
+	defer client.Close()
+	if peer.PID != expected.PID {
+		return sessionview.State{}, fmt.Errorf("%w: native view peer PID changed", sessionview.ErrIdentity)
+	}
+	if err := verifyLiveWriter(sessionDir, executable, expected); err != nil {
+		return sessionview.State{}, err
+	}
+	state, err := client.NextState(ctx)
+	if err != nil {
+		return sessionview.State{}, err
+	}
+	// The owner must still hold the writer lock after supplying the state.
+	if err := verifyLiveWriter(sessionDir, executable, expected); err != nil {
+		return sessionview.State{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return sessionview.State{}, err
+	}
+	return state, nil
+}
+
+func verifyOwnerBoot(expected Owner) error {
 	if !nativeID(expected.SessionID) || !nativeID(expected.InstanceID) ||
 		expected.PID <= 0 || expected.StartTicks == 0 || expected.BootID == "" {
 		return errors.New("native owner reconciliation requires a complete identity")
@@ -32,14 +88,28 @@ func VerifyDetached(ctx context.Context, dotdir, executable string, expected Own
 	if boot != expected.BootID {
 		return errors.New("native owner boot identity changed")
 	}
-	observed, attached, err := observe(ctx, filepath.Join(dotdir, "sessions"), expected.SessionID, boot)
+	return nil
+}
+
+func verifyLiveWriter(sessionDir, executable string, expected Owner) error {
+	writer, err := writerPID(sessionDir)
 	if err != nil {
 		return err
 	}
-	if observed != expected || attached {
-		return errors.New("native owner does not match the detached launch witness")
+	if writer != expected.PID {
+		return fmt.Errorf("%w: snajpagent socket owner is not the native writer", sessionview.ErrIdentity)
 	}
-	return observed.verifyExecutable(executable)
+	if err := expected.verifyExecutable(executable); err != nil {
+		return fmt.Errorf("%w: %w", sessionview.ErrIdentity, err)
+	}
+	_, start, err := identifyProcess(expected.PID)
+	if err != nil {
+		return err
+	}
+	if start != expected.StartTicks {
+		return fmt.Errorf("%w: native owner process start changed", sessionview.ErrIdentity)
+	}
+	return nil
 }
 
 func currentBootID() (string, error) {
