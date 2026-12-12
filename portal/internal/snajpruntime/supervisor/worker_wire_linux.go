@@ -9,12 +9,15 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 )
 
 const (
-	WorkerWireVersion    = 1
-	WorkerWireLimit      = 4096
-	WorkerWireLaunchWait = 18 * time.Second
+	WorkerWireVersion       = 1
+	MemberWorkerWireVersion = 2
+	WorkerWireLimit         = 4096
+	WorkerWireLaunchWait    = 18 * time.Second
 )
 
 type WorkerOperation string
@@ -51,13 +54,30 @@ func (h WorkerHostRef) valid() bool {
 
 // WorkerRequestRef names one frozen worker request within an admitted host.
 type WorkerRequestRef struct {
-	Member    string `json:"member"`
-	RequestID string `json:"request_id"`
-	Digest    string `json:"digest"`
+	Member            string `json:"member"`
+	RequestID         string `json:"request_id"`
+	Digest            string `json:"digest"`
+	AddID             string `json:"add_id,omitempty"`
+	MemberIncarnation string `json:"member_incarnation,omitempty"`
 }
 
-func (r WorkerRequestRef) valid() bool {
-	return r.Member == "lead" && idPattern.MatchString(r.RequestID) && digestPattern.MatchString(r.Digest)
+func (r WorkerRequestRef) valid(version int) bool {
+	if !idPattern.MatchString(r.RequestID) || !digestPattern.MatchString(r.Digest) {
+		return false
+	}
+	switch version {
+	case WorkerWireVersion:
+		return r.Member == "lead" && r.AddID == "" && r.MemberIncarnation == ""
+	case MemberWorkerWireVersion:
+		return reservedMember(r.Member, r.AddID, r.MemberIncarnation)
+	default:
+		return false
+	}
+}
+
+func reservedMember(member, addID, incarnation string) bool {
+	return member != "lead" && memberName.MatchString(member) &&
+		idPattern.MatchString(addID) && digestPattern.MatchString(incarnation)
 }
 
 type WorkerWireRequest struct {
@@ -75,8 +95,9 @@ func (r WorkerWireRequest) Encode() ([]byte, error) {
 }
 
 func (r WorkerWireRequest) valid() bool {
-	return r.Version == WorkerWireVersion && r.Host.valid() && r.Worker.valid() &&
-		(r.Operation == WorkerWireStart || r.Operation == WorkerWireResume || r.Operation == WorkerWireInspect)
+	return r.Host.valid() && r.Worker.valid(r.Version) &&
+		(r.Operation == WorkerWireStart || r.Operation == WorkerWireInspect ||
+			r.Version == WorkerWireVersion && r.Operation == WorkerWireResume)
 }
 
 type WorkerOutcome string
@@ -107,7 +128,8 @@ func DecodeWorkerReply(data []byte, request WorkerWireRequest) (WorkerWireReply,
 
 func (r WorkerWireReply) valid() bool {
 	if r.Receipt != nil {
-		if r.Receipt.RequestID != r.Request.Worker.RequestID {
+		if r.Receipt.RequestID != r.Request.Worker.RequestID ||
+			(r.Request.Version == MemberWorkerWireVersion && r.Receipt.PreviousOwner != (ownerlaunch.Owner{})) {
 			return false
 		}
 		switch r.Receipt.State {
