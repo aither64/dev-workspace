@@ -114,7 +114,7 @@ func (c *Client) awaitReceipt(ctx context.Context, id string, turn turnExpectati
 		return unknown, err
 	}
 	defer c.mu.Unlock()
-	if c.pendingID != id || c.pendingTurn != turn {
+	if c.pendingID != id || c.pendingTurn != turn || c.pendingPause.RequestID != "" {
 		return unknown, ErrInvalidInput
 	}
 	if c.terminal.Status == "" {
@@ -152,16 +152,10 @@ func (c *Client) lookupReceipt(ctx context.Context, id string, turn turnExpectat
 		return unknown, err
 	}
 	defer done()
-	if !c.Supports("receipts") || (turn.operation != "" && !c.Supports(string(turn.operation))) {
+	if turn.operation != "" && !c.Supports(string(turn.operation)) {
 		return unknown, ErrUnsupported
 	}
-	if c.pendingID != "" {
-		return unknown, ErrPendingReceipt
-	}
-	if err := c.send(ctx, map[string]any{"type": "receipt", "id": id}); err != nil {
-		return unknown, err
-	}
-	reply, err := c.expect(ctx, "result", id)
+	reply, err := c.lookupResult(ctx, id)
 	if err != nil {
 		return unknown, err
 	}
@@ -172,9 +166,34 @@ func (c *Client) lookupReceipt(ctx context.Context, id string, turn turnExpectat
 	return receipt, nil
 }
 
+// lookupResult runs with the client operation lock and request deadline held.
+func (c *Client) lookupResult(ctx context.Context, id string) (message, error) {
+	if !c.Supports("receipts") {
+		return nil, ErrUnsupported
+	}
+	if c.pendingID != "" {
+		return nil, ErrPendingReceipt
+	}
+	if err := c.send(ctx, map[string]any{"type": "receipt", "id": id}); err != nil {
+		return nil, err
+	}
+	return c.expect(ctx, "result", id)
+}
+
 func (c *Client) retainTerminal(reply message) error {
 	if c.pendingID == "" || c.terminal.Status != "" {
 		return ErrProtocol
+	}
+	if c.pendingPause.RequestID != "" {
+		if c.terminalPause.Status != "" {
+			return ErrProtocol
+		}
+		receipt, err := decodeGoalPauseReceipt(reply, c.pendingPause, false)
+		if err != nil || receipt.Status == Pending {
+			return ErrProtocol
+		}
+		c.terminalPause = receipt
+		return nil
 	}
 	receipt, err := decodeReceipt(reply, c.pendingID, c.pendingTurn, false)
 	if err != nil || (receipt.Status == Unknown && c.pendingTurn == (turnExpectation{})) || receipt.Status == Pending {
