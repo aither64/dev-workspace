@@ -54,6 +54,7 @@ type WorkerScope struct {
 	Executable        string
 	AuthDirectory     string
 	Environment       []string
+	managedNew        bool
 }
 
 // WorkerRequest binds a member and native settings to a durable operation ID.
@@ -71,6 +72,7 @@ type WorkerRequest struct {
 	PreviousRequestID string       `json:"previous_request_id,omitempty"`
 	AddID             string       `json:"add_id,omitempty"`
 	MemberIncarnation string       `json:"member_incarnation,omitempty"`
+	ManagedNewV1      string       `json:"managed_new_v1,omitempty"`
 }
 
 // WorkerReceipt describes the retained attempt, rather than current liveness.
@@ -84,6 +86,8 @@ type WorkerReceipt struct {
 
 // InspectWorker reads this invocation's current member receipt without
 // creating directories, probing native sockets, or repairing any record.
+// For managed Ready this is diagnostic only. Use wire Inspect to verify
+// durable publication by the original supervisor.
 func InspectWorker(scope WorkerScope, member string) (WorkerReceipt, error) {
 	record, err := inspectWorkerAttempt(scope, member)
 	return record.receipt(), err
@@ -101,8 +105,9 @@ func inspectWorkerAttempt(scope WorkerScope, member string) (workerAttempt, erro
 	return readWorkerAttempt(directory, binding, member)
 }
 
-// LaunchWorker is the explicit admitted worker operation. A retry of the same
-// request can only return or reconcile that request. It cannot exec again.
+// LaunchWorker is the explicit admitted worker operation.
+// A legacy retry can return or reconcile the original request. Managed
+// recovery uses wire Inspect. Neither path launches a second worker.
 func LaunchWorker(ctx context.Context, scope WorkerScope, request WorkerRequest) (WorkerReceipt, error) {
 	return launchWorker(ctx, scope, request, ownerlaunch.Launch, ownerlaunch.VerifyDetached)
 }
@@ -118,6 +123,9 @@ func launchWorker(ctx context.Context, scope WorkerScope, request WorkerRequest,
 	}
 	if err := request.validate(binding.Descriptor.Workspace); err != nil {
 		return WorkerReceipt{}, err
+	}
+	if !scope.permitsLaunchMode(request) {
+		return WorkerReceipt{}, ErrIdentity
 	}
 	current := scope.Host
 	current.PID = os.Getpid()
@@ -151,12 +159,18 @@ func launchWorker(ctx context.Context, scope WorkerScope, request WorkerRequest,
 		if existing.Request != request {
 			return existing.receipt(), ErrWorkerConflict
 		}
+		if existing.Request.ManagedNewV1 != "" {
+			return existing.receipt(), ErrWorkerHeld
+		}
 		return replayWorker(ctx, directory, dotdir, &existing, verify)
 	}
 	if errors.Is(err, os.ErrNotExist) && request.Action != WorkerStart {
 		return WorkerReceipt{}, ErrWorkerConflict
 	}
 	if err == nil {
+		if existing.Request.ManagedNewV1 != "" || request.ManagedNewV1 != "" {
+			return existing.receipt(), ErrWorkerHeld
+		}
 		if existing.State != WorkerReady {
 			return existing.receipt(), ErrWorkerHeld
 		}
@@ -192,7 +206,7 @@ func launchWorker(ctx context.Context, scope WorkerScope, request WorkerRequest,
 	}
 	record := workerAttempt{Schema: 1, Binding: binding, Request: request, State: WorkerPending,
 		PreviousOwner: existing.Owner}
-	if err := writeWorkerAttempt(directory, record); err != nil {
+	if err := writeWorkerAttempt(directory, record, syncWorkerDirectory); err != nil {
 		return record.receipt(), fmt.Errorf("%w: persist worker launch intent: %w", ErrWorkerHeld, err)
 	}
 	if err := writeNewWorkerConfig(frozen, config); err != nil {
@@ -201,11 +215,17 @@ func launchWorker(ctx context.Context, scope WorkerScope, request WorkerRequest,
 	if err := ctx.Err(); err != nil {
 		return finishWorker(directory, &record, WorkerRefused, err)
 	}
-	owner, err := start(ctx, ownerlaunch.Request{
+	native := ownerlaunch.Request{
 		Executable: binding.Executable, WorkingDirectory: request.WorkingDirectory,
 		Dotdir: dotdir, ConfigPath: frozen, AuthDirectory: binding.AuthDirectory,
 		Environment: scope.Environment, Name: request.Name, SessionID: request.SessionID,
-	})
+	}
+	if request.ManagedNewV1 != "" {
+		native.ManagedNewV1 = request.ManagedNewV1
+		native.ConfigDigest = request.ConfigDigest
+		native.Cgroup = binding.ControlGroup
+	}
+	owner, err := start(ctx, native)
 	record.Owner = owner
 	if errors.Is(err, ownerlaunch.ErrUncertain) {
 		return finishWorker(directory, &record, WorkerUnknown, err)
@@ -241,8 +261,12 @@ func replayWorker(ctx context.Context, directory, dotdir string, record *workerA
 }
 
 func finishWorker(directory string, record *workerAttempt, state WorkerState, cause error) (WorkerReceipt, error) {
+	return finishWorkerWithSync(directory, record, state, cause, syncWorkerDirectory)
+}
+
+func finishWorkerWithSync(directory string, record *workerAttempt, state WorkerState, cause error, syncDir func(string) error) (WorkerReceipt, error) {
 	record.State = state
-	if err := writeWorkerAttempt(directory, *record); err != nil {
+	if err := writeWorkerAttempt(directory, *record, syncDir); err != nil {
 		record.State = WorkerUnknown
 		return record.receipt(), fmt.Errorf("%w: persist worker launch outcome: %w", ErrWorkerHeld, err)
 	}
@@ -250,6 +274,15 @@ func finishWorker(directory string, record *workerAttempt, state WorkerState, ca
 		return record.receipt(), fmt.Errorf("%w: %w", ErrWorkerHeld, cause)
 	}
 	return record.receipt(), nil
+}
+
+func (s WorkerScope) permitsLaunchMode(request WorkerRequest) bool {
+	if request.ManagedNewV1 != "" {
+		return s.managedNew && s.AuthDirectory != "" &&
+			s.Executable == filepath.Join(s.Host.Descriptor.AppStorePath, "bin", "snajpagent") &&
+			s.Host.ControlGroup != "/" && validPath(s.Host.ControlGroup)
+	}
+	return !s.managedNew || request.Member != "lead" || request.Action != WorkerStart
 }
 
 func (s WorkerScope) binding() (workerBinding, error) {
@@ -313,6 +346,9 @@ func (r WorkerRequest) validate(workspace string) error {
 	relative, pathErr := filepath.Rel(workspace, r.WorkingDirectory)
 	if !idPattern.MatchString(r.ID) || !memberName.MatchString(r.Member) || !digestPattern.MatchString(r.ConfigDigest) ||
 		!validPath(r.WorkingDirectory) || pathErr != nil || relative == ".." || strings.HasPrefix(relative, "../") {
+		return ErrIdentity
+	}
+	if r.ManagedNewV1 != "" && (r.Member != "lead" || r.Action != WorkerStart || !digestPattern.MatchString(r.ManagedNewV1)) {
 		return ErrIdentity
 	}
 	if r.Member == "lead" {

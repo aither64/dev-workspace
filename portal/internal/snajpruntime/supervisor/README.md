@@ -55,7 +55,7 @@ SHA-256 of the prepared config. A start supplies a native session name. A
 resume supplies the current ready request UUID and its exact native session
 ID and working directory. The operation takes a nonblocking member lock,
 persists the pending receipt, then writes a request-specific config snapshot.
-It waits for both durable writes before invoking the public native CLI. The
+It waits for both durable writes before launching the native frontend. The
 receipt retains the launch scope and a digest of the child environment. The
 raw environment stays in memory. A resume keeps the prior owner identity in
 its receipt and must produce a new instance of the same native session.
@@ -63,9 +63,9 @@ its receipt and must produce a new instance of the same native session.
 `InspectWorker` reads one bounded atomic receipt for one member. It performs
 no directory scan, native connection, process launch or state repair. A ready
 receipt records the owner observed at launch and can outlive that owner.
-Calling `LaunchWorker` again with the same UUID and inputs can return that
-receipt or reconcile an unknown launch by verifying the complete original
-detached owner identity. It cannot exec again. An interrupted pending attempt,
+For legacy requests, calling `LaunchWorker` again with the same UUID and
+inputs can return that receipt or reconcile an unknown launch by verifying
+the complete original detached owner identity. It cannot exec again. An interrupted pending attempt,
 a refusal, or an unknown attempt without that witness stays held. A different
 request cannot replace a held attempt. A later host invocation needs a
 separate retained-state transfer contract before adopting these receipts.
@@ -80,6 +80,13 @@ supervisor selects `APP/bin/snajpagent` and the bootstrap's tool environment.
 Only the legacy observe exchange is available without the trusted auth flag.
 The candidate package must supply the fixed native executable before enabling
 worker operations.
+
+A selected application may qualify the private managed New entry with
+`share/dev-workspace/snajpagent-managed-new.json` containing
+`{"schema":1,"managed_new_contract":1}`. The fresh v1 lead request binds
+the initial input commitment along with the config digest. The supervisor
+uses the private FD 3 startup report on this path. Legacy start and resume
+use the public CLI.
 
 The controller first admits the lead request and publishes its canonical
 schema-1 JSON under `members/lead/requests/<worker UUID>.json`, mode `0600`.
@@ -100,8 +107,15 @@ an optional exact receipt, then closes the connection. The observe frame and
 reply remain unchanged.
 
 A successful mutation returns `found` with a `ready` receipt. An inspect
-returns `found` for any exact retained receipt state. It reports `held` while
-the member writer can still be syncing an outcome. Other outcomes are
+can return `found` for any exact retained receipt state. For managed New
+after a Start, recovery uses Inspect only. A managed Ready receipt requires
+the same supervisor invocation's exact in-memory stage and receipt witness,
+published after the Ready directory sync succeeds. A failed sync, a successor
+supervisor or a mismatch leaves the receipt held. Inspection never repairs
+the files or retries the launch.
+
+Inspect reports `held` while the member writer can still be syncing an
+outcome. Other outcomes are
 `missing` (inspect only), `held`, `conflict` and `rejected`. After a lost
 mutation reply, use a separate exact inspect. An absent receipt does not
 settle an interrupted effect. The admitted operation is supervisor-owned

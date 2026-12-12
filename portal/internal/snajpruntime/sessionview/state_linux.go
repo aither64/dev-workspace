@@ -28,6 +28,8 @@ type State struct {
 	// ActiveGoals is present when the owner advertises GoalPauseCapability.
 	// Its zero value has no owner and carries no goal observation.
 	ActiveGoals ActiveGoals
+	// ManagedNewOffV1 attests that the original managed New policy is in effect.
+	ManagedNewOffV1 bool
 }
 
 // NextState returns the latest unread observation or waits for the owner to
@@ -74,6 +76,16 @@ func decodeState(reply message, previous State, goalOwner Identity, selectPrimar
 		!inner.read("model", &state.Model) || !inner.read("effort", &state.Effort) ||
 		!inner.read("service_tier", &state.ServiceTier) {
 		return State{}, protocolField("state")
+	}
+	if _, present := inner["managed_new_off_v1"]; present {
+		var policy uint8
+		if !inner.read("managed_new_off_v1", &policy) || policy != 1 {
+			return State{}, protocolField("managed New policy")
+		}
+		state.ManagedNewOffV1 = true
+	}
+	if previous.Schema != 0 && state.ManagedNewOffV1 != previous.ManagedNewOffV1 {
+		return State{}, protocolField("managed New policy changed")
 	}
 	if !validJournalBoundary(state.Sequence, state.End, state.SHA256) {
 		return State{}, protocolField("journal boundary")

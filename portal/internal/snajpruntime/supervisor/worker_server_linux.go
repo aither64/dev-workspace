@@ -19,6 +19,13 @@ type workerServer struct {
 	// Odd while a mutation owns the shared worker writer. Passive inspection
 	// never takes this slot or the durable member lock.
 	mutation atomic.Uint64
+	// Only the original invocation can witness a synced managed lead Ready.
+	managedReady atomic.Pointer[managedReadyWitness]
+}
+
+type managedReadyWitness struct {
+	ref     WorkerRequestRef
+	receipt WorkerReceipt
 }
 
 func (s *workerServer) handle(ctx context.Context, wire WorkerWireRequest) WorkerWireReply {
@@ -35,11 +42,15 @@ func (s *workerServer) handle(ctx context.Context, wire WorkerWireRequest) Worke
 	if err != nil {
 		return reply
 	}
+	if request.ManagedNewV1 != "" && !s.scope.permitsLaunchMode(request) {
+		return reply
+	}
 	if wire.Operation == WorkerWireInspect {
 		reply.Receipt, reply.Outcome = s.inspect(ctx, wire, request)
 		return reply
 	}
-	if (wire.Operation == WorkerWireStart && request.Action != WorkerStart) ||
+	if !s.scope.permitsLaunchMode(request) ||
+		(wire.Operation == WorkerWireStart && request.Action != WorkerStart) ||
 		(wire.Operation == WorkerWireResume && request.Action != WorkerResume) {
 		return reply
 	}
@@ -54,8 +65,9 @@ func (s *workerServer) handle(ctx context.Context, wire WorkerWireRequest) Worke
 		if s.admitMember(ctx, s.scope.Host, wire, request) != nil || ctx.Err() != nil {
 			return reply
 		}
-		// Once an attempt exists, v2 recovery is passive. Do not enter the
-		// launcher's lead retry path, even for an exact repeated start.
+	}
+	if member || request.ManagedNewV1 != "" {
+		// Existing v2 member and managed New attempts are Inspect-only.
 		_, outcome := s.lookup(request)
 		switch outcome {
 		case WorkerMissing:
@@ -74,6 +86,10 @@ func (s *workerServer) handle(ctx context.Context, wire WorkerWireRequest) Worke
 	receipt, err := s.launch(ctx, s.scope, request)
 	switch {
 	case err == nil:
+		if request.ManagedNewV1 != "" && receipt.State == WorkerReady {
+			// A successful managed launch has already synced the Ready directory.
+			s.managedReady.Store(&managedReadyWitness{ref: wire.Worker, receipt: receipt})
+		}
 		reply.Receipt, reply.Outcome = &receipt, WorkerFound
 	case errors.Is(err, ErrWorkerHeld):
 		reply.Outcome = WorkerHeld
@@ -96,6 +112,12 @@ func (s *workerServer) inspect(ctx context.Context, wire WorkerWireRequest, requ
 		return nil, WorkerRejected
 	}
 	receipt, outcome := s.lookup(request)
+	if request.ManagedNewV1 != "" && receipt != nil && receipt.State == WorkerReady {
+		witness := s.managedReady.Load()
+		if witness == nil || witness.ref != wire.Worker || witness.receipt != *receipt {
+			return nil, WorkerHeld
+		}
+	}
 	if s.mutation.Load() != generation {
 		// Publication of the observed receipt may overlap a directory sync.
 		return nil, WorkerHeld

@@ -235,3 +235,37 @@ func waitFor(t *testing.T, ready func() bool) {
 	}
 	t.Fatal("supervisor fixture did not reach expected state")
 }
+
+func TestManagedNewMarkerRefusesUnqualifiedFile(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "share", "dev-workspace", "snajpagent-managed-new.json")
+	if got, err := readManagedNewMarker(root); err != nil || got {
+		t.Fatalf("unmarked app = %v, %v", got, err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const exact = `{"schema":1,"managed_new_contract":1}`
+	if err := os.WriteFile(path, []byte(exact+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := readManagedNewMarker(root); err == nil || got {
+		t.Fatalf("writable marker = %v, %v", got, err)
+	}
+	if err := os.Chmod(path, 0444); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := readManagedNewMarker(root); os.Geteuid() == 0 && (err != nil || !got) ||
+		os.Geteuid() != 0 && (err == nil || got) {
+		t.Fatalf("read-only marker with UID %d = %v, %v", os.Geteuid(), got, err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(root, "elsewhere"), path); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := readManagedNewMarker(root); err == nil || got {
+		t.Fatalf("symlink marker = %v, %v", got, err)
+	}
+}

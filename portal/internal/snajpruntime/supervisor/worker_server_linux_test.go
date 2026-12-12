@@ -417,3 +417,226 @@ func TestWorkerWireMemberReservedStartAndPassiveRecovery(t *testing.T) {
 		t.Fatalf("member exchange changed lead bytes or repeated the native start: %v", err)
 	}
 }
+
+func TestManagedNewWorkerAttemptIsInspectOnly(t *testing.T) {
+	for _, outcome := range []WorkerState{WorkerReady, WorkerUnknown} {
+		t.Run(string(outcome), func(t *testing.T) {
+			scope, request, member := workerFixture(t)
+			if scope.Host.ControlGroup == "/" || !validPath(scope.Host.ControlGroup) {
+				t.Skip("requires a non-root cgroup v2")
+			}
+			if err := os.Mkdir(filepath.Join(member, "requests"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			scope.Executable = filepath.Join(scope.Host.Descriptor.AppStorePath, "bin", "snajpagent")
+			legacy := request
+			legacy.ID = laterID
+			legacyRef, err := StageWorker(scope.InstanceDirectory, scope.Host, legacy)
+			if err != nil {
+				t.Fatal(err)
+			}
+			request.ManagedNewV1 = strings.Repeat("a", 64)
+			ref, err := StageWorker(scope.InstanceDirectory, scope.Host, request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if expected, err := LeadStageRef(scope.Host, request); err != nil || expected != ref {
+				t.Fatalf("exact stage not bound: %+v, %v", expected, err)
+			}
+			replaced := request
+			replaced.ManagedNewV1 = strings.Repeat("b", 64)
+			if replacement, err := LeadStageRef(scope.Host, replaced); err != nil || replacement == ref {
+				t.Fatalf("foreign commitment stage = %+v, %v", replacement, err)
+			}
+			owner := workerIdentity(scope)
+			starts := 0
+			server := &workerServer{scope: scope, launch: func(ctx context.Context, runtime WorkerScope, r WorkerRequest) (WorkerReceipt, error) {
+				return launchWorker(ctx, runtime, r, func(_ context.Context, native ownerlaunch.Request) (ownerlaunch.Owner, error) {
+					starts++
+					if native.ManagedNewV1 != request.ManagedNewV1 || native.ConfigDigest != request.ConfigDigest ||
+						native.ConfigPath != configSnapshot(member, request.ID) || native.Cgroup != scope.Host.ControlGroup ||
+						native.Executable != scope.Executable || native.AuthDirectory != scope.AuthDirectory {
+						t.Fatalf("managed launch escaped the authorized scope: %+v", native)
+					}
+					if outcome == WorkerUnknown {
+						return owner, ownerlaunch.ErrUncertain
+					}
+					return owner, nil
+				}, prohibitVerify(t))
+			}}
+			wire := WorkerWireRequest{Version: WorkerWireVersion, Operation: WorkerWireStart, Host: scope.Host.WorkerHost(), Worker: ref}
+			if got := server.handle(t.Context(), wire); got.Outcome != WorkerRejected || starts != 0 {
+				t.Fatalf("unmarked generation issued managed startup: %+v", got)
+			}
+			if _, err := os.Stat(filepath.Join(member, workerRecordName)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("denied startup wrote a record: %v", err)
+			}
+			server.scope.managedNew = true
+			bad := wire
+			bad.Worker = legacyRef
+			if got := server.handle(t.Context(), bad); got.Outcome != WorkerRejected || starts != 0 {
+				t.Fatalf("marked generation downgraded: %+v", got)
+			}
+			bad = wire
+			bad.Host.InvocationID = strings.Repeat("9", 32)
+			if got := server.handle(t.Context(), bad); got.Outcome != WorkerRejected || starts != 0 {
+				t.Fatalf("wrong invocation entered launch: %+v", got)
+			}
+			got := server.handle(t.Context(), wire)
+			if got.Receipt == nil || got.Receipt.State != outcome || got.Receipt.Owner != owner || starts != 1 {
+				t.Fatalf("first managed startup = %+v, %d starts", got, starts)
+			}
+			if got := server.handle(t.Context(), wire); got.Outcome != WorkerHeld || starts != 1 {
+				t.Fatalf("startup replay = %+v, %d starts", got, starts)
+			}
+			wire.Operation = WorkerWireInspect
+			got = server.handle(t.Context(), wire)
+			if got.Outcome != WorkerFound || got.Receipt == nil || got.Receipt.State != outcome || got.Receipt.Owner != owner || starts != 1 {
+				t.Fatalf("inspect advanced startup = %+v, %d starts", got, starts)
+			}
+			if receipt, err := launchWorker(t.Context(), server.scope, request,
+				func(context.Context, ownerlaunch.Request) (ownerlaunch.Owner, error) {
+					t.Fatal("direct managed replay reached launch")
+					return ownerlaunch.Owner{}, nil
+				}, prohibitVerify(t)); !errors.Is(err, ErrWorkerHeld) || receipt.State != outcome {
+				t.Fatalf("direct replay promoted %s to %s, %v", outcome, receipt.State, err)
+			}
+			resume := resumeWorker(request, resumeID, owner)
+			if _, err := launchWorker(t.Context(), server.scope, resume, nil, prohibitVerify(t)); !errors.Is(err, ErrWorkerHeld) {
+				t.Fatalf("managed original allowed ordinary Resume: %v", err)
+			}
+			for _, rejected := range []WorkerRequest{
+				{ID: startID, Member: "lead", Action: WorkerStart, WorkingDirectory: request.WorkingDirectory,
+					ConfigDigest: request.ConfigDigest, Name: "fixture", ManagedNewV1: strings.Repeat("A", 64)},
+				{ID: resumeID, Member: "lead", Action: WorkerResume, WorkingDirectory: request.WorkingDirectory,
+					ConfigDigest: request.ConfigDigest, SessionID: owner.SessionID, PreviousRequestID: startID, ManagedNewV1: request.ManagedNewV1},
+				{ID: startID, Member: "other", Action: WorkerStart, WorkingDirectory: request.WorkingDirectory,
+					ConfigDigest: request.ConfigDigest, Name: "other", AddID: laterID, MemberIncarnation: request.ManagedNewV1,
+					ManagedNewV1: request.ManagedNewV1},
+			} {
+				if err := rejected.validate(scope.Host.Descriptor.Workspace); !errors.Is(err, ErrIdentity) {
+					t.Fatalf("invalid mixed request accepted: %+v, %v", rejected, err)
+				}
+			}
+		})
+	}
+}
+
+func TestManagedNewInspectRequiresSyncedReady(t *testing.T) {
+	for _, mode := range []string{"failed sync", "lost reply"} {
+		t.Run(mode, func(t *testing.T) {
+			fail := mode == "failed sync"
+			scope, request, directory := workerFixture(t)
+			if scope.Host.ControlGroup == "/" || !validPath(scope.Host.ControlGroup) {
+				t.Skip("requires a non-root cgroup v2")
+			}
+			scope.managedNew = true
+			scope.Executable = filepath.Join(scope.Host.Descriptor.AppStorePath, "bin", "snajpagent")
+			request.ManagedNewV1 = strings.Repeat("a", 64)
+			if err := os.Mkdir(filepath.Join(directory, "requests"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			ref, err := StageWorker(scope.InstanceDirectory, scope.Host, request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			binding, err := scope.binding()
+			if err != nil {
+				t.Fatal(err)
+			}
+			owner := workerIdentity(scope)
+			visible := make(chan struct{})
+			release := make(chan struct{})
+			defer func() {
+				select {
+				case <-release:
+				default:
+					close(release)
+				}
+			}()
+			var starts, syncs atomic.Int32
+			server := &workerServer{scope: scope, launch: func(_ context.Context, _ WorkerScope, r WorkerRequest) (WorkerReceipt, error) {
+				starts.Add(1)
+				record := workerAttempt{Schema: 1, Binding: binding, Request: r, Owner: owner}
+				return finishWorkerWithSync(directory, &record, WorkerReady, nil, func(path string) error {
+					syncs.Add(1)
+					close(visible)
+					<-release
+					if fail {
+						return errors.New("fixture directory sync failure")
+					}
+					return syncWorkerDirectory(path)
+				})
+			}}
+			start := WorkerWireRequest{Version: WorkerWireVersion, Host: scope.Host.WorkerHost(), Worker: ref, Operation: WorkerWireStart}
+			inspect := start
+			inspect.Operation = WorkerWireInspect
+			var done chan WorkerWireReply
+			var address string
+			if fail {
+				done = make(chan WorkerWireReply, 1)
+				go func() { done <- server.handle(t.Context(), start) }()
+			} else {
+				address = serveWorkerFixture(t, server)
+				data, err := start.Encode()
+				if err != nil {
+					t.Fatal(err)
+				}
+				exchangeWorkerFixture(t, address, data, true)
+			}
+			select {
+			case <-visible:
+			case <-t.Context().Done():
+				t.Fatal("canceled before Ready publication")
+			case <-time.After(2 * time.Second):
+				t.Fatal("Ready publication did not reach directory sync")
+			}
+			record, err := readWorkerAttempt(directory, binding, request.Member)
+			if err != nil || record.State != WorkerReady || record.Owner != owner {
+				t.Fatalf("Ready rename was not visible before sync: %+v, %v", record, err)
+			}
+			if got := server.handle(t.Context(), inspect); got.Outcome != WorkerHeld || got.Receipt != nil {
+				t.Fatalf("read overlapped publication: %+v", got)
+			}
+			close(release)
+			if fail {
+				reply := <-done
+				if reply.Outcome != WorkerHeld || reply.Receipt == nil || reply.Receipt.State != WorkerUnknown {
+					t.Fatalf("sync failure returned %+v", reply)
+				}
+				if got := server.handle(t.Context(), inspect); got.Outcome != WorkerHeld || got.Receipt != nil {
+					t.Fatalf("failed sync became grant-bearing Ready: %+v", got)
+				}
+			} else {
+				waitFor(t, func() bool { return server.mutation.Load()%2 == 0 })
+				data, err := inspect.Encode()
+				if err != nil {
+					t.Fatal(err)
+				}
+				reply, err := DecodeWorkerReply(exchangeWorkerFixture(t, address, data, false), inspect)
+				if err != nil || reply.Outcome != WorkerFound || reply.Receipt == nil || *reply.Receipt != record.receipt() {
+					t.Fatalf("lost successful reply did not recover: %+v, %v", reply, err)
+				}
+				replacement := &workerServer{scope: scope}
+				if got := replacement.handle(t.Context(), inspect); got.Outcome != WorkerHeld || got.Receipt != nil {
+					t.Fatalf("replacement without a local witness granted Ready: %+v", got)
+				}
+				changed := record
+				changed.Owner.StartTicks++
+				if err := writeWorkerAttempt(directory, changed, syncWorkerDirectory); err != nil {
+					t.Fatal(err)
+				}
+				if got := server.handle(t.Context(), inspect); got.Outcome != WorkerHeld || got.Receipt != nil {
+					t.Fatalf("receipt diverging from the witness granted Ready: %+v", got)
+				}
+				retained, err := readWorkerAttempt(directory, binding, request.Member)
+				if err != nil || retained != changed {
+					t.Fatalf("held Inspect changed the receipt: %v", err)
+				}
+			}
+			if got := server.handle(t.Context(), start); got.Outcome != WorkerHeld || starts.Load() != 1 || syncs.Load() != 1 {
+				t.Fatalf("managed replay became a mutation: %+v, starts=%d syncs=%d", got, starts.Load(), syncs.Load())
+			}
+		})
+	}
+}

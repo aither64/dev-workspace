@@ -112,6 +112,10 @@ func OpenSnajpagentReadyLead(ctx context.Context, scope SnajpagentReceiptScope, 
 		return zero, sessionlaunch.ErrHeld
 	}
 
+	if !matchesSnajpagentLeadCommitment(custody, retained.receipt) {
+		return zero, sessionlaunch.ErrHeld
+	}
+
 	file, err := openRetainedSnajpagentFile(retained.directory, snajpagentInitialInputName(retained.receipt))
 	if err != nil {
 		return zero, sessionlaunch.ErrHeld
@@ -126,6 +130,12 @@ func OpenSnajpagentReadyLead(ctx context.Context, scope SnajpagentReceiptScope, 
 		return zero, sessionlaunch.ErrHeld
 	}
 	return custody, nil
+}
+
+func matchesSnajpagentLeadCommitment(custody sessionlaunch.LeadCustody, receipt snajpagentCreationReceipt) bool {
+	commitment := custody.Spec.Worker.ManagedNewV1
+	initial := receipt.Request.InitialInput
+	return commitment == "" || commitment == planDigest(initial.OperationID+initial.WireSHA256)
 }
 
 type admittedSnajpagentReceipt struct {

@@ -22,6 +22,9 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	if mode := os.Getenv("SNAJP_TEST_MANAGED_FRONTEND"); mode != "" {
+		os.Exit(managedFrontendFixture(mode))
+	}
 	if mode := os.Getenv("SNAJP_OWNERLAUNCH_TEST_FRONTEND"); mode != "" {
 		if len(os.Args) != 7 || os.Args[1] != "--dotdir" || os.Args[3] != "--config" || os.Args[5] != "--name" {
 			os.Exit(90)

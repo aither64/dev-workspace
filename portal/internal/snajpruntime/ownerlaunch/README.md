@@ -16,15 +16,23 @@ native auth directory, shared as one directory across workers. Keep the
 private session directory visible to the authorized CLI and portal adapter,
 including when scratch is mounted separately.
 
-The launcher uses the public `--name` and `--resume` CLI on an ANSI PTY. It
-checks the exact SV/1 session and instance, the classic passive SA/5 status,
-matching Unix peer credentials, and the native writer lock. Before detaching,
-it verifies that the owner came from the launched frontend and is running the
-selected executable. It closes the frontend PTY without sending input and
-waits for the same owner to report detached. `Owner` records the native ID and
-instance and the kernel boot, PID, and process start identity. A successful
-return identifies that incarnation at the time of observation. The caller
-checks freshness again before using it.
+Legacy launches use the public `--name` and `--resume` CLI on an ANSI PTY.
+The launcher checks the exact SV/1 session and instance, the classic passive
+SA/5 status, matching Unix peer credentials, and the native writer lock.
+Before detaching, it verifies that the owner came from the launched frontend
+and is running the selected executable. It closes the frontend PTY without
+sending input and waits for the same owner to report detached. `Owner`
+records the native ID and instance and the kernel boot, PID, and process
+start identity. A successful return identifies that incarnation at the time
+of observation. The caller checks freshness again before using it.
+
+For a qualified managed New package, the supervisor selects the private
+`--internal-managed-new-v1` entry for the original named lead. It passes
+the pinned config byte digest and initial input commitment. FD 3 carries the
+one exact startup READY report and EOF. The frontend stays attached through
+the owner parentage check. The launcher also verifies effective
+`managed_new_off_v1` on the owner connection before and after detaching.
+See the [native session view contract](https://github.com/vpsfreecz/snajpagent/blob/851f73aa/design/session-view.md).
 
 `ObserveState` takes the admitted dotdir, selected executable, and exact
 retained owner. It checks the kernel peer from the SV/1 connection that
@@ -47,10 +55,11 @@ a new attempt requires fresh admission.
 `ErrOccupied` means that launch admission found an existing worker or another
 launch on the same dotdir. Pre-exec errors leave the request unstarted.
 `ErrUncertain` means the frontend started, so it may have created or resumed
-an owner. Retain the original request and the returned identity fields for
-reconciliation. Retry only after resolving the original effects. On failure
-the launcher closes and reaps its frontend while leaving native owner recovery
-to the supervisor.
+an owner. Retain the original request and the returned identity fields.
+For legacy requests, resolve the original effects before retrying. Managed
+New uses exact Inspect on the original supervisor after Start. On failure
+the launcher closes and reaps its frontend while leaving native owner
+recovery to the supervisor.
 
 Verification uses a scoped PTY process test and synthetic terminal status
 frames. The opt-in `TestPinnedNativeLaunchAttachResume` uses the selected

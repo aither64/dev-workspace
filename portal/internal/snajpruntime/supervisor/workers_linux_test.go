@@ -248,7 +248,7 @@ func TestInterruptedWorkerIntentRemainsHeld(t *testing.T) {
 	}
 	if err := writeWorkerAttempt(directory, workerAttempt{
 		Schema: 1, Binding: binding, Request: request, State: WorkerPending,
-	}); err != nil {
+	}, syncWorkerDirectory); err != nil {
 		t.Fatal(err)
 	}
 	receipt, err := InspectWorker(scope, request.Member)

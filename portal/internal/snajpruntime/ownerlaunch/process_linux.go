@@ -3,9 +3,11 @@
 package ownerlaunch
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"strconv"
@@ -47,6 +49,60 @@ func startFrontend(cmd *exec.Cmd) (*frontend, error) {
 		f.waitErr = cmd.Wait()
 	}()
 	return f, nil
+}
+
+// startupSocket gives the frontend the only child endpoint. The launcher
+// closes its copy immediately after Start so a lost report becomes EOF.
+func startupSocket() (net.Conn, *os.File, error) {
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	parent := os.NewFile(uintptr(fds[0]), "snajpagent startup read")
+	defer parent.Close()
+	child := os.NewFile(uintptr(fds[1]), "snajpagent startup report")
+	report, err := net.FileConn(parent)
+	if err != nil {
+		child.Close()
+		return nil, nil, err
+	}
+	return report, child, nil
+}
+
+func readStartupReport(ctx context.Context, report net.Conn) (string, error) {
+	if deadline, ok := ctx.Deadline(); ok {
+		if err := report.SetReadDeadline(deadline); err != nil {
+			return "", err
+		}
+	}
+	stop := context.AfterFunc(ctx, func() { _ = report.Close() })
+	defer stop()
+
+	const header = "SA\x05\x02\x20\x00\x00\x00"
+	var frame [len(header) + 32]byte
+	if _, err := io.ReadFull(report, frame[:]); err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		return "", fmt.Errorf("read native startup report: %w", err)
+	}
+	session := string(frame[len(header):])
+	if string(frame[:len(header)]) != header || !nativeID(session) {
+		return "", errors.New("invalid native startup READY frame")
+	}
+	var extra [1]byte
+	_, err := io.ReadFull(report, extra[:])
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	switch err {
+	case io.EOF:
+		return session, nil
+	case nil:
+		return "", errors.New("native startup READY had trailing data")
+	default:
+		return "", fmt.Errorf("read native startup report EOF: %w", err)
+	}
 }
 
 func openPTY() (master, slave *os.File, err error) {
