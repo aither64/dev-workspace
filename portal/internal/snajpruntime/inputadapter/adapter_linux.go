@@ -80,21 +80,12 @@ func (a *Adapter) Send(ctx context.Context, identity backend.Identity, request b
 // Dispatch sends the immutable attempt once under a controller held through
 // the bounded terminal receipt wait. Closing the connection releases control.
 func (a *Adapter) Dispatch(ctx context.Context, identity backend.Identity) (Result, error) {
-	if identity != a.target.Identity || identity != a.original.Identity || !a.sameOwner() {
+	if !a.dispatchIdentity(identity) {
 		return resultOf(backend.Unknown), agentbackend.ErrStaleExecution
 	}
-	request := a.original.Request
-	feature := "submit"
-	switch request.Delivery {
-	case "":
-	case "followUp":
-		feature = "queue"
-	default:
-		// Submit cannot require that a specific turn is still active.
-		return resultOf(backend.NotSubmitted), sessionview.ErrUnsupported
-	}
-	if request.ActionContext != "" {
-		return resultOf(backend.NotSubmitted), sessionview.ErrUnsupported
+	feature, err := a.dispatchFeature()
+	if err != nil {
+		return resultOf(backend.NotSubmitted), err
 	}
 	client, err := a.dial(ctx)
 	if err != nil {
@@ -104,10 +95,42 @@ func (a *Adapter) Dispatch(ctx context.Context, identity backend.Identity) (Resu
 		return resultOf(backend.NotSubmitted), err
 	}
 	defer client.Close()
+	return a.dispatchClient(ctx, client, nil, feature)
+}
+
+// DispatchClient sends through an already-attested client without dialing or
+// closing it. Recheck preserves the caller's admission for this exact peer.
+func (a *Adapter) DispatchClient(ctx context.Context, identity backend.Identity,
+	client *sessionview.Client, recheck func(context.Context) error) (Result, error) {
+	if !a.dispatchIdentity(identity) {
+		return resultOf(backend.Unknown), agentbackend.ErrStaleExecution
+	}
+	feature, err := a.dispatchFeature()
+	if err != nil {
+		return resultOf(backend.NotSubmitted), err
+	}
+	if recheck == nil {
+		return resultOf(backend.NotSubmitted), agentbackend.ErrStaleExecution
+	}
+	return a.dispatchClient(ctx, client, recheck, feature)
+}
+
+func (a *Adapter) dispatchClient(ctx context.Context, client *sessionview.Client,
+	recheck func(context.Context) error, feature string) (Result, error) {
+	if !a.sameClient(client) {
+		return resultOf(backend.Unknown), sessionview.ErrIdentity
+	}
+	if err := checkClient(ctx, recheck); err != nil {
+		return resultOf(backend.NotSubmitted), err
+	}
+	request := a.original.Request
 	if !client.Supports(feature) || !client.Supports("receipts") {
 		return resultOf(backend.NotSubmitted), sessionview.ErrUnsupported
 	}
 	controller, err := client.AcquireController(ctx)
+	if changed := checkClient(ctx, recheck); changed != nil {
+		return resultOf(backend.NotSubmitted), joined(changed, err)
+	}
 	if err != nil {
 		return resultOf(backend.NotSubmitted), err
 	}
@@ -116,6 +139,16 @@ func (a *Adapter) Dispatch(ctx context.Context, identity backend.Identity) (Resu
 		receipt, err = client.Queue(ctx, controller, request.ClientUserMessageID, request.Message)
 	} else {
 		receipt, err = client.Submit(ctx, controller, request.ClientUserMessageID, request.Message)
+	}
+	if changed := checkClient(ctx, recheck); changed != nil {
+		if err != nil && receipt == (sessionview.Receipt{}) {
+			return resultOf(backend.NotSubmitted), joined(changed, err)
+		}
+		result := resultOf(backend.Unknown)
+		if receipt != (sessionview.Receipt{}) {
+			result.Native = receipt
+		}
+		return result, joined(changed, err)
 	}
 	if err != nil {
 		outcome := backend.NotSubmitted
@@ -128,6 +161,14 @@ func (a *Adapter) Dispatch(ctx context.Context, identity backend.Identity) (Resu
 	}
 	if receipt.Status == sessionview.Pending {
 		final, err := client.AwaitReceipt(ctx, request.ClientUserMessageID)
+		if changed := checkClient(ctx, recheck); changed != nil {
+			result := resultOf(backend.Unknown)
+			result.Native = receipt
+			if err == nil {
+				result.Native = final
+			}
+			return result, joined(changed, err)
+		}
 		if err != nil {
 			result := resultOf(backend.Unknown)
 			result.Native = receipt
@@ -141,7 +182,7 @@ func (a *Adapter) Dispatch(ctx context.Context, identity backend.Identity) (Resu
 // Lookup never reserves control or dispatches input. If the owner changed,
 // its in-memory ledger cannot answer for the original instance.
 func (a *Adapter) Lookup(ctx context.Context, identity backend.Identity) (Result, error) {
-	if identity != a.target.Identity || !a.sameOwner() {
+	if !a.lookupIdentity(identity) {
 		return resultOf(backend.Unknown), agentbackend.ErrStaleExecution
 	}
 	client, err := a.dial(ctx)
@@ -149,7 +190,38 @@ func (a *Adapter) Lookup(ctx context.Context, identity backend.Identity) (Result
 		return resultOf(backend.Unknown), err
 	}
 	defer client.Close()
+	return a.lookupClient(ctx, client, nil)
+}
+
+// LookupClient passively queries the original request on an already-attested
+// client. It never acquires control, dispatches input, dials or closes.
+func (a *Adapter) LookupClient(ctx context.Context, identity backend.Identity,
+	client *sessionview.Client, recheck func(context.Context) error) (Result, error) {
+	if !a.lookupIdentity(identity) {
+		return resultOf(backend.Unknown), agentbackend.ErrStaleExecution
+	}
+	if recheck == nil {
+		return resultOf(backend.Unknown), agentbackend.ErrStaleExecution
+	}
+	return a.lookupClient(ctx, client, recheck)
+}
+
+func (a *Adapter) lookupClient(ctx context.Context, client *sessionview.Client,
+	recheck func(context.Context) error) (Result, error) {
+	if !a.sameClient(client) {
+		return resultOf(backend.Unknown), sessionview.ErrIdentity
+	}
+	if err := checkClient(ctx, recheck); err != nil {
+		return resultOf(backend.Unknown), err
+	}
 	receipt, err := client.LookupReceipt(ctx, a.original.Request.ClientUserMessageID)
+	if changed := checkClient(ctx, recheck); changed != nil {
+		result := resultOf(backend.Unknown)
+		if err == nil {
+			result.Native = receipt
+		}
+		return result, joined(changed, err)
+	}
 	if err != nil {
 		result := resultOf(backend.Unknown)
 		result.Native = receipt
@@ -190,6 +262,56 @@ func (a *Adapter) project(receipt sessionview.Receipt) (Result, error) {
 }
 
 func (a *Adapter) sameOwner() bool { return a.target.OwnerInstance == a.original.OwnerInstance }
+
+func (a *Adapter) dispatchIdentity(identity backend.Identity) bool {
+	return identity == a.target.Identity && identity == a.original.Identity && a.sameOwner()
+}
+
+func (a *Adapter) lookupIdentity(identity backend.Identity) bool {
+	return identity == a.target.Identity && a.sameOwner()
+}
+
+func (a *Adapter) dispatchFeature() (string, error) {
+	if a.original.Request.ActionContext != "" {
+		return "", sessionview.ErrUnsupported
+	}
+	switch a.original.Request.Delivery {
+	case "":
+		return "submit", nil
+	case "followUp":
+		return "queue", nil
+	default:
+		// Submit cannot require that a specific turn is still active.
+		return "", sessionview.ErrUnsupported
+	}
+}
+
+func (a *Adapter) sameClient(client *sessionview.Client) bool {
+	expected := sessionview.Identity{
+		SessionID: a.original.Identity.ConversationID, InstanceID: a.original.OwnerInstance,
+	}
+	return client != nil && client.Identity() == expected
+}
+
+func checkClient(ctx context.Context, recheck func(context.Context) error) error {
+	if recheck == nil {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := recheck(ctx); err != nil {
+		return err
+	}
+	return ctx.Err()
+}
+
+func joined(changed, operation error) error {
+	if operation != nil {
+		return errors.Join(changed, operation)
+	}
+	return changed
+}
 
 func (a *Adapter) dial(ctx context.Context) (*sessionview.Client, error) {
 	return sessionview.Dial(ctx, a.target.SocketPath, sessionview.Identity{

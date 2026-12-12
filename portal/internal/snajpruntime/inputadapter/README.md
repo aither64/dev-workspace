@@ -30,6 +30,24 @@ Dispatch uses one connection and at most one reserve, bind and submission
 request each after hello. The final result is pushed by the owner. There is
 no background polling, process spawn or retained-history scan.
 
+Managed startup can instead pass the same already-attested `sessionview.Client`
+to `DispatchClient` or `LookupClient`. These methods neither dial nor close the
+client. The caller owns its kernel peer and writer checks, observes effective
+startup policy and native state on that connection, durably publishes the
+one-shot issuance before dispatch, and retains final custody. The adapter
+requires the frozen backend identity, native session and original owner. It
+rechecks the caller's admission before control, after control, after submission
+and after a terminal reply. Passive lookup checks before and after its single
+receipt request and never reserves control or resubmits input.
+
+A failed recheck before submission is `NotSubmitted`. It does not create a
+retry grant. A failed recheck after submission, receipt wait or passive lookup
+is `Unknown`, even when the owner supplied a matching committed receipt. The
+native receipt remains private observational evidence, but the shared result
+is not promoted. Retain the issuance and use a newly admitted passive lookup on
+the same original owner. Never query a replacement owner or redial a pathname
+inside an attempt.
+
 Keep this adapter private until host admission and the durable delivery
 witness are wired. The native owner must also prove ordinary composer input
 cannot apply a prior terminal queue edit and that queue intent is handled at
