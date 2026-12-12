@@ -219,6 +219,98 @@ func TestSnajpagentInventoryColdPreparationAndReceipt(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertInventory(t, scope, "retained", "receipt-accepted")
+	delivery := userstate.WorkspaceDirectory(scope.UserStateRoot, "snajpagent", scope.Workspace)
+	if err := os.MkdirAll(delivery, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(delivery, "delivery.sqlite-wal"), []byte("inventory-canary"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	assertInventory(t, scope, "unknown")
+	if after, err := os.ReadFile(path); err != nil || !reflect.DeepEqual(after, raw) {
+		t.Fatalf("mixed inventory changed the existing receipt: %v", err)
+	}
+}
+
+func TestSnajpagentInventoryManagedDeliveryOrphans(t *testing.T) {
+	for _, name := range []string{"delivery.sqlite", "delivery.sqlite-wal", "delivery.sqlite-shm", "delivery.sqlite-journal"} {
+		t.Run(name, func(t *testing.T) {
+			s, _, _, _ := snajpagentCompositionFixture(t)
+			scope := inventoryFixtureScope(s)
+			assertInventory(t, scope, "absent")
+			dir := userstate.WorkspaceDirectory(scope.UserStateRoot, "snajpagent", scope.Workspace)
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, name)
+			if err := os.WriteFile(path, []byte("inventory-canary"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			before, err := retainedStamp(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertInventory(t, scope, "unknown")
+			if after, err := retainedStamp(path); err != nil || before != after {
+				t.Fatalf("inventory changed retained delivery evidence: %v", err)
+			}
+			entries, err := os.ReadDir(dir)
+			if err != nil || len(entries) != 1 || entries[0].Name() != name {
+				t.Fatalf("inventory changed the orphan namespace: %v (%v)", entries, err)
+			}
+		})
+	}
+}
+
+func TestSnajpagentInventoryManagedDeliveryAbsenceIsBounded(t *testing.T) {
+	s, _, _, _ := snajpagentCompositionFixture(t)
+	scope := inventoryFixtureScope(s)
+	dir := userstate.WorkspaceDirectory(scope.UserStateRoot, "snajpagent", scope.Workspace)
+	other := userstate.WorkspaceDirectory(scope.UserStateRoot, "snajpagent", t.TempDir())
+	ordinary := userstate.WorkspaceDirectory(scope.UserStateRoot, "portal", scope.Workspace)
+	for _, path := range []string{dir, other, ordinary} {
+		if err := os.MkdirAll(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, path := range []string{filepath.Join(other, "delivery.sqlite"), filepath.Join(ordinary, "input-delivery.sqlite")} {
+		if err := os.WriteFile(path, []byte("unrelated inventory fixture"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	inspect := func() *retainedInventory {
+		t.Helper()
+		inv := &retainedInventory{ctx: t.Context(), SnajpagentInventoryScope: scope,
+			seal: map[string]inventoryStamp{}, facts: map[string]*retainedSession{}, phases: map[string]bool{}}
+		if err := inv.inspect(); err != nil || !inv.unchanged() || len(inv.phases) != 0 {
+			t.Fatalf("unrelated data prevented a verified empty inventory: %v", err)
+		}
+		return inv
+	}
+	before := inspect()
+	for i := 0; i < 128; i++ {
+		path := filepath.Join(dir, fmt.Sprintf("unrelated-%d", i))
+		if err := os.WriteFile(path, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	after := inspect()
+	if before.entries != after.entries || len(before.seal) != len(after.seal) {
+		t.Fatal("unrelated entries increased inventory work")
+	}
+	for _, name := range []string{"delivery.sqlite", "delivery.sqlite-wal", "delivery.sqlite-shm", "delivery.sqlite-journal"} {
+		stamp, checked := after.seal[filepath.Join(dir, name)]
+		if !checked || stamp != (inventoryStamp{}) {
+			t.Fatalf("empty inventory did not seal absence of %s", name)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "delivery.sqlite-shm"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if after.unchanged() {
+		t.Fatal("inventory accepted a stale seal after a sidecar appeared")
+	}
+	assertInventory(t, scope, "unknown")
 }
 
 func TestSnajpagentInventoryIndependentOrphanNamespaces(t *testing.T) {

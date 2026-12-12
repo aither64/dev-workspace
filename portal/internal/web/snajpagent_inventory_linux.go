@@ -218,6 +218,23 @@ func (inv *retainedInventory) namespace(name string) string {
 	return userstate.WorkspaceDirectory(inv.UserStateRoot, name, inv.Workspace)
 }
 
+func (inv *retainedInventory) inspectManagedDelivery() error {
+	dir := inv.namespace("snajpagent")
+	exists, err := inv.directory(inv.UserStateRoot, dir)
+	if err != nil || !exists {
+		return err
+	}
+	// Each recovery file can outlive the database. Include the rollback
+	// journal in case initialization was interrupted before WAL setup.
+	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+		stamp, err := inv.remember(filepath.Join(dir, "delivery.sqlite"+suffix))
+		if err != nil || stamp != (inventoryStamp{}) {
+			return retainedInventoryUnsafe
+		}
+	}
+	return nil
+}
+
 var retainedCreationCompanion = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*\.[0-9a-f]{64}\.complete\.json(\.request)?$`)
 var retainedCreationPreset = regexp.MustCompile(`^\.direct-team-[0-9]+\.json$`)
 
@@ -505,7 +522,8 @@ func (inv *retainedInventory) inspectTracking() error {
 
 func (inv *retainedInventory) inspect() error {
 	for _, inspect := range []func() error{
-		inv.inspectCreations, inv.inspectPreparations, inv.inspectBindingsAndContinuations, inv.inspectTracking, inv.inspectLifecycle,
+		inv.inspectManagedDelivery, inv.inspectCreations, inv.inspectPreparations, inv.inspectBindingsAndContinuations,
+		inv.inspectTracking, inv.inspectLifecycle,
 	} {
 		if err := inspect(); err != nil {
 			return err
