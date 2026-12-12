@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -293,4 +294,220 @@ func TestPreparationUploadPublishedClaimReplayConfirmsDurability(t *testing.T) {
 		t.Fatalf("retention=%#v %v", view, err)
 	}
 	status(t, backend.Delete(ctx, file.ID, true), 409)
+}
+
+func boundPreparationClaim(t *testing.T, raw string) (*Store, PreparationClaim) {
+	t.Helper()
+	ctx := t.Context()
+	store, backend, one := preparationFixture(t)
+	two := create(t, backend, "second\".txt", []byte("second"))
+	claim := PreparationClaim{
+		RequestID: "00000000-0000-4000-8000-000000000001",
+		ScopeID:   backend.ScopeID, OriginalText: raw, FileIDs: []string{one.ID, two.ID},
+		Slug: "2026-12-11-prepared", Epoch: hash([]byte("retained deletion history")),
+	}
+	wire, err := store.ClaimPreparation(ctx, claim.RequestID, claim.ScopeID, raw, claim.FileIDs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim.Wire = wire
+	if _, err := store.ReadPreparationClaim(ctx, claim); err == nil {
+		t.Fatal("unbound original claim was accepted")
+	}
+	if err := store.BindPreparation(ctx, claim.RequestID, claim.ScopeID, wire, claim.Slug, claim.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	return store, claim
+}
+
+func TestReadPreparationClaimColdPreservesSavedWireAndCatalog(t *testing.T) {
+	for name, raw := range map[string]string{
+		"raw-prompt":       " \tprompt with trailing space \t",
+		"attachments-only": "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			store, claim := boundPreparationClaim(t, raw)
+			if _, err := store.NewDraft(ctx); err != nil {
+				t.Fatal(err)
+			}
+			restarted, err := New(store.Directory, store.Workspace)
+			if err != nil {
+				t.Fatal(err)
+			}
+			restarted.Now = func() time.Time { return time.Now().Add(8 * 24 * time.Hour) }
+			restarted.directorySync = func(string) error {
+				t.Fatal("read attempted to confirm catalog persistence")
+				return nil
+			}
+			path := filepath.Join(store.Directory, "catalog.json")
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			beforeInfo, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				got, err := restarted.ReadPreparationClaim(ctx, claim)
+				if err != nil || got.Wire != claim.Wire || len(got.Files) != 2 {
+					t.Fatalf("read claim = %+v, %v", got, err)
+				}
+				for i, file := range got.Files {
+					if file.ID != claim.FileIDs[i] || file.Path != filepath.Join(store.Directory, "files", file.ID, "file.txt") ||
+						file.Size != []int64{4, 6}[i] {
+						t.Fatalf("unexpected ordered file %d: %+v", i, file)
+					}
+				}
+			}
+			after, err := os.ReadFile(path)
+			if err != nil || !bytes.Equal(before, after) {
+				t.Fatalf("catalog changed: %v", err)
+			}
+			afterInfo, err := os.Stat(path)
+			if err != nil || !os.SameFile(beforeInfo, afterInfo) || !beforeInfo.ModTime().Equal(afterInfo.ModTime()) {
+				t.Fatalf("read replaced or updated the original catalog: %v", err)
+			}
+			if raw != "" {
+				claim.OriginalText = "prompt with trailing space"
+				_, err := restarted.ReadPreparationClaim(ctx, claim)
+				status(t, err, 409)
+			}
+		})
+	}
+}
+
+func TestReadPreparationClaimRejectsMismatchedOrLostOwnership(t *testing.T) {
+	t.Run("identity and order", func(t *testing.T) {
+		store, original := boundPreparationClaim(t, " raw ")
+		for name, change := range map[string]func(*PreparationClaim){
+			"request": func(c *PreparationClaim) { c.RequestID = "00000000-0000-4000-8000-000000000002" },
+			"scope":   func(c *PreparationClaim) { c.ScopeID = "00000000-0000-4000-8000-000000000003" },
+			"raw":     func(c *PreparationClaim) { c.OriginalText = "raw" },
+			"wire":    func(c *PreparationClaim) { c.Wire += "\n" },
+			"order":   func(c *PreparationClaim) { c.FileIDs = []string{c.FileIDs[1], c.FileIDs[0]} },
+			"repeat":  func(c *PreparationClaim) { c.FileIDs = []string{c.FileIDs[0], c.FileIDs[0]} },
+			"slug":    func(c *PreparationClaim) { c.Slug = "other-destination" },
+			"epoch":   func(c *PreparationClaim) { c.Epoch = hash(nil) },
+		} {
+			t.Run(name, func(t *testing.T) {
+				claim := original
+				change(&claim)
+				got, err := store.ReadPreparationClaim(t.Context(), claim)
+				status(t, err, 409)
+				if got.Wire != "" || len(got.Files) != 0 {
+					t.Fatal("mismatched claim returned wire or paths")
+				}
+			})
+		}
+	})
+	for _, reason := range []string{"removed", "adopted by Codex", "competing", "disk missing", "mode", "size", "symlink", "nonexact saved paths", "unconfirmed"} {
+		t.Run(reason, func(t *testing.T) {
+			ctx := t.Context()
+			store, claim := boundPreparationClaim(t, " raw ")
+			id := claim.FileIDs[0]
+			path := filepath.Join(store.Directory, "files", id, "file.txt")
+			var err error
+			switch reason {
+			case "removed":
+				err = store.RemoveSession(ctx, claim.Slug, "", claim.Epoch)
+			case "adopted by Codex":
+				err = store.BindCreation(ctx, claim.Wire, claim.Slug, "codex-thread", claim.Epoch)
+			case "competing":
+				err = store.transaction(ctx, func(data *catalog) (bool, error) {
+					data.Submissions[claim.ScopeID+"/initial/competitor"] = submission{
+						Scope: claim.ScopeID, Kind: "initial", Attempt: "competitor", State: "pending",
+					}
+					return true, nil
+				})
+			case "disk missing":
+				err = os.Remove(path)
+			case "mode":
+				err = os.Chmod(path, 0600)
+			case "size":
+				err = errors.Join(os.Remove(path), os.WriteFile(path, []byte("different size"), 0400))
+			case "symlink":
+				other := filepath.Join(t.TempDir(), "other")
+				err = errors.Join(os.WriteFile(other, []byte("data"), 0400), os.Remove(path), os.Symlink(other, path))
+			case "nonexact saved paths":
+				claim.Wire = strings.Replace(claim.Wire, path, filepath.Join(store.Directory, "files", "other.txt"), 1)
+				err = store.transaction(ctx, func(data *catalog) (bool, error) {
+					key := claim.ScopeID + "/initial/preparation:" + claim.RequestID
+					entry := data.Submissions[key]
+					entry.Wire = claim.Wire
+					data.Submissions[key] = entry
+					return true, nil
+				})
+			case "unconfirmed":
+				store.catalogUnconfirmed.Store(true)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := store.ReadPreparationClaim(ctx, claim)
+			if reason == "unconfirmed" {
+				if !errors.Is(err, ErrPersistenceUnconfirmed) {
+					t.Fatalf("unconfirmed binding read = %v", err)
+				}
+			} else {
+				status(t, err, 409)
+			}
+			if got.Wire != "" || len(got.Files) != 0 {
+				t.Fatal("unproved claim returned wire or paths")
+			}
+		})
+	}
+}
+
+func TestReadPreparationClaimTextOnlyDoesNotCreateStore(t *testing.T) {
+	root := t.TempDir()
+	store, err := New(filepath.Join(root, "absent"), filepath.Join(root, "workspace"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim := PreparationClaim{
+		RequestID:    "00000000-0000-4000-8000-000000000001",
+		OriginalText: "\u00a0  original prompt \t",
+		Wire:         "original prompt", Slug: "2026-12-11-prepared", Epoch: hash(nil),
+	}
+	if got, err := store.ReadPreparationClaim(t.Context(), claim); err != nil || got.Wire != claim.Wire || len(got.Files) != 0 {
+		t.Fatalf("text-only = %+v, %v", got, err)
+	}
+	claim.Wire = claim.OriginalText
+	_, err = store.ReadPreparationClaim(t.Context(), claim)
+	status(t, err, 409)
+	claim.ScopeID = "00000000-0000-4000-8000-000000000002"
+	claim.FileIDs = []string{"00000000-0000-4000-8000-000000000003"}
+	if _, err := store.ReadPreparationClaim(t.Context(), claim); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing attachment catalog = %v", err)
+	}
+	if _, err := os.Stat(store.Directory); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("read created upload storage: %v", err)
+	}
+}
+
+func TestReadPreparationClaimSharesExistingCatalogLock(t *testing.T) {
+	store, claim := boundPreparationClaim(t, "")
+	lock, err := store.lockCatalog(t.Context(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if _, err := store.ReadPreparationClaim(ctx, claim); err != nil {
+		t.Fatalf("shared reader blocked another reader: %v", err)
+	}
+	lock.Close()
+
+	lock, err = store.lockCatalog(t.Context(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	waiter, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	if _, err := store.ReadPreparationClaim(waiter, claim); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("read ignored existing writer: %v", err)
+	}
 }
