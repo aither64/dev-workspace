@@ -90,6 +90,7 @@
           providerFallbackConfig ? null,
           snajpagentTerminalAttachRevision ? null,
           snajpagentCodexEnrollmentRevision ? null,
+          snajpagentManagedNewRevision ? null,
           userNamespace ? "dev-workspaces",
         }:
         let
@@ -106,6 +107,7 @@
               ) "snajpagent ${feature} requires the exact locked Linux native revision";
               snajpagentNative;
           attachPackage = lockedLinuxNative "terminal attach" snajpagentTerminalAttachRevision;
+          nativeLocales = (import snajpagent.inputs.nixpkgs { inherit system; }).glibcLocales;
           snajpagentTerminalAttach =
             if attachPackage == null then
               null
@@ -113,12 +115,13 @@
               {
                 package = attachPackage;
                 # Use the same locale archive as the native install check.
-                inherit (import snajpagent.inputs.nixpkgs { inherit system; }) glibcLocales;
+                glibcLocales = nativeLocales;
               };
           enrollmentPackage = lockedLinuxNative "Codex enrollment" snajpagentCodexEnrollmentRevision;
+          managedNewPackage = lockedLinuxNative "managed New" snajpagentManagedNewRevision;
         in
         pkgs.callPackage (import ./nix/workspace-portal.nix {
-          inherit snajpagentTerminalAttach enrollmentPackage;
+          inherit snajpagentTerminalAttach enrollmentPackage managedNewPackage nativeLocales;
         }) {
           src = self;
           codex = mkCodexPackage {
