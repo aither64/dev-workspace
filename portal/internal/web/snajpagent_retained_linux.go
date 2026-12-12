@@ -3,12 +3,14 @@ package web
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
+	"unicode/utf8"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/session"
@@ -71,7 +73,70 @@ func (h SnajpagentReceiptHold) Unwrap() error { return ErrSnajpagentReceiptHeld 
 // admission on both sides of the read. The caller keeps its locks through use.
 // Absence is limited to this slot and does not establish lifecycle absence.
 func ReadSnajpagentReceipt(ctx context.Context, scope SnajpagentReceiptScope, admit SnajpagentReceiptAdmit) (ReceiptFacts, error) {
-	var zero ReceiptFacts
+	retained, err := openAdmittedSnajpagentReceipt(ctx, scope, admit)
+	if err != nil {
+		return ReceiptFacts{}, err
+	}
+	defer retained.directory.Close()
+	if err := recheckSnajpagentReceiptAdmission(ctx, scope, admit, retained.admission); err != nil {
+		return ReceiptFacts{}, err
+	}
+	return retained.facts, nil
+}
+
+// OpenSnajpagentReadyLead reopens the original ready lead and committed input
+// evidence. The caller retains its admitted locks through use and separately
+// proves any current owner, installation or terminal authority.
+func OpenSnajpagentReadyLead(ctx context.Context, scope SnajpagentReceiptScope, expectedBinding session.BackendBinding, admit SnajpagentReceiptAdmit) (sessionlaunch.LeadCustody, error) {
+	var zero sessionlaunch.LeadCustody
+	retained, err := openAdmittedSnajpagentReceipt(ctx, scope, admit)
+	if err != nil {
+		return zero, sessionlaunch.ErrHeld
+	}
+	defer retained.directory.Close()
+
+	if expectedBinding.Revision != 3 || expectedBinding.State != "ready" {
+		return zero, sessionlaunch.ErrHeld
+	}
+	tracking, err := session.FindSnajpagentTracking(scope.Workspace, scope.Slug)
+	if err != nil || !matchesSnajpagentTracking(tracking, retained.receipt, "ready") ||
+		tracking.ArchiveOperationID != "" || !matchesRetainedSnajpagentPrivacy(scope, retained.facts.Sensitive) {
+		return zero, sessionlaunch.ErrHeld
+	}
+
+	controller := sessionlaunch.Controller{Bindings: session.BackendBindingStore{Root: scope.UserStateRoot, Workspace: scope.Workspace}}
+	custody, err := controller.OpenLead(ctx, retained.facts.Creation, expectedBinding, func(ctx context.Context, _ sessionlaunch.CreationRef) error {
+		return recheckSnajpagentReceiptAdmission(ctx, scope, admit, retained.admission)
+	})
+	if err != nil || custody.Phase != sessionlaunch.InputProved || custody.Spec.Worker.Name != scope.Slug {
+		return zero, sessionlaunch.ErrHeld
+	}
+
+	file, err := openRetainedSnajpagentFile(retained.directory, snajpagentInitialInputName(retained.receipt))
+	if err != nil {
+		return zero, sessionlaunch.ErrHeld
+	}
+	defer file.Close()
+	issuance, err := decodeSnajpagentInitialInput(file)
+	progress := sessionlaunch.Progress{Phase: sessionlaunch.Ready, Binding: custody.Binding, Lead: custody.Owner, Input: custody.Input}
+	if err != nil || proveSnajpagentReadyInput(retained.receipt, progress, issuance) != nil {
+		return zero, sessionlaunch.ErrHeld
+	}
+	if err := recheckSnajpagentReceiptAdmission(ctx, scope, admit, retained.admission); err != nil {
+		return zero, sessionlaunch.ErrHeld
+	}
+	return custody, nil
+}
+
+type admittedSnajpagentReceipt struct {
+	directory *os.File
+	admission SnajpagentReceiptAdmission
+	receipt   snajpagentCreationReceipt
+	facts     ReceiptFacts
+}
+
+func openAdmittedSnajpagentReceipt(ctx context.Context, scope SnajpagentReceiptScope, admit SnajpagentReceiptAdmit) (admittedSnajpagentReceipt, error) {
+	var zero admittedSnajpagentReceipt
 	if !scope.valid() {
 		return zero, SnajpagentReceiptScopeHeld
 	}
@@ -83,7 +148,15 @@ func ReadSnajpagentReceipt(ctx context.Context, scope SnajpagentReceiptScope, ad
 	if err != nil {
 		return zero, SnajpagentReceiptStoreHeld
 	}
-	defer directory.Close()
+	retained, err := readAdmittedSnajpagentReceipt(ctx, scope, admit, before, directory)
+	if err != nil {
+		directory.Close()
+	}
+	return retained, err
+}
+
+func readAdmittedSnajpagentReceipt(ctx context.Context, scope SnajpagentReceiptScope, admit SnajpagentReceiptAdmit, before SnajpagentReceiptAdmission, directory *os.File) (admittedSnajpagentReceipt, error) {
+	var zero admittedSnajpagentReceipt
 	if ctx.Err() != nil {
 		return zero, SnajpagentReceiptAdmissionHeld
 	}
@@ -110,12 +183,8 @@ func ReadSnajpagentReceipt(ctx context.Context, scope SnajpagentReceiptScope, ad
 		(before.ExpectedReceiptSHA256 != "" && before.ExpectedReceiptSHA256 != digest) {
 		return zero, SnajpagentReceiptClaimHeld
 	}
-	if err := recheckSnajpagentReceiptAdmission(ctx, scope, admit, before); err != nil {
-		return zero, err
-	}
-
 	ids := receipt.Snajpagent
-	return ReceiptFacts{
+	facts := ReceiptFacts{
 		Creation: sessionlaunch.CreationRef{
 			Session:   agentbackend.SessionRef{Workspace: scope.Workspace, Slug: scope.Slug, Incarnation: ids.SessionIncarnation},
 			ReceiptID: receipt.ReceiptID, LeadIncarnation: ids.LeadIncarnation,
@@ -126,7 +195,8 @@ func ReadSnajpagentReceipt(ctx context.Context, scope SnajpagentReceiptScope, ad
 		DeletionHistorySHA256: receipt.DeletionHistorySHA256,
 		Sensitive:             receipt.Request.Sensitive,
 		ReceiptSHA256:         digest,
-	}, nil
+	}
+	return admittedSnajpagentReceipt{directory: directory, admission: before, receipt: receipt, facts: facts}, nil
 }
 
 func (scope SnajpagentReceiptScope) valid() bool {
@@ -162,12 +232,16 @@ func recheckSnajpagentReceiptAdmission(ctx context.Context, scope SnajpagentRece
 // Open each derived directory relative to the trusted configured root.
 // Ancestors can be readable to others. Only the owner can change them.
 func openRetainedSnajpagentReceiptDirectory(scope SnajpagentReceiptScope) (*os.File, error) {
-	directory, err := os.OpenFile(scope.UserStateRoot, os.O_RDONLY|unix.O_DIRECTORY, 0)
+	key := filepath.Base(userstate.WorkspaceDirectory(scope.UserStateRoot, "portal", scope.Workspace))
+	return openRetainedSnajpagentDirectory(scope.UserStateRoot, "portal", key, "creations")
+}
+
+func openRetainedSnajpagentDirectory(root string, names ...string) (*os.File, error) {
+	directory, err := os.OpenFile(root, os.O_RDONLY|unix.O_DIRECTORY, 0)
 	if err != nil {
 		return nil, err
 	}
-	key := filepath.Base(userstate.WorkspaceDirectory(scope.UserStateRoot, "portal", scope.Workspace))
-	for _, name := range []string{"portal", key, "creations"} {
+	for _, name := range names {
 		fd, err := unix.Openat(int(directory.Fd()), name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
 		path := filepath.Join(directory.Name(), name)
 		directory.Close()
@@ -187,4 +261,49 @@ func openRetainedSnajpagentReceiptDirectory(scope SnajpagentReceiptScope) (*os.F
 		}
 	}
 	return directory, nil
+}
+
+func openRetainedSnajpagentFile(directory *os.File, name string) (*os.File, error) {
+	fd, err := unix.Openat(int(directory.Fd()), name, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	return os.NewFile(uintptr(fd), name), nil
+}
+
+// The Ruby tracking writer publishes this marker before sensitive tracking.
+// Either a missing marker for sensitive tracking or a marker alongside a
+// nonsensitive projection is contradictory evidence.
+func matchesRetainedSnajpagentPrivacy(scope SnajpagentReceiptScope, sensitive bool) bool {
+	const namespace = "sensitive-sessions"
+	key := filepath.Base(userstate.WorkspaceDirectory(scope.UserStateRoot, namespace, scope.Workspace))
+	directory, err := openRetainedSnajpagentDirectory(scope.UserStateRoot, namespace, key)
+	if err != nil {
+		return !sensitive && errors.Is(err, os.ErrNotExist)
+	}
+	defer directory.Close()
+	file, err := openRetainedSnajpagentFile(directory, scope.Slug+".json")
+	if err != nil {
+		return !sensitive && errors.Is(err, os.ErrNotExist)
+	}
+	defer file.Close()
+	if !sensitive {
+		return false
+	}
+
+	data, err := readSnajpagentPrivateRecord(file, 4096)
+	if err != nil || !utf8.Valid(data) || rejectDuplicateCreationJSONKeys(data) != nil {
+		return false
+	}
+	if _, err := snajpagentReceiptFields(data, []string{"schema", "workspace", "slug", "archived"}); err != nil {
+		return false
+	}
+	var marker struct {
+		Schema    int    `json:"schema"`
+		Workspace string `json:"workspace"`
+		Slug      string `json:"slug"`
+		Archived  bool   `json:"archived"`
+	}
+	return json.Unmarshal(data, &marker) == nil && marker.Schema == 1 &&
+		marker.Workspace == scope.Workspace && marker.Slug == scope.Slug && !marker.Archived
 }

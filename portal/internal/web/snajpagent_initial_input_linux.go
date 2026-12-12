@@ -82,31 +82,27 @@ func (i snajpagentInitialInputIssuance) bind(ctx context.Context, ref sessionlau
 // The compound filename is outside the single-slug receipt enumeration. It
 // is opened only by the explicit candidate input owner.
 func (s *Server) snajpagentInitialInputPath(receipt snajpagentCreationReceipt) string {
-	return s.creationPath(receipt.Request.Slug + "." + receipt.ReceiptID + ".initial-input")
+	return filepath.Join(s.creationDirectory(), snajpagentInitialInputName(receipt))
+}
+
+func snajpagentInitialInputName(receipt snajpagentCreationReceipt) string {
+	return receipt.Request.Slug + "." + receipt.ReceiptID + ".initial-input.json"
 }
 
 func (s *Server) readSnajpagentInitialInput(receipt snajpagentCreationReceipt) (snajpagentInitialInputIssuance, error) {
-	var issuance snajpagentInitialInputIssuance
 	file, err := os.OpenFile(s.snajpagentInitialInputPath(receipt), os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
-		return issuance, err
+		return snajpagentInitialInputIssuance{}, err
 	}
 	defer file.Close()
-	info, err := file.Stat()
+	return decodeSnajpagentInitialInput(file)
+}
+
+func decodeSnajpagentInitialInput(file *os.File) (snajpagentInitialInputIssuance, error) {
+	var issuance snajpagentInitialInputIssuance
+	raw, err := readSnajpagentPrivateRecord(file, maxCreationReceiptBytes)
 	if err != nil {
 		return issuance, err
-	}
-	stat, owned := info.Sys().(*syscall.Stat_t)
-	if !owned || stat.Uid != uint32(os.Geteuid()) || !info.Mode().IsRegular() ||
-		info.Mode().Perm() != 0600 || info.Size() > maxCreationReceiptBytes {
-		return issuance, errors.New("snajpagent initial input issuance must be bounded and private")
-	}
-	raw, err := io.ReadAll(io.LimitReader(file, maxCreationReceiptBytes+1))
-	if err != nil {
-		return issuance, err
-	}
-	if len(raw) > maxCreationReceiptBytes {
-		return issuance, errors.New("snajpagent initial input issuance exceeds bounds")
 	}
 	if err := json.Unmarshal(raw, &issuance); err != nil {
 		return issuance, err
@@ -116,6 +112,26 @@ func (s *Server) readSnajpagentInitialInput(receipt snajpagentCreationReceipt) (
 		return issuance, errors.New("invalid snajpagent initial input issuance")
 	}
 	return issuance, nil
+}
+
+func readSnajpagentPrivateRecord(file *os.File, limit int64) ([]byte, error) {
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	stat, owned := info.Sys().(*syscall.Stat_t)
+	if !owned || stat.Uid != uint32(os.Geteuid()) || !info.Mode().IsRegular() ||
+		info.Mode().Perm() != 0600 || info.Size() > limit {
+		return nil, errors.New("snajpagent record must be bounded and private")
+	}
+	raw, err := io.ReadAll(io.LimitReader(file, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > limit {
+		return nil, errors.New("snajpagent record exceeds bounds")
+	}
+	return raw, nil
 }
 
 // dispatchSnajpagentInitialInput is the only initial Submit path. The trusted
