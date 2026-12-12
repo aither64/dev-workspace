@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"math"
+	"strconv"
 	"strings"
 )
 
@@ -32,6 +33,18 @@ type State struct {
 	ManagedNewOffV1 bool
 }
 
+// Directory evidence stays in the connection's observation. NextState exposes
+// the same journal and settings view to existing callers.
+type stateObservation struct {
+	State
+	authDirectory managedAuthDirectory
+}
+
+type managedAuthDirectory struct {
+	device uint64
+	inode  uint64 // Zero denotes an absent directory observation.
+}
+
 // NextState returns the latest unread observation or waits for the owner to
 // publish one. Waiting does not write to the owner or reserve a controller.
 func (c *Client) NextState(ctx context.Context) (State, error) {
@@ -56,18 +69,18 @@ func (c *Client) NextState(ctx context.Context) (State, error) {
 		}
 	}
 	c.stateUnread = false
-	return c.state, nil
+	return c.state.State, nil
 }
 
-func decodeState(reply message, previous State, goalOwner Identity, selectPrimary bool) (State, error) {
+func decodeState(reply message, previous stateObservation, goalOwner Identity, selectPrimary bool) (stateObservation, error) {
 	if len(reply) != 2 || reply["state"] == nil {
-		return State{}, ErrProtocol
+		return stateObservation{}, ErrProtocol
 	}
 	inner, err := decodeObject(reply["state"])
 	if err != nil {
-		return State{}, err
+		return stateObservation{}, err
 	}
-	var state State
+	var state stateObservation
 	if !inner.read("seq", &state.Sequence) ||
 		!inner.read("end", &state.End) ||
 		!inner.read("sha256", &state.SHA256) ||
@@ -75,35 +88,45 @@ func decodeState(reply message, previous State, goalOwner Identity, selectPrimar
 		!inner.read("active", &state.Active) || !inner.read("provider", &state.Provider) ||
 		!inner.read("model", &state.Model) || !inner.read("effort", &state.Effort) ||
 		!inner.read("service_tier", &state.ServiceTier) {
-		return State{}, protocolField("state")
+		return stateObservation{}, protocolField("state")
 	}
 	if _, present := inner["managed_new_off_v1"]; present {
 		var policy uint8
 		if !inner.read("managed_new_off_v1", &policy) || policy != 1 {
-			return State{}, protocolField("managed New policy")
+			return stateObservation{}, protocolField("managed New policy")
 		}
 		state.ManagedNewOffV1 = true
 	}
 	if previous.Schema != 0 && state.ManagedNewOffV1 != previous.ManagedNewOffV1 {
-		return State{}, protocolField("managed New policy changed")
+		return stateObservation{}, protocolField("managed New policy changed")
+	}
+	if raw, present := inner["managed_auth_directory_v1"]; present {
+		directory, err := decodeManagedAuthDirectory(raw)
+		if err != nil {
+			return stateObservation{}, err
+		}
+		state.authDirectory = directory
+	}
+	if previous.Schema != 0 && state.authDirectory != previous.authDirectory {
+		return stateObservation{}, protocolField("managed auth directory changed")
 	}
 	if !validJournalBoundary(state.Sequence, state.End, state.SHA256) {
-		return State{}, protocolField("journal boundary")
+		return stateObservation{}, protocolField("journal boundary")
 	}
 	if turn, present := inner["active_turn_id"]; present {
 		if bytes.Equal(turn, []byte("null")) {
 			if state.Active {
-				return State{}, protocolField("active turn")
+				return stateObservation{}, protocolField("active turn")
 			}
 		} else if !state.Active || !inner.read("active_turn_id", &state.ActiveTurnID) ||
 			!lowerHex(state.ActiveTurnID, 32) {
-			return State{}, protocolField("active turn")
+			return stateObservation{}, protocolField("active turn")
 		}
 	}
 	if previous.Schema != 0 && (state.End < previous.End || state.Sequence < previous.Sequence ||
 		state.Schema < previous.Schema || (state.End == previous.End) != (state.Sequence == previous.Sequence) ||
 		(state.End == previous.End && state.SHA256 != previous.SHA256)) {
-		return State{}, protocolField("journal boundary regressed")
+		return stateObservation{}, protocolField("journal boundary regressed")
 	}
 	if selectPrimary {
 		settings := PrimarySettings{Provider: state.Provider, Model: state.Model, Effort: state.Effort}
@@ -112,7 +135,7 @@ func decodeState(reply message, previous State, goalOwner Identity, selectPrimar
 			(state.SettingsRevision == previous.SettingsRevision &&
 				(state.Sequence != previous.Sequence || state.Provider != previous.Provider ||
 					state.Model != previous.Model || state.Effort != previous.Effort)) {
-			return State{}, protocolField("primary settings")
+			return stateObservation{}, protocolField("primary settings")
 		}
 	}
 	if goalOwner != (Identity{}) {
@@ -124,11 +147,37 @@ func decodeState(reply message, previous State, goalOwner Identity, selectPrimar
 			(previous.ActiveGoals.Owner != (Identity{}) &&
 				goals.GoalSetRevision == previous.ActiveGoals.GoalSetRevision &&
 				goals.ActiveGoalCount != previous.ActiveGoals.ActiveGoalCount) {
-			return State{}, protocolField("active goals")
+			return stateObservation{}, protocolField("active goals")
 		}
 		state.ActiveGoals = goals
 	}
 	return state, nil
+}
+
+func decodeManagedAuthDirectory(raw []byte) (managedAuthDirectory, error) {
+	fields, err := decodeObject(raw)
+	if err != nil || len(fields) != 2 {
+		return managedAuthDirectory{}, protocolField("managed auth directory")
+	}
+	device, deviceOK := parseDirectoryNumber(fields["dev"])
+	inode, inodeOK := parseDirectoryNumber(fields["ino"])
+	if !deviceOK || !inodeOK || inode == 0 {
+		return managedAuthDirectory{}, protocolField("managed auth directory")
+	}
+	return managedAuthDirectory{device: device, inode: inode}, nil
+}
+
+func parseDirectoryNumber(raw []byte) (uint64, bool) {
+	const maxDecimalString = len(`"18446744073709551615"`)
+	if len(raw) < 3 || len(raw) > maxDecimalString || raw[0] != '"' || raw[len(raw)-1] != '"' {
+		return 0, false
+	}
+	digits := raw[1 : len(raw)-1]
+	if len(digits) > 1 && digits[0] == '0' {
+		return 0, false
+	}
+	value, err := strconv.ParseUint(string(digits), 10, 64)
+	return value, err == nil
 }
 
 func validJournalBoundary(seq, end uint64, digest string) bool {

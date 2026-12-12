@@ -61,7 +61,7 @@ type Client struct {
 
 	mu             sync.Mutex
 	generation     uint64
-	state          State
+	state          stateObservation
 	stateUnread    bool
 	pendingID      string
 	pendingTurn    turnExpectation
