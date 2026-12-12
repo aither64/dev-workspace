@@ -40,6 +40,24 @@ rechecks the caller's admission before control, after control, after submission
 and after a terminal reply. Passive lookup checks before and after its single
 receipt request and never reserves control or resubmits input.
 
+`BindDirect` can freeze one optional `protected_direct_revision` from an idle
+selectable owner. Before taking control, the guarded caller consumes exactly one
+state push on its fresh attested client. `SubmitDirect` then compares the saved
+revision and journal boundary with the latest state already decoded on that
+same client while holding its operation lock. A withdrawn or replaced offer,
+including one delivered during controller acquisition at the same journal
+boundary, refuses the submission without a frame. The adapter never derives an
+offer from the settings revision or retries without the guard. Omitting the
+argument preserves the legacy request bytes and behavior.
+
+Pending and terminal guarded receipts retain the exact optional revision with
+the original generation, boundary and text digest. Await and passive lookup
+validate that saved expectation but do not require a current offer. Recovery
+sends only the existing receipt request for the original ID and owner. It needs
+no control request, resubmission, state wait, polling or history read. Guarded
+dispatch adds only the caller's single initial state observation to the legacy
+bounded exchange.
+
 A failed recheck before submission is `NotSubmitted`. It does not create a
 retry grant. A failed recheck after submission, receipt wait or passive lookup
 is `Unknown`, even when the owner supplied a matching committed receipt. The

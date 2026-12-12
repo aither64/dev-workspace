@@ -625,6 +625,213 @@ class WorkspaceHostTest < Minitest::Test
     RUBY
   end
 
+  def with_snajpagent_provision_dispatch
+    skip 'requires a non-root Linux owner with flock descriptors' unless RUBY_PLATFORM.include?('linux') && Process.uid.positive? && Process.uid == Process.euid
+
+    Dir.mktmpdir('workspace-host-provision-test') do |directory|
+      workspace = make_workspace(directory, 'workspace')
+      registry = registry_at(directory)
+      registry.register(name: 'example', root: workspace, hostname: 'example.test', aliases: [], replace: false)
+      env = host_environment(directory, config: registry.path)
+      package = make_package(directory, 'package')
+      libexec = File.expand_path('../../libexec', __dir__)
+      FileUtils.cp_r("#{libexec}/.", File.join(package, 'libexec'))
+      File.write(File.join(package, 'share/workspace-portal/runtime-contract.json'), JSON.generate(DevWorkspaceHost::RUNTIME_CONTRACT))
+      state = env.fetch('DEV_WORKSPACES_STATE')
+      profile = env.fetch('DEV_WORKSPACES_PROFILE')
+      authority = File.join(env.fetch('DEV_WORKSPACES_RUNTIME_DIR'), 'example', 'authority')
+      FileUtils.mkdir_p(state, mode: 0o700)
+      FileUtils.mkdir_p(authority, mode: 0o700)
+      File.symlink(package, profile)
+      env['DEV_WORKSPACE_TRANSITION_LOCK_FD'] = '4'
+      capture = File.join(directory, 'child.jsonl')
+      helper = File.join(package, 'bin/workspace-portal')
+      File.write(helper, <<~RUBY)
+        #!#{RbConfig.ruby}
+        require 'json'
+        if ARGV.first == 'maintenance-control'
+          exit 2 unless JSON.parse(STDIN.read).fetch('action') == 'active'
+          response = ENV.fetch('FIXTURE_MAINTENANCE_RESPONSE')
+          File.open(response + '.reads', 'a') { |file| file.puts 'active' }
+          puts File.binread(response)
+          exit
+        end
+        exit 2 unless ARGV.shift(2) == %w[snajpagent-runtime provision-managed]
+        locks = [4, 5].map do |fd|
+          fields = File.readlines("/proc/self/fdinfo/\#{fd}").map(&:split)
+          exit 2 unless fields.any? { |line| line[2, 3] == %w[FLOCK ADVISORY WRITE] }
+          stat = File.stat("/proc/self/fd/\#{fd}")
+          [stat.dev, stat.ino]
+        end
+        File.open(#{capture.inspect}, 'a') do |file|
+          file.puts JSON.generate('args' => ARGV.each_slice(2).to_h, 'locks' => locks, 'stdin' => STDIN.read)
+        end
+        exit Integer(ENV.fetch('FIXTURE_CHILD_STATUS', '0'))
+      RUBY
+      File.open(File.join(state, 'transition.lock'), File::RDWR | File::CREAT, 0o600) do |transition|
+        File.open(authority, File::RDONLY) do |creation|
+          [transition, creation].each { |file| assert(file.flock(File::LOCK_EX | File::LOCK_NB)) }
+          yield env, package, workspace, capture, transition, creation
+        end
+      end
+    end
+  end
+
+  def run_snajpagent_provision_dispatch(env, package, args, descriptors, input: '', runner: nil)
+    script = File.join(package, 'libexec/workspace-host')
+    executable = runner ? ['-e', "load ARGV.shift\n#{runner}", '--', script] : [script]
+    Open3.capture3(env, RbConfig.ruby, *executable, 'provision-snajpagent', *args,
+                   stdin_data: input, close_others: true, **descriptors)
+  end
+
+  def assert_snajpagent_parent_exclusion(*files)
+    files.each do |owner|
+      File.open(owner.path, File::RDONLY) do |other|
+        refute(other.flock(File::LOCK_EX | File::LOCK_NB), "parent lost #{owner.path}")
+      end
+    end
+  end
+
+  def test_snajpagent_provision_dispatch_preserves_descriptors_and_child_result
+    with_snajpagent_provision_dispatch do |env, package, workspace, capture, transition, creation|
+      state = env.fetch('DEV_WORKSPACES_STATE')
+      profile = env.fetch('DEV_WORKSPACES_PROFILE')
+      %w[create verify-read].each do |phase|
+        create = phase == 'create'
+        declaration = {'schema' => create ? 1 : 3, 'state_root' => File.join(state, 'native')}
+        declaration['gateway_turns'] = 'read' unless create
+        input = JSON.generate('decision' => create ? 'first-use' : 'created', 'attempt' => 'same-attempt',
+                              'phase' => phase, 'uid' => Process.uid, 'name' => 'example', 'workspace' => workspace,
+                              'state_root' => state, 'package' => package, 'declaration' => declaration) + "\n"
+        output, error, status = run_snajpagent_provision_dispatch(env, package, ['example', phase], {4 => transition, 5 => creation}, input:)
+        assert(status.success?, error)
+        assert_empty(output)
+        assert_empty(error)
+        child = JSON.parse(File.readlines(capture).last)
+        assert_equal(input, child.fetch('stdin'))
+        assert_equal([transition, creation].map { |file| [file.stat.dev, file.stat.ino] }, child.fetch('locks'))
+        profile_stat = File.lstat(profile)
+        token = [profile_stat.dev, profile_stat.ino, profile_stat.ctime.to_i, profile_stat.ctime.nsec,
+                 profile_stat.mtime.to_i, profile_stat.mtime.nsec, File.readlink(profile)]
+        assert_equal({
+                       '--workspace' => workspace, '--workspace-name' => 'example',
+                       '--registry' => env.fetch('DEV_WORKSPACES_CONFIG'), '--state-root' => state,
+                       '--package-root' => package, '--host-profile' => profile,
+                       '--transition-lock' => transition.path, '--lock-mode' => 'exclusive',
+                       '--profile-identity' => JSON.generate(token), '--phase' => phase, '--authority-dir' => creation.path
+                     }, child.fetch('args'))
+        assert_snajpagent_parent_exclusion(transition, creation)
+      end
+      assert_equal(2, File.readlines(capture).length)
+
+      _, _, failed = run_snajpagent_provision_dispatch(env.merge('FIXTURE_CHILD_STATUS' => '9'), package,
+                                                      %w[example verify-read], {4 => transition, 5 => creation})
+      assert_equal(9, failed.exitstatus)
+      assert_snajpagent_parent_exclusion(transition, creation)
+      refute(File.exist?(File.join(state, 'portal')))
+    end
+  end
+
+  def test_snajpagent_provision_dispatch_refuses_before_exec
+    with_snajpagent_provision_dispatch do |env, package, workspace, capture, transition, creation|
+      descriptors = {4 => transition, 5 => creation}
+      lock_error = "requires the parent's exclusive transition and creation locks"
+      check = lambda do |args, expected, child_env: env, fds: descriptors, runner: nil|
+        output, error, status = run_snajpagent_provision_dispatch(child_env, package, args, fds, runner:)
+        assert_equal(1, status.exitstatus, error)
+        assert_includes(error, expected)
+        assert_empty(output)
+        refute(File.exist?(capture))
+        refute(File.exist?(File.join(env.fetch('DEV_WORKSPACES_STATE'), 'portal')))
+        assert_snajpagent_parent_exclusion(transition, creation)
+      end
+      check.call(%w[example write], 'Usage:')
+      check.call(%w[unregistered create], 'workspace is not registered')
+      check.call(%w[example create], lock_error, child_env: env.merge('DEV_WORKSPACE_TRANSITION_LOCK_FD' => '6'),
+                 fds: {6 => transition, 5 => creation})
+      check.call(%w[example create], lock_error, fds: {4 => transition})
+      File.open(transition.path, File::RDONLY) do |contender|
+        check.call(%w[example create], lock_error, fds: {4 => contender, 5 => creation})
+      end
+      File.open(creation.path, File::RDONLY) do |contender|
+        check.call(%w[example verify-read], lock_error, fds: {4 => transition, 5 => contender})
+      end
+
+      locks = File.join(workspace, 'worktrees', '.locks')
+      FileUtils.mkdir_p(locks)
+      journal = File.join(locks, 'fixture.start.json')
+      File.write(journal, '{}')
+      check.call(%w[example create], 'blocked by unfinished session operations')
+      File.unlink(journal)
+
+      # Replace the profile with a new link to the same generation after the lifecycle check.
+      check.call(%w[example create], 'scope changed before dispatch', runner: <<~RUBY)
+        DevWorkspaceHost::Host.prepend(Module.new do
+          def require_no_unfinished_lifecycle_operations!(...)
+            super
+            target = File.readlink(@profile)
+            File.rename(@profile, @profile + '.previous')
+            File.symlink(target, @profile)
+          end
+        end)
+        exit DevWorkspaceHost::Host.new.run('workspace-host', ARGV)
+      RUBY
+      profile = env.fetch('DEV_WORKSPACES_PROFILE')
+      File.unlink(profile)
+      File.symlink(File.dirname(package), profile)
+      check.call(%w[example verify-read], 'superseded package generation')
+    end
+  end
+
+  def test_snajpagent_provision_dispatch_refuses_unfinished_maintenance_even_for_its_owner
+    with_snajpagent_provision_dispatch do |env, package, workspace, capture, transition, creation|
+      state = env.fetch('DEV_WORKSPACES_STATE')
+      operation = '12345678-1234-1234-1234-123456789abc'
+      directory = File.join(state, 'maintenance')
+      FileUtils.mkdir_p(directory, mode: 0o700)
+      pointer = File.join(directory, 'active.json')
+      pointer_bytes = JSON.generate('profile' => env.fetch('DEV_WORKSPACES_PROFILE'), 'operationId' => operation)
+      File.write(pointer, pointer_bytes, perm: 0o600)
+      response = File.join(directory, 'fixture-response')
+      publish = lambda do |phase|
+        File.write(response, JSON.generate('schema' => 1, 'status' => 'active',
+                                          'operation' => {'operationId' => operation, 'phase' => phase}))
+      end
+      publish.call('activating')
+      owner_env = env.merge('DEV_WORKSPACE_ACTIVATION' => '1', 'DEV_WORKSPACE_MAINTENANCE_ACTIVATION' => operation,
+                            'DEV_WORKSPACE_NAME' => 'example', 'DEV_SESSION_WORKSPACE' => workspace,
+                            'DEV_WORKSPACE_CODEX_HOME' => nil,
+                            'FIXTURE_MAINTENANCE_RESPONSE' => response)
+      descriptors = {4 => transition, 5 => creation}
+
+      %w[create verify-read].each do |phase|
+        output, error, status = run_snajpagent_provision_dispatch(owner_env, package, ['example', phase], descriptors)
+        refute(File.exist?(capture), "#{phase} reached the provisioning child during maintenance")
+        assert_equal(1, status.exitstatus, error)
+        assert_includes(error, 'workspace maintenance must finish or recover before another transition')
+        assert_empty(output)
+        refute(File.exist?(File.join(state, 'portal')))
+        refute(File.exist?(File.join(state, 'snajpagent')))
+        assert_equal(pointer_bytes, File.binread(pointer))
+        assert_snajpagent_parent_exclusion(transition, creation)
+      end
+      assert_equal(%w[active active], File.readlines(response + '.reads', chomp: true))
+
+      # The ordinary lifecycle guard still grants its existing owner exemption.
+      _, error, status = run_snajpagent_provision_dispatch(owner_env, package, [], descriptors, runner: <<~RUBY)
+        DevWorkspaceHost::Host.new.send(:require_no_unfinished_lifecycle_operations!, operation: 'maintenance activation recovery')
+      RUBY
+      assert(status.success?, error)
+      refute(File.exist?(capture))
+
+      publish.call('complete')
+      _, error, status = run_snajpagent_provision_dispatch(owner_env, package, %w[example verify-read], descriptors)
+      assert(status.success?, error)
+      assert_equal(1, File.readlines(capture).length)
+      assert_snajpagent_parent_exclusion(transition, creation)
+    end
+  end
+
   def assert_session_backend_refuses_before_transition_effects(backend, message)
     with_transition_host do |host, paths|
       entry = host.send(:registry).entries.first

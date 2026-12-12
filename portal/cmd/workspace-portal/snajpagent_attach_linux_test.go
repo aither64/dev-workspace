@@ -153,6 +153,54 @@ func TestSnajpagentAttachAdmissionAndHandoff(t *testing.T) {
 	}
 }
 
+func TestSnajpagentAttachColdAdmissionPrecedesRetainedState(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("managed lead must run as nonroot")
+	}
+	for _, deny := range []bool{false, true} {
+		name := "admitted"
+		if deny {
+			name = "denied"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := newSnajpagentAttachFixture(t, "ready")
+			load := f.deps.loadCold
+			coldChecks := 0
+			f.deps.loadCold = func(ctx context.Context, options serveOptions, ordinary, paired workspaceRegistrationReader) (*portalweb.SnajpagentNewServices, func(context.Context, *os.File) error, error) {
+				services, cold, err := load(ctx, options, ordinary, paired)
+				return services, func(ctx context.Context, transition *os.File) error {
+					coldChecks++
+					if ctx.Err() != nil || transition != f.transition || paired == nil || !hasSnajpagentAttachSharedLock(int(transition.Fd())) {
+						t.Fatal("cold attach check lost its original admitted transition")
+					}
+					if err := cold(ctx, transition); err != nil {
+						return err
+					}
+					if deny {
+						return errors.New("cold pair unavailable")
+					}
+					return nil
+				}, err
+			}
+			verify := f.deps.verifyMarker
+			f.deps.verifyMarker = func(path string) error {
+				if coldChecks != 1 {
+					t.Fatal("terminal state was inspected before cold admission")
+				}
+				return verify(path)
+			}
+			err := runSnajpagentAttach(t.Context(), f.options, f.executable, f.transition, f.streams, f.deps, nil)
+			if deny {
+				if !errors.Is(err, leadattach.ErrHeld) || coldChecks != 1 || f.calls != 0 {
+					t.Fatalf("denied cold attach = %v, checks %d, calls %d", err, coldChecks, f.calls)
+				}
+			} else if err != nil || coldChecks != 1 || f.calls != 1 {
+				t.Fatalf("admitted cold attach = %v, checks %d, calls %d", err, coldChecks, f.calls)
+			}
+		})
+	}
+}
+
 type attachCommandFixture struct {
 	options    snajpagentAttachOptions
 	executable string
@@ -254,16 +302,24 @@ func newSnajpagentAttachFixture(t *testing.T, mode string) *attachCommandFixture
 		declaration.GatewayTextV1 = true
 	}
 	f.deps = snajpagentAttachDependencies{
-		loadServices: func(ctx context.Context, got serveOptions, check func(context.Context, string, string) error) (*portalweb.SnajpagentNewServices, error) {
-			if mode == "missing authority" {
-				return nil, nil
-			}
-			if got.workspace != workspace || got.packageRoot != app || check == nil {
+		loadCold: func(ctx context.Context, got serveOptions, ordinary, paired workspaceRegistrationReader) (*portalweb.SnajpagentNewServices, func(context.Context, *os.File) error, error) {
+			if got.workspace != workspace || got.packageRoot != app || ordinary == nil || paired == nil {
 				t.Fatal("installed authority was used for a different scope")
 			}
-			return composeServeSnajpagentNew(ctx, got, check, func() (snajpagentNewAuthority, error) {
-				return decodeFixtureSnajpagentAuthority(t, declaration)
-			}, func(serveOptions, snajpagentNewAuthority) error { return nil })
+			dependencies := snajpagentColdDependencies{
+				load: func() (snajpagentNewAuthority, error) {
+					if mode == "missing authority" {
+						return snajpagentNewAuthority{}, os.ErrNotExist
+					}
+					return decodeFixtureSnajpagentAuthority(t, declaration)
+				},
+				verifyPackage: func(serveOptions, snajpagentNewAuthority) error { return nil },
+				verifyPair: func(serveOptions, snajpagentNewAuthority) (string, error) {
+					return filepath.Join(app, "bin", "snajpagent"), nil
+				},
+				checkAbsent: portalweb.CheckSnajpagentManagedDeliveryAbsent,
+			}
+			return prepareSnajpagentCold(ctx, got, ordinary, paired, dependencies)
 		},
 		verifyMarker: func(path string) error {
 			if path != app {

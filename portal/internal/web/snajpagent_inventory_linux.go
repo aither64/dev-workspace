@@ -243,6 +243,32 @@ func (inv *retainedInventory) inspectManagedDelivery() error {
 	return nil
 }
 
+// CheckSnajpagentManagedDeliveryAbsent is the bounded cold-start check for an
+// ordinary workspace. The caller retains its transition admission throughout
+// the call. This checks only the provisioning record and the four SQLite
+// recovery names; it neither opens the database nor scans other retained state.
+func CheckSnajpagentManagedDeliveryAbsent(ctx context.Context, scope SnajpagentInventoryScope,
+	admit func(context.Context) error) error {
+	if scope.Workspace == "/" ||
+		!(SnajpagentReceiptScope{WorkspaceName: scope.WorkspaceName, Workspace: scope.Workspace,
+			UserStateRoot: scope.UserStateRoot, Slug: "cold-admission"}).valid() ||
+		ctx.Err() != nil || admit == nil || admit(ctx) != nil {
+		return retainedInventoryUnsafe
+	}
+	inv := retainedInventory{ctx: ctx, SnajpagentInventoryScope: scope, seal: map[string]inventoryStamp{}}
+	// inspectManagedDelivery verifies the snajpagent namespace. Verify and seal
+	// the record's portal namespace separately before treating a missing record
+	// as absence.
+	if _, err := inv.directory(scope.UserStateRoot, inv.namespace("portal")); err != nil {
+		return retainedInventoryUnsafe
+	}
+	if err := inv.inspectManagedDelivery(); err != nil || !inv.unchanged() ||
+		admit(ctx) != nil || ctx.Err() != nil {
+		return retainedInventoryUnsafe
+	}
+	return nil
+}
+
 var retainedCreationCompanion = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*\.[0-9a-f]{64}\.complete\.json(\.request)?$`)
 var retainedCreationPreset = regexp.MustCompile(`^\.direct-team-[0-9]+\.json$`)
 

@@ -118,6 +118,11 @@ type Config struct {
 	// active workspace registry. Snajpagent intent requires this check under
 	// the controller's existing transition lock.
 	CheckWorkspaceRegistration func(ctx context.Context, name, root string) error
+	// CheckSnajpagentColdAdmission compares the installed selection and, for a
+	// paired selection, opens and closes its provisioned delivery store. NewContext
+	// calls it under the startup transition and creation-writer guards before
+	// reading any recovery state. It grants no later operation.
+	CheckSnajpagentColdAdmission func(context.Context, *os.File) error
 	// EnableInternalSnajpagentCreation opts an isolated embedding into the
 	// private schema-6 receipt reader and internal creation controller.
 	EnableInternalSnajpagentCreation bool
@@ -614,7 +619,7 @@ func NewContext(ctx context.Context, config Config) (*Server, error) {
 	if config.AuthorityDir != "" {
 		startup, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
-		_, release, err := server.acquireTransitionContext(startup, unix.LOCK_SH)
+		transition, release, err := server.acquireTransitionContext(startup, unix.LOCK_SH)
 		if err != nil {
 			cancelOperations()
 			return nil, err
@@ -628,6 +633,12 @@ func NewContext(ctx context.Context, config Config) (*Server, error) {
 		if err := server.requireCreationWriter(); err != nil {
 			cancelOperations()
 			return nil, err
+		}
+		if config.CheckSnajpagentColdAdmission != nil {
+			if err := config.CheckSnajpagentColdAdmission(startup, transition); err != nil {
+				cancelOperations()
+				return nil, err
+			}
 		}
 	}
 	server.preparations = make(map[string]sessionPreparation)

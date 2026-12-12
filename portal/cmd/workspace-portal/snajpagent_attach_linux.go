@@ -76,7 +76,7 @@ func parseSnajpagentAttachOptions(args []string) (snajpagentAttachOptions, error
 }
 
 type snajpagentAttachDependencies struct {
-	loadServices func(context.Context, serveOptions, func(context.Context, string, string) error) (*portalweb.SnajpagentNewServices, error)
+	loadCold     func(context.Context, serveOptions, workspaceRegistrationReader, workspaceRegistrationReader) (*portalweb.SnajpagentNewServices, func(context.Context, *os.File) error, error)
 	verifyMarker func(string) error
 	openLead     func(context.Context, portalweb.SnajpagentReceiptScope, session.BackendBinding, portalweb.SnajpagentReceiptAdmit) (sessionlaunch.LeadCustody, error)
 	run          func(context.Context, sessionlaunch.LeadCustody, *hostcontroller.Controller, *session.RuntimeLock, *os.File, leadattach.Stdio, <-chan os.Signal) error
@@ -101,7 +101,7 @@ func handleSnajpagentAttach(args []string) error {
 	ctx, interrupt, cancel := snajpagentAttachInterrupt(signals)
 	defer cancel()
 	return runSnajpagentAttach(ctx, options, executable, transition, leadattach.Stdio{In: os.Stdin, Out: os.Stdout, Err: os.Stderr}, snajpagentAttachDependencies{
-		loadServices: loadServeSnajpagentNew, verifyMarker: verifySnajpagentAttachMarker,
+		loadCold: loadServeSnajpagentNewCold, verifyMarker: verifySnajpagentAttachMarker,
 		openLead: portalweb.OpenSnajpagentReadyLead, run: leadattach.Run,
 	}, interrupt)
 }
@@ -162,7 +162,13 @@ func runSnajpagentAttach(ctx context.Context, o snajpagentAttachOptions, executa
 	if err := checkInvocation(ctx); err != nil {
 		return err
 	}
-	services, err := deps.loadServices(ctx, install, registration)
+	if deps.loadCold == nil {
+		return fmt.Errorf("%w: installed managed cold admission unavailable", leadattach.ErrHeld)
+	}
+	services, cold, err := deps.loadCold(ctx, install, registration, registration)
+	if cold == nil || cold(ctx, transition) != nil {
+		return fmt.Errorf("%w: installed managed cold admission unavailable", leadattach.ErrHeld)
+	}
 	if err != nil || services == nil || services.CheckAuthority == nil {
 		return fmt.Errorf("%w: installed managed authority unavailable", leadattach.ErrHeld)
 	}

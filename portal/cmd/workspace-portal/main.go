@@ -1027,7 +1027,9 @@ func serve(args []string) error {
 	registryPath := os.Getenv("DEV_WORKSPACES_CONFIG")
 	checkRegistration := workspaceRegistrationCheck(registryPath)
 	options.snajpagentReadAudience = workspaceHistoryRegistrationCheck(registryPath, *options)
-	snajpagentNew, snajpagentNewErr := loadServeSnajpagentNew(stopContext, *options, checkRegistration)
+	snajpagentNew, snajpagentColdAdmission, snajpagentNewErr := loadServeSnajpagentNewCold(
+		stopContext, *options, checkRegistration, options.snajpagentReadAudience,
+	)
 	if snajpagentNew != nil && snajpagentNew.CheckHistoryPair != nil {
 		checkRegistration = options.snajpagentReadAudience
 	}
@@ -1073,6 +1075,7 @@ func serve(args []string) error {
 		Logger:           logger, Codex: codexClient,
 
 		CheckWorkspaceRegistration:       checkRegistration,
+		CheckSnajpagentColdAdmission:     snajpagentColdAdmission,
 		EnableInternalSnajpagentCreation: snajpagentNew != nil,
 		SnajpagentNew:                    snajpagentNew,
 	})

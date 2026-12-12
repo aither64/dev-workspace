@@ -11,10 +11,12 @@ import (
 
 const directText = "Exact direct input <é>\nwith Unicode 日本語."
 
-func directFixtureRequest(t *testing.T) DirectRequest {
+var directRevision = strings.Repeat("c", 64)
+
+func directFixtureRequest(t *testing.T, revision ...string) DirectRequest {
 	t.Helper()
 	request, err := NewDirectRequest(testIdentity, testRequest, 7,
-		DirectWatermark{Sequence: 11, End: 1500, SHA256: strings.Repeat("a", 64)}, directText)
+		DirectWatermark{Sequence: 11, End: 1500, SHA256: strings.Repeat("a", 64)}, directText, revision...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -29,21 +31,39 @@ func directWireWatermark(request DirectRequest) wireObject {
 }
 
 func directWireRequest(request DirectRequest) wireObject {
-	return wireObject{"type": "submit_direct", "generation": request.Generation, "id": request.RequestID,
+	frame := wireObject{"type": "submit_direct", "generation": request.Generation, "id": request.RequestID,
 		"session": request.Owner.SessionID, "instance": request.Owner.InstanceID,
 		"watermark": request.Watermark, "text": directText}
+	if request.ProtectedDirectRevision != "" {
+		frame["protected_direct_revision"] = request.ProtectedDirectRevision
+	}
+	return frame
 }
 
 func directWireReceipt(request DirectRequest, status ReceiptStatus, sequence uint64, event string) wireObject {
 	reply := result(request.RequestID, status)
-	reply["operation"], reply["expected"] = "submit_direct", wireObject{
+	expected := wireObject{
 		"session": request.Owner.SessionID, "instance": request.Owner.InstanceID, "generation": request.Generation,
 		"watermark": directWireWatermark(request), "text_sha256": request.TextSHA256,
 	}
+	if request.ProtectedDirectRevision != "" {
+		expected["protected_direct_revision"] = request.ProtectedDirectRevision
+	}
+	reply["operation"], reply["expected"] = "submit_direct", expected
 	if status != Pending {
 		reply["seq"], reply["event"], reply["draft_cleared"] = sequence, event, 0
 	}
 	return reply
+}
+
+func directOfferState(revision, offer string) wireObject {
+	state := nativeState(11, 1500, strings.Repeat("a", 64), false)
+	inner := state["state"].(wireObject)
+	inner["settings_revision"], inner["managed_new_select_v1"] = revision, 1
+	if offer != "" {
+		inner["protected_direct_revision"] = offer
+	}
+	return state
 }
 
 func bindDirectFixture(t *testing.T, client *Client) Controller {
@@ -118,6 +138,95 @@ func TestSubmitDirectKeepsFrozenBoundaryAfterStateAdvances(t *testing.T) {
 	got, err := client.AwaitDirectReceipt(t.Context(), request)
 	if err != nil || got != (DirectReceipt{Request: request, Scoped: true, Status: Rejected, Detail: detail}) {
 		t.Fatalf("stale boundary result = %+v, %v", got, err)
+	}
+}
+
+func TestGuardedSubmitDirectUsesLatestObservedOffer(t *testing.T) {
+	request := directFixtureRequest(t, directRevision)
+	replacement := strings.Repeat("d", 64)
+	for _, mode := range []string{"accepted", "withdrawn during control", "replaced during control", "old owner without offer"} {
+		t.Run(mode, func(t *testing.T) {
+			socket := startOwner(t, func(o ownerFixture) {
+				features := []string{DirectSubmitCapability, "control", "receipts", "submit", SelectPrimaryCapability}
+				if mode == "old owner without offer" {
+					features = features[:4]
+				}
+				o.hello(features...)
+				if mode == "old owner without offer" {
+					o.reply(nativeState(11, 1500, strings.Repeat("a", 64), false))
+				} else {
+					o.reply(directOfferState(directRevision, directRevision))
+				}
+				if mode == "withdrawn during control" || mode == "replaced during control" {
+					o.want(wireObject{"type": "reserve"})
+					if mode == "withdrawn during control" {
+						o.reply(directOfferState(directRevision, ""))
+					} else {
+						o.reply(directOfferState(replacement, replacement))
+					}
+					o.reply(wireObject{"type": "reserved", "generation": 7})
+					o.want(wireObject{"type": "commit", "generation": 7})
+					o.reply(wireObject{"type": "bound", "generation": 7, "unrouted_drafts": true})
+				} else {
+					o.bind()
+				}
+				if mode == "accepted" {
+					o.want(directWireRequest(request))
+					o.reply(directWireReceipt(request, Pending, 0, ""))
+					o.reply(directWireReceipt(request, Committed, 12, "input_received"))
+					state := nativeState(12, 1600, strings.Repeat("b", 64), true)
+					inner := state["state"].(wireObject)
+					inner["settings_revision"] = strings.Repeat("e", 64)
+					inner["managed_new_select_v1"] = 1
+					o.reply(state)
+				}
+				o.wantClose()
+			})
+			client := dialTestOwner(t, socket)
+			state, err := client.NextState(t.Context())
+			if err != nil || state.Sequence != 11 ||
+				(state.ProtectedDirectRevision == directRevision) != (mode != "old owner without offer") {
+				t.Fatalf("initial guarded state = %+v, %v", state, err)
+			}
+			controller := bindDirectFixture(t, client)
+			got, err := client.SubmitDirect(t.Context(), controller, request, directText)
+			if mode != "accepted" {
+				if !errors.Is(err, ErrRefused) || got != (DirectReceipt{}) {
+					t.Fatalf("withdrawn guarded submit = %+v, %v", got, err)
+				}
+				return
+			}
+			if err != nil || got != (DirectReceipt{Request: request, Scoped: true, Status: Pending}) {
+				t.Fatalf("guarded pending = %+v, %v", got, err)
+			}
+			if state, err := client.NextState(t.Context()); err != nil || state.Sequence != 12 || !state.Active ||
+				state.ProtectedDirectRevision != "" {
+				t.Fatalf("state after buffered guarded result = %+v, %v", state, err)
+			}
+			got, err = client.AwaitDirectReceipt(t.Context(), request)
+			if err != nil || got != (DirectReceipt{Request: request, Scoped: true, Status: Committed,
+				Sequence: 12, Event: "input_received"}) {
+				t.Fatalf("guarded settlement = %+v, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestNewDirectRequestRequiresStrictOptionalRevision(t *testing.T) {
+	watermark := DirectWatermark{Sequence: 11, End: 1500, SHA256: strings.Repeat("a", 64)}
+	for _, revisions := range [][]string{{""}, {strings.Repeat("A", 64)}, {strings.Repeat("a", 63)},
+		{directRevision, directRevision}} {
+		if got, err := NewDirectRequest(testIdentity, testRequest, 7, watermark, directText, revisions...); !errors.Is(err, ErrInvalidInput) || got != (DirectRequest{}) {
+			t.Fatalf("invalid revisions %q = %+v, %v", revisions, got, err)
+		}
+	}
+	legacy, err := NewDirectRequest(testIdentity, testRequest, 7, watermark, directText)
+	if err != nil || legacy.ProtectedDirectRevision != "" {
+		t.Fatalf("legacy request = %+v, %v", legacy, err)
+	}
+	guarded, err := NewDirectRequest(testIdentity, testRequest, 7, watermark, directText, directRevision)
+	if err != nil || guarded.ProtectedDirectRevision != directRevision {
+		t.Fatalf("guarded request = %+v, %v", guarded, err)
 	}
 }
 
@@ -319,5 +428,68 @@ func TestDirectReceiptRejectsDuplicateNestedFields(t *testing.T) {
 		if _, err := decodeDirectReceipt(reply, request, true); !errors.Is(err, ErrProtocol) {
 			t.Fatalf("duplicate %s accepted: %v", field, err)
 		}
+	}
+}
+
+func TestGuardedDirectReceiptRequiresExactExpectationShape(t *testing.T) {
+	guarded := directFixtureRequest(t, directRevision)
+	legacy := directFixtureRequest(t)
+	for _, test := range []struct {
+		name   string
+		target DirectRequest
+		reply  wireObject
+		lookup bool
+		valid  bool
+		scoped bool
+	}{
+		{name: "pending", target: guarded, reply: directWireReceipt(guarded, Pending, 0, ""), valid: true, scoped: true},
+		{name: "scoped unknown", target: guarded, reply: directWireReceipt(guarded, Unknown, 0, "append uncertain"), valid: true, scoped: true},
+		{name: "rejected", target: guarded, reply: directWireReceipt(guarded, Rejected, 0, "guard refused"), valid: true, scoped: true},
+		{name: "committed", target: guarded, reply: directWireReceipt(guarded, Committed, 12, "input_received"), valid: true, scoped: true},
+		{name: "bare lookup miss", target: guarded, lookup: true,
+			reply: wireObject{"type": "result", "id": testRequest, "status": Unknown}, valid: true},
+		{name: "guard omitted", target: guarded, reply: directWireReceipt(legacy, Pending, 0, "")},
+		{name: "guard injected into legacy", target: legacy, reply: directWireReceipt(guarded, Pending, 0, "")},
+		{name: "guard crossed", target: guarded, reply: func() wireObject {
+			reply := directWireReceipt(guarded, Pending, 0, "")
+			reply["expected"].(wireObject)["protected_direct_revision"] = strings.Repeat("d", 64)
+			return reply
+		}()},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			data, err := json.Marshal(test.reply)
+			if err != nil {
+				t.Fatal(err)
+			}
+			decoded, err := decodeObject(data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := decodeDirectReceipt(decoded, test.target, test.lookup)
+			if test.valid {
+				if err != nil || got.Status == "" || got.Scoped != test.scoped ||
+					(got.Scoped && !got.ScopedFor(test.target)) {
+					t.Fatalf("guarded receipt = %+v, %v", got, err)
+				}
+				return
+			}
+			if !errors.Is(err, ErrProtocol) || got != (DirectReceipt{}) {
+				t.Fatalf("malformed guarded receipt = %+v, %v", got, err)
+			}
+		})
+	}
+
+	data, err := json.Marshal(directWireReceipt(guarded, Pending, 0, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	field := `"protected_direct_revision":"` + directRevision + `"`
+	duplicate := strings.Replace(string(data), field, field+","+field, 1)
+	reply, err := decodeObject([]byte(duplicate))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := decodeDirectReceipt(reply, guarded, false); !errors.Is(err, ErrProtocol) {
+		t.Fatalf("duplicate guarded expectation accepted: %v", err)
 	}
 }

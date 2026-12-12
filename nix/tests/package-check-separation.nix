@@ -47,6 +47,11 @@ let
     snajpagentTerminalAttachRevision = native.sourceRevision;
     snajpagentCodexEnrollmentRevision = native.sourceRevision;
   };
+  turns = package: newRevision: turnsRevision: managedWith package {
+    snajpagentManagedNewRevision = newRevision;
+    snajpagentGatewayTurnsRevision = turnsRevision;
+  };
+  withTurns = turns native native.sourceRevision native.sourceRevision;
   rejects = package: !(builtins.tryEval package.drvPath).success;
   wrongRevision = lib.concatStrings (lib.replicate 40 "0");
   mismatchedNative = pkgs.hello // { inherit (native) sourceRevision; };
@@ -60,6 +65,16 @@ let
     lib.hasInfix "-tags snajpagent_managed_new_package -c" (package.postBuild or "")
     && lib.hasInfix "-test.run='^TestManagedNewPackageProtectedPage$'" package.postFixup
     && lib.hasInfix "grep -Fxq 'managed New protected page package proof passed'" package.postFixup;
+  turnsMarker = "snajpagent-gateway-turns.json";
+  turnsTest = "-test.run='^TestManagedNewPackageGatewayTurns$'";
+  turnsCompletion = "grep -Fxq 'gateway turns package proof passed'";
+  hasTurnsProof = package:
+    let segments = lib.splitString turnsCompletion package.postFixup;
+    in builtins.length segments == 2
+      && lib.hasInfix turnsTest (builtins.head segments)
+      && lib.hasInfix "snajpagent-managed-new.json" (builtins.head segments)
+      && lib.hasInfix "install -Dm444" (lib.last segments)
+      && lib.hasInfix turnsMarker (lib.last segments);
   nativeLink = builtins.unsafeDiscardStringContext "${native}/bin/snajpagent";
   usesFixedNativeLink = package:
     lib.hasInfix "ln -s ${nativeLink}" package.postInstall
@@ -162,6 +177,22 @@ assert rejects (withNew {
   snajpagentTerminalAttachRevision = native.sourceRevision;
   snajpagentCodexEnrollmentRevision = native.sourceRevision;
 });
+assert builtins.all (candidate:
+  !(lib.hasInfix turnsMarker candidate.postInstall || lib.hasInfix turnsMarker candidate.postFixup
+    || lib.hasInfix turnsTest candidate.postFixup)
+) [ package managed attachOnly enrollmentOnly both newOnly attachAndNew enrollmentAndNew allThree ];
+assert (turns native native.sourceRevision null).drvPath == newOnly.drvPath;
+assert hasTurnsProof withTurns && !withTurns.doCheck
+  && hasNewProbe withTurns && hasNewMarker withTurns && hasProtectedPageCheck withTurns
+  && usesFixedNativeLink withTurns && hasInput withTurns native && noTestInputs withTurns
+  && !(hasAttachProbe withTurns || hasEnrollmentProbe withTurns || hasEnrollmentMarker withTurns)
+  && !(lib.hasInfix turnsMarker withTurns.postInstall);
+assert rejects (turns native null native.sourceRevision);
+assert rejects (turns native native.sourceRevision "wrong-revision");
+assert rejects (turns native native.sourceRevision wrongRevision);
+assert rejects (turns native wrongRevision native.sourceRevision);
+assert rejects (turns mismatchedNative native.sourceRevision native.sourceRevision);
+assert rejects (withTurns.override { snajpagentPackage = native // { inherit (pkgs.hello) outPath; }; });
 assert self.apps.${system}.workspace-host.program == "${package}/bin/workspace-host";
 assert checkedPackage.doCheck && self.checks.${system}.package.drvPath == checkedPackage.drvPath;
 assert package ? rubyChecks && builtins.all (name: builtins.elem name checkNames)

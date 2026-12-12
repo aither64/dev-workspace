@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/session"
@@ -44,9 +45,16 @@ type peers struct {
 	workerState      supervisor.WorkerState
 	hostStartErr     error
 	hostInspectErr   error
+	validateErr      error
 	observeErr       error
 	workerStartErr   error
 	workerInspectErr error
+	hostStart        *hostcontroller.HostObservation
+	hostInspect      *hostcontroller.HostObservation
+	afterHostStart   func()
+	afterHostInspect func()
+	startDeadline    time.Time
+	inspectDeadline  time.Time
 	changeReply      bool
 	calls            []string
 }
@@ -108,23 +116,37 @@ func (p *peers) ValidateRequest(d supervisor.Descriptor, ref hostcontroller.Requ
 	if d != p.spec.Descriptor || ref != p.host.RequestRef {
 		p.t.Fatal("host validation escaped accepted scope")
 	}
-	return nil
+	return p.validateErr
 }
 
-func (p *peers) Start(_ context.Context, d supervisor.Descriptor, ref hostcontroller.RequestRef, predecessor *hostcontroller.InvocationRef) (hostcontroller.HostObservation, error) {
+func (p *peers) Start(ctx context.Context, d supervisor.Descriptor, ref hostcontroller.RequestRef, predecessor *hostcontroller.InvocationRef) (hostcontroller.HostObservation, error) {
 	p.t.Helper()
 	p.calls = append(p.calls, "host-start")
 	if d != p.spec.Descriptor || ref != p.host.RequestRef || predecessor != nil {
 		p.t.Fatal("host start escaped accepted scope")
 	}
+	p.startDeadline, _ = ctx.Deadline()
+	if p.afterHostStart != nil {
+		p.afterHostStart()
+	}
+	if p.hostStart != nil {
+		return *p.hostStart, p.hostStartErr
+	}
 	return p.host, p.hostStartErr
 }
 
-func (p *peers) Inspect(_ context.Context, ref hostcontroller.RequestRef) (hostcontroller.HostObservation, error) {
+func (p *peers) Inspect(ctx context.Context, ref hostcontroller.RequestRef) (hostcontroller.HostObservation, error) {
 	p.t.Helper()
 	p.calls = append(p.calls, "host-inspect")
 	if ref != p.host.RequestRef {
 		p.t.Fatal("host inspect escaped accepted scope")
+	}
+	p.inspectDeadline, _ = ctx.Deadline()
+	if p.afterHostInspect != nil {
+		p.afterHostInspect()
+	}
+	if p.hostInspect != nil {
+		return *p.hostInspect, p.hostInspectErr
 	}
 	return p.host, p.hostInspectErr
 }
@@ -181,6 +203,257 @@ func checkCalls(t *testing.T, p *peers, want ...string) {
 		t.Fatalf("calls = %v, want %v", p.calls, want)
 	}
 	p.calls = nil
+}
+
+func installedStartingFixture(t *testing.T) (*Controller, Spec, *peers, *continuation) {
+	t.Helper()
+	c, spec, p := fixture(t)
+	spec.Worker.ManagedNewV1 = strings.Repeat("7", 64)
+	p.spec = spec
+	var err error
+	p.worker, err = supervisor.LeadStageRef(p.supervisor, spec.Worker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.RequireInstalledStartAdmission = true
+	record, err := c.begin(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c, spec, p, record
+}
+
+func startingReply(p *peers, invocation bool) hostcontroller.HostObservation {
+	reply := p.host
+	reply.Outcome = hostcontroller.Starting
+	reply.MainPID = 0
+	if !invocation {
+		reply.InvocationID = ""
+		reply.ControlGroup = ""
+	}
+	return reply
+}
+
+func TestFreshInstalledStartingUsesOnePassiveInspection(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		invocation    bool
+		earlierBudget bool
+	}{
+		{name: "pending job"},
+		{name: "activating invocation", invocation: true, earlierBudget: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _, p, record := installedStartingFixture(t)
+			starting := startingReply(p, tc.invocation)
+			p.hostStart = &starting
+
+			ctx := t.Context()
+			var cancel context.CancelFunc
+			var earlier time.Time
+			if tc.earlierBudget {
+				ctx, cancel = context.WithTimeout(ctx, 10*time.Second)
+				defer cancel()
+				earlier, _ = ctx.Deadline()
+			}
+			before := time.Now()
+			fresh, ready, err := c.continueHost(ctx, record)
+			if err != nil || fresh != p.host || ready != p.supervisor || record.Phase != HostReady {
+				t.Fatalf("starting host continuation = %+v %+v phase=%s, %v", fresh, ready, record.Phase, err)
+			}
+			owner, err := c.continueLead(ctx, record, fresh, ready)
+			if err != nil || owner != p.owner || record.Phase != LeadProved {
+				t.Fatalf("starting lead continuation = %+v phase=%s, %v", owner, record.Phase, err)
+			}
+			checkCalls(t, p, "host-prepare", "host-start", "host-inspect", "observe", "worker-stage", "worker-start")
+			if p.startDeadline.IsZero() || p.startDeadline != p.inspectDeadline {
+				t.Fatalf("start and inspect did not share one deadline: %v %v", p.startDeadline, p.inspectDeadline)
+			}
+			if tc.earlierBudget {
+				if p.startDeadline != earlier {
+					t.Fatalf("earlier caller deadline renewed: got %v want %v", p.startDeadline, earlier)
+				}
+			} else if !p.startDeadline.After(before) || p.startDeadline.After(before.Add(hostcontroller.HelperTimeout+time.Second)) {
+				t.Fatalf("helper deadline outside one budget: start=%v deadline=%v", before, p.startDeadline)
+			}
+		})
+	}
+}
+
+func TestStartingInspectionRequiresFreshInstalledManagedNew(t *testing.T) {
+	for _, mode := range []string{"ordinary launch", "installed flag off"} {
+		t.Run(mode, func(t *testing.T) {
+			var c *Controller
+			var p *peers
+			var record *continuation
+			if mode == "ordinary launch" {
+				var spec Spec
+				c, spec, p = fixture(t)
+				c.RequireInstalledStartAdmission = true
+				var err error
+				record, err = c.begin(spec)
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				c, _, p, record = installedStartingFixture(t)
+				c.RequireInstalledStartAdmission = false
+			}
+			starting := startingReply(p, false)
+			p.hostStart = &starting
+			if _, _, err := c.continueHost(t.Context(), record); !errors.Is(err, ErrHeld) || record.Phase != HostIssued {
+				t.Fatalf("ineligible Starting advanced: phase=%s err=%v", record.Phase, err)
+			}
+			checkCalls(t, p, "host-prepare", "host-start")
+		})
+	}
+}
+
+func TestFreshInstalledStartingRejectsInitialNonCandidates(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		edit func(*peers, *hostcontroller.HostObservation)
+		want error
+	}{
+		{name: "unknown", edit: func(_ *peers, reply *hostcontroller.HostObservation) {
+			reply.Outcome = hostcontroller.Unknown
+		}, want: ErrHeld},
+		{name: "rejected", edit: func(_ *peers, reply *hostcontroller.HostObservation) {
+			reply.Outcome, reply.BootID, reply.InvocationID, reply.ControlGroup, reply.ErrorCode = hostcontroller.Rejected, "", "", "", "busy"
+		}, want: ErrHeld},
+		{name: "stopped", edit: func(p *peers, reply *hostcontroller.HostObservation) {
+			*reply = p.host
+			reply.Outcome = hostcontroller.Stopped
+			reply.MainPID = 0
+		}, want: ErrHeld},
+		{name: "lost reply", edit: func(p *peers, _ *hostcontroller.HostObservation) {
+			p.hostStartErr = errLost
+		}, want: errLost},
+		{name: "positive pid", edit: func(_ *peers, reply *hostcontroller.HostObservation) {
+			reply.MainPID = 1
+		}, want: ErrHeld},
+		{name: "partial invocation", edit: func(_ *peers, reply *hostcontroller.HostObservation) {
+			reply.InvocationID = strings.Repeat("1", 32)
+		}, want: ErrHeld},
+		{name: "foreign request", edit: func(_ *peers, reply *hostcontroller.HostObservation) {
+			reply.RequestID = "11111111-2222-4333-8444-dddddddddddd"
+		}, want: ErrConflict},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _, p, record := installedStartingFixture(t)
+			reply := startingReply(p, false)
+			tc.edit(p, &reply)
+			p.hostStart = &reply
+			if _, _, err := c.continueHost(t.Context(), record); !errors.Is(err, tc.want) || record.Phase != HostIssued {
+				t.Fatalf("initial noncandidate advanced: phase=%s err=%v", record.Phase, err)
+			}
+			checkCalls(t, p, "host-prepare", "host-start")
+		})
+	}
+}
+
+func TestFreshInstalledStartingHoldsAfterPassiveFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		configure func(*Controller, *peers, *hostcontroller.HostObservation, context.CancelFunc)
+		want      error
+		calls     []string
+	}{
+		{name: "repeated Starting", configure: func(_ *Controller, p *peers, starting *hostcontroller.HostObservation, _ context.CancelFunc) {
+			p.hostInspect = starting
+		}, want: ErrHeld, calls: []string{"host-prepare", "host-start", "host-inspect"}},
+		{name: "changed boot", configure: func(_ *Controller, p *peers, _ *hostcontroller.HostObservation, _ context.CancelFunc) {
+			changed := p.host
+			changed.BootID = "11111111-2222-4333-8444-dddddddddddd"
+			p.hostInspect = &changed
+		}, want: ErrConflict, calls: []string{"host-prepare", "host-start", "host-inspect"}},
+		{name: "changed invocation", configure: func(_ *Controller, p *peers, starting *hostcontroller.HostObservation, _ context.CancelFunc) {
+			*starting = startingReply(p, true)
+			changed := p.host
+			changed.InvocationID = strings.Repeat("1", 32)
+			p.hostInspect = &changed
+		}, want: ErrConflict, calls: []string{"host-prepare", "host-start", "host-inspect"}},
+		{name: "failed validation", configure: func(_ *Controller, p *peers, _ *hostcontroller.HostObservation, _ context.CancelFunc) {
+			p.validateErr = errLost
+		}, want: errLost, calls: []string{"host-prepare", "host-start"}},
+		{name: "admission lost before inspect", configure: func(c *Controller, p *peers, _ *hostcontroller.HostObservation, _ context.CancelFunc) {
+			admit := c.Admit
+			c.Admit = func(ctx context.Context, ref agentbackend.SessionRef, receipt string) error {
+				if len(p.calls) > 0 && p.calls[len(p.calls)-1] == "host-start" {
+					return errLost
+				}
+				return admit(ctx, ref, receipt)
+			}
+		}, want: errLost, calls: []string{"host-prepare", "host-start"}},
+		{name: "admission lost before checkpoint", configure: func(c *Controller, p *peers, _ *hostcontroller.HostObservation, _ context.CancelFunc) {
+			admit := c.Admit
+			c.Admit = func(ctx context.Context, ref agentbackend.SessionRef, receipt string) error {
+				if len(p.calls) > 0 && p.calls[len(p.calls)-1] == "host-inspect" {
+					return errLost
+				}
+				return admit(ctx, ref, receipt)
+			}
+		}, want: errLost, calls: []string{"host-prepare", "host-start", "host-inspect"}},
+		{name: "canceled after start", configure: func(_ *Controller, p *peers, _ *hostcontroller.HostObservation, cancel context.CancelFunc) {
+			p.afterHostStart = cancel
+		}, want: context.Canceled, calls: []string{"host-prepare", "host-start"}},
+		{name: "canceled after inspect", configure: func(_ *Controller, p *peers, _ *hostcontroller.HostObservation, cancel context.CancelFunc) {
+			p.afterHostInspect = cancel
+		}, want: context.Canceled, calls: []string{"host-prepare", "host-start", "host-inspect"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, spec, p, record := installedStartingFixture(t)
+			starting := startingReply(p, false)
+			p.hostStart = &starting
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			tc.configure(c, p, &starting, cancel)
+			if _, _, err := c.continueHost(ctx, record); !errors.Is(err, tc.want) || record.Phase != HostIssued {
+				t.Fatalf("failed passive observation advanced: phase=%s err=%v", record.Phase, err)
+			}
+			stored, err := c.load(spec)
+			if err != nil || stored.Phase != HostIssued || stored.Running != nil {
+				t.Fatalf("failed passive observation changed checkpoint: %+v %v", stored, err)
+			}
+			checkCalls(t, p, tc.calls...)
+		})
+	}
+}
+
+func TestFreshInstalledStartingCheckpointFailureKeepsIssued(t *testing.T) {
+	c, spec, p, record := installedStartingFixture(t)
+	starting := startingReply(p, false)
+	p.hostStart = &starting
+	path, err := c.continuationPath(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Dir(path)
+	admit := c.Admit
+	c.Admit = func(ctx context.Context, ref agentbackend.SessionRef, receipt string) error {
+		if len(p.calls) > 0 && p.calls[len(p.calls)-1] == "host-inspect" {
+			if err := os.Chmod(dir, 0o500); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return admit(ctx, ref, receipt)
+	}
+	defer func() {
+		if err := os.Chmod(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	if _, _, err := c.continueHost(t.Context(), record); err == nil || record.Phase != HostIssued {
+		t.Fatalf("failed HostRunning checkpoint advanced: phase=%s err=%v", record.Phase, err)
+	}
+	checkCalls(t, p, "host-prepare", "host-start", "host-inspect")
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := c.load(spec)
+	if err != nil || stored.Phase != HostIssued || stored.Running != nil {
+		t.Fatalf("failed HostRunning checkpoint changed stored evidence: %+v %v", stored, err)
+	}
 }
 
 func cold(c *Controller) *Controller {

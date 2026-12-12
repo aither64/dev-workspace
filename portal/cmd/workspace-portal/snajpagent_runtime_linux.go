@@ -12,6 +12,9 @@ import (
 )
 
 func handleSnajpagentRuntime(args []string) error {
+	if len(args) > 0 && args[0] == "provision-managed" {
+		return handleSnajpagentManagedProvision(args[1:], verifySnajpagentGatewayTurnsPackage)
+	}
 	if len(args) > 0 && args[0] == "retained-inventory" {
 		return handleSnajpagentInventory(args[1:])
 	}

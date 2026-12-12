@@ -91,6 +91,7 @@
           snajpagentTerminalAttachRevision ? null,
           snajpagentCodexEnrollmentRevision ? null,
           snajpagentManagedNewRevision ? null,
+          snajpagentGatewayTurnsRevision ? null,
           userNamespace ? "dev-workspaces",
         }:
         let
@@ -119,9 +120,13 @@
               };
           enrollmentPackage = lockedLinuxNative "Codex enrollment" snajpagentCodexEnrollmentRevision;
           managedNewPackage = lockedLinuxNative "managed New" snajpagentManagedNewRevision;
+          gatewayTurnsPackage = lockedLinuxNative "gateway turns" snajpagentGatewayTurnsRevision;
         in
+        assert nixpkgs.lib.assertMsg (
+          gatewayTurnsPackage == null || codex-web.rev == "438dea11498232b3c3cfa49917914c769b9cd624"
+        ) "snajpagent gateway turns require the qualified codex-web composer revision";
         pkgs.callPackage (import ./nix/workspace-portal.nix {
-          inherit snajpagentTerminalAttach enrollmentPackage managedNewPackage nativeLocales;
+          inherit snajpagentTerminalAttach enrollmentPackage managedNewPackage gatewayTurnsPackage nativeLocales;
         }) {
           src = self;
           codex = mkCodexPackage {

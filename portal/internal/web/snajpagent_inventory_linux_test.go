@@ -32,6 +32,72 @@ func inventoryFixtureScope(s *Server) SnajpagentInventoryScope {
 
 func allowInventory(context.Context) error { return nil }
 
+func TestSnajpagentManagedDeliveryColdAbsenceIsFixedAndStable(t *testing.T) {
+	makeScope := func(t *testing.T) SnajpagentInventoryScope {
+		t.Helper()
+		root := t.TempDir()
+		if err := os.Chmod(root, 0700); err != nil {
+			t.Fatal(err)
+		}
+		return SnajpagentInventoryScope{WorkspaceName: "fixture", Workspace: filepath.Join(root, "workspace"), UserStateRoot: root}
+	}
+	t.Run("clean", func(t *testing.T) {
+		scope := makeScope(t)
+		checks := 0
+		if err := CheckSnajpagentManagedDeliveryAbsent(t.Context(), scope, func(context.Context) error {
+			checks++
+			return nil
+		}); err != nil || checks != 2 {
+			t.Fatalf("clean managed delivery absence = %v, checks %d", err, checks)
+		}
+	})
+	for name, candidate := range map[string]func(SnajpagentInventoryScope) string{
+		"provisioning record": func(scope SnajpagentInventoryScope) string {
+			return inputdelivery.ManagedProvisionPath(scope.UserStateRoot, scope.Workspace)
+		},
+		"database": func(scope SnajpagentInventoryScope) string {
+			return inputdelivery.ManagedPath(scope.UserStateRoot, scope.Workspace)
+		},
+		"wal": func(scope SnajpagentInventoryScope) string {
+			return inputdelivery.ManagedPath(scope.UserStateRoot, scope.Workspace) + "-wal"
+		},
+		"shm": func(scope SnajpagentInventoryScope) string {
+			return inputdelivery.ManagedPath(scope.UserStateRoot, scope.Workspace) + "-shm"
+		},
+		"journal": func(scope SnajpagentInventoryScope) string {
+			return inputdelivery.ManagedPath(scope.UserStateRoot, scope.Workspace) + "-journal"
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			scope := makeScope(t)
+			path := candidate(scope)
+			if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte("retained"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := CheckSnajpagentManagedDeliveryAbsent(t.Context(), scope, allowInventory); !errors.Is(err, retainedInventoryUnsafe) {
+				t.Fatalf("retained %s did not hold cold admission: %v", name, err)
+			}
+		})
+	}
+	t.Run("withdrawn", func(t *testing.T) {
+		scope := makeScope(t)
+		checks := 0
+		err := CheckSnajpagentManagedDeliveryAbsent(t.Context(), scope, func(context.Context) error {
+			checks++
+			if checks == 2 {
+				return errors.New("withdrawn")
+			}
+			return nil
+		})
+		if !errors.Is(err, retainedInventoryUnsafe) || checks != 2 {
+			t.Fatalf("withdrawn cold absence = %v, checks %d", err, checks)
+		}
+	})
+}
+
 func assertInventory(t *testing.T, scope SnajpagentInventoryScope, disposition string, phases ...string) {
 	t.Helper()
 	got := ReadSnajpagentInventory(t.Context(), scope, allowInventory)

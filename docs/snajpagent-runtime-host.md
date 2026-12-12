@@ -44,6 +44,45 @@ response. Use the same procedure in both directions, even when New is disabled.
    reader that only accepts schema 1. Retain a package that can read and
    recover existing sessions.
 
+## Offline paired provisioning child
+
+The trusted cutover parent runs both commands as the registered workspace
+owner. It must block new launches, drain all writers and confirm that no
+snajpagent instance is running. It holds the user transition lock exclusively,
+then locks the workspace creation authority directory exclusively. It passes
+the original descriptors to each child as FD 4 and FD 5 respectively, with
+`DEV_WORKSPACE_TRANSITION_LOCK_FD=4`. The parent keeps both locks through both
+child exits and the intervening declaration change. Only the parent releases
+them.
+
+For each command, the parent sends one JSON object of at most 32 KiB on standard
+input, followed by EOF. Supply exactly `decision`, `attempt`, `phase`, `uid`,
+`name`, `workspace`, `state_root`, `package` and `declaration`. Set `phase` to
+the command's final argument. The top-level `state_root` identifies the user
+state directory. The native host stores its state under `declaration.state_root`.
+
+1. Under schema 1, use a durable record outside the workspace's rollback history
+   to confirm that this registration has no prior native use or provisioning
+   attempt. Record the single attempt before running
+   `workspace-host provision-snajpagent NAME create` with `decision` set to
+   `first-use`.
+2. After the child confirms that the store closed successfully and exits
+   successfully, record the success durably. The parent can then select schema 3
+   with `gateway_turns=read` and run
+   `workspace-host provision-snajpagent NAME verify-read` with the same attempt
+   reference and `decision` set to `created`. Verification opens only the
+   existing provisioned pair.
+
+`verify-read` checks the existing storage pair. The portal and CLI attach still
+refuse schema 3. If the parent's durable record confirms successful creation,
+restore the same launch exclusions, drain the writers and take both locks again
+before recovering to schema 3 read mode. Run only `verify-read` with the original
+attempt reference.
+
+If the history is incomplete or the parent cannot confirm creation and its
+acknowledgement, keep launches blocked even when both files are readable.
+Reconcile the original attempt. Do not retry `create`.
+
 ## Storage
 
 `services.dev-workspaces.snajpagentRuntime.stateRoot` defaults to

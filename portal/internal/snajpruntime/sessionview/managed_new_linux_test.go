@@ -19,6 +19,65 @@ func managedNewStateMessageWithPrimary(provider, model, effort, suffix string) m
 	return message{"type": json.RawMessage(`"state"`), "state": json.RawMessage(base + suffix + "}")}
 }
 
+func protectedDirectStateMessage(seq uint64, active bool, provider, revision, suffix string) message {
+	end, digest := uint64(1500), strings.Repeat("a", 64)
+	if seq == 0 {
+		end, digest = 0, strings.Repeat("0", 64)
+	}
+	base := fmt.Sprintf(`{"seq":%d,"end":%d,"schema":4,"sha256":%q,"active":%t,`+
+		`"provider":%q,"model":"model","effort":"high","service_tier":"",`+
+		`"settings_revision":%q`, seq, end, digest, active, provider, revision)
+	return message{"type": json.RawMessage(`"state"`), "state": json.RawMessage(base + suffix + "}")}
+}
+
+func TestProtectedDirectRevisionIsStrictAndObservationScoped(t *testing.T) {
+	revisionA, revisionB := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	selectable := `,"managed_new_select_v1":1`
+	offer := `,"protected_direct_revision":` + fmt.Sprintf("%q", revisionA)
+	first, err := decodeState(protectedDirectStateMessage(11, false, "fixture", revisionA,
+		selectable+offer), stateObservation{}, Identity{}, true)
+	if err != nil || first.ProtectedDirectRevision != revisionA || !first.ManagedNewSelectV1 {
+		t.Fatalf("protected direct offer = %+v, %v", first.State, err)
+	}
+	withdrawn, err := decodeState(protectedDirectStateMessage(11, false, "fixture", revisionA,
+		selectable), first, Identity{}, true)
+	if err != nil || withdrawn.ProtectedDirectRevision != "" || withdrawn.SettingsRevision != revisionA {
+		t.Fatalf("same-boundary withdrawal = %+v, %v", withdrawn.State, err)
+	}
+	replaced, err := decodeState(protectedDirectStateMessage(11, false, "replacement", revisionB,
+		selectable+`,"protected_direct_revision":"`+revisionB+`"`), first, Identity{}, true)
+	if err != nil || replaced.ProtectedDirectRevision != revisionB || replaced.Provider != "replacement" {
+		t.Fatalf("same-boundary replacement = %+v, %v", replaced.State, err)
+	}
+
+	for _, test := range []struct {
+		name     string
+		seq      uint64
+		active   bool
+		revision string
+		suffix   string
+	}{
+		{name: "null", seq: 11, revision: revisionA, suffix: selectable + `,"protected_direct_revision":null`},
+		{name: "empty", seq: 11, revision: revisionA, suffix: selectable + `,"protected_direct_revision":""`},
+		{name: "integer", seq: 11, revision: revisionA, suffix: selectable + `,"protected_direct_revision":1`},
+		{name: "boolean", seq: 11, revision: revisionA, suffix: selectable + `,"protected_direct_revision":true`},
+		{name: "uppercase", seq: 11, revision: revisionA, suffix: selectable + `,"protected_direct_revision":"` + strings.Repeat("A", 64) + `"`},
+		{name: "short", seq: 11, revision: revisionA, suffix: selectable + `,"protected_direct_revision":"abc"`},
+		{name: "mismatch", seq: 11, revision: revisionA, suffix: selectable + `,"protected_direct_revision":"` + revisionB + `"`},
+		{name: "active", seq: 11, active: true, revision: revisionA, suffix: selectable + offer},
+		{name: "zero boundary", revision: revisionA, suffix: selectable + offer},
+		{name: "ordinary owner", seq: 11, revision: revisionA, suffix: offer},
+		{name: "duplicate", seq: 11, revision: revisionA, suffix: selectable + offer + offer},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if _, err := decodeState(protectedDirectStateMessage(test.seq, test.active, "fixture",
+				test.revision, test.suffix), stateObservation{}, Identity{}, true); !errors.Is(err, ErrProtocol) {
+				t.Fatalf("invalid protected direct offer returned %v", err)
+			}
+		})
+	}
+}
+
 func TestManagedNewPolicyIsExactExclusiveAndImmutable(t *testing.T) {
 	const revision = `,"settings_revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"`
 	state := func(suffix string, previous stateObservation, selectPrimary bool) (stateObservation, error) {

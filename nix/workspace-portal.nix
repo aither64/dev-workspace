@@ -1,4 +1,4 @@
-{ snajpagentTerminalAttach, enrollmentPackage, managedNewPackage, nativeLocales }:
+{ snajpagentTerminalAttach, enrollmentPackage, managedNewPackage, gatewayTurnsPackage, nativeLocales }:
 {
   activationEnvironmentAliases ? [ ],
   bash,
@@ -372,6 +372,9 @@ assert lib.assertMsg (usesCanonicalNative enrollmentPackage)
   "snajpagent Codex enrollment requires the canonical locked native derivation and output";
 assert lib.assertMsg (usesCanonicalNative managedNewPackage)
   "snajpagent managed New requires the canonical locked native derivation and output";
+assert lib.assertMsg (
+  gatewayTurnsPackage == null || (managedNewPackage != null && usesCanonicalNative gatewayTurnsPackage)
+) "snajpagent gateway turns require managed New with the canonical locked native derivation and output";
 assert lib.assertMsg validPiProviderConfig
   "dev-workspace piProviderConfig requires a schema-1 catalog/default object bounded to 1 MiB";
 assert lib.assertMsg validPiModelConfig
@@ -775,6 +778,27 @@ buildGoModule ({
         grep -Fxq 'managed New protected page package proof passed' "$new_tmp/readback.log"
         printf '%s\n' '{"schema":1,"managed_new_contract":1}' >"$new_tmp/marker.json"
         install -Dm444 "$new_tmp/marker.json" "$out/share/dev-workspace/snajpagent-managed-new.json"
+      )
+    ''}${lib.optionalString (gatewayTurnsPackage != null) ''
+      (
+        set -eu
+        test -f "$out/share/dev-workspace/snajpagent-managed-new.json"
+        test "$(readlink "$out/bin/snajpagent")" = ${snajpagentExecutable}
+        turns_tmp=$(${coreutils}/bin/mktemp -d /tmp/snajpagent-turns.XXXXXXXX)
+        trap '${coreutils}/bin/rm -rf -- "$turns_tmp"' EXIT
+        if ! ${coreutils}/bin/timeout --kill-after=5s 40s \
+          ${coreutils}/bin/env -i HOME="$turns_tmp" TMPDIR="$turns_tmp" LC_ALL=C.UTF-8 \
+          LOCALE_ARCHIVE=${nativeLocales}/lib/locale/locale-archive \
+          SNAJP_PACKAGE_PYTHON=${python3}/bin/python3 SNAJP_PACKAGE_SCRIPT=${./tests/snajpagent-managed-new.py} \
+          SNAJP_PACKAGE_BINARY="$out/bin/snajpagent" "$TMPDIR/snajpagent-managed-new-probe" \
+          -test.run='^TestManagedNewPackageGatewayTurns$' -test.v -test.timeout=35s \
+          >"$turns_tmp/proof.log" 2>&1; then
+          cat "$turns_tmp/proof.log" >&2
+          exit 1
+        fi
+        grep -Fxq 'gateway turns package proof passed' "$turns_tmp/proof.log"
+        printf '%s\n' '{"schema":1,"gateway_turns_contract":1}' >"$turns_tmp/marker.json"
+        install -Dm444 "$turns_tmp/marker.json" "$out/share/dev-workspace/snajpagent-gateway-turns.json"
       )
     ''}
     cmp ${codexModelCatalog} "$out/share/workspace-portal/codex-models.json"

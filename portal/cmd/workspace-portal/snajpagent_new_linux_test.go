@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/leadattach"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	portalweb "github.com/aither64/dev-workspace/portal/internal/web"
@@ -241,8 +243,12 @@ func TestInstalledSnajpagentGatewayTurnsHold(t *testing.T) {
 				t.Fatalf("foreign inventory declaration changed absence: %+v, %v", pinned, err)
 			}
 
-			f.deps.loadServices = func(ctx context.Context, options serveOptions, check func(context.Context, string, string) error) (*portalweb.SnajpagentNewServices, error) {
-				return composeServeSnajpagentNew(ctx, options, check, load, verify)
+			f.deps.loadCold = func(ctx context.Context, options serveOptions, ordinary, paired workspaceRegistrationReader) (*portalweb.SnajpagentNewServices, func(context.Context, *os.File) error, error) {
+				return prepareSnajpagentCold(ctx, options, ordinary, paired, snajpagentColdDependencies{
+					load: load, verifyPackage: verify,
+					verifyPair:  func(serveOptions, snajpagentNewAuthority) (string, error) { return "native", nil },
+					checkAbsent: portalweb.CheckSnajpagentManagedDeliveryAbsent,
+				})
 			}
 			f.deps.verifyMarker = func(string) error {
 				t.Error("paired attach entered terminal marker verification")
@@ -254,6 +260,409 @@ func TestInstalledSnajpagentGatewayTurnsHold(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSnajpagentColdDecisionFreezesSelectionAndOrdinaryAbsence(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("installed portal runs as workspace owner")
+	}
+	root := t.TempDir()
+	state := filepath.Join(root, "state")
+	workspace := filepath.Join(root, "workspace")
+	authorityDir := filepath.Join(root, "runtime", "authority")
+	for _, path := range []string{state, workspace, authorityDir} {
+		if err := os.MkdirAll(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	transitionPath := filepath.Join(state, "transition.lock")
+	transition, err := os.OpenFile(transitionPath, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer transition.Close()
+	if err := unix.Flock(int(transition.Fd()), unix.LOCK_SH); err != nil {
+		t.Fatal(err)
+	}
+	options := serveOptions{workspace: workspace, workspaceName: "fixture", userStateRoot: state,
+		authorityDir: authorityDir, transitionLock: transitionPath, packageRoot: filepath.Join(root, "app")}
+	authority := snajpagentNewAuthority{Schema: 1, WorkspaceName: options.workspaceName, WorkspaceRoot: options.workspace,
+		GatewayProvider: "fixture", OwnerUID: os.Geteuid(), OwnerHome: root, StateRoot: filepath.Join(root, "native"),
+		HostHelper: fixtureSnajpagentHostHelper, NixStore: fixtureSnajpagentNixStore}
+	ordinary := func(ctx context.Context, name, workspace string) error {
+		if name != options.workspaceName || workspace != options.workspace {
+			return errors.New("wrong registration")
+		}
+		return ctx.Err()
+	}
+
+	t.Run("absence stays absent", func(t *testing.T) {
+		current := snajpagentNewAuthority{}
+		currentErr := error(os.ErrNotExist)
+		absentCalls := 0
+		dependencies := snajpagentColdDependencies{
+			load:          func() (snajpagentNewAuthority, error) { return current, currentErr },
+			verifyPackage: func(serveOptions, snajpagentNewAuthority) error { return nil },
+			verifyPair:    func(serveOptions, snajpagentNewAuthority) (string, error) { return "native", nil },
+			checkAbsent: func(ctx context.Context, _ portalweb.SnajpagentInventoryScope, admit func(context.Context) error) error {
+				absentCalls++
+				if err := admit(ctx); err != nil {
+					return err
+				}
+				return admit(ctx)
+			},
+		}
+		services, cold, err := prepareSnajpagentCold(t.Context(), options, ordinary, ordinary, dependencies)
+		if err != nil || services != nil || cold(t.Context(), transition) != nil || absentCalls != 1 {
+			t.Fatalf("clean absence = %+v, %v, checks %d", services, err, absentCalls)
+		}
+		currentErr = nil
+		current = authority
+		if err := cold(t.Context(), transition); !errors.Is(err, errSnajpagentNewAuthority) || absentCalls != 1 {
+			t.Fatalf("late declaration replaced absence: %v, checks %d", err, absentCalls)
+		}
+	})
+
+	t.Run("uncertain read cannot recover", func(t *testing.T) {
+		reads := 0
+		dependencies := snajpagentColdDependencies{
+			load: func() (snajpagentNewAuthority, error) {
+				reads++
+				if reads == 1 {
+					return snajpagentNewAuthority{}, errors.New("interrupted declaration")
+				}
+				return snajpagentNewAuthority{}, os.ErrNotExist
+			},
+			verifyPackage: func(serveOptions, snajpagentNewAuthority) error { return nil },
+			verifyPair:    func(serveOptions, snajpagentNewAuthority) (string, error) { return "native", nil },
+			checkAbsent: func(context.Context, portalweb.SnajpagentInventoryScope, func(context.Context) error) error {
+				t.Fatal("uncertain selection reached absence scan")
+				return nil
+			},
+		}
+		_, cold, err := prepareSnajpagentCold(t.Context(), options, ordinary, ordinary, dependencies)
+		if err == nil || !errors.Is(cold(t.Context(), transition), errSnajpagentNewAuthority) || reads != 1 {
+			t.Fatalf("uncertain declaration recovered: %v, reads %d", err, reads)
+		}
+	})
+
+	t.Run("legacy service and selection stay exact", func(t *testing.T) {
+		current := authority
+		packageChecks, absenceChecks := 0, 0
+		dependencies := snajpagentColdDependencies{
+			load:          func() (snajpagentNewAuthority, error) { return current, nil },
+			verifyPackage: func(serveOptions, snajpagentNewAuthority) error { packageChecks++; return nil },
+			verifyPair:    func(serveOptions, snajpagentNewAuthority) (string, error) { return "native", nil },
+			checkAbsent: func(ctx context.Context, _ portalweb.SnajpagentInventoryScope, admit func(context.Context) error) error {
+				absenceChecks++
+				return admit(ctx)
+			},
+		}
+		services, cold, err := prepareSnajpagentCold(t.Context(), options, ordinary, ordinary, dependencies)
+		if err != nil || services == nil || cold(t.Context(), transition) != nil || packageChecks != 2 || absenceChecks != 1 {
+			t.Fatalf("legacy cold admission = %+v, %v, package %d absence %d", services, err, packageChecks, absenceChecks)
+		}
+		current.GatewayProvider = "changed"
+		if err := cold(t.Context(), transition); !errors.Is(err, errSnajpagentNewAuthority) || absenceChecks != 1 {
+			t.Fatalf("changed legacy selection admitted: %v", err)
+		}
+	})
+
+	t.Run("optional legacy composition failure stays passive", func(t *testing.T) {
+		absenceChecks := 0
+		dependencies := snajpagentColdDependencies{
+			load:          func() (snajpagentNewAuthority, error) { return authority, nil },
+			verifyPackage: func(serveOptions, snajpagentNewAuthority) error { return errors.New("optional package unavailable") },
+			verifyPair:    func(serveOptions, snajpagentNewAuthority) (string, error) { return "native", nil },
+			checkAbsent: func(ctx context.Context, _ portalweb.SnajpagentInventoryScope, admit func(context.Context) error) error {
+				absenceChecks++
+				return admit(ctx)
+			},
+		}
+		services, cold, err := prepareSnajpagentCold(t.Context(), options, ordinary, ordinary, dependencies)
+		if services != nil || err == nil || cold(t.Context(), transition) != nil || absenceChecks != 1 {
+			t.Fatalf("optional legacy failure gained service or blocked ordinary start: %+v, %v, checks %d", services, err, absenceChecks)
+		}
+	})
+
+	t.Run("legacy cold admission uses ordinary registration", func(t *testing.T) {
+		ordinaryChecks, webChecks, absenceChecks := 0, 0, 0
+		decision := snajpagentColdDecision{
+			state: snajpagentColdLegacy, authority: authority,
+			services: snajpagentColdServices{Present: true, HistoryPair: true}, compositionFailed: true,
+			options: options,
+			ordinary: func(ctx context.Context, name, workspace string) error {
+				ordinaryChecks++
+				if name != options.workspaceName || workspace != options.workspace {
+					return errors.New("wrong ordinary registration")
+				}
+				return ctx.Err()
+			},
+			paired: func(context.Context, string, string) error {
+				webChecks++
+				return errors.New("changed web aliases")
+			},
+			dependencies: snajpagentColdDependencies{
+				load: func() (snajpagentNewAuthority, error) { return authority, nil },
+				checkAbsent: func(ctx context.Context, _ portalweb.SnajpagentInventoryScope, admit func(context.Context) error) error {
+					absenceChecks++
+					return admit(ctx)
+				},
+			},
+		}
+		if err := decision.check(t.Context(), transition); err != nil || ordinaryChecks != 2 || webChecks != 0 || absenceChecks != 1 {
+			t.Fatalf("legacy cold registration = %v, ordinary %d web %d absence %d", err, ordinaryChecks, webChecks, absenceChecks)
+		}
+		for _, path := range []string{inputdelivery.ManagedProvisionPath(state, workspace), inputdelivery.ManagedPath(state, workspace)} {
+			if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("legacy cold admission created %s: %v", path, err)
+			}
+		}
+	})
+
+	t.Run("unrelated declaration remains passive", func(t *testing.T) {
+		unrelated := authority
+		unrelated.WorkspaceName = "other"
+		packageChecks, absenceChecks := 0, 0
+		dependencies := snajpagentColdDependencies{
+			load:          func() (snajpagentNewAuthority, error) { return unrelated, nil },
+			verifyPackage: func(serveOptions, snajpagentNewAuthority) error { packageChecks++; return nil },
+			verifyPair:    func(serveOptions, snajpagentNewAuthority) (string, error) { return "native", nil },
+			checkAbsent: func(ctx context.Context, _ portalweb.SnajpagentInventoryScope, admit func(context.Context) error) error {
+				absenceChecks++
+				return admit(ctx)
+			},
+		}
+		services, cold, err := prepareSnajpagentCold(t.Context(), options, ordinary, ordinary, dependencies)
+		if err != nil || services != nil || cold(t.Context(), transition) != nil || packageChecks != 0 || absenceChecks != 1 {
+			t.Fatalf("unrelated declaration changed ordinary start: %+v, %v, package %d absence %d", services, err, packageChecks, absenceChecks)
+		}
+	})
+
+	t.Run("failed paired composition cannot recover", func(t *testing.T) {
+		paired := authority
+		paired.Schema, paired.GatewayTurns = 3, "read"
+		pairChecks := 0
+		dependencies := snajpagentColdDependencies{
+			load:          func() (snajpagentNewAuthority, error) { return paired, nil },
+			verifyPackage: func(serveOptions, snajpagentNewAuthority) error { return nil },
+			verifyPair: func(serveOptions, snajpagentNewAuthority) (string, error) {
+				pairChecks++
+				if pairChecks == 1 {
+					return "", errors.New("preliminary pair unavailable")
+				}
+				return "native", nil
+			},
+			checkAbsent: func(context.Context, portalweb.SnajpagentInventoryScope, func(context.Context) error) error {
+				t.Fatal("failed pair used ordinary absence")
+				return nil
+			},
+		}
+		services, cold, err := prepareSnajpagentCold(t.Context(), options, ordinary, ordinary, dependencies)
+		if services != nil || err == nil || !errors.Is(cold(t.Context(), transition), errSnajpagentNewAuthority) || pairChecks != 1 {
+			t.Fatalf("failed preliminary pair recovered: %+v, %v, checks %d", services, err, pairChecks)
+		}
+	})
+}
+
+func TestSnajpagentColdDecisionChecksProvisionedPairBeforeHold(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("installed portal runs as workspace owner")
+	}
+	for _, mode := range []string{"read", "write"} {
+		t.Run(mode, func(t *testing.T) {
+			root := t.TempDir()
+			state := filepath.Join(root, "state")
+			workspace := filepath.Join(root, "workspace")
+			authorityDir := filepath.Join(root, "runtime", "authority")
+			for _, path := range []string{state, workspace, authorityDir} {
+				if err := os.MkdirAll(path, 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			transitionPath := filepath.Join(state, "transition.lock")
+			transition, err := os.OpenFile(transitionPath, os.O_CREATE|os.O_RDWR, 0600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer transition.Close()
+			if err := unix.Flock(int(transition.Fd()), unix.LOCK_SH); err != nil {
+				t.Fatal(err)
+			}
+			options := serveOptions{workspace: workspace, workspaceName: "fixture", userStateRoot: state,
+				authorityDir: authorityDir, transitionLock: transitionPath, packageRoot: filepath.Join(root, "app")}
+			authority := snajpagentNewAuthority{Schema: 3, GatewayTurns: mode,
+				WorkspaceName: options.workspaceName, WorkspaceRoot: options.workspace, GatewayProvider: "fixture",
+				OwnerUID: os.Geteuid(), OwnerHome: root, StateRoot: filepath.Join(root, "native"),
+				HostHelper: fixtureSnajpagentHostHelper, NixStore: fixtureSnajpagentNixStore}
+			if err := os.MkdirAll(filepath.Dir(inputdelivery.ManagedProvisionPath(state, workspace)), 0700); err != nil {
+				t.Fatal(err)
+			}
+			gate := func(_ context.Context, run func() error) error { return run() }
+			store, err := inputdelivery.ProvisionManaged(t.Context(), state,
+				inputdelivery.ManagedProvisionScope{WorkspaceName: options.workspaceName, Workspace: workspace}, gate,
+				func(context.Context, inputdelivery.ManagedProvisionScope) error { return nil })
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Close(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			database := inputdelivery.ManagedPath(state, workspace)
+			if got := managedOpenFileCount(t, database); got != 0 {
+				t.Fatalf("provisioning fixture retained %d database descriptors", got)
+			}
+			t.Run("complete proof closes before hold", func(t *testing.T) {
+				pairChecks, registrationChecks := 0, 0
+				var opened *inputdelivery.ManagedStore
+				registration := func(ctx context.Context, name, root string) error {
+					registrationChecks++
+					if name != options.workspaceName || root != workspace {
+						return errors.New("wrong scope")
+					}
+					return ctx.Err()
+				}
+				dependencies := pairedColdDependencies(t, authority, root, &pairChecks, &opened)
+				services, cold, err := prepareSnajpagentCold(t.Context(), options, registration, registration, dependencies)
+				if services != nil || !errors.Is(err, errSnajpagentNewAuthority) {
+					t.Fatalf("paired selection exposed service: %+v, %v", services, err)
+				}
+				if err := cold(t.Context(), transition); !errors.Is(err, errSnajpagentNewAuthority) || pairChecks != 4 || registrationChecks != 4 {
+					t.Fatalf("paired cold proof = %v, pair checks %d, registration checks %d", err, pairChecks, registrationChecks)
+				}
+				if got := managedOpenFileCount(t, database); got != 0 {
+					t.Fatalf("complete proof retained %d database descriptors", got)
+				}
+				assertManagedStoreClosed(t, opened)
+			})
+			t.Run("late audience withdrawal closes", func(t *testing.T) {
+				pairChecks, registrationChecks := 0, 0
+				var opened *inputdelivery.ManagedStore
+				registration := func(ctx context.Context, name, root string) error {
+					registrationChecks++
+					if name != options.workspaceName || root != workspace {
+						return errors.New("wrong scope")
+					}
+					if registrationChecks >= 3 {
+						if opened == nil {
+							t.Fatal("audience changed before the provisioned store was returned")
+						}
+						return errors.New("web audience withdrawn")
+					}
+					return ctx.Err()
+				}
+				services, cold, err := prepareSnajpagentCold(t.Context(), options, registration, registration,
+					pairedColdDependencies(t, authority, root, &pairChecks, &opened))
+				if services != nil || !errors.Is(err, errSnajpagentNewAuthority) {
+					t.Fatalf("withdrawal selection exposed service: %+v, %v", services, err)
+				}
+				if err := cold(t.Context(), transition); !errors.Is(err, errSnajpagentNewAuthority) || registrationChecks != 4 {
+					t.Fatalf("late audience withdrawal = %v, registration checks %d", err, registrationChecks)
+				}
+				if got := managedOpenFileCount(t, database); got != 0 {
+					t.Fatalf("audience withdrawal retained %d database descriptors", got)
+				}
+				assertManagedStoreClosed(t, opened)
+			})
+			t.Run("late cancellation closes and preserves cause", func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				pairChecks := 0
+				var opened *inputdelivery.ManagedStore
+				registration := func(ctx context.Context, name, root string) error {
+					if name != options.workspaceName || root != workspace {
+						return errors.New("wrong scope")
+					}
+					return ctx.Err()
+				}
+				dependencies := pairedColdDependencies(t, authority, root, &pairChecks, &opened)
+				verify := dependencies.verifyPair
+				dependencies.verifyPair = func(options serveOptions, authority snajpagentNewAuthority) (string, error) {
+					native, err := verify(options, authority)
+					if pairChecks == 3 {
+						if opened == nil {
+							t.Fatal("context canceled before the provisioned store was returned")
+						}
+						cancel()
+					}
+					return native, err
+				}
+				services, cold, err := prepareSnajpagentCold(ctx, options, registration, registration, dependencies)
+				if services != nil || !errors.Is(err, errSnajpagentNewAuthority) {
+					t.Fatalf("cancel selection exposed service: %+v, %v", services, err)
+				}
+				if err := cold(ctx, transition); !errors.Is(err, context.Canceled) {
+					t.Fatalf("late cancellation = %v", err)
+				}
+				if got := managedOpenFileCount(t, database); got != 0 {
+					t.Fatalf("late cancellation retained %d database descriptors", got)
+				}
+				assertManagedStoreClosed(t, opened)
+			})
+			reopened, err := inputdelivery.OpenProvisionedManaged(t.Context(), state,
+				inputdelivery.ManagedProvisionScope{WorkspaceName: options.workspaceName, Workspace: workspace}, gate)
+			if err != nil {
+				t.Fatalf("cold proof damaged provisioned pair: %v", err)
+			}
+			if err := reopened.Close(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func pairedColdDependencies(t *testing.T, authority snajpagentNewAuthority, root string, pairChecks *int,
+	opened **inputdelivery.ManagedStore) snajpagentColdDependencies {
+	t.Helper()
+	return snajpagentColdDependencies{
+		load:          func() (snajpagentNewAuthority, error) { return authority, nil },
+		verifyPackage: func(serveOptions, snajpagentNewAuthority) error { return nil },
+		verifyPair: func(serveOptions, snajpagentNewAuthority) (string, error) {
+			(*pairChecks)++
+			return filepath.Join(root, "native", "bin", "snajpagent"), nil
+		},
+		checkAbsent: func(context.Context, portalweb.SnajpagentInventoryScope, func(context.Context) error) error {
+			t.Fatal("paired selection used ordinary absence")
+			return nil
+		},
+		openProvisioned: func(ctx context.Context, root string, scope inputdelivery.ManagedProvisionScope, gate inputdelivery.Gate) (*inputdelivery.ManagedStore, error) {
+			store, err := inputdelivery.OpenProvisionedManaged(ctx, root, scope, gate)
+			*opened = store
+			return store, err
+		},
+	}
+}
+
+func assertManagedStoreClosed(t *testing.T, store *inputdelivery.ManagedStore) {
+	t.Helper()
+	if store == nil {
+		t.Fatal("provisioned store was not returned")
+	}
+	_, err := store.Claimed(t.Context(), inputdelivery.ManagedClaim{
+		SessionID: strings.Repeat("a", 32), InstanceID: strings.Repeat("b", 32), RequestID: strings.Repeat("c", 32),
+	})
+	if !errors.Is(err, sql.ErrConnDone) {
+		t.Fatalf("provisioned store remained usable after cold proof: %v", err)
+	}
+}
+
+func managedOpenFileCount(t *testing.T, database string) int {
+	t.Helper()
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	for _, entry := range entries {
+		target, err := os.Readlink(filepath.Join("/proc/self/fd", entry.Name()))
+		if err != nil {
+			continue
+		}
+		target = strings.TrimSuffix(target, " (deleted)")
+		if target == database || target == database+"-wal" || target == database+"-shm" {
+			count++
+		}
+	}
+	return count
 }
 
 func TestInstalledSnajpagentInventoryDeclarationUncertainty(t *testing.T) {

@@ -23,20 +23,28 @@ type DirectWatermark struct {
 // DirectRequest freezes the expectation for one direct submission. Keep it
 // through passive recovery, including the original controller generation.
 type DirectRequest struct {
-	Owner      Identity
-	RequestID  string
-	Generation uint64
-	Watermark  DirectWatermark
-	TextSHA256 string
+	Owner                   Identity
+	RequestID               string
+	Generation              uint64
+	Watermark               DirectWatermark
+	TextSHA256              string
+	ProtectedDirectRevision string
 }
 
 // NewDirectRequest commits the exact text without retaining it in the witness.
-func NewDirectRequest(owner Identity, id string, generation uint64, watermark DirectWatermark, text string) (DirectRequest, error) {
-	if !validInput(id, text) {
+func NewDirectRequest(owner Identity, id string, generation uint64, watermark DirectWatermark, text string,
+	protectedDirectRevision ...string) (DirectRequest, error) {
+	if !validInput(id, text) || len(protectedDirectRevision) > 1 {
 		return DirectRequest{}, ErrInvalidInput
 	}
 	request := DirectRequest{Owner: owner, RequestID: id, Generation: generation,
 		Watermark: watermark, TextSHA256: directTextDigest(text)}
+	if len(protectedDirectRevision) == 1 {
+		request.ProtectedDirectRevision = protectedDirectRevision[0]
+		if !lowerHex(request.ProtectedDirectRevision, 64) {
+			return DirectRequest{}, ErrInvalidInput
+		}
+	}
 	if !request.valid() {
 		return DirectRequest{}, ErrInvalidInput
 	}
@@ -52,7 +60,8 @@ func (r DirectRequest) valid() bool {
 	return lowerHex(r.Owner.SessionID, 32) && lowerHex(r.Owner.InstanceID, 32) &&
 		lowerHex(r.RequestID, 32) && r.Generation > 0 && r.Generation <= math.MaxInt64 &&
 		r.Watermark.Sequence > 0 && validJournalBoundary(r.Watermark.Sequence, r.Watermark.End, r.Watermark.SHA256) &&
-		lowerHex(r.TextSHA256, 64)
+		lowerHex(r.TextSHA256, 64) &&
+		(r.ProtectedDirectRevision == "" || lowerHex(r.ProtectedDirectRevision, 64))
 }
 
 // DirectReceipt separates an exact scoped observation from a bare unknown
@@ -114,12 +123,19 @@ func (c *Client) SubmitDirect(ctx context.Context, controller Controller, target
 	if err := ctx.Err(); err != nil {
 		return DirectReceipt{}, err
 	}
+	if target.ProtectedDirectRevision != "" && !c.matchesProtectedDirectOffer(target) {
+		return DirectReceipt{}, ErrRefused
+	}
 	unknown := DirectReceipt{Request: target, Status: Unknown}
-	reply, err := c.sendSubmission(ctx, map[string]any{
+	request := map[string]any{
 		"type": DirectSubmitCapability, "id": target.RequestID, "generation": target.Generation,
 		"session": target.Owner.SessionID, "instance": target.Owner.InstanceID,
 		"watermark": target.Watermark, "text": text,
-	}, target.RequestID)
+	}
+	if target.ProtectedDirectRevision != "" {
+		request["protected_direct_revision"] = target.ProtectedDirectRevision
+	}
+	reply, err := c.sendSubmission(ctx, request, target.RequestID)
 	if err != nil {
 		return unknown, err
 	}
@@ -131,6 +147,13 @@ func (c *Client) SubmitDirect(ctx context.Context, controller Controller, target
 		c.pendingID, c.pendingDirect = target.RequestID, target
 	}
 	return receipt, nil
+}
+
+func (c *Client) matchesProtectedDirectOffer(target DirectRequest) bool {
+	state := c.state.State
+	return state.ProtectedDirectRevision == target.ProtectedDirectRevision &&
+		state.Sequence == target.Watermark.Sequence && state.End == target.Watermark.End &&
+		state.SHA256 == target.Watermark.SHA256
 }
 
 // AwaitDirectReceipt reads the pushed settlement after an observed Pending
@@ -244,11 +267,19 @@ func decodeDirectReceipt(reply message, target DirectRequest, lookup bool) (Dire
 
 func matchesDirectExpectation(raw []byte, target DirectRequest) bool {
 	expected, err := decodeObject(raw)
-	if err != nil || len(expected) != 5 {
+	fields := 5
+	if target.ProtectedDirectRevision != "" {
+		fields++
+	}
+	if err != nil || len(expected) != fields {
 		return false
 	}
 	var actual DirectRequest
 	actual.RequestID = target.RequestID
+	if target.ProtectedDirectRevision != "" &&
+		!expected.read("protected_direct_revision", &actual.ProtectedDirectRevision) {
+		return false
+	}
 	watermark, err := decodeObject(expected["watermark"])
 	return err == nil && len(watermark) == 3 &&
 		expected.read("session", &actual.Owner.SessionID) && expected.read("instance", &actual.Owner.InstanceID) &&

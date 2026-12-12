@@ -13,12 +13,12 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 )
 
-func directAdapterFixture(t *testing.T, target backend.Identity, lease uint64) *DirectAdapter {
+func directAdapterFixture(t *testing.T, target backend.Identity, lease uint64, revision ...string) *DirectAdapter {
 	t.Helper()
 	a, err := BindDirect(Target{Identity: target, OwnerInstance: ownerID}, Attempt{
 		Identity: identity, OwnerInstance: ownerID,
 		Request: backend.SendRequest{ClientUserMessageID: requestID, Message: prompt},
-	}, lease, sessionview.DirectWatermark{Sequence: 11, End: 1500, SHA256: strings.Repeat("a", 64)})
+	}, lease, sessionview.DirectWatermark{Sequence: 11, End: 1500, SHA256: strings.Repeat("a", 64)}, revision...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -34,15 +34,38 @@ func directSubmitFrame() wire {
 		"instance": ownerID, "watermark": directBoundary(), "text": prompt}
 }
 
+func directSubmitFrameFor(a *DirectAdapter) wire {
+	frame := directSubmitFrame()
+	if a.request.ProtectedDirectRevision != "" {
+		frame["protected_direct_revision"] = a.request.ProtectedDirectRevision
+	}
+	return frame
+}
+
 func directReply(a *DirectAdapter, status sessionview.ReceiptStatus, seq uint64, event string) wire {
-	reply := wire{"type": "result", "id": requestID, "operation": "submit_direct", "status": status, "expected": wire{
+	expected := wire{
 		"session": sessionID, "instance": ownerID, "generation": a.request.Generation,
 		"watermark": directBoundary(), "text_sha256": a.request.TextSHA256,
-	}}
+	}
+	if a.request.ProtectedDirectRevision != "" {
+		expected["protected_direct_revision"] = a.request.ProtectedDirectRevision
+	}
+	reply := wire{"type": "result", "id": requestID, "operation": "submit_direct", "status": status,
+		"expected": expected}
 	if status != sessionview.Pending {
 		reply["seq"], reply["event"], reply["draft_cleared"] = seq, event, 0
 	}
 	return reply
+}
+
+func directState(revision, offer string) wire {
+	state := wire{"seq": 11, "end": 1500, "sha256": strings.Repeat("a", 64), "schema": 4,
+		"active": false, "provider": "fixture", "model": "model", "effort": "high", "service_tier": "",
+		"settings_revision": revision, "managed_new_select_v1": 1}
+	if offer != "" {
+		state["protected_direct_revision"] = offer
+	}
+	return wire{"type": "state", "state": state}
 }
 
 func directController(t *testing.T, client *sessionview.Client) sessionview.Controller {
@@ -305,3 +328,102 @@ func TestDirectAdapterRefusesReplacementAndStaleLease(t *testing.T) {
 		})
 	}
 }
+
+func TestGuardedDirectAdapterRecoversWithoutCurrentOffer(t *testing.T) {
+	revision := strings.Repeat("c", 64)
+	withdrawn := errors.New("fixture guarded admission withdrawn")
+	for _, mode := range []string{"authority lost after pending", "reply lost"} {
+		t.Run(mode, func(t *testing.T) {
+			a := directAdapterFixture(t, identity, generation, revision)
+			socket := startPeer(t, func(p peer) {
+				p.helloFeatures(ownerID, "control", "receipts", "submit", "submit_direct", "select_primary")
+				p.reply(directState(revision, revision))
+				p.bind()
+				p.want(directSubmitFrameFor(a))
+				if mode == "authority lost after pending" {
+					p.reply(directReply(a, sessionview.Pending, 0, ""))
+					p.wantClose()
+				}
+			})
+			client := dialFixture(t, socket, ownerID)
+			state, err := client.NextState(t.Context())
+			if err != nil || state.ProtectedDirectRevision != revision || state.Sequence != 11 {
+				t.Fatalf("initial protected offer = %+v, %v", state, err)
+			}
+			controller := directController(t, client)
+			checks := 0
+			result, err := a.DispatchClient(t.Context(), identity, client, controller, func(context.Context) error {
+				checks++
+				if mode == "authority lost after pending" && checks == 2 {
+					return withdrawn
+				}
+				return nil
+			})
+			var saved sessionview.DirectReceipt
+			if mode == "authority lost after pending" {
+				saved = sessionview.DirectReceipt{Request: a.request, Status: sessionview.Pending, Scoped: true}
+				if !errors.Is(err, withdrawn) || result.Outcome != backend.Unknown || result.Native != saved || checks != 2 {
+					t.Fatalf("withdrawn dispatch = %+v, %v, checks=%d", result, err, checks)
+				}
+				closeFixtureClient(t, client)
+			} else if !errors.Is(err, io.EOF) || result != directResultOf(backend.Unknown) || checks != 2 {
+				t.Fatalf("lost guarded reply = %+v, %v, checks=%d", result, err, checks)
+			}
+
+			lookupSocket := startPeer(t, func(p peer) {
+				p.helloFeatures(ownerID, "receipts", "submit_direct")
+				p.want(wire{"type": "receipt", "id": requestID})
+				p.reply(directReply(a, sessionview.Committed, 12, "input_received"))
+				p.wantClose()
+			})
+			lookup := dialFixture(t, lookupSocket, ownerID)
+			lookupChecks := 0
+			result, err = a.LookupClient(t.Context(), identity, lookup, saved, func(context.Context) error {
+				lookupChecks++
+				return nil
+			})
+			if err != nil || result.Outcome != backend.Accepted || result.Native.Request != a.request ||
+				result.Native.Status != sessionview.Committed || result.Native.Sequence != 12 ||
+				result.Native.Event != "input_received" || lookupChecks != 2 {
+				t.Fatalf("guarded passive recovery = %+v, %v, checks=%d", result, err, lookupChecks)
+			}
+			closeFixtureClient(t, lookup)
+		})
+	}
+}
+
+func TestGuardedDirectAdapterRejectsChangedSavedRevisionBeforeIO(t *testing.T) {
+	revision := strings.Repeat("c", 64)
+	a := directAdapterFixture(t, identity, generation, revision)
+	changed := a.request
+	changed.ProtectedDirectRevision = strings.Repeat("d", 64)
+	saved := sessionview.DirectReceipt{Request: changed, Status: sessionview.Pending, Scoped: true}
+	socket := startPeer(t, func(p peer) {
+		p.helloFeatures(ownerID, "receipts", "submit_direct")
+		p.wantClose()
+	})
+	client := dialFixture(t, socket, ownerID)
+	result, err := a.LookupClient(t.Context(), identity, client, saved, func(context.Context) error {
+		t.Fatal("mismatched saved revision reached admission")
+		return nil
+	})
+	if !errors.Is(err, sessionview.ErrInvalidInput) || result != directResultOf(backend.Unknown) {
+		t.Fatalf("mismatched saved revision = %+v, %v", result, err)
+	}
+	closeFixtureClient(t, client)
+}
+
+func TestBindDirectRequiresStrictOptionalRevision(t *testing.T) {
+	target := Target{Identity: identity, OwnerInstance: ownerID}
+	attempt := Attempt{Identity: identity, OwnerInstance: ownerID,
+		Request: backend.SendRequest{ClientUserMessageID: requestID, Message: prompt}}
+	watermark := sessionview.DirectWatermark{Sequence: 11, End: 1500, SHA256: strings.Repeat("a", 64)}
+	for _, revisions := range [][]string{{""}, {strings.Repeat("A", 64)}, {strings.Repeat("a", 63)},
+		{revisionForTest(), revisionForTest()}} {
+		if got, err := BindDirect(target, attempt, generation, watermark, revisions...); !errors.Is(err, sessionview.ErrInvalidInput) || got != nil {
+			t.Fatalf("invalid revisions %q = %+v, %v", revisions, got, err)
+		}
+	}
+}
+
+func revisionForTest() string { return strings.Repeat("c", 64) }

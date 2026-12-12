@@ -1027,15 +1027,19 @@ module DevWorkspaceHost
       end
     end
 
-    def require_no_foreign_maintenance!
+    def require_no_foreign_maintenance!(allow_owner: true)
       return if Dir.glob(File.join(@state, 'maintenance', '**', '*.json')).empty?
 
       response = maintenance_control({'action' => 'active'})
       return if response.fetch('status') == 'none'
       operation = response.fetch('operation')
       return if %w[complete cancelled].include?(operation.fetch('phase'))
-      owner = @maintenance_operation || (private_activation? && @env['DEV_WORKSPACE_MAINTENANCE_ACTIVATION'])
-      raise Error, 'workspace maintenance must finish or recover before another transition' unless owner == operation.fetch('operationId')
+      if allow_owner
+        owner = @maintenance_operation || (private_activation? && @env['DEV_WORKSPACE_MAINTENANCE_ACTIVATION'])
+        return if owner == operation.fetch('operationId')
+      end
+
+      raise Error, 'workspace maintenance must finish or recover before another transition'
     end
 
     # Only unrelated lifecycle-recovery equality ignores this additive host

@@ -441,6 +441,7 @@ module DevWorkspaceHost
       when 'recover-archive' then recover_archive(argv)
       when 'recover-delete' then recover_delete(argv)
       when 'recover-failed-creation-delete' then recover_failed_creation_delete(argv)
+      when 'provision-snajpagent' then provision_snajpagent(argv)
       when 'rollback' then with_current_generation_lock { rollback(argv) }
       when 'suspend' then with_current_generation_lock { suspend(argv) }
       when 'resume' then with_current_generation_lock { resume_services(argv) }
@@ -1903,7 +1904,7 @@ module DevWorkspaceHost
       !!inherited_exclusive_transition_file
     end
 
-    def inherited_exclusive_transition_file
+    def inherited_exclusive_transition_file(held_only: false)
       descriptor = Integer(@env.fetch('DEV_WORKSPACE_TRANSITION_LOCK_FD', ''), 10)
       return false if descriptor < 3
       return false if File.symlink?(transition_lock_file)
@@ -1914,6 +1915,10 @@ module DevWorkspaceHost
       return false unless expected.file? && actual.file? &&
                           expected.dev == actual.dev && expected.ino == actual.ino &&
                           actual.uid == Process.euid && (actual.mode & 0o777) == 0o600
+
+      if held_only
+        return (actual.mode & 0o7777) == 0o600 && inherited_exclusive_flock?(descriptor) && inherited
+      end
 
       probe = File.open(transition_lock_file, File::RDWR | File::NOFOLLOW)
       acquired = probe.flock(File::LOCK_SH | File::LOCK_NB)
@@ -1926,6 +1931,14 @@ module DevWorkspaceHost
     ensure
       probe&.flock(File::LOCK_UN) if acquired
       probe&.close
+    end
+
+    def inherited_exclusive_flock?(descriptor)
+      File.binread("/proc/self/fdinfo/#{descriptor}", 4096).each_line.any? do |line|
+        fields = line.split
+        fields.length == 9 && fields.first == 'lock:' &&
+          fields[2, 3] == %w[FLOCK ADVISORY WRITE] && fields.last(2) == %w[0 EOF]
+      end
     end
 
     def extract_workspace_option!(argv)
@@ -2878,9 +2891,10 @@ module DevWorkspaceHost
 
     def require_no_unfinished_lifecycle_operations!(
       entries = registry.entries,
-      operation: 'workspace operation', preserved_pi_creations: {}, package_transition_target: nil
+      operation: 'workspace operation', preserved_pi_creations: {}, package_transition_target: nil,
+      allow_maintenance_owner: true
     )
-      require_no_foreign_maintenance!
+      require_no_foreign_maintenance!(allow_owner: allow_maintenance_owner)
       entries.each do |entry|
         if package_transition_target
           require_provider_package_transition_admission!(entry, package_transition_target)
@@ -3687,9 +3701,7 @@ module DevWorkspaceHost
 
       profile = profile_link_token
       profile_identity = if profile
-                           stat = File.lstat(@profile)
-                           [stat.dev, stat.ino, stat.ctime.to_i, stat.ctime.nsec,
-                            stat.mtime.to_i, stat.mtime.nsec, File.readlink(@profile)]
+                           snajpagent_profile_identity
                          elsif File.exist?(@profile) || File.symlink?(@profile)
                            return 'unknown'
                          end
@@ -3713,6 +3725,66 @@ module DevWorkspaceHost
       retained ? 'retained' : 'absent'
     rescue Error, SystemCallError, IOError
       'unknown'
+    end
+
+    def snajpagent_profile_identity
+      stat = File.lstat(@profile)
+      [stat.dev, stat.ino, stat.ctime.to_i, stat.ctime.nsec,
+       stat.mtime.to_i, stat.mtime.nsec, File.readlink(@profile)]
+    end
+
+    def inherited_snajpagent_creation_file(path)
+      file = File.for_fd(5, autoclose: false)
+      expected, actual = File.lstat(path), file.stat
+      return false unless expected.directory? && actual.directory? &&
+                          expected.dev == actual.dev && expected.ino == actual.ino &&
+                          actual.uid == Process.euid && (actual.mode & 0o7777) == 0o700
+
+      inherited_exclusive_flock?(5) && file
+    rescue ArgumentError, SystemCallError, IOError
+      false
+    end
+
+    def provision_snajpagent(argv)
+      name, phase = argv
+      unless argv.length == 2 && %w[create verify-read].include?(phase)
+        raise Error, 'Usage: workspace-host provision-snajpagent NAME create|verify-read'
+      end
+      unless RUBY_PLATFORM.include?('linux') && Process.uid.positive? && Process.uid == Process.euid
+        raise Error, 'snajpagent provisioning requires the registered Linux workspace owner'
+      end
+
+      entry = instance_argument([name], 'provision-snajpagent')
+      require_current_package_generation!
+      profile = snajpagent_profile_identity
+      package = File.realpath(package_root)
+      authority = File.expand_path(instance_runtime(entry).fetch(:authority))
+      transition = @env['DEV_WORKSPACE_TRANSITION_LOCK_FD'] == '4' && inherited_exclusive_transition_file(held_only: true)
+      creation = transition && inherited_snajpagent_creation_file(authority)
+      unless transition && creation
+        raise Error, "snajpagent provisioning requires the parent's exclusive transition and creation locks"
+      end
+
+      require_no_unfinished_lifecycle_operations!([entry], operation: 'snajpagent provisioning', allow_maintenance_owner: false)
+      require_current_package_generation!
+      workspace = entry.fetch('root')
+      unless snajpagent_profile_identity == profile && File.realpath(package_root) == package &&
+             registry.find(name) == entry && File.realpath(workspace) == workspace &&
+             inherited_exclusive_transition_file(held_only: true) && inherited_snajpagent_creation_file(authority)
+        raise Error, 'snajpagent provisioning scope changed before dispatch'
+      end
+
+      helper = File.join(package, 'bin/workspace-portal')
+      unless File.file?(helper) && File.executable?(helper) && File.realpath(helper) == helper
+        raise Error, 'the selected package has no verified snajpagent provisioner'
+      end
+      exec(helper, 'snajpagent-runtime', 'provision-managed',
+           '--workspace', workspace, '--workspace-name', name,
+           '--registry', File.expand_path(@config), '--state-root', File.expand_path(@state),
+           '--package-root', package, '--host-profile', File.expand_path(@profile),
+           '--transition-lock', File.expand_path(transition_lock_file), '--lock-mode', 'exclusive',
+           '--profile-identity', JSON.generate(profile), '--phase', phase, '--authority-dir', authority,
+           4 => transition, 5 => creation, close_others: true)
     end
 
     def retained_snajpagent_deadline

@@ -708,6 +708,76 @@ func newCreationWriterFixture(t *testing.T) (*Server, creationWriterConfig) {
 	}}
 }
 
+func TestSnajpagentColdAdmissionRunsUnderBothStartupGuards(t *testing.T) {
+	for _, observer := range []bool{false, true} {
+		name := "exclusive writer"
+		if observer {
+			name = "shared observer"
+		}
+		t.Run(name, func(t *testing.T) {
+			s, _ := newCreationWriterFixture(t)
+			config := s.config
+			s.Close()
+			var existing *os.File
+			if observer {
+				var err error
+				existing, err = os.Open(config.AuthorityDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := unix.Flock(int(existing.Fd()), unix.LOCK_SH); err != nil {
+					existing.Close()
+					t.Fatal(err)
+				}
+			}
+			stop := errors.New("cold admission fixture")
+			called := 0
+			config.CheckSnajpagentColdAdmission = func(ctx context.Context, transition *os.File) error {
+				called++
+				if ctx.Err() != nil || transition == nil {
+					t.Fatal("cold admission did not receive live startup transition")
+				}
+				for name, path := range map[string]string{"transition": config.TransitionLock, "creation writer": config.AuthorityDir} {
+					probe, err := os.Open(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					err = unix.Flock(int(probe.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+					_ = probe.Close()
+					if !errors.Is(err, unix.EWOULDBLOCK) && !errors.Is(err, unix.EAGAIN) {
+						t.Fatalf("%s guard was not held during cold admission: %v", name, err)
+					}
+				}
+				return stop
+			}
+			application, err := NewContext(t.Context(), config)
+			if application != nil {
+				application.Close()
+				t.Fatal("failed cold admission published an application")
+			}
+			if !errors.Is(err, stop) || called != 1 {
+				t.Fatalf("cold admission result = %v, calls %d", err, called)
+			}
+			if existing != nil {
+				if err := existing.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for name, path := range map[string]string{"transition": config.TransitionLock, "creation writer": config.AuthorityDir} {
+				probe, err := os.Open(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = unix.Flock(int(probe.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+				_ = probe.Close()
+				if err != nil {
+					t.Fatalf("%s guard leaked after failed cold admission: %v", name, err)
+				}
+			}
+		})
+	}
+}
+
 func writeCreationWriterJSON(t *testing.T, path string, value any) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {

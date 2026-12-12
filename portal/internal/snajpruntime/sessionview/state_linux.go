@@ -33,6 +33,9 @@ type State struct {
 	ManagedNewOffV1 bool
 	// ManagedNewSelectV1 attests that the managed New selection opt-in is in effect.
 	ManagedNewSelectV1 bool
+	// ProtectedDirectRevision is an idle one-shot offer for a conditional
+	// direct submission. It is empty when this exact observation has no offer.
+	ProtectedDirectRevision string
 }
 
 // Directory evidence stays in the connection's observation. NextState exposes
@@ -149,6 +152,13 @@ func decodeState(reply message, previous stateObservation, goalOwner Identity, s
 				(state.Sequence != previous.Sequence || state.Provider != previous.Provider ||
 					state.Model != previous.Model || state.Effort != previous.Effort)) {
 			return stateObservation{}, protocolField("primary settings")
+		}
+	}
+	if _, present := inner["protected_direct_revision"]; present {
+		if !inner.read("protected_direct_revision", &state.ProtectedDirectRevision) ||
+			!lowerHex(state.ProtectedDirectRevision, 64) || state.Active || state.Sequence == 0 ||
+			!state.ManagedNewSelectV1 || state.ProtectedDirectRevision != state.SettingsRevision {
+			return stateObservation{}, protocolField("protected direct revision")
 		}
 	}
 	if goalOwner != (Identity{}) {

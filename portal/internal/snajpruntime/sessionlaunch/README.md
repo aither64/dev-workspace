@@ -53,6 +53,16 @@ the exchange. Package qualification and action grants are separate caller
 prerequisites. Source checks use private temporary directories, the real
 binding store and fixture host and worker replies.
 
+On a fresh installed `ManagedNewV1` launch, a valid `Starting` reply for the
+exact saved request allows `Continue` to call `Inspect` once immediately. Both
+calls share the original 25-second helper budget and any earlier caller
+deadline. `Continue` revalidates the request and current admission before
+inspection. To advance to `HostRunning`, it needs a fresh admission check and
+a complete `Running` observation on the same boot. Any invocation and cgroup
+reported by `Starting` must still match. If the check or observation fails,
+the request stays at `HostIssued`. A later authorized continuation can inspect
+that request without repeating `Start`.
+
 ```sh
 nix develop --offline --command go -C portal test -mod=readonly ./internal/snajpruntime/sessionlaunch
 ```

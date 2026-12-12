@@ -32,7 +32,8 @@ const (
 
 // BindDirect freezes the original lease generation and exact journal boundary.
 // The caller acquires the lease on its attested client before claiming issuance.
-func BindDirect(target Target, original Attempt, generation uint64, watermark sessionview.DirectWatermark) (*DirectAdapter, error) {
+func BindDirect(target Target, original Attempt, generation uint64, watermark sessionview.DirectWatermark,
+	protectedDirectRevision ...string) (*DirectAdapter, error) {
 	bound, err := Bind(target, original)
 	if err != nil {
 		return nil, err
@@ -42,7 +43,8 @@ func BindDirect(target Target, original Attempt, generation uint64, watermark se
 	}
 	request, err := sessionview.NewDirectRequest(sessionview.Identity{
 		SessionID: original.Identity.ConversationID, InstanceID: original.OwnerInstance,
-	}, original.Request.ClientUserMessageID, generation, watermark, original.Request.Message)
+	}, original.Request.ClientUserMessageID, generation, watermark, original.Request.Message,
+		protectedDirectRevision...)
 	if err != nil {
 		return nil, err
 	}

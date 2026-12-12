@@ -16,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
+	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	portalweb "github.com/aither64/dev-workspace/portal/internal/web"
 	"golang.org/x/sys/unix"
@@ -43,6 +44,62 @@ type snajpagentNewAuthority struct {
 	GatewayTurns    string `json:"gateway_turns,omitempty"`
 }
 
+type snajpagentColdState uint8
+
+const (
+	snajpagentColdUncertain snajpagentColdState = iota
+	snajpagentColdAbsent
+	snajpagentColdUnrelated
+	snajpagentColdLegacy
+	snajpagentColdPaired
+)
+
+type snajpagentColdServices struct {
+	Present, HistoryPair, GatewayTextV1                bool
+	HostStateRoot, HostHelper, NixStore, AuthDirectory string
+	GatewayProvider                                    string
+}
+
+type snajpagentColdDependencies struct {
+	load            func() (snajpagentNewAuthority, error)
+	verifyPackage   func(serveOptions, snajpagentNewAuthority) error
+	verifyPair      func(serveOptions, snajpagentNewAuthority) (string, error)
+	checkAbsent     func(context.Context, portalweb.SnajpagentInventoryScope, func(context.Context) error) error
+	openProvisioned func(context.Context, string, inputdelivery.ManagedProvisionScope, inputdelivery.Gate) (*inputdelivery.ManagedStore, error)
+}
+
+type snajpagentColdDecision struct {
+	state             snajpagentColdState
+	authority         snajpagentNewAuthority
+	services          snajpagentColdServices
+	compositionFailed bool
+	pairedNative      string
+	options           serveOptions
+	ordinary          workspaceRegistrationReader
+	paired            workspaceRegistrationReader
+	dependencies      snajpagentColdDependencies
+}
+
+func defaultSnajpagentColdDependencies() snajpagentColdDependencies {
+	return snajpagentColdDependencies{
+		load: loadInstalledSnajpagentNewAuthority, verifyPackage: verifySnajpagentNewPackage,
+		verifyPair:      verifySnajpagentGatewayTurnsPackage,
+		checkAbsent:     portalweb.CheckSnajpagentManagedDeliveryAbsent,
+		openProvisioned: inputdelivery.OpenProvisionedManaged,
+	}
+}
+
+func snajpagentColdService(services *portalweb.SnajpagentNewServices) snajpagentColdServices {
+	if services == nil {
+		return snajpagentColdServices{}
+	}
+	return snajpagentColdServices{
+		Present: true, HistoryPair: services.CheckHistoryPair != nil, GatewayTextV1: services.GatewayTextV1,
+		HostStateRoot: services.HostStateRoot, HostHelper: services.HostHelper, NixStore: services.NixStore,
+		AuthDirectory: services.AuthDirectory, GatewayProvider: services.GatewayProvider,
+	}
+}
+
 func loadInstalledSnajpagentNewAuthority() (snajpagentNewAuthority, error) {
 	data, err := readSnajpagentAuthorityFile(snajpagentNewAuthorityPath, 0)
 	if err != nil {
@@ -51,13 +108,211 @@ func loadInstalledSnajpagentNewAuthority() (snajpagentNewAuthority, error) {
 	return decodeSnajpagentNewAuthority(data)
 }
 
-func loadServeSnajpagentNew(ctx context.Context, options serveOptions, checkRegistration func(context.Context, string, string) error) (*portalweb.SnajpagentNewServices, error) {
-	services, err := composeServeSnajpagentNew(ctx, options, checkRegistration, loadInstalledSnajpagentNewAuthority, verifySnajpagentNewPackage)
-	if err != nil || services == nil {
-		return services, err
+// loadServeSnajpagentNewCold freezes the installed selection before Web takes
+// its startup locks. The returned check compares that exact decision under the
+// transition and creation-writer guards before recovery reads any state.
+func loadServeSnajpagentNewCold(ctx context.Context, options serveOptions,
+	ordinary, paired workspaceRegistrationReader) (*portalweb.SnajpagentNewServices, func(context.Context, *os.File) error, error) {
+	return prepareSnajpagentCold(ctx, options, ordinary, paired, defaultSnajpagentColdDependencies())
+}
+
+func prepareSnajpagentCold(ctx context.Context, options serveOptions, ordinary, paired workspaceRegistrationReader,
+	dependencies snajpagentColdDependencies) (*portalweb.SnajpagentNewServices, func(context.Context, *os.File) error, error) {
+	decision := &snajpagentColdDecision{state: snajpagentColdUncertain, options: options,
+		ordinary: ordinary, paired: paired, dependencies: dependencies}
+	check := func(ctx context.Context, transition *os.File) error { return decision.check(ctx, transition) }
+	if dependencies.load == nil || dependencies.verifyPackage == nil || dependencies.verifyPair == nil || dependencies.checkAbsent == nil {
+		return nil, check, errSnajpagentNewAuthority
 	}
-	services.CheckSubscriptionEnrollment = bindSnajpagentEnrollment(options, services, checkRegistration, verifySnajpagentEnrollmentPair)
-	return services, nil
+	authority, err := dependencies.load()
+	if errors.Is(err, os.ErrNotExist) {
+		decision.state = snajpagentColdAbsent
+		return nil, check, nil
+	}
+	if err != nil {
+		return nil, check, err
+	}
+	decision.authority = authority
+	if authority.WorkspaceName != options.workspaceName || authority.WorkspaceRoot != options.workspace {
+		decision.state = snajpagentColdUnrelated
+		return nil, check, nil
+	}
+	if authority.Schema == snajpagentGatewayTurnsSchema {
+		decision.state = snajpagentColdPaired
+		decision.pairedNative, err = decision.qualifyPaired(ctx, authority, nil, "")
+		decision.compositionFailed = err != nil
+		if err != nil {
+			return nil, check, err
+		}
+		// The pair is fully qualified for the cold check, but no service is
+		// enabled until the protected New and Send joins are composed.
+		return nil, check, errSnajpagentNewAuthority
+	}
+	decision.state = snajpagentColdLegacy
+	used := false
+	load := func() (snajpagentNewAuthority, error) {
+		if !used {
+			used = true
+			return authority, nil
+		}
+		return dependencies.load()
+	}
+	services, err := composeServeSnajpagentNew(ctx, options, ordinary, load, dependencies.verifyPackage)
+	decision.services = snajpagentColdService(services)
+	decision.compositionFailed = err != nil
+	if services != nil {
+		services.CheckSubscriptionEnrollment = bindSnajpagentEnrollment(options, services, ordinary, verifySnajpagentEnrollmentPair)
+	}
+	return services, check, err
+}
+
+func (decision *snajpagentColdDecision) check(ctx context.Context, transition *os.File) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if decision.state == snajpagentColdUncertain || !validSnajpagentColdTransition(decision.options, transition) {
+		return errSnajpagentNewAuthority
+	}
+	if decision.state == snajpagentColdPaired {
+		if decision.compositionFailed || decision.pairedNative == "" {
+			return errSnajpagentNewAuthority
+		}
+		if _, err := decision.recheck(ctx, transition, true); err != nil {
+			return err
+		}
+		// The caller owns the exact transition OFD for this synchronous cut.
+		// Keep authority checks outside callbacks that transfer or release
+		// SQLite ownership so withdrawal cannot strand the connection.
+		gate := func(_ context.Context, run func() error) error { return run() }
+		openProvisioned := decision.dependencies.openProvisioned
+		if openProvisioned == nil {
+			openProvisioned = inputdelivery.OpenProvisionedManaged
+		}
+		store, err := openProvisioned(ctx, decision.options.userStateRoot,
+			inputdelivery.ManagedProvisionScope{WorkspaceName: decision.options.workspaceName, Workspace: decision.options.workspace}, gate)
+		if err != nil {
+			return snajpagentColdError(ctx, err)
+		}
+		var postOpenErr, closeErr error
+		func() {
+			defer func() { closeErr = store.Close(context.WithoutCancel(ctx)) }()
+			_, postOpenErr = decision.recheck(ctx, transition, true)
+		}()
+		_, finalErr := decision.recheck(ctx, transition, true)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if postOpenErr != nil || closeErr != nil || finalErr != nil {
+			return errSnajpagentNewAuthority
+		}
+		// Qualification and the empty-store open are only a cold proof. Keep
+		// service and attach held until their protected joins are installed.
+		return errSnajpagentNewAuthority
+	}
+	if _, err := decision.recheck(ctx, transition, true); err != nil {
+		return err
+	}
+	scope := portalweb.SnajpagentInventoryScope{WorkspaceName: decision.options.workspaceName,
+		Workspace: decision.options.workspace, UserStateRoot: decision.options.userStateRoot}
+	admit := func(ctx context.Context) error {
+		_, err := decision.recheck(ctx, transition, false)
+		return err
+	}
+	if err := decision.dependencies.checkAbsent(ctx, scope, admit); err != nil {
+		return errSnajpagentNewAuthority
+	}
+	return nil
+}
+
+func (decision *snajpagentColdDecision) recheck(ctx context.Context, transition *os.File, full bool) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if !validSnajpagentColdTransition(decision.options, transition) {
+		return "", errSnajpagentNewAuthority
+	}
+	current, err := decision.dependencies.load()
+	if decision.state == snajpagentColdAbsent {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", ctx.Err()
+		}
+		return "", errSnajpagentNewAuthority
+	}
+	if err != nil || current != decision.authority {
+		return "", errSnajpagentNewAuthority
+	}
+	if decision.state == snajpagentColdUnrelated {
+		if current.WorkspaceName == decision.options.workspaceName && current.WorkspaceRoot == decision.options.workspace {
+			return "", errSnajpagentNewAuthority
+		}
+		return "", nil
+	}
+	if decision.state == snajpagentColdPaired {
+		return decision.qualifyPaired(ctx, current, transition, decision.pairedNative)
+	}
+	if decision.ordinary == nil || decision.ordinary(ctx, decision.options.workspaceName, decision.options.workspace) != nil {
+		return "", errSnajpagentNewAuthority
+	}
+	if !full || decision.compositionFailed {
+		return "", nil
+	}
+	used := false
+	load := func() (snajpagentNewAuthority, error) {
+		if !used {
+			used = true
+			return current, nil
+		}
+		return decision.dependencies.load()
+	}
+	services, err := composeServeSnajpagentNew(ctx, decision.options, decision.ordinary, load, decision.dependencies.verifyPackage)
+	if err != nil || snajpagentColdService(services) != decision.services {
+		return "", errSnajpagentNewAuthority
+	}
+	return "", nil
+}
+
+func (decision *snajpagentColdDecision) qualifyPaired(ctx context.Context, authority snajpagentNewAuthority,
+	transition *os.File, expectedNative string) (string, error) {
+	options := decision.options
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if authority.Schema != snajpagentGatewayTurnsSchema ||
+		authority.WorkspaceName != options.workspaceName || authority.WorkspaceRoot != options.workspace ||
+		authority.OwnerUID != os.Getuid() || authority.OwnerUID != os.Geteuid() || decision.paired == nil ||
+		!canonicalAbsolutePath(options.authorityDir) || options.authorityDir == "/" ||
+		!canonicalAbsolutePath(options.userStateRoot) || options.userStateRoot == "/" ||
+		options.transitionLock != filepath.Join(options.userStateRoot, "transition.lock") ||
+		(transition != nil && !validSnajpagentColdTransition(options, transition)) ||
+		decision.paired(ctx, options.workspaceName, options.workspace) != nil {
+		return "", errSnajpagentNewAuthority
+	}
+	native, err := decision.dependencies.verifyPair(options, authority)
+	if err != nil || native == "" || expectedNative != "" && native != expectedNative {
+		return "", errSnajpagentNewAuthority
+	}
+	return native, nil
+}
+
+func snajpagentColdError(ctx context.Context, err error) error {
+	if cause := ctx.Err(); cause != nil {
+		return cause
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	return errSnajpagentNewAuthority
+}
+
+func validSnajpagentColdTransition(options serveOptions, transition *os.File) bool {
+	if transition == nil || options.transitionLock == "" {
+		return false
+	}
+	var path, held unix.Stat_t
+	return unix.Lstat(options.transitionLock, &path) == nil && unix.Fstat(int(transition.Fd()), &held) == nil &&
+		path.Mode&unix.S_IFMT == unix.S_IFREG && held.Mode&unix.S_IFMT == unix.S_IFREG &&
+		path.Dev == held.Dev && path.Ino == held.Ino && held.Uid == uint32(os.Geteuid()) &&
+		held.Mode&0777 == 0600 && hasSnajpagentAttachSharedLock(int(transition.Fd()))
 }
 
 func composeServeSnajpagentNew(ctx context.Context, options serveOptions, checkRegistration workspaceRegistrationReader,
