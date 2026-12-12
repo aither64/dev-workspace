@@ -404,6 +404,8 @@ func (c *Controller) continueHost(ctx context.Context, record *continuation) (ho
 	s := record.Spec
 	var fresh hostcontroller.HostObservation
 	var err error
+	checkpointCtx := ctx
+	inspectedStarting := false
 	if record.Phase == Accepted {
 		if err := c.admission(ctx, s); err != nil {
 			return fresh, supervisor.Observation{}, err
@@ -427,8 +429,25 @@ func (c *Controller) continueHost(ctx context.Context, record *continuation) (ho
 		if err := c.admission(ctx, s); err != nil {
 			return fresh, supervisor.Observation{}, err
 		}
-		fresh, err = c.Host.Start(ctx, s.Descriptor, ref, nil)
+		startCtx := ctx
+		eligible := c.RequireInstalledStartAdmission && s.Worker.ManagedNewV1 != ""
+		if eligible {
+			var cancel context.CancelFunc
+			startCtx, cancel = context.WithTimeout(ctx, hostcontroller.HelperTimeout)
+			defer cancel()
+		}
+		fresh, err = c.Host.Start(startCtx, s.Descriptor, ref, nil)
+		if err == nil && eligible && startingMatches(fresh, ref) {
+			inspectedStarting = true
+			checkpointCtx = startCtx
+			fresh, err = c.inspectStartingHost(startCtx, record, fresh)
+		}
 		err = checkOriginalHost(record, fresh, err)
+		if err == nil && inspectedStarting {
+			if err = startCtx.Err(); err != nil {
+				return fresh, supervisor.Observation{}, err
+			}
+		}
 	} else {
 		fresh, err = c.inspectOriginalHost(ctx, record)
 	}
@@ -436,8 +455,18 @@ func (c *Controller) continueHost(ctx context.Context, record *continuation) (ho
 		return fresh, supervisor.Observation{}, err
 	}
 	if record.Phase == HostIssued {
-		if err := c.admission(ctx, s); err != nil {
+		if inspectedStarting {
+			if err := checkpointCtx.Err(); err != nil {
+				return fresh, supervisor.Observation{}, err
+			}
+		}
+		if err := c.admission(checkpointCtx, s); err != nil {
 			return fresh, supervisor.Observation{}, err
+		}
+		if inspectedStarting {
+			if err := checkpointCtx.Err(); err != nil {
+				return fresh, supervisor.Observation{}, err
+			}
 		}
 		if err := c.checkpoint(record, func(next *continuation) {
 			next.Phase, next.Running = HostRunning, &fresh
@@ -466,6 +495,29 @@ func (c *Controller) inspectOriginalHost(ctx context.Context, record *continuati
 	}
 	fresh, err := c.Host.Inspect(ctx, *record.Host)
 	return fresh, checkOriginalHost(record, fresh, err)
+}
+
+func (c *Controller) inspectStartingHost(ctx context.Context, record *continuation, starting hostcontroller.HostObservation) (hostcontroller.HostObservation, error) {
+	if err := ctx.Err(); err != nil {
+		return starting, err
+	}
+	if err := c.Host.ValidateRequest(record.Spec.Descriptor, *record.Host); err != nil {
+		return starting, err
+	}
+	if err := c.admission(ctx, record.Spec); err != nil {
+		return starting, err
+	}
+	if err := ctx.Err(); err != nil {
+		return starting, err
+	}
+	fresh, err := c.Host.Inspect(ctx, *record.Host)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return fresh, ctxErr
+	}
+	if err == nil && fresh.Outcome == hostcontroller.Running && !runningFollowsStarting(starting, fresh) {
+		return fresh, ErrConflict
+	}
+	return fresh, err
 }
 
 func checkOriginalHost(record *continuation, fresh hostcontroller.HostObservation, err error) error {
@@ -619,6 +671,24 @@ func runningMatches(fresh hostcontroller.HostObservation, ref hostcontroller.Req
 		uuid.MatchString(fresh.BootID) && hex32.MatchString(fresh.InvocationID) &&
 		strings.Trim(fresh.InvocationID, "0") != "" && fresh.MainPID > 0 &&
 		fresh.ControlGroup == "/system.slice/workspace-snajpagent-session@"+ref.InstanceID+".service"
+}
+
+func startingMatches(fresh hostcontroller.HostObservation, ref hostcontroller.RequestRef) bool {
+	if fresh.Outcome != hostcontroller.Starting || fresh.RequestRef != ref || fresh.ErrorCode != "" ||
+		fresh.MainPID != 0 || !uuid.MatchString(fresh.BootID) {
+		return false
+	}
+	hasInvocation := fresh.InvocationID != "" || fresh.ControlGroup != ""
+	return !hasInvocation || (hex32.MatchString(fresh.InvocationID) && strings.Trim(fresh.InvocationID, "0") != "" &&
+		fresh.ControlGroup == "/system.slice/workspace-snajpagent-session@"+ref.InstanceID+".service")
+}
+
+func runningFollowsStarting(starting, running hostcontroller.HostObservation) bool {
+	if starting.BootID != running.BootID {
+		return false
+	}
+	return starting.InvocationID == "" ||
+		(starting.InvocationID == running.InvocationID && starting.ControlGroup == running.ControlGroup)
 }
 
 func supervisorMatches(o supervisor.Observation, ref hostcontroller.RequestRef, d supervisor.Descriptor) bool {

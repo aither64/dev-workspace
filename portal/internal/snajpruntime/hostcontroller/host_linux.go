@@ -17,8 +17,10 @@ import (
 )
 
 const (
-	replyLimit    = 4096
-	helperTimeout = 25 * time.Second
+	replyLimit = 4096
+	// HelperTimeout bounds one installed helper exchange. Callers that join a
+	// start and its immediate passive observation use the same outer budget.
+	HelperTimeout = 25 * time.Second
 	defaultStore  = "/nix/store"
 )
 
@@ -176,7 +178,7 @@ func (c *Controller) request(ctx context.Context, verb string, ref RequestRef, s
 	if stop != nil {
 		args = append(args, "--boot-id", stop.BootID, "--invocation-id", stop.InvocationID)
 	}
-	ctx, cancel := context.WithTimeout(ctx, helperTimeout)
+	ctx, cancel := context.WithTimeout(ctx, HelperTimeout)
 	defer cancel()
 	if verb == "start" {
 		if err := c.checkStartAdmission(ctx); err != nil {
