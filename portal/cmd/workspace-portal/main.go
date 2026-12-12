@@ -920,6 +920,7 @@ type serveOptions struct {
 	codexSocket, codexVersion                                string
 	gh, tmux                                                 string
 	trustedOrigins                                           trustedOriginValues
+	snajpagentReadAudience                                   workspaceRegistrationReader
 	clusterProviders                                         clusterProviderValues
 }
 
@@ -1023,8 +1024,13 @@ func serve(args []string) error {
 	logger := log.New(os.Stderr, "workspace-portal: ", log.LstdFlags|log.LUTC)
 	stopContext, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	checkRegistration := workspaceRegistrationCheck(os.Getenv("DEV_WORKSPACES_CONFIG"))
+	registryPath := os.Getenv("DEV_WORKSPACES_CONFIG")
+	checkRegistration := workspaceRegistrationCheck(registryPath)
+	options.snajpagentReadAudience = workspaceHistoryRegistrationCheck(registryPath, *options)
 	snajpagentNew, snajpagentNewErr := loadServeSnajpagentNew(stopContext, *options, checkRegistration)
+	if snajpagentNew != nil && snajpagentNew.CheckHistoryPair != nil {
+		checkRegistration = options.snajpagentReadAudience
+	}
 	if snajpagentNewErr != nil {
 		logger.Print("installed snajpagent New authority is unavailable")
 	}

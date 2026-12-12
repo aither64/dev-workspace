@@ -118,8 +118,9 @@ func TestSnajpagentAttachAdmissionAndHandoff(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("managed lead must run as nonroot")
 	}
-	for _, mode := range []string{"ready", "stale incarnation", "creating binding", "stale registry", "stale profile", "missing authority",
-		"changed authority", "missing marker", "pending lifecycle", "wrong app", "wrong cwd", "cwd replaced by file", "wrong instance", "wrong UID", "wrong transition", "canceled before launcher"} {
+	for _, mode := range []string{"ready", "ready schema 2", "stale incarnation", "creating binding", "stale registry", "stale profile", "missing authority",
+		"changed authority", "schema upgrade", "schema downgrade", "mixed declaration", "missing marker", "pending lifecycle", "wrong app", "wrong cwd",
+		"cwd replaced by file", "wrong instance", "wrong UID", "wrong transition", "canceled before launcher"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newSnajpagentAttachFixture(t, mode)
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -133,7 +134,7 @@ func TestSnajpagentAttachAdmissionAndHandoff(t *testing.T) {
 				}
 			}
 			err := runSnajpagentAttach(ctx, f.options, f.executable, f.transition, f.streams, f.deps, nil)
-			if mode == "ready" {
+			if mode == "ready" || mode == "ready schema 2" {
 				if err != nil || f.calls != 1 {
 					t.Fatalf("successful handoff calls=%d, err=%v", f.calls, err)
 				}
@@ -241,21 +242,28 @@ func newSnajpagentAttachFixture(t *testing.T, mode string) *attachCommandFixture
 		}
 		write(filepath.Join(dir, slug+".archive.json"), []byte("{}"))
 	}
+	declaration := snajpagentNewAuthority{
+		Schema: 1, WorkspaceName: "fixture", WorkspaceRoot: workspace, OwnerUID: os.Geteuid(),
+		OwnerHome: root, StateRoot: stateRoot, GatewayProvider: "unused-test-gateway",
+		HostHelper: fixtureSnajpagentHostHelper, NixStore: fixtureSnajpagentNixStore,
+	}
+	switch mode {
+	case "ready schema 2", "schema downgrade":
+		declaration.Schema, declaration.GatewayTextV1 = 2, true
+	case "mixed declaration":
+		declaration.GatewayTextV1 = true
+	}
 	f.deps = snajpagentAttachDependencies{
-		loadServices: func(_ context.Context, got serveOptions, check func(context.Context, string, string) error) (*portalweb.SnajpagentNewServices, error) {
+		loadServices: func(ctx context.Context, got serveOptions, check func(context.Context, string, string) error) (*portalweb.SnajpagentNewServices, error) {
 			if mode == "missing authority" {
 				return nil, nil
 			}
 			if got.workspace != workspace || got.packageRoot != app || check == nil {
 				t.Fatal("installed authority was used for a different scope")
 			}
-			return &portalweb.SnajpagentNewServices{HostStateRoot: stateRoot, HostHelper: "/nix/store/" + strings.Repeat("a", 32) + "-helper/bin/workspace-snajpagent-host",
-				CheckAuthority: func(context.Context) error {
-					if mode == "changed authority" {
-						return errors.New("authority replaced")
-					}
-					return nil
-				}}, nil
+			return composeServeSnajpagentNew(ctx, got, check, func() (snajpagentNewAuthority, error) {
+				return decodeFixtureSnajpagentAuthority(t, declaration)
+			}, func(serveOptions, snajpagentNewAuthority) error { return nil })
 		},
 		verifyMarker: func(path string) error {
 			if path != app {
@@ -267,6 +275,14 @@ func newSnajpagentAttachFixture(t *testing.T, mode string) *attachCommandFixture
 			return nil
 		},
 		openLead: func(ctx context.Context, scope portalweb.SnajpagentReceiptScope, got session.BackendBinding, admit portalweb.SnajpagentReceiptAdmit) (sessionlaunch.LeadCustody, error) {
+			switch mode {
+			case "changed authority":
+				declaration.GatewayProvider = "changed-test-gateway"
+			case "schema upgrade":
+				declaration.Schema, declaration.GatewayTextV1 = 2, true
+			case "schema downgrade":
+				declaration.Schema, declaration.GatewayTextV1 = 1, false
+			}
 			if mode == "stale registry" {
 				writeRegistry("different")
 			}

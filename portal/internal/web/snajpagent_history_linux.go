@@ -60,6 +60,22 @@ type snajpagentHistoryRuntime struct {
 	closed      bool
 }
 
+func snajpagentHistoryServices(config Config) *SnajpagentHistoryServices {
+	installed := config.SnajpagentNew
+	if installed == nil {
+		return config.SnajpagentHistory
+	}
+	if installed.CheckHistoryPair == nil || config.SnajpagentHistory != nil {
+		return nil
+	}
+	return &SnajpagentHistoryServices{
+		HostStateRoot: installed.HostStateRoot,
+		protected: &snajpagentProtectedHistoryServices{
+			hostHelper: installed.HostHelper, checkPair: installed.CheckHistoryPair, requireCommittedLead: true,
+		},
+	}
+}
+
 func newSnajpagentHistoryRuntime(services *SnajpagentHistoryServices) *snajpagentHistoryRuntime {
 	if services == nil || (services.Redaction == nil) == (services.protected == nil) ||
 		services.HostStateRoot == "/" || !filepath.IsAbs(services.HostStateRoot) ||
@@ -277,8 +293,9 @@ type snajpagentProtectedHistoryServices struct {
 	// An installed issuer needs an independent recheck of the qualified
 	// app and native executable. Private test callers can supply a grant
 	// directly without enabling a browser issuer.
-	checkPair func(context.Context) error
-	open      func(context.Context, *history.HelperPool, snajpagentProtectedSourceRequest) (snajpagentPinnedHistory, error)
+	checkPair            func(context.Context) error
+	requireCommittedLead bool
+	open                 func(context.Context, *history.HelperPool, snajpagentProtectedSourceRequest) (snajpagentPinnedHistory, error)
 }
 
 type snajpagentProtectedSourceRequest struct {
@@ -945,6 +962,9 @@ func (s *Server) openProtectedHistoryLeadLocked(ctx context.Context, scope Snajp
 		}
 		return nil, sessionlaunch.ErrHeld
 	}
+	if s.snajpagentHistory.services.protected.requireCommittedLead && custody.Spec.Worker.ManagedNewV1 == "" {
+		return nil, sessionlaunch.ErrHeld
+	}
 	instance := filepath.Join(s.snajpagentHistory.services.HostStateRoot, "instances", custody.Spec.Descriptor.InstanceID)
 	if custody.Spec.InstanceDirectory != instance || custody.Spec.Descriptor.AppStorePath != s.config.PackageRoot ||
 		custody.Spec.Worker.WorkingDirectory != filepath.Join(scope.Workspace, "work", scope.Slug) ||
@@ -1073,10 +1093,18 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 			return sessionlaunch.ErrHeld
 		}
 		currentGroup, err := verifySnajpagentHistoryOwner(ctx, services.host, custody)
-		if err != nil || currentGroup != group || pinned.recheck(ctx) != nil || ctx.Err() != nil || transport.boundWrite(ctx) != nil {
+		if err != nil || currentGroup != group || pinned.recheck(ctx) != nil || ctx.Err() != nil {
 			return sessionlaunch.ErrHeld
 		}
-		if ctx.Err() != nil {
+		// The installed declaration can change while waiting for the owner or
+		// journal, even though we still hold the transition and runtime locks.
+		if mounted && services.checkPair(ctx) != nil {
+			if ctx.Err() == nil {
+				withdrawThrough = runtime.nextGrant
+			}
+			return sessionlaunch.ErrHeld
+		}
+		if transport.boundWrite(ctx) != nil || ctx.Err() != nil {
 			return sessionlaunch.ErrHeld
 		}
 		unlockPublication = runtime.publication.RUnlock

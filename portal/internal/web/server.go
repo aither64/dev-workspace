@@ -592,7 +592,7 @@ func NewContext(ctx context.Context, config Config) (*Server, error) {
 		namingSlots:        make(chan struct{}, 2),
 	}
 	server.piWorkflows = newPiWorkflowComposition(server)
-	server.snajpagentHistory = newSnajpagentHistoryRuntime(server.config.SnajpagentHistory)
+	server.snajpagentHistory = newSnajpagentHistoryRuntime(snajpagentHistoryServices(config))
 	if config.SessionNamer == nil && (config.NamingSocket != "" || config.NamingModelCatalogFile != "") {
 		server.config.SessionNamer = server.normalSessionName
 	}

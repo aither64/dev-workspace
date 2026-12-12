@@ -102,7 +102,7 @@ class WorkspaceHostTest < Minitest::Test
       prepared['coordinationEnvironment'] = environment
       host.instance_variable_set(:@env, host.instance_variable_get(:@env).merge(environment))
       native = operation.fetch('preparation').fetch('candidateCodex')
-      plans = [[host.send(:registry).entries.first, Object.new]]
+      plans = host.send(:registration_plans, package: candidate)
       sequence = []
       host.define_singleton_method(:validate_candidate_preparation!) do |target, **|
         raise DevWorkspaceHost::Error, 'native unavailable outside retained cutover' unless maintenance_retained_claim?(target)
@@ -111,8 +111,12 @@ class WorkspaceHostTest < Minitest::Test
       host.define_singleton_method(:codex_restart_required?) { |*, **| true }
       host.define_singleton_method(:maintenance_terminal_sessions) { |_| [] }
       host.define_singleton_method(:stop_auto_archive_services) { sequence << :stop_timers }
-      host.define_singleton_method(:write_pending_codex_update) { |*| sequence << :pending }
-      startup = {}
+      pending_writer = host.method(:write_pending_codex_update)
+      host.define_singleton_method(:write_pending_codex_update) do |*arguments|
+        sequence << :pending
+        pending_writer.call(*arguments)
+      end
+      startup = {'pending' => false, 'enabled' => prepared.fetch('sourceMaintenanceTarget')}
       host.define_singleton_method(:maintenance_startup_selection) { startup }
       host.define_singleton_method(:maintenance_startup_request) do |*|
         startup.merge!('pending' => true, 'operationId' => operation.fetch('operationId'),
@@ -138,18 +142,24 @@ class WorkspaceHostTest < Minitest::Test
       # Exercise production orchestration, not the worker fixture's activation stub.
       activate = DevWorkspaceHost::Host.instance_method(:activate_candidate).bind(host)
       host.fail_set_after_profile = true
-      assert_raises(DevWorkspaceHost::Error) { activate.call(candidate, prepared:) }
+      host.send(:with_transition_lock) do
+        error = assert_raises(DevWorkspaceHost::Error) { activate.call(candidate, prepared:) }
+        assert_includes(error.message, 'injected post-commit profile selection failure')
+      end
       assert_equal candidate, File.realpath(host.instance_variable_get(:@profile))
       refute startup.key?('authorizedProfileToken')
       refute_includes sequence, :native_ready
       refute_includes sequence, :target_activation
-      activation = activate.call(candidate, prepared:)
+      activation = host.send(:with_transition_lock) { activate.call(candidate, prepared:) }
       start = ['systemctl', '--user', 'start', 'workspace-codex@example-workspace.service']
       assert_operator sequence.index(:grant), :<, sequence.index(start)
       assert_operator sequence.index(:links), :<, sequence.index(start)
       assert_operator sequence.index(start), :<, sequence.index(:target_activation)
       assert_equal candidate, activation.fetch('candidate')
+      assert_equal activation.fetch('pending'), host.send(:pending_codex_update)
       refute sequence.flatten.any? { |v| v.to_s.include?('workspace-portal@') }
+    ensure
+      activation&.fetch('pendingCustody')&.first&.close
     end
   end
 
@@ -787,7 +797,10 @@ class WorkspaceHostTest < Minitest::Test
         File.write(saved_timer, 'original timer')
         File.symlink(saved_timer, timer)
         before_activation = host.events.length
-        assert_raises(DevWorkspaceHost::Error) { host.send(:activate, []) }
+        error = with_inherited_activation_transition(host) do
+          assert_raises(DevWorkspaceHost::Error) { host.send(:activate, []) }
+        end
+        assert_includes(error.message, 'maintenance target cannot keep completion held')
         assert(File.symlink?(timer), 'preflight refusal removed retained auto-archive timer')
         assert_equal(saved_timer, File.readlink(timer))
         refute(host.events.drop(before_activation).any? { |event| event.first == :command }, 'preflight refusal entered cleanup/service effects')
@@ -1457,9 +1470,16 @@ class WorkspaceHostTest < Minitest::Test
       File.write(witness, 'retained evidence')
       helper = File.join(host.candidate, 'bin/workspace-portal')
       source = forwarded ? File.join(File.realpath(host.instance_variable_get(:@profile)), 'bin/workspace-portal') : helper
+      inventory_reply = <<~RUBY
+        if ARGV.first(2) == %w[snajpagent-runtime retained-inventory]
+          puts '{"version":1,"disposition":"absent","phases":[]}'
+          exit
+        end
+      RUBY
       File.write(source, <<~RUBY)
         #!#{RbConfig.ruby}
         require 'json'
+        #{inventory_reply}
         if ARGV.first == 'pi-team-preflight'
           puts JSON.generate('schema' => 1, 'required' => false, 'sessions' => [])
           exit
@@ -1471,7 +1491,7 @@ class WorkspaceHostTest < Minitest::Test
       RUBY
       File.chmod(0o755, source)
       if forwarded
-        File.write(helper, "#!#{RbConfig.ruby}\nexec(#{source.dump}, *ARGV)\n")
+        File.write(helper, "#!#{RbConfig.ruby}\n#{inventory_reply}exec(#{source.dump}, *ARGV)\n")
         File.chmod(0o755, helper)
       end
       yield host, record, witness

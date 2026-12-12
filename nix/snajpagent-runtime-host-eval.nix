@@ -22,22 +22,27 @@ let
     workspaceRoot = "/home/developer/workspace/demo";
     gatewayProvider = "fixture-gateway";
   };
-  withNew = evaluate {
-    services.dev-workspaces = {
-      snajpagentRuntime = {
-        enable = true;
-        new = newOptions;
+  evaluateNew =
+    overrides:
+    evaluate {
+      services.dev-workspaces = {
+        snajpagentRuntime = {
+          enable = true;
+          new = newOptions // overrides;
+        };
+        codexProviders = [
+          {
+            id = newOptions.gatewayProvider;
+            label = "Fixture gateway";
+            baseURL = "http://127.0.0.1:41234/v1";
+            tokenFile = "/run/fixture-gateway-key";
+          }
+        ];
       };
-      codexProviders = [
-        {
-          id = newOptions.gatewayProvider;
-          label = "Fixture gateway";
-          baseURL = "http://127.0.0.1:41234/v1";
-          tokenFile = "/run/fixture-gateway-key";
-        }
-      ];
     };
-  };
+  withNew = evaluateNew { };
+  withGatewayDisabled = evaluateNew { gatewayTextV1 = false; };
+  withGatewayEnabled = evaluateNew { gatewayTextV1 = true; };
   wrongNew = evaluate {
     services.dev-workspaces.snajpagentRuntime = {
       enable = true;
@@ -64,18 +69,38 @@ let
       (nixpkgs.lib.concatMap (rule: rule.commands) config.security.sudo.extraRules);
   root = "${enabled.users.users.developer.home}/.local/state/dev-workspaces/snajpagent-runtime-host";
   authorityPath = "dev-workspaces/snajpagent-new.json";
-  authorityFile = withNew.environment.etc.${authorityPath};
-  authority = builtins.fromJSON (builtins.unsafeDiscardStringContext authorityFile.text);
+  schema1 = {
+    schema = 1;
+    workspace_name = newOptions.workspaceName;
+    workspace_root = newOptions.workspaceRoot;
+    gateway_provider = newOptions.gatewayProvider;
+    owner_uid = 1000;
+    owner_home = withNew.users.users.developer.home;
+    state_root = root;
+    host_helper = (builtins.head (grants withNew)).command;
+    nix_store = "${withNew.nix.package}/bin/nix-store";
+  };
+  schema2 = schema1 // {
+    schema = 2;
+    gateway_text_v1 = true;
+  };
+  authorityMatches =
+    config: expected:
+    let
+      file = config.environment.etc.${authorityPath};
+    in
+    file.mode == "0444"
+    && file.user == "+0"
+    && file.group == "+0"
+    && file.text == builtins.toJSON expected;
 in
 assert !(disabled.systemd.services ? "workspace-snajpagent-session@");
 assert grants disabled == [ ];
 assert !(disabled.environment.etc ? ${authorityPath});
 assert !(enabled.environment.etc ? ${authorityPath});
-assert authorityFile.mode == "0444" && authority.schema == 1;
-assert authority.workspace_name == newOptions.workspaceName && authority.workspace_root == newOptions.workspaceRoot;
-assert authority.gateway_provider == newOptions.gatewayProvider && authority.state_root == root;
-assert authority.host_helper == builtins.unsafeDiscardStringContext (builtins.head (grants withNew)).command;
-assert authority.nix_store == builtins.unsafeDiscardStringContext "${withNew.nix.package}/bin/nix-store";
+assert authorityMatches withNew schema1;
+assert authorityMatches withGatewayDisabled schema1;
+assert authorityMatches withGatewayEnabled schema2;
 assert builtins.any (
   item: !item.assertion && nixpkgs.lib.hasPrefix "Snajpagent New requires" item.message
 ) wrongNew.assertions;

@@ -32,18 +32,21 @@ var (
 )
 
 type peers struct {
-	t              *testing.T
-	spec           Spec
-	host           hostcontroller.HostObservation
-	supervisor     supervisor.Observation
-	worker         supervisor.WorkerRequestRef
-	owner          ownerlaunch.Owner
-	workerOutcome  supervisor.WorkerOutcome
-	hostStartErr   error
-	observeErr     error
-	workerStartErr error
-	changeReply    bool
-	calls          []string
+	t                *testing.T
+	spec             Spec
+	host             hostcontroller.HostObservation
+	supervisor       supervisor.Observation
+	worker           supervisor.WorkerRequestRef
+	owner            ownerlaunch.Owner
+	workerOutcome    supervisor.WorkerOutcome
+	workerState      supervisor.WorkerState
+	hostStartErr     error
+	hostInspectErr   error
+	observeErr       error
+	workerStartErr   error
+	workerInspectErr error
+	changeReply      bool
+	calls            []string
 }
 
 func fixture(t *testing.T) (*Controller, Spec, *peers) {
@@ -121,7 +124,7 @@ func (p *peers) Inspect(_ context.Context, ref hostcontroller.RequestRef) (hostc
 	if ref != p.host.RequestRef {
 		p.t.Fatal("host inspect escaped accepted scope")
 	}
-	return p.host, nil
+	return p.host, p.hostInspectErr
 }
 
 func (p *peers) ObserveReady(_ context.Context, d supervisor.Descriptor, fresh hostcontroller.HostObservation, path string, uid uint32) (supervisor.Observation, error) {
@@ -151,6 +154,9 @@ func (p *peers) ExchangeWorker(_ context.Context, fresh hostcontroller.HostObser
 	if op == supervisor.WorkerWireStart && p.workerStartErr != nil {
 		return supervisor.WorkerWireReply{}, p.workerStartErr
 	}
+	if op == supervisor.WorkerWireInspect && p.workerInspectErr != nil {
+		return supervisor.WorkerWireReply{}, p.workerInspectErr
+	}
 	reply := supervisor.WorkerWireReply{Request: supervisor.WorkerWireRequest{
 		Version: supervisor.WorkerWireVersion, Operation: op, Host: ready.WorkerHost(), Worker: ref,
 	}, Outcome: p.workerOutcome}
@@ -158,7 +164,11 @@ func (p *peers) ExchangeWorker(_ context.Context, fresh hostcontroller.HostObser
 		reply.Request.Worker.Digest = strings.Repeat("5", 64)
 	}
 	if p.workerOutcome == supervisor.WorkerFound {
-		reply.Receipt = &supervisor.WorkerReceipt{RequestID: ref.RequestID, State: supervisor.WorkerReady, Owner: p.owner}
+		state := p.workerState
+		if state == "" {
+			state = supervisor.WorkerReady
+		}
+		reply.Receipt = &supervisor.WorkerReceipt{RequestID: ref.RequestID, State: state, Owner: p.owner}
 	}
 	return reply, nil
 }

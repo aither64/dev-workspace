@@ -283,6 +283,7 @@ class WorkspaceHostTest < Minitest::Test
       host.busy = []
       # Execute the real target _activate entry. Only external service/profile
       # effects stay in TransitionHost; the target uses its compiled policy2.
+      use_real_snajpagent_selected_activation(host)
       host.extend(DevWorkspaceHost::LiveSwitchPolicyTwo)
       target_predicate = host.method(:live_package_switch_contract?)
       host.define_singleton_method(:live_package_switch_contract?, DevWorkspaceHost::LiveSwitchPolicyOne.instance_method(:live_package_switch_contract?))
@@ -293,16 +294,9 @@ class WorkspaceHostTest < Minitest::Test
       ensure
         define_singleton_method(:live_package_switch_contract?, source_predicate)
       end
-      host.define_singleton_method(:system_env!) do |environment, _command, *argv|
-        raise 'unexpected target entry' unless argv == ['_activate']
-        previous = @env
-        @env = environment
-        send(:activate, [])
-      ensure
-        @env = previous
-      end
       host.fail_restart = true
       assert_equal(1, host.run('workspace-host', ['switch', '--source', paths.fetch(:source)]))
+      assert_includes(host.instance_variable_get(:@err).string, 'injected consumer restart failure')
       assert_equal(host.candidate, File.realpath(host.instance_variable_get(:@profile)))
       pending = host.send(:pending_codex_update)
       assert_equal(host.candidate, pending.fetch('package_root'))
@@ -700,17 +694,7 @@ class WorkspaceHostTest < Minitest::Test
         'machines' => {'example:host' => {'id' => 'example:host', 'aliases' => [], 'adapter' => 'confctl', 'configurationRepository' => 'configuration', 'selector' => 'fixture'}}}
       File.write(File.join(host.candidate, 'share/dev-workspace/coordination.json'), JSON.generate(catalog))
       host.instance_variable_set(:@coordination_catalog, WorkspaceCoordination::Catalog.new(host.candidate, fixtures: true))
-      host.define_singleton_method(:activate_installed) do |command|
-        DevWorkspaceHost::Host.instance_method(:activate_installed).bind(self).call(command)
-      end
-      host.define_singleton_method(:system_env!) do |environment, command, *argv|
-        raise 'wrong activation command' unless argv == ['_activate']
-        previous = @env
-        @env = environment
-        send(:activate, [])
-      ensure
-        @env = previous
-      end
+      use_real_snajpagent_selected_activation(host)
       entry = host.send(:registry).entries.first
       assert_equal 0, host.run('workspace-host', ['register', entry['name'], entry['root'], '--hostname', 'replacement.example.test', '--replace']), host.instance_variable_get(:@err).string
       assert_equal 'replacement.example.test', host.send(:registry).entries.first['hostname']
@@ -727,9 +711,11 @@ class WorkspaceHostTest < Minitest::Test
       end
       assert_equal 4, host.run('workspace-host', ['register', entry['name'], entry['root'], '--hostname', 'blocked.example.test', '--replace'])
       assert_equal before_registry, File.binread(host.send(:registry).path)
-      # Old selection helpers still enter _activate without reconciliation authority.
+      # Holding transition exclusion does not grant registration reconciliation.
       host.instance_variable_get(:@env)['DEV_WORKSPACE_ACTIVATION'] = '1'
-      assert_equal 4, host.run('workspace-host', ['_activate'])
+      with_inherited_activation_transition(host) do
+        assert_equal 4, host.run('workspace-host', ['_activate'])
+      end
     end
   end
 

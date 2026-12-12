@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -638,5 +639,224 @@ func TestManagedNewInspectRequiresSyncedReady(t *testing.T) {
 				t.Fatalf("managed replay became a mutation: %+v, starts=%d syncs=%d", got, starts.Load(), syncs.Load())
 			}
 		})
+	}
+}
+
+func stageMemberOutcomeFixture(t *testing.T, scope WorkerScope, request WorkerRequest, member, id, addID string) (WorkerRequest, WorkerWireRequest, string) {
+	t.Helper()
+	request.Member, request.ID, request.AddID = member, id, addID
+	request.MemberIncarnation = sumHex([]byte(member))
+	directory := filepath.Join(scope.InstanceDirectory, "members", member)
+	if err := os.MkdirAll(filepath.Join(directory, "requests"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(directory, "config.ini"), []byte("[agent]\nmodel = none\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ref, err := StageMember(scope.InstanceDirectory, scope.Host, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return request, WorkerWireRequest{Version: MemberWorkerWireVersion,
+		Host: scope.Host.WorkerHost(), Worker: ref, Operation: WorkerWireStart}, directory
+}
+
+func TestMemberInspectRequiresOriginalSyncedOutcome(t *testing.T) {
+	for _, outcome := range []WorkerState{WorkerReady, WorkerRefused} {
+		for _, mode := range []string{"failed sync", "lost reply"} {
+			t.Run(string(outcome)+"/"+mode, func(t *testing.T) {
+				scope, lead, leadDir := workerFixture(t)
+				scope.Executable = filepath.Join(scope.Host.Descriptor.AppStorePath, "bin", "snajpagent")
+				request, start, directory := stageMemberOutcomeFixture(t, scope, lead, "implementer0", startID, laterID)
+				second, secondStart, secondDir := stageMemberOutcomeFixture(t, scope, lead, "implementer1", resumeID, "823f8068-b684-419a-8faa-60f934e7e473")
+				binding, err := scope.binding()
+				if err != nil {
+					t.Fatal(err)
+				}
+				owner := workerIdentity(scope)
+				secondOwner := owner
+				secondOwner.SessionID = strings.Repeat("d", 32)
+				secondOwner.InstanceID = strings.Repeat("e", 32)
+				var cause error
+				if outcome == WorkerRefused {
+					owner = ownerlaunch.Owner{}
+					cause = ownerlaunch.ErrOccupied
+				}
+				var starts, secondStarts, checks atomic.Int32
+				var granted atomic.Bool
+				granted.Store(true)
+				visible, release := make(chan struct{}), make(chan struct{})
+				var releaseSync sync.Once
+				resumeSync := func() { releaseSync.Do(func() { close(release) }) }
+				defer resumeSync()
+				var pauseInspect atomic.Bool
+				admitted, continueInspect := make(chan struct{}), make(chan struct{})
+				var releaseInspect sync.Once
+				resumeInspect := func() { releaseInspect.Do(func() { close(continueInspect) }) }
+				defer resumeInspect()
+				type launchResult struct {
+					receipt WorkerReceipt
+					err     error
+				}
+				returned := make(chan launchResult, 1)
+				server := &workerServer{scope: scope,
+					admitMember: func(_ context.Context, host Observation, wire WorkerWireRequest, frozen WorkerRequest) error {
+						checks.Add(1)
+						if granted.Load() && host == scope.Host && wire.Host == start.Host &&
+							((wire.Worker == start.Worker && frozen == request) || (wire.Worker == secondStart.Worker && frozen == second)) {
+							if frozen == request && wire.Operation == WorkerWireInspect && pauseInspect.CompareAndSwap(true, false) {
+								close(admitted)
+								<-continueInspect
+							}
+							return nil
+						}
+						return ErrIdentity
+					},
+					launch: func(_ context.Context, _ WorkerScope, request WorkerRequest) (WorkerReceipt, error) {
+						record := workerAttempt{Schema: 1, Binding: binding, Request: request, Owner: owner}
+						if request.Member == second.Member {
+							secondStarts.Add(1)
+							record.Owner = secondOwner
+							return finishWorker(secondDir, &record, WorkerReady, nil)
+						}
+						if starts.Add(1) != 1 {
+							return WorkerReceipt{}, ErrWorkerConflict
+						}
+						receipt, err := finishWorkerWithSync(directory, &record, outcome, cause, func(path string) error {
+							close(visible)
+							<-release
+							if mode == "failed sync" {
+								return errors.New("fixture directory sync failure")
+							}
+							return syncWorkerDirectory(path)
+						})
+						returned <- launchResult{receipt, err}
+						return receipt, err
+					},
+				}
+				address := serveWorkerFixture(t, server)
+				exchange := func(request WorkerWireRequest, drop bool) WorkerWireReply {
+					t.Helper()
+					data, err := request.Encode()
+					if err != nil {
+						t.Fatal(err)
+					}
+					body := exchangeWorkerFixture(t, address, data, drop)
+					if drop {
+						return WorkerWireReply{}
+					}
+					reply, err := DecodeWorkerReply(body, request)
+					if err != nil {
+						t.Fatalf("invalid v2 reply: %v", err)
+					}
+					return reply
+				}
+				expect := func(reply WorkerWireReply, want WorkerOutcome, receipt *WorkerReceipt) {
+					t.Helper()
+					if reply.Outcome != want || (reply.Receipt == nil) != (receipt == nil) ||
+						(receipt != nil && *reply.Receipt != *receipt) {
+						t.Errorf("v2 reply = %+v, want %s receipt %v", reply, want, receipt)
+					}
+				}
+				exchange(start, true) // A subsequent Inspect uses a separate connection.
+				select {
+				case <-visible:
+				case <-time.After(2 * time.Second):
+					t.Fatal("terminal rename did not reach directory sync")
+				}
+				record, err := readWorkerAttempt(directory, binding, request.Member)
+				if err != nil || record.State != outcome || record.Owner != owner {
+					t.Fatalf("terminal bytes were not visible before sync: %+v, %v", record, err)
+				}
+				receipt := record.receipt()
+				inspect := start
+				inspect.Operation = WorkerWireInspect
+				expect(exchange(inspect, false), WorkerHeld, nil)
+				resumeSync()
+				result := <-returned
+				waitFor(t, func() bool { return server.mutation.Load()%2 == 0 })
+				failed := mode == "failed sync"
+				if failed {
+					if !errors.Is(result.err, ErrWorkerHeld) || result.receipt.State != WorkerUnknown || result.receipt.RequestID != request.ID {
+						t.Fatalf("failed sync did not preserve the unknown launch: %+v", result)
+					}
+					expect(exchange(inspect, false), WorkerHeld, nil)
+				} else {
+					if result.receipt != receipt || (outcome == WorkerReady && result.err != nil) ||
+						(outcome == WorkerRefused && !errors.Is(result.err, ErrWorkerHeld)) {
+						t.Fatalf("synced launch returned wrong outcome: %+v", result)
+					}
+					expect(exchange(inspect, false), WorkerFound, &receipt)
+				}
+				replacement := &workerServer{scope: scope, admitMember: server.admitMember}
+				expect(replacement.handle(t.Context(), inspect), WorkerHeld, nil)
+				expect(exchange(start, false), WorkerHeld, nil)
+				if starts.Load() != 1 {
+					t.Fatal("Inspect or duplicate Start repeated the attempt")
+				}
+				if got, err := readWorkerAttempt(directory, binding, request.Member); err != nil || got != record {
+					t.Fatalf("held or successful Inspect rewrote the attempt: %v", err)
+				}
+				if failed {
+					return
+				}
+
+				// Start a read in an even generation, then complete a separate
+				// member mutation before the read checks its terminal witness.
+				pauseInspect.Store(true)
+				overlapped := make(chan WorkerWireReply, 1)
+				go func() { overlapped <- server.handle(t.Context(), inspect) }()
+				select {
+				case <-admitted:
+				case <-time.After(2 * time.Second):
+					t.Fatal("terminal Inspect did not reach Add admission")
+				}
+				secondReady := exchange(secondStart, false)
+				resumeInspect()
+				expect(<-overlapped, WorkerHeld, nil)
+				if secondReady.Outcome != WorkerFound || secondReady.Receipt == nil || secondReady.Receipt.Owner != secondOwner {
+					t.Fatalf("independent second member = %+v", secondReady)
+				}
+				secondInspect := secondStart
+				secondInspect.Operation = WorkerWireInspect
+				expect(exchange(secondInspect, false), WorkerFound, secondReady.Receipt)
+				expect(exchange(inspect, false), WorkerFound, &receipt)
+
+				before := checks.Load()
+				granted.Store(false)
+				expect(exchange(inspect, false), WorkerRejected, nil)
+				if checks.Load() != before+1 {
+					t.Fatal("positive witness bypassed current Add admission")
+				}
+				granted.Store(true)
+				changed := record
+				changed.Owner = secondOwner
+				if err := writeWorkerAttempt(directory, changed, syncWorkerDirectory); err != nil {
+					t.Fatal(err)
+				}
+				expect(exchange(inspect, false), WorkerHeld, nil)
+				expect(exchange(secondInspect, false), WorkerFound, secondReady.Receipt)
+				for _, state := range []WorkerState{WorkerPending, WorkerUnknown} {
+					observed := record
+					observed.State, observed.Owner = state, ownerlaunch.Owner{}
+					if err := writeWorkerAttempt(directory, observed, syncWorkerDirectory); err != nil {
+						t.Fatal(err)
+					}
+					passive := observed.receipt()
+					expect(exchange(inspect, false), WorkerFound, &passive)
+				}
+				if err := os.Remove(filepath.Join(directory, workerRecordName)); err != nil {
+					t.Fatal(err)
+				}
+				expect(exchange(inspect, false), WorkerMissing, nil)
+				expect(exchange(start, false), WorkerHeld, nil)
+				if starts.Load() != 1 || secondStarts.Load() != 1 {
+					t.Fatal("v2 inspection or duplicate Start ran another launch")
+				}
+				if _, err := os.Stat(filepath.Join(leadDir, workerRecordName)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("v2 witness changed the lead path: %v", err)
+				}
+			})
+		}
 	}
 }
