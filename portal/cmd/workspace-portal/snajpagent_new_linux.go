@@ -36,6 +36,7 @@ type snajpagentNewAuthority struct {
 	StateRoot       string `json:"state_root"`
 	HostHelper      string `json:"host_helper"`
 	NixStore        string `json:"nix_store"`
+	GatewayTextV1   bool   `json:"gateway_text_v1,omitempty"`
 }
 
 func loadServeSnajpagentNew(ctx context.Context, options serveOptions, checkRegistration func(context.Context, string, string) error) (*portalweb.SnajpagentNewServices, error) {
@@ -51,12 +52,13 @@ func loadServeSnajpagentNew(ctx context.Context, options serveOptions, checkRegi
 
 func composeServeSnajpagentNew(ctx context.Context, options serveOptions, checkRegistration workspaceRegistrationReader,
 	load func() (snajpagentNewAuthority, error), verifyPackage func(serveOptions, snajpagentNewAuthority) error) (*portalweb.SnajpagentNewServices, error) {
-	services, err := composeSnajpagentNew(ctx, options, checkRegistration, load, verifyPackage)
+	services, gatewayTextV1, err := composeSnajpagentNew(ctx, options, checkRegistration, load, verifyPackage)
 	if services == nil || options.snajpagentReadAudience == nil {
 		return services, err
 	}
 	native, err := snajpagentReadNative(options.packageRoot)
 	if err == nil {
+		services.GatewayTextV1 = gatewayTextV1
 		checkAuthority := services.CheckAuthority
 		services.CheckHistoryPair = func(ctx context.Context) error {
 			if err := checkAuthority(ctx); err != nil {
@@ -73,27 +75,27 @@ func composeServeSnajpagentNew(ctx context.Context, options serveOptions, checkR
 }
 
 func composeSnajpagentNew(ctx context.Context, options serveOptions, checkRegistration func(context.Context, string, string) error,
-	load func() (snajpagentNewAuthority, error), verifyPackage func(serveOptions, snajpagentNewAuthority) error) (*portalweb.SnajpagentNewServices, error) {
+	load func() (snajpagentNewAuthority, error), verifyPackage func(serveOptions, snajpagentNewAuthority) error) (*portalweb.SnajpagentNewServices, bool, error) {
 	authority, err := load()
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+		return nil, false, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if authority.WorkspaceName != options.workspaceName || authority.WorkspaceRoot != options.workspace {
-		return nil, nil
+		return nil, false, nil
 	}
 	if checkRegistration == nil || !canonicalAbsolutePath(options.transitionLock) ||
 		!canonicalAbsolutePath(options.authorityDir) || !canonicalAbsolutePath(options.userStateRoot) ||
 		authority.OwnerUID != os.Getuid() || authority.OwnerUID != os.Geteuid() {
-		return nil, errSnajpagentNewAuthority
+		return nil, false, errSnajpagentNewAuthority
 	}
 	if err := verifyPackage(options, authority); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	digest := sha256.Sum256([]byte(authority.WorkspaceRoot))
 	key := fmt.Sprintf("%s-%x", filepath.Base(authority.WorkspaceRoot), digest[:8])
@@ -111,7 +113,7 @@ func composeSnajpagentNew(ctx context.Context, options serveOptions, checkRegist
 		HostStateRoot: authority.StateRoot, HostHelper: authority.HostHelper, NixStore: authority.NixStore,
 		AuthDirectory:   filepath.Join(authority.OwnerHome, ".local/state/dev-workspaces/snajpagent", key, "dotdir/auth"),
 		GatewayProvider: authority.GatewayProvider, CheckAuthority: checkAuthority,
-	}, nil
+	}, authority.GatewayTextV1, nil
 }
 
 // snajpagentReadNative returns the exact native executable from the qualified
@@ -147,11 +149,25 @@ func snajpagentReadNative(app string) (string, error) {
 
 func decodeSnajpagentNewAuthority(data []byte) (snajpagentNewAuthority, error) {
 	var authority snajpagentNewAuthority
-	if err := decodeSnajpagentInstalledObject(data, &authority, "schema", "workspace_name", "workspace_root",
-		"gateway_provider", "owner_uid", "owner_home", "state_root", "host_helper", "nix_store"); err != nil {
+	if err := decodeSnajpagentInstalledValue(data, &authority); err != nil {
 		return authority, err
 	}
-	if authority.Schema != 1 || authority.OwnerUID <= 0 ||
+	fields := []string{"schema", "workspace_name", "workspace_root", "gateway_provider", "owner_uid",
+		"owner_home", "state_root", "host_helper", "nix_store"}
+	switch authority.Schema {
+	case 1:
+	case 2:
+		if !authority.GatewayTextV1 {
+			return authority, errSnajpagentNewAuthority
+		}
+		fields = append(fields, "gateway_text_v1")
+	default:
+		return authority, errSnajpagentNewAuthority
+	}
+	if err := requireSnajpagentInstalledFields(data, fields); err != nil {
+		return authority, err
+	}
+	if authority.OwnerUID <= 0 ||
 		!workspaceNamePattern.MatchString(authority.WorkspaceName) ||
 		!codexproviders.ValidID(authority.GatewayProvider) || authority.GatewayProvider == "openai" ||
 		!snajpagentStoreProgram(authority.HostHelper, "workspace-snajpagent-host") ||
@@ -275,9 +291,28 @@ func readSnajpagentAuthorityFile(path string, uid uint32) ([]byte, error) {
 }
 
 func decodeSnajpagentInstalledObject(data []byte, result any, fields ...string) error {
+	if err := decodeSnajpagentInstalledValue(data, result); err != nil {
+		return err
+	}
+	return requireSnajpagentInstalledFields(data, fields)
+}
+
+func decodeSnajpagentInstalledValue(data []byte, result any) error {
 	if !utf8.Valid(data) {
 		return errSnajpagentNewAuthority
 	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(result); err != nil {
+		return errSnajpagentNewAuthority
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return errSnajpagentNewAuthority
+	}
+	return nil
+}
+
+func requireSnajpagentInstalledFields(data []byte, fields []string) error {
 	keys := json.NewDecoder(bytes.NewReader(data))
 	if token, err := keys.Token(); err != nil || token != json.Delim('{') {
 		return errSnajpagentNewAuthority
@@ -296,14 +331,6 @@ func decodeSnajpagentInstalledObject(data []byte, result any, fields ...string) 
 		}
 	}
 	if len(seen) != len(fields) {
-		return errSnajpagentNewAuthority
-	}
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(result); err != nil {
-		return errSnajpagentNewAuthority
-	}
-	if _, err := decoder.Token(); err != io.EOF {
 		return errSnajpagentNewAuthority
 	}
 	return nil

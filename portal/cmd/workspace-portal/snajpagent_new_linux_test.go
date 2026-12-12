@@ -14,6 +14,20 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+const (
+	fixtureSnajpagentHostHelper = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-host/bin/workspace-snajpagent-host"
+	fixtureSnajpagentNixStore   = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-nix/bin/nix-store"
+)
+
+func decodeFixtureSnajpagentAuthority(t *testing.T, authority snajpagentNewAuthority) (snajpagentNewAuthority, error) {
+	t.Helper()
+	data, err := json.Marshal(authority)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return decodeSnajpagentNewAuthority(data)
+}
+
 func TestInstalledSnajpagentNewOptInAndDrift(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("installed portal runs as workspace owner")
@@ -65,19 +79,19 @@ func TestInstalledSnajpagentNewOptInAndDrift(t *testing.T) {
 	var packageErr error
 	verify := func(serveOptions, snajpagentNewAuthority) error { packageChecks++; return packageErr }
 	ctx := t.Context()
-	if services, err := composeSnajpagentNew(ctx, options, nil, missing, verify); err != nil || services != nil || packageChecks != 0 {
+	if services, enabled, err := composeSnajpagentNew(ctx, options, nil, missing, verify); err != nil || services != nil || enabled || packageChecks != 0 {
 		t.Fatalf("ordinary startup = %v, %v", services, err)
 	}
 	other := options
 	other.workspace = filepath.Join(scope, "other")
-	if services, err := composeSnajpagentNew(ctx, other, checkRegistration, load, verify); err != nil || services != nil || packageChecks != 0 {
+	if services, enabled, err := composeSnajpagentNew(ctx, other, checkRegistration, load, verify); err != nil || services != nil || enabled || packageChecks != 0 {
 		t.Fatalf("foreign startup = %v, %v", services, err)
 	}
-	if _, err := composeSnajpagentNew(ctx, options, nil, load, verify); err == nil {
+	if _, enabled, err := composeSnajpagentNew(ctx, options, nil, load, verify); err == nil || enabled {
 		t.Fatal("installed New accepted absent registry reader")
 	}
-	services, err := composeSnajpagentNew(ctx, options, checkRegistration, load, verify)
-	if err != nil || services == nil || services.CheckHistoryPair != nil || packageChecks != 1 ||
+	services, enabled, err := composeSnajpagentNew(ctx, options, checkRegistration, load, verify)
+	if err != nil || services == nil || enabled || services.GatewayTextV1 || services.CheckHistoryPair != nil || packageChecks != 1 ||
 		services.HostHelper != authority.HostHelper ||
 		!strings.HasPrefix(services.AuthDirectory, filepath.Join(authority.OwnerHome, ".local/state/dev-workspaces/snajpagent/work-")) {
 		t.Fatalf("selected workspace startup = %v, %v", services, err)
@@ -89,6 +103,46 @@ func TestInstalledSnajpagentNewOptInAndDrift(t *testing.T) {
 	current.GatewayProvider = "other"
 	if err := services.CheckAuthority(ctx); !errors.Is(err, errSnajpagentNewAuthority) || packageChecks != 2 {
 		t.Fatalf("authority drift = %v", err)
+	}
+}
+
+func TestInstalledSnajpagentClosedDeclaration(t *testing.T) {
+	const legacy = `{"schema":1,"workspace_name":"fixture","workspace_root":"/work/fixture","gateway_provider":"test-gateway",
+        "owner_uid":1000,"owner_home":"/home/fixture","state_root":"/state/native",
+        "host_helper":"` + fixtureSnajpagentHostHelper + `","nix_store":"` + fixtureSnajpagentNixStore + `"}`
+	const field = `"gateway_text_v1":true`
+	closed := strings.Replace(legacy, `"schema":1`, `"schema":2,`+field, 1)
+	for _, wire := range []struct {
+		schema int
+		data   string
+	}{{1, legacy}, {2, closed}} {
+		got, err := decodeSnajpagentNewAuthority([]byte(wire.data))
+		if err != nil || got.Schema != wire.schema || got.GatewayTextV1 != (wire.schema == 2) ||
+			got.StateRoot != "/state/native" || got.HostHelper != fixtureSnajpagentHostHelper || got.NixStore != fixtureSnajpagentNixStore {
+			t.Fatalf("schema %d decoded as %+v, %v", wire.schema, got, err)
+		}
+	}
+	for _, test := range []struct{ name, wire string }{
+		{"schema 1 with true", strings.Replace(closed, `"schema":2`, `"schema":1`, 1)},
+		{"schema 1 with false", strings.Replace(legacy, `"schema":1`, `"schema":1,"gateway_text_v1":false`, 1)},
+		{"schema 2 missing bit", strings.Replace(legacy, `"schema":1`, `"schema":2`, 1)},
+		{"false", strings.Replace(closed, field, `"gateway_text_v1":false`, 1)},
+		{"null", strings.Replace(closed, field, `"gateway_text_v1":null`, 1)},
+		{"string", strings.Replace(closed, field, `"gateway_text_v1":"true"`, 1)},
+		{"number", strings.Replace(closed, field, `"gateway_text_v1":1`, 1)},
+		{"duplicate bit", strings.Replace(closed, field, field+","+field, 1)},
+		{"duplicate escaped bit", strings.Replace(closed, field, field+`,"gateway_text_\u00761":true`, 1)},
+		{"duplicate schema", strings.Replace(closed, `"schema":2`, `"schema":1,"schema":2`, 1)},
+		{"unknown key", strings.Replace(closed, field, field+`,"extra":true`, 1)},
+		{"alternate spelling", strings.Replace(closed, field, `"GATEWAY_TEXT_V1":true`, 1)},
+		{"missing original key", strings.Replace(closed, `"owner_home":"/home/fixture",`, "", 1)},
+		{"unsupported schema", strings.Replace(closed, `"schema":2`, `"schema":3`, 1)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if _, err := decodeSnajpagentNewAuthority([]byte(test.wire)); !errors.Is(err, errSnajpagentNewAuthority) {
+				t.Fatalf("invalid declaration returned %v", err)
+			}
+		})
 	}
 }
 
@@ -211,6 +265,7 @@ func TestInstalledSnajpagentReadCommandComposition(t *testing.T) {
 	authority := snajpagentNewAuthority{
 		Schema: 1, WorkspaceName: name, WorkspaceRoot: filepath.Join(root, "work"), OwnerUID: os.Geteuid(),
 		OwnerHome: root, StateRoot: filepath.Join(root, "native-state"), GatewayProvider: "unused-test-gateway",
+		HostHelper: fixtureSnajpagentHostHelper, NixStore: fixtureSnajpagentNixStore,
 	}
 	options := serveOptions{
 		workspace: authority.WorkspaceRoot, workspaceName: name, userStateRoot: state, packageRoot: app, hostProfile: profile,
@@ -233,7 +288,7 @@ func TestInstalledSnajpagentReadCommandComposition(t *testing.T) {
 		}
 	}
 	writeRegistry(entry)
-	load := func() (snajpagentNewAuthority, error) { return authority, nil }
+	load := func() (snajpagentNewAuthority, error) { return decodeFixtureSnajpagentAuthority(t, authority) }
 	verify := func(options serveOptions, current snajpagentNewAuthority) error {
 		// The root-owned /etc declaration and Nix helper authority belong to
 		// the installed guest. Use its selected-profile check on disposable
@@ -248,13 +303,31 @@ func TestInstalledSnajpagentReadCommandComposition(t *testing.T) {
 	withoutHTTP := options
 	withoutHTTP.baseURL, withoutHTTP.unixSocket, withoutHTTP.trustedOrigins = "", "", nil
 	cli, err := composeServeSnajpagentNew(t.Context(), withoutHTTP, ordinary, load, verify)
-	if err != nil || cli == nil || cli.CheckAuthority(t.Context()) != nil || cli.CheckHistoryPair != nil {
+	if err != nil || cli == nil || cli.CheckAuthority(t.Context()) != nil || cli.CheckHistoryPair != nil || cli.GatewayTextV1 {
 		t.Fatalf("HTTP-independent authority changed: %v", err)
 	}
 	options.snajpagentReadAudience = workspaceHistoryRegistrationCheck(path, options)
 	services, err := composeServeSnajpagentNew(t.Context(), options, ordinary, load, verify)
-	if err != nil || services == nil || services.CheckHistoryPair == nil || services.CheckHistoryPair(t.Context()) != nil {
+	if err != nil || services == nil || services.CheckHistoryPair == nil || services.CheckHistoryPair(t.Context()) != nil || services.GatewayTextV1 {
 		t.Fatalf("schema-1 reader was unavailable: %v", err)
+	}
+	authority.Schema, authority.GatewayTextV1 = 2, true
+	enabled, err := composeServeSnajpagentNew(t.Context(), options, ordinary, load, verify)
+	if err != nil || enabled == nil || !enabled.GatewayTextV1 || enabled.CheckHistoryPair == nil ||
+		enabled.CheckHistoryPair(t.Context()) != nil || enabled.AuthDirectory != services.AuthDirectory ||
+		enabled.HostStateRoot != services.HostStateRoot || enabled.HostHelper != services.HostHelper || enabled.NixStore != services.NixStore {
+		t.Fatalf("schema-2 reader did not preserve the qualified pair and paths: %v", err)
+	}
+	cli, err = composeServeSnajpagentNew(t.Context(), withoutHTTP, ordinary, load, verify)
+	if err != nil || cli == nil || cli.CheckAuthority(t.Context()) != nil || cli.CheckHistoryPair != nil || cli.GatewayTextV1 {
+		t.Fatalf("schema-2 CLI authority acquired HTTP capability: %v", err)
+	}
+	if services.CheckAuthority(t.Context()) == nil || services.CheckHistoryPair(t.Context()) == nil {
+		t.Fatal("schema-1 callbacks accepted a schema-2 declaration on reopen")
+	}
+	authority.Schema, authority.GatewayTextV1 = 1, false
+	if enabled.CheckAuthority(t.Context()) == nil || enabled.CheckHistoryPair(t.Context()) == nil {
+		t.Fatal("schema-2 callbacks accepted a schema-1 declaration on reopen")
 	}
 	check := options.snajpagentReadAudience
 	if check == nil || check(t.Context(), name, options.workspace) != nil {
@@ -325,10 +398,12 @@ func TestInstalledSnajpagentReadCommandComposition(t *testing.T) {
 	badSocket := options
 	badSocket.unixSocket = filepath.Join(root, "foreign.sock")
 	badSocket.snajpagentReadAudience = workspaceHistoryRegistrationCheck(path, badSocket)
+	authority.Schema, authority.GatewayTextV1 = 2, true
 	unbound, err := composeServeSnajpagentNew(t.Context(), badSocket, ordinary, load, verify)
-	if err != nil || unbound == nil || unbound.CheckHistoryPair != nil || unbound.CheckAuthority(t.Context()) != nil {
+	if err != nil || unbound == nil || unbound.GatewayTextV1 || unbound.CheckHistoryPair != nil || unbound.CheckAuthority(t.Context()) != nil {
 		t.Fatal("invalid socket did not leave only ordinary and passive decoding")
 	}
+	authority.Schema, authority.GatewayTextV1 = 1, false
 	authority.GatewayProvider = "changed-declaration"
 	if services.CheckHistoryPair(t.Context()) == nil {
 		t.Fatal("read callback reused changed declaration")

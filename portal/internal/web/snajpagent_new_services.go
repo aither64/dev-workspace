@@ -14,4 +14,7 @@ type SnajpagentNewServices struct {
 	// pair. It admits no action. The Web caller independently checks ingress
 	// and the installed audience under its transition lock.
 	CheckHistoryPair func(context.Context) error
+	// GatewayTextV1 carries the installed declaration's text-only mode for
+	// the qualified audience and pair. Mutations require fresh admission.
+	GatewayTextV1 bool
 }

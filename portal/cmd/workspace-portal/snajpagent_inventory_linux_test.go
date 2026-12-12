@@ -63,3 +63,26 @@ func TestSnajpagentInventoryPrivateArguments(t *testing.T) {
 		}
 	}
 }
+
+func TestSnajpagentInventoryDeclarationReopen(t *testing.T) {
+	legacy := snajpagentNewAuthority{
+		Schema: 1, WorkspaceName: "fixture", WorkspaceRoot: "/work/fixture", OwnerUID: 1000,
+		OwnerHome: "/home/fixture", StateRoot: "/state/native", GatewayProvider: "test-gateway",
+		HostHelper: fixtureSnajpagentHostHelper, NixStore: fixtureSnajpagentNixStore,
+	}
+	enabled := legacy
+	enabled.Schema, enabled.GatewayTextV1 = 2, true
+	for _, want := range []snajpagentNewAuthority{legacy, enabled} {
+		pinned, err := decodeFixtureSnajpagentAuthority(t, want)
+		if err != nil || pinned != want {
+			t.Fatalf("inventory could not pin schema %d: %v", want.Schema, err)
+		}
+		for _, next := range []snajpagentNewAuthority{legacy, enabled} {
+			current, err := decodeFixtureSnajpagentAuthority(t, next)
+			if err != nil || current.StateRoot != pinned.StateRoot || current.HostHelper != pinned.HostHelper ||
+				(current == pinned) != (next.Schema == want.Schema) {
+				t.Fatalf("inventory schema %d reopened schema %d as %+v, %v", want.Schema, next.Schema, current, err)
+			}
+		}
+	}
+}
