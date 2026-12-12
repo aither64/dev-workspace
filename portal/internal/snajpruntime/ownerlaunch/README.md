@@ -32,7 +32,8 @@ the pinned config byte digest and initial input commitment. FD 3 carries the
 one exact startup READY report and EOF. The frontend stays attached through
 the owner parentage check. The launcher also verifies effective
 `managed_new_off_v1` on the owner connection before and after detaching.
-See the [native session view contract](https://github.com/vpsfreecz/snajpagent/blob/851f73aa/design/session-view.md).
+See `design/session-view.md` in the selected snajpagent source for the native
+session view contract.
 
 `ObserveState` takes the admitted dotdir, selected executable, and exact
 retained owner. It checks the kernel peer from the SV/1 connection that
