@@ -14,10 +14,11 @@ import (
 )
 
 const (
-	protectedMode       = "protected"
-	protectedPolicy     = 1
-	binaryHeaderBytes   = 96
-	protectedBoundBytes = 32 * 1024 * 1024
+	protectedMode        = "protected"
+	protectedPolicy      = 1
+	protectedDirectTurns = 2
+	binaryHeaderBytes    = 96
+	protectedBoundBytes  = 32 * 1024 * 1024
 )
 
 // ErrProtectedCoverage means the native helper withheld the entire page.
@@ -42,13 +43,14 @@ type protectedInitial struct {
 type protectedScope struct {
 	source  ownerlaunch.JournalSnapshot
 	initial protectedInitial
+	direct  uint64
 }
 
 func (scope protectedScope) watermark() Watermark {
 	return Watermark{Sequence: scope.source.Sequence, End: scope.source.End, SHA256: scope.source.SHA256}
 }
 
-// ProtectedSource uses the native writer's proof for the complete first page.
+// ProtectedSource uses the native writer's proof for a complete admitted page.
 // It retains no literal setup, and has no older or unprotected read mode.
 type ProtectedSource struct {
 	source *helperSource
@@ -58,11 +60,20 @@ type ProtectedSource struct {
 // ProtectedSource prepares an exact bound without starting a child. The caller
 // owns the pin; it may reuse a child through a new pin only at the same scope.
 func (p *HelperPool) ProtectedSource(admission ProtectedAdmission) (*ProtectedSource, error) {
+	return p.newProtectedSource(admission, 0)
+}
+
+// Keep the direct operation private until the exact app/native pair is
+// qualified for wider reads. The operation participates in the pool key.
+func (p *HelperPool) newProtectedSource(admission ProtectedAdmission, direct uint64) (*ProtectedSource, error) {
 	snapshot, err := admission.Pin.Snapshot()
 	if err != nil {
 		return nil, ErrSourceLost
 	}
-	scope := protectedScope{source: snapshot, initial: protectedInitial{admission.InitialSequence, admission.InitialID}}
+	scope := protectedScope{
+		source: snapshot, initial: protectedInitial{admission.InitialSequence, admission.InitialID},
+		direct: direct,
+	}
 	source, err := p.protectedSource(admission.Conversation, admission.PolicyRevision, scope)
 	if err != nil {
 		return nil, err
@@ -78,7 +89,7 @@ func (p *HelperPool) protectedSource(ref agentbackend.ConversationRef, revision 
 		snapshot.Directory.Inode == 0 || snapshot.Journal.Inode == 0 || snapshot.Directory == snapshot.Journal ||
 		!bound.valid() || bound.End <= binaryHeaderBytes ||
 		initial.Sequence == 0 || initial.Sequence >= bound.Sequence || bound.Sequence-initial.Sequence < 3 ||
-		!lowerHex(initial.ID, 32) {
+		!lowerHex(initial.ID, 32) || (scope.direct != 0 && scope.direct != protectedDirectTurns) {
 		return nil, ErrSourceLost
 	}
 	if bound.End > protectedBoundBytes {
@@ -172,6 +183,7 @@ type protectedRequest struct {
 	Initial   protectedInitial `json:"initial"`
 	Directory protectedFileID  `json:"directory"`
 	Journal   protectedFileID  `json:"journal"`
+	Direct    uint64           `json:"direct,omitempty"`
 }
 
 func (child *historyChild) readyProtected(session string) error {
@@ -193,6 +205,7 @@ func (child *historyChild) protectedPage(ref agentbackend.ConversationRef, scope
 		Watermark: helperWatermark(bound), Instance: scope.source.Owner.InstanceID,
 		First: 1, Last: bound.Sequence, Initial: scope.initial,
 		Directory: protectedIdentity(scope.source.Directory), Journal: protectedIdentity(scope.source.Journal),
+		Direct: scope.direct,
 	}
 	body, err := json.Marshal(req)
 	if err != nil || len(body)+1 > helperRequestBytes {
@@ -218,30 +231,37 @@ func (child *historyChild) protectedReply(limit int) (helperFields, error) {
 	if err != nil || len(frame) > limit || child.output.Buffered() != 0 || !utf8.Valid(frame) {
 		return nil, ErrSourceLost
 	}
-	// The initial-page reply has more fields than ordinary history frames.
-	// Keep the same duplicate-key and trailing-value checks without relaxing
-	// the ordinary wire parser.
-	fields := make(helperFields)
-	decoder := json.NewDecoder(bytes.NewReader(frame))
-	if start, err := decoder.Token(); err != nil || start != json.Delim('{') {
+	fields := readProtectedObject(frame, 11)
+	if fields == nil {
 		return nil, ErrSourceLost
+	}
+	return fields, nil
+}
+
+// The protected replies and direct proof objects have more fields than
+// ordinary history objects. Keep their wider limits local to this decoder.
+func readProtectedObject(raw []byte, maxFields int) helperFields {
+	fields := make(helperFields)
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	if start, err := decoder.Token(); err != nil || start != json.Delim('{') {
+		return nil
 	}
 	for decoder.More() {
 		token, err := decoder.Token()
 		key, ok := token.(string)
 		var value json.RawMessage
-		if err != nil || !ok || fields[key] != nil || len(fields) == 10 || decoder.Decode(&value) != nil {
-			return nil, ErrSourceLost
+		if err != nil || !ok || fields[key] != nil || len(fields) == maxFields || decoder.Decode(&value) != nil {
+			return nil
 		}
 		fields[key] = value
 	}
 	if end, err := decoder.Token(); err != nil || end != json.Delim('}') {
-		return nil, ErrSourceLost
+		return nil
 	}
 	if _, err := decoder.Token(); err != io.EOF {
-		return nil, ErrSourceLost
+		return nil
 	}
-	return fields, nil
+	return fields
 }
 
 func decodeProtectedPage(fields helperFields, session string, req protectedRequest) ([]Row, error) {
@@ -270,7 +290,15 @@ func decodeProtectedPage(fields helperFields, session string, req protectedReque
 	var echoedSession string
 	var first, last uint64
 	bound, ok := readHelperWatermark(fields["watermark"])
-	if kind != "protected_initial_page" || len(fields) != 10 ||
+	wantKind, wantFields := "protected_initial_page", 10
+	if req.Direct == protectedDirectTurns {
+		var direct uint64
+		if !fields.read("direct", &direct) || direct != req.Direct {
+			return nil, ErrSourceLost
+		}
+		wantKind, wantFields = "protected_direct_page", 11
+	}
+	if kind != wantKind || len(fields) != wantFields ||
 		!fields.read("session", &echoedSession) || echoedSession != session ||
 		!ok || helperWatermark(bound) != req.Watermark ||
 		!fields.read("first", &first) || first != req.First ||
@@ -280,29 +308,119 @@ func decodeProtectedPage(fields helperFields, session string, req protectedReque
 		!echoesProtectedFile(fields["journal"], req.Journal) {
 		return nil, ErrSourceLost
 	}
-	proof := readHelperObject(fields["proof"])
-	var policy uint64
-	var instance, turn, response string
-	terminal, terminalOK := readHelperWatermark(proof["terminal"])
-	receipt, receiptOK := readHelperWatermark(proof["receipt"])
-	if len(proof) != 6 || !proof.read("policy", &policy) || policy != protectedPolicy ||
-		!proof.read("instance", &instance) || instance != req.Instance ||
-		!proof.read("turn", &turn) || !lowerHex(turn, 32) ||
-		!proof.read("response", &response) || !lowerHex(response, 32) ||
-		!terminalOK || !receiptOK || terminal.Sequence <= req.Initial.Sequence ||
-		receipt.Sequence != terminal.Sequence+1 || receipt.Sequence >= bound.Sequence ||
-		terminal.End < binaryHeaderBytes || receipt.End <= terminal.End || bound.End <= receipt.End {
-		return nil, ErrSourceLost
+	if req.Direct == protectedDirectTurns {
+		return decodeProtectedDirectRows(fields, bound, req)
 	}
 
-	rows, err := readHelperRows(fields["rows"])
-	if err != nil || len(rows) != 2 ||
-		rows[0].Role != "user" || rows[0].ID != "event/"+strconv.FormatUint(req.Initial.Sequence, 10)+"/input_received" ||
-		rows[1].Role != "assistant" || rows[1].ID != response+"/0" {
+	proofFields := readHelperObject(fields["proof"])
+	proof, ok := readProtectedProof(proofFields, bound, req.Instance, req.Initial.Sequence)
+	if len(proofFields) != 6 || !ok {
 		return nil, ErrSourceLost
 	}
-	rows[0].TurnID, rows[1].TurnID = turn, turn
+	rows, err := readHelperRows(fields["rows"])
+	if err != nil || len(rows) != 2 || !proof.bindRows(rows, req.Initial.Sequence) {
+		return nil, ErrSourceLost
+	}
 	return rows, nil
+}
+
+type protectedProof struct {
+	turn, response    string
+	terminal, receipt Watermark
+}
+
+func readProtectedProof(fields helperFields, bound Watermark, instance string, input uint64) (protectedProof, bool) {
+	var policy uint64
+	var echoed string
+	var proof protectedProof
+	terminal, terminalOK := readHelperWatermark(fields["terminal"])
+	receipt, receiptOK := readHelperWatermark(fields["receipt"])
+	if !fields.read("policy", &policy) || policy != protectedPolicy ||
+		!fields.read("instance", &echoed) || echoed != instance ||
+		!fields.read("turn", &proof.turn) || !lowerHex(proof.turn, 32) ||
+		!fields.read("response", &proof.response) || !lowerHex(proof.response, 32) ||
+		!terminalOK || !receiptOK || terminal.Sequence <= input ||
+		receipt.Sequence != terminal.Sequence+1 || receipt.Sequence >= bound.Sequence ||
+		terminal.End < binaryHeaderBytes || receipt.End <= terminal.End || bound.End <= receipt.End {
+		return protectedProof{}, false
+	}
+	proof.terminal, proof.receipt = terminal, receipt
+	return proof, true
+}
+
+func (proof protectedProof) bindRows(rows []Row, input uint64) bool {
+	if rows[0].Role != "user" || rows[0].ID != "event/"+strconv.FormatUint(input, 10)+"/input_received" ||
+		rows[1].Role != "assistant" || rows[1].ID != proof.response+"/0" {
+		return false
+	}
+	rows[0].TurnID, rows[1].TurnID = proof.turn, proof.turn
+	return true
+}
+
+func decodeProtectedDirectRows(fields helperFields, bound Watermark, req protectedRequest) ([]Row, error) {
+	rows, err := readHelperRows(fields["rows"])
+	if err != nil || (len(rows) != 2 && len(rows) != 4) {
+		return nil, ErrSourceLost
+	}
+	proofs := json.NewDecoder(bytes.NewReader(fields["proofs"]))
+	if start, err := proofs.Token(); err != nil || start != json.Delim('[') {
+		return nil, ErrSourceLost
+	}
+	var previous protectedProof
+	for i := 0; i < len(rows); i += 2 {
+		var raw json.RawMessage
+		if proofs.Decode(&raw) != nil {
+			return nil, ErrSourceLost
+		}
+		proofFields := readProtectedObject(raw, 7)
+		input, ok := readProtectedInput(proofFields["input"])
+		if len(proofFields) != 7 || !ok {
+			return nil, ErrSourceLost
+		}
+		proof, ok := readProtectedProof(proofFields, bound, req.Instance, input.Sequence)
+		if !ok {
+			return nil, ErrSourceLost
+		}
+		if i == 0 {
+			if input != req.Initial {
+				return nil, ErrSourceLost
+			}
+		} else if input.Sequence <= previous.receipt.Sequence+1 || proof.terminal.End <= previous.receipt.End ||
+			proof.turn == previous.turn || proof.response == previous.response || input.ID == req.Initial.ID {
+			// Leave room for the first turn's close between its receipt and the next input.
+			return nil, ErrSourceLost
+		}
+		if !proof.bindRows(rows[i:i+2], input.Sequence) {
+			return nil, ErrSourceLost
+		}
+		previous = proof
+	}
+	if end, err := proofs.Token(); err != nil || end != json.Delim(']') {
+		return nil, ErrSourceLost
+	}
+	return rows, nil
+}
+
+// Terminal input carries no request ID. The first pair's comparison with
+// the original receipt consequently accepts only its exact Submit.
+func readProtectedInput(raw json.RawMessage) (protectedInitial, bool) {
+	fields := readHelperObject(raw)
+	var input protectedInitial
+	var source string
+	if !fields.read("seq", &input.Sequence) || input.Sequence == 0 || !fields.read("source", &source) {
+		return protectedInitial{}, false
+	}
+	switch source {
+	case "submit":
+		if len(fields) != 3 || !fields.read("request", &input.ID) || !lowerHex(input.ID, 32) {
+			return protectedInitial{}, false
+		}
+		return input, true
+	case "terminal":
+		return input, len(fields) == 2
+	default:
+		return protectedInitial{}, false
+	}
 }
 
 func echoesProtectedInitial(raw json.RawMessage, want protectedInitial) bool {

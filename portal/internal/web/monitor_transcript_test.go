@@ -136,11 +136,12 @@ const input=JSON.parse(fs.readFileSync(0,"utf8")),{source,appSource,entries}=inp
 function consumer(source,appSource){
 const start=source.indexOf("function createElement("),end=source.indexOf("// Copy source fields",start);
 const copyStart=source.indexOf("export function transcriptEntryCopyText("),copyEnd=source.indexOf("export function createCopyButton(",copyStart);
+const wrapStart=appSource.indexOf("  const wrapPlainMessageText ="),wrapEnd=appSource.indexOf("\n  const createProtectedLeadClient =",wrapStart);
 const appendStart=appSource.indexOf("  const appendMessage = ("),appendEnd=appSource.indexOf("\n  const renderTranscriptEntries =",appendStart);
-if(!(start>=0&&end>start&&copyStart>=0&&copyEnd>copyStart&&appendStart>=0&&appendEnd>appendStart))throw new Error("Actual consumer anchors missing");
+if(!(start>=0&&end>start&&copyStart>=0&&copyEnd>copyStart&&wrapStart>=0&&wrapEnd>wrapStart&&appendStart>=0&&appendEnd>appendStart))throw new Error("Actual consumer anchors missing");
 const shared=new Function(source.slice(start,end).replaceAll("export ","")+source.slice(copyStart,copyEnd).replaceAll("export ","")+"return {transcriptEntryPresentation,transcriptEntryVisible,createTranscriptActivity,transcriptEntryCopyText}")();
 const append=new Function("conversationAssets","transcriptEntryPresentation","transcriptDisplayKey","renderMessageMarkdown",
- appSource.slice(appendStart,appendEnd)+";return appendMessage;")(shared,shared.transcriptEntryPresentation,()=>"fixture",(el,{text})=>{el.textContent=text;});
+ appSource.slice(wrapStart,wrapEnd)+appSource.slice(appendStart,appendEnd)+";return appendMessage;")(shared,shared.transcriptEntryPresentation,()=>"fixture",(el,{text})=>{el.textContent=text;});
 return {...shared,append:entry=>append(entry,0,[],new Map(),true)};
 }
 class Element {constructor(name){this.name=name;this.children=[];this.textContent="";this.attributes={};this.dataset={};this.nodeType=1;this.className="";this.classList={add:name=>{this.className+=" "+name;}};}get childNodes(){return this.children;}setAttribute(k,v){this.attributes[k]=v;}append(...nodes){this.children.push(...nodes);}all(){return [this,...this.children.flatMap(n=>n.all())];}matches(name){return this.name===name;}querySelectorAll(name){return this.all().slice(1).filter(n=>n.name===name);}querySelector(name){return this.querySelectorAll(name)[0]||null;}}

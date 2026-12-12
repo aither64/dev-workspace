@@ -993,7 +993,8 @@ async function communicationPresentation(input) {
     transcriptDisplayKey: helpers.legacyTranscriptEntryKey,
     conversationAssets: {createTranscriptActivity: () => null}, renderMessageMarkdown: helpers.renderMessageMarkdown,
     optionalQuestions: null});
-  vm.runInContext(section("  const appendMessage =", "  const renderTranscriptEntries =") + "globalThis.render = appendMessage;", renderContext);
+  vm.runInContext(section("  const wrapPlainMessageText =", "  const createProtectedLeadClient =") +
+    section("  const appendMessage =", "  const renderTranscriptEntries =") + "globalThis.render = appendMessage;", renderContext);
   const fixture = (html, respond) => {
     const body = /<body\b([^>]*)>/.exec(html); assert(body);
     const dataset = Object.fromEntries([...body[1].matchAll(/data-([a-z-]+)="([^"]*)"/g)].map(([, key, value]) =>
