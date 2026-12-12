@@ -1,0 +1,101 @@
+package web
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"time"
+
+	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+)
+
+type snajpagentTrackingLocks struct {
+	transition    *os.File
+	creation      *session.RuntimeLock
+	runtime       *session.RuntimeLock
+	receiptSHA256 string
+}
+
+func (s *Server) finishSnajpagentNewTracking(ctx context.Context, controller *sessionlaunch.Controller, receipt snajpagentCreationReceipt, spec sessionlaunch.Spec, progress sessionlaunch.Progress, cause error, locks snajpagentTrackingLocks) (sessionlaunch.Progress, error) {
+	if cause != nil || locks.transition == nil {
+		return progress, cause
+	}
+	// Reopen the authoritative continuation and binding after publication.
+	// Retained InputProved already includes the exact original native result.
+	progress, err := controller.Inspect(spec)
+	if err != nil {
+		return progress, err
+	}
+	ref := snajpagentRetainedInitialInputRef(progress, receipt)
+	issuance, err := s.readSnajpagentInitialInput(receipt)
+	if err != nil || progress.Phase != sessionlaunch.Ready || progress.Binding.Revision != 3 ||
+		!issuance.matches(receipt, progress.Binding, ref) || !snajpagentCommittedInput(progress.Input, ref.OperationID) {
+		return progress, sessionlaunch.ErrHeld
+	}
+	if err := controller.Admit(ctx, ref.Conversation.Session, receipt.ReceiptID); err != nil {
+		return progress, err
+	}
+	return progress, s.writeSnajpagentTracking(ctx, receipt, "ready", locks)
+}
+
+func (s *Server) writeSnajpagentTracking(ctx context.Context, receipt snajpagentCreationReceipt, phase string, locks snajpagentTrackingLocks) error {
+	creation, err := locks.creation.DuplicateForChild()
+	if err != nil {
+		return err
+	}
+	defer creation.Close()
+	runtime, err := locks.runtime.DuplicateForChild()
+	if err != nil {
+		return err
+	}
+	defer runtime.Close()
+
+	// The package-private writer is from the exact selected closure verified
+	// under the shared transition lock. The public wrapper supplies no lock handoff for this verb.
+	path := filepath.Join(s.config.PackageRoot, "libexec", "workspace-portal", "dev-session")
+	args := []string{"--workspace", receipt.Workspace, "--authority-dir", s.config.AuthorityDir,
+		"--transition-lock", s.config.TransitionLock, "--host-profile", s.config.HostProfile,
+		"--expected-host-generation", s.config.PackageRoot, "--", "_snajpagent-new-tracking", receipt.Request.Slug, phase}
+	command := exec.Command(path, args...)
+	command.ExtraFiles = []*os.File{locks.transition, creation, runtime}
+	command.Env = append(os.Environ(), "DEV_WORKSPACES_STATE="+s.config.UserStateRoot, "DEV_WORKSPACE_NAME="+receipt.WorkspaceName)
+	profile := s.hostProfile
+	data, err := json.Marshal(struct {
+		ReceiptSHA256 string `json:"receipt_sha256"`
+		Profile       []any  `json:"profile"`
+	}{locks.receiptSHA256, []any{profile.device, profile.inode, profile.ctimeSec, profile.ctimeNSec, profile.mtimeSec, profile.mtimeNSec, profile.target}})
+	if err != nil {
+		return err
+	}
+	command.Stdin = bytes.NewReader(data)
+	commandCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	stdout, stderr, err := runDevSessionCommand(commandCtx, command)
+	if err != nil {
+		// The child may have published before an interrupted return. An
+		// explicit retry revalidates the same retained records under locks.
+		return fmt.Errorf("%w: %w", sessionlaunch.ErrHeld, commandFailure("snajpagent tracking "+phase, stdout, stderr, err))
+	}
+
+	summary, err := session.FindSnajpagentTracking(receipt.Workspace, receipt.Request.Slug)
+	if err != nil {
+		return err
+	}
+	want := "creating"
+	if phase == "ready" {
+		want = "ready"
+	}
+	if summary.Archived || summary.Root != "work" || summary.Workspace != receipt.Workspace || summary.Lifecycle != "active" ||
+		summary.ForkedFrom != "" || summary.Sensitive != receipt.Request.Sensitive || summary.Backend == nil ||
+		summary.Backend.SessionIncarnation != receipt.Snajpagent.SessionIncarnation ||
+		summary.Creation.State != want || summary.Creation.GoalSHA256 != planDigest(receipt.Request.InitialInput.Text) ||
+		summary.Creation.InitialGoalSent != (phase == "ready") {
+		return sessionlaunch.ErrConflict
+	}
+	return nil
+}

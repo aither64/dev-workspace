@@ -47,11 +47,21 @@ type snajpagentNewRuntime struct {
 }
 
 func (s *Server) runSnajpagentNew(ctx context.Context, receipt snajpagentCreationReceipt, runtime snajpagentNewRuntime) (sessionlaunch.Progress, error) {
+	return s.continueSnajpagentNew(ctx, receipt, runtime, false)
+}
+
+// runTrackedSnajpagentNew is the internal accepted New workflow that owns
+// tracking preparation and ready publication around the same launch controller.
+func (s *Server) runTrackedSnajpagentNew(ctx context.Context, receipt snajpagentCreationReceipt, runtime snajpagentNewRuntime) (sessionlaunch.Progress, error) {
+	return s.continueSnajpagentNew(ctx, receipt, runtime, true)
+}
+
+func (s *Server) continueSnajpagentNew(ctx context.Context, receipt snajpagentCreationReceipt, runtime snajpagentNewRuntime, track bool) (sessionlaunch.Progress, error) {
 	var zero sessionlaunch.Progress
 	if err := receipt.validate(s.config.WorkspaceName, s.config.Workspace, receipt.Request.Slug); err != nil {
 		return zero, err
 	}
-	if !s.config.EnableInternalSnajpagentCreation || runtime.Render == nil || runtime.PackageRoot == nil {
+	if !s.config.EnableInternalSnajpagentCreation {
 		return zero, sessionlaunch.ErrHeld
 	}
 	if runtime.AppStorePath != s.config.PackageRoot || runtime.HostStateRoot == "/" ||
@@ -84,8 +94,11 @@ func (s *Server) runSnajpagentNew(ctx context.Context, receipt snajpagentCreatio
 		return filepath.Join(dotdir, "sessions", ref.Owner.SessionID, "view.sock"), nil
 	}
 
-	return s.withSnajpagentCreationController(ctx, receipt, spec, host, host, func(ctx context.Context, controller *sessionlaunch.Controller) (sessionlaunch.Progress, error) {
-		return s.runSnajpagentNewLocked(ctx, controller, receipt, spec, runtime, dotdir, endpoint)
+	return s.withSnajpagentCreationControllerLocks(ctx, receipt, spec, host, host, func(ctx context.Context, controller *sessionlaunch.Controller, locks snajpagentTrackingLocks) (sessionlaunch.Progress, error) {
+		if !track {
+			locks = snajpagentTrackingLocks{}
+		}
+		return s.runSnajpagentNewLocked(ctx, controller, receipt, spec, runtime, dotdir, endpoint, locks)
 	})
 }
 
@@ -107,7 +120,7 @@ func newSnajpagentLaunchSpec(receipt snajpagentCreationReceipt, runtime snajpage
 	}
 }
 
-func (s *Server) runSnajpagentNewLocked(ctx context.Context, controller *sessionlaunch.Controller, receipt snajpagentCreationReceipt, spec sessionlaunch.Spec, runtime snajpagentNewRuntime, dotdir string, endpoint snajpagentInitialInputEndpoint) (sessionlaunch.Progress, error) {
+func (s *Server) runSnajpagentNewLocked(ctx context.Context, controller *sessionlaunch.Controller, receipt snajpagentCreationReceipt, spec sessionlaunch.Spec, runtime snajpagentNewRuntime, dotdir string, endpoint snajpagentInitialInputEndpoint, locks snajpagentTrackingLocks) (sessionlaunch.Progress, error) {
 	if profile, err := filepath.EvalSymlinks(s.config.HostProfile); err != nil || profile != runtime.AppStorePath {
 		return sessionlaunch.Progress{}, sessionlaunch.ErrHeld
 	}
@@ -131,17 +144,26 @@ func (s *Server) runSnajpagentNewLocked(ctx context.Context, controller *session
 			return progress, sessionlaunch.ErrHeld
 		}
 		if progress.Phase == sessionlaunch.Ready {
-			return progress, nil
+			return s.finishSnajpagentNewTracking(ctx, controller, receipt, spec, progress, nil, locks)
+		}
+		if locks.transition != nil {
+			if err := s.writeSnajpagentTracking(ctx, receipt, "prepare", locks); err != nil {
+				return progress, err
+			}
 		}
 		if err := verifySnajpagentNewRoot(ctx, runtime, spec, false); err != nil {
 			return progress, err
 		}
-		return reconcileSnajpagentInitialInputLocked(ctx, controller, receipt, spec, progress, issuance, endpoint)
+		progress, err = reconcileSnajpagentInitialInputLocked(ctx, controller, receipt, spec, progress, issuance, endpoint)
+		return s.finishSnajpagentNewTracking(ctx, controller, receipt, spec, progress, err, locks)
 	}
 	if !errors.Is(err, os.ErrNotExist) || progress.Phase == sessionlaunch.InputProved || progress.Phase == sessionlaunch.Ready {
 		return progress, sessionlaunch.ErrHeld
 	}
 
+	if runtime.Render == nil || runtime.PackageRoot == nil {
+		return progress, sessionlaunch.ErrHeld
+	}
 	wire, err := runtime.Render(ctx, receipt)
 	if err != nil {
 		return progress, err
@@ -154,11 +176,16 @@ func (s *Server) runSnajpagentNewLocked(ctx context.Context, controller *session
 	if err != nil {
 		return progress, err
 	}
-	if err := checkSnajpagentNewPaths(spec); err != nil {
-		return progress, err
-	}
 	ref := agentbackend.SessionRef{Workspace: receipt.Workspace, Slug: receipt.Request.Slug, Incarnation: receipt.Snajpagent.SessionIncarnation}
 	if err := controller.Admit(ctx, ref, receipt.ReceiptID); err != nil {
+		return progress, err
+	}
+	if locks.transition != nil {
+		if err := s.writeSnajpagentTracking(ctx, receipt, "prepare", locks); err != nil {
+			return progress, err
+		}
+	}
+	if err := checkSnajpagentNewPaths(spec); err != nil {
 		return progress, err
 	}
 	create := missing || progress.Phase == sessionlaunch.Accepted
@@ -176,7 +203,8 @@ func (s *Server) runSnajpagentNewLocked(ctx context.Context, controller *session
 	if err != nil {
 		return progress, fmt.Errorf("%w: initial input issuance unavailable: %w", sessionlaunch.ErrHeld, err)
 	}
-	return reconcileSnajpagentInitialInputLocked(ctx, controller, receipt, spec, progress, issuance, endpoint)
+	progress, err = reconcileSnajpagentInitialInputLocked(ctx, controller, receipt, spec, progress, issuance, endpoint)
+	return s.finishSnajpagentNewTracking(ctx, controller, receipt, spec, progress, err, locks)
 }
 
 func snajpagentAcceptedProvider(config providerconfig.Config, receipt snajpagentCreationReceipt) ([]byte, error) {
@@ -259,6 +287,9 @@ func provisionSnajpagentNew(ctx context.Context, runtime snajpagentNewRuntime, s
 }
 
 func verifySnajpagentNewRoot(ctx context.Context, runtime snajpagentNewRuntime, spec sessionlaunch.Spec, register bool) error {
+	if runtime.PackageRoot == nil {
+		return sessionlaunch.ErrHeld
+	}
 	root, app := spec.PackageRoot, spec.Descriptor.AppStorePath
 	if target, err := os.Readlink(root); !(register && errors.Is(err, os.ErrNotExist)) && (err != nil || target != app) {
 		return sessionlaunch.ErrConflict

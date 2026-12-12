@@ -374,7 +374,23 @@ launch controller to stage the host and lead. The native input endpoint is
 derived from that instance, the lead dotdir and the retained native session.
 The default Linux verifier checks the original detached writer and socket
 before the adapter opens the input exchange. The public New workflow still
-needs an owner for renderer and GC registration wiring and tracking.
+needs an owner for renderer and GC registration wiring.
+
+The tracked internal New entry prepares the ordinary work and worktree
+layout through the selected package's private tracking writer before host
+launch. The portal retains the transition and both exclusive destination
+locks through the child, which checks the exact accepted receipt and
+current profile. Sensitive preparation verifies the existing Git exclusions
+and publishes the sensitivity marker before writing tracking. A marker or
+partial directory without the matching tracking projection holds the
+attempt for recovery.
+
+Only the original committed input, retained immutable issuance and exact
+ready binding permit the writer to advance schema 8. The tracking goal
+hash covers the normalized accepted text, including empty attachment-only
+text. Rendered input retains its separate digest. A retry after ready
+binding publication reads the durable proof and preserves plan, state,
+repositories and artifacts without contacting the native owner.
 
 Before enabling snajpagent creation, the owning lifecycle and
 supervisor paths must verify exact receipt and runtime ownership. Package

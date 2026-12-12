@@ -38,6 +38,20 @@ type RuntimeLock struct {
 	session *os.File
 }
 
+// DuplicateForChild shares the held open file description with a synchronous
+// child. The caller closes the duplicate and keeps the original lock held
+// until the child exits. Neither the child nor the duplicate unlocks it.
+func (l *RuntimeLock) DuplicateForChild() (*os.File, error) {
+	if l == nil || l.session == nil {
+		return nil, errors.New("runtime lock is missing")
+	}
+	fd, err := unix.FcntlInt(l.session.Fd(), unix.F_DUPFD_CLOEXEC, 3)
+	if err != nil {
+		return nil, err
+	}
+	return os.NewFile(uintptr(fd), l.session.Name()), nil
+}
+
 func (l *RuntimeLock) Close() error {
 	if l.session == nil {
 		return nil

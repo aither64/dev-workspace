@@ -174,6 +174,10 @@ func (s *Server) acquireSnajpagentCreationTransition(ctx context.Context) (*os.F
 }
 
 func (s *Server) withSnajpagentDestination(ctx context.Context, transition *os.File, receipt snajpagentCreationReceipt, operation func() error) error {
+	return s.withSnajpagentDestinationLocks(ctx, transition, receipt, func(_, _ *session.RuntimeLock) error { return operation() })
+}
+
+func (s *Server) withSnajpagentDestinationLocks(ctx context.Context, transition *os.File, receipt snajpagentCreationReceipt, operation func(*session.RuntimeLock, *session.RuntimeLock) error) error {
 	slug := receipt.Request.Slug
 	creation, err := session.LockCreation(s.config.AuthorityDir, slug)
 	if err != nil {
@@ -188,7 +192,7 @@ func (s *Server) withSnajpagentDestination(ctx context.Context, transition *os.F
 	if err := s.requireSnajpagentCreationAdmission(ctx, transition, receipt); err != nil {
 		return err
 	}
-	return operation()
+	return operation(creation, runtime)
 }
 
 func (s *Server) requireSnajpagentCreationAdmission(ctx context.Context, transition *os.File, receipt snajpagentCreationReceipt) error {
@@ -279,6 +283,12 @@ func publishSnajpagentReady(ctx context.Context, controller *sessionlaunch.Contr
 }
 
 func (s *Server) withSnajpagentCreationController(ctx context.Context, expected snajpagentCreationReceipt, spec sessionlaunch.Spec, host sessionlaunch.Host, worker sessionlaunch.Worker, operation func(context.Context, *sessionlaunch.Controller) (sessionlaunch.Progress, error)) (sessionlaunch.Progress, error) {
+	return s.withSnajpagentCreationControllerLocks(ctx, expected, spec, host, worker, func(ctx context.Context, controller *sessionlaunch.Controller, _ snajpagentTrackingLocks) (sessionlaunch.Progress, error) {
+		return operation(ctx, controller)
+	})
+}
+
+func (s *Server) withSnajpagentCreationControllerLocks(ctx context.Context, expected snajpagentCreationReceipt, spec sessionlaunch.Spec, host sessionlaunch.Host, worker sessionlaunch.Worker, operation func(context.Context, *sessionlaunch.Controller, snajpagentTrackingLocks) (sessionlaunch.Progress, error)) (sessionlaunch.Progress, error) {
 	var progress sessionlaunch.Progress
 	slug := expected.Request.Slug
 	if err := expected.validate(s.config.WorkspaceName, s.config.Workspace, slug); err != nil {
@@ -305,7 +315,7 @@ func (s *Server) withSnajpagentCreationController(ctx context.Context, expected 
 		return progress, err
 	}
 	defer unlock()
-	err = s.withSnajpagentDestination(ctx, transition, expected, func() error {
+	err = s.withSnajpagentDestinationLocks(ctx, transition, expected, func(creation, runtime *session.RuntimeLock) error {
 		receipt, raw, err := s.readSnajpagentCreationReceipt(slug)
 		if err != nil {
 			return err
@@ -338,7 +348,8 @@ func (s *Server) withSnajpagentCreationController(ctx context.Context, expected 
 				return nil
 			},
 		}
-		progress, err = operation(ctx, controller)
+		locks := snajpagentTrackingLocks{transition: transition, creation: creation, runtime: runtime, receiptSHA256: planDigest(string(raw))}
+		progress, err = operation(ctx, controller, locks)
 		return err
 	})
 	return progress, err

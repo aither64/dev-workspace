@@ -924,6 +924,159 @@ module DevSession
     end
 
     # Internal Pi tracking phases never enter legacy start, tmux or native creation.
+    # The portal retains transition SH and both destination EX locks across
+    # this private exact-package child. No command here owns native effects.
+    def snajpagent_new_tracking(slug, phase, receipt_sha256)
+      unless valid_part?(slug) && %w[prepare ready].include?(phase) &&
+             WorkspaceSessionBackends.hex?(receipt_sha256) && @authority_dir
+        raise Error, 'invalid snajpagent New tracking request'
+      end
+      require_snajpagent_tracking_exclusive!(4, session_lock_file(slug, kind: 'creation'))
+      require_snajpagent_tracking_exclusive!(5, session_lock_file(slug))
+      reject_conflicting_lifecycle_journal!(slug)
+      workspace_id = "#{File.basename(workspace)}-#{Digest::SHA256.hexdigest(workspace)[0, 16]}"
+      destination = File.join(@workspace_state_root, 'portal', workspace_id, 'creations')
+      receipt_path = File.join(destination, "#{slug}.json")
+      WorkspaceSessionBackends.private_directory!(destination)
+      receipt = WorkspaceSessionBackends.read!(receipt_path, maximum: 12 * MAX_MESSAGE_BYTES + 16_384)
+      request = receipt['request']
+      identity = receipt['snajpagent']
+      unless Digest::SHA256.hexdigest(read_bounded_file(receipt_path, 'snajpagent receipt', max_size: 12 * MAX_MESSAGE_BYTES + 16_384)) == receipt_sha256 &&
+             receipt['schema'].eql?(6) && receipt['workspace'] == workspace && receipt['workspaceName'] == @env['DEV_WORKSPACE_NAME'] &&
+             WorkspaceSessionBackends.hex?(receipt['receiptId']) && request.is_a?(Hash) && request.values_at('kind', 'backend', 'slug') == ['new', 'snajpagent', slug] &&
+             [true, false].include?(request['sensitive']) && request.dig('initialInput', 'text').is_a?(String) &&
+             identity.is_a?(Hash) && identity['backendContract'].eql?(1) && WorkspaceSessionBackends.hex?(identity['sessionIncarnation']) &&
+             receipt['deletionHistorySha256'] == completed_removal_history(slug)
+        raise Error, 'accepted snajpagent New receipt changed'
+      end
+      binding = WorkspaceSessionBackends.retained_binding(@workspace_state_root, workspace, slug)
+      if binding && (binding.values_at('backend', 'backend_contract', 'creation_receipt_id', 'session_incarnation') !=
+                     ['snajpagent', 1, receipt['receiptId'], identity['sessionIncarnation']])
+        raise Error, 'snajpagent New tracking has a foreign binding'
+      end
+      if phase == 'ready'
+        require_snajpagent_tracking_input!(slug, receipt, binding, destination, workspace_id)
+      elsif binding && binding['state'] != 'creating'
+        raise Error, 'snajpagent New prepare cannot use ready binding'
+      end
+
+      raise Error, 'snajpagent New tracking conflicts with archive' if archived_slug_known?(slug)
+      paths = [creation_journal_file(slug), fork_journal_file(slug), start_journal_file(slug), File.join(@authority_dir, "#{slug}.json")]
+      raise Error, 'snajpagent New tracking has a foreign runtime owner' if paths.any? { |path| path_exists?(path) }
+      backend = {'kind' => 'snajpagent', 'contract' => 1, 'session_incarnation' => identity.fetch('sessionIncarnation')}
+      goal_sha = Digest::SHA256.hexdigest(request.fetch('initialInput').fetch('text'))
+      sensitive = request.fetch('sensitive')
+      path = portal_file(slug)
+      manifest = load_portal_manifest(path, required: phase == 'ready', passive_snajpagent: true)
+      marker = sensitivity_record(slug)
+      if manifest
+        unless manifest['schema'].eql?(8) && manifest['backend'] == backend &&
+               manifest.dig('creation', 'goal_sha256') == goal_sha && (manifest['sensitive'] == true) == sensitive &&
+               !manifest.key?('forked_from') && !manifest.key?('archive_operation_id') && !manifest.key?('finalized_at') &&
+               (phase == 'ready' || manifest.dig('creation', 'state') == 'creating') &&
+               (sensitive ? marker && !marker['archived'] : !marker)
+          raise Error, 'snajpagent New tracking projection changed'
+        end
+        validate_work_directory!(slug)
+        validate_tracking_files!(slug)
+        ensure_worktree_group!(slug, create: false)
+        raise Error, 'snajpagent New tracking is inactive' unless lifecycle_state(read_bounded_file(state_file(slug), 'state.md')) == 'active'
+        validate_snajpagent_tracking_privacy!(slug) if sensitive
+        if phase == 'ready' && manifest.dig('creation', 'state') == 'creating'
+          manifest['creation'].merge!('state' => 'ready', 'initial_goal_sent' => true)
+          write_portal_manifest(slug, manifest, snajpagent_new: true)
+        else
+          fsync_directory(work_dir(slug))
+        end
+        return
+      end
+
+      if marker || binding || path_exists?(work_dir(slug)) || path_exists?(worktrees_dir(slug))
+        raise Error, 'snajpagent New tracking has unattributed privacy or partial tracking'
+      end
+      if sensitive
+        validate_snajpagent_tracking_privacy!(slug)
+        select_sensitivity!(slug, requested: true, pi_creation: true)
+      end
+      ensure_tracking_files(slug)
+      validate_creation_tracking_files!(slug)
+      manifest = {'schema' => 8, 'slug' => slug, 'backend' => backend,
+        'creation' => {'state' => 'creating', 'initial_goal_sent' => false, 'goal_sha256' => goal_sha},
+        'repositories' => [], 'artifacts' => []}
+      manifest['sensitive'] = true if sensitive
+      write_portal_manifest(slug, manifest, snajpagent_new: true)
+      fsync_directory(File.dirname(work_dir(slug)))
+      fsync_directory(File.dirname(worktrees_dir(slug)))
+    rescue WorkspaceSessionBackends::Error, SystemCallError, TypeError, KeyError
+      raise Error, 'snajpagent New tracking evidence could not be verified'
+    end
+
+    def require_snajpagent_tracking_exclusive!(fd, path)
+      inherited = File.for_fd(fd, autoclose: false)
+      File.open(path, File::RDWR | File::NOFOLLOW) do |probe|
+        actual, expected = inherited.stat, probe.stat
+        unless expected.file? && actual.dev == expected.dev && actual.ino == expected.ino &&
+               actual.uid == Process.euid && (actual.mode & 0o777) == 0o600 &&
+               !probe.flock(File::LOCK_SH | File::LOCK_NB) && inherited.flock(File::LOCK_EX | File::LOCK_NB)
+          raise Error, 'snajpagent New tracking requires the exact inherited exclusive locks'
+        end
+      end
+    rescue IOError, SystemCallError, ArgumentError
+      raise Error, 'snajpagent New tracking cannot verify inherited exclusive locks'
+    end
+
+    def validate_snajpagent_tracking_privacy!(slug)
+      ensure_sensitive_exclusions!(slug)
+      paths = [portal_file(slug), plan_file(slug), state_file(slug)]
+      paths += paths.map { |path| File.join(File.dirname(path), ".#{File.basename(path)}.#{$$}.tmp") }
+      paths.each do |path|
+        _out, _err, status = @command_runner.capture(['git', '-C', workspace, 'check-ignore', '--quiet', '--', path], allow_failure: true)
+        raise Error, 'Git exclusion is overridden for snajpagent New tracking' unless status.success?
+      end
+    end
+
+    # Go already opened the exact continuation, issuance and binding under the
+    # same locks. Check the persisted ready relationship at the writer as well.
+    def require_snajpagent_tracking_input!(slug, receipt, binding, directory, workspace_id)
+      unless binding && binding.values_at('revision', 'state') == [3, 'ready'] && binding['conversations'].length == 1
+        raise Error, 'snajpagent New tracking requires the exact ready lead'
+      end
+      id = receipt.fetch('receiptId')
+      identity = receipt.fetch('snajpagent')
+      input = receipt.fetch('request').fetch('initialInput')
+      lead = binding['conversations'].first
+      record = WorkspaceSessionBackends.read!(File.join(@workspace_state_root, 'snajpagent', workspace_id, 'creation', "#{slug}.json"))
+      issued = WorkspaceSessionBackends.read!(File.join(directory, "#{slug}.#{id}.initial-input.json"), maximum: 12 * MAX_MESSAGE_BYTES + 16_384)
+      owner = record['owner']
+      proof = record['input']
+      spec = record['spec']
+      target = issued.dig('observation', 'Target')
+      conversation = target['Conversation'] if target.is_a?(Hash)
+      unless record['schema'].eql?(1) && record['phase'] == 'input-proved' && spec.is_a?(Hash) &&
+             spec.values_at('receipt_id', 'lead_incarnation', 'initial_operation_id') == [id, identity['leadIncarnation'], input['operationId']] &&
+             spec.dig('worker', 'id') == identity['workerRequestId'] && spec.dig('worker', 'config_digest') == identity['configDigest'] &&
+             spec.dig('descriptor', 'instance_id') == identity['hostInstanceId'] && spec.dig('descriptor', 'request_id') == identity['hostRequestId'] &&
+             spec.dig('descriptor', 'workspace') == workspace && spec.dig('descriptor', 'slug') == slug &&
+             spec.dig('descriptor', 'session_incarnation') == identity['sessionIncarnation'] &&
+             owner.is_a?(Hash) && owner['SessionID'].is_a?(String) && owner['SessionID'].match?(/\A[0-9a-f]{32}\z/) &&
+             owner['InstanceID'].is_a?(String) && owner['InstanceID'].match?(/\A[0-9a-f]{32}\z/) &&
+             owner['PID'].is_a?(Integer) && owner['PID'].positive? && owner['StartTicks'].is_a?(Integer) && owner['StartTicks'].positive? &&
+             owner['BootID'].is_a?(String) && !owner['BootID'].empty? && issued['owner'] == owner &&
+             lead.values_at('address', 'incarnation', 'native_id', 'state') == ['lead', identity['leadIncarnation'], owner['SessionID'], 'ready'] &&
+             proof.is_a?(Hash) && proof.values_at('RequestID', 'Status', 'Event') == [input['operationId'], 'committed', 'input_received'] &&
+             proof['Sequence'].is_a?(Integer) && proof['Sequence'].positive? &&
+             issued['schema'].eql?(1) && issued['receiptId'] == id && issued['wire'].is_a?(String) && Digest::SHA256.hexdigest(issued['wire']) == input['wireSha256'] &&
+             issued['observation'].values_at('BrowserID', 'OperationID', 'PayloadDigest', 'WireSHA256') ==
+               input.values_at('browserId', 'operationId', 'payloadDigest', 'wireSha256') &&
+             target['Generation'] == owner['InstanceID'] &&
+             conversation == {'Session' => {'Workspace' => workspace, 'Slug' => slug, 'Incarnation' => identity['sessionIncarnation']},
+               'Backend' => 'snajpagent', 'Member' => 'lead', 'Incarnation' => identity['leadIncarnation'], 'NativeID' => owner['SessionID']}
+        raise Error, 'snajpagent New tracking lacks exact original input proof'
+      end
+    end
+
+    private :require_snajpagent_tracking_exclusive!, :validate_snajpagent_tracking_privacy!, :require_snajpagent_tracking_input!
+
     def pi_creation_tracking(slug, phase:, creation_receipt_id:, creation_evidence:, session_incarnation:, binding_revision:, goal_file:, execution_generation: nil, sensitive: nil, creation_attempt: nil, generation_check:)
       privacy = phase == 'prepare-privacy'
       unless valid_part?(slug) && %w[prepare-privacy prepare-tracking complete-tracking].include?(phase) && @authority_dir &&
@@ -6133,10 +6286,10 @@ module DevSession
       raise Error, "cannot read #{label}: #{e.message}"
     end
 
-    def write_portal_manifest(slug, manifest, expected_contents: nil)
+    def write_portal_manifest(slug, manifest, expected_contents: nil, snajpagent_new: false)
       path = portal_file(slug)
       validate_work_directory!(slug)
-      validate_portal_manifest!(manifest, slug, path)
+      validate_portal_manifest!(manifest, slug, path, passive_snajpagent: snajpagent_new)
       data = YAML.dump(manifest)
       if data.bytesize > PORTAL_MANIFEST_MAX_SIZE
         raise Error, "portal manifest exceeds #{PORTAL_MANIFEST_MAX_SIZE / (1024 * 1024)} MiB: #{path}"
@@ -11903,6 +12056,10 @@ module DevSession
       command = @argv.shift
       raise Error, USAGE unless command
       @command = command
+      if command == '_snajpagent-new-tracking'
+        run_snajpagent_new_tracking
+        return 0
+      end
       if @transition_lock_fd && (!%w[archive delete revive auto-archive].include?(command) ||
                                 !@transition_lock || !@host_profile || !@expected_host_generation || !@expected_host_profile_token)
         raise Error, 'borrowed transition descriptor requires a complete lifecycle invocation'
@@ -11958,6 +12115,35 @@ module DevSession
     end
 
     private
+
+    def run_snajpagent_new_tracking
+      unless @argv.length == 2 && @transition_lock && @authority_dir && @host_profile && @expected_host_generation && !@transition_lock_fd
+        raise Error, 'private snajpagent New tracking requires the complete admitted scope'
+      end
+      data = @input.read(8193)
+      raise Error, 'invalid private snajpagent New tracking arguments' unless data && data.bytesize <= 8192
+      request = JSON.parse(data, object_class: StrictJSONHash)
+      unless request.is_a?(Hash) && request.keys.sort == %w[profile receipt_sha256]
+        raise Error, 'invalid private snajpagent New tracking arguments'
+      end
+      inherited = File.for_fd(3, autoclose: false).stat
+      File.open(@transition_lock, File::RDONLY | File::NOFOLLOW) do |transition|
+        actual = transition.stat
+        unless actual.file? && (actual.mode & 0o777) == 0o600 && actual.uid == Process.euid &&
+               actual.dev == inherited.dev && actual.ino == inherited.ino && transition.flock(File::LOCK_SH | File::LOCK_NB)
+          raise Error, 'snajpagent New tracking cannot acquire the admitted shared transition'
+        end
+        profile = File.lstat(@host_profile)
+        unless profile.symlink? && File.realpath(@host_profile) == @expected_host_generation &&
+               request['profile'] == [profile.dev, profile.ino, profile.ctime.to_i, profile.ctime.nsec,
+                                      profile.mtime.to_i, profile.mtime.nsec, File.readlink(@host_profile)]
+          raise SupersededGenerationError, 'workspace command belongs to a superseded package generation; rerun it'
+        end
+        runner.snajpagent_new_tracking(*@argv, request.fetch('receipt_sha256'))
+      end
+    rescue JSON::ParserError, IOError, SystemCallError, ArgumentError => e
+      raise Error, "cannot verify private snajpagent New tracking: #{e.message}"
+    end
 
     def run_command(command)
       case command
