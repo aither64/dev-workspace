@@ -88,9 +88,38 @@
           piProviderConfig ? null,
           piModelConfig ? null,
           providerFallbackConfig ? null,
+          snajpagentTerminalAttachRevision ? null,
+          snajpagentCodexEnrollmentRevision ? null,
           userNamespace ? "dev-workspaces",
         }:
-        pkgs.callPackage ./nix/workspace-portal.nix {
+        let
+          lockedLinuxNative =
+            feature: revision:
+            if revision == null then
+              null
+            else
+              assert nixpkgs.lib.assertMsg (
+                pkgs.stdenv.hostPlatform.isLinux
+                && builtins.isString revision
+                && builtins.match "[0-9a-f]{40}" revision != null
+                && revision == (snajpagent.rev or null)
+              ) "snajpagent ${feature} requires the exact locked Linux native revision";
+              snajpagentNative;
+          attachPackage = lockedLinuxNative "terminal attach" snajpagentTerminalAttachRevision;
+          snajpagentTerminalAttach =
+            if attachPackage == null then
+              null
+            else
+              {
+                package = attachPackage;
+                # Use the same locale archive as the native install check.
+                inherit (import snajpagent.inputs.nixpkgs { inherit system; }) glibcLocales;
+              };
+          enrollmentPackage = lockedLinuxNative "Codex enrollment" snajpagentCodexEnrollmentRevision;
+        in
+        pkgs.callPackage (import ./nix/workspace-portal.nix {
+          inherit snajpagentTerminalAttach enrollmentPackage;
+        }) {
           src = self;
           codex = mkCodexPackage {
             inherit pkgs;

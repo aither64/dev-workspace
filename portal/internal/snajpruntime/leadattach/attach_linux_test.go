@@ -12,9 +12,11 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -61,7 +63,7 @@ func TestHeldAttachReleasesLocksBeforeDial(t *testing.T) {
 			if test.name == "creating" {
 				lead.Binding.State = "creating"
 			}
-			err := run(ctx, lead, f.passive(test.name), f.runtime, f.transition, f.stdio)
+			err := run(ctx, lead, f.passive(test.name), f.runtime, f.transition, f.stdio, nil)
 			want := ErrHeld
 			if test.name == "canceled" {
 				want = context.Canceled
@@ -95,7 +97,7 @@ func TestAttachHandsOffOneAttestedStream(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			done := make(chan error, 1)
-			go func() { done <- run(ctx, f.lead, f.passive(mode), f.runtime, f.transition, f.stdio) }()
+			go func() { done <- run(ctx, f.lead, f.passive(mode), f.runtime, f.transition, f.stdio, nil) }()
 
 			if mode != "exec failure" && mode != "wrong cgroup" {
 				requireLine(t, f.output, "frontend fd3 and stdio")
@@ -442,9 +444,200 @@ func TestAttachOwnerFixture(t *testing.T) {
 // status propagation without claiming native controller binding semantics.
 func TestMain(m *testing.M) {
 	if len(os.Args) == 2 && os.Args[1] == "--internal-session-attach-fd" {
+		if os.Getenv("SNAJP_ATTACH_SIGNAL_TEST") != "" {
+			os.Exit(fixtureInterruptFrontend())
+		}
 		os.Exit(fixtureFrontend())
 	}
 	os.Exit(m.Run())
+}
+
+func TestAttachInterruptRestoresPTY(t *testing.T) {
+	for _, mode := range []string{"queued TERM", "targeted INT", "foreground TERM"} {
+		t.Run(mode, func(t *testing.T) {
+			masterFD, err := unix.Open("/dev/ptmx", unix.O_RDWR|unix.O_CLOEXEC|unix.O_NOCTTY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer unix.Close(masterFD)
+			if err := unix.IoctlSetPointerInt(masterFD, unix.TIOCSPTLCK, 0); err != nil {
+				t.Fatal(err)
+			}
+			n, err := unix.IoctlGetInt(masterFD, unix.TIOCGPTN)
+			if err != nil {
+				t.Fatal(err)
+			}
+			slave, err := os.OpenFile(fmt.Sprintf("/dev/pts/%d", n), os.O_RDWR|unix.O_NOCTTY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer slave.Close()
+			fd := int(slave.Fd())
+			original, err := unix.IoctlGetTermios(fd, unix.TCGETS)
+			if err != nil {
+				t.Fatal(err)
+			}
+			conn, inherited := fixtureSocketPair(t)
+			ctx, cancel := context.WithTimeout(t.Context(), fixtureTimeout)
+			defer cancel()
+			wrapper := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestAttachInterruptWrapper$")
+			wrapper.Env = append(os.Environ(), "SNAJP_ATTACH_SIGNAL_TEST="+mode, "TERM=xterm-256color", "LC_ALL=C.UTF-8")
+			wrapper.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true}
+			wrapper.Stdin, wrapper.Stdout, wrapper.Stderr = slave, slave, slave
+			wrapper.Cancel = func() error { return unix.Kill(-wrapper.Process.Pid, unix.SIGTERM) }
+			wrapper.WaitDelay = time.Second
+			wrapper.ExtraFiles = []*os.File{inherited}
+			if err := wrapper.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if wrapper.ProcessState == nil {
+					_ = unix.Kill(-wrapper.Process.Pid, unix.SIGTERM)
+					_ = wrapper.Wait()
+				}
+			}()
+			if err := inherited.Close(); err != nil {
+				t.Fatal(err)
+			}
+			ready := []byte("raw PTY\n")
+			if os.Getenv("SNAJP_ATTACH_TEST_NATIVE") != "" {
+				ready = []byte("SA\x05\x01\x00\x00\x00\x00") // RESERVE follows raw setup.
+			}
+			message := make([]byte, len(ready))
+			if _, err := io.ReadFull(conn, message); err != nil || string(message) != string(ready) {
+				t.Fatalf("frontend readiness: %q, %v", message, err)
+			}
+			if raw, err := unix.IoctlGetTermios(fd, unix.TCGETS); err != nil || raw.Lflag&(unix.ECHO|unix.ICANON) != 0 {
+				t.Fatalf("frontend did not set raw termios: %v", err)
+			}
+			switch mode {
+			case "queued TERM":
+				err = wrapper.Process.Signal(syscall.SIGTERM)
+			case "targeted INT":
+				err = wrapper.Process.Signal(os.Interrupt)
+			case "foreground TERM":
+				err = unix.Kill(-wrapper.Process.Pid, unix.SIGTERM)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := wrapper.Wait(); err != nil {
+				t.Fatal(err)
+			}
+			requireEOF(t, conn)
+			if restored, err := unix.IoctlGetTermios(fd, unix.TCGETS); err != nil || *restored != *original {
+				t.Fatalf("frontend failed to restore original termios: %v", err)
+			}
+		})
+	}
+}
+
+func TestAttachInterruptWrapper(t *testing.T) {
+	mode := os.Getenv("SNAJP_ATTACH_SIGNAL_TEST")
+	if mode == "" {
+		t.Skip("subprocess fixture")
+	}
+	inherited := os.NewFile(3, "attested terminal stream")
+	conn, err := net.FileConn(inherited)
+	inherited.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pidSignals := make(chan os.Signal, 1)
+	signal.Notify(pidSignals, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(pidSignals)
+	command := os.Getenv("SNAJP_ATTACH_TEST_NATIVE")
+	if command == "" {
+		command = os.Args[0]
+	}
+	child, err := startFrontend(t.Context(), command, conn.(*net.UnixConn), Stdio{In: os.Stdin, Out: os.Stdout, Err: os.Stderr})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var interrupts <-chan os.Signal = pidSignals
+	if mode == "queued TERM" {
+		// Hold the wrapper between Start and Wait until the targeted signal
+		// is pending, with the frontend already in raw mode.
+		pending := make(chan os.Signal, 1)
+		pending <- <-pidSignals
+		interrupts = pending
+	}
+	var exit *exec.ExitError
+	if err := waitFrontend(child, interrupts); !errors.As(err, &exit) {
+		t.Fatalf("frontend signal status: %v", err)
+	}
+	status := exit.Sys().(syscall.WaitStatus)
+	code := status.ExitStatus()
+	if status.Signaled() {
+		code = 128 + int(status.Signal())
+	}
+	want := 128 + int(syscall.SIGTERM)
+	if mode == "targeted INT" {
+		want = 128 + int(syscall.SIGINT)
+	}
+	if code != want {
+		t.Fatalf("frontend exit = %d, want %d", code, want)
+	}
+}
+
+func TestAttachCanceledBeforeExecClosesStream(t *testing.T) {
+	peer, inherited := fixtureSocketPair(t)
+	conn, err := net.FileConn(inherited)
+	inherited.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	child, err := startFrontend(ctx, os.Args[0], conn.(*net.UnixConn), Stdio{In: os.Stdin, Out: os.Stdout, Err: os.Stderr})
+	if child != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("start after cancellation: child=%v err=%v", child, err)
+	}
+	requireEOF(t, peer)
+}
+
+func fixtureSocketPair(t *testing.T) (*net.UnixConn, *os.File) {
+	t.Helper()
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := os.NewFile(uintptr(fds[0]), "terminal peer")
+	inherited := os.NewFile(uintptr(fds[1]), "inherited stream")
+	t.Cleanup(func() { _ = inherited.Close() })
+	conn, err := net.FileConn(local)
+	local.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := conn.(*net.UnixConn)
+	t.Cleanup(func() { _ = peer.Close() })
+	if err := peer.SetDeadline(time.Now().Add(fixtureTimeout)); err != nil {
+		t.Fatal(err)
+	}
+	return peer, inherited
+}
+
+func fixtureInterruptFrontend() int {
+	interrupt := make(chan os.Signal, 1)
+	signal.Notify(interrupt, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(interrupt)
+	original, err := unix.IoctlGetTermios(0, unix.TCGETS)
+	if err != nil {
+		return 97
+	}
+	raw := *original
+	raw.Lflag &^= unix.ECHO | unix.ICANON | unix.ISIG
+	if err := unix.IoctlSetTermios(0, unix.TCSETS, &raw); err != nil {
+		return 98
+	}
+	defer unix.IoctlSetTermios(0, unix.TCSETS, original)
+	terminal := os.NewFile(3, "connected stream")
+	defer terminal.Close()
+	if _, err := fmt.Fprintln(terminal, "raw PTY"); err != nil {
+		return 99
+	}
+	return 128 + int((<-interrupt).(syscall.Signal))
 }
 
 func fixtureFrontend() int {

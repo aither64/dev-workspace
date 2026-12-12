@@ -16,11 +16,6 @@ func sampleConfig() Config {
 }
 
 func TestPrepareProviderINI(t *testing.T) {
-	config := sampleConfig()
-	prepared, err := Prepare(config)
-	if err != nil {
-		t.Fatal(err)
-	}
 	const expected = `[agent]
 provider = codex-lb
 model = provider/standard-model
@@ -37,16 +32,33 @@ auth = api_key
 base_url = https://gateway.example.invalid/responses-api/v1
 api_key = /run/example-credentials/gateway key
 `
-	if got := string(prepared.INI); got != expected {
-		t.Fatalf("INI differs from expected native configuration:\n%s", got)
-	}
-	status, err := json.Marshal(prepared)
-	if err != nil {
-		t.Fatal(err)
-	}
 	const expectedStatus = `{"Profiles":[{"ID":"codex","Auth":"chatgpt"},{"ID":"codex-lb","Auth":"api_key"}]}`
-	if string(status) != expectedStatus {
-		t.Fatalf("status = %s", status)
+	for _, test := range []struct {
+		name          string
+		tokenCountOff bool
+		wantINI       string
+	}{
+		{"default", false, expected},
+		{"gateway token count off", true, expected + "exact_token_count = false\n"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			config := sampleConfig()
+			config.GatewayExactTokenCountOff = test.tokenCountOff
+			prepared, err := Prepare(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := string(prepared.INI); got != test.wantINI {
+				t.Fatalf("INI differs from expected native configuration:\n%s", got)
+			}
+			status, err := json.Marshal(prepared)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(status) != expectedStatus {
+				t.Fatalf("status = %s", status)
+			}
+		})
 	}
 }
 

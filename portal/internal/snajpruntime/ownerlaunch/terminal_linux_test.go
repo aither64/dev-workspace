@@ -210,9 +210,16 @@ func TestTerminalAttestationPeer(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if mode == "view" {
+		state := `{"type":"state","state":{"seq":0,"end":0,"sha256":"` + strings.Repeat("0", 64) +
+			`","schema":4,"active":false,"provider":"original","model":"fixture","effort":"low","service_tier":""}}`
+		if _, err := conn.Write(fixtureStateFrame(state)); err != nil {
+			t.Fatal(err)
+		}
+	}
 	requireAttestationEOF(t, conn)
 	switch mode {
-	case "replacement", "wrong instance", "canceled":
+	case "replacement", "wrong instance", "canceled", "view":
 		return
 	}
 	term := acceptAttestationFixture(t, terminal)

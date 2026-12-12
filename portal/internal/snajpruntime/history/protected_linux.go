@@ -1,0 +1,320 @@
+package history
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"strconv"
+	"unicode/utf8"
+
+	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+)
+
+const (
+	protectedMode       = "protected"
+	protectedPolicy     = 1
+	binaryHeaderBytes   = 96
+	protectedBoundBytes = 32 * 1024 * 1024
+)
+
+// ErrProtectedCoverage means the native helper withheld the entire page.
+var ErrProtectedCoverage = errors.New("native protection does not cover this history page")
+
+// ProtectedAdmission identifies the original receipt-proved New input and an
+// independently admitted live source. Keep the caller's authority and the pin
+// through publication and recheck both under the publication fence.
+type ProtectedAdmission struct {
+	Conversation    agentbackend.ConversationRef
+	Pin             *ownerlaunch.JournalPin
+	PolicyRevision  string
+	InitialSequence uint64
+	InitialID       string
+}
+
+type protectedInitial struct {
+	Sequence uint64 `json:"seq"`
+	ID       string `json:"id"`
+}
+
+type protectedScope struct {
+	source  ownerlaunch.JournalSnapshot
+	initial protectedInitial
+}
+
+func (scope protectedScope) watermark() Watermark {
+	return Watermark{Sequence: scope.source.Sequence, End: scope.source.End, SHA256: scope.source.SHA256}
+}
+
+// ProtectedSource uses the native writer's proof for the complete first page.
+// It retains no literal setup, and has no older or unprotected read mode.
+type ProtectedSource struct {
+	source *helperSource
+	pin    *ownerlaunch.JournalPin
+}
+
+// ProtectedSource prepares an exact bound without starting a child. The caller
+// owns the pin; it may reuse a child through a new pin only at the same scope.
+func (p *HelperPool) ProtectedSource(admission ProtectedAdmission) (*ProtectedSource, error) {
+	snapshot, err := admission.Pin.Snapshot()
+	if err != nil {
+		return nil, ErrSourceLost
+	}
+	scope := protectedScope{source: snapshot, initial: protectedInitial{admission.InitialSequence, admission.InitialID}}
+	source, err := p.protectedSource(admission.Conversation, admission.PolicyRevision, scope)
+	if err != nil {
+		return nil, err
+	}
+	return &ProtectedSource{source: source, pin: admission.Pin}, nil
+}
+
+func (p *HelperPool) protectedSource(ref agentbackend.ConversationRef, revision string, scope protectedScope) (*helperSource, error) {
+	snapshot, bound, initial := scope.source, scope.watermark(), scope.initial
+	if !validConversation(ref) || !validScopePart(revision) ||
+		!canonicalPath(snapshot.Executable) || !canonicalPath(snapshot.Dotdir) ||
+		snapshot.Owner.SessionID != ref.NativeID || !lowerHex(snapshot.Owner.InstanceID, 32) ||
+		snapshot.Directory.Inode == 0 || snapshot.Journal.Inode == 0 || snapshot.Directory == snapshot.Journal ||
+		!bound.valid() || bound.End <= binaryHeaderBytes ||
+		initial.Sequence == 0 || initial.Sequence >= bound.Sequence || bound.Sequence-initial.Sequence < 3 ||
+		!lowerHex(initial.ID, 32) {
+		return nil, ErrSourceLost
+	}
+	if bound.End > protectedBoundBytes {
+		return nil, ErrHelperLimit
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return nil, ErrSourceLost
+	}
+	p.order++
+	return &helperSource{
+		pool: p, admissionOrder: p.order,
+		member: helperMember{workspace: ref.Session.Workspace, slug: ref.Session.Slug, name: ref.Member, protected: true},
+		key: helperKey{
+			ref: ref, executable: snapshot.Executable, dotdir: snapshot.Dotdir,
+			mode: protectedMode, redactionRevision: revision, protected: scope,
+		},
+	}, nil
+}
+
+func (s *ProtectedSource) ReadHistoryPage(ctx context.Context, req PageRequest) (NativePage, error) {
+	if err := ctx.Err(); err != nil {
+		return NativePage{}, err
+	}
+	if !s.source.protectedRequest(req) {
+		return NativePage{}, ErrSourceLost
+	}
+	if err := s.recheck(ctx); err != nil {
+		return NativePage{}, err
+	}
+	page, err := s.source.readProtected(ctx)
+	if err != nil {
+		return NativePage{}, err
+	}
+	if err := s.recheck(ctx); err != nil {
+		return NativePage{}, err
+	}
+	return page, nil
+}
+
+func (s *ProtectedSource) recheck(ctx context.Context) error {
+	if err := s.pin.Recheck(ctx); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		s.Close()
+		return ErrSourceLost
+	}
+	return nil
+}
+
+// Close retires this exact helper lane after its admitted authority changes.
+// It leaves the caller's pin and any successor lane alone.
+func (s *ProtectedSource) Close() {
+	source := s.source
+	p := source.pool
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	source.closed = true
+	if source.slot != nil {
+		p.retireLocked(source.member, source.slot)
+	}
+}
+
+func (source *helperSource) protectedRequest(req PageRequest) bool {
+	bound := source.key.protected.watermark()
+	return req.Target == source.key.ref && req.Watermark == bound && req.Before == bound.Sequence+1
+}
+
+func (source *helperSource) readProtected(ctx context.Context) (NativePage, error) {
+	return runHelper(ctx, source, false, func(slot *helperSlot) (NativePage, error) {
+		return slot.child.protectedPage(source.key.ref, source.key.protected)
+	})
+}
+
+type protectedFileID struct {
+	Device string `json:"dev"`
+	Inode  string `json:"ino"`
+}
+
+func protectedIdentity(id ownerlaunch.JournalFileID) protectedFileID {
+	return protectedFileID{Device: strconv.FormatUint(id.Device, 10), Inode: strconv.FormatUint(id.Inode, 10)}
+}
+
+type protectedRequest struct {
+	Watermark helperWatermark  `json:"watermark"`
+	Instance  string           `json:"instance"`
+	First     uint64           `json:"first"`
+	Last      uint64           `json:"last"`
+	Initial   protectedInitial `json:"initial"`
+	Directory protectedFileID  `json:"directory"`
+	Journal   protectedFileID  `json:"journal"`
+}
+
+func (child *historyChild) readyProtected(session string) error {
+	fields, err := child.protectedReply(helperReadyBytes)
+	if err != nil {
+		return err
+	}
+	var kind, echoed string
+	if len(fields) != 2 || !fields.read("type", &kind) || kind != "protected_ready" ||
+		!fields.read("session", &echoed) || echoed != session {
+		return ErrSourceLost
+	}
+	return nil
+}
+
+func (child *historyChild) protectedPage(ref agentbackend.ConversationRef, scope protectedScope) (NativePage, error) {
+	bound := scope.watermark()
+	req := protectedRequest{
+		Watermark: helperWatermark(bound), Instance: scope.source.Owner.InstanceID,
+		First: 1, Last: bound.Sequence, Initial: scope.initial,
+		Directory: protectedIdentity(scope.source.Directory), Journal: protectedIdentity(scope.source.Journal),
+	}
+	body, err := json.Marshal(req)
+	if err != nil || len(body)+1 > helperRequestBytes {
+		return NativePage{}, ErrInvalidPage
+	}
+	body = append(body, '\n')
+	if n, err := child.input.Write(body); err != nil || n != len(body) {
+		return NativePage{}, ErrSourceLost
+	}
+	fields, err := child.protectedReply(MaxPageBytes)
+	if err != nil {
+		return NativePage{}, err
+	}
+	rows, err := decodeProtectedPage(fields, ref.NativeID, req)
+	if err != nil {
+		return NativePage{}, err
+	}
+	return NativePage{Target: ref, Watermark: bound, Rows: rows}, nil
+}
+
+func (child *historyChild) protectedReply(limit int) (helperFields, error) {
+	frame, err := child.output.ReadSlice('\n')
+	if err != nil || len(frame) > limit || child.output.Buffered() != 0 || !utf8.Valid(frame) {
+		return nil, ErrSourceLost
+	}
+	// The initial-page reply has more fields than ordinary history frames.
+	// Keep the same duplicate-key and trailing-value checks without relaxing
+	// the ordinary wire parser.
+	fields := make(helperFields)
+	decoder := json.NewDecoder(bytes.NewReader(frame))
+	if start, err := decoder.Token(); err != nil || start != json.Delim('{') {
+		return nil, ErrSourceLost
+	}
+	for decoder.More() {
+		token, err := decoder.Token()
+		key, ok := token.(string)
+		var value json.RawMessage
+		if err != nil || !ok || fields[key] != nil || len(fields) == 10 || decoder.Decode(&value) != nil {
+			return nil, ErrSourceLost
+		}
+		fields[key] = value
+	}
+	if end, err := decoder.Token(); err != nil || end != json.Delim('}') {
+		return nil, ErrSourceLost
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return nil, ErrSourceLost
+	}
+	return fields, nil
+}
+
+func decodeProtectedPage(fields helperFields, session string, req protectedRequest) ([]Row, error) {
+	var kind string
+	if !fields.read("type", &kind) {
+		return nil, ErrSourceLost
+	}
+	if kind == "coverage_hold" {
+		var reason string
+		if len(fields) != 3 || !fields.read("reason", &reason) ||
+			!bytes.Equal(bytes.TrimSpace(fields["rows"]), []byte("[]")) {
+			return nil, ErrSourceLost
+		}
+		switch reason {
+		case "unsupported", "contradiction":
+			return nil, ErrProtectedCoverage
+		case "limit":
+			return nil, ErrHelperLimit
+		default:
+			return nil, ErrSourceLost
+		}
+	}
+	if kind == "error" {
+		return nil, helperError(fields)
+	}
+	var echoedSession string
+	var first, last uint64
+	bound, ok := readHelperWatermark(fields["watermark"])
+	if kind != "protected_initial_page" || len(fields) != 10 ||
+		!fields.read("session", &echoedSession) || echoedSession != session ||
+		!ok || helperWatermark(bound) != req.Watermark ||
+		!fields.read("first", &first) || first != req.First ||
+		!fields.read("last", &last) || last != req.Last ||
+		!echoesProtectedInitial(fields["initial"], req.Initial) ||
+		!echoesProtectedFile(fields["directory"], req.Directory) ||
+		!echoesProtectedFile(fields["journal"], req.Journal) {
+		return nil, ErrSourceLost
+	}
+	proof := readHelperObject(fields["proof"])
+	var policy uint64
+	var instance, turn, response string
+	terminal, terminalOK := readHelperWatermark(proof["terminal"])
+	receipt, receiptOK := readHelperWatermark(proof["receipt"])
+	if len(proof) != 6 || !proof.read("policy", &policy) || policy != protectedPolicy ||
+		!proof.read("instance", &instance) || instance != req.Instance ||
+		!proof.read("turn", &turn) || !lowerHex(turn, 32) ||
+		!proof.read("response", &response) || !lowerHex(response, 32) ||
+		!terminalOK || !receiptOK || terminal.Sequence <= req.Initial.Sequence ||
+		receipt.Sequence != terminal.Sequence+1 || receipt.Sequence >= bound.Sequence ||
+		terminal.End < binaryHeaderBytes || receipt.End <= terminal.End || bound.End <= receipt.End {
+		return nil, ErrSourceLost
+	}
+
+	rows, err := readHelperRows(fields["rows"])
+	if err != nil || len(rows) != 2 ||
+		rows[0].Role != "user" || rows[0].ID != "event/"+strconv.FormatUint(req.Initial.Sequence, 10)+"/input_received" ||
+		rows[1].Role != "assistant" || rows[1].ID != response+"/0" {
+		return nil, ErrSourceLost
+	}
+	rows[0].TurnID, rows[1].TurnID = turn, turn
+	return rows, nil
+}
+
+func echoesProtectedInitial(raw json.RawMessage, want protectedInitial) bool {
+	fields := readHelperObject(raw)
+	var actual protectedInitial
+	return len(fields) == 2 && fields.read("seq", &actual.Sequence) &&
+		fields.read("id", &actual.ID) && actual == want
+}
+
+func echoesProtectedFile(raw json.RawMessage, want protectedFileID) bool {
+	fields := readHelperObject(raw)
+	var actual protectedFileID
+	return len(fields) == 2 && fields.read("dev", &actual.Device) &&
+		fields.read("ino", &actual.Inode) && actual == want
+}

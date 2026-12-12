@@ -1,3 +1,4 @@
+{ snajpagentTerminalAttach, enrollmentPackage }:
 {
   activationEnvironmentAliases ? [ ],
   bash,
@@ -48,6 +49,23 @@ let
     launch_request_schema = 1;
     supervisor_protocol = 1;
   });
+  # Validate the effective package here, including after a caller uses override.
+  attachPackage = if snajpagentTerminalAttach == null then null else snajpagentTerminalAttach.package;
+  usesCanonicalNative =
+    canonical:
+    canonical == null
+    || (
+      lib.isDerivation snajpagentPackage
+      && (snajpagentPackage.sourceRevision or null) == canonical.sourceRevision
+      && snajpagentPackage.drvPath == canonical.drvPath
+      && snajpagentPackage.outPath == canonical.outPath
+      && toString snajpagentPackage == toString canonical
+    );
+  selectedNative =
+    if attachPackage != null then attachPackage
+    else if enrollmentPackage != null then enrollmentPackage
+    else snajpagentPackage;
+  snajpagentExecutable = "${selectedNative}/bin/snajpagent";
   reviewAssets = import ./review-ui.nix {
     inherit buildNpmPackage lib git doCheck;
   };
@@ -347,6 +365,10 @@ let
 in
 assert lib.assertMsg validActivationEnvironmentAliases
   "dev-workspace activation environment aliases must be unique uppercase names";
+assert lib.assertMsg (usesCanonicalNative attachPackage)
+  "snajpagent terminal attach requires the canonical locked native derivation and output";
+assert lib.assertMsg (usesCanonicalNative enrollmentPackage)
+  "snajpagent Codex enrollment requires the canonical locked native derivation and output";
 assert lib.assertMsg validPiProviderConfig
   "dev-workspace piProviderConfig requires a schema-1 catalog/default object bounded to 1 MiB";
 assert lib.assertMsg validPiModelConfig
@@ -396,7 +418,7 @@ buildGoModule ({
   postInstall = ''
     mkdir -p "$out/libexec/workspace-portal" "$out/share/dev-workspace"
     ${lib.optionalString (snajpagentPackage != null) ''
-      ln -s ${snajpagentPackage}/bin/snajpagent "$out/bin/snajpagent"
+      ln -s ${snajpagentExecutable} "$out/bin/snajpagent"
       install -Dm444 ${snajpagentRuntimeManifest} "$out/share/dev-workspace/snajpagent-runtime.json"
     ''}
     ${lib.optionalString (providerFallbackJSON != null) ''
@@ -627,7 +649,7 @@ buildGoModule ({
     test -x "$out/bin/workspace-portal"
     ${lib.optionalString (snajpagentPackage != null) ''
       test -x "$out/bin/snajpagent"
-      test "$(readlink "$out/bin/snajpagent")" = ${snajpagentPackage}/bin/snajpagent
+      test "$(readlink "$out/bin/snajpagent")" = ${snajpagentExecutable}
       ${ruby}/bin/ruby -r ${src}/libexec/workspace-snajpagent-host.rb - "$out" "$TMPDIR/workspace" <<'RUBY'
       package, workspace = ARGV
       instance = '11111111-1111-4111-8111-111111111111'
@@ -658,6 +680,74 @@ buildGoModule ({
         "$out/bin/snajpagent" --dotdir "$fixture/dotdir" --config "$fixture/config.ini" \
         --auth-dir "$fixture/auth" login status >"$fixture/status"
       grep -Fx 'codex: chatgpt (not logged in)' "$fixture/status"
+    ''}
+    ${lib.optionalString (attachPackage != null) ''
+      (
+        set -e
+        # A short directory keeps the fixture's Unix socket within sun_path.
+        attach_tmp=$(${coreutils}/bin/mktemp -d /tmp/snajpagent-attach.XXXXXXXX)
+        trap '${coreutils}/bin/rm -rf -- "$attach_tmp"' EXIT
+        attach_test=${lib.escapeShellArg "${attachPackage.src}/tests/test_session_attach_fd.py"}
+        printf '%s  %s\n' fcfcb2437331c71c49107a2ea40bd7b600326bf8d7c3339d79b5d239e2fbc119 "$attach_test" \
+          | ${coreutils}/bin/sha256sum --check
+        # timeout signals the process group, including any fixture child.
+        ${coreutils}/bin/timeout --kill-after=5s 60s \
+          ${coreutils}/bin/env -i HOME="$attach_tmp" TMPDIR="$attach_tmp" LC_ALL=C.UTF-8 \
+          LOCALE_ARCHIVE=${snajpagentTerminalAttach.glibcLocales}/lib/locale/locale-archive \
+          ${contractPython}/bin/python3 "$attach_test" "$out/bin/snajpagent"
+        printf '%s\n' '{"schema":1,"terminal_fd_contract":1}' >"$attach_tmp/marker.json"
+        install -Dm444 "$attach_tmp/marker.json" "$out/share/dev-workspace/snajpagent-terminal-attach.json"
+      )
+    ''}${lib.optionalString (enrollmentPackage != null) ''
+      (
+        set -eu
+        umask 077
+        shopt -s dotglob nullglob
+        enrollment_tmp=$(${coreutils}/bin/mktemp -d "$TMPDIR/snajpagent-enrollment.XXXXXXXX")
+        trap '${coreutils}/bin/rm -rf -- "$enrollment_tmp"' EXIT
+        enrollment_home="$enrollment_tmp/home"
+        enrollment_auth="$enrollment_tmp/auth"
+        ${coreutils}/bin/mkdir -m700 "$enrollment_home" "$enrollment_auth"
+
+        enrollment_inventory() {
+          # Ignore access times. Include name, inode, metadata and link count.
+          ${coreutils}/bin/stat -c '%n:%d:%i:%f:%h:%s:%y:%z' -- \
+            "$enrollment_auth" "$enrollment_home" "$enrollment_auth"/* "$enrollment_home"/*
+        }
+
+        check_enrollment() {
+          enrollment_inventory >"$enrollment_tmp/before" || return 1
+          printf 'enrollment-v1 %s\n' "$1" >"$enrollment_tmp/expected" || return 1
+          (
+            ulimit -f 1 || exit 1
+            exec ${coreutils}/bin/timeout --kill-after=1s 5s \
+              ${coreutils}/bin/env -i HOME="$enrollment_home" TMPDIR="$enrollment_tmp" \
+              "$out/bin/snajpagent" --internal-codex-enrollment-v1
+          ) </dev/null >"$enrollment_tmp/stdout" 2>"$enrollment_tmp/stderr" || return 1
+          test ! -s "$enrollment_tmp/stderr" || return 1
+          cmp -s "$enrollment_tmp/expected" "$enrollment_tmp/stdout" || return 1
+          enrollment_inventory >"$enrollment_tmp/after" || return 1
+          cmp -s "$enrollment_tmp/before" "$enrollment_tmp/after"
+        }
+
+        check_enrollment absent 3<"$enrollment_auth" || exit 1
+        # Synthetic method record from the native login storage fixture.
+        expiry_ms=$(( ($(${coreutils}/bin/date +%s) + 3600) * 1000 ))
+        printf '%s\n' \
+          '{"kind":"chatgpt","base_url":"https://chatgpt.com/backend-api/codex",' \
+          '"access_token":"stored-login-fixture-token","refresh_token":"enrollment-fixture-refresh",' \
+          '"account_id":"enrollment-fixture-account",' \
+          "\"expires_at_ms\":$expiry_ms}" >"$enrollment_tmp/record.json"
+        ${coreutils}/bin/install -m600 "$enrollment_tmp/record.json" "$enrollment_auth/codex.chatgpt.json"
+        check_enrollment valid 3<"$enrollment_auth" || exit 1
+        cmp -s "$enrollment_tmp/record.json" "$enrollment_auth/codex.chatgpt.json"
+        # An invalid descriptor is a semantic hold with a successful wire reply.
+        check_enrollment unknown 3<&- || exit 1
+        cmp -s "$enrollment_tmp/record.json" "$enrollment_auth/codex.chatgpt.json"
+
+        printf '%s\n' '{"schema":1,"enrollment_contract":1}' >"$enrollment_tmp/marker.json"
+        install -Dm444 "$enrollment_tmp/marker.json" "$out/share/dev-workspace/snajpagent-codex-enrollment.json"
+      )
     ''}
     cmp ${codexModelCatalog} "$out/share/workspace-portal/codex-models.json"
     test "$(sha256sum "$out/share/workspace-portal/codex-models.json" | cut -d' ' -f1)" = 6ee3502083c2d11d597e370823db0ea850a77c56b621d9ea07fff7e87214814a

@@ -79,7 +79,7 @@ type snajpagentAttachDependencies struct {
 	loadServices func(context.Context, serveOptions, func(context.Context, string, string) error) (*portalweb.SnajpagentNewServices, error)
 	verifyMarker func(string) error
 	openLead     func(context.Context, portalweb.SnajpagentReceiptScope, session.BackendBinding, portalweb.SnajpagentReceiptAdmit) (sessionlaunch.LeadCustody, error)
-	run          func(context.Context, sessionlaunch.LeadCustody, *hostcontroller.Controller, *session.RuntimeLock, *os.File, leadattach.Stdio) error
+	run          func(context.Context, sessionlaunch.LeadCustody, *hostcontroller.Controller, *session.RuntimeLock, *os.File, leadattach.Stdio, <-chan os.Signal) error
 }
 
 func handleSnajpagentAttach(args []string) error {
@@ -95,17 +95,35 @@ func handleSnajpagentAttach(args []string) error {
 		return fmt.Errorf("%w: inherited transition lock unavailable", leadattach.ErrHeld)
 	}
 	transition := os.NewFile(snajpagentAttachTransitionFD, "managed-attach-transition")
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(signals)
+	ctx, interrupt, cancel := snajpagentAttachInterrupt(signals)
 	defer cancel()
 	return runSnajpagentAttach(ctx, options, executable, transition, leadattach.Stdio{In: os.Stdin, Out: os.Stdout, Err: os.Stderr}, snajpagentAttachDependencies{
 		loadServices: loadServeSnajpagentNew, verifyMarker: verifySnajpagentAttachMarker,
 		openLead: portalweb.OpenSnajpagentReadyLead, run: leadattach.Run,
-	})
+	}, interrupt)
+}
+
+func snajpagentAttachInterrupt(signals <-chan os.Signal) (context.Context, <-chan os.Signal, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+	interrupt := make(chan os.Signal, 1)
+	go func() {
+		select {
+		case sig := <-signals:
+			// Preserve the signal across Start, which is not interruptible.
+			interrupt <- sig
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, interrupt, cancel
 }
 
 // runSnajpagentAttach owns the transition descriptor until it transfers both
 // admission locks to the launcher. The timeout covers admission, not the TTY.
-func runSnajpagentAttach(ctx context.Context, o snajpagentAttachOptions, executable string, transition *os.File, streams leadattach.Stdio, deps snajpagentAttachDependencies) error {
+func runSnajpagentAttach(ctx context.Context, o snajpagentAttachOptions, executable string, transition *os.File, streams leadattach.Stdio, deps snajpagentAttachDependencies, interrupt <-chan os.Signal) error {
 	defer func() {
 		if transition != nil {
 			_ = transition.Close()
@@ -205,7 +223,7 @@ func runSnajpagentAttach(ctx context.Context, o snajpagentAttachOptions, executa
 	}
 	ownedTransition, ownedRuntime := transition, runtime
 	transition, runtime = nil, nil
-	return snajpagentAttachResult(deps.run(ctx, lead, host, ownedRuntime, ownedTransition, streams))
+	return snajpagentAttachResult(deps.run(ctx, lead, host, ownedRuntime, ownedTransition, streams, interrupt))
 }
 
 func verifySnajpagentAttachInvocation(invocation *communicationAdmission) error {

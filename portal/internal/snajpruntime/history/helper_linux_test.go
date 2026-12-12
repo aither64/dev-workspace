@@ -30,6 +30,9 @@ func fakeHistoryHelper(args []string) int {
 		return 2
 	}
 	dotdir, session, mode := args[0], args[1], args[2]
+	if mode == protectedMode {
+		return fakeProtectedHelper(dotdir, session)
+	}
 	scenario := filepath.Base(dotdir)
 	log, err := os.OpenFile(filepath.Join(dotdir, "traffic"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 	if err != nil {

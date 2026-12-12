@@ -38,9 +38,10 @@ type Stdio struct {
 // exact original ready lead and compatible installed package under both locks.
 // Run releases runtime then transition on every return and before waiting for
 // the frontend. A frontend exit is returned as an exec.ExitError when nonzero.
-// The context bounds admission; the frontend's foreground lifetime is separate.
+// The context bounds admission through the decision to start. After a successful
+// Start, an interrupt can reach the same foreground frontend through interrupts.
 func Run(ctx context.Context, lead sessionlaunch.LeadCustody, host *hostcontroller.Controller,
-	runtimeLock *session.RuntimeLock, transitionLock *os.File, streams Stdio,
+	runtimeLock *session.RuntimeLock, transitionLock *os.File, streams Stdio, interrupts <-chan os.Signal,
 ) error {
 	var passive passiveHost
 	if host != nil {
@@ -54,7 +55,7 @@ func Run(ctx context.Context, lead sessionlaunch.LeadCustody, host *hostcontroll
 			},
 		}
 	}
-	return run(ctx, lead, passive, runtimeLock, transitionLock, streams)
+	return run(ctx, lead, passive, runtimeLock, transitionLock, streams, interrupts)
 }
 
 type passiveHost struct {
@@ -64,7 +65,7 @@ type passiveHost struct {
 }
 
 func run(ctx context.Context, lead sessionlaunch.LeadCustody, host passiveHost,
-	runtimeLock *session.RuntimeLock, transitionLock *os.File, streams Stdio,
+	runtimeLock *session.RuntimeLock, transitionLock *os.File, streams Stdio, interrupts <-chan os.Signal,
 ) (result error) {
 	release := func() error {
 		var runtimeErr, transitionErr error
@@ -141,23 +142,35 @@ func run(ctx context.Context, lead sessionlaunch.LeadCustody, host passiveHost,
 	if err != nil {
 		return fmt.Errorf("%w: start terminal frontend: %w", ErrHeld, err)
 	}
-	// Start cannot be interrupted in its fork/exec handshake. Check the
-	// admission budget again after it returns, then transfer no further work
-	// to this child if the budget expired during that handshake.
-	handoffErr := ctx.Err()
-	if handoffErr != nil {
-		_ = child.Process.Kill()
-	}
+	// Start hands the stream to a runnable frontend. An admission deadline
+	// cannot roll back that handoff, even during the fork/exec handshake.
 	closeErr := release()
 	cancel()
-	waitErr := child.Wait()
-	if handoffErr != nil {
-		return errors.Join(ErrHeld, handoffErr, closeErr)
-	}
+	waitErr := waitFrontend(child, interrupts)
 	if closeErr != nil {
 		return errors.Join(waitErr, closeErr)
 	}
 	return waitErr
+}
+
+func waitFrontend(child *exec.Cmd, interrupts <-chan os.Signal) error {
+	if interrupts == nil {
+		return child.Wait()
+	}
+	done := make(chan error, 1)
+	go func() { done <- child.Wait() }()
+	select {
+	case err := <-done:
+		return err
+	case sig := <-interrupts:
+		// Forward only to the frontend. The foreground group may already have
+		// delivered the same signal; native restores termios before leaving.
+		err := child.Process.Signal(sig)
+		if err != nil && !errors.Is(err, os.ErrProcessDone) {
+			return errors.Join(<-done, fmt.Errorf("interrupt terminal frontend: %w", err))
+		}
+		return <-done
+	}
 }
 
 func startFrontend(ctx context.Context, executable string, terminal *net.UnixConn, streams Stdio) (*exec.Cmd, error) {

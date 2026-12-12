@@ -49,8 +49,10 @@ type SubscriptionFallback struct {
 type Config struct {
 	GatewayBaseURL string
 	GatewayKeyFile string
-	Primary        Selection
-	Fallback       *SubscriptionFallback
+	// GatewayExactTokenCountOff opts the gateway profile out of native exact token counting.
+	GatewayExactTokenCountOff bool
+	Primary                   Selection
+	Fallback                  *SubscriptionFallback
 }
 
 // ConfiguredProfile describes the rendered profile and its credential kind.
@@ -104,6 +106,9 @@ func Prepare(config Config) (Prepared, error) {
 	}
 	fmt.Fprintf(&ini, "\n[provider %s]\nauth = api_key\nbase_url = %s\napi_key = %s\n",
 		Gateway, baseURL, config.GatewayKeyFile)
+	if config.GatewayExactTokenCountOff {
+		ini.WriteString("exact_token_count = false\n")
+	}
 	if ini.Len() > maxINIBytes {
 		return Prepared{}, errors.New("provider INI exceeds the native file size limit")
 	}
