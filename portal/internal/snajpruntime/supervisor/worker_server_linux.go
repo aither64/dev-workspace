@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 )
 
@@ -20,10 +21,12 @@ type workerServer struct {
 	// never takes this slot or the durable member lock.
 	mutation atomic.Uint64
 	// Only the original invocation can witness a synced managed lead Ready.
-	managedReady atomic.Pointer[managedReadyWitness]
+	managedReady atomic.Pointer[workerOutcomeWitness]
+	// Each admitted member has one synced terminal result for this invocation.
+	memberOutcomes sync.Map // string (member address) -> workerOutcomeWitness
 }
 
-type managedReadyWitness struct {
+type workerOutcomeWitness struct {
 	ref     WorkerRequestRef
 	receipt WorkerReceipt
 }
@@ -71,6 +74,12 @@ func (s *workerServer) handle(ctx context.Context, wire WorkerWireRequest) Worke
 		_, outcome := s.lookup(request)
 		switch outcome {
 		case WorkerMissing:
+			if member {
+				if _, witnessed := s.memberOutcomes.Load(request.Member); witnessed {
+					reply.Outcome = WorkerHeld
+					return reply
+				}
+			}
 		case WorkerConflict:
 			reply.Outcome = WorkerConflict
 			return reply
@@ -88,7 +97,7 @@ func (s *workerServer) handle(ctx context.Context, wire WorkerWireRequest) Worke
 	case err == nil:
 		if request.ManagedNewV1 != "" && receipt.State == WorkerReady {
 			// A successful managed launch has already synced the Ready directory.
-			s.managedReady.Store(&managedReadyWitness{ref: wire.Worker, receipt: receipt})
+			s.managedReady.Store(&workerOutcomeWitness{ref: wire.Worker, receipt: receipt})
 		}
 		reply.Receipt, reply.Outcome = &receipt, WorkerFound
 	case errors.Is(err, ErrWorkerHeld):
@@ -98,6 +107,12 @@ func (s *workerServer) handle(ctx context.Context, wire WorkerWireRequest) Worke
 		}
 	case errors.Is(err, ErrWorkerConflict):
 		reply.Outcome = WorkerConflict
+	}
+	if member && reply.Receipt != nil && reply.valid() &&
+		(reply.Outcome == WorkerFound && receipt.State == WorkerReady ||
+			reply.Outcome == WorkerHeld && receipt.State == WorkerRefused) {
+		// In either case launch synced the terminal record before returning.
+		s.memberOutcomes.Store(request.Member, workerOutcomeWitness{ref: wire.Worker, receipt: receipt})
 	}
 	return reply
 }
@@ -115,6 +130,13 @@ func (s *workerServer) inspect(ctx context.Context, wire WorkerWireRequest, requ
 	if request.ManagedNewV1 != "" && receipt != nil && receipt.State == WorkerReady {
 		witness := s.managedReady.Load()
 		if witness == nil || witness.ref != wire.Worker || witness.receipt != *receipt {
+			return nil, WorkerHeld
+		}
+	}
+	if wire.Version == MemberWorkerWireVersion && receipt != nil && (receipt.State == WorkerReady || receipt.State == WorkerRefused) {
+		value, _ := s.memberOutcomes.Load(request.Member)
+		witness, ok := value.(workerOutcomeWitness)
+		if !ok || witness.ref != wire.Worker || witness.receipt != *receipt {
 			return nil, WorkerHeld
 		}
 	}
