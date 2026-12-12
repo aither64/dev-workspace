@@ -120,6 +120,8 @@ type Config struct {
 	// EnableInternalSnajpagentCreation opts an isolated embedding into the
 	// private schema-6 receipt reader and internal creation controller.
 	EnableInternalSnajpagentCreation bool
+	// SnajpagentHistory opts a trusted candidate into passive lead history.
+	SnajpagentHistory *SnajpagentHistoryServices
 }
 
 type cachedRepositories struct {
@@ -191,6 +193,7 @@ type Server struct {
 	inputDispatcher      *inputdelivery.Dispatcher
 	piWorkflows          *piWorkflowComposition
 	piCreationCheckpoint func(string) error
+	snajpagentHistory    *snajpagentHistoryRuntime
 	progressMu           sync.Mutex
 
 	archivePrepMu          sync.Mutex
@@ -582,6 +585,7 @@ func NewContext(ctx context.Context, config Config) (*Server, error) {
 		namingSlots:        make(chan struct{}, 2),
 	}
 	server.piWorkflows = newPiWorkflowComposition(server)
+	server.snajpagentHistory = newSnajpagentHistoryRuntime(server.config.SnajpagentHistory)
 	if config.SessionNamer == nil && (config.NamingSocket != "" || config.NamingModelCatalogFile != "") {
 		server.config.SessionNamer = server.normalSessionName
 	}
@@ -964,6 +968,9 @@ func (s *Server) Close() {
 		s.operationMu.Unlock()
 		if s.piWorkflows != nil {
 			s.piWorkflows.close()
+		}
+		if s.snajpagentHistory != nil {
+			s.closeStage("snajpagent_history", s.snajpagentHistory.helpers.Close)
 		}
 		s.closeStage("input_delivery", s.closeInputDelivery)
 		s.closeStage("coordination", s.coordination.close)
