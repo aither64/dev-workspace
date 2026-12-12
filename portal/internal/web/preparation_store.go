@@ -332,7 +332,7 @@ func validatePreparation(record sessionPreparation, workspace string) error {
 
 func readPreparation(path, workspace string) (sessionPreparation, error) {
 	var record sessionPreparation
-	file, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW, 0)
+	file, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return record, err
 	}
