@@ -91,6 +91,9 @@ func (s *Server) confirmPreparationStatus(ctx context.Context, id string) (prepa
 	defer s.uploadCreationMu.Unlock()
 	s.operationMu.Lock()
 	defer s.operationMu.Unlock()
+	if s.preparations[id].managedNew() {
+		return preparationStatusSnapshot{}, nil
+	}
 	if err := s.confirmPreparationLocked(id); err != nil {
 		return preparationStatusSnapshot{}, err
 	}
@@ -177,7 +180,7 @@ func (s *Server) preparationStatus(id string) (preparationStatus, bool) {
 }
 
 func (s *Server) preparationStatusFromSnapshot(id string, snapshot preparationStatusSnapshot) (preparationStatus, bool) {
-	if !snapshot.exists {
+	if !snapshot.exists || snapshot.record.managedNew() {
 		return preparationStatus{}, false
 	}
 	record, work := snapshot.record, snapshot.work
@@ -577,7 +580,7 @@ func (s *Server) pendingPreparationLocked(record sessionPreparation) {
 
 func (s *Server) launchPreparationLocked(record sessionPreparation) {
 	work := s.preparationWork[record.RequestID]
-	if s.closing || record.State != "running" || work.attempt != record.Attempt || work.dispatched || s.preparationUnconfirmed[record.RequestID] != "" {
+	if s.closing || record.managedNew() || record.State != "running" || work.attempt != record.Attempt || work.dispatched || s.preparationUnconfirmed[record.RequestID] != "" {
 		return
 	}
 	work.dispatched = true
@@ -604,7 +607,7 @@ func (s *Server) mutatePreparation(ctx context.Context, id string, attempt int, 
 	s.operationMu.Lock()
 	defer s.operationMu.Unlock()
 	record, ok := s.preparations[id]
-	if !ok || record.Attempt != attempt || record.State == "terminal" || s.closing {
+	if !ok || record.managedNew() || record.Attempt != attempt || record.State == "terminal" || s.closing {
 		return errors.New("session preparation attempt changed or stopped")
 	}
 	if err := s.confirmPreparationLocked(id); err != nil {
@@ -676,6 +679,9 @@ func (s *Server) runPreparation(id string, attempt int) {
 func (s *Server) destinationOccupiedLocked(slug, owner string) (bool, error) {
 	if receipt, ok := s.creations[slug]; ok && receipt.ReceiptID != owner {
 		return true, nil
+	}
+	if occupied, err := s.managedCreationOccupies(slug, owner); err != nil || occupied {
+		return occupied, err
 	}
 	for _, record := range s.preparations {
 		if record.State != "terminal" && record.Slug == slug && record.ReceiptID != owner {
@@ -810,7 +816,7 @@ func (s *Server) retryPreparation(w http.ResponseWriter, r *http.Request, id str
 	defer s.uploadCreationMu.Unlock()
 	s.operationMu.Lock()
 	record, ok := s.preparations[id]
-	if !ok {
+	if !ok || record.managedNew() {
 		s.operationMu.Unlock()
 		http.NotFound(w, r)
 		return
@@ -922,7 +928,7 @@ func (s *Server) setPreparationName(w http.ResponseWriter, r *http.Request, id s
 	defer s.uploadCreationMu.Unlock()
 	s.operationMu.Lock()
 	record, ok := s.preparations[id]
-	if !ok {
+	if !ok || record.managedNew() {
 		s.operationMu.Unlock()
 		http.NotFound(w, r)
 		return
@@ -1024,6 +1030,9 @@ func (s *Server) reconcilePreparationsLocked(ctx context.Context) error {
 	for _, record := range s.preparations {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if record.managedNew() {
+			continue
 		}
 		if err := s.confirmPreparationLocked(record.RequestID); err != nil {
 			return err
@@ -1186,7 +1195,7 @@ func (s *Server) pausePreparationsOnClose() {
 	s.operationMu.Lock()
 	defer s.operationMu.Unlock()
 	for _, record := range s.preparations {
-		if record.State != "running" {
+		if record.managedNew() || record.State != "running" {
 			continue
 		}
 		record.State, record.Phase = "paused", "stopped"

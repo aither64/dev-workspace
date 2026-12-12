@@ -5513,13 +5513,21 @@ module DevSession
           record = read_private_json_object(record_path, 'portal session preparation', max_size: 2 * (12 * MAX_MESSAGE_BYTES + 16_384) + 16_384, mode: 0o600)
           # Match the exact schema/input version pairs in the portal's validatePreparation.
           schema = record['schema']
-          unless schema.is_a?(Integer) && [1, 2, 3].include?(schema) && schema.eql?(record['inputVersion']) &&
+          unless schema.is_a?(Integer) && [1, 2, 3, 4].include?(schema) && schema.eql?(record['inputVersion']) &&
                  record['workspace'] == workspace && record['requestId'] == name.delete_suffix('.json') &&
                  record['receiptId'].is_a?(String) && record['receiptId'].match?(/\A[0-9a-f]{64}\z/) &&
                  record['inputDigest'].is_a?(String) && record['inputDigest'].match?(/\A[0-9a-f]{64}\z/) &&
                  %w[accepting running paused failed handed_off terminal].include?(record['state'])
             raise Error, 'invalid portal session preparation identity'
           end
+          if schema == 4
+            require_managed_new_reservation!(record)
+            if record['slug'] == slug
+              raise Error, "session name is reserved by an accepted managed portal request: #{slug}"
+            end
+            next
+          end
+          raise Error, 'invalid portal session preparation identity' if record.key?('managed')
           next if record['state'] == 'terminal' || record['slug'] != slug
           unless record['epoch'].is_a?(String) && record['epoch'].match?(/\A[0-9a-f]{64}\z/) && record['handoff'].is_a?(Hash) && record.dig('handoff', 'slug') == slug
             raise Error, 'invalid portal preparation reservation'
@@ -5542,6 +5550,57 @@ module DevSession
       unless receipt && receipt['receipt_id'] == current['receiptId']
         raise Error, "session creation belongs to another portal request: #{slug}"
       end
+    end
+
+    # This legacy guard checks only the retained managed reservation. Even its
+    # exact receipt cannot authorize a legacy start or fork of that slug.
+    def require_managed_new_reservation!(record)
+      keys = %w[schema workspace requestId inputVersion inputDigest snapshotDigest receiptId attempt state phase startedAt updatedAt snapshot base namingOutcome slug epoch managed]
+      managed = record['managed']
+      identity = managed.is_a?(Hash) && managed['identity']
+      snapshot = record['snapshot']
+      input = snapshot.is_a?(Hash) && snapshot['input']
+      uuid = /\A[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\z/
+      slug = record['slug']
+      unless record.keys.sort == keys.sort && record['attempt'].eql?(1) &&
+             [%w[running reserving], %w[handed_off initializing]].include?(record.values_at('state', 'phase')) &&
+             record['namingOutcome'] == 'custom' && valid_part?(slug) && valid_part?(record['base']) &&
+             record['base'].bytesize <= 48 && record.values_at('startedAt', 'updatedAt').all? { |time| time.is_a?(String) && Time.iso8601(time) } &&
+             WorkspaceSessionBackends.hex?(record['snapshotDigest']) && WorkspaceSessionBackends.hex?(record['epoch']) &&
+             managed.is_a?(Hash) && managed.keys.sort == %w[hostStateRoot identity operationId package profile workspaceName] &&
+             %w[codex codex-lb].include?(managed['profile']) && managed['operationId'].is_a?(String) &&
+             managed['operationId'].match?(/\A[0-9a-f]{32}\z/) &&
+             managed['workspaceName'].is_a?(String) && managed['workspaceName'].match?(/\A[a-z0-9][a-z0-9-]{0,62}\z/) &&
+             %w[package hostStateRoot].all? { |key| managed[key].is_a?(String) && managed[key].start_with?('/') && File.expand_path(managed[key]) == managed[key] && managed[key] != '/' && !managed[key].match?(/[\r\n]/) } &&
+             identity.is_a?(Hash) && identity.keys.sort == %w[backendContract configDigest hostInstanceId hostRequestId leadIncarnation sessionIncarnation workerRequestId] &&
+             identity['backendContract'].eql?(1) &&
+             identity.values_at('configDigest', 'leadIncarnation', 'sessionIncarnation').all? { |value| WorkspaceSessionBackends.hex?(value) } &&
+             identity.values_at('hostInstanceId', 'hostRequestId', 'workerRequestId').all? { |value| value.is_a?(String) && value.match?(uuid) } &&
+             snapshot.is_a?(Hash) && snapshot.keys.sort == %w[goal input] && snapshot['goal'].is_a?(String) && !snapshot['goal'].empty? &&
+             managed_new_reservation_input?(input, snapshot['goal']) && input['customName'] == record['base'] &&
+             slug == "#{input['date']}-#{input['customName']}"
+        raise Error, 'invalid portal session preparation identity'
+      end
+    rescue ArgumentError
+      raise Error, 'invalid portal session preparation identity'
+    end
+
+    def managed_new_reservation_input?(input, goal)
+      return false unless input.is_a?(Hash)
+
+      required = %w[attachments backend catalog customName date effort model provider rawPrompt team uploadScope]
+      optional = %w[automaticGoals browserNotificationsEnabled sensitive]
+      booleans = [true, false]
+      (required - input.keys).empty? && (input.keys - required - optional).empty? &&
+        optional.all? { |key| !input.key?(key) || booleans.include?(input[key]) } && input['automaticGoals'] != true &&
+        input['backend'] == 'snajpagent' && input['attachments'] == [] && input['uploadScope'] == '' &&
+        input['date'].is_a?(String) && Date.iso8601(input['date']).iso8601 == input['date'] &&
+        input['provider'].is_a?(String) && input['provider'].match?(/\A[a-z0-9][a-z0-9_-]{0,62}\z/) &&
+        %w[team catalog].all? { |key| input[key] == { 'present' => false, 'value' => '' } } &&
+        %w[model effort].all? { |key| input[key].is_a?(Hash) && input[key].keys.sort == %w[present value] &&
+          input[key]['present'] == true && input[key]['value'].is_a?(String) && !input[key]['value'].empty? } &&
+        input['rawPrompt'].is_a?(String) && !input['rawPrompt'].include?("\0") &&
+        goal.bytesize <= MAX_MESSAGE_BYTES && !goal.include?("\0") && !goal.start_with?('/')
     end
 
     def verify_creation_source!(receipt, wait: false)

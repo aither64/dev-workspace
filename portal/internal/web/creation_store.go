@@ -775,6 +775,30 @@ func validManagedCreationTeam(value string) bool {
 	return true
 }
 
+// Schema 6 reserves the slug before either a native binding or legacy creation
+// map entry exists. The managed owner separately validates the exact receipt.
+func (s *Server) managedCreationOccupies(slug, owner string) (bool, error) {
+	var raw map[string]json.RawMessage
+	if err := readCreationJSON(s.creationPath(slug), &raw); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	var schema int
+	if err := json.Unmarshal(raw["schema"], &schema); err != nil {
+		return false, err
+	}
+	if schema != snajpagentNewReceiptSchema {
+		return false, nil
+	}
+	receipt, _, err := s.readSnajpagentCreationReceipt(slug)
+	if err != nil {
+		return false, err
+	}
+	return receipt.ReceiptID != owner, nil
+}
+
 func (s *Server) loadCreations() error {
 	s.creations = make(map[string]creationReceipt)
 	entries, err := os.ReadDir(s.creationDirectory())

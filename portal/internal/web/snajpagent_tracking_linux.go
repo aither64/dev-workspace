@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -31,16 +32,34 @@ func (s *Server) finishSnajpagentNewTracking(ctx context.Context, controller *se
 	if err != nil {
 		return progress, err
 	}
+	if err := s.proveSnajpagentReadyInput(receipt, progress); err != nil {
+		return progress, err
+	}
+	ref := snajpagentRetainedInitialInputRef(progress, receipt)
+	if err := controller.Admit(ctx, ref.Conversation.Session, receipt.ReceiptID); err != nil {
+		return progress, err
+	}
+	summary, err := session.FindSnajpagentTracking(receipt.Workspace, receipt.Request.Slug)
+	if err == nil && matchesSnajpagentTracking(summary, receipt, "ready") {
+		return progress, nil
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return progress, err
+	}
+	if err == nil && !matchesSnajpagentTracking(summary, receipt, "prepare") {
+		return progress, sessionlaunch.ErrConflict
+	}
+	return progress, s.writeSnajpagentTracking(ctx, receipt, "ready", locks)
+}
+
+func (s *Server) proveSnajpagentReadyInput(receipt snajpagentCreationReceipt, progress sessionlaunch.Progress) error {
 	ref := snajpagentRetainedInitialInputRef(progress, receipt)
 	issuance, err := s.readSnajpagentInitialInput(receipt)
 	if err != nil || progress.Phase != sessionlaunch.Ready || progress.Binding.Revision != 3 ||
 		!issuance.matches(receipt, progress.Binding, ref) || !snajpagentCommittedInput(progress.Input, ref.OperationID) {
-		return progress, sessionlaunch.ErrHeld
+		return sessionlaunch.ErrHeld
 	}
-	if err := controller.Admit(ctx, ref.Conversation.Session, receipt.ReceiptID); err != nil {
-		return progress, err
-	}
-	return progress, s.writeSnajpagentTracking(ctx, receipt, "ready", locks)
+	return nil
 }
 
 func (s *Server) writeSnajpagentTracking(ctx context.Context, receipt snajpagentCreationReceipt, phase string, locks snajpagentTrackingLocks) error {
@@ -86,16 +105,20 @@ func (s *Server) writeSnajpagentTracking(ctx context.Context, receipt snajpagent
 	if err != nil {
 		return err
 	}
+	if !matchesSnajpagentTracking(summary, receipt, phase) {
+		return sessionlaunch.ErrConflict
+	}
+	return nil
+}
+
+func matchesSnajpagentTracking(summary *session.Summary, receipt snajpagentCreationReceipt, phase string) bool {
 	want := "creating"
 	if phase == "ready" {
 		want = "ready"
 	}
-	if summary.Archived || summary.Root != "work" || summary.Workspace != receipt.Workspace || summary.Lifecycle != "active" ||
-		summary.ForkedFrom != "" || summary.Sensitive != receipt.Request.Sensitive || summary.Backend == nil ||
-		summary.Backend.SessionIncarnation != receipt.Snajpagent.SessionIncarnation ||
-		summary.Creation.State != want || summary.Creation.GoalSHA256 != planDigest(receipt.Request.InitialInput.Text) ||
-		summary.Creation.InitialGoalSent != (phase == "ready") {
-		return sessionlaunch.ErrConflict
-	}
-	return nil
+	return !summary.Archived && summary.Root == "work" && summary.Workspace == receipt.Workspace && summary.Lifecycle == "active" &&
+		summary.ForkedFrom == "" && summary.Sensitive == receipt.Request.Sensitive && summary.Backend != nil &&
+		summary.Backend.SessionIncarnation == receipt.Snajpagent.SessionIncarnation &&
+		summary.Creation.State == want && summary.Creation.GoalSHA256 == planDigest(receipt.Request.InitialInput.Text) &&
+		summary.Creation.InitialGoalSent == (phase == "ready")
 }

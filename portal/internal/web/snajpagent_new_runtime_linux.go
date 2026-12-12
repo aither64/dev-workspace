@@ -48,6 +48,9 @@ type snajpagentNewRuntime struct {
 	// The operation worker carries the grant returned by first acceptance.
 	// A continuation reopened after process loss supplies no grant.
 	provision *snajpagentProvisionGrant
+	// Private operation policy proof. Other internal fixture callers retain
+	// their existing contract.
+	managedPolicy func(context.Context, snajpagentCreationReceipt) error
 }
 
 func (s *Server) runSnajpagentNew(ctx context.Context, receipt snajpagentCreationReceipt, runtime snajpagentNewRuntime) (sessionlaunch.Progress, error) {
@@ -107,6 +110,15 @@ func (s *Server) continueSnajpagentNew(ctx context.Context, receipt snajpagentCr
 	}
 
 	return s.withSnajpagentCreationControllerLocks(ctx, receipt, spec, host, host, func(ctx context.Context, controller *sessionlaunch.Controller, locks snajpagentTrackingLocks) (sessionlaunch.Progress, error) {
+		if runtime.managedPolicy != nil {
+			admit := controller.Admit
+			controller.Admit = func(ctx context.Context, ref agentbackend.SessionRef, id string) error {
+				if err := admit(ctx, ref, id); err != nil {
+					return err
+				}
+				return runtime.managedPolicy(ctx, receipt)
+			}
+		}
 		receiptSHA := locks.receiptSHA256
 		if !track {
 			locks = snajpagentTrackingLocks{}

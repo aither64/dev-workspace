@@ -108,65 +108,68 @@ func (s *Server) acceptSnajpagentCreationWithProvision(ctx context.Context, prep
 		return accepted, nil, sessionlaunch.ErrHeld
 	}
 	err = s.withSnajpagentDestination(ctx, transition, receipt, func() error {
-		var raw []byte
-		readExisting := func() error {
-			prior, data, err := s.readSnajpagentCreationReceipt(slug)
-			if err != nil {
-				return err
-			}
-			if !prior.sameRequest(receipt) {
-				return sessionlaunch.ErrConflict
-			}
-			// A prior write may have published the file before its directory
-			// sync completed. Confirm that same identity before continuing.
-			if err := syncPreparationDirectory(s.creationDirectory()); err != nil {
-				return err
-			}
-			accepted = prior
-			raw = data
-			return nil
-		}
-		if err := readExisting(); !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		occupied, err := s.destinationOccupiedLocked(slug, receipt.ReceiptID)
-		if err != nil {
-			return err
-		}
-		if occupied {
-			return errPreparationOccupied
-		}
-		if err := s.requireCurrentHostProfileFor(slug); err != nil {
-			return err
-		}
-		if err := s.requireCodexSessionBackend(slug); err != nil {
-			return err
-		}
-		if s.config.SnajpagentNew != nil {
-			if _, err := s.authorizeInstalledSnajpagentProvider(ctx, receipt); err != nil {
-				return err
-			}
-			if err := s.requireSnajpagentCreationAdmission(ctx, transition, receipt); err != nil {
-				return err
-			}
-		}
-		if err := s.publishSnajpagentCreationReceipt(receipt); err != nil {
-			if errors.Is(err, os.ErrExist) {
-				return readExisting()
-			}
-			return err
-		}
-		if err := readExisting(); err != nil {
-			return err
-		}
-		frozen, err := receipt.encode()
-		if err != nil || !bytes.Equal(raw, frozen) {
-			return sessionlaunch.ErrConflict
-		}
-		grant = &snajpagentProvisionGrant{server: s, receiptSHA: planDigest(string(raw))}
-		return nil
+		var err error
+		accepted, grant, err = s.acceptSnajpagentReceiptLocked(ctx, transition, receipt)
+		return err
 	})
 	return accepted, grant, err
+}
+
+// Caller holds transition, preparation and both destination locks.
+func (s *Server) acceptSnajpagentReceiptLocked(ctx context.Context, transition *os.File, receipt snajpagentCreationReceipt) (snajpagentCreationReceipt, *snajpagentProvisionGrant, error) {
+	var zero snajpagentCreationReceipt
+	slug := receipt.Request.Slug
+	readExisting := func() (snajpagentCreationReceipt, []byte, error) {
+		prior, data, err := s.readSnajpagentCreationReceipt(slug)
+		if err != nil {
+			return zero, nil, err
+		}
+		if !prior.sameRequest(receipt) {
+			return zero, nil, sessionlaunch.ErrConflict
+		}
+		// Confirm durability even if the previous publisher lost its reply.
+		return prior, data, syncPreparationDirectory(s.creationDirectory())
+	}
+	if accepted, _, err := readExisting(); !errors.Is(err, os.ErrNotExist) {
+		return accepted, nil, err
+	}
+	occupied, err := s.destinationOccupiedLocked(slug, receipt.ReceiptID)
+	if err != nil || occupied {
+		if occupied {
+			err = errPreparationOccupied
+		}
+		return zero, nil, err
+	}
+	if err := s.requireCurrentHostProfileFor(slug); err != nil {
+		return zero, nil, err
+	}
+	if err := s.requireCodexSessionBackend(slug); err != nil {
+		return zero, nil, err
+	}
+	if s.config.SnajpagentNew != nil {
+		if _, err := s.authorizeInstalledSnajpagentProvider(ctx, receipt); err != nil {
+			return zero, nil, err
+		}
+		if err := s.requireSnajpagentCreationAdmission(ctx, transition, receipt); err != nil {
+			return zero, nil, err
+		}
+	}
+	if err := s.publishSnajpagentCreationReceipt(receipt); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			accepted, _, err := readExisting()
+			return accepted, nil, err
+		}
+		return zero, nil, err
+	}
+	accepted, raw, err := readExisting()
+	if err != nil {
+		return zero, nil, err
+	}
+	frozen, err := receipt.encode()
+	if err != nil || !bytes.Equal(raw, frozen) {
+		return zero, nil, sessionlaunch.ErrConflict
+	}
+	return accepted, &snajpagentProvisionGrant{server: s, receiptSHA: planDigest(string(raw))}, nil
 }
 
 func (s *Server) publishSnajpagentCreationReceipt(receipt snajpagentCreationReceipt) error {

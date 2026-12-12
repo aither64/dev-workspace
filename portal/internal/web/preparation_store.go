@@ -20,6 +20,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
 	"github.com/aither64/dev-workspace/portal/internal/piproviders"
 	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 	"github.com/aither64/dev-workspace/portal/internal/uploads"
 	"github.com/aither64/dev-workspace/portal/internal/userstate"
@@ -27,6 +28,7 @@ import (
 )
 
 const (
+	managedNewPreparationSchema  = 4
 	maxUnfinishedPreparations    = 512
 	maxPreparationMappings       = 10000
 	maxPreparationBytes          = 2*maxCreationReceiptBytes + 16384
@@ -75,26 +77,95 @@ type preparationPi struct {
 // to the completed directory. The CLI scans only the bounded unfinished dir;
 // a crash between replacement and move leaves a valid compact record there.
 type sessionPreparation struct {
-	Schema         int                  `json:"schema"`
-	Workspace      string               `json:"workspace"`
-	RequestID      string               `json:"requestId"`
-	InputVersion   int                  `json:"inputVersion"`
-	InputDigest    string               `json:"inputDigest"`
-	SnapshotDigest string               `json:"snapshotDigest,omitempty"`
-	ReceiptID      string               `json:"receiptId"`
-	Attempt        int                  `json:"attempt"`
-	State          string               `json:"state"`
-	Phase          string               `json:"phase"`
-	Error          string               `json:"error,omitempty"`
-	StartedAt      string               `json:"startedAt"`
-	UpdatedAt      string               `json:"updatedAt"`
-	Snapshot       *preparationSnapshot `json:"snapshot,omitempty"`
-	Base           string               `json:"base,omitempty"`
-	NamingOutcome  string               `json:"namingOutcome,omitempty"`
-	Slug           string               `json:"slug,omitempty"`
-	Epoch          string               `json:"epoch,omitempty"`
-	Handoff        *creationRequest     `json:"handoff,omitempty"`
-	Terminal       string               `json:"terminal,omitempty"`
+	Schema         int                    `json:"schema"`
+	Workspace      string                 `json:"workspace"`
+	RequestID      string                 `json:"requestId"`
+	InputVersion   int                    `json:"inputVersion"`
+	InputDigest    string                 `json:"inputDigest"`
+	SnapshotDigest string                 `json:"snapshotDigest,omitempty"`
+	ReceiptID      string                 `json:"receiptId"`
+	Attempt        int                    `json:"attempt"`
+	State          string                 `json:"state"`
+	Phase          string                 `json:"phase"`
+	Error          string                 `json:"error,omitempty"`
+	StartedAt      string                 `json:"startedAt"`
+	UpdatedAt      string                 `json:"updatedAt"`
+	Snapshot       *preparationSnapshot   `json:"snapshot,omitempty"`
+	Base           string                 `json:"base,omitempty"`
+	NamingOutcome  string                 `json:"namingOutcome,omitempty"`
+	Slug           string                 `json:"slug,omitempty"`
+	Epoch          string                 `json:"epoch,omitempty"`
+	Handoff        *creationRequest       `json:"handoff,omitempty"`
+	Managed        *managedNewReservation `json:"managed,omitempty"`
+	Terminal       string                 `json:"terminal,omitempty"`
+}
+
+// The ordinary preparation file reserves the name and all future identities.
+// The receipt is projected from these fields and the frozen input snapshot.
+type managedNewReservation struct {
+	WorkspaceName string                     `json:"workspaceName"`
+	Package       string                     `json:"package"`
+	HostStateRoot string                     `json:"hostStateRoot"`
+	Profile       providerconfig.ProfileID   `json:"profile"`
+	Identity      snajpagentCreationIdentity `json:"identity"`
+	OperationID   string                     `json:"operationId"`
+}
+
+func (record sessionPreparation) managedNew() bool {
+	return record.Schema == managedNewPreparationSchema
+}
+
+func managedNewPlainText(input preparationInput) (string, bool) {
+	text := strings.TrimSpace(input.RawPrompt)
+	return text, input.Backend == snajpagentNewBackend && input.PiProviderDigest == "" &&
+		len(input.Attachments) == 0 && input.Attachments != nil && input.UploadScope == "" &&
+		input.Team == (preparationValue{}) && input.Catalog == (preparationValue{}) &&
+		(input.AutomaticGoals == nil || !*input.AutomaticGoals) &&
+		codexproviders.ValidID(input.Provider) && input.Model.Present && input.Effort.Present &&
+		validSnajpagentCreationSetting(input.Model.Value, 255) && validSnajpagentCreationSetting(input.Effort.Value, 63) &&
+		validCreationRequestText(input.RawPrompt, session.MaxMessageBytes) && validCreationRequestText(text, session.MaxMessageBytes) &&
+		!strings.HasPrefix(text, "/")
+}
+
+func (record sessionPreparation) managedReceipt() snajpagentCreationReceipt {
+	input := record.Snapshot.Input
+	initial := snajpagentInitialInput{BrowserID: record.RequestID, OperationID: record.Managed.OperationID,
+		Text: normalizedCreationGoal(input.RawPrompt), AttachmentIDs: input.Attachments, WireSHA256: planDigest(record.Snapshot.Goal)}
+	initial.PayloadDigest = initial.digest()
+	return snajpagentCreationReceipt{
+		Schema: snajpagentNewReceiptSchema, Workspace: record.Workspace, WorkspaceName: record.Managed.WorkspaceName,
+		ReceiptID: record.ReceiptID, DeletionHistorySHA256: record.Epoch, AcceptedAt: record.StartedAt,
+		Request: snajpagentNewRequest{
+			Kind: "new", Backend: snajpagentNewBackend, Slug: record.Slug, PreparationID: record.RequestID,
+			PreparationDigest: record.SnapshotDigest, Sensitive: input.Sensitive, BrowserNotificationsEnabled: input.BrowserNotificationsEnabled,
+			HostProvider: input.Provider, Profile: record.Managed.Profile, Model: input.Model.Value, Effort: input.Effort.Value, InitialInput: initial,
+		},
+		Snajpagent: record.Managed.Identity,
+	}
+}
+
+func validateManagedNewPreparation(record sessionPreparation) error {
+	if record.Managed == nil || record.Handoff != nil || record.Terminal != "" || record.Attempt != 1 ||
+		record.Error != "" || record.Snapshot == nil || record.Snapshot.Preset != nil || record.Snapshot.Pi != nil ||
+		record.InputDigest != versionedPreparationDigest(record.Snapshot.Input, record.InputVersion) ||
+		record.SnapshotDigest != preparationDigest(record.Snapshot) ||
+		!((record.State == "running" && record.Phase == "reserving") || (record.State == "handed_off" && record.Phase == "initializing")) {
+		return errors.New("invalid managed New preparation")
+	}
+	input := record.Snapshot.Input
+	wire, plain := managedNewPlainText(input)
+	slug, err := creationDestination(input.CustomName, input.Date)
+	if !plain || wire != record.Snapshot.Goal || err != nil || slug != record.Slug ||
+		record.Base != input.CustomName || record.NamingOutcome != "custom" {
+		return errors.New("managed New preparation input changed")
+	}
+	for _, path := range []string{record.Managed.Package, record.Managed.HostStateRoot} {
+		if !filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/" || strings.ContainsAny(path, "\x00\n\r") {
+			return errors.New("invalid managed New package or state path")
+		}
+	}
+	receipt := record.managedReceipt()
+	return receipt.validate(record.Managed.WorkspaceName, record.Workspace, record.Slug)
 }
 
 func preparationDigest(value any) string {
@@ -135,7 +206,7 @@ func validPreparationID(id string) bool {
 }
 
 func validatePreparation(record sessionPreparation, workspace string) error {
-	if (record.Schema != 1 && record.Schema != 2 && record.Schema != 3) || record.Workspace != workspace || !validPreparationID(record.RequestID) || record.InputVersion != record.Schema ||
+	if (record.Schema < 1 || record.Schema > managedNewPreparationSchema) || record.Workspace != workspace || !validPreparationID(record.RequestID) || record.InputVersion != record.Schema ||
 		!messageDigestPattern.MatchString(record.InputDigest) || !messageDigestPattern.MatchString(record.ReceiptID) || record.Attempt < 1 || len(record.Error) > 4096 {
 		return errors.New("invalid preparation identity")
 	}
@@ -143,6 +214,12 @@ func validatePreparation(record sessionPreparation, workspace string) error {
 		if _, err := time.Parse(time.RFC3339Nano, value); err != nil {
 			return errors.New("invalid preparation timestamp")
 		}
+	}
+	if record.managedNew() {
+		return validateManagedNewPreparation(record)
+	}
+	if record.Managed != nil {
+		return errors.New("managed reservation in an ordinary preparation")
 	}
 	if (record.Slug == "" && record.Epoch != "") || (record.Slug != "" && (!session.ValidSlug(record.Slug) || !messageDigestPattern.MatchString(record.Epoch))) {
 		return errors.New("invalid preparation reservation")
@@ -333,9 +410,13 @@ func readPreparation(path, workspace string) (sessionPreparation, error) {
 // readPreparations is the single read-only traversal for boot and transition
 // inspection. Publication, pausing and recovery remain owned by the Server.
 func readPreparations(ctx context.Context, baseDirectory, workspace string) (map[string]sessionPreparation, error) {
+	return readPreparationDirectories(ctx, baseDirectory, workspace, []bool{false, true})
+}
+
+func readPreparationDirectories(ctx context.Context, baseDirectory, workspace string, locations []bool) (map[string]sessionPreparation, error) {
 	records := map[string]sessionPreparation{}
 	unfinished, totalBytes := 0, 0
-	for _, completed := range []bool{false, true} {
+	for _, completed := range locations {
 		directory := filepath.Join(baseDirectory, "session-preparations")
 		if completed {
 			directory = filepath.Join(filepath.Dir(directory), "session-preparation-mappings")
@@ -400,6 +481,12 @@ func (s *Server) loadPreparations() error {
 	s.preparationUnconfirmed = make(map[string]string)
 	s.preparationWork = make(map[string]preparationWork)
 	for id, record := range records {
+		if record.managedNew() {
+			if !s.config.EnableInternalSnajpagentCreation {
+				return errors.New("managed New preparation requires its compatible portal")
+			}
+			continue
+		}
 		if record.State == "running" {
 			record.State, record.Phase = "paused", "stopped"
 			record.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
@@ -489,7 +576,7 @@ func InspectRetainedPiPreparations(ctx context.Context, stateRoot string, worksp
 			if filepath.Base(userstate.WorkspaceDirectory(stateRoot, "portal", record.Workspace)) != entry.Name() {
 				return nil, errors.New("preparation namespace identity mismatch")
 			}
-			if record.Schema >= 2 {
+			if record.Schema == 2 || record.Schema == 3 {
 				if workspace == "" {
 					return nil, errors.New("Pi preparation has no registered workspace")
 				}
