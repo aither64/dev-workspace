@@ -44,7 +44,18 @@ func (c recoveryConversationClient) UpdateThreadSettings(ctx context.Context, th
 		return c.Client.UpdateThreadSettings(ctx, thread, update)
 	}
 	if update.DaybreakEnabled != nil {
-		return codex.ThreadSettings{}, errors.New("activate this worker before changing Daybreak")
+		if update.Model != nil || update.ReasoningEffort != nil || update.CollaborationMode != nil {
+			return codex.ThreadSettings{}, errors.New("save the worker's model and reasoning before changing Daybreak")
+		}
+		// Members validate the roster model in memberConversationClient.
+		if *update.DaybreakEnabled && c.address == "" && record.Model != "" {
+			if err := c.server.checkDaybreakModel(ctx, thread, record.Model); err != nil {
+				return codex.ThreadSettings{}, err
+			}
+		}
+		// The native Daybreak-only update checks idle state and entitlement and
+		// writes thread metadata. It does not resume a thread or release its hold.
+		return c.Client.UpdateThreadSettings(ctx, thread, update)
 	}
 	settings := codex.ThreadSettings{Model: record.Model, ReasoningEffort: record.Effort, CollaborationMode: record.Mode}
 	if (update.Model == nil) != (update.ReasoningEffort == nil) {
@@ -108,7 +119,7 @@ func (c recoveryConversationClient) ReadThread(ctx context.Context, thread strin
 	}
 	record, err := c.server.coldSettings(c.slug, c.root, thread)
 	if err == nil && record != nil {
-		if record.Model != "" {
+		if c.address == "" && record.Model != "" {
 			transcript.Model, transcript.ReasoningEffort = record.Model, record.Effort
 		}
 		if record.Mode != "" {

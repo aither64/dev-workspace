@@ -235,7 +235,8 @@
           <label>Model<select id="codex-model" data-model-select data-existing-settings="true" required><option value="">Loading models…</option></select></label>
           <label>Reasoning<select id="codex-effort" data-effort-select data-existing-settings="true"><option value="">Loading efforts…</option></select></label>
           <p class="muted">{{.TeamManagement.SettingsHelp}}</p>
-          <button type="button" class="quiet" id="codex-daybreak" hidden disabled>Enable Daybreak</button>
+          <button type="button" class="quiet" id="codex-daybreak" aria-describedby="codex-daybreak-help" hidden disabled>Enable Daybreak</button>
+          <p class="muted" id="codex-daybreak-help" hidden></p>
           <p id="codex-settings-status" class="lane-status" role="status"></p>
           <button id="codex-settings-save" type="button" disabled>Save model and reasoning</button>
         </dialog>
@@ -276,7 +277,8 @@
           <label>Model<select id="team-model" data-model-select required><option value="">Loading models…</option></select></label>
           <label>Reasoning<select id="team-effort" data-effort-select required><option value="">Loading efforts…</option></select></label>
           <p class="muted">{{.TeamManagement.SettingsHelp}}</p>
-          <button type="button" class="quiet" id="team-daybreak" hidden disabled>Enable Daybreak</button>
+          <button type="button" class="quiet" id="team-daybreak" aria-describedby="team-daybreak-help" hidden disabled>Enable Daybreak</button>
+          <p class="muted" id="team-daybreak-help" hidden></p>
           <p id="team-settings-status" class="lane-status" role="status" aria-live="polite"></p>
           <button id="team-settings-save" type="button" disabled>Save model and reasoning</button>
         </dialog>{{end}}
@@ -423,7 +425,7 @@
       <button id="goal-close" type="button" class="quiet" autofocus>Close</button>
     </div>
   </dialog>{{end}}
-  <script src="/static/app.js?v=111" defer></script>
+  <script src="/static/app.js?v=112" defer></script>
   <script src="/static/session-attention-store.js?v=4" defer></script>
   <script src="/static/browser-notifications.js?v=6" defer></script>
   <script src="/static/session-attention.js?v=3" defer></script>
@@ -464,5 +466,5 @@
 {{define "settings-edit-icon"}}<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="m15 5 4 4M4 20l4-1L20 7a2.8 2.8 0 0 0-4-4L4 15z"/></svg>{{end}}
 {{define "team-thread-id"}}{{if .}}<div class="team-thread"><code title="{{.}}">{{shortThread .}}</code><button type="button" class="quiet icon-button" data-copy data-copy-value="{{.}}" title="Copy thread ID" aria-label="Copy thread ID"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V4H4v12h4"/></svg></button><span class="copy-feedback visually-hidden" role="status"></span></div>{{end}}{{end}}
 {{define "team-member-row"}}
-<tr{{if .Stats}} data-team-stats="{{.Address}}" data-monitor-thread="{{.Thread}}"{{end}}><td>{{if .URL}}<a href="{{.URL}}"><code>{{.Address}}</code></a>{{else}}<code>{{.Address}}</code>{{end}}<small class="team-member-detail muted">{{.StateLabel}} · Saved: {{if eq .Access "workspace_write"}}Workspace write{{else if eq .Access "read_only"}}Read only{{else}}Access unrecorded{{end}}</small>{{template "team-thread-id" .Thread}}</td>{{if .Stats}}{{template "team-statistic-cells"}}{{else}}<td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td>{{end}}<td><div class="team-settings"><span><span data-team-settings-summary="{{.Address}}">{{if .Model}}{{.Model}} · {{.Effort}}{{else}}Loading settings…{{end}}</span><span class="badge" data-team-daybreak-badge="{{.Address}}" hidden>Daybreak</span><small class="team-member-detail muted" data-team-provider-summary="{{.Address}}"></small></span><button type="button" class="quiet icon-button" data-team-settings="{{.Address}}" data-model="{{.Model}}" data-effort="{{.Effort}}" data-conversation-scope="{{.Scope}}" data-generation="{{.Generation}}" aria-label="Edit {{.Address}} settings" title="{{if .CanSettings}}Edit {{.Address}} settings{{else}}{{.SettingsReason}}{{end}}" aria-haspopup="dialog" aria-controls="team-settings-dialog"{{if not .CanSettings}} disabled{{end}}>{{template "settings-edit-icon"}}</button></div></td><td>{{if .CanRemove}}<button type="button" class="quiet team-action" data-team-remove="{{.Address}}">Remove</button>{{end}}{{if .CanRetry}}<button type="button" class="quiet team-action" data-team-retry="{{.Address}}">Retry</button>{{end}}</td></tr>
+<tr{{if .Stats}} data-team-stats="{{.Address}}" data-monitor-thread="{{.Thread}}"{{end}}><td>{{if .URL}}<a href="{{.URL}}"><code>{{.Address}}</code></a>{{else}}<code>{{.Address}}</code>{{end}}<small class="team-member-detail muted">{{.StateLabel}} · Saved: {{if eq .Access "workspace_write"}}Workspace write{{else if eq .Access "read_only"}}Read only{{else}}Access unrecorded{{end}}</small>{{template "team-thread-id" .Thread}}</td>{{if .Stats}}{{template "team-statistic-cells"}}{{else}}<td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td>{{end}}<td><div class="team-settings"><span><span data-team-settings-summary="{{.Address}}">{{if .Model}}{{.Model}} · {{.Effort}}{{else}}Loading settings…{{end}}</span><span class="badge" data-team-daybreak-badge="{{.Address}}" hidden>Daybreak</span><small class="team-member-detail muted" data-team-provider-summary="{{.Address}}"></small></span><button type="button" class="quiet icon-button" data-team-settings="{{.Address}}"{{if .DeferredModel}} data-deferred-model{{end}} data-model="{{.Model}}" data-effort="{{.Effort}}" data-conversation-scope="{{.Scope}}" data-generation="{{.Generation}}" aria-label="Edit {{.Address}} settings" title="{{if .CanSettings}}Edit {{.Address}} settings{{else}}{{.SettingsReason}}{{end}}" aria-haspopup="dialog" aria-controls="team-settings-dialog"{{if not .CanSettings}} disabled{{end}}>{{template "settings-edit-icon"}}</button></div></td><td>{{if .CanRemove}}<button type="button" class="quiet team-action" data-team-remove="{{.Address}}">Remove</button>{{end}}{{if .CanRetry}}<button type="button" class="quiet team-action" data-team-retry="{{.Address}}">Retry</button>{{end}}</td></tr>
 {{end}}

@@ -416,3 +416,91 @@ func TestTeamStatsVerifyMemberDirectoryBeforeRead(t *testing.T) {
 		t.Fatal("wrong member reached activity provider", len(observer.read))
 	}
 }
+
+type idleDaybreakCodex struct {
+	*boundMemberCodex
+	flags map[string]string
+}
+
+func (c *idleDaybreakCodex) ReadThreadSettings(_ context.Context, thread string) (codex.ThreadSettings, error) {
+	return codex.ThreadSettings{Model: "model-1", ReasoningEffort: "medium", Daybreak: c.flags[thread]}, nil
+}
+
+func (c *idleDaybreakCodex) UpdateThreadSettings(ctx context.Context, thread string, update codex.ThreadSettingsUpdate) (codex.ThreadSettings, error) {
+	if update.DaybreakEnabled == nil || update.Model != nil || update.ReasoningEffort != nil || update.CollaborationMode != nil {
+		return codex.ThreadSettings{}, errors.New("expected a metadata-only update")
+	}
+	c.updates++
+	if *update.DaybreakEnabled {
+		c.flags[thread] = "on"
+	} else {
+		c.flags[thread] = "off"
+	}
+	return c.ReadThreadSettings(ctx, thread)
+}
+
+func TestIdleRetainedWorkerDaybreakSettings(t *testing.T) {
+	s, base, store := stoppedMemberFixture(t)
+	s.config.RecoverSessions = true
+	c := &idleDaybreakCodex{boundMemberCodex: base, flags: map[string]string{}}
+	s.config.Codex = c
+	ctx := context.Background()
+	for target, thread := range map[string]string{"example": "thread-1", "example~implementer0": "member-thread"} {
+		path := "/codex/conversations/" + target + "/settings"
+		check := func(method, body, want string) {
+			t.Helper()
+			response := retryRequest(s, ctx, method, path, body)
+			var settings codex.ThreadSettings
+			if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &settings) != nil || settings.Model != "model-1" || settings.ReasoningEffort != "medium" || settings.Daybreak != want {
+				t.Fatalf("%s %s: %d %s", method, path, response.Code, response.Body)
+			}
+			if !s.recoveryHeld("example", thread) {
+				t.Fatal("reading or saving Daybreak activated the worker")
+			}
+		}
+		check(http.MethodGet, "", "")
+		check(http.MethodPost, `{"daybreakEnabled":true}`, "on")
+		check(http.MethodGet, "", "on")
+		check(http.MethodPost, `{"daybreakEnabled":false}`, "off")
+		if target == "example~implementer0" {
+			_, err := store.Update(ctx, "example", "thread-1", false, func(roster *teamruntime.Roster) error {
+				roster.Members[0].Model = "roster-only-model"
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			response := retryRequest(s, ctx, http.MethodPost, path, `{"daybreakEnabled":true}`)
+			if response.Code != http.StatusUnprocessableEntity {
+				t.Fatalf("enabled with a pending roster model: %d %s", response.Code, response.Body)
+			}
+			check(http.MethodPost, `{"daybreakEnabled":false}`, "off")
+		}
+		if err := s.saveThreadRecord("next-settings", thread, coldSettings{Slug: "example", Root: "thread-1", Thread: thread, Model: "next-model", Effort: "high"}); err != nil {
+			t.Fatal(err)
+		}
+		if response := retryRequest(s, ctx, http.MethodPost, path, `{"daybreakEnabled":true}`); response.Code == http.StatusOK {
+			t.Fatal("enabled Daybreak against a different model")
+		}
+		if target == "example~implementer0" {
+			// A later CLI configure can supersede an earlier browser save.
+			_, err := store.Update(ctx, "example", "thread-1", false, func(roster *teamruntime.Roster) error {
+				roster.Members[0].Model = "model-1"
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			check(http.MethodPost, `{"daybreakEnabled":true}`, "on")
+		}
+		if err := s.saveThreadRecord("next-settings", thread, coldSettings{Slug: "example", Root: "thread-1", Thread: thread, RequestID: "original", Epoch: "epoch"}); err != nil {
+			t.Fatal(err)
+		}
+		if response := retryRequest(s, ctx, http.MethodPost, path, `{"daybreakEnabled":true}`); response.Code == http.StatusOK {
+			t.Fatal("changed the setting of a pending original input")
+		}
+	}
+	if c.updates != 6 {
+		t.Fatalf("got %d metadata updates, want six", c.updates)
+	}
+}

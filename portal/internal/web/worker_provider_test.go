@@ -47,6 +47,30 @@ func workerProviderFixture(t *testing.T) (*Server, *workerProviderTestCodex, cod
 	return s, c, p, backend.Identity{ConversationID: "example"}
 }
 
+func TestWorkerProviderDeferredLeadSelection(t *testing.T) {
+	s, _, p, id := workerProviderFixture(t)
+	record := coldSettings{Slug: "example", Root: "thread-1", Thread: "thread-1", Model: "next-model", Effort: "medium"}
+	if err := s.saveThreadRecord("next-settings", record.Thread, record); err != nil {
+		t.Fatal(err)
+	}
+	summary, err := session.Find(s.config.Workspace, record.Slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	summary.RecoveryReady, summary.Interactive, summary.ExecutionHeld = true, true, true
+	summary.Tmux.CodexThreadID = record.Thread
+	data := pageData{Session: summary}
+	s.setDeferredLeadSettings(&data)
+	row := data.TeamManagement().Rows[0]
+	if row.Address != "lead" || !row.DeferredModel || row.Model != record.Model || row.Effort != record.Effort {
+		t.Fatalf("wrong saved selection: %+v", row)
+	}
+	provider, err := p.ReadWorkerProvider(context.Background(), id)
+	if err != nil || provider.Model != "model-1" || provider.ReasoningEffort != "high" {
+		t.Fatalf("provider read lost its applied selection: %+v %v", provider, err)
+	}
+}
+
 func TestWorkerProviderCASRejectsChangedSourceSettingsBeforeHostEffects(t *testing.T) {
 	s, c, p, id := workerProviderFixture(t)
 	ctx := context.Background()

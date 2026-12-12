@@ -795,7 +795,7 @@ func (c recoveryPagedConversationClient) ReadThreadPage(ctx context.Context, thr
 	}
 	saved, err := c.server.coldSettings(c.slug, c.root, thread)
 	if err == nil && saved != nil {
-		if saved.Model != "" {
+		if c.address == "" && saved.Model != "" {
 			page.Model, page.ReasoningEffort = saved.Model, saved.Effort
 		}
 		if saved.Mode != "" {

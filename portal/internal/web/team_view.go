@@ -4,7 +4,7 @@ import "github.com/aither64/dev-workspace/portal/internal/teamruntime"
 
 type teamMemberView struct {
 	Address, State, StateLabel, Thread, URL, Model, Effort, Access, Scope, Generation, SettingsReason, RemoveReason string
-	Stats, CanSettings, CanRemove, CanRetry                                                                         bool
+	Stats, CanSettings, CanRemove, CanRetry, DeferredModel                                                          bool
 }
 type teamManagementView struct {
 	Rows, Removed             []teamMemberView
@@ -51,6 +51,33 @@ func (d pageData) TeamManagement() teamManagementView {
 	}
 	return v
 }
+
+// A lead has no roster entry. Seed its row from the same saved selection
+// used on activation, so the browser can compare it with native metadata.
+func (s *Server) setDeferredLeadSettings(data *pageData) {
+	summary := data.Session
+	if !summary.RecoveryReady || (summary.Interactive && !summary.ExecutionHeld) {
+		return
+	}
+	thread := summary.Tmux.CodexThreadID
+	if thread == "" {
+		thread = summary.Codex.ThreadID
+		if summary.Codex.BindingSchema >= 3 {
+			var err error
+			thread, err = s.recoveryCurrentTarget(summary.Slug, thread, "")
+			if err != nil {
+				return
+			}
+		}
+	}
+	saved, err := s.coldSettings(summary.Slug, summary.Codex.ThreadID, thread)
+	if err == nil && saved != nil && saved.Model != "" {
+		team := data.TeamManagement()
+		team.Rows[0].Model, team.Rows[0].Effort, team.Rows[0].DeferredModel = saved.Model, saved.Effort, true
+		data.TeamView = &team
+	}
+}
+
 func codexTeamMemberView(m teamruntime.Member) teamMemberView {
 	return teamMemberView{Address: m.Address, State: m.State, StateLabel: m.State, Thread: m.Thread, Model: m.Model, Effort: m.Effort, Access: m.Access, Stats: true, CanSettings: m.State == "ready", CanRemove: m.State == "ready", CanRetry: m.State == "creating"}
 }

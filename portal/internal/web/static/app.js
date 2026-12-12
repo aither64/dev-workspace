@@ -8309,8 +8309,9 @@
     const status = document.getElementById(`${prefix}-settings-status`);
     const save = document.getElementById(`${prefix}-settings-save`);
     const close = document.getElementById(`${prefix}-settings-close`);
-    const daybreakButton = document.getElementById(`${prefix}-daybreak`);
-    let daybreakState = null, daybreakLoad = 0;
+    const daybreakButton = piBackend ? null : document.getElementById(`${prefix}-daybreak`);
+    const daybreakHelp = document.getElementById(`${prefix}-daybreak-help`);
+    let daybreakState = null, daybreakLoad = 0, daybreakReadFailed = false;
     const pair = {model: "", effort: ""}, draft = {model: "", effort: ""};
     const providerField = document.getElementById(`${prefix}-worker-provider`);
     const providerSelect = document.getElementById(`${prefix}-provider`);
@@ -8353,9 +8354,22 @@
           const programs = effectiveCatalog().find(entry => entry.model === pair.model)?.availableAccessPrograms;
           const available = programs?.cyber?.some(program => program === "daybreakBlue" || program === "daybreakRed") &&
             !["enrollmentRequired", "unavailableForModel"].includes(programs?.daybreakAvailability);
-          daybreakButton.hidden = !daybreakState || (!available && daybreakState.daybreak !== "on");
-          daybreakButton.textContent = daybreakState?.daybreak === "on" ? "Disable Daybreak" : "Enable Daybreak";
-          daybreakButton.disabled = !editable() || busy || switching || pending || dirty || providerDirty || daybreakState?.model !== pair.model || daybreakState?.reasoningEffort !== pair.effort;
+          const enabled = daybreakState?.daybreak === "on";
+          const sameModel = daybreakState?.model === pair.model;
+          let help = "";
+          if (daybreakReadFailed) {
+            help = "Could not read this worker’s Daybreak setting.";
+          } else if (daybreakState && !sameModel && pair.model) {
+            help = "The saved model has not yet taken effect.";
+          } else if (daybreakState && effectiveCatalog().length && !available && !enabled) {
+            help = programs?.daybreakAvailability === "enrollmentRequired"
+              ? "This provider requires Daybreak enrollment." : "Daybreak is unavailable for this provider and model.";
+          }
+          daybreakHelp.textContent = help;
+          daybreakHelp.hidden = !help;
+          daybreakButton.hidden = !daybreakState && !daybreakReadFailed;
+          daybreakButton.textContent = enabled ? "Disable Daybreak" : "Enable Daybreak";
+          daybreakButton.disabled = !daybreakState || (!enabled && (!sameModel || !available)) || !editable() || busy || switching || pending || dirty || providerDirty;
         }
         close.disabled = busy;
         modelSelect.disabled = !editable() || busy || switching || pending || !effectiveCatalog().length;
@@ -8394,18 +8408,29 @@
         if (saving || providerSaving) return;
         Object.assign(draft, pair); notice = ""; dirty = false; providerDirty = false; ++providerCatalogRead; this.render();
       },
+      async readDaybreak(client) {
+        if (!daybreakButton || !client?.currentSettings) return;
+        const read = ++daybreakLoad, key = targetKey();
+        try {
+          const value = await client.currentSettings();
+          if (read !== daybreakLoad || !dialog.open || targetKey() !== key) return;
+          daybreakState = value;
+          daybreakReadFailed = false;
+        } catch (_) {
+          if (read !== daybreakLoad || !dialog.open || targetKey() !== key) return;
+          daybreakState = null;
+          daybreakReadFailed = true;
+        }
+        this.render();
+      },
       open(model = pair.model, effort = pair.effort) {
         if (saving || providerSaving) return;
         pair.model = model || ""; pair.effort = effort || "";
         daybreakState = null;
+        daybreakReadFailed = false;
         this.cancel(); dialog.showModal();
         const selectedClient = targetClient();
-        const read = ++daybreakLoad, key = targetKey();
-        if (daybreakButton && selectedClient?.currentSettings) {
-          void selectedClient.currentSettings().then(value => {
-            if (read === daybreakLoad && dialog.open && targetKey() === key) { daybreakState = value; this.render(); }
-          }).catch(() => {});
-        }
+        void this.readDaybreak(selectedClient);
         if (selectedClient?.workerProvider) void worker.open(selectedClient, targetKey());
         if (loadCatalog) void loadCatalog(this);
         else if (!effectiveCatalog().length) void loadModels(dialog);
@@ -8465,7 +8490,9 @@
           }));
           providerSelect.value = providerSelection;
         }
-        if (!state.pending) controller.confirm(state.current.model, state.current.reasoningEffort);
+        // Codex can have a saved model awaiting activation. The provider
+        // reports its applied model, while the roster or transcript owns the draft.
+        if (!state.pending && (piBackend || !pair.model)) controller.confirm(state.current.model, state.current.reasoningEffort);
       }
       if (state.operation?.state === "completed" && state.operation.applied && completedOperation !== state.operation.operationId) {
         completedOperation = state.operation.operationId;
@@ -8498,8 +8525,10 @@
         daybreakState = saved;
         onDaybreakSaved(saved.daybreak);
         notice = enable ? "Daybreak is on for new sends. Queued messages cannot select Daybreak." : "Daybreak is off.";
-      } catch (error) { daybreakState = null; notice = error.message; }
-      finally { saving = false; controller.render(); onBusy(false); }
+      } catch (error) {
+        notice = error.message;
+        if (targetKey() === key) await controller.readDaybreak(client);
+      } finally { saving = false; controller.render(); onBusy(false); }
     });
     providerSave?.addEventListener("click", () => {void controller.applyProvider();});
     controller.refreshProvider = () => {if (dialog.open) void worker.refresh();};
@@ -8605,7 +8634,7 @@
           const label = selected.choices.find(choice => choice.id === selected.providerId)?.label || selected.providerId;
           providerLabel = `${label}${selected.inherited ? " (session default)" : " (worker selection)"}`;
           daybreak = selected.daybreak;
-          showTeamSettings(address, selected.model, selected.reasoningEffort);
+          if (!button.hasAttribute("data-deferred-model")) showTeamSettings(address, selected.model, selected.reasoningEffort);
         } catch (error) {
           if (error.code === "worker_provider_unsupported" || error.status === 501) {
             try {
@@ -8616,7 +8645,11 @@
           try {
             const observed = await target.currentSettings({signal:read.signal});
             daybreak = observed.daybreak;
-            if (current()) showTeamSettings(address, observed.model, observed.reasoningEffort);
+            // The member's roster supplies its saved pair even when a different
+            // model is still applied to the native thread.
+            if (current() && (piBackend || address === "lead" && !button.hasAttribute("data-deferred-model"))) {
+              showTeamSettings(address, observed.model, observed.reasoningEffort);
+            }
           } catch (_) { /* No confirmed settings for this row. */ }
         }
         if (current()) setDaybreakBadge(button.closest("tr")?.querySelector("[data-team-daybreak-badge]"), daybreak);
@@ -8636,7 +8669,7 @@
     const controls = [...allDaybreak.querySelectorAll("button")];
     const observation = body.dataset.sessionObservation;
     const workers = [...document.querySelectorAll("[data-current-team] [data-team-settings]")].map(button => ({
-      address: button.dataset.teamSettings, ready: !button.disabled, thread: button.closest("tr")?.dataset.monitorThread,
+      address: button.dataset.teamSettings, model: button.dataset.model, ready: !button.disabled, thread: button.closest("tr")?.dataset.monitorThread,
     }));
     if (!workers.length) return;
     controls.forEach(button => { button.disabled = true; });
@@ -8645,7 +8678,7 @@
     const failures = [];
     let confirmed = 0;
     try {
-      for (const {address, ready, thread} of workers) {
+      for (const {address, model, ready, thread} of workers) {
         result.textContent = `Updating Daybreak for ${address}…`;
         try {
           if (!ready) throw new Error("Worker is not ready.");
@@ -8653,6 +8686,7 @@
           const target = teamConversation(address, null, `${observation}/${thread}`);
           const current = await target.currentSettings();
           if (!current.model || ![undefined, "on", "off"].includes(current.daybreak)) throw new Error("Worker settings are unavailable.");
+          if (enabled && model && current.model !== model) throw new Error("The saved model has not yet taken effect.");
           let saved = current;
           if ((current.daybreak === "on") !== enabled) {
             saved = await target.settings(undefined, undefined, undefined, enabled);

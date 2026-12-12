@@ -18,6 +18,8 @@ const baseURL = process.argv[2];
       daybreak:address === "lead" ? manualDaybreak : memberDaybreak.get(address), ...(address === "lead" ? serverPair : memberPair), choices:[{id:"pool",label:"Pool"},{id:"openai",label:"Subscription"}]});
     let serverPair = {model: "model-1", reasoningEffort: "medium"};
     let memberPair = {model: "model-1", reasoningEffort: "medium"};
+    let appliedArchitectPair, deferredLeadPair;
+    let rejectDaybreakWrite = false;
     let fixtureTeamHTML = "";
     let threadStatus = "idle";
     let stopped = false;
@@ -45,6 +47,7 @@ const baseURL = process.argv[2];
       const update = route.request().postDataJSON();
       assert.deepEqual(Object.keys(update), ["daybreakEnabled"]);
       daybreakWrites.push(address);
+      if (rejectDaybreakWrite && address === "architect0") return route.fulfill({status:409, json:{error:"Worker is busy"}});
       if (busyReviewer && address === "reviewerwithalongeraddress0") return route.fulfill({status:409, json:{error:"Worker is busy"}});
       const choice = update.daybreakEnabled ? "on" : "off";
       if (address === "lead") manualDaybreak = choice;
@@ -77,6 +80,7 @@ const baseURL = process.argv[2];
         }
         return route.fulfill({json:record.operation});
       }
+      if (address === "architect0" && appliedArchitectPair) return route.fulfill({status:409, json:{error:"Worker settings projection is incomplete"}});
       return route.fulfill({json:providerState(address)});
     });
     await page.route(url => url.pathname === "/api/models" && url.searchParams.get("session") === "example" &&
@@ -129,7 +133,9 @@ const baseURL = process.argv[2];
       if (operation === "details") {
         detailsReads++;
         if (!fixtureTeamHTML) fixtureTeamHTML = await (await page.request.get(baseURL + "/fixture/team")).text();
-        const teamHTML = fixtureTeamHTML + `<span data-version="${detailsVersion}"></span>`;
+        const roster = deferredLeadPair ? fixtureTeamHTML.replace('data-team-settings="lead" data-model="" data-effort=""',
+          `data-team-settings="lead" data-deferred-model data-model="${deferredLeadPair.model}" data-effort="${deferredLeadPair.reasoningEffort}"`) : fixtureTeamHTML;
+        const teamHTML = roster + `<span data-version="${detailsVersion}"></span>`;
         return route.fulfill({json: {repositoriesHTML: "", artifactsHTML: "", teamHTML, ...(stopped ? {interactive:false, recovery:{state:"stopped"}} : {})}});
       }
       if (operation === "team" && route.request().method() === "POST") {
@@ -141,14 +147,14 @@ const baseURL = process.argv[2];
       return route.continue();
     });
     await page.route("**/codex/conversations/example~architect0/settings", async route => {
-      if (route.request().method() === "GET" || "daybreakEnabled" in route.request().postDataJSON()) return workerDaybreakSettings(route, "architect0", memberPair);
+      if (route.request().method() === "GET" || "daybreakEnabled" in route.request().postDataJSON()) return workerDaybreakSettings(route, "architect0", appliedArchitectPair || memberPair);
       saved.push(route.request().postDataJSON());
       if (saved.length < 3) return route.fulfill({status: 409, json: {error: "Fixture save failure"}});
       memberPair = route.request().postDataJSON();
       return route.fulfill({json: memberPair});
     });
     await page.route("**/codex/conversations/example~architect0/thread", route => route.fulfill({json: {threadId: "01a10c52-451d-78b2-a8f9-63da636e13fd", status: "active", ...memberPair, entries: []}}));
-    await page.route("**/codex/conversations/example/thread", route => route.fulfill({json: {threadId: "thread-1", status: threadStatus, ...serverPair, entries: []}}));
+    await page.route("**/codex/conversations/example/thread", route => route.fulfill({json: {threadId: "thread-1", status: threadStatus, ...(deferredLeadPair || serverPair), entries: []}}));
     await page.route("**/codex/conversations/example/settings", route => {
       if (route.request().method() === "GET" || "daybreakEnabled" in route.request().postDataJSON()) return workerDaybreakSettings(route, "lead", serverPair);
       serverPair = route.request().postDataJSON(); savedSettings.push(serverPair);
@@ -296,6 +302,47 @@ const baseURL = process.argv[2];
     assert.deepEqual(daybreakWrites, ["lead", "reviewerwithalongeraddress0", "reviewerwithalongeraddress0", "architect0"]);
     assert.equal(manualDaybreak, undefined);
     bulkAction = false;
+    // A retained member can have a different model saved for its next turn.
+    appliedArchitectPair = {model:"model-2", reasoningEffort:"high"};
+    memberDaybreak.set("architect0", "on");
+    await page.evaluate(() => dispatchEvent(new Event("focus")));
+    await expect(badge("architect0")).toBeVisible();
+    await expect(row.locator("[data-team-settings-summary]")).toHaveText("model-1 · medium");
+    await allOn.click();
+    await expect(result).toContainText("architect0: The saved model has not yet taken effect.");
+    await row.getByRole("button", {name:"Edit architect0 settings"}).click();
+    const memberToggle = page.locator("#team-daybreak");
+    await expect(page.locator("#team-model")).toHaveValue("model-1");
+    await expect(page.locator("#team-daybreak-help")).toHaveText("The saved model has not yet taken effect.");
+    await expect(memberToggle).toHaveText("Disable Daybreak");
+    rejectDaybreakWrite = true;
+    await memberToggle.click();
+    await expect(page.locator("#team-settings-status")).toContainText("Worker is busy");
+    await expect(memberToggle).toBeEnabled();
+    rejectDaybreakWrite = false;
+    await memberToggle.click();
+    await expect(memberToggle).toHaveText("Enable Daybreak");
+    await expect(memberToggle).toBeDisabled();
+    await expect(badge("architect0")).toBeHidden();
+    await page.locator("#team-settings-close").click();
+    appliedArchitectPair = undefined;
+    deferredLeadPair = {model:serverPair.model === "model-1" ? "model-2" : "model-1", reasoningEffort:"high"};
+    manualDaybreak = "on";
+    detailsVersion++;
+    await page.evaluate(() => dispatchEvent(new Event("focus")));
+    const leadEdit = page.getByRole("button", {name:"Edit lead settings", exact:true});
+    await expect(leadEdit).toHaveAttribute("data-model", deferredLeadPair.model);
+    await allOn.click();
+    await expect(result).toContainText("lead: The saved model has not yet taken effect.");
+    await leadEdit.click();
+    await expect(page.locator("#team-model")).toHaveValue(deferredLeadPair.model);
+    await expect(page.locator("#team-daybreak-help")).toHaveText("The saved model has not yet taken effect.");
+    await expect(memberToggle).toBeEnabled();
+    await page.locator("#team-settings-close").click();
+    await allOff.click();
+    await expect(result).toHaveText("Daybreak off for 3 of 3 workers.");
+    deferredLeadPair = undefined;
+    detailsVersion++;
     const checkTeamLayout = async () => {
       const layout = await page.evaluate(() => {
         const table = document.querySelector("#team .team-table");
@@ -363,6 +410,8 @@ const baseURL = process.argv[2];
     await page.locator(".removed-members summary").click();
     await checkTeamLayout();
     await page.getByRole("button", {name: "Edit architect0 settings"}).click();
+    await expect(page.locator("#team-daybreak")).toBeDisabled();
+    await expect(page.locator("#team-daybreak-help")).toHaveText("Daybreak is unavailable for this provider and model.");
     const workerProvider = page.locator("#team-provider");
     await expect(workerProvider).toBeEnabled(); await expect(workerProvider).toHaveValue("");
     await expect(page.locator("#team-provider-confirmed")).toContainText("Pool (session default)");

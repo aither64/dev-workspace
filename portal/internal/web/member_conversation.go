@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"errors"
+	"fmt"
 	"regexp"
 	"strings"
 
@@ -219,12 +220,36 @@ func (client memberConversationClient) StartQueue(ctx context.Context, threadID,
 	return starter.StartQueueWithPolicy(ctx, threadID, queuedID, policy)
 }
 
+// A retained worker can have a model queued for its next activation. Native
+// entitlement checks apply to the model currently loaded on the thread.
+func (s *Server) checkDaybreakModel(ctx context.Context, threadID, savedModel string) error {
+	reader, ok := s.config.Codex.(interface {
+		ReadThreadSettings(context.Context, string) (codex.ThreadSettings, error)
+	})
+	if !ok {
+		return errors.New("worker settings are unavailable")
+	}
+	current, err := reader.ReadThreadSettings(ctx, threadID)
+	if err != nil {
+		return err
+	}
+	if current.Model != savedModel {
+		return fmt.Errorf("%w: the saved model has not yet taken effect", codex.ErrAccessProgramUnavailable)
+	}
+	return nil
+}
+
 func (client memberConversationClient) UpdateThreadSettings(ctx context.Context, threadID string, update codex.ThreadSettingsUpdate) (codex.ThreadSettings, error) {
 	member, err := client.member()
 	if err != nil || threadID != client.threadID {
 		return codex.ThreadSettings{}, errors.New("team member is unavailable")
 	}
 	if update.DaybreakEnabled != nil && update.Model == nil && update.ReasoningEffort == nil && update.CollaborationMode == nil {
+		if *update.DaybreakEnabled {
+			if err := client.server.checkDaybreakModel(ctx, threadID, member.Model); err != nil {
+				return codex.ThreadSettings{}, err
+			}
+		}
 		return client.Client.UpdateThreadSettings(ctx, threadID, update)
 	}
 	model, effort := member.Model, member.Effort

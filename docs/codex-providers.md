@@ -53,7 +53,10 @@ the saved request.
 Open the worker's model and reasoning settings. Select and save a specific
 model advertised by the provider. When the account and model support Daybreak,
 choose **Enable Daybreak**. This saves the preference for that worker and keeps
-its model and reasoning effort. Use **Disable Daybreak** to turn it off.
+its model and reasoning effort. An idle worker can save this setting before
+its next activation. Changing Daybreak does not start a turn. If you saved a
+different model, wait until that model takes effect before enabling Daybreak.
+You can still choose **Disable Daybreak** while a model change is pending.
 
 A **Daybreak** badge appears beside the worker in the conversation and on
 the **Team** tab when Daybreak is on. To change the lead and all current

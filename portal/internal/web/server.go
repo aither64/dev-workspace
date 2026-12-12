@@ -1611,6 +1611,7 @@ func (s *Server) sessionPage(w http.ResponseWriter, r *http.Request, slug string
 			}
 			data.RemovedMembers = removedTeamMembers(roster)
 		}
+		s.setDeferredLeadSettings(&data)
 		data.TeamCount = teamCount(data.DirectTeam, data.TeamStatusError)
 		data.TeamRoles = teamRoles(data.TeamPresets)
 		data.TeamRoleDefaults = s.roleDefaults(data.DirectTeam, data.TeamRoles)
@@ -1803,6 +1804,7 @@ func (s *Server) sessionDetails(w http.ResponseWriter, r *http.Request, summary 
 				}
 			}
 		}
+		s.setDeferredLeadSettings(&data)
 		data.TeamCount = teamCount(data.DirectTeam, data.TeamStatusError)
 		data.TeamRoles = teamRoles(data.TeamPresets)
 		data.TeamRoleDefaults = s.roleDefaults(data.DirectTeam, data.TeamRoles)
@@ -4784,8 +4786,9 @@ func (s *Server) resolveConversationOnce(
 		goals = s.codexGoalOperations(slug, summary.Codex.ThreadID, threadID, interactive && !held, capabilities.Interrupt)
 		capabilities.GoalRead, capabilities.GoalWrite = goals.GoalRead != nil, goals.GoalWrite != nil
 	}
+	// Reading the saved metadata does not load or activate the thread.
 	var currentSettings func(context.Context) (codex.ThreadSettings, error)
-	if interactive && !held {
+	if capabilities.Settings {
 		if reader, ok := s.config.Codex.(interface {
 			ReadThreadSettings(context.Context, string) (codex.ThreadSettings, error)
 		}); ok {
