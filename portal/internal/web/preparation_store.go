@@ -798,6 +798,13 @@ func (s *Server) publishOrdinaryPreparation(record *sessionPreparation) error {
 }
 
 func (s *Server) savePreparationMetadataLocked(record sessionPreparation) error {
+	return s.savePreparationMetadataLockedContext(context.Background(), record)
+}
+
+func (s *Server) savePreparationMetadataLockedContext(ctx context.Context, record sessionPreparation) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := s.confirmPreparationMetadataLocked(record.RequestID); err != nil {
 		return err
 	}
@@ -834,6 +841,9 @@ func (s *Server) savePreparationMetadataLocked(record sessionPreparation) error 
 		}
 		path = s.preparationPath(record.RequestID, false)
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	directory := filepath.Dir(path)
 	if err := os.MkdirAll(directory, 0700); err != nil {
 		return err
@@ -861,6 +871,9 @@ func (s *Server) savePreparationMetadataLocked(record sessionPreparation) error 
 	publish := os.Rename
 	if first {
 		publish = os.Link
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if err := publish(file.Name(), path); err != nil {
 		return err

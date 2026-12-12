@@ -48,8 +48,15 @@ func (s *Server) executeManagedNew(ctx context.Context, id string, input prepara
 		return status, err
 	}
 
-	// No preparation/destination lock remains. The tracked driver takes its
-	// own admission and sees only the one-use grant of a fresh publication.
+	if progress, err := s.runAcceptedManagedNew(ctx, record, runtime, grant); err != nil {
+		status := managedNewStatus(record, "paused", err)
+		status.Detail = string(progress.Phase)
+		return status, err
+	}
+	return s.inspectManagedNew(ctx, id, record.ReceiptID, runtime)
+}
+
+func (s *Server) runAcceptedManagedNew(ctx context.Context, record sessionPreparation, runtime snajpagentNewRuntime, grant *snajpagentProvisionGrant) (sessionlaunch.Progress, error) {
 	runtime.provision = grant
 	runtime.Render = func(ctx context.Context, receipt snajpagentCreationReceipt) (string, error) {
 		if !receipt.sameRequest(record.managedReceipt()) {
@@ -57,12 +64,7 @@ func (s *Server) executeManagedNew(ctx context.Context, id string, input prepara
 		}
 		return s.readManagedNewWire(ctx, record)
 	}
-	if progress, err := s.runTrackedSnajpagentNew(ctx, record.managedReceipt(), runtime); err != nil {
-		status := managedNewStatus(record, "paused", err)
-		status.Detail = string(progress.Phase)
-		return status, err
-	}
-	return s.inspectManagedNew(ctx, id, record.ReceiptID, runtime)
+	return s.runTrackedSnajpagentNew(ctx, record.managedReceipt(), runtime)
 }
 
 func managedNewStatus(record sessionPreparation, state string, err error) preparationStatus {
@@ -87,18 +89,42 @@ func (s *Server) managedNewRuntimeScope(runtime snajpagentNewRuntime) (app, stat
 	return runtime.AppStorePath, runtime.HostStateRoot
 }
 
+type managedNewHandoffOptions struct {
+	checkRead func(context.Context, *os.File) error
+	confirm   bool
+	retryID   string
+	accept    func(sessionPreparation, *snajpagentProvisionGrant) error
+	discovery *managedNewDiscovery
+}
+
+var errManagedNewNeedsDiscovery = errors.New("managed New requires model discovery")
+
+// Discovery is local to one exact submitted body, across the two locked
+// handoff decisions. The first receipt is a projection, never a reservation.
+type managedNewDiscovery struct {
+	receipt snajpagentCreationReceipt
+	config  providerconfig.Config
+	err     error
+}
+
 func (s *Server) handoffManagedNew(ctx context.Context, id string, input preparationInput, runtime snajpagentNewRuntime) (sessionPreparation, *snajpagentProvisionGrant, error) {
+	transition, unlock, err := s.acquireSnajpagentCreationTransition(ctx)
+	if err != nil {
+		return sessionPreparation{}, nil, err
+	}
+	defer unlock()
+	return s.handoffManagedNewLocked(ctx, transition, id, input, runtime, managedNewHandoffOptions{})
+}
+
+// The caller owns transition SH. Register any worker under operationMu and
+// let its caller release the preparation locks before starting it.
+func (s *Server) handoffManagedNewLocked(ctx context.Context, transition *os.File, id string, input preparationInput, runtime snajpagentNewRuntime, options managedNewHandoffOptions) (record sessionPreparation, grant *snajpagentProvisionGrant, resultErr error) {
 	var zero sessionPreparation
 	wire, plain := managedNewPlainText(input)
 	slug, err := creationDestination(input.CustomName, input.Date)
-	if err != nil || !plain || !validPreparationID(id) || runtime.managedPolicy == nil {
+	if err != nil || !plain || !validPreparationID(id) || s.requireCreationWriter() != nil {
 		return zero, nil, sessionlaunch.ErrHeld
 	}
-	transition, unlock, err := s.acquireSnajpagentCreationTransition(ctx)
-	if err != nil {
-		return zero, nil, err
-	}
-	defer unlock()
 	if err := s.uploadCreationMu.Lock(ctx); err != nil {
 		return zero, nil, err
 	}
@@ -108,39 +134,93 @@ func (s *Server) handoffManagedNew(ctx context.Context, id string, input prepara
 	if s.closing {
 		return zero, nil, sessionlaunch.ErrHeld
 	}
-	creation, err := session.LockCreation(s.config.AuthorityDir, slug)
-	if err != nil {
+	work := s.preparationWork[id]
+	active := options.checkRead != nil && work.dispatched && !work.stopped
+	redeciding := options.checkRead != nil && options.confirm && options.discovery != nil && options.discovery.receipt.ReceiptID != ""
+	var winner *snajpagentProvisionGrant
+	if active {
+		if !redeciding || work.managedProvision == nil {
+			return zero, nil, sessionlaunch.ErrHeld
+		}
+		grant := work.managedProvision
+		grant.handoffMu.Lock()
+		if grant.handoffActive {
+			winner = grant
+			defer grant.handoffMu.Unlock()
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, 200*time.Millisecond)
+			defer cancel()
+		} else {
+			grant.handoffMu.Unlock()
+		}
+	}
+	if winner == nil {
+		creation, err := session.LockCreation(s.config.AuthorityDir, slug)
+		if err != nil {
+			return zero, nil, err
+		}
+		defer creation.Close()
+		var destination *session.RuntimeLock
+		if options.checkRead != nil {
+			destination, err = session.LockRuntimeExclusive(s.config.AuthorityDir, slug)
+		} else {
+			destination, err = session.LockRuntimeExclusiveContext(ctx, s.config.AuthorityDir, slug)
+		}
+		if err != nil {
+			return zero, nil, err
+		}
+		defer destination.Close()
+	}
+	if options.accept != nil && !active {
+		defer func() {
+			if resultErr != nil {
+				return
+			}
+			// A confirmed handoff belongs to the server even when the
+			// client goes away before reading the acknowledgment.
+			if options.checkRead != nil {
+				if err := options.checkRead(s.operationContext, transition); err != nil {
+					resultErr = err
+					return
+				}
+			}
+			resultErr = options.accept(record, grant)
+		}()
+	}
+	if err := s.requireSnajpagentRetainedAuthority(ctx, transition); err != nil {
 		return zero, nil, err
 	}
-	defer creation.Close()
-	destination, err := session.LockRuntimeExclusiveContext(ctx, s.config.AuthorityDir, slug)
-	if err != nil {
-		return zero, nil, err
+	if options.checkRead != nil {
+		if err := options.checkRead(ctx, transition); err != nil {
+			return zero, nil, err
+		}
 	}
-	defer destination.Close()
-	if err := s.requireRegisteredWorkspace(ctx, transition); err != nil {
-		return zero, nil, err
-	}
-	if err := s.requireCurrentHostProfile(); err != nil {
-		return zero, nil, err
-	}
-	if err := s.requireMaintenanceAdmission(); err != nil {
-		return zero, nil, err
+	if runtime.installedWeb && runtime.managedPolicy != nil {
+		policy := runtime.managedPolicy
+		runtime.managedPolicy = func(ctx context.Context, receipt snajpagentCreationReceipt) error {
+			if err := s.snajpagentWebRead(ctx, transition, false); err != nil {
+				return err
+			}
+			return policy(ctx, receipt)
+		}
 	}
 	app, state := s.managedNewRuntimeScope(runtime)
-	if selected, err := filepath.EvalSymlinks(s.config.HostProfile); err != nil || selected != app || app != s.config.PackageRoot {
+	if app != s.config.PackageRoot {
 		return zero, nil, sessionlaunch.ErrHeld
 	}
 	digest := versionedPreparationDigest(input, managedNewPreparationSchema)
-	record, err := s.readManagedPreparation(id)
+	record, err = s.readManagedPreparation(id)
 	if errors.Is(err, os.ErrNotExist) {
+		if active || options.retryID != "" || runtime.managedPolicy == nil {
+			return zero, nil, sessionlaunch.ErrHeld
+		}
 		now := time.Now().UTC().Format(time.RFC3339Nano)
 		return s.publishManagedNewLocked(ctx, transition, sessionPreparation{
 			Schema: managedNewPreparationSchema, InputVersion: managedNewPreparationSchema, Workspace: s.config.Workspace,
 			RequestID: id, InputDigest: digest, Attempt: 1, State: "running", Phase: "reserving", StartedAt: now, UpdatedAt: now,
 			Base: input.CustomName, NamingOutcome: "custom", Slug: slug, Snapshot: &preparationSnapshot{Input: input, Goal: wire},
 			Managed: &managedNewReservation{WorkspaceName: s.config.WorkspaceName, Package: app, HostStateRoot: state},
-		}, runtime)
+		}, runtime, options.discovery)
 	}
 	if err != nil {
 		return zero, nil, err
@@ -148,7 +228,18 @@ func (s *Server) handoffManagedNew(ctx context.Context, id string, input prepara
 	if record.Slug != slug || record.InputDigest != digest || record.Managed.Package != app || record.Managed.HostStateRoot != state {
 		return zero, nil, sessionlaunch.ErrConflict
 	}
-	s.preparations[id] = record
+	if options.checkRead != nil && record.Managed.Profile != providerconfig.Gateway {
+		return record, nil, sessionlaunch.ErrConflict
+	}
+	if options.retryID != "" && (record.State != "handed_off" || record.ReceiptID != options.retryID) {
+		return record, nil, sessionlaunch.ErrConflict
+	}
+	if (redeciding && record.State != "handed_off") || (active && record.Attempt != work.attempt) {
+		return zero, nil, sessionlaunch.ErrHeld
+	}
+	if !redeciding {
+		s.preparations[id] = record
+	}
 	receipt := record.managedReceipt()
 	if err := s.requireSnajpagentCreationAdmission(ctx, transition, receipt); err != nil {
 		return record, nil, err
@@ -172,13 +263,118 @@ func (s *Server) handoffManagedNew(ctx context.Context, id string, input prepara
 		// carry no authority to write runtime config or register its GC root.
 		return record, nil, err
 	}
+	runtime.AppStorePath, runtime.HostStateRoot = app, state
+	spec := newSnajpagentLaunchSpec(receipt, runtime)
+	controller := &sessionlaunch.Controller{
+		Bindings: session.BackendBindingStore{Root: s.config.UserStateRoot, Workspace: s.config.Workspace},
+	}
+	progress, _, issuance, err := s.inspectSnajpagentNewInput(controller, spec, receipt)
+	if err != nil {
+		return record, nil, err
+	}
+	if record.State != "handed_off" && (issuance != nil || snajpagentMayHaveWorker(progress.Phase)) {
+		return record, nil, sessionlaunch.ErrHeld
+	}
+	if options.retryID != "" && progress.Phase == sessionlaunch.Ready && !snajpagentReadyTrackingPending(receipt, progress, issuance) {
+		return record, nil, sessionlaunch.ErrConflict
+	}
+	if options.checkRead != nil {
+		if err := options.checkRead(ctx, transition); err != nil {
+			return record, nil, err
+		}
+	}
+	if options.confirm && record.State == "handed_off" {
+		if redeciding {
+			if err := s.confirmManagedNewPublication(ctx, record, work.managedProvision); err != nil {
+				return zero, nil, err
+			}
+			if err := s.requireSnajpagentCreationAdmission(ctx, transition, receipt); err != nil {
+				return zero, nil, err
+			}
+			if err := options.checkRead(ctx, transition); err != nil {
+				return zero, nil, err
+			}
+		}
+		return record, nil, nil
+	}
+	if issuance != nil {
+		return record, nil, nil
+	}
+	if err := s.requireSnajpagentUnissuedWorker(receipt, progress); err != nil {
+		return record, nil, err
+	}
+	if runtime.managedPolicy == nil {
+		return record, nil, sessionlaunch.ErrHeld
+	}
+	admit := func(ctx context.Context) error {
+		if err := s.requireSnajpagentCreationAdmission(ctx, transition, receipt); err != nil {
+			return err
+		}
+		if runtime.retainedPolicy != nil {
+			return runtime.retainedPolicy(ctx, transition)
+		}
+		return nil
+	}
+	if err := s.requireSnajpagentNewAction(ctx, receipt, runtime.managedPolicy, admit); err != nil {
+		return record, nil, err
+	}
 	if record.State != "handed_off" {
 		if err := syncPreparationDirectory(s.creationDirectory()); err != nil {
 			return record, nil, err
 		}
-		record, err = s.finishManagedNewHandoffLocked(record)
+		if err := s.requireSnajpagentNewAction(ctx, receipt, runtime.managedPolicy, admit); err != nil {
+			return record, nil, err
+		}
+		record, err = s.finishManagedNewHandoffLocked(ctx, record)
 	}
 	return record, nil, err
+}
+
+// Confirm the exact original handoff under the publisher's metadata lock.
+// The caller either holds destination exclusion or the live local worker's
+// witness for that same exclusion. This path never adopts or repairs state.
+func (s *Server) confirmManagedNewPublication(ctx context.Context, record sessionPreparation, winner *snajpagentProvisionGrant) error {
+	if s.preparationUnconfirmed[record.RequestID] != "" {
+		return sessionlaunch.ErrHeld
+	}
+	want, err := record.managedReceipt().encode()
+	if err != nil {
+		return err
+	}
+	if winner != nil && (winner.server != s || winner.receiptSHA != planDigest(string(want))) {
+		return sessionlaunch.ErrConflict
+	}
+	digest := preparationDigest(record)
+	return s.withExistingCreationMetadataContext(ctx, func() error {
+		current, path, err := s.readPreparationUUID(record.RequestID)
+		if err != nil {
+			return err
+		}
+		if path == "" || preparationDigest(current) != digest {
+			return sessionlaunch.ErrHeld
+		}
+		_, raw, err := s.readSnajpagentCreationReceipt(record.Slug)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(raw, want) {
+			return sessionlaunch.ErrConflict
+		}
+		if err := s.confirmObservedPreparation(filepath.Dir(path)); err != nil {
+			return err
+		}
+		return s.syncPreparationDirectory(s.creationDirectory())
+	})
+}
+
+// A committed original input permits only completion of its existing
+// creating tracking. Missing or already ready tracking offers no HTTP Retry.
+func snajpagentReadyTrackingPending(receipt snajpagentCreationReceipt, progress sessionlaunch.Progress, issuance *snajpagentInitialInputIssuance) bool {
+	if issuance == nil || proveSnajpagentReadyInput(receipt, progress, *issuance) != nil {
+		return false
+	}
+	summary, err := session.FindSnajpagentTracking(receipt.Workspace, receipt.Request.Slug)
+	return err == nil && matchesSnajpagentTracking(summary, receipt, "prepare")
 }
 
 func (s *Server) readManagedPreparation(id string) (sessionPreparation, error) {
@@ -199,7 +395,7 @@ func (s *Server) readManagedPreparation(id string) (sessionPreparation, error) {
 	return record, nil
 }
 
-func (s *Server) publishManagedNewLocked(ctx context.Context, transition *os.File, record sessionPreparation, runtime snajpagentNewRuntime) (sessionPreparation, *snajpagentProvisionGrant, error) {
+func (s *Server) publishManagedNewLocked(ctx context.Context, transition *os.File, record sessionPreparation, runtime snajpagentNewRuntime, discovery *managedNewDiscovery) (sessionPreparation, *snajpagentProvisionGrant, error) {
 	var zero sessionPreparation
 	id, slug := record.RequestID, record.Slug
 	pending, err := s.scanCreationReservations(ctx)
@@ -225,25 +421,64 @@ func (s *Server) publishManagedNewLocked(ctx context.Context, transition *os.Fil
 		return zero, nil, err
 	}
 	record.Epoch = occupancy.Epoch
-	if err := s.freezeManagedPreparation(ctx, &record, runtime.Provider); err != nil {
+	if runtime.installedWeb {
+		// Check the borrowed transition and exact installed action before
+		// reading the provider selection that will become the frozen config.
+		capability := s.snajpagentWebCapability()
+		if capability == nil || capability.gateway != record.Snapshot.Input.Provider {
+			return zero, nil, sessionlaunch.ErrHeld
+		}
+		if err := s.snajpagentWebRead(ctx, transition, false); err != nil {
+			return zero, nil, err
+		}
+	}
+	config, err := s.freezeManagedPreparation(ctx, &record, runtime.Provider)
+	if err != nil {
 		return zero, nil, err
 	}
 	receipt := record.managedReceipt()
-	if err := s.requireSnajpagentCreationAdmission(ctx, transition, receipt); err != nil {
-		return zero, nil, err
+	admit := func(ctx context.Context) error {
+		if err := s.requireSnajpagentCreationAdmission(ctx, transition, receipt); err != nil {
+			return err
+		}
+		if runtime.retainedPolicy != nil {
+			return runtime.retainedPolicy(ctx, transition)
+		}
+		return nil
 	}
-	if err := runtime.managedPolicy(ctx, receipt); err != nil {
-		return zero, nil, errors.Join(sessionlaunch.ErrHeld, err)
+	if err := s.requireSnajpagentNewAction(ctx, receipt, runtime.managedPolicy, admit); err != nil {
+		return zero, nil, err
 	}
 	// The managed claim is text-only. Prove normalization and finish
 	// provider admission before the paired metadata publication.
 	if _, err := s.readManagedNewWire(ctx, record); err != nil {
 		return zero, nil, err
 	}
-	if err := s.requireSnajpagentFirstReceiptAdmission(ctx, transition, receipt); err != nil {
+	if discovery == nil {
+		if err := s.requireSnajpagentFirstReceiptAdmission(ctx, transition, receipt, runtime.managedPolicy); err != nil {
+			return zero, nil, err
+		}
+	} else {
+		check := s.snajpagentFirstReceiptCheck(transition, receipt, runtime.managedPolicy)
+		if err := check(ctx); err != nil {
+			return zero, nil, err
+		}
+		if discovery.receipt.ReceiptID == "" {
+			discovery.receipt, discovery.config = receipt, config
+			return zero, nil, errManagedNewNeedsDiscovery
+		}
+		if discovery.err != nil {
+			return zero, nil, discovery.err
+		}
+		if discovery.config != config || discovery.receipt.DeletionHistorySHA256 != receipt.DeletionHistorySHA256 ||
+			discovery.receipt.Request.PreparationDigest != receipt.Request.PreparationDigest {
+			return zero, nil, sessionlaunch.ErrConflict
+		}
+	}
+	if err := s.requireSnajpagentNewAction(ctx, receipt, runtime.managedPolicy, admit); err != nil {
 		return zero, nil, err
 	}
-	if err := s.publishManagedPreparation(record); err != nil {
+	if err := s.publishManagedPreparation(ctx, record); err != nil {
 		if errors.Is(err, os.ErrExist) {
 			return zero, nil, sessionlaunch.ErrConflict
 		}
@@ -256,7 +491,7 @@ func (s *Server) publishManagedNewLocked(ctx context.Context, transition *os.Fil
 	if err := s.checkManagedNewReceipt(record); err != nil {
 		return record, nil, err
 	}
-	if err := s.requireSnajpagentCreationAdmission(ctx, transition, receipt); err != nil {
+	if err := s.requireSnajpagentNewAction(ctx, receipt, runtime.managedPolicy, admit); err != nil {
 		return record, nil, err
 	}
 	frozen, err := receipt.encode()
@@ -265,14 +500,14 @@ func (s *Server) publishManagedNewLocked(ctx context.Context, transition *os.Fil
 	}
 	grant := &snajpagentProvisionGrant{server: s, receiptSHA: planDigest(string(frozen))}
 
-	record, err = s.finishManagedNewHandoffLocked(record)
+	record, err = s.finishManagedNewHandoffLocked(ctx, record)
 	if err != nil {
 		return record, nil, err
 	}
 	return record, grant, nil
 }
 
-func (s *Server) freezeManagedPreparation(ctx context.Context, record *sessionPreparation, config providerconfig.Config) error {
+func (s *Server) freezeManagedPreparation(ctx context.Context, record *sessionPreparation, config providerconfig.Config) (providerconfig.Config, error) {
 	input := record.Snapshot.Input
 	profile := providerconfig.Gateway
 	if input.Provider == "openai" {
@@ -280,32 +515,32 @@ func (s *Server) freezeManagedPreparation(ctx context.Context, record *sessionPr
 	}
 	if installed := s.config.SnajpagentNew; installed != nil {
 		if installed.CheckAuthority == nil || installed.CheckAuthority(ctx) != nil {
-			return sessionlaunch.ErrHeld
+			return config, sessionlaunch.ErrHeld
 		}
 		var err error
-		config, err = s.authorizeInstalledSnajpagentSelection(ctx, snajpagentNewRequest{
+		config, err = s.installedSnajpagentSelection(snajpagentNewRequest{
 			HostProvider: input.Provider, Profile: profile, Model: input.Model.Value, Effort: input.Effort.Value,
 		})
 		if err != nil {
-			return err
+			return config, err
 		}
 	}
 	if config.Primary != (providerconfig.Selection{Profile: profile, Model: providerconfig.Model{ID: input.Model.Value, Effort: input.Effort.Value}}) || config.Fallback != nil {
-		return sessionlaunch.ErrHeld
+		return config, sessionlaunch.ErrHeld
 	}
 	prepared, err := providerconfig.Prepare(config)
 	if err != nil {
-		return err
+		return config, err
 	}
 	var random [112]byte
 	if _, err := rand.Read(random[:]); err != nil {
-		return err
+		return config, err
 	}
 	var nativeRequests [3]string
 	for i := range nativeRequests {
 		generated, err := uuid.NewRandom()
 		if err != nil {
-			return err
+			return config, err
 		}
 		nativeRequests[i] = generated.String()
 	}
@@ -316,14 +551,14 @@ func (s *Server) freezeManagedPreparation(ctx context.Context, record *sessionPr
 		HostInstanceID: nativeRequests[0], HostRequestID: nativeRequests[1], WorkerRequestID: nativeRequests[2], ConfigDigest: planDigest(string(prepared.INI)),
 	}
 	record.SnapshotDigest = preparationDigest(record.Snapshot)
-	return validatePreparation(*record, s.config.Workspace)
+	return config, validatePreparation(*record, s.config.Workspace)
 }
 
 // Keep both first links under their existing metadata flock. A clean
 // capacity loss reserves neither UUID nor destination. Interruption after
 // the first link leaves the original reservation in its ordinary held state.
-func (s *Server) publishManagedPreparation(record sessionPreparation) error {
-	return s.withCreationMetadata(func() error {
+func (s *Server) publishManagedPreparation(ctx context.Context, record sessionPreparation) error {
+	return s.withExistingCreationMetadataContext(ctx, func() error {
 		_, path, err := s.readPreparationUUID(record.RequestID)
 		if err != nil {
 			return err
@@ -341,7 +576,7 @@ func (s *Server) publishManagedPreparation(record sessionPreparation) error {
 		if err := s.requireSnajpagentReceiptSlotLocked(record.Slug); err != nil {
 			return err
 		}
-		if err := s.savePreparationMetadataLocked(record); err != nil {
+		if err := s.savePreparationMetadataLockedContext(ctx, record); err != nil {
 			return err
 		}
 		return s.linkSnajpagentCreationReceiptLocked(record.Slug, data)
@@ -372,10 +607,13 @@ func (s *Server) checkManagedNewReceipt(record sessionPreparation) error {
 	return nil
 }
 
-func (s *Server) finishManagedNewHandoffLocked(record sessionPreparation) (sessionPreparation, error) {
+func (s *Server) finishManagedNewHandoffLocked(ctx context.Context, record sessionPreparation) (sessionPreparation, error) {
 	record.State, record.Phase = "handed_off", "initializing"
 	record.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
-	return record, s.savePreparation(record)
+	if s.foreignPreparations[record.RequestID] {
+		return record, creationIdentityHeld
+	}
+	return record, s.withExistingCreationMetadataContext(ctx, func() error { return s.savePreparationMetadataLockedContext(ctx, record) })
 }
 
 // Status never repairs evidence or contacts host/native processes. Its Ready
@@ -386,10 +624,11 @@ func (s *Server) inspectManagedNew(ctx context.Context, id, receiptID string, ru
 		return preparationStatus{}, err
 	}
 	defer unlock()
-	if err := s.requireRegisteredWorkspace(ctx, transition); err != nil {
-		return preparationStatus{}, err
-	}
-	if err := s.requireCurrentHostProfile(); err != nil {
+	return s.inspectManagedNewLocked(ctx, transition, id, receiptID, runtime)
+}
+
+func (s *Server) inspectManagedNewLocked(ctx context.Context, transition *os.File, id, receiptID string, runtime snajpagentNewRuntime) (preparationStatus, error) {
+	if err := s.requireSnajpagentRetainedAuthority(ctx, transition); err != nil {
 		return preparationStatus{}, err
 	}
 	record, err := s.readManagedPreparation(id)
@@ -440,6 +679,9 @@ func (s *Server) inspectManagedNew(ctx context.Context, id, receiptID string, ru
 	}
 	if err != nil || !matchesSnajpagentTracking(summary, receipt, "ready") {
 		return managedNewStatus(record, "paused", sessionlaunch.ErrConflict), sessionlaunch.ErrConflict
+	}
+	if err := s.requireSnajpagentCreationAdmission(ctx, transition, receipt); err != nil {
+		return managedNewStatus(record, "paused", err), err
 	}
 	return managedNewStatus(record, "ready", nil), nil
 }

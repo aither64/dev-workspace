@@ -1,8 +1,8 @@
 # Session preparation requests
 
 New-session callers can submit a canonical random version-4 UUID in
-`clientRequestId` with `POST /sessions`. Callers may omit the short `name`
-on this path.
+`clientRequestId` with `POST /sessions`. Codex and Pi callers may omit the
+short `name` on this path.
 The server saves the accepted request before asynchronous naming and ordinary
 session initialization. Codex requests with an explicit name and no ID retain
 their existing behavior. Forks, plan sessions and CLI name syntax are unchanged.
@@ -105,6 +105,12 @@ Existing forward-only package recovery rules remain unchanged.
 
 ## Admission and replay
 
+To offer snajpagent for text requests, configure the workspace gateway and
+[enable the gateway declaration](snajpagent-runtime-host.md#changing-the-gateway-declaration).
+Turning off this option blocks new requests. With the compatible reader and
+original worker still available, the portal can show protected history and
+check whether the worker accepted the first input.
+
 The frozen input contains the original UTF-8 prompt, ordered attachment IDs,
 upload scope, date, normalized custom name, submitted team/model values and
 their presence, provider selection, and an exact resolved team preset. Presets include member and
@@ -118,25 +124,37 @@ An interrupted fork keeps its journal until recovery confirms the effective
 settings on its idle root. Active work, an unexpected terminal process or a
 settings-update failure leaves that journal available for retry.
 
-A versioned input digest binds the request ID. Repeating the same ID and input
-returns the original operation before consulting current catalog or upload
-state. Changing prompt whitespace, attachment order, scope, date or settings
+A versioned input digest binds the request ID. When the portal can confirm a
+saved request, it returns the original operation for the same ID and input
+without consulting the current catalog or upload state.
+Changing prompt whitespace, attachment order, scope, date or settings
 returns a conflict. Different IDs are separate requests even with equal prompt
 text.
 Repeating POST does not retry a failed operation.
 
 JSON acceptance is HTTP 202 with `requestId`, `receiptId`, `attempt`, `url`,
-state, phase, timestamps, `preparationAttempt` and `initialRequest`. Form callers receive a 303 to
-`/creations/<request-id>/`. The initial request is the raw textual prompt,
-independent of attachment-expanded text sent to the session. The preparation
-page renders it before browser scripts load.
+state, phase, timestamps and `preparationAttempt`. Form callers receive a 303 to
+`/creations/<request-id>/`. For Codex and Pi, the confirmation includes the
+raw prompt as `initialRequest`, before any attachment expansion. The
+preparation page renders it before browser scripts load.
 
-`GET /api/session-creations/<request-id>` returns current progress and, after
-exact receipt installation, a server-generated `canonicalUrl` and final slug.
+For snajpagent, the confirmation and progress page omit the request text.
+Keep the receipt ID from the confirmation and send it in
+`X-Workspace-Preparation-Receipt` when reading progress. If the portal may
+have sent the first input, Retry checks the original worker for its receipt.
+If the result is still unknown, the request stays paused. If the portal has
+already verified the input and only the tracking update is missing, Retry
+finishes that update. It never sends the input again.
+
+`GET /api/session-creations/<request-id>` returns current progress. For Codex
+and Pi, it includes the final slug and a server-generated `canonicalUrl`
+after the portal installs the exact receipt. For snajpagent, both fields
+appear only when the original session is ready to open.
 `POST /api/session-creations/<request-id>/retry` requires the current
-`receiptId` and `attempt`; stale offers conflict. Before handoff a retry starts
-a new preparation attempt, or resumes an attempt already published but not
-launched. Retrying a ready session returns 202 without restarting work.
+`receiptId` and `attempt`; stale offers conflict. Before handoff, a Codex or
+Pi retry starts a new preparation attempt or resumes one that was published
+but never launched. Retrying a ready Codex or Pi session returns 202 without
+restarting work.
 Deleted, cancelled or conflicting destinations return 409. After handoff the
 ordinary creation receipt owns attempts and progress. `preparationAttempt`
 retains the preparation generation through initialization and terminal compaction.
@@ -152,6 +170,12 @@ identity remains reserved. Repeating the identical submission confirms the
 published write and repairs its pending admission; retry uses the current
 receipt and attempt. Other HTTP failures do not establish this recovery state.
 
+For snajpagent, the same 503 can mean another operation still holds the
+session locks. It can also mean the workspace stopped accepting new requests
+before the portal saved anything. Keep the original request ID and contents.
+If confirmation is still pending, repeat the identical submission once the
+workspace is available. The error alone does not confirm a reservation.
+
 ## Browser drafts and progress
 
 New session puts the initial request first, with team selection available below
@@ -159,9 +183,20 @@ it. Options contains the custom short name and advanced lead settings. The name
 is optional for Pi and Codex; leaving it empty requests an automatic dated name
 from the prompt text.
 Custom names retain their case, underscores, syntax and 48-character limit.
-Requests may contain files without text; these offer manual name selection.
+Codex and Pi requests may contain files without text; these offer manual name selection.
 The CLI preview requires a custom name; CLI, fork and plan session naming are
 unchanged.
+
+Finish pending uploads and remove any attachments before switching to
+snajpagent. When the workspace offers snajpagent, select it under Backend and
+enter a text request. Under Options, enter a custom short name and check the
+gateway model and reasoning effort. This option is available only in
+workspaces that do not require a starting team.
+
+The tab keeps a schema-8 draft with the selected gateway. If that gateway
+becomes unavailable before submission, copy the text to start a separate
+request or reload the tab when the gateway is available again. To recover a
+submitted request, keep the original tab and use Recover saved request.
 
 For a managed team, leaving both lead settings empty uses the installed team
 defaults captured by admission. Model discovery is needed to offer new explicit
@@ -196,7 +231,7 @@ request ID and a fresh file scope. Copying text, reattaching files and submittin
 are deliberate steps; nothing transfers or submits automatically. A restored attempted draft
 retains its original recovery behavior, even in the new tab.
 
-Each new draft owns a separate upload scope and stores its selection in the
+Each new Codex or Pi draft owns a separate upload scope and stores its selection in the
 same tab. Fresh tabs do not reuse the older shared localStorage scope pointer.
 Older unsubmitted text/settings drafts receive a new request ID; older shared
 upload pointers/selections are left untouched without assigning their ownership
@@ -213,9 +248,10 @@ keeps the recoverable identity visible; keep the tab open and restore browser
 storage before retrying. No failure deletes files or sends a legacy name-only
 request. An unreadable attempted draft is retained for diagnosis.
 
-The preparation page renders the accepted raw prompt as escaped text before
-scripts load. It polls once per second, shows naming, reservation and initialization
-progress and measures elapsed time from original acceptance across retries.
+For Codex and Pi, the preparation page renders the accepted raw prompt as
+escaped text before scripts load. The page polls once per second and measures
+elapsed time from original acceptance across retries. Codex and Pi show naming,
+reservation and initialization progress.
 Retry sends the current exact receipt ID and attempt. Navigation requires a
 ready status with the original request/receipt identity and an exact dated
 same-origin session path. Gone, replaced, conflicting and cancelled operations

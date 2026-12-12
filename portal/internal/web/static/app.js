@@ -3215,6 +3215,21 @@
     scheduleIndexProgress();
   };
   const isPiCreation = form => form?.id === "new-session-form" && form.elements.backend?.value === "pi";
+  const selectedCreationOption = form => form?.elements?.backend?.selectedOptions?.[0];
+  const textOnlyCreation = form => selectedCreationOption(form)?.hasAttribute("data-text-only") === true;
+  const fixedCreationProvider = form => selectedCreationOption(form)?.dataset.fixedProvider || "";
+  const supportsCreationPreview = form => !isPiCreation(form) && selectedCreationOption(form)?.dataset.cliPreview !== "false";
+  const applyFixedCreationProvider = (form, provider) => {
+    const select = form.elements.provider;
+    if (select.options.length !== 1 || select.value !== provider) {
+      const option = document.createElement("option");
+      option.value = provider;
+      option.textContent = provider;
+      select.replaceChildren(option);
+    }
+    select.dataset.providerIntent = provider;
+    select.disabled = true;
+  };
   const updateAutomaticGoalsCreation = form => {
     const field = form.elements.automaticGoals, row = form.querySelector("[data-automatic-goals]");
     if (!field || !row) return;
@@ -3240,7 +3255,7 @@
     modelSelect.disabled = effortSelect.disabled = form.dataset.requestLocked === "true";
   };
   const renderCreationBackend = form => {
-    const pi = isPiCreation(form);
+    const pi = isPiCreation(form), textOnly = textOnlyCreation(form);
     const daybreak = form.elements.daybreak;
     if (daybreak) {
       const supported = form.elements.backend.selectedOptions[0]?.hasAttribute("data-supports-daybreak");
@@ -3248,11 +3263,25 @@
       daybreak.disabled = !supported || form.dataset.requestLocked === "true";
       if (!supported) daybreak.checked = false;
     }
-    for (const selector of ["[data-creation-provider-label]", "[data-creation-provider-help]", ".cli-preview"]) {
-      const node = form.querySelector(selector); if (node) node.hidden = pi;
-    }
+    const providerField = form.querySelector("[data-creation-provider-label]");
+    if (providerField) providerField.hidden = pi;
+    const providerHelp = form.querySelector("[data-creation-provider-help]");
+    if (providerHelp) providerHelp.hidden = pi || textOnly;
+    const preview = form.querySelector(".cli-preview");
+    if (preview) preview.hidden = !supportsCreationPreview(form);
+    const guidance = document.querySelector("[data-codex-creation-guidance]");
+    if (guidance) guidance.hidden = textOnly;
+    const textHelp = form.querySelector("[data-text-creation-help]");
+    if (textHelp) textHelp.hidden = !textOnly;
+    const namingHelp = form.querySelector("[data-codex-naming-help]");
+    if (namingHelp && form.querySelector("[data-creation-backend] option[data-text-only]")) namingHelp.hidden = textOnly;
+    const controls = document.getElementById("creation-upload-controls");
+    if (controls) controls.hidden = textOnly;
+    if (textOnly) form.elements.goal.required = true;
     for (const selector of ["[data-pi-creation-help]", "[data-pi-provider]"]) { const node = form.querySelector(selector); if (node) node.hidden = !pi; }
-    form.elements.name.required = false;
+    form.elements.name.required = textOnly;
+    const optionalName = form.querySelector("[data-creation-name-optional]");
+    if (optionalName) optionalName.hidden = textOnly;
     if (form.elements.team) updateTeamDescription(form.elements.team);
     if (pi) form.elements.provider.disabled = true;
     const modelLabel = form.querySelector("[data-creation-model-label]"), effortLabel = form.querySelector("[data-creation-effort-label]");
@@ -3284,7 +3313,11 @@
       // overrides remain usable when live model discovery is unavailable.
       selectionReady: form.elements.team?.selectedOptions?.[0]?.dataset.savedDraftValue !== "true" &&
         (!isPiCreation(form) || (Boolean(form.elements.team?.value) && piCreationModels(form).some(model => model.model === form.elements.model.value && model.thinking.includes(form.elements.effort.value)) &&
-          creationDraft?.piProviderDigest === form.elements.piProviderDigest?.value)),
+          creationDraft?.piProviderDigest === form.elements.piProviderDigest?.value)) &&
+        (!textOnlyCreation(form) || (fixedCreationProvider(form) === creationProviderValue(form) && Boolean(fixedCreationProvider(form)) &&
+          !form.elements.team && !form.elements.model.disabled && !form.elements.effort.disabled &&
+          selectModelCatalogs.get(form.elements.model)?.some(model => model.model === form.elements.model.value &&
+            model.supportedReasoningEfforts?.some(effort => effort.reasoningEffort === form.elements.effort.value)))),
       recoveryPending: managedFormRecoveryPending(form),
       inFlight: state.inFlight || form.dataset.requestLocked === "true" || state.storageReady === false,
     });
@@ -3302,12 +3335,12 @@
   const creationProviderReads = new WeakMap();
   const refreshCreationProvider = form => {
     const select = form?.elements.provider;
-    if (!select || isPiCreation(form)) return Promise.resolve();
+    if (!select || isPiCreation(form) || textOnlyCreation(form)) return Promise.resolve();
     const epoch = creationSelectionEpoch(form);
     const pending = request("/api/codex-providers");
     creationProviderReads.set(select, pending);
     return pending.then(catalog => {
-      if (creationProviderReads.get(select) !== pending || isPiCreation(form) || creationSelectionEpoch(form) !== epoch) return;
+      if (creationProviderReads.get(select) !== pending || isPiCreation(form) || textOnlyCreation(form) || creationSelectionEpoch(form) !== epoch) return;
       const defaultID = catalog.default || catalog.active;
       if (!catalog.providers?.some(provider => provider.id === defaultID)) throw new Error("Provider default unavailable");
       const intent = creationProviderValue(form);
@@ -3330,7 +3363,7 @@
         modelCatalogs.clear(); void loadModels(form);
       }
     }).catch(() => {
-      if (creationProviderReads.get(select) !== pending || isPiCreation(form) || creationSelectionEpoch(form) !== epoch) return;
+      if (creationProviderReads.get(select) !== pending || isPiCreation(form) || textOnlyCreation(form) || creationSelectionEpoch(form) !== epoch) return;
       const help = form.querySelector("[data-creation-provider-help]");
       if (help) help.textContent = "Provider list unavailable. New sessions use the workspace default unless a saved request selected a provider.";
     });
@@ -3342,7 +3375,7 @@
     if (!select) continue;
     select.dataset.providerIntent = "";
     form.addEventListener("reset", () => {
-      if (isPiCreation(form) || form.dataset.requestLocked === "true") return;
+      if (isPiCreation(form) || textOnlyCreation(form) || form.dataset.requestLocked === "true") return;
       invalidateCreationSelection(form);
       select.dataset.providerIntent = "";
       queueMicrotask(() => { if (isPiCreation(form)) return; select.value = ""; updateCreationProviderHelp(form); void loadModels(form); });
@@ -3354,22 +3387,35 @@
     initializeNewSession = () => {
       if (!form) return;
       let creationUploads = null, savedRequest = null, recovering = false, uploadEpoch = 0;
-      let codexPair = null;
+      let codexPair = null, uploadCount = 0, uploadInitializing = false, switchError = "";
+      const uploadBlock = () => {
+        if (uploadInitializing || savedRequest.draft.migratedUploads ||
+            (creationUploads ? !creationUploads.ready() : Boolean(savedRequest.draft.scope))) {
+          return "Wait for uploads to finish before switching backends.";
+        }
+        return uploadCount ? "Remove attachments before switching to this backend." : "";
+      };
+      const fixedProviderAvailable = () => sessionPreparation.draftBackend(savedRequest?.draft) !== "snajpagent" ||
+        Boolean(fixedCreationProvider(form) && fixedCreationProvider(form) === savedRequest.draft.provider);
       const progress = document.getElementById("new-session-progress");
       const recovery = document.getElementById("new-session-recovery");
       const recoverButton = document.getElementById("new-session-recover");
       const separateRequest = document.getElementById("new-session-separate");
-      const readFields = () => ({
-        daybreak: form.elements.daybreak?.checked ? "true" : "",
-        sensitive: form.elements.sensitive?.checked ? "true" : "", name: form.elements.name.value, goal: form.elements.goal.value, date: form.elements.creation_date.value,
-        browserNotificationsEnabled: form.elements.browserNotificationsEnabled?.checked !== false,
-        ...automaticGoalsCreationFields(form),
-        provider:isPiCreation(form) ? "" : creationProviderValue(form),
-        ...managedDraftPolicyForStorage(form, {
-          model: form.elements.model?.value || "", effort: form.elements.effort?.value || "",
-          team: form.elements.team?.value || "", catalogDigest: form.elements.catalogDigest?.value || "",
-        }),
-      });
+      const readFields = () => {
+        const {model, effort} = form.elements;
+        const retainedPair = textOnlyCreation(form) && (model.disabled || effort.disabled) ? savedRequest?.draft : null;
+        return {
+          daybreak: form.elements.daybreak?.checked ? "true" : "",
+          sensitive: form.elements.sensitive?.checked ? "true" : "", name: form.elements.name.value, goal: form.elements.goal.value, date: form.elements.creation_date.value,
+          browserNotificationsEnabled: form.elements.browserNotificationsEnabled?.checked !== false,
+          ...automaticGoalsCreationFields(form),
+          provider:isPiCreation(form) ? "" : creationProviderValue(form),
+          ...managedDraftPolicyForStorage(form, {
+            model: retainedPair?.model ?? model?.value ?? "", effort: retainedPair?.effort ?? effort?.value ?? "",
+            team: form.elements.team?.value || "", catalogDigest: form.elements.catalogDigest?.value || "",
+          }),
+        };
+      };
       const showFailure = (error) => {
         progress.hidden = false; progress.textContent = error.message;
         if (error.catalogRejected || error.daybreakRejected) {
@@ -3394,20 +3440,29 @@
       };
       const lockRequest = () => {
         if (savedRequest) creationDraft = savedRequest.draft;
-        const locked = Boolean(savedRequest && savedRequest.draft.body !== null);
+        const hasBody = Boolean(savedRequest && savedRequest.draft.body !== null);
+        const unavailableDraft = !hasBody && !fixedProviderAvailable();
+        const locked = hasBody || unavailableDraft;
         const migrationNotice = document.getElementById("creation-draft-notice");
         if (migrationNotice) migrationNotice.hidden = locked || !creationDraft?.migratedUploads;
         form.dataset.requestLocked = String(locked);
         form.querySelectorAll("input, textarea, select").forEach((field) => {
-          if (locked) field.disabled = true;
+          if (locked && !field.hasAttribute("data-saved-request-text")) field.disabled = true;
         });
-        creationUploads?.lock(locked);
+        creationUploads?.lock(locked || textOnlyCreation(form));
         updateManagedFormSubmitEligibility(form, {inFlight: locked});
         recovery.hidden = !locked;
+        recoverButton.hidden = unavailableDraft;
+        for (const node of recovery.querySelectorAll("[data-confirmation-pending]")) node.hidden = unavailableDraft;
+        recovery.querySelector("[data-saved-provider-unavailable]").hidden = !unavailableDraft;
         if (locked) recovery.querySelector("[data-request-identity]").textContent = `Saved request: ${savedRequest.draft.requestId}`;
+        if (unavailableDraft) {
+          separateRequest.hidden = false;
+          separateRequest.querySelector("[data-saved-request-text]").value = savedRequest.draft.goal;
+        }
       };
       const saveCreationDraft = () => {
-        if (!savedRequest || savedRequest.draft.body !== null) return;
+        if (!savedRequest || savedRequest.draft.body !== null || !fixedProviderAvailable()) return;
         try {
           savedRequest.update(readFields());
           creationDraft = savedRequest.draft;
@@ -3420,7 +3475,7 @@
       updateCreationCLI = () => {
         const output = form.querySelector("[data-cli-command]");
         if (!output) return;
-        if (isPiCreation(form)) { output.value = ""; output.parentElement.querySelector("[data-copy]").disabled = true; return; }
+        if (!supportsCreationPreview(form)) { output.value = ""; output.parentElement.querySelector("[data-copy]").disabled = true; return; }
         const team = form.elements.team?.selectedOptions?.[0];
         const defaultPair = !form.elements.model.value && !form.elements.effort.value;
         const command = creationCLICommand({
@@ -3456,7 +3511,13 @@
         savedRequest = sessionPreparation.createRequestDraft({storage, fields: readFields(), fetch: fetch.bind(globalThis),
           legacyStorage: () => globalThis.localStorage});
         creationDraft = savedRequest.draft;
-        restoreDraftSelect(form.elements.backend, [4, 5].includes(creationDraft.schema) ? "pi" : "codex", "Pi");
+        const restoredBackend = sessionPreparation.draftBackend(creationDraft) || "codex";
+        if (restoredBackend === "snajpagent") invalidateCreationSelection(form);
+        restoreDraftSelect(form.elements.backend, restoredBackend, restoredBackend === "snajpagent" ? "snajpagent" : "Pi");
+        if (restoredBackend === "snajpagent" && selectedCreationOption(form)?.dataset.savedDraftValue === "true") {
+          selectedCreationOption(form).setAttribute("data-text-only", "");
+          selectedCreationOption(form).dataset.cliPreview = "false";
+        }
         renderCreationBackend(form);
         if (form.elements.browserNotificationsEnabled) form.elements.browserNotificationsEnabled.checked = creationDraft.browserNotificationsEnabled;
         restoreAutomaticGoalsCreation(form, creationDraft);
@@ -3487,11 +3548,17 @@
           void recoverRequest();
           return;
         }
+        if (!fixedProviderAvailable()) return;
+        if (textOnlyCreation(form) && !savedRequest.draft.scope) {
+          updateManagedFormSubmitEligibility(form, {uploadReady: !uploadBlock()});
+          return;
+        }
+        uploadInitializing = true;
         try {
           let scope = savedRequest.draft.scope;
           if (scope) {
             try { await request(scope.url); }
-            catch (error) { if (error.status === 404) scope = null; else throw error; }
+            catch (error) { if (error.status === 404 && !textOnlyCreation(form)) scope = null; else throw error; }
           }
           if (epoch !== uploadEpoch) return;
           if (!scope) {
@@ -3505,34 +3572,60 @@
             controlsRoot: document.getElementById("creation-upload-controls"),
             storageKey: `workspace-portal.upload-draft.${scope.id}`,
             onChange: ({ready, count}) => {
-              form.elements.goal.required = !count;
-              updateManagedFormSubmitEligibility(form, {uploadReady: ready});
+              uploadCount = count;
+              form.elements.goal.required = textOnlyCreation(form) || !count;
+              updateManagedFormSubmitEligibility(form, {uploadReady: textOnlyCreation(form) ? !uploadBlock() : ready});
             },
           });
-          form.elements.uploadScope.value = scope.id;
+          form.elements.uploadScope.value = textOnlyCreation(form) ? "" : scope.id;
+          if (textOnlyCreation(form)) creationUploads.lock(true);
           const mounted = creationUploads;
           await mounted.initialized;
           if (epoch !== uploadEpoch) return;
-          updateManagedFormSubmitEligibility(form, {uploadReady: mounted.ready()});
+          updateManagedFormSubmitEligibility(form, {uploadReady: textOnlyCreation(form) ? !uploadBlock() : mounted.ready()});
         } catch (error) {
           if (epoch !== uploadEpoch) return;
           // Text-only creation remains possible when no files were selected.
           // An existing scope can contain saved files and must stay recoverable.
           updateManagedFormSubmitEligibility(form, {uploadReady: !savedRequest.draft.scope});
           showFailure(error);
+        } finally {
+          if (epoch === uploadEpoch) {
+            uploadInitializing = false;
+            if (textOnlyCreation(form)) updateManagedFormSubmitEligibility(form, {uploadReady: !uploadBlock()});
+          }
         }
       };
       form.elements.backend?.addEventListener("change", () => {
         const requested = form.elements.backend.value;
-        const original = [4, 5].includes(savedRequest.draft.schema) ? "pi" : "codex";
+        const original = sessionPreparation.draftBackend(savedRequest.draft) || "codex";
         if (requested === original) return;
+        const previous = [...form.elements.backend.options].find(option => option.value === original);
         if (form.dataset.requestLocked === "true") { form.elements.backend.value = original; return; }
         try {
+          const provider = fixedCreationProvider(form);
+          if (requested === "snajpagent") {
+            if (!provider) throw new Error("The selected provider is unavailable.");
+            const blocked = uploadBlock();
+            if (blocked) throw new Error(blocked);
+          }
           invalidateCreationSelection(form);
-          if (requested === "pi") {
+          if (original === "codex") {
+            codexPair = {model: form.elements.model.value, effort: form.elements.effort.value, provider: creationProviderValue(form), ...automaticGoalsCreationFields(form)};
+          }
+          if (requested === "snajpagent") {
+            savedRequest.selectBackend(requested, {provider, model: "", effort: "",
+              ...(original === "codex" && codexPair?.automaticGoals === false ? {automaticGoals:false} : {})}, uploadCount);
+            ++uploadEpoch;
+            applyFixedCreationProvider(form, provider);
+            form.elements.model.replaceChildren();
+            form.elements.effort.replaceChildren();
+            form.elements.uploadScope.value = "";
+            creationUploads?.lock(true);
+            void loadModels(form);
+          } else if (requested === "pi") {
             const input = form.elements.piProviderDigest;
             if (!input) throw new Error("Pi is unavailable for this workspace.");
-            codexPair = {model: form.elements.model.value, effort: form.elements.effort.value, provider: creationProviderValue(form), ...automaticGoalsCreationFields(form)};
             savedRequest.selectBackend("pi", {piProviderDigest: input.value, model: form.elements.team?.selectedOptions?.[0]?.dataset.piLeadModel || input.dataset.piModel, effort: form.elements.team?.selectedOptions?.[0]?.dataset.piLeadEffort || input.dataset.piThinking}, 0);
             form.elements.uploadScope.value = savedRequest.draft.scope?.id || "";
             populatePiCreationSettings(form, savedRequest.draft.model, savedRequest.draft.effort);
@@ -3540,19 +3633,36 @@
             const team = form.elements.team?.selectedOptions?.[0];
             const pair = codexPair || {model: team?.dataset.leadModel || "", effort: team?.dataset.leadEffort || "", provider: ""};
             savedRequest.selectBackend("codex", pair);
-            restoreDraftSelect(form.elements.provider, pair.provider, "Saved provider is unavailable");
-            form.elements.provider.dataset.providerIntent = pair.provider;
+            const select = form.elements.provider;
+            if (previous?.hasAttribute("data-text-only")) {
+              creationUploads?.lock(false);
+              form.elements.uploadScope.value = savedRequest.draft.scope?.id || "";
+              const placeholder = document.createElement("option");
+              placeholder.value = pair.provider;
+              placeholder.textContent = pair.provider || "Loading providers…";
+              select.replaceChildren(placeholder);
+              select.disabled = true;
+            }
+            restoreDraftSelect(select, pair.provider, "Saved provider is unavailable");
+            select.dataset.providerIntent = pair.provider;
             restoreDraftSelect(form.elements.model, pair.model, "Saved model");
             populateEfforts(form.elements.model, form.elements.effort, pair.effort);
             void refreshCreationProvider(form); void loadModels(form); void initCreationUploads();
           }
           creationDraft = savedRequest.draft;
           restoreAutomaticGoalsCreation(form, creationDraft);
-          renderCreationBackend(form); saveCreationDraft(); updateManagedFormSubmitEligibility(form, {uploadReady: true});
-        } catch (error) { form.elements.backend.value = original; showFailure(error); }
+          renderCreationBackend(form); saveCreationDraft();
+          updateManagedFormSubmitEligibility(form, {uploadReady: textOnlyCreation(form) ? !uploadBlock() : true});
+          if (switchError && progress.textContent === switchError) progress.hidden = true;
+          switchError = "";
+        } catch (error) {
+          form.elements.backend.value = original;
+          switchError = error.message;
+          showFailure(error);
+        }
       });
       form.addEventListener("reset", event => {
-        if ([4, 5].includes(savedRequest.draft.schema) || savedRequest.draft.body !== null) {event.preventDefault(); return;}
+        if ([4, 5, 8].includes(savedRequest.draft.schema) || savedRequest.draft.body !== null) {event.preventDefault(); return;}
         queueMicrotask(() => {
           if (!Object.hasOwn(savedRequest.draft, "automaticGoals")) restoreAutomaticGoalsCreation(form, savedRequest.draft);
           saveCreationDraft();
@@ -3563,7 +3673,9 @@
         event.preventDefault();
         if (form.dataset.requestLocked === "true" || managedFormRecoveryPending(form) || recovering) return;
         saveCreationDraft();
-        if (!updateManagedFormSubmitEligibility(form, creationUploads ? {uploadReady: creationUploads.ready()} : {})) return;
+        const upload = textOnlyCreation(form) ? {uploadReady: !uploadBlock()} :
+          creationUploads ? {uploadReady: creationUploads.ready()} : {};
+        if (!updateManagedFormSubmitEligibility(form, upload)) return;
         recovering = true; recoverButton.disabled = true;
         updateManagedFormSubmitEligibility(form, {inFlight: true});
         const creationProgress = timedProgress(progress, "Preparing session");
@@ -3589,14 +3701,14 @@
     if (document.hidden) pauseIndexReads(); else void refreshIndexStatus();
   }
   let models = [];
-  const modelCatalogs = new Map(), selectModelCatalogs = new WeakMap(), selectModelURLs = new WeakMap();
+  const modelCatalogs = new Map(), selectModelCatalogs = new WeakMap(), selectModelReads = new WeakMap();
   document.addEventListener("workspace-provider-changed", () => {
     for (const form of document.querySelectorAll("#new-session-form, #plan-session-form, #fork-form")) void refreshCreationProvider(form);
     models = []; modelCatalogs.clear(); void loadModels();
   });
   document.querySelectorAll("[data-creation-provider]").forEach(select => select.addEventListener("change", () => {
     const form = select.closest("form");
-    if (isPiCreation(form) || form.dataset.requestLocked === "true") return;
+    if (isPiCreation(form) || textOnlyCreation(form) || form.dataset.requestLocked === "true") return;
     invalidateCreationSelection(form);
     select.dataset.providerIntent = select.value;
     updateCreationProviderHelp(form);
@@ -3766,6 +3878,19 @@
   };
 
   const restoreManagedCreationDraft = (form, draft) => {
+    if (form && sessionPreparation.draftBackend(draft) === "snajpagent") {
+      applyFixedCreationProvider(form, draft.provider);
+      if (form.elements.sensitive) form.elements.sensitive.checked = draft.sensitive === "true";
+      const {model, effort} = form.elements;
+      if (model.dataset.catalogUnavailable !== "true") {
+        restoreDraftSelect(model, draft.model, "Saved model");
+        if (!model.disabled && form.dataset.requestLocked !== "true") populateEfforts(model, effort, draft.effort);
+        restoreDraftSelect(effort, draft.effort, "Saved reasoning effort");
+      }
+      renderCreationBackend(form);
+      updateManagedFormSubmitEligibility(form);
+      return;
+    }
     if (form && [4, 5].includes(draft?.schema)) {
       restoreDraftSelect(form.elements.backend, "pi", "Pi");
       if (draft.body !== null) form.dataset.requestLocked = "true";
@@ -3781,10 +3906,9 @@
     }
     if (form?.elements.provider && draft) {
       const provider = draft.provider || "";
+      const providerChanged = creationProviderValue(form) !== provider;
       form.elements.provider.dataset.providerIntent = provider;
-      const selectedProvider = provider;
-      const providerChanged = form.elements.provider.value !== selectedProvider;
-      restoreDraftSelect(form.elements.provider,selectedProvider,"Saved provider is unavailable");
+      restoreDraftSelect(form.elements.provider, provider, "Saved provider is unavailable");
       updateCreationProviderHelp(form);
       if (providerChanged) void loadModels(form);
       form.querySelector("[data-creation-provider-label]").hidden = false;
@@ -3946,7 +4070,8 @@
     for (const select of root.querySelectorAll("[data-model-select]")) {
       const form = select.closest("form");
       if (restorePiAdditionSelection(form)) continue;
-      if (isPiCreation(form) || piBackend && select.id === "codex-model") continue;
+      if (isPiCreation(form) || piBackend && select.id === "codex-model" ||
+          (textOnlyCreation(form) && (form.dataset.requestLocked === "true" || !fixedCreationProvider(form)))) continue;
       if (form?.dataset.action === "add" && selectModelCatalogs.has(select)) continue;
       const creation = ["new-session-form", "plan-session-form"].includes(form?.id);
       const destination = creation || form?.id === "fork-form";
@@ -3954,15 +4079,31 @@
       const url = piBackend && form?.dataset.action === "add" ? "pi:member-models" : `/api/models${provider ? `?provider=${encodeURIComponent(provider)}` : !destination && slug ? `?session=${encodeURIComponent(slug)}` : ""}`;
       if (!groups.has(url)) groups.set(url, []);
       groups.get(url).push({select, creation, destination, epoch: creationSelectionEpoch(form)});
-      selectModelURLs.set(select, url);
+      if (fixedCreationProvider(form)) {
+        selectModelCatalogs.delete(select);
+        select.disabled = true;
+        const effort = pairedEffortSelect(select);
+        if (effort) effort.disabled = true;
+        updateManagedFormSubmitEligibility(form);
+      }
     }
-    await Promise.all(Array.from(groups, async ([url, entries]) => {
+    const currentReads = await Promise.all(Array.from(groups, async ([url, entries]) => {
+      let pending = modelCatalogs.get(url);
       try {
-        if (!modelCatalogs.has(url)) modelCatalogs.set(url, (url === "pi:member-models" ? client.models() : request(url)).catch(error => {modelCatalogs.delete(url); throw error;}));
-        const available = await modelCatalogs.get(url);
+        if (!pending) {
+          pending = url === "pi:member-models" ? client.models() : request(url);
+          modelCatalogs.set(url, pending);
+        }
+        for (const {select} of entries) selectModelReads.set(select, pending);
+        const available = await pending;
+        if (!entries.some(({select}) => selectModelReads.get(select) === pending)) return false;
+        if (!available.length && entries.some(({select}) => fixedCreationProvider(select.closest("form")))) {
+          throw new Error("Model catalog unavailable");
+        }
         for (const {select, creation, destination, epoch} of entries) {
           if (restorePiAdditionSelection(select.closest("form"))) continue;
-          if (isPiCreation(select.closest("form")) || creationSelectionEpoch(select.closest("form")) !== epoch || selectModelURLs.get(select) !== url || select.closest("form")?.dataset.requestLocked === "true" || select.closest("form")?.dataset.teamSubmitting) continue;
+          if (isPiCreation(select.closest("form")) || creationSelectionEpoch(select.closest("form")) !== epoch || selectModelReads.get(select) !== pending || select.closest("form")?.dataset.requestLocked === "true" || select.closest("form")?.dataset.teamSubmitting) continue;
+          delete select.dataset.catalogUnavailable;
           selectModelCatalogs.set(select, available);
           if (!destination) models = available;
           const saved = select.value;
@@ -3995,15 +4136,24 @@
           if (savedEffort !== null && Array.from(effort.options).some(option => option.value === savedEffort)) effort.value = savedEffort;
         }
       } catch (_) {
+        if (modelCatalogs.get(url) === pending) modelCatalogs.delete(url);
+        if (!entries.some(({select}) => selectModelReads.get(select) === pending)) return false;
         for (const {select, creation, epoch} of entries) {
-          if (restorePiAdditionSelection(select.closest("form"))) continue;
-          if (isPiCreation(select.closest("form")) || creationSelectionEpoch(select.closest("form")) !== epoch || selectModelURLs.get(select) !== url || creation) continue;
+          const form = select.closest("form");
+          if (restorePiAdditionSelection(form)) continue;
+          if (isPiCreation(form) || creationSelectionEpoch(form) !== epoch || selectModelReads.get(select) !== pending ||
+              (creation && !fixedCreationProvider(form)) || form?.dataset.requestLocked === "true") continue;
+          selectModelCatalogs.delete(select);
+          select.dataset.catalogUnavailable = "true";
           select.replaceChildren();
           const option = document.createElement("option"); option.value = ""; option.textContent = "Model catalog unavailable"; select.append(option);
           select.disabled = true; const effort = pairedEffortSelect(select); if (effort) effort.disabled = true;
+          if (fixedCreationProvider(form)) updateManagedFormSubmitEligibility(form);
         }
       }
+      return true;
     }));
+    if (currentReads.length && !currentReads.some(Boolean)) return;
     applyCurrentSettings(root, true);
     applyMemberDefaults();
     restoreManagedCreationDrafts();

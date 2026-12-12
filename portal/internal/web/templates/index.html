@@ -41,10 +41,11 @@
     <p id="index-status-warning" class="notice warning" hidden></p>
     <p data-coordination-warning class="notice warning" role="status" hidden></p>
     <section class="panel new-session">
-      <div><p class="eyebrow">Start work</p><h2>New session</h2><p class="muted">Codex will decide which repositories the request affects. From {{.HostLabel}}, use <code>dev-session start &lt;short-name&gt;</code>.</p></div>
+      <div><p class="eyebrow">Start work</p><h2>New session</h2><p class="muted" data-codex-creation-guidance>Codex will decide which repositories the request affects. From {{.HostLabel}}, use <code>dev-session start &lt;short-name&gt;</code>.</p></div>
       <form id="new-session-form" method="post" action="/sessions" class="stack">
         <input type="hidden" name="creation_date" value="{{.CreationDate}}">
-        <label>Backend<select name="backend" data-creation-backend disabled><option value="codex" data-automatic-goals-supported="{{.CodexAutomaticGoalsSupported}}" data-supports-daybreak selected>Codex</option>{{if .PiCreation}}<option value="pi" data-automatic-goals-supported="false">Pi</option>{{end}}</select></label>
+        <label>Backend<select name="backend" data-creation-backend disabled><option value="codex" data-automatic-goals-supported="{{.CodexAutomaticGoalsSupported}}" data-supports-daybreak selected>Codex</option>{{if .PiCreation}}<option value="pi" data-automatic-goals-supported="false">Pi</option>{{end}}{{if .SnajpagentGateway}}<option value="snajpagent" data-fixed-provider="{{.SnajpagentGateway}}" data-text-only data-cli-preview="false" data-automatic-goals-supported="false">snajpagent</option>{{end}}</select></label>
+        {{if .SnajpagentGateway}}<p class="muted" data-text-creation-help hidden>Enter a text request and add a custom short name under Options.</p>{{end}}
         <p class="muted" data-pi-creation-help hidden>For Pi, select Solo and add a message or files. Leave the name blank for automatic naming. If you attach files without a message, enter a name.</p>
         {{if .PiCreation}}<input type="hidden" name="piProviderDigest" disabled value="{{.PiCreation.Digest}}" data-pi-models="{{.PiCreation.ModelsJSON}}" data-pi-model="{{.PiCreation.Model}}" data-pi-thinking="{{.PiCreation.Thinking}}"><p class="muted" data-pi-provider hidden>Provider: {{.PiCreation.Provider}}</p>{{end}}
         <label>Initial request<textarea name="goal" required maxlength="{{.MaxMessageBytes}}" rows="5" placeholder="Describe the outcome you want…"></textarea></label>
@@ -63,7 +64,7 @@
         {{if .CodexAutomaticGoalsSupported}}<div data-automatic-goals><label class="checkbox"><input name="automaticGoals" type="checkbox" checked> Manage goals automatically</label><p class="muted">Let the lead create and update a goal for work you request in chat.</p></div>{{end}}
         <details><summary>Options</summary>
         <div class="stack">
-        <label>Custom short name (optional)<input name="name" maxlength="48" pattern="[A-Za-z0-9][A-Za-z0-9_\-]*" placeholder="api-token-rotation"></label>
+        <label>Custom short name<span data-creation-name-optional> (optional)</span><input name="name" maxlength="48" pattern="[A-Za-z0-9][A-Za-z0-9_\-]*" placeholder="api-token-rotation"></label>
         <p class="muted" data-codex-naming-help>Leave the name blank to generate a dated session name from your request.</p>
         {{if .AgentTeams.Managed}}
         <div class="field-grid"><label><span data-creation-model-label>Lead model</span><select name="model" data-model-select required>{{range .AgentTeams.Teams}}{{if eq .Name $.AgentTeams.DefaultTeam}}<option value="{{.LeadModel}}" selected>{{.LeadModel}}</option>{{end}}{{end}}</select></label><label><span data-creation-effort-label>Lead reasoning effort</span><select name="effort" data-effort-select required>{{range .AgentTeams.Teams}}{{if eq .Name $.AgentTeams.DefaultTeam}}<option value="{{.LeadEffort}}" selected>{{.LeadEffort}}</option>{{end}}{{end}}</select></label></div>
@@ -82,10 +83,11 @@
         <p id="new-session-progress" class="operation-progress" role="status" aria-live="polite" hidden></p>
         <div id="new-session-recovery" class="notice warning" hidden>
           <p data-request-identity></p>
-          <p>The saved request and files stay locked until its outcome is confirmed.</p>
+          <p data-confirmation-pending>The saved request and files stay locked until its outcome is confirmed.</p>
+          <p data-saved-provider-unavailable hidden>The saved provider is unavailable. Copy your text to start a separate request, or reload this tab when the provider is available.</p>
           <button type="button" id="new-session-recover">Recover saved request</button>
           <div id="new-session-separate" hidden>
-            <p>The original request may still finish. To start a separate request with current settings, copy your text and attach files again.</p>
+            <p data-confirmation-pending>The original request may still finish. To start a separate request with current settings, copy your text and attach files again.</p>
             <div class="copy-row saved-request-copy"><textarea data-saved-request-text readonly aria-label="Saved request text"></textarea>{{template "copy-button" "saved text"}}</div>
             <a href="/" target="_blank" rel="noopener noreferrer">Start a separate request</a>
           </div>
@@ -105,7 +107,7 @@
   <template id="session-card-template">{{template "session-card"}}</template>
   <script src="/static/session-attention-store.js?v=4" defer></script>
   <script src="/static/browser-notifications.js?v=6" defer></script>
-  <script src="/static/preparation.js?v=9" defer></script>
+  <script src="/static/preparation.js?v=11" defer></script>
   <script src="/static/app.js?v=118" defer></script>
   <script src="/static/coordination.js?v=7" defer></script>
 </body>

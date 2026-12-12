@@ -234,10 +234,10 @@ func creationGoalDigest(goal string) string {
 }
 
 // Keep acceptance independent of App Server, tmux, Git and cluster discovery.
-func (s *Server) withCreationMutation(w http.ResponseWriter, r *http.Request, mutate func()) {
+func (s *Server) withCreationMutation(w http.ResponseWriter, r *http.Request, mutate func(*os.File)) {
 	ctx, cancel := context.WithTimeout(r.Context(), 200*time.Millisecond)
 	defer cancel()
-	unlock, err := s.lockTransitionContext(ctx)
+	transition, unlock, err := s.acquireTransitionContext(ctx, unix.LOCK_SH)
 	if err != nil {
 		message := "Workspace runtime is temporarily unavailable. Retry shortly."
 		if errors.Is(err, context.DeadlineExceeded) {
@@ -250,6 +250,16 @@ func (s *Server) withCreationMutation(w http.ResponseWriter, r *http.Request, mu
 	var scopes []string
 	if parts, ok := sessionAPIPath(r.URL); ok && len(parts) == 2 && parts[1] == "fork" {
 		scopes = []string{parts[0]}
+	}
+	// These two mixed-backend routes finish provider admission after resolving
+	// the backend. Retained managed reads never inherit a Codex provider gate.
+	if r.URL.Path == "/sessions" || looksLikePreparationPath(r.URL) {
+		if err := s.requireCurrentHostProfileIdentity(); err != nil {
+			s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
+			return
+		}
+		mutate(transition)
+		return
 	}
 	var admissionErr error
 	if parts, ok := sessionAPIPath(r.URL); ok && len(parts) == 3 && parts[1] == "creation" && parts[2] == "retry" {
@@ -268,7 +278,7 @@ func (s *Server) withCreationMutation(w http.ResponseWriter, r *http.Request, mu
 		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": admissionErr.Error()})
 		return
 	}
-	mutate()
+	mutate(transition)
 }
 
 func creationDestination(name, date string) (string, error) {
@@ -1053,7 +1063,7 @@ func (s *Server) creationAPI(w http.ResponseWriter, r *http.Request, parts []str
 		return true
 	}
 	if len(parts) == 3 && parts[2] == "retry" && r.Method == http.MethodPost {
-		s.withCreationMutation(w, r, func() { s.retryCreation(w, r, parts[0]) })
+		s.withCreationMutation(w, r, func(*os.File) { s.retryCreation(w, r, parts[0]) })
 		return true
 	}
 	http.NotFound(w, r)
@@ -1700,7 +1710,7 @@ func (s *Server) earlyCreationRequest(w http.ResponseWriter, r *http.Request, pa
 			return false
 		}
 	}
-	s.withCreationMutation(w, r, func() {
+	s.withCreationMutation(w, r, func(*os.File) {
 		if parts[1] == "fork" {
 			source, err := session.Find(s.config.Workspace, parts[0])
 			if err != nil {

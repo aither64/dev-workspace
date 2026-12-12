@@ -423,6 +423,83 @@ func TestManagedPrimaryModelsOnlyProjectAdmittedFields(t *testing.T) {
 	}
 }
 
+func TestManagedPrimarySelectsLiteralGatewayTuple(t *testing.T) {
+	const literal = "gpt-daybreak-fixture-gateway-model"
+	const program = "fixture-primary-access-program"
+	f := newManagedFixture(t, "pending")
+	profile := &f.catalog.Profiles[0]
+	model := &profile.Models[1]
+	model.ID, model.Model = literal, literal
+	model.AvailableAccessPrograms = &backend.ModelAccessPrograms{Cyber: []string{program}, DaybreakAvailability: "available"}
+	approved := f.catalog.Loaded[1]
+	approved.Model = literal
+	other := approved
+	other.Source.Provider = "other-gateway"
+	other.Source.EndpointSHA256 = strings.Repeat("9", 64)
+	other.Efforts = []string{"low", "high"}
+	f.catalog.Loaded[1] = other
+
+	high := "high"
+	withoutSource := f.intent(t, browserID, &model.Model, &high)
+	models, err := f.WorkerProviderModels(t.Context(), f.id, profile.Choice.ID)
+	if err != nil || len(models) != 1 || models[0].Model != "first" {
+		t.Fatalf("same-named foreign source entered the model choices: %+v, %v", models, err)
+	}
+	if _, err := f.ChangeWorkerProvider(t.Context(), f.id, withoutSource); providerCode(err) != "invalid_target" {
+		t.Fatalf("missing exact loaded target: %v", err)
+	}
+
+	f.catalog.Loaded = append(f.catalog.Loaded, approved)
+	f.catalog.Revision = "catalog-2"
+	if _, err := f.ChangeWorkerProvider(t.Context(), f.id, withoutSource); providerCode(err) != "stale_revision" {
+		t.Fatalf("loaded target changed without a fresh revision: %v", err)
+	}
+	models, err = f.WorkerProviderModels(t.Context(), f.id, profile.Choice.ID)
+	want := backend.Model{ID: literal, Model: literal,
+		SupportedReasoningEfforts: []backend.ReasoningEffortOption{{ReasoningEffort: high}}}
+	if err != nil || len(models) != 2 || !reflect.DeepEqual(models[1], want) {
+		t.Fatalf("literal model lost its exact effort or inherited access metadata: %+v, %v", models, err)
+	}
+	omittedEffort := f.intent(t, browserID, &model.Model, nil)
+	if _, err := f.ChangeWorkerProvider(t.Context(), f.id, omittedEffort); providerCode(err) != "invalid_target" {
+		t.Fatalf("inherited current low effort absent from the exact row: %v", err)
+	}
+	for _, path := range []string{filepath.Join(f.Store.Root, namespace), f.events} {
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("invalid or stale selection reached issuance or controller reserve: %s, %v", filepath.Base(path), err)
+		}
+	}
+
+	change := omittedEffort
+	change.ReasoningEffort = &high
+	got, err := f.ChangeWorkerProvider(t.Context(), f.id, change)
+	if err != nil || got.State != "completed" || got.Applied == nil || got.Applied.ProviderID != profile.Choice.ID ||
+		got.Applied.Model != literal || got.Applied.ReasoningEffort != high || !reflect.DeepEqual(got.Requested, change) {
+		t.Fatalf("exact literal selection: %+v, %v", got, err)
+	}
+	if frames := fixtureFile(t, f.events); frames != "RS" {
+		t.Fatalf("expected one reserve and selection, got %q", frames)
+	}
+	saved, err := f.Store.load(f.scope.Session.Workspace, browserID)
+	target := sessionview.PrimarySettings{Provider: approved.Source.Provider, Model: literal, Effort: high}
+	initial := sessionview.PrimarySettings{Provider: approved.Source.Provider, Model: "first", Effort: "low"}
+	if err != nil || saved.Selected != approved.Source || saved.Observed != initial ||
+		saved.CatalogRevision != f.catalog.Revision || saved.AuthorityRevision != f.catalog.AuthorityRevision ||
+		saved.Request.Target != target || saved.Request.ExpectedSettingsRevision != fmt.Sprintf("%064x", 4) ||
+		saved.Terminal == nil || saved.Terminal.Proof == nil || saved.Terminal.Proof.Request != saved.Request ||
+		saved.Terminal.Proof.Status != sessionview.Committed || saved.Terminal.Proof.Applied != target {
+		t.Fatalf("stored selection or receipt lost the exact tuple and revisions: %+v, %v", saved, err)
+	}
+	path, err := f.Store.path(f.scope.Session.Workspace, browserID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if record := fixtureFile(t, path); strings.Contains(record, program) || strings.Contains(record, "availableAccessPrograms") ||
+		strings.Contains(record, "access_programs") {
+		t.Fatal("advertised access metadata entered the stored operation")
+	}
+}
+
 func TestManagedPrimaryTerminalPublicationRechecksAuthorization(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -684,7 +761,8 @@ func (p *fixturePeer) selectPrimary(t *testing.T, conn *net.UnixConn) {
 	}
 	writeFixture(t, conn, wire{"type": "bound", "generation": 7, "unrouted_drafts": false})
 	request := readFixture(t, conn)
-	if request["type"] != "select_primary" || request["session"] != nativeRoot || request["instance"] != nativeOwner ||
+	// The exact selection request has no access-program option.
+	if len(request) != 9 || request["type"] != "select_primary" || request["session"] != nativeRoot || request["instance"] != nativeOwner ||
 		request["expected_settings_revision"] != p.revision() || request["provider"] != "gateway" || request["generation"] != float64(7) {
 		t.Fatalf("selection changed from observed identity: %v", request)
 	}

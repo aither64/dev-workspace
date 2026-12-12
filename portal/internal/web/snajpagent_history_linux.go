@@ -488,10 +488,13 @@ func (s *Server) snajpagentHistoryIssuer() *snajpagentHistoryRuntime {
 	return runtime
 }
 
-func (s *Server) snajpagentHistoryIngress(req *http.Request) bool {
+func (s *Server) snajpagentCanonicalHost(req *http.Request) bool {
 	canonical, err := url.Parse(s.config.BaseURL)
-	if err != nil || canonical.Scheme != "https" || req.Host != canonical.Host ||
-		req.Method != http.MethodGet || req.ContentLength != 0 ||
+	return err == nil && canonical.Scheme == "https" && req.Host == canonical.Host
+}
+
+func (s *Server) snajpagentHistoryIngress(req *http.Request) bool {
+	if !s.snajpagentCanonicalHost(req) || req.Method != http.MethodGet || req.ContentLength != 0 ||
 		len(req.TransferEncoding) != 0 || (req.Body != nil && req.Body != http.NoBody) {
 		return false
 	}
@@ -812,7 +815,7 @@ func (s *Server) checkSnajpagentHistoryAuthority(ctx context.Context, transition
 		}
 		return sessionlaunch.ErrHeld
 	}
-	if s.requireRegisteredWorkspace(ctx, transition) != nil || s.requireCurrentHostProfile() != nil {
+	if s.requireRegisteredWorkspace(ctx, transition) != nil || s.requireCurrentHostProfileIdentity() != nil {
 		return held()
 	}
 	selected, err := filepath.EvalSymlinks(s.config.HostProfile)

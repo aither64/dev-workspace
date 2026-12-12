@@ -632,7 +632,7 @@ func TestCreationWriterGuardsCompactUUIDAndStaleReceipt(t *testing.T) {
 		if err := stale.publishOrdinaryPreparation(&contender); !os.IsExist(err) || contender.ReceiptID != "" {
 			t.Fatalf("existing UUID allocated another ordinary receipt: %q, %v", contender.ReceiptID, err)
 		}
-		if err := stale.publishManagedPreparation(record); !os.IsExist(err) {
+		if err := stale.publishManagedPreparation(t.Context(), record); !os.IsExist(err) {
 			t.Fatalf("managed metadata publication replaced the UUID: %v", err)
 		}
 		assertManagedNewFile(t, path, terminalBytes)

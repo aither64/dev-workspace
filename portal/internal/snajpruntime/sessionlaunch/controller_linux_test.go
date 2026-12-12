@@ -2,7 +2,9 @@ package sessionlaunch
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -414,7 +416,7 @@ func TestInitialInputProofRequiresOrdinarySubmissionEvent(t *testing.T) {
 }
 
 func TestManagedNewControllerBindsExactStagedCommitment(t *testing.T) {
-	for _, mode := range []string{"exact", "malformed", "different-stage", "held-inspect"} {
+	for _, mode := range []string{"exact", "malformed", "different-stage", "different-config", "held-inspect"} {
 		t.Run(mode, func(t *testing.T) {
 			c, spec, p := fixture(t)
 			spec.Worker.ManagedNewV1 = strings.Repeat("a", 64)
@@ -425,13 +427,24 @@ func TestManagedNewControllerBindsExactStagedCommitment(t *testing.T) {
 				}
 				return
 			}
+			member := filepath.Join(spec.InstanceDirectory, "members", "lead")
+			if err := os.MkdirAll(filepath.Join(member, "requests"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "different-config" {
+				spec.Worker.ConfigDigest = fmt.Sprintf("%x", sha256.Sum256([]byte("[agent]\nmodel = original\n")))
+			}
 			p.spec = spec
 			staged := spec.Worker
-			if mode == "different-stage" {
+			switch mode {
+			case "different-stage":
 				staged.ManagedNewV1 = strings.Repeat("b", 64)
-			}
-			if err := os.MkdirAll(filepath.Join(spec.InstanceDirectory, "members", "lead", "requests"), 0o700); err != nil {
-				t.Fatal(err)
+			case "different-config":
+				changed := []byte("[agent]\nmodel = replacement\n")
+				staged.ConfigDigest = fmt.Sprintf("%x", sha256.Sum256(changed))
+				if err := os.WriteFile(filepath.Join(member, "config.ini"), changed, 0o600); err != nil {
+					t.Fatal(err)
+				}
 			}
 			var err error
 			p.worker, err = supervisor.StageWorker(spec.InstanceDirectory, p.supervisor, staged)
@@ -462,11 +475,15 @@ func TestManagedNewControllerBindsExactStagedCommitment(t *testing.T) {
 				p.workerOutcome = supervisor.WorkerFound
 			}
 			got, err := c.Continue(t.Context(), spec)
-			if mode == "different-stage" {
-				if !errors.Is(err, ErrConflict) {
-					t.Fatalf("foreign commitment = %+v, %v", got, err)
+			if mode == "different-stage" || mode == "different-config" {
+				if !errors.Is(err, ErrConflict) || got.Phase != HostReady || !reflect.DeepEqual(got.Binding, spec.reservation()) {
+					t.Fatalf("foreign stage = %+v, %v", got, err)
 				}
 				checkCalls(t, p, "host-prepare", "host-start", "observe", "worker-stage")
+				retained, err := c.load(spec)
+				if err != nil || retained.Phase != HostReady || retained.Worker != nil {
+					t.Fatalf("foreign stage changed the durable checkpoint: %+v, %v", retained, err)
+				}
 				return
 			}
 			if err != nil || got.Phase != LeadProved || got.Lead != p.owner {

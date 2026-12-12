@@ -121,11 +121,12 @@ type Config struct {
 	// EnableInternalSnajpagentCreation opts an isolated embedding into the
 	// private schema-6 receipt reader and internal creation controller.
 	EnableInternalSnajpagentCreation bool
-	// SnajpagentNew supplies installed private dependencies. The creation
-	// operation and public selection remain owned by their callers.
+	// SnajpagentNew supplies the installed dependencies and browser policy.
 	SnajpagentNew *SnajpagentNewServices
 	// SnajpagentHistory opts a trusted candidate into passive lead history.
 	SnajpagentHistory *SnajpagentHistoryServices
+	// Supplied by a trusted embedding together with protected read authority.
+	snajpagentWebNew *snajpagentWebNew
 }
 
 type cachedRepositories struct {
@@ -294,6 +295,7 @@ type pageData struct {
 	ForkAvailable                bool
 	ForkInheritsSettings         bool
 	PiCreation                   *piCreationPage
+	SnajpagentGateway            string
 	SessionBackend               string
 	PiWorkflow                   string
 	ProtectedLead                bool
@@ -599,6 +601,7 @@ func NewContext(ctx context.Context, config Config) (*Server, error) {
 	}
 	server.piWorkflows = newPiWorkflowComposition(server)
 	server.snajpagentHistory = newSnajpagentHistoryRuntime(snajpagentHistoryServices(config))
+	server.composeInstalledSnajpagentWebNew()
 	if config.SessionNamer == nil && (config.NamingSocket != "" || config.NamingModelCatalogFile != "") {
 		server.config.SessionNamer = server.normalSessionName
 	}
@@ -1162,9 +1165,13 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodGet && r.URL.Path == "/operations":
 		s.render(w, "operations", pageData{})
 	case r.Method == http.MethodPost && r.URL.Path == "/api/upload-drafts":
-		s.withCreationMutation(w, r, func() { s.newUploadDraft(w, r) })
+		s.withCreationMutation(w, r, func(*os.File) { s.newUploadDraft(w, r) })
 	case r.Method == http.MethodPost && r.URL.Path == "/sessions":
-		s.withCreationMutation(w, r, func() { s.createSession(w, r) })
+		var afterMutation func()
+		s.withCreationMutation(w, r, func(transition *os.File) { afterMutation = s.createSession(w, r, transition) })
+		if afterMutation != nil {
+			afterMutation()
+		}
 	case r.Method == http.MethodGet && r.URL.Path == "/api/models":
 		s.models(w, r)
 	case r.Method == http.MethodGet && r.URL.Path == "/api/codex-limits":
@@ -1337,11 +1344,18 @@ func (s *Server) requireCurrentHostProfile() error {
 }
 
 func (s *Server) requireCurrentHostProfileFor(slugs ...string) error {
+	if err := s.requireCurrentHostProfileIdentity(); err != nil {
+		return err
+	}
+	return s.requireProviderAdmission(slugs...)
+}
+
+func (s *Server) requireCurrentHostProfileIdentity() error {
 	current, err := readHostProfileIdentity(s.config.HostProfile)
 	if err != nil || current != s.hostProfile {
 		return errors.New("portal belongs to a superseded workspace package generation; reload it")
 	}
-	return s.requireProviderAdmission(slugs...)
+	return nil
 }
 
 func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
@@ -1389,7 +1403,7 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 	data := pageData{
 		BaseURL: s.config.BaseURL, CreationDate: now.Format(time.DateOnly),
 		IndexGeneratedAt: now.Format(time.RFC3339Nano), MaxMessageBytes: session.MaxMessageBytes,
-		AgentTeams: s.agentTeamsPage(), PiCreation: s.piCreationPage(), CodexAutomaticGoalsSupported: s.codexAutomaticGoalsSupported(),
+		AgentTeams: s.agentTeamsPage(), PiCreation: s.piCreationPage(), SnajpagentGateway: s.snajpagentNewGateway(r), CodexAutomaticGoalsSupported: s.codexAutomaticGoalsSupported(),
 	}
 	if !cached.created.IsZero() {
 		data.IndexGeneratedAt = cached.created.Format(time.RFC3339Nano)
@@ -2073,11 +2087,24 @@ func creationDaybreak(r *http.Request) (bool, error) {
 	return selected, nil
 }
 
-func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
+func (s *Server) createSession(w http.ResponseWriter, r *http.Request, held ...*os.File) (afterMutation func()) {
 	r.Body = http.MaxBytesReader(w, r.Body, session.MaxFormRequestBodyBytes)
 	if err := r.ParseForm(); err != nil {
 		s.writeError(w, r, http.StatusBadRequest, "invalid form")
 		return
+	}
+	if r.FormValue("backend") == snajpagentNewBackend {
+		var transition *os.File
+		if len(held) == 1 {
+			transition = held[0]
+		}
+		return s.createManagedPreparation(w, r, transition)
+	}
+	if len(held) == 1 {
+		if err := s.requireCurrentHostProfile(); err != nil {
+			s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
+			return
+		}
 	}
 	if values, present := r.Form["backend"]; present && (len(values) != 1 || (values[0] != "" && values[0] != "codex" && values[0] != "pi")) {
 		s.writeError(w, r, http.StatusBadRequest, "invalid session backend selection")
@@ -2263,6 +2290,7 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.Redirect(w, r, receipt.status().URL, http.StatusSeeOther)
+	return
 }
 
 func (s *Server) runDevSession(parent context.Context, timeout time.Duration, args ...string) (string, string, error) {

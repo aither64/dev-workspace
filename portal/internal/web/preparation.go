@@ -36,6 +36,7 @@ type preparationStatus struct {
 	Detail             string `json:"detail,omitempty"`
 	Error              string `json:"error,omitempty"`
 	InitialRequest     string `json:"initialRequest,omitempty"`
+	CanRetry           *bool  `json:"canRetry,omitempty"`
 	CanSetName         bool   `json:"canSetName,omitempty"`
 	StartedAt          string `json:"startedAt"`
 	UpdatedAt          string `json:"updatedAt"`
@@ -44,9 +45,10 @@ type preparationStatus struct {
 // A pending launch is repaired once in this process. A dispatched worker that
 // stops needs explicit retry; confirmation must never dispatch it again.
 type preparationWork struct {
-	attempt    int
-	dispatched bool
-	stopped    bool
+	attempt          int
+	dispatched       bool
+	stopped          bool
+	managedProvision *snajpagentProvisionGrant
 }
 
 // Published records replace their immutable input snapshots. Capture the record,
@@ -57,6 +59,8 @@ type preparationStatusSnapshot struct {
 	record  sessionPreparation
 	work    preparationWork
 	exists  bool
+	managed *preparationStatus
+	release func()
 }
 
 var errPreparationPiStale = errors.New("Pi settings changed. Start a new request to use the current settings.")
@@ -74,7 +78,12 @@ func (s *Server) writePreparationError(w http.ResponseWriter, r *http.Request, i
 	s.writeError(w, r, status, err.Error())
 }
 
-func (s *Server) confirmPreparationStatus(ctx context.Context, id, progressReceipt string, progressPage bool) (preparationStatusSnapshot, error) {
+func (s *Server) confirmPreparationStatus(ctx context.Context, id, progressReceipt string, progressPage bool, request ...*http.Request) (preparationStatusSnapshot, error) {
+	if len(request) == 1 {
+		if snapshot, handled, err := s.confirmManagedPreparationStatus(request[0], id, progressPage); handled {
+			return snapshot, err
+		}
+	}
 	_, unlock, err := s.acquireTransitionContext(ctx, unix.LOCK_SH)
 	if err != nil {
 		return preparationStatusSnapshot{}, err
@@ -160,7 +169,14 @@ func (s *Server) preparationRoute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == http.MethodPost && action != "" {
-		s.withCreationMutation(w, r, func() {
+		s.withCreationMutation(w, r, func(transition *os.File) {
+			if s.mutateManagedPreparation(w, r, transition, id, action) {
+				return
+			}
+			if err := s.requireCurrentHostProfile(); err != nil {
+				s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
+				return
+			}
 			if action == "name" {
 				s.setPreparationName(w, r, id)
 			} else {
@@ -178,10 +194,13 @@ func (s *Server) preparationRoute(w http.ResponseWriter, r *http.Request) {
 	if values := r.Header.Values("X-Workspace-Preparation-Receipt"); len(values) == 1 && messageDigestPattern.MatchString(values[0]) {
 		progressReceipt = values[0]
 	}
-	snapshot, err := s.confirmPreparationStatus(r.Context(), id, progressReceipt, progressPage)
+	snapshot, err := s.confirmPreparationStatus(r.Context(), id, progressReceipt, progressPage, r)
 	if err != nil {
 		s.writePreparationError(w, r, id, http.StatusServiceUnavailable, err)
 		return
+	}
+	if snapshot.release != nil {
+		defer snapshot.release()
 	}
 	status, ok := s.preparationStatusFromSnapshot(id, snapshot)
 	if !ok {
@@ -212,6 +231,9 @@ func (s *Server) preparationStatus(id string) (preparationStatus, bool) {
 }
 
 func (s *Server) preparationStatusFromSnapshot(id string, snapshot preparationStatusSnapshot) (preparationStatus, bool) {
+	if snapshot.managed != nil {
+		return *snapshot.managed, true
+	}
 	if !snapshot.exists || snapshot.record.managedNew() {
 		return preparationStatus{}, false
 	}
@@ -403,7 +425,7 @@ func preparationForm(r *http.Request) (string, preparationInput, error) {
 		backend = ""
 	}
 	_, piTokenPresent := r.Form["piProviderDigest"]
-	if (backend != "" && backend != "pi") || (backend == "" && piTokenPresent) {
+	if (backend != "" && backend != "pi" && backend != snajpagentNewBackend) || (backend != "pi" && piTokenPresent) {
 		return "", input, errors.New("invalid session backend selection")
 	}
 	id := r.FormValue("clientRequestId")
@@ -429,17 +451,38 @@ func preparationForm(r *http.Request) (string, preparationInput, error) {
 		input.BrowserNotificationsEnabled = &enabled
 	}
 	if values, found := r.Form["automaticGoals"]; found {
-		if input.Backend != "" || len(values) != 1 || (values[0] != "true" && values[0] != "false") {
+		if input.Backend == "pi" || len(values) != 1 || (values[0] != "true" && values[0] != "false") || (input.Backend == snajpagentNewBackend && values[0] != "false") {
 			return "", input, errors.New("invalid automatic goal preference")
 		}
 		enabled := values[0] == "true"
 		input.AutomaticGoals = &enabled
+	}
+	if backend == snajpagentNewBackend {
+		if _, ok := managedNewPlainText(input); !ok || input.CustomName != r.FormValue("name") {
+			return "", preparationInput{}, errors.New("invalid session request")
+		}
+		for _, key := range []string{"daybreak", "attachmentIds"} {
+			if _, present := r.Form[key]; present {
+				return "", preparationInput{}, errors.New("invalid session request")
+			}
+		}
+		for _, key := range []string{"uploadScope", "name", "goal", "creation_date", "model", "effort", "provider"} {
+			if _, present := r.Form[key]; !present {
+				return "", preparationInput{}, errors.New("invalid session request")
+			}
+		}
+		if _, err := creationDestination(input.CustomName, input.Date); err != nil {
+			return "", preparationInput{}, errors.New("invalid session request")
+		}
 	}
 	return id, input, nil
 }
 
 func (s *Server) createPreparation(w http.ResponseWriter, r *http.Request) {
 	id, input, err := preparationForm(r)
+	if err == nil && input.Backend == snajpagentNewBackend {
+		err = errors.New("invalid session backend selection")
+	}
 	if err != nil {
 		s.writeError(w, r, http.StatusBadRequest, err.Error())
 		return

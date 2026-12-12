@@ -209,7 +209,9 @@ test("the shipped settings popup submits provider and model drafts independently
 
 function creationSelectionHelpers() {
   const source=readFileSync(__dirname+"/static/app.js","utf8");
-  const anchors=["  const isPiCreation = ","  const updateAutomaticGoalsCreation = ","  const creationSelectionEpochs = ",
+  const anchors=["  const isPiCreation = ","  const selectedCreationOption = ","  const textOnlyCreation = ",
+    "  const fixedCreationProvider = ","  const supportsCreationPreview = ","  const applyFixedCreationProvider = ",
+    "  const updateAutomaticGoalsCreation = ","  const creationSelectionEpochs = ",
     "  const creationSelectionEpoch = ","  const invalidateCreationSelection = ","  const piCreationModels = "];
   const offsets=anchors.map(anchor=>{
     const start=source.indexOf(anchor);
@@ -219,7 +221,7 @@ function creationSelectionHelpers() {
   assert(offsets.every((offset,index)=>index===0 || offset>offsets[index-1]));
   const block=source.slice(offsets[0],offsets.at(-1));
   assert.equal(block.match(/^  const /gm).length,anchors.length-1);
-  return vm.runInNewContext(block+'\n({isPiCreation,updateAutomaticGoalsCreation,creationSelectionEpoch,invalidateCreationSelection})');
+  return vm.runInNewContext(block+'\n({isPiCreation,textOnlyCreation,fixedCreationProvider,updateAutomaticGoalsCreation,creationSelectionEpoch,invalidateCreationSelection})');
 }
 
 test("20 one-second ticks coalesce catalog reads; pause retires old success/error/finally", async () => {
@@ -710,7 +712,7 @@ test("plan and fork creation load destination catalogs independently of the sour
   const source={id:"conversation",dataset:{},elements:{}};
   const fork={id:"fork-form",dataset:{},elements:{}};
   const planModel=makeSelect(plan),sourceModel=makeSelect(source),forkModel=makeSelect(fork),calls=[];
-  const context={...creationSelectionHelpers(),piBackend:false,creationProviderValue:form=>form?.elements.provider?.dataset?.providerIntent??form?.elements.provider?.value??"",slug:"source",models:[],currentModel:"source-model",modelCatalogs:new Map(),selectModelCatalogs:new WeakMap(),selectModelURLs:new WeakMap(),
+  const context={...creationSelectionHelpers(),piBackend:false,creationProviderValue:form=>form?.elements.provider?.dataset?.providerIntent??form?.elements.provider?.value??"",slug:"source",models:[],currentModel:"source-model",modelCatalogs:new Map(),selectModelCatalogs:new WeakMap(),selectModelReads:new WeakMap(),
     document:{addEventListener(){},querySelectorAll:()=>[sourceModel,planModel,forkModel],createElement:()=>({})},
     request:async url=>{calls.push(url);return [{model:url.includes("provider=openai")?"daybreak":url.includes("session=source")?"source-model":"default-model",displayName:"Fixture",isDefault:true}];},
     selectCreationSetting:(select,value)=>{select.value=value;},populateEfforts(){},pairedEffortSelect(){},applyCurrentSettings(){},applyMemberDefaults(){},restoreManagedCreationDrafts(){}};
@@ -745,7 +747,8 @@ test("restoring a plan provider reloads its catalog and discards the outstanding
   model.closest=()=>form;
   let releaseDefault;
   const calls=[];
-  const context={...creationSelectionHelpers(),piBackend:false,creationProviderValue:form=>form?.elements.provider?.dataset?.providerIntent??form?.elements.provider?.value??"",slug:"source",models:[],currentModel:"",modelCatalogs:new Map(),selectModelCatalogs:new WeakMap(),selectModelURLs:new WeakMap(),
+  const context={...creationSelectionHelpers(),piBackend:false,creationProviderValue:form=>form?.elements.provider?.dataset?.providerIntent??form?.elements.provider?.value??"",slug:"source",models:[],currentModel:"",modelCatalogs:new Map(),selectModelCatalogs:new WeakMap(),selectModelReads:new WeakMap(),
+    sessionPreparation:require("./static/preparation.js"),
     document:{addEventListener(){},querySelectorAll:()=>[model],createElement:()=>({})},
     request:url=>{calls.push(url);return url==="/api/models"?new Promise(resolve=>{releaseDefault=resolve;}):Promise.resolve([{model:"daybreak",isDefault:true}]);},
     selectCreationSetting:(select,value)=>{select.value=value;},populateEfforts(){},pairedEffortSelect(){},applyCurrentSettings(){},applyMemberDefaults(){},restoreManagedCreationDrafts(){},

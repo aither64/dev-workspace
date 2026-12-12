@@ -98,3 +98,54 @@ fi
 	}
 	return server
 }
+
+func TestManagedNewSettingsBrowser(t *testing.T) {
+	if os.Getenv("PORTAL_BROWSER_TEST") != "1" {
+		t.Skip("set PORTAL_BROWSER_TEST=1 to run the Playwright creation settings regression")
+	}
+	original, _, runtime := managedNewFixture(t)
+	web := httptest.NewUnstartedServer(nil)
+	config := original.config
+	config.BaseURL = "https://" + web.Listener.Addr().String()
+	config.SnajpagentHistory = &SnajpagentHistoryServices{HostStateRoot: runtime.HostStateRoot,
+		protected: &snajpagentProtectedHistoryServices{host: newSnajpagentCompositionPeer(), checkPair: func(context.Context) error { return nil }}}
+	config.snajpagentWebNew = &snajpagentWebNew{runtime: runtime, gateway: "fixture-gateway"}
+	original.Close()
+	available := reopenManagedNewServer(t, config)
+	missing := config
+	missing.snajpagentWebNew = nil
+	absent := reopenManagedNewServer(t, missing)
+	changed := config
+	renamed := *config.snajpagentWebNew
+	renamed.gateway = "renamed-gateway"
+	changed.snajpagentWebNew = &renamed
+	replaced := reopenManagedNewServer(t, changed)
+	handlers := map[string]http.Handler{"missing": absent.Handler(), "renamed": replaced.Handler()}
+	handler := available.Handler()
+	web.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/fixture/progress" {
+			available.render(w, "creation", pageData{Preparation: &preparationStatus{
+				RequestID: preparationTestID(1), Backend: snajpagentNewBackend, ReceiptID: strings.Repeat("f", 64),
+				StartedAt: "2026-10-18T10:00:00Z",
+			}})
+			return
+		}
+		if selected := handlers[r.Header.Get("X-Fixture-Gateway")]; selected != nil {
+			selected.ServeHTTP(w, r)
+			return
+		}
+		handler.ServeHTTP(w, r)
+	})
+	web.StartTLS()
+	defer web.Close()
+	for _, mode := range []string{"unavailable", "models", "draft-pair", "catalog-old-success", "catalog-old-failure", "uploads", "progress", "progress-retry"} {
+		t.Run(mode, func(t *testing.T) {
+			command := exec.Command("node", "creation_settings_browser_test.cjs", web.URL, "snajpagent-controls", mode)
+			if output, err := command.CombinedOutput(); err != nil {
+				t.Fatalf("managed creation settings browser: %v\n%s", err, output)
+			} else {
+				t.Log(string(output))
+			}
+		})
+	}
+}

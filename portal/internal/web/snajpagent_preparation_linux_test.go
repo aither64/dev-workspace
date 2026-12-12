@@ -16,9 +16,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"golang.org/x/sys/unix"
 )
 
 const managedTestRequestID = "88888888-8888-4888-8888-888888888888"
@@ -123,6 +125,69 @@ func TestManagedNewReservationAndPassiveAdoption(t *testing.T) {
 	input.AutomaticGoals = &off
 	if _, _, err := s.handoffManagedNew(ctx, record.RequestID, input, runtime); !errors.Is(err, sessionlaunch.ErrConflict) {
 		t.Fatalf("omitted and explicit off were conflated: %v", err)
+	}
+}
+
+func TestManagedNewCanceledBehindOtherDestinationMetadata(t *testing.T) {
+	s, input, runtime := managedNewFixture(t)
+	other, err := session.LockCreation(s.config.AuthorityDir, "other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	holder, err := openCreationDirectory(s.operationStore.directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	held := make(chan struct{})
+	runtime.managedPolicy = func(context.Context, snajpagentCreationReceipt) error {
+		select {
+		case <-held:
+			return nil
+		default:
+		}
+		if err := unix.Flock(int(holder.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+			return err
+		}
+		close(held)
+		return nil
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := s.handoffManagedNew(ctx, managedTestRequestID, input, runtime)
+		done <- err
+	}()
+	select {
+	case <-held:
+	case err := <-done:
+		t.Fatalf("did not reach metadata contention: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("did not reach metadata contention")
+	}
+	// The outer handoff has no more waits before it attempts the held flock.
+	time.Sleep(120 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled metadata wait: %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		_ = unix.Flock(int(holder.Fd()), unix.LOCK_UN)
+		<-done
+		t.Error("canceled owner remained in metadata wait")
+	}
+	slug, err := creationDestination(input.CustomName, input.Date)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, absent := range []string{s.preparationPath(managedTestRequestID, false), s.creationPath(slug)} {
+		if _, err := os.Stat(absent); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("canceled acceptance wrote %s: %v", absent, err)
+		}
 	}
 }
 
@@ -305,9 +370,14 @@ func TestManagedNewPrivateWorkerAndHistoricalReplay(t *testing.T) {
 	if !errors.Is(err, sessionlaunch.ErrHeld) || status.State != "paused" || status.ReceiptID != accepted.ReceiptID {
 		t.Fatalf("unproved original input = %+v, %v", status, err)
 	}
+	policyCalls := 0
+	runtime.managedPolicy = func(context.Context, snajpagentCreationReceipt) error {
+		policyCalls++
+		return sessionlaunch.ErrHeld
+	}
 	status, err = s.executeManagedNew(ctx, managedTestRequestID, input, runtime)
 	if err != nil || status.State != "ready" || status.ReceiptID != accepted.ReceiptID ||
-		worker.started != 1 || worker.workersStarted != 1 || registrationCount != 1 {
+		worker.started != 1 || worker.workersStarted != 1 || registrationCount != 1 || policyCalls != 0 {
 		t.Fatalf("private operation = %+v, %v; host=%d worker=%d registration=%d", status, err, worker.started, worker.workersStarted, registrationCount)
 	}
 	awaitInitialInputPeer(t, done)
@@ -318,6 +388,9 @@ func TestManagedNewPrivateWorkerAndHistoricalReplay(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if got := string(records[trackingLog]); got != "tracking\ntracking\n" {
+		t.Fatalf("issued retry replayed tracking preparation: %q", got)
+	}
 	config := s.config
 	s.Close()
 	s = reopenManagedNewServer(t, config)
@@ -326,8 +399,54 @@ func TestManagedNewPrivateWorkerAndHistoricalReplay(t *testing.T) {
 		return sessionlaunch.ErrHeld
 	}
 	runtime.PackageRoot = nil
+	runtime.managedPolicy = nil
 	if replay, err := s.executeManagedNew(ctx, managedTestRequestID, input, runtime); err != nil || replay != status {
 		t.Fatalf("historical replay = %+v, %v", replay, err)
+	}
+	authorityCalls := 0
+	s.config.SnajpagentNew = &SnajpagentNewServices{
+		HostStateRoot: runtime.HostStateRoot,
+		CheckAuthority: func(context.Context) error {
+			authorityCalls++
+			return nil
+		},
+	}
+	if ready, err := s.inspectManagedNew(ctx, managedTestRequestID, status.ReceiptID, runtime); err != nil || ready.State != "ready" {
+		t.Fatalf("authorized Ready status = %s, %v", ready.State, err)
+	}
+	for _, cut := range []int{1, 2} {
+		authorityCalls = 0
+		s.config.SnajpagentNew.CheckAuthority = func(context.Context) error {
+			authorityCalls++
+			if authorityCalls >= cut {
+				return sessionlaunch.ErrHeld
+			}
+			return nil
+		}
+		if ready, err := s.inspectManagedNew(ctx, managedTestRequestID, status.ReceiptID, runtime); !errors.Is(err, sessionlaunch.ErrHeld) || ready.State == "ready" {
+			t.Errorf("Ready survived authority loss at sample %d: %s, %v", cut, ready.State, err)
+		}
+	}
+	maintenanceDir := filepath.Join(s.config.UserStateRoot, "maintenance")
+	if err := os.Mkdir(maintenanceDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	startup := filepath.Join(maintenanceDir, "startup.json")
+	for _, cut := range []int{1, 2} {
+		authorityCalls = 0
+		s.config.SnajpagentNew.CheckAuthority = func(context.Context) error {
+			authorityCalls++
+			if authorityCalls == cut {
+				return os.WriteFile(startup, []byte(`{}`), 0600)
+			}
+			return nil
+		}
+		if ready, err := s.inspectManagedNew(ctx, managedTestRequestID, status.ReceiptID, runtime); err == nil || ready.State == "ready" {
+			t.Errorf("Ready survived maintenance hold at sample %d: %s, %v", cut, ready.State, err)
+		}
+		if err := os.Remove(startup); err != nil {
+			t.Fatal(err)
+		}
 	}
 	for path, data := range records {
 		assertManagedNewFile(t, path, data)
@@ -447,7 +566,12 @@ func TestManagedNewReservationProcess(t *testing.T) {
 		CheckWorkspaceRegistration: func(context.Context, string, string) error { return nil },
 	})
 	runtime := managedNewFixtureRuntime(f.App, f.Runtime)
+	waiting := true
 	runtime.managedPolicy = func(context.Context, snajpagentCreationReceipt) error {
+		if !waiting {
+			return nil
+		}
+		waiting = false
 		fmt.Println("before publish")
 		_, err := io.Copy(io.Discard, os.Stdin)
 		return err
