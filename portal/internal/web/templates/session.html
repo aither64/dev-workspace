@@ -257,6 +257,7 @@
 
       {{if .HasConversation}}
       <section id="team" class="tab-panel" role="tabpanel" aria-labelledby="session-tab-team">
+        <div id="team-member-status">{{template "member-status" .}}</div>
         {{if and (eq .SessionBackend "codex") .Session.Interactive (not .PendingLifecycle) (not .Session.Archived)}}
         <div class="approval-actions" id="team-daybreak-actions">
           <button type="button" class="quiet" data-team-daybreak="on">Enable Daybreak for all workers</button>
@@ -264,7 +265,6 @@
         </div>
         <p id="team-daybreak-result" class="operation-progress" role="status" hidden></p>
         {{end}}
-        <div id="team-member-status">{{template "member-status" .}}</div>
         {{if not .Session.Archived}}<dialog id="team-settings-dialog" aria-labelledby="team-settings-title">
           <div class="section-heading"><h2 id="team-settings-title">Member settings</h2><button id="team-settings-close" type="button" class="quiet">Close</button></div>
           <div id="team-worker-provider" hidden>

@@ -57,7 +57,7 @@ its model and reasoning effort. Use **Disable Daybreak** to turn it off.
 
 A **Daybreak** badge appears beside the worker in the conversation and on
 the **Team** tab when Daybreak is on. To change the lead and all current
-workers together, open **Team** and select **Enable Daybreak for all workers**
+workers together, open **Team**. Below the member list, select **Enable Daybreak for all workers**
 or **Disable Daybreak for all workers**. Each worker keeps its provider, model
 and reasoning effort. The result names any workers whose setting could not
 be confirmed. You can repeat the action after a busy worker becomes idle.

@@ -274,6 +274,7 @@ const baseURL = process.argv[2];
     const allOn = page.getByRole("button", {name:"Enable Daybreak for all workers"});
     const allOff = page.getByRole("button", {name:"Disable Daybreak for all workers"});
     const result = page.locator("#team-daybreak-result");
+    await expect(page.locator("#team-member-status + #team-daybreak-actions")).toBeVisible();
     await expect(badge("architect0")).toBeVisible();
     await expect(badge("lead")).toBeHidden();
     bulkAction = true;
