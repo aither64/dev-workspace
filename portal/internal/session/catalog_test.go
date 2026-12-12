@@ -6,8 +6,11 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestCatalogAdmissionRechecksRecoveryAndSocket(t *testing.T) {
@@ -167,5 +170,83 @@ func TestCatalogDoesNotHideDuplicateRoot(t *testing.T) {
 	}
 	if _, err := Find(workspace, fixtureSlug); err == nil {
 		t.Fatal("duplicate root hidden by cache")
+	}
+}
+
+func TestCatalogSeparatesSnajpagentDiscoveryFromOrdinaryReaders(t *testing.T) {
+	workspace := fixtureWorkspace(t, "work")
+	managed := "managed-original"
+	body := strings.Replace(schema8Fixture(t), fixtureSlug, managed, 1)
+	path := writeSchema8Tracking(t, workspace, "work", managed, "active", body)
+	release := StartCatalog(workspace)
+	defer release()
+
+	ordinary, native, err := Discover(workspace)
+	if err != nil || len(ordinary) != 1 || ordinary[0].Slug != fixtureSlug || !slices.Equal(native, []string{managed}) {
+		t.Fatalf("mixed discovery: ordinary=%v native=%v error=%v", ordinary, native, err)
+	}
+	first := activeCatalog(workspace).listedAt
+	native[0] = "changed-by-caller"
+	for range 16 {
+		if values, slugs, err := Discover(workspace); err != nil || len(values) != 1 || !slices.Equal(slugs, []string{managed}) {
+			t.Fatalf("cached discovery: ordinary=%v native=%v error=%v", values, slugs, err)
+		}
+	}
+	catalog := activeCatalog(workspace)
+	if !catalog.listedAt.Equal(first) || len(catalog.files) != 2 {
+		t.Fatal("mixed discovery did not reuse the one catalog scan")
+	}
+	cached := catalog.files[filepath.Join("work", managed)].summary
+	if cached.Backend != nil || len(cached.Repositories) != 0 || len(cached.Artifacts) != 0 {
+		t.Fatal("managed discovery cached full tracking")
+	}
+	if values, err := List(workspace); err != nil || len(values) != 1 || values[0].Slug != fixtureSlug {
+		t.Fatalf("ordinary list: %v, %v", values, err)
+	}
+	if _, err := Find(workspace, managed); err == nil {
+		t.Fatal("ordinary exact lookup admitted cached managed tracking")
+	}
+	if record, err := FindSnajpagentTracking(workspace, managed); err != nil || record.Backend == nil {
+		t.Fatalf("fresh owning reader did not load complete tracking: %v", err)
+	}
+
+	if err := os.WriteFile(path, []byte(strings.Replace(body, "contract: 1", "contract: null", 1)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := FindSnajpagentTracking(workspace, managed); err == nil {
+		t.Fatal("a warm discovery list authorized changed tracking")
+	}
+	catalog.listedAt = time.Time{}
+	if ordinary, native, err := Discover(workspace); err == nil || len(ordinary) != 1 || len(native) != 0 {
+		t.Fatalf("malformed mixed discovery: ordinary=%v native=%v error=%v", ordinary, native, err)
+	}
+}
+
+func TestDiscoveryHoldsMixedDuplicateTracking(t *testing.T) {
+	for _, incomplete := range []bool{false, true} {
+		t.Run(fmt.Sprint("incomplete=", incomplete), func(t *testing.T) {
+			workspace := fixtureWorkspace(t, "work")
+			body := schema8Fixture(t) + "archive_operation_id: " + strings.Repeat("c", 64) +
+				`
+finalized_at: '2026-09-03T12:00:00Z'
+`
+			path := writeSchema8Tracking(t, workspace, "archive", fixtureSlug, "archived", body)
+			if incomplete {
+				if err := os.Remove(filepath.Join(filepath.Dir(path), "state.md")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, useCatalog := range []bool{false, true} {
+				release := func() {}
+				if useCatalog {
+					release = StartCatalog(workspace)
+				}
+				ordinary, managed, err := Discover(workspace)
+				release()
+				if err == nil || !strings.Contains(err.Error(), "duplicate") || len(ordinary) != 0 || len(managed) != 0 {
+					t.Fatalf("catalog=%t: duplicate discovered: ordinary=%v managed=%v error=%v", useCatalog, ordinary, managed, err)
+				}
+			}
+		})
 	}
 }

@@ -95,11 +95,14 @@ func cloneSummaries(values []Summary) []Summary {
 	return result
 }
 
-func summaryStamps(workspace, root, slug string) ([3]catalogStamp, error) {
+func summaryStamps(workspace, root, slug string, mode trackingMode) ([3]catalogStamp, error) {
 	var stamps [3]catalogStamp
 	for i, name := range []string{ManifestName, "state.md", "plan.md"} {
-		f, err := openConfined(workspace, filepath.Join(root, slug, name), unix.O_RDONLY, 0)
+		f, err := openConfined(workspace, filepath.Join(root, slug, name), unix.O_RDONLY|unix.O_NONBLOCK, 0)
 		if err != nil {
+			if i != 0 {
+				err = missingTrackingCompanion(mode, name, err)
+			}
 			return stamps, err
 		}
 		var stat unix.Stat_t
@@ -113,26 +116,29 @@ func summaryStamps(workspace, root, slug string) ([3]catalogStamp, error) {
 	return stamps, nil
 }
 
-func (c *Catalog) load(root, slug string, archived bool) (*Summary, error) {
+func (c *Catalog) load(root, slug string, archived bool, mode trackingMode) (*Summary, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	key := filepath.Join(root, slug)
 	for attempt := 0; attempt < 2; attempt++ {
-		before, err := summaryStamps(c.workspace, root, slug)
+		before, err := summaryStamps(c.workspace, root, slug, mode)
 		if err != nil {
 			delete(c.files, key)
 			return nil, err
 		}
 		if entry, ok := c.files[key]; ok && entry.stamps == before {
+			if mode == ordinaryTracking && entry.summary.Schema == snajpagentManifestSchema {
+				return nil, errSnajpagentTrackingOnly
+			}
 			value := cloneSummary(entry.summary)
 			return &value, nil
 		}
-		summary, err := loadSummaryUncached(c.workspace, root, slug, archived)
+		summary, err := loadTrackingSummary(c.workspace, root, slug, archived, mode)
 		if err != nil {
 			delete(c.files, key)
 			return nil, err
 		}
-		after, err := summaryStamps(c.workspace, root, slug)
+		after, err := summaryStamps(c.workspace, root, slug, mode)
 		if err != nil {
 			delete(c.files, key)
 			return nil, err
