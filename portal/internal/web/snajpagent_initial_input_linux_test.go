@@ -12,10 +12,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 )
 
 func TestSnajpagentInitialInputDispatchOnceAndReconcilesOriginalOwner(t *testing.T) {
@@ -28,9 +30,9 @@ func TestSnajpagentInitialInputDispatchOnceAndReconcilesOriginalOwner(t *testing
 	if _, err := s.continueSnajpagentCreation(ctx, receipt, spec, peer, peer); err != nil {
 		t.Fatal(err)
 	}
-	neverResolve := func(context.Context, sessionlaunch.InitialInputRef) (string, error) {
+	neverResolve := func(context.Context, sessionlaunch.InitialInputRef, string) (*sessionview.Client, func(context.Context) error, error) {
 		t.Fatal("unadmitted operation resolved an owner")
-		return "", sessionlaunch.ErrHeld
+		return nil, nil, sessionlaunch.ErrHeld
 	}
 	if _, err := s.reconcileSnajpagentInitialInput(ctx, receipt, spec, peer, peer, neverResolve); !errors.Is(err, sessionlaunch.ErrHeld) {
 		t.Fatalf("lookup without an admitted issuance: %v", err)
@@ -149,15 +151,81 @@ func TestSnajpagentInitialInputDispatchOnceAndReconcilesOriginalOwner(t *testing
 	}
 }
 
+func TestSnajpagentInitialInputWithdrawalAfterControlAcquisition(t *testing.T) {
+	ctx := t.Context()
+	s, prepared, receipt, spec := snajpagentCompositionFixture(t)
+	peer := newSnajpagentCompositionPeer()
+	if _, err := s.acceptSnajpagentCreation(ctx, prepared, receipt); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.continueSnajpagentCreation(ctx, receipt, spec, peer, peer); err != nil {
+		t.Fatal(err)
+	}
+	var withdrawn atomic.Bool
+	s.config.CheckWorkspaceRegistration = func(context.Context, string, string) error {
+		if withdrawn.Load() {
+			return sessionlaunch.ErrHeld
+		}
+		return nil
+	}
+	id := receipt.Request.InitialInput.OperationID
+	socket, done := startSnajpagentInitialInputPeer(t, func(w *initialInputWirePeer) error {
+		if err := w.hello(peer.owner.SessionID, peer.owner.InstanceID); err != nil {
+			return err
+		}
+		if err := w.exchange(initialInputFrame{"type": "reserve"}, initialInputFrame{"type": "reserved", "generation": 7}); err != nil {
+			return err
+		}
+		if err := w.expect(initialInputFrame{"type": "commit", "generation": 7}); err != nil {
+			return err
+		}
+		withdrawn.Store(true)
+		if err := w.reply(initialInputFrame{"type": "bound", "generation": 7, "unrouted_drafts": true}); err != nil {
+			return err
+		}
+		return w.closed()
+	})
+	if err := s.dispatchSnajpagentInitialInput(ctx, receipt, spec, peer, peer, prepared.Wire, initialInputFixtureEndpoint(t, receipt, peer, socket)); !errors.Is(err, sessionlaunch.ErrHeld) {
+		t.Fatalf("withdrawn authority allowed input: %v", err)
+	}
+	awaitInitialInputPeer(t, done)
+
+	path := s.snajpagentInitialInputPath(receipt)
+	original, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	withdrawn.Store(false)
+	socket, done = startSnajpagentInitialInputPeer(t, func(w *initialInputWirePeer) error {
+		if err := w.hello(peer.owner.SessionID, peer.owner.InstanceID); err != nil {
+			return err
+		}
+		if err := w.exchange(initialInputFrame{"type": "receipt", "id": id},
+			initialInputFrame{"type": "result", "id": id, "status": "unknown"}); err != nil {
+			return err
+		}
+		return w.closed()
+	})
+	endpoint := initialInputFixtureEndpoint(t, receipt, peer, socket)
+	if err := s.dispatchSnajpagentInitialInput(ctx, receipt, spec, peer, peer, prepared.Wire, endpoint); !errors.Is(err, sessionlaunch.ErrHeld) {
+		t.Fatalf("an uncertain dispatch was attempted again: %v", err)
+	}
+	if progress, err := s.reconcileSnajpagentInitialInput(ctx, receipt, spec, peer, peer, endpoint); !errors.Is(err, sessionlaunch.ErrHeld) || progress.Phase != sessionlaunch.LeadProved {
+		t.Fatalf("unknown passive receipt escaped hold: %s, %v", progress.Phase, err)
+	}
+	awaitInitialInputPeer(t, done)
+	assertManagedNewFile(t, path, original)
+}
+
 func initialInputFixtureEndpoint(t *testing.T, receipt snajpagentCreationReceipt, peer *snajpagentCompositionPeer, socket string) snajpagentInitialInputEndpoint {
 	t.Helper()
-	return func(_ context.Context, ref sessionlaunch.InitialInputRef) (string, error) {
+	return func(ctx context.Context, ref sessionlaunch.InitialInputRef, _ string) (*sessionview.Client, func(context.Context) error, error) {
 		if ref.Owner != peer.owner || ref.Conversation.NativeID != peer.owner.SessionID ||
 			ref.Conversation.Incarnation != receipt.Snajpagent.LeadIncarnation ||
 			ref.OperationID != receipt.Request.InitialInput.OperationID {
 			t.Fatal("SV/1 endpoint was resolved for a different owner or request")
 		}
-		return socket, nil
+		return dialSnajpagentInputFixture(ctx, socket, ref)
 	}
 }
 

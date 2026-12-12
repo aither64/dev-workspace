@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/aither64/codex-web/codex"
+	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
@@ -47,12 +48,60 @@ func projectSnajpagentProvider(catalog codexproviders.Catalog, gatewayID string,
 	}, nil
 }
 
-func (s *Server) installedSnajpagentProvider(receipt snajpagentCreationReceipt) (providerconfig.Config, error) {
+// Keep the receipt and destination admission on the retained controller.
+// Only callers that proved an unissued attempt may bind action admission.
+func (s *Server) snajpagentActionController(retained *sessionlaunch.Controller, receipt snajpagentCreationReceipt, policy func(context.Context, snajpagentCreationReceipt) error) sessionlaunch.Controller {
+	action := *retained
+	action.Admit = func(ctx context.Context, ref agentbackend.SessionRef, id string) error {
+		return s.requireSnajpagentNewAction(ctx, receipt, policy, func(ctx context.Context) error { return retained.Admit(ctx, ref, id) })
+	}
+	return action
+}
+
+func (s *Server) requireSnajpagentNewAction(ctx context.Context, receipt snajpagentCreationReceipt, policy func(context.Context, snajpagentCreationReceipt) error, admit func(context.Context) error) error {
+	check := func(ctx context.Context) error { return s.checkSnajpagentNewActionPolicy(ctx, receipt, policy, admit) }
+	if err := check(ctx); err != nil {
+		return err
+	}
+	if s.config.SnajpagentNew == nil {
+		return nil
+	}
+	if _, err := s.installedSnajpagentProvider(ctx, receipt); err != nil {
+		return err
+	}
+	// The offline sample can wait. Reopen both authorities before handing
+	// control back to the effect caller.
+	return check(ctx)
+}
+
+func (s *Server) checkSnajpagentNewActionPolicy(ctx context.Context, receipt snajpagentCreationReceipt, policy func(context.Context, snajpagentCreationReceipt) error, admit func(context.Context) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := admit(ctx); err != nil {
+		return err
+	}
+	if err := s.requireProviderAdmission(); err != nil {
+		return err
+	}
+	if policy != nil {
+		if err := policy(ctx, receipt); err != nil {
+			return errors.Join(sessionlaunch.ErrHeld, err)
+		}
+		// The policy itself can wait. Keep the retained fence current.
+		if err := admit(ctx); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+func (s *Server) installedSnajpagentProvider(ctx context.Context, receipt snajpagentCreationReceipt) (providerconfig.Config, error) {
 	config, err := s.installedSnajpagentSelection(receipt.Request)
 	if err != nil {
 		return config, err
 	}
-	if _, err := snajpagentAcceptedProvider(config, receipt); err != nil {
+	if err := s.admitInstalledSnajpagentConfig(ctx, config, receipt); err != nil {
 		return providerconfig.Config{}, err
 	}
 	return config, nil
@@ -60,24 +109,43 @@ func (s *Server) installedSnajpagentProvider(receipt snajpagentCreationReceipt) 
 
 func (s *Server) installedSnajpagentSelection(request snajpagentNewRequest) (providerconfig.Config, error) {
 	installed := s.config.SnajpagentNew
-	catalog, err := codexproviders.ReadCatalog(codexproviders.DefaultCatalog)
+	if installed == nil {
+		return providerconfig.Config{}, sessionlaunch.ErrHeld
+	}
+	read := installed.readProviderCatalog
+	if read == nil {
+		read = func() (codexproviders.Catalog, error) {
+			return codexproviders.ReadCatalog(codexproviders.DefaultCatalog)
+		}
+	}
+	catalog, err := read()
 	if err != nil {
 		return providerconfig.Config{}, fmt.Errorf("%w: installed provider catalog unavailable", sessionlaunch.ErrHeld)
 	}
-	config, err := projectSnajpagentProvider(catalog, installed.GatewayProvider, request)
-	if err != nil {
-		return config, err
-	}
-	return config, checkInstalledSnajpagentEnrollment(config, installed.AuthDirectory)
+	return projectSnajpagentProvider(catalog, installed.GatewayProvider, request)
 }
 
 // The gateway uses an installed file reference. Keep credential contents
 // inside native execution. A private auth directory is a launch prerequisite
 // even for the gateway. Subscription needs separate positive native evidence.
-func checkInstalledSnajpagentEnrollment(config providerconfig.Config, authDirectory string) error {
-	if config.Primary.Profile != providerconfig.Gateway || config.Fallback != nil {
-		return fmt.Errorf("%w: positive native subscription enrollment is unavailable", sessionlaunch.ErrHeld)
+func checkInstalledSnajpagentEnrollment(ctx context.Context, config providerconfig.Config, installed *SnajpagentNewServices) error {
+	if ctx.Err() != nil || config.Fallback != nil {
+		return sessionlaunch.ErrHeld
 	}
+	if config.Primary.Profile == providerconfig.Subscription {
+		if installed.CheckSubscriptionEnrollment == nil {
+			return fmt.Errorf("%w: native subscription enrollment observation unavailable", sessionlaunch.ErrHeld)
+		}
+		state, err := installed.CheckSubscriptionEnrollment(ctx)
+		if err == nil && ctx.Err() == nil && state == EnrollmentValid {
+			return nil
+		}
+		return fmt.Errorf("%w: local subscription enrollment is unproved", sessionlaunch.ErrHeld)
+	}
+	if config.Primary.Profile != providerconfig.Gateway {
+		return sessionlaunch.ErrHeld
+	}
+	authDirectory := installed.AuthDirectory
 	if real, err := filepath.EvalSymlinks(authDirectory); err != nil || real != authDirectory {
 		return fmt.Errorf("%w: workspace auth directory unavailable", sessionlaunch.ErrHeld)
 	}
@@ -92,24 +160,27 @@ func checkInstalledSnajpagentEnrollment(config providerconfig.Config, authDirect
 	return nil
 }
 
-func (s *Server) authorizeInstalledSnajpagentProvider(ctx context.Context, receipt snajpagentCreationReceipt) (providerconfig.Config, error) {
-	config, err := s.authorizeInstalledSnajpagentSelection(ctx, receipt.Request)
-	if err != nil {
-		return config, err
-	}
+func (s *Server) admitInstalledSnajpagentConfig(ctx context.Context, config providerconfig.Config, receipt snajpagentCreationReceipt) error {
 	if _, err := snajpagentAcceptedProvider(config, receipt); err != nil {
-		return providerconfig.Config{}, err
+		return err
 	}
-	return config, nil
+	return checkInstalledSnajpagentEnrollment(ctx, config, s.config.SnajpagentNew)
 }
 
-func (s *Server) authorizeInstalledSnajpagentSelection(ctx context.Context, request snajpagentNewRequest) (providerconfig.Config, error) {
+func (s *Server) authorizeInstalledSnajpagentProvider(ctx context.Context, receipt snajpagentCreationReceipt, check func(context.Context) error) (providerconfig.Config, error) {
+	request := receipt.Request
 	config, err := s.installedSnajpagentSelection(request)
 	if err != nil {
 		return config, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
+	if err := s.admitInstalledSnajpagentConfig(ctx, config, receipt); err != nil {
+		return providerconfig.Config{}, err
+	}
+	if err := check(ctx); err != nil {
+		return providerconfig.Config{}, err
+	}
 	models, err := codexproviders.ReadModels(ctx, s.config.HostProfile, s.config.Workspace, s.config.WorkspaceName, request.HostProvider)
 	if err != nil {
 		return providerconfig.Config{}, errors.Join(sessionlaunch.ErrHeld, err)
@@ -121,7 +192,7 @@ func (s *Server) authorizeInstalledSnajpagentSelection(ctx context.Context, requ
 	}
 	// Match a fresh catalog projection after the model query. This holds a
 	// withdrawn or changed source even if the old catalog returned a model.
-	if err := ctx.Err(); err != nil {
+	if err := check(ctx); err != nil {
 		return providerconfig.Config{}, err
 	}
 	current, err := s.installedSnajpagentSelection(request)
@@ -130,6 +201,12 @@ func (s *Server) authorizeInstalledSnajpagentSelection(ctx context.Context, requ
 	}
 	if current != config {
 		return providerconfig.Config{}, sessionlaunch.ErrConflict
+	}
+	if err := s.admitInstalledSnajpagentConfig(ctx, current, receipt); err != nil {
+		return providerconfig.Config{}, err
+	}
+	if err := check(ctx); err != nil {
+		return providerconfig.Config{}, err
 	}
 	return current, nil
 }

@@ -1,6 +1,21 @@
 package web
 
-import "context"
+import (
+	"context"
+
+	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
+)
+
+// EnrollmentState is the installed native observer's local credential result.
+type EnrollmentState string
+
+const (
+	EnrollmentValid      EnrollmentState = "valid"
+	EnrollmentAbsent     EnrollmentState = "absent"
+	EnrollmentExpired    EnrollmentState = "expired"
+	EnrollmentRefreshDue EnrollmentState = "refresh_due"
+	EnrollmentUnknown    EnrollmentState = "unknown"
+)
 
 // SnajpagentNewServices is supplied only by trusted installed portal startup.
 // CheckAuthority reopens the root-managed declaration and checks the selected
@@ -10,6 +25,7 @@ type SnajpagentNewServices struct {
 	HostStateRoot, HostHelper, NixStore string
 	AuthDirectory, GatewayProvider      string
 	CheckAuthority                      func(context.Context) error
+	CheckSubscriptionEnrollment         func(context.Context) (EnrollmentState, error)
 	// CheckHistoryPair rechecks the declaration and exact qualified app/native
 	// pair. It admits no action. The Web caller independently checks ingress
 	// and the installed audience under its transition lock.
@@ -17,4 +33,7 @@ type SnajpagentNewServices struct {
 	// GatewayTextV1 carries the installed declaration's text-only mode for
 	// the qualified audience and pair. Mutations require fresh admission.
 	GatewayTextV1 bool
+
+	// Tests supply an isolated catalog. The installed default is host-owned.
+	readProviderCatalog func() (codexproviders.Catalog, error)
 }

@@ -17,6 +17,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	"golang.org/x/sys/unix"
 )
@@ -92,9 +93,6 @@ func (s *Server) continueSnajpagentNew(ctx context.Context, receipt snajpagentCr
 		}
 		host = controller
 	}
-	if verify == nil {
-		verify = ownerlaunch.VerifyDetached
-	}
 	spec := newSnajpagentLaunchSpec(receipt, runtime)
 	if installed := s.config.SnajpagentNew; installed != nil {
 		runtime.PackageRoot = newSnajpagentRootVerifier(installed.NixStore, installed.HostStateRoot, spec.PackageRoot, spec.Descriptor.AppStorePath)
@@ -102,23 +100,19 @@ func (s *Server) continueSnajpagentNew(ctx context.Context, receipt snajpagentCr
 	member := filepath.Join(spec.InstanceDirectory, "members", "lead")
 	dotdir := filepath.Join(member, "dotdir")
 	executable := filepath.Join(runtime.AppStorePath, "bin", "snajpagent")
-	endpoint := func(ctx context.Context, ref sessionlaunch.InitialInputRef) (string, error) {
-		if err := verify(ctx, dotdir, executable, ref.Owner); err != nil {
-			return "", fmt.Errorf("%w: original native owner unavailable: %w", sessionlaunch.ErrHeld, err)
-		}
-		return filepath.Join(dotdir, "sessions", ref.Owner.SessionID, "view.sock"), nil
-	}
-
-	return s.withSnajpagentCreationControllerLocks(ctx, receipt, spec, host, host, func(ctx context.Context, controller *sessionlaunch.Controller, locks snajpagentTrackingLocks) (sessionlaunch.Progress, error) {
-		if runtime.managedPolicy != nil {
-			admit := controller.Admit
-			controller.Admit = func(ctx context.Context, ref agentbackend.SessionRef, id string) error {
-				if err := admit(ctx, ref, id); err != nil {
-					return err
-				}
-				return runtime.managedPolicy(ctx, receipt)
+	endpoint := func(ctx context.Context, ref sessionlaunch.InitialInputRef, cgroup string) (*sessionview.Client, func(context.Context) error, error) {
+		if verify != nil {
+			if err := verify(ctx, dotdir, executable, ref.Owner); err != nil {
+				return nil, nil, err
 			}
+			return dialSnajpagentInputFixture(ctx, filepath.Join(dotdir, "sessions", ref.Owner.SessionID, "view.sock"), ref)
 		}
+		if err := ownerlaunch.VerifyDetached(ctx, dotdir, executable, ref.Owner); err != nil {
+			return nil, nil, fmt.Errorf("%w: original native owner unavailable: %w", sessionlaunch.ErrHeld, err)
+		}
+		return ownerlaunch.ConnectView(ctx, dotdir, executable, ref.Owner, cgroup)
+	}
+	return s.withSnajpagentCreationControllerLocks(ctx, receipt, spec, host, host, func(ctx context.Context, controller *sessionlaunch.Controller, locks snajpagentTrackingLocks) (sessionlaunch.Progress, error) {
 		receiptSHA := locks.receiptSHA256
 		if !track {
 			locks = snajpagentTrackingLocks{}
@@ -149,25 +143,11 @@ func (s *Server) runSnajpagentNewLocked(ctx context.Context, controller *session
 	if profile, err := filepath.EvalSymlinks(s.config.HostProfile); err != nil || profile != runtime.AppStorePath {
 		return sessionlaunch.Progress{}, sessionlaunch.ErrHeld
 	}
-	progress, err := controller.Inspect(spec)
-	missing := errors.Is(err, os.ErrNotExist)
-	if err != nil && !missing {
+	progress, missing, issuance, err := s.inspectSnajpagentNewInput(controller, spec, receipt)
+	if err != nil {
 		return progress, err
 	}
-	if missing {
-		// The continuation precedes binding reservation. A binding without
-		// its matching continuation cannot authorize a fresh provision.
-		_, err := controller.Bindings.LoadRetained(receipt.Request.Slug)
-		if !errors.Is(err, agentbackend.ErrNotBound) {
-			return progress, sessionlaunch.ErrConflict
-		}
-	}
-	issuance, err := s.readSnajpagentInitialInput(receipt)
-	if err == nil {
-		ref := snajpagentRetainedInitialInputRef(progress, receipt)
-		if !issuance.matches(receipt, progress.Binding, ref) {
-			return progress, sessionlaunch.ErrHeld
-		}
+	if issuance != nil {
 		if progress.Phase == sessionlaunch.Ready {
 			return s.finishSnajpagentNewTracking(ctx, controller, receipt, spec, progress, nil, locks)
 		}
@@ -175,15 +155,22 @@ func (s *Server) runSnajpagentNewLocked(ctx context.Context, controller *session
 			return progress, err
 		}
 		if locks.transition != nil {
-			if err := s.writeSnajpagentTracking(ctx, receipt, "prepare", locks); err != nil {
-				return progress, err
+			summary, err := session.FindSnajpagentTracking(receipt.Workspace, receipt.Request.Slug)
+			if err != nil || !matchesSnajpagentTracking(summary, receipt, "prepare") {
+				return progress, errors.Join(sessionlaunch.ErrHeld, err)
 			}
 		}
-		progress, err = reconcileSnajpagentInitialInputLocked(ctx, controller, receipt, spec, progress, issuance, endpoint)
+		progress, err = reconcileSnajpagentInitialInputLocked(ctx, controller, receipt, spec, progress, *issuance, endpoint)
 		return s.finishSnajpagentNewTracking(ctx, controller, receipt, spec, progress, err, locks)
 	}
-	if !errors.Is(err, os.ErrNotExist) || progress.Phase == sessionlaunch.InputProved || progress.Phase == sessionlaunch.Ready {
-		return progress, sessionlaunch.ErrHeld
+	if err := s.requireSnajpagentUnissuedWorker(receipt, progress); err != nil {
+		return progress, err
+	}
+	action := s.snajpagentActionController(controller, receipt, runtime.managedPolicy)
+	ref := agentbackend.SessionRef{Workspace: receipt.Workspace, Slug: receipt.Request.Slug, Incarnation: receipt.Snajpagent.SessionIncarnation}
+	admit := func() error { return action.Admit(ctx, ref, receipt.ReceiptID) }
+	if err := admit(); err != nil {
+		return progress, err
 	}
 
 	if runtime.Render == nil || runtime.PackageRoot == nil {
@@ -197,8 +184,15 @@ func (s *Server) runSnajpagentNewLocked(ctx context.Context, controller *session
 	if !validCreationRequestText(wire, session.MaxMessageBytes) || planDigest(wire) != input.WireSHA256 {
 		return progress, sessionlaunch.ErrConflict
 	}
+	if err := admit(); err != nil {
+		return progress, err
+	}
 	if s.config.SnajpagentNew != nil {
-		runtime.Provider, err = s.authorizeInstalledSnajpagentProvider(ctx, receipt)
+		runtime.Provider, err = s.authorizeInstalledSnajpagentProvider(ctx, receipt, func(ctx context.Context) error {
+			return s.checkSnajpagentNewActionPolicy(ctx, receipt, runtime.managedPolicy, func(ctx context.Context) error {
+				return controller.Admit(ctx, ref, receipt.ReceiptID)
+			})
+		})
 		if err != nil {
 			return progress, err
 		}
@@ -207,8 +201,6 @@ func (s *Server) runSnajpagentNewLocked(ctx context.Context, controller *session
 	if err != nil {
 		return progress, err
 	}
-	ref := agentbackend.SessionRef{Workspace: receipt.Workspace, Slug: receipt.Request.Slug, Incarnation: receipt.Snajpagent.SessionIncarnation}
-	admit := func() error { return controller.Admit(ctx, ref, receipt.ReceiptID) }
 	if err := admit(); err != nil {
 		return progress, err
 	}
@@ -217,6 +209,9 @@ func (s *Server) runSnajpagentNewLocked(ctx context.Context, controller *session
 		if err := provisionSnajpagentNew(ctx, runtime, spec, dotdir, config, false, nil); err != nil {
 			return progress, fmt.Errorf("%w: retained runtime provisioning unproved: %w", sessionlaunch.ErrHeld, err)
 		}
+	}
+	if err := admit(); err != nil {
+		return progress, err
 	}
 	if locks.transition != nil {
 		if err := s.writeSnajpagentTracking(ctx, receipt, "prepare", locks); err != nil {
@@ -234,19 +229,82 @@ func (s *Server) runSnajpagentNewLocked(ctx context.Context, controller *session
 			return progress, err
 		}
 	}
-	progress, err = controller.Continue(ctx, spec)
+	progress, err = action.Continue(ctx, spec)
 	if err != nil {
 		return progress, err
 	}
-	if err := s.dispatchSnajpagentInitialInputLocked(ctx, controller, receipt, progress, wire, endpoint); err != nil {
+	if err := s.dispatchSnajpagentInitialInputLocked(ctx, &action, receipt, progress, wire, endpoint); err != nil {
 		return progress, err
 	}
-	issuance, err = s.readSnajpagentInitialInput(receipt)
+	issued, err := s.readSnajpagentInitialInput(receipt)
 	if err != nil {
 		return progress, fmt.Errorf("%w: initial input issuance unavailable: %w", sessionlaunch.ErrHeld, err)
 	}
-	progress, err = reconcileSnajpagentInitialInputLocked(ctx, controller, receipt, spec, progress, issuance, endpoint)
+	progress, err = reconcileSnajpagentInitialInputLocked(ctx, controller, receipt, spec, progress, issued, endpoint)
 	return s.finishSnajpagentNewTracking(ctx, controller, receipt, spec, progress, err, locks)
+}
+
+// Inspect the whole retained input claim before opening any action path.
+func (s *Server) inspectSnajpagentNewInput(controller *sessionlaunch.Controller, spec sessionlaunch.Spec, receipt snajpagentCreationReceipt) (sessionlaunch.Progress, bool, *snajpagentInitialInputIssuance, error) {
+	progress, missing, err := inspectSnajpagentNewProgress(controller, spec)
+	if err != nil {
+		return progress, false, nil, err
+	}
+	issue, err := s.readSnajpagentInitialInput(receipt)
+	switch {
+	case err == nil:
+		ref := snajpagentRetainedInitialInputRef(progress, receipt)
+		if !issue.matches(receipt, progress.Binding, ref) {
+			return progress, false, nil, sessionlaunch.ErrHeld
+		}
+		return progress, false, &issue, nil
+	case !errors.Is(err, os.ErrNotExist), progress.Phase == sessionlaunch.InputProved, progress.Phase == sessionlaunch.Ready:
+		return progress, false, nil, sessionlaunch.ErrHeld
+	default:
+		return progress, missing, nil, nil
+	}
+}
+
+// A retained continuation with a missing binding is ambiguous. The binding
+// reader wraps its missing slot in both ErrNotBound and os.ErrNotExist.
+func inspectSnajpagentNewProgress(controller *sessionlaunch.Controller, spec sessionlaunch.Spec) (sessionlaunch.Progress, bool, error) {
+	progress, err := controller.Inspect(spec)
+	if err == nil {
+		return progress, false, nil
+	}
+	if errors.Is(err, agentbackend.ErrNotBound) || !errors.Is(err, os.ErrNotExist) {
+		return progress, false, errors.Join(sessionlaunch.ErrHeld, err)
+	}
+	// The continuation precedes binding reservation. A binding without
+	// its matching continuation cannot authorize a fresh provision.
+	if _, err := controller.Bindings.LoadRetained(spec.Descriptor.Slug); !errors.Is(err, agentbackend.ErrNotBound) {
+		return progress, false, sessionlaunch.ErrConflict
+	}
+	return progress, true, nil
+}
+
+func (s *Server) installedSnajpagentNeedsEnrollment(receipt snajpagentCreationReceipt) bool {
+	// Installed selection currently holds subscription fallback.
+	return s.config.SnajpagentNew != nil && receipt.Request.Profile == providerconfig.Subscription
+}
+
+// The native worker retains its own auth directory descriptor. A valid sample
+// of the configured path cannot authorize new dependent effects once a worker
+// may have started. Keep the original issued input's passive path independent.
+func (s *Server) requireSnajpagentUnissuedWorker(receipt snajpagentCreationReceipt, progress sessionlaunch.Progress) error {
+	if s.installedSnajpagentNeedsEnrollment(receipt) && snajpagentMayHaveWorker(progress.Phase) {
+		return fmt.Errorf("%w: original worker enrollment directory is unproved", sessionlaunch.ErrHeld)
+	}
+	return nil
+}
+
+func snajpagentMayHaveWorker(phase sessionlaunch.Phase) bool {
+	switch phase {
+	case "", sessionlaunch.Accepted, sessionlaunch.HostIssued, sessionlaunch.HostRunning, sessionlaunch.HostReady:
+		return false
+	default:
+		return true
+	}
 }
 
 func snajpagentAcceptedProvider(config providerconfig.Config, receipt snajpagentCreationReceipt) ([]byte, error) {

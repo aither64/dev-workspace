@@ -47,7 +47,12 @@ func loadServeSnajpagentNew(ctx context.Context, options serveOptions, checkRegi
 		}
 		return decodeSnajpagentNewAuthority(data)
 	}
-	return composeServeSnajpagentNew(ctx, options, checkRegistration, load, verifySnajpagentNewPackage)
+	services, err := composeServeSnajpagentNew(ctx, options, checkRegistration, load, verifySnajpagentNewPackage)
+	if err != nil || services == nil {
+		return services, err
+	}
+	services.CheckSubscriptionEnrollment = bindSnajpagentEnrollment(options, services, checkRegistration, verifySnajpagentEnrollmentPair)
+	return services, nil
 }
 
 func composeServeSnajpagentNew(ctx context.Context, options serveOptions, checkRegistration workspaceRegistrationReader,

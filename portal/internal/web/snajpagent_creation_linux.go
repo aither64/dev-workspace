@@ -143,7 +143,7 @@ func (s *Server) acceptSnajpagentReceiptLocked(ctx context.Context, transition *
 	if (expected == nil && occupancy.State != creationFree) || (expected != nil && occupancy.State != creationSameReservation) {
 		return zero, nil, errPreparationOccupied
 	}
-	if err := s.requireSnajpagentFirstReceiptAdmission(ctx, transition, receipt); err != nil {
+	if err := s.requireSnajpagentFirstReceiptAdmission(ctx, transition, receipt, nil); err != nil {
 		return zero, nil, err
 	}
 	if err := s.publishSnajpagentCreationReceipt(receipt); err != nil {
@@ -164,20 +164,27 @@ func (s *Server) acceptSnajpagentReceiptLocked(ctx context.Context, transition *
 	return accepted, &snajpagentProvisionGrant{server: s, receiptSHA: planDigest(string(raw))}, nil
 }
 
-func (s *Server) requireSnajpagentFirstReceiptAdmission(ctx context.Context, transition *os.File, receipt snajpagentCreationReceipt) error {
+func (s *Server) requireSnajpagentFirstReceiptAdmission(ctx context.Context, transition *os.File, receipt snajpagentCreationReceipt, policy func(context.Context, snajpagentCreationReceipt) error) error {
 	slug := receipt.Request.Slug
-	if err := s.requireCurrentHostProfileFor(slug); err != nil {
-		return err
+	check := func(ctx context.Context) error {
+		return s.checkSnajpagentNewActionPolicy(ctx, receipt, policy, func(ctx context.Context) error {
+			if err := s.requireSnajpagentCreationAdmission(ctx, transition, receipt); err != nil {
+				return err
+			}
+			if err := s.requireProviderAdmission(slug); err != nil {
+				return err
+			}
+			return s.requireCodexSessionBackend(slug)
+		})
 	}
-	if err := s.requireCodexSessionBackend(slug); err != nil {
+	if err := check(ctx); err != nil {
 		return err
 	}
 	if s.config.SnajpagentNew != nil {
-		if _, err := s.authorizeInstalledSnajpagentProvider(ctx, receipt); err != nil {
-			return err
-		}
+		_, err := s.authorizeInstalledSnajpagentProvider(ctx, receipt, check)
+		return err
 	}
-	return s.requireSnajpagentCreationAdmission(ctx, transition, receipt)
+	return nil
 }
 
 func (s *Server) publishSnajpagentCreationReceipt(receipt snajpagentCreationReceipt) error {
@@ -267,26 +274,32 @@ func (s *Server) withSnajpagentDestinationLocks(ctx context.Context, transition 
 	return operation(creation, runtime)
 }
 
-func (s *Server) requireSnajpagentCreationAdmission(ctx context.Context, transition *os.File, receipt snajpagentCreationReceipt) error {
-	slug := receipt.Request.Slug
+// The exact workspace and package fence applies to passive issued work
+// independently of the Codex provider catalog or operation state.
+func (s *Server) requireSnajpagentRetainedAuthority(ctx context.Context, transition *os.File) error {
 	if err := s.requireRegisteredWorkspace(ctx, transition); err != nil {
 		return err
 	}
-	if err := s.requireCurrentHostProfile(); err != nil {
+	if err := s.requireCurrentHostProfileIdentity(); err != nil {
 		return err
 	}
+	if selected, err := filepath.EvalSymlinks(s.config.HostProfile); err != nil || selected != s.config.PackageRoot {
+		return sessionlaunch.ErrHeld
+	}
 	if installed := s.config.SnajpagentNew; installed != nil {
-		if installed.CheckAuthority == nil {
-			return sessionlaunch.ErrHeld
-		}
-		if err := installed.CheckAuthority(ctx); err != nil {
+		if installed.CheckAuthority == nil || installed.CheckAuthority(ctx) != nil {
 			return fmt.Errorf("%w: installed snajpagent New authority changed", sessionlaunch.ErrHeld)
-		}
-		if _, err := s.installedSnajpagentProvider(receipt); err != nil {
-			return err
 		}
 	}
 	if err := s.requireMaintenanceAdmission(); err != nil {
+		return err
+	}
+	return ctx.Err()
+}
+
+func (s *Server) requireSnajpagentCreationAdmission(ctx context.Context, transition *os.File, receipt snajpagentCreationReceipt) error {
+	slug := receipt.Request.Slug
+	if err := s.requireSnajpagentRetainedAuthority(ctx, transition); err != nil {
 		return err
 	}
 	if owner, err := session.PendingLifecycle(receipt.Workspace, slug); err != nil || owner != "" {
@@ -332,7 +345,18 @@ type snajpagentInputLookup func(context.Context, sessionlaunch.InitialInputRef) 
 
 func (s *Server) continueSnajpagentCreation(ctx context.Context, receipt snajpagentCreationReceipt, spec sessionlaunch.Spec, host sessionlaunch.Host, worker sessionlaunch.Worker) (sessionlaunch.Progress, error) {
 	return s.withSnajpagentCreationController(ctx, receipt, spec, host, worker, func(ctx context.Context, controller *sessionlaunch.Controller) (sessionlaunch.Progress, error) {
-		return controller.Continue(ctx, spec)
+		progress, _, issuance, err := s.inspectSnajpagentNewInput(controller, spec, receipt)
+		if err != nil {
+			return progress, err
+		}
+		if issuance != nil {
+			return progress, sessionlaunch.ErrHeld
+		}
+		if err := s.requireSnajpagentUnissuedWorker(receipt, progress); err != nil {
+			return progress, err
+		}
+		action := s.snajpagentActionController(controller, receipt, nil)
+		return action.Continue(ctx, spec)
 	})
 }
 

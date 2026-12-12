@@ -1336,11 +1336,18 @@ func (s *Server) requireCurrentHostProfile() error {
 }
 
 func (s *Server) requireCurrentHostProfileFor(slugs ...string) error {
+	if err := s.requireCurrentHostProfileIdentity(); err != nil {
+		return err
+	}
+	return s.requireProviderAdmission(slugs...)
+}
+
+func (s *Server) requireCurrentHostProfileIdentity() error {
 	current, err := readHostProfileIdentity(s.config.HostProfile)
 	if err != nil || current != s.hostProfile {
 		return errors.New("portal belongs to a superseded workspace package generation; reload it")
 	}
-	return s.requireProviderAdmission(slugs...)
+	return nil
 }
 
 func (s *Server) health(w http.ResponseWriter, _ *http.Request) {

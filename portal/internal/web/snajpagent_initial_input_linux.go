@@ -21,10 +21,17 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// snajpagentInitialInputEndpoint resolves only the verified original owner.
-// The trusted resolver proves the full process identity and its owned socket.
-// The adapter independently checks native session and instance during hello.
-type snajpagentInitialInputEndpoint func(context.Context, sessionlaunch.InitialInputRef) (string, error)
+// The endpoint opens the exact original peer and returns its live custody
+// check. The caller keeps this client for the whole dispatch or lookup.
+type snajpagentInitialInputEndpoint func(context.Context, sessionlaunch.InitialInputRef, string) (*sessionview.Client, func(context.Context) error, error)
+
+func dialSnajpagentInputFixture(ctx context.Context, socket string, ref sessionlaunch.InitialInputRef) (*sessionview.Client, func(context.Context) error, error) {
+	if !filepath.IsAbs(socket) || filepath.Clean(socket) != socket || filepath.Base(socket) != "view.sock" {
+		return nil, nil, agentbackend.ErrBindingConflict
+	}
+	client, err := sessionview.Dial(ctx, socket, sessionview.Identity{SessionID: ref.Owner.SessionID, InstanceID: ref.Owner.InstanceID})
+	return client, func(ctx context.Context) error { return ctx.Err() }, err
+}
 
 // The exclusive writer claims the exact original native ID before any submit.
 // An issuance is not a native acknowledgement. It permits passive lookup after
@@ -60,20 +67,13 @@ func (i snajpagentInitialInputIssuance) matches(receipt snajpagentCreationReceip
 		receipt.matchesInitialInput(binding, snajpagentInitialInputTarget(ref), i.Observation)
 }
 
-func (i snajpagentInitialInputIssuance) bind(ctx context.Context, ref sessionlaunch.InitialInputRef, endpoint snajpagentInitialInputEndpoint) (*inputadapter.Adapter, backend.Identity, error) {
-	socket, err := endpoint(ctx, ref)
-	if err != nil {
-		return nil, backend.Identity{}, err
-	}
-	if !filepath.IsAbs(socket) || filepath.Clean(socket) != socket || filepath.Base(socket) != "view.sock" {
-		return nil, backend.Identity{}, agentbackend.ErrBindingConflict
-	}
+func (i snajpagentInitialInputIssuance) bind(ref sessionlaunch.InitialInputRef) (*inputadapter.Adapter, backend.Identity, error) {
 	conversation := ref.Conversation
 	identity := backend.Identity{BackendID: snajpagentNewBackend,
 		ScopeKey:       preparationDigest([]string{"snajpagent-new-input-v1", i.ReceiptID, conversation.Session.Workspace, conversation.Session.Slug, conversation.Session.Incarnation, conversation.Incarnation}),
 		ConversationID: conversation.NativeID, Directory: conversation.Session.Workspace, Generation: ref.Owner.InstanceID,
 	}
-	adapter, err := inputadapter.Bind(inputadapter.Target{Identity: identity, OwnerInstance: ref.Owner.InstanceID, SocketPath: socket},
+	adapter, err := inputadapter.Bind(inputadapter.Target{Identity: identity, OwnerInstance: ref.Owner.InstanceID},
 		inputadapter.Attempt{Identity: identity, OwnerInstance: ref.Owner.InstanceID,
 			Request: backend.SendRequest{ClientUserMessageID: i.Observation.OperationID, Message: i.Wire}})
 	return adapter, identity, err
@@ -140,11 +140,15 @@ func readSnajpagentPrivateRecord(file *os.File, limit int64) ([]byte, error) {
 // A retained or uncertain claim can never dispatch again.
 func (s *Server) dispatchSnajpagentInitialInput(ctx context.Context, receipt snajpagentCreationReceipt, spec sessionlaunch.Spec, host sessionlaunch.Host, worker sessionlaunch.Worker, wire string, endpoint snajpagentInitialInputEndpoint) error {
 	_, err := s.withSnajpagentCreationController(ctx, receipt, spec, host, worker, func(ctx context.Context, controller *sessionlaunch.Controller) (sessionlaunch.Progress, error) {
-		progress, err := controller.Inspect(spec)
+		progress, _, issuance, err := s.inspectSnajpagentNewInput(controller, spec, receipt)
 		if err != nil {
 			return progress, err
 		}
-		return progress, s.dispatchSnajpagentInitialInputLocked(ctx, controller, receipt, progress, wire, endpoint)
+		if issuance != nil {
+			return progress, sessionlaunch.ErrHeld
+		}
+		action := s.snajpagentActionController(controller, receipt, nil)
+		return progress, s.dispatchSnajpagentInitialInputLocked(ctx, &action, receipt, progress, wire, endpoint)
 	})
 	return err
 }
@@ -160,6 +164,9 @@ func (s *Server) dispatchSnajpagentInitialInputLocked(ctx context.Context, contr
 	if progress.Phase != sessionlaunch.LeadProved || progress.Binding.State != "creating" || progress.Binding.Revision != 2 {
 		return sessionlaunch.ErrHeld
 	}
+	if err := s.requireSnajpagentUnissuedWorker(receipt, progress); err != nil {
+		return err
+	}
 	ref := snajpagentRetainedInitialInputRef(progress, receipt)
 	issuance := snajpagentInitialInputIssuance{Schema: 1, ReceiptID: receipt.ReceiptID, Owner: ref.Owner, Wire: wire,
 		Observation: snajpagentInitialInputObservation{Target: snajpagentInitialInputTarget(ref),
@@ -174,11 +181,31 @@ func (s *Server) dispatchSnajpagentInitialInputLocked(ctx context.Context, contr
 		}
 		return sessionlaunch.ErrHeld
 	}
-	adapter, identity, err := issuance.bind(ctx, ref, endpoint)
+	adapter, identity, err := issuance.bind(ref)
 	if err != nil {
 		return err
 	}
 	if err := controller.Admit(ctx, ref.Conversation.Session, receipt.ReceiptID); err != nil {
+		return err
+	}
+	client, live, err := endpoint(ctx, ref, progress.Observed.ControlGroup)
+	if err != nil {
+		return err
+	}
+	if client == nil {
+		return sessionlaunch.ErrHeld
+	}
+	defer client.Close()
+	if live == nil {
+		return sessionlaunch.ErrHeld
+	}
+	recheck := func(ctx context.Context) error {
+		if err := controller.Admit(ctx, ref.Conversation.Session, receipt.ReceiptID); err != nil {
+			return err
+		}
+		return live(ctx)
+	}
+	if err := recheck(ctx); err != nil {
 		return err
 	}
 	data, err := json.Marshal(issuance)
@@ -188,7 +215,7 @@ func (s *Server) dispatchSnajpagentInitialInputLocked(ctx context.Context, contr
 	if err := publishSnajpagentPrivateFile(s.snajpagentInitialInputPath(receipt), data); err != nil {
 		return fmt.Errorf("%w: cannot confirm initial input issuance: %w", sessionlaunch.ErrHeld, err)
 	}
-	result, err := adapter.Dispatch(ctx, identity)
+	result, err := adapter.DispatchClient(ctx, identity, client, recheck)
 	if err != nil {
 		return fmt.Errorf("%w: initial input admission: %w", sessionlaunch.ErrHeld, err)
 	}
@@ -227,11 +254,27 @@ func reconcileSnajpagentInitialInputLocked(ctx context.Context, controller *sess
 		if fresh != ref {
 			return snajpagentObservedInput{}, sessionlaunch.ErrHeld
 		}
-		adapter, identity, err := issuance.bind(ctx, fresh, endpoint)
+		adapter, identity, err := issuance.bind(fresh)
 		if err != nil {
 			return snajpagentObservedInput{}, err
 		}
-		result, err := adapter.Lookup(ctx, identity)
+		client, live, err := endpoint(ctx, fresh, progress.Observed.ControlGroup)
+		if err != nil {
+			return snajpagentObservedInput{}, err
+		}
+		if client == nil {
+			return snajpagentObservedInput{}, sessionlaunch.ErrHeld
+		}
+		defer client.Close()
+		if live == nil {
+			return snajpagentObservedInput{}, sessionlaunch.ErrHeld
+		}
+		result, err := adapter.LookupClient(ctx, identity, client, func(ctx context.Context) error {
+			if err := controller.Admit(ctx, ref.Conversation.Session, receipt.ReceiptID); err != nil {
+				return err
+			}
+			return live(ctx)
+		})
 		if err != nil {
 			return snajpagentObservedInput{}, err
 		}
