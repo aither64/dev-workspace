@@ -403,25 +403,31 @@ func (p *protectedHistoryHostFixture) ExchangeWorker(ctx context.Context, fresh 
 }
 
 type protectedHistoryFixture struct {
-	server      *Server
-	config      Config
-	audience    snajpagentHistoryAudience
-	grant       *snajpagentHistoryGrant
-	host        *protectedHistoryHostFixture
-	path        string
-	initialID   string
-	initialSeq  uint64
-	marker      string
-	reads       atomic.Int32
-	opens       atomic.Int32
-	livePins    atomic.Int32
-	rechecks    atomic.Int32
-	stalePin    atomic.Bool
-	beforeRead  func()
-	readFailure error
+	server       *Server
+	config       Config
+	audience     snajpagentHistoryAudience
+	grant        *snajpagentHistoryGrant
+	host         *protectedHistoryHostFixture
+	path         string
+	initialID    string
+	initialSeq   uint64
+	marker       string
+	reads        atomic.Int32
+	opens        atomic.Int32
+	livePins     atomic.Int32
+	rechecks     atomic.Int32
+	stalePin     atomic.Bool
+	beforeRead   func()
+	afterRecheck func()
+	readFailure  error
 }
 
 func newProtectedHistoryFixture(t *testing.T, sensitive, attachments bool) *protectedHistoryFixture {
+	t.Helper()
+	return newProtectedHistoryFixtureWithCommitment(t, sensitive, attachments, false)
+}
+
+func newProtectedHistoryFixtureWithCommitment(t *testing.T, sensitive, attachments, committed bool) *protectedHistoryFixture {
 	t.Helper()
 	if os.Geteuid() == 0 {
 		t.Skip("the managed owner requires a non-root workspace UID")
@@ -442,6 +448,9 @@ func newProtectedHistoryFixture(t *testing.T, sensitive, attachments bool) *prot
 	receipt.Request.PreparationDigest = prepared.Preparation.SnapshotDigest
 	spec.Descriptor.AppStorePath = s.config.PackageRoot
 	spec.WorkspaceUID = uint32(os.Geteuid())
+	if committed {
+		spec.Worker.ManagedNewV1 = planDigest(receipt.Request.InitialInput.OperationID + receipt.Request.InitialInput.WireSHA256)
+	}
 	slug := receipt.Request.Slug
 	ctx := t.Context()
 	if _, err := s.acceptSnajpagentCreation(ctx, prepared, receipt); err != nil {
@@ -550,6 +559,9 @@ repositories: []
 						if fixture.stalePin.Load() {
 							return sessionlaunch.ErrHeld
 						}
+						if fixture.afterRecheck != nil {
+							fixture.afterRecheck()
+						}
 						return ctx.Err()
 					},
 					source: protectedHistorySourceFunc(func(_ context.Context, read history.PageRequest) (history.NativePage, error) {
@@ -650,6 +662,187 @@ func (f *protectedHistoryFixture) mountedLanding(t *testing.T) string {
 	}
 	f.grant, _ = f.server.snajpagentHistory.observedHistoryGrant(f.audience.receipt)
 	return match[1]
+}
+
+func TestInstalledSnajpagentReadDoesNotUseFixtureHistory(t *testing.T) {
+	fixture := &SnajpagentHistoryServices{Redaction: func(context.Context, agentbackend.ExecutionHandle) (SnajpagentHistoryRedaction, error) {
+		t.Fatal("installed reader tried fixture redaction")
+		return SnajpagentHistoryRedaction{}, nil
+	}}
+	config := Config{SnajpagentHistory: fixture}
+	if snajpagentHistoryServices(config) != fixture {
+		t.Fatal("standalone fixture history was unavailable")
+	}
+	config.SnajpagentNew = &SnajpagentNewServices{}
+	if snajpagentHistoryServices(config) != nil {
+		t.Fatal("unqualified installed reader selected fixture history")
+	}
+	config.SnajpagentNew.CheckHistoryPair = func(context.Context) error { return nil }
+	if snajpagentHistoryServices(config) != nil {
+		t.Fatal("qualified installed reader selected fixture history")
+	}
+}
+
+func TestInstalledSnajpagentProtectedHistoryUsesOriginalCommittedLead(t *testing.T) {
+	for _, installed := range []struct {
+		name      string
+		marked    bool
+		committed bool
+	}{
+		{name: "unqualified pair"},
+		{name: "legacy original worker", marked: true},
+		{name: "committed original worker", marked: true, committed: true},
+	} {
+		t.Run(installed.name, func(t *testing.T) {
+			f := newProtectedHistoryFixtureWithCommitment(t, true, false, installed.committed)
+			const heldID = "9c616a8a-57ab-4fe9-9b41-089b9be0fe7e"
+			held, grant, err := f.server.handoffManagedNew(t.Context(), heldID, managedNewFixtureInput("paused-second"),
+				managedNewFixtureRuntime(f.config.PackageRoot, f.config.SnajpagentHistory.HostStateRoot))
+			if err != nil || grant == nil {
+				t.Fatalf("fixture handoff: %v", err)
+			}
+			slug := f.audience.receipt.Slug
+			frozen := make(map[string][]byte)
+			for _, path := range []string{
+				f.server.preparationPath(heldID, false), f.server.creationPath(held.Slug), f.server.creationPath(slug),
+			} {
+				frozen[path], err = os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			template := f.config.SnajpagentHistory
+			f.config.SnajpagentHistory = nil
+			var pair, registry atomic.Bool
+			var pairChecks atomic.Int32
+			pair.Store(true)
+			registry.Store(true)
+			services := &SnajpagentNewServices{
+				HostStateRoot: template.HostStateRoot,
+				HostHelper:    "/nix/store/" + strings.Repeat("a", 32) + "-fixture/bin/workspace-snajpagent-host",
+			}
+			if installed.marked {
+				services.CheckHistoryPair = func(ctx context.Context) error {
+					pairChecks.Add(1)
+					if !pair.Load() {
+						return errors.New("private pair drift")
+					}
+					return ctx.Err()
+				}
+			}
+			f.config.SnajpagentNew = services
+			f.config.CheckWorkspaceRegistration = func(ctx context.Context, name, root string) error {
+				if !registry.Load() || name != f.audience.receipt.WorkspaceName || root != f.audience.receipt.Workspace {
+					return errors.New("private registry drift")
+				}
+				return ctx.Err()
+			}
+			f.server.Close()
+			server, err := New(f.config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(server.Close)
+			f.server = server
+			if retained := server.preparations[heldID]; !retained.managedNew() || retained.Slug != held.Slug {
+				t.Fatal("cold schema-4 preparation was not retained")
+			}
+			if _, _, err := server.readSnajpagentCreationReceipt(slug); err != nil {
+				t.Fatalf("cold schema-6 receipt was not retained: %v", err)
+			}
+			if issuer := server.snajpagentHistoryIssuer(); installed.marked {
+				if issuer == nil || !issuer.services.protected.requireCommittedLead {
+					t.Fatal("configured installed history did not use the committed-lead gate")
+				}
+				// Replace only the test's live peering endpoints, after the
+				// production constructor selects the installed read path.
+				issuer.services.protected.host = template.protected.host
+				issuer.services.protected.open = template.protected.open
+			} else if issuer != nil {
+				t.Fatal("schema-1 decoding enabled a history issuer without qualification")
+			}
+			if installed.committed {
+				work := f.mountedRequest(t, "/api/index-status", "", nil)
+				if work.Code != http.StatusOK || !strings.Contains(work.Body.String(), "protectedWorkLinks") ||
+					pairChecks.Load() != 2 || f.opens.Load() != 0 {
+					t.Fatalf("installed Work did not use two qualification checks and zero native reads: %d / %d / %d",
+						work.Code, pairChecks.Load(), f.opens.Load())
+				}
+				token := f.mountedLanding(t)
+				assertProtectedHistoryPage(t, f.mountedRequest(t, f.path, token, nil), f)
+				if checks := pairChecks.Load(); checks != 19 {
+					t.Fatalf("installed Work, shell and read used %d qualification checks, want 19", checks)
+				}
+				if f.opens.Load() != 1 || f.reads.Load() != 1 || f.host.inspections.Load() != 2 {
+					t.Fatalf("unexpected protected read count: %d opens, %d reads, %d owner checks",
+						f.opens.Load(), f.reads.Load(), f.host.inspections.Load())
+				}
+				registry.Store(false)
+				assertProtectedHistoryHeld(t, f.mountedRequest(t, f.path, token, nil).ResponseRecorder)
+				if f.opens.Load() != 1 {
+					t.Fatal("registry drift reached native helper")
+				}
+				registry.Store(true)
+				next := f.mountedLanding(t)
+				if token == next {
+					t.Fatal("withdrawn authority reused the old scope")
+				}
+				f.beforeRead = func() { pair.Store(false) }
+				assertProtectedHistoryHeld(t, f.mountedRequest(t, f.path, next, nil).ResponseRecorder)
+				if f.livePins.Load() != 0 || len(server.snajpagentHistory.grants) != 0 {
+					t.Fatal("late pair withdrawal retained the original page grant or pin")
+				}
+
+				f.beforeRead = nil
+				pair.Store(true)
+				last := f.mountedLanding(t)
+				lastGrant := f.grant
+				if same := f.mountedLanding(t); same != last {
+					t.Fatal("unchanged authority replaced the scope")
+				}
+				normal := f.mountedRequest(t, f.path, last, nil)
+				assertProtectedHistoryPage(t, normal, f)
+				if normal.flushes != 1 {
+					t.Fatal("current scope did not flush its protected response")
+				}
+				opens, reads, rechecks, inspections := f.opens.Load(), f.reads.Load(), f.rechecks.Load(), f.host.inspections.Load()
+				f.afterRecheck = func() { pair.Store(false) }
+				denied := f.mountedRequest(t, f.path, last, nil)
+				assertProtectedHistoryHeld(t, denied.ResponseRecorder)
+				if denied.flushes != 0 || !denied.deadline.IsZero() {
+					t.Fatal("withdrawal during the final pin check reached protected transport publication")
+				}
+				if f.opens.Load() != opens+1 || f.reads.Load() != reads+1 || f.rechecks.Load() != rechecks+1 || f.host.inspections.Load() != inspections+2 {
+					t.Fatal("late withdrawal changed native read or custody costs")
+				}
+				if f.livePins.Load() != 0 || len(server.snajpagentHistory.grants) != 0 || lastGrant.ctx.Err() == nil {
+					t.Fatal("withdrawal during the final pin check retained the grant or pin")
+				}
+				pair.Store(true)
+				stale := f.mountedRequest(t, f.path, last, nil)
+				assertProtectedHistoryHeld(t, stale.ResponseRecorder)
+				if stale.Code != http.StatusNotFound || !strings.Contains(stale.Body.String(), "conversation_scope_retired") || f.opens.Load() != opens+1 {
+					t.Fatal("restored authority reused a scope withdrawn during the final pin check")
+				}
+			} else {
+				assertProtectedHistoryHeld(t, f.mountedRequest(t, "/"+slug+"/", "", nil).ResponseRecorder)
+				assertProtectedHistoryHeld(t, f.mountedRequest(t, f.path, strings.Repeat("e", 64), nil).ResponseRecorder)
+				if f.opens.Load() != 0 || f.host.inspections.Load() != 0 {
+					t.Fatal("unqualified reader reached the native history endpoints")
+				}
+			}
+			if f.host.started != 1 || f.host.workersStarted != 1 {
+				t.Fatal("read-only command path attempted another start")
+			}
+			for path, before := range frozen {
+				after, err := os.ReadFile(path)
+				if err != nil || !slices.Equal(after, before) {
+					t.Fatalf("passive retained input changed: %v", err)
+				}
+			}
+		})
+	}
 }
 
 func TestSnajpagentProtectedHistoryMountedIncompleteArchive(t *testing.T) {
@@ -1103,6 +1296,7 @@ func (f *protectedHistoryFixture) writePrivacyMarker(t *testing.T) {
 type protectedHistoryResponse struct {
 	*httptest.ResponseRecorder
 	deadline time.Time
+	flushes  int
 	before   func()
 }
 
@@ -1111,7 +1305,10 @@ func (w *protectedHistoryResponse) SetWriteDeadline(deadline time.Time) error {
 	return nil
 }
 
-func (w *protectedHistoryResponse) FlushError() error { return nil }
+func (w *protectedHistoryResponse) FlushError() error {
+	w.flushes++
+	return nil
+}
 
 func (w *protectedHistoryResponse) Write(data []byte) (int, error) {
 	if w.before != nil {

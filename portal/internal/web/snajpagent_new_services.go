@@ -10,4 +10,8 @@ type SnajpagentNewServices struct {
 	HostStateRoot, HostHelper, NixStore string
 	AuthDirectory, GatewayProvider      string
 	CheckAuthority                      func(context.Context) error
+	// CheckHistoryPair rechecks the declaration and exact qualified app/native
+	// pair. It admits no action. The Web caller independently checks ingress
+	// and the installed audience under its transition lock.
+	CheckHistoryPair func(context.Context) error
 }

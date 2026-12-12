@@ -16,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	portalweb "github.com/aither64/dev-workspace/portal/internal/web"
 	"golang.org/x/sys/unix"
 )
@@ -45,7 +46,30 @@ func loadServeSnajpagentNew(ctx context.Context, options serveOptions, checkRegi
 		}
 		return decodeSnajpagentNewAuthority(data)
 	}
-	return composeSnajpagentNew(ctx, options, checkRegistration, load, verifySnajpagentNewPackage)
+	return composeServeSnajpagentNew(ctx, options, checkRegistration, load, verifySnajpagentNewPackage)
+}
+
+func composeServeSnajpagentNew(ctx context.Context, options serveOptions, checkRegistration workspaceRegistrationReader,
+	load func() (snajpagentNewAuthority, error), verifyPackage func(serveOptions, snajpagentNewAuthority) error) (*portalweb.SnajpagentNewServices, error) {
+	services, err := composeSnajpagentNew(ctx, options, checkRegistration, load, verifyPackage)
+	if services == nil || options.snajpagentReadAudience == nil {
+		return services, err
+	}
+	native, err := snajpagentReadNative(options.packageRoot)
+	if err == nil {
+		checkAuthority := services.CheckAuthority
+		services.CheckHistoryPair = func(ctx context.Context) error {
+			if err := checkAuthority(ctx); err != nil {
+				return err
+			}
+			current, err := snajpagentReadNative(options.packageRoot)
+			if err != nil || current != native {
+				return errSnajpagentNewAuthority
+			}
+			return ctx.Err()
+		}
+	}
+	return services, nil
 }
 
 func composeSnajpagentNew(ctx context.Context, options serveOptions, checkRegistration func(context.Context, string, string) error,
@@ -73,21 +97,52 @@ func composeSnajpagentNew(ctx context.Context, options serveOptions, checkRegist
 	}
 	digest := sha256.Sum256([]byte(authority.WorkspaceRoot))
 	key := fmt.Sprintf("%s-%x", filepath.Base(authority.WorkspaceRoot), digest[:8])
+	checkAuthority := func(ctx context.Context) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		current, err := load()
+		if err != nil || current != authority {
+			return errSnajpagentNewAuthority
+		}
+		return verifyPackage(options, current)
+	}
 	return &portalweb.SnajpagentNewServices{
 		HostStateRoot: authority.StateRoot, HostHelper: authority.HostHelper, NixStore: authority.NixStore,
 		AuthDirectory:   filepath.Join(authority.OwnerHome, ".local/state/dev-workspaces/snajpagent", key, "dotdir/auth"),
-		GatewayProvider: authority.GatewayProvider,
-		CheckAuthority: func(ctx context.Context) error {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			current, err := load()
-			if err != nil || current != authority {
-				return errSnajpagentNewAuthority
-			}
-			return verifyPackage(options, current)
-		},
+		GatewayProvider: authority.GatewayProvider, CheckAuthority: checkAuthority,
 	}, nil
+}
+
+// snajpagentReadNative returns the exact native executable from the qualified
+// same-app marker. Both app and native paths must belong to immutable outputs.
+func snajpagentReadNative(app string) (string, error) {
+	if !snajpagentNewStorePath.MatchString(app) {
+		return "", errSnajpagentNewAuthority
+	}
+	native, err := os.Readlink(filepath.Join(app, "bin", "snajpagent"))
+	if err != nil || !snajpagentStoreProgram(native, "snajpagent") {
+		return "", errSnajpagentNewAuthority
+	}
+	for _, directory := range []string{
+		app, filepath.Join(app, "bin"), filepath.Join(app, "share"), filepath.Join(app, "share", "dev-workspace"),
+		filepath.Dir(filepath.Dir(native)), filepath.Dir(native),
+	} {
+		var info unix.Stat_t
+		if unix.Lstat(directory, &info) != nil || info.Uid != 0 ||
+			info.Mode&unix.S_IFMT != unix.S_IFDIR || info.Mode&0o222 != 0 {
+			return "", errSnajpagentNewAuthority
+		}
+	}
+	var info unix.Stat_t
+	if unix.Lstat(native, &info) != nil || info.Uid != 0 || info.Mode&unix.S_IFMT != unix.S_IFREG ||
+		info.Mode&0o222 != 0 || info.Mode&0o111 == 0 {
+		return "", errSnajpagentNewAuthority
+	}
+	if marked, err := supervisor.ReadManagedNewMarker(app); err != nil || !marked {
+		return "", errSnajpagentNewAuthority
+	}
+	return native, nil
 }
 
 func decodeSnajpagentNewAuthority(data []byte) (snajpagentNewAuthority, error) {

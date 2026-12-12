@@ -86,7 +86,7 @@ func run(ctx context.Context, launch Launch, verifyExecutable func(string) error
 	}
 	var worker *workerServer
 	if launch.AuthDirectory != "" {
-		managedNew, err := readManagedNewMarker(descriptor.AppStorePath)
+		managedNew, err := ReadManagedNewMarker(descriptor.AppStorePath)
 		if err != nil {
 			return err
 		}
@@ -99,9 +99,9 @@ func run(ctx context.Context, launch Launch, verifyExecutable func(string) error
 	return serve(ctx, dir, observation, worker)
 }
 
-// The package test issues this canonical marker only for a qualified final
-// native executable in the same immutable app as the supervisor.
-func readManagedNewMarker(app string) (bool, error) {
+// ReadManagedNewMarker checks the package marker for the qualified native
+// executable in the same immutable app as the supervisor.
+func ReadManagedNewMarker(app string) (bool, error) {
 	path := filepath.Join(app, "share", "dev-workspace", "snajpagent-managed-new.json")
 	marker, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if errors.Is(err, os.ErrNotExist) {

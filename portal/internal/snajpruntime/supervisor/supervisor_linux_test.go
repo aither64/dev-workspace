@@ -239,7 +239,7 @@ func waitFor(t *testing.T, ready func() bool) {
 func TestManagedNewMarkerRefusesUnqualifiedFile(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, "share", "dev-workspace", "snajpagent-managed-new.json")
-	if got, err := readManagedNewMarker(root); err != nil || got {
+	if got, err := ReadManagedNewMarker(root); err != nil || got {
 		t.Fatalf("unmarked app = %v, %v", got, err)
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
@@ -249,13 +249,13 @@ func TestManagedNewMarkerRefusesUnqualifiedFile(t *testing.T) {
 	if err := os.WriteFile(path, []byte(exact+"\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := readManagedNewMarker(root); err == nil || got {
+	if got, err := ReadManagedNewMarker(root); err == nil || got {
 		t.Fatalf("writable marker = %v, %v", got, err)
 	}
 	if err := os.Chmod(path, 0444); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := readManagedNewMarker(root); os.Geteuid() == 0 && (err != nil || !got) ||
+	if got, err := ReadManagedNewMarker(root); os.Geteuid() == 0 && (err != nil || !got) ||
 		os.Geteuid() != 0 && (err == nil || got) {
 		t.Fatalf("read-only marker with UID %d = %v, %v", os.Geteuid(), got, err)
 	}
@@ -265,7 +265,7 @@ func TestManagedNewMarkerRefusesUnqualifiedFile(t *testing.T) {
 	if err := os.Symlink(filepath.Join(root, "elsewhere"), path); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := readManagedNewMarker(root); err == nil || got {
+	if got, err := ReadManagedNewMarker(root); err == nil || got {
 		t.Fatalf("symlink marker = %v, %v", got, err)
 	}
 }

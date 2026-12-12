@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	"golang.org/x/sys/unix"
 )
 
@@ -75,7 +77,8 @@ func TestInstalledSnajpagentNewOptInAndDrift(t *testing.T) {
 		t.Fatal("installed New accepted absent registry reader")
 	}
 	services, err := composeSnajpagentNew(ctx, options, checkRegistration, load, verify)
-	if err != nil || services == nil || packageChecks != 1 || services.HostHelper != authority.HostHelper ||
+	if err != nil || services == nil || services.CheckHistoryPair != nil || packageChecks != 1 ||
+		services.HostHelper != authority.HostHelper ||
 		!strings.HasPrefix(services.AuthDirectory, filepath.Join(authority.OwnerHome, ".local/state/dev-workspaces/snajpagent/work-")) {
 		t.Fatalf("selected workspace startup = %v, %v", services, err)
 	}
@@ -163,5 +166,181 @@ func TestInstalledSnajpagentNewWrappedNixStore(t *testing.T) {
 				t.Fatalf("wrapped nix-store admission = %t", got)
 			}
 		})
+	}
+}
+
+func TestInstalledSnajpagentReadCommandComposition(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("installed portal runs as workspace owner")
+	}
+	proof := os.Getenv("PORTAL_TEST_SNAJPAGENT_READ_PAIR")
+	if proof == "" {
+		t.Skip("requires the retained qualified package fixture")
+	}
+	var derivations struct {
+		App, Native struct{ Output string }
+	}
+	data, err := os.ReadFile(filepath.Join(proof, "derivations.json"))
+	if err != nil || json.Unmarshal(data, &derivations) != nil {
+		t.Fatalf("read fixture package identity: %v", err)
+	}
+	app, err := filepath.EvalSymlinks(filepath.Join(proof, "candidate"))
+	if err != nil || app != derivations.App.Output {
+		t.Fatalf("fixture app identity changed: %v", err)
+	}
+	if native, err := snajpagentReadNative(app); err != nil || native != filepath.Join(derivations.Native.Output, "bin", "snajpagent") {
+		t.Fatalf("qualified fixture pair held: %v", err)
+	}
+
+	root := t.TempDir()
+	state := filepath.Join(root, "state")
+	profile := filepath.Join(root, "profile")
+	if err := os.Symlink(app, profile); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DEV_WORKSPACES_NAMESPACE", "fixture-namespace")
+	t.Setenv("DEV_WORKSPACES_RUNTIME_DIR", "")
+	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(root, "xdg"))
+	runtime := filepath.Join(root, "xdg", "fixture-namespace")
+	const name = "fixture"
+	instance := filepath.Join(runtime, name)
+	authorityDir := filepath.Join(instance, "authority")
+	if err := os.MkdirAll(authorityDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	authority := snajpagentNewAuthority{
+		Schema: 1, WorkspaceName: name, WorkspaceRoot: filepath.Join(root, "work"), OwnerUID: os.Geteuid(),
+		OwnerHome: root, StateRoot: filepath.Join(root, "native-state"), GatewayProvider: "unused-test-gateway",
+	}
+	options := serveOptions{
+		workspace: authority.WorkspaceRoot, workspaceName: name, userStateRoot: state, packageRoot: app, hostProfile: profile,
+		transitionLock: filepath.Join(state, "transition.lock"), authorityDir: authorityDir,
+		unixSocket: filepath.Join(instance, "portal.sock"), codexSocket: filepath.Join(instance, "app-server.sock"),
+		baseURL:        "https://fixture.example.test",
+		trustedOrigins: trustedOriginValues{"https://one.example.test", "https://two.example.test"},
+	}
+	path := filepath.Join(root, "registry.json")
+	entry := workspaceBinding{Name: name, Root: options.workspace, Hostname: "fixture.example.test",
+		Aliases: []string{"two.example.test", "one.example.test"}}
+	writeRegistry := func(entry workspaceBinding) {
+		t.Helper()
+		wire, err := json.Marshal(workspaceRegistry{Schema: 1, Workspaces: []workspaceBinding{entry}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, wire, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeRegistry(entry)
+	load := func() (snajpagentNewAuthority, error) { return authority, nil }
+	verify := func(options serveOptions, current snajpagentNewAuthority) error {
+		// The root-owned /etc declaration and Nix helper authority belong to
+		// the installed guest. Use its selected-profile check on disposable
+		// state here and exercise the real package capability reader.
+		selected, err := filepath.EvalSymlinks(options.hostProfile)
+		if err != nil || selected != options.packageRoot || current.OwnerUID != os.Geteuid() {
+			return errSnajpagentNewAuthority
+		}
+		return nil
+	}
+	ordinary := workspaceRegistrationCheck(path)
+	withoutHTTP := options
+	withoutHTTP.baseURL, withoutHTTP.unixSocket, withoutHTTP.trustedOrigins = "", "", nil
+	cli, err := composeServeSnajpagentNew(t.Context(), withoutHTTP, ordinary, load, verify)
+	if err != nil || cli == nil || cli.CheckAuthority(t.Context()) != nil || cli.CheckHistoryPair != nil {
+		t.Fatalf("HTTP-independent authority changed: %v", err)
+	}
+	options.snajpagentReadAudience = workspaceHistoryRegistrationCheck(path, options)
+	services, err := composeServeSnajpagentNew(t.Context(), options, ordinary, load, verify)
+	if err != nil || services == nil || services.CheckHistoryPair == nil || services.CheckHistoryPair(t.Context()) != nil {
+		t.Fatalf("schema-1 reader was unavailable: %v", err)
+	}
+	check := options.snajpagentReadAudience
+	if check == nil || check(t.Context(), name, options.workspace) != nil {
+		t.Fatal("configured socket and exact audience did not admit before listener creation")
+	}
+	t.Run("valid audience without managed New marker", func(t *testing.T) {
+		candidate := os.Getenv("PORTAL_TEST_SNAJPAGENT_READ_UNMARKED")
+		if candidate == "" {
+			t.Skip("requires an existing unmarked app fixture")
+		}
+		unmarked, err := filepath.EvalSymlinks(candidate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if native, err := os.Readlink(filepath.Join(unmarked, "bin", "snajpagent")); err != nil || !snajpagentStoreProgram(native, "snajpagent") {
+			t.Fatalf("unmarked fixture lacks a direct native link: %v", err)
+		}
+		marker, err := readSnajpagentAuthorityFile(filepath.Join(unmarked, "share", "dev-workspace", "snajpagent-runtime.json"), 0)
+		if err != nil || decodeSnajpagentNewMarker(marker) != nil {
+			t.Fatalf("unmarked fixture lacks the installed supervisor marker: %v", err)
+		}
+		if marked, err := supervisor.ReadManagedNewMarker(unmarked); marked || err != nil {
+			t.Fatalf("unmarked fixture is not missing the managed New marker: %v", err)
+		}
+		unmarkedOptions := options
+		unmarkedOptions.packageRoot = unmarked
+		unmarkedOptions.hostProfile = filepath.Join(t.TempDir(), "profile")
+		if err := os.Symlink(unmarked, unmarkedOptions.hostProfile); err != nil {
+			t.Fatal(err)
+		}
+		unmarkedOptions.snajpagentReadAudience = workspaceHistoryRegistrationCheck(path, unmarkedOptions)
+		if check := unmarkedOptions.snajpagentReadAudience; check == nil || check(t.Context(), name, options.workspace) != nil {
+			t.Fatal("unmarked app did not preserve the exact workspace audience")
+		}
+		services, err := composeServeSnajpagentNew(t.Context(), unmarkedOptions, ordinary, load, verify)
+		if err != nil || services == nil || services.CheckAuthority(t.Context()) != nil || services.CheckHistoryPair != nil {
+			t.Fatalf("unmarked app did not leave only passive decoding: %v", err)
+		}
+	})
+	t.Setenv("DEV_WORKSPACES_RUNTIME_DIR", runtime)
+	if checkOverride := workspaceHistoryRegistrationCheck(path, options); checkOverride == nil ||
+		checkOverride(t.Context(), name, options.workspace) != nil {
+		t.Fatal("exact configured runtime override did not admit")
+	}
+	for _, changed := range []workspaceBinding{
+		{Name: name, Root: options.workspace, Hostname: "other.example.test", Aliases: entry.Aliases},
+		{Name: name, Root: options.workspace, Hostname: entry.Hostname, Aliases: []string{"one.example.test"}},
+		{Name: name, Root: options.workspace, Hostname: entry.Hostname, Aliases: []string{"one.example.test", "other.example.test"}},
+	} {
+		writeRegistry(changed)
+		if check(t.Context(), name, options.workspace) == nil || ordinary(t.Context(), name, options.workspace) != nil {
+			t.Fatal("fresh managed audience admitted registry drift or changed the ordinary reader")
+		}
+	}
+	writeRegistry(entry)
+	if check(t.Context(), name, filepath.Join(root, "foreign")) == nil {
+		t.Fatal("managed audience admitted a different root")
+	}
+	if err := os.Chmod(authorityDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if check(t.Context(), name, options.workspace) == nil {
+		t.Fatal("managed audience admitted a changed private runtime")
+	}
+	if err := os.Chmod(authorityDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	badSocket := options
+	badSocket.unixSocket = filepath.Join(root, "foreign.sock")
+	badSocket.snajpagentReadAudience = workspaceHistoryRegistrationCheck(path, badSocket)
+	unbound, err := composeServeSnajpagentNew(t.Context(), badSocket, ordinary, load, verify)
+	if err != nil || unbound == nil || unbound.CheckHistoryPair != nil || unbound.CheckAuthority(t.Context()) != nil {
+		t.Fatal("invalid socket did not leave only ordinary and passive decoding")
+	}
+	authority.GatewayProvider = "changed-declaration"
+	if services.CheckHistoryPair(t.Context()) == nil {
+		t.Fatal("read callback reused changed declaration")
+	}
+	authority.GatewayProvider = "unused-test-gateway"
+	if err := os.Remove(profile); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(root, profile); err != nil {
+		t.Fatal(err)
+	}
+	if services.CheckHistoryPair(t.Context()) == nil {
+		t.Fatal("read callback reused changed package selection")
 	}
 }
