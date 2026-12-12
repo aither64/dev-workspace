@@ -235,7 +235,7 @@ func hasWriterDescriptors(ctx context.Context, proc *os.File, directory, journal
 	if (err != nil && err != io.EOF) || len(names) > maxWriterDescriptors {
 		return false
 	}
-	var directories, journals int
+	var directoryOpen, journalWritable bool
 	for _, name := range names {
 		if ctx.Err() != nil {
 			return false
@@ -248,7 +248,7 @@ func hasWriterDescriptors(ctx context.Context, proc *os.File, directory, journal
 		switch journalFileID(&stat) {
 		case directory:
 			if stat.Mode&unix.S_IFMT == unix.S_IFDIR {
-				directories++
+				directoryOpen = true
 			}
 		case journal:
 			flags, ok := writerDescriptorFlags(procFD, name)
@@ -257,11 +257,14 @@ func hasWriterDescriptors(ctx context.Context, proc *os.File, directory, journal
 			}
 			if stat.Mode&unix.S_IFMT == unix.S_IFREG && flags&unix.O_PATH == 0 &&
 				(flags&unix.O_ACCMODE == unix.O_RDWR || flags&unix.O_ACCMODE == unix.O_WRONLY) {
-				journals++
+				journalWritable = true
 			}
 		}
 	}
-	return directories == 1 && journals == 1
+	// Terminal and view listeners can hold duplicates of the directory, and
+	// native history can duplicate the writable journal. The join is to the
+	// pinned files on the same writer, independent of descriptor cardinality.
+	return directoryOpen && journalWritable
 }
 
 func writerDescriptorFlags(procFD int, name string) (uint64, bool) {

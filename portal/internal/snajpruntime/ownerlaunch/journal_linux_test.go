@@ -29,8 +29,8 @@ func TestJournalPinJoinsOriginalWriterDescriptors(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, mode := range []string{
-		"exact", "changed bound", "journal replaced", "directory replaced",
-		"old writer inode", "read-only journal", "missing directory descriptor", "extra writer descriptor", "descriptor limit",
+		"exact", "exact descriptor aliases", "changed bound", "journal replaced", "directory replaced",
+		"old writer inode", "read-only journal", "missing directory descriptor", "descriptor limit",
 		"active", "wrong cgroup", "wrong birth", "wrong owner instance",
 	} {
 		t.Run(mode, func(t *testing.T) {
@@ -56,7 +56,7 @@ func TestJournalPinJoinsOriginalWriterDescriptors(t *testing.T) {
 
 			pin, err := PinJournal(t.Context(), dotdir, executable, owner, ownerGroup)
 			switch mode {
-			case "exact", "changed bound", "journal replaced", "directory replaced":
+			case "exact", "exact descriptor aliases", "changed bound", "journal replaced", "directory replaced":
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -80,7 +80,7 @@ func TestJournalPinJoinsOriginalWriterDescriptors(t *testing.T) {
 				}
 			}
 			switch mode {
-			case "exact":
+			case "exact", "exact descriptor aliases":
 				if err := pin.Recheck(t.Context()); err != nil {
 					t.Fatal(err)
 				}
@@ -196,12 +196,18 @@ func TestJournalPinOwnerProcess(t *testing.T) {
 		if err := os.WriteFile(path, make([]byte, 256), 0o600); err != nil {
 			t.Fatal(err)
 		}
-	case "extra writer descriptor", "descriptor limit":
-		count := 1
-		if mode == "descriptor limit" {
-			count = maxWriterDescriptors
+	case "exact descriptor aliases":
+		// Native terminal and view listeners each retain a duplicate session
+		// directory. Its history reader also duplicates the writer's journal.
+		for _, file := range []*os.File{dir, dir, journal} {
+			duplicate, err := unix.FcntlInt(file.Fd(), unix.F_DUPFD_CLOEXEC, 3)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer unix.Close(duplicate)
 		}
-		for range count {
+	case "descriptor limit":
+		for range maxWriterDescriptors {
 			other, err := os.OpenFile(path, os.O_WRONLY, 0)
 			if err != nil {
 				t.Fatal(err)
