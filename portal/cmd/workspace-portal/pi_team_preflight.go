@@ -167,7 +167,14 @@ func piTeamHeader(data []byte, limit int) (int, error) {
 func piTeamKnownLock(kind, name string) bool {
 	switch kind {
 	case "roster":
-		return strings.HasSuffix(name, ".operation.lock") && session.ValidSlug(strings.TrimSuffix(name, ".operation.lock")) || strings.HasSuffix(name, ".lock") && session.ValidSlug(strings.TrimSuffix(name, ".lock"))
+		stem, lock := strings.CutSuffix(name, ".lock")
+		if !lock {
+			return false
+		}
+		if slug, digest, conversation := strings.Cut(stem, ".conversation-"); conversation {
+			return session.ValidSlug(slug) && piTeamHex.MatchString(digest)
+		}
+		return session.ValidSlug(strings.TrimSuffix(stem, ".operation"))
 	case "monitor":
 		return name == ".admission.lock" || strings.HasSuffix(name, ".json.lock") && piTeamID.MatchString(strings.TrimSuffix(name, ".json.lock"))
 	case "communication":

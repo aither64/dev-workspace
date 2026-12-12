@@ -460,6 +460,15 @@ func TestPiTeamPreflightIgnoresOnlyPrivateAncillaryRosterFiles(t *testing.T) {
 	canonical[path] = piTeamWriteFixture(t, path, roster)
 	path = filepath.Join(directory, "legacy.json")
 	canonical[path] = piTeamWriteFixture(t, path, teamruntime.Roster{Schema: 1, Workspace: scope.Workspace, Slug: "legacy", RootThreadID: "legacy-thread", Revision: 1, CreatedAt: roster.CreatedAt, UpdatedAt: roster.UpdatedAt, Members: []teamruntime.Member{}})
+	store, err := teamruntime.NewStore(s.root, scope.Workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := store.LockConversation(context.Background(), scope.Slug, "test-thread")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
 	for _, name := range []string{"example.lock", "example.operation.lock"} {
 		if err := os.WriteFile(filepath.Join(directory, name), nil, 0600); err != nil {
 			t.Fatal(err)
@@ -511,6 +520,21 @@ func TestPiTeamPreflightIgnoresOnlyPrivateAncillaryRosterFiles(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(s.root, "session-backends")); !os.IsNotExist(err) {
 		t.Fatal("scanner created a binding", err)
+	}
+}
+
+func TestPiTeamPreflightConversationLockNames(t *testing.T) {
+	digest := strings.Repeat("a", 64)
+	for _, name := range []string{
+		".conversation-" + digest + ".lock",
+		"invalid slug.conversation-" + digest + ".lock",
+		"example.conversation-" + digest[:63] + ".lock",
+		"example.conversation-" + strings.ToUpper(digest) + ".lock",
+		"example.conversation-" + digest,
+	} {
+		if piTeamKnownLock("roster", name) {
+			t.Errorf("recognized malformed conversation lock %q", name)
+		}
 	}
 }
 
