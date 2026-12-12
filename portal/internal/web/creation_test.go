@@ -188,6 +188,16 @@ func (client *creationTestCodex) ListModels(ctx context.Context) ([]codex.Model,
 		DefaultReasoningEffort:    "medium",
 		SupportedReasoningEfforts: []codex.ReasoningEffortOption{{ReasoningEffort: "medium"}}}), nil
 }
+func runReadyCreationFixture(t *testing.T, server *Server, receipt creationReceipt) {
+	t.Helper()
+	server.operationWG.Add(1)
+	server.runCreation(receipt)
+	retained, err := server.readConfirmedCreation(receipt.Request.Slug)
+	if err != nil || retained == nil || retained.State != "ready" || retained.ReceiptID != receipt.ReceiptID {
+		t.Fatalf("creation fixture did not publish its Ready receipt: %+v, %v", retained, err)
+	}
+}
+
 func awaitCreation(t *testing.T, server *Server, slug string) creationReceipt {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
@@ -694,9 +704,13 @@ func TestTeamMutationsWaitForCreationProof(t *testing.T) {
 	server := newTestServer(t)
 	defer server.Close()
 	slug := "2026-09-22-pending-team"
-	server.creations[slug] = creationReceipt{Schema: 3, Workspace: server.config.Workspace,
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	receipt := creationReceipt{Schema: 1, Workspace: server.config.Workspace,
 		Request: creationRequest{Kind: "new", Slug: slug}, ReceiptID: strings.Repeat("a", 64),
-		DeletionHistorySHA256: planDigest(""), State: "paused"}
+		DeletionHistorySHA256: planDigest(""), Attempt: 1, State: "paused", StartedAt: now, UpdatedAt: now}
+	if err := server.saveCreation(receipt); err != nil {
+		t.Fatal(err)
+	}
 	summary := &session.Summary{Manifest: session.Manifest{Schema: 3, Slug: slug, Codex: session.Codex{ThreadID: "created-thread"}}, Interactive: true}
 	for _, method := range []string{http.MethodPost, http.MethodDelete} {
 		request := httptest.NewRequest(method, "/api/sessions/"+slug+"/team", strings.NewReader(`{"action":"remove","address":"reviewer0"}`))

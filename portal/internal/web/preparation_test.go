@@ -251,7 +251,12 @@ func TestBoundStartupRetainsSavedPreparationAndCurrentWatchGrant(t *testing.T) {
 	if err := os.WriteFile(statePath, data, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := restarted.reconcilePreparations(context.Background()); err == nil || !strings.Contains(err.Error(), "scope is fenced") {
+	restarted.Close()
+	candidate, err := New(restarted.config)
+	if candidate != nil {
+		candidate.Close()
+	}
+	if err == nil || !strings.Contains(err.Error(), "scope is fenced") {
 		t.Fatal("unnamed saved preparation bypassed reservation", err)
 	}
 	after, err := os.ReadFile(restarted.preparationPath(record.RequestID, false))
@@ -1457,9 +1462,15 @@ func TestSessionPreparationPublishedRetryKeepsAttemptAndLaunch(t *testing.T) {
 		t.Fatalf("retry published=%#v %v calls=%d", published, err, calls.Load())
 	}
 	fault.Store(false)
+	// Without the receipt, draft recovery must retain and replay the saved
+	// POST. The existing progress page sends its exact receipt when polling.
+	assertPreparationUnconfirmed(t, getPreparation(t, server, record.RequestID), record.RequestID)
+	request := httptest.NewRequest(http.MethodGet, "/api/session-creations/"+record.RequestID, nil)
+	request.Header.Set("X-Workspace-Preparation-Receipt", record.ReceiptID)
+	response := httptest.NewRecorder()
+	server.Handler().ServeHTTP(response, request)
 	var status preparationStatus
-	response := getPreparation(t, server, record.RequestID)
-	if json.Unmarshal(response.Body.Bytes(), &status) != nil || response.Code != 200 || status.State != "paused" || status.Attempt != 2 {
+	if json.Unmarshal(response.Body.Bytes(), &status) != nil || response.Code != 200 || status.State != "paused" || status.Attempt != 2 || status.ReceiptID != record.ReceiptID {
 		t.Fatalf("retry offer=%d %s", response.Code, response.Body.String())
 	}
 	if response := retry(1); response.Code != 409 {
