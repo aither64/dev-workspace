@@ -40,3 +40,29 @@ continuation. A drain receipt does not verify a committed history watermark.
 The adapter runs on demand for one retained session, with one binding encoding,
 one frozen descriptor validation and one host-controller call per observation
 or stop. The host controller performs its own fresh inspect inside `Stop`.
+
+## Candidate archive drain checkpoint
+
+`DrainArchive` is an internal library entry for the already admitted explicit
+archive operation. Its caller owns transition and destination exclusion,
+package generation recheck, coordination admission and the prior accepted
+operation ID. Before calling it, establish the exact current original
+invocation independently of the host's historical receipts, and hold any
+unresolved transfer. Keep the same locks through the call and its journal
+writes. This library introduces no process boundary or separate lock.
+
+The checkpoint retains an exact stop target in the existing
+`worktrees/.locks/<slug>.archive.json` path. Its schema is 6, its mode is
+`archived` and its phase stays `prepared` after an acknowledged drain. The
+checkpoint is covered by the existing pending lifecycle fence. It refuses
+existing cleanup sidecars, service preludes, conflicting journals and other
+archive schemas. An ordinary archive executor cannot consume this schema.
+
+The stop target is immutable and synced before the conditional host stop.
+A lost or incomplete reply leaves the same target issued. Retry under fresh
+admission and the same archive operation to settle only that exact stop.
+An exact acknowledgement is published atomically in that same journal. A
+retry of the acknowledged checkpoint revalidates current ownership and
+returns the retained proof. The lifecycle owner must add compatible journal
+recovery and separately prove stopped history and safe retention before
+advancing an archive. That later integration also owns the cleanup sidecar.
