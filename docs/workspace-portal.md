@@ -905,6 +905,31 @@ retries metadata reads with backoff. Activity reads have a five-second budget
 while active and a thirty-second budget while idle; focus and reconnection prompt
 a fresh read.
 
+### Protected original-lead conversation
+
+The installed portal leaves this read-only view disabled unless it can
+verify the selected application, its exact native executable and the
+original worker. The portal can still read retained receipts with New
+actions disabled.
+
+The Work list checks who owns the session without opening the transcript.
+Opening the original lead's page grants access for the current workspace
+audience. The grant covers a specific receipt, privacy setting, session
+incarnation and owner. Tabs can share a grant. The portal keeps up to
+eight grants for original leads and retires a grant when it replaces it.
+After a portal restart, reopen the session page to get a new grant.
+
+The page requests only the newest page of the conversation, which shows
+the first input and the completed answer. Each read requires a current
+grant and the original worker in the ready state. If a read fails, select
+Retry in the connection notice. If the grant has expired, Retry reopens the
+session page to request a new grant. Leaving the page or losing access clears
+the transcript.
+
+The portal keeps the grant and journal pinned until it flushes the
+HTTP/1.x response. A successful flush confirms a write to the local
+connection. It cannot confirm delivery to the browser.
+
 ## Session goals
 
 Supported lead conversations show one goal row above the composer. Long objectives

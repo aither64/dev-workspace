@@ -1761,6 +1761,111 @@
     }),
   });
 
+  const wrapPlainMessageText = (element, entry) => {
+    if (!["userMessage", "agentMessage"].includes(entry.kind) || !element.childNodes.length ||
+        ![...element.childNodes].every(node => node.nodeType === Node.TEXT_NODE)) return;
+    const content = element.ownerDocument.createElement("span");
+    content.className = "message-text";
+    content.append(...element.childNodes);
+    element.append(content);
+  };
+
+  const createProtectedLeadClient = ({slug, scope, request, onRetired}) => {
+    if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(slug) || !/^[0-9a-f]{64}$/.test(scope)) return null;
+    const unavailable = () => new Error("Conversation backend is unavailable");
+    return {
+      threadPage({cursor, signal}) {
+        if (cursor != null) throw unavailable();
+        return request(`/codex/conversations/${encodeURIComponent(slug)}/thread/page`, {
+          signal, mode: "same-origin", credentials: "same-origin", redirect: "error", cache: "no-store",
+          headers: {"X-Workspace-Conversation-Scope": scope},
+        }).catch(error => {
+          if (!signal?.aborted && error.status === 404 && error.code === "conversation_scope_retired") onRetired?.();
+          throw error;
+        });
+      },
+      thread() { throw unavailable(); },
+    };
+  };
+
+  const mountProtectedLeadConversation = ({body, page, browser, assets, request}) => {
+    const slug = body.dataset.session;
+    const scope = body.dataset.conversationScope;
+    const entries = page.getElementById("transcript-entries");
+    const notice = page.getElementById("conversation-connection");
+    let retired = false, navigating = false;
+    const client = createProtectedLeadClient({slug, scope, request, onRetired: retire});
+    if (!entries || !notice) return;
+    if (!client || !hasTranscriptPagingHelpers(assets)) {
+      entries.textContent = "Conversation backend is unavailable.";
+      return;
+    }
+    const history = assets.createTranscriptHistory();
+    let threadID = "", sync = null;
+    const currentScope = () => !page.hidden && body.dataset.session === slug && body.dataset.conversationScope === scope;
+    const clear = () => { history.clear(); entries.replaceChildren(); };
+    function retire() {
+      if (retired) return;
+      retired = true;
+      clear();
+      sync?.destroy();
+      assets.renderConnectionStatus(notice, {
+        status: "reconnecting", error: "Conversation backend is unavailable", showWarning: true, lastSuccessAt: null,
+      }, () => {
+        if (navigating || !currentScope()) return;
+        navigating = true;
+        browser.location.replace(`/${encodeURIComponent(slug)}/`);
+      });
+      // Only a transient failure uses the notice's automatic retry wording.
+      notice.firstChild.textContent = "Conversation backend is unavailable.";
+    }
+    sync = assets.createConversationSync({
+      eventStream: false,
+      window: browser,
+      document: page,
+      read: async (signal) => {
+        if (retired || !currentScope()) throw new Error("Conversation backend is unavailable");
+        const result = await assets.readTranscriptPage(client, {signal, expectedThreadId: threadID || undefined});
+        if (result.legacy || result.status !== "idle" || result.hasOlder || result.olderCursor != null ||
+            result.entries.length !== 2 ||
+            result.entries[0]?.kind !== "userMessage" || result.entries[1]?.kind !== "agentMessage" ||
+            !/^event\/[1-9][0-9]*\/input_received$/.test(result.entries[0].itemId) ||
+            !/^[0-9a-f]{32}\/0$/.test(result.entries[1].itemId) ||
+            result.entries.some(entry => typeof entry.text !== "string")) {
+          throw new Error("Conversation backend is unavailable");
+        }
+        return result;
+      },
+      apply: (result, {isCurrent}) => {
+        if (!isCurrent()) return;
+        if (retired || !currentScope()) { clear(); return; }
+        threadID = result.threadId;
+        const {changed, reset} = history.applyNewest(result);
+        if (!reset && !changed.size && entries.childNodes.length === 2) return;
+        const nodes = history.rows.map(({entry, key}) => {
+          const message = page.createElement("div");
+          message.className = `message ${assets.transcriptEntryPresentation(entry).kind}`;
+          message.dataset.transcriptEntryKey = key;
+          renderMessageMarkdown(message, {text: entry.text});
+          wrapPlainMessageText(message, entry);
+          const footer = page.createElement("div");
+          footer.className = "message-footer";
+          footer.append(assets.createTranscriptCopyButton(entry));
+          message.append(footer);
+          return message;
+        });
+        if (isCurrent() && currentScope()) entries.replaceChildren(...nodes);
+      },
+      onStateChange: state => {
+        if (retired) return;
+        if (state.error || state.httpStatus || state.status === "offline" || !currentScope()) clear();
+        assets.renderConnectionStatus(notice, state, () => sync?.retry());
+      },
+    });
+    browser.addEventListener("pagehide", clear);
+    page.addEventListener("visibilitychange", () => { if (page.hidden) clear(); });
+  };
+
   const createPiConversationScope = ({body, fetchRequest}) => {
     const backend = body.dataset.sessionBackend, scope = body.dataset.conversationScope || "";
     const session = body.dataset.session, member = body.dataset.selectedMember || "lead";
@@ -1879,6 +1984,7 @@
       creationSubmitEligible, effortSelectionForModelRefresh, loadCreationDraft, normalizeCreationDraft, automaticGoalsCreationFields, restoreAutomaticGoalsCreation,
       creationDraftCatalogRecovery, planSessionCreationSettings, planSessionDraftKey, storeCreationDraft,
       creationCLICommand, createPiWorkflowPage, createPiConversationScope, scopedConversationStorage, storageThreadSegment,
+      createProtectedLeadClient, mountProtectedLeadConversation,
     };
     return;
   }
@@ -1888,6 +1994,11 @@
   sharedTranscriptVisible = conversationAssets.transcriptEntryVisible;
   refreshPolicy = conversationAssets.refreshPolicy;
   const body = document.body;
+  if (body.hasAttribute("data-protected-lead")) {
+    mountProtectedLeadConversation({body, page: document, browser: window, assets: conversationAssets,
+      request: createRequest(globalThis.fetch.bind(globalThis))});
+    return;
+  }
   const imageDialog = document.getElementById("chat-image-dialog");
   const resetImageViewer = () => {
     if (!imageDialog) return;
@@ -2916,6 +3027,43 @@
     reconcileOrder(list, ordered);
     return records.some((operation) => operation.state === "running");
   };
+  const updateIndexSessionCount = (kind, protectedCount = 0) => {
+    const list = document.querySelector(`[data-session-list="${kind}"]`);
+    const work = kind === "active";
+    const count = list.querySelectorAll("[data-session-slug]").length + protectedCount;
+    updateText(document.getElementById(work ? "active-count" : "archive-count"), String(count));
+    const empty = list.querySelector(".empty");
+    if (count) empty?.remove();
+    else if (!empty) {
+      const message = document.createElement("p");
+      message.className = "empty";
+      message.textContent = work ? "No work sessions." : "No archived sessions.";
+      list.append(message);
+    }
+  };
+
+  const refreshProtectedWorkLinks = (slugs) => {
+    const list = document.querySelector("[data-protected-work-links]");
+    if (!list) return 0;
+    const existing = new Map(Array.from(list.children).map(link => [link.getAttribute("href"), link]));
+    const names = new Set((Array.isArray(slugs) ? slugs : []).filter(slug =>
+      typeof slug === "string" && /^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(slug)));
+    const links = Array.from(names, slug => {
+      const href = `/${encodeURIComponent(slug)}/`;
+      const previous = existing.get(href);
+      if (previous) { existing.delete(href); return previous; }
+      const link = document.createElement("a");
+      link.className = "session-card"; link.setAttribute("href", href);
+      const label = document.createElement("strong");
+      label.textContent = slug; link.append(label);
+      return link;
+    });
+    for (const link of existing.values()) link.remove();
+    reconcileOrder(list, links);
+    list.hidden = links.length === 0;
+    return links.length;
+  };
+
   const refreshIndexStatus = async () => {
     if (!body.hasAttribute("data-index")) return;
     if (indexNavigationPending || document.hidden || indexReads.paused || indexRefreshRunning) return;
@@ -2930,8 +3078,10 @@
       indexHasRunningOperations = renderIndexOperations(payload.operations);
       scheduleIndexProgress();
       updateIndexSnapshotNotice(payload);
+      const protectedCount = refreshProtectedWorkLinks(payload.protectedWorkLinks);
       const statuses = indexStatusOrder(payload.sessions);
       if (!indexStatusFreshForPage(body.dataset.indexGeneratedAt, payload.generatedAt)) {
+        updateIndexSessionCount("active", protectedCount);
         return;
       }
       const sidebar = document.querySelector(".index-sidebar");
@@ -2956,18 +3106,8 @@
         const target = document.querySelector(`[data-session-list="${item.archived ? "archived" : "active"}"]`);
         if (card.parentElement !== target) target.append(card);
       }
-      for (const [kind, counter] of [["active", "active-count"], ["archived", "archive-count"]]) {
-        const list = document.querySelector(`[data-session-list="${kind}"]`);
-        const count = list.querySelectorAll("[data-session-slug]").length;
-        updateText(document.getElementById(counter), String(count));
-        list.querySelectorAll(".empty").forEach((element) => element.remove());
-        if (!count) {
-          const empty = document.createElement("p");
-          empty.className = "empty";
-          empty.textContent = kind === "active" ? "No work sessions." : "No archived sessions.";
-          list.append(empty);
-        }
-      }
+      updateIndexSessionCount("active", protectedCount);
+      updateIndexSessionCount("archived");
       const cards = Array.from(document.querySelectorAll("[data-session-slug]"));
       const bySlug = new Map(statuses.map((item) => [item.slug, item]));
       for (const card of cards) {
@@ -3008,7 +3148,11 @@
       if (sidebar) sidebar.scrollTop = previousSidebarTop;
     } catch (error) {
       nextRefresh = refreshPolicy.indexRetryMs;
-      if (read.isCurrent()) indexNotice.failure(error);
+      if (read.isCurrent()) {
+        refreshProtectedWorkLinks([]);
+        updateIndexSessionCount("active");
+        indexNotice.failure(error);
+      }
     } finally {
       read.finish(); indexRefreshRunning = false;
       indexFullNextAt = Date.now() + nextRefresh;
@@ -6333,14 +6477,7 @@
     } else {
       renderMessageMarkdown(element, {html, text});
     }
-    // Keep bare message text separate from the metadata appended below.
-    if (["userMessage", "agentMessage"].includes(entry.kind) && element.childNodes.length &&
-        [...element.childNodes].every(node => node.nodeType === Node.TEXT_NODE)) {
-      const content = document.createElement("span");
-      content.className = "message-text";
-      content.append(...element.childNodes);
-      element.append(content);
-    }
+    wrapPlainMessageText(element, entry);
     if (entry.kind === "sessionMessage" && entry.sessionDelivery) {
       const status = document.createElement("p"); status.className = "muted message-session-delivery";
       status.textContent = entry.sessionDelivery; element.append(status);

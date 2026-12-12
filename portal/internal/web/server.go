@@ -289,6 +289,7 @@ type pageData struct {
 	PiCreation                   *piCreationPage
 	SessionBackend               string
 	PiWorkflow                   string
+	ProtectedLead                bool
 	ConversationScope            string
 	HasConversation              bool
 	CodexAutomaticGoalsSupported bool
@@ -311,6 +312,8 @@ type pageData struct {
 	Error                        string
 	Active                       []session.Summary
 	Archived                     []session.Summary
+	ProtectedWorkLinks           []string
+	WorkCount                    int
 	Session                      *session.Summary
 	Repositories                 []repository.Status
 	RepositoryWarning            string
@@ -1291,7 +1294,7 @@ func (s *Server) validMutation(r *http.Request) bool {
 	return false
 }
 
-func (s *Server) index(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 	s.indexStatusMu.Lock()
 	cached := cloneIndexStatus(s.indexStatusCache)
 	s.indexStatusMu.Unlock()
@@ -1324,11 +1327,16 @@ func (s *Server) index(w http.ResponseWriter, _ *http.Request) {
 			data.Active = append(data.Active, summary)
 		}
 	}
-	s.render(w, "index", data)
+	s.withSnajpagentWorkLinks(w, r, func(writer http.ResponseWriter, slugs []string) {
+		data.ProtectedWorkLinks = slugs
+		data.WorkCount = len(data.Active) + len(slugs)
+		s.render(writer, "index", data)
+	})
 }
 
 func (s *Server) indexStatus(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Query().Get("progress") != "1" {
+	progressOnly := r.URL.Query().Get("progress") == "1"
+	if !progressOnly {
 		s.requestDisplayRefresh(true)
 	}
 	s.indexStatusMu.Lock()
@@ -1338,11 +1346,21 @@ func (s *Server) indexStatus(w http.ResponseWriter, r *http.Request) {
 	loading := result.created.IsZero() && result.warning == ""
 
 	w.Header().Set("Cache-Control", "no-store")
-	s.writeJSON(w, http.StatusOK, map[string]any{
+	status := map[string]any{
 		"sessions": result.statuses, "generatedAt": result.created,
 		"operations": operations, "warning": result.warning,
 		"authoritative": result.authoritative,
 		"loading":       loading,
+	}
+	if progressOnly {
+		s.writeJSON(w, http.StatusOK, status)
+		return
+	}
+	s.withSnajpagentWorkLinks(w, r, func(writer http.ResponseWriter, slugs []string) {
+		if len(slugs) != 0 {
+			status["protectedWorkLinks"] = slugs
+		}
+		s.writeJSON(writer, http.StatusOK, status)
 	})
 }
 
@@ -1517,8 +1535,11 @@ func (s *Server) listSessions() ([]session.Summary, error) {
 }
 
 func (s *Server) listSessionsWithPending(pending map[string]session.LifecycleProgress, pendingErr error) ([]session.Summary, error) {
-	summaries, listErr := session.List(s.config.Workspace)
-	seen := make(map[string]struct{}, len(summaries))
+	summaries, managed, listErr := session.Discover(s.config.Workspace)
+	seen := make(map[string]struct{}, len(summaries)+len(managed))
+	for _, slug := range managed {
+		seen[slug] = struct{}{}
+	}
 	for index := range summaries {
 		summary := &summaries[index]
 		seen[summary.Slug] = struct{}{}
@@ -1552,6 +1573,9 @@ func (s *Server) listSessionsWithPending(pending map[string]session.LifecyclePro
 }
 
 func (s *Server) sessionPage(w http.ResponseWriter, r *http.Request, slug string) {
+	if s.snajpagentHistoryLanding(w, r, slug) {
+		return
+	}
 	if s.creationPage(w, r, slug) {
 		return
 	}
@@ -4897,7 +4921,7 @@ func (s *Server) render(w http.ResponseWriter, name string, data pageData) {
 	s.renderStatus(w, http.StatusOK, name, data)
 }
 func (s *Server) renderStatus(w http.ResponseWriter, status int, name string, data pageData) {
-	if name == "session" {
+	if name == "session" && !data.ProtectedLead {
 		s.setWorkflowPageData(&data)
 	}
 	if name == "session" || name == "source-file" {

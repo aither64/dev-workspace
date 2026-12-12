@@ -14,11 +14,14 @@
     <header class="sidebar-heading sidebar-toolbar"><p class="eyebrow">{{.DisplayLabel}}</p>{{template "sidebar-menu"}}</header>
     <div class="sidebar-content">
     <section>
-      <div class="section-heading"><h2>Work</h2><span id="active-count">{{len .Active}}</span></div>
+      <div class="section-heading"><h2>Work</h2><span id="active-count">{{.WorkCount}}</span></div>
       <div class="session-grid" data-session-list="active">
         {{range .Active}}
           {{template "session-card" .}}
-        {{else}}<p class="empty">No portal-enabled work sessions.</p>{{end}}
+        {{else}}{{if not .ProtectedWorkLinks}}<p class="empty">No portal-enabled work sessions.</p>{{end}}{{end}}
+      </div>
+      <div class="session-grid" data-protected-work-links{{if not .ProtectedWorkLinks}} hidden{{end}}>
+        {{range .ProtectedWorkLinks}}<a class="session-card" href="/{{.}}/"><strong>{{.}}</strong></a>{{end}}
       </div>
     </section>
 
@@ -103,7 +106,7 @@
   <script src="/static/session-attention-store.js?v=4" defer></script>
   <script src="/static/browser-notifications.js?v=6" defer></script>
   <script src="/static/preparation.js?v=9" defer></script>
-  <script src="/static/app.js?v=111" defer></script>
+  <script src="/static/app.js?v=114" defer></script>
   <script src="/static/coordination.js?v=7" defer></script>
 </body>
 </html>

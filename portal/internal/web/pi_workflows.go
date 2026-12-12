@@ -1269,12 +1269,23 @@ func (s *Server) piConversationHandler(legacy http.Handler) (http.Handler, error
 			http.NotFound(w, r)
 			return
 		}
+		if s.dispatchSnajpagentHistory(w, r, history, slug, member, operation) {
+			return
+		}
 		summary, err := session.Find(s.config.Workspace, slug)
 		if err != nil {
-			// Schema 8 is available only through the dedicated tracking reader.
-			if history != nil && member == "" && r.Method == http.MethodGet && operation == "thread/page" {
-				history.ServeHTTP(w, r)
-				return
+			// The literal history fixture has no browser grant. Keep it
+			// on exact managed tracking, without treating a lookup error
+			// itself as a backend discriminator.
+			if history != nil && s.snajpagentHistory.services.protected == nil &&
+				member == "" && r.Method == http.MethodGet && operation == "thread/page" {
+				if _, trackingErr := session.FindSnajpagentTracking(s.config.Workspace, slug); trackingErr == nil {
+					history.ServeHTTP(w, r)
+					return
+				}
+			}
+			if s.snajpagentHistory != nil && s.snajpagentHistory.services.protected != nil {
+				w.Header().Set("Cache-Control", "no-store")
 			}
 			http.NotFound(w, r)
 			return

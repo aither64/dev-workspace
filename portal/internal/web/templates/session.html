@@ -10,7 +10,29 @@
   <link rel="stylesheet" href="/static/style.css?v=40">
   <link rel="stylesheet" href="/codex/assets/uploads.css?v=3">
 </head>
-<body class="session-body" data-session="{{.Session.Slug}}" data-session-backend="{{.SessionBackend}}" data-conversation-scope="{{.ConversationScope}}" data-pi-team-scope="{{.PiTeamScope}}" data-pi-workflow="{{.PiWorkflow}}" data-session-observation="{{.Session.ObservationIdentity}}" data-thread-id="{{if .SelectedThreadID}}{{.SelectedThreadID}}{{else}}{{.Session.Codex.ThreadID}}{{end}}" data-root-thread-id="{{.Session.Codex.ThreadID}}" data-conversation-id="{{.ConversationID}}" data-selected-member="{{.SelectedMember}}" data-lifecycle-target-id="{{.LifecycleTargetID}}" data-target-identity-version="2" data-archived="{{.Session.Archived}}" data-interactive="{{.ConversationInteractive}}" data-execution-held="{{.ConversationHeld}}" data-lifecycle="{{.Session.Lifecycle}}" data-pending-lifecycle="{{.PendingLifecycle}}">
+<body class="session-body" data-session="{{.Session.Slug}}" data-session-backend="{{.SessionBackend}}" data-conversation-scope="{{.ConversationScope}}" data-pi-team-scope="{{.PiTeamScope}}" data-pi-workflow="{{.PiWorkflow}}" data-session-observation="{{.Session.ObservationIdentity}}" data-thread-id="{{if .SelectedThreadID}}{{.SelectedThreadID}}{{else}}{{.Session.Codex.ThreadID}}{{end}}" data-root-thread-id="{{.Session.Codex.ThreadID}}" data-conversation-id="{{.ConversationID}}" data-selected-member="{{.SelectedMember}}" data-lifecycle-target-id="{{.LifecycleTargetID}}" data-target-identity-version="2" data-archived="{{.Session.Archived}}" data-interactive="{{.ConversationInteractive}}" data-execution-held="{{.ConversationHeld}}" data-lifecycle="{{.Session.Lifecycle}}" data-pending-lifecycle="{{.PendingLifecycle}}"{{if .ProtectedLead}} data-protected-lead{{end}}>
+  {{if .ProtectedLead}}
+  <div class="workspace-shell">
+    <aside class="workspace-sidebar">
+      <div class="sidebar-content">
+        <header class="sidebar-heading">
+          <div class="sidebar-toolbar"><a href="/" class="sidebar-home" title="Workspace" aria-label="Workspace"><span aria-hidden="true" class="rail-icon">⌂</span><span class="rail-label">Workspace</span></a></div>
+          <h1>{{.Session.Slug}}</h1>
+          {{if .Session.Sensitive}}<span class="badge sensitive">Sensitive</span>{{end}}
+        </header>
+      </div>
+    </aside>
+    <main class="page session-page">
+      <section id="codex" class="tab-panel chat-panel active">
+        <div class="chat-heading"><h2>Conversation</h2></div>
+        {{template "session-connection-notice"}}
+        <div class="transcript-history">
+          <div id="transcript" class="transcript"><div id="transcript-entries" role="log" aria-label="Conversation"><p class="empty">Loading conversation…</p></div></div>
+        </div>
+      </section>
+    </main>
+  </div>
+  {{else}}
   <div class="workspace-shell">
   <aside class="workspace-sidebar">
   <div class="sidebar-content">
@@ -187,7 +209,7 @@
           <div class="progress-concern-heading"><h3 id="progress-observer-warning-title">Progress concern</h3><button id="progress-observer-warning-hide" type="button" class="quiet">Hide</button></div>
           <div id="progress-observer-warning-message" tabindex="0" role="region" aria-labelledby="progress-observer-warning-title"></div>
         </section>
-        <div id="conversation-connection" class="notice warning conversation-connection" role="status" hidden></div>
+        {{template "session-connection-notice"}}
         <div id="codex-duration" class="activity-summary" role="status">Loading timing…</div>
         <p id="session-communication-warning" class="notice warning" role="status" hidden></p>
         <div class="transcript-history">
@@ -423,12 +445,15 @@
       <button id="goal-close" type="button" class="quiet" autofocus>Close</button>
     </div>
   </dialog>{{end}}
-  <script src="/static/app.js?v=111" defer></script>
+  {{end}}
+  <script src="/static/app.js?v=114" defer></script>
+  {{if not .ProtectedLead}}
   <script src="/static/session-attention-store.js?v=4" defer></script>
   <script src="/static/browser-notifications.js?v=6" defer></script>
   <script src="/static/session-attention.js?v=3" defer></script>
   <script src="/static/coordination.js?v=7" defer></script>
   <script src="/static/communication.js?v=5" defer></script>
+  {{end}}
 </body>
 </html>
 {{end}}
@@ -458,6 +483,8 @@
   {{if .TeamManagement.Removed}}<details class="removed-members"><summary>Removed members ({{len .TeamManagement.Removed}})</summary><div class="team-table-scroll"><table class="team-table">{{template "team-table-header"}}<tbody>{{range .TeamManagement.Removed}}{{template "team-member-row" .}}{{end}}</tbody></table></div></details>{{end}}
   <p id="team-action-status" class="operation-progress" role="status" aria-live="polite" hidden></p>
 {{end}}
+
+{{define "session-connection-notice"}}<div id="conversation-connection" class="notice warning conversation-connection" role="status" hidden></div>{{end}}
 
 {{define "team-table-header"}}<thead><tr><th scope="col">Member</th><th scope="col">Activity</th><th scope="col" class="team-number">Sent</th><th scope="col" class="team-number">Received</th><th scope="col" class="team-number">Tools</th><th scope="col" class="team-number">Working</th><th scope="col" class="team-number">Waiting</th><th scope="col" class="team-number">Idle</th><th scope="col">Saved model/reasoning</th><th scope="col">Actions</th></tr></thead>{{end}}
 {{define "team-statistic-cells"}}<td><span data-team-metric="activity">Loading…</span><span data-monitor-indicator class="monitor-indicator" hidden></span><small class="team-coverage muted" tabindex="0" hidden>Partial</small></td><td class="team-number" data-team-metric="sent">-</td><td class="team-number" data-team-metric="received">-</td><td class="team-number" data-team-metric="tools">-</td><td class="team-number" data-team-metric="working">-</td><td class="team-number" data-team-metric="waiting">-</td><td class="team-number" data-team-metric="idle">-</td>{{end}}

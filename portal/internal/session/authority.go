@@ -71,6 +71,18 @@ func LockRuntimeSharedContext(ctx context.Context, directory, slug string) (*Run
 	return lockRuntimeContext(ctx, directory, slug, ".lock", unix.LOCK_SH)
 }
 
+// TryLockExistingRuntimeShared observes an existing runtime without waiting
+// for an exclusive owner or creating a lock file.
+func TryLockExistingRuntimeShared(directory, slug string) (*RuntimeLock, error) {
+	return acquireRuntimeLock(nil, directory, slug, ".lock", unix.LOCK_SH, false)
+}
+
+// LockExistingRuntimeSharedContext admits a passive read through the
+// runtime's existing lock. Missing lock evidence remains absent.
+func LockExistingRuntimeSharedContext(ctx context.Context, directory, slug string) (*RuntimeLock, error) {
+	return acquireRuntimeLock(ctx, directory, slug, ".lock", unix.LOCK_SH, false)
+}
+
 // LockCreation and LockRuntimeExclusive use the CLI's creation-then-session
 // lock order when reserving a destination that does not yet have an authority.
 func LockCreation(directory, slug string) (*RuntimeLock, error) {
@@ -92,6 +104,10 @@ func lockRuntime(directory, slug, suffix string, mode int) (*RuntimeLock, error)
 }
 
 func lockRuntimeContext(ctx context.Context, directory, slug, suffix string, mode int) (*RuntimeLock, error) {
+	return acquireRuntimeLock(ctx, directory, slug, suffix, mode, true)
+}
+
+func acquireRuntimeLock(ctx context.Context, directory, slug, suffix string, mode int, create bool) (*RuntimeLock, error) {
 	if directory == "" || !ValidSlug(slug) {
 		return nil, errors.New("runtime locking is not configured")
 	}
@@ -101,7 +117,7 @@ func lockRuntimeContext(ctx context.Context, directory, slug, suffix string, mod
 	}
 	defer unix.Close(directoryFD)
 
-	session, err := openOwnedLock(directoryFD, slug+suffix)
+	session, err := openOwnedLock(directoryFD, slug+suffix, create)
 	if err != nil {
 		return nil, fmt.Errorf("open runtime session lock: %w", err)
 	}
@@ -150,8 +166,11 @@ func openAuthorityDirectory(directory string) (int, error) {
 	return directoryFD, nil
 }
 
-func openOwnedLock(directoryFD int, path string) (*os.File, error) {
-	flags := unix.O_RDWR | unix.O_NOFOLLOW | unix.O_CLOEXEC | unix.O_CREAT
+func openOwnedLock(directoryFD int, path string, create bool) (*os.File, error) {
+	flags := unix.O_RDWR | unix.O_NOFOLLOW | unix.O_CLOEXEC
+	if create {
+		flags |= unix.O_CREAT
+	}
 	fd, err := unix.Openat(directoryFD, path, flags, 0o600)
 	if err != nil {
 		return nil, err

@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -590,6 +591,499 @@ func (f *protectedHistoryFixture) reopen(t *testing.T) {
 	}
 }
 
+func (f *protectedHistoryFixture) openMounted(t *testing.T, pair, registry func(context.Context) error) {
+	t.Helper()
+	f.server.Close()
+	history := *f.config.SnajpagentHistory
+	protected := *history.protected
+	protected.checkPair = pair
+	history.protected = &protected
+	f.config.SnajpagentHistory = &history
+	f.config.SnajpagentNew = nil
+	f.config.TrustedOrigins = []string{"https://workspace-alias.example.test"}
+	f.config.CheckWorkspaceRegistration = func(ctx context.Context, name, root string) error {
+		if name != f.audience.receipt.WorkspaceName || root != f.audience.receipt.Workspace {
+			t.Error("different workspace registration scope")
+			return sessionlaunch.ErrHeld
+		}
+		return registry(ctx)
+	}
+	s, err := New(f.config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+	f.server = s
+	f.grant = nil
+}
+
+func (f *protectedHistoryFixture) mountedRequest(t *testing.T, path, scope string, edit func(*http.Request)) *protectedHistoryResponse {
+	t.Helper()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, f.config.BaseURL+path, nil)
+	if scope != "" {
+		req.Header.Set(snajpagentConversationScopeHeader, scope)
+	}
+	if edit != nil {
+		edit(req)
+	}
+	w := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
+	f.server.Handler().ServeHTTP(w, req)
+	return w
+}
+
+func (f *protectedHistoryFixture) mountedLanding(t *testing.T) string {
+	t.Helper()
+	w := f.mountedRequest(t, "/"+f.audience.receipt.Slug+"/", "", nil)
+	body := w.Body.String()
+	match := regexp.MustCompile(`data-conversation-scope="([0-9a-f]{64})"`).FindStringSubmatch(body)
+	if w.Code != http.StatusOK || len(match) != 2 || !strings.Contains(body, "data-protected-lead") ||
+		w.Header().Get("Cache-Control") != "no-store" || !w.deadline.IsZero() {
+		t.Fatalf("read-only landing = %d (%s)", w.Code, body)
+	}
+	for _, forbidden := range []string{
+		"prompt [masked]", "answer [masked]", "Review the existing workspace", f.audience.handle.Conversation.NativeID,
+		"id=\"message-form\"", "id=\"session-actions\"", "id=\"session-tab-team\"", "id=\"history-controls\"",
+	} {
+		if strings.Contains(body, forbidden) {
+			t.Fatalf("shell disclosed %q", forbidden)
+		}
+	}
+	f.grant, _ = f.server.snajpagentHistory.observedHistoryGrant(f.audience.receipt)
+	return match[1]
+}
+
+func TestSnajpagentProtectedHistoryMountedIncompleteArchive(t *testing.T) {
+	for _, missing := range []string{"state.md", "plan.md"} {
+		t.Run(missing, func(t *testing.T) {
+			f := newProtectedHistoryFixture(t, true, false)
+			allow := func(context.Context) error { return nil }
+			f.openMounted(t, allow, allow)
+			scope := f.mountedLanding(t)
+			slug := f.audience.receipt.Slug
+			work := filepath.Join(f.config.Workspace, "work", slug)
+			archive := filepath.Join(f.config.Workspace, "archive", slug)
+			if err := os.MkdirAll(archive, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			evidence := make(map[string][]byte)
+			for _, name := range []string{session.ManifestName, "state.md", "plan.md"} {
+				data, err := os.ReadFile(filepath.Join(work, name))
+				if err != nil {
+					t.Fatal(err)
+				}
+				evidence[filepath.Join(work, name)] = data
+				if name != missing {
+					switch name {
+					case session.ManifestName:
+						data = append(data, []byte("archive_operation_id: "+strings.Repeat("a", 64)+"\nfinalized_at: '2026-09-03T12:00:00Z'\n")...)
+					case "state.md":
+						data = []byte(strings.Replace(string(data), "lifecycle: active", "lifecycle: archived", 1))
+					}
+					path := filepath.Join(archive, name)
+					if err := os.WriteFile(path, data, 0o644); err != nil {
+						t.Fatal(err)
+					}
+					evidence[path] = data
+				}
+			}
+			if pending, err := session.PendingLifecycle(f.config.Workspace, slug); pending != "" || err != nil {
+				t.Fatalf("unexpected lifecycle journal: %q, %v", pending, err)
+			}
+			_, native, err := session.Discover(f.config.Workspace)
+			if err == nil || slices.Contains(native, slug) {
+				t.Fatalf("discovery admitted duplicate %v, %v", native, err)
+			}
+			page := f.mountedRequest(t, f.path, scope, nil)
+			landing := f.mountedRequest(t, "/"+slug+"/", "", nil)
+			assertProtectedHistoryHeld(t, page.ResponseRecorder)
+			assertProtectedHistoryHeld(t, landing.ResponseRecorder)
+			if f.opens.Load() != 0 || f.reads.Load() != 0 || f.host.inspections.Load() != 0 {
+				t.Fatal("an incomplete duplicate reached the helper or original owner")
+			}
+			for path, before := range evidence {
+				after, err := os.ReadFile(path)
+				if err != nil || !slices.Equal(before, after) {
+					t.Fatalf("tracking evidence changed at %s: %v", path, err)
+				}
+			}
+		})
+	}
+}
+
+func TestSnajpagentProtectedHistoryMountedIndependentWorkLinks(t *testing.T) {
+	for _, order := range []struct {
+		name       string
+		busyOffset time.Duration
+		firstBusy  bool
+	}{{"busy last", -time.Hour, false}, {"busy first", time.Hour, true}} {
+		t.Run(order.name, func(t *testing.T) {
+			f := newProtectedHistoryFixture(t, true, false)
+			writeArtifactSession(t, f.config.Workspace, "note.md")
+			slug := f.audience.receipt.Slug
+			const busy = "busy-lead"
+			busyDir := filepath.Join(f.config.Workspace, "work", busy)
+			data, err := os.ReadFile(filepath.Join(f.config.Workspace, "work", slug, session.ManifestName))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(busyDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			writeWebTrackingFiles(t, busyDir, "active")
+			busyManifest := filepath.Join(busyDir, session.ManifestName)
+			if err := os.WriteFile(busyManifest, []byte(strings.Replace(string(data), "slug: "+slug, "slug: "+busy, 1)), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			stamp := time.Now().Add(order.busyOffset)
+			for _, path := range []string{busyManifest, filepath.Join(busyDir, "plan.md"), filepath.Join(busyDir, "state.md")} {
+				if err := os.Chtimes(path, stamp, stamp); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var checks atomic.Int32
+			var failAt atomic.Int32
+			f.openMounted(t, func(context.Context) error {
+				if checks.Add(1) == failAt.Load() {
+					return errors.New("late private authority change")
+				}
+				return nil
+			}, func(context.Context) error { return nil })
+			lock, err := session.LockRuntimeExclusive(f.config.AuthorityDir, busy)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lock.Close()
+			_, native, err := session.Discover(f.config.Workspace)
+			if err != nil || len(native) != 2 || !slices.Contains(native, busy) || (native[0] == busy) != order.firstBusy {
+				t.Fatalf("unrecognized mixed fixture: %v, %v", native, err)
+			}
+			w := f.mountedRequest(t, "/", "", nil)
+			if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `href="/`+slug+`/"`) ||
+				!strings.Contains(w.Body.String(), `href="/example/"`) || strings.Contains(w.Body.String(), `href="/`+busy+`/"`) {
+				t.Errorf("mixed index lost authorized or ordinary work (order %v, status %d)", native, w.Code)
+			}
+			if checks.Load() != 2 {
+				t.Errorf("optional links used %d common checks, want two", checks.Load())
+			}
+			w = f.mountedRequest(t, "/api/index-status", "", nil)
+			var status struct {
+				Links []string `json:"protectedWorkLinks"`
+			}
+			if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &status) != nil || !slices.Equal(status.Links, []string{slug}) {
+				t.Errorf("mixed status lost authorized work (order %v): %d %v", native, w.Code, status.Links)
+			}
+			if checks.Load() != 4 {
+				t.Errorf("two dashboard calls used %d common checks, want four", checks.Load())
+			}
+			failAt.Store(checks.Load() + 2)
+			w = f.mountedRequest(t, "/", "", nil)
+			if w.Code != http.StatusOK || strings.Contains(w.Body.String(), `href="/`+slug+`/"`) ||
+				!strings.Contains(w.Body.String(), `href="/example/"`) {
+				t.Errorf("late common hold did not preserve the ordinary index: %d", w.Code)
+			}
+			if f.opens.Load() != 0 || f.host.inspections.Load() != 0 || len(f.server.snajpagentHistory.grants) != 0 {
+				t.Fatal("dashboard acquired a grant or opened native history")
+			}
+		})
+	}
+}
+
+func TestSnajpagentProtectedHistoryMountedWorkSkipsRetainedOwner(t *testing.T) {
+	f := newProtectedHistoryFixture(t, true, false)
+	writeArtifactSession(t, f.config.Workspace, "note.md")
+	allow := func(context.Context) error { return nil }
+	f.openMounted(t, allow, allow)
+	owner := filepath.Join(t.TempDir(), "owner")
+	marker := filepath.Join(owner, "invoked")
+	bin := filepath.Join(owner, "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	helper := fmt.Sprintf(`#!/bin/sh
+: > %q
+sleep 0.3
+exit 1
+`, marker)
+	if err := os.WriteFile(filepath.Join(bin, "workspace-portal"), []byte(helper), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const id = "32d25cb5-80cc-400f-b2d0-348a4d76bb3b"
+	maintenance := filepath.Join(f.config.UserStateRoot, "maintenance")
+	operation := filepath.Join(maintenance, id)
+	if err := os.MkdirAll(operation, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	wire := fmt.Sprintf(`{"schema":1,"operationId":%q,"profile":%q,"sourcePackage":%q}`, id, f.config.HostProfile, owner)
+	if err := os.WriteFile(filepath.Join(operation, "operation.json"), []byte(wire), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/", "/api/index-status"} {
+		w := f.mountedRequest(t, path, "", nil)
+		if w.Code != http.StatusOK || strings.Contains(w.Body.String(), `href="/`+f.audience.receipt.Slug+`/"`) ||
+			strings.Contains(w.Body.String(), "protectedWorkLinks") {
+			t.Errorf("unexpected dashboard authority: %d %s", w.Code, w.Body)
+		}
+		if path == "/" && !strings.Contains(w.Body.String(), `href="/example/"`) {
+			t.Error("ordinary Work was not rendered")
+		}
+	}
+	if _, err := os.Lstat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("dashboard invoked historical maintenance owner: %v", err)
+	}
+}
+
+func TestSnajpagentProtectedHistoryMountedLandingAndColdRead(t *testing.T) {
+	f := newProtectedHistoryFixture(t, true, false)
+	ordinary := "example"
+	writeArtifactSession(t, f.config.Workspace, "note.md")
+	var pair, registry atomic.Bool
+	var pairChecks atomic.Int32
+	pair.Store(true)
+	registry.Store(true)
+	checkPair := func(context.Context) error {
+		pairChecks.Add(1)
+		if !pair.Load() {
+			return errors.New("private pair diagnostic")
+		}
+		return nil
+	}
+	checkRegistry := func(context.Context) error {
+		if !registry.Load() {
+			return errors.New("private changed alias set")
+		}
+		return nil
+	}
+	// A second, unissued schema-4 preparation survives cold startup with
+	// the action services off. A lookup never drives it toward a worker.
+	const preparationID = "99999999-9999-4999-8999-999999999999"
+	held, grant, err := f.server.handoffManagedNew(t.Context(), preparationID, managedNewFixtureInput("held-second"),
+		managedNewFixtureRuntime(f.config.PackageRoot, f.config.SnajpagentHistory.HostStateRoot))
+	if err != nil || grant == nil {
+		t.Fatalf("fixture handoff: %v", err)
+	}
+	preparation := f.server.preparationPath(preparationID, false)
+	receipt := f.server.creationPath(f.audience.receipt.Slug)
+	frozen := make(map[string][]byte)
+	for _, path := range []string{preparation, receipt, f.server.creationPath(held.Slug)} {
+		frozen[path], err = os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	lockPath := filepath.Join(f.config.AuthorityDir, f.audience.receipt.Slug+".lock")
+	lock, err := session.LockRuntimeExclusive(f.config.AuthorityDir, f.audience.receipt.Slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.openMounted(t, checkPair, checkRegistry)
+	slug := f.audience.receipt.Slug
+	index := f.mountedRequest(t, "/", "", nil)
+	if !strings.Contains(index.Body.String(), "href=\"/"+slug+"/\"") || !strings.Contains(index.Body.String(), "href=\"/"+ordinary+"/\"") ||
+		strings.Contains(index.Body.String(), held.Slug) {
+		t.Fatalf("dashboard did not project only authorized and ordinary links: %s", index.Body)
+	}
+	indexStatus := func() []string {
+		t.Helper()
+		w := f.mountedRequest(t, "/api/index-status", "", nil)
+		var status struct {
+			Links []string `json:"protectedWorkLinks"`
+		}
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &status) != nil {
+			t.Fatalf("status = %d %s", w.Code, w.Body)
+		}
+		return status.Links
+	}
+	for range 16 {
+		if links := indexStatus(); !slices.Equal(links, []string{slug}) {
+			t.Fatalf("fresh status links: %v", links)
+		}
+	}
+	if f.opens.Load() != 0 || f.host.inspections.Load() != 0 || len(f.server.snajpagentHistory.grants) != 0 {
+		t.Fatal("dashboard acquired a grant or opened native history")
+	}
+	beforeProgress := pairChecks.Load()
+	if w := f.mountedRequest(t, "/api/index-status?progress=1", "", nil); strings.Contains(w.Body.String(), "protectedWorkLinks") ||
+		pairChecks.Load() != beforeProgress {
+		t.Fatal("progress-only status requested protected links")
+	}
+	for _, denied := range []func(*http.Request){
+		func(r *http.Request) { r.Host = "workspace-alias.example.test" },
+		func(r *http.Request) { r.Header.Set("Origin", "https://foreign.example.test") },
+		func(r *http.Request) {
+			r.Header.Add("Origin", f.config.BaseURL)
+			r.Header.Add("Origin", f.config.BaseURL)
+		},
+	} {
+		assertProtectedHistoryHeld(t, f.mountedRequest(t, "/"+slug+"/", "", denied).ResponseRecorder)
+	}
+	assertProtectedHistoryHeld(t, f.mountedRequest(t, f.path, strings.Repeat("a", 64), nil).ResponseRecorder)
+	scope := f.mountedLanding(t)
+	if secondTab := f.mountedLanding(t); secondTab != scope {
+		t.Fatalf("same audience got a new scope: %s, %s", scope, secondTab)
+	}
+	for _, denied := range []struct {
+		path string
+		edit func(*http.Request)
+	}{
+		{f.path, func(r *http.Request) { r.Host = "workspace-alias.example.test" }},
+		{f.path, func(r *http.Request) { r.Header.Add(snajpagentConversationScopeHeader, scope) }},
+		{f.path + "?cursor=older", nil},
+		{"/codex/conversations/" + ordinary + "/thread/page", nil},
+		{"/codex/conversations/" + held.Slug + "/thread/page", nil},
+		{"/codex/conversations/" + slug + "/thread", nil},
+	} {
+		assertProtectedHistoryHeld(t, f.mountedRequest(t, denied.path, scope, denied.edit).ResponseRecorder)
+	}
+	if f.opens.Load() != 0 {
+		t.Fatal("a denied request opened native history")
+	}
+	assertProtectedHistoryPage(t, f.mountedRequest(t, f.path, scope, nil), f)
+	assertProtectedHistoryPage(t, f.mountedRequest(t, f.path, scope, nil), f)
+	if f.opens.Load() != 2 || f.reads.Load() != 2 || f.host.inspections.Load() != 4 {
+		t.Fatalf("mounted reads performed unexpected work: %d opens, %d reads, %d owner checks",
+			f.opens.Load(), f.reads.Load(), f.host.inspections.Load())
+	}
+
+	registry.Store(false)
+	if links := indexStatus(); len(links) != 0 {
+		t.Fatalf("status retained links after registration drift: %v", links)
+	}
+	assertProtectedHistoryHeld(t, f.mountedRequest(t, f.path, scope, nil).ResponseRecorder)
+	assertProtectedHistoryHeld(t, f.mountedRequest(t, "/"+slug+"/", "", nil).ResponseRecorder)
+	registry.Store(true)
+	next := f.mountedLanding(t)
+	if next == scope {
+		t.Fatal("registry revocation reused a grant")
+	}
+
+	f.beforeRead = func() { pair.Store(false) }
+	assertProtectedHistoryHeld(t, f.mountedRequest(t, f.path, next, nil).ResponseRecorder)
+	f.beforeRead = nil
+	if len(f.server.snajpagentHistory.grants) != 0 {
+		t.Fatal("late package revocation did not retire the mounted audience")
+	}
+	pair.Store(true)
+	scope = f.mountedLanding(t)
+
+	tracking := filepath.Join(f.config.Workspace, "work", slug)
+	writeWebTrackingFiles(t, tracking, "complete")
+	if links := indexStatus(); len(links) != 0 {
+		t.Fatalf("status exposed an inactive lead: %v", links)
+	}
+	assertProtectedHistoryHeld(t, f.mountedRequest(t, f.path, scope, nil).ResponseRecorder)
+	writeWebTrackingFiles(t, tracking, "active")
+	scope = f.mountedLanding(t)
+	if err := os.Remove(lockPath); err != nil {
+		t.Fatal(err)
+	}
+	assertProtectedHistoryHeld(t, f.mountedRequest(t, f.path, scope, nil).ResponseRecorder)
+	assertProtectedHistoryHeld(t, f.mountedRequest(t, "/"+slug+"/", "", nil).ResponseRecorder)
+	if links := indexStatus(); len(links) != 0 {
+		t.Fatalf("status admitted a missing runtime lock: %v", links)
+	}
+	if _, err := os.Lstat(lockPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("passive read created runtime lock: %v", err)
+	}
+	lock, err = session.LockRuntimeExclusive(f.config.AuthorityDir, slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.openMounted(t, checkPair, checkRegistry)
+	stale := f.mountedRequest(t, f.path, scope, nil)
+	assertProtectedHistoryHeld(t, stale.ResponseRecorder)
+	if stale.Code != http.StatusNotFound || !strings.Contains(stale.Body.String(), `"code":"conversation_scope_retired"`) {
+		t.Fatal("cold scope did not return the retired scope response")
+	}
+	fresh := f.mountedLanding(t)
+	lock, err = session.LockRuntimeExclusive(f.config.AuthorityDir, slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	busy := f.mountedRequest(t, f.path, fresh, nil)
+	closeErr := lock.Close()
+	assertProtectedHistoryHeld(t, busy.ResponseRecorder)
+	if closeErr != nil || busy.Code != http.StatusNotFound || strings.Contains(busy.Body.String(), "conversation_scope_retired") {
+		t.Fatalf("busy scope was treated as retired: %d %v", busy.Code, closeErr)
+	}
+	assertProtectedHistoryPage(t, f.mountedRequest(t, f.path, fresh, nil), f)
+	for path, before := range frozen {
+		after, err := os.ReadFile(path)
+		if err != nil || string(after) != string(before) {
+			t.Fatalf("cold reading rewrote retained input: %v", err)
+		}
+	}
+}
+
+func TestSnajpagentHistoryScopeStaysReservedAfterOrdinarySlugReuse(t *testing.T) {
+	s := newTestServer(t)
+	writeArtifactSession(t, s.config.Workspace, "note.md")
+	var legacyCalls int
+	router, err := s.piConversationHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		legacyCalls++
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, scope := range []string{strings.Repeat("a", 64), ""} {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, s.config.BaseURL+"/codex/conversations/example/thread/page", nil)
+		if scope != "" {
+			req.Header.Set(snajpagentConversationScopeHeader, scope)
+		}
+		router.ServeHTTP(w, req)
+		if scope != "" {
+			assertProtectedHistoryHeld(t, w)
+			if legacyCalls != 0 {
+				t.Fatal("old managed scope reached the ordinary reader")
+			}
+		} else if w.Code != http.StatusNoContent || legacyCalls != 1 {
+			t.Fatal("ordinary page read did not reach its existing reader")
+		}
+	}
+}
+
+func TestSnajpagentHistoryGrantsReuseBoundAndRetireObservedOnly(t *testing.T) {
+	f := newProtectedHistoryFixture(t, false, false)
+	runtime := f.server.snajpagentHistory
+	first := f.grant
+	if same := runtime.replaceHistoryGrant(&f.audience); same != first {
+		t.Fatal("identical audience allocated another grant")
+	}
+	secondAudience := f.audience
+	secondAudience.receipt.Slug = "second"
+	secondAudience.handle.Conversation.Session.Slug = "second"
+	second := runtime.replaceHistoryGrant(&secondAudience)
+	changed := f.audience
+	changed.policyRevision += "-replaced"
+	replacement := runtime.replaceHistoryGrant(&changed)
+	if second == nil || replacement == nil || first.scope == replacement.scope ||
+		first.policyRevision == replacement.policyRevision || first.ctx.Err() == nil {
+		t.Fatal("replacement scope, revision or lifetime was not isolated")
+	}
+	runtime.retireHistoryGrant(first)
+	if current, _ := runtime.observedHistoryGrant(changed.receipt); current != replacement || second.ctx.Err() != nil {
+		t.Fatal("an old request retired a successor or another slug")
+	}
+	for i := range maxSnajpagentHistoryGrants - 1 {
+		audience := f.audience
+		audience.receipt.Slug = fmt.Sprintf("admitted-%d", i)
+		audience.handle.Conversation.Session.Slug = audience.receipt.Slug
+		if runtime.replaceHistoryGrant(&audience) == nil {
+			t.Fatal("bounded grant insertion failed")
+		}
+	}
+	if len(runtime.grants) != maxSnajpagentHistoryGrants || second.ctx.Err() == nil || replacement.ctx.Err() != nil {
+		t.Fatal("capacity did not retire the oldest live slot")
+	}
+}
+
 func (f *protectedHistoryFixture) writePrivacyMarker(t *testing.T) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(f.marker), 0o700); err != nil {
@@ -926,8 +1420,20 @@ func startProtectedHistoryHTTP(t *testing.T, f *protectedHistoryFixture, budget 
 	listener := &protectedHistoryListener{conn: pipe, done: make(chan struct{})}
 	grant := f.grant
 	handler := f.server.Handler()
+	mounted := f.server.snajpagentHistoryIssuer() != nil
+	host := "fixture"
+	if mounted {
+		origin, err := url.Parse(f.config.BaseURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		host = origin.Host
+	}
 	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ctx := context.WithValue(r.Context(), snajpagentHistoryGrantKey{}, grant)
+		ctx := r.Context()
+		if !mounted {
+			ctx = context.WithValue(ctx, snajpagentHistoryGrantKey{}, grant)
+		}
 		if budget > 0 {
 			var cancel context.CancelFunc
 			ctx, cancel = context.WithTimeout(ctx, budget)
@@ -950,8 +1456,8 @@ func startProtectedHistoryHTTP(t *testing.T, f *protectedHistoryFixture, budget 
 	if err := client.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fmt.Fprintf(client, "GET %s HTTP/1.1\r\nHost: fixture\r\nOrigin: %s\r\nX-Workspace-Conversation-Scope: %s\r\nConnection: close\r\n\r\n",
-		f.path, f.config.BaseURL, grant.scope); err != nil {
+	if _, err := fmt.Fprintf(client, "GET %s HTTP/1.1\r\nHost: %s\r\nOrigin: %s\r\nX-Workspace-Conversation-Scope: %s\r\nConnection: close\r\n\r\n",
+		f.path, host, f.config.BaseURL, grant.scope); err != nil {
 		t.Fatal(err)
 	}
 	return client, pipe
@@ -996,6 +1502,20 @@ func assertProtectedHistoryTransportFence(t *testing.T, f *protectedHistoryFixtu
 	if f.server.snajpagentHistory.publication.TryLock() {
 		f.server.snajpagentHistory.publication.Unlock()
 		t.Error("publication gate released before the real HTTP transport write")
+	}
+}
+
+func TestSnajpagentProtectedHistoryMountedHTTPTransport(t *testing.T) {
+	f := newProtectedHistoryFixture(t, false, false)
+	allow := func(ctx context.Context) error { return ctx.Err() }
+	f.openMounted(t, allow, allow)
+	f.mountedLanding(t)
+	client, pipe := startProtectedHistoryHTTP(t, f, 0, nil)
+	awaitProtectedHistorySignal(t, pipe.writing)
+	assertProtectedHistoryTransportFence(t, f)
+	status, body := readProtectedHistoryHTTP(t, client)
+	if status != http.StatusOK || !strings.Contains(string(body), "prompt [masked]") || !strings.Contains(string(body), "answer [masked]") {
+		t.Fatalf("mounted protected transport = %d %s", status, body)
 	}
 }
 
