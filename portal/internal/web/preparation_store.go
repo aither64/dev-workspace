@@ -117,7 +117,7 @@ func (record sessionPreparation) managedNew() bool {
 
 func managedNewPlainText(input preparationInput) (string, bool) {
 	text := strings.TrimSpace(input.RawPrompt)
-	return text, input.Backend == snajpagentNewBackend && input.PiProviderDigest == "" &&
+	return text, input.Backend == snajpagentNewBackend && input.PiProviderDigest == "" && !input.Daybreak &&
 		len(input.Attachments) == 0 && input.Attachments != nil && input.UploadScope == "" &&
 		input.Team == (preparationValue{}) && input.Catalog == (preparationValue{}) &&
 		(input.AutomaticGoals == nil || !*input.AutomaticGoals) &&

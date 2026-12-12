@@ -49,7 +49,7 @@ func managedNewFixtureRuntime(app, state string) snajpagentNewRuntime {
 func TestManagedNewReservationAndPassiveAdoption(t *testing.T) {
 	s, input, runtime := managedNewFixture(t)
 	ctx := t.Context()
-	for _, invalid := range []string{"policy", "automatic goals", "attachments", "slash", "provider", "registry"} {
+	for _, invalid := range []string{"policy", "automatic goals", "daybreak", "attachments", "slash", "provider", "registry"} {
 		t.Run(invalid, func(t *testing.T) {
 			rejected, candidate := input, runtime
 			switch invalid {
@@ -58,6 +58,8 @@ func TestManagedNewReservationAndPassiveAdoption(t *testing.T) {
 			case "automatic goals":
 				value := true
 				rejected.AutomaticGoals = &value
+			case "daybreak":
+				rejected.Daybreak = true
 			case "attachments":
 				rejected.Attachments = []string{"99999999-9999-4999-8999-999999999999"}
 			case "slash":
@@ -164,6 +166,44 @@ func TestManagedNewColdReservationWithoutReceiptStaysHeld(t *testing.T) {
 		t.Fatal("disabled startup accepted managed schema 4")
 	}
 	assertManagedNewFile(t, path, expected)
+}
+
+func TestManagedNewColdDaybreakReservationStaysHeld(t *testing.T) {
+	s, input, runtime := managedNewFixture(t)
+	record, _, err := s.handoffManagedNew(t.Context(), managedTestRequestID, input, runtime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, receiptPath := s.preparationPath(record.RequestID, false), s.creationPath(record.Slug)
+	original, err := os.ReadFile(receiptPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := s.config
+	s.Close()
+
+	// Model an unsupported record with internally consistent snapshot digests.
+	record.Snapshot.Input.Daybreak = true
+	record.InputDigest = versionedPreparationDigest(record.Snapshot.Input, record.InputVersion)
+	record.SnapshotDigest = preparationDigest(record.Snapshot)
+	raw, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if reopened, err := New(config); err == nil {
+		reopened.Close()
+		t.Fatal("cold startup admitted Daybreak for managed New")
+	} else if !strings.Contains(err.Error(), "managed New preparation input changed") {
+		t.Fatalf("unexpected cold refusal: %v", err)
+	}
+	assertManagedNewFile(t, path, raw)
+	assertManagedNewFile(t, receiptPath, original)
+	if _, err := os.Stat(runtime.HostStateRoot); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("cold validation reached host state: %v", err)
+	}
 }
 
 func reopenManagedNewServer(t *testing.T, config Config) *Server {
