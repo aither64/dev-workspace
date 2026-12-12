@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 )
 
 func serveWorkerFixture(t *testing.T, worker *workerServer) string {
@@ -430,6 +431,20 @@ func TestManagedNewWorkerAttemptIsInspectOnly(t *testing.T) {
 				t.Fatal(err)
 			}
 			scope.Executable = filepath.Join(scope.Host.Descriptor.AppStorePath, "bin", "snajpagent")
+			prepared, err := providerconfig.Prepare(providerconfig.Config{
+				GatewayBaseURL: "http://127.0.0.1:41234/v1", GatewayKeyFile: filepath.Join(scope.AuthDirectory, "fixture-key"),
+				GatewayExactTokenCountOff: true,
+				Primary:                   providerconfig.Selection{Profile: providerconfig.Gateway, Model: providerconfig.Model{ID: "fixture-model", Effort: "low"}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			configPath := filepath.Join(member, "config.ini")
+			if err := os.WriteFile(configPath, prepared.INI, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			request.ConfigDigest = sumHex(prepared.INI)
+			snapshot := configSnapshot(member, request.ID)
 			legacy := request
 			legacy.ID = laterID
 			legacyRef, err := StageWorker(scope.InstanceDirectory, scope.Host, legacy)
@@ -450,20 +465,31 @@ func TestManagedNewWorkerAttemptIsInspectOnly(t *testing.T) {
 				t.Fatalf("foreign commitment stage = %+v, %v", replacement, err)
 			}
 			owner := workerIdentity(scope)
-			starts := 0
+			starts, launchCalls := 0, 0
+			var launchErr error
 			server := &workerServer{scope: scope, launch: func(ctx context.Context, runtime WorkerScope, r WorkerRequest) (WorkerReceipt, error) {
-				return launchWorker(ctx, runtime, r, func(_ context.Context, native ownerlaunch.Request) (ownerlaunch.Owner, error) {
+				launchCalls++
+				if r != request {
+					t.Fatalf("Start did not reopen the original staged request: %+v", r)
+				}
+				receipt, err := launchWorker(ctx, runtime, r, func(_ context.Context, native ownerlaunch.Request) (ownerlaunch.Owner, error) {
 					starts++
 					if native.ManagedNewV1 != request.ManagedNewV1 || native.ConfigDigest != request.ConfigDigest ||
-						native.ConfigPath != configSnapshot(member, request.ID) || native.Cgroup != scope.Host.ControlGroup ||
+						native.ConfigPath != snapshot || native.Cgroup != scope.Host.ControlGroup ||
 						native.Executable != scope.Executable || native.AuthDirectory != scope.AuthDirectory {
 						t.Fatalf("managed launch escaped the authorized scope: %+v", native)
+					}
+					data, err := readPrivateWorkerFile(native.ConfigPath, workerConfigLimit)
+					if err != nil || !bytes.Equal(data, prepared.INI) {
+						t.Fatalf("native launch did not receive the exact private snapshot: %v", err)
 					}
 					if outcome == WorkerUnknown {
 						return owner, ownerlaunch.ErrUncertain
 					}
 					return owner, nil
 				}, prohibitVerify(t))
+				launchErr = err
+				return receipt, err
 			}}
 			wire := WorkerWireRequest{Version: WorkerWireVersion, Operation: WorkerWireStart, Host: scope.Host.WorkerHost(), Worker: ref}
 			if got := server.handle(t.Context(), wire); got.Outcome != WorkerRejected || starts != 0 {
@@ -483,9 +509,36 @@ func TestManagedNewWorkerAttemptIsInspectOnly(t *testing.T) {
 			if got := server.handle(t.Context(), bad); got.Outcome != WorkerRejected || starts != 0 {
 				t.Fatalf("wrong invocation entered launch: %+v", got)
 			}
+			if outcome == WorkerReady {
+				selector := "provider = " + string(providerconfig.Gateway) + "\n"
+				section := "[provider " + string(providerconfig.Gateway) + "]"
+				if bytes.Count(prepared.INI, []byte(selector)) != 1 || bytes.Count(prepared.INI, []byte(section)) != 1 {
+					t.Fatal("renderer did not emit the exact gateway selector and section")
+				}
+				changed := strings.NewReplacer(selector, "provider = renamed-gateway\n", section, "[provider renamed-gateway]").Replace(string(prepared.INI))
+				if err := os.WriteFile(configPath, []byte(changed), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				blocked := server.handle(t.Context(), wire)
+				if blocked.Outcome != WorkerConflict || blocked.Receipt != nil || launchCalls != 1 || starts != 0 ||
+					!errors.Is(launchErr, ErrWorkerConflict) || !strings.Contains(launchErr.Error(), "worker config digest differs") {
+					t.Fatalf("changed config did not fail at the launch digest check: %+v, %v, launches=%d, starts=%d", blocked, launchErr, launchCalls, starts)
+				}
+				for _, path := range []string{filepath.Join(member, workerRecordName), snapshot} {
+					if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("changed config wrote %s: %v", filepath.Base(path), err)
+					}
+				}
+				if err := os.WriteFile(configPath, prepared.INI, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
 			got := server.handle(t.Context(), wire)
 			if got.Receipt == nil || got.Receipt.State != outcome || got.Receipt.Owner != owner || starts != 1 {
 				t.Fatalf("first managed startup = %+v, %d starts", got, starts)
+			}
+			if snapshots, err := filepath.Glob(filepath.Join(member, "config-*.ini")); err != nil || len(snapshots) != 1 || snapshots[0] != snapshot {
+				t.Fatalf("managed startup snapshots = %v, %v", snapshots, err)
 			}
 			if got := server.handle(t.Context(), wire); got.Outcome != WorkerHeld || starts != 1 {
 				t.Fatalf("startup replay = %+v, %d starts", got, starts)
