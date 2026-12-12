@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -118,12 +119,20 @@ func TestSnajpagentAttachAdmissionAndHandoff(t *testing.T) {
 		t.Skip("managed lead must run as nonroot")
 	}
 	for _, mode := range []string{"ready", "stale incarnation", "creating binding", "stale registry", "stale profile", "missing authority",
-		"changed authority", "missing marker", "pending lifecycle", "wrong app", "wrong cwd", "cwd replaced by file", "wrong instance", "wrong UID", "wrong transition"} {
+		"changed authority", "missing marker", "pending lifecycle", "wrong app", "wrong cwd", "cwd replaced by file", "wrong instance", "wrong UID", "wrong transition", "canceled before launcher"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newSnajpagentAttachFixture(t, mode)
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			err := runSnajpagentAttach(ctx, f.options, f.executable, f.transition, f.streams, f.deps)
+			if mode == "canceled before launcher" {
+				open := f.deps.openLead
+				f.deps.openLead = func(ctx context.Context, scope portalweb.SnajpagentReceiptScope, binding session.BackendBinding, admit portalweb.SnajpagentReceiptAdmit) (sessionlaunch.LeadCustody, error) {
+					custody, err := open(ctx, scope, binding, admit)
+					cancel()
+					return custody, err
+				}
+			}
+			err := runSnajpagentAttach(ctx, f.options, f.executable, f.transition, f.streams, f.deps, nil)
 			if mode == "ready" {
 				if err != nil || f.calls != 1 {
 					t.Fatalf("successful handoff calls=%d, err=%v", f.calls, err)
@@ -297,7 +306,7 @@ func newSnajpagentAttachFixture(t *testing.T, mode string) *attachCommandFixture
 			}
 			return sessionlaunch.LeadCustody{Spec: spec, Binding: got, Phase: sessionlaunch.InputProved}, nil
 		},
-		run: func(_ context.Context, lead sessionlaunch.LeadCustody, host *hostcontroller.Controller, runtime *session.RuntimeLock, held *os.File, streams leadattach.Stdio) error {
+		run: func(_ context.Context, lead sessionlaunch.LeadCustody, host *hostcontroller.Controller, runtime *session.RuntimeLock, held *os.File, streams leadattach.Stdio, _ <-chan os.Signal) error {
 			f.calls++
 			defer held.Close()
 			defer runtime.Close()
@@ -336,5 +345,31 @@ func TestSnajpagentAttachPreservesFrontendStatus(t *testing.T) {
 		if mapped := snajpagentAttachResult(errors.Join(leadattach.ErrHeld, original)); !errors.Is(mapped, leadattach.ErrHeld) || errors.As(mapped, &exit) {
 			t.Fatalf("admission failure mapped as a frontend exit: %v", mapped)
 		}
+	}
+}
+
+func TestSnajpagentAttachInterruptSurvivesAdmissionCancellation(t *testing.T) {
+	for _, sig := range []os.Signal{os.Interrupt, syscall.SIGTERM} {
+		t.Run(sig.String(), func(t *testing.T) {
+			signals := make(chan os.Signal, 1)
+			admission, pending, stop := snajpagentAttachInterrupt(signals)
+			defer stop()
+			signals <- sig
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			select {
+			case <-admission.Done():
+			case <-ctx.Done():
+				t.Fatal("interrupt did not cancel admission")
+			}
+			select {
+			case got := <-pending:
+				if got != sig {
+					t.Fatalf("pending signal = %v, want %v", got, sig)
+				}
+			default:
+				t.Fatal("admission discarded the signal before handoff")
+			}
+		})
 	}
 }
