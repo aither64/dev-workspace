@@ -223,8 +223,11 @@ func TestObserveStatePeer(t *testing.T) {
 		_, _ = os.Stdout.WriteString("R")
 	}
 	var extra [1]byte
-	if _, err := conn.Read(extra[:]); err != io.EOF {
-		t.Fatalf("expected the observer to close without further requests: %v", err)
+	n, err := conn.Read(extra[:])
+	// Linux can reset the stream when cancellation closes it with an unread reply.
+	canceledReset := mode == "canceled state" && errors.Is(err, unix.ECONNRESET)
+	if n != 0 || (err != io.EOF && !canceledReset) {
+		t.Fatalf("expected the observer to close without further requests: read %d bytes, %v", n, err)
 	}
 	// Preserve the writer until the caller has collected the observation.
 	_, _ = io.Copy(io.Discard, os.Stdin)
