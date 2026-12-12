@@ -103,6 +103,40 @@ func TestBackendBindingReadsAreStrictAndDoNotPublishState(t *testing.T) {
 	}
 }
 
+func TestBackendBindingDistinguishesMissingAndDanglingNamespace(t *testing.T) {
+	root := t.TempDir()
+	store := BackendBindingStore{Root: root, Workspace: "/srv/workspace"}
+	check := func(want error) {
+		t.Helper()
+		for _, reader := range []struct {
+			name string
+			load func(string) (BackendBinding, error)
+		}{{"ordinary", store.Load}, {"retained", store.LoadRetained}} {
+			binding, err := reader.load("example")
+			absent := want == agentbackend.ErrNotBound
+			if !errors.Is(err, want) || !reflect.DeepEqual(binding, BackendBinding{}) ||
+				errors.Is(err, agentbackend.ErrNotBound) != absent || errors.Is(err, os.ErrNotExist) != absent {
+				t.Fatalf("%s read returned %#v, %v, want %v", reader.name, binding, err, want)
+			}
+		}
+	}
+	check(agentbackend.ErrNotBound)
+	namespace := filepath.Dir(filepath.Dir(backendBindingPath(root)))
+	target := filepath.Join(root, "relocated-backends")
+	if err := os.Symlink(target, namespace); err != nil {
+		t.Fatal(err)
+	}
+	check(agentbackend.ErrBindingConflict)
+	if err := os.Mkdir(target, 0700); err != nil {
+		t.Fatal(err)
+	}
+	check(agentbackend.ErrNotBound)
+	if err := os.Mkdir(filepath.Dir(backendBindingPath(root)), 0700); err != nil {
+		t.Fatal(err)
+	}
+	check(agentbackend.ErrNotBound)
+}
+
 func TestRetainedSnajpagentBinding(t *testing.T) {
 	for _, state := range []string{"creating", "ready"} {
 		t.Run(state, func(t *testing.T) {

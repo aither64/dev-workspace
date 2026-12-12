@@ -100,6 +100,17 @@ type Progress struct {
 	Input    sessionview.Receipt
 }
 
+// OriginalWorkerPreflight identifies a retained phase and, when issued, the
+// exact inspected worker. It supplies the target for a separate live owner
+// connection and does not authorize an effect.
+type OriginalWorkerPreflight struct {
+	Phase      Phase
+	Running    hostcontroller.HostObservation
+	Supervisor supervisor.Observation
+	Worker     supervisor.WorkerRequestRef
+	Owner      ownerlaunch.Owner
+}
+
 // InitialInputRef is the exact proof request for the admitted initial input.
 // Owner.InstanceID is the native owner generation.
 type InitialInputRef struct {
@@ -178,6 +189,84 @@ func (c *Controller) Inspect(spec Spec) (Progress, error) {
 		return Progress{}, err
 	}
 	return record.progress(binding), nil
+}
+
+// PreflightOriginalWorker reads an admitted, unissued-input continuation
+// while the caller retains transition and destination locks. A zero result
+// with nil error means both continuation and binding are absent. An earlier
+// phase returns only its name. A possible worker requires the original
+// managed launch and its exact, freshly inspected Ready receipt.
+func (c *Controller) PreflightOriginalWorker(ctx context.Context, spec Spec, admit ReadAdmission) (OriginalWorkerPreflight, error) {
+	var zero OriginalWorkerPreflight
+	if admit == nil {
+		return zero, ErrHeld
+	}
+	path, err := c.continuationPath(spec)
+	if err != nil {
+		return zero, err
+	}
+	accepted := spec.creationRef()
+	check := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := admit(ctx, accepted); err != nil {
+			return fmt.Errorf("%w: read admission: %w", ErrHeld, err)
+		}
+		return ctx.Err()
+	}
+	if err := check(); err != nil {
+		return zero, err
+	}
+
+	record, err := readContinuation(path)
+	if errors.Is(err, os.ErrNotExist) {
+		if err := c.checkContinuationAbsence(spec, path); err != nil {
+			return zero, err
+		}
+		return zero, check()
+	}
+	if err != nil {
+		return zero, fmt.Errorf("%w: prior continuation: %w", ErrHeld, err)
+	}
+	if err := record.validate(spec); err != nil {
+		return zero, err
+	}
+	if _, err := c.retainedBinding(spec, record); err != nil {
+		return zero, fmt.Errorf("%w: prior continuation binding: %w", ErrHeld, err)
+	}
+	if err := check(); err != nil {
+		return zero, err
+	}
+	if record.Worker == nil {
+		return OriginalWorkerPreflight{Phase: record.Phase}, nil
+	}
+	if record.Phase == InputProved || spec.Worker.ManagedNewV1 == "" || c.Host == nil || c.Worker == nil {
+		return zero, ErrHeld
+	}
+
+	fresh, err := c.inspectOriginalHost(ctx, record)
+	if err != nil {
+		return zero, fmt.Errorf("%w: original host inspection: %w", ErrHeld, err)
+	}
+	if err := check(); err != nil {
+		return zero, err
+	}
+	ready, err := c.observeOriginalSupervisor(ctx, record, fresh)
+	if err != nil {
+		return zero, err
+	}
+	if err := check(); err != nil {
+		return zero, err
+	}
+	owner, err := c.exchangeOriginalLead(ctx, record, fresh, ready, supervisor.WorkerWireInspect)
+	if err != nil {
+		return zero, err
+	}
+	if err := check(); err != nil {
+		return zero, err
+	}
+	return OriginalWorkerPreflight{Phase: record.Phase, Running: fresh, Supervisor: ready, Worker: *record.Worker, Owner: owner}, nil
 }
 
 // Continue stages or reconciles one host launch and one lead launch. After an
@@ -339,23 +428,12 @@ func (c *Controller) continueHost(ctx context.Context, record *continuation) (ho
 			return fresh, supervisor.Observation{}, err
 		}
 		fresh, err = c.Host.Start(ctx, s.Descriptor, ref, nil)
+		err = checkOriginalHost(record, fresh, err)
 	} else {
-		if err := c.Host.ValidateRequest(s.Descriptor, *record.Host); err != nil {
-			return fresh, supervisor.Observation{}, err
-		}
-		fresh, err = c.Host.Inspect(ctx, *record.Host)
+		fresh, err = c.inspectOriginalHost(ctx, record)
 	}
 	if err != nil {
-		return fresh, supervisor.Observation{}, fmt.Errorf("%w: host invocation: %w", ErrHeld, err)
-	}
-	if fresh.RequestRef != *record.Host {
-		return fresh, supervisor.Observation{}, ErrConflict
-	}
-	if fresh.Outcome != hostcontroller.Running {
-		return fresh, supervisor.Observation{}, fmt.Errorf("%w: host invocation not running", ErrHeld)
-	}
-	if !runningMatches(fresh, *record.Host) || (record.Running != nil && *record.Running != fresh) {
-		return fresh, supervisor.Observation{}, ErrConflict
+		return fresh, supervisor.Observation{}, err
 	}
 	if record.Phase == HostIssued {
 		if err := c.admission(ctx, s); err != nil {
@@ -367,16 +445,9 @@ func (c *Controller) continueHost(ctx context.Context, record *continuation) (ho
 			return fresh, supervisor.Observation{}, err
 		}
 	}
-	ready, err := c.Host.ObserveReady(ctx, s.Descriptor, fresh, filepath.Join(s.InstanceDirectory, "control.sock"), s.WorkspaceUID)
+	ready, err := c.observeOriginalSupervisor(ctx, record, fresh)
 	if err != nil {
-		return fresh, ready, fmt.Errorf("%w: supervisor readiness: %w", ErrHeld, err)
-	}
-	if !supervisorMatches(ready, *record.Host, s.Descriptor) || ready.BootID != fresh.BootID ||
-		ready.InvocationID != fresh.InvocationID || ready.ControlGroup != fresh.ControlGroup || ready.PID != fresh.MainPID {
-		return fresh, ready, ErrConflict
-	}
-	if record.Supervisor != nil && ready != *record.Supervisor {
-		return fresh, ready, ErrConflict
+		return fresh, ready, err
 	}
 	if record.Phase == HostRunning {
 		if err := c.admission(ctx, s); err != nil {
@@ -387,6 +458,44 @@ func (c *Controller) continueHost(ctx context.Context, record *continuation) (ho
 		})
 	}
 	return fresh, ready, err
+}
+
+func (c *Controller) inspectOriginalHost(ctx context.Context, record *continuation) (hostcontroller.HostObservation, error) {
+	if err := c.Host.ValidateRequest(record.Spec.Descriptor, *record.Host); err != nil {
+		return hostcontroller.HostObservation{}, err
+	}
+	fresh, err := c.Host.Inspect(ctx, *record.Host)
+	return fresh, checkOriginalHost(record, fresh, err)
+}
+
+func checkOriginalHost(record *continuation, fresh hostcontroller.HostObservation, err error) error {
+	if err != nil {
+		return fmt.Errorf("%w: host invocation: %w", ErrHeld, err)
+	}
+	if fresh.RequestRef != *record.Host {
+		return ErrConflict
+	}
+	if fresh.Outcome != hostcontroller.Running {
+		return fmt.Errorf("%w: host invocation not running", ErrHeld)
+	}
+	if !runningMatches(fresh, *record.Host) || (record.Running != nil && *record.Running != fresh) {
+		return ErrConflict
+	}
+	return nil
+}
+
+func (c *Controller) observeOriginalSupervisor(ctx context.Context, record *continuation, fresh hostcontroller.HostObservation) (supervisor.Observation, error) {
+	s := record.Spec
+	ready, err := c.Host.ObserveReady(ctx, s.Descriptor, fresh, filepath.Join(s.InstanceDirectory, "control.sock"), s.WorkspaceUID)
+	if err != nil {
+		return ready, fmt.Errorf("%w: supervisor readiness: %w", ErrHeld, err)
+	}
+	if !supervisorMatches(ready, *record.Host, s.Descriptor) || ready.BootID != fresh.BootID ||
+		ready.InvocationID != fresh.InvocationID || ready.ControlGroup != fresh.ControlGroup || ready.PID != fresh.MainPID ||
+		(record.Supervisor != nil && ready != *record.Supervisor) {
+		return ready, ErrConflict
+	}
+	return ready, nil
 }
 
 func (c *Controller) continueLead(ctx context.Context, record *continuation, fresh hostcontroller.HostObservation, ready supervisor.Observation) (ownerlaunch.Owner, error) {
@@ -417,7 +526,23 @@ func (c *Controller) continueLead(ctx context.Context, record *continuation, fre
 		}
 		op = supervisor.WorkerWireStart
 	}
-	reply, err := c.Worker.ExchangeWorker(ctx, fresh, ready, s.WorkspaceUID, op, *record.Worker)
+	owner, err := c.exchangeOriginalLead(ctx, record, fresh, ready, op)
+	if err != nil {
+		return owner, err
+	}
+	if record.Phase == WorkerIssued {
+		if err := c.admission(ctx, s); err != nil {
+			return ownerlaunch.Owner{}, err
+		}
+		err = c.checkpoint(record, func(next *continuation) {
+			next.Phase, next.Owner = LeadProved, &owner
+		})
+	}
+	return owner, err
+}
+
+func (c *Controller) exchangeOriginalLead(ctx context.Context, record *continuation, fresh hostcontroller.HostObservation, ready supervisor.Observation, op supervisor.WorkerOperation) (ownerlaunch.Owner, error) {
+	reply, err := c.Worker.ExchangeWorker(ctx, fresh, ready, record.Spec.WorkspaceUID, op, *record.Worker)
 	if err != nil {
 		return ownerlaunch.Owner{}, fmt.Errorf("%w: lead operation: %w", ErrHeld, err)
 	}
@@ -434,15 +559,7 @@ func (c *Controller) continueLead(ctx context.Context, record *continuation, fre
 		!ownerMatches(owner, ready) || (record.Owner != nil && *record.Owner != owner) {
 		return ownerlaunch.Owner{}, ErrConflict
 	}
-	if record.Phase == WorkerIssued {
-		if err := c.admission(ctx, s); err != nil {
-			return ownerlaunch.Owner{}, err
-		}
-		err = c.checkpoint(record, func(next *continuation) {
-			next.Phase, next.Owner = LeadProved, &owner
-		})
-	}
-	return owner, err
+	return owner, nil
 }
 
 func (c *Controller) retainedBinding(spec Spec, record *continuation) (session.BackendBinding, error) {

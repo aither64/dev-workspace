@@ -134,6 +134,28 @@ func (c *Controller) load(spec Spec) (*continuation, error) {
 	return record, nil
 }
 
+// checkContinuationAbsence confirms a clean empty slot under the caller's
+// locks. A dangling parent can also cause ENOENT from the continuation read.
+func (c *Controller) checkContinuationAbsence(spec Spec, path string) error {
+	for dir := filepath.Dir(path); dir != c.Bindings.Root; dir = filepath.Dir(dir) {
+		_, err := os.Lstat(dir)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("%w: prior continuation directory: %w", ErrHeld, err)
+		}
+		if err := privateDirectory(dir); err != nil {
+			return fmt.Errorf("%w: prior continuation directory: %w", ErrHeld, err)
+		}
+		break
+	}
+	if _, err := c.Bindings.LoadRetained(spec.Descriptor.Slug); !errors.Is(err, agentbackend.ErrNotBound) {
+		return ErrHeld
+	}
+	return nil
+}
+
 func readContinuation(path string) (*continuation, error) {
 	directory := filepath.Dir(path)
 	if err := privateDirectory(directory); err != nil {

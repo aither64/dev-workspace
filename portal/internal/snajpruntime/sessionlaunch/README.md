@@ -43,14 +43,43 @@ retry can advance only on the exact host and worker records. `Inspect` only
 reads the continuation and binding. A returned ready phase describes retained
 creation evidence and makes no live owner claim.
 
-The host and worker method sets compose the installed host adapter and
-supervisor protocol. The worker client is injected while that independent
-wire package lands. Source checks use private temporary directories, the
-real binding store and fake host and worker replies.
+The installed host controller implements both the host helper and the
+authenticated supervisor exchanges. A trusted installed managed New caller
+selects `RequireInstalledStartAdmission` and supplies the same controller
+for both ports. `Continue` binds the caller's admission to an attempt-local
+copy. It rechecks after each synced issue and again at the corresponding
+helper invocation or v1 Start write. The caller retains its locks through
+the exchange. Package qualification and action grants are separate caller
+prerequisites. Source checks use private temporary directories, the real
+binding store and fixture host and worker replies.
 
 ```sh
 nix develop --offline --command go -C portal test -mod=readonly ./internal/snajpruntime/sessionlaunch
 ```
+
+## Preflight for a prior worker
+
+For a retained New request with no initial input issuance, call
+`PreflightOriginalWorker` under the transition and destination locks.
+Supply the exact frozen spec and a common retained `ReadAdmission` check.
+Treat a zero result as clean absence only when the error is nil. A valid
+checkpoint through `HostReady` returns the phase with no worker proof.
+Hold on missing or inconsistent evidence, including a binding without
+its continuation or input proof without issuance.
+
+From `WorkerIssued` or `LeadProved`, preflight requires the managed
+launch commitment and the same host, supervisor, stage and Ready worker
+receipt. It uses one passive host helper invocation and two authenticated
+supervisor exchanges, with fresh admission after each wait. The original
+supervisor can recover a lost successful Start reply from its synced
+witness. A replacement or uncertain attempt holds. Preflight leaves the
+continuation and binding as found and performs no Start, stage or repair.
+
+Use the returned identities to attest the owner on the actual view
+connection before any dependent probe or input. A proved owner at revision
+1 still needs the ordinary binding transition to revision 2 before
+submitting input. Keep any already-issued input on the passive receipt
+lookup path.
 
 ## Retained lead custody
 

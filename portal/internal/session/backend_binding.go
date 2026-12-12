@@ -65,9 +65,25 @@ func (s BackendBindingStore) load(slug string, retained bool, identity *bindingF
 		return BackendBinding{}, errors.New("invalid backend binding scope")
 	}
 	digest := sha256.Sum256([]byte(s.Workspace))
-	directory := filepath.Join(s.Root, "session-backends", hex.EncodeToString(digest[:]))
+	namespace := filepath.Join(s.Root, "session-backends")
+	directory := filepath.Join(namespace, hex.EncodeToString(digest[:]))
 	data, err := readBackendRecordIdentity(directory, slug+".json", identity)
 	if err != nil {
+		if errors.Is(err, agentbackend.ErrNotBound) {
+			// A dangling intermediate namespace link also makes the binding
+			// path report ENOENT. Check that link before accepting absence.
+			info, lookupErr := os.Lstat(namespace)
+			if lookupErr != nil && !errors.Is(lookupErr, os.ErrNotExist) {
+				return BackendBinding{}, lookupErr
+			}
+			if lookupErr == nil && info.Mode()&os.ModeSymlink != 0 {
+				if _, resolveErr := os.Stat(namespace); errors.Is(resolveErr, os.ErrNotExist) {
+					return BackendBinding{}, fmt.Errorf("%w: dangling backend binding namespace", agentbackend.ErrBindingConflict)
+				} else if resolveErr != nil {
+					return BackendBinding{}, resolveErr
+				}
+			}
+		}
 		return BackendBinding{}, err
 	}
 	var binding BackendBinding
