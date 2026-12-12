@@ -285,6 +285,11 @@ var manualProviderErrors = map[string]any{
 	"unknown":   "futureProviderError",
 }
 
+const (
+	forkFixtureChildReadFailure = "synthetic known-child read failure"
+	forkFixtureVerifiedCrash    = "crash after verified journal"
+)
+
 func newForkProviderFixture(t *testing.T) *forkProviderFixture {
 	t.Helper()
 	return newForkProviderFixtureSettings(t, nil)
@@ -373,7 +378,7 @@ func newForkProviderFixtureSettings(t *testing.T, settings map[string]any, membe
 			switch method {
 			case "thread/read":
 				if id == f.childReadFailure {
-					rpcError = "synthetic known-child read failure"
+					rpcError = forkFixtureChildReadFailure
 					break
 				}
 				status := "idle"
@@ -698,8 +703,8 @@ func newForkProviderFixtureSettings(t *testing.T, settings map[string]any, membe
 	f.callbacks = providerForkCallbacks{
 		VerifyAuthority: func(context.Context, session.RuntimeAuthority) error { return nil },
 		ReadState:       func() (codexproviders.State, error) { return f.state, nil },
-		Reserve: func(ctx context.Context, path, digest string) error {
-			f.assertLocks(ctx)
+		Reserve: func(_ context.Context, path, digest string) error {
+			f.assertLocks()
 			if f.reserved {
 				data, err := os.ReadFile(path + ".journal")
 				if err != nil {
@@ -729,8 +734,8 @@ func newForkProviderFixtureSettings(t *testing.T, settings map[string]any, membe
 			}
 			return nil
 		},
-		FirstIntent: func(ctx context.Context, path, digest string) error {
-			f.assertLocks(ctx)
+		FirstIntent: func(_ context.Context, path, digest string) error {
+			f.assertLocks()
 			j := f.journal()
 			for _, p := range j.Participants {
 				if p.State != "not-attempted" {
@@ -749,8 +754,8 @@ func newForkProviderFixtureSettings(t *testing.T, settings map[string]any, membe
 			f.firstAcknowledged = true
 			return nil
 		},
-		Commit: func(ctx context.Context, path, digest string) error {
-			f.assertLocks(ctx)
+		Commit: func(_ context.Context, path, digest string) error {
+			f.assertLocks()
 			if f.state.Operation.Stage == "restoring-terminals" {
 				j := f.journal()
 				j.Stage = "restoring-terminals"
@@ -771,7 +776,7 @@ func newForkProviderFixtureSettings(t *testing.T, settings map[string]any, membe
 				return writeProviderForkJournal(f.path+".journal", j, f.source, f.catalog)
 			}
 			if f.fault == "verified-crash" {
-				return errors.New("crash after verified journal")
+				return errors.New(forkFixtureVerifiedCrash)
 			}
 			j := f.journal()
 			f.state.Operation.Stage = "committing"
@@ -820,26 +825,28 @@ func newForkProviderFixtureSettings(t *testing.T, settings map[string]any, membe
 	return f
 }
 
-func (f *forkProviderFixture) assertLocks(ctx context.Context) {
+func (f *forkProviderFixture) assertLocks() {
 	f.t.Helper()
 	lock, err := session.LockRuntimeShared(f.authority, "one")
 	if err == nil {
 		lock.Close()
 		f.t.Fatal("runtime lock escaped callback ownership")
 	}
+	if !errors.Is(err, syscall.EWOULDBLOCK) {
+		f.t.Fatalf("runtime lock probe failed without contention (%T)", err)
+	}
 	store, err := teamruntime.NewStore(f.root, f.root)
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	blocked, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
-	defer cancel()
-	release, err := store.LockOperation(blocked, "one")
+	// Probe actual contention without using the operation's time budget.
+	release, err := store.TryLockOperation("one")
 	if err == nil {
 		release()
 		f.t.Fatal("team operation escaped callback ownership")
 	}
-	if !errors.Is(err, context.DeadlineExceeded) {
-		f.t.Fatalf("competing team lock: %v", err)
+	if !errors.Is(err, syscall.EWOULDBLOCK) {
+		f.t.Fatalf("team lock probe failed without contention (%T)", err)
 	}
 }
 func (f *forkProviderFixture) journal() codexproviders.ForkJournal {
@@ -953,13 +960,20 @@ func TestProviderForkUnverifiedChildSettings(t *testing.T) {
 				f.childSettings[key] = value
 			}
 			if mode != "fresh" {
+				wantInterruption := "Codex RPC -32000: " + forkFixtureChildReadFailure
 				if mode == "verified" {
 					f.fault = "verified-crash"
+					wantInterruption = forkFixtureVerifiedCrash
 				} else {
 					f.childReadFailure = "one-child"
 				}
-				if err := f.run(); err == nil {
-					t.Fatal("expected the original interruption")
+				if err := f.run(); err == nil || err.Error() != wantInterruption {
+					f.mu.Lock()
+					forkRequests := f.forkRequests
+					f.mu.Unlock()
+					t.Fatalf("initial fork expected %q, got %T (deadline=%t, canceled=%t, reserved=%t, intent=%t, forks=%d)",
+						wantInterruption, err, errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled),
+						f.reserved, f.firstAcknowledged, forkRequests)
 				}
 				state := "known-child"
 				if mode == "verified" {
@@ -1030,6 +1044,10 @@ func TestProviderForkUnverifiedChildSettings(t *testing.T) {
 				expectedUpdate["collaborationMode"] = copy
 			}
 			err = f.run()
+			if mode == "wrong-parent" && (err == nil || err.Error() != "fork returned wrong parent or reused source") {
+				t.Fatalf("recovery did not refuse the wrong parent (%T, deadline=%t, canceled=%t)",
+					err, errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled))
+			}
 			checkpoint := map[string]string{"absent": "participant-child-absent", "readback-mismatch": "participant-child-readback", "readback-null": "participant-child-readback", "readback-absent": "participant-child-readback", "verified": "participant-child-readonly"}[mode]
 			if checkpoint != "" {
 				var mismatch *providerForkSettingsMismatch
