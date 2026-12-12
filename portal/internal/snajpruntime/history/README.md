@@ -74,3 +74,31 @@ to the already-built VM-enabled native executable and its matching
 `tests/test_store` to include the live forward native fixture. The seeder
 writes only a disposable synthetic journal. The native helper verifies and
 redacts that journal without starting a provider.
+
+## Private preview producer fixture
+
+Create one PreviewRegistry per fixture runtime. It shares a passive observer
+and one forward lane per exact conversation, owner, executable, dotdir and
+protection revision. The feed factory retains admission for its observation
+and opens fresh readers for each producer generation. It supplies read
+admission for each forward and newest exchange. The registry publishes only
+validated results from the current group, discarding any late completion
+after revocation. No production source or browser endpoint uses this seam.
+
+The producer schedules only the latest pending committed bound and ignores
+repeats. A fragment update reuses the already-certified durable newest page
+and its original bound. A changed durable marker refreshes newest once before
+publishing the matching authoritative preview set. Older belongs to the
+separate reverse reader and its original cursor. The producer never accepts an
+Older request.
+
+Listeners receive coalesced invalidations without result data. WithNewest
+obtains fresh listener admission and holds it through a bounded publication
+callback. The copy has an opaque generation and a positive revision unique
+within that generation. An empty preview set retracts earlier previews.
+Cancellation, revocation or source loss invalidates the listener, and the
+last listener closes its source. Closing groups count toward the runtime
+limit until their observer, reads and publications have exited. A new
+same-scope group opens an independent feed only after the previous group
+has retired. The fixture checks one and sixteen listeners with identical
+observer and read counts.
