@@ -559,6 +559,7 @@ a.icon-button { display: inline-flex; align-items: center; justify-content: cent
 .settings-summary { font-size: .8rem; overflow-wrap: anywhere; }
 #codex-settings-dialog, #team-settings-dialog, #codex-limits-dialog { max-width: min(36rem, calc(100vw - 2rem)); max-height: calc(100dvh - 2rem); overflow: auto; }
 #codex-settings-dialog select { width: 100%; }
+#codex-daybreak, #team-daybreak { margin-block-end: .75rem; }
 #codex-settings-status { overflow-wrap: anywhere; max-height: 12rem; overflow: auto; }
 .reset-credit { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin: 1rem 0; }
 .reset-credit span, [data-reset-status] { overflow-wrap: anywhere; }
@@ -607,6 +608,8 @@ button.icon-button:focus-visible { outline: 2px solid var(--accent); outline-off
 .team-thread code { font-size: .7rem; }
 .team-settings span { min-width: 0; overflow-wrap: anywhere; }
 .team-action { padding: .25rem .35rem; font-size: .75rem; }
+#team-daybreak-actions { display: flex; flex-wrap: wrap; gap: .7rem; margin-block-start: 1rem; }
+#team-daybreak-result { margin-block-start: .75rem; }
 .team-add-fields { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 [data-direct-team-form][data-action="add"] > button { justify-self: start; }
 #team-settings-dialog { width: min(36rem, calc(100vw - 2rem)); }
