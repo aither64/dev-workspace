@@ -257,6 +257,52 @@ func TestStopExactPauseThenCancelAndFreshIdle(t *testing.T) {
 	}
 }
 
+func TestStopFreshPreflightBeforePublication(t *testing.T) {
+	for _, name := range []string{"claim denied", "authority withdrawn", "canceled"} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t, "", 0)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			denied := errors.New("fixture preflight denied")
+			want := denied
+			if name == "canceled" {
+				want = context.Canceled
+			}
+			calls := 0
+			f.coordinator.Preflight = func(ctx context.Context, target Target, pauseID, cancelID string) error {
+				calls++
+				if len(f.lock) != 0 || target != f.target || !lowerHex(pauseID, 32) ||
+					!lowerHex(cancelID, 32) || pauseID == cancelID {
+					t.Fatal("preflight lost the lock or the two original native IDs")
+				}
+				if _, err := f.coordinator.Store.Load(target.Execution.Conversation); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("preflight after publication: %v", err)
+				}
+				switch name {
+				case "claim denied":
+					return denied
+				case "authority withdrawn":
+					f.admitError = denied
+				case "canceled":
+					cancel()
+				}
+				return nil
+			}
+			f.coordinator.Acquire = func(context.Context, Target) (Lease, error) {
+				t.Fatal("preflight refusal reached the controller")
+				return nil, ErrHeld
+			}
+			out, err := f.coordinator.Stop(ctx, f.target)
+			if !errors.Is(err, want) || calls != 1 || out.OperationID != "" || out.Result.Complete() {
+				t.Fatalf("preflight refusal: %+v, %v, checks %d", out, err, calls)
+			}
+			if _, err := f.coordinator.Store.Load(f.target.Execution.Conversation); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("denied preflight saved an intent: %v", err)
+			}
+		})
+	}
+}
+
 func TestPauseIncompleteNeverCancels(t *testing.T) {
 	for _, test := range []struct {
 		name    string
@@ -386,6 +432,14 @@ func TestStopRestartAtEachIssueAndResultCheckpoint(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f := newFixture(t, turn, 2)
+			var preflightIDs [2]string
+			f.coordinator.Preflight = func(_ context.Context, target Target, pauseID, cancelID string) error {
+				if preflightIDs != ([2]string{}) || target != f.target {
+					t.Fatal("retained recovery repeated the fresh claim check")
+				}
+				preflightIDs = [2]string{pauseID, cancelID}
+				return nil
+			}
 			failed := false
 			f.coordinator.Store.syncDir = func(dir string) error {
 				i, err := f.coordinator.Store.Load(f.target.Execution.Conversation)
@@ -397,7 +451,8 @@ func TestStopRestartAtEachIssueAndResultCheckpoint(t *testing.T) {
 			}
 			out, err := f.coordinator.Stop(t.Context(), f.target)
 			original := f.load()
-			if !failed || !errors.Is(err, syncFailure) || out.Result.Complete() || len(f.mutations) != test.wantSends {
+			if !failed || !errors.Is(err, syncFailure) || out.Result.Complete() || len(f.mutations) != test.wantSends ||
+				preflightIDs != ([2]string{original.PauseID, original.CancelID}) {
 				t.Fatalf("checkpoint fault: %+v, %v, sends %v", out, err, f.mutations)
 			}
 			f.coordinator.Store.syncDir = nil

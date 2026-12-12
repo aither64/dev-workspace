@@ -21,7 +21,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const snajpagentNewAuthorityPath = "/etc/dev-workspaces/snajpagent-new.json"
+const (
+	snajpagentNewAuthorityPath   = "/etc/dev-workspaces/snajpagent-new.json"
+	snajpagentGatewayTurnsSchema = 3
+)
 
 var snajpagentNewStorePath = regexp.MustCompile(`^/nix/store/[a-z0-9]{32}-[^/]+$`)
 var errSnajpagentNewAuthority = errors.New("invalid installed snajpagent New authority")
@@ -37,17 +40,19 @@ type snajpagentNewAuthority struct {
 	HostHelper      string `json:"host_helper"`
 	NixStore        string `json:"nix_store"`
 	GatewayTextV1   bool   `json:"gateway_text_v1,omitempty"`
+	GatewayTurns    string `json:"gateway_turns,omitempty"`
+}
+
+func loadInstalledSnajpagentNewAuthority() (snajpagentNewAuthority, error) {
+	data, err := readSnajpagentAuthorityFile(snajpagentNewAuthorityPath, 0)
+	if err != nil {
+		return snajpagentNewAuthority{}, err
+	}
+	return decodeSnajpagentNewAuthority(data)
 }
 
 func loadServeSnajpagentNew(ctx context.Context, options serveOptions, checkRegistration func(context.Context, string, string) error) (*portalweb.SnajpagentNewServices, error) {
-	load := func() (snajpagentNewAuthority, error) {
-		data, err := readSnajpagentAuthorityFile(snajpagentNewAuthorityPath, 0)
-		if err != nil {
-			return snajpagentNewAuthority{}, err
-		}
-		return decodeSnajpagentNewAuthority(data)
-	}
-	services, err := composeServeSnajpagentNew(ctx, options, checkRegistration, load, verifySnajpagentNewPackage)
+	services, err := composeServeSnajpagentNew(ctx, options, checkRegistration, loadInstalledSnajpagentNewAuthority, verifySnajpagentNewPackage)
 	if err != nil || services == nil {
 		return services, err
 	}
@@ -90,6 +95,10 @@ func composeSnajpagentNew(ctx context.Context, options serveOptions, checkRegist
 	}
 	if authority.WorkspaceName != options.workspaceName || authority.WorkspaceRoot != options.workspace {
 		return nil, false, nil
+	}
+	// Paired gateway turns require installed qualification and cold store admission.
+	if authority.Schema == snajpagentGatewayTurnsSchema {
+		return nil, false, errSnajpagentNewAuthority
 	}
 	if checkRegistration == nil || !canonicalAbsolutePath(options.transitionLock) ||
 		!canonicalAbsolutePath(options.authorityDir) || !canonicalAbsolutePath(options.userStateRoot) ||
@@ -166,6 +175,11 @@ func decodeSnajpagentNewAuthority(data []byte) (snajpagentNewAuthority, error) {
 			return authority, errSnajpagentNewAuthority
 		}
 		fields = append(fields, "gateway_text_v1")
+	case snajpagentGatewayTurnsSchema:
+		if authority.GatewayTurns != "read" && authority.GatewayTurns != "write" {
+			return authority, errSnajpagentNewAuthority
+		}
+		fields = append(fields, "gateway_turns")
 	default:
 		return authority, errSnajpagentNewAuthority
 	}

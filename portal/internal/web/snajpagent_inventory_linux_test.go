@@ -17,6 +17,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/primaryselection"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlifecycle"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/stop"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	"github.com/aither64/dev-workspace/portal/internal/userstate"
 	"golang.org/x/sys/unix"
@@ -462,6 +463,50 @@ func TestSnajpagentInventoryReadyAndArchiveDrain(t *testing.T) {
 		t.Fatal(err)
 	}
 	ref := snajpagentRetainedInitialInputRef(creating, receipt)
+	stopStore := stop.Store{Root: scope.UserStateRoot}
+	stopDir, err := stopStore.RetainedDirectory(ref.Conversation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(stopDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	stopPath := writeDeliveryClaimStop(t, deliveryClaimFixture{server: s, stopDir: stopDir,
+		claim: snajpagentDeliveryClaim{Recipient: ref.Conversation, Owner: ref.Owner}}, true)
+	savedStop, err := stopStore.Load(ref.Conversation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkStop := func(t *testing.T, intent stop.Intent, disposition string, phases ...string) {
+		t.Helper()
+		data, err := json.Marshal(intent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(stopPath, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		loaded, err := stopStore.Load(ref.Conversation)
+		if err != nil || loaded != intent {
+			t.Fatalf("inventory fixture did not contain a valid Stop: %v", err)
+		}
+		before, err := retainedStamp(stopPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertInventory(t, scope, disposition, phases...)
+		after, err := retainedStamp(stopPath)
+		if err != nil || after != before {
+			t.Fatalf("inventory changed the retained Stop: %v", err)
+		}
+		assertManagedNewFile(t, stopPath, data)
+	}
+	t.Run("stop-before-ready-binding", func(t *testing.T) {
+		checkStop(t, savedStop, "unknown")
+	})
+	if err := os.Remove(stopPath); err != nil {
+		t.Fatal(err)
+	}
 	observed := compositionInputObservation(ref, receipt.Request.InitialInput)
 	issuance := snajpagentInitialInputIssuance{Schema: 1, ReceiptID: receipt.ReceiptID, Observation: observed.Observation, Owner: ref.Owner, Wire: wire}
 	encoded, err := json.Marshal(issuance)
@@ -490,6 +535,22 @@ func TestSnajpagentInventoryReadyAndArchiveDrain(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertInventory(t, scope, "retained", "binding-ready", "input-issued", "input-proved", "receipt-accepted", "tracking-ready")
+	t.Run("original-stop", func(t *testing.T) {
+		checkStop(t, savedStop, "retained", "binding-ready", "input-issued", "input-proved", "receipt-accepted", "stop-retained", "tracking-ready")
+	})
+	t.Run("different-native-root", func(t *testing.T) {
+		foreign := savedStop
+		foreign.Target.OriginalRoot = strings.Repeat("f", 32)
+		checkStop(t, foreign, "unknown")
+	})
+	t.Run("different-owner", func(t *testing.T) {
+		foreign := savedStop
+		foreign.Target.Owner.StartTicks++
+		checkStop(t, foreign, "unknown")
+	})
+	if err := os.Remove(stopPath); err != nil {
+		t.Fatal(err)
+	}
 	statePath := filepath.Join(filepath.Dir(tracking), "state.md")
 	active, err := os.ReadFile(statePath)
 	if err != nil {

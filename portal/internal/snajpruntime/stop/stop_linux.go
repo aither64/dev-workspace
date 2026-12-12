@@ -38,10 +38,13 @@ type Lease interface {
 // and the Stop grant, including the caller's autonomous-execution hold. It
 // accepts a pending goal policy under the ordinary Stop grant. Observe and
 // Acquire use capabilities and custody established on their actual sockets.
+// Preflight is optional for unpaired callers. A paired caller checks both
+// fresh native IDs under Lock before the intent can be saved.
 type Coordinator struct {
 	Store        Store
 	Lock         func(context.Context, agentbackend.ConversationRef) (unlock func(), err error)
 	Admit        func(context.Context, Target) error
+	Preflight    func(ctx context.Context, target Target, pauseID, cancelID string) error
 	Observe      func(context.Context, Target) (sessionview.State, error)
 	Acquire      func(context.Context, Target) (Lease, error)
 	LookupPause  func(context.Context, Target, sessionview.GoalPauseRequest) (sessionview.GoalPauseReceipt, error)
@@ -164,6 +167,17 @@ func (c Coordinator) start(ctx context.Context, target Target) (Intent, Problem,
 		OperationID: hex.EncodeToString(ids[:16]), PauseID: hex.EncodeToString(ids[16:32]),
 		CancelID: hex.EncodeToString(ids[32:]), Pause: PauseStage{Stage: Unissued},
 		Cancel: CancelStage{Stage: Unissued}}
+	if c.Preflight != nil {
+		if intent.PauseID == intent.CancelID {
+			return zero, StorageUnproved, ErrConflict
+		}
+		if err := c.Preflight(ctx, target, intent.PauseID, intent.CancelID); err != nil {
+			return zero, AuthorityChanged, err
+		}
+		if err := c.Admit(ctx, target); err != nil {
+			return zero, AuthorityChanged, err
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return zero, AuthorityChanged, err
 	}

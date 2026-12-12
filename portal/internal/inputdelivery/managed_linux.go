@@ -1,0 +1,879 @@
+//go:build linux
+
+package inputdelivery
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"math"
+	"os"
+	"path/filepath"
+	"reflect"
+	"regexp"
+	"strings"
+	"sync"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
+	"github.com/aither64/dev-workspace/portal/internal/userstate"
+)
+
+const (
+	managedDetailLimit     = 64 << 10
+	managedRecordLimit     = 512 << 10
+	managedDirectWireLimit = 20_000
+	// Team validates a 20,000-byte message before adding its fixed envelope.
+	// These are the resulting exact maxima for a 64-byte member name.
+	managedAssignmentWireLimit = 20_237
+	managedReportWireLimit     = 20_096
+	managedAttemptsSchema      = `CREATE TABLE managed_attempts (
+ kind TEXT NOT NULL,
+ session_workspace TEXT NOT NULL,
+ session_slug TEXT NOT NULL,
+ session_incarnation TEXT NOT NULL,
+ member TEXT NOT NULL,
+ conversation TEXT NOT NULL,
+ external_id TEXT NOT NULL,
+ native_session TEXT,
+ native_instance TEXT,
+ native_id TEXT,
+ body BLOB NOT NULL,
+ PRIMARY KEY(kind,session_workspace,session_slug,session_incarnation,member,conversation,external_id),
+ CHECK((native_session IS NULL AND native_instance IS NULL AND native_id IS NULL) OR
+       (native_session IS NOT NULL AND native_instance IS NOT NULL AND native_id IS NOT NULL))
+)`
+	managedNativeClaimSchema = `CREATE UNIQUE INDEX managed_native_claim ON managed_attempts(native_session,native_instance,native_id) WHERE native_session IS NOT NULL`
+)
+
+const managedStoreSchema = `CREATE TABLE metadata (id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, workspace TEXT NOT NULL);
+` + managedAttemptsSchema + `;
+` + managedNativeClaimSchema + `;
+PRAGMA user_version=1;`
+
+type ManagedKind string
+
+const (
+	ManagedAssignment ManagedKind = "assignment"
+	ManagedReport     ManagedKind = "report"
+	ManagedDirect     ManagedKind = "direct"
+)
+
+type ManagedProofState string
+
+const (
+	ManagedProofUnknown    ManagedProofState = "unknown"
+	ManagedProofPending    ManagedProofState = "pending"
+	ManagedProofReady      ManagedProofState = "ready"
+	ManagedProofAccepted   ManagedProofState = "accepted"
+	ManagedProofRefused    ManagedProofState = "refused"
+	ManagedProofUnexpected ManagedProofState = "unexpected"
+)
+
+var (
+	managedSlug   = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}-[a-z0-9][a-z0-9-]*$`)
+	managedMember = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,63}$`)
+)
+
+// ManagedKey is the exact logical idempotency key. Assignment deliberately has
+// no external ID: one member has one first formal assignment reservation.
+type ManagedKey struct {
+	Kind         ManagedKind
+	Session      agentbackend.SessionRef
+	Member       string
+	Conversation string
+	ExternalID   string
+}
+
+type ManagedFrontier struct {
+	Sequence uint64
+	End      uint64
+	SHA256   string
+}
+
+// ManagedIntent is immutable. Detail is canonical caller-owned JSON for facts
+// such as the Add and staged worker reference which this package must retain
+// but cannot interpret without a reverse dependency.
+type ManagedIntent struct {
+	Caller, Target       string
+	Incarnation          string
+	BindingRevision      uint64
+	Selection            string
+	Operation            string
+	Mode                 ManagedKind
+	Wire                 string
+	TurnID               string
+	ControllerGeneration uint64
+	Frontier             ManagedFrontier
+	TextSHA256           string
+	Detail               json.RawMessage
+}
+
+type ManagedClaim struct {
+	SessionID, InstanceID, RequestID string
+}
+
+type ManagedWorkerProof struct {
+	State                       ManagedProofState
+	RequestID                   string
+	OwnerSession, OwnerInstance string
+	Detail                      json.RawMessage `json:",omitempty"`
+}
+
+type ManagedInputProof struct {
+	State     ManagedProofState
+	RequestID string
+	Event     string
+	Sequence  uint64
+	TurnID    string
+	Detail    json.RawMessage `json:",omitempty"`
+}
+
+// ManagedAttempt holds one complete operation. Worker and input issuance are
+// separate once-only claims. Retirement never clears the original key, native
+// claim or strongest proof.
+type ManagedAttempt struct {
+	Schema         int
+	Key            ManagedKey
+	Intent         ManagedIntent
+	Claim          *ManagedClaim
+	WorkerIssued   bool
+	WorkerProof    ManagedWorkerProof
+	InputIssued    bool
+	InputProof     ManagedInputProof
+	ReadyPublished bool
+	Retired        bool
+}
+
+// ManagedAdmission runs inside the caller-supplied transition gate and the
+// short SQLite write transaction. It must only inspect already-held authority
+// and destination claims; it must not acquire locks or perform native I/O.
+type ManagedAdmission func(context.Context, ManagedAttempt) error
+
+type ManagedStore struct {
+	db              *sql.Conn
+	pool            *sql.DB
+	workspace, path string
+	gate            Gate
+	mu              sync.Mutex
+	closed          bool
+	closeErr        error
+	stopCtx         context.Context
+	stop            context.CancelFunc
+	active          sync.WaitGroup
+	commit          func(context.Context) error
+}
+
+func ManagedPath(root, workspace string) string {
+	return filepath.Join(userstate.WorkspaceDirectory(root, "snajpagent", workspace), "delivery.sqlite")
+}
+
+// CreateManaged is the raw schema-v1 creation primitive used only by the
+// offline ProvisionManaged boundary and its fixtures. It refuses an existing
+// file; service and recovery callers must use OpenProvisionedManaged.
+func CreateManaged(ctx context.Context, root, workspace string, gate Gate) (*ManagedStore, error) {
+	return openManaged(ctx, root, workspace, gate, privateSQLiteCreate, true)
+}
+
+// OpenManaged is the raw existing-database primitive used by the provisioning
+// boundary and unactivated private callers and fixtures. It creates neither
+// directory nor database; service and cold-recovery callers must use
+// OpenProvisionedManaged.
+func OpenManaged(ctx context.Context, root, workspace string, gate Gate) (*ManagedStore, error) {
+	return openManaged(ctx, root, workspace, gate, privateSQLiteExisting, false)
+}
+
+func openManaged(ctx context.Context, root, workspace string, gate Gate, mode privateSQLiteMode, initialize bool) (*ManagedStore, error) {
+	if gate == nil || !filepath.IsAbs(root) || filepath.Clean(root) != root || !filepath.IsAbs(workspace) || filepath.Clean(workspace) != workspace {
+		return nil, ErrInvalid
+	}
+	stopCtx, stop := context.WithCancel(context.Background())
+	s := &ManagedStore{workspace: workspace, path: ManagedPath(root, workspace), gate: gate, stopCtx: stopCtx, stop: stop}
+	err := gate(ctx, func() error {
+		for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+			companion := s.path + suffix
+			if _, err := os.Lstat(companion); err == nil {
+				if initialize {
+					return ErrConflict
+				}
+				if err := private(companion, false); err != nil {
+					return err
+				}
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
+		var pool *sql.DB
+		var conn *sql.Conn
+		var err error
+		if initialize {
+			pool, conn, err = openPrivateSQLite(ctx, s.path, mode)
+		} else {
+			pool, conn, err = openExistingPrivateSQLite(ctx, s.path)
+		}
+		if err != nil {
+			if initialize && errors.Is(err, os.ErrExist) {
+				return ErrConflict
+			}
+			return err
+		}
+		s.pool, s.db = pool, conn
+		if err = s.initialize(ctx, initialize); err != nil {
+			conn.Close()
+			pool.Close()
+			return err
+		}
+		s.commit = func(ctx context.Context) error {
+			_, err := s.db.ExecContext(ctx, "COMMIT")
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		stop()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *ManagedStore) initialize(ctx context.Context, create bool) error {
+	if _, err := s.db.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return err
+	}
+	defer s.db.ExecContext(context.Background(), "ROLLBACK")
+	if !create {
+		// Provisioned v1 persists WAL. Observe it on this locked connection;
+		// assigning a mode here could mutate and adopt a lookalike database.
+		var journalMode string
+		if err := s.db.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&journalMode); err != nil {
+			return err
+		}
+		if journalMode != "wal" {
+			return ErrInvalid
+		}
+	}
+	if create {
+		var version int
+		if err := s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+			return err
+		}
+		var tables int
+		if version != 0 {
+			return ErrInvalid
+		}
+		if err := s.db.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").Scan(&tables); err != nil {
+			return err
+		}
+		if tables != 0 {
+			return ErrInvalid
+		}
+		if _, err := s.db.ExecContext(ctx, managedStoreSchema); err != nil {
+			return err
+		}
+		if _, err := s.db.ExecContext(ctx, "INSERT INTO metadata VALUES(1,1,?)", s.workspace); err != nil {
+			return err
+		}
+	}
+	if err := validateManagedSchema(ctx, s.db, s.workspace); err != nil {
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, "COMMIT")
+	return err
+}
+func validateManagedSchema(ctx context.Context, connection *sql.Conn, workspace string) error {
+	var version, storedVersion, triggerCount int
+	var storedWorkspace, tableSchema, indexSchema string
+	if err := connection.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		return err
+	}
+	if version != 1 {
+		return ErrInvalid
+	}
+	if err := connection.QueryRowContext(ctx, "SELECT version,workspace FROM metadata WHERE id=1").Scan(&storedVersion, &storedWorkspace); err != nil {
+		return err
+	}
+	if storedVersion != 1 || storedWorkspace != workspace {
+		return ErrInvalid
+	}
+	if err := connection.QueryRowContext(ctx,
+		"SELECT sql FROM sqlite_master WHERE type='table' AND name='managed_attempts' AND tbl_name='managed_attempts'").Scan(&tableSchema); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrInvalid
+		}
+		return err
+	}
+	if err := connection.QueryRowContext(ctx,
+		"SELECT sql FROM sqlite_master WHERE type='index' AND name='managed_native_claim' AND tbl_name='managed_attempts'").Scan(&indexSchema); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrInvalid
+		}
+		return err
+	}
+	if tableSchema != managedAttemptsSchema || indexSchema != managedNativeClaimSchema {
+		return ErrInvalid
+	}
+	if err := connection.QueryRowContext(ctx,
+		"SELECT count(*) FROM sqlite_master WHERE type='trigger' AND tbl_name='managed_attempts'").Scan(&triggerCount); err != nil {
+		return err
+	}
+	if triggerCount != 0 {
+		return ErrInvalid
+	}
+	return nil
+}
+
+func (s *ManagedStore) access(ctx context.Context, run func(context.Context) error) error {
+	s.mu.Lock()
+	if s.closed || s.stopCtx.Err() != nil {
+		s.mu.Unlock()
+		return sql.ErrConnDone
+	}
+	s.active.Add(1)
+	s.mu.Unlock()
+	defer s.active.Done()
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(s.stopCtx, cancel)
+	defer func() { stop(); cancel() }()
+	return s.gate(ctx, func() error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.closed {
+			return sql.ErrConnDone
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return run(ctx)
+	})
+}
+
+func (s *ManagedStore) Close(ctx context.Context) error {
+	s.stop()
+	s.mu.Lock()
+	if s.closed {
+		err := s.closeErr
+		s.mu.Unlock()
+		return err
+	}
+	s.closed = true
+	s.mu.Unlock()
+	s.active.Wait()
+	err := s.gate(ctx, func() error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return errors.Join(s.db.Close(), s.pool.Close())
+	})
+	if err != nil {
+		err = errors.Join(ErrDeferredClose, err)
+	}
+	s.mu.Lock()
+	s.closeErr = err
+	s.mu.Unlock()
+	return err
+}
+
+func (s *ManagedStore) Load(ctx context.Context, key ManagedKey) (ManagedAttempt, error) {
+	if err := key.validate(s.workspace); err != nil {
+		return ManagedAttempt{}, err
+	}
+	var out ManagedAttempt
+	err := s.access(ctx, func(ctx context.Context) error {
+		var err error
+		out, err = s.load(ctx, key)
+		return err
+	})
+	return out, err
+}
+
+func (s *ManagedStore) Claimed(ctx context.Context, claim ManagedClaim) (ManagedAttempt, error) {
+	if !claim.valid() {
+		return ManagedAttempt{}, ErrInvalid
+	}
+	var out ManagedAttempt
+	err := s.access(ctx, func(ctx context.Context) error {
+		var kind string
+		var workspace, slug, incarnation, member, conversation, external string
+		var nativeSession, nativeInstance, nativeID sql.NullString
+		var data []byte
+		err := s.db.QueryRowContext(ctx, `SELECT kind,session_workspace,session_slug,session_incarnation,member,conversation,external_id,
+native_session,native_instance,native_id,body
+FROM managed_attempts WHERE native_session=? AND native_instance=? AND native_id=?`,
+			claim.SessionID, claim.InstanceID, claim.RequestID).
+			Scan(&kind, &workspace, &slug, &incarnation, &member, &conversation, &external,
+				&nativeSession, &nativeInstance, &nativeID, &data)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		out, err = decodeManagedIndexed(data, s.workspace, nativeSession, nativeInstance, nativeID)
+		indexed := ManagedKey{Kind: ManagedKind(kind), Session: agentbackend.SessionRef{Workspace: workspace, Slug: slug, Incarnation: incarnation},
+			Member: member, Conversation: conversation, ExternalID: external}
+		if err == nil && (out.Key != indexed || out.Claim == nil || *out.Claim != claim) {
+			return ErrInvalid
+		}
+		return err
+	})
+	return out, err
+}
+
+// CAS returns true only for the caller whose write durably commits. Equal or
+// stale rows return false. A commit error is uncertain: callers must Load the
+// original key and never infer permission to repeat an effect.
+func (s *ManagedStore) CAS(ctx context.Context, prior *ManagedAttempt, next ManagedAttempt, admit ManagedAdmission) (bool, error) {
+	if admit == nil || next.Validate(s.workspace) != nil {
+		return false, ErrInvalid
+	}
+	if prior != nil {
+		if prior.Validate(s.workspace) != nil || prior.Key != next.Key || prior.Intent.identityChanged(next.Intent) {
+			return false, ErrInvalid
+		}
+	}
+	body, err := encodeManaged(next)
+	if err != nil {
+		return false, err
+	}
+	var before []byte
+	if prior != nil {
+		before, err = encodeManaged(*prior)
+		if err != nil {
+			return false, err
+		}
+	}
+	won := false
+	err = s.access(ctx, func(ctx context.Context) error {
+		if _, err := s.db.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+			return err
+		}
+		defer s.db.ExecContext(context.Background(), "ROLLBACK")
+		current, err := s.load(ctx, next.Key)
+		switch {
+		case errors.Is(err, ErrNotFound):
+			if prior != nil {
+				return ErrNotFound
+			}
+			if !next.fresh() {
+				return ErrInvalid
+			}
+		case err != nil:
+			return err
+		default:
+			if current.Intent.identityChanged(next.Intent) {
+				return ErrConflict
+			}
+			if prior == nil || !reflect.DeepEqual(current, *prior) || reflect.DeepEqual(current, next) {
+				return nil
+			}
+			if !validManagedTransition(*prior, next) {
+				return ErrInvalid
+			}
+		}
+		if err := admit(ctx, next); err != nil {
+			return err
+		}
+		if err := s.checkClaim(ctx, prior, next); err != nil {
+			return err
+		}
+		claim := managedClaimColumns(next.Claim)
+		if prior == nil {
+			_, err = s.db.ExecContext(ctx, `INSERT INTO managed_attempts
+(kind,session_workspace,session_slug,session_incarnation,member,conversation,external_id,native_session,native_instance,native_id,body)
+VALUES(?,?,?,?,?,?,?,?,?,?,?)`, next.Key.Kind, next.Key.Session.Workspace, next.Key.Session.Slug, next.Key.Session.Incarnation,
+				next.Key.Member, next.Key.Conversation, next.Key.ExternalID, claim[0], claim[1], claim[2], body)
+		} else {
+			var result sql.Result
+			result, err = s.db.ExecContext(ctx, `UPDATE managed_attempts SET native_session=?,native_instance=?,native_id=?,body=?
+WHERE kind=? AND session_workspace=? AND session_slug=? AND session_incarnation=? AND member=? AND conversation=? AND external_id=? AND body=?`,
+				claim[0], claim[1], claim[2], body, next.Key.Kind, next.Key.Session.Workspace, next.Key.Session.Slug,
+				next.Key.Session.Incarnation, next.Key.Member, next.Key.Conversation, next.Key.ExternalID, before)
+			if err == nil {
+				var affected int64
+				affected, err = result.RowsAffected()
+				if err == nil && affected != 1 {
+					return nil
+				}
+			}
+		}
+		if err != nil {
+			if strings.Contains(strings.ToLower(err.Error()), "constraint") {
+				return ErrConflict
+			}
+			return err
+		}
+		if err := s.commit(ctx); err != nil {
+			return err
+		}
+		won = true
+		return nil
+	})
+	return won, err
+}
+
+func (s *ManagedStore) load(ctx context.Context, key ManagedKey) (ManagedAttempt, error) {
+	var nativeSession, nativeInstance, nativeID sql.NullString
+	var data []byte
+	err := s.db.QueryRowContext(ctx, `SELECT native_session,native_instance,native_id,body FROM managed_attempts
+WHERE kind=? AND session_workspace=? AND session_slug=? AND session_incarnation=? AND member=? AND conversation=? AND external_id=?`,
+		key.Kind, key.Session.Workspace, key.Session.Slug, key.Session.Incarnation, key.Member, key.Conversation, key.ExternalID).
+		Scan(&nativeSession, &nativeInstance, &nativeID, &data)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ManagedAttempt{}, ErrNotFound
+	}
+	if err != nil {
+		return ManagedAttempt{}, err
+	}
+	record, err := decodeManagedIndexed(data, s.workspace, nativeSession, nativeInstance, nativeID)
+	if err != nil || record.Key != key {
+		return ManagedAttempt{}, ErrInvalid
+	}
+	return record, nil
+}
+
+func (s *ManagedStore) checkClaim(ctx context.Context, prior *ManagedAttempt, next ManagedAttempt) error {
+	if next.Claim == nil || prior != nil && reflect.DeepEqual(prior.Claim, next.Claim) {
+		return nil
+	}
+	var kind string
+	var workspace, slug, incarnation, member, conversation, external string
+	err := s.db.QueryRowContext(ctx, `SELECT kind,session_workspace,session_slug,session_incarnation,member,conversation,external_id
+FROM managed_attempts WHERE native_session=? AND native_instance=? AND native_id=?`,
+		next.Claim.SessionID, next.Claim.InstanceID, next.Claim.RequestID).
+		Scan(&kind, &workspace, &slug, &incarnation, &member, &conversation, &external)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	claimed := ManagedKey{Kind: ManagedKind(kind), Session: agentbackend.SessionRef{Workspace: workspace, Slug: slug, Incarnation: incarnation},
+		Member: member, Conversation: conversation, ExternalID: external}
+	if claimed != next.Key {
+		return ErrConflict
+	}
+	return nil
+}
+
+func managedClaimColumns(claim *ManagedClaim) [3]any {
+	if claim == nil {
+		return [3]any{nil, nil, nil}
+	}
+	return [3]any{claim.SessionID, claim.InstanceID, claim.RequestID}
+}
+
+func decodeManaged(data []byte, workspace string) (ManagedAttempt, error) {
+	var record ManagedAttempt
+	if len(data) == 0 || len(data) > managedRecordLimit || json.Unmarshal(data, &record) != nil {
+		return record, ErrInvalid
+	}
+	exact, err := json.Marshal(record)
+	if err != nil || !bytes.Equal(data, exact) || record.Validate(workspace) != nil {
+		return record, ErrInvalid
+	}
+	return record, nil
+}
+
+func encodeManaged(record ManagedAttempt) ([]byte, error) {
+	data, err := json.Marshal(record)
+	if err != nil || len(data) == 0 || len(data) > managedRecordLimit {
+		return nil, ErrInvalid
+	}
+	return data, nil
+}
+
+func decodeManagedIndexed(data []byte, workspace string, session, instance, request sql.NullString) (ManagedAttempt, error) {
+	record, err := decodeManaged(data, workspace)
+	if err != nil {
+		return ManagedAttempt{}, err
+	}
+	if record.Claim == nil {
+		if session.Valid || instance.Valid || request.Valid {
+			return ManagedAttempt{}, ErrInvalid
+		}
+		return record, nil
+	}
+	if !session.Valid || !instance.Valid || !request.Valid || session.String != record.Claim.SessionID ||
+		instance.String != record.Claim.InstanceID || request.String != record.Claim.RequestID {
+		return ManagedAttempt{}, ErrInvalid
+	}
+	return record, nil
+}
+
+func (k ManagedKey) validate(workspace string) error {
+	if k.Session.Workspace != workspace || !filepath.IsAbs(k.Session.Workspace) || filepath.Clean(k.Session.Workspace) != k.Session.Workspace ||
+		!managedSlug.MatchString(k.Session.Slug) || len(k.Session.Slug) > 4096 || !managedHex(k.Session.Incarnation, 64) || !managedMember.MatchString(k.Member) {
+		return ErrInvalid
+	}
+	switch k.Kind {
+	case ManagedAssignment:
+		if k.Member == "lead" || k.Conversation != "" || k.ExternalID != "" {
+			return ErrInvalid
+		}
+	case ManagedReport:
+		if k.Member == "lead" || k.Conversation != "" || !idPattern.MatchString(k.ExternalID) {
+			return ErrInvalid
+		}
+	case ManagedDirect:
+		if !managedScalar(k.Conversation, 4096) || !idPattern.MatchString(k.ExternalID) {
+			return ErrInvalid
+		}
+	default:
+		return ErrInvalid
+	}
+	return nil
+}
+
+func (i ManagedIntent) validate(key ManagedKey) error {
+	if i.Mode != key.Kind || !managedScalar(i.Caller, 4096) || !managedScalar(i.Target, 4096) ||
+		!managedHex(i.Incarnation, 64) || i.BindingRevision == 0 || !managedHex(i.Selection, 64) ||
+		!idPattern.MatchString(i.Operation) || !managedWire(key.Kind, i.Wire) || !managedDetail(i.Detail, true) {
+		return ErrInvalid
+	}
+	switch key.Kind {
+	case ManagedAssignment:
+		if i.Caller != "lead" || i.Target != key.Member || i.TurnID != "" || i.ControllerGeneration != 0 ||
+			i.Frontier != (ManagedFrontier{}) || i.TextSHA256 != "" {
+			return ErrInvalid
+		}
+	case ManagedReport:
+		if i.Caller != key.Member || i.Target != "lead" || i.Operation != key.ExternalID || !managedHex(i.TurnID, 32) ||
+			i.ControllerGeneration != 0 || i.Frontier != (ManagedFrontier{}) || i.TextSHA256 != "" {
+			return ErrInvalid
+		}
+	case ManagedDirect:
+		if i.Caller != key.Member || i.Target != key.Conversation || i.Operation != key.ExternalID || i.TurnID != "" ||
+			i.ControllerGeneration == 0 || i.ControllerGeneration > math.MaxInt64 || i.Frontier.Sequence == 0 ||
+			i.Frontier.Sequence > math.MaxInt64 || i.Frontier.End == 0 || i.Frontier.End > math.MaxInt64 ||
+			!managedHex(i.Frontier.SHA256, 64) || !managedHex(i.TextSHA256, 64) || i.TextSHA256 != ManagedTextSHA256(i.Wire) {
+			return ErrInvalid
+		}
+	}
+	return nil
+}
+
+func (i ManagedIntent) identityChanged(other ManagedIntent) bool {
+	return !reflect.DeepEqual(i, other)
+}
+
+func (c ManagedClaim) valid() bool {
+	return managedHex(c.SessionID, 32) && managedHex(c.InstanceID, 32) && managedHex(c.RequestID, 32)
+}
+
+func (p ManagedWorkerProof) validate() bool {
+	if p.State == "" {
+		return reflect.DeepEqual(p, ManagedWorkerProof{})
+	}
+	if !idPattern.MatchString(p.RequestID) || !managedDetail(p.Detail, true) {
+		return false
+	}
+	switch p.State {
+	case ManagedProofUnknown, ManagedProofPending, ManagedProofRefused:
+		return p.OwnerSession == "" && p.OwnerInstance == ""
+	case ManagedProofReady:
+		return managedHex(p.OwnerSession, 32) && managedHex(p.OwnerInstance, 32)
+	default:
+		return false
+	}
+}
+
+func (p ManagedInputProof) validate(key ManagedKey, intent ManagedIntent, claim *ManagedClaim) bool {
+	if p.State == "" {
+		return reflect.DeepEqual(p, ManagedInputProof{})
+	}
+	if claim == nil || p.RequestID != claim.RequestID || !managedDetail(p.Detail, true) {
+		return false
+	}
+	turn := ""
+	if key.Kind == ManagedReport {
+		turn = intent.TurnID
+	}
+	if p.TurnID != turn {
+		return false
+	}
+	switch p.State {
+	case ManagedProofUnknown, ManagedProofPending, ManagedProofRefused:
+		return p.Event == "" && p.Sequence == 0
+	case ManagedProofUnexpected:
+		return key.Kind == ManagedAssignment &&
+			(p.Event == "future_turn_queued" || p.Event == "steering_added") &&
+			p.Sequence > 0 && p.Sequence <= math.MaxInt64
+	case ManagedProofAccepted:
+		event := "input_received"
+		if key.Kind == ManagedReport {
+			event = "steering_added"
+		}
+		if p.Event != event || p.Sequence == 0 || p.Sequence > math.MaxInt64 {
+			return false
+		}
+		return key.Kind != ManagedDirect || p.Sequence == intent.Frontier.Sequence+1
+	default:
+		return false
+	}
+}
+
+func (r ManagedAttempt) Validate(workspace string) error {
+	if r.Schema != 1 || r.Key.validate(workspace) != nil || r.Intent.validate(r.Key) != nil ||
+		(r.Claim != nil && !r.Claim.valid()) || !r.WorkerProof.validate() || !r.InputProof.validate(r.Key, r.Intent, r.Claim) {
+		return ErrInvalid
+	}
+	if !r.WorkerIssued && r.WorkerProof.State != "" || !r.InputIssued && r.InputProof.State != "" || r.InputIssued && r.Claim == nil {
+		return ErrInvalid
+	}
+	switch r.Key.Kind {
+	case ManagedAssignment:
+		if r.WorkerProof.State != "" && r.WorkerProof.RequestID != r.Intent.Operation {
+			return ErrInvalid
+		}
+		if r.Claim != nil && (r.WorkerProof.State != ManagedProofReady || r.WorkerProof.OwnerSession != r.Claim.SessionID || r.WorkerProof.OwnerInstance != r.Claim.InstanceID) {
+			return ErrInvalid
+		}
+		if r.ReadyPublished && r.InputProof.State != ManagedProofAccepted {
+			return ErrInvalid
+		}
+	case ManagedReport, ManagedDirect:
+		if r.Claim == nil || r.WorkerIssued || !reflect.DeepEqual(r.WorkerProof, ManagedWorkerProof{}) || r.ReadyPublished {
+			return ErrInvalid
+		}
+	}
+	return nil
+}
+
+func (r ManagedAttempt) fresh() bool {
+	if r.Retired || r.WorkerIssued || r.WorkerProof.State != "" || r.InputIssued || r.InputProof.State != "" || r.ReadyPublished {
+		return false
+	}
+	if r.Key.Kind == ManagedAssignment {
+		return r.Claim == nil
+	}
+	return r.Claim != nil
+}
+
+func validManagedTransition(prior, next ManagedAttempt) bool {
+	if prior.Schema != next.Schema || prior.Key != next.Key || prior.Intent.identityChanged(next.Intent) ||
+		prior.Retired && !next.Retired || prior.WorkerIssued && !next.WorkerIssued || prior.InputIssued && !next.InputIssued ||
+		prior.ReadyPublished && !next.ReadyPublished {
+		return false
+	}
+	claimChanged := !reflect.DeepEqual(prior.Claim, next.Claim)
+	workerIssuedChanged := prior.WorkerIssued != next.WorkerIssued
+	workerProofChanged := !reflect.DeepEqual(prior.WorkerProof, next.WorkerProof)
+	inputIssuedChanged := prior.InputIssued != next.InputIssued
+	inputProofChanged := !reflect.DeepEqual(prior.InputProof, next.InputProof)
+	readyChanged := prior.ReadyPublished != next.ReadyPublished
+	retiredChanged := prior.Retired != next.Retired
+	changes := 0
+	for _, changed := range []bool{claimChanged, workerIssuedChanged, workerProofChanged, inputIssuedChanged, inputProofChanged, readyChanged, retiredChanged} {
+		if changed {
+			changes++
+		}
+	}
+	if changes != 1 {
+		return false
+	}
+	switch {
+	case claimChanged:
+		return prior.Key.Kind == ManagedAssignment && prior.Claim == nil && next.Claim != nil && !prior.Retired &&
+			prior.WorkerProof.State == ManagedProofReady
+	case workerIssuedChanged:
+		return prior.Key.Kind == ManagedAssignment && !prior.WorkerIssued && next.WorkerIssued && !prior.Retired
+	case workerProofChanged:
+		return prior.WorkerIssued && managedProofAdvance(prior.WorkerProof.State, next.WorkerProof.State, prior.WorkerProof, next.WorkerProof)
+	case inputIssuedChanged:
+		return !prior.InputIssued && next.InputIssued && prior.Claim != nil && !prior.Retired &&
+			(prior.Key.Kind != ManagedAssignment || prior.WorkerProof.State == ManagedProofReady)
+	case inputProofChanged:
+		return prior.InputIssued && managedProofAdvance(prior.InputProof.State, next.InputProof.State, prior.InputProof, next.InputProof)
+	case readyChanged:
+		return prior.Key.Kind == ManagedAssignment && !prior.ReadyPublished && next.ReadyPublished && !prior.Retired &&
+			prior.InputProof.State == ManagedProofAccepted
+	case retiredChanged:
+		return !prior.Retired && next.Retired
+	default:
+		return false
+	}
+}
+
+func managedProofAdvance[T any](priorState, nextState ManagedProofState, prior, next T) bool {
+	if reflect.DeepEqual(prior, next) {
+		return true
+	}
+	rank := func(state ManagedProofState) int {
+		switch state {
+		case "":
+			return 0
+		case ManagedProofUnknown:
+			return 1
+		case ManagedProofPending:
+			return 2
+		case ManagedProofReady, ManagedProofAccepted, ManagedProofRefused, ManagedProofUnexpected:
+			return 3
+		default:
+			return -1
+		}
+	}
+	return rank(nextState) > rank(priorState)
+}
+
+func managedScalar(value string, limit int) bool {
+	return value != "" && len(value) <= limit && utf8.ValidString(value) && strings.TrimSpace(value) == value &&
+		!strings.ContainsFunc(value, unicode.IsControl)
+}
+
+func managedWire(kind ManagedKind, value string) bool {
+	limit := 0
+	switch kind {
+	case ManagedAssignment:
+		limit = managedAssignmentWireLimit
+	case ManagedReport:
+		limit = managedReportWireLimit
+	case ManagedDirect:
+		limit = managedDirectWireLimit
+	}
+	return value != "" && len(value) <= limit && utf8.ValidString(value) && !strings.ContainsRune(value, 0)
+}
+
+func managedHex(value string, length int) bool {
+	if len(value) != length {
+		return false
+	}
+	for i := range len(value) {
+		if ch := value[i]; !(ch >= '0' && ch <= '9') && !(ch >= 'a' && ch <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func managedDetail(data json.RawMessage, required bool) bool {
+	if len(data) == 0 {
+		return !required
+	}
+	if len(data) > managedDetailLimit || !utf8.Valid(data) {
+		return false
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	var value any
+	if decoder.Decode(&value) != nil {
+		return false
+	}
+	if _, ok := value.(map[string]any); !ok {
+		return false
+	}
+	if decoder.Decode(&struct{}{}) != io.EOF {
+		return false
+	}
+	exact, err := json.Marshal(value)
+	return err == nil && bytes.Equal(exact, data)
+}
+
+func ManagedTextSHA256(value string) string {
+	sum := sha256.Sum256([]byte(value))
+	return hex.EncodeToString(sum[:])
+}

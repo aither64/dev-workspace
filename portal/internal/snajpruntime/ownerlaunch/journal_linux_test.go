@@ -54,7 +54,7 @@ func TestJournalPinJoinsOriginalWriterDescriptors(t *testing.T) {
 				owner.InstanceID = "09090909090909090909090909090909"
 			}
 
-			pin, err := PinJournal(t.Context(), dotdir, executable, owner, ownerGroup)
+			pin, initial, err := PinJournalWithState(t.Context(), dotdir, executable, owner, ownerGroup)
 			switch mode {
 			case "exact", "exact descriptor aliases", "changed bound", "journal replaced", "directory replaced":
 				if err != nil {
@@ -73,6 +73,9 @@ func TestJournalPinJoinsOriginalWriterDescriptors(t *testing.T) {
 				snapshot.Sequence != 4 || snapshot.End != 128 || snapshot.SHA256 != observeDigest {
 				t.Fatalf("unexpected journal snapshot: %+v, %v", snapshot, err)
 			}
+			if initial.Sequence != snapshot.Sequence || initial.End != snapshot.End || initial.SHA256 != snapshot.SHA256 || initial.Active {
+				t.Fatalf("initial observation differs from its pin: %+v", initial)
+			}
 			for _, file := range []*os.File{pin.directory, pin.journal} {
 				flags, err := unix.FcntlInt(file.Fd(), unix.F_GETFL, 0)
 				if err != nil || flags&unix.O_ACCMODE != unix.O_RDONLY || flags&unix.O_PATH != 0 {
@@ -81,6 +84,10 @@ func TestJournalPinJoinsOriginalWriterDescriptors(t *testing.T) {
 			}
 			switch mode {
 			case "exact", "exact descriptor aliases":
+				state, err := pin.RecheckState(t.Context())
+				if err != nil || state != initial {
+					t.Fatalf("recheck observation = %+v, %v", state, err)
+				}
 				if err := pin.Recheck(t.Context()); err != nil {
 					t.Fatal(err)
 				}

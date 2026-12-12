@@ -109,6 +109,104 @@ func TestDispatchClientUsesOneAttestedConnection(t *testing.T) {
 	closeFixtureClient(t, client)
 }
 
+func TestDispatchClientWithPendingCheckpointsBeforeTerminalWait(t *testing.T) {
+	saved := make(chan struct{})
+	socket := startPeer(t, func(p peer) {
+		p.hello(ownerID)
+		p.bind()
+		p.want(wire{"type": "submit", "generation": generation, "id": requestID, "text": prompt})
+		p.reply(wire{"type": "result", "id": requestID, "status": "pending"})
+		<-saved
+		p.reply(terminal("committed", "input_received", 12))
+		p.wantClose()
+	})
+	client := dialFixture(t, socket, ownerID)
+	checks, checkpoints := 0, 0
+	result, err := bindFixture(t, "", "").DispatchClientWithPending(t.Context(), identity, client,
+		func(context.Context) error { checks++; return nil }, func(_ context.Context, pending Result) error {
+			checkpoints++
+			if pending.Outcome != backend.Pending || pending.Native != (sessionview.Receipt{
+				RequestID: requestID, Status: sessionview.Pending}) {
+				return fmt.Errorf("pending = %+v", pending)
+			}
+			close(saved)
+			return nil
+		})
+	if err != nil || result.Outcome != backend.Accepted ||
+		result.Native != (sessionview.Receipt{RequestID: requestID, Status: sessionview.Committed,
+			Sequence: 12, Event: "input_received"}) || checks != 5 || checkpoints != 1 {
+		t.Fatalf("result = %+v, error = %v, checks = %d, checkpoints = %d",
+			result, err, checks, checkpoints)
+	}
+	closeFixtureClient(t, client)
+}
+
+func TestDispatchClientWithPendingStopsAfterCheckpointFailureOrWithdrawal(t *testing.T) {
+	t.Run("checkpoint required before control", func(t *testing.T) {
+		client := dialFixture(t, startPeer(t, func(p peer) {
+			p.hello(ownerID)
+			p.wantClose()
+		}), ownerID)
+		result, err := bindFixture(t, "", "").DispatchClientWithPending(t.Context(), identity, client,
+			func(context.Context) error { return nil }, nil)
+		if result.Outcome != backend.NotSubmitted || !errors.Is(err, agentbackend.ErrStaleExecution) {
+			t.Fatalf("result = %+v, error = %v", result, err)
+		}
+		closeFixtureClient(t, client)
+	})
+
+	t.Run("checkpoint failure", func(t *testing.T) {
+		client := dialFixture(t, startPeer(t, func(p peer) {
+			p.hello(ownerID)
+			p.bind()
+			p.want(wire{"type": "submit", "generation": generation, "id": requestID, "text": prompt})
+			p.reply(wire{"type": "result", "id": requestID, "status": "pending"})
+			p.wantClose()
+		}), ownerID)
+		interrupted := errors.New("fixture pending checkpoint interrupted")
+		checks, checkpoints := 0, 0
+		result, err := bindFixture(t, "", "").DispatchClientWithPending(t.Context(), identity, client,
+			func(context.Context) error { checks++; return nil }, func(context.Context, Result) error {
+				checkpoints++
+				return interrupted
+			})
+		if result.Outcome != backend.Unknown || result.Native != (sessionview.Receipt{
+			RequestID: requestID, Status: sessionview.Pending}) || !errors.Is(err, interrupted) ||
+			checks != 3 || checkpoints != 1 {
+			t.Fatalf("result = %+v, error = %v, checks = %d, checkpoints = %d",
+				result, err, checks, checkpoints)
+		}
+		closeFixtureClient(t, client)
+	})
+
+	t.Run("withdrawn after checkpoint", func(t *testing.T) {
+		client := dialFixture(t, startPeer(t, func(p peer) {
+			p.hello(ownerID)
+			p.bind()
+			p.want(wire{"type": "submit", "generation": generation, "id": requestID, "text": prompt})
+			p.reply(wire{"type": "result", "id": requestID, "status": "pending"})
+			p.wantClose()
+		}), ownerID)
+		withdrawn := errors.New("fixture admission withdrawn")
+		checks, checkpoints := 0, 0
+		result, err := bindFixture(t, "", "").DispatchClientWithPending(t.Context(), identity, client,
+			func(context.Context) error {
+				checks++
+				if checks == 4 {
+					return withdrawn
+				}
+				return nil
+			}, func(context.Context, Result) error { checkpoints++; return nil })
+		if result.Outcome != backend.Unknown || result.Native != (sessionview.Receipt{
+			RequestID: requestID, Status: sessionview.Pending}) || !errors.Is(err, withdrawn) ||
+			checks != 4 || checkpoints != 1 {
+			t.Fatalf("result = %+v, error = %v, checks = %d, checkpoints = %d",
+				result, err, checks, checkpoints)
+		}
+		closeFixtureClient(t, client)
+	})
+}
+
 func TestDispatchClientRechecksEveryEffectBoundary(t *testing.T) {
 	changed := errors.New("fixture admission changed")
 	for _, test := range []struct {

@@ -86,43 +86,77 @@ func handleSnajpagentInventory(args []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	checkRegistration := workspaceRegistrationCheck(options.registry)
-	var pinnedHost *snajpagentNewAuthority
 	admit := func(ctx context.Context) error {
 		if ctx.Err() != nil || verifyRetainedInventoryInvocation(options, executable, int(transition.Fd())) != nil ||
 			checkRegistration(ctx, options.scope.WorkspaceName, options.scope.Workspace) != nil {
 			return errSnajpagentInventory
 		}
+		return nil
+	}
+	answer, err := readRetainedSnajpagentInventory(ctx, options.scope, admit, loadInstalledSnajpagentNewAuthority)
+	if err != nil {
+		return err
+	}
+	if err := json.NewEncoder(os.Stdout).Encode(answer); err != nil {
+		return errSnajpagentInventory
+	}
+	return nil
+}
+
+func readRetainedSnajpagentInventory(ctx context.Context, scope portalweb.SnajpagentInventoryScope,
+	admit func(context.Context) error, load func() (snajpagentNewAuthority, error)) (portalweb.SnajpagentInventoryResult, error) {
+	if admit(ctx) != nil {
+		return portalweb.SnajpagentInventoryResult{}, errSnajpagentInventory
+	}
+	pinnedHost, err := loadRetainedInventoryHost(scope, load)
+	if err != nil {
+		return portalweb.SnajpagentInventoryResult{}, err
+	}
+	if pinnedHost != nil {
+		scope.HostStateRoot, scope.HostHelper = pinnedHost.StateRoot, pinnedHost.HostHelper
+	}
+	answer := portalweb.ReadSnajpagentInventory(ctx, scope, func(ctx context.Context) error {
+		if err := admit(ctx); err != nil {
+			return err
+		}
 		if pinnedHost != nil {
-			data, err := readSnajpagentAuthorityFile(snajpagentNewAuthorityPath, 0)
-			if err != nil {
-				return errSnajpagentInventory
-			}
-			current, err := decodeSnajpagentNewAuthority(data)
+			current, err := load()
 			if err != nil || current != *pinnedHost {
 				return errSnajpagentInventory
 			}
 		}
 		return nil
-	}
-	if admit(ctx) != nil {
-		return errSnajpagentInventory
-	}
-	scope := options.scope
-	// A historical launch can be compared only within the trusted host layout.
-	// An unrelated or absent declaration conveys no launch path.
-	if raw, err := readSnajpagentAuthorityFile(snajpagentNewAuthorityPath, 0); err == nil {
-		if authority, err := decodeSnajpagentNewAuthority(raw); err == nil &&
-			authority.WorkspaceRoot == scope.Workspace && authority.WorkspaceName == scope.WorkspaceName &&
-			authority.OwnerUID == os.Getuid() && authority.OwnerUID == os.Geteuid() {
-			scope.HostStateRoot, scope.HostHelper = authority.StateRoot, authority.HostHelper
-			pinnedHost = &authority
+	})
+	if pinnedHost == nil && answer.Disposition == "absent" {
+		// The scan did not account for a host layout. Check that premise
+		// again while the command still holds transition admission.
+		current, err := loadRetainedInventoryHost(scope, load)
+		if err != nil || current != nil || ctx.Err() != nil {
+			return portalweb.SnajpagentInventoryResult{}, errSnajpagentInventory
 		}
 	}
-	answer := portalweb.ReadSnajpagentInventory(ctx, scope, admit)
-	if err := json.NewEncoder(os.Stdout).Encode(answer); err != nil {
-		return errSnajpagentInventory
+	return answer, nil
+}
+
+func loadRetainedInventoryHost(scope portalweb.SnajpagentInventoryScope, load func() (snajpagentNewAuthority, error)) (*snajpagentNewAuthority, error) {
+	authority, err := load()
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
 	}
-	return nil
+	if err != nil {
+		return nil, errSnajpagentInventory
+	}
+	if authority.WorkspaceRoot != scope.Workspace || authority.WorkspaceName != scope.WorkspaceName {
+		return nil, nil
+	}
+	if authority.Schema == snajpagentGatewayTurnsSchema {
+		return nil, errSnajpagentInventory
+	}
+	// A historical launch can be compared only within the trusted host layout.
+	if authority.OwnerUID != os.Getuid() || authority.OwnerUID != os.Geteuid() {
+		return nil, nil
+	}
+	return &authority, nil
 }
 
 func verifyRetainedInventoryInvocation(options retainedInventoryOptions, executable string, fd int) error {

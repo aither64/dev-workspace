@@ -387,6 +387,9 @@ func fakeProtectedHelper(dotdir, session string) int {
 	}
 	scanner := bufio.NewScanner(os.Stdin)
 	scanner.Buffer(make([]byte, helperRequestBytes), helperRequestBytes)
+	if strings.HasPrefix(scenario, "paging-") {
+		return fakeProtectedPager(scanner, out, log, scenario, session)
+	}
 	for scanner.Scan() {
 		dec := json.NewDecoder(bytes.NewReader(scanner.Bytes()))
 		dec.DisallowUnknownFields()

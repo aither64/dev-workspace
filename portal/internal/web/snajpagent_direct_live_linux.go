@@ -1,0 +1,193 @@
+package web
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"reflect"
+
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+)
+
+type snajpagentDirectPin struct {
+	snapshot ownerlaunch.JournalSnapshot
+	initial  sessionview.State
+	observe  func(context.Context) (sessionview.State, error)
+	close    func()
+}
+
+type snajpagentDirectNative struct {
+	pin     func(context.Context, string, string, ownerlaunch.Owner, string) (snajpagentDirectPin, error)
+	connect func(context.Context, string, string, ownerlaunch.Owner, string) (*sessionview.Client, func(context.Context) error, error)
+}
+
+func openSnajpagentDirectPin(ctx context.Context, dotdir, executable string, owner ownerlaunch.Owner, group string) (snajpagentDirectPin, error) {
+	pin, state, err := ownerlaunch.PinJournalWithState(ctx, dotdir, executable, owner, group)
+	if err != nil {
+		return snajpagentDirectPin{}, err
+	}
+	snapshot, err := pin.Snapshot()
+	if err != nil {
+		pin.Close()
+		return snajpagentDirectPin{}, err
+	}
+	return snajpagentDirectPin{snapshot: snapshot, initial: state, observe: pin.RecheckState, close: pin.Close}, nil
+}
+
+// snajpagentDirectLive holds one attempt's pin and exclusive local ownership
+// of one client/controller pair. Nothing here can detach or rebind the client.
+type snajpagentDirectLive struct {
+	client      *sessionview.Client
+	controller  sessionview.Controller
+	pin         snajpagentDirectPin
+	ready       func(context.Context) error
+	recheck     func(context.Context) error
+	checkAction func(context.Context) error
+}
+
+// Only a denial from the independent Send grant can leave a newly observed
+// receipt eligible for retention under the separate read grant.
+type snajpagentDirectActionDenied struct{ error }
+
+func (e snajpagentDirectActionDenied) Unwrap() error { return e.error }
+
+func openSnajpagentDirectLive(ctx context.Context, intent snajpagentDirectIntent, issue snajpagentDirectIssue,
+	read func(context.Context) error, openLead func(context.Context) (sessionlaunch.LeadCustody, error),
+) (snajpagentDirectLive, error) {
+	var zero snajpagentDirectLive
+	check := func(ctx context.Context) error {
+		if err := read(ctx); err != nil {
+			return err
+		}
+		if err := issue.action(ctx, intent); err != nil {
+			return snajpagentDirectActionDenied{err}
+		}
+		return ctx.Err()
+	}
+	if err := check(ctx); err != nil {
+		return zero, err
+	}
+	lead, err := openLead(ctx)
+	if err != nil {
+		return zero, err
+	}
+	group, err := verifySnajpagentHistoryOwner(ctx, issue.host, lead)
+	if err != nil {
+		return zero, err
+	}
+	dotdir := filepath.Join(lead.Spec.InstanceDirectory, "members", "lead", "dotdir")
+	executable := filepath.Join(lead.Spec.Descriptor.AppStorePath, "bin", "snajpagent")
+	native := issue.native
+	if native.pin == nil {
+		native.pin = openSnajpagentDirectPin
+	}
+	if native.connect == nil {
+		native.connect = ownerlaunch.ConnectView
+	}
+	pin, err := native.pin(ctx, dotdir, executable, lead.Owner, group)
+	if err != nil {
+		return zero, err
+	}
+	keep := false
+	defer func() {
+		if !keep {
+			pin.close()
+		}
+	}()
+	id := sessionview.Identity{SessionID: lead.Owner.SessionID, InstanceID: lead.Owner.InstanceID}
+	if !snajpagentDirectIdle(pin.initial, intent.Frontier, id) {
+		return zero, sessionlaunch.ErrHeld
+	}
+	if err := check(ctx); err != nil {
+		return zero, err
+	}
+	if err := issue.selection(ctx, intent, pin.snapshot, pin.initial); err != nil {
+		return zero, err
+	}
+	if err := check(ctx); err != nil {
+		return zero, err
+	}
+	client, peer, err := native.connect(ctx, dotdir, executable, lead.Owner, group)
+	if err != nil {
+		return zero, err
+	}
+	defer func() {
+		if !keep {
+			_ = client.Close()
+		}
+	}()
+	if client.Identity() != id || !client.Supports(sessionview.DirectSubmitCapability) || !client.Supports("receipts") {
+		return zero, sessionview.ErrUnsupported
+	}
+	recheck := func(ctx context.Context) error {
+		if err := peer(ctx); err != nil {
+			return err
+		}
+		return read(ctx)
+	}
+	checkAction := func(ctx context.Context) error {
+		if err := peer(ctx); err != nil {
+			return err
+		}
+		return check(ctx)
+	}
+	if err := checkAction(ctx); err != nil {
+		return zero, err
+	}
+	controller, err := client.AcquireController(ctx)
+	if err != nil {
+		return zero, err
+	}
+	ready := func(ctx context.Context) error {
+		current, err := openLead(ctx)
+		if err != nil || !reflect.DeepEqual(current, lead) {
+			return errors.Join(sessionlaunch.ErrHeld, err)
+		}
+		currentGroup, err := verifySnajpagentHistoryOwner(ctx, issue.host, current)
+		if err != nil || currentGroup != group {
+			return errors.Join(sessionlaunch.ErrHeld, err)
+		}
+		return nil
+	}
+	keep = true
+	return snajpagentDirectLive{client: client, controller: controller, pin: pin, ready: ready, recheck: recheck, checkAction: checkAction}, nil
+}
+
+func (l snajpagentDirectLive) close() {
+	_ = l.client.Close()
+	l.pin.close()
+}
+
+func (l snajpagentDirectLive) admit(ctx context.Context, request sessionview.DirectRequest) error {
+	if err := l.checkAction(ctx); err != nil {
+		return err
+	}
+	if err := l.ready(ctx); err != nil {
+		return err
+	}
+	state, err := l.pin.observe(ctx)
+	initial := l.pin.initial
+	if err != nil || !snajpagentDirectIdle(state, request.Watermark, request.Owner) ||
+		state.Provider != initial.Provider || state.Model != initial.Model || state.Effort != initial.Effort {
+		return errors.Join(sessionlaunch.ErrHeld, err)
+	}
+	if err := l.checkAction(ctx); err != nil {
+		return err
+	}
+	// This is an absence check and a responsive-socket check. The exclusive
+	// local pair stays bound until detach or teardown. Typed SubmitDirect
+	// checks that same client and generation again at the actual effect.
+	receipt, err := l.client.LookupDirectReceipt(ctx, request)
+	if err != nil || receipt != (sessionview.DirectReceipt{Request: request, Status: sessionview.Unknown}) {
+		return errors.Join(sessionlaunch.ErrHeld, err)
+	}
+	return l.checkAction(ctx)
+}
+
+func snajpagentDirectIdle(state sessionview.State, frontier sessionview.DirectWatermark, owner sessionview.Identity) bool {
+	bound := sessionview.DirectWatermark{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}
+	return !state.Active && state.ActiveTurnID == "" && state.ManagedNewOffV1 && bound == frontier &&
+		state.ActiveGoals.Owner == owner && state.ActiveGoals.ActiveGoalCount == 0 && state.ActiveGoals.TurnID == ""
+}

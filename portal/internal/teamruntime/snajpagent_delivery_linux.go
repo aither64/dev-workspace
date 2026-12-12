@@ -355,7 +355,32 @@ func (d SnajpagentTeamDelivery) assignmentInput(ctx context.Context, admission S
 	}
 	var native inputadapter.Result
 	if dispatch {
-		native, err = adapter.DispatchClient(ctx, identity, client, check)
+		checkpointFailed := false
+		checkpoint := func(ctx context.Context, pending inputadapter.Result) error {
+			next, proofErr := applyInputResult(record, pending)
+			if proofErr != nil || next.State != SnajpagentTeamPending || reflect.DeepEqual(next, record) {
+				checkpointFailed = true
+				return errors.Join(ErrSnajpagentTeamConflict, proofErr)
+			}
+			if checkErr := check(ctx); checkErr != nil {
+				checkpointFailed = true
+				return checkErr
+			}
+			if updateErr := d.Records.UpdateAssignment(ctx, record, next); updateErr != nil {
+				checkpointFailed = true
+				return updateErr
+			}
+			if checkErr := check(ctx); checkErr != nil {
+				checkpointFailed = true
+				return checkErr
+			}
+			record = next
+			return nil
+		}
+		native, err = adapter.DispatchClientWithPending(ctx, identity, client, check, checkpoint)
+		if checkpointFailed {
+			return record.assignmentResult(), err
+		}
 	} else {
 		native, err = adapter.LookupClient(ctx, identity, client, check)
 	}
@@ -884,15 +909,16 @@ func applyWorkerReply(record snajpagentTeamAssignmentRecord, reply supervisor.Wo
 }
 
 func retainWorkerObservation(record snajpagentTeamAssignmentRecord, receipt *supervisor.WorkerReceipt, state SnajpagentTeamState) snajpagentTeamAssignmentRecord {
+	if receipt == nil {
+		return record
+	}
 	if record.Worker != nil && record.Worker.State == supervisor.WorkerPending &&
-		(receipt == nil || receipt.State == supervisor.WorkerUnknown) {
+		receipt.State == supervisor.WorkerUnknown {
 		record.State = SnajpagentTeamPending
 		return record
 	}
-	if receipt != nil {
-		copy := *receipt
-		record.Worker = &copy
-	}
+	copy := *receipt
+	record.Worker = &copy
 	record.State = state
 	return record
 }
@@ -915,16 +941,25 @@ func (r snajpagentTeamAssignmentRecord) bindInput() (*inputadapter.Adapter, back
 func applyInputResult(record snajpagentTeamAssignmentRecord, result inputadapter.Result) (snajpagentTeamAssignmentRecord, error) {
 	receipt := result.Native
 	state, proofErr := projectInputResult(record.NativeID, result)
+	if record.Receipt == nil && receipt.RequestID == "" {
+		return record, proofErr
+	}
 	if record.Receipt != nil {
 		prior := *record.Receipt
 		if prior.RequestID != record.NativeID {
 			return record, ErrSnajpagentTeamConflict
 		}
-		if proofErr != nil {
+		unexpected := errors.Is(proofErr, inputadapter.ErrUnexpectedAdmission) &&
+			receipt.RequestID == record.NativeID && receipt.Status == sessionview.Committed &&
+			(receipt.Event == "future_turn_queued" || receipt.Event == "steering_added") && receipt.Sequence > 0
+		if proofErr != nil && !unexpected {
 			return record, proofErr
 		}
-		if receipt.RequestID == "" || receipt.Status == sessionview.Unknown || receipt.Status == "" || reflect.DeepEqual(prior, receipt) {
+		if receipt.RequestID == "" || receipt.Status == sessionview.Unknown || receipt.Status == "" {
 			return record, nil
+		}
+		if reflect.DeepEqual(prior, receipt) {
+			return record, proofErr
 		}
 		if prior.Status != sessionview.Pending && prior.Status != sessionview.Unknown {
 			return record, ErrSnajpagentTeamConflict
@@ -965,6 +1000,9 @@ func projectInputResult(nativeID string, result inputadapter.Result) (Snajpagent
 
 func applyReportReceipt(record snajpagentTeamReportRecord, receipt sessionview.TurnReceipt) (snajpagentTeamReportRecord, error) {
 	state, proofErr := projectReportReceipt(record, receipt)
+	if record.Receipt == nil && receipt.Receipt.RequestID == "" {
+		return record, proofErr
+	}
 	if record.Receipt != nil {
 		prior := *record.Receipt
 		if !sameReportReceiptIdentity(record, prior) {

@@ -44,14 +44,15 @@ type protectedScope struct {
 	source  ownerlaunch.JournalSnapshot
 	initial protectedInitial
 	direct  uint64
+	paging  bool
 }
 
 func (scope protectedScope) watermark() Watermark {
 	return Watermark{Sequence: scope.source.Sequence, End: scope.source.End, SHA256: scope.source.SHA256}
 }
 
-// ProtectedSource uses the native writer's proof for a complete admitted page.
-// It retains no literal setup, and has no older or unprotected read mode.
+// ProtectedSource uses the native writer's proof for an admitted page. The
+// caller keeps its independently admitted pin through use of the result.
 type ProtectedSource struct {
 	source *helperSource
 	pin    *ownerlaunch.JournalPin
@@ -66,17 +67,32 @@ func (p *HelperPool) ProtectedSource(admission ProtectedAdmission) (*ProtectedSo
 // Keep the direct operation private until the exact app/native pair is
 // qualified for wider reads. The operation participates in the pool key.
 func (p *HelperPool) newProtectedSource(admission ProtectedAdmission, direct uint64) (*ProtectedSource, error) {
+	return p.openProtectedSource(admission, protectedScope{direct: direct})
+}
+
+// ProtectedPagingSource prepares a paged source from the current admitted pin.
+// The caller retains the pin and its independent authority through publication.
+func (p *HelperPool) ProtectedPagingSource(admission ProtectedAdmission) (*ProtectedSource, error) {
+	return p.newProtectedPagingSource(admission)
+}
+
+func (p *HelperPool) newProtectedPagingSource(admission ProtectedAdmission) (*ProtectedSource, error) {
+	return p.openProtectedSource(admission, protectedScope{paging: true})
+}
+
+func (p *HelperPool) openProtectedSource(admission ProtectedAdmission, scope protectedScope) (*ProtectedSource, error) {
 	snapshot, err := admission.Pin.Snapshot()
 	if err != nil {
 		return nil, ErrSourceLost
 	}
-	scope := protectedScope{
-		source: snapshot, initial: protectedInitial{admission.InitialSequence, admission.InitialID},
-		direct: direct,
-	}
+	scope.source = snapshot
+	scope.initial = protectedInitial{admission.InitialSequence, admission.InitialID}
 	source, err := p.protectedSource(admission.Conversation, admission.PolicyRevision, scope)
 	if err != nil {
 		return nil, err
+	}
+	if scope.paging {
+		source.checkPagingPin = admission.Pin.Recheck
 	}
 	return &ProtectedSource{source: source, pin: admission.Pin}, nil
 }
@@ -89,11 +105,18 @@ func (p *HelperPool) protectedSource(ref agentbackend.ConversationRef, revision 
 		snapshot.Directory.Inode == 0 || snapshot.Journal.Inode == 0 || snapshot.Directory == snapshot.Journal ||
 		!bound.valid() || bound.End <= binaryHeaderBytes ||
 		initial.Sequence == 0 || initial.Sequence >= bound.Sequence || bound.Sequence-initial.Sequence < 3 ||
-		!lowerHex(initial.ID, 32) || (scope.direct != 0 && scope.direct != protectedDirectTurns) {
+		!lowerHex(initial.ID, 32) || (scope.direct != 0 && (scope.direct != protectedDirectTurns || scope.paging)) {
 		return nil, ErrSourceLost
 	}
-	if bound.End > protectedBoundBytes {
+	if !scope.paging && bound.End > protectedBoundBytes {
 		return nil, ErrHelperLimit
+	}
+	var pagingBound Watermark
+	if scope.paging {
+		// Only the paging helper can extend the same verified source to a new
+		// current bound. Keep the per-call bound outside its authority key.
+		pagingBound = bound
+		scope.source.Sequence, scope.source.End, scope.source.SHA256 = 0, 0, ""
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -102,7 +125,7 @@ func (p *HelperPool) protectedSource(ref agentbackend.ConversationRef, revision 
 	}
 	p.order++
 	return &helperSource{
-		pool: p, admissionOrder: p.order,
+		pool: p, admissionOrder: p.order, pagingBound: pagingBound,
 		member: helperMember{workspace: ref.Session.Workspace, slug: ref.Session.Slug, name: ref.Member, protected: true},
 		key: helperKey{
 			ref: ref, executable: snapshot.Executable, dotdir: snapshot.Dotdir,
@@ -114,6 +137,9 @@ func (p *HelperPool) protectedSource(ref agentbackend.ConversationRef, revision 
 func (s *ProtectedSource) ReadHistoryPage(ctx context.Context, req PageRequest) (NativePage, error) {
 	if err := ctx.Err(); err != nil {
 		return NativePage{}, err
+	}
+	if s.source.key.protected.paging {
+		return s.source.readProtectedPaging(ctx, req)
 	}
 	if !s.source.protectedRequest(req) {
 		return NativePage{}, ErrSourceLost
@@ -207,15 +233,7 @@ func (child *historyChild) protectedPage(ref agentbackend.ConversationRef, scope
 		Directory: protectedIdentity(scope.source.Directory), Journal: protectedIdentity(scope.source.Journal),
 		Direct: scope.direct,
 	}
-	body, err := json.Marshal(req)
-	if err != nil || len(body)+1 > helperRequestBytes {
-		return NativePage{}, ErrInvalidPage
-	}
-	body = append(body, '\n')
-	if n, err := child.input.Write(body); err != nil || n != len(body) {
-		return NativePage{}, ErrSourceLost
-	}
-	fields, err := child.protectedReply(MaxPageBytes)
+	fields, err := child.exchangeProtected(req)
 	if err != nil {
 		return NativePage{}, err
 	}
@@ -224,6 +242,18 @@ func (child *historyChild) protectedPage(ref agentbackend.ConversationRef, scope
 		return NativePage{}, err
 	}
 	return NativePage{Target: ref, Watermark: bound, Rows: rows}, nil
+}
+
+func (child *historyChild) exchangeProtected(req any) (helperFields, error) {
+	body, err := json.Marshal(req)
+	if err != nil || len(body)+1 > helperRequestBytes {
+		return nil, ErrInvalidPage
+	}
+	body = append(body, '\n')
+	if n, err := child.input.Write(body); err != nil || n != len(body) {
+		return nil, ErrSourceLost
+	}
+	return child.protectedReply(MaxPageBytes)
 }
 
 func (child *historyChild) protectedReply(limit int) (helperFields, error) {
@@ -269,23 +299,8 @@ func decodeProtectedPage(fields helperFields, session string, req protectedReque
 	if !fields.read("type", &kind) {
 		return nil, ErrSourceLost
 	}
-	if kind == "coverage_hold" {
-		var reason string
-		if len(fields) != 3 || !fields.read("reason", &reason) ||
-			!bytes.Equal(bytes.TrimSpace(fields["rows"]), []byte("[]")) {
-			return nil, ErrSourceLost
-		}
-		switch reason {
-		case "unsupported", "contradiction":
-			return nil, ErrProtectedCoverage
-		case "limit":
-			return nil, ErrHelperLimit
-		default:
-			return nil, ErrSourceLost
-		}
-	}
-	if kind == "error" {
-		return nil, helperError(fields)
+	if kind == "coverage_hold" || kind == "error" {
+		return nil, protectedRefusal(fields, kind)
 	}
 	var echoedSession string
 	var first, last uint64
@@ -322,6 +337,25 @@ func decodeProtectedPage(fields helperFields, session string, req protectedReque
 		return nil, ErrSourceLost
 	}
 	return rows, nil
+}
+
+func protectedRefusal(fields helperFields, kind string) error {
+	if kind == "error" {
+		return helperError(fields)
+	}
+	var reason string
+	if len(fields) != 3 || !fields.read("reason", &reason) ||
+		!bytes.Equal(bytes.TrimSpace(fields["rows"]), []byte("[]")) {
+		return ErrSourceLost
+	}
+	switch reason {
+	case "unsupported", "contradiction":
+		return ErrProtectedCoverage
+	case "limit":
+		return ErrHelperLimit
+	default:
+		return ErrSourceLost
+	}
 }
 
 type protectedProof struct {
@@ -435,4 +469,178 @@ func echoesProtectedFile(raw json.RawMessage, want protectedFileID) bool {
 	var actual protectedFileID
 	return len(fields) == 2 && fields.read("dev", &actual.Device) &&
 		fields.read("ino", &actual.Inode) && actual == want
+}
+
+type protectedPagingRequest struct {
+	Watermark helperWatermark  `json:"watermark"`
+	Instance  string           `json:"instance"`
+	Initial   protectedInitial `json:"initial"`
+	Directory protectedFileID  `json:"directory"`
+	Journal   protectedFileID  `json:"journal"`
+	Through   uint64           `json:"through"`
+	Before    uint64           `json:"before"`
+}
+
+type protectedPagingState struct {
+	current         Watermark
+	firstNewest     Watermark
+	staged, checked uint64
+}
+
+// Temporary progress and a locally expired cursor both complete the exchange
+// successfully. They have no rows and do not retire a still-admitted helper.
+type protectedPagingResult struct {
+	page NativePage
+	hold error
+}
+
+func (source *helperSource) readProtectedPaging(ctx context.Context, page PageRequest) (NativePage, error) {
+	scope, current, frozen := source.key.protected, source.pagingBound, page.Watermark
+	older := page.Before <= frozen.Sequence
+	if source.checkPagingPin == nil || page.Target != source.key.ref || !frozen.valid() ||
+		!sameOrLaterBound(current, frozen) || frozen.End <= binaryHeaderBytes ||
+		(older && page.Before <= scope.initial.Sequence) ||
+		(!older && (frozen != current || page.Before != current.Sequence+1)) {
+		return NativePage{}, ErrSourceLost
+	}
+	req := protectedPagingRequest{
+		Watermark: helperWatermark(current), Instance: scope.source.Owner.InstanceID, Initial: scope.initial,
+		Directory: protectedIdentity(scope.source.Directory), Journal: protectedIdentity(scope.source.Journal),
+		Through: frozen.Sequence,
+	}
+	if older {
+		req.Before = page.Before
+	}
+	result, err := runHelper(ctx, source, older, func(slot *helperSlot) (protectedPagingResult, error) {
+		state := &slot.paging
+		if older && (state.firstNewest.Sequence == 0 || !sameOrLaterBound(frozen, state.firstNewest)) {
+			return protectedPagingResult{hold: ErrBoundExpired}, nil
+		}
+		if state.current.Sequence != 0 && !sameOrLaterBound(current, state.current) {
+			return protectedPagingResult{}, ErrSourceLost
+		}
+		fields, err := slot.child.exchangeProtected(req)
+		if err != nil {
+			return protectedPagingResult{}, err
+		}
+		return state.accept(fields, page.Target, req, frozen)
+	})
+	if err != nil {
+		return NativePage{}, err
+	}
+	return result.page, result.hold
+}
+
+// The helper verifies the hashes and ancestor relation against journal bytes.
+// A changed bound must advance both coordinates before we ask it to do so.
+func sameOrLaterBound(next, prior Watermark) bool {
+	return next == prior || (next.Sequence > prior.Sequence && next.End > prior.End)
+}
+
+func (state *protectedPagingState) accept(fields helperFields, ref agentbackend.ConversationRef, req protectedPagingRequest, frozen Watermark) (protectedPagingResult, error) {
+	var result protectedPagingResult
+	var kind, session string
+	if !fields.read("type", &kind) {
+		return result, ErrSourceLost
+	}
+	if kind == "coverage_hold" || kind == "error" {
+		return result, protectedRefusal(fields, kind)
+	}
+	if !fields.read("session", &session) || session != ref.NativeID || !echoesProtectedPaging(fields["request"], req) {
+		return result, ErrSourceLost
+	}
+	current := Watermark(req.Watermark)
+	if kind == "protected_progress" {
+		var staged, checked uint64
+		if len(fields) != 6 || !fields.read("staged", &staged) || !fields.read("checked", &checked) ||
+			!bytes.Equal(bytes.TrimSpace(fields["rows"]), []byte("[]")) ||
+			checked > staged || staged > current.Sequence || staged < state.staged || checked < state.checked ||
+			(staged == state.staged && checked == state.checked) {
+			return result, ErrSourceLost
+		}
+		state.current, state.staged, state.checked = current, staged, checked
+		return protectedPagingResult{hold: ErrHelperUnavailable}, nil
+	}
+	if kind != "protected_pairs_page" || len(fields) != 8 {
+		return result, ErrSourceLost
+	}
+	ancestor, ok := readHelperWatermark(fields["page_watermark"])
+	if !ok || ancestor != frozen {
+		return result, ErrSourceLost
+	}
+	rows, first, err := decodeProtectedPairs(fields, ancestor, req)
+	if err != nil {
+		return result, err
+	}
+	var next uint64
+	var more bool
+	if !fields.read("next_before", &next) || !fields.read("more", &more) ||
+		more != (first != req.Initial.Sequence) || (more && next != first) || (!more && next != 0) {
+		return result, ErrSourceLost
+	}
+	if req.Before == 0 && state.firstNewest.Sequence == 0 {
+		state.firstNewest = ancestor
+	}
+	state.current, state.staged, state.checked = current, current.Sequence, current.Sequence
+	return protectedPagingResult{page: NativePage{Target: ref, Watermark: ancestor, Rows: rows, NextBefore: next, More: more}}, nil
+}
+
+func echoesProtectedPaging(raw json.RawMessage, want protectedPagingRequest) bool {
+	fields := readProtectedObject(raw, 7)
+	var instance string
+	var through, before uint64
+	bound, ok := readHelperWatermark(fields["watermark"])
+	return len(fields) == 7 && ok && helperWatermark(bound) == want.Watermark &&
+		fields.read("instance", &instance) && instance == want.Instance &&
+		fields.read("through", &through) && through == want.Through &&
+		fields.read("before", &before) && before == want.Before &&
+		echoesProtectedInitial(fields["initial"], want.Initial) &&
+		echoesProtectedFile(fields["directory"], want.Directory) &&
+		echoesProtectedFile(fields["journal"], want.Journal)
+}
+
+func decodeProtectedPairs(fields helperFields, bound Watermark, req protectedPagingRequest) ([]Row, uint64, error) {
+	rows, err := readHelperRows(fields["rows"])
+	if err != nil || len(rows) < 2 || len(rows)%2 != 0 {
+		return nil, 0, ErrSourceLost
+	}
+	proofs := json.NewDecoder(bytes.NewReader(fields["proofs"]))
+	if start, err := proofs.Token(); err != nil || start != json.Delim('[') {
+		return nil, 0, ErrSourceLost
+	}
+	turns, responses, submits := make(map[string]bool), make(map[string]bool), make(map[string]bool)
+	var previous protectedProof
+	var first uint64
+	for i := 0; i < len(rows); i += 2 {
+		var raw json.RawMessage
+		if proofs.Decode(&raw) != nil {
+			return nil, 0, ErrSourceLost
+		}
+		fields := readProtectedObject(raw, 7)
+		input, ok := readProtectedInput(fields["input"])
+		if len(fields) != 7 || !ok || input.Sequence < req.Initial.Sequence ||
+			(input.Sequence == req.Initial.Sequence && input != req.Initial) ||
+			(input.Sequence > req.Initial.Sequence && input.ID == req.Initial.ID) {
+			return nil, 0, ErrSourceLost
+		}
+		proof, ok := readProtectedProof(fields, bound, req.Instance, input.Sequence)
+		if !ok || (i != 0 && (input.Sequence <= previous.receipt.Sequence+1 || proof.terminal.End <= previous.receipt.End)) ||
+			(req.Before != 0 && req.Before <= proof.receipt.Sequence+1) ||
+			turns[proof.turn] || responses[proof.response] || submits[input.ID] ||
+			!proof.bindRows(rows[i:i+2], input.Sequence) {
+			return nil, 0, ErrSourceLost
+		}
+		if i == 0 {
+			first = input.Sequence
+		}
+		turns[proof.turn], responses[proof.response] = true, true
+		if input.ID != "" {
+			submits[input.ID] = true
+		}
+		previous = proof
+	}
+	if end, err := proofs.Token(); err != nil || end != json.Delim(']') {
+		return nil, 0, ErrSourceLost
+	}
+	return rows, first, nil
 }

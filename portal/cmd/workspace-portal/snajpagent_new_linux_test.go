@@ -10,7 +10,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/leadattach"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
+	portalweb "github.com/aither64/dev-workspace/portal/internal/web"
 	"golang.org/x/sys/unix"
 )
 
@@ -112,12 +114,20 @@ func TestInstalledSnajpagentClosedDeclaration(t *testing.T) {
         "host_helper":"` + fixtureSnajpagentHostHelper + `","nix_store":"` + fixtureSnajpagentNixStore + `"}`
 	const field = `"gateway_text_v1":true`
 	closed := strings.Replace(legacy, `"schema":1`, `"schema":2,`+field, 1)
+	const mode = `"gateway_turns":"read"`
+	paired := strings.Replace(legacy, `"schema":1`, `"schema":3,`+mode, 1)
 	for _, wire := range []struct {
 		schema int
+		mode   string
 		data   string
-	}{{1, legacy}, {2, closed}} {
+	}{
+		{1, "", legacy},
+		{2, "", closed},
+		{3, "read", paired},
+		{3, "write", strings.Replace(paired, mode, `"gateway_turns":"write"`, 1)},
+	} {
 		got, err := decodeSnajpagentNewAuthority([]byte(wire.data))
-		if err != nil || got.Schema != wire.schema || got.GatewayTextV1 != (wire.schema == 2) ||
+		if err != nil || got.Schema != wire.schema || got.GatewayTextV1 != (wire.schema == 2) || got.GatewayTurns != wire.mode ||
 			got.StateRoot != "/state/native" || got.HostHelper != fixtureSnajpagentHostHelper || got.NixStore != fixtureSnajpagentNixStore {
 			t.Fatalf("schema %d decoded as %+v, %v", wire.schema, got, err)
 		}
@@ -136,11 +146,169 @@ func TestInstalledSnajpagentClosedDeclaration(t *testing.T) {
 		{"unknown key", strings.Replace(closed, field, field+`,"extra":true`, 1)},
 		{"alternate spelling", strings.Replace(closed, field, `"GATEWAY_TEXT_V1":true`, 1)},
 		{"missing original key", strings.Replace(closed, `"owner_home":"/home/fixture",`, "", 1)},
-		{"unsupported schema", strings.Replace(closed, `"schema":2`, `"schema":3`, 1)},
+		{"unsupported schema", strings.Replace(closed, `"schema":2`, `"schema":4`, 1)},
+		{"schema 1 with paired mode", strings.Replace(paired, `"schema":3`, `"schema":1`, 1)},
+		{"schema 2 with paired mode", strings.Replace(closed, field, field+","+mode, 1)},
+		{"schema 3 with true legacy bit", strings.Replace(paired, mode, mode+","+field, 1)},
+		{"schema 3 with false legacy bit", strings.Replace(paired, mode, mode+`,"gateway_text_v1":false`, 1)},
+		{"schema 3 missing mode", strings.Replace(paired, mode+",", "", 1)},
+		{"schema 3 missing original key", strings.Replace(paired, `"owner_home":"/home/fixture",`, "", 1)},
+		{"schema 3 duplicate mode", strings.Replace(paired, mode, mode+`,"gateway_turns":"write"`, 1)},
+		{"schema 3 duplicate escaped mode", strings.Replace(paired, mode, mode+`,"gateway_\u0074urns":"read"`, 1)},
+		{"schema 3 alternate spelling", strings.Replace(paired, mode, `"GATEWAY_TURNS":"read"`, 1)},
+		{"schema 3 unknown key", strings.Replace(paired, mode, mode+`,"extra":false`, 1)},
+		{"schema 3 null mode", strings.Replace(paired, mode, `"gateway_turns":null`, 1)},
+		{"schema 3 boolean mode", strings.Replace(paired, mode, `"gateway_turns":true`, 1)},
+		{"schema 3 empty mode", strings.Replace(paired, mode, `"gateway_turns":""`, 1)},
+		{"schema 3 invalid mode", strings.Replace(paired, mode, `"gateway_turns":"Read"`, 1)},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			if _, err := decodeSnajpagentNewAuthority([]byte(test.wire)); !errors.Is(err, errSnajpagentNewAuthority) {
 				t.Fatalf("invalid declaration returned %v", err)
+			}
+		})
+	}
+}
+
+func TestInstalledSnajpagentGatewayTurnsHold(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("installed portal runs as workspace owner")
+	}
+	for _, mode := range []string{"read", "write"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newSnajpagentAttachFixture(t, "ready schema 2")
+			options := f.options.install
+			path := filepath.Join(t.TempDir(), "authority.json")
+			legacy := snajpagentNewAuthority{
+				Schema: 2, WorkspaceName: options.workspaceName, WorkspaceRoot: options.workspace,
+				GatewayProvider: "test-gateway", OwnerUID: os.Geteuid(), OwnerHome: filepath.Dir(options.workspace),
+				StateRoot:  filepath.Join(filepath.Dir(options.workspace), "host-state"),
+				HostHelper: fixtureSnajpagentHostHelper, NixStore: fixtureSnajpagentNixStore, GatewayTextV1: true,
+			}
+			replace := func(authority snajpagentNewAuthority) {
+				t.Helper()
+				data, err := json.Marshal(authority)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path+".next", data, 0444); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Rename(path+".next", path); err != nil {
+					t.Fatal(err)
+				}
+			}
+			load := func() (snajpagentNewAuthority, error) {
+				data, err := readSnajpagentAuthorityFile(path, uint32(os.Geteuid()))
+				if err != nil {
+					return snajpagentNewAuthority{}, err
+				}
+				return decodeSnajpagentNewAuthority(data)
+			}
+			ctx := t.Context()
+			check := workspaceRegistrationCheck(f.options.registry)
+			packageChecks := 0
+			verify := func(serveOptions, snajpagentNewAuthority) error { packageChecks++; return nil }
+			inventory := portalweb.SnajpagentInventoryScope{Workspace: options.workspace, WorkspaceName: options.workspaceName}
+
+			replace(legacy)
+			old, enabled, err := composeSnajpagentNew(ctx, options, check, load, verify)
+			if err != nil || old == nil || !enabled || packageChecks != 1 {
+				t.Fatalf("legacy admission: %+v, %t, %v", old, enabled, err)
+			}
+			if pinned, err := loadRetainedInventoryHost(inventory, load); err != nil || pinned == nil || *pinned != legacy {
+				t.Fatalf("legacy inventory authority: %+v, %v", pinned, err)
+			}
+
+			paired := legacy
+			paired.Schema, paired.GatewayTextV1, paired.GatewayTurns = 3, false, mode
+			replace(paired)
+			if reopened, err := load(); err != nil || reopened != paired {
+				t.Fatalf("paired declaration reopened as %+v, %v", reopened, err)
+			}
+			if err := old.CheckAuthority(ctx); !errors.Is(err, errSnajpagentNewAuthority) || packageChecks != 1 {
+				t.Fatalf("legacy service kept authority after replacement: %v, package checks %d", err, packageChecks)
+			}
+			if services, enabled, err := composeSnajpagentNew(ctx, options, check, load, verify); services != nil || enabled ||
+				!errors.Is(err, errSnajpagentNewAuthority) || packageChecks != 1 {
+				t.Fatalf("paired service gained admission: %+v, %t, %v, package checks %d", services, enabled, err, packageChecks)
+			}
+			if pinned, err := loadRetainedInventoryHost(inventory, load); pinned != nil || !errors.Is(err, errSnajpagentInventory) {
+				t.Fatalf("paired inventory gained admission: %+v, %v", pinned, err)
+			}
+			inventory.WorkspaceName = "other"
+			if pinned, err := loadRetainedInventoryHost(inventory, load); pinned != nil || err != nil {
+				t.Fatalf("foreign inventory declaration changed absence: %+v, %v", pinned, err)
+			}
+
+			f.deps.loadServices = func(ctx context.Context, options serveOptions, check func(context.Context, string, string) error) (*portalweb.SnajpagentNewServices, error) {
+				return composeServeSnajpagentNew(ctx, options, check, load, verify)
+			}
+			f.deps.verifyMarker = func(string) error {
+				t.Error("paired attach entered terminal marker verification")
+				return nil
+			}
+			if err := runSnajpagentAttach(ctx, f.options, f.executable, f.transition, f.streams, f.deps, nil); !errors.Is(err, leadattach.ErrHeld) ||
+				f.calls != 0 || packageChecks != 1 {
+				t.Fatalf("paired attach gained admission: %v, calls %d, package checks %d", err, f.calls, packageChecks)
+			}
+		})
+	}
+}
+
+func TestInstalledSnajpagentInventoryDeclarationUncertainty(t *testing.T) {
+	root := t.TempDir()
+	scope := portalweb.SnajpagentInventoryScope{Workspace: filepath.Join(root, "work"), WorkspaceName: "fixture"}
+	legacy := snajpagentNewAuthority{
+		Schema: 2, WorkspaceName: scope.WorkspaceName, WorkspaceRoot: scope.Workspace,
+		OwnerUID: 1000, OwnerHome: root, StateRoot: filepath.Join(root, "runtime"),
+		GatewayProvider: "test-gateway", HostHelper: fixtureSnajpagentHostHelper, NixStore: fixtureSnajpagentNixStore,
+	}
+	invalidLegacy, err := json.Marshal(legacy) // Schema 2 requires the legacy bit.
+	if err != nil {
+		t.Fatal(err)
+	}
+	paired := legacy
+	paired.Schema, paired.GatewayTurns = 3, "read"
+	raw, err := json.Marshal(paired)
+	if err != nil {
+		t.Fatal(err)
+	}
+	invalidPaired := strings.Replace(string(raw), `"gateway_turns":"read"`, `"gateway_turns":"invalid"`, 1)
+	for _, tc := range []struct {
+		name string
+		data []byte
+		dir  bool
+		want error
+	}{
+		{name: "absent"},
+		{name: "invalid legacy", data: invalidLegacy, want: errSnajpagentInventory},
+		{name: "invalid paired", data: []byte(invalidPaired), want: errSnajpagentInventory},
+		{name: "unreadable as an authority file", dir: true, want: errSnajpagentInventory},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "authority.json")
+			switch {
+			case tc.dir:
+				if err := os.Mkdir(path, 0700); err != nil {
+					t.Fatal(err)
+				}
+			case tc.data != nil:
+				if err := os.WriteFile(path, tc.data, 0444); err != nil {
+					t.Fatal(err)
+				}
+			}
+			calls := 0
+			authority, err := loadRetainedInventoryHost(scope, func() (snajpagentNewAuthority, error) {
+				calls++
+				data, err := readSnajpagentAuthorityFile(path, uint32(os.Geteuid()))
+				if err != nil {
+					return snajpagentNewAuthority{}, err
+				}
+				return decodeSnajpagentNewAuthority(data)
+			})
+			if authority != nil || err != tc.want || calls != 1 {
+				t.Fatalf("inventory authority %+v, error %v, loads %d", authority, err, calls)
 			}
 		})
 	}

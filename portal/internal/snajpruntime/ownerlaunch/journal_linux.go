@@ -52,23 +52,30 @@ type JournalPin struct {
 // opening the terminal socket. The paths, original owner and supervisor cgroup
 // must come from the same admitted worker.
 func PinJournal(ctx context.Context, dotdir, executable string, expected Owner, controlGroup string) (*JournalPin, error) {
+	pin, _, err := PinJournalWithState(ctx, dotdir, executable, expected, controlGroup)
+	return pin, err
+}
+
+// PinJournalWithState also returns the already verified initial idle state.
+// It makes the same passive observations as PinJournal.
+func PinJournalWithState(ctx context.Context, dotdir, executable string, expected Owner, controlGroup string) (*JournalPin, sessionview.State, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, sessionview.State{}, err
 	}
 	if verifyOwnerBoot(expected) != nil || !filepath.IsAbs(dotdir) || filepath.Clean(dotdir) != dotdir ||
 		!filepath.IsAbs(executable) || filepath.Clean(executable) != executable ||
 		controlGroup == "/" || !filepath.IsAbs(controlGroup) || filepath.Clean(controlGroup) != controlGroup {
-		return nil, errJournalCustody
+		return nil, sessionview.State{}, errJournalCustody
 	}
 	sessionDir := filepath.Join(dotdir, "sessions", expected.SessionID)
 	dir, err := openPrivateDir(sessionDir)
 	if err != nil {
-		return nil, errJournalCustody
+		return nil, sessionview.State{}, errJournalCustody
 	}
 	fd, err := unix.Openat(int(dir.Fd()), "journal.bin", unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
 		dir.Close()
-		return nil, errJournalCustody
+		return nil, sessionview.State{}, errJournalCustody
 	}
 	pin := &JournalPin{
 		sessionDir: sessionDir, controlGroup: controlGroup, directory: dir,
@@ -82,15 +89,15 @@ func PinJournal(ctx context.Context, dotdir, executable string, expected Owner, 
 	}
 	if err != nil {
 		pin.Close()
-		return nil, errJournalCustody
+		return nil, sessionview.State{}, errJournalCustody
 	}
 	state, err := pin.observe(ctx)
 	if err != nil {
 		pin.Close()
-		return nil, err
+		return nil, sessionview.State{}, err
 	}
 	snapshot.Sequence, snapshot.End, snapshot.SHA256 = state.Sequence, state.End, state.SHA256
-	return pin, nil
+	return pin, state, nil
 }
 
 // Snapshot returns the coordinates frozen by PinJournal. Recheck establishes
@@ -110,23 +117,30 @@ func (pin *JournalPin) Snapshot() (JournalSnapshot, error) {
 // Recheck repeats the passive writer and name join at the exact same idle bound.
 // Keep the pin and the caller's authority through publication.
 func (pin *JournalPin) Recheck(ctx context.Context) error {
+	_, err := pin.RecheckState(ctx)
+	return err
+}
+
+// RecheckState returns the observation from the same exact-bound check.
+// Each recheck uses a fresh passive connection to the original owner.
+func (pin *JournalPin) RecheckState(ctx context.Context) (sessionview.State, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return sessionview.State{}, err
 	}
 	pin.mu.Lock()
 	defer pin.mu.Unlock()
 	if pin.directory == nil {
-		return errJournalCustody
+		return sessionview.State{}, errJournalCustody
 	}
 	state, err := pin.observe(ctx)
 	if err != nil {
-		return err
+		return sessionview.State{}, err
 	}
 	want := pin.snapshot
 	if state.Sequence != want.Sequence || state.End != want.End || state.SHA256 != want.SHA256 {
-		return errJournalCustody
+		return sessionview.State{}, errJournalCustody
 	}
-	return nil
+	return state, nil
 }
 
 // Close releases both descriptors. It is safe to call again.

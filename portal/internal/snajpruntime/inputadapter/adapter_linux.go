@@ -95,7 +95,7 @@ func (a *Adapter) Dispatch(ctx context.Context, identity backend.Identity) (Resu
 		return resultOf(backend.NotSubmitted), err
 	}
 	defer client.Close()
-	return a.dispatchClient(ctx, client, nil, feature)
+	return a.dispatchClient(ctx, client, nil, feature, nil)
 }
 
 // DispatchClient sends through an already-attested client without dialing or
@@ -112,11 +112,32 @@ func (a *Adapter) DispatchClient(ctx context.Context, identity backend.Identity,
 	if recheck == nil {
 		return resultOf(backend.NotSubmitted), agentbackend.ErrStaleExecution
 	}
-	return a.dispatchClient(ctx, client, recheck, feature)
+	return a.dispatchClient(ctx, client, recheck, feature, nil)
+}
+
+// DispatchClientWithPending is DispatchClient with one synchronous durable
+// checkpoint after a verified Pending receipt and before its terminal wait.
+// The checkpoint runs at most once and receives the exact Pending result by
+// value. A failed or uncertain checkpoint stops settlement without retrying it.
+func (a *Adapter) DispatchClientWithPending(ctx context.Context, identity backend.Identity,
+	client *sessionview.Client, recheck func(context.Context) error,
+	checkpoint func(context.Context, Result) error) (Result, error) {
+	if !a.dispatchIdentity(identity) {
+		return resultOf(backend.Unknown), agentbackend.ErrStaleExecution
+	}
+	feature, err := a.dispatchFeature()
+	if err != nil {
+		return resultOf(backend.NotSubmitted), err
+	}
+	if recheck == nil || checkpoint == nil {
+		return resultOf(backend.NotSubmitted), agentbackend.ErrStaleExecution
+	}
+	return a.dispatchClient(ctx, client, recheck, feature, checkpoint)
 }
 
 func (a *Adapter) dispatchClient(ctx context.Context, client *sessionview.Client,
-	recheck func(context.Context) error, feature string) (Result, error) {
+	recheck func(context.Context) error, feature string,
+	checkpoint func(context.Context, Result) error) (Result, error) {
 	if !a.sameClient(client) {
 		return resultOf(backend.Unknown), sessionview.ErrIdentity
 	}
@@ -160,6 +181,22 @@ func (a *Adapter) dispatchClient(ctx context.Context, client *sessionview.Client
 		return result, err
 	}
 	if receipt.Status == sessionview.Pending {
+		if checkpoint != nil {
+			pending, projectErr := a.project(receipt)
+			if projectErr != nil {
+				return pending, projectErr
+			}
+			if checkpointErr := checkpoint(ctx, pending); checkpointErr != nil {
+				result := resultOf(backend.Unknown)
+				result.Native = receipt
+				return result, checkpointErr
+			}
+			if changed := checkClient(ctx, recheck); changed != nil {
+				result := resultOf(backend.Unknown)
+				result.Native = receipt
+				return result, changed
+			}
+		}
 		final, err := client.AwaitReceipt(ctx, request.ClientUserMessageID)
 		if changed := checkClient(ctx, recheck); changed != nil {
 			result := resultOf(backend.Unknown)

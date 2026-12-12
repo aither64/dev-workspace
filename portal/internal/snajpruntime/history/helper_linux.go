@@ -95,10 +95,11 @@ type helperSlot struct {
 	ctx            context.Context
 	cancel         context.CancelFunc
 	lane           chan struct{}
-	child          *historyChild // only accessed in the exchange lane
-	stoppedBound   Watermark     // only accessed in the exchange lane
-	preview        previewBound  // only accessed in the exchange lane
-	waiting        int           // protected by pool.mu, includes the active exchange
+	child          *historyChild        // only accessed in the exchange lane
+	stoppedBound   Watermark            // only accessed in the exchange lane
+	preview        previewBound         // only accessed in the exchange lane
+	paging         protectedPagingState // only accessed in the exchange lane
+	waiting        int                  // protected by pool.mu, includes the active exchange
 	used           uint64
 	admissionOrder uint64
 }
@@ -108,6 +109,8 @@ type helperSource struct {
 	member         helperMember
 	key            helperKey
 	startup        []byte
+	pagingBound    Watermark
+	checkPagingPin func(context.Context) error
 	admissionOrder uint64
 	slot           *helperSlot // protected by pool.mu, pinned once used
 	closed         bool        // protected by pool.mu
@@ -217,6 +220,9 @@ func (p *HelperPool) lease(source *helperSource, older bool) (*helperSlot, error
 	if slot == nil {
 		if older {
 			// A cursor cannot create a new helper and re-certify an evicted view.
+			if source.key.protected.paging {
+				return nil, ErrBoundExpired
+			}
 			return nil, ErrSourceLost
 		}
 		if len(p.slots) == cap(p.running) && !p.evictIdle(source.member) {
@@ -356,10 +362,17 @@ func runHelper[T any](ctx context.Context, source *helperSource, older bool, exc
 	// Cancellation while waiting for the lane leaves the current exchange
 	// alone. Once an exchange starts, unread bytes make its pipe unusable.
 	stop := context.AfterFunc(ctx, slot.cancel)
-	err = source.readyChild(ctx, slot)
+	if source.checkPagingPin != nil && source.checkPagingPin(ctx) != nil {
+		err = ErrSourceLost
+	} else {
+		err = source.readyChild(ctx, slot)
+	}
 	var result T
 	if err == nil {
 		result, err = exchange(slot)
+	}
+	if err == nil && source.checkPagingPin != nil && source.checkPagingPin(ctx) != nil {
+		err = ErrSourceLost
 	}
 	stop()
 	if ctx.Err() != nil {

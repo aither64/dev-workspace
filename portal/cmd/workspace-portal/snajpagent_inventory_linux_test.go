@@ -1,11 +1,14 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
 
+	portalweb "github.com/aither64/dev-workspace/portal/internal/web"
 	"golang.org/x/sys/unix"
 )
 
@@ -43,6 +46,119 @@ func TestSnajpagentInventoryRequiresTheInheritedFlock(t *testing.T) {
 		if retainedInventoryHasLock(int(owner.Fd()), mode.kind) {
 			t.Fatal("unlocked description still appeared to own exclusion")
 		}
+	}
+}
+
+func TestSnajpagentInventoryChecksUnpinnedDeclarationBeforeAbsence(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		initial, final string
+		denyAdmission  int
+		want           string
+		loads, admits  int
+	}{
+		{name: "absent stays absent", want: "absent", loads: 2, admits: 3},
+		{name: "unrelated stays unrelated", initial: "unrelated", want: "absent", loads: 2, admits: 3},
+		{name: "absent becomes paired", final: "paired", want: "hold", loads: 2, admits: 3},
+		{name: "unrelated becomes paired", initial: "unrelated", final: "paired", want: "hold", loads: 2, admits: 3},
+		{name: "absent becomes malformed", final: "malformed", want: "hold", loads: 2, admits: 3},
+		{name: "unrelated becomes malformed", initial: "unrelated", final: "malformed", want: "hold", loads: 2, admits: 3},
+		{name: "unrelated becomes matching legacy", initial: "unrelated", final: "legacy", want: "hold", loads: 2, admits: 3},
+		{name: "absent becomes unreadable", final: "unusable", want: "hold", loads: 2, admits: 3},
+		{name: "stable matching legacy", initial: "legacy", want: "absent", loads: 3, admits: 3},
+		{name: "pinned legacy owner changes", initial: "legacy", final: "wrong owner", want: "unknown", loads: 3, admits: 3},
+		{name: "pinned legacy layout changes", initial: "legacy", final: "changed layout", want: "unknown", loads: 3, admits: 3},
+		{name: "initial paired refusal", initial: "paired", want: "hold", loads: 1, admits: 1},
+		{name: "initial malformed refusal", initial: "malformed", want: "hold", loads: 1, admits: 1},
+		{name: "initial admission refusal", denyAdmission: 1, want: "hold", admits: 1},
+		{name: "pre-scan admission refusal", denyAdmission: 2, want: "unknown", loads: 1, admits: 2},
+		{name: "post-scan admission refusal", denyAdmission: 3, want: "unknown", loads: 1, admits: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			scope := portalweb.SnajpagentInventoryScope{
+				WorkspaceName: "fixture", Workspace: filepath.Join(root, "workspace"),
+				UserStateRoot: filepath.Join(root, "state"),
+			}
+			for _, dir := range []string{scope.Workspace, scope.UserStateRoot} {
+				if err := os.Mkdir(dir, 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			legacy := snajpagentNewAuthority{
+				Schema: 1, WorkspaceName: scope.WorkspaceName, WorkspaceRoot: scope.Workspace,
+				OwnerUID: os.Geteuid(), OwnerHome: root, StateRoot: filepath.Join(root, "native"),
+				GatewayProvider: "test-gateway", HostHelper: fixtureSnajpagentHostHelper, NixStore: fixtureSnajpagentNixStore,
+			}
+			path := filepath.Join(root, "authority.json")
+			replace := func(mode string) {
+				t.Helper()
+				if mode == "" {
+					return
+				}
+				next := path + ".next"
+				if mode == "unusable" {
+					if err := os.Mkdir(next, 0700); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					authority := legacy
+					switch mode {
+					case "unrelated":
+						authority.WorkspaceName = "other"
+					case "paired":
+						authority.Schema, authority.GatewayTurns = 3, "read"
+					case "malformed":
+						authority.Schema = 3 // Missing gateway_turns.
+					case "wrong owner":
+						authority.OwnerUID++
+					case "changed layout":
+						authority.StateRoot += "-other"
+					}
+					data, err := json.Marshal(authority)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(next, data, 0444); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.Rename(next, path); err != nil {
+					t.Fatal(err)
+				}
+			}
+			replace(tc.initial)
+			loads, admits := 0, 0
+			load := func() (snajpagentNewAuthority, error) {
+				loads++
+				data, err := readSnajpagentAuthorityFile(path, uint32(os.Geteuid()))
+				if err != nil {
+					return snajpagentNewAuthority{}, err
+				}
+				return decodeSnajpagentNewAuthority(data)
+			}
+			admit := func(context.Context) error {
+				admits++
+				if admits == tc.denyAdmission {
+					return errSnajpagentInventory
+				}
+				if admits == 3 {
+					// The empty workspace scan has sealed its paths. The
+					// installed declaration lives outside those paths.
+					replace(tc.final)
+				}
+				return nil
+			}
+			answer, err := readRetainedSnajpagentInventory(t.Context(), scope, admit, load)
+			disposition := answer.Disposition
+			if err == errSnajpagentInventory && answer.Version == 0 {
+				disposition = "hold"
+			}
+			if disposition != tc.want || loads != tc.loads || admits != tc.admits {
+				t.Fatalf("inventory = %+v, %v, loads %d, admissions %d; want %s, %d, %d",
+					answer, err, loads, admits, tc.want, tc.loads, tc.admits)
+			}
+		})
 	}
 }
 

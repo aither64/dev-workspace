@@ -43,6 +43,18 @@ let
   withNew = evaluateNew { };
   withGatewayDisabled = evaluateNew { gatewayTextV1 = false; };
   withGatewayEnabled = evaluateNew { gatewayTextV1 = true; };
+  withNullTurns = evaluateNew { gatewayTurns = null; };
+  withLegacyAndNullTurns = evaluateNew {
+    gatewayTextV1 = true;
+    gatewayTurns = null;
+  };
+  withReadTurns = evaluateNew { gatewayTurns = "read"; };
+  withWriteTurns = evaluateNew { gatewayTurns = "write"; };
+  mixedTurns = mode: evaluateNew {
+    gatewayTextV1 = true;
+    gatewayTurns = mode;
+  };
+  invalidTurns = evaluateNew { gatewayTurns = "off"; };
   wrongNew = evaluate {
     services.dev-workspaces.snajpagentRuntime = {
       enable = true;
@@ -84,6 +96,7 @@ let
     schema = 2;
     gateway_text_v1 = true;
   };
+  schema3 = mode: schema1 // { schema = 3; gateway_turns = mode; };
   authorityMatches =
     config: expected:
     let
@@ -101,6 +114,22 @@ assert !(enabled.environment.etc ? ${authorityPath});
 assert authorityMatches withNew schema1;
 assert authorityMatches withGatewayDisabled schema1;
 assert authorityMatches withGatewayEnabled schema2;
+assert authorityMatches withNullTurns schema1;
+assert authorityMatches withLegacyAndNullTurns schema2;
+assert authorityMatches withReadTurns (schema3 "read");
+assert authorityMatches withWriteTurns (schema3 "write");
+assert builtins.all (
+  config:
+  grants config == grants withNew
+  && config.systemd.services."workspace-snajpagent-session@".serviceConfig == unit
+) [ withReadTurns withWriteTurns ];
+assert builtins.all (
+  mode:
+  builtins.any (
+    item: !item.assertion && item.message == "Snajpagent new.gatewayTurns requires new.gatewayTextV1 to be false."
+  ) (mixedTurns mode).assertions
+) [ "read" "write" ];
+assert !(builtins.tryEval (builtins.deepSeq invalidTurns.environment.etc.${authorityPath}.text true)).success;
 assert builtins.any (
   item: !item.assertion && nixpkgs.lib.hasPrefix "Snajpagent New requires" item.message
 ) wrongNew.assertions;

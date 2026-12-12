@@ -65,6 +65,21 @@ in
                 On rollback, restore schema 1 before selecting a package that reads only schema 1.
               '';
             };
+            gatewayTurns = lib.mkOption {
+              type = lib.types.nullOr (
+                lib.types.enum [
+                  "read"
+                  "write"
+                ]
+              );
+              default = null;
+              description = ''
+                Reserved for paired snajpagent gateway turns. Leave this option at its default,
+                null, until the installed portal supports it. Setting it to read or write currently
+                blocks snajpagent service admission, CLI attachment and retained inventory checks
+                for the matching workspace.
+              '';
+            };
           };
         }
       );
@@ -77,6 +92,10 @@ in
       {
         assertion = new == null || validNew;
         message = "Snajpagent New requires a canonical workspace identity and an explicitly configured gateway provider.";
+      }
+      {
+        assertion = new == null || new.gatewayTurns == null || !new.gatewayTextV1;
+        message = "Snajpagent new.gatewayTurns requires new.gatewayTextV1 to be false.";
       }
       {
         assertion = owner.uid != null && owner.uid > 0;
@@ -93,7 +112,13 @@ in
       mode = "0444";
       text = builtins.toJSON (
         {
-          schema = if new.gatewayTextV1 then 2 else 1;
+          schema =
+            if new.gatewayTurns != null then
+              3
+            else if new.gatewayTextV1 then
+              2
+            else
+              1;
           workspace_name = new.workspaceName;
           workspace_root = new.workspaceRoot;
           gateway_provider = new.gatewayProvider;
@@ -103,7 +128,8 @@ in
           host_helper = "${tools}/bin/workspace-snajpagent-host";
           nix_store = "${config.nix.package}/bin/nix-store";
         }
-        // lib.optionalAttrs new.gatewayTextV1 { gateway_text_v1 = true; }
+        // lib.optionalAttrs (new.gatewayTurns == null && new.gatewayTextV1) { gateway_text_v1 = true; }
+        // lib.optionalAttrs (new.gatewayTurns != null) { gateway_turns = new.gatewayTurns; }
       );
     };
     systemd.tmpfiles.rules = [ "d ${hostState} 0700 root root -" ];

@@ -11,13 +11,16 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
+	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/primaryselection"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
@@ -336,7 +339,7 @@ func TestSnajpagentDeliveryClaimRefusesUnsafeDirectory(t *testing.T) {
 
 type deliveryClaimLockFixture struct {
 	Root, Workspace, Slug, Authority, Transition, Key string
-	Hold                                              bool
+	Hold, ProbeProvider                               bool
 }
 
 func (f deliveryClaimFixture) lockFixture(hold bool) deliveryClaimLockFixture {
@@ -476,6 +479,28 @@ func TestSnajpagentDeliveryClaimLockProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer transition.Close()
+	if f.ProbeProvider {
+		provider := "fixture"
+		other := backend.Identity{BackendID: "snajpagent", ScopeKey: "other",
+			Directory: filepath.Join(f.Workspace, "work", "2026-12-11-other-primary")}
+		c := primaryselection.Client{
+			Store: primaryselection.Store{Root: f.Root},
+			Admit: func(ctx context.Context, id backend.Identity, access primaryselection.Access) (primaryselection.Admission, error) {
+				if id != other || access != primaryselection.Change {
+					t.Fatal("provider probe changed the second destination")
+				}
+				err := unix.Flock(int(transition.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+				return primaryselection.Admission{}, err
+			},
+		}
+		_, err := c.ChangeWorkerProvider(t.Context(), other, backend.WorkerProviderChange{
+			OperationID: "12111111-1111-4111-8111-111111111111", ExpectedRevision: "fixture", ProviderID: &provider,
+		})
+		if !errors.Is(err, unix.EWOULDBLOCK) {
+			t.Fatalf("second-slug provider Change entered the transition: %v", err)
+		}
+		return
+	}
 	if f.Hold {
 		if err := unix.Flock(int(transition.Fd()), unix.LOCK_SH|unix.LOCK_NB); err != nil {
 			t.Fatal(err)
@@ -530,4 +555,304 @@ func TestSnajpagentDeliveryClaimLockProcess(t *testing.T) {
 		t.Fatalf("other recipient was held: %v", err)
 	}
 	other()
+}
+
+func (f deliveryClaimFixture) withManagedStore(ctx context.Context, create bool,
+	run func(*os.File, *inputdelivery.ManagedStore) error,
+) error {
+	return f.withManagedStoreTransition(ctx, unix.LOCK_SH, create, run)
+}
+
+func (f deliveryClaimFixture) withManagedStoreTransition(ctx context.Context, mode int, create bool,
+	run func(*os.File, *inputdelivery.ManagedStore) error,
+) (err error) {
+	transition, release, err := f.server.acquireTransitionContext(ctx, mode)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if transition == nil {
+		return sessionlaunch.ErrHeld
+	}
+	// The lifetime of this fixture's store stays inside the caller's actual
+	// transition flock, including close. Its Gate borrows that flock.
+	gate := func(ctx context.Context, run func() error) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return run()
+	}
+	open := inputdelivery.OpenManaged
+	if create {
+		open = inputdelivery.CreateManaged
+	}
+	config := f.server.config
+	store, err := open(ctx, config.UserStateRoot, config.Workspace, gate)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, store.Close(context.WithoutCancel(ctx))) }()
+	return run(transition, store)
+}
+
+func managedLeadReservation(claim snajpagentDeliveryClaim) inputdelivery.ManagedAttempt {
+	ref := claim.Recipient
+	const wire = "One direct delivery to the original lead."
+	const attempt = "11111111-1111-4111-8111-111111111111"
+	return inputdelivery.ManagedAttempt{
+		Schema: 1,
+		Key: inputdelivery.ManagedKey{
+			Kind: inputdelivery.ManagedDirect, Session: ref.Session, Member: ref.Member,
+			Conversation: ref.Incarnation, ExternalID: attempt,
+		},
+		Intent: inputdelivery.ManagedIntent{
+			Mode: inputdelivery.ManagedDirect, Caller: ref.Member, Target: ref.Incarnation,
+			Incarnation: ref.Incarnation, BindingRevision: 3, Selection: planDigest("fixture selection"),
+			Operation: attempt, Wire: wire, TextSHA256: inputdelivery.ManagedTextSHA256(wire), ControllerGeneration: 1,
+			Frontier: inputdelivery.ManagedFrontier{Sequence: 4, End: 128, SHA256: planDigest("fixture frontier")},
+			Detail:   json.RawMessage(`{"schema":1}`),
+		},
+		Claim: &inputdelivery.ManagedClaim{SessionID: claim.Owner.SessionID, InstanceID: claim.Owner.InstanceID, RequestID: claim.RequestID},
+	}
+}
+
+// Admission compares the frozen destination and intent in memory. All runtime
+// and directory checks have already happened outside the SQLite transaction.
+func managedLeadAdmission(proved snajpagentDeliveryClaim, frozen inputdelivery.ManagedAttempt) inputdelivery.ManagedAdmission {
+	tuple := inputdelivery.ManagedClaim{SessionID: proved.Owner.SessionID, InstanceID: proved.Owner.InstanceID, RequestID: proved.RequestID}
+	return func(ctx context.Context, candidate inputdelivery.ManagedAttempt) error {
+		if candidate.Claim == nil || *candidate.Claim != tuple || !reflect.DeepEqual(candidate, frozen) ||
+			candidate.Key.Session != proved.Recipient.Session || candidate.Key.Member != proved.Recipient.Member ||
+			candidate.Key.Conversation != proved.Recipient.Incarnation || candidate.Intent.Incarnation != proved.Recipient.Incarnation {
+			return sessionlaunch.ErrHeld
+		}
+		return ctx.Err()
+	}
+}
+
+func (f deliveryClaimFixture) issueManagedLead(ctx context.Context, transition *os.File, store *inputdelivery.ManagedStore,
+	reservation inputdelivery.ManagedAttempt, afterIssue func() error,
+) error {
+	return f.server.withSnajpagentDeliveryClaim(ctx, transition, f.claim, f.admit, func(proved snajpagentDeliveryClaim) error {
+		won, err := store.CAS(ctx, nil, reservation, managedLeadAdmission(proved, reservation))
+		if err != nil || !won {
+			return err
+		}
+		issued := reservation
+		issued.InputIssued = true
+		won, err = store.CAS(ctx, &reservation, issued, managedLeadAdmission(proved, issued))
+		if err != nil {
+			return err
+		}
+		if !won {
+			return errors.New("reservation winner did not issue")
+		}
+		return afterIssue()
+	})
+}
+
+func TestSnajpagentDeliveryClaimManagedStoreHolds(t *testing.T) {
+	f := newDeliveryClaimFixture(t, true)
+	ctx := t.Context()
+	err := f.withManagedStore(ctx, true, func(transition *os.File, store *inputdelivery.ManagedStore) error {
+		for _, name := range []string{"original-new-ID", "changed-owner", "changed-frozen-claim", "changed-frozen-intent", "withdrawn-authority", "busy-destination", "retired-claim"} {
+			t.Run(name, func(t *testing.T) {
+				claim, admit := f.claim, f.admit
+				switch name {
+				case "original-new-ID":
+					claim.RequestID = f.initial
+				case "changed-owner":
+					claim.Owner.StartTicks++
+				case "withdrawn-authority":
+					admit = func(context.Context, SnajpagentReceiptScope) (SnajpagentReceiptAdmission, error) {
+						return SnajpagentReceiptAdmission{}, sessionlaunch.ErrHeld
+					}
+				}
+				frozen := managedLeadReservation(claim)
+				next := frozen
+				want := sessionlaunch.ErrHeld
+				wantPublication := false
+				attemptCtx := ctx
+				switch name {
+				case "original-new-ID":
+					want = errSnajpagentDeliveryClaimCollision
+				case "changed-frozen-claim":
+					changed := *frozen.Claim
+					changed.RequestID = strings.Repeat("e", 32)
+					next.Claim = &changed
+					wantPublication = true
+				case "changed-frozen-intent":
+					next.Intent.BindingRevision++
+					wantPublication = true
+				case "busy-destination":
+					locks := f.lockFixture(false)
+					targets, err := teamruntime.NewStore(locks.Root, locks.Workspace)
+					if err != nil {
+						t.Fatal(err)
+					}
+					release, err := targets.LockConversation(ctx, locks.Slug, locks.Key)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer release()
+					var cancel context.CancelFunc
+					attemptCtx, cancel = context.WithTimeout(ctx, 100*time.Millisecond)
+					defer cancel()
+					want = context.DeadlineExceeded
+				case "retired-claim":
+					// Seed a previously retired record for this tuple. This only
+					// models a retained claim. Lifecycle retirement is separate.
+					won, err := store.CAS(ctx, nil, frozen, managedLeadAdmission(claim, frozen))
+					if err != nil || !won {
+						t.Fatalf("seed retained claim: %t, %v", won, err)
+					}
+					retired := frozen
+					retired.Retired = true
+					won, err = store.CAS(ctx, &frozen, retired, managedLeadAdmission(claim, retired))
+					if err != nil || !won {
+						t.Fatalf("seed retirement: %t, %v", won, err)
+					}
+					next.Key.ExternalID = "22222222-2222-4222-8222-222222222222"
+					next.Intent.Operation = next.Key.ExternalID
+					frozen = next
+					want = inputdelivery.ErrConflict
+					wantPublication = true
+				}
+				if _, err := store.Load(ctx, next.Key); !errors.Is(err, inputdelivery.ErrNotFound) {
+					t.Fatalf("logical key was not fresh: %v", err)
+				}
+				published := false
+				err := f.server.withSnajpagentDeliveryClaim(attemptCtx, transition, claim, admit, func(proved snajpagentDeliveryClaim) error {
+					published = true
+					won, err := store.CAS(ctx, nil, next, managedLeadAdmission(proved, frozen))
+					if won {
+						t.Error("held attempt won publication")
+					}
+					return err
+				})
+				if !errors.Is(err, want) || published != wantPublication {
+					t.Fatalf("hold = %v, reached store = %t, want %v / %t", err, published, want, wantPublication)
+				}
+				if _, err := store.Load(ctx, next.Key); !errors.Is(err, inputdelivery.ErrNotFound) {
+					t.Fatalf("held attempt left a row: %v", err)
+				}
+				retained, err := store.Claimed(ctx, *next.Claim)
+				if name == "retired-claim" {
+					if err != nil || !retained.Retired || retained.Key == next.Key || retained.InputIssued {
+						t.Fatalf("retired claim changed: %+v, %v", retained, err)
+					}
+				} else if !errors.Is(err, inputdelivery.ErrNotFound) {
+					t.Fatalf("held attempt left a tuple: %v", err)
+				}
+			})
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSnajpagentDeliveryClaimManagedStoreRace(t *testing.T) {
+	f := newDeliveryClaimFixture(t, true)
+	reservation := managedLeadReservation(f.claim)
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	if err := f.withManagedStore(ctx, true, func(*os.File, *inputdelivery.ManagedStore) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	ready, result := make(chan struct{}, 2), make(chan error, 2)
+	compete := make(chan struct{})
+	var effects atomic.Int32
+	for range 2 {
+		go func() {
+			result <- f.withManagedStore(ctx, false, func(transition *os.File, store *inputdelivery.ManagedStore) error {
+				if _, err := store.Load(ctx, reservation.Key); !errors.Is(err, inputdelivery.ErrNotFound) {
+					return fmt.Errorf("logical key was not fresh: %v", err)
+				}
+				ready <- struct{}{}
+				select {
+				case <-compete:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+				return f.issueManagedLead(ctx, transition, store, reservation, func() error {
+					effects.Add(1)
+					return nil
+				})
+			})
+		}()
+	}
+	for range 2 {
+		select {
+		case <-ready:
+		case err := <-result:
+			t.Fatalf("contender did not reach the barrier: %v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	close(compete)
+	for range 2 {
+		if err := <-result; err != nil {
+			t.Error(err)
+		}
+	}
+	if effects.Load() != 1 {
+		t.Fatalf("subsequent effects = %d, want one", effects.Load())
+	}
+	if err := f.withManagedStore(ctx, false, func(_ *os.File, store *inputdelivery.ManagedStore) error {
+		expected := reservation
+		expected.InputIssued = true
+		got, err := store.Claimed(ctx, *reservation.Claim)
+		if err != nil || !reflect.DeepEqual(expected, got) {
+			return fmt.Errorf("only the original issued attempt must retain the tuple: %+v, %v", got, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSnajpagentDeliveryClaimManagedStoreColdLostAcknowledgement(t *testing.T) {
+	f := newDeliveryClaimFixture(t, true)
+	reservation := managedLeadReservation(f.claim)
+	ctx := t.Context()
+	lost := errors.New("fixture discarded the successful issue acknowledgement")
+	err := f.withManagedStore(ctx, true, func(transition *os.File, store *inputdelivery.ManagedStore) error {
+		if _, err := store.Load(ctx, reservation.Key); !errors.Is(err, inputdelivery.ErrNotFound) {
+			return fmt.Errorf("logical key was not fresh: %v", err)
+		}
+		return f.issueManagedLead(ctx, transition, store, reservation, func() error {
+			// Probe the actual flocks from another process after SQLite has
+			// committed and before the caller can act on its return value.
+			if output, err := f.lockFixture(false).command(t).CombinedOutput(); err != nil {
+				return fmt.Errorf("publication lost its exclusions: %w\n%s", err, output)
+			}
+			// Lose the acknowledgement before the fixture sends anything.
+			return lost
+		})
+	})
+	if !errors.Is(err, lost) {
+		t.Fatalf("publication did not reach lost acknowledgement: %v", err)
+	}
+	err = f.withManagedStore(ctx, false, func(_ *os.File, store *inputdelivery.ManagedStore) error {
+		issued := reservation
+		issued.InputIssued = true
+		retained, err := store.Load(ctx, reservation.Key)
+		if err != nil || !reflect.DeepEqual(issued, retained) {
+			return fmt.Errorf("original issued key after cold open: %+v, %v", retained, err)
+		}
+		won, err := store.CAS(ctx, &reservation, issued, func(context.Context, inputdelivery.ManagedAttempt) error {
+			t.Error("stale issue reached admission after cold open")
+			return sessionlaunch.ErrHeld
+		})
+		if won || err != nil {
+			return fmt.Errorf("stale issue obtained effect rights after cold open: %t, %v", won, err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 }

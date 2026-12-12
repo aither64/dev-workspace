@@ -38,6 +38,7 @@ const (
 	teamLeadTurn          = "77777777777777777777777777777777"
 	teamAssignmentMessage = "12345678-1234-4234-8234-123456789abc"
 	teamReportMessage     = "87654321-4321-4321-8321-cba987654321"
+	teamTestMessageLimit  = 6*20_237 + 16<<10
 )
 
 type snajpagentTeamFixture struct {
@@ -461,6 +462,63 @@ func TestSnajpagentTeamPendingReportDoesNotWaitAfterSaveFailureOrLeaseLoss(t *te
 	}
 }
 
+func TestSnajpagentTeamPendingAssignmentDoesNotWaitAfterSaveFailureOrLeaseLoss(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		persist      bool
+		revoke       bool
+		wantReopened SnajpagentTeamState
+	}{
+		{"save failed before persistence", false, false, SnajpagentTeamUnknown},
+		{"save failed after persistence", true, false, SnajpagentTeamPending},
+		{"lease lost after persistence", true, true, SnajpagentTeamPending},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newSnajpagentTeamFixtureWith(t, []snajpagentTeamPeerHandler{
+				func(p snajpagentTeamPeer) {
+					p.hello("control", "submit", "receipts")
+					p.bind()
+					p.want(teamWire{"type": "submit", "generation": uint64(7), "id": teamAssignmentNative,
+						"text": teamAssignmentEnvelope("lead", "implementer0", "Implement the exact package.")})
+					p.reply(teamWire{"type": "result", "id": teamAssignmentNative, "status": "pending"})
+					p.wantClose()
+				},
+				func(p snajpagentTeamPeer) {
+					p.hello("receipts")
+					p.want(teamWire{"type": "receipt", "id": teamAssignmentNative})
+					p.reply(teamWire{"type": "result", "id": teamAssignmentNative, "status": "unknown"})
+					p.wantClose()
+				},
+			}, nil)
+			interrupted := errors.New("fixture pending assignment save interrupted")
+			if test.revoke {
+				f.peerErr = ErrSnajpagentTeamHeld
+				f.peerFailAt = 8
+			} else {
+				f.records.failAssignmentUpdate(SnajpagentTeamPending, test.persist, interrupted)
+			}
+			first, err := f.delivery().Assign(t.Context(), f.lead, f.assignment)
+			if test.revoke {
+				if !errors.Is(err, ErrSnajpagentTeamHeld) || first.State != SnajpagentTeamInputIssued {
+					t.Fatalf("lease loss = %+v, error = %v, peer checks = %d", first, err, f.peerChecks)
+				}
+				f.peerErr = nil
+			} else if !errors.Is(err, interrupted) || first.State != SnajpagentTeamInputIssued {
+				t.Fatalf("save failure = %+v, error = %v", first, err)
+			}
+			second, err := f.delivery().Assign(t.Context(), f.lead, f.assignment)
+			if err != nil || second.State != test.wantReopened || f.connects != 2 || f.memberControl.starts != 1 {
+				t.Fatalf("reopen = %+v, error = %v, connects = %d, starts = %d, want state %s",
+					second, err, f.connects, f.memberControl.starts, test.wantReopened)
+			}
+			if test.wantReopened == SnajpagentTeamPending &&
+				(second.Receipt == nil || second.Receipt.Status != sessionview.Pending) {
+				t.Fatalf("reopen lost pending receipt: %+v", second)
+			}
+		})
+	}
+}
+
 func TestSnajpagentTeamAssignmentStrongestReceiptSurvivesReconciliation(t *testing.T) {
 	t.Run("pending", func(t *testing.T) {
 		unknown := teamWire{"type": "result", "id": teamAssignmentNative, "status": "unknown"}
@@ -501,13 +559,15 @@ func TestSnajpagentTeamAssignmentStrongestReceiptSurvivesReconciliation(t *testi
 			t.Fatalf("miss = %+v, error = %v, want %+v", second, err, first)
 		}
 		third, err := f.delivery().Assign(t.Context(), f.lead, f.assignment)
-		if !errors.Is(err, inputadapter.ErrUnexpectedAdmission) || !reflect.DeepEqual(third, first) {
-			t.Fatalf("conflict = %+v, error = %v, want %+v", third, err, first)
+		if !errors.Is(err, inputadapter.ErrUnexpectedAdmission) || third.State != SnajpagentTeamUnknown ||
+			third.Receipt == nil || third.Receipt.Status != sessionview.Committed ||
+			third.Receipt.Event != "future_turn_queued" || third.Receipt.Sequence != 13 {
+			t.Fatalf("unexpected = %+v, error = %v", third, err)
 		}
 		fourth, err := f.delivery().Assign(t.Context(), f.lead, f.assignment)
-		if err != nil || !reflect.DeepEqual(fourth, first) || f.connects != 4 || f.memberControl.starts != 1 {
+		if err != nil || !reflect.DeepEqual(fourth, third) || f.connects != 4 || f.memberControl.starts != 1 {
 			t.Fatalf("reopen = %+v, error = %v, connects = %d, starts = %d, want %+v",
-				fourth, err, f.connects, f.memberControl.starts, first)
+				fourth, err, f.connects, f.memberControl.starts, third)
 		}
 	})
 
@@ -745,7 +805,7 @@ func TestSnajpagentTeamWorkerRefusalRequiresWitness(t *testing.T) {
 	record := snajpagentTeamAssignmentRecord{WorkerRef: f.worker, WorkerHost: f.host, State: SnajpagentTeamWorkerIssued}
 	request := f.memberControl.request(supervisor.WorkerWireInspect)
 	bare := supervisor.WorkerWireReply{Request: request, Outcome: supervisor.WorkerRejected}
-	if result, err := applyWorkerReply(record, bare, request); err != nil || result.State != SnajpagentTeamUnknown {
+	if result, err := applyWorkerReply(record, bare, request); err != nil || result.State != SnajpagentTeamWorkerIssued {
 		t.Fatalf("bare refusal = %+v, error = %v", result, err)
 	}
 	pending := supervisor.WorkerReceipt{RequestID: f.worker.RequestID, State: supervisor.WorkerPending}
@@ -961,7 +1021,7 @@ func TestSnajpagentTeamCompetingFirstAssignmentHasOneWinner(t *testing.T) {
 	}
 }
 
-func TestSnajpagentTeamUnknownWorkerRemainsInspectOnly(t *testing.T) {
+func TestSnajpagentTeamReceiptlessWorkerRemainsIssuedAndInspectOnly(t *testing.T) {
 	f := newSnajpagentTeamFixtureWith(t, nil, nil)
 	f.memberControl.lostStart = true
 	f.memberControl.inspectMissing = true
@@ -971,7 +1031,7 @@ func TestSnajpagentTeamUnknownWorkerRemainsInspectOnly(t *testing.T) {
 	}
 	for attempt := 1; attempt <= 2; attempt++ {
 		result, err := f.delivery().Assign(t.Context(), f.lead, f.assignment)
-		if err != nil || result.State != SnajpagentTeamUnknown || result.Worker != nil {
+		if err != nil || result.State != SnajpagentTeamWorkerIssued || result.Worker != nil {
 			t.Fatalf("inspect %d = %+v, error = %v", attempt, result, err)
 		}
 	}
@@ -1521,18 +1581,34 @@ func (p snajpagentTeamPeer) want(expected teamWire) {
 
 func (p snajpagentTeamPeer) read() teamWire {
 	p.Helper()
-	var header [24]byte
-	if _, err := io.ReadFull(p.conn, header[:]); err != nil {
-		p.abort("read request: %v", err)
-	}
-	frameBytes := binary.LittleEndian.Uint32(header[4:8])
-	if string(header[:4]) != "SV\x01\x01" || frameBytes <= 16 || frameBytes > 16384 ||
-		binary.LittleEndian.Uint64(header[8:16]) != 0 || binary.LittleEndian.Uint64(header[16:]) != uint64(frameBytes-16) {
-		p.abort("invalid frame header %x", header)
-	}
-	body := make([]byte, frameBytes-16)
-	if _, err := io.ReadFull(p.conn, body); err != nil {
-		p.abort("read request body: %v", err)
+	var body []byte
+	var pinnedTotal uint64
+	for {
+		var header [24]byte
+		if _, err := io.ReadFull(p.conn, header[:]); err != nil {
+			p.abort("read request: %v", err)
+		}
+		frameBytes := binary.LittleEndian.Uint32(header[4:8])
+		offset := binary.LittleEndian.Uint64(header[8:16])
+		total := binary.LittleEndian.Uint64(header[16:])
+		if pinnedTotal == 0 {
+			pinnedTotal = total
+		}
+		if string(header[:4]) != "SV\x01\x01" || frameBytes <= 16 || frameBytes > 16384 ||
+			offset != uint64(len(body)) || total < offset+uint64(frameBytes-16) || total > teamTestMessageLimit {
+			p.abort("invalid frame header %x", header)
+		}
+		if total != pinnedTotal {
+			p.abort("changed frame total %d, want %d", total, pinnedTotal)
+		}
+		fragment := make([]byte, frameBytes-16)
+		if _, err := io.ReadFull(p.conn, fragment); err != nil {
+			p.abort("read request body: %v", err)
+		}
+		body = append(body, fragment...)
+		if uint64(len(body)) == total {
+			break
+		}
 	}
 	var received teamWire
 	if err := json.Unmarshal(body, &received); err != nil {

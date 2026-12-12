@@ -26,6 +26,14 @@ import (
 
 type Gate func(context.Context, func() error) error
 
+type privateSQLiteMode uint8
+
+const (
+	privateSQLiteCreateOrOpen privateSQLiteMode = iota
+	privateSQLiteCreate
+	privateSQLiteExisting
+)
+
 var ErrDeferredClose = errors.New("delivery database close deferred to process exit")
 
 type Store struct {
@@ -124,6 +132,95 @@ func ensureDirectory(path string) error {
 	return f.Sync()
 }
 
+func openPrivateSQLite(ctx context.Context, path string, mode privateSQLiteMode) (*sql.DB, *sql.Conn, error) {
+	return openPrivateSQLiteWithJournal(ctx, path, mode, true)
+}
+
+// openExistingPrivateSQLite opens an existing private database without
+// assigning its journal mode. Callers that require a particular persistent
+// mode must verify it on the returned connection before using the database.
+func openExistingPrivateSQLite(ctx context.Context, path string) (*sql.DB, *sql.Conn, error) {
+	return openPrivateSQLiteWithJournal(ctx, path, privateSQLiteExisting, false)
+}
+
+func openPrivateSQLiteWithJournal(ctx context.Context, path string, mode privateSQLiteMode, assignWAL bool) (*sql.DB, *sql.Conn, error) {
+	dir := filepath.Dir(path)
+	if mode == privateSQLiteExisting {
+		if err := private(dir, true); err != nil {
+			return nil, nil, err
+		}
+	} else {
+		if err := ensureDirectory(dir); err != nil {
+			return nil, nil, err
+		}
+		if err := private(dir, true); err != nil {
+			return nil, nil, err
+		}
+	}
+	if mode != privateSQLiteExisting {
+		flags := os.O_RDWR
+		if mode == privateSQLiteCreateOrOpen {
+			flags |= os.O_CREATE
+		} else if mode == privateSQLiteCreate {
+			flags |= os.O_CREATE | os.O_EXCL
+		}
+		f, err := os.OpenFile(path, flags, 0600)
+		if err != nil {
+			return nil, nil, err
+		}
+		err = f.Sync()
+		closeErr := f.Close()
+		if err != nil {
+			return nil, nil, err
+		}
+		if closeErr != nil {
+			return nil, nil, closeErr
+		}
+		d, err := os.Open(dir)
+		if err != nil {
+			return nil, nil, err
+		}
+		err = d.Sync()
+		if mode == privateSQLiteCreateOrOpen {
+			d.Close()
+		} else {
+			closeErr = d.Close()
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		if mode != privateSQLiteCreateOrOpen && closeErr != nil {
+			return nil, nil, closeErr
+		}
+	}
+	if err := private(path, false); err != nil {
+		return nil, nil, err
+	}
+	u := url.URL{Scheme: "file", Path: path}
+	options := ""
+	if mode != privateSQLiteCreateOrOpen {
+		options = "mode=rw&"
+	}
+	pragmas := "_pragma=busy_timeout(1000)&_pragma=synchronous(FULL)"
+	if assignWAL {
+		pragmas += "&_pragma=journal_mode(WAL)"
+	}
+	pool, err := sql.Open("sqlite", u.String()+"?"+options+pragmas)
+	if err != nil {
+		return nil, nil, err
+	}
+	pool.SetMaxOpenConns(1)
+	pool.SetMaxIdleConns(1)
+	pool.SetConnMaxLifetime(0)
+	pool.SetConnMaxIdleTime(0)
+	conn, err := pool.Conn(ctx)
+	if err != nil {
+		pool.Close()
+		return nil, nil, err
+	}
+	return pool, conn, nil
+}
+
 // Open initializes only this workspace's private queue. Inspect never calls it.
 func Open(ctx context.Context, root, workspace string, gate Gate) (*Store, error) {
 	if gate == nil || !filepath.IsAbs(root) || filepath.Clean(root) != root || !filepath.IsAbs(workspace) || filepath.Clean(workspace) != workspace {
@@ -132,49 +229,8 @@ func Open(ctx context.Context, root, workspace string, gate Gate) (*Store, error
 	stopCtx, stop := context.WithCancel(context.Background())
 	s := &Store{workspace: workspace, path: Path(root, workspace), gate: gate, stopCtx: stopCtx, stop: stop}
 	err := gate(ctx, func() error {
-		dir := filepath.Dir(s.path)
-		if err := ensureDirectory(dir); err != nil {
-			return err
-		}
-		if err := private(dir, true); err != nil {
-			return err
-		}
-		f, err := os.OpenFile(s.path, os.O_CREATE|os.O_RDWR, 0600)
+		pool, conn, err := openPrivateSQLite(ctx, s.path, privateSQLiteCreateOrOpen)
 		if err != nil {
-			return err
-		}
-		err = f.Sync()
-		closeErr := f.Close()
-		if err != nil {
-			return err
-		}
-		if closeErr != nil {
-			return closeErr
-		}
-		d, err := os.Open(dir)
-		if err != nil {
-			return err
-		}
-		err = d.Sync()
-		d.Close()
-		if err != nil {
-			return err
-		}
-		if err = private(s.path, false); err != nil {
-			return err
-		}
-		u := url.URL{Scheme: "file", Path: s.path}
-		pool, err := sql.Open("sqlite", u.String()+"?_pragma=busy_timeout(1000)&_pragma=synchronous(FULL)&_pragma=journal_mode(WAL)")
-		if err != nil {
-			return err
-		}
-		pool.SetMaxOpenConns(1)
-		pool.SetMaxIdleConns(1)
-		pool.SetConnMaxLifetime(0)
-		pool.SetConnMaxIdleTime(0)
-		conn, err := pool.Conn(ctx)
-		if err != nil {
-			pool.Close()
 			return err
 		}
 		s.pool, s.db = pool, conn

@@ -767,7 +767,7 @@ func (inv *retainedInventory) inspectStops() error {
 			intent, err := (stop.Store{Root: inv.UserStateRoot}).LoadRetainedEntry(ref.Conversation, name)
 			if err != nil || intent.Target.Execution != snajpagentInitialInputTarget(ref) ||
 				intent.Target.BindingRevision != fact.lead.Binding.Revision || intent.Target.Owner != fact.lead.Owner ||
-				intent.Target.OriginalRoot != fact.lead.Spec.Worker.WorkingDirectory {
+				intent.Target.OriginalRoot != fact.lead.Owner.SessionID {
 				return retainedInventoryUnsafe
 			}
 			inv.phases["stop-retained"] = true

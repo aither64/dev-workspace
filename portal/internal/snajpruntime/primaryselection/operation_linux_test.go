@@ -205,6 +205,150 @@ func providerCode(err error) string {
 	return ""
 }
 
+func (f *managedFixture) withPreflight(t *testing.T, preflight func(context.Context, Scope, Origin, string) error) string {
+	t.Helper()
+	root := filepath.Join(t.TempDir(), "authority")
+	if err := os.Mkdir(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, "transition.lock")
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	admit := f.Client.Admit
+	f.Client.Admit = func(ctx context.Context, id backend.Identity, access Access) (Admission, error) {
+		file, err := os.Open(path)
+		if err != nil {
+			return Admission{}, err
+		}
+		mode := unix.LOCK_SH
+		if access == Change {
+			mode = unix.LOCK_EX
+		}
+		if err := unix.Flock(int(file.Fd()), mode|unix.LOCK_NB); err != nil {
+			file.Close()
+			return Admission{}, err
+		}
+		runtime, err := session.LockRuntimeExclusiveContext(ctx, root, f.scope.Session.Slug)
+		if err != nil {
+			file.Close()
+			return Admission{}, err
+		}
+		a, err := admit(ctx, id, access)
+		if err != nil {
+			runtime.Close()
+			file.Close()
+			return Admission{}, err
+		}
+		release := a.Release
+		a.Release = func() {
+			release()
+			runtime.Close()
+			file.Close()
+		}
+		a.Preflight = preflight
+		return a, nil
+	}
+	return path
+}
+
+func TestManagedPrimaryFreshPreflight(t *testing.T) {
+	for _, name := range []string{"denied", "withdrawn", "canceled", "fresh"} {
+		t.Run(name, func(t *testing.T) {
+			f := newManagedFixture(t, "noop")
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			change := f.intent(t, browserID, nil, nil)
+			expected, err := originalLead(f.scope, f.live)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var requestID string
+			denied := errors.New("fixture preflight denied")
+			transition := f.withPreflight(t, func(ctx context.Context, scope Scope, origin Origin, id string) error {
+				if scope != f.scope || origin != expected || !hex32.MatchString(id) || requestID != "" ||
+					id == strings.ReplaceAll(change.OperationID, "-", "") {
+					t.Fatal("preflight lost the exact generated native request")
+				}
+				if _, err := f.Store.load(scope.Session.Workspace, change.OperationID); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("preflight ran after publication: %v", err)
+				}
+				requestID = id
+				switch name {
+				case "denied":
+					return denied
+				case "withdrawn":
+					f.denied = true
+				case "canceled":
+					cancel()
+				}
+				return nil
+			})
+			if name == "fresh" {
+				direct, err := os.Open(transition)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := unix.Flock(int(direct.Fd()), unix.LOCK_SH|unix.LOCK_NB); err != nil {
+					direct.Close()
+					t.Fatal(err)
+				}
+				got, err := f.ChangeWorkerProvider(ctx, f.id, change)
+				direct.Close()
+				if !errors.Is(err, unix.EWOULDBLOCK) || got.OperationID != "" || requestID != "" {
+					t.Fatalf("Change entered a competing shared publication: %+v, %v", got, err)
+				}
+				store := f.Store
+				firstSync := false
+				f.Store.syncDir = func(dir string) error {
+					if _, err := store.load(f.scope.Session.Workspace, change.OperationID); !firstSync && err == nil {
+						firstSync = true
+						probe, err := os.Open(transition)
+						if err != nil {
+							return err
+						}
+						defer probe.Close()
+						if err := unix.Flock(int(probe.Fd()), unix.LOCK_SH|unix.LOCK_NB); !errors.Is(err, unix.EWOULDBLOCK) {
+							return fmt.Errorf("provider first sync lost transition exclusion: %v", err)
+						}
+					}
+					return store.sync(dir)
+				}
+				t.Cleanup(func() {
+					if !firstSync {
+						t.Error("provider publication did not exercise transition exclusion")
+					}
+				})
+			}
+			result, err := f.ChangeWorkerProvider(ctx, f.id, change)
+			if requestID == "" {
+				t.Fatalf("fresh Change skipped preflight: %v", err)
+			}
+			if name == "fresh" {
+				saved, readErr := f.Store.load(f.scope.Session.Workspace, change.OperationID)
+				if err != nil || result.State != "completed" || readErr != nil || saved.Request.RequestID != requestID ||
+					fixtureFile(t, f.events) != "RS" {
+					t.Fatalf("fresh Change failed to use the admitted request: %+v, %v, %v", result, err, readErr)
+				}
+				got, err := f.ChangeWorkerProvider(ctx, f.id, change)
+				if err != nil || !reflect.DeepEqual(got, result) || fixtureFile(t, f.events) != "RS" {
+					t.Fatalf("terminal repeat crossed preflight or control: %+v, %v", got, err)
+				}
+				return
+			}
+			if providerCode(err) != "provider_unavailable" || result.OperationID != "" {
+				t.Fatalf("denied preflight returned an operation: %+v, %v", result, err)
+			}
+			if _, err := f.Store.load(f.scope.Session.Workspace, change.OperationID); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("denied preflight saved an issue: %v", err)
+			}
+			if _, err := os.Stat(f.events); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("denied preflight reached control: %v", err)
+			}
+		})
+	}
+}
+
 func TestManagedPrimaryExactIntentAndHistoricalResult(t *testing.T) {
 	f := newManagedFixture(t, "pending")
 	stateDir := userFixtureProviderState(t, f.Store.Root)
@@ -590,6 +734,14 @@ func TestManagedPrimaryPublicationUncertainty(t *testing.T) {
 		t.Run(strconv.FormatBool(terminalWrites), func(t *testing.T) {
 			f := newManagedFixture(t, "noop")
 			change := f.intent(t, browserID, nil, nil)
+			var requestID string
+			f.withPreflight(t, func(_ context.Context, _ Scope, _ Origin, id string) error {
+				if requestID != "" {
+					t.Fatal("retained recovery repeated the fresh claim check")
+				}
+				requestID = id
+				return nil
+			})
 			path, _ := f.Store.path(f.scope.Session.Workspace, browserID)
 			block := true
 			store := f.Store
@@ -602,6 +754,10 @@ func TestManagedPrimaryPublicationUncertainty(t *testing.T) {
 			}
 			if _, err := f.ChangeWorkerProvider(t.Context(), f.id, change); providerCode(err) != "provider_unavailable" {
 				t.Fatalf("uncertain publication appeared durable: %v", err)
+			}
+			saved, err := f.Store.load(f.scope.Session.Workspace, browserID)
+			if err != nil || requestID == "" || saved.Request.RequestID != requestID {
+				t.Fatalf("uncertain publication changed the original native ID: %+v, %v", saved, err)
 			}
 			if _, err := f.ReadWorkerProviderOperation(t.Context(), f.id, browserID); providerCode(err) != "provider_unavailable" {
 				t.Fatalf("read returned uncertain evidence: %v", err)

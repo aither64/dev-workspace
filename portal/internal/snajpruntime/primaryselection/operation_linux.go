@@ -93,12 +93,15 @@ type Catalog struct {
 // and Catalog only returns admitted source evidence. Check also keeps an opened
 // catalog witness authorized through issue. All run under these locks. Reading
 // saved terminal evidence does not require Live or Catalog.
+// In the private pairing the caller takes transition EX from the outset for
+// Change and supplies Preflight for the fresh native ID before the first save.
 type Admission struct {
-	Scope   Scope
-	Check   func(context.Context) error
-	Release func()
-	Live    func(context.Context) (LiveLead, error)
-	Catalog func(context.Context, ownerlaunch.Owner, sessionview.State) (Catalog, error)
+	Scope     Scope
+	Check     func(context.Context) error
+	Release   func()
+	Live      func(context.Context) (LiveLead, error)
+	Catalog   func(context.Context, ownerlaunch.Owner, sessionview.State) (Catalog, error)
+	Preflight func(ctx context.Context, scope Scope, origin Origin, requestID string) error
 }
 
 type Client struct {
@@ -385,6 +388,11 @@ func (c Client) ChangeWorkerProvider(ctx context.Context, id backend.Identity, c
 	record, err := s.issue(a.Scope, change)
 	if err != nil {
 		return backend.WorkerProviderOperation{}, err
+	}
+	if a.Preflight != nil {
+		if err := a.Preflight(ctx, a.Scope, record.Origin, record.Request.RequestID); err != nil {
+			return backend.WorkerProviderOperation{}, unavailable(err)
+		}
 	}
 	if err := a.check(ctx); err != nil {
 		return backend.WorkerProviderOperation{}, unavailable(err)
