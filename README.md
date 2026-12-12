@@ -117,6 +117,25 @@ contract.
 output into a complete runtime package. `lib.mkPackage` uses it for the bundled
 Codex; other consumers can use the same helper for their system command.
 
+`lib.mkPackageWithSnajpagent nativePackage { inherit pkgs; }` assembles a managed
+portal. It takes the selected native derivation as its first argument and the
+same argument set as `lib.mkPackage` as its second. To replace the former
+generic `snajpagent-candidate` export, define a package output in the consumer's
+flake using this factory.
+
+Pin a tested native revision in the consumer lock and assert that
+`nativePackage.sourceRevision` matches it before calling the factory. The
+package smoke checks the bundled executable link, supervisor marker,
+rejection of a missing launch request, and local `--auth-dir` login status.
+Verify every managed interface the consumer needs, including private history
+and terminal attachment, on the pinned native package.
+
+If `portal` names the dev-workspace input, setting
+`portal.inputs.snajpagent.follows = "native"` also selects the standalone
+`portal.packages.${system}.snajpagent` in that consumer graph. The stock
+`.#snajpagent` still uses the upstream pin. Use `lib.mkPackage` to assemble the
+ordinary portal without a bundled snajpagent.
+
 A workspace declares its portal identity and optional providers in
 `.dev-workspace.json`:
 

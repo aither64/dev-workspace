@@ -117,6 +117,44 @@ class DevSessionTest < Minitest::Test
     end
   end
 
+  def test_managed_new_reservation_fences_its_slug_and_allows_unrelated_start
+    with_workspace do |workspace|
+      slug = '2026-10-03-managed'
+      destination = '2026-10-03-clear-destination'
+      out = StringIO.new
+      runner = runner_for(workspace, tmux: ManagedTmux.new(destination, workspace:), out:)
+      runner.ensure_tracking_files(destination)
+      runner.send(:ensure_portal_manifest, destination, tracking_only: true)
+      record, pending = preparation_reservation_fixture(runner, workspace, slug, version: 4)
+      record.delete('handoff')
+      record.merge!(
+        'phase' => 'reserving', 'base' => 'managed', 'namingOutcome' => 'custom', 'attempt' => 1,
+        'snapshotDigest' => 'a' * 64, 'startedAt' => '2026-10-03T00:00:00Z', 'updatedAt' => '2026-10-03T00:00:00Z',
+        'snapshot' => { 'goal' => 'text', 'input' => { 'backend' => 'snajpagent', 'attachments' => [], 'uploadScope' => '',
+          'date' => '2026-10-03', 'customName' => 'managed', 'provider' => 'fixture-gateway', 'rawPrompt' => 'text',
+          'team' => { 'present' => false, 'value' => '' }, 'catalog' => { 'present' => false, 'value' => '' },
+          'model' => { 'present' => true, 'value' => 'fixture' }, 'effort' => { 'present' => true, 'value' => 'low' } } },
+        'managed' => { 'hostStateRoot' => '/fixture/state', 'package' => '/fixture/app', 'profile' => 'codex-lb',
+          'workspaceName' => 'example', 'operationId' => '9' * 32,
+          'identity' => { 'backendContract' => 1, 'configDigest' => 'e' * 64, 'sessionIncarnation' => 'a' * 64, 'leadIncarnation' => 'b' * 64,
+            'hostInstanceId' => '11111111-1111-4111-8111-111111111111', 'hostRequestId' => '22222222-2222-4222-8222-222222222222',
+            'workerRequestId' => '33333333-3333-4333-8333-333333333333' } }
+      )
+      path = File.join(pending, "#{record.fetch('requestId')}.json")
+      File.write(path, JSON.generate(record))
+      runner.start(destination, as_is: true, new: false, attach: false, run_codex: false)
+      assert_includes(out.string, "session: #{destination}\n")
+      error = assert_raises(DevSession::Error) do
+        runner.send(:guard_portal_preparation_reservation!, slug, { 'receipt_id' => record.fetch('receiptId') })
+      end
+      assert_match(/reserved by an accepted managed portal request/, error.message)
+      refute_path_exists(File.join(workspace, 'work', slug))
+      File.write(path, JSON.generate(record.merge('phase' => 'unknown')))
+      error = assert_raises(DevSession::Error) { runner.send(:guard_portal_preparation_reservation!, destination, nil) }
+      assert_equal('invalid portal session preparation identity', error.message)
+    end
+  end
+
   def test_preparation_reservation_ignores_completed_mappings_but_bounds_unfinished_scan
     with_workspace do |workspace|
       runner = runner_for(workspace)

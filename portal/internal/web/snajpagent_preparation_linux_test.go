@@ -1,0 +1,417 @@
+package web
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+)
+
+const managedTestRequestID = "88888888-8888-4888-8888-888888888888"
+
+func managedNewFixture(t *testing.T) (*Server, preparationInput, snajpagentNewRuntime) {
+	t.Helper()
+	s, _, _, _ := snajpagentCompositionFixture(t)
+	return s, managedNewFixtureInput("managed"), managedNewFixtureRuntime(s.config.PackageRoot, filepath.Join(t.TempDir(), "runtime"))
+}
+
+func managedNewFixtureInput(name string) preparationInput {
+	return preparationInput{
+		Backend: snajpagentNewBackend, Provider: "fixture-gateway", Model: preparationValue{true, "fixture-model"},
+		Effort: preparationValue{true, "low"}, RawPrompt: "  testing a private initial request  ",
+		Date: "2026-12-11", CustomName: name, Attachments: []string{},
+	}
+}
+
+func managedNewFixtureRuntime(app, state string) snajpagentNewRuntime {
+	return snajpagentNewRuntime{
+		AppStorePath: app, HostStateRoot: state,
+		Provider: providerconfig.Config{GatewayBaseURL: "http://127.0.0.1:41234/v1", GatewayKeyFile: filepath.Join(state, "fixture-key"),
+			Primary: providerconfig.Selection{Profile: providerconfig.Gateway, Model: providerconfig.Model{ID: "fixture-model", Effort: "low"}}},
+		managedPolicy: func(context.Context, snajpagentCreationReceipt) error { return nil },
+	}
+}
+
+func TestManagedNewReservationAndPassiveAdoption(t *testing.T) {
+	s, input, runtime := managedNewFixture(t)
+	ctx := t.Context()
+	for _, invalid := range []string{"policy", "automatic goals", "attachments", "slash", "provider", "registry"} {
+		t.Run(invalid, func(t *testing.T) {
+			rejected, candidate := input, runtime
+			switch invalid {
+			case "policy":
+				candidate.managedPolicy = func(context.Context, snajpagentCreationReceipt) error { return errors.New("no positive policy") }
+			case "automatic goals":
+				value := true
+				rejected.AutomaticGoals = &value
+			case "attachments":
+				rejected.Attachments = []string{"99999999-9999-4999-8999-999999999999"}
+			case "slash":
+				rejected.RawPrompt = "  /quit"
+			case "provider":
+				rejected.Effort.Value = "unsupported"
+			case "registry":
+				old := s.config.CheckWorkspaceRegistration
+				s.config.CheckWorkspaceRegistration = func(context.Context, string, string) error { return errors.New("unregistered") }
+				defer func() { s.config.CheckWorkspaceRegistration = old }()
+			}
+			if _, grant, err := s.handoffManagedNew(ctx, managedTestRequestID, rejected, candidate); err == nil || grant != nil {
+				t.Fatalf("unsupported request admitted: %v, %v", grant, err)
+			}
+			if _, err := os.Stat(s.preparationDirectory(false)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("unsupported input wrote a reservation: %v", err)
+			}
+		})
+	}
+	record, grant, err := s.handoffManagedNew(ctx, managedTestRequestID, input, runtime)
+	if err != nil || grant == nil || record.State != "handed_off" {
+		t.Fatalf("original handoff = %s, %v, %v", record.State, grant, err)
+	}
+	if _, ok := s.preparationStatus(record.RequestID); ok {
+		t.Fatal("private preparation appeared in ordinary status")
+	}
+	if occupied, err := s.destinationOccupiedLocked(record.Slug, ""); err != nil || !occupied {
+		t.Fatalf("schema-6 receipt did not fence the destination: %v, %v", occupied, err)
+	}
+	if _, err := os.Stat(runtime.HostStateRoot); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("handoff launched or provisioned before driver: %v", err)
+	}
+	receipt := record.managedReceipt()
+	created, err := os.ReadFile(s.creationPath(record.Slug))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Recreate the saved checkpoint immediately before the handoff advance.
+	record.State, record.Phase = "running", "reserving"
+	if err := s.savePreparation(record); err != nil {
+		t.Fatal(err)
+	}
+	config := s.config
+	s.Close()
+	s = reopenManagedNewServer(t, config)
+	before, err := os.ReadFile(s.preparationPath(record.RequestID, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, err := s.inspectManagedNew(ctx, record.RequestID, record.ReceiptID, runtime)
+	if err != nil || status.State != "paused" {
+		t.Fatalf("passive incomplete handoff = %+v, %v", status, err)
+	}
+	assertManagedNewFile(t, s.preparationPath(record.RequestID, false), before)
+	adopted, newGrant, err := s.handoffManagedNew(ctx, record.RequestID, input, runtime)
+	if err != nil || newGrant != nil || adopted.State != "handed_off" || !adopted.managedReceipt().sameRequest(receipt) {
+		t.Fatalf("adoption = %s, %v, %v", adopted.State, newGrant, err)
+	}
+	assertManagedNewFile(t, s.creationPath(record.Slug), created)
+	off := false
+	input.AutomaticGoals = &off
+	if _, _, err := s.handoffManagedNew(ctx, record.RequestID, input, runtime); !errors.Is(err, sessionlaunch.ErrConflict) {
+		t.Fatalf("omitted and explicit off were conflated: %v", err)
+	}
+}
+
+func TestManagedNewColdReservationWithoutReceiptStaysHeld(t *testing.T) {
+	s, input, runtime := managedNewFixture(t)
+	record, _, err := s.handoffManagedNew(t.Context(), managedTestRequestID, input, runtime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record.State, record.Phase = "running", "reserving"
+	if err := s.savePreparation(record); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(s.creationPath(record.Slug)); err != nil {
+		t.Fatal(err)
+	}
+	path := s.preparationPath(record.RequestID, false)
+	expected, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := s.config
+	s.Close()
+	s = reopenManagedNewServer(t, config)
+	if _, grant, err := s.handoffManagedNew(t.Context(), record.RequestID, input, runtime); grant != nil || !errors.Is(err, sessionlaunch.ErrHeld) {
+		t.Fatalf("cold reserved-only replay = %v, %v", grant, err)
+	}
+	assertManagedNewFile(t, path, expected)
+	for _, absent := range []string{s.creationPath(record.Slug), runtime.HostStateRoot} {
+		if _, err := os.Stat(absent); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("retry wrote %s: %v", absent, err)
+		}
+	}
+	if _, err := s.installCreationLocked(creationRequest{Kind: "new", Slug: record.Slug}, "", "", false); err == nil ||
+		!strings.Contains(err.Error(), "accepted request") {
+		t.Fatalf("ordinary direct install bypassed same-process reservation: %v", err)
+	}
+	config.EnableInternalSnajpagentCreation = false
+	if candidate, err := New(config); err == nil {
+		candidate.Close()
+		t.Fatal("disabled startup accepted managed schema 4")
+	}
+	assertManagedNewFile(t, path, expected)
+}
+
+func reopenManagedNewServer(t *testing.T, config Config) *Server {
+	t.Helper()
+	s, err := New(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+	return s
+}
+
+func assertManagedNewFile(t *testing.T, path string, expected []byte) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(data, expected) {
+		t.Fatalf("record changed at %s: %v", path, err)
+	}
+}
+
+func TestManagedNewPrivateWorkerAndHistoricalReplay(t *testing.T) {
+	s, input, runtime := managedNewFixture(t)
+	worker := newSnajpagentCompositionPeer()
+	runtime.host = worker
+	ctx := t.Context()
+	child := filepath.Join(s.config.PackageRoot, "libexec", "workspace-portal", "dev-session")
+	if err := os.MkdirAll(filepath.Dir(child), 0700); err != nil {
+		t.Fatal(err)
+	}
+	source, err := filepath.Abs("../../../libexec/dev-session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SNAJPAGENT_MANAGED_TEST_RUBY", source)
+	trackingLog := filepath.Join(t.TempDir(), "tracking-log")
+	t.Setenv("SNAJPAGENT_MANAGED_TRACKING_LOG", trackingLog)
+	if err := os.WriteFile(child, []byte("#!/bin/sh\nprintf 'tracking\\n' >> \"$SNAJPAGENT_MANAGED_TRACKING_LOG\"\nexec ruby \"$SNAJPAGENT_MANAGED_TEST_RUBY\" \"$@\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	registrationCount := 0
+	runtime.PackageRoot = func(_ context.Context, root, app string, register bool) error {
+		if !register {
+			return nil
+		}
+		registrationCount++
+		return os.Symlink(app, root)
+	}
+	done := make(chan error, 1)
+	var accepted snajpagentCreationReceipt
+	runtime.verifyOwner = func(_ context.Context, dotdir, _ string, owner ownerlaunch.Owner) error {
+		if owner != worker.owner {
+			return sessionlaunch.ErrConflict
+		}
+		directory := filepath.Join(dotdir, "sessions", owner.SessionID)
+		if _, err := os.Stat(directory); err == nil {
+			return nil
+		}
+		if err := os.MkdirAll(directory, 0700); err != nil {
+			return err
+		}
+		record, err := s.readManagedPreparation(managedTestRequestID)
+		if err != nil {
+			return err
+		}
+		accepted = record.managedReceipt()
+		operation := accepted.Request.InitialInput.OperationID
+		startSnajpagentNewRuntimePeer(t, directory, done, func(w *initialInputWirePeer, index int) error {
+			if err := w.hello(owner.SessionID, owner.InstanceID); err != nil {
+				return err
+			}
+			final := initialInputFrame{"type": "result", "id": operation, "status": "committed", "seq": 25, "event": "input_received", "draft_cleared": 0}
+			switch index {
+			case 0:
+				if err := w.exchange(initialInputFrame{"type": "reserve"}, initialInputFrame{"type": "reserved", "generation": 7}); err != nil {
+					return err
+				}
+				if err := w.exchange(initialInputFrame{"type": "commit", "generation": 7}, initialInputFrame{"type": "bound", "generation": 7, "unrouted_drafts": true}); err != nil {
+					return err
+				}
+				return w.exchange(initialInputFrame{"type": "submit", "generation": 7, "id": operation, "text": strings.TrimSpace(input.RawPrompt)}, final)
+			case 1:
+				return w.exchange(initialInputFrame{"type": "receipt", "id": operation}, initialInputFrame{"type": "result", "id": operation, "status": "unknown"})
+			case 2:
+				return w.exchange(initialInputFrame{"type": "receipt", "id": operation}, final)
+			default:
+				return fmt.Errorf("unexpected native connection %d", index)
+			}
+		})
+		return nil
+	}
+	status, err := s.executeManagedNew(ctx, managedTestRequestID, input, runtime)
+	if !errors.Is(err, sessionlaunch.ErrHeld) || status.State != "paused" || status.ReceiptID != accepted.ReceiptID {
+		t.Fatalf("unproved original input = %+v, %v", status, err)
+	}
+	status, err = s.executeManagedNew(ctx, managedTestRequestID, input, runtime)
+	if err != nil || status.State != "ready" || status.ReceiptID != accepted.ReceiptID ||
+		worker.started != 1 || worker.workersStarted != 1 || registrationCount != 1 {
+		t.Fatalf("private operation = %+v, %v; host=%d worker=%d registration=%d", status, err, worker.started, worker.workersStarted, registrationCount)
+	}
+	awaitInitialInputPeer(t, done)
+	records := map[string][]byte{}
+	for _, path := range []string{trackingLog, s.preparationPath(managedTestRequestID, false), s.creationPath(status.Slug)} {
+		records[path], err = os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	config := s.config
+	s.Close()
+	s = reopenManagedNewServer(t, config)
+	runtime.verifyOwner = func(context.Context, string, string, ownerlaunch.Owner) error {
+		t.Fatal("historical replay contacted the owner")
+		return sessionlaunch.ErrHeld
+	}
+	runtime.PackageRoot = nil
+	if replay, err := s.executeManagedNew(ctx, managedTestRequestID, input, runtime); err != nil || replay != status {
+		t.Fatalf("historical replay = %+v, %v", replay, err)
+	}
+	for path, data := range records {
+		assertManagedNewFile(t, path, data)
+	}
+}
+
+type managedNewProcessFixture struct {
+	Workspace, Authority, Profile, UserState, Transition, App, Runtime, Name, Request string
+	Registration, Socket, DevSession                                                  string
+}
+
+func TestManagedNewReservationAcrossProcesses(t *testing.T) {
+	for _, race := range []string{"same request different slug", "different request same slug"} {
+		t.Run(race, func(t *testing.T) {
+			s, input, runtime := managedNewFixture(t)
+			executable, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			fixture := managedNewProcessFixture{
+				Workspace: s.config.Workspace, Authority: s.config.AuthorityDir, Profile: s.config.HostProfile,
+				UserState: s.config.UserStateRoot, Transition: s.config.TransitionLock, App: runtime.AppStorePath,
+				Runtime: runtime.HostStateRoot, Name: input.CustomName, Request: managedTestRequestID,
+				Registration: s.config.RegistrationMarker, Socket: s.config.CodexSocket, DevSession: s.config.DevSession,
+			}
+			start := func(in managedNewProcessFixture) (*exec.Cmd, io.WriteCloser, *bufio.Scanner) {
+				t.Helper()
+				data, err := json.Marshal(in)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+				t.Cleanup(cancel)
+				cmd := exec.CommandContext(ctx, executable, "-test.run=^TestManagedNewReservationProcess$")
+				cmd.Env = append(os.Environ(), "SNAJP_MANAGED_NEW_TEST_PROCESS="+string(data))
+				cmd.Stderr = os.Stderr
+				gate, err := cmd.StdinPipe()
+				if err != nil {
+					t.Fatal(err)
+				}
+				out, err := cmd.StdoutPipe()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := cmd.Start(); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					if cmd.ProcessState == nil {
+						_ = cmd.Process.Kill()
+						_ = cmd.Wait()
+					}
+				})
+				return cmd, gate, bufio.NewScanner(out)
+			}
+			read := func(scanner *bufio.Scanner, want string) {
+				t.Helper()
+				if !scanner.Scan() || scanner.Text() != want {
+					t.Fatalf("child got %q, wanted %q", scanner.Text(), want)
+				}
+			}
+			first, firstGate, firstOut := start(fixture)
+			read(firstOut, "before publish")
+			if race == "same request different slug" {
+				fixture.Name = "other"
+			} else {
+				fixture.Request = "99999999-9999-4999-8999-999999999999"
+			}
+			second, secondGate, secondOut := start(fixture)
+			if race == "same request different slug" {
+				read(secondOut, "before publish")
+			} else {
+				read(secondOut, "held")
+			}
+			if err := firstGate.Close(); err != nil {
+				t.Fatal(err)
+			}
+			read(firstOut, "won")
+			if err := first.Wait(); err != nil {
+				t.Fatal(err)
+			}
+			if race == "same request different slug" {
+				if err := secondGate.Close(); err != nil {
+					t.Fatal(err)
+				}
+				read(secondOut, "held")
+			}
+			if err := second.Wait(); err != nil {
+				t.Fatal(err)
+			}
+			pending, err := os.ReadDir(s.preparationDirectory(false))
+			if err != nil || len(pending) != 1 {
+				t.Fatalf("exclusive publication yielded %d reservations: %v", len(pending), err)
+			}
+			receipts, err := os.ReadDir(s.creationDirectory())
+			if err != nil || len(receipts) != 1 {
+				t.Fatalf("exclusive publication yielded %d receipts: %v", len(receipts), err)
+			}
+		})
+	}
+}
+
+func TestManagedNewReservationProcess(t *testing.T) {
+	data := os.Getenv("SNAJP_MANAGED_NEW_TEST_PROCESS")
+	if data == "" {
+		t.Skip("subprocess fixture")
+	}
+	var f managedNewProcessFixture
+	if err := json.Unmarshal([]byte(data), &f); err != nil {
+		t.Fatal(err)
+	}
+	s := reopenManagedNewServer(t, Config{
+		Workspace: f.Workspace, WorkspaceName: "example", BaseURL: "https://workspace.example.test",
+		AuthorityDir: f.Authority, TransitionLock: f.Transition, UserStateRoot: f.UserState, PackageRoot: f.App, HostProfile: f.Profile,
+		RegistrationMarker: f.Registration, CodexSocket: f.Socket, DevSession: f.DevSession,
+		Logger: log.New(io.Discard, "", 0), EnableInternalSnajpagentCreation: true,
+		CheckWorkspaceRegistration: func(context.Context, string, string) error { return nil },
+	})
+	runtime := managedNewFixtureRuntime(f.App, f.Runtime)
+	runtime.managedPolicy = func(context.Context, snajpagentCreationReceipt) error {
+		fmt.Println("before publish")
+		_, err := io.Copy(io.Discard, os.Stdin)
+		return err
+	}
+	_, grant, err := s.handoffManagedNew(t.Context(), f.Request, managedNewFixtureInput(f.Name), runtime)
+	if err != nil && grant == nil {
+		fmt.Println("held")
+		return
+	}
+	if err != nil || grant == nil {
+		t.Fatalf("unexpected child result: %v, %v", grant, err)
+	}
+	fmt.Println("won")
+}
