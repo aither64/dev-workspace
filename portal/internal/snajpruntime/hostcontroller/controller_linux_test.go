@@ -5,12 +5,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/aither64/dev-workspace/portal/internal/session"
+	"golang.org/x/sys/unix"
 
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 )
@@ -356,5 +360,165 @@ func TestReadinessRequiresAuthenticatedExactSupervisor(t *testing.T) {
 				t.Fatalf("accepted inexact supervisor readiness: %v", err)
 			}
 		})
+	}
+}
+
+// The fixture holds the same caller-owned lock order through synchronous calls.
+func holdStartFixtureLocks(t *testing.T, slug string) (*os.File, func() error, func()) {
+	t.Helper()
+	root := t.TempDir()
+	path := filepath.Join(root, "transition.lock")
+	transition, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = transition.Close() })
+	if err := unix.Flock(int(transition.Fd()), unix.LOCK_SH|unix.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	writer, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = writer.Close() })
+	authority := filepath.Join(root, "authority")
+	if err := os.Mkdir(authority, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	creation, err := session.LockCreation(authority, slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = creation.Close() })
+	runtime, err := session.LockRuntimeExclusive(authority, slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = runtime.Close() })
+	check := func() error {
+		if err := unix.Flock(int(writer.Fd()), unix.LOCK_EX|unix.LOCK_NB); !errors.Is(err, unix.EWOULDBLOCK) {
+			return fmt.Errorf("transition EX was not excluded: %v", err)
+		}
+		for _, take := range []func(string, string) (*session.RuntimeLock, error){session.LockCreation, session.LockRuntimeExclusive} {
+			lock, err := take(authority, slug)
+			if lock != nil {
+				_ = lock.Close()
+			}
+			if !errors.Is(err, unix.EWOULDBLOCK) {
+				return fmt.Errorf("destination EX was not excluded: %v", err)
+			}
+		}
+		return nil
+	}
+	release := func() {
+		_ = runtime.Close()
+		_ = creation.Close()
+		_ = transition.Close()
+	}
+	return writer, check, release
+}
+
+func TestBoundHostStartRechecksAtHelperRunner(t *testing.T) {
+	c, d, _ := testLayout(t)
+	ref := testPrepare(t, c, d)
+	if bound, err := c.WithStartAdmission(nil); !errors.Is(err, ErrIdentity) || bound != nil {
+		t.Fatalf("nil admission returned a bound controller: %v", err)
+	}
+	writer, checkLocks, release := holdStartFixtureLocks(t, d.Slug)
+	admissionDenied := errors.New("fixture admission withdrawn")
+	run := HostObservation{InvocationRef: invocation(ref), Outcome: Running, MainPID: 42}
+	stopped := HostObservation{InvocationRef: invocation(ref), Outcome: Stopped}
+	var calls []string
+	var checkCount int
+	var permit, loseReply bool
+	c.run = func(_ context.Context, helper string, args []string) ([]byte, int, error) {
+		calls = append(calls, args[0])
+		switch args[0] {
+		case "start":
+			if helper != c.helper || !reflect.DeepEqual(args, []string{"start", "--instance", ref.InstanceID,
+				"--request", ref.RequestID, "--digest", ref.Digest}) {
+				t.Fatalf("changed helper scope: %s %v", helper, args)
+			}
+			if err := checkLocks(); err != nil {
+				t.Fatal(err)
+			}
+			if loseReply {
+				return nil, -1, io.ErrUnexpectedEOF
+			}
+		case "stop":
+			return wire(t, stopped), 0, nil
+		}
+		return wire(t, run), 0, nil
+	}
+	bound, err := c.WithStartAdmission(func(ctx context.Context) error {
+		checkCount++
+		if _, ok := ctx.Deadline(); !ok {
+			t.Fatal("runner admission lacks the helper budget")
+		}
+		if !permit {
+			return admissionDenied
+		}
+		return checkLocks()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale := ref
+	stale.Digest = strings.Repeat("b", 64)
+	if _, err := bound.Start(t.Context(), d, stale, nil); !errors.Is(err, ErrIdentity) || checkCount != 0 {
+		t.Fatalf("runner admission ran before exact request validation: %v", err)
+	}
+	if _, err := bound.Start(t.Context(), d, ref, nil); !errors.Is(err, admissionDenied) || len(calls) != 0 || checkCount != 1 {
+		t.Fatalf("denied helper was invoked: calls=%v checks=%d err=%v", calls, checkCount, err)
+	}
+	if _, err := bound.Stop(t.Context(), invocation(ref)); err != nil || checkCount != 1 ||
+		!reflect.DeepEqual(calls, []string{"inspect", "stop"}) {
+		t.Fatalf("Start guard altered Inspect or Stop: calls=%v checks=%d err=%v", calls, checkCount, err)
+	}
+	permit = true
+	if got, err := bound.Start(t.Context(), d, ref, nil); err != nil || got != run || checkCount != 2 {
+		t.Fatalf("admitted helper result: %+v, checks=%d, %v", got, checkCount, err)
+	}
+	loseReply = true
+	if _, err := bound.Start(t.Context(), d, ref, nil); !errors.Is(err, ErrUnavailable) || checkCount != 3 {
+		t.Fatalf("lost helper reply became known: %v", err)
+	}
+	if !reflect.DeepEqual(calls, []string{"inspect", "stop", "start", "start"}) || c.admitStart != nil {
+		t.Fatalf("helper was retried or the original controller changed: %v", calls)
+	}
+	release()
+	if err := unix.Flock(int(writer.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		t.Fatalf("writer did not acquire EX after dispatch release: %v", err)
+	}
+	// Reverse order: the writer has EX before a new caller takes SH.
+	transition, err := os.OpenFile(writer.Name(), os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer transition.Close()
+	if err := unix.Flock(int(transition.Fd()), unix.LOCK_SH|unix.LOCK_NB); !errors.Is(err, unix.EWOULDBLOCK) {
+		t.Fatalf("dispatch acquired SH ahead of the writer: %v", err)
+	}
+	permit = false
+	if err := unix.Flock(int(writer.Fd()), unix.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Flock(int(transition.Fd()), unix.LOCK_SH|unix.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	authority := filepath.Join(filepath.Dir(writer.Name()), "authority")
+	creation, err := session.LockCreation(authority, d.Slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer creation.Close()
+	runtime, err := session.LockRuntimeExclusive(authority, d.Slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer runtime.Close()
+	if _, err := bound.Start(t.Context(), d, ref, nil); !errors.Is(err, admissionDenied) ||
+		len(calls) != 4 || checkCount != 4 {
+		t.Fatalf("earlier withdrawal reached the helper: calls=%v checks=%d err=%v", calls, checkCount, err)
 	}
 }

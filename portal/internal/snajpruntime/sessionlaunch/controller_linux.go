@@ -69,6 +69,10 @@ type Controller struct {
 	Admit    session.SnajpagentBindingAdmission
 	Host     Host
 	Worker   Worker
+
+	// Installed managed New sets this from trusted composition. Continue
+	// then requires one installed host controller for both ports.
+	RequireInstalledStartAdmission bool
 }
 
 type Phase string
@@ -186,6 +190,13 @@ func (c *Controller) Continue(ctx context.Context, spec Spec) (result Progress, 
 	if err := c.admission(ctx, spec); err != nil {
 		return Progress{}, err
 	}
+	if c.RequireInstalledStartAdmission {
+		bound, err := c.bindInstalledStartAdmission(spec)
+		if err != nil {
+			return Progress{}, err
+		}
+		c = bound
+	}
 	record, err := c.load(spec)
 	if errors.Is(err, os.ErrNotExist) {
 		record, err = c.begin(spec)
@@ -217,6 +228,23 @@ func (c *Controller) Continue(ctx context.Context, spec Spec) (result Progress, 
 		binding = updated.Binding()
 	}
 	return Progress{}, nil
+}
+
+func (c *Controller) bindInstalledStartAdmission(spec Spec) (*Controller, error) {
+	host, hostOK := c.Host.(*hostcontroller.Controller)
+	worker, workerOK := c.Worker.(*hostcontroller.Controller)
+	if !hostOK || !workerOK || host == nil || host != worker {
+		return nil, ErrHeld
+	}
+	bound, err := host.WithStartAdmission(func(ctx context.Context) error {
+		return c.admission(ctx, spec)
+	})
+	if err != nil {
+		return nil, err
+	}
+	attempt := *c
+	attempt.Host, attempt.Worker = bound, bound
+	return &attempt, nil
 }
 
 // PublishReady is the explicit ready boundary. It accepts a verifier for the
@@ -307,6 +335,9 @@ func (c *Controller) continueHost(ctx context.Context, record *continuation) (ho
 		}); err != nil {
 			return fresh, supervisor.Observation{}, err
 		}
+		if err := c.admission(ctx, s); err != nil {
+			return fresh, supervisor.Observation{}, err
+		}
 		fresh, err = c.Host.Start(ctx, s.Descriptor, ref, nil)
 	} else {
 		if err := c.Host.ValidateRequest(s.Descriptor, *record.Host); err != nil {
@@ -327,6 +358,9 @@ func (c *Controller) continueHost(ctx context.Context, record *continuation) (ho
 		return fresh, supervisor.Observation{}, ErrConflict
 	}
 	if record.Phase == HostIssued {
+		if err := c.admission(ctx, s); err != nil {
+			return fresh, supervisor.Observation{}, err
+		}
 		if err := c.checkpoint(record, func(next *continuation) {
 			next.Phase, next.Running = HostRunning, &fresh
 		}); err != nil {
@@ -345,6 +379,9 @@ func (c *Controller) continueHost(ctx context.Context, record *continuation) (ho
 		return fresh, ready, ErrConflict
 	}
 	if record.Phase == HostRunning {
+		if err := c.admission(ctx, s); err != nil {
+			return fresh, ready, err
+		}
 		err = c.checkpoint(record, func(next *continuation) {
 			next.Phase, next.Supervisor = HostReady, &ready
 		})
@@ -375,6 +412,9 @@ func (c *Controller) continueLead(ctx context.Context, record *continuation, fre
 		}); err != nil {
 			return ownerlaunch.Owner{}, err
 		}
+		if err := c.admission(ctx, s); err != nil {
+			return ownerlaunch.Owner{}, err
+		}
 		op = supervisor.WorkerWireStart
 	}
 	reply, err := c.Worker.ExchangeWorker(ctx, fresh, ready, s.WorkspaceUID, op, *record.Worker)
@@ -395,6 +435,9 @@ func (c *Controller) continueLead(ctx context.Context, record *continuation, fre
 		return ownerlaunch.Owner{}, ErrConflict
 	}
 	if record.Phase == WorkerIssued {
+		if err := c.admission(ctx, s); err != nil {
+			return ownerlaunch.Owner{}, err
+		}
 		err = c.checkpoint(record, func(next *continuation) {
 			next.Phase, next.Owner = LeadProved, &owner
 		})
