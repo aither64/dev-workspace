@@ -6,6 +6,63 @@ require_relative '../support/live_switch_policy_two'
 require_relative '../support/live_switch_policy_three'
 
 class WorkspaceHostTest < Minitest::Test
+  def test_maintenance_worker_proves_forced_and_partial_source_stops_before_validation
+    %i[fresh forced_return gap partial].each do |scenario|
+      with_source_checkpoint_worker(scenario) do |host, operation, events, sources|
+        original = JSON.parse(JSON.generate(operation.fetch('preparation')))
+        host.send(:maintenance_worker_command, [operation.fetch('operationId')])
+        assert_equal(scenario == :fresh || scenario == :forced_return ? 'complete' : 'cancelled', operation.fetch('phase'))
+        assert(operation.fetch('sourcesStopped'))
+        assert_equal(original, operation.fetch('preparation'))
+        stopped = events.select { |event| event.is_a?(Array) && event.first == :service_stop }.map(&:last)
+        assert_equal(sources.select { |_, initially_live| initially_live }.keys, stopped)
+        assert_operator(events.index(:source_checkpoint), :<, events.index(:activation_intent))
+        if %i[gap partial].include?(scenario)
+          assert_operator(events.index(:source_checkpoint), :<, events.index(:full_validation))
+          assert_includes(events, [:activation_package, operation.fetch('sourcePackage')])
+          assert_equal('source-recovered', operation.fetch('outcome'))
+        end
+      end
+    end
+  end
+
+  def test_maintenance_worker_source_proof_refusal_retains_hold_and_retries_only_original
+    with_source_checkpoint_worker(:partial, refuse: true) do |host, operation, events, _sources|
+      original = JSON.parse(JSON.generate(operation.fetch('preparation')))
+      error = assert_raises(DevWorkspaceHost::Error) { host.send(:maintenance_worker_command, [operation.fetch('operationId')]) }
+      assert_includes(error.message, 'source proof uncertain')
+      refute(operation.fetch('sourcesStopped', false))
+      assert_equal('recovery-required', operation.fetch('phase'))
+      assert_empty(events & %i[activation_intent profile continuation terminals_restored writers_restored])
+      assert_equal(original, operation.fetch('preparation'))
+      operation['fixtureRefusal'] = false
+      host.send(:maintenance_worker_command, [operation.fetch('operationId')])
+      assert_equal('source-recovered', operation.fetch('outcome'))
+      assert_equal(1, events.count { |event| event.is_a?(Array) && event.first == :service_stop })
+    end
+  end
+
+  def test_maintenance_worker_recovery_does_not_repeat_a_stop_that_lost_its_checkpoint
+    with_source_checkpoint_worker(:partial) do |host, operation, events, _sources|
+      control = host.method(:maintenance_control)
+      fail_checkpoint = true
+      host.define_singleton_method(:maintenance_control) do |request, **options|
+        if request.fetch('action') == 'sources-stopped' && fail_checkpoint
+          fail_checkpoint = false
+          raise DevWorkspaceHost::Error, 'worker lost before stop checkpoint'
+        end
+        control.call(request, **options)
+      end
+      assert_raises(DevWorkspaceHost::Error) { host.send(:maintenance_worker_command, [operation.fetch('operationId')]) }
+      assert_equal(1, events.count { |event| event.is_a?(Array) && event.first == :service_stop })
+      refute(operation.fetch('sourcesStopped', false))
+      refute_includes(events, :activation_intent)
+      host.send(:maintenance_worker_command, [operation.fetch('operationId')])
+      assert_equal(1, events.count { |event| event.is_a?(Array) && event.first == :service_stop })
+      assert_equal('source-recovered', operation.fetch('outcome'))
+    end
+  end
+
   def test_maintenance_activation_starts_granted_native_before_target_claim_check
     with_maintenance_worker do |host, operation, _events|
       host.instance_variable_set(:@maintenance_operation, operation.fetch('operationId'))
@@ -1179,6 +1236,7 @@ class WorkspaceHostTest < Minitest::Test
             raise DevWorkspaceHost::Error, 'owned service stop failed' if argv[0, 3] == ['systemctl', '--user', 'stop']
             original.call(*argv)
           end
+          host.define_singleton_method(:maintenance_verify_source_exit!) { |_| raise DevWorkspaceHost::Error, 'stop outcome unproved' }
         elsif fault == :shutdown
           host.define_singleton_method(:maintenance_verify_source_exit!) { |_| raise DevWorkspaceHost::Error, 'source processes remain' }
         else
@@ -1194,6 +1252,68 @@ class WorkspaceHostTest < Minitest::Test
   end
 
   private
+
+  def with_source_checkpoint_worker(scenario, refuse: false)
+    recovered = %i[gap partial].include?(scenario)
+    with_maintenance_worker(source_recovered: recovered) do |host, operation, events|
+      sources = {operation.fetch('services').first.fetch('unit') => !recovered}
+      if scenario == :partial
+        second = operation.fetch('services').first.merge('unit' => 'workspace-codex@second.service')
+        operation.fetch('services') << second
+        sources[second.fetch('unit')] = true
+      end
+      live = sources.dup
+      operation['cutoverIntent'] = recovered
+      operation['fixtureRefusal'] = refuse
+      if recovered
+        target = make_package(File.dirname(operation.fetch('sourcePackage')), 'unselected-target')
+        operation.fetch('preparation')['candidatePackage'] = target
+        operation['candidatePackage'] = target
+      end
+      control = host.method(:maintenance_control)
+      host.define_singleton_method(:maintenance_control) do |request, **options|
+        if request.fetch('action') == 'source-current' && request['unit']
+          raise DevWorkspaceHost::Error, 'source proof uncertain' if operation['fixtureRefusal']
+          raise 'source classification before stop admission' unless operation.fetch('cutoverIntent')
+          unit = request.fetch('unit')
+          raise 'foreign source service' unless live.key?(unit)
+          events << [:source_proof, unit]
+          {'status' => live.fetch(unit) ? 'source-current' : 'source-stopped'}
+        else
+          result = control.call(request, **options)
+          events << :source_checkpoint if request.fetch('action') == 'sources-stopped'
+          result
+        end
+      end
+      validate = host.method(:validate_candidate_preparation!)
+      host.define_singleton_method(:validate_candidate_preparation!) do |candidate, **options|
+        if recovered && !operation.fetch('sourcesStopped', false)
+          raise DevWorkspaceHost::Error, 'validation consulted absent native before stop checkpoint'
+        end
+        events << :full_validation
+        validate.call(candidate, **options)
+      end
+      host.singleton_class.remove_method(:maintenance_verify_source_exit!)
+      host.define_singleton_method(:capture!) { |*argv| raise "unexpected native query: #{argv.inspect}" }
+      system = host.method(:system!)
+      host.define_singleton_method(:system!) do |*argv|
+        if argv[0, 3] == ['systemctl', '--user', 'stop'] && live.key?(argv[3])
+          raise 'stopped source was stopped again' unless live.fetch(argv[3])
+          events << [:service_stop, argv[3]]
+          live[argv[3]] = false
+          raise DevWorkspaceHost::Error, 'systemd stop returned failure after forced exit' if scenario == :forced_return
+        else
+          system.call(*argv)
+        end
+      end
+      activate = host.method(:activate_candidate)
+      host.define_singleton_method(:activate_candidate) do |candidate, **options|
+        events << [:activation_package, candidate]
+        activate.call(candidate, **options)
+      end
+      yield host, operation, events, sources
+    end
+  end
 
   def with_maintenance_switch_polling(snapshots, services)
     with_maintenance_transition_host do |host, paths, _|
@@ -1474,6 +1594,7 @@ class WorkspaceHostTest < Minitest::Test
           operation['drainedPortals'] = request.fetch('operation').fetch('drainedPortals')
           {'status' => 'draining-writers'}
         when 'source-current'
+          events << :source_current
           {'status' => 'source-current'}
         when 'stop-intent'
           raise 'native stop outside exclusion' unless excluded

@@ -544,6 +544,18 @@ func (m maintenanceControl) worker(ctx context.Context, r maintenance.Request) (
 	}
 	switch r.Action {
 	case "source-current":
+		if r.Unit != "" {
+			if !o.CutoverIntent {
+				return maintenance.Response{}, errors.New("source stop not owned")
+			}
+			for _, source := range o.Services {
+				if source.Unit == r.Unit {
+					status, err := m.sourceStopState(ctx, source)
+					return maintenance.Response{Schema: 1, Status: status}, err
+				}
+			}
+			return maintenance.Response{}, errors.New("source service is not captured")
+		}
 		for _, s := range o.Services {
 			process, err := processIdentity(s.PID)
 			if o.CutoverIntent && errors.Is(err, os.ErrNotExist) {
@@ -671,12 +683,12 @@ func (m maintenanceControl) worker(ctx context.Context, r maintenance.Request) (
 				return errors.New("source stop not owned")
 			}
 			for _, s := range current.Services {
-				process, err := processIdentity(s.PID)
-				if err == nil && process == s.ProcessIdentity {
-					return errors.New("owned source process remains")
-				}
-				if err != nil && !errors.Is(err, os.ErrNotExist) {
+				status, err := m.sourceStopState(ctx, s)
+				if err != nil {
 					return err
+				}
+				if status != "source-stopped" {
+					return errors.New("owned source process remains")
 				}
 			}
 			current.SourcesStopped = true

@@ -866,6 +866,12 @@ module DevWorkspaceHost
             unless operation.fetch('cutoverIntent', false) || prepared.fetch('profileToken') == profile_link_token
               raise Error, 'maintenance source profile changed; retain operation for recovery'
             end
+            # A stop can finish before its checkpoint is saved. Recover that
+            # boundary before validation needs the deliberately stopped native
+            # service; a restarted pre-activation worker still targets source.
+            if operation.fetch('cutoverIntent', false) && !operation.fetch('sourcesStopped', false)
+              maintenance_stop_sources!(operation)
+            end
             validate_candidate_preparation!(prepared.fetch('candidatePackage'), prepared:)
             unless operation.fetch('cutoverIntent', false)
               # Persist the restoration set before a stop can lose its reply.
@@ -884,16 +890,7 @@ module DevWorkspaceHost
             end
             operation = maintenance_control({'action' => 'inspect', 'operationId' => identity}).fetch('operation')
             unless operation.fetch('sourcesStopped', false)
-              maintenance_control({'action' => 'source-current', 'operationId' => identity})
-              operation.fetch('services').each do |source|
-                state = portal_service_state(source.fetch('unit'))
-                unless [0, source.fetch('pid')].include?(state.fetch('MainPID').to_i)
-                  raise Error, 'source unit was replaced; preserve the owning recovery'
-                end
-                system! 'systemctl', '--user', 'stop', source.fetch('unit')
-              end
-              maintenance_verify_source_exit!(operation)
-              maintenance_control({'action' => 'sources-stopped', 'operationId' => identity})
+              maintenance_stop_sources!(operation)
             end
               @maintenance_drained = true
               maintenance_control({'action' => 'activation-intent', 'operationId' => identity,
@@ -940,11 +937,31 @@ module DevWorkspaceHost
 
     def maintenance_verify_source_exit!(operation)
       operation.fetch('services').each do |source|
-        state = capture!('systemctl', '--user', 'show', source.fetch('unit'), '--property=ActiveState,MainPID,ControlPID,Result').lines.to_h { |line| line.strip.split('=', 2) }
-        unless state['ActiveState'] == 'inactive' && state['MainPID'] == '0' && state['ControlPID'] == '0' && state['Result'] == 'success'
+        response = maintenance_control({'action' => 'source-current', 'operationId' => operation.fetch('operationId'),
+                                        'unit' => source.fetch('unit')})
+        unless response.fetch('status') == 'source-stopped'
           raise Error, 'owned source shutdown failed or processes remain; recover the same operation'
         end
       end
+    end
+
+    def maintenance_stop_sources!(operation)
+      identity = operation.fetch('operationId')
+      operation.fetch('services').each do |source|
+        response = maintenance_control({'action' => 'source-current', 'operationId' => identity, 'unit' => source.fetch('unit')})
+        next if response.fetch('status') == 'source-stopped'
+        raise Error, 'owned source stop is not admitted' unless response.fetch('status') == 'source-current'
+
+        begin
+          system! 'systemctl', '--user', 'stop', source.fetch('unit')
+        rescue Error
+          # A command failure is only reconcilable by the complete, exact
+          # terminal proof. Never infer success from the stop return alone.
+          maintenance_verify_source_exit!(operation.merge('services' => [source]))
+        end
+      end
+      maintenance_verify_source_exit!(operation)
+      maintenance_control({'action' => 'sources-stopped', 'operationId' => identity})
     end
 
     def maintenance_terminal_sessions(operation)

@@ -216,8 +216,16 @@ idle result.
 
 After the pause, application writers drain and managed clients quiesce. The
 worker stops its captured native services through ordinary systemd shutdown,
-using the existing 150-second service-stop bound. Stop or cleanup failure keeps
-the operation in recovery and sends no resume commands. Shutdown is not a
+using the existing 150-second service-stop bound. A timeout ending in systemd's
+SIGKILL can count as a completed stop only when the current saved ready launch
+attempt matches the captured process, native executable, socket epoch and unit
+invocation on the same boot. Fresh observations must show `failed/failed`,
+`Result=timeout`, `ExecMainCode=2`, `ExecMainStatus=9`, zero main/control PIDs,
+no pending job, no surviving process or recursive cgroup member and no socket
+listener. A failed stop command is reconciled only by this complete exit proof
+or the ordinary successful-stop proof. Missing or changed evidence, other exit
+results and cleanup failures keep the operation in recovery and send no resume
+commands. The ready launch attempt remains unchanged. Shutdown is not a
 transactional rollback of commands or external effects.
 
 After source shutdown, claim checks verify the saved session incarnation, held
@@ -282,6 +290,11 @@ activation succeeds.
 Activation failure preserves the normal pending target and forward recovery.
 Before target activation was admitted, the existing worker recovery can restore
 the recorded source instead; the outcome reports that the update was not applied.
+If shutdown finished before its `sources-stopped` checkpoint was saved, recovery
+proves already-stopped services and stops only the captured originals still
+running. It finishes that checkpoint before candidate validation needs the
+native service. A restarted worker still compensates to the saved predecessor
+under the same operation; proving shutdown does not authorize choosing the target.
 
 Source recovery keeps the original coordination attempt, prepared artifact and
 claim. Validation requires their operation, candidate and current source token

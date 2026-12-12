@@ -24,6 +24,7 @@ import (
 type startupUnitState struct {
 	Invocation, Active, Sub, Job, Cgroup, Result string
 	PID, ControlPID                              int
+	ExecMainCode, ExecMainStatus                 int
 }
 
 func (m maintenanceControl) clientForSocket(socket string) *codex.Client {
@@ -92,7 +93,7 @@ func startupTarget(o *maintenance.Operation, grant maintenance.StartupGrant) (wo
 }
 
 func readStartupUnit(ctx context.Context, unit string) (startupUnitState, error) {
-	b, e := exec.CommandContext(ctx, "systemctl", "--user", "show", unit, "--property=InvocationID,ActiveState,SubState,MainPID,ControlPID,Job,ControlGroup,Result").Output()
+	b, e := exec.CommandContext(ctx, "systemctl", "--user", "show", unit, "--property=InvocationID,ActiveState,SubState,MainPID,ControlPID,Job,ControlGroup,Result,ExecMainCode,ExecMainStatus").Output()
 	if e != nil {
 		return startupUnitState{}, e
 	}
@@ -103,7 +104,7 @@ func readStartupUnit(ctx context.Context, unit string) (startupUnitState, error)
 			values[pair[0]] = pair[1]
 		}
 	}
-	for _, key := range []string{"InvocationID", "ActiveState", "SubState", "MainPID", "ControlPID", "Job", "ControlGroup", "Result"} {
+	for _, key := range []string{"InvocationID", "ActiveState", "SubState", "MainPID", "ControlPID", "Job", "ControlGroup", "Result", "ExecMainCode", "ExecMainStatus"} {
 		if _, ok := values[key]; !ok {
 			return startupUnitState{}, errors.New("incomplete startup unit observation")
 		}
@@ -116,7 +117,15 @@ func readStartupUnit(ctx context.Context, unit string) (startupUnitState, error)
 	if e != nil {
 		return startupUnitState{}, e
 	}
-	return startupUnitState{Invocation: values["InvocationID"], Active: values["ActiveState"], Sub: values["SubState"], Job: values["Job"], Cgroup: values["ControlGroup"], Result: values["Result"], PID: pid, ControlPID: control}, nil
+	code, e := strconv.Atoi(values["ExecMainCode"])
+	if e != nil {
+		return startupUnitState{}, e
+	}
+	status, e := strconv.Atoi(values["ExecMainStatus"])
+	if e != nil {
+		return startupUnitState{}, e
+	}
+	return startupUnitState{Invocation: values["InvocationID"], Active: values["ActiveState"], Sub: values["SubState"], Job: values["Job"], Cgroup: values["ControlGroup"], Result: values["Result"], PID: pid, ControlPID: control, ExecMainCode: code, ExecMainStatus: status}, nil
 }
 func processCgroup(pid int) (string, error) {
 	b, e := os.ReadFile(fmt.Sprintf("/proc/%d/cgroup", pid))

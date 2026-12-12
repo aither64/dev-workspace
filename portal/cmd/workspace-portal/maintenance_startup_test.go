@@ -529,7 +529,7 @@ func (f *startupRegistrationTest) writeRegistry() {
 
 func (f *startupRegistrationTest) writeUnit(unit, active, invocation string, pid int, group string) {
 	f.t.Helper()
-	data := fmt.Sprintf("InvocationID=%s\nActiveState=%s\nSubState=running\nMainPID=%d\nControlPID=0\nJob=\nControlGroup=%s\nResult=success\n", invocation, active, pid, group)
+	data := fmt.Sprintf("InvocationID=%s\nActiveState=%s\nSubState=running\nMainPID=%d\nControlPID=0\nJob=\nControlGroup=%s\nResult=success\nExecMainCode=0\nExecMainStatus=0\n", invocation, active, pid, group)
 	if err := os.WriteFile(filepath.Join(f.root, "units", unit), []byte(data), 0600); err != nil {
 		f.t.Fatal(err)
 	}
