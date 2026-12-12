@@ -69,6 +69,11 @@ func TestNativeConfigParsing(t *testing.T) {
 			if out, err := status(false); err != nil || out != expected {
 				t.Fatalf("native login status = %q, error %v", out, err)
 			}
+			config.GatewayExactTokenCountOff = true
+			if out, err := status(false); err != nil || out != expected {
+				t.Fatalf("native login status with gateway token count off = %q, error %v", out, err)
+			}
+			config.GatewayExactTokenCountOff = false
 			out, err := status(true)
 			if target.name == "master" {
 				if err == nil || !strings.Contains(out, "invalid configuration at line") {
