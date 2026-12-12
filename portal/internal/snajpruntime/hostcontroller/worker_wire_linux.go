@@ -110,7 +110,11 @@ func (c *Controller) exchangeWorker(ctx context.Context, fresh HostObservation, 
 	if err := c.VerifyReady(ready.Descriptor, fresh, ready, peer, workspaceUID); err != nil {
 		return supervisor.WorkerWireReply{}, err
 	}
-	if err := ctx.Err(); err != nil {
+	if request.Version == supervisor.WorkerWireVersion && request.Operation == supervisor.WorkerWireStart {
+		if err := c.checkStartAdmission(ctx); err != nil {
+			return supervisor.WorkerWireReply{}, err
+		}
+	} else if err := ctx.Err(); err != nil {
 		return supervisor.WorkerWireReply{}, err
 	}
 

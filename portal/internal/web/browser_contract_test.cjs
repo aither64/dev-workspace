@@ -24,6 +24,7 @@ const {
   createLifecycleTargetState, lifecycleOperationMatches, lifecyclePresentation, lifecycleRecoveryAction, sessionTabFromHash, sessionTabFromLocation,
   configureDurableAttemptStore, creationDraftCatalogRecovery, creationSubmitEligible, effortSelectionForModelRefresh, loadCreationDraft, planSessionCreationSettings, planSessionDraftKey,
   renderCollaborationModes, storeCreationDraft, creationCLICommand, createPiConversationScope,
+  createProtectedLeadClient, mountProtectedLeadConversation,
 } = require("./static/app.js");
 
 assert.equal(creationCLICommand({name:"feature", team:"delegated", model:"gpt-6-sol", effort:"xhigh"}),
@@ -254,6 +255,143 @@ if (!conversationModulePath) throw new Error("browser contract test requires the
 (async () => {
 await require("./preparation_browser_contract_test.cjs")();
 const conversationAssets = await import(pathToFileURL(conversationModulePath).href);
+// Keep the protected shell on its single same-origin read using the pinned
+// history and synchronization modules. Timers are driven explicitly.
+{
+  class Element extends EventTarget {
+    constructor() {
+      super();
+      this.ownerDocument = page;
+      this.dataset = {};
+      this.childNodes = [];
+      this.classList = {toggle() {}};
+      this.attributes = new Map();
+    }
+    get firstChild() { return this.childNodes[0] ?? null; }
+    get textContent() { return this.childNodes.map(node => node.textContent).join(""); }
+    set textContent(value) { this.replaceChildren(...(value ? [{nodeType: 3, textContent: value}] : [])); }
+    append(...nodes) {
+      for (const node of nodes) {
+        if (node.parentNode) node.parentNode.childNodes = node.parentNode.childNodes.filter(child => child !== node);
+        node.parentNode = this;
+        this.childNodes.push(node);
+      }
+    }
+    replaceChildren(...nodes) {
+      for (const child of this.childNodes) child.parentNode = null;
+      this.childNodes = [];
+      this.append(...nodes);
+    }
+    setAttribute(name, value) { this.attributes.set(name, value); }
+  }
+  const navigations = [];
+  const browser = Object.assign(new EventTarget(), {location: {replace: path => navigations.push(path)}});
+  const page = Object.assign(new EventTarget(), {hidden: false});
+  const entries = new Element(), notice = new Element();
+  page.createElement = () => new Element();
+  page.getElementById = id => ({"transcript-entries": entries, "conversation-connection": notice})[id];
+  const body = {dataset: {session: "original-lead", conversationScope: "a".repeat(64)}};
+  let sync, reads = 0, retries = 0, mode = "ready", started, finish;
+  const sharedAssets = {...conversationAssets,
+    createTranscriptCopyButton: () => new Element(),
+    createConversationSync: options => {
+      sync = conversationAssets.createConversationSync({...options,
+        EventSource: class { constructor() { assert.fail("protected shell opened an event stream"); } },
+        policy: {warningMs: 0}, setTimeout: () => 1, clearTimeout() {},
+      });
+      const retry = sync.retry;
+      sync.retry = () => { retries++; return retry(); };
+      return sync;
+    },
+  };
+  const pageResult = {threadId: "exact-owner", status: "idle", hasOlder: false, olderCursor: null,
+    entries: [
+      {itemId: "event/4/input_received", kind: "userMessage", text: "prompt [masked]"},
+      {itemId: "b".repeat(32)+"/0", kind: "agentMessage", text: "answer [masked]", html: "<img src=private>"},
+    ]};
+  const request = async (path, options) => {
+    reads++;
+    assert.equal(path, "/codex/conversations/original-lead/thread/page");
+    assert.equal(options.headers["X-Workspace-Conversation-Scope"], "a".repeat(64));
+    assert.equal(options.mode, "same-origin");
+    assert.equal(options.redirect, "error");
+    assert.equal(options.cache, "no-store");
+    if (mode === "revoked") throw Object.assign(new Error("revoked"), {status: 404, code: "conversation_scope_retired"});
+    if (mode === "busy") throw Object.assign(new Error("busy"), {status: 404});
+    if (mode === "older") return {...pageResult, hasOlder: true, olderCursor: "unused"};
+    if (mode === "waiting") {
+      started(options.signal);
+      await new Promise(resolve => { finish = resolve; });
+    }
+    return pageResult;
+  };
+  const oldNode = globalThis.Node;
+  globalThis.Node = {TEXT_NODE: 3};
+  try {
+    mountProtectedLeadConversation({body, page, browser, assets: sharedAssets, request});
+    assert.equal(await sync.refresh(), true);
+    assert.deepEqual(entries.childNodes.map(row => row.textContent), ["prompt [masked]", "answer [masked]"]);
+    const first = entries.childNodes[0];
+    assert.equal(await sync.refresh(), true);
+    assert.equal(entries.childNodes[0], first);
+
+    const client = createProtectedLeadClient({slug: body.dataset.session, scope: body.dataset.conversationScope, request});
+    assert.throws(() => client.threadPage({cursor: "older"}), /unavailable/);
+    assert.throws(() => client.thread(), /unavailable/);
+    assert.equal(reads, 2);
+
+    mode = "older";
+    assert.equal(await sync.refresh(), false);
+    assert.equal(entries.textContent, "");
+    mode = "ready";
+    assert.equal(await sync.refresh(), true);
+
+    mode = "waiting";
+    const began = new Promise(resolve => { started = resolve; });
+    const inFlight = sync.refresh();
+    const signal = await began;
+    browser.dispatchEvent(new Event("pagehide"));
+    assert.equal(signal.aborted, true);
+    finish();
+    assert.equal(await inFlight, false);
+    assert.equal(entries.textContent, "");
+    sync.destroy();
+
+    mode = "ready";
+    mountProtectedLeadConversation({body, page, browser, assets: sharedAssets, request});
+    assert.equal(await sync.refresh(), true);
+    assert.equal(entries.childNodes.length, 2);
+    const busyReads = reads;
+    mode = "busy";
+    assert.equal(await sync.refresh(), false);
+    assert.equal(reads, busyReads + 1, "legacy fallback must fail locally");
+    assert.equal(entries.textContent, "");
+    notice.childNodes.at(-1).dispatchEvent(new Event("click"));
+    assert.equal(retries, 1, "a transient failure must retry the same scope");
+    assert.deepEqual(navigations, []);
+    const busyRetry = notice.childNodes.at(-1);
+    mode = "revoked";
+    assert.equal(await sync.refresh(), false);
+    assert.equal(reads, busyReads + 2, "retired scope used an unexpected fallback request");
+    assert.equal(entries.textContent, "");
+    assert.deepEqual(navigations, [], "retirement must not navigate automatically");
+    const retiredReads = reads;
+    assert.equal(await sync.refresh(), false);
+    assert.equal(reads, retiredReads, "retirement must stop reads using the dead token");
+    const retry = notice.childNodes.at(-1);
+    assert.equal(retry.textContent, "Retry now");
+    assert.notEqual(retry, busyRetry, "retirement must replace the visible busy Retry");
+    retry.dispatchEvent(new Event("click"));
+    retry.dispatchEvent(new Event("click"));
+    assert.deepEqual(navigations, ["/original-lead/"]);
+    sync.destroy();
+
+    const before = reads;
+    mountProtectedLeadConversation({body, page, browser, assets: {...sharedAssets, readTranscriptPage: undefined}, request});
+    assert.match(entries.textContent, /Conversation backend is unavailable/);
+    assert.equal(reads, before);
+  } finally { globalThis.Node = oldNode; }
+}
 // Host-normalized runtime inputs keep their native identity and copy text while
 // the shipped shared consumer places the typed presentation in Activity.
 {

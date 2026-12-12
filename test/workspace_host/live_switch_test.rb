@@ -89,7 +89,8 @@ class WorkspaceHostTest < Minitest::Test
       activate = DevWorkspaceHost::Host.instance_method(:activate_installed)
       host.define_singleton_method(:activate_installed) { |command| activate.bind_call(self, command) }
       activated = []
-      host.define_singleton_method(:system_env!) do |environment, command, *argv|
+      host.define_singleton_method(:system_env!) do |environment, command, *argv, pass_fds:|
+        raise 'transition lock was not transferred' unless pass_fds.map { |fd| fd.fileno.to_s } == [environment.fetch('DEV_WORKSPACE_TRANSITION_LOCK_FD')]
         raise 'unexpected target entry' unless command == File.join(candidate, 'bin/workspace-host') && argv == ['_activate']
         previous = @env
         @env = environment
@@ -557,7 +558,14 @@ class WorkspaceHostTest < Minitest::Test
       assert_includes host.instance_variable_get(:@err).string, 'pending record'
       assert File.symlink?(history)
 
-      host.send(:write_pending_codex_update, host.candidate, host.send(:active_codex), [])
+      assert_raises(DevWorkspaceHost::Error) do
+        host.send(:write_pending_codex_update, host.candidate, host.send(:active_codex), [])
+      end
+      assert_equal('{"schema":1,"schema":1}', File.binread(pending))
+      # Model separately recovered bytes. The publisher preserves an
+      # ambiguous existing target, and collection remains passive.
+      target = host.send(:pending_codex_target, host.candidate, host.send(:active_codex), [])
+      WorkspaceCoordination.atomic(pending, target)
       out = host.instance_variable_get(:@out)
       out.truncate(0)
       out.rewind
@@ -566,7 +574,7 @@ class WorkspaceHostTest < Minitest::Test
       assert result['preserved'].any? { |item| item['reason'].include?('Codex transition is pending') }
       assert File.symlink?(history)
 
-      host.send(:clear_pending_codex_update)
+      File.unlink(pending)
       out.truncate(0)
       out.rewind
       assert_equal 0, host.run('workspace-host', %w[coordination gc --apply --json])
@@ -603,27 +611,70 @@ class WorkspaceHostTest < Minitest::Test
     end
   end
 
-  def test_interleaved_switch_completion_cannot_clear_or_restore_new_generation
+  def with_interleaved_workspace_switches
     with_transition_host do |host, paths|
-      assert_equal 0, host.run('workspace-host', ['switch', '--source', paths[:source]])
-      original = host.method(:wait_for_codex_sockets)
-      nested = false
-      second = make_package(paths[:root], 'package-two')
-      third = make_package(paths[:root], 'package-three')
+      source = paths.fetch(:source)
+      assert_equal(0, host.run('workspace-host', ['switch', '--source', source]))
+      second = make_package(paths.fetch(:root), 'package-two')
+      third = make_package(paths.fetch(:root), 'package-three')
       host.candidate = second
+      wait = host.method(:wait_for_codex_sockets)
+      intercepted = false
+      callback = proc { yield host, source, second, third }
       host.define_singleton_method(:wait_for_codex_sockets) do
-        unless nested
-          nested = true
-          self.candidate = third
-          raise 'nested switch failed' unless run('workspace-host', ['switch', '--source', paths[:source]]) == 0
-          send(:write_pending_codex_update, third, send(:active_codex), send(:registration_plans, package: third))
+        unless intercepted || @inventory_transition
+          intercepted = true
+          callback.call
         end
-        original.call
+        wait.call
       end
-      assert_equal 1, host.run('workspace-host', ['switch', '--source', paths[:source]])
-      assert_equal third, File.realpath(host.instance_variable_get(:@profile))
-      assert_equal third, host.send(:pending_codex_update)['package_root']
-      assert_match(/superseded/, host.instance_variable_get(:@err).string)
+      yield host, source, second, third, :run
+    end
+  end
+
+  def test_interleaved_switch_waits_for_pending_owner_then_retries_successfully
+    with_interleaved_workspace_switches do |host, source, second, third, phase|
+      profile = host.instance_variable_get(:@profile)
+      if phase == :run
+        assert_equal(0, host.run('workspace-host', ['switch', '--source', source]), host.instance_variable_get(:@err).string)
+        assert_equal(second, File.realpath(profile))
+        assert_nil(host.send(:pending_codex_update))
+        assert_equal(0, host.run('workspace-host', ['switch', '--source', source]), host.instance_variable_get(:@err).string)
+        assert_equal(third, File.realpath(profile))
+        assert_nil(host.send(:pending_codex_update))
+      else
+        host.candidate = third
+        path = host.send(:pending_codex_file)
+        pending = [File.stat(path).ino, File.binread(path)]
+        root = host.send(:active_codex)
+        before = host.events.length
+        assert_equal(1, host.run('workspace-host', ['switch', '--source', source]))
+        assert_includes(host.instance_variable_get(:@err).string, 'A workspace activation is already handling Codex reconciliation.')
+        assert_equal(second, File.realpath(profile))
+        assert_equal(root, host.send(:active_codex))
+        assert_equal(pending, [File.stat(path).ino, File.binread(path)])
+        refute(host.events.drop(before).any? { |event| %i[configured sessions_quiesced sessions_restored consumers_restarted profile_set].include?(event.first) })
+      end
+    end
+  end
+
+  def test_interleaved_switch_completion_cannot_clear_or_restore_new_generation
+    with_interleaved_workspace_switches do |host, source, _, third, phase|
+      profile = host.instance_variable_get(:@profile)
+      if phase == :run
+        assert_equal(1, host.run('workspace-host', ['switch', '--source', source]))
+        assert_equal(third, File.realpath(profile))
+        assert_equal(third, host.send(:pending_codex_update)['package_root'])
+        assert_match(/superseded/, host.instance_variable_get(:@err).string)
+        refute(host.events.any? { |event| event.first == :sessions_restored })
+      else
+        # An external selection still invalidates the first owner's ability
+        # to finish. Simulate it independently of supported publisher entry.
+        host.events.clear
+        host.send(:system!, 'nix-env', '--profile', profile, '--set', third)
+        target = host.send(:pending_codex_target, third, host.send(:active_codex), host.send(:registration_plans, package: third))
+        WorkspaceCoordination.atomic(host.send(:pending_codex_file), target)
+      end
     end
   end
 

@@ -272,7 +272,370 @@ class WorkspaceHostTest < Minitest::Test
   end
 
   def test_session_backend_snajpagent_refuses_before_transition_effects
-    assert_session_backend_refuses_before_transition_effects('snajpagent', 'unsupported or invalid session backend binding')
+    with_transition_host do |host, paths|
+      fixture = make_package(paths.fetch(:root), 'inventory-reader')
+      host.executing_package = fixture
+      write_snajpagent_inventory_fixture(fixture, '{"version":1,"disposition":"unknown","phases":[],"reason":"unverified"}')
+      workspace = host.send(:registry).entries.first.fetch('root')
+      binding = session_backend_binding_fixture(workspace)
+      binding['backend'] = 'snajpagent'
+      directory = WorkspaceSessionBackends.binding_directory(host.instance_variable_get(:@state), workspace)
+      FileUtils.mkdir_p(directory, mode: 0700)
+      path = File.join(directory, 'example.json')
+      bytes = JSON.generate(binding)
+      File.write(path, bytes, perm: 0600)
+
+      error = assert_raises(DevWorkspaceHost::Error) { host.send(:prepare_profile, ['--source', paths.fetch(:source)]) }
+      assert_equal('Cannot switch workspace packages because the retained snajpagent state could not be verified.', error.message)
+      assert_equal(bytes, File.binread(path))
+      refute(File.exist?(host.instance_variable_get(:@profile)))
+      refute_includes(host.events, [:sessions_quiesced])
+      refute_includes(host.events, [:configured])
+    end
+  end
+
+  def test_snajpagent_inventory_rechecks_exclusive_before_profile_effects
+    with_transition_host do |host, paths|
+      fixture = make_package(paths.fetch(:root), 'inventory-reader')
+      host.executing_package = fixture
+      events = File.join(paths.fetch(:root), 'inventory-calls')
+      reply = '{"version":1,"disposition":"absent","phases":[]}'
+      write_snajpagent_inventory_fixture(fixture, reply, events:)
+      prepared = host.send(:prepare_profile, ['--source', paths.fetch(:source)])
+      assert_equal(["shared
+"], File.readlines(events))
+
+      reply = '{"version":1,"disposition":"retained","phases":["preparation-reserving"],"reason":"retained"}'
+      write_snajpagent_inventory_fixture(fixture, reply, events:)
+      error = assert_raises(DevWorkspaceHost::Error) do
+        host.send(:with_transition_lock) { host.send(:validate_candidate_preparation!, host.candidate, prepared:) }
+      end
+      assert_equal('Cannot switch workspace packages while snajpagent session data is retained.', error.message)
+      assert_equal(["shared
+", "exclusive
+"], File.readlines(events))
+      refute(host.events.any? { |event| %i[configured sessions_quiesced profile_set].include?(event.first) })
+    end
+  end
+
+  def test_snajpagent_inventory_ordinary_switch_and_exact_candidate
+    [false, true].each do |from_candidate|
+      with_transition_host do |host, paths|
+        initial = make_package(paths.fetch(:root), 'inventory-source')
+        profile = host.instance_variable_get(:@profile)
+        FileUtils.mkdir_p(File.dirname(profile), mode: 0700)
+        File.symlink(initial, profile)
+        host.executing_package = host.candidate if from_candidate
+        args = ['switch', '--source', paths.fetch(:source)]
+        args << '--from-candidate' if from_candidate
+        assert_equal(0, host.run('workspace-host', args), host.instance_variable_get(:@err).string)
+        assert_equal(host.candidate, File.realpath(profile))
+        assert(host.events.any? { |event| event.first == :profile_set })
+      end
+    end
+  end
+
+  def test_snajpagent_inventory_refuses_old_or_malformed_reader
+    with_transition_host do |host, paths|
+      fixture = make_package(paths.fetch(:root), 'inventory-reader', empty_pi_state_root: host.instance_variable_get(:@state))
+      host.executing_package = fixture
+      error = assert_raises(DevWorkspaceHost::Error) { host.send(:prepare_profile, ['--source', paths.fetch(:source)]) }
+      assert_equal('Cannot switch workspace packages because the retained snajpagent state could not be verified.', error.message)
+      write_snajpagent_inventory_fixture(fixture, '{"version":1,"version":1,"disposition":"absent","phases":[]}')
+      assert_raises(DevWorkspaceHost::Error) { host.send(:prepare_profile, ['--source', paths.fetch(:source)]) }
+      refute(host.events.any? { |event| %i[configured sessions_quiesced profile_set].include?(event.first) })
+    end
+  end
+
+  def test_snajpagent_inventory_first_candidate_hop_and_restart_refusal
+    [false, true].each do |restart|
+      with_transition_host do |host, paths|
+        initial = make_package(paths.fetch(:root), 'inventory-pre-fd-source')
+        contract = File.join(initial, 'share/workspace-portal/runtime-contract.json')
+        File.write(contract, JSON.generate(JSON.parse(File.read(contract)).reject { |key, _| key == 'activationTransitionFD' }))
+        profile = host.instance_variable_get(:@profile)
+        FileUtils.mkdir_p(File.dirname(profile), mode: 0700)
+        File.symlink(initial, profile)
+        host.executing_package = host.candidate
+        same_codex = paths.fetch(:system_codex)
+        host.instance_variable_get(:@env)['DEV_WORKSPACES_SYSTEM_CODEX'] = same_codex
+        host.define_singleton_method(:active_codex) { same_codex }
+        host.send(:registration_plans, package: initial).each do |entry, plan|
+          host.send(:write_registration_marker, entry, same_codex, plan)
+        end
+        host.define_singleton_method(:codex_restart_required?) { |_, _, **| restart }
+        host.define_singleton_method(:coordination_check_codex) { |*| raise 'first hop used predecessor-style compatibility probe' }
+        host.define_singleton_method(:start_maintenance_switch) { |_| raise 'first hop attempted maintenance handoff' }
+        args = ['switch', '--source', paths.fetch(:source), '--from-candidate']
+        status = host.run('workspace-host', args)
+        if restart
+          assert_equal(1, status)
+          assert_includes(host.instance_variable_get(:@err).string, 'no Codex restart')
+          assert_equal(initial, File.realpath(profile))
+          refute(host.events.any? { |event| %i[configured sessions_quiesced profile_set].include?(event.first) })
+        else
+          assert_equal(0, status, host.instance_variable_get(:@err).string)
+          assert_equal(host.candidate, File.realpath(profile))
+          assert(host.events.any? { |event| event.first == :profile_set })
+          refute_includes(host.events, [:sessions_quiesced])
+        end
+      end
+    end
+  end
+
+  def test_snajpagent_inventory_selected_activation_inherits_parent_exclusion
+    with_transition_host do |host, paths|
+      command = File.join(paths.fetch(:root), 'synthetic-selected-activation')
+      lock = host.send(:transition_lock_file)
+      File.write(command, <<~RUBY, perm: 0o700)
+        #!#{RbConfig.ruby}
+        exit 2 unless ARGV == ['_activate']
+        fd = Integer(ENV.fetch('DEV_WORKSPACE_TRANSITION_LOCK_FD'), 10)
+        exit 2 unless File.identical?("/proc/self/fd/#{'#{fd}'}", #{lock.inspect})
+        locks = File.readlines("/proc/self/fdinfo/#{'#{fd}'}").map(&:split)
+        exit 2 unless locks.any? { |fields| fields[2, 3] == %w[FLOCK ADVISORY WRITE] }
+      RUBY
+      transfer = DevWorkspaceHost::Host.instance_method(:activate_installed)
+      host.send(:with_transition_lock) do |file|
+        transfer.bind_call(host, command)
+        File.open(file.path, File::RDWR) do |foreign|
+          refute(foreign.flock(File::LOCK_SH | File::LOCK_NB), 'selected repeat released the parent exclusion')
+        end
+      end
+    end
+  end
+
+  def test_snajpagent_inventory_activation_requires_exact_exclusive_descriptor
+    with_transition_host do |host, _|
+      entries = host.send(:registry).entries
+      host.send(:with_transition_lock) do |file|
+        host.instance_variable_set(:@inventory_transition, nil)
+        host.instance_variable_set(:@inventory_lock_mode, nil)
+        env = host.instance_variable_get(:@env)
+        error = assert_raises(DevWorkspaceHost::Error) { host.send(:require_no_retained_snajpagent!, entries, selected: true) }
+        assert_includes(error.message, 'could not be verified')
+        File.open(file.path, File::RDWR) do |wrong|
+          env['DEV_WORKSPACE_TRANSITION_LOCK_FD'] = wrong.fileno.to_s
+          assert_raises(DevWorkspaceHost::Error) { host.send(:require_no_retained_snajpagent!, entries, selected: true) }
+        end
+        env['DEV_WORKSPACE_TRANSITION_LOCK_FD'] = file.fileno.to_s
+        host.send(:require_no_retained_snajpagent!, entries, selected: true)
+      end
+    end
+  end
+
+  def with_snajpagent_pending_activation(restart:)
+    with_transition_host do |host, paths|
+      package = host.candidate
+      codex = paths.fetch(:system_codex)
+      profile = host.instance_variable_get(:@profile)
+      FileUtils.mkdir_p(File.dirname(profile), mode: 0700)
+      File.symlink(package, profile)
+      host.send(:root_codex, restart ? paths.fetch(:old_codex) : codex, paths.fetch(:current_root))
+      plans = host.send(:registration_plans, package:)
+      plans.each do |entry, plan|
+        actual = restart ? paths.fetch(:old_codex) : codex
+        host.send(:write_registration_marker, entry, actual, plan)
+      end
+      host.send(:write_pending_codex_update, package, codex, plans)
+      host.send(:with_transition_lock) do |file|
+        env = host.instance_variable_get(:@env)
+        env['DEV_WORKSPACE_TRANSITION_LOCK_FD'] = file.fileno.to_s
+        env['DEV_WORKSPACE_ACTIVATION'] = '1'
+        yield host, package, codex, plans
+      end
+    end
+  end
+
+  def test_snajpagent_inventory_selected_activation_keeps_exact_pending
+    [false, true].each do |restart|
+      with_snajpagent_pending_activation(restart:) do |host, _, _, _|
+        path = host.send(:pending_codex_file)
+        pending = File.binread(path)
+        assert_equal(0, host.run('workspace-host', ['_activate']), host.instance_variable_get(:@err).string)
+        assert_equal(restart, host.events.include?([:consumers_restarted]))
+        assert(File.file?(path), 'selected activation retired the parent recovery target')
+        assert_equal(pending, File.binread(path))
+      end
+    end
+  end
+
+  def test_snajpagent_inventory_pending_reconcile_checks_private_reader
+    with_snajpagent_pending_activation(restart: false) do |host, package, _, _|
+      path = host.send(:pending_codex_file)
+      pending = File.binread(path)
+      write_snajpagent_inventory_fixture(package, '{"version":1,"disposition":"unknown","phases":[],"reason":"unverified"}')
+      error = assert_raises(DevWorkspaceHost::Error) { host.send(:reconcile_codex, ['--pending-only']) }
+      assert_equal('Cannot reconcile Codex because the host could not verify the retained snajpagent state.', error.message)
+      assert_equal(pending, File.binread(path))
+      refute(host.events.include?([:consumers_restarted]))
+    end
+  end
+
+  def test_snajpagent_inventory_pending_reconcile_then_empty_recovery
+    with_snajpagent_pending_activation(restart: false) do |host, package, _, _|
+      path = host.send(:pending_codex_file)
+      pending = File.binread(path)
+      write_snajpagent_inventory_fixture(package, '{"version":1,"disposition":"unknown","phases":[],"reason":"unverified"}')
+      error = assert_raises(DevWorkspaceHost::Error) { host.send(:resume_services, []) }
+      assert_equal('Cannot reconcile Codex because the host could not verify the retained snajpagent state.', error.message)
+      refute_includes(host.events, [:configured])
+      assert_equal(pending, File.binread(path))
+
+      write_snajpagent_inventory_fixture(package, '{"version":1,"disposition":"absent","phases":[]}')
+      host.send(:reconcile_codex, ['--pending-only'])
+      refute(File.exist?(path))
+      refute_includes(host.events, [:consumers_restarted])
+      write_snajpagent_inventory_fixture(package, '{"version":1,"disposition":"unknown","phases":[],"reason":"unverified"}')
+      host.send(:reconcile_codex, ['--pending-only'])
+    end
+  end
+
+  def use_real_snajpagent_selected_activation(host)
+    invoke = DevWorkspaceHost::Host.instance_method(:activate_installed)
+    host.define_singleton_method(:activate_installed) { |command| invoke.bind_call(self, command) }
+    host.define_singleton_method(:system_env!) do |environment, command, *args, pass_fds:|
+      raise 'unexpected command' unless File.realpath(command) == File.join(File.realpath(@profile), 'bin/workspace-host') && args == ['_activate']
+      raise 'missing inherited transition lock' unless pass_fds.map { |fd| fd.fileno.to_s } == [environment.fetch('DEV_WORKSPACE_TRANSITION_LOCK_FD')]
+
+      previous_env, @env = @env, environment
+      transition, @inventory_transition = @inventory_transition, nil
+      lock_mode, @inventory_lock_mode = @inventory_lock_mode, nil
+      activate([])
+    ensure
+      @env = previous_env
+      @inventory_transition, @inventory_lock_mode = transition, lock_mode
+    end
+  end
+
+  def test_snajpagent_inventory_pending_owner_retirement
+    [nil, :schema4, :provider, :missing, :replaced, :owner_lost].each do |fault|
+      with_transition_host do |host, paths|
+        target = host.candidate
+        codex = paths.fetch(:system_codex)
+        previous_codex = fault == :provider ? paths.fetch(:old_codex) : codex
+        host.send(:root_codex, previous_codex, paths.fetch(:current_root))
+        profile = host.instance_variable_get(:@profile)
+        FileUtils.mkdir_p(File.dirname(profile), mode: 0700)
+        File.symlink(target, profile)
+        plans = host.send(:registration_plans, package: target)
+        plans.each { |entry, plan| host.send(:write_registration_marker, entry, previous_codex, plan) }
+        use_real_snajpagent_selected_activation(host)
+        path = host.send(:pending_codex_file)
+        custody = nil
+        capture = host.method(:lock_pending_codex_update!)
+        host.define_singleton_method(:lock_pending_codex_update!) do |expected, **options|
+          locked = capture.call(expected, **options)
+          custody = locked.first if options[:identity]
+          locked
+        end
+        wait = host.method(:wait_for_codex_sockets)
+        test = self
+        pending = nil
+        host.define_singleton_method(:wait_for_codex_sockets) do
+          if custody && !pending
+            pending = File.binread(path)
+            before_timer = events.dup
+            test.assert_equal(1, run('workspace-host', ['reconcile-codex', '--pending-only']), fault)
+            test.assert_includes(@err.string, 'A workspace activation is already handling Codex reconciliation.')
+            test.assert_equal(before_timer, events)
+            test.assert_equal(pending, File.binread(path))
+            case fault
+            when :schema4
+              test.write_snajpagent_inventory_fixture(target, '{"version":1,"disposition":"retained","phases":["preparation-reserving"],"reason":"retained"}')
+            when :provider
+              test.write_snajpagent_inventory_fixture(target, '{"version":1,"disposition":"unknown","phases":[],"reason":"unverified"}')
+            when :missing
+              File.unlink(path)
+            when :replaced
+              File.rename(path, path + '.prior')
+              File.write(path, pending, perm: 0o600)
+            when :owner_lost
+              custody.close
+              raise DevWorkspaceHost::Error, 'fixture interrupted during wait'
+            end
+          end
+          wait.call
+        end
+        assert_equal(fault ? 1 : 0, host.run('workspace-host', ['switch', '--source', paths.fetch(:source)]),
+                     host.instance_variable_get(:@err).string)
+        assert_equal(target, File.realpath(profile))
+        assert_equal(fault == :provider, host.events.include?([:consumers_restarted]))
+        assert(custody.closed?, 'exclusive pending custody leaked')
+        if fault.nil? || fault == :missing
+          refute(File.exist?(path))
+        else
+          assert_equal(pending, File.binread(path))
+        end
+        if fault == :owner_lost
+          assert_equal(0, host.run('workspace-host', ['reconcile-codex', '--pending-only']))
+          refute(File.exist?(path))
+        end
+        if %i[missing replaced].include?(fault)
+          assert_includes(host.instance_variable_get(:@err).string, 'The pending target for Codex reconciliation has changed.')
+        end
+      end
+    end
+  end
+
+  def test_snajpagent_inventory_registration_checks_prospective_registry
+    with_transition_host do |host, paths|
+      package = host.candidate
+      codex = paths.fetch(:system_codex)
+      profile = host.instance_variable_get(:@profile)
+      FileUtils.mkdir_p(File.dirname(profile), mode: 0700)
+      File.symlink(package, profile)
+      host.send(:root_codex, codex, paths.fetch(:current_root))
+      use_real_snajpagent_selected_activation(host)
+      registry = host.send(:registry)
+      original = File.binread(registry.path)
+      existing = registry.entries.first.fetch('root')
+      extra = make_workspace(paths.fetch(:root), 'extra')
+      add = ['register', 'extra', extra, '--hostname', 'extra.example.test']
+      replace = ['register', 'example-workspace', existing, '--hostname', 'replace.example.test', '--replace']
+      retained = '{"version":1,"disposition":"retained","phases":["preparation-reserving"],"reason":"retained"}'
+      absent = '{"version":1,"disposition":"absent","phases":[]}'
+      unknown = '{"version":1,"disposition":"unknown","phases":[],"reason":"unverified"}'
+      traces = File.join(paths.fetch(:root), 'registration-inventory-calls')
+      [[add, extra, retained], [add, existing, unknown], [replace, existing, retained]].each do |args, root, reply|
+        write_snajpagent_inventory_fixture(package, absent, per_workspace: {root => reply}, registry_trace: traces)
+        assert_equal(1, host.run('workspace-host', args.dup))
+        assert_equal(original, File.binread(registry.path))
+        refute(host.events.any? { |event| %i[configured links_installed].include?(event.first) })
+        assert_empty(Dir["#{File.dirname(registry.path)}/.registry*.tmp"])
+      end
+      assert_includes(File.readlines(traces).map { |line| JSON.parse(line) }.flat_map(&:last), extra)
+      assert(File.readlines(traces).all? { |line| JSON.parse(line).first != registry.path })
+      write_snajpagent_inventory_fixture(package, absent, registry_trace: traces)
+      assert_equal(0, host.run('workspace-host', add), host.instance_variable_get(:@err).string)
+      assert_equal(0, host.run('workspace-host', replace), host.instance_variable_get(:@err).string)
+      assert_equal(['replace.example.test', 'extra.example.test'], host.send(:registry).entries.map { |entry| entry.fetch('hostname') })
+      assert_includes(File.readlines(traces).map { |line| JSON.parse(line).first }, registry.path)
+    end
+  end
+
+  def write_snajpagent_inventory_fixture(package, reply, events: nil, per_workspace: {}, registry_trace: nil)
+    capture = "File.open(#{events.inspect}, 'a') { |file| file.puts mode }" if events
+    File.write(File.join(package, 'bin/workspace-portal'), <<~RUBY)
+      #!#{RbConfig.ruby}
+      require 'json'
+      exit 2 unless ARGV.shift(2) == %w[snajpagent-runtime retained-inventory]
+      options = ARGV.each_slice(2).to_h
+      mode = options.fetch('--lock-mode')
+      expected = mode == 'exclusive' ? 'WRITE' : 'READ'
+      locks = File.readlines('/proc/self/fdinfo/4').map(&:split)
+      exit 2 unless locks.any? { |fields| fields[2, 3] == ['FLOCK', 'ADVISORY', expected] }
+      exit 2 unless File.identical?('/proc/self/fd/4', options.fetch('--transition-lock'))
+      exit 2 unless options.fetch('--package-root') == #{package.inspect}
+      #{capture}
+      require 'json'
+      registry = options.fetch('--registry')
+      entries = JSON.parse(File.binread(registry)).fetch('workspaces')
+      exit 2 unless entries.any? { |entry| entry.values_at('name', 'root') == options.values_at('--workspace-name', '--workspace') }
+      trace = #{registry_trace.inspect}
+      File.open(trace, 'a') { |file| file.puts JSON.generate([registry, entries.map { |entry| entry.fetch('root') }]) } if trace
+      puts(#{per_workspace.inspect}.fetch(options.fetch('--workspace'), #{reply.inspect}))
+    RUBY
   end
 
   def assert_session_backend_refuses_before_transition_effects(backend, message)

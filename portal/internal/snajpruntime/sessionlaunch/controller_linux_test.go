@@ -172,7 +172,8 @@ func checkCalls(t *testing.T, p *peers, want ...string) {
 }
 
 func cold(c *Controller) *Controller {
-	return &Controller{Bindings: c.Bindings, Admit: c.Admit, Host: c.Host, Worker: c.Worker}
+	reopened := *c
+	return &reopened
 }
 
 func TestCreationEndsInExactBindingAndNeedsSeparateInputProof(t *testing.T) {
@@ -472,6 +473,135 @@ func TestManagedNewControllerBindsExactStagedCommitment(t *testing.T) {
 			}
 			if len(p.calls) != 0 {
 				t.Fatalf("passive custody performed an effect: %v", p.calls)
+			}
+		})
+	}
+}
+
+func TestContinueInstalledStartRequiresSharedController(t *testing.T) {
+	for _, mode := range []string{"fixture", "split", "typed nil", "exact"} {
+		t.Run(mode, func(t *testing.T) {
+			c, spec, peers := fixture(t)
+			c.RequireInstalledStartAdmission = true
+			if mode != "fixture" {
+				host, err := hostcontroller.New(filepath.Dir(filepath.Dir(spec.InstanceDirectory)),
+					"/nix/store/"+strings.Repeat("a", 32)+"-fixture/bin/workspace-snajpagent-host")
+				if err != nil {
+					t.Fatal(err)
+				}
+				c.Host, c.Worker = host, host
+				switch mode {
+				case "split":
+					other := *host
+					c.Worker = &other
+				case "typed nil":
+					var missing *hostcontroller.Controller
+					c.Host, c.Worker = missing, missing
+				}
+			}
+			bound, err := c.bindInstalledStartAdmission(spec)
+			if mode == "exact" {
+				if err != nil || bound == c || bound.Host == c.Host || bound.Worker == c.Worker ||
+					bound.Host.(*hostcontroller.Controller) != bound.Worker.(*hostcontroller.Controller) {
+					t.Fatalf("ports did not share an attempt-local copy: %v", err)
+				}
+				return
+			}
+			if !errors.Is(err, ErrHeld) || bound != nil {
+				t.Fatalf("missing shared binding: %v", err)
+			}
+			if _, err := c.Continue(t.Context(), spec); !errors.Is(err, ErrHeld) {
+				t.Fatalf("required binding was bypassed: %v", err)
+			}
+			if _, err := c.Inspect(spec); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("denied startup wrote a checkpoint: %v", err)
+			}
+			if _, err := c.Bindings.LoadRetained(spec.Descriptor.Slug); !errors.Is(err, agentbackend.ErrNotBound) {
+				t.Fatalf("denied startup wrote a binding: %v", err)
+			}
+			checkCalls(t, peers)
+		})
+	}
+}
+
+func TestContinueIssuedCheckpointDenialIsInspectOnly(t *testing.T) {
+	for _, phase := range []Phase{HostIssued, WorkerIssued} {
+		t.Run(string(phase), func(t *testing.T) {
+			c, spec, peers := fixture(t)
+			admit := c.Admit
+			denied := errors.New("fixture admission withdrawn after issue")
+			c.Admit = func(ctx context.Context, ref agentbackend.SessionRef, id string) error {
+				progress, err := c.Inspect(spec)
+				if err == nil && progress.Phase == phase {
+					return denied
+				}
+				return admit(ctx, ref, id)
+			}
+			got, err := c.Continue(t.Context(), spec)
+			if !errors.Is(err, denied) || got.Phase != phase || !reflect.DeepEqual(got.Binding, spec.reservation()) {
+				t.Fatalf("post-checkpoint denial = %+v, %v", got, err)
+			}
+			retained, err := c.Inspect(spec)
+			if err != nil || !reflect.DeepEqual(retained, got) {
+				t.Fatalf("issued checkpoint was not retained: %+v, %v", retained, err)
+			}
+
+			c.Admit = admit
+			if phase == HostIssued {
+				checkCalls(t, peers, "host-prepare")
+				peers.host.Outcome = hostcontroller.Unknown
+			} else {
+				checkCalls(t, peers, "host-prepare", "host-start", "observe", "worker-stage")
+				peers.workerOutcome = supervisor.WorkerMissing
+			}
+			defer observeCustodyFiles(t, c, spec)()
+			reopened, err := cold(c).Continue(t.Context(), spec)
+			if !errors.Is(err, ErrHeld) || !reflect.DeepEqual(reopened, retained) {
+				t.Fatalf("inspection changed the issued attempt: %+v, %v", reopened, err)
+			}
+			if phase == HostIssued {
+				checkCalls(t, peers, "host-inspect")
+			} else {
+				checkCalls(t, peers, "host-inspect", "observe", "worker-inspect")
+			}
+		})
+	}
+}
+
+func TestContinueRechecksAfterObservedProgress(t *testing.T) {
+	for _, tc := range []struct {
+		operation string
+		phase     Phase
+		calls     []string
+	}{
+		{"host-start", HostIssued, []string{"host-prepare", "host-start"}},
+		{"observe", HostRunning, []string{"host-prepare", "host-start", "observe"}},
+		{"worker-start", WorkerIssued, []string{"host-prepare", "host-start", "observe", "worker-stage", "worker-start"}},
+	} {
+		t.Run(tc.operation, func(t *testing.T) {
+			c, spec, peers := fixture(t)
+			admit := c.Admit
+			denied := errors.New("fixture admission withdrawn while waiting for " + tc.operation)
+			c.Admit = func(ctx context.Context, ref agentbackend.SessionRef, id string) error {
+				if count := len(peers.calls); count > 0 && peers.calls[count-1] == tc.operation {
+					return denied
+				}
+				return admit(ctx, ref, id)
+			}
+			got, err := c.Continue(t.Context(), spec)
+			if !errors.Is(err, denied) || got.Phase != tc.phase || !reflect.DeepEqual(got.Binding, spec.reservation()) {
+				t.Fatalf("withdrawn observation advanced = %+v, %v", got, err)
+			}
+			checkCalls(t, peers, tc.calls...)
+			// A later admitted continuation can use exact passive evidence.
+			c.Admit = admit
+			if got, err := cold(c).Continue(t.Context(), spec); err != nil || got.Phase != LeadProved {
+				t.Fatalf("exact admitted continuation = %+v, %v", got, err)
+			}
+			if tc.phase == WorkerIssued {
+				checkCalls(t, peers, "host-inspect", "observe", "worker-inspect")
+			} else {
+				checkCalls(t, peers, "host-inspect", "observe", "worker-stage", "worker-start")
 			}
 		})
 	}

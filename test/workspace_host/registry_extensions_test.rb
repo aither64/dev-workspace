@@ -175,6 +175,7 @@ class WorkspaceHostTest < Minitest::Test
       )
       restored = []
       host = UnregisterHost.new(env: host_environment(directory, config:), out: StringIO.new, err: StringIO.new)
+      install_empty_snajpagent_inventory_package(host, directory)
       host.define_singleton_method(:quiesce_sessions) { |*| [:client] }
       host.define_singleton_method(:stop_auto_archive_services) { |*| raise DevWorkspaceHost::Error, 'injected timer stop failure' }
       host.define_singleton_method(:configure_auto_archive_services) { |*| restored << :timer }

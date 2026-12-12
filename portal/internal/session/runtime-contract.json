@@ -1,4 +1,5 @@
 {
+  "activationTransitionFD": 1,
   "codexAutomaticGoals": 1,
   "codexProviderBindingStateSchema": 4,
   "codexDaybreakCreationPolicy": 1,

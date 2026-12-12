@@ -12,6 +12,9 @@ import (
 )
 
 func handleSnajpagentRuntime(args []string) error {
+	if len(args) > 0 && args[0] == "retained-inventory" {
+		return handleSnajpagentInventory(args[1:])
+	}
 	if len(args) > 0 && args[0] == "attach-lead" {
 		return handleSnajpagentAttach(args[1:])
 	}

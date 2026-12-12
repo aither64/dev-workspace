@@ -556,12 +556,10 @@ module DevWorkspaceHost
         plans = with_maintenance_registration_target(selection.fetch('targetEnabled')) { registration_plans(package: selected) }
         saved_grants = selection.fetch('launchGrants').map { |g| g.slice('unit', 'workspace', 'native', 'argvDigest') }
         raise Error, 'startup recovery registered plans changed' unless saved_grants == startup_grants(plans, native)
-        expected_pending = {'schema' => AGENT_TEAM_REGISTRATION.fetch('pendingSchema'), 'package_root' => selected,
-                            'codex_path' => native, 'workspaces' => plans.map { |entry, plan|
-                              {'name' => entry.fetch('name'), 'root' => entry.fetch('root'), 'registration_digest' => plan.digest}
-                            }.sort_by { |entry| entry.fetch('name') }}
+        expected_pending = pending_codex_target(selected, native, plans)
         pending = pending_codex_update
         raise Error, 'startup recovery pending target changed' if pending && pending != expected_pending
+        require_pending_codex_admission! if pending
         verify_registration_semantics!(plans, native)
         observe_existing_startup(selection, plans, native, require_running: true)
         response = maintenance_control({'action' => 'startup-reconcile', 'operationId' => identity,
@@ -578,7 +576,7 @@ module DevWorkspaceHost
                coordination_source_identity(source) == source_identity && pending_codex_update == pending
           raise Error, 'startup recovery completion was superseded'
         end
-        clear_pending_codex_update if pending
+        retire_pending_codex_update!(pending, token:, maintenance_target: selection.fetch('targetEnabled')) if pending
         result = maintenance_control({'action' => 'startup-finish', 'operationId' => identity,
                                       'startup' => {'candidatePackage' => selected, 'authorizedProfileToken' => token}})
         @out.puts JSON.generate(result)
@@ -765,6 +763,7 @@ module DevWorkspaceHost
           raise Error, 'maintenance source changed during preparation; prepare again'
         end
         require_coordination_profile_claim!(prepared.fetch('candidatePackage'))
+        require_available_pending_codex_update!
         maintenance_control({'action' => 'prepare', 'operationId' => operation.fetch('operationId'), 'operation' => operation})
       end
       {'source' => operation.fetch('sourcePackage'), 'candidate' => operation.fetch('candidatePackage')}.each do |name, package|
@@ -866,10 +865,12 @@ module DevWorkspaceHost
             unless operation.fetch('cutoverIntent', false) || prepared.fetch('profileToken') == profile_link_token
               raise Error, 'maintenance source profile changed; retain operation for recovery'
             end
+            require_available_pending_codex_update!
             # A stop can finish before its checkpoint is saved. Recover that
             # boundary before validation needs the deliberately stopped native
             # service; a restarted pre-activation worker still targets source.
             if operation.fetch('cutoverIntent', false) && !operation.fetch('sourcesStopped', false)
+              require_no_retained_snajpagent!(registry.entries)
               maintenance_stop_sources!(operation)
             end
             validate_candidate_preparation!(prepared.fetch('candidatePackage'), prepared:)

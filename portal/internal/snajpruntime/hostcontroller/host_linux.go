@@ -69,6 +69,8 @@ type Controller struct {
 	storeDir  string
 	helper    string
 	run       helperRunner
+
+	admitStart func(context.Context) error
 }
 
 // New uses a trusted configured layout and exact installed helper path. No
@@ -78,6 +80,31 @@ func New(stateRoot, helperPath string) (*Controller, error) {
 		return nil, fmt.Errorf("%w: invalid host controller configuration", ErrIdentity)
 	}
 	return &Controller{stateRoot: stateRoot, storeDir: defaultStore, helper: helperPath, run: runInstalledHelper}, nil
+}
+
+// WithStartAdmission returns an attempt-local copy for the caller's locked
+// New operation. The callback runs immediately before the host Start runner
+// and the v1 worker Start write. The caller retains its locks through each
+// reply.
+func (c *Controller) WithStartAdmission(check func(context.Context) error) (*Controller, error) {
+	if c == nil || check == nil {
+		return nil, ErrIdentity
+	}
+	bound := *c
+	bound.admitStart = check
+	return &bound, nil
+}
+
+func (c *Controller) checkStartAdmission(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if c.admitStart != nil {
+		if err := c.admitStart(ctx); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
 }
 
 // Start requests the same already-staged host request. A successor needs a
@@ -151,6 +178,11 @@ func (c *Controller) request(ctx context.Context, verb string, ref RequestRef, s
 	}
 	ctx, cancel := context.WithTimeout(ctx, helperTimeout)
 	defer cancel()
+	if verb == "start" {
+		if err := c.checkStartAdmission(ctx); err != nil {
+			return HostObservation{}, err
+		}
+	}
 	output, exitCode, err := c.run(ctx, c.helper, args)
 	if ctx.Err() != nil {
 		return HostObservation{}, errors.Join(ErrUnavailable, ctx.Err())

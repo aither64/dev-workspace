@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -14,6 +15,7 @@ import (
 	"github.com/aither64/codex-web/conversation"
 	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
+	"github.com/aither64/dev-workspace/portal/internal/maintenance"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
@@ -53,7 +55,8 @@ type snajpagentHistoryRuntime struct {
 
 	grantChange sync.Mutex
 	publication sync.RWMutex
-	grant       *snajpagentHistoryGrant
+	grants      map[SnajpagentReceiptScope]*snajpagentHistoryGrant
+	nextGrant   uint64
 	closed      bool
 }
 
@@ -63,7 +66,9 @@ func newSnajpagentHistoryRuntime(services *SnajpagentHistoryServices) *snajpagen
 		filepath.Clean(services.HostStateRoot) != services.HostStateRoot {
 		return nil
 	}
-	runtime := &snajpagentHistoryRuntime{services: *services}
+	runtime := &snajpagentHistoryRuntime{
+		services: *services, grants: make(map[SnajpagentReceiptScope]*snajpagentHistoryGrant),
+	}
 	if services.protected == nil {
 		runtime.helpers = history.NewHelperPool()
 		if runtime.services.observeOwner == nil {
@@ -269,7 +274,11 @@ type snajpagentHistoryHost interface {
 type snajpagentProtectedHistoryServices struct {
 	hostHelper string
 	host       snajpagentHistoryHost
-	open       func(context.Context, *history.HelperPool, snajpagentProtectedSourceRequest) (snajpagentPinnedHistory, error)
+	// An installed issuer needs an independent recheck of the qualified
+	// app and native executable. Private test callers can supply a grant
+	// directly without enabling a browser issuer.
+	checkPair func(context.Context) error
+	open      func(context.Context, *history.HelperPool, snajpagentProtectedSourceRequest) (snajpagentPinnedHistory, error)
 }
 
 type snajpagentProtectedSourceRequest struct {
@@ -311,73 +320,132 @@ func openSnajpagentProtectedSource(ctx context.Context, pool *history.HelperPool
 	}, nil
 }
 
-// This grant is private to the disposable trusted caller. It only authorizes
-// one registered original lead. Neither Origin nor the opaque scope header
-// grants access. The caller must attach the grant to the authenticated context.
+const maxSnajpagentHistoryGrants = 8 // One protected lead per warm helper slot.
+
 type snajpagentHistoryAudience struct {
 	receipt        SnajpagentReceiptScope
 	handle         agentbackend.ExecutionHandle
 	sensitive      bool
+	receiptSHA256  string
+	deletionEpoch  string
 	policyRevision string
 }
 
 type snajpagentHistoryGrant struct {
-	audience snajpagentHistoryAudience
-	scope    string
-	ctx      context.Context
-	cancel   context.CancelFunc
-	helpers  *history.HelperPool
+	audience       snajpagentHistoryAudience
+	scope          string
+	policyRevision string
+	order          uint64
+	ctx            context.Context
+	cancel         context.CancelFunc
+	helpers        *history.HelperPool
 }
 
 type snajpagentHistoryGrantKey struct{}
 type snajpagentHistoryWriteKey struct{}
 
-// replaceHistoryGrant takes an already authenticated local audience. Passing
-// nil revokes it. There is no browser issuer. Serialize rotations so the old
-// pool is canceled and joined before allocating a successor.
+// The caller supplies an admitted audience. Keep the same scope across tabs
+// and wait for an evicted pool to stop before handing out a new slot.
 func (r *snajpagentHistoryRuntime) replaceHistoryGrant(audience *snajpagentHistoryAudience) *snajpagentHistoryGrant {
 	if r.services.protected == nil {
 		return nil
 	}
-	r.grantChange.Lock()
-	defer r.grantChange.Unlock()
-	r.retireHistoryGrant(false)
-	if audience == nil || r.closed || !audience.receipt.valid() || audience.policyRevision == "" {
+	if audience == nil {
+		r.clearHistoryGrants(0, false)
 		return nil
 	}
 	ref := audience.handle.Conversation
-	if ref.Backend != snajpagentNewBackend || ref.Member != "lead" ||
+	if !audience.receipt.valid() || audience.policyRevision == "" ||
+		ref.Backend != snajpagentNewBackend || ref.Member != "lead" ||
 		ref.Session.Workspace != audience.receipt.Workspace || ref.Session.Slug != audience.receipt.Slug ||
 		!messageDigestPattern.MatchString(ref.Session.Incarnation) || !messageDigestPattern.MatchString(ref.Incarnation) {
 		return nil
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	grant := &snajpagentHistoryGrant{audience: *audience, scope: planDigest(rand.Text()), ctx: ctx, cancel: cancel, helpers: history.NewHelperPool()}
+
+	r.grantChange.Lock()
+	defer r.grantChange.Unlock()
 	r.publication.Lock()
-	r.grant = grant
+	if r.closed {
+		r.publication.Unlock()
+		return nil
+	}
+	old := r.grants[audience.receipt]
+	if old != nil && old.audience == *audience {
+		r.publication.Unlock()
+		return old
+	}
+	if old == nil && len(r.grants) >= maxSnajpagentHistoryGrants {
+		for _, grant := range r.grants {
+			if old == nil || grant.order < old.order {
+				old = grant
+			}
+		}
+	}
+	if old != nil {
+		delete(r.grants, old.audience.receipt)
+	}
+	r.publication.Unlock()
+	closeSnajpagentHistoryGrant(old)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	r.publication.Lock()
+	r.nextGrant++
+	grant := &snajpagentHistoryGrant{
+		audience: *audience, scope: planDigest(rand.Text()), policyRevision: planDigest(rand.Text()),
+		order: r.nextGrant, ctx: ctx, cancel: cancel, helpers: history.NewHelperPool(),
+	}
+	r.grants[audience.receipt] = grant
 	r.publication.Unlock()
 	return grant
 }
 
-// grantChange is held by the caller. An admitted write keeps publication
-// shared through the handler's deferred release. The old pool is stopped
-// outside publication so cancellation never waits for a reader under it.
-func (r *snajpagentHistoryRuntime) retireHistoryGrant(closeRuntime bool) {
+func closeSnajpagentHistoryGrant(grant *snajpagentHistoryGrant) {
+	if grant != nil {
+		grant.cancel()
+		grant.helpers.Close()
+	}
+}
+
+// An old request can withdraw only the entry it observed. Remove entries
+// under publication, then cancel and join outside that lock.
+func (r *snajpagentHistoryRuntime) retireHistoryGrant(observed *snajpagentHistoryGrant) {
+	if observed == nil {
+		return
+	}
+	r.grantChange.Lock()
+	defer r.grantChange.Unlock()
 	r.publication.Lock()
-	old := r.grant
-	r.grant = nil
-	r.closed = r.closed || closeRuntime
+	if r.grants[observed.audience.receipt] != observed {
+		r.publication.Unlock()
+		return
+	}
+	delete(r.grants, observed.audience.receipt)
 	r.publication.Unlock()
-	if old != nil {
-		old.cancel()
-		old.helpers.Close()
+	closeSnajpagentHistoryGrant(observed)
+}
+
+// A failed shared authority recheck withdraws grants through its observed revision.
+// A newer grant has its own admission and is outside that observation.
+func (r *snajpagentHistoryRuntime) clearHistoryGrants(through uint64, closing bool) {
+	r.grantChange.Lock()
+	defer r.grantChange.Unlock()
+	r.publication.Lock()
+	var retired []*snajpagentHistoryGrant
+	for scope, grant := range r.grants {
+		if through == 0 || grant.order <= through {
+			retired = append(retired, grant)
+			delete(r.grants, scope)
+		}
+	}
+	r.closed = r.closed || closing
+	r.publication.Unlock()
+	for _, grant := range retired {
+		closeSnajpagentHistoryGrant(grant)
 	}
 }
 
 func (r *snajpagentHistoryRuntime) close() {
-	r.grantChange.Lock()
-	defer r.grantChange.Unlock()
-	r.retireHistoryGrant(true)
+	r.clearHistoryGrants(0, true)
 	if r.helpers != nil {
 		r.helpers.Close()
 	}
@@ -387,29 +455,256 @@ func (r *snajpagentHistoryRuntime) currentHistoryGrant(ctx context.Context) *sna
 	grant, _ := ctx.Value(snajpagentHistoryGrantKey{}).(*snajpagentHistoryGrant)
 	r.publication.RLock()
 	defer r.publication.RUnlock()
-	if ctx.Err() != nil || grant != r.grant {
+	if ctx.Err() != nil || grant == nil || grant != r.grants[grant.audience.receipt] {
 		return nil
 	}
 	return grant
+}
+
+const snajpagentConversationScopeHeader = "X-Workspace-Conversation-Scope"
+
+func (s *Server) snajpagentHistoryIssuer() *snajpagentHistoryRuntime {
+	runtime := s.snajpagentHistory
+	if runtime == nil || runtime.services.protected == nil || runtime.services.protected.checkPair == nil {
+		return nil
+	}
+	return runtime
+}
+
+func (s *Server) snajpagentHistoryIngress(req *http.Request) bool {
+	canonical, err := url.Parse(s.config.BaseURL)
+	if err != nil || canonical.Scheme != "https" || req.Host != canonical.Host ||
+		req.Method != http.MethodGet || req.ContentLength != 0 ||
+		len(req.TransferEncoding) != 0 || (req.Body != nil && req.Body != http.NoBody) {
+		return false
+	}
+	origins := req.Header.Values("Origin")
+	return len(origins) == 0 || (len(origins) == 1 && s.validMutation(req))
+}
+
+func (s *Server) dispatchSnajpagentHistory(w http.ResponseWriter, req *http.Request, handler http.Handler, slug, member, operation string) bool {
+	values := req.Header.Values(snajpagentConversationScopeHeader)
+	managed := false
+	for _, value := range values {
+		if messageDigestPattern.MatchString(value) {
+			managed = true
+			break
+		}
+	}
+	if !managed {
+		return false
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	if handler == nil || s.snajpagentHistory.services.protected == nil ||
+		len(values) != 1 || member != "" || operation != "thread/page" ||
+		req.Method != http.MethodGet || req.URL.RawQuery != "" || req.URL.ForceQuery ||
+		req.URL.EscapedPath() != "/codex/conversations/"+slug+"/thread/page" {
+		http.NotFound(w, req)
+		return true
+	}
+
+	if runtime := s.snajpagentHistoryIssuer(); runtime != nil {
+		if !s.snajpagentHistoryIngress(req) {
+			http.NotFound(w, req)
+			return true
+		}
+		scope := s.snajpagentHistoryScope(slug)
+		runtime.publication.RLock()
+		grant := runtime.grants[scope]
+		runtime.publication.RUnlock()
+		if grant == nil || grant.scope != values[0] {
+			s.writeJSON(w, http.StatusNotFound, map[string]string{
+				"code": "conversation_scope_retired", "error": "Conversation backend is unavailable.",
+			})
+			return true
+		}
+		req = req.WithContext(context.WithValue(req.Context(), snajpagentHistoryGrantKey{}, grant))
+	}
+	handler.ServeHTTP(w, req)
+	return true
+}
+
+func (r *snajpagentHistoryRuntime) observedHistoryGrant(scope SnajpagentReceiptScope) (*snajpagentHistoryGrant, uint64) {
+	r.publication.RLock()
+	defer r.publication.RUnlock()
+	return r.grants[scope], r.nextGrant
+}
+
+func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Request, slug string) bool {
+	runtime := s.snajpagentHistoryIssuer()
+	if runtime == nil {
+		return false
+	}
+	_, trackingErr := session.FindSnajpagentTracking(s.config.Workspace, slug)
+	if trackingErr != nil && !errors.Is(trackingErr, session.ErrIncompleteSnajpagentTracking) {
+		return false
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	transport := snajpagentHistoryRequestTransport(w, req)
+	if !s.snajpagentHistoryIngress(req) || req.URL.EscapedPath() != "/"+slug+"/" ||
+		req.URL.RawQuery != "" || req.URL.ForceQuery || transport == nil {
+		http.NotFound(w, req)
+		return true
+	}
+	scope := s.snajpagentHistoryScope(slug)
+	old, observed := runtime.observedHistoryGrant(scope)
+	ctx := req.Context()
+	hold := func() { s.writeError(w, req, http.StatusConflict, "Conversation backend is unavailable.") }
+	lead, err := s.openProtectedHistoryLead(ctx, scope)
+	if err != nil {
+		if errors.Is(err, errSnajpagentHistoryAuthority) && observed != 0 {
+			runtime.clearHistoryGrants(observed, false)
+		} else if ctx.Err() == nil && !errors.Is(err, errSnajpagentHistoryBusy) {
+			runtime.retireHistoryGrant(old)
+		}
+		hold()
+		return true
+	}
+	defer lead.release()
+	grant := runtime.replaceHistoryGrant(&lead.audience)
+	if grant == nil {
+		hold()
+		return true
+	}
+	runtime.publication.RLock()
+	current, err := OpenSnajpagentReadyLead(ctx, scope, lead.binding, lead.admit)
+	if runtime.grants[scope] != grant || err != nil || !reflect.DeepEqual(current, lead.custody) {
+		through := runtime.nextGrant
+		runtime.publication.RUnlock()
+		if lead.authorityLost {
+			runtime.clearHistoryGrants(through, false)
+		} else if ctx.Err() == nil {
+			runtime.retireHistoryGrant(grant)
+		}
+		hold()
+		return true
+	}
+	defer runtime.publication.RUnlock()
+	if transport.boundWrite(ctx) != nil {
+		hold()
+		return true
+	}
+	s.render(transport, "session", pageData{
+		ProtectedLead: true, SessionBackend: string(snajpagentNewBackend), ConversationScope: grant.scope,
+		Session: &session.Summary{Manifest: session.Manifest{Slug: slug, Sensitive: lead.audience.sensitive}},
+	})
+	transport.finish()
+	return true
+}
+
+// Dashboard reads share discovery with the ordinary list and only keep
+// request-local custody. They never install a grant or start a helper.
+func (s *Server) withSnajpagentWorkLinks(w http.ResponseWriter, req *http.Request, publish func(http.ResponseWriter, []string)) {
+	runtime := s.snajpagentHistoryIssuer()
+	if runtime == nil || !s.snajpagentHistoryIngress(req) {
+		publish(w, nil)
+		return
+	}
+	transport := snajpagentHistoryRequestTransport(w, req)
+	if transport == nil {
+		publish(w, nil)
+		return
+	}
+	slugs := session.DiscoverSnajpagentWork(s.config.Workspace)
+	if len(slugs) == 0 || s.config.TransitionLock == "" {
+		publish(w, nil)
+		return
+	}
+	ctx, cancel := context.WithTimeout(req.Context(), 200*time.Millisecond)
+	defer cancel()
+	transition, unlock, err := s.acquireTransitionContext(ctx, unix.LOCK_SH|unix.LOCK_NB)
+	if err != nil {
+		publish(w, nil)
+		return
+	}
+	var admitted []*snajpagentHistoryLead
+	release := func() {
+		for _, lead := range admitted {
+			lead.release()
+		}
+		admitted = nil
+		if unlock != nil {
+			unlock()
+			unlock = nil
+		}
+	}
+	defer release()
+	withhold := func() {
+		release()
+		publish(w, nil)
+	}
+
+	// Reserve separate time for exact per-lead rechecks and the final
+	// common admission. Lock contention never waits or modifies grants.
+	deadline, _ := ctx.Deadline()
+	candidates, stopCandidates := context.WithDeadline(ctx, deadline.Add(-100*time.Millisecond))
+	defer stopCandidates()
+	if s.checkSnajpagentHistoryAuthority(candidates, transition, true) != nil {
+		withhold()
+		return
+	}
+	for _, slug := range slugs {
+		if candidates.Err() != nil {
+			break
+		}
+		scope := s.snajpagentHistoryScope(slug)
+		lock, err := session.TryLockExistingRuntimeShared(s.config.AuthorityDir, slug)
+		if err != nil {
+			continue
+		}
+		lead, err := s.openProtectedHistoryLeadLocked(candidates, scope, lock, nil)
+		if err == nil {
+			admitted = append(admitted, lead)
+		}
+	}
+	stopCandidates()
+	rechecks, stopRechecks := context.WithDeadline(ctx, deadline.Add(-40*time.Millisecond))
+	defer stopRechecks()
+	var links []string
+	for _, lead := range admitted {
+		if rechecks.Err() != nil {
+			break
+		}
+		scope := lead.audience.receipt
+		current, err := OpenSnajpagentReadyLead(rechecks, scope, lead.binding, lead.admit)
+		if err == nil && reflect.DeepEqual(current, lead.custody) {
+			links = append(links, scope.Slug)
+		}
+	}
+	if len(links) == 0 || s.checkSnajpagentHistoryAuthority(ctx, transition, true) != nil ||
+		transport.boundWrite(req.Context()) != nil {
+		withhold()
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	publish(transport, links)
+	transport.finish()
 }
 
 func (r *snajpagentHistoryRuntime) protectedHandler(handler http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		grant := r.currentHistoryGrant(req.Context())
-		scope := req.Header.Values("X-Workspace-Conversation-Scope")
+		scope := req.Header.Values(snajpagentConversationScopeHeader)
 		if grant == nil || len(scope) != 1 || scope[0] != grant.scope {
 			http.NotFound(w, req)
 			return
 		}
-		transport := newSnajpagentHistoryTransport(w)
-		if transport == nil || req.Method != http.MethodGet || req.ProtoMajor != 1 || req.ProtoMinor > 1 ||
-			req.ContentLength != 0 || len(req.TransferEncoding) != 0 || (req.Body != nil && req.Body != http.NoBody) {
+		transport := snajpagentHistoryRequestTransport(w, req)
+		if transport == nil {
 			http.NotFound(w, req)
 			return
 		}
 		handler.ServeHTTP(transport, req.WithContext(context.WithValue(req.Context(), snajpagentHistoryWriteKey{}, transport)))
 	})
+}
+
+func snajpagentHistoryRequestTransport(w http.ResponseWriter, req *http.Request) *snajpagentHistoryTransport {
+	if req.Method != http.MethodGet || req.ProtoMajor != 1 || req.ProtoMinor > 1 ||
+		req.ContentLength != 0 || len(req.TransferEncoding) != 0 || (req.Body != nil && req.Body != http.NoBody) {
+		return nil
+	}
+	return newSnajpagentHistoryTransport(w)
 }
 
 type snajpagentHistoryTerminal interface {
@@ -468,32 +763,247 @@ func (w *snajpagentHistoryTransport) finish() {
 	_ = w.terminal.SetWriteDeadline(time.Time{})
 }
 
+var (
+	errSnajpagentHistoryAuthority = errors.New("protected history authority changed")
+	errSnajpagentHistoryBusy      = errors.New("protected history locks are busy")
+)
+
+type snajpagentHistoryLead struct {
+	audience      snajpagentHistoryAudience
+	binding       session.BackendBinding
+	custody       sessionlaunch.LeadCustody
+	admit         SnajpagentReceiptAdmit
+	release       func()
+	authorityLost bool
+}
+
+func (s *Server) snajpagentHistoryScope(slug string) SnajpagentReceiptScope {
+	return SnajpagentReceiptScope{
+		WorkspaceName: s.config.WorkspaceName, Workspace: s.config.Workspace,
+		UserStateRoot: s.config.UserStateRoot, Slug: slug,
+	}
+}
+
+func (s *Server) checkSnajpagentHistoryAuthority(ctx context.Context, transition *os.File, work bool) error {
+	services := s.snajpagentHistory.services.protected
+	held := func() error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if services.checkPair != nil {
+			return errSnajpagentHistoryAuthority
+		}
+		return sessionlaunch.ErrHeld
+	}
+	if s.requireRegisteredWorkspace(ctx, transition) != nil || s.requireCurrentHostProfile() != nil {
+		return held()
+	}
+	selected, err := filepath.EvalSymlinks(s.config.HostProfile)
+	if err != nil || selected != s.config.PackageRoot {
+		return held()
+	}
+	if services.checkPair != nil {
+		var err error
+		if work {
+			err = maintenance.RequireWorkReadAdmission(ctx, s.config.UserStateRoot, s.config.HostProfile)
+		} else {
+			err = s.requireMaintenanceAdmission()
+		}
+		if err != nil || ctx.Err() != nil || services.checkPair(ctx) != nil {
+			return held()
+		}
+	}
+	return ctx.Err()
+}
+
+// Open the same historical receipt and ready lead for landing and for the
+// protected page. No probe, native helper or grant creation occurs here.
+func (s *Server) openProtectedHistoryLead(ctx context.Context, scope SnajpagentReceiptScope) (*snajpagentHistoryLead, error) {
+	if !scope.valid() || s.config.TransitionLock == "" {
+		return nil, sessionlaunch.ErrHeld
+	}
+	admissionCtx, stopWaiting := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer stopWaiting()
+	transition, unlock, err := s.acquireTransitionContext(admissionCtx, unix.LOCK_SH)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, errSnajpagentHistoryBusy
+		}
+		return nil, sessionlaunch.ErrHeld
+	}
+	keepTransition := false
+	defer func() {
+		if !keepTransition {
+			unlock()
+		}
+	}()
+	check := func(ctx context.Context) error {
+		return s.checkSnajpagentHistoryAuthority(ctx, transition, false)
+	}
+	if err := check(ctx); err != nil {
+		return nil, err
+	}
+	lockRead := session.LockRuntimeSharedContext
+	if s.snajpagentHistoryIssuer() != nil {
+		lockRead = session.LockExistingRuntimeSharedContext
+	}
+	lock, err := lockRead(admissionCtx, s.config.AuthorityDir, scope.Slug)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, errSnajpagentHistoryBusy
+		}
+		return nil, sessionlaunch.ErrHeld
+	}
+	stopWaiting()
+	lead, err := s.openProtectedHistoryLeadLocked(ctx, scope, lock, check)
+	if err != nil {
+		return nil, err
+	}
+	closeRuntime := lead.release
+	lead.release = func() {
+		closeRuntime()
+		unlock()
+	}
+	keepTransition = true
+	return lead, nil
+}
+
+// The caller owns transition SH. A nil check is used only when Work owns
+// common admission for the whole batch. This function takes the runtime lock.
+func (s *Server) openProtectedHistoryLeadLocked(ctx context.Context, scope SnajpagentReceiptScope, lock *session.RuntimeLock, check func(context.Context) error) (result *snajpagentHistoryLead, err error) {
+	var lockFile *os.File
+	closeRuntime := func() {
+		if lockFile != nil {
+			_ = lockFile.Close()
+		}
+		_ = lock.Close()
+	}
+	defer func() {
+		if result == nil {
+			closeRuntime()
+		}
+	}()
+	if !scope.valid() || ctx.Err() != nil {
+		return nil, sessionlaunch.ErrHeld
+	}
+	lockFile, err = lock.DuplicateForChild()
+	if err != nil {
+		return nil, sessionlaunch.ErrHeld
+	}
+	currentLock := filepath.Join(s.config.AuthorityDir, scope.Slug+".lock")
+	if !sameSnajpagentHistoryLock(lockFile, currentLock) {
+		return nil, sessionlaunch.ErrHeld
+	}
+	store := session.BackendBindingStore{Root: scope.UserStateRoot, Workspace: scope.Workspace}
+	binding, err := store.LoadRetained(scope.Slug)
+	if err != nil || binding.Backend != snajpagentNewBackend || binding.State != "ready" ||
+		binding.Revision != 3 || len(binding.Conversations) != 1 {
+		return nil, sessionlaunch.ErrHeld
+	}
+	lead := &snajpagentHistoryLead{binding: binding, release: closeRuntime}
+	admission := SnajpagentReceiptAdmission{ExpectedReceiptID: binding.CreationReceiptID}
+	lead.admit = func(ctx context.Context, requested SnajpagentReceiptScope) (SnajpagentReceiptAdmission, error) {
+		if requested != scope || ctx.Err() != nil || !sameSnajpagentHistoryLock(lockFile, currentLock) {
+			return SnajpagentReceiptAdmission{}, sessionlaunch.ErrHeld
+		}
+		if check != nil {
+			if err := check(ctx); err != nil {
+				lead.authorityLost = errors.Is(err, errSnajpagentHistoryAuthority)
+				return SnajpagentReceiptAdmission{}, err
+			}
+		}
+		if pending, err := session.PendingLifecycle(scope.Workspace, scope.Slug); err != nil || pending != "" ||
+			session.RequireNoPendingRemoval(scope.Workspace, scope.Slug, scope.UserStateRoot) != nil {
+			return SnajpagentReceiptAdmission{}, sessionlaunch.ErrHeld
+		}
+		epoch, err := session.CompletedRemovalHistory(scope.Workspace, scope.Slug, scope.UserStateRoot)
+		if err != nil || (admission.DeletionHistorySHA256 != "" && admission.DeletionHistorySHA256 != epoch) {
+			return SnajpagentReceiptAdmission{}, sessionlaunch.ErrHeld
+		}
+		current := admission
+		current.DeletionHistorySHA256 = epoch
+		return current, nil
+	}
+
+	retained, err := openAdmittedSnajpagentReceipt(ctx, scope, lead.admit)
+	if err != nil {
+		if lead.authorityLost {
+			return nil, errSnajpagentHistoryAuthority
+		}
+		return nil, sessionlaunch.ErrHeld
+	}
+	_ = retained.directory.Close()
+	if retained.receipt.Request.InitialInput.Text == "" || len(retained.receipt.Request.InitialInput.AttachmentIDs) != 0 {
+		return nil, sessionlaunch.ErrHeld
+	}
+	admission.ExpectedReceiptSHA256 = retained.facts.ReceiptSHA256
+	admission.DeletionHistorySHA256 = retained.facts.DeletionHistorySHA256
+	custody, err := OpenSnajpagentReadyLead(ctx, scope, binding, lead.admit)
+	if err != nil {
+		if lead.authorityLost {
+			return nil, errSnajpagentHistoryAuthority
+		}
+		return nil, sessionlaunch.ErrHeld
+	}
+	instance := filepath.Join(s.snajpagentHistory.services.HostStateRoot, "instances", custody.Spec.Descriptor.InstanceID)
+	if custody.Spec.InstanceDirectory != instance || custody.Spec.Descriptor.AppStorePath != s.config.PackageRoot ||
+		custody.Spec.Worker.WorkingDirectory != filepath.Join(scope.Workspace, "work", scope.Slug) ||
+		custody.Spec.WorkspaceUID == 0 || custody.Spec.WorkspaceUID != uint32(os.Geteuid()) {
+		return nil, sessionlaunch.ErrHeld
+	}
+	lead.custody = custody
+	lead.audience = snajpagentHistoryAudience{
+		receipt: scope, sensitive: retained.facts.Sensitive, receiptSHA256: retained.facts.ReceiptSHA256,
+		deletionEpoch: retained.facts.DeletionHistorySHA256, policyRevision: "protected-initial-v2",
+		handle: agentbackend.ExecutionHandle{
+			Conversation: agentbackend.ConversationRef{
+				Session: retained.facts.Creation.Session, Backend: binding.Backend, Member: "lead",
+				Incarnation: custody.Spec.LeadIncarnation, NativeID: custody.Owner.SessionID,
+			},
+			Generation: custody.Owner.InstanceID,
+		},
+	}
+	return lead, nil
+}
+
 func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug string) (target conversation.BackendTarget, err error) {
 	runtime := s.snajpagentHistory
 	grant := runtime.currentHistoryGrant(ctx)
 	transport, _ := ctx.Value(snajpagentHistoryWriteKey{}).(*snajpagentHistoryTransport)
-	if grant == nil || transport == nil {
-		return target, sessionlaunch.ErrHeld
-	}
-	audience := grant.audience
-	scope := SnajpagentReceiptScope{WorkspaceName: s.config.WorkspaceName, Workspace: s.config.Workspace, UserStateRoot: s.config.UserStateRoot, Slug: slug}
-	if audience.receipt != scope {
+	scope := s.snajpagentHistoryScope(slug)
+	if grant == nil || transport == nil || grant.audience.receipt != scope {
 		return target, sessionlaunch.ErrHeld
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	stopServer := context.AfterFunc(s.operationContext, cancel)
 	stopGrant := context.AfterFunc(grant.ctx, cancel)
-	var unlockTransition, unlockRuntime, unpin, unlockPublication func()
+	var lead *snajpagentHistoryLead
+	var unpin, unlockPublication func()
+	var retire bool
+	var withdrawThrough uint64
+	mounted := runtime.services.protected.checkPair != nil
+	runtime.publication.RLock()
+	observedOrder := runtime.nextGrant
+	runtime.publication.RUnlock()
 	release := func() {
 		defer func() {
-			for _, fn := range []func(){unlockPublication, unpin, unlockRuntime, unlockTransition} {
-				if fn != nil {
-					fn()
-				}
+			if unlockPublication != nil {
+				unlockPublication()
+			}
+			if unpin != nil {
+				unpin()
+			}
+			if lead != nil {
+				lead.release()
 			}
 			stopGrant()
 			stopServer()
 			cancel()
+			if mounted && withdrawThrough != 0 {
+				runtime.clearHistoryGrants(withdrawThrough, false)
+			} else if mounted && retire {
+				runtime.retireHistoryGrant(grant)
+			}
 		}()
 		if unlockPublication != nil {
 			transport.finish()
@@ -505,80 +1015,23 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		}
 	}()
 
-	store := session.BackendBindingStore{Root: scope.UserStateRoot, Workspace: scope.Workspace}
-	binding, err := store.LoadRetained(slug)
-	if err != nil || binding.Backend != snajpagentNewBackend || binding.State != "ready" ||
-		binding.Revision != 3 || len(binding.Conversations) != 1 ||
-		binding.SessionIncarnation != audience.handle.Conversation.Session.Incarnation {
-		return target, sessionlaunch.ErrHeld
-	}
-	transition, unlock, err := s.acquireTransitionContext(ctx, unix.LOCK_SH)
+	lead, err = s.openProtectedHistoryLead(ctx, scope)
 	if err != nil {
-		return target, sessionlaunch.ErrHeld
-	}
-	unlockTransition = unlock
-	lock, err := session.LockRuntimeSharedContext(ctx, s.config.AuthorityDir, slug)
-	if err != nil {
-		return target, sessionlaunch.ErrHeld
-	}
-	unlockRuntime = func() { _ = lock.Close() }
-	lockFile, err := lock.DuplicateForChild()
-	if err != nil {
-		return target, sessionlaunch.ErrHeld
-	}
-	unlockRuntime = func() {
-		_ = lockFile.Close()
-		_ = lock.Close()
-	}
-	currentLock := filepath.Join(s.config.AuthorityDir, slug+".lock")
-	admission := SnajpagentReceiptAdmission{ExpectedReceiptID: binding.CreationReceiptID}
-	admit := func(ctx context.Context, requested SnajpagentReceiptScope) (SnajpagentReceiptAdmission, error) {
-		if requested != scope || grant.ctx.Err() != nil || ctx.Err() != nil || !sameSnajpagentHistoryLock(lockFile, currentLock) ||
-			s.requireRegisteredWorkspace(ctx, transition) != nil || s.requireCurrentHostProfile() != nil {
-			return SnajpagentReceiptAdmission{}, sessionlaunch.ErrHeld
+		retire = ctx.Err() == nil && !errors.Is(err, errSnajpagentHistoryBusy)
+		if errors.Is(err, errSnajpagentHistoryAuthority) {
+			withdrawThrough = observedOrder
 		}
-		selected, err := filepath.EvalSymlinks(s.config.HostProfile)
-		if err != nil || selected != s.config.PackageRoot {
-			return SnajpagentReceiptAdmission{}, sessionlaunch.ErrHeld
-		}
-		if pending, err := session.PendingLifecycle(scope.Workspace, slug); err != nil || pending != "" ||
-			session.RequireNoPendingRemoval(scope.Workspace, slug, scope.UserStateRoot) != nil {
-			return SnajpagentReceiptAdmission{}, sessionlaunch.ErrHeld
-		}
-		epoch, err := session.CompletedRemovalHistory(scope.Workspace, slug, scope.UserStateRoot)
-		if err != nil {
-			return SnajpagentReceiptAdmission{}, sessionlaunch.ErrHeld
-		}
-		result := admission
-		result.DeletionHistorySHA256 = epoch
-		return result, nil
-	}
-
-	// Decode the original accepted plain-text input only while admitted. Pass
-	// receipt identity and original byte digest to the ready-custody reader.
-	retained, err := openAdmittedSnajpagentReceipt(ctx, scope, admit)
-	if err != nil {
 		return target, sessionlaunch.ErrHeld
 	}
-	_ = retained.directory.Close()
-	if retained.facts.Sensitive != audience.sensitive || retained.receipt.Request.InitialInput.Text == "" ||
-		len(retained.receipt.Request.InitialInput.AttachmentIDs) != 0 {
+	audience := grant.audience
+	if audience.handle != lead.audience.handle || audience.sensitive != lead.audience.sensitive ||
+		(mounted && audience != lead.audience) {
+		retire = true
 		return target, sessionlaunch.ErrHeld
 	}
-	admission.ExpectedReceiptSHA256 = retained.facts.ReceiptSHA256
-	custody, err := OpenSnajpagentReadyLead(ctx, scope, binding, admit)
-	if err != nil {
-		return target, sessionlaunch.ErrHeld
-	}
-	instance := filepath.Join(runtime.services.HostStateRoot, "instances", custody.Spec.Descriptor.InstanceID)
+	custody := lead.custody
 	ref := audience.handle.Conversation
-	if custody.Spec.InstanceDirectory != instance || custody.Spec.Descriptor.AppStorePath != s.config.PackageRoot ||
-		custody.Spec.Worker.WorkingDirectory != filepath.Join(scope.Workspace, "work", slug) ||
-		custody.Spec.WorkspaceUID == 0 || custody.Spec.WorkspaceUID != uint32(os.Geteuid()) ||
-		ref.Incarnation != custody.Spec.LeadIncarnation || ref.NativeID != custody.Owner.SessionID ||
-		audience.handle.Generation != custody.Owner.InstanceID {
-		return target, sessionlaunch.ErrHeld
-	}
+	instance := custody.Spec.InstanceDirectory
 	services := runtime.services.protected
 	group, err := verifySnajpagentHistoryOwner(ctx, services.host, custody)
 	if err != nil {
@@ -586,8 +1039,8 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 	}
 	pinned, err := services.open(ctx, grant.helpers, snajpagentProtectedSourceRequest{
 		dotdir: filepath.Join(instance, "members", "lead", "dotdir"), executable: filepath.Join(s.config.PackageRoot, "bin", "snajpagent"),
-		cgroup: group, owner: custody.Owner, ref: ref, policyRevision: audience.policyRevision,
-		initialID: retained.facts.Creation.InitialOperationID, initialSequence: custody.Input.Sequence,
+		cgroup: group, owner: custody.Owner, ref: ref, policyRevision: grant.policyRevision,
+		initialID: custody.Input.RequestID, initialSequence: custody.Input.Sequence,
 	})
 	unpin = pinned.close
 	if err != nil || pinned.source == nil || pinned.close == nil || pinned.recheck == nil {
@@ -608,11 +1061,15 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 				runtime.publication.RUnlock()
 			}
 		}()
-		if runtime.grant != grant || ctx.Err() != nil {
+		if runtime.grants[scope] != grant || ctx.Err() != nil {
 			return sessionlaunch.ErrHeld
 		}
-		current, err := OpenSnajpagentReadyLead(ctx, scope, binding, admit)
+		current, err := OpenSnajpagentReadyLead(ctx, scope, lead.binding, lead.admit)
 		if err != nil || !reflect.DeepEqual(current, custody) {
+			retire = ctx.Err() == nil
+			if lead.authorityLost {
+				withdrawThrough = runtime.nextGrant
+			}
 			return sessionlaunch.ErrHeld
 		}
 		currentGroup, err := verifySnajpagentHistoryOwner(ctx, services.host, custody)

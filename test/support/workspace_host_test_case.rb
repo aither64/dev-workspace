@@ -99,6 +99,10 @@ class WorkspaceHostTest < Minitest::Test
     else
       File.write(portal, <<~SH)
         #!/bin/sh
+        if [ "$1 $2" = "snajpagent-runtime retained-inventory" ]; then
+          printf '%s\n' '{"version":1,"disposition":"absent","phases":[]}'
+          exit 0
+        fi
         [ "$1" = pi-team-preflight ] || exit 1
         printf '%s\n' '{"schema":1,"required":false,"sessions":[]}'
       SH
@@ -108,6 +112,7 @@ class WorkspaceHostTest < Minitest::Test
       contract = File.join(package, 'share/workspace-portal/runtime-contract.json')
       FileUtils.mkdir_p(File.dirname(contract))
       contract_data = {
+        'activationTransitionFD' => 1,
         'developmentClusterStateSchema' => DevWorkspaceHost::RUNTIME_CONTRACT.fetch(
           'developmentClusterStateSchema'
         ),
@@ -179,6 +184,18 @@ class WorkspaceHostTest < Minitest::Test
     }
   end
 
+  # These unregister fixtures mock services and use only ordinary or empty
+  # retained state. Give the executing package its normal private read command.
+  def install_empty_snajpagent_inventory_package(host, directory)
+    package = make_package(directory, 'ordinary-unregister-reader')
+    profile = host.instance_variable_get(:@profile)
+    if File.symlink?(profile)
+      File.unlink(profile)
+      File.symlink(package, profile)
+    end
+    host.define_singleton_method(:package_root) { package }
+  end
+
   def with_transition_host(busy: [])
     Dir.mktmpdir('workspace-host-transition-test') do |directory|
       root = make_workspace(directory, 'workspace')
@@ -198,6 +215,10 @@ class WorkspaceHostTest < Minitest::Test
       host = TransitionHost.new(
         candidate:, busy:, env: environment, out: StringIO.new, err: StringIO.new
       )
+      source_package = make_package(directory, 'source-reader-package')
+      host.define_singleton_method(:package_root) do
+        executing_package || (File.symlink?(@profile) ? File.realpath(@profile) : source_package)
+      end
       yield host, {
         root: directory,
         source:,
