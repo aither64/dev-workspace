@@ -1473,11 +1473,34 @@ func (s *Server) inspectRemovedPreparation(ctx context.Context, record sessionPr
 	if deletedThread != "" && proof.ThreadID != deletedThread {
 		return false, creationIdentityHeld
 	}
-	return session.InspectRemovedPreparation(ctx, record.Workspace, record.Slug, s.config.UserStateRoot, session.RemovedPreparationIdentity{
+	original := session.RemovedPreparationIdentity{
 		ThreadID: proof.ThreadID, GoalSHA256: proof.GoalSHA256, Epoch: record.Epoch,
 		TrackingDevice: proof.TrackingDevice, TrackingInode: proof.TrackingInode, Sensitive: receipt.Request.Sensitive,
 		LiveTracking: liveTracking,
-	}, catalogRemoved)
+	}
+	if deletedThread != "" {
+		original.CheckPreparedTargets = func(targets *session.CodexTargets) error {
+			return s.validatePreparedRemovalTargets(ctx, record.Workspace, record.Slug, proof.ThreadID, targets)
+		}
+	}
+	return session.InspectRemovedPreparation(ctx, record.Workspace, record.Slug, s.config.UserStateRoot, original, catalogRemoved)
+}
+
+// The caller holds runtime SH for this live original tracking.
+func (s *Server) validatePreparedRemovalTargets(ctx context.Context, workspace, slug, thread string, targets *session.CodexTargets) error {
+	if targets == nil {
+		return nil // An accepted legacy Delete has no capture.
+	}
+	store, err := teamruntime.NewStore(s.config.UserStateRoot, workspace)
+	if err != nil {
+		return err
+	}
+	release, err := store.LockOperationShared(ctx, slug)
+	if err != nil {
+		return err
+	}
+	defer release()
+	return store.ValidateLifecycleSelection(slug, thread, teamruntime.LifecycleSelection{Operation: "delete", Targets: targets})
 }
 
 // Reconcile a verified ready handoff only under current runtime admission.
@@ -1533,7 +1556,16 @@ func (s *Server) reconcileColdReadyPreparation(ctx context.Context, record sessi
 			return err
 		}
 		if unavailable != nil {
-			return s.holdUnavailablePreparation(record, unavailable)
+			// With no journal, ordinary Ready proof is still available.
+			// Only this proved tombstone can observe a lone first marker.
+			if err := s.proveCreation(receipt); err != nil {
+				return err
+			}
+			if err := s.requireCurrentHostProfileFor(record.Slug); err != nil {
+				return err
+			}
+			_, err := s.inspectRemovedPreparation(ctx, record, receipt, liveTracking, deletedThread, false)
+			return err
 		}
 		err = s.compactPreparationsLocked(ctx, receipt)
 		if errors.As(err, &payload) {

@@ -93,6 +93,9 @@ type RemovedPreparationIdentity struct {
 	Sensitive                     bool
 	// LiveTracking allows only a passive hold of an original Delete journal.
 	LiveTracking string
+	// CheckPreparedTargets permits passive observation of the first marker
+	// for a separately proved live tombstone before the journal exists.
+	CheckPreparedTargets func(*CodexTargets) error
 }
 
 // InspectRemovedPreparation joins the original tracking inode to its one
@@ -128,7 +131,8 @@ func InspectRemovedPreparation(ctx context.Context, workspace, slug, stateRoot s
 	if pending != nil && (pending.Operation != "delete" || pending.ServicePrelude) {
 		return false, held
 	}
-	if original.LiveTracking != "" && (pending == nil || catalogRemoved) {
+	beforeJournal := original.LiveTracking != "" && pending == nil && original.CheckPreparedTargets != nil
+	if original.LiveTracking != "" && (pending == nil && !beforeJournal || catalogRemoved) {
 		return false, held
 	}
 	candidates, err := removalRecoveryCandidates(workspace, slug, stateRoot)
@@ -145,6 +149,13 @@ func InspectRemovedPreparation(ctx context.Context, workspace, slug, stateRoot s
 			return false, err
 		}
 		marker, data, err := readRemovalRecoveryMarker(directory)
+		if beforeJournal && errors.Is(err, os.ErrNotExist) {
+			if info, statErr := os.Lstat(directory); statErr == nil && validatePrivateRemovalDirectory(info) == nil {
+				if entries, readErr := os.ReadDir(directory); readErr == nil && len(entries) == 0 {
+					continue // The first marker was never accepted here.
+				}
+			}
+		}
 		if err != nil {
 			return false, err
 		}
@@ -168,10 +179,16 @@ func InspectRemovedPreparation(ctx context.Context, workspace, slug, stateRoot s
 			return false, err
 		}
 		if terminal != nil {
+			if beforeJournal {
+				if _, _, err := decodeLifecycleObject(data, removalRecoveryMaxBytes); err != nil {
+					return false, err
+				}
+			}
 			completed = append(completed, *terminal)
 		}
 		trackingRoot, relativeTracking := directory, marker.Tracking
-		if original.LiveTracking != "" && marker.OperationID == pending.JournalID {
+		firstMarker := beforeJournal && terminal == nil
+		if firstMarker || original.LiveTracking != "" && pending != nil && marker.OperationID == pending.JournalID {
 			if marker.Tracking != original.LiveTracking || terminal != nil {
 				return false, held
 			}
@@ -204,10 +221,24 @@ func InspectRemovedPreparation(ctx context.Context, workspace, slug, stateRoot s
 		if err != nil {
 			return false, err
 		}
+		if firstMarker && !firstPreparedRemovalMarker(directory, marker, fields) {
+			return false, held
+		}
 		if err := verifyRemovedPreparationManifest(trackingRoot, relativeTracking, marker.Slug, original, targets); err != nil {
 			return false, err
 		}
 		owner, ownerFields, ownerTargets = marker, fields, targets
+	}
+	if beforeJournal {
+		if removalHistoryDigest(completed, "") != original.Epoch {
+			return false, held
+		}
+		if owner.OperationID != "" {
+			if err := original.CheckPreparedTargets(ownerTargets); err != nil {
+				return false, err
+			}
+		}
+		return false, ctx.Err()
 	}
 	if owner.OperationID == "" {
 		return false, held
@@ -250,6 +281,24 @@ func InspectRemovedPreparation(ctx context.Context, workspace, slug, stateRoot s
 	return pending == nil, ctx.Err()
 }
 
+func firstPreparedRemovalMarker(directory string, marker removalRecoveryMarker, fields map[string]json.RawMessage) bool {
+	// Ruby has written only the initial owner envelope at this cut.
+	required := [...]string{"schema", "slug", "workspace", "created_at", "operation_id", "state", "phase", "force", "tracking", "recovery"}
+	for _, key := range required {
+		if _, present := fields[key]; !present {
+			return false
+		}
+	}
+	count := len(required)
+	if _, captured := fields["codex_targets"]; captured {
+		count++
+	}
+	var force bool
+	var created time.Time
+	return marker.Phase == "prepared" && len(fields) == count && matchesRemovalDirectoryName(directory, marker.Slug) &&
+		json.Unmarshal(fields["force"], &force) == nil && json.Unmarshal(fields["created_at"], &created) == nil
+}
+
 func liveRemovalPhasesMatch(journal, marker string) bool {
 	// Each advance publishes the marker before its journal. The live inode
 	// excludes any phase that would require tracking to have moved.
@@ -280,14 +329,7 @@ func pendingRemovalPhasesMatch(journal, marker string, catalogRemoved bool) bool
 // The directory lookup also finds prefix-sharing slugs. Ignore a neighbor
 // only when its private marker and generated name prove its own completion.
 func provedUnrelatedRemoval(directory, workspace string, marker removalRecoveryMarker, data []byte) (bool, error) {
-	if !ValidSlug(marker.Slug) || marker.State != "removed" || marker.Phase != "removed" {
-		return false, nil
-	}
-	stamp, tail, found := strings.Cut(filepath.Base(directory), "-")
-	pid, matches := strings.CutPrefix(tail, marker.Slug+"-")
-	process, pidErr := strconv.Atoi(pid)
-	_, stampErr := time.Parse("20060102T150405.000000Z", stamp)
-	if !found || !matches || stampErr != nil || pidErr != nil || process < 1 || strconv.Itoa(process) != pid {
+	if !ValidSlug(marker.Slug) || marker.State != "removed" || marker.Phase != "removed" || !matchesRemovalDirectoryName(directory, marker.Slug) {
 		return false, nil
 	}
 	if _, _, err := decodeLifecycleObject(data, removalRecoveryMaxBytes); err != nil {
@@ -295,6 +337,14 @@ func provedUnrelatedRemoval(directory, workspace string, marker removalRecoveryM
 	}
 	completed, err := completedRemovalCandidate(directory, workspace, marker.Slug, "", time.Time{}, nil)
 	return completed != nil, err
+}
+
+func matchesRemovalDirectoryName(directory, slug string) bool {
+	stamp, tail, found := strings.Cut(filepath.Base(directory), "-")
+	pid, matches := strings.CutPrefix(tail, slug+"-")
+	process, pidErr := strconv.Atoi(pid)
+	_, stampErr := time.Parse("20060102T150405.000000Z", stamp)
+	return found && matches && stampErr == nil && pidErr == nil && process > 0 && strconv.Itoa(process) == pid
 }
 
 func verifyRemovedPreparationManifest(root, tracking, slug string, original RemovedPreparationIdentity, targets *CodexTargets) error {

@@ -19,6 +19,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -27,6 +28,7 @@ import (
 	"github.com/aither64/codex-web/conversation"
 	"github.com/aither64/dev-workspace/portal/internal/creationprogress"
 	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 	"github.com/aither64/dev-workspace/portal/internal/uploads"
 	"github.com/aither64/dev-workspace/portal/internal/userstate"
 	"golang.org/x/sys/unix"
@@ -1971,8 +1973,8 @@ func TestCreationWriterConfirmedSessionDeleteWaitsForPreparationCompaction(t *te
 	}
 }
 
-func TestCreationWriterColdHoldsLegacyObservedPreparationTombstone(t *testing.T) {
-	owner, record, receipt, file := interactiveWriterPreparation(t)
+func deleteLegacyCreationWriterFile(t *testing.T, owner *Server, record sessionPreparation, file string) string {
+	t.Helper()
 	peer := reopenManagedNewServer(t, owner.config)
 	target, err := peer.resolveUploads(t.Context(), "s-"+record.Slug, true)
 	if err != nil || !target.Writable {
@@ -1991,6 +1993,12 @@ func TestCreationWriterColdHoldsLegacyObservedPreparationTombstone(t *testing.T)
 		t.Fatalf("legacy delete did not reclaim the tombstoned file's directory: %v", err)
 	}
 	peer.Close()
+	return backend.ScopeID
+}
+
+func TestCreationWriterColdHoldsLegacyObservedPreparationTombstone(t *testing.T) {
+	owner, record, receipt, file := interactiveWriterPreparation(t)
+	scope := deleteLegacyCreationWriterFile(t, owner, record, file)
 	owner.Close()
 	other := creationReceipt{Schema: 1, Workspace: receipt.Workspace, ReceiptID: strings.Repeat("b", 64), DeletionHistorySHA256: planDigest(""),
 		Request: creationRequest{Kind: "new", Slug: "unrelated", Goal: "ordinary text"}, State: "paused", Attempt: 1}
@@ -2015,10 +2023,10 @@ func TestCreationWriterColdHoldsLegacyObservedPreparationTombstone(t *testing.T)
 				if err := json.Unmarshal(tombstone, &catalog); err != nil {
 					t.Fatal(err)
 				}
-				group, id, key, value := "scopes", backend.ScopeID, "thread", json.RawMessage(`"wrong-thread"`)
+				group, id, key, value := "scopes", scope, "thread", json.RawMessage(`"wrong-thread"`)
 				switch variant {
 				case "changed-claim":
-					group, id, key, value = "submissions", backend.ScopeID+"/initial/preparation:"+record.RequestID, "text", json.RawMessage(`"changed original"`)
+					group, id, key, value = "submissions", scope+"/initial/preparation:"+record.RequestID, "text", json.RawMessage(`"changed original"`)
 				case "invalid-completion":
 					group, id, key, value = "files", record.Snapshot.Input.Attachments[0], "offset", json.RawMessage(`0`)
 				}
@@ -2152,7 +2160,28 @@ runner = fixture.send(:runner_for, workspace, authority_dir: authority, env: {
 })
 operation = (mode == 'neighbor' ? 'b' : 'a') * 64
 journal = runner.send(:lifecycle_journal_file, slug, 'delete')
-if mode == 'marker-ahead'
+if mode == 'before-journal'
+  runner.define_singleton_method(:write_removal_journal!) do |_, removal|
+    marker = JSON.parse(File.read(File.join(removal.fetch('recovery'), 'recovery.json')))
+    fixture.assert_equal(removal, marker)
+    fixture.assert_equal('prepared', marker.fetch('phase'))
+    raise DevSession::Error, 'fixture interrupted after the first marker'
+  end
+  problem = fixture.assert_raises(DevSession::Error) { runner.delete(slug, as_is: true, force: true, operation_id: operation) }
+  fixture.assert_equal('fixture interrupted after the first marker', problem.message)
+  fixture.refute(File.exist?(journal))
+  fixture.refute(File.exist?(calls))
+elsif mode == 'resume-first-journal'
+  owner = runner.send(:pending_removal_metadata, slug)
+  fixture.assert_equal(operation, owner.fetch('operation_id'))
+  runner.delete(slug, as_is: true, force: true, operation_id: operation)
+  finished = JSON.parse(File.read(File.join(owner.fetch('recovery'), 'recovery.json')))
+  keys = %w[operation_id slug workspace tracking recovery created_at force codex_targets]
+  fixture.assert_equal(owner.slice(*keys), finished.slice(*keys))
+  fixture.assert_equal('removed', finished.fetch('phase'))
+  fixture.refute(File.exist?(journal))
+  fixture.assert_equal(1, File.readlines(calls).length)
+elsif mode == 'marker-ahead'
   write = runner.method(:write_removal_journal!)
   runner.define_singleton_method(:write_removal_journal!) do |name, removal|
     raise DevSession::Error, 'fixture interrupted after the runtime-retired marker' if removal.fetch('phase') == 'runtime_retired'
@@ -2202,6 +2231,163 @@ end
 STDOUT.flush
 exit! 0
 `
+
+func TestCreationWriterColdReopensBeforeFirstRemovalJournal(t *testing.T) {
+	portal := os.Getenv("WRITER_REMOVAL_FIXTURE_PORTAL")
+	if portal == "" {
+		t.Skip("requires the disposable workspace-portal fixture binary")
+	}
+	repository, err := filepath.Abs("../../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, variant := range []string{"intact", "observed-tombstone"} {
+		t.Run(variant, func(t *testing.T) {
+			s, record, receipt, file := interactiveWriterPreparation(t)
+			if variant == "observed-tombstone" {
+				deleteLegacyCreationWriterFile(t, s, record, file)
+			}
+			s.Close()
+			other := creationReceipt{Schema: 1, Workspace: receipt.Workspace, ReceiptID: strings.Repeat("b", 64), DeletionHistorySHA256: planDigest(""),
+				Request: creationRequest{Kind: "new", Slug: "unrelated", Goal: "ordinary text"}, State: "paused", Attempt: 1}
+			writeCreationWriterJSON(t, s.creationPath(other.Request.Slug), other)
+			run := func(mode string) {
+				t.Helper()
+				ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+				defer cancel()
+				cmd := exec.CommandContext(ctx, "ruby", "-e", creationWriterRemovalScript, repository, s.config.Workspace,
+					s.config.UserStateRoot, portal, record.Slug, s.config.AuthorityDir, mode)
+				if output, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("disposable ordinary removal (%s): %v\n%s", mode, err, output)
+				}
+			}
+			run("before-journal")
+			root := userstate.WorkspaceDirectory(s.config.UserStateRoot, "removed", s.config.Workspace)
+			markers, err := filepath.Glob(filepath.Join(root, "*-"+record.Slug+"-*", "recovery.json"))
+			if err != nil || len(markers) != 1 {
+				t.Fatalf("expected the original private marker: %v %v", markers, err)
+			}
+			checkMarker := unchangedCreationWriterFile(t, markers[0])
+			checkReceipt := unchangedCreationWriterFile(t, s.creationPath(record.Slug))
+			checkEvidence := unchangedCreationWriterFile(t, s.creationEvidencePath(receipt))
+			catalog := filepath.Join(s.uploadStore.Directory, "catalog.json")
+			var checkCatalog, checkSelection func()
+			if variant == "intact" {
+				// Ordinary compaction can atomically replace an equal catalog.
+				original := readOccupancyFixture(t, catalog)
+				checkCatalog = func() { assertManagedNewFile(t, catalog, original) }
+				checkSelection = unchangedCreationWriterFile(t, file)
+			} else {
+				checkCatalog = unchangedCreationWriterFile(t, catalog)
+				checkSelection = unchangedCreationWriterFile(t, s.preparationPath(record.RequestID, false))
+			}
+			effects := filepath.Join(t.TempDir(), "creation-cli")
+			s.config.DevSession = effects + ".sh"
+			if err := os.WriteFile(s.config.DevSession, []byte("#!/bin/sh\ntouch '"+effects+"'\nexit 1\n"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			cold, err := New(s.config)
+			if err != nil {
+				t.Fatalf("sole cold startup at the first removal marker: %v", err)
+			}
+			defer cold.Close()
+			response := httptest.NewRecorder()
+			cold.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/sessions/"+other.Request.Slug+"/creation", nil))
+			if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), other.ReceiptID) {
+				t.Errorf("unrelated status at the first removal marker: %d %s", response.Code, response.Body.String())
+			}
+			if variant == "intact" {
+				if original, err := readPreparation(cold.preparationPath(record.RequestID, true), record.Workspace); err != nil || original.Terminal != "ready" {
+					t.Errorf("intact ready UUID did not compact normally: %+v %v", original, err)
+				}
+			} else {
+				input := record.Snapshot.Input
+				response := postPreparation(t, cold, record.RequestID, input.RawPrompt, "", url.Values{
+					"uploadScope": {input.UploadScope}, "attachmentIds": input.Attachments,
+				})
+				if response.Code < 400 {
+					t.Errorf("first-marker tombstone admitted replay: %d %s", response.Code, response.Body.String())
+				}
+				if err := cold.collectUploads(t.Context()); err == nil {
+					t.Error("first-marker tombstone conferred cleanup")
+				}
+			}
+			cold.Close()
+			checkMarker()
+			checkReceipt()
+			checkEvidence()
+			checkCatalog()
+			checkSelection()
+			if _, err := os.Lstat(effects); !os.IsNotExist(err) {
+				t.Fatalf("first-marker observation dispatched a creation CLI: %v", err)
+			}
+			journal := filepath.Join(record.Workspace, "worktrees", ".locks", record.Slug+".removal.json")
+			if _, err := os.Lstat(journal); !os.IsNotExist(err) || session.RequireNoPendingRemoval(record.Workspace, record.Slug, s.config.UserStateRoot) == nil {
+				t.Errorf("first marker did not retain exclusive retry admission: %v", err)
+			}
+			run("resume-first-journal")
+		})
+	}
+}
+
+func TestCreationWriterFirstMarkerWaitsForRosterOwner(t *testing.T) {
+	s, store, summary, _ := lifecycleBoundCaptureFixture(t)
+	ctx := t.Context()
+	workspace, slug, thread := summary.Workspace, summary.Slug, summary.Codex.ThreadID
+	runtime, err := session.LockRuntimeShared(s.config.AuthorityDir, slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer runtime.Close()
+	releaseWriter, err := store.LockOperation(ctx, slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer := sync.OnceFunc(releaseWriter)
+	defer writer()
+	capture, err := store.CaptureLifecycleTargets(slug, thread, "delete")
+	if err != nil || capture == nil || len(capture.Members) != 1 {
+		t.Fatalf("original bound capture unavailable: %v", err)
+	}
+	short, cancelShort := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancelShort()
+	if err := s.validatePreparedRemovalTargets(short, workspace, slug, thread, nil); err != nil {
+		t.Fatalf("legacy absent capture waited on a Team writer: %v", err)
+	}
+	if err := s.validatePreparedRemovalTargets(short, workspace, slug, thread, capture); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("capture entered validation with an exclusive Team writer: %v", err)
+	}
+	// Publish the roster shape of a pending Add while its owning writer
+	// still has the operation lock. The old capture cannot validate it.
+	if _, err := store.Update(ctx, slug, thread, false, func(roster *teamruntime.Roster) error {
+		roster.Members = append(roster.Members, teamruntime.Member{
+			Address: "implementer1", Role: "implementer", Index: 1, Behavior: "general", Purpose: "general",
+			Instructions: "Pending member task.", Access: "workspace_write", State: "creating", AddedAt: time.Now().UTC(),
+		})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	writer()
+	if err := s.validatePreparedRemovalTargets(ctx, workspace, slug, thread, capture); err == nil {
+		t.Fatal("original capture accepted the changed roster")
+	}
+	restore, err := store.LockOperation(ctx, slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Update(ctx, slug, thread, false, func(roster *teamruntime.Roster) error {
+		roster.Members = roster.Members[:1]
+		return nil
+	}); err != nil {
+		restore()
+		t.Fatal(err)
+	}
+	restore()
+	if err := s.validatePreparedRemovalTargets(ctx, workspace, slug, thread, capture); err != nil {
+		t.Fatalf("exact original capture after writer exit: %v", err)
+	}
+}
 
 func TestCreationWriterColdReopensAcrossOrdinaryRemovalUploadTail(t *testing.T) {
 	portal := os.Getenv("WRITER_REMOVAL_FIXTURE_PORTAL")

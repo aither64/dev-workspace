@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/piruntime"
@@ -21,11 +22,14 @@ func TestInspectRemovedPreparationRequiresOriginalOwner(t *testing.T) {
 	for _, variant := range []string{"pending", "changed-target", "changed-epoch", "changed-manifest", "live-successor", "residual-journal", "completed",
 		"neighboring-terminal", "neighboring-malformed", "neighboring-conflicting", "neighboring-prepared",
 		"before-rename", "before-rename-marker-ahead", "before-rename-missing-journal", "before-rename-changed-inode",
-		"before-rename-moved-phase", "before-rename-removed-claim", "before-rename-duplicate-tracking", "before-rename-malformed"} {
+		"before-rename-moved-phase", "before-rename-removed-claim", "before-rename-duplicate-tracking", "before-rename-malformed",
+		"first-marker", "first-marker-empty", "first-marker-advanced", "first-marker-changed-target", "first-marker-conflicting",
+		"first-marker-case-state", "first-marker-case-schema", "first-marker-case-targets", "first-marker-extra"} {
 		t.Run(variant, func(t *testing.T) {
 			workspace, stateRoot, slug := t.TempDir(), t.TempDir(), "example"
 			neighboring := strings.HasPrefix(variant, "neighboring-")
-			live := strings.HasPrefix(variant, "before-rename")
+			first := strings.HasPrefix(variant, "first-marker")
+			live := first || strings.HasPrefix(variant, "before-rename")
 			if neighboring {
 				slug = "topic"
 			}
@@ -58,6 +62,14 @@ func TestInspectRemovedPreparationRequiresOriginalOwner(t *testing.T) {
 				t.Fatal(err)
 			}
 			targets := &CodexTargets{Incarnation: strings.Repeat("b", 64), Revision: 5, ThreadID: "current-root", Members: []CodexTargetMember{}}
+			if first {
+				original.CheckPreparedTargets = func(candidate *CodexTargets) error {
+					if !SameCodexTargets(candidate, targets) {
+						return errors.New("test capture changed")
+					}
+					return nil
+				}
+			}
 			now := time.Now().UTC().Format(time.RFC3339Nano)
 			marker := map[string]any{"schema": 1, "slug": slug, "workspace": workspace, "operation_id": strings.Repeat("c", 64),
 				"state": "prepared", "phase": "tracking_committed", "tracking": "work", "recovery": directory,
@@ -68,7 +80,10 @@ func TestInspectRemovedPreparationRequiresOriginalOwner(t *testing.T) {
 					marker["phase"] = "worktrees_removed"
 				}
 			}
-			if variant != "completed" && !neighboring && variant != "before-rename-missing-journal" {
+			if first {
+				marker["phase"] = "prepared"
+			}
+			if variant != "completed" && !neighboring && !first && variant != "before-rename-missing-journal" {
 				if variant == "changed-target" {
 					marker["codex_targets"] = &CodexTargets{Incarnation: targets.Incarnation, Revision: 5, ThreadID: "different-current-root", Members: []CodexTargetMember{}}
 				}
@@ -102,10 +117,40 @@ func TestInspectRemovedPreparationRequiresOriginalOwner(t *testing.T) {
 				}
 			case "before-rename-malformed":
 				marker["force"] = "true"
+			case "first-marker-advanced":
+				marker["phase"] = "validated"
+			case "first-marker-changed-target":
+				changed := targets.Clone()
+				changed.Revision++
+				marker["codex_targets"] = changed
+			case "first-marker-case-state":
+				marker["State"] = marker["state"]
+				delete(marker, "state")
+			case "first-marker-case-schema":
+				marker["Schema"] = marker["schema"]
+				delete(marker, "schema")
+			case "first-marker-case-targets":
+				marker["Codex_Targets"] = marker["codex_targets"]
+				delete(marker, "codex_targets")
+			case "first-marker-extra":
+				marker["worktrees_sealed"] = true
 			}
 			data, _ := json.Marshal(marker)
-			if err := os.WriteFile(filepath.Join(directory, "recovery.json"), data, 0600); err != nil {
-				t.Fatal(err)
+			if variant != "first-marker-empty" {
+				if err := os.WriteFile(filepath.Join(directory, "recovery.json"), data, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if variant == "first-marker-conflicting" {
+				other := filepath.Join(root, "20261212T154501.123457Z-"+slug+"-178")
+				if err := os.Mkdir(other, 0700); err != nil {
+					t.Fatal(err)
+				}
+				marker["recovery"], marker["operation_id"] = other, strings.Repeat("e", 64)
+				data, _ := json.Marshal(marker)
+				if err := os.WriteFile(filepath.Join(other, "recovery.json"), data, 0600); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if neighboring {
 				neighbor := filepath.Join(root, "20261212T154501.123457Z-topic-extra-178")
@@ -133,7 +178,8 @@ func TestInspectRemovedPreparationRequiresOriginalOwner(t *testing.T) {
 			}
 			complete, err := InspectRemovedPreparation(t.Context(), workspace, slug, stateRoot, original, variant == "before-rename-removed-claim")
 			wantComplete := variant == "completed" || variant == "neighboring-terminal"
-			positive := variant == "pending" || variant == "residual-journal" || wantComplete || variant == "before-rename" || variant == "before-rename-marker-ahead"
+			positive := variant == "pending" || variant == "residual-journal" || wantComplete || variant == "before-rename" || variant == "before-rename-marker-ahead" ||
+				variant == "first-marker" || variant == "first-marker-empty"
 			if (err == nil) != positive || complete != wantComplete {
 				t.Fatalf("removal proof: complete=%t, err=%v", complete, err)
 			}
