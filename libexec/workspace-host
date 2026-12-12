@@ -1707,6 +1707,7 @@ module DevWorkspaceHost
         'DEV_WORKSPACE_DEFER_TRACKING' => '1',
         'DEV_WORKSPACES_STATE' => @state
       )
+      environment['DEV_WORKSPACES_CONFIG'] = File.expand_path(@config) if argv.first == 'attach'
       [environment, private_command, arguments]
     end
 

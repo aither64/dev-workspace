@@ -1750,9 +1750,17 @@ module DevSession
       goal_snapshot&.close!
     end
 
-    def attach(input, as_is:)
+    def attach(input, as_is:, ordinary_admission: nil)
       slug = lookup_slug(input, as_is:)
+      if (incarnation = managed_attach_incarnation(slug))
+        raise Error, 'managed snajpagent attach requires the installed command' unless block_given?
+
+        return yield slug, incarnation
+      end
+      ordinary_admission&.call
       session = with_slug_lock(slug) do
+        raise Error, 'session backend changed during attach; rerun it' if managed_attach_incarnation(slug)
+
         select_tmux_for_slug!(slug)
         reject_conflicting_lifecycle_journal!(slug)
         session = ensure_managed_session!(slug)
@@ -1760,6 +1768,58 @@ module DevSession
         reconcile_native_client!(slug, session)
       end
       attach_to_session(session)
+    end
+
+    private def managed_attach_incarnation(slug)
+      binding = WorkspaceSessionBackends.retained_binding(@workspace_state_root, workspace, slug)
+      work = load_portal_manifest(portal_file(slug), required: false, expected_slug: slug, passive_snajpagent: true)
+      archived = load_portal_manifest(File.join(archive_dir(slug), PORTAL_MANIFEST),
+                                     required: false, expected_slug: slug, passive_snajpagent: true)
+      receipt_path, legacy_journal = WorkspaceSessionBackends.creation_paths(@workspace_state_root, workspace, slug)
+      receipt = if path_exists?(receipt_path)
+                  WorkspaceSessionBackends.private_directory!(File.dirname(receipt_path))
+                  WorkspaceSessionBackends.read!(receipt_path, maximum: 12 * MAX_MESSAGE_BYTES + 16_384)
+                end
+      workspace_key = File.basename(File.dirname(File.dirname(receipt_path)))
+      continuation = File.join(@workspace_state_root, 'snajpagent', workspace_key, 'creation', "#{slug}.json")
+      has_continuation = path_exists?(continuation)
+      native_binding = binding && binding['backend'] == 'snajpagent'
+      if receipt
+        schema, request = receipt.values_at('schema', 'request')
+        unless schema.is_a?(Integer) && (1..6).cover?(schema) && receipt['workspace'] == workspace &&
+               request.is_a?(Hash) && request['slug'] == slug
+          raise Error, 'invalid attach receipt identity'
+        end
+        native_receipt = schema == 6 || receipt.key?('snajpagent') || request['backend'] == 'snajpagent'
+      end
+      unless native_binding || native_receipt || work&.fetch('schema') == 8 ||
+             archived&.fetch('schema') == 8 || has_continuation
+        return nil
+      end
+
+      incarnation = binding&.fetch('session_incarnation')
+      lead = binding&.fetch('conversations')
+      unless native_binding && binding.values_at('revision', 'state') == [3, 'ready'] &&
+             lead.length == 1 && lead.first.values_at('address', 'state') == %w[lead ready] &&
+             work&.fetch('schema') == 8 && work.dig('backend', 'session_incarnation') == incarnation &&
+             work.dig('creation', 'state') == 'ready' && !work.key?('forked_from') &&
+             !work.key?('finalized_at') && !work.key?('archive_operation_id') && !archived &&
+             schema == 6 && receipt['receiptId'] == binding['creation_receipt_id'] &&
+             request.values_at('kind', 'backend') == %w[new snajpagent] &&
+             receipt.dig('snajpagent', 'sessionIncarnation') == incarnation && has_continuation
+        raise Error, 'managed snajpagent attach is held'
+      end
+      stat = File.lstat(continuation)
+      lock_root = File.dirname(legacy_journal)
+      legacy_paths = [legacy_journal, File.join(lock_root, "#{slug}.fork.json"), File.join(lock_root, "#{slug}.start.json")]
+      legacy_paths << authority_file(slug) if @authority_dir
+      unless stat.file? && stat.uid == Process.euid && (stat.mode & 0o777) == 0o600 &&
+             legacy_paths.none? { |path| path_exists?(path) }
+        raise Error, 'managed snajpagent attach is held'
+      end
+      incarnation
+    rescue Error, WorkspaceSessionBackends::Error, SystemCallError, KeyError, TypeError
+      raise Error, 'session attach evidence is unavailable or conflicting'
     end
 
     # Rebuild terminal authority without thread/resume or a native client. The
@@ -12144,7 +12204,9 @@ module DevSession
                     (command == 'monitor' && %w[status resolve].include?(@argv.first))
         with_transition_lock(File::LOCK_SH, read_only:) do |file|
           validate_command_generation!
-          if command == 'communication' || command == 'archive-check' && @argv.include?('--archive-preparation-input')
+          if command == 'attach'
+            run_attach(file)
+          elsif command == 'communication' || command == 'archive-check' && @argv.include?('--archive-preparation-input')
             with_communication_invocation(file) { run_command(command) }
           else
             run_command(command)
@@ -12213,7 +12275,7 @@ module DevSession
       when 'fork'
         run_fork
       when 'attach'
-        run_single_slug { |runner, slug, opts| runner.attach(slug, as_is: opts[:as_is]) }
+        run_attach(nil)
       when 'resume'
         run_single_slug { |runner, slug, opts| runner.resume(slug, as_is: opts[:as_is]) }
       when 'sync'
@@ -12360,7 +12422,7 @@ module DevSession
     # These parsers establish intent before their locked Runner owner performs
     # provider admission. Routing here grants no mutation permission.
     def validate_command_generation!
-      if %w[fork start resume archive delete revive team].include?(@command)
+      if %w[attach fork start resume archive delete revive team].include?(@command)
         validate_selected_generation!
       else
         validate_host_generation!
@@ -12642,6 +12704,51 @@ module DevSession
       require_arity!(1, @argv, 'command')
 
       yield runner, @argv.fetch(0), opts
+    end
+
+    def run_attach(transition)
+      run_single_slug do |runner, input, opts|
+        runner.attach(input, as_is: opts.fetch(:as_is), ordinary_admission: method(:validate_host_generation!)) do |slug, incarnation|
+          exec_managed_attach(runner.workspace, slug, incarnation, transition)
+        end
+      end
+    end
+
+    def exec_managed_attach(workspace, slug, incarnation, transition)
+      workspace_name = @env['DEV_WORKSPACE_NAME']
+      registry = @env['DEV_WORKSPACES_CONFIG']
+      state = @env['DEV_WORKSPACES_STATE']
+      unless transition && @host_profile && @expected_host_generation && @expected_host_profile_token &&
+             @authority_dir && [registry, state].all? { |path| path&.start_with?('/') && File.expand_path(path) == path } &&
+             workspace_name&.match?(/\A[a-z0-9][a-z0-9-]{0,62}\z/) && @input.tty? && @out.tty?
+        raise Error, 'managed snajpagent attach requires an installed workspace and terminal'
+      end
+      current, inherited = File.lstat(@transition_lock), transition.stat
+      unless current.file? && inherited.file? && current.dev == inherited.dev && current.ino == inherited.ino &&
+             inherited.uid == Process.euid && (inherited.mode & 0o777) == 0o600
+        raise Error, 'managed snajpagent attach cannot verify the transition lock'
+      end
+      package = File.realpath(@expected_host_generation)
+      helper = File.join(package, 'bin/workspace-portal')
+      marker = WorkspaceSessionBackends.read!(
+        File.join(package, 'share/dev-workspace/snajpagent-terminal-attach.json'), maximum: 4096, private_state: false
+      )
+      unless marker.keys.sort == %w[schema terminal_fd_contract] &&
+             marker['schema'].eql?(1) && marker['terminal_fd_contract'].eql?(1) &&
+             File.file?(helper) && File.executable?(helper)
+        raise Error, 'selected package does not support managed snajpagent attach'
+      end
+      identity = JSON.generate(CommunicationInvocation.profile_identity(@host_profile))
+      validate_selected_generation!
+      exec(helper, 'snajpagent-runtime', 'attach-lead', '--workspace', workspace, '--workspace-name', workspace_name,
+           '--workspace-registry', registry, '--authority-dir', @authority_dir, '--user-state-root', state,
+           '--package-root', package, '--host-profile', @host_profile, '--transition-lock', @transition_lock,
+           '--expected-profile-identity', identity, '--slug', slug, '--session-incarnation', incarnation,
+           4 => transition, close_others: true)
+    rescue WorkspaceSessionBackends::Error
+      raise Error, 'selected package does not support managed snajpagent attach'
+    rescue IOError, SystemCallError
+      raise Error, 'managed snajpagent attach helper is unavailable'
     end
 
     def run_list
