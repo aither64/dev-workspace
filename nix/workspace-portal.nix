@@ -1,3 +1,4 @@
+{ snajpagentTerminalAttach }:
 {
   activationEnvironmentAliases ? [ ],
   bash,
@@ -48,6 +49,19 @@ let
     launch_request_schema = 1;
     supervisor_protocol = 1;
   });
+  # Validate the effective package here, including after a caller uses override.
+  attachPackage = if snajpagentTerminalAttach == null then null else snajpagentTerminalAttach.package;
+  validTerminalAttachPackage =
+    attachPackage == null
+    || (
+      lib.isDerivation snajpagentPackage
+      && (snajpagentPackage.sourceRevision or null) == attachPackage.sourceRevision
+      && snajpagentPackage.drvPath == attachPackage.drvPath
+      && snajpagentPackage.outPath == attachPackage.outPath
+      && toString snajpagentPackage == toString attachPackage
+    );
+  snajpagentExecutable =
+    "${if attachPackage == null then snajpagentPackage else attachPackage}/bin/snajpagent";
   reviewAssets = import ./review-ui.nix {
     inherit buildNpmPackage lib git doCheck;
   };
@@ -347,6 +361,8 @@ let
 in
 assert lib.assertMsg validActivationEnvironmentAliases
   "dev-workspace activation environment aliases must be unique uppercase names";
+assert lib.assertMsg validTerminalAttachPackage
+  "snajpagent terminal attach requires the canonical locked native derivation and output";
 assert lib.assertMsg validPiProviderConfig
   "dev-workspace piProviderConfig requires a schema-1 catalog/default object bounded to 1 MiB";
 assert lib.assertMsg validPiModelConfig
@@ -396,7 +412,7 @@ buildGoModule ({
   postInstall = ''
     mkdir -p "$out/libexec/workspace-portal" "$out/share/dev-workspace"
     ${lib.optionalString (snajpagentPackage != null) ''
-      ln -s ${snajpagentPackage}/bin/snajpagent "$out/bin/snajpagent"
+      ln -s ${snajpagentExecutable} "$out/bin/snajpagent"
       install -Dm444 ${snajpagentRuntimeManifest} "$out/share/dev-workspace/snajpagent-runtime.json"
     ''}
     ${lib.optionalString (providerFallbackJSON != null) ''
@@ -627,7 +643,7 @@ buildGoModule ({
     test -x "$out/bin/workspace-portal"
     ${lib.optionalString (snajpagentPackage != null) ''
       test -x "$out/bin/snajpagent"
-      test "$(readlink "$out/bin/snajpagent")" = ${snajpagentPackage}/bin/snajpagent
+      test "$(readlink "$out/bin/snajpagent")" = ${snajpagentExecutable}
       ${ruby}/bin/ruby -r ${src}/libexec/workspace-snajpagent-host.rb - "$out" "$TMPDIR/workspace" <<'RUBY'
       package, workspace = ARGV
       instance = '11111111-1111-4111-8111-111111111111'
@@ -658,6 +674,24 @@ buildGoModule ({
         "$out/bin/snajpagent" --dotdir "$fixture/dotdir" --config "$fixture/config.ini" \
         --auth-dir "$fixture/auth" login status >"$fixture/status"
       grep -Fx 'codex: chatgpt (not logged in)' "$fixture/status"
+    ''}
+    ${lib.optionalString (attachPackage != null) ''
+      (
+        set -e
+        # A short directory keeps the fixture's Unix socket within sun_path.
+        attach_tmp=$(${coreutils}/bin/mktemp -d /tmp/snajpagent-attach.XXXXXXXX)
+        trap '${coreutils}/bin/rm -rf -- "$attach_tmp"' EXIT
+        attach_test=${lib.escapeShellArg "${attachPackage.src}/tests/test_session_attach_fd.py"}
+        printf '%s  %s\n' fcfcb2437331c71c49107a2ea40bd7b600326bf8d7c3339d79b5d239e2fbc119 "$attach_test" \
+          | ${coreutils}/bin/sha256sum --check
+        # timeout signals the process group, including any fixture child.
+        ${coreutils}/bin/timeout --kill-after=5s 60s \
+          ${coreutils}/bin/env -i HOME="$attach_tmp" TMPDIR="$attach_tmp" LC_ALL=C.UTF-8 \
+          LOCALE_ARCHIVE=${snajpagentTerminalAttach.glibcLocales}/lib/locale/locale-archive \
+          ${contractPython}/bin/python3 "$attach_test" "$out/bin/snajpagent"
+        printf '%s\n' '{"schema":1,"terminal_fd_contract":1}' >"$attach_tmp/marker.json"
+        install -Dm444 "$attach_tmp/marker.json" "$out/share/dev-workspace/snajpagent-terminal-attach.json"
+      )
     ''}
     cmp ${codexModelCatalog} "$out/share/workspace-portal/codex-models.json"
     test "$(sha256sum "$out/share/workspace-portal/codex-models.json" | cut -d' ' -f1)" = 8e13505e9735049a6fd25579d30525bb8c3a1d016b00d9a0cdf98d804fa579b8

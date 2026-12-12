@@ -119,7 +119,7 @@ Codex; other consumers can use the same helper for their system command.
 
 `lib.mkPackageWithSnajpagent nativePackage { inherit pkgs; }` assembles a managed
 portal. It takes the selected native derivation as its first argument and the
-same argument set as `lib.mkPackage` as its second. To replace the former
+ordinary portal options as its second. To replace the former
 generic `snajpagent-candidate` export, define a package output in the consumer's
 flake using this factory.
 
@@ -127,8 +127,16 @@ Pin a tested native revision in the consumer lock and assert that
 `nativePackage.sourceRevision` matches it before calling the factory. The
 package smoke checks the bundled executable link, supervisor marker,
 rejection of a missing launch request, and local `--auth-dir` login status.
-Verify every managed interface the consumer needs, including private history
-and terminal attachment, on the pinned native package.
+Verify every managed interface the consumer needs on the pinned package.
+
+For managed terminal attach, build with the native derivation from this
+flake's locked input and pass its full revision as
+`snajpagentTerminalAttachRevision` in the second argument set. The build
+tests the terminal frontend over an inherited descriptor in a PTY, using the
+installed native link. It writes
+`share/dev-workspace/snajpagent-terminal-attach.json` only after that test
+passes. The default `null` keeps the standard smoke checks and omits the
+attach marker. Verify workspace admission and private history separately.
 
 If `portal` names the dev-workspace input, setting
 `portal.inputs.snajpagent.follows = "native"` also selects the standalone

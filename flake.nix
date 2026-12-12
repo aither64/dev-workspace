@@ -88,9 +88,27 @@
           piProviderConfig ? null,
           piModelConfig ? null,
           providerFallbackConfig ? null,
+          snajpagentTerminalAttachRevision ? null,
           userNamespace ? "dev-workspaces",
         }:
-        pkgs.callPackage ./nix/workspace-portal.nix {
+        let
+          snajpagentTerminalAttach =
+            if snajpagentTerminalAttachRevision == null then
+              null
+            else
+              assert nixpkgs.lib.assertMsg (
+                pkgs.stdenv.hostPlatform.isLinux
+                && builtins.isString snajpagentTerminalAttachRevision
+                && builtins.match "[0-9a-f]{40}" snajpagentTerminalAttachRevision != null
+                && snajpagentTerminalAttachRevision == (snajpagent.rev or null)
+              ) "snajpagent terminal attach requires the exact locked Linux native revision";
+              {
+                package = snajpagentNative;
+                # Use the same locale archive as the native install check.
+                inherit (import snajpagent.inputs.nixpkgs { inherit system; }) glibcLocales;
+              };
+        in
+        pkgs.callPackage (import ./nix/workspace-portal.nix { inherit snajpagentTerminalAttach; }) {
           src = self;
           codex = mkCodexPackage {
             inherit pkgs;

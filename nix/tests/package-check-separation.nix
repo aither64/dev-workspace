@@ -18,6 +18,15 @@ let
     piProviderConfig = { schema = 1; catalog = { }; default = { }; };
   }).overrideAttrs (old: { postInstall = old.postInstall + "\n# downstream installation\n"; });
   checkedComposed = composed.override { doCheck = true; };
+  native = self.packages.${system}.snajpagent;
+  managed = self.lib.mkPackageWithSnajpagent pkgs.hello { inherit pkgs; };
+  attach = package: revision: self.lib.mkPackageWithSnajpagent package {
+    inherit pkgs;
+    snajpagentTerminalAttachRevision = revision;
+  };
+  rejects = package: !(builtins.tryEval package.drvPath).success;
+  hasAttachProbe = package: lib.hasInfix "snajpagent-terminal-attach.json" package.postFixup
+    || lib.hasInfix "test_session_attach_fd.py" package.postFixup;
   checkNames = builtins.attrNames self.checks.${system};
   essentialNames = [
     "package" "ruby-essential-verification" "package-check-separation"
@@ -65,6 +74,12 @@ assert !(self.packages.${system} ? snajpagent-candidate);
 assert (self.lib.mkPackageWithSnajpagent null { inherit pkgs; }).drvPath == package.drvPath;
 assert !(lib.hasInfix "/bin/snajpagent" package.postInstall)
   && !(lib.hasInfix "snajpagent-runtime.json" package.postInstall);
+assert !(hasAttachProbe package) && !(hasAttachProbe managed) && !(hasInput managed native);
+assert rejects (attach null native.sourceRevision);
+assert rejects (attach native "wrong-revision");
+assert rejects (attach native (lib.concatStrings (lib.replicate 40 "0")));
+assert rejects (attach (pkgs.hello // { inherit (native) sourceRevision; }) native.sourceRevision);
+assert rejects ((attach native native.sourceRevision).override { snajpagentPackage = pkgs.hello; });
 assert self.apps.${system}.workspace-host.program == "${package}/bin/workspace-host";
 assert checkedPackage.doCheck && self.checks.${system}.package.drvPath == checkedPackage.drvPath;
 assert package ? rubyChecks && builtins.all (name: builtins.elem name checkNames)
