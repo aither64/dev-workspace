@@ -92,14 +92,6 @@ func piCommunicationHTTPFixture(t *testing.T) (*Server, *piCommunicationFixture,
 	f := &piCommunicationFixture{piSettingsFixture: settings, original: *settings.submission, receipts: map[piruntime.SubmissionRef]piruntime.SubmissionStatus{}, activity: backend.ActivitySnapshot{CurrentState: "idle"}}
 	s.config.PiCreation.Runtime = f
 	s.piWorkflows.runtime = f
-	// initializePiCreation completed the owning durable proof; the settings
-	// fixture leaves its in-memory creation receipt queued rather than running
-	// the ordinary asynchronous creation wrapper.
-	s.operationMu.Lock()
-	receipt := s.creations[f.state.Conversation.Session.Slug]
-	receipt.State = "ready"
-	s.creations[f.state.Conversation.Session.Slug] = receipt
-	s.operationMu.Unlock()
 	s.config.Codex = communicationTestClient{}
 	slug := "codex-peer"
 	dir := filepath.Join(s.config.Workspace, "work", slug)

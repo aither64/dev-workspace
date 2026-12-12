@@ -143,27 +143,141 @@ func (s *Server) creationEvidencePath(receipt creationReceipt) string {
 const maxCreationReceiptBytes = 12*session.MaxMessageBytes + 16384
 const maxCreationReceipts = 512
 
+// Serialize short metadata publication after the caller's admission locks.
+// The existing private store directory is the common lock inode. Callbacks
+// must not acquire outer locks or perform provider or runtime work.
+func (s *Server) withCreationMetadata(write func() error) error {
+	directory := s.operationStore.directory
+	if err := os.MkdirAll(directory, 0700); err != nil {
+		return err
+	}
+	return s.withExistingCreationMetadata(write)
+}
+
+func (s *Server) withExistingCreationMetadata(run func() error) error {
+	return s.withExistingCreationMetadataContext(context.Background(), run)
+}
+
+func (s *Server) withExistingCreationMetadataContext(ctx context.Context, run func() error) error {
+	file, err := openCreationDirectory(s.operationStore.directory)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	wait, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if err := flockCreationDirectory(wait, file, unix.LOCK_EX); err != nil {
+		return err
+	}
+	return run()
+}
+
+func openCreationDirectory(directory string) (*os.File, error) {
+	file, err := os.OpenFile(directory, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	info, err := file.Stat()
+	if err != nil {
+		file.Close()
+		return nil, err
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || stat.Uid != uint32(os.Geteuid()) || info.Mode() != os.ModeDir|0700 {
+		file.Close()
+		return nil, creationFilesHeld
+	}
+	return file, nil
+}
+
+func flockCreationDirectory(ctx context.Context, file *os.File, mode int) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := unix.Flock(int(file.Fd()), mode|unix.LOCK_NB)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if !errors.Is(err, unix.EWOULDBLOCK) || mode&unix.LOCK_NB != 0 {
+			return err
+		}
+		timer := time.NewTimer(10 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+func openCreationWriter(ctx context.Context, directory string) (*os.File, bool, error) {
+	file, err := openCreationDirectory(directory)
+	if err != nil {
+		return nil, false, err
+	}
+	if err := flockCreationDirectory(ctx, file, unix.LOCK_EX|unix.LOCK_NB); err == nil {
+		return file, true, nil
+	} else if !errors.Is(err, unix.EWOULDBLOCK) {
+		file.Close()
+		return nil, false, err
+	}
+	if err := flockCreationDirectory(ctx, file, unix.LOCK_SH); err != nil {
+		file.Close()
+		return nil, false, err
+	}
+	return file, false, nil
+}
+
+func (s *Server) requireCreationWriter() error {
+	if s.creationWriter == nil {
+		return creationAdmissionHeld
+	}
+	opened, err := s.creationWriter.Stat()
+	if err != nil {
+		return creationAdmissionHeld
+	}
+	current, err := os.Lstat(s.config.AuthorityDir)
+	if err != nil || current.Mode() != os.ModeDir|0700 || !os.SameFile(opened, current) {
+		return creationAdmissionHeld
+	}
+	return nil
+}
+
 // Terminal receipts are a bounded retry cache. Conflict records describe a
 // separate canonical session; they never prove the request was completed.
 func (s *Server) retireReadyCreations(reserve int) error {
-	if len(s.creations)+reserve <= maxCreationReceipts {
-		return nil
+	deficit, err := s.creationReceiptDeficit(reserve)
+	if err != nil || deficit <= 0 {
+		return err
 	}
 	// A CLI deletion may finish without another request for that slug.
-	// Reclaim those receipts before treating the remaining ones as unfinished.
+	// Reclaim only as many exact local receipts as the disk budget requires.
 	for slug, receipt := range s.creations {
-		if receipt.State == "paused" || receipt.State == "failed" {
-			if err := s.retireAbsentCreation(slug); err != nil {
-				return err
+		if receipt.State != "paused" && receipt.State != "failed" {
+			continue
+		}
+		if err := s.retireAbsentCreation(slug); err != nil {
+			return err
+		}
+		if _, retained := s.creations[slug]; !retained {
+			deficit--
+			if deficit == 0 {
+				break
 			}
 		}
 	}
 	var terminal []creationReceipt
-	for _, receipt := range s.creations {
-		if receipt.State != "ready" && receipt.State != "conflict" && receipt.State != "cancelled" {
-			continue
+	if deficit > 0 {
+		for _, receipt := range s.creations {
+			slug := receipt.Request.Slug
+			if s.foreignCreations[slug] || s.creationUnconfirmed[slug] ||
+				(receipt.State != "ready" && receipt.State != "conflict" && receipt.State != "cancelled") {
+				continue
+			}
+			terminal = append(terminal, receipt)
 		}
-		terminal = append(terminal, receipt)
 	}
 	sort.Slice(terminal, func(i, j int) bool {
 		if terminal[i].UpdatedAt == terminal[j].UpdatedAt {
@@ -172,17 +286,36 @@ func (s *Server) retireReadyCreations(reserve int) error {
 		return terminal[i].UpdatedAt < terminal[j].UpdatedAt
 	})
 	for _, receipt := range terminal {
-		if len(s.creations)+reserve <= maxCreationReceipts {
-			break
-		}
 		if err := s.retireIdleCreation(receipt); err != nil {
 			return err
 		}
+		if _, retained := s.creations[receipt.Request.Slug]; !retained {
+			deficit--
+			if deficit == 0 {
+				break
+			}
+		}
 	}
-	if len(s.creations)+reserve > maxCreationReceipts {
-		return errors.New("too many unfinished session creations")
+	// Another portal can consume a newly free slot. Keep the final count
+	// authoritative and repeat it inside the publisher's mutation lock.
+	deficit, err = s.creationReceiptDeficit(reserve)
+	if err == nil && deficit > 0 {
+		return errCreationCapacity
 	}
-	return nil
+	return err
+}
+
+func (s *Server) creationReceiptDeficit(reserve int) (int, error) {
+	var count int
+	err := s.withExistingCreationMetadata(func() error {
+		var err error
+		count, err = s.visitCreationSlots(nil)
+		return err
+	})
+	if errors.Is(err, os.ErrNotExist) {
+		err = nil
+	}
+	return count + reserve - maxCreationReceipts, err
 }
 
 func (s *Server) retireIdleCreation(receipt creationReceipt) error {
@@ -222,24 +355,39 @@ func (s *Server) retireCreation(receipt creationReceipt) error {
 	if err := s.requireCurrentHostProfile(); err != nil {
 		return err
 	}
+	if err := s.requireCreationReceiptVersion(receipt); err != nil {
+		return err
+	}
 	if err := s.compactPreparationsLocked(s.operationContext, receipt); err != nil {
 		return err
 	}
-	for _, path := range []string{s.creationEvidencePath(receipt) + ".request", s.creationEvidencePath(receipt), s.creationPath(receipt.Request.Slug)} {
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("retire creation receipt: %w", err)
+	return s.removeCreationReceipt(receipt, true)
+}
+
+func (s *Server) removeCreationReceipt(receipt creationReceipt, removeEvidence bool) error {
+	return s.withCreationMetadata(func() error {
+		if err := s.requireCreationReceiptVersion(receipt); err != nil {
+			return err
 		}
-	}
-	directory, err := os.Open(s.creationDirectory())
-	if err != nil {
-		return err
-	}
-	defer directory.Close()
-	if err := directory.Sync(); err != nil {
-		return err
-	}
-	delete(s.creations, receipt.Request.Slug)
-	return nil
+		var paths []string
+		if removeEvidence {
+			paths = []string{s.creationEvidencePath(receipt) + ".request", s.creationEvidencePath(receipt)}
+		}
+		for _, path := range append(paths, s.creationPath(receipt.Request.Slug)) {
+			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("retire creation receipt: %w", err)
+			}
+		}
+		if err := syncPreparationDirectory(s.creationDirectory()); err != nil {
+			return err
+		}
+		if cached, ok := s.creations[receipt.Request.Slug]; ok && sameCreationReceiptOwner(cached, receipt) {
+			delete(s.creations, receipt.Request.Slug)
+			delete(s.creationUnconfirmed, receipt.Request.Slug)
+			delete(s.creationStopped, receipt.Request.Slug)
+		}
+		return nil
+	})
 }
 
 // Completed deletion releases a slug even when the retry cache is not full.
@@ -250,7 +398,7 @@ func (s *Server) retireAbsentCreation(slug string) error {
 	// A cancelled schema-2 plan has no destination to keep this receipt alive,
 	// but it remains the user-visible record of the failed request. Capacity
 	// eviction through retireReadyCreations reclaims it later.
-	if !ok || (receipt.Schema == 4 || receipt.Schema == 5) || receipt.State == "running" || receipt.State == "cancelled" {
+	if !ok || s.foreignCreations[slug] || s.creationUnconfirmed[slug] || (receipt.Schema == 4 || receipt.Schema == 5) || receipt.State == "running" || receipt.State == "cancelled" {
 		return nil
 	}
 	lock, err := session.LockRuntimeShared(s.config.AuthorityDir, slug)
@@ -260,6 +408,23 @@ func (s *Server) retireAbsentCreation(slug string) error {
 		return err
 	}
 	defer lock.Close()
+	return s.retireAbsentCreationLocked(receipt)
+}
+
+// Reuse a caller's exclusive runtime lock during destination admission.
+func (s *Server) retireAbsentCreationLocked(receipt creationReceipt) error {
+	slug := receipt.Request.Slug
+	if cached, ok := s.creations[slug]; s.foreignCreations[slug] || !ok || preparationDigest(receipt) != preparationDigest(cached) {
+		return nil
+	}
+	if receipt.Schema < 1 || receipt.Schema > 3 || receipt.State == "running" || receipt.State == "cancelled" {
+		return nil
+	}
+	if err := session.RequireNoPendingRemoval(s.config.Workspace, slug, s.config.UserStateRoot); err != nil {
+		// Recovery owns a pending removal. Startup and status may leave this
+		// receipt in place while fresh destination admission holds it.
+		return nil
+	}
 	paths := []string{filepath.Join(s.config.AuthorityDir, slug+".json")}
 	for _, root := range []string{"work", "archive", "worktrees"} {
 		paths = append(paths, filepath.Join(s.config.Workspace, root, slug))
@@ -280,6 +445,10 @@ func (s *Server) retireAbsentCreation(slug string) error {
 		if err != nil || history == receipt.DeletionHistorySHA256 {
 			return err
 		}
+	}
+	reservation, err := s.readCreationReservation(s.operationContext, slug, nil, nil)
+	if err != nil || reservation != nil {
+		return err
 	}
 
 	return s.retireCreation(receipt)
@@ -781,81 +950,124 @@ func validManagedCreationTeam(value string) bool {
 
 // Schema 6 reserves the slug before either a native binding or legacy creation
 // map entry exists. The managed owner separately validates the exact receipt.
-func (s *Server) managedCreationOccupies(slug, owner string) (bool, error) {
-	var raw map[string]json.RawMessage
-	if err := readCreationJSON(s.creationPath(slug), &raw); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
-		}
-		return false, err
-	}
-	var schema int
-	if err := json.Unmarshal(raw["schema"], &schema); err != nil {
-		return false, err
-	}
-	if schema != snajpagentNewReceiptSchema {
-		return false, nil
-	}
-	receipt, _, err := s.readSnajpagentCreationReceipt(slug)
-	if err != nil {
-		return false, err
-	}
-	return receipt.ReceiptID != owner, nil
-}
-
 func (s *Server) loadCreations() error {
-	s.creations = make(map[string]creationReceipt)
-	entries, err := os.ReadDir(s.creationDirectory())
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
+	records, err := s.readCreationReceipts()
 	if err != nil {
 		return err
 	}
-	for _, entry := range entries {
-		slug := strings.TrimSuffix(entry.Name(), ".json")
-		if !strings.HasSuffix(entry.Name(), ".json") || !session.ValidSlug(slug) {
-			continue
+	s.creations = records
+	s.foreignCreations = make(map[string]bool)
+	s.creationUnconfirmed = make(map[string]bool)
+	s.creationStopped = make(map[string]string)
+	if !s.creationColdAuthority {
+		for slug := range records {
+			s.foreignCreations[slug] = true
 		}
-		var raw map[string]json.RawMessage
-		if err := readCreationJSON(s.creationPath(slug), &raw); err != nil {
-			return fmt.Errorf("load creation %s: %w", slug, err)
-		}
-		var schema int
-		if json.Unmarshal(raw["schema"], &schema) == nil && schema == snajpagentNewReceiptSchema &&
-			runtime.GOOS == "linux" && s.config.EnableInternalSnajpagentCreation {
-			// Validate the exact passive receipt on cold start. Its explicit
-			// controller reopens it before use. Legacy workers never see it.
-			if _, _, err := s.readSnajpagentCreationReceipt(slug); err != nil {
-				return fmt.Errorf("load snajpagent creation %s: %w", slug, err)
-			}
-			continue
-		}
-		if err := validateCreationReceiptShape(raw); err != nil {
-			return fmt.Errorf("invalid session creation receipt for %s: %w", slug, err)
-		}
-		var receipt creationReceipt
-		if err := readCreationJSON(s.creationPath(slug), &receipt); err != nil {
-			return fmt.Errorf("load creation %s: %w", slug, err)
-		}
-		if err := validateOrdinaryCreationReceipt(receipt, s.config.Workspace, slug); err != nil {
+	}
+	return nil
+}
+
+// Call under the metadata flock for consistent snapshots. Foreign loads never
+// rewrite a receipt or derive retry permission from a cached state.
+func (s *Server) readCreationReceipts() (map[string]creationReceipt, error) {
+	records := make(map[string]creationReceipt)
+	_, err := s.visitCreationSlots(func(slug string) error {
+		slot, err := s.readCreationSlot(slug)
+		if err != nil {
 			return err
 		}
+		if slot.managed != nil && (runtime.GOOS != "linux" || !s.config.EnableInternalSnajpagentCreation) {
+			return errors.New("managed New creation requires its compatible portal")
+		}
+		if slot.ordinary != nil {
+			records[slug] = *slot.ordinary
+		}
+		return nil
+	})
+	return records, err
+}
+
+// Evidence sidecars are outside the receipt budget. Iterate directory pages
+// so a large evidence directory need not be materialized for each admission.
+func (s *Server) visitCreationSlots(visit func(string) error) (int, error) {
+	file, err := openCreationDirectory(s.creationDirectory())
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	defer file.Close()
+	count := 0
+	for {
+		names, err := file.Readdirnames(128)
+		for _, name := range names {
+			slug, ok := strings.CutSuffix(name, ".json")
+			if !ok || !session.ValidSlug(slug) {
+				continue
+			}
+			count++
+			if visit != nil {
+				if err := visit(slug); err != nil {
+					return 0, fmt.Errorf("load creation %s: %w", slug, err)
+				}
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			return count, nil
+		}
+		if err != nil {
+			return 0, err
+		}
+	}
+}
+
+func (s *Server) requireCreationCapacityLocked() error {
+	count, err := s.visitCreationSlots(nil)
+	if err != nil {
+		return err
+	}
+	if count >= maxCreationReceipts {
+		return errCreationCapacity
+	}
+	return nil
+}
+
+var errCreationCapacity = errors.New("too many unfinished session creations")
+
+// Only the exclusive startup opener can turn a persisted running attempt
+// into an interrupted attempt. Save the exact CAS before allowing explicit
+// retry. An observer or later writer must leave the running receipt alone.
+func (s *Server) recoverCreations() error {
+	if len(s.creations) != 0 {
+		if err := s.withExistingCreationMetadata(s.confirmCreationDirectories); err != nil {
+			return err
+		}
+	}
+	for slug, receipt := range s.creations {
 		if receipt.State == "running" {
+			if err := s.creationReceiptAdmission(receipt); err != nil {
+				if s.foreignCreations == nil {
+					s.foreignCreations = make(map[string]bool)
+				}
+				s.foreignCreations[slug] = true
+				continue
+			}
 			receipt.State = "paused"
 			receipt.Phase = "Initialization was interrupted. Retry to continue."
+			receipt.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+			if err := s.replaceCreation(receipt); err != nil {
+				return err
+			}
+			s.creations[slug] = receipt
 		}
-		s.creations[slug] = receipt
 		if receipt.State == "paused" || receipt.State == "failed" {
 			if err := s.retireAbsentCreation(slug); err != nil {
 				return err
 			}
 		}
-		if err := s.retireReadyCreations(0); err != nil {
-			return err
-		}
 	}
-	return nil
+	return s.retireReadyCreations(0)
 }
 
 func validateOrdinaryCreationReceipt(receipt creationReceipt, workspace, slug string) error {
@@ -888,7 +1100,102 @@ func validateOrdinaryCreationReceipt(receipt creationReceipt, workspace, slug st
 	return nil
 }
 
-func (s *Server) saveCreation(receipt creationReceipt) error {
+var errCreationPersistenceUnconfirmed = errors.New("creation receipt persistence is unconfirmed")
+
+func (s *Server) publishCreation(receipt creationReceipt) error {
+	return s.withCreationMetadata(func() error {
+		if err := s.requireCreationCapacityLocked(); err != nil {
+			return err
+		}
+		err := s.writeCreationReceipt(receipt, false)
+		if errors.Is(err, errCreationPersistenceUnconfirmed) {
+			s.rememberUnconfirmedCreation(receipt)
+			s.creationStopped[receipt.Request.Slug] = err.Error()
+		}
+		return err
+	})
+}
+
+func (s *Server) replaceCreation(receipt creationReceipt) error {
+	slug := receipt.Request.Slug
+	previous, ok := s.creations[slug]
+	if !ok || s.foreignCreations[slug] || !sameCreationReceiptOwner(previous, receipt) ||
+		(receipt.Attempt != previous.Attempt && receipt.Attempt != previous.Attempt+1) {
+		return creationIdentityHeld
+	}
+	return s.withCreationMetadata(func() error {
+		if err := s.requireCreationReceiptVersion(previous); err != nil {
+			return err
+		}
+		if s.creationUnconfirmed[slug] {
+			if err := s.confirmCreationDirectories(); err != nil {
+				return err
+			}
+			delete(s.creationUnconfirmed, slug)
+		}
+		err := s.writeCreationReceipt(receipt, true)
+		if errors.Is(err, errCreationPersistenceUnconfirmed) {
+			s.rememberUnconfirmedCreation(receipt)
+			if receipt.Attempt != previous.Attempt {
+				s.creationStopped[slug] = err.Error()
+			}
+		}
+		return err
+	})
+}
+
+func (s *Server) rememberUnconfirmedCreation(receipt creationReceipt) {
+	slug := receipt.Request.Slug
+	s.creations[slug] = receipt
+	s.creationUnconfirmed[slug] = true
+}
+
+func sameCreationReceiptOwner(left, right creationReceipt) bool {
+	return left.Schema == right.Schema && left.Workspace == right.Workspace &&
+		left.Request.Slug == right.Request.Slug && left.ReceiptID == right.ReceiptID &&
+		left.DeletionHistorySHA256 == right.DeletionHistorySHA256
+}
+
+func (s *Server) requireCreationReceiptVersion(previous creationReceipt) error {
+	slot, err := s.readCreationSlot(previous.Request.Slug)
+	if err != nil {
+		return err
+	}
+	if slot.ordinary == nil || preparationDigest(*slot.ordinary) != preparationDigest(previous) {
+		return creationIdentityHeld
+	}
+	return nil
+}
+
+func (s *Server) confirmCreationDirectories() error {
+	for _, path := range []string{s.operationStore.directory, s.creationDirectory()} {
+		if err := s.syncPreparationDirectory(path); err != nil {
+			return fmt.Errorf("%w: %v", errCreationPersistenceUnconfirmed, err)
+		}
+	}
+	return nil
+}
+
+func (s *Server) readConfirmedCreation(slug string) (*creationReceipt, error) {
+	var receipt *creationReceipt
+	err := s.withExistingCreationMetadata(func() error {
+		slot, err := s.readCreationSlot(slug)
+		if err != nil || slot.ordinary == nil {
+			return err
+		}
+		if err := s.confirmCreationDirectories(); err != nil {
+			return err
+		}
+		receipt = slot.ordinary
+		return nil
+	})
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	return receipt, err
+}
+
+func (s *Server) writeCreationReceipt(receipt creationReceipt, replace bool) error {
 	if receipt.Schema == 4 || receipt.Schema == 5 {
 		data, err := json.Marshal(receipt)
 		if err != nil {
@@ -903,6 +1210,12 @@ func (s *Server) saveCreation(receipt creationReceipt) error {
 		}
 	}
 	if err := os.MkdirAll(s.creationDirectory(), 0700); err != nil {
+		return err
+	}
+	if err := privatePreparationDirectory(s.creationDirectory()); err != nil {
+		return err
+	}
+	if err := syncPreparationDirectory(s.operationStore.directory); err != nil {
 		return err
 	}
 	data, err := json.Marshal(receipt)
@@ -926,15 +1239,17 @@ func (s *Server) saveCreation(receipt creationReceipt) error {
 	if err != nil {
 		return err
 	}
-	if err := os.Rename(file.Name(), s.creationPath(receipt.Request.Slug)); err != nil {
+	publish := os.Link
+	if replace {
+		publish = os.Rename
+	}
+	if err := publish(file.Name(), s.creationPath(receipt.Request.Slug)); err != nil {
 		return err
 	}
-	directory, err := os.Open(s.creationDirectory())
-	if err != nil {
-		return err
+	if err := s.syncPreparationDirectory(s.creationDirectory()); err != nil {
+		return fmt.Errorf("%w: %v", errCreationPersistenceUnconfirmed, err)
 	}
-	defer directory.Close()
-	return directory.Sync()
+	return nil
 }
 
 func validateBrowserNotificationPreference(request map[string]json.RawMessage) error {

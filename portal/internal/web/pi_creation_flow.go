@@ -86,9 +86,29 @@ func (s *Server) installPiCreationLocked(request creationRequest, receiptID, exp
 	if request.Backend != "pi" || request.Kind != "new" || request.Source != "" || request.SourceThreadID != "" || request.SourceIdentity != "" || request.PlanText != "" || request.PlanTurnID != "" || request.PlanSHA256 != "" || request.DestinationSettings || !session.ValidSlug(request.Slug) {
 		return creationReceipt{}, errors.New("Pi creation requires an explicit new session")
 	}
-	if previous, exists := s.creations[request.Slug]; exists {
-		if previous.Schema == 4 && sameCreationRequest(previous.Request, request) && (receiptID == "" || previous.ReceiptID == receiptID && previous.DeletionHistorySHA256 == expectedEpoch) && previous.DirectTeam != nil && request.directTeam != nil && reflect.DeepEqual(*previous.DirectTeam, *request.directTeam) {
-			return previous, nil
+	expected := s.expectedCreationPreparation(request.Slug, receiptID)
+	replay := func(occupancy creationOccupancyResult) (creationReceipt, bool) {
+		previous := occupancy.OrdinaryReceipt
+		if previous != nil && previous.Schema == 4 && (!occupancy.Reserved || occupancy.State == creationSameReservation) &&
+			sameCreationRequest(previous.Request, request) &&
+			(receiptID == "" || previous.ReceiptID == receiptID && previous.DeletionHistorySHA256 == expectedEpoch) &&
+			previous.DirectTeam != nil && request.directTeam != nil && reflect.DeepEqual(*previous.DirectTeam, *request.directTeam) {
+			return *previous, true
+		}
+		return creationReceipt{}, false
+	}
+	ctx := s.operationContext
+	// An exact retained receipt is observable before checking current Pi
+	// composition or taking ownership for a fresh creation.
+	if slot, err := s.readCreationSlot(request.Slug); err != nil {
+		return creationReceipt{}, err
+	} else if slot.ordinary != nil {
+		occupancy, err := s.readCreationOccupancy(ctx, request.Slug, expected, s.admitOrdinaryCreation)
+		if err != nil {
+			return creationReceipt{}, err
+		}
+		if prior, ok := replay(occupancy); ok {
+			return prior, nil
 		}
 		return creationReceipt{}, agentbackend.ErrBindingConflict
 	}
@@ -111,6 +131,9 @@ func (s *Server) installPiCreationLocked(request creationRequest, receiptID, exp
 		return creationReceipt{}, err
 	}
 	if !destinationLocked {
+		if err := s.reclaimCreationCapacity(request.Slug); err != nil {
+			return creationReceipt{}, err
+		}
 		creation, err := session.LockCreation(s.config.AuthorityDir, request.Slug)
 		if err != nil {
 			return creationReceipt{}, err
@@ -122,39 +145,20 @@ func (s *Server) installPiCreationLocked(request creationRequest, receiptID, exp
 		}
 		defer runtime.Close()
 	}
-	if err := s.requireCurrentHostProfile(); err != nil {
-		return creationReceipt{}, err
-	}
-	if err := s.requireCodexSessionBackend(request.Slug); err != nil {
-		return creationReceipt{}, err
-	}
-	for _, preparation := range s.preparations {
-		if preparation.State != "terminal" && preparation.Slug == request.Slug && preparation.ReceiptID != receiptID {
-			return creationReceipt{}, errors.New("session has another accepted owner")
-		}
-	}
-	for _, root := range []string{"work", "archive", "worktrees"} {
-		if _, err := os.Lstat(filepath.Join(s.config.Workspace, root, request.Slug)); err == nil {
-			return creationReceipt{}, errors.New("session name exists")
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return creationReceipt{}, err
-		}
-	}
-	if owner, err := session.PendingLifecycle(s.config.Workspace, request.Slug); err != nil || owner != "" {
-		return creationReceipt{}, errors.New("session has unfinished lifecycle work")
-	}
-	if _, err := os.Lstat(filepath.Join(s.config.AuthorityDir, request.Slug+".json")); !errors.Is(err, os.ErrNotExist) {
-		return creationReceipt{}, errors.New("session has retained runtime authority")
-	}
-	history, err := session.CompletedRemovalHistory(s.config.Workspace, request.Slug, s.config.UserStateRoot)
+	occupancy, err := s.readCreationOccupancy(ctx, request.Slug, expected, s.admitOrdinaryCreation)
 	if err != nil {
 		return creationReceipt{}, err
 	}
-	if receiptID != "" {
-		if !messageDigestPattern.MatchString(receiptID) || history != expectedEpoch {
-			return creationReceipt{}, agentbackend.ErrBindingConflict
-		}
-	} else {
+	if previous, ok := replay(occupancy); ok {
+		return previous, nil
+	}
+	if occupancy.OrdinaryReceipt != nil || (occupancy.State != creationFree && occupancy.State != creationSameReservation) ||
+		(receiptID != "" && (!messageDigestPattern.MatchString(receiptID) || occupancy.Epoch != expectedEpoch ||
+			expected != nil && occupancy.State != creationSameReservation)) {
+		return creationReceipt{}, agentbackend.ErrBindingConflict
+	}
+	history := occupancy.Epoch
+	if receiptID == "" {
 		receiptID, err = piCreationID(32)
 		if err != nil {
 			return creationReceipt{}, err
@@ -198,10 +202,7 @@ func (s *Server) installPiCreationLocked(request creationRequest, receiptID, exp
 	if data, err := json.Marshal(intent); err != nil || len(data) > 64<<10 {
 		return creationReceipt{}, errors.New("Pi creation intent exceeds existing journal bounds")
 	}
-	if err := s.retireReadyCreations(1); err != nil {
-		return creationReceipt{}, err
-	}
-	if err := s.saveCreation(receipt); err != nil {
+	if err := s.publishCreation(receipt); err != nil {
 		return creationReceipt{}, err
 	}
 	s.creations[request.Slug] = receipt

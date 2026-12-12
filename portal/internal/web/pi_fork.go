@@ -400,9 +400,18 @@ func (s *Server) installPiForkLocked(request creationRequest) (creationReceipt, 
 	if request.Kind != "fork" || request.Backend != "pi" || !session.ValidSlug(request.Slug) || !session.ValidSlug(request.Source) || request.Source == request.Slug || request.SelectedMember == "" || request.Goal != "" || request.Model != "" || request.Effort != "" || request.Provider != "" || request.SourceThreadID != "" || request.SourceIdentity != "" || request.DestinationSettings || request.PlanText != "" || request.PlanTurnID != "" || request.PlanSHA256 != "" || request.Team != "" || request.CatalogDigest != "" {
 		return creationReceipt{}, piruntime.ErrScope
 	}
-	if previous, ok := s.creations[request.Slug]; ok {
-		if previous.Schema == 5 && sameCreationRequest(previous.Request, request) {
-			return previous, nil
+	// Exact retained replay is passive and does not recapture a live source.
+	if slot, err := s.readCreationSlot(request.Slug); err != nil {
+		return creationReceipt{}, err
+	} else if slot.ordinary != nil {
+		prior := slot.ordinary
+		occupancy, err := s.readCreationOccupancy(s.operationContext, request.Slug, nil, s.admitOrdinaryCreation)
+		if err != nil {
+			return creationReceipt{}, err
+		}
+		if current := occupancy.OrdinaryReceipt; current != nil && sameCreationReceiptOwner(*prior, *current) &&
+			!occupancy.Reserved && current.Schema == 5 && sameCreationRequest(current.Request, request) {
+			return *current, nil
 		}
 		return creationReceipt{}, agentbackend.ErrBindingConflict
 	}
@@ -423,6 +432,9 @@ func (s *Server) installPiForkLocked(request creationRequest) (creationReceipt, 
 	if err != nil {
 		return creationReceipt{}, err
 	}
+	if err := s.reclaimCreationCapacity(request.Slug); err != nil {
+		return creationReceipt{}, err
+	}
 	creation, err := session.LockCreation(s.config.AuthorityDir, request.Slug)
 	if err != nil {
 		return creationReceipt{}, err
@@ -433,41 +445,24 @@ func (s *Server) installPiForkLocked(request creationRequest) (creationReceipt, 
 		return creationReceipt{}, err
 	}
 	defer runtime.Close()
-	if err = s.requireCurrentHostProfile(); err != nil {
-		return creationReceipt{}, err
-	}
-	if err = s.requireCodexSessionBackend(request.Slug); err != nil {
-		return creationReceipt{}, err
-	}
-	for _, p := range s.preparations {
-		if p.State != "terminal" && p.Slug == request.Slug {
-			return creationReceipt{}, errors.New("session has another accepted owner")
-		}
-	}
-	for _, directory := range []string{"work", "archive", "worktrees"} {
-		if _, e := os.Lstat(filepath.Join(s.config.Workspace, directory, request.Slug)); !errors.Is(e, os.ErrNotExist) {
-			return creationReceipt{}, errors.New("session name exists")
-		}
-	}
-	if owner, e := session.PendingLifecycle(s.config.Workspace, request.Slug); e != nil || owner != "" {
-		return creationReceipt{}, piruntime.ErrHeld
-	}
-	if _, e := os.Lstat(filepath.Join(s.config.AuthorityDir, request.Slug+".json")); !errors.Is(e, os.ErrNotExist) {
-		return creationReceipt{}, piruntime.ErrHeld
-	}
-	intent.DeletionHistorySHA256, err = session.CompletedRemovalHistory(s.config.Workspace, request.Slug, s.config.UserStateRoot)
+	occupancy, err := s.readCreationOccupancy(s.operationContext, request.Slug, nil, s.admitOrdinaryCreation)
 	if err != nil {
 		return creationReceipt{}, err
 	}
+	if previous := occupancy.OrdinaryReceipt; previous != nil && !occupancy.Reserved &&
+		previous.Schema == 5 && sameCreationRequest(previous.Request, request) {
+		return *previous, nil
+	}
+	if occupancy.State != creationFree {
+		return creationReceipt{}, agentbackend.ErrBindingConflict
+	}
+	intent.DeletionHistorySHA256 = occupancy.Epoch
 	if err = intent.Validate(s.config.PiCreation.Catalog); err != nil {
 		return creationReceipt{}, err
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	receipt := creationReceipt{Schema: 5, Workspace: s.config.Workspace, Request: request, ReceiptID: receiptID, DeletionHistorySHA256: intent.DeletionHistorySHA256, Attempt: 1, State: "running", Phase: "Preparing independent Pi fork", StartedAt: now, UpdatedAt: now, Validated: true, Model: intent.Model, Effort: intent.Effort, DirectTeam: preset, Pi: &piCreationIdentity{BackendContract: 1, SessionIncarnation: incarnation, Conversations: intent.Conversations, Provider: intent.Provider, Selection: intent.ProviderSelection, Fork: intent.Fork}}
-	if err = s.retireReadyCreations(1); err != nil {
-		return creationReceipt{}, err
-	}
-	if err = s.saveCreation(receipt); err != nil {
+	if err = s.publishCreation(receipt); err != nil {
 		return creationReceipt{}, err
 	}
 	s.creations[request.Slug] = receipt

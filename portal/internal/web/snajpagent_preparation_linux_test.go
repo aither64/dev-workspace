@@ -86,8 +86,8 @@ func TestManagedNewReservationAndPassiveAdoption(t *testing.T) {
 	if _, ok := s.preparationStatus(record.RequestID); ok {
 		t.Fatal("private preparation appeared in ordinary status")
 	}
-	if occupied, err := s.destinationOccupiedLocked(record.Slug, ""); err != nil || !occupied {
-		t.Fatalf("schema-6 receipt did not fence the destination: %v, %v", occupied, err)
+	if occupied, err := s.readCreationOccupancy(ctx, record.Slug, nil, s.admitOrdinaryCreation); err != nil || occupied.State != creationOccupied {
+		t.Fatalf("schema-6 receipt did not fence the destination: %v, %v", occupied.State, err)
 	}
 	if _, err := os.Stat(runtime.HostStateRoot); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("handoff launched or provisioned before driver: %v", err)
@@ -128,17 +128,24 @@ func TestManagedNewReservationAndPassiveAdoption(t *testing.T) {
 
 func TestManagedNewColdReservationWithoutReceiptStaysHeld(t *testing.T) {
 	s, input, runtime := managedNewFixture(t)
-	record, _, err := s.handoffManagedNew(t.Context(), managedTestRequestID, input, runtime)
-	if err != nil {
-		t.Fatal(err)
+	s.preparationSync = func(directory string) error {
+		if directory == s.preparationDirectory(false) {
+			return errors.New("fixture interruption confirming the first reservation link")
+		}
+		return syncPreparationDirectory(directory)
 	}
-	record.State, record.Phase = "running", "reserving"
-	if err := s.savePreparation(record); err != nil {
-		t.Fatal(err)
+	if _, grant, err := s.handoffManagedNew(t.Context(), managedTestRequestID, input, runtime); grant != nil ||
+		!errors.Is(err, errPreparationPersistenceUnconfirmed) {
+		t.Fatalf("interrupted reservation link = %v, %v", grant, err)
 	}
-	if err := os.Remove(s.creationPath(record.Slug)); err != nil {
-		t.Fatal(err)
+	record, err := s.readManagedPreparation(managedTestRequestID)
+	if err != nil || record.State != "running" || record.Phase != "reserving" {
+		t.Fatalf("interrupted original reservation = %+v, %v", record, err)
 	}
+	if _, err := os.Lstat(s.creationPath(record.Slug)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("interruption published a schema-6 receipt: %v", err)
+	}
+
 	path := s.preparationPath(record.RequestID, false)
 	expected, err := os.ReadFile(path)
 	if err != nil {

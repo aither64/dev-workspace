@@ -8527,6 +8527,7 @@ module DevSession
       unless stat.directory? && !stat.symlink? && stat.uid == Process.euid && (stat.mode & 0o777) == 0o700
         raise Error, 'removal recovery root is not an owner-only directory'
       end
+      seen_operations = {}
       owners = Dir.children(root).sort.filter_map do |name|
         next unless name.include?("-#{slug}-")
         directory = File.join(root, name)
@@ -8537,8 +8538,50 @@ module DevSession
         path = File.join(directory, 'recovery.json')
         next if !path_exists?(path) && Dir.children(directory).empty?
         record = read_private_json_object(path, 'removal recovery owner', max_size: AUTHORITY_MAX_SIZE, mode: 0o600)
-        unless record.values_at('workspace', 'slug', 'recovery') == [workspace, slug, directory]
+        owner, operation_id = record.values_at('slug', 'operation_id')
+        unless record.values_at('workspace', 'recovery') == [workspace, directory] && valid_part?(owner) &&
+               operation_id.is_a?(String) && operation_id.match?(/\A[0-9a-f]{64}\z/)
           raise Error, 'removal recovery candidate has a different owner'
+        end
+        raise Error, 'pending removal recovery is ambiguous' if seen_operations[operation_id]
+
+        seen_operations[operation_id] = true
+        if owner != slug
+          stamp = name[/\A(\d{8}T\d{6}\.\d{6}Z)-#{Regexp.escape(owner)}-[1-9]\d*\z/, 1]
+          required = %w[schema slug workspace created_at operation_id state phase force tracking recovery removed_at]
+          required << 'pi' if record['schema'] == 2
+          optional = %w[git_tracked worktrees worktrees_sealed codex_targets]
+          unless stamp && !File.symlink?(path) && (required - record.keys).empty? && (record.keys - required - optional).empty? &&
+                 record['schema'].is_a?(Integer) && [1, 2].include?(record['schema']) &&
+                 record.values_at('state', 'phase') == %w[removed removed] && [true, false].include?(record['force']) &&
+                 %w[work archive].include?(record['tracking']) &&
+                 %w[git_tracked worktrees_sealed].all? { |key| !record.key?(key) || [true, false].include?(record[key]) } &&
+                 (!record['worktrees_sealed'] || record.key?('worktrees')) &&
+                 (!record.key?('worktrees') || valid_removal_worktree_inventory?(owner, record['worktrees']))
+            raise Error, 'removal recovery candidate has a different owner'
+          end
+          validate_codex_targets_record!(record, 'delete')
+          if record['schema'] == 2 && !pi_lifecycle_validate!(record['pi'], owner)['terminal']
+            raise Error, 'removal recovery candidate has a different owner'
+          end
+          tracking = File.join(directory, record.fetch('tracking'))
+          # Check the neighbor's journal slot without creating a directory or taking its lock.
+          journal = File.join(workspace, 'worktrees', '.locks', "#{owner}.#{LIFECYCLE_JOURNAL_NAMES.fetch('delete')}.json")
+          iso_time = /\A\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)\z/
+          times_valid = begin
+            Time.strptime(stamp, '%Y%m%dT%H%M%S.%N%Z').utc.strftime('%Y%m%dT%H%M%S.%6NZ') == stamp &&
+              %w[created_at removed_at].all? do |key|
+                value = record[key]
+                value.is_a?(String) && value.match?(iso_time) &&
+                  Time.iso8601(value).strftime('%Y-%m-%dT%H:%M:%S') == value[0, 19]
+              end
+          rescue ArgumentError
+            false
+          end
+          unless times_valid && File.directory?(tracking) && !File.symlink?(tracking) && !path_exists?(journal)
+            raise Error, 'removal recovery candidate has a different owner'
+          end
+          next
         end
         next if record['state'] == 'removed' && record['phase'] == 'removed'
         validate_removal_record!(slug, record, path)

@@ -16,7 +16,8 @@ import (
 
 func progressReceipt(server *Server) creationReceipt {
 	return creationReceipt{Schema: 1, Workspace: server.config.Workspace,
-		ReceiptID: strings.Repeat("a", 64), Attempt: 1, State: "running", Validated: true,
+		DeletionHistorySHA256: planDigest(""),
+		ReceiptID:             strings.Repeat("a", 64), Attempt: 1, State: "running", Validated: true,
 		Request: creationRequest{Kind: "new", Slug: "2026-10-02-progress", Goal: "Original request"},
 		Goal:    "Original request", Model: "captured-model", Effort: "high", Phase: "Starting"}
 }
@@ -29,6 +30,9 @@ func TestCreationProgressMergesOnlyCurrentRunningAttempt(t *testing.T) {
 	observer := server.creationProgressObserver(receipt)
 	current := receipt
 	current.Model = "newly-persisted-model"
+	if err := server.saveCreation(current); err != nil {
+		t.Fatal(err)
+	}
 	server.creations[receipt.Request.Slug] = current
 	event := creationprogress.Event{Stage: "team_member", Event: "begin", Member: "reviewer0"}
 	observer(event)
@@ -66,6 +70,9 @@ func TestCreationCommandStreamsBeforeExitWithoutReadyEvidence(t *testing.T) {
 	server := newTestServer(t)
 	defer server.Close()
 	receipt := progressReceipt(server)
+	if err := server.saveCreation(receipt); err != nil {
+		t.Fatal(err)
+	}
 	server.creations[receipt.Request.Slug] = receipt
 	release := filepath.Join(t.TempDir(), "release")
 	helper := filepath.Join(t.TempDir(), "creation-helper")

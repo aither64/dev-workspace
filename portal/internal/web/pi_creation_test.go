@@ -333,11 +333,8 @@ func testPiCreationOriginalRetry(t *testing.T, realManager, transition bool) {
 			t.Fatal("joined frozen A/B admission", err)
 		}
 	}
-	// Same retained disk state, with portal receipt memory lost.
-	s.creations = nil
-	if err := s.loadCreations(); err != nil {
-		t.Fatal(err)
-	}
+	// Recover from the retained disk state after the original writer exits.
+	s = reopenPiCreationFixture(t, s)
 	current, _ := s.currentCreation(original.Request.Slug)
 	var waitContext context.Context
 	var expected creationReceipt
@@ -1904,12 +1901,37 @@ func TestPiCreationFreshAcceptanceDurablyFencesBeforeNativeCreate(t *testing.T) 
 		})
 	}
 }
-func TestPiCreationReceiptBoundariesSurviveLostPortalMemory(t *testing.T) {
-	s, r, f := newPiCreationFixture(t)
-	s.creations = nil
-	if err := s.loadCreations(); err != nil {
+func reopenPiCreationFixture(t *testing.T, previous *Server) *Server {
+	t.Helper()
+	config := previous.config
+	// These fixtures install the contract separately from the constructor.
+	// Supply basic package metadata for the same selected fixture root.
+	metadata := filepath.Join(config.PackageRoot, "share/dev-workspace/package.json")
+	if _, err := os.Stat(metadata); errors.Is(err, os.ErrNotExist) {
+		if err := os.MkdirAll(filepath.Dir(metadata), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(metadata, []byte(`{"schema":1,"activationEnvironmentAliases":[],"routerSocket":"/run/test-router.sock","userNamespace":"dev-workspaces","agent_teams":{"managed":false}}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+	} else if err != nil {
 		t.Fatal(err)
 	}
+	config.WorkspaceName = "fixture"
+	config.RegistrationMarker = filepath.Join(filepath.Dir(config.CodexSocket), "registration.json")
+	previous.Close()
+	server, err := New(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(server.Close)
+	server.installedTeams = previous.installedTeams
+	return server
+}
+
+func TestPiCreationReceiptBoundariesSurviveLostPortalMemory(t *testing.T) {
+	s, r, f := newPiCreationFixture(t)
+	s = reopenPiCreationFixture(t, s)
 	paused := s.creations["example"]
 	if paused.State != "paused" || paused.ReceiptID != r.ReceiptID || paused.Pi.InitialInputID != r.Pi.InitialInputID || f.creates != 0 || f.sends != 0 {
 		t.Fatal("receipt-only crash changed identity or invoked native code")
@@ -1925,10 +1947,7 @@ func TestPiCreationReceiptBoundariesSurviveLostPortalMemory(t *testing.T) {
 	if s.creations["example"].State != "ready" {
 		t.Fatalf("receipt recovery failed: %s", s.creations["example"].Error)
 	}
-	s.creations = nil
-	if err := s.loadCreations(); err != nil {
-		t.Fatal(err)
-	}
+	s = reopenPiCreationFixture(t, s)
 	ready, exists := s.currentCreation("example")
 	if !exists || ready.State != "ready" || ready.ReceiptID != r.ReceiptID || ready.Pi.InitialInputID != r.Pi.InitialInputID || f.creates != 1 || f.sends != 1 {
 		t.Fatalf("lost ready ACK replayed effects: %#v %d/%d", ready, f.creates, f.sends)

@@ -70,6 +70,8 @@ type Client struct {
 	terminalPause  GoalPauseReceipt
 	pendingSelect  SelectPrimaryRequest
 	terminalSelect SelectPrimaryReceipt
+	pendingDirect  DirectRequest
+	terminalDirect DirectReceipt
 }
 
 // Probe performs a passive hello for the exact native session and returns the

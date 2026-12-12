@@ -872,18 +872,10 @@ func TestPiWorkflowOrdinaryP1IndependentOfOptionalP6AndPropagatesNativeRefusal(t
 func TestPiWorkflowDetailsAndInvalidBackendStayScopedAndNativeFree(t *testing.T) {
 	slug := "2026-11-12-details"
 	s, receipt, native := newPiCreationFixtureForSlug(t, slug)
-	if err := s.initializePiCreation(receipt); err != nil {
-		t.Fatal(err)
-	}
+	runReadyCreationFixture(t, s, receipt)
 	s.cancelOperations()
 	s.displayRefreshWG.Wait()
 	s.operationWG.Wait()
-	// The isolated initializer does not run the outer creation coordinator.
-	// Its completed journal/authority now own the ordinary page, not the test's
-	// original in-memory running-receipt overlay.
-	s.operationMu.Lock()
-	delete(s.creations, slug)
-	s.operationMu.Unlock()
 	s.piWorkflows = nil
 	scope := piWorkflowNamespace(native.state.Conversation)
 	request := func(path string, scopes []string) *httptest.ResponseRecorder {
@@ -979,15 +971,21 @@ func TestPiWorkflowReadyMemberPageAndDetailsUseAdmittedIdentity(t *testing.T) {
 	f, bindings := newMemberPublicationFixture(t)
 	s := f.server
 	ctx := context.Background()
+	// This historical root already carries its original journal and proof.
+	receipt := s.creations["example"]
+	if err := s.proveCreation(receipt); err != nil {
+		t.Fatal(err)
+	}
+	receipt.State, receipt.Phase = "ready", "Session is ready."
+	if err := s.updateCreation(receipt); err != nil {
+		t.Fatal(err)
+	}
 	if result, err := s.PublishMemberReady(ctx, 2, f.handle, f.proof.CreationID, f.admission.Submission.OperationID); err != nil || !result.Complete {
 		t.Fatal(result, err)
 	}
 	s.cancelOperations()
 	s.displayRefreshWG.Wait()
 	s.operationWG.Wait()
-	s.operationMu.Lock()
-	delete(s.creations, "example")
-	s.operationMu.Unlock()
 	s.piWorkflows = nil
 	var current piSessionAdmission
 	if err := s.withPiSessionRead(ctx, f.handle.Conversation.Session, func(value piSessionAdmission) error { current = value; return nil }); err != nil {

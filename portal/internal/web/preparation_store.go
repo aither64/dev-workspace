@@ -3,6 +3,7 @@ package web
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -480,6 +481,7 @@ func (s *Server) loadPreparations() error {
 	s.preparations = records
 	s.preparationUnconfirmed = make(map[string]string)
 	s.preparationWork = make(map[string]preparationWork)
+	s.foreignPreparations = make(map[string]bool)
 	for id, record := range records {
 		if record.managedNew() {
 			if !s.config.EnableInternalSnajpagentCreation {
@@ -487,10 +489,8 @@ func (s *Server) loadPreparations() error {
 			}
 			continue
 		}
-		if record.State == "running" {
-			record.State, record.Phase = "paused", "stopped"
-			record.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
-			s.preparations[id] = record
+		if !s.creationColdAuthority {
+			s.foreignPreparations[id] = true
 		}
 	}
 	return nil
@@ -609,6 +609,13 @@ func (s *Server) syncPreparationDirectory(directory string) error {
 // never reconstruct them from an earlier snapshot after an uncertain write.
 // The caller holds operationMu and a revalidated transition lock.
 func (s *Server) confirmPreparationLocked(id string) error {
+	if s.preparationUnconfirmed[id] == "" {
+		return nil
+	}
+	return s.withCreationMetadata(func() error { return s.confirmPreparationMetadataLocked(id) })
+}
+
+func (s *Server) confirmPreparationMetadataLocked(id string) error {
 	path, pending := s.preparationUnconfirmed[id]
 	if !pending {
 		return nil
@@ -633,7 +640,12 @@ func (s *Server) confirmPreparationLocked(id string) error {
 			err = s.syncPreparationDirectory(s.operationStore.directory)
 		}
 		if err == nil && path != s.preparationPath(id, true) {
-			err = os.Rename(path, s.preparationPath(id, true))
+			// Check both names under the same lock as first UUID publication.
+			if _, targetErr := os.Lstat(s.preparationPath(id, true)); !errors.Is(targetErr, os.ErrNotExist) {
+				err = creationIdentityHeld
+			} else {
+				err = os.Rename(path, s.preparationPath(id, true))
+			}
 			if err == nil {
 				path = s.preparationPath(id, true)
 				s.preparationUnconfirmed[id] = path
@@ -680,8 +692,126 @@ func privatePreparationDirectory(directory string) error {
 
 // The caller holds operationMu and a revalidated transition lock.
 func (s *Server) savePreparation(record sessionPreparation) error {
-	if err := s.confirmPreparationLocked(record.RequestID); err != nil {
+	if s.foreignPreparations[record.RequestID] {
+		return creationIdentityHeld
+	}
+	return s.withCreationMetadata(func() error { return s.savePreparationMetadataLocked(record) })
+}
+
+// readPreparationUUID selects only the two exact UUID paths. An active
+// terminal record is valid before its compact move. Both paths present hold.
+func (s *Server) readPreparationUUID(id string) (sessionPreparation, string, error) {
+	var found sessionPreparation
+	var selected string
+	if !validPreparationID(id) {
+		return found, "", creationIdentityHeld
+	}
+	for _, completed := range []bool{false, true} {
+		if err := privatePreparationDirectory(s.preparationDirectory(completed)); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return sessionPreparation{}, "", creationFilesHeld
+		}
+		path := s.preparationPath(id, completed)
+		record, err := readPreparation(path, s.config.Workspace)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil || record.RequestID != id || (completed && record.State != "terminal") || selected != "" {
+			return sessionPreparation{}, "", creationFilesHeld
+		}
+		found, selected = record, path
+	}
+	return found, selected, nil
+}
+
+// Foreign status confirms the exact published version under the publisher's
+// flock. It may settle an uncertain link or move by syncing the directories.
+// It never moves the record, caches a mutation owner, or dispatches work.
+func (s *Server) readConfirmedPreparationUUID(ctx context.Context, id string, requireFiles bool) (sessionPreparation, string, error) {
+	var record sessionPreparation
+	var path string
+	err := s.withExistingCreationMetadataContext(ctx, func() error {
+		var err error
+		record, path, err = s.readPreparationUUID(id)
+		if err != nil || path == "" || record.managedNew() {
+			return err
+		}
+		if record.State == "accepting" {
+			return errPreparationPersistenceUnconfirmed
+		}
+		if err := s.confirmObservedPreparation(filepath.Dir(path)); err != nil {
+			return fmt.Errorf("%w: %v", errPreparationPersistenceUnconfirmed, err)
+		}
+		return nil
+	})
+	if errors.Is(err, os.ErrNotExist) {
+		return sessionPreparation{}, "", nil
+	}
+	if err == nil && path != "" && !record.managedNew() {
+		if requireFiles {
+			err = s.confirmPreparationAdmission(ctx, record, false)
+		} else {
+			err = s.confirmObservedPreparationClaim(ctx, record)
+		}
+		if err == nil {
+			err = s.requirePreparationVersion(record)
+		}
+	}
+	return record, path, err
+}
+
+func (s *Server) confirmObservedPreparation(directory string) error {
+	if err := s.syncPreparationDirectory(s.operationStore.directory); err != nil {
 		return err
+	}
+	if directory == s.preparationDirectory(true) {
+		active := s.preparationDirectory(false)
+		if err := privatePreparationDirectory(active); err == nil {
+			if err := s.syncPreparationDirectory(active); err != nil {
+				return err
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return s.syncPreparationDirectory(directory)
+}
+
+func (s *Server) publishOrdinaryPreparation(record *sessionPreparation) error {
+	return s.withCreationMetadata(func() error {
+		_, path, err := s.readPreparationUUID(record.RequestID)
+		if err != nil {
+			return err
+		}
+		if path != "" {
+			return os.ErrExist
+		}
+		var id [32]byte
+		if _, err := rand.Read(id[:]); err != nil {
+			return err
+		}
+		record.ReceiptID = hex.EncodeToString(id[:])
+		return s.savePreparationMetadataLocked(*record)
+	})
+}
+
+func (s *Server) savePreparationMetadataLocked(record sessionPreparation) error {
+	if err := s.confirmPreparationMetadataLocked(record.RequestID); err != nil {
+		return err
+	}
+	previous, path, err := s.readPreparationUUID(record.RequestID)
+	if err != nil {
+		return err
+	}
+	cached, known := s.preparations[record.RequestID]
+	if path != "" && (!known || previous.ReceiptID != cached.ReceiptID || previous.ReceiptID != record.ReceiptID ||
+		previous.Attempt != cached.Attempt || !samePreparationVersion(previous, cached)) {
+		return creationIdentityHeld
+	}
+	if path == "" && known {
+		return creationIdentityHeld
 	}
 	if err := validatePreparation(record, s.config.Workspace); err != nil {
 		return err
@@ -697,12 +827,14 @@ func (s *Server) savePreparation(record sessionPreparation) error {
 	if len(encoded) > limit {
 		return errors.New("preparation record exceeds its byte limit")
 	}
-	directory := s.preparationDirectory(false)
-	if previous, ok := s.preparations[record.RequestID]; ok && previous.State == "terminal" {
-		if _, err := os.Lstat(s.preparationPath(record.RequestID, true)); err == nil {
-			directory = s.preparationDirectory(true)
+	first := path == ""
+	if first {
+		if err := s.requirePreparationCapacityLocked(record.State == "terminal"); err != nil {
+			return err
 		}
+		path = s.preparationPath(record.RequestID, false)
 	}
+	directory := filepath.Dir(path)
 	if err := os.MkdirAll(directory, 0700); err != nil {
 		return err
 	}
@@ -726,8 +858,11 @@ func (s *Server) savePreparation(record sessionPreparation) error {
 	if err != nil {
 		return err
 	}
-	path := filepath.Join(directory, record.RequestID+".json")
-	if err := os.Rename(file.Name(), path); err != nil {
+	publish := os.Rename
+	if first {
+		publish = os.Link
+	}
+	if err := publish(file.Name(), path); err != nil {
 		return err
 	}
 	// Rename has published the identity even if the following sync reports an
@@ -737,18 +872,80 @@ func (s *Server) savePreparation(record sessionPreparation) error {
 		s.preparationUnconfirmed = make(map[string]string)
 	}
 	s.preparationUnconfirmed[record.RequestID] = path
-	return s.confirmPreparationLocked(record.RequestID)
+	return s.confirmPreparationMetadataLocked(record.RequestID)
 }
 
-func (s *Server) preparationCapacity() error {
+func samePreparationVersion(disk, cached sessionPreparation) bool {
+	return preparationDigest(disk) == preparationDigest(cached)
+}
+
+func (s *Server) requirePreparationVersion(expected sessionPreparation) error {
+	current, path, err := s.readPreparationUUID(expected.RequestID)
+	if err != nil {
+		return err
+	}
+	if path == "" || !samePreparationVersion(current, expected) {
+		return creationIdentityHeld
+	}
+	return nil
+}
+
+var errPreparationCapacity = errors.New("session request history is full")
+
+// First UUID publishers hold the metadata flock through counting and linking.
+// Decode only the active records, where a terminal mapping can still reside
+// after an interrupted move. Completed mappings contribute one UUID each.
+func (s *Server) requirePreparationCapacityLocked(terminal bool) error {
+	active, err := s.scanCreationReservations(context.Background())
+	if err != nil {
+		return err
+	}
 	unfinished := 0
-	for _, record := range s.preparations {
+	for _, record := range active {
 		if record.State != "terminal" {
 			unfinished++
 		}
 	}
-	if unfinished >= maxUnfinishedPreparations || len(s.preparations) >= maxPreparationMappings {
-		return errors.New("session request history is full")
+	total := len(active)
+	if (!terminal && unfinished >= maxUnfinishedPreparations) || total >= maxPreparationMappings {
+		return errPreparationCapacity
 	}
-	return nil
+	directory := s.preparationDirectory(true)
+	if err := privatePreparationDirectory(directory); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return creationFilesHeld
+	}
+	file, err := os.OpenFile(directory, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return creationFilesHeld
+	}
+	defer file.Close()
+	for {
+		entries, err := file.ReadDir(128)
+		for _, entry := range entries {
+			name := entry.Name()
+			if strings.HasPrefix(name, ".") && strings.HasSuffix(name, ".tmp") {
+				continue
+			}
+			id, suffix := strings.CutSuffix(name, ".json")
+			if !suffix || !validPreparationID(id) || !entry.Type().IsRegular() {
+				return creationFilesHeld
+			}
+			if _, duplicate := active[id]; duplicate {
+				return creationIdentityHeld
+			}
+			total++
+			if total >= maxPreparationMappings {
+				return errPreparationCapacity
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return creationFilesHeld
+		}
+	}
 }

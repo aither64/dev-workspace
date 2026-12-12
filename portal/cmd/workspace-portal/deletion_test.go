@@ -287,11 +287,12 @@ func TestPiDeletionUploadTailUsesRealOwnerAndOriginalRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	b := add(draft, true)
-	wire, err := b.Prepare(ctx, "initial", "draft-attempt", "goal", []string{files[len(files)-1].id})
+	ids := []string{files[len(files)-1].id}
+	wire, err := b.Prepare(ctx, "initial", uploads.DirectCreationAttempt("goal", ids), "goal", ids)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = store.RetainCreations(ctx, map[string]uploads.Scope{wire: {Slug: slug, Epoch: epoch}}); err != nil {
+	if err = store.RetainCreations(ctx, map[string][]uploads.CreationUploadOwner{wire: {{ReceiptID: "fixture-receipt", Slug: slug, Epoch: epoch}}}); err != nil {
 		t.Fatal(err)
 	}
 	binary, _ := os.Executable()
