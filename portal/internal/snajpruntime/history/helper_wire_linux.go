@@ -49,13 +49,17 @@ type helperWatermark struct {
 	SHA256   string `json:"sha256"`
 }
 
-func (c *historyChild) ready(startup []byte, id string) error {
+func (c *historyChild) ready(startup []byte, id string, forward bool) error {
 	reply, err := c.roundTrip(startup, helperReadyBytes)
 	if err != nil {
 		return err
 	}
+	want := "ready"
+	if forward {
+		want = "forward_ready"
+	}
 	var session string
-	if reply.kind != "ready" || len(reply.fields) != 2 ||
+	if reply.kind != want || len(reply.fields) != 2 ||
 		!reply.fields.read("session", &session) || session != id {
 		return ErrSourceLost
 	}

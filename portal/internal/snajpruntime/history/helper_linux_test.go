@@ -49,6 +49,9 @@ func fakeHistoryHelper(args []string) int {
 	if scenario == "bad-ready" {
 		readySession = strings.Repeat("b", 32)
 	}
+	if mode == forwardMode {
+		return fakeForwardHistory(input, output, log, scenario, readySession)
+	}
 	output.Encode(map[string]any{"type": "ready", "session": readySession})
 	var latest uint64
 	requests := 0

@@ -65,7 +65,12 @@ func newHelperPool(capacity int, timeout time.Duration) *HelperPool {
 	}
 }
 
-type helperMember struct{ workspace, slug, name string }
+const forwardMode = "forward"
+
+type helperMember struct {
+	workspace, slug, name string
+	forward               bool
+}
 
 type helperKey struct {
 	ref                             agentbackend.ConversationRef
@@ -74,30 +79,44 @@ type helperKey struct {
 	redactionHash                   [32]byte
 }
 
+func (key helperKey) sameAuthority(other helperKey) bool {
+	if key.mode == forwardMode {
+		key.mode = "live"
+	}
+	if other.mode == forwardMode {
+		other.mode = "live"
+	}
+	return key == other
+}
+
 type helperSlot struct {
-	key          helperKey
-	ctx          context.Context
-	cancel       context.CancelFunc
-	lane         chan struct{}
-	child        *historyChild // only accessed in the exchange lane
-	stoppedBound Watermark     // only accessed in the exchange lane
-	waiting      int           // protected by pool.mu, includes the active exchange
-	used         uint64
+	key            helperKey
+	ctx            context.Context
+	cancel         context.CancelFunc
+	lane           chan struct{}
+	child          *historyChild // only accessed in the exchange lane
+	stoppedBound   Watermark     // only accessed in the exchange lane
+	preview        previewBound  // only accessed in the exchange lane
+	waiting        int           // protected by pool.mu, includes the active exchange
+	used           uint64
+	admissionOrder uint64
 }
 
 type helperSource struct {
-	pool    *HelperPool
-	member  helperMember
-	key     helperKey
-	startup []byte
-	slot    *helperSlot // protected by pool.mu, pinned once used
+	pool           *HelperPool
+	member         helperMember
+	key            helperKey
+	startup        []byte
+	admissionOrder uint64
+	slot           *helperSlot // protected by pool.mu, pinned once used
+	closed         bool        // protected by pool.mu
 }
 
 // Source prepares one source from fresh admission without starting a child.
 // The Reader supplies an already-certified watermark. Keep the Source for
 // this admission's lifetime.
 func (p *HelperPool) Source(admission HelperAdmission) (Source, error) {
-	source, err := p.source(admission)
+	source, err := p.source(admission, false)
 	if err != nil {
 		return nil, err
 	}
@@ -113,7 +132,7 @@ func (p *HelperPool) CertifyStopped(ctx context.Context, admission HelperAdmissi
 	if !admission.Stopped {
 		return Watermark{}, nil, ErrHelperUnavailable
 	}
-	source, err := p.source(admission)
+	source, err := p.source(admission, false)
 	if err != nil {
 		return Watermark{}, nil, err
 	}
@@ -124,12 +143,12 @@ func (p *HelperPool) CertifyStopped(ctx context.Context, admission HelperAdmissi
 	return page.Watermark, source, nil
 }
 
-func (p *HelperPool) source(admission HelperAdmission) (*helperSource, error) {
+func (p *HelperPool) source(admission HelperAdmission, forward bool) (*helperSource, error) {
 	ref := admission.Conversation
 	if !validConversation(ref) ||
 		!canonicalPath(admission.Executable) || !canonicalPath(admission.Dotdir) ||
 		!validScopePart(admission.RedactionRevision) ||
-		admission.Stopped == (admission.LiveOwner != "") ||
+		(forward && admission.Stopped) || admission.Stopped == (admission.LiveOwner != "") ||
 		(!admission.Stopped && !validScopePart(admission.LiveOwner)) {
 		return nil, ErrHelperUnavailable
 	}
@@ -138,11 +157,18 @@ func (p *HelperPool) source(admission HelperAdmission) (*helperSource, error) {
 		return nil, err
 	}
 	mode := "live"
-	if admission.Stopped {
+	if forward {
+		mode = forwardMode
+	} else if admission.Stopped {
 		mode = "stopped"
 	}
+	p.mu.Lock()
+	p.order++
+	order := p.order
+	p.mu.Unlock()
 	return &helperSource{
-		pool: p, member: helperMember{ref.Session.Workspace, ref.Session.Slug, ref.Member},
+		pool: p, member: helperMember{ref.Session.Workspace, ref.Session.Slug, ref.Member, forward},
+		admissionOrder: order,
 		key: helperKey{
 			ref: ref, executable: admission.Executable, dotdir: admission.Dotdir,
 			mode: mode, owner: admission.LiveOwner, redactionRevision: admission.RedactionRevision,
@@ -155,14 +181,31 @@ func (p *HelperPool) source(admission HelperAdmission) (*helperSource, error) {
 func (p *HelperPool) lease(source *helperSource, older bool) (*helperSlot, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.closed {
+	if p.closed || source.closed {
 		return nil, ErrSourceLost
 	}
 	slot := p.slots[source.member]
 	if source.slot != nil && (slot != source.slot || slot.ctx.Err() != nil) {
 		return nil, ErrSourceLost
 	}
-	if slot != nil && (slot.key != source.key || slot.ctx.Err() != nil) {
+	sibling := source.member
+	sibling.forward = !sibling.forward
+	// A source prepared before a different admitted authority cannot
+	// replace it, even when its own lane did not yet have a child.
+	for _, member := range []helperMember{source.member, sibling} {
+		current := p.slots[member]
+		if current != nil && !source.key.sameAuthority(current.key) && source.admissionOrder < current.admissionOrder {
+			return nil, ErrSourceLost
+		}
+	}
+	for _, member := range []helperMember{source.member, sibling} {
+		current := p.slots[member]
+		if current != nil && !source.key.sameAuthority(current.key) {
+			p.retireLocked(member, current)
+		}
+	}
+	slot = p.slots[source.member]
+	if slot != nil && slot.ctx.Err() != nil {
 		p.retireLocked(source.member, slot)
 		slot = nil
 	}
@@ -171,7 +214,7 @@ func (p *HelperPool) lease(source *helperSource, older bool) (*helperSlot, error
 			// A cursor cannot create a new helper and re-certify an evicted view.
 			return nil, ErrSourceLost
 		}
-		if len(p.slots) == cap(p.running) && !p.evictIdle() {
+		if len(p.slots) == cap(p.running) && !p.evictIdle(source.member.forward) {
 			return nil, ErrHelperUnavailable
 		}
 		lifetime, cancel := context.WithCancel(context.Background())
@@ -184,17 +227,23 @@ func (p *HelperPool) lease(source *helperSource, older bool) (*helperSlot, error
 	p.order++
 	slot.used = p.order
 	slot.waiting++
+	slot.admissionOrder = max(slot.admissionOrder, source.admissionOrder)
 	source.slot = slot
 	p.calls.Add(1)
 	return slot, nil
 }
 
-// evictIdle runs under mu and leaves active exchanges available to their caller.
-func (p *HelperPool) evictIdle() bool {
+// evictIdle runs under mu. A forward read preserves admitted reverse
+// cursors. A reverse read reclaims idle forward capacity first.
+func (p *HelperPool) evictIdle(forward bool) bool {
 	var victim helperMember
 	var oldest *helperSlot
 	for member, slot := range p.slots {
-		if slot.waiting == 0 && (oldest == nil || slot.used < oldest.used) {
+		if slot.waiting != 0 || (forward && !member.forward) {
+			continue
+		}
+		if oldest == nil || (member.forward && !victim.forward) ||
+			(member.forward == victim.forward && slot.used < oldest.used) {
 			victim, oldest = member, slot
 		}
 	}
@@ -248,16 +297,23 @@ func (source *helperSource) ReadHistoryPage(ctx context.Context, req PageRequest
 
 // A nil request is the stopped-only first newest-page certification.
 func (source *helperSource) read(ctx context.Context, req *PageRequest) (NativePage, error) {
+	older := req != nil && req.Before <= req.Watermark.Sequence
+	return runHelper(ctx, source, older, func(slot *helperSlot) (NativePage, error) {
+		return source.page(slot, req)
+	})
+}
+
+func runHelper[T any](ctx context.Context, source *helperSource, older bool, exchange func(*helperSlot) (T, error)) (T, error) {
+	var zero T
 	if err := ctx.Err(); err != nil {
-		return NativePage{}, err
+		return zero, err
 	}
 	p := source.pool
 	ctx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
-	older := req != nil && req.Before <= req.Watermark.Sequence
 	slot, err := p.lease(source, older)
 	if err != nil {
-		return NativePage{}, err
+		return zero, err
 	}
 	defer func() {
 		p.mu.Lock()
@@ -269,37 +325,62 @@ func (source *helperSource) read(ctx context.Context, req *PageRequest) (NativeP
 	case slot.lane <- struct{}{}:
 		defer func() { <-slot.lane }()
 	case <-ctx.Done():
-		return NativePage{}, ctx.Err()
+		return zero, ctx.Err()
 	case <-slot.ctx.Done():
-		return NativePage{}, ErrSourceLost
+		return zero, ErrSourceLost
 	}
 	if err := ctx.Err(); err != nil {
-		return NativePage{}, err
+		return zero, err
 	}
 	if slot.ctx.Err() != nil || (slot.child == nil && older) {
-		return NativePage{}, ErrSourceLost
+		return zero, ErrSourceLost
 	}
 
 	// Cancellation while waiting for the lane leaves the current exchange
 	// alone. Once an exchange starts, unread bytes make its pipe unusable.
 	stop := context.AfterFunc(ctx, slot.cancel)
-	page, err := source.exchange(ctx, slot, req)
+	err = source.readyChild(ctx, slot)
+	var result T
+	if err == nil {
+		result, err = exchange(slot)
+	}
 	stop()
 	if ctx.Err() != nil {
 		p.retire(source.member, slot)
-		return NativePage{}, ctx.Err()
+		return zero, ctx.Err()
 	}
 	if slot.ctx.Err() != nil {
 		p.retire(source.member, slot)
-		return NativePage{}, ErrSourceLost
+		return zero, ErrSourceLost
 	}
-	if err != nil && !errors.Is(err, ErrBoundExpired) {
-		p.retire(source.member, slot)
+	if err != nil {
+		if source.member.forward || !errors.Is(err, ErrBoundExpired) {
+			p.retire(source.member, slot)
+		}
+		return zero, err
 	}
-	return page, err
+	return result, nil
 }
 
-func (source *helperSource) exchange(ctx context.Context, slot *helperSlot, req *PageRequest) (NativePage, error) {
+func (source *helperSource) readyChild(ctx context.Context, slot *helperSlot) error {
+	if slot.child != nil {
+		return nil
+	}
+	child, err := source.pool.startChild(ctx, slot)
+	if err != nil {
+		return err
+	}
+	slot.child = child
+	if err := child.ready(source.startup, source.key.ref.NativeID, source.member.forward); err != nil {
+		if errors.Is(err, ErrBoundExpired) {
+			return ErrSourceLost
+		}
+		return err
+	}
+	return nil
+}
+
+func (source *helperSource) page(slot *helperSlot, req *PageRequest) (NativePage, error) {
 	if req == nil && slot.stoppedBound.SHA256 != "" {
 		// A repeated certification revalidates the selected source at the
 		// already-proved prefix. Only an unbound stopped child accepts null.
@@ -308,19 +389,6 @@ func (source *helperSource) exchange(ctx context.Context, slot *helperSlot, req 
 	}
 	if req != nil && slot.stoppedBound.SHA256 != "" && req.Watermark != slot.stoppedBound {
 		return NativePage{}, ErrSourceLost
-	}
-	if slot.child == nil {
-		child, err := source.pool.startChild(ctx, slot)
-		if err != nil {
-			return NativePage{}, err
-		}
-		slot.child = child
-		if err := child.ready(source.startup, source.key.ref.NativeID); err != nil {
-			if errors.Is(err, ErrBoundExpired) {
-				err = ErrSourceLost
-			}
-			return NativePage{}, err
-		}
 	}
 	page, err := slot.child.page(source.key.ref, req)
 	if err == nil && slot.key.mode == "stopped" {
