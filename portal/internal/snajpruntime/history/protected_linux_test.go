@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -20,6 +21,8 @@ const (
 	protectedInstance  = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
 	protectedTurn      = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 	protectedResponse  = "cccccccccccccccccccccccccccccccc"
+	protectedNextTurn  = "12121212121212121212121212121212"
+	protectedNextReply = "34343434343434343434343434343434"
 )
 
 func fakeProtectedScope(admission HelperAdmission) protectedScope {
@@ -121,6 +124,176 @@ func TestProtectedHelperReusesOnlyExactScope(t *testing.T) {
 	}
 }
 
+func TestProtectedDirectHelperScope(t *testing.T) {
+	pool := NewHelperPool()
+	t.Cleanup(pool.Close)
+	admission := fakeAdmission(t, "direct-mixed")
+	scope := fakeProtectedScope(admission)
+	open := func(scope protectedScope) *helperSource {
+		t.Helper()
+		source, err := pool.protectedSource(admission.Conversation, "policy-1", scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return source
+	}
+	first := open(scope)
+	original, err := first.readProtected(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope.direct = protectedDirectTurns
+	direct := open(scope)
+	for _, source := range []*helperSource{direct, open(scope)} {
+		page, err := source.readProtected(t.Context())
+		if err != nil || page.More || page.NextBefore != 0 || page.Watermark != original.Watermark ||
+			page.Target != original.Target || !slices.Equal(page.Rows, original.Rows) {
+			t.Fatalf("direct first pair differs: %+v, %v", page, err)
+		}
+	}
+	if page, err := first.readProtected(t.Context()); !errors.Is(err, ErrSourceLost) || len(page.Rows) != 0 {
+		t.Fatal("the initial operation reused the direct lane")
+	}
+	older := newestRequest(testView())
+	older.Before--
+	if page, err := (&ProtectedSource{source: direct}).ReadHistoryPage(t.Context(), older); !errors.Is(err, ErrSourceLost) || len(page.Rows) != 0 {
+		t.Fatal("an older request escaped the direct scope")
+	}
+	(&ProtectedSource{source: first}).Close()
+	if _, err := direct.readProtected(t.Context()); err != nil {
+		t.Fatalf("close of the initial lane affected its successor: %v", err)
+	}
+	const want = "protected-start\nprotected-read\nprotected-start\nprotected-direct-read\nprotected-direct-read\nprotected-direct-read\n"
+	if got := traffic(t, admission); got != want {
+		t.Fatalf("protected operation changed exchange counts: %q", got)
+	}
+}
+
+func TestProtectedDirectPageDecoding(t *testing.T) {
+	session := testView().Conversation.NativeID
+	req := protectedRequest{
+		Watermark: helperWatermark{Sequence: 20, End: 2400, SHA256: strings.Repeat("d", 64)},
+		Instance:  protectedInstance, First: 1, Last: 20,
+		Initial:   protectedInitial{Sequence: 2, ID: protectedInitialID},
+		Directory: protectedFileID{Device: "1", Inode: "2"},
+		Journal:   protectedFileID{Device: "1", Inode: "3"},
+		Direct:    protectedDirectTurns,
+	}
+	for _, submit := range []bool{false, true} {
+		reply, proofs, rows := directTestPage(session, req, submit)
+		decoded, err := decodeProtectedPage(protectedTestFields(t, reply), session, req)
+		if err != nil || len(decoded) != 4 {
+			t.Fatalf("four-row page: %+v, %v", decoded, err)
+		}
+		reply["proofs"], reply["rows"] = proofs[:1], rows[:2]
+		earlier, err := decodeProtectedPage(protectedTestFields(t, reply), session, req)
+		if err != nil || !slices.Equal(earlier, decoded[:2]) ||
+			decoded[0].TurnID != protectedTurn || decoded[1].TurnID != protectedTurn ||
+			decoded[2].TurnID != protectedNextTurn || decoded[3].TurnID != protectedNextTurn ||
+			decoded[3].ID != protectedNextReply+"/0" {
+			t.Fatalf("two-row page or turn identities differ: %+v vs %+v, %v", earlier, decoded, err)
+		}
+	}
+
+	type object = map[string]any
+	for _, test := range []struct {
+		name   string
+		change func(reply object, proofs []object, rows []object)
+	}{
+		{"wrong-kind", func(reply object, _ []object, _ []object) { reply["type"] = "protected_initial_page" }},
+		{"wrong-session", func(reply object, _ []object, _ []object) { reply["session"] = protectedInstance }},
+		{"wrong-direct", func(reply object, _ []object, _ []object) { reply["direct"] = "2" }},
+		{"missing-direct", func(reply object, _ []object, _ []object) { delete(reply, "direct") }},
+		{"wrong-watermark", func(reply object, _ []object, _ []object) { reply["watermark"] = testView().Watermark }},
+		{"wrong-range", func(reply object, _ []object, _ []object) { reply["last"] = req.Last - 1 }},
+		{"wrong-file", func(reply object, _ []object, _ []object) { reply["journal"] = req.Directory }},
+		{"more", func(reply object, _ []object, _ []object) { reply["more"] = true }},
+		{"missing-proof", func(reply object, proofs []object, _ []object) { reply["proofs"] = proofs[:1] }},
+		{"extra-proof", func(reply object, proofs []object, _ []object) { reply["proofs"] = append(proofs, proofs[0]) }},
+		{"reversed-proofs", func(_ object, proofs []object, _ []object) { proofs[0], proofs[1] = proofs[1], proofs[0] }},
+		{"wrong-policy", func(_ object, proofs []object, _ []object) { proofs[1]["policy"] = 2 }},
+		{"wrong-instance", func(_ object, proofs []object, _ []object) { proofs[1]["instance"] = protectedInitialID }},
+		{"duplicate-turn", func(_ object, proofs []object, _ []object) { proofs[1]["turn"] = protectedTurn }},
+		{"duplicate-response", func(_ object, proofs []object, _ []object) { proofs[1]["response"] = protectedResponse }},
+		{"wrong-initial-id", func(_ object, proofs []object, _ []object) { proofs[0]["input"].(object)["request"] = protectedTurn }},
+		{"terminal-initial", func(_ object, proofs []object, _ []object) {
+			proofs[0]["input"] = object{"seq": req.Initial.Sequence, "source": "terminal"}
+		}},
+		{"terminal-with-id", func(_ object, proofs []object, _ []object) { proofs[1]["input"].(object)["request"] = protectedTurn }},
+		{"submit-without-id", func(_ object, proofs []object, _ []object) { proofs[1]["input"].(object)["source"] = "submit" }},
+		{"repeat-request-id", func(_ object, proofs []object, _ []object) {
+			proofs[1]["input"] = object{"seq": 10, "source": "submit", "request": req.Initial.ID}
+		}},
+		{"no-close-before-second-input", func(_ object, proofs []object, rows []object) {
+			proofs[1]["input"].(object)["seq"] = 9
+			rows[2]["id"] = "event/9/input_received"
+		}},
+		{"overlapping-byte-ranges", func(_ object, proofs []object, _ []object) {
+			terminal := proofs[1]["terminal"].(helperWatermark)
+			terminal.End = 800
+			proofs[1]["terminal"] = terminal
+		}},
+		{"receipt-gap", func(_ object, proofs []object, _ []object) {
+			receipt := proofs[1]["receipt"].(helperWatermark)
+			receipt.Sequence++
+			proofs[1]["receipt"] = receipt
+		}},
+		{"no-close-at-bound", func(_ object, proofs []object, _ []object) { proofs[1]["receipt"] = req.Watermark }},
+		{"duplicate-input-field", func(_ object, proofs []object, _ []object) {
+			proofs[1]["input"] = json.RawMessage(`{"seq":10,"source":"terminal","seq":10}`)
+		}},
+		{"missing-row", func(reply object, _ []object, rows []object) { reply["rows"] = rows[:3] }},
+		{"extra-row", func(reply object, _ []object, rows []object) {
+			reply["rows"] = append(rows, object{"id": "extra", "role": "assistant", "text": "unsupported"})
+		}},
+		{"wrong-row-id", func(_ object, _ []object, rows []object) { rows[2]["id"] = "event/11/input_received" }},
+		{"wrong-role", func(_ object, _ []object, rows []object) { rows[3]["role"] = "tool" }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			reply, proofs, rows := directTestPage(session, req, false)
+			test.change(reply, proofs, rows)
+			if decoded, err := decodeProtectedPage(protectedTestFields(t, reply), session, req); !errors.Is(err, ErrSourceLost) || len(decoded) != 0 {
+				t.Fatalf("invalid direct page disclosed rows: %+v, %v", decoded, err)
+			}
+		})
+	}
+}
+
+func protectedTestFields(t *testing.T, reply map[string]any) helperFields {
+	t.Helper()
+	data, err := json.Marshal(reply)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return readProtectedObject(data, 11)
+}
+
+func directTestPage(session string, req protectedRequest, submit bool) (map[string]any, []map[string]any, []map[string]any) {
+	nextInput := map[string]any{"seq": 10, "source": "terminal"}
+	if submit {
+		nextInput["source"], nextInput["request"] = "submit", protectedNextTurn
+	}
+	proofs := []map[string]any{
+		{"policy": 1, "instance": req.Instance, "turn": protectedTurn, "response": protectedResponse,
+			"terminal": helperWatermark{Sequence: 7, End: 700, SHA256: strings.Repeat("a", 64)},
+			"receipt":  helperWatermark{Sequence: 8, End: 800, SHA256: strings.Repeat("b", 64)},
+			"input":    map[string]any{"seq": req.Initial.Sequence, "source": "submit", "request": req.Initial.ID}},
+		{"policy": 1, "instance": req.Instance, "turn": protectedNextTurn, "response": protectedNextReply,
+			"terminal": helperWatermark{Sequence: 17, End: 1700, SHA256: strings.Repeat("c", 64)},
+			"receipt":  helperWatermark{Sequence: 18, End: 1800, SHA256: strings.Repeat("e", 64)},
+			"input":    nextInput},
+	}
+	rows := []map[string]any{
+		{"id": "event/2/input_received", "role": "user", "text": "[masked user]"},
+		{"id": protectedResponse + "/0", "role": "assistant", "text": "[masked assistant]"},
+		{"id": "event/10/input_received", "role": "user", "text": "[masked following user]"},
+		{"id": protectedNextReply + "/0", "role": "assistant", "text": "[masked following assistant]"},
+	}
+	return map[string]any{"type": "protected_direct_page", "session": session, "watermark": req.Watermark,
+		"first": req.First, "last": req.Last, "initial": req.Initial, "directory": req.Directory,
+		"journal": req.Journal, "direct": req.Direct, "proofs": proofs, "rows": rows}, proofs, rows
+}
+
 func TestProtectedHelperRejectsFramesWithoutFallback(t *testing.T) {
 	for _, test := range []struct {
 		mode string
@@ -134,12 +307,17 @@ func TestProtectedHelperRejectsFramesWithoutFallback(t *testing.T) {
 		{"duplicate", ErrSourceLost}, {"nested-duplicate", ErrSourceLost}, {"extra-frame", ErrSourceLost},
 		{"framing", ErrSourceLost}, {"expired", ErrBoundExpired}, {"invalid", ErrSourceLost},
 		{"hold", ErrProtectedCoverage}, {"hold-with-rows", ErrSourceLost}, {"limit", ErrHelperLimit},
+		{"direct-old", ErrSourceLost}, {"direct-hold", ErrProtectedCoverage},
 	} {
 		t.Run(test.mode, func(t *testing.T) {
 			pool := NewHelperPool()
 			t.Cleanup(pool.Close)
 			admission := fakeAdmission(t, test.mode)
-			source, err := pool.protectedSource(admission.Conversation, "policy-1", fakeProtectedScope(admission))
+			scope := fakeProtectedScope(admission)
+			if strings.HasPrefix(test.mode, "direct-") {
+				scope.direct = protectedDirectTurns
+			}
+			source, err := pool.protectedSource(admission.Conversation, "policy-1", scope)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -153,6 +331,9 @@ func TestProtectedHelperRejectsFramesWithoutFallback(t *testing.T) {
 			want := "protected-start\nprotected-read\n"
 			if test.mode == "old-ready" {
 				want = "protected-start\n"
+			}
+			if scope.direct != 0 {
+				want = "protected-start\nprotected-direct-read\n"
 			}
 			if log := traffic(t, admission); log != want {
 				t.Fatalf("unexpected setup, fallback or retry: %q", log)
@@ -218,7 +399,16 @@ func fakeProtectedHelper(dotdir, session string) int {
 			fmt.Fprintln(log, "invalid-request")
 			return 2
 		}
-		fmt.Fprintln(log, "protected-read")
+		hasDirect := readProtectedObject(scanner.Bytes(), 8)["direct"] != nil
+		if hasDirect != (req.Direct == protectedDirectTurns) {
+			fmt.Fprintln(log, "invalid-request")
+			return 2
+		}
+		if hasDirect {
+			fmt.Fprintln(log, "protected-direct-read")
+		} else {
+			fmt.Fprintln(log, "protected-read")
+		}
 		if err := writeProtectedFixture(out, scenario, session, req); err != nil {
 			return 2
 		}
@@ -238,6 +428,12 @@ func writeProtectedFixture(out *json.Encoder, scenario, session string, req prot
 	reply := map[string]any{"type": "protected_initial_page", "session": session, "watermark": req.Watermark,
 		"first": req.First, "last": req.Last, "initial": req.Initial, "directory": req.Directory,
 		"journal": req.Journal, "proof": proof, "rows": rows}
+	if req.Direct == protectedDirectTurns && scenario == "direct-mixed" {
+		reply["type"], reply["direct"] = "protected_direct_page", req.Direct
+		delete(reply, "proof")
+		proof["input"] = map[string]any{"seq": req.Initial.Sequence, "source": "submit", "request": req.Initial.ID}
+		reply["proofs"] = []any{proof}
+	}
 	switch scenario {
 	case "old-protected-page":
 		reply["type"] = "protected_page"
@@ -284,7 +480,7 @@ func writeProtectedFixture(out *json.Encoder, scenario, session string, req prot
 		return err
 	case "expired", "invalid":
 		reply = map[string]any{"type": "error", "code": scenario}
-	case "hold":
+	case "hold", "direct-hold":
 		reply = map[string]any{"type": "coverage_hold", "reason": "unsupported", "rows": []any{}}
 	case "hold-with-rows":
 		reply = map[string]any{"type": "coverage_hold", "reason": "unsupported", "rows": rows}
