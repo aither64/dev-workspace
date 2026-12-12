@@ -33,6 +33,17 @@ lock around the read. It works during CLI attachment. One call uses one
 Unix connection, one hello and one state under a one-second deadline.
 The history reader still verifies the advertised journal prefix.
 
+`ConnectTerminal` takes the same retained owner and paths plus the exact
+cgroup v2 path from the caller's fresh verification of the supervisor
+invocation. Run it in the host PID and cgroup view used for that verification.
+It uses one passive SV/1 hello and authenticates the actual
+terminal connection against the same Unix peer, native writer lock, boot,
+process start, executable and cgroup. The connector sends zero terminal
+bytes and leaves controller admission to the native terminal handshake.
+The caller owns workspace and lifecycle admission through handoff. Transfer
+the connected stream itself to the terminal frontend. If that stream ends,
+a new attempt requires fresh admission.
+
 `ErrOccupied` means that launch admission found an existing worker or another
 launch on the same dotdir. Pre-exec errors leave the request unstarted.
 `ErrUncertain` means the frontend started, so it may have created or resumed

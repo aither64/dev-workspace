@@ -212,22 +212,7 @@ func observe(ctx context.Context, sessions, id, bootID string) (Owner, bool, err
 }
 
 func terminalStatus(ctx context.Context, directory string, pid int32) (bool, error) {
-	dir, err := openPrivateDir(directory)
-	if err != nil {
-		return false, err
-	}
-	defer dir.Close()
-	// Match the native relative-name behavior without changing process cwd or
-	// exceeding the Unix address limit in a deep persistent state directory.
-	address := fmt.Sprintf("/proc/self/fd/%d/terminal.sock", dir.Fd())
-	info, err := os.Lstat(address)
-	if err != nil {
-		return false, err
-	}
-	if info.Mode()&os.ModeSocket == 0 || !private(info) {
-		return false, fmt.Errorf("invalid private snajpagent terminal socket: %w", os.ErrPermission)
-	}
-	connection, err := (&net.Dialer{}).DialContext(ctx, "unix", address)
+	connection, err := dialTerminal(ctx, directory, pid)
 	if err != nil {
 		return false, err
 	}
@@ -239,23 +224,6 @@ func terminalStatus(ctx context.Context, directory string, pid int32) (bool, err
 	}
 	endRead := context.AfterFunc(ctx, func() { _ = connection.Close() })
 	defer endRead()
-	control, err := connection.(*net.UnixConn).SyscallConn()
-	if err != nil {
-		return false, err
-	}
-	var peer *unix.Ucred
-	var peerErr error
-	if err := control.Control(func(fd uintptr) {
-		peer, peerErr = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
-	}); err != nil {
-		return false, err
-	}
-	if peerErr != nil {
-		return false, peerErr
-	}
-	if peer.Pid != pid || peer.Uid != uint32(os.Geteuid()) {
-		return false, errors.New("snajpagent terminal and view peers differ")
-	}
 
 	// SA/5 STATUS (type 19) has no request body and replies with one boolean
 	// byte. The read-only exchange never reserves the classic attachment.
@@ -271,4 +239,53 @@ func terminalStatus(ctx context.Context, directory string, pid int32) (bool, err
 		return false, errors.New("invalid snajpagent terminal status reply")
 	}
 	return reply[8] == 1, nil
+}
+
+func dialTerminal(ctx context.Context, directory string, pid int32) (*net.UnixConn, error) {
+	dir, err := openPrivateDir(directory)
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	// Match the native relative-name behavior without changing process cwd or
+	// exceeding the Unix address limit in a deep persistent state directory.
+	address := fmt.Sprintf("/proc/self/fd/%d/terminal.sock", dir.Fd())
+	info, err := os.Lstat(address)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeSocket == 0 || !private(info) {
+		return nil, fmt.Errorf("invalid private snajpagent terminal socket: %w", os.ErrPermission)
+	}
+	connected, err := (&net.Dialer{}).DialContext(ctx, "unix", address)
+	if err != nil {
+		return nil, err
+	}
+	connection := connected.(*net.UnixConn)
+	if err := verifyTerminalPeer(connection, pid); err != nil {
+		_ = connection.Close()
+		return nil, err
+	}
+	return connection, nil
+}
+
+func verifyTerminalPeer(connection *net.UnixConn, pid int32) error {
+	control, err := connection.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var peer *unix.Ucred
+	var peerErr error
+	if err := control.Control(func(fd uintptr) {
+		peer, peerErr = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
+	}); err != nil {
+		return err
+	}
+	if peerErr != nil {
+		return peerErr
+	}
+	if peer.Pid != pid || peer.Uid != uint32(os.Geteuid()) {
+		return fmt.Errorf("%w: snajpagent terminal and view peers differ", sessionview.ErrIdentity)
+	}
+	return nil
 }
