@@ -973,7 +973,7 @@ func (s *Server) Close() {
 			s.piWorkflows.close()
 		}
 		if s.snajpagentHistory != nil {
-			s.closeStage("snajpagent_history", s.snajpagentHistory.helpers.Close)
+			s.closeStage("snajpagent_history", s.snajpagentHistory.close)
 		}
 		s.closeStage("input_delivery", s.closeInputDelivery)
 		s.closeStage("coordination", s.coordination.close)
