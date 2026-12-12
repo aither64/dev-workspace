@@ -82,6 +82,7 @@ class WorkspaceHostTest < Minitest::Test
       host.executing_package = host.candidate
       host.instance_variable_get(:@env)['DEV_WORKSPACE_ACTIVATION'] = '1'
       assert_equal(1, host.run('workspace-host', ['_activate']))
+      assert_includes(host.instance_variable_get(:@err).string, 'superseded package generation')
       profile = host.instance_variable_get(:@profile)
       File.unlink(profile); File.symlink(host.candidate, profile)
       plans = host.send(:registration_plans, package: host.candidate)
@@ -90,7 +91,10 @@ class WorkspaceHostTest < Minitest::Test
       pending = JSON.parse(JSON.generate(host.send(:pending_codex_update)))
       pending['workspaces'][0]['registration_digest'] = 'b' * 64
       File.write(host.send(:pending_codex_file), JSON.generate(pending))
-      assert_equal(1, host.run('workspace-host', ['_activate']))
+      with_inherited_activation_transition(host) do
+        assert_equal(1, host.run('workspace-host', ['_activate']))
+      end
+      assert_includes(host.instance_variable_get(:@err).string, 'preserved Pi creation requires the exact selected pending transition')
       refute(host.events.any? { |event| %i[configured sessions_quiesced consumers_restarted].include?(event.first) })
     end
   end
@@ -491,23 +495,6 @@ class WorkspaceHostTest < Minitest::Test
     end
   end
 
-  def use_real_snajpagent_selected_activation(host)
-    invoke = DevWorkspaceHost::Host.instance_method(:activate_installed)
-    host.define_singleton_method(:activate_installed) { |command| invoke.bind_call(self, command) }
-    host.define_singleton_method(:system_env!) do |environment, command, *args, pass_fds:|
-      raise 'unexpected command' unless File.realpath(command) == File.join(File.realpath(@profile), 'bin/workspace-host') && args == ['_activate']
-      raise 'missing inherited transition lock' unless pass_fds.map { |fd| fd.fileno.to_s } == [environment.fetch('DEV_WORKSPACE_TRANSITION_LOCK_FD')]
-
-      previous_env, @env = @env, environment
-      transition, @inventory_transition = @inventory_transition, nil
-      lock_mode, @inventory_lock_mode = @inventory_lock_mode, nil
-      activate([])
-    ensure
-      @env = previous_env
-      @inventory_transition, @inventory_lock_mode = transition, lock_mode
-    end
-  end
-
   def test_snajpagent_inventory_pending_owner_retirement
     [nil, :schema4, :provider, :missing, :replaced, :owner_lost].each do |fault|
       with_transition_host do |host, paths|
@@ -809,11 +796,17 @@ class WorkspaceHostTest < Minitest::Test
           end
           errors = StringIO.new
           environment = host.instance_variable_get(:@env).merge('DEV_WORKSPACE_ACTIVATION' => '1')
+          refute(File.exist?(host.instance_variable_get(:@profile)))
+          environment = install_source_profile(environment, package: candidate)
           activation = ActivationGuardHost.new(package: candidate, env: environment, out: StringIO.new, err: errors)
-          assert_equal(5, activation.run('workspace-host', ['_activate']))
+          profile = activation.send(:profile_link_token)
+          with_inherited_activation_transition(activation) do
+            assert_equal(5, activation.run('workspace-host', ['_activate']))
+          end
           refute(activation.configured)
           assert_includes(errors.string, 'cannot read coordination state:')
-          refute(File.exist?(host.instance_variable_get(:@profile)))
+          assert_equal(profile, activation.send(:profile_link_token))
+          File.unlink(environment.fetch('DEV_WORKSPACES_PROFILE'))
           refute_includes(host.events, [:sessions_quiesced])
           refute_includes(host.events, [:configured])
         ensure
@@ -992,8 +985,11 @@ class WorkspaceHostTest < Minitest::Test
       File.binwrite(record, 'retained before candidate activation')
       error_output = StringIO.new
       environment = host.instance_variable_get(:@env).merge('DEV_WORKSPACE_ACTIVATION' => '1')
+      environment = install_source_profile(environment, package: candidate)
       activation = ActivationGuardHost.new(package: candidate, env: environment, out: StringIO.new, err: error_output)
-      assert_equal(1, activation.run('workspace-host', ['_activate']))
+      with_inherited_activation_transition(activation) do
+        assert_equal(1, activation.run('workspace-host', ['_activate']))
+      end
       refute(activation.configured)
       assert_includes(error_output.string, 'session-wide automatic retry policy')
       assert_equal('retained before candidate activation', File.binread(record))
@@ -1132,8 +1128,11 @@ class WorkspaceHostTest < Minitest::Test
       File.chmod(0600, record)
       errors = StringIO.new
       environment = host.instance_variable_get(:@env).merge('DEV_WORKSPACE_ACTIVATION' => '1')
+      environment = install_source_profile(environment, package: candidate)
       activation = ActivationGuardHost.new(package: candidate, env: environment, out: StringIO.new, err: errors)
-      assert_equal(1, activation.run('workspace-host', ['_activate']))
+      with_inherited_activation_transition(activation) do
+        assert_equal(1, activation.run('workspace-host', ['_activate']))
+      end
       refute(activation.configured)
       assert_includes(errors.string, 'automatic turn retry state')
       assert_equal(legacy_retry_marker_payload, File.binread(record))
@@ -1183,11 +1182,17 @@ class WorkspaceHostTest < Minitest::Test
           assert_includes(error.message, 'cannot inspect automatic turn retry state')
           errors = StringIO.new
           environment = host.instance_variable_get(:@env).merge('DEV_WORKSPACE_ACTIVATION' => '1')
+          refute(File.exist?(host.instance_variable_get(:@profile)))
+          environment = install_source_profile(environment, package: candidate)
           activation = ActivationGuardHost.new(package: candidate, env: environment, out: StringIO.new, err: errors)
-          assert_equal(1, activation.run('workspace-host', ['_activate']))
+          profile = activation.send(:profile_link_token)
+          with_inherited_activation_transition(activation) do
+            assert_equal(1, activation.run('workspace-host', ['_activate']))
+          end
           refute(activation.configured)
           assert_includes(errors.string, 'cannot inspect automatic turn retry state')
-          refute(File.exist?(host.instance_variable_get(:@profile)))
+          assert_equal(profile, activation.send(:profile_link_token))
+          File.unlink(environment.fetch('DEV_WORKSPACES_PROFILE'))
           refute_includes(host.events, [:sessions_quiesced])
           refute_includes(host.events, [:configured])
           assert_equal(payload, File.binread(record))
@@ -1397,7 +1402,15 @@ class WorkspaceHostTest < Minitest::Test
       # canonical-record validation and ancillary-file classification.
       write_reader = lambda do |success|
         outcome = success ? "printf '%s\\n' '{\"schema\":1,\"required\":false,\"sessions\":[]}'\n" : "exit 1\n"
-        File.write(helper, "#!/bin/sh\nprintf '%s\\n' \"$0\" \"$@\" > #{captured.shellescape}\n" + outcome)
+        File.write(helper, <<~SH + outcome)
+          #!/bin/sh
+          if [ "$1 $2" = "snajpagent-runtime retained-inventory" ]; then
+            printf '%s\\n' '{"version":1,"disposition":"absent","phases":[]}'
+            exit 0
+          fi
+          [ "$1" = pi-team-preflight ] || exit 1
+          printf '%s\\n' "$0" "$@" > #{captured.shellescape}
+        SH
       end
       host.define_singleton_method(:run_pi_team_preflight) do |roots|
         DevWorkspaceHost::Host.instance_method(:run_pi_team_preflight).bind_call(self, roots)
@@ -1766,7 +1779,10 @@ class WorkspaceHostTest < Minitest::Test
           write_registration_marker(entry, File.realpath(@system_codex), plan)
         end
       end
-      host.send(:activate, [])
+      with_inherited_activation_transition(host) do
+        host.send(:write_pending_codex_update, host.candidate, File.realpath(host.send(:active_codex)), host.send(:registration_plans))
+        host.send(:activate, [])
+      end
       assert_includes(host.events, [:configured_deferred, true])
       assert_includes(host.events, [:command, 'systemctl', '--user', 'start', 'workspace-portal@example-workspace.service'])
     end
@@ -2038,9 +2054,12 @@ class WorkspaceHostTest < Minitest::Test
       probe_cluster_adoption!(package)
       environment = host.instance_variable_get(:@env).merge('DEV_WORKSPACE_ACTIVATION' => '1')
       error_output = StringIO.new
+      environment = install_source_profile(environment, package:)
       activation = ActivationGuardHost.new(package:, env: environment, out: StringIO.new, err: error_output)
 
-      assert_equal(1, activation.run('workspace-host', ['_activate']))
+      with_inherited_activation_transition(activation) do
+        assert_equal(1, activation.run('workspace-host', ['_activate']))
+      end
       refute(activation.configured)
       refute(File.exist?(File.join(cluster, 'adoption-called')))
       assert_includes(error_output.string, 'no compatible cluster-state contract')
@@ -2184,11 +2203,14 @@ class WorkspaceHostTest < Minitest::Test
       environment = host_environment(directory, config:).merge(
         'DEV_WORKSPACE_ACTIVATION' => '1'
       )
+      environment = install_source_profile(environment, package:)
       host = ActivationGuardHost.new(
         package:, env: environment, out: StringIO.new, err: error_output
       )
 
-      assert_equal(1, host.run('workspace-host', ['_activate']))
+      with_inherited_activation_transition(host) do
+        assert_equal(1, host.run('workspace-host', ['_activate']))
+      end
       refute(host.configured)
       assert_includes(error_output.string, 'pre-contract cluster cannot be adopted')
     end

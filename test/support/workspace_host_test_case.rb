@@ -9,6 +9,23 @@ load File.expand_path('../../libexec/workspace-host', __dir__)
 
 class WorkspaceHostTest < Minitest::Test
 
+  def use_real_snajpagent_selected_activation(host)
+    invoke = DevWorkspaceHost::Host.instance_method(:activate_installed)
+    host.define_singleton_method(:activate_installed) { |command| invoke.bind_call(self, command) }
+    host.define_singleton_method(:system_env!) do |environment, command, *args, pass_fds:|
+      previous_env, transition, lock_mode = @env, @inventory_transition, @inventory_lock_mode
+      raise 'unexpected command' unless File.realpath(command) == File.join(File.realpath(@profile), 'bin/workspace-host') && args == ['_activate']
+      raise 'missing inherited transition lock' unless pass_fds.map { |fd| fd.fileno.to_s } == [environment.fetch('DEV_WORKSPACE_TRANSITION_LOCK_FD')]
+
+      @env = environment
+      @inventory_transition = @inventory_lock_mode = nil
+      activate([])
+    ensure
+      @env = previous_env
+      @inventory_transition, @inventory_lock_mode = transition, lock_mode
+    end
+  end
+
   private
 
   def registry_at(directory)
@@ -30,18 +47,32 @@ class WorkspaceHostTest < Minitest::Test
     command
   end
 
-  def install_source_profile(environment)
+  def install_source_profile(environment, package: nil)
     profile = environment.fetch(
       'DEV_WORKSPACES_PROFILE',
       File.join(environment.fetch('DEV_WORKSPACES_STATE'), 'profile')
     )
     FileUtils.mkdir_p(File.dirname(profile))
-    File.symlink(File.expand_path('../..', __dir__), profile)
-    catalog = source_extension_catalog(File.dirname(profile))
+    File.symlink(package || File.expand_path('../..', __dir__), profile)
+    catalog = package ? File.join(package, 'share/dev-workspace/extensions.json') : source_extension_catalog(File.dirname(profile))
     environment.merge(
       'DEV_WORKSPACES_PROFILE' => profile,
       'DEV_WORKSPACES_EXTENSION_CATALOG' => catalog
     )
+  end
+
+  def with_inherited_activation_transition(host)
+    environment = host.instance_variable_get(:@env)
+    key = 'DEV_WORKSPACE_TRANSITION_LOCK_FD'
+    previous = environment[key]
+    # Keep the transition lock on a separate host, as in selected activation.
+    initiator = DevWorkspaceHost::Host.new(env: environment)
+    initiator.send(:with_transition_lock) do |file|
+      environment[key] = file.fileno.to_s
+      yield
+    ensure
+      previous ? environment[key] = previous : environment.delete(key)
+    end
   end
 
   def source_extension_catalog(directory)
