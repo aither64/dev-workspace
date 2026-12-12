@@ -57,15 +57,22 @@ func snajpagentTrackingFixture(t *testing.T, sensitive bool) (*Server, snajpagen
 	if sensitive {
 		runWebGit(t, "-C", receipt.Workspace, "init", "-q")
 	}
-	if _, err := s.acceptSnajpagentCreation(t.Context(), prepared, receipt); err != nil {
+	_, fresh, err := s.acceptSnajpagentCreationWithProvision(t.Context(), prepared, receipt)
+	if err != nil || fresh == nil {
 		t.Fatal(err)
 	}
 	peer := newSnajpagentCompositionPeer()
 	runtime := snajpagentNewRuntime{
 		AppStorePath: s.config.PackageRoot, HostStateRoot: filepath.Join(t.TempDir(), "runtime"),
-		Provider: provider, host: peer,
+		Provider: provider, host: peer, provision: fresh,
 		Render: func(context.Context, snajpagentCreationReceipt) (string, error) { return prepared.Wire, nil },
-		PackageRoot: func(context.Context, string, string, bool) error {
+		PackageRoot: func(_ context.Context, root, app string, register bool) error {
+			if !register {
+				t.Fatal("fresh tracking fixture expected one registration")
+			}
+			if err := os.Symlink(app, root); err != nil {
+				return err
+			}
 			return errors.New("paused before host issuance")
 		},
 	}
@@ -105,11 +112,9 @@ func TestSnajpagentTrackingPublishesAfterOriginalInputAndReadyReplay(t *testing.
 		t.Fatal(err)
 	}
 
-	runtime.PackageRoot = func(_ context.Context, root, app string, register bool) error {
+	runtime.PackageRoot = func(_ context.Context, _, _ string, register bool) error {
 		if register {
-			if _, err := os.Lstat(root); errors.Is(err, os.ErrNotExist) {
-				return os.Symlink(app, root)
-			}
+			t.Fatal("adopted tracking attempted another registration")
 		}
 		return nil
 	}

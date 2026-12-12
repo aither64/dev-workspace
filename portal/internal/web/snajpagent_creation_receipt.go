@@ -17,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
+	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"golang.org/x/sys/unix"
@@ -50,6 +51,7 @@ type snajpagentNewRequest struct {
 	Sensitive                   bool                     `json:"sensitive"`
 	BrowserNotificationsEnabled *bool                    `json:"browserNotificationsEnabled,omitempty"`
 	AutomaticGoal               bool                     `json:"automaticGoal"`
+	HostProvider                string                   `json:"hostProvider,omitempty"`
 	Profile                     providerconfig.ProfileID `json:"profile"`
 	Model                       string                   `json:"model"`
 	Effort                      string                   `json:"effort"`
@@ -127,6 +129,7 @@ func (r snajpagentCreationReceipt) validate(workspaceName, workspace, slug strin
 		return errors.New("invalid snajpagent New launch identity")
 	}
 	if (request.Profile != providerconfig.Subscription && request.Profile != providerconfig.Gateway) ||
+		(request.HostProvider != "" && !codexproviders.ValidID(request.HostProvider)) ||
 		!validSnajpagentCreationSetting(request.Model, 255) || request.Model == "none" || strings.HasPrefix(request.Model, "gpt-daybreak-") ||
 		!validSnajpagentCreationSetting(request.Effort, 63) {
 		return errors.New("invalid snajpagent New provider selection")
@@ -135,6 +138,13 @@ func (r snajpagentCreationReceipt) validate(workspaceName, workspace, slug strin
 		return errors.New("invalid snajpagent New initial input")
 	}
 	return nil
+}
+
+func (request snajpagentNewRequest) preparedProvider() string {
+	if request.HostProvider != "" {
+		return request.HostProvider
+	}
+	return string(request.Profile)
 }
 
 func (r snajpagentCreationReceipt) encode() ([]byte, error) {
@@ -162,7 +172,7 @@ func decodeSnajpagentCreationReceipt(data []byte, workspaceName, workspace, slug
 	request, err := snajpagentReceiptFields(raw["request"], []string{
 		"kind", "backend", "slug", "preparationId", "preparationDigest", "sensitive", "automaticGoal",
 		"profile", "model", "effort", "initialInput",
-	}, "browserNotificationsEnabled")
+	}, "browserNotificationsEnabled", "hostProvider")
 	if err != nil {
 		return receipt, err
 	}
@@ -176,6 +186,9 @@ func decodeSnajpagentCreationReceipt(data []byte, workspaceName, workspace, slug
 	}
 	if err := json.Unmarshal(data, &receipt); err != nil {
 		return snajpagentCreationReceipt{}, err
+	}
+	if _, present := request["hostProvider"]; present && receipt.Request.HostProvider == "" {
+		return snajpagentCreationReceipt{}, errors.New("empty snajpagent host provider")
 	}
 	if err := receipt.validate(workspaceName, workspace, slug); err != nil {
 		return snajpagentCreationReceipt{}, err

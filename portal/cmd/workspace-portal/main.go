@@ -997,6 +997,11 @@ func serve(args []string) error {
 	logger := log.New(os.Stderr, "workspace-portal: ", log.LstdFlags|log.LUTC)
 	stopContext, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	checkRegistration := workspaceRegistrationCheck(os.Getenv("DEV_WORKSPACES_CONFIG"))
+	snajpagentNew, snajpagentNewErr := loadServeSnajpagentNew(stopContext, *options, checkRegistration)
+	if snajpagentNewErr != nil {
+		logger.Print("installed snajpagent New authority is unavailable")
+	}
 	naming := startNamingRuntime(options.packageRoot, options.unixSocket, options.workspaceName, options.codexVersion, logger)
 	closeNaming := sync.OnceFunc(func() { closePortalResource(logger, "naming", naming.Close) })
 	defer closeNaming()
@@ -1034,7 +1039,9 @@ func serve(args []string) error {
 		ClusterProviders: options.clusterProviders,
 		Logger:           logger, Codex: codexClient,
 
-		CheckWorkspaceRegistration: workspaceRegistrationCheck(os.Getenv("DEV_WORKSPACES_CONFIG")),
+		CheckWorkspaceRegistration:       checkRegistration,
+		EnableInternalSnajpagentCreation: snajpagentNew != nil,
+		SnajpagentNew:                    snajpagentNew,
 	})
 	if err != nil {
 		if stopContext.Err() != nil && errors.Is(err, stopContext.Err()) {

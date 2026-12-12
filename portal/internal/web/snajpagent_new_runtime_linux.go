@@ -44,6 +44,10 @@ type snajpagentNewRuntime struct {
 	// helper and verifies the native process and socket from the retained owner.
 	host        snajpagentNewHost
 	verifyOwner func(context.Context, string, string, ownerlaunch.Owner) error
+
+	// The operation worker carries the grant returned by first acceptance.
+	// A continuation reopened after process loss supplies no grant.
+	provision *snajpagentProvisionGrant
 }
 
 func (s *Server) runSnajpagentNew(ctx context.Context, receipt snajpagentCreationReceipt, runtime snajpagentNewRuntime) (sessionlaunch.Progress, error) {
@@ -63,6 +67,11 @@ func (s *Server) continueSnajpagentNew(ctx context.Context, receipt snajpagentCr
 	}
 	if !s.config.EnableInternalSnajpagentCreation {
 		return zero, sessionlaunch.ErrHeld
+	}
+	if installed := s.config.SnajpagentNew; installed != nil {
+		runtime.AppStorePath = s.config.PackageRoot
+		runtime.HostStateRoot = installed.HostStateRoot
+		runtime.HostHelper = installed.HostHelper
 	}
 	if runtime.AppStorePath != s.config.PackageRoot || runtime.HostStateRoot == "/" ||
 		!filepath.IsAbs(runtime.HostStateRoot) || filepath.Clean(runtime.HostStateRoot) != runtime.HostStateRoot {
@@ -84,6 +93,9 @@ func (s *Server) continueSnajpagentNew(ctx context.Context, receipt snajpagentCr
 		verify = ownerlaunch.VerifyDetached
 	}
 	spec := newSnajpagentLaunchSpec(receipt, runtime)
+	if installed := s.config.SnajpagentNew; installed != nil {
+		runtime.PackageRoot = newSnajpagentRootVerifier(installed.NixStore, installed.HostStateRoot, spec.PackageRoot, spec.Descriptor.AppStorePath)
+	}
 	member := filepath.Join(spec.InstanceDirectory, "members", "lead")
 	dotdir := filepath.Join(member, "dotdir")
 	executable := filepath.Join(runtime.AppStorePath, "bin", "snajpagent")
@@ -95,10 +107,11 @@ func (s *Server) continueSnajpagentNew(ctx context.Context, receipt snajpagentCr
 	}
 
 	return s.withSnajpagentCreationControllerLocks(ctx, receipt, spec, host, host, func(ctx context.Context, controller *sessionlaunch.Controller, locks snajpagentTrackingLocks) (sessionlaunch.Progress, error) {
+		receiptSHA := locks.receiptSHA256
 		if !track {
 			locks = snajpagentTrackingLocks{}
 		}
-		return s.runSnajpagentNewLocked(ctx, controller, receipt, spec, runtime, dotdir, endpoint, locks)
+		return s.runSnajpagentNewLocked(ctx, controller, receipt, spec, runtime, dotdir, endpoint, locks, receiptSHA)
 	})
 }
 
@@ -120,7 +133,7 @@ func newSnajpagentLaunchSpec(receipt snajpagentCreationReceipt, runtime snajpage
 	}
 }
 
-func (s *Server) runSnajpagentNewLocked(ctx context.Context, controller *sessionlaunch.Controller, receipt snajpagentCreationReceipt, spec sessionlaunch.Spec, runtime snajpagentNewRuntime, dotdir string, endpoint snajpagentInitialInputEndpoint, locks snajpagentTrackingLocks) (sessionlaunch.Progress, error) {
+func (s *Server) runSnajpagentNewLocked(ctx context.Context, controller *sessionlaunch.Controller, receipt snajpagentCreationReceipt, spec sessionlaunch.Spec, runtime snajpagentNewRuntime, dotdir string, endpoint snajpagentInitialInputEndpoint, locks snajpagentTrackingLocks, receiptSHA string) (sessionlaunch.Progress, error) {
 	if profile, err := filepath.EvalSymlinks(s.config.HostProfile); err != nil || profile != runtime.AppStorePath {
 		return sessionlaunch.Progress{}, sessionlaunch.ErrHeld
 	}
@@ -146,13 +159,13 @@ func (s *Server) runSnajpagentNewLocked(ctx context.Context, controller *session
 		if progress.Phase == sessionlaunch.Ready {
 			return s.finishSnajpagentNewTracking(ctx, controller, receipt, spec, progress, nil, locks)
 		}
+		if err := verifySnajpagentNewRoot(ctx, runtime, spec, false); err != nil {
+			return progress, err
+		}
 		if locks.transition != nil {
 			if err := s.writeSnajpagentTracking(ctx, receipt, "prepare", locks); err != nil {
 				return progress, err
 			}
-		}
-		if err := verifySnajpagentNewRoot(ctx, runtime, spec, false); err != nil {
-			return progress, err
 		}
 		progress, err = reconcileSnajpagentInitialInputLocked(ctx, controller, receipt, spec, progress, issuance, endpoint)
 		return s.finishSnajpagentNewTracking(ctx, controller, receipt, spec, progress, err, locks)
@@ -172,13 +185,26 @@ func (s *Server) runSnajpagentNewLocked(ctx context.Context, controller *session
 	if !validCreationRequestText(wire, session.MaxMessageBytes) || planDigest(wire) != input.WireSHA256 {
 		return progress, sessionlaunch.ErrConflict
 	}
+	if s.config.SnajpagentNew != nil {
+		runtime.Provider, err = s.authorizeInstalledSnajpagentProvider(ctx, receipt)
+		if err != nil {
+			return progress, err
+		}
+	}
 	config, err := snajpagentAcceptedProvider(runtime.Provider, receipt)
 	if err != nil {
 		return progress, err
 	}
 	ref := agentbackend.SessionRef{Workspace: receipt.Workspace, Slug: receipt.Request.Slug, Incarnation: receipt.Snajpagent.SessionIncarnation}
-	if err := controller.Admit(ctx, ref, receipt.ReceiptID); err != nil {
+	admit := func() error { return controller.Admit(ctx, ref, receipt.ReceiptID) }
+	if err := admit(); err != nil {
 		return progress, err
+	}
+	create := missing && runtime.provision.claim(s, receiptSHA)
+	if !create {
+		if err := provisionSnajpagentNew(ctx, runtime, spec, dotdir, config, false, nil); err != nil {
+			return progress, fmt.Errorf("%w: retained runtime provisioning unproved: %w", sessionlaunch.ErrHeld, err)
+		}
 	}
 	if locks.transition != nil {
 		if err := s.writeSnajpagentTracking(ctx, receipt, "prepare", locks); err != nil {
@@ -188,9 +214,13 @@ func (s *Server) runSnajpagentNewLocked(ctx context.Context, controller *session
 	if err := checkSnajpagentNewPaths(spec); err != nil {
 		return progress, err
 	}
-	create := missing || progress.Phase == sessionlaunch.Accepted
-	if err := provisionSnajpagentNew(ctx, runtime, spec, dotdir, config, create); err != nil {
-		return progress, err
+	if create {
+		if err := admit(); err != nil {
+			return progress, err
+		}
+		if err := provisionSnajpagentNew(ctx, runtime, spec, dotdir, config, true, admit); err != nil {
+			return progress, err
+		}
 	}
 	progress, err = controller.Continue(ctx, spec)
 	if err != nil {
@@ -237,7 +267,7 @@ func checkSnajpagentNewPaths(spec sessionlaunch.Spec) error {
 	return nil
 }
 
-func provisionSnajpagentNew(ctx context.Context, runtime snajpagentNewRuntime, spec sessionlaunch.Spec, dotdir string, config []byte, create bool) error {
+func provisionSnajpagentNew(ctx context.Context, runtime snajpagentNewRuntime, spec sessionlaunch.Spec, dotdir string, config []byte, create bool, admit func() error) error {
 	instance := spec.InstanceDirectory
 	request := filepath.Dir(spec.PackageRoot)
 	member := filepath.Dir(dotdir)
@@ -270,6 +300,9 @@ func provisionSnajpagentNew(ctx context.Context, runtime snajpagentNewRuntime, s
 	configPath := filepath.Join(member, "config.ini")
 	err := verifySnajpagentNewConfig(configPath, config)
 	if create && errors.Is(err, os.ErrNotExist) {
+		if err := admit(); err != nil {
+			return err
+		}
 		if err := publishSnajpagentPrivateFile(configPath, config); err != nil && !errors.Is(err, os.ErrExist) {
 			return err
 		}
@@ -280,6 +313,9 @@ func provisionSnajpagentNew(ctx context.Context, runtime snajpagentNewRuntime, s
 	}
 	if create {
 		if err := syncPreparationDirectory(member); err != nil {
+			return err
+		}
+		if err := admit(); err != nil {
 			return err
 		}
 	}

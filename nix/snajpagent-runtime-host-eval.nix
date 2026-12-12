@@ -17,6 +17,33 @@ let
     }).config;
   disabled = evaluate { };
   enabled = evaluate { services.dev-workspaces.snajpagentRuntime.enable = true; };
+  newOptions = {
+    workspaceName = "demo";
+    workspaceRoot = "/home/developer/workspace/demo";
+    gatewayProvider = "fixture-gateway";
+  };
+  withNew = evaluate {
+    services.dev-workspaces = {
+      snajpagentRuntime = {
+        enable = true;
+        new = newOptions;
+      };
+      codexProviders = [
+        {
+          id = newOptions.gatewayProvider;
+          label = "Fixture gateway";
+          baseURL = "http://127.0.0.1:41234/v1";
+          tokenFile = "/run/fixture-gateway-key";
+        }
+      ];
+    };
+  };
+  wrongNew = evaluate {
+    services.dev-workspaces.snajpagentRuntime = {
+      enable = true;
+      new = newOptions;
+    };
+  };
   invalidRoot = evaluate {
     services.dev-workspaces.snajpagentRuntime = {
       enable = true;
@@ -36,9 +63,22 @@ let
     builtins.filter (command: nixpkgs.lib.hasSuffix "/bin/workspace-snajpagent-host" command.command)
       (nixpkgs.lib.concatMap (rule: rule.commands) config.security.sudo.extraRules);
   root = "${enabled.users.users.developer.home}/.local/state/dev-workspaces/snajpagent-runtime-host";
+  authorityPath = "dev-workspaces/snajpagent-new.json";
+  authorityFile = withNew.environment.etc.${authorityPath};
+  authority = builtins.fromJSON (builtins.unsafeDiscardStringContext authorityFile.text);
 in
 assert !(disabled.systemd.services ? "workspace-snajpagent-session@");
 assert grants disabled == [ ];
+assert !(disabled.environment.etc ? ${authorityPath});
+assert !(enabled.environment.etc ? ${authorityPath});
+assert authorityFile.mode == "0444" && authority.schema == 1;
+assert authority.workspace_name == newOptions.workspaceName && authority.workspace_root == newOptions.workspaceRoot;
+assert authority.gateway_provider == newOptions.gatewayProvider && authority.state_root == root;
+assert authority.host_helper == builtins.unsafeDiscardStringContext (builtins.head (grants withNew)).command;
+assert authority.nix_store == builtins.unsafeDiscardStringContext "${withNew.nix.package}/bin/nix-store";
+assert builtins.any (
+  item: !item.assertion && nixpkgs.lib.hasPrefix "Snajpagent New requires" item.message
+) wrongNew.assertions;
 assert builtins.length (grants enabled) == 1;
 assert (builtins.head (grants enabled)).options == [ "NOPASSWD" ];
 assert pi withPi == pi withBoth;

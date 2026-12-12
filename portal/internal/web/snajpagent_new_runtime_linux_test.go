@@ -36,7 +36,7 @@ func TestSnajpagentNewRuntimeProvisionsWorkerRequests(t *testing.T) {
 	spec := newSnajpagentLaunchSpec(receipt, runtime)
 	member := filepath.Join(spec.InstanceDirectory, "members", "lead")
 	dotdir := filepath.Join(member, "dotdir")
-	if err := provisionSnajpagentNew(t.Context(), runtime, spec, dotdir, config, true); err != nil {
+	if err := provisionSnajpagentNew(t.Context(), runtime, spec, dotdir, config, true, func() error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 	ready := supervisor.Observation{
@@ -53,7 +53,7 @@ func TestSnajpagentNewRuntimeProvisionsWorkerRequests(t *testing.T) {
 	if err := os.Rename(requests, filepath.Join(member, "fixture-saved-requests")); err != nil {
 		t.Fatal(err)
 	}
-	if err := provisionSnajpagentNew(t.Context(), runtime, spec, dotdir, config, false); !errors.Is(err, os.ErrNotExist) {
+	if err := provisionSnajpagentNew(t.Context(), runtime, spec, dotdir, config, false, nil); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("verify-only accepted incomplete layout: %v", err)
 	}
 	if _, err := os.Lstat(requests); !errors.Is(err, os.ErrNotExist) {
@@ -78,13 +78,14 @@ func TestSnajpagentNewRuntimeContinuesExactAcceptedInput(t *testing.T) {
 		t.Fatal(err)
 	}
 	receipt.Snajpagent.ConfigDigest = planDigest(string(config.INI))
-	if _, err := s.acceptSnajpagentCreation(ctx, prepared, receipt); err != nil {
+	_, fresh, err := s.acceptSnajpagentCreationWithProvision(ctx, prepared, receipt)
+	if err != nil || fresh == nil {
 		t.Fatal(err)
 	}
 
 	runtime := snajpagentNewRuntime{
 		AppStorePath: s.config.PackageRoot, HostStateRoot: filepath.Join(t.TempDir(), "runtime"),
-		Provider: provider, host: peer,
+		Provider: provider, host: peer, provision: fresh,
 	}
 	spec := newSnajpagentLaunchSpec(receipt, runtime)
 	member := filepath.Join(spec.InstanceDirectory, "members", "lead")
@@ -215,6 +216,97 @@ func TestSnajpagentNewRuntimeContinuesExactAcceptedInput(t *testing.T) {
 		peer.started != 1 || peer.workersStarted != 1 {
 		t.Fatalf("replayed an effect or rewrote evidence: render=%d root=%d owner=%d host=%d worker=%d err=%v",
 			renders, rootCalls, ownerChecks, peer.started, peer.workersStarted, err)
+	}
+}
+
+func TestSnajpagentNewProvisionRejectsColdRepair(t *testing.T) {
+	s, prepared, receipt, _ := snajpagentCompositionFixture(t)
+	ctx := t.Context()
+	provider := providerconfig.Config{
+		GatewayBaseURL: "http://127.0.0.1:41234/v1",
+		GatewayKeyFile: filepath.Join(t.TempDir(), "fixture-key"),
+		Primary: providerconfig.Selection{
+			Profile: receipt.Request.Profile,
+			Model:   providerconfig.Model{ID: receipt.Request.Model, Effort: receipt.Request.Effort},
+		},
+	}
+	config, err := providerconfig.Prepare(provider)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt.Snajpagent.ConfigDigest = planDigest(string(config.INI))
+	_, fresh, err := s.acceptSnajpagentCreationWithProvision(ctx, prepared, receipt)
+	if err != nil || fresh == nil {
+		t.Fatalf("fresh receipt = %v, %v", fresh, err)
+	}
+	if _, adopted, err := s.acceptSnajpagentCreationWithProvision(ctx, prepared, receipt); err != nil || adopted != nil {
+		t.Fatalf("exact adopted receipt = %v, %v", adopted, err)
+	}
+	peer := newSnajpagentCompositionPeer()
+	runtime := snajpagentNewRuntime{
+		AppStorePath: s.config.PackageRoot, HostStateRoot: filepath.Join(t.TempDir(), "runtime"),
+		Provider: provider, host: peer,
+		Render: func(context.Context, snajpagentCreationReceipt) (string, error) { return prepared.Wire, nil },
+	}
+	spec := newSnajpagentLaunchSpec(receipt, runtime)
+	if err := os.MkdirAll(spec.Worker.WorkingDirectory, 0700); err != nil {
+		t.Fatal(err)
+	}
+	rootCalls := 0
+	runtime.PackageRoot = func(_ context.Context, _, _ string, register bool) error {
+		rootCalls++
+		if !register {
+			t.Error("missing retained root reached the store")
+		}
+		return errors.New("fixture interruption before root registration")
+	}
+	if _, err := s.runSnajpagentNew(ctx, receipt, runtime); !errors.Is(err, sessionlaunch.ErrHeld) || rootCalls != 0 {
+		t.Fatalf("adoption attempted provisioning: %v, %d root calls", err, rootCalls)
+	}
+	if _, err := os.Lstat(runtime.HostStateRoot); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("adoption created runtime state: %v", err)
+	}
+	runtime.provision = fresh
+	if _, err := s.runSnajpagentNew(ctx, receipt, runtime); !errors.Is(err, sessionlaunch.ErrHeld) || rootCalls != 1 {
+		t.Fatalf("fresh interruption = %v, %d root calls", err, rootCalls)
+	}
+	configPath := filepath.Join(spec.InstanceDirectory, "members", "lead", "config.ini")
+	before, err := os.Stat(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.runSnajpagentNew(ctx, receipt, runtime); !errors.Is(err, sessionlaunch.ErrHeld) || rootCalls != 1 {
+		t.Fatalf("used grant registered twice: %v, %d root calls", err, rootCalls)
+	}
+	portalConfig := s.config
+	s.Close()
+	s, err = New(portalConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+	if _, err := s.runSnajpagentNew(ctx, receipt, runtime); !errors.Is(err, sessionlaunch.ErrHeld) || rootCalls != 1 {
+		t.Fatalf("cold replay attempted provisioning: %v, %d root calls", err, rootCalls)
+	}
+	after, err := os.Stat(configPath)
+	if err != nil || !os.SameFile(before, after) || !before.ModTime().Equal(after.ModTime()) ||
+		verifySnajpagentNewConfig(configPath, config.INI) != nil || peer.started != 0 || peer.workersStarted != 0 {
+		t.Fatalf("cold replay changed config or launched: %v, host=%d worker=%d", err, peer.started, peer.workersStarted)
+	}
+	profile := s.config.HostProfile
+	target, err := os.Readlink(profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, profile+".replacement"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(profile+".replacement", profile); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.runSnajpagentNew(ctx, receipt, runtime); err == nil ||
+		!strings.Contains(err.Error(), "superseded workspace package") || rootCalls != 1 {
+		t.Fatalf("replaced profile reached root proof: %v, %d root calls", err, rootCalls)
 	}
 }
 

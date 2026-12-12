@@ -120,6 +120,9 @@ type Config struct {
 	// EnableInternalSnajpagentCreation opts an isolated embedding into the
 	// private schema-6 receipt reader and internal creation controller.
 	EnableInternalSnajpagentCreation bool
+	// SnajpagentNew supplies installed private dependencies. The creation
+	// operation and public selection remain owned by their callers.
+	SnajpagentNew *SnajpagentNewServices
 	// SnajpagentHistory opts a trusted candidate into passive lead history.
 	SnajpagentHistory *SnajpagentHistoryServices
 }

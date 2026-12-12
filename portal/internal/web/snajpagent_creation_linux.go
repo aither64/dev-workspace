@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/session"
@@ -56,7 +57,7 @@ func (p snajpagentPreparedNew) matches(receipt snajpagentCreationReceipt) bool {
 		record.Snapshot.Preset == nil && input.Team == (preparationValue{}) && input.Catalog == (preparationValue{}) &&
 		(len(input.Attachments) == 0 || queueClientMessageIDPattern.MatchString(input.UploadScope)) &&
 		input.Sensitive == request.Sensitive && reflect.DeepEqual(input.BrowserNotificationsEnabled, request.BrowserNotificationsEnabled) &&
-		input.Provider == string(request.Profile) && input.Model.Present && input.Model.Value == request.Model &&
+		input.Provider == request.preparedProvider() && input.Model.Present && input.Model.Value == request.Model &&
 		input.Effort.Present && input.Effort.Value == request.Effort && p.AutomaticGoal == request.AutomaticGoal &&
 		normalizedCreationGoal(input.RawPrompt) == request.InitialInput.Text && slices.Equal(input.Attachments, request.InitialInput.AttachmentIDs)
 }
@@ -65,31 +66,51 @@ func (p snajpagentPreparedNew) matches(receipt snajpagentCreationReceipt) bool {
 // existing New preparation authorization, visibility and input claim. The
 // private receipt becomes the immutable continuation owner before launch.
 func (s *Server) acceptSnajpagentCreation(ctx context.Context, prepared snajpagentPreparedNew, receipt snajpagentCreationReceipt) (snajpagentCreationReceipt, error) {
+	accepted, _, err := s.acceptSnajpagentCreationWithProvision(ctx, prepared, receipt)
+	return accepted, err
+}
+
+// Only a certain, exclusive publication supplies this process-local grant.
+// The worker consumes it under the same transition and destination admission,
+// after reopening the exact receipt. A cold adoption has no grant to replay.
+type snajpagentProvisionGrant struct {
+	server     *Server
+	receiptSHA string
+	used       atomic.Bool
+}
+
+func (g *snajpagentProvisionGrant) claim(s *Server, receiptSHA string) bool {
+	return g != nil && g.server == s && g.receiptSHA == receiptSHA && g.used.CompareAndSwap(false, true)
+}
+
+func (s *Server) acceptSnajpagentCreationWithProvision(ctx context.Context, prepared snajpagentPreparedNew, receipt snajpagentCreationReceipt) (snajpagentCreationReceipt, *snajpagentProvisionGrant, error) {
 	var accepted snajpagentCreationReceipt
+	var grant *snajpagentProvisionGrant
 	slug := receipt.Request.Slug
 	if err := receipt.validate(s.config.WorkspaceName, s.config.Workspace, slug); err != nil {
-		return accepted, err
+		return accepted, nil, err
 	}
 	if !prepared.matches(receipt) {
-		return accepted, sessionlaunch.ErrConflict
+		return accepted, nil, sessionlaunch.ErrConflict
 	}
 	transition, unlock, err := s.acquireSnajpagentCreationTransition(ctx)
 	if err != nil {
-		return accepted, err
+		return accepted, nil, err
 	}
 	defer unlock()
 	if err := s.uploadCreationMu.Lock(ctx); err != nil {
-		return accepted, err
+		return accepted, nil, err
 	}
 	defer s.uploadCreationMu.Unlock()
 	s.operationMu.Lock()
 	defer s.operationMu.Unlock()
 	if s.closing {
-		return accepted, sessionlaunch.ErrHeld
+		return accepted, nil, sessionlaunch.ErrHeld
 	}
 	err = s.withSnajpagentDestination(ctx, transition, receipt, func() error {
+		var raw []byte
 		readExisting := func() error {
-			prior, _, err := s.readSnajpagentCreationReceipt(slug)
+			prior, data, err := s.readSnajpagentCreationReceipt(slug)
 			if err != nil {
 				return err
 			}
@@ -102,6 +123,7 @@ func (s *Server) acceptSnajpagentCreation(ctx context.Context, prepared snajpage
 				return err
 			}
 			accepted = prior
+			raw = data
 			return nil
 		}
 		if err := readExisting(); !errors.Is(err, os.ErrNotExist) {
@@ -120,12 +142,31 @@ func (s *Server) acceptSnajpagentCreation(ctx context.Context, prepared snajpage
 		if err := s.requireCodexSessionBackend(slug); err != nil {
 			return err
 		}
-		if err := s.publishSnajpagentCreationReceipt(receipt); err != nil && !errors.Is(err, os.ErrExist) {
+		if s.config.SnajpagentNew != nil {
+			if _, err := s.authorizeInstalledSnajpagentProvider(ctx, receipt); err != nil {
+				return err
+			}
+			if err := s.requireSnajpagentCreationAdmission(ctx, transition, receipt); err != nil {
+				return err
+			}
+		}
+		if err := s.publishSnajpagentCreationReceipt(receipt); err != nil {
+			if errors.Is(err, os.ErrExist) {
+				return readExisting()
+			}
 			return err
 		}
-		return readExisting()
+		if err := readExisting(); err != nil {
+			return err
+		}
+		frozen, err := receipt.encode()
+		if err != nil || !bytes.Equal(raw, frozen) {
+			return sessionlaunch.ErrConflict
+		}
+		grant = &snajpagentProvisionGrant{server: s, receiptSHA: planDigest(string(raw))}
+		return nil
 	})
-	return accepted, err
+	return accepted, grant, err
 }
 
 func (s *Server) publishSnajpagentCreationReceipt(receipt snajpagentCreationReceipt) error {
@@ -202,6 +243,17 @@ func (s *Server) requireSnajpagentCreationAdmission(ctx context.Context, transit
 	}
 	if err := s.requireCurrentHostProfile(); err != nil {
 		return err
+	}
+	if installed := s.config.SnajpagentNew; installed != nil {
+		if installed.CheckAuthority == nil {
+			return sessionlaunch.ErrHeld
+		}
+		if err := installed.CheckAuthority(ctx); err != nil {
+			return fmt.Errorf("%w: installed snajpagent New authority changed", sessionlaunch.ErrHeld)
+		}
+		if _, err := s.installedSnajpagentProvider(receipt); err != nil {
+			return err
+		}
 	}
 	if err := s.requireMaintenanceAdmission(); err != nil {
 		return err
