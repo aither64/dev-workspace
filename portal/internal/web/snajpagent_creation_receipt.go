@@ -196,24 +196,53 @@ func decodeSnajpagentCreationReceipt(data []byte, workspaceName, workspace, slug
 	return receipt, nil
 }
 
+// Distinguish an exact child miss from an unavailable directory.
+var errSnajpagentReceiptSlotMissing = errors.New("snajpagent receipt slot missing")
+
 func (s *Server) readSnajpagentCreationReceipt(slug string) (snajpagentCreationReceipt, []byte, error) {
+	if !session.ValidSlug(slug) {
+		return snajpagentCreationReceipt{}, nil, errors.New("invalid snajpagent New receipt slug")
+	}
+	directory, err := os.OpenFile(s.creationDirectory(), os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return snajpagentCreationReceipt{}, nil, err
+	}
+	defer directory.Close()
+	receipt, raw, err := readSnajpagentCreationReceiptAt(directory, s.config.WorkspaceName, s.config.Workspace, slug)
+	if errors.Is(err, errSnajpagentReceiptSlotMissing) {
+		err = &os.PathError{Op: "open", Path: s.creationPath(slug), Err: unix.ENOENT}
+	}
+	return receipt, raw, err
+}
+
+func readSnajpagentCreationReceiptAt(directory *os.File, workspaceName, workspace, slug string) (snajpagentCreationReceipt, []byte, error) {
 	var receipt snajpagentCreationReceipt
 	if !session.ValidSlug(slug) {
 		return receipt, nil, errors.New("invalid snajpagent New receipt slug")
 	}
-	if err := privatePreparationDirectory(s.creationDirectory()); err != nil {
-		return receipt, nil, err
-	}
-	file, err := os.OpenFile(s.creationPath(slug), os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
-	if err != nil {
-		return receipt, nil, err
-	}
-	defer file.Close()
-	info, err := file.Stat()
+	info, err := directory.Stat()
 	if err != nil {
 		return receipt, nil, err
 	}
 	stat, owned := info.Sys().(*syscall.Stat_t)
+	if !owned || stat.Uid != uint32(os.Geteuid()) || !info.IsDir() || info.Mode().Perm() != 0700 {
+		return receipt, nil, errors.New("preparation directory must be private")
+	}
+	name := slug + ".json"
+	fd, err := unix.Openat(int(directory.Fd()), name, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			err = errSnajpagentReceiptSlotMissing
+		}
+		return receipt, nil, &os.PathError{Op: "open", Path: filepath.Join(directory.Name(), name), Err: err}
+	}
+	file := os.NewFile(uintptr(fd), name)
+	defer file.Close()
+	info, err = file.Stat()
+	if err != nil {
+		return receipt, nil, err
+	}
+	stat, owned = info.Sys().(*syscall.Stat_t)
 	if !owned || stat.Uid != uint32(os.Geteuid()) || !info.Mode().IsRegular() ||
 		info.Mode().Perm() != 0600 || info.Size() > maxCreationReceiptBytes {
 		return receipt, nil, errors.New("snajpagent New receipt must be bounded and private")
@@ -222,7 +251,7 @@ func (s *Server) readSnajpagentCreationReceipt(slug string) (snajpagentCreationR
 	if err != nil {
 		return receipt, nil, err
 	}
-	receipt, err = decodeSnajpagentCreationReceipt(data, s.config.WorkspaceName, s.config.Workspace, slug)
+	receipt, err = decodeSnajpagentCreationReceipt(data, workspaceName, workspace, slug)
 	return receipt, data, err
 }
 
