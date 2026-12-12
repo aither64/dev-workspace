@@ -128,6 +128,7 @@
           hostPaths
           mkCodexPackage
           mkPackage
+          mkPackageWithSnajpagent
           runtimeAuthorityCorpus
           runtimeContract
           ;
@@ -141,7 +142,6 @@
         pi-worker = piWorker;
         pi-sdk-source = mkPiSdkSource system;
         snajpagent = snajpagentNative;
-        snajpagent-candidate = mkPackageWithSnajpagent snajpagentNative { inherit pkgs; };
         session-creation-extended = import ./nix/tests/session-creation.nix {
           inherit pkgs self mkPackage;
           extended = true;
