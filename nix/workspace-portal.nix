@@ -1,4 +1,4 @@
-{ snajpagentTerminalAttach, enrollmentPackage }:
+{ snajpagentTerminalAttach, enrollmentPackage, managedNewPackage, nativeLocales }:
 {
   activationEnvironmentAliases ? [ ],
   bash,
@@ -64,6 +64,7 @@ let
   selectedNative =
     if attachPackage != null then attachPackage
     else if enrollmentPackage != null then enrollmentPackage
+    else if managedNewPackage != null then managedNewPackage
     else snajpagentPackage;
   snajpagentExecutable = "${selectedNative}/bin/snajpagent";
   reviewAssets = import ./review-ui.nix {
@@ -369,6 +370,8 @@ assert lib.assertMsg (usesCanonicalNative attachPackage)
   "snajpagent terminal attach requires the canonical locked native derivation and output";
 assert lib.assertMsg (usesCanonicalNative enrollmentPackage)
   "snajpagent Codex enrollment requires the canonical locked native derivation and output";
+assert lib.assertMsg (usesCanonicalNative managedNewPackage)
+  "snajpagent managed New requires the canonical locked native derivation and output";
 assert lib.assertMsg validPiProviderConfig
   "dev-workspace piProviderConfig requires a schema-1 catalog/default object bounded to 1 MiB";
 assert lib.assertMsg validPiModelConfig
@@ -748,6 +751,31 @@ buildGoModule ({
         printf '%s\n' '{"schema":1,"enrollment_contract":1}' >"$enrollment_tmp/marker.json"
         install -Dm444 "$enrollment_tmp/marker.json" "$out/share/dev-workspace/snajpagent-codex-enrollment.json"
       )
+    ''}${lib.optionalString (managedNewPackage != null) ''
+      (
+        set -eu
+        # Keep the fixture's Unix socket names within sun_path.
+        new_tmp=$(${coreutils}/bin/mktemp -d /tmp/snajpagent-new.XXXXXXXX)
+        trap '${coreutils}/bin/rm -rf -- "$new_tmp"' EXIT
+        new_script=${./tests/snajpagent-managed-new.py}
+        ${coreutils}/bin/timeout --kill-after=5s 30s \
+          ${coreutils}/bin/env -i HOME="$new_tmp" TMPDIR="$new_tmp" LC_ALL=C.UTF-8 \
+          LOCALE_ARCHIVE=${nativeLocales}/lib/locale/locale-archive \
+          ${python3}/bin/python3 "$new_script" "$out/bin/snajpagent"
+        if ! ${coreutils}/bin/timeout --kill-after=5s 40s \
+          ${coreutils}/bin/env -i HOME="$new_tmp" TMPDIR="$new_tmp" LC_ALL=C.UTF-8 \
+          LOCALE_ARCHIVE=${nativeLocales}/lib/locale/locale-archive \
+          SNAJP_PACKAGE_PYTHON=${python3}/bin/python3 SNAJP_PACKAGE_SCRIPT="$new_script" \
+          SNAJP_PACKAGE_BINARY="$out/bin/snajpagent" "$TMPDIR/snajpagent-managed-new-probe" \
+          -test.run='^TestManagedNewPackageProtectedPage$' -test.v -test.timeout=35s \
+          >"$new_tmp/readback.log" 2>&1; then
+          cat "$new_tmp/readback.log" >&2
+          exit 1
+        fi
+        grep -Fxq 'managed New protected page package proof passed' "$new_tmp/readback.log"
+        printf '%s\n' '{"schema":1,"managed_new_contract":1}' >"$new_tmp/marker.json"
+        install -Dm444 "$new_tmp/marker.json" "$out/share/dev-workspace/snajpagent-managed-new.json"
+      )
     ''}
     cmp ${codexModelCatalog} "$out/share/workspace-portal/codex-models.json"
     test "$(sha256sum "$out/share/workspace-portal/codex-models.json" | cut -d' ' -f1)" = 6ee3502083c2d11d597e370823db0ea850a77c56b621d9ea07fff7e87214814a
@@ -890,4 +918,9 @@ buildGoModule ({
     runHook postCheck
   '';
 
+} // lib.optionalAttrs (managedNewPackage != null) {
+  postBuild = ''
+    go test -mod=vendor -tags snajpagent_managed_new_package -c \
+      -o "$TMPDIR/snajpagent-managed-new-probe" ./internal/snajpruntime/history
+  '';
 })

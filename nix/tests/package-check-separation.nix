@@ -27,6 +27,9 @@ let
   enroll = package: revision: managedWith package {
     snajpagentCodexEnrollmentRevision = revision;
   };
+  managedNew = package: revision: managedWith package {
+    snajpagentManagedNewRevision = revision;
+  };
   attachOnly = attach native native.sourceRevision;
   enrollmentOnly = enroll native native.sourceRevision;
   combined = revision: managedWith native {
@@ -34,6 +37,16 @@ let
     snajpagentCodexEnrollmentRevision = revision;
   };
   both = combined native.sourceRevision;
+  newOnly = managedNew native native.sourceRevision;
+  withNew = options: managedWith native ({
+    snajpagentManagedNewRevision = native.sourceRevision;
+  } // options);
+  attachAndNew = withNew { snajpagentTerminalAttachRevision = native.sourceRevision; };
+  enrollmentAndNew = withNew { snajpagentCodexEnrollmentRevision = native.sourceRevision; };
+  allThree = withNew {
+    snajpagentTerminalAttachRevision = native.sourceRevision;
+    snajpagentCodexEnrollmentRevision = native.sourceRevision;
+  };
   rejects = package: !(builtins.tryEval package.drvPath).success;
   wrongRevision = lib.concatStrings (lib.replicate 40 "0");
   mismatchedNative = pkgs.hello // { inherit (native) sourceRevision; };
@@ -41,6 +54,12 @@ let
     || lib.hasInfix "test_session_attach_fd.py" package.postFixup;
   hasEnrollmentMarker = package: lib.hasInfix "snajpagent-codex-enrollment.json" package.postFixup;
   hasEnrollmentProbe = package: lib.hasInfix "--internal-codex-enrollment-v1" package.postFixup;
+  hasNewMarker = package: lib.hasInfix "snajpagent-managed-new.json" package.postFixup;
+  hasNewProbe = package: lib.hasInfix "snajpagent-managed-new.py" package.postFixup;
+  hasProtectedPageCheck = package:
+    lib.hasInfix "-tags snajpagent_managed_new_package -c" (package.postBuild or "")
+    && lib.hasInfix "-test.run='^TestManagedNewPackageProtectedPage$'" package.postFixup
+    && lib.hasInfix "grep -Fxq 'managed New protected page package proof passed'" package.postFixup;
   nativeLink = builtins.unsafeDiscardStringContext "${native}/bin/snajpagent";
   usesFixedNativeLink = package:
     lib.hasInfix "ln -s ${nativeLink}" package.postInstall
@@ -115,6 +134,34 @@ assert rejects (combined wrongRevision);
 assert rejects (enrollmentOnly.override { snajpagentPackage = pkgs.hello; });
 assert rejects (enrollmentOnly.override { snajpagentPackage = native // { inherit (pkgs.hello) outPath; }; });
 assert rejects (both.override { snajpagentPackage = null; });
+assert (managedNew null null).drvPath == package.drvPath;
+assert (managedNew pkgs.hello null).drvPath == managed.drvPath;
+assert builtins.all (candidate:
+  !(hasNewMarker candidate || hasNewProbe candidate || lib.hasInfix "snajpagent-managed-new-probe" (candidate.postBuild or ""))
+)
+  [ package managed attachOnly enrollmentOnly both ];
+assert builtins.all (candidate:
+  hasNewMarker candidate && hasNewProbe candidate && hasProtectedPageCheck candidate
+  && !candidate.doCheck && usesFixedNativeLink candidate && hasInput candidate native
+) [ newOnly attachAndNew enrollmentAndNew allThree ];
+assert builtins.all hasAttachProbe [ attachAndNew allThree ];
+assert builtins.all (candidate: !(hasAttachProbe candidate)) [ newOnly enrollmentAndNew ];
+assert builtins.all (candidate: hasEnrollmentMarker candidate && hasEnrollmentProbe candidate)
+  [ enrollmentAndNew allThree ];
+assert builtins.all (candidate: !(hasEnrollmentMarker candidate || hasEnrollmentProbe candidate))
+  [ newOnly attachAndNew ];
+assert rejects (managedNew null native.sourceRevision);
+assert rejects (managedNew native "wrong-revision");
+assert rejects (managedNew native wrongRevision);
+assert rejects (managedNew mismatchedNative native.sourceRevision);
+assert rejects (newOnly.override { snajpagentPackage = pkgs.hello; });
+assert rejects (newOnly.override { snajpagentPackage = native // { inherit (pkgs.hello) outPath; }; });
+assert rejects (allThree.override { snajpagentPackage = null; });
+assert rejects (withNew {
+  snajpagentManagedNewRevision = wrongRevision;
+  snajpagentTerminalAttachRevision = native.sourceRevision;
+  snajpagentCodexEnrollmentRevision = native.sourceRevision;
+});
 assert self.apps.${system}.workspace-host.program == "${package}/bin/workspace-host";
 assert checkedPackage.doCheck && self.checks.${system}.package.drvPath == checkedPackage.drvPath;
 assert package ? rubyChecks && builtins.all (name: builtins.elem name checkNames)

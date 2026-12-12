@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -45,6 +46,11 @@ type Request struct {
 	Environment      []string
 	Name             string
 	SessionID        string
+	// ManagedNewV1 is the first-input commitment for an authorized fresh lead.
+	// The native bootstrap checks ConfigDigest against the bytes it parses.
+	ManagedNewV1 string
+	ConfigDigest string
+	Cgroup       string
 }
 
 // Owner identifies one live native incarnation. On ErrUncertain, only fields
@@ -63,7 +69,7 @@ const (
 	probeInterval = 30 * time.Millisecond
 )
 
-// Launch opens the public CLI on a temporary PTY and waits for both private
+// Launch opens the native frontend on a temporary PTY and waits for both private
 // owner endpoints to identify the native child. Closing the frontend PTY
 // releases its lease. The native owner keeps its own PTY and remains in the
 // caller's cgroup. Launch reaps only the frontend it started.
@@ -100,7 +106,34 @@ func Launch(ctx context.Context, req Request) (Owner, error) {
 		return result, err
 	}
 
-	frontend, err := startFrontend(req.command())
+	command := req.command()
+	var report net.Conn
+	var child *os.File
+	if req.ManagedNewV1 != "" {
+		group, err := workerCgroup(int32(os.Getpid()))
+		if err != nil {
+			return result, err
+		}
+		if group != req.Cgroup {
+			return result, errors.New("managed New caller is outside the admitted supervisor cgroup")
+		}
+		report, child, err = startupSocket()
+		if err != nil {
+			return result, err
+		}
+		defer report.Close()
+		command.ExtraFiles = []*os.File{child}
+	}
+	if err := ctx.Err(); err != nil {
+		if child != nil {
+			child.Close()
+		}
+		return result, err
+	}
+	frontend, err := startFrontend(command)
+	if child != nil {
+		child.Close()
+	}
 	if err != nil {
 		return result, fmt.Errorf("start snajpagent PTY frontend: %w", err)
 	}
@@ -110,6 +143,22 @@ func Launch(ctx context.Context, req Request) (Owner, error) {
 			result.SessionID, _ = discoverSession(sessions)
 		}
 		return result, fmt.Errorf("%w: %w", ErrUncertain, err)
+	}
+
+	if report != nil {
+		reported, err := readStartupReport(ctx, report)
+		report.Close()
+		if err != nil {
+			return uncertain(err)
+		}
+		discovered, err := discoverSession(sessions)
+		if err != nil {
+			return uncertain(err)
+		}
+		if discovered != reported {
+			return uncertain(errors.New("native startup report does not match the sole new session"))
+		}
+		result.SessionID = discovered
 	}
 
 	ticker := time.NewTicker(probeInterval)
@@ -131,6 +180,14 @@ func Launch(ctx context.Context, req Request) (Owner, error) {
 					return uncertain(err)
 				}
 				result = candidate
+				if report != nil {
+					if err := verifyManagedNewPolicy(ctx, req, result, true); err != nil {
+						return uncertain(err)
+					}
+					if result.parentPID() != frontend.pid() {
+						return uncertain(errors.New("managed New frontend parent changed"))
+					}
+				}
 				break
 			}
 			if !ownerStarting(err) {
@@ -159,6 +216,11 @@ func Launch(ctx context.Context, req Request) (Owner, error) {
 				return uncertain(errors.New("native owner changed during frontend detach"))
 			}
 			if !attached {
+				if report != nil {
+					if err := verifyManagedNewPolicy(ctx, req, result, false); err != nil {
+						return uncertain(err)
+					}
+				}
 				return result, nil
 			}
 		} else if !ownerStarting(err) {
@@ -172,6 +234,31 @@ func Launch(ctx context.Context, req Request) (Owner, error) {
 	}
 }
 
+func verifyManagedNewPolicy(ctx context.Context, req Request, owner Owner, attached bool) error {
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	client, recheck, err := ConnectView(ctx, req.Dotdir, req.Executable, owner, req.Cgroup)
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+	state, err := client.NextState(ctx)
+	if err != nil {
+		return err
+	}
+	if !state.ManagedNewOffV1 {
+		return errors.New("native owner did not attest effective managed New policy")
+	}
+	current, err := terminalStatus(ctx, filepath.Join(req.Dotdir, "sessions", owner.SessionID), owner.PID)
+	if err != nil {
+		return err
+	}
+	if current != attached {
+		return errors.New("native terminal attachment changed during managed New proof")
+	}
+	return recheck(ctx)
+}
+
 func ownerStarting(err error) bool {
 	return errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ECONNREFUSED) ||
 		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) ||
@@ -179,6 +266,14 @@ func ownerStarting(err error) bool {
 }
 
 func (r Request) validate() error {
+	if r.ManagedNewV1 != "" {
+		if r.SessionID != "" || r.AuthDirectory == "" || !lowerHex(r.ManagedNewV1, 64) ||
+			!lowerHex(r.ConfigDigest, 64) || r.Cgroup == "/" || !filepath.IsAbs(r.Cgroup) || filepath.Clean(r.Cgroup) != r.Cgroup {
+			return errors.New("managed New requires a fresh named launch with exact auth, config, commitment and cgroup")
+		}
+	} else if r.ConfigDigest != "" || r.Cgroup != "" {
+		return errors.New("managed New launch fields require an input commitment")
+	}
 	paths := []string{r.Executable, r.WorkingDirectory, r.Dotdir, r.ConfigPath}
 	if r.AuthDirectory != "" {
 		paths = append(paths, r.AuthDirectory)
@@ -208,6 +303,10 @@ func (r Request) command() *exec.Cmd {
 	} else {
 		args = append(args, "--resume", r.SessionID)
 	}
+	if r.ManagedNewV1 != "" {
+		args = append([]string{"--internal-managed-new-v1"}, args...)
+		args = append(args, "--config-sha256", r.ConfigDigest, "--initial-sha256", r.ManagedNewV1)
+	}
 	cmd := exec.Command(r.Executable, args...)
 	cmd.Dir = r.WorkingDirectory
 	cmd.Env = append(append([]string{}, r.Environment...), "HOME="+r.WorkingDirectory, "TERM=xterm-256color")
@@ -215,7 +314,11 @@ func (r Request) command() *exec.Cmd {
 }
 
 func nativeID(s string) bool {
-	return len(s) == 32 && strings.IndexFunc(s, func(r rune) bool {
+	return lowerHex(s, 32)
+}
+
+func lowerHex(s string, size int) bool {
+	return len(s) == size && strings.IndexFunc(s, func(r rune) bool {
 		return (r < '0' || r > '9') && (r < 'a' || r > 'f')
 	}) == -1
 }

@@ -31,16 +31,34 @@ func StageMember(instanceDirectory string, host Observation, request WorkerReque
 	return stageWorker(instanceDirectory, host, request, MemberWorkerWireVersion)
 }
 
-func stageWorker(instanceDirectory string, host Observation, request WorkerRequest, version int) (WorkerRequestRef, error) {
+// LeadStageRef derives the exact v1 reference without opening a stage file.
+func LeadStageRef(host Observation, request WorkerRequest) (WorkerRequestRef, error) {
+	_, ref, err := encodeWorkerStage(host, request, WorkerWireVersion)
+	return ref, err
+}
+
+func encodeWorkerStage(host Observation, request WorkerRequest, version int) ([]byte, WorkerRequestRef, error) {
 	identity := host.WorkerHost()
-	if host.Version != protocolVersion || !identity.valid() || request.validate(host.Descriptor.Workspace) != nil {
-		return WorkerRequestRef{}, ErrIdentity
+	workspace := host.Descriptor.Workspace
+	if host.Version != protocolVersion || !identity.valid() || !validPath(workspace) || request.validate(workspace) != nil {
+		return nil, WorkerRequestRef{}, ErrIdentity
 	}
 	data, err := workerJSON(stagedWorker{Schema: version, Host: identity, Request: request}, workerStageLimit)
 	if err != nil {
-		return WorkerRequestRef{}, err
+		return nil, WorkerRequestRef{}, err
 	}
 	ref := request.stageRef(sumHex(data))
+	if !ref.valid(version) {
+		return nil, WorkerRequestRef{}, ErrIdentity
+	}
+	return data, ref, nil
+}
+
+func stageWorker(instanceDirectory string, host Observation, request WorkerRequest, version int) (WorkerRequestRef, error) {
+	data, ref, err := encodeWorkerStage(host, request, version)
+	if err != nil {
+		return WorkerRequestRef{}, err
+	}
 	scope := WorkerScope{Host: host, InstanceDirectory: instanceDirectory}
 	path, err := stagedWorkerPath(scope, ref, version)
 	if err != nil {

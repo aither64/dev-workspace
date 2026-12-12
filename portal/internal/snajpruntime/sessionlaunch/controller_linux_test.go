@@ -69,9 +69,13 @@ func fixture(t *testing.T) (*Controller, Spec, *peers) {
 		t: t, spec: spec, host: host, workerOutcome: supervisor.WorkerFound,
 		supervisor: supervisor.Observation{Version: 1, Descriptor: spec.Descriptor, Digest: host.Digest, BootID: host.BootID,
 			InvocationID: host.InvocationID, ControlGroup: host.ControlGroup, PID: host.MainPID, PIDStart: "12345"},
-		worker: supervisor.WorkerRequestRef{Member: "lead", RequestID: workerID, Digest: strings.Repeat("2", 64)},
 		owner: ownerlaunch.Owner{SessionID: strings.Repeat("3", 32), InstanceID: strings.Repeat("4", 32),
 			PID: 456, StartTicks: 23456, BootID: bootID},
+	}
+	var err error
+	p.worker, err = supervisor.LeadStageRef(p.supervisor, spec.Worker)
+	if err != nil {
+		t.Fatal(err)
 	}
 	c := &Controller{
 		Bindings: session.BackendBindingStore{Root: root, Workspace: workspace}, Host: p, Worker: p,
@@ -395,5 +399,80 @@ func TestInitialInputProofRequiresOrdinarySubmissionEvent(t *testing.T) {
 	proof.Event = "input_received"
 	if !inputMatches(proof, id) {
 		t.Fatal("ordinary initial submission proof refused")
+	}
+}
+
+func TestManagedNewControllerBindsExactStagedCommitment(t *testing.T) {
+	for _, mode := range []string{"exact", "malformed", "different-stage", "held-inspect"} {
+		t.Run(mode, func(t *testing.T) {
+			c, spec, p := fixture(t)
+			spec.Worker.ManagedNewV1 = strings.Repeat("a", 64)
+			if mode == "malformed" {
+				spec.Worker.ManagedNewV1 = "not-a-commitment"
+				if _, err := c.Continue(t.Context(), spec); !errors.Is(err, ErrConflict) || len(p.calls) != 0 {
+					t.Fatalf("malformed commitment entered continuation: %v, %v", err, p.calls)
+				}
+				return
+			}
+			p.spec = spec
+			staged := spec.Worker
+			if mode == "different-stage" {
+				staged.ManagedNewV1 = strings.Repeat("b", 64)
+			}
+			if err := os.MkdirAll(filepath.Join(spec.InstanceDirectory, "members", "lead", "requests"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			var err error
+			p.worker, err = supervisor.StageWorker(spec.InstanceDirectory, p.supervisor, staged)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode == "held-inspect" {
+				p.workerStartErr = errLost
+				if got, err := c.Continue(t.Context(), spec); !errors.Is(err, errLost) || got.Phase != WorkerIssued {
+					t.Fatalf("lost managed start = %+v, %v", got, err)
+				}
+				checkCalls(t, p, "host-prepare", "host-start", "observe", "worker-stage", "worker-start")
+				p.workerOutcome = supervisor.WorkerHeld
+				restarted := cold(c)
+				got, err := restarted.Continue(t.Context(), spec)
+				if !errors.Is(err, ErrHeld) || got.Phase != WorkerIssued || !reflect.DeepEqual(got.Binding, spec.reservation()) {
+					t.Fatalf("held managed inspection = %+v, %v", got, err)
+				}
+				checkCalls(t, p, "host-inspect", "observe", "worker-inspect")
+				_, err = restarted.PublishReady(t.Context(), spec, func(context.Context, InitialInputRef) (sessionview.Receipt, error) {
+					t.Fatal("held managed inspection reached input verification")
+					return sessionview.Receipt{}, nil
+				})
+				if !errors.Is(err, ErrHeld) {
+					t.Fatalf("unproved managed lead accepted for publication: %v", err)
+				}
+				checkCalls(t, p)
+				p.workerOutcome = supervisor.WorkerFound
+			}
+			got, err := c.Continue(t.Context(), spec)
+			if mode == "different-stage" {
+				if !errors.Is(err, ErrConflict) {
+					t.Fatalf("foreign commitment = %+v, %v", got, err)
+				}
+				checkCalls(t, p, "host-prepare", "host-start", "observe", "worker-stage")
+				return
+			}
+			if err != nil || got.Phase != LeadProved || got.Lead != p.owner {
+				t.Fatalf("exact managed lead = %+v, %v", got, err)
+			}
+			if mode == "held-inspect" {
+				checkCalls(t, p, "host-inspect", "observe", "worker-inspect")
+			} else {
+				checkCalls(t, p, "host-prepare", "host-start", "observe", "worker-stage", "worker-start")
+			}
+			custody, err := cold(c).OpenLead(t.Context(), spec.creationRef(), got.Binding, permitCustodyRead)
+			if err != nil || custody.Spec != spec || custody.Worker != p.worker || custody.Owner != p.owner {
+				t.Fatalf("cold original custody = %+v, %v", custody, err)
+			}
+			if len(p.calls) != 0 {
+				t.Fatalf("passive custody performed an effect: %v", p.calls)
+			}
+		})
 	}
 }

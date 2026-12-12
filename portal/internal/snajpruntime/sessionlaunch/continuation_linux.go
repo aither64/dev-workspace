@@ -68,10 +68,15 @@ func (r continuation) validate(spec Spec) error {
 		(requireSupervisor && (!supervisorMatches(*r.Supervisor, *r.Host, spec.Descriptor) ||
 			r.Supervisor.BootID != r.Running.BootID || r.Supervisor.InvocationID != r.Running.InvocationID ||
 			r.Supervisor.PID != r.Running.MainPID)) ||
-		(requireWorker && !workerRefMatches(*r.Worker, spec.Worker)) ||
 		(requireOwner && !ownerMatches(*r.Owner, *r.Supervisor)) ||
 		(r.Input != nil && !inputMatches(*r.Input, spec.InitialOperationID)) {
 		return ErrConflict
+	}
+	if requireWorker {
+		expected, err := supervisor.LeadStageRef(*r.Supervisor, spec.Worker)
+		if err != nil || *r.Worker != expected {
+			return ErrConflict
+		}
 	}
 	return nil
 }

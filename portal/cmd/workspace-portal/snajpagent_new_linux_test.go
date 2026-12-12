@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestInstalledSnajpagentNewOptInAndDrift(t *testing.T) {
@@ -100,5 +102,66 @@ func TestInstalledSnajpagentRuntimeMarker(t *testing.T) {
 		if err := decodeSnajpagentNewMarker([]byte(invalid)); err == nil {
 			t.Fatal("accepted incompatible runtime marker")
 		}
+	}
+}
+
+func TestInstalledSnajpagentNewWrappedNixStore(t *testing.T) {
+	wrapper := "/nix/store/" + strings.Repeat("a", 32) + "-nix"
+	payload := "/nix/store/" + strings.Repeat("b", 32) + "-nix"
+	foreign := "/nix/store/" + strings.Repeat("c", 32) + "-nix"
+	program := filepath.Join(wrapper, "bin", "nix-store")
+	sibling := filepath.Join(wrapper, "bin", "nix")
+	target := filepath.Join(payload, "bin", "nix")
+	for _, test := range []struct {
+		name, alias, link, resolved string
+		path                        string
+		mode, uid                   uint32
+	}{
+		{name: "exact selected two-link output", alias: "nix", link: target, resolved: target},
+		{name: "direct cross-output alias", alias: target, link: target, resolved: target},
+		{name: "extra relative component", alias: "./nix", link: target, resolved: target},
+		{name: "relative escape", alias: "nix", link: "../../" + filepath.Base(payload) + "/bin/nix", resolved: target},
+		{name: "wrong program name", alias: "nix", link: filepath.Join(payload, "bin", "other"), resolved: filepath.Join(payload, "bin", "other")},
+		{name: "target outside store", alias: "nix", link: "/tmp/foreign/bin/nix", resolved: "/tmp/foreign/bin/nix"},
+		{name: "unselected resolved output", alias: "nix", link: target, resolved: filepath.Join(foreign, "bin", "nix")},
+		{name: "noncanonical raw target", alias: "nix", link: payload + "/./bin/nix", resolved: target},
+		{name: "missing sibling link", alias: "nix", resolved: target},
+		{name: "symlink wrapper directory", alias: "nix", link: target, resolved: target, path: wrapper, mode: unix.S_IFLNK | 0o777},
+		{name: "symlink payload bin", alias: "nix", link: target, resolved: target, path: filepath.Dir(target), mode: unix.S_IFLNK | 0o777},
+		{name: "writable payload directory", alias: "nix", link: target, resolved: target, path: payload, mode: unix.S_IFDIR | 0o775},
+		{name: "foreign directory owner", alias: "nix", link: target, resolved: target, path: wrapper, mode: unix.S_IFDIR | 0o555, uid: 1000},
+		{name: "linked payload", alias: "nix", link: target, resolved: target, path: target, mode: unix.S_IFLNK | 0o777},
+		{name: "nonexecutable payload", alias: "nix", link: target, resolved: target, path: target, mode: unix.S_IFREG | 0o444},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			readlink := func(path string) (string, error) {
+				switch path {
+				case program:
+					return test.alias, nil
+				case sibling:
+					if test.link != "" {
+						return test.link, nil
+					}
+				}
+				return "", os.ErrNotExist
+			}
+			lstat := func(path string, info *unix.Stat_t) error {
+				switch path {
+				case wrapper, filepath.Dir(program), payload, filepath.Dir(target):
+					info.Mode = unix.S_IFDIR | 0o555
+				case target:
+					info.Mode = unix.S_IFREG | 0o555
+				default:
+					return os.ErrNotExist
+				}
+				if path == test.path {
+					info.Mode, info.Uid = test.mode, test.uid
+				}
+				return nil
+			}
+			if got := matchesWrappedSnajpagentNixStore(program, test.resolved, readlink, lstat); got != (test.name == "exact selected two-link output") {
+				t.Fatalf("wrapped nix-store admission = %t", got)
+			}
+		})
 	}
 }

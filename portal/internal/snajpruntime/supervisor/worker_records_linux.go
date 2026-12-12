@@ -75,6 +75,9 @@ func readWorkerAttempt(directory string, binding workerBinding, member string) (
 			record.PreviousOwner.SessionID != record.Request.SessionID) {
 		return workerAttempt{}, fmt.Errorf("%w: worker record does not match the retained predecessor", ErrWorkerHeld)
 	}
+	if record.Request.ManagedNewV1 != "" && binding.AuthDirectory == "" {
+		return workerAttempt{}, fmt.Errorf("%w: managed New attempt lacks workspace auth custody", ErrWorkerHeld)
+	}
 	switch record.State {
 	case WorkerPending:
 		if record.Owner != (ownerlaunch.Owner{}) {
@@ -102,7 +105,7 @@ func encodeWorkerAttempt(record workerAttempt) ([]byte, error) {
 	return append(data, '\n'), nil
 }
 
-func writeWorkerAttempt(directory string, record workerAttempt) error {
+func writeWorkerAttempt(directory string, record workerAttempt, syncDir func(string) error) error {
 	data, err := encodeWorkerAttempt(record)
 	if err != nil {
 		return err
@@ -118,7 +121,7 @@ func writeWorkerAttempt(directory string, record workerAttempt) error {
 	if err := os.Rename(file.Name(), filepath.Join(directory, workerRecordName)); err != nil {
 		return err
 	}
-	return syncWorkerDirectory(directory)
+	return syncDir(directory)
 }
 
 func configSnapshot(directory, requestID string) string {

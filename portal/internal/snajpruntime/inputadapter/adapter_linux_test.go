@@ -3,8 +3,12 @@ package inputadapter
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"os"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
@@ -36,6 +40,24 @@ func bindFixture(t *testing.T, socket, delivery string) *Adapter {
 	return a
 }
 
+func dialFixture(t *testing.T, socket, instance string) *sessionview.Client {
+	t.Helper()
+	client, err := sessionview.Dial(t.Context(), socket,
+		sessionview.Identity{SessionID: sessionID, InstanceID: instance})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	return client
+}
+
+func closeFixtureClient(t *testing.T, client *sessionview.Client) {
+	t.Helper()
+	if err := client.Close(); err != nil {
+		t.Fatalf("caller close: %v", err)
+	}
+}
+
 func TestDispatchKeepsControlUntilExactAdmission(t *testing.T) {
 	for _, test := range []struct {
 		name, mode, action, event string
@@ -63,6 +85,132 @@ func TestDispatchKeepsControlUntilExactAdmission(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDispatchClientUsesOneAttestedConnection(t *testing.T) {
+	socket := startPeer(t, func(p peer) {
+		p.hello(ownerID)
+		p.bind()
+		p.want(wire{"type": "submit", "generation": generation, "id": requestID, "text": prompt})
+		p.reply(wire{"type": "result", "id": requestID, "status": "pending"})
+		p.reply(terminal("committed", "input_received", 12))
+		p.wantClose()
+	})
+	client := dialFixture(t, socket, ownerID)
+	checks := 0
+	result, err := bindFixture(t, "", "").DispatchClient(t.Context(), identity, client,
+		func(context.Context) error { checks++; return nil })
+	if result.Outcome != backend.Accepted || result.Retryable || err != nil || checks != 4 ||
+		result.Receipt != (backend.SendReceipt{ClientUserMessageID: requestID}) ||
+		result.Native != (sessionview.Receipt{RequestID: requestID, Status: sessionview.Committed,
+			Sequence: 12, Event: "input_received"}) {
+		t.Fatalf("result = %+v, error = %v, checks = %d", result, err, checks)
+	}
+	closeFixtureClient(t, client)
+}
+
+func TestDispatchClientRechecksEveryEffectBoundary(t *testing.T) {
+	changed := errors.New("fixture admission changed")
+	for _, test := range []struct {
+		name       string
+		failAt     int
+		peer       func(peer)
+		want       backend.SendOutcome
+		wantNative sessionview.Receipt
+	}{
+		{"before control", 1, func(p peer) { p.hello(ownerID); p.wantClose() },
+			backend.NotSubmitted, sessionview.Receipt{}},
+		{"after control", 2, func(p peer) { p.hello(ownerID); p.bind(); p.wantClose() },
+			backend.NotSubmitted, sessionview.Receipt{}},
+		{"after submit", 3, func(p peer) {
+			p.hello(ownerID)
+			p.bind()
+			p.want(wire{"type": "submit", "generation": generation, "id": requestID, "text": prompt})
+			p.reply(wire{"type": "result", "id": requestID, "status": "pending"})
+			p.wantClose()
+		}, backend.Unknown, sessionview.Receipt{RequestID: requestID, Status: sessionview.Pending}},
+		{"after terminal", 4, func(p peer) {
+			p.hello(ownerID)
+			p.bind()
+			p.want(wire{"type": "submit", "generation": generation, "id": requestID, "text": prompt})
+			p.reply(wire{"type": "result", "id": requestID, "status": "pending"})
+			p.reply(terminal("committed", "input_received", 12))
+			p.wantClose()
+		}, backend.Unknown, sessionview.Receipt{RequestID: requestID, Status: sessionview.Committed,
+			Sequence: 12, Event: "input_received"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			client := dialFixture(t, startPeer(t, test.peer), ownerID)
+			checks := 0
+			result, err := bindFixture(t, "", "").DispatchClient(t.Context(), identity, client,
+				func(context.Context) error {
+					checks++
+					if checks == test.failAt {
+						return changed
+					}
+					return nil
+				})
+			if result.Outcome != test.want || result.Retryable || result.Native != test.wantNative ||
+				result.Receipt != (backend.SendReceipt{}) || !errors.Is(err, changed) || checks != test.failAt {
+				t.Fatalf("result = %+v, error = %v, checks = %d", result, err, checks)
+			}
+			closeFixtureClient(t, client)
+		})
+	}
+}
+
+func TestDispatchClientCancellationAndLostReplyStayUncertain(t *testing.T) {
+	t.Run("cancel terminal wait", func(t *testing.T) {
+		client := dialFixture(t, startPeer(t, func(p peer) {
+			p.hello(ownerID)
+			p.bind()
+			p.want(wire{"type": "submit", "generation": generation, "id": requestID, "text": prompt})
+			p.reply(wire{"type": "result", "id": requestID, "status": "pending"})
+			p.wantClose()
+		}), ownerID)
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+		result, err := bindFixture(t, "", "").DispatchClient(ctx, identity, client,
+			func(context.Context) error { return nil })
+		if result.Outcome != backend.Unknown || result.Retryable ||
+			result.Native != (sessionview.Receipt{RequestID: requestID, Status: sessionview.Pending}) ||
+			!errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("result = %+v, error = %v", result, err)
+		}
+		_ = client.Close()
+	})
+	t.Run("lost submit reply", func(t *testing.T) {
+		client := dialFixture(t, startPeer(t, func(p peer) {
+			p.hello(ownerID)
+			p.bind()
+			p.want(wire{"type": "submit", "generation": generation, "id": requestID, "text": prompt})
+		}), ownerID)
+		result, err := bindFixture(t, "", "").DispatchClient(t.Context(), identity, client,
+			func(context.Context) error { return nil })
+		if result.Outcome != backend.Unknown || result.Retryable ||
+			result.Native != (sessionview.Receipt{RequestID: requestID, Status: sessionview.Unknown}) ||
+			!errors.Is(err, io.EOF) {
+			t.Fatalf("result = %+v, error = %v", result, err)
+		}
+		_ = client.Close()
+	})
+	t.Run("native refusal", func(t *testing.T) {
+		client := dialFixture(t, startPeer(t, func(p peer) {
+			p.hello(ownerID)
+			p.bind()
+			p.want(wire{"type": "submit", "generation": generation, "id": requestID, "text": prompt})
+			p.reply(wire{"type": "error", "id": requestID, "message": "request ID already used"})
+			p.wantClose()
+		}), ownerID)
+		result, err := bindFixture(t, "", "").DispatchClient(t.Context(), identity, client,
+			func(context.Context) error { return nil })
+		if result.Outcome != backend.Unknown || result.Retryable ||
+			result.Native != (sessionview.Receipt{RequestID: requestID, Status: sessionview.Unknown}) ||
+			!errors.Is(err, sessionview.ErrRefused) {
+			t.Fatalf("result = %+v, error = %v", result, err)
+		}
+		closeFixtureClient(t, client)
+	})
 }
 
 func TestLookupIsPassiveAndPreservesNativeDispositions(t *testing.T) {
@@ -98,6 +246,125 @@ func TestLookupIsPassiveAndPreservesNativeDispositions(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLookupClientIsPassiveOnTheAttestedOwner(t *testing.T) {
+	socket := startPeer(t, func(p peer) {
+		p.hello(ownerID)
+		p.want(wire{"type": "receipt", "id": requestID})
+		p.reply(terminal("committed", "input_received", 12))
+		p.wantClose()
+	})
+	client := dialFixture(t, socket, ownerID)
+	checks := 0
+	result, err := bindFixture(t, "", "").LookupClient(t.Context(), identity, client,
+		func(context.Context) error { checks++; return nil })
+	if result.Outcome != backend.Accepted || result.Retryable || err != nil || checks != 2 ||
+		result.Receipt != (backend.SendReceipt{ClientUserMessageID: requestID}) ||
+		result.Native != (sessionview.Receipt{RequestID: requestID, Status: sessionview.Committed,
+			Sequence: 12, Event: "input_received"}) {
+		t.Fatalf("result = %+v, error = %v, checks = %d", result, err, checks)
+	}
+	closeFixtureClient(t, client)
+}
+
+func TestLookupClientDoesNotPromoteAfterAdmissionChanges(t *testing.T) {
+	changed := errors.New("fixture admission changed")
+	client := dialFixture(t, startPeer(t, func(p peer) {
+		p.hello(ownerID)
+		p.want(wire{"type": "receipt", "id": requestID})
+		p.reply(terminal("committed", "input_received", 12))
+		p.wantClose()
+	}), ownerID)
+	checks := 0
+	result, err := bindFixture(t, "", "").LookupClient(t.Context(), identity, client,
+		func(context.Context) error {
+			checks++
+			if checks == 2 {
+				return changed
+			}
+			return nil
+		})
+	if result.Outcome != backend.Unknown || result.Retryable ||
+		result.Receipt != (backend.SendReceipt{}) ||
+		result.Native != (sessionview.Receipt{RequestID: requestID, Status: sessionview.Committed,
+			Sequence: 12, Event: "input_received"}) || !errors.Is(err, changed) {
+		t.Fatalf("result = %+v, error = %v", result, err)
+	}
+	closeFixtureClient(t, client)
+}
+
+func TestClientMethodsRejectChangedBindingsWithoutEffects(t *testing.T) {
+	t.Run("foreign native owner", func(t *testing.T) {
+		client := dialFixture(t, startPeer(t, func(p peer) { p.hello(otherID); p.wantClose() }), otherID)
+		checks := 0
+		result, err := bindFixture(t, "", "").DispatchClient(t.Context(), identity, client,
+			func(context.Context) error { checks++; return nil })
+		if result.Outcome != backend.Unknown || !errors.Is(err, sessionview.ErrIdentity) || checks != 0 {
+			t.Fatalf("result = %+v, error = %v, checks = %d", result, err, checks)
+		}
+		closeFixtureClient(t, client)
+	})
+	t.Run("correct peer wrapped identity recheck", func(t *testing.T) {
+		client := dialFixture(t, startPeer(t, func(p peer) { p.hello(ownerID); p.wantClose() }), ownerID)
+		checks := 0
+		wrapped := fmt.Errorf("writer identity changed: %w", sessionview.ErrIdentity)
+		result, err := bindFixture(t, "", "").DispatchClient(t.Context(), identity, client,
+			func(context.Context) error { checks++; return wrapped })
+		if result.Outcome != backend.NotSubmitted || result.Retryable || result.Native != (sessionview.Receipt{}) ||
+			!errors.Is(err, sessionview.ErrIdentity) || checks != 1 {
+			t.Fatalf("result = %+v, error = %v, checks = %d", result, err, checks)
+		}
+		closeFixtureClient(t, client)
+	})
+	t.Run("dispatch generation", func(t *testing.T) {
+		changedIdentity := identity
+		changedIdentity.Generation = "changed-generation"
+		result, err := bindFixture(t, "", "").DispatchClient(t.Context(), changedIdentity, nil,
+			func(context.Context) error { t.Fatal("unexpected recheck"); return nil })
+		if result.Outcome != backend.Unknown || !errors.Is(err, agentbackend.ErrStaleExecution) {
+			t.Fatalf("result = %+v, error = %v", result, err)
+		}
+	})
+	t.Run("missing recheck", func(t *testing.T) {
+		client := dialFixture(t, startPeer(t, func(p peer) { p.hello(ownerID); p.wantClose() }), ownerID)
+		result, err := bindFixture(t, "", "").DispatchClient(t.Context(), identity, client, nil)
+		if result.Outcome != backend.NotSubmitted || !errors.Is(err, agentbackend.ErrStaleExecution) {
+			t.Fatalf("result = %+v, error = %v", result, err)
+		}
+		closeFixtureClient(t, client)
+	})
+}
+
+func TestDispatchClientPreflightFailureSurvivesLaterRecheckFailure(t *testing.T) {
+	client := dialFixture(t, startPeer(t, func(p peer) {
+		p.hello(ownerID)
+		p.bind()
+		p.wantClose() // Submit rejects the oversized text before writing a frame.
+	}), ownerID)
+	oversized := strings.Repeat("x", 1<<20+1)
+	a, err := Bind(Target{Identity: identity, OwnerInstance: ownerID}, Attempt{
+		Identity: identity, OwnerInstance: ownerID,
+		Request: backend.SendRequest{Message: oversized, ClientUserMessageID: requestID},
+	})
+	if err != nil {
+		t.Fatalf("oversized fixture must remain Bind-valid: %v", err)
+	}
+	changed := errors.New("fixture admission changed after preflight refusal")
+	checks := 0
+	result, err := a.DispatchClient(t.Context(), identity, client, func(context.Context) error {
+		checks++
+		if checks == 3 {
+			return changed
+		}
+		return nil
+	})
+	if result.Outcome != backend.NotSubmitted || result.Retryable || result.Native != (sessionview.Receipt{}) ||
+		result.Receipt != (backend.SendReceipt{}) || !errors.Is(err, sessionview.ErrInvalidInput) ||
+		!errors.Is(err, changed) || checks != 3 {
+		t.Fatalf("result = %+v, error = %v, checks = %d", result, err, checks)
+	}
+	closeFixtureClient(t, client)
 }
 
 func TestSharedRetryChecksImmutableAttemptAndOnlyLooksUp(t *testing.T) {
@@ -149,6 +416,22 @@ func TestOwnerAndGenerationAreIndependentRecoveryBoundaries(t *testing.T) {
 		if result.Outcome != backend.Accepted || err != nil {
 			t.Fatalf("lookup = %+v, error = %v", result, err)
 		}
+	})
+	t.Run("connected lookup keeps original owner across generation", func(t *testing.T) {
+		client := dialFixture(t, startPeer(t, func(p peer) {
+			p.hello(ownerID)
+			p.want(wire{"type": "receipt", "id": requestID})
+			p.reply(terminal("committed", "input_received", 12))
+			p.wantClose()
+		}), ownerID)
+		a := bindFixture(t, "", "")
+		a.target.Identity.Generation = "replacement-execution-generation"
+		result, err := a.LookupClient(t.Context(), a.target.Identity, client,
+			func(context.Context) error { return nil })
+		if result.Outcome != backend.Accepted || err != nil {
+			t.Fatalf("lookup = %+v, error = %v", result, err)
+		}
+		closeFixtureClient(t, client)
 	})
 	t.Run("known replacement", func(t *testing.T) {
 		a := bindFixture(t, "", "")

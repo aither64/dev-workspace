@@ -276,8 +276,8 @@ func (p *snajpagentCompositionPeer) ObserveReady(_ context.Context, d supervisor
 		InvocationID: host.InvocationID, ControlGroup: host.ControlGroup, PID: host.MainPID, PIDStart: "12345"}, nil
 }
 
-func (p *snajpagentCompositionPeer) StageWorker(_ supervisor.Observation, req supervisor.WorkerRequest) (supervisor.WorkerRequestRef, error) {
-	return supervisor.WorkerRequestRef{Member: req.Member, RequestID: req.ID, Digest: strings.Repeat("2", 64)}, nil
+func (p *snajpagentCompositionPeer) StageWorker(host supervisor.Observation, req supervisor.WorkerRequest) (supervisor.WorkerRequestRef, error) {
+	return supervisor.LeadStageRef(host, req)
 }
 
 func (p *snajpagentCompositionPeer) ExchangeWorker(_ context.Context, _ hostcontroller.HostObservation, ready supervisor.Observation, _ uint32, op supervisor.WorkerOperation, ref supervisor.WorkerRequestRef) (supervisor.WorkerWireReply, error) {

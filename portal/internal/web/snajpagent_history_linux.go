@@ -229,7 +229,7 @@ func (s *Server) openSnajpagentHistoryLead(ctx context.Context, transition *os.F
 	}
 	ids := receipt.Snajpagent
 	controller := sessionlaunch.Controller{Bindings: store}
-	return controller.OpenLead(ctx, sessionlaunch.CreationRef{
+	custody, err := controller.OpenLead(ctx, sessionlaunch.CreationRef{
 		Session:   agentbackend.SessionRef{Workspace: store.Workspace, Slug: slug, Incarnation: ids.SessionIncarnation},
 		ReceiptID: receipt.ReceiptID, LeadIncarnation: ids.LeadIncarnation,
 		HostInstanceID: ids.HostInstanceID, HostRequestID: ids.HostRequestID, WorkerRequestID: ids.WorkerRequestID,
@@ -249,6 +249,13 @@ func (s *Server) openSnajpagentHistoryLead(ctx context.Context, transition *os.F
 		}
 		return nil
 	})
+	if err != nil {
+		return sessionlaunch.LeadCustody{}, err
+	}
+	if !matchesSnajpagentLeadCommitment(custody, receipt) {
+		return sessionlaunch.LeadCustody{}, sessionlaunch.ErrHeld
+	}
+	return custody, nil
 }
 
 const snajpagentHistoryWriteTimeout = 5 * time.Second

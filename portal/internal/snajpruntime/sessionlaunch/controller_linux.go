@@ -137,7 +137,8 @@ func (s Spec) validate(workspace string) error {
 		!absolute(w.WorkingDirectory) || err != nil || relative == ".." || strings.HasPrefix(relative, "../") ||
 		!hex64.MatchString(w.ConfigDigest) || w.Name == "" || len(w.Name) > 16384 ||
 		!utf8.ValidString(w.Name) || strings.ContainsFunc(w.Name, unicode.IsControl) ||
-		w.SessionID != "" || w.PreviousRequestID != "" {
+		w.SessionID != "" || w.PreviousRequestID != "" ||
+		(w.ManagedNewV1 != "" && (!hex64.MatchString(w.ManagedNewV1) || w.AddID != "" || w.MemberIncarnation != "")) {
 		return ErrConflict
 	}
 	return nil
@@ -362,7 +363,8 @@ func (c *Controller) continueLead(ctx context.Context, record *continuation, fre
 		if err != nil {
 			return ownerlaunch.Owner{}, err
 		}
-		if !workerRefMatches(ref, s.Worker) {
+		expected, err := supervisor.LeadStageRef(ready, s.Worker)
+		if err != nil || ref != expected {
 			return ownerlaunch.Owner{}, ErrConflict
 		}
 		if err := c.admission(ctx, s); err != nil {
@@ -450,10 +452,6 @@ func (r continuation) checkBinding(binding session.BackendBinding) error {
 
 func hostRefMatches(ref hostcontroller.RequestRef, d supervisor.Descriptor) bool {
 	return ref.InstanceID == d.InstanceID && ref.RequestID == d.RequestID && hex64.MatchString(ref.Digest)
-}
-
-func workerRefMatches(ref supervisor.WorkerRequestRef, w supervisor.WorkerRequest) bool {
-	return ref.Member == w.Member && ref.RequestID == w.ID && hex64.MatchString(ref.Digest)
 }
 
 func runningMatches(fresh hostcontroller.HostObservation, ref hostcontroller.RequestRef) bool {

@@ -15,6 +15,7 @@ import (
 
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	"github.com/aither64/dev-workspace/portal/internal/userstate"
 	"golang.org/x/sys/unix"
 )
@@ -237,6 +238,107 @@ func TestSnajpagentRetainedReadyLeadJoinsOriginalEvidence(t *testing.T) {
 			}
 		})
 	}
+	// The package currently exposes no installation grant. Exercise the
+	// retained read with the committed shape the managed launcher will write.
+	t.Run("managed commitment custody", func(t *testing.T) {
+		original := before[continuationPath]
+		t.Cleanup(func() {
+			if err := os.WriteFile(continuationPath, []byte(original.data), original.mode.Perm()); err != nil {
+				t.Error(err)
+			}
+		})
+		encode := func(value any) []byte {
+			t.Helper()
+			encoded, err := json.Marshal(value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return encoded
+		}
+		stageDir := filepath.Join(custody.Spec.InstanceDirectory, "members", "lead", "requests")
+		if err := os.MkdirAll(stageDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		// Isolate each test stage because the actual stager refuses overwrites.
+		stage := func(request supervisor.WorkerRequest) supervisor.WorkerRequestRef {
+			t.Helper()
+			path := filepath.Join(stageDir, request.ID+".json")
+			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
+			}
+			ref, err := supervisor.StageWorker(custody.Spec.InstanceDirectory, custody.Supervisor, request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return ref
+		}
+		initial := receipt.Request.InitialInput
+		exact := custody.Spec.Worker
+		exact.ManagedNewV1 = planDigest(initial.OperationID + initial.WireSHA256)
+		exactRef := stage(exact)
+		readHistory := func(t *testing.T) (sessionlaunch.LeadCustody, error) {
+			t.Helper()
+			transition, release, err := s.acquireTransitionContext(ctx, unix.LOCK_SH)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer release()
+			lock, err := session.LockRuntimeSharedContext(ctx, s.config.AuthorityDir, scope.Slug)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lock.Close()
+			store := session.BackendBindingStore{Root: scope.UserStateRoot, Workspace: scope.Workspace}
+			return s.openSnajpagentHistoryLead(ctx, transition, store, ready.Binding)
+		}
+		for _, mode := range []string{"exact", "dropped-mode", "changed-commitment", "recomputed-commitment", "changed-stage", "changed-host"} {
+			t.Run(mode, func(t *testing.T) {
+				worker, ref, host := exact, exactRef, custody.Supervisor
+				switch mode {
+				case "dropped-mode":
+					worker.ManagedNewV1 = ""
+				case "changed-commitment", "recomputed-commitment":
+					worker.ManagedNewV1 = planDigest(initial.OperationID + planDigest("another wire"))
+					if mode == "recomputed-commitment" {
+						ref = stage(worker)
+					}
+				case "changed-stage":
+					ref.Digest = strings.Repeat("f", 64)
+				case "changed-host":
+					host.PIDStart = "12346"
+				}
+				raw := bytes.Replace([]byte(original.data), encode(custody.Spec.Worker), encode(worker), 1)
+				raw = bytes.Replace(raw, encode(custody.Worker), encode(ref), 1)
+				raw = bytes.Replace(raw, encode(custody.Supervisor), encode(host), 1)
+				if err := os.WriteFile(continuationPath, raw, original.mode.Perm()); err != nil {
+					t.Fatal(err)
+				}
+				beforeRead := snapshotRetainedReadyFiles(t, roots)
+				fromHistory, historyErr := readHistory(t)
+				if mode == "exact" {
+					got, err := read(ready.Binding, permit)
+					if err != nil || got.Spec.Worker != exact || got.Worker != exactRef || got.Owner != custody.Owner || got.Input != custody.Input {
+						t.Fatalf("managed ready read = %+v, %v", got, err)
+					}
+					if historyErr != nil || !reflect.DeepEqual(fromHistory, got) {
+						t.Fatalf("managed history custody = %+v, %v", fromHistory, historyErr)
+					}
+				} else {
+					requireHeld(t, ready.Binding, permit)
+					wantErr := sessionlaunch.ErrConflict
+					if mode == "recomputed-commitment" {
+						wantErr = sessionlaunch.ErrHeld
+					}
+					if !errors.Is(historyErr, wantErr) || !reflect.DeepEqual(fromHistory, sessionlaunch.LeadCustody{}) {
+						t.Fatalf("managed history custody accepted changed evidence: %v", historyErr)
+					}
+				}
+				if got := snapshotRetainedReadyFiles(t, roots); !reflect.DeepEqual(got, beforeRead) {
+					t.Fatal("managed custody read wrote private state")
+				}
+			})
+		}
+	})
 	if peer.prepared != 1 || peer.started != 1 || peer.workersStarted != 1 {
 		t.Fatalf("retained reads advanced host or worker: %d / %d / %d", peer.prepared, peer.started, peer.workersStarted)
 	}

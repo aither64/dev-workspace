@@ -4,6 +4,7 @@ package supervisor
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -85,13 +86,48 @@ func run(ctx context.Context, launch Launch, verifyExecutable func(string) error
 	}
 	var worker *workerServer
 	if launch.AuthDirectory != "" {
+		managedNew, err := readManagedNewMarker(descriptor.AppStorePath)
+		if err != nil {
+			return err
+		}
 		worker = &workerServer{scope: WorkerScope{
 			Host: observation, InstanceDirectory: launch.InstanceDirectory,
 			Executable:    filepath.Join(descriptor.AppStorePath, "bin", "snajpagent"),
-			AuthDirectory: launch.AuthDirectory, Environment: workerEnvironment(),
+			AuthDirectory: launch.AuthDirectory, Environment: workerEnvironment(), managedNew: managedNew,
 		}, launch: LaunchWorker}
 	}
 	return serve(ctx, dir, observation, worker)
+}
+
+// The package test issues this canonical marker only for a qualified final
+// native executable in the same immutable app as the supervisor.
+func readManagedNewMarker(app string) (bool, error) {
+	path := filepath.Join(app, "share", "dev-workspace", "snajpagent-managed-new.json")
+	marker, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer marker.Close()
+	info, err := marker.Stat()
+	if err != nil {
+		return false, err
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || stat.Uid != 0 || !info.Mode().IsRegular() || info.Mode().Perm() != 0o444 {
+		return false, ErrIdentity
+	}
+	const exact = `{"schema":1,"managed_new_contract":1}`
+	data, err := io.ReadAll(io.LimitReader(marker, 128))
+	if err != nil {
+		return false, err
+	}
+	if len(data) == 128 || !bytes.Equal(bytes.TrimSpace(data), []byte(exact)) {
+		return false, ErrIdentity
+	}
+	return true, nil
 }
 
 func workspaceOwned(info os.FileInfo) bool {

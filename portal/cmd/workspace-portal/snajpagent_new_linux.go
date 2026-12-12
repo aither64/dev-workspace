@@ -131,7 +131,11 @@ func verifySnajpagentNewPackage(options serveOptions, authority snajpagentNewAut
 		return errSnajpagentNewAuthority
 	}
 	nix, err := filepath.EvalSymlinks(authority.NixStore)
-	if err != nil || (nix != authority.NixStore && nix != filepath.Join(filepath.Dir(authority.NixStore), "nix")) {
+	if err != nil {
+		return errSnajpagentNewAuthority
+	}
+	if nix != authority.NixStore && nix != filepath.Join(filepath.Dir(authority.NixStore), "nix") &&
+		!matchesWrappedSnajpagentNixStore(authority.NixStore, nix, os.Readlink, unix.Lstat) {
 		return errSnajpagentNewAuthority
 	}
 	for _, path := range []string{native, authority.HostHelper, authority.NixStore} {
@@ -144,6 +148,35 @@ func verifySnajpagentNewPackage(options serveOptions, authority snajpagentNewAut
 		return err
 	}
 	return decodeSnajpagentNewMarker(data)
+}
+
+// A selected Nix symlink output can export nix-store -> nix, with its nix
+// pointing directly at another immutable output's bin/nix. Keep executing the
+// selected nix-store path so the multicall binary sees its legacy argv[0].
+func matchesWrappedSnajpagentNixStore(program, resolved string, readlink func(string) (string, error),
+	lstat func(string, *unix.Stat_t) error) bool {
+	bin, targetBin := filepath.Dir(program), filepath.Dir(resolved)
+	if !snajpagentStoreProgram(program, "nix-store") || !snajpagentStoreProgram(resolved, "nix") || bin == targetBin {
+		return false
+	}
+	alias, err := readlink(program)
+	if err != nil || alias != "nix" {
+		return false
+	}
+	target, err := readlink(filepath.Join(bin, "nix"))
+	if err != nil || target != resolved {
+		return false
+	}
+	for _, directory := range []string{filepath.Dir(bin), bin, filepath.Dir(targetBin), targetBin} {
+		var info unix.Stat_t
+		if lstat(directory, &info) != nil || info.Uid != 0 ||
+			info.Mode&unix.S_IFMT != unix.S_IFDIR || info.Mode&0o222 != 0 {
+			return false
+		}
+	}
+	var info unix.Stat_t
+	return lstat(resolved, &info) == nil && info.Uid == 0 &&
+		info.Mode&unix.S_IFMT == unix.S_IFREG && info.Mode&0o222 == 0 && info.Mode&0o111 != 0
 }
 
 func decodeSnajpagentNewMarker(data []byte) error {

@@ -15,6 +15,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 )
 
 // A reader calling any embedded native method would panic.
@@ -203,12 +204,13 @@ func TestOpenLeadHoldsUntilOwnerIsRetainedByBinding(t *testing.T) {
 
 func TestOpenLeadRejectsIncompleteRetainedProof(t *testing.T) {
 	for name, change := range map[string]func(*continuation){
-		"missing owner": func(r *continuation) { r.Owner = nil },
-		"partial owner": func(r *continuation) { r.Owner.StartTicks = 0 },
-		"unknown host":  func(r *continuation) { r.Running.Outcome = "unknown" },
-		"wrong native":  func(r *continuation) { r.Owner.SessionID = strings.Repeat("1", 32) },
-		"missing input": func(r *continuation) { r.Input = nil },
-		"wrong input":   func(r *continuation) { r.Input.RequestID = strings.Repeat("1", 32) },
+		"missing owner":       func(r *continuation) { r.Owner = nil },
+		"partial owner":       func(r *continuation) { r.Owner.StartTicks = 0 },
+		"unknown host":        func(r *continuation) { r.Running.Outcome = "unknown" },
+		"wrong worker digest": func(r *continuation) { r.Worker.Digest = strings.Repeat("1", 64) },
+		"wrong native":        func(r *continuation) { r.Owner.SessionID = strings.Repeat("1", 32) },
+		"missing input":       func(r *continuation) { r.Input = nil },
+		"wrong input":         func(r *continuation) { r.Input.RequestID = strings.Repeat("1", 32) },
 		"lead phase with ready binding": func(r *continuation) {
 			r.Phase, r.Input = LeadProved, nil
 		},
@@ -234,6 +236,74 @@ func TestOpenLeadRejectsIncompleteRetainedProof(t *testing.T) {
 			defer observeCustodyFiles(t, c, spec)()
 			if got, err := custodyReader(t, c).OpenLead(t.Context(), spec.creationRef(), ready.Binding, permitCustodyRead); !errors.Is(err, ErrConflict) || !reflect.DeepEqual(got, LeadCustody{}) {
 				t.Fatalf("incomplete durable proof returned %+v, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestOpenLeadBindsOriginalWorkerStage(t *testing.T) {
+	for _, mode := range []string{"unmarked", "dropped mode", "changed commitment", "recomputed commitment", "wrong host"} {
+		t.Run(mode, func(t *testing.T) {
+			c, spec, peers := fixture(t)
+			if mode != "unmarked" {
+				spec.Worker.ManagedNewV1 = strings.Repeat("a", 64)
+			}
+			peers.spec = spec
+			dir := filepath.Join(spec.InstanceDirectory, "members", "lead", "requests")
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			var err error
+			peers.worker, err = supervisor.StageWorker(spec.InstanceDirectory, peers.supervisor, spec.Worker)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.Continue(t.Context(), spec); err != nil {
+				t.Fatal(err)
+			}
+			ready := fixtureReady(t, c, spec)
+			record, err := c.load(spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stagePath := filepath.Join(dir, spec.Worker.ID+".json")
+			if err := os.Remove(stagePath); err != nil {
+				t.Fatal(err)
+			}
+			switch mode {
+			case "dropped mode":
+				record.Spec.Worker.ManagedNewV1 = ""
+			case "changed commitment", "recomputed commitment":
+				record.Spec.Worker.ManagedNewV1 = strings.Repeat("b", 64)
+				if mode == "recomputed commitment" {
+					ref, err := supervisor.StageWorker(spec.InstanceDirectory, peers.supervisor, record.Spec.Worker)
+					if err != nil {
+						t.Fatal(err)
+					}
+					record.Worker = &ref
+				}
+			case "wrong host":
+				record.Supervisor.PIDStart = "12346"
+			}
+			path, err := c.continuationPath(spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode != "unmarked" {
+				if err := publish(path, *record, false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			defer observeCustodyFiles(t, c, spec)()
+			got, err := custodyReader(t, c).OpenLead(t.Context(), spec.creationRef(), ready.Binding, permitCustodyRead)
+			if mode == "unmarked" || mode == "recomputed commitment" {
+				// The receipt join supplies the commitment check once generic
+				// custody has verified the canonical stage.
+				if err != nil || got.Worker != *record.Worker || got.Spec != record.Spec {
+					t.Fatalf("consistent stage custody: %+v, %v", got, err)
+				}
+			} else if !errors.Is(err, ErrConflict) || !reflect.DeepEqual(got, LeadCustody{}) {
+				t.Fatalf("custody accepted changed stage evidence: %v", err)
 			}
 		})
 	}
