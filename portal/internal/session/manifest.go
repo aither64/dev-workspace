@@ -478,8 +478,13 @@ func loadSummaryUncached(workspace, root, slug string, archived bool) (*Summary,
 }
 
 func loadTrackingSummary(workspace, root, slug string, archived, snajpagent bool) (*Summary, error) {
+	flags := unix.O_RDONLY
+	if snajpagent {
+		// Reject unsafe tracking entries after open without waiting for a FIFO writer.
+		flags |= unix.O_NONBLOCK
+	}
 	relative := filepath.Join(root, slug, ManifestName)
-	file, err := openConfined(workspace, relative, unix.O_RDONLY, 0)
+	file, err := openConfined(workspace, relative, flags, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -510,12 +515,12 @@ func loadTrackingSummary(workspace, root, slug string, archived, snajpagent bool
 	if err != nil {
 		return nil, fmt.Errorf("validate %s: %w", relative, err)
 	}
-	lifecycle, stateUpdatedAt, err := loadLifecycle(workspace, root, slug)
+	lifecycle, stateUpdatedAt, err := loadTrackingLifecycle(workspace, root, slug, flags)
 	if err != nil {
 		return nil, fmt.Errorf("validate %s/%s/state.md: %w", root, slug, err)
 	}
-	planUpdatedAt, err := trackingModTime(workspace, root, slug, "plan.md")
-	if err != nil && !missingWorkPlan(root, "plan.md", err) {
+	planUpdatedAt, err := trackingModTime(workspace, root, slug, "plan.md", flags)
+	if err != nil && (snajpagent || !missingWorkPlan(root, "plan.md", err)) {
 		return nil, fmt.Errorf("validate %s/%s/plan.md: %w", root, slug, err)
 	}
 	terminal := lifecycle == "complete" || lifecycle == "abandoned" || lifecycle == "archived"
@@ -547,8 +552,12 @@ func loadTrackingSummary(workspace, root, slug string, archived, snajpagent bool
 }
 
 func loadLifecycle(workspace, root, slug string) (string, time.Time, error) {
+	return loadTrackingLifecycle(workspace, root, slug, unix.O_RDONLY)
+}
+
+func loadTrackingLifecycle(workspace, root, slug string, flags int) (string, time.Time, error) {
 	relative := filepath.Join(root, slug, "state.md")
-	file, err := openConfined(workspace, relative, unix.O_RDONLY, 0)
+	file, err := openConfined(workspace, relative, flags, 0)
 	if err != nil {
 		return "", time.Time{}, err
 	}
@@ -583,8 +592,8 @@ func missingWorkPlan(root, name string, err error) bool {
 	return root == "work" && name == "plan.md" && errors.Is(err, fs.ErrNotExist)
 }
 
-func trackingModTime(workspace, root, slug, name string) (time.Time, error) {
-	file, err := openConfined(workspace, filepath.Join(root, slug, name), unix.O_RDONLY, 0)
+func trackingModTime(workspace, root, slug, name string, flags int) (time.Time, error) {
+	file, err := openConfined(workspace, filepath.Join(root, slug, name), flags, 0)
 	if err != nil {
 		return time.Time{}, err
 	}

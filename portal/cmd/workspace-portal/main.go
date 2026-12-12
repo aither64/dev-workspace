@@ -185,6 +185,11 @@ func rootThreadSettings(model, effort, slug, workspace, leadInstructions string)
 
 const version = "0.1.0"
 
+// Only the admitted attach frontend can return this exit status.
+type snajpagentAttachExit int
+
+func (snajpagentAttachExit) Error() string { return "managed snajpagent terminal exited" }
+
 type threadRuntime struct {
 	Slug, Workspace, WorkDir, WorktreesDir, PortalBaseURL, PortalURL  string
 	AuthorityDir, TmuxSocket, CodexCommand, CodexSocket, CodexVersion string
@@ -746,6 +751,10 @@ func acceptedRootFork(ctx context.Context, client *workspacecodex.Client, runtim
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
+		var terminalExit snajpagentAttachExit
+		if errors.As(err, &terminalExit) {
+			os.Exit(int(terminalExit))
+		}
 		fmt.Fprintln(os.Stderr, "workspace-portal:", err)
 		var transport *codex.TransportError
 		if errors.As(err, &transport) {

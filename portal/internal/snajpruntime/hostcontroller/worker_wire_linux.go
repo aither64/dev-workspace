@@ -20,14 +20,32 @@ var ErrWorkerUnknown = errors.New("snajpagent worker operation outcome is unknow
 // The caller owns authorization and prepares the private member directories
 // and config. StageWorker does not contact the supervisor.
 func (c *Controller) StageWorker(ready supervisor.Observation, request supervisor.WorkerRequest) (supervisor.WorkerRequestRef, error) {
-	_, ref, err := c.descriptorBytes(ready.Descriptor)
+	instance, err := c.workerInstance(ready)
 	if err != nil {
 		return supervisor.WorkerRequestRef{}, err
 	}
-	if ready.Digest != ref.Digest {
-		return supervisor.WorkerRequestRef{}, ErrIdentity
+	return supervisor.StageWorker(instance, ready, request)
+}
+
+// StageMember uses the exact verified instance for an already admitted Add.
+// The higher-level caller freezes the role, request and config before staging.
+func (c *Controller) StageMember(ready supervisor.Observation, request supervisor.WorkerRequest) (supervisor.WorkerRequestRef, error) {
+	instance, err := c.workerInstance(ready)
+	if err != nil {
+		return supervisor.WorkerRequestRef{}, err
 	}
-	return supervisor.StageWorker(filepath.Join(c.stateRoot, "instances", ref.InstanceID), ready, request)
+	return supervisor.StageMember(instance, ready, request)
+}
+
+func (c *Controller) workerInstance(ready supervisor.Observation) (string, error) {
+	_, ref, err := c.descriptorBytes(ready.Descriptor)
+	if err != nil {
+		return "", err
+	}
+	if ready.Digest != ref.Digest {
+		return "", ErrIdentity
+	}
+	return filepath.Join(c.stateRoot, "instances", ref.InstanceID), nil
 }
 
 // ExchangeWorker acts only on the explicit operation and staged request.
@@ -39,12 +57,29 @@ func (c *Controller) ExchangeWorker(ctx context.Context, fresh HostObservation, 
 ) (supervisor.WorkerWireReply, error) {
 	request := supervisor.WorkerWireRequest{Version: supervisor.WorkerWireVersion, Operation: operation,
 		Host: ready.WorkerHost(), Worker: ref}
+	return c.exchangeWorker(ctx, fresh, ready, workspaceUID, request)
+}
+
+// ExchangeMember uses the member-only start and inspect protocol. The caller
+// must prove package compatibility and durably claim start issuance. After
+// issuance, use inspect for recovery on this exact staged request.
+func (c *Controller) ExchangeMember(ctx context.Context, fresh HostObservation, ready supervisor.Observation,
+	workspaceUID uint32, operation supervisor.WorkerOperation, ref supervisor.WorkerRequestRef,
+) (supervisor.WorkerWireReply, error) {
+	request := supervisor.WorkerWireRequest{Version: supervisor.MemberWorkerWireVersion, Operation: operation,
+		Host: ready.WorkerHost(), Worker: ref}
+	return c.exchangeWorker(ctx, fresh, ready, workspaceUID, request)
+}
+
+func (c *Controller) exchangeWorker(ctx context.Context, fresh HostObservation, ready supervisor.Observation,
+	workspaceUID uint32, request supervisor.WorkerWireRequest,
+) (supervisor.WorkerWireReply, error) {
 	data, err := request.Encode()
 	if err != nil {
 		return supervisor.WorkerWireReply{}, err
 	}
 	wait := supervisorObserveWait
-	if operation != supervisor.WorkerWireInspect {
+	if request.Operation != supervisor.WorkerWireInspect {
 		wait = supervisor.WorkerWireLaunchWait
 	}
 	ctx, cancel := context.WithTimeout(ctx, wait)
@@ -84,7 +119,7 @@ func (c *Controller) ExchangeWorker(ctx context.Context, fresh HostObservation, 
 		if ctx.Err() != nil {
 			err = ctx.Err()
 		}
-		if n != 0 && operation != supervisor.WorkerWireInspect {
+		if n != 0 && request.Operation != supervisor.WorkerWireInspect {
 			err = fmt.Errorf("%w: %w", ErrWorkerUnknown, err)
 		}
 		return supervisor.WorkerWireReply{}, err

@@ -6,13 +6,17 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"sync/atomic"
 )
 
 type workerServer struct {
 	scope  WorkerScope
 	launch func(context.Context, WorkerScope, WorkerRequest) (WorkerReceipt, error)
-	// Odd while a mutation owns the single lead writer. Passive inspection
+	// The installed supervisor has no member admission reader. A reader must
+	// recheck the original lead and the exact reserved Add and assignment.
+	admitMember func(context.Context, Observation, WorkerWireRequest, WorkerRequest) error
+	// Odd while a mutation owns the shared worker writer. Passive inspection
 	// never takes this slot or the durable member lock.
 	mutation atomic.Uint64
 }
@@ -22,12 +26,17 @@ func (s *workerServer) handle(ctx context.Context, wire WorkerWireRequest) Worke
 	if wire.Host != s.scope.Host.WorkerHost() {
 		return reply
 	}
+	member := wire.Version == MemberWorkerWireVersion
+	if member && (s.admitMember == nil || s.scope.AuthDirectory == "" ||
+		s.scope.Executable != filepath.Join(s.scope.Host.Descriptor.AppStorePath, "bin", "snajpagent")) {
+		return reply
+	}
 	request, err := readStagedWorker(s.scope, wire)
 	if err != nil {
 		return reply
 	}
 	if wire.Operation == WorkerWireInspect {
-		reply.Receipt, reply.Outcome = s.inspect(request)
+		reply.Receipt, reply.Outcome = s.inspect(ctx, wire, request)
 		return reply
 	}
 	if (wire.Operation == WorkerWireStart && request.Action != WorkerStart) ||
@@ -41,6 +50,23 @@ func (s *workerServer) handle(ctx context.Context, wire WorkerWireRequest) Worke
 		return reply
 	}
 	defer s.mutation.Add(1)
+	if member {
+		if s.admitMember(ctx, s.scope.Host, wire, request) != nil || ctx.Err() != nil {
+			return reply
+		}
+		// Once an attempt exists, v2 recovery is passive. Do not enter the
+		// launcher's lead retry path, even for an exact repeated start.
+		_, outcome := s.lookup(request)
+		switch outcome {
+		case WorkerMissing:
+		case WorkerConflict:
+			reply.Outcome = WorkerConflict
+			return reply
+		default:
+			reply.Outcome = WorkerHeld
+			return reply
+		}
+	}
 
 	// The supervisor owns an admitted attempt after the complete frame. A
 	// client disconnect only loses the reply; the first attempt still records
@@ -60,16 +86,25 @@ func (s *workerServer) handle(ctx context.Context, wire WorkerWireRequest) Worke
 	return reply
 }
 
-func (s *workerServer) inspect(request WorkerRequest) (*WorkerReceipt, WorkerOutcome) {
+func (s *workerServer) inspect(ctx context.Context, wire WorkerWireRequest, request WorkerRequest) (*WorkerReceipt, WorkerOutcome) {
 	generation := s.mutation.Load()
 	if generation%2 != 0 {
 		return nil, WorkerHeld
 	}
-	attempt, err := inspectWorkerAttempt(s.scope, request.Member)
+	if wire.Version == MemberWorkerWireVersion &&
+		(s.admitMember(ctx, s.scope.Host, wire, request) != nil || ctx.Err() != nil) {
+		return nil, WorkerRejected
+	}
+	receipt, outcome := s.lookup(request)
 	if s.mutation.Load() != generation {
 		// Publication of the observed receipt may overlap a directory sync.
 		return nil, WorkerHeld
 	}
+	return receipt, outcome
+}
+
+func (s *workerServer) lookup(request WorkerRequest) (*WorkerReceipt, WorkerOutcome) {
+	attempt, err := inspectWorkerAttempt(s.scope, request.Member)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 		return nil, WorkerMissing

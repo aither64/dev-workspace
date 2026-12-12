@@ -59,6 +59,7 @@ type WorkerScope struct {
 // WorkerRequest binds a member and native settings to a durable operation ID.
 // ConfigDigest covers the exact private config.ini prepared in the member
 // directory. Resume fences the prior request and its retained native ID.
+// AddID and MemberIncarnation bind a member-only start to its reservation.
 type WorkerRequest struct {
 	ID                string       `json:"id"`
 	Member            string       `json:"member"`
@@ -68,6 +69,8 @@ type WorkerRequest struct {
 	Name              string       `json:"name,omitempty"`
 	SessionID         string       `json:"session_id,omitempty"`
 	PreviousRequestID string       `json:"previous_request_id,omitempty"`
+	AddID             string       `json:"add_id,omitempty"`
+	MemberIncarnation string       `json:"member_incarnation,omitempty"`
 }
 
 // WorkerReceipt describes the retained attempt, rather than current liveness.
@@ -310,6 +313,13 @@ func (r WorkerRequest) validate(workspace string) error {
 	relative, pathErr := filepath.Rel(workspace, r.WorkingDirectory)
 	if !idPattern.MatchString(r.ID) || !memberName.MatchString(r.Member) || !digestPattern.MatchString(r.ConfigDigest) ||
 		!validPath(r.WorkingDirectory) || pathErr != nil || relative == ".." || strings.HasPrefix(relative, "../") {
+		return ErrIdentity
+	}
+	if r.Member == "lead" {
+		if r.AddID != "" || r.MemberIncarnation != "" {
+			return ErrIdentity
+		}
+	} else if r.Action != WorkerStart || !reservedMember(r.Member, r.AddID, r.MemberIncarnation) {
 		return ErrIdentity
 	}
 	switch r.Action {

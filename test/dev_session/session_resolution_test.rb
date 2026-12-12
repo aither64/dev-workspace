@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative '../support/dev_session_test_case'
+require 'timeout'
 
 class DevSessionTest < Minitest::Test
   def test_slug_validation_rejects_paths_and_tmux_targets
@@ -585,4 +586,238 @@ class DevSessionTest < Minitest::Test
     end
   end
 
+  def test_managed_attach_ruby_dispatch_preserves_descriptors_and_status
+    with_managed_attach_fixture do |fixture|
+      env = fixture.fetch(:env).merge('ATTACH_EXIT' => '37')
+      status, output = run_managed_attach_fixture(fixture, ['demo'], env:)
+      assert_equal(37, status.exitstatus, output)
+      evidence = JSON.parse(File.read(fixture.fetch(:evidence)))
+      assert_equal(%w[snajpagent-runtime attach-lead], evidence.fetch('command'))
+      assert_equal({
+        '--workspace' => fixture.fetch(:workspace), '--workspace-name' => 'fixture',
+        '--workspace-registry' => fixture.fetch(:registry), '--authority-dir' => fixture.fetch(:authority),
+        '--user-state-root' => fixture.fetch(:state), '--package-root' => fixture.fetch(:package),
+        '--host-profile' => fixture.fetch(:profile), '--transition-lock' => fixture.fetch(:lock),
+        '--expected-profile-identity' => JSON.generate(DevSession::CommunicationInvocation.profile_identity(fixture.fetch(:profile))),
+        '--slug' => fixture.fetch(:slug), '--session-incarnation' => fixture.fetch(:incarnation)
+      }, evidence.fetch('options'))
+      assert_equal([true, true, true], evidence.fetch('tty'))
+      assert(evidence.fetch('same_lock'))
+      assert(evidence.fetch('shared_lock'))
+      assert(evidence.fetch('excludes_writer'))
+
+      File.unlink(fixture.fetch(:evidence))
+      status, output = run_managed_attach_fixture(fixture, ['--as-is', fixture.fetch(:slug)], from_host: false)
+      assert_equal(0, status.exitstatus, output)
+      evidence = JSON.parse(File.read(fixture.fetch(:evidence)))
+      refute(evidence.fetch('extra_inherited'))
+      assert(evidence.fetch('shared_lock'))
+      File.open(fixture.fetch(:lock), File::RDWR) do |probe|
+        assert(probe.flock(File::LOCK_EX | File::LOCK_NB), 'helper leaked the shared transition lock')
+      end
+    end
+  end
+
+  def test_managed_attach_ruby_dispatch_refuses_ambiguous_disabled_and_unavailable_targets
+    with_managed_attach_fixture do |fixture|
+      workspace, slug, marker = fixture.values_at(:workspace, :slug, :marker)
+      other = File.join(workspace, 'work', '2026-12-10-demo')
+      Dir.mkdir(other)
+      status, output = run_managed_attach_fixture(fixture, ['demo'])
+      assert_equal(1, status.exitstatus, output)
+      assert_includes(output, 'ambiguous')
+      Dir.rmdir(other)
+      [['demo', 'foreign'], ['--backend', 'snajpagent', 'demo']].each do |args|
+        status, output = run_managed_attach_fixture(fixture, args)
+        assert_equal(1, status.exitstatus, output)
+      end
+      refute(File.exist?(fixture.fetch(:evidence)))
+
+      marker_bytes = File.read(marker)
+      [nil, '{"schema":1,"terminal_fd_contract":true}', '{"schema":1,"terminal_fd_contract":1.0}',
+       '{"schema":1,"terminal_fd_contract":1,"terminal_fd_contract":1}',
+       '{"schema":1,"terminal_fd_contract":1,"unknown":0}'].each do |contents|
+        File.unlink(marker) if File.exist?(marker)
+        File.write(marker, contents) if contents
+        status, output = run_managed_attach_fixture(fixture, ['--as-is', slug])
+        assert_equal(1, status.exitstatus, output)
+        assert_includes(output, 'selected package does not support managed snajpagent attach')
+        refute(File.exist?(fixture.fetch(:evidence)))
+      end
+      File.write(marker, marker_bytes)
+      status, output = run_managed_attach_fixture(fixture, [slug], tty: false)
+      assert_equal(1, status.exitstatus, output)
+      assert_includes(output, 'installed workspace and terminal')
+
+      receipt, binding, manifest, continuation = fixture.values_at(:receipt, :binding, :manifest, :continuation)
+      [receipt, binding, manifest, continuation].each do |path|
+        File.rename(path, path + '.parked')
+        status, output = run_managed_attach_fixture(fixture, ['--as-is', slug])
+        assert_equal(1, status.exitstatus, output)
+        assert_includes(output, 'attach evidence is unavailable or conflicting')
+        refute(File.exist?(fixture.fetch(:evidence)))
+        File.rename(path + '.parked', path)
+      end
+      ready_binding = File.read(binding)
+      creating_binding = JSON.parse(ready_binding)
+      creating_binding.merge!('revision' => 2, 'state' => 'creating')
+      creating_binding.fetch('conversations').first['state'] = 'creating'
+      File.write(binding, JSON.generate(creating_binding))
+      status, output = run_managed_attach_fixture(fixture, [slug])
+      assert_equal(1, status.exitstatus, output)
+      assert_includes(output, 'attach evidence is unavailable or conflicting')
+      File.write(binding, ready_binding)
+
+      legacy_authority = File.join(fixture.fetch(:authority), "#{slug}.json")
+      File.write(legacy_authority, '{}', perm: 0o600)
+      status, output = run_managed_attach_fixture(fixture, [slug])
+      assert_equal(1, status.exitstatus, output)
+      assert_includes(output, 'attach evidence is unavailable or conflicting')
+      File.unlink(legacy_authority)
+      refute(File.exist?(fixture.fetch(:evidence)))
+      assert_empty(File.readlines(fixture.fetch(:tmux_log)).reject { |line| line.include?('list-sessions') })
+    end
+  end
+
+  def test_managed_attach_ruby_dispatch_keeps_ordinary_provider_admission
+    with_managed_attach_fixture do |fixture|
+      state = fixture.fetch(:state)
+      provider = File.join(state, 'providers', 'fixture', 'state.json')
+      FileUtils.mkdir_p(File.dirname(provider))
+      File.write(provider, JSON.generate('schema' => 1, 'workspace' => 'fixture',
+        'root' => fixture.fetch(:workspace), 'socket' => File.join(File.dirname(fixture.fetch(:authority)), 'app-server.sock'),
+        'operation' => {'phase' => 'applying'}), perm: 0o600)
+      status, output = run_managed_attach_fixture(fixture, ['demo'])
+      assert_equal(0, status.exitstatus, output)
+      File.unlink(fixture.fetch(:evidence))
+
+      File.unlink(*fixture.values_at(:receipt, :binding, :manifest, :continuation))
+      status, output = run_managed_attach_fixture(fixture, [fixture.fetch(:slug)])
+      assert_equal(1, status.exitstatus, output)
+      assert_includes(output, 'workspace provider transition is reserved')
+      refute(File.exist?(fixture.fetch(:evidence)))
+    end
+  end
+
+  private
+
+  def with_managed_attach_fixture
+    with_workspace do |workspace|
+      source = File.expand_path('../..', __dir__)
+      package, state, runtime = %w[package private-state runtime].map { |area| File.join(workspace, area) }
+      authority = File.join(runtime, 'fixture', 'authority')
+      FileUtils.mkdir_p(authority, mode: 0o700)
+      FileUtils.mkdir_p(package)
+      FileUtils.cp_r(File.join(source, 'libexec'), package)
+      private_libexec = File.join(package, 'libexec', 'workspace-portal')
+      FileUtils.mkdir_p(private_libexec)
+      Dir.glob(File.join(package, 'libexec', '*.rb')).each do |path|
+        File.symlink(path, File.join(private_libexec, File.basename(path)))
+      end
+      private_command = File.join(private_libexec, 'dev-session')
+      File.write(private_command, File.read(File.join(source, 'libexec/dev-session')).sub(/\A[^\n]+/, "#!#{RbConfig.ruby}"), perm: 0o755)
+      runtime_contract = File.join(package, 'share', 'workspace-portal', 'runtime-contract.json')
+      marker = File.join(package, 'share', 'dev-workspace', 'snajpagent-terminal-attach.json')
+      FileUtils.mkdir_p(File.dirname(runtime_contract))
+      FileUtils.mkdir_p(File.dirname(marker))
+      FileUtils.cp(File.join(source, 'portal/internal/session/runtime-contract.json'), runtime_contract)
+      FileUtils.cp(File.join(source, 'nix/empty-extensions.json'), File.join(File.dirname(marker), 'extensions.json'))
+      File.write(marker, '{"schema":1,"terminal_fd_contract":1}')
+      bin = File.join(package, 'bin')
+      FileUtils.mkdir_p(bin)
+      codex, fake_tmux, helper = %w[codex tmux workspace-portal].map { |name| File.join(bin, name) }
+      File.write(codex, "#!#{RbConfig.ruby}\nputs 'codex-cli 1.2.3'\n", perm: 0o755)
+      File.write(fake_tmux, <<~RUBY, perm: 0o755)
+        #!#{RbConfig.ruby}
+        File.open(ENV.fetch('ATTACH_TMUX_LOG'), 'a') { |file| file.puts(ARGV.join(' ')) }
+        exit 1
+      RUBY
+      File.write(helper, "#!#{RbConfig.ruby}\n" + <<~'RUBY', perm: 0o755)
+        require 'json'
+        options = ARGV.drop(2).each_slice(2).to_h
+        lock_path = options.fetch('--transition-lock')
+        lock = File.for_fd(4, autoclose: false)
+        expected = File.stat(lock_path)
+        probe = File.open(lock_path, File::RDWR)
+        File.write(ENV.fetch('ATTACH_EVIDENCE'), JSON.generate(
+          'command' => ARGV.take(2), 'options' => options, 'tty' => [$stdin, $stdout, $stderr].map(&:tty?),
+          'same_lock' => [lock.stat.dev, lock.stat.ino] == [expected.dev, expected.ino],
+          'shared_lock' => File.binread('/proc/self/fdinfo/4').match?(/^lock:.*FLOCK\s+ADVISORY\s+READ\s/),
+          'excludes_writer' => !probe.flock(File::LOCK_EX | File::LOCK_NB),
+          'extra_inherited' => File.symlink?('/proc/self/fd/19')
+        ))
+        exit Integer(ENV.fetch('ATTACH_EXIT', '0'))
+      RUBY
+      FileUtils.mkdir_p(state, mode: 0o700)
+      profile, lock = %w[profile transition.lock].map { |name| File.join(state, name) }
+      File.symlink(package, profile)
+      File.write(lock, '', perm: 0o600)
+      registry = File.join(workspace, 'registry.json')
+      File.write(registry, JSON.generate('schema' => 1, 'workspaces' => [
+        {'name' => 'fixture', 'root' => workspace, 'hostname' => 'fixture.invalid', 'aliases' => []}
+      ]), perm: 0o600)
+      slug, incarnation, receipt_id = '2026-12-11-demo', 'a' * 64, 'b' * 64
+      receipt, = WorkspaceSessionBackends.creation_paths(state, workspace, slug)
+      workspace_key = File.basename(File.dirname(File.dirname(receipt)))
+      binding = File.join(WorkspaceSessionBackends.binding_directory(state, workspace), "#{slug}.json")
+      continuation = File.join(state, 'snajpagent', workspace_key, 'creation', "#{slug}.json")
+      manifest = File.join(workspace, 'work', slug, 'portal.yml')
+      records = {
+        receipt => JSON.generate('schema' => 6, 'workspace' => workspace, 'receiptId' => receipt_id,
+          'request' => {'kind' => 'new', 'backend' => 'snajpagent', 'slug' => slug},
+          'snajpagent' => {'sessionIncarnation' => incarnation}),
+        binding => JSON.generate('schema' => 1, 'backend' => 'snajpagent', 'backend_contract' => 1, 'workspace' => workspace,
+          'slug' => slug, 'session_incarnation' => incarnation, 'creation_receipt_id' => receipt_id, 'revision' => 3, 'state' => 'ready',
+          'conversations' => [{'address' => 'lead', 'incarnation' => 'c' * 64, 'state' => 'ready', 'native_id' => 'd' * 32}]),
+        continuation => '{}',
+        manifest => YAML.dump('schema' => 8, 'slug' => slug, 'backend' => {'kind' => 'snajpagent', 'contract' => 1, 'session_incarnation' => incarnation},
+          'creation' => {'state' => 'ready', 'goal_sha256' => 'e' * 64, 'initial_goal_sent' => true}, 'repositories' => [], 'artifacts' => [])
+      }
+      records.each do |path, data|
+        FileUtils.mkdir_p(File.dirname(path), mode: 0o700)
+        File.write(path, data, perm: 0o600)
+      end
+      evidence, tmux_log = %w[attach-evidence tmux-log].map { |name| File.join(workspace, name) }
+      File.write(tmux_log, '')
+      env = {'DEV_WORKSPACE_HOST_MODE' => 'dev-session', 'DEV_WORKSPACES_CONFIG' => File.basename(registry),
+        'DEV_WORKSPACES_STATE' => state, 'DEV_WORKSPACES_RUNTIME_DIR' => runtime, 'DEV_WORKSPACES_PROFILE' => profile,
+        'DEV_WORKSPACES_SYSTEM_CODEX' => codex, 'DEV_WORKSPACE_NAME' => nil, 'DEV_WORKSPACES_EXTENSION_CATALOG' => nil,
+        'ATTACH_EVIDENCE' => evidence, 'ATTACH_TMUX_LOG' => tmux_log,
+        'PATH' => [bin, ENV.fetch('PATH')].join(File::PATH_SEPARATOR), 'TMUX' => nil, 'TMUX_PANE' => nil}
+      yield({workspace:, package:, state:, authority:, profile:, lock:, registry:, slug:, incarnation:,
+             marker:, manifest:, binding:, receipt:, continuation:, evidence:, tmux_log:, private_command:, env:})
+    end
+  end
+
+  def run_managed_attach_fixture(fixture, args, env: fixture.fetch(:env), from_host: true, tty: true)
+    if from_host
+      command = [File.join(fixture.fetch(:package), 'libexec', 'workspace-host'), '--workspace', 'fixture', 'attach', *args]
+    else
+      profile = fixture.fetch(:profile)
+      command = [fixture.fetch(:private_command), '--workspace', fixture.fetch(:workspace), '--authority-dir', fixture.fetch(:authority),
+        '--host-profile', profile, '--expected-host-generation', fixture.fetch(:package),
+        '--expected-host-profile-token', profile_link_token(profile), '--transition-lock', fixture.fetch(:lock), '--', 'attach', *args]
+      env = env.merge('DEV_WORKSPACE_NAME' => 'fixture', 'DEV_WORKSPACES_CONFIG' => fixture.fetch(:registry))
+    end
+    return Open3.capture3(env, RbConfig.ruby, *command, chdir: fixture.fetch(:workspace)).then { |out, err, status| [status, out + err] } unless tty
+
+    PTY.open do |reader, terminal|
+      File.open(fixture.fetch(:registry)) do |extra|
+        child = Process.spawn(env, RbConfig.ruby, *command, chdir: fixture.fetch(:workspace),
+          in: terminal, out: terminal, err: terminal, 19 => extra, close_others: true)
+        terminal.close
+        _, status = Timeout.timeout(5) { Process.waitpid2(child) }
+        child = nil
+        output = reader.read_nonblock(16_384, exception: false)
+        return [status, output.is_a?(String) ? output : '']
+      rescue Errno::EIO
+        return [status, '']
+      ensure
+        if child
+          Process.kill('KILL', child) rescue Errno::ESRCH
+          Process.waitpid(child)
+        end
+      end
+    end
+  end
 end

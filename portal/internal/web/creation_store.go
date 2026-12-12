@@ -341,6 +341,10 @@ func readCreationJSON(path string, target any) error {
 	if len(data) > maxCreationReceiptBytes {
 		return errors.New("creation state exceeds bounds")
 	}
+	return decodeCreationJSON(data, target)
+}
+
+func decodeCreationJSON(data []byte, target any) error {
 	if err := rejectDuplicateCreationJSONKeys(data); err != nil {
 		return err
 	}
@@ -834,31 +838,8 @@ func (s *Server) loadCreations() error {
 		if err := readCreationJSON(s.creationPath(slug), &receipt); err != nil {
 			return fmt.Errorf("load creation %s: %w", slug, err)
 		}
-		if (receipt.Schema != 1 && receipt.Schema != 2 && receipt.Schema != 3 && receipt.Schema != 4 && receipt.Schema != 5) || receipt.Workspace != s.config.Workspace || receipt.Request.Slug != slug ||
-			!messageDigestPattern.MatchString(receipt.ReceiptID) || !messageDigestPattern.MatchString(receipt.DeletionHistorySHA256) || receipt.Attempt < 1 ||
-			(receipt.Request.Kind != "new" && receipt.Request.Kind != "fork" && receipt.Request.Kind != "plan") ||
-			(receipt.State != "running" && receipt.State != "paused" && receipt.State != "failed" && receipt.State != "ready" && receipt.State != "conflict" && receipt.State != "cancelled") ||
-			(receipt.State == "cancelled" && (receipt.Schema != 2 || receipt.Request.Kind != "plan" || receipt.Validated)) ||
-			(receipt.Schema == 1 && (receipt.Request.Team != "" || receipt.Request.CatalogDigest != "" || receipt.AgentTeamBinding != "" || receipt.AgentTeamBindingDigest != "" || receipt.DirectTeam != nil)) ||
-			(receipt.Schema == 2 && ((receipt.Request.Kind != "new" && receipt.Request.Kind != "plan") || receipt.Request.Team == "" || !messageDigestPattern.MatchString(receipt.Request.CatalogDigest) || receipt.AgentTeamBinding == "" || !messageDigestPattern.MatchString(receipt.AgentTeamBindingDigest) || receipt.Model == "" || receipt.Effort == "")) {
-			return fmt.Errorf("invalid session creation receipt for %s", slug)
-		}
-		if receipt.Schema == 2 {
-			if err := validateCreationSettings(receipt.Model, receipt.Effort); err != nil ||
-				!validCreationRequestText(receipt.Model, session.MaxAgentTeamPersistedScalarBytes) || !validCreationRequestText(receipt.Effort, session.MaxAgentTeamPersistedScalarBytes) {
-				return fmt.Errorf("invalid managed session creation settings for %s", slug)
-			}
-			// Schema-2 receipts are retained only for an explicit failure on
-			// retry. Their virtual binding no longer grants launch authority.
-		}
-		if receipt.Schema == 3 {
-			if (receipt.Request.Kind != "new" && receipt.Request.Kind != "plan") || receipt.DirectTeam == nil ||
-				receipt.AgentTeamBinding != "" || receipt.AgentTeamBindingDigest != "" || receipt.Request.Team != receipt.DirectTeam.ID ||
-				receipt.Request.CatalogDigest != receipt.DirectTeam.CatalogDigest || receipt.Model != receipt.DirectTeam.LeadModel ||
-				receipt.Effort != receipt.DirectTeam.LeadEffort || validDirectTeamPreset(*receipt.DirectTeam) != nil ||
-				validateCreationSettings(receipt.Model, receipt.Effort) != nil {
-				return fmt.Errorf("invalid direct session creation receipt for %s", slug)
-			}
+		if err := validateOrdinaryCreationReceipt(receipt, s.config.Workspace, slug); err != nil {
+			return err
 		}
 		if receipt.State == "running" {
 			receipt.State = "paused"
@@ -872,6 +853,36 @@ func (s *Server) loadCreations() error {
 		}
 		if err := s.retireReadyCreations(0); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+func validateOrdinaryCreationReceipt(receipt creationReceipt, workspace, slug string) error {
+	if (receipt.Schema != 1 && receipt.Schema != 2 && receipt.Schema != 3 && receipt.Schema != 4 && receipt.Schema != 5) || receipt.Workspace != workspace || receipt.Request.Slug != slug ||
+		!messageDigestPattern.MatchString(receipt.ReceiptID) || !messageDigestPattern.MatchString(receipt.DeletionHistorySHA256) || receipt.Attempt < 1 ||
+		(receipt.Request.Kind != "new" && receipt.Request.Kind != "fork" && receipt.Request.Kind != "plan") ||
+		(receipt.State != "running" && receipt.State != "paused" && receipt.State != "failed" && receipt.State != "ready" && receipt.State != "conflict" && receipt.State != "cancelled") ||
+		(receipt.State == "cancelled" && (receipt.Schema != 2 || receipt.Request.Kind != "plan" || receipt.Validated)) ||
+		(receipt.Schema == 1 && (receipt.Request.Team != "" || receipt.Request.CatalogDigest != "" || receipt.AgentTeamBinding != "" || receipt.AgentTeamBindingDigest != "" || receipt.DirectTeam != nil)) ||
+		(receipt.Schema == 2 && ((receipt.Request.Kind != "new" && receipt.Request.Kind != "plan") || receipt.Request.Team == "" || !messageDigestPattern.MatchString(receipt.Request.CatalogDigest) || receipt.AgentTeamBinding == "" || !messageDigestPattern.MatchString(receipt.AgentTeamBindingDigest) || receipt.Model == "" || receipt.Effort == "")) {
+		return fmt.Errorf("invalid session creation receipt for %s", slug)
+	}
+	if receipt.Schema == 2 {
+		if err := validateCreationSettings(receipt.Model, receipt.Effort); err != nil ||
+			!validCreationRequestText(receipt.Model, session.MaxAgentTeamPersistedScalarBytes) || !validCreationRequestText(receipt.Effort, session.MaxAgentTeamPersistedScalarBytes) {
+			return fmt.Errorf("invalid managed session creation settings for %s", slug)
+		}
+		// Schema-2 receipts are retained only for an explicit failure on
+		// retry. Their virtual binding no longer grants launch authority.
+	}
+	if receipt.Schema == 3 {
+		if (receipt.Request.Kind != "new" && receipt.Request.Kind != "plan") || receipt.DirectTeam == nil ||
+			receipt.AgentTeamBinding != "" || receipt.AgentTeamBindingDigest != "" || receipt.Request.Team != receipt.DirectTeam.ID ||
+			receipt.Request.CatalogDigest != receipt.DirectTeam.CatalogDigest || receipt.Model != receipt.DirectTeam.LeadModel ||
+			receipt.Effort != receipt.DirectTeam.LeadEffort || validDirectTeamPreset(*receipt.DirectTeam) != nil ||
+			validateCreationSettings(receipt.Model, receipt.Effort) != nil {
+			return fmt.Errorf("invalid direct session creation receipt for %s", slug)
 		}
 	}
 	return nil

@@ -1,0 +1,264 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"syscall"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/leadattach"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	portalweb "github.com/aither64/dev-workspace/portal/internal/web"
+	"golang.org/x/sys/unix"
+)
+
+const snajpagentAttachTransitionFD = 4
+
+var snajpagentAttachIncarnation = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+type snajpagentAttachOptions struct {
+	install                     serveOptions
+	registry, slug, incarnation string
+	profile                     communicationProfileIdentity
+}
+
+func parseSnajpagentAttachOptions(args []string) (snajpagentAttachOptions, error) {
+	var o snajpagentAttachOptions
+	var token string
+	fields := map[string]*string{
+		"--workspace": &o.install.workspace, "--workspace-name": &o.install.workspaceName,
+		"--workspace-registry": &o.registry, "--authority-dir": &o.install.authorityDir,
+		"--user-state-root": &o.install.userStateRoot, "--package-root": &o.install.packageRoot,
+		"--host-profile": &o.install.hostProfile, "--transition-lock": &o.install.transitionLock,
+		"--expected-profile-identity": &token, "--slug": &o.slug, "--session-incarnation": &o.incarnation,
+	}
+	invalid := fmt.Errorf("%w: invalid private attach invocation", leadattach.ErrHeld)
+	if len(args) != 2*len(fields) {
+		return o, invalid
+	}
+	for i := 0; i < len(args); i += 2 {
+		field := fields[args[i]]
+		if field == nil || *field != "" || args[i+1] == "" {
+			return o, invalid
+		}
+		*field = args[i+1]
+	}
+	for _, path := range []string{o.install.workspace, o.registry, o.install.authorityDir, o.install.userStateRoot,
+		o.install.packageRoot, o.install.hostProfile, o.install.transitionLock} {
+		if len(path) > 4096 || path == "/" || !canonicalAbsolutePath(path) ||
+			!utf8.ValidString(path) || strings.ContainsFunc(path, unicode.IsControl) {
+			return o, invalid
+		}
+	}
+	if !workspaceNamePattern.MatchString(o.install.workspaceName) || len(o.slug) > 256 || !session.ValidSlug(o.slug) ||
+		!snajpagentAttachIncarnation.MatchString(o.incarnation) {
+		return o, invalid
+	}
+	profile, err := decodeCommunicationProfileIdentity(token)
+	if err != nil {
+		return o, invalid
+	}
+	o.profile = profile
+	return o, nil
+}
+
+type snajpagentAttachDependencies struct {
+	loadServices func(context.Context, serveOptions, func(context.Context, string, string) error) (*portalweb.SnajpagentNewServices, error)
+	verifyMarker func(string) error
+	openLead     func(context.Context, portalweb.SnajpagentReceiptScope, session.BackendBinding, portalweb.SnajpagentReceiptAdmit) (sessionlaunch.LeadCustody, error)
+	run          func(context.Context, sessionlaunch.LeadCustody, *hostcontroller.Controller, *session.RuntimeLock, *os.File, leadattach.Stdio) error
+}
+
+func handleSnajpagentAttach(args []string) error {
+	options, err := parseSnajpagentAttachOptions(args)
+	if err != nil {
+		return err
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("%w: installed entry unavailable", leadattach.ErrHeld)
+	}
+	if _, err := unix.FcntlInt(snajpagentAttachTransitionFD, unix.F_SETFD, unix.FD_CLOEXEC); err != nil {
+		return fmt.Errorf("%w: inherited transition lock unavailable", leadattach.ErrHeld)
+	}
+	transition := os.NewFile(snajpagentAttachTransitionFD, "managed-attach-transition")
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	return runSnajpagentAttach(ctx, options, executable, transition, leadattach.Stdio{In: os.Stdin, Out: os.Stdout, Err: os.Stderr}, snajpagentAttachDependencies{
+		loadServices: loadServeSnajpagentNew, verifyMarker: verifySnajpagentAttachMarker,
+		openLead: portalweb.OpenSnajpagentReadyLead, run: leadattach.Run,
+	})
+}
+
+// runSnajpagentAttach owns the transition descriptor until it transfers both
+// admission locks to the launcher. The timeout covers admission, not the TTY.
+func runSnajpagentAttach(ctx context.Context, o snajpagentAttachOptions, executable string, transition *os.File, streams leadattach.Stdio, deps snajpagentAttachDependencies) error {
+	defer func() {
+		if transition != nil {
+			_ = transition.Close()
+		}
+	}()
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	install := o.install
+	invocation := communicationAdmission{
+		options: communicationAdmissionOptions{packageRoot: install.packageRoot, profile: install.hostProfile, lockPath: install.transitionLock},
+		fd:      int(transition.Fd()), profile: o.profile, executable: executable,
+	}
+	if err := verifySnajpagentAttachInvocation(&invocation); err != nil {
+		return err
+	}
+	runtime, err := session.LockRuntimeSharedContext(ctx, install.authorityDir, o.slug)
+	if err != nil {
+		return fmt.Errorf("%w: lock runtime session: %w", leadattach.ErrHeld, err)
+	}
+	defer func() {
+		if runtime != nil {
+			_ = runtime.Close()
+		}
+	}()
+
+	registration := workspaceRegistrationCheck(o.registry)
+	checkInvocation := func(ctx context.Context) error {
+		if err := verifySnajpagentAttachInvocation(&invocation); err != nil {
+			return err
+		}
+		if err := registration(ctx, install.workspaceName, install.workspace); err != nil {
+			return fmt.Errorf("%w: current workspace registration unavailable", leadattach.ErrHeld)
+		}
+		return nil
+	}
+	if err := checkInvocation(ctx); err != nil {
+		return err
+	}
+	services, err := deps.loadServices(ctx, install, registration)
+	if err != nil || services == nil || services.CheckAuthority == nil {
+		return fmt.Errorf("%w: installed managed authority unavailable", leadattach.ErrHeld)
+	}
+	if err := deps.verifyMarker(install.packageRoot); err != nil {
+		return err
+	}
+	host, err := hostcontroller.New(services.HostStateRoot, services.HostHelper)
+	if err != nil {
+		return fmt.Errorf("%w: installed host controller unavailable", leadattach.ErrHeld)
+	}
+	store := session.BackendBindingStore{Root: install.userStateRoot, Workspace: install.workspace}
+	binding, err := store.LoadRetained(o.slug)
+	if err != nil || binding.Backend != "snajpagent" || binding.State != "ready" || binding.Revision != 3 ||
+		binding.SessionIncarnation != o.incarnation || len(binding.Conversations) != 1 || binding.Conversations[0].Address != "lead" {
+		return fmt.Errorf("%w: original ready lead binding unavailable", leadattach.ErrHeld)
+	}
+	scope := portalweb.SnajpagentReceiptScope{WorkspaceName: install.workspaceName, Workspace: install.workspace, UserStateRoot: install.userStateRoot, Slug: o.slug}
+	lead, err := deps.openLead(ctx, scope, binding, func(ctx context.Context, expected portalweb.SnajpagentReceiptScope) (portalweb.SnajpagentReceiptAdmission, error) {
+		var proof portalweb.SnajpagentReceiptAdmission
+		if expected != scope {
+			return proof, leadattach.ErrHeld
+		}
+		if err := checkInvocation(ctx); err != nil {
+			return proof, err
+		}
+		if err := services.CheckAuthority(ctx); err != nil {
+			return proof, fmt.Errorf("%w: installed managed authority changed", leadattach.ErrHeld)
+		}
+		if operation, err := session.PendingLifecycle(scope.Workspace, scope.Slug); err != nil || operation != "" ||
+			session.RequireNoPendingRemoval(scope.Workspace, scope.Slug, scope.UserStateRoot) != nil {
+			return proof, fmt.Errorf("%w: pending session lifecycle or removal", leadattach.ErrHeld)
+		}
+		digest, err := session.CompletedRemovalHistory(scope.Workspace, scope.Slug, scope.UserStateRoot)
+		if err != nil {
+			return proof, fmt.Errorf("%w: session removal history unavailable", leadattach.ErrHeld)
+		}
+		return portalweb.SnajpagentReceiptAdmission{DeletionHistorySHA256: digest, ExpectedReceiptID: binding.CreationReceiptID}, nil
+	})
+	if err != nil {
+		return fmt.Errorf("%w: original ready lead custody unavailable: %w", leadattach.ErrHeld, err)
+	}
+	spec := lead.Spec
+	if spec.Descriptor.AppStorePath != install.packageRoot || spec.WorkspaceUID != uint32(os.Geteuid()) || spec.WorkspaceUID == 0 ||
+		spec.InstanceDirectory != filepath.Join(services.HostStateRoot, "instances", spec.Descriptor.InstanceID) ||
+		spec.Worker.WorkingDirectory != filepath.Join(install.workspace, "work", o.slug) {
+		return fmt.Errorf("%w: retained lead differs from installed scope", leadattach.ErrHeld)
+	}
+	for _, path := range []string{spec.InstanceDirectory, spec.Worker.WorkingDirectory} {
+		if resolved, err := filepath.EvalSymlinks(path); err != nil || resolved != path {
+			return fmt.Errorf("%w: retained lead path changed", leadattach.ErrHeld)
+		}
+		if info, err := os.Stat(path); err != nil || !info.IsDir() {
+			return fmt.Errorf("%w: retained lead path is not a directory", leadattach.ErrHeld)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("%w: %w", leadattach.ErrHeld, err)
+	}
+	ownedTransition, ownedRuntime := transition, runtime
+	transition, runtime = nil, nil
+	return snajpagentAttachResult(deps.run(ctx, lead, host, ownedRuntime, ownedTransition, streams))
+}
+
+func verifySnajpagentAttachInvocation(invocation *communicationAdmission) error {
+	if err := invocation.recheckParentInvocation(); err != nil || !hasSnajpagentAttachSharedLock(invocation.fd) {
+		return fmt.Errorf("%w: inherited transition lock or selected package changed", leadattach.ErrHeld)
+	}
+	return nil
+}
+
+func hasSnajpagentAttachSharedLock(fd int) bool {
+	// fdinfo reports the locks attached to this open file description, even
+	// across exec. An exclusive probe could also see another process's lock.
+	file, err := os.Open(fmt.Sprintf("/proc/self/fdinfo/%d", fd))
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	scanner := bufio.NewScanner(io.LimitReader(file, 4096))
+	for scanner.Scan() {
+		fields := strings.Fields(scanner.Text())
+		if len(fields) == 9 && fields[0] == "lock:" && fields[2] == "FLOCK" &&
+			fields[3] == "ADVISORY" && fields[4] == "READ" && fields[7] == "0" && fields[8] == "EOF" {
+			return true
+		}
+	}
+	return false
+}
+
+func verifySnajpagentAttachMarker(packageRoot string) error {
+	data, err := readSnajpagentAuthorityFile(filepath.Join(packageRoot, "share/dev-workspace/snajpagent-terminal-attach.json"), 0)
+	if err != nil || !validSnajpagentAttachMarker(data) {
+		return fmt.Errorf("%w: installed terminal FD contract unavailable", leadattach.ErrHeld)
+	}
+	return nil
+}
+
+func validSnajpagentAttachMarker(data []byte) bool {
+	var marker struct {
+		Schema   int `json:"schema"`
+		Terminal int `json:"terminal_fd_contract"`
+	}
+	return decodeSnajpagentInstalledObject(data, &marker, "schema", "terminal_fd_contract") == nil &&
+		marker.Schema == 1 && marker.Terminal == 1
+}
+
+func snajpagentAttachResult(err error) error {
+	var child *exec.ExitError
+	if err == nil || errors.Is(err, leadattach.ErrHeld) || !errors.As(err, &child) {
+		return err
+	}
+	status := child.Sys().(syscall.WaitStatus)
+	if status.Signaled() {
+		return snajpagentAttachExit(128 + status.Signal())
+	}
+	return snajpagentAttachExit(status.ExitStatus())
+}

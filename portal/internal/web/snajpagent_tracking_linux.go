@@ -53,9 +53,16 @@ func (s *Server) finishSnajpagentNewTracking(ctx context.Context, controller *se
 }
 
 func (s *Server) proveSnajpagentReadyInput(receipt snajpagentCreationReceipt, progress sessionlaunch.Progress) error {
-	ref := snajpagentRetainedInitialInputRef(progress, receipt)
 	issuance, err := s.readSnajpagentInitialInput(receipt)
-	if err != nil || progress.Phase != sessionlaunch.Ready || progress.Binding.Revision != 3 ||
+	if err != nil {
+		return sessionlaunch.ErrHeld
+	}
+	return proveSnajpagentReadyInput(receipt, progress, issuance)
+}
+
+func proveSnajpagentReadyInput(receipt snajpagentCreationReceipt, progress sessionlaunch.Progress, issuance snajpagentInitialInputIssuance) error {
+	ref := snajpagentRetainedInitialInputRef(progress, receipt)
+	if progress.Phase != sessionlaunch.Ready || progress.Binding.Revision != 3 ||
 		!issuance.matches(receipt, progress.Binding, ref) || !snajpagentCommittedInput(progress.Input, ref.OperationID) {
 		return sessionlaunch.ErrHeld
 	}
