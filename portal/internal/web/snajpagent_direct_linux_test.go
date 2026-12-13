@@ -753,6 +753,88 @@ func TestSnajpagentDirectAdmissionAndCASLosersDoNotSend(t *testing.T) {
 	}
 }
 
+func TestSnajpagentPlanDirectRecoveryKeepsItsOwnContext(t *testing.T) {
+	f := newSnajpagentDirectFixture(t)
+	ctx := t.Context()
+	f.intent.Text = "Implement the plan."
+	f.intent.PlanContext = "plan:" + strings.Repeat("a", 32) + ":" + planDigest("original answer")
+	f.intent.ProtectedDirectRevision = planDigest("guarded direct revision")
+	err := f.withManagedStore(ctx, true, func(_ *os.File, store *inputdelivery.ManagedStore) error {
+		admission, err := f.admit(ctx, f.server.snajpagentHistoryScope(f.claim.Recipient.Session.Slug))
+		if err != nil {
+			return err
+		}
+		delivery := snajpagentDirectDelivery{
+			intent: f.intent, key: f.key(), access: snajpagentDirectAccess{Owner: f.claim.Owner},
+			admission: admission, store: store, checkRead: func(ctx context.Context) error { return ctx.Err() },
+		}
+		row := delivery.reservation(f.claim.RequestID, directFixtureGeneration)
+		if err := delivery.save(ctx, nil, row); err != nil {
+			return err
+		}
+		issued := row
+		issued.InputIssued = true
+		return delivery.save(ctx, &row, issued)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = f.withManagedStore(ctx, false, func(transition *os.File, store *inputdelivery.ManagedStore) error {
+		for _, action := range []string{"", "plan:" + strings.Repeat("a", 32) + ":" + planDigest("superseded answer")} {
+			mismatch := f.intent
+			mismatch.PlanContext = action
+			access, done := f.connect(t, transition, (*initialInputWirePeer).closed)
+			result, err := f.server.deliverSnajpagentDirect(ctx, mismatch, access, nil)
+			_ = access.Client.Close()
+			awaitInitialInputPeer(t, done)
+			if result.Outcome != backend.Unknown || !errors.Is(err, agentbackend.ErrBindingConflict) {
+				t.Fatalf("mismatched Plan context entered the native lookup: %+v, %v", result, err)
+			}
+		}
+		access, done := f.connect(t, transition, func(w *initialInputWirePeer) error {
+			return w.exchange(initialInputFrame{"type": "receipt", "id": f.claim.RequestID}, f.reply(sessionview.Committed, 5, "input_received"))
+		})
+		retry := f.intent
+		retry.ProtectedDirectRevision = ""
+		result, err := f.server.deliverSnajpagentDirect(ctx, retry, access, nil)
+		_ = access.Client.Close()
+		awaitInitialInputPeer(t, done)
+		if err != nil || result.Outcome != backend.Accepted || result.Receipt.ClientUserMessageID != retry.BrowserID {
+			t.Fatalf("original protected Plan lookup = %+v, %v", result, err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSnajpagentPlanDirectRefusesMissingOrChangedRevisionBeforeControl(t *testing.T) {
+	f := newSnajpagentDirectFixture(t)
+	ctx := t.Context()
+	f.intent.Text = "Implement the plan."
+	f.intent.PlanContext = "plan:" + strings.Repeat("a", 32) + ":" + planDigest("original answer")
+	returned := f.withManagedStore(ctx, true, func(transition *os.File, store *inputdelivery.ManagedStore) error {
+		for _, revision := range []string{"", planDigest("revision from a different owner cut")} {
+			f.intent.ProtectedDirectRevision = revision
+			access, issue, live := f.live(t, transition, (*initialInputWirePeer).closed)
+			if _, err := f.server.deliverSnajpagentDirect(ctx, f.intent, access, issue); !errors.Is(err, errSnajpagentDirectSelection) {
+				t.Fatalf("fresh unguarded Plan did not refuse: %v", err)
+			}
+			if live.pins != 1 || live.pinCloses != 1 || live.connections != 0 {
+				t.Fatalf("fresh unguarded Plan reached connection or leaked pin: %+v", live)
+			}
+			if _, err := store.Load(ctx, f.key()); !errors.Is(err, inputdelivery.ErrNotFound) {
+				t.Fatalf("fresh unguarded Plan wrote a delivery claim: %v", err)
+			}
+		}
+		return nil
+	})
+	if returned != nil {
+		t.Fatal(returned)
+	}
+}
+
 func TestSnajpagentDirectColdLookupRetainsStrongestProof(t *testing.T) {
 	f := newSnajpagentDirectFixture(t)
 	ctx := t.Context()

@@ -58,6 +58,10 @@ type SnajpagentNewServices struct {
 	// CheckOperator verifies the original request's transport-owned operator
 	// provenance. A nil callback holds operator actions for a qualified pair.
 	CheckOperator func(context.Context) error
+	// Plan approval has separate grants for the original lead and a fresh
+	// destination. Both callers also require the paired operator and read grants.
+	CheckPlanSame     func(context.Context) error
+	CheckPlanTransfer func(context.Context) error
 	// File upload/use, original receipt recovery and content read are separate
 	// installed Web permissions. None grants transcript, New or Send.
 	CheckAttachmentUpload   func(context.Context) error

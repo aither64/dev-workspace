@@ -943,11 +943,14 @@ module DevSession
       request = receipt['request']
       identity = receipt['snajpagent']
       fork = receipt['schema'].eql?(7) && request.is_a?(Hash) && request['kind'] == 'fork'
+      plan = receipt['schema'].eql?(8) && request.is_a?(Hash) && request['kind'] == 'plan' &&
+             request['plan'].is_a?(Hash) && !request.key?('fork')
+      new_input = receipt['schema'].eql?(6) && request.is_a?(Hash) && request['kind'] == 'new'
       unless Digest::SHA256.hexdigest(read_bounded_file(receipt_path, 'snajpagent receipt', max_size: 12 * MAX_MESSAGE_BYTES + 16_384)) == receipt_sha256 &&
-             [6, 7].include?(receipt['schema']) && receipt['workspace'] == workspace && receipt['workspaceName'] == @env['DEV_WORKSPACE_NAME'] &&
+             receipt['workspace'] == workspace && receipt['workspaceName'] == @env['DEV_WORKSPACE_NAME'] &&
              WorkspaceSessionBackends.hex?(receipt['receiptId']) && request.is_a?(Hash) && request.values_at('backend', 'slug') == ['snajpagent', slug] &&
              ((fork && request['fork'].is_a?(Hash) && !request.key?('initialInput')) ||
-              (!fork && receipt['schema'].eql?(6) && request['kind'] == 'new' && request.dig('initialInput', 'text').is_a?(String))) &&
+              ((new_input || plan) && request.dig('initialInput', 'text').is_a?(String))) &&
              [true, false].include?(request['sensitive']) &&
              identity.is_a?(Hash) && identity['backendContract'].eql?(1) && WorkspaceSessionBackends.hex?(identity['sessionIncarnation']) &&
              receipt['deletionHistorySha256'] == completed_removal_history(slug)

@@ -60,6 +60,8 @@ type preparationInput struct {
 	BrowserNotificationsEnabled *bool            `json:"browserNotificationsEnabled,omitempty"`
 	AutomaticGoals              *bool            `json:"automaticGoals,omitempty"`
 	Provider                    string           `json:"provider,omitempty"`
+
+	Plan *snajpagentPlanRequest `json:"plan,omitempty"`
 }
 
 type preparationSnapshot struct {
@@ -120,6 +122,14 @@ func (record sessionPreparation) managedNew() bool {
 func managedNewInput(input preparationInput) (string, bool) {
 	text := strings.TrimSpace(input.RawPrompt)
 	files := len(input.Attachments) != 0
+	if plan := input.Plan; plan != nil {
+		slug, err := creationDestination(input.CustomName, input.Date)
+		text = normalizedCreationGoal(input.RawPrompt)
+		if err != nil || files || input.Provider == "openai" || !plan.valid(slug) ||
+			plan.SourceSensitive && !input.Sensitive || input.RawPrompt != planCreationGoal(plan.SourceSlug, plan.Text) {
+			return "", false
+		}
+	}
 	selection := input.Attachments != nil && (files && validPreparationID(input.UploadScope) ||
 		!files && input.UploadScope == "")
 	if files {
@@ -148,7 +158,7 @@ func (record sessionPreparation) managedReceipt() snajpagentCreationReceipt {
 		Text: normalizedCreationGoal(input.RawPrompt), AttachmentIDs: input.Attachments, WireSHA256: planDigest(record.Snapshot.Goal),
 		PrivateInputSHA256: record.Snapshot.PrivateInputSHA256}
 	initial.PayloadDigest = initial.digest()
-	return snajpagentCreationReceipt{
+	receipt := snajpagentCreationReceipt{
 		Schema: snajpagentNewReceiptSchema, Workspace: record.Workspace, WorkspaceName: record.Managed.WorkspaceName,
 		ReceiptID: record.ReceiptID, DeletionHistorySHA256: record.Epoch, AcceptedAt: record.StartedAt,
 		Request: snajpagentNewRequest{
@@ -159,6 +169,10 @@ func (record sessionPreparation) managedReceipt() snajpagentCreationReceipt {
 		},
 		Snajpagent: record.Managed.Identity,
 	}
+	if input.Plan != nil {
+		receipt.Schema, receipt.Request.Kind, receipt.Request.Plan = snajpagentPlanReceiptSchema, "plan", input.Plan
+	}
+	return receipt
 }
 
 func validateManagedNewPreparation(record sessionPreparation) error {
@@ -269,6 +283,9 @@ func validatePreparation(record sessionPreparation, workspace string) error {
 		return errors.New("preparation snapshot digest mismatch")
 	}
 	input := record.Snapshot.Input
+	if input.Plan != nil {
+		return errors.New("managed plan in an ordinary preparation")
+	}
 	if record.Schema == 1 {
 		if input.Backend != "" || input.PiProviderDigest != "" || record.Snapshot.Pi != nil {
 			return errors.New("mixed Codex/Pi preparation")

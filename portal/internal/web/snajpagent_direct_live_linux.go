@@ -113,6 +113,10 @@ func openSnajpagentDirectLive(ctx context.Context, intent *snajpagentDirectInten
 		}
 	}()
 	id := sessionview.Identity{SessionID: lead.Owner.SessionID, InstanceID: lead.Owner.InstanceID}
+	if intent.PlanContext != "" && (intent.Frontier == (sessionview.DirectWatermark{}) ||
+		!messageDigestPattern.MatchString(intent.ProtectedDirectRevision) || intent.ProtectedDirectRevision != pin.initial.ProtectedDirectRevision) {
+		return zero, errSnajpagentDirectSelection
+	}
 	if intent.Frontier == (sessionview.DirectWatermark{}) {
 		intent.Frontier = sessionview.DirectWatermark{Sequence: pin.snapshot.Sequence, End: pin.snapshot.End, SHA256: pin.snapshot.SHA256}
 	}

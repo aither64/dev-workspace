@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"time"
 
 	"github.com/aither64/codex-web/conversation"
@@ -39,11 +40,22 @@ var (
 type snajpagentDirectIntent struct {
 	Recipient                  agentbackend.ConversationRef
 	BrowserID, Text, Selection string
+	PlanContext                string
 	ProtectedDirectRevision    string
 	Frontier                   sessionview.DirectWatermark
 	Files                      *snajpagentDirectFiles
 	Caption                    string
 	PrivateInput               *sessionview.PrivateInput
+}
+
+func (i snajpagentDirectIntent) validPlanContext() bool {
+	if i.PlanContext == "" {
+		return true
+	}
+	context, ok := strings.CutPrefix(i.PlanContext, "plan:")
+	turn, digest, valid := strings.Cut(context, ":")
+	return ok && valid && snajpagentNativeID.MatchString(turn) && messageDigestPattern.MatchString(digest) &&
+		i.Text == "Implement the plan." && i.Files == nil && i.PrivateInput == nil
 }
 
 // The caller owns transition SH. Client and Recheck are supplied only for
@@ -86,7 +98,8 @@ func (s *Server) deliverSnajpagentDirect(ctx context.Context, intent snajpagentD
 	}
 	if !scope.valid() || ref.Session.Workspace != scope.Workspace || ref.Backend != snajpagentNewBackend ||
 		ref.Member != "lead" || !messageDigestPattern.MatchString(ref.Incarnation) ||
-		!snajpagentNativeID.MatchString(ref.NativeID) || s.requireRegisteredWorkspace(ctx, access.Transition) != nil {
+		!snajpagentNativeID.MatchString(ref.NativeID) || !intent.validPlanContext() ||
+		s.requireRegisteredWorkspace(ctx, access.Transition) != nil {
 		return result, sessionlaunch.ErrHeld
 	}
 	admission, err := checkSnajpagentReceiptAdmission(ctx, scope, access.Read)
@@ -625,6 +638,7 @@ type snajpagentDirectIntentDetail struct {
 	Boot                    string                 `json:"boot"`
 	Files                   *snajpagentDirectFiles `json:"files,omitempty"`
 	PID                     int32                  `json:"pid"`
+	PlanContext             string                 `json:"plan_context,omitempty"`
 	ProtectedDirectRevision string                 `json:"protected_direct_revision,omitempty"`
 	ReceiptID               string                 `json:"receipt_id"`
 	ReceiptSHA256           string                 `json:"receipt_sha256"`
@@ -637,7 +651,7 @@ func (d snajpagentDirectDelivery) reservation(id string, generation uint64) inpu
 	// Flat canonical detail extends the indexed native identity with the
 	// process and exact accepted receipt that qualified it.
 	detail, _ := json.Marshal(snajpagentDirectIntentDetail{
-		Boot: owner.BootID, PID: owner.PID, ProtectedDirectRevision: d.intent.ProtectedDirectRevision,
+		Boot: owner.BootID, PID: owner.PID, PlanContext: d.intent.PlanContext, ProtectedDirectRevision: d.intent.ProtectedDirectRevision,
 		ReceiptID: d.admission.ExpectedReceiptID, ReceiptSHA256: d.admission.ExpectedReceiptSHA256,
 		Schema: 1, Start: owner.StartTicks, Files: d.intent.Files,
 	})
@@ -782,7 +796,9 @@ func (s *Server) recoverSnajpagentDirect(ctx context.Context, scope SnajpagentRe
 		d.intent.Frontier = sessionview.DirectWatermark(row.Intent.Frontier)
 	}
 	var detail snajpagentDirectIntentDetail
-	if json.Unmarshal(row.Intent.Detail, &detail) != nil || !reflect.DeepEqual(detail.Files, d.intent.Files) {
+	if json.Unmarshal(row.Intent.Detail, &detail) != nil || detail.PlanContext != d.intent.PlanContext ||
+		detail.PlanContext != "" && !messageDigestPattern.MatchString(detail.ProtectedDirectRevision) ||
+		!reflect.DeepEqual(detail.Files, d.intent.Files) {
 		return held, agentbackend.ErrBindingConflict
 	}
 	d.intent.ProtectedDirectRevision = detail.ProtectedDirectRevision

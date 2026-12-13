@@ -44,6 +44,8 @@ type snajpagentNewAuthority struct {
 	GatewayTextV1      bool                    `json:"gateway_text_v1,omitempty"`
 	GatewayTurns       string                  `json:"gateway_turns,omitempty"`
 	ForkTransfer       bool                    `json:"fork_transfer,omitempty"`
+	PlanSame           bool                    `json:"plan_same,omitempty"`
+	PlanTransfer       bool                    `json:"plan_transfer,omitempty"`
 	AttachmentUpload   bool                    `json:"attachment_upload,omitempty"`
 	AttachmentRecovery bool                    `json:"attachment_recovery,omitempty"`
 	AttachmentDownload bool                    `json:"attachment_download,omitempty"`
@@ -277,6 +279,12 @@ func (decision *snajpagentColdDecision) composePaired(ctx context.Context) (*por
 		services.CheckGoalField = baseCheck
 	}
 	if services.GatewayTurns == portalweb.GatewayTurnsWrite {
+		if authority.PlanSame {
+			services.CheckPlanSame = baseCheck
+		}
+		if authority.PlanTransfer {
+			services.CheckPlanTransfer = baseCheck
+		}
 		if authority.GoalWrite {
 			services.CheckGoalWrite = baseCheck
 		}
@@ -632,6 +640,17 @@ func decodeSnajpagentNewAuthority(data []byte) (snajpagentNewAuthority, error) {
 		fields = append(fields, "gateway_turns")
 		if authority.ForkTransfer {
 			fields = append(fields, "fork_transfer")
+		}
+		if authority.PlanSame || authority.PlanTransfer {
+			if authority.GatewayTurns != "write" {
+				return authority, errSnajpagentNewAuthority
+			}
+			if authority.PlanSame {
+				fields = append(fields, "plan_same")
+			}
+			if authority.PlanTransfer {
+				fields = append(fields, "plan_transfer")
+			}
 		}
 		if authority.AttachmentUpload {
 			if authority.GatewayTurns != "write" {

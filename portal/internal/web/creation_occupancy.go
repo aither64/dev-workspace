@@ -305,7 +305,7 @@ func (s *Server) readCreationSlot(slug string) (creationSlot, error) {
 	if json.Unmarshal(raw["schema"], &schema) != nil {
 		return zero, creationFilesHeld
 	}
-	if schema == snajpagentNewReceiptSchema {
+	if schema == snajpagentNewReceiptSchema || schema == snajpagentPlanReceiptSchema {
 		receipt, err := decodeSnajpagentCreationReceipt(data, s.config.WorkspaceName, s.config.Workspace, slug)
 		if err != nil {
 			return zero, creationFilesHeld

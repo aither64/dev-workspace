@@ -125,6 +125,137 @@ func TestSnajpagentGoalBearingForkReceiptPreservesQualifiedSeed(t *testing.T) {
 	}
 }
 
+func snajpagentPlanFixture() snajpagentCreationReceipt {
+	receipt := snajpagentNewFixture()
+	fork := snajpagentForkFixture().Request.Fork
+	plan := snajpagentPlanRequest{
+		SourceSlug: fork.SourceSlug, SourceReceiptID: fork.SourceReceiptID, SourceReceiptSHA256: strings.Repeat("3", 64),
+		SourceDeletionHistorySHA256: fork.SourceDeletionHistorySHA256, SourceSessionIncarnation: fork.SourceSessionIncarnation,
+		SourceLeadIncarnation: fork.SourceLeadIncarnation, SourceOwner: fork.SourceOwner, SourceSensitive: true,
+		SourceSelection: snajpagentFrontierSelection{
+			HostProvider: "fixture-gateway", Provider: "codex-lb", Model: "gpt-6", Effort: "high", ConfigDigest: fork.SourceConfigDigest,
+		},
+		Selector: strings.Repeat("1", 64), Watermark: fork.Seed.Watermark,
+		TurnID: strings.Repeat("b", 32), ResponseID: strings.Repeat("c", 32), ItemID: strings.Repeat("d", 32),
+		RowID: strings.Repeat("c", 32) + "/2", Text: " Keep the exact answer.\n\n",
+	}
+	plan.TextSHA256 = planDigest(plan.Text)
+	receipt.Schema, receipt.Request.Kind, receipt.Request.Plan = snajpagentPlanReceiptSchema, "plan", &plan
+	input := &receipt.Request.InitialInput
+	input.Text, input.AttachmentIDs = planCreationGoal(plan.SourceSlug, plan.Text), []string{}
+	input.PayloadDigest, input.WireSHA256 = input.digest(), planDigest(input.Text)
+	return receipt
+}
+
+func TestSnajpagentPlanReceiptReopensWithoutSource(t *testing.T) {
+	server := newTestServer(t)
+	receipt := snajpagentPlanFixture()
+	server.config.WorkspaceName = receipt.WorkspaceName
+	receipt.Workspace = server.config.Workspace
+	data, err := receipt.encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(server.creationDirectory(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(server.creationPath(receipt.Request.Slug), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	slot, err := server.readCreationSlot(receipt.Request.Slug)
+	if err != nil || slot.managed == nil || !receipt.sameRequest(*slot.managed) || !bytes.Equal(slot.raw, data) {
+		t.Fatalf("plan slot did not reopen: %v", err)
+	}
+	commitment, err := slot.managed.managedCommitment()
+	input := receipt.Request.InitialInput
+	if err != nil || commitment != planDigest(input.OperationID+input.WireSHA256) {
+		t.Fatalf("plan input commitment = %q, %v", commitment, err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if validateCreationReceiptShape(fields) == nil {
+		t.Fatal("ordinary receipt reader accepted the managed plan")
+	}
+}
+
+func TestSnajpagentPlanReceiptRejectsOtherIntent(t *testing.T) {
+	for _, mutate := range []func(*snajpagentCreationReceipt){
+		func(r *snajpagentCreationReceipt) { r.Schema = snajpagentNewReceiptSchema },
+		func(r *snajpagentCreationReceipt) { r.Request.Fork = snajpagentForkFixture().Request.Fork },
+		func(r *snajpagentCreationReceipt) { r.Request.Plan = nil },
+		func(r *snajpagentCreationReceipt) { r.Request.Sensitive = false },
+		func(r *snajpagentCreationReceipt) { r.Request.InitialInput.WireSHA256 = planDigest("different wire") },
+		func(r *snajpagentCreationReceipt) { r.Request.Plan.Text = strings.TrimSpace(r.Request.Plan.Text) },
+		func(r *snajpagentCreationReceipt) { r.Request.Plan.RowID = strings.Repeat("a", 32) + "/2" },
+	} {
+		receipt := snajpagentPlanFixture()
+		mutate(&receipt)
+		if _, err := receipt.encode(); err == nil {
+			t.Fatal("a different or partial Plan intent encoded")
+		}
+	}
+	receipt := snajpagentPlanFixture()
+	data, err := receipt.encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mutated := range [][]byte{
+		bytes.Replace(data, []byte(`"sourceSensitive":true`), []byte(`"sourceSensitive":null`), 1),
+		bytes.Replace(data, []byte(`"Selectable":false`), []byte(`"Selectable":false,"unchecked":false`), 1),
+	} {
+		if bytes.Equal(data, mutated) {
+			t.Fatal("fixture did not mutate")
+		}
+		if _, err := decodeSnajpagentCreationReceipt(mutated, receipt.WorkspaceName, receipt.Workspace, receipt.Request.Slug); err == nil {
+			t.Fatal("malformed Plan source decoded")
+		}
+	}
+}
+
+func TestSnajpagentPlanPreparationFreezesOriginalTextAndInitialInput(t *testing.T) {
+	receipt := snajpagentPlanFixture()
+	plan := receipt.Request.Plan
+	// The CLI keeps non-ASCII trailing whitespace. Only its strip boundary
+	// applies to the destination text, and the original answer is unchanged.
+	plan.Text = "Use the same full text.\u00a0"
+	plan.TextSHA256 = planDigest(plan.Text)
+	goal := planCreationGoal(plan.SourceSlug, plan.Text)
+	input := preparationInput{
+		Backend: snajpagentNewBackend, Sensitive: true, Plan: plan, RawPrompt: goal,
+		CustomName: "example", Date: "2026-12-11", Provider: "fixture-gateway",
+		Attachments: []string{},
+		Model:       preparationValue{Present: true, Value: "gpt-6"}, Effort: preparationValue{Present: true, Value: "high"},
+	}
+	if wire, ok := managedNewInput(input); !ok || wire != goal {
+		t.Fatal("derived plan input changed at preparation")
+	}
+	managed := managedNewReservation{
+		WorkspaceName: receipt.WorkspaceName, Profile: receipt.Request.Profile, Identity: receipt.Snajpagent,
+		OperationID: receipt.Request.InitialInput.OperationID,
+	}
+	record := sessionPreparation{
+		Workspace: receipt.Workspace, Slug: receipt.Request.Slug, RequestID: receipt.Request.PreparationID,
+		ReceiptID: receipt.ReceiptID, StartedAt: receipt.AcceptedAt, Epoch: receipt.DeletionHistorySHA256,
+		Managed: &managed, Snapshot: &preparationSnapshot{Input: input, Goal: goal},
+	}
+	record.SnapshotDigest = preparationDigest(record.Snapshot)
+	prepared := record.managedReceipt()
+	if err := prepared.validate(record.Managed.WorkspaceName, record.Workspace, record.Slug); err != nil {
+		t.Fatal(err)
+	}
+	if prepared.Schema != snajpagentPlanReceiptSchema || prepared.Request.Plan.Text != plan.Text ||
+		prepared.Request.InitialInput.Text != goal || prepared.Request.InitialInput.WireSHA256 != planDigest(goal) {
+		t.Fatal("preparation lost original source or derived input")
+	}
+	changed := input
+	changed.RawPrompt += " altered"
+	if _, ok := managedNewInput(changed); ok {
+		t.Fatal("plan preparation accepted changed destination text")
+	}
+}
+
 func TestSnajpagentForkIntentReopensOnlyExactSource(t *testing.T) {
 	prior := snajpagentForkFixture()
 	fork := prior.Request.Fork
@@ -270,7 +401,12 @@ func TestSnajpagentNewReceiptReplayPinsFrozenSelections(t *testing.T) {
 }
 
 func TestSnajpagentNewReceiptMatchesExactBoundInput(t *testing.T) {
-	receipt := snajpagentNewFixture()
+	t.Run("New", func(t *testing.T) { testSnajpagentReceiptMatchesExactBoundInput(t, snajpagentNewFixture()) })
+	t.Run("Plan", func(t *testing.T) { testSnajpagentReceiptMatchesExactBoundInput(t, snajpagentPlanFixture()) })
+}
+
+func testSnajpagentReceiptMatchesExactBoundInput(t *testing.T, receipt snajpagentCreationReceipt) {
+	t.Helper()
 	native, generation := strings.Repeat("1", 32), strings.Repeat("2", 32)
 	ref := agentbackend.ConversationRef{
 		Session: agentbackend.SessionRef{Workspace: receipt.Workspace, Slug: receipt.Request.Slug, Incarnation: receipt.Snajpagent.SessionIncarnation},

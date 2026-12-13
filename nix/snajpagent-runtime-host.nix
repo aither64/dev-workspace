@@ -134,6 +134,22 @@ in
             goalField = lib.mkEnableOption "allow reading the complete original objective of a managed goal";
             goalWrite = lib.mkEnableOption "allow edits to the managed goal directory";
             goalPolicy = lib.mkEnableOption "allow authorized operators to manage automatic goal continuation";
+            planSame = lib.mkOption {
+              type = lib.types.bool;
+              default = false;
+              description = ''
+                Allow an authorized operator to approve the latest verified plan in its
+                original managed session. Requires new.gatewayTurns set to "write".
+              '';
+            };
+            planTransfer = lib.mkOption {
+              type = lib.types.bool;
+              default = false;
+              description = ''
+                Allow an authorized operator to approve the latest verified plan in a
+                new managed session. Requires new.gatewayTurns set to "write".
+              '';
+            };
             selectionMenu = lib.mkOption {
               type = lib.types.nullOr (
                 lib.types.submodule {
@@ -221,6 +237,10 @@ in
         message = "Snajpagent attachment recovery, downloads and access to complete goal text require new.gatewayTurns to be set.";
       }
       {
+        assertion = new == null || (!new.planSame && !new.planTransfer) || new.gatewayTurns == "write";
+        message = "Snajpagent plan approval requires new.gatewayTurns to be \"write\".";
+      }
+      {
         assertion = new == null || validSelectionMenu;
         message = "Snajpagent new.selectionMenu requires new.gatewayTurns, the gateway profile first and at least one model and effort per profile.";
       }
@@ -264,6 +284,8 @@ in
         // lib.optionalAttrs new.goalField { goal_field = true; }
         // lib.optionalAttrs new.goalWrite { goal_write = true; }
         // lib.optionalAttrs new.goalPolicy { goal_policy = true; }
+        // lib.optionalAttrs new.planSame { plan_same = true; }
+        // lib.optionalAttrs new.planTransfer { plan_transfer = true; }
         // lib.optionalAttrs (new.selectionMenu != null) {
           selection_menu = {
             initial = new.selectionMenu.initial;

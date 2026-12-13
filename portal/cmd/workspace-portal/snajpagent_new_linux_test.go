@@ -598,6 +598,49 @@ func TestSnajpagentColdPairedServiceComposer(t *testing.T) {
 				t.Fatalf("shared rechecks = audience %d pair %d opens %d", audienceChecks, pairChecks, opens)
 			}
 
+			t.Run("plan approvals require separate write opt-ins", func(t *testing.T) {
+				if services.CheckPlanSame != nil || services.CheckPlanTransfer != nil {
+					t.Fatal("paired authority granted plan approval without an opt-in")
+				}
+				for _, same := range []bool{true, false} {
+					d := *decision
+					d.authority.PlanSame, d.authority.PlanTransfer = same, !same
+					current = d.authority
+					data, err := json.Marshal(current)
+					if err != nil {
+						t.Fatal(err)
+					}
+					decoded, decodeErr := decodeSnajpagentNewAuthority(data)
+					if mode == "read" {
+						if !errors.Is(decodeErr, errSnajpagentNewAuthority) {
+							t.Fatalf("read declaration admitted a plan action: %v", decodeErr)
+						}
+						continue
+					}
+					if decodeErr != nil || decoded != current {
+						t.Fatalf("plan declaration mismatch: %+v, %v", decoded, decodeErr)
+					}
+					d.packagePair.managedSessionV1 = true
+					d.dependencies.readManagedSession = func(string) (bool, error) { return true, nil }
+					qualified, err := d.composePaired(t.Context())
+					if err != nil || (qualified.CheckPlanSame != nil) != same || (qualified.CheckPlanTransfer != nil) == same {
+						t.Fatalf("plan approval composition: %+v, %v", qualified, err)
+					}
+					check := qualified.CheckPlanSame
+					if !same {
+						check = qualified.CheckPlanTransfer
+					}
+					if err := check(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+					current = authority
+					if err := check(t.Context()); !errors.Is(err, errSnajpagentNewAuthority) {
+						t.Fatalf("plan grant survived declaration replacement: %v", err)
+					}
+				}
+				current = authority
+			})
+
 			t.Run("independent extended permissions require the common package", func(t *testing.T) {
 				if services.CheckAttachmentUpload != nil || services.CheckAttachmentRecovery != nil || services.CheckAttachmentDownload != nil {
 					t.Fatal("ordinary paired authority granted attachments")

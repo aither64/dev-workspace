@@ -54,6 +54,18 @@ let
     gatewayTurns = "write";
     forkTransfer = true;
   };
+  withPlanSame = evaluateNew {
+    gatewayTurns = "write";
+    planSame = true;
+  };
+  withPlanTransfer = evaluateNew {
+    gatewayTurns = "write";
+    planTransfer = true;
+  };
+  invalidPlan = flag: evaluateNew {
+    gatewayTurns = "read";
+    ${flag} = true;
+  };
   selectionMenu = {
     initial = {
       provider = newOptions.gatewayProvider;
@@ -154,6 +166,14 @@ assert authorityMatches withLegacyAndNullTurns schema2;
 assert authorityMatches withReadTurns (schema3 "read");
 assert authorityMatches withWriteTurns (schema3 "write");
 assert authorityMatches withForkTransfer ((schema3 "write") // { fork_transfer = true; });
+assert authorityMatches withPlanSame ((schema3 "write") // { plan_same = true; });
+assert authorityMatches withPlanTransfer ((schema3 "write") // { plan_transfer = true; });
+assert builtins.all (
+  flag:
+  builtins.any (
+    item: !item.assertion && item.message == "Snajpagent plan approval requires new.gatewayTurns to be \"write\"."
+  ) (invalidPlan flag).assertions
+) [ "planSame" "planTransfer" ];
 assert authorityMatches withSelectableTurns ((schema3 "write") // { selection_menu = selectionMenu; });
 assert builtins.all (
   config:
