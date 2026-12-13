@@ -35,16 +35,30 @@ func (s Store) LoadRetainedEntry(ref agentbackend.ConversationRef, name string) 
 // Settled contains the native claims and idle boundary of a confirmed Stop.
 // The zero value from ReadSettled denotes proved absence in the held scope.
 type Settled struct {
-	PauseID, CancelID string
-	FinalIdle         Bound
-	GoalSetRevision   uint64
+	OperationID, PauseID, CancelID string
+	FinalIdle                      Bound
+	GoalSetRevision                uint64
 }
 
 // ReadSettled checks the one canonical Stop slot while the caller excludes
 // writers for target. The caller must independently verify the same idle cut
 // and goal revision on the original live owner before relying on the result.
 func (s Store) ReadSettled(target Target) (Settled, error) {
-	var zero Settled
+	intent, err := s.ReadCurrent(target)
+	if errors.Is(err, os.ErrNotExist) {
+		return Settled{}, nil
+	}
+	if err != nil || !intent.settled() || s.confirm(target.Execution.Conversation) != nil {
+		return Settled{}, ErrHeld
+	}
+	return Settled{OperationID: intent.OperationID, PauseID: intent.PauseID, CancelID: intent.CancelID, FinalIdle: intent.FinalIdle,
+		GoalSetRevision: intent.Pause.Receipt.GoalSetRevision}, nil
+}
+
+// ReadCurrent verifies the active slot and refuses unfinished rollover. The
+// caller owns destination exclusion and supplies the exact current target.
+func (s Store) ReadCurrent(target Target) (Intent, error) {
+	var zero Intent
 	if !target.valid() {
 		return zero, ErrHeld
 	}
@@ -73,7 +87,7 @@ func (s Store) ReadSettled(target Target) (Settled, error) {
 	for _, name := range strings.Split(relative, "/") {
 		fd, err := unix.Openat(int(directory.Fd()), name, flags, 0)
 		if errors.Is(err, os.ErrNotExist) {
-			return zero, nil
+			return zero, os.ErrNotExist
 		}
 		if err != nil {
 			return zero, ErrHeld
@@ -85,19 +99,32 @@ func (s Store) ReadSettled(target Target) (Settled, error) {
 		}
 	}
 
-	names, err := directory.Readdirnames(2)
+	names, err := directory.Readdirnames(3)
 	if len(names) == 0 && errors.Is(err, io.EOF) {
-		return zero, nil
+		return zero, os.ErrNotExist
 	}
-	if len(names) != 1 || err != nil {
+	if len(names) > 2 || err != nil && !errors.Is(err, io.EOF) {
 		return zero, ErrHeld
 	}
-	intent, err := s.LoadRetainedEntry(ref, names[0])
-	if err != nil || intent.Target != target || !intent.settled() || s.confirm(ref) != nil {
+	active, err := s.path(ref)
+	if err != nil {
 		return zero, ErrHeld
 	}
-	return Settled{PauseID: intent.PauseID, CancelID: intent.CancelID, FinalIdle: intent.FinalIdle,
-		GoalSetRevision: intent.Pause.Receipt.GoalSetRevision}, nil
+	found := false
+	for _, name := range names {
+		switch name {
+		case filepath.Base(active):
+			found = true
+		case filepath.Base(stopRetiredPath(active)):
+		default:
+			return zero, ErrHeld
+		}
+	}
+	intent, err := s.Load(ref)
+	if !found || err != nil || intent.Target != target || s.checkUnfinishedRollover(intent) != nil {
+		return zero, ErrHeld
+	}
+	return intent, nil
 }
 
 func (i Intent) settled() bool {

@@ -63,7 +63,7 @@ type Outcome struct {
 // Stop admits or joins a Stop under the execution fence. It may claim an
 // unissued step. An issued step can only be resolved by its original receipt.
 func (c Coordinator) Stop(ctx context.Context, target Target) (Outcome, error) {
-	return c.run(ctx, target, "")
+	return c.run(ctx, target, "", nil, false, false)
 }
 
 // Reconcile joins the exact retained intent. It observes and looks up issued
@@ -72,7 +72,30 @@ func (c Coordinator) Reconcile(ctx context.Context, target Target, operationID s
 	if !lowerHex(operationID, 32) {
 		return Outcome{}, ErrConflict
 	}
-	return c.run(ctx, target, operationID)
+	return c.run(ctx, target, operationID, nil, false, false)
+}
+
+// Selected starts an explicitly authorized Stop. The selector is checked
+// against the coordinator's own observation and the exact prior slot.
+type Selected struct {
+	OperationID string
+	Authorize   func(context.Context, *Intent, sessionview.State) error
+}
+
+func (c Coordinator) StartSelected(ctx context.Context, target Target, selection Selected) (Outcome, error) {
+	if !lowerHex(selection.OperationID, 32) || selection.Authorize == nil {
+		return Outcome{}, ErrConflict
+	}
+	return c.run(ctx, target, "", &selection, false, false)
+}
+
+// ReconcileSelected recovers only the named browser Stop. A settled
+// operation is immutable and must still match its original idle cut.
+func (c Coordinator) ReconcileSelected(ctx context.Context, target Target, operationID string, continueUnissued bool) (Outcome, error) {
+	if !lowerHex(operationID, 32) {
+		return Outcome{}, ErrConflict
+	}
+	return c.run(ctx, target, operationID, nil, true, continueUnissued)
 }
 
 type attempt struct {
@@ -80,7 +103,7 @@ type attempt struct {
 	intent      Intent
 }
 
-func (c Coordinator) run(ctx context.Context, target Target, operationID string) (Outcome, error) {
+func (c Coordinator) run(ctx context.Context, target Target, operationID string, selection *Selected, exactReplay, continueUnissued bool) (Outcome, error) {
 	if !target.valid() || c.Lock == nil || c.Admit == nil || c.Observe == nil || c.Acquire == nil ||
 		c.LookupPause == nil || c.LookupCancel == nil || c.VerifyChain == nil || c.ReadTerminal == nil {
 		return Outcome{}, ErrConflict
@@ -99,7 +122,21 @@ func (c Coordinator) run(ctx context.Context, target Target, operationID string)
 	}
 	defer unlock()
 	saved, err := c.Store.Load(ref)
+	if selection != nil || exactReplay {
+		saved, err = c.Store.ReadCurrent(target)
+	}
 	switch {
+	case err == nil && selection != nil:
+		if !saved.settled() || selection.OperationID == saved.OperationID || c.Store.confirm(ref) != nil {
+			return Outcome{}, ErrHeld
+		}
+		prior := saved
+		var problem Problem
+		saved, problem, err = c.start(ctx, target, selection, &prior)
+		if err != nil {
+			return Outcome{saved.OperationID, backend.StopResult{PauseError: string(PauseUnproved),
+				ReconcileError: string(problem)}}, err
+		}
 	case err == nil:
 		if (operationID != "" && operationID != saved.OperationID) || saved.Target != target {
 			result := saved.result()
@@ -111,13 +148,27 @@ func (c Coordinator) run(ctx context.Context, target Target, operationID string)
 		}
 	case errors.Is(err, os.ErrNotExist) && operationID == "":
 		var problem Problem
-		saved, problem, err = c.start(ctx, target)
+		saved, problem, err = c.start(ctx, target, selection, nil)
 		if err != nil {
 			return Outcome{saved.OperationID, backend.StopResult{PauseError: string(PauseUnproved),
 				ReconcileError: string(problem)}}, err
 		}
 	default:
 		return Outcome{}, err
+	}
+	if exactReplay && saved.settled() {
+		// Replay checks the original completed cut without updating its
+		// evidence or inspecting the outcome of a newer turn.
+		if err := c.Admit(ctx, target); err != nil {
+			return Outcome{}, err
+		}
+		state, err := c.Observe(ctx, target)
+		bound, valid := target.observation(state)
+		if err != nil || !valid || state.Active || state.ActiveGoals.ActiveGoalCount != 0 ||
+			bound != saved.FinalIdle || state.ActiveGoals.GoalSetRevision != saved.Pause.Receipt.GoalSetRevision {
+			return Outcome{}, errors.Join(ErrHeld, err)
+		}
+		return Outcome{OperationID: saved.OperationID, Result: saved.result()}, ctx.Err()
 	}
 	a := attempt{coordinator: c, intent: saved}
 	if err := c.Admit(ctx, target); err != nil {
@@ -126,7 +177,7 @@ func (c Coordinator) run(ctx context.Context, target Target, operationID string)
 		}
 		return Outcome{a.intent.OperationID, a.intent.result()}, err
 	}
-	if err := a.advance(ctx, operationID == ""); err != nil {
+	if err := a.advance(ctx, operationID == "" || continueUnissued); err != nil {
 		return withStorageError(a.intent, err)
 	}
 	outcome := Outcome{a.intent.OperationID, a.intent.result()}
@@ -146,7 +197,7 @@ func withStorageError(saved Intent, err error) (Outcome, error) {
 	return Outcome{saved.OperationID, result}, err
 }
 
-func (c Coordinator) start(ctx context.Context, target Target) (Intent, Problem, error) {
+func (c Coordinator) start(ctx context.Context, target Target, selection *Selected, prior *Intent) (Intent, Problem, error) {
 	var zero Intent
 	if err := c.Admit(ctx, target); err != nil {
 		return zero, AuthorityChanged, err
@@ -159,6 +210,24 @@ func (c Coordinator) start(ctx context.Context, target Target) (Intent, Problem,
 	if !valid {
 		return zero, IdleUnproved, ErrConflict
 	}
+	if selection != nil {
+		if state.ActiveTurnID == "" && state.ActiveGoals.ActiveGoalCount == 0 {
+			return zero, IdleUnproved, ErrHeld
+		}
+		if err := selection.Authorize(ctx, prior, state); err != nil {
+			return zero, AuthorityChanged, err
+		}
+		if prior != nil {
+			laterTurn := state.ActiveTurnID != "" && state.ActiveTurnID != prior.Goals.TurnID
+			laterGoals := state.ActiveGoals.ActiveGoalCount != 0 && state.ActiveGoals.GoalSetRevision > prior.FinalIdle.Sequence
+			if bound.Sequence <= prior.FinalIdle.Sequence || bound.End <= prior.FinalIdle.End || !laterTurn && !laterGoals {
+				return zero, IdleUnproved, ErrHeld
+			}
+			if err := c.VerifyChain(ctx, target, prior.FinalIdle, bound); err != nil {
+				return zero, IdleUnproved, err
+			}
+		}
+	}
 	var ids [48]byte
 	if _, err := rand.Read(ids[:]); err != nil {
 		return zero, StorageUnproved, err
@@ -167,6 +236,12 @@ func (c Coordinator) start(ctx context.Context, target Target) (Intent, Problem,
 		OperationID: hex.EncodeToString(ids[:16]), PauseID: hex.EncodeToString(ids[16:32]),
 		CancelID: hex.EncodeToString(ids[32:]), Pause: PauseStage{Stage: Unissued},
 		Cancel: CancelStage{Stage: Unissued}}
+	if selection != nil {
+		intent.OperationID = selection.OperationID
+		if exists, err := c.Store.RetiredOperation(target, intent.OperationID); exists || err != nil {
+			return zero, StorageUnproved, ErrConflict
+		}
+	}
 	if c.Preflight != nil {
 		if intent.PauseID == intent.CancelID {
 			return zero, StorageUnproved, ErrConflict
@@ -181,7 +256,12 @@ func (c Coordinator) start(ctx context.Context, target Target) (Intent, Problem,
 	if err := ctx.Err(); err != nil {
 		return zero, AuthorityChanged, err
 	}
-	if err := c.Store.save(nil, intent); err != nil {
+	if prior == nil {
+		err = c.Store.save(nil, intent)
+	} else {
+		err = c.Store.rollover(*prior, intent)
+	}
+	if err != nil {
 		return intent, StorageUnproved, err
 	}
 	return intent, "", nil

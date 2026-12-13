@@ -22,7 +22,7 @@ type snajpagentFrontierSelection struct {
 }
 
 func snajpagentSendFrontier(key [32]byte, grant *snajpagentHistoryGrant, owner ownerlaunch.Owner, pinned snajpagentPinnedHistory,
-	selection snajpagentFrontierSelection, state sessionview.State) string {
+	selection snajpagentFrontierSelection, state sessionview.State, stopOperation string) string {
 	snapshot := pinned.snapshot
 	bound := history.Watermark{Sequence: snapshot.Sequence, End: snapshot.End, SHA256: snapshot.SHA256}
 	identity := sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID}
@@ -40,6 +40,7 @@ func snajpagentSendFrontier(key [32]byte, grant *snajpagentHistoryGrant, owner o
 	}
 	data, err := json.Marshal(struct {
 		Grant, Policy, Receipt, Epoch string
+		StopOperation                 string
 		Scope                         SnajpagentReceiptScope
 		Owner                         ownerlaunch.Owner
 		Directory, Journal            ownerlaunch.JournalFileID
@@ -48,14 +49,14 @@ func snajpagentSendFrontier(key [32]byte, grant *snajpagentHistoryGrant, owner o
 		GoalPolicy                    *sessionview.ManagedGoalPolicy `json:",omitempty"`
 	}{
 		Grant: grant.scope, Policy: grant.policyRevision, Receipt: grant.audience.receiptSHA256,
-		Epoch: grant.audience.deletionEpoch, Scope: grant.audience.receipt, Owner: owner,
+		Epoch: grant.audience.deletionEpoch, StopOperation: stopOperation, Scope: grant.audience.receipt, Owner: owner,
 		Directory: snapshot.Directory, Journal: snapshot.Journal, Bound: bound, Selection: selection, GoalPolicy: policy,
 	})
 	if err != nil {
 		return ""
 	}
 	mac := hmac.New(sha256.New, key[:])
-	_, _ = mac.Write([]byte("dev-workspace/snajpagent/send-frontier-v1\x00"))
+	_, _ = mac.Write([]byte("dev-workspace/snajpagent/send-frontier-v2\x00"))
 	_, _ = mac.Write(data)
 	return hex.EncodeToString(mac.Sum(nil))
 }

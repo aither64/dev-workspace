@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 
+	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
@@ -48,7 +49,6 @@ type snajpagentDirectLive struct {
 	ready       func(context.Context) error
 	recheck     func(context.Context) error
 	checkAction func(context.Context) error
-	stop        stop.Settled
 }
 
 // Only a denial from the independent Send grant can leave a newly observed
@@ -116,7 +116,11 @@ func openSnajpagentDirectLive(ctx context.Context, intent *snajpagentDirectInten
 	if intent.Frontier == (sessionview.DirectWatermark{}) {
 		intent.Frontier = sessionview.DirectWatermark{Sequence: pin.snapshot.Sequence, End: pin.snapshot.End, SHA256: pin.snapshot.SHA256}
 	}
-	if !snajpagentDirectIdle(pin.initial, intent.Frontier, id) || !matchesSnajpagentDirectStop(pin.initial, issue.stop) {
+	if !snajpagentDirectIdle(pin.initial, intent.Frontier, id) ||
+		!verifySnajpagentStopContinuation(ctx, issue.stop, stop.Target{
+			Execution:    agentbackend.ExecutionHandle{Conversation: intent.Recipient, Generation: lead.Owner.InstanceID},
+			OriginalRoot: lead.Owner.SessionID, BindingRevision: lead.Binding.Revision, Owner: lead.Owner,
+		}, pin.snapshot, group, pin.initial, read) {
 		return zero, errSnajpagentDirectBeforeEffect
 	}
 	intent.ProtectedDirectRevision = pin.initial.ProtectedDirectRevision
@@ -183,7 +187,7 @@ func openSnajpagentDirectLive(ctx context.Context, intent *snajpagentDirectInten
 	}
 	keep = true
 	return snajpagentDirectLive{client: client, controller: controller, pin: pin,
-		ready: ready, recheck: recheck, checkAction: checkAction, stop: issue.stop}, nil
+		ready: ready, recheck: recheck, checkAction: checkAction}, nil
 }
 
 func (l snajpagentDirectLive) close() {
@@ -202,7 +206,7 @@ func (l snajpagentDirectLive) admit(ctx context.Context, request sessionview.Dir
 	initial := l.pin.initial
 	if err != nil || !snajpagentDirectIdle(state, request.Watermark, request.Owner) ||
 		state.GoalPolicy != initial.GoalPolicy ||
-		!matchesSnajpagentDirectStop(state, l.stop) || state.ProtectedDirectRevision != request.ProtectedDirectRevision ||
+		state.ActiveGoals.GoalSetRevision != initial.ActiveGoals.GoalSetRevision || state.ProtectedDirectRevision != request.ProtectedDirectRevision ||
 		state.Provider != initial.Provider || state.Model != initial.Model || state.Effort != initial.Effort {
 		return errors.Join(sessionlaunch.ErrHeld, err)
 	}
@@ -226,6 +230,51 @@ func matchesSnajpagentDirectStop(state sessionview.State, settled stop.Settled) 
 	bound := stop.Bound{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}
 	return settled == (stop.Settled{}) ||
 		settled.FinalIdle == bound && settled.GoalSetRevision == state.ActiveGoals.GoalSetRevision
+}
+
+// A later idle cut needs the original owner's bounded journal proof. The
+// caller already owns destination exclusion and keeps the selected pin.
+func verifySnajpagentStopContinuation(ctx context.Context, settled stop.Settled, target stop.Target,
+	snapshot ownerlaunch.JournalSnapshot, group string, state sessionview.State, read func(context.Context) error,
+) bool {
+	if matchesSnajpagentDirectStop(state, settled) {
+		return true
+	}
+	bound := stop.Bound{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}
+	if state.Active || bound.Sequence <= settled.FinalIdle.Sequence || bound.End <= settled.FinalIdle.End ||
+		snapshot.Owner != target.Owner || snapshot.Sequence != bound.Sequence ||
+		snapshot.End != bound.End || snapshot.SHA256 != bound.SHA256 {
+		return false
+	}
+	reader := stop.EvidenceReader{
+		Admit: func(ctx context.Context, want stop.Target) (stop.EvidenceSource, error) {
+			if want != target || read(ctx) != nil {
+				return stop.EvidenceSource{}, stop.ErrHeld
+			}
+			dir, journal, live, recheck, err := ownerlaunch.OpenStopJournal(ctx, snapshot.Dotdir, snapshot.Executable, target.Owner, group)
+			source := stop.EvidenceSource{Target: target, Dotdir: snapshot.Dotdir, Executable: snapshot.Executable,
+				Directory: dir, Journal: journal, Live: &live}
+			if err != nil || recheck == nil || !snajpagentDirectIdle(live, sessionview.DirectWatermark(bound), state.ActiveGoals.Owner) ||
+				live.ActiveGoals.GoalSetRevision != state.ActiveGoals.GoalSetRevision || live.ProtectedDirectRevision != state.ProtectedDirectRevision ||
+				live.Provider != state.Provider || live.Model != state.Model || live.Effort != state.Effort {
+				return source, stop.ErrHeld
+			}
+			source.Recheck = func(ctx context.Context) error {
+				if err := recheck(ctx); err != nil {
+					return err
+				}
+				return read(ctx)
+			}
+			return source, nil
+		},
+		VerifyHelper: func(ctx context.Context, executable string) error {
+			if executable != snapshot.Executable {
+				return stop.ErrHeld
+			}
+			return read(ctx)
+		},
+	}
+	return reader.VerifyChain(ctx, target, settled.FinalIdle, bound) == nil
 }
 
 func snajpagentDirectIdle(state sessionview.State, frontier sessionview.DirectWatermark, owner sessionview.Identity) bool {

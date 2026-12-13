@@ -44,6 +44,11 @@ func (s Store) Load(ref agentbackend.ConversationRef) (Intent, error) {
 	if err := privateDirectory(filepath.Dir(path)); err != nil {
 		return intent, err
 	}
+	return loadStopRecord(path, ref)
+}
+
+func loadStopRecord(path string, ref agentbackend.ConversationRef) (Intent, error) {
+	var intent Intent
 	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NONBLOCK|unix.O_NOFOLLOW, 0)
 	if err != nil {
 		return intent, err
@@ -91,6 +96,10 @@ func (s Store) confirm(ref agentbackend.ConversationRef) error {
 // Save compares the full previous value while the caller owns the injected
 // execution lock. First publication cannot replace an outstanding hold.
 func (s Store) save(before *Intent, next Intent) error {
+	return s.saveIntent(before, next, false)
+}
+
+func (s Store) saveIntent(before *Intent, next Intent, rollover bool) error {
 	if !next.valid() {
 		return ErrConflict
 	}
@@ -107,7 +116,7 @@ func (s Store) save(before *Intent, next Intent) error {
 			}
 			return err
 		}
-	} else if err != nil || prior != *before || next.OperationID != prior.OperationID || next.Target != prior.Target {
+	} else if err != nil || prior != *before || (!rollover && next.OperationID != prior.OperationID) || next.Target != prior.Target {
 		return ErrConflict
 	}
 	dir := filepath.Dir(path)

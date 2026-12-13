@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1085,6 +1086,50 @@ func TestSnajpagentStopAbortsEvidenceChildAndReleasesLocks(t *testing.T) {
 	destination()
 }
 
+func TestProtectedSendFrontierChangesAtEqualStopWatermark(t *testing.T) {
+	f := newProtectedDirectHTTPFixture(t, true)
+	scope := f.directLanding(t)
+	before := f.newestFrontier(t, scope)
+	ref, owner := f.audience.handle.Conversation, f.host.owner
+	store := stop.Store{Root: f.server.config.UserStateRoot}
+	dir, err := store.RetainedDirectory(ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := writeDeliveryClaimStop(t, deliveryClaimFixture{server: f.server, stopDir: dir,
+		claim: snajpagentDeliveryClaim{Recipient: ref, Owner: owner}}, true)
+	saved, err := store.Load(ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A no-op Stop can settle at exactly the W the browser had selected.
+	bound := stop.Bound(f.directFixture(directHTTPText).intent.Frontier)
+	saved.Initial, saved.FinalIdle, saved.Pause.Receipt.Watermark = bound, bound, bound
+	data, err := json.Marshal(saved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	after := f.newestFrontier(t, scope)
+	if before == after {
+		t.Fatal("Stop at the same journal boundary retained the old Send frontier")
+	}
+	refused := f.post(t, scope, before, fmt.Sprintf(`{"message":%q,"clientUserMessageId":%q}`, directHTTPText,
+		"00000000-0000-4000-8000-000000000057"), nil, nil)
+	if refused.Code != http.StatusServiceUnavailable || f.pins.Load() != 1 || f.connects.Load() != 0 ||
+		!strings.Contains(refused.Body.String(), `"code":"message_not_sent"`) {
+		t.Fatalf("pre-Stop Send selection reached control or had unknown effect: %d %s", refused.Code, refused.Body)
+	}
+	if current, err := store.Load(ref); err != nil || current != saved {
+		t.Fatalf("Send frontier modified the original settled Stop: %+v, %v", current, err)
+	}
+}
+
 func TestSnajpagentStopAdmitsOnlyExactExplicitFollowup(t *testing.T) {
 	f := newStopJoinFixture(t)
 	ctx := t.Context()
@@ -1117,7 +1162,7 @@ func TestSnajpagentStopAdmitsOnlyExactExplicitFollowup(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		want := stop.Settled{PauseID: saved.PauseID, CancelID: saved.CancelID, FinalIdle: saved.FinalIdle,
+		want := stop.Settled{OperationID: saved.OperationID, PauseID: saved.PauseID, CancelID: saved.CancelID, FinalIdle: saved.FinalIdle,
 			GoalSetRevision: saved.Pause.Receipt.GoalSetRevision}
 		if settled != want {
 			t.Fatalf("follow-up was not bound to retained Stop: %+v", settled)

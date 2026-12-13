@@ -29,6 +29,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/stop"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	"golang.org/x/sys/unix"
 )
@@ -213,6 +214,9 @@ func (s *Server) resolveSnajpagentHistory(ctx context.Context, request conversat
 	}
 	if request.Operation == "message" && request.Method == http.MethodPost && request.Mutation && s.snajpagentProtectedDirect() {
 		return s.resolveSnajpagentWebDirect(ctx, slug)
+	}
+	if request.Operation == "activity" && request.Method == http.MethodGet && !request.Mutation && s.snajpagentSelectedStop() {
+		return s.resolveSnajpagentStopActivity(ctx, slug)
 	}
 	if request.Operation == "interrupt" && request.Method == http.MethodPost && request.Mutation && runtime.services.protected != nil {
 		return s.resolveSnajpagentWebStop(ctx, slug)
@@ -857,6 +861,7 @@ func (s *Server) dispatchSnajpagentHistory(w http.ResponseWriter, req *http.Requ
 	message := req.Method == http.MethodPost && operation == "message"
 	send := message && s.snajpagentProtectedDirect()
 	stop := req.Method == http.MethodPost && operation == "interrupt"
+	activity := req.Method == http.MethodGet && operation == "activity" && req.URL.RawQuery == "" && s.snajpagentSelectedStop()
 	if stop && !managed {
 		runtime := s.snajpagentHistoryIssuer()
 		if runtime == nil {
@@ -888,7 +893,7 @@ func (s *Server) dispatchSnajpagentHistory(w http.ResponseWriter, req *http.Requ
 	if handler == nil || s.snajpagentHistory.services.protected == nil ||
 		len(values) != 1 || member != "" || req.URL.ForceQuery ||
 		req.URL.EscapedPath() != "/codex/conversations/"+slug+"/"+operation ||
-		(!send && !stop && !provider && !goalRead && !goalWrite && !goalPolicy &&
+		(!send && !stop && !provider && !activity && !goalRead && !goalWrite && !goalPolicy &&
 			(operation != "thread/page" || req.Method != http.MethodGet ||
 				req.URL.RawQuery != "" && !s.snajpagentProtectedPaging())) {
 		refuseSnajpagentHTTP(w, req, http.NotFound)
@@ -965,10 +970,12 @@ type snajpagentWebDirectRetryKey struct{}
 
 func (s *Server) stageSnajpagentWebStop(w http.ResponseWriter, req *http.Request) bool {
 	origins := req.Header.Values("Origin")
+	frontier := req.Header.Values(snajpagentStopFrontierHeader)
 	transport := newSnajpagentHistoryTransport(w)
 	if !s.snajpagentCanonicalHost(req) || len(origins) != 1 || origins[0] != s.config.BaseURL ||
 		req.URL.RawQuery != "" || !snajpagentPrivateHTTP1(req) || len(req.TransferEncoding) != 0 ||
-		req.Body == nil || req.ContentLength <= 0 || transport == nil {
+		req.Body == nil || req.ContentLength <= 0 || transport == nil ||
+		s.snajpagentSelectedStop() && (len(frontier) != 1 || !snajpagentNativeID.MatchString(frontier[0])) {
 		refuseSnajpagentHTTP(w, req, http.NotFound)
 		return false
 	}
@@ -979,7 +986,11 @@ func (s *Server) stageSnajpagentWebStop(w http.ResponseWriter, req *http.Request
 		})
 		return false
 	}
-	*req = *req.WithContext(context.WithValue(req.Context(), snajpagentWebStopKey{}, true))
+	ctx := context.WithValue(req.Context(), snajpagentWebStopKey{}, true)
+	if s.snajpagentSelectedStop() {
+		ctx = context.WithValue(ctx, snajpagentStopSelectorKey{}, frontier[0])
+	}
+	*req = *req.WithContext(ctx)
 	return true
 }
 
@@ -1067,6 +1078,7 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 	data := pageData{
 		ProtectedLead: true, ProtectedPaging: s.snajpagentProtectedPaging(), ProtectedDirectKey: directKey,
 		ProtectedTurns:       s.snajpagentProtectedPaging() && runtime.services.protected.turns,
+		ProtectedStop:        s.snajpagentSelectedStop(),
 		ProtectedSend:        directKey != "" && runtime.services.protected.admitSend != nil,
 		ProtectedAttachments: directKey != "" && allowAttachments,
 		ProtectedResources:        grant.resources != nil && lead.custody.Spec.Worker.ManagedNewV1 != "",
@@ -1837,7 +1849,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 	stopServer := context.AfterFunc(s.operationContext, cancel)
 	stopGrant := context.AfterFunc(grant.ctx, cancel)
 	var lead *snajpagentHistoryLead
-	var unpin, unlockPublication func()
+	var unpin, unlockPublication, unlockDestination func()
 	var retire bool
 	var withdrawThrough uint64
 	mounted := runtime.services.protected.checkPair != nil
@@ -1848,6 +1860,9 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		defer func() {
 			if unlockPublication != nil {
 				unlockPublication()
+			}
+			if unlockDestination != nil {
+				unlockDestination()
 			}
 			if unpin != nil {
 				unpin()
@@ -1929,6 +1944,32 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 			s.snajpagentHistoryAttachments(ctx, grant, lead, annotated.rows, page)
 		}
 
+		var stopCut stop.Settled
+		stopTarget := stop.Target{
+			Execution: audience.handle, OriginalRoot: custody.Owner.SessionID, BindingRevision: custody.Binding.Revision, Owner: custody.Owner,
+		}
+		sendEligible := paging && newest && custody.Spec.Worker.ManagedNewV1 != "" && pinned.observe != nil && services.admitSend != nil
+		if sendEligible && services.direct != nil {
+			store := stop.Store{Root: scope.UserStateRoot}
+			directory, err := store.RetainedDirectory(ref)
+			sendEligible = err == nil
+			// A conversation that has never been stopped needs no mutation
+			// lock files. Send itself checks the slot under destination EX
+			// and refuses this selection if a Stop was installed in between.
+			if sendEligible && !emptySnajpagentClaimDirectory(scope.UserStateRoot, directory) {
+				wait, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+				unlock, err := s.lockSnajpagentDeliveryDestination(wait, ref)
+				cancel()
+				if err != nil {
+					sendEligible = false
+				} else {
+					unlockDestination = unlock
+					stopCut, err = store.ReadSettled(stopTarget)
+					sendEligible = err == nil
+				}
+			}
+		}
+
 		runtime.publication.RLock()
 		publish := false
 		defer func() {
@@ -1953,7 +1994,6 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		}
 		var state sessionview.State
 		selection := lead.selection
-		sendEligible := paging && newest && custody.Spec.Worker.ManagedNewV1 != "" && pinned.observe != nil && services.admitSend != nil
 		if sendEligible && services.selectionMenu != nil && s.bindSnajpagentSelectionLaunch(ctx, lead) != nil {
 			sendEligible = false
 		}
@@ -1979,8 +2019,12 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		var frontier string
 		if sendEligible && (services.direct == nil || s.installedTeams != nil && !s.installedTeams.Managed) &&
 			services.admitSend(ctx, scope, custody, selection) == nil &&
-			s.checkSnajpagentEffectiveGoalPolicy(ctx, lead, state) == nil {
-			frontier = snajpagentSendFrontier(runtime.key, grant, custody.Owner, pinned, selection, state)
+			s.checkSnajpagentEffectiveGoalPolicy(ctx, lead, state) == nil &&
+			verifySnajpagentStopContinuation(ctx, stopCut, stopTarget, pinned.snapshot, group, state, func(ctx context.Context) error {
+				_, err := lead.admit(ctx, scope)
+				return err
+			}) {
+			frontier = snajpagentSendFrontier(runtime.key, grant, custody.Owner, pinned, selection, state, stopCut.OperationID)
 		}
 		// Send admission may block independently. Re-read the exact protected
 		// lead and installed pair after it, then bind the response while the

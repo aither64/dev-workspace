@@ -2,13 +2,12 @@ package web
 
 import (
 	"context"
+	"crypto/hmac"
 	"errors"
-	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
-	"strings"
 	"time"
 
 	"github.com/aither64/codex-web/conversation"
@@ -25,29 +24,32 @@ import (
 )
 
 type snajpagentWebStop struct {
-	server         *Server
-	runtime        *snajpagentHistoryRuntime
-	grant          *snajpagentHistoryGrant
-	lead           *snajpagentHistoryLead
-	transport      *snajpagentHistoryTransport
-	transition     *os.File
-	store          *inputdelivery.ManagedStore
-	provision      inputdelivery.ManagedProvisionScope
-	identity       backend.Identity
-	target         stop.Target
-	operationID    string
-	ctx            context.Context
-	cancel         context.CancelFunc
-	actionCtx      context.Context
-	actionCancel   context.CancelFunc
-	recoveryCtx    context.Context
-	recoveryCancel context.CancelFunc
-	release        func()
-	group          string
-	held           bool
-	publishing     bool
-	retire         bool
-	withdraw       uint64
+	server           *Server
+	runtime          *snajpagentHistoryRuntime
+	grant            *snajpagentHistoryGrant
+	lead             *snajpagentHistoryLead
+	transport        *snajpagentHistoryTransport
+	transition       *os.File
+	store            *inputdelivery.ManagedStore
+	provision        inputdelivery.ManagedProvisionScope
+	identity         backend.Identity
+	target           stop.Target
+	operationID      string
+	selector         string
+	continueUnissued bool
+	predecessor      *stop.Intent
+	ctx              context.Context
+	cancel           context.CancelFunc
+	actionCtx        context.Context
+	actionCancel     context.CancelFunc
+	recoveryCtx      context.Context
+	recoveryCancel   context.CancelFunc
+	release          func()
+	group            string
+	held             bool
+	publishing       bool
+	retire           bool
+	withdraw         uint64
 }
 
 func (s *Server) resolveSnajpagentWebStop(ctx context.Context, slug string) (target conversation.BackendTarget, err error) {
@@ -138,11 +140,28 @@ func (s *Server) resolveSnajpagentWebStop(ctx context.Context, slug string) (tar
 		Directory: op.lead.custody.Spec.Worker.WorkingDirectory, Generation: grant.audience.handle.Generation}
 	op.target = stop.Target{Execution: grant.audience.handle, OriginalRoot: op.lead.custody.Owner.SessionID,
 		BindingRevision: op.lead.binding.Revision, Owner: op.lead.custody.Owner}
-	intent, loadErr := loadSnajpagentStopIntent(scope.UserStateRoot, op.target)
+	op.selector, _ = ctx.Value(snajpagentStopSelectorKey{}).(string)
+	store := stop.Store{Root: scope.UserStateRoot}
+	intent, loadErr := store.ReadCurrent(op.target)
 	switch {
-	case loadErr == nil:
+	case loadErr == nil && (op.selector == "" || op.selector == intent.OperationID):
 		op.operationID = intent.OperationID
 		if op.checkAdmission(ctx, true) != nil {
+			return target, sessionlaunch.ErrHeld
+		}
+		if op.selector != "" && intent.FinalIdle == (stop.Bound{}) &&
+			(intent.Pause.Stage == stop.Unissued || intent.Cancel.Stage == stop.Unissued) {
+			op.continueUnissued = op.checkAdmission(ctx, false) == nil
+		}
+	case loadErr == nil:
+		if _, err := store.ReadSettled(op.target); err != nil {
+			return target, sessionlaunch.ErrHeld
+		}
+		if retired, err := store.RetiredOperation(op.target, op.selector); retired || err != nil {
+			return target, sessionlaunch.ErrHeld
+		}
+		op.predecessor = &intent
+		if op.checkAdmission(ctx, false) != nil {
 			return target, sessionlaunch.ErrHeld
 		}
 	case errors.Is(loadErr, os.ErrNotExist):
@@ -227,7 +246,7 @@ func (op *snajpagentWebStop) checkAdmission(ctx context.Context, recovery bool) 
 		cancel = op.recoveryCancel
 		lifetime = op.recoveryCtx
 	}
-	if lifetime.Err() != nil || op.grant.ctx.Err() != nil || admit == nil || op.lead.automaticGoal ||
+	if lifetime.Err() != nil || op.grant.ctx.Err() != nil || admit == nil || op.lead.automaticGoal && !op.lead.custody.Spec.Worker.GoalPolicyV1 ||
 		admit(ctx, op.grant.audience.receipt, op.lead.custody, op.lead.selection) != nil ||
 		op.recheck(ctx) != nil {
 		cancel()
@@ -272,7 +291,7 @@ func (op *snajpagentWebStop) Stop(ctx context.Context, identity backend.Identity
 			return op.checkAdmission(ctx, true)
 		},
 		mode: func(ctx context.Context, lead sessionlaunch.LeadCustody, group string) error {
-			if !reflect.DeepEqual(lead, op.lead.custody) || group != op.group || op.lead.automaticGoal {
+			if !reflect.DeepEqual(lead, op.lead.custody) || group != op.group || op.lead.automaticGoal && !op.lead.custody.Spec.Worker.GoalPolicyV1 {
 				return stop.ErrHeld
 			}
 			return op.runtime.services.protected.checkPair(ctx)
@@ -284,6 +303,30 @@ func (op *snajpagentWebStop) Stop(ctx context.Context, identity backend.Identity
 			return op.runtime.services.protected.checkPair(ctx)
 		},
 		host: op.runtime.services.protected.host,
+	}
+	if direct := op.runtime.services.protected.direct; direct != nil {
+		access.connect = direct.connect
+	}
+	if op.selector != "" {
+		access.selected = true
+		access.continueUnissued = op.continueUnissued
+		if op.operationID == "" {
+			access.selection = &stop.Selected{OperationID: op.selector, Authorize: func(ctx context.Context, prior *stop.Intent, state sessionview.State) error {
+				if !reflect.DeepEqual(prior, op.predecessor) {
+					return stop.ErrConflict
+				}
+				var predecessor string
+				if prior != nil {
+					predecessor = prior.OperationID
+				}
+				want := snajpagentStopFrontier(op.runtime.key, op.grant, op.target, predecessor, state)
+				if !hmac.Equal([]byte(want), []byte(op.selector)) {
+					return stop.ErrConflict
+				}
+				return op.checkAdmission(ctx, false)
+			}}
+			access.predecessor = op.predecessor
+		}
 	}
 	var outcome stop.Outcome
 	var err error
@@ -343,6 +386,11 @@ type snajpagentStopAccess struct {
 	qualify func(context.Context, string) error
 	host    snajpagentHistoryHost
 
+	selected         bool
+	continueUnissued bool
+	selection        *stop.Selected
+	predecessor      *stop.Intent
+
 	connect func(context.Context, string, string, ownerlaunch.Owner, string) (*sessionview.Client, func(context.Context) error, error)
 	journal func(context.Context, string, string, ownerlaunch.Owner, string) (*os.File, *os.File, sessionview.State, func(context.Context) error, error)
 	idlePin func(context.Context, string, string, ownerlaunch.Owner, string) (snajpagentDirectPin, error)
@@ -364,6 +412,7 @@ type snajpagentStopCall struct {
 	store              stop.Store
 	intent             snajpagentStopIntent
 	intentRequired     bool
+	predecessor        *stop.Intent
 }
 
 // These fields survive every Stop checkpoint. The full target is held by the call.
@@ -460,7 +509,11 @@ func (s *Server) runSnajpagentStop(ctx context.Context, target stop.Target, oper
 				return err
 			}
 			store := snajpagentDeliveryStore{managed: access.store, scope: access.provision}
-			if err := s.preflightSnajpagentStop(ctx, access.transition, store, call.lead, target, pauseID, cancelID); err != nil {
+			if call.predecessor == nil {
+				if err := s.preflightSnajpagentStop(ctx, access.transition, store, call.lead, target, pauseID, cancelID); err != nil {
+					return err
+				}
+			} else if err := s.preflightSnajpagentStopRollover(ctx, access.transition, store, call.lead, target, pauseID, cancelID); err != nil {
 				return err
 			}
 			call.intent.pauseID, call.intent.cancelID = pauseID, cancelID
@@ -470,9 +523,14 @@ func (s *Server) runSnajpagentStop(ctx context.Context, target stop.Target, oper
 		VerifyChain: reader.VerifyChain, ReadTerminal: reader.ReadTerminal,
 	}
 	var outcome stop.Outcome
-	if call.recovery {
+	switch {
+	case call.recovery && access.selected:
+		outcome, err = coordinator.ReconcileSelected(ctx, target, operationID, access.continueUnissued)
+	case call.recovery:
 		outcome, err = coordinator.Reconcile(ctx, target, operationID)
-	} else {
+	case access.selection != nil:
+		outcome, err = coordinator.StartSelected(ctx, target, *access.selection)
+	default:
 		outcome, err = coordinator.Stop(ctx, target)
 	}
 	if errors.Is(err, stop.ErrConflict) {
@@ -513,6 +571,11 @@ func (c *snajpagentStopCall) openHold(ctx context.Context, operationID string) e
 	}
 	intent, err := c.loadIntent()
 	switch {
+	case err == nil && c.access.predecessor != nil:
+		if intent != *c.access.predecessor || c.access.selection == nil {
+			return stop.ErrConflict
+		}
+		c.predecessor = &intent
 	case err == nil:
 		if operationID != "" && intent.OperationID != operationID {
 			return stop.ErrConflict
@@ -530,37 +593,15 @@ func (c *snajpagentStopCall) loadIntent() (stop.Intent, error) {
 }
 
 func loadSnajpagentStopIntent(root string, target stop.Target) (stop.Intent, error) {
-	store := stop.Store{Root: root}
-	directory, err := store.RetainedDirectory(target.Execution.Conversation)
-	if err != nil {
-		return stop.Intent{}, err
-	}
-	relative, err := filepath.Rel(root, directory)
-	if err != nil {
-		return stop.Intent{}, err
-	}
-	dir, err := openRetainedSnajpagentDirectory(root, strings.Split(relative, string(os.PathSeparator))...)
-	if err != nil {
-		return stop.Intent{}, err
-	}
-	defer dir.Close()
-	names, err := dir.Readdirnames(2)
-	if len(names) == 0 && errors.Is(err, io.EOF) {
-		return stop.Intent{}, os.ErrNotExist
-	}
-	if len(names) != 1 || err != nil && !errors.Is(err, io.EOF) {
-		return stop.Intent{}, stop.ErrHeld
-	}
-	intent, err := store.LoadRetainedEntry(target.Execution.Conversation, names[0])
-	if err != nil || intent.Target != target {
-		return stop.Intent{}, stop.ErrHeld
-	}
-	return intent, nil
+	return (stop.Store{Root: root}).ReadCurrent(target)
 }
 
 func (c *snajpagentStopCall) checkIntent(ctx context.Context) error {
 	// A name without its exact record is uncertainty, even before publication.
 	saved, err := c.loadIntent()
+	if c.predecessor != nil && err == nil && saved == *c.predecessor {
+		return c.checkRuntime(ctx)
+	}
 	if !c.intentRequired {
 		if !errors.Is(err, os.ErrNotExist) {
 			return stop.ErrHeld
@@ -572,6 +613,10 @@ func (c *snajpagentStopCall) checkIntent(ctx context.Context) error {
 		c.intent.operationID != "" && saved.OperationID != c.intent.operationID {
 		return stop.ErrHeld
 	}
+	if c.access.selection != nil && saved.OperationID != c.access.selection.OperationID {
+		return stop.ErrHeld
+	}
+	c.predecessor = nil
 	c.intent.operationID = saved.OperationID
 	return c.checkRuntime(ctx)
 }
@@ -790,6 +835,21 @@ func snajpagentStopIdentity(target stop.Target) sessionview.Identity {
 	return sessionview.Identity{SessionID: target.Owner.SessionID, InstanceID: target.Owner.InstanceID}
 }
 
+func snajpagentStopExecution(lead sessionlaunch.LeadCustody, state sessionview.State) bool {
+	worker := lead.Spec.Worker
+	policy := state.GoalPolicy
+	if policy.Present() != worker.GoalPolicyV1 {
+		return false
+	}
+	if policy.Present() {
+		return !state.ManagedNewOffV1 && !state.ManagedNewSelectV1 && policy.Selectable == worker.AllowPrimarySelection
+	}
+	if worker.AllowPrimarySelection {
+		return state.ManagedNewSelectV1 && !state.ManagedNewOffV1
+	}
+	return state.ManagedNewOffV1 && !state.ManagedNewSelectV1
+}
+
 func (c *snajpagentStopCall) observe(ctx context.Context, target stop.Target) (sessionview.State, error) {
 	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
@@ -808,7 +868,7 @@ func (c *snajpagentStopCall) observe(ctx context.Context, target stop.Target) (s
 	if err != nil {
 		return sessionview.State{}, err
 	}
-	if !state.ManagedNewOffV1 || state.ActiveGoals.Owner != snajpagentStopIdentity(target) || state.Active != (state.ActiveTurnID != "") ||
+	if !snajpagentStopExecution(c.lead, state) || state.ActiveGoals.Owner != snajpagentStopIdentity(target) || state.Active != (state.ActiveTurnID != "") ||
 		state.ActiveGoals.TurnID != state.ActiveTurnID {
 		return sessionview.State{}, stop.ErrConflict
 	}
@@ -1027,7 +1087,7 @@ func (c *snajpagentStopCall) evidence(ctx context.Context, target stop.Target) (
 	directory, journal, state, recheck, err := c.access.journal(ctx, c.dotdir, c.executable, target.Owner, c.group)
 	source := stop.EvidenceSource{Target: target, Dotdir: c.dotdir, Executable: c.executable,
 		Directory: directory, Journal: journal, Live: &state}
-	if err != nil || recheck == nil || !state.ManagedNewOffV1 {
+	if err != nil || recheck == nil || !snajpagentStopExecution(c.lead, state) {
 		return source, errors.Join(stop.ErrHeld, err)
 	}
 	source.Recheck = func(ctx context.Context) error {
@@ -1074,7 +1134,7 @@ func (c *snajpagentStopCall) publication(ctx context.Context, outcome stop.Outco
 	}
 	defer pin.close()
 	matches := func(state sessionview.State) bool {
-		return state.ManagedNewOffV1 && !state.Active && state.ActiveTurnID == "" && state.ActiveGoals.TurnID == "" &&
+		return snajpagentStopExecution(c.lead, state) && !state.Active && state.ActiveTurnID == "" && state.ActiveGoals.TurnID == "" &&
 			state.ActiveGoals.Owner == snajpagentStopIdentity(c.target) && state.ActiveGoals.ActiveGoalCount == 0 &&
 			state.ActiveGoals.GoalSetRevision == saved.Pause.Receipt.GoalSetRevision &&
 			(stop.Bound{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}) == saved.FinalIdle

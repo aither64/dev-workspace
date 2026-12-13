@@ -515,7 +515,7 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 						return errSnajpagentDirectSelection
 					}
 				}
-				current := snajpagentSendFrontier(op.runtime.key, op.grant, lead.Owner, pinned, selection, state)
+				current := snajpagentSendFrontier(op.runtime.key, op.grant, lead.Owner, pinned, selection, state, issue.stop.OperationID)
 				if current == "" || !hmac.Equal([]byte(current), []byte(op.selection)) {
 					return errSnajpagentDirectSelection
 				}

@@ -73,7 +73,7 @@ func TestReadSettledConfirmsOriginalStop(t *testing.T) {
 				}
 				return nil
 			}
-			want := Settled{PauseID: initial.PauseID, CancelID: initial.CancelID, FinalIdle: initial.FinalIdle,
+			want := Settled{OperationID: initial.OperationID, PauseID: initial.PauseID, CancelID: initial.CancelID, FinalIdle: initial.FinalIdle,
 				GoalSetRevision: initial.Pause.Receipt.GoalSetRevision}
 			if got, err := store.ReadSettled(f.target); err != nil || got != want || syncs != 1 {
 				t.Fatalf("settled Stop: %+v, %v, syncs=%d", got, err, syncs)

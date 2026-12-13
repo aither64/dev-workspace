@@ -57,6 +57,29 @@ func (s *Server) preflightSnajpagentStop(ctx context.Context, transition *os.Fil
 	return s.checkSnajpagentWriterClaims(ctx, transition, store, lead, target.Execution, target.BindingRevision, target.Owner, pauseID, cancelID)
 }
 
+func (s *Server) preflightSnajpagentStopRollover(ctx context.Context, transition *os.File, store snajpagentDeliveryStore,
+	lead sessionlaunch.LeadCustody, target stop.Target, pauseID, cancelID string,
+) error {
+	if target.OriginalRoot != lead.Owner.SessionID || pauseID == cancelID {
+		return sessionlaunch.ErrHeld
+	}
+	if err := s.checkSnajpagentWriterTarget(ctx, transition, store, lead, target.Execution, target.BindingRevision, target.Owner, pauseID, cancelID); err != nil {
+		return err
+	}
+	retained := stop.Store{Root: s.config.UserStateRoot}
+	settled, err := retained.ReadSettled(target)
+	if err != nil || settled.OperationID == "" ||
+		retained.CheckRetiredNativeIDs(target, pauseID, cancelID) != nil {
+		return sessionlaunch.ErrHeld
+	}
+	for _, id := range []string{pauseID, cancelID} {
+		if id == settled.PauseID || id == settled.CancelID {
+			return errSnajpagentDeliveryClaimCollision
+		}
+	}
+	return s.requireSnajpagentManagedClaimMisses(ctx, store, target.Execution.Conversation, target.Owner, pauseID, cancelID)
+}
+
 // The paired Change caller takes transition EX before admitting the workspace.
 // This also excludes publications for other slugs in the provider directory.
 func (s *Server) preflightSnajpagentProvider(ctx context.Context, transition *os.File, store snajpagentDeliveryStore,
@@ -130,7 +153,10 @@ func (s *Server) preflightSnajpagentDirectAfterStop(ctx context.Context, transit
 	if err != nil {
 		return stop.Settled{}, errors.Join(sessionlaunch.ErrHeld, err)
 	}
-	if id == settled.PauseID || id == settled.CancelID {
+	if id == settled.PauseID || id == settled.CancelID ||
+		(stop.Store{Root: s.config.UserStateRoot}).CheckRetiredNativeIDs(stop.Target{
+			Execution: target, OriginalRoot: lead.Owner.SessionID, BindingRevision: lead.Binding.Revision, Owner: lead.Owner,
+		}, id) != nil {
 		return stop.Settled{}, errSnajpagentDeliveryClaimCollision
 	}
 	if err := s.requireSnajpagentManagedClaimMisses(ctx, store, target.Conversation, lead.Owner, id); err != nil {

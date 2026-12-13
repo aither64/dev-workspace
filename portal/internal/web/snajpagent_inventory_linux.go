@@ -972,22 +972,51 @@ func (inv *retainedInventory) inspectStops() error {
 		if err != nil {
 			return err
 		}
-		for _, name := range names {
-			fact := inv.facts[slug]
-			if fact == nil || fact.record == nil || fact.lead == nil || fact.lead.Binding.Revision != 3 ||
-				inv.required(filepath.Join(directory, name), true, 16<<10) != nil {
-				return retainedInventoryUnsafe
-			}
-			progress := sessionlaunch.Progress{Binding: fact.lead.Binding, Lead: fact.lead.Owner}
-			ref := snajpagentRetainedInitialInputRef(progress, *fact.record)
-			intent, err := (stop.Store{Root: inv.UserStateRoot}).LoadRetainedEntry(ref.Conversation, name)
-			if err != nil || intent.Target.Execution != snajpagentInitialInputTarget(ref) ||
-				intent.Target.BindingRevision != fact.lead.Binding.Revision || intent.Target.Owner != fact.lead.Owner ||
-				intent.Target.OriginalRoot != fact.lead.Owner.SessionID {
-				return retainedInventoryUnsafe
-			}
-			inv.phases["stop-retained"] = true
+		if len(names) == 0 {
+			continue
 		}
+		fact := inv.facts[slug]
+		if fact == nil || fact.record == nil || fact.lead == nil || fact.lead.Binding.Revision != 3 {
+			return retainedInventoryUnsafe
+		}
+		progress := sessionlaunch.Progress{Binding: fact.lead.Binding, Lead: fact.lead.Owner}
+		ref := snajpagentRetainedInitialInputRef(progress, *fact.record)
+		target := stop.Target{Execution: snajpagentInitialInputTarget(ref), BindingRevision: fact.lead.Binding.Revision,
+			Owner: fact.lead.Owner, OriginalRoot: fact.lead.Owner.SessionID}
+		store := stop.Store{Root: inv.UserStateRoot}
+		known, err := store.ReadCurrent(target)
+		if err != nil {
+			return retainedInventoryUnsafe
+		}
+		retired, err := store.RetiredDirectory(ref.Conversation)
+		if err != nil {
+			return retainedInventoryUnsafe
+		}
+		for _, name := range names {
+			path := filepath.Join(directory, name)
+			if path != retired {
+				intent, err := store.LoadRetainedEntry(ref.Conversation, name)
+				if err != nil || intent != known || inv.required(path, true, 16<<10) != nil {
+					return retainedInventoryUnsafe
+				}
+				continue
+			}
+			aliases, err := inv.list(inv.UserStateRoot, retired)
+			if err != nil || len(aliases) == 0 || len(aliases)%3 != 0 {
+				return retainedInventoryUnsafe
+			}
+			for _, alias := range aliases {
+				if inv.required(filepath.Join(retired, alias), true, 16<<10) != nil {
+					return retainedInventoryUnsafe
+				}
+				intent, err := store.LoadRetiredEntry(ref.Conversation, alias)
+				if err != nil || intent.Target != target || intent.FinalIdle.Sequence >= known.Initial.Sequence ||
+					intent.FinalIdle.End >= known.Initial.End {
+					return retainedInventoryUnsafe
+				}
+			}
+		}
+		inv.phases["stop-retained"] = true
 	}
 	return nil
 }
