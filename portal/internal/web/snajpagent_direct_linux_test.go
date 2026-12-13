@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1995,12 +1996,47 @@ func TestSnajpagentPairedDirectBrowser(t *testing.T) {
 	f.reopenPaired(t, GatewayTurnsRead)
 	observations := f.observations.Load()
 	wire.claim.RequestID = directID
-	f.peer = func(w *initialInputWirePeer) error {
-		if err := w.exchange(initialInputFrame{"type": "receipt", "id": directID},
-			wire.reply(sessionview.Committed, wire.intent.Frontier.Sequence+1, "input_received")); err != nil {
-			return err
-		}
-		return w.closed()
+	// Read-only tabs can observe the current worker. Only the explicit
+	// Check delivery may ask that worker for the retained receipt.
+	var observe, receipts atomic.Int32
+	var peersMu sync.Mutex
+	var peers []<-chan error
+	f.server.snajpagentHistory.services.protected.direct.connect = func(ctx context.Context, _, _ string, owner ownerlaunch.Owner, _ string) (
+		*sessionview.Client, func(context.Context) error, error,
+	) {
+		socket, done := startSnajpagentInitialInputPeer(t, func(w *initialInputWirePeer) error {
+			if err := w.exchange(initialInputFrame{"type": "hello", "version": 1}, initialInputFrame{
+				"type": "capabilities", "version": 1, "session": owner.SessionID, "instance": owner.InstanceID,
+				"features": []string{"observe", "control", "receipts", sessionview.DirectSubmitCapability},
+			}); err != nil {
+				return err
+			}
+			bound := wire.intent.Frontier
+			if err := w.reply(initialInputFrame{"type": "state", "state": initialInputFrame{
+				"seq": bound.Sequence, "end": bound.End, "sha256": bound.SHA256, "schema": 4,
+				"active": false, "managed_new_off_v1": 1, "provider": "codex-lb", "model": "gpt-6", "effort": "high", "service_tier": "",
+			}}); err != nil {
+				return err
+			}
+			request, err := w.read()
+			if errors.Is(err, io.EOF) {
+				observe.Add(1)
+				return nil
+			}
+			if err != nil || len(request) != 2 || request["type"] != "receipt" || request["id"] != directID {
+				return fmt.Errorf("unexpected read-only native request %v: %v", request, err)
+			}
+			receipts.Add(1)
+			if err := w.reply(wire.reply(sessionview.Committed, bound.Sequence+1, "input_received")); err != nil {
+				return err
+			}
+			return w.closed()
+		})
+		peersMu.Lock()
+		peers = append(peers, done)
+		peersMu.Unlock()
+		client, err := sessionview.Dial(ctx, socket, sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID})
+		return client, func(ctx context.Context) error { return ctx.Err() }, err
 	}
 	web.Config.Handler = f.server.Handler()
 	web.StartTLS()
@@ -2013,9 +2049,12 @@ func TestSnajpagentPairedDirectBrowser(t *testing.T) {
 		t.Fatalf("mounted read-only delivery: %v\n%s", err, output)
 	}
 	t.Log(string(output))
-	awaitInitialInputPeer(t, f.done)
-	if f.connects.Load() != 2 || f.pins.Load() != 1 || f.observations.Load() != observations {
-		t.Fatal("mounted read-only check performed extra observations or fresh work")
+	for _, done := range peers {
+		awaitInitialInputPeer(t, done)
+	}
+	if observe.Load() == 0 || receipts.Load() != 1 || f.pins.Load() != 1 || f.observations.Load() != observations {
+		t.Fatalf("mounted read-only check: %d activity reads, %d receipts, %d pins, %d history observations",
+			observe.Load(), receipts.Load(), f.pins.Load(), f.observations.Load()-observations)
 	}
 }
 

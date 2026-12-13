@@ -244,13 +244,28 @@ func testProtectedComposerHTTP(t *testing.T, action, event, text string) {
 		if refused.Code != http.StatusForbidden || f.connects.Load() != 1 {
 			t.Fatalf("attachment-bearing delivery entered native custody: %d", refused.Code)
 		}
+		run = func(w *initialInputWirePeer) error {
+			if err := w.exchange(initialInputFrame{"type": "reserve"},
+				initialInputFrame{"type": "error", "message": "session already has a controller or reservation"}); err != nil {
+				return err
+			}
+			return w.closed()
+		}
+		busy := post(false)
+		await("controller busy", busy)
+		if busy.Code != http.StatusServiceUnavailable || !strings.Contains(busy.Body.String(), "message_not_sent") ||
+			busy.Header().Get("X-Workspace-Controller-Busy") != "1" {
+			t.Fatalf("confirmed Composer contention = %d %v %s", busy.Code, busy.Header(), busy.Body)
+		}
+		staleContacts++
 	case "steer":
 		saved := turn
 		turn = strings.Repeat("d", 32)
 		run = (*initialInputWirePeer).closed
 		stale := post(false)
 		await("changed active turn", stale)
-		if stale.Code != http.StatusServiceUnavailable || !strings.Contains(stale.Body.String(), "message_not_sent") {
+		if stale.Code != http.StatusServiceUnavailable || !strings.Contains(stale.Body.String(), "message_not_sent") ||
+			stale.Header().Get("X-Workspace-Controller-Busy") != "" {
 			t.Fatalf("stale steer was not fenced: %d %s", stale.Code, stale.Body)
 		}
 		turn = saved
@@ -268,7 +283,8 @@ func testProtectedComposerHTTP(t *testing.T, action, event, text string) {
 		}
 		stale := post(false)
 		await("changed effective queue text", stale)
-		if stale.Code != http.StatusServiceUnavailable || !strings.Contains(stale.Body.String(), "message_not_sent") {
+		if stale.Code != http.StatusServiceUnavailable || !strings.Contains(stale.Body.String(), "message_not_sent") ||
+			stale.Header().Get("X-Workspace-Controller-Busy") != "" {
 			t.Fatalf("changed queued entry was not fenced: %d %s", stale.Code, stale.Body)
 		}
 		textSequence--

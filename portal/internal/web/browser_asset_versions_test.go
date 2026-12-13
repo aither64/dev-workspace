@@ -36,22 +36,22 @@ func TestBrowserAssetVersionsForRetryAndQuestionUI(t *testing.T) {
 	// warmed that cache. Do not replace this with a missing-export fallback.
 	app := read("static/app.js")
 	goalHelpers := regexp.MustCompile(`/static/goal-ui[.]js[?]v=([0-9]+)`).FindAllStringSubmatch(app, -1)
-	if len(goalHelpers) != 3 {
-		t.Fatalf("expected three goal helper imports, got %d", len(goalHelpers))
+	if len(goalHelpers) != 2 {
+		t.Fatalf("expected two goal helper imports, got %d", len(goalHelpers))
 	}
 	for _, helper := range goalHelpers {
-		if helper[1] != "3" {
-			t.Fatalf("goal helper import did not select v3: %s", helper[0])
+		if helper[1] != "5" {
+			t.Fatalf("goal helper import did not select v5: %s", helper[0])
 		}
 	}
 	versionAfter(app, "/codex/assets/conversation.js", 36)
 	providerHelpers := regexp.MustCompile(`/static/codex-providers[.]js[?]v=([0-9]+)`).FindAllStringSubmatch(app, -1)
-	if len(providerHelpers) != 3 {
-		t.Fatalf("expected three provider helper imports, got %d", len(providerHelpers))
+	if len(providerHelpers) != 4 {
+		t.Fatalf("expected four provider helper imports, got %d", len(providerHelpers))
 	}
 	for _, helper := range providerHelpers {
-		if helper[1] != "13" {
-			t.Fatalf("provider helper import did not select v13: %s", helper[0])
+		if helper[1] != "14" {
+			t.Fatalf("provider helper import did not select v14: %s", helper[0])
 		}
 	}
 	session := read("templates/session.html")

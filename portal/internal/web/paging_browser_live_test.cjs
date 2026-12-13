@@ -56,7 +56,7 @@ async function checkDirectComposer(browser, baseURL, slug) {
   }, {position, status, result, headers});
   const committed = {turnId: "", steered: false};
   await expect(a.locator("#transcript .message")).toHaveCount(2);
-  assert.deepEqual(assets, ["?v=37"], "the shell imported a warmed shared asset URL");
+  assert.deepEqual(assets, ["?v=39"], "the shell selected the current shared composer after warming its predecessor");
   await expect(a.locator("#message-queue, #interrupt, #message-uploads")).toHaveCount(0);
   const frontierA = await a.evaluate(() => window.fixtureFrontiers.at(-1));
   assert.match(frontierA, /^[0-9a-f]{64}$/);
@@ -324,10 +324,11 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
   await page.goto(url);
   await expect(page.locator("#transcript .message")).toHaveCount(2);
   await expect(page.locator("#message-form, #message-send")).toHaveCount(0);
+  await expect(page.locator("#protected-lead-activity [data-worker-activity]")).toHaveText("Idle");
   await expect(check).toBeHidden();
   // Seed the durable attempt saved by the write-mode tab before the lost reply.
   await page.evaluate(async attempt => {
-    const {createDurableAttemptStore} = await import("/codex/assets/conversation.js?v=37");
+    const {createDurableAttemptStore} = await import("/codex/assets/conversation.js?v=39");
     const key = `workspace-portal.protected-direct.${document.body.dataset.protectedDirectKey}`;
     if (!createDurableAttemptStore({storage: sessionStorage, key, decode: (_id, value) => value}).store(attempt)) {
       throw new Error("could not save the fixture's original attempt");
