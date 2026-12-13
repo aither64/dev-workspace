@@ -176,10 +176,19 @@ async function managedNewHTTP(sensitive) {
   await expectResponse(await get(endpoint,{"X-Workspace-Preparation-Receipt":"a".repeat(64)}),404);
   await expectResponse(await get(endpoint,{...proof, Origin:"https://another.invalid"}),404);
   for (const [field,value] of [["daybreak","true"],["piProviderDigest","a".repeat(64)],["team","solo"],
-    ["attachmentIds",id(79)],["uploadScope",id(78)],["automaticGoals","true"],["provider","openai"],["name",""]]) {
+    ["attachmentIds",id(79)],["uploadScope",id(78)],["provider","openai"],["name",""]]) {
     const invalid = new URLSearchParams(frozenBody); invalid.set(field,value);
     await expectResponse(await sendManaged("/sessions",{method:"POST", headers, body:invalid}),400);
   }
+  // An explicit goal opt-in is valid input but needs its own operator grant.
+  // Use a fresh ID so this refusal cannot come from the original busy worker.
+  const withGoals = new URLSearchParams(frozenBody);
+  const goalRequestId = id(2);
+  withGoals.set("clientRequestId", goalRequestId);
+  withGoals.set("automaticGoals", "true");
+  const goalRefusal = JSON.parse(await expectResponse(await sendManaged("/sessions",{method:"POST",headers,body:withGoals}),503));
+  assert.equal(goalRefusal.code,"preparation_persistence_unconfirmed");
+  assert.equal(goalRefusal.requestId,goalRequestId);
   await expectResponse(await sendManaged("/sessions",{method:"POST",headers:{...headers,Origin:"https://another.invalid"},body:frozenBody}),403);
   const rawPage = await expectResponse(await get(accepted.url),200);
   assert.match(rawPage,/data-preparation-backend="snajpagent"/);
