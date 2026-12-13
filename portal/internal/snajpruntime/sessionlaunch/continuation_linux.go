@@ -2,6 +2,7 @@ package sessionlaunch
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,7 +32,7 @@ type continuation struct {
 	Worker     *supervisor.WorkerRequestRef    `json:"worker,omitempty"`
 	Owner      *ownerlaunch.Owner              `json:"owner,omitempty"`
 	Input      *sessionview.Receipt            `json:"input,omitempty"`
-	Resume     *managedResumeContinuation      `json:"resume,omitempty"`
+	Resume     *ManagedResumeRecord            `json:"resume,omitempty"`
 }
 
 func (r continuation) validate(spec Spec) error {
@@ -90,6 +91,9 @@ func (r continuation) validate(spec Spec) error {
 		if r.Resume.Request.Cohort != nil {
 			schema = 3
 		}
+		if r.Resume.Request.Archive != nil {
+			schema = 4
+		}
 		if r.Schema != schema || r.Phase != InputProved || r.Resume.validate(r) != nil {
 			return ErrConflict
 		}
@@ -126,27 +130,9 @@ func (r continuation) custodyWithBinding(binding session.BackendBinding) LeadCus
 	return proof
 }
 
-func (r continuation) currentCustody(binding session.BackendBinding) (LeadCustody, error) {
-	if r.Resume == nil {
-		return r.custodyWithBinding(binding), nil
-	}
-	resume := r.Resume
-	if (resume.Request.Cohort == nil && resume.Phase != LeadProved) || (resume.Request.Cohort != nil && resume.Phase != Ready) ||
-		resume.Host == nil || resume.Running == nil || resume.Supervisor == nil || resume.Worker == nil || resume.Owner == nil {
-		return LeadCustody{}, ErrHeld
-	}
-	if err := resume.Request.validate(r.Spec, r.custodyWithBinding(binding)); err != nil {
-		return LeadCustody{}, err
-	}
-	proof := LeadCustody{Spec: resume.Request.Spec, Phase: InputProved, Binding: binding,
-		Host: *resume.Host, Running: *resume.Running, Supervisor: *resume.Supervisor,
-		Worker: *resume.Worker, Owner: *resume.Owner, Input: *r.Input}
-	if resume.Request.Cohort != nil {
-		for i, m := range resume.Members {
-			proof.Members = append(proof.Members, ManagedResumeMemberCustody{Spec: resume.Request.Cohort.Members[i], Worker: m.Worker, Ready: *m.Ready})
-		}
-	}
-	return proof, nil
+func (c *Controller) currentCustody(ctx context.Context, r *continuation, binding session.BackendBinding) (LeadCustody, error) {
+	lead, _, _, err := c.resolveResumeChain(ctx, *r, binding, r.Resume)
+	return lead, err
 }
 
 func (r continuation) progress(binding session.BackendBinding) Progress {

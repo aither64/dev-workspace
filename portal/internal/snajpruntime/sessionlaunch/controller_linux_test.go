@@ -1094,6 +1094,145 @@ func testManagedResume(t *testing.T, cohort bool) {
 	if err != nil || !reflect.DeepEqual(again, current) || len(p.calls) != 0 {
 		t.Fatalf("terminal managed retry = %+v calls=%v, %v", again, p.calls, err)
 	}
+	// Freeze only the completed arm on the terminal archive. Its cut belongs
+	// to the current writer and advances on the same files after Resume.
+	saved, err := c.CompletedResume(t.Context(), current)
+	if err != nil || saved == nil || !saved.Complete() {
+		t.Fatal("terminal Resume arm missing", err)
+	}
+	link := ManagedResumeLink{ArchiveOperation: strings.Repeat("3", 64), ArchiveSHA256: strings.Repeat("4", 64)}
+	replacement := current.Spec
+	replacement.Descriptor.RequestID = "44444444-4444-4444-8444-aaaaaaaaaaaa"
+	replacement.Descriptor.ReplacesRequestID = current.Spec.Descriptor.RequestID
+	replacement.PackageRoot = filepath.Join(replacement.InstanceDirectory, "requests", replacement.Descriptor.RequestID, "package-root")
+	replacement.Worker.ID, replacement.Worker.PreviousRequestID = "44444444-4444-4444-8444-bbbbbbbbbbbb", current.Worker.RequestID
+	projection := supervisor.ManagedResumeProjection{
+		Predecessor: supervisor.ManagedResumePredecessor{Host: current.Supervisor, Worker: current.Worker,
+			EnvironmentDigest: strings.Repeat("6", 64)},
+		Owner: current.Owner, ReadySHA256: digestValue(current),
+		Cut: "1:2:1:3:1:4:51:9220:" + strings.Repeat("b", 64) + ":1:" + spec.InitialOperationID,
+	}
+	replacement.Worker.ManagedResume = projection
+	nextCut, err := managedCut(projection, spec, current.Input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := ManagedResumeArchive{BindingRevision: binding.Revision, BindingSHA256: digestValue(binding),
+		Lead:      SealedResumeWriter{Worker: projection.Predecessor, Journal: nextCut, ReadySHA256: projection.ReadySHA256},
+		Completed: saved}
+	againRequest := ManagedResumeSpec{OperationID: strings.Repeat("6", 64), Spec: replacement, Archive: &link}
+	if cohort {
+		m := current.Members[0]
+		worker := m.Spec.Request
+		worker.ID, worker.PreviousRequestID = "44444444-4444-4444-8444-cccccccccccc", m.Worker.RequestID
+		prior := supervisor.ManagedResumeProjection{
+			Predecessor: supervisor.ManagedResumePredecessor{Host: current.Supervisor, Worker: m.Worker,
+				EnvironmentDigest: strings.Repeat("6", 64)},
+			Owner: m.Ready.Owner, ReadySHA256: strings.Repeat("8", 64),
+			Cut: "1:5:1:6:1:7:41:8192:" + strings.Repeat("a", 64) + ":2:" + m.Spec.FirstInput.RequestID,
+		}
+		worker.ManagedResume = prior
+		memberCut, err := managedCut(prior, spec, m.Spec.FirstInput)
+		if err != nil {
+			t.Fatal(err)
+		}
+		source.Members = []SealedResumeWriter{{Worker: prior.Predecessor, Journal: memberCut, ReadySHA256: prior.ReadySHA256}}
+		team.member = ManagedResumeMemberSpec{Request: worker, FirstInput: m.Spec.FirstInput}
+		team.ready.RequestID, team.ready.PreviousOwner = worker.ID, m.Ready.Owner
+		team.ready.Owner.InstanceID, team.ready.Owner.PID = strings.Repeat("9", 32), m.Ready.Owner.PID+1
+		againRequest.Cohort = &ManagedResumeCohort{BindingSHA256: digestValue(binding), RosterSHA256: request.Cohort.RosterSHA256,
+			Members: []ManagedResumeMemberSpec{team.member}}
+		memberReleases = 0
+		c.ResumeTeam.Check = func(_ context.Context, next ManagedResumeSpec) error {
+			if !reflect.DeepEqual(next, againRequest) {
+				return ErrConflict
+			}
+			return nil
+		}
+		c.ResumeTeam.ReleaseStopped = func(_ context.Context, next ManagedResumeMemberSpec) error {
+			if next != team.member {
+				return ErrConflict
+			}
+			memberReleases++
+			return nil
+		}
+		c.ResumeTeam.VerifyReady = func(_ context.Context, ready ManagedResumeMemberCustody) error {
+			if ready.Spec != team.member || ready.Ready != team.ready {
+				return ErrConflict
+			}
+			return nil
+		}
+	}
+	archiveReads := 0
+	c.ResumeArchive = func(_ context.Context, got ManagedResumeLink) (ManagedResumeArchive, error) {
+		archiveReads++
+		if got != link {
+			return ManagedResumeArchive{}, ErrConflict
+		}
+		return source, nil
+	}
+	if _, found, err := c.InspectManagedResume(t.Context(), current, againRequest.OperationID, link); err != nil || found {
+		t.Fatal("completed arm was not recognized before reservation", err)
+	}
+	badArm := *saved
+	badArm.Request.OperationID = strings.Repeat("b", 64)
+	source.Completed = &badArm
+	if _, err := c.ResumeManaged(t.Context(), current, againRequest, func() error { return nil }); !errors.Is(err, ErrConflict) || len(p.calls) != 0 {
+		t.Fatal("replacement escaped a conflicting completed arm", err)
+	}
+	source.Completed = saved
+	p.spec, p.expectedPredecessor, p.previousOwner = replacement, &current.Running.InvocationRef, current.Owner
+	p.host.RequestID, p.host.InvocationID, p.host.Digest = replacement.Descriptor.RequestID, strings.Repeat("3", 32), strings.Repeat("5", 64)
+	p.supervisor.Descriptor, p.supervisor.InvocationID, p.supervisor.Digest = replacement.Descriptor, p.host.InvocationID, p.host.Digest
+	p.owner.InstanceID = strings.Repeat("1", 32)
+	p.worker, err = supervisor.LeadStageRef(p.supervisor, replacement.Worker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.workerResumeErr = errLost
+	second := func() (LeadCustody, error) {
+		return cold(c).ResumeManaged(t.Context(), current, againRequest, func() error {
+			releases++
+			return nil
+		})
+	}
+	if _, err := second(); !errors.Is(err, errLost) || releases != 2 {
+		t.Fatal("second Resume did not retain the lost launch", err, releases)
+	}
+	checkCalls(t, p, "host-prepare", "host-start", "observe", "worker-stage", "worker-resume")
+	if _, err := open(cold(c)); !errors.Is(err, ErrHeld) {
+		t.Fatal("partial publication escaped", err)
+	}
+	if stillArchived, err := c.ArchivedLead(t.Context(), original, source); err != nil || !reflect.DeepEqual(stillArchived, current) {
+		t.Fatal("passive recovery lost the sealed predecessor", err)
+	}
+	p.workerResumeErr = nil
+	if cohort {
+		if _, err := second(); !errors.Is(err, errLost) || memberReleases != 1 {
+			t.Fatal("second member Resume did not retain its issue", err, memberReleases)
+		}
+		checkCalls(t, p, "host-inspect", "observe", "worker-inspect")
+	}
+	final, err := second()
+	if err != nil || final.Owner != p.owner || final.Input != original.Input || releases != 2 {
+		t.Fatal("second Resume did not passively publish the successor", err, releases)
+	}
+	checkCalls(t, p, "host-inspect", "observe", "worker-inspect")
+	archiveReads = 0
+	proof, err := c.ReadWriterContinuity(t.Context(), final, nil)
+	if err != nil || archiveReads != 1 || proof.Owner != final.Owner || proof.FirstOwner != original.Owner ||
+		proof.FirstInput != original.Input || len(proof.Intervals) != 3 || proof.Incoming == nil || *proof.Incoming != nextCut ||
+		!proof.Intervals[0].Contains(42, 0) || proof.Intervals[1].Contains(42, 0) ||
+		!proof.Intervals[1].Contains(51, 0) || proof.Intervals[2].Contains(51, 51) {
+		t.Fatal("wrong issuer intervals or archive lookup count", proof, archiveReads, err)
+	}
+	stale := source
+	stale.Lead.Journal.End++
+	source = stale
+	if _, err := c.ReadWriterContinuity(t.Context(), final, nil); !errors.Is(err, ErrHeld) {
+		t.Fatal("changed archived seal survived the exact cut join", err)
+	}
+
 }
 
 func TestContinueInstalledStartRequiresSharedController(t *testing.T) {

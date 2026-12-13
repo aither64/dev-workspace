@@ -133,3 +133,19 @@ original native session ID and assignment proof, with a fresh owner and fresh
 private channels. The continuation publishes current custody after the lead
 and all ordered members have independent Ready and detach proofs. The original
 creation and delivery receipts remain the owners of their earlier attempts.
+
+A later Archive seals the current owner and freezes its whole completed Resume
+arm with a digest-bound link to the source archive. The next Accepted request
+replaces that arm only after verifying the exact drained record and comparing
+the whole arm under lifecycle exclusion. Each archived operation stores one
+arm. Recovery follows the selected links and only inspects an issued successor.
+Unlinked first-transfer records retain their original format and embedded cuts.
+
+A retained read validates the restored binding at its frozen prefix before
+admitting any later ordered Add and Ready publications. Writer continuity is
+returned separately from Ready digests. It binds one issuer per interval on the
+same directory, lock and journal. An interval excludes its incoming cut and
+includes its outgoing cut. Equal cuts contain no events for that issuer. A live
+reader establishes the last endpoint with its authenticated pin. A stopped
+reader uses the seal of the exact stopped invocation. Existing claims retain
+their original writer and request IDs.

@@ -1,0 +1,439 @@
+package sessionlaunch
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"path/filepath"
+	"reflect"
+	"strconv"
+	"strings"
+
+	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
+)
+
+// ResumeArchiveReader opens the given exact terminal record and verifies its
+// operation, digest and scope under the caller's lifecycle or reader exclusion.
+type ResumeArchiveReader func(context.Context, ManagedResumeLink) (ManagedResumeArchive, error)
+
+type ManagedResumeArchive struct {
+	BindingRevision uint64
+	BindingSHA256   string
+	Lead            SealedResumeWriter
+	Members         []SealedResumeWriter
+	Completed       *ManagedResumeRecord
+}
+
+type SealedResumeWriter struct {
+	Worker      supervisor.ManagedResumePredecessor
+	Journal     ownerlaunch.StoppedJournalSnapshot
+	ReadySHA256 string
+}
+
+// WriterContinuity is separate from the retained bytes hashed for Ready.
+// The caller supplies the authenticated current pin or exact terminal seal.
+type WriterContinuity struct {
+	Owner      ownerlaunch.Owner
+	FirstInput sessionview.Receipt
+	FirstOwner ownerlaunch.Owner
+	Incoming   *ownerlaunch.StoppedJournalSnapshot
+	Intervals  []WriterInterval
+}
+
+type WriterInterval struct {
+	Owner        ownerlaunch.Owner
+	Worker       supervisor.WorkerRequestRef
+	ControlGroup string
+	Binding      session.BackendBinding
+	Incoming     *ownerlaunch.StoppedJournalSnapshot
+	Outgoing     *ownerlaunch.StoppedJournalSnapshot
+}
+
+// Contains reports whether a sequence belongs to this issuer. Only a live
+// interval uses the supplied through bound from the caller's authenticated pin.
+func (i WriterInterval) Contains(sequence, through uint64) bool {
+	if i.Incoming != nil && sequence <= i.Incoming.Sequence {
+		return false
+	}
+	if i.Outgoing != nil {
+		through = i.Outgoing.Sequence
+	}
+	return sequence != 0 && sequence <= through
+}
+
+func (p WriterContinuity) Issuer(owner ownerlaunch.Owner) (WriterInterval, bool) {
+	for _, interval := range p.Intervals {
+		if interval.Owner == owner {
+			return interval, true
+		}
+	}
+	return WriterInterval{}, false
+}
+
+// Through verifies the current authenticated bound against the incoming cut.
+// The caller retains pin authority and verifies the journal chain where needed.
+func (p WriterContinuity) Through(pin ownerlaunch.JournalSnapshot) bool {
+	if p.Owner != pin.Owner || len(p.Intervals) == 0 || p.Intervals[len(p.Intervals)-1].Owner != pin.Owner {
+		return false
+	}
+	if p.Incoming == nil {
+		return pin.Sequence >= p.FirstInput.Sequence
+	}
+	return sameJournal(p.Incoming.JournalSnapshot, pin) && advancesJournal(p.Incoming.JournalSnapshot, pin)
+}
+
+func (p WriterContinuity) Seal(final ownerlaunch.StoppedJournalSnapshot) (WriterContinuity, error) {
+	if !p.Through(final.JournalSnapshot) || final.Lock.Inode == 0 || p.Incoming != nil && final.Lock != p.Incoming.Lock {
+		return WriterContinuity{}, ErrConflict
+	}
+	p.Intervals = append([]WriterInterval(nil), p.Intervals...)
+	p.Intervals[len(p.Intervals)-1].Outgoing = &final
+	return p, nil
+}
+
+func sameJournal(a, b ownerlaunch.JournalSnapshot) bool {
+	return a.Owner.SessionID == b.Owner.SessionID && a.Dotdir == b.Dotdir && a.Executable == b.Executable &&
+		a.Directory == b.Directory && a.Journal == b.Journal
+}
+
+func advancesJournal(a, b ownerlaunch.JournalSnapshot) bool {
+	return a.Sequence < b.Sequence && a.End < b.End ||
+		a.Sequence == b.Sequence && a.End == b.End && a.SHA256 == b.SHA256
+}
+
+func managedCut(projection supervisor.ManagedResumeProjection, spec Spec, input sessionview.Receipt) (ownerlaunch.StoppedJournalSnapshot, error) {
+	if !ownerlaunch.ValidResumeCut(projection.Cut) {
+		return ownerlaunch.StoppedJournalSnapshot{}, ErrConflict
+	}
+	fields := strings.Split(projection.Cut, ":")
+	seq := func(i int) uint64 {
+		n, _ := strconv.ParseUint(fields[i], 10, 64)
+		return n
+	}
+	prior := projection.Predecessor.Worker
+	if seq(9) != input.Sequence || fields[10] != input.RequestID {
+		return ownerlaunch.StoppedJournalSnapshot{}, ErrConflict
+	}
+	return ownerlaunch.StoppedJournalSnapshot{
+		JournalSnapshot: ownerlaunch.JournalSnapshot{
+			Owner:      projection.Owner,
+			Dotdir:     filepath.Join(spec.InstanceDirectory, "members", prior.Member, "dotdir"),
+			Executable: filepath.Join(spec.Descriptor.AppStorePath, "bin", "snajpagent"),
+			Directory:  ownerlaunch.JournalFileID{Device: seq(0), Inode: seq(1)},
+			Journal:    ownerlaunch.JournalFileID{Device: seq(4), Inode: seq(5)},
+			Sequence:   seq(6), End: seq(7), SHA256: fields[8],
+		},
+		Lock: ownerlaunch.JournalFileID{Device: seq(2), Inode: seq(3)},
+	}, nil
+}
+
+func completeBindingPrefix(binding session.BackendBinding, members int) (session.BackendBinding, error) {
+	if len(binding.Conversations) <= members || binding.Revision < 3+uint64(members)*2 {
+		return session.BackendBinding{}, ErrConflict
+	}
+	prefix := binding
+	prefix.Revision, prefix.Conversations = 3+uint64(members)*2, binding.Conversations[:members+1]
+	for _, row := range prefix.Conversations {
+		if row.State != "ready" {
+			return session.BackendBinding{}, ErrConflict
+		}
+	}
+	return prefix, nil
+}
+
+func digestValue(value any) string {
+	body, err := json.Marshal(value)
+	if err != nil {
+		return ""
+	}
+	digest := sha256.Sum256(body)
+	return hex.EncodeToString(digest[:])
+}
+
+func (r ManagedResumeRecord) Complete() bool {
+	return r.Phase == LeadProved && r.Request.Cohort == nil || r.Phase == Ready && r.Request.Cohort != nil
+}
+
+func (r ManagedResumeRecord) memberCount() int {
+	if r.Request.Cohort == nil {
+		return 0
+	}
+	return len(r.Request.Cohort.Members)
+}
+
+func (r ManagedResumeRecord) custody(input sessionview.Receipt, binding session.BackendBinding) LeadCustody {
+	proof := LeadCustody{Spec: r.Request.Spec, Phase: InputProved, Binding: binding,
+		Host: *r.Host, Running: *r.Running, Supervisor: *r.Supervisor, Worker: *r.Worker, Owner: *r.Owner, Input: input}
+	for i, m := range r.Members {
+		proof.Members = append(proof.Members, ManagedResumeMemberCustody{Spec: r.Request.Cohort.Members[i], Worker: m.Worker, Ready: *m.Ready})
+	}
+	return proof
+}
+
+type resumeTransfer struct {
+	Resume  *ManagedResumeRecord
+	Archive *ManagedResumeArchive
+}
+
+// resolveResumeChain opens each explicitly linked archive once, then checks
+// its transfer against the creation and ordered, fully published prefixes.
+func (c *Controller) resolveResumeChain(ctx context.Context, original continuation, binding session.BackendBinding,
+	last *ManagedResumeRecord,
+) (LeadCustody, WriterContinuity, []resumeTransfer, error) {
+	var zero LeadCustody
+	var empty WriterContinuity
+	lead := original.custodyWithBinding(binding)
+	writer := WriterContinuity{Owner: lead.Owner, FirstOwner: lead.Owner, FirstInput: lead.Input,
+		Intervals: []WriterInterval{{Owner: lead.Owner, Worker: lead.Worker, ControlGroup: lead.Supervisor.ControlGroup, Binding: binding}}}
+	if last == nil {
+		return lead, writer, nil, nil
+	}
+
+	var reverse []resumeTransfer
+	seen := make(map[string]bool)
+	for arm := last; arm != nil; {
+		if err := ctx.Err(); err != nil {
+			return zero, empty, nil, err
+		}
+		if !arm.Complete() || arm.validate(original) != nil {
+			return zero, empty, nil, ErrHeld
+		}
+		link := arm.Request.Archive
+		if link == nil {
+			reverse = append(reverse, resumeTransfer{Resume: arm})
+			break
+		}
+		if c.ResumeArchive == nil || seen[link.ArchiveOperation] {
+			return zero, empty, nil, ErrHeld
+		}
+		seen[link.ArchiveOperation] = true
+		archive, err := c.ResumeArchive(ctx, *link)
+		if err != nil {
+			return zero, empty, nil, err
+		}
+		reverse = append(reverse, resumeTransfer{Resume: arm, Archive: &archive})
+		arm = archive.Completed
+	}
+	transfers := make([]resumeTransfer, 0, len(reverse))
+	owners := map[string]bool{lead.Owner.InstanceID: true}
+	for i := len(reverse) - 1; i >= 0; i-- {
+		step := reverse[i]
+		r := step.Resume
+		prefix, err := completeBindingPrefix(binding, r.memberCount())
+		if err != nil {
+			return zero, empty, nil, err
+		}
+		if len(lead.Members) > r.memberCount() || owners[r.Owner.InstanceID] {
+			return zero, empty, nil, ErrConflict
+		}
+		lead.Binding = prefix
+		if r.Request.validate(original.Spec, lead) != nil {
+			return zero, empty, nil, ErrConflict
+		}
+		for j, previous := range lead.Members {
+			next := r.Request.Cohort.Members[j]
+			prior := next.Request.ManagedResume
+			if prior.Predecessor.Worker != previous.Worker || prior.Owner != previous.Ready.Owner ||
+				next.FirstInput != previous.Spec.FirstInput {
+				return zero, empty, nil, ErrConflict
+			}
+		}
+		projection := r.Request.Spec.Worker.ManagedResume
+		cut, err := managedCut(projection, original.Spec, lead.Input)
+		if err != nil || step.Archive != nil && !step.Archive.matches(r.Request, prefix, cut) {
+			return zero, empty, nil, ErrConflict
+		}
+		current := &writer.Intervals[len(writer.Intervals)-1]
+		if current.Incoming != nil && (!sameJournal(current.Incoming.JournalSnapshot, cut.JournalSnapshot) ||
+			current.Incoming.Lock != cut.Lock || !advancesJournal(current.Incoming.JournalSnapshot, cut.JournalSnapshot)) {
+			return zero, empty, nil, ErrConflict
+		}
+		current.Binding, current.Outgoing = prefix, &cut
+		lead = r.custody(lead.Input, prefix)
+		owners[lead.Owner.InstanceID] = true
+		writer.Owner, writer.Incoming = lead.Owner, &cut
+		writer.Intervals = append(writer.Intervals, WriterInterval{Owner: lead.Owner, Worker: lead.Worker,
+			ControlGroup: lead.Supervisor.ControlGroup, Binding: prefix, Incoming: &cut})
+		transfers = append(transfers, step)
+	}
+	lead.Binding = binding
+	writer.Intervals[len(writer.Intervals)-1].Binding = binding
+	return lead, writer, transfers, nil
+}
+
+func (a ManagedResumeArchive) matches(request ManagedResumeSpec, binding session.BackendBinding, cut ownerlaunch.StoppedJournalSnapshot) bool {
+	lead := request.Spec.Worker.ManagedResume
+	if a.BindingRevision != binding.Revision || a.BindingSHA256 != digestValue(binding) ||
+		a.Lead != (SealedResumeWriter{Worker: lead.Predecessor, Journal: cut, ReadySHA256: lead.ReadySHA256}) {
+		return false
+	}
+	if request.Cohort == nil {
+		return len(a.Members) == 0
+	}
+	if len(request.Cohort.Members) != len(a.Members) {
+		return false
+	}
+	for i, m := range request.Cohort.Members {
+		prior := m.Request.ManagedResume
+		cut, err := managedCut(prior, request.Spec, m.FirstInput)
+		if err != nil || a.Members[i] != (SealedResumeWriter{Worker: prior.Predecessor, Journal: cut, ReadySHA256: prior.ReadySHA256}) {
+			return false
+		}
+	}
+	return true
+}
+
+// ReadWriterContinuity reopens the original continuation under an already
+// admitted read. Exact current custody is compared before returning evidence.
+func (c *Controller) ReadWriterContinuity(ctx context.Context, current LeadCustody, archive *ManagedResumeArchive) (WriterContinuity, error) {
+	r, err := c.loadOriginalForCustody(current)
+	if err != nil {
+		return WriterContinuity{}, err
+	}
+	last := r.Resume
+	if archive != nil {
+		last = archive.Completed
+	}
+	lead, proof, _, err := c.resolveResumeChain(ctx, *r, current.Binding, last)
+	if err != nil || !reflect.DeepEqual(lead, current) {
+		return WriterContinuity{}, ErrHeld
+	}
+	if archive != nil {
+		return proof.Seal(archive.Lead.Journal)
+	}
+	return proof, nil
+}
+
+func (c *Controller) loadOriginalForCustody(current LeadCustody) (*continuation, error) {
+	path, err := c.continuationPathForSlug(current.Spec.Descriptor.Slug)
+	if err != nil {
+		return nil, err
+	}
+	r, err := readContinuation(path)
+	if err != nil {
+		return nil, err
+	}
+	if r.Spec.creationRef().Session != current.Spec.creationRef().Session ||
+		r.Spec.ReceiptID != current.Spec.ReceiptID || r.Spec.validate(c.Bindings.Workspace) != nil ||
+		r.validate(r.Spec) != nil || r.Phase != InputProved && r.Phase != ForkProved {
+		return nil, ErrConflict
+	}
+	return r, nil
+}
+
+// ArchivedLead selects an exact archive predecessor even if its replacement
+// continuation has already been accepted or partially issued.
+func (c *Controller) ArchivedLead(ctx context.Context, original LeadCustody, archive ManagedResumeArchive) (LeadCustody, error) {
+	r, err := c.loadOriginalForCustody(original)
+	if err != nil || !reflect.DeepEqual(r.custodyWithBinding(original.Binding), original) {
+		return LeadCustody{}, ErrHeld
+	}
+	lead, proof, _, err := c.resolveResumeChain(ctx, *r, original.Binding, archive.Completed)
+	if err != nil || archive.BindingRevision != lead.Binding.Revision || archive.BindingSHA256 != digestValue(lead.Binding) ||
+		archive.Lead.ReadySHA256 != digestValue(lead) || archive.Lead.Worker.Host != lead.Supervisor ||
+		archive.Lead.Worker.Worker != lead.Worker || !proof.Through(archive.Lead.Journal.JournalSnapshot) {
+		return LeadCustody{}, ErrHeld
+	}
+	return lead, nil
+}
+
+// CompletedResume returns the whole arm for a new terminal archive. Partial
+// cohort publication never qualifies. The caller retains destination EX.
+func (c *Controller) CompletedResume(ctx context.Context, current LeadCustody) (*ManagedResumeRecord, error) {
+	r, err := c.loadOriginalForCustody(current)
+	if err != nil {
+		return nil, err
+	}
+	lead, _, _, err := c.resolveResumeChain(ctx, *r, current.Binding, r.Resume)
+	if err != nil || !reflect.DeepEqual(lead, current) {
+		return nil, ErrHeld
+	}
+	return r.Resume, nil
+}
+
+func (c *Controller) OriginalInputOwner(current LeadCustody) (ownerlaunch.Owner, error) {
+	r, err := c.loadOriginalForCustody(current)
+	if err != nil || r.Input == nil || *r.Input != current.Input {
+		return ownerlaunch.Owner{}, ErrHeld
+	}
+	return *r.Owner, nil
+}
+
+// ReadMemberWriterContinuity joins each transfer to the member's original
+// accepted assignment and the exact Ready of its current invocation.
+func (c *Controller) ReadMemberWriterContinuity(ctx context.Context, lead LeadCustody, archive *ManagedResumeArchive,
+	firstRef supervisor.WorkerRequestRef, first, current supervisor.WorkerReceipt, currentRef supervisor.WorkerRequestRef,
+	input sessionview.Receipt, readyRevision uint64, digest func(supervisor.WorkerRequestRef, supervisor.WorkerReceipt) string,
+) (WriterContinuity, error) {
+	var zero WriterContinuity
+	record, err := c.loadOriginalForCustody(lead)
+	if err != nil || digest == nil || !inputMatches(input, input.RequestID) ||
+		first.PreviousOwner != (ownerlaunch.Owner{}) || first.State != supervisor.WorkerReady ||
+		first.RequestID != firstRef.RequestID {
+		return zero, ErrHeld
+	}
+	last := record.Resume
+	if archive != nil {
+		last = archive.Completed
+	}
+	got, _, transfers, err := c.resolveResumeChain(ctx, *record, lead.Binding, last)
+	if err != nil || !reflect.DeepEqual(got, lead) {
+		return zero, ErrConflict
+	}
+	proof := WriterContinuity{FirstOwner: first.Owner, FirstInput: input}
+	ready, ref := first, firstRef
+	host := *record.Supervisor
+	seenOwners := map[string]bool{first.Owner.InstanceID: true}
+	for _, step := range transfers {
+		r := step.Resume
+		prefix, err := completeBindingPrefix(lead.Binding, r.memberCount())
+		if err != nil {
+			return zero, err
+		}
+		if r.Request.Cohort != nil {
+			for i, m := range r.Request.Cohort.Members {
+				if m.Request.Member != firstRef.Member {
+					continue
+				}
+				prior, next := m.Request.ManagedResume, r.Members[i]
+				cut, err := managedCut(prior, lead.Spec, input)
+				if err != nil || m.FirstInput != input || m.Request.AddID != firstRef.AddID ||
+					m.Request.MemberIncarnation != firstRef.MemberIncarnation || prior.Predecessor.Worker != ref ||
+					prior.Owner != ready.Owner || prior.Predecessor.Host != host || ready.Owner.BootID != host.BootID ||
+					prior.ReadySHA256 != digest(ref, ready) || readyRevision > prefix.Revision ||
+					seenOwners[next.Ready.Owner.InstanceID] || proof.Incoming != nil &&
+					(!sameJournal(proof.Incoming.JournalSnapshot, cut.JournalSnapshot) || proof.Incoming.Lock != cut.Lock ||
+						!advancesJournal(proof.Incoming.JournalSnapshot, cut.JournalSnapshot)) {
+					return zero, ErrConflict
+				}
+				proof.Intervals = append(proof.Intervals, WriterInterval{Owner: ready.Owner, Worker: ref,
+					ControlGroup: host.ControlGroup, Binding: prefix, Incoming: proof.Incoming, Outgoing: &cut})
+				proof.Incoming = &cut
+				ready, ref = *next.Ready, next.Worker
+				seenOwners[ready.Owner.InstanceID] = true
+				break
+			}
+		}
+		host = *r.Supervisor
+	}
+	if ready != current || ref != currentRef || ready.Owner.BootID != host.BootID ||
+		len(proof.Intervals) == 0 && len(transfers) > 0 && readyRevision <= 3+uint64(transfers[len(transfers)-1].Resume.memberCount())*2 {
+		return zero, ErrConflict
+	}
+	proof.Owner = ready.Owner
+	proof.Intervals = append(proof.Intervals, WriterInterval{Owner: ready.Owner, Worker: ref,
+		ControlGroup: host.ControlGroup, Binding: lead.Binding, Incoming: proof.Incoming})
+	if archive != nil {
+		for _, member := range archive.Members {
+			if member.Worker.Worker == ref && member.Worker.Host == host && member.ReadySHA256 == digest(ref, ready) {
+				return proof.Seal(member.Journal)
+			}
+		}
+		return zero, ErrHeld
+	}
+	return proof, nil
+}

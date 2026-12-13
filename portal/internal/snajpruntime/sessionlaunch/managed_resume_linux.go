@@ -25,9 +25,23 @@ type ManagedResumeSpec struct {
 	OperationID string               `json:"operation_id"`
 	Spec        Spec                 `json:"spec"`
 	Cohort      *ManagedResumeCohort `json:"cohort,omitempty"`
+	Archive     *ManagedResumeLink   `json:"archive,omitempty"`
 }
 
-type managedResumeContinuation struct {
+// ManagedResumeLink selects one immutable drained archive in the admitted
+// session. Older, first-transfer requests have no link.
+type ManagedResumeLink struct {
+	ArchiveOperation string `json:"archive_operation"`
+	ArchiveSHA256    string `json:"archive_sha256"`
+}
+
+func (l ManagedResumeLink) Valid() bool {
+	return hex64.MatchString(l.ArchiveOperation) && hex64.MatchString(l.ArchiveSHA256)
+}
+
+// ManagedResumeRecord freezes one invocation. An archive can carry a completed
+// record and its source link without embedding any earlier record.
+type ManagedResumeRecord struct {
 	Request    ManagedResumeSpec               `json:"request"`
 	Phase      Phase                           `json:"phase"`
 	Host       *hostcontroller.RequestRef      `json:"host,omitempty"`
@@ -35,7 +49,7 @@ type managedResumeContinuation struct {
 	Supervisor *supervisor.Observation         `json:"supervisor,omitempty"`
 	Worker     *supervisor.WorkerRequestRef    `json:"worker,omitempty"`
 	Owner      *ownerlaunch.Owner              `json:"owner,omitempty"`
-	Members    []managedResumeMember           `json:"members,omitempty"`
+	Members    []ManagedResumeMemberProgress   `json:"members,omitempty"`
 }
 
 // ManagedResumeProgress is the durable successor request and its last
@@ -49,28 +63,51 @@ type ManagedResumeProgress struct {
 	Members    []supervisor.WorkerRequestRef
 }
 
-func (r ManagedResumeSpec) validateIdentity(original Spec, predecessor LeadCustody) error {
+func (r ManagedResumeSpec) memberCount() int {
+	if r.Cohort == nil {
+		return 0
+	}
+	return len(r.Cohort.Members)
+}
+
+func (r ManagedResumeSpec) validateShape(original Spec) error {
 	next, old := r.Spec, original
-	d, prior := next.Descriptor, old.Descriptor
-	w, oldWorker := next.Worker, old.Worker
+	d, w := next.Descriptor, next.Worker
 	projection := w.ManagedResume
-	if !hex64.MatchString(r.OperationID) || predecessor.Spec != old || predecessor.Phase != InputProved ||
-		predecessor.Input.RequestID != old.InitialOperationID ||
-		d.Schema != 1 || d.Workspace != prior.Workspace || d.Slug != prior.Slug || d.Incarnation != prior.Incarnation ||
-		d.BindingRevision != prior.BindingRevision || d.InstanceID != prior.InstanceID || d.RequestID == prior.RequestID ||
-		d.ReplacesRequestID != prior.RequestID || d.AppStorePath != prior.AppStorePath ||
-		next.ReceiptID != old.ReceiptID || next.LeadIncarnation != old.LeadIncarnation ||
-		next.InitialOperationID != old.InitialOperationID || next.InstanceDirectory != old.InstanceDirectory ||
+	if !hex64.MatchString(r.OperationID) || r.Archive != nil &&
+		(!r.Archive.Valid() || r.Archive.ArchiveOperation == r.OperationID) ||
+		!uuid.MatchString(d.RequestID) || d.RequestID == d.ReplacesRequestID ||
+		d.ReplacesRequestID != projection.Predecessor.Host.Descriptor.RequestID ||
 		next.PackageRoot != filepath.Join(next.InstanceDirectory, "requests", d.RequestID, "package-root") ||
-		next.WorkspaceUID != old.WorkspaceUID || w.Member != "lead" || !uuid.MatchString(w.ID) ||
-		w.Action != supervisor.WorkerResume || w.Name != "" || w.SessionID != predecessor.Owner.SessionID ||
-		w.PreviousRequestID != oldWorker.ID || w.WorkingDirectory != oldWorker.WorkingDirectory ||
-		w.ConfigDigest != oldWorker.ConfigDigest || w.ManagedNewV1 == "" || w.ManagedNewV1 != oldWorker.ManagedNewV1 ||
-		w.IRCControl != oldWorker.IRCControl ||
-		w.AllowPrimarySelection != oldWorker.AllowPrimarySelection ||
-		w.GoalPolicyV1 != oldWorker.GoalPolicyV1 || projection.IsZero() ||
-		projection.Predecessor.Host != predecessor.Supervisor || projection.Predecessor.Worker != predecessor.Worker ||
-		projection.Owner != predecessor.Owner {
+		w.Member != "lead" || !uuid.MatchString(w.ID) || w.ID == w.PreviousRequestID ||
+		w.Action != supervisor.WorkerResume || w.Name != "" || w.SessionID != projection.Owner.SessionID ||
+		w.PreviousRequestID != projection.Predecessor.Worker.RequestID || w.ManagedNewV1 == "" ||
+		!projection.Predecessor.Valid() || !ownerlaunch.ValidResumeCut(projection.Cut) ||
+		!hex64.MatchString(projection.ReadySHA256) {
+		return ErrConflict
+	}
+	next.Descriptor.RequestID, next.Descriptor.ReplacesRequestID = old.Descriptor.RequestID, old.Descriptor.ReplacesRequestID
+	next.PackageRoot = old.PackageRoot
+	next.Worker.ID, next.Worker.Action, next.Worker.Name = old.Worker.ID, old.Worker.Action, old.Worker.Name
+	next.Worker.SessionID, next.Worker.PreviousRequestID = old.Worker.SessionID, old.Worker.PreviousRequestID
+	next.Worker.ManagedResume = old.Worker.ManagedResume
+	if next != old {
+		return ErrConflict
+	}
+	return nil
+}
+
+func (r ManagedResumeSpec) validateIdentity(original Spec, predecessor LeadCustody) error {
+	if err := r.validateShape(original); err != nil {
+		return err
+	}
+	w := r.Spec.Worker
+	prior := w.ManagedResume
+	if predecessor.Phase != InputProved || predecessor.Input.RequestID != original.InitialOperationID ||
+		r.Spec.Descriptor.ReplacesRequestID != predecessor.Spec.Descriptor.RequestID ||
+		w.PreviousRequestID != predecessor.Spec.Worker.ID ||
+		prior.Predecessor.Host != predecessor.Supervisor || prior.Predecessor.Worker != predecessor.Worker ||
+		prior.Owner != predecessor.Owner {
 		return ErrConflict
 	}
 	return nil
@@ -91,9 +128,15 @@ func (r ManagedResumeSpec) validate(original Spec, predecessor LeadCustody) erro
 	return r.verifyCohortBinding(predecessor.Binding)
 }
 
-func (r managedResumeContinuation) validate(original continuation) error {
-	if err := r.Request.validateIdentity(original.Spec, original.custody()); err != nil {
+func (r ManagedResumeRecord) validate(original continuation) error {
+	if err := r.Request.validateShape(original.Spec); err != nil {
 		return err
+	}
+	prior := r.Request.Spec.Worker.ManagedResume
+	if original.Owner == nil || prior.Owner.SessionID != original.Owner.SessionID ||
+		!ownerMatches(prior.Owner, prior.Predecessor.Host) ||
+		r.Request.Archive == nil && r.Request.validateIdentity(original.Spec, original.custody()) != nil {
+		return ErrConflict
 	}
 	var host, running, ready, worker, owner bool
 	switch r.Phase {
@@ -131,7 +174,7 @@ func (r managedResumeContinuation) validate(original continuation) error {
 			r.Supervisor.BootID != r.Running.BootID || r.Supervisor.InvocationID != r.Running.InvocationID ||
 			r.Supervisor.PID != r.Running.MainPID) ||
 		owner && (!ownerMatches(*r.Owner, *r.Supervisor) || r.Owner.SessionID != original.Owner.SessionID ||
-			r.Owner.InstanceID == original.Owner.InstanceID) {
+			r.Owner.InstanceID == prior.Owner.InstanceID || r.Owner.InstanceID == original.Owner.InstanceID) {
 		return ErrConflict
 	}
 	if worker {
@@ -140,34 +183,48 @@ func (r managedResumeContinuation) validate(original continuation) error {
 			return ErrConflict
 		}
 	}
-	return r.validateMembers(original)
+	return r.validateMembers()
 }
 
 // InspectManagedResume passively reads an already reserved successor. The
 // caller keeps the original creation admission and lifecycle locks held.
 func (c *Controller) InspectManagedResume(ctx context.Context, predecessor LeadCustody,
-	operationID string,
+	operationID string, links ...ManagedResumeLink,
 ) (ManagedResumeProgress, bool, error) {
 	var zero ManagedResumeProgress
-	if predecessor.Phase != InputProved || !hex64.MatchString(operationID) {
+	if predecessor.Phase != InputProved || !hex64.MatchString(operationID) || len(links) > 1 {
 		return zero, false, ErrConflict
 	}
-	if err := c.admission(ctx, predecessor.Spec); err != nil {
-		return zero, false, err
+	var link *ManagedResumeLink
+	if len(links) == 1 {
+		link = &links[0]
 	}
-	record, err := c.load(predecessor.Spec)
+	record, err := c.loadOriginalForCustody(predecessor)
 	if err != nil {
 		return zero, false, err
 	}
-	binding, err := c.managedResumeBinding(ctx, record, len(predecessor.Binding.Conversations) > 1)
-	if err != nil || !reflect.DeepEqual(record.custodyWithBinding(binding), predecessor) {
-		return zero, false, ErrConflict
+	if err := c.admission(ctx, record.Spec); err != nil {
+		return zero, false, err
 	}
-	if record.Resume == nil {
+	binding, err := c.managedResumeBinding(ctx, record, len(predecessor.Binding.Conversations) > 1)
+	if err != nil {
+		return zero, false, err
+	}
+	source, err := c.resumeSource(ctx, record, binding, predecessor, link)
+	if err != nil {
+		return zero, false, err
+	}
+	if reflect.DeepEqual(record.Resume, source.Completed) {
 		return zero, false, nil
 	}
+	if record.Resume == nil {
+		return zero, false, ErrConflict
+	}
 	request := record.Resume.Request
-	if request.OperationID != operationID || request.validate(predecessor.Spec, predecessor) != nil {
+	if request.OperationID != operationID ||
+		request.Archive != nil && !reflect.DeepEqual(request.Archive, link) ||
+		request.Archive == nil && source.Completed != nil ||
+		checkResumeRequest(request, record.Spec, predecessor, source) != nil {
 		return zero, false, ErrConflict
 	}
 	progress := ManagedResumeProgress{Request: request, Phase: record.Resume.Phase}
@@ -212,39 +269,52 @@ func (c *Controller) ResumeManaged(ctx context.Context, predecessor LeadCustody,
 func (c *Controller) resumeManaged(ctx context.Context, predecessor LeadCustody, request ManagedResumeSpec,
 	releaseStopped func() error,
 ) (LeadCustody, error) {
-	original := predecessor.Spec
-	if err := c.admission(ctx, original); err != nil {
-		return LeadCustody{}, err
-	}
-	record, err := c.load(original)
+	record, err := c.loadOriginalForCustody(predecessor)
 	if err != nil {
 		return LeadCustody{}, err
 	}
-	binding, err := c.managedResumeBinding(ctx, record, request.Cohort != nil)
-	if err != nil || !reflect.DeepEqual(record.custodyWithBinding(binding), predecessor) {
-		return LeadCustody{}, ErrConflict
-	}
-	if err := request.validate(original, predecessor); err != nil {
+	original := record.Spec
+	if err := c.admission(ctx, original); err != nil {
 		return LeadCustody{}, err
 	}
-	if record.Resume == nil {
+	binding, err := c.managedResumeBinding(ctx, record, request.Cohort != nil)
+	if err != nil {
+		return LeadCustody{}, err
+	}
+	source, err := c.resumeSource(ctx, record, binding, predecessor, request.Archive)
+	if err != nil {
+		return LeadCustody{}, err
+	}
+	if err := checkResumeRequest(request, original, predecessor, source); err != nil {
+		return LeadCustody{}, err
+	}
+	if reflect.DeepEqual(record.Resume, source.Completed) {
+		if record.Resume != nil && record.Resume.Request.OperationID == request.OperationID {
+			return LeadCustody{}, ErrConflict
+		}
+		if err := reserveResumeCapacity(record, request); err != nil {
+			return LeadCustody{}, err
+		}
 		if err := c.checkpoint(record, func(next *continuation) {
 			next.Schema = 2
 			if request.Cohort != nil {
 				next.Schema = 3
 			}
-			next.Resume = &managedResumeContinuation{Request: request, Phase: Accepted}
+			if request.Archive != nil {
+				next.Schema = 4
+			}
+			next.Resume = &ManagedResumeRecord{Request: request, Phase: Accepted}
 		}); err != nil {
 			return LeadCustody{}, err
 		}
-	} else if !reflect.DeepEqual(record.Resume.Request, request) {
+	} else if record.Resume == nil || !reflect.DeepEqual(record.Resume.Request, request) {
 		return LeadCustody{}, ErrConflict
 	}
 	if record.Resume.Phase == Ready || record.Resume.Phase == LeadProved && request.Cohort == nil {
 		if err := c.admission(ctx, original); err != nil {
 			return LeadCustody{}, err
 		}
-		return record.currentCustody(binding)
+		return c.currentCustody(ctx, record, binding)
 	}
 	if c.RequireInstalledStartAdmission {
 		bound, err := c.bindInstalledStartAdmission(original)
@@ -271,7 +341,58 @@ func (c *Controller) resumeManaged(ctx context.Context, predecessor LeadCustody,
 			return LeadCustody{}, err
 		}
 	}
-	return record.currentCustody(binding)
+	return c.currentCustody(ctx, record, binding)
+}
+
+func (c *Controller) resumeSource(ctx context.Context, record *continuation, binding session.BackendBinding,
+	predecessor LeadCustody, link *ManagedResumeLink,
+) (ManagedResumeArchive, error) {
+	var source ManagedResumeArchive
+	if link != nil {
+		if !link.Valid() || c.ResumeArchive == nil {
+			return source, ErrHeld
+		}
+		archive, err := c.ResumeArchive(ctx, *link)
+		if err != nil {
+			return source, err
+		}
+		source = archive
+	}
+	prior, _, _, err := c.resolveResumeChain(ctx, *record, binding, source.Completed)
+	if err != nil || !reflect.DeepEqual(prior, predecessor) {
+		return ManagedResumeArchive{}, ErrConflict
+	}
+	return source, nil
+}
+
+func checkResumeRequest(request ManagedResumeSpec, original Spec, predecessor LeadCustody, source ManagedResumeArchive) error {
+	if err := request.validate(original, predecessor); err != nil {
+		return err
+	}
+	if request.Archive != nil {
+		cut, err := managedCut(request.Spec.Worker.ManagedResume, original, predecessor.Input)
+		if err != nil || !source.matches(request, predecessor.Binding, cut) {
+			return ErrConflict
+		}
+	}
+	return nil
+}
+
+// Reserve room for the immutable completed arm before any host issue.
+func reserveResumeCapacity(record *continuation, request ManagedResumeSpec) error {
+	// All variable strings in completed host, worker and owner witnesses are
+	// bounded by the matching request, with room for their repeated keys.
+	data, err := json.Marshal(record.custody())
+	if err != nil {
+		return err
+	}
+	shape := *record
+	shape.Resume = &ManagedResumeRecord{Request: request, Phase: Ready}
+	encoded, err := encode(shape)
+	if err != nil || len(encoded)+len(data)+4096+2048*request.memberCount() > continuationLimit {
+		return ErrHeld
+	}
+	return nil
 }
 
 func (c *Controller) managedResumeBinding(ctx context.Context, r *continuation, cohort bool) (session.BackendBinding, error) {

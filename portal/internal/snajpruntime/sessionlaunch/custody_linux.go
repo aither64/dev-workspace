@@ -165,7 +165,7 @@ func (c *Controller) openLead(ctx context.Context, accepted CreationRef, expecte
 		if original {
 			return record.custodyWithBinding(binding), nil
 		}
-		return record.currentCustody(binding)
+		return c.currentCustody(ctx, record, binding)
 	}
 	binding, err := c.retainedBinding(spec, record)
 	if errors.Is(err, agentbackend.ErrNotBound) {
@@ -186,7 +186,7 @@ func (c *Controller) openLead(ctx context.Context, accepted CreationRef, expecte
 	}
 	proof := record.custodyWithBinding(binding)
 	if !original {
-		proof, err = record.currentCustody(binding)
+		proof, err = c.currentCustody(ctx, record, binding)
 	}
 	if err != nil {
 		return LeadCustody{}, err

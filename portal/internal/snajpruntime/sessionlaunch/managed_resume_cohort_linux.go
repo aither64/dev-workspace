@@ -30,7 +30,7 @@ type ManagedResumeMemberSpec struct {
 	FirstInput sessionview.Receipt      `json:"first_input"`
 }
 
-type managedResumeMember struct {
+type ManagedResumeMemberProgress struct {
 	Worker supervisor.WorkerRequestRef `json:"worker"`
 	Ready  *supervisor.WorkerReceipt   `json:"ready,omitempty"`
 }
@@ -88,7 +88,7 @@ func (r ManagedResumeSpec) verifyCohortBinding(binding session.BackendBinding) e
 	return nil
 }
 
-func (r managedResumeContinuation) validateMembers(original continuation) error {
+func (r ManagedResumeRecord) validateMembers() error {
 	cohort := r.Request.Cohort
 	if cohort == nil {
 		if len(r.Members) != 0 {
@@ -100,18 +100,19 @@ func (r managedResumeContinuation) validateMembers(original continuation) error 
 		len(r.Members) > len(cohort.Members) || (r.Phase != LeadProved && r.Phase != Ready && len(r.Members) != 0) {
 		return ErrConflict
 	}
+	lead := r.Request.Spec.Worker.ManagedResume
 	members, adds := map[string]bool{}, map[string]bool{}
 	requests := map[string]bool{r.Request.Spec.Worker.ID: true}
-	sessions := map[string]bool{original.Owner.SessionID: true}
-	instances := map[string]bool{original.Owner.InstanceID: true}
+	sessions := map[string]bool{lead.Owner.SessionID: true}
+	instances := map[string]bool{lead.Owner.InstanceID: true}
 	if r.Owner != nil {
 		instances[r.Owner.InstanceID] = true
 	}
 	for i, m := range cohort.Members {
 		w, prior := m.Request, m.Request.ManagedResume
-		if _, err := supervisor.MemberStageRef(*original.Supervisor, w); err != nil ||
-			w.Action != supervisor.WorkerResume || prior.Predecessor.Host != *original.Supervisor ||
-			w.WorkingDirectory != original.Spec.Worker.WorkingDirectory ||
+		if _, err := supervisor.MemberStageRef(lead.Predecessor.Host, w); err != nil ||
+			w.Action != supervisor.WorkerResume || prior.Predecessor.Host != lead.Predecessor.Host ||
+			w.WorkingDirectory != r.Request.Spec.Worker.WorkingDirectory ||
 			members[w.Member] || adds[w.AddID] || requests[w.ID] || sessions[w.SessionID] || instances[prior.Owner.InstanceID] {
 			return ErrConflict
 		}
@@ -177,7 +178,7 @@ func (c *Controller) continueResumeMembers(ctx context.Context, record *continua
 			if err != nil || worker != expected {
 				return ErrHeld
 			}
-			if err := c.checkpointMember(record, i, managedResumeMember{Worker: worker}); err != nil {
+			if err := c.checkpointMember(record, i, ManagedResumeMemberProgress{Worker: worker}); err != nil {
 				return err
 			}
 			if check(ctx) != nil || gate.ReleaseStopped(ctx, member) != nil {
@@ -224,10 +225,10 @@ func (c *Controller) continueResumeMembers(ctx context.Context, record *continua
 	})
 }
 
-func (c *Controller) checkpointMember(record *continuation, index int, progress managedResumeMember) error {
+func (c *Controller) checkpointMember(record *continuation, index int, progress ManagedResumeMemberProgress) error {
 	return c.checkpoint(record, func(next *continuation) {
 		resume := *next.Resume
-		resume.Members = append([]managedResumeMember(nil), resume.Members...)
+		resume.Members = append([]ManagedResumeMemberProgress(nil), resume.Members...)
 		if index == len(resume.Members) {
 			resume.Members = append(resume.Members, progress)
 		} else {
