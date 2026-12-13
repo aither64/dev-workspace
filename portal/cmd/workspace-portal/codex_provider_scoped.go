@@ -1354,12 +1354,20 @@ func recheckProviderForkTemporaryWork(ctx context.Context, client *workspacecode
 	cwds := map[string]bool{}
 	for _, p := range providerForkTargets(source) {
 		affected[p.Thread.ID] = true
+		// A loaded descendant can still name the worker's original native
+		// thread as its parent after a provider fork replaced that thread.
+		if original := p.Current.Key.OriginalThreadID; original != "" {
+			affected[original] = true
+		}
 		cwds[p.Thread.Cwd] = true
 	}
 	unrelated := map[string]bool{}
 	for _, p := range source.Origins {
 		if !affected[p.Thread.ID] {
 			unrelated[p.Thread.ID] = true
+			if original := p.Current.Key.OriginalThreadID; original != "" {
+				unrelated[original] = true
+			}
 		}
 	}
 	for _, id := range ids {

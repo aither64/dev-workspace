@@ -512,6 +512,8 @@ session order. Under those locks it rechecks the complete current roster, socket
 generation, creation incarnation and execution blockers. Affected conversations
 and their proved descendants must be idle and drained. Unclear ancestry or state
 refuses preparation; unrelated threads on the shared server are outside the scope.
+A descendant can still name a worker's original native thread after a switch.
+The retained worker binding identifies whose descendant it is.
 A trusted callback supplies the environment for each full session/member binding
 key. The helper freezes a private copy before effects and refuses missing,
 mismatched or unsupported settings. This captures the owning configuration;

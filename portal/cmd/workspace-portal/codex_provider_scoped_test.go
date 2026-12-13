@@ -1470,6 +1470,27 @@ func TestProviderForkRejectsKnownWrongChildAndDescendantWork(t *testing.T) {
 	}
 }
 
+func TestProviderForkUsesOriginalParentAfterWorkerReplacement(t *testing.T) {
+	f := newForkProviderFixture(t)
+	first, second := f.source.Participants[0], f.source.Participants[1]
+	first.Thread.ID = "one-replacement"
+	second.Thread.Cwd = first.Thread.Cwd
+	f.source.Origins = []providerForkSource{first, second}
+	f.fault = "descendant-busy" // The loaded leaf still names "one" as its parent.
+
+	f.source.Participants = []providerForkSource{first}
+	var readiness *providerForkCaptureReadiness
+	err := recheckProviderForkTemporaryWork(context.Background(), f.client, f.source)
+	if !errors.As(err, &readiness) || readiness.Reason != "source_active" {
+		t.Fatalf("busy descendant of original parent did not hold its worker: %v", err)
+	}
+
+	f.source.Participants = []providerForkSource{second}
+	if err := recheckProviderForkTemporaryWork(context.Background(), f.client, f.source); err != nil {
+		t.Fatalf("descendant of another worker blocked the switch: %v", err)
+	}
+}
+
 func TestProviderForkRetainsDuplicateKnownReplyBeforeRefusal(t *testing.T) {
 	f := newForkProviderFixture(t)
 	f.fault = "duplicate-child"
