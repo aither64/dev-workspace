@@ -21,6 +21,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -440,6 +441,82 @@ func addSecondProvider(f *managedFixture) (Profile, backend.Model) {
 		f.live.Selection = &launch
 	}
 	return profile, model
+}
+
+func TestManagedPrimaryUsesPublishedSuccessorAndOriginalScope(t *testing.T) {
+	f := newSelectableManagedFixture(t, "noop", "")
+	live := f.live
+	lead := &live.Custody
+	original := lead.Owner
+	live.OriginalBinding = lead.Binding
+	lead.Binding.Revision++
+	lead.Binding.Conversations = append(slices.Clone(lead.Binding.Conversations), session.BackendConversation{
+		Address: "implementer0", State: "ready", Incarnation: strings.Repeat("3", 64), NativeID: strings.Repeat("3", 32),
+	})
+	// This proof test never opens the executable. Give the predecessor
+	// descriptor the canonical store path required by the staged Resume.
+	live.Supervisor.Descriptor.AppStorePath = "/nix/store/" + strings.Repeat("a", 32) + "-managed-fixture"
+	previousHost, previousWorker := live.Supervisor, lead.Worker
+	live.Host.RequestID = "71234567-89ab-cdef-0123-456789abcdef"
+	live.Host.InvocationID = strings.Repeat("7", 32)
+	live.Supervisor.Descriptor.RequestID = live.Host.RequestID
+	live.Supervisor.Descriptor.ReplacesRequestID = previousHost.Descriptor.RequestID
+	live.Supervisor.InvocationID = live.Host.InvocationID
+	lead.Spec.Descriptor, lead.Supervisor = live.Supervisor.Descriptor, live.Supervisor
+	lead.Host, lead.Running = live.Host.RequestRef, live.Host
+	lead.Owner.InstanceID = strings.Repeat("8", 32)
+	lead.Owner.PID++
+	worker := &lead.Spec.Worker
+	worker.ID = "81234567-89ab-cdef-0123-456789abcdef"
+	worker.Action, worker.Name, worker.SessionID = supervisor.WorkerResume, "", original.SessionID
+	worker.PreviousRequestID, worker.AllowPrimarySelection = previousWorker.RequestID, true
+	worker.ManagedResume = supervisor.ManagedResumeProjection{
+		Predecessor: supervisor.ManagedResumePredecessor{Host: previousHost, Worker: previousWorker, EnvironmentDigest: strings.Repeat("a", 64)},
+		Owner:       original, ReadySHA256: strings.Repeat("b", 64),
+		Cut: "1:2:1:3:1:4:8:90:" + strings.Repeat("a", 64) + ":1:" + lead.Spec.InitialOperationID,
+	}
+	ref, err := supervisor.LeadStageRef(live.Supervisor, *worker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lead.Worker, live.Worker.Request.Worker = ref, ref
+	live.Worker.Request.Host = live.Supervisor.WorkerHost()
+	live.Worker.Receipt = &supervisor.WorkerReceipt{RequestID: worker.ID, State: supervisor.WorkerReady,
+		Owner: lead.Owner, PreviousOwner: original}
+	launch := cloneSelectionLaunch(*live.Selection)
+	launch.Catalog.Owner = lead.Owner
+	launch.Request.Executable = filepath.Join(lead.Spec.Descriptor.AppStorePath, "bin", "snajpagent")
+	launch.Request.Name, launch.Request.SessionID, launch.Request.ResumeCut = "", worker.SessionID, worker.ManagedResume.Cut
+	launch.Request.ConfigPath = filepath.Join(lead.Spec.InstanceDirectory, "members", "lead", "config-"+worker.ID+".ini")
+	live.Selection = &launch
+
+	origin, err := originalLead(f.scope, live)
+	if err != nil || origin.Owner != lead.Owner || origin.Owner == original {
+		t.Fatalf("current owner with original scope = %+v, %v", origin, err)
+	}
+	if _, err := selectionLaunch(live, origin); err != nil {
+		t.Fatalf("exact successor launch: %v", err)
+	}
+	for name, change := range map[string]func(*LiveLead){
+		"wrong previous owner":    func(bad *LiveLead) { bad.Worker.Receipt.PreviousOwner = ownerlaunch.Owner{} },
+		"wrong replacement":       func(bad *LiveLead) { bad.Custody.Spec.Descriptor.ReplacesRequestID = "" },
+		"wrong staged session":    func(bad *LiveLead) { bad.Custody.Spec.Worker.SessionID = strings.Repeat("c", 32) },
+		"unproved original scope": func(bad *LiveLead) { bad.OriginalBinding = session.BackendBinding{} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			bad := live
+			receipt := *bad.Worker.Receipt
+			bad.Worker.Receipt = &receipt
+			change(&bad)
+			if _, err := originalLead(f.scope, bad); err == nil {
+				t.Fatal("accepted contradictory successor custody")
+			}
+		})
+	}
+	launch.Request.ResumeCut = ""
+	if _, err := selectionLaunch(live, origin); err == nil {
+		t.Fatal("accepted a launch without the staged Resume cut")
+	}
 }
 
 func TestManagedPrimarySharedProviderHandler(t *testing.T) {

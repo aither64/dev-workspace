@@ -41,6 +41,7 @@
         </div>
         {{if or .ProtectedProviderSettings .GoalPolicySupported}}{{template "session-settings-popup" .}}{{end}}
         {{template "session-connection-notice"}}
+        {{if .ProtectedActivity}}{{template "protected-worker-activity" "lead"}}{{end}}
         <div class="transcript-history">
           {{if .ProtectedPaging}}<div id="history-controls" class="history-controls" hidden><button id="load-older" type="button" class="quiet" hidden>Load older</button><button id="repair-history" type="button" class="quiet" hidden>Retry history</button></div>{{end}}
           <div id="transcript" class="transcript"><div id="transcript-entries" role="log" aria-label="Conversation"><p class="empty">Loading conversation…</p></div></div>
@@ -71,6 +72,7 @@
         {{end}}
         <div id="team-member-history" hidden>
           <h3 id="team-member-history-title">Conversation</h3>
+          {{if .ProtectedActivity}}{{template "protected-worker-activity" "member"}}{{end}}
           <div id="team-member-history-entries"></div>
           <button type="button" class="quiet" id="team-member-history-older" hidden>Load older</button>
           <p class="notice" id="team-member-history-status" role="status" hidden></p>
@@ -85,6 +87,7 @@
           <p id="session-resources-status" class="notice" role="status" hidden></p>
           <div id="session-resource-sample"></div>
         </section>
+        {{template "session-monitors-panel" "protected"}}
       </section>
       {{end}}
       {{if .ProtectedNavigation}}
@@ -174,14 +177,7 @@
         <div data-coordination data-coordination-session="{{.Session.Slug}}" data-coordination-observation="{{.Session.ObservationIdentity}}" class="coordination-layout">Loading reservations…</div>
       </section>
         <section id="services" class="resource-panel" role="tabpanel" aria-labelledby="resource-tab-services" hidden>{{template "services" .}}</section>
-        <section id="monitors" class="resource-panel" role="tabpanel" aria-labelledby="resource-tab-monitors" hidden>
-          <div class="section-heading"><h2>Monitors</h2></div>
-          <p class="muted">See registered monitors, their results and notification status.</p>
-          <p data-monitor-warning class="notice warning" role="status" hidden></p>
-          <p data-monitor-status class="muted" role="status" hidden></p>
-          <div data-monitor-current class="table-scroll" hidden></div>
-          <details data-monitor-history hidden><summary data-monitor-history-label>Completed monitors</summary><div data-monitor-completed class="table-scroll"></div></details>
-        </section>
+        {{template "session-monitors-panel" "ordinary"}}
       </section>
       <section id="settings" class="tab-panel" role="tabpanel" aria-labelledby="session-tab-settings">
         <div class="section-heading"><h2>Settings</h2></div>
@@ -479,7 +475,7 @@
 {{define "settings-edit-icon"}}<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="m15 5 4 4M4 20l4-1L20 7a2.8 2.8 0 0 0-4-4L4 15z"/></svg>{{end}}
 {{define "team-thread-id"}}{{if .}}<div class="team-thread"><code title="{{.}}">{{shortThread .}}</code><button type="button" class="quiet icon-button" data-copy data-copy-value="{{.}}" title="Copy thread ID" aria-label="Copy thread ID"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V4H4v12h4"/></svg></button><span class="copy-feedback visually-hidden" role="status"></span></div>{{end}}{{end}}
 {{define "team-member-row"}}
-<tr{{if .Stats}} data-team-stats="{{.Address}}" data-monitor-thread="{{.Thread}}"{{end}}><td>{{if .URL}}<a href="{{.URL}}"><code>{{.Address}}</code></a>{{else}}<code>{{.Address}}</code>{{end}}<small class="team-member-detail muted">{{.StateLabel}} · Saved: {{if eq .Access "workspace_write"}}Workspace write{{else if eq .Access "read_only"}}Read only{{else}}Access unrecorded{{end}}</small>{{template "team-thread-id" .Thread}}</td>{{if .Stats}}{{template "team-statistic-cells"}}{{else}}<td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td>{{end}}<td><div class="team-settings"><span><span data-team-settings-summary="{{.Address}}">{{if .Model}}{{.Model}} · {{.Effort}}{{else}}Loading settings…{{end}}</span><span class="badge" data-team-daybreak-badge="{{.Address}}" hidden>Daybreak</span><small class="team-member-detail muted" data-team-provider-summary="{{.Address}}"></small></span><button type="button" class="quiet icon-button" data-team-settings="{{.Address}}"{{if .DeferredModel}} data-deferred-model{{end}} data-model="{{.Model}}" data-effort="{{.Effort}}" data-conversation-scope="{{.Scope}}" data-generation="{{.Generation}}" aria-label="Edit {{.Address}} settings" title="{{if .CanSettings}}Edit {{.Address}} settings{{else}}{{.SettingsReason}}{{end}}" aria-haspopup="dialog" aria-controls="team-settings-dialog"{{if not .CanSettings}} disabled{{end}}>{{template "settings-edit-icon"}}</button></div></td><td>{{if .ProtectedHistory}}<button type="button" class="quiet team-action" data-team-member-history="{{.Address}}" data-team-member-scope="{{.Scope}}">Conversation</button>{{end}}{{if .CanRemove}}<button type="button" class="quiet team-action" data-team-remove="{{.Address}}">Remove</button>{{end}}{{if .CanRetry}}<button type="button" class="quiet team-action" data-team-retry="{{.Address}}">Retry</button>{{end}}</td></tr>
+<tr{{if .Stats}} data-team-stats="{{.Address}}" data-monitor-thread="{{.Thread}}"{{end}}><td>{{if .URL}}<a href="{{.URL}}"><code>{{.Address}}</code></a>{{else}}<code>{{.Address}}</code>{{end}}<small class="team-member-detail muted">{{if .Role}}{{.Role}} · {{end}}{{.StateLabel}} · Saved: {{if eq .Access "workspace_write"}}Workspace write{{else if eq .Access "read_only"}}Read only{{else}}Access unrecorded{{end}}</small>{{template "team-thread-id" .Thread}}</td>{{if .Stats}}{{template "team-statistic-cells"}}{{else}}<td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td>{{end}}<td><div class="team-settings"><span><span data-team-settings-summary="{{.Address}}">{{if .Model}}{{.Model}} · {{.Effort}}{{else}}Loading settings…{{end}}</span><span class="badge" data-team-daybreak-badge="{{.Address}}" hidden>Daybreak</span><small class="team-member-detail muted" data-team-provider-summary="{{.Address}}"></small></span><button type="button" class="quiet icon-button" data-team-settings="{{.Address}}"{{if .DeferredModel}} data-deferred-model{{end}} data-model="{{.Model}}" data-effort="{{.Effort}}" data-conversation-scope="{{.Scope}}" data-generation="{{.Generation}}" aria-label="Edit {{.Address}} settings" title="{{if .CanSettings}}Edit {{.Address}} settings{{else}}{{.SettingsReason}}{{end}}" aria-haspopup="dialog" aria-controls="team-settings-dialog"{{if not .CanSettings}} disabled{{end}}>{{template "settings-edit-icon"}}</button></div></td><td>{{if .ProtectedHistory}}<button type="button" class="quiet team-action" data-team-member-history="{{.Address}}" data-team-member-scope="{{.Scope}}">Conversation</button>{{end}}{{if .CanRemove}}<button type="button" class="quiet team-action" data-team-remove="{{.Address}}">Remove</button>{{end}}{{if .CanRetry}}<button type="button" class="quiet team-action" data-team-retry="{{.Address}}">Retry</button>{{end}}</td></tr>
 {{end}}
 
 
@@ -648,4 +644,24 @@
 
 {{define "session-tab-files"}}
         <a id="session-tab-files" class="tab" href="#files" role="tab" aria-selected="false" aria-controls="files" data-session-tab="files" title="Files" aria-label="Files"><span class="rail-icon" aria-hidden="true">▤</span><span class="rail-label">Files</span></a>
+{{end}}
+
+
+{{define "protected-worker-activity"}}
+<p id="protected-{{.}}-activity" class="muted" role="status" hidden>
+  <span data-worker-activity></span>
+  <span data-worker-control></span>
+  <time data-worker-observed-at hidden></time>
+</p>
+{{end}}
+
+{{define "session-monitors-panel"}}
+        <section id="monitors" class="resource-panel"{{if eq . "ordinary"}} role="tabpanel" aria-labelledby="resource-tab-monitors" hidden{{end}}>
+          <div class="section-heading"><h2>Monitors</h2></div>
+          <p class="muted">See registered monitors, their results and notification status.</p>
+          <p data-monitor-warning class="notice warning" role="status" hidden></p>
+          <p data-monitor-status class="muted" role="status" hidden></p>
+          <div data-monitor-current class="table-scroll" hidden></div>
+          <details data-monitor-history hidden><summary data-monitor-history-label>Completed monitors</summary><div data-monitor-completed class="table-scroll"></div></details>
+        </section>
 {{end}}

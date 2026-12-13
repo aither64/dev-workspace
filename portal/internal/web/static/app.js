@@ -3,8 +3,9 @@
   let sharedTranscriptPresentation = null, sharedTranscriptVisible = null;
   const protectedSendFrontier = Symbol("protectedSendFrontier");
   const protectedStopFrontier = Symbol("protectedStopFrontier");
+  const protectedControllerAttached = Symbol("protectedControllerAttached");
   const apiPath = (slug, operation) => `/api/sessions/${encodeURIComponent(slug)}/${operation}`;
-  const createRequest = (fetchRequest) => async (path, {readSendFrontier, readStopFrontier, expectedStatus, ...options} = {}) => {
+  const createRequest = (fetchRequest) => async (path, {readSendFrontier, readStopFrontier, readControllerAttached, readControllerBusy, expectedStatus, ...options} = {}) => {
     const headers = new Headers(options.headers);
     if (!headers.has("Content-Type")) headers.set("Content-Type", "application/json");
     const response = await fetchRequest(path, {
@@ -22,12 +23,18 @@
       data = {};
     }
     options.signal?.throwIfAborted();
-    if (!response.ok) { const error = new Error(data.error || `Request failed (${response.status})`); error.status = response.status; error.code = data.code; error.currentTarget = data.currentTarget; error.receiptId = data.receiptId; error.notSent = data.notSent === true; error.retryable = typeof data.retryable === "boolean" ? data.retryable : undefined; error.pending = data.pending === true; error.clientUserMessageId = data.clientUserMessageId; error.delivery = data.delivery; error.stop = data.stop; throw error; }
+    if (!response.ok) { const error = new Error(data.error || `Request failed (${response.status})`); error.status = response.status; error.code = data.code; error.currentTarget = data.currentTarget; error.receiptId = data.receiptId; error.notSent = data.notSent === true; error.retryable = typeof data.retryable === "boolean" ? data.retryable : undefined; error.pending = data.pending === true; error.clientUserMessageId = data.clientUserMessageId; error.delivery = data.delivery; error.stop = data.stop;
+      if (readControllerBusy) error.controllerBusy = response.headers.get("X-Workspace-Controller-Busy") === "1";
+      throw error;
+    }
     if (readSendFrontier && data && typeof data === "object") {
       data[protectedSendFrontier] = response.headers.get("X-Workspace-Send-Frontier");
     }
     if (readStopFrontier && data && typeof data === "object") {
       data[protectedStopFrontier] = response.headers.get("X-Workspace-Stop-Frontier");
+    }
+    if (readControllerAttached && data && typeof data === "object") {
+      data[protectedControllerAttached] = response.headers.get("X-Workspace-Controller-Attached");
     }
     return data;
   };
@@ -1797,7 +1804,7 @@
     element.append(content);
   };
 
-  const createProtectedLeadClient = ({slug, scope, paging = false, direct = false, stop = false, request, onRetired}) => {
+  const createProtectedLeadClient = ({slug, scope, paging = false, direct = false, stop = false, activity = stop, request, onRetired}) => {
     if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(slug) || !/^[0-9a-f]{64}$/.test(scope)) return null;
     const unavailable = () => new Error("Conversation backend is unavailable");
     const readOrSend = (path, signal, options) => request(`/codex/conversations/${encodeURIComponent(slug)}/${path}`, {
@@ -1815,16 +1822,16 @@
       },
       ...(direct ? {message(attempt, retry, signal) {
         return readOrSend("message", signal, {
-          method: "POST", expectedStatus: 202,
+          method: "POST", expectedStatus: 202, readControllerBusy: !retry,
           headers: {"X-Workspace-Send-Frontier": attempt.selection},
           body: JSON.stringify({message: attempt.message, clientUserMessageId: attempt.id, retry,
             ...(attempt.attachmentIds?.length ? {attachmentIds: attempt.attachmentIds} : {})}),
         });
       }} : {}),
+      ...(activity ? {activity(signal) {
+        return readOrSend("activity", signal, {readStopFrontier: stop, readControllerAttached: true});
+      }} : {}),
       ...(stop ? {
-        activity(signal) {
-          return readOrSend("activity", signal, {readStopFrontier: true});
-        },
         interrupt(frontier, signal) {
           return readOrSend("interrupt", signal, {
             method: "POST", headers: {"X-Workspace-Stop-Frontier": frontier}, body: "{}",
@@ -1918,7 +1925,7 @@
       show(retry ? "Checking delivery…" : "Sending…");
       update();
       const current = () => currentScope() && active === read && read.isCurrent();
-      const settle = (sent) => {
+      const settle = (sent, busy = false) => {
         consume();
         const saved = store.load();
         if (!saved || JSON.stringify(saved[0]) !== JSON.stringify(original) || !store.remove(original.id)) {
@@ -1931,7 +1938,8 @@
           draftGeneration++;
           if (uploads?.ready() && sameAttemptAttachments(uploads.ids(), original.attachmentIds)) uploads.clear();
         }
-        show(sent ? "Sent" : "The message was not sent.");
+        show(sent ? "Sent" : busy && textarea?.value ?
+          "Another client has input control. Your draft is still here." : "The message was not sent.");
         refresh();
       };
       let abortRead;
@@ -1948,7 +1956,7 @@
       } catch (error) {
         if (!current()) return;
         if (read.signal.aborted) show(unknown);
-        else if (error.status === 503 && error.code === "message_not_sent" && error.notSent) settle(false);
+        else if (error.status === 503 && error.code === "message_not_sent" && error.notSent) settle(false, error.controllerBusy);
         else if (error.status === 409 && error.code === "message_pending" && error.pending &&
           error.clientUserMessageId === original.id && error.delivery === "") show("Message delivery is pending.");
         else show(unknown);
@@ -2147,6 +2155,42 @@
       attributes: true, attributeFilter: ["data-session", "data-session-backend", "data-conversation-scope"],
     });
     return clear;
+  };
+
+  const mountProtectedMonitors = ({page, browser, assets, request, slug, scope, current}) => {
+    const panel = page.getElementById("resources");
+    const root = page.getElementById("monitors");
+    if (!panel || !root) return null;
+    const reads = createReadScope();
+    let monitor = null, loading = false, inPage = true;
+    const visible = () => inPage && current() && panel.classList.contains("active");
+    const reportUnavailable = () => {
+      const status = root.querySelector("[data-monitor-status]");
+      status.textContent = "Monitor status unavailable.";
+      status.hidden = false;
+    };
+    const sync = async () => {
+      if (!visible()) { reads.pause(); monitor?.suspend(); return; }
+      reads.resume();
+      if (monitor) { monitor.resume(); return; }
+      if (loading) return;
+      loading = true;
+      try {
+        const {mountMonitors} = await import("/static/monitors.mjs?v=3");
+        if (!visible()) return;
+        monitor = mountMonitors({slug, request, reads, visible, demandOnly: true, document: page, window: browser,
+          createNotice: assets.createRefreshNotice,
+          selection: () => ({observation: scope, current: current()}),
+        });
+      } catch {
+        if (visible()) reportUnavailable();
+      } finally { loading = false; }
+    };
+    page.addEventListener("session-section-change", sync);
+    page.addEventListener("visibilitychange", sync);
+    browser.addEventListener("pagehide", () => { inPage = false; void sync(); });
+    browser.addEventListener("pageshow", () => { inPage = true; void sync(); });
+    return () => { reads.pause(); monitor?.suspend(); };
   };
 
   const loadGoalPolicy = () => import("/static/goal-ui.js?v=5");
@@ -2504,6 +2548,34 @@
     return reset;
   };
 
+  const mountProtectedWorkerActivity = (element, browser) => {
+    if (!element) return null;
+    const activity = element.querySelector("[data-worker-activity]");
+    const controller = element.querySelector("[data-worker-control]");
+    const timeLabel = element.querySelector("[data-worker-observed-at]");
+    let expiry = null;
+    const cancel = () => { if (expiry !== null) browser.clearTimeout(expiry); expiry = null; };
+    const show = (snapshot, attached) => {
+      cancel();
+      const observed = snapshot?.observedAtMs;
+      const sampleTime = Number.isSafeInteger(observed) && observed > 0 ? new Date(observed) : null;
+      const age = sampleTime ? Math.max(0, Date.now() - observed) : Infinity;
+      const expired = Boolean(sampleTime) && (snapshot.stale || age >= 30_000);
+      const label = {working: "Turn in progress", goals_active: "Goals active", idle: "Idle"}[snapshot?.currentState];
+      activity.textContent = expired ? "Activity is out of date." : label || "Activity unavailable";
+      controller.textContent = !expired && sampleTime && attached === "1" ? "Another client had input control at the last check." :
+        !expired && sampleTime && attached === "0" ? "No other client had input control at the last check." : "Input control status is unknown.";
+      timeLabel.hidden = !sampleTime;
+      if (sampleTime) {
+        timeLabel.dateTime = sampleTime.toISOString();
+        timeLabel.textContent = sampleTime.toLocaleTimeString();
+        if (!expired) expiry = browser.setTimeout(() => show({...snapshot, stale: true}), 30_000 - age);
+      }
+      element.hidden = false;
+    };
+    return {show, clear() { cancel(); element.hidden = true; }};
+  };
+
   const mountProtectedTeam = ({body, page, browser, assets, request, currentScope}) => {
     const panel = page.getElementById("team");
     if (!panel?.hasAttribute("data-protected-team")) return null;
@@ -2526,14 +2598,36 @@
     const older = page.getElementById("team-member-history-older");
     const status = page.getElementById("team-member-history-status");
     const reads = createReadScope();
+    const memberActivity = mountProtectedWorkerActivity(page.getElementById("protected-member-activity"), browser);
+    const activityReads = createReadScope();
     let selected, cursor;
     const clear = () => {
       clearIRC();
       reads.pause();
+      activityReads.pause();
+      memberActivity?.clear();
       selected = cursor = null;
       historyPanel.hidden = true;
       entries.replaceChildren();
       older.hidden = status.hidden = true;
+    };
+    const observe = async () => {
+      if (!memberActivity || !selected || !active()) return;
+      activityReads.pause(); activityReads.resume();
+      const read = activityReads.begin(assets.refreshPolicy?.detailsDeadlineMs), target = selected;
+      const current = () => read.isCurrent() && active() && selected === target;
+      try {
+        const result = await request(`${apiPath(slug, "team-stats")}?member=${encodeURIComponent(target.address)}`, {
+          signal: read.signal, mode: "same-origin", credentials: "same-origin", redirect: "error", cache: "no-store",
+          headers: {"X-Workspace-Conversation-Scope": target.scope}, readControllerAttached: true,
+        });
+        if (!current()) return;
+        const row = result?.members?.length === 1 ? result.members[0] : null;
+        const sample = row?.address === target.address && row.snapshot?.threadId === target.scope ? row.snapshot : null;
+        memberActivity.show(sample, result?.[protectedControllerAttached]);
+      } catch {
+        if (current()) memberActivity.show();
+      } finally { read.finish(); }
     };
     const load = async () => {
       if (!selected || !active()) return;
@@ -2575,27 +2669,44 @@
     panel.addEventListener("click", event => {
       const control = event.target.closest("[data-team-member-history]");
       if (!control || !active()) return;
-      clear(); reads.resume();
+      clear(); reads.resume(); suspended = false;
       selected = {address: control.dataset.teamMemberHistory, scope: control.dataset.teamMemberScope};
       title.textContent = selected.address;
       historyPanel.hidden = false;
       void load();
+      void observe();
     });
     older.addEventListener("click", load);
-    page.addEventListener("session-section-change", () => { if (!active()) clear(); });
-    page.addEventListener("visibilitychange", () => { if (!active()) clear(); });
-    browser.addEventListener("pagehide", clear);
+    let suspended = false;
+    const suspend = () => {
+      clearIRC();
+      suspended = true;
+      reads.pause(); activityReads.pause(); memberActivity?.clear();
+      cursor = null; entries.replaceChildren(); older.hidden = status.hidden = true;
+    };
+    const resume = () => {
+      if (!active()) { suspend(); return; }
+      if (!suspended || !selected) return;
+      suspended = false; reads.resume();
+      void load(); void observe();
+    };
+    page.addEventListener("session-section-change", resume);
+    page.addEventListener("visibilitychange", resume);
+    browser.addEventListener("pagehide", suspend);
+    browser.addEventListener("pageshow", resume);
+    browser.addEventListener("focus", observe);
     return clear;
   };
 
-  const mountProtectedStop = ({page, client, currentScope, consume, refresh}) => {
+  const mountProtectedStop = ({page, browser, client, currentScope, consume, refresh}) => {
     const button = page.getElementById("interrupt");
     const notice = page.getElementById("message-stop-status");
-    if (!button || !notice || !client.activity) return null;
+    const display = mountProtectedWorkerActivity(page.getElementById("protected-lead-activity"), browser);
+    if (!client.activity || !button && !display) return null;
     let frontier = "", reading = null, stopping = null;
-    const update = () => { button.disabled = !currentScope() || !frontier || Boolean(stopping); };
+    const update = () => { if (button) button.disabled = !currentScope() || !frontier || Boolean(stopping); };
     const show = (message, failed = false) => {
-      if (!currentScope()) return;
+      if (!notice || !currentScope()) return;
       notice.textContent = message;
       notice.className = failed ? "notice warning" : "notice";
       notice.hidden = !message;
@@ -2608,16 +2719,17 @@
       try {
         const activity = await client.activity(AbortSignal.any([request.signal, AbortSignal.timeout(3000)]));
         if (reading !== request || !currentScope()) return;
+        display?.show(activity, activity[protectedControllerAttached]);
         const offered = activity[protectedStopFrontier];
         frontier = typeof offered === "string" && /^[0-9a-f]{32}$/.test(offered) ? offered : "";
       } catch {
-        if (reading === request) frontier = "";
+        if (reading === request && currentScope()) { frontier = ""; display?.show(); }
       } finally {
         if (reading === request) reading = null;
         update();
       }
     };
-    button.addEventListener("click", async () => {
+    button?.addEventListener("click", async () => {
       if (!currentScope() || !frontier || stopping) return;
       const selection = frontier;
       reading?.abort();
@@ -2643,13 +2755,17 @@
         if (currentScope()) refresh();
       }
     });
-    return {read, clear() {
-      reading?.abort();
-      reading = null;
+    const pauseRead = () => {
+      reading?.abort(); reading = null;
+      frontier = ""; display?.clear(); update();
+    };
+    return {read, pauseRead, clear() {
+      pauseRead();
       stopping?.abort();
       stopping = null;
       frontier = "";
-      button.textContent = "Stop";
+      if (button) button.textContent = "Stop";
+      display?.clear();
       update();
     }};
   };
@@ -2665,7 +2781,9 @@
     const notice = page.getElementById("conversation-connection");
     const transcript = paging ? page.getElementById("transcript") : null;
     let retired = false, navigating = false, goalView = null, protectedSettings = null;
-    const client = createProtectedLeadClient({slug, scope, paging, direct, stop: Boolean(page.getElementById("interrupt")), request, onRetired: retire});
+    const stopAvailable = Boolean(page.getElementById("interrupt"));
+    const client = createProtectedLeadClient({slug, scope, paging, direct, stop: stopAvailable,
+      activity: stopAvailable || Boolean(page.getElementById("protected-lead-activity")), request, onRetired: retire});
     if (!entries || !notice) return;
     if (!client || !hasTranscriptPagingHelpers(assets)) {
       entries.textContent = "Conversation backend is unavailable.";
@@ -2697,7 +2815,7 @@
     const repair = page.getElementById("repair-history");
     let threadID = "", sync = null;
     let historyRead = null, displayedFrontier = "", retryKind = "";
-    let newestFence = new AbortController(), historyLost = false, composer = null, clearResources = null, clearTeam = null, clearNavigation = null, stop = null;
+    let newestFence = new AbortController(), historyLost = false, composer = null, clearResources = null, clearTeam = null, clearNavigation = null, clearMonitors = null, stop = null;
     const changedHistory = new Error("Conversation history changed");
     const currentScope = () => !page.hidden && body.dataset.session === slug && body.dataset.sessionBackend === backend &&
       body.dataset.conversationScope === scope &&
@@ -2745,6 +2863,7 @@
       clearResources?.();
       clearTeam?.();
       clearNavigation?.();
+      clearMonitors?.();
       sync?.destroy();
       showConnectionLoss("Conversation backend is unavailable", () => {
         if (navigating || !currentScope()) return;
@@ -2887,10 +3006,14 @@
     };
     older?.addEventListener("click", () => { void readEarlier("older"); });
     repair?.addEventListener("click", () => { void readEarlier(history.repairCursor ? "repair" : retryKind); });
-    stop = mountProtectedStop({page, client, currentScope: () => !retired && currentScope(), consume, refresh: () => sync?.retry()});
+    const activeConversation = () => !retired && currentScope() && (page.getElementById("codex")?.classList.contains("active") ?? true);
+    stop = mountProtectedStop({page, browser, client, currentScope: activeConversation, consume, refresh: () => sync?.retry()});
     const refresh = () => { void stop?.read(); sync?.retry(); };
-    void stop?.read();
-    browser.addEventListener("focus", () => { void stop?.read(); });
+    const observeLead = () => { if (activeConversation()) void stop?.read(); else stop?.pauseRead(); };
+    browser.addEventListener("focus", observeLead);
+    browser.addEventListener("pageshow", observeLead);
+    page.addEventListener("visibilitychange", observeLead);
+    page.addEventListener("session-section-change", observeLead);
     sync = assets.createConversationSync({
       eventStream: false,
       window: browser,
@@ -2992,6 +3115,7 @@
       isRetired: () => retired, onRetired: retire,
     });
     clearTeam = mountProtectedTeam({body, page, browser, assets, request, currentScope: () => !retired && currentScope()});
+    clearMonitors = mountProtectedMonitors({page, browser, assets, request, slug, scope, current: currentGoalScope});
     if (body.dataset.protectedNavigation === "true") {
       clearNavigation = mountProtectedNavigation({page, browser, assets, request, slug, scope, current: currentGoalScope, retire});
     }
@@ -3001,7 +3125,8 @@
     browser.addEventListener("hashchange", selectSection);
     browser.addEventListener("popstate", selectSection);
     selectSection();
-    const suspend = () => { clear(); composer?.pause(); stop?.clear(); protectedSettings?.suspend(); clearResources?.(); clearTeam?.(); };
+    if (!tabs.length) observeLead();
+    const suspend = () => { clear(); composer?.pause(); stop?.clear(); protectedSettings?.suspend(); clearResources?.(); clearMonitors?.(); };
     browser.addEventListener("pagehide", suspend);
     page.addEventListener("visibilitychange", () => { if (page.hidden) suspend(); });
     return {sendFrontier: () => {
@@ -6388,7 +6513,7 @@
       headers.set("X-Workspace-Pi-Generation", monitorGeneration());
       return createRequest(piPageScope.fetch)(path, {...options, headers});
     } : request;
-    void import("/static/monitors.mjs?v=2").then(({mountMonitors}) => {
+    void import("/static/monitors.mjs?v=3").then(({mountMonitors}) => {
       monitorView = mountMonitors({slug, request: monitorRequest,
         reads: pageReads, createNotice: conversationAssets.createRefreshNotice,
         selection: () => ({observation: body.dataset.sessionObservation || "", member: selectedMember,

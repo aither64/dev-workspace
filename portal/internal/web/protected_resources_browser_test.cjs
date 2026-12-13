@@ -9,7 +9,7 @@ async function main() {
   try {
     const page = await browser.newPage({ignoreHTTPSErrors: true});
     const errors = [];
-    let reads = 0, fileReads = 0, repositoryReads = 0;
+    let reads = 0, fileReads = 0, repositoryReads = 0, monitorReads = 0;
     page.on("pageerror", error => errors.push(error.message));
     page.on("request", request => {
       const path = new URL(request.url());
@@ -17,6 +17,10 @@ async function main() {
         assert.match(request.headers()["x-workspace-conversation-scope"], /^[0-9a-f]{64}$/);
         if (path.pathname.endsWith("/directory")) fileReads++;
         else repositoryReads++;
+      }
+      if (path.pathname.endsWith("/monitors")) {
+        assert.match(request.headers()["x-session-observation"], /^[0-9a-f]{64}$/);
+        monitorReads++;
       }
       if (!request.url().endsWith("/details?section=resources")) return;
       assert.match(request.headers()["x-workspace-conversation-scope"], /^[0-9a-f]{64}$/);
@@ -38,7 +42,7 @@ async function main() {
     const sample = page.locator("#session-resource-sample");
     const notice = page.locator("#session-resources-status");
     await expect(page.locator("#transcript .message")).toHaveCount(2);
-    assert.equal(reads, 0, "conversation did not sample");
+    assert.equal(reads + monitorReads, 0, "conversation did not sample");
     {
       assert.equal(fileReads + repositoryReads, 0, "conversation did not load hidden panels");
       await page.getByRole("tab", {name: "Files", exact: true}).click();
@@ -58,6 +62,8 @@ async function main() {
     await expect(sample).toContainText("9007199254740993");
     await expect(sample).toContainText("8 (Partial)");
     assert.equal(reads, 1, "one entry sample");
+    await expect(page.locator("[data-monitor-status]")).toHaveText("Monitor visibility is not supported by this server.");
+    assert.equal(monitorReads, 1, "one demand-only monitor read");
     await refresh.click();
     await expect(sample).toContainText("9007199254740993");
     assert.equal(reads, 2, "one explicit refresh");
@@ -109,6 +115,7 @@ async function main() {
     await answer(4, "", 404, "conversation_scope_retired");
     await expect(sample).toBeEmpty();
     await expect(notice).toHaveText("Resources are unavailable.");
+    await expect(page.locator("[data-monitor-status]")).toHaveText("Monitor status unavailable.");
     await expect(refresh).toBeDisabled();
     await expect(page.locator("#transcript .message")).toHaveCount(0);
     assert.deepEqual(errors, []);

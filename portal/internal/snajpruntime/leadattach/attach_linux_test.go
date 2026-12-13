@@ -80,10 +80,15 @@ func TestHeldAttachReleasesLocksBeforeDial(t *testing.T) {
 }
 
 func TestAttachHandsOffOneAttestedStream(t *testing.T) {
-	for _, mode := range []string{"ok", "busy", "eof", "exec failure", "wrong cgroup"} {
+	for _, mode := range []string{"ok", "fork", "busy", "eof", "exec failure", "wrong cgroup"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newAttachFixture(t)
-			releaseOwner := f.startOwner(t, mode)
+			ownerMode := mode
+			if mode == "fork" {
+				ownerMode = "ok"
+				f.lead.Phase = sessionlaunch.ForkProved
+			}
+			releaseOwner := f.startOwner(t, ownerMode)
 			if mode == "wrong cgroup" {
 				f.lead.Running.ControlGroup += "-other"
 				f.lead.Supervisor.ControlGroup = f.lead.Running.ControlGroup
@@ -201,7 +206,8 @@ func newAttachFixture(t *testing.T) *attachFixture {
 	return &attachFixture{runtime: runtime, transition: transition, runtimeDir: runtimeDir,
 		stdio: Stdio{In: in, Out: out, Err: errs}, input: input, output: output, errors: stderr,
 		lead: sessionlaunch.LeadCustody{
-			Spec:  sessionlaunch.Spec{Descriptor: desc, InstanceDirectory: filepath.Join(root, "instance"), WorkspaceUID: uint32(os.Geteuid())},
+			Spec: sessionlaunch.Spec{Descriptor: desc, InstanceDirectory: filepath.Join(root, "instance"), WorkspaceUID: uint32(os.Geteuid()),
+				Worker: supervisor.WorkerRequest{Action: supervisor.WorkerStart, ID: "original-worker", Name: "fixture", Member: "lead"}},
 			Phase: sessionlaunch.InputProved, Binding: session.BackendBinding{State: "ready", Revision: 3},
 			Host: ref, Running: running, Owner: ownerlaunch.Owner{SessionID: fixtureSession, InstanceID: fixtureInstance},
 			Supervisor: supervisor.Observation{Version: 1, Descriptor: desc, Digest: ref.Digest,

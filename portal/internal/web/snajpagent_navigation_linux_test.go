@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -44,6 +45,17 @@ func TestSnajpagentProtectedNavigationRoutes(t *testing.T) {
 	assert("/artifacts/"+slug+"/note.md", "", 200, "read this note")
 	assert(api+"/file?artifact=note.md", "", 404, "conversation_scope_retired")
 	assert(api+"/team-stats", token, 404, "")
+	monitor := func(scope string) *protectedHistoryResponse {
+		return f.mountedRequest(t, api+"/monitors", "", func(r *http.Request) {
+			r.Header.Set("X-Session-Observation", scope)
+		})
+	}
+	if got := monitor(token); got.Code != 200 || !strings.Contains(got.Body.String(), "monitor_read_unsupported") {
+		t.Fatalf("proved monitor response = %d %s", got.Code, got.Body)
+	}
+	if got := monitor(strings.Repeat("a", 64)); got.Code != 404 || strings.Contains(got.Body.String(), "monitor_read_unsupported") {
+		t.Fatalf("unproved monitor response = %d %s", got.Code, got.Body)
+	}
 	allowed = false
 	assert(api+"/directory?path=", token, 404, "conversation_scope_retired")
 	assert(api+"/file/download?artifact=note.md", "", 404, "")

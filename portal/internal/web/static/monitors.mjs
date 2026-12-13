@@ -34,7 +34,8 @@ export function monitorSourceURL(value) {
 
 // This is a presentation read. It shares page admission/cancellation and never
 // loads a worker, polls a source or treats a notification as native activity.
-export function mountMonitors({slug, request, reads, selection, createNotice, document: page = document, window: browser = window}) {
+export function mountMonitors({slug, request, reads, selection, createNotice, visible, demandOnly = false,
+  document: page = document, window: browser = window}) {
   const root = page.getElementById("monitors");
   if (!root) return null;
   const status = root.querySelector("[data-monitor-status]"), warning = root.querySelector("[data-monitor-warning]");
@@ -47,7 +48,7 @@ export function mountMonitors({slug, request, reads, selection, createNotice, do
   let selected = binding();
   const stale = () => paused || failed || !selection().current || binding() !== selected || Date.now() - successfulAt > 30_000;
   const relevantDisplay = () => !page.hidden && !reads.paused && !paused &&
-    (["codex", "team"].some(id => page.getElementById(id)?.classList.contains("active")) ||
+    (visible ? visible() : ["codex", "team"].some(id => page.getElementById(id)?.classList.contains("active")) ||
       page.getElementById("resources")?.classList.contains("active") && !root.hidden);
   const notice = createNotice({render: state => {
     warning.hidden = !state.warning || availability === "unsupported";
@@ -154,7 +155,8 @@ export function mountMonitors({slug, request, reads, selection, createNotice, do
     if (focusedItem && focusedRow.contains(focus) && page.activeElement !== focus) focus.focus({preventScroll: true});
     const retained = new Set(items.map(item => item.id));
     for (const [id] of rowCache) if (!retained.has(id)) rowCache.delete(id);
-    const message = availability === "unsupported" ? "Monitor visibility is not supported by this server." :
+    const message = demandOnly && !selection().current ? "Monitor status unavailable." :
+      availability === "unsupported" ? "Monitor visibility is not supported by this server." :
       !saved ? availability === "loading" ? "" : "Monitor status unavailable." :
         stale() ? "Monitor status is out of date. Showing the last known status." : items.length ?
           `${items.length} ${items.length === 1 ? "monitor" : "monitors"} · Updated ${time(saved.observedAt)}` : "No registered monitors.";
@@ -168,7 +170,7 @@ export function mountMonitors({slug, request, reads, selection, createNotice, do
   };
   const schedule = () => {
     browser.clearTimeout(timer); timer = null;
-    if (relevantDisplay()) timer = browser.setTimeout(() => { void refresh(); }, 15_000);
+    if (!demandOnly && relevantDisplay()) timer = browser.setTimeout(() => { void refresh(); }, 15_000);
   };
   const refresh = async () => {
     if (!relevantDisplay() || !selection().current) return;
@@ -195,7 +197,7 @@ export function mountMonitors({slug, request, reads, selection, createNotice, do
         } else { failed = true; notice.failure(new Error("Monitor status unavailable.")); }
       } catch (error) {
         if (pending !== operation || generation !== ticket || binding() !== key || !read.isCurrent() || paused || !selection().current) return;
-        availability = [404, 405, 501].includes(error.status) ? "unsupported" : "unavailable";
+        availability = !demandOnly && [404, 405, 501].includes(error.status) ? "unsupported" : "unavailable";
         failed = true; notice.failure(new Error("Monitor status unavailable."));
       } finally {
         read.finish();

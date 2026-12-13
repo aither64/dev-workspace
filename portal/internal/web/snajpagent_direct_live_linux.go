@@ -172,6 +172,9 @@ func openSnajpagentDirectLive(ctx context.Context, intent *snajpagentDirectInten
 	}
 	controller, err := client.AcquireController(ctx)
 	if err != nil {
+		if errors.Is(err, sessionview.ErrControllerBusy) && checkAction(ctx) != nil {
+			return zero, sessionlaunch.ErrHeld
+		}
 		return zero, err
 	}
 	ready := func(ctx context.Context) error {

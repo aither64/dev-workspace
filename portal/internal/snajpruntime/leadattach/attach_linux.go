@@ -1,6 +1,6 @@
 //go:build linux
 
-// Package leadattach hands one admitted original lead to the native terminal
+// Package leadattach hands one admitted managed worker to the native terminal
 // frontend. Workspace admission and CLI dispatch belong to the caller.
 package leadattach
 
@@ -101,7 +101,8 @@ func run(ctx context.Context, lead sessionlaunch.LeadCustody, host passiveHost,
 	}
 
 	spec := lead.Spec
-	if lead.Phase != sessionlaunch.InputProved || lead.Binding.State != "ready" || lead.Binding.Revision != 3 ||
+	if (lead.Phase != sessionlaunch.InputProved && lead.Phase != sessionlaunch.ForkProved) ||
+		lead.Binding.State != "ready" || lead.Binding.Revision != 3 ||
 		spec.WorkspaceUID == 0 || spec.WorkspaceUID != uint32(os.Geteuid()) {
 		return fmt.Errorf("%w: original ready lead required", ErrHeld)
 	}
@@ -124,11 +125,7 @@ func run(ctx context.Context, lead sessionlaunch.LeadCustody, host passiveHost,
 	if err != nil {
 		return fmt.Errorf("%w: inspect original worker: %w", ErrHeld, err)
 	}
-	expected := supervisor.WorkerWireRequest{Version: supervisor.WorkerWireVersion,
-		Operation: supervisor.WorkerWireInspect, Host: ready.WorkerHost(), Worker: lead.Worker}
-	if reply.Request != expected || reply.Outcome != supervisor.WorkerFound || reply.Receipt == nil ||
-		reply.Receipt.State != supervisor.WorkerReady || reply.Receipt.RequestID != lead.Worker.RequestID ||
-		reply.Receipt.Owner != lead.Owner || reply.Receipt.PreviousOwner != (ownerlaunch.Owner{}) {
+	if !sessionlaunch.MatchesLeadWorkerInspect(lead, ready, reply) {
 		return fmt.Errorf("%w: original worker is not ready", ErrHeld)
 	}
 

@@ -2224,6 +2224,11 @@ and accepted turn. The read has a five-second total budget and at most four
 concurrent native probes. It does not load workers, poll GitHub, reconcile
 receipts or change monitor records.
 
+On an active protected snajpagent page, Resources requests the monitor status
+when opened or brought back into view. The current managed package has no
+compatible monitor producer, so a proved page shows the existing unsupported
+status. If that proof expires, monitor status is unavailable.
+
 Pi records use the same projection for retained source, result and notification
 facts. Its utility lookup proves submission but cannot establish current
 activity, so live health is unsupported. A terminal result or accepted
@@ -2455,7 +2460,11 @@ assignment starts that member and records the original input proof before
 publishing Ready. Reports use the member's private host-tool channel. Team IRC
 has a separate operator grant for the exact lead and member. A withdrawn or
 uncertain operation retains its evidence for exact recovery. Communication
-keeps its existing pair approval and its own delivery receipt.
+keeps its existing pair approval and its own delivery receipt. The Team and
+member views reopen the admitted roster before showing a conversation. A
+replacement Team must be published before the portal can open its current
+writers. See [Attaching and syncing](dev-sessions.md#attaching-and-syncing) for
+terminal access to the same conversation.
 
 ## Team activity statistics
 
@@ -2491,6 +2500,19 @@ observations show unavailable statistics. A member awaiting its first assignment
 has no measurement, rather than zero activity. Pi timing covers the current worker
 attachment and remains partial; its [native activity mapping](pi-runtime.md#activity-timing)
 defines the counters and observation boundary.
+
+For managed snajpagent, the roster shows each saved role, access level and
+membership state. The visible lead or selected member shows a separate work
+sample with its time. An idle writer can still have active goals. Missing
+observations are unavailable, and old samples are marked out of date. The
+portal reads only the visible writer.
+
+The portal can also sample whether another client held input control. The
+sample has its own check time. If the check is missing or stale, the status
+is unknown. Stop uses its own admission. When another client prevents a
+fresh send before input was accepted, the portal keeps the draft for the
+next explicit send. If delivery is uncertain, use Check delivery to inspect
+the original attempt.
 
 The idle waiting indicator measures time since the observed native state change
 and extends it while the observation is fresh. Polling, tab changes and page

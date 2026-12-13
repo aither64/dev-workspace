@@ -62,7 +62,8 @@ func (c communicationClient) IsPreparedSendWithOptions(thread, text, id, action 
 
 func (s *Server) communicationService(invocation ...*piPackageInvocation) (communication.Service, error) {
 	client, ok := s.config.Codex.(communication.NativeClient)
-	if s.config.UserStateRoot == "" || !ok && (s.config.PiCreation == nil || s.config.PiCreation.Runtime == nil) {
+	if s.config.UserStateRoot == "" || !ok && (s.config.PiCreation == nil || s.config.PiCreation.Runtime == nil) &&
+		!s.snajpagentTeamPackageAvailable() {
 		return communication.Service{}, errors.New("session communication is unavailable")
 	}
 	service, err := (communication.Native{Workspace: s.config.Workspace, StateRoot: s.config.UserStateRoot, AuthorityDir: s.config.AuthorityDir, Socket: s.config.CodexSocket, Client: communicationClient{NativeClient: client, activity: s.activity}, Admission: func(id communication.Identity) error { return s.requireProviderAdmission(id.Slug) }}).Service()
@@ -93,6 +94,7 @@ func (s *Server) communicationService(invocation ...*piPackageInvocation) (commu
 			}
 		}
 		service.Store.Schema2Write = invocation[0].withWrite
+		s.borrowSnajpagentCommunicationLocks(&service, invocation[0])
 	}
 	return service, err
 }

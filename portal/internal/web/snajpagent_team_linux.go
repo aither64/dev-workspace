@@ -173,7 +173,7 @@ func (s *Server) snajpagentTeamAPI(w http.ResponseWriter, r *http.Request, summa
 			view.Members = append(view.Members, memberView{Member: teamruntime.Member{Address: selection.Address, Index: member.Index,
 				Role: selection.Role, Model: selection.Model, Effort: selection.Effort, Behavior: selection.Behavior,
 				Purpose: selection.Purpose, Access: selection.Access, State: state, AddedAt: member.AddedAt},
-				Scope: s.snajpagentTeamMemberScope(operation.Roster, member)})
+				Scope: s.snajpagentTeamMemberScope(operation.Roster, member, operation.Custody.Owner.InstanceID)})
 		}
 	}
 	if operation.Check(ctx) != nil {

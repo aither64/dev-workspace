@@ -66,7 +66,7 @@ func selectionCatalog(menu providerconfig.LaunchMenu, owner ownerlaunch.Owner, c
 	return catalog
 }
 
-func (s *Server) snajpagentSelectionLaunch(ctx context.Context, lead sessionlaunch.LeadCustody) (
+func (s *Server) snajpagentSelectionLaunch(ctx context.Context, lead sessionlaunch.LeadCustody, receipt snajpagentCreationReceipt) (
 	*primaryselection.SelectionLaunch, error,
 ) {
 	services := s.snajpagentHistory.services.protected
@@ -90,8 +90,9 @@ func (s *Server) snajpagentSelectionLaunch(ctx context.Context, lead sessionlaun
 		projection.Native.AuthDirectory != services.authDirectory || worker.Receipt == nil || worker.Receipt.Owner != lead.Owner {
 		return nil, sessionlaunch.ErrHeld
 	}
-	prepared, err := providerconfig.PrepareSelectable(selectableProviderConfig(menu), menu.Clone())
-	if err != nil || !bytes.Equal(projection.Config, prepared.INI) || projection.Native.ConfigDigest != lead.Spec.Worker.ConfigDigest {
+	config, err := snajpagentAcceptedProvider(selectableProviderConfig(menu), receipt, &menu)
+	if err != nil || !bytes.Equal(projection.Config, config) || projection.Native.ConfigDigest != lead.Spec.Worker.ConfigDigest ||
+		receipt.Snajpagent.ConfigDigest != lead.Spec.Worker.ConfigDigest {
 		return nil, sessionlaunch.ErrHeld
 	}
 	catalog := selectionCatalog(menu, lead.Owner, projection.Config)
@@ -112,7 +113,7 @@ func (s *Server) bindSnajpagentSelectionLaunch(ctx context.Context, lead *snajpa
 	if lead == nil {
 		return sessionlaunch.ErrHeld
 	}
-	launch, err := s.snajpagentSelectionLaunch(ctx, lead.custody)
+	launch, err := s.snajpagentSelectionLaunch(ctx, lead.custody, lead.receipt)
 	if err != nil {
 		return err
 	}

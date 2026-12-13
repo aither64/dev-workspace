@@ -93,10 +93,20 @@ func OpenSnajpagentReadyLead(ctx context.Context, scope SnajpagentReceiptScope, 
 	return openSnajpagentReadyLead(ctx, scope, expectedBinding, admit, false)
 }
 
+// OpenSnajpagentAttachLead shares the sole ready reader. The installed CLI
+// supplies the matching package capability before opening Fork or plan.
+func OpenSnajpagentAttachLead(ctx context.Context, scope SnajpagentReceiptScope, binding session.BackendBinding,
+	admit SnajpagentReceiptAdmit, qualified bool,
+) (sessionlaunch.LeadCustody, error) {
+	return openSnajpagentLeadCustody(ctx, scope, binding, admit, false, nil, func(receipt snajpagentCreationReceipt) bool {
+		return receipt.Schema == snajpagentNewReceiptSchema || qualified
+	})
+}
+
 func openSnajpagentReadyLead(ctx context.Context, scope SnajpagentReceiptScope, expectedBinding session.BackendBinding,
 	admit SnajpagentReceiptAdmit, original bool,
 ) (sessionlaunch.LeadCustody, error) {
-	return openSnajpagentLeadCustody(ctx, scope, expectedBinding, admit, original, nil)
+	return openSnajpagentLeadCustody(ctx, scope, expectedBinding, admit, original, nil, nil)
 }
 
 // OpenSnajpagentTeamLead joins the original receipt and initial input to an
@@ -107,11 +117,12 @@ func OpenSnajpagentTeamLead(ctx context.Context, scope SnajpagentReceiptScope, b
 	if verify == nil {
 		return sessionlaunch.LeadCustody{}, sessionlaunch.ErrHeld
 	}
-	return openSnajpagentLeadCustody(ctx, scope, binding, admit, false, verify)
+	return openSnajpagentLeadCustody(ctx, scope, binding, admit, false, verify, nil)
 }
 
 func openSnajpagentLeadCustody(ctx context.Context, scope SnajpagentReceiptScope, expectedBinding session.BackendBinding,
 	admit SnajpagentReceiptAdmit, original bool, verifyTeam sessionlaunch.TeamBindingRead,
+	qualifies func(snajpagentCreationReceipt) bool,
 ) (sessionlaunch.LeadCustody, error) {
 	var zero sessionlaunch.LeadCustody
 	retained, err := openAdmittedSnajpagentReceipt(ctx, scope, admit)
@@ -120,6 +131,9 @@ func openSnajpagentLeadCustody(ctx context.Context, scope SnajpagentReceiptScope
 	}
 	defer retained.directory.Close()
 
+	if qualifies != nil && !qualifies(retained.receipt) {
+		return zero, sessionlaunch.ErrHeld
+	}
 	if expectedBinding.Revision < 3 || (verifyTeam == nil && expectedBinding.Revision != 3) || expectedBinding.State != "ready" {
 		return zero, sessionlaunch.ErrHeld
 	}

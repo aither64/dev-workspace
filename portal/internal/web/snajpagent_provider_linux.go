@@ -312,7 +312,7 @@ func (a *snajpagentProviderRequest) admitLocked(ctx context.Context, identity ba
 		Session:       a.grant.audience.handle.Conversation.Session,
 		DeletionEpoch: a.grant.audience.deletionEpoch, ReceiptID: lead.custody.Spec.ReceiptID,
 		ReceiptSHA256: a.grant.audience.receiptSHA256, LeadIncarnation: lead.custody.Spec.LeadIncarnation,
-		NativeSessionID: lead.custody.Owner.SessionID, BindingRevision: lead.custody.Binding.Revision,
+		NativeSessionID: lead.custody.Owner.SessionID, BindingRevision: lead.originalBinding.Revision,
 	}
 	result = primaryselection.Admission{
 		Scope: scope, Check: check, Release: release,
@@ -320,7 +320,7 @@ func (a *snajpagentProviderRequest) admitLocked(ctx context.Context, identity ba
 			if a.server.checkSnajpagentProviderMenu(ctx) != nil {
 				return primaryselection.LiveLead{}, sessionlaunch.ErrHeld
 			}
-			current, err := OpenSnajpagentReadyLead(ctx, a.grant.audience.receipt, lead.binding, lead.admit)
+			current, err := lead.reopen(ctx, a.grant.audience.receipt)
 			if err != nil || !reflect.DeepEqual(current, lead.custody) {
 				return primaryselection.LiveLead{}, sessionlaunch.ErrHeld
 			}
@@ -328,17 +328,17 @@ func (a *snajpagentProviderRequest) admitLocked(ctx context.Context, identity ba
 			if err != nil {
 				return primaryselection.LiveLead{}, err
 			}
-			launch, err := a.server.snajpagentSelectionLaunch(ctx, current)
+			launch, err := a.server.snajpagentSelectionLaunch(ctx, current, lead.receipt)
 			if err != nil || a.launch != nil && !sameSnajpagentSelectionLaunch(launch, a.launch) {
 				return primaryselection.LiveLead{}, sessionlaunch.ErrHeld
 			}
-			return primaryselection.LiveLead{Custody: current, Host: host, Supervisor: observed, Worker: worker, Selection: launch}, nil
+			return primaryselection.LiveLead{Custody: current, OriginalBinding: lead.originalBinding, Host: host, Supervisor: observed, Worker: worker, Selection: launch}, nil
 		},
 		Catalog: func(ctx context.Context, owner ownerlaunch.Owner, state sessionview.State) (primaryselection.Catalog, error) {
 			if owner != lead.custody.Owner || state.SettingsRevision == "" {
 				return primaryselection.Catalog{}, sessionlaunch.ErrHeld
 			}
-			launch, err := a.server.snajpagentSelectionLaunch(ctx, lead.custody)
+			launch, err := a.server.snajpagentSelectionLaunch(ctx, lead.custody, lead.receipt)
 			if err != nil || !sameSnajpagentSelectionLaunch(launch, a.launch) {
 				return primaryselection.Catalog{}, sessionlaunch.ErrHeld
 			}

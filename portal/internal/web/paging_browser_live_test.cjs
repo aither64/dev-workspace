@@ -50,10 +50,10 @@ async function checkDirectComposer(browser, baseURL, slug) {
   const notice = page => page.locator("#message-submission-status");
   const sends = page => page.evaluate(() => window.fixtureSends.map(({body, scope, selection}) => ({body, scope, selection})));
   const count = (page, n) => expect.poll(async () => (await sends(page)).length).toBe(n);
-  const answer = (page, position, status, result) => page.evaluate(({position, status, result}) => {
+  const answer = (page, position, status, result, headers = {}) => page.evaluate(({position, status, result, headers}) => {
     const original = window.fixtureSends[position];
-    original.resolve(Response.json({...result, clientUserMessageId: original.body.clientUserMessageId}, {status}));
-  }, {position, status, result});
+    original.resolve(Response.json({...result, clientUserMessageId: original.body.clientUserMessageId}, {status, headers}));
+  }, {position, status, result, headers});
   const committed = {turnId: "", steered: false};
   await expect(a.locator("#transcript .message")).toHaveCount(2);
   assert.deepEqual(assets, ["?v=37"], "the shell imported a warmed shared asset URL");
@@ -112,6 +112,15 @@ async function checkDirectComposer(browser, baseURL, slug) {
   await answer(a, 0, 503, {code: "message_not_sent", notSent: true, retryable: false});
   await expect(notice(a)).toHaveText("The message was not sent.");
   await expect(message(a)).toHaveValue("Later draft");
+
+  await send(a).click();
+  await count(a, 2);
+  await answer(a, 1, 503, {code: "message_not_sent", notSent: true, retryable: false},
+    {"X-Workspace-Controller-Busy": "1"});
+  await expect(notice(a)).toHaveText("Another client has input control. Your draft is still here.");
+  await expect(message(a)).toHaveValue("Later draft");
+  await expect(check(a)).toBeHidden();
+  await expect(send(a)).toBeEnabled();
 
   const d = await context.newPage();
   await d.goto(url);

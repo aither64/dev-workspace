@@ -21,6 +21,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/leadattach"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 	portalweb "github.com/aither64/dev-workspace/portal/internal/web"
 	"golang.org/x/sys/unix"
 )
@@ -84,7 +85,7 @@ func parseSnajpagentAttachOptions(args []string) (snajpagentAttachOptions, error
 type snajpagentAttachDependencies struct {
 	loadCold     func(context.Context, serveOptions, workspaceRegistrationReader, workspaceRegistrationReader) (*portalweb.SnajpagentNewServices, func(context.Context, *os.File) error, error)
 	verifyMarker func(string) error
-	openLead     func(context.Context, portalweb.SnajpagentReceiptScope, session.BackendBinding, portalweb.SnajpagentReceiptAdmit) (sessionlaunch.LeadCustody, error)
+	openLead     func(context.Context, portalweb.SnajpagentReceiptScope, session.BackendBinding, portalweb.SnajpagentReceiptAdmit, bool) (sessionlaunch.LeadCustody, error)
 	run          func(context.Context, sessionlaunch.LeadCustody, *hostcontroller.Controller, *session.RuntimeLock, *os.File, leadattach.Stdio, <-chan os.Signal) error
 }
 
@@ -108,7 +109,7 @@ func handleSnajpagentAttach(args []string) error {
 	defer cancel()
 	return runSnajpagentAttach(ctx, options, executable, transition, leadattach.Stdio{In: os.Stdin, Out: os.Stdout, Err: os.Stderr}, snajpagentAttachDependencies{
 		loadCold: loadAttachSnajpagentNewCold, verifyMarker: verifySnajpagentAttachMarker,
-		openLead: portalweb.OpenSnajpagentReadyLead, run: leadattach.Run,
+		openLead: portalweb.OpenSnajpagentAttachLead, run: leadattach.Run,
 	}, interrupt)
 }
 
@@ -187,16 +188,37 @@ func runSnajpagentAttach(ctx context.Context, o snajpagentAttachOptions, executa
 	}
 	store := session.BackendBindingStore{Root: install.userStateRoot, Workspace: install.workspace}
 	binding, err := store.LoadRetained(o.slug)
-	if err == nil && binding.Backend == "snajpagent" && (o.member != "" || binding.Revision > 3) {
-		return runSnajpagentTeamAttach(ctx, o, binding, checkInvocation, services, streams, interrupt, func() error {
-			closed := errors.Join(runtime.Close(), transition.Close())
-			runtime, transition = nil, nil
-			return closed
-		})
+	if err != nil || binding.Backend != "snajpagent" || binding.State != "ready" ||
+		binding.SessionIncarnation != o.incarnation {
+		return fmt.Errorf("%w: ready lead binding unavailable", leadattach.ErrHeld)
 	}
-	if err != nil || binding.Backend != "snajpagent" || binding.State != "ready" || binding.Revision != 3 ||
-		binding.SessionIncarnation != o.incarnation || len(binding.Conversations) != 1 || binding.Conversations[0].Address != "lead" {
-		return fmt.Errorf("%w: original ready lead binding unavailable", leadattach.ErrHeld)
+	teams, err := teamruntime.NewStore(install.userStateRoot, install.workspace)
+	if err != nil {
+		return leadattach.ErrHeld
+	}
+	unlockTeam, err := teams.LockOperationShared(ctx, o.slug)
+	if err != nil {
+		return leadattach.ErrHeld
+	}
+	_, rosterErr := teams.LoadSnajpagent(o.slug)
+	unlockTeam()
+	// Add cannot turn a proved absence into a roster while this runtime SH
+	// remains held. A present roster, including a partial r3 Add, must pass
+	// the full Team reader even for an omitted member.
+	if rosterErr == nil {
+		if !services.ManagedSessionV1 {
+			return leadattach.ErrHeld
+		}
+		return snajpagentAttachResult(runSnajpagentTeamAttach(ctx, o, binding, transition, runtime, checkInvocation, services,
+			streams, interrupt, func() error {
+				closed := errors.Join(runtime.Close(), transition.Close())
+				runtime, transition = nil, nil
+				return closed
+			}))
+	}
+	if !errors.Is(rosterErr, os.ErrNotExist) || o.member != "" && o.member != "lead" ||
+		binding.Revision != 3 || len(binding.Conversations) != 1 || binding.Conversations[0].Address != "lead" {
+		return fmt.Errorf("%w: ready lead binding unavailable", leadattach.ErrHeld)
 	}
 	scope := portalweb.SnajpagentReceiptScope{WorkspaceName: install.workspaceName, Workspace: install.workspace, UserStateRoot: install.userStateRoot, Slug: o.slug}
 	lead, err := deps.openLead(ctx, scope, binding, func(ctx context.Context, expected portalweb.SnajpagentReceiptScope) (portalweb.SnajpagentReceiptAdmission, error) {
@@ -219,7 +241,7 @@ func runSnajpagentAttach(ctx context.Context, o snajpagentAttachOptions, executa
 			return proof, fmt.Errorf("%w: session removal history unavailable", leadattach.ErrHeld)
 		}
 		return portalweb.SnajpagentReceiptAdmission{DeletionHistorySHA256: digest, ExpectedReceiptID: binding.CreationReceiptID}, nil
-	})
+	}, services.ManagedSessionV1)
 	if err != nil {
 		return fmt.Errorf("%w: original ready lead custody unavailable: %w", leadattach.ErrHeld, err)
 	}
@@ -236,6 +258,9 @@ func runSnajpagentAttach(ctx context.Context, o snajpagentAttachOptions, executa
 		if info, err := os.Stat(path); err != nil || !info.IsDir() {
 			return fmt.Errorf("%w: retained lead path is not a directory", leadattach.ErrHeld)
 		}
+	}
+	if !services.ManagedSessionV1 && (lead.Phase == sessionlaunch.ForkProved || !spec.Worker.ManagedResume.IsZero()) {
+		return leadattach.ErrHeld
 	}
 	if services.GatewayTurns != "" && spec.Worker.ManagedNewV1 == "" {
 		return fmt.Errorf("%w: paired lead lacks its initial input commitment", leadattach.ErrHeld)

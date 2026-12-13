@@ -51,11 +51,12 @@ type Scope struct {
 // LiveLead combines original ready custody with independently current host,
 // supervisor and worker observations, obtained without launching anything.
 type LiveLead struct {
-	Custody    sessionlaunch.LeadCustody
-	Host       hostcontroller.HostObservation
-	Supervisor supervisor.Observation
-	Worker     supervisor.WorkerWireReply
-	Selection  *SelectionLaunch
+	Custody         sessionlaunch.LeadCustody
+	OriginalBinding session.BackendBinding
+	Host            hostcontroller.HostObservation
+	Supervisor      supervisor.Observation
+	Worker          supervisor.WorkerWireReply
+	Selection       *SelectionLaunch
 }
 
 // SelectionLaunch is the independently authorized selectable-menu witness for
@@ -320,6 +321,7 @@ func selectionLaunch(live LiveLead, origin Origin) (*SelectionLaunch, error) {
 		AuthDirectory: native.AuthDirectory, Environment: slices.Clone(native.Environment), Name: request.Name,
 		ManagedNewV1: request.ManagedNewV1, ConfigDigest: request.ConfigDigest,
 		Cgroup: live.Supervisor.ControlGroup, AllowPrimarySelection: true, GoalPolicyV1: request.GoalPolicyV1,
+		SessionID: request.SessionID, ResumeCut: request.ManagedResume.Cut,
 	}
 	if native.Environment != nil || !absolute(native.AuthDirectory) || !reflect.DeepEqual(native, expected) ||
 		launch.Catalog.Owner != origin.Owner || launch.Catalog.SettingsRevision != "" ||
@@ -418,15 +420,22 @@ func validateManagedState(state sessionview.State, launch *SelectionLaunch, issu
 func originalLead(scope Scope, live LiveLead) (Origin, error) {
 	lead, host := live.Custody, live.Host
 	spec, binding := lead.Spec, lead.Binding
+	if live.OriginalBinding.Revision != 0 {
+		// The admission owner provides the original r3 only after proving
+		// the entire current roster and binding under Team SH.
+		if len(binding.Conversations) == 0 || len(live.OriginalBinding.Conversations) != 1 ||
+			binding.Conversations[0] != live.OriginalBinding.Conversations[0] ||
+			binding.Revision < live.OriginalBinding.Revision {
+			return Origin{}, errEvidence
+		}
+		binding = live.OriginalBinding
+	}
 	d := spec.Descriptor
 	member := session.BackendConversation{Address: "lead", State: "ready", Incarnation: scope.LeadIncarnation, NativeID: scope.NativeSessionID}
-	expectedWorker := supervisor.WorkerWireRequest{Version: supervisor.WorkerWireVersion,
-		Operation: supervisor.WorkerWireInspect, Host: live.Supervisor.WorkerHost(), Worker: lead.Worker}
-	receipt := live.Worker.Receipt
 	if lead.Phase != sessionlaunch.InputProved || lead.Input.Status != sessionview.Committed ||
 		lead.Input.RequestID != spec.InitialOperationID || !hex32.MatchString(spec.InitialOperationID) ||
 		lead.Input.Event != "input_received" || lead.Input.Sequence == 0 ||
-		d.Schema != 1 || d.BindingRevision != 1 || d.ReplacesRequestID != "" ||
+		d.Schema != 1 || d.BindingRevision != 1 ||
 		d.Workspace != scope.Session.Workspace || d.Slug != scope.Session.Slug || d.Incarnation != scope.Session.Incarnation ||
 		spec.LeadIncarnation != scope.LeadIncarnation || spec.ReceiptID != scope.ReceiptID ||
 		spec.WorkspaceUID != uint32(os.Geteuid()) || !absolute(spec.InstanceDirectory) ||
@@ -438,9 +447,7 @@ func originalLead(scope Scope, live LiveLead) (Origin, error) {
 		host.Outcome != hostcontroller.Running || host.RequestRef != lead.Host || host.InvocationRef != lead.Running.InvocationRef ||
 		host.MainPID != lead.Running.MainPID || live.Supervisor != lead.Supervisor || live.Supervisor.Descriptor != d ||
 		live.Supervisor.Version != 1 || live.Supervisor.ControlGroup != host.ControlGroup ||
-		lead.Worker.RequestID != spec.Worker.ID || live.Worker.Request != expectedWorker ||
-		live.Worker.Outcome != supervisor.WorkerFound || receipt == nil || receipt.State != supervisor.WorkerReady ||
-		receipt.RequestID != lead.Worker.RequestID || receipt.Owner != lead.Owner || receipt.PreviousOwner != (ownerlaunch.Owner{}) {
+		!sessionlaunch.MatchesLeadWorkerInspect(lead, live.Supervisor, live.Worker) {
 		return Origin{}, errEvidence
 	}
 	origin := Origin{Package: d.AppStorePath, Invocation: host.InvocationRef, MainPID: host.MainPID,

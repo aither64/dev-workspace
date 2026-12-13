@@ -21,6 +21,7 @@ import (
 )
 
 const snajpagentStopFrontierHeader = "X-Workspace-Stop-Frontier"
+const snajpagentControllerAttachedHeader = "X-Workspace-Controller-Attached"
 
 type snajpagentStopSelectorKey struct{}
 
@@ -46,6 +47,51 @@ func (s *Server) snajpagentSelectedStop() bool {
 	runtime := s.snajpagentHistoryIssuer()
 	return runtime != nil && runtime.services.protected.turns &&
 		(runtime.services.protected.admitStop != nil || runtime.services.protected.admitStopRecovery != nil)
+}
+
+func (s *Server) snajpagentLiveActivity() bool {
+	runtime := s.snajpagentHistoryIssuer()
+	return runtime != nil && runtime.services.protected.turns
+}
+
+// Leave a separate final peer and admission window even when SA/5 times out.
+func sampleSnajpagentController(ctx context.Context, dotdir, executable string, owner ownerlaunch.Owner, group string) string {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return ""
+	}
+	deadline = deadline.Add(-150 * time.Millisecond)
+	if limit := time.Now().Add(150 * time.Millisecond); deadline.After(limit) {
+		deadline = limit
+	}
+	if !deadline.After(time.Now()) {
+		return ""
+	}
+	sample, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	attached, err := ownerlaunch.ReadControllerAttached(sample, dotdir, executable, owner, group)
+	if err != nil {
+		return ""
+	}
+	if attached {
+		return "1"
+	}
+	return "0"
+}
+
+func snajpagentActivitySnapshot(state sessionview.State, identity sessionview.Identity, thread string) (backend.ActivitySnapshot, bool) {
+	if state.Active != (state.ActiveTurnID != "") || state.ActiveGoals != (sessionview.ActiveGoals{}) &&
+		(state.ActiveGoals.Owner != identity || state.ActiveGoals.TurnID != state.ActiveTurnID) {
+		return backend.ActivitySnapshot{}, false
+	}
+	status := "idle"
+	if state.Active {
+		status = "working"
+	} else if state.ActiveGoals.ActiveGoalCount != 0 {
+		status = "goals_active"
+	}
+	return backend.ActivitySnapshot{ThreadID: thread, CurrentTurnID: state.ActiveTurnID,
+		CurrentState: status, ObservedAtMS: time.Now().UnixMilli(), Scope: "thread"}, true
 }
 
 type snajpagentStopActivity struct {
@@ -111,13 +157,13 @@ func (s *Server) resolveSnajpagentStopActivity(ctx context.Context, slug string)
 		return result, sessionlaunch.ErrHeld
 	}
 	ref, custody := lead.audience.handle.Conversation, lead.custody
-	lockCtx, stopWaiting := context.WithTimeout(ctx, 200*time.Millisecond)
-	defer stopWaiting()
-	unlock, err = s.lockSnajpagentDeliveryDestination(lockCtx, ref)
-	if err != nil {
-		return result, err
+	stopEligible := s.snajpagentSelectedStop()
+	if stopEligible {
+		lockCtx, stopWaiting := context.WithTimeout(ctx, 200*time.Millisecond)
+		unlock, err = s.lockSnajpagentDeliveryDestination(lockCtx, ref)
+		stopWaiting()
+		stopEligible = err == nil
 	}
-	stopWaiting()
 	target := stop.Target{Execution: lead.audience.handle, OriginalRoot: custody.Owner.SessionID, BindingRevision: custody.Binding.Revision, Owner: custody.Owner}
 	identity := backend.Identity{BackendID: string(ref.Backend), ScopeKey: grant.scope, ConversationID: ref.NativeID,
 		Directory: custody.Spec.Worker.WorkingDirectory, Generation: target.Execution.Generation}
@@ -141,39 +187,19 @@ func (s *Server) resolveSnajpagentStopActivity(ctx context.Context, slug string)
 			return withheld, sessionlaunch.ErrHeld
 		}
 		defer client.Close()
-		if peer == nil || client.Identity() != snajpagentStopIdentity(target) ||
-			!client.Supports(sessionview.GoalPauseCapability) || !client.Supports(string(sessionview.TurnCancel)) {
+		if peer == nil || client.Identity() != snajpagentStopIdentity(target) {
 			return withheld, sessionlaunch.ErrHeld
 		}
 		state, err := client.NextState(readCtx)
-		if err != nil || state.ActiveGoals.Owner != client.Identity() ||
-			state.Active != (state.ActiveTurnID != "") || state.ActiveGoals.TurnID != state.ActiveTurnID ||
-			!snajpagentStopExecution(custody, state) {
+		snapshot, proved := snajpagentActivitySnapshot(state, client.Identity(), ref.NativeID)
+		if err != nil || !proved || !snajpagentStopExecution(custody, state) {
 			return withheld, sessionlaunch.ErrHeld
 		}
-		store := stop.Store{Root: scope.UserStateRoot}
-		saved, err := store.ReadCurrent(target)
-		var selector string
-		var permit func(context.Context, SnajpagentReceiptScope, sessionlaunch.LeadCustody, snajpagentFrontierSelection) error
-		switch {
-		case err == nil:
-			if _, err := store.ReadSettled(target); err == nil {
-				laterTurn := state.ActiveTurnID != "" && state.ActiveTurnID != saved.Goals.TurnID
-				laterGoals := state.ActiveGoals.ActiveGoalCount > 0 && state.ActiveGoals.GoalSetRevision > saved.FinalIdle.Sequence
-				if state.Sequence > saved.FinalIdle.Sequence && state.End > saved.FinalIdle.End && (laterTurn || laterGoals) {
-					selector = snajpagentStopFrontier(runtime.key, grant, target, saved.OperationID, state)
-					permit = services.admitStop
-				}
-			} else {
-				selector = saved.OperationID
-				permit = services.admitStopRecovery
-			}
-		case errors.Is(err, os.ErrNotExist) && (state.Active || state.ActiveGoals.ActiveGoalCount > 0):
-			selector = snajpagentStopFrontier(runtime.key, grant, target, "", state)
-			permit = services.admitStop
-		}
-		if permit == nil || permit(readCtx, scope, custody, lead.selection) != nil {
-			selector = ""
+		attached := sampleSnajpagentController(readCtx, dotdir, executable, custody.Owner, group)
+		selector := ""
+		if stopEligible && client.Supports(sessionview.GoalPauseCapability) &&
+			client.Supports(string(sessionview.TurnCancel)) && state.ActiveGoals.Owner == client.Identity() {
+			selector = s.snajpagentActivityStopSelector(readCtx, grant, lead, target, state)
 		}
 		runtime.publication.RLock()
 		defer func() {
@@ -181,7 +207,7 @@ func (s *Server) resolveSnajpagentStopActivity(ctx context.Context, slug string)
 				runtime.publication.RUnlock()
 			}
 		}()
-		current, err := OpenSnajpagentReadyLead(readCtx, scope, lead.binding, lead.admit)
+		current, err := lead.reopen(readCtx, scope)
 		if runtime.grants[scope] != grant || err != nil || !reflect.DeepEqual(current, custody) ||
 			peer(readCtx) != nil || transport.boundJSON(ctx) != nil {
 			return withheld, sessionlaunch.ErrHeld
@@ -189,14 +215,45 @@ func (s *Server) resolveSnajpagentStopActivity(ctx context.Context, slug string)
 		if selector != "" {
 			transport.Header().Set(snajpagentStopFrontierHeader, selector)
 		}
-		publishing = true
-		status := "idle"
-		if state.Active || state.ActiveGoals.ActiveGoalCount > 0 {
-			status = "active"
+		if attached != "" {
+			transport.Header().Set(snajpagentControllerAttachedHeader, attached)
 		}
-		return backend.ActivitySnapshot{ThreadID: ref.NativeID, CurrentTurnID: state.ActiveTurnID,
-			CurrentState: status, ObservedAtMS: time.Now().UnixMilli(), Scope: "thread"}, nil
+		publishing = true
+		return snapshot, nil
 	}}
 	return conversation.BackendTarget{Identity: identity, Operations: backend.Operations{Verify: activity, Activity: activity},
 		Capabilities: conversation.Capabilities{Read: true}, Release: release}, nil
+}
+
+func (s *Server) snajpagentActivityStopSelector(ctx context.Context, grant *snajpagentHistoryGrant,
+	lead *snajpagentHistoryLead, target stop.Target, state sessionview.State,
+) string {
+	scope := lead.audience.receipt
+	runtime := s.snajpagentHistory
+	services := runtime.services.protected
+	store := stop.Store{Root: scope.UserStateRoot}
+	saved, err := store.ReadCurrent(target)
+	var selector string
+	var permit func(context.Context, SnajpagentReceiptScope, sessionlaunch.LeadCustody, snajpagentFrontierSelection) error
+	switch {
+	case err == nil:
+		if _, err := store.ReadSettled(target); err == nil {
+			laterTurn := state.ActiveTurnID != "" && state.ActiveTurnID != saved.Goals.TurnID
+			laterGoals := state.ActiveGoals.ActiveGoalCount > 0 && state.ActiveGoals.GoalSetRevision > saved.FinalIdle.Sequence
+			if state.Sequence > saved.FinalIdle.Sequence && state.End > saved.FinalIdle.End && (laterTurn || laterGoals) {
+				selector = snajpagentStopFrontier(runtime.key, grant, target, saved.OperationID, state)
+				permit = services.admitStop
+			}
+		} else {
+			selector = saved.OperationID
+			permit = services.admitStopRecovery
+		}
+	case errors.Is(err, os.ErrNotExist) && (state.Active || state.ActiveGoals.ActiveGoalCount > 0):
+		selector = snajpagentStopFrontier(runtime.key, grant, target, "", state)
+		permit = services.admitStop
+	}
+	if permit == nil || permit(ctx, scope, lead.custody, lead.selection) != nil {
+		return ""
+	}
+	return selector
 }

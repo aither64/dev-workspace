@@ -105,4 +105,8 @@ func TestProtectedStopActivityOffersStableScopedSelector(t *testing.T) {
 	if got := read(); got != "" || contacts != 5 {
 		t.Fatalf("withdrawn Stop returned selector after %d passive contacts", contacts)
 	}
+	services.admitStop = nil
+	if got := read(); got != "" || contacts != 6 {
+		t.Fatalf("read-only activity offered Stop or skipped its one observation: %q, %d", got, contacts)
+	}
 }

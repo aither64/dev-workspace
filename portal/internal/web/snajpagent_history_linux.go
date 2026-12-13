@@ -217,7 +217,7 @@ func (s *Server) resolveSnajpagentHistory(ctx context.Context, request conversat
 	if request.Operation == "message" && request.Method == http.MethodPost && request.Mutation && s.snajpagentProtectedDirect() {
 		return s.resolveSnajpagentWebDirect(ctx, slug)
 	}
-	if request.Operation == "activity" && request.Method == http.MethodGet && !request.Mutation && s.snajpagentSelectedStop() {
+	if request.Operation == "activity" && request.Method == http.MethodGet && !request.Mutation && s.snajpagentLiveActivity() {
 		return s.resolveSnajpagentStopActivity(ctx, slug)
 	}
 	if request.Operation == "interrupt" && request.Method == http.MethodPost && request.Mutation && runtime.services.protected != nil {
@@ -864,7 +864,7 @@ func (s *Server) dispatchSnajpagentHistory(w http.ResponseWriter, req *http.Requ
 	message := req.Method == http.MethodPost && operation == "message"
 	send := message && s.snajpagentProtectedDirect()
 	stop := req.Method == http.MethodPost && operation == "interrupt"
-	activity := req.Method == http.MethodGet && operation == "activity" && req.URL.RawQuery == "" && s.snajpagentSelectedStop()
+	activity := req.Method == http.MethodGet && operation == "activity" && req.URL.RawQuery == "" && s.snajpagentLiveActivity()
 	if stop && !managed {
 		runtime := s.snajpagentHistoryIssuer()
 		if runtime == nil {
@@ -1086,6 +1086,7 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 		ProtectedLead: true, ProtectedNavigation: trackingErr == nil, ProtectedPaging: s.snajpagentProtectedPaging(), ProtectedDirectKey: directKey,
 		ProtectedTurns:            s.snajpagentProtectedPaging() && runtime.services.protected.turns,
 		ProtectedStop:             s.snajpagentSelectedStop(),
+		ProtectedActivity:         s.snajpagentLiveActivity(),
 		ProtectedSend:             directKey != "" && runtime.services.protected.admitSend != nil,
 		ProtectedAttachments:      directKey != "" && allowAttachments,
 		ProtectedResources:        grant.resources != nil && lead.custody.Spec.Worker.ManagedNewV1 != "",
@@ -1618,6 +1619,7 @@ var (
 type snajpagentHistoryLead struct {
 	audience        snajpagentHistoryAudience
 	binding         session.BackendBinding
+	originalBinding session.BackendBinding
 	custody         sessionlaunch.LeadCustody
 	receipt         snajpagentCreationReceipt
 	selection       snajpagentFrontierSelection
@@ -1774,13 +1776,31 @@ func (s *Server) openProtectedHistoryLeadFD(ctx context.Context, scope Snajpagen
 		return nil, sessionlaunch.ErrHeld
 	}
 	lead := &snajpagentHistoryLead{binding: binding, release: closeRuntime, runtimeLock: lockFile}
-	if s.snajpagentTeamPackageAvailable() {
-		unlockTeam, lead.team, err = s.admitSnajpagentLeadTeam(ctx, scope, binding)
+	var verifyTeam sessionlaunch.TeamBindingRead
+	if s.snajpagentTeamPackageAvailable() || check != nil && s.snajpagentHistoryIssuer() != nil {
+		unlockTeam, verifyTeam, err = s.admitSnajpagentLeadTeam(ctx, scope, binding)
 		if err != nil {
 			return nil, err
 		}
 	} else if binding.Revision != 3 || len(binding.Conversations) != 1 {
 		return nil, sessionlaunch.ErrHeld
+	}
+	if verifyTeam == nil {
+		lead.originalBinding = binding
+	} else {
+		lead.team = func(ctx context.Context, original, current session.BackendBinding) error {
+			if err := verifyTeam(ctx, original, current); err != nil {
+				return err
+			}
+			if lead.originalBinding.Revision == 0 {
+				// Only the initial open sets this value. Subsequent callers
+				// compare the proved prefix through the same Team SH guard.
+				lead.originalBinding = original
+			} else if !reflect.DeepEqual(original, lead.originalBinding) {
+				return sessionlaunch.ErrHeld
+			}
+			return nil
+		}
 	}
 	admission := SnajpagentReceiptAdmission{ExpectedReceiptID: binding.CreationReceiptID}
 	lead.admit = func(ctx context.Context, requested SnajpagentReceiptScope) (SnajpagentReceiptAdmission, error) {
@@ -2265,11 +2285,7 @@ func observeSnajpagentRunningOwner(ctx context.Context, host snajpagentHistoryHo
 		return supervisor.Observation{}, supervisor.WorkerWireReply{}, sessionlaunch.ErrHeld
 	}
 	reply, err := host.ExchangeWorker(ctx, fresh, ready, spec.WorkspaceUID, supervisor.WorkerWireInspect, lead.Worker)
-	expected := supervisor.WorkerWireRequest{Version: supervisor.WorkerWireVersion,
-		Operation: supervisor.WorkerWireInspect, Host: ready.WorkerHost(), Worker: lead.Worker}
-	if err != nil || reply.Request != expected || reply.Outcome != supervisor.WorkerFound || reply.Receipt == nil ||
-		reply.Receipt.State != supervisor.WorkerReady || reply.Receipt.RequestID != lead.Worker.RequestID ||
-		reply.Receipt.Owner != lead.Owner || reply.Receipt.PreviousOwner != (ownerlaunch.Owner{}) {
+	if err != nil || !sessionlaunch.MatchesLeadWorkerInspect(lead, ready, reply) {
 		return supervisor.Observation{}, supervisor.WorkerWireReply{}, sessionlaunch.ErrHeld
 	}
 	return ready, reply, nil

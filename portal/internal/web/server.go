@@ -308,6 +308,7 @@ type pageData struct {
 	ProtectedPaging              bool
 	ProtectedTurns               bool
 	ProtectedStop                bool
+	ProtectedActivity            bool
 	ProtectedDirectKey           string
 	ProtectedSend                bool
 	ProtectedAttachments         bool
@@ -2593,7 +2594,7 @@ func (s *Server) sessionAPI(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if s.dispatchSnajpagentNavigation(w, r, parts) {
+	if s.dispatchSnajpagentActivityRoutes(w, r, parts) || s.dispatchSnajpagentNavigation(w, r, parts) {
 		return
 	}
 	if s.dispatchSnajpagentResources(w, r, parts) || s.creationAPI(w, r, parts) || s.earlyCreationRequest(w, r, parts) {

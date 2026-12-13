@@ -19,6 +19,8 @@ import (
 type teamActivity struct {
 	Address  string                    `json:"address"`
 	State    string                    `json:"state"`
+	Role     string                    `json:"role,omitempty"`
+	Access   string                    `json:"access,omitempty"`
 	Error    string                    `json:"error,omitempty"`
 	Snapshot *backend.ActivitySnapshot `json:"snapshot,omitempty"`
 }

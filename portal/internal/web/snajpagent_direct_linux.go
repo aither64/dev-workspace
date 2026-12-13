@@ -232,6 +232,9 @@ func (s *Server) deliverSnajpagentDirect(ctx context.Context, intent snajpagentD
 				errors.Is(err, errSnajpagentDirectSelection) || errors.Is(err, sessionview.ErrControllerBusy)) {
 				delivery.settleFiles(ctx, "")
 				result = backend.SendResult{Outcome: backend.NotSubmitted}
+				if errors.Is(err, sessionview.ErrControllerBusy) {
+					return sessionview.ErrControllerBusy
+				}
 				return nil
 			}
 			return err
@@ -567,7 +570,9 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 				filepath.Join(lead.Spec.Descriptor.AppStorePath, "bin", "snajpagent"), lead.Owner, group)
 		},
 	}, issue)
-	if err != nil {
+	busy := !request.Retry && sentFresh && result.Outcome == backend.NotSubmitted &&
+		errors.Is(err, sessionview.ErrControllerBusy)
+	if err != nil && !busy {
 		return held, err
 	}
 
@@ -597,6 +602,9 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 		op.transport.abortUnfinished()
 		op.runtime.publication.RUnlock()
 		panic(http.ErrAbortHandler)
+	}
+	if busy {
+		op.transport.Header().Set("X-Workspace-Controller-Busy", "1")
 	}
 	op.publishing = true
 	return result, nil

@@ -1845,11 +1845,11 @@ module DevSession
       native_binding = binding && binding['backend'] == 'snajpagent'
       if receipt
         schema, request = receipt.values_at('schema', 'request')
-        unless schema.is_a?(Integer) && (1..6).cover?(schema) && receipt['workspace'] == workspace &&
+        unless schema.is_a?(Integer) && (1..8).cover?(schema) && receipt['workspace'] == workspace &&
                request.is_a?(Hash) && request['slug'] == slug
           raise Error, 'invalid attach receipt identity'
         end
-        native_receipt = schema == 6 || receipt.key?('snajpagent') || request['backend'] == 'snajpagent'
+        native_receipt = schema >= 6 || receipt.key?('snajpagent') || request['backend'] == 'snajpagent'
       end
       unless native_binding || native_receipt || work&.fetch('schema') == 8 ||
              archived&.fetch('schema') == 8 || has_continuation
@@ -1858,13 +1858,23 @@ module DevSession
 
       incarnation = binding&.fetch('session_incarnation')
       lead = binding&.fetch('conversations')
+      creation_matches = case [schema, request&.fetch('kind', nil)]
+                         when [6, 'new']
+                           !work&.key?('forked_from') && !request.key?('fork') && !request.key?('plan')
+                         when [7, 'fork']
+                           source = request.dig('fork', 'sourceSlug')
+                           source.is_a?(String) && valid_part?(source) && source != slug &&
+                             work&.fetch('forked_from', nil) == source && !request.key?('initialInput') && !request.key?('plan')
+                         when [8, 'plan']
+                           request['plan'].is_a?(Hash) && request['initialInput'].is_a?(Hash) &&
+                             !request.key?('fork') && !work&.key?('forked_from')
+                         end
       unless native_binding && binding['revision'] >= 3 && binding['state'] == 'ready' &&
              lead.first.values_at('address', 'state') == %w[lead ready] &&
              work&.fetch('schema') == 8 && work.dig('backend', 'session_incarnation') == incarnation &&
-             work.dig('creation', 'state') == 'ready' && !work.key?('forked_from') &&
+             work.dig('creation', 'state') == 'ready' && creation_matches &&
              !work.key?('finalized_at') && !work.key?('archive_operation_id') && !archived &&
-             schema == 6 && receipt['receiptId'] == binding['creation_receipt_id'] &&
-             request.values_at('kind', 'backend') == %w[new snajpagent] &&
+             receipt['receiptId'] == binding['creation_receipt_id'] && request['backend'] == 'snajpagent' &&
              receipt.dig('snajpagent', 'sessionIncarnation') == incarnation && has_continuation
         raise Error, 'managed snajpagent attach is held'
       end

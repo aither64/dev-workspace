@@ -32,7 +32,7 @@ func (s *Server) admitSnajpagentLeadTeam(ctx context.Context, scope SnajpagentRe
 	if errors.Is(err, os.ErrNotExist) && binding.Revision == 3 && len(binding.Conversations) == 1 {
 		return unlock, nil, nil
 	}
-	if err != nil || s.config.SnajpagentNew.CheckTeam(ctx) != nil {
+	if err != nil || !s.snajpagentTeamPackageAvailable() || s.config.SnajpagentNew.CheckTeam(ctx) != nil {
 		unlock()
 		return nil, nil, sessionlaunch.ErrHeld
 	}
@@ -56,19 +56,20 @@ type SnajpagentTeamConfig struct {
 // SnajpagentTeamScope keeps the exact current Team and receipt under the
 // registered transition, runtime and Team locks through use.
 type SnajpagentTeamScope struct {
-	config       SnajpagentTeamConfig
-	transition   *os.File
-	runtime      *os.File
-	release      func()
-	teams        *teamruntime.Store
-	bindings     session.BackendBindingStore
-	store        *inputdelivery.ManagedStore
-	Roster       *teamruntime.SnajpagentRoster
-	Original     session.BackendBinding
-	Custody      sessionlaunch.LeadCustody
-	admit        SnajpagentReceiptAdmit
-	write        bool
-	partialReady *teamruntime.SnajpagentRoster
+	config             SnajpagentTeamConfig
+	transition         *os.File
+	borrowedTransition bool
+	runtime            *os.File
+	release            func()
+	teams              *teamruntime.Store
+	bindings           session.BackendBindingStore
+	store              *inputdelivery.ManagedStore
+	Roster             *teamruntime.SnajpagentRoster
+	Original           session.BackendBinding
+	Custody            sessionlaunch.LeadCustody
+	admit              SnajpagentReceiptAdmit
+	write              bool
+	partialReady       *teamruntime.SnajpagentRoster
 }
 
 // OpenSnajpagentTeamScope opens an independently qualified Team operation.
@@ -85,10 +86,10 @@ func OpenSnajpagentTeamScope(ctx context.Context, config SnajpagentTeamConfig, w
 	if err != nil {
 		return nil, err
 	}
-	operation := &SnajpagentTeamScope{config: config, transition: transition, write: write}
+	keep := false
 	defer func() {
-		if resultErr != nil {
-			_ = operation.Close(ctx)
+		if !keep {
+			_ = transition.Close()
 		}
 	}()
 	if err := unix.Flock(int(transition.Fd()), unix.LOCK_SH|unix.LOCK_NB); err != nil {
@@ -103,10 +104,41 @@ func OpenSnajpagentTeamScope(ctx context.Context, config SnajpagentTeamConfig, w
 		return nil, err
 	}
 	defer lock.Close()
-	operation.runtime, err = lock.DuplicateForChild()
+	operation, err := openSnajpagentTeamScopeLocked(ctx, config, transition, lock, write, exclusive, addID, assignment)
+	if err == nil {
+		operation.borrowedTransition = false
+		keep = true
+	}
+	return operation, err
+}
+
+// OpenSnajpagentTeamScopeBorrowed uses transition and runtime SH already
+// owned by a synchronous caller. Only the duplicate runtime FD and Team
+// guard belong to the result. It cannot enter Add or partial Ready recovery.
+func OpenSnajpagentTeamScopeBorrowed(ctx context.Context, config SnajpagentTeamConfig, transition *os.File,
+	runtime *session.RuntimeLock,
+) (*SnajpagentTeamScope, error) {
+	return openSnajpagentTeamScopeLocked(ctx, config, transition, runtime, false, false, "", nil)
+}
+
+func openSnajpagentTeamScopeLocked(ctx context.Context, config SnajpagentTeamConfig, transition *os.File,
+	lock *session.RuntimeLock, write, exclusive bool, addID string, assignment *teamruntime.SnajpagentTeamAssignment,
+) (_ *SnajpagentTeamScope, resultErr error) {
+	scope := config.Scope
+	if !scope.valid() || config.Check == nil || !config.Catalog.FullExecutionAccess() ||
+		config.PackageRoot == "" || config.HostStateRoot == "" || config.AuthorityDir == "" || transition == nil || lock == nil {
+		return nil, teamruntime.ErrSnajpagentTeamUnavailable
+	}
+	file, err := lock.DuplicateForChild()
 	if err != nil {
 		return nil, err
 	}
+	operation := &SnajpagentTeamScope{config: config, transition: transition, borrowedTransition: true, runtime: file, write: write}
+	defer func() {
+		if resultErr != nil {
+			_ = operation.Close(ctx)
+		}
+	}()
 	if err := operation.Check(ctx); err != nil {
 		return nil, err
 	}
@@ -237,7 +269,9 @@ func (s *SnajpagentTeamScope) Close(ctx context.Context) error {
 		s.runtime = nil
 	}
 	if s.transition != nil {
-		err = errors.Join(err, s.transition.Close())
+		if !s.borrowedTransition {
+			err = errors.Join(err, s.transition.Close())
+		}
 		s.transition = nil
 	}
 	return err

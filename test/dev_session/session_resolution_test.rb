@@ -618,6 +618,37 @@ class DevSessionTest < Minitest::Test
     end
   end
 
+  def test_managed_attach_ruby_dispatch_preserves_new_fork_and_plan_shapes
+    with_managed_attach_fixture do |fixture|
+      receipt_path, manifest_path, slug = fixture.values_at(:receipt, :manifest, :slug)
+      receipt = JSON.parse(File.read(receipt_path))
+      manifest = YAML.safe_load_file(manifest_path)
+      ready = manifest.fetch('creation')
+      [
+        [6, {'kind' => 'new'}, ready, nil],
+        [7, {'kind' => 'fork', 'fork' => { 'sourceSlug' => 'source' }}, {'state' => 'ready'}, 'source'],
+        [8, {'kind' => 'plan', 'plan' => {}, 'initialInput' => {}}, ready, nil]
+      ].each do |schema, request, creation, source|
+        receipt['schema'] = schema
+        receipt['request'] = request.merge('backend' => 'snajpagent', 'slug' => slug)
+        File.write(receipt_path, JSON.generate(receipt))
+        manifest['creation'] = creation
+        source ? manifest['forked_from'] = source : manifest.delete('forked_from')
+        File.write(manifest_path, YAML.dump(manifest))
+        status, output = run_managed_attach_fixture(fixture, ['--as-is', '--member', 'lead', slug])
+        assert_equal(0, status.exitstatus, output)
+        evidence = JSON.parse(File.read(fixture.fetch(:evidence)))
+        assert_equal('lead', evidence.fetch('options').fetch('--member'))
+        File.unlink(fixture.fetch(:evidence))
+      end
+      receipt['request']['kind'] = 'fork'
+      File.write(receipt_path, JSON.generate(receipt))
+      status, output = run_managed_attach_fixture(fixture, ['--as-is', slug])
+      assert_equal(1, status.exitstatus, output)
+      refute_path_exists(fixture.fetch(:evidence))
+    end
+  end
+
   def test_managed_attach_ruby_dispatch_refuses_ambiguous_disabled_and_unavailable_targets
     with_managed_attach_fixture do |fixture|
       workspace, slug, marker = fixture.values_at(:workspace, :slug, :marker)

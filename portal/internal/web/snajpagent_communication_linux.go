@@ -10,6 +10,7 @@ import (
 
 	"github.com/aither64/dev-workspace/portal/internal/communication"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
+	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
@@ -37,6 +38,42 @@ func (s *Server) bindSnajpagentCommunication(service *communication.Service) {
 	}
 }
 
+// Communication already acquires its endpoint runtime locks in sorted order
+// under the selected package's transition guard. The managed endpoint proof
+// borrows that exact custody instead of reopening the same locks.
+func (s *Server) borrowSnajpagentCommunicationLocks(service *communication.Service, invocation *piPackageInvocation) {
+	if service.Snajpagent == nil || invocation == nil || invocation.file == nil {
+		return
+	}
+	held := map[string]*session.RuntimeLock{}
+	service.Lock = func(ctx context.Context, slug string) (func(), error) {
+		lock, err := session.LockRuntimeSharedContext(ctx, s.config.AuthorityDir, slug)
+		if err != nil {
+			return nil, err
+		}
+		held[slug] = lock
+		return func() {
+			delete(held, slug)
+			_ = lock.Close()
+		}, nil
+	}
+	original := service.AuthorizeEndpoint
+	service.AuthorizeEndpoint = func(ctx context.Context, endpoint communication.EndpointRecord) error {
+		if endpoint.Snajpagent == nil {
+			return original(ctx, endpoint)
+		}
+		if endpoint.Validate() != nil {
+			return teamruntime.ErrSnajpagentTeamPolicy
+		}
+		op, err := OpenSnajpagentTeamScopeBorrowed(ctx, s.snajpagentTeamConfig(endpoint.Slug()), invocation.file, held[endpoint.Slug()])
+		if err != nil {
+			return err
+		}
+		defer op.Close(ctx)
+		return verifySnajpagentCommunicationEndpoint(ctx, endpoint, op)
+	}
+}
+
 func (s *Server) holdSnajpagentCommunicationRead(ctx context.Context, endpoint communication.EndpointRecord) (func(), error) {
 	op, err := (snajpagentCommunication{s}).open(ctx, endpoint, false)
 	if err != nil {
@@ -53,13 +90,20 @@ func (c snajpagentCommunication) open(ctx context.Context, endpoint communicatio
 	if err != nil {
 		return nil, err
 	}
+	if err := verifySnajpagentCommunicationEndpoint(ctx, endpoint, op); err != nil {
+		_ = op.Close(ctx)
+		return nil, err
+	}
+	return op, nil
+}
+
+func verifySnajpagentCommunicationEndpoint(ctx context.Context, endpoint communication.EndpointRecord, op *SnajpagentTeamScope) error {
 	lead := op.leadCaller()
 	ref := endpoint.Conversation()
 	if lead.Session != ref.Session || lead.Incarnation != ref.Incarnation || lead.Owner.SessionID != ref.NativeID {
-		_ = op.Close(ctx)
-		return nil, teamruntime.ErrSnajpagentTeamHeld
+		return teamruntime.ErrSnajpagentTeamHeld
 	}
-	return op, nil
+	return op.Check(ctx)
 }
 
 func (c snajpagentCommunication) Deliver(ctx context.Context, grant communication.PiGrantRecord,

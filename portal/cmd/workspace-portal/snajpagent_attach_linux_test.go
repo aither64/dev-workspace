@@ -127,8 +127,8 @@ func TestSnajpagentAttachAdmissionAndHandoff(t *testing.T) {
 			defer cancel()
 			if mode == "canceled before launcher" {
 				open := f.deps.openLead
-				f.deps.openLead = func(ctx context.Context, scope portalweb.SnajpagentReceiptScope, binding session.BackendBinding, admit portalweb.SnajpagentReceiptAdmit) (sessionlaunch.LeadCustody, error) {
-					custody, err := open(ctx, scope, binding, admit)
+				f.deps.openLead = func(ctx context.Context, scope portalweb.SnajpagentReceiptScope, binding session.BackendBinding, admit portalweb.SnajpagentReceiptAdmit, qualified bool) (sessionlaunch.LeadCustody, error) {
+					custody, err := open(ctx, scope, binding, admit, qualified)
 					cancel()
 					return custody, err
 				}
@@ -239,8 +239,8 @@ func TestSnajpagentAttachPairedCLIRequiresInitialCommitment(t *testing.T) {
 					return services, cold, nil
 				}
 				open := f.deps.openLead
-				f.deps.openLead = func(ctx context.Context, scope portalweb.SnajpagentReceiptScope, binding session.BackendBinding, admit portalweb.SnajpagentReceiptAdmit) (sessionlaunch.LeadCustody, error) {
-					lead, err := open(ctx, scope, binding, admit)
+				f.deps.openLead = func(ctx context.Context, scope portalweb.SnajpagentReceiptScope, binding session.BackendBinding, admit portalweb.SnajpagentReceiptAdmit, qualified bool) (sessionlaunch.LeadCustody, error) {
+					lead, err := open(ctx, scope, binding, admit, qualified)
 					if err == nil && committed {
 						lead.Spec.Worker.ManagedNewV1 = strings.Repeat("e", 64)
 					}
@@ -399,7 +399,7 @@ func newSnajpagentAttachFixture(t *testing.T, mode string) *attachCommandFixture
 			}
 			return nil
 		},
-		openLead: func(ctx context.Context, scope portalweb.SnajpagentReceiptScope, got session.BackendBinding, admit portalweb.SnajpagentReceiptAdmit) (sessionlaunch.LeadCustody, error) {
+		openLead: func(ctx context.Context, scope portalweb.SnajpagentReceiptScope, got session.BackendBinding, admit portalweb.SnajpagentReceiptAdmit, qualified bool) (sessionlaunch.LeadCustody, error) {
 			switch mode {
 			case "changed authority":
 				declaration.GatewayProvider = "changed-test-gateway"

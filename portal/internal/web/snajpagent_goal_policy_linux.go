@@ -351,7 +351,7 @@ func (s *Server) serveSnajpagentGoalPolicy(w http.ResponseWriter, req *http.Requ
 			filepath.Join(custody.Spec.Descriptor.AppStorePath, "bin", "snajpagent"), custody.Owner, group)
 	}
 	gate := func(ctx context.Context) error {
-		current, err := OpenSnajpagentReadyLead(ctx, scope, lead.binding, lead.admit)
+		current, err := lead.reopen(ctx, scope)
 		if err != nil || !reflect.DeepEqual(current, custody) {
 			return sessionlaunch.ErrHeld
 		}

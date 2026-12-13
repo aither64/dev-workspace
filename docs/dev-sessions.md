@@ -864,6 +864,15 @@ dev-session current
 dev-session url
 ```
 
+Use `dev-session attach SESSION --member ADDRESS` to attach to a ready
+managed snajpagent member. Omit `--member` or use `--member lead` for the
+lead. The selected installed package must be able to verify the retained
+creation and current writer. After a Team resumes, attach waits for the
+published replacement Team. Attach opens the existing conversation in the
+terminal. The portal continues to show the same history and keeps its unsent
+draft. Closing the terminal leaves the conversation available for a later
+attach.
+
 Session listing reads Pi authority with the Pi reader. Pi sessions show
 `TMUX=none` because they do not use tmux. Worktree registration, comparison capture
 and removal validate the ready Pi session and its original creation evidence

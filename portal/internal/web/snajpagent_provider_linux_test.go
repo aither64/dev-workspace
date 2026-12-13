@@ -96,6 +96,18 @@ func TestSnajpagentAcceptedProviderCommitsSelectableBytes(t *testing.T) {
 		strings.Count(string(got), "fallback_model = ") != 1 || strings.Count(string(got), "fallback_daybreak = true") != 1 {
 		t.Fatal("selectable launch must use literal models and a single frozen fallback")
 	}
+	receipt.Snajpagent.IRCControlVersion = 1
+	receipt.Snajpagent.LeadIncarnation = strings.Repeat("b", 64)
+	ircINI := snajpagentTeamIRCConfig(prepared.INI, receipt.Snajpagent.LeadIncarnation)
+	receipt.Snajpagent.ConfigDigest = planDigest(string(ircINI))
+	if got, err := snajpagentAcceptedProvider(config, receipt, &menu); err != nil || string(got) != string(ircINI) {
+		t.Fatalf("selectable IRC accepted bytes differ: %v", err)
+	}
+	receipt.Snajpagent.IRCControlVersion = 0
+	if _, err := snajpagentAcceptedProvider(config, receipt, &menu); err == nil {
+		t.Fatal("omitting the frozen IRC stanza matched the original digest")
+	}
+	receipt.Snajpagent.ConfigDigest = planDigest(string(prepared.INI))
 	changed := menu.Clone()
 	changed.Profiles[0].Models[0].Efforts = []string{"low"}
 	if _, err := snajpagentAcceptedProvider(config, receipt, &changed); err == nil {

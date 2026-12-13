@@ -1419,6 +1419,47 @@ func directHTTPMessage(id, message string, retry bool) string {
 	return string(body)
 }
 
+func TestSnajpagentProtectedDirectHTTPControllerBusy(t *testing.T) {
+	for _, grantLost := range []bool{false, true} {
+		t.Run(fmt.Sprintf("grant-lost=%t", grantLost), func(t *testing.T) {
+			f := newProtectedDirectHTTPFixture(t, true)
+			f.peer = func(w *initialInputWirePeer) error {
+				if err := w.expect(initialInputFrame{"type": "reserve"}); err != nil {
+					return err
+				}
+				if grantLost {
+					f.send.Store(false)
+				}
+				if err := w.reply(initialInputFrame{"type": "error", "message": "session already has a controller or reservation"}); err != nil {
+					return err
+				}
+				return w.closed()
+			}
+			scope := f.directLanding(t)
+			frontier := f.newestFrontier(t, scope)
+			reply := f.post(t, scope, frontier, directHTTPBody(false), nil, nil)
+			awaitInitialInputPeer(t, f.done)
+			status, code, busy := http.StatusServiceUnavailable, "message_not_sent", "1"
+			if grantLost {
+				status, code, busy = http.StatusConflict, "message_delivery_unknown", ""
+			}
+			if reply.Code != status || !strings.Contains(reply.Body.String(), code) ||
+				reply.Header().Get("X-Workspace-Controller-Busy") != busy || f.connects.Load() != 1 {
+				t.Fatalf("reservation refusal = %d, %s, %v, connects=%d",
+					reply.Code, reply.Body, reply.Header(), f.connects.Load())
+			}
+			key := f.directFixture(directHTTPText).key()
+			key.ExternalID = directHTTPBrowserID
+			f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+				if _, err := store.Load(t.Context(), key); !errors.Is(err, inputdelivery.ErrNotFound) {
+					return fmt.Errorf("busy refusal left a claim: %v", err)
+				}
+				return nil
+			})
+		})
+	}
+}
+
 func TestSnajpagentProtectedDirectHTTPFreshNoEffect(t *testing.T) {
 	for _, mode := range []string{"active before pin", "command", "NUL", "action lost at pin", "read lost at pin", "request canceled at pin"} {
 		t.Run(mode, func(t *testing.T) {

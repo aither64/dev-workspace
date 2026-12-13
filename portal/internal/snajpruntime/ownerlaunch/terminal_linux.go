@@ -74,6 +74,38 @@ func ConnectTerminal(ctx context.Context, dotdir, executable string, expected Ow
 	return terminal, nil
 }
 
+// ReadControllerAttached samples SA/5 STATUS on its own connection. It does
+// not reserve input or consume the connection used for a terminal handoff.
+func ReadControllerAttached(ctx context.Context, dotdir, executable string, owner Owner, cgroup string) (bool, error) {
+	if err := verifyOwnerBoot(owner); err != nil {
+		return false, err
+	}
+	if !filepath.IsAbs(dotdir) || filepath.Clean(dotdir) != dotdir ||
+		!filepath.IsAbs(executable) || filepath.Clean(executable) != executable ||
+		cgroup == "/" || !filepath.IsAbs(cgroup) || filepath.Clean(cgroup) != cgroup {
+		return false, sessionview.ErrIdentity
+	}
+	directory := filepath.Join(dotdir, "sessions", owner.SessionID)
+	check := func() error {
+		group, err := workerCgroup(owner.PID)
+		if err != nil || group != cgroup {
+			return sessionview.ErrIdentity
+		}
+		return verifyLiveWriter(directory, executable, owner)
+	}
+	if err := check(); err != nil {
+		return false, err
+	}
+	attached, err := terminalStatus(ctx, directory, owner.PID)
+	if err != nil {
+		return false, err
+	}
+	if err := check(); err != nil {
+		return false, err
+	}
+	return attached, ctx.Err()
+}
+
 func workerCgroup(pid int32) (string, error) {
 	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/cgroup", pid))
 	if err != nil {

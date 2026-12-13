@@ -85,6 +85,17 @@ func TestConnectTerminalAttestsTheConnectedPeer(t *testing.T) {
 			}
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
+			if mode == "exact" {
+				sample, endSample := context.WithTimeout(ctx, time.Second)
+				for _, want := range []bool{true, false} {
+					attached, err := ReadControllerAttached(sample, dotdir, executable, expected, wantGroup)
+					if err != nil || attached != want {
+						endSample()
+						t.Fatalf("standalone controller sample = %t, %v, want %t", attached, err, want)
+					}
+				}
+				endSample()
+			}
 			type outcome struct {
 				conn *net.UnixConn
 				err  error
@@ -189,6 +200,22 @@ func TestTerminalAttestationPeer(t *testing.T) {
 	terminal := listenAttestationFixture(t, directory, "terminal.sock")
 	_, _ = os.Stdout.WriteString("R")
 
+	if mode == "exact" {
+		for _, attached := range []string{"\x01", "\x00"} {
+			status := acceptAttestationFixture(t, terminal)
+			var request [8]byte
+			if _, err := io.ReadFull(status, request[:]); err != nil || string(request[:]) != "SA\x05\x13\x00\x00\x00\x00" {
+				_ = status.Close()
+				t.Fatalf("expected a standalone SA/5 status request, got %q, %v", request, err)
+			}
+			if _, err := io.WriteString(status, "SA\x05\x13\x01\x00\x00\x00"+attached); err != nil {
+				_ = status.Close()
+				t.Fatal(err)
+			}
+			requireAttestationEOF(t, status)
+			_ = status.Close()
+		}
+	}
 	conn := acceptAttestationFixture(t, view)
 	defer conn.Close()
 	hello := fixtureStateFrame(`{"type":"hello","version":1}`)
