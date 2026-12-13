@@ -527,7 +527,7 @@ func TestSnajpagentDirectRequiresProvisionedV1Pair(t *testing.T) {
 				}
 				access := snajpagentDirectAccess{Transition: transition, Provision: f.provisionScope(1),
 					Owner: f.claim.Owner, Read: f.admit}
-				delivery := snajpagentDirectDelivery{intent: f.intent, key: f.key(), access: access, admission: proof, store: store}
+				delivery := snajpagentDirectDelivery{intent: f.intent, key: f.key(), access: access, admission: proof, store: store, checkRead: context.Context.Err}
 				return delivery.save(ctx, nil, delivery.reservation(f.claim.RequestID, directFixtureGeneration))
 			}); err != nil {
 				t.Fatal(err)
@@ -1178,6 +1178,7 @@ func newProtectedDirectHTTPFixtureWithPeer(t *testing.T, provisioned bool, peer 
 	}
 	f.config.SnajpagentHistory.protected.direct = &f.native
 	f.config.SnajpagentHistory.protected.lookupSend = true
+	f.config.SnajpagentHistory.protected.storeVersion = 2
 	f.reopenDirect(t)
 	if provisioned {
 		if err := provisionSnajpagentDirectFixture(t.Context(), f.server); err != nil {
@@ -1235,6 +1236,7 @@ func (f *protectedDirectHTTPFixture) reopenPaired(t *testing.T, mode GatewayTurn
 		HostHelper:       "/nix/store/" + strings.Repeat("a", 32) + "-fixture/bin/workspace-snajpagent-host",
 		GatewayProvider:  "fixture-gateway",
 		GatewayTurns:     mode,
+		ManagedSessionV1: true,
 		CheckHistoryPair: fixture.protected.checkPair,
 		CheckAuthority: func(ctx context.Context) error {
 			f.sendChecks.Add(1)

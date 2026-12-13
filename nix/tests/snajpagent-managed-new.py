@@ -15,7 +15,7 @@ import subprocess
 import sys
 import termios
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 
@@ -26,16 +26,21 @@ STATUS = b"SA\x05\x13"
 VIEW = b"SV\x01\x01"
 TIMEOUT = 5
 
-# Give the actual executable the controlling terminal and exactly one FD3 copy.
+# Map inherited descriptors without clobbering a source descriptor.
 EXEC = """
 import fcntl, os, sys, termios
 os.setsid()
 fcntl.ioctl(0, termios.TIOCSCTTY, 0)
-fd = int(sys.argv[1])
-if fd != 3:
-    os.dup2(fd, 3)
-    os.close(fd)
-os.execv(sys.argv[2], sys.argv[2:])
+args = sys.argv[2:]
+fds = [(int(source), int(target)) for target, source in
+       (mapping.split(":") for mapping in sys.argv[1].split(","))]
+copies = [(fcntl.fcntl(source, fcntl.F_DUPFD_CLOEXEC, 6), target) for source, target in fds]
+for source, _ in fds:
+    os.close(source)
+for source, target in copies:
+    os.dup2(source, target)
+    os.close(source)
+os.execv(args[0], args)
 """
 
 
@@ -75,20 +80,24 @@ def cleanup_children():
 
 
 @contextmanager
-def frontend(binary, work, args):
+def frontend(binary, work, args, extra=None):
     receiver, sender = socket.socketpair()
+    files = {3: sender, **(extra or {})}
+    mapping = ",".join(f"{target}:{file.fileno()}" for target, file in files.items())
     master, slave = pty.openpty()
     with receiver, sender, os.fdopen(master, "rb", buffering=0) as terminal:
         try:
             fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
             proc = subprocess.Popen(
-                [sys.executable, "-c", EXEC, str(sender.fileno()), binary, *args],
-                stdin=slave, stdout=slave, stderr=slave, pass_fds=(sender.fileno(),),
+                [sys.executable, "-c", EXEC, mapping, binary, *args],
+                stdin=slave, stdout=slave, stderr=slave,
+                pass_fds=tuple(file.fileno() for file in files.values()),
                 cwd=work, env=dict(os.environ, HOME=str(work), TERM="xterm-256color"),
             )
         finally:
             os.close(slave)
-        sender.close()
+        for file in files.values():
+            file.close()
         try:
             receiver.settimeout(TIMEOUT)
             yield proc, terminal, receiver
@@ -176,7 +185,7 @@ def view_message(peer, deadline):
     return json.loads(payload)
 
 
-def observe(peer, session):
+def observe(peer, session, args):
     hello = b'{"type":"hello","version":1}'
     peer.sendall(VIEW + struct.pack("<IQQ", len(hello) + 16, 0, len(hello)) + hello)
     deadline = time.monotonic() + TIMEOUT
@@ -186,8 +195,21 @@ def observe(peer, session):
     message = view_message(peer, deadline)
     assert message["type"] == "state"
     state = message["state"]
-    off = state["managed_new_off_v1"]
-    assert type(off) is int and off == 1, "managed New off state missing"
+    if "--goal-policy-v1" in args:
+        held = "--resume" in args or "--fork-sha256" in args
+        assert {"goal_read", "goal_mutate", "goal_policy"} <= set(caps["features"])
+        assert state["managed_goal_policy_v1"] == dict(
+            selectable="--allow-primary-selection" in args, policy_generation=0,
+            enabled=False, phase="held" if held else "active",
+        ), "managed goal policy startup state differs"
+        assert "managed_new_off_v1" not in state and "managed_new_select_v1" not in state
+    else:
+        off = state["managed_new_off_v1"]
+        assert type(off) is int and off == 1, "managed New off state missing"
+    if "--irc-control-v1" in args:
+        assert "irc_read" in caps["features"], "managed IRC read capability missing"
+        assert not any(row.get("connected") for catalog in ("channels", "queries", "connections")
+                       for row in state.get(catalog, [])), "IRC connected without an activation"
     assert state["active"] is False and state["active_goal_count"] == 0
     assert state["name"] == NAME
     assert (state["provider"], state["model"], state["effort"]) == ("codex-lb", "host-model", "medium")
@@ -204,8 +226,8 @@ def terminal_attached(directory, owner, deadline):
 
 
 @contextmanager
-def detached_owner(binary, work, sessions, args):
-    with frontend(binary, work, args) as (proc, terminal, report):
+def detached_owner(binary, work, sessions, args, extra=None):
+    with frontend(binary, work, args, extra) as (proc, terminal, report):
         ready = exact(report, 40, time.monotonic() + TIMEOUT)
         assert ready[:8] == READY and ID.fullmatch(ready[8:]), "invalid native READY"
         assert report.recv(1) == b"", "extra startup report bytes"
@@ -218,7 +240,7 @@ def detached_owner(binary, work, sessions, args):
             assert os.path.samefile(f"/proc/{owner}/exe", binary), "wrong native executable"
             pidfd = os.pidfd_open(owner)
             try:
-                before = observe(peer, session)
+                before = observe(peer, session, args)
                 assert terminal_attached(directory, owner, time.monotonic() + TIMEOUT)
                 terminal.close()
                 proc.wait(timeout=TIMEOUT)
@@ -229,7 +251,7 @@ def detached_owner(binary, work, sessions, args):
                     time.sleep(0.01)
                 with connect(directory / "view.sock") as (reopened, pid):
                     assert pid == owner and not select.select([pidfd], [], [], 0)[0]
-                    assert observe(reopened, session) == before, "passive native witness changed"
+                    assert observe(reopened, session, args) == before, "passive native witness changed"
                 try:
                     yield dict(SessionID=session, InstanceID=before[0], PID=owner, StartTicks=int(owner_stat[19]))
                 finally:
@@ -238,6 +260,67 @@ def detached_owner(binary, work, sessions, args):
                     assert not (directory / "terminal.sock").exists()
             finally:
                 os.close(pidfd)
+
+
+@contextmanager
+def combined_fixture(root, mode, port, proof, resume_id=None):
+    with ExitStack() as stack:
+        extra = {}
+        irc = mode in ("--session-lead", "--session-member", "--session-resume")
+        if irc:
+            local, child = socket.socketpair(type=socket.SOCK_SEQPACKET)
+            stack.enter_context(local)
+            stack.enter_context(child)
+            for endpoint in (local, child):
+                endpoint.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+            extra[5] = child
+        if mode == "--session-resume":
+            base = root / "page"
+            work, dotdir, auth = (base / name for name in ("work", "state", "auth"))
+            config = base / "config.ini"
+            args = ["--internal-managed-new-v1", "--dotdir", str(dotdir), "--config", str(config),
+                    "--auth-dir", str(auth), "--resume", resume_id, "--config-sha256",
+                    hashlib.sha256(config.read_bytes()).hexdigest(), "--resume-cut", proof]
+            sessions = dotdir / "sessions"
+        else:
+            base = root / {"--session-lead": "page", "--session-fork": "fork", "--session-member": "member"}[mode]
+            work, sessions, args = fixture(base, port, first_page=proof)
+            config = base / "config.ini"
+            if irc:
+                with config.open("a") as output:
+                    output.write("\n[irc]\nroom_name = package-room\nmodel_nick = package_agent\noperator_nick = package_operator\n")
+            args[10] = hashlib.sha256(config.read_bytes()).hexdigest()
+        if mode in ("--session-lead", "--session-resume"):
+            args += ["--allow-primary-selection", "--goal-policy-v1"]
+        elif mode == "--session-fork":
+            args[11] = "--fork-sha256"
+            seed = (root / "fork.json").read_bytes()
+            assert hashlib.sha256(seed).hexdigest() == proof
+            fd = os.memfd_create("package-fork", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+            fork_file = stack.enter_context(os.fdopen(fd, "wb", buffering=0))
+            assert fork_file.write(seed) == len(seed)
+            os.lseek(fd, 0, os.SEEK_SET)
+            fcntl.fcntl(fd, fcntl.F_ADD_SEALS, fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW |
+                        fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL)
+            extra[4] = fork_file
+            args += ["--goal-policy-v1"]
+        else:
+            local_tool, child_tool = socket.socketpair(type=socket.SOCK_SEQPACKET)
+            stack.enter_context(local_tool)
+            stack.enter_context(child_tool)
+            for endpoint in (local_tool, child_tool):
+                endpoint.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+            packet = json.dumps({
+                "v": 1, "type": "host_tool", "instructions": "Use host_record_fixture for a report.",
+                "tool": {"name": "record_fixture", "description": "Record fixture evidence.",
+                         "parameters": {"type": "object", "properties": {}, "additionalProperties": False}},
+            }).encode()
+            assert local_tool.send(packet) == len(packet)
+            extra[4] = child_tool
+            args += ["--host-tool-v1", hashlib.sha256(packet).hexdigest()]
+        if irc:
+            args += ["--irc-control-v1"]
+        yield work, sessions, args, extra
 
 
 def timed_out(_number, _frame):
@@ -253,9 +336,14 @@ def main(binary, *args):
     signal.signal(signal.SIGTERM, timed_out)
     root = Path(os.environ["TMPDIR"]).resolve()
     if args:
-        mode, port, commitment = args
-        assert mode == "--first-page" and re.fullmatch(r"[a-f0-9]{64}", commitment)
-        with detached_owner(binary, *fixture(root / "page", int(port), first_page=commitment)) as owner:
+        mode, port, proof, *resume = args
+        with ExitStack() as stack:
+            if mode == "--first-page":
+                assert not resume and re.fullmatch(r"[a-f0-9]{64}", proof)
+                launch = fixture(root / "page", int(port), first_page=proof)
+            else:
+                launch = stack.enter_context(combined_fixture(root, mode, int(port), proof, *resume))
+            owner = stack.enter_context(detached_owner(binary, *launch))
             print(json.dumps(owner), flush=True)
             # Keep the same owner alive until the Go probe closes its control pipe.
             assert sys.stdin.buffer.read(1) == b""

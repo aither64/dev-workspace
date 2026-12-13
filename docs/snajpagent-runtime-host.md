@@ -73,15 +73,40 @@ state directory. The native host stores its state under `declaration.state_root`
    reference and `decision` set to `created`. Verification opens only the
    existing provisioned pair.
 
-`verify-read` checks the existing storage pair. The portal and CLI attach still
-refuse schema 3. If the parent's durable record confirms successful creation,
-restore the same launch exclusions, drain the writers and take both locks again
-before recovering to schema 3 read mode. Run only `verify-read` with the original
+`verify-read` checks the existing storage pair. Earlier portal and CLI readers
+refuse schema 3. The qualified app and native executable support it in the
+selected read or write mode. Both phases use the storage format selected by
+the same package. A package that carries the managed-session marker uses
+version 2. A gateway-only package uses version 1. A format mismatch holds the
+operation without converting the store.
+
+If the parent's durable record confirms successful creation, restore the same
+launch exclusions, drain the writers and take both locks again before
+recovering to schema 3 read mode. Run only `verify-read` with the original
 attempt reference.
 
 If the history is incomplete or the parent cannot confirm creation and its
 acknowledgement, keep launches blocked even when both files are readable.
 Reconcile the original attempt. Do not retry `create`.
+
+## Managed permissions
+
+The qualified package advertises its managed-session contract after the
+installed native executable passes the offline probes. The root-owned New
+declaration selects the audience and read or write mode. Configure the
+following permissions separately. They default to off.
+
+| Permission | Minimum `new.gatewayTurns` mode | Effect |
+| --- | --- | --- |
+| `new.attachmentUpload` | `write` | Use attachments in initial input and direct messages. |
+| `new.attachmentRecovery` | `read` | Recover attachment claims from original managed receipts. |
+| `new.attachmentDownload` | `read` | Download files referenced by authorized protected history. |
+| `new.goalField` | `read` | Read the complete objective of an authorized goal. |
+| `new.goalWrite` | `write` | Edit the managed goal directory. |
+| `new.goalPolicy` | `write` | Manage automatic goal continuation. |
+
+Each operation still checks the original conversation, current authority and
+native proof. Automatic continuation requires a separate explicit choice.
 
 ## Storage
 

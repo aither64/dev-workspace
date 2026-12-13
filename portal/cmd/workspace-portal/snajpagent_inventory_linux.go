@@ -14,6 +14,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	portalweb "github.com/aither64/dev-workspace/portal/internal/web"
 	"golang.org/x/sys/unix"
 )
@@ -129,22 +130,48 @@ func readSnajpagentForwardRecovery(ctx context.Context, options retainedInventor
 		authority.OwnerUID != os.Getuid() || authority.OwnerUID != os.Geteuid() {
 		return zero, errSnajpagentInventory
 	}
-	native, err := verifySnajpagentGatewayTurnsPackageWith(serveOptions{
-		packageRoot: options.packageRoot, workspace: scope.Workspace, workspaceName: scope.WorkspaceName,
-	}, authority, 0, verifySnajpagentNewPackageFiles, snajpagentReadNative)
+	readPair := func(app string) (snajpagentPairedPackage, error) {
+		native, err := verifySnajpagentGatewayTurnsPackageWith(serveOptions{
+			packageRoot: app, workspace: scope.Workspace, workspaceName: scope.WorkspaceName,
+		}, authority, 0, verifySnajpagentNewPackageFiles, snajpagentReadNative)
+		if err != nil {
+			return snajpagentPairedPackage{}, err
+		}
+		managed, err := supervisor.ReadManagedSessionMarker(app)
+		return snajpagentPairedPackage{native: native, managedSessionV1: managed}, err
+	}
+	selected, err := filepath.EvalSymlinks(options.profile)
+	if err != nil {
+		return zero, errSnajpagentInventory
+	}
+	pair, err := readPair(options.packageRoot)
 	if err != nil {
 		return zero, err
 	}
+	if selected != options.packageRoot {
+		if selectedPair, err := readPair(selected); err != nil || selectedPair != pair {
+			return zero, errSnajpagentInventory
+		}
+	}
+	scope.ManagedSessionV1 = pair.managedSessionV1
 	scope.HostStateRoot, scope.HostHelper, scope.NixStore = authority.StateRoot, authority.HostHelper, authority.NixStore
 	if retired {
 		scope.IncludeRetired = true
 	} else {
-		scope.RecoveryNative = native
+		scope.RecoveryNative = pair.native
 	}
 	return portalweb.ReadSnajpagentInventory(ctx, scope, func(ctx context.Context) error {
 		current, err := loadInstalledSnajpagentNewAuthority()
 		if err != nil || current != authority {
 			return errSnajpagentInventory
+		}
+		if candidate, err := readPair(options.packageRoot); err != nil || candidate != pair {
+			return errSnajpagentInventory
+		}
+		if selected != options.packageRoot {
+			if installed, err := readPair(selected); err != nil || installed != pair {
+				return errSnajpagentInventory
+			}
 		}
 		return admit(ctx)
 	}), nil

@@ -131,6 +131,7 @@ func TestReadWorkerLaunchReconstructsExactSelectableRequest(t *testing.T) {
 	scope, request, directory := workerFixture(t)
 	scope.Executable = filepath.Join(scope.Host.Descriptor.AppStorePath, "bin", "snajpagent")
 	scope.managedNew = true
+	scope.managedSessionV1 = true
 	request.ManagedNewV1 = strings.Repeat("c", 64)
 	request.AllowPrimarySelection = true
 	if err := os.Mkdir(filepath.Join(directory, "requests"), 0o700); err != nil {
@@ -167,6 +168,7 @@ func TestManagedForkPersistsExactSeedBeforeSingleLaunch(t *testing.T) {
 	scope, request, directory := workerFixture(t)
 	scope.Executable = filepath.Join(scope.Host.Descriptor.AppStorePath, "bin", "snajpagent")
 	scope.managedNew = true
+	scope.managedSessionV1 = true
 	request.Fork = ownerlaunch.ForkSeed{
 		Child: strings.Repeat("1", 32), Source: strings.Repeat("2", 32),
 		Watermark: ownerlaunch.ForkWatermark{Sequence: 42, End: 8192, SHA256: strings.Repeat("a", 64)},
@@ -228,6 +230,7 @@ func TestManagedResumeReplacesExactStoppedPredecessorOnce(t *testing.T) {
 	scope, request, directory := workerFixture(t)
 	scope.Executable = filepath.Join(scope.Host.Descriptor.AppStorePath, "bin", "snajpagent")
 	scope.managedNew = true
+	scope.managedSessionV1 = true
 	request.ManagedNewV1 = strings.Repeat("c", 64)
 	request.AllowPrimarySelection = true
 	if err := os.Mkdir(filepath.Join(directory, "requests"), 0o700); err != nil {

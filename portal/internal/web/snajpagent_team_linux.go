@@ -30,7 +30,7 @@ func snajpagentTeamIRCConfig(original []byte, incarnation string) []byte {
 
 func (s *Server) snajpagentTeamPackageAvailable() bool {
 	installed, teams := s.config.SnajpagentNew, s.installedTeams
-	return installed != nil && installed.CheckTeam != nil && teams != nil && teams.Managed && teams.Catalog.FullExecutionAccess()
+	return installed != nil && installed.ManagedSessionV1 && installed.CheckTeam != nil && teams != nil && teams.Managed && teams.Catalog.FullExecutionAccess()
 }
 
 func (s *Server) snajpagentTeamConfig(slug string) SnajpagentTeamConfig {

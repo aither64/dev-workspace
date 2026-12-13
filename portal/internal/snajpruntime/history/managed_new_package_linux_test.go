@@ -172,7 +172,12 @@ func startPackageOwner(t *testing.T, ctx context.Context, root, binary, python, 
 	t.Helper()
 	wire := sha256.Sum256([]byte(packageQuestion))
 	commitment := sha256.Sum256([]byte(fmt.Sprintf("%s%x", packageInitialID, wire)))
-	cmd := exec.CommandContext(ctx, python, script, binary, "--first-page", port, fmt.Sprintf("%x", commitment))
+	return startPackageProbeOwner(t, ctx, root, binary, python, script, "--first-page", port, fmt.Sprintf("%x", commitment))
+}
+
+func startPackageProbeOwner(t *testing.T, ctx context.Context, root, binary, python, script string, args ...string) (ownerlaunch.Owner, func()) {
+	t.Helper()
+	cmd := exec.CommandContext(ctx, python, append([]string{script, binary}, args...)...)
 	cmd.Dir = root
 	cmd.Env = []string{
 		"HOME=" + root, "TMPDIR=" + root, "LC_ALL=C.UTF-8", "LOCALE_ARCHIVE=" + os.Getenv("LOCALE_ARCHIVE"),
@@ -464,7 +469,7 @@ func TestManagedNewPackageGatewayTurns(t *testing.T) {
 		if err := writer.Detach(ctx, controller); err != nil {
 			t.Fatal(err)
 		}
-		page, sourceSlot := readPackageGatewayPage(t, ctx, pool, binary, dotdir, directory, owner, initial, bound, receipts, observer)
+		page, sourceSlot := readPackageGatewayPage(t, ctx, pool, binary, dotdir, directory, owner, initial, bound, receipts, observer, false)
 		if sourceSlot == nil || (slot != nil && sourceSlot != slot) ||
 			len(page.Rows) != 2*(i+1) || (i > 0 && !reflect.DeepEqual(rows, page.Rows[:2*i])) {
 			t.Fatalf("gateway page %d did not preserve the warm helper and exact masked overlap", i+1)
@@ -501,7 +506,7 @@ func packageGatewayIdle(state sessionview.State) bool {
 
 func readPackageGatewayPage(t *testing.T, ctx context.Context, pool *HelperPool, binary, dotdir, path string,
 	owner ownerlaunch.Owner, initial sessionview.Receipt, bound sessionview.State, receipts []sessionview.DirectReceipt,
-	observer *sessionview.Client) (NativePage, *helperSlot) {
+	observer *sessionview.Client, turns bool) (NativePage, *helperSlot) {
 	t.Helper()
 	directory, err := os.OpenFile(path, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
 	if err != nil {
@@ -556,7 +561,7 @@ func readPackageGatewayPage(t *testing.T, ctx context.Context, pool *HelperPool,
 			Dotdir: dotdir, Executable: binary, Owner: owner, Directory: fileID(dirStat), Journal: fileID(logStat),
 			Sequence: bound.Sequence, End: bound.End, SHA256: bound.SHA256,
 		},
-		initial: protectedInitial{initial.Sequence, initial.RequestID}, paging: true,
+		initial: protectedInitial{initial.Sequence, initial.RequestID}, paging: true, turns: turns,
 	}
 	source, err := pool.protectedSource(ref, "gateway-turns-probe", scope)
 	if err != nil {
@@ -626,4 +631,282 @@ func readPackageGatewayPage(t *testing.T, ctx context.Context, pool *HelperPool,
 		t.Fatal("paging or passive receipt lookup changed the gateway journal")
 	}
 	return page, source.slot
+}
+
+// TestManagedSessionPackage checks the combined startup and wire contracts on
+// the installed executable. All requests stay on the fixture's loopback server.
+func TestManagedSessionPackage(t *testing.T) {
+	binary, python, script := os.Getenv("SNAJP_PACKAGE_BINARY"), os.Getenv("SNAJP_PACKAGE_PYTHON"), os.Getenv("SNAJP_PACKAGE_SCRIPT")
+	for _, path := range []string{binary, python, script} {
+		if !canonicalPath(path) {
+			t.Fatal("package probe requires exact absolute fixture paths")
+		}
+	}
+	root, err := os.MkdirTemp("/tmp", "sj-session.")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	ctx, cancel := context.WithTimeout(t.Context(), 46*time.Second)
+	defer cancel()
+
+	const privateLiteral = "package-synthetic-private-fragment"
+	const memberText = "package member assignment"
+	const leadText = packageQuestion + "\n" + privateLiteral
+	var calls atomic.Int32
+	gateway := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		call := calls.Add(1)
+		var request struct {
+			Input []struct {
+				Role    string
+				Content json.RawMessage
+			}
+			Tools []struct {
+				Name        string
+				Description string
+			}
+		}
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 128<<10))
+		if call > 2 || r.Method != http.MethodPost || r.URL.RequestURI() != "/v1/responses" ||
+			r.Header.Get("Authorization") != "Bearer "+packageActiveKey || decoder.Decode(&request) != nil ||
+			decoder.Decode(new(json.RawMessage)) != io.EOF {
+			t.Error("unexpected combined fixture provider request")
+			http.Error(w, "unexpected fixture request", http.StatusBadRequest)
+			return
+		}
+		prompt := leadText
+		if call == 2 {
+			prompt = memberText
+		}
+		inputs, instructions, tools := 0, 0, 0
+		for _, input := range request.Input {
+			var value string
+			if json.Unmarshal(input.Content, &value) == nil {
+				if input.Role == "user" && value == prompt {
+					inputs++
+				}
+			}
+			if input.Role != "user" && strings.Contains(string(input.Content), "Use host_record_fixture for a report.") {
+				instructions++
+			}
+		}
+		for _, tool := range request.Tools {
+			if tool.Name == "host_record_fixture" && tool.Description == "Record fixture evidence." {
+				tools++
+			}
+		}
+		if inputs != 1 || (call == 1 && (tools != 0 || instructions != 0)) ||
+			(call == 2 && (tools != 1 || instructions != 1)) {
+			t.Error("fixture input or private tool registration differs")
+			http.Error(w, "invalid fixture input", http.StatusBadRequest)
+			return
+		}
+		id := fmt.Sprintf("package-managed-response-%d", call)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Connection", "close")
+		_, _ = fmt.Fprintf(w, "data: %s\n\ndata: %s\n\n",
+			fmt.Sprintf(`{"type":"response.created","response":{"id":%q,"status":"in_progress","output":[]}}`, id),
+			fmt.Sprintf(`{"type":"response.completed","response":{"id":%q,"status":"completed","output":[{"id":"message","type":"message","status":"completed","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":%q,"annotations":[]}]}]}}`, id, packageAnswer))
+	}))
+	gateway.Config.ReadTimeout = 5 * time.Second
+	gateway.Config.WriteTimeout = 5 * time.Second
+	gateway.Start()
+	defer gateway.Close()
+	port := strconv.Itoa(gateway.Listener.Addr().(*net.TCPAddr).Port)
+	commitment := func(text, annotation string) string {
+		wire := sha256.Sum256([]byte(text))
+		return fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%s%x%s", packageInitialID, wire, annotation))))
+	}
+	annotation := sessionview.PrivateInput{VisibleBytes: len(packageQuestion), Literals: []string{privateLiteral}}
+	digest, err := annotation.Digest(leadText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lead, stopLead := startPackageProbeOwner(t, ctx, root, binary, python, script, "--session-lead", port, commitment(leadText, digest))
+	defer stopLead()
+	leadDotdir := filepath.Join(root, "page", "state")
+	leadDir := filepath.Join(leadDotdir, "sessions", lead.SessionID)
+	observer, identity := packageSessionPeer(t, ctx, leadDir, lead, true)
+	defer observer.Close()
+	writer, _ := packageSessionPeer(t, ctx, leadDir, lead, true)
+	defer writer.Close()
+	controller, err := writer.AcquireController(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	initial, err := writer.SubmitPrivate(ctx, controller, packageInitialID, leadText, annotation)
+	initial = packageInputReceipt(t, ctx, writer, initial, err)
+	bound := packageCompleted(t, ctx, observer, initial.Sequence)
+	if bound.GoalPolicy != (sessionview.ManagedGoalPolicy{Selectable: true, Phase: sessionview.GoalPolicyActive}) ||
+		!writer.Supports(sessionview.SelectPrimaryCapability) || !writer.Supports(sessionview.DirectSubmitCapability) {
+		t.Fatal("original writer lost its selectable manual goal policy")
+	}
+	pool := newHelperPool(1, defaultHelperTimeout)
+	defer pool.Close()
+	page, _ := readPackageGatewayPage(t, ctx, pool, binary, leadDotdir, leadDir, lead, initial, bound, nil, observer, true)
+	if len(page.Rows) != 2 || page.Rows[0].Role != "user" || page.Rows[0].Text != "question"+packageMaskedPair ||
+		page.Rows[1].Role != "assistant" || page.Rows[1].Text != "answer"+packageMaskedPair ||
+		page.Rows[0].TurnID == "" || page.Rows[0].TurnID != page.Rows[1].TurnID {
+		t.Fatal("protected v4 page did not prove the complete masked private-input turn")
+	}
+
+	cut := packageSealForResume(t, ctx, writer, controller, identity, leadDir, initial, bound)
+	writer.Close()
+	observer.Close()
+	stopLead()
+	resumed, stopResume := startPackageProbeOwner(t, ctx, root, binary, python, script, "--session-resume", port, cut, lead.SessionID)
+	defer stopResume()
+	resumeView, _ := packageSessionPeer(t, ctx, leadDir, resumed, true)
+	defer resumeView.Close()
+	resumedState, err := resumeView.NextState(ctx)
+	if err != nil || resumed.SessionID != lead.SessionID || resumed.InstanceID == lead.InstanceID ||
+		resumedState.GoalPolicy != (sessionview.ManagedGoalPolicy{Selectable: true, Phase: sessionview.GoalPolicyHeld}) ||
+		resumedState.Sequence != bound.Sequence || resumedState.End != bound.End || resumedState.SHA256 != bound.SHA256 || calls.Load() != 1 {
+		t.Fatalf("resumed writer did not retain the sealed manual turn: %v", err)
+	}
+	stopResume()
+
+	// The seed is a fixed complete fixture exchange. The preceding masked turn
+	// cannot serve as a Fork source. Exercise the sealed v2 child and its directory.
+	budget := int64(250)
+	goals, err := ownerlaunch.NewForkGoals([]ownerlaunch.ForkGoal{{
+		ID: "ab200000000000000000000000000005", Status: "active", Revision: 1,
+		Objective: "Synthetic retained goal", TokenBudget: &budget,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := ownerlaunch.ForkSeed{Child: "ab200000000000000000000000000003", Source: lead.SessionID,
+		Watermark: ownerlaunch.ForkWatermark{Sequence: bound.Sequence, End: bound.End, SHA256: bound.SHA256},
+		Operation: "ab200000000000000000000000000004", User: "fixture seed question", Assistant: "fixture seed answer",
+		GoalSetRevision: 1, Goals: goals}
+	seedBytes, err := json.Marshal(struct {
+		Version int `json:"version"`
+		ownerlaunch.ForkSeed
+	}{2, seed})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "fork.json"), seedBytes, 0600); err != nil {
+		t.Fatalf("write closed Fork seed: %v", err)
+	}
+	seedDigest, err := seed.SHA256()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fork, stopFork := startPackageProbeOwner(t, ctx, root, binary, python, script, "--session-fork", port, seedDigest)
+	defer stopFork()
+	forkView, forkIdentity := packageSessionPeer(t, ctx, filepath.Join(root, "fork", "state", "sessions", fork.SessionID), fork, false)
+	defer forkView.Close()
+	forkState, err := forkView.NextState(ctx)
+	if err != nil || fork.SessionID != seed.Child || forkState.GoalPolicy != (sessionview.ManagedGoalPolicy{Phase: sessionview.GoalPolicyHeld}) ||
+		forkState.Active || forkState.ActiveGoals.ActiveGoalCount != 0 || calls.Load() != 1 {
+		t.Fatalf("Fork did not start held on its exact new identity: %v", err)
+	}
+	directory, err := forkView.ReadGoalAccountingPage(ctx, sessionview.GoalReadScope{Owner: forkIdentity,
+		GoalSetRevision: forkState.ActiveGoals.GoalSetRevision, Policy: forkState.GoalPolicy}, nil)
+	if err != nil || len(directory.Goals) != 1 || directory.Next != nil || directory.Goals[0].Status != sessionview.GoalPaused ||
+		directory.Goals[0].Turns != 0 || directory.Goals[0].Accounting == nil || directory.Goals[0].Accounting.TokenBudget == nil ||
+		*directory.Goals[0].Accounting.TokenBudget != 250 {
+		t.Fatalf("held Fork did not publish its paused inherited budget: %v", err)
+	}
+	stopFork()
+
+	member, stopMember := startPackageProbeOwner(t, ctx, root, binary, python, script, "--session-member", port, commitment(memberText, ""))
+	defer stopMember()
+	memberDir := filepath.Join(root, "member", "state", "sessions", member.SessionID)
+	memberView, _ := packageSessionPeer(t, ctx, memberDir, member, true)
+	defer memberView.Close()
+	memberWriter, _ := packageSessionPeer(t, ctx, memberDir, member, true)
+	defer memberWriter.Close()
+	memberController, err := memberWriter.AcquireController(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	memberInput, err := memberWriter.Submit(ctx, memberController, packageInitialID, memberText)
+	memberInput = packageInputReceipt(t, ctx, memberWriter, memberInput, err)
+	if done := packageCompleted(t, ctx, memberView, memberInput.Sequence); calls.Load() != 2 || !done.ManagedNewOffV1 || done.GoalPolicy.Present() {
+		t.Fatal("member tool and inert IRC did not retain independent startup modes")
+	}
+	stopMember()
+	fmt.Println("managed session package proof passed")
+}
+
+func packageSessionPeer(t *testing.T, ctx context.Context, directory string, owner ownerlaunch.Owner, irc bool) (*sessionview.Client, sessionview.Identity) {
+	t.Helper()
+	id := sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID}
+	client, peer, err := sessionview.DialWithPeer(ctx, filepath.Join(directory, "view.sock"), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	if peer.PID != owner.PID || peer.UID != uint32(os.Geteuid()) {
+		t.Fatal("combined package probe reached a foreign writer")
+	}
+	if irc {
+		routes, err := client.IRCRoutes(ctx, "team/"+id.SessionID)
+		if err != nil || !client.Supports("irc_read") || len(routes) != 0 {
+			t.Fatalf("managed IRC was not inert on startup: %v", err)
+		}
+	}
+	return client, id
+}
+
+func packageInputReceipt(t *testing.T, ctx context.Context, client *sessionview.Client, receipt sessionview.Receipt, err error) sessionview.Receipt {
+	t.Helper()
+	if err == nil && receipt.Status == sessionview.Pending {
+		receipt, err = client.AwaitReceipt(ctx, packageInitialID)
+	}
+	if err != nil || receipt.Status != sessionview.Committed || receipt.RequestID != packageInitialID ||
+		receipt.Event != "input_received" || receipt.Sequence == 0 {
+		t.Fatalf("guarded fixture input did not commit: %v (%s)", err, receipt.Status)
+	}
+	return receipt
+}
+
+func packageCompleted(t *testing.T, ctx context.Context, client *sessionview.Client, input uint64) sessionview.State {
+	t.Helper()
+	for {
+		state, err := client.NextState(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !state.Active && state.Sequence >= input+3 {
+			return state
+		}
+	}
+}
+
+func packageSealForResume(t *testing.T, ctx context.Context, client *sessionview.Client, controller sessionview.Controller,
+	id sessionview.Identity, directory string, input sessionview.Receipt, state sessionview.State,
+) string {
+	t.Helper()
+	request := sessionview.PrepareShutdownRequest{Owner: id, RequestID: "ab200000000000000000000000000002",
+		Generation: controller.Generation, Watermark: sessionview.DirectWatermark{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}}
+	result, err := client.PrepareShutdown(ctx, controller, request)
+	if err == nil && result.Status == sessionview.Pending {
+		result, err = client.AwaitPrepareShutdownReceipt(ctx, request)
+	}
+	if err != nil || result.Status != sessionview.Prepared || !result.ScopedFor(request) || !result.Proof.DirectCovered ||
+		result.Proof.InitialSequence != input.Sequence || result.Proof.InitialRequestID != input.RequestID {
+		t.Fatalf("managed startup did not seal the exact original admission: %v (%s)", err, result.Detail)
+	}
+	parts := make([]string, 0, 12)
+	for _, file := range []string{directory, filepath.Join(directory, "lock"), filepath.Join(directory, "journal.bin")} {
+		var stat unix.Stat_t
+		if err := unix.Lstat(file, &stat); err != nil {
+			t.Fatal(err)
+		}
+		parts = append(parts, strconv.FormatUint(uint64(stat.Dev), 10), strconv.FormatUint(stat.Ino, 10))
+	}
+	parts = append(parts, strconv.FormatUint(state.Sequence, 10), strconv.FormatUint(state.End, 10), state.SHA256,
+		strconv.FormatUint(input.Sequence, 10), input.RequestID)
+	if result.Proof.AuthRevision != "" {
+		parts = append(parts, result.Proof.AuthRevision)
+	}
+	cut := strings.Join(parts, ":")
+	if !ownerlaunch.ValidResumeCut(cut) {
+		t.Fatal("native seal did not identify a usable resume cut")
+	}
+	return cut
 }

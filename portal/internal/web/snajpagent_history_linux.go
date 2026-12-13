@@ -96,6 +96,8 @@ func snajpagentHistoryServices(config Config) *SnajpagentHistoryServices {
 		}
 		protected.gatewayTurns = installed.GatewayTurns
 		protected.paging = true
+		protected.turns = installed.ManagedSessionV1
+		protected.storeVersion = installed.deliveryStoreVersion()
 		protected.lookupSend = true
 		protected.direct = &snajpagentDirectNative{}
 		gateway := installed.GatewayProvider
@@ -571,6 +573,7 @@ type snajpagentProtectedHistoryServices struct {
 	host                      snajpagentHistoryHost
 	selectionMenu             *providerconfig.LaunchMenu
 	gatewayTurns              GatewayTurnsMode
+	storeVersion              int
 	// An installed issuer needs an independent recheck of the qualified
 	// app and native executable. Private test callers can supply a grant
 	// directly without enabling a browser issuer.
@@ -1077,10 +1080,10 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 	}
 	data := pageData{
 		ProtectedLead: true, ProtectedPaging: s.snajpagentProtectedPaging(), ProtectedDirectKey: directKey,
-		ProtectedTurns:       s.snajpagentProtectedPaging() && runtime.services.protected.turns,
-		ProtectedStop:        s.snajpagentSelectedStop(),
-		ProtectedSend:        directKey != "" && runtime.services.protected.admitSend != nil,
-		ProtectedAttachments: directKey != "" && allowAttachments,
+		ProtectedTurns:            s.snajpagentProtectedPaging() && runtime.services.protected.turns,
+		ProtectedStop:             s.snajpagentSelectedStop(),
+		ProtectedSend:             directKey != "" && runtime.services.protected.admitSend != nil,
+		ProtectedAttachments:      directKey != "" && allowAttachments,
 		ProtectedResources:        grant.resources != nil && lead.custody.Spec.Worker.ManagedNewV1 != "",
 		GoalReadSupported:         true,
 		GoalWriteSupported:        operator && installed.CheckGoalWrite != nil && installed.CheckGoalWrite(ctx) == nil,

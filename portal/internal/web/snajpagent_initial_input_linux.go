@@ -375,8 +375,8 @@ func reconcileSnajpagentInitialInputLocked(ctx context.Context, controller *sess
 		if live == nil {
 			return snajpagentObservedInput{}, sessionlaunch.ErrHeld
 		}
-		if controller.RequireInstalledStartAdmission {
-			// Issued recovery needs only the original live owner and off mode.
+		if controller.RequireInstalledStartAdmission || receipt.Snajpagent.GoalPolicyV1 {
+			// Issued recovery needs the original live owner and launch policy.
 			// The input may already be active or complete.
 			observationCtx, cancel := context.WithTimeout(ctx, time.Second)
 			state, err := client.NextState(observationCtx)

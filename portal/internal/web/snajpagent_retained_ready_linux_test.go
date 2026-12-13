@@ -192,7 +192,7 @@ func TestSnajpagentRetainedReadyLeadJoinsOriginalEvidence(t *testing.T) {
 		{name: "wrong wire digest", path: issuancePath, old: receipt.Request.InitialInput.WireSHA256, updated: planDigest(retainedReceiptCanary)},
 		{name: "wrong committed event", path: continuationPath, old: "input_received", updated: "steering_added"},
 		{name: "foreign worker name", path: continuationPath, old: `"name":"` + scope.Slug + `"`, updated: `"name":"foreign"`},
-		{name: "wrong goal", path: manifestPath, old: planDigest(""), updated: planDigest(retainedReceiptCanary)},
+		{name: "wrong goal", path: manifestPath, old: "goal_sha256: " + planDigest(receipt.Request.InitialInput.Text), updated: "goal_sha256: " + planDigest(retainedReceiptCanary)},
 		{name: "legacy Pi tracking", path: manifestPath, old: "schema: 8", updated: "schema: 4"},
 		{name: "missing privacy marker", path: markerPath, remove: true},
 		{name: "archived privacy marker", path: markerPath, old: `"archived":false`, updated: `"archived":true`},

@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	"github.com/aither64/dev-workspace/portal/internal/userstate"
 	portalweb "github.com/aither64/dev-workspace/portal/internal/web"
 	"golang.org/x/sys/unix"
@@ -208,7 +209,7 @@ func runSnajpagentManagedProvision(ctx context.Context, args []string, input io.
 		userStateRoot: options.scope.UserStateRoot, authorityDir: options.authorityDir,
 		packageRoot: options.packageRoot, hostProfile: options.profile, transitionLock: options.lock,
 	}
-	var native string
+	var pair snajpagentPairedPackage
 	admit := func(ctx context.Context) error {
 		return gate(ctx, func() error {
 			if parent.recheckParentInvocation() != nil ||
@@ -221,20 +222,23 @@ func runSnajpagentManagedProvision(ctx context.Context, args []string, input io.
 				return errSnajpagentProvision
 			}
 			qualified, err := qualify(serve, current)
-			if err != nil || qualified == "" || (native != "" && native != qualified) {
+			if err != nil || qualified == "" {
 				return errSnajpagentProvision
 			}
-			native = qualified
+			managed, err := supervisor.ReadManagedSessionMarker(serve.packageRoot)
+			next := snajpagentPairedPackage{native: qualified, managedSessionV1: managed}
+			if err != nil || (pair.native != "" && pair != next) {
+				return errSnajpagentProvision
+			}
+			pair = next
 			return ctx.Err()
 		})
 	}
 	if err := admit(ctx); err != nil {
 		return err
 	}
-	scope := inputdelivery.ManagedProvisionScope{WorkspaceName: serve.workspaceName, Workspace: serve.workspace}
-	if expected.Schema == snajpagentGatewayTurnsSchema {
-		scope.StoreVersion = 2
-	}
+	scope := inputdelivery.ManagedProvisionScope{WorkspaceName: serve.workspaceName, Workspace: serve.workspace,
+		StoreVersion: inputdelivery.ManagedStoreVersion(pair.managedSessionV1)}
 	portalDirectory := userstate.WorkspaceDirectory(serve.userStateRoot, "portal", serve.workspace)
 	var store *inputdelivery.ManagedStore
 	if options.phase == "create" {

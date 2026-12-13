@@ -584,19 +584,28 @@ func (f *pairedNewFixture) exchange(w *initialInputWirePeer, state bool) error {
 	if !state {
 		return w.hello(owner.SessionID, owner.InstanceID)
 	}
-	if err := w.exchange(initialInputFrame{"type": "hello", "version": 1}, initialInputFrame{
-		"type": "capabilities", "version": 1, "session": owner.SessionID, "instance": owner.InstanceID,
-		"features": []string{"observe", "control", "submit", "receipts", sessionview.GoalPauseCapability},
-	}); err != nil {
-		return err
-	}
+	features := []string{"observe", "control", "submit", "receipts", sessionview.GoalPauseCapability}
 	request := f.receipt.Request
-	return w.reply(initialInputFrame{"type": "state", "state": initialInputFrame{
+	observation := initialInputFrame{
 		"seq": 1, "end": 64, "sha256": strings.Repeat("a", 64), "schema": 4,
 		"active": false, "active_turn_id": nil, "provider": string(request.Profile),
 		"model": request.Model, "effort": request.Effort, "service_tier": "",
-		"managed_new_off_v1": 1, "active_goal_count": 0, "goal_set_revision": 0,
-	}})
+		"active_goal_count": 0, "goal_set_revision": 0,
+	}
+	if f.receipt.Snajpagent.GoalPolicyV1 {
+		features = append(features, sessionview.GoalReadCapability, sessionview.GoalMutateCapability, sessionview.GoalPolicyCapability)
+		observation[sessionview.GoalPolicyMarker] = initialInputFrame{
+			"selectable": false, "policy_generation": 0, "enabled": false, "phase": "active",
+		}
+	} else {
+		observation["managed_new_off_v1"] = 1
+	}
+	if err := w.exchange(initialInputFrame{"type": "hello", "version": 1}, initialInputFrame{
+		"type": "capabilities", "version": 1, "session": owner.SessionID, "instance": owner.InstanceID, "features": features,
+	}); err != nil {
+		return err
+	}
+	return w.reply(initialInputFrame{"type": "state", "state": observation})
 }
 
 func (f *pairedNewFixture) run(ctx context.Context) (sessionlaunch.Progress, error) {
@@ -734,7 +743,7 @@ func (f *pairedNewFixture) nativeResult(status string) initialInputFrame {
 }
 
 func (f *pairedNewFixture) passiveLookup(w *initialInputWirePeer, status string) error {
-	if err := f.exchange(w, false); err != nil {
+	if err := f.exchange(w, f.receipt.Snajpagent.GoalPolicyV1); err != nil {
 		return err
 	}
 	if err := w.exchange(initialInputFrame{"type": "receipt", "id": f.receipt.Request.InitialInput.OperationID}, f.nativeResult(status)); err != nil {

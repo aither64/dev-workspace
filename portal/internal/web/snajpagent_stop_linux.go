@@ -171,7 +171,7 @@ func (s *Server) resolveSnajpagentWebStop(ctx context.Context, slug string) (tar
 	default:
 		return target, sessionlaunch.ErrHeld
 	}
-	op.provision = inputdelivery.ManagedProvisionScope{WorkspaceName: s.config.WorkspaceName, Workspace: s.config.Workspace, StoreVersion: 2}
+	op.provision = inputdelivery.ManagedProvisionScope{WorkspaceName: s.config.WorkspaceName, Workspace: s.config.Workspace, StoreVersion: op.runtime.services.protected.storeVersion}
 	gate := func(_ context.Context, run func() error) error { return run() }
 	op.store, err = inputdelivery.OpenProvisionedManaged(ctx, s.config.UserStateRoot, op.provision, gate)
 	if err != nil {

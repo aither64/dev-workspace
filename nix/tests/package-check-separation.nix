@@ -52,6 +52,14 @@ let
     snajpagentGatewayTurnsRevision = turnsRevision;
   };
   withTurns = turns native native.sourceRevision native.sourceRevision;
+  managedSession = package: revision: managedWith package {
+    snajpagentManagedSessionRevision = revision;
+  };
+  withManagedSession = managedSession native native.sourceRevision;
+  downstreamManagedSession = package.override {
+    snajpagentPackage = native;
+    snajpagentManagedSessionRevision = native.sourceRevision;
+  };
   rejects = package: !(builtins.tryEval package.drvPath).success;
   wrongRevision = lib.concatStrings (lib.replicate 40 "0");
   mismatchedNative = pkgs.hello // { inherit (native) sourceRevision; };
@@ -75,6 +83,16 @@ let
       && lib.hasInfix "snajpagent-managed-new.json" (builtins.head segments)
       && lib.hasInfix "install -Dm444" (lib.last segments)
       && lib.hasInfix turnsMarker (lib.last segments);
+  sessionMarker = "snajpagent-managed-session.json";
+  sessionTest = "-test.run='^TestManagedSessionPackage$'";
+  sessionCompletion = "grep -Fxq 'managed session package proof passed'";
+  hasManagedSessionProof = package:
+    let segments = lib.splitString sessionCompletion package.postFixup;
+    in builtins.length segments == 2
+      && lib.hasInfix sessionTest (builtins.head segments)
+      && lib.hasInfix "install -Dm444" (lib.last segments)
+      && lib.hasInfix sessionMarker (lib.last segments)
+      && !(lib.hasInfix sessionMarker package.postInstall);
   nativeLink = builtins.unsafeDiscardStringContext "${native}/bin/snajpagent";
   usesFixedNativeLink = package:
     lib.hasInfix "ln -s ${nativeLink}" package.postInstall
@@ -193,6 +211,19 @@ assert rejects (turns native native.sourceRevision wrongRevision);
 assert rejects (turns native wrongRevision native.sourceRevision);
 assert rejects (turns mismatchedNative native.sourceRevision native.sourceRevision);
 assert rejects (withTurns.override { snajpagentPackage = native // { inherit (pkgs.hello) outPath; }; });
+assert (managedSession null null).drvPath == package.drvPath;
+assert (managedSession native null).drvPath == (managedWith native { }).drvPath;
+assert downstreamManagedSession.drvPath == withManagedSession.drvPath;
+assert !(lib.hasInfix sessionMarker withTurns.postFixup || lib.hasInfix sessionTest withTurns.postFixup);
+assert hasManagedSessionProof withManagedSession && hasTurnsProof withManagedSession
+  && hasEnrollmentProbe withManagedSession && hasEnrollmentMarker withManagedSession && hasAttachProbe withManagedSession
+  && hasNewProbe withManagedSession && hasProtectedPageCheck withManagedSession && usesFixedNativeLink withManagedSession
+  && !withManagedSession.doCheck && noTestInputs withManagedSession;
+assert rejects (managedSession native wrongRevision);
+assert rejects (managedSession mismatchedNative native.sourceRevision);
+assert rejects (downstreamManagedSession.override { snajpagentPackage = null; });
+assert rejects (downstreamManagedSession.override { snajpagentPackage = native // { inherit (pkgs.hello) outPath; }; });
+assert rejects (downstreamManagedSession.override { codexWebSrc = pkgs.hello; });
 assert self.apps.${system}.workspace-host.program == "${package}/bin/workspace-host";
 assert checkedPackage.doCheck && self.checks.${system}.package.drvPath == checkedPackage.drvPath;
 assert package ? rubyChecks && builtins.all (name: builtins.elem name checkNames)

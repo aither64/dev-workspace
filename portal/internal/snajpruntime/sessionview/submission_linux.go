@@ -130,7 +130,8 @@ func (c *Client) awaitReceipt(ctx context.Context, id string, turn turnExpectati
 	}
 	defer c.mu.Unlock()
 	if c.pendingID != id || c.pendingTurn != turn || c.pendingPause.RequestID != "" ||
-		c.pendingSelect.RequestID != "" || c.pendingDirect.RequestID != "" || c.pendingShutdown.RequestID != "" {
+		c.pendingSelect.RequestID != "" || c.pendingDirect.RequestID != "" || c.pendingShutdown.RequestID != "" ||
+		c.pendingGoal.RequestID != "" {
 		return unknown, ErrInvalidInput
 	}
 	if c.terminal.Status == "" {

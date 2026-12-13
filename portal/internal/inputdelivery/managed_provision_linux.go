@@ -25,6 +25,15 @@ const (
 
 var managedWorkspaceName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
 
+// ManagedStoreVersion maps the selected package's managed-session proof to
+// the provisioned format. Readers must use the same proof as first use.
+func ManagedStoreVersion(managedSessionV1 bool) int {
+	if managedSessionV1 {
+		return managedProvisionStoreVersionV2
+	}
+	return managedProvisionStoreVersionV1
+}
+
 // ManagedProvisionScope is the exact registered workspace identity retained by
 // the one-use offline provisioning operation. It contains no admission grant.
 type ManagedProvisionScope struct {

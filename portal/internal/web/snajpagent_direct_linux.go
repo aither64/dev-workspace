@@ -143,6 +143,11 @@ func (s *Server) deliverSnajpagentDirect(ctx context.Context, intent snajpagentD
 	if err != nil && !errors.Is(err, inputdelivery.ErrNotFound) {
 		return result, err
 	}
+	if access.destination != nil && provision.StoreVersion == 2 {
+		if err := requireSnajpagentComposerKeyMiss(ctx, store, key); err != nil {
+			return result, err
+		}
+	}
 	missing := errors.Is(err, inputdelivery.ErrNotFound)
 	if access.Owner.SessionID != ref.NativeID || !snajpagentNativeID.MatchString(access.Owner.InstanceID) ||
 		access.Owner.PID <= 0 || access.Owner.StartTicks == 0 || access.Owner.BootID == "" {
@@ -250,6 +255,16 @@ func (s *Server) deliverSnajpagentDirect(ctx context.Context, intent snajpagentD
 		err = s.withSnajpagentDeliveryClaim(ctx, access.Transition, guard, claim, read, lateKey, dispatch)
 	}
 	return result, err
+}
+
+func requireSnajpagentComposerKeyMiss(ctx context.Context, store *inputdelivery.ManagedStore, direct inputdelivery.ManagedKey) error {
+	direct.Kind = inputdelivery.ManagedComposer
+	if _, err := store.Load(ctx, direct); err == nil {
+		return inputdelivery.ErrConflict
+	} else if !errors.Is(err, inputdelivery.ErrNotFound) {
+		return err
+	}
+	return nil
 }
 
 type snajpagentWebDirectKey struct{}
@@ -536,7 +551,7 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 		Provision: inputdelivery.ManagedProvisionScope{
 			WorkspaceName: op.server.config.WorkspaceName,
 			Workspace:     op.server.config.Workspace,
-			StoreVersion:  2,
+			StoreVersion:  op.runtime.services.protected.storeVersion,
 		},
 		destination: op.lead,
 		openPassive: func(ctx context.Context, custody sessionlaunch.LeadCustody) (*sessionview.Client, func(context.Context) error, error) {

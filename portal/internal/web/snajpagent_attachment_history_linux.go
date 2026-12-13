@@ -73,7 +73,7 @@ func (s *Server) snajpagentHistoryAttachments(ctx context.Context, grant *snajpa
 		if !storeTried {
 			storeTried = true
 			store, _ = inputdelivery.OpenProvisionedManaged(ctx, s.config.UserStateRoot, inputdelivery.ManagedProvisionScope{
-				WorkspaceName: s.config.WorkspaceName, Workspace: ref.Session.Workspace, StoreVersion: 2,
+				WorkspaceName: s.config.WorkspaceName, Workspace: ref.Session.Workspace, StoreVersion: s.snajpagentHistory.services.protected.storeVersion,
 			}, func(_ context.Context, run func() error) error { return run() })
 		}
 		if store != nil {

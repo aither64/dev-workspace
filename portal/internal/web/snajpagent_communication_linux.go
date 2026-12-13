@@ -176,7 +176,7 @@ func (c snajpagentCommunication) Deliver(ctx context.Context, grant communicatio
 			}
 			if err := s.requireSnajpagentWriterClaimMisses(ctx, snajpagentDeliveryStore{managed: store,
 				scope: inputdelivery.ManagedProvisionScope{WorkspaceName: op.config.Scope.WorkspaceName,
-					Workspace: ref.Session.Workspace, StoreVersion: 2}}, ref, lead.Owner, id); err != nil {
+					Workspace: ref.Session.Workspace, StoreVersion: s.config.SnajpagentNew.deliveryStoreVersion()}}, ref, lead.Owner, id); err != nil {
 				return "", err
 			}
 			row = inputdelivery.ManagedAttempt{Schema: 1, Key: key, Claim: &inputdelivery.ManagedClaim{

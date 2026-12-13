@@ -76,7 +76,6 @@ type SnajpagentNewServices struct {
 	CheckProviderMenu func(context.Context) error
 	// ManagedSessionV1 is set only by the qualified app/native composition.
 	ManagedSessionV1 bool
-	CheckOperator    func(context.Context) error
 	CheckGoalField   func(context.Context) error
 	CheckGoalWrite   func(context.Context) error
 	CheckGoalPolicy  func(context.Context) error

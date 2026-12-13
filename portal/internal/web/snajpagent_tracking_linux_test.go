@@ -23,9 +23,16 @@ func snajpagentTrackingFixture(t *testing.T, sensitive bool) (*Server, snajpagen
 	s, prepared, receipt, _ := snajpagentCompositionFixture(t)
 	receipt.Request.Sensitive = sensitive
 	prepared.Preparation.Snapshot.Input.Sensitive = sensitive
-	receipt.Request.InitialInput.Text = ""
-	prepared.Preparation.Snapshot.Input.RawPrompt = ""
+	const text = "tracked initial input"
+	receipt.Request.InitialInput.Text = text
+	receipt.Request.InitialInput.AttachmentIDs = []string{}
+	receipt.Request.InitialInput.WireSHA256 = planDigest(text)
 	receipt.Request.InitialInput.PayloadDigest = receipt.Request.InitialInput.digest()
+	prepared.Wire = text
+	prepared.Preparation.Snapshot.Goal = text
+	prepared.Preparation.Snapshot.Input.RawPrompt = text
+	prepared.Preparation.Snapshot.Input.Attachments = []string{}
+	prepared.Preparation.Snapshot.Input.UploadScope = ""
 	prepared.Preparation.InputDigest = versionedPreparationDigest(prepared.Preparation.Snapshot.Input, prepared.Preparation.InputVersion)
 	prepared.Preparation.SnapshotDigest = preparationDigest(prepared.Preparation.Snapshot)
 	receipt.Request.PreparationDigest = prepared.Preparation.SnapshotDigest
@@ -88,7 +95,7 @@ func TestSnajpagentTrackingPublishesAfterOriginalInputAndReadyReplay(t *testing.
 	}
 	root := filepath.Join(receipt.Workspace, "work", receipt.Request.Slug)
 	tracking, err := session.FindSnajpagentTracking(receipt.Workspace, receipt.Request.Slug)
-	if err != nil || tracking.Creation.State != "creating" || !tracking.Sensitive || tracking.Creation.InitialGoalSent || tracking.Creation.GoalSHA256 != planDigest("") {
+	if err != nil || tracking.Creation.State != "creating" || !tracking.Sensitive || tracking.Creation.InitialGoalSent || tracking.Creation.GoalSHA256 != planDigest(receipt.Request.InitialInput.Text) {
 		t.Fatalf("prepare projection = %+v, %v", tracking, err)
 	}
 	for _, name := range []string{"portal.yml", "plan.md", "state.md"} {
@@ -155,7 +162,7 @@ func TestSnajpagentTrackingPublishesAfterOriginalInputAndReadyReplay(t *testing.
 	}
 	awaitInitialInputPeer(t, done)
 
-	foreign := bytes.Replace(manifest, []byte(planDigest("")), []byte(planDigest("other owner")), 1)
+	foreign := bytes.Replace(manifest, []byte(planDigest(receipt.Request.InitialInput.Text)), []byte(planDigest("other owner")), 1)
 	if err := os.WriteFile(manifestPath, foreign, 0600); err != nil {
 		t.Fatal(err)
 	}

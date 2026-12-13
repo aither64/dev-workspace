@@ -57,6 +57,7 @@ func newPairedNewSplitFixture(t *testing.T, mode GatewayTurnsMode, storeVersion 
 	request.HostProvider, request.Model, request.Effort = input.Provider, input.Model.Value, input.Effort.Value
 	installed, _, _ := installedWorkerFixture(t, s, request)
 	installed.GatewayTurns = mode
+	installed.ManagedSessionV1 = storeVersion == 2
 	installed.HostHelper = "/nix/store/" + strings.Repeat("x", 32) + "-fixture/bin/workspace-snajpagent-host"
 	installed.CheckHistoryPair = func(ctx context.Context) error {
 		if !f.read.Load() {
@@ -149,6 +150,13 @@ RUBY
 		t.Fatal(err)
 	}
 	config := s.config
+	transitionPath := config.TransitionLock
+	config.CheckSnajpagentColdAdmission = func(ctx context.Context, lock *os.File) error {
+		if !sameSnajpagentHistoryLock(lock, transitionPath) {
+			return sessionlaunch.ErrHeld
+		}
+		return ctx.Err()
+	}
 	config.SnajpagentNew = installed
 	config.snajpagentWebNew = &snajpagentWebNew{runtime: runtime, gateway: installed.GatewayProvider}
 	s.Close()
@@ -173,12 +181,6 @@ func (f *pairedNewSplitFixture) useInstalledComposition(t *testing.T, update fun
 	}
 	if update != nil {
 		update(&installed)
-	}
-	config.CheckSnajpagentColdAdmission = func(ctx context.Context, lock *os.File) error {
-		if !sameSnajpagentHistoryLock(lock, config.TransitionLock) {
-			return sessionlaunch.ErrHeld
-		}
-		return ctx.Err()
 	}
 	config.SnajpagentNew = &installed
 	f.server.Close()
@@ -564,21 +566,12 @@ func checkPairedNewSplitWorker(t *testing.T, version int, wantGates int32, colli
 	if open == nil || runtime.managedPolicy == nil {
 		t.Fatal("paired write did not compose the real policy and opener")
 	}
-	if version == 2 {
-		runtime.openProvisionedDelivery = fixture.openProvisionedDelivery
-	} else {
-		runtime.openProvisionedDelivery = func(ctx context.Context, gate inputdelivery.Gate) (snajpagentDeliveryStore, error) {
-			f.opens.Add(1)
-			return open(ctx, func(ctx context.Context, run func() error) error {
-				f.gates.Add(1)
-				return gate(ctx, run)
-			})
-		}
-	}
-	if version == 1 {
-		// The production composer opens v2. Retain the old store control
-		// through its existing fixture opener, including the handoff.
-		runtime.openProvisionedDelivery = fixture.openProvisionedDelivery
+	runtime.openProvisionedDelivery = func(ctx context.Context, gate inputdelivery.Gate) (snajpagentDeliveryStore, error) {
+		f.opens.Add(1)
+		return open(ctx, func(ctx context.Context, run func() error) error {
+			f.gates.Add(1)
+			return gate(ctx, run)
+		})
 	}
 	discovery := &managedNewDiscovery{}
 	handoff := func() (sessionPreparation, *snajpagentProvisionGrant, error) {

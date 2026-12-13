@@ -598,7 +598,7 @@ func TestSnajpagentColdPairedServiceComposer(t *testing.T) {
 				t.Fatalf("shared rechecks = audience %d pair %d opens %d", audienceChecks, pairChecks, opens)
 			}
 
-			t.Run("attachment permissions need their own pair", func(t *testing.T) {
+			t.Run("independent extended permissions require the common package", func(t *testing.T) {
 				if services.CheckAttachmentUpload != nil || services.CheckAttachmentRecovery != nil || services.CheckAttachmentDownload != nil {
 					t.Fatal("ordinary paired authority granted attachments")
 				}
@@ -606,23 +606,30 @@ func TestSnajpagentColdPairedServiceComposer(t *testing.T) {
 				d.authority.AttachmentUpload = mode == "write"
 				d.authority.AttachmentRecovery = true
 				d.authority.AttachmentDownload = true
+				d.authority.GoalField = true
+				d.authority.GoalWrite = mode == "write"
+				d.authority.GoalPolicy = mode == "write"
 				current = d.authority
 				defer func() { current = authority }()
 				unproved, err := d.composePaired(t.Context())
 				if err != nil || unproved.CheckAttachmentUpload != nil || unproved.CheckAttachmentRecovery != nil ||
-					unproved.CheckAttachmentDownload != nil {
+					unproved.CheckAttachmentDownload != nil || unproved.CheckGoalField != nil || unproved.CheckGoalWrite != nil ||
+					unproved.CheckGoalPolicy != nil || unproved.ManagedSessionV1 {
 					t.Fatalf("clean pair granted attachments: %v", err)
 				}
 				lost := false
-				d.dependencies.verifyAttachmentPair = func(ctx context.Context, got serveOptions, declared snajpagentNewAuthority, exactNative string) error {
-					if got.packageRoot != options.packageRoot || declared != current || exactNative != native || lost {
-						return errSnajpagentNewAuthority
+				d.packagePair.managedSessionV1 = true
+				d.dependencies.readManagedSession = func(app string) (bool, error) {
+					if app != options.packageRoot {
+						return false, errSnajpagentNewAuthority
 					}
-					return ctx.Err()
+					return !lost, nil
 				}
 				qualified, err := d.composePaired(t.Context())
 				if err != nil || (qualified.CheckAttachmentUpload != nil) != (mode == "write") ||
-					qualified.CheckAttachmentRecovery == nil || qualified.CheckAttachmentDownload == nil {
+					qualified.CheckAttachmentRecovery == nil || qualified.CheckAttachmentDownload == nil ||
+					qualified.CheckGoalField == nil || (qualified.CheckGoalWrite != nil) != (mode == "write") ||
+					(qualified.CheckGoalPolicy != nil) != (mode == "write") || !qualified.ManagedSessionV1 {
 					t.Fatalf("qualified attachment authority: %v", err)
 				}
 				if err := qualified.CheckAttachmentDownload(t.Context()); err != nil {
@@ -937,6 +944,7 @@ func pairedColdDependencies(t *testing.T, authority snajpagentNewAuthority, root
 			(*pairChecks)++
 			return filepath.Join(root, "native", "bin", "snajpagent"), nil
 		},
+		readManagedSession: func(string) (bool, error) { return true, nil },
 		checkAbsent: func(context.Context, portalweb.SnajpagentInventoryScope, func(context.Context) error) error {
 			t.Fatal("paired selection used ordinary absence")
 			return nil

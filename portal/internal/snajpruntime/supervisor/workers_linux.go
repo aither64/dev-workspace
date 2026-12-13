@@ -55,6 +55,7 @@ type WorkerScope struct {
 	AuthDirectory     string
 	Environment       []string
 	managedNew        bool
+	managedSessionV1  bool
 }
 
 // ManagedResumePredecessor identifies the exact retained Ready record that a
@@ -389,6 +390,10 @@ func finishWorkerWithSync(directory string, record *workerAttempt, state WorkerS
 }
 
 func (s WorkerScope) permitsLaunchMode(request WorkerRequest) bool {
+	if !s.managedSessionV1 && (request.GoalPolicyV1 || request.AllowPrimarySelection || !request.Fork.IsZero() ||
+		request.AddID != "" || request.IRCControl || request.HostToolSHA256 != "" || !request.ManagedResume.IsZero()) {
+		return false
+	}
 	if request.ManagedNewV1 != "" {
 		return s.managedNew && s.AuthDirectory != "" &&
 			s.Executable == filepath.Join(s.Host.Descriptor.AppStorePath, "bin", "snajpagent") &&

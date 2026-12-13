@@ -586,6 +586,9 @@ func (s *Server) freezeManagedPreparation(ctx context.Context, record *sessionPr
 	var prepared providerconfig.Prepared
 	var err error
 	if installed := s.config.SnajpagentNew; installed != nil && installed.SelectionMenu != nil {
+		if !installed.ManagedSessionV1 || installed.CheckProviderMenu == nil || installed.CheckProviderMenu(ctx) != nil {
+			return config, sessionlaunch.ErrHeld
+		}
 		prepared, err = providerconfig.PrepareSelectable(config, installed.SelectionMenu.Clone())
 	} else {
 		prepared, err = providerconfig.Prepare(config)

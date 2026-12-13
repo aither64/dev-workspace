@@ -118,7 +118,7 @@ func PreflightSnajpagentArchive(ctx context.Context, options SnajpagentArchivePr
 		archiveLifetime: ctx, readLifetime: ctx}
 	sample, err := server.preflightSnajpagentArchive(ctx, archiveRequest, access, snajpagentArchiveServices{
 		host: host, hostRoot: installed.HostStateRoot, gateway: options.GatewayProvider,
-		authDirectory: installed.AuthDirectory, storeVersion: 2,
+		authDirectory: installed.AuthDirectory, storeVersion: installed.deliveryStoreVersion(),
 	})
 	if err != nil || check(ctx) != nil {
 		return zero, errors.Join(err, sessionlaunch.ErrHeld)

@@ -128,6 +128,7 @@ const (
 	ManagedCommunication ManagedKind = "communication"
 	ManagedIRC           ManagedKind = "irc"
 	ManagedSelection     ManagedKind = "selection"
+	ManagedComposer      ManagedKind = "composer"
 )
 
 type ManagedProofState string
@@ -166,7 +167,32 @@ type ManagedFrontier struct {
 // ManagedIntent is immutable. Detail is canonical caller-owned JSON for facts
 // such as the Add and staged worker reference which this package must retain
 // but cannot interpret without a reverse dependency.
+type ComposerAction string
+
+const (
+	ComposerEnqueue  ComposerAction = "enqueue"
+	ComposerEdit     ComposerAction = "edit"
+	ComposerWithdraw ComposerAction = "withdraw"
+	ComposerSteer    ComposerAction = "steer"
+)
+
+func (a ComposerAction) event() string {
+	switch a {
+	case ComposerEnqueue:
+		return "future_turn_queued"
+	case ComposerEdit:
+		return "future_turn_edited"
+	case ComposerWithdraw:
+		return "future_turn_cancelled"
+	case ComposerSteer:
+		return "steering_added"
+	default:
+		return ""
+	}
+}
+
 type ManagedIntent struct {
+	ComposerAction       ComposerAction `json:",omitempty"`
 	Caller, Target       string
 	Incarnation          string
 	BindingRevision      uint64
@@ -488,8 +514,8 @@ func (s *ManagedStore) Close(ctx context.Context) error {
 }
 
 func (s *ManagedStore) Load(ctx context.Context, key ManagedKey) (ManagedAttempt, error) {
-	if err := key.validate(s.workspace); err != nil {
-		return ManagedAttempt{}, err
+	if key.validate(s.workspace) != nil || key.Kind == ManagedComposer && s.version != 2 {
+		return ManagedAttempt{}, ErrInvalid
 	}
 	var out ManagedAttempt
 	err := s.access(ctx, func(ctx context.Context) error {
@@ -608,6 +634,9 @@ FROM managed_attempts WHERE native_session=? AND native_instance=? AND native_id
 		if err != nil {
 			return err
 		}
+		if ManagedKind(kind) == ManagedComposer && s.version != 2 {
+			return ErrInvalid
+		}
 		if ManagedKind(kind) == ManagedSelection {
 			return ErrConflict
 		}
@@ -626,7 +655,7 @@ FROM managed_attempts WHERE native_session=? AND native_instance=? AND native_id
 // stale rows return false. A commit error is uncertain: callers must Load the
 // original key and never infer permission to repeat an effect.
 func (s *ManagedStore) CAS(ctx context.Context, prior *ManagedAttempt, next ManagedAttempt, admit ManagedAdmission) (bool, error) {
-	if admit == nil || next.Validate(s.workspace) != nil {
+	if admit == nil || next.Validate(s.workspace) != nil || next.Key.Kind == ManagedComposer && s.version != 2 {
 		return false, ErrInvalid
 	}
 	if prior != nil {
@@ -671,6 +700,24 @@ func (s *ManagedStore) CAS(ctx context.Context, prior *ManagedAttempt, next Mana
 			}
 			if !validManagedTransition(*prior, next) {
 				return ErrInvalid
+			}
+		}
+		// The native claim still uses the shared unique index. Direct and
+		// Composer additionally share the same logical browser ID space.
+		if s.version == 2 && prior == nil && next.Key.Member == "lead" {
+			other := next.Key
+			switch other.Kind {
+			case ManagedDirect:
+				other.Kind = ManagedComposer
+			case ManagedComposer:
+				other.Kind = ManagedDirect
+			}
+			if other.Kind != next.Key.Kind {
+				if _, err := s.load(ctx, other); err == nil {
+					return ErrConflict
+				} else if !errors.Is(err, ErrNotFound) {
+					return err
+				}
 			}
 		}
 		if s.version == 2 && managedFreshWriter(prior, next) {
@@ -833,7 +880,10 @@ func (k ManagedKey) validate(workspace string) error {
 		if k.Member == "lead" || k.Conversation != "" || !idPattern.MatchString(k.ExternalID) {
 			return ErrInvalid
 		}
-	case ManagedDirect:
+	case ManagedDirect, ManagedComposer:
+		if k.Kind == ManagedComposer && (k.Member != "lead" || !managedHex(k.Conversation, 64)) {
+			return ErrInvalid
+		}
 		if !managedScalar(k.Conversation, 4096) || !idPattern.MatchString(k.ExternalID) {
 			return ErrInvalid
 		}
@@ -867,9 +917,14 @@ func managedSessionValid(session agentbackend.SessionRef, workspace string) erro
 }
 
 func (i ManagedIntent) validate(key ManagedKey) error {
-	if i.Mode != key.Kind || !managedScalar(i.Caller, 4096) || !managedScalar(i.Target, 4096) ||
+	wireValid := managedWire(key.Kind, i.Wire)
+	if key.Kind == ManagedComposer && i.ComposerAction == ComposerWithdraw {
+		wireValid = i.Wire == ""
+	}
+	if i.ComposerAction != "" && key.Kind != ManagedComposer ||
+		i.Mode != key.Kind || !managedScalar(i.Caller, 4096) || !managedScalar(i.Target, 4096) ||
 		!managedHex(i.Incarnation, 64) || i.BindingRevision == 0 || !managedHex(i.Selection, 64) ||
-		!idPattern.MatchString(i.Operation) || !managedWire(key.Kind, i.Wire) || !managedDetail(i.Detail, true) {
+		!idPattern.MatchString(i.Operation) || !wireValid || !managedDetail(i.Detail, true) {
 		return ErrInvalid
 	}
 	switch key.Kind {
@@ -900,12 +955,29 @@ func (i ManagedIntent) validate(key ManagedKey) error {
 			break
 		}
 		fallthrough
-	case ManagedDirect:
-		if (key.Kind == ManagedDirect && i.Caller != key.Member) || i.Target != key.Conversation || i.Operation != key.ExternalID || i.TurnID != "" ||
+	case ManagedDirect, ManagedComposer:
+		if (key.Kind != ManagedCommunication && i.Caller != key.Member) || i.Target != key.Conversation || i.Operation != key.ExternalID ||
 			i.ControllerGeneration == 0 || i.ControllerGeneration > math.MaxInt64 || i.Frontier.Sequence == 0 ||
 			i.Frontier.Sequence > math.MaxInt64 || i.Frontier.End == 0 || i.Frontier.End > math.MaxInt64 ||
 			!managedHex(i.Frontier.SHA256, 64) || !managedHex(i.TextSHA256, 64) || i.TextSHA256 != ManagedTextSHA256(i.Wire) {
 			return ErrInvalid
+		}
+		switch key.Kind {
+		case ManagedDirect:
+			if i.TurnID != "" {
+				return ErrInvalid
+			}
+		case ManagedComposer:
+			if i.Incarnation != key.Conversation || i.ComposerAction.event() == "" {
+				return ErrInvalid
+			}
+			if i.ComposerAction == ComposerSteer {
+				if !managedHex(i.TurnID, 32) {
+					return ErrInvalid
+				}
+			} else if i.TurnID != "" {
+				return ErrInvalid
+			}
 		}
 	}
 	return nil
@@ -944,7 +1016,7 @@ func (p ManagedInputProof) validate(key ManagedKey, intent ManagedIntent, claim 
 		return false
 	}
 	turn := ""
-	if key.Kind == ManagedReport || key.Kind == ManagedCommunication {
+	if key.Kind == ManagedReport || key.Kind == ManagedCommunication || key.Kind == ManagedComposer {
 		turn = intent.TurnID
 	}
 	if p.TurnID != turn {
@@ -959,8 +1031,14 @@ func (p ManagedInputProof) validate(key ManagedKey, intent ManagedIntent, claim 
 			p.Sequence > 0 && p.Sequence <= math.MaxInt64
 	case ManagedProofAccepted:
 		event := "input_received"
-		if key.Kind == ManagedReport || key.Kind == ManagedCommunication && intent.TurnID != "" {
+		switch key.Kind {
+		case ManagedReport, ManagedCommunication:
+			if key.Kind == ManagedCommunication && intent.TurnID == "" {
+				break
+			}
 			event = "steering_added"
+		case ManagedComposer:
+			event = intent.ComposerAction.event()
 		}
 		if key.Kind == ManagedIRC {
 			event = "irc_event_v2"
@@ -994,7 +1072,7 @@ func (r ManagedAttempt) Validate(workspace string) error {
 		if r.ReadyPublished && r.InputProof.State != ManagedProofAccepted {
 			return ErrInvalid
 		}
-	case ManagedReport, ManagedDirect, ManagedCommunication, ManagedIRC:
+	case ManagedReport, ManagedDirect, ManagedCommunication, ManagedIRC, ManagedComposer:
 		if r.Claim == nil || r.WorkerIssued || !reflect.DeepEqual(r.WorkerProof, ManagedWorkerProof{}) || r.ReadyPublished {
 			return ErrInvalid
 		}
@@ -1093,7 +1171,7 @@ func managedWire(kind ManagedKind, value string) bool {
 		limit = managedAssignmentWireLimit
 	case ManagedReport:
 		limit = managedReportWireLimit
-	case ManagedDirect:
+	case ManagedDirect, ManagedComposer:
 		limit = managedDirectWireLimit
 	case ManagedCommunication:
 		limit = managedDirectWireLimit

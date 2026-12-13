@@ -177,6 +177,7 @@ module DevSession
   # The thread command allows 180 seconds for authoritative history discovery.
   THREAD_RETIRE_TIMEOUT = 210
   MAX_MESSAGE_BYTES = 20_000
+  MAX_MANAGED_NEW_FILES = 50
   REMOVAL_PHASES = %w[
     prepared validated thread_retiring thread_retired clusters_released
     worktrees_removed runtime_retired tracking_preserved tracking_committed removed
@@ -1066,6 +1067,7 @@ module DevSession
       unless record['schema'].eql?(1) && record['phase'] == 'input-proved' && spec.is_a?(Hash) &&
              spec.values_at('receipt_id', 'lead_incarnation', 'initial_operation_id') == [id, identity['leadIncarnation'], input['operationId']] &&
              spec.dig('worker', 'id') == identity['workerRequestId'] && spec.dig('worker', 'config_digest') == identity['configDigest'] &&
+             spec.dig('worker', 'goal_policy_v1') == identity['goalPolicyV1'] &&
              spec.dig('worker', 'irc_control') == (identity['ircControlVersion'].eql?(1) ? true : nil) &&
              spec.dig('descriptor', 'instance_id') == identity['hostInstanceId'] && spec.dig('descriptor', 'request_id') == identity['hostRequestId'] &&
              spec.dig('descriptor', 'workspace') == workspace && spec.dig('descriptor', 'slug') == slug &&
@@ -1103,10 +1105,21 @@ module DevSession
       lead = binding['conversations'].first
       payload = {'version' => 1, 'child' => seed['child'], 'source' => seed['source'], 'watermark' => seed['watermark'],
         'operation' => seed['operation'], 'user' => seed['user'], 'assistant' => seed['assistant']}
-      commitment = Digest::SHA256.hexdigest(JSON.generate(payload))
+      if seed.key?('goals') || seed.key?('goal_set_revision')
+        unless identity['goalPolicyV1'] == true && seed['goal_set_revision'].is_a?(Integer) &&
+               seed['goal_set_revision'].positive? && seed['goals'].is_a?(Array) && !seed['goals'].empty?
+          raise Error, 'snajpagent Fork tracking lacks exact goal seed proof'
+        end
+        payload['version'] = 2
+        payload['goal_set_revision'] = seed['goal_set_revision']
+        payload['goals'] = seed['goals']
+      end
+      wire = JSON.generate(payload).gsub(/[<>&\u2028\u2029]/) { |character| format('\\u%04x', character.ord) }
+      commitment = Digest::SHA256.hexdigest(wire)
       unless record['schema'].eql?(1) && record['phase'] == 'fork-proved' && spec.is_a?(Hash) &&
              spec.values_at('receipt_id', 'lead_incarnation', 'initial_operation_id') == [id, identity['leadIncarnation'], seed['operation']] &&
              worker.is_a?(Hash) && worker['id'] == identity['workerRequestId'] && worker['config_digest'] == identity['configDigest'] &&
+             worker['goal_policy_v1'] == identity['goalPolicyV1'] &&
              worker['fork'] == seed && worker['managed_new_v1'] == commitment && !worker['allow_primary_selection'] &&
              spec.dig('descriptor', 'instance_id') == identity['hostInstanceId'] && spec.dig('descriptor', 'request_id') == identity['hostRequestId'] &&
              spec.dig('descriptor', 'workspace') == workspace && spec.dig('descriptor', 'slug') == slug &&
@@ -5756,13 +5769,15 @@ module DevSession
              managed['workspaceName'].is_a?(String) && managed['workspaceName'].match?(/\A[a-z0-9][a-z0-9-]{0,62}\z/) &&
              %w[package hostStateRoot].all? { |key| managed[key].is_a?(String) && managed[key].start_with?('/') && File.expand_path(managed[key]) == managed[key] && managed[key] != '/' && !managed[key].match?(/[\r\n]/) } &&
              identity.is_a?(Hash) &&
-             (identity.keys - ['ircControlVersion']).sort == %w[backendContract configDigest hostInstanceId hostRequestId leadIncarnation sessionIncarnation workerRequestId] &&
+             (identity.keys - %w[goalPolicyV1 ircControlVersion]).sort == %w[backendContract configDigest hostInstanceId hostRequestId leadIncarnation sessionIncarnation workerRequestId] &&
+             (!identity.key?('goalPolicyV1') || identity['goalPolicyV1'] == true) &&
              (!identity.key?('ircControlVersion') || (identity['ircControlVersion'].eql?(1) && managed['profile'] == 'codex-lb')) &&
              identity['backendContract'].eql?(1) &&
              identity.values_at('configDigest', 'leadIncarnation', 'sessionIncarnation').all? { |value| WorkspaceSessionBackends.hex?(value) } &&
              identity.values_at('hostInstanceId', 'hostRequestId', 'workerRequestId').all? { |value| value.is_a?(String) && value.match?(uuid) } &&
-             snapshot.is_a?(Hash) && snapshot.keys.sort == %w[goal input] && snapshot['goal'].is_a?(String) && !snapshot['goal'].empty? &&
-             managed_new_reservation_input?(input, snapshot['goal']) && input['customName'] == record['base'] &&
+             snapshot.is_a?(Hash) && (snapshot.keys - ['privateInputSha256']).sort == %w[goal input] &&
+             snapshot['goal'].is_a?(String) && !snapshot['goal'].empty? &&
+             managed_new_reservation_input?(input, snapshot, identity['goalPolicyV1'] == true) && input['customName'] == record['base'] &&
              slug == "#{input['date']}-#{input['customName']}"
         raise Error, 'invalid portal session preparation identity'
       end
@@ -5770,15 +5785,27 @@ module DevSession
       raise Error, 'invalid portal session preparation identity'
     end
 
-    def managed_new_reservation_input?(input, goal)
+    def managed_new_reservation_input?(input, snapshot, goal_policy)
       return false unless input.is_a?(Hash)
+
+      goal = snapshot['goal']
+      files = input['attachments']
+      uuid = /\A[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/
+      valid_files = if files == []
+                      input['uploadScope'] == '' && !snapshot.key?('privateInputSha256')
+                    else
+                      files.is_a?(Array) && files.length <= MAX_MANAGED_NEW_FILES && files.uniq == files &&
+                        files.all? { |id| id.is_a?(String) && id.match?(uuid) } &&
+                        input['uploadScope'].is_a?(String) && input['uploadScope'].match?(uuid) &&
+                        WorkspaceSessionBackends.hex?(snapshot['privateInputSha256'])
+                    end
 
       required = %w[attachments backend catalog customName date effort model provider rawPrompt team uploadScope]
       optional = %w[automaticGoals browserNotificationsEnabled sensitive]
       booleans = [true, false]
       (required - input.keys).empty? && (input.keys - required - optional).empty? &&
-        optional.all? { |key| !input.key?(key) || booleans.include?(input[key]) } && input['automaticGoals'] != true &&
-        input['backend'] == 'snajpagent' && input['attachments'] == [] && input['uploadScope'] == '' &&
+        optional.all? { |key| !input.key?(key) || booleans.include?(input[key]) } && (input['automaticGoals'] != true || goal_policy) &&
+        input['backend'] == 'snajpagent' && valid_files &&
         input['date'].is_a?(String) && Date.iso8601(input['date']).iso8601 == input['date'] &&
         input['provider'].is_a?(String) && input['provider'].match?(/\A[a-z0-9][a-z0-9_-]{0,62}\z/) &&
         %w[team catalog].all? { |key| input[key] == { 'present' => false, 'value' => '' } } &&

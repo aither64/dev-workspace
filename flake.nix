@@ -74,6 +74,9 @@
         }
       );
       snajpagentNative = import ./nix/snajpagent-package.nix { inherit snajpagent system; };
+      # The combined generation is pinned with both the Go and browser consumers.
+      codexWebVersion = "v0.0.0-${codex-web.lastModifiedDate}-${builtins.substring 0 12 codex-web.rev}";
+      qualifiedComposer = codex-web.rev == "2fb88e148acb1eb17ff89f1bdd228a1ccbab6ffb";
       mkPackageWithSnajpagent =
         snajpagentPackage:
         {
@@ -92,6 +95,7 @@
           snajpagentCodexEnrollmentRevision ? null,
           snajpagentManagedNewRevision ? null,
           snajpagentGatewayTurnsRevision ? null,
+          snajpagentManagedSessionRevision ? null,
           userNamespace ? "dev-workspaces",
         }:
         let
@@ -123,10 +127,16 @@
           gatewayTurnsPackage = lockedLinuxNative "gateway turns" snajpagentGatewayTurnsRevision;
         in
         assert nixpkgs.lib.assertMsg (
-          gatewayTurnsPackage == null || codex-web.rev == "93424543975630bacdf8fae5053970340be80961"
+          gatewayTurnsPackage == null || qualifiedComposer
         ) "snajpagent gateway turns require the qualified codex-web composer revision";
         pkgs.callPackage (import ./nix/workspace-portal.nix {
-          inherit snajpagentTerminalAttach enrollmentPackage managedNewPackage gatewayTurnsPackage nativeLocales;
+          inherit lockedLinuxNative nativeLocales;
+          verifyComposer = src: version:
+            qualifiedComposer && toString src == toString codex-web && version == codexWebVersion;
+          standaloneAttach = snajpagentTerminalAttach;
+          standaloneEnrollment = enrollmentPackage;
+          standaloneManagedNew = managedNewPackage;
+          standaloneGatewayTurns = gatewayTurnsPackage;
         }) {
           src = self;
           codex = mkCodexPackage {
@@ -135,9 +145,9 @@
           };
           codexModelCatalog = "${codex-web}/codex/ephemeral_luna_models_0177.json";
           codexWebSrc = codex-web;
-          codexWebVersion = "v0.0.0-${codex-web.lastModifiedDate}-${builtins.substring 0 12 codex-web.rev}";
+          inherit codexWebVersion;
           piWorker = mkPiWorker pkgs;
-          inherit piRuntimeManifest snajpagentPackage;
+          inherit piRuntimeManifest snajpagentPackage snajpagentManagedSessionRevision;
           inherit
             activationEnvironmentAliases
             extensions

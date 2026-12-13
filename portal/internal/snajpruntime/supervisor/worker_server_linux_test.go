@@ -585,6 +585,7 @@ func TestManagedNewInspectRequiresSyncedReady(t *testing.T) {
 				t.Skip("requires a non-root cgroup v2")
 			}
 			scope.managedNew = true
+			scope.managedSessionV1 = true
 			scope.Executable = filepath.Join(scope.Host.Descriptor.AppStorePath, "bin", "snajpagent")
 			request.ManagedNewV1 = strings.Repeat("a", 64)
 			if err := os.Mkdir(filepath.Join(directory, "requests"), 0o700); err != nil {
@@ -719,6 +720,7 @@ func TestFreshManagedMemberUsesItsOwnWitness(t *testing.T) {
 	scope.Host.ControlGroup = "/fixture.slice/team.scope"
 	scope.Executable = filepath.Join(scope.Host.Descriptor.AppStorePath, "bin", "snajpagent")
 	scope.managedNew = true
+	scope.managedSessionV1 = true
 	lead.ManagedNewV1 = strings.Repeat("a", 64)
 	if err := os.Mkdir(filepath.Join(leadDirectory, "requests"), 0o700); err != nil {
 		t.Fatal(err)

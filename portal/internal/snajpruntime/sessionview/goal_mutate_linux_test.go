@@ -76,6 +76,9 @@ func TestManagedGoalMutationRetainsExactResult(t *testing.T) {
 	if err != nil || accepted.Status != Pending || !accepted.Scoped {
 		t.Fatalf("admission = %+v, %v", accepted, err)
 	}
+	if _, err := client.AwaitReceipt(t.Context(), g.RequestID); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("ordinary await consumed a typed goal receipt: %v", err)
+	}
 	changed := g
 	changed.Objective += " "
 	if _, err := client.AwaitGoalReceipt(t.Context(), changed); !errors.Is(err, ErrInvalidInput) {

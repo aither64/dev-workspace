@@ -149,6 +149,30 @@ class DevSessionTest < Minitest::Test
       end
       assert_match(/reserved by an accepted managed portal request/, error.message)
       refute_path_exists(File.join(workspace, 'work', slug))
+
+      identity = record.fetch('managed').fetch('identity')
+      snapshot = record.fetch('snapshot')
+      input = snapshot.fetch('input')
+      identity['goalPolicyV1'] = true
+      input['automaticGoals'] = true
+      input['attachments'] = ['55555555-5555-4555-8555-555555555555']
+      input['uploadScope'] = '66666666-6666-4666-8666-666666666666'
+      snapshot['privateInputSha256'] = 'b' * 64
+      File.write(path, JSON.generate(record))
+      runner.send(:guard_portal_preparation_reservation!, destination, nil)
+      error = assert_raises(DevSession::Error) { runner.send(:guard_portal_preparation_reservation!, slug, nil) }
+      assert_match(/reserved by an accepted managed portal request/, error.message)
+
+      identity.delete('goalPolicyV1')
+      File.write(path, JSON.generate(record))
+      error = assert_raises(DevSession::Error) { runner.send(:guard_portal_preparation_reservation!, destination, nil) }
+      assert_equal('invalid portal session preparation identity', error.message)
+      identity['goalPolicyV1'] = true
+      snapshot.delete('privateInputSha256')
+      File.write(path, JSON.generate(record))
+      error = assert_raises(DevSession::Error) { runner.send(:guard_portal_preparation_reservation!, destination, nil) }
+      assert_equal('invalid portal session preparation identity', error.message)
+      snapshot['privateInputSha256'] = 'b' * 64
       File.write(path, JSON.generate(record.merge('phase' => 'unknown')))
       error = assert_raises(DevSession::Error) { runner.send(:guard_portal_preparation_reservation!, destination, nil) }
       assert_equal('invalid portal session preparation identity', error.message)

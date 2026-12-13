@@ -90,12 +90,19 @@ func run(ctx context.Context, launch Launch, verifyExecutable func(string) error
 		if err != nil {
 			return err
 		}
+		managedSessionV1, err := ReadManagedSessionMarker(descriptor.AppStorePath)
+		if err != nil {
+			return err
+		}
+		if managedSessionV1 && !managedNew {
+			return ErrIdentity
+		}
 		worker = &workerServer{scope: WorkerScope{
 			Host: observation, InstanceDirectory: launch.InstanceDirectory,
 			Executable:    filepath.Join(descriptor.AppStorePath, "bin", "snajpagent"),
-			AuthDirectory: launch.AuthDirectory, Environment: workerEnvironment(), managedNew: managedNew,
+			AuthDirectory: launch.AuthDirectory, Environment: workerEnvironment(), managedNew: managedNew, managedSessionV1: managedSessionV1,
 		}, launch: LaunchWorker}
-		if launch.Team != nil && managedNew {
+		if launch.Team != nil && managedSessionV1 {
 			worker.bindTeam(ctx, *launch.Team)
 		}
 	}

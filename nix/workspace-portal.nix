@@ -1,4 +1,12 @@
-{ snajpagentTerminalAttach, enrollmentPackage, managedNewPackage, gatewayTurnsPackage, nativeLocales }:
+{
+  lockedLinuxNative,
+  verifyComposer,
+  standaloneAttach,
+  standaloneEnrollment,
+  standaloneManagedNew,
+  standaloneGatewayTurns,
+  nativeLocales,
+}:
 {
   activationEnvironmentAliases ? [ ],
   bash,
@@ -27,6 +35,7 @@
   runCommand,
   routerSocket,
   snajpagentPackage ? null,
+  snajpagentManagedSessionRevision ? null,
   systemd,
   teamConfig ? null,
   coordinationConfig ? null,
@@ -50,7 +59,16 @@ let
     supervisor_protocol = 1;
   });
   # Validate the effective package here, including after a caller uses override.
-  attachPackage = if snajpagentTerminalAttach == null then null else snajpagentTerminalAttach.package;
+  managedSessionPackage = lockedLinuxNative "managed session" snajpagentManagedSessionRevision;
+  attachPackage =
+    if standaloneAttach != null then standaloneAttach.package else managedSessionPackage;
+  attachLocales = if standaloneAttach != null then standaloneAttach.glibcLocales else nativeLocales;
+  enrollmentPackage =
+    if standaloneEnrollment != null then standaloneEnrollment else managedSessionPackage;
+  managedNewPackage =
+    if standaloneManagedNew != null then standaloneManagedNew else managedSessionPackage;
+  gatewayTurnsPackage =
+    if standaloneGatewayTurns != null then standaloneGatewayTurns else managedSessionPackage;
   usesCanonicalNative =
     canonical:
     canonical == null
@@ -372,6 +390,9 @@ assert lib.assertMsg (usesCanonicalNative enrollmentPackage)
   "snajpagent Codex enrollment requires the canonical locked native derivation and output";
 assert lib.assertMsg (usesCanonicalNative managedNewPackage)
   "snajpagent managed New requires the canonical locked native derivation and output";
+assert lib.assertMsg (
+  managedSessionPackage == null || (verifyComposer codexWebSrc codexWebVersion && usesCanonicalNative managedSessionPackage)
+) "snajpagent managed sessions require the qualified shared composer and canonical locked native output";
 assert lib.assertMsg (
   gatewayTurnsPackage == null || (managedNewPackage != null && usesCanonicalNative gatewayTurnsPackage)
 ) "snajpagent gateway turns require managed New with the canonical locked native derivation and output";
@@ -699,7 +720,7 @@ buildGoModule ({
         # timeout signals the process group, including any fixture child.
         ${coreutils}/bin/timeout --kill-after=5s 60s \
           ${coreutils}/bin/env -i HOME="$attach_tmp" TMPDIR="$attach_tmp" LC_ALL=C.UTF-8 \
-          LOCALE_ARCHIVE=${snajpagentTerminalAttach.glibcLocales}/lib/locale/locale-archive \
+          LOCALE_ARCHIVE=${attachLocales}/lib/locale/locale-archive \
           ${contractPython}/bin/python3 "$attach_test" "$out/bin/snajpagent"
         printf '%s\n' '{"schema":1,"terminal_fd_contract":1}' >"$attach_tmp/marker.json"
         install -Dm444 "$attach_tmp/marker.json" "$out/share/dev-workspace/snajpagent-terminal-attach.json"
@@ -799,6 +820,30 @@ buildGoModule ({
         grep -Fxq 'gateway turns package proof passed' "$turns_tmp/proof.log"
         printf '%s\n' '{"schema":1,"gateway_turns_contract":1}' >"$turns_tmp/marker.json"
         install -Dm444 "$turns_tmp/marker.json" "$out/share/dev-workspace/snajpagent-gateway-turns.json"
+      )
+    ''}
+    ${lib.optionalString (managedSessionPackage != null) ''
+      (
+        set -eu
+        for marker in terminal-attach codex-enrollment managed-new gateway-turns; do
+          test -f "$out/share/dev-workspace/snajpagent-$marker.json"
+        done
+        test "$(readlink "$out/bin/snajpagent")" = ${managedSessionPackage}/bin/snajpagent
+        session_tmp=$(${coreutils}/bin/mktemp -d /tmp/snajpagent-session.XXXXXXXX)
+        trap '${coreutils}/bin/rm -rf -- "$session_tmp"' EXIT
+        if ! ${coreutils}/bin/timeout --kill-after=5s 60s \
+          ${coreutils}/bin/env -i HOME="$session_tmp" TMPDIR="$session_tmp" LC_ALL=C.UTF-8 \
+          LOCALE_ARCHIVE=${nativeLocales}/lib/locale/locale-archive \
+          SNAJP_PACKAGE_PYTHON=${python3}/bin/python3 SNAJP_PACKAGE_SCRIPT=${./tests/snajpagent-managed-new.py} \
+          SNAJP_PACKAGE_BINARY="$out/bin/snajpagent" "$TMPDIR/snajpagent-managed-new-probe" \
+          -test.run='^TestManagedSessionPackage$' -test.v -test.timeout=55s \
+          >"$session_tmp/proof.log" 2>&1; then
+          cat "$session_tmp/proof.log" >&2
+          exit 1
+        fi
+        grep -Fxq 'managed session package proof passed' "$session_tmp/proof.log"
+        printf '%s\n' '{"schema":1,"managed_session_contract":1}' >"$session_tmp/marker.json"
+        install -Dm444 "$session_tmp/marker.json" "$out/share/dev-workspace/snajpagent-managed-session.json"
       )
     ''}
     cmp ${codexModelCatalog} "$out/share/workspace-portal/codex-models.json"

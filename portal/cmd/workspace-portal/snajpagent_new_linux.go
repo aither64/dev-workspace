@@ -47,6 +47,9 @@ type snajpagentNewAuthority struct {
 	AttachmentUpload   bool                    `json:"attachment_upload,omitempty"`
 	AttachmentRecovery bool                    `json:"attachment_recovery,omitempty"`
 	AttachmentDownload bool                    `json:"attachment_download,omitempty"`
+	GoalField          bool                    `json:"goal_field,omitempty"`
+	GoalWrite          bool                    `json:"goal_write,omitempty"`
+	GoalPolicy         bool                    `json:"goal_policy,omitempty"`
 	SelectionMenu      snajpagentSelectionMenu `json:"selection_menu,omitempty"`
 }
 
@@ -67,14 +70,17 @@ type snajpagentColdServices struct {
 }
 
 type snajpagentColdDependencies struct {
-	load          func() (snajpagentNewAuthority, error)
-	verifyPackage func(serveOptions, snajpagentNewAuthority) error
-	verifyPair    func(serveOptions, snajpagentNewAuthority) (string, error)
-	// The existing clean-pair marker is insufficient for file-bearing
-	// turns. Bind this only to a qualified protected file history pair.
-	verifyAttachmentPair func(context.Context, serveOptions, snajpagentNewAuthority, string) error
-	checkAbsent          func(context.Context, portalweb.SnajpagentInventoryScope, func(context.Context) error) error
-	openProvisioned      func(context.Context, string, inputdelivery.ManagedProvisionScope, inputdelivery.Gate) (*inputdelivery.ManagedStore, error)
+	load               func() (snajpagentNewAuthority, error)
+	verifyPackage      func(serveOptions, snajpagentNewAuthority) error
+	verifyPair         func(serveOptions, snajpagentNewAuthority) (string, error)
+	readManagedSession func(string) (bool, error)
+	checkAbsent        func(context.Context, portalweb.SnajpagentInventoryScope, func(context.Context) error) error
+	openProvisioned    func(context.Context, string, inputdelivery.ManagedProvisionScope, inputdelivery.Gate) (*inputdelivery.ManagedStore, error)
+}
+
+type snajpagentPairedPackage struct {
+	native           string
+	managedSessionV1 bool
 }
 
 type snajpagentColdDecision struct {
@@ -82,7 +88,7 @@ type snajpagentColdDecision struct {
 	authority         snajpagentNewAuthority
 	services          snajpagentColdServices
 	compositionFailed bool
-	pairedNative      string
+	packagePair       snajpagentPairedPackage
 	options           serveOptions
 	ordinary          workspaceRegistrationReader
 	paired            workspaceRegistrationReader
@@ -92,9 +98,10 @@ type snajpagentColdDecision struct {
 func defaultSnajpagentColdDependencies() snajpagentColdDependencies {
 	return snajpagentColdDependencies{
 		load: loadInstalledSnajpagentNewAuthority, verifyPackage: verifySnajpagentNewPackage,
-		verifyPair:      verifySnajpagentGatewayTurnsPackage,
-		checkAbsent:     portalweb.CheckSnajpagentManagedDeliveryAbsent,
-		openProvisioned: inputdelivery.OpenProvisionedManaged,
+		verifyPair:         verifySnajpagentGatewayTurnsPackage,
+		readManagedSession: supervisor.ReadManagedSessionMarker,
+		checkAbsent:        portalweb.CheckSnajpagentManagedDeliveryAbsent,
+		openProvisioned:    inputdelivery.OpenProvisionedManaged,
 	}
 }
 
@@ -172,7 +179,7 @@ func (decision *snajpagentColdDecision) prepareWith(ctx context.Context,
 	}
 	if authority.Schema == snajpagentGatewayTurnsSchema {
 		decision.state = snajpagentColdPaired
-		decision.pairedNative, err = decision.qualifyPaired(ctx, authority, nil, "")
+		decision.packagePair, err = decision.qualifyPaired(ctx, authority, nil)
 		decision.compositionFailed = err != nil
 		if err != nil {
 			return nil, check, err
@@ -211,69 +218,70 @@ func (decision *snajpagentColdDecision) composePaired(ctx context.Context) (*por
 	services.NixStore = authority.NixStore
 	services.AuthDirectory = snajpagentNewAuthDirectory(authority)
 	services.GatewayProvider = authority.GatewayProvider
+	baseCheck := services.CheckAuthority
+	services.CheckHistoryPair = baseCheck
+	services.CheckStopRecovery = baseCheck
+	if services.GatewayTurns == portalweb.GatewayTurnsWrite {
+		services.CheckStop = baseCheck
+	}
+	if !services.ManagedSessionV1 {
+		return services, nil
+	}
 	menu, err := resolveSnajpagentSelectionMenu(authority)
 	if err != nil {
 		return nil, err
 	}
 	services.SelectionMenu = menu
-	baseCheck := services.CheckAuthority
-	services.CheckAuthority = func(ctx context.Context) error {
-		if err := baseCheck(ctx); err != nil {
-			return err
+	if menu != nil {
+		services.CheckProviderMenu = func(ctx context.Context) error {
+			if err := baseCheck(ctx); err != nil {
+				return err
+			}
+			current, err := resolveSnajpagentSelectionMenu(authority)
+			if err != nil || !reflect.DeepEqual(current, menu) {
+				return errSnajpagentNewAuthority
+			}
+			return ctx.Err()
 		}
-		current, err := resolveSnajpagentSelectionMenu(authority)
-		if err != nil || !reflect.DeepEqual(current, menu) {
-			return errSnajpagentNewAuthority
-		}
-		return ctx.Err()
 	}
-	services.CheckHistoryPair = baseCheck
 	paths, teamErr := readSnajpagentTeamPaths(authority.HostHelper)
 	if teamErr == nil && paths.Registry == os.Getenv("DEV_WORKSPACES_CONFIG") &&
 		paths.UserStateRoot == decision.options.userStateRoot && paths.HostProfile == decision.options.hostProfile &&
 		paths.AuthorityDir == decision.options.authorityDir && decision.options.transitionLock == filepath.Join(paths.UserStateRoot, "transition.lock") &&
-		paths.verifyPackage(decision.options.packageRoot, authority, decision.pairedNative) == nil {
+		paths.verifyPackage(decision.options.packageRoot, authority, decision.packagePair.native) == nil {
 		app := decision.options.packageRoot
 		services.CheckTeam = func(ctx context.Context) error {
 			if err := services.CheckAuthority(ctx); err != nil {
 				return err
 			}
-			return paths.check(ctx, app, authority, decision.pairedNative)
+			return paths.check(ctx, app, authority, decision.packagePair.native)
 		}
 	}
 	if menu != nil && len(menu.Profiles) == 2 {
 		services.CheckSubscriptionEnrollment = bindSnajpagentEnrollment(
 			decision.options, services, decision.ordinary, verifySnajpagentEnrollmentPair)
 	}
-	if menu != nil {
-		services.CheckProviderMenu = services.CheckAuthority
+	if authority.ForkTransfer && services.GatewayTurns == portalweb.GatewayTurnsWrite {
+		services.CheckForkTransfer = baseCheck
 	}
-	services.CheckStopRecovery = services.CheckAuthority
+	if authority.AttachmentUpload && services.GatewayTurns == portalweb.GatewayTurnsWrite {
+		services.CheckAttachmentUpload = baseCheck
+	}
+	if authority.AttachmentRecovery {
+		services.CheckAttachmentRecovery = baseCheck
+	}
+	if authority.AttachmentDownload {
+		services.CheckAttachmentDownload = baseCheck
+	}
+	if authority.GoalField {
+		services.CheckGoalField = baseCheck
+	}
 	if services.GatewayTurns == portalweb.GatewayTurnsWrite {
-		services.CheckStop = services.CheckAuthority
-		if authority.ForkTransfer {
-			services.CheckForkTransfer = services.CheckAuthority
+		if authority.GoalWrite {
+			services.CheckGoalWrite = baseCheck
 		}
-	}
-	if verify := decision.dependencies.verifyAttachmentPair; verify != nil {
-		options, native := decision.options, decision.pairedNative
-		checkFiles := func(ctx context.Context) error {
-			if err := services.CheckAuthority(ctx); err != nil {
-				return err
-			}
-			if err := verify(ctx, options, authority, native); err != nil {
-				return err
-			}
-			return services.CheckHistoryPair(ctx)
-		}
-		if authority.AttachmentUpload && services.GatewayTurns == portalweb.GatewayTurnsWrite {
-			services.CheckAttachmentUpload = checkFiles
-		}
-		if authority.AttachmentRecovery {
-			services.CheckAttachmentRecovery = checkFiles
-		}
-		if authority.AttachmentDownload {
-			services.CheckAttachmentDownload = checkFiles
+		if authority.GoalPolicy {
+			services.CheckGoalPolicy = baseCheck
 		}
 	}
 	return services, nil
@@ -292,7 +300,7 @@ func (decision *snajpagentColdDecision) composePairedWith(ctx context.Context,
 	if err := ctx.Err(); err != nil {
 		return nil, snajpagentNewAuthority{}, err
 	}
-	if registration == nil || decision.state != snajpagentColdPaired || decision.compositionFailed || decision.pairedNative == "" ||
+	if registration == nil || decision.state != snajpagentColdPaired || decision.compositionFailed || decision.packagePair.native == "" ||
 		decision.dependencies.load == nil || decision.dependencies.verifyPair == nil {
 		return nil, snajpagentNewAuthority{}, errSnajpagentNewAuthority
 	}
@@ -309,11 +317,11 @@ func (decision *snajpagentColdDecision) composePairedWith(ctx context.Context,
 		if current != frozen.authority {
 			return errSnajpagentNewAuthority
 		}
-		native, err := frozen.qualifyPaired(ctx, current, nil, frozen.pairedNative)
+		pair, err := frozen.qualifyPaired(ctx, current, nil)
 		if err != nil {
 			return snajpagentColdError(ctx, err)
 		}
-		if native != frozen.pairedNative {
+		if pair != frozen.packagePair {
 			return errSnajpagentNewAuthority
 		}
 		return ctx.Err()
@@ -327,7 +335,7 @@ func (decision *snajpagentColdDecision) composePairedWith(ctx context.Context,
 	}
 	return &portalweb.SnajpagentNewServices{
 		HostStateRoot: frozen.authority.StateRoot, HostHelper: frozen.authority.HostHelper,
-		CheckAuthority: check, GatewayTurns: mode,
+		CheckAuthority: check, GatewayTurns: mode, ManagedSessionV1: frozen.packagePair.managedSessionV1,
 	}, frozen.authority, nil
 }
 
@@ -339,7 +347,7 @@ func (decision *snajpagentColdDecision) check(ctx context.Context, transition *o
 		return errSnajpagentNewAuthority
 	}
 	if decision.state == snajpagentColdPaired {
-		if decision.compositionFailed || decision.pairedNative == "" {
+		if decision.compositionFailed || decision.packagePair.native == "" {
 			return errSnajpagentNewAuthority
 		}
 		if _, err := decision.recheck(ctx, transition, true); err != nil {
@@ -357,7 +365,7 @@ func (decision *snajpagentColdDecision) check(ctx context.Context, transition *o
 			inputdelivery.ManagedProvisionScope{
 				WorkspaceName: decision.options.workspaceName,
 				Workspace:     decision.options.workspace,
-				StoreVersion:  2,
+				StoreVersion:  inputdelivery.ManagedStoreVersion(decision.packagePair.managedSessionV1),
 			}, gate)
 		if err != nil {
 			return snajpagentColdError(ctx, err)
@@ -419,7 +427,11 @@ func (decision *snajpagentColdDecision) recheck(ctx context.Context, transition 
 		return "", nil
 	}
 	if decision.state == snajpagentColdPaired {
-		return decision.qualifyPaired(ctx, current, transition, decision.pairedNative)
+		pair, err := decision.qualifyPaired(ctx, current, transition)
+		if err != nil || pair != decision.packagePair {
+			return "", snajpagentColdError(ctx, err)
+		}
+		return pair.native, nil
 	}
 	if decision.ordinary == nil || decision.ordinary(ctx, decision.options.workspaceName, decision.options.workspace) != nil {
 		return "", errSnajpagentNewAuthority
@@ -443,10 +455,10 @@ func (decision *snajpagentColdDecision) recheck(ctx context.Context, transition 
 }
 
 func (decision *snajpagentColdDecision) qualifyPaired(ctx context.Context, authority snajpagentNewAuthority,
-	transition *os.File, expectedNative string) (string, error) {
+	transition *os.File) (snajpagentPairedPackage, error) {
 	options := decision.options
 	if err := ctx.Err(); err != nil {
-		return "", err
+		return snajpagentPairedPackage{}, err
 	}
 	if authority.Schema != snajpagentGatewayTurnsSchema ||
 		authority.WorkspaceName != options.workspaceName || authority.WorkspaceRoot != options.workspace ||
@@ -456,13 +468,21 @@ func (decision *snajpagentColdDecision) qualifyPaired(ctx context.Context, autho
 		options.transitionLock != filepath.Join(options.userStateRoot, "transition.lock") ||
 		(transition != nil && !validSnajpagentColdTransition(options, transition)) ||
 		decision.paired(ctx, options.workspaceName, options.workspace) != nil {
-		return "", errSnajpagentNewAuthority
+		return snajpagentPairedPackage{}, errSnajpagentNewAuthority
 	}
 	native, err := decision.dependencies.verifyPair(options, authority)
-	if err != nil || native == "" || expectedNative != "" && native != expectedNative {
-		return "", errSnajpagentNewAuthority
+	if err != nil || native == "" {
+		return snajpagentPairedPackage{}, errSnajpagentNewAuthority
 	}
-	return native, nil
+	read := decision.dependencies.readManagedSession
+	if read == nil {
+		read = supervisor.ReadManagedSessionMarker
+	}
+	managed, err := read(options.packageRoot)
+	if err != nil {
+		return snajpagentPairedPackage{}, errSnajpagentNewAuthority
+	}
+	return snajpagentPairedPackage{native: native, managedSessionV1: managed}, nil
 }
 
 func snajpagentColdError(ctx context.Context, err error) error {
@@ -624,6 +644,20 @@ func decodeSnajpagentNewAuthority(data []byte) (snajpagentNewAuthority, error) {
 		}
 		if authority.AttachmentDownload {
 			fields = append(fields, "attachment_download")
+		}
+		if authority.GoalField {
+			fields = append(fields, "goal_field")
+		}
+		if authority.GoalWrite || authority.GoalPolicy {
+			if authority.GatewayTurns != "write" {
+				return authority, errSnajpagentNewAuthority
+			}
+			if authority.GoalWrite {
+				fields = append(fields, "goal_write")
+			}
+			if authority.GoalPolicy {
+				fields = append(fields, "goal_policy")
+			}
 		}
 		if authority.SelectionMenu != "" {
 			fields = append(fields, "selection_menu")

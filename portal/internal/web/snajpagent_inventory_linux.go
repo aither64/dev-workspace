@@ -36,6 +36,7 @@ type SnajpagentInventoryScope struct {
 	HostStateRoot, HostHelper               string
 	RecoveryNative, NixStore                string
 	IncludeRetired                          bool
+	ManagedSessionV1                        bool
 }
 
 // SnajpagentInventoryResult contains only closed, scope-wide host diagnostics.
@@ -243,12 +244,16 @@ func (inv *retainedInventory) inspectManagedDelivery() error {
 	if inv.drains != nil || inv.IncludeRetired {
 		gate := func(_ context.Context, run func() error) error { return run() }
 		store, err := inputdelivery.OpenProvisionedManaged(inv.ctx, inv.UserStateRoot, inputdelivery.ManagedProvisionScope{
-			WorkspaceName: inv.WorkspaceName, Workspace: inv.Workspace, StoreVersion: 2,
+			WorkspaceName: inv.WorkspaceName, Workspace: inv.Workspace, StoreVersion: inputdelivery.ManagedStoreVersion(inv.ManagedSessionV1),
 		}, gate)
 		if err != nil {
 			return err
 		}
-		pending, probeErr := store.SelectionPending(inv.ctx)
+		var pending bool
+		var probeErr error
+		if inv.ManagedSessionV1 {
+			pending, probeErr = store.SelectionPending(inv.ctx)
+		}
 		if closeErr := store.Close(context.WithoutCancel(inv.ctx)); closeErr != nil || probeErr != nil || pending {
 			return retainedInventoryUnsafe
 		}

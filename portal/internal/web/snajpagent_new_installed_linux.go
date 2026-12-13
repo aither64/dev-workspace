@@ -50,6 +50,10 @@ func projectSnajpagentProvider(catalog codexproviders.Catalog, gatewayID string,
 	}, nil
 }
 
+func (services *SnajpagentNewServices) deliveryStoreVersion() int {
+	return inputdelivery.ManagedStoreVersion(services != nil && services.ManagedSessionV1)
+}
+
 // Bind the prospective paired writer to the trusted workspace and selected
 // gateway. The handoff and worker recheck the declaration, read authority
 // and exact accepted receipt under their own exclusions.
@@ -57,7 +61,7 @@ func (s *Server) bindInstalledPairedNew(runtime *snajpagentNewRuntime, installed
 	scope := inputdelivery.ManagedProvisionScope{
 		WorkspaceName: s.config.WorkspaceName,
 		Workspace:     s.config.Workspace,
-		StoreVersion:  2,
+		StoreVersion:  installed.deliveryStoreVersion(),
 	}
 	root, gateway := s.config.UserStateRoot, installed.GatewayProvider
 	runtime.managedPolicy = func(ctx context.Context, receipt snajpagentCreationReceipt) error {
@@ -128,10 +132,14 @@ func (s *Server) checkSnajpagentNewActionPolicy(ctx context.Context, receipt sna
 		if installed.GatewayTurns != GatewayTurnsWrite || installed.GatewayTextV1 || policy == nil ||
 			request.Profile != providerconfig.Gateway || request.HostProvider != installed.GatewayProvider ||
 			len(request.InitialInput.AttachmentIDs) != 0 && s.checkSnajpagentNewUpload(ctx) != nil ||
-			(s.installedTeams != nil && s.installedTeams.Managed && !s.snajpagentTeamPackageAvailable()) {
+			(receipt.Snajpagent.IRCControlVersion == 1 && !s.snajpagentTeamPackageAvailable()) {
 			return sessionlaunch.ErrHeld
 		}
-		if s.installedTeams != nil && s.installedTeams.Managed {
+		if request.Fork == nil && installed.SelectionMenu != nil &&
+			(!installed.ManagedSessionV1 || installed.CheckProviderMenu == nil || installed.CheckProviderMenu(ctx) != nil) {
+			return sessionlaunch.ErrHeld
+		}
+		if receipt.Snajpagent.IRCControlVersion == 1 {
 			if err := installed.CheckTeam(ctx); err != nil {
 				return err
 			}

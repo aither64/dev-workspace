@@ -93,6 +93,38 @@ func TestSnajpagentForkReceiptRoundTripHasNoInitialInput(t *testing.T) {
 	}
 }
 
+func TestSnajpagentGoalBearingForkReceiptPreservesQualifiedSeed(t *testing.T) {
+	receipt := snajpagentForkFixture()
+	receipt.Snajpagent.GoalPolicyV1 = true
+	goals, err := ownerlaunch.NewForkGoals([]ownerlaunch.ForkGoal{{
+		ID: strings.Repeat("d", 32), Status: "paused", Revision: 1, Objective: "Review the verified exchange",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt.Request.Fork.Seed.GoalSetRevision = 1
+	receipt.Request.Fork.Seed.Goals = goals
+	data, err := receipt.encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	decode := func(raw []byte) (snajpagentCreationReceipt, error) {
+		return decodeSnajpagentCreationReceipt(raw, receipt.WorkspaceName, receipt.Workspace, receipt.Request.Slug)
+	}
+	if decoded, err := decode(data); err != nil || !reflect.DeepEqual(decoded, receipt) {
+		t.Fatalf("qualified goal seed did not round trip: %v", err)
+	}
+	for _, invalid := range [][]byte{
+		bytes.Replace(data, []byte(`"goalPolicyV1":true`), []byte(`"goalPolicyV1":null`), 1),
+		bytes.Replace(data, []byte(`"goal_set_revision":1,`), nil, 1),
+		bytes.Replace(data, []byte(`,"goalPolicyV1":true`), nil, 1),
+	} {
+		if _, err := decode(invalid); bytes.Equal(data, invalid) || err == nil {
+			t.Fatal("incomplete qualified goal seed was accepted")
+		}
+	}
+}
+
 func TestSnajpagentForkIntentReopensOnlyExactSource(t *testing.T) {
 	prior := snajpagentForkFixture()
 	fork := prior.Request.Fork

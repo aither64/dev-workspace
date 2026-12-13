@@ -115,10 +115,9 @@ in
               );
               default = null;
               description = ''
-                Reserved for paired snajpagent gateway turns. Leave this option at its default,
-                null, until the installed portal supports it. Setting it to read or write currently
-                blocks snajpagent service admission, CLI attachment and retained inventory checks
-                for the matching workspace.
+                Select read or write for an installed app and native executable that passed the
+                paired gateway checks. Older readers refuse this declaration. Keep the default
+                until both the host and the user profile select compatible packages.
               '';
             };
             forkTransfer = lib.mkOption {
@@ -129,6 +128,12 @@ in
                 The child starts idle. Requires new.gatewayTurns set to "write".
               '';
             };
+            attachmentUpload = lib.mkEnableOption "allow files in new managed sessions and messages";
+            attachmentRecovery = lib.mkEnableOption "allow recovery of attachment claims from original managed receipts";
+            attachmentDownload = lib.mkEnableOption "allow downloading files referenced by protected managed history";
+            goalField = lib.mkEnableOption "allow reading the complete original objective of a managed goal";
+            goalWrite = lib.mkEnableOption "allow edits to the managed goal directory";
+            goalPolicy = lib.mkEnableOption "allow authorized operators to manage automatic goal continuation";
             selectionMenu = lib.mkOption {
               type = lib.types.nullOr (
                 lib.types.submodule {
@@ -208,6 +213,14 @@ in
         message = "Snajpagent new.forkTransfer requires new.gatewayTurns to be \"write\".";
       }
       {
+        assertion = new == null || !(new.attachmentUpload || new.goalWrite || new.goalPolicy) || new.gatewayTurns == "write";
+        message = "Snajpagent attachment upload, goal writes and automatic goal policy require new.gatewayTurns to be \"write\".";
+      }
+      {
+        assertion = new == null || !(new.attachmentRecovery || new.attachmentDownload || new.goalField) || new.gatewayTurns != null;
+        message = "Snajpagent attachment recovery, downloads and access to complete goal text require new.gatewayTurns to be set.";
+      }
+      {
         assertion = new == null || validSelectionMenu;
         message = "Snajpagent new.selectionMenu requires new.gatewayTurns, the gateway profile first and at least one model and effort per profile.";
       }
@@ -245,6 +258,12 @@ in
         // lib.optionalAttrs (new.gatewayTurns == null && new.gatewayTextV1) { gateway_text_v1 = true; }
         // lib.optionalAttrs (new.gatewayTurns != null) { gateway_turns = new.gatewayTurns; }
         // lib.optionalAttrs new.forkTransfer { fork_transfer = true; }
+        // lib.optionalAttrs new.attachmentUpload { attachment_upload = true; }
+        // lib.optionalAttrs new.attachmentRecovery { attachment_recovery = true; }
+        // lib.optionalAttrs new.attachmentDownload { attachment_download = true; }
+        // lib.optionalAttrs new.goalField { goal_field = true; }
+        // lib.optionalAttrs new.goalWrite { goal_write = true; }
+        // lib.optionalAttrs new.goalPolicy { goal_policy = true; }
         // lib.optionalAttrs (new.selectionMenu != null) {
           selection_menu = {
             initial = new.selectionMenu.initial;

@@ -236,10 +236,17 @@ func decodeSnajpagentCreationReceipt(data []byte, workspaceName, workspace, slug
 	if err != nil {
 		return receipt, err
 	}
-	if _, err := snajpagentReceiptFields(raw["snajpagent"], []string{
+	identity, err := snajpagentReceiptFields(raw["snajpagent"], []string{
 		"backendContract", "sessionIncarnation", "leadIncarnation", "hostInstanceId", "hostRequestId", "workerRequestId", "configDigest",
-	}, "ircControlVersion"); err != nil {
+	}, "goalPolicyV1", "ircControlVersion")
+	if err != nil {
 		return receipt, err
+	}
+	if v, present := identity["goalPolicyV1"]; present && string(v) != "true" {
+		return receipt, errors.New("invalid snajpagent goal policy launch marker")
+	}
+	if v, present := identity["ircControlVersion"]; present && string(v) != "1" {
+		return receipt, errors.New("invalid snajpagent IRC launch marker")
 	}
 	var kind string
 	if err := json.Unmarshal(request["kind"], &kind); err != nil {
@@ -277,9 +284,14 @@ func decodeSnajpagentCreationReceipt(data []byte, workspaceName, workspace, slug
 		if _, err := snajpagentReceiptFields(fork["sourceOwner"], []string{"SessionID", "InstanceID", "PID", "StartTicks", "BootID"}); err != nil {
 			return receipt, err
 		}
-		seed, err := snajpagentReceiptFields(fork["seed"], []string{"child", "source", "watermark", "operation", "user", "assistant"})
+		seed, err := snajpagentReceiptFields(fork["seed"], []string{"child", "source", "watermark", "operation", "user", "assistant"}, "goal_set_revision", "goals")
 		if err != nil {
 			return receipt, err
+		}
+		_, hasRevision := seed["goal_set_revision"]
+		_, hasGoals := seed["goals"]
+		if hasRevision != hasGoals {
+			return receipt, errors.New("incomplete snajpagent Fork goal seed")
 		}
 		if _, err := snajpagentReceiptFields(seed["watermark"], []string{"seq", "end", "sha256"}); err != nil {
 			return receipt, err

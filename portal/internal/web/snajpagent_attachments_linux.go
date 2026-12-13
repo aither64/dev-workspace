@@ -81,7 +81,7 @@ func (op *snajpagentWebDirect) Prepare(ctx context.Context, kind, attempt, capti
 	if op.store == nil {
 		var err error
 		op.store, err = inputdelivery.OpenProvisionedManaged(ctx, op.server.config.UserStateRoot, inputdelivery.ManagedProvisionScope{
-			WorkspaceName: op.server.config.WorkspaceName, Workspace: ref.Session.Workspace, StoreVersion: 2,
+			WorkspaceName: op.server.config.WorkspaceName, Workspace: ref.Session.Workspace, StoreVersion: op.runtime.services.protected.storeVersion,
 		}, func(_ context.Context, run func() error) error { return run() })
 		if err != nil {
 			return "", err
@@ -89,6 +89,9 @@ func (op *snajpagentWebDirect) Prepare(ctx context.Context, kind, attempt, capti
 	}
 	key := inputdelivery.ManagedKey{Kind: inputdelivery.ManagedDirect, Session: ref.Session,
 		Member: ref.Member, Conversation: ref.Incarnation, ExternalID: attempt}
+	if err := requireSnajpagentComposerKeyMiss(ctx, op.store, key); err != nil {
+		return "", err
+	}
 	row, err := op.store.Load(ctx, key)
 	selected := snajpagentDirectFiles{CaptionSHA256: planDigest(caption), IDs: slices.Clone(ids)}
 	claim := uploads.SendClaim{Attempt: attempt, Slug: ref.Session.Slug, Thread: snajpagentUploadThread(ref),
