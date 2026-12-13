@@ -1,0 +1,57 @@
+package web
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+
+	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+)
+
+const snajpagentSendFrontierHeader = "X-Workspace-Send-Frontier"
+
+type snajpagentFrontierSelection struct {
+	HostProvider, Provider, Model, Effort, ConfigDigest string
+	Selectable                                          bool
+}
+
+func snajpagentSendFrontier(key [32]byte, grant *snajpagentHistoryGrant, owner ownerlaunch.Owner, pinned snajpagentPinnedHistory,
+	selection snajpagentFrontierSelection, state sessionview.State) string {
+	snapshot := pinned.snapshot
+	bound := history.Watermark{Sequence: snapshot.Sequence, End: snapshot.End, SHA256: snapshot.SHA256}
+	identity := sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID}
+	mode := state.ManagedNewOffV1 && !selection.Selectable ||
+		state.ManagedNewSelectV1 && selection.Selectable
+	if snapshot.Owner != owner || snapshot.Directory.Inode == 0 || snapshot.Journal.Inode == 0 ||
+		snapshot.Directory == snapshot.Journal || bound != pinned.bound ||
+		!mode || !snajpagentDirectIdle(state, sessionview.DirectWatermark(bound), identity) ||
+		selection.Provider != string(providerconfig.Gateway) || !codexproviders.ValidID(selection.HostProvider) ||
+		selection.HostProvider == "openai" || !messageDigestPattern.MatchString(selection.ConfigDigest) ||
+		state.Provider != selection.Provider || state.Model != selection.Model || state.Effort != selection.Effort {
+		return ""
+	}
+	data, err := json.Marshal(struct {
+		Grant, Policy, Receipt, Epoch string
+		Scope                         SnajpagentReceiptScope
+		Owner                         ownerlaunch.Owner
+		Directory, Journal            ownerlaunch.JournalFileID
+		Bound                         history.Watermark
+		Selection                     snajpagentFrontierSelection
+	}{
+		Grant: grant.scope, Policy: grant.policyRevision, Receipt: grant.audience.receiptSHA256,
+		Epoch: grant.audience.deletionEpoch, Scope: grant.audience.receipt, Owner: owner,
+		Directory: snapshot.Directory, Journal: snapshot.Journal, Bound: bound, Selection: selection,
+	})
+	if err != nil {
+		return ""
+	}
+	mac := hmac.New(sha256.New, key[:])
+	_, _ = mac.Write([]byte("dev-workspace/snajpagent/send-frontier-v1\x00"))
+	_, _ = mac.Write(data)
+	return hex.EncodeToString(mac.Sum(nil))
+}

@@ -39,6 +39,11 @@ type SnajpagentNewServices struct {
 	// pair. It admits no action. The Web caller independently checks ingress
 	// and the installed audience under its transition lock.
 	CheckHistoryPair func(context.Context) error
+	// CheckStop admits a fresh protected Stop. CheckStopRecovery admits only
+	// reconciliation of an exact retained Stop slot. Both are installed Web
+	// checks and grant nothing to CLI or legacy callers.
+	CheckStop         func(context.Context) error
+	CheckStopRecovery func(context.Context) error
 	// GatewayTextV1 carries the installed declaration's text-only mode for
 	// the qualified audience and pair. Mutations require fresh admission.
 	GatewayTextV1 bool

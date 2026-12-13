@@ -46,21 +46,12 @@ func (s *Server) withSnajpagentDeliveryClaim(ctx context.Context, transition *os
 		!snajpagentNativeID.MatchString(claim.RequestID) || s.requireRegisteredWorkspace(ctx, transition) != nil {
 		return sessionlaunch.ErrHeld
 	}
-	targets, err := teamruntime.NewStore(scope.UserStateRoot, scope.Workspace)
-	if err != nil {
-		return sessionlaunch.ErrHeld
-	}
 	runtime, err := session.LockExistingRuntimeSharedContext(ctx, s.config.AuthorityDir, scope.Slug)
 	if err != nil {
 		return err
 	}
 	defer runtime.Close()
-	team, err := targets.LockOperationShared(ctx, scope.Slug)
-	if err != nil {
-		return err
-	}
-	defer team()
-	release, err := targets.LockConversation(ctx, scope.Slug, ref.Session.Incarnation+"/"+ref.Incarnation)
+	release, err := s.lockSnajpagentDeliveryDestination(ctx, ref)
 	if err != nil {
 		return err
 	}
@@ -113,6 +104,27 @@ func (s *Server) withSnajpagentDeliveryClaim(ctx context.Context, transition *os
 		return err
 	}
 	return publish(claim)
+}
+
+// The caller holds transition SH and the original slug runtime SH.
+func (s *Server) lockSnajpagentDeliveryDestination(ctx context.Context, ref agentbackend.ConversationRef) (func(), error) {
+	targets, err := teamruntime.NewStore(s.config.UserStateRoot, ref.Session.Workspace)
+	if err != nil {
+		return nil, sessionlaunch.ErrHeld
+	}
+	team, err := targets.LockOperationShared(ctx, ref.Session.Slug)
+	if err != nil {
+		return nil, err
+	}
+	conversation, err := targets.LockConversation(ctx, ref.Session.Slug, ref.Session.Incarnation+"/"+ref.Incarnation)
+	if err != nil {
+		team()
+		return nil, err
+	}
+	return func() {
+		conversation()
+		team()
+	}, nil
 }
 
 // The namespace writers create private directories. A missing component

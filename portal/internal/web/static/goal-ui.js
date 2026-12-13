@@ -14,10 +14,249 @@ export const validGoalSnapshot = value => Boolean(value && typeof value.threadId
 export const sameGoalIntent = (a, b) => a && b && ["threadId", "objective", "status", "tokenBudget", "createdAt"].every(key => a[key] === b[key]);
 const validObjective = value => value.trim() && Array.from(value.trim()).length <= 4000;
 
+const directoryStatuses = {...statusLabels, completed: statusLabels.complete, cancelled: "Cancelled", replaced: "Replaced"};
+const directoryFields = {objective: "Objective", blocker: "Blocker", wait_for: "Waiting for"};
+
+function mountGoalDirectory(document, get, isCurrent, directory) {
+  const strip = get("strip"), dialog = get("dialog"), closeButton = get("close");
+  if (typeof directory.goalPage !== "function") { strip.hidden = true; return; }
+  const title = get("title"), details = get("details"), status = get("status"), value = get("objective");
+  const element = (tag, text = "") => {
+    const node = document.createElement(tag);
+    node.textContent = text;
+    return node;
+  };
+  const button = text => {
+    const node = element("button", text);
+    node.type = "button";
+    node.className = "quiet";
+    return node;
+  };
+  const option = (id, text) => {
+    const node = element("option", text);
+    node.value = id;
+    return node;
+  };
+  const next = button("Next"), reload = button("Reload goals");
+  closeButton.before(next, reload);
+  Object.assign(closeButton.parentElement.style, {position: "sticky", bottom: "0", zIndex: "1", background: "var(--panel)"});
+  strip.textContent = title.textContent = "Goals";
+  title.tabIndex = -1;
+  for (const id of ["set", "edit-form", "management-hint", "idle-hint", "edit-cancel", "save", "edit", "pause", "resume", "clear"]) {
+    const node = get(id);
+    if (node) node.hidden = true;
+  }
+  const fields = typeof directory.goalField === "function" && typeof directory.canReadField === "function" ? element("div") : null;
+  const goal = fields && element("select"), field = fields && element("select"), showField = fields && button("Show field");
+  if (fields) {
+    const label = (name, control) => {
+      const node = element("label", name);
+      node.append(control);
+      return node;
+    };
+    field.append(...Object.entries(directoryFields).map(([id, name]) => option(id, name)));
+    fields.className = "stack";
+    value.tabIndex = 0;
+    fields.append(label("Goal", goal), label("Field", field), showField, value);
+    details.after(fields);
+  }
+
+  let page = null, pending = null, retired = false, reloadNeeded = false;
+  let fieldRetired = false, fieldFeedback = false;
+  const available = () => !retired && !document.hidden && isCurrent();
+  const feedback = (text, forField = false) => {
+    fieldFeedback = forField;
+    status.textContent = text;
+    status.hidden = !text;
+  };
+  function clearValue() {
+    value.textContent = "";
+    value.hidden = true;
+  }
+  function retireField(message = "") {
+    // The callback observes the original field grant. A new grant requires
+    // a new mount, even if the directory itself is still current.
+    fieldRetired = true;
+    if (pending?.selection) {
+      pending.controller.abort();
+      pending = null;
+    }
+    if (fields.contains(document.activeElement)) title.focus({preventScroll: true});
+    fields.hidden = true;
+    clearValue();
+    if (fieldFeedback || message) feedback(message, true);
+  }
+  function fieldAllowed() {
+    if (!fields || fieldRetired) return false;
+    if (directory.canReadField() === true) return true;
+    retireField();
+    return false;
+  }
+  function controls() {
+    const current = available();
+    strip.hidden = !current;
+    if (fields) {
+      fields.hidden = !current || !fieldAllowed() || !page?.goals.length;
+      goal.disabled = field.disabled = Boolean(pending && !pending.selection);
+      // Keep focus on the initiating button while the guarded read is busy.
+      showField.setAttribute("aria-disabled", String(Boolean(pending)));
+    }
+    next.hidden = page?.next == null;
+    next.disabled = reload.disabled = Boolean(pending);
+    reload.hidden = !reloadNeeded;
+  }
+  function showPage(result) {
+    page = result;
+    const rows = result?.goals ?? [];
+    details.replaceChildren(...rows.map(row => {
+      const pair = element("div"), id = element("dt", row.id);
+      id.className = "goal-text";
+      const description = element("dd");
+      description.append(element("div", row.locked ? `${directoryStatuses[row.status]} · Locked` : directoryStatuses[row.status]));
+      if (row.parent !== null) description.append(element("div", `Parent ${row.parent}`));
+      if (row.replacedBy !== null) description.append(element("div", `Replaced by ${row.replacedBy}`));
+      pair.append(id, description);
+      return pair;
+    }));
+    details.hidden = rows.length === 0;
+    if (fields) {
+      goal.replaceChildren(...rows.map(row => option(row.id, row.id)));
+      field.value = "objective";
+    }
+    clearValue();
+  }
+  function clear() {
+    pending?.controller.abort();
+    pending = null;
+    reloadNeeded = false;
+    showPage(null);
+    feedback("");
+    controls();
+  }
+  function close() {
+    clear();
+    if (dialog.open) dialog.close();
+  }
+  function refreshAccess() {
+    if (!available()) close();
+    else controls();
+  }
+  function invalidate() {
+    retired = true;
+    close();
+    document.removeEventListener("visibilitychange", refreshAccess);
+    document.defaultView?.removeEventListener("pagehide", close);
+  }
+
+  // The negotiated client validates structure and owns the read deadline.
+  // Keep the initiating page, cut and field attached to this dialog read.
+  async function read({cursor, selection} = {}) {
+    if (!dialog.open || !available() || pending) return;
+    if (selection && !fieldAllowed()) { controls(); return; }
+    const previous = page, controller = new AbortController(), request = {controller, selection};
+    const {signal} = controller;
+    pending = request;
+    reloadNeeded = false;
+    clearValue();
+    feedback(selection ? "Loading field…" : "Loading goals…", Boolean(selection));
+    controls();
+    if (signal.aborted) return;
+    const current = () => pending === request && dialog.open && page === previous && !signal.aborted &&
+      (!selection || goal.value === selection.id && field.value === selection.field);
+    try {
+      const result = selection ? await directory.goalField({...selection, signal}) : await directory.goalPage({cursor, signal});
+      if (!current()) return;
+      if (!available()) { close(); return; }
+      if (selection) {
+        if (!fieldAllowed()) { controls(); return; }
+        if (result.scope !== selection.scope || result.id !== selection.id || result.field !== selection.field) throw new Error();
+        feedback(result.value === null ? "No value." : "", true);
+        value.textContent = result.value ?? "";
+        value.hidden = result.value === null;
+      } else {
+        if (cursor !== undefined && (result.scope !== previous.scope || result.next === cursor)) {
+          throw Object.assign(new Error(), {code: "goal_stale"});
+        }
+        showPage(result);
+        feedback(result.goals.length ? "" : "No goals.");
+        dialog.scrollTop = 0;
+      }
+    } catch (error) {
+      if (!current()) return;
+      if (!available()) { close(); return; }
+      if (error.status === 404 && error.code === "conversation_scope_retired") { invalidate(); return; }
+      if (selection && !fieldAllowed()) { controls(); return; }
+      if (selection && error.status === 403) {
+        retireField("This goal field is unavailable.");
+        controls();
+      } else if (selection && error.status === 404 && error.code === "goal_missing") {
+        feedback("This goal is no longer available.", true);
+      } else {
+        showPage(null);
+        reloadNeeded = true;
+        feedback(error.code === "goal_stale" ? "The goal list changed." :
+          selection ? "This goal field is unavailable." : "Goal information is unavailable.");
+      }
+    } finally {
+      if (pending === request) {
+        pending = null;
+        controls();
+      }
+    }
+  }
+
+  strip.addEventListener("click", () => {
+    if (!available() || dialog.open) return;
+    clear();
+    dialog.showModal();
+    title.focus();
+    void read();
+  });
+  next.addEventListener("click", () => {
+    if (page?.next == null || pending || !available()) return;
+    title.focus();
+    void read({cursor: page.next});
+  });
+  reload.addEventListener("click", () => {
+    if (!reloadNeeded || pending || !available()) return;
+    title.focus();
+    void read();
+  });
+  if (fields) {
+    const selectionChanged = () => {
+      if (pending && !pending.selection) return;
+      pending?.controller.abort();
+      pending = null;
+      clearValue();
+      feedback("");
+      controls();
+    };
+    goal.addEventListener("change", selectionChanged);
+    field.addEventListener("change", selectionChanged);
+    showField.addEventListener("click", () => {
+      if (page?.goals.some(row => row.id === goal.value) && Object.hasOwn(directoryFields, field.value)) {
+        void read({selection: {scope: page.scope, id: goal.value, field: field.value}});
+      }
+    });
+  }
+  closeButton.addEventListener("click", close);
+  dialog.addEventListener("cancel", clear);
+  dialog.addEventListener("close", () => {
+    if (dialog.open) return;
+    clear();
+    if (available()) strip.focus();
+  });
+  document.addEventListener("visibilitychange", refreshAccess);
+  document.defaultView?.addEventListener("pagehide", close);
+  clear();
+  return {refreshAccess, invalidate};
+}
+
 // Conversation sync owns background reads and cancellation. User actions use
 // the scoped callbacks; the view has no timer or native continuation loop.
-export function mountGoalView({document, isCurrent, canWrite = () => false, readGoal, writeGoal, onSettled = () => {}, confirm = () => false, reload = () => globalThis.location.reload()}) {
+export function mountGoalView({document, isCurrent, directory, canWrite = () => false, readGoal, writeGoal, onSettled = () => {}, confirm = () => false, reload = () => globalThis.location.reload()}) {
   const get = id => document.getElementById(`goal-${id}`);
+  if (directory) return mountGoalDirectory(document, get, isCurrent, directory);
   const strip = get("strip"), dialog = get("dialog"), set = get("set");
   const form = get("edit-form"), draft = get("draft"), budget = get("budget-draft");
   const budgetMode = get("budget-mode");

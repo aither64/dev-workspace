@@ -232,6 +232,9 @@ func runSnajpagentManagedProvision(ctx context.Context, args []string, input io.
 		return err
 	}
 	scope := inputdelivery.ManagedProvisionScope{WorkspaceName: serve.workspaceName, Workspace: serve.workspace}
+	if expected.Schema == snajpagentGatewayTurnsSchema {
+		scope.StoreVersion = 2
+	}
 	portalDirectory := userstate.WorkspaceDirectory(serve.userStateRoot, "portal", serve.workspace)
 	var store *inputdelivery.ManagedStore
 	if options.phase == "create" {

@@ -1,12 +1,19 @@
 package web
 
 import (
+	"bufio"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync/atomic"
@@ -16,6 +23,8 @@ import (
 	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
+	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
@@ -38,6 +47,35 @@ func newSnajpagentDirectFixture(t *testing.T) snajpagentDirectFixture {
 		Recipient: f.claim.Recipient, BrowserID: row.Key.ExternalID, Text: row.Intent.Wire,
 		Selection: row.Intent.Selection, Frontier: sessionview.DirectWatermark(row.Intent.Frontier),
 	}}
+}
+
+func provisionSnajpagentDirectFixture(ctx context.Context, s *Server) (err error) {
+	config := s.config
+	transition, release, err := s.acquireTransitionContext(ctx, unix.LOCK_EX)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if err := os.MkdirAll(filepath.Dir(inputdelivery.ManagedProvisionPath(config.UserStateRoot, config.Workspace)), 0700); err != nil {
+		return err
+	}
+	scope := inputdelivery.ManagedProvisionScope{WorkspaceName: config.WorkspaceName, Workspace: config.Workspace, StoreVersion: 2}
+	store, err := inputdelivery.ProvisionManaged(ctx, config.UserStateRoot, scope,
+		func(ctx context.Context, run func() error) error {
+			if err := s.requireRegisteredWorkspace(ctx, transition); err != nil {
+				return err
+			}
+			return run()
+		}, func(ctx context.Context, current inputdelivery.ManagedProvisionScope) error {
+			if current != scope {
+				return sessionlaunch.ErrHeld
+			}
+			return ctx.Err()
+		})
+	if err != nil {
+		return err
+	}
+	return store.Close(context.WithoutCancel(ctx))
 }
 
 func (f snajpagentDirectFixture) key() inputdelivery.ManagedKey {
@@ -234,15 +272,22 @@ func (f snajpagentDirectFixture) allowSend(w *initialInputWirePeer) error {
 }
 
 func (f snajpagentDirectFixture) submit() initialInputFrame {
-	return initialInputFrame{"type": sessionview.DirectSubmitCapability, "id": f.claim.RequestID, "generation": directFixtureGeneration,
+	frame := initialInputFrame{"type": sessionview.DirectSubmitCapability, "id": f.claim.RequestID, "generation": directFixtureGeneration,
 		"session": f.claim.Owner.SessionID, "instance": f.claim.Owner.InstanceID,
 		"watermark": initialInputFrame{"seq": f.intent.Frontier.Sequence, "end": f.intent.Frontier.End, "sha256": f.intent.Frontier.SHA256}, "text": f.intent.Text}
+	if f.intent.ProtectedDirectRevision != "" {
+		frame["protected_direct_revision"] = f.intent.ProtectedDirectRevision
+	}
+	return frame
 }
 
 func (f snajpagentDirectFixture) reply(status sessionview.ReceiptStatus, seq uint64, event string) initialInputFrame {
 	frame := initialInputFrame{"type": "result", "id": f.claim.RequestID, "status": status, "operation": sessionview.DirectSubmitCapability,
 		"expected": initialInputFrame{"session": f.claim.Owner.SessionID, "instance": f.claim.Owner.InstanceID,
 			"generation": directFixtureGeneration, "watermark": f.intent.Frontier, "text_sha256": inputdelivery.ManagedTextSHA256(f.intent.Text)}}
+	if f.intent.ProtectedDirectRevision != "" {
+		frame["expected"].(initialInputFrame)["protected_direct_revision"] = f.intent.ProtectedDirectRevision
+	}
 	if status != sessionview.Pending {
 		frame["seq"], frame["event"], frame["draft_cleared"] = seq, event, 0
 	}
@@ -613,7 +658,7 @@ func TestSnajpagentDirectAdmissionAndCASLosersDoNotSend(t *testing.T) {
 						if err != nil {
 							return state, err
 						}
-						d := snajpagentDirectDelivery{intent: f.intent, key: f.key(), access: access, admission: proof, store: store}
+						d := snajpagentDirectDelivery{intent: f.intent, key: f.key(), access: access, admission: proof, store: store, checkRead: context.Context.Err}
 						return state, d.save(ctx, nil, d.reservation(issue.RequestID, directFixtureGeneration))
 					case "lost-issuance":
 						row, err := store.Load(ctx, f.key())
@@ -622,7 +667,7 @@ func TestSnajpagentDirectAdmissionAndCASLosersDoNotSend(t *testing.T) {
 						}
 						next := row
 						next.InputIssued = true
-						d := snajpagentDirectDelivery{key: f.key(), store: store}
+						d := snajpagentDirectDelivery{key: f.key(), store: store, checkRead: context.Context.Err}
 						return state, d.save(ctx, &row, next)
 					}
 					return state, nil
@@ -896,7 +941,7 @@ func checkSnajpagentDirectLateKey(t *testing.T, unreadable, v2 bool) {
 		if err != nil {
 			return err
 		}
-		d := snajpagentDirectDelivery{intent: f.intent, key: f.key(), access: access, admission: proof, store: store}
+		d := snajpagentDirectDelivery{intent: f.intent, key: f.key(), access: access, admission: proof, store: store, checkRead: context.Context.Err}
 		winner := d.reservation(f.claim.RequestID, directFixtureGeneration)
 		if err := d.save(ctx, nil, winner); err != nil {
 			return err
@@ -1045,5 +1090,954 @@ func TestSnajpagentDirectRetainsReceiptAfterSendWithdrawal(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+type protectedDirectHTTPFixture struct {
+	*privateProtectedPagingFixture
+	native      snajpagentDirectNative
+	activeAtPin atomic.Bool
+	connects    atomic.Int32
+	pins        atomic.Int32
+	peer        func(*initialInputWirePeer) error
+	done        <-chan error
+}
+
+func newProtectedDirectHTTPFixture(t *testing.T, provisioned bool) *protectedDirectHTTPFixture {
+	t.Helper()
+	f := &protectedDirectHTTPFixture{privateProtectedPagingFixture: newPrivateProtectedPagingFixture(t, "")}
+	f.send.Store(true)
+	f.native.pin = func(ctx context.Context, dotdir, executable string, owner ownerlaunch.Owner, group string) (snajpagentDirectPin, error) {
+		f.pins.Add(1)
+		if f.activeAtPin.Load() {
+			// A CLI turn began after Newest. The passive production pin
+			// reports a custody error before it returns any snapshot.
+			return snajpagentDirectPin{}, errors.New("native journal custody is unavailable")
+		}
+		pinned, err := f.config.SnajpagentHistory.protected.open(ctx, nil, snajpagentProtectedSourceRequest{
+			dotdir: dotdir, executable: executable, cgroup: group, owner: owner, ref: f.audience.handle.Conversation,
+			policyRevision: f.grant.policyRevision, initialID: f.initialID, initialSequence: f.initialSeq, paging: true,
+		})
+		if err != nil {
+			return snajpagentDirectPin{}, err
+		}
+		state, err := pinned.observe(ctx)
+		if err != nil {
+			pinned.close()
+			return snajpagentDirectPin{}, err
+		}
+		return snajpagentDirectPin{snapshot: pinned.snapshot, initial: state, observe: pinned.observe, close: pinned.close}, nil
+	}
+	f.native.connect = func(ctx context.Context, dotdir, executable string, owner ownerlaunch.Owner, group string) (*sessionview.Client, func(context.Context) error, error) {
+		f.connects.Add(1)
+		if f.peer == nil || owner != f.host.owner || executable != filepath.Join(f.config.PackageRoot, "bin", "snajpagent") ||
+			!strings.HasPrefix(group, "/system.slice/workspace-snajpagent-session@") ||
+			filepath.Base(dotdir) != "dotdir" {
+			return nil, nil, errors.New("unexpected direct owner connection")
+		}
+		id := sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID}
+		peer := f.peer
+		socket, done := startSnajpagentInitialInputPeer(t, func(w *initialInputWirePeer) error {
+			features := []string{"observe", "control", "receipts", sessionview.DirectSubmitCapability}
+			if f.selected.Load() {
+				features = append(features, sessionview.SelectPrimaryCapability)
+			}
+			if err := w.exchange(initialInputFrame{"type": "hello", "version": 1}, initialInputFrame{
+				"type": "capabilities", "version": 1, "session": id.SessionID, "instance": id.InstanceID,
+				"features": features,
+			}); err != nil {
+				return err
+			}
+			if f.selected.Load() {
+				bound := f.directFixture(directHTTPText).intent.Frontier
+				revision := strings.Repeat("d", 64)
+				if err := w.reply(initialInputFrame{"type": "state", "state": initialInputFrame{
+					"seq": bound.Sequence, "end": bound.End, "schema": 4, "sha256": bound.SHA256, "active": false,
+					"provider": "codex-lb", "model": "gpt-6", "effort": "high", "service_tier": "",
+					"settings_revision": revision, "managed_new_select_v1": 1, "protected_direct_revision": revision,
+				}}); err != nil {
+					return err
+				}
+			}
+			return peer(w)
+		})
+		f.done = done
+		client, err := sessionview.Dial(ctx, socket, id)
+		return client, func(ctx context.Context) error { return ctx.Err() }, err
+	}
+	f.config.SnajpagentHistory.protected.direct = &f.native
+	f.config.SnajpagentHistory.protected.lookupSend = true
+	f.reopenDirect(t)
+	if provisioned {
+		if err := provisionSnajpagentDirectFixture(t.Context(), f.server); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return f
+}
+
+func (f *protectedDirectHTTPFixture) reopenDirect(t *testing.T) {
+	f.openMounted(t, func(ctx context.Context) error {
+		if !f.pair.Load() {
+			return sessionlaunch.ErrHeld
+		}
+		return ctx.Err()
+	}, func(ctx context.Context) error { return ctx.Err() })
+}
+
+func (f *protectedDirectHTTPFixture) withStore(t *testing.T, run func(*inputdelivery.ManagedStore) error) {
+	t.Helper()
+	transition, release, err := f.server.acquireTransitionContext(t.Context(), unix.LOCK_SH)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	_ = transition
+	scope := inputdelivery.ManagedProvisionScope{
+		WorkspaceName: f.config.WorkspaceName, Workspace: f.config.Workspace, StoreVersion: 2,
+	}
+	store, err := inputdelivery.OpenProvisionedManaged(t.Context(), f.config.UserStateRoot, scope,
+		func(_ context.Context, call func() error) error { return call() })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := store.Close(context.WithoutCancel(t.Context())); err != nil {
+			t.Error(err)
+		}
+	}()
+	if err := run(store); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Use the installed constructor and startup slot. Replace only the endpoint
+// ports after startup so the retained Ready and store are real fixture state.
+func (f *protectedDirectHTTPFixture) reopenPaired(t *testing.T, mode GatewayTurnsMode) {
+	t.Helper()
+	f.server.Close()
+	config := f.config
+	fixture := config.SnajpagentHistory
+	config.SnajpagentHistory = nil
+	config.SnajpagentNew = &SnajpagentNewServices{
+		HostStateRoot:    fixture.HostStateRoot,
+		HostHelper:       "/nix/store/" + strings.Repeat("a", 32) + "-fixture/bin/workspace-snajpagent-host",
+		GatewayProvider:  "fixture-gateway",
+		GatewayTurns:     mode,
+		CheckHistoryPair: fixture.protected.checkPair,
+		CheckAuthority: func(ctx context.Context) error {
+			f.sendChecks.Add(1)
+			if !f.send.Load() {
+				return sessionlaunch.ErrHeld
+			}
+			return ctx.Err()
+		},
+	}
+	cold := 0
+	config.CheckSnajpagentColdAdmission = func(ctx context.Context, transition *os.File) error {
+		cold++
+		if !sameSnajpagentHistoryLock(transition, config.TransitionLock) ||
+			config.CheckWorkspaceRegistration(ctx, config.WorkspaceName, config.Workspace) != nil {
+			return sessionlaunch.ErrHeld
+		}
+		store, err := inputdelivery.OpenProvisionedManaged(ctx, config.UserStateRoot, inputdelivery.ManagedProvisionScope{
+			WorkspaceName: config.WorkspaceName, Workspace: config.Workspace, StoreVersion: 2,
+		}, func(_ context.Context, run func() error) error { return run() })
+		if err != nil {
+			return err
+		}
+		return store.Close(context.WithoutCancel(ctx))
+	}
+	s, err := New(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+	issuer := s.snajpagentHistoryIssuer()
+	if cold != 1 || issuer == nil || !s.snajpagentProtectedDirect() ||
+		(issuer.services.protected.admitSend != nil) != (mode == GatewayTurnsWrite) {
+		t.Fatal("paired services did not enter through cold admission and the installed constructor")
+	}
+	issuer.services.protected.host = f.host
+	issuer.services.protected.open = fixture.protected.open
+	issuer.services.protected.direct = &f.native
+	f.server = s
+	f.grant = nil
+}
+
+type protectedDirectHTTPResponse struct{ *protectedHistoryResponse }
+
+func (*protectedDirectHTTPResponse) SetReadDeadline(time.Time) error { return nil }
+
+func (f *protectedDirectHTTPFixture) directLanding(t *testing.T) string {
+	t.Helper()
+	w := f.mountedRequest(t, "/"+f.audience.receipt.Slug+"/", "", nil)
+	f.grant, _ = f.server.snajpagentHistory.observedHistoryGrant(f.audience.receipt)
+	if w.Code != http.StatusOK || f.grant == nil || !strings.Contains(w.Body.String(), `id="message-form"`) ||
+		strings.Contains(w.Body.String(), `id="message-queue"`) || w.flushes != 1 {
+		t.Fatalf("private direct landing did not offer just the shared form: status %d", w.Code)
+	}
+	return f.grant.scope
+}
+
+func (f *protectedDirectHTTPFixture) post(t *testing.T, scope, frontier, body string, edit func(*http.Request), before func()) (response *protectedHistoryResponse) {
+	t.Helper()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost,
+		f.config.BaseURL+"/codex/conversations/"+f.audience.receipt.Slug+"/message", strings.NewReader(body))
+	req.Header.Set("Origin", f.config.BaseURL)
+	req.Header.Set(snajpagentConversationScopeHeader, scope)
+	req.Header.Set(snajpagentSendFrontierHeader, frontier)
+	if edit != nil {
+		edit(req)
+	}
+	response = &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder(), before: before}
+	defer func() {
+		if caught := recover(); caught != nil && caught != http.ErrAbortHandler {
+			panic(caught)
+		}
+	}()
+	f.server.Handler().ServeHTTP(&protectedDirectHTTPResponse{response}, req)
+	return response
+}
+
+func (f *protectedDirectHTTPFixture) newestFrontier(t *testing.T, scope string) string {
+	t.Helper()
+	w := f.mountedRequest(t, f.path, scope, nil)
+	frontier := w.Header().Get(snajpagentSendFrontierHeader)
+	if w.Code != http.StatusOK || !messageDigestPattern.MatchString(frontier) {
+		t.Fatalf("no admitted frontier: status=%d", w.Code)
+	}
+	return frontier
+}
+
+func (f *protectedDirectHTTPFixture) directFixture(text string) snajpagentDirectFixture {
+	bound := history.Watermark{Sequence: f.initialSeq + 17, End: 4096, SHA256: snajpagentHistoryTestDigest}
+	if f.checkpoint.Load() {
+		bound = history.Watermark{Sequence: bound.Sequence + 1, End: 4160, SHA256: strings.Repeat("c", 64)}
+	}
+	claim := snajpagentDeliveryClaim{Recipient: f.audience.handle.Conversation, Owner: f.host.owner}
+	intent := snajpagentDirectIntent{Text: text, Frontier: sessionview.DirectWatermark(bound)}
+	if f.selected.Load() {
+		intent.ProtectedDirectRevision = strings.Repeat("d", 64)
+	}
+	return snajpagentDirectFixture{deliveryClaimFixture: deliveryClaimFixture{server: f.server, claim: claim}, intent: intent}
+}
+
+func TestSnajpagentProtectedSelectedDirectHTTPRecovery(t *testing.T) {
+	f := newProtectedDirectHTTPFixture(t, true)
+	f.selected.Store(true)
+	scope := f.directLanding(t)
+	if got := f.mountedRequest(t, f.path, scope, nil).Header().Get(snajpagentSendFrontierHeader); got != "" {
+		t.Fatalf("selectable owner without its launch binding received a frontier: %q", got)
+	}
+	f.server.snajpagentHistory.services.protected.selectedDirectBound = true
+	frontier := f.newestFrontier(t, scope)
+	wire := f.directFixture(directHTTPText)
+	var directID string
+	f.peer = func(w *initialInputWirePeer) error {
+		proved, err := wire.acceptWebSubmit(w)
+		directID = proved.claim.RequestID
+		return err
+	}
+	response := f.post(t, scope, frontier, directHTTPBody(false), nil, nil)
+	if f.done == nil {
+		t.Fatalf("guarded Send did not reach its owner: %d %s (pins %d, connects %d, observations %d, checks %d)",
+			response.Code, response.Body, f.pins.Load(), f.connects.Load(), f.observations.Load(), f.sendChecks.Load())
+	}
+	awaitInitialInputPeer(t, f.done)
+	if response.Code != http.StatusConflict || directID == "" || f.pins.Load() != 1 || f.connects.Load() != 1 {
+		t.Fatalf("guarded Send did not retain its lost result: %d %s", response.Code, response.Body)
+	}
+
+	// Passive recovery keeps the original guard by value and does not need a
+	// current offer or another journal pin.
+	f.selected.Store(false)
+	wire.claim.RequestID = directID
+	f.peer = func(w *initialInputWirePeer) error {
+		if err := w.exchange(initialInputFrame{"type": "receipt", "id": directID},
+			wire.reply(sessionview.Committed, wire.intent.Frontier.Sequence+1, "input_received")); err != nil {
+			return err
+		}
+		return w.closed()
+	}
+	response = f.post(t, scope, frontier, directHTTPBody(true), nil, nil)
+	awaitInitialInputPeer(t, f.done)
+	if response.Code != http.StatusAccepted || f.pins.Load() != 1 || f.connects.Load() != 2 {
+		t.Fatalf("guarded passive recovery = %d %s, pins %d, connections %d",
+			response.Code, response.Body, f.pins.Load(), f.connects.Load())
+	}
+}
+
+func (f snajpagentDirectFixture) acceptWebSubmit(w *initialInputWirePeer) (snajpagentDirectFixture, error) {
+	if err := f.bindWire(w); err != nil {
+		return f, err
+	}
+	frame, err := w.read()
+	if err != nil {
+		return f, err
+	}
+	id, _ := frame["id"].(string)
+	if len(frame) != 2 || frame["type"] != "receipt" || !snajpagentNativeID.MatchString(id) {
+		return f, fmt.Errorf("unexpected first direct check: %#v", frame)
+	}
+	f.claim.RequestID = id
+	if err := w.reply(initialInputFrame{"type": "result", "id": id, "status": "unknown"}); err != nil {
+		return f, err
+	}
+	for i := 0; i < 2; i++ {
+		if err := f.lookupMiss(w); err != nil {
+			return f, err
+		}
+	}
+	return f, w.expect(f.submit())
+}
+
+const directHTTPBrowserID = "11111111-1111-4111-8111-111111111111"
+const directHTTPText = "Direct fixture message."
+
+func directHTTPBody(retry bool) string {
+	return directHTTPMessage(directHTTPBrowserID, directHTTPText, retry)
+}
+
+func directHTTPMessage(id, message string, retry bool) string {
+	body, _ := json.Marshal(map[string]any{
+		"clientUserMessageId": id, "message": message, "retry": retry,
+	})
+	return string(body)
+}
+
+func TestSnajpagentProtectedDirectHTTPFreshNoEffect(t *testing.T) {
+	for _, mode := range []string{"active before pin", "command", "NUL", "action lost at pin", "read lost at pin", "request canceled at pin"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newProtectedDirectHTTPFixture(t, true)
+			scope := f.directLanding(t)
+			frontier := f.newestFrontier(t, scope)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			message, pins := directHTTPText, int32(1)
+			want, code := http.StatusServiceUnavailable, "message_not_sent"
+			switch mode {
+			case "command":
+				message, pins = "\u0085 \t/retry", 0
+			case "NUL":
+				message, pins = "message\x00tail", 0
+			default:
+				f.activeAtPin.Store(true)
+			}
+			if mode == "action lost at pin" || mode == "read lost at pin" || mode == "request canceled at pin" {
+				want, code = http.StatusConflict, "message_delivery_unknown"
+				pin := f.native.pin
+				f.native.pin = func(ctx context.Context, dotdir, executable string, owner ownerlaunch.Owner, group string) (snajpagentDirectPin, error) {
+					switch mode {
+					case "action lost at pin":
+						f.send.Store(false)
+					case "read lost at pin":
+						f.pair.Store(false)
+					default:
+						cancel()
+					}
+					return pin(ctx, dotdir, executable, owner, group)
+				}
+			}
+			w := f.post(t, scope, frontier, directHTTPMessage(directHTTPBrowserID, message, false), func(r *http.Request) {
+				*r = *r.WithContext(ctx)
+			}, nil)
+			if mode == "request canceled at pin" {
+				if w.Body.Len() != 0 || w.deadline.IsZero() || w.deadline.After(time.Now()) ||
+					f.pins.Load() != pins || f.connects.Load() != 0 {
+					t.Fatalf("canceled direct result was not bounded: status=%d body=%q deadline=%v pins=%d connections=%d",
+						w.Code, w.Body.String(), w.deadline, f.pins.Load(), f.connects.Load())
+				}
+				return
+			}
+			if w.Code != want || !strings.Contains(w.Body.String(), code) ||
+				f.pins.Load() != pins || f.connects.Load() != 0 || (want == http.StatusServiceUnavailable && w.flushes != 1) {
+				t.Fatalf("direct result = %d (%s), pins %d, connections %d, flushes %d",
+					w.Code, w.Body, f.pins.Load(), f.connects.Load(), w.flushes)
+			}
+			wire := f.directFixture(message)
+			f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+				key := wire.key()
+				key.ExternalID = directHTTPBrowserID
+				_, err := store.Load(t.Context(), key)
+				if !errors.Is(err, inputdelivery.ErrNotFound) {
+					return fmt.Errorf("fresh refusal left a row: %v", err)
+				}
+				return nil
+			})
+			if mode == "read lost at pin" {
+				w = f.post(t, scope, frontier, directHTTPMessage(directHTTPBrowserID, message, true), nil, nil)
+				if w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), "conversation is unavailable") {
+					t.Fatalf("withdrawn read scope survived the refusal: %d %s", w.Code, w.Body)
+				}
+				return
+			}
+			w = f.post(t, scope, frontier, directHTTPMessage(directHTTPBrowserID, message, true), nil, nil)
+			if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "message_delivery_unknown") ||
+				f.pins.Load() != pins || f.connects.Load() != 0 {
+				t.Fatalf("retry miss claimed more than absence: %d %s", w.Code, w.Body)
+			}
+			if mode != "active before pin" && mode != "command" {
+				return
+			}
+			f.activeAtPin.Store(false)
+			const escaped = "//retry"
+			wire = f.directFixture(escaped)
+			f.peer = func(w *initialInputWirePeer) error {
+				proved, err := wire.acceptWebSubmit(w)
+				if err != nil {
+					return err
+				}
+				if err := w.reply(proved.reply(sessionview.Committed, wire.intent.Frontier.Sequence+1, "input_received")); err != nil {
+					return err
+				}
+				return w.closed()
+			}
+			w = f.post(t, scope, f.newestFrontier(t, scope),
+				directHTTPMessage("22222222-2222-4222-8222-222222222222", "\t "+escaped+"\u0085", false), nil, nil)
+			awaitInitialInputPeer(t, f.done)
+			if w.Code != http.StatusAccepted || f.pins.Load() != pins+1 || f.connects.Load() != 1 {
+				t.Fatalf("deliberate Send did not keep the double slash: %d %s", w.Code, w.Body)
+			}
+		})
+	}
+}
+
+func TestSnajpagentProtectedDirectHTTPReceipts(t *testing.T) {
+	for _, mode := range []string{"committed", "refused", "lost reply", "pending", "send withdrawn", "read withdrawn", "browser canceled"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newProtectedDirectHTTPFixture(t, true)
+			scope := f.directLanding(t)
+			frontier := f.newestFrontier(t, scope)
+			wire := f.directFixture(directHTTPText)
+			terminal, sequence, event := sessionview.Committed, wire.intent.Frontier.Sequence+1, "input_received"
+			want := http.StatusAccepted
+			controlCtx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if mode == "refused" {
+				want, terminal, sequence, event = http.StatusServiceUnavailable, sessionview.Rejected, 0, "stale direct input frontier"
+			} else if mode != "committed" {
+				want = http.StatusConflict
+				if mode == "pending" {
+					terminal, sequence, event = sessionview.Pending, 0, ""
+				}
+			}
+			f.peer = func(w *initialInputWirePeer) error {
+				proved, err := wire.acceptWebSubmit(w)
+				if err != nil {
+					return err
+				}
+				wire.claim.RequestID = proved.claim.RequestID
+				switch mode {
+				case "lost reply":
+					return nil
+				case "send withdrawn":
+					f.send.Store(false)
+				case "read withdrawn":
+					f.pair.Store(false)
+				case "browser canceled":
+					cancel()
+					return nil
+				}
+				if err := w.reply(proved.reply(terminal, sequence, event)); err != nil {
+					return err
+				}
+				if mode == "pending" {
+					return nil
+				}
+				return w.closed()
+			}
+			before := false
+			w := f.post(t, scope, frontier, directHTTPBody(false), func(r *http.Request) {
+				*r = *r.WithContext(controlCtx)
+			}, func() {
+				before = true
+				if want == http.StatusConflict {
+					return
+				}
+				if _, unlock, err := f.server.acquireTransition(unix.LOCK_EX | unix.LOCK_NB); err == nil {
+					unlock()
+					t.Error("transition released before the direct result")
+				}
+				if lock, err := session.LockRuntimeExclusive(f.config.AuthorityDir, f.audience.receipt.Slug); err == nil {
+					_ = lock.Close()
+					t.Error("destination runtime released before the direct result")
+				}
+				if f.server.snajpagentHistory.publication.TryLock() {
+					f.server.snajpagentHistory.publication.Unlock()
+					t.Error("grant publication released before the direct result")
+				}
+			})
+			if f.done != nil {
+				awaitInitialInputPeer(t, f.done)
+			}
+			if mode == "browser canceled" {
+				if before || w.Body.Len() != 0 || w.deadline.IsZero() || w.deadline.After(time.Now()) ||
+					f.pins.Load() != 1 || f.connects.Load() != 1 {
+					t.Fatalf("canceled direct result was not bounded: status=%d body=%q deadline=%v pins=%d connections=%d",
+						w.Code, w.Body.String(), w.deadline, f.pins.Load(), f.connects.Load())
+				}
+				return
+			}
+			if !before || w.Code != want || f.pins.Load() != 1 || f.connects.Load() != 1 {
+				t.Fatalf("direct result = %d (%s), pins %d, connections %d", w.Code, w.Body, f.pins.Load(), f.connects.Load())
+			}
+			if want == http.StatusConflict && (!strings.Contains(w.Body.String(), "message_delivery_unknown") ||
+				strings.Contains(w.Body.String(), directHTTPText) || strings.Contains(w.Body.String(), "turnId")) {
+				t.Fatalf("withheld result leaked a receipt: %s", w.Body)
+			}
+			if want == http.StatusAccepted && !strings.Contains(w.Body.String(), `"clientUserMessageId":"`+directHTTPBrowserID+`"`) {
+				t.Fatalf("accepted result omitted the browser receipt: %s", w.Body)
+			}
+
+			freshConnections := int32(1)
+			if mode == "committed" {
+				f.peer = func(w *initialInputWirePeer) error {
+					if err := w.exchange(initialInputFrame{"type": "receipt", "id": wire.claim.RequestID}, wire.reply(terminal, sequence, event)); err != nil {
+						return err
+					}
+					return w.closed()
+				}
+				w = f.post(t, scope, frontier, directHTTPBody(false), nil, nil)
+				awaitInitialInputPeer(t, f.done)
+				if w.Code != http.StatusAccepted || f.pins.Load() != 1 || f.connects.Load() != 2 {
+					t.Fatalf("same-key Sender did not recover passively: %d %s", w.Code, w.Body)
+				}
+				freshConnections++
+			}
+			f.send.Store(false)
+			f.pair.Store(true)
+			f.reopenDirect(t)
+			newScope := f.directLanding(t)
+			if newScope == scope {
+				t.Fatal("cold landing reused the browser grant")
+			}
+			freshBody := strings.Replace(directHTTPBody(false), directHTTPBrowserID, "22222222-2222-4222-8222-222222222222", 1)
+			w = f.post(t, newScope, frontier, freshBody, nil, nil)
+			if w.Code != http.StatusForbidden || f.pins.Load() != 1 || f.connects.Load() != freshConnections {
+				t.Fatalf("action-off fresh Send entered native work: %d %s", w.Code, w.Body)
+			}
+			oldGrant := f.post(t, scope, frontier, directHTTPBody(true), nil, nil)
+			if oldGrant.Code != http.StatusNotFound || !strings.Contains(oldGrant.Body.String(), "conversation_scope_retired") ||
+				f.connects.Load() != freshConnections {
+				t.Fatalf("cold lookup accepted replaced grant: %d %s", oldGrant.Code, oldGrant.Body)
+			}
+			f.peer = func(w *initialInputWirePeer) error {
+				if err := w.exchange(initialInputFrame{"type": "receipt", "id": wire.claim.RequestID}, wire.reply(terminal, sequence, event)); err != nil {
+					return err
+				}
+				return w.closed()
+			}
+			bad := f.post(t, newScope, frontier, strings.Replace(directHTTPBody(true), directHTTPText, "changed", 1), nil, nil)
+			if bad.Code != http.StatusConflict || f.connects.Load() != freshConnections {
+				t.Fatalf("changed body reached native lookup: %d %s", bad.Code, bad.Body)
+			}
+			bad = f.post(t, newScope, strings.Repeat("a", 64), directHTTPBody(true), nil, nil)
+			if bad.Code != http.StatusConflict || f.connects.Load() != freshConnections {
+				t.Fatalf("changed selection reached native lookup: %d %s", bad.Code, bad.Body)
+			}
+			w = f.post(t, newScope, frontier, directHTTPBody(true), nil, nil)
+			awaitInitialInputPeer(t, f.done)
+			want = http.StatusAccepted
+			if terminal == sessionview.Rejected {
+				want = http.StatusServiceUnavailable
+			} else if terminal == sessionview.Pending {
+				want = http.StatusConflict
+				if !strings.Contains(w.Body.String(), "message_pending") || !strings.Contains(w.Body.String(), `"delivery":""`) {
+					t.Fatalf("passive Pending result lost its typed contract: %s", w.Body)
+				}
+			}
+			if w.Code != want || w.flushes != 1 || f.pins.Load() != 1 || f.connects.Load() != freshConnections+1 {
+				t.Fatalf("cold lookup = %d (%s), pins %d, connections %d", w.Code, w.Body, f.pins.Load(), f.connects.Load())
+			}
+		})
+	}
+}
+
+func TestSnajpagentProtectedDirectHTTPRefusesBeforeEffect(t *testing.T) {
+	f := newProtectedDirectHTTPFixture(t, false)
+	scope := f.directLanding(t)
+	frontier := f.newestFrontier(t, scope)
+	w := f.post(t, scope, frontier, directHTTPBody(false), nil, nil)
+	_, provisionErr := os.Stat(inputdelivery.ManagedProvisionPath(f.config.UserStateRoot, f.config.Workspace))
+	if w.Code != http.StatusConflict || !errors.Is(provisionErr, os.ErrNotExist) || f.pins.Load() != 0 || f.connects.Load() != 0 {
+		t.Fatalf("unprovisioned Send affected the store or worker: %d %s, %v", w.Code, w.Body, provisionErr)
+	}
+	if err := provisionSnajpagentDirectFixture(t.Context(), f.server); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, body string
+		edit       func(*http.Request)
+	}{
+		{"wrong host", directHTTPBody(false), func(r *http.Request) { r.Host = "workspace-alias.example.test" }},
+		{"origin alias", directHTTPBody(false), func(r *http.Request) { r.Header.Set("Origin", "https://workspace-alias.example.test") }},
+		{"duplicate origin", directHTTPBody(false), func(r *http.Request) { r.Header.Add("Origin", f.config.BaseURL) }},
+		{"scope absent", directHTTPBody(false), func(r *http.Request) { r.Header.Del(snajpagentConversationScopeHeader) }},
+		{"extra query", directHTTPBody(false), func(r *http.Request) { r.URL.RawQuery = "member=lead" }},
+		{"duplicate frontier", directHTTPBody(false), func(r *http.Request) { r.Header.Add(snajpagentSendFrontierHeader, frontier) }},
+		{"oversized body", strings.Repeat("x", session.MaxJSONRequestBodyBytes+1), nil},
+		{"attachment", strings.TrimSuffix(directHTTPBody(false), "}") + `,"attachmentIds":["a"]}`, nil},
+		{"retry delivery", strings.TrimSuffix(directHTTPBody(true), "}") + `,"delivery":"steer"}`, nil},
+		{"retry miss", directHTTPBody(true), nil},
+		{"invalid JSON", directHTTPBody(false) + "null", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := f.post(t, scope, frontier, tc.body, tc.edit, nil)
+			if w.Code < 400 || f.pins.Load() != 0 || f.connects.Load() != 0 {
+				t.Fatalf("unadmitted submit: %d %s", w.Code, w.Body)
+			}
+		})
+	}
+
+	f.checkpoint.Store(true)
+	w = f.post(t, scope, frontier, directHTTPBody(false), nil, nil)
+	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "message_not_sent") ||
+		f.pins.Load() != 1 || f.connects.Load() != 0 {
+		t.Fatalf("stale displayed frontier: %d %s", w.Code, w.Body)
+	}
+
+	frontier = f.newestFrontier(t, scope)
+	f.peer = func(w *initialInputWirePeer) error {
+		if err := w.exchange(initialInputFrame{"type": "reserve"},
+			initialInputFrame{"type": "error", "message": "session already has a controller or reservation"}); err != nil {
+			return err
+		}
+		return w.closed()
+	}
+	w = f.post(t, scope, frontier, directHTTPBody(false), nil, nil)
+	awaitInitialInputPeer(t, f.done)
+	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "message_not_sent") {
+		t.Fatalf("controller contention: %d %s", w.Code, w.Body)
+	}
+	wire := f.directFixture(directHTTPText)
+	f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+		_, err := store.Load(t.Context(), wire.key())
+		if !errors.Is(err, inputdelivery.ErrNotFound) {
+			return fmt.Errorf("refused work left a row: %v", err)
+		}
+		return nil
+	})
+}
+
+func TestSnajpagentPairedDirectColdRead(t *testing.T) {
+	f := newProtectedDirectHTTPFixture(t, true)
+	f.reopenPaired(t, GatewayTurnsWrite)
+	scope := f.directLanding(t)
+	frontier := f.newestFrontier(t, scope)
+	f.send.Store(false)
+	page := f.mountedRequest(t, f.path, scope, nil)
+	denied := f.post(t, scope, frontier, directHTTPBody(false), nil, nil)
+	if page.Code != http.StatusOK || page.Header().Get(snajpagentSendFrontierHeader) != "" ||
+		denied.Code != http.StatusForbidden || f.pins.Load() != 0 || f.connects.Load() != 0 {
+		t.Fatal("paired write kept action after withdrawal or lost ordinary read")
+	}
+	f.send.Store(true)
+	var directID string
+	wire := f.directFixture(directHTTPText)
+	f.peer = func(w *initialInputWirePeer) error {
+		proved, err := wire.acceptWebSubmit(w)
+		directID = proved.claim.RequestID
+		// The frame was issued but the reply was lost.
+		return err
+	}
+	response := f.post(t, scope, frontier, directHTTPBody(false), nil, nil)
+	awaitInitialInputPeer(t, f.done)
+	if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), "message_delivery_unknown") ||
+		f.pins.Load() != 1 || f.connects.Load() != 1 || directID == "" {
+		t.Fatalf("write did not retain the issued attempt after losing its reply: %d %s", response.Code, response.Body)
+	}
+
+	f.reopenPaired(t, GatewayTurnsRead)
+	landing := f.mountedRequest(t, "/"+f.audience.receipt.Slug+"/", "", nil)
+	f.grant, _ = f.server.snajpagentHistory.observedHistoryGrant(f.audience.receipt)
+	if landing.Code != http.StatusOK || f.grant == nil || f.grant.scope == scope ||
+		strings.Contains(landing.Body.String(), `id="message-form"`) ||
+		!strings.Contains(landing.Body.String(), `id="message-check-delivery"`) {
+		t.Fatalf("cold read landing did not offer just Check delivery: %d", landing.Code)
+	}
+	current := f.grant.scope
+	observations, sendChecks := f.observations.Load(), f.sendChecks.Load()
+	page = f.mountedRequest(t, f.path, current, nil)
+	if page.Code != http.StatusOK || page.Header().Get(snajpagentSendFrontierHeader) != "" ||
+		f.observations.Load() != observations || f.sendChecks.Load() != sendChecks {
+		t.Fatalf("read-only paging supplied a frontier or checked for Send: %d", page.Code)
+	}
+	for _, request := range []struct {
+		scope, frontier, body string
+		want                  int
+	}{
+		{current, frontier, directHTTPBody(false), http.StatusForbidden},
+		{scope, frontier, directHTTPBody(true), http.StatusNotFound},
+		{current, strings.Repeat("a", 64), directHTTPBody(true), http.StatusConflict},
+		{current, frontier, directHTTPMessage("22222222-2222-4222-8222-222222222222", directHTTPText, true), http.StatusConflict},
+	} {
+		got := f.post(t, request.scope, request.frontier, request.body, nil, nil)
+		if got.Code != request.want || f.pins.Load() != 1 || f.connects.Load() != 1 {
+			t.Fatalf("guarded read-only request = %d, want %d, body %s", got.Code, request.want, got.Body)
+		}
+	}
+
+	wire.claim.RequestID = directID
+	reply := wire.reply(sessionview.Committed, wire.intent.Frontier.Sequence+1, "input_received")
+	controlCtx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	f.peer = func(w *initialInputWirePeer) error {
+		if err := w.expect(initialInputFrame{"type": "receipt", "id": directID}); err != nil {
+			return err
+		}
+		cancel()
+		return w.closed()
+	}
+	canceled := f.post(t, current, frontier, directHTTPBody(true), func(r *http.Request) {
+		*r = *r.WithContext(controlCtx)
+	}, nil)
+	awaitInitialInputPeer(t, f.done)
+	if canceled.Code == http.StatusAccepted {
+		t.Fatal("canceled lookup published receipt")
+	}
+	f.peer = func(w *initialInputWirePeer) error {
+		if err := w.expect(initialInputFrame{"type": "receipt", "id": directID}); err != nil {
+			return err
+		}
+		f.pair.Store(false)
+		if err := w.reply(reply); err != nil {
+			return err
+		}
+		return w.closed()
+	}
+	withdrawn := f.post(t, current, frontier, directHTTPBody(true), nil, nil)
+	awaitInitialInputPeer(t, f.done)
+	if withdrawn.Code != http.StatusConflict || strings.Contains(withdrawn.Body.String(), "turnId") {
+		t.Fatalf("withdrawn read disclosed receipt: %d %s", withdrawn.Code, withdrawn.Body)
+	}
+
+	f.pair.Store(true)
+	f.reopenPaired(t, GatewayTurnsRead)
+	landing = f.mountedRequest(t, "/"+f.audience.receipt.Slug+"/", "", nil)
+	f.grant, _ = f.server.snajpagentHistory.observedHistoryGrant(f.audience.receipt)
+	if landing.Code != http.StatusOK || f.grant == nil {
+		t.Fatalf("cold lookup landing = %d", landing.Code)
+	}
+	f.peer = func(w *initialInputWirePeer) error {
+		if err := w.exchange(initialInputFrame{"type": "receipt", "id": directID}, reply); err != nil {
+			return err
+		}
+		return w.closed()
+	}
+	response = f.post(t, f.grant.scope, frontier, directHTTPBody(true), nil, nil)
+	awaitInitialInputPeer(t, f.done)
+	if response.Code != http.StatusAccepted || response.flushes != 1 ||
+		!strings.Contains(response.Body.String(), directHTTPBrowserID) || f.pins.Load() != 1 ||
+		f.connects.Load() != 4 || f.sendChecks.Load() != sendChecks {
+		t.Fatalf("read-only passive settlement = %d %s, pins %d, connections %d", response.Code, response.Body, f.pins.Load(), f.connects.Load())
+	}
+}
+
+func TestSnajpagentPairedDirectBrowser(t *testing.T) {
+	if os.Getenv("PORTAL_BROWSER_TEST") != "1" {
+		t.Skip("set PORTAL_BROWSER_TEST=1 to run mounted paired delivery")
+	}
+	web := httptest.NewUnstartedServer(nil)
+	f := newProtectedDirectHTTPFixture(t, true)
+	f.config.BaseURL = "https://" + web.Listener.Addr().String()
+	f.reopenPaired(t, GatewayTurnsWrite)
+	scope := f.directLanding(t)
+	frontier := f.newestFrontier(t, scope)
+	var directID string
+	wire := f.directFixture(directHTTPText)
+	f.peer = func(w *initialInputWirePeer) error {
+		proved, err := wire.acceptWebSubmit(w)
+		directID = proved.claim.RequestID
+		return err
+	}
+	response := f.post(t, scope, frontier, directHTTPBody(false), nil, nil)
+	awaitInitialInputPeer(t, f.done)
+	if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), "message_delivery_unknown") || directID == "" {
+		t.Fatalf("mounted recovery seed = %d %s", response.Code, response.Body)
+	}
+	f.reopenPaired(t, GatewayTurnsRead)
+	observations := f.observations.Load()
+	wire.claim.RequestID = directID
+	f.peer = func(w *initialInputWirePeer) error {
+		if err := w.exchange(initialInputFrame{"type": "receipt", "id": directID},
+			wire.reply(sessionview.Committed, wire.intent.Frontier.Sequence+1, "input_received")); err != nil {
+			return err
+		}
+		return w.closed()
+	}
+	web.Config.Handler = f.server.Handler()
+	web.StartTLS()
+	defer web.Close()
+	cmd := exec.CommandContext(t.Context(), "node", "paging_browser_live_test.cjs", web.URL, f.audience.receipt.Slug,
+		"direct-read", directHTTPBrowserID, directHTTPText, frontier)
+	output, err := cmd.CombinedOutput()
+	web.Close()
+	if err != nil {
+		t.Fatalf("mounted read-only delivery: %v\n%s", err, output)
+	}
+	t.Log(string(output))
+	awaitInitialInputPeer(t, f.done)
+	if f.connects.Load() != 2 || f.pins.Load() != 1 || f.observations.Load() != observations {
+		t.Fatal("mounted read-only check performed extra observations or fresh work")
+	}
+}
+
+func TestSnajpagentProtectedDirectBrowser(t *testing.T) {
+	if os.Getenv("PORTAL_BROWSER_TEST") != "1" {
+		t.Skip("set PORTAL_BROWSER_TEST=1 to run protected direct composer")
+	}
+	web := httptest.NewUnstartedServer(nil)
+	f := newProtectedDirectHTTPFixture(t, true)
+	f.activeAtPin.Store(true)
+	f.config.BaseURL = "https://" + web.Listener.Addr().String()
+	f.reopenDirect(t)
+	var warmed atomic.Int32
+	handler := f.server.Handler()
+	web.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/fixture/warm-shared-composer":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = io.WriteString(w, `<!doctype html><script type="module" src="/codex/assets/conversation.js?v=36"></script>`)
+		case r.URL.Path == "/codex/assets/conversation.js" && r.URL.RawQuery == "v=36":
+			warmed.Add(1)
+			w.Header().Set("Content-Type", "application/javascript")
+			w.Header().Set("Cache-Control", "public, max-age=300")
+			_, _ = io.WriteString(w, `window.fixtureWarmShared = true; export const retiredFixture = true;`)
+		case r.URL.Path == "/fixture/direct-checkpoint" && r.Method == http.MethodPost:
+			f.checkpoint.Store(true)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			handler.ServeHTTP(w, r)
+		}
+	})
+	web.StartTLS()
+	defer web.Close()
+	cmd := exec.CommandContext(t.Context(), "node", "paging_browser_live_test.cjs", web.URL, f.audience.receipt.Slug, "direct")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("mounted direct composer: %v\n%s", err, output)
+	} else {
+		t.Log(string(output))
+	}
+	if warmed.Load() != 1 || f.connects.Load() != 0 || f.pins.Load() != 1 {
+		t.Fatal("composer used the previous asset or did not stop at one passive pin")
+	}
+}
+
+func writeProtectedDirectHTTP(t *testing.T, client net.Conn, f *protectedDirectHTTPFixture, scope, frontier, headers, body string) {
+	t.Helper()
+	host := strings.TrimPrefix(f.config.BaseURL, "https://")
+	if _, err := fmt.Fprintf(client, "POST /codex/conversations/%s/message HTTP/1.1\r\nHost: %s\r\nOrigin: %s\r\n"+
+		"X-Workspace-Conversation-Scope: %s\r\nX-Workspace-Send-Frontier: %s\r\n%s\r\n%s",
+		f.audience.receipt.Slug, host, f.config.BaseURL, scope, frontier, headers, body); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSnajpagentProtectedDirectHTTPIngressTransport(t *testing.T) {
+	for _, test := range []struct {
+		name, headers string
+		want          int
+		unread        bool
+	}{
+		{"duplicate scope", "Content-Length: 10000\r\n", http.StatusNotFound, false},
+		{"no grant", "Content-Length: 10000\r\nConnection: close\r\n", http.StatusNotFound, false},
+		{"oversize", "Content-Length: 121025\r\n", http.StatusRequestEntityTooLarge, true},
+		{"chunked", "Transfer-Encoding: chunked\r\nConnection: close\r\n", http.StatusNotFound, true},
+		{"expect", "Content-Length: 10000\r\nExpect: 100-continue\r\n", http.StatusNotFound, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newProtectedDirectHTTPFixture(t, true)
+			scope := f.directLanding(t)
+			frontier := f.newestFrontier(t, scope)
+			checks := f.sendChecks.Load()
+			var provisional atomic.Bool
+			handler := f.server.Handler()
+			client, pipe := startProtectedHistoryPipe(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				ctx, cancel := context.WithTimeout(req.Context(), 150*time.Millisecond)
+				defer cancel()
+				handler.ServeHTTP(w, req.WithContext(ctx))
+			}), func(data []byte) {
+				if strings.HasPrefix(string(data), "HTTP/1.1 100") {
+					provisional.Store(true)
+				}
+			})
+			headers := test.headers
+			if test.name == "duplicate scope" {
+				headers += snajpagentConversationScopeHeader + ": " + scope + "\r\n"
+			}
+			if test.name == "no grant" {
+				scope = strings.Repeat("a", 64)
+			}
+			if err := client.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			writeProtectedDirectHTTP(t, client, f, scope, frontier, headers, "")
+			if !test.unread {
+				reply, err := http.ReadResponse(bufio.NewReader(client), nil)
+				if err != nil {
+					t.Fatalf("refusal waited for unread ingress: %v", err)
+				}
+				_, err = io.Copy(io.Discard, reply.Body)
+				_ = reply.Body.Close()
+				if err != nil || reply.StatusCode != test.want || !reply.Close {
+					t.Fatalf("refusal status %d, close %v, error %v", reply.StatusCode, reply.Close, err)
+				}
+			}
+			select {
+			case <-pipe.closed:
+			case <-time.After(time.Second):
+				t.Fatal("server did not close the incomplete request without client rescue")
+			}
+			if provisional.Load() || f.sendChecks.Load() != checks || f.pins.Load() != 0 || f.connects.Load() != 0 {
+				t.Fatal("refusal wrote provisional output or entered the resolver and native work")
+			}
+		})
+	}
+}
+
+type protectedDirectStagingWriter struct {
+	http.ResponseWriter
+	snajpagentHistoryTerminal
+	reader interface{ SetReadDeadline(time.Time) error }
+	armed  chan struct{}
+}
+
+func (w protectedDirectStagingWriter) SetReadDeadline(at time.Time) error {
+	if err := w.reader.SetReadDeadline(at); err != nil {
+		return err
+	}
+	if at.After(time.Now()) {
+		close(w.armed)
+	}
+	return nil
+}
+
+func TestSnajpagentProtectedDirectHTTPPartialIngressCancellation(t *testing.T) {
+	f := newProtectedDirectHTTPFixture(t, true)
+	scope := f.directLanding(t)
+	frontier := f.newestFrontier(t, scope)
+	checks := f.sendChecks.Load()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	armed := make(chan struct{})
+	handler := f.server.Handler()
+	client, pipe := startProtectedHistoryPipe(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writer := protectedDirectStagingWriter{
+			ResponseWriter: w, snajpagentHistoryTerminal: w.(snajpagentHistoryTerminal),
+			reader: w.(interface{ SetReadDeadline(time.Time) error }), armed: armed,
+		}
+		handler.ServeHTTP(writer, r.WithContext(ctx))
+	}), nil)
+	writeProtectedDirectHTTP(t, client, f, scope, frontier, "Content-Length: 10000\r\n", "{")
+	awaitProtectedHistorySignal(t, armed)
+	cancel()
+	select {
+	case <-pipe.closed:
+	case <-time.After(time.Second):
+		t.Fatal("server waited on partial body after cancellation")
+	}
+	if f.sendChecks.Load() != checks || f.pins.Load() != 0 || f.connects.Load() != 0 {
+		t.Fatal("canceled staging reached resolver or native work")
 	}
 }

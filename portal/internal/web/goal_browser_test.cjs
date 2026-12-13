@@ -525,6 +525,284 @@ test("optional goal failure leaves required transcript semantics intact", async 
 });
 
 const baseURL = process.argv[2]?.startsWith("https://") ? process.argv[2] : null;
+async function withGoalDirectoryFixture(run) {
+  const {chromium, expect} = require("@playwright/test");
+  const browser = await chromium.launch({headless: true, channel: "chromium"});
+  const context = await browser.newContext({ignoreHTTPSErrors: true, viewport: {width: 360, height: 900}, hasTouch: true});
+  const id = n => n.toString(16).padStart(32, "0");
+  const row = (n, extra = {}) => ({id: id(n), status: "active", revision: "9223372036854775807",
+    locked: false, turns: "0", parent: null, replacedBy: null, ...extra});
+  const first = {scope: "set-a", goals: Array.from({length: 64}, (_, i) => row(i + 1)), next: "cut-a"};
+  const later = {scope: "set-a", goals: [row(65, {status: "blocked", locked: true, parent: id(1)}),
+    row(66, {status: "replaced", replacedBy: id(68)}), row(67, {status: "completed"}), row(68)], next: null};
+  async function mount(fieldGranted) {
+    const page = await context.newPage();
+    await page.route("**/static/app.js?*", route => route.fulfill({contentType: "text/javascript", body: ""}));
+    await page.goto(`${baseURL}/goal-fixture/?capable=true`);
+    await page.evaluate(async fieldGranted => {
+      const [{mountGoalView}, {createConversationClient}] = await Promise.all([
+        import("/static/goal-ui.js?v=3"), import("/codex/assets/conversation.js?v=36"),
+      ]);
+      window.directoryReads = [];
+      window.directoryCurrent = true;
+      window.directoryFieldCurrent = fieldGranted;
+      const record = (input, signal) => new Promise(resolve => {
+        window.directoryReads.push({input, signal, resolve});
+      });
+      const client = createConversationClient({id: "goal-fixture", basePath: "/codex", fetch: (path, {signal}) =>
+        record(Object.fromEntries(new URL(path, location.origin).searchParams), signal).then(({body, status}) => Response.json(body, {status}))});
+      document.getElementById("goal-draft").value = "Keep the editor draft";
+      document.querySelector("#message-form textarea").value = "Keep the composer draft";
+      window.directoryView = mountGoalView({document, isCurrent: () => window.directoryCurrent,
+        directory: {goalPage: client.goalPage,
+          ...(fieldGranted ? {goalField: client.goalField, canReadField: () => window.directoryFieldCurrent} : {})},
+        readGoal: () => { throw new Error("Unexpected singleton goal read"); },
+        writeGoal: () => { throw new Error("Unexpected goal write"); }});
+    }, fieldGranted);
+    return page;
+  }
+  const requests = page => page.evaluate(() => window.directoryReads.map(({input, signal}) => ({...input, aborted: signal.aborted})));
+  const count = (page, n) => expect.poll(async () => (await requests(page)).length).toBe(n);
+  const answer = (page, i, body, status = 200) => page.evaluate(({i, body, status}) => {
+    window.directoryReads[i].resolve({body, status});
+  }, {i, body, status});
+  try { await run({expect, id, first, later, mount, requests, count, answer}); }
+  finally { await browser.close(); }
+}
+
+test("private Goals directory uses an explicit bounded page and separately selected field", {skip: !baseURL}, async () => {
+  await withGoalDirectoryFixture(async ({expect, id, first, later, mount, requests, count, answer}) => {
+    const page = await mount(true);
+    const open = page.getByRole("button", {name: "Goals", exact: true}), dialog = page.getByRole("dialog", {name: "Goals"});
+    const next = dialog.getByRole("button", {name: "Next", exact: true});
+    const reload = dialog.getByRole("button", {name: "Reload goals", exact: true});
+    const show = dialog.getByRole("button", {name: "Show field", exact: true});
+    const choose = name => dialog.getByRole("combobox", {name, exact: true});
+    const status = page.locator("#goal-status"), value = page.locator("#goal-objective");
+    const rows = page.locator("#goal-details > div");
+    assert.deepEqual(await requests(page), []);
+    await open.focus();
+    await page.keyboard.press("Enter");
+    await count(page, 1);
+    assert.deepEqual((await requests(page))[0], {view: "directory", aborted: false});
+    await answer(page, 0, first);
+    await expect(rows).toHaveCount(64);
+    assert.deepEqual(await rows.locator("dt").allTextContents(), first.goals.map(goal => goal.id));
+    await expect(page.locator("#goal-details")).not.toContainText(first.goals[0].revision);
+    assert.equal((await requests(page)).length, 1);
+    const close = dialog.getByRole("button", {name: "Close", exact: true});
+    const touchClose = async () => {
+      const box = await close.boundingBox();
+      assert(box && box.y >= 0 && box.y + box.height <= 900, "Close is outside the touch viewport");
+      const point = {x: box.x + box.width / 2, y: box.y + box.height / 2};
+      assert.equal(await page.evaluate(({x, y}) => document.elementFromPoint(x, y)?.id, point), "goal-close");
+    };
+    await touchClose();
+    await dialog.evaluate(element => { element.scrollTop = element.scrollHeight; });
+    await touchClose();
+    await next.tap();
+    await count(page, 2);
+    assert.deepEqual((await requests(page))[1], {view: "directory", cursor: "cut-a", aborted: false});
+    await answer(page, 1, later);
+    await expect(rows).toHaveCount(4);
+    assert.deepEqual(await rows.locator("dt").allTextContents(), later.goals.map(goal => goal.id));
+    await expect(rows.first()).toContainText("Blocked · Locked");
+    await expect(rows.first()).toContainText(`Parent ${id(1)}`);
+    await expect(rows.nth(1)).toContainText(`Replaced by ${id(68)}`);
+    await expect(next).toBeHidden();
+
+    await choose("Goal").selectOption(id(65));
+    await choose("Field").selectOption("objective");
+    assert.equal((await requests(page)).length, 2);
+    await show.focus();
+    await page.keyboard.press("Enter");
+    await count(page, 3);
+    await expect(show).toBeFocused();
+    await expect(show).toHaveAttribute("aria-disabled", "true");
+    await expect(status).toHaveText("Loading field…");
+    await page.keyboard.press("Enter");
+    assert.equal((await requests(page)).length, 3);
+    const objective = {scope: "set-a", id: id(65), field: "objective"};
+    assert.deepEqual((await requests(page))[2], {view: "directory", ...objective, aborted: false});
+    const literal = "<img src=x onerror=alert(1)>\nBlocked child objective";
+    await answer(page, 2, {...objective, value: literal});
+    await expect(value).toBeVisible();
+    await expect(show).toBeFocused();
+    await expect(status).toBeHidden();
+    assert.equal(await value.textContent(), literal);
+    await expect(value.locator("img")).toHaveCount(0);
+    await page.keyboard.press("Tab");
+    await expect(value).toBeFocused();
+
+    await choose("Field").selectOption("blocker");
+    await expect(value).toBeHidden();
+    assert.equal((await requests(page)).length, 3);
+    await show.tap();
+    await count(page, 4);
+    await choose("Field").selectOption("wait_for");
+    assert((await requests(page))[3].aborted);
+    await show.tap();
+    await count(page, 5);
+    await answer(page, 3, {...objective, field: "blocker", value: "obsolete blocker"});
+    await expect(status).toHaveText("Loading field…");
+    await answer(page, 4, {...objective, field: "wait_for", value: null});
+    await expect(status).toHaveText("No value.");
+    await expect(value).toHaveText("");
+    await show.tap();
+    await count(page, 6);
+    await answer(page, 5, {code: "goal_missing"}, 404);
+    await expect(status).toHaveText("This goal is no longer available.");
+    await expect(rows).toHaveCount(4);
+
+    await show.tap();
+    await count(page, 7);
+    await page.keyboard.press("Escape");
+    await expect(dialog).toBeHidden();
+    await expect(open).toBeFocused();
+    assert((await requests(page))[6].aborted);
+    await open.tap();
+    await count(page, 8);
+    await answer(page, 6, {...objective, field: "wait_for", value: "late field"});
+    await expect(status).toHaveText("Loading goals…");
+    await answer(page, 7, first);
+    await expect(rows).toHaveCount(64);
+    await next.tap();
+    await count(page, 9);
+    await answer(page, 8, {...later, scope: "new-set"});
+    await expect(status).toHaveText("The goal list changed.");
+    await expect(rows).toHaveCount(0);
+    assert.equal((await requests(page)).length, 9);
+    await reload.tap();
+    await count(page, 10);
+    assert.deepEqual((await requests(page))[9], {view: "directory", aborted: false});
+    await answer(page, 9, {scope: "new-set", goals: [], next: null});
+    await expect(status).toHaveText("No goals.");
+    await expect(show).toBeHidden();
+    await dialog.getByRole("button", {name: "Close", exact: true}).tap();
+    await expect(open).toBeFocused();
+    await expect(page.locator("#goal-draft")).toHaveValue("Keep the editor draft");
+    await expect(page.locator("#message-form textarea")).toHaveValue("Keep the composer draft");
+
+    await open.tap();
+    await count(page, 11);
+    await answer(page, 10, first);
+    await show.tap();
+    await count(page, 12);
+    await answer(page, 11, {error: "private diagnostic"}, 403);
+    await expect(status).toHaveText("This goal field is unavailable.");
+    await expect(rows).toHaveCount(64);
+    await expect(show).toBeHidden();
+    await expect(reload).toBeHidden();
+    await next.tap();
+    await count(page, 13);
+    await answer(page, 12, later);
+    await expect(rows).toHaveCount(4);
+    await expect(show).toBeHidden();
+    await close.tap();
+    await open.tap();
+    await count(page, 14);
+    await answer(page, 13, first);
+    await expect(rows).toHaveCount(64);
+    await expect(show).toBeHidden();
+    await next.tap();
+    await count(page, 15);
+    await page.evaluate(() => {
+      window.directoryCurrent = false;
+      window.directoryView.refreshAccess();
+    });
+    assert((await requests(page))[14].aborted);
+    await answer(page, 14, later);
+    await expect(dialog).toBeHidden();
+    await expect(open).toBeHidden();
+    await expect(rows).toHaveCount(0);
+
+    const metadata = await mount(false);
+    await metadata.getByRole("button", {name: "Goals", exact: true}).tap();
+    await count(metadata, 1);
+    await answer(metadata, 0, first);
+    await expect(metadata.locator("#goal-details > div")).toHaveCount(64);
+    await expect(metadata.getByRole("button", {name: "Show field", includeHidden: true})).toHaveCount(0);
+    await metadata.getByRole("button", {name: "Next", exact: true}).tap();
+    await count(metadata, 2);
+    await answer(metadata, 1, {code: "goal_stale"}, 409);
+    await expect(metadata.locator("#goal-status")).toHaveText("The goal list changed.");
+    await expect(metadata.locator("#goal-details > div")).toHaveCount(0);
+    await metadata.getByRole("button", {name: "Reload goals", exact: true}).tap();
+    await count(metadata, 3);
+    await metadata.evaluate(() => {
+      Object.defineProperty(document, "hidden", {configurable: true, value: true});
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    assert((await requests(metadata))[2].aborted);
+    await answer(metadata, 2, first);
+    await expect(metadata.locator("#goal-details > div")).toHaveCount(0);
+    await metadata.evaluate(() => {
+      delete document.hidden;
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    assert.equal((await requests(metadata)).length, 3);
+    await metadata.getByRole("button", {name: "Goals", exact: true}).tap();
+    await count(metadata, 4);
+    await answer(metadata, 3, {code: "conversation_scope_retired"}, 404);
+    await expect(metadata.getByRole("button", {name: "Goals", exact: true})).toBeHidden();
+    await expect(metadata.locator("#goal-dialog")).toBeHidden();
+    assert.equal((await requests(metadata)).length, 4);
+  });
+});
+
+test("private Goals field-only withdrawal keeps the admitted page and fences late results", {skip: !baseURL}, async () => {
+  await withGoalDirectoryFixture(async ({expect, id, first, later, mount, requests, count, answer}) => {
+    for (const mode of ["shown", "delayed success", "delayed error", "withdrawn at reply"]) {
+      const withdrawn = await mount(true);
+      const goals = withdrawn.getByRole("button", {name: "Goals", exact: true});
+      const readField = withdrawn.getByRole("button", {name: "Show field", exact: true});
+      const next = withdrawn.getByRole("button", {name: "Next", exact: true});
+      const rows = withdrawn.locator("#goal-details > div");
+      const value = withdrawn.locator("#goal-objective");
+      const status = withdrawn.locator("#goal-status");
+      await goals.tap();
+      await count(withdrawn, 1);
+      await answer(withdrawn, 0, first);
+      await expect(rows).toHaveCount(64);
+      await readField.tap();
+      await count(withdrawn, 2);
+      const original = {scope: "set-a", id: id(1), field: "objective", value: "private field text"};
+      if (mode === "shown") {
+        await answer(withdrawn, 1, original);
+        await expect(value).toHaveText(original.value);
+      }
+      await withdrawn.evaluate(atReply => {
+        window.directoryFieldCurrent = false;
+        if (!atReply) window.directoryView.refreshAccess();
+      }, mode === "withdrawn at reply");
+      if (mode === "withdrawn at reply") await answer(withdrawn, 1, original);
+      await expect(value).toHaveText("");
+      await expect(readField).toBeHidden();
+      if (mode !== "shown") assert((await requests(withdrawn))[1].aborted);
+      await expect(status).toBeHidden();
+      await expect(rows).toHaveCount(64);
+      await expect(next).toBeEnabled();
+      if (mode === "delayed success") await answer(withdrawn, 1, original);
+      if (mode === "delayed error") await answer(withdrawn, 1, {code: "goal_stale"}, 409);
+      await expect(status).toBeHidden();
+      await expect(rows).toHaveCount(64);
+      await next.tap();
+      await count(withdrawn, 3);
+      await answer(withdrawn, 2, later);
+      await expect(rows).toHaveCount(4);
+      await expect(readField).toBeHidden();
+      await expect(value).toHaveText("");
+      await withdrawn.evaluate(() => {
+        window.directoryFieldCurrent = true;
+        window.directoryView.refreshAccess();
+      });
+      await expect(readField).toBeHidden();
+      assert.equal((await requests(withdrawn)).length, 3);
+      await withdrawn.close();
+    }
+  });
+});
+
 test("shipped goal markup keeps one row on desktop/touch and supports keyboard focus", {skip: !baseURL}, async () => {
   const {chromium, expect} = require("@playwright/test");
   const browser = await chromium.launch({headless: true, channel: "chromium"});

@@ -10,7 +10,7 @@
   <link rel="stylesheet" href="/static/style.css?v=41">
   <link rel="stylesheet" href="/codex/assets/uploads.css?v=3">
 </head>
-<body class="session-body" data-session="{{.Session.Slug}}" data-session-backend="{{.SessionBackend}}" data-conversation-scope="{{.ConversationScope}}" data-pi-team-scope="{{.PiTeamScope}}" data-pi-workflow="{{.PiWorkflow}}" data-session-observation="{{.Session.ObservationIdentity}}" data-thread-id="{{if .SelectedThreadID}}{{.SelectedThreadID}}{{else}}{{.Session.Codex.ThreadID}}{{end}}" data-root-thread-id="{{.Session.Codex.ThreadID}}" data-conversation-id="{{.ConversationID}}" data-selected-member="{{.SelectedMember}}" data-lifecycle-target-id="{{.LifecycleTargetID}}" data-target-identity-version="2" data-archived="{{.Session.Archived}}" data-interactive="{{.ConversationInteractive}}" data-execution-held="{{.ConversationHeld}}" data-lifecycle="{{.Session.Lifecycle}}" data-pending-lifecycle="{{.PendingLifecycle}}"{{if .ProtectedLead}} data-protected-lead{{end}}>
+<body class="session-body" data-session="{{.Session.Slug}}" data-session-backend="{{.SessionBackend}}" data-conversation-scope="{{.ConversationScope}}" data-pi-team-scope="{{.PiTeamScope}}" data-pi-workflow="{{.PiWorkflow}}" data-session-observation="{{.Session.ObservationIdentity}}" data-thread-id="{{if .SelectedThreadID}}{{.SelectedThreadID}}{{else}}{{.Session.Codex.ThreadID}}{{end}}" data-root-thread-id="{{.Session.Codex.ThreadID}}" data-conversation-id="{{.ConversationID}}" data-selected-member="{{.SelectedMember}}" data-lifecycle-target-id="{{.LifecycleTargetID}}" data-target-identity-version="2" data-archived="{{.Session.Archived}}" data-interactive="{{.ConversationInteractive}}" data-execution-held="{{.ConversationHeld}}" data-lifecycle="{{.Session.Lifecycle}}" data-pending-lifecycle="{{.PendingLifecycle}}"{{if .ProtectedLead}} data-protected-lead{{end}}{{if .ProtectedPaging}} data-protected-paging="true"{{end}}{{if .ProtectedDirectKey}} data-protected-direct-key="{{.ProtectedDirectKey}}"{{end}}>
   {{if .ProtectedLead}}
   <div class="workspace-shell">
     <aside class="workspace-sidebar">
@@ -27,8 +27,13 @@
         <div class="chat-heading"><h2>Conversation</h2></div>
         {{template "session-connection-notice"}}
         <div class="transcript-history">
+          {{if .ProtectedPaging}}<div id="history-controls" class="history-controls" hidden><button id="load-older" type="button" class="quiet" hidden>Load older</button><button id="repair-history" type="button" class="quiet" hidden>Retry history</button></div>{{end}}
           <div id="transcript" class="transcript"><div id="transcript-entries" role="log" aria-label="Conversation"><p class="empty">Loading conversation…</p></div></div>
         </div>
+        {{if .ProtectedDirectKey}}
+        <p id="message-submission-status" class="notice warning" role="status" hidden></p>
+        {{if .ProtectedSend}}{{template "session-message-form" .}}{{else}}{{template "session-check-delivery" .}}{{end}}
+        {{end}}
       </section>
     </main>
   </div>
@@ -241,12 +246,7 @@
         <p id="message-input-status" class="notice warning" role="status" hidden></p>
         <p id="message-submission-status" class="notice warning" role="status" hidden></p>
         <p id="message-stop-status" class="notice warning" role="status" hidden></p>
-          <form id="message-form" class="chat-form">
-          {{if .GoalReadSupported}}<button id="goal-strip" type="button" class="quiet" data-goal-write="{{.GoalWriteSupported}}" aria-haspopup="dialog" aria-controls="goal-dialog" hidden>Goal: <span id="goal-summary"></span><span id="goal-warning" class="muted" hidden>· unavailable</span></button>{{end}}
-          <textarea name="message" required rows="3" maxlength="{{.MaxMessageBytes}}" placeholder="Send a message or steer the current turn…"></textarea>
-          <div id="message-uploads"></div>
-          <div class="chat-actions"><div class="composer-actions"><span id="message-upload-controls"></span><button id="message-send" type="submit" disabled>Send</button><button id="message-queue" type="button" class="quiet" hidden>Queue next</button>{{if and .GoalReadSupported .GoalWriteSupported}}<button id="goal-set" type="button" class="quiet" aria-haspopup="dialog" aria-controls="goal-dialog" hidden disabled>Set goal</button>{{end}}<div id="codex-mode" class="mode-toggle" aria-label="{{if eq .SessionBackend "pi"}}Pi{{else}}Codex{{end}} mode" hidden></div><span id="codex-mode-status" class="lane-status" role="status" hidden></span></div><div class="composer-controls"><div class="composer-settings"><span id="codex-settings-summary" class="settings-summary">Settings unavailable</span><button id="codex-settings-open" type="button" class="quiet icon-button" title="Edit {{if eq .SessionBackend "pi"}}Pi{{else}}Codex{{end}} settings" aria-label="Edit {{if eq .SessionBackend "pi"}}Pi{{else}}Codex{{end}} settings" aria-haspopup="dialog" aria-controls="codex-settings-dialog" disabled><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="m15 5 4 4M4 20l4-1L20 7a2.8 2.8 0 0 0-4-4L4 15z"/></svg></button></div><button id="interrupt" type="button" class="danger"{{if or (not .ConversationInteractive) .ConversationHeld}} disabled{{end}}>Stop</button></div></div>
-        </form>
+          {{template "session-message-form" .}}
         <dialog id="codex-settings-dialog" aria-labelledby="codex-settings-title">
           <div class="section-heading"><h2 id="codex-settings-title">{{if eq .SessionBackend "pi"}}Pi{{else}}Codex{{end}} settings</h2><button id="codex-settings-close" type="button" class="quiet" aria-label="Close settings">Close</button></div>
           <div id="codex-worker-provider" hidden>
@@ -495,4 +495,21 @@
 {{define "team-thread-id"}}{{if .}}<div class="team-thread"><code title="{{.}}">{{shortThread .}}</code><button type="button" class="quiet icon-button" data-copy data-copy-value="{{.}}" title="Copy thread ID" aria-label="Copy thread ID"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V4H4v12h4"/></svg></button><span class="copy-feedback visually-hidden" role="status"></span></div>{{end}}{{end}}
 {{define "team-member-row"}}
 <tr{{if .Stats}} data-team-stats="{{.Address}}" data-monitor-thread="{{.Thread}}"{{end}}><td>{{if .URL}}<a href="{{.URL}}"><code>{{.Address}}</code></a>{{else}}<code>{{.Address}}</code>{{end}}<small class="team-member-detail muted">{{.StateLabel}} · Saved: {{if eq .Access "workspace_write"}}Workspace write{{else if eq .Access "read_only"}}Read only{{else}}Access unrecorded{{end}}</small>{{template "team-thread-id" .Thread}}</td>{{if .Stats}}{{template "team-statistic-cells"}}{{else}}<td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td>{{end}}<td><div class="team-settings"><span><span data-team-settings-summary="{{.Address}}">{{if .Model}}{{.Model}} · {{.Effort}}{{else}}Loading settings…{{end}}</span><span class="badge" data-team-daybreak-badge="{{.Address}}" hidden>Daybreak</span><small class="team-member-detail muted" data-team-provider-summary="{{.Address}}"></small></span><button type="button" class="quiet icon-button" data-team-settings="{{.Address}}"{{if .DeferredModel}} data-deferred-model{{end}} data-model="{{.Model}}" data-effort="{{.Effort}}" data-conversation-scope="{{.Scope}}" data-generation="{{.Generation}}" aria-label="Edit {{.Address}} settings" title="{{if .CanSettings}}Edit {{.Address}} settings{{else}}{{.SettingsReason}}{{end}}" aria-haspopup="dialog" aria-controls="team-settings-dialog"{{if not .CanSettings}} disabled{{end}}>{{template "settings-edit-icon"}}</button></div></td><td>{{if .CanRemove}}<button type="button" class="quiet team-action" data-team-remove="{{.Address}}">Remove</button>{{end}}{{if .CanRetry}}<button type="button" class="quiet team-action" data-team-retry="{{.Address}}">Retry</button>{{end}}</td></tr>
+{{end}}
+
+
+{{define "session-check-delivery"}}<button id="message-check-delivery" type="button" class="quiet" data-max-message-bytes="{{.MaxMessageBytes}}" hidden>Check delivery</button>{{end}}
+
+{{define "session-message-form"}}
+          <form id="message-form" class="chat-form">
+          {{if .ProtectedDirectKey}}
+          <textarea name="message" required rows="3" maxlength="{{.MaxMessageBytes}}" aria-label="Message"></textarea>
+          <div class="chat-actions"><div class="composer-actions"><button id="message-send" type="submit" disabled>Send</button>{{template "session-check-delivery" .}}</div></div>
+          {{else}}
+          {{if .GoalReadSupported}}<button id="goal-strip" type="button" class="quiet" data-goal-write="{{.GoalWriteSupported}}" aria-haspopup="dialog" aria-controls="goal-dialog" hidden>Goal: <span id="goal-summary"></span><span id="goal-warning" class="muted" hidden>· unavailable</span></button>{{end}}
+          <textarea name="message" required rows="3" maxlength="{{.MaxMessageBytes}}" placeholder="Send a message or steer the current turn…"></textarea>
+          <div id="message-uploads"></div>
+          <div class="chat-actions"><div class="composer-actions"><span id="message-upload-controls"></span><button id="message-send" type="submit" disabled>Send</button><button id="message-queue" type="button" class="quiet" hidden>Queue next</button>{{if and .GoalReadSupported .GoalWriteSupported}}<button id="goal-set" type="button" class="quiet" aria-haspopup="dialog" aria-controls="goal-dialog" hidden disabled>Set goal</button>{{end}}<div id="codex-mode" class="mode-toggle" aria-label="{{if eq .SessionBackend "pi"}}Pi{{else}}Codex{{end}} mode" hidden></div><span id="codex-mode-status" class="lane-status" role="status" hidden></span></div><div class="composer-controls"><div class="composer-settings"><span id="codex-settings-summary" class="settings-summary">Settings unavailable</span><button id="codex-settings-open" type="button" class="quiet icon-button" title="Edit {{if eq .SessionBackend "pi"}}Pi{{else}}Codex{{end}} settings" aria-label="Edit {{if eq .SessionBackend "pi"}}Pi{{else}}Codex{{end}} settings" aria-haspopup="dialog" aria-controls="codex-settings-dialog" disabled><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="m15 5 4 4M4 20l4-1L20 7a2.8 2.8 0 0 0-4-4L4 15z"/></svg></button></div><button id="interrupt" type="button" class="danger"{{if or (not .ConversationInteractive) .ConversationHeld}} disabled{{end}}>Stop</button></div></div>
+          {{end}}
+        </form>
 {{end}}

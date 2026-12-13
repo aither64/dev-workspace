@@ -291,13 +291,29 @@ const conversationAssets = await import(pathToFileURL(conversationModulePath).hr
   page.createElement = () => new Element();
   page.getElementById = id => ({"transcript-entries": entries, "conversation-connection": notice})[id];
   const body = {dataset: {session: "original-lead", conversationScope: "a".repeat(64)}};
-  let sync, reads = 0, retries = 0, mode = "ready", started, finish;
+  let sync, runImmediate, reads = 0, retries = 0, mode = "ready", started, finish;
   const sharedAssets = {...conversationAssets,
     createTranscriptCopyButton: () => new Element(),
     createConversationSync: options => {
+      const timers = new Map();
+      let nextTimer = 0;
+      runImmediate = () => {
+        const immediate = [...timers].find(([, timer]) => timer.delay === 0);
+        if (!immediate) return false;
+        const [id, timer] = immediate;
+        timers.delete(id);
+        timer.callback();
+        return true;
+      };
       sync = conversationAssets.createConversationSync({...options,
         EventSource: class { constructor() { assert.fail("protected shell opened an event stream"); } },
-        policy: {warningMs: 0}, setTimeout: () => 1, clearTimeout() {},
+        policy: {warningMs: 0},
+        setTimeout(callback, delay) {
+          const id = ++nextTimer;
+          timers.set(id, {callback, delay});
+          return id;
+        },
+        clearTimeout: id => timers.delete(id),
       });
       const retry = sync.retry;
       sync.retry = () => { retries++; return retry(); };
@@ -390,6 +406,235 @@ const conversationAssets = await import(pathToFileURL(conversationModulePath).hr
     mountProtectedLeadConversation({body, page, browser, assets: {...sharedAssets, readTranscriptPage: undefined}, request});
     assert.match(entries.textContent, /Conversation backend is unavailable/);
     assert.equal(reads, before);
+
+    const pair = (sequence, key, label) => [
+      {itemId: `event/${sequence}/input_received`, kind: "userMessage", text: `${label} prompt [masked]`},
+      {itemId: key.repeat(32) + "/0", kind: "agentMessage", text: `${label} answer [masked]`},
+    ];
+    const privatePage = (rows, cursor = null) => ({threadId: pageResult.threadId, status: "idle", entries: rows, hasOlder: cursor !== null, olderCursor: cursor});
+    const protectedResponse = (value, frontier, status = 200) =>
+      new Response(JSON.stringify(value), {status, headers: frontier ? {"X-Workspace-Send-Frontier": frontier} : {}});
+    const mountedPaging = fetchRequest => {
+      const tab = Object.assign(new EventTarget(), {hidden: false});
+      const window = Object.assign(new EventTarget(), {location: {replace: path => navigations.push(path)}});
+      const elements = Object.fromEntries(["transcript-entries", "conversation-connection", "load-older", "repair-history", "history-controls"].map(id => [id, new Element()]));
+      tab.createElement = () => new Element();
+      tab.getElementById = id => elements[id];
+      const target = {dataset: {...body.dataset, protectedPaging: "true"}};
+      const view = mountProtectedLeadConversation({body: target, page: tab, browser: window, assets: sharedAssets,
+        request: createRequest((path, options) => {
+          assert.equal(options.headers.get("X-Workspace-Conversation-Scope"), target.dataset.conversationScope);
+          const url = new URL(path, "https://workspace.example.test");
+          assert.equal(url.pathname, "/codex/conversations/original-lead/thread/page");
+          return fetchRequest(url.searchParams.get("cursor"), options.signal);
+        })});
+      return {tab, window, target, elements, view, sync, runImmediate};
+    };
+    const latest = pair(13, "c", "Latest");
+    const original = pair(4, "b", "Original");
+    const tokenA = "1".repeat(64), tokenB = "2".repeat(64), stale = "3".repeat(64), tokenTab = "4".repeat(64);
+    let newestPage = protectedResponse(privatePage(latest, "old"), tokenA);
+    let delayed, startDelay;
+    const firstTab = mountedPaging(cursor => {
+      if (cursor === "old") return protectedResponse(privatePage(original), stale);
+      if (startDelay) return new Promise(resolve => { delayed = resolve; startDelay(); });
+      return newestPage;
+    });
+    const firstEntries = firstTab.elements["transcript-entries"];
+    assert.equal(await firstTab.sync.refresh(), true);
+    assert.equal(firstTab.view.sendFrontier(), tokenA);
+    const unchangedRow = firstEntries.childNodes[0];
+    newestPage = protectedResponse(privatePage(latest, "old"), tokenB);
+    assert.equal(await firstTab.sync.refresh(), true);
+    assert.equal(firstEntries.childNodes[0], unchangedRow);
+    assert.equal(firstTab.view.sendFrontier(), tokenB, "unchanged rows must adopt their current rendered bound");
+
+    const secondTab = mountedPaging(() => protectedResponse(privatePage(latest, "old"), tokenTab));
+    assert.equal(await secondTab.sync.refresh(), true);
+    assert.equal(secondTab.view.sendFrontier(), tokenTab);
+    assert.equal(firstTab.view.sendFrontier(), tokenB, "selection crossed tabs");
+    firstTab.elements["load-older"].dispatchEvent(new Event("click"));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(firstEntries.childNodes.length, 4);
+    assert.equal(firstTab.view.sendFrontier(), tokenB, "Older replaced the displayed Newest selection");
+
+    const startedLate = new Promise(resolve => { startDelay = resolve; });
+    const lateRead = firstTab.sync.refresh();
+    await startedLate;
+    firstTab.tab.hidden = true;
+    firstTab.tab.dispatchEvent(new Event("visibilitychange"));
+    assert.equal(firstTab.view.sendFrontier(), "");
+    startDelay = null;
+    firstTab.tab.hidden = false;
+    firstTab.tab.dispatchEvent(new Event("visibilitychange"));
+    newestPage = protectedResponse(privatePage(latest, "old"), tokenA);
+    assert.equal(await firstTab.sync.refresh(), true);
+    delayed(protectedResponse(privatePage(latest, "old"), stale));
+    assert.equal(await lateRead, false);
+    assert.equal(firstTab.view.sendFrontier(), tokenA, "an older response published after the newer render");
+    assert.equal(secondTab.view.sendFrontier(), tokenTab);
+
+    newestPage = protectedResponse(privatePage([{...latest[0], text: "changed overlap"}, latest[1]], "old"), stale);
+    assert.equal(await firstTab.sync.refresh(), false);
+    assert.equal(firstTab.view.sendFrontier(), "");
+    assert.equal(firstEntries.textContent, "");
+    firstTab.sync.destroy();
+    secondTab.target.dataset.conversationScope = "e".repeat(64);
+    assert.equal(secondTab.view.sendFrontier(), "");
+    secondTab.sync.destroy();
+
+    const settle = () => new Promise(resolve => setImmediate(resolve));
+    const later = pair(22, "d", "Later");
+    const regressions = [];
+    for (const kind of ["older", "repair"]) {
+      for (const failure of [404, 503, "overlap"]) {
+        let evicted = false, releaseNewest, newestSignal, holdNewest = false, requestCount = 0;
+        const fixture = mountedPaging((cursor, signal) => {
+          requestCount++;
+          if (cursor === "old" && kind === "repair") {
+            evicted = true;
+            return protectedResponse({code: "transcript_cursor_expired"}, stale, 409);
+          }
+          if (cursor) {
+            if (failure === "overlap") {
+              return protectedResponse(privatePage([{...latest[0], text: "Contradictory text"}, latest[1]]), stale);
+            }
+            return protectedResponse({error: "private diagnostic"}, stale, failure);
+          }
+          if (holdNewest) return new Promise(resolve => { releaseNewest = resolve; newestSignal = signal; });
+          return evicted ? protectedResponse(privatePage(later, "repair"), tokenB) : protectedResponse(privatePage(latest, "old"), tokenA);
+        });
+        const {elements: nodes} = fixture;
+        await fixture.sync.refresh();
+        if (kind === "repair") {
+          nodes["load-older"].dispatchEvent(new Event("click"));
+          await settle();
+          await fixture.sync.refresh();
+        }
+        holdNewest = true;
+        const oldNewest = fixture.sync.refresh();
+        await settle();
+        const previousReads = requestCount, previousNavigations = navigations.length;
+        nodes[kind === "older" ? "load-older" : "repair-history"].dispatchEvent(new Event("click"));
+        await settle();
+        const expected = failure === "overlap" ? "Conversation history changed" : "Conversation backend is unavailable";
+        try {
+          assert.equal(nodes["transcript-entries"].textContent, "", "current read failure kept protected rows");
+          assert.equal(fixture.view.sendFrontier(), "");
+          assert.equal(nodes["history-controls"].hidden, true);
+          assert.equal(nodes["conversation-connection"].hidden, false, "current read failure omitted recovery feedback");
+          assert.match(nodes["conversation-connection"].textContent, new RegExp(expected));
+          assert.doesNotMatch(nodes["conversation-connection"].textContent, /private diagnostic/);
+          assert.equal(requestCount, previousReads + 1, "Earlier failure started a second request");
+          assert.equal(newestSignal.aborted, true, "Earlier loss did not fence the in-flight Newest");
+          releaseNewest(protectedResponse(privatePage(later), stale));
+          await oldNewest;
+          assert.equal(nodes["transcript-entries"].textContent, "", "obsolete Newest restored withdrawn rows");
+          assert.equal(fixture.view.sendFrontier(), "");
+          assert.match(nodes["conversation-connection"].textContent, new RegExp(expected));
+          const retry = nodes["conversation-connection"].childNodes.at(-1);
+          assert.equal(retry.textContent, "Retry now");
+          holdNewest = false;
+          retry.dispatchEvent(new Event("click"));
+          assert.equal(navigations.length, previousNavigations, "generic loss navigated to landing");
+          assert.equal(fixture.runImmediate(), true, "Retry now did not schedule Newest");
+          await settle();
+          assert.equal(requestCount, previousReads + 2, "Retry now did not fetch exactly one page");
+          assert.ok(nodes["transcript-entries"].childNodes.length);
+          assert.equal(nodes["conversation-connection"].hidden, true);
+          assert.equal(fixture.view.sendFrontier(), evicted ? tokenB : tokenA);
+        } catch (error) {
+          regressions.push(`${kind} ${failure}: ${error.message}`);
+        } finally {
+          fixture.sync.destroy();
+          releaseNewest(protectedResponse(privatePage(later), stale));
+          await oldNewest;
+        }
+      }
+    }
+    assert.deepEqual(regressions, []);
+    for (const obsolete of [404, 503, "overlap"]) {
+      let release, full = false;
+      const fixture = mountedPaging(cursor => {
+        if (cursor) return new Promise(resolve => { release = resolve; });
+        return full ? protectedResponse(privatePage(later), tokenB) : protectedResponse(privatePage(latest, "old"), tokenA);
+      });
+      const {elements: nodes} = fixture;
+      await fixture.sync.refresh();
+      nodes["load-older"].dispatchEvent(new Event("click"));
+      await settle();
+      full = true;
+      assert.equal(await fixture.sync.refresh(), true);
+      release(obsolete === "overlap" ?
+        protectedResponse(privatePage([{...latest[0], text: "Obsolete contradiction"}, latest[1]]), stale) :
+        protectedResponse({error: "Obsolete failure"}, stale, obsolete));
+      await settle();
+      assert.equal(nodes["transcript-entries"].textContent, later.map(row => row.text).join(""));
+      assert.equal(fixture.view.sendFrontier(), tokenB);
+      assert.equal(nodes["conversation-connection"].hidden, true);
+      fixture.sync.destroy();
+    }
+
+    let transient = true, earlierReads = 0;
+    const scopedRetry = mountedPaging(cursor => {
+      if (!cursor) return protectedResponse(privatePage(latest, "old"), tokenA);
+      earlierReads++;
+      if (transient) throw new TypeError("Network unavailable");
+      return protectedResponse(privatePage(original), stale);
+    });
+    const retryNodes = scopedRetry.elements;
+    await scopedRetry.sync.refresh();
+    retryNodes["load-older"].dispatchEvent(new Event("click"));
+    await settle();
+    assert.equal(retryNodes["transcript-entries"].childNodes.length, 2);
+    assert.equal(scopedRetry.view.sendFrontier(), "", "transport failure left a displayed selection");
+    assert.equal(retryNodes["repair-history"].hidden, false);
+    transient = false;
+    retryNodes["repair-history"].dispatchEvent(new Event("click"));
+    await settle();
+    assert.equal(earlierReads, 2);
+    assert.equal(retryNodes["transcript-entries"].childNodes.length, 4);
+    assert.equal(scopedRetry.view.sendFrontier(), "");
+    scopedRetry.sync.destroy();
+
+    const retiredEarlier = mountedPaging(cursor => cursor ?
+      protectedResponse({code: "conversation_scope_retired"}, stale, 404) :
+      protectedResponse(privatePage(latest, "old"), tokenA));
+    await retiredEarlier.sync.refresh();
+    retiredEarlier.elements["load-older"].dispatchEvent(new Event("click"));
+    await settle();
+    assert.equal(retiredEarlier.elements["transcript-entries"].textContent, "");
+    assert.equal(retiredEarlier.view.sendFrontier(), "");
+    assert.equal(await retiredEarlier.sync.refresh(), false);
+    const preNavigation = navigations.length;
+    retiredEarlier.elements["conversation-connection"].childNodes.at(-1).dispatchEvent(new Event("click"));
+    assert.deepEqual(navigations.slice(preNavigation), ["/original-lead/"]);
+    retiredEarlier.sync.destroy();
+
+    let expired = false;
+    const repairTab = mountedPaging(cursor => {
+      if (cursor === "old") {
+        expired = true;
+        return protectedResponse({code: "transcript_cursor_expired"}, stale, 409);
+      }
+      if (cursor === "repair") return protectedResponse(privatePage(latest), stale);
+      return expired ? protectedResponse(privatePage(later, "repair"), tokenB) : protectedResponse(privatePage(latest, "old"), tokenA);
+    });
+    assert.equal(await repairTab.sync.refresh(), true);
+    assert.equal(repairTab.view.sendFrontier(), tokenA);
+    repairTab.elements["load-older"].dispatchEvent(new Event("click"));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(repairTab.view.sendFrontier(), "", "cursor eviction retained authorization");
+    assert.equal(await repairTab.sync.refresh(), true);
+    assert.equal(repairTab.view.sendFrontier(), "", "gapped presentation granted a selection");
+    assert.equal(repairTab.elements["repair-history"].hidden, false);
+    repairTab.elements["repair-history"].dispatchEvent(new Event("click"));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(repairTab.elements["transcript-entries"].childNodes.length, 4);
+    assert.equal(repairTab.view.sendFrontier(), "", "repair adopted a response header");
+    assert.equal(await repairTab.sync.refresh(), true);
+    assert.equal(repairTab.view.sendFrontier(), tokenB);
+    repairTab.sync.destroy();
   } finally { globalThis.Node = oldNode; }
 }
 // Host-normalized runtime inputs keep their native identity and copy text while

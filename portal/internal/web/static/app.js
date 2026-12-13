@@ -1,8 +1,9 @@
 (async () => {
   let refreshPolicy = null;
   let sharedTranscriptPresentation = null, sharedTranscriptVisible = null;
+  const protectedSendFrontier = Symbol("protectedSendFrontier");
   const apiPath = (slug, operation) => `/api/sessions/${encodeURIComponent(slug)}/${operation}`;
-  const createRequest = (fetchRequest) => async (path, options = {}) => {
+  const createRequest = (fetchRequest) => async (path, {readSendFrontier, expectedStatus, ...options} = {}) => {
     const headers = new Headers(options.headers);
     if (!headers.has("Content-Type")) headers.set("Content-Type", "application/json");
     const response = await fetchRequest(path, {
@@ -10,6 +11,7 @@
       headers,
     });
     options.signal?.throwIfAborted();
+    if (response.ok && expectedStatus && response.status !== expectedStatus) throw new Error("Message delivery could not be confirmed.");
     if (response.ok && (response.status === 204 || response.status === 205 || options.method === "HEAD")) return {};
     let data;
     try { data = await response.json(); }
@@ -20,6 +22,9 @@
     }
     options.signal?.throwIfAborted();
     if (!response.ok) { const error = new Error(data.error || `Request failed (${response.status})`); error.status = response.status; error.code = data.code; error.currentTarget = data.currentTarget; error.receiptId = data.receiptId; error.notSent = data.notSent === true; error.retryable = typeof data.retryable === "boolean" ? data.retryable : undefined; error.pending = data.pending === true; error.clientUserMessageId = data.clientUserMessageId; error.delivery = data.delivery; throw error; }
+    if (readSendFrontier && data && typeof data === "object") {
+      data[protectedSendFrontier] = response.headers.get("X-Workspace-Send-Frontier");
+    }
     return data;
   };
   const createSessionClient = (slug, request, conversation, selectedMember = "", observationIdentity = "") => ({
@@ -852,6 +857,10 @@
       if (!prior || JSON.stringify(prior) !== JSON.stringify(entry)) changed.add(key);
     });
     return changed;
+  };
+  const firstVisibleTranscriptRow = (container, rows) => {
+    const top = container.getBoundingClientRect?.().top;
+    return Number.isFinite(top) ? Array.from(rows).find(row => row.getBoundingClientRect?.().bottom > top) : null;
   };
   const refreshLegacyTranscriptView = (container, view, follow, render, messageList = container) => {
     const disclosures = captureTranscriptDisclosureState(messageList);
@@ -1784,48 +1793,214 @@
     element.append(content);
   };
 
-  const createProtectedLeadClient = ({slug, scope, request, onRetired}) => {
+  const createProtectedLeadClient = ({slug, scope, paging = false, direct = false, request, onRetired}) => {
     if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(slug) || !/^[0-9a-f]{64}$/.test(scope)) return null;
     const unavailable = () => new Error("Conversation backend is unavailable");
+    const readOrSend = (path, signal, options) => request(`/codex/conversations/${encodeURIComponent(slug)}/${path}`, {
+      signal, mode: "same-origin", credentials: "same-origin", redirect: "error", cache: "no-store",
+      ...options, headers: {"X-Workspace-Conversation-Scope": scope, ...options.headers},
+    }).catch(error => {
+      if (!signal?.aborted && error.status === 404 && error.code === "conversation_scope_retired") onRetired?.();
+      throw error;
+    });
     return {
       threadPage({cursor, signal}) {
-        if (cursor != null) throw unavailable();
-        return request(`/codex/conversations/${encodeURIComponent(slug)}/thread/page`, {
-          signal, mode: "same-origin", credentials: "same-origin", redirect: "error", cache: "no-store",
-          headers: {"X-Workspace-Conversation-Scope": scope},
-        }).catch(error => {
-          if (!signal?.aborted && error.status === 404 && error.code === "conversation_scope_retired") onRetired?.();
-          throw error;
-        });
+        if (!paging && cursor != null) throw unavailable();
+        const query = cursor == null ? "" : `?cursor=${encodeURIComponent(cursor)}`;
+        return readOrSend(`thread/page${query}`, signal, {readSendFrontier: paging && cursor == null});
       },
+      ...(direct ? {message(attempt, retry, signal) {
+        return readOrSend("message", signal, {
+          method: "POST", expectedStatus: 202,
+          headers: {"X-Workspace-Send-Frontier": attempt.selection},
+          body: JSON.stringify({message: attempt.message, clientUserMessageId: attempt.id, retry}),
+        });
+      }} : {}),
       thread() { throw unavailable(); },
     };
   };
 
-  const mountProtectedLeadConversation = ({body, page, browser, assets, request}) => {
+  const mountProtectedDirectComposer = ({page, browser, client, assets, key, currentScope, frontier, consume, refresh}) => {
+    const form = page.getElementById("message-form");
+    const textarea = form?.elements.message;
+    const send = page.getElementById("message-send");
+    const check = page.getElementById("message-check-delivery");
+    const notice = page.getElementById("message-submission-status");
+    if (!client.message || !check || !notice || (form && (!textarea || !send))) return null;
+    const maxBytes = Number(textarea?.maxLength ?? check.dataset.maxMessageBytes);
+    const storageError = "Browser storage is unavailable; messages cannot be submitted safely.";
+    const unknown = "Message delivery could not be confirmed.";
+    const validText = text => typeof text === "string" && text.length > 0 &&
+      new TextEncoder().encode(text).length <= maxBytes;
+    const freshText = draft => {
+      // Use the shared decoder's whitespace set before checking the native
+      // plain-text rule. Keep saved attempts eligible for exact lookup.
+      const text = draft.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+      return validText(text) && !/[\u0000\uD800-\uDFFF]/u.test(text) &&
+        (!text.startsWith("/") || text.startsWith("//")) ? text : "";
+    };
+    const submissions = createReadScope();
+    let storage;
+    try { storage = browser.sessionStorage; } catch (_) {}
+    const store = assets.createDurableAttemptStore?.({storage, key: `workspace-portal.protected-direct.${key}`,
+      decode: (_id, value) => /^[0-9a-f]{64}$/.test(value?.selection) && validText(value?.message) ? value : null});
+    let attempts = store?.load(), attempt = attempts?.[0] || null;
+    let blocked = !attempts, active = null, draftGeneration = 0;
+    const show = message => {
+      notice.textContent = message;
+      notice.hidden = !message;
+      notice.classList.toggle("warning", message !== "Sent");
+    };
+    if (blocked && form) show(storageError);
+    else if (attempt) {
+      if (textarea && !textarea.value) textarea.value = attempt.message;
+      show(unknown);
+    }
+    const update = () => {
+      check.hidden = !attempt;
+      check.disabled = blocked || Boolean(active) || !currentScope();
+      if (send) send.disabled = blocked || Boolean(attempt || active) || !currentScope() || !frontier() || !freshText(textarea.value);
+    };
+    const pause = () => { submissions.pause(); submissions.resume(); active = null; update(); };
+    const submit = async retry => {
+      if (blocked || active || !currentScope() || Boolean(attempt) !== retry) return;
+      const selection = frontier(), draft = textarea?.value ?? "", generation = draftGeneration;
+      const text = freshText(draft);
+      if (!retry && (!form || !selection || !text)) return;
+      attempts = store.load();
+      if (!attempts || (retry ? JSON.stringify(attempts[0]) !== JSON.stringify(attempt) : attempts.length !== 0)) {
+        blocked = true; show(form ? storageError : unknown); update(); return;
+      }
+      if (!retry) {
+        const next = {id: browser.crypto.randomUUID(), message: text, selection};
+        if (!store.store(next)) { blocked = true; show(storageError); update(); return; }
+        attempt = next;
+      }
+      const original = attempt;
+      // Allow the server's 30-second operation after its bounded body read.
+      const read = submissions.begin(35_000);
+      active = read;
+      consume();
+      show(retry ? "Checking delivery…" : "Sending…");
+      update();
+      const current = () => currentScope() && active === read && read.isCurrent();
+      const settle = (sent) => {
+        consume();
+        const saved = store.load();
+        if (!saved || JSON.stringify(saved[0]) !== JSON.stringify(original) || !store.remove(original.id)) {
+          blocked = true; show(form ? storageError : unknown); return;
+        }
+        attempt = null;
+        if (sent && textarea && draftGeneration === generation && textarea.value === draft &&
+          (text === original.message || retry && draft === original.message)) {
+          textarea.value = "";
+          draftGeneration++;
+        }
+        show(sent ? "Sent" : "The message was not sent.");
+        refresh();
+      };
+      let abortRead;
+      const aborted = new Promise((_, reject) => {
+        abortRead = () => reject(read.signal.reason);
+        read.signal.addEventListener("abort", abortRead, {once: true});
+      });
+      try {
+        const receipt = await Promise.race([client.message(original, retry, read.signal), aborted]);
+        if (!current() || read.signal.aborted) return;
+        if (receipt?.clientUserMessageId !== original.id || receipt.turnId !== "" || receipt.steered !== false || receipt.queuedSubmissionId) {
+          show(unknown);
+        } else settle(true);
+      } catch (error) {
+        if (!current()) return;
+        if (read.signal.aborted) show(unknown);
+        else if (error.status === 503 && error.code === "message_not_sent" && error.notSent) settle(false);
+        else if (error.status === 409 && error.code === "message_pending" && error.pending &&
+          error.clientUserMessageId === original.id && error.delivery === "") show("Message delivery is pending.");
+        else show(unknown);
+      } finally {
+        read.signal.removeEventListener("abort", abortRead);
+        read.finish();
+        if (active === read) active = null;
+        update();
+      }
+    };
+    textarea?.addEventListener("input", () => { draftGeneration++; update(); });
+    textarea?.addEventListener("keydown", event => {
+      if (!shouldSubmitMessage(event)) return;
+      event.preventDefault();
+      if (!send.disabled) form.requestSubmit();
+    });
+    form?.addEventListener("submit", event => { event.preventDefault(); void submit(false); });
+    check.addEventListener("click", () => { void submit(true); });
+    update();
+    return {update, pause};
+  };
+
+  const mountProtectedLeadConversation = ({body, page, browser, assets, request, fetchRequest}) => {
     const slug = body.dataset.session;
     const scope = body.dataset.conversationScope;
+    const paging = body.dataset.protectedPaging === "true";
+    const directKey = body.dataset.protectedDirectKey || "";
+    const direct = paging && /^[0-9a-f]{64}$/.test(directKey);
     const entries = page.getElementById("transcript-entries");
     const notice = page.getElementById("conversation-connection");
-    let retired = false, navigating = false;
-    const client = createProtectedLeadClient({slug, scope, request, onRetired: retire});
+    const transcript = paging ? page.getElementById("transcript") : null;
+    let retired = false, navigating = false, goalView = null;
+    const client = createProtectedLeadClient({slug, scope, paging, direct, request, onRetired: retire});
     if (!entries || !notice) return;
     if (!client || !hasTranscriptPagingHelpers(assets)) {
       entries.textContent = "Conversation backend is unavailable.";
       return;
     }
     const history = assets.createTranscriptHistory();
+    const reads = createReadScope();
+    const controls = page.getElementById("history-controls");
+    const older = page.getElementById("load-older");
+    const repair = page.getElementById("repair-history");
     let threadID = "", sync = null;
-    const currentScope = () => !page.hidden && body.dataset.session === slug && body.dataset.conversationScope === scope;
-    const clear = () => { history.clear(); entries.replaceChildren(); };
+    let historyRead = null, displayedFrontier = "", retryKind = "";
+    let newestFence = new AbortController(), historyLost = false, composer = null;
+    const changedHistory = new Error("Conversation history changed");
+    const currentScope = () => !page.hidden && body.dataset.session === slug && body.dataset.conversationScope === scope &&
+      (body.dataset.protectedPaging === "true") === paging && (body.dataset.protectedDirectKey || "") === directKey;
+    const consume = () => {
+      displayedFrontier = "";
+      newestFence.abort();
+      newestFence = new AbortController();
+      composer?.update();
+    };
+    const renderHistoryControls = () => {
+      if (!controls) return;
+      older.hidden = !history.hasOlder || history.gap || Boolean(retryKind);
+      repair.hidden = !history.repairCursor && !retryKind;
+      older.disabled = repair.disabled = Boolean(historyRead);
+      controls.hidden = older.hidden && repair.hidden;
+    };
+    const clear = () => {
+      displayedFrontier = "";
+      reads.pause(); reads.resume();
+      historyRead = null; retryKind = "";
+      history.clear(); entries.replaceChildren(); renderHistoryControls(); composer?.update();
+    };
+    const showConnectionLoss = (error, retry) => assets.renderConnectionStatus(notice, {
+      status: "reconnecting", error, showWarning: true, lastSuccessAt: null,
+    }, retry);
+    const loseHistory = error => {
+      clear();
+      // Keep the shared sync lane. A Newest that started before the loss
+      // cannot restore its rows, status or selection even if abort arrives late.
+      consume();
+      historyLost = true;
+      showConnectionLoss(error, () => sync?.retry());
+    };
     function retire() {
       if (retired) return;
       retired = true;
       clear();
+      composer?.pause();
+      goalView?.invalidate?.();
       sync?.destroy();
-      assets.renderConnectionStatus(notice, {
-        status: "reconnecting", error: "Conversation backend is unavailable", showWarning: true, lastSuccessAt: null,
-      }, () => {
+      showConnectionLoss("Conversation backend is unavailable", () => {
         if (navigating || !currentScope()) return;
         navigating = true;
         browser.location.replace(`/${encodeURIComponent(slug)}/`);
@@ -1833,30 +2008,43 @@
       // Only a transient failure uses the notice's automatic retry wording.
       notice.firstChild.textContent = "Conversation backend is unavailable.";
     }
-    sync = assets.createConversationSync({
-      eventStream: false,
-      window: browser,
-      document: page,
-      read: async (signal) => {
-        if (retired || !currentScope()) throw new Error("Conversation backend is unavailable");
-        const result = await assets.readTranscriptPage(client, {signal, expectedThreadId: threadID || undefined});
-        if (result.legacy || result.status !== "idle" || result.hasOlder || result.olderCursor != null ||
-            result.entries.length !== 2 ||
-            result.entries[0]?.kind !== "userMessage" || result.entries[1]?.kind !== "agentMessage" ||
-            !/^event\/[1-9][0-9]*\/input_received$/.test(result.entries[0].itemId) ||
-            !/^[0-9a-f]{32}\/0$/.test(result.entries[1].itemId) ||
-            result.entries.some(entry => typeof entry.text !== "string")) {
-          throw new Error("Conversation backend is unavailable");
+    const readPage = async (signal, cursor) => {
+      if (retired || !currentScope()) throw new Error("Conversation backend is unavailable");
+      const result = await assets.readTranscriptPage(client, {signal, cursor, expectedThreadId: threadID || undefined});
+      if (result.legacy || result.status !== "idle" || result.hasOlder !== (result.olderCursor != null) ||
+          (!paging && (result.hasOlder || result.entries.length !== 2)) ||
+          !result.entries.length || result.entries.length % 2 !== 0 ||
+          result.entries.some((entry, index) => typeof entry?.text !== "string" ||
+            (index % 2 === 0 ? entry.kind !== "userMessage" || !/^event\/[1-9][0-9]*\/input_received$/.test(entry.itemId) :
+              entry.kind !== "agentMessage" || !/^[0-9a-f]{32}\/0$/.test(entry.itemId)))) {
+        throw new Error("Conversation backend is unavailable");
+      }
+      return result;
+    };
+    const applyPage = (result, isCurrent, kind) => {
+      if (!isCurrent()) return;
+      if (retired || !currentScope()) { clear(); return; }
+      if (paging) {
+        const previous = new Map(history.entries.map(entry => [entry.itemId, entry]));
+        if (result.entries.some(entry => {
+          const existing = previous.get(entry.itemId);
+          return existing && JSON.stringify(existing) !== JSON.stringify(entry);
+        })) throw changedHistory;
+      }
+      threadID = result.threadId;
+      const {changed, reset} = kind === "older" ? history.applyOlder(result) :
+        kind === "repair" ? history.applyRepair(result) : history.applyNewest(result);
+      let anchor, anchorOffset;
+      if (reset || changed.size || entries.childNodes.length !== history.rows.length) {
+        if (kind !== "newest" && transcript) {
+          anchor = firstVisibleTranscriptRow(transcript, entries.children);
+          if (anchor) anchorOffset = anchor.getBoundingClientRect().top - transcript.getBoundingClientRect().top;
         }
-        return result;
-      },
-      apply: (result, {isCurrent}) => {
-        if (!isCurrent()) return;
-        if (retired || !currentScope()) { clear(); return; }
-        threadID = result.threadId;
-        const {changed, reset} = history.applyNewest(result);
-        if (!reset && !changed.size && entries.childNodes.length === 2) return;
+        const previousNodes = new Map([...entries.childNodes].filter(node => node.dataset?.transcriptEntryKey)
+          .map(node => [node.dataset.transcriptEntryKey, node]));
         const nodes = history.rows.map(({entry, key}) => {
+          const existing = previousNodes.get(key);
+          if (!reset && existing && !changed.has(key)) return existing;
           const message = page.createElement("div");
           message.className = `message ${assets.transcriptEntryPresentation(entry).kind}`;
           message.dataset.transcriptEntryKey = key;
@@ -1868,16 +2056,139 @@
           message.append(footer);
           return message;
         });
-        if (isCurrent() && currentScope()) entries.replaceChildren(...nodes);
+        if (!isCurrent() || !currentScope()) { clear(); return; }
+        entries.replaceChildren(...nodes);
+      }
+      if (kind === "newest") {
+        const value = result[protectedSendFrontier];
+        displayedFrontier = paging && !history.gap && typeof value === "string" && /^[0-9a-f]{64}$/.test(value) ? value : "";
+        retryKind = "";
+        composer?.update();
+      }
+      renderHistoryControls();
+      if (anchor?.isConnected) {
+        const offset = anchor.getBoundingClientRect().top - transcript.getBoundingClientRect().top;
+        transcript.scrollTop += offset - anchorOffset;
+      }
+    };
+    const pageCursor = kind => kind === "older" ? history.olderCursor : history.repairCursor;
+    const readEarlier = async kind => {
+      if (retired || !currentScope() || historyRead) return;
+      const cursor = pageCursor(kind);
+      if (!cursor) return;
+      const version = history.repairVersion;
+      const read = reads.begin(assets.refreshPolicy?.transcriptDeadlineMs);
+      historyRead = read;
+      retryKind = "";
+      const isCurrent = () => historyRead === read && read.isCurrent() && currentScope() && !retired;
+      const samePage = () => isCurrent() && version === history.repairVersion && cursor === pageCursor(kind);
+      renderHistoryControls();
+      try {
+        const result = await readPage(read.signal, cursor);
+        if (!samePage()) return;
+        read.signal.throwIfAborted();
+        applyPage(result, isCurrent, kind);
+        retryKind = "";
+      } catch (error) {
+        if (!samePage()) return;
+        displayedFrontier = "";
+        composer?.update();
+        if (error.code === "transcript_cursor_expired" || error.code === "transcript_reset_required") {
+          history.invalidateCursor();
+          sync.scheduleRefresh(0);
+        } else if (error instanceof TypeError || read.error(error)?.name === "TimeoutError") {
+          retryKind = kind;
+        } else {
+          loseHistory(error === changedHistory ? error.message : "Conversation backend is unavailable");
+        }
+      } finally {
+        read.finish();
+        if (historyRead === read) {
+          historyRead = null;
+          renderHistoryControls();
+        }
+      }
+    };
+    older?.addEventListener("click", () => { void readEarlier("older"); });
+    repair?.addEventListener("click", () => { void readEarlier(history.repairCursor ? "repair" : retryKind); });
+    sync = assets.createConversationSync({
+      eventStream: false,
+      window: browser,
+      document: page,
+      read: async signal => {
+        const fence = newestFence.signal;
+        try {
+          const result = await readPage(paging ? AbortSignal.any([signal, fence]) : signal);
+          return {result, fence};
+        } catch (error) {
+          if (!fence.aborted) throw error;
+          return null;
+        }
+      },
+      apply: (reply, {isCurrent}) => {
+        if (!reply || reply.fence.aborted) return;
+        try {
+          applyPage(reply.result, isCurrent, "newest");
+        } catch (error) {
+          if (error === changedHistory) loseHistory(error.message);
+          throw error;
+        }
+        if (historyLost && isCurrent() && currentScope() && !retired) {
+          historyLost = false;
+          // The sync lane may already have completed a fenced cycle internally.
+          assets.renderConnectionStatus(notice, {status: "connected"}, () => sync?.retry());
+        }
       },
       onStateChange: state => {
-        if (retired) return;
+        if (retired || historyLost) return;
         if (state.error || state.httpStatus || state.status === "offline" || !currentScope()) clear();
         assets.renderConnectionStatus(notice, state, () => sync?.retry());
       },
     });
-    browser.addEventListener("pagehide", clear);
-    page.addEventListener("visibilitychange", () => { if (page.hidden) clear(); });
+    if (direct) {
+      composer = mountProtectedDirectComposer({
+        page, browser, client, assets, key: directKey, currentScope: () => !retired && currentScope(),
+        frontier: () => displayedFrontier, consume, refresh: () => sync?.retry(),
+      });
+      new browser.MutationObserver(() => {
+        if (!currentScope()) { clear(); composer?.pause(); }
+      }).observe(body, {attributes: true, attributeFilter: ["data-session", "data-conversation-scope", "data-protected-paging", "data-protected-direct-key"]});
+    }
+    if (page.getElementById("goal-strip") && typeof fetchRequest === "function" &&
+        typeof assets.createConversationClient === "function") {
+      const scopedFetch = (path, options = {}) => {
+        if (retired || !currentScope()) return Promise.reject(new Error("Conversation backend is unavailable"));
+        const headers = new Headers(options.headers);
+        if (headers.has("X-Workspace-Conversation-Scope") && headers.get("X-Workspace-Conversation-Scope") !== scope) {
+          return Promise.reject(new Error("Conversation backend is unavailable"));
+        }
+        headers.set("X-Workspace-Conversation-Scope", scope);
+        return fetchRequest(path, {...options, headers, mode: "same-origin", credentials: "same-origin",
+          redirect: "error", cache: "no-store"});
+      };
+      const goals = assets.createConversationClient({id: slug, basePath: "/codex", fetch: scopedFetch});
+      const goalPage = async options => {
+        try { return await goals.goalPage(options); }
+        catch (error) {
+          if (!options?.signal?.aborted && error.status === 404 && error.code === "conversation_scope_retired") retire();
+          throw error;
+        }
+      };
+      import("/static/goal-ui.js?v=3").then(({mountGoalView}) => {
+        if (!retired && currentScope()) goalView = mountGoalView({document: page,
+          isCurrent: () => !retired && currentScope(), directory: {goalPage}});
+      }).catch(() => {
+        const strip = page.getElementById("goal-strip");
+        if (strip) { strip.hidden = false; strip.disabled = true; }
+      });
+    }
+    const suspend = () => { clear(); composer?.pause(); };
+    browser.addEventListener("pagehide", suspend);
+    page.addEventListener("visibilitychange", () => { if (page.hidden) suspend(); });
+    return {sendFrontier: () => {
+      if (retired || !currentScope()) displayedFrontier = "";
+      return displayedFrontier;
+    }};
   };
 
   const createPiConversationScope = ({body, fetchRequest}) => {
@@ -1998,7 +2309,7 @@
       creationSubmitEligible, effortSelectionForModelRefresh, loadCreationDraft, normalizeCreationDraft, automaticGoalsCreationFields, restoreAutomaticGoalsCreation,
       creationDraftCatalogRecovery, planSessionCreationSettings, planSessionDraftKey, storeCreationDraft,
       creationCLICommand, createPiWorkflowPage, createPiConversationScope, scopedConversationStorage, storageThreadSegment,
-      createProtectedLeadClient, mountProtectedLeadConversation,
+      createProtectedLeadClient, mountProtectedLeadConversation, mountProtectedDirectComposer,
     };
     return;
   }
@@ -2010,7 +2321,7 @@
   const body = document.body;
   if (body.hasAttribute("data-protected-lead")) {
     mountProtectedLeadConversation({body, page: document, browser: window, assets: conversationAssets,
-      request: createRequest(globalThis.fetch.bind(globalThis))});
+      request: createRequest(globalThis.fetch.bind(globalThis)), fetchRequest: globalThis.fetch.bind(globalThis)});
     return;
   }
   const imageDialog = document.getElementById("chat-image-dialog");
@@ -6735,8 +7046,7 @@
       .map((node) => [node.dataset.transcriptEntryKey, node]));
     const oldDates = new Map([...transcriptEntriesRoot.children].filter((node) => node.dataset.transcriptDateKey)
       .map((node) => [node.dataset.transcriptDateKey, node]));
-    const anchor = !follow ? [...transcriptEntriesRoot.children].find((node) =>
-      node.getBoundingClientRect().bottom > transcript.getBoundingClientRect().top) : null;
+    const anchor = !follow ? firstVisibleTranscriptRow(transcript, transcriptEntriesRoot.children) : null;
     const anchorTop = anchor?.getBoundingClientRect().top;
     const anchorKey = anchor?.dataset.transcriptEntryKey;
     const anchorDateKey = anchor?.dataset.transcriptDateKey;

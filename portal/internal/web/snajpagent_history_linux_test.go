@@ -16,6 +16,7 @@ import (
 	"reflect"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -29,6 +30,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
@@ -427,7 +429,7 @@ func newProtectedHistoryFixture(t *testing.T, sensitive, attachments bool) *prot
 	return newProtectedHistoryFixtureWithCommitment(t, sensitive, attachments, false)
 }
 
-func newProtectedHistoryFixtureWithCommitment(t *testing.T, sensitive, attachments, committed bool) *protectedHistoryFixture {
+func newProtectedHistoryFixtureWithCommitment(t *testing.T, sensitive, attachments, committed bool, gateway ...string) *protectedHistoryFixture {
 	t.Helper()
 	if os.Geteuid() == 0 {
 		t.Skip("the managed owner requires a non-root workspace UID")
@@ -435,6 +437,10 @@ func newProtectedHistoryFixtureWithCommitment(t *testing.T, sensitive, attachmen
 	s, prepared, receipt, spec := snajpagentCompositionFixture(t)
 	receipt.Request.Sensitive = sensitive
 	prepared.Preparation.Snapshot.Input.Sensitive = sensitive
+	if len(gateway) == 1 {
+		receipt.Request.HostProvider = gateway[0]
+		prepared.Preparation.Snapshot.Input.Provider = gateway[0]
+	}
 	if !attachments {
 		receipt.Request.InitialInput.AttachmentIDs = []string{}
 		prepared.Preparation.Snapshot.Input.Attachments = []string{}
@@ -654,11 +660,17 @@ func (f *protectedHistoryFixture) mountedLanding(t *testing.T) string {
 	}
 	for _, forbidden := range []string{
 		"prompt [masked]", "answer [masked]", "Review the existing workspace", f.audience.handle.Conversation.NativeID,
-		"id=\"message-form\"", "id=\"session-actions\"", "id=\"session-tab-team\"", "id=\"history-controls\"",
+		"id=\"message-form\"", "id=\"session-actions\"", "id=\"session-tab-team\"",
 	} {
 		if strings.Contains(body, forbidden) {
 			t.Fatalf("shell disclosed %q", forbidden)
 		}
+	}
+	services := f.config.SnajpagentHistory
+	paging := services != nil && services.protected != nil && services.protected.paging
+	if strings.Contains(body, `data-protected-paging="true"`) != paging ||
+		strings.Contains(body, `id="history-controls"`) != paging {
+		t.Fatal("landing paging controls differed from trusted capability")
 	}
 	f.grant, _ = f.server.snajpagentHistory.observedHistoryGrant(f.audience.receipt)
 	return match[1]
@@ -680,6 +692,81 @@ func TestInstalledSnajpagentReadDoesNotUseFixtureHistory(t *testing.T) {
 	config.SnajpagentNew.CheckHistoryPair = func(context.Context) error { return nil }
 	if snajpagentHistoryServices(config) != nil {
 		t.Fatal("qualified installed reader selected fixture history")
+	}
+}
+
+func TestSnajpagentPairedHistoryRequiresColdAdmission(t *testing.T) {
+	allow := func(ctx context.Context) error { return ctx.Err() }
+	for _, mode := range []GatewayTurnsMode{GatewayTurnsRead, GatewayTurnsWrite} {
+		config := Config{AuthorityDir: "/fixture/authority", SnajpagentNew: &SnajpagentNewServices{
+			GatewayTurns: mode, GatewayProvider: "fixture-gateway",
+			CheckHistoryPair: allow, CheckAuthority: allow,
+		}}
+		if snajpagentHistoryServices(config) != nil {
+			t.Fatalf("paired %s accepted without cold admission", mode)
+		}
+		config.CheckSnajpagentColdAdmission = func(ctx context.Context, _ *os.File) error { return ctx.Err() }
+		config.SnajpagentNew.GatewayTextV1 = true
+		if snajpagentHistoryServices(config) != nil {
+			t.Fatalf("paired %s selected the legacy declaration too", mode)
+		}
+	}
+}
+
+func TestSnajpagentPairedHistorySeparatesStopAuthorities(t *testing.T) {
+	for _, mode := range []GatewayTurnsMode{GatewayTurnsRead, GatewayTurnsWrite} {
+		t.Run(string(mode), func(t *testing.T) {
+			fresh, recovery := 0, 0
+			config := Config{AuthorityDir: "/fixture/authority", CheckSnajpagentColdAdmission: func(context.Context, *os.File) error { return nil },
+				SnajpagentNew: &SnajpagentNewServices{
+					HostStateRoot: "/fixture/native", HostHelper: "/fixture/helper", GatewayTurns: mode,
+					GatewayProvider: "fixture-gateway", CheckHistoryPair: func(context.Context) error { return nil },
+					CheckAuthority:    func(context.Context) error { return nil },
+					CheckStop:         func(context.Context) error { fresh++; return nil },
+					CheckStopRecovery: func(context.Context) error { recovery++; return nil },
+				}}
+			services := snajpagentHistoryServices(config)
+			if services == nil || services.protected == nil || services.protected.admitStopRecovery == nil ||
+				(services.protected.admitStop != nil) != (mode == GatewayTurnsWrite) {
+				t.Fatal("paired mode did not preserve distinct fresh and recovery Stop grants")
+			}
+			selection := snajpagentFrontierSelection{HostProvider: "fixture-gateway", Provider: string(providerconfig.Gateway)}
+			if err := services.protected.admitStopRecovery(t.Context(), SnajpagentReceiptScope{}, sessionlaunch.LeadCustody{}, selection); err != nil {
+				t.Fatal(err)
+			}
+			if mode == GatewayTurnsWrite {
+				if err := services.protected.admitStop(t.Context(), SnajpagentReceiptScope{}, sessionlaunch.LeadCustody{}, selection); err != nil {
+					t.Fatal(err)
+				}
+			}
+			selection.HostProvider = "other"
+			if err := services.protected.admitStopRecovery(t.Context(), SnajpagentReceiptScope{}, sessionlaunch.LeadCustody{}, selection); !errors.Is(err, sessionlaunch.ErrHeld) {
+				t.Fatalf("foreign selected gateway reached Stop recovery: %v", err)
+			}
+			if recovery != 1 || fresh != map[bool]int{false: 0, true: 1}[mode == GatewayTurnsWrite] {
+				t.Fatalf("Stop checks = fresh %d recovery %d", fresh, recovery)
+			}
+		})
+	}
+}
+
+func TestSnajpagentProtectedInterruptUsesStagedTransport(t *testing.T) {
+	response := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
+	request := httptest.NewRequest(http.MethodPost, "https://portal.example/codex/conversations/example/interrupt", strings.NewReader("{}"))
+	request.Header.Set("Origin", "https://portal.example")
+	server := &Server{config: Config{BaseURL: "https://portal.example"}}
+	if !server.stageSnajpagentWebStop(response, request) {
+		t.Fatal("protected interrupt did not stage through the bounded terminal transport")
+	}
+	if staged, _ := request.Context().Value(snajpagentWebStopKey{}).(bool); !staged {
+		t.Fatal("protected interrupt lost its staged marker")
+	}
+	if body, err := io.ReadAll(request.Body); err != nil || string(body) != "{}" {
+		t.Fatalf("protected interrupt body = %q, %v", body, err)
+	}
+	request = httptest.NewRequest(http.MethodPost, "https://portal.example/codex/conversations/example/message", strings.NewReader("{}"))
+	if transport := snajpagentHistoryRequestTransport(response, request); transport != nil {
+		t.Fatal("plain protected mutation gained the Stop transport")
 	}
 }
 
@@ -1305,6 +1392,8 @@ func (w *protectedHistoryResponse) SetWriteDeadline(deadline time.Time) error {
 	return nil
 }
 
+func (w *protectedHistoryResponse) SetReadDeadline(time.Time) error { return nil }
+
 func (w *protectedHistoryResponse) FlushError() error {
 	w.flushes++
 	return nil
@@ -1349,7 +1438,7 @@ func assertProtectedHistoryPage(t *testing.T, w *protectedHistoryResponse, f *pr
 	t.Helper()
 	var page backend.TranscriptPage
 	if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil || w.Code != http.StatusOK ||
-		w.Header().Get("Cache-Control") != "no-store" || !w.deadline.IsZero() ||
+		w.Header().Get("Cache-Control") != "no-store" || w.Header().Get(snajpagentSendFrontierHeader) != "" || !w.deadline.IsZero() ||
 		page.ThreadID != f.audience.handle.Conversation.NativeID || page.Status != "idle" ||
 		page.HasOlder || page.OlderCursor != nil || len(page.Entries) != 2 ||
 		page.Entries[0].ItemID != fmt.Sprintf("event/%d/input_received", f.initialSeq) ||
@@ -1569,12 +1658,16 @@ func TestSnajpagentProtectedHistoryRevocationOrders(t *testing.T) {
 // until the client reads. Recorder.Write only observes the application buffer.
 type protectedHistoryPipe struct {
 	net.Conn
-	writing chan struct{}
-	closed  chan struct{}
-	once    sync.Once
+	writing     chan struct{}
+	closed      chan struct{}
+	once        sync.Once
+	beforeWrite func([]byte)
 }
 
 func (p *protectedHistoryPipe) Write(b []byte) (int, error) {
+	if p.beforeWrite != nil {
+		p.beforeWrite(b)
+	}
 	select {
 	case p.writing <- struct{}{}:
 	default:
@@ -1610,11 +1703,29 @@ func (l *protectedHistoryListener) Close() error {
 
 func (l *protectedHistoryListener) Addr() net.Addr { return l.conn.LocalAddr() }
 
-func startProtectedHistoryHTTP(t *testing.T, f *protectedHistoryFixture, budget time.Duration, wrap func(http.ResponseWriter) http.ResponseWriter) (net.Conn, *protectedHistoryPipe) {
+func startProtectedHistoryPipe(t *testing.T, handler http.Handler, beforeWrite func([]byte)) (net.Conn, *protectedHistoryPipe) {
 	t.Helper()
 	serverConn, client := net.Pipe()
-	pipe := &protectedHistoryPipe{Conn: serverConn, writing: make(chan struct{}, 1), closed: make(chan struct{})}
+	pipe := &protectedHistoryPipe{Conn: serverConn, writing: make(chan struct{}, 1), closed: make(chan struct{}), beforeWrite: beforeWrite}
 	listener := &protectedHistoryListener{conn: pipe, done: make(chan struct{})}
+	server := &http.Server{Handler: handler}
+	done := make(chan error, 1)
+	go func() { done <- server.Serve(listener) }()
+	t.Cleanup(func() {
+		_ = client.Close()
+		_ = server.Close()
+		if err := <-done; !errors.Is(err, http.ErrServerClosed) {
+			t.Errorf("HTTP transport server: %v", err)
+		}
+	})
+	if err := client.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	return client, pipe
+}
+
+func startProtectedHistoryHTTP(t *testing.T, f *protectedHistoryFixture, budget time.Duration, wrap func(http.ResponseWriter) http.ResponseWriter) (net.Conn, *protectedHistoryPipe) {
+	t.Helper()
 	grant := f.grant
 	handler := f.server.Handler()
 	mounted := f.server.snajpagentHistoryIssuer() != nil
@@ -1626,7 +1737,7 @@ func startProtectedHistoryHTTP(t *testing.T, f *protectedHistoryFixture, budget 
 		}
 		host = origin.Host
 	}
-	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client, pipe := startProtectedHistoryPipe(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		if !mounted {
 			ctx = context.WithValue(ctx, snajpagentHistoryGrantKey{}, grant)
@@ -1640,19 +1751,7 @@ func startProtectedHistoryHTTP(t *testing.T, f *protectedHistoryFixture, budget 
 			w = wrap(w)
 		}
 		handler.ServeHTTP(w, r.WithContext(ctx))
-	})}
-	done := make(chan error, 1)
-	go func() { done <- server.Serve(listener) }()
-	t.Cleanup(func() {
-		_ = client.Close()
-		_ = server.Close()
-		if err := <-done; !errors.Is(err, http.ErrServerClosed) {
-			t.Errorf("HTTP transport server: %v", err)
-		}
-	})
-	if err := client.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
+	}), nil)
 	if _, err := fmt.Fprintf(client, "GET %s HTTP/1.1\r\nHost: %s\r\nOrigin: %s\r\nX-Workspace-Conversation-Scope: %s\r\nConnection: close\r\n\r\n",
 		f.path, host, f.config.BaseURL, grant.scope); err != nil {
 		t.Fatal(err)
@@ -1824,4 +1923,66 @@ func TestSnajpagentProtectedHistoryHTTPTransportHolds(t *testing.T) {
 			t.Fatalf("revoked transport sent rows or retained custody: status=%d pins=%d", status, f.livePins.Load())
 		}
 	})
+}
+
+func TestSnajpagentProtectedHistoryHTTPTransportFraming(t *testing.T) {
+	for _, size := range []int{32, 24 << 10} {
+		t.Run(strconv.Itoa(size), func(t *testing.T) {
+			f := newProtectedHistoryFixture(t, false, false)
+			services := f.server.snajpagentHistory.services.protected
+			open := services.open
+			services.open = func(ctx context.Context, pool *history.HelperPool, req snajpagentProtectedSourceRequest) (snajpagentPinnedHistory, error) {
+				pin, err := open(ctx, pool, req)
+				if err != nil {
+					return pin, err
+				}
+				source := pin.source
+				pin.source = protectedHistorySourceFunc(func(ctx context.Context, req history.PageRequest) (history.NativePage, error) {
+					page, err := source.ReadHistoryPage(ctx, req)
+					if err == nil {
+						page.Rows[1].Text = strings.Repeat("x", size)
+					}
+					return page, err
+				})
+				return pin, nil
+			}
+			var returned atomic.Bool
+			var writes, late atomic.Int32
+			handler := f.server.Handler()
+			client, pipe := startProtectedHistoryPipe(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				defer returned.Store(true)
+				ctx := context.WithValue(req.Context(), snajpagentHistoryGrantKey{}, f.grant)
+				handler.ServeHTTP(w, req.WithContext(ctx))
+			}), func(_ []byte) {
+				writes.Add(1)
+				if returned.Load() {
+					late.Add(1)
+				} else {
+					assertProtectedHistoryTransportFence(t, f)
+				}
+			})
+			if _, err := fmt.Fprintf(client, "GET %s HTTP/1.1\r\nHost: fixture\r\nOrigin: %s\r\nX-Workspace-Conversation-Scope: %s\r\nConnection: close\r\n\r\n",
+				f.path, f.config.BaseURL, f.grant.scope); err != nil {
+				t.Fatal(err)
+			}
+			awaitProtectedHistorySignal(t, pipe.writing)
+			assertProtectedHistoryTransportFence(t, f)
+			reply, err := http.ReadResponse(bufio.NewReader(client), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, err := io.ReadAll(reply.Body)
+			_ = reply.Body.Close()
+			awaitProtectedHistorySignal(t, pipe.closed)
+			if err != nil || reply.StatusCode != http.StatusOK ||
+				reply.ContentLength != int64(len(body)) || len(reply.TransferEncoding) != 0 ||
+				late.Load() != 0 || !strings.Contains(string(body), strings.Repeat("x", size)) {
+				t.Fatalf("framing status %d, length %d/%d, encodings %v, late writes %d, error %v",
+					reply.StatusCode, reply.ContentLength, len(body), reply.TransferEncoding, late.Load(), err)
+			}
+			if writes.Load() == 0 || size > 4096 && writes.Load() < 2 || f.opens.Load() != 1 || f.reads.Load() != 1 {
+				t.Fatalf("unexpected writes %d, pins %d, reads %d", writes.Load(), f.opens.Load(), f.reads.Load())
+			}
+		})
+	}
 }

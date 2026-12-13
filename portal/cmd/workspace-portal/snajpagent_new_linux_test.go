@@ -465,7 +465,243 @@ func TestSnajpagentColdDecisionFreezesSelectionAndOrdinaryAbsence(t *testing.T) 
 	})
 }
 
-func TestSnajpagentColdDecisionChecksProvisionedPairBeforeHold(t *testing.T) {
+func TestSnajpagentColdPairedServiceComposer(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("installed portal runs as workspace owner")
+	}
+	for _, mode := range []string{"read", "write"} {
+		t.Run(mode, func(t *testing.T) {
+			root := t.TempDir()
+			state := filepath.Join(root, "state")
+			workspace := filepath.Join(root, "workspace")
+			options := serveOptions{
+				workspace: workspace, workspaceName: "fixture", userStateRoot: state,
+				authorityDir:   filepath.Join(root, "runtime", "authority"),
+				transitionLock: filepath.Join(state, "transition.lock"), packageRoot: filepath.Join(root, "app"),
+			}
+			authority := snajpagentNewAuthority{Schema: 3, GatewayTurns: mode,
+				WorkspaceName: options.workspaceName, WorkspaceRoot: options.workspace, GatewayProvider: "fixture",
+				OwnerUID: os.Geteuid(), OwnerHome: filepath.Join(root, "home"), StateRoot: filepath.Join(root, "native-state"),
+				HostHelper: fixtureSnajpagentHostHelper, NixStore: fixtureSnajpagentNixStore}
+			current := authority
+			native := filepath.Join(root, "native", "bin", "snajpagent")
+			currentNative := native
+			var audienceErr, loadErr, pairErr error
+			var cancelAudience, cancelLoad context.CancelFunc
+			audienceChecks, pairChecks, opens := 0, 0, 0
+			audience := func(ctx context.Context, name, gotWorkspace string) error {
+				audienceChecks++
+				if cancelAudience != nil {
+					cancelAudience()
+					return ctx.Err()
+				}
+				if name != options.workspaceName || gotWorkspace != options.workspace || audienceErr != nil {
+					if audienceErr != nil {
+						return audienceErr
+					}
+					return errors.New("wrong registered Web audience")
+				}
+				return ctx.Err()
+			}
+			options.snajpagentReadAudience = audience
+			dependencies := snajpagentColdDependencies{
+				load: func() (snajpagentNewAuthority, error) {
+					if cancelLoad != nil {
+						cancelLoad()
+						return current, loadErr
+					}
+					return current, nil
+				},
+				verifyPackage: func(serveOptions, snajpagentNewAuthority) error { return nil },
+				verifyPair: func(gotOptions serveOptions, gotAuthority snajpagentNewAuthority) (string, error) {
+					pairChecks++
+					if gotOptions.packageRoot != options.packageRoot || gotAuthority != current || pairErr != nil {
+						if pairErr != nil {
+							return "", pairErr
+						}
+						return "", errors.New("changed package inputs")
+					}
+					return currentNative, nil
+				},
+				checkAbsent: func(context.Context, portalweb.SnajpagentInventoryScope, func(context.Context) error) error {
+					t.Fatal("paired service used ordinary absence")
+					return nil
+				},
+				openProvisioned: func(context.Context, string, inputdelivery.ManagedProvisionScope, inputdelivery.Gate) (*inputdelivery.ManagedStore, error) {
+					opens++
+					return nil, errors.New("unexpected store open")
+				},
+			}
+			decision := newSnajpagentColdDecision(options, audience, audience, dependencies)
+			services, cold, err := decision.prepare(t.Context())
+			if err != nil || services == nil || services.HostStateRoot != authority.StateRoot ||
+				services.HostHelper != authority.HostHelper || services.NixStore != authority.NixStore ||
+				services.AuthDirectory != snajpagentNewAuthDirectory(authority) ||
+				services.GatewayProvider != authority.GatewayProvider || services.GatewayTextV1 ||
+				services.GatewayTurns != portalweb.GatewayTurnsMode(mode) || services.CheckAuthority == nil ||
+				services.CheckHistoryPair == nil || services.CheckStopRecovery == nil ||
+				(services.CheckStop != nil) != (mode == "write") ||
+				services.CheckSubscriptionEnrollment != nil || cold == nil || opens != 0 {
+				t.Fatalf("paired service = %+v, cold=%t, err=%v, opens=%d", services, cold != nil, err, opens)
+			}
+			if audienceChecks != 2 || pairChecks != 2 {
+				t.Fatalf("preliminary and compose checks = audience %d pair %d", audienceChecks, pairChecks)
+			}
+
+			if err := services.CheckAuthority(t.Context()); err != nil {
+				t.Fatalf("authority recheck: %v", err)
+			}
+			if err := services.CheckHistoryPair(t.Context()); err != nil {
+				t.Fatalf("history-pair recheck: %v", err)
+			}
+			if audienceChecks != 4 || pairChecks != 4 || opens != 0 {
+				t.Fatalf("shared rechecks = audience %d pair %d opens %d", audienceChecks, pairChecks, opens)
+			}
+
+			original := current
+			if mode == "read" {
+				current.GatewayTurns = "write"
+			} else {
+				current.GatewayTurns = "read"
+			}
+			if err := services.CheckAuthority(t.Context()); !errors.Is(err, errSnajpagentNewAuthority) {
+				t.Fatalf("mode drift = %v", err)
+			}
+			current = original
+			currentNative = filepath.Join(root, "changed", "bin", "snajpagent")
+			if err := services.CheckHistoryPair(t.Context()); !errors.Is(err, errSnajpagentNewAuthority) {
+				t.Fatalf("native drift = %v", err)
+			}
+			currentNative = native
+			pairErr = errors.New("gateway-turns marker changed")
+			if err := services.CheckAuthority(t.Context()); !errors.Is(err, errSnajpagentNewAuthority) {
+				t.Fatalf("marker drift = %v", err)
+			}
+			pairErr = nil
+			audienceErr = errors.New("registered Web audience changed")
+			if err := services.CheckHistoryPair(t.Context()); !errors.Is(err, errSnajpagentNewAuthority) {
+				t.Fatalf("audience drift = %v", err)
+			}
+			audienceErr = nil
+			t.Run("audience cancellation", func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				cancelAudience = cancel
+				pairBefore := pairChecks
+				err := services.CheckHistoryPair(ctx)
+				cancelAudience = nil
+				if !errors.Is(err, context.Canceled) || pairChecks != pairBefore {
+					t.Fatalf("canceled audience = %v, pair checks %d -> %d", err, pairBefore, pairChecks)
+				}
+			})
+			t.Run("declaration cancellation", func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				cancelLoad = cancel
+				loadErr = errors.New("fixture declaration read interrupted")
+				audienceBefore, pairBefore := audienceChecks, pairChecks
+				err := services.CheckAuthority(ctx)
+				cancelLoad, loadErr = nil, nil
+				if !errors.Is(err, context.Canceled) || audienceChecks != audienceBefore || pairChecks != pairBefore {
+					t.Fatalf("canceled declaration = %v, audience checks %d -> %d, pair checks %d -> %d",
+						err, audienceBefore, audienceChecks, pairBefore, pairChecks)
+				}
+			})
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			if err := services.CheckAuthority(ctx); !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled recheck = %v", err)
+			}
+
+			// The returned service owns an immutable copy of the exact selected
+			// inputs, not the preparation object or a startup lock descriptor.
+			decision.options.packageRoot = filepath.Join(root, "replacement-app")
+			decision.authority.GatewayTurns = "other"
+			if err := services.CheckHistoryPair(t.Context()); err != nil {
+				t.Fatalf("prepared decision mutation changed frozen service: %v", err)
+			}
+
+			cliOptions := options
+			cliOptions.snajpagentReadAudience = nil
+			storedChecks, cliChecks := 0, 0
+			stored := func(ctx context.Context, name, gotWorkspace string) error {
+				storedChecks++
+				if name != options.workspaceName || gotWorkspace != options.workspace {
+					return errors.New("wrong stored registration")
+				}
+				return ctx.Err()
+			}
+			var cliErr error
+			var cancelCLI context.CancelFunc
+			cliRegistration := func(ctx context.Context, name, gotWorkspace string) error {
+				cliChecks++
+				if cancelCLI != nil {
+					cancelCLI()
+					return ctx.Err()
+				}
+				if name != options.workspaceName || gotWorkspace != options.workspace || cliErr != nil {
+					if cliErr != nil {
+						return cliErr
+					}
+					return errors.New("wrong explicit CLI registration")
+				}
+				return ctx.Err()
+			}
+			webless := newSnajpagentColdDecision(cliOptions, audience, stored, dependencies)
+			if got, _, err := webless.prepare(t.Context()); got != nil || !errors.Is(err, errSnajpagentNewAuthority) {
+				t.Fatalf("CLI preliminary decision = %+v, %v", got, err)
+			}
+			if got, err := webless.composePaired(t.Context()); got != nil || !errors.Is(err, errSnajpagentNewAuthority) {
+				t.Fatalf("CLI gained paired Web service = %+v, %v", got, err)
+			}
+			cliDecision := newSnajpagentColdDecision(cliOptions, audience, stored, dependencies)
+			if got, err := cliDecision.composePairedCLI(t.Context(), nil); got != nil || !errors.Is(err, errSnajpagentNewAuthority) {
+				t.Fatalf("CLI gained candidate without registration = %+v, %v", got, err)
+			}
+			canceled, cancelMissing := context.WithCancel(t.Context())
+			cancelMissing()
+			if got, err := cliDecision.composePaired(canceled); got != nil || !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled Web candidate without audience = %+v, %v", got, err)
+			}
+			if got, err := cliDecision.composePairedCLI(canceled, nil); got != nil || !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled CLI candidate without registration = %+v, %v", got, err)
+			}
+			cli, _, err := cliDecision.prepareWith(t.Context(), func(ctx context.Context) (*portalweb.SnajpagentNewServices, error) {
+				return cliDecision.composePairedCLI(ctx, cliRegistration)
+			})
+			if err != nil || cli == nil || cli.HostStateRoot != authority.StateRoot ||
+				cli.HostHelper != authority.HostHelper || cli.NixStore != "" || cli.AuthDirectory != "" ||
+				cli.GatewayProvider != "" || cli.GatewayTextV1 ||
+				cli.GatewayTurns != portalweb.GatewayTurnsMode(mode) || cli.CheckAuthority == nil ||
+				cli.CheckHistoryPair != nil || cli.CheckStop != nil || cli.CheckStopRecovery != nil ||
+				cli.CheckSubscriptionEnrollment != nil {
+				t.Fatalf("paired CLI = %+v, err=%v", cli, err)
+			}
+			if err := cli.CheckAuthority(t.Context()); err != nil {
+				t.Fatalf("CLI authority recheck: %v", err)
+			}
+			current.GatewayTurns = map[string]string{"read": "write", "write": "read"}[mode]
+			if err := cli.CheckAuthority(t.Context()); !errors.Is(err, errSnajpagentNewAuthority) {
+				t.Fatalf("CLI mode drift = %v", err)
+			}
+			current = original
+			cliErr = errors.New("registered CLI scope changed")
+			if err := cli.CheckAuthority(t.Context()); !errors.Is(err, errSnajpagentNewAuthority) {
+				t.Fatalf("CLI registration loss = %v", err)
+			}
+			cliErr = nil
+			ctx, cancel = context.WithCancel(t.Context())
+			cancelCLI = cancel
+			if err := cli.CheckAuthority(ctx); !errors.Is(err, context.Canceled) {
+				t.Fatalf("CLI registration cancellation = %v", err)
+			}
+			cancelCLI = nil
+			if storedChecks != 2 || cliChecks != 4 || opens != 0 {
+				t.Fatalf("paired CLI readers: stored=%d explicit=%d opens=%d", storedChecks, cliChecks, opens)
+			}
+		})
+	}
+}
+
+func TestSnajpagentColdDecisionChecksProvisionedPairBeforeStartup(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("installed portal runs as workspace owner")
 	}
@@ -499,8 +735,8 @@ func TestSnajpagentColdDecisionChecksProvisionedPairBeforeHold(t *testing.T) {
 				t.Fatal(err)
 			}
 			gate := func(_ context.Context, run func() error) error { return run() }
-			store, err := inputdelivery.ProvisionManaged(t.Context(), state,
-				inputdelivery.ManagedProvisionScope{WorkspaceName: options.workspaceName, Workspace: workspace}, gate,
+			scope := inputdelivery.ManagedProvisionScope{WorkspaceName: options.workspaceName, Workspace: workspace, StoreVersion: 2}
+			store, err := inputdelivery.ProvisionManaged(t.Context(), state, scope, gate,
 				func(context.Context, inputdelivery.ManagedProvisionScope) error { return nil })
 			if err != nil {
 				t.Fatal(err)
@@ -512,7 +748,7 @@ func TestSnajpagentColdDecisionChecksProvisionedPairBeforeHold(t *testing.T) {
 			if got := managedOpenFileCount(t, database); got != 0 {
 				t.Fatalf("provisioning fixture retained %d database descriptors", got)
 			}
-			t.Run("complete proof closes before hold", func(t *testing.T) {
+			t.Run("complete proof closes before success", func(t *testing.T) {
 				pairChecks, registrationChecks := 0, 0
 				var opened *inputdelivery.ManagedStore
 				registration := func(ctx context.Context, name, root string) error {
@@ -523,11 +759,13 @@ func TestSnajpagentColdDecisionChecksProvisionedPairBeforeHold(t *testing.T) {
 					return ctx.Err()
 				}
 				dependencies := pairedColdDependencies(t, authority, root, &pairChecks, &opened)
-				services, cold, err := prepareSnajpagentCold(t.Context(), options, registration, registration, dependencies)
-				if services != nil || !errors.Is(err, errSnajpagentNewAuthority) {
-					t.Fatalf("paired selection exposed service: %+v, %v", services, err)
+				selected := options
+				selected.snajpagentReadAudience = registration
+				services, cold, err := prepareSnajpagentCold(t.Context(), selected, registration, registration, dependencies)
+				if services == nil || err != nil {
+					t.Fatalf("paired selection did not compose service: %+v, %v", services, err)
 				}
-				if err := cold(t.Context(), transition); !errors.Is(err, errSnajpagentNewAuthority) || pairChecks != 4 || registrationChecks != 4 {
+				if err := cold(t.Context(), transition); err != nil || pairChecks != 5 || registrationChecks != 5 {
 					t.Fatalf("paired cold proof = %v, pair checks %d, registration checks %d", err, pairChecks, registrationChecks)
 				}
 				if got := managedOpenFileCount(t, database); got != 0 {
@@ -543,7 +781,7 @@ func TestSnajpagentColdDecisionChecksProvisionedPairBeforeHold(t *testing.T) {
 					if name != options.workspaceName || root != workspace {
 						return errors.New("wrong scope")
 					}
-					if registrationChecks >= 3 {
+					if registrationChecks >= 4 {
 						if opened == nil {
 							t.Fatal("audience changed before the provisioned store was returned")
 						}
@@ -551,12 +789,14 @@ func TestSnajpagentColdDecisionChecksProvisionedPairBeforeHold(t *testing.T) {
 					}
 					return ctx.Err()
 				}
-				services, cold, err := prepareSnajpagentCold(t.Context(), options, registration, registration,
+				selected := options
+				selected.snajpagentReadAudience = registration
+				services, cold, err := prepareSnajpagentCold(t.Context(), selected, registration, registration,
 					pairedColdDependencies(t, authority, root, &pairChecks, &opened))
-				if services != nil || !errors.Is(err, errSnajpagentNewAuthority) {
-					t.Fatalf("withdrawal selection exposed service: %+v, %v", services, err)
+				if services == nil || err != nil {
+					t.Fatalf("withdrawal selection did not compose service: %+v, %v", services, err)
 				}
-				if err := cold(t.Context(), transition); !errors.Is(err, errSnajpagentNewAuthority) || registrationChecks != 4 {
+				if err := cold(t.Context(), transition); !errors.Is(err, errSnajpagentNewAuthority) || registrationChecks != 5 {
 					t.Fatalf("late audience withdrawal = %v, registration checks %d", err, registrationChecks)
 				}
 				if got := managedOpenFileCount(t, database); got != 0 {
@@ -578,7 +818,7 @@ func TestSnajpagentColdDecisionChecksProvisionedPairBeforeHold(t *testing.T) {
 				verify := dependencies.verifyPair
 				dependencies.verifyPair = func(options serveOptions, authority snajpagentNewAuthority) (string, error) {
 					native, err := verify(options, authority)
-					if pairChecks == 3 {
+					if pairChecks == 4 {
 						if opened == nil {
 							t.Fatal("context canceled before the provisioned store was returned")
 						}
@@ -586,9 +826,11 @@ func TestSnajpagentColdDecisionChecksProvisionedPairBeforeHold(t *testing.T) {
 					}
 					return native, err
 				}
-				services, cold, err := prepareSnajpagentCold(ctx, options, registration, registration, dependencies)
-				if services != nil || !errors.Is(err, errSnajpagentNewAuthority) {
-					t.Fatalf("cancel selection exposed service: %+v, %v", services, err)
+				selected := options
+				selected.snajpagentReadAudience = registration
+				services, cold, err := prepareSnajpagentCold(ctx, selected, registration, registration, dependencies)
+				if services == nil || err != nil {
+					t.Fatalf("cancel selection did not compose service: %+v, %v", services, err)
 				}
 				if err := cold(ctx, transition); !errors.Is(err, context.Canceled) {
 					t.Fatalf("late cancellation = %v", err)
@@ -598,8 +840,7 @@ func TestSnajpagentColdDecisionChecksProvisionedPairBeforeHold(t *testing.T) {
 				}
 				assertManagedStoreClosed(t, opened)
 			})
-			reopened, err := inputdelivery.OpenProvisionedManaged(t.Context(), state,
-				inputdelivery.ManagedProvisionScope{WorkspaceName: options.workspaceName, Workspace: workspace}, gate)
+			reopened, err := inputdelivery.OpenProvisionedManaged(t.Context(), state, scope, gate)
 			if err != nil {
 				t.Fatalf("cold proof damaged provisioned pair: %v", err)
 			}

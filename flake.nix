@@ -123,7 +123,7 @@
           gatewayTurnsPackage = lockedLinuxNative "gateway turns" snajpagentGatewayTurnsRevision;
         in
         assert nixpkgs.lib.assertMsg (
-          gatewayTurnsPackage == null || codex-web.rev == "438dea11498232b3c3cfa49917914c769b9cd624"
+          gatewayTurnsPackage == null || codex-web.rev == "93424543975630bacdf8fae5053970340be80961"
         ) "snajpagent gateway turns require the qualified codex-web composer revision";
         pkgs.callPackage (import ./nix/workspace-portal.nix {
           inherit snajpagentTerminalAttach enrollmentPackage managedNewPackage gatewayTurnsPackage nativeLocales;

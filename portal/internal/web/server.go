@@ -304,6 +304,9 @@ type pageData struct {
 	SessionBackend               string
 	PiWorkflow                   string
 	ProtectedLead                bool
+	ProtectedPaging              bool
+	ProtectedDirectKey           string
+	ProtectedSend                bool
 	ConversationScope            string
 	HasConversation              bool
 	CodexAutomaticGoalsSupported bool

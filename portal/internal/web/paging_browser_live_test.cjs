@@ -11,11 +11,316 @@ const item = number => ({
 });
 const items = (first, last) => Array.from({length: last - first + 1}, (_, index) => item(first + index));
 
+async function checkDirectComposer(browser, baseURL, slug) {
+  const context = await browser.newContext({ignoreHTTPSErrors: true});
+  await context.addInitScript(() => {
+    const fetchPage = window.fetch;
+    window.fixtureSends = [];
+    window.fixtureFrontiers = [];
+    window.fetch = async (input, options) => {
+      const path = String(input);
+      if (path.endsWith("/message")) {
+        if (window.fixtureRealSend) {
+          window.fixtureRealSend = false;
+          return fetchPage(input, options);
+        }
+        return new Promise(resolve => {
+          const headers = new Headers(options.headers);
+          window.fixtureSends.push({body: JSON.parse(options.body), scope: headers.get("X-Workspace-Conversation-Scope"),
+            selection: headers.get("X-Workspace-Send-Frontier"), resolve});
+        });
+      }
+      const response = await fetchPage(input, options);
+      if (path.endsWith("/thread/page") && response.ok) window.fixtureFrontiers.push(response.headers.get("X-Workspace-Send-Frontier"));
+      return response;
+    };
+  });
+  const a = await context.newPage();
+  const url = `${baseURL}/${slug}/`;
+  await a.goto(baseURL + "/fixture/warm-shared-composer");
+  await expect.poll(() => a.evaluate(() => window.fixtureWarmShared === true)).toBe(true);
+  const assets = [];
+  a.on("request", request => {
+    if (new URL(request.url()).pathname === "/codex/assets/conversation.js") assets.push(new URL(request.url()).search);
+  });
+  await a.goto(url);
+  const message = page => page.getByRole("textbox", {name: "Message", exact: true});
+  const send = page => page.getByRole("button", {name: "Send", exact: true});
+  const check = page => page.getByRole("button", {name: "Check delivery", exact: true});
+  const notice = page => page.locator("#message-submission-status");
+  const sends = page => page.evaluate(() => window.fixtureSends.map(({body, scope, selection}) => ({body, scope, selection})));
+  const count = (page, n) => expect.poll(async () => (await sends(page)).length).toBe(n);
+  const answer = (page, position, status, result) => page.evaluate(({position, status, result}) => {
+    const original = window.fixtureSends[position];
+    original.resolve(Response.json({...result, clientUserMessageId: original.body.clientUserMessageId}, {status}));
+  }, {position, status, result});
+  const committed = {turnId: "", steered: false};
+  await expect(a.locator("#transcript .message")).toHaveCount(2);
+  assert.deepEqual(assets, ["?v=37"], "the shell imported a warmed shared asset URL");
+  await expect(a.locator("#message-queue, #interrupt, #message-uploads")).toHaveCount(0);
+  const frontierA = await a.evaluate(() => window.fixtureFrontiers.at(-1));
+  assert.match(frontierA, /^[0-9a-f]{64}$/);
+  await message(a).fill("Original draft");
+  await message(a).press("Enter");
+  await count(a, 1);
+  const [original] = await sends(a);
+  assert.equal(original.selection, frontierA);
+  assert.deepEqual(original.body, {message: "Original draft", clientUserMessageId: original.body.clientUserMessageId, retry: false});
+  await message(a).fill("Later draft");
+
+  const change = await context.request.post(baseURL + "/fixture/direct-checkpoint");
+  assert.equal(change.status(), 204);
+  const b = await context.newPage();
+  await b.goto(url);
+  await expect(b.locator("#transcript .message")).toHaveCount(2);
+  const frontierB = await b.evaluate(() => window.fixtureFrontiers.at(-1));
+  assert.match(frontierB, /^[0-9a-f]{64}$/);
+  assert.notEqual(frontierB, frontierA);
+  await message(b).fill("Second tab");
+  await send(b).click();
+  await count(b, 1);
+  const [other] = await sends(b);
+  assert.equal(other.selection, frontierB);
+  assert.notEqual(other.body.clientUserMessageId, original.body.clientUserMessageId);
+  await answer(b, 0, 202, committed);
+  await expect(notice(b)).toHaveText("Sent");
+  await expect(message(b)).toHaveValue("");
+  await answer(a, 0, 409, {code: "message_pending", pending: true, delivery: ""});
+  await expect(notice(a)).toHaveText("Message delivery is pending.");
+  await expect(message(a)).toHaveValue("Later draft");
+  await expect(send(a)).toBeDisabled();
+  await check(a).click();
+  await count(a, 2);
+  const retry = (await sends(a))[1];
+  assert.deepEqual(retry, {...original, body: {...original.body, retry: true}});
+  await answer(a, 1, 202, committed);
+  await expect(notice(a)).toHaveText("Sent");
+  await expect(message(a)).toHaveValue("Later draft");
+
+  await send(a).click();
+  await count(a, 3);
+  const changedScopeAttempt = (await sends(a))[2];
+  await a.evaluate(() => { document.body.dataset.conversationScope = "e".repeat(64); });
+  await answer(a, 2, 202, committed);
+  await expect(message(a)).toHaveValue("Later draft");
+  await expect(check(a)).toBeDisabled();
+  await a.reload();
+  await expect(check(a)).toBeEnabled();
+  await check(a).click();
+  await count(a, 1);
+  assert.deepEqual((await sends(a))[0], {...changedScopeAttempt, body: {...changedScopeAttempt.body, retry: true}});
+  await answer(a, 0, 503, {code: "message_not_sent", notSent: true, retryable: false});
+  await expect(notice(a)).toHaveText("The message was not sent.");
+  await expect(message(a)).toHaveValue("Later draft");
+
+  const d = await context.newPage();
+  await d.goto(url);
+  await expect(d.locator("#transcript .message")).toHaveCount(2);
+  const command = "\u0085\t /retry";
+  await message(d).fill(command);
+  await expect(send(d)).toBeDisabled({timeout: 2000});
+  await message(d).press("Enter");
+  await d.locator("#message-form").evaluate(form => form.requestSubmit());
+  assert.deepEqual(await sends(d), []);
+  await expect(message(d)).toHaveValue(command);
+  assert.equal(await d.evaluate(() => Object.keys(sessionStorage).filter(key => key.startsWith("workspace-portal.protected-direct.")).length), 0);
+
+  await message(d).fill("CLI became active");
+  await d.evaluate(() => { window.fixtureRealSend = true; });
+  const activeReply = d.waitForResponse(response => response.url().endsWith("/message"));
+  await send(d).click();
+  assert.equal((await activeReply).status(), 503);
+  await expect(notice(d)).toHaveText("The message was not sent.");
+  await expect(message(d)).toHaveValue("CLI became active");
+  await expect(check(d)).toBeHidden();
+
+  await message(d).fill("\u0085\t //retry\u0085");
+  await expect(send(d)).toBeEnabled();
+  await d.clock.install();
+  await send(d).click();
+  await count(d, 1);
+  const [stalled] = await sends(d);
+  assert.equal(stalled.body.message, "//retry");
+  await message(d).fill("Edited while sending");
+  await d.clock.fastForward(36_000);
+  await expect(notice(d)).toHaveText("Message delivery could not be confirmed.");
+  await expect(check(d)).toBeEnabled();
+  await expect(send(d)).toBeDisabled();
+  await check(d).click();
+  await count(d, 2);
+  assert.deepEqual((await sends(d))[1], {...stalled, body: {...stalled.body, retry: true}});
+  await answer(d, 0, 404, {code: "conversation_scope_retired"});
+  await expect(notice(d)).toHaveText("Checking delivery…");
+  await answer(d, 1, 202, committed);
+  await expect(notice(d)).toHaveText("Sent");
+  await expect(message(d)).toHaveValue("Edited while sending");
+  await expect(check(d)).toBeHidden();
+  await expect(d.locator("#transcript .message")).toHaveCount(2);
+
+  await context.addInitScript(() => {
+    const save = Storage.prototype.setItem;
+    Storage.prototype.setItem = function(key, value) {
+      if (key.startsWith("workspace-portal.protected-direct.")) throw new Error("test storage unavailable");
+      return save.call(this, key, value);
+    };
+  });
+  const c = await context.newPage();
+  await c.goto(url);
+  await expect(c.locator("#transcript .message")).toHaveCount(2);
+  await message(c).fill("Keep this draft");
+  await send(c).click();
+  await expect(notice(c)).toHaveText("Browser storage is unavailable; messages cannot be submitted safely.");
+  assert.deepEqual(await sends(c), []);
+  await expect(message(c)).toHaveValue("Keep this draft");
+  await context.close();
+  console.log("Mounted protected Send verified warmed assets, two tabs, command refusal, active CLI, timeout recovery, stale replies and storage refusal");
+}
+
+async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
+  const url = `${baseURL}/${slug}/`;
+  const messages = [];
+  page.on("request", request => {
+    if (new URL(request.url()).pathname === `/codex/conversations/${slug}/message`) messages.push(request);
+  });
+  const check = page.getByRole("button", {name: "Check delivery", exact: true});
+  await page.goto(url);
+  await expect(page.locator("#transcript .message")).toHaveCount(2);
+  await expect(page.locator("#message-form, #message-send")).toHaveCount(0);
+  await expect(check).toBeHidden();
+  // Seed the durable attempt saved by the write-mode tab before the lost reply.
+  await page.evaluate(async attempt => {
+    const {createDurableAttemptStore} = await import("/codex/assets/conversation.js?v=37");
+    const key = `workspace-portal.protected-direct.${document.body.dataset.protectedDirectKey}`;
+    if (!createDurableAttemptStore({storage: sessionStorage, key, decode: (_id, value) => value}).store(attempt)) {
+      throw new Error("could not save the fixture's original attempt");
+    }
+  }, attempt);
+  const other = await page.context().newPage();
+  await other.goto(url);
+  await expect(other.locator("#transcript .message")).toHaveCount(2);
+  await expect(other.getByRole("button", {name: "Check delivery", exact: true})).toBeHidden();
+
+  await page.reload();
+  await expect(page.locator("#transcript .message")).toHaveCount(2);
+  await expect(page.locator("#message-form, #message-send")).toHaveCount(0);
+  await expect(check).toBeEnabled();
+  assert.equal(messages.length, 0);
+  await check.focus();
+  const reply = page.waitForResponse(response => response.url().endsWith("/message"));
+  await check.press("Enter");
+  assert.equal((await reply).status(), 202);
+  await expect(page.locator("#message-submission-status")).toHaveText("Sent");
+  await expect(check).toBeHidden();
+  assert.equal(messages.length, 1);
+  assert.deepEqual(messages[0].postDataJSON(), {message: attempt.message, clientUserMessageId: attempt.id, retry: true});
+  assert.equal(messages[0].headers()["x-workspace-send-frontier"], attempt.selection);
+  await page.reload();
+  await expect(page.locator("#transcript .message")).toHaveCount(2);
+  await expect(check).toBeHidden();
+  assert.equal(messages.length, 1);
+  console.log("Mounted read-only Check delivery recovered the exact issued attempt via HTTP and kept the other tab independent");
+}
+
 (async () => {
   const browser = await chromium.launch({headless: true, channel: "chromium",
     ignoreDefaultArgs: ["--hide-scrollbars"]});
   try {
+    const protectedSlug = process.argv[3];
+    if (protectedSlug && process.argv[4] === "direct-read") {
+      const [id, message, selection] = process.argv.slice(5);
+      const context = await browser.newContext({ignoreHTTPSErrors: true});
+      await checkReadOnlyDelivery(await context.newPage(), baseURL, protectedSlug, {id, message, selection});
+      return;
+    }
+    if (protectedSlug && process.argv[4] === "direct") {
+      await checkDirectComposer(browser, baseURL, protectedSlug);
+      return;
+    }
     const page = await browser.newPage({ignoreHTTPSErrors: true, viewport: {width: 1280, height: 720}});
+    if (protectedSlug) {
+      const path = `/codex/conversations/${protectedSlug}/thread/page`;
+      const observePage = older => page.waitForResponse(response => {
+        const url = new URL(response.url());
+        return url.pathname === path && url.searchParams.has("cursor") === older;
+      });
+      const newest = observePage(false);
+      await page.goto(`${baseURL}/${protectedSlug}/`);
+      assert.equal((await newest).status(), 200);
+      assert.match((await newest).headers()["x-workspace-send-frontier"], /^[0-9a-f]{64}$/);
+      await expect(page.locator("#transcript .message")).toHaveCount(2);
+      await expect(page.locator("#transcript .message").last()).toContainText("Latest answer [masked]");
+      await expect(page.locator("#message-form")).toHaveCount(0);
+      const older = observePage(true);
+      await page.getByRole("button", {name: "Load older"}).click();
+      assert.equal((await older).status(), 200);
+      assert.equal((await older).headers()["x-workspace-send-frontier"], undefined);
+      await expect(page.locator("#transcript .message")).toHaveCount(4);
+      await expect(page.locator("#transcript .message").nth(1)).toContainText("Original answer [masked]");
+      await expect(page.getByRole("button", {name: "Load older"})).toBeHidden();
+      // Continue through the mounted shell and pinned client with pages tall
+      // enough that prepending rows moves a visible anchor without correction.
+      const nativeThread = (await (await newest).json()).threadId;
+      const pairRange = (first, last) => Array.from({length: last - first + 1}, (_, index) => {
+        const n = first + index;
+        return [
+          {itemId: `event/${n * 3}/input_received`, kind: "userMessage", text: `Prompt ${n}`},
+          {itemId: n.toString(16).padStart(32, "0") + "/0", kind: "agentMessage", text: `Answer ${n}`},
+        ];
+      }).flat();
+      let repairing = false, expired = false;
+      await page.route(url => url.pathname === path, route => {
+        const cursor = new URL(route.request().url()).searchParams.get("cursor");
+        const olderCursor = cursor ? null : expired ? "repair" : "older";
+        if (cursor === "older" && repairing) {
+          expired = true;
+          return route.fulfill({status: 409, json: {code: "transcript_cursor_expired"}});
+        }
+        const entries = cursor === "older" ? pairRange(1, 15) : cursor === "repair" ? pairRange(1, 32) :
+          expired ? pairRange(33, 50) : pairRange(16, 32);
+        return route.fulfill({json: {threadId: nativeThread, status: "idle", entries, hasOlder: olderCursor !== null, olderCursor}});
+      });
+      const log = page.locator("#transcript");
+      const messages = log.locator(".message");
+      const load = page.getByRole("button", {name: "Load older"});
+      const repair = page.getByRole("button", {name: "Retry history"});
+      const openTall = async () => {
+        await page.reload();
+        await expect(messages).toHaveCount(34);
+      };
+      const rememberAnchor = async top => log.evaluate((node, scrollTop) => {
+        node.scrollTop = scrollTop;
+        const origin = node.getBoundingClientRect().top;
+        const row = [...node.querySelectorAll(".message")].find(entry => entry.getBoundingClientRect().bottom > origin);
+        assertAnchor(row);
+        window.fixtureAnchor = {row, offset: row.getBoundingClientRect().top - origin};
+        function assertAnchor(row) { if (!row || node.scrollTop <= 0) throw new Error("Protected transcript must scroll"); }
+      }, top);
+      const verifyAnchor = async () => {
+        const {retained, shift} = await log.evaluate(node => {
+          const {row, offset} = window.fixtureAnchor;
+          return {retained: row.isConnected, shift: row.getBoundingClientRect().top - node.getBoundingClientRect().top - offset};
+        });
+        assert.equal(retained, true, "protected paging replaced the visible row");
+        assert(Math.abs(shift) < 8, `protected paging shifted the visible row by ${shift}px`);
+      };
+      await openTall();
+      await rememberAnchor(520);
+      await load.click();
+      await expect(messages).toHaveCount(64);
+      await verifyAnchor();
+
+      repairing = true;
+      await openTall();
+      await load.click();
+      await expect(repair).toBeVisible();
+      await expect(messages).toHaveCount(70);
+      await rememberAnchor(await messages.nth(38).evaluate(node => node.offsetTop));
+      await repair.click();
+      await expect(messages).toHaveCount(100);
+      await verifyAnchor();
+      console.log("Mounted protected paging retained the exact server pages and anchored tall Older and repair updates");
+      return;
+    }
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
     let newest = items(201, 300), mode = "", metadataPending = true, pageReads = 0;

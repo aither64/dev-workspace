@@ -116,12 +116,36 @@ func loadServeSnajpagentNewCold(ctx context.Context, options serveOptions,
 	return prepareSnajpagentCold(ctx, options, ordinary, paired, defaultSnajpagentColdDependencies())
 }
 
+func loadAttachSnajpagentNewCold(ctx context.Context, options serveOptions,
+	ordinary, paired workspaceRegistrationReader) (*portalweb.SnajpagentNewServices, func(context.Context, *os.File) error, error) {
+	decision := newSnajpagentColdDecision(options, ordinary, paired, defaultSnajpagentColdDependencies())
+	return decision.prepareWith(ctx, func(ctx context.Context) (*portalweb.SnajpagentNewServices, error) {
+		return decision.composePairedCLI(ctx, ordinary)
+	})
+}
+
 func prepareSnajpagentCold(ctx context.Context, options serveOptions, ordinary, paired workspaceRegistrationReader,
 	dependencies snajpagentColdDependencies) (*portalweb.SnajpagentNewServices, func(context.Context, *os.File) error, error) {
-	decision := &snajpagentColdDecision{state: snajpagentColdUncertain, options: options,
+	decision := newSnajpagentColdDecision(options, ordinary, paired, dependencies)
+	return decision.prepare(ctx)
+}
+
+func newSnajpagentColdDecision(options serveOptions, ordinary, paired workspaceRegistrationReader,
+	dependencies snajpagentColdDependencies) *snajpagentColdDecision {
+	return &snajpagentColdDecision{state: snajpagentColdUncertain, options: options,
 		ordinary: ordinary, paired: paired, dependencies: dependencies}
+}
+
+func (decision *snajpagentColdDecision) prepare(ctx context.Context) (*portalweb.SnajpagentNewServices, func(context.Context, *os.File) error, error) {
+	return decision.prepareWith(ctx, decision.composePaired)
+}
+
+func (decision *snajpagentColdDecision) prepareWith(ctx context.Context,
+	composePaired func(context.Context) (*portalweb.SnajpagentNewServices, error)) (*portalweb.SnajpagentNewServices, func(context.Context, *os.File) error, error) {
 	check := func(ctx context.Context, transition *os.File) error { return decision.check(ctx, transition) }
-	if dependencies.load == nil || dependencies.verifyPackage == nil || dependencies.verifyPair == nil || dependencies.checkAbsent == nil {
+	dependencies := decision.dependencies
+	if dependencies.load == nil || dependencies.verifyPackage == nil || dependencies.verifyPair == nil ||
+		dependencies.checkAbsent == nil || composePaired == nil {
 		return nil, check, errSnajpagentNewAuthority
 	}
 	authority, err := dependencies.load()
@@ -133,7 +157,7 @@ func prepareSnajpagentCold(ctx context.Context, options serveOptions, ordinary, 
 		return nil, check, err
 	}
 	decision.authority = authority
-	if authority.WorkspaceName != options.workspaceName || authority.WorkspaceRoot != options.workspace {
+	if authority.WorkspaceName != decision.options.workspaceName || authority.WorkspaceRoot != decision.options.workspace {
 		decision.state = snajpagentColdUnrelated
 		return nil, check, nil
 	}
@@ -144,9 +168,10 @@ func prepareSnajpagentCold(ctx context.Context, options serveOptions, ordinary, 
 		if err != nil {
 			return nil, check, err
 		}
-		// The pair is fully qualified for the cold check, but no service is
-		// enabled until the protected New and Send joins are composed.
-		return nil, check, errSnajpagentNewAuthority
+		services, err := composePaired(ctx)
+		decision.services = snajpagentColdService(services)
+		decision.compositionFailed = err != nil
+		return services, check, err
 	}
 	decision.state = snajpagentColdLegacy
 	used := false
@@ -157,13 +182,84 @@ func prepareSnajpagentCold(ctx context.Context, options serveOptions, ordinary, 
 		}
 		return dependencies.load()
 	}
-	services, err := composeServeSnajpagentNew(ctx, options, ordinary, load, dependencies.verifyPackage)
+	services, err := composeServeSnajpagentNew(ctx, decision.options, decision.ordinary, load, dependencies.verifyPackage)
 	decision.services = snajpagentColdService(services)
 	decision.compositionFailed = err != nil
 	if services != nil {
-		services.CheckSubscriptionEnrollment = bindSnajpagentEnrollment(options, services, ordinary, verifySnajpagentEnrollmentPair)
+		services.CheckSubscriptionEnrollment = bindSnajpagentEnrollment(decision.options, services, decision.ordinary, verifySnajpagentEnrollmentPair)
 	}
 	return services, check, err
+}
+
+// composePaired returns the frozen schema-3 service candidate after preliminary
+// package qualification. It deliberately does not consume the later cold-store
+// admission: the startup owner must still run decision.check under its locks.
+func (decision *snajpagentColdDecision) composePaired(ctx context.Context) (*portalweb.SnajpagentNewServices, error) {
+	services, authority, err := decision.composePairedWith(ctx, decision.options.snajpagentReadAudience)
+	if err != nil {
+		return nil, err
+	}
+	services.NixStore = authority.NixStore
+	services.AuthDirectory = snajpagentNewAuthDirectory(authority)
+	services.GatewayProvider = authority.GatewayProvider
+	services.CheckHistoryPair = services.CheckAuthority
+	services.CheckStopRecovery = services.CheckAuthority
+	if services.GatewayTurns == portalweb.GatewayTurnsWrite {
+		services.CheckStop = services.CheckAuthority
+	}
+	return services, nil
+}
+
+// composePairedCLI returns the independently qualified command candidate. The
+// caller supplies its exact registration reader and receives no Web audience.
+func (decision *snajpagentColdDecision) composePairedCLI(ctx context.Context,
+	registration workspaceRegistrationReader) (*portalweb.SnajpagentNewServices, error) {
+	services, _, err := decision.composePairedWith(ctx, registration)
+	return services, err
+}
+
+func (decision *snajpagentColdDecision) composePairedWith(ctx context.Context,
+	registration workspaceRegistrationReader) (*portalweb.SnajpagentNewServices, snajpagentNewAuthority, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, snajpagentNewAuthority{}, err
+	}
+	if registration == nil || decision.state != snajpagentColdPaired || decision.compositionFailed || decision.pairedNative == "" ||
+		decision.dependencies.load == nil || decision.dependencies.verifyPair == nil {
+		return nil, snajpagentNewAuthority{}, errSnajpagentNewAuthority
+	}
+	frozen := *decision
+	frozen.paired = registration
+	check := func(ctx context.Context) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		current, err := frozen.dependencies.load()
+		if err != nil {
+			return snajpagentColdError(ctx, err)
+		}
+		if current != frozen.authority {
+			return errSnajpagentNewAuthority
+		}
+		native, err := frozen.qualifyPaired(ctx, current, nil, frozen.pairedNative)
+		if err != nil {
+			return snajpagentColdError(ctx, err)
+		}
+		if native != frozen.pairedNative {
+			return errSnajpagentNewAuthority
+		}
+		return ctx.Err()
+	}
+	if err := check(ctx); err != nil {
+		return nil, snajpagentNewAuthority{}, err
+	}
+	mode := portalweb.GatewayTurnsMode(frozen.authority.GatewayTurns)
+	if mode != portalweb.GatewayTurnsRead && mode != portalweb.GatewayTurnsWrite {
+		return nil, snajpagentNewAuthority{}, errSnajpagentNewAuthority
+	}
+	return &portalweb.SnajpagentNewServices{
+		HostStateRoot: frozen.authority.StateRoot, HostHelper: frozen.authority.HostHelper,
+		CheckAuthority: check, GatewayTurns: mode,
+	}, frozen.authority, nil
 }
 
 func (decision *snajpagentColdDecision) check(ctx context.Context, transition *os.File) error {
@@ -189,7 +285,11 @@ func (decision *snajpagentColdDecision) check(ctx context.Context, transition *o
 			openProvisioned = inputdelivery.OpenProvisionedManaged
 		}
 		store, err := openProvisioned(ctx, decision.options.userStateRoot,
-			inputdelivery.ManagedProvisionScope{WorkspaceName: decision.options.workspaceName, Workspace: decision.options.workspace}, gate)
+			inputdelivery.ManagedProvisionScope{
+				WorkspaceName: decision.options.workspaceName,
+				Workspace:     decision.options.workspace,
+				StoreVersion:  2,
+			}, gate)
 		if err != nil {
 			return snajpagentColdError(ctx, err)
 		}
@@ -205,9 +305,11 @@ func (decision *snajpagentColdDecision) check(ctx context.Context, transition *o
 		if postOpenErr != nil || closeErr != nil || finalErr != nil {
 			return errSnajpagentNewAuthority
 		}
-		// Qualification and the empty-store open are only a cold proof. Keep
-		// service and attach held until their protected joins are installed.
-		return errSnajpagentNewAuthority
+		// The installed Web caller now owns the paired service operations and
+		// their independent read/action rechecks. This cold cut admits startup
+		// only after the provisioned store was closed and the frozen pair was
+		// revalidated on both sides of that close.
+		return nil
 	}
 	if _, err := decision.recheck(ctx, transition, true); err != nil {
 		return err
@@ -366,8 +468,6 @@ func composeSnajpagentNew(ctx context.Context, options serveOptions, checkRegist
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
-	digest := sha256.Sum256([]byte(authority.WorkspaceRoot))
-	key := fmt.Sprintf("%s-%x", filepath.Base(authority.WorkspaceRoot), digest[:8])
 	checkAuthority := func(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -380,9 +480,15 @@ func composeSnajpagentNew(ctx context.Context, options serveOptions, checkRegist
 	}
 	return &portalweb.SnajpagentNewServices{
 		HostStateRoot: authority.StateRoot, HostHelper: authority.HostHelper, NixStore: authority.NixStore,
-		AuthDirectory:   filepath.Join(authority.OwnerHome, ".local/state/dev-workspaces/snajpagent", key, "dotdir/auth"),
+		AuthDirectory:   snajpagentNewAuthDirectory(authority),
 		GatewayProvider: authority.GatewayProvider, CheckAuthority: checkAuthority,
 	}, authority.GatewayTextV1, nil
+}
+
+func snajpagentNewAuthDirectory(authority snajpagentNewAuthority) string {
+	digest := sha256.Sum256([]byte(authority.WorkspaceRoot))
+	key := fmt.Sprintf("%s-%x", filepath.Base(authority.WorkspaceRoot), digest[:8])
+	return filepath.Join(authority.OwnerHome, ".local/state/dev-workspaces/snajpagent", key, "dotdir/auth")
 }
 
 // snajpagentReadNative returns the exact native executable from the qualified

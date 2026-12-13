@@ -39,7 +39,7 @@ func TestBrowserAssetVersionsForRetryAndQuestionUI(t *testing.T) {
 	if len(goalHelpers) != 2 || goalHelpers[0][1] != "3" || goalHelpers[1][1] != "3" {
 		t.Fatalf("both goal imports must select fresh v3 bytes: %v", goalHelpers)
 	}
-	versionAfter(app, "/codex/assets/conversation.js", 35)
+	versionAfter(app, "/codex/assets/conversation.js", 36)
 	providerHelpers := regexp.MustCompile(`/static/codex-providers[.]js[?]v=([0-9]+)`).FindAllStringSubmatch(app, -1)
 	if len(providerHelpers) != 3 {
 		t.Fatalf("expected three provider helper imports, got %d", len(providerHelpers))

@@ -54,7 +54,11 @@ func projectSnajpagentProvider(catalog codexproviders.Catalog, gatewayID string,
 // gateway. The handoff and worker recheck the declaration, read authority
 // and exact accepted receipt under their own exclusions.
 func (s *Server) bindInstalledPairedNew(runtime *snajpagentNewRuntime, installed *SnajpagentNewServices) {
-	scope := inputdelivery.ManagedProvisionScope{WorkspaceName: s.config.WorkspaceName, Workspace: s.config.Workspace}
+	scope := inputdelivery.ManagedProvisionScope{
+		WorkspaceName: s.config.WorkspaceName,
+		Workspace:     s.config.Workspace,
+		StoreVersion:  2,
+	}
 	root, gateway := s.config.UserStateRoot, installed.GatewayProvider
 	runtime.managedPolicy = func(ctx context.Context, receipt snajpagentCreationReceipt) error {
 		if err := ctx.Err(); err != nil {

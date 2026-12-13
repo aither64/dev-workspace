@@ -434,22 +434,30 @@ func (w *initialInputWirePeer) exchange(request, reply initialInputFrame) error 
 	return w.reply(reply)
 }
 
-func (w *initialInputWirePeer) expect(want initialInputFrame) error {
+func (w *initialInputWirePeer) read() (initialInputFrame, error) {
 	var header [24]byte
 	if _, err := io.ReadFull(w.conn, header[:]); err != nil {
-		return err
+		return nil, err
 	}
 	size := binary.LittleEndian.Uint32(header[4:8])
 	if string(header[:4]) != "SV\x01\x01" || size <= 16 || size > 16384 ||
 		binary.LittleEndian.Uint64(header[8:16]) != 0 || binary.LittleEndian.Uint64(header[16:]) != uint64(size-16) {
-		return errors.New("invalid request frame")
+		return nil, errors.New("invalid request frame")
 	}
 	data := make([]byte, size-16)
 	if _, err := io.ReadFull(w.conn, data); err != nil {
-		return err
+		return nil, err
 	}
 	var got initialInputFrame
 	if err := json.Unmarshal(data, &got); err != nil {
+		return nil, err
+	}
+	return got, nil
+}
+
+func (w *initialInputWirePeer) expect(want initialInputFrame) error {
+	got, err := w.read()
+	if err != nil {
 		return err
 	}
 	actual, _ := json.Marshal(got)

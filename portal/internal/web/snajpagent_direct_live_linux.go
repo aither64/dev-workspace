@@ -5,7 +5,9 @@ import (
 	"errors"
 	"path/filepath"
 	"reflect"
+	"strings"
 
+	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
@@ -53,16 +55,19 @@ type snajpagentDirectActionDenied struct{ error }
 
 func (e snajpagentDirectActionDenied) Unwrap() error { return e.error }
 
-func openSnajpagentDirectLive(ctx context.Context, intent snajpagentDirectIntent, issue snajpagentDirectIssue,
+func openSnajpagentDirectLive(ctx context.Context, intent *snajpagentDirectIntent, issue snajpagentDirectIssue,
 	read func(context.Context) error, openLead func(context.Context) (sessionlaunch.LeadCustody, error),
 ) (snajpagentDirectLive, error) {
 	var zero snajpagentDirectLive
 	check := func(ctx context.Context) error {
+		actionErr := issue.action(ctx, *intent)
+		// The action check may block. Its result is usable only under a
+		// current independent read admission, including on denial.
 		if err := read(ctx); err != nil {
 			return err
 		}
-		if err := issue.action(ctx, intent); err != nil {
-			return snajpagentDirectActionDenied{err}
+		if actionErr != nil {
+			return snajpagentDirectActionDenied{actionErr}
 		}
 		return ctx.Err()
 	}
@@ -77,6 +82,13 @@ func openSnajpagentDirectLive(ctx context.Context, intent snajpagentDirectIntent
 	if err != nil {
 		return zero, err
 	}
+	// Match the native direct text rules before taking control. Existing
+	// keys are resolved by the caller before entering this fresh path.
+	first := strings.TrimLeft(intent.Text, " \t\r\n\v\f")
+	if !validCreationRequestText(intent.Text, session.MaxMessageBytes) || strings.Trim(intent.Text, " \t\r\n") == "" ||
+		(strings.HasPrefix(first, "/") && !strings.HasPrefix(first, "//")) {
+		return zero, errSnajpagentDirectBeforeEffect
+	}
 	dotdir := filepath.Join(lead.Spec.InstanceDirectory, "members", "lead", "dotdir")
 	executable := filepath.Join(lead.Spec.Descriptor.AppStorePath, "bin", "snajpagent")
 	native := issue.native
@@ -88,7 +100,9 @@ func openSnajpagentDirectLive(ctx context.Context, intent snajpagentDirectIntent
 	}
 	pin, err := native.pin(ctx, dotdir, executable, lead.Owner, group)
 	if err != nil {
-		return zero, err
+		// The passive pin can fail without a snapshot, including when a
+		// CLI turn has started. It has not acquired a controller or issued.
+		return zero, errors.Join(errSnajpagentDirectBeforeEffect, err)
 	}
 	keep := false
 	defer func() {
@@ -97,13 +111,17 @@ func openSnajpagentDirectLive(ctx context.Context, intent snajpagentDirectIntent
 		}
 	}()
 	id := sessionview.Identity{SessionID: lead.Owner.SessionID, InstanceID: lead.Owner.InstanceID}
-	if !snajpagentDirectIdle(pin.initial, intent.Frontier, id) {
-		return zero, sessionlaunch.ErrHeld
+	if intent.Frontier == (sessionview.DirectWatermark{}) {
+		intent.Frontier = sessionview.DirectWatermark{Sequence: pin.snapshot.Sequence, End: pin.snapshot.End, SHA256: pin.snapshot.SHA256}
 	}
+	if !snajpagentDirectIdle(pin.initial, intent.Frontier, id) {
+		return zero, errSnajpagentDirectBeforeEffect
+	}
+	intent.ProtectedDirectRevision = pin.initial.ProtectedDirectRevision
 	if err := check(ctx); err != nil {
 		return zero, err
 	}
-	if err := issue.selection(ctx, intent, pin.snapshot, pin.initial); err != nil {
+	if err := issue.selection(ctx, *intent, pin.snapshot, pin.initial); err != nil {
 		return zero, err
 	}
 	if err := check(ctx); err != nil {
@@ -120,6 +138,15 @@ func openSnajpagentDirectLive(ctx context.Context, intent snajpagentDirectIntent
 	}()
 	if client.Identity() != id || !client.Supports(sessionview.DirectSubmitCapability) || !client.Supports("receipts") {
 		return zero, sessionview.ErrUnsupported
+	}
+	if intent.ProtectedDirectRevision != "" {
+		state, err := client.NextState(ctx)
+		if err != nil || !state.ManagedNewSelectV1 || state.Active || state.ActiveTurnID != "" ||
+			state.ProtectedDirectRevision != intent.ProtectedDirectRevision ||
+			(sessionview.DirectWatermark{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}) != intent.Frontier ||
+			state.Provider != pin.initial.Provider || state.Model != pin.initial.Model || state.Effort != pin.initial.Effort {
+			return zero, errors.Join(errSnajpagentDirectBeforeEffect, err)
+		}
 	}
 	recheck := func(ctx context.Context) error {
 		if err := peer(ctx); err != nil {
@@ -170,6 +197,7 @@ func (l snajpagentDirectLive) admit(ctx context.Context, request sessionview.Dir
 	state, err := l.pin.observe(ctx)
 	initial := l.pin.initial
 	if err != nil || !snajpagentDirectIdle(state, request.Watermark, request.Owner) ||
+		state.ProtectedDirectRevision != request.ProtectedDirectRevision ||
 		state.Provider != initial.Provider || state.Model != initial.Model || state.Effort != initial.Effort {
 		return errors.Join(sessionlaunch.ErrHeld, err)
 	}
@@ -188,6 +216,8 @@ func (l snajpagentDirectLive) admit(ctx context.Context, request sessionview.Dir
 
 func snajpagentDirectIdle(state sessionview.State, frontier sessionview.DirectWatermark, owner sessionview.Identity) bool {
 	bound := sessionview.DirectWatermark{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}
-	return !state.Active && state.ActiveTurnID == "" && state.ManagedNewOffV1 && bound == frontier &&
+	mode := state.ManagedNewOffV1 && state.ProtectedDirectRevision == "" ||
+		state.ManagedNewSelectV1 && state.ProtectedDirectRevision != ""
+	return !state.Active && state.ActiveTurnID == "" && mode && bound == frontier &&
 		state.ActiveGoals.Owner == owner && state.ActiveGoals.ActiveGoalCount == 0 && state.ActiveGoals.TurnID == ""
 }

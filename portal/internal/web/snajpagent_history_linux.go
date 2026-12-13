@@ -1,14 +1,19 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -20,6 +25,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
@@ -68,12 +74,45 @@ func snajpagentHistoryServices(config Config) *SnajpagentHistoryServices {
 	if installed.CheckHistoryPair == nil || config.SnajpagentHistory != nil {
 		return nil
 	}
-	return &SnajpagentHistoryServices{
-		HostStateRoot: installed.HostStateRoot,
-		protected: &snajpagentProtectedHistoryServices{
-			hostHelper: installed.HostHelper, checkPair: installed.CheckHistoryPair, requireCommittedLead: true,
-		},
+	protected := &snajpagentProtectedHistoryServices{
+		hostHelper: installed.HostHelper, checkPair: installed.CheckHistoryPair, requireCommittedLead: true,
 	}
+	if installed.GatewayTurns != "" {
+		if installed.GatewayTurns != GatewayTurnsRead && installed.GatewayTurns != GatewayTurnsWrite ||
+			installed.GatewayTextV1 || config.AuthorityDir == "" || config.CheckSnajpagentColdAdmission == nil {
+			return nil
+		}
+		protected.paging = true
+		protected.lookupSend = true
+		protected.direct = &snajpagentDirectNative{}
+		gateway := installed.GatewayProvider
+		admit := func(check func(context.Context) error) func(context.Context, SnajpagentReceiptScope, sessionlaunch.LeadCustody, snajpagentFrontierSelection) error {
+			if check == nil || gateway == "" {
+				return nil
+			}
+			return func(ctx context.Context, _ SnajpagentReceiptScope, _ sessionlaunch.LeadCustody, selection snajpagentFrontierSelection) error {
+				if selection.HostProvider != gateway || selection.Provider != string(providerconfig.Gateway) {
+					return sessionlaunch.ErrHeld
+				}
+				return check(ctx)
+			}
+		}
+		protected.admitStopRecovery = admit(installed.CheckStopRecovery)
+		if installed.GatewayTurns == GatewayTurnsWrite {
+			protected.admitStop = admit(installed.CheckStop)
+			check := installed.CheckAuthority
+			if check == nil || gateway == "" {
+				return nil
+			}
+			protected.admitSend = func(ctx context.Context, _ SnajpagentReceiptScope, _ sessionlaunch.LeadCustody, selection snajpagentFrontierSelection) error {
+				if selection.HostProvider != gateway || selection.Provider != string(providerconfig.Gateway) {
+					return sessionlaunch.ErrHeld
+				}
+				return check(ctx)
+			}
+		}
+	}
+	return &SnajpagentHistoryServices{HostStateRoot: installed.HostStateRoot, protected: protected}
 }
 
 func newSnajpagentHistoryRuntime(services *SnajpagentHistoryServices) *snajpagentHistoryRuntime {
@@ -117,6 +156,7 @@ func (s *Server) snajpagentHistoryHandler() (http.Handler, error) {
 	handler, err := conversation.NewBackendHandler(conversation.BackendOptions{
 		Resolver:       conversation.BackendResolverFunc(s.resolveSnajpagentHistory),
 		AllowedOrigins: s.trustedOrigins, BasePath: "/codex", Shutdown: s.stopping, Logger: s.config.Logger,
+		MaxBodyBytes: session.MaxJSONRequestBodyBytes, MaxMessageBytes: session.MaxMessageBytes,
 	})
 	if err != nil {
 		return nil, err
@@ -131,8 +171,19 @@ func (s *Server) resolveSnajpagentHistory(ctx context.Context, request conversat
 	defer readStage(ctx, "resolve")()
 	runtime := s.snajpagentHistory
 	slug, member, valid := parseTeamConversationID(request.ID)
-	if runtime == nil || !valid || member != "" || request.Mutation || request.Method != http.MethodGet ||
-		request.Operation != "thread/page" || s.config.TransitionLock == "" {
+	if runtime == nil || !valid || member != "" || s.config.TransitionLock == "" {
+		return target, sessionlaunch.ErrHeld
+	}
+	if request.Operation == "message" && request.Method == http.MethodPost && request.Mutation && s.snajpagentProtectedDirect() {
+		return s.resolveSnajpagentWebDirect(ctx, slug)
+	}
+	if request.Operation == "interrupt" && request.Method == http.MethodPost && request.Mutation && runtime.services.protected != nil {
+		return s.resolveSnajpagentWebStop(ctx, slug)
+	}
+	if request.Operation == "goal" && request.Method == http.MethodGet && !request.Mutation && runtime.services.protected != nil {
+		return s.resolveSnajpagentProtectedGoals(ctx, slug)
+	}
+	if request.Mutation || request.Method != http.MethodGet || request.Operation != "thread/page" {
 		return target, sessionlaunch.ErrHeld
 	}
 	if runtime.services.protected != nil {
@@ -237,6 +288,132 @@ func (s *Server) resolveSnajpagentHistory(ctx context.Context, request conversat
 		Capabilities: conversation.Capabilities{Read: true}, Release: release}, nil
 }
 
+func (s *Server) resolveSnajpagentProtectedGoals(ctx context.Context, slug string) (target conversation.BackendTarget, err error) {
+	runtime := s.snajpagentHistory
+	grant := runtime.currentHistoryGrant(ctx)
+	transport, _ := ctx.Value(snajpagentHistoryWriteKey{}).(*snajpagentHistoryTransport)
+	scope := s.snajpagentHistoryScope(slug)
+	if grant == nil || transport == nil || grant.audience.receipt != scope {
+		return target, sessionlaunch.ErrHeld
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	stopServer := context.AfterFunc(s.operationContext, cancel)
+	stopGrant := context.AfterFunc(grant.ctx, cancel)
+	var lead *snajpagentHistoryLead
+	publicationLocked := false
+	retire := false
+	withdrawThrough := uint64(0)
+	release := func() {
+		defer func() {
+			if publicationLocked {
+				runtime.publication.RUnlock()
+			}
+			if lead != nil {
+				lead.release()
+			}
+			stopGrant()
+			stopServer()
+			cancel()
+			if withdrawThrough != 0 {
+				runtime.clearHistoryGrants(withdrawThrough, false)
+			} else if retire {
+				runtime.retireHistoryGrant(grant)
+			}
+		}()
+		if publicationLocked {
+			transport.finish()
+		}
+	}
+	defer func() {
+		if target.Release == nil {
+			release()
+		}
+	}()
+
+	lead, err = s.openProtectedHistoryLead(ctx, scope)
+	if err != nil {
+		retire = ctx.Err() == nil && !errors.Is(err, errSnajpagentHistoryBusy)
+		if errors.Is(err, errSnajpagentHistoryAuthority) {
+			withdrawThrough = runtime.nextGrant
+		}
+		return target, sessionlaunch.ErrHeld
+	}
+	audience := grant.audience
+	if audience != lead.audience {
+		retire = true
+		return target, sessionlaunch.ErrHeld
+	}
+	custody := lead.custody
+	ref := audience.handle.Conversation
+	services := runtime.services.protected
+	group, err := verifySnajpagentHistoryOwner(ctx, services.host, custody)
+	if err != nil {
+		return target, sessionlaunch.ErrHeld
+	}
+	id := backend.Identity{BackendID: string(ref.Backend), ScopeKey: grant.scope, ConversationID: ref.NativeID,
+		Directory: custody.Spec.Worker.WorkingDirectory, Generation: audience.handle.Generation}
+	read := func(ctx context.Context, got backend.Identity) error {
+		if got != id || ctx.Err() != nil {
+			return sessionlaunch.ErrHeld
+		}
+		runtime.publication.RLock()
+		current := runtime.grants[scope] == grant
+		runtime.publication.RUnlock()
+		if !current {
+			return sessionlaunch.ErrHeld
+		}
+		if _, err := lead.admit(ctx, scope); err != nil {
+			return err
+		}
+		if services.checkPair != nil && services.checkPair(ctx) != nil {
+			return sessionlaunch.ErrHeld
+		}
+		return ctx.Err()
+	}
+	directory := snajpagentGoalDirectory{
+		identity: id, ref: ref,
+		owner:    sessionview.Identity{SessionID: custody.Owner.SessionID, InstanceID: custody.Owner.InstanceID},
+		audience: grant.scope, grant: grant.policyRevision, key: runtime.key, read: read,
+		connect: func(ctx context.Context) (*sessionview.Client, func(context.Context) error, error) {
+			return ownerlaunch.ConnectView(ctx,
+				filepath.Join(custody.Spec.InstanceDirectory, "members", "lead", "dotdir"),
+				filepath.Join(custody.Spec.Descriptor.AppStorePath, "bin", "snajpagent"), custody.Owner, group)
+		},
+	}
+	directory.publish = func(ctx context.Context, got backend.Identity) error {
+		if got != id || publicationLocked || ctx.Err() != nil {
+			return sessionlaunch.ErrHeld
+		}
+		runtime.publication.RLock()
+		keep := false
+		defer func() {
+			if !keep {
+				runtime.publication.RUnlock()
+			}
+		}()
+		current, err := OpenSnajpagentReadyLead(ctx, scope, lead.binding, lead.admit)
+		if runtime.grants[scope] != grant || err != nil || !reflect.DeepEqual(current, custody) {
+			retire = ctx.Err() == nil
+			if lead.authorityLost {
+				withdrawThrough = runtime.nextGrant
+			}
+			return sessionlaunch.ErrHeld
+		}
+		currentGroup, err := verifySnajpagentHistoryOwner(ctx, services.host, custody)
+		if err != nil || currentGroup != group || services.checkPair != nil && services.checkPair(ctx) != nil ||
+			transport.boundJSON(ctx) != nil || ctx.Err() != nil {
+			return sessionlaunch.ErrHeld
+		}
+		publicationLocked = true
+		keep = true
+		return nil
+	}
+	return conversation.BackendTarget{
+		Identity: id, Operations: backend.Operations{Verify: directory, GoalDirectory: directory},
+		Capabilities: conversation.Capabilities{GoalRead: true}, Release: release,
+	}, nil
+}
+
 func (s *Server) openSnajpagentHistoryLead(ctx context.Context, transition *os.File, store session.BackendBindingStore, binding session.BackendBinding) (sessionlaunch.LeadCustody, error) {
 	slug := binding.Slug
 	tracking, err := session.FindSnajpagentTracking(store.Workspace, slug)
@@ -296,6 +473,16 @@ type snajpagentProtectedHistoryServices struct {
 	checkPair            func(context.Context) error
 	requireCommittedLead bool
 	open                 func(context.Context, *history.HelperPool, snajpagentProtectedSourceRequest) (snajpagentPinnedHistory, error)
+	paging               bool
+	lookupSend           bool
+	admitSend            func(context.Context, SnajpagentReceiptScope, sessionlaunch.LeadCustody, snajpagentFrontierSelection) error
+	admitStop            func(context.Context, SnajpagentReceiptScope, sessionlaunch.LeadCustody, snajpagentFrontierSelection) error
+	admitStopRecovery    func(context.Context, SnajpagentReceiptScope, sessionlaunch.LeadCustody, snajpagentFrontierSelection) error
+	direct               *snajpagentDirectNative
+	// selectedDirectBound is set only when the caller has independently
+	// proved the immutable selectable launch binding. An observed native
+	// offer or capability alone is insufficient.
+	selectedDirectBound bool
 }
 
 type snajpagentProtectedSourceRequest struct {
@@ -304,13 +491,16 @@ type snajpagentProtectedSourceRequest struct {
 	ref                        agentbackend.ConversationRef
 	policyRevision, initialID  string
 	initialSequence            uint64
+	paging                     bool
 }
 
 type snajpagentPinnedHistory struct {
-	source  history.Source
-	bound   history.Watermark
-	recheck func(context.Context) error
-	close   func()
+	source   history.Source
+	bound    history.Watermark
+	snapshot ownerlaunch.JournalSnapshot
+	recheck  func(context.Context) error
+	observe  func(context.Context) (sessionview.State, error)
+	close    func()
 }
 
 func openSnajpagentProtectedSource(ctx context.Context, pool *history.HelperPool, request snajpagentProtectedSourceRequest) (snajpagentPinnedHistory, error) {
@@ -323,17 +513,22 @@ func openSnajpagentProtectedSource(ctx context.Context, pool *history.HelperPool
 		pin.Close()
 		return snajpagentPinnedHistory{}, err
 	}
-	source, err := pool.ProtectedSource(history.ProtectedAdmission{
+	admission := history.ProtectedAdmission{
 		Conversation: request.ref, Pin: pin, PolicyRevision: request.policyRevision,
 		InitialSequence: request.initialSequence, InitialID: request.initialID,
-	})
+	}
+	open := pool.ProtectedSource
+	if request.paging {
+		open = pool.ProtectedPagingSource
+	}
+	source, err := open(admission)
 	if err != nil {
 		pin.Close()
 		return snajpagentPinnedHistory{}, err
 	}
 	return snajpagentPinnedHistory{
 		source: source, bound: history.Watermark{Sequence: snapshot.Sequence, End: snapshot.End, SHA256: snapshot.SHA256},
-		recheck: pin.Recheck, close: pin.Close,
+		snapshot: snapshot, recheck: pin.Recheck, observe: pin.RecheckState, close: pin.Close,
 	}, nil
 }
 
@@ -346,6 +541,7 @@ type snajpagentHistoryAudience struct {
 	receiptSHA256  string
 	deletionEpoch  string
 	policyRevision string
+	lookupSend     bool
 }
 
 type snajpagentHistoryGrant struct {
@@ -480,6 +676,17 @@ func (r *snajpagentHistoryRuntime) currentHistoryGrant(ctx context.Context) *sna
 
 const snajpagentConversationScopeHeader = "X-Workspace-Conversation-Scope"
 
+func (s *Server) snajpagentProtectedPaging() bool {
+	runtime := s.snajpagentHistoryIssuer()
+	return runtime != nil && runtime.services.protected.paging
+}
+
+func (s *Server) snajpagentProtectedDirect() bool {
+	runtime := s.snajpagentHistoryIssuer()
+	return runtime != nil && runtime.services.protected.paging &&
+		runtime.services.protected.lookupSend && runtime.services.protected.direct != nil
+}
+
 func (s *Server) snajpagentHistoryIssuer() *snajpagentHistoryRuntime {
 	runtime := s.snajpagentHistory
 	if runtime == nil || runtime.services.protected == nil || runtime.services.protected.checkPair == nil {
@@ -511,21 +718,31 @@ func (s *Server) dispatchSnajpagentHistory(w http.ResponseWriter, req *http.Requ
 			break
 		}
 	}
-	if !managed {
-		return false
+	message := req.Method == http.MethodPost && operation == "message"
+	send := message && s.snajpagentProtectedDirect()
+	stop := req.Method == http.MethodPost && operation == "interrupt"
+	if !managed && !stop && !(message && len(req.Header.Values(snajpagentSendFrontierHeader)) != 0) {
+		if !send {
+			return false
+		}
+		// A live managed audience does not fall through to ordinary Send
+		// when its browser forgot the exact grant.
+		if grant, _ := s.snajpagentHistory.observedHistoryGrant(s.snajpagentHistoryScope(slug)); grant == nil {
+			return false
+		}
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	if handler == nil || s.snajpagentHistory.services.protected == nil ||
-		len(values) != 1 || member != "" || operation != "thread/page" ||
-		req.Method != http.MethodGet || req.URL.RawQuery != "" || req.URL.ForceQuery ||
-		req.URL.EscapedPath() != "/codex/conversations/"+slug+"/thread/page" {
-		http.NotFound(w, req)
+		len(values) != 1 || member != "" || req.URL.ForceQuery ||
+		req.URL.EscapedPath() != "/codex/conversations/"+slug+"/"+operation ||
+		(!send && !stop && (operation != "thread/page" || req.Method != http.MethodGet ||
+			req.URL.RawQuery != "" && !s.snajpagentProtectedPaging())) {
+		refuseSnajpagentHTTP(w, req, http.NotFound)
 		return true
 	}
-
 	if runtime := s.snajpagentHistoryIssuer(); runtime != nil {
-		if !s.snajpagentHistoryIngress(req) {
-			http.NotFound(w, req)
+		if !send && !stop && !s.snajpagentHistoryIngress(req) {
+			refuseSnajpagentHTTP(w, req, http.NotFound)
 			return true
 		}
 		scope := s.snajpagentHistoryScope(slug)
@@ -533,14 +750,67 @@ func (s *Server) dispatchSnajpagentHistory(w http.ResponseWriter, req *http.Requ
 		grant := runtime.grants[scope]
 		runtime.publication.RUnlock()
 		if grant == nil || grant.scope != values[0] {
-			s.writeJSON(w, http.StatusNotFound, map[string]string{
-				"code": "conversation_scope_retired", "error": "Conversation backend is unavailable.",
+			refuseSnajpagentHTTP(w, req, func(w http.ResponseWriter, _ *http.Request) {
+				s.writeJSON(w, http.StatusNotFound, map[string]string{
+					"code": "conversation_scope_retired", "error": "Conversation backend is unavailable.",
+				})
 			})
 			return true
 		}
 		req = req.WithContext(context.WithValue(req.Context(), snajpagentHistoryGrantKey{}, grant))
 	}
+	if send && !s.stageSnajpagentWebDirect(w, req) || stop && !s.stageSnajpagentWebStop(w, req) {
+		return true
+	}
 	handler.ServeHTTP(w, req)
+	return true
+}
+
+func (s *Server) stageSnajpagentWebDirect(w http.ResponseWriter, req *http.Request) bool {
+	origins := req.Header.Values("Origin")
+	frontiers := req.Header.Values(snajpagentSendFrontierHeader)
+	transport := newSnajpagentHistoryTransport(w)
+	if !s.snajpagentCanonicalHost(req) || len(origins) != 1 || origins[0] != s.config.BaseURL ||
+		len(frontiers) != 1 || !messageDigestPattern.MatchString(frontiers[0]) ||
+		req.URL.RawQuery != "" || !snajpagentPrivateHTTP1(req) ||
+		len(req.TransferEncoding) != 0 || req.Body == nil || req.ContentLength <= 0 ||
+		transport == nil {
+		refuseSnajpagentHTTP(w, req, http.NotFound)
+		return false
+	}
+	body, status := stageSnajpagentHTTPBody(req.Context(), req, transport)
+	if status != 0 {
+		refuseSnajpagentHTTP(w, req, func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, http.StatusText(status), status)
+		})
+		return false
+	}
+	ctx := context.WithValue(req.Context(), snajpagentWebDirectKey{}, frontiers[0])
+	ctx = context.WithValue(ctx, snajpagentWebDirectRetryKey{}, snajpagentStagedRetry(body))
+	*req = *req.WithContext(ctx)
+	return true
+}
+
+type snajpagentWebStopKey struct{}
+type snajpagentWebDirectRetryKey struct{}
+
+func (s *Server) stageSnajpagentWebStop(w http.ResponseWriter, req *http.Request) bool {
+	origins := req.Header.Values("Origin")
+	transport := newSnajpagentHistoryTransport(w)
+	if !s.snajpagentCanonicalHost(req) || len(origins) != 1 || origins[0] != s.config.BaseURL ||
+		req.URL.RawQuery != "" || !snajpagentPrivateHTTP1(req) || len(req.TransferEncoding) != 0 ||
+		req.Body == nil || req.ContentLength <= 0 || transport == nil {
+		refuseSnajpagentHTTP(w, req, http.NotFound)
+		return false
+	}
+	_, status := stageSnajpagentHTTPBody(req.Context(), req, transport)
+	if status != 0 {
+		refuseSnajpagentHTTP(w, req, func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, http.StatusText(status), status)
+		})
+		return false
+	}
+	*req = *req.WithContext(context.WithValue(req.Context(), snajpagentWebStopKey{}, true))
 	return true
 }
 
@@ -604,8 +874,17 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 		hold()
 		return true
 	}
+	defer transport.abortUnfinished()
+	directKey := ""
+	if grant.audience.lookupSend {
+		ref := grant.audience.handle.Conversation
+		directKey = planDigest("snajpagent-direct-v1\x00" + ref.Session.Incarnation + ref.Incarnation + grant.audience.receiptSHA256)
+	}
 	s.render(transport, "session", pageData{
-		ProtectedLead: true, SessionBackend: string(snajpagentNewBackend), ConversationScope: grant.scope,
+		ProtectedLead: true, ProtectedPaging: s.snajpagentProtectedPaging(), ProtectedDirectKey: directKey,
+		ProtectedSend:     directKey != "" && runtime.services.protected.admitSend != nil,
+		GoalReadSupported: true,
+		MaxMessageBytes:   session.MaxMessageBytes, SessionBackend: string(snajpagentNewBackend), ConversationScope: grant.scope,
 		Session: &session.Summary{Manifest: session.Manifest{Slug: slug, Sensitive: lead.audience.sensitive}},
 	})
 	transport.finish()
@@ -696,6 +975,7 @@ func (s *Server) withSnajpagentWorkLinks(w http.ResponseWriter, req *http.Reques
 		withhold()
 		return
 	}
+	defer transport.abortUnfinished()
 	w.Header().Set("Cache-Control", "no-store")
 	publish(transport, links)
 	transport.finish()
@@ -707,36 +987,210 @@ func (r *snajpagentHistoryRuntime) protectedHandler(handler http.Handler) http.H
 		grant := r.currentHistoryGrant(req.Context())
 		scope := req.Header.Values(snajpagentConversationScopeHeader)
 		if grant == nil || len(scope) != 1 || scope[0] != grant.scope {
-			http.NotFound(w, req)
+			refuseSnajpagentHTTP(w, req, http.NotFound)
 			return
 		}
-		transport := snajpagentHistoryRequestTransport(w, req)
+		var transport *snajpagentHistoryTransport
+		_, send := req.Context().Value(snajpagentWebDirectKey{}).(string)
+		_, stop := req.Context().Value(snajpagentWebStopKey{}).(bool)
+		if (send || stop) && snajpagentPrivateHTTP1(req) {
+			transport = newSnajpagentHistoryTransport(w)
+		} else {
+			transport = snajpagentHistoryRequestTransport(w, req)
+		}
 		if transport == nil {
-			http.NotFound(w, req)
+			refuseSnajpagentHTTP(w, req, http.NotFound)
 			return
 		}
+		transport.refusal = req.Context()
+		defer transport.abortUnfinished()
 		handler.ServeHTTP(transport, req.WithContext(context.WithValue(req.Context(), snajpagentHistoryWriteKey{}, transport)))
+		// An admitted result finishes in the shared handler's Release or
+		// Unlock. An earlier shared error keeps its ordinary HTTP framing
+		// and a finite write deadline through net/http completion.
+		if !transport.finished && transport.deadline != nil {
+			if transport.single || transport.deadline.end(false) != nil {
+				transport.abort()
+			}
+			transport.finished = true
+		}
 	})
 }
 
+func snajpagentPrivateHTTP1(req *http.Request) bool {
+	return req.ProtoMajor == 1 && req.ProtoMinor >= 0 && req.ProtoMinor <= 1 && len(req.Header.Values("Expect")) == 0
+}
+
 func snajpagentHistoryRequestTransport(w http.ResponseWriter, req *http.Request) *snajpagentHistoryTransport {
-	if req.Method != http.MethodGet || req.ProtoMajor != 1 || req.ProtoMinor > 1 ||
+	if req.Method != http.MethodGet || !snajpagentPrivateHTTP1(req) ||
 		req.ContentLength != 0 || len(req.TransferEncoding) != 0 || (req.Body != nil && req.Body != http.NoBody) {
 		return nil
 	}
 	return newSnajpagentHistoryTransport(w)
 }
 
+// net/http can read an unfinished body during header emission or cleanup,
+// including on a closing connection. Fence those reads before replying.
+func refuseSnajpagentHTTP(w http.ResponseWriter, req *http.Request, reply http.HandlerFunc) {
+	control := http.NewResponseController(w)
+	w.Header().Set("Cache-Control", "no-store")
+	fenceSnajpagentUnreadBody(w, req)
+	deadline, err := snajpagentBoundHTTP(req.Context(), control.SetWriteDeadline)
+	if err != nil {
+		_ = control.SetWriteDeadline(time.Now())
+		panic(http.ErrAbortHandler)
+	}
+	// Keep the finite write deadline for net/http's final flush.
+	defer deadline.end(false)
+	reply(w, req)
+}
+
+func fenceSnajpagentUnreadBody(w http.ResponseWriter, req *http.Request) {
+	if req.Body == nil || req.Body == http.NoBody {
+		return
+	}
+	control := http.NewResponseController(w)
+	w.Header().Set("Connection", "close")
+	if control.SetReadDeadline(time.Now()) != nil {
+		_ = control.SetWriteDeadline(time.Now())
+		panic(http.ErrAbortHandler)
+	}
+}
+
+func stageSnajpagentHTTPBody(ctx context.Context, req *http.Request, transport *snajpagentHistoryTransport) ([]byte, int) {
+	if req.ContentLength > session.MaxJSONRequestBodyBytes {
+		return nil, http.StatusRequestEntityTooLarge
+	}
+	deadline, err := snajpagentBoundHTTP(ctx, transport.terminal.SetReadDeadline)
+	if err != nil {
+		return nil, http.StatusBadRequest
+	}
+	body := http.MaxBytesReader(transport.ResponseWriter, req.Body, session.MaxJSONRequestBodyBytes)
+	data, err := io.ReadAll(body)
+	if err != nil || int64(len(data)) != req.ContentLength || ctx.Err() != nil {
+		deadline.abort()
+		_ = body.Close()
+		return nil, http.StatusBadRequest
+	}
+	if err := body.Close(); err != nil {
+		deadline.abort()
+		return nil, http.StatusBadRequest
+	}
+	if deadline.end(true) != nil {
+		return nil, http.StatusBadRequest
+	}
+	req.Body = io.NopCloser(bytes.NewReader(data))
+	return data, 0
+}
+
+// snajpagentStagedRetry is only a conservative capability restriction. The
+// shared conversation decoder remains the sole dispatcher and validator.
+func snajpagentStagedRetry(data []byte) bool {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	token, err := decoder.Token()
+	if err != nil || token != json.Delim('{') {
+		return true
+	}
+	seen := false
+	retry := false
+	for decoder.More() {
+		name, err := decoder.Token()
+		if err != nil {
+			return true
+		}
+		key, ok := name.(string)
+		if !ok {
+			return true
+		}
+		var value json.RawMessage
+		if decoder.Decode(&value) != nil {
+			return true
+		}
+		if key != "retry" {
+			continue
+		}
+		if seen || json.Unmarshal(value, &retry) != nil {
+			return true
+		}
+		seen = true
+	}
+	if token, err = decoder.Token(); err != nil || token != json.Delim('}') {
+		return true
+	}
+	if decoder.Decode(&struct{}{}) != io.EOF {
+		return true
+	}
+	return retry
+}
+
+type snajpagentHTTPDeadline struct {
+	ctx  context.Context
+	set  func(time.Time) error
+	stop func() bool
+	done chan struct{}
+}
+
+func snajpagentBoundHTTP(ctx context.Context, set func(time.Time) error) (*snajpagentHTTPDeadline, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	at := time.Now().Add(snajpagentHistoryWriteTimeout)
+	if earlier, ok := ctx.Deadline(); ok && earlier.Before(at) {
+		at = earlier
+	}
+	if err := set(at); err != nil {
+		return nil, err
+	}
+	d := &snajpagentHTTPDeadline{ctx: ctx, set: set, done: make(chan struct{})}
+	d.stop = context.AfterFunc(ctx, func() {
+		_ = set(time.Now())
+		close(d.done)
+	})
+	return d, nil
+}
+
+// Join any expiry callback before a reset. If cancellation raced a reset,
+// restore the expired deadline before the caller can release custody.
+func (d *snajpagentHTTPDeadline) end(reset bool) error {
+	if d.stop != nil {
+		if !d.stop() {
+			<-d.done
+		}
+		d.stop = nil
+	}
+	err := d.ctx.Err()
+	if reset && err == nil {
+		err = d.set(time.Time{})
+		if err == nil {
+			err = d.ctx.Err()
+		}
+	}
+	if err != nil {
+		_ = d.set(time.Now())
+	}
+	return err
+}
+
+func (d *snajpagentHTTPDeadline) abort() {
+	_ = d.set(time.Now())
+	_ = d.end(false)
+}
+
 type snajpagentHistoryTerminal interface {
 	FlushError() error
+	SetReadDeadline(time.Time) error
 	SetWriteDeadline(time.Time) error
 }
 
 type snajpagentHistoryTransport struct {
 	http.ResponseWriter
-	terminal    snajpagentHistoryTerminal
-	wrote       bool
-	writeFailed bool
+	terminal snajpagentHistoryTerminal
+	deadline *snajpagentHTTPDeadline
+	refusal  context.Context
+	single   bool
+	status   int
+	wrote    bool
+	finished bool
 }
 
 func newSnajpagentHistoryTransport(w http.ResponseWriter) *snajpagentHistoryTransport {
@@ -754,33 +1208,94 @@ func newSnajpagentHistoryTransport(w http.ResponseWriter) *snajpagentHistoryTran
 }
 
 func (w *snajpagentHistoryTransport) boundWrite(ctx context.Context) error {
-	deadline := time.Now().Add(snajpagentHistoryWriteTimeout)
-	if end, ok := ctx.Deadline(); ok && end.Before(deadline) {
-		deadline = end
+	if w.deadline != nil || w.finished {
+		return http.ErrAbortHandler
 	}
-	return w.terminal.SetWriteDeadline(deadline)
+	deadline, err := snajpagentBoundHTTP(ctx, w.terminal.SetWriteDeadline)
+	w.deadline = deadline
+	return err
+}
+
+func (w *snajpagentHistoryTransport) boundJSON(ctx context.Context) error {
+	if err := w.boundWrite(ctx); err != nil {
+		return err
+	}
+	w.single = true
+	return nil
+}
+
+func (w *snajpagentHistoryTransport) checkWrite() {
+	if w.finished || w.deadline == nil && (w.refusal == nil || w.boundWrite(w.refusal) != nil) ||
+		w.deadline.ctx.Err() != nil {
+		w.abort()
+	}
+
+}
+
+func (w *snajpagentHistoryTransport) WriteHeader(status int) {
+	w.checkWrite()
+	if !w.single {
+		w.ResponseWriter.WriteHeader(status)
+		return
+	}
+	if w.status != 0 || status < 200 || status > 599 {
+		w.abort()
+	}
+	w.status = status
 }
 
 func (w *snajpagentHistoryTransport) Write(data []byte) (int, error) {
+	w.checkWrite()
+	if w.single {
+		header := w.Header()
+		if w.wrote || w.status == 0 || len(data) == 0 ||
+			len(header.Values("Trailer")) != 0 || len(header.Values("Transfer-Encoding")) != 0 {
+			w.abort()
+		}
+		for name := range header {
+			if strings.HasPrefix(name, http.TrailerPrefix) {
+				w.abort()
+			}
+		}
+		if w.status != http.StatusOK {
+			header.Del(snajpagentSendFrontierHeader)
+		}
+		// The shared JSON encoder supplies the complete response, including
+		// the newline, in one Write. Forward its bytes without a second copy.
+		header.Set("Content-Length", strconv.Itoa(len(data)))
+		w.ResponseWriter.WriteHeader(w.status)
+	}
 	n, err := w.ResponseWriter.Write(data)
+	if err != nil || n != len(data) || w.deadline.ctx.Err() != nil {
+		w.abort()
+	}
 	w.wrote = w.wrote || n > 0
-	w.writeFailed = w.writeFailed || err != nil || n != len(data)
 	return n, err
 }
 
-// Commit the admitted page through both HTTP/1 buffers before releasing its
-// authorities. FlushError observes the local connection write, which does not
-// prove client receipt. net/http may try a final lower-buffer flush on abort.
+// Finish the admitted result through both HTTP/1 buffers before releasing
+// its authorities. A local flush does not prove client receipt.
 func (w *snajpagentHistoryTransport) finish() {
-	failed := !w.wrote || w.writeFailed
-	if failed {
-		_ = w.terminal.SetWriteDeadline(time.Now().Add(-time.Second))
+	if !w.wrote || w.finished || w.deadline == nil || w.deadline.ctx.Err() != nil ||
+		w.terminal.FlushError() != nil || w.deadline.end(true) != nil {
+		w.abort()
 	}
-	if err := w.terminal.FlushError(); err != nil || failed {
-		_ = w.terminal.SetWriteDeadline(time.Now().Add(-time.Second))
-		panic(http.ErrAbortHandler)
+	w.finished = true
+}
+
+func (w *snajpagentHistoryTransport) abortUnfinished() {
+	if !w.finished && w.deadline != nil {
+		w.deadline.abort()
 	}
-	_ = w.terminal.SetWriteDeadline(time.Time{})
+}
+
+func (w *snajpagentHistoryTransport) abort() {
+	if w.finished || w.deadline == nil {
+		_ = w.terminal.SetWriteDeadline(time.Now())
+	} else {
+		w.deadline.abort()
+	}
+	panic(http.ErrAbortHandler)
 }
 
 var (
@@ -792,6 +1307,9 @@ type snajpagentHistoryLead struct {
 	audience      snajpagentHistoryAudience
 	binding       session.BackendBinding
 	custody       sessionlaunch.LeadCustody
+	selection     snajpagentFrontierSelection
+	automaticGoal bool
+	runtimeLock   *os.File
 	admit         SnajpagentReceiptAdmit
 	release       func()
 	authorityLost bool
@@ -920,7 +1438,7 @@ func (s *Server) openProtectedHistoryLeadLocked(ctx context.Context, scope Snajp
 		binding.Revision != 3 || len(binding.Conversations) != 1 {
 		return nil, sessionlaunch.ErrHeld
 	}
-	lead := &snajpagentHistoryLead{binding: binding, release: closeRuntime}
+	lead := &snajpagentHistoryLead{binding: binding, release: closeRuntime, runtimeLock: lockFile}
 	admission := SnajpagentReceiptAdmission{ExpectedReceiptID: binding.CreationReceiptID}
 	lead.admit = func(ctx context.Context, requested SnajpagentReceiptScope) (SnajpagentReceiptAdmission, error) {
 		if requested != scope || ctx.Err() != nil || !sameSnajpagentHistoryLock(lockFile, currentLock) {
@@ -975,9 +1493,21 @@ func (s *Server) openProtectedHistoryLeadLocked(ctx context.Context, scope Snajp
 		return nil, sessionlaunch.ErrHeld
 	}
 	lead.custody = custody
+	policyRevision := "protected-initial-v2"
+	if s.snajpagentProtectedPaging() {
+		request := retained.receipt.Request
+		lead.automaticGoal = request.AutomaticGoal
+		lead.selection = snajpagentFrontierSelection{
+			HostProvider: request.HostProvider, Provider: string(request.Profile),
+			Model: request.Model, Effort: request.Effort, ConfigDigest: custody.Spec.Worker.ConfigDigest,
+			Selectable: s.snajpagentHistory.services.protected.selectedDirectBound,
+		}
+		policyRevision = "protected-pairs-v1"
+	}
 	lead.audience = snajpagentHistoryAudience{
 		receipt: scope, sensitive: retained.facts.Sensitive, receiptSHA256: retained.facts.ReceiptSHA256,
-		deletionEpoch: retained.facts.DeletionHistorySHA256, policyRevision: "protected-initial-v2",
+		deletionEpoch: retained.facts.DeletionHistorySHA256, policyRevision: policyRevision,
+		lookupSend: s.snajpagentProtectedDirect() && custody.Spec.Worker.ManagedNewV1 != "",
 		handle: agentbackend.ExecutionHandle{
 			Conversation: agentbackend.ConversationRef{
 				Session: retained.facts.Creation.Session, Backend: binding.Backend, Member: "lead",
@@ -1056,6 +1586,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 	ref := audience.handle.Conversation
 	instance := custody.Spec.InstanceDirectory
 	services := runtime.services.protected
+	paging := s.snajpagentProtectedPaging()
 	group, err := verifySnajpagentHistoryOwner(ctx, services.host, custody)
 	if err != nil {
 		return target, sessionlaunch.ErrHeld
@@ -1064,6 +1595,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		dotdir: filepath.Join(instance, "members", "lead", "dotdir"), executable: filepath.Join(s.config.PackageRoot, "bin", "snajpagent"),
 		cgroup: group, owner: custody.Owner, ref: ref, policyRevision: grant.policyRevision,
 		initialID: custody.Input.RequestID, initialSequence: custody.Input.Sequence,
+		paging: paging,
 	})
 	unpin = pinned.close
 	if err != nil || pinned.source == nil || pinned.close == nil || pinned.recheck == nil {
@@ -1076,7 +1608,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		return target, sessionlaunch.ErrHeld
 	}
 
-	page := &snajpagentProtectedHistoryPage{Reader: reader, ctx: ctx, publish: func() error {
+	page := &snajpagentProtectedHistoryPage{Reader: reader, ctx: ctx, paging: paging, publish: func(newest bool) error {
 		runtime.publication.RLock()
 		publish := false
 		defer func() {
@@ -1096,19 +1628,50 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 			return sessionlaunch.ErrHeld
 		}
 		currentGroup, err := verifySnajpagentHistoryOwner(ctx, services.host, custody)
-		if err != nil || currentGroup != group || pinned.recheck(ctx) != nil || ctx.Err() != nil {
+		if err != nil || currentGroup != group {
 			return sessionlaunch.ErrHeld
 		}
-		// The installed declaration can change while waiting for the owner or
-		// journal, even though we still hold the transition and runtime locks.
+		var state sessionview.State
+		sendEligible := paging && newest && custody.Spec.Worker.ManagedNewV1 != "" && pinned.observe != nil && services.admitSend != nil
+		if sendEligible {
+			// Use the checked state from this pin's final recheck.
+			state, err = pinned.observe(ctx)
+			if err != nil {
+				return sessionlaunch.ErrHeld
+			}
+		} else if pinned.recheck(ctx) != nil {
+			return sessionlaunch.ErrHeld
+		}
+		if ctx.Err() != nil {
+			return sessionlaunch.ErrHeld
+		}
+		var frontier string
+		if sendEligible && (services.direct == nil || s.installedTeams != nil && !s.installedTeams.Managed) &&
+			services.admitSend(ctx, scope, custody, lead.selection) == nil {
+			frontier = snajpagentSendFrontier(runtime.key, grant, custody.Owner, pinned, lead.selection, state)
+		}
+		// Send admission may block independently. Re-read the exact protected
+		// lead and installed pair after it, then bind the response while the
+		// original publication slot is still held.
+		current, err = OpenSnajpagentReadyLead(ctx, scope, lead.binding, lead.admit)
+		if runtime.grants[scope] != grant || grant.audience != audience || err != nil ||
+			!reflect.DeepEqual(current, custody) || ctx.Err() != nil {
+			if err != nil && ctx.Err() == nil {
+				retire = true
+			}
+			return sessionlaunch.ErrHeld
+		}
 		if mounted && services.checkPair(ctx) != nil {
 			if ctx.Err() == nil {
 				withdrawThrough = runtime.nextGrant
 			}
 			return sessionlaunch.ErrHeld
 		}
-		if transport.boundWrite(ctx) != nil || ctx.Err() != nil {
+		if transport.boundJSON(ctx) != nil || ctx.Err() != nil {
 			return sessionlaunch.ErrHeld
+		}
+		if frontier != "" {
+			transport.Header().Set(snajpagentSendFrontierHeader, frontier)
 		}
 		unlockPublication = runtime.publication.RUnlock
 		publish = true
@@ -1150,24 +1713,26 @@ func verifySnajpagentHistoryOwner(ctx context.Context, host snajpagentHistoryHos
 type snajpagentProtectedHistoryPage struct {
 	*history.Reader
 	ctx     context.Context
-	publish func() error
+	paging  bool
+	publish func(newest bool) error
 }
 
 func (p *snajpagentProtectedHistoryPage) ReadPage(ctx context.Context, id backend.Identity, cursor backend.HistoryCursor) (backend.TranscriptPage, error) {
-	if cursor != "" {
+	if !p.paging && cursor != "" {
 		return backend.TranscriptPage{}, &backend.CursorError{Code: "transcript_reset_required"}
 	}
 	if err := ctx.Err(); err != nil {
 		return backend.TranscriptPage{}, err
 	}
-	page, err := p.Reader.ReadPage(p.ctx, id, "")
+	page, err := p.Reader.ReadPage(p.ctx, id, cursor)
 	if err != nil {
 		return backend.TranscriptPage{}, err
 	}
-	if page.HasOlder || page.OlderCursor != nil || len(page.Entries) != 2 {
+	if !p.paging && (page.HasOlder || page.OlderCursor != nil || len(page.Entries) != 2) ||
+		p.paging && (len(page.Entries) == 0 || len(page.Entries)%2 != 0 || page.HasOlder != (page.OlderCursor != nil)) {
 		return backend.TranscriptPage{}, history.ErrInvalidPage
 	}
-	if err := p.publish(); err != nil {
+	if err := p.publish(cursor == ""); err != nil {
 		return backend.TranscriptPage{}, err
 	}
 	return page, nil

@@ -25,6 +25,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	snajpstop "github.com/aither64/dev-workspace/portal/internal/snajpruntime/stop"
 	"golang.org/x/sys/unix"
 )
 
@@ -580,6 +581,46 @@ func readPackageGatewayPage(t *testing.T, ctx context.Context, pool *HelperPool,
 		if err != nil || got != want {
 			t.Fatalf("passive lookup did not prove the original scoped receipt: %v", err)
 		}
+	}
+	stopTarget := snajpstop.Target{
+		Execution:    agentbackend.ExecutionHandle{Conversation: ref, Generation: owner.InstanceID},
+		OriginalRoot: owner.SessionID, BindingRevision: 3, Owner: owner,
+	}
+	stopBound := snajpstop.Bound{Sequence: bound.Sequence, End: bound.End, SHA256: bound.SHA256}
+	duplicate := func(file *os.File, name string) (*os.File, error) {
+		fd, err := unix.FcntlInt(file.Fd(), unix.F_DUPFD_CLOEXEC, 3)
+		if err != nil {
+			return nil, err
+		}
+		return os.NewFile(uintptr(fd), name), nil
+	}
+	evidence := snajpstop.EvidenceReader{
+		Admit: func(ctx context.Context, target snajpstop.Target) (snajpstop.EvidenceSource, error) {
+			if target != stopTarget || check(ctx) != nil {
+				return snajpstop.EvidenceSource{}, snajpstop.ErrHeld
+			}
+			dirCopy, err := duplicate(directory, "fixture gateway evidence directory")
+			if err != nil {
+				return snajpstop.EvidenceSource{}, err
+			}
+			journalCopy, err := duplicate(journal, "fixture gateway evidence journal")
+			if err != nil {
+				dirCopy.Close()
+				return snajpstop.EvidenceSource{}, err
+			}
+			live := bound
+			return snajpstop.EvidenceSource{Target: target, Dotdir: dotdir, Executable: binary,
+				Directory: dirCopy, Journal: journalCopy, Live: &live, Recheck: check}, nil
+		},
+		VerifyHelper: func(_ context.Context, executable string) error {
+			if executable != binary {
+				return snajpstop.ErrHeld
+			}
+			return nil
+		},
+	}
+	if err := evidence.VerifyChain(ctx, stopTarget, stopBound, stopBound); err != nil {
+		t.Fatalf("installed Stop evidence helper did not verify the exact idle boundary: %v", err)
 	}
 	if check(ctx) != nil || !reflect.DeepEqual(before, digest()) {
 		t.Fatal("paging or passive receipt lookup changed the gateway journal")

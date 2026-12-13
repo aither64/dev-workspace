@@ -101,7 +101,7 @@ func handleSnajpagentAttach(args []string) error {
 	ctx, interrupt, cancel := snajpagentAttachInterrupt(signals)
 	defer cancel()
 	return runSnajpagentAttach(ctx, options, executable, transition, leadattach.Stdio{In: os.Stdin, Out: os.Stdout, Err: os.Stderr}, snajpagentAttachDependencies{
-		loadCold: loadServeSnajpagentNewCold, verifyMarker: verifySnajpagentAttachMarker,
+		loadCold: loadAttachSnajpagentNewCold, verifyMarker: verifySnajpagentAttachMarker,
 		openLead: portalweb.OpenSnajpagentReadyLead, run: leadattach.Run,
 	}, interrupt)
 }
@@ -223,6 +223,9 @@ func runSnajpagentAttach(ctx context.Context, o snajpagentAttachOptions, executa
 		if info, err := os.Stat(path); err != nil || !info.IsDir() {
 			return fmt.Errorf("%w: retained lead path is not a directory", leadattach.ErrHeld)
 		}
+	}
+	if services.GatewayTurns != "" && spec.Worker.ManagedNewV1 == "" {
+		return fmt.Errorf("%w: paired lead lacks its initial input commitment", leadattach.ErrHeld)
 	}
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("%w: %w", leadattach.ErrHeld, err)

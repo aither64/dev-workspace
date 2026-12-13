@@ -368,7 +368,7 @@ func (c *Client) receive(ctx context.Context) (message, string, error) {
 	switch kind {
 	case "state":
 		var goalOwner Identity
-		if c.Supports(GoalPauseCapability) {
+		if c.Supports(GoalPauseCapability) || c.Supports(GoalReadCapability) {
 			goalOwner = c.identity
 		}
 		state, err := decodeState(reply, c.state, goalOwner, c.Supports(SelectPrimaryCapability))

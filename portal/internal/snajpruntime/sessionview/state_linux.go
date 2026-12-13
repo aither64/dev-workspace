@@ -26,8 +26,8 @@ type State struct {
 	// ActiveTurnID is empty when there is no active turn or an older owner
 	// has not published the ID.
 	ActiveTurnID string
-	// ActiveGoals is present when the owner advertises GoalPauseCapability.
-	// Its zero value has no owner and carries no goal observation.
+	// ActiveGoals is present when the owner advertises GoalPauseCapability or
+	// GoalReadCapability. Its zero value carries no goal observation.
 	ActiveGoals ActiveGoals
 	// ManagedNewOffV1 attests that the original managed New policy is in effect.
 	ManagedNewOffV1 bool

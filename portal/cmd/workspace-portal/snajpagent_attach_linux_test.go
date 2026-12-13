@@ -201,6 +201,75 @@ func TestSnajpagentAttachColdAdmissionPrecedesRetainedState(t *testing.T) {
 	}
 }
 
+func TestSnajpagentAttachPairedCLIRequiresInitialCommitment(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("managed lead must run as nonroot")
+	}
+	for _, mode := range []portalweb.GatewayTurnsMode{portalweb.GatewayTurnsRead, portalweb.GatewayTurnsWrite} {
+		for _, committed := range []bool{false, true} {
+			name := string(mode) + " without commitment"
+			if committed {
+				name = string(mode) + " with commitment"
+			}
+			t.Run(name, func(t *testing.T) {
+				f := newSnajpagentAttachFixture(t, "ready")
+				load := f.deps.loadCold
+				coldChecks, authorityChecks := 0, 0
+				f.deps.loadCold = func(ctx context.Context, options serveOptions, ordinary, paired workspaceRegistrationReader) (*portalweb.SnajpagentNewServices, func(context.Context, *os.File) error, error) {
+					if options.snajpagentReadAudience != nil || ordinary == nil || paired == nil {
+						t.Fatal("CLI attach acquired a Web audience or lost explicit registration")
+					}
+					services, _, err := load(ctx, options, ordinary, paired)
+					if err != nil || services == nil || services.CheckAuthority == nil || services.CheckHistoryPair != nil {
+						t.Fatalf("CLI fixture services = %+v, %v", services, err)
+					}
+					check := services.CheckAuthority
+					services.GatewayTurns = mode
+					services.CheckAuthority = func(ctx context.Context) error {
+						authorityChecks++
+						return check(ctx)
+					}
+					cold := func(ctx context.Context, transition *os.File) error {
+						coldChecks++
+						if transition != f.transition || !hasSnajpagentAttachSharedLock(int(transition.Fd())) {
+							t.Fatal("paired CLI fixture lost the admitted transition")
+						}
+						return ctx.Err()
+					}
+					return services, cold, nil
+				}
+				open := f.deps.openLead
+				f.deps.openLead = func(ctx context.Context, scope portalweb.SnajpagentReceiptScope, binding session.BackendBinding, admit portalweb.SnajpagentReceiptAdmit) (sessionlaunch.LeadCustody, error) {
+					lead, err := open(ctx, scope, binding, admit)
+					if err == nil && committed {
+						lead.Spec.Worker.ManagedNewV1 = strings.Repeat("e", 64)
+					}
+					return lead, err
+				}
+				err := runSnajpagentAttach(t.Context(), f.options, f.executable, f.transition, f.streams, f.deps, nil)
+				if committed {
+					if err != nil || f.calls != 1 {
+						t.Fatalf("paired CLI handoff calls=%d, err=%v", f.calls, err)
+					}
+				} else if !errors.Is(err, leadattach.ErrHeld) || f.calls != 0 {
+					t.Fatalf("uncommitted paired CLI calls=%d, err=%v", f.calls, err)
+				}
+				if coldChecks != 1 || authorityChecks != 1 {
+					t.Fatalf("paired CLI checks: cold=%d authority=%d", coldChecks, authorityChecks)
+				}
+				if _, err := f.transition.Stat(); !errors.Is(err, os.ErrClosed) {
+					t.Fatalf("transition descriptor retained: %v", err)
+				}
+				runtime, err := session.LockRuntimeExclusive(f.options.install.authorityDir, f.options.slug)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = runtime.Close()
+			})
+		}
+	}
+}
+
 type attachCommandFixture struct {
 	options    snajpagentAttachOptions
 	executable string

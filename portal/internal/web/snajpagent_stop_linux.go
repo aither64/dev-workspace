@@ -1,0 +1,1097 @@
+package web
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"time"
+
+	"github.com/aither64/codex-web/conversation"
+	"github.com/aither64/codex-web/conversation/backend"
+	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
+	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
+	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/stop"
+	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
+	"golang.org/x/sys/unix"
+)
+
+type snajpagentWebStop struct {
+	server         *Server
+	runtime        *snajpagentHistoryRuntime
+	grant          *snajpagentHistoryGrant
+	lead           *snajpagentHistoryLead
+	transport      *snajpagentHistoryTransport
+	transition     *os.File
+	store          *inputdelivery.ManagedStore
+	provision      inputdelivery.ManagedProvisionScope
+	identity       backend.Identity
+	target         stop.Target
+	operationID    string
+	ctx            context.Context
+	cancel         context.CancelFunc
+	actionCtx      context.Context
+	actionCancel   context.CancelFunc
+	recoveryCtx    context.Context
+	recoveryCancel context.CancelFunc
+	release        func()
+	group          string
+	held           bool
+	publishing     bool
+	retire         bool
+	withdraw       uint64
+}
+
+func (s *Server) resolveSnajpagentWebStop(ctx context.Context, slug string) (target conversation.BackendTarget, err error) {
+	runtime := s.snajpagentHistory
+	scope := s.snajpagentHistoryScope(slug)
+	grant := runtime.currentHistoryGrant(ctx)
+	transport, _ := ctx.Value(snajpagentHistoryWriteKey{}).(*snajpagentHistoryTransport)
+	if grant == nil || grant.audience.receipt != scope || transport == nil {
+		return target, sessionlaunch.ErrHeld
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	actionCtx, actionCancel := context.WithCancel(grant.ctx)
+	recoveryCtx, recoveryCancel := context.WithCancel(grant.ctx)
+	stopServer := context.AfterFunc(s.operationContext, cancel)
+	stopGrant := context.AfterFunc(grant.ctx, cancel)
+	op := &snajpagentWebStop{server: s, runtime: runtime, grant: grant, transport: transport, ctx: ctx, cancel: cancel,
+		actionCtx: actionCtx, actionCancel: actionCancel, recoveryCtx: recoveryCtx, recoveryCancel: recoveryCancel}
+	var unlockTransition, unlockDestination func()
+	op.release = func() {
+		if op.publishing {
+			runtime.publication.RUnlock()
+		}
+		if op.store != nil {
+			_ = op.store.Close(context.WithoutCancel(ctx))
+			op.store = nil
+		}
+		if unlockDestination != nil {
+			unlockDestination()
+		}
+		if op.lead != nil {
+			op.lead.release()
+		}
+		if unlockTransition != nil {
+			unlockTransition()
+		}
+		actionCancel()
+		recoveryCancel()
+		stopServer()
+		stopGrant()
+		cancel()
+		if op.withdraw != 0 {
+			runtime.clearHistoryGrants(op.withdraw, false)
+		} else if op.retire {
+			runtime.retireHistoryGrant(grant)
+		}
+	}
+	defer func() {
+		if err != nil {
+			op.release()
+		}
+	}()
+
+	wait, stopWaiting := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer stopWaiting()
+	op.transition, unlockTransition, err = s.acquireTransitionContext(wait, unix.LOCK_SH)
+	if err != nil || op.transition == nil {
+		return target, sessionlaunch.ErrHeld
+	}
+	_, observed := runtime.observedHistoryGrant(scope)
+	check := func(ctx context.Context) error {
+		if !sameSnajpagentHistoryLock(op.transition, s.config.TransitionLock) {
+			return errSnajpagentHistoryAuthority
+		}
+		return s.checkSnajpagentHistoryAuthority(ctx, op.transition, false)
+	}
+	slugLock, err := session.LockExistingRuntimeSharedContext(wait, s.config.AuthorityDir, slug)
+	if err != nil {
+		return target, err
+	}
+	op.lead, err = s.openProtectedHistoryLeadLocked(ctx, scope, slugLock, check)
+	if err != nil {
+		if errors.Is(err, errSnajpagentHistoryAuthority) {
+			op.withdraw = observed
+		}
+		return target, err
+	}
+	ref := grant.audience.handle.Conversation
+	unlockDestination, err = s.lockSnajpagentDeliveryDestination(wait, ref)
+	if err != nil {
+		return target, err
+	}
+	stopWaiting()
+	op.group, err = verifySnajpagentHistoryOwner(ctx, runtime.services.protected.host, op.lead.custody)
+	if err != nil {
+		return target, err
+	}
+	op.identity = backend.Identity{BackendID: string(ref.Backend), ScopeKey: grant.scope, ConversationID: ref.NativeID,
+		Directory: op.lead.custody.Spec.Worker.WorkingDirectory, Generation: grant.audience.handle.Generation}
+	op.target = stop.Target{Execution: grant.audience.handle, OriginalRoot: op.lead.custody.Owner.SessionID,
+		BindingRevision: op.lead.binding.Revision, Owner: op.lead.custody.Owner}
+	intent, loadErr := loadSnajpagentStopIntent(scope.UserStateRoot, op.target)
+	switch {
+	case loadErr == nil:
+		op.operationID = intent.OperationID
+		if op.checkAdmission(ctx, true) != nil {
+			return target, sessionlaunch.ErrHeld
+		}
+	case errors.Is(loadErr, os.ErrNotExist):
+		if op.checkAdmission(ctx, false) != nil {
+			return target, sessionlaunch.ErrHeld
+		}
+	default:
+		return target, sessionlaunch.ErrHeld
+	}
+	op.provision = inputdelivery.ManagedProvisionScope{WorkspaceName: s.config.WorkspaceName, Workspace: s.config.Workspace, StoreVersion: 2}
+	gate := func(_ context.Context, run func() error) error { return run() }
+	op.store, err = inputdelivery.OpenProvisionedManaged(ctx, s.config.UserStateRoot, op.provision, gate)
+	if err != nil {
+		return target, err
+	}
+	if err := op.recheck(ctx); err != nil {
+		return target, err
+	}
+	return conversation.BackendTarget{
+		Identity: op.identity, Operations: backend.Operations{Verify: op, Stop: op},
+		Capabilities: conversation.Capabilities{Interrupt: true}, MutationLock: op, Release: op.release,
+	}, nil
+}
+
+func (op *snajpagentWebStop) Verify(ctx context.Context, identity backend.Identity) error {
+	if identity != op.identity {
+		return sessionlaunch.ErrHeld
+	}
+	return op.recheck(ctx)
+}
+
+func (op *snajpagentWebStop) Lock(ctx context.Context) error {
+	if op.held || op.store == nil {
+		return sessionlaunch.ErrHeld
+	}
+	if err := op.recheck(ctx); err != nil {
+		return err
+	}
+	op.held = true
+	return nil
+}
+
+func (op *snajpagentWebStop) Unlock() {
+	if op.publishing {
+		op.transport.finish()
+	}
+	op.held = false
+}
+
+func (op *snajpagentWebStop) recheck(ctx context.Context) error {
+	op.runtime.publication.RLock()
+	defer op.runtime.publication.RUnlock()
+	return op.recheckLocked(ctx)
+}
+
+func (op *snajpagentWebStop) recheckLocked(ctx context.Context) error {
+	scope := op.grant.audience.receipt
+	if op.runtime.grants[scope] != op.grant || ctx.Err() != nil || op.ctx.Err() != nil ||
+		op.lead.audience != op.grant.audience || op.target.Execution != op.grant.audience.handle {
+		return sessionlaunch.ErrHeld
+	}
+	current, err := OpenSnajpagentReadyLead(ctx, scope, op.lead.binding, op.lead.admit)
+	if err != nil || !reflect.DeepEqual(current, op.lead.custody) {
+		if ctx.Err() == nil && op.ctx.Err() == nil {
+			if op.lead.authorityLost {
+				op.withdraw = op.runtime.nextGrant
+			} else {
+				op.retire = true
+			}
+		}
+		return sessionlaunch.ErrHeld
+	}
+	return nil
+}
+
+func (op *snajpagentWebStop) checkAdmission(ctx context.Context, recovery bool) error {
+	admit := op.runtime.services.protected.admitStop
+	cancel := op.actionCancel
+	lifetime := op.actionCtx
+	if recovery {
+		admit = op.runtime.services.protected.admitStopRecovery
+		cancel = op.recoveryCancel
+		lifetime = op.recoveryCtx
+	}
+	if lifetime.Err() != nil || op.grant.ctx.Err() != nil || admit == nil || op.lead.automaticGoal ||
+		admit(ctx, op.grant.audience.receipt, op.lead.custody, op.lead.selection) != nil ||
+		op.recheck(ctx) != nil {
+		cancel()
+		return sessionlaunch.ErrHeld
+	}
+	return nil
+}
+
+func (op *snajpagentWebStop) readAdmission(ctx context.Context, scope SnajpagentReceiptScope) (SnajpagentReceiptAdmission, error) {
+	if scope != op.grant.audience.receipt || op.recheck(ctx) != nil {
+		return SnajpagentReceiptAdmission{}, sessionlaunch.ErrHeld
+	}
+	return op.lead.admit(ctx, scope)
+}
+
+func (op *snajpagentWebStop) closeStore(ctx context.Context) error {
+	if op.store == nil {
+		return sessionlaunch.ErrHeld
+	}
+	store := op.store
+	op.store = nil
+	return store.Close(context.WithoutCancel(ctx))
+}
+
+func (op *snajpagentWebStop) Stop(ctx context.Context, identity backend.Identity) (backend.StopResult, error) {
+	if !op.held || identity != op.identity || op.store == nil {
+		return backend.StopResult{}, sessionlaunch.ErrHeld
+	}
+	access := snajpagentStopAccess{
+		transition: op.transition, store: op.store, provision: op.provision, runtimeLock: op.lead.runtimeLock,
+		read: op.readAdmission, readLifetime: op.grant.ctx, actionLifetime: op.actionCtx, recoveryLifetime: op.recoveryCtx,
+		action: func(ctx context.Context, target stop.Target) error {
+			if target != op.target {
+				return stop.ErrConflict
+			}
+			return op.checkAdmission(ctx, false)
+		},
+		recover: func(ctx context.Context, target stop.Target) error {
+			if target != op.target {
+				return stop.ErrConflict
+			}
+			return op.checkAdmission(ctx, true)
+		},
+		mode: func(ctx context.Context, lead sessionlaunch.LeadCustody, group string) error {
+			if !reflect.DeepEqual(lead, op.lead.custody) || group != op.group || op.lead.automaticGoal {
+				return stop.ErrHeld
+			}
+			return op.runtime.services.protected.checkPair(ctx)
+		},
+		qualify: func(ctx context.Context, executable string) error {
+			if executable != filepath.Join(op.server.config.PackageRoot, "bin", "snajpagent") {
+				return stop.ErrHeld
+			}
+			return op.runtime.services.protected.checkPair(ctx)
+		},
+		host: op.runtime.services.protected.host,
+	}
+	var outcome stop.Outcome
+	var err error
+	if op.operationID == "" {
+		outcome, err = op.server.stopSnajpagentLead(ctx, op.target, access)
+	} else {
+		outcome, err = op.server.reconcileSnajpagentStop(ctx, op.target, op.operationID, access)
+	}
+	if closeErr := op.closeStore(ctx); closeErr != nil {
+		return backend.StopResult{}, errors.Join(err, closeErr)
+	}
+	if check := op.checkAdmission(ctx, op.operationID != ""); check != nil {
+		return backend.StopResult{}, check
+	}
+	op.runtime.publication.RLock()
+	if check := op.recheckLocked(ctx); check != nil {
+		op.runtime.publication.RUnlock()
+		return backend.StopResult{}, check
+	}
+	if check := op.transport.boundJSON(op.ctx); check != nil || ctx.Err() != nil || op.ctx.Err() != nil {
+		op.runtime.publication.RUnlock()
+		return backend.StopResult{}, sessionlaunch.ErrHeld
+	}
+	if ctx.Err() != nil || op.ctx.Err() != nil {
+		op.transport.abortUnfinished()
+		op.runtime.publication.RUnlock()
+		panic(http.ErrAbortHandler)
+	}
+	op.publishing = true
+	return outcome.Result, err
+}
+
+// The caller keeps its original transition SH and exact admitted workspace
+// store through return. The grants and the paired execution mode are
+// independently admitted by that caller.
+type snajpagentStopAccess struct {
+	transition *os.File
+	store      *inputdelivery.ManagedStore
+	provision  inputdelivery.ManagedProvisionScope
+	// runtimeLock is borrowed together with the caller's Team SH and exact
+	// destination EX. A nil value retains the standalone lock path.
+	runtimeLock *os.File
+	read        SnajpagentReceiptAdmit
+	action      func(context.Context, stop.Target) error
+	recover     func(context.Context, stop.Target) error
+	// Each lifetime belongs to the original grant for this exact caller and
+	// target. The caller cancels it synchronously on withdrawal. Publication
+	// checks the original read and action or recovery without waiting.
+	readLifetime, actionLifetime, recoveryLifetime context.Context
+	// mode reattests this exact Ready invocation and cgroup for the original
+	// gateway New/direct pair. It requires no fallback, automatic portal
+	// dispatch or boot reissue, and Restart=no on the qualified unit. It may
+	// wait. The caller must retain that mode under the held exclusions through
+	// the decisive read, action and recovery checks and their use. Those
+	// checks must use the held authority without a wait that releases it.
+	mode    func(context.Context, sessionlaunch.LeadCustody, string) error
+	qualify func(context.Context, string) error
+	host    snajpagentHistoryHost
+
+	connect func(context.Context, string, string, ownerlaunch.Owner, string) (*sessionview.Client, func(context.Context) error, error)
+	journal func(context.Context, string, string, ownerlaunch.Owner, string) (*os.File, *os.File, sessionview.State, func(context.Context) error, error)
+	idlePin func(context.Context, string, string, ownerlaunch.Owner, string) (snajpagentDirectPin, error)
+}
+
+type snajpagentStopCall struct {
+	server             *Server
+	access             snajpagentStopAccess
+	scope              SnajpagentReceiptScope
+	target             stop.Target
+	lead               sessionlaunch.LeadCustody
+	admission          SnajpagentReceiptAdmission
+	runtimeLock        *os.File
+	runtimeLockPath    string
+	executable, dotdir string
+	group              string
+	recovery           bool
+	actionLost         error
+	store              stop.Store
+	intent             snajpagentStopIntent
+	intentRequired     bool
+}
+
+// These fields survive every Stop checkpoint. The full target is held by the call.
+type snajpagentStopIntent struct {
+	operationID, pauseID, cancelID string
+	initial                        stop.Bound
+	goals                          sessionview.ActiveGoals
+}
+
+func (s *Server) stopSnajpagentLead(ctx context.Context, target stop.Target, access snajpagentStopAccess) (stop.Outcome, error) {
+	return s.runSnajpagentStop(ctx, target, "", access)
+}
+
+func (s *Server) reconcileSnajpagentStop(ctx context.Context, target stop.Target, operationID string, access snajpagentStopAccess) (stop.Outcome, error) {
+	if !snajpagentNativeID.MatchString(operationID) {
+		return stop.Outcome{}, stop.ErrConflict
+	}
+	return s.runSnajpagentStop(ctx, target, operationID, access)
+}
+
+func (s *Server) runSnajpagentStop(ctx context.Context, target stop.Target, operationID string, access snajpagentStopAccess) (stop.Outcome, error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	ref := target.Execution.Conversation
+	scope := SnajpagentReceiptScope{WorkspaceName: s.config.WorkspaceName, Workspace: s.config.Workspace,
+		UserStateRoot: s.config.UserStateRoot, Slug: ref.Session.Slug}
+	if !scope.valid() || ref.Session.Workspace != scope.Workspace || ref.Backend != snajpagentNewBackend ||
+		ref.Member != "lead" || !messageDigestPattern.MatchString(ref.Session.Incarnation) ||
+		!messageDigestPattern.MatchString(ref.Incarnation) || !snajpagentNativeID.MatchString(ref.NativeID) ||
+		access.store == nil || access.read == nil || access.mode == nil || access.qualify == nil || access.host == nil ||
+		(operationID == "" && access.action == nil) || (operationID != "" && access.recover == nil) {
+		return stop.Outcome{}, stop.ErrHeld
+	}
+	if err := access.checkPublicationLifetime(ctx, operationID != ""); err != nil {
+		return stop.Outcome{}, err
+	}
+	if err := s.requireRegisteredWorkspace(ctx, access.transition); err != nil {
+		return stop.Outcome{}, err
+	}
+	runtimeLock := access.runtimeLock
+	release := func() {}
+	if runtimeLock == nil {
+		var err error
+		runtimeLock, release, err = s.lockSnajpagentStop(ctx, ref)
+		if err != nil {
+			return stop.Outcome{}, err
+		}
+	}
+	defer release()
+
+	if access.connect == nil {
+		access.connect = ownerlaunch.ConnectView
+	}
+	if access.journal == nil {
+		access.journal = ownerlaunch.OpenStopJournal
+	}
+	if access.idlePin == nil {
+		access.idlePin = openSnajpagentDirectPin
+	}
+	call := &snajpagentStopCall{server: s, access: access, scope: scope, target: target, recovery: operationID != "",
+		runtimeLock: runtimeLock, runtimeLockPath: filepath.Join(s.config.AuthorityDir, scope.Slug+".lock")}
+	lead, err := call.openLead(ctx)
+	if err != nil {
+		return stop.Outcome{}, err
+	}
+	call.lead = lead
+	call.executable = filepath.Join(lead.Spec.Descriptor.AppStorePath, "bin", "snajpagent")
+	call.dotdir = filepath.Join(lead.Spec.InstanceDirectory, "members", "lead", "dotdir")
+	call.group, err = verifySnajpagentHistoryOwner(ctx, access.host, lead)
+	if err != nil {
+		return stop.Outcome{}, err
+	}
+	if err := call.openHold(ctx, operationID); err != nil {
+		return stop.Outcome{}, err
+	}
+	ref.NativeID = ""
+	reader := stop.EvidenceReader{Admit: call.evidence, VerifyHelper: func(ctx context.Context, executable string) error {
+		if executable != call.executable {
+			return stop.ErrHeld
+		}
+		return call.checkRuntime(ctx)
+	}}
+	coordinator := stop.Coordinator{
+		Store: call.store,
+		Lock: func(ctx context.Context, scope agentbackend.ConversationRef) (func(), error) {
+			if scope != ref {
+				return nil, stop.ErrConflict
+			}
+			return func() {}, call.checkRuntime(ctx) // The caller already owns these exact destination locks.
+		},
+		Admit: call.admit,
+		Preflight: func(ctx context.Context, target stop.Target, pauseID, cancelID string) error {
+			if err := access.qualify(ctx, call.executable); err != nil {
+				return err
+			}
+			store := snajpagentDeliveryStore{managed: access.store, scope: access.provision}
+			if err := s.preflightSnajpagentStop(ctx, access.transition, store, call.lead, target, pauseID, cancelID); err != nil {
+				return err
+			}
+			call.intent.pauseID, call.intent.cancelID = pauseID, cancelID
+			return nil
+		},
+		Observe: call.observe, Acquire: call.acquire, LookupPause: call.lookupPause, LookupCancel: call.lookupCancel,
+		VerifyChain: reader.VerifyChain, ReadTerminal: reader.ReadTerminal,
+	}
+	var outcome stop.Outcome
+	if call.recovery {
+		outcome, err = coordinator.Reconcile(ctx, target, operationID)
+	} else {
+		outcome, err = coordinator.Stop(ctx, target)
+	}
+	if errors.Is(err, stop.ErrConflict) {
+		return stop.Outcome{}, err
+	}
+	if call.intentRequired && call.intent.operationID == "" {
+		// First publication never returned to the coordinator's admit cut.
+		return stop.Outcome{}, errors.Join(err, stop.ErrHeld)
+	}
+	if check := call.publication(ctx, outcome); check != nil {
+		return stop.Outcome{}, errors.Join(err, check)
+	}
+	if check := call.access.checkPublicationLifetime(ctx, call.recovery); check != nil {
+		return stop.Outcome{}, errors.Join(err, check)
+	}
+	return outcome, err
+}
+
+func (a *snajpagentStopAccess) checkPublicationLifetime(ctx context.Context, recovery bool) error {
+	selected := a.actionLifetime
+	if recovery {
+		selected = a.recoveryLifetime
+	}
+	if a.readLifetime == nil || selected == nil || a.readLifetime.Done() == nil || selected.Done() == nil ||
+		a.readLifetime.Err() != nil || selected.Err() != nil {
+		return stop.ErrHeld
+	}
+	return ctx.Err()
+}
+
+func (c *snajpagentStopCall) openHold(ctx context.Context, operationID string) error {
+	c.store = stop.Store{Root: c.scope.UserStateRoot}
+	if err := c.checkMode(ctx); err != nil {
+		return err
+	}
+	if _, err := c.read(ctx, c.scope); err != nil {
+		return err
+	}
+	intent, err := c.loadIntent()
+	switch {
+	case err == nil:
+		if operationID != "" && intent.OperationID != operationID {
+			return stop.ErrConflict
+		}
+		c.intentRequired = true
+		c.intent = snajpagentStopIntent{intent.OperationID, intent.PauseID, intent.CancelID, intent.Initial, intent.Goals}
+	case !errors.Is(err, os.ErrNotExist) || c.recovery:
+		return errors.Join(stop.ErrHeld, err)
+	}
+	return c.checkRuntime(ctx)
+}
+
+func (c *snajpagentStopCall) loadIntent() (stop.Intent, error) {
+	return loadSnajpagentStopIntent(c.scope.UserStateRoot, c.target)
+}
+
+func loadSnajpagentStopIntent(root string, target stop.Target) (stop.Intent, error) {
+	store := stop.Store{Root: root}
+	directory, err := store.RetainedDirectory(target.Execution.Conversation)
+	if err != nil {
+		return stop.Intent{}, err
+	}
+	relative, err := filepath.Rel(root, directory)
+	if err != nil {
+		return stop.Intent{}, err
+	}
+	dir, err := openRetainedSnajpagentDirectory(root, strings.Split(relative, string(os.PathSeparator))...)
+	if err != nil {
+		return stop.Intent{}, err
+	}
+	defer dir.Close()
+	names, err := dir.Readdirnames(2)
+	if len(names) == 0 && errors.Is(err, io.EOF) {
+		return stop.Intent{}, os.ErrNotExist
+	}
+	if len(names) != 1 || err != nil && !errors.Is(err, io.EOF) {
+		return stop.Intent{}, stop.ErrHeld
+	}
+	intent, err := store.LoadRetainedEntry(target.Execution.Conversation, names[0])
+	if err != nil || intent.Target != target {
+		return stop.Intent{}, stop.ErrHeld
+	}
+	return intent, nil
+}
+
+func (c *snajpagentStopCall) checkIntent(ctx context.Context) error {
+	// A name without its exact record is uncertainty, even before publication.
+	saved, err := c.loadIntent()
+	if !c.intentRequired {
+		if !errors.Is(err, os.ErrNotExist) {
+			return stop.ErrHeld
+		}
+		return c.checkRuntime(ctx)
+	}
+	if err != nil || saved.PauseID != c.intent.pauseID || saved.CancelID != c.intent.cancelID ||
+		saved.Initial != c.intent.initial || saved.Goals != c.intent.goals ||
+		c.intent.operationID != "" && saved.OperationID != c.intent.operationID {
+		return stop.ErrHeld
+	}
+	c.intent.operationID = saved.OperationID
+	return c.checkRuntime(ctx)
+}
+
+func (c *snajpagentStopCall) checkMode(ctx context.Context) error {
+	if err := c.checkRuntime(ctx); err != nil {
+		return err
+	}
+	if err := c.access.mode(ctx, c.lead, c.group); err != nil {
+		return errors.Join(stop.ErrHeld, err)
+	}
+	return c.checkRuntime(ctx)
+}
+
+func (s *Server) lockSnajpagentStop(ctx context.Context, ref agentbackend.ConversationRef) (*os.File, func(), error) {
+	runtime, err := session.LockExistingRuntimeSharedContext(ctx, s.config.AuthorityDir, ref.Session.Slug)
+	if err != nil {
+		return nil, nil, err
+	}
+	teams, err := teamruntime.NewStore(s.config.UserStateRoot, s.config.Workspace)
+	if err != nil {
+		runtime.Close()
+		return nil, nil, err
+	}
+	team, err := teams.LockOperationShared(ctx, ref.Session.Slug)
+	if err != nil {
+		runtime.Close()
+		return nil, nil, err
+	}
+	conversation, err := teams.LockConversation(ctx, ref.Session.Slug, ref.Session.Incarnation+"/"+ref.Incarnation)
+	if err != nil {
+		team()
+		runtime.Close()
+		return nil, nil, err
+	}
+	release := func() {
+		conversation()
+		team()
+		runtime.Close()
+	}
+	file, err := runtime.DuplicateForChild()
+	if err != nil {
+		release()
+		return nil, nil, err
+	}
+	return file, func() {
+		file.Close()
+		release()
+	}, nil
+}
+
+func (c *snajpagentStopCall) checkRuntime(ctx context.Context) error {
+	if !sameSnajpagentHistoryLock(c.runtimeLock, c.runtimeLockPath) {
+		return stop.ErrHeld
+	}
+	return ctx.Err()
+}
+
+func (c *snajpagentStopCall) read(ctx context.Context, scope SnajpagentReceiptScope) (SnajpagentReceiptAdmission, error) {
+	var zero SnajpagentReceiptAdmission
+	s := c.server
+	if scope != c.scope || c.checkRuntime(ctx) != nil || s.requireRegisteredWorkspace(ctx, c.access.transition) != nil ||
+		s.requireCurrentHostProfileIdentity() != nil || s.requireMaintenanceAdmission() != nil {
+		return zero, stop.ErrHeld
+	}
+	if selected, err := filepath.EvalSymlinks(s.config.HostProfile); err != nil || selected != s.config.PackageRoot {
+		return zero, stop.ErrHeld
+	}
+	if pending, err := session.PendingLifecycle(scope.Workspace, scope.Slug); err != nil || pending != "" ||
+		session.RequireNoPendingRemoval(scope.Workspace, scope.Slug, scope.UserStateRoot) != nil {
+		return zero, stop.ErrHeld
+	}
+	if c.recovery {
+		if err := c.access.recover(ctx, c.target); err != nil {
+			return zero, err
+		}
+	}
+	proof, err := c.access.read(ctx, scope)
+	if err != nil {
+		return zero, err
+	}
+	if err := c.checkRuntime(ctx); err != nil {
+		return zero, err
+	}
+	if c.admission == zero {
+		c.admission = proof
+	}
+	if c.admission != proof {
+		return zero, stop.ErrHeld
+	}
+	return proof, nil
+}
+
+func (c *snajpagentStopCall) openLead(ctx context.Context) (sessionlaunch.LeadCustody, error) {
+	var zero sessionlaunch.LeadCustody
+	scope := c.scope
+	if _, err := c.read(ctx, scope); err != nil {
+		return zero, err
+	}
+	binding, err := (session.BackendBindingStore{Root: scope.UserStateRoot, Workspace: scope.Workspace}).LoadRetained(scope.Slug)
+	if err != nil || binding.Backend != snajpagentNewBackend || binding.Revision != 3 ||
+		binding.State != "ready" || len(binding.Conversations) != 1 {
+		return zero, stop.ErrHeld
+	}
+	lead, err := OpenSnajpagentReadyLead(ctx, scope, binding, c.read)
+	if err != nil || lead.Phase != sessionlaunch.InputProved || lead.Spec.Worker.ManagedNewV1 == "" ||
+		lead.Spec.Descriptor.AppStorePath != c.server.config.PackageRoot {
+		return zero, stop.ErrHeld
+	}
+	row := binding.Conversations[0]
+	target := stop.Target{
+		Execution: agentbackend.ExecutionHandle{Conversation: agentbackend.ConversationRef{
+			Session: agentbackend.SessionRef{Workspace: scope.Workspace, Slug: scope.Slug, Incarnation: binding.SessionIncarnation},
+			Backend: binding.Backend, Member: row.Address, Incarnation: row.Incarnation, NativeID: row.NativeID,
+		}, Generation: lead.Owner.InstanceID},
+		OriginalRoot: lead.Owner.SessionID, BindingRevision: binding.Revision, Owner: lead.Owner,
+	}
+	if target != c.target || row.NativeID != lead.Owner.SessionID || row.State != "ready" {
+		return zero, stop.ErrConflict
+	}
+	if c.lead.Phase != "" && !reflect.DeepEqual(c.lead, lead) {
+		return zero, stop.ErrHeld
+	}
+	return lead, nil
+}
+
+func (c *snajpagentStopCall) live(ctx context.Context, target stop.Target) error {
+	if target != c.target {
+		return stop.ErrConflict
+	}
+	lead, err := c.openLead(ctx)
+	if err != nil {
+		return err
+	}
+	group, err := verifySnajpagentHistoryOwner(ctx, c.access.host, lead)
+	if err != nil || group != c.group {
+		return stop.ErrHeld
+	}
+	return c.checkMode(ctx)
+}
+
+func (c *snajpagentStopCall) observeAction(ctx context.Context) {
+	if c.actionLost == nil {
+		c.actionLost = c.access.action(ctx, c.target)
+	}
+}
+
+// current is the decisive cut after wait-capable qualification. Recheck the
+// same peer where present and leave only bounded local intent/lock work after
+// the current read grant. The caller holds the attested mode over this cut.
+func (c *snajpagentStopCall) current(ctx context.Context, peer func(context.Context) error) error {
+	if peer != nil {
+		if err := peer(ctx); err != nil {
+			return err
+		}
+	}
+	if _, err := c.read(ctx, c.scope); err != nil {
+		return err
+	}
+	return c.checkIntent(ctx)
+}
+
+func (c *snajpagentStopCall) checkAction(ctx context.Context, peer func(context.Context) error) error {
+	c.observeAction(ctx)
+	if err := c.current(ctx, peer); err != nil {
+		return err
+	}
+	return c.actionLost
+}
+
+func (c *snajpagentStopCall) admit(ctx context.Context, target stop.Target) error {
+	if !c.recovery {
+		c.observeAction(ctx)
+	}
+	if err := c.live(ctx, target); err != nil {
+		return err
+	}
+	if c.recovery {
+		return c.current(ctx, nil)
+	}
+	if err := c.checkAction(ctx, nil); err != nil {
+		return err
+	}
+	if !c.intentRequired && c.intent.pauseID != "" {
+		// The coordinator calls Admit once after reciprocal preflight, then
+		// syncs publication. The next check requires that exact intent.
+		c.intentRequired = true
+	}
+	return nil
+}
+
+func (c *snajpagentStopCall) native(ctx context.Context, target stop.Target) (*sessionview.Client, func(context.Context) error, error) {
+	if err := c.live(ctx, target); err != nil {
+		return nil, nil, err
+	}
+	if err := c.current(ctx, nil); err != nil {
+		return nil, nil, err
+	}
+	client, peer, err := c.access.connect(ctx, c.dotdir, c.executable, target.Owner, c.group)
+	if err != nil {
+		return nil, nil, err
+	}
+	if client == nil || peer == nil || client.Identity() != snajpagentStopIdentity(target) ||
+		!client.Supports("observe") || !client.Supports("control") || !client.Supports("receipts") ||
+		!client.Supports(sessionview.GoalPauseCapability) || !client.Supports(string(sessionview.TurnCancel)) ||
+		!client.Supports(sessionview.DirectSubmitCapability) {
+		if client != nil {
+			_ = client.Close()
+		}
+		return nil, nil, sessionview.ErrUnsupported
+	}
+	return client, peer, nil
+}
+
+func snajpagentStopIdentity(target stop.Target) sessionview.Identity {
+	return sessionview.Identity{SessionID: target.Owner.SessionID, InstanceID: target.Owner.InstanceID}
+}
+
+func (c *snajpagentStopCall) observe(ctx context.Context, target stop.Target) (sessionview.State, error) {
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	client, peer, err := c.native(ctx, target)
+	if err != nil {
+		return sessionview.State{}, err
+	}
+	defer client.Close()
+	if err := c.checkMode(ctx); err != nil {
+		return sessionview.State{}, err
+	}
+	if err := c.current(ctx, peer); err != nil {
+		return sessionview.State{}, err
+	}
+	state, err := client.NextState(ctx)
+	if err != nil {
+		return sessionview.State{}, err
+	}
+	if !state.ManagedNewOffV1 || state.ActiveGoals.Owner != snajpagentStopIdentity(target) || state.Active != (state.ActiveTurnID != "") ||
+		state.ActiveGoals.TurnID != state.ActiveTurnID {
+		return sessionview.State{}, stop.ErrConflict
+	}
+	if err := c.checkMode(ctx); err != nil {
+		return sessionview.State{}, err
+	}
+	if err := c.current(ctx, peer); err != nil {
+		return sessionview.State{}, err
+	}
+	if !c.intentRequired {
+		c.intent.initial = stop.Bound{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}
+		c.intent.goals = state.ActiveGoals
+	}
+	return state, nil
+}
+
+func (c *snajpagentStopCall) acquire(ctx context.Context, target stop.Target) (stop.Lease, error) {
+	c.observeAction(ctx)
+	if c.actionLost != nil {
+		return nil, c.actionLost
+	}
+	if err := c.access.qualify(ctx, c.executable); err != nil {
+		return nil, err
+	}
+	client, peer, err := c.native(ctx, target)
+	if err != nil {
+		return nil, err
+	}
+	keep := false
+	defer func() {
+		if !keep {
+			_ = client.Close()
+		}
+	}()
+	admit := func() error {
+		c.observeAction(ctx)
+		if err := c.checkMode(ctx); err != nil {
+			return err
+		}
+		return c.checkAction(ctx, peer)
+	}
+	if err := admit(); err != nil {
+		return nil, err
+	}
+	controller, err := client.AcquireController(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := admit(); err != nil {
+		return nil, err
+	}
+	keep = true
+	return &snajpagentStopLease{call: c, client: client, controller: controller, peer: peer}, nil
+}
+
+type snajpagentStopLease struct {
+	call       *snajpagentStopCall
+	client     *sessionview.Client
+	controller sessionview.Controller
+	peer       func(context.Context) error
+	pause      sessionview.GoalPauseReceipt
+	cancel     sessionview.TurnReceipt
+}
+
+// runSnajpagentStopFrame rechecks authority after the durable issue sync.
+// A verified reply can outlive action permission. The coordinator accepts
+// evidence only without an exchange error, so the latched denial separately
+// fences later frames and publication. A queued reply does not justify an
+// Await once permission is gone.
+func runSnajpagentStopFrame[T comparable](ctx context.Context, l *snajpagentStopLease, pending T, run func() (T, error)) (T, error) {
+	var zero T
+	check := func() error {
+		// Check action on both sides of mode qualification. The first
+		// check can itself cross a mode withdrawal before this cut.
+		l.call.observeAction(ctx)
+		if err := l.call.live(ctx, l.call.target); err != nil {
+			return err
+		}
+		l.call.observeAction(ctx)
+		return l.call.current(ctx, l.peer)
+	}
+	if err := check(); err != nil {
+		return zero, err
+	}
+	if l.call.actionLost != nil {
+		if pending != zero {
+			return pending, nil
+		}
+		return zero, l.call.actionLost
+	}
+	reply, err := run()
+	if checkErr := check(); checkErr != nil {
+		return zero, checkErr
+	}
+	if err != nil && pending != zero {
+		return pending, nil
+	}
+	return reply, err
+}
+
+func (l *snajpagentStopLease) PauseActiveGoals(ctx context.Context, request sessionview.GoalPauseRequest) (sessionview.GoalPauseReceipt, error) {
+	receipt, err := runSnajpagentStopFrame(ctx, l, sessionview.GoalPauseReceipt{}, func() (sessionview.GoalPauseReceipt, error) {
+		return l.client.PauseActiveGoals(ctx, l.controller, request)
+	})
+	if err == nil && receipt.Status == sessionview.Pending {
+		l.pause = receipt
+	}
+	return receipt, err
+}
+
+func (l *snajpagentStopLease) AwaitGoalPauseReceipt(ctx context.Context, request sessionview.GoalPauseRequest) (sessionview.GoalPauseReceipt, error) {
+	if l.pause.Request != request || l.pause.Status != sessionview.Pending {
+		return sessionview.GoalPauseReceipt{}, stop.ErrConflict
+	}
+	return runSnajpagentStopFrame(ctx, l, l.pause, func() (sessionview.GoalPauseReceipt, error) {
+		return l.client.AwaitGoalPauseReceipt(ctx, request)
+	})
+}
+
+func (l *snajpagentStopLease) CancelTurn(ctx context.Context, request sessionview.TurnRequest) (sessionview.TurnReceipt, error) {
+	receipt, err := runSnajpagentStopFrame(ctx, l, sessionview.TurnReceipt{}, func() (sessionview.TurnReceipt, error) {
+		return l.client.CancelTurn(ctx, l.controller, request)
+	})
+	if err == nil && receipt.Status == sessionview.Pending {
+		l.cancel = receipt
+	}
+	return receipt, err
+}
+
+func (l *snajpagentStopLease) AwaitCancelReceipt(ctx context.Context, request sessionview.TurnRequest) (sessionview.TurnReceipt, error) {
+	if l.cancel.Request != request || l.cancel.Status != sessionview.Pending {
+		return sessionview.TurnReceipt{}, stop.ErrConflict
+	}
+	return runSnajpagentStopFrame(ctx, l, l.cancel, func() (sessionview.TurnReceipt, error) {
+		return l.client.AwaitTurnReceipt(ctx, request, sessionview.TurnCancel)
+	})
+}
+
+func (l *snajpagentStopLease) Close() error { return l.client.Close() }
+
+func lookupSnajpagentStop[T any](ctx context.Context, c *snajpagentStopCall, target stop.Target,
+	lookup func(*sessionview.Client) (T, error)) (T, error) {
+	var zero T
+	if c.access.recover == nil {
+		return zero, stop.ErrHeld
+	}
+	if err := c.access.recover(ctx, target); err != nil {
+		return zero, err
+	}
+	client, peer, err := c.native(ctx, target)
+	if err != nil {
+		return zero, err
+	}
+	defer client.Close()
+	// Explicit recovery checks this grant inside its read admission.
+	// The action path needs the same check after the current peer.
+	check := peer
+	if !c.recovery {
+		check = func(ctx context.Context) error {
+			if err := peer(ctx); err != nil {
+				return err
+			}
+			return c.access.recover(ctx, target)
+		}
+	}
+	if err := c.checkMode(ctx); err != nil {
+		return zero, err
+	}
+	if err := c.current(ctx, check); err != nil {
+		return zero, err
+	}
+	reply, err := lookup(client)
+	if err != nil {
+		return zero, err
+	}
+	if err := c.live(ctx, target); err != nil {
+		return zero, err
+	}
+	if err := c.current(ctx, check); err != nil {
+		return zero, err
+	}
+	return reply, nil
+}
+
+func (c *snajpagentStopCall) lookupPause(ctx context.Context, target stop.Target, request sessionview.GoalPauseRequest) (sessionview.GoalPauseReceipt, error) {
+	reply, err := lookupSnajpagentStop(ctx, c, target, func(client *sessionview.Client) (sessionview.GoalPauseReceipt, error) {
+		return client.LookupGoalPauseReceipt(ctx, request)
+	})
+	// No new evidence can replace an earlier Pending or verified prefix.
+	if err == nil && reply.Status == sessionview.Unknown && reply.Watermark == (stop.Bound{}) {
+		return sessionview.GoalPauseReceipt{}, stop.ErrHeld
+	}
+	return reply, err
+}
+
+func (c *snajpagentStopCall) lookupCancel(ctx context.Context, target stop.Target, request sessionview.TurnRequest) (sessionview.TurnReceipt, error) {
+	reply, err := lookupSnajpagentStop(ctx, c, target, func(client *sessionview.Client) (sessionview.TurnReceipt, error) {
+		return client.LookupTurnReceipt(ctx, request, sessionview.TurnCancel)
+	})
+	if err == nil && reply.Status == sessionview.Unknown {
+		return sessionview.TurnReceipt{}, stop.ErrHeld
+	}
+	return reply, err
+}
+
+func (c *snajpagentStopCall) evidence(ctx context.Context, target stop.Target) (stop.EvidenceSource, error) {
+	if err := c.access.qualify(ctx, c.executable); err != nil {
+		return stop.EvidenceSource{}, err
+	}
+	if err := c.live(ctx, target); err != nil {
+		return stop.EvidenceSource{}, err
+	}
+	if err := c.current(ctx, nil); err != nil {
+		return stop.EvidenceSource{}, err
+	}
+	directory, journal, state, recheck, err := c.access.journal(ctx, c.dotdir, c.executable, target.Owner, c.group)
+	source := stop.EvidenceSource{Target: target, Dotdir: c.dotdir, Executable: c.executable,
+		Directory: directory, Journal: journal, Live: &state}
+	if err != nil || recheck == nil || !state.ManagedNewOffV1 {
+		return source, errors.Join(stop.ErrHeld, err)
+	}
+	source.Recheck = func(ctx context.Context) error {
+		if err := c.live(ctx, target); err != nil {
+			return err
+		}
+		if err := recheck(ctx); err != nil {
+			return err
+		}
+		return c.current(ctx, nil)
+	}
+	if err := c.checkMode(ctx); err != nil {
+		return source, err
+	}
+	return source, c.current(ctx, nil)
+}
+
+func (c *snajpagentStopCall) publication(ctx context.Context, outcome stop.Outcome) error {
+	admit := func() error {
+		if !c.recovery {
+			c.observeAction(ctx)
+		}
+		if err := c.live(ctx, c.target); err != nil {
+			return err
+		}
+		if c.recovery {
+			return c.current(ctx, nil)
+		}
+		return c.checkAction(ctx, nil)
+	}
+	if err := admit(); err != nil {
+		return err
+	}
+	if !outcome.Result.Idle {
+		return nil
+	}
+	saved, err := c.loadIntent()
+	if err != nil || saved.OperationID != outcome.OperationID || saved.Target != c.target {
+		return stop.ErrHeld
+	}
+	pin, err := c.access.idlePin(ctx, c.dotdir, c.executable, c.target.Owner, c.group)
+	if err != nil {
+		return err
+	}
+	defer pin.close()
+	matches := func(state sessionview.State) bool {
+		return state.ManagedNewOffV1 && !state.Active && state.ActiveTurnID == "" && state.ActiveGoals.TurnID == "" &&
+			state.ActiveGoals.Owner == snajpagentStopIdentity(c.target) && state.ActiveGoals.ActiveGoalCount == 0 &&
+			state.ActiveGoals.GoalSetRevision == saved.Pause.Receipt.GoalSetRevision &&
+			(stop.Bound{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}) == saved.FinalIdle
+	}
+	if !matches(pin.initial) {
+		return stop.ErrHeld
+	}
+	if err := admit(); err != nil {
+		return err
+	}
+	if err := c.access.checkPublicationLifetime(ctx, c.recovery); err != nil {
+		return err
+	}
+	// The admission callbacks can wait while the original owner advances.
+	state, err := pin.observe(ctx)
+	if err != nil || !matches(state) {
+		return stop.ErrHeld
+	}
+	return c.checkIntent(ctx)
+}

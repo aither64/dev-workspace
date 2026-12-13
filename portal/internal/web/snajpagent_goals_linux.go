@@ -1,0 +1,253 @@
+package web
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
+	"errors"
+	"io"
+	"strconv"
+
+	"github.com/aither64/codex-web/conversation/backend"
+	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+)
+
+// The private caller binds the admitted recipient, audience and grant
+// lifetime. It keeps publication authority beyond the reader's final check.
+// Connect must return a fresh passive client and recheck for that exact peer.
+type snajpagentGoalDirectory struct {
+	identity backend.Identity
+	ref      agentbackend.ConversationRef
+	owner    sessionview.Identity
+	audience string
+	grant    string
+	key      [sha256.Size]byte
+
+	read    func(context.Context, backend.Identity) error
+	connect func(context.Context) (*sessionview.Client, func(context.Context) error, error)
+	field   func(context.Context, backend.Identity, backend.GoalDirectoryScope, string, backend.GoalDirectoryField) error
+	publish func(context.Context, backend.Identity) error
+}
+
+var _ backend.GoalDirectoryReader = snajpagentGoalDirectory{}
+var _ backend.Verifier = snajpagentGoalDirectory{}
+
+var snajpagentGoalToken = base64.RawURLEncoding.Strict()
+
+type snajpagentGoalRead struct {
+	client *sessionview.Client
+	check  func(context.Context) error
+	native sessionview.GoalReadScope
+	scope  backend.GoalDirectoryScope
+}
+
+func (d snajpagentGoalDirectory) Verify(ctx context.Context, id backend.Identity) error {
+	if id != d.identity || d.read == nil || ctx.Err() != nil || d.read(ctx, id) != nil || ctx.Err() != nil {
+		return backend.ErrGoalUnavailable
+	}
+	return nil
+}
+
+func (d snajpagentGoalDirectory) open(ctx context.Context, id backend.Identity) (snajpagentGoalRead, error) {
+	var zero snajpagentGoalRead
+	ref := d.ref
+	if id != d.identity || id.BackendID != snajpagentNewBackend || id.BackendID != string(ref.Backend) ||
+		id.ScopeKey == "" || id.Directory == "" || id.ConversationID != ref.NativeID || ref.NativeID != d.owner.SessionID ||
+		id.Generation != d.owner.InstanceID || !snajpagentNativeID.MatchString(d.owner.SessionID) ||
+		!snajpagentNativeID.MatchString(d.owner.InstanceID) || ref.Session.Workspace == "" || ref.Session.Slug == "" ||
+		ref.Member == "" || !messageDigestPattern.MatchString(ref.Session.Incarnation) ||
+		!messageDigestPattern.MatchString(ref.Incarnation) || d.key == ([sha256.Size]byte{}) ||
+		d.audience == "" || d.grant == "" || d.read == nil || d.connect == nil || d.publish == nil {
+		return zero, backend.ErrGoalUnavailable
+	}
+	if ctx.Err() != nil || d.read(ctx, id) != nil || ctx.Err() != nil {
+		return zero, backend.ErrGoalUnavailable
+	}
+	client, peer, err := d.connect(ctx)
+	keep := false
+	if client != nil {
+		defer func() {
+			if !keep {
+				_ = client.Close()
+			}
+		}()
+	}
+	if err != nil || client == nil || peer == nil || client.Identity() != d.owner {
+		return zero, backend.ErrGoalUnavailable
+	}
+	check := func(ctx context.Context) error {
+		if ctx.Err() != nil || peer(ctx) != nil || d.read(ctx, id) != nil || ctx.Err() != nil {
+			return backend.ErrGoalUnavailable
+		}
+		return nil
+	}
+	if err := check(ctx); err != nil {
+		return zero, err
+	}
+	if !client.Supports(sessionview.GoalReadCapability) {
+		return zero, backend.ErrGoalUnsupported
+	}
+	state, err := client.NextState(ctx)
+	if err != nil || state.ActiveGoals.Owner != d.owner {
+		return zero, backend.ErrGoalUnavailable
+	}
+	if err := check(ctx); err != nil {
+		return zero, err
+	}
+	revision := state.ActiveGoals.GoalSetRevision
+	keep = true
+	return snajpagentGoalRead{
+		client: client, check: check, native: sessionview.GoalReadScope{Owner: d.owner, GoalSetRevision: revision},
+		scope: d.observation(revision),
+	}, nil
+}
+
+func (d snajpagentGoalDirectory) ReadGoalPage(ctx context.Context, id backend.Identity, cursor backend.GoalDirectoryContinuation) (backend.GoalDirectoryPage, error) {
+	var zero backend.GoalDirectoryPage
+	read, err := d.open(ctx, id)
+	if err != nil {
+		return zero, err
+	}
+	defer read.client.Close()
+
+	var after *string
+	if cursor != "" {
+		cut, err := d.cut(read.scope, cursor)
+		if err != nil {
+			return zero, err
+		}
+		after = &cut
+	}
+	native, err := read.client.ReadGoalPage(ctx, read.native, after)
+	if err != nil {
+		if check := read.check(ctx); check != nil {
+			return zero, check
+		}
+		return zero, snajpagentGoalReadError(err)
+	}
+	if len(native.Goals) == 0 && after != nil {
+		return zero, backend.ErrGoalUnavailable
+	}
+	page := backend.GoalDirectoryPage{Scope: read.scope, Goals: make([]backend.GoalDirectoryEntry, len(native.Goals))}
+	for i, row := range native.Goals {
+		page.Goals[i] = backend.GoalDirectoryEntry{
+			ID: row.ID, Status: backend.GoalDirectoryStatus(row.Status), Revision: int64(row.Revision),
+			Locked: row.Locked, Turns: int64(row.Turns), Parent: row.Parent, ReplacedBy: row.ReplacedBy,
+		}
+	}
+	if native.Next != nil {
+		next := d.continuation(read.scope, *native.Next)
+		page.Next = &next
+	}
+	if !page.Valid() {
+		return zero, backend.ErrGoalUnavailable
+	}
+	if err := read.check(ctx); err != nil {
+		return zero, err
+	}
+	if err := d.publish(ctx, id); err != nil {
+		return zero, backend.ErrGoalUnavailable
+	}
+	return page, nil
+}
+
+func (d snajpagentGoalDirectory) ReadGoalField(ctx context.Context, id backend.Identity, scope backend.GoalDirectoryScope,
+	goal string, field backend.GoalDirectoryField) (*string, error) {
+	if d.field == nil || !snajpagentNativeID.MatchString(goal) {
+		return nil, backend.ErrGoalUnavailable
+	}
+	switch field {
+	case backend.GoalDirectoryObjective, backend.GoalDirectoryBlocker, backend.GoalDirectoryWaitFor:
+	default:
+		return nil, backend.ErrGoalUnavailable
+	}
+	read, err := d.open(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	defer read.client.Close()
+	if !hmac.Equal([]byte(scope), []byte(read.scope)) {
+		return nil, backend.ErrGoalStale
+	}
+	permit := func() error {
+		if ctx.Err() != nil || d.field(ctx, id, scope, goal, field) != nil || ctx.Err() != nil {
+			return backend.ErrGoalUnavailable
+		}
+		return read.check(ctx)
+	}
+	if err := permit(); err != nil {
+		return nil, err
+	}
+	value, err := read.client.ReadGoalField(ctx, read.native, goal, sessionview.GoalField(field))
+	if err == nil && !field.Valid(value) {
+		err = backend.ErrGoalUnavailable
+	}
+	if check := permit(); check != nil {
+		return nil, check
+	}
+	if err != nil {
+		return nil, snajpagentGoalReadError(err)
+	}
+	if err := d.publish(ctx, id); err != nil {
+		return nil, backend.ErrGoalUnavailable
+	}
+	return value, nil
+}
+
+func snajpagentGoalReadError(err error) error {
+	switch {
+	case errors.Is(err, sessionview.ErrGoalConflict):
+		return backend.ErrGoalStale
+	case errors.Is(err, sessionview.ErrGoalMissing):
+		return backend.ErrGoalMissing
+	case errors.Is(err, sessionview.ErrUnsupported):
+		return backend.ErrGoalUnsupported
+	default:
+		return backend.ErrGoalUnavailable
+	}
+}
+
+func (d snajpagentGoalDirectory) observation(revision uint64) backend.GoalDirectoryScope {
+	id, ref := d.identity, d.ref
+	sum := d.mac("snajpagent-goal-directory-v1", id.BackendID, id.ScopeKey, id.ConversationID, id.Directory, id.Generation,
+		ref.Session.Workspace, ref.Session.Slug, ref.Session.Incarnation, ref.Member, ref.Incarnation,
+		d.audience, d.grant, d.owner.SessionID, d.owner.InstanceID, strconv.FormatUint(revision, 10))
+	return backend.GoalDirectoryScope(snajpagentGoalToken.EncodeToString(sum))
+}
+
+func (d snajpagentGoalDirectory) continuation(scope backend.GoalDirectoryScope, cut string) backend.GoalDirectoryContinuation {
+	sum := d.mac("snajpagent-goal-cut-v1", string(scope), cut)
+	return backend.GoalDirectoryContinuation(snajpagentGoalToken.EncodeToString(append([]byte(cut), sum...)))
+}
+
+func (d snajpagentGoalDirectory) cut(scope backend.GoalDirectoryScope, cursor backend.GoalDirectoryContinuation) (string, error) {
+	const cutBytes = 32
+	if len(cursor) != snajpagentGoalToken.EncodedLen(cutBytes+sha256.Size) {
+		return "", backend.ErrGoalStale
+	}
+	value, err := snajpagentGoalToken.DecodeString(string(cursor))
+	if err != nil || len(value) != cutBytes+sha256.Size {
+		return "", backend.ErrGoalStale
+	}
+	cut := string(value[:cutBytes])
+	if !snajpagentNativeID.MatchString(cut) ||
+		!hmac.Equal(value[cutBytes:], d.mac("snajpagent-goal-cut-v1", string(scope), cut)) {
+		return "", backend.ErrGoalStale
+	}
+	return cut, nil
+}
+
+func (d snajpagentGoalDirectory) mac(domain string, values ...string) []byte {
+	digest := hmac.New(sha256.New, d.key[:])
+	_, _ = io.WriteString(digest, domain)
+	var size [8]byte
+	for _, value := range values {
+		binary.BigEndian.PutUint64(size[:], uint64(len(value)))
+		_, _ = digest.Write(size[:])
+		_, _ = io.WriteString(digest, value)
+	}
+	return digest.Sum(nil)
+}

@@ -3,27 +3,41 @@ package web
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
+	"path/filepath"
 	"reflect"
+	"time"
 
+	"github.com/aither64/codex-web/conversation"
 	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/inputadapter"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"golang.org/x/sys/unix"
 )
 
-var errSnajpagentDirectReserved = fmt.Errorf("%w: original direct reservation is unissued", sessionlaunch.ErrHeld)
+var (
+	errSnajpagentDirectReserved     = fmt.Errorf("%w: original direct reservation is unissued", sessionlaunch.ErrHeld)
+	errSnajpagentDirectSelection    = fmt.Errorf("%w: displayed direct selection changed", sessionlaunch.ErrHeld)
+	errSnajpagentDirectBeforeEffect = fmt.Errorf("%w: direct admission refused before control", sessionlaunch.ErrHeld)
+)
 
 type snajpagentDirectIntent struct {
 	Recipient                  agentbackend.ConversationRef
 	BrowserID, Text, Selection string
+	ProtectedDirectRevision    string
 	Frontier                   sessionview.DirectWatermark
 }
 
@@ -37,6 +51,10 @@ type snajpagentDirectAccess struct {
 	Owner      ownerlaunch.Owner
 	Recheck    func(context.Context) error
 	closeStore func(context.Context, *inputdelivery.ManagedStore) error
+
+	// Mounted Send supplies the already held destination and read fence.
+	destination *snajpagentHistoryLead
+	openPassive func(context.Context, sessionlaunch.LeadCustody) (*sessionview.Client, func(context.Context) error, error)
 }
 
 type snajpagentDirectIssue struct {
@@ -76,6 +94,10 @@ func (s *Server) deliverSnajpagentDirect(ctx context.Context, intent snajpagentD
 	}
 	key := inputdelivery.ManagedKey{Kind: inputdelivery.ManagedDirect, Session: ref.Session,
 		Member: ref.Member, Conversation: ref.Incarnation, ExternalID: intent.BrowserID}
+	checkRead := func(ctx context.Context) error {
+		_, err := read(ctx, scope)
+		return err
+	}
 	if access.Provision.WorkspaceName != scope.WorkspaceName || access.Provision.Workspace != scope.Workspace ||
 		access.Provision.StoreVersion < 0 || access.Provision.StoreVersion > 2 {
 		return result, sessionlaunch.ErrHeld
@@ -100,6 +122,9 @@ func (s *Server) deliverSnajpagentDirect(ctx context.Context, intent snajpagentD
 			err = errors.Join(err, closeErr, readErr)
 		}
 	}()
+	if err := checkRead(ctx); err != nil {
+		return result, err
+	}
 
 	// Resolve the logical attempt before inspecting candidate native IDs or
 	// entering the fresh claim path.
@@ -112,26 +137,23 @@ func (s *Server) deliverSnajpagentDirect(ctx context.Context, intent snajpagentD
 		access.Owner.PID <= 0 || access.Owner.StartTicks == 0 || access.Owner.BootID == "" {
 		return result, sessionlaunch.ErrHeld
 	}
-	delivery := snajpagentDirectDelivery{intent: intent, key: key, access: access, admission: admission, store: store}
+	delivery := snajpagentDirectDelivery{
+		intent: intent, key: key, access: access, admission: admission, store: store, checkRead: checkRead,
+	}
 	if !missing {
-		if issue == nil {
-			native := sessionview.Identity{SessionID: access.Owner.SessionID, InstanceID: access.Owner.InstanceID}
-			if access.Client == nil || access.Recheck == nil || access.Client.Identity() != native {
-				return result, sessionlaunch.ErrHeld
-			}
-			delivery.recheck = func(ctx context.Context) error {
-				if err := access.Recheck(ctx); err != nil {
-					return err
-				}
-				_, err := read(ctx, scope)
-				return err
-			}
-		}
 		return s.recoverSnajpagentDirect(ctx, scope, read, delivery, row, issue)
 	}
+
 	if issue == nil || issue.host == nil || issue.action == nil || issue.selection == nil ||
 		access.Client != nil || access.Recheck != nil {
 		return result, sessionlaunch.ErrHeld
+	}
+	if issue.RequestID == "" && access.destination != nil {
+		var requestID [16]byte
+		if _, err := rand.Read(requestID[:]); err != nil {
+			return result, err
+		}
+		issue.RequestID = hex.EncodeToString(requestID[:])
 	}
 	claim := snajpagentDeliveryClaim{Recipient: ref, Owner: access.Owner, RequestID: issue.RequestID}
 	guard := snajpagentDeliveryStore{managed: store, scope: access.Provision}
@@ -143,19 +165,31 @@ func (s *Server) deliverSnajpagentDirect(ctx context.Context, intent snajpagentD
 		}
 		return nil
 	}
-	err = s.withSnajpagentDeliveryClaim(ctx, access.Transition, guard, claim, read, lateKey, func(proved snajpagentDeliveryClaim) error {
+	dispatch := func(proved snajpagentDeliveryClaim) error {
 		if proved != claim {
 			return sessionlaunch.ErrHeld
 		}
-		checkRead := func(ctx context.Context) error {
-			_, err := read(ctx, scope)
+		if err := checkRead(ctx); err != nil {
 			return err
+		}
+		if access.destination != nil {
+			if err := lateKey(); err != nil {
+				return err
+			}
 		}
 		openLead := func(ctx context.Context) (sessionlaunch.LeadCustody, error) {
 			return delivery.readyLead(ctx, scope, read)
 		}
-		live, err := openSnajpagentDirectLive(ctx, intent, *issue, checkRead, openLead)
+		live, err := openSnajpagentDirectLive(ctx, &delivery.intent, *issue, checkRead, openLead)
 		if err != nil {
+			// This key just missed under destination exclusion. The only
+			// supported refusals here precede any reservation or input. The
+			// Web owner still fences the result with current read and action.
+			if access.destination != nil && (errors.Is(err, errSnajpagentDirectBeforeEffect) ||
+				errors.Is(err, errSnajpagentDirectSelection) || errors.Is(err, sessionview.ErrControllerBusy)) {
+				result = backend.SendResult{Outcome: backend.NotSubmitted}
+				return nil
+			}
 			return err
 		}
 		defer live.close()
@@ -163,8 +197,287 @@ func (s *Server) deliverSnajpagentDirect(ctx context.Context, intent snajpagentD
 		delivery.recheck = live.recheck
 		result, err = delivery.issue(ctx, *issue, live)
 		return err
-	})
+	}
+	if access.destination != nil {
+		if err := s.checkSnajpagentWriterClaims(ctx, access.Transition, guard, access.destination.custody,
+			access.destination.audience.handle, 3, access.Owner, claim.RequestID); err != nil {
+			return result, err
+		}
+		err = dispatch(claim)
+	} else {
+		err = s.withSnajpagentDeliveryClaim(ctx, access.Transition, guard, claim, read, lateKey, dispatch)
+	}
 	return result, err
+}
+
+type snajpagentWebDirectKey struct{}
+
+type snajpagentWebDirect struct {
+	server     *Server
+	runtime    *snajpagentHistoryRuntime
+	grant      *snajpagentHistoryGrant
+	lead       *snajpagentHistoryLead
+	transition *os.File
+	transport  *snajpagentHistoryTransport
+	identity   backend.Identity
+	selection  string
+	ctx        context.Context
+	release    func()
+	held       bool
+	publishing bool
+	retire     bool
+	withdraw   uint64
+}
+
+func (s *Server) resolveSnajpagentWebDirect(ctx context.Context, slug string) (target conversation.BackendTarget, err error) {
+	runtime := s.snajpagentHistory
+	scope := s.snajpagentHistoryScope(slug)
+	grant := runtime.currentHistoryGrant(ctx)
+	transport, _ := ctx.Value(snajpagentHistoryWriteKey{}).(*snajpagentHistoryTransport)
+	selection, _ := ctx.Value(snajpagentWebDirectKey{}).(string)
+	if grant == nil || !grant.audience.lookupSend || grant.audience.receipt != scope || transport == nil || !messageDigestPattern.MatchString(selection) {
+		return target, sessionlaunch.ErrHeld
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	stopServer := context.AfterFunc(s.operationContext, cancel)
+	stopGrant := context.AfterFunc(grant.ctx, cancel)
+	op := &snajpagentWebDirect{server: s, runtime: runtime, grant: grant, transport: transport, selection: selection, ctx: ctx}
+	var unlockTransition, unlockDestination func()
+	op.release = func() {
+		if op.publishing {
+			runtime.publication.RUnlock()
+		}
+		if unlockDestination != nil {
+			unlockDestination()
+		}
+		if op.lead != nil {
+			op.lead.release()
+		}
+		if unlockTransition != nil {
+			unlockTransition()
+		}
+		stopServer()
+		stopGrant()
+		cancel()
+		if op.withdraw != 0 {
+			runtime.clearHistoryGrants(op.withdraw, false)
+		} else if op.retire {
+			runtime.retireHistoryGrant(grant)
+		}
+	}
+	defer func() {
+		if err != nil {
+			op.release()
+		}
+	}()
+
+	// The shared resolver returns capabilities by value before invoking
+	// MutationLock.Lock. Acquire the lock owner's lease here, after the
+	// bounded body is already in memory, to check its live Send capability.
+	wait, stopWaiting := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer stopWaiting()
+	op.transition, unlockTransition, err = s.acquireTransitionContext(wait, unix.LOCK_SH)
+	if err != nil || op.transition == nil {
+		return target, sessionlaunch.ErrHeld
+	}
+	_, observed := runtime.observedHistoryGrant(scope)
+	check := func(ctx context.Context) error {
+		if !sameSnajpagentHistoryLock(op.transition, s.config.TransitionLock) {
+			return errSnajpagentHistoryAuthority
+		}
+		return s.checkSnajpagentHistoryAuthority(ctx, op.transition, false)
+	}
+	slugLock, err := session.LockExistingRuntimeSharedContext(wait, s.config.AuthorityDir, slug)
+	if err != nil {
+		return target, err
+	}
+	op.lead, err = s.openProtectedHistoryLeadLocked(ctx, scope, slugLock, check)
+	if err != nil {
+		if errors.Is(err, errSnajpagentHistoryAuthority) {
+			op.withdraw = observed
+		}
+		return target, err
+	}
+	ref := grant.audience.handle.Conversation
+	unlockDestination, err = s.lockSnajpagentDeliveryDestination(wait, ref)
+	if err != nil {
+		return target, err
+	}
+	stopWaiting()
+	if err := op.recheck(ctx); err != nil {
+		return target, err
+	}
+	lead := op.lead.custody
+	op.identity = backend.Identity{BackendID: string(ref.Backend), ScopeKey: grant.scope, ConversationID: ref.NativeID,
+		Directory: lead.Spec.Worker.WorkingDirectory, Generation: grant.audience.handle.Generation}
+	stagedRetry, _ := ctx.Value(snajpagentWebDirectRetryKey{}).(bool)
+	canSend := !stagedRetry && op.checkAction(ctx) == nil
+	return conversation.BackendTarget{
+		Identity: op.identity, Operations: backend.Operations{Verify: op, Send: op},
+		Capabilities: conversation.Capabilities{Send: canSend}, LookupSend: op.Send,
+		MutationLock: op, Release: op.release,
+	}, nil
+}
+
+func (op *snajpagentWebDirect) Verify(ctx context.Context, id backend.Identity) error {
+	if id != op.identity {
+		return sessionlaunch.ErrHeld
+	}
+	return op.recheck(ctx)
+}
+
+func (op *snajpagentWebDirect) Lock(ctx context.Context) error {
+	if op.held {
+		return sessionlaunch.ErrHeld
+	}
+	if err := op.recheck(ctx); err != nil {
+		return err
+	}
+	op.held = true
+	return nil
+}
+
+func (op *snajpagentWebDirect) Unlock() {
+	// Release is deferred by the shared handler even if the bounded
+	// transport aborts or an intermediate verification failed.
+	if op.publishing {
+		op.transport.finish()
+	}
+	op.held = false
+}
+
+func (op *snajpagentWebDirect) recheck(ctx context.Context) error {
+	op.runtime.publication.RLock()
+	defer op.runtime.publication.RUnlock()
+	return op.recheckLocked(ctx)
+}
+
+func (op *snajpagentWebDirect) recheckLocked(ctx context.Context) error {
+	scope := op.grant.audience.receipt
+	if op.runtime.grants[scope] != op.grant || ctx.Err() != nil || op.ctx.Err() != nil {
+		return sessionlaunch.ErrHeld
+	}
+	lead := op.lead
+	if lead.audience != op.grant.audience || lead.custody.Spec.Worker.ManagedNewV1 == "" {
+		op.retire = true
+		return sessionlaunch.ErrHeld
+	}
+	current, err := OpenSnajpagentReadyLead(ctx, scope, lead.binding, lead.admit)
+	if err != nil || !reflect.DeepEqual(current, lead.custody) {
+		if ctx.Err() == nil && op.ctx.Err() == nil {
+			if lead.authorityLost {
+				op.withdraw = op.runtime.nextGrant
+			} else {
+				op.retire = true
+			}
+		}
+		return sessionlaunch.ErrHeld
+	}
+	return nil
+}
+
+func (op *snajpagentWebDirect) checkAction(ctx context.Context) error {
+	admit := op.runtime.services.protected.admitSend
+	if admit == nil || op.server.installedTeams == nil || op.server.installedTeams.Managed {
+		return sessionlaunch.ErrHeld
+	}
+	return admit(ctx, op.grant.audience.receipt, op.lead.custody, op.lead.selection)
+}
+
+func (op *snajpagentWebDirect) readAdmission(ctx context.Context, scope SnajpagentReceiptScope) (SnajpagentReceiptAdmission, error) {
+	op.runtime.publication.RLock()
+	defer op.runtime.publication.RUnlock()
+	if op.runtime.grants[scope] != op.grant || ctx.Err() != nil || op.ctx.Err() != nil {
+		return SnajpagentReceiptAdmission{}, sessionlaunch.ErrHeld
+	}
+	return op.lead.admit(ctx, scope)
+}
+
+func (op *snajpagentWebDirect) Send(ctx context.Context, identity backend.Identity, request backend.SendRequest) (backend.SendResult, error) {
+	held := backend.SendResult{Outcome: backend.Unknown}
+	if !op.held || identity != op.identity || request.Delivery != "" || request.ActionContext != "" ||
+		request.Message == "" || len(request.Message) > session.MaxMessageBytes {
+		return held, sessionlaunch.ErrHeld
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(op.ctx, cancel)
+	defer func() { stop(); cancel() }()
+	if err := op.recheck(ctx); err != nil {
+		return held, err
+	}
+
+	lead := op.lead.custody
+	services := op.runtime.services.protected
+	sentFresh := false
+	var issue *snajpagentDirectIssue
+	if !request.Retry {
+		issue = &snajpagentDirectIssue{
+			host: services.host, native: *services.direct,
+			action: func(ctx context.Context, _ snajpagentDirectIntent) error {
+				sentFresh = true
+				return op.checkAction(ctx)
+			},
+			selection: func(ctx context.Context, _ snajpagentDirectIntent, snapshot ownerlaunch.JournalSnapshot, state sessionview.State) error {
+				pinned := snajpagentPinnedHistory{
+					snapshot: snapshot, bound: history.Watermark{Sequence: snapshot.Sequence, End: snapshot.End, SHA256: snapshot.SHA256},
+				}
+				current := snajpagentSendFrontier(op.runtime.key, op.grant, lead.Owner, pinned, op.lead.selection, state)
+				if current == "" || !hmac.Equal([]byte(current), []byte(op.selection)) {
+					return errSnajpagentDirectSelection
+				}
+				return ctx.Err()
+			},
+		}
+	}
+	result, err := op.server.deliverSnajpagentDirect(ctx, snajpagentDirectIntent{
+		Recipient: op.grant.audience.handle.Conversation,
+		BrowserID: request.ClientUserMessageID, Text: request.Message, Selection: op.selection,
+	}, snajpagentDirectAccess{
+		Transition: op.transition, Read: op.readAdmission, Owner: lead.Owner,
+		Provision: inputdelivery.ManagedProvisionScope{
+			WorkspaceName: op.server.config.WorkspaceName,
+			Workspace:     op.server.config.Workspace,
+			StoreVersion:  2,
+		},
+		destination: op.lead,
+		openPassive: func(ctx context.Context, custody sessionlaunch.LeadCustody) (*sessionview.Client, func(context.Context) error, error) {
+			group, err := verifySnajpagentHistoryOwner(ctx, services.host, custody)
+			if err != nil {
+				return nil, nil, err
+			}
+			connect := services.direct.connect
+			if connect == nil {
+				connect = ownerlaunch.ConnectView
+			}
+			return connect(ctx, filepath.Join(lead.Spec.InstanceDirectory, "members", "lead", "dotdir"),
+				filepath.Join(lead.Spec.Descriptor.AppStorePath, "bin", "snajpagent"), lead.Owner, group)
+		},
+	}, issue)
+	if err != nil {
+		return held, err
+	}
+
+	if sentFresh && op.checkAction(ctx) != nil {
+		return held, sessionlaunch.ErrHeld
+	}
+	op.runtime.publication.RLock()
+	if err := op.recheckLocked(ctx); err != nil {
+		op.runtime.publication.RUnlock()
+		return held, err
+	}
+	// The shared dispatch context ends before Unlock. Publication belongs
+	// to the outer operation that still owns transition and destination.
+	if ctx.Err() != nil || op.ctx.Err() != nil || op.transport.boundJSON(op.ctx) != nil {
+		op.runtime.publication.RUnlock()
+		return held, sessionlaunch.ErrHeld
+	}
+	if ctx.Err() != nil || op.ctx.Err() != nil {
+		op.transport.abortUnfinished()
+		op.runtime.publication.RUnlock()
+		panic(http.ErrAbortHandler)
+	}
+	op.publishing = true
+	return result, nil
 }
 
 type snajpagentDirectDelivery struct {
@@ -173,16 +486,28 @@ type snajpagentDirectDelivery struct {
 	access    snajpagentDirectAccess
 	admission SnajpagentReceiptAdmission
 	store     *inputdelivery.ManagedStore
+	checkRead func(context.Context) error
 	recheck   func(context.Context) error
+}
+
+type snajpagentDirectIntentDetail struct {
+	Boot                    string `json:"boot"`
+	PID                     int32  `json:"pid"`
+	ProtectedDirectRevision string `json:"protected_direct_revision,omitempty"`
+	ReceiptID               string `json:"receipt_id"`
+	ReceiptSHA256           string `json:"receipt_sha256"`
+	Schema                  int    `json:"schema"`
+	Start                   uint64 `json:"start"`
 }
 
 func (d snajpagentDirectDelivery) reservation(id string, generation uint64) inputdelivery.ManagedAttempt {
 	owner := d.access.Owner
 	// Flat canonical detail extends the indexed native identity with the
 	// process and exact accepted receipt that qualified it.
-	detail, _ := json.Marshal(map[string]any{
-		"boot": owner.BootID, "pid": owner.PID, "receipt_id": d.admission.ExpectedReceiptID,
-		"receipt_sha256": d.admission.ExpectedReceiptSHA256, "schema": 1, "start": owner.StartTicks,
+	detail, _ := json.Marshal(snajpagentDirectIntentDetail{
+		Boot: owner.BootID, PID: owner.PID, ProtectedDirectRevision: d.intent.ProtectedDirectRevision,
+		ReceiptID: d.admission.ExpectedReceiptID, ReceiptSHA256: d.admission.ExpectedReceiptSHA256,
+		Schema: 1, Start: owner.StartTicks,
 	})
 	return inputdelivery.ManagedAttempt{
 		Schema: 1, Key: d.key,
@@ -203,11 +528,15 @@ func (d snajpagentDirectDelivery) bind(row inputdelivery.ManagedAttempt) (*input
 	attempt := inputadapter.Attempt{Identity: identity, OwnerInstance: row.Claim.InstanceID,
 		Request: backend.SendRequest{ClientUserMessageID: row.Claim.RequestID, Message: row.Intent.Wire}}
 	generation, frontier := row.Intent.ControllerGeneration, sessionview.DirectWatermark(row.Intent.Frontier)
-	request, err := sessionview.NewDirectRequest(d.access.Client.Identity(), row.Claim.RequestID, generation, frontier, row.Intent.Wire)
+	guard := []string(nil)
+	if d.intent.ProtectedDirectRevision != "" {
+		guard = append(guard, d.intent.ProtectedDirectRevision)
+	}
+	request, err := sessionview.NewDirectRequest(d.access.Client.Identity(), row.Claim.RequestID, generation, frontier, row.Intent.Wire, guard...)
 	if err != nil {
 		return nil, identity, request, err
 	}
-	adapter, err := inputadapter.BindDirect(target, attempt, generation, frontier)
+	adapter, err := inputadapter.BindDirect(target, attempt, generation, frontier, guard...)
 	return adapter, identity, request, err
 }
 
@@ -281,28 +610,60 @@ func (s *Server) recoverSnajpagentDirect(ctx context.Context, scope SnajpagentRe
 	if _, err := read(ctx, scope); err != nil {
 		return held, err
 	}
+	if row.Claim == nil || row.Retired {
+		return held, agentbackend.ErrBindingConflict
+	}
+	if d.access.destination != nil {
+		d.intent.Frontier = sessionview.DirectWatermark(row.Intent.Frontier)
+	}
+	var detail snajpagentDirectIntentDetail
+	if json.Unmarshal(row.Intent.Detail, &detail) != nil {
+		return held, agentbackend.ErrBindingConflict
+	}
+	d.intent.ProtectedDirectRevision = detail.ProtectedDirectRevision
 	original := d.reservation(row.Claim.RequestID, row.Intent.ControllerGeneration)
-	if row.Retired || !reflect.DeepEqual(row.Intent, original.Intent) || *row.Claim != *original.Claim ||
-		(issue != nil && issue.RequestID != row.Claim.RequestID) {
+	if !reflect.DeepEqual(row.Intent, original.Intent) || *row.Claim != *original.Claim ||
+		(d.access.destination == nil && issue != nil && issue.RequestID != row.Claim.RequestID) {
 		return held, agentbackend.ErrBindingConflict
 	}
 	if !row.InputIssued {
 		return held, errSnajpagentDirectReserved
 	}
-	if issue != nil {
-		return held, sessionlaunch.ErrHeld
+	// The older direct fixture borrows only transition SH. Mounted Send
+	// already owns runtime, Team and destination exclusion through response.
+	if d.access.destination == nil {
+		if issue != nil {
+			return held, sessionlaunch.ErrHeld
+		}
+		runtime, err := session.LockExistingRuntimeSharedContext(ctx, s.config.AuthorityDir, scope.Slug)
+		if err != nil {
+			return held, err
+		}
+		defer runtime.Close()
 	}
-	// Recovery uses the separate retained read admission with the original
-	// runtime frozen against replacement. No fresh-work claim or controller.
-	runtime, err := session.LockExistingRuntimeSharedContext(ctx, s.config.AuthorityDir, scope.Slug)
+	custody, err := d.readyLead(ctx, scope, read)
 	if err != nil {
 		return held, err
 	}
-	defer runtime.Close()
-	if err := d.recheck(ctx); err != nil {
-		return held, err
+	if d.access.openPassive != nil {
+		d.access.Client, d.access.Recheck, err = d.access.openPassive(ctx, custody)
+		if err != nil {
+			return held, err
+		}
+		defer d.access.Client.Close()
 	}
-	if _, err := d.readyLead(ctx, scope, read); err != nil {
+	native := sessionview.Identity{SessionID: d.access.Owner.SessionID, InstanceID: d.access.Owner.InstanceID}
+	if d.access.Client == nil || d.access.Recheck == nil || d.access.Client.Identity() != native {
+		return held, sessionlaunch.ErrHeld
+	}
+	d.recheck = func(ctx context.Context) error {
+		if err := d.access.Recheck(ctx); err != nil {
+			return err
+		}
+		_, err := read(ctx, scope)
+		return err
+	}
+	if err := d.recheck(ctx); err != nil {
 		return held, err
 	}
 	adapter, identity, request, err := d.bind(row)
@@ -336,6 +697,9 @@ func (d snajpagentDirectDelivery) readyLead(ctx context.Context, scope Snajpagen
 }
 
 func (d snajpagentDirectDelivery) save(ctx context.Context, prior *inputdelivery.ManagedAttempt, next inputdelivery.ManagedAttempt) error {
+	if err := d.checkRead(ctx); err != nil {
+		return err
+	}
 	won, err := d.store.CAS(ctx, prior, next, func(ctx context.Context, candidate inputdelivery.ManagedAttempt) error {
 		if !reflect.DeepEqual(candidate, next) {
 			return sessionlaunch.ErrHeld
@@ -345,6 +709,9 @@ func (d snajpagentDirectDelivery) save(ctx context.Context, prior *inputdelivery
 	if err != nil {
 		// An uncertain commit never grants permission to send. Read only the
 		// original key; the next caller must still enter the passive path.
+		if readErr := d.checkRead(ctx); readErr != nil {
+			return errors.Join(err, readErr)
+		}
 		_, readErr := d.store.Load(ctx, d.key)
 		if errors.Is(readErr, inputdelivery.ErrNotFound) {
 			readErr = nil

@@ -9,9 +9,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"golang.org/x/sys/unix"
 )
 
@@ -43,7 +46,7 @@ func TestJournalPinJoinsOriginalWriterDescriptors(t *testing.T) {
 			if err := os.WriteFile(journal, make([]byte, 256), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			owner := startJournalFixture(t, executable, dir, mode, boot)
+			owner, _ := startJournalFixture(t, executable, dir, mode, boot, -1)
 			ownerGroup := group
 			switch mode {
 			case "wrong cgroup":
@@ -126,9 +129,149 @@ func TestJournalPinJoinsOriginalWriterDescriptors(t *testing.T) {
 			}
 		})
 	}
+	t.Run("Stop", func(t *testing.T) { testOpenStopJournal(t, executable, group, boot) })
 }
 
-func startJournalFixture(t *testing.T, executable, directory, mode, boot string) Owner {
+func testOpenStopJournal(t *testing.T, executable, group, boot string) {
+	for _, tt := range []struct {
+		mode         string
+		observations int
+	}{
+		{"idle", 2}, {"active", 4}, {"changed bound", 2}, {"changed digest", 2},
+		{"changed turn", 2}, {"became idle", 2}, {"became active", 2},
+		{"changed count", 2}, {"changed goal revision", 2}, {"lost writer", 1},
+		{"journal replaced", 1}, {"directory replaced", 1}, {"read-only journal", 1},
+		{"descriptor limit", 1}, {"wrong cgroup", 1}, {"wrong birth", 1}, {"wrong instance", 1},
+		{"old owner", 1}, {"missing turn", 1}, {"canceled", 0},
+	} {
+		t.Run(tt.mode, func(t *testing.T) {
+			dotdir := t.TempDir()
+			dir := filepath.Join(dotdir, "sessions", observeSession)
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, "journal.bin")
+			if err := os.WriteFile(path, make([]byte, 256), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			owner, stopWriter := startJournalFixture(t, executable, dir, "stop "+tt.mode, boot, tt.observations)
+			ctx, ownerGroup := t.Context(), group
+			switch tt.mode {
+			case "wrong cgroup":
+				ownerGroup += "/other"
+			case "wrong birth":
+				owner.StartTicks++
+			case "wrong instance":
+				owner.InstanceID = "09090909090909090909090909090909"
+			case "canceled":
+				canceled, cancel := context.WithCancel(ctx)
+				cancel()
+				ctx = canceled
+			case "active":
+				if pin, err := PinJournal(ctx, dotdir, executable, owner, group); pin != nil || !errors.Is(err, errJournalCustody) {
+					t.Fatalf("idle pin admitted an active owner: %v, %v", pin != nil, err)
+				}
+				if pin, state, err := PinJournalWithState(ctx, dotdir, executable, owner, group); pin != nil ||
+					state != (sessionview.State{}) || !errors.Is(err, errJournalCustody) {
+					t.Fatalf("idle pin with state admitted an active owner: %v, %+v, %v", pin != nil, state, err)
+				}
+			}
+			directory, journal, state, recheck, err := OpenStopJournal(ctx, dotdir, executable, owner, ownerGroup)
+			if directory != nil {
+				defer directory.Close()
+			}
+			if journal != nil {
+				defer journal.Close()
+			}
+			switch tt.mode {
+			case "read-only journal", "descriptor limit", "wrong cgroup", "wrong birth", "wrong instance", "old owner", "missing turn", "canceled":
+				want := errJournalCustody
+				if tt.mode == "canceled" {
+					want = context.Canceled
+				}
+				if directory != nil || journal != nil || state != (sessionview.State{}) || recheck != nil || !errors.Is(err, want) {
+					t.Fatalf("invalid source transferred files or state: %+v, %v", state, err)
+				}
+				assertNoJournalFiles(t, dir, path)
+				return
+			}
+			if err != nil || directory == nil || journal == nil || recheck == nil {
+				t.Fatalf("open Stop source: %v", err)
+			}
+			wantOwner := sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID}
+			active := tt.mode != "idle" && tt.mode != "became active"
+			if state.Sequence != 4 || state.End != 128 || state.SHA256 != observeDigest ||
+				state.Active != active || (state.ActiveTurnID != "") != active ||
+				state.ActiveGoals.Owner != wantOwner || state.ActiveGoals.TurnID != state.ActiveTurnID ||
+				state.ActiveGoals.GoalSetRevision != 3 || state.ActiveGoals.ActiveGoalCount != 1 {
+				t.Fatalf("incorrect Stop state: %+v", state)
+			}
+			for _, file := range []*os.File{directory, journal} {
+				flags, err := unix.FcntlInt(file.Fd(), unix.F_GETFL, 0)
+				if err != nil || flags&(unix.O_ACCMODE|unix.O_PATH) != unix.O_RDONLY {
+					t.Fatalf("Stop file is not read-only: %o, %v", flags, err)
+				}
+			}
+			switch tt.mode {
+			case "idle", "active":
+				// Changing the returned value cannot replace the captured proof.
+				state.Active = !state.Active
+				state.ActiveGoals.GoalSetRevision++
+				if err := recheck(ctx); err != nil {
+					t.Fatal(err)
+				}
+				canceled, cancel := context.WithCancel(ctx)
+				cancel()
+				if err := recheck(canceled); !errors.Is(err, context.Canceled) {
+					t.Fatalf("canceled Stop recheck: %v", err)
+				}
+				if err := errors.Join(directory.Close(), journal.Close()); err != nil {
+					t.Fatal(err)
+				}
+				if err := recheck(ctx); !errors.Is(err, errJournalCustody) {
+					t.Fatalf("closed Stop source rechecked: %v", err)
+				}
+				assertNoJournalFiles(t, dir, path)
+				return
+			case "lost writer":
+				stopWriter()
+			case "journal replaced", "directory replaced":
+				replaced := path
+				if tt.mode == "directory replaced" {
+					replaced = dir
+				}
+				if err := os.Rename(replaced, replaced+".old"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, make([]byte, 256), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := recheck(ctx); !errors.Is(err, errJournalCustody) {
+				t.Fatalf("changed Stop source rechecked: %v", err)
+			}
+		})
+	}
+}
+
+func assertNoJournalFiles(t *testing.T, dir, journal string) {
+	t.Helper()
+	fds, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fd := range fds {
+		path, err := os.Readlink(filepath.Join("/proc/self/fd", fd.Name()))
+		if err == nil && (path == dir || path == journal) {
+			t.Fatalf("retained Stop descriptor for %s", filepath.Base(path))
+		}
+	}
+}
+
+func startJournalFixture(t *testing.T, executable, directory, mode, boot string, observations int) (Owner, func()) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	t.Cleanup(cancel)
@@ -146,20 +289,23 @@ func startJournalFixture(t *testing.T, executable, directory, mode, boot string)
 	if err := child.Start(); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
+	stop := sync.OnceFunc(func() {
 		_ = release.Close()
 		diagnostic, readErr := io.ReadAll(status)
 		if err := child.Wait(); err != nil || readErr != nil {
 			t.Errorf("journal fixture exited: %v, %v, %s", err, readErr, diagnostic)
+		} else if observations >= 0 && string(diagnostic) != fmt.Sprintf("%d\nPASS\n", observations) {
+			t.Errorf("expected %d passive observations, got %q", observations, diagnostic)
 		}
 	})
+	t.Cleanup(stop)
 	fixtureSignal(t, status)
 	pid := int32(child.Process.Pid)
 	_, start, err := identifyProcess(pid)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return Owner{SessionID: observeSession, InstanceID: observeInstance, BootID: boot, PID: pid, StartTicks: start}
+	return Owner{SessionID: observeSession, InstanceID: observeInstance, BootID: boot, PID: pid, StartTicks: start}, stop
 }
 
 // The fixture owns real Linux directory and journal descriptors and a POSIX
@@ -170,6 +316,7 @@ func TestJournalPinOwnerProcess(t *testing.T) {
 		t.Skip("subprocess fixture")
 	}
 	mode := os.Getenv("SNAJP_TEST_JOURNAL_MODE")
+	mode, stop := strings.CutPrefix(mode, "stop ")
 	dir, err := os.Open(directory)
 	if err != nil {
 		t.Fatal(err)
@@ -245,16 +392,19 @@ func TestJournalPinOwnerProcess(t *testing.T) {
 		conn, err := listener.AcceptUnix()
 		if errors.Is(err, net.ErrClosed) {
 			<-done
+			if stop {
+				fmt.Fprintln(os.Stdout, observation)
+			}
 			return
 		}
 		if err != nil {
 			t.Fatal(err)
 		}
-		serveJournalFixture(t, conn, mode, observation)
+		serveJournalFixture(t, conn, mode, observation, stop)
 	}
 }
 
-func serveJournalFixture(t *testing.T, conn *net.UnixConn, mode string, observation int) {
+func serveJournalFixture(t *testing.T, conn *net.UnixConn, mode string, observation int, stop bool) {
 	t.Helper()
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(4 * time.Second))
@@ -263,8 +413,12 @@ func serveJournalFixture(t *testing.T, conn *net.UnixConn, mode string, observat
 	if _, err := io.ReadFull(conn, request); err != nil || string(request) != string(hello) {
 		t.Fatalf("unexpected passive request: %v", err)
 	}
-	capabilities := fmt.Sprintf(`{"type":"capabilities","version":1,"session":%q,"instance":%q,"features":["observe","control"]}`,
-		observeSession, observeInstance)
+	features := `"observe","control"`
+	if stop && mode != "old owner" {
+		features += `,"pause_active_goals"`
+	}
+	capabilities := fmt.Sprintf(`{"type":"capabilities","version":1,"session":%q,"instance":%q,"features":[%s]}`,
+		observeSession, observeInstance, features)
 	if _, err := conn.Write(fixtureStateFrame(capabilities)); err != nil {
 		t.Fatal(err)
 	}
@@ -272,8 +426,38 @@ func serveJournalFixture(t *testing.T, conn *net.UnixConn, mode string, observat
 	if mode == "changed bound" && observation > 0 {
 		sequence, end = 5, 192
 	}
-	state := fmt.Sprintf(`{"type":"state","state":{"seq":%d,"end":%d,"schema":4,"sha256":%q,"active":%t,"provider":"fixture","model":"none","effort":"low","service_tier":""}}`,
-		sequence, end, observeDigest, mode == "active")
+	digest := observeDigest
+	if mode == "changed digest" && observation > 0 {
+		digest = strings.Repeat("c", 64)
+	}
+	active := mode == "active"
+	fields := ""
+	if stop {
+		active = mode != "idle" && mode != "became active"
+		if observation > 0 {
+			active = (active && mode != "became idle") || mode == "became active"
+		}
+		turn, count, revision := "null", 1, 3
+		if active {
+			turn = `"dddddddddddddddddddddddddddddddd"`
+		}
+		if observation > 0 {
+			switch mode {
+			case "changed turn":
+				turn = `"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"`
+			case "changed count":
+				count++
+			case "changed goal revision":
+				revision++
+			}
+		}
+		fields = fmt.Sprintf(`,"active_goal_count":%d,"goal_set_revision":%d`, count, revision)
+		if mode != "missing turn" {
+			fields += `,"active_turn_id":` + turn
+		}
+	}
+	state := fmt.Sprintf(`{"type":"state","state":{"seq":%d,"end":%d,"schema":4,"sha256":%q,"active":%t,"provider":"fixture","model":"none","effort":"low","service_tier":""%s}}`,
+		sequence, end, digest, active, fields)
 	if _, err := conn.Write(fixtureStateFrame(state)); err != nil && !errors.Is(err, unix.EPIPE) {
 		t.Fatal(err)
 	}

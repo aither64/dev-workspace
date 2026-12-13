@@ -40,7 +40,11 @@ type JournalSnapshot struct {
 // The caller retains independent authority over the session, worker and
 // supervisor. A pin cannot certify a stopped source.
 type JournalPin struct {
-	mu           sync.Mutex
+	mu sync.Mutex
+	*journalSource
+}
+
+type journalSource struct {
 	snapshot     JournalSnapshot
 	controlGroup string
 	sessionDir   string
@@ -59,6 +63,40 @@ func PinJournal(ctx context.Context, dotdir, executable string, expected Owner, 
 // PinJournalWithState also returns the already verified initial idle state.
 // It makes the same passive observations as PinJournal.
 func PinJournalWithState(ctx context.Context, dotdir, executable string, expected Owner, controlGroup string) (*JournalPin, sessionview.State, error) {
+	source, state, err := openJournalSource(ctx, dotdir, executable, expected, controlGroup, false)
+	if err != nil {
+		return nil, sessionview.State{}, err
+	}
+	return &JournalPin{journalSource: source}, state, nil
+}
+
+// OpenStopJournal transfers read-only files for one original live, active or
+// idle owner. The caller must close both files on every path and retain its
+// separate Stop authority and exclusion through publication. Recheck borrows
+// these same files and takes one fresh observation with the same bound, turn
+// and goal summary. The files must remain open until Recheck returns.
+func OpenStopJournal(ctx context.Context, dotdir, executable string, expected Owner, controlGroup string) (
+	*os.File, *os.File, sessionview.State, func(context.Context) error, error,
+) {
+	source, state, err := openJournalSource(ctx, dotdir, executable, expected, controlGroup, true)
+	if err != nil {
+		return nil, nil, sessionview.State{}, nil, err
+	}
+	recheck := func(ctx context.Context) error {
+		current, err := source.observe(ctx, true)
+		if err != nil {
+			return err
+		}
+		if !source.sameBound(current) || current.Active != state.Active ||
+			current.ActiveTurnID != state.ActiveTurnID || current.ActiveGoals != state.ActiveGoals {
+			return errJournalCustody
+		}
+		return nil
+	}
+	return source.directory, source.journal, state, recheck, nil
+}
+
+func openJournalSource(ctx context.Context, dotdir, executable string, expected Owner, controlGroup string, stop bool) (*journalSource, sessionview.State, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, sessionview.State{}, err
 	}
@@ -77,27 +115,27 @@ func PinJournalWithState(ctx context.Context, dotdir, executable string, expecte
 		dir.Close()
 		return nil, sessionview.State{}, errJournalCustody
 	}
-	pin := &JournalPin{
+	source := &journalSource{
 		sessionDir: sessionDir, controlGroup: controlGroup, directory: dir,
 		journal:  os.NewFile(uintptr(fd), "native journal"),
 		snapshot: JournalSnapshot{Dotdir: dotdir, Executable: executable, Owner: expected},
 	}
-	snapshot := &pin.snapshot
+	snapshot := &source.snapshot
 	snapshot.Directory, err = privateJournalFD(dir, unix.S_IFDIR)
 	if err == nil {
-		snapshot.Journal, err = privateJournalFD(pin.journal, unix.S_IFREG)
+		snapshot.Journal, err = privateJournalFD(source.journal, unix.S_IFREG)
 	}
 	if err != nil {
-		pin.Close()
+		source.close()
 		return nil, sessionview.State{}, errJournalCustody
 	}
-	state, err := pin.observe(ctx)
+	state, err := source.observe(ctx, stop)
 	if err != nil {
-		pin.Close()
+		source.close()
 		return nil, sessionview.State{}, err
 	}
 	snapshot.Sequence, snapshot.End, snapshot.SHA256 = state.Sequence, state.End, state.SHA256
-	return pin, state, nil
+	return source, state, nil
 }
 
 // Snapshot returns the coordinates frozen by PinJournal. Recheck establishes
@@ -108,7 +146,7 @@ func (pin *JournalPin) Snapshot() (JournalSnapshot, error) {
 	}
 	pin.mu.Lock()
 	defer pin.mu.Unlock()
-	if pin.directory == nil {
+	if pin.journalSource == nil {
 		return JournalSnapshot{}, errJournalCustody
 	}
 	return pin.snapshot, nil
@@ -129,15 +167,14 @@ func (pin *JournalPin) RecheckState(ctx context.Context) (sessionview.State, err
 	}
 	pin.mu.Lock()
 	defer pin.mu.Unlock()
-	if pin.directory == nil {
+	if pin.journalSource == nil {
 		return sessionview.State{}, errJournalCustody
 	}
-	state, err := pin.observe(ctx)
+	state, err := pin.observe(ctx, false)
 	if err != nil {
 		return sessionview.State{}, err
 	}
-	want := pin.snapshot
-	if state.Sequence != want.Sequence || state.End != want.End || state.SHA256 != want.SHA256 {
+	if !pin.sameBound(state) {
 		return sessionview.State{}, errJournalCustody
 	}
 	return state, nil
@@ -147,39 +184,50 @@ func (pin *JournalPin) RecheckState(ctx context.Context) (sessionview.State, err
 func (pin *JournalPin) Close() {
 	pin.mu.Lock()
 	defer pin.mu.Unlock()
-	if pin.directory != nil {
-		pin.journal.Close()
-		pin.directory.Close()
-		pin.directory = nil
-		pin.journal = nil
+	if pin.journalSource != nil {
+		pin.journalSource.close()
+		pin.journalSource = nil
 	}
 }
 
-func (pin *JournalPin) observe(ctx context.Context) (sessionview.State, error) {
+func (source *journalSource) close() {
+	source.journal.Close()
+	source.directory.Close()
+}
+
+func (source *journalSource) sameBound(state sessionview.State) bool {
+	want := source.snapshot
+	return state.Sequence == want.Sequence && state.End == want.End && state.SHA256 == want.SHA256
+}
+
+func (source *journalSource) observe(ctx context.Context, stop bool) (sessionview.State, error) {
 	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
 		return sessionview.State{}, err
 	}
-	want := pin.snapshot
-	if verifyOwnerBoot(want.Owner) != nil || !pin.currentNames() {
+	want := source.snapshot
+	if verifyOwnerBoot(want.Owner) != nil || !source.currentNames() {
 		return sessionview.State{}, errJournalCustody
 	}
-	client, peer, err := sessionview.DialWithPeer(ctx, filepath.Join(pin.sessionDir, "view.sock"),
-		sessionview.Identity{SessionID: want.Owner.SessionID, InstanceID: want.Owner.InstanceID})
+	identity := sessionview.Identity{SessionID: want.Owner.SessionID, InstanceID: want.Owner.InstanceID}
+	client, peer, err := sessionview.DialWithPeer(ctx, filepath.Join(source.sessionDir, "view.sock"),
+		identity)
 	if err != nil {
 		return sessionview.State{}, journalRefusal(ctx)
 	}
 	defer client.Close()
-	if peer.PID != want.Owner.PID || !pin.currentWriter(ctx) {
+	if peer.PID != want.Owner.PID || !source.currentWriter(ctx) {
 		return sessionview.State{}, journalRefusal(ctx)
 	}
 	state, err := client.NextState(ctx)
-	if err != nil || state.Active || state.Sequence == 0 || state.End == 0 ||
-		!pin.currentWriter(ctx) || !pin.currentNames() {
+	if err != nil || state.Sequence == 0 || state.End == 0 || !stop && state.Active ||
+		stop && (state.ActiveGoals.Owner != identity || state.Active != (state.ActiveTurnID != "") ||
+			state.ActiveGoals.TurnID != state.ActiveTurnID) ||
+		!source.currentWriter(ctx) || !source.currentNames() {
 		return sessionview.State{}, journalRefusal(ctx)
 	}
-	stat, err := pin.journal.Stat()
+	stat, err := source.journal.Stat()
 	if err != nil || stat.Size() < int64(state.End) {
 		return sessionview.State{}, errJournalCustody
 	}
@@ -196,14 +244,14 @@ func journalRefusal(ctx context.Context) error {
 	return errJournalCustody
 }
 
-func (pin *JournalPin) currentNames() bool {
+func (source *journalSource) currentNames() bool {
 	var directory, journal unix.Stat_t
-	return unix.Lstat(pin.sessionDir, &directory) == nil &&
+	return unix.Lstat(source.sessionDir, &directory) == nil &&
 		privateJournalStat(&directory, unix.S_IFDIR) &&
-		journalFileID(&directory) == pin.snapshot.Directory &&
-		unix.Fstatat(int(pin.directory.Fd()), "journal.bin", &journal, unix.AT_SYMLINK_NOFOLLOW) == nil &&
+		journalFileID(&directory) == source.snapshot.Directory &&
+		unix.Fstatat(int(source.directory.Fd()), "journal.bin", &journal, unix.AT_SYMLINK_NOFOLLOW) == nil &&
 		privateJournalStat(&journal, unix.S_IFREG) &&
-		journalFileID(&journal) == pin.snapshot.Journal
+		journalFileID(&journal) == source.snapshot.Journal
 }
 
 func privateJournalFD(file *os.File, kind uint32) (JournalFileID, error) {
@@ -222,19 +270,19 @@ func journalFileID(stat *unix.Stat_t) JournalFileID {
 	return JournalFileID{Device: uint64(stat.Dev), Inode: stat.Ino}
 }
 
-func (pin *JournalPin) currentWriter(ctx context.Context) bool {
+func (source *journalSource) currentWriter(ctx context.Context) bool {
 	if ctx.Err() != nil {
 		return false
 	}
-	want := pin.snapshot
+	want := source.snapshot
 	proc, err := os.Open(fmt.Sprintf("/proc/%d", want.Owner.PID))
 	if err != nil {
 		return false
 	}
 	defer proc.Close()
 	group, err := workerCgroup(want.Owner.PID)
-	return err == nil && group == pin.controlGroup && hasWriterDescriptors(ctx, proc, want.Directory, want.Journal) &&
-		verifyLiveWriter(pin.sessionDir, want.Executable, want.Owner) == nil
+	return err == nil && group == source.controlGroup && hasWriterDescriptors(ctx, proc, want.Directory, want.Journal) &&
+		verifyLiveWriter(source.sessionDir, want.Executable, want.Owner) == nil
 }
 
 func hasWriterDescriptors(ctx context.Context, proc *os.File, directory, journal JournalFileID) bool {
