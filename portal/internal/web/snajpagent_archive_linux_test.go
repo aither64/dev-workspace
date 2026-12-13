@@ -1243,3 +1243,20 @@ func TestSnajpagentArchivePreflightHoldsTeamAttemptsWithoutRoster(t *testing.T) 
 		})
 	}
 }
+
+func TestSnajpagentArchiveQueueRequiresExactEmptyCut(t *testing.T) {
+	want := sessionview.DirectWatermark{Sequence: 11, End: 64, SHA256: strings.Repeat("a", 64)}
+	if !archiveQueueEmpty(sessionview.QueuePage{Watermark: want}, want) {
+		t.Fatal("exact empty queue was held")
+	}
+	stale := want
+	stale.SHA256 = strings.Repeat("b", 64)
+	for _, page := range []sessionview.QueuePage{
+		{Watermark: stale}, {Watermark: want, Entries: []sessionview.QueueEntry{{}}},
+		{Watermark: want, Next: &sessionview.QueueCursor{After: 1, Watermark: want}},
+	} {
+		if archiveQueueEmpty(page, want) {
+			t.Fatal("an inexact or nonempty queue was accepted")
+		}
+	}
+}

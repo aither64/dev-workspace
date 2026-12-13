@@ -573,6 +573,17 @@ func (s *ManagedStore) ReadComposer(ctx context.Context, session agentbackend.Se
 	return s.readLifecycleAttempts(ctx, session, ManagedKind("composer"), check)
 }
 
+// ReadTeamLifecycle uses the same protected primary-key scan for each Team
+// kind. A first-assignment reservation can exist before a native claim.
+func (s *ManagedStore) ReadTeamLifecycle(ctx context.Context, session agentbackend.SessionRef, kind ManagedKind, check func(ManagedAttempt) bool) error {
+	switch kind {
+	case ManagedAssignment, ManagedReport, ManagedIRC:
+		return s.readLifecycleAttempts(ctx, session, kind, check)
+	default:
+		return ErrInvalid
+	}
+}
+
 func (s *ManagedStore) readLifecycleAttempts(ctx context.Context, session agentbackend.SessionRef, kind ManagedKind, check func(ManagedAttempt) bool) error {
 	if check == nil || managedSessionValid(session, s.workspace) != nil {
 		return ErrInvalid
@@ -602,7 +613,8 @@ func (s *ManagedStore) readLifecycleAttempts(ctx context.Context, session agentb
 			}
 			indexed := ManagedKey{Kind: kind, Session: session, Member: member, Conversation: conversation, ExternalID: external}
 			claim := ManagedClaim{SessionID: nativeSession.String, InstanceID: nativeInstance.String, RequestID: nativeID.String}
-			if indexed.validate(s.workspace) != nil || !claim.valid() {
+			unclaimedAssignment := kind == ManagedAssignment && !nativeSession.Valid && !nativeInstance.Valid && !nativeID.Valid
+			if indexed.validate(s.workspace) != nil || (!unclaimedAssignment && !claim.valid()) {
 				return closeRows(ErrInvalid)
 			}
 			record, err := decodeManagedIndexed(data, s.workspace, nativeSession, nativeInstance, nativeID)

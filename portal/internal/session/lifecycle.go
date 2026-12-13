@@ -383,6 +383,21 @@ func PendingLifecycle(workspace, slug string) (string, error) {
 // public command remains the recovery authority; this function never mutates
 // or attempts to infer a completed transition.
 func PendingLifecycleProgress(workspace, slug string) (*LifecycleProgress, error) {
+	return pendingLifecycleProgress(workspace, slug, nil)
+}
+
+// ReadManagedDrainProgress returns the private managed record from the same
+// validated observation that selected the sole local lifecycle operation.
+func ReadManagedDrainProgress(workspace, slug string) (*LifecycleProgress, json.RawMessage, error) {
+	var record json.RawMessage
+	progress, err := pendingLifecycleProgress(workspace, slug, &record)
+	if err != nil {
+		return nil, nil, err
+	}
+	return progress, record, nil
+}
+
+func pendingLifecycleProgress(workspace, slug string, drain *json.RawMessage) (*LifecycleProgress, error) {
 	if !ValidSlug(slug) {
 		return nil, errors.New("invalid session slug")
 	}
@@ -401,7 +416,7 @@ func PendingLifecycleProgress(workspace, slug string) (*LifecycleProgress, error
 	var progress *LifecycleProgress
 	for _, journal := range LifecycleJournals() {
 		candidate, found, readErr := readLifecycleProgressFile(
-			filepath.Join(root, slug+"."+journal.Name+".json"), slug, workspace, journal.Command,
+			filepath.Join(root, slug+"."+journal.Name+".json"), slug, workspace, journal.Command, drain,
 		)
 		if readErr != nil {
 			return nil, readErr
@@ -422,7 +437,7 @@ func PendingLifecycleProgress(workspace, slug string) (*LifecycleProgress, error
 }
 
 func readLifecycleProgressFile(
-	path, slug, workspace, operation string,
+	path, slug, workspace, operation string, drain *json.RawMessage,
 ) (*LifecycleProgress, bool, error) {
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
@@ -529,6 +544,9 @@ func readLifecycleProgressFile(
 	record := fields["snajpagent"]
 	managedDrain := record != nil && (operation == "archive" && payload.Schema == 6 || operation == "delete" && payload.Schema == 3)
 	if managedDrain {
+		if drain != nil {
+			*drain = record
+		}
 		evidence, err := managedDrainEvidence(record)
 		if err != nil {
 			return nil, false, err
@@ -578,12 +596,52 @@ func managedDrainEvidence(data json.RawMessage) (json.RawMessage, error) {
 	delete(record, "receipt")
 	delete(record, "drained")
 	delete(request, "Generation")
+	if record["cohort"] != nil {
+		var schema int
+		if json.Unmarshal(record["schema"], &schema) != nil || schema != 4 {
+			return nil, errors.New("managed drain journal has an unsupported cohort")
+		}
+		if err := freezeManagedDrainCohort(record); err != nil {
+			return nil, err
+		}
+		delete(request, "Watermark")
+	}
 	prepare, err := json.Marshal(request)
 	if err != nil {
 		return nil, err
 	}
 	record["prepare"] = prepare
 	return json.Marshal(record)
+}
+
+func freezeManagedDrainCohort(record map[string]json.RawMessage) error {
+	var cohort map[string]json.RawMessage
+	var members []map[string]json.RawMessage
+	if json.Unmarshal(record["cohort"], &cohort) != nil || json.Unmarshal(cohort["members"], &members) != nil || len(members) == 0 {
+		return errors.New("managed drain journal has no frozen cohort")
+	}
+	for _, member := range members {
+		var request map[string]json.RawMessage
+		if json.Unmarshal(member["prepare"], &request) != nil || request["RequestID"] == nil || request["Owner"] == nil {
+			return errors.New("managed drain journal has no frozen member request")
+		}
+		delete(request, "Generation")
+		delete(request, "Watermark")
+		delete(member, "receipt")
+		prepare, err := json.Marshal(request)
+		if err != nil {
+			return err
+		}
+		member["prepare"] = prepare
+	}
+	frozen, err := json.Marshal(members)
+	if err != nil {
+		return err
+	}
+	cohort["members"] = frozen
+	delete(cohort, "final")
+	record["cohort"], err = json.Marshal(cohort)
+	return err
 }
 
 func validLifecycleJournalID(value string) bool {

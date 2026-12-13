@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strings"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
@@ -198,4 +199,95 @@ func ReportResultForHost(result SnajpagentTeamReportResult, err error) superviso
 		return supervisor.MemberReportRejected
 	}
 	return supervisor.MemberReportUnknown
+}
+
+// SnajpagentLifecycleMember pairs the original Add with the exact ready
+// assignment and its sealed writer boundary.
+type SnajpagentLifecycleMember struct {
+	Member SnajpagentRosterMember
+	Ready  SnajpagentReadyMember
+	Cut    uint64
+}
+
+// ReadSnajpagentLifecycleTeam checks both directions of the frozen assignment
+// inventory and scopes each Report to its original recipient and assignment.
+// The caller holds Team and destination exclusion throughout. No native actions
+// occur here. checkReport may collect exact unsettled records for passive lookup.
+func ReadSnajpagentLifecycleTeam(ctx context.Context, store *inputdelivery.ManagedStore, lead SnajpagentTeamCaller,
+	leadOwner ownerlaunch.Owner, executable, cgroup string, members map[string]SnajpagentLifecycleMember,
+	checkReport func(inputdelivery.ManagedAttempt) bool,
+) error {
+	if store == nil || !validSnajpagentTeamCaller(lead) || lead.Member != "lead" || checkReport == nil {
+		return ErrSnajpagentTeamHeld
+	}
+	seen := make(map[string]bool, len(members))
+	if err := store.ReadTeamLifecycle(ctx, lead.Session, inputdelivery.ManagedAssignment, func(row inputdelivery.ManagedAttempt) bool {
+		address := row.Key.Member
+		saved, exists := members[address]
+		if !exists || seen[address] {
+			return false
+		}
+		assignment, err := snajpagentAssignmentFromManaged(row)
+		if err != nil || assignment.Lead != lead || assignment.Member.Cgroup != cgroup || assignment.Receipt == nil ||
+			assignment.Worker == nil || *assignment.Worker != saved.Ready.Worker || *assignment.Receipt != saved.Ready.FirstInput ||
+			assignment.Receipt.Sequence > saved.Cut || assignment.WorkerRef != saved.Ready.WorkerRef {
+			return false
+		}
+		caller, err := validateSnajpagentReadyMember(assignment, saved.Member, saved.Ready.WorkerRef, saved.Ready.Worker.Owner)
+		if err != nil || caller != saved.Ready.Caller || !snajpagentLifecycleEnvelope(assignment.Wire, "lead", address, assignment.MessageID) {
+			return false
+		}
+		seen[address] = true
+		return true
+	}); err != nil || len(seen) != len(members) {
+		return errors.Join(err, ErrSnajpagentTeamHeld)
+	}
+	return store.ReadTeamLifecycle(ctx, lead.Session, inputdelivery.ManagedReport, func(row inputdelivery.ManagedAttempt) bool {
+		saved, exists := members[row.Key.Member]
+		if !exists || saved.Member.Ready == nil {
+			return false
+		}
+		reportRow := row
+		reportRow.Retired = false // A fenced unissued claim retains its original intent.
+		report, err := snajpagentReportFromManaged(reportRow)
+		return err == nil && report.Lead == lead && report.LeadOwner == leadOwner && report.LeadCgroup == cgroup &&
+			report.LeadDotdir == lead.Identity.Directory && report.LeadExecutable == executable &&
+			report.Member == saved.Ready.Caller && report.AssignmentID == saved.Member.Ready.MessageID &&
+			snajpagentLifecycleEnvelope(report.Wire, report.Member.Member, "lead", report.MessageID) && checkReport(row)
+	})
+}
+
+func snajpagentLifecycleEnvelope(wire, from, to, id string) bool {
+	marker := ":first-assignment-body:"
+	sample := teamAssignmentEnvelope(from, to, marker)
+	prefix, suffix, _ := strings.Cut(sample, marker)
+	message, ok := strings.CutPrefix(wire, prefix)
+	if !ok {
+		return false
+	}
+	message, ok = strings.CutSuffix(message, suffix)
+	return ok && validSnajpagentTeamMessage(id, to, message) && wire == teamAssignmentEnvelope(from, to, message)
+}
+
+// LookupSnajpagentLifecycleReport reuses the saved Report decoder and exact
+// receipt projection, without opening a controller or changing its claim.
+func LookupSnajpagentLifecycleReport(ctx context.Context, client *sessionview.Client,
+	row inputdelivery.ManagedAttempt,
+) (inputdelivery.ManagedInputProof, error) {
+	var zero inputdelivery.ManagedInputProof
+	r, err := snajpagentReportFromManaged(row)
+	if err != nil || row.Key.Kind != inputdelivery.ManagedReport || !row.InputIssued || client == nil || client.Identity() != r.Lead.Owner {
+		return zero, ErrSnajpagentTeamHeld
+	}
+	request := sessionview.TurnRequest{Owner: r.Lead.Owner, RequestID: r.NativeID, TurnID: r.TurnID}
+	receipt, err := client.LookupTurnReceipt(ctx, request, sessionview.TurnSteer)
+	if err != nil {
+		return zero, err
+	}
+	r, err = applyReportReceipt(r, receipt)
+	if err != nil || r.State != SnajpagentTeamAccepted && r.State != SnajpagentTeamRefused {
+		return zero, ErrSnajpagentTeamHeld
+	}
+	next, err := snajpagentReportToManaged(r)
+	return next.InputProof, err
 }

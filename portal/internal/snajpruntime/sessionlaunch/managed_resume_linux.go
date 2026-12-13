@@ -45,6 +45,8 @@ type ManagedResumeProgress struct {
 	Phase      Phase
 	Supervisor supervisor.Observation
 	Worker     supervisor.WorkerRequestRef
+	Owner      ownerlaunch.Owner
+	Members    []supervisor.WorkerRequestRef
 }
 
 func (r ManagedResumeSpec) validateIdentity(original Spec, predecessor LeadCustody) error {
@@ -171,6 +173,12 @@ func (c *Controller) InspectManagedResume(ctx context.Context, predecessor LeadC
 	progress := ManagedResumeProgress{Request: request, Phase: record.Resume.Phase}
 	if record.Resume.Worker != nil {
 		progress.Supervisor, progress.Worker = *record.Resume.Supervisor, *record.Resume.Worker
+	}
+	if record.Resume.Owner != nil {
+		progress.Owner = *record.Resume.Owner
+	}
+	for _, issued := range record.Resume.Members {
+		progress.Members = append(progress.Members, issued.Worker)
 	}
 	return progress, true, nil
 }

@@ -704,7 +704,13 @@ func verifyRemovedSnajpagentTracking(marker removalRecoveryMarker, data []byte, 
 			Schema    int    `json:"schema"`
 			Phase     string `json:"phase"`
 			Operation string `json:"operation_id"`
-			Sample    struct {
+			Cohort    *struct {
+				RosterSHA256 string `json:"roster_sha256"`
+				Final        *struct {
+					RosterSHA256 string `json:"roster_sha256"`
+				} `json:"final"`
+			} `json:"cohort"`
+			Sample struct {
 				ReceiptSHA string `json:"receipt_sha256"`
 				Target     struct {
 					Session struct{ Workspace, Slug, Incarnation string } `json:"session"`
@@ -727,7 +733,7 @@ func verifyRemovedSnajpagentTracking(marker removalRecoveryMarker, data []byte, 
 	record, identity := native.Record, native.Record.Sample.Target.Session
 	stat, ok := tracking.Sys().(*syscall.Stat_t)
 	if !ok || stat.Dev != native.Tracking.Device || stat.Ino != native.Tracking.Inode ||
-		record.Schema != 1 || record.Phase != "drained" || record.Operation != operation ||
+		(record.Schema < 1 || record.Schema > 4) || (record.Schema == 4) != (record.Cohort != nil) || record.Phase != "drained" || record.Operation != operation ||
 		identity.Workspace != marker.Workspace || identity.Slug != marker.Slug ||
 		!validLifecycleJournalID(identity.Incarnation) || !validLifecycleJournalID(native.Tracking.Manifest) ||
 		!validLifecycleJournalID(record.Sample.ReceiptSHA) || record.Sample.ReceiptSHA != native.Selectors["creation"] {
@@ -764,8 +770,22 @@ func verifyRemovedSnajpagentTracking(marker removalRecoveryMarker, data []byte, 
 		native.Selectors["mapping"] != "" && native.Selectors["preparation"] != "" {
 		return held
 	}
+	if (native.Selectors["roster"] != "") != (record.Cohort != nil) {
+		return held
+	}
 	for name, digest := range native.Selectors {
 		switch name {
+		case "roster":
+			if record.Cohort == nil || verifyRemovedSnajpagentRoster(marker, native.Archive != "", digest,
+				record.Cohort.RosterSHA256, func() string {
+					if record.Cohort.Final != nil {
+						return record.Cohort.Final.RosterSHA256
+					}
+					return ""
+				}()) != nil {
+				return held
+			}
+			continue
 		case "binding", "creation", "continuation", "input", "archive", "privacy", "stop", "mapping", "preparation":
 		default:
 			return held
@@ -775,6 +795,38 @@ func verifyRemovedSnajpagentTracking(marker removalRecoveryMarker, data []byte, 
 		}
 	}
 	return verifyDigest(filepath.Join(marker.Tracking, ManifestName), native.Tracking.Manifest)
+}
+
+func verifyRemovedSnajpagentRoster(marker removalRecoveryMarker, archived bool, selector, sampled, final string) error {
+	held := errors.New("invalid managed snajpagent roster removal proof")
+	if !validLifecycleJournalID(sampled) || final != "" && !validLifecycleJournalID(final) {
+		return held
+	}
+	want := sampled
+	if final != "" {
+		want = final
+	}
+	if (archived && selector != want) || (!archived && selector != sampled) {
+		return held
+	}
+	file, info, err := OpenRegularFile(marker.Recovery, "snajpagent-selectors/roster.json")
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	const maximum = 256 << 10
+	if info.Size() > maximum {
+		return held
+	}
+	data, err := io.ReadAll(io.LimitReader(file, maximum+1))
+	if err != nil || len(data) < 2 || int64(len(data)) != info.Size() || data[len(data)-1] != '\n' {
+		return held
+	}
+	sum := sha256.Sum256(data[:len(data)-1])
+	if hex.EncodeToString(sum[:]) != want {
+		return held
+	}
+	return nil
 }
 
 func validatePrivateRemovalDirectory(info os.FileInfo) error {

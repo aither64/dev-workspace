@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/aither64/codex-web/conversation/backend"
+
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/communication"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
@@ -115,24 +117,34 @@ func (inv *retainedInventory) verifyArchivedCommunication(cuts map[agentbackend.
 	}
 	defer func() { result = errors.Join(result, store.Close(context.WithoutCancel(inv.ctx))) }()
 	for _, records := range []map[string]SnajpagentArchiveSample{inv.drains, inv.retired} {
-		for _, sample := range records {
+		for id, sample := range records {
 			ref := archiveCommunicationRef(sample)
 			cut := cuts[ref]
 			if cut.Digest != sample.CommunicationSHA256 || cut.Active {
 				return retainedInventoryUnsafe
 			}
-			team, err := store.HasMemberAttempts(inv.ctx, ref.Session)
-			if err != nil || team {
+			rev := sample.Target.BindingRevision
+			if team, exists := inv.cohorts[id]; exists {
+				rev = 3
+				caller := teamruntime.SnajpagentTeamCaller{Session: ref.Session, Incarnation: ref.Incarnation, Member: "lead",
+					Owner: sessionview.Identity{SessionID: sample.Owner.SessionID, InstanceID: sample.Owner.InstanceID},
+					Identity: backend.Identity{BackendID: string(ref.Backend), ConversationID: ref.NativeID, Directory: sample.Journal.Dotdir,
+						Generation: sample.Owner.InstanceID,
+						ScopeKey:   inputdelivery.Digest([]string{"snajpagent-team-lead", sample.ReceiptID, sample.LeadIncarnation})}}
+				if checkArchiveTeamAttemptCut(inv.ctx, store, team.Roster, caller, team.Record) != nil {
+					return retainedInventoryUnsafe
+				}
+			} else if present, err := store.HasMemberAttempts(inv.ctx, ref.Session); err != nil || present {
 				return retainedInventoryUnsafe
 			}
 			if err := checkArchivedComposerCut(inv.ctx, store, sample); err != nil {
 				return retainedInventoryUnsafe
 			}
 			custody := sessionlaunch.LeadCustody{
-				Owner: sample.Owner, Binding: session.BackendBinding{Revision: sample.Target.BindingRevision},
+				Owner: sample.Owner, Binding: session.BackendBinding{Revision: rev},
 				Input: sessionview.Receipt{RequestID: sample.InitialRequestID},
 			}
-			plan, err := readArchiveCommunication(inv.ctx, store, cut, ref, custody)
+			plan, err := readArchiveCommunication(inv.ctx, store, cut, ref, custody, sample.Target.BindingRevision)
 			if err != nil || !plan.settledAt(sample.Journal.Sequence) {
 				return retainedInventoryUnsafe
 			}

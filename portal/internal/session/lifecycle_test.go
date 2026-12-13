@@ -13,6 +13,29 @@ import (
 	"time"
 )
 
+func TestManagedDrainCohortRetryFencesTheOriginalSample(t *testing.T) {
+	frozen := `{"schema":4,"phase":"quiescing","sample":{"sequence":4},"prepare":{"Owner":{},"RequestID":"lead","Generation":0,"Watermark":{"seq":4}},"cohort":{"roster_sha256":"original","members":[{"sampled":{"seq":3},"prepare":{"Owner":{},"RequestID":"member","Generation":0,"Watermark":{"seq":3}}}]}}`
+	current := `{"schema":4,"phase":"bound","sample":{"sequence":4},"prepare":{"Owner":{},"RequestID":"lead","Generation":1,"Watermark":{"seq":7}},"cohort":{"roster_sha256":"original","final":{"seq":7},"members":[{"sampled":{"seq":3},"prepare":{"Owner":{},"RequestID":"member","Generation":0,"Watermark":{"seq":5}}}]}}`
+	before, err := managedDrainEvidence(json.RawMessage(frozen))
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, err := managedDrainEvidence(json.RawMessage(current))
+	if err != nil || string(before) != string(after) {
+		t.Fatal("recording the final cut lost the existing retry authority", err)
+	}
+	for _, changed := range []string{
+		strings.Replace(current, `"sampled":{"seq":3}`, `"sampled":{"seq":2}`, 1),
+		strings.Replace(current, `"RequestID":"member"`, `"RequestID":"another"`, 1),
+		strings.Replace(current, `"roster_sha256":"original"`, `"roster_sha256":"another"`, 1),
+	} {
+		evidence, err := managedDrainEvidence(json.RawMessage(changed))
+		if err != nil || string(evidence) == string(before) {
+			t.Fatal("retry accepted changed original cohort evidence", err)
+		}
+	}
+}
+
 func TestLifecycleCodexTargetsStrictShapeAndExactRevisionEvidence(t *testing.T) {
 	good := `{"incarnation":"` + strings.Repeat("a", 64) + `","revision":18446744073709551614,"threadId":"current-root","members":[{"member":"implementer0","originalThreadId":"origin-member","threadId":"current-member"}]}`
 	targets, err := DecodeCodexTargets([]byte(good))

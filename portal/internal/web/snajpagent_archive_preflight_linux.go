@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentteams"
 	"github.com/aither64/dev-workspace/portal/internal/session"
@@ -15,6 +16,8 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlifecycle"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 	"github.com/aither64/dev-workspace/portal/internal/userstate"
 )
 
@@ -42,6 +45,60 @@ type SnajpagentArchivePreflightOptions struct {
 // that target's single host drain. Lifecycle publication and cleanup remain the
 // command owner's responsibility.
 func PreflightSnajpagentArchive(ctx context.Context, options SnajpagentArchivePreflightOptions) (SnajpagentArchiveSample, error) {
+	return preflightSnajpagentArchiveCommand(ctx, options, nil)
+}
+
+type snajpagentArchiveCohortPreflight struct {
+	previous   *SnajpagentArchiveRecord
+	reconciled SnajpagentArchiveRecord
+	cohort     SnajpagentArchiveCohort
+}
+
+// SampleSnajpagentArchiveCohort captures one complete, passive cohort cut.
+func SampleSnajpagentArchiveCohort(ctx context.Context, options SnajpagentArchivePreflightOptions) (SnajpagentArchiveRecord, error) {
+	var team snajpagentArchiveCohortPreflight
+	sample, err := preflightSnajpagentArchiveCommand(ctx, options, &team)
+	if err != nil {
+		return SnajpagentArchiveRecord{}, err
+	}
+	id, err := archiveCohortRequestID()
+	if err != nil {
+		return SnajpagentArchiveRecord{}, err
+	}
+	record := SnajpagentArchiveRecord{Schema: 4, Phase: "sampled", OperationID: options.OperationID, Sample: sample, Cohort: &team.cohort,
+		Request: sessionview.PrepareShutdownRequest{Owner: sessionview.Identity{SessionID: sample.Owner.SessionID, InstanceID: sample.Owner.InstanceID},
+			RequestID: id, Watermark: archiveShutdownWatermark(sample.Journal)}}
+	if !record.Valid(options.OperationID, options.Config.Workspace, options.Slug) {
+		return SnajpagentArchiveRecord{}, sessionlaunch.ErrHeld
+	}
+	return record, nil
+}
+
+// RecheckSnajpagentArchiveCohort reconciles the exact closing IRC pair before
+// any final sample. It freezes the sole final cut, or rechecks the cut already
+// recorded and expires only the exact fenced delivery reservations and grants.
+func RecheckSnajpagentArchiveCohort(ctx context.Context, options SnajpagentArchivePreflightOptions,
+	record SnajpagentArchiveRecord,
+) (SnajpagentArchiveRecord, error) {
+	if record.Schema != 4 || record.Cohort == nil || matchingArchiveCohortOperation(options, record) != nil ||
+		(record.Phase != "quiescing" && record.Phase != "bound" && record.Phase != "prepared") {
+		return SnajpagentArchiveRecord{}, sessionlaunch.ErrHeld
+	}
+	if record.Phase == "quiescing" && record.Cohort.IRC != nil && record.Cohort.Final == nil {
+		if _, err := revokeSnajpagentArchiveIRC(ctx, options, record); err != nil {
+			return SnajpagentArchiveRecord{}, err
+		}
+	}
+	team := snajpagentArchiveCohortPreflight{previous: &record}
+	if _, err := preflightSnajpagentArchiveCommand(ctx, options, &team); err != nil {
+		return SnajpagentArchiveRecord{}, err
+	}
+	return team.reconciled, nil
+}
+
+func preflightSnajpagentArchiveCommand(ctx context.Context, options SnajpagentArchivePreflightOptions,
+	team *snajpagentArchiveCohortPreflight,
+) (SnajpagentArchiveSample, error) {
 	var zero SnajpagentArchiveSample
 	config := options.Config
 	installed := config.SnajpagentNew
@@ -98,7 +155,26 @@ func PreflightSnajpagentArchive(ctx context.Context, options SnajpagentArchivePr
 	if err != nil {
 		return zero, sessionlaunch.ErrHeld
 	}
-	lead, err := OpenSnajpagentReadyLead(ctx, scope, binding, admit)
+	var teamRead *snajpagentArchiveTeamRead
+	var lead sessionlaunch.LeadCustody
+	if team == nil {
+		lead, err = OpenSnajpagentReadyLead(ctx, scope, binding, admit)
+	} else {
+		if options.DrainSample != nil || options.CommunicationExpected != nil || installed.CheckTeam == nil || installed.CheckTeam(ctx) != nil {
+			return zero, sessionlaunch.ErrHeld
+		}
+		var release func()
+		teamRead, release, err = openSnajpagentArchiveTeamRead(ctx, scope, binding)
+		if err != nil {
+			return zero, err
+		}
+		defer release()
+		teamRead.afterIRCRelease = team.previous != nil && team.previous.Cohort.IRC != nil
+		lead, err = OpenSnajpagentTeamLead(ctx, scope, binding, admit, func(ctx context.Context, original, current session.BackendBinding) error {
+			teamRead.original = original
+			return teamRead.verify(ctx, original, current)
+		})
+	}
 	if err != nil {
 		return zero, sessionlaunch.ErrHeld
 	}
@@ -118,13 +194,36 @@ func PreflightSnajpagentArchive(ctx context.Context, options SnajpagentArchivePr
 	}
 	access := snajpagentArchiveAccess{locks: locks, target: target, confirm: confirm, read: admit, ownsLifecycle: true,
 		archiveLifetime: ctx, readLifetime: ctx, communicationExpected: options.CommunicationExpected,
-		requireCommunicationExpired: options.DrainSample != nil}
-	sample, err := server.preflightSnajpagentArchive(ctx, archiveRequest, access, snajpagentArchiveServices{
-		host: host, hostRoot: installed.HostStateRoot, gateway: options.GatewayProvider,
-		authDirectory: installed.AuthDirectory, storeVersion: installed.deliveryStoreVersion(),
-	})
+		requireCommunicationExpired: options.DrainSample != nil, team: teamRead}
+	services := snajpagentArchiveServices{host: host, hostRoot: installed.HostStateRoot, gateway: options.GatewayProvider,
+		authDirectory: installed.AuthDirectory, storeVersion: installed.deliveryStoreVersion()}
+	sample, err := server.preflightSnajpagentArchive(ctx, archiveRequest, access, services)
 	if err != nil || check(ctx) != nil {
 		return zero, errors.Join(err, sessionlaunch.ErrHeld)
+	}
+	if team != nil {
+		teamCheck := func(ctx context.Context) error {
+			if check(ctx) != nil || installed.CheckTeam(ctx) != nil || !server.archiveLocksCurrent(scope.Slug, locks) {
+				return sessionlaunch.ErrHeld
+			}
+			return teamRead.verify(ctx, teamRead.original, binding)
+		}
+		var previous *SnajpagentArchiveCohort
+		if team.previous != nil {
+			previous = team.previous.Cohort
+		}
+		var attempts archiveTeamAttempts
+		team.cohort, attempts, err = sampleSnajpagentArchiveMembers(ctx, services, scope, lead, sample, teamRead.roster, previous, teamCheck)
+		if err != nil || teamCheck(ctx) != nil {
+			return zero, errors.Join(err, sessionlaunch.ErrHeld)
+		}
+		if team.previous != nil {
+			team.reconciled, err = reconcileSnajpagentArchiveCohort(ctx, options, scope, *team.previous, sample, team.cohort,
+				teamRead, attempts, teamCheck)
+			if err != nil {
+				return zero, err
+			}
+		}
 	}
 	if options.DrainSample != nil {
 		current := sessionlifecycle.Retained{Binding: lead.Binding, Descriptor: lead.Spec.Descriptor,
@@ -331,6 +430,12 @@ func ProveSnajpagentArchivedStopped(ctx context.Context, options SnajpagentArchi
 	if err != nil {
 		return SnajpagentArchiveRecord{}, err
 	}
+	if record.Schema == 4 {
+		if err := ProveSnajpagentCohortDrain(ctx, options, record, false); err != nil {
+			return SnajpagentArchiveRecord{}, err
+		}
+		return record, nil
+	}
 	options.DrainSample = &record.Sample
 	if err := RecoverSnajpagentArchiveDrain(ctx, options, record.Sample); err != nil {
 		return SnajpagentArchiveRecord{}, err
@@ -356,4 +461,48 @@ func proveSnajpagentArchiveStopped(ctx context.Context, sample SnajpagentArchive
 		return errors.Join(err, sessionlaunch.ErrHeld)
 	}
 	return nil
+}
+
+// openSnajpagentArchiveTeamRead borrows the caller's runtime exclusion. It
+// retains the roster and takes destination locks in literal key order.
+func openSnajpagentArchiveTeamRead(ctx context.Context, scope SnajpagentReceiptScope, binding session.BackendBinding) (
+	*snajpagentArchiveTeamRead, func(), error,
+) {
+	store, err := teamruntime.NewStore(scope.UserStateRoot, scope.Workspace)
+	if err != nil {
+		return nil, nil, err
+	}
+	unlock, err := store.LockOperationShared(ctx, scope.Slug)
+	if err != nil {
+		return nil, nil, err
+	}
+	releases := []func(){unlock}
+	release := func() {
+		for i := len(releases) - 1; i >= 0; i-- {
+			releases[i]()
+		}
+	}
+	roster, err := store.LoadSnajpagent(scope.Slug)
+	if err != nil || binding.Revision != roster.Revision+3 || len(binding.Conversations) != len(roster.Members)+1 {
+		release()
+		return nil, nil, errors.Join(err, sessionlaunch.ErrHeld)
+	}
+	keys := []string{roster.SessionIncarnation + "/" + roster.LeadIncarnation}
+	for _, m := range roster.Members {
+		if m.Ready == nil {
+			release()
+			return nil, nil, sessionlaunch.ErrHeld
+		}
+		keys = append(keys, roster.SessionIncarnation+"/"+m.Incarnation)
+	}
+	slices.Sort(keys)
+	for _, key := range keys {
+		unlock, err := store.LockConversation(ctx, scope.Slug, key)
+		if err != nil {
+			release()
+			return nil, nil, err
+		}
+		releases = append(releases, unlock)
+	}
+	return &snajpagentArchiveTeamRead{store: store, roster: roster}, release, nil
 }

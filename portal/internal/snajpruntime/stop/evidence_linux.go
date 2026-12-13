@@ -13,6 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"golang.org/x/sys/unix"
 )
@@ -109,6 +110,65 @@ func (r EvidenceReader) read(ctx context.Context, target Target, from, through B
 	if turn != "" {
 		through = ceiling
 	}
+	return readEvidenceSource(ctx, source, from, through, ceiling, turn, r.VerifyHelper)
+}
+
+// VerifyIdleJournalChain proves that the exact sampled cut precedes the final
+// cut on the same live writer. The lifecycle caller owns admission throughout.
+// This helper establishes structural continuity only.
+func VerifyIdleJournalChain(ctx context.Context, sampled, final ownerlaunch.StoppedJournalSnapshot,
+	controlGroup string, check func(context.Context, string) error,
+) error {
+	from := Bound{Sequence: sampled.Sequence, End: sampled.End, SHA256: sampled.SHA256}
+	through := Bound{Sequence: final.Sequence, End: final.End, SHA256: final.SHA256}
+	original := sampled
+	original.Sequence, original.End, original.SHA256 = final.Sequence, final.End, final.SHA256
+	if original != final || !validBound(from) || !follows(from, through) || check == nil {
+		return ErrConflict
+	}
+	ctx, cancel := context.WithTimeout(ctx, evidenceTimeout)
+	defer cancel()
+	if err := check(ctx, final.Executable); err != nil {
+		return evidenceHold(ctx)
+	}
+	directory, journal, state, recheck, err := ownerlaunch.OpenStopJournal(ctx, final.Dotdir, final.Executable, final.Owner, controlGroup)
+	if err != nil {
+		return evidenceHold(ctx)
+	}
+	defer directory.Close()
+	defer journal.Close()
+	target := Target{Owner: final.Owner}
+	bound, valid := target.observation(state)
+	if !valid || state.Active || bound != through {
+		return ErrConflict
+	}
+	checkSource := func(ctx context.Context) error {
+		if err := recheck(ctx); err != nil {
+			return err
+		}
+		dirID, _, dirOK := evidenceDescriptor(directory, unix.S_IFDIR)
+		fileID, _, fileOK := evidenceDescriptor(journal, unix.S_IFREG)
+		if !dirOK || !fileOK || dirID != evidenceIdentity(final.Directory) || fileID != evidenceIdentity(final.Journal) {
+			return ErrConflict
+		}
+		current, err := ownerlaunch.SnapshotStoppedJournal(ctx, final.JournalSnapshot, controlGroup)
+		if err != nil || current != final {
+			return ErrConflict
+		}
+		return check(ctx, final.Executable)
+	}
+	if err := checkSource(ctx); err != nil {
+		return err
+	}
+	source := EvidenceSource{Target: target, Dotdir: final.Dotdir, Executable: final.Executable,
+		Directory: directory, Journal: journal, Recheck: checkSource}
+	_, err = readEvidenceSource(ctx, source, from, through, through, "", check)
+	return err
+}
+
+func readEvidenceSource(ctx context.Context, source EvidenceSource, from, through, ceiling Bound, turn string,
+	verifyHelper func(context.Context, string) error,
+) (Terminal, error) {
 	if !follows(from, through) || !follows(through, ceiling) {
 		return Terminal{}, ErrConflict
 	}
@@ -116,7 +176,7 @@ func (r EvidenceReader) read(ctx context.Context, target Target, from, through B
 		through.Sequence-from.Sequence > evidenceRecordsMax {
 		return Terminal{}, ErrHeld
 	}
-	if err := r.VerifyHelper(ctx, source.Executable); err != nil {
+	if err := verifyHelper(ctx, source.Executable); err != nil {
 		return Terminal{}, evidenceHold(ctx)
 	}
 	pins, ok := source.pins(ceiling)

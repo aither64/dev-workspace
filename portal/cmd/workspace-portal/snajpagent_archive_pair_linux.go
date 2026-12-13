@@ -73,6 +73,9 @@ func handleSnajpagentArchiveContinue(args []string) error {
 func continueSnajpagentShutdown(scope *snajpagentArchiveCommandScope, pair *snajpagentArchivePair) error {
 	options := scope.options
 	record := pair.journal.record
+	if record.Schema == 4 {
+		return continueSnajpagentCohortShutdown(scope, pair)
+	}
 	if options.archivedFrom != "" {
 		if record.Phase != "drained" || scope.recoverDrain(record.Sample) != nil {
 			return errSnajpagentArchive
@@ -313,6 +316,9 @@ func handleSnajpagentDelete(args []string, continuation bool) error {
 }
 
 func archiveRecordNext(before, after snajpagentArchiveRecord) bool {
+	if before.Schema == 4 || after.Schema == 4 {
+		return after.AdvancesCohort(before)
+	}
 	if before.Schema != after.Schema || before.OperationID != after.OperationID || before.Sample != after.Sample ||
 		before.Request.Owner != after.Request.Owner || before.Request.RequestID != after.Request.RequestID ||
 		before.Request.Watermark != after.Request.Watermark {

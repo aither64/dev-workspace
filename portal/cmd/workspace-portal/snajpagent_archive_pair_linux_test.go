@@ -3,7 +3,9 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -16,6 +18,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlifecycle"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
+	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 	portalweb "github.com/aither64/dev-workspace/portal/internal/web"
 )
 
@@ -140,6 +143,118 @@ func TestSnajpagentArchivePairPersistsOnlyForwardReceiptTransitions(t *testing.T
 	combinedBound.Sample = combined.Sample
 	if archiveRecordNext(combined, combinedBound) {
 		t.Fatal("a Composer cut bypassed required Communication quiescing")
+	}
+	cohort := record
+	cohort.Schema, cohort.Phase, cohort.Sample.Target.BindingRevision = 4, "quiescing", 5
+	cohort.Sample.Socket = filepath.Join(workspace, "control.sock")
+	cohort.Sample.Owner.BootID = workerHost.BootID
+	cohort.Sample.Journal.Owner = cohort.Sample.Owner
+	memberOwner := owner
+	memberOwner.SessionID, memberOwner.InstanceID, memberOwner.BootID = strings.Repeat("d", 32), strings.Repeat("e", 32), workerHost.BootID
+	memberOwner.PID++
+	memberWorker := worker
+	memberWorker.Worker = supervisor.WorkerRequestRef{Member: "implementer0", RequestID: "66666666-6666-4666-8666-666666666666",
+		Digest: strings.Repeat("a", 64), AddID: "77777777-7777-4777-8777-777777777777", MemberIncarnation: strings.Repeat("1", 64)}
+	memberJournal := record.Sample.Journal
+	memberJournal.Owner, memberJournal.Dotdir = memberOwner, filepath.Join(workspace, "members", "implementer0", "dotdir")
+	memberJournal.Directory.Inode, memberJournal.Journal.Inode, memberJournal.Lock.Inode = 5, 6, 7
+	member := portalweb.SnajpagentArchiveMemberSeal{Worker: memberWorker, Sampled: memberJournal, ReadySHA256: strings.Repeat("2", 64),
+		FirstInput: sessionview.Receipt{RequestID: strings.Repeat("b", 32), Status: sessionview.Committed, Event: "input_received", Sequence: 1},
+		Request: sessionview.PrepareShutdownRequest{Owner: sessionview.Identity{SessionID: memberOwner.SessionID, InstanceID: memberOwner.InstanceID},
+			RequestID: strings.Repeat("c", 32), Watermark: watermark}}
+	cohort.Cohort = &portalweb.SnajpagentArchiveCohort{RosterSHA256: strings.Repeat("3", 64), AttemptsSHA256: strings.Repeat("d", 64), Members: []portalweb.SnajpagentArchiveMemberSeal{member},
+		IRC: &teamruntime.SnajpagentIRCGrant{State: "closing", RosterRevision: 2, Generation: "99999999-9999-4999-8999-999999999999",
+			Endpoint: "team/" + strings.Repeat("1", 32), Member: memberWorker.Worker.Member, AddID: memberWorker.Worker.AddID, MemberIncarnation: memberWorker.Worker.MemberIncarnation,
+			LeadSession: owner.SessionID, LeadInstance: owner.InstanceID, MemberSession: memberOwner.SessionID, MemberInstance: memberOwner.InstanceID}}
+	final := cohort
+	finalState := *cohort.Cohort
+	finalState.Members = append([]portalweb.SnajpagentArchiveMemberSeal(nil), finalState.Members...)
+	final.Cohort = &finalState
+	finalLead := cohort.Sample.Journal
+	finalLead.Sequence, finalLead.End, finalLead.SHA256 = 5, 6144, strings.Repeat("4", 64)
+	final.Cohort.Final = &portalweb.SnajpagentArchiveCohortCut{RosterSHA256: strings.Repeat("5", 64), ReleasedGeneration: cohort.Cohort.IRC.Generation,
+		Lead: finalLead, Members: []ownerlaunch.StoppedJournalSnapshot{memberJournal}}
+	final.Request.Watermark = sessionview.DirectWatermark{Sequence: finalLead.Sequence, End: finalLead.End, SHA256: finalLead.SHA256}
+	write(".archive.json", 6, cohort)
+	write(".archive-cleanup.json", 5, final)
+	teamPair, err := readSnajpagentArchivePair(options)
+	if err != nil || !reflect.DeepEqual(teamPair.journal.record, final) || teamPair.journal.record.LeadCut().Journal != finalLead ||
+		teamPair.journal.record.Sample != cohort.Sample {
+		t.Fatal("final member cut did not reconcile with the immutable sampled pair", err)
+	}
+	wrong := final
+	changed := *wrong.Cohort
+	wrong.Cohort = &changed
+	cut := *wrong.Cohort.Final
+	wrong.Cohort.Final = &cut
+	cut.RosterSHA256 = strings.Repeat("6", 64)
+	if archiveRecordNext(final, wrong) {
+		t.Fatal("a final idle cut replaced the one already synced")
+	}
+	check := func(ctx context.Context) error { return ctx.Err() }
+	var issuedLead, issuedMember, lookedUpMember int
+	prepare := func(ctx context.Context, journal ownerlaunch.JournalSnapshot, _ string, request sessionview.PrepareShutdownRequest,
+		fresh bool, bind func(context.Context, sessionview.PrepareShutdownRequest) error,
+	) (sessionview.PrepareShutdownRequest, sessionview.PrepareShutdownReceipt, error) {
+		initial := cohort.Sample.InitialRequestID
+		switch journal.Owner {
+		case cohort.Sample.Owner:
+			if !fresh || journal != finalLead.JournalSnapshot {
+				t.Fatal("lead preparation did not use the single final cut")
+			}
+			issuedLead++
+		case memberOwner:
+			if journal != member.Sampled.JournalSnapshot {
+				t.Fatal("member preparation changed its own cut")
+			}
+			initial = member.FirstInput.RequestID
+			if fresh {
+				issuedMember++
+			} else {
+				lookedUpMember++
+			}
+		default:
+			t.Fatal("unexpected original owner")
+		}
+		if fresh {
+			request.Generation = 17 + uint64(issuedMember)
+			if err := bind(ctx, request); err != nil {
+				return request, sessionview.PrepareShutdownReceipt{}, err
+			}
+			if journal.Owner == memberOwner {
+				return request, sessionview.PrepareShutdownReceipt{}, errors.New("synthetic lost member acknowledgement")
+			}
+		}
+		return request, sessionview.PrepareShutdownReceipt{Request: request, Scoped: true, Status: sessionview.Prepared,
+			Proof: sessionview.PrepareShutdownProof{Watermark: request.Watermark, DirectCovered: true,
+				InitialSequence: 1, InitialRequestID: initial}}, nil
+	}
+	if err := prepareSnajpagentCohort(t.Context(), teamPair, check, prepare); err == nil {
+		t.Fatal("lost member acknowledgement was reported prepared")
+	}
+	teamPair, err = readSnajpagentArchivePair(options)
+	if err != nil || teamPair.journal.record.Phase != "bound" || teamPair.journal.record.Receipt == nil ||
+		teamPair.journal.record.Cohort.Members[0].Request.Generation == 0 || teamPair.journal.record.Cohort.Members[0].Receipt != nil {
+		t.Fatal("interrupted cohort did not retain the exact per-owner issue boundary", err)
+	}
+	if err := prepareSnajpagentCohort(t.Context(), teamPair, check, prepare); err != nil || issuedLead != 1 || issuedMember != 1 ||
+		lookedUpMember != 1 || teamPair.journal.record.Phase != "prepared" {
+		t.Fatal("cohort recovery did not use one exact passive member lookup", err)
+	}
+	complete := teamPair.journal.record
+	stopped := complete
+	stopped.Phase, stopped.Drained = "drained", &stopped.Sample.Target
+	if archiveRecordNext(complete, stopped) {
+		t.Fatal("cohort allowed a host stop without syncing the one drain issue")
+	}
+	issuedStop := complete
+	issuedStop.Phase = "draining"
+	if err := writeSnajpagentArchiveDocument(&teamPair.sidecar, issuedStop); err != nil {
+		t.Fatal(err)
+	}
+	teamPair, err = readSnajpagentArchivePair(options)
+	if err != nil || !reflect.DeepEqual(teamPair.journal.record, issuedStop) || !archiveRecordNext(issuedStop, stopped) {
+		t.Fatal("the lost cohort host-stop checkpoint did not recover", err)
 	}
 	// Once ordinary Archive has moved tracking, only an already-drained
 	// record is eligible for passive verification.

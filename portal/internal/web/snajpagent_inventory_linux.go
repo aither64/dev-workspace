@@ -61,6 +61,12 @@ type retainedInventory struct {
 	drains  map[string]SnajpagentArchiveSample
 	retired map[string]SnajpagentArchiveSample
 	rosters map[string]teamruntime.SnajpagentRoster
+	cohorts map[string]retainedTeamDrain
+}
+
+type retainedTeamDrain struct {
+	Record SnajpagentArchiveRecord
+	Roster teamruntime.SnajpagentRoster
 }
 
 type retainedSession struct {
@@ -123,7 +129,11 @@ func ReadSnajpagentInventory(ctx context.Context, scope SnajpagentInventoryScope
 		return SnajpagentInventoryResult{Version: 1, Disposition: "absent", Phases: phases}
 	}
 	if inv.drains != nil {
-		data, err := json.Marshal([]map[string]SnajpagentArchiveSample{inv.drains, inv.retired})
+		var projection any = []map[string]SnajpagentArchiveSample{inv.drains, inv.retired}
+		if len(inv.cohorts) != 0 {
+			projection = []any{projection, inv.cohorts}
+		}
+		data, err := json.Marshal(projection)
 		if err != nil {
 			return unknown
 		}
@@ -701,7 +711,7 @@ func (inv *retainedInventory) inspectCompletedNativeRemovals() error {
 		if err != nil || !valid || record.Phase != "drained" || !record.Valid(operation, inv.Workspace, markerFields.Slug) {
 			return retainedInventoryUnsafe
 		}
-		sample := record.Sample
+		sample := record.LeadCut()
 		id := sample.Target.Invocation.InstanceID
 		if _, duplicate := inv.retired[id]; duplicate {
 			return retainedInventoryUnsafe
@@ -719,6 +729,13 @@ func (inv *retainedInventory) inspectCompletedNativeRemovals() error {
 		if err != nil || observed.Outcome != hostcontroller.Stopped || observed.MainPID != 0 ||
 			proveSnajpagentArchiveStopped(inv.ctx, sample, func(ctx context.Context) error { return ctx.Err() }) != nil {
 			return retainedInventoryUnsafe
+		}
+		if record.Cohort != nil {
+			rosterRaw, err := inv.readTeamArtifact(filepath.Join(dir, "snajpagent-selectors", "roster.json"), 256<<10)
+			decoded, decodeErr := teamruntime.DecodeRosterRecord(rosterRaw)
+			if err != nil || decodeErr != nil || decoded.Snajpagent == nil || inv.retainCohortDrain(id, record, *decoded.Snajpagent) != nil {
+				return retainedInventoryUnsafe
+			}
 		}
 		inv.retired[id] = sample
 	}
@@ -858,13 +875,9 @@ func (inv *retainedInventory) join(slug string, fact *retainedSession) error {
 
 func (inv *retainedInventory) inspectArchivedRecovery(scope SnajpagentReceiptScope, fact *retainedSession, receipt snajpagentCreationReceipt) error {
 	tracking, lead := fact.tracking, fact.lead
-	if lead == nil || lead.Phase != sessionlaunch.InputProved || fact.binding == nil || len(lead.Binding.Conversations) != 1 ||
+	if lead == nil || lead.Phase != sessionlaunch.InputProved || fact.binding == nil ||
 		fact.archive || fact.archiveCleanup || !matchesSnajpagentArchivedTracking(tracking, receipt, tracking.ArchiveOperationID) ||
 		!matchesRetainedSnajpagentArchivedPrivacy(scope, tracking.Sensitive) {
-		return retainedInventoryUnsafe
-	}
-	roster := filepath.Join(inv.namespace("codex-teams"), scope.Slug+".json")
-	if present, err := inv.regular(roster, true, 1<<20); err != nil || present {
 		return retainedInventoryUnsafe
 	}
 	dir := filepath.Join(inv.namespace("archived-worktrees"), scope.Slug, tracking.ArchiveOperationID)
@@ -874,6 +887,10 @@ func (inv *retainedInventory) inspectArchivedRecovery(scope SnajpagentReceiptSco
 	}
 	record, finalized, err := readSnajpagentArchivedRecord(scope, tracking.ArchiveOperationID)
 	if err != nil || finalized != tracking.FinalizedAt || lead.Spec.ReceiptID != record.Sample.ReceiptID {
+		return retainedInventoryUnsafe
+	}
+	roster, hasRoster := inv.rosters[scope.Slug]
+	if hasRoster != (record.Cohort != nil) || (!hasRoster && len(lead.Binding.Conversations) != 1) {
 		return retainedInventoryUnsafe
 	}
 	if _, err := snajpagentManagedResumeCut(record, lead.Spec.Worker.AllowPrimarySelection); err != nil {
@@ -886,7 +903,7 @@ func (inv *retainedInventory) inspectArchivedRecovery(scope SnajpagentReceiptSco
 		return retainedInventoryUnsafe
 	}
 	host, err := hostcontroller.New(inv.HostStateRoot, inv.HostHelper)
-	if err != nil || verifySnajpagentDrainedLead(inv.ctx, host, *lead, planDigest(string(fact.raw)), record.Sample,
+	if err != nil || verifySnajpagentDrainedLead(inv.ctx, host, *lead, planDigest(string(fact.raw)), record.LeadCut(),
 		func(ctx context.Context) error { return ctx.Err() }) != nil {
 		return retainedInventoryUnsafe
 	}
@@ -894,7 +911,26 @@ func (inv *retainedInventory) inspectArchivedRecovery(scope SnajpagentReceiptSco
 	if _, duplicate := inv.drains[id]; duplicate {
 		return retainedInventoryUnsafe
 	}
-	inv.drains[id] = record.Sample
+	if hasRoster && inv.retainCohortDrain(id, record, roster) != nil {
+		return retainedInventoryUnsafe
+	}
+	inv.drains[id] = record.LeadCut()
+	return nil
+}
+
+func (inv *retainedInventory) retainCohortDrain(id string, record SnajpagentArchiveRecord, roster teamruntime.SnajpagentRoster) error {
+	if record.Cohort == nil || !record.Cohort.matchesTerminalRoster(roster) || roster.Scope() != record.Sample.Target.Session ||
+		roster.RootCreationID != record.Sample.ReceiptID || roster.LeadIncarnation != record.Sample.LeadIncarnation ||
+		proveSnajpagentArchiveCohortFiles(inv.ctx, record, func(ctx context.Context) error { return ctx.Err() }) != nil {
+		return retainedInventoryUnsafe
+	}
+	if _, duplicate := inv.cohorts[id]; duplicate {
+		return retainedInventoryUnsafe
+	}
+	if inv.cohorts == nil {
+		inv.cohorts = make(map[string]retainedTeamDrain)
+	}
+	inv.cohorts[id] = retainedTeamDrain{Record: record, Roster: roster}
 	return nil
 }
 

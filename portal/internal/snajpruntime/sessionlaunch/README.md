@@ -109,3 +109,27 @@ fresh invocation and owner evidence before using a live runtime. A successor
 or teardown needs its own ownership and lifecycle proof. Each call performs
 one admission and at most two bounded retained file reads for one session,
 without native connections, process launches, scans or record writes.
+
+
+## Team lifecycle custody
+
+The ready Team reader verifies the original revision-3 lead prefix before it
+admits the ordered Add and Ready suffix. Initial input, Stop, and Direct and
+Composer claims retain their original lead and binding scope. The lifecycle
+command captures the full binding and the first assignment of each ready member.
+
+An active IRC grant must close on the original supervisor. After both native
+release receipts and durable revocation, the command freezes one final journal
+cut for the ordered cohort. A changed cut needs bounded native ancestry, fresh
+protected coverage, detached writers and exact terminal delivery evidence.
+The paired journal records each prepare generation before issue. After all
+writers are prepared, the inner drain checkpoint precedes the single host Stop.
+Recovery uses the saved prepare requests and the exact stopped invocation, then
+checks every writer lock and journal EOF before cleanup.
+
+Team Revive reauthorizes the original roles before tracking restoration and
+again before host issue. It uses one replacement host. Each member keeps its
+original native session ID and assignment proof, with a fresh owner and fresh
+private channels. The continuation publishes current custody after the lead
+and all ordered members have independent Ready and detach proofs. The original
+creation and delivery receipts remain the owners of their earlier attempts.

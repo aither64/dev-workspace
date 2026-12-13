@@ -12,6 +12,7 @@ import (
 	"slices"
 
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
+	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
@@ -169,6 +170,10 @@ func SnajpagentSupervisorTeam(config SnajpagentTeamConfig, helper string) *super
 				return err
 			}
 			if request.Action == supervisor.WorkerResume {
+				if request.Member != "lead" {
+					_, err := admitSnajpagentCohortResume(ctx, config, lock, host, request, nil)
+					return err
+				}
 				return checkSnajpagentLeadResumeIRC(ctx, config, lock, host, request)
 			}
 			if request.Action != supervisor.WorkerStart {
@@ -179,6 +184,15 @@ func SnajpagentSupervisorTeam(config SnajpagentTeamConfig, helper string) *super
 		GrantIRC: func(ctx context.Context, host supervisor.Observation, wire supervisor.IRCWireRequest,
 			cohort supervisor.IRCCohort, issue func(string) error,
 		) (resultErr error) {
+			if wire.Operation == "irc-release" {
+				progress, raw, err := session.ReadManagedDrainProgress(config.Scope.Workspace, host.Descriptor.Slug)
+				if err != nil {
+					return err
+				}
+				if progress != nil {
+					return admitSnajpagentLifecycleIRCRelease(ctx, config, host, wire, cohort, progress, raw, issue)
+				}
+			}
 			// A persisted closing grant may always fence the exact retained
 			// pair. Fresh activation also needs current write authority.
 			op, err := open(ctx, host, wire.Operation == "irc-activate")
@@ -214,6 +228,29 @@ func SnajpagentSupervisorTeam(config SnajpagentTeamConfig, helper string) *super
 			return issue(grant.Endpoint)
 		},
 		Member: func(ctx context.Context, host supervisor.Observation, wire supervisor.WorkerWireRequest, stage supervisor.WorkerRequest) (proof supervisor.MemberLaunchAdmission, resultErr error) {
+			if stage.Action == supervisor.WorkerResume {
+				if progress, err := session.PendingLifecycleProgress(config.Scope.Workspace, host.Descriptor.Slug); err != nil {
+					return proof, err
+				} else if progress != nil {
+					path := filepath.Join(config.Scope.UserStateRoot, "transition.lock")
+					lock, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+					if err != nil {
+						return proof, err
+					}
+					if err := unix.Flock(int(lock.Fd()), unix.LOCK_SH|unix.LOCK_NB); err != nil {
+						lock.Close()
+						return proof, err
+					}
+					proof, err = admitSnajpagentCohortResume(ctx, config, lock, host, stage, &wire)
+					if err != nil {
+						lock.Close()
+						return proof, err
+					}
+					release := proof.Release
+					proof.Release = func() { release(); _ = lock.Close() }
+					return proof, nil
+				}
+			}
 			op, err := open(ctx, host, wire.Operation == supervisor.WorkerWireStart)
 			if err != nil {
 				return proof, err

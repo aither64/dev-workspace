@@ -364,14 +364,19 @@ func (s *Server) setSnajpagentLifecyclePage(ctx context.Context, data *pageData,
 		installed.CheckTeam == nil || installed.CheckTeam(ctx) != nil {
 		return false
 	}
-	binding, err := (session.BackendBindingStore{Root: s.config.UserStateRoot, Workspace: s.config.Workspace}).LoadRetained(summary.Slug)
+	bindings := session.BackendBindingStore{Root: s.config.UserStateRoot, Workspace: s.config.Workspace}
+	binding, err := bindings.LoadRetained(summary.Slug)
 	if err != nil || binding.Backend != snajpagentNewBackend || binding.State != "ready" ||
-		binding.SessionIncarnation != summary.Backend.SessionIncarnation || binding.Revision != 3 ||
-		len(binding.Conversations) != 1 || binding.Conversations[0].Address != "lead" {
+		binding.SessionIncarnation != summary.Backend.SessionIncarnation || binding.Revision < 3 ||
+		len(binding.Conversations) == 0 || binding.Conversations[0].Address != "lead" {
 		return false
 	}
-	roster := filepath.Join(userstate.WorkspaceDirectory(s.config.UserStateRoot, "codex-teams", s.config.Workspace), summary.Slug+".json")
-	if _, err := os.Lstat(roster); !errors.Is(err, os.ErrNotExist) {
+	if binding.Revision == 3 {
+		roster := filepath.Join(userstate.WorkspaceDirectory(s.config.UserStateRoot, "codex-teams", s.config.Workspace), summary.Slug+".json")
+		if _, err := os.Lstat(roster); !errors.Is(err, os.ErrNotExist) || len(binding.Conversations) != 1 {
+			return false
+		}
+	} else if !s.snajpagentTeamLifecycleControls(ctx, bindings, binding) {
 		return false
 	}
 	target, err := lifecycleTargetIdentity(summary)

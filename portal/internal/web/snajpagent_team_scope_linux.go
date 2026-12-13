@@ -307,3 +307,24 @@ func (s *SnajpagentTeamScope) lockForReady(ctx context.Context) error {
 	}
 	return s.Check(ctx)
 }
+
+func (s *Server) snajpagentTeamLifecycleControls(ctx context.Context, bindings session.BackendBindingStore, binding session.BackendBinding) bool {
+	teams, err := teamruntime.NewStore(bindings.Root, bindings.Workspace)
+	if err != nil || !s.snajpagentTeamPackageAvailable() {
+		return false
+	}
+	roster, err := teams.LoadSnajpagent(binding.Slug)
+	if err != nil {
+		return false
+	}
+	for _, member := range roster.Members {
+		if member.Ready == nil {
+			return false
+		}
+	}
+	lead, err := sessionlaunch.InspectRetained(ctx, bindings, binding.Slug,
+		func(_ context.Context, original, current session.BackendBinding) error {
+			return roster.VerifyBinding(original, current)
+		})
+	return err == nil && lead.Phase == sessionlaunch.InputProved && reflect.DeepEqual(lead.Binding, binding)
+}

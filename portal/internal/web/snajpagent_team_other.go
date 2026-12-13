@@ -30,3 +30,7 @@ func (s *Server) bindSnajpagentCommunication(*communication.Service) {}
 func (s *Server) holdSnajpagentCommunicationRead(context.Context, communication.EndpointRecord) (func(), error) {
 	return nil, errors.New("communication backend is unavailable")
 }
+
+func (s *Server) snajpagentTeamLifecycleControls(context.Context, session.BackendBindingStore, session.BackendBinding) bool {
+	return false
+}

@@ -36,19 +36,22 @@ type SnajpagentArchiveRecord struct {
 	Request     sessionview.PrepareShutdownRequest  `json:"prepare"`
 	Receipt     *sessionview.PrepareShutdownReceipt `json:"receipt,omitempty"`
 	Drained     *sessionlifecycle.StopTarget        `json:"drained,omitempty"`
+	Cohort      *SnajpagentArchiveCohort            `json:"cohort,omitempty"`
 }
 
 // Valid requires the exact lifecycle scope and every projected stopped key.
 func (r SnajpagentArchiveRecord) Valid(operation, workspace, slug string) bool {
-	journal := r.Sample.Journal
+	journal := r.LeadCut().Journal
 	communication, composer := r.Sample.CommunicationSHA256, r.Sample.ComposerSHA256
 	validSchema := r.Schema == 1 && communication == "" && composer == "" ||
 		r.Schema == 2 && messageDigestPattern.MatchString(communication) && composer == "" ||
-		r.Schema == 3 && messageDigestPattern.MatchString(composer) && (communication == "" || messageDigestPattern.MatchString(communication))
+		r.Schema == 3 && messageDigestPattern.MatchString(composer) && (communication == "" || messageDigestPattern.MatchString(communication)) ||
+		r.Schema == 4 && (communication == "" || messageDigestPattern.MatchString(communication)) &&
+			(composer == "" || messageDigestPattern.MatchString(composer))
 	if !validSchema || r.OperationID != operation || !snajpagentArchiveRequestID.MatchString(r.Request.RequestID) ||
 		r.Sample.Target.Session.Workspace != workspace || r.Sample.Target.Session.Slug != slug ||
 		!messageDigestPattern.MatchString(r.Sample.Target.Session.Incarnation) ||
-		r.Sample.Target.BindingRevision != 3 || !messageDigestPattern.MatchString(r.Sample.Target.BindingDigest) ||
+		!messageDigestPattern.MatchString(r.Sample.Target.BindingDigest) ||
 		!messageDigestPattern.MatchString(r.Sample.LeadIncarnation) ||
 		!messageDigestPattern.MatchString(r.Sample.ReadySHA256) ||
 		!messageDigestPattern.MatchString(r.Sample.ReceiptID) || !messageDigestPattern.MatchString(r.Sample.ReceiptSHA256) ||
@@ -58,6 +61,13 @@ func (r SnajpagentArchiveRecord) Valid(operation, workspace, slug string) bool {
 		journal.Owner != r.Sample.Owner || journal.Directory.Inode == 0 || journal.Journal.Inode == 0 || journal.Lock.Inode == 0 ||
 		journal.Directory == journal.Journal || journal.Directory == journal.Lock || journal.Journal == journal.Lock ||
 		r.Sample.ControlGroup != r.Sample.Target.Invocation.ControlGroup {
+		return false
+	}
+	if r.Schema == 4 {
+		if r.Cohort == nil || !r.Cohort.valid(r) {
+			return false
+		}
+	} else if r.Cohort != nil || r.Sample.Target.BindingRevision != 3 {
 		return false
 	}
 	worker := r.Sample.Worker
@@ -73,14 +83,18 @@ func (r SnajpagentArchiveRecord) Valid(operation, workspace, slug string) bool {
 	}
 	switch r.Phase {
 	case "sampled", "quiescing":
-		return (r.Phase == "sampled" || communication != "") && r.Request.Generation == 0 && r.Receipt == nil && r.Drained == nil
+		return (r.Phase == "sampled" || communication != "" || r.Cohort != nil) && r.Request.Generation == 0 && r.Receipt == nil && r.Drained == nil
 	case "bound":
-		return r.Request.Generation > 0 && r.Request.Generation <= math.MaxInt64 && r.Receipt == nil && r.Drained == nil
+		return r.Request.Generation > 0 && r.Request.Generation <= math.MaxInt64 && r.Drained == nil &&
+			(r.Receipt == nil || r.Cohort != nil && r.Receipt.Status == sessionview.Prepared && r.Receipt.ScopedFor(r.Request))
 	case "prepared":
 		return r.Request.Generation > 0 && r.Receipt != nil && r.Receipt.Status == sessionview.Prepared &&
 			r.Receipt.ScopedFor(r.Request) && r.Drained == nil
+	case "draining":
+		return r.Cohort != nil && r.Request.Generation > 0 && r.Receipt != nil && r.Receipt.Status == sessionview.Prepared &&
+			r.Receipt.ScopedFor(r.Request) && r.Drained == nil
 	case "rejected":
-		return r.Request.Generation > 0 && r.Receipt != nil && r.Receipt.Status == sessionview.Rejected &&
+		return r.Request.Generation > 0 && r.Receipt != nil && (r.Receipt.Status == sessionview.Rejected || r.Cohort != nil && r.Receipt.Status == sessionview.Prepared) &&
 			r.Receipt.ScopedFor(r.Request) && r.Drained == nil
 	case "drained":
 		return r.Request.Generation > 0 && r.Receipt != nil && r.Receipt.Status == sessionview.Prepared &&
@@ -220,7 +234,7 @@ func (s *Server) openSnajpagentArchivedHistory(ctx context.Context, scope Snajpa
 		}
 		return nil, sessionlaunch.ErrHeld
 	}
-	archived, err := s.openSnajpagentArchivedHistoryLocked(ctx, scope, lock, checkAuthority)
+	archived, err := s.openSnajpagentArchivedHistoryLocked(ctx, scope, transition, lock, checkAuthority)
 	if err != nil {
 		return nil, err
 	}
@@ -230,9 +244,9 @@ func (s *Server) openSnajpagentArchivedHistory(ctx context.Context, scope Snajpa
 	return archived, nil
 }
 
-// The locked opener takes custody of lock, even on refusal.
+// The locked opener borrows transition and takes custody of lock, even on refusal.
 func (s *Server) openSnajpagentArchivedHistoryLocked(ctx context.Context, scope SnajpagentReceiptScope,
-	lock *session.RuntimeLock, checkAuthority func(context.Context) error,
+	transition *os.File, lock *session.RuntimeLock, checkAuthority func(context.Context) error,
 ) (result *snajpagentArchivedHistory, err error) {
 	defer func() {
 		if result == nil {
@@ -272,12 +286,19 @@ func (s *Server) openSnajpagentArchivedHistoryLocked(ctx context.Context, scope 
 		if err != nil || finalizedAt != tracking.FinalizedAt || record.Sample.Target.Session.Incarnation != tracking.Backend.SessionIncarnation {
 			return nil, SnajpagentArchiveRecord{}, "", sessionlaunch.ErrHeld
 		}
-		if err := checkSnajpagentArchiveDeliveries(ctx, scope, record.Sample, func(ctx context.Context) error {
+		check := func(ctx context.Context) error {
 			if !sameSnajpagentHistoryLock(lockFile, currentLock) {
 				return sessionlaunch.ErrHeld
 			}
 			return checkAuthority(ctx)
-		}); err != nil {
+		}
+		if record.Schema == 4 {
+			options := SnajpagentArchivePreflightOptions{Config: s.config, Slug: scope.Slug, OperationID: record.OperationID,
+				ArchivedFrom: record.OperationID, Transition: transition, Runtime: lockFile, Check: check}
+			if err := proveSnajpagentCohortDrain(ctx, options, record, false, true); err != nil {
+				return nil, SnajpagentArchiveRecord{}, "", err
+			}
+		} else if err := checkSnajpagentArchiveDeliveries(ctx, scope, record.Sample, check); err != nil {
 			return nil, SnajpagentArchiveRecord{}, "", err
 		}
 		epoch, err := session.CompletedRemovalHistory(scope.Workspace, scope.Slug, scope.UserStateRoot)

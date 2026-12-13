@@ -9920,11 +9920,13 @@ module DevSession
       origin = manifest['archive_operation_id']
       unless manifest['schema'] == 8 && manifest.dig('creation', 'state') == 'ready' &&
              (tracking == archive_dir(slug)) == !origin.nil? &&
-             @authority_dir && !path_exists?(creation_journal_file(slug)) && !path_exists?(direct_team_state_path(slug)) &&
-             !path_exists?(authority_file(slug))
+             @authority_dir && !path_exists?(creation_journal_file(slug)) && !path_exists?(authority_file(slug))
         raise Error, 'managed snajpagent deletion has no exclusive original owner'
       end
       sample = snajpagent_archive_command('delete-preflight', slug, operation_id, archived_from: origin)
+      unless direct_team_state_present?(slug) == (sample['schema'] == 4)
+        raise Error, 'managed snajpagent deletion has no exclusive original owner'
+      end
       receipt_id = sample.dig('sample', 'receipt_id')
       receipt_digest = sample.dig('sample', 'receipt_sha256')
       receipt_path, = WorkspaceSessionBackends.creation_paths(@workspace_state_root, workspace, slug)
@@ -9945,9 +9947,10 @@ module DevSession
       paths = snajpagent_removal_paths(slug, capture)
       required = %w[binding creation continuation input]
       required << 'archive' if origin
+      required << 'roster' if sample['schema'] == 4
       capture['snajpagent_selectors'] = paths.filter_map do |name, path|
         if path_exists?(path)
-          [name, snajpagent_removal_file_digest(path)]
+          [name, name == 'roster' ? snajpagent_removal_roster_digest(path) : snajpagent_removal_file_digest(path)]
         elsif required.include?(name)
           raise Error, 'managed snajpagent deletion is missing original custody'
         end
@@ -9979,6 +9982,7 @@ module DevSession
         'stop' => File.join(@workspace_state_root, 'snajpagent-stop', key, slug, Digest::SHA256.hexdigest("#{incarnation}/#{lead}") + '.json')
       }
       paths['archive'] = File.join(@workspace_state_root, 'archived-worktrees', key, slug, origin, 'lifecycle.json') if origin
+      paths['roster'] = direct_team_state_path(slug) if removal.dig('snajpagent', 'schema') == 4
       if preparation
         paths['preparation'] = File.join(portal, 'session-preparations', "#{preparation}.json")
         paths['mapping'] = File.join(portal, 'session-preparation-mappings', "#{preparation}.json")
@@ -10001,6 +10005,8 @@ module DevSession
              WorkspaceSessionBackends.hex?(tracking['manifest_sha256']) &&
              selectors.is_a?(Hash) && (%w[binding creation continuation input] - selectors.keys).empty? &&
              selectors.key?('archive') == !origin.nil? && !(selectors.key?('preparation') && selectors.key?('mapping')) &&
+             selectors.key?('roster') == (record['schema'] == 4) &&
+             selectors['roster'] == snajpagent_removal_roster_expected(record, terminal: !origin.nil?) &&
              (selectors.keys - snajpagent_removal_paths(slug, removal).keys).empty? &&
              selectors.values.all? { |digest| WorkspaceSessionBackends.hex?(digest) } &&
              selectors['creation'] == record.dig('sample', 'receipt_sha256')
@@ -10026,6 +10032,22 @@ module DevSession
       Digest::SHA256.file(path).hexdigest
     end
 
+    def snajpagent_removal_roster_expected(record, terminal:)
+      return nil unless record['schema'] == 4
+
+      cohort = record.fetch('cohort')
+      terminal && cohort['final'] ? cohort.fetch('final').fetch('roster_sha256') : cohort.fetch('roster_sha256')
+    end
+
+    def snajpagent_removal_roster_digest(path)
+      reject_symlink_components!(File.dirname(path), 'managed snajpagent roster directory')
+      WorkspaceSessionBackends.read!(path, maximum: 256 * 1024)
+      raw = read_bounded_file(path, 'managed snajpagent roster', max_size: 256 * 1024)
+      raise Error, 'managed snajpagent selector changed during deletion' unless raw.end_with?("\n")
+
+      Digest::SHA256.hexdigest(raw.byteslice(0, raw.bytesize - 1))
+    end
+
     def verify_completed_snajpagent_removal!(slug, removal)
       validate_snajpagent_removal!(slug, removal)
       recovery = validate_removal_recovery!(slug, removal)
@@ -10033,7 +10055,12 @@ module DevSession
       directory = File.join(recovery, 'snajpagent-selectors')
       WorkspaceSessionBackends.private_directory!(directory)
       removal.fetch('snajpagent_selectors').each do |name, digest|
-        unless snajpagent_removal_file_digest(File.join(directory, name + '.json')) == digest
+        path = File.join(directory, name + '.json')
+        if name == 'roster'
+          digest = snajpagent_removal_roster_expected(removal.fetch('snajpagent'), terminal: true)
+        end
+        actual = name == 'roster' ? snajpagent_removal_roster_digest(path) : snajpagent_removal_file_digest(path)
+        unless actual == digest
           raise Error, 'managed snajpagent retirement evidence changed'
         end
       end
@@ -10073,10 +10100,22 @@ module DevSession
           raise Error, 'unexpected managed snajpagent selector' if have_source || have_target
           next
         end
-        unless (have_source != have_target) && (move || have_source) &&
-               snajpagent_removal_file_digest(have_source ? source : target) == digest
+        unless (have_source != have_target) && (move || have_source)
           raise Error, 'managed snajpagent selector changed during deletion'
         end
+        path = have_source ? source : target
+        if name == 'roster'
+          record = removal.fetch('snajpagent')
+          terminal = record['phase'] == 'drained'
+          digest = snajpagent_removal_roster_expected(record, terminal:)
+          actual = snajpagent_removal_roster_digest(path)
+          # The installed continuation proves the exact closing/revoked CAS
+          # if it advanced between the captured sample and this retry.
+          next if !terminal && !move && record.dig('cohort', 'irc') && actual != digest
+        else
+          actual = snajpagent_removal_file_digest(path)
+        end
+        raise Error, 'managed snajpagent selector changed during deletion' unless actual == digest
         [source, target] if have_source
       end
       return unless move
@@ -10179,24 +10218,31 @@ module DevSession
     end
 
     def snajpagent_archive_record?(record, operation_id:)
-      return false unless record.is_a?(Hash) && %w[sampled quiescing bound prepared rejected drained].include?(record['phase'])
+      return false unless record.is_a?(Hash) && %w[sampled quiescing bound prepared draining rejected drained].include?(record['phase'])
 
       keys = %w[operation_id phase prepare sample schema]
-      keys << 'receipt' if %w[prepared rejected drained].include?(record['phase'])
+      keys << 'receipt' if %w[prepared draining rejected drained].include?(record['phase'])
       keys << 'drained' if record['phase'] == 'drained'
       generation = record.dig('prepare', 'Generation')
       schema = record['schema']
       sample = record['sample']
       return false unless schema.is_a?(Integer) && sample.is_a?(Hash)
+      if schema == 4
+        keys << 'cohort'
+        keys << 'receipt' if record['phase'] == 'bound' && record.key?('receipt')
+      end
 
       communication = !sample.key?('communication_sha256') || WorkspaceSessionBackends.hex?(sample['communication_sha256'])
       valid_version = case schema
                       when 1 then !sample.key?('communication_sha256') && !sample.key?('composer_sha256')
                       when 2 then sample.key?('communication_sha256') && communication && !sample.key?('composer_sha256')
                       when 3 then communication && WorkspaceSessionBackends.hex?(sample['composer_sha256'])
+                      when 4 then communication && (!sample.key?('composer_sha256') || WorkspaceSessionBackends.hex?(sample['composer_sha256'])) &&
+                                  record['cohort'].is_a?(Hash)
                       else false
                       end
-      return false if record['phase'] == 'quiescing' && !sample.key?('communication_sha256')
+      return false if schema != 4 && (record['phase'] == 'draining' ||
+        (record['phase'] == 'quiescing' && !sample.key?('communication_sha256')))
       record.keys.sort == keys.sort && valid_version && record['operation_id'] == operation_id &&
         record['sample'].is_a?(Hash) && record['prepare'].is_a?(Hash) && generation.is_a?(Integer) &&
         (%w[sampled quiescing].include?(record['phase']) ? generation.zero? : generation.positive?) &&

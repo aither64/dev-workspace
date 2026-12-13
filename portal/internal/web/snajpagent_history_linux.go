@@ -1272,7 +1272,7 @@ func (s *Server) withSnajpagentWorkLinks(w http.ResponseWriter, req *http.Reques
 			continue
 		}
 		if archived {
-			cold, err := s.openSnajpagentArchivedHistoryLocked(candidates, scope, lock, checkAuthority)
+			cold, err := s.openSnajpagentArchivedHistoryLocked(candidates, scope, transition, lock, checkAuthority)
 			if err == nil {
 				admitted = append(admitted, candidate{slug, cold.recheck, cold.release})
 			}
@@ -2312,7 +2312,7 @@ func (s *Server) resolveSnajpagentArchivedHistory(ctx context.Context, scope Sna
 	id := backend.Identity{BackendID: string(ref.Backend), ScopeKey: grant.scope, ConversationID: ref.NativeID,
 		Directory: filepath.Join(scope.Workspace, "work", scope.Slug), Generation: archived.audience.handle.Generation}
 	admission := history.StoppedProtectedAdmission{Conversation: ref, Identity: id,
-		Journal: archived.record.Sample.Journal, PolicyRevision: grant.policyRevision,
+		Journal: archived.record.LeadCut().Journal, PolicyRevision: grant.policyRevision,
 		InitialSequence: archived.record.Sample.InitialSequence, InitialID: archived.record.Sample.InitialRequestID}
 	reader, err = grant.helpers.OpenStoppedProtectedReader(ctx, admission, runtime.key,
 		func(ctx context.Context, supplied history.StoppedProtectedAdmission) error {

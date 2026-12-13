@@ -28,6 +28,7 @@ func TestSnajpagentManagedResumeCutBindsPreparedCoverage(t *testing.T) {
 		Journal: ownerlaunch.StoppedJournalSnapshot{JournalSnapshot: ownerlaunch.JournalSnapshot{
 			Directory: ownerlaunch.JournalFileID{Device: 1, Inode: 2},
 			Journal:   ownerlaunch.JournalFileID{Device: 5, Inode: 6},
+			Sequence:  watermark.Sequence, End: watermark.End, SHA256: watermark.SHA256,
 		}, Lock: ownerlaunch.JournalFileID{Device: 3, Inode: 4}},
 	}, Request: request}
 	proof := sessionview.PrepareShutdownProof{Watermark: watermark, DirectCovered: true,
@@ -54,6 +55,7 @@ func TestSnajpagentManagedResumeCutBindsPreparedCoverage(t *testing.T) {
 		func(p *sessionview.PrepareShutdownProof) { p.InitialSequence++ },
 		func(p *sessionview.PrepareShutdownProof) { p.InitialRequestID = strings.Repeat("9", 32) },
 		func(p *sessionview.PrepareShutdownProof) { p.AuthRevision = "" },
+		func(p *sessionview.PrepareShutdownProof) { p.Watermark.End++ },
 	} {
 		changed := record
 		receipt := *record.Receipt

@@ -63,13 +63,13 @@ func (p archiveCommunicationPlan) settledAt(sequence uint64) bool {
 }
 
 func readArchiveCommunication(ctx context.Context, store *inputdelivery.ManagedStore, cut communication.SnajpagentLifecycle,
-	ref agentbackend.ConversationRef, lead sessionlaunch.LeadCustody,
+	ref agentbackend.ConversationRef, lead sessionlaunch.LeadCustody, bindingThrough uint64,
 ) (archiveCommunicationPlan, error) {
 	plan := archiveCommunicationPlan{cut: cut}
 	seen := make(map[string]bool)
 	err := store.ReadCommunication(ctx, ref.Session, func(row inputdelivery.ManagedAttempt) bool {
 		original, exists := cut.Incoming[row.Key.ExternalID]
-		if !exists || seen[row.Key.ExternalID] || !archiveCommunicationMatches(row, original, ref, lead) {
+		if !exists || seen[row.Key.ExternalID] || !archiveCommunicationMatches(row, original, ref, lead, bindingThrough) {
 			return false
 		}
 		seen[row.Key.ExternalID] = true
@@ -88,13 +88,13 @@ func readArchiveCommunication(ctx context.Context, store *inputdelivery.ManagedS
 }
 
 func archiveCommunicationMatches(row inputdelivery.ManagedAttempt, original communication.SnajpagentLifecycleInput,
-	ref agentbackend.ConversationRef, lead sessionlaunch.LeadCustody,
+	ref agentbackend.ConversationRef, lead sessionlaunch.LeadCustody, bindingThrough uint64,
 ) bool {
 	claim, intent, record := row.Claim, row.Intent, original.Record
 	if claim == nil || row.Key.Conversation != ref.NativeID || row.Key.Member != "lead" || claim.SessionID != lead.Owner.SessionID ||
 		claim.InstanceID != lead.Owner.InstanceID || claim.RequestID == lead.Input.RequestID ||
 		claim.RequestID != inputdelivery.Digest([]string{"snajpagent-communication", original.Selection, record.ID})[:32] ||
-		intent.Caller != record.From.Slug() || intent.Incarnation != ref.Incarnation || intent.BindingRevision != lead.Binding.Revision ||
+		intent.Caller != record.From.Slug() || intent.Incarnation != ref.Incarnation || intent.BindingRevision < lead.Binding.Revision || intent.BindingRevision > bindingThrough ||
 		intent.Selection != original.Selection || intent.Wire != original.Envelope || intent.TextSHA256 != inputdelivery.ManagedTextSHA256(original.Envelope) ||
 		row.Retired && row.InputIssued {
 		return false

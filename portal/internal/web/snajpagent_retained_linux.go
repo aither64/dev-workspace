@@ -146,15 +146,19 @@ func openSnajpagentLeadCustody(ctx context.Context, scope SnajpagentReceiptScope
 	controller := sessionlaunch.Controller{Bindings: session.BackendBindingStore{Root: scope.UserStateRoot, Workspace: scope.Workspace}}
 	open := controller.OpenLead
 	inputBinding := expectedBinding
-	if original {
-		open = controller.OpenOriginalLead
-	} else if verifyTeam != nil {
+	if verifyTeam != nil {
+		openTeam := controller.OpenTeamLead
+		if original {
+			openTeam = controller.OpenOriginalTeamLead
+		}
 		open = func(ctx context.Context, accepted sessionlaunch.CreationRef, current session.BackendBinding, admit sessionlaunch.ReadAdmission) (sessionlaunch.LeadCustody, error) {
-			return controller.OpenTeamLead(ctx, accepted, current, admit, func(ctx context.Context, original, full session.BackendBinding) error {
+			return openTeam(ctx, accepted, current, admit, func(ctx context.Context, original, full session.BackendBinding) error {
 				inputBinding = original
 				return verifyTeam(ctx, original, full)
 			})
 		}
+	} else if original {
+		open = controller.OpenOriginalLead
 	}
 	custody, err := open(ctx, retained.facts.Creation, expectedBinding, func(ctx context.Context, _ sessionlaunch.CreationRef) error {
 		return recheckSnajpagentReceiptAdmission(ctx, scope, admit, retained.admission)

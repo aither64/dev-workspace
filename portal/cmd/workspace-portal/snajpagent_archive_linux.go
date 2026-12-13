@@ -124,6 +124,17 @@ func writeSnajpagentShutdownSample(options snajpagentArchiveOptions) error {
 		}
 		return json.NewEncoder(os.Stdout).Encode(record)
 	}
+	binding, err := (session.BackendBindingStore{Root: options.stateRoot, Workspace: options.workspace}).LoadRetained(options.slug)
+	if err != nil {
+		return errSnajpagentArchive
+	}
+	if binding.Revision > 3 {
+		record, err := portalweb.SampleSnajpagentArchiveCohort(scope.ctx, scope.preflightOptions(nil))
+		if err != nil || scope.check(scope.ctx) != nil {
+			return errSnajpagentArchive
+		}
+		return json.NewEncoder(os.Stdout).Encode(record)
+	}
 	sample, err := scope.preflight(nil)
 	if err != nil {
 		return err
