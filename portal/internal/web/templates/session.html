@@ -54,6 +54,7 @@
           {{if .ProtectedPaging}}<div id="history-controls" class="history-controls" hidden><button id="load-older" type="button" class="quiet" hidden>Load older</button><button id="repair-history" type="button" class="quiet" hidden>Retry history</button></div>{{end}}
           <div id="transcript" class="transcript"><div id="transcript-entries" role="log" aria-label="Conversation"><p class="empty">Loading conversation…</p></div></div>
         </div>
+        {{if .ProtectedPlan}}{{template "session-plan-actions" .}}{{end}}
         {{if .ProtectedComposer}}
         <details id="queue-panel" class="queue-panel">
           <summary>Queued messages</summary>
@@ -114,6 +115,7 @@
       {{end}}
     </main>
   </div>
+  {{if .ProtectedPlanGateway}}{{template "session-plan-dialog" .}}{{end}}
   {{else}}
   <div class="workspace-shell">
   <aside class="workspace-sidebar">
@@ -296,10 +298,7 @@
         <div id="codex-work" class="codex-work" aria-live="polite" hidden><span class="monitor-activity"><span id="codex-work-label">Working</span><span data-monitor-indicator class="monitor-indicator" hidden></span></span><span id="codex-work-counts"></span><time id="codex-work-elapsed"></time></div>
         <button id="new-output" type="button" class="new-output" hidden>New output ↓</button>
         {{if .ConversationInteractive}}
-        <section id="plan-actions" class="plan-actions" hidden>
-          <div class="plan-action-copy"><strong>Ready to implement this plan?</strong><p id="plan-help">Continue here or start a clean session with the exact plan.</p><p id="plan-status" role="status" hidden></p></div>
-          <div class="approval-actions"><button id="plan-implement-same" type="button">Implement here</button><button id="plan-implement-new" type="button" class="quiet">New session…</button><button id="plan-keep-planning" type="button" class="quiet">Keep planning</button></div>
-        </section>
+        {{template "session-plan-actions" .}}
         {{end}}
         </div>
         {{if and .ConversationReady (not .PendingLifecycle)}}
@@ -363,32 +362,7 @@
   </main>
   </div>
   {{template "session-fork-dialog" .}}
-  {{if .Session.Interactive}}
-  <dialog id="plan-session-dialog">
-    <form id="plan-session-form" class="stack">
-      <div><p class="eyebrow">Approved plan</p><h2>Implement in a new session</h2><p class="muted">The new conversation starts with the exact plan.</p></div>
-      <input type="hidden" name="creationDate" value="{{.CreationDate}}">
-      <label data-creation-provider-label>Provider<select name="provider" data-creation-provider disabled><option value="">Loading providers…</option></select></label>
-      <p class="muted" data-creation-provider-help></p>
-      <label class="checkbox"><input type="checkbox" name="sensitive" value="true"{{if .Session.Sensitive}} checked disabled{{end}}> Sensitive session (records stay local)</label>
-      <label class="checkbox"><input name="browserNotificationsEnabled" type="checkbox" checked> Browser notifications for this session</label>
-      {{if .CodexAutomaticGoalsSupported}}<div data-automatic-goals><label class="checkbox"><input name="automaticGoals" type="checkbox" checked> Manage goals automatically</label><p class="muted">Let the lead create and update a goal for work you request in chat.</p></div>{{end}}
-      <label>Short name<input name="name" required maxlength="48" pattern="[A-Za-z0-9][A-Za-z0-9_\-]*" placeholder="implement-feature"></label>
-      {{if .AgentTeams.Managed}}
-      <input type="hidden" name="catalogDigest" value="{{.AgentTeams.CatalogDigest}}">
-      <label>Starting team<select name="team" data-team-select required>{{range .AgentTeams.Teams}}<option value="{{.Name}}"{{if eq .Name $.AgentTeams.DefaultTeam}} selected{{end}} title="{{.Description}}" data-description="{{.Description}}" data-roles="{{.RoleSummary}}" data-lead-model="{{.LeadModel}}" data-lead-effort="{{.LeadEffort}}" data-pi-lead-model="{{.PiLeadModel}}" data-pi-lead-effort="{{.PiLeadEffort}}">{{.Label}} ({{.MemberCount}}): {{.RoleSummary}}</option>{{end}}</select></label>
-      <p class="muted" data-team-description></p>
-      <p class="notice warning" data-team-catalog-changed role="status" aria-live="polite" hidden>Available teams changed since you saved this draft. Check the team and lead settings before creating the session.</p>
-      <label data-team-catalog-acknowledgement hidden><input type="checkbox" data-team-catalog-acknowledge> I checked the current team and lead settings.</label>
-      <div class="field-grid"><label>Lead model<select name="model" data-model-select required><option value="">Loading models…</option></select></label><label>Lead reasoning effort<select name="effort" data-effort-select required><option value="">Loading efforts…</option></select></label></div>
-      {{else}}
-      <div class="field-grid"><label>Lead model<select name="model" data-model-select required><option value="">Loading models…</option></select></label><label>Lead reasoning<select name="effort" data-effort-select required><option value="">Loading efforts…</option></select></label></div>
-      {{end}}
-      <p id="plan-session-progress" class="operation-progress" role="status" aria-live="polite" hidden></p>
-      <div class="dialog-actions"><button type="button" class="quiet" data-dialog-close>Cancel</button><button type="submit">Create session</button></div>
-    </form>
-  </dialog>
-  {{end}}
+  {{if .Session.Interactive}}{{template "session-plan-dialog" .}}{{end}}
   <dialog id="chat-image-dialog" aria-label="Expand image">
     <div class="message-image-actions">
       <a class="button-link icon-button" title="Download image" aria-label="Download image" download><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5"/></svg></a>
@@ -697,4 +671,40 @@
           <div data-monitor-current class="table-scroll" hidden></div>
           <details data-monitor-history hidden><summary data-monitor-history-label>Completed monitors</summary><div data-monitor-completed class="table-scroll"></div></details>
         </section>
+{{end}}
+
+{{define "session-plan-actions"}}
+<section id="plan-actions" class="plan-actions" hidden>
+          <div class="plan-action-copy"{{if .ProtectedLead}} id="plan-review" hidden{{end}}><strong>Ready to implement this plan?</strong><p id="plan-help">Continue here or start a clean session with the exact plan.</p><p id="plan-status" role="status" hidden></p></div>
+          {{if .ProtectedLead}}<button id="plan-select" class="quiet" type="button">Use latest answer as plan</button>{{end}}
+          <div class="approval-actions"{{if .ProtectedLead}} id="plan-approved-actions" hidden{{end}}><button id="plan-implement-same" type="button">Implement here</button><button id="plan-implement-new" type="button" class="quiet"{{if .ProtectedLead}} hidden{{end}}>New session…</button><button id="plan-keep-planning" type="button" class="quiet">Keep planning</button></div>
+        </section>
+{{end}}
+
+{{define "session-plan-dialog"}}
+  <dialog id="plan-session-dialog">
+    <form id="plan-session-form" class="stack"{{if .ProtectedLead}} data-plan-gateway="{{.ProtectedPlanGateway}}"{{end}}>
+      <div><p class="eyebrow">Approved plan</p><h2>Implement in a new session</h2><p class="muted">The new conversation starts with the exact plan.</p></div>
+      {{if .ProtectedLead}}<pre id="plan-session-source" class="creation-request"></pre>{{end}}
+      <input type="hidden" name="creationDate" value="{{.CreationDate}}">
+      <label data-creation-provider-label>Provider<select name="provider" data-creation-provider disabled>{{if .ProtectedLead}}<option value="{{.ProtectedPlanGateway}}">{{.ProtectedPlanGateway}}</option>{{else}}<option value="">Loading providers…</option>{{end}}</select></label>
+      <p class="muted" data-creation-provider-help></p>
+      <label class="checkbox"><input type="checkbox" name="sensitive" value="true"{{if .Session.Sensitive}} checked disabled{{end}}> Sensitive session (records stay local)</label>
+      <label class="checkbox"><input name="browserNotificationsEnabled" type="checkbox" checked> Browser notifications for this session</label>
+      {{if .CodexAutomaticGoalsSupported}}<div data-automatic-goals><label class="checkbox"><input name="automaticGoals" type="checkbox" checked> Manage goals automatically</label><p class="muted">Let the lead create and update a goal for work you request in chat.</p></div>{{end}}
+      <label>Short name<input name="name" required maxlength="48" pattern="[A-Za-z0-9][A-Za-z0-9_\-]*" placeholder="implement-feature"></label>
+      {{if and .AgentTeams .AgentTeams.Managed}}
+      <input type="hidden" name="catalogDigest" value="{{.AgentTeams.CatalogDigest}}">
+      <label>Starting team<select name="team" data-team-select required>{{range .AgentTeams.Teams}}<option value="{{.Name}}"{{if eq .Name $.AgentTeams.DefaultTeam}} selected{{end}} title="{{.Description}}" data-description="{{.Description}}" data-roles="{{.RoleSummary}}" data-lead-model="{{.LeadModel}}" data-lead-effort="{{.LeadEffort}}" data-pi-lead-model="{{.PiLeadModel}}" data-pi-lead-effort="{{.PiLeadEffort}}">{{.Label}} ({{.MemberCount}}): {{.RoleSummary}}</option>{{end}}</select></label>
+      <p class="muted" data-team-description></p>
+      <p class="notice warning" data-team-catalog-changed role="status" aria-live="polite" hidden>Available teams changed since you saved this draft. Check the team and lead settings before creating the session.</p>
+      <label data-team-catalog-acknowledgement hidden><input type="checkbox" data-team-catalog-acknowledge> I checked the current team and lead settings.</label>
+      <div class="field-grid"><label>Lead model<select name="model" data-model-select required><option value="">Loading models…</option></select></label><label>Lead reasoning effort<select name="effort" data-effort-select required><option value="">Loading efforts…</option></select></label></div>
+      {{else}}
+      <div class="field-grid"><label>Lead model<select name="model" data-model-select required><option value="">Loading models…</option></select></label><label>Lead reasoning<select name="effort" data-effort-select required><option value="">Loading efforts…</option></select></label></div>
+      {{end}}
+      <p id="plan-session-progress" class="operation-progress" role="status" aria-live="polite" hidden></p>
+      <div class="dialog-actions"><button type="button" class="quiet" data-dialog-close>Cancel</button><button type="submit">Create session</button></div>
+    </form>
+  </dialog>
 {{end}}

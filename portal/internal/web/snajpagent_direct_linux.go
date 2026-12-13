@@ -79,6 +79,7 @@ type snajpagentDirectIssue struct {
 	RequestID       string
 	host            snajpagentHistoryHost
 	action          func(context.Context, snajpagentDirectIntent) error
+	plan            func(context.Context, *snajpagentDirectIntent) error
 	selection       func(context.Context, snajpagentDirectIntent, ownerlaunch.JournalSnapshot, sessionview.State) error
 	native          snajpagentDirectNative
 	stop            stop.Settled
@@ -483,6 +484,9 @@ func (op *snajpagentWebDirect) checkAction(ctx context.Context) error {
 	if admit == nil || op.server.installedTeams == nil || op.server.installedTeams.Managed && !op.lead.teamHeld {
 		return sessionlaunch.ErrHeld
 	}
+	if _, plan := ctx.Value(snajpagentPlanRequestKey{}).(implementPlanRequest); plan && op.server.checkSnajpagentPlan(ctx, "same") != nil {
+		return sessionlaunch.ErrHeld
+	}
 	return admit(ctx, op.grant.audience.receipt, op.lead.custody, op.lead.selection)
 }
 
@@ -504,7 +508,12 @@ func (op *snajpagentWebDirect) Send(ctx context.Context, identity backend.Identi
 
 func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identity, request backend.SendRequest, files *snajpagentDirectFiles) (backend.SendResult, error) {
 	held := backend.SendResult{Outcome: backend.Unknown}
-	if !op.held || identity != op.identity || request.Delivery != "" || request.ActionContext != "" ||
+	plan, isPlan := ctx.Value(snajpagentPlanRequestKey{}).(implementPlanRequest)
+	if isPlan && (files != nil || op.prepared != nil || request.Message != snajpagentImplementPlanText ||
+		request.ActionContext != "plan:"+plan.PlanTurnID+":"+plan.PlanSHA256) {
+		return held, sessionlaunch.ErrHeld
+	}
+	if !op.held || identity != op.identity || request.Delivery != "" || (!isPlan && request.ActionContext != "") ||
 		(request.Message == "" && files == nil) || len(request.Message) > session.MaxMessageBytes {
 		return held, sessionlaunch.ErrHeld
 	}
@@ -518,6 +527,14 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 	lead := op.lead.custody
 	services := op.runtime.services.protected
 	read := op.readAdmission
+	if isPlan {
+		read = func(ctx context.Context, scope SnajpagentReceiptScope) (SnajpagentReceiptAdmission, error) {
+			if err := op.server.checkSnajpagentPlan(ctx, "recover"); err != nil {
+				return SnajpagentReceiptAdmission{}, err
+			}
+			return op.readAdmission(ctx, scope)
+		}
+	}
 	var caption string
 	var private *sessionview.PrivateInput
 	if files != nil {
@@ -554,6 +571,9 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 				if op.server.checkSnajpagentEffectiveGoalPolicy(ctx, op.lead, state) != nil {
 					return errSnajpagentDirectSelection
 				}
+				if isPlan {
+					return ctx.Err()
+				}
 				pinned := snajpagentPinnedHistory{
 					snapshot: snapshot, bound: history.Watermark{Sequence: snapshot.Sequence, End: snapshot.End, SHA256: snapshot.SHA256},
 				}
@@ -572,6 +592,18 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 				return ctx.Err()
 			},
 		}
+		if isPlan {
+			issue.plan = func(ctx context.Context, intent *snajpagentDirectIntent) error {
+				proposal, err := op.server.captureSnajpagentPlan(ctx, op.grant, op.lead)
+				proposal.stopOperation = issue.stop.OperationID
+				if err != nil || !messageDigestPattern.MatchString(proposal.revision) ||
+					!proposal.matches(op.runtime.key, op.grant, op.lead, plan, intent.Selection) {
+					return errSnajpagentDirectSelection
+				}
+				intent.Frontier, intent.ProtectedDirectRevision = sessionview.DirectWatermark(proposal.bound), proposal.revision
+				return nil
+			}
+		}
 		if op.prepared != nil && private != nil {
 			issue.files = func(ctx context.Context) (*uploads.UploadClaimProof, error) {
 				return op.server.uploadStore.VerifySendClaim(ctx, op.prepared.claim)
@@ -580,7 +612,7 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 	}
 	result, err := op.server.deliverSnajpagentDirect(ctx, snajpagentDirectIntent{
 		Recipient: op.grant.audience.handle.Conversation,
-		BrowserID: request.ClientUserMessageID, Text: request.Message, Selection: op.selection, Files: files, Caption: caption, PrivateInput: private,
+		BrowserID: request.ClientUserMessageID, Text: request.Message, Selection: op.selection, PlanContext: request.ActionContext, Files: files, Caption: caption, PrivateInput: private,
 	}, snajpagentDirectAccess{
 		Transition: op.transition, Read: read, Owner: lead.Owner, store: op.store,
 		Provision: inputdelivery.ManagedProvisionScope{
@@ -619,7 +651,15 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 	if sentFresh && (op.checkAction(ctx) != nil || files != nil && op.checkUpload(ctx) != nil) {
 		return held, sessionlaunch.ErrHeld
 	}
-	return op.publishSend(ctx, result, busy)
+	if isPlan {
+		op.transport.checkPublication = func(ctx context.Context) error {
+			if err := op.server.checkSnajpagentPlan(ctx, plan.Action); err != nil {
+				return err
+			}
+			return op.recheckLocked(ctx)
+		}
+	}
+	return op.publishSend(ctx, result, busy && !isPlan)
 }
 
 func (op *snajpagentWebDirect) publishSend(ctx context.Context, result backend.SendResult, busy bool) (backend.SendResult, error) {

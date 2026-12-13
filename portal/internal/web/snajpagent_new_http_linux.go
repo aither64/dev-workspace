@@ -407,7 +407,8 @@ func (s *Server) managedPreparationStatus(ctx context.Context, transition *os.Fi
 				canRetry = snajpagentReadyTrackingPending(record.managedReceipt(), progress, issuance)
 			} else {
 				root, rootErr := os.Readlink(spec.PackageRoot)
-				canRetry = issuance != nil || (s.snajpagentWebCapability() != nil && rootErr == nil && root == spec.Descriptor.AppStorePath)
+				canRetry = issuance != nil || record.Snapshot.Input.Plan == nil &&
+					(s.snajpagentWebCapability() != nil && rootErr == nil && root == spec.Descriptor.AppStorePath)
 			}
 		}
 	}

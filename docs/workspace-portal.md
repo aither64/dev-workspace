@@ -1025,6 +1025,13 @@ The portal keeps the grant and journal pinned until it flushes the
 HTTP/1.x response. A successful flush confirms a write to the local
 connection. It cannot confirm delivery to the browser.
 
+When plan approval is available, choose **Use latest answer as plan** to
+review the latest verified final answer. To start work in the current session,
+choose **Implement here**. To start in a new session, choose **New session…**,
+review the details and select **Create session**. A newer final answer clears
+your selection, even if the wording is identical. If the portal cannot confirm
+the request, use **Check delivery** to look up that same attempt.
+
 ## Session goals
 
 Supported lead conversations show one goal row above the composer. Long objectives

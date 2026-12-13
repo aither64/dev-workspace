@@ -98,6 +98,7 @@ type managedNewHandoffOptions struct {
 	retryID   string
 	accept    func(sessionPreparation, *snajpagentProvisionGrant) error
 	discovery *managedNewDiscovery
+	plan      *snajpagentPlanHandoff
 }
 
 var errManagedNewNeedsDiscovery = errors.New("managed New requires model discovery")
@@ -172,7 +173,15 @@ func (s *Server) handoffManagedNewLocked(ctx context.Context, transition *os.Fil
 			grant.handoffMu.Unlock()
 		}
 	}
-	if winner == nil {
+	var verifyPlan func(context.Context) error
+	if winner == nil && options.plan != nil {
+		var release func()
+		verifyPlan, release, err = s.lockSnajpagentPlanHandoff(ctx, transition, slug, *options.plan)
+		if err != nil {
+			return zero, nil, err
+		}
+		defer release()
+	} else if winner == nil {
 		creation, err := session.LockCreation(s.config.AuthorityDir, slug)
 		if err != nil {
 			return zero, nil, err
@@ -240,7 +249,7 @@ func (s *Server) handoffManagedNewLocked(ctx context.Context, transition *os.Fil
 			RequestID: id, InputDigest: digest, Attempt: 1, State: "running", Phase: "reserving", StartedAt: now, UpdatedAt: now,
 			Base: input.CustomName, NamingOutcome: "custom", Slug: slug, Snapshot: &preparationSnapshot{Input: input, Goal: wire},
 			Managed: &managedNewReservation{WorkspaceName: s.config.WorkspaceName, Package: app, HostStateRoot: state},
-		}, runtime, options.discovery)
+		}, runtime, options.discovery, verifyPlan)
 	}
 	if err != nil {
 		return zero, nil, err
@@ -302,6 +311,9 @@ func (s *Server) handoffManagedNewLocked(ctx context.Context, transition *os.Fil
 	}
 	if options.retryID != "" && progress.Phase == sessionlaunch.Ready && !snajpagentReadyTrackingPending(receipt, progress, issuance) {
 		return record, nil, sessionlaunch.ErrConflict
+	}
+	if options.retryID != "" && receipt.Request.Plan != nil && issuance == nil && progress.Phase != sessionlaunch.Ready {
+		return record, nil, sessionlaunch.ErrHeld
 	}
 	if options.checkRead != nil {
 		if err := options.checkRead(ctx, transition); err != nil {
@@ -425,8 +437,11 @@ func (s *Server) readManagedPreparation(id string) (sessionPreparation, error) {
 	return record, nil
 }
 
-func (s *Server) publishManagedNewLocked(ctx context.Context, transition *os.File, record sessionPreparation, runtime snajpagentNewRuntime, discovery *managedNewDiscovery) (sessionPreparation, *snajpagentProvisionGrant, error) {
+func (s *Server) publishManagedNewLocked(ctx context.Context, transition *os.File, record sessionPreparation, runtime snajpagentNewRuntime, discovery *managedNewDiscovery, verifyPlan func(context.Context) error) (sessionPreparation, *snajpagentProvisionGrant, error) {
 	var zero sessionPreparation
+	if record.Snapshot.Input.Plan != nil && verifyPlan == nil {
+		return zero, nil, sessionlaunch.ErrHeld
+	}
 	id, slug := record.RequestID, record.Slug
 	pending, err := s.scanCreationReservations(ctx)
 	if err != nil {
@@ -528,6 +543,11 @@ func (s *Server) publishManagedNewLocked(ctx context.Context, transition *os.Fil
 	if err := s.requireSnajpagentNewAction(ctx, receipt, runtime.managedPolicy, admit); err != nil {
 		return zero, nil, err
 	}
+	if verifyPlan != nil {
+		if err := verifyPlan(ctx); err != nil {
+			return zero, nil, err
+		}
+	}
 	if err := s.publishManagedPreparationWithFiles(ctx, record, false, func() error {
 		if len(receipt.Request.InitialInput.AttachmentIDs) == 0 {
 			return nil
@@ -548,6 +568,12 @@ func (s *Server) publishManagedNewLocked(ctx context.Context, transition *os.Fil
 	}
 	if err := s.requireSnajpagentNewAction(ctx, receipt, runtime.managedPolicy, admit); err != nil {
 		return record, nil, err
+	}
+	if verifyPlan != nil {
+		history := s.snajpagentHistoryIssuer()
+		if history == nil || s.checkSnajpagentPlan(ctx, "new") != nil || history.currentHistoryGrant(ctx) == nil {
+			return record, nil, sessionlaunch.ErrHeld
+		}
 	}
 	frozen, err := receipt.encode()
 	if err != nil {

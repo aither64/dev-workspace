@@ -309,6 +309,8 @@ type pageData struct {
 	ProtectedPaging              bool
 	ProtectedTurns               bool
 	ProtectedComposer            bool
+	ProtectedPlan                bool
+	ProtectedPlanGateway         string
 	ProtectedStop                bool
 	ProtectedActivity            bool
 	ProtectedDirectKey           string

@@ -1693,6 +1693,9 @@ func (s *Server) earlyCreationRequest(w http.ResponseWriter, r *http.Request, pa
 		return false
 	}
 	if parts[1] == "implement-plan" {
+		if s.snajpagentImplementPlan(w, r, parts[0]) {
+			return true
+		}
 		r.Body = http.MaxBytesReader(w, r.Body, session.MaxFormRequestBodyBytes)
 		var payload json.RawMessage
 		if !s.decodeJSON(w, r, &payload) {

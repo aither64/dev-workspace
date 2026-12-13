@@ -5,6 +5,7 @@
   const protectedStopFrontier = Symbol("protectedStopFrontier");
   const protectedComposerFrontiers = Symbol("protectedComposerFrontiers");
   const protectedControllerAttached = Symbol("protectedControllerAttached");
+  const protectedPlanOffer = Symbol("protectedPlanOffer");
   const apiPath = (slug, operation) => `/api/sessions/${encodeURIComponent(slug)}/${operation}`;
   const createRequest = (fetchRequest) => async (path, {readSendFrontier, readStopFrontier, readComposerFrontiers, readControllerAttached, readControllerBusy, expectedStatus, ...options} = {}) => {
     const headers = new Headers(options.headers);
@@ -30,6 +31,11 @@
     }
     if (readSendFrontier && data && typeof data === "object") {
       data[protectedSendFrontier] = response.headers.get("X-Workspace-Send-Frontier");
+      data[protectedPlanOffer] = {
+        row: response.headers.get("X-Workspace-Plan-Row"),
+        same: response.headers.get("X-Workspace-Plan-Same"),
+        transfer: response.headers.get("X-Workspace-Plan-Transfer"),
+      };
     }
     if (readStopFrontier && data && typeof data === "object") {
       data[protectedStopFrontier] = response.headers.get("X-Workspace-Stop-Frontier");
@@ -1857,6 +1863,16 @@
           });
         },
       } : {}),
+      implementPlan(attempt, retry, signal) {
+        return request(`/api/sessions/${encodeURIComponent(slug)}/implement-plan`, {
+          method: "POST", expectedStatus: 202, signal, mode: "same-origin", credentials: "same-origin", redirect: "error", cache: "no-store",
+          headers: {"X-Workspace-Conversation-Scope": scope, "X-Workspace-Plan-Selection": attempt.selection},
+          body: JSON.stringify(attempt.destination ? {...attempt.destination, action: retry ? "recover" : "new", planContextVersion: 2,
+            planTurnId: attempt.plan.turn, planSha256: attempt.plan.digest, clientUserMessageId: attempt.id} :
+            {action: retry ? "recover" : "same", planContextVersion: 2,
+              planTurnId: attempt.plan.turn, planSha256: attempt.plan.digest, clientUserMessageId: attempt.id}),
+        });
+      },
       fork(name, creationDate, sensitive = false, browserNotificationsEnabled = true) {
         return request(`/api/sessions/${encodeURIComponent(slug)}/fork`, {
           method: "POST", body: JSON.stringify({name, creationDate, browserNotificationsEnabled, ...(sensitive ? {sensitive: true} : {})}),
@@ -1895,6 +1911,10 @@
     const turnID = value => /^[0-9a-f]{32}$/.test(value || "");
     const decode = (_id, value) => {
       if (!token(value?.selection) || !validText(value?.message) || !validFiles(value.attachmentIds)) return null;
+      if (value.plan) {
+        return !value.action && !value.delivery && !value.attachmentIds?.length &&
+          value.message === "Implement the plan." && turnID(value.plan.turn) && token(value.plan.digest) ? value : null;
+      }
       if (value.action) {
         return !value.delivery && !value.attachmentIds?.length &&
           (value.action === "edit" && value.message || value.action === "withdraw" && value.message === "") ? value : null;
@@ -1915,7 +1935,7 @@
     };
     if (blocked && form) show(storageError);
     else if (attempt) {
-      if (textarea && !textarea.value && !attempt.action) textarea.value = attempt.message;
+      if (textarea && !textarea.value && !attempt.action && !attempt.plan) textarea.value = attempt.message;
       show(unknown);
     }
     const update = () => {
@@ -1933,7 +1953,7 @@
           queue.disabled = !available || count !== 0 || !text || !offers.followUp;
         }
       }
-      for (const control of page.querySelectorAll?.("[data-protected-queue-mutation]") || []) {
+      for (const control of page.querySelectorAll?.("[data-protected-queue-mutation], [data-protected-plan-mutation]") || []) {
         control.disabled = blocked || Boolean(attempt || active) || !currentScope();
       }
     };
@@ -1942,17 +1962,17 @@
       if (!currentScope()) { uploads?.destroy(); uploads = null; }
       update();
     };
-    const submit = async (retry, requested = "", mutation = null) => {
+    const submit = async (retry, requested = "", mutation = null, plan = null) => {
       if (blocked || active || !currentScope() || Boolean(attempt) !== retry) return;
       const offers = composerOffers?.() || {}, direct = frontier();
-      const delivery = mutation ? "" : requested || (offers.steer ? "steer" : "");
-      const selection = mutation ? mutation.selection : delivery ? offers[delivery] : direct;
+      const delivery = mutation || plan ? "" : requested || (offers.steer ? "steer" : "");
+      const selection = plan?.selection ?? mutation?.selection ?? (delivery ? offers[delivery] : direct);
       const draft = textarea?.value ?? "", generation = draftGeneration;
-      const text = mutation ? freshText(mutation.message) : freshText(draft);
-      const ids = mutation ? [] : uploads?.ready() ? uploads.ids() : [];
+      const text = plan ? "Implement the plan." : mutation ? freshText(mutation.message) : freshText(draft);
+      const ids = mutation || plan ? [] : uploads?.ready() ? uploads.ids() : [];
       if (!retry && (!form || !token(selection) || text === null ||
           delivery && (uploads?.count() || !text) ||
-          !mutation && ((!text && !ids.length) || uploads?.ready() === false) ||
+          !mutation && !plan && ((!text && !ids.length) || uploads?.ready() === false) ||
           mutation?.action === "edit" && !text)) return;
       attempts = store.load();
       if (!attempts || (retry ? JSON.stringify(attempts[0]) !== JSON.stringify(attempt) : attempts.length !== 0)) {
@@ -1962,7 +1982,8 @@
         const next = {id: browser.crypto.randomUUID(), message: text, selection,
           ...(ids.length ? {attachmentIds: ids} : {}),
           ...(delivery ? {delivery, ...(delivery === "steer" ? {turn: offers.turn} : {})} : {}),
-          ...(mutation ? {action: mutation.action} : {})};
+          ...(mutation ? {action: mutation.action} : {}),
+          ...(plan ? {plan: {turn: plan.turn, digest: plan.digest}} : {})};
         if (!store.store(next)) { blocked = true; show(storageError); update(); return; }
         attempt = next;
       }
@@ -1981,7 +2002,7 @@
           blocked = true; show(form ? storageError : unknown); return;
         }
         attempt = null;
-        if (sent && !original.action && textarea && draftGeneration === generation && textarea.value === draft &&
+        if (sent && !original.action && !original.plan && textarea && draftGeneration === generation && textarea.value === draft &&
           (text === original.message || retry && draft === original.message)) {
           textarea.value = "";
           draftGeneration++;
@@ -1997,7 +2018,8 @@
         read.signal.addEventListener("abort", abortRead, {once: true});
       });
       try {
-        const submitted = original.action ? client.mutateQueue(original, retry, read.signal) : client.message(original, retry, read.signal);
+        const submitted = original.plan ? client.implementPlan(original, retry, read.signal) :
+          original.action ? client.mutateQueue(original, retry, read.signal) : client.message(original, retry, read.signal);
         const receipt = await Promise.race([submitted, aborted]);
         if (!current() || read.signal.aborted) return;
         const steered = original.delivery === "steer";
@@ -2036,7 +2058,8 @@
       onChange: () => { update(); },
     });
     update();
-    return {update, pause, mutateQueue: mutation => submit(false, "", mutation)};
+    return {update, pause, mutateQueue: mutation => submit(false, "", mutation),
+      implementPlan: plan => submit(false, "", null, plan)};
   };
 
   const mountSessionRail = (page, browser) => {
@@ -2924,6 +2947,174 @@
     }};
   };
 
+  const mountProtectedPlan = ({page, browser, assets, request, client, key, currentScope, composer}) => {
+    const panel = page.getElementById("plan-actions");
+    const select = page.getElementById("plan-select");
+    if (!panel || !select) return null;
+    const review = page.getElementById("plan-review");
+    const approvals = page.getElementById("plan-approved-actions");
+    const same = page.getElementById("plan-implement-same");
+    const transfer = page.getElementById("plan-implement-new");
+    const keep = page.getElementById("plan-keep-planning");
+    const dialog = page.getElementById("plan-session-dialog");
+    const form = page.getElementById("plan-session-form");
+    const source = page.getElementById("plan-session-source");
+    const status = page.getElementById("plan-session-progress");
+    const announce = (message) => { if (status) { status.textContent = message; status.hidden = !message; } };
+    const gateway = form?.dataset.planGateway || "";
+    const token = value => /^[0-9a-f]{64}$/.test(value || "");
+    const turnID = value => /^[0-9a-f]{32}$/.test(value || "");
+    let offer = null, selected = null, dismissed = "", loading = null, busy = false, models = [];
+    let storage;
+    try { storage = browser.sessionStorage; } catch (_) {}
+    const store = form && assets.createDurableAttemptStore({storage, key: `workspace-portal.protected-plan.${key}`,
+      decode: (_id, value) => value?.destination && token(value.selection) && turnID(value.plan?.turn) && token(value.plan?.digest) ? value : null});
+    let pending = store?.load()?.[0] || null;
+    same.dataset.protectedPlanMutation = "";
+    const render = () => {
+      panel.hidden = !currentScope() || (!pending && (!offer || offer.key === dismissed));
+      select.hidden = Boolean(selected || pending || !offer || offer.key === dismissed);
+      review.hidden = approvals.hidden = !selected && !pending;
+      same.hidden = !selected?.same || Boolean(pending);
+      transfer.hidden = !form || !selected?.transfer && !pending;
+      keep.hidden = !selected;
+      composer()?.update();
+    };
+    const setOffer = (value, rows = []) => {
+      const entry = rows.find(row => row.itemId === value?.row && row.kind === "agentMessage");
+      const valid = entry && turnID(entry.turnId) && typeof entry.text === "string" && entry.text.length;
+      const same = valid && token(value.same) ? value.same : "";
+      const transfer = valid && form && token(value.transfer) ? value.transfer : "";
+      const key = same || transfer ? `${entry.itemId}/${same}/${transfer}` : "";
+      if (key !== (offer?.key || "")) {
+        offer = key ? {key, entry, same, transfer} : null;
+        selected = null;
+        if (source) { source.textContent = ""; source.hidden = true; }
+        if (dialog?.open && !pending) dialog.close();
+      }
+      render();
+    };
+    select.addEventListener("click", async () => {
+      const original = offer;
+      if (!currentScope() || !original || original.key === dismissed) return;
+      const digest = await sha256Hex(original.entry.text);
+      if (!currentScope() || offer !== original || original.key === dismissed) return;
+      selected = {same: original.same, transfer: original.transfer, text: original.entry.text,
+        turn: original.entry.turnId, digest};
+      render();
+      (same.hidden ? transfer : same).focus();
+    });
+    same.addEventListener("click", () => {
+      if (selected?.same) void composer()?.implementPlan({selection: selected.same, turn: selected.turn, digest: selected.digest});
+    });
+    keep?.addEventListener("click", () => {
+      if (!offer) return;
+      dismissed = offer.key;
+      selected = null;
+      render();
+      page.getElementById("message-form")?.elements.message?.focus();
+    });
+    if (form && dialog) {
+      const submit = form.querySelector("button[type=submit]");
+      const model = form.elements.model, effort = form.elements.effort;
+      const option = (value, label = value) => {
+        const node = page.createElement("option"); node.value = value; node.textContent = label;
+        return node;
+      };
+      const update = () => {
+        const frozen = Boolean(pending || busy);
+        for (const name of ["name", "sensitive", "browserNotificationsEnabled"]) {
+          const field = form.elements[name];
+          if (field) field.disabled = frozen || name === "sensitive" && field.defaultChecked;
+        }
+        model.disabled = effort.disabled = frozen || !models.length;
+        submit.disabled = busy || !currentScope() || (!pending && (!selected?.transfer || !model.value || !effort.value));
+        submit.textContent = pending && !busy ? "Check delivery" : "Create session";
+      };
+      const efforts = () => {
+        const previous = effort.value;
+        const chosen = models.find(row => row.model === model.value);
+        const values = chosen?.supportedReasoningEfforts || [];
+        effort.replaceChildren(...values.map(row => option(row.reasoningEffort)));
+        const value = values.some(row => row.reasoningEffort === previous) ? previous : chosen?.defaultReasoningEffort;
+        if (value) effort.value = value;
+        update();
+      };
+      model.addEventListener("change", efforts);
+      transfer.addEventListener("click", async () => {
+        if (!currentScope() || !pending && !selected?.transfer || dialog.open) return;
+        const original = selected;
+        source.textContent = original?.text || "";
+        source.hidden = !original;
+        if (pending) {
+          const saved = pending.destination;
+          form.elements.name.value = saved.name;
+          form.elements.creationDate.value = saved.creationDate;
+          form.elements.sensitive.checked = saved.sensitive;
+          form.elements.browserNotificationsEnabled.checked = saved.browserNotificationsEnabled;
+          model.replaceChildren(option(saved.model));
+          effort.replaceChildren(option(saved.reasoningEffort));
+        }
+        dialog.showModal();
+        update();
+        if (pending) return;
+        const controller = new AbortController();
+        loading?.abort(); loading = controller;
+        try {
+          const available = await request(`/api/models?provider=${encodeURIComponent(gateway)}`, {signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)])});
+          if (loading !== controller || !dialog.open || !currentScope() || selected !== original || !Array.isArray(available)) return;
+          const currentModel = model.value;
+          models = available;
+          model.replaceChildren(...models.map(row => option(row.model, row.displayName || row.model)));
+          const next = models.find(row => row.model === currentModel) || models.find(row => row.isDefault);
+          if (next) model.value = next.model;
+          efforts();
+        } catch (error) {
+          if (!controller.signal.aborted && dialog.open && selected === original) announce(error.message);
+        } finally {
+          if (loading === controller) loading = null;
+        }
+      });
+      dialog.querySelector("[data-dialog-close]")?.addEventListener("click", () => dialog.close());
+      dialog.addEventListener("close", () => { loading?.abort(); loading = null; source.textContent = ""; announce(""); });
+      form.addEventListener("submit", async event => {
+        event.preventDefault();
+        if (busy || !currentScope() || !pending && !selected?.transfer) return;
+        const retry = Boolean(pending);
+        if (!pending) {
+          const destination = {
+            name: form.elements.name.value, creationDate: form.elements.creationDate.value, provider: gateway,
+            model: model.value, reasoningEffort: effort.value, sensitive: form.elements.sensitive.checked,
+            browserNotificationsEnabled: form.elements.browserNotificationsEnabled.checked,
+          };
+          const attempt = {id: browser.crypto.randomUUID(), selection: selected.transfer,
+            plan: {turn: selected.turn, digest: selected.digest}, destination};
+          if (!store?.store(attempt)) { announce("Browser storage is unavailable; the request was not sent."); return; }
+          pending = attempt;
+        }
+        const original = pending;
+        busy = true;
+        update();
+        const progress = timedProgress(status, "Creating session");
+        try {
+          const result = await client.implementPlan(original, retry, AbortSignal.timeout(25_000));
+          if (!currentScope() || pending !== original) return;
+          if (result?.requestId !== original.id || result.url !== `/creations/${original.id}/`) throw new Error("Message delivery could not be confirmed.");
+          store.remove(original.id);
+          progress.stop();
+          browser.location.assign(result.url);
+        } catch (error) {
+          if (currentScope() && dialog.open) progress.fail(error.message);
+          else progress.stop();
+        } finally {
+          busy = false; update(); render();
+        }
+      });
+    }
+    render();
+    return {setOffer, clear: () => setOffer(null)};
+  };
+
   const mountProtectedLeadConversation = ({body, page, browser, assets, request, fetchRequest}) => {
     const slug = body.dataset.session;
     const {conversationScope: scope, sessionBackend: backend} = body.dataset;
@@ -2979,8 +3170,10 @@
       (body.dataset.protectedTurns === "true") === turns && (body.dataset.protectedDirectKey || "") === directKey &&
       (body.dataset.protectedComposer === "true") === composerEnabled;
     const currentGoalScope = () => !retired && currentScope();
+    const planView = mountProtectedPlan({page, browser, assets, request, client, key: directKey || scope, currentScope: () => !retired && currentScope(), composer: () => composer});
     const consume = () => {
       displayedFrontier = "";
+      planView?.clear();
       if (composerEnabled) stop?.invalidate();
       newestFence.abort();
       newestFence = new AbortController();
@@ -2995,6 +3188,7 @@
     };
     const clear = () => {
       displayedFrontier = "";
+      planView?.clear();
       if (composerEnabled) stop?.invalidate();
       queueView?.clear();
       reads.pause(); reads.resume();
@@ -3118,6 +3312,7 @@
         const value = result[protectedSendFrontier];
         displayedFrontier = paging && !history.gap && typeof value === "string" && /^[0-9a-f]{64}$/.test(value) ? value : "";
         retryKind = "";
+        planView?.setOffer(result[protectedPlanOffer], result.entries);
         composer?.update();
         if (reset || changed.size) protectedSettings?.refresh();
       }

@@ -12,13 +12,20 @@ import (
 // page, untagged result, or visible assistant text is a fallback witness.
 func (s *ProtectedSource) ReadFinalAnswer(ctx context.Context) (*ProtectedFinalAnswer, Watermark, error) {
 	bound := s.source.pagingBound
-	page, err := s.source.readProtectedPagingMode(ctx, PageRequest{
+	page, answer, err := s.ReadFinalPage(ctx, PageRequest{
 		Target: s.source.key.ref, Watermark: bound, Before: bound.Sequence + 1,
-	}, true)
+	})
 	if err != nil {
 		return nil, Watermark{}, err
 	}
-	return page.final, page.Watermark, nil
+	return answer, page.Watermark, nil
+}
+
+// ReadFinalPage returns the protected transcript and an optional final-answer
+// witness from the same current page exchange.
+func (s *ProtectedSource) ReadFinalPage(ctx context.Context, req PageRequest) (NativePage, *ProtectedFinalAnswer, error) {
+	page, err := s.source.readProtectedPagingMode(ctx, req, true)
+	return page, page.final, err
 }
 
 func readProtectedFinalMarker(raw []byte, rows []Row, rawRows []byte) (*ProtectedFinalAnswer, error) {

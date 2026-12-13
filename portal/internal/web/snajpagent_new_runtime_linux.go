@@ -72,6 +72,7 @@ type snajpagentNewRuntime struct {
 	// keeps both runtime locks and the source Team/conversation exclusion
 	// through the child issue and checked store close.
 	withDestinationLocks func(context.Context, *os.File, snajpagentCreationReceipt, func(*session.RuntimeLock, *session.RuntimeLock) error) error
+	authorizePlan        func(context.Context, snajpagentCreationReceipt) error
 	accepted             *sessionPreparation
 	discovery            *snajpagentWorkerDiscovery
 }
@@ -309,7 +310,19 @@ func (s *Server) runSnajpagentNewLocked(ctx context.Context, controller *session
 		}
 		originalWorker = preflight
 	}
-	action := s.snajpagentActionController(controller, receipt, runtime.managedPolicy)
+	policy := runtime.managedPolicy
+	if receipt.Request.Plan != nil {
+		if runtime.authorizePlan == nil || policy == nil {
+			return progress, sessionlaunch.ErrHeld
+		}
+		policy = func(ctx context.Context, current snajpagentCreationReceipt) error {
+			if err := runtime.authorizePlan(ctx, current); err != nil {
+				return err
+			}
+			return runtime.managedPolicy(ctx, current)
+		}
+	}
+	action := s.snajpagentActionController(controller, receipt, policy)
 	ref := agentbackend.SessionRef{Workspace: receipt.Workspace, Slug: receipt.Request.Slug, Incarnation: receipt.Snajpagent.SessionIncarnation}
 	admit := func() error { return action.Admit(ctx, ref, receipt.ReceiptID) }
 	if err := admit(); err != nil {

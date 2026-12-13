@@ -1099,6 +1099,11 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 		ref := grant.audience.handle.Conversation
 		directKey = planDigest("snajpagent-direct-v1\x00" + ref.Session.Incarnation + ref.Incarnation + grant.audience.receiptSHA256)
 	}
+	planGateway := ""
+	planRecovery := runtime.services.protected.turns && s.checkSnajpagentPlan(ctx, "recover") == nil
+	if planRecovery && s.snajpagentWebCanRead() {
+		planGateway = s.config.snajpagentWebNew.gateway
+	}
 	summary, trackingErr := readySnajpagentNavigationTracking(lead)
 	if trackingErr != nil {
 		summary = &session.Summary{Manifest: session.Manifest{Slug: slug, Sensitive: lead.audience.sensitive}}
@@ -1117,6 +1122,8 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 		ProtectedLead: true, ProtectedNavigation: trackingErr == nil, ProtectedPaging: s.snajpagentProtectedPaging(), ProtectedDirectKey: directKey,
 		ProtectedTurns:            s.snajpagentProtectedPaging() && runtime.services.protected.turns,
 		ProtectedStop:             s.snajpagentSelectedStop(),
+		ProtectedPlan:             planRecovery && (planGateway != "" || directKey != ""),
+		ProtectedPlanGateway:      planGateway,
 		ProtectedComposer:         directKey != "" && allowComposer,
 		ProtectedActivity:         s.snajpagentLiveActivity(),
 		ProtectedSend:             directKey != "" && runtime.services.protected.admitSend != nil,
@@ -2043,6 +2050,10 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 	id := backend.Identity{BackendID: string(ref.Backend), ScopeKey: grant.scope, ConversationID: ref.NativeID,
 		Directory: custody.Spec.Worker.WorkingDirectory, Generation: audience.handle.Generation}
 	source := pinned.source
+	planPage := s.snajpagentPlanHistory(pinned)
+	if planPage != nil {
+		source = planPage
+	}
 	var annotated *snajpagentAttachmentHistorySource
 	if paging && services.turns {
 		annotated = &snajpagentAttachmentHistorySource{Source: source, initial: history.ProtectedTurnInput{
@@ -2112,17 +2123,21 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		}
 		var state sessionview.State
 		selection := lead.selection
+		planReady := newest && planPage != nil && planPage.answer != nil && pinned.observe != nil
 		if sendEligible && services.selectionMenu != nil && s.bindSnajpagentSelectionLaunch(ctx, lead) != nil {
 			sendEligible = false
 		}
-		if sendEligible {
+		if sendEligible || planReady {
 			// Use the checked state from this pin's final recheck.
 			state, err = pinned.observe(ctx)
 			if err != nil {
-				return sessionlaunch.ErrHeld
+				if sendEligible {
+					return sessionlaunch.ErrHeld
+				}
+				planReady = false
 			}
 			selection = lead.selection
-			if selection.Selectable && services.selectionMenu != nil {
+			if sendEligible && selection.Selectable && services.selectionMenu != nil {
 				selection, err = currentSnajpagentSelection(lead, state)
 				if err != nil {
 					return sessionlaunch.ErrHeld
@@ -2143,6 +2158,22 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 				return err
 			}) {
 			frontier = snajpagentSendFrontier(runtime.key, grant, custody.Owner, pinned, selection, state, stopCut.OperationID, lead.binding.Revision)
+		}
+		var planRow, planSame, planTransfer string
+		if planReady {
+			proposal, planErr := s.snajpagentPlanProposalAt(ctx, lead, planPage.answer, pinned.bound, state)
+			if planErr == nil {
+				planRow = proposal.answer.RowID
+				if frontier != "" && messageDigestPattern.MatchString(proposal.revision) && s.checkSnajpagentPlan(ctx, "same") == nil {
+					same := proposal
+					same.stopOperation = stopCut.OperationID
+					planSame = same.seal(runtime.key, grant, lead, "same")
+				}
+				if !state.Active && validCreationRequestText(planCreationGoal(scope.Slug, proposal.answer.Text), session.MaxMessageBytes) &&
+					s.checkSnajpagentPlan(ctx, "new") == nil {
+					planTransfer = proposal.seal(runtime.key, grant, lead, "new")
+				}
+			}
 		}
 		// Send admission may block independently. Re-read the exact protected
 		// lead and installed pair after it, then bind the response while the
@@ -2177,6 +2208,40 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		}
 		if frontier != "" {
 			transport.Header().Set(snajpagentSendFrontierHeader, frontier)
+		}
+		if planSame != "" || planTransfer != "" {
+			transport.Header().Set(snajpagentPlanRowHeader, planRow)
+			if planSame != "" {
+				transport.Header().Set(snajpagentPlanSameHeader, planSame)
+			}
+			if planTransfer != "" {
+				transport.Header().Set(snajpagentPlanTransferHeader, planTransfer)
+			}
+			previousCheck := transport.checkPublication
+			transport.checkPublication = func(ctx context.Context) error {
+				if previousCheck != nil && previousCheck(ctx) != nil {
+					return sessionlaunch.ErrHeld
+				}
+				if planSame != "" && s.checkSnajpagentPlan(ctx, "same") != nil {
+					if transport.wrote {
+						return sessionlaunch.ErrHeld
+					}
+					planSame = ""
+					transport.Header().Del(snajpagentPlanSameHeader)
+				}
+				if planTransfer != "" && s.checkSnajpagentPlan(ctx, "new") != nil {
+					if transport.wrote {
+						return sessionlaunch.ErrHeld
+					}
+					planTransfer = ""
+					transport.Header().Del(snajpagentPlanTransferHeader)
+				}
+				if planSame == "" && planTransfer == "" && !transport.wrote {
+					transport.Header().Del(snajpagentPlanRowHeader)
+				}
+				_, err := lead.admit(ctx, scope)
+				return err
+			}
 		}
 		unlockPublication = runtime.publication.RUnlock
 		publish = true

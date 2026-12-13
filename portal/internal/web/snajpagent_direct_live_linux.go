@@ -113,6 +113,11 @@ func openSnajpagentDirectLive(ctx context.Context, intent *snajpagentDirectInten
 		}
 	}()
 	id := sessionview.Identity{SessionID: lead.Owner.SessionID, InstanceID: lead.Owner.InstanceID}
+	if issue.plan != nil {
+		if err := issue.plan(ctx, intent); err != nil {
+			return zero, err
+		}
+	}
 	if intent.PlanContext != "" && (intent.Frontier == (sessionview.DirectWatermark{}) ||
 		!messageDigestPattern.MatchString(intent.ProtectedDirectRevision) || intent.ProtectedDirectRevision != pin.initial.ProtectedDirectRevision) {
 		return zero, errSnajpagentDirectSelection

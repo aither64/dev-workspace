@@ -271,6 +271,80 @@ async function checkProtectedComposer(page, baseURL, slug) {
   assert.equal(calls[5].body.delivery, "steer");
 }
 
+async function checkProtectedPlan(page, baseURL, slug) {
+  const calls = [];
+  const errors = [], newest = [];
+  page.on("pageerror", error => errors.push(error.message));
+  page.on("response", response => {
+    if (response.url().endsWith("/thread/page")) newest.push(response.status());
+  });
+  let models = 0;
+  await page.route("**/activity", route => route.fulfill({json: {currentState: "idle"}}));
+  await page.route("**/api/models?provider=fixture-gateway", route => {
+    models++;
+    return route.fulfill({json: [{model: "fixture-model", isDefault: true, defaultReasoningEffort: "low",
+      supportedReasoningEfforts: [{reasoningEffort: "low"}]}]});
+  });
+  await page.route("**/implement-plan", route => {
+    const req = route.request(), body = req.postDataJSON();
+    calls.push({body, selection: req.headers()["x-workspace-plan-selection"]});
+    if (body.action === "same") return route.fulfill({status: 409, json:{code:"message_pending", pending:true,
+      clientUserMessageId:body.clientUserMessageId, delivery:""}});
+    if (body.action === "recover" && !body.name) return route.fulfill({status: 202, json: {clientUserMessageId: body.clientUserMessageId, turnId: "", steered:false}});
+    if (body.action === "new") return route.abort();
+    return route.fulfill({status: 202, json:{requestId: body.clientUserMessageId, url: `/creations/${body.clientUserMessageId}/`}});
+  });
+  await page.route("**/creations/*/", route => route.fulfill({body:"Original creation status", contentType:"text/plain"}));
+  await page.goto(`${baseURL}/${slug}/`);
+  const select = page.getByRole("button", {name:"Use latest answer as plan", exact:true});
+  const same = page.getByRole("button", {name:"Implement here", exact:true});
+  const create = page.getByRole("button", {name:"New session…", exact:true});
+  const check = page.getByRole("button", {name:"Check delivery", exact:true});
+  try {
+    await expect(page.getByText("Keep the exact answer.", {exact:true})).toBeVisible();
+  } catch (error) {
+    throw new Error(`Protected page responses: ${newest.join(", ")}. Browser errors: ${errors.join(", ")}.`, {cause: error});
+  }
+  await expect(same).toBeHidden();
+  await select.click();
+  await expect(same).toBeFocused();
+  assert.equal(calls.length, 0, "selection dispatched implementation");
+  const message = page.locator("#message-form textarea");
+  await message.fill("Keep this independent draft");
+  await same.click();
+  await expect(check).toBeEnabled();
+  await check.click();
+  await expect(check).toBeHidden();
+  assert.equal(calls.length, 2);
+  assert.match(calls[0].selection, /^[0-9a-f]{64}$/);
+  assert.deepEqual(calls[1], {...calls[0], body:{...calls[0].body, action:"recover"}});
+  await expect(message).toHaveValue("Keep this independent draft");
+  await select.click();
+  await create.click();
+  const dialog = page.locator("#plan-session-dialog");
+  await expect(dialog.locator("#plan-session-source")).toHaveText("Keep the exact answer.");
+  await dialog.getByLabel("Short name").fill("transfer");
+  await expect(dialog.getByLabel("Lead model")).toHaveValue("fixture-model");
+  assert.equal(models, 1);
+  assert.equal(calls.length, 2, "opening the Plan dialog accepted a destination");
+  const saved = await page.evaluate(() => JSON.stringify({...sessionStorage}));
+  assert.equal(saved.includes("Keep the exact answer."), false);
+  await dialog.getByRole("button", {name:"Create session", exact:true}).click();
+  await expect(dialog.getByRole("button", {name:"Check delivery", exact:true})).toBeEnabled();
+  assert.equal((await page.evaluate(() => JSON.stringify({...sessionStorage}))).includes("Keep the exact answer."), false);
+  await dialog.getByRole("button", {name:"Check delivery", exact:true}).click();
+  await expect(page.locator("body")).toContainText("Original creation status");
+  assert.equal(calls[2].body.action, "new");
+  assert.equal(calls[2].body.name, "transfer");
+  assert.equal(calls[2].body.provider, "fixture-gateway");
+  assert.equal(calls[2].body.model, "fixture-model");
+  assert.equal(calls[2].body.reasoningEffort, "low");
+  assert.equal(Object.hasOwn(calls[2].body, "planText"), false);
+  assert.notEqual(calls[2].selection, calls[0].selection);
+  assert.deepEqual(calls[3], {...calls[2], body:{...calls[2].body, action:"recover"}});
+  assert.equal(models, 1);
+}
+
 async function checkFileDelivery(page, baseURL, slug) {
   const requests = [];
   page.on("request", request => {
@@ -377,6 +451,11 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
       await expect(page.getByText("Protected final", {exact: true})).toBeVisible();
       await expect(older).toBeHidden();
       console.log("Mounted coding-turn pager advanced from an empty group to an odd-sized protected page");
+      return;
+    }
+    if (protectedSlug && process.argv[4] === "plan") {
+      const page = await browser.newPage({ignoreHTTPSErrors: true});
+      await checkProtectedPlan(page, baseURL, protectedSlug);
       return;
     }
     if (protectedSlug && process.argv[4] === "composer") {
