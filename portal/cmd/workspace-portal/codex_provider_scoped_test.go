@@ -596,6 +596,9 @@ func newForkProviderFixtureSettings(t *testing.T, settings map[string]any, membe
 				}
 			case "thread/loaded/list":
 				ids := []any{"one", "two"}
+				if f.fault == "descendant-idle" {
+					ids = []any{"two"} // Only the leaf remains loaded from the previous generation.
+				}
 				if f.retainedMember {
 					ids = append(ids, "one-member")
 				}
@@ -1480,14 +1483,72 @@ func TestProviderForkUsesOriginalParentAfterWorkerReplacement(t *testing.T) {
 
 	f.source.Participants = []providerForkSource{first}
 	var readiness *providerForkCaptureReadiness
-	err := recheckProviderForkTemporaryWork(context.Background(), f.client, f.source)
+	err := recheckProviderForkTemporaryWork(context.Background(), f.client, f.source, f.root)
 	if !errors.As(err, &readiness) || readiness.Reason != "source_active" {
 		t.Fatalf("busy descendant of original parent did not hold its worker: %v", err)
 	}
 
 	f.source.Participants = []providerForkSource{second}
-	if err := recheckProviderForkTemporaryWork(context.Background(), f.client, f.source); err != nil {
+	if err := recheckProviderForkTemporaryWork(context.Background(), f.client, f.source, f.root); err != nil {
 		t.Fatalf("descendant of another worker blocked the switch: %v", err)
+	}
+}
+
+func TestProviderForkProvesIntermediateParentFromSealedHistory(t *testing.T) {
+	f := newForkProviderFixture(t)
+	first, second := f.source.Participants[0], f.source.Participants[1]
+	first.Thread.ID = "replacement"
+	first.Current.Key.RootThreadID, first.Current.Key.OriginalThreadID = "original", "original"
+	second.Thread.Cwd = first.Thread.Cwd
+	key := first.Current.Key
+	dir := filepath.Join(f.root, "providers", f.source.Workspace)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	row := codexproviders.ConversationBinding{Member: "lead", ThreadID: "original", Provider: "openai"}
+	var path string
+	for i, child := range []string{"one", "replacement"} {
+		op := fmt.Sprintf("bbbbbbbb-bbbb-4bbb-8bbb-%012d", i)
+		path = filepath.Join(dir, op+".snapshot.json.evidence")
+		proof := codexproviders.BindingEvidence{Schema: 2, Workspace: f.source.Workspace, Root: f.root,
+			Socket: f.source.Socket, OperationID: op, SnapshotDigest: strings.Repeat("a", 64),
+			PreviousBindingRevision: uint64(i + 1), CommittedBindingRevision: uint64(i + 2),
+			Participants: []codexproviders.BindingParticipant{{Key: key, OldThreadID: row.ThreadID,
+				NewThreadID: child, OldProvider: row.Provider, NewProvider: row.Provider,
+				PreviousOperationID: row.OperationID, PreviousEvidenceDigest: row.EvidenceDigest}}}
+		data, err := json.Marshal(proof)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		row.ThreadID, row.OperationID, row.EvidenceDigest = child, op, fmt.Sprintf("%x", sha256.Sum256(data))
+	}
+	f.source.State.BindingRevision = 3
+	f.source.State.Bindings[key.Slug] = codexproviders.SessionBinding{RootThreadID: key.RootThreadID, Incarnation: key.Incarnation, Revision: 3, Conversations: map[string]codexproviders.ConversationBinding{"original": row}}
+	f.source.Origins = []providerForkSource{first, second}
+	check := func(target providerForkSource) error {
+		f.source.Participants = []providerForkSource{target}
+		return recheckProviderForkTemporaryWork(context.Background(), f.client, f.source, f.root)
+	}
+	f.fault = "descendant-busy"
+	var readiness *providerForkCaptureReadiness
+	if err := check(first); !errors.As(err, &readiness) || readiness.Reason != "source_active" {
+		t.Fatalf("busy descendant: %v", err)
+	}
+	if err := check(second); err != nil {
+		t.Fatalf("unrelated descendant: %v", err)
+	}
+	f.fault = "descendant-idle"
+	if err := check(first); err != nil {
+		t.Fatalf("idle descendant: %v", err)
+	}
+	if err := os.WriteFile(path, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(second); err == nil || !strings.Contains(err.Error(), "lineage is unproved") {
+		t.Fatalf("accepted corrupted parent evidence: %v", err)
 	}
 }
 

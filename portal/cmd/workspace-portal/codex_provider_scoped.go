@@ -1334,7 +1334,7 @@ func recheckProviderForkScopeHistory(ctx context.Context, client *workspacecodex
 			return errors.New("fork session recovery is unresolved")
 		}
 	}
-	if err := recheckProviderForkTemporaryWork(ctx, client, source); err != nil {
+	if err := recheckProviderForkTemporaryWork(ctx, client, source, stateRoot); err != nil {
 		return err
 	}
 	return requireProviderForkEpoch(source.Socket, expectedEpoch)
@@ -1348,7 +1348,7 @@ func requireProviderForkEpoch(socket, expected string) error {
 	return nil
 }
 
-func recheckProviderForkTemporaryWork(ctx context.Context, client *workspacecodex.Client, source providerForkSnapshot) error {
+func recheckProviderForkTemporaryWork(ctx context.Context, client *workspacecodex.Client, source providerForkSnapshot, stateRoot string) error {
 	ids, err := client.LoadedThreadIDs(ctx)
 	if err != nil {
 		return err
@@ -1402,11 +1402,23 @@ func recheckProviderForkTemporaryWork(ctx context.Context, client *workspacecode
 			return errors.New("fork affected-tree relationship is unavailable")
 		}
 	}
+	// Only read sealed history when a parent is missing from the loaded
+	// tree and the original/current IDs cannot establish ownership.
+	expanded := false
 	for id, m := range metadata {
 		seen := map[string]bool{}
 		parent := parents[id]
 		for parent != "" && !affected[parent] && !unrelated[parent] && !seen[parent] {
 			seen[parent] = true
+			if parents[parent] == "" && !expanded {
+				if err := expandProviderForkParents(source, stateRoot, affected, unrelated); err != nil {
+					return err
+				}
+				expanded = true
+				if affected[parent] || unrelated[parent] {
+					break
+				}
+			}
 			parent = parents[parent]
 		}
 		if affected[parent] {
@@ -1415,6 +1427,37 @@ func recheckProviderForkTemporaryWork(ctx context.Context, client *workspacecode
 			}
 		} else if parents[id] != "" && !unrelated[parent] {
 			return errors.New("fork descendant ancestry is incomplete")
+		}
+	}
+	return nil
+}
+
+func expandProviderForkParents(source providerForkSnapshot, stateRoot string, affected, unrelated map[string]bool) error {
+	origins := source.Origins
+	if len(origins) == 0 {
+		origins = providerForkTargets(source)
+	}
+	for _, p := range origins {
+		key := p.Current.Key
+		if p.Thread.ID == key.OriginalThreadID {
+			continue
+		}
+		targets, err := source.State.ReceiptTargets(key, true, func(op string) ([]byte, error) {
+			return codexproviders.ReadBindingEvidence(stateRoot, source.Workspace, op)
+		})
+		if err != nil || len(targets) < 2 || targets[0].ThreadID != p.Thread.ID || targets[0].Provider != p.Current.Provider {
+			return errors.New("fork descendant lineage is unproved")
+		}
+		for _, t := range targets[1 : len(targets)-1] {
+			id := t.ThreadID
+			if affected[id] || unrelated[id] {
+				return errors.New("fork descendant lineage is ambiguous")
+			}
+			if affected[p.Thread.ID] {
+				affected[id] = true
+			} else {
+				unrelated[id] = true
+			}
 		}
 	}
 	return nil
