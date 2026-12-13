@@ -306,7 +306,7 @@ func (binding teamMCPBinding) serve(ctx context.Context, input io.Reader, output
 		case "tools/list":
 			response.Result = map[string]any{"tools": []any{map[string]any{
 				"name":        "report_to_lead",
-				"description": "Send a report or question to this session's lead. Reuse the same message_id when retrying an uncertain call.",
+				"description": "Report blockers, conflicts and decisions that need the lead immediately. Always send a concise final result with the revision or evidence and next action. Keep routine progress and fixes within your package. Reuse the same message_id when retrying an uncertain call.",
 				"inputSchema": map[string]any{"type": "object", "properties": map[string]any{
 					"message":    map[string]any{"type": "string", "minLength": 1, "description": "Report text, at most 20,000 UTF-8 bytes."},
 					"message_id": map[string]any{"type": "string", "description": "Stable lowercase UUID or 32-character hex ID for this report."},

@@ -620,6 +620,13 @@ access, model settings and state. Omit `--compact` for full instructions,
 presets and history. Check capacity with the owner before assigning more
 work. A ready member can still be busy.
 
+With or without a goal, use `report_to_lead` immediately for blockers,
+conflicts and decisions that require the lead. Always send a concise final
+result, even if the lead is busy. Include what changed, the revision or
+evidence and the next action. Keep intermediate progress and failures you
+can fix in your own record. Delivery confirms receipt. The lead still
+checks the result before assigning more work.
+
 In a Codex session, a team assignment shares runtime and team ownership with
 conversation reads and sends to other recipients. Native sends to the same
 recipient remain serialized, including receipt recovery. Lifecycle and provider

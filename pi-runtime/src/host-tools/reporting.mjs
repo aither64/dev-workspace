@@ -19,7 +19,7 @@ export function createReportingTools(callHost) {
   return ['report_to_lead', 'team_message'].map(name => ({
     name,
     label: name === 'report_to_lead' ? 'Report to lead' : 'Message team member',
-    description: name === 'report_to_lead' ? "Send an explicit result or blocking question to this session's lead." : 'Send a message to a permitted member of this session.',
+    description: name === 'report_to_lead' ? "Report blockers, conflicts and decisions that need the lead immediately. Always send a concise final result with the revision or evidence and next action. Keep routine progress and fixes within your package." : 'Send a message to a permitted member of this session.',
     parameters: {type: 'object', additionalProperties: false,
       required: name === 'report_to_lead' ? ['message_id', 'message'] : ['message_id', 'message', 'to'],
       properties: {message_id: {type: 'string', pattern: messageID.source}, message: {type: 'string', minLength: 1},
