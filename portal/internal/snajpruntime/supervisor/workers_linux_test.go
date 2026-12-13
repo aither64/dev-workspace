@@ -169,6 +169,7 @@ func TestReadWorkerLaunchUsesMemberStageAndNamedOwner(t *testing.T) {
 	scope, request, _ := workerFixture(t)
 	scope.Executable = filepath.Join(scope.Host.Descriptor.AppStorePath, "bin", "snajpagent")
 	scope.managedNew = true
+	scope.managedSessionV1 = true
 	request.ManagedNewV1 = strings.Repeat("a", 64)
 	member, wire, directory := stageMemberOutcomeFixture(t, scope, request, "implementer0", resumeID, laterID)
 	if err := os.Mkdir(filepath.Join(directory, "dotdir"), 0o700); err != nil {
@@ -338,6 +339,7 @@ func TestManagedMemberResumePreservesTheExactNamedPredecessor(t *testing.T) {
 	scope, request, _ := workerFixture(t)
 	scope.Executable = filepath.Join(scope.Host.Descriptor.AppStorePath, "bin", "snajpagent")
 	scope.managedNew = true
+	scope.managedSessionV1 = true
 	request.ManagedNewV1, request.HostToolSHA256 = strings.Repeat("a", 64), strings.Repeat("c", 64)
 	request.IRCControl = true
 	member, wire, directory := stageMemberOutcomeFixture(t, scope, request, "implementer0", startID, laterID)

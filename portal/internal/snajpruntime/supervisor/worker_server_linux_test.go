@@ -238,6 +238,7 @@ func TestWorkerWireStagesExactLeadAndInspectsLostReply(t *testing.T) {
 func TestWorkerWireMemberReservedStartAndPassiveRecovery(t *testing.T) {
 	scope, lead, leadDir := workerFixture(t)
 	scope.Executable = filepath.Join(scope.Host.Descriptor.AppStorePath, "bin", "snajpagent")
+	scope.managedSessionV1 = true
 	leadOwner := workerIdentity(scope)
 	leadReceipt, err := launchWorker(t.Context(), scope, lead,
 		func(context.Context, ownerlaunch.Request) (ownerlaunch.Owner, error) { return leadOwner, nil }, prohibitVerify(t))
@@ -803,6 +804,7 @@ func TestMemberInspectRequiresOriginalSyncedOutcome(t *testing.T) {
 			t.Run(string(outcome)+"/"+mode, func(t *testing.T) {
 				scope, lead, leadDir := workerFixture(t)
 				scope.Executable = filepath.Join(scope.Host.Descriptor.AppStorePath, "bin", "snajpagent")
+				scope.managedSessionV1 = true
 				request, start, directory := stageMemberOutcomeFixture(t, scope, lead, "implementer0", startID, laterID)
 				second, secondStart, secondDir := stageMemberOutcomeFixture(t, scope, lead, "implementer1", resumeID, "823f8068-b684-419a-8faa-60f934e7e473")
 				binding, err := scope.binding()
