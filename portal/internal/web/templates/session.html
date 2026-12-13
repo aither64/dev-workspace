@@ -10,7 +10,7 @@
   <link rel="stylesheet" href="/static/style.css?v=41">
   <link rel="stylesheet" href="/codex/assets/uploads.css?v=3">
 </head>
-<body class="session-body" data-session="{{.Session.Slug}}" data-session-backend="{{.SessionBackend}}" data-conversation-scope="{{.ConversationScope}}" data-pi-team-scope="{{.PiTeamScope}}" data-pi-workflow="{{.PiWorkflow}}" data-session-observation="{{.Session.ObservationIdentity}}" data-thread-id="{{if .SelectedThreadID}}{{.SelectedThreadID}}{{else}}{{.Session.Codex.ThreadID}}{{end}}" data-root-thread-id="{{.Session.Codex.ThreadID}}" data-conversation-id="{{.ConversationID}}" data-selected-member="{{.SelectedMember}}" data-lifecycle-target-id="{{.LifecycleTargetID}}" data-target-identity-version="2" data-archived="{{.Session.Archived}}" data-interactive="{{.ConversationInteractive}}" data-execution-held="{{.ConversationHeld}}" data-lifecycle="{{.Session.Lifecycle}}" data-pending-lifecycle="{{.PendingLifecycle}}"{{if .ProtectedLead}} data-protected-lead{{end}}{{if .ProtectedNavigation}} data-protected-navigation="true"{{end}}{{if .ProtectedPaging}} data-protected-paging="true"{{end}}{{if .ProtectedTurns}} data-protected-turns="true"{{end}}{{if .ProtectedDirectKey}} data-protected-direct-key="{{.ProtectedDirectKey}}"{{end}}>
+<body class="session-body" data-session="{{.Session.Slug}}" data-session-backend="{{.SessionBackend}}" data-conversation-scope="{{.ConversationScope}}" data-pi-team-scope="{{.PiTeamScope}}" data-pi-workflow="{{.PiWorkflow}}" data-session-observation="{{.Session.ObservationIdentity}}" data-thread-id="{{if .SelectedThreadID}}{{.SelectedThreadID}}{{else}}{{.Session.Codex.ThreadID}}{{end}}" data-root-thread-id="{{.Session.Codex.ThreadID}}" data-conversation-id="{{.ConversationID}}" data-selected-member="{{.SelectedMember}}" data-lifecycle-target-id="{{.LifecycleTargetID}}" data-target-identity-version="2" data-archived="{{.Session.Archived}}" data-interactive="{{.ConversationInteractive}}" data-execution-held="{{.ConversationHeld}}" data-lifecycle="{{.Session.Lifecycle}}" data-pending-lifecycle="{{.PendingLifecycle}}"{{if .ProtectedLead}} data-protected-lead{{end}}{{if .ProtectedNavigation}} data-protected-navigation="true"{{end}}{{if .ProtectedPaging}} data-protected-paging="true"{{end}}{{if .ProtectedTurns}} data-protected-turns="true"{{end}}{{if .ProtectedComposer}} data-protected-composer="true"{{end}}{{if .ProtectedDirectKey}} data-protected-direct-key="{{.ProtectedDirectKey}}"{{end}}>
   {{if .ProtectedLead}}
   <div class="workspace-shell">
     <aside class="workspace-sidebar">
@@ -46,6 +46,14 @@
           {{if .ProtectedPaging}}<div id="history-controls" class="history-controls" hidden><button id="load-older" type="button" class="quiet" hidden>Load older</button><button id="repair-history" type="button" class="quiet" hidden>Retry history</button></div>{{end}}
           <div id="transcript" class="transcript"><div id="transcript-entries" role="log" aria-label="Conversation"><p class="empty">Loading conversation…</p></div></div>
         </div>
+        {{if .ProtectedComposer}}
+        <details id="queue-panel" class="queue-panel">
+          <summary>Queued messages</summary>
+          <p id="queue-status" class="lane-status" role="status"></p>
+          <button id="queue-retry" type="button" class="quiet" hidden>Retry</button>
+          <ol id="queue-list"></ol>
+        </details>
+        {{end}}
         {{if .ProtectedStop}}<p id="message-stop-status" class="notice warning" role="status" hidden></p>{{end}}
         {{if .ProtectedDirectKey}}
         <p id="message-submission-status" class="notice warning" role="status" hidden></p>
@@ -488,7 +496,7 @@
           {{if .ProtectedDirectKey}}
           <textarea name="message" required rows="3" maxlength="{{.MaxMessageBytes}}" aria-label="Message"></textarea>
           {{if .ProtectedAttachments}}<div id="message-uploads"></div>{{end}}
-          <div class="chat-actions"><div class="composer-actions">{{if .ProtectedAttachments}}<span id="message-upload-controls"></span>{{end}}<button id="message-send" type="submit" disabled>Send</button>{{template "session-check-delivery" .}}</div>{{if .ProtectedStop}}{{template "session-stop-control" .}}{{end}}</div>
+          <div class="chat-actions"><div class="composer-actions">{{if .ProtectedAttachments}}<span id="message-upload-controls"></span>{{end}}<button id="message-send" type="submit" disabled>Send</button>{{if .ProtectedComposer}}<button id="message-queue" type="button" class="quiet" hidden disabled>Queue next</button>{{end}}{{if and .GoalReadSupported .GoalWriteSupported}}<button id="goal-set" type="button" class="quiet" aria-haspopup="dialog" aria-controls="goal-dialog" hidden disabled>Set goal</button>{{end}}{{template "session-check-delivery" .}}</div>{{if .ProtectedStop}}{{template "session-stop-control" .}}{{end}}</div>
           {{else}}
           {{if .GoalReadSupported}}<button id="goal-strip" type="button" class="quiet" data-goal-write="{{.GoalWriteSupported}}" aria-haspopup="dialog" aria-controls="goal-dialog" hidden>Goal: <span id="goal-summary"></span><span id="goal-warning" class="muted" hidden>· unavailable</span></button>{{end}}
           <textarea name="message" required rows="3" maxlength="{{.MaxMessageBytes}}" placeholder="Send a message or steer the current turn…"></textarea>

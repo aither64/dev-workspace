@@ -185,6 +185,92 @@ async function checkDirectComposer(browser, baseURL, slug) {
   console.log("Mounted protected Send verified warmed assets, two tabs, command refusal, active CLI, timeout recovery, stale replies and storage refusal");
 }
 
+async function checkProtectedComposer(page, baseURL, slug) {
+  const calls = [];
+  const pageErrors = [];
+  page.on("pageerror", error => pageErrors.push(error.message));
+  page.setDefaultTimeout(5000);
+  let activityReads = 0;
+  let queueReads = 0;
+  let queued = [{id: "e".repeat(64), text: "literal <em>queued</em>", editable:true}];
+  const turn = "d".repeat(32);
+  await page.route("**/activity", route => {
+    activityReads++;
+    return route.fulfill({json: {currentTurnId: turn}, headers: {
+      "X-Workspace-Queue-Frontier": "b".repeat(64), "X-Workspace-Steer-Frontier": "c".repeat(64),
+    }});
+  });
+  await page.route("**/queue", route => {
+    queueReads++;
+    return route.fulfill({json: queued});
+  });
+  const reply = (route, operation) => {
+    const req = route.request(), body = req.postDataJSON();
+    calls.push({operation, body, frontier:req.headers()["x-workspace-send-frontier"]});
+    if (body.retry || body.action === "withdraw" || body.delivery === "steer") {
+      if (body.action === "withdraw") queued = [];
+      return route.fulfill({status: 202, json: {clientUserMessageId: body.clientUserMessageId,
+        turnId: body.delivery === "steer" ? turn : "", steered: body.delivery === "steer"}});
+    }
+    return route.fulfill({status: 409, json:{code:"message_pending", pending:true,
+      clientUserMessageId:body.clientUserMessageId, delivery:body.delivery || ""}});
+  };
+  await page.route("**/message", route => reply(route, "message"));
+  await page.route("**/queue/mutate", route => reply(route, "edit queue"));
+  await page.goto(`${baseURL}/${slug}/`);
+  const message = page.locator("#message-form textarea");
+  const check = page.getByRole("button", {name: "Check delivery", exact:true});
+  await expect(page.locator("body")).toHaveAttribute("data-protected-composer", "true");
+  await expect.poll(() => activityReads, {message: "the mounted composer observes scoped activity"}).toBeGreaterThan(0);
+  await message.fill("queue work");
+  try {
+    await page.getByRole("button", {name:"Queue next", exact:true}).click();
+  } catch (error) {
+    throw new Error(`queue offer unavailable after ${activityReads} activity reads: ${pageErrors.join("; ")}; ${await page.locator("#conversation-connection").textContent()}`,
+      {cause: error});
+  }
+  await expect(check).toBeEnabled();
+  assert.equal(queueReads, 0, "the mounted list read before it was opened");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].body.delivery, "followUp");
+  assert.equal(calls[0].frontier, "b".repeat(64));
+  await message.fill("keep this separate draft");
+  await check.click();
+  await expect(check).toBeHidden();
+  assert.deepEqual(calls[1], {...calls[0], body:{...calls[0].body, retry:true}});
+  await expect(message).toHaveValue("keep this separate draft");
+
+  const panel = page.locator("#queue-panel");
+  await panel.locator("summary").click();
+  await expect(panel.locator("li")).toContainText("literal <em>queued</em>");
+  await expect(panel.locator("em")).toHaveCount(0);
+  await panel.getByRole("button", {name:"Edit", exact:true}).click();
+  const edit = panel.getByRole("textbox", {name:"Message", exact:true});
+  await expect(edit).toHaveValue("literal <em>queued</em>");
+  await edit.fill("/retry");
+  await panel.getByRole("button", {name:"Save", exact:true}).click();
+  assert.equal(calls.length, 2, "command-like queue text entered the protected transport");
+  await edit.fill("replace the queued message");
+  await panel.getByRole("button", {name:"Save", exact:true}).click();
+  await expect(check).toBeEnabled();
+  await check.click();
+  await expect(check).toBeHidden();
+  assert.deepEqual(calls[3], {...calls[2], body:{...calls[2].body, retry:true}});
+  assert.equal(calls[2].body.queuedSubmissionId, "e".repeat(64));
+  assert.equal(calls[2].body.message, "replace the queued message");
+  assert.notEqual(calls[2].body.clientUserMessageId, calls[0].body.clientUserMessageId);
+  await expect(message).toHaveValue("keep this separate draft");
+
+  await panel.getByRole("button", {name:"Remove", exact:true}).click();
+  await expect(panel.locator("#queue-status")).toHaveText("No queued messages.");
+  assert.equal(calls[4].body.action, "withdraw");
+  assert.equal(Object.hasOwn(calls[4].body, "message"), false);
+  await page.getByRole("button", {name:"Send", exact:true}).click();
+  await expect(message).toHaveValue("");
+  assert.equal(calls[5].frontier, "c".repeat(64));
+  assert.equal(calls[5].body.delivery, "steer");
+}
+
 async function checkFileDelivery(page, baseURL, slug) {
   const requests = [];
   page.on("request", request => {
@@ -290,6 +376,11 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
       await expect(page.getByText("Protected final", {exact: true})).toBeVisible();
       await expect(older).toBeHidden();
       console.log("Mounted coding-turn pager advanced from an empty group to an odd-sized protected page");
+      return;
+    }
+    if (protectedSlug && process.argv[4] === "composer") {
+      const page = await browser.newPage({ignoreHTTPSErrors: true});
+      await checkProtectedComposer(page, baseURL, protectedSlug);
       return;
     }
     if (protectedSlug && process.argv[4] === "direct-files") {

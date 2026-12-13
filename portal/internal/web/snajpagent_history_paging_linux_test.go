@@ -113,10 +113,17 @@ func newPrivateProtectedPagingFixtureWithPeer(t *testing.T, baseURL string, peer
 					}
 				}
 				pair := func(input uint64, response, label string) []history.Row {
-					return []history.Row{
+					rows := []history.Row{
 						{ID: fmt.Sprintf("event/%d/input_received", input), Role: "user", Text: label + " prompt [masked]"},
 						{ID: strings.Repeat(response, 32) + "/0", Role: "assistant", Text: label + " answer [masked]"},
 					}
+					if req.turns {
+						for i := range rows {
+							rows[i].TurnID = strings.Repeat(response, 32)
+							rows[i].TurnStatus = "completed"
+						}
+					}
+					return rows
 				}
 				switch {
 				case read.Target != req.ref:

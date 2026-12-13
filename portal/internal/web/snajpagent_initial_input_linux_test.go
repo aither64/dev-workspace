@@ -473,13 +473,24 @@ func (w *initialInputWirePeer) reply(value initialInputFrame) error {
 	if err != nil {
 		return err
 	}
-	frame := make([]byte, 24+len(data))
-	copy(frame, "SV\x01\x01")
-	binary.LittleEndian.PutUint32(frame[4:8], uint32(16+len(data)))
-	binary.LittleEndian.PutUint64(frame[16:24], uint64(len(data)))
-	copy(frame[24:], data)
-	_, err = w.conn.Write(frame)
-	return err
+	const fragmentBytes = 16*1024 - 16
+	for offset := 0; offset < len(data); offset += fragmentBytes {
+		piece := data[offset:min(len(data), offset+fragmentBytes)]
+		frame := make([]byte, 24+len(piece))
+		copy(frame, "SV\x01\x01")
+		binary.LittleEndian.PutUint32(frame[4:8], uint32(16+len(piece)))
+		binary.LittleEndian.PutUint64(frame[8:16], uint64(offset))
+		binary.LittleEndian.PutUint64(frame[16:24], uint64(len(data)))
+		copy(frame[24:], piece)
+		n, err := w.conn.Write(frame)
+		if err != nil {
+			return err
+		}
+		if n != len(frame) {
+			return io.ErrShortWrite
+		}
+	}
+	return nil
 }
 
 func (w *initialInputWirePeer) closed() error {

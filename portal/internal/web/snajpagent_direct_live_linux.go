@@ -253,17 +253,26 @@ func verifySnajpagentStopContinuation(ctx context.Context, settled stop.Settled,
 		snapshot.End != bound.End || snapshot.SHA256 != bound.SHA256 {
 		return false
 	}
+	return verifySnajpagentStopChain(ctx, settled, target, snapshot.Dotdir, snapshot.Executable, group, bound,
+		func(live sessionview.State) bool {
+			return snajpagentDirectIdle(live, sessionview.DirectWatermark(bound), state.ActiveGoals.Owner) &&
+				live.ActiveGoals.GoalSetRevision == state.ActiveGoals.GoalSetRevision && live.ProtectedDirectRevision == state.ProtectedDirectRevision &&
+				live.Provider == state.Provider && live.Model == state.Model && live.Effort == state.Effort
+		}, read)
+}
+
+func verifySnajpagentStopChain(ctx context.Context, settled stop.Settled, target stop.Target, dotdir, executable, group string,
+	bound stop.Bound, match func(sessionview.State) bool, read func(context.Context) error,
+) bool {
 	reader := stop.EvidenceReader{
 		Admit: func(ctx context.Context, want stop.Target) (stop.EvidenceSource, error) {
 			if want != target || read(ctx) != nil {
 				return stop.EvidenceSource{}, stop.ErrHeld
 			}
-			dir, journal, live, recheck, err := ownerlaunch.OpenStopJournal(ctx, snapshot.Dotdir, snapshot.Executable, target.Owner, group)
-			source := stop.EvidenceSource{Target: target, Dotdir: snapshot.Dotdir, Executable: snapshot.Executable,
+			dir, journal, live, recheck, err := ownerlaunch.OpenStopJournal(ctx, dotdir, executable, target.Owner, group)
+			source := stop.EvidenceSource{Target: target, Dotdir: dotdir, Executable: executable,
 				Directory: dir, Journal: journal, Live: &live}
-			if err != nil || recheck == nil || !snajpagentDirectIdle(live, sessionview.DirectWatermark(bound), state.ActiveGoals.Owner) ||
-				live.ActiveGoals.GoalSetRevision != state.ActiveGoals.GoalSetRevision || live.ProtectedDirectRevision != state.ProtectedDirectRevision ||
-				live.Provider != state.Provider || live.Model != state.Model || live.Effort != state.Effort {
+			if err != nil || recheck == nil || !match(live) {
 				return source, stop.ErrHeld
 			}
 			source.Recheck = func(ctx context.Context) error {
@@ -274,8 +283,8 @@ func verifySnajpagentStopContinuation(ctx context.Context, settled stop.Settled,
 			}
 			return source, nil
 		},
-		VerifyHelper: func(ctx context.Context, executable string) error {
-			if executable != snapshot.Executable {
+		VerifyHelper: func(ctx context.Context, selected string) error {
+			if selected != executable {
 				return stop.ErrHeld
 			}
 			return read(ctx)

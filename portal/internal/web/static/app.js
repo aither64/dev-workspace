@@ -3,9 +3,10 @@
   let sharedTranscriptPresentation = null, sharedTranscriptVisible = null;
   const protectedSendFrontier = Symbol("protectedSendFrontier");
   const protectedStopFrontier = Symbol("protectedStopFrontier");
+  const protectedComposerFrontiers = Symbol("protectedComposerFrontiers");
   const protectedControllerAttached = Symbol("protectedControllerAttached");
   const apiPath = (slug, operation) => `/api/sessions/${encodeURIComponent(slug)}/${operation}`;
-  const createRequest = (fetchRequest) => async (path, {readSendFrontier, readStopFrontier, readControllerAttached, readControllerBusy, expectedStatus, ...options} = {}) => {
+  const createRequest = (fetchRequest) => async (path, {readSendFrontier, readStopFrontier, readComposerFrontiers, readControllerAttached, readControllerBusy, expectedStatus, ...options} = {}) => {
     const headers = new Headers(options.headers);
     if (!headers.has("Content-Type")) headers.set("Content-Type", "application/json");
     const response = await fetchRequest(path, {
@@ -35,6 +36,13 @@
     }
     if (readControllerAttached && data && typeof data === "object") {
       data[protectedControllerAttached] = response.headers.get("X-Workspace-Controller-Attached");
+    }
+    if (readComposerFrontiers && data && typeof data === "object") {
+      data[protectedComposerFrontiers] = {
+        followUp: response.headers.get("X-Workspace-Queue-Frontier"),
+        steer: response.headers.get("X-Workspace-Steer-Frontier"),
+        turn: data.currentTurnId,
+      };
     }
     return data;
   };
@@ -1804,7 +1812,7 @@
     element.append(content);
   };
 
-  const createProtectedLeadClient = ({slug, scope, paging = false, direct = false, stop = false, activity = stop, request, onRetired}) => {
+  const createProtectedLeadClient = ({slug, scope, paging = false, direct = false, stop = false, activity = stop, composer = false, request, onRetired}) => {
     if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(slug) || !/^[0-9a-f]{64}$/.test(scope)) return null;
     const unavailable = () => new Error("Conversation backend is unavailable");
     const readOrSend = (path, signal, options) => request(`/codex/conversations/${encodeURIComponent(slug)}/${path}`, {
@@ -1825,16 +1833,27 @@
           method: "POST", expectedStatus: 202, readControllerBusy: !retry,
           headers: {"X-Workspace-Send-Frontier": attempt.selection},
           body: JSON.stringify({message: attempt.message, clientUserMessageId: attempt.id, retry,
+            ...(attempt.delivery ? {delivery: attempt.delivery} : {}),
             ...(attempt.attachmentIds?.length ? {attachmentIds: attempt.attachmentIds} : {})}),
         });
       }} : {}),
-      ...(activity ? {activity(signal) {
-        return readOrSend("activity", signal, {readStopFrontier: stop, readControllerAttached: true});
+      ...(activity || composer ? {activity(signal) {
+        return readOrSend("activity", signal, {readStopFrontier: stop, readComposerFrontiers: composer, readControllerAttached: true});
       }} : {}),
       ...(stop ? {
         interrupt(frontier, signal) {
           return readOrSend("interrupt", signal, {
             method: "POST", headers: {"X-Workspace-Stop-Frontier": frontier}, body: "{}",
+          });
+        },
+      } : {}),
+      ...(composer ? {
+        queue(signal) { return readOrSend("queue", signal, {}); },
+        mutateQueue(attempt, retry, signal) {
+          return readOrSend("queue/mutate", signal, {
+            method: "POST", expectedStatus: 202, readControllerBusy: !retry,
+            body: JSON.stringify({action: attempt.action, queuedSubmissionId: attempt.selection, clientUserMessageId: attempt.id, retry,
+              ...(attempt.action === "edit" ? {message: attempt.message} : {})}),
           });
         },
       } : {}),
@@ -1848,10 +1867,11 @@
     };
   };
 
-  const mountProtectedDirectComposer = ({page, browser, client, assets, key, currentScope, frontier, consume, refresh, uploadClient}) => {
+  const mountProtectedDirectComposer = ({page, browser, client, assets, key, currentScope, frontier, composerOffers, consume, refresh, uploadClient}) => {
     const form = page.getElementById("message-form");
     const textarea = form?.elements.message;
     const send = page.getElementById("message-send");
+    const queue = page.getElementById("message-queue");
     const check = page.getElementById("message-check-delivery");
     const notice = page.getElementById("message-submission-status");
     if (!client.message || !check || !notice || (form && (!textarea || !send))) return null;
@@ -1871,9 +1891,21 @@
     const submissions = createReadScope();
     let storage;
     try { storage = browser.sessionStorage; } catch (_) {}
-    const store = assets.createDurableAttemptStore?.({storage, key: `workspace-portal.protected-direct.${key}`,
-      decode: (_id, value) => /^[0-9a-f]{64}$/.test(value?.selection) && validText(value?.message) &&
-        validFiles(value.attachmentIds) && (value.message || value.attachmentIds?.length) ? value : null});
+    const token = value => /^[0-9a-f]{64}$/.test(value || "");
+    const turnID = value => /^[0-9a-f]{32}$/.test(value || "");
+    const decode = (_id, value) => {
+      if (!token(value?.selection) || !validText(value?.message) || !validFiles(value.attachmentIds)) return null;
+      if (value.action) {
+        return !value.delivery && !value.attachmentIds?.length &&
+          (value.action === "edit" && value.message || value.action === "withdraw" && value.message === "") ? value : null;
+      }
+      if (value.delivery) {
+        return !value.attachmentIds?.length && value.message &&
+          (value.delivery === "followUp" || value.delivery === "steer" && turnID(value.turn)) ? value : null;
+      }
+      return value.message || value.attachmentIds?.length ? value : null;
+    };
+    const store = assets.createDurableAttemptStore?.({storage, key: `workspace-portal.protected-direct.${key}`, decode});
     let attempts = store?.load(), attempt = attempts?.[0] || null;
     let blocked = !attempts, active = null, draftGeneration = 0, uploads = null;
     const show = message => {
@@ -1883,7 +1915,7 @@
     };
     if (blocked && form) show(storageError);
     else if (attempt) {
-      if (textarea && !textarea.value) textarea.value = attempt.message;
+      if (textarea && !textarea.value && !attempt.action) textarea.value = attempt.message;
       show(unknown);
     }
     const update = () => {
@@ -1891,9 +1923,18 @@
       check.disabled = blocked || Boolean(active) || !currentScope();
       if (send) {
         const text = freshText(textarea.value), count = uploads?.count() ?? 0;
+        const available = !blocked && !attempt && !active && currentScope() && text !== null;
+        const direct = frontier(), offers = composerOffers?.() || {};
         textarea.required = count === 0;
-        send.disabled = blocked || Boolean(attempt || active) || !currentScope() || !frontier() ||
-          text === null || (!text && !count) || uploads?.ready() === false;
+        send.disabled = !available || (offers.steer ? count !== 0 : !direct) ||
+          (!text && !count) || uploads?.ready() === false;
+        if (queue) {
+          queue.hidden = !offers.followUp;
+          queue.disabled = !available || count !== 0 || !text || !offers.followUp;
+        }
+      }
+      for (const control of page.querySelectorAll?.("[data-protected-queue-mutation]") || []) {
+        control.disabled = blocked || Boolean(attempt || active) || !currentScope();
       }
     };
     const pause = () => {
@@ -1901,19 +1942,27 @@
       if (!currentScope()) { uploads?.destroy(); uploads = null; }
       update();
     };
-    const submit = async retry => {
+    const submit = async (retry, requested = "", mutation = null) => {
       if (blocked || active || !currentScope() || Boolean(attempt) !== retry) return;
-      const selection = frontier(), draft = textarea?.value ?? "", generation = draftGeneration;
-      const text = freshText(draft);
-      const ids = uploads?.ready() ? uploads.ids() : [];
-      if (!retry && (!form || !selection || text === null || (!text && !ids.length) || uploads?.ready() === false)) return;
+      const offers = composerOffers?.() || {}, direct = frontier();
+      const delivery = mutation ? "" : requested || (offers.steer ? "steer" : "");
+      const selection = mutation ? mutation.selection : delivery ? offers[delivery] : direct;
+      const draft = textarea?.value ?? "", generation = draftGeneration;
+      const text = mutation ? freshText(mutation.message) : freshText(draft);
+      const ids = mutation ? [] : uploads?.ready() ? uploads.ids() : [];
+      if (!retry && (!form || !token(selection) || text === null ||
+          delivery && (uploads?.count() || !text) ||
+          !mutation && ((!text && !ids.length) || uploads?.ready() === false) ||
+          mutation?.action === "edit" && !text)) return;
       attempts = store.load();
       if (!attempts || (retry ? JSON.stringify(attempts[0]) !== JSON.stringify(attempt) : attempts.length !== 0)) {
         blocked = true; show(form ? storageError : unknown); update(); return;
       }
       if (!retry) {
         const next = {id: browser.crypto.randomUUID(), message: text, selection,
-          ...(ids.length ? {attachmentIds: ids} : {})};
+          ...(ids.length ? {attachmentIds: ids} : {}),
+          ...(delivery ? {delivery, ...(delivery === "steer" ? {turn: offers.turn} : {})} : {}),
+          ...(mutation ? {action: mutation.action} : {})};
         if (!store.store(next)) { blocked = true; show(storageError); update(); return; }
         attempt = next;
       }
@@ -1932,15 +1981,15 @@
           blocked = true; show(form ? storageError : unknown); return;
         }
         attempt = null;
-        if (sent && textarea && draftGeneration === generation && textarea.value === draft &&
+        if (sent && !original.action && textarea && draftGeneration === generation && textarea.value === draft &&
           (text === original.message || retry && draft === original.message)) {
           textarea.value = "";
           draftGeneration++;
           if (uploads?.ready() && sameAttemptAttachments(uploads.ids(), original.attachmentIds)) uploads.clear();
         }
-        show(sent ? "Sent" : busy && textarea?.value ?
+        show(sent ? "Sent" : busy && (textarea?.value || original.action === "edit") ?
           "Another client has input control. Your draft is still here." : "The message was not sent.");
-        refresh();
+        refresh(Boolean(original.action || original.delivery), sent, original);
       };
       let abortRead;
       const aborted = new Promise((_, reject) => {
@@ -1948,9 +1997,12 @@
         read.signal.addEventListener("abort", abortRead, {once: true});
       });
       try {
-        const receipt = await Promise.race([client.message(original, retry, read.signal), aborted]);
+        const submitted = original.action ? client.mutateQueue(original, retry, read.signal) : client.message(original, retry, read.signal);
+        const receipt = await Promise.race([submitted, aborted]);
         if (!current() || read.signal.aborted) return;
-        if (receipt?.clientUserMessageId !== original.id || receipt.turnId !== "" || receipt.steered !== false || receipt.queuedSubmissionId) {
+        const steered = original.delivery === "steer";
+        if (receipt?.clientUserMessageId !== original.id || receipt.turnId !== (steered ? original.turn : "") ||
+            receipt.steered !== steered || receipt.queuedSubmissionId) {
           show(unknown);
         } else settle(true);
       } catch (error) {
@@ -1958,7 +2010,7 @@
         if (read.signal.aborted) show(unknown);
         else if (error.status === 503 && error.code === "message_not_sent" && error.notSent) settle(false, error.controllerBusy);
         else if (error.status === 409 && error.code === "message_pending" && error.pending &&
-          error.clientUserMessageId === original.id && error.delivery === "") show("Message delivery is pending.");
+          error.clientUserMessageId === original.id && error.delivery === (original.delivery || "")) show("Message delivery is pending.");
         else show(unknown);
       } finally {
         read.signal.removeEventListener("abort", abortRead);
@@ -1974,6 +2026,7 @@
       if (!send.disabled) form.requestSubmit();
     });
     form?.addEventListener("submit", event => { event.preventDefault(); void submit(false); });
+    queue?.addEventListener("click", () => { void submit(false, "followUp"); });
     check.addEventListener("click", () => { void submit(true); });
     const uploadRoot = page.getElementById("message-uploads");
     if (form && uploadRoot && uploadClient) uploads = assets.mountUploads(uploadRoot, {
@@ -1983,7 +2036,7 @@
       onChange: () => { update(); },
     });
     update();
-    return {update, pause};
+    return {update, pause, mutateQueue: mutation => submit(false, "", mutation)};
   };
 
   const mountSessionRail = (page, browser) => {
@@ -2155,6 +2208,106 @@
       attributes: true, attributeFilter: ["data-session", "data-session-backend", "data-conversation-scope"],
     });
     return clear;
+  };
+
+  const mountProtectedQueue = ({page, client, currentScope, canWrite, composer}) => {
+    const panel = page.getElementById("queue-panel");
+    const list = page.getElementById("queue-list");
+    const notice = page.getElementById("queue-status");
+    const retry = page.getElementById("queue-retry");
+    if (!panel || !list || !notice || !retry || !client.queue) return null;
+    const reads = createReadScope();
+    let active = null, entries = [], editing = null;
+    const render = () => {
+      list.replaceChildren();
+      const staleEdit = editing && !entries.some(entry => entry.id === editing.id);
+      const rows = staleEdit ? [...entries, {id: editing.id, text: "", editable: false, stale: true}] : entries;
+      for (const entry of rows) {
+        const row = page.createElement("li"), text = page.createElement("span");
+        text.textContent = entry.text || "Queued input";
+        row.append(text);
+        const control = (label, run) => {
+          const button = page.createElement("button");
+          button.type = "button";
+          button.className = "quiet";
+          if (label !== "Cancel") button.dataset.protectedQueueMutation = "";
+          button.textContent = label;
+          button.addEventListener("click", run);
+          row.append(button);
+          return button;
+        };
+        if (canWrite && editing?.id === entry.id) {
+          const edit = page.createElement("textarea");
+          edit.setAttribute("aria-label", "Message");
+          edit.maxLength = Number(page.getElementById("message-check-delivery").dataset.maxMessageBytes);
+          edit.value = editing.text;
+          edit.addEventListener("input", () => { editing.text = edit.value; });
+          row.append(edit);
+          if (entry.editable) control("Save", () => composer()?.mutateQueue({action: "edit", selection: entry.id, message: edit.value}));
+          control("Cancel", () => { editing = null; render(); });
+        } else if (canWrite && entry.editable) {
+          control("Edit", () => {
+            editing = {id: entry.id, text: entry.text};
+            render();
+            list.querySelector("textarea")?.focus();
+          });
+        }
+        if (canWrite && !entry.stale) {
+          control("Remove", () => composer()?.mutateQueue({action: "withdraw", selection: entry.id, message: ""}));
+        }
+        list.append(row);
+      }
+      composer()?.update();
+    };
+    const readQueue = async () => {
+      if (!currentScope() || !panel.open || active) return;
+      const read = reads.begin(3_000);
+      active = read;
+      notice.textContent = "Loading queued messages…";
+      retry.hidden = true;
+      const current = () => active === read && panel.open && currentScope() && read.isCurrent();
+      let abort;
+      const aborted = new Promise((_, reject) => {
+        abort = () => reject(read.signal.reason);
+        read.signal.addEventListener("abort", abort, {once: true});
+      });
+      try {
+        const rows = await Promise.race([client.queue(read.signal), aborted]);
+        if (!current() || read.signal.aborted) return;
+        if (!Array.isArray(rows) || rows.length > 100 || !rows.every(row =>
+          /^[0-9a-f]{64}$/.test(row.id) && typeof row.text === "string" && typeof row.editable === "boolean")) {
+          throw new Error("Queued messages could not be loaded.");
+        }
+        entries = rows;
+        notice.textContent = entries.length ? "" : "No queued messages.";
+        render();
+      } catch (error) {
+        if (!current()) return;
+        entries = [];
+        if (error.status === 401 || error.status === 403 || error.status === 404) editing = null;
+        render();
+        notice.textContent = "Queued messages could not be loaded.";
+        retry.hidden = false;
+      } finally {
+        read.signal.removeEventListener("abort", abort);
+        read.finish();
+        if (active === read) active = null;
+      }
+    };
+    const clear = (retired = false) => {
+      reads.pause(); reads.resume(); active = null;
+      entries = []; notice.textContent = ""; retry.hidden = true;
+      if (retired) editing = null;
+      list.replaceChildren();
+    };
+    panel.addEventListener("toggle", () => { if (panel.open) void readQueue(); else clear(); });
+    retry.addEventListener("click", () => { void readQueue(); });
+    return {clear, changed(sent, attempt) {
+      if (sent && attempt?.action && editing?.id === attempt.selection) editing = null;
+      if (!panel.open) return;
+      clear();
+      void readQueue();
+    }};
   };
 
   const mountProtectedMonitors = ({page, browser, assets, request, slug, scope, current}) => {
@@ -2698,11 +2851,11 @@
     return clear;
   };
 
-  const mountProtectedStop = ({page, browser, client, currentScope, consume, refresh}) => {
+  const mountProtectedStop = ({page, browser, client, currentScope, consume, refresh, setComposerOffers}) => {
     const button = page.getElementById("interrupt");
     const notice = page.getElementById("message-stop-status");
     const display = mountProtectedWorkerActivity(page.getElementById("protected-lead-activity"), browser);
-    if (!client.activity || !button && !display) return null;
+    if (!client.activity || !button && !display && !setComposerOffers) return null;
     let frontier = "", reading = null, stopping = null;
     const update = () => { if (button) button.disabled = !currentScope() || !frontier || Boolean(stopping); };
     const show = (message, failed = false) => {
@@ -2722,8 +2875,9 @@
         display?.show(activity, activity[protectedControllerAttached]);
         const offered = activity[protectedStopFrontier];
         frontier = typeof offered === "string" && /^[0-9a-f]{32}$/.test(offered) ? offered : "";
+        setComposerOffers?.(activity[protectedComposerFrontiers]);
       } catch {
-        if (reading === request && currentScope()) { frontier = ""; display?.show(); }
+        if (reading === request && currentScope()) { frontier = ""; display?.show(); setComposerOffers?.(); }
       } finally {
         if (reading === request) reading = null;
         update();
@@ -2755,12 +2909,12 @@
         if (currentScope()) refresh();
       }
     });
-    const pauseRead = () => {
+    const invalidate = () => {
       reading?.abort(); reading = null;
-      frontier = ""; display?.clear(); update();
+      frontier = ""; display?.clear(); setComposerOffers?.(); update();
     };
-    return {read, pauseRead, clear() {
-      pauseRead();
+    return {read, invalidate, clear() {
+      invalidate();
       stopping?.abort();
       stopping = null;
       frontier = "";
@@ -2777,12 +2931,13 @@
     const turns = paging && body.dataset.protectedTurns === "true";
     const directKey = body.dataset.protectedDirectKey || "";
     const direct = paging && /^[0-9a-f]{64}$/.test(directKey);
+    const composerEnabled = direct && body.dataset.protectedComposer === "true";
     const entries = page.getElementById("transcript-entries");
     const notice = page.getElementById("conversation-connection");
     const transcript = paging ? page.getElementById("transcript") : null;
     let retired = false, navigating = false, goalView = null, protectedSettings = null;
     const stopAvailable = Boolean(page.getElementById("interrupt"));
-    const client = createProtectedLeadClient({slug, scope, paging, direct, stop: stopAvailable,
+    const client = createProtectedLeadClient({slug, scope, paging, direct, composer: composerEnabled, stop: stopAvailable,
       activity: stopAvailable || Boolean(page.getElementById("protected-lead-activity")), request, onRetired: retire});
     if (!entries || !notice) return;
     if (!client || !hasTranscriptPagingHelpers(assets)) {
@@ -2816,14 +2971,17 @@
     let threadID = "", sync = null;
     let historyRead = null, displayedFrontier = "", retryKind = "";
     let newestFence = new AbortController(), historyLost = false, composer = null, clearResources = null, clearTeam = null, clearNavigation = null, clearMonitors = null, stop = null;
+    let activeOffers = {}, queueView = null;
     const changedHistory = new Error("Conversation history changed");
     const currentScope = () => !page.hidden && body.dataset.session === slug && body.dataset.sessionBackend === backend &&
       body.dataset.conversationScope === scope &&
       (body.dataset.protectedPaging === "true") === paging &&
-      (body.dataset.protectedTurns === "true") === turns && (body.dataset.protectedDirectKey || "") === directKey;
+      (body.dataset.protectedTurns === "true") === turns && (body.dataset.protectedDirectKey || "") === directKey &&
+      (body.dataset.protectedComposer === "true") === composerEnabled;
     const currentGoalScope = () => !retired && currentScope();
     const consume = () => {
       displayedFrontier = "";
+      if (composerEnabled) stop?.invalidate();
       newestFence.abort();
       newestFence = new AbortController();
       composer?.update();
@@ -2837,6 +2995,8 @@
     };
     const clear = () => {
       displayedFrontier = "";
+      if (composerEnabled) stop?.invalidate();
+      queueView?.clear();
       reads.pause(); reads.resume();
       historyRead = null; retryKind = "";
       history.clear(); entries.replaceChildren(); renderHistoryControls(); composer?.update();
@@ -2858,6 +3018,7 @@
       clear();
       composer?.pause();
       stop?.clear();
+      queueView?.clear(true);
       goalView?.invalidate?.();
       protectedSettings?.suspend();
       clearResources?.();
@@ -3006,10 +3167,21 @@
     };
     older?.addEventListener("click", () => { void readEarlier("older"); });
     repair?.addEventListener("click", () => { void readEarlier(history.repairCursor ? "repair" : retryKind); });
+    const setComposerOffers = offers => {
+      const offered = value => /^[0-9a-f]{64}$/.test(value || "") ? value : "";
+      const turn = /^[0-9a-f]{32}$/.test(offers?.turn || "") ? offers.turn : "";
+      activeOffers = {followUp: offered(offers?.followUp), steer: turn ? offered(offers?.steer) : "", turn};
+      composer?.update();
+    };
     const activeConversation = () => !retired && currentScope() && (page.getElementById("codex")?.classList.contains("active") ?? true);
-    stop = mountProtectedStop({page, browser, client, currentScope: activeConversation, consume, refresh: () => sync?.retry()});
-    const refresh = () => { void stop?.read(); sync?.retry(); };
-    const observeLead = () => { if (activeConversation()) void stop?.read(); else stop?.pauseRead(); };
+    stop = mountProtectedStop({page, browser, client, currentScope: activeConversation, consume, refresh: () => sync?.retry(),
+      setComposerOffers: composerEnabled ? setComposerOffers : null});
+    const refresh = (queueChanged, sent, attempt) => {
+      if (queueChanged === true) queueView?.changed(sent, attempt);
+      void stop?.read();
+      sync?.retry();
+    };
+    const observeLead = () => { if (activeConversation()) void stop?.read(); else stop?.invalidate(); };
     browser.addEventListener("focus", observeLead);
     browser.addEventListener("pageshow", observeLead);
     page.addEventListener("visibilitychange", observeLead);
@@ -3068,11 +3240,15 @@
         });
       composer = mountProtectedDirectComposer({
         page, browser, client, assets, key: directKey, currentScope: current, uploadClient,
-        frontier: () => displayedFrontier, consume, refresh,
+        frontier: () => displayedFrontier, composerOffers: composerEnabled ? () => activeOffers : null, consume, refresh,
       });
+      if (composerEnabled) {
+        queueView = mountProtectedQueue({page, client, currentScope: current, composer: () => composer,
+          canWrite: Boolean(page.getElementById("message-form"))});
+      }
       new browser.MutationObserver(() => {
-        if (!currentScope()) { clear(); composer?.pause(); stop?.clear(); }
-      }).observe(body, {attributes: true, attributeFilter: ["data-session", "data-conversation-scope", "data-protected-paging", "data-protected-turns", "data-protected-direct-key"]});
+        if (!currentScope()) { clear(); composer?.pause(); stop?.clear(); queueView?.clear(true); }
+      }).observe(body, {attributes: true, attributeFilter: ["data-session", "data-conversation-scope", "data-protected-paging", "data-protected-turns", "data-protected-direct-key", "data-protected-composer"]});
     }
     const goalStrip = page.getElementById("goal-strip");
     if (goalStrip && typeof fetchRequest === "function" &&

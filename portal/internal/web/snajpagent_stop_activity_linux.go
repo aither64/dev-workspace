@@ -114,7 +114,23 @@ func (a *snajpagentStopActivity) ReadActivity(ctx context.Context, id backend.Id
 	return a.read(a.ctx)
 }
 
-func (s *Server) resolveSnajpagentStopActivity(ctx context.Context, slug string) (result conversation.BackendTarget, resultErr error) {
+// A protected observation keeps the same lead and destination through the
+// bounded shared HTTP response. Activity and queue use the same read custody.
+type snajpagentObservation struct {
+	server          *Server
+	runtime         *snajpagentHistoryRuntime
+	grant           *snajpagentHistoryGrant
+	lead            *snajpagentHistoryLead
+	transport       *snajpagentHistoryTransport
+	target          stop.Target
+	identity        backend.Identity
+	ctx             context.Context
+	release         func()
+	publishing      bool
+	destinationHeld bool
+}
+
+func (s *Server) openSnajpagentObservation(ctx context.Context, slug string, needDestination bool) (result *snajpagentObservation, resultErr error) {
 	runtime := s.snajpagentHistory
 	grant := runtime.currentHistoryGrant(ctx)
 	scope := s.snajpagentHistoryScope(slug)
@@ -127,10 +143,10 @@ func (s *Server) resolveSnajpagentStopActivity(ctx context.Context, slug string)
 	stopGrant := context.AfterFunc(grant.ctx, cancel)
 	var lead *snajpagentHistoryLead
 	var unlock func()
-	var publishing bool
+	op := &snajpagentObservation{server: s, runtime: runtime, grant: grant, transport: transport, ctx: ctx}
 	release := func() {
 		defer func() {
-			if publishing {
+			if op.publishing {
 				runtime.publication.RUnlock()
 			}
 			if unlock != nil {
@@ -143,7 +159,7 @@ func (s *Server) resolveSnajpagentStopActivity(ctx context.Context, slug string)
 			stopGrant()
 			cancel()
 		}()
-		if publishing {
+		if op.publishing {
 			transport.finish()
 		}
 	}
@@ -157,72 +173,123 @@ func (s *Server) resolveSnajpagentStopActivity(ctx context.Context, slug string)
 		return result, sessionlaunch.ErrHeld
 	}
 	ref, custody := lead.audience.handle.Conversation, lead.custody
-	stopEligible := s.snajpagentSelectedStop()
-	if stopEligible {
+	if needDestination || s.snajpagentSelectedStop() ||
+		s.snajpagentProtectedComposer() && s.config.SnajpagentNew.CheckOperator(ctx) == nil {
 		lockCtx, stopWaiting := context.WithTimeout(ctx, 200*time.Millisecond)
 		unlock, err = s.lockSnajpagentDeliveryDestination(lockCtx, ref)
 		stopWaiting()
-		stopEligible = err == nil
+		if err != nil && needDestination {
+			return result, err
+		}
+		op.destinationHeld = err == nil
 	}
 	target := stop.Target{Execution: lead.audience.handle, OriginalRoot: custody.Owner.SessionID, BindingRevision: custody.Binding.Revision, Owner: custody.Owner}
 	identity := backend.Identity{BackendID: string(ref.Backend), ScopeKey: grant.scope, ConversationID: ref.NativeID,
 		Directory: custody.Spec.Worker.WorkingDirectory, Generation: target.Execution.Generation}
-	services := runtime.services.protected
-	activity := &snajpagentStopActivity{ctx: ctx, id: identity, read: func(ctx context.Context) (backend.ActivitySnapshot, error) {
+	op.lead, op.target, op.identity, op.release = lead, target, identity, release
+	return op, nil
+}
+
+func (op *snajpagentObservation) connect(ctx context.Context) (*sessionview.Client, func(context.Context) error, error) {
+	client, peer, _, err := op.server.connectSnajpagentProtectedOwner(ctx, op.lead.custody)
+	return client, peer, err
+}
+
+func (s *Server) connectSnajpagentProtectedOwner(ctx context.Context, custody sessionlaunch.LeadCustody) (*sessionview.Client, func(context.Context) error, string, error) {
+	services := s.snajpagentHistory.services.protected
+	group, err := verifySnajpagentHistoryOwner(ctx, services.host, custody)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	dotdir := filepath.Join(custody.Spec.InstanceDirectory, "members", "lead", "dotdir")
+	executable := filepath.Join(s.config.PackageRoot, "bin", "snajpagent")
+	connect := ownerlaunch.ConnectView
+	if services.direct != nil && services.direct.connect != nil {
+		connect = services.direct.connect
+	}
+	client, peer, err := connect(ctx, dotdir, executable, custody.Owner, group)
+	owner := sessionview.Identity{SessionID: custody.Owner.SessionID, InstanceID: custody.Owner.InstanceID}
+	if err != nil || client == nil || peer == nil || client.Identity() != owner {
+		if client != nil {
+			_ = client.Close()
+		}
+		return nil, nil, "", sessionlaunch.ErrHeld
+	}
+	return client, peer, group, nil
+}
+
+func (op *snajpagentObservation) publish(ctx context.Context, peer func(context.Context) error) error {
+	op.runtime.publication.RLock()
+	defer func() {
+		if !op.publishing {
+			op.runtime.publication.RUnlock()
+		}
+	}()
+	scope := op.grant.audience.receipt
+	current, err := op.lead.reopen(ctx, scope)
+	if op.runtime.grants[scope] != op.grant || err != nil || !reflect.DeepEqual(current, op.lead.custody) ||
+		peer(ctx) != nil || ctx.Err() != nil || op.transport.boundJSON(op.ctx) != nil {
+		return sessionlaunch.ErrHeld
+	}
+	op.publishing = true
+	return nil
+}
+
+func (s *Server) resolveSnajpagentStopActivity(ctx context.Context, slug string) (conversation.BackendTarget, error) {
+	op, err := s.openSnajpagentObservation(ctx, slug, false)
+	if err != nil {
+		return conversation.BackendTarget{}, err
+	}
+	grant, lead, target := op.grant, op.lead, op.target
+	custody := lead.custody
+	dotdir := filepath.Join(custody.Spec.InstanceDirectory, "members", "lead", "dotdir")
+	executable := filepath.Join(s.config.PackageRoot, "bin", "snajpagent")
+	activity := &snajpagentStopActivity{ctx: op.ctx, id: op.identity, read: func(ctx context.Context) (backend.ActivitySnapshot, error) {
 		var withheld backend.ActivitySnapshot
 		readCtx, cancelRead := context.WithTimeout(ctx, time.Second)
 		defer cancelRead()
-		group, err := verifySnajpagentHistoryOwner(readCtx, services.host, custody)
+		client, peer, err := op.connect(readCtx)
 		if err != nil {
 			return withheld, err
 		}
-		dotdir := filepath.Join(custody.Spec.InstanceDirectory, "members", "lead", "dotdir")
-		executable := filepath.Join(s.config.PackageRoot, "bin", "snajpagent")
-		connect := ownerlaunch.ConnectView
-		if services.direct != nil && services.direct.connect != nil {
-			connect = services.direct.connect
-		}
-		client, peer, err := connect(readCtx, dotdir, executable, custody.Owner, group)
-		if err != nil || client == nil {
-			return withheld, sessionlaunch.ErrHeld
-		}
 		defer client.Close()
-		if peer == nil || client.Identity() != snajpagentStopIdentity(target) {
-			return withheld, sessionlaunch.ErrHeld
-		}
 		state, err := client.NextState(readCtx)
-		snapshot, proved := snajpagentActivitySnapshot(state, client.Identity(), ref.NativeID)
+		snapshot, proved := snajpagentActivitySnapshot(state, client.Identity(), op.identity.ConversationID)
 		if err != nil || !proved || !snajpagentStopExecution(custody, state) {
 			return withheld, sessionlaunch.ErrHeld
 		}
-		attached := sampleSnajpagentController(readCtx, dotdir, executable, custody.Owner, group)
+		attached := sampleSnajpagentController(readCtx, dotdir, executable, custody.Owner, custody.Supervisor.ControlGroup)
 		selector := ""
-		if stopEligible && client.Supports(sessionview.GoalPauseCapability) &&
+		if op.destinationHeld && s.snajpagentSelectedStop() && client.Supports(sessionview.GoalPauseCapability) &&
 			client.Supports(string(sessionview.TurnCancel)) && state.ActiveGoals.Owner == client.Identity() {
 			selector = s.snajpagentActivityStopSelector(readCtx, grant, lead, target, state)
 		}
-		runtime.publication.RLock()
-		defer func() {
-			if !publishing {
-				runtime.publication.RUnlock()
-			}
-		}()
-		current, err := lead.reopen(readCtx, scope)
-		if runtime.grants[scope] != grant || err != nil || !reflect.DeepEqual(current, custody) ||
-			peer(readCtx) != nil || transport.boundJSON(ctx) != nil {
-			return withheld, sessionlaunch.ErrHeld
+		queue, steer := "", ""
+		if op.destinationHeld {
+			queue, steer = op.composerOffers(readCtx, client, state)
+		}
+		if err := op.publish(readCtx, peer); err != nil {
+			return withheld, err
 		}
 		if selector != "" {
-			transport.Header().Set(snajpagentStopFrontierHeader, selector)
+			op.transport.Header().Set(snajpagentStopFrontierHeader, selector)
 		}
 		if attached != "" {
-			transport.Header().Set(snajpagentControllerAttachedHeader, attached)
+			op.transport.Header().Set(snajpagentControllerAttachedHeader, attached)
 		}
-		publishing = true
+		if queue != "" {
+			op.transport.Header().Set(snajpagentQueueFrontierHeader, queue)
+		}
+		if steer != "" {
+			op.transport.Header().Set(snajpagentSteerFrontierHeader, steer)
+		}
+		if queue != "" || steer != "" {
+			op.transport.checkPublication = s.config.SnajpagentNew.CheckOperator
+		}
 		return snapshot, nil
 	}}
-	return conversation.BackendTarget{Identity: identity, Operations: backend.Operations{Verify: activity, Activity: activity},
-		Capabilities: conversation.Capabilities{Read: true}, Release: release}, nil
+	return conversation.BackendTarget{Identity: op.identity, Operations: backend.Operations{Verify: activity, Activity: activity},
+		Capabilities: conversation.Capabilities{Read: true}, Release: op.release}, nil
 }
 
 func (s *Server) snajpagentActivityStopSelector(ctx context.Context, grant *snajpagentHistoryGrant,

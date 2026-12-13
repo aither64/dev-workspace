@@ -310,7 +310,10 @@ func (s *Server) resolveSnajpagentWebDirect(ctx context.Context, slug string) (t
 	grant := runtime.currentHistoryGrant(ctx)
 	transport, _ := ctx.Value(snajpagentHistoryWriteKey{}).(*snajpagentHistoryTransport)
 	selection, _ := ctx.Value(snajpagentWebDirectKey{}).(string)
-	if grant == nil || !grant.audience.lookupSend || grant.audience.receipt != scope || transport == nil || !messageDigestPattern.MatchString(selection) {
+	queueMutation, _ := ctx.Value(snajpagentWebQueueMutationKey{}).(bool)
+	composer := s.snajpagentProtectedComposer() && s.config.SnajpagentNew.CheckOperator(ctx) == nil
+	if grant == nil || !grant.audience.lookupSend || grant.audience.receipt != scope || transport == nil ||
+		(queueMutation && !composer || !queueMutation && !messageDigestPattern.MatchString(selection)) {
 		return target, sessionlaunch.ErrHeld
 	}
 	ctx, cancel := context.WithCancel(ctx)
@@ -391,10 +394,21 @@ func (s *Server) resolveSnajpagentWebDirect(ctx context.Context, slug string) (t
 		Directory: lead.Spec.Worker.WorkingDirectory, Generation: grant.audience.handle.Generation}
 	stagedRetry, _ := ctx.Value(snajpagentWebDirectRetryKey{}).(bool)
 	canSend := !stagedRetry && selectable && op.checkAction(ctx) == nil
+	if queueMutation {
+		return conversation.BackendTarget{
+			Identity: op.identity, Operations: backend.Operations{Verify: op, QueueMutate: op},
+			Capabilities:        conversation.Capabilities{QueueMutate: canSend},
+			LookupQueueMutation: op.MutateQueue, MutationLock: op, Release: op.release,
+		}, nil
+	}
 	target = conversation.BackendTarget{
 		Identity: op.identity, Operations: backend.Operations{Verify: op, Send: op},
 		Capabilities: conversation.Capabilities{Send: canSend}, LookupSend: op.Send,
 		MutationLock: op, Release: op.release,
+	}
+	if composer {
+		target.LookupDelivery = op.Send
+		target.Capabilities.InputDelivery = canSend
 	}
 	if runtime.services.protected.checkUpload != nil {
 		target.Attachments = op
@@ -480,6 +494,9 @@ func (op *snajpagentWebDirect) readAdmission(ctx context.Context, scope Snajpage
 }
 
 func (op *snajpagentWebDirect) Send(ctx context.Context, identity backend.Identity, request backend.SendRequest) (backend.SendResult, error) {
+	if request.Delivery != "" {
+		return op.sendComposer(ctx, identity, request)
+	}
 	return op.send(ctx, identity, request, nil)
 }
 
@@ -600,6 +617,11 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 	if sentFresh && (op.checkAction(ctx) != nil || files != nil && op.checkUpload(ctx) != nil) {
 		return held, sessionlaunch.ErrHeld
 	}
+	return op.publishSend(ctx, result, busy)
+}
+
+func (op *snajpagentWebDirect) publishSend(ctx context.Context, result backend.SendResult, busy bool) (backend.SendResult, error) {
+	held := backend.SendResult{Outcome: backend.Unknown}
 	op.runtime.publication.RLock()
 	if err := op.recheckLocked(ctx); err != nil {
 		op.runtime.publication.RUnlock()

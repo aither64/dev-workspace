@@ -1,0 +1,348 @@
+package web
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+
+	"github.com/aither64/codex-web/conversation/backend"
+	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"golang.org/x/sys/unix"
+)
+
+func TestProtectedComposerEnrollmentFencesDependentEffects(t *testing.T) {
+	dir := t.TempDir()
+	var info unix.Stat_t
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Lstat(dir, &info); err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	state := sessionview.State{AuthDirectory: sessionview.ManagedAuthDirectory{Device: uint64(info.Dev), Inode: info.Ino}}
+	installed := &SnajpagentNewServices{AuthDirectory: dir}
+	selection := snajpagentFrontierSelection{Provider: string(providerconfig.Gateway)}
+	check := func(ctx context.Context) error { return ctx.Err() }
+	samples := 0
+	value := EnrollmentValid
+	installed.CheckSubscriptionEnrollment = func(context.Context) (EnrollmentState, error) {
+		samples++
+		return value, nil
+	}
+	for _, action := range []inputdelivery.ComposerAction{inputdelivery.ComposerEnqueue, inputdelivery.ComposerSteer, inputdelivery.ComposerEdit} {
+		if err := recheckSnajpagentComposerEnrollment(ctx, installed, state, selection, action, check); err != nil {
+			t.Fatalf("gateway %s required enrollment: %v", action, err)
+		}
+	}
+	if samples != 0 {
+		t.Fatalf("gateway sampled enrollment %d times", samples)
+	}
+	installed.SelectionMenu = &providerconfig.LaunchMenu{Fallback: &providerconfig.SubscriptionFallback{}}
+	for _, action := range []inputdelivery.ComposerAction{inputdelivery.ComposerEnqueue, inputdelivery.ComposerSteer, inputdelivery.ComposerEdit} {
+		if err := recheckSnajpagentComposerEnrollment(ctx, installed, state, selection, action, check); err != nil {
+			t.Fatalf("enrolled fallback %s held: %v", action, err)
+		}
+	}
+	if samples != 3 {
+		t.Fatalf("fallback actions sampled enrollment %d times", samples)
+	}
+	value = EnrollmentExpired
+	if err := recheckSnajpagentComposerEnrollment(ctx, installed, state, selection, inputdelivery.ComposerEdit, check); err == nil || samples != 4 {
+		t.Fatalf("expired enrollment qualified edit: %v, samples %d", err, samples)
+	}
+	state.AuthDirectory.Inode++
+	if err := recheckSnajpagentComposerEnrollment(ctx, installed, state, selection, inputdelivery.ComposerSteer, check); err == nil || samples != 4 {
+		t.Fatalf("changed live enrollment directory was sampled: %v, samples %d", err, samples)
+	}
+	if err := recheckSnajpagentComposerEnrollment(ctx, installed, state, selection, inputdelivery.ComposerWithdraw, check); err != nil || samples != 4 {
+		t.Fatalf("withdrawal sampled or required provider enrollment: %v, samples %d", err, samples)
+	}
+}
+
+func TestProtectedComposerHTTPKeepsOriginalAdmission(t *testing.T) {
+	for _, test := range []struct {
+		action string
+		event  string
+		text   string
+	}{
+		{"followUp", "future_turn_queued", "queue work"},
+		{"steer", "steering_added", "steer current work"},
+		{"edit", "future_turn_edited", "replacement"},
+		{"withdraw", "future_turn_cancelled", ""},
+	} {
+		t.Run(test.action, func(t *testing.T) {
+			testProtectedComposerHTTP(t, test.action, test.event, test.text)
+		})
+	}
+}
+
+func TestProtectedComposerBrowser(t *testing.T) {
+	if os.Getenv("PORTAL_BROWSER_TEST") != "1" {
+		t.Skip("set PORTAL_BROWSER_TEST=1 to run mounted protected composer")
+	}
+	web := httptest.NewUnstartedServer(nil)
+	f := newProtectedDirectHTTPFixture(t, true)
+	f.config.BaseURL = "https://" + web.Listener.Addr().String()
+	f.reopenPaired(t, GatewayTurnsWrite)
+	f.server.snajpagentHistory.services.protected.turns = true
+	installed := f.server.config.SnajpagentNew
+	installed.ManagedSessionV1 = true
+	installed.CheckOperator = func(ctx context.Context) error { return ctx.Err() }
+	web.Config.Handler = f.server.Handler()
+	web.StartTLS()
+	defer web.Close()
+	cmd := exec.CommandContext(t.Context(), "node", "paging_browser_live_test.cjs", web.URL, f.audience.receipt.Slug, "composer")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("mounted protected composer: %v\n%s", err, output)
+	}
+}
+
+func testProtectedComposerHTTP(t *testing.T, action, event, text string) {
+	t.Helper()
+	f := newProtectedDirectHTTPFixture(t, true)
+	f.reopenPaired(t, GatewayTurnsWrite)
+	services := f.server.snajpagentHistory.services.protected
+	services.turns = true
+	installed := f.server.config.SnajpagentNew
+	installed.ManagedSessionV1 = true
+	installed.CheckOperator = func(ctx context.Context) error { return ctx.Err() }
+	landing := f.mountedRequest(t, "/"+f.audience.receipt.Slug+"/", "", nil)
+	f.grant, _ = f.server.snajpagentHistory.observedHistoryGrant(f.audience.receipt)
+	if landing.Code != http.StatusOK || f.grant == nil || !strings.Contains(landing.Body.String(), "data-protected-composer") {
+		t.Fatalf("protected composer landing = %d", landing.Code)
+	}
+	scope := f.grant.scope
+	base := "/codex/conversations/" + f.audience.receipt.Slug + "/"
+	turn := strings.Repeat("a", 32)
+	queueID := strings.Repeat("b", 32)
+	textSequence := 19
+	isMode := action == "followUp" || action == "steer"
+	var nativeID string
+	var run func(*initialInputWirePeer) error
+	await := func(phase string, response *protectedHistoryResponse) {
+		t.Helper()
+		if err := <-f.done; err != nil {
+			t.Fatalf("%s peer: %v, HTTP %d %s", phase, err, response.Code, response.Body)
+		}
+	}
+	var seq uint64 = 120
+	queuePage := func(w *initialInputWirePeer, owner ownerlaunch.Owner) error {
+		return w.exchange(initialInputFrame{"type": "queue_read", "session": owner.SessionID, "instance": owner.InstanceID, "after": 0},
+			initialInputFrame{"type": "queue_page", "status": "ok", "session": owner.SessionID, "instance": owner.InstanceID,
+				"watermark": initialInputFrame{"seq": seq, "end": 2000 + seq, "sha256": planDigest(fmt.Sprint(seq))},
+				"armed":     false, "more": false, "entries": []initialInputFrame{
+					{"queue_id": queueID, "queue_seq": 15, "text_seq": textSequence, "text": "old text", "editable": true},
+				}})
+	}
+	services.direct.connect = func(ctx context.Context, _, _ string, owner ownerlaunch.Owner, _ string) (*sessionview.Client, func(context.Context) error, error) {
+		f.connects.Add(1)
+		socket, done := startSnajpagentInitialInputPeer(t, func(w *initialInputWirePeer) error {
+			if err := w.exchange(initialInputFrame{"type": "hello", "version": 1}, initialInputFrame{
+				"type": "capabilities", "version": 1, "session": owner.SessionID, "instance": owner.InstanceID,
+				"features": []string{"observe", "control", "receipts", "queue", "steer", "queue_read", "queue_mutate"},
+			}); err != nil {
+				return err
+			}
+			if err := w.reply(initialInputFrame{"type": "state", "state": initialInputFrame{
+				"seq": seq, "end": 2000 + seq, "sha256": planDigest(fmt.Sprint(seq)), "schema": 4,
+				"active": true, "active_turn_id": turn, "managed_new_off_v1": 1,
+				"provider": "codex-lb", "model": "gpt-6", "effort": "high", "service_tier": "",
+			}}); err != nil {
+				return err
+			}
+			return run(w)
+		})
+		f.done = done
+		client, err := sessionview.Dial(ctx, socket, sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID})
+		return client, func(ctx context.Context) error { return ctx.Err() }, err
+	}
+	var selector string
+	if isMode {
+		run = (*initialInputWirePeer).closed
+		reply := f.mountedRequest(t, base+"activity", scope, nil)
+		await("activity", reply)
+		header := snajpagentQueueFrontierHeader
+		if action == "steer" {
+			header = snajpagentSteerFrontierHeader
+		}
+		selector = reply.Header().Get(header)
+		if reply.Code != http.StatusOK || !messageDigestPattern.MatchString(selector) ||
+			reply.Header().Get(snajpagentStopFrontierHeader) != "" {
+			t.Fatalf("activity did not offer %s independently of Stop: %d %s", action, reply.Code, reply.Body)
+		}
+	} else {
+		run = func(w *initialInputWirePeer) error {
+			if err := queuePage(w, f.host.owner); err != nil {
+				return err
+			}
+			return w.closed()
+		}
+		reply := f.mountedRequest(t, base+"queue", scope, nil)
+		await("queue list", reply)
+		var queue []backend.QueueEntry
+		if err := json.Unmarshal(reply.Body.Bytes(), &queue); err != nil || len(queue) != 1 || queue[0].Editable == nil || !*queue[0].Editable {
+			t.Fatalf("queue did not offer exact entry: %d %s %v", reply.Code, reply.Body, err)
+		}
+		selector = queue[0].ID
+	}
+	seq++ // The selector outlives streaming W when the action target still matches.
+	attempt := "f3a5e166-6ead-48f0-bc21-ff1996977b20"
+	post := func(retry bool) *protectedHistoryResponse {
+		t.Helper()
+		if isMode {
+			body, _ := json.Marshal(map[string]any{"delivery": action, "message": text, "clientUserMessageId": attempt, "retry": retry})
+			return f.post(t, scope, selector, string(body), nil, nil)
+		}
+		body := map[string]any{"action": action, "queuedSubmissionId": selector, "clientUserMessageId": attempt, "retry": retry}
+		if action == "edit" {
+			body["message"] = text
+		}
+		data, _ := json.Marshal(body)
+		return f.mountedRequest(t, base+"queue/mutate", scope, func(req *http.Request) {
+			req.Method = http.MethodPost
+			req.Header.Set("Origin", f.config.BaseURL)
+			req.Body, req.ContentLength = io.NopCloser(strings.NewReader(string(data))), int64(len(data))
+		})
+	}
+	terminal := func(status sessionview.ReceiptStatus) initialInputFrame {
+		reply := initialInputFrame{"type": "result", "id": nativeID, "status": status}
+		if action == "steer" {
+			reply["turn_id"] = turn
+		}
+		if !isMode {
+			reply["operation"] = "queue_mutate"
+			expected := initialInputFrame{"session": f.host.owner.SessionID, "instance": f.host.owner.InstanceID, "generation": 7,
+				"action": action, "queue_id": queueID, "queue_seq": 15, "text_seq": 19}
+			if action == "edit" {
+				expected["text_sha256"] = planDigest(text)
+			}
+			reply["expected"] = expected
+		}
+		if status == sessionview.Committed {
+			reply["seq"], reply["event"], reply["draft_cleared"] = seq+10, event, 0
+		}
+		return reply
+	}
+	staleContacts := int32(0)
+	switch action {
+	case "followUp":
+		body, _ := json.Marshal(map[string]any{"delivery": action, "message": text, "clientUserMessageId": attempt, "retry": false,
+			"attachmentIds": []string{"11111111-1111-4111-8111-111111111111"}})
+		refused := f.post(t, scope, selector, string(body), nil, nil)
+		if refused.Code != http.StatusForbidden || f.connects.Load() != 1 {
+			t.Fatalf("attachment-bearing delivery entered native custody: %d", refused.Code)
+		}
+	case "steer":
+		saved := turn
+		turn = strings.Repeat("d", 32)
+		run = (*initialInputWirePeer).closed
+		stale := post(false)
+		await("changed active turn", stale)
+		if stale.Code != http.StatusServiceUnavailable || !strings.Contains(stale.Body.String(), "message_not_sent") {
+			t.Fatalf("stale steer was not fenced: %d %s", stale.Code, stale.Body)
+		}
+		turn = saved
+		staleContacts++
+	case "edit":
+		textSequence++
+		run = func(w *initialInputWirePeer) error {
+			if err := f.directFixture(text).bindWire(w); err != nil {
+				return err
+			}
+			if err := queuePage(w, f.host.owner); err != nil {
+				return err
+			}
+			return w.closed()
+		}
+		stale := post(false)
+		await("changed effective queue text", stale)
+		if stale.Code != http.StatusServiceUnavailable || !strings.Contains(stale.Body.String(), "message_not_sent") {
+			t.Fatalf("changed queued entry was not fenced: %d %s", stale.Code, stale.Body)
+		}
+		textSequence--
+		staleContacts++
+	}
+	run = func(w *initialInputWirePeer) error {
+		if err := f.directFixture(text).bindWire(w); err != nil {
+			return fmt.Errorf("controller: %w", err)
+		}
+		if action != "steer" {
+			if err := queuePage(w, f.host.owner); err != nil {
+				return fmt.Errorf("controller queue read: %w", err)
+			}
+		}
+		lookup, err := w.read()
+		if err != nil {
+			return fmt.Errorf("before original receipt probe: %w", err)
+		}
+		nativeID, _ = lookup["id"].(string)
+		if lookup["type"] != "receipt" || len(lookup) != 2 || !snajpagentNativeID.MatchString(nativeID) {
+			return sessionlaunch.ErrConflict
+		}
+		if err := w.reply(initialInputFrame{"type": "result", "id": nativeID, "status": "unknown"}); err != nil {
+			return fmt.Errorf("original receipt probe: %w", err)
+		}
+		request := initialInputFrame{"type": action, "id": nativeID, "generation": 7, "text": text}
+		switch action {
+		case "followUp":
+			request["type"] = "queue"
+		case "steer":
+			request["turn_id"] = turn
+		default:
+			request["type"], request["action"], request["session"], request["instance"] = "queue_mutate", action, f.host.owner.SessionID, f.host.owner.InstanceID
+			request["queue_id"], request["queue_seq"], request["text_seq"] = queueID, 15, 19
+			if action == "withdraw" {
+				delete(request, "text")
+			}
+		}
+		if err := w.expect(request); err != nil {
+			return fmt.Errorf("after original receipt probe: %w", err)
+		}
+		// Native records Pending, then the original connection disappears.
+		return w.reply(terminal(sessionview.Pending))
+	}
+	lost := post(false)
+	await("fresh POST", lost)
+	if lost.Code != http.StatusConflict || !strings.Contains(lost.Body.String(), "message_delivery_unknown") {
+		t.Fatalf("lost initial response = %d %s", lost.Code, lost.Body)
+	}
+	ref := f.audience.handle.Conversation
+	key := inputdelivery.ManagedKey{Kind: inputdelivery.ManagedComposer, Session: ref.Session,
+		Member: ref.Member, Conversation: ref.Incarnation, ExternalID: attempt}
+	f.withStore(t, func(store *inputdelivery.ManagedStore) error {
+		row, err := store.Load(t.Context(), key)
+		if err != nil || row.Claim == nil || row.Claim.RequestID != nativeID || !row.InputIssued ||
+			row.InputProof.State != inputdelivery.ManagedProofPending {
+			t.Fatalf("typed pending claim = %+v, %v", row, err)
+		}
+		return nil
+	})
+	f.send.Store(false)
+	sendChecks := f.sendChecks.Load()
+	run = func(w *initialInputWirePeer) error {
+		if err := w.exchange(initialInputFrame{"type": "receipt", "id": nativeID}, terminal(sessionview.Committed)); err != nil {
+			return err
+		}
+		return w.closed()
+	}
+	recovered := post(true)
+	await("Check delivery", recovered)
+	var receipt backend.SendReceipt
+	if err := json.Unmarshal(recovered.Body.Bytes(), &receipt); err != nil || recovered.Code != http.StatusAccepted ||
+		receipt.ClientUserMessageID != attempt || receipt.Steered != (action == "steer") ||
+		(action == "steer" && receipt.TurnID != turn) || f.sendChecks.Load() != sendChecks || f.connects.Load() != 3+staleContacts {
+		t.Fatalf("original passive receipt = %d %s, error %v, native contacts %d", recovered.Code, recovered.Body, err, f.connects.Load())
+	}
+}

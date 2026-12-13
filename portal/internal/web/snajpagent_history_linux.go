@@ -214,11 +214,16 @@ func (s *Server) resolveSnajpagentHistory(ctx context.Context, request conversat
 	if runtime == nil || !valid || member != "" || s.config.TransitionLock == "" {
 		return target, sessionlaunch.ErrHeld
 	}
-	if request.Operation == "message" && request.Method == http.MethodPost && request.Mutation && s.snajpagentProtectedDirect() {
+	if request.Method == http.MethodPost && request.Mutation &&
+		(request.Operation == "message" && s.snajpagentProtectedDirect() ||
+			request.Operation == "queue/mutate" && s.snajpagentProtectedComposer()) {
 		return s.resolveSnajpagentWebDirect(ctx, slug)
 	}
 	if request.Operation == "activity" && request.Method == http.MethodGet && !request.Mutation && s.snajpagentLiveActivity() {
 		return s.resolveSnajpagentStopActivity(ctx, slug)
+	}
+	if request.Operation == "queue" && request.Method == http.MethodGet && !request.Mutation && s.snajpagentProtectedComposer() {
+		return s.resolveSnajpagentQueueView(ctx, slug)
 	}
 	if request.Operation == "interrupt" && request.Method == http.MethodPost && request.Mutation && runtime.services.protected != nil {
 		return s.resolveSnajpagentWebStop(ctx, slug)
@@ -865,6 +870,8 @@ func (s *Server) dispatchSnajpagentHistory(w http.ResponseWriter, req *http.Requ
 	send := message && s.snajpagentProtectedDirect()
 	stop := req.Method == http.MethodPost && operation == "interrupt"
 	activity := req.Method == http.MethodGet && operation == "activity" && req.URL.RawQuery == "" && s.snajpagentLiveActivity()
+	queue := req.Method == http.MethodGet && operation == "queue" && req.URL.RawQuery == "" && s.snajpagentProtectedComposer()
+	queueMutation := req.Method == http.MethodPost && operation == "queue/mutate" && s.snajpagentProtectedComposer()
 	if stop && !managed {
 		runtime := s.snajpagentHistoryIssuer()
 		if runtime == nil {
@@ -896,14 +903,14 @@ func (s *Server) dispatchSnajpagentHistory(w http.ResponseWriter, req *http.Requ
 	if handler == nil || s.snajpagentHistory.services.protected == nil ||
 		len(values) != 1 || member != "" || req.URL.ForceQuery ||
 		req.URL.EscapedPath() != "/codex/conversations/"+slug+"/"+operation ||
-		(!send && !stop && !provider && !activity && !goalRead && !goalWrite && !goalPolicy &&
+		(!send && !stop && !provider && !activity && !goalRead && !goalWrite && !goalPolicy && !queue && !queueMutation &&
 			(operation != "thread/page" || req.Method != http.MethodGet ||
 				req.URL.RawQuery != "" && !s.snajpagentProtectedPaging())) {
 		refuseSnajpagentHTTP(w, req, http.NotFound)
 		return true
 	}
 	if runtime := s.snajpagentHistoryIssuer(); runtime != nil {
-		if !send && !stop && !provider && !goalWrite && !goalPolicyWrite && !s.snajpagentHistoryIngress(req) {
+		if !send && !stop && !provider && !goalWrite && !goalPolicyWrite && !queueMutation && !s.snajpagentHistoryIngress(req) {
 			refuseSnajpagentHTTP(w, req, http.NotFound)
 			return true
 		}
@@ -929,7 +936,7 @@ func (s *Server) dispatchSnajpagentHistory(w http.ResponseWriter, req *http.Requ
 		s.serveSnajpagentProvider(w, req, slug, operation)
 		return true
 	}
-	if send && !s.stageSnajpagentWebDirect(w, req) || stop && !s.stageSnajpagentWebStop(w, req) {
+	if (send || queueMutation) && !s.stageSnajpagentWebDirect(w, req, queueMutation) || stop && !s.stageSnajpagentWebStop(w, req) {
 		return true
 	}
 	if (goalWrite || goalPolicyWrite) && !s.stageSnajpagentGoalWrite(w, req) {
@@ -943,12 +950,19 @@ func (s *Server) dispatchSnajpagentHistory(w http.ResponseWriter, req *http.Requ
 	return true
 }
 
-func (s *Server) stageSnajpagentWebDirect(w http.ResponseWriter, req *http.Request) bool {
+func (s *Server) stageSnajpagentWebDirect(w http.ResponseWriter, req *http.Request, queueMutation bool) bool {
 	origins := req.Header.Values("Origin")
 	frontiers := req.Header.Values(snajpagentSendFrontierHeader)
 	transport := newSnajpagentHistoryTransport(w)
+	selection := ""
+	if queueMutation && len(frontiers) != 0 || !queueMutation && (len(frontiers) != 1 || !messageDigestPattern.MatchString(frontiers[0])) {
+		refuseSnajpagentHTTP(w, req, http.NotFound)
+		return false
+	}
+	if !queueMutation {
+		selection = frontiers[0]
+	}
 	if !s.snajpagentCanonicalHost(req) || len(origins) != 1 || origins[0] != s.config.BaseURL ||
-		len(frontiers) != 1 || !messageDigestPattern.MatchString(frontiers[0]) ||
 		req.URL.RawQuery != "" || !snajpagentPrivateHTTP1(req) ||
 		len(req.TransferEncoding) != 0 || req.Body == nil || req.ContentLength <= 0 ||
 		transport == nil {
@@ -962,7 +976,8 @@ func (s *Server) stageSnajpagentWebDirect(w http.ResponseWriter, req *http.Reque
 		})
 		return false
 	}
-	ctx := context.WithValue(req.Context(), snajpagentWebDirectKey{}, frontiers[0])
+	ctx := context.WithValue(req.Context(), snajpagentWebDirectKey{}, selection)
+	ctx = context.WithValue(ctx, snajpagentWebQueueMutationKey{}, queueMutation)
 	ctx = context.WithValue(ctx, snajpagentWebDirectRetryKey{}, snajpagentStagedRetry(body))
 	*req = *req.WithContext(ctx)
 	return true
@@ -970,6 +985,7 @@ func (s *Server) stageSnajpagentWebDirect(w http.ResponseWriter, req *http.Reque
 
 type snajpagentWebStopKey struct{}
 type snajpagentWebDirectRetryKey struct{}
+type snajpagentWebQueueMutationKey struct{}
 
 func (s *Server) stageSnajpagentWebStop(w http.ResponseWriter, req *http.Request) bool {
 	origins := req.Header.Values("Origin")
@@ -1044,6 +1060,7 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 	}
 	upload := runtime.services.protected.checkUpload
 	allowAttachments := upload != nil && upload(ctx) == nil
+	allowComposer := s.snajpagentProtectedComposer() && s.config.SnajpagentNew.CheckOperator(ctx) == nil
 	runtime.publication.RLock()
 	current, err := lead.reopen(ctx, scope)
 	if runtime.grants[scope] != grant || err != nil || !reflect.DeepEqual(current, lead.custody) {
@@ -1086,6 +1103,7 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 		ProtectedLead: true, ProtectedNavigation: trackingErr == nil, ProtectedPaging: s.snajpagentProtectedPaging(), ProtectedDirectKey: directKey,
 		ProtectedTurns:            s.snajpagentProtectedPaging() && runtime.services.protected.turns,
 		ProtectedStop:             s.snajpagentSelectedStop(),
+		ProtectedComposer:         directKey != "" && allowComposer,
 		ProtectedActivity:         s.snajpagentLiveActivity(),
 		ProtectedSend:             directKey != "" && runtime.services.protected.admitSend != nil,
 		ProtectedAttachments:      directKey != "" && allowAttachments,
