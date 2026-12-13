@@ -114,7 +114,7 @@ func resolveSnajpagentSelectionMenu(authority snajpagentNewAuthority) (*provider
 	initialProfile := slices.IndexFunc(menu.Profiles, func(profile providerconfig.LaunchProfile) bool {
 		return profile.HostProvider == wire.Initial.Provider
 	})
-	if initialProfile < 0 {
+	if initialProfile != 0 {
 		return nil, errSnajpagentNewAuthority
 	}
 	menu.Initial = providerconfig.Selection{Profile: menu.Profiles[initialProfile].Native,

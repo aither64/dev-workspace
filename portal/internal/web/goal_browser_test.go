@@ -113,8 +113,24 @@ func TestGoalViewProjectionAndBrowser(t *testing.T) {
 		ProtectedLead: true, SessionBackend: "snajpagent", GoalPolicySupported: true,
 	})
 	if markup := policyOnly.Body.String(); policyOnly.Code != http.StatusOK ||
-		!strings.Contains(markup, `id="goal-policy"`) || strings.Contains(markup, `id="goal-strip"`) {
+		strings.Count(markup, `id="codex-settings-dialog"`) != 1 ||
+		!strings.Contains(markup, `id="goal-policy"`) || strings.Contains(markup, `id="goal-strip"`) ||
+		strings.Contains(markup, `id="codex-provider"`) {
 		t.Fatal("protected automatic settings require only their own capability")
+	}
+	both := httptest.NewRecorder()
+	server.render(both, "session", pageData{
+		Session:       &session.Summary{Manifest: session.Manifest{Slug: "goal-fixture"}},
+		ProtectedLead: true, SessionBackend: "snajpagent", GoalPolicySupported: true,
+		ProtectedProviderSettings: strings.Repeat("a", 64), ProtectedProviderWrite: true,
+	})
+	if markup := both.Body.String(); both.Code != http.StatusOK ||
+		strings.Count(markup, `id="codex-settings-dialog"`) != 1 ||
+		!strings.Contains(markup, `id="codex-settings-provider-tab"`) ||
+		!strings.Contains(markup, `id="codex-settings-automation-tab"`) ||
+		!strings.Contains(markup, `id="goal-policy"`) ||
+		!strings.Contains(markup, `id="codex-settings-save"`) {
+		t.Fatal("provider and Automation must share one dialog and one Save")
 	}
 	args := []string{"--test", "goal_browser_test.cjs"}
 	if os.Getenv("PORTAL_BROWSER_TEST") == "1" {

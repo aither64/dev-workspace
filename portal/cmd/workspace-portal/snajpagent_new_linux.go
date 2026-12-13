@@ -221,10 +221,13 @@ func (decision *snajpagentColdDecision) composePaired(ctx context.Context) (*por
 		}
 		return ctx.Err()
 	}
-	services.CheckHistoryPair = services.CheckAuthority
+	services.CheckHistoryPair = baseCheck
 	if menu != nil && len(menu.Profiles) == 2 {
 		services.CheckSubscriptionEnrollment = bindSnajpagentEnrollment(
 			decision.options, services, decision.ordinary, verifySnajpagentEnrollmentPair)
+	}
+	if menu != nil {
+		services.CheckProviderMenu = services.CheckAuthority
 	}
 	services.CheckStopRecovery = services.CheckAuthority
 	if services.GatewayTurns == portalweb.GatewayTurnsWrite {

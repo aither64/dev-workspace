@@ -88,6 +88,26 @@ notifications, Play sound and Keep open. Click a switch's label or focus it and
 press Space to change it. These preferences save when changed; the model and
 reasoning dialog keeps its separate **Save** action.
 
+## Managed lead settings
+
+On a qualified managed lead, **Settings** opens the provider controls,
+automatic goals, or both, according to the current grants. **Next turn**
+shows the writer's confirmed primary selection. **Fallback** describes the
+frozen launch configuration. **Local readiness** describes the gateway key
+reference and the workspace's subscription enrollment when the portal can
+verify them. The portal leaves enrollment to the native command line.
+
+**Last completed response** describes the provider, model and reasoning
+effort used by the same live writer. If fallback was used, the portal marks
+that route. A Daybreak request or accepted response confirms neither
+entitlement nor treatment.
+
+Select **Save** to change the next-turn settings. If the result is uncertain,
+use **Check status**. The tab keeps the original request and checks its
+receipt after reopening Settings or reloading the page. A confirmed receipt
+describes that request. The **Next turn** display can show a later change
+made in the terminal.
+
 ## Optional Codex questions
 
 Optional questions appear in their original Codex message and in a panel below

@@ -367,6 +367,8 @@ type pageData struct {
 	SnajpagentAutomaticGoalsSupported bool
 	ProtectedGoalField                bool
 	ProtectedGoalAccounting           bool
+	ProtectedProviderSettings         string
+	ProtectedProviderWrite            bool
 }
 
 type teamRoleOption struct {

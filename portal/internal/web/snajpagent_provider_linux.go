@@ -18,6 +18,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/primaryselection"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"golang.org/x/sys/unix"
@@ -120,11 +121,29 @@ func snajpagentProviderMethod(method, operation string) bool {
 	}
 }
 
+func (s *Server) checkSnajpagentProviderOperator(ctx context.Context, write bool) error {
+	installed := s.config.SnajpagentNew
+	if installed == nil || !installed.ManagedSessionV1 || installed.CheckOperator == nil ||
+		(installed.GatewayTurns != GatewayTurnsWrite && (write || installed.GatewayTurns != GatewayTurnsRead)) {
+		return sessionlaunch.ErrHeld
+	}
+	return installed.CheckOperator(ctx)
+}
+
+func (s *Server) checkSnajpagentProviderMenu(ctx context.Context) error {
+	installed := s.config.SnajpagentNew
+	if installed == nil || installed.CheckProviderMenu == nil {
+		return sessionlaunch.ErrHeld
+	}
+	return installed.CheckProviderMenu(ctx)
+}
+
 func (s *Server) freezeSnajpagentProvider(ctx context.Context, method, operation, slug string) (*snajpagentProviderRequest, error) {
 	runtime := s.snajpagentHistory
 	grant := runtime.currentHistoryGrant(ctx)
 	scope := s.snajpagentHistoryScope(slug)
-	if grant == nil || grant.audience.receipt != scope || runtime.services.protected.selectionMenu == nil {
+	if grant == nil || grant.audience.receipt != scope ||
+		s.checkSnajpagentProviderOperator(ctx, method == http.MethodPost) != nil {
 		return nil, sessionlaunch.ErrHeld
 	}
 	lead, err := s.openProtectedHistoryLead(ctx, scope)
@@ -132,7 +151,9 @@ func (s *Server) freezeSnajpagentProvider(ctx context.Context, method, operation
 		return nil, err
 	}
 	defer lead.release()
-	if lead.audience != grant.audience || s.bindSnajpagentSelectionLaunch(ctx, lead) != nil {
+	if lead.audience != grant.audience || !lead.custody.Spec.Worker.AllowPrimarySelection ||
+		(operation != "worker-provider/operation" && (s.checkSnajpagentProviderMenu(ctx) != nil ||
+			s.bindSnajpagentSelectionLaunch(ctx, lead) != nil)) {
 		return nil, sessionlaunch.ErrHeld
 	}
 	ref := grant.audience.handle.Conversation
@@ -164,7 +185,10 @@ func (a *snajpagentProviderRequest) check(ctx context.Context) error {
 		return sessionlaunch.ErrHeld
 	}
 	services := a.runtime.services.protected
-	if services.selectionMenu == nil || services.checkPair == nil || services.checkPair(ctx) != nil || !a.current(ctx) {
+	if (a.operation != "worker-provider/operation" && (services.selectionMenu == nil ||
+		a.server.checkSnajpagentProviderMenu(ctx) != nil)) ||
+		a.server.checkSnajpagentProviderOperator(ctx, a.method == http.MethodPost) != nil ||
+		services.checkPair == nil || services.checkPair(ctx) != nil || !a.current(ctx) {
 		return sessionlaunch.ErrHeld
 	}
 	return nil
@@ -269,7 +293,8 @@ func (a *snajpagentProviderRequest) admitLocked(ctx context.Context, identity ba
 		return result, err
 	}
 	if lead.audience != a.grant.audience || !reflect.DeepEqual(lead.custody, a.custody) ||
-		a.server.bindSnajpagentSelectionLaunch(ctx, lead) != nil || !sameSnajpagentSelectionLaunch(lead.selectionLaunch, a.launch) {
+		(a.launch != nil && (a.server.bindSnajpagentSelectionLaunch(ctx, lead) != nil ||
+			!sameSnajpagentSelectionLaunch(lead.selectionLaunch, a.launch))) {
 		lead.release()
 		return result, sessionlaunch.ErrHeld
 	}
@@ -292,6 +317,9 @@ func (a *snajpagentProviderRequest) admitLocked(ctx context.Context, identity ba
 	result = primaryselection.Admission{
 		Scope: scope, Check: check, Release: release,
 		Live: func(ctx context.Context) (primaryselection.LiveLead, error) {
+			if a.server.checkSnajpagentProviderMenu(ctx) != nil {
+				return primaryselection.LiveLead{}, sessionlaunch.ErrHeld
+			}
 			current, err := OpenSnajpagentReadyLead(ctx, a.grant.audience.receipt, lead.binding, lead.admit)
 			if err != nil || !reflect.DeepEqual(current, lead.custody) {
 				return primaryselection.LiveLead{}, sessionlaunch.ErrHeld
@@ -301,7 +329,7 @@ func (a *snajpagentProviderRequest) admitLocked(ctx context.Context, identity ba
 				return primaryselection.LiveLead{}, err
 			}
 			launch, err := a.server.snajpagentSelectionLaunch(ctx, current)
-			if err != nil || !sameSnajpagentSelectionLaunch(launch, a.launch) {
+			if err != nil || a.launch != nil && !sameSnajpagentSelectionLaunch(launch, a.launch) {
 				return primaryselection.LiveLead{}, sessionlaunch.ErrHeld
 			}
 			return primaryselection.LiveLead{Custody: current, Host: host, Supervisor: observed, Worker: worker, Selection: launch}, nil
@@ -319,10 +347,39 @@ func (a *snajpagentProviderRequest) admitLocked(ctx context.Context, identity ba
 			return catalog, nil
 		},
 	}
-	if dispatch {
-		return result, nil
+	if access == primaryselection.ReadSelection {
+		menu := a.runtime.services.protected.selectionMenu.Clone()
+		result.Observations = func(ctx context.Context, owner ownerlaunch.Owner, state sessionview.State) (*backend.WorkerProviderObservations, error) {
+			if owner != lead.custody.Owner {
+				return nil, sessionlaunch.ErrHeld
+			}
+			return snajpagentProviderObservations(ctx, a.server.config.SnajpagentNew, menu, state, check)
+		}
 	}
 	if access == primaryselection.Change {
+		menu := a.runtime.services.protected.selectionMenu
+		result.BeforeSelection = func(ctx context.Context, state sessionview.State, target sessionview.PrimarySettings) error {
+			if check(ctx) != nil {
+				return sessionlaunch.ErrHeld
+			}
+			if target.Provider == string(providerconfig.Gateway) && !snajpagentGatewayKeyReadable(menu.Profiles[0].KeyFile) {
+				return &backend.WorkerProviderError{Code: "invalid_target"}
+			}
+			if target.Provider != string(providerconfig.Subscription) && menu.Fallback == nil {
+				return ctx.Err()
+			}
+			enrollment, err := snajpagentWriterEnrollment(ctx, a.server.config.SnajpagentNew, state, check)
+			if err != nil || enrollment == "" {
+				return sessionlaunch.ErrHeld
+			}
+			if enrollment != EnrollmentValid {
+				return &backend.WorkerProviderError{Code: "invalid_target"}
+			}
+			return nil
+		}
+		if dispatch {
+			return result, nil
+		}
 		result.Preflight = func(ctx context.Context, selected primaryselection.Scope, origin primaryselection.Origin,
 			requestID string, store *inputdelivery.ManagedStore,
 		) error {
@@ -370,7 +427,8 @@ func (s *Server) publishSnajpagentProvider(ctx context.Context, transport *snajp
 	}
 	defer lead.release()
 	if lead.audience != access.grant.audience || !reflect.DeepEqual(lead.custody, access.custody) ||
-		s.bindSnajpagentSelectionLaunch(ctx, lead) != nil || !sameSnajpagentSelectionLaunch(lead.selectionLaunch, access.launch) ||
+		(access.launch != nil && (s.bindSnajpagentSelectionLaunch(ctx, lead) != nil ||
+			!sameSnajpagentSelectionLaunch(lead.selectionLaunch, access.launch))) ||
 		access.check(ctx) != nil || transport.boundWrite(ctx) != nil {
 		return false
 	}
@@ -473,6 +531,22 @@ func (b *snajpagentProviderEncodingBudget) state(state backend.WorkerProviderSta
 	}
 	for _, choice := range state.Choices {
 		if !b.take(64, choice.ID, choice.Label) {
+			return false
+		}
+	}
+	if o := state.Observations; o != nil {
+		for _, profile := range o.Profiles {
+			if !b.take(64, profile.ProviderID, profile.State) {
+				return false
+			}
+		}
+		if f := o.Fallback; f != nil && !b.take(128, f.ProviderID, f.Model, f.ReasoningEffort) {
+			return false
+		}
+		if r := o.LastCompleted; r != nil && !b.take(128, r.ProviderID, r.Model, r.ReasoningEffort) {
+			return false
+		}
+		if d := o.FallbackStatus; d != nil && (!b.take(64, d.Status) || d.Program != nil && !b.take(0, *d.Program)) {
 			return false
 		}
 	}

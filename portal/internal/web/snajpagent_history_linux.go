@@ -185,7 +185,8 @@ func (s *Server) snajpagentHistoryHandler() (http.Handler, error) {
 		return nil, err
 	}
 	if s.snajpagentHistory.services.protected != nil {
-		if s.snajpagentHistory.services.protected.selectionMenu != nil {
+		if s.snajpagentHistory.services.protected.selectionMenu != nil ||
+			(s.config.SnajpagentNew != nil && s.config.SnajpagentNew.ManagedSessionV1) {
 			s.snajpagentHistory.provider, err = conversation.NewBackendHandler(conversation.BackendOptions{
 				Resolver:       conversation.BackendResolverFunc(s.resolveSnajpagentProvider),
 				AllowedOrigins: s.trustedOrigins, BasePath: "/codex", Shutdown: s.stopping, Logger: s.config.Logger,
@@ -1029,18 +1030,27 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 	managedGoals := lead.custody.Spec.Worker.GoalPolicyV1
 	installed := s.config.SnajpagentNew
 	operator := managedGoals && s.verifySnajpagentGoalOperator(ctx) == nil
+	providerSettings := ""
+	if runtime.provider != nil && lead.custody.Spec.Worker.AllowPrimarySelection &&
+		s.checkSnajpagentProviderOperator(ctx, false) == nil {
+		ref := lead.audience.handle.Conversation
+		providerSettings = planDigest("snajpagent-provider-v1\x00" + ref.Session.Incarnation +
+			ref.Incarnation + lead.audience.handle.Generation + lead.audience.receiptSHA256)
+	}
 	s.render(transport, "session", pageData{
 		ProtectedLead: true, ProtectedPaging: s.snajpagentProtectedPaging(), ProtectedDirectKey: directKey,
-		ProtectedSend:           directKey != "" && runtime.services.protected.admitSend != nil,
-		ProtectedResources:      grant.resources != nil && lead.custody.Spec.Worker.ManagedNewV1 != "",
-		GoalReadSupported:       true,
-		GoalWriteSupported:      operator && installed.CheckGoalWrite != nil && installed.CheckGoalWrite(ctx) == nil,
-		GoalPolicySupported:     operator && installed.CheckGoalPolicy != nil && installed.CheckGoalPolicy(ctx) == nil,
-		ProtectedGoalField:      managedGoals && installed != nil && installed.CheckGoalField != nil && installed.CheckGoalField(ctx) == nil,
-		ProtectedGoalAccounting: managedGoals,
-		ForkAvailable:           runtime.services.protected.admitForkTransfer != nil,
-		ForkInheritsSettings:    runtime.services.protected.admitForkTransfer != nil,
-		MaxMessageBytes:         session.MaxMessageBytes, SessionBackend: string(snajpagentNewBackend), ConversationScope: grant.scope,
+		ProtectedSend:             directKey != "" && runtime.services.protected.admitSend != nil,
+		ProtectedResources:        grant.resources != nil && lead.custody.Spec.Worker.ManagedNewV1 != "",
+		GoalReadSupported:         true,
+		GoalWriteSupported:        operator && installed.CheckGoalWrite != nil && installed.CheckGoalWrite(ctx) == nil,
+		GoalPolicySupported:       operator && installed.CheckGoalPolicy != nil && installed.CheckGoalPolicy(ctx) == nil,
+		ProtectedGoalField:        managedGoals && installed != nil && installed.CheckGoalField != nil && installed.CheckGoalField(ctx) == nil,
+		ProtectedGoalAccounting:   managedGoals,
+		ProtectedProviderSettings: providerSettings,
+		ProtectedProviderWrite:    providerSettings != "" && s.checkSnajpagentProviderOperator(ctx, true) == nil,
+		ForkAvailable:             runtime.services.protected.admitForkTransfer != nil,
+		ForkInheritsSettings:      runtime.services.protected.admitForkTransfer != nil,
+		MaxMessageBytes:           session.MaxMessageBytes, SessionBackend: string(snajpagentNewBackend), ConversationScope: grant.scope,
 		Session:      &session.Summary{Manifest: session.Manifest{Slug: slug, Sensitive: lead.audience.sensitive}},
 		CreationDate: time.Now().Format(time.DateOnly),
 	})

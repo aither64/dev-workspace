@@ -58,6 +58,9 @@ type SnajpagentNewServices struct {
 	// SelectionMenu is the root-managed finite launch menu. Nil preserves the
 	// existing nonselectable owner contract.
 	SelectionMenu *providerconfig.LaunchMenu
+	// CheckProviderMenu revalidates the menu and its catalog independently
+	// of the grant to read an original, already saved operation receipt.
+	CheckProviderMenu func(context.Context) error
 	// ManagedSessionV1 is set only by the qualified app/native composition.
 	ManagedSessionV1 bool
 	CheckOperator    func(context.Context) error

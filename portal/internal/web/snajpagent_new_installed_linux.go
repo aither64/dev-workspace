@@ -217,12 +217,16 @@ func checkInstalledSnajpagentEnrollment(ctx context.Context, config providerconf
 	if err := privatePreparationDirectory(authDirectory); err != nil {
 		return fmt.Errorf("%w: workspace auth directory unavailable", sessionlaunch.ErrHeld)
 	}
-	info, err := os.Stat(config.GatewayKeyFile)
-	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 ||
-		unix.Faccessat(unix.AT_FDCWD, config.GatewayKeyFile, unix.R_OK, unix.AT_EACCESS) != nil {
+	if !snajpagentGatewayKeyReadable(config.GatewayKeyFile) {
 		return fmt.Errorf("%w: installed gateway credential file unavailable", sessionlaunch.ErrHeld)
 	}
 	return nil
+}
+
+func snajpagentGatewayKeyReadable(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular() && info.Size() > 0 &&
+		unix.Faccessat(unix.AT_FDCWD, path, unix.R_OK, unix.AT_EACCESS) == nil
 }
 
 func (s *Server) admitInstalledSnajpagentConfig(ctx context.Context, config providerconfig.Config, receipt snajpagentCreationReceipt) error {

@@ -35,8 +35,9 @@
           {{if .GoalReadSupported}}<button id="goal-strip" type="button" class="quiet" data-goal-write="{{.GoalWriteSupported}}" data-goal-field="{{.ProtectedGoalField}}" data-goal-accounting="{{.ProtectedGoalAccounting}}" aria-haspopup="dialog" aria-controls="goal-dialog" hidden>Goals</button>{{end}}
           {{if and .GoalReadSupported .GoalWriteSupported (not .ProtectedSend)}}<button id="goal-set" type="button" class="quiet" aria-haspopup="dialog" aria-controls="goal-dialog" hidden disabled>Set goal</button>{{end}}
           {{if .ForkAvailable}}{{template "session-fork-open" .}}{{end}}
+          {{if or .ProtectedProviderSettings .GoalPolicySupported}}<button id="codex-settings-open" class="quiet" type="button" aria-haspopup="dialog" aria-controls="codex-settings-dialog">Settings</button>{{end}}
         </div>
-        {{if .GoalPolicySupported}}<details id="protected-goal-settings"><summary>Automation</summary>{{template "session-goal-policy" .}}</details>{{end}}
+        {{if or .ProtectedProviderSettings .GoalPolicySupported}}{{template "session-settings-popup" .}}{{end}}
         {{template "session-connection-notice"}}
         <div class="transcript-history">
           {{if .ProtectedPaging}}<div id="history-controls" class="history-controls" hidden><button id="load-older" type="button" class="quiet" hidden>Load older</button><button id="repair-history" type="button" class="quiet" hidden>Retry history</button></div>{{end}}
@@ -266,22 +267,7 @@
         <p id="message-submission-status" class="notice warning" role="status" hidden></p>
         <p id="message-stop-status" class="notice warning" role="status" hidden></p>
           {{template "session-message-form" .}}
-        <dialog id="codex-settings-dialog" aria-labelledby="codex-settings-title">
-          <div class="section-heading"><h2 id="codex-settings-title">{{if eq .SessionBackend "pi"}}Pi{{else}}Codex{{end}} settings</h2><button id="codex-settings-close" type="button" class="quiet" aria-label="Close settings">Close</button></div>
-          <div id="codex-worker-provider" hidden>
-            <label>Provider<select id="codex-provider" disabled></select></label>
-            <p id="codex-provider-confirmed" class="muted"></p>
-            <div id="codex-provider-status" class="lane-status" role="status" aria-live="polite"></div>
-            <button id="codex-provider-save" type="button" disabled>Change provider</button>
-          </div>
-          <label>Model<select id="codex-model" data-model-select data-existing-settings="true" required><option value="">Loading models…</option></select></label>
-          <label>Reasoning<select id="codex-effort" data-effort-select data-existing-settings="true"><option value="">Loading efforts…</option></select></label>
-          <p class="muted">{{.TeamManagement.SettingsHelp}}</p>
-          <button type="button" class="quiet" id="codex-daybreak" aria-describedby="codex-daybreak-help" hidden disabled>Enable Daybreak</button>
-          <p class="muted" id="codex-daybreak-help" hidden></p>
-          <p id="codex-settings-status" class="lane-status" role="status"></p>
-          <button id="codex-settings-save" type="button" disabled>Save model and reasoning</button>
-        </dialog>
+          {{template "session-settings-popup" .}}
         {{end}}
       </section>
       {{end}}
@@ -530,6 +516,40 @@
           <p id="goal-policy-status" class="muted" role="status" hidden></p>
           <button id="goal-policy-retry" type="button" class="quiet" hidden>Retry change</button>
         </section>{{end}}
+{{end}}
+
+{{define "session-settings-popup"}}
+  <dialog id="codex-settings-dialog" aria-labelledby="codex-settings-title"{{if .ProtectedProviderSettings}} data-provider-settings="{{.ProtectedProviderSettings}}" data-provider-write="{{.ProtectedProviderWrite}}"{{end}}>
+    <div class="section-heading"><h2 id="codex-settings-title">{{if .ProtectedLead}}Settings{{else}}{{if eq .SessionBackend "pi"}}Pi{{else}}Codex{{end}} settings{{end}}</h2><button id="codex-settings-close" type="button" class="quiet" aria-label="Close settings">Close</button></div>
+    {{if and .ProtectedProviderSettings .GoalPolicySupported}}
+      <nav class="tabs" aria-label="Settings sections">
+        <button type="button" class="tab active" id="codex-settings-provider-tab" aria-controls="codex-settings-provider" aria-pressed="true">Provider</button>
+        <button type="button" class="tab" id="codex-settings-automation-tab" aria-controls="codex-settings-automation" aria-pressed="false">Automation</button>
+      </nav>
+    {{end}}
+    {{if or (not .ProtectedLead) .ProtectedProviderSettings}}
+    {{if .ProtectedLead}}<div id="codex-settings-provider">{{end}}
+      {{if .ProtectedLead}}<dl id="codex-provider-observations" hidden></dl>{{end}}
+      <div id="codex-worker-provider"{{if not .ProtectedLead}} hidden{{end}}>
+        <label>Provider<select id="codex-provider" disabled></select></label>
+        {{if not .ProtectedLead}}<p id="codex-provider-confirmed" class="muted"></p>
+        <div id="codex-provider-status" class="lane-status" role="status" aria-live="polite"></div>
+        <button id="codex-provider-save" type="button" disabled>Change provider</button>{{end}}
+      </div>
+      <label>Model<select id="codex-model"{{if not .ProtectedLead}} data-model-select data-existing-settings="true"{{end}} required><option value="">Loading models…</option></select></label>
+      <label>Reasoning<select id="codex-effort"{{if not .ProtectedLead}} data-effort-select data-existing-settings="true"{{end}}><option value="">Loading efforts…</option></select></label>
+      {{if not .ProtectedLead}}<p class="muted">{{.TeamManagement.SettingsHelp}}</p>
+      <button type="button" class="quiet" id="codex-daybreak" aria-describedby="codex-daybreak-help" hidden disabled>Enable Daybreak</button>
+      <p class="muted" id="codex-daybreak-help" hidden></p>{{end}}
+      <p id="codex-settings-status" class="lane-status" role="status"></p>
+      {{if .ProtectedLead}}<button id="codex-settings-check" type="button" class="quiet" hidden>Check status</button>{{end}}
+      {{if or (not .ProtectedLead) .ProtectedProviderWrite}}<button id="codex-settings-save" type="button" disabled>{{if .ProtectedLead}}Save{{else}}Save model and reasoning{{end}}</button>{{end}}
+    {{if .ProtectedLead}}</div>{{end}}
+    {{end}}
+    {{if and .ProtectedLead .GoalPolicySupported}}
+      <div id="codex-settings-automation"{{if .ProtectedProviderSettings}} hidden{{end}}>{{template "session-goal-policy" .}}</div>
+    {{end}}
+  </dialog>
 {{end}}
 
 {{define "session-fork-dialog"}}

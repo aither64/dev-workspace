@@ -184,7 +184,6 @@ func PrepareSelectable(config Config, menu LaunchMenu) (Prepared, error) {
 		}
 		ini.WriteString("exact_token_count = false\n")
 		for _, model := range profile.Models {
-			fmt.Fprintf(&ini, "\n[model-alias %s/%s]\nmodel = %s\n", profile.Native, model.ID, model.ID)
 			encoded, _ := json.Marshal(model.Efforts)
 			fmt.Fprintf(&ini, "\n[model-limit %s/%s]\nreasoning_efforts = %s\n", profile.Native, model.ID, encoded)
 		}

@@ -111,11 +111,13 @@ type Catalog struct {
 // Change, supplies Preflight for the fresh native ID before the first save and
 // supplies AdmitDispatch to re-enter the same grant under the dispatch locks.
 type Admission struct {
-	Scope   Scope
-	Check   func(context.Context) error
-	Release func()
-	Live    func(context.Context) (LiveLead, error)
-	Catalog func(context.Context, ownerlaunch.Owner, sessionview.State) (Catalog, error)
+	Scope           Scope
+	Check           func(context.Context) error
+	Release         func()
+	Live            func(context.Context) (LiveLead, error)
+	Catalog         func(context.Context, ownerlaunch.Owner, sessionview.State) (Catalog, error)
+	Observations    func(context.Context, ownerlaunch.Owner, sessionview.State) (*backend.WorkerProviderObservations, error)
+	BeforeSelection func(context.Context, sessionview.State, sessionview.PrimarySettings) error
 	// Preflight synchronously borrows store for this callback only. File mode
 	// passes nil. The callback must not retain, reopen, relock, or close it.
 	Preflight     func(ctx context.Context, scope Scope, origin Origin, requestID string, store *inputdelivery.ManagedStore) error
@@ -397,11 +399,11 @@ func (l SelectionLaunch) permitsRecord(saved record) bool {
 	return original != nil && selected != nil && original.Source == saved.Original && selected.Source == saved.Selected
 }
 
-func validateManagedState(state sessionview.State, launch *SelectionLaunch) error {
+func validateManagedState(state sessionview.State, launch *SelectionLaunch, issue bool) error {
 	if launch != nil {
 		if launch.Request.GoalPolicyV1 {
 			if state.GoalPolicy.Present() && state.GoalPolicy.Selectable &&
-				state.GoalPolicy.Phase == sessionview.GoalPolicyActive {
+				(!issue || state.GoalPolicy.Phase == sessionview.GoalPolicyActive) {
 				return nil
 			}
 		} else if state.ManagedNewSelectV1 && !state.ManagedNewOffV1 {
@@ -465,14 +467,14 @@ func (a Admission) observe(ctx context.Context, id backend.Identity, issue bool)
 	if err != nil {
 		return selection{}, err
 	}
-	result, err := a.catalog(ctx, view)
+	result, err := a.catalog(ctx, view, issue)
 	if err != nil {
 		_ = view.client.Close()
 	}
 	return result, err
 }
 
-func (a Admission) catalog(ctx context.Context, view connected) (selection, error) {
+func (a Admission) catalog(ctx context.Context, view connected, issue bool) (selection, error) {
 	if err := a.check(ctx); err != nil {
 		return selection{}, err
 	}
@@ -483,7 +485,7 @@ func (a Admission) catalog(ctx context.Context, view connected) (selection, erro
 	if err != nil {
 		return selection{}, err
 	}
-	if err := validateManagedState(state, view.launch); err != nil {
+	if err := validateManagedState(state, view.launch, issue); err != nil {
 		return selection{}, err
 	}
 	catalog, err := a.Catalog(ctx, view.origin.Owner, state)
@@ -573,7 +575,17 @@ func (c Client) ReadWorkerProvider(ctx context.Context, id backend.Identity) (ba
 		return backend.WorkerProviderState{}, unavailable(err)
 	}
 	defer s.client.Close()
-	return s.snapshot(a.Scope), nil
+	result := s.snapshot(a.Scope)
+	if a.Observations != nil {
+		result.Observations, err = a.Observations(ctx, s.origin.Owner, s.native)
+		if err != nil {
+			return backend.WorkerProviderState{}, unavailable(err)
+		}
+		if err := a.recheckPeer(ctx, s.check); err != nil {
+			return backend.WorkerProviderState{}, unavailable(err)
+		}
+	}
+	return result, nil
 }
 
 func (c Client) WorkerProviderModels(ctx context.Context, id backend.Identity, provider string) ([]backend.Model, error) {
@@ -653,6 +665,15 @@ func (c Client) ChangeWorkerProvider(ctx context.Context, id backend.Identity, c
 	if err != nil {
 		return backend.WorkerProviderOperation{}, err
 	}
+	if a.BeforeSelection != nil {
+		if err := a.BeforeSelection(ctx, s.native, record.Request.Target); err != nil {
+			var disposition *backend.WorkerProviderError
+			if errors.As(err, &disposition) {
+				return backend.WorkerProviderOperation{}, err
+			}
+			return backend.WorkerProviderOperation{}, unavailable(err)
+		}
+	}
 	if a.Preflight != nil {
 		if err := a.Preflight(ctx, a.Scope, record.Origin, record.Request.RequestID, opened.managed); err != nil {
 			return backend.WorkerProviderOperation{}, unavailable(err)
@@ -695,7 +716,7 @@ func (c Client) ChangeWorkerProvider(ctx context.Context, id backend.Identity, c
 			return backend.WorkerProviderOperation{}, err
 		}
 	}
-	return c.dispatch(ctx, a, opened, s.connected, record)
+	return c.dispatch(ctx, a, opened, s, record)
 }
 
 func (c Client) reenterRepeat(ctx context.Context, id backend.Identity, uuid string, a *Admission,
@@ -822,15 +843,23 @@ func (s selection) issue(scope Scope, change backend.WorkerProviderChange) (reco
 			ExpectedSettingsRevision: s.native.SettingsRevision, Target: target}}, nil
 }
 
-func (c Client) dispatch(ctx context.Context, a Admission, opened *operationStore, view connected, saved record) (backend.WorkerProviderOperation, error) {
-	if err := a.recheckPeer(ctx, view.check); err != nil {
+func (c Client) dispatch(ctx context.Context, a Admission, opened *operationStore, view selection, saved record) (backend.WorkerProviderOperation, error) {
+	check := func(ctx context.Context) error {
+		if a.BeforeSelection != nil {
+			if err := a.BeforeSelection(ctx, view.native, saved.Request.Target); err != nil {
+				return err
+			}
+		}
+		return a.recheckPeer(ctx, view.check)
+	}
+	if err := check(ctx); err != nil {
 		return c.finish(ctx, a, opened, saved, terminal{State: "failed", Reason: "selection_not_entered"})
 	}
 	controller, err := view.client.AcquireController(ctx)
 	if err != nil {
 		return c.finish(ctx, a, opened, saved, terminal{State: "failed", Reason: "selection_not_entered"})
 	}
-	if err := a.recheckPeer(ctx, view.check); err != nil {
+	if err := check(ctx); err != nil {
 		return c.finish(ctx, a, opened, saved, terminal{State: "failed", Reason: "selection_not_entered"})
 	}
 	receipt, err := view.client.SelectPrimary(ctx, controller, saved.Request)
@@ -840,7 +869,7 @@ func (c Client) dispatch(ctx context.Context, a Admission, opened *operationStor
 		}
 		receipt, err = view.client.AwaitSelectPrimaryReceipt(ctx, saved.Request)
 	}
-	return c.resolve(ctx, a, opened, view, saved, receipt, err)
+	return c.resolve(ctx, a, opened, view.connected, saved, receipt, err)
 }
 
 func (c Client) ReadWorkerProviderOperation(ctx context.Context, id backend.Identity, uuid string) (
@@ -899,7 +928,7 @@ func (c Client) recover(ctx context.Context, a Admission, id backend.Identity, o
 	}
 	defer view.client.Close()
 	state, stateErr := view.client.NextState(ctx)
-	if stateErr != nil || validateManagedState(state, view.launch) != nil ||
+	if stateErr != nil || validateManagedState(state, view.launch, false) != nil ||
 		view.launch != nil && !view.launch.permitsRecord(saved) || view.check(ctx) != nil {
 		if err := a.check(ctx); err != nil {
 			return backend.WorkerProviderOperation{}, unavailable(err)

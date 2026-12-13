@@ -27,7 +27,6 @@ func selectableProviderConfig(menu providerconfig.LaunchMenu) providerconfig.Con
 		GatewayKeyFile:            gateway.KeyFile,
 		GatewayExactTokenCountOff: true,
 		Primary:                   menu.Initial,
-		Fallback:                  menu.Fallback,
 	}
 }
 

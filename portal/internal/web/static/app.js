@@ -2057,6 +2057,189 @@
 
   const loadGoalPolicy = () => import("/static/goal-ui.js?v=5");
 
+  function mountProtectedSettings({page, browser, assets, current, slug, scope, request, fetchRequest}) {
+    const dialog = page.getElementById("codex-settings-dialog");
+    if (!dialog) return null;
+    const providerPanel = page.getElementById("codex-settings-provider");
+    const automationPanel = page.getElementById("codex-settings-automation");
+    const providerTab = page.getElementById("codex-settings-provider-tab");
+    const automationTab = page.getElementById("codex-settings-automation-tab");
+    const active = () => current() && dialog.open;
+    const options = init => {
+      const headers = new Headers(init?.headers);
+      headers.set("X-Workspace-Conversation-Scope", scope);
+      return {...init, headers, mode: "same-origin", credentials: "same-origin", redirect: "error", cache: "no-store"};
+    };
+    let policy = null, worker = null, catalogRead = 0;
+    const updatePolicy = () => {
+      if (active() && automationPanel && !automationPanel.hidden) void policy?.refresh();
+    };
+    const selectPanel = automation => {
+      if (!providerTab || !automationTab) return;
+      providerPanel.hidden = automation;
+      automationPanel.hidden = !automation;
+      providerTab.setAttribute("aria-pressed", String(!automation));
+      automationTab.setAttribute("aria-pressed", String(automation));
+      providerTab.classList.toggle("active", !automation);
+      automationTab.classList.toggle("active", automation);
+      if (automation) updatePolicy();
+      else policy?.suspend();
+    };
+    providerTab?.addEventListener("click", () => selectPanel(false));
+    automationTab?.addEventListener("click", () => selectPanel(true));
+    if (automationPanel) void loadGoalPolicy().then(({mountGoalPolicyView}) => {
+      if (!current()) return;
+      policy = mountGoalPolicyView({document: page, path: `/codex/conversations/${encodeURIComponent(slug)}/goal-policy`,
+        isCurrent: active, canChange: () => active() && !automationPanel.hidden,
+        pendingMessage: "The automatic goal setting is pending. Wait for the current turn to finish or use Stop, then select Retry change.",
+        request: async (target, init) => {
+          const value = await request(target, options(init));
+          policy.setIdle(active() && value.idle === true);
+          return value;
+        }});
+      updatePolicy();
+    });
+    if (providerPanel) {
+      const provider = page.getElementById("codex-provider");
+      const model = page.getElementById("codex-model");
+      const effort = page.getElementById("codex-effort");
+      const save = page.getElementById("codex-settings-save");
+      const check = page.getElementById("codex-settings-check");
+      const status = page.getElementById("codex-provider-status");
+      const observations = page.getElementById("codex-provider-observations");
+      const writable = dialog.dataset.providerWrite === "true";
+      let state = {}, catalog = [], draft = null;
+      const option = (value, label) => {
+        const node = page.createElement("option"); node.value = value; node.textContent = label;
+        return node;
+      };
+      const select = (control, entries, value) => {
+        control.replaceChildren(option("", ""), ...entries.map(entry => option(entry.value, entry.label)));
+        control.value = value || "";
+      };
+      const efforts = () => catalog.find(entry => entry.model === draft?.model)?.supportedReasoningEfforts || [];
+      const render = () => {
+        const current = state.current;
+        const disabled = !active() || !writable || state.busy || state.pending || !state.usable || !current;
+        provider.disabled = disabled;
+        model.disabled = disabled || !catalog.length;
+        effort.disabled = model.disabled || !efforts().length;
+        if (save) save.disabled = disabled || !current.choices.some(choice => choice.id === draft?.providerId) ||
+          !efforts().some(choice => choice.reasoningEffort === draft?.reasoningEffort) ||
+          ["providerId", "model", "reasoningEffort"].every(key => draft?.[key] === current[key]);
+        check.hidden = !state.pending;
+        check.disabled = state.busy || !state.usable;
+        status.textContent = state.message || "";
+        observations.replaceChildren();
+        observations.hidden = state.busy && !current;
+        const row = (name, value) => {
+          const term = page.createElement("dt"), description = page.createElement("dd");
+          term.textContent = name; description.textContent = value; observations.append(term, description);
+        };
+        if (!current) {
+          if (!observations.hidden) row("Next turn", "Unavailable");
+          return;
+        }
+        const label = id => current.choices.find(choice => choice.id === id)?.label || id;
+        const route = value => [label(value.providerId), value.model, value.reasoningEffort].join(" · ");
+        row("Next turn", route(current));
+        const seen = current.observations;
+        if (!seen) return;
+        if (Object.hasOwn(seen, "fallback")) {
+          const fallback = seen.fallback;
+          row("Fallback", fallback === null ? "Off" :
+            route(fallback) + (fallback.daybreak ? " · Daybreak requested for fallback" : ""));
+        }
+        const local = {key_readable:"Gateway key readable", key_unavailable:"Gateway key unavailable",
+          valid:"Enrollment valid", absent:"No enrollment", expired:"Enrollment expired",
+          refresh_due:"Enrollment due for refresh", unknown:"Enrollment status unknown"};
+        const readiness = (seen.profiles || []).filter(value => Object.hasOwn(local, value.state))
+          .map(value => `${label(value.providerId)} · ${local[value.state]}`);
+        if (readiness.length) row("Local readiness", readiness.join("\n"));
+        if (seen.lastCompleted) row("Last completed response", route(seen.lastCompleted) + (seen.lastCompleted.fallback ? " · Fallback" : ""));
+        if (seen.fallbackStatus) {
+          const {status: stage, program} = seen.fallbackStatus;
+          row("Daybreak status for fallback", [stage, program].filter(Boolean).join(" · "));
+        }
+      };
+      const renderModels = () => {
+        select(model, catalog.map(value => ({value:value.model, label:value.displayName || value.model})), draft?.model);
+        select(effort, efforts().map(value => ({value:value.reasoningEffort, label:value.reasoningEffort})), draft?.reasoningEffort);
+        render();
+      };
+      const readTargetModels = async () => {
+        const expected = draft?.providerId, read = ++catalogRead;
+        catalog = []; renderModels();
+        if (!expected || !writable || !active() || state.pending) return;
+        try {
+          const models = await worker.models(expected);
+          if (!active() || read !== catalogRead || draft?.providerId !== expected || !Array.isArray(models)) return;
+          catalog = models; renderModels();
+        } catch (_) {
+          if (active() && read === catalogRead) status.textContent = "Models could not be loaded. Close settings and try again.";
+        }
+      };
+      const providerClient = assets.createConversationClient({id: slug, basePath: "/codex", fetch: (path, init) => {
+        if (!active()) return Promise.reject(new Error("Conversation backend is unavailable"));
+        return fetchRequest(path, options(init));
+      }});
+      let storage;
+      try {storage = browser.sessionStorage;} catch (_) {}
+      const setup = import("/static/codex-providers.js?v=12").then(({createExplicitWorkerProviderSettings}) => {
+        worker = createExplicitWorkerProviderSettings({client: providerClient, currentScope: active,
+          createAttemptStore: codec => assets.createDurableAttemptStore({...codec, storage,
+            key: `workspace-portal.worker-provider.${dialog.dataset.providerSettings}`}),
+          onChange(next) {
+            const previous = state;
+            state = next;
+            if (next.current && next.current !== previous.current) {
+              if (!draft || next.receipt?.state === "completed") draft = {...next.current};
+              select(provider, next.current.choices.map(value => ({value:value.id, label:value.label})), draft.providerId);
+              void readTargetModels();
+            } else render();
+          }});
+      });
+      page.getElementById("codex-settings-open")?.addEventListener("click", async () => {
+        await setup;
+        if (active()) void worker.open();
+      });
+      provider.addEventListener("change", () => {
+        draft = {providerId: provider.value, model: "", reasoningEffort: ""}; void readTargetModels();
+      });
+      model.addEventListener("change", () => {
+        draft.model = model.value; draft.reasoningEffort = ""; renderModels();
+      });
+      effort.addEventListener("change", () => {draft.reasoningEffort = effort.value; render();});
+      save?.addEventListener("click", () => {
+        if (save.disabled || !active()) return;
+        const changes = {};
+        for (const key of ["model", "reasoningEffort"]) {
+          if (draft[key] !== state.current[key]) changes[key] = draft[key];
+        }
+        void worker.change(draft.providerId, changes);
+      });
+      check.addEventListener("click", () => {if (active()) void worker?.refresh();});
+      dialog.addEventListener("close", () => {
+        draft = null; catalog = []; state = {}; renderModels();
+      });
+    }
+    const suspend = () => {
+      ++catalogRead;
+      worker?.close(); policy?.suspend();
+    };
+    page.getElementById("codex-settings-open")?.addEventListener("click", () => {
+      if (!current() || dialog.open) return;
+      dialog.showModal();
+      updatePolicy();
+    });
+    page.getElementById("codex-settings-close")?.addEventListener("click", () => dialog.close());
+    dialog.addEventListener("close", suspend);
+    return {suspend() {
+      if (dialog.open) dialog.close();
+      suspend();
+    }, refresh: updatePolicy};
+  }
+
   const mountProtectedLeadConversation = ({body, page, browser, assets, request, fetchRequest}) => {
     const slug = body.dataset.session;
     const {conversationScope: scope, sessionBackend: backend} = body.dataset;
@@ -2066,8 +2249,7 @@
     const entries = page.getElementById("transcript-entries");
     const notice = page.getElementById("conversation-connection");
     const transcript = paging ? page.getElementById("transcript") : null;
-    const goalSettings = page.getElementById("protected-goal-settings");
-    let retired = false, navigating = false, goalView = null, protectedGoalPolicy = null;
+    let retired = false, navigating = false, goalView = null, protectedSettings = null;
     const client = createProtectedLeadClient({slug, scope, paging, direct, request, onRetired: retire});
     if (!entries || !notice) return;
     if (!client || !hasTranscriptPagingHelpers(assets)) {
@@ -2142,7 +2324,7 @@
       clear();
       composer?.pause();
       goalView?.invalidate?.();
-      protectedGoalPolicy?.suspend();
+      protectedSettings?.suspend();
       clearResources?.();
       sync?.destroy();
       showConnectionLoss("Conversation backend is unavailable", () => {
@@ -2211,7 +2393,7 @@
         displayedFrontier = paging && !history.gap && typeof value === "string" && /^[0-9a-f]{64}$/.test(value) ? value : "";
         retryKind = "";
         composer?.update();
-        if (goalSettings?.open && (reset || changed.size)) void protectedGoalPolicy?.refresh();
+        if (reset || changed.size) protectedSettings?.refresh();
       }
       renderHistoryControls();
       if (anchor?.isConnected) {
@@ -2331,34 +2513,18 @@
           goalPage: scopedGoal(goals.goalPage), accounting: goalStrip.dataset.goalAccounting === "true",
           goalField, canReadField, canWrite,
           readEditObjective: selection => goalField({...selection, field: "objective"}),
-          canEditObjective: () => canWrite() && canReadField() && Boolean(goalSettings),
+          canEditObjective: () => canWrite() && canReadField() && Boolean(page.getElementById("goal-policy")),
           mutateGoalDirectory: scopedGoal(goals.mutateGoalDirectory),
         }});
     }
-    if (goalSettings) {
-      void loadGoalPolicy().then(({mountGoalPolicyView}) => {
-        if (!currentGoalScope()) return;
-        const path = `/codex/conversations/${encodeURIComponent(slug)}/goal-policy`;
-        protectedGoalPolicy = mountGoalPolicyView({document: page, path, isCurrent: currentGoalScope,
-          pendingMessage: "The automatic goal setting is pending. Wait for the current turn to finish or use Stop, then select Retry change.",
-          canChange: () => goalSettings.open && currentGoalScope(), request: async (target, options) => {
-            const value = await request(target, {...options, mode: "same-origin", credentials: "same-origin",
-              redirect: "error", cache: "no-store", headers: {"X-Workspace-Conversation-Scope": scope}});
-            protectedGoalPolicy.setIdle(currentGoalScope() && value.idle === true);
-            return value;
-          }});
-        goalSettings.addEventListener("toggle", () => {
-          if (goalSettings.open) void protectedGoalPolicy.refresh();
-          else protectedGoalPolicy.suspend();
-        });
-        if (goalSettings.open) void protectedGoalPolicy.refresh();
-      });
-    }
+    protectedSettings = createSettingsPopup({protectedOptions: {
+      page, browser, assets, current: currentGoalScope, slug, scope, request, fetchRequest,
+    }});
     clearResources = mountProtectedResources({
       body, page, browser, assets, request, currentScope: () => !retired && currentScope(),
       isRetired: () => retired, onRetired: retire,
     });
-    const suspend = () => { clear(); composer?.pause(); protectedGoalPolicy?.suspend(); clearResources?.(); };
+    const suspend = () => { clear(); composer?.pause(); protectedSettings?.suspend(); clearResources?.(); };
     browser.addEventListener("pagehide", suspend);
     page.addEventListener("visibilitychange", () => { if (page.hidden) suspend(); });
     return {sendFrontier: () => {
@@ -9085,7 +9251,8 @@
 
   const {createWorkerProviderSettings, workerProviderOperationText, renderProviderOperation} = await import("/static/codex-providers.js?v=13");
   // Both settings popups share the same draft, validation and uncertain-save rules.
-  const createSettingsPopup = ({prefix, editable, targetClient, onConfirm, onSaved, onDaybreakSaved, onBusy = () => {}, catalog = () => models, loadCatalog = null, targetKey = () => conversationID, onProviderConfirmed = () => {}}) => {
+  function createSettingsPopup({prefix, editable, targetClient, onConfirm, onSaved, onDaybreakSaved, onBusy = () => {}, catalog = () => models, loadCatalog = null, targetKey = () => conversationID, onProviderConfirmed = () => {}, protectedOptions}) {
+    if (protectedOptions) return mountProtectedSettings(protectedOptions);
     const dialog = document.getElementById(`${prefix}-settings-dialog`);
     if (!dialog) return null;
     const modelSelect = document.getElementById(`${prefix}-model`);
@@ -9321,7 +9488,7 @@
     dialog.addEventListener("close", () => {worker.close(); ++providerCatalogRead; controller.cancel();});
     controller.render();
     return controller;
-  };
+  }
   const editButton = document.getElementById("codex-settings-open");
   const renderCodexSettingsSummary = () => {
     const summary = document.getElementById("codex-settings-summary");

@@ -76,6 +76,9 @@ func TestSnajpagentSelectableLaunchMapsCurrentPrimaryForSend(t *testing.T) {
 
 func TestSnajpagentAcceptedProviderCommitsSelectableBytes(t *testing.T) {
 	menu := testSnajpagentSelectionMenu()
+	menu.Fallback = &providerconfig.SubscriptionFallback{
+		Model: providerconfig.Model{ID: "subscription-model", Effort: "high"}, Daybreak: true,
+	}
 	config := selectableProviderConfig(menu)
 	prepared, err := providerconfig.PrepareSelectable(config, menu.Clone())
 	if err != nil {
@@ -88,6 +91,10 @@ func TestSnajpagentAcceptedProviderCommitsSelectableBytes(t *testing.T) {
 	got, err := snajpagentAcceptedProvider(config, receipt, &menu)
 	if err != nil || string(got) != string(prepared.INI) {
 		t.Fatalf("selectable accepted bytes differ: %v", err)
+	}
+	if strings.Contains(string(got), "[model-alias ") ||
+		strings.Count(string(got), "fallback_model = ") != 1 || strings.Count(string(got), "fallback_daybreak = true") != 1 {
+		t.Fatal("selectable launch must use literal models and a single frozen fallback")
 	}
 	changed := menu.Clone()
 	changed.Profiles[0].Models[0].Efforts = []string{"low"}

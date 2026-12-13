@@ -664,7 +664,7 @@ func TestManagedPrimaryResolveRechecksAdmissionAfterPeer(t *testing.T) {
 				return err
 			}
 			opened := &operationStore{legacy: f.Store}
-			result, err := f.Client.dispatch(ctx, a, opened, selection.connected, saved)
+			result, err := f.Client.dispatch(ctx, a, opened, selection, saved)
 			return result, err, checks
 		}()
 		if providerCode(err) != "provider_unavailable" || !errors.Is(err, context.Canceled) ||
@@ -1061,7 +1061,7 @@ func TestManagedPrimaryPairedDispatchAdmission(t *testing.T) {
 			}
 			return err
 		}
-		got, err := f.dispatch(t.Context(), *a, opened, selected.connected, saved)
+		got, err := f.dispatch(t.Context(), *a, opened, selected, saved)
 		if providerCode(err) != "provider_unavailable" || !errors.Is(err, errEvidence) ||
 			got.OperationID != "" || checks != 2 || fixtureFile(t, f.events) != "R" {
 			t.Fatalf("withdrawal inside peer check = %+v, %v, checks=%d frames=%q",
@@ -1095,7 +1095,7 @@ func TestManagedPrimaryPairedDispatchAdmission(t *testing.T) {
 			checks++
 			return check(ctx)
 		}
-		got, err := f.dispatch(t.Context(), *a, opened, selected.connected, saved)
+		got, err := f.dispatch(t.Context(), *a, opened, selected, saved)
 		if err != nil || got.State != "failed" || got.Reason != "selection_not_entered" || checks != 1 ||
 			fixtureFile(t, f.events) != "R" {
 			t.Fatalf("busy controller = %+v, %v, checks=%d frames=%q", got, err, checks, fixtureFile(t, f.events))

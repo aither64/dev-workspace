@@ -35,6 +35,11 @@ type State struct {
 	ManagedNewSelectV1 bool
 	// GoalPolicy is the negotiated managed lead policy. A zero value is absent.
 	GoalPolicy ManagedGoalPolicy
+	// Routing observations are optional and have no part in settings CAS.
+	LastCompleted    CompletedResponseRoute
+	FallbackDaybreak FallbackDaybreakObservation
+	// AuthDirectory identifies the original writer's open managed directory.
+	AuthDirectory ManagedAuthDirectory
 	// ProtectedDirectRevision is an idle one-shot offer for a conditional
 	// direct submission. It is empty when this exact observation has no offer.
 	ProtectedDirectRevision string
@@ -45,6 +50,10 @@ type State struct {
 type stateObservation struct {
 	State
 	authDirectory managedAuthDirectory
+}
+
+type ManagedAuthDirectory struct {
+	Device, Inode uint64
 }
 
 type managedAuthDirectory struct {
@@ -133,6 +142,7 @@ func decodeState(reply message, previous stateObservation, goalOwner Identity, s
 			return stateObservation{}, err
 		}
 		state.authDirectory = directory
+		state.AuthDirectory = ManagedAuthDirectory{Device: directory.device, Inode: directory.inode}
 	}
 	if previous.Schema != 0 && state.authDirectory != previous.authDirectory {
 		return stateObservation{}, protocolField("managed auth directory changed")
@@ -140,6 +150,8 @@ func decodeState(reply message, previous stateObservation, goalOwner Identity, s
 	if !validJournalBoundary(state.Sequence, state.End, state.SHA256) {
 		return stateObservation{}, protocolField("journal boundary")
 	}
+	state.LastCompleted = decodeCompletedResponseRoute(inner["last_completed_response"], state.Sequence)
+	state.FallbackDaybreak = decodeFallbackDaybreakObservation(inner["fallback_daybreak"])
 	if turn, present := inner["active_turn_id"]; present {
 		if bytes.Equal(turn, []byte("null")) {
 			if state.Active {

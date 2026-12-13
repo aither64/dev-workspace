@@ -13,6 +13,55 @@ const workerSelection = (providerId = "pool", revision = "revision-one") => ({re
   inherited:true, defaultProviderId:"pool", model:"source-model", reasoningEffort:"xhigh",
   choices:[{id:"openai",label:"Subscription"},{id:"pool",label:"Pool"}]});
 
+test("explicit Settings retains the exact request across reload and keeps a later CLI selection", async () => {
+  const {createExplicitWorkerProviderSettings} = await import(moduleURL);
+  const settings = revision => ({...workerSelection("pool", revision), inherited:false, defaultProviderId:""});
+  const id = "11111111-1111-4111-8111-111111111111";
+  let stored = null, broken = false, calls = [], view, observed = settings("first"), recovery;
+  const client = {
+    workerProvider: async () => {calls.push("state"); return observed;},
+    changeWorkerProvider: async intent => {calls.push(["write", structuredClone(intent)]); throw Error("lost");},
+    workerProviderOperation: async operationId => {calls.push(["receipt", operationId]); return recovery();},
+  };
+  const make = () => createExplicitWorkerProviderSettings({client, currentScope: () => true, randomUUID: () => id,
+    createAttemptStore: ({decode}) => ({
+      load: () => stored ? [decode(stored.id, JSON.parse(JSON.stringify(stored)))] : [],
+      store: value => {if (broken) return false; stored = structuredClone(value); return true;},
+      remove: () => {stored = null; return true;},
+    }), onChange: state => {view = state;}});
+  let dialog = make();
+  await dialog.open();
+  await dialog.change("openai", {model:"new-model"});
+  assert(view.pending);
+  const original = structuredClone(stored.intent);
+  assert(!Object.hasOwn(original, "reasoningEffort"));
+  dialog.close();
+
+  dialog = make(); calls = [];
+  recovery = () => {throw Object.assign(Error("miss"), {code:"operation_not_found"});};
+  await dialog.open();
+  await dialog.change("pool", {});
+  assert.deepEqual(calls, [["receipt", id]]);
+  assert.deepEqual(stored.intent, original);
+  recovery = () => ({operationId:id, state:"completed", requested:{...original, reasoningEffort:"xhigh"},
+    applied:{...settings("second"), providerId:"openai", model:"new-model"}});
+  await dialog.refresh();
+  assert(view.pending);
+  assert.deepEqual(stored.intent, original);
+  observed = settings("cli-newest");
+  recovery = () => ({operationId:id, state:"completed", requested:original,
+    applied:{...settings("second"), providerId:"openai", model:"new-model"}});
+  await dialog.refresh();
+  assert.equal(view.current.revision, "cli-newest");
+  assert.equal(view.receipt.applied.revision, "second");
+  assert.equal(stored, null);
+  assert.equal(view.message, "Settings change confirmed.");
+  assert.deepEqual(calls, [["receipt", id], ["receipt", id], ["receipt", id], "state"]);
+  broken = true;
+  await dialog.change("openai", {model:"different"});
+  assert.equal(calls.length, 4);
+});
+
 test("worker settings retire late reads/models for a different dialog worker", async () => {
   const {createWorkerProviderSettings} = await import(moduleURL);
   for (const fail of [false,true]) {
@@ -147,7 +196,7 @@ test("worker feedback names all-worker and exact-worker scope and never implies 
 test("the shipped settings popup submits provider and model drafts independently", async (t) => {
   const helpers = await import(moduleURL);
   const source = readFileSync(__dirname+"/static/app.js","utf8");
-  const start = source.indexOf("  const createSettingsPopup = "), end = source.indexOf("  const editButton = ",start);
+  const start = source.indexOf("  function createSettingsPopup("), end = source.indexOf("  const editButton = ",start);
   for (const submit of ["provider", "model", "model-error"]) await t.test(submit, async () => {
     const element = () => ({value:"",options:[],disabled:false,hidden:false,ownText:"",children:[],parentElement:{hidden:false},listeners:{},
       get textContent(){return this.ownText+this.children.map(child=>child.textContent||"").join("");},
