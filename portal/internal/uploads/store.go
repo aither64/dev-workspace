@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"sort"
@@ -36,6 +37,7 @@ import (
 
 const maxCatalogBytes = 16 << 20
 const maxRecords = 10000
+const maxUploadChecksums = 4096
 const draftLifetime = 7 * 24 * time.Hour
 
 // DefaultPromptFiles bounds ordinary prompts and durable session preparations.
@@ -299,7 +301,7 @@ func (store *Store) readCatalog(retained bool) (catalog, error) {
 		return catalog{}, errors.New("upload catalog exceeds its record limit")
 	}
 	for id, record := range data.Files {
-		if !idPattern.MatchString(id) || record.ID != id || record.Size < 0 || record.Offset < 0 || record.Offset > record.Size || len(record.Checksums) > 4096 {
+		if !idPattern.MatchString(id) || record.ID != id || record.Size < 0 || record.Offset < 0 || record.Offset > record.Size || len(record.Checksums) > maxUploadChecksums {
 			return catalog{}, errors.New("invalid upload record")
 		}
 	}
@@ -342,7 +344,7 @@ func (store *Store) compact(data *catalog, reclaimed map[string]bool) bool {
 		}
 	}
 	for id, file := range data.Files {
-		if file.State != "uploading" && len(file.Checksums) != 0 {
+		if file.State != "uploading" && file.State != "ready" && len(file.Checksums) != 0 {
 			file.Checksums = nil
 			data.Files[id] = file
 			changed = true
@@ -401,6 +403,32 @@ func (store *Store) SessionScope(ctx context.Context, slug, thread, epoch string
 		return true, nil
 	})
 	return result, err
+}
+
+// ExistingSessionScope reads an exact bound scope without allocating one.
+func (store *Store) ExistingSessionScope(ctx context.Context, slug, thread, epoch string) (Scope, error) {
+	lock, err := store.lockCatalog(ctx, true)
+	if err != nil {
+		return Scope{}, err
+	}
+	defer lock.Close()
+	data, err := store.readCatalog(true)
+	if err != nil {
+		return Scope{}, err
+	}
+	var found Scope
+	for _, scope := range data.Scopes {
+		if !scope.Deleted && !scope.Draft && scope.Slug == slug && scope.Thread == thread && scope.Epoch == epoch {
+			if found.ID != "" {
+				return Scope{}, ErrUploadCustody
+			}
+			found = scope
+		}
+	}
+	if found.ID == "" {
+		return Scope{}, os.ErrNotExist
+	}
+	return found, ctx.Err()
 }
 
 func (store *Store) Scope(ctx context.Context, id string) (Scope, error) {
@@ -539,7 +567,11 @@ func (store *Store) view(data *catalog, record fileRecord, scopeID, baseURL stri
 		file.References = append(file.References, slug)
 	}
 	sort.Strings(file.References)
-	return conversation.Upload{Attachment: file, Offset: record.Offset, Checksums: append([]string(nil), record.Checksums...)}
+	result := conversation.Upload{Attachment: file, Offset: record.Offset}
+	if record.State == "uploading" {
+		result.Checksums = append([]string(nil), record.Checksums...)
+	}
+	return result
 }
 
 type Backend struct {
@@ -720,6 +752,9 @@ func (backend *Backend) Append(ctx context.Context, id string, offset int64, che
 		if int64(len(bytes)) != expected {
 			return false, problem(400, "Upload chunk has the wrong length")
 		}
+		if len(record.Checksums) >= maxUploadChecksums {
+			return false, problem(507, "Upload history is full; delete unused sessions or wait for unused drafts to expire")
+		}
 		file, err := os.OpenFile(store.filePath(record, true), os.O_WRONLY|unix.O_NOFOLLOW, 0600)
 		if err != nil {
 			return false, err
@@ -784,7 +819,6 @@ func (backend *Backend) Complete(ctx context.Context, id string) (conversation.U
 			return false, err
 		}
 		record.State = "ready"
-		record.Checksums = nil
 		record.Updated = store.Now()
 		data.Files[id] = record
 		result = backend.view(data, record)
@@ -1205,6 +1239,29 @@ func (store *Store) ClaimPreparation(ctx context.Context, requestID, scopeID, te
 	return wire, err
 }
 
+// PreviewPreparation renders the candidate wire from an existing draft
+// without writing a claim, timestamps or a compacted catalog.
+func (store *Store) PreviewPreparation(ctx context.Context, requestID, scopeID, text string, ids []string) (string, error) {
+	if !idPattern.MatchString(requestID) || !idPattern.MatchString(scopeID) || len(ids) == 0 ||
+		store.ValidateInitialText(text) != nil {
+		return "", ErrUploadCustody
+	}
+	lock, err := store.lockCatalog(ctx, true)
+	if err != nil {
+		return "", err
+	}
+	defer lock.Close()
+	if store.catalogUnconfirmed.Load() {
+		return "", ErrPersistenceUnconfirmed
+	}
+	data, err := store.readCatalog(true)
+	if err != nil {
+		return "", err
+	}
+	wire, _, err := store.preparePreparation(ctx, &data, requestID, scopeID, text, ids)
+	return wire, errors.Join(err, ctx.Err())
+}
+
 // ValidatePreparation checks the same ready-file and exclusive-scope rules
 // before an intent is persisted. ClaimPreparation rechecks them atomically.
 func (store *Store) ValidatePreparation(ctx context.Context, requestID, scopeID, text string, ids []string) error {
@@ -1316,6 +1373,36 @@ type PreparationFile struct {
 type VerifiedPreparationClaim struct {
 	Wire  string
 	Files []PreparationFile
+}
+
+// AdoptManagedPreparation converts exactly the original bound claim after its
+// input receipt has been proved. A lost payload cannot undo an issued input.
+// The caller owns the destination and current read authority.
+func (store *Store) AdoptManagedPreparation(ctx context.Context, claim PreparationClaim, thread string) error {
+	if !idPattern.MatchString(claim.RequestID) || !idPattern.MatchString(claim.ScopeID) ||
+		!session.ValidSlug(claim.Slug) || !validPreparationEpoch(claim.Epoch) || thread == "" || len(claim.FileIDs) == 0 {
+		return ErrUploadCustody
+	}
+	return store.transaction(ctx, func(data *catalog) (bool, error) {
+		attempt := "preparation:" + claim.RequestID
+		key := claim.ScopeID + "/initial/" + attempt
+		scope, entry := data.Scopes[claim.ScopeID], data.Submissions[key]
+		if scope.ID != claim.ScopeID || scope.Deleted || scope.Slug != claim.Slug || scope.Epoch != claim.Epoch ||
+			entry.Scope != scope.ID || entry.Kind != "initial" || entry.Attempt != attempt ||
+			entry.Text != claim.OriginalText || entry.Wire != claim.Wire || !slices.Equal(entry.Files, claim.FileIDs) ||
+			preparationClaimConflict(data, scope.ID, key) != nil {
+			return false, ErrUploadCustody
+		}
+		if !scope.Draft && scope.Thread == thread && entry.State == "observed" {
+			return false, store.confirmCatalog()
+		}
+		if !scope.Draft || scope.Thread != "" || entry.State != "pending" {
+			return false, ErrUploadCustody
+		}
+		scope.Draft, scope.Thread, entry.State = false, thread, "observed"
+		data.Scopes[scope.ID], data.Submissions[key] = scope, entry
+		return true, nil
+	})
 }
 
 // ConfirmPreparationAcceptance proves the frozen claim and current files in
@@ -1559,6 +1646,363 @@ func (store *Store) ReadPreparationClaim(ctx context.Context, claim PreparationC
 		return zero, problem(409, "Initial attachment ownership changed")
 	}
 	return store.verifyPreparationFiles(ctx, data.Files, entry)
+}
+
+// ErrUploadCustody holds managed use when the original claim or payload
+// cannot be verified. Ordinary upload and historical reads use their
+// existing contracts.
+var ErrUploadCustody = errors.New("upload custody could not be verified")
+
+// SendClaim identifies the pending submission already saved by Prepare.
+// Text is the exact normalized text retained in that submission.
+type SendClaim struct {
+	ScopeID, Attempt, Slug, Thread, Epoch string
+	Text, Wire                            string
+	FileIDs                               []string
+}
+
+// UploadClaimFile is the exact file verified by the retained chunk proof.
+// A caller can use this identity to establish visibility in a worker mount.
+type UploadClaimFile struct {
+	Path          string
+	Device, Inode uint64
+	Size          int64
+}
+
+type UploadClaimProof struct {
+	Files   []UploadClaimFile
+	Recheck func(context.Context) error
+}
+
+// VerifyPreparationClaim proves the original bound draft when thread is
+// empty, or the same observed submission for its exact adopted thread.
+// The proof and its metadata recheck confirm the retained catalog directory.
+// The caller retains its existing exclusions through use and calls the
+// returned proof's metadata check after waits and immediately before use.
+func (store *Store) VerifyPreparationClaim(ctx context.Context, claim PreparationClaim, thread string) (*UploadClaimProof, error) {
+	if !idPattern.MatchString(claim.RequestID) || claim.RemovalThread != "" {
+		return nil, ErrUploadCustody
+	}
+	state := "pending"
+	if thread != "" {
+		state = "observed"
+	}
+	return store.verifyUploadClaim(ctx,
+		Scope{ID: claim.ScopeID, Slug: claim.Slug, Thread: thread, Epoch: claim.Epoch, Draft: thread == ""},
+		submission{Scope: claim.ScopeID, Kind: "initial", Attempt: "preparation:" + claim.RequestID,
+			Text: claim.OriginalText, Wire: claim.Wire, Files: claim.FileIDs, State: state})
+}
+
+// ClaimSend freezes a managed attachment selection in the exact existing
+// conversation scope. The caller has already checked its delivery key under
+// destination exclusion. A lost claim acknowledgement can reopen this claim.
+func (store *Store) ClaimSend(ctx context.Context, claim SendClaim) (string, error) {
+	if !idPattern.MatchString(claim.ScopeID) || !idPattern.MatchString(claim.Attempt) ||
+		!session.ValidSlug(claim.Slug) || claim.Thread == "" || !validPreparationEpoch(claim.Epoch) ||
+		len(claim.FileIDs) == 0 || store.ValidateInitialText(claim.Text) != nil {
+		return "", ErrUploadCustody
+	}
+	var wire string
+	err := store.transaction(ctx, func(data *catalog) (bool, error) {
+		scope := data.Scopes[claim.ScopeID]
+		if scope.ID != claim.ScopeID || scope.Deleted || scope.Draft || scope.Slug != claim.Slug ||
+			scope.Thread != claim.Thread || scope.Epoch != claim.Epoch {
+			return false, ErrUploadCustody
+		}
+		key := claim.ScopeID + "/send/" + claim.Attempt
+		if prior, ok := data.Submissions[key]; ok && prior.State != "pending" {
+			return false, ErrUploadCustody
+		}
+		var changed bool
+		var err error
+		wire, changed, err = store.prepareSubmission(data, scope.ID, "send", claim.Attempt, claim.Text, claim.FileIDs, true)
+		return changed, err
+	})
+	return wire, err
+}
+
+// SettleSendClaim records the original proved input item, or ends a claim
+// proved refused before input (empty item). It checks only the retained claim,
+// so passive receipt recovery works after loss of the file payload.
+func (store *Store) SettleSendClaim(ctx context.Context, claim SendClaim, item string) error {
+	return store.transaction(ctx, func(data *catalog) (bool, error) {
+		scope := data.Scopes[claim.ScopeID]
+		key := claim.ScopeID + "/send/" + claim.Attempt
+		entry, ok := data.Submissions[key]
+		if !ok || scope.ID != claim.ScopeID || scope.Deleted || scope.Draft || scope.Slug != claim.Slug ||
+			scope.Thread != claim.Thread || scope.Epoch != claim.Epoch || entry.Scope != scope.ID ||
+			entry.Kind != "send" || entry.Attempt != claim.Attempt || entry.QueueID != "" ||
+			entry.Text != claim.Text || entry.Wire != claim.Wire || !slices.Equal(entry.Files, claim.FileIDs) {
+			return false, ErrUploadCustody
+		}
+		state := "observed"
+		if item == "" {
+			state = "cancelled"
+		}
+		if entry.State == state && entry.ItemID == item {
+			return false, nil
+		}
+		if entry.State != "pending" || entry.ItemID != "" {
+			return false, ErrUploadCustody
+		}
+		entry.State, entry.ItemID = state, item
+		data.Submissions[key] = entry
+		return true, nil
+	})
+}
+
+// VerifySendClaim proves the exact pending Send without preparing or
+// renewing it. The proof and its metadata recheck confirm the retained
+// catalog directory. The caller retains its existing exclusions through
+// use and calls the returned proof's metadata check after waits and before use.
+func (store *Store) VerifySendClaim(ctx context.Context, claim SendClaim) (*UploadClaimProof, error) {
+	if !idPattern.MatchString(claim.Attempt) || claim.Thread == "" {
+		return nil, ErrUploadCustody
+	}
+	return store.verifyUploadClaim(ctx, Scope{ID: claim.ScopeID, Slug: claim.Slug, Thread: claim.Thread, Epoch: claim.Epoch},
+		submission{Scope: claim.ScopeID, Kind: "send", Attempt: claim.Attempt,
+			Text: claim.Text, Wire: claim.Wire, Files: claim.FileIDs, State: "pending"})
+}
+
+func (store *Store) verifyUploadClaim(ctx context.Context, scope Scope, claim submission) (*UploadClaimProof, error) {
+	limits := store.UploadLimits
+	if !idPattern.MatchString(scope.ID) || !session.ValidSlug(scope.Slug) || !validPreparationEpoch(scope.Epoch) ||
+		!validPreparationText(scope.Thread) || !validPreparationText(claim.Text) || !validPreparationText(claim.Wire) ||
+		claim.Wire == "" || len(claim.Files) == 0 || len(claim.Files) > min(limits.Files, DefaultPromptFiles) ||
+		limits.ChunkBytes <= 0 {
+		return nil, ErrUploadCustody
+	}
+	claim.Files = slices.Clone(claim.Files)
+	var records []fileRecord
+	if err := store.readUploadClaim(ctx, scope, claim, func(found []fileRecord) error {
+		records = found
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+
+	var total int64
+	for _, record := range records {
+		if record.Size > limits.FileBytes || record.Size > limits.PromptBytes-total {
+			return nil, ErrUploadCustody
+		}
+		total += record.Size
+		count := int64(0)
+		if record.Size != 0 {
+			count = (record.Size-1)/limits.ChunkBytes + 1
+		}
+		if count != int64(len(record.Checksums)) {
+			return nil, ErrUploadCustody
+		}
+	}
+
+	files, err := store.openUploadFilesDirectory()
+	if err != nil {
+		return nil, err
+	}
+	defer unix.Close(files)
+	pins := make([]unix.Stat_t, len(records))
+	buffer := make([]byte, 64<<10)
+	for i, record := range records {
+		pins[i], err = store.verifyUploadFile(ctx, files, record, limits.ChunkBytes, buffer)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// Reopen only the selected evidence. A caller can use the same check
+	// at its final admitted cut without reading payload bytes again.
+	recheck := func(ctx context.Context) error {
+		if store.UploadLimits != limits {
+			return ErrUploadCustody
+		}
+		return store.readUploadClaim(ctx, scope, claim, func(current []fileRecord) error {
+			if !reflect.DeepEqual(records, current) {
+				return ErrUploadCustody
+			}
+			files, err := store.openUploadFilesDirectory()
+			if err != nil {
+				return err
+			}
+			defer unix.Close(files)
+			for i, record := range current {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				parent, err := openPrivateUploadDirectoryAt(files, record.ID)
+				if err != nil {
+					return err
+				}
+				info, err := uploadFileInfoAt(parent, filepath.Base(store.filePath(record, false)))
+				unix.Close(parent)
+				if err != nil || !sameUploadFile(pins[i], info) {
+					return ErrUploadCustody
+				}
+			}
+			return ctx.Err()
+		})
+	}
+	if err := recheck(ctx); err != nil {
+		return nil, err
+	}
+	identities := make([]UploadClaimFile, len(records))
+	for i, record := range records {
+		identities[i] = UploadClaimFile{Path: store.filePath(record, false), Device: pins[i].Dev, Inode: pins[i].Ino, Size: pins[i].Size}
+	}
+	return &UploadClaimProof{Files: identities, Recheck: recheck}, nil
+}
+
+func (store *Store) readUploadClaim(ctx context.Context, scope Scope, claim submission, use func([]fileRecord) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	lock, err := store.lockCatalog(ctx, true)
+	if err != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return ErrUploadCustody
+	}
+	defer lock.Close()
+	if store.catalogUnconfirmed.Load() {
+		return ErrPersistenceUnconfirmed
+	}
+	data, err := store.readCatalog(true)
+	if err != nil {
+		return ErrUploadCustody
+	}
+	key := claim.Scope + "/" + claim.Kind + "/" + claim.Attempt
+	current, entry := data.Scopes[scope.ID], data.Submissions[key]
+	if current.ID != scope.ID || current.Deleted || current.Draft != scope.Draft || current.Slug != scope.Slug ||
+		current.Thread != scope.Thread || current.Epoch != scope.Epoch ||
+		entry.Scope != claim.Scope || entry.Kind != claim.Kind || entry.Attempt != claim.Attempt ||
+		entry.State != claim.State || entry.QueueID != "" || (entry.State == "pending" && entry.ItemID != "") ||
+		entry.Text != claim.Text || entry.Wire != claim.Wire || !slices.Equal(entry.Files, claim.Files) {
+		return ErrUploadCustody
+	}
+	if scope.Draft && preparationClaimConflict(&data, scope.ID, key) != nil {
+		return ErrUploadCustody
+	}
+	if _, err := store.preparationFileMetadata(ctx, data.Files, entry, false); err != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return ErrUploadCustody
+	}
+	records := make([]fileRecord, 0, len(entry.Files))
+	for _, id := range entry.Files {
+		records = append(records, data.Files[id])
+	}
+	// A cold reader can see a rename the writer failed to confirm. The
+	// catalog contents were synced before rename. Confirm the directory
+	// under the shared lock before checking the final named identities.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := store.confirmUploadDirectory(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return use(records)
+}
+
+func openPrivateUploadDirectoryAt(parent int, name string) (int, error) {
+	fd, err := unix.Openat(parent, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, ErrUploadCustody
+	}
+	var info unix.Stat_t
+	if err := unix.Fstat(fd, &info); err != nil || info.Uid != uint32(os.Geteuid()) || info.Mode&0077 != 0 {
+		unix.Close(fd)
+		return -1, ErrUploadCustody
+	}
+	return fd, nil
+}
+
+func (store *Store) openUploadFilesDirectory() (int, error) {
+	root, err := openPrivateUploadDirectoryAt(unix.AT_FDCWD, store.Directory)
+	if err != nil {
+		return -1, err
+	}
+	defer unix.Close(root)
+	return openPrivateUploadDirectoryAt(root, "files")
+}
+
+func uploadFileInfoAt(parent int, name string) (unix.Stat_t, error) {
+	var info unix.Stat_t
+	if err := unix.Fstatat(parent, name, &info, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return info, ErrUploadCustody
+	}
+	return info, nil
+}
+
+func sameUploadFile(before, after unix.Stat_t) bool {
+	return before.Dev == after.Dev && before.Ino == after.Ino && before.Uid == after.Uid &&
+		before.Mode == after.Mode && before.Size == after.Size && before.Ctim == after.Ctim && before.Mtim == after.Mtim
+}
+
+func (store *Store) verifyUploadFile(ctx context.Context, files int, record fileRecord, chunkBytes int64, buffer []byte) (unix.Stat_t, error) {
+	var before, after unix.Stat_t
+	parent, err := openPrivateUploadDirectoryAt(files, record.ID)
+	if err != nil {
+		return before, err
+	}
+	defer unix.Close(parent)
+	name := filepath.Base(store.filePath(record, false))
+	fd, err := unix.Openat(parent, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return before, ErrUploadCustody
+	}
+	file := os.NewFile(uintptr(fd), name)
+	defer file.Close()
+	named, err := uploadFileInfoAt(parent, name)
+	if err != nil || unix.Fstat(fd, &before) != nil || before.Mode != unix.S_IFREG|0400 ||
+		before.Uid != uint32(os.Geteuid()) || before.Size != record.Size || !sameUploadFile(before, named) {
+		return before, ErrUploadCustody
+	}
+	if err := verifyUploadChunks(ctx, file, record, chunkBytes, buffer); err != nil {
+		return before, err
+	}
+	named, err = uploadFileInfoAt(parent, name)
+	if err != nil || unix.Fstat(fd, &after) != nil || !sameUploadFile(before, after) || !sameUploadFile(before, named) {
+		return before, ErrUploadCustody
+	}
+	return before, ctx.Err()
+}
+
+func verifyUploadChunks(ctx context.Context, file io.Reader, record fileRecord, chunkBytes int64, buffer []byte) error {
+	hash := sha256.New()
+	var sum [sha256.Size]byte
+	left := record.Size
+	for _, checksum := range record.Checksums {
+		hash.Reset()
+		chunk := min(left, chunkBytes)
+		left -= chunk
+		for chunk > 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			n := min(chunk, int64(len(buffer)))
+			if _, err := io.ReadFull(file, buffer[:n]); err != nil {
+				return ErrUploadCustody
+			}
+			hash.Write(buffer[:n])
+			chunk -= n
+		}
+		if hex.EncodeToString(hash.Sum(sum[:0])) != checksum {
+			return ErrUploadCustody
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var extra [1]byte
+	if n, err := file.Read(extra[:]); n != 0 || err != io.EOF {
+		return ErrUploadCustody
+	}
+	return nil
 }
 
 func validPreparationText(value string) bool {

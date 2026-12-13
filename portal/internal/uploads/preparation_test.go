@@ -511,3 +511,134 @@ func TestReadPreparationClaimSharesExistingCatalogLock(t *testing.T) {
 		t.Fatalf("read ignored existing writer: %v", err)
 	}
 }
+
+func TestUploadCustodyPreparationConfirmsVisibleBinding(t *testing.T) {
+	writer, uploads, file := preparationFixture(t)
+	ctx := t.Context()
+	claim := PreparationClaim{
+		RequestID: "00000000-0000-4000-8000-000000000001",
+		ScopeID:   uploads.ScopeID, OriginalText: " original caption ", FileIDs: []string{file.ID},
+		Slug: "2026-12-11-prepared", Epoch: hash([]byte("retained preparation epoch")),
+	}
+	wire, err := writer.ClaimPreparation(ctx, claim.RequestID, claim.ScopeID, claim.OriginalText, claim.FileIDs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim.Wire = wire
+	path := writer.filePath(fileRecord{ID: file.ID, Name: file.Name}, false)
+	testUploadCustodyUnconfirmedRename(t, writer, path, func() error {
+		return writer.BindPreparation(ctx, claim.RequestID, claim.ScopeID, claim.Wire, claim.Slug, claim.Epoch)
+	}, func(store *Store, ctx context.Context) (*UploadClaimProof, error) {
+		return store.VerifyPreparationClaim(ctx, claim, "")
+	})
+}
+
+func TestUploadCustodyPreparationBoundDraftAndAdoptedThread(t *testing.T) {
+	store, claim := boundPreparationClaim(t, "  original caption  ")
+	ctx := t.Context()
+	if _, err := store.NewDraft(ctx); err != nil {
+		t.Fatal(err)
+	}
+	cold, err := New(store.Directory, store.Workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cold.UploadLimits = store.UploadLimits
+	check, err := cold.VerifyPreparationClaim(ctx, claim, "")
+	if err != nil || check == nil || check.Recheck(ctx) != nil {
+		t.Fatalf("bound draft proof = %v", err)
+	}
+	const thread = "adopted-thread"
+	if err := store.BindCreation(ctx, claim.Wire, claim.Slug, thread, claim.Epoch); err != nil {
+		t.Fatal(err)
+	}
+	if err := check.Recheck(ctx); !errors.Is(err, ErrUploadCustody) {
+		t.Fatalf("draft proof survived adoption: %v", err)
+	}
+	for _, crossed := range []string{"", "different-thread"} {
+		if check, err := cold.VerifyPreparationClaim(ctx, claim, crossed); check != nil || !errors.Is(err, ErrUploadCustody) {
+			t.Fatalf("crossed preparation phase or thread: %v", err)
+		}
+	}
+	if check, err := cold.VerifyPreparationClaim(ctx, claim, thread); err != nil || check == nil || check.Recheck(ctx) != nil {
+		t.Fatalf("adopted claim proof = %v", err)
+	}
+}
+
+func TestUploadCustodyPreparationHoldsLegacyAndChangedBytes(t *testing.T) {
+	for _, fault := range []string{"legacy", "chunk order", "incompatible geometry", "equal length rewrite", "symlink", "unconfirmed catalog"} {
+		t.Run(fault, func(t *testing.T) {
+			store, claim := boundPreparationClaim(t, "")
+			ctx := t.Context()
+			cold, err := New(store.Directory, store.Workspace)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cold.UploadLimits = store.UploadLimits
+			check, err := cold.VerifyPreparationClaim(ctx, claim, "")
+			if err != nil || check == nil {
+				t.Fatalf("initial proof = %v", err)
+			}
+			path := filepath.Join(store.Directory, "files", claim.FileIDs[1], "file.txt")
+			want := ErrUploadCustody
+			switch fault {
+			case "legacy", "chunk order":
+				if err := store.transaction(ctx, func(data *catalog) (bool, error) {
+					record := data.Files[claim.FileIDs[1]]
+					if fault == "legacy" {
+						record.Checksums = nil
+					} else {
+						record.Checksums[0], record.Checksums[1] = record.Checksums[1], record.Checksums[0]
+					}
+					data.Files[record.ID] = record
+					return true, nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			case "incompatible geometry":
+				cold.UploadLimits.ChunkBytes = 3
+			case "equal length rewrite":
+				if err := os.Chmod(path, 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte("edited"), 0400); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(path, 0400); err != nil {
+					t.Fatal(err)
+				}
+			case "symlink":
+				if err := os.Rename(path, path+".original"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(path+".original", path); err != nil {
+					t.Fatal(err)
+				}
+			case "unconfirmed catalog":
+				cold.catalogUnconfirmed.Store(true)
+				want = ErrPersistenceUnconfirmed
+			}
+			catalogPath := filepath.Join(store.Directory, "catalog.json")
+			before, err := os.ReadFile(catalogPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := check.Recheck(ctx); !errors.Is(err, want) {
+				t.Fatalf("saved custody proof survived %s: %v", fault, err)
+			}
+			if check, err := cold.VerifyPreparationClaim(ctx, claim, ""); check != nil || !errors.Is(err, want) {
+				t.Fatalf("new proof survived %s: %v", fault, err)
+			}
+			after, err := os.ReadFile(catalogPath)
+			if err != nil || !bytes.Equal(before, after) {
+				t.Fatal("custody verification rewrote catalog")
+			}
+			if fault == "legacy" {
+				got, err := cold.ReadPreparationClaim(ctx, claim)
+				if err != nil || got.Wire != claim.Wire {
+					t.Fatalf("ordinary cold claim rejected legacy file: %v", err)
+				}
+			}
+		})
+	}
+}

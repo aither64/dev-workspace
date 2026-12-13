@@ -1105,7 +1105,12 @@ type protectedDirectHTTPFixture struct {
 
 func newProtectedDirectHTTPFixture(t *testing.T, provisioned bool) *protectedDirectHTTPFixture {
 	t.Helper()
-	f := &protectedDirectHTTPFixture{privateProtectedPagingFixture: newPrivateProtectedPagingFixture(t, "")}
+	return newProtectedDirectHTTPFixtureWithPeer(t, provisioned, newSnajpagentCompositionPeer())
+}
+
+func newProtectedDirectHTTPFixtureWithPeer(t *testing.T, provisioned bool, peer *snajpagentCompositionPeer) *protectedDirectHTTPFixture {
+	t.Helper()
+	f := &protectedDirectHTTPFixture{privateProtectedPagingFixture: newPrivateProtectedPagingFixtureWithPeer(t, "", peer)}
 	f.send.Store(true)
 	f.native.pin = func(ctx context.Context, dotdir, executable string, owner ownerlaunch.Owner, group string) (snajpagentDirectPin, error) {
 		f.pins.Add(1)

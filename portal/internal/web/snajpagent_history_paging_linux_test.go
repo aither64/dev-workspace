@@ -33,7 +33,12 @@ type privateProtectedPagingFixture struct {
 
 func newPrivateProtectedPagingFixture(t *testing.T, baseURL string) *privateProtectedPagingFixture {
 	t.Helper()
-	f := &privateProtectedPagingFixture{protectedHistoryFixture: newProtectedHistoryFixtureWithCommitment(t, false, false, true, "fixture-gateway")}
+	return newPrivateProtectedPagingFixtureWithPeer(t, baseURL, newSnajpagentCompositionPeer())
+}
+
+func newPrivateProtectedPagingFixtureWithPeer(t *testing.T, baseURL string, peer *snajpagentCompositionPeer) *privateProtectedPagingFixture {
+	t.Helper()
+	f := &privateProtectedPagingFixture{protectedHistoryFixture: newProtectedHistoryFixtureWithPeer(t, false, false, true, peer, "fixture-gateway")}
 	if baseURL != "" {
 		f.config.BaseURL = baseURL
 	}
@@ -253,10 +258,15 @@ func TestSnajpagentProtectedHistoryPrivatePagingFlushAndCancel(t *testing.T) {
 	finished := make(chan struct{})
 	w := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
 	go func() {
+		defer close(finished)
+		defer func() {
+			if caught := recover(); caught != nil && caught != http.ErrAbortHandler {
+				panic(caught)
+			}
+		}()
 		req := httptest.NewRequestWithContext(ctx, http.MethodGet, f.config.BaseURL+f.path, nil)
 		req.Header.Set(snajpagentConversationScopeHeader, scope)
 		f.server.Handler().ServeHTTP(w, req)
-		close(finished)
 	}()
 	awaitProtectedHistorySignal(t, entered)
 	cancel()
@@ -284,5 +294,63 @@ func TestSnajpagentProtectedHistoryPrivatePagingBrowser(t *testing.T) {
 	}
 	if f.reads.Load() < 2 || f.observations.Load() == 0 || f.host.started != 1 || f.host.workersStarted != 1 {
 		t.Fatal("mounted paging failed to observe protected pages without additional starts")
+	}
+}
+
+func TestSnajpagentProtectedHistoryNegotiatedTurnsBrowser(t *testing.T) {
+	if os.Getenv("PORTAL_BROWSER_TEST") != "1" {
+		t.Skip("set PORTAL_BROWSER_TEST=1 to run mounted coding-turn paging")
+	}
+	web := httptest.NewUnstartedServer(nil)
+	f := newPrivateProtectedPagingFixture(t, "https://"+web.Listener.Addr().String())
+	services := f.server.snajpagentHistory.services.protected
+	services.turns = true
+	open := services.open
+	var newest, earlier atomic.Int32
+	services.open = func(ctx context.Context, pool *history.HelperPool, req snajpagentProtectedSourceRequest) (snajpagentPinnedHistory, error) {
+		if !req.turns || !messageDigestPattern.MatchString(req.policyRevision) {
+			return snajpagentPinnedHistory{}, history.ErrSourceLost
+		}
+		pin, err := open(ctx, pool, req)
+		if err != nil {
+			return pin, err
+		}
+		pin.source = protectedHistorySourceFunc(func(_ context.Context, read history.PageRequest) (history.NativePage, error) {
+			page := history.NativePage{Target: req.ref, Watermark: pin.bound}
+			if read.Target != req.ref || read.Watermark != pin.bound {
+				return history.NativePage{}, history.ErrSourceLost
+			}
+			cut := req.initialSequence + 9
+			switch read.Before {
+			case pin.bound.Sequence + 1:
+				newest.Add(1)
+				page.More, page.NextBefore = true, cut
+				page.Rows = []history.Row{}
+			case cut:
+				earlier.Add(1)
+				turn := strings.Repeat("a", 32)
+				page.Rows = []history.Row{
+					{ID: fmt.Sprintf("event/%d/input_received", req.initialSequence), Role: "user", Text: "Protected request", TurnID: turn, TurnStatus: "completed"},
+					{ID: fmt.Sprintf("event/%d/tool_started", req.initialSequence+2), Role: "tool", Text: "Tool started", TurnID: turn, TurnStatus: "completed"},
+					{ID: strings.Repeat("b", 32) + "/0", Role: "assistant", Text: "Protected final", TurnID: turn, TurnStatus: "completed"},
+				}
+			default:
+				return history.NativePage{}, history.ErrSourceLost
+			}
+			return page, nil
+		})
+		return pin, nil
+	}
+	web.Config.Handler = f.server.Handler()
+	web.StartTLS()
+	defer web.Close()
+	cmd := exec.CommandContext(t.Context(), "node", "paging_browser_live_test.cjs", web.URL, f.audience.receipt.Slug, "turns")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("mounted coding-turn paging: %v\n%s", err, output)
+	} else {
+		t.Log(string(output))
+	}
+	if newest.Load() == 0 || earlier.Load() != 1 || f.host.started != 1 || f.host.workersStarted != 1 {
+		t.Fatal("coding-turn paging did not read the selected pages passively")
 	}
 }

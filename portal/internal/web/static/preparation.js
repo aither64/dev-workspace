@@ -38,8 +38,8 @@
   const piDraft = value => [4, 5].includes(value?.schema);
   const snajpagentDraft = value => value?.schema === 8;
   const draftBackend = value => snajpagentDraft(value) ? "snajpagent" : piDraft(value) ? "pi" : "";
-  const managedText = value => /^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$/.test(value.name) &&
-    value.goal.trim() && !value.goal.trim().startsWith("/") && value.model && value.effort && value.provider;
+  const managedText = (value, fileCount = 0) => /^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$/.test(value.name) &&
+    (value.goal.trim() || fileCount > 0) && !value.goal.trim().startsWith("/") && value.model && value.effort && value.provider;
   const validFields = (value) => fieldNames.every((key) => typeof value[key] === "string") &&
     ["", "true"].includes(value.sensitive) && ["", "true"].includes(value.daybreak) && (value.provider === "" || /^[a-z0-9][a-z0-9_-]{0,62}$/.test(value.provider)) && /^\d{4}-\d{2}-\d{2}$/.test(value.date);
   const normalizeDraft = (value) => {
@@ -63,23 +63,23 @@
     if (pi ? (value.daybreak !== "" || value.backend !== "pi" || !/^[0-9a-f]{64}$/.test(value.piProviderDigest) || !value.model || !value.effort || value.provider !== "" || legacyPi && (value.scope !== null || value.attachmentIds.length)) :
         (Object.hasOwn(value, "piProviderDigest") || (managed ?
           value.backend !== "snajpagent" || !value.provider || value.provider === "openai" || value.daybreak !== "" ||
-          value.team !== "" || value.catalogDigest !== "" || value.attachmentIds.length !== 0 :
+          value.team !== "" || value.catalogDigest !== "" :
           Object.hasOwn(value, "backend")))) return null;
     if (value.body !== null) {
       if (legacyPi && (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$/.test(value.name) || !value.goal.trim() || value.team !== "solo")) return null;
-      if (managed && !managedText(value)) return null;
+      if (managed && !managedText(value, value.attachmentIds.length)) return null;
       if (value.attachmentIds.length && !value.scope) return null;
       const fields = new URLSearchParams(value.body);
       const scalars = ["clientRequestId", "name", "goal", "creation_date", "model", "effort", ...(Object.hasOwn(value, "automaticGoals") ? ["automaticGoals"] : []), ...(pi ? ["backend", "piProviderDigest", ...(legacyPi ? [] : ["uploadScope"])] : managed ? ["uploadScope", "backend", "provider"] : ["uploadScope"])];
       const optional = ["team", "catalogDigest", "sensitive", "daybreak", "browserNotificationsEnabled", "provider"];
       if (scalars.some((key) => fields.getAll(key).length !== 1) ||
           optional.some((key) => fields.getAll(key).length > 1) ||
-          (managed && (fields.get("backend") !== "snajpagent" || ["team", "catalogDigest", "daybreak", "attachmentIds"].some(key => fields.has(key)))) ||
+          (managed && (fields.get("backend") !== "snajpagent" || ["team", "catalogDigest", "daybreak"].some(key => fields.has(key)))) ||
           [...fields.keys()].some((key) => ![...scalars, ...optional, "attachmentIds"].includes(key)) ||
           fields.get("clientRequestId") !== value.requestId ||
           (fields.has("browserNotificationsEnabled") && fields.get("browserNotificationsEnabled") !== String(value.browserNotificationsEnabled)) ||
           (Object.hasOwn(value, "automaticGoals") && fields.get("automaticGoals") !== String(value.automaticGoals)) ||
-          ((!pi || !legacyPi) && fields.get("uploadScope") !== (!managed && value.scope?.id || "")) ||
+          ((!pi || !legacyPi) && fields.get("uploadScope") !== ((!managed || value.attachmentIds.length) && value.scope?.id || "")) ||
           (pi && (fields.get("backend") !== "pi" || fields.get("piProviderDigest") !== value.piProviderDigest || fields.has("provider"))) ||
           fieldNames.some((key) => (fields.get(key === "date" ? "creation_date" : key) || "") !== value[key]) ||
           JSON.stringify(fields.getAll("attachmentIds")) !== JSON.stringify(value.attachmentIds)) return null;
@@ -190,14 +190,14 @@
         if (!normalized) throw new Error("The session draft is invalid.");
         draft = normalized; persist();
       },
-      selectBackend(backend, fields, attachmentCount = 0) {
+      selectBackend(backend, fields, attachmentCount = 0, managedFiles = false) {
         if (draft.body !== null) throw new Error("Recover the saved request before starting another session.");
         if (!["codex", "pi", "snajpagent"].includes(backend)) throw new Error("Pi is unavailable for this workspace.");
         const next = {...draft, scope: draft.scope, schema: backend === "pi" ? 5 : 3};
         delete next.backend; delete next.piProviderDigest; delete next.automaticGoals;
         if (backend === "pi") Object.assign(next, {backend, daybreak: "", piProviderDigest: fields.piProviderDigest, provider: "", model: fields.model, effort: fields.effort});
         else if (backend === "snajpagent") {
-          if (attachmentCount !== 0) throw new Error("The session draft is invalid.");
+          if (attachmentCount !== 0 && !managedFiles) throw new Error("The session draft is invalid.");
           Object.assign(next, {schema: 8, backend, team: "", catalogDigest: "", daybreak: "", provider: fields.provider, model: fields.model, effort: fields.effort});
           if (Object.hasOwn(fields, "automaticGoals")) {
             if (typeof fields.automaticGoals !== "boolean") throw new Error("The session draft is invalid.");
@@ -218,17 +218,17 @@
         if (draft.body !== null || !uploadScope(scope)) throw new Error("Unable to bind files to this session draft.");
         draft.scope = {id: scope.id, url: scope.url}; persist();
       },
-      submit(attachmentIds, includeTeam) {
+      submit(attachmentIds, includeTeam, managedFiles = false) {
         if (busy) return busy;
         busy = (async () => {
           if (draft.body === null) {
             if (Boolean(draft.model) !== Boolean(draft.effort)) throw new Error("Choose both a model and reasoning effort, or use the team defaults.");
             const pi = piDraft(draft), managed = snajpagentDraft(draft);
-            if (managed && (!managedText(draft) || attachmentIds.length || includeTeam)) throw new Error("Enter a custom session name and a text request.");
+            if (managed && (!managedText(draft, managedFiles ? attachmentIds.length : 0) || attachmentIds.length && !managedFiles || includeTeam)) throw new Error("Enter a custom session name and a text request.");
             if (pi && ((!draft.goal.trim() && !attachmentIds.length) || !draft.team || !includeTeam)) throw new Error("For Pi, select a starting team, then enter an initial message or attach files.");
             if (draft.schema === 4) draft = {...draft,schema:5};
             const body = new URLSearchParams({clientRequestId: draft.requestId, name: draft.name, goal: draft.goal,
-              creation_date: draft.date, model: draft.model, effort: draft.effort, uploadScope: !managed && draft.scope?.id || "", ...(pi ? {backend: "pi", piProviderDigest: draft.piProviderDigest} : managed ? {backend: "snajpagent"} : {})});
+              creation_date: draft.date, model: draft.model, effort: draft.effort, uploadScope: (!managed || attachmentIds.length) && draft.scope?.id || "", ...(pi ? {backend: "pi", piProviderDigest: draft.piProviderDigest} : managed ? {backend: "snajpagent"} : {})});
             body.set("browserNotificationsEnabled", String(draft.browserNotificationsEnabled));
             if (Object.hasOwn(draft, "automaticGoals")) body.set("automaticGoals", String(draft.automaticGoals));
             if (includeTeam) { body.set("team", draft.team); body.set("catalogDigest", draft.catalogDigest); }

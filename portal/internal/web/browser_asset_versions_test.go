@@ -36,8 +36,13 @@ func TestBrowserAssetVersionsForRetryAndQuestionUI(t *testing.T) {
 	// warmed that cache. Do not replace this with a missing-export fallback.
 	app := read("static/app.js")
 	goalHelpers := regexp.MustCompile(`/static/goal-ui[.]js[?]v=([0-9]+)`).FindAllStringSubmatch(app, -1)
-	if len(goalHelpers) != 2 || goalHelpers[0][1] != "3" || goalHelpers[1][1] != "3" {
-		t.Fatalf("both goal imports must select fresh v3 bytes: %v", goalHelpers)
+	if len(goalHelpers) != 3 {
+		t.Fatalf("expected three goal helper imports, got %d", len(goalHelpers))
+	}
+	for _, helper := range goalHelpers {
+		if helper[1] != "3" {
+			t.Fatalf("goal helper import did not select v3: %s", helper[0])
+		}
 	}
 	versionAfter(app, "/codex/assets/conversation.js", 36)
 	providerHelpers := regexp.MustCompile(`/static/codex-providers[.]js[?]v=([0-9]+)`).FindAllStringSubmatch(app, -1)

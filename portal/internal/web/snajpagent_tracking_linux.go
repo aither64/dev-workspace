@@ -41,6 +41,18 @@ func (s *Server) finishSnajpagentNewTracking(ctx context.Context, controller *se
 	if err := controller.Admit(ctx, ref.Conversation.Session, receipt.ReceiptID); err != nil {
 		return progress, err
 	}
+	if len(receipt.Request.InitialInput.AttachmentIDs) != 0 {
+		record, err := s.readManagedPreparation(receipt.Request.PreparationID)
+		if err != nil || !record.managedReceipt().sameRequest(receipt) || s.uploadStore == nil {
+			return progress, errors.Join(sessionlaunch.ErrHeld, err)
+		}
+		if err := s.uploadStore.AdoptManagedPreparation(ctx, managedNewFileClaim(record), snajpagentUploadThread(ref.Conversation)); err != nil {
+			return progress, err
+		}
+		if err := controller.Admit(ctx, ref.Conversation.Session, receipt.ReceiptID); err != nil {
+			return progress, err
+		}
+	}
 	summary, err := session.FindSnajpagentTracking(receipt.Workspace, receipt.Request.Slug)
 	if err == nil && matchesSnajpagentTracking(summary, receipt, "ready") {
 		return progress, nil

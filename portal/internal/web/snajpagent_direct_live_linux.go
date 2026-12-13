@@ -11,6 +11,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/stop"
 )
 
 type snajpagentDirectPin struct {
@@ -47,6 +48,7 @@ type snajpagentDirectLive struct {
 	ready       func(context.Context) error
 	recheck     func(context.Context) error
 	checkAction func(context.Context) error
+	stop        stop.Settled
 }
 
 // Only a denial from the independent Send grant can leave a newly observed
@@ -114,7 +116,7 @@ func openSnajpagentDirectLive(ctx context.Context, intent *snajpagentDirectInten
 	if intent.Frontier == (sessionview.DirectWatermark{}) {
 		intent.Frontier = sessionview.DirectWatermark{Sequence: pin.snapshot.Sequence, End: pin.snapshot.End, SHA256: pin.snapshot.SHA256}
 	}
-	if !snajpagentDirectIdle(pin.initial, intent.Frontier, id) {
+	if !snajpagentDirectIdle(pin.initial, intent.Frontier, id) || !matchesSnajpagentDirectStop(pin.initial, issue.stop) {
 		return zero, errSnajpagentDirectBeforeEffect
 	}
 	intent.ProtectedDirectRevision = pin.initial.ProtectedDirectRevision
@@ -180,7 +182,8 @@ func openSnajpagentDirectLive(ctx context.Context, intent *snajpagentDirectInten
 		return nil
 	}
 	keep = true
-	return snajpagentDirectLive{client: client, controller: controller, pin: pin, ready: ready, recheck: recheck, checkAction: checkAction}, nil
+	return snajpagentDirectLive{client: client, controller: controller, pin: pin,
+		ready: ready, recheck: recheck, checkAction: checkAction, stop: issue.stop}, nil
 }
 
 func (l snajpagentDirectLive) close() {
@@ -199,7 +202,7 @@ func (l snajpagentDirectLive) admit(ctx context.Context, request sessionview.Dir
 	initial := l.pin.initial
 	if err != nil || !snajpagentDirectIdle(state, request.Watermark, request.Owner) ||
 		state.GoalPolicy != initial.GoalPolicy ||
-		state.ProtectedDirectRevision != request.ProtectedDirectRevision ||
+		!matchesSnajpagentDirectStop(state, l.stop) || state.ProtectedDirectRevision != request.ProtectedDirectRevision ||
 		state.Provider != initial.Provider || state.Model != initial.Model || state.Effort != initial.Effort {
 		return errors.Join(sessionlaunch.ErrHeld, err)
 	}
@@ -214,6 +217,15 @@ func (l snajpagentDirectLive) admit(ctx context.Context, request sessionview.Dir
 		return errors.Join(sessionlaunch.ErrHeld, err)
 	}
 	return l.checkAction(ctx)
+}
+
+// The existing pin establishes the owner and idle state. A retained Stop
+// additionally fixes the first explicit follow-up to its final bound and
+// goal-set revision, without releasing old queue or retry work.
+func matchesSnajpagentDirectStop(state sessionview.State, settled stop.Settled) bool {
+	bound := stop.Bound{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}
+	return settled == (stop.Settled{}) ||
+		settled.FinalIdle == bound && settled.GoalSetRevision == state.ActiveGoals.GoalSetRevision
 }
 
 func snajpagentDirectIdle(state sessionview.State, frontier sessionview.DirectWatermark, owner sessionview.Identity) bool {

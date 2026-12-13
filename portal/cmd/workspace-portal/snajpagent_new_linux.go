@@ -32,19 +32,22 @@ var snajpagentNewStorePath = regexp.MustCompile(`^/nix/store/[a-z0-9]{32}-[^/]+$
 var errSnajpagentNewAuthority = errors.New("invalid installed snajpagent New authority")
 
 type snajpagentNewAuthority struct {
-	Schema          int                     `json:"schema"`
-	WorkspaceName   string                  `json:"workspace_name"`
-	WorkspaceRoot   string                  `json:"workspace_root"`
-	GatewayProvider string                  `json:"gateway_provider"`
-	OwnerUID        int                     `json:"owner_uid"`
-	OwnerHome       string                  `json:"owner_home"`
-	StateRoot       string                  `json:"state_root"`
-	HostHelper      string                  `json:"host_helper"`
-	NixStore        string                  `json:"nix_store"`
-	GatewayTextV1   bool                    `json:"gateway_text_v1,omitempty"`
-	GatewayTurns    string                  `json:"gateway_turns,omitempty"`
-	ForkTransfer    bool                    `json:"fork_transfer,omitempty"`
-	SelectionMenu   snajpagentSelectionMenu `json:"selection_menu,omitempty"`
+	Schema             int                     `json:"schema"`
+	WorkspaceName      string                  `json:"workspace_name"`
+	WorkspaceRoot      string                  `json:"workspace_root"`
+	GatewayProvider    string                  `json:"gateway_provider"`
+	OwnerUID           int                     `json:"owner_uid"`
+	OwnerHome          string                  `json:"owner_home"`
+	StateRoot          string                  `json:"state_root"`
+	HostHelper         string                  `json:"host_helper"`
+	NixStore           string                  `json:"nix_store"`
+	GatewayTextV1      bool                    `json:"gateway_text_v1,omitempty"`
+	GatewayTurns       string                  `json:"gateway_turns,omitempty"`
+	ForkTransfer       bool                    `json:"fork_transfer,omitempty"`
+	AttachmentUpload   bool                    `json:"attachment_upload,omitempty"`
+	AttachmentRecovery bool                    `json:"attachment_recovery,omitempty"`
+	AttachmentDownload bool                    `json:"attachment_download,omitempty"`
+	SelectionMenu      snajpagentSelectionMenu `json:"selection_menu,omitempty"`
 }
 
 type snajpagentColdState uint8
@@ -64,11 +67,14 @@ type snajpagentColdServices struct {
 }
 
 type snajpagentColdDependencies struct {
-	load            func() (snajpagentNewAuthority, error)
-	verifyPackage   func(serveOptions, snajpagentNewAuthority) error
-	verifyPair      func(serveOptions, snajpagentNewAuthority) (string, error)
-	checkAbsent     func(context.Context, portalweb.SnajpagentInventoryScope, func(context.Context) error) error
-	openProvisioned func(context.Context, string, inputdelivery.ManagedProvisionScope, inputdelivery.Gate) (*inputdelivery.ManagedStore, error)
+	load          func() (snajpagentNewAuthority, error)
+	verifyPackage func(serveOptions, snajpagentNewAuthority) error
+	verifyPair    func(serveOptions, snajpagentNewAuthority) (string, error)
+	// The existing clean-pair marker is insufficient for file-bearing
+	// turns. Bind this only to a qualified protected file history pair.
+	verifyAttachmentPair func(context.Context, serveOptions, snajpagentNewAuthority, string) error
+	checkAbsent          func(context.Context, portalweb.SnajpagentInventoryScope, func(context.Context) error) error
+	openProvisioned      func(context.Context, string, inputdelivery.ManagedProvisionScope, inputdelivery.Gate) (*inputdelivery.ManagedStore, error)
 }
 
 type snajpagentColdDecision struct {
@@ -247,6 +253,27 @@ func (decision *snajpagentColdDecision) composePaired(ctx context.Context) (*por
 		services.CheckStop = services.CheckAuthority
 		if authority.ForkTransfer {
 			services.CheckForkTransfer = services.CheckAuthority
+		}
+	}
+	if verify := decision.dependencies.verifyAttachmentPair; verify != nil {
+		options, native := decision.options, decision.pairedNative
+		checkFiles := func(ctx context.Context) error {
+			if err := services.CheckAuthority(ctx); err != nil {
+				return err
+			}
+			if err := verify(ctx, options, authority, native); err != nil {
+				return err
+			}
+			return services.CheckHistoryPair(ctx)
+		}
+		if authority.AttachmentUpload && services.GatewayTurns == portalweb.GatewayTurnsWrite {
+			services.CheckAttachmentUpload = checkFiles
+		}
+		if authority.AttachmentRecovery {
+			services.CheckAttachmentRecovery = checkFiles
+		}
+		if authority.AttachmentDownload {
+			services.CheckAttachmentDownload = checkFiles
 		}
 	}
 	return services, nil
@@ -585,6 +612,18 @@ func decodeSnajpagentNewAuthority(data []byte) (snajpagentNewAuthority, error) {
 		fields = append(fields, "gateway_turns")
 		if authority.ForkTransfer {
 			fields = append(fields, "fork_transfer")
+		}
+		if authority.AttachmentUpload {
+			if authority.GatewayTurns != "write" {
+				return authority, errSnajpagentNewAuthority
+			}
+			fields = append(fields, "attachment_upload")
+		}
+		if authority.AttachmentRecovery {
+			fields = append(fields, "attachment_recovery")
+		}
+		if authority.AttachmentDownload {
+			fields = append(fields, "attachment_download")
 		}
 		if authority.SelectionMenu != "" {
 			fields = append(fields, "selection_menu")

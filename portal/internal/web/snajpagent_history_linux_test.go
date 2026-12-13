@@ -431,6 +431,11 @@ func newProtectedHistoryFixture(t *testing.T, sensitive, attachments bool) *prot
 
 func newProtectedHistoryFixtureWithCommitment(t *testing.T, sensitive, attachments, committed bool, gateway ...string) *protectedHistoryFixture {
 	t.Helper()
+	return newProtectedHistoryFixtureWithPeer(t, sensitive, attachments, committed, newSnajpagentCompositionPeer(), gateway...)
+}
+
+func newProtectedHistoryFixtureWithPeer(t *testing.T, sensitive, attachments, committed bool, peer *snajpagentCompositionPeer, gateway ...string) *protectedHistoryFixture {
+	t.Helper()
 	if os.Geteuid() == 0 {
 		t.Skip("the managed owner requires a non-root workspace UID")
 	}
@@ -462,7 +467,6 @@ func newProtectedHistoryFixtureWithCommitment(t *testing.T, sensitive, attachmen
 	if _, err := s.acceptSnajpagentCreation(ctx, prepared, receipt); err != nil {
 		t.Fatal(err)
 	}
-	peer := newSnajpagentCompositionPeer()
 	creating, err := s.continueSnajpagentCreation(ctx, receipt, spec, peer, peer)
 	if err != nil {
 		t.Fatal(err)

@@ -1813,7 +1813,8 @@
         return readOrSend("message", signal, {
           method: "POST", expectedStatus: 202,
           headers: {"X-Workspace-Send-Frontier": attempt.selection},
-          body: JSON.stringify({message: attempt.message, clientUserMessageId: attempt.id, retry}),
+          body: JSON.stringify({message: attempt.message, clientUserMessageId: attempt.id, retry,
+            ...(attempt.attachmentIds?.length ? {attachmentIds: attempt.attachmentIds} : {})}),
         });
       }} : {}),
       fork(name, creationDate, sensitive = false, browserNotificationsEnabled = true) {
@@ -1826,7 +1827,7 @@
     };
   };
 
-  const mountProtectedDirectComposer = ({page, browser, client, assets, key, currentScope, frontier, consume, refresh}) => {
+  const mountProtectedDirectComposer = ({page, browser, client, assets, key, currentScope, frontier, consume, refresh, uploadClient}) => {
     const form = page.getElementById("message-form");
     const textarea = form?.elements.message;
     const send = page.getElementById("message-send");
@@ -1836,22 +1837,24 @@
     const maxBytes = Number(textarea?.maxLength ?? check.dataset.maxMessageBytes);
     const storageError = "Browser storage is unavailable; messages cannot be submitted safely.";
     const unknown = "Message delivery could not be confirmed.";
-    const validText = text => typeof text === "string" && text.length > 0 &&
-      new TextEncoder().encode(text).length <= maxBytes;
+    const validText = text => typeof text === "string" && new TextEncoder().encode(text).length <= maxBytes;
+    const validFiles = ids => ids === undefined || Array.isArray(ids) && ids.length <= 50 &&
+      ids.every(id => typeof id === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id)) && new Set(ids).size === ids.length;
     const freshText = draft => {
       // Use the shared decoder's whitespace set before checking the native
       // plain-text rule. Keep saved attempts eligible for exact lookup.
       const text = draft.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
       return validText(text) && !/[\u0000\uD800-\uDFFF]/u.test(text) &&
-        (!text.startsWith("/") || text.startsWith("//")) ? text : "";
+        (!text.startsWith("/") || text.startsWith("//")) ? text : null;
     };
     const submissions = createReadScope();
     let storage;
     try { storage = browser.sessionStorage; } catch (_) {}
     const store = assets.createDurableAttemptStore?.({storage, key: `workspace-portal.protected-direct.${key}`,
-      decode: (_id, value) => /^[0-9a-f]{64}$/.test(value?.selection) && validText(value?.message) ? value : null});
+      decode: (_id, value) => /^[0-9a-f]{64}$/.test(value?.selection) && validText(value?.message) &&
+        validFiles(value.attachmentIds) && (value.message || value.attachmentIds?.length) ? value : null});
     let attempts = store?.load(), attempt = attempts?.[0] || null;
-    let blocked = !attempts, active = null, draftGeneration = 0;
+    let blocked = !attempts, active = null, draftGeneration = 0, uploads = null;
     const show = message => {
       notice.textContent = message;
       notice.hidden = !message;
@@ -1865,20 +1868,31 @@
     const update = () => {
       check.hidden = !attempt;
       check.disabled = blocked || Boolean(active) || !currentScope();
-      if (send) send.disabled = blocked || Boolean(attempt || active) || !currentScope() || !frontier() || !freshText(textarea.value);
+      if (send) {
+        const text = freshText(textarea.value), count = uploads?.count() ?? 0;
+        textarea.required = count === 0;
+        send.disabled = blocked || Boolean(attempt || active) || !currentScope() || !frontier() ||
+          text === null || (!text && !count) || uploads?.ready() === false;
+      }
     };
-    const pause = () => { submissions.pause(); submissions.resume(); active = null; update(); };
+    const pause = () => {
+      submissions.pause(); submissions.resume(); active = null;
+      if (!currentScope()) { uploads?.destroy(); uploads = null; }
+      update();
+    };
     const submit = async retry => {
       if (blocked || active || !currentScope() || Boolean(attempt) !== retry) return;
       const selection = frontier(), draft = textarea?.value ?? "", generation = draftGeneration;
       const text = freshText(draft);
-      if (!retry && (!form || !selection || !text)) return;
+      const ids = uploads?.ready() ? uploads.ids() : [];
+      if (!retry && (!form || !selection || text === null || (!text && !ids.length) || uploads?.ready() === false)) return;
       attempts = store.load();
       if (!attempts || (retry ? JSON.stringify(attempts[0]) !== JSON.stringify(attempt) : attempts.length !== 0)) {
         blocked = true; show(form ? storageError : unknown); update(); return;
       }
       if (!retry) {
-        const next = {id: browser.crypto.randomUUID(), message: text, selection};
+        const next = {id: browser.crypto.randomUUID(), message: text, selection,
+          ...(ids.length ? {attachmentIds: ids} : {})};
         if (!store.store(next)) { blocked = true; show(storageError); update(); return; }
         attempt = next;
       }
@@ -1901,6 +1915,7 @@
           (text === original.message || retry && draft === original.message)) {
           textarea.value = "";
           draftGeneration++;
+          if (uploads?.ready() && sameAttemptAttachments(uploads.ids(), original.attachmentIds)) uploads.clear();
         }
         show(sent ? "Sent" : "The message was not sent.");
         refresh();
@@ -1938,6 +1953,13 @@
     });
     form?.addEventListener("submit", event => { event.preventDefault(); void submit(false); });
     check.addEventListener("click", () => { void submit(true); });
+    const uploadRoot = page.getElementById("message-uploads");
+    if (form && uploadRoot && uploadClient) uploads = assets.mountUploads(uploadRoot, {
+      client: uploadClient, dropTarget: form, pasteTarget: textarea,
+      controlsRoot: page.getElementById("message-upload-controls"),
+      storageKey: `workspace-portal.protected-uploads.${key}`,
+      onChange: () => { update(); },
+    });
     update();
     return {update, pause};
   };
@@ -2506,6 +2528,7 @@
     const slug = body.dataset.session;
     const {conversationScope: scope, sessionBackend: backend} = body.dataset;
     const paging = body.dataset.protectedPaging === "true";
+    const turns = paging && body.dataset.protectedTurns === "true";
     const directKey = body.dataset.protectedDirectKey || "";
     const direct = paging && /^[0-9a-f]{64}$/.test(directKey);
     const entries = page.getElementById("transcript-entries");
@@ -2548,7 +2571,8 @@
     const changedHistory = new Error("Conversation history changed");
     const currentScope = () => !page.hidden && body.dataset.session === slug && body.dataset.sessionBackend === backend &&
       body.dataset.conversationScope === scope &&
-      (body.dataset.protectedPaging === "true") === paging && (body.dataset.protectedDirectKey || "") === directKey;
+      (body.dataset.protectedPaging === "true") === paging &&
+      (body.dataset.protectedTurns === "true") === turns && (body.dataset.protectedDirectKey || "") === directKey;
     const currentGoalScope = () => !retired && currentScope();
     const consume = () => {
       displayedFrontier = "";
@@ -2598,17 +2622,31 @@
       // Only a transient failure uses the notice's automatic retry wording.
       notice.firstChild.textContent = "Conversation backend is unavailable.";
     }
+    const validTurnEntry = entry => {
+      if (!entry || (entry.text !== undefined && typeof entry.text !== "string") ||
+        !/^[0-9a-f]{32}$/.test(entry.turnId) ||
+        (entry.turnStatus !== undefined && !["completed", "interrupted"].includes(entry.turnStatus))) return false;
+      switch (entry.kind) {
+        case "userMessage":
+          return /^(event\/[1-9][0-9]*\/(input_received|future_turn_queued|future_turn_edited|steering_added)|fork\/[0-9a-f]{32}\/user)$/.test(entry.itemId);
+        case "agentMessage":
+          return /^([0-9a-f]{32}\/(0|[1-9][0-9]*)|fork\/[0-9a-f]{32}\/assistant)$/.test(entry.itemId);
+        case "tool":
+          return /^event\/[1-9][0-9]*\/tool_started$/.test(entry.itemId) && entry.text === "Tool started" ||
+            /^event\/[1-9][0-9]*\/tool_finished$/.test(entry.itemId) && entry.text === "Tool finished";
+        default: return false;
+      }
+    };
     const readPage = async (signal, cursor) => {
       if (retired || !currentScope()) throw new Error("Conversation backend is unavailable");
       const result = await assets.readTranscriptPage(client, {signal, cursor, expectedThreadId: threadID || undefined});
       if (result.legacy || result.status !== "idle" || result.hasOlder !== (result.olderCursor != null) ||
           (!paging && (result.hasOlder || result.entries.length !== 2)) ||
-          !result.entries.length || result.entries.length % 2 !== 0 ||
-          result.entries.some((entry, index) => typeof entry?.text !== "string" ||
-            (index % 2 === 0 ? entry.kind !== "userMessage" ||
-              !/^(?:event\/[1-9][0-9]*\/input_received|fork\/[0-9a-f]{32}\/user)$/.test(entry.itemId) :
-              entry.kind !== "agentMessage" ||
-              !/^(?:[0-9a-f]{32}\/0|fork\/[0-9a-f]{32}\/assistant)$/.test(entry.itemId)))) {
+          (turns ? result.entries.length > 100 || result.entries.some(entry => !validTurnEntry(entry)) :
+            !result.entries.length || result.entries.length % 2 !== 0 ||
+            result.entries.some((entry, index) => typeof entry?.text !== "string" ||
+              (index % 2 === 0 ? entry.kind !== "userMessage" || !/^(?:event\/[1-9][0-9]*\/input_received|fork\/[0-9a-f]{32}\/user)$/.test(entry.itemId) :
+                entry.kind !== "agentMessage" || !/^(?:[0-9a-f]{32}\/0|fork\/[0-9a-f]{32}\/assistant)$/.test(entry.itemId))))) {
         throw new Error("Conversation backend is unavailable");
       }
       return result;
@@ -2739,13 +2777,30 @@
       },
     });
     if (direct) {
+      const current = () => !retired && currentScope();
+      const uploadClient = page.getElementById("message-uploads") && assets.createUploadClient &&
+        assets.createUploadClient(`/uploads/s-${encodeURIComponent(slug)}`, {
+          fetch: (path, options) => {
+            if (!current()) return Promise.reject(Object.assign(new Error("File is unavailable"), {status: 403}));
+            const headers = new Headers(options.headers);
+            headers.set("X-Workspace-Conversation-Scope", scope);
+            return fetchRequest(path, {...options, headers});
+          },
+          XMLHttpRequest: browser.XMLHttpRequest ? class extends browser.XMLHttpRequest {
+            send(content) {
+              if (!current()) { this.dispatchEvent(new Event("abort")); return; }
+              this.setRequestHeader("X-Workspace-Conversation-Scope", scope);
+              return super.send(content);
+            }
+          } : undefined,
+        });
       composer = mountProtectedDirectComposer({
-        page, browser, client, assets, key: directKey, currentScope: () => !retired && currentScope(),
+        page, browser, client, assets, key: directKey, currentScope: current, uploadClient,
         frontier: () => displayedFrontier, consume, refresh: () => sync?.retry(),
       });
       new browser.MutationObserver(() => {
         if (!currentScope()) { clear(); composer?.pause(); }
-      }).observe(body, {attributes: true, attributeFilter: ["data-session", "data-conversation-scope", "data-protected-paging", "data-protected-direct-key"]});
+      }).observe(body, {attributes: true, attributeFilter: ["data-session", "data-conversation-scope", "data-protected-paging", "data-protected-turns", "data-protected-direct-key"]});
     }
     const goalStrip = page.getElementById("goal-strip");
     if (goalStrip && typeof fetchRequest === "function" &&
@@ -4134,6 +4189,8 @@
   const isPiCreation = form => form?.id === "new-session-form" && form.elements.backend?.value === "pi";
   const selectedCreationOption = form => form?.elements?.backend?.selectedOptions?.[0];
   const textOnlyCreation = form => selectedCreationOption(form)?.hasAttribute("data-text-only") === true;
+  const managedCreationAttachments = form => selectedCreationOption(form)?.hasAttribute("data-managed-attachments") === true;
+  const creationUploadsHeld = form => textOnlyCreation(form) && !managedCreationAttachments(form);
   const fixedCreationProvider = form => selectedCreationOption(form)?.dataset.fixedProvider || "";
   const supportsCreationPreview = form => !isPiCreation(form) && selectedCreationOption(form)?.dataset.cliPreview !== "false";
   const applyFixedCreationProvider = (form, provider) => {
@@ -4189,12 +4246,12 @@
     const guidance = document.querySelector("[data-codex-creation-guidance]");
     if (guidance) guidance.hidden = textOnly;
     const textHelp = form.querySelector("[data-text-creation-help]");
-    if (textHelp) textHelp.hidden = !textOnly;
+    if (textHelp) textHelp.hidden = !creationUploadsHeld(form);
     const namingHelp = form.querySelector("[data-codex-naming-help]");
     if (namingHelp && form.querySelector("[data-creation-backend] option[data-text-only]")) namingHelp.hidden = textOnly;
     const controls = document.getElementById("creation-upload-controls");
-    if (controls) controls.hidden = textOnly;
-    if (textOnly) form.elements.goal.required = true;
+    if (controls) controls.hidden = creationUploadsHeld(form);
+    if (creationUploadsHeld(form)) form.elements.goal.required = true;
     for (const selector of ["[data-pi-creation-help]", "[data-pi-provider]"]) { const node = form.querySelector(selector); if (node) node.hidden = !pi; }
     form.elements.name.required = textOnly;
     const optionalName = form.querySelector("[data-creation-name-optional]");
@@ -4366,7 +4423,7 @@
         form.querySelectorAll("input, textarea, select").forEach((field) => {
           if (locked && !field.hasAttribute("data-saved-request-text")) field.disabled = true;
         });
-        creationUploads?.lock(locked || textOnlyCreation(form));
+        creationUploads?.lock(locked || creationUploadsHeld(form));
         updateManagedFormSubmitEligibility(form, {inFlight: locked});
         recovery.hidden = !locked;
         recoverButton.hidden = unavailableDraft;
@@ -4466,7 +4523,7 @@
           return;
         }
         if (!fixedProviderAvailable()) return;
-        if (textOnlyCreation(form) && !savedRequest.draft.scope) {
+        if (creationUploadsHeld(form) && !savedRequest.draft.scope) {
           updateManagedFormSubmitEligibility(form, {uploadReady: !uploadBlock()});
           return;
         }
@@ -4475,7 +4532,7 @@
           let scope = savedRequest.draft.scope;
           if (scope) {
             try { await request(scope.url); }
-            catch (error) { if (error.status === 404 && !textOnlyCreation(form)) scope = null; else throw error; }
+            catch (error) { if (error.status === 404 && !creationUploadsHeld(form)) scope = null; else throw error; }
           }
           if (epoch !== uploadEpoch) return;
           if (!scope) {
@@ -4490,16 +4547,16 @@
             storageKey: `workspace-portal.upload-draft.${scope.id}`,
             onChange: ({ready, count}) => {
               uploadCount = count;
-              form.elements.goal.required = textOnlyCreation(form) || !count;
-              updateManagedFormSubmitEligibility(form, {uploadReady: textOnlyCreation(form) ? !uploadBlock() : ready});
+              form.elements.goal.required = creationUploadsHeld(form) || !count;
+              updateManagedFormSubmitEligibility(form, {uploadReady: creationUploadsHeld(form) ? !uploadBlock() : ready});
             },
           });
-          form.elements.uploadScope.value = textOnlyCreation(form) ? "" : scope.id;
-          if (textOnlyCreation(form)) creationUploads.lock(true);
+          form.elements.uploadScope.value = creationUploadsHeld(form) ? "" : scope.id;
+          if (creationUploadsHeld(form)) creationUploads.lock(true);
           const mounted = creationUploads;
           await mounted.initialized;
           if (epoch !== uploadEpoch) return;
-          updateManagedFormSubmitEligibility(form, {uploadReady: textOnlyCreation(form) ? !uploadBlock() : mounted.ready()});
+          updateManagedFormSubmitEligibility(form, {uploadReady: creationUploadsHeld(form) ? !uploadBlock() : mounted.ready()});
         } catch (error) {
           if (epoch !== uploadEpoch) return;
           // Text-only creation remains possible when no files were selected.
@@ -4509,7 +4566,7 @@
         } finally {
           if (epoch === uploadEpoch) {
             uploadInitializing = false;
-            if (textOnlyCreation(form)) updateManagedFormSubmitEligibility(form, {uploadReady: !uploadBlock()});
+            if (creationUploadsHeld(form)) updateManagedFormSubmitEligibility(form, {uploadReady: !uploadBlock()});
           }
         }
       };
@@ -4524,7 +4581,7 @@
           if (requested === "snajpagent") {
             if (!provider) throw new Error("The selected provider is unavailable.");
             const blocked = uploadBlock();
-            if (blocked) throw new Error(blocked);
+            if (blocked && (!managedCreationAttachments(form) || uploadInitializing)) throw new Error(blocked);
           }
           invalidateCreationSelection(form);
           if (original === "codex") {
@@ -4533,13 +4590,14 @@
           if (requested === "snajpagent") {
             savedRequest.selectBackend(requested, {provider, model: "", effort: "",
               ...(selectedCreationOption(form)?.dataset.automaticGoalsSupported === "true" ||
-                (original === "codex" && codexPair?.automaticGoals === false) ? {automaticGoals: false} : {})}, uploadCount);
-            ++uploadEpoch;
+                (original === "codex" && codexPair?.automaticGoals === false) ? {automaticGoals: false} : {})}, uploadCount, managedCreationAttachments(form));
+            if (creationUploadsHeld(form)) ++uploadEpoch;
             applyFixedCreationProvider(form, provider);
             form.elements.model.replaceChildren();
             form.elements.effort.replaceChildren();
-            form.elements.uploadScope.value = "";
-            creationUploads?.lock(true);
+            form.elements.uploadScope.value = creationUploadsHeld(form) ? "" : savedRequest.draft.scope?.id || "";
+            creationUploads?.lock(creationUploadsHeld(form));
+            if (managedCreationAttachments(form) && !creationUploads) void initCreationUploads();
             void loadModels(form);
           } else if (requested === "pi") {
             const input = form.elements.piProviderDigest;
@@ -4570,7 +4628,7 @@
           creationDraft = savedRequest.draft;
           restoreAutomaticGoalsCreation(form, creationDraft);
           renderCreationBackend(form); saveCreationDraft();
-          updateManagedFormSubmitEligibility(form, {uploadReady: textOnlyCreation(form) ? !uploadBlock() : true});
+          updateManagedFormSubmitEligibility(form, {uploadReady: creationUploadsHeld(form) ? !uploadBlock() : true});
           if (switchError && progress.textContent === switchError) progress.hidden = true;
           switchError = "";
         } catch (error) {
@@ -4591,14 +4649,15 @@
         event.preventDefault();
         if (form.dataset.requestLocked === "true" || managedFormRecoveryPending(form) || recovering) return;
         saveCreationDraft();
-        const upload = textOnlyCreation(form) ? {uploadReady: !uploadBlock()} :
+        const upload = creationUploadsHeld(form) ? {uploadReady: !uploadBlock()} :
           creationUploads ? {uploadReady: creationUploads.ready()} : {};
         if (!updateManagedFormSubmitEligibility(form, upload)) return;
         recovering = true; recoverButton.disabled = true;
         updateManagedFormSubmitEligibility(form, {inFlight: true});
         const creationProgress = timedProgress(progress, "Preparing session");
         try {
-          const pending = savedRequest.submit(creationUploads?.ids() || [], !textOnlyCreation(form) && Boolean(form.elements.team));
+          const pending = savedRequest.submit(creationUploadsHeld(form) ? [] : creationUploads?.ids() || [],
+            !textOnlyCreation(form) && Boolean(form.elements.team), managedCreationAttachments(form));
           lockRequest();
           await pending;
           creationProgress.stop(); followAccepted();

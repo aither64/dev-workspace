@@ -1,0 +1,173 @@
+package history
+
+import (
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+)
+
+func TestProtectedTurnsScopedPage(t *testing.T) {
+	requestID := strings.Repeat("a", 32)
+	instance := strings.Repeat("b", 32)
+	final := strings.Repeat("c", 32)
+	digest := strings.Repeat("d", 64)
+	watermark := func(seq uint64) map[string]any {
+		return map[string]any{"seq": seq, "end": 1000 + seq*10, "sha256": digest}
+	}
+	item := func(seq uint64, id, role string) map[string]any {
+		return map[string]any{"seq": seq, "id": id, "role": role}
+	}
+	row := func(id, role, text string) map[string]string {
+		return map[string]string{"id": id, "role": role, "text": text}
+	}
+	const (
+		direct = "event/7/input_received"
+		queued = "event/12/future_turn_edited"
+		steer  = "event/14/steering_added"
+		tool   = "event/17/tool_started"
+	)
+	for _, name := range []string{
+		"mixed", "initial v4", "empty advancing", "irc", "no negotiation", "wrong envelope", "wrong initial", "duplicate group",
+		"overlap", "wrong role", "wrong queue source", "wrong steer source", "tool payload", "assistant starts at one",
+		"normal without final", "before includes receipt", "wrong end", "missing groups",
+	} {
+		t.Run(name, func(t *testing.T) {
+			bound := Watermark{Sequence: 24, End: 1240, SHA256: digest}
+			req := protectedPagingRequest{Watermark: helperWatermark(bound), Instance: instance,
+				Initial: protectedInitial{Sequence: 7, ID: requestID}, Through: 24, Turns: 1}
+			first := map[string]any{"input": map[string]any{"seq": 7, "source": "submit", "request": requestID},
+				"instance": instance, "policy": 1, "turn": strings.Repeat("e", 32), "response": strings.Repeat("f", 32),
+				"terminal": watermark(9), "receipt": watermark(10)}
+			last := map[string]any{"v": 4, "instance": instance, "policy": 1, "turn": strings.Repeat("1", 32),
+				"start": 15, "kind": "queued", "outcome": "turn_completed", "close": watermark(23), "receipt": watermark(24),
+				"items": []map[string]any{item(15, queued, "user"), item(16, steer, "user"), item(17, tool, "tool"), item(22, final+"/0", "assistant")}}
+			rows := []map[string]string{row(direct, "user", "original"), row(strings.Repeat("f", 32)+"/0", "assistant", "clean"),
+				row(queued, "user", "queued text"), row(steer, "user", "follow this"), row(tool, "tool", "Tool started"),
+				row(final+"/0", "assistant", "final answer")}
+			f := testView().Conversation
+			reply := map[string]any{"type": "protected_turns_page", "session": f.NativeID, "request": req,
+				"page_watermark": watermark(24), "proofs": []map[string]any{first, last}, "rows": rows, "next_before": 0, "more": false}
+			items := last["items"].([]map[string]any)
+			switch name {
+			case "initial v4":
+				last["start"], last["kind"] = 7, "direct"
+				last["input"] = map[string]any{"seq": 7, "source": "submit", "request": requestID}
+				last["items"] = []map[string]any{item(7, direct, "user"), item(22, final+"/0", "assistant")}
+				reply["proofs"], reply["rows"] = []map[string]any{last}, []map[string]string{rows[0], rows[5]}
+			case "empty advancing", "irc":
+				reply["proofs"], reply["rows"], reply["next_before"], reply["more"] = []map[string]any{last}, []map[string]string{}, 15, true
+				last["outcome"], last["kind"], last["items"] = "turn_interrupted", "goal", []map[string]any{}
+				if name == "irc" {
+					last["kind"] = "direct"
+					last["input"] = map[string]any{"seq": 15, "source": "irc"}
+				}
+			case "no negotiation":
+				req.Turns = 0
+				reply["request"] = req
+				req.Turns = 1
+			case "wrong envelope":
+				reply["type"] = "protected_pairs_page"
+			case "wrong initial":
+				first["input"] = map[string]any{"seq": 7, "source": "terminal"}
+			case "duplicate group":
+				last["turn"] = first["turn"]
+			case "overlap":
+				first["terminal"], first["receipt"] = watermark(13), watermark(14)
+			case "wrong role":
+				items[1]["role"] = "assistant"
+			case "wrong queue source":
+				items[0]["id"], rows[2]["id"] = "event/15/future_turn_queued", "event/15/future_turn_queued"
+			case "wrong steer source":
+				items[1]["id"], rows[3]["id"] = "event/16/steering_added", "event/16/steering_added"
+			case "tool payload":
+				rows[4]["text"] = "private stderr"
+			case "assistant starts at one":
+				items[3]["id"], rows[5]["id"] = final+"/1", final+"/1"
+			case "normal without final":
+				last["items"], reply["rows"] = items[:3], rows[:5]
+			case "before includes receipt":
+				req.Before = 24
+				reply["request"] = req
+			case "wrong end":
+				last["receipt"] = map[string]any{"seq": 24, "end": 1250, "sha256": digest}
+			case "missing groups":
+				reply["proofs"], reply["rows"] = []map[string]any{}, []map[string]string{}
+			}
+			wire, err := json.Marshal(reply)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := new(protectedPagingState).accept(readProtectedObject(wire, 11), f, req, bound)
+			switch name {
+			case "mixed":
+				if err != nil || len(result.page.Rows) != len(rows) ||
+					result.page.Rows[0].Input != (ProtectedTurnInput{Sequence: 7, Request: requestID}) ||
+					result.page.Rows[1].TurnStatus != "" || result.page.Rows[5].TurnStatus != "completed" {
+					t.Fatalf("mixed page = %+v, %v", result.page, err)
+				}
+				entries, err := projectRows(result.page.Rows)
+				if err != nil || entries[5].TurnStatus != "completed" || entries[0].ClientUserMessageID != "" {
+					t.Fatalf("private receipt leaked into projection: %+v, %v", entries, err)
+				}
+			case "initial v4":
+				if err != nil || len(result.page.Rows) != 2 || result.page.More ||
+					result.page.Rows[0].Input != (ProtectedTurnInput{Sequence: 7, Request: requestID}) ||
+					result.page.Rows[1].TurnStatus != "completed" {
+					t.Fatalf("v4 initial page = %+v, %v", result.page, err)
+				}
+			case "empty advancing", "irc":
+				if err != nil || len(result.page.Rows) != 0 || !result.page.More || result.page.NextBefore != 15 {
+					t.Fatalf("silent proof = %+v, %v", result.page, err)
+				}
+			default:
+				if !errors.Is(err, ErrSourceLost) {
+					t.Fatalf("unsafe page admitted: %+v, %v", result.page, err)
+				}
+			}
+		})
+	}
+}
+
+func TestProtectedTurnsProgressKeepsExactOptIn(t *testing.T) {
+	ref := testView().Conversation
+	bound := pagingTestBound(24)
+	req := protectedPagingRequest{Watermark: helperWatermark(bound), Instance: protectedInstance,
+		Initial: protectedInitial{Sequence: 2, ID: protectedInitialID}, Directory: protectedFileID{"1", "2"},
+		Journal: protectedFileID{"1", "3"}, Through: 24, Turns: 1}
+	request, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(request)+1 > helperRequestBytes || !strings.Contains(string(request), `"turns":1`) {
+		t.Fatalf("negotiated request length or field: %s", request)
+	}
+	decode := func(raw json.RawMessage) helperFields {
+		wire, err := json.Marshal(map[string]any{
+			"type": "protected_progress", "session": ref.NativeID, "request": raw,
+			"staged": 12, "checked": 8, "rows": []any{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return readProtectedObject(wire, 11)
+	}
+	progress, err := new(protectedPagingState).accept(decode(request), ref, req, bound)
+	if err != nil || !errors.Is(progress.hold, ErrHelperUnavailable) || len(progress.page.Rows) != 0 {
+		t.Fatalf("negotiated progress: %+v, %v", progress, err)
+	}
+	for name, modify := range map[string]func(string) string{
+		"omission": func(s string) string { return strings.Replace(s, `,"turns":1`, "", 1) },
+		"boolean":  func(s string) string { return strings.Replace(s, `"turns":1`, `"turns":true`, 1) },
+		"nil":      func(s string) string { return strings.Replace(s, `"turns":1`, `"turns":null`, 1) },
+		"duplicate": func(s string) string {
+			return strings.Replace(s, `"turns":1`, `"turns":1,"turns":1`, 1)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := new(protectedPagingState).accept(decode(json.RawMessage(modify(string(request)))), ref, req, bound); !errors.Is(err, ErrSourceLost) {
+				t.Fatalf("progress crossed negotiated scope: %v", err)
+			}
+		})
+	}
+}

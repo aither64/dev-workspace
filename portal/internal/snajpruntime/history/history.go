@@ -66,11 +66,20 @@ type NativePage struct {
 }
 
 type Row struct {
-	ID        string
-	Role      string // user, assistant or tool
-	Text      string
-	Timestamp string // optional, verified RFC3339
-	TurnID    string // optional, verified and stable for this row
+	ID         string
+	Role       string // user, assistant or tool
+	Text       string
+	Timestamp  string             // optional, verified RFC3339
+	TurnID     string             // optional, verified and stable for this row
+	TurnStatus string             // optional, protected close outcome
+	Input      ProtectedTurnInput `json:"-"` // private to the application
+}
+
+// ProtectedTurnInput is the native receipt join retained only on a proved
+// direct user row. The browser projection excludes it.
+type ProtectedTurnInput struct {
+	Sequence uint64
+	Request  string
 }
 
 // Source performs one passive, exact-prefix read. It must enforce MaxEntries
@@ -198,7 +207,8 @@ func projectRows(rows []Row) ([]backend.TranscriptEntry, error) {
 	textBytes := 0
 	for _, row := range rows {
 		if len(row.Text) > MaxPageBytes-textBytes || !plainText(row.Text) ||
-			!validRowID(row.ID) || (row.TurnID != "" && !validRowID(row.TurnID)) {
+			!validRowID(row.ID) || (row.TurnID != "" && !validRowID(row.TurnID)) ||
+			(row.TurnStatus != "" && (row.TurnID == "" || row.TurnStatus != "completed" && row.TurnStatus != "interrupted")) {
 			return nil, ErrInvalidPage
 		}
 		textBytes += len(row.Text)
@@ -214,7 +224,7 @@ func projectRows(rows []Row) ([]backend.TranscriptEntry, error) {
 				return nil, ErrInvalidPage
 			}
 		}
-		entry := backend.TranscriptEntry{ItemID: row.ID, Text: row.Text, Timestamp: row.Timestamp, TurnID: row.TurnID}
+		entry := backend.TranscriptEntry{ItemID: row.ID, Text: row.Text, Timestamp: row.Timestamp, TurnID: row.TurnID, TurnStatus: row.TurnStatus}
 		switch row.Role {
 		case "user":
 			entry.Kind = "userMessage"

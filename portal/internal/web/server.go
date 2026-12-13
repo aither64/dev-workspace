@@ -301,12 +301,15 @@ type pageData struct {
 	ForkInheritsSettings         bool
 	PiCreation                   *piCreationPage
 	SnajpagentGateway            string
+	ManagedNewAttachments        bool
 	SessionBackend               string
 	PiWorkflow                   string
 	ProtectedLead                bool
 	ProtectedPaging              bool
+	ProtectedTurns               bool
 	ProtectedDirectKey           string
 	ProtectedSend                bool
+	ProtectedAttachments         bool
 	ProtectedResources           bool
 	ProtectedTeam                bool
 	ConversationScope            string
@@ -1429,6 +1432,9 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 		IndexGeneratedAt: now.Format(time.RFC3339Nano), MaxMessageBytes: session.MaxMessageBytes,
 		AgentTeams: s.agentTeamsPage(), PiCreation: s.piCreationPage(), SnajpagentGateway: s.snajpagentNewGateway(r), CodexAutomaticGoalsSupported: s.codexAutomaticGoalsSupported(),
 		SnajpagentAutomaticGoalsSupported: s.snajpagentAutomaticGoalsSupported(r.Context()),
+	}
+	if data.SnajpagentGateway != "" {
+		data.ManagedNewAttachments = s.checkSnajpagentNewUpload(r.Context()) == nil
 	}
 	if !cached.created.IsZero() {
 		data.IndexGeneratedAt = cached.created.Format(time.RFC3339Nano)

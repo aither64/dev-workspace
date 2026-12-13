@@ -25,6 +25,8 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/stop"
+	"github.com/aither64/dev-workspace/portal/internal/uploads"
 	"golang.org/x/sys/unix"
 )
 
@@ -39,6 +41,8 @@ type snajpagentDirectIntent struct {
 	BrowserID, Text, Selection string
 	ProtectedDirectRevision    string
 	Frontier                   sessionview.DirectWatermark
+	Files                      *snajpagentDirectFiles
+	Caption                    string
 }
 
 // The caller owns transition SH. Client and Recheck are supplied only for
@@ -51,6 +55,7 @@ type snajpagentDirectAccess struct {
 	Owner      ownerlaunch.Owner
 	Recheck    func(context.Context) error
 	closeStore func(context.Context, *inputdelivery.ManagedStore) error
+	store      *inputdelivery.ManagedStore
 
 	// Mounted Send supplies the already held destination and read fence.
 	destination *snajpagentHistoryLead
@@ -63,6 +68,8 @@ type snajpagentDirectIssue struct {
 	action    func(context.Context, snajpagentDirectIntent) error
 	selection func(context.Context, snajpagentDirectIntent, ownerlaunch.JournalSnapshot, sessionview.State) error
 	native    snajpagentDirectNative
+	stop      stop.Settled
+	files     func(context.Context) (*uploads.UploadClaimProof, error)
 }
 
 // deliverSnajpagentDirect operates on the existing managed store. Opening the
@@ -105,23 +112,26 @@ func (s *Server) deliverSnajpagentDirect(ctx context.Context, intent snajpagentD
 	provision := inputdelivery.ManagedProvisionScope{
 		WorkspaceName: scope.WorkspaceName, Workspace: scope.Workspace, StoreVersion: access.Provision.StoreVersion,
 	}
-	gate := func(_ context.Context, run func() error) error { return run() }
-	store, err := inputdelivery.OpenProvisionedManaged(ctx, scope.UserStateRoot, provision, gate)
-	if err != nil {
-		return result, err
+	store := access.store
+	if store == nil {
+		gate := func(_ context.Context, run func() error) error { return run() }
+		store, err = inputdelivery.OpenProvisionedManaged(ctx, scope.UserStateRoot, provision, gate)
+		if err != nil {
+			return result, err
+		}
+		defer func() {
+			closeStore := func(ctx context.Context, store *inputdelivery.ManagedStore) error { return store.Close(ctx) }
+			if access.closeStore != nil {
+				closeStore = access.closeStore
+			}
+			closeErr := closeStore(context.WithoutCancel(ctx), store)
+			_, readErr := read(ctx, scope)
+			if closeErr != nil || readErr != nil {
+				result = backend.SendResult{Outcome: backend.Unknown}
+				err = errors.Join(err, closeErr, readErr)
+			}
+		}()
 	}
-	defer func() {
-		closeStore := func(ctx context.Context, store *inputdelivery.ManagedStore) error { return store.Close(ctx) }
-		if access.closeStore != nil {
-			closeStore = access.closeStore
-		}
-		closeErr := closeStore(context.WithoutCancel(ctx), store)
-		_, readErr := read(ctx, scope)
-		if closeErr != nil || readErr != nil {
-			result = backend.SendResult{Outcome: backend.Unknown}
-			err = errors.Join(err, closeErr, readErr)
-		}
-	}()
 	if err := checkRead(ctx); err != nil {
 		return result, err
 	}
@@ -138,13 +148,19 @@ func (s *Server) deliverSnajpagentDirect(ctx context.Context, intent snajpagentD
 		return result, sessionlaunch.ErrHeld
 	}
 	delivery := snajpagentDirectDelivery{
-		intent: intent, key: key, access: access, admission: admission, store: store, checkRead: checkRead,
+		intent: intent, key: key, access: access, uploads: s.uploadStore, admission: admission, store: store, checkRead: checkRead,
 	}
 	if !missing {
+		if issue == nil && intent.Files != nil {
+			if !matchSnajpagentDirectFiles(row, intent.Files) {
+				return result, sessionlaunch.ErrConflict
+			}
+			delivery.intent.Text = row.Intent.Wire
+		}
 		return s.recoverSnajpagentDirect(ctx, scope, read, delivery, row, issue)
 	}
 
-	if issue == nil || issue.host == nil || issue.action == nil || issue.selection == nil ||
+	if issue == nil || (intent.Files != nil && issue.files == nil) || issue.host == nil || issue.action == nil || issue.selection == nil ||
 		access.Client != nil || access.Recheck != nil {
 		return result, sessionlaunch.ErrHeld
 	}
@@ -180,6 +196,22 @@ func (s *Server) deliverSnajpagentDirect(ctx context.Context, intent snajpagentD
 		openLead := func(ctx context.Context) (sessionlaunch.LeadCustody, error) {
 			return delivery.readyLead(ctx, scope, read)
 		}
+		var files *uploads.UploadClaimProof
+		if issue.files != nil {
+			if err := issue.action(ctx, delivery.intent); err != nil || checkRead(ctx) != nil {
+				return sessionlaunch.ErrHeld
+			}
+			var err error
+			files, err = issue.files(ctx)
+			if err != nil {
+				if errors.Is(err, uploads.ErrUploadCustody) && ctx.Err() == nil && checkRead(ctx) == nil {
+					delivery.settleFiles(ctx, "")
+					result = backend.SendResult{Outcome: backend.NotSubmitted}
+					return nil
+				}
+				return err
+			}
+		}
 		live, err := openSnajpagentDirectLive(ctx, &delivery.intent, *issue, checkRead, openLead)
 		if err != nil {
 			// This key just missed under destination exclusion. The only
@@ -187,6 +219,7 @@ func (s *Server) deliverSnajpagentDirect(ctx context.Context, intent snajpagentD
 			// Web owner still fences the result with current read and action.
 			if access.destination != nil && (errors.Is(err, errSnajpagentDirectBeforeEffect) ||
 				errors.Is(err, errSnajpagentDirectSelection) || errors.Is(err, sessionview.ErrControllerBusy)) {
+				delivery.settleFiles(ctx, "")
 				result = backend.SendResult{Outcome: backend.NotSubmitted}
 				return nil
 			}
@@ -195,15 +228,18 @@ func (s *Server) deliverSnajpagentDirect(ctx context.Context, intent snajpagentD
 		defer live.close()
 		delivery.access.Client = live.client
 		delivery.recheck = live.recheck
-		result, err = delivery.issue(ctx, *issue, live)
+		result, err = delivery.issue(ctx, *issue, live, files)
 		return err
 	}
 	if access.destination != nil {
-		if err := s.checkSnajpagentWriterClaims(ctx, access.Transition, guard, access.destination.custody,
-			access.destination.audience.handle, 3, access.Owner, claim.RequestID); err != nil {
+		settled, err := s.preflightSnajpagentDirectAfterStop(ctx, access.Transition, guard, access.destination.custody,
+			access.destination.audience.handle, claim.RequestID)
+		if err != nil {
 			return result, err
 		}
+		issue.stop = settled
 		err = dispatch(claim)
+		return result, err
 	} else {
 		err = s.withSnajpagentDeliveryClaim(ctx, access.Transition, guard, claim, read, lateKey, dispatch)
 	}
@@ -227,6 +263,8 @@ type snajpagentWebDirect struct {
 	publishing bool
 	retire     bool
 	withdraw   uint64
+	prepared   *snajpagentPreparedSendFiles
+	store      *inputdelivery.ManagedStore
 }
 
 func (s *Server) resolveSnajpagentWebDirect(ctx context.Context, slug string) (target conversation.BackendTarget, err error) {
@@ -246,6 +284,9 @@ func (s *Server) resolveSnajpagentWebDirect(ctx context.Context, slug string) (t
 	op.release = func() {
 		if op.publishing {
 			runtime.publication.RUnlock()
+		}
+		if op.store != nil {
+			_ = op.closeAttachmentStore(ctx)
 		}
 		if unlockDestination != nil {
 			unlockDestination()
@@ -313,11 +354,18 @@ func (s *Server) resolveSnajpagentWebDirect(ctx context.Context, slug string) (t
 		Directory: lead.Spec.Worker.WorkingDirectory, Generation: grant.audience.handle.Generation}
 	stagedRetry, _ := ctx.Value(snajpagentWebDirectRetryKey{}).(bool)
 	canSend := !stagedRetry && selectable && op.checkAction(ctx) == nil
-	return conversation.BackendTarget{
+	target = conversation.BackendTarget{
 		Identity: op.identity, Operations: backend.Operations{Verify: op, Send: op},
 		Capabilities: conversation.Capabilities{Send: canSend}, LookupSend: op.Send,
 		MutationLock: op, Release: op.release,
-	}, nil
+	}
+	if runtime.services.protected.checkUpload != nil {
+		target.Attachments = op
+	}
+	if runtime.services.protected.checkFileRecovery != nil {
+		target.LookupSendAttachments = op.lookupFiles
+	}
+	return target, nil
 }
 
 func (op *snajpagentWebDirect) Verify(ctx context.Context, id backend.Identity) error {
@@ -395,9 +443,13 @@ func (op *snajpagentWebDirect) readAdmission(ctx context.Context, scope Snajpage
 }
 
 func (op *snajpagentWebDirect) Send(ctx context.Context, identity backend.Identity, request backend.SendRequest) (backend.SendResult, error) {
+	return op.send(ctx, identity, request, nil)
+}
+
+func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identity, request backend.SendRequest, files *snajpagentDirectFiles) (backend.SendResult, error) {
 	held := backend.SendResult{Outcome: backend.Unknown}
 	if !op.held || identity != op.identity || request.Delivery != "" || request.ActionContext != "" ||
-		request.Message == "" || len(request.Message) > session.MaxMessageBytes {
+		(request.Message == "" && files == nil) || len(request.Message) > session.MaxMessageBytes {
 		return held, sessionlaunch.ErrHeld
 	}
 	ctx, cancel := context.WithCancel(ctx)
@@ -409,6 +461,24 @@ func (op *snajpagentWebDirect) Send(ctx context.Context, identity backend.Identi
 
 	lead := op.lead.custody
 	services := op.runtime.services.protected
+	read := op.readAdmission
+	var caption string
+	if files != nil {
+		caption, request.Message = request.Message, ""
+		read = func(ctx context.Context, scope SnajpagentReceiptScope) (SnajpagentReceiptAdmission, error) {
+			if err := op.checkFileRecovery(ctx); err != nil {
+				return SnajpagentReceiptAdmission{}, err
+			}
+			return op.readAdmission(ctx, scope)
+		}
+	} else if prepared := op.prepared; prepared != nil {
+		if request.Retry || request.ClientUserMessageID != prepared.claim.Attempt || request.Message != prepared.claim.Wire {
+			return held, sessionlaunch.ErrHeld
+		}
+		files, caption = &prepared.files, prepared.claim.Text
+	} else if op.server.uploadStore != nil && op.server.uploadStore.ValidateInitialText(request.Message) != nil {
+		return held, sessionlaunch.ErrHeld
+	}
 	sentFresh := false
 	var issue *snajpagentDirectIssue
 	if !request.Retry {
@@ -416,6 +486,11 @@ func (op *snajpagentWebDirect) Send(ctx context.Context, identity backend.Identi
 			host: services.host, native: *services.direct,
 			action: func(ctx context.Context, _ snajpagentDirectIntent) error {
 				sentFresh = true
+				if files != nil {
+					if err := op.checkUpload(ctx); err != nil {
+						return err
+					}
+				}
 				return op.checkAction(ctx)
 			},
 			selection: func(ctx context.Context, _ snajpagentDirectIntent, snapshot ownerlaunch.JournalSnapshot, state sessionview.State) error {
@@ -440,12 +515,17 @@ func (op *snajpagentWebDirect) Send(ctx context.Context, identity backend.Identi
 				return ctx.Err()
 			},
 		}
+		if op.prepared != nil && op.prepared.fresh {
+			issue.files = func(ctx context.Context) (*uploads.UploadClaimProof, error) {
+				return op.server.uploadStore.VerifySendClaim(ctx, op.prepared.claim)
+			}
+		}
 	}
 	result, err := op.server.deliverSnajpagentDirect(ctx, snajpagentDirectIntent{
 		Recipient: op.grant.audience.handle.Conversation,
-		BrowserID: request.ClientUserMessageID, Text: request.Message, Selection: op.selection,
+		BrowserID: request.ClientUserMessageID, Text: request.Message, Selection: op.selection, Files: files, Caption: caption,
 	}, snajpagentDirectAccess{
-		Transition: op.transition, Read: op.readAdmission, Owner: lead.Owner,
+		Transition: op.transition, Read: read, Owner: lead.Owner, store: op.store,
 		Provision: inputdelivery.ManagedProvisionScope{
 			WorkspaceName: op.server.config.WorkspaceName,
 			Workspace:     op.server.config.Workspace,
@@ -469,7 +549,15 @@ func (op *snajpagentWebDirect) Send(ctx context.Context, identity backend.Identi
 		return held, err
 	}
 
-	if sentFresh && op.checkAction(ctx) != nil {
+	if err := op.closeAttachmentStore(ctx); err != nil {
+		return held, err
+	}
+	if files != nil && request.Retry {
+		if err := op.checkFileRecovery(ctx); err != nil {
+			return held, err
+		}
+	}
+	if sentFresh && (op.checkAction(ctx) != nil || files != nil && op.checkUpload(ctx) != nil) {
 		return held, sessionlaunch.ErrHeld
 	}
 	op.runtime.publication.RLock()
@@ -496,6 +584,7 @@ type snajpagentDirectDelivery struct {
 	intent    snajpagentDirectIntent
 	key       inputdelivery.ManagedKey
 	access    snajpagentDirectAccess
+	uploads   *uploads.Store
 	admission SnajpagentReceiptAdmission
 	store     *inputdelivery.ManagedStore
 	checkRead func(context.Context) error
@@ -503,13 +592,14 @@ type snajpagentDirectDelivery struct {
 }
 
 type snajpagentDirectIntentDetail struct {
-	Boot                    string `json:"boot"`
-	PID                     int32  `json:"pid"`
-	ProtectedDirectRevision string `json:"protected_direct_revision,omitempty"`
-	ReceiptID               string `json:"receipt_id"`
-	ReceiptSHA256           string `json:"receipt_sha256"`
-	Schema                  int    `json:"schema"`
-	Start                   uint64 `json:"start"`
+	Boot                    string                 `json:"boot"`
+	Files                   *snajpagentDirectFiles `json:"files,omitempty"`
+	PID                     int32                  `json:"pid"`
+	ProtectedDirectRevision string                 `json:"protected_direct_revision,omitempty"`
+	ReceiptID               string                 `json:"receipt_id"`
+	ReceiptSHA256           string                 `json:"receipt_sha256"`
+	Schema                  int                    `json:"schema"`
+	Start                   uint64                 `json:"start"`
 }
 
 func (d snajpagentDirectDelivery) reservation(id string, generation uint64) inputdelivery.ManagedAttempt {
@@ -519,7 +609,7 @@ func (d snajpagentDirectDelivery) reservation(id string, generation uint64) inpu
 	detail, _ := json.Marshal(snajpagentDirectIntentDetail{
 		Boot: owner.BootID, PID: owner.PID, ProtectedDirectRevision: d.intent.ProtectedDirectRevision,
 		ReceiptID: d.admission.ExpectedReceiptID, ReceiptSHA256: d.admission.ExpectedReceiptSHA256,
-		Schema: 1, Start: owner.StartTicks,
+		Schema: 1, Start: owner.StartTicks, Files: d.intent.Files,
 	})
 	return inputdelivery.ManagedAttempt{
 		Schema: 1, Key: d.key,
@@ -553,7 +643,7 @@ func (d snajpagentDirectDelivery) bind(row inputdelivery.ManagedAttempt) (*input
 }
 
 func (d snajpagentDirectDelivery) issue(ctx context.Context, issue snajpagentDirectIssue,
-	live snajpagentDirectLive,
+	live snajpagentDirectLive, files *uploads.UploadClaimProof,
 ) (backend.SendResult, error) {
 	held := backend.SendResult{Outcome: backend.Unknown}
 	row := d.reservation(issue.RequestID, live.controller.Generation)
@@ -562,6 +652,15 @@ func (d snajpagentDirectDelivery) issue(ctx context.Context, issue snajpagentDir
 		return held, err
 	}
 	admit := func() error { return live.admit(ctx, request) }
+	if files != nil {
+		if err := checkSnajpagentAttachmentVisibility(ctx, d.access.Owner, files, live.recheck); err != nil {
+			if ctx.Err() == nil && live.checkAction(ctx) == nil {
+				d.settleFiles(ctx, "")
+				return backend.SendResult{Outcome: backend.NotSubmitted}, nil
+			}
+			return held, err
+		}
+	}
 	if err := admit(); err != nil {
 		return held, err
 	}
@@ -579,7 +678,26 @@ func (d snajpagentDirectDelivery) issue(ctx context.Context, issue snajpagentDir
 	if err := admit(); err != nil {
 		return held, err
 	}
-	observation, err := adapter.DispatchClient(ctx, identity, d.access.Client, live.controller, live.checkAction)
+	checkFrame := live.checkAction
+	if files != nil {
+		// DispatchClient has one pre-frame and one post-frame callback.
+		// After possible issue the original receipt is independent of files.
+		beforeFrame := true
+		checkFrame = func(ctx context.Context) error {
+			if err := live.checkAction(ctx); err != nil {
+				return err
+			}
+			if !beforeFrame {
+				return nil
+			}
+			beforeFrame = false
+			if err := checkSnajpagentAttachmentVisibility(ctx, d.access.Owner, files, live.recheck); err != nil {
+				return err
+			}
+			return live.checkAction(ctx)
+		}
+	}
+	observation, err := adapter.DispatchClient(ctx, identity, d.access.Client, live.controller, checkFrame)
 	if err != nil {
 		var actionDenied snajpagentDirectActionDenied
 		receipt := observation.Native
@@ -629,7 +747,7 @@ func (s *Server) recoverSnajpagentDirect(ctx context.Context, scope SnajpagentRe
 		d.intent.Frontier = sessionview.DirectWatermark(row.Intent.Frontier)
 	}
 	var detail snajpagentDirectIntentDetail
-	if json.Unmarshal(row.Intent.Detail, &detail) != nil {
+	if json.Unmarshal(row.Intent.Detail, &detail) != nil || !reflect.DeepEqual(detail.Files, d.intent.Files) {
 		return held, agentbackend.ErrBindingConflict
 	}
 	d.intent.ProtectedDirectRevision = detail.ProtectedDirectRevision
@@ -760,6 +878,12 @@ func (d snajpagentDirectDelivery) retain(ctx context.Context, row *inputdelivery
 	}
 	if err := d.recheck(ctx); err != nil {
 		return held, err
+	}
+	switch receipt.Status {
+	case sessionview.Committed:
+		d.settleFiles(ctx, fmt.Sprintf("event/%d/input_received", receipt.Sequence))
+	case sessionview.Rejected:
+		d.settleFiles(ctx, "")
 	}
 	result := observed.SendResult
 	if result.Outcome == backend.Accepted {

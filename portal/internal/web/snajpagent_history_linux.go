@@ -109,8 +109,11 @@ func snajpagentHistoryServices(config Config) *SnajpagentHistoryServices {
 				return check(ctx)
 			}
 		}
+		protected.checkFileRecovery = installed.CheckAttachmentRecovery
+		protected.checkFileDownload = installed.CheckAttachmentDownload
 		protected.admitStopRecovery = admit(installed.CheckStopRecovery)
 		if installed.GatewayTurns == GatewayTurnsWrite {
+			protected.checkUpload = installed.CheckAttachmentUpload
 			protected.admitStop = admit(installed.CheckStop)
 			protected.admitForkTransfer = admit(installed.CheckForkTransfer)
 			check := installed.CheckAuthority
@@ -572,7 +575,11 @@ type snajpagentProtectedHistoryServices struct {
 	resources            *snajpagentResourceReader
 	open                 func(context.Context, *history.HelperPool, snajpagentProtectedSourceRequest) (snajpagentPinnedHistory, error)
 	paging               bool
+	turns                bool
 	lookupSend           bool
+	checkUpload          func(context.Context) error
+	checkFileRecovery    func(context.Context) error
+	checkFileDownload    func(context.Context) error
 	admitSend            func(context.Context, SnajpagentReceiptScope, sessionlaunch.LeadCustody, snajpagentFrontierSelection) error
 	admitStop            func(context.Context, SnajpagentReceiptScope, sessionlaunch.LeadCustody, snajpagentFrontierSelection) error
 	admitStopRecovery    func(context.Context, SnajpagentReceiptScope, sessionlaunch.LeadCustody, snajpagentFrontierSelection) error
@@ -591,6 +598,7 @@ type snajpagentProtectedSourceRequest struct {
 	policyRevision, initialID  string
 	initialSequence            uint64
 	paging                     bool
+	turns                      bool
 	fork                       *history.ForkPageOrigin
 }
 
@@ -622,7 +630,11 @@ func openSnajpagentProtectedSource(ctx context.Context, pool *history.HelperPool
 		forkAdmission := history.ForkProtectedAdmission{
 			Conversation: request.ref, Pin: pin, PolicyRevision: request.policyRevision,
 		}
-		source, err := pool.ProtectedForkPagingSource(forkAdmission, *request.fork)
+		openFork := pool.ProtectedForkPagingSource
+		if request.turns {
+			openFork = pool.ProtectedForkTurnsSource
+		}
+		source, err := openFork(forkAdmission, *request.fork)
 		if err != nil {
 			pin.Close()
 			return snajpagentPinnedHistory{}, err
@@ -632,7 +644,9 @@ func openSnajpagentProtectedSource(ctx context.Context, pool *history.HelperPool
 			snapshot: snapshot, recheck: pin.Recheck, observe: pin.RecheckState, close: pin.Close,
 		}, nil
 	}
-	if request.paging {
+	if request.turns {
+		open = pool.ProtectedTurnsSource
+	} else if request.paging {
 		open = pool.ProtectedPagingSource
 	}
 	source, err := open(admission)
@@ -843,6 +857,17 @@ func (s *Server) dispatchSnajpagentHistory(w http.ResponseWriter, req *http.Requ
 	message := req.Method == http.MethodPost && operation == "message"
 	send := message && s.snajpagentProtectedDirect()
 	stop := req.Method == http.MethodPost && operation == "interrupt"
+	if stop && !managed {
+		runtime := s.snajpagentHistoryIssuer()
+		if runtime == nil {
+			return false
+		}
+		// An unscoped interrupt belongs to the ordinary dispatcher only
+		// when there is no protected audience for this destination.
+		if grant, _ := runtime.observedHistoryGrant(s.snajpagentHistoryScope(slug)); grant == nil {
+			return false
+		}
+	}
 	provider := operation == "worker-provider" || operation == "worker-provider/models" || operation == "worker-provider/operation"
 	goalRead := operation == "goal" && req.Method == http.MethodGet
 	goalWrite := operation == "goal" && req.Method == http.MethodPost && req.URL.RawQuery == "view=directory"
@@ -1003,6 +1028,8 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 		hold()
 		return true
 	}
+	upload := runtime.services.protected.checkUpload
+	allowAttachments := upload != nil && upload(ctx) == nil
 	runtime.publication.RLock()
 	current, err := lead.reopen(ctx, scope)
 	if runtime.grants[scope] != grant || err != nil || !reflect.DeepEqual(current, lead.custody) {
@@ -1039,7 +1066,9 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 	}
 	data := pageData{
 		ProtectedLead: true, ProtectedPaging: s.snajpagentProtectedPaging(), ProtectedDirectKey: directKey,
-		ProtectedSend:             directKey != "" && runtime.services.protected.admitSend != nil,
+		ProtectedTurns:       s.snajpagentProtectedPaging() && runtime.services.protected.turns,
+		ProtectedSend:        directKey != "" && runtime.services.protected.admitSend != nil,
+		ProtectedAttachments: directKey != "" && allowAttachments,
 		ProtectedResources:        grant.resources != nil && lead.custody.Spec.Worker.ManagedNewV1 != "",
 		GoalReadSupported:         true,
 		GoalWriteSupported:        operator && installed.CheckGoalWrite != nil && installed.CheckGoalWrite(ctx) == nil,
@@ -1758,6 +1787,9 @@ func (s *Server) openProtectedHistoryLeadLocked(ctx context.Context, scope Snajp
 				policyRevision = "protected-fork-v2"
 			}
 		}
+		if s.snajpagentHistory.services.protected.turns {
+			policyRevision += "/turns:1"
+		}
 	}
 	lead.audience = snajpagentHistoryAudience{
 		receipt: scope, sensitive: retained.facts.Sensitive, receiptSHA256: retained.facts.ReceiptSHA256,
@@ -1850,7 +1882,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		dotdir: filepath.Join(instance, "members", "lead", "dotdir"), executable: filepath.Join(s.config.PackageRoot, "bin", "snajpagent"),
 		cgroup: group, owner: custody.Owner, ref: ref, policyRevision: grant.policyRevision,
 		initialID: custody.Input.RequestID, initialSequence: custody.Input.Sequence,
-		paging: paging, fork: lead.fork,
+		paging: paging, turns: paging && services.turns, fork: lead.fork,
 	})
 	unpin = pinned.close
 	if err != nil || pinned.source == nil || pinned.close == nil || pinned.recheck == nil {
@@ -1863,7 +1895,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		return target, sessionlaunch.ErrHeld
 	}
 
-	page := &snajpagentProtectedHistoryPage{Reader: reader, ctx: ctx, paging: paging, publish: func(newest bool) error {
+	page := &snajpagentProtectedHistoryPage{Reader: reader, ctx: ctx, paging: paging, turns: paging && services.turns, publish: func(newest bool) error {
 		runtime.publication.RLock()
 		publish := false
 		defer func() {
@@ -2111,6 +2143,7 @@ type snajpagentProtectedHistoryPage struct {
 	*history.Reader
 	ctx     context.Context
 	paging  bool
+	turns   bool
 	publish func(newest bool) error
 }
 
@@ -2126,7 +2159,8 @@ func (p *snajpagentProtectedHistoryPage) ReadPage(ctx context.Context, id backen
 		return backend.TranscriptPage{}, err
 	}
 	if !p.paging && (page.HasOlder || page.OlderCursor != nil || len(page.Entries) != 2) ||
-		p.paging && (len(page.Entries) == 0 || len(page.Entries)%2 != 0 || page.HasOlder != (page.OlderCursor != nil)) {
+		p.paging && (page.HasOlder != (page.OlderCursor != nil) ||
+			!p.turns && (len(page.Entries) == 0 || len(page.Entries)%2 != 0)) {
 		return backend.TranscriptPage{}, history.ErrInvalidPage
 	}
 	if err := p.publish(cursor == ""); err != nil {

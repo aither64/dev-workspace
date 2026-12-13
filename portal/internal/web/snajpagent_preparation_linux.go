@@ -123,9 +123,9 @@ func (s *Server) handoffManagedNew(ctx context.Context, id string, input prepara
 // let its caller release the preparation locks before starting it.
 func (s *Server) handoffManagedNewLocked(ctx context.Context, transition *os.File, id string, input preparationInput, runtime snajpagentNewRuntime, options managedNewHandoffOptions) (record sessionPreparation, grant *snajpagentProvisionGrant, resultErr error) {
 	var zero sessionPreparation
-	wire, plain := managedNewPlainText(input)
+	wire, valid := managedNewInput(input)
 	slug, err := creationDestination(input.CustomName, input.Date)
-	if err != nil || !plain || !validPreparationID(id) || s.requireCreationWriter() != nil {
+	if err != nil || !valid || !validPreparationID(id) || s.requireCreationWriter() != nil {
 		return zero, nil, sessionlaunch.ErrHeld
 	}
 	if input.AutomaticGoals != nil && *input.AutomaticGoals {
@@ -135,10 +135,18 @@ func (s *Server) handoffManagedNewLocked(ctx context.Context, transition *os.Fil
 			return zero, nil, sessionlaunch.ErrHeld
 		}
 	}
-	if err := s.uploadCreationMu.Lock(ctx); err != nil {
-		return zero, nil, err
+	if len(input.Attachments) != 0 {
+		unlock, err := s.lockCreationUploads(ctx)
+		if err != nil {
+			return zero, nil, err
+		}
+		defer unlock()
+	} else {
+		if err := s.uploadCreationMu.Lock(ctx); err != nil {
+			return zero, nil, err
+		}
+		defer s.uploadCreationMu.Unlock()
 	}
-	defer s.uploadCreationMu.Unlock()
 	s.operationMu.Lock()
 	defer s.operationMu.Unlock()
 	if s.closing {
@@ -267,7 +275,11 @@ func (s *Server) handoffManagedNewLocked(ctx context.Context, transition *os.Fil
 		return record, nil, errors.Join(sessionlaunch.ErrHeld, err)
 	}
 	if occupancy.ManagedReceipt == nil {
-		return record, nil, sessionlaunch.ErrHeld
+		if active || options.retryID != "" || record.State != "running" || record.Phase != "reserving" ||
+			len(input.Attachments) == 0 || !occupancy.Reserved || occupancy.State != creationSameReservation {
+			return record, nil, sessionlaunch.ErrHeld
+		}
+		return s.resumeManagedFileReservation(ctx, transition, record, runtime)
 	}
 	if err := s.checkManagedNewReceipt(record); err != nil {
 		// A future recovery operation may prove the first receipt absent and
@@ -450,6 +462,17 @@ func (s *Server) publishManagedNewLocked(ctx context.Context, transition *os.Fil
 			return zero, nil, err
 		}
 	}
+	if len(record.Snapshot.Input.Attachments) != 0 {
+		if s.checkSnajpagentNewUpload(ctx) != nil {
+			return zero, nil, sessionlaunch.ErrHeld
+		}
+		input := record.Snapshot.Input
+		wire, err := s.uploadStore.PreviewPreparation(ctx, id, input.UploadScope, input.RawPrompt, input.Attachments)
+		if err != nil {
+			return zero, nil, err
+		}
+		record.Snapshot.Goal = wire
+	}
 	config, err := s.freezeManagedPreparation(ctx, &record, runtime.Provider)
 	if err != nil {
 		return zero, nil, err
@@ -467,10 +490,10 @@ func (s *Server) publishManagedNewLocked(ctx context.Context, transition *os.Fil
 	if err := s.requireSnajpagentNewAction(ctx, receipt, runtime.managedPolicy, admit); err != nil {
 		return zero, nil, err
 	}
-	// The managed claim is text-only. Prove normalization and finish
-	// provider admission before the paired metadata publication.
-	if _, err := s.readManagedNewWire(ctx, record); err != nil {
-		return zero, nil, err
+	if len(receipt.Request.InitialInput.AttachmentIDs) == 0 {
+		if _, err := s.readManagedNewWire(ctx, record); err != nil {
+			return zero, nil, err
+		}
 	}
 	if discovery == nil {
 		if err := s.requireSnajpagentFirstReceiptAdmission(ctx, transition, receipt, runtime.managedPolicy); err != nil {
@@ -501,7 +524,12 @@ func (s *Server) publishManagedNewLocked(ctx context.Context, transition *os.Fil
 	if err := s.requireSnajpagentNewAction(ctx, receipt, runtime.managedPolicy, admit); err != nil {
 		return zero, nil, err
 	}
-	if err := s.publishManagedPreparation(ctx, record); err != nil {
+	if err := s.publishManagedPreparationWithFiles(ctx, record, false, func() error {
+		if len(receipt.Request.InitialInput.AttachmentIDs) == 0 {
+			return nil
+		}
+		return s.bindManagedNewFiles(ctx, record, admit)
+	}); err != nil {
 		if errors.Is(err, os.ErrExist) {
 			return zero, nil, sessionlaunch.ErrConflict
 		}
@@ -595,13 +623,20 @@ func (s *Server) freezeManagedPreparation(ctx context.Context, record *sessionPr
 // capacity loss reserves neither UUID nor destination. Interruption after
 // the first link leaves the original reservation in its ordinary held state.
 func (s *Server) publishManagedPreparation(ctx context.Context, record sessionPreparation) error {
+	return s.publishManagedPreparationWithFiles(ctx, record, false, nil)
+}
+
+func (s *Server) publishManagedPreparationWithFiles(ctx context.Context, record sessionPreparation, resume bool, bind func() error) error {
 	return s.withExistingCreationMetadataContext(ctx, func() error {
-		_, path, err := s.readPreparationUUID(record.RequestID)
+		current, path, err := s.readPreparationUUID(record.RequestID)
 		if err != nil {
 			return err
 		}
-		if path != "" {
+		if !resume && path != "" {
 			return os.ErrExist
+		}
+		if resume && (path == "" || !sameCreationReservation(current, record) || current.State != "running" || current.Phase != "reserving") {
+			return sessionlaunch.ErrConflict
 		}
 		if !record.managedNew() || validateManagedNewPreparation(record) != nil {
 			return sessionlaunch.ErrConflict
@@ -613,8 +648,15 @@ func (s *Server) publishManagedPreparation(ctx context.Context, record sessionPr
 		if err := s.requireSnajpagentReceiptSlotLocked(record.Slug); err != nil {
 			return err
 		}
-		if err := s.savePreparationMetadataLockedContext(ctx, record); err != nil {
-			return err
+		if !resume {
+			if err := s.savePreparationMetadataLockedContext(ctx, record); err != nil {
+				return err
+			}
+		}
+		if bind != nil {
+			if err := bind(); err != nil {
+				return err
+			}
 		}
 		return s.linkSnajpagentCreationReceiptLocked(record.Slug, data)
 	})
@@ -626,7 +668,7 @@ func (s *Server) readManagedNewWire(ctx context.Context, record sessionPreparati
 	}
 	input := record.Snapshot.Input
 	claim, err := s.uploadStore.ReadPreparationClaim(ctx, uploads.PreparationClaim{
-		RequestID: record.RequestID, Slug: record.Slug, Epoch: record.Epoch,
+		RequestID: record.RequestID, ScopeID: input.UploadScope, Slug: record.Slug, Epoch: record.Epoch,
 		OriginalText: input.RawPrompt, Wire: record.Snapshot.Goal, FileIDs: input.Attachments,
 	})
 	return claim.Wire, err

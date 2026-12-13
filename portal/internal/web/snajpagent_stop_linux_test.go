@@ -1084,3 +1084,74 @@ func TestSnajpagentStopAbortsEvidenceChildAndReleasesLocks(t *testing.T) {
 	}
 	destination()
 }
+
+func TestSnajpagentStopAdmitsOnlyExactExplicitFollowup(t *testing.T) {
+	f := newStopJoinFixture(t)
+	ctx := t.Context()
+	outcome, err := f.run(ctx, "", "state", "pause", "state", "cancel", "state", "state")
+	if err != nil || !outcome.Result.Complete() {
+		t.Fatalf("seed Stop did not settle: %+v, %v", outcome, err)
+	}
+	ref := f.target.Execution.Conversation
+	saved, err := f.store.Load(ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lead, err := f.reciprocalLead(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = f.withManagedStore(ctx, false, func(transition *os.File, managed *inputdelivery.ManagedStore) error {
+		runtime, err := session.LockExistingRuntimeSharedContext(ctx, f.server.config.AuthorityDir, ref.Session.Slug)
+		if err != nil {
+			return err
+		}
+		defer runtime.Close()
+		release, err := f.server.lockSnajpagentDeliveryDestination(ctx, ref)
+		if err != nil {
+			return err
+		}
+		defer release()
+		store := snajpagentDeliveryStore{managed: managed}
+		settled, err := f.server.preflightSnajpagentDirectAfterStop(ctx, transition, store, lead, f.target.Execution, f.claim.RequestID)
+		if err != nil {
+			return err
+		}
+		want := stop.Settled{PauseID: saved.PauseID, CancelID: saved.CancelID, FinalIdle: saved.FinalIdle,
+			GoalSetRevision: saved.Pause.Receipt.GoalSetRevision}
+		if settled != want {
+			t.Fatalf("follow-up was not bound to retained Stop: %+v", settled)
+		}
+		state := sessionview.State{Sequence: saved.FinalIdle.Sequence, End: saved.FinalIdle.End, SHA256: saved.FinalIdle.SHA256,
+			ActiveGoals: sessionview.ActiveGoals{GoalSetRevision: want.GoalSetRevision}}
+		if !matchesSnajpagentDirectStop(state, settled) {
+			t.Fatal("proved idle boundary did not admit deliberate follow-up")
+		}
+		stale := state
+		stale.ActiveGoals.GoalSetRevision++
+		if matchesSnajpagentDirectStop(stale, settled) {
+			t.Fatal("a changed goal revision crossed Stop")
+		}
+		stale = state
+		stale.Sequence++
+		if matchesSnajpagentDirectStop(stale, settled) {
+			t.Fatal("a changed journal boundary crossed Stop")
+		}
+		for _, id := range []string{saved.PauseID, saved.CancelID} {
+			if _, err := f.server.preflightSnajpagentDirectAfterStop(ctx, transition, store, lead, f.target.Execution, id); !errors.Is(err, errSnajpagentDeliveryClaimCollision) {
+				t.Fatalf("Stop request ID reused by a follow-up: %v", err)
+			}
+		}
+		if err := f.server.checkSnajpagentWriterClaims(ctx, transition, store, lead, f.target.Execution, 3,
+			f.target.Owner, f.claim.RequestID); !errors.Is(err, sessionlaunch.ErrHeld) {
+			t.Fatalf("other writer bypassed Stop: %v", err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current, err := f.store.Load(ref); err != nil || current != saved {
+		t.Fatalf("follow-up admission changed the original Stop: %+v, %v", current, err)
+	}
+}

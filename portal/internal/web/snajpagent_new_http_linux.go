@@ -172,7 +172,7 @@ func (s *Server) createManagedPreparation(w http.ResponseWriter, r *http.Request
 		http.NotFound(w, r)
 		return
 	}
-	id, input, err := preparationForm(r)
+	id, input, err := preparationFormWithFiles(r, true)
 	if err != nil {
 		s.writeError(w, r, http.StatusBadRequest, "invalid session request")
 		return

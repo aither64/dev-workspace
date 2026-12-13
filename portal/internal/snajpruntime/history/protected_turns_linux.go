@@ -1,0 +1,289 @@
+package history
+
+import (
+	"bytes"
+	"encoding/json"
+	"strconv"
+	"strings"
+)
+
+// Each group consumes exactly its own chronological rows. An empty group
+// still moves the cursor across a proved close.
+type protectedTurnDecoder struct {
+	request protectedPagingRequest
+	bound   Watermark
+	rows    []Row
+	start   uint64
+	end     uint64
+	endByte uint64
+	turns   map[string]bool
+	inputs  map[string]bool
+	replies map[string]bool
+	seed    protectedSeedIDs
+}
+
+func decodeProtectedTurnGroups(fields helperFields, bound Watermark, req protectedPagingRequest) ([]Row, uint64, error) {
+	rows, err := readHelperRows(fields["rows"])
+	if err != nil {
+		return nil, 0, err
+	}
+	d := protectedTurnDecoder{request: req, bound: bound, rows: rows,
+		turns: make(map[string]bool), inputs: make(map[string]bool), replies: make(map[string]bool)}
+	proofs := json.NewDecoder(bytes.NewReader(fields["proofs"]))
+	if start, err := proofs.Token(); err != nil || start != json.Delim('[') {
+		return nil, 0, ErrSourceLost
+	}
+	for count := 0; proofs.More(); count++ {
+		var raw json.RawMessage
+		if count == MaxEntries || proofs.Decode(&raw) != nil ||
+			!d.group(readProtectedObject(raw, 11)) {
+			return nil, 0, ErrSourceLost
+		}
+	}
+	if end, err := proofs.Token(); err != nil || end != json.Delim(']') ||
+		d.start == 0 || len(d.rows) != 0 {
+		return nil, 0, ErrSourceLost
+	}
+	return rows, d.start, nil
+}
+
+func (d *protectedTurnDecoder) group(proof helperFields) bool {
+	switch {
+	case proof["fork"] != nil:
+		if d.start != 0 || d.request.Fork == (protectedFork{}) || len(d.rows) < 2 {
+			return false
+		}
+		seed, ok := bindProtectedSeed(proof, d.request.Fork, d.rows[:2])
+		if !ok || !d.advance(2, 2, 0, 0) {
+			return false
+		}
+		d.seed, d.rows = seed, d.rows[2:]
+		return true
+	case proof["v"] != nil:
+		return d.turn(proof)
+	default:
+		return d.pair(proof)
+	}
+}
+
+func (d *protectedTurnDecoder) pair(fields helperFields) bool {
+	input, ok := readProtectedInput(fields["input"])
+	if !ok || len(fields) != 7 || len(d.rows) < 2 || !d.validOrigin(input.Sequence, input.ID, "direct") {
+		return false
+	}
+	proof, ok := readProtectedProof(fields, d.bound, d.request.Instance, input.Sequence)
+	if !ok || d.replies[proof.response] || d.inherited(proof.response) ||
+		!d.bindTurn(proof.turn, input.ID) || !proof.bindRows(d.rows[:2], input.Sequence) ||
+		!d.advance(input.Sequence, proof.receipt.Sequence+1, proof.terminal.End, proof.receipt.End) {
+		return false
+	}
+	d.rows[0].Input = ProtectedTurnInput{Sequence: input.Sequence, Request: input.ID}
+	d.rows = d.rows[2:]
+	d.replies[proof.response] = true
+	return true
+}
+
+func (d *protectedTurnDecoder) turn(fields helperFields) bool {
+	var version, policy uint64
+	var kind, outcome, turn, instance string
+	var start uint64
+	close, closeOK := readHelperWatermark(fields["close"])
+	receipt, receiptOK := readHelperWatermark(fields["receipt"])
+	if !fields.read("v", &version) || version != 4 ||
+		!fields.read("instance", &instance) || instance != d.request.Instance ||
+		!fields.read("policy", &policy) || policy != protectedPolicy ||
+		!fields.read("turn", &turn) || !lowerHex(turn, 32) ||
+		!fields.read("kind", &kind) || !fields.read("outcome", &outcome) ||
+		!fields.read("start", &start) || start == 0 ||
+		!closeOK || !receiptOK || close.Sequence <= start || close.End < binaryHeaderBytes ||
+		receipt.Sequence <= close.Sequence || receipt.Sequence-close.Sequence != 1 ||
+		receipt.End <= close.End || !sameOrLaterBound(d.bound, receipt) {
+		return false
+	}
+	var input protectedInitial
+	leading := ""
+	switch kind {
+	case "direct":
+		var ok bool
+		input, ok = readProtectedInput(fields["input"])
+		if ok {
+			leading = "input_received"
+		} else {
+			input, ok = readProtectedIRCInput(fields["input"])
+		}
+		if !ok || len(fields) != 11 || input.Sequence != start {
+			return false
+		}
+	case "queued", "goal":
+		if len(fields) != 10 || fields["input"] != nil {
+			return false
+		}
+		if kind == "queued" {
+			leading = "queue"
+		}
+	default:
+		return false
+	}
+	if !d.validOrigin(start, input.ID, kind) || !d.bindTurn(turn, input.ID) {
+		return false
+	}
+	status := "completed"
+	switch outcome {
+	case "turn_interrupted":
+		status = "interrupted"
+	case "turn_completed", "turn_completed_silent":
+	default:
+		return false
+	}
+	if !d.bindItems(fields["items"], turn, status, leading, input, start, close.Sequence, outcome == "turn_completed") {
+		return false
+	}
+	return d.advance(start, receipt.Sequence, close.End, receipt.End)
+}
+
+func readProtectedIRCInput(raw json.RawMessage) (protectedInitial, bool) {
+	fields := readHelperObject(raw)
+	var seq uint64
+	var source string
+	ok := len(fields) == 2 && fields.read("seq", &seq) && seq != 0 &&
+		fields.read("source", &source) && source == "irc"
+	return protectedInitial{Sequence: seq}, ok
+}
+
+func (d *protectedTurnDecoder) advance(start, end, firstByte, endByte uint64) bool {
+	if (d.request.Before != 0 && end >= d.request.Before) ||
+		(d.end != 0 && start <= d.end) || (d.endByte != 0 && firstByte <= d.endByte) {
+		return false
+	}
+	if d.start == 0 {
+		d.start = start
+	}
+	d.end, d.endByte = end, endByte
+	return true
+}
+
+func (d *protectedTurnDecoder) inherited(id string) bool {
+	return id != "" && (id == d.seed.request || id == d.seed.turn || id == d.seed.response || id == d.seed.item)
+}
+
+func (d *protectedTurnDecoder) validOrigin(start uint64, input, kind string) bool {
+	if d.request.Fork != (protectedFork{}) {
+		return start > 2
+	}
+	origin := d.request.Initial
+	return start == origin.Sequence && kind == "direct" && input != "" && input == origin.ID ||
+		start > origin.Sequence && input != origin.ID
+}
+
+func (d *protectedTurnDecoder) bindTurn(turn, input string) bool {
+	if d.turns[turn] || d.inputs[input] || d.inherited(turn) || d.inherited(input) {
+		return false
+	}
+	d.turns[turn] = true
+	if input != "" {
+		d.inputs[input] = true
+	}
+	return true
+}
+
+func (d *protectedTurnDecoder) bindItems(raw json.RawMessage, turn, status, leading string,
+	input protectedInitial, start, close uint64, needsFinal bool,
+) bool {
+	items := json.NewDecoder(bytes.NewReader(raw))
+	if token, err := items.Token(); err != nil || token != json.Delim('[') {
+		return false
+	}
+	sequence := start
+	used := 0
+	var lastResponse string
+	var lastResponseSeq, nextOrdinal uint64
+	for items.More() {
+		if used == len(d.rows) {
+			return false
+		}
+		var rawItem json.RawMessage
+		if items.Decode(&rawItem) != nil {
+			return false
+		}
+		item := readHelperObject(rawItem)
+		row := &d.rows[used]
+		var seq uint64
+		var id, role string
+		if len(item) != 3 || !item.read("seq", &seq) || seq < sequence || seq >= close ||
+			!item.read("id", &id) || id != row.ID || !item.read("role", &role) || role != row.Role {
+			return false
+		}
+		if used == 0 && leading != "" {
+			if seq != start || role != "user" || !validLeadingTurnRow(id, start, leading) {
+				return false
+			}
+			if leading == "input_received" {
+				row.Input = ProtectedTurnInput{Sequence: input.Sequence, Request: input.ID}
+			}
+		} else {
+			switch role {
+			case "user":
+				source, event, ok := protectedTurnEventID(id)
+				if !ok || source >= seq || seq == start || event != "steering_added" {
+					return false
+				}
+			case "assistant":
+				response, rawOrdinal, ok := strings.Cut(id, "/")
+				ordinal, validOrdinal := canonicalTurnNumber(rawOrdinal)
+				if !ok || !lowerHex(response, 32) || !validOrdinal || seq <= start {
+					return false
+				}
+				if response != lastResponse {
+					if d.replies[response] || d.inherited(response) {
+						return false
+					}
+					d.replies[response] = true
+					lastResponse, lastResponseSeq, nextOrdinal = response, seq, 0
+				}
+				if lastResponseSeq != seq || ordinal != nextOrdinal {
+					return false
+				}
+				nextOrdinal++
+			case "tool":
+				source, event, ok := protectedTurnEventID(id)
+				if !ok || source != seq || seq == start ||
+					!(event == "tool_started" && row.Text == "Tool started" || event == "tool_finished" && row.Text == "Tool finished") {
+					return false
+				}
+			default:
+				return false
+			}
+		}
+		row.TurnID, row.TurnStatus = turn, status
+		sequence, used = seq, used+1
+	}
+	if token, err := items.Token(); err != nil || token != json.Delim(']') ||
+		(leading != "" && used == 0) || (needsFinal && lastResponse == "") {
+		return false
+	}
+	d.rows = d.rows[used:]
+	return true
+}
+
+func validLeadingTurnRow(id string, start uint64, leading string) bool {
+	source, event, ok := protectedTurnEventID(id)
+	if !ok {
+		return false
+	}
+	if leading == "queue" {
+		return source < start && (event == "future_turn_queued" || event == "future_turn_edited")
+	}
+	return source == start && event == leading
+}
+
+func protectedTurnEventID(value string) (uint64, string, bool) {
+	tail, hasEventPrefix := strings.CutPrefix(value, "event/")
+	number, event, hasEvent := strings.Cut(tail, "/")
+	sequence, ok := canonicalTurnNumber(number)
+	return sequence, event, hasEventPrefix && hasEvent && ok && sequence != 0
+}
+
+func canonicalTurnNumber(value string) (uint64, bool) {
+	number, err := strconv.ParseUint(value, 10, 64)
+	return number, err == nil && strconv.FormatUint(number, 10) == value
+}

@@ -23,6 +23,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
+	"github.com/aither64/dev-workspace/portal/internal/uploads"
 	"golang.org/x/sys/unix"
 )
 
@@ -374,6 +375,17 @@ func (s *Server) runSnajpagentNewLocked(ctx context.Context, controller *session
 	if !validCreationRequestText(wire, session.MaxMessageBytes) || planDigest(wire) != input.WireSHA256 {
 		return progress, sessionlaunch.ErrConflict
 	}
+	var fileProof *uploads.UploadClaimProof
+	if len(input.AttachmentIDs) != 0 {
+		if runtime.accepted == nil || !runtime.accepted.managedReceipt().sameRequest(receipt) ||
+			s.checkSnajpagentNewUpload(ctx) != nil {
+			return progress, sessionlaunch.ErrHeld
+		}
+		fileProof, err = s.uploadStore.VerifyPreparationClaim(ctx, managedNewFileClaim(*runtime.accepted), "")
+		if err != nil {
+			return progress, errors.Join(sessionlaunch.ErrHeld, err)
+		}
+	}
 	if err := admit(); err != nil {
 		return progress, err
 	}
@@ -433,7 +445,7 @@ func (s *Server) runSnajpagentNewLocked(ctx context.Context, controller *session
 	if err := s.activateInitialSnajpagentGoalPolicy(ctx, receipt, progress, endpoint, admit); err != nil {
 		return progress, err
 	}
-	if err := s.dispatchSnajpagentInitialInputLocked(ctx, &action, receipt, spec, progress, wire, endpoint, preflight); err != nil {
+	if err := s.dispatchSnajpagentInitialInputLocked(ctx, &action, receipt, spec, progress, wire, endpoint, preflight, fileProof); err != nil {
 		return progress, err
 	}
 	issued, err := s.readSnajpagentInitialInput(receipt)

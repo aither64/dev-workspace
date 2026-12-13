@@ -176,6 +176,45 @@ async function checkDirectComposer(browser, baseURL, slug) {
   console.log("Mounted protected Send verified warmed assets, two tabs, command refusal, active CLI, timeout recovery, stale replies and storage refusal");
 }
 
+async function checkFileDelivery(page, baseURL, slug) {
+  const requests = [];
+  page.on("request", request => {
+    if (new URL(request.url()).pathname === `/codex/conversations/${slug}/message`) requests.push(request);
+  });
+  const replyToMessage = () => page.waitForResponse(response => response.url().endsWith("/message"));
+  const send = page.getByRole("button", {name: "Send", exact: true});
+  const check = page.getByRole("button", {name: "Check delivery", exact: true});
+  await page.goto(`${baseURL}/${slug}/`);
+  await expect(page.getByRole("button", {name: "Add attachments"})).toBeEnabled();
+  await page.locator('#message-form input[type="file"]').setInputFiles({
+    name: "fixture.txt", mimeType: "text/plain", buffer: Buffer.from("The original bytes"),
+  });
+  await expect(send).toBeEnabled();
+  await expect(page.getByRole("textbox", {name: "Message"})).toHaveValue("");
+  const first = replyToMessage();
+  await send.click();
+  assert.equal((await first).status(), 409);
+  await expect(check).toBeEnabled();
+  assert.equal(requests.length, 1);
+  const original = requests[0].postDataJSON();
+  assert.equal(original.message, "");
+  assert.equal(original.retry, false);
+  assert.equal(original.attachmentIds.length, 1);
+  assert.match(original.attachmentIds[0], /^[a-f0-9-]{36}$/);
+
+  await page.getByRole("textbox", {name: "Message"}).fill("Keep this newer draft");
+  const second = replyToMessage();
+  await check.click();
+  assert.equal((await second).status(), 202);
+  await expect(page.locator("#message-submission-status")).toHaveText("Sent");
+  await expect(check).toBeHidden();
+  await expect(page.getByRole("textbox", {name: "Message"})).toHaveValue("Keep this newer draft");
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests[1].postDataJSON(), {...original, retry: true});
+  assert.equal(requests[1].headers()["x-workspace-send-frontier"], requests[0].headers()["x-workspace-send-frontier"]);
+  console.log("Mounted file-only Send uploaded one file and recovered the original attempt");
+}
+
 async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
   const url = `${baseURL}/${slug}/`;
   const messages = [];
@@ -226,6 +265,25 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
     ignoreDefaultArgs: ["--hide-scrollbars"]});
   try {
     const protectedSlug = process.argv[3];
+    if (protectedSlug && process.argv[4] === "turns") {
+      const page = await browser.newPage({ignoreHTTPSErrors: true});
+      await page.goto(`${baseURL}/${protectedSlug}/`);
+      const older = page.getByRole("button", {name: "Load older"});
+      await expect(older).toBeEnabled();
+      await expect(page.locator("#transcript .message")).toHaveCount(0);
+      await older.click();
+      await expect(page.locator("#transcript .message")).toHaveCount(3);
+      await expect(page.getByText("Tool started", {exact: true})).toBeVisible();
+      await expect(page.getByText("Protected final", {exact: true})).toBeVisible();
+      await expect(older).toBeHidden();
+      console.log("Mounted coding-turn pager advanced from an empty group to an odd-sized protected page");
+      return;
+    }
+    if (protectedSlug && process.argv[4] === "direct-files") {
+      const page = await browser.newPage({ignoreHTTPSErrors: true});
+      await checkFileDelivery(page, baseURL, protectedSlug);
+      return;
+    }
     if (protectedSlug && process.argv[4] === "direct-read") {
       const [id, message, selection] = process.argv.slice(5);
       const context = await browser.newContext({ignoreHTTPSErrors: true});

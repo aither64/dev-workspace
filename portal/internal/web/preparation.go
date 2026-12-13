@@ -409,6 +409,10 @@ func (s *Server) freezePreparationPreset(input preparationInput) (*teamruntime.P
 }
 
 func preparationForm(r *http.Request) (string, preparationInput, error) {
+	return preparationFormWithFiles(r, false)
+}
+
+func preparationFormWithFiles(r *http.Request, allowManaged bool) (string, preparationInput, error) {
 	var input preparationInput
 	for key, values := range r.Form {
 		if key != "attachmentIds" && len(values) != 1 {
@@ -458,13 +462,12 @@ func preparationForm(r *http.Request) (string, preparationInput, error) {
 		input.AutomaticGoals = &enabled
 	}
 	if backend == snajpagentNewBackend {
-		if _, ok := managedNewPlainText(input); !ok || input.CustomName != r.FormValue("name") {
+		if _, ok := managedNewInput(input); !ok || input.CustomName != r.FormValue("name") ||
+			!allowManaged && len(input.Attachments) != 0 {
 			return "", preparationInput{}, errors.New("invalid session request")
 		}
-		for _, key := range []string{"daybreak", "attachmentIds"} {
-			if _, present := r.Form[key]; present {
-				return "", preparationInput{}, errors.New("invalid session request")
-			}
+		if _, present := r.Form["daybreak"]; present {
+			return "", preparationInput{}, errors.New("invalid session request")
 		}
 		for _, key := range []string{"uploadScope", "name", "goal", "creation_date", "model", "effort", "provider"} {
 			if _, present := r.Form[key]; !present {

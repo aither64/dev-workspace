@@ -58,6 +58,11 @@ type SnajpagentNewServices struct {
 	// CheckOperator verifies the original request's transport-owned operator
 	// provenance. A nil callback holds operator actions for a qualified pair.
 	CheckOperator func(context.Context) error
+	// File upload/use, original receipt recovery and content read are separate
+	// installed Web permissions. None grants transcript, New or Send.
+	CheckAttachmentUpload   func(context.Context) error
+	CheckAttachmentRecovery func(context.Context) error
+	CheckAttachmentDownload func(context.Context) error
 	// GatewayTextV1 carries the installed declaration's text-only mode for
 	// the qualified audience and pair. Mutations require fresh admission.
 	GatewayTextV1 bool

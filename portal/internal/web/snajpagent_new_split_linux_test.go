@@ -17,10 +17,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aither64/codex-web/conversation"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/uploads"
 	"golang.org/x/sys/unix"
 )
 
@@ -171,6 +173,12 @@ func (f *pairedNewSplitFixture) useInstalledComposition(t *testing.T, update fun
 	}
 	if update != nil {
 		update(&installed)
+	}
+	config.CheckSnajpagentColdAdmission = func(ctx context.Context, lock *os.File) error {
+		if !sameSnajpagentHistoryLock(lock, config.TransitionLock) {
+			return sessionlaunch.ErrHeld
+		}
+		return ctx.Err()
 	}
 	config.SnajpagentNew = &installed
 	f.server.Close()
@@ -497,27 +505,59 @@ func TestPairedNewSplitWorkerRedecidesOriginalInput(t *testing.T) {
 
 func TestPairedNewSplitWorkerCompletesAndReadReplays(t *testing.T) {
 	for _, test := range []struct {
-		name                string
-		version, gates      int
-		collision, terminal bool
+		name                       string
+		version, gates             int
+		collision, terminal, files bool
 	}{
-		{name: "installed v1", version: 1, gates: 13},
+		{name: "private v1 opener", version: 1, gates: 13},
+		{name: "file-only", version: 2, gates: 14, files: true},
 		{name: "v2 pending on another slug", version: 2, gates: 13, collision: true},
 		{name: "v2 terminal exact claim", version: 2, gates: 14, collision: true, terminal: true},
 		{name: "v2 unrelated terminal claim", version: 2, gates: 14, terminal: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			checkPairedNewSplitWorker(t, test.version, int32(test.gates), test.collision, test.terminal)
+			checkPairedNewSplitWorker(t, test.version, int32(test.gates), test.collision, test.terminal, test.files)
 		})
 	}
 }
 
-func checkPairedNewSplitWorker(t *testing.T, version int, wantGates int32, collision, terminal bool) {
+func checkPairedNewSplitWorker(t *testing.T, version int, wantGates int32, collision, terminal, files bool) {
 	t.Helper()
 	f := newPairedNewSplitFixture(t, GatewayTurnsWrite, version)
-	fixture := f.useInstalledComposition(t, nil)
+	if files {
+		f.peer.owner.PID = int32(os.Getpid())
+	}
+	fixture := f.useInstalledComposition(t, func(services *SnajpagentNewServices) {
+		if files {
+			services.CheckAttachmentUpload = func(ctx context.Context) error { return ctx.Err() }
+		}
+	})
 	s, ctx := f.server, t.Context()
 	input := managedNewFixtureInput("managed")
+	if files {
+		draft, err := s.uploadStore.NewDraft(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		staging := &uploads.Backend{Store: s.uploadStore, ScopeID: draft.ID}
+		const body = "retained original files"
+		file, err := staging.Create(ctx, conversation.UploadRequest{
+			ClientID: "00000000-0000-4000-8000-000000000057", Name: "readme.txt", Size: int64(len(body)),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := staging.Append(ctx, file.ID, 0, planDigest(body), strings.NewReader(body)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := staging.Complete(ctx, file.ID); err != nil {
+			t.Fatal(err)
+		}
+		input.RawPrompt, input.UploadScope, input.Attachments = "", draft.ID, []string{file.ID}
+		f.form.Set("goal", "")
+		f.form.Set("uploadScope", draft.ID)
+		f.form.Set("attachmentIds", file.ID)
+	}
 	runtime := s.snajpagentWebRuntime()
 	runtime.host, runtime.PackageRoot = fixture.host, fixture.PackageRoot
 	open := runtime.openProvisionedDelivery
@@ -535,6 +575,11 @@ func checkPairedNewSplitWorker(t *testing.T, version int, wantGates int32, colli
 			})
 		}
 	}
+	if version == 1 {
+		// The production composer opens v2. Retain the old store control
+		// through its existing fixture opener, including the handoff.
+		runtime.openProvisionedDelivery = fixture.openProvisionedDelivery
+	}
 	discovery := &managedNewDiscovery{}
 	handoff := func() (sessionPreparation, *snajpagentProvisionGrant, error) {
 		transition, unlock, err := s.acquireSnajpagentCreationTransition(ctx)
@@ -549,6 +594,12 @@ func checkPairedNewSplitWorker(t *testing.T, version int, wantGates int32, colli
 	if _, _, err := handoff(); !errors.Is(err, errManagedNewNeedsDiscovery) {
 		t.Fatalf("first handoff decision = %v", err)
 	}
+	if files {
+		catalog, err := os.ReadFile(filepath.Join(s.uploadStore.Directory, "catalog.json"))
+		if err != nil || strings.Contains(string(catalog), "preparation:"+managedTestRequestID) {
+			t.Fatalf("discovery claimed files: %v", err)
+		}
+	}
 	discovery.err = s.discoverManagedNewModels(ctx, discovery, runtime)
 	record, grant, err := handoff()
 	if err != nil || grant == nil || record.State != "handed_off" {
@@ -560,7 +611,7 @@ func checkPairedNewSplitWorker(t *testing.T, version int, wantGates int32, colli
 	// covered by the existing installed contract.
 	runtime.installedWeb = false
 	receipt := record.managedReceipt()
-	if version == 2 {
+	if version == 2 && !files {
 		f.retainSelection(t, receipt, collision && terminal, terminal)
 	}
 	participant := &pairedNewFixture{
@@ -611,6 +662,17 @@ func checkPairedNewSplitWorker(t *testing.T, version int, wantGates int32, colli
 		}
 		awaitInitialInputPeer(t, wireDone)
 		wantOwners = 2
+		if files {
+			ref := snajpagentRetainedInitialInputRef(progress, receipt).Conversation
+			scope, err := s.uploadStore.ExistingSessionScope(ctx, ref.Session.Slug, snajpagentUploadThread(ref), record.Epoch)
+			if err != nil || scope.ID != input.UploadScope {
+				t.Fatalf("Ready lost the adopted upload binding: %v", err)
+			}
+			path := filepath.Join(s.uploadStore.Directory, "files", input.Attachments[0], "file.txt")
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 	if !grant.used.Load() || f.calls(t) != 2 || f.opens.Load() != 3 || f.gates.Load() != wantGates ||
 		f.owners.Load() != wantOwners || f.roots.Load() != 1 || f.peer.started != 1 || f.peer.workersStarted != 1 {

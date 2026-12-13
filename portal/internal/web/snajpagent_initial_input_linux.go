@@ -19,6 +19,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/uploads"
 	"golang.org/x/sys/unix"
 )
 
@@ -156,13 +157,20 @@ func (s *Server) dispatchSnajpagentInitialInput(ctx context.Context, receipt sna
 	return err
 }
 
-func (s *Server) dispatchSnajpagentInitialInputLocked(ctx context.Context, controller *sessionlaunch.Controller, receipt snajpagentCreationReceipt, spec sessionlaunch.Spec, progress sessionlaunch.Progress, wire string, endpoint snajpagentInitialInputEndpoint, preflight snajpagentInitialInputPreflight) error {
+func (s *Server) dispatchSnajpagentInitialInputLocked(ctx context.Context, controller *sessionlaunch.Controller, receipt snajpagentCreationReceipt, spec sessionlaunch.Spec, progress sessionlaunch.Progress, wire string, endpoint snajpagentInitialInputEndpoint, preflight snajpagentInitialInputPreflight, fileProof ...*uploads.UploadClaimProof) error {
 	if endpoint == nil {
 		return sessionlaunch.ErrHeld
 	}
 	input := receipt.Request.InitialInput
 	if !validCreationRequestText(wire, session.MaxMessageBytes) || planDigest(wire) != input.WireSHA256 {
 		return sessionlaunch.ErrConflict
+	}
+	var files *uploads.UploadClaimProof
+	if len(input.AttachmentIDs) != 0 {
+		if len(fileProof) != 1 || fileProof[0] == nil || len(fileProof[0].Files) != len(input.AttachmentIDs) {
+			return sessionlaunch.ErrHeld
+		}
+		files = fileProof[0]
 	}
 	if progress.Phase != sessionlaunch.LeadProved || progress.Binding.State != "creating" || progress.Binding.Revision != 2 {
 		return sessionlaunch.ErrHeld
@@ -228,6 +236,20 @@ func (s *Server) dispatchSnajpagentInitialInputLocked(ctx context.Context, contr
 			return err
 		}
 	}
+	checkFiles := func(ctx context.Context) error {
+		if err := s.checkSnajpagentNewUpload(ctx); err != nil {
+			return err
+		}
+		if err := checkSnajpagentAttachmentVisibility(ctx, ref.Owner, files, live); err != nil {
+			return err
+		}
+		return recheck(ctx)
+	}
+	if files != nil {
+		if err := checkFiles(ctx); err != nil {
+			return err
+		}
+	}
 	data, err := json.Marshal(issuance)
 	if err != nil {
 		return err
@@ -235,7 +257,20 @@ func (s *Server) dispatchSnajpagentInitialInputLocked(ctx context.Context, contr
 	if err := publishSnajpagentPrivateFileWithSync(s.snajpagentInitialInputPath(receipt), data, s.syncPreparationDirectory); err != nil {
 		return fmt.Errorf("%w: cannot confirm initial input issuance: %w", sessionlaunch.ErrHeld, err)
 	}
-	result, err := adapter.DispatchClient(ctx, identity, client, recheck)
+	checkFrame := recheck
+	if files != nil {
+		// Its first check precedes control, and the second precedes Submit.
+		// After that cut, original receipt observation needs no payload.
+		checks := 0
+		checkFrame = func(ctx context.Context) error {
+			checks++
+			if checks == 2 {
+				return checkFiles(ctx)
+			}
+			return recheck(ctx)
+		}
+	}
+	result, err := adapter.DispatchClient(ctx, identity, client, checkFrame)
 	if err != nil {
 		return fmt.Errorf("%w: initial input admission: %w", sessionlaunch.ErrHeld, err)
 	}

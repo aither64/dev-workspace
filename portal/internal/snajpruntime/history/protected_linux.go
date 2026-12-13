@@ -56,6 +56,7 @@ type StoppedProtectedAdmission struct {
 	PolicyRevision  string
 	InitialSequence uint64
 	InitialID       string
+	Turns           bool
 }
 
 // StoppedProtectedReader owns one pin. Close after the bounded read and any
@@ -79,7 +80,7 @@ func (p *HelperPool) OpenStoppedProtectedReader(ctx context.Context, admission S
 	}
 	scope := protectedScope{
 		source: admission.Journal.JournalSnapshot, stoppedLock: admission.Journal.Lock, stoppedIdentity: admission.Identity,
-		initial: protectedInitial{admission.InitialSequence, admission.InitialID}, paging: true,
+		initial: protectedInitial{admission.InitialSequence, admission.InitialID}, paging: true, turns: admission.Turns,
 	}
 	source, err := p.protectedSource(admission.Conversation, admission.PolicyRevision, scope)
 	if err != nil {
@@ -98,6 +99,9 @@ func (p *HelperPool) OpenStoppedProtectedReader(ctx context.Context, admission S
 	digest.Write([]byte("snajpagent-history-stopped-v1\x00"))
 	digest.Write(reader.scope[:])
 	digest.Write([]byte(admission.PolicyRevision + "\x00" + admission.Identity.Directory + "\x00" + admission.Identity.Generation))
+	if admission.Turns {
+		digest.Write([]byte("\x00turns:1"))
+	}
 	copy(reader.scope[:], digest.Sum(nil))
 	pin, err := ownerlaunch.OpenStoppedJournal(ctx, admission.Journal, func(ctx context.Context, _ ownerlaunch.StoppedJournalSnapshot) error {
 		return check(ctx, admission)
@@ -170,6 +174,7 @@ type protectedScope struct {
 	initial         protectedInitial
 	direct          uint64
 	paging          bool
+	turns           bool
 	snapshot        uint8
 	fork            protectedFork
 }
@@ -227,6 +232,12 @@ func (p *HelperPool) ProtectedPagingSource(admission ProtectedAdmission) (*Prote
 	return p.newProtectedPagingSource(admission)
 }
 
+// ProtectedTurnsSource opts into whole coding-turn groups. Callers must
+// independently qualify the helper producer and use a distinct page scope.
+func (p *HelperPool) ProtectedTurnsSource(admission ProtectedAdmission) (*ProtectedSource, error) {
+	return p.openProtectedSource(admission, protectedScope{paging: true, turns: true})
+}
+
 // ProtectedSnapshotSource prepares the exact original pair at one closed
 // parent frontier. The caller retains the pin and authority through transfer.
 func (p *HelperPool) ProtectedSnapshotSource(admission ProtectedAdmission) (*ProtectedSource, error) {
@@ -250,6 +261,16 @@ type ForkPageOrigin struct {
 // ProtectedForkPagingSource prepares the child's ordinary retained pager with
 // its exact inherited origin replacing the original Submit projection.
 func (p *HelperPool) ProtectedForkPagingSource(admission ForkProtectedAdmission, origin ForkPageOrigin) (*ProtectedSource, error) {
+	return p.protectedForkPagingSource(admission, origin, false)
+}
+
+// ProtectedForkTurnsSource preserves the inherited seed in a separately
+// qualified coding-turn pager.
+func (p *HelperPool) ProtectedForkTurnsSource(admission ForkProtectedAdmission, origin ForkPageOrigin) (*ProtectedSource, error) {
+	return p.protectedForkPagingSource(admission, origin, true)
+}
+
+func (p *HelperPool) protectedForkPagingSource(admission ForkProtectedAdmission, origin ForkPageOrigin, turns bool) (*ProtectedSource, error) {
 	fork := protectedFork{
 		Source: origin.Source, Watermark: helperWatermark(origin.Watermark), Operation: origin.Operation,
 		SnapshotSHA256: origin.SnapshotSHA256,
@@ -258,7 +279,7 @@ func (p *HelperPool) ProtectedForkPagingSource(admission ForkProtectedAdmission,
 		fork.SeedSHA256, fork.PairSHA256, fork.SnapshotSHA256 = origin.SeedSHA256, origin.SnapshotSHA256, ""
 	}
 	return p.openProtectedSource(ProtectedAdmission{Conversation: admission.Conversation, Pin: admission.Pin,
-		PolicyRevision: admission.PolicyRevision}, protectedScope{paging: true, fork: fork})
+		PolicyRevision: admission.PolicyRevision}, protectedScope{paging: true, turns: turns, fork: fork})
 }
 
 func (p *HelperPool) newProtectedPagingSource(admission ProtectedAdmission) (*ProtectedSource, error) {
@@ -781,6 +802,7 @@ type protectedPagingRequest struct {
 	Journal   protectedFileID
 	Through   uint64
 	Before    uint64
+	Turns     uint8
 }
 
 func (req protectedPagingRequest) MarshalJSON() ([]byte, error) {
@@ -793,7 +815,8 @@ func (req protectedPagingRequest) MarshalJSON() ([]byte, error) {
 			Journal   protectedFileID `json:"journal"`
 			Through   uint64          `json:"through"`
 			Before    uint64          `json:"before"`
-		}{req.Watermark, req.Instance, req.Fork, req.Directory, req.Journal, req.Through, req.Before})
+			Turns     uint8           `json:"turns,omitempty"`
+		}{req.Watermark, req.Instance, req.Fork, req.Directory, req.Journal, req.Through, req.Before, req.Turns})
 	}
 	return json.Marshal(struct {
 		Watermark helperWatermark  `json:"watermark"`
@@ -803,12 +826,18 @@ func (req protectedPagingRequest) MarshalJSON() ([]byte, error) {
 		Journal   protectedFileID  `json:"journal"`
 		Through   uint64           `json:"through"`
 		Before    uint64           `json:"before"`
-	}{req.Watermark, req.Instance, req.Initial, req.Directory, req.Journal, req.Through, req.Before})
+		Turns     uint8            `json:"turns,omitempty"`
+	}{req.Watermark, req.Instance, req.Initial, req.Directory, req.Journal, req.Through, req.Before, req.Turns})
 }
 
 func (req *protectedPagingRequest) UnmarshalJSON(body []byte) error {
-	fields := readProtectedObject(body, 7)
-	if len(fields) != 7 {
+	fields := readProtectedObject(body, 8)
+	*req = protectedPagingRequest{}
+	if fields["turns"] != nil {
+		if len(fields) != 8 || !fields.read("turns", &req.Turns) || req.Turns != 1 {
+			return ErrSourceLost
+		}
+	} else if len(fields) != 7 {
 		return ErrSourceLost
 	}
 	bound, ok := readHelperWatermark(fields["watermark"])
@@ -866,6 +895,9 @@ func (source *helperSource) readProtectedPaging(ctx context.Context, page PageRe
 		Fork:      scope.fork,
 		Directory: protectedIdentity(scope.source.Directory), Journal: protectedIdentity(scope.source.Journal),
 		Through: frozen.Sequence,
+	}
+	if scope.turns {
+		req.Turns = 1
 	}
 	if older {
 		req.Before = page.Before
@@ -929,14 +961,22 @@ func (state *protectedPagingState) accept(fields helperFields, ref agentbackend.
 		state.current, state.staged, state.checked = current, staged, checked
 		return protectedPagingResult{hold: ErrHelperUnavailable}, nil
 	}
-	if kind != "protected_pairs_page" || len(fields) != 8 {
+	wantKind := "protected_pairs_page"
+	if req.Turns == 1 {
+		wantKind = "protected_turns_page"
+	}
+	if kind != wantKind || len(fields) != 8 {
 		return result, ErrSourceLost
 	}
 	ancestor, ok := readHelperWatermark(fields["page_watermark"])
 	if !ok || ancestor != frozen {
 		return result, ErrSourceLost
 	}
-	rows, first, err := decodeProtectedPairs(fields, ancestor, req)
+	decode := decodeProtectedPairs
+	if req.Turns == 1 {
+		decode = decodeProtectedTurnGroups
+	}
+	rows, first, err := decode(fields, ancestor, req)
 	if err != nil {
 		return result, err
 	}
@@ -954,17 +994,8 @@ func (state *protectedPagingState) accept(fields helperFields, ref agentbackend.
 }
 
 func echoesProtectedPaging(raw json.RawMessage, want protectedPagingRequest) bool {
-	fields := readProtectedObject(raw, 7)
-	var instance string
-	var through, before uint64
-	bound, ok := readHelperWatermark(fields["watermark"])
-	return len(fields) == 7 && ok && helperWatermark(bound) == want.Watermark &&
-		fields.read("instance", &instance) && instance == want.Instance &&
-		fields.read("through", &through) && through == want.Through &&
-		fields.read("before", &before) && before == want.Before &&
-		echoesProtectedPagingOrigin(fields, want) &&
-		echoesProtectedFile(fields["directory"], want.Directory) &&
-		echoesProtectedFile(fields["journal"], want.Journal)
+	var got protectedPagingRequest
+	return json.Unmarshal(raw, &got) == nil && got == want
 }
 
 func (req protectedPagingRequest) floor() uint64 {
@@ -972,13 +1003,6 @@ func (req protectedPagingRequest) floor() uint64 {
 		return 2
 	}
 	return req.Initial.Sequence
-}
-
-func echoesProtectedPagingOrigin(fields helperFields, want protectedPagingRequest) bool {
-	if want.Fork != (protectedFork{}) {
-		return fields["initial"] == nil && echoesProtectedFork(fields["fork"], want.Fork)
-	}
-	return fields["fork"] == nil && echoesProtectedInitial(fields["initial"], want.Initial)
 }
 
 func decodeProtectedPairs(fields helperFields, bound Watermark, req protectedPagingRequest) ([]Row, uint64, error) {
@@ -1002,25 +1026,15 @@ func decodeProtectedPairs(fields helperFields, bound Watermark, req protectedPag
 		}
 		proofFields := readProtectedObject(raw, 7)
 		if req.Fork != (protectedFork{}) && proofFields["fork"] != nil {
-			var marker uint8
-			var sequence uint64
-			var requestID, turnID, responseID, itemID string
-			if i != 0 || len(proofFields) != 6 || !proofFields.read("fork", &marker) || marker != 1 ||
-				!proofFields.read("seq", &sequence) || sequence != 2 ||
-				!proofFields.read("request_id", &requestID) || !lowerHex(requestID, 32) ||
-				!proofFields.read("turn_id", &turnID) || !lowerHex(turnID, 32) ||
-				!proofFields.read("response_id", &responseID) || !lowerHex(responseID, 32) ||
-				!proofFields.read("item_id", &itemID) || !lowerHex(itemID, 32) ||
-				requestID == turnID || requestID == responseID || requestID == itemID ||
-				turnID == responseID || turnID == itemID || responseID == itemID ||
-				rows[i].Role != "user" || rows[i].ID != "fork/"+requestID+"/user" || rows[i].Text == "" ||
-				rows[i+1].Role != "assistant" || rows[i+1].ID != "fork/"+itemID+"/assistant" || rows[i+1].Text == "" ||
-				ForkSnapshotSHA256(rows[i].Text, rows[i+1].Text) != req.Fork.pairSHA256() {
+			if i != 0 {
 				return nil, 0, ErrSourceLost
 			}
-			rows[i].TurnID, rows[i+1].TurnID = turnID, turnID
-			turns[turnID], responses[responseID], submits[requestID] = true, true, true
-			inherited[requestID], inherited[turnID], inherited[responseID], inherited[itemID] = true, true, true, true
+			seed, ok := bindProtectedSeed(proofFields, req.Fork, rows[i:i+2])
+			if !ok {
+				return nil, 0, ErrSourceLost
+			}
+			turns[seed.turn], responses[seed.response], submits[seed.request] = true, true, true
+			inherited[seed.request], inherited[seed.turn], inherited[seed.response], inherited[seed.item] = true, true, true, true
 			first = 2
 			continue
 		}
@@ -1054,4 +1068,29 @@ func decodeProtectedPairs(fields helperFields, bound Watermark, req protectedPag
 		return nil, 0, ErrSourceLost
 	}
 	return rows, first, nil
+}
+
+type protectedSeedIDs struct {
+	request, turn, response, item string
+}
+
+func bindProtectedSeed(fields helperFields, origin protectedFork, rows []Row) (protectedSeedIDs, bool) {
+	var marker uint8
+	var sequence uint64
+	var seed protectedSeedIDs
+	if len(rows) != 2 || len(fields) != 6 || !fields.read("fork", &marker) || marker != 1 ||
+		!fields.read("seq", &sequence) || sequence != 2 ||
+		!fields.read("request_id", &seed.request) || !lowerHex(seed.request, 32) ||
+		!fields.read("turn_id", &seed.turn) || !lowerHex(seed.turn, 32) ||
+		!fields.read("response_id", &seed.response) || !lowerHex(seed.response, 32) ||
+		!fields.read("item_id", &seed.item) || !lowerHex(seed.item, 32) ||
+		seed.request == seed.turn || seed.request == seed.response || seed.request == seed.item ||
+		seed.turn == seed.response || seed.turn == seed.item || seed.response == seed.item ||
+		rows[0].Role != "user" || rows[0].ID != "fork/"+seed.request+"/user" || rows[0].Text == "" ||
+		rows[1].Role != "assistant" || rows[1].ID != "fork/"+seed.item+"/assistant" || rows[1].Text == "" ||
+		ForkSnapshotSHA256(rows[0].Text, rows[1].Text) != origin.pairSHA256() {
+		return protectedSeedIDs{}, false
+	}
+	rows[0].TurnID, rows[1].TurnID = seed.turn, seed.turn
+	return seed, true
 }

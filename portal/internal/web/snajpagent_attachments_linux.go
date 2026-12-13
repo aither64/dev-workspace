@@ -1,0 +1,468 @@
+package web
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"os"
+	"reflect"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/aither64/codex-web/conversation"
+	"github.com/aither64/codex-web/conversation/backend"
+	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
+	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
+	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/uploads"
+)
+
+type snajpagentDirectFiles struct {
+	CaptionSHA256 string   `json:"caption_sha256"`
+	IDs           []string `json:"ids"`
+	Scope         string   `json:"scope"`
+}
+
+type snajpagentPreparedSendFiles struct {
+	claim uploads.SendClaim
+	files snajpagentDirectFiles
+	fresh bool
+}
+
+func snajpagentUploadThread(ref agentbackend.ConversationRef) string {
+	return "snajpagent:" + ref.Session.Incarnation + "/" + ref.Incarnation + "/" + ref.NativeID
+}
+
+func (op *snajpagentWebDirect) checkUpload(ctx context.Context) error {
+	check := op.runtime.services.protected.checkUpload
+	if check == nil || op.server.uploadStore == nil {
+		return sessionlaunch.ErrHeld
+	}
+	return check(ctx)
+}
+
+func (op *snajpagentWebDirect) checkFileRecovery(ctx context.Context) error {
+	check := op.runtime.services.protected.checkFileRecovery
+	if check == nil {
+		return sessionlaunch.ErrHeld
+	}
+	return check(ctx)
+}
+
+func (op *snajpagentWebDirect) closeAttachmentStore(ctx context.Context) error {
+	store := op.store
+	op.store = nil
+	if store == nil {
+		return nil
+	}
+	return errors.Join(store.Close(context.WithoutCancel(ctx)), op.recheck(ctx))
+}
+
+// Prepare runs under the same request-local destination lock as Send. A
+// preexisting delivery key always wins over a fresh upload claim.
+func (op *snajpagentWebDirect) Prepare(ctx context.Context, kind, attempt, caption string, ids []string) (string, error) {
+	if kind != "send" || !op.held || op.prepared != nil {
+		return "", sessionlaunch.ErrHeld
+	}
+	if len(ids) == 0 {
+		return caption, nil
+	}
+	if !snajpagentPlainDirectCaption(caption) || op.checkUpload(ctx) != nil || op.checkAction(ctx) != nil || op.recheck(ctx) != nil {
+		return "", sessionlaunch.ErrHeld
+	}
+	ref := op.grant.audience.handle.Conversation
+	if op.store == nil {
+		var err error
+		op.store, err = inputdelivery.OpenProvisionedManaged(ctx, op.server.config.UserStateRoot, inputdelivery.ManagedProvisionScope{
+			WorkspaceName: op.server.config.WorkspaceName, Workspace: ref.Session.Workspace, StoreVersion: 2,
+		}, func(_ context.Context, run func() error) error { return run() })
+		if err != nil {
+			return "", err
+		}
+	}
+	key := inputdelivery.ManagedKey{Kind: inputdelivery.ManagedDirect, Session: ref.Session,
+		Member: ref.Member, Conversation: ref.Incarnation, ExternalID: attempt}
+	row, err := op.store.Load(ctx, key)
+	selected := snajpagentDirectFiles{CaptionSHA256: planDigest(caption), IDs: slices.Clone(ids)}
+	claim := uploads.SendClaim{Attempt: attempt, Slug: ref.Session.Slug, Thread: snajpagentUploadThread(ref),
+		Epoch: op.grant.audience.deletionEpoch, Text: caption, FileIDs: selected.IDs}
+	fresh := false
+	switch {
+	case err == nil:
+		if row.Retired || row.Intent.Selection != op.selection || row.Claim == nil ||
+			!matchSnajpagentDirectFiles(row, &selected) || op.recheck(ctx) != nil {
+			return "", sessionlaunch.ErrConflict
+		}
+		claim.ScopeID, claim.Wire = selected.Scope, row.Intent.Wire
+	case errors.Is(err, inputdelivery.ErrNotFound):
+		if op.checkUpload(ctx) != nil || op.checkAction(ctx) != nil || op.recheck(ctx) != nil {
+			return "", sessionlaunch.ErrHeld
+		}
+		scope, err := op.server.uploadStore.ExistingSessionScope(ctx, claim.Slug, claim.Thread, claim.Epoch)
+		if err != nil {
+			return "", err
+		}
+		claim.ScopeID, selected.Scope = scope.ID, scope.ID
+		if op.checkUpload(ctx) != nil || op.recheck(ctx) != nil {
+			return "", sessionlaunch.ErrHeld
+		}
+		claim.Wire, err = op.server.uploadStore.ClaimSend(ctx, claim)
+		if err != nil {
+			return "", err
+		}
+		fresh = true
+	default:
+		return "", err
+	}
+	op.prepared = &snajpagentPreparedSendFiles{claim: claim, files: selected, fresh: fresh}
+	return claim.Wire, nil
+}
+
+func (op *snajpagentWebDirect) QueueDeleted(context.Context, string) error {
+	return sessionlaunch.ErrHeld
+}
+
+func (op *snajpagentWebDirect) lookupFiles(ctx context.Context, id backend.Identity, request backend.SendRequest, ids []string) (backend.SendResult, error) {
+	if !request.Retry || len(ids) == 0 || op.checkFileRecovery(ctx) != nil {
+		return backend.SendResult{Outcome: backend.Unknown}, sessionlaunch.ErrHeld
+	}
+	return op.send(ctx, id, request, &snajpagentDirectFiles{CaptionSHA256: planDigest(request.Message), IDs: slices.Clone(ids)})
+}
+
+// Match the request to the original immutable selection before reading its
+// wire. Retry bodies cannot supply or reconstruct that wire.
+func matchSnajpagentDirectFiles(row inputdelivery.ManagedAttempt, files *snajpagentDirectFiles) bool {
+	var detail snajpagentDirectIntentDetail
+	if json.Unmarshal(row.Intent.Detail, &detail) != nil || detail.Files == nil || detail.Files.Scope == "" ||
+		files.CaptionSHA256 != detail.Files.CaptionSHA256 || !slices.Equal(files.IDs, detail.Files.IDs) ||
+		(files.Scope != "" && files.Scope != detail.Files.Scope) {
+		return false
+	}
+	files.Scope = detail.Files.Scope
+	return true
+}
+
+func snajpagentPlainDirectCaption(text string) bool {
+	first := strings.TrimLeft(text, " \t\r\n\v\f")
+	return (text == "" || validCreationRequestText(text, session.MaxMessageBytes)) &&
+		(!strings.HasPrefix(first, "/") || strings.HasPrefix(first, "//"))
+}
+
+func checkSnajpagentAttachmentVisibility(ctx context.Context, owner ownerlaunch.Owner, proof *uploads.UploadClaimProof, live func(context.Context) error) error {
+	if proof == nil {
+		return sessionlaunch.ErrHeld
+	}
+	if err := proof.Recheck(ctx); err != nil {
+		return err
+	}
+	files := make([]ownerlaunch.AttachmentFile, len(proof.Files))
+	for i, file := range proof.Files {
+		files[i] = ownerlaunch.AttachmentFile(file)
+	}
+	return ownerlaunch.VerifyAttachmentVisibility(ctx, owner, files, live)
+}
+
+// A terminal receipt can be recovered after payload loss. Catalog cleanup
+// only touches the original pending claim and cannot downgrade that receipt.
+func (d snajpagentDirectDelivery) settleFiles(ctx context.Context, item string) {
+	files := d.intent.Files
+	if files == nil || d.uploads == nil || d.checkRead(ctx) != nil {
+		return
+	}
+	ref := d.intent.Recipient
+	_ = d.uploads.SettleSendClaim(ctx, uploads.SendClaim{
+		ScopeID: files.Scope, Attempt: d.intent.BrowserID, Slug: ref.Session.Slug,
+		Thread: snajpagentUploadThread(ref), Epoch: d.admission.DeletionHistorySHA256,
+		Text: d.intent.Caption, Wire: d.intent.Text, FileIDs: files.IDs,
+	}, item)
+}
+
+type snajpagentUploadRequestKey struct{}
+
+type snajpagentUploadRequest struct {
+	scope, operation string
+}
+
+// Scope travels in the same header as conversation requests. The existing
+// authenticated content URL can carry it in the query, as browsers following
+// download links cannot set the header.
+func (s *Server) scopeSnajpagentUpload(r *http.Request, id string) (*http.Request, bool) {
+	if !s.snajpagentCanonicalHost(r) || r.URL.RawPath != "" || r.URL.ForceQuery {
+		return nil, false
+	}
+	base := "/uploads/s-" + id
+	path := strings.TrimPrefix(r.URL.Path, base)
+	content := (r.Method == http.MethodGet || r.Method == http.MethodHead) && strings.HasSuffix(path, "/content")
+	origins := r.Header.Values("Origin")
+	mutation := r.Method != http.MethodGet && r.Method != http.MethodHead
+	if mutation && len(origins) != 1 || len(origins) != 0 && (len(origins) != 1 || origins[0] != s.config.BaseURL) {
+		return nil, false
+	}
+	values := r.Header.Values(snajpagentConversationScopeHeader)
+	if content && len(values) == 0 {
+		query := r.URL.Query()
+		values = query["conversationScope"]
+		if len(query) != 1 {
+			return nil, false
+		}
+	} else if r.URL.RawQuery != "" && !(r.Method == http.MethodDelete && r.URL.RawQuery == "confirmed=true") {
+		return nil, false
+	}
+	if len(values) != 1 || values[0] == "" {
+		return nil, false
+	}
+	operation := r.Method
+	if content {
+		operation = "content"
+	}
+	return r.WithContext(context.WithValue(r.Context(), snajpagentUploadRequestKey{},
+		snajpagentUploadRequest{scope: values[0], operation: operation})), true
+}
+
+func (s *Server) resolveSnajpagentUploads(ctx context.Context, slug string, mutation bool) (_ conversation.UploadTarget, resultErr error) {
+	runtime := s.snajpagentHistoryIssuer()
+	scope := s.snajpagentHistoryScope(slug)
+	req, _ := ctx.Value(snajpagentUploadRequestKey{}).(snajpagentUploadRequest)
+	if runtime == nil || req.scope == "" || s.uploadStore == nil {
+		return conversation.UploadTarget{}, snajpagentFileUnavailable()
+	}
+	permission := runtime.services.protected.checkUpload
+	if req.operation == "content" {
+		permission = runtime.services.protected.checkFileDownload
+	}
+	if permission == nil || permission(ctx) != nil {
+		return conversation.UploadTarget{}, snajpagentFileUnavailable()
+	}
+	lead, err := s.openProtectedHistoryLead(ctx, scope)
+	if err != nil {
+		return conversation.UploadTarget{}, snajpagentFileUnavailable()
+	}
+	ref := lead.audience.handle.Conversation
+	wait, stopWaiting := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer stopWaiting()
+	unlock, err := s.lockSnajpagentDeliveryDestination(wait, ref)
+	if err != nil {
+		lead.release()
+		return conversation.UploadTarget{}, snajpagentFileUnavailable()
+	}
+	release := func() { unlock(); lead.release() }
+	defer func() {
+		if resultErr != nil {
+			release()
+		}
+	}()
+	grant, _ := runtime.observedHistoryGrant(scope)
+	check := func(ctx context.Context) error {
+		if ctx.Err() != nil || grant == nil || grant.scope != req.scope || grant.audience.archived ||
+			grant.audience != lead.audience || permission(ctx) != nil {
+			return snajpagentFileUnavailable()
+		}
+		runtime.publication.RLock()
+		defer runtime.publication.RUnlock()
+		current, err := OpenSnajpagentReadyLead(ctx, scope, lead.binding, lead.admit)
+		if runtime.grants[scope] != grant || err != nil || !reflect.DeepEqual(current, lead.custody) {
+			return snajpagentFileUnavailable()
+		}
+		return ctx.Err()
+	}
+	if err := check(ctx); err != nil {
+		return conversation.UploadTarget{}, err
+	}
+	thread, epoch := snajpagentUploadThread(ref), lead.audience.deletionEpoch
+	owner, err := s.uploadStore.ExistingSessionScope(ctx, slug, thread, epoch)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return conversation.UploadTarget{}, snajpagentFileUnavailable()
+	}
+	store := &snajpagentUploadBackend{
+		Backend: &uploads.Backend{Store: s.uploadStore, ScopeID: owner.ID, BaseURL: "/uploads/s-" + slug,
+			ConversationScope: grant.scope, ReadOnly: !mutation},
+		check: check,
+		createScope: func(ctx context.Context) (uploads.Scope, error) {
+			return s.uploadStore.SessionScope(ctx, slug, thread, epoch)
+		},
+	}
+	return conversation.UploadTarget{Store: store, Writable: mutation, Release: release}, nil
+}
+
+func snajpagentFileUnavailable() error {
+	return &conversation.UploadError{Status: http.StatusNotFound, Message: "File is unavailable"}
+}
+
+type snajpagentUploadBackend struct {
+	*uploads.Backend
+	check       func(context.Context) error
+	createScope func(context.Context) (uploads.Scope, error)
+}
+
+func (b *snajpagentUploadBackend) List(ctx context.Context) ([]conversation.Upload, error) {
+	if err := b.check(ctx); err != nil || b.ScopeID == "" {
+		return nil, err
+	}
+	return b.Backend.List(ctx)
+}
+
+func (b *snajpagentUploadBackend) Create(ctx context.Context, req conversation.UploadRequest) (conversation.Upload, error) {
+	if err := b.check(ctx); err != nil {
+		return conversation.Upload{}, err
+	}
+	if b.ScopeID == "" {
+		scope, err := b.createScope(ctx)
+		if err != nil {
+			return conversation.Upload{}, err
+		}
+		b.ScopeID = scope.ID
+	}
+	return b.Backend.Create(ctx, req)
+}
+
+func (b *snajpagentUploadBackend) Complete(ctx context.Context, id string) (conversation.Upload, error) {
+	if err := b.check(ctx); err != nil {
+		return conversation.Upload{}, err
+	}
+	return b.Backend.Complete(ctx, id)
+}
+
+func (b *snajpagentUploadBackend) Delete(ctx context.Context, id string, confirmed bool) error {
+	if err := b.check(ctx); err != nil {
+		return err
+	}
+	return b.Backend.Delete(ctx, id, confirmed)
+}
+
+func (b *snajpagentUploadBackend) Append(ctx context.Context, id string, offset int64, checksum string, data io.Reader) (conversation.Upload, error) {
+	return b.Backend.Append(ctx, id, offset, checksum, &snajpagentCheckedReader{Reader: data, check: func() error { return b.check(ctx) }})
+}
+
+func (b *snajpagentUploadBackend) Open(ctx context.Context, id string) (conversation.UploadContent, error) {
+	content, err := b.Backend.Open(ctx, id)
+	if err != nil {
+		return content, err
+	}
+	if err := b.check(ctx); err != nil {
+		content.File.Close()
+		return conversation.UploadContent{}, err
+	}
+	content.File = &snajpagentCheckedContent{ReadSeekCloser: content.File, check: func() error { return b.check(ctx) }}
+	return content, nil
+}
+
+type snajpagentCheckedReader struct {
+	io.Reader
+	check func() error
+}
+
+func (r *snajpagentCheckedReader) Read(data []byte) (int, error) {
+	n, err := r.Reader.Read(data)
+	// A complete chunk ends at EOF. The shared store checks size and hash
+	// before considering any catalog or file write.
+	if errors.Is(err, io.EOF) {
+		if checkErr := r.check(); checkErr != nil {
+			return 0, checkErr
+		}
+	}
+	return n, err
+}
+
+type snajpagentCheckedContent struct {
+	io.ReadSeekCloser
+	check func() error
+}
+
+func (f *snajpagentCheckedContent) Read(data []byte) (int, error) {
+	if err := f.check(); err != nil {
+		return 0, err
+	}
+	return f.ReadSeekCloser.Read(data)
+}
+
+func (f *snajpagentCheckedContent) Seek(offset int64, whence int) (int64, error) {
+	if err := f.check(); err != nil {
+		return 0, err
+	}
+	return f.ReadSeekCloser.Seek(offset, whence)
+}
+
+func (s *Server) checkSnajpagentNewUpload(ctx context.Context) error {
+	installed := s.config.SnajpagentNew
+	if installed == nil || installed.GatewayTurns != GatewayTurnsWrite ||
+		installed.CheckAttachmentUpload == nil || s.uploadStore == nil {
+		return sessionlaunch.ErrHeld
+	}
+	return installed.CheckAttachmentUpload(ctx)
+}
+
+func managedNewFileClaim(record sessionPreparation) uploads.PreparationClaim {
+	input := record.Snapshot.Input
+	return uploads.PreparationClaim{RequestID: record.RequestID, ScopeID: input.UploadScope, Slug: record.Slug,
+		Epoch: record.Epoch, OriginalText: input.RawPrompt, Wire: record.Snapshot.Goal, FileIDs: input.Attachments}
+}
+
+func (s *Server) bindManagedNewFiles(ctx context.Context, record sessionPreparation, admit func(context.Context) error) error {
+	claim := managedNewFileClaim(record)
+	check := func() error {
+		if err := s.checkSnajpagentNewUpload(ctx); err != nil {
+			return err
+		}
+		return admit(ctx)
+	}
+	if err := check(); err != nil {
+		return err
+	}
+	wire, err := s.uploadStore.ClaimPreparation(ctx, claim.RequestID, claim.ScopeID, claim.OriginalText, claim.FileIDs)
+	if err != nil {
+		return err
+	}
+	if wire != claim.Wire {
+		return sessionlaunch.ErrConflict
+	}
+	if err := check(); err != nil {
+		return err
+	}
+	if err := s.uploadStore.BindPreparation(ctx, claim.RequestID, claim.ScopeID, claim.Wire, claim.Slug, claim.Epoch); err != nil {
+		return err
+	}
+	return check()
+}
+
+// A reservation predates the upload claim. Resume the missing receipt only
+// with exact occupancy and only after revalidating its original action.
+func (s *Server) resumeManagedFileReservation(ctx context.Context, transition *os.File, record sessionPreparation, runtime snajpagentNewRuntime) (sessionPreparation, *snajpagentProvisionGrant, error) {
+	receipt := record.managedReceipt()
+	admit := func(ctx context.Context) error {
+		if err := s.requireSnajpagentCreationAdmission(ctx, transition, receipt); err != nil {
+			return err
+		}
+		if runtime.retainedPolicy == nil {
+			return sessionlaunch.ErrHeld
+		}
+		return runtime.retainedPolicy(ctx, transition)
+	}
+	if err := s.requireSnajpagentNewAction(ctx, receipt, runtime.managedPolicy, admit); err != nil {
+		return record, nil, err
+	}
+	if err := s.checkSnajpagentNewDelivery(ctx, transition, runtime, admit); err != nil {
+		return record, nil, err
+	}
+	if err := s.publishManagedPreparationWithFiles(ctx, record, true, func() error {
+		return s.bindManagedNewFiles(ctx, record, admit)
+	}); err != nil {
+		return record, nil, err
+	}
+	if err := s.checkManagedNewReceipt(record); err != nil {
+		return record, nil, err
+	}
+	if err := s.requireSnajpagentNewAction(ctx, receipt, runtime.managedPolicy, admit); err != nil {
+		return record, nil, err
+	}
+	encoded, err := receipt.encode()
+	if err != nil {
+		return record, nil, err
+	}
+	record, err = s.finishManagedNewHandoffLocked(ctx, record)
+	return record, &snajpagentProvisionGrant{server: s, receiptSHA: planDigest(string(encoded))}, err
+}

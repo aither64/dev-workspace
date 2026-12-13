@@ -116,14 +116,28 @@ func (record sessionPreparation) managedNew() bool {
 	return record.Schema == managedNewPreparationSchema
 }
 
-func managedNewPlainText(input preparationInput) (string, bool) {
+func managedNewInput(input preparationInput) (string, bool) {
 	text := strings.TrimSpace(input.RawPrompt)
-	return text, input.Backend == snajpagentNewBackend && input.PiProviderDigest == "" && !input.Daybreak &&
-		len(input.Attachments) == 0 && input.Attachments != nil && input.UploadScope == "" &&
+	files := len(input.Attachments) != 0
+	selection := input.Attachments != nil && (files && validPreparationID(input.UploadScope) ||
+		!files && input.UploadScope == "")
+	if files {
+		if len(input.Attachments) > uploads.DefaultPromptFiles {
+			return "", false
+		}
+		seen := make(map[string]bool, len(input.Attachments))
+		for _, id := range input.Attachments {
+			if !validPreparationID(id) || seen[id] {
+				return "", false
+			}
+			seen[id] = true
+		}
+	}
+	return text, input.Backend == snajpagentNewBackend && input.PiProviderDigest == "" && !input.Daybreak && selection &&
 		input.Team == (preparationValue{}) && input.Catalog == (preparationValue{}) &&
 		codexproviders.ValidID(input.Provider) && input.Model.Present && input.Effort.Present &&
 		validSnajpagentCreationSetting(input.Model.Value, 255) && validSnajpagentCreationSetting(input.Effort.Value, 63) &&
-		validCreationRequestText(input.RawPrompt, session.MaxMessageBytes) && validCreationRequestText(text, session.MaxMessageBytes) &&
+		(files && text == "" || validCreationRequestText(input.RawPrompt, session.MaxMessageBytes) && validCreationRequestText(text, session.MaxMessageBytes)) &&
 		!strings.HasPrefix(text, "/")
 }
 
@@ -154,9 +168,11 @@ func validateManagedNewPreparation(record sessionPreparation) error {
 		return errors.New("invalid managed New preparation")
 	}
 	input := record.Snapshot.Input
-	wire, plain := managedNewPlainText(input)
+	text, valid := managedNewInput(input)
+	wire := record.Snapshot.Goal
 	slug, err := creationDestination(input.CustomName, input.Date)
-	if !plain || wire != record.Snapshot.Goal || err != nil || slug != record.Slug ||
+	if !valid || !validCreationRequestText(wire, session.MaxMessageBytes) ||
+		(len(input.Attachments) == 0 && wire != text) || err != nil || slug != record.Slug ||
 		record.Base != input.CustomName || record.NamingOutcome != "custom" {
 		return errors.New("managed New preparation input changed")
 	}

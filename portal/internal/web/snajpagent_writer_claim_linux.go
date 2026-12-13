@@ -108,6 +108,39 @@ func (s *Server) preflightSnajpagentNew(ctx context.Context, transition *os.File
 func (s *Server) checkSnajpagentWriterClaims(ctx context.Context, transition *os.File, store snajpagentDeliveryStore, lead sessionlaunch.LeadCustody,
 	target agentbackend.ExecutionHandle, revision uint64, owner ownerlaunch.Owner, ids ...string,
 ) error {
+	if err := s.checkSnajpagentWriterTarget(ctx, transition, store, lead, target, revision, owner, ids...); err != nil {
+		return err
+	}
+	return s.requireSnajpagentWriterClaimMisses(ctx, store, target.Conversation, owner, ids...)
+}
+
+// Fresh explicit Direct can cross one exact settled Stop. Other writers
+// still require absence. The Direct pin proves the settled cut before the
+// controller is acquired and on each subsequent admission.
+func (s *Server) preflightSnajpagentDirectAfterStop(ctx context.Context, transition *os.File,
+	store snajpagentDeliveryStore, lead sessionlaunch.LeadCustody, target agentbackend.ExecutionHandle, id string,
+) (stop.Settled, error) {
+	if err := s.checkSnajpagentWriterTarget(ctx, transition, store, lead, target, 3, lead.Owner, id); err != nil {
+		return stop.Settled{}, err
+	}
+	settled, err := (stop.Store{Root: s.config.UserStateRoot}).ReadSettled(stop.Target{
+		Execution: target, OriginalRoot: lead.Owner.SessionID, BindingRevision: lead.Binding.Revision, Owner: lead.Owner,
+	})
+	if err != nil {
+		return stop.Settled{}, errors.Join(sessionlaunch.ErrHeld, err)
+	}
+	if id == settled.PauseID || id == settled.CancelID {
+		return stop.Settled{}, errSnajpagentDeliveryClaimCollision
+	}
+	if err := s.requireSnajpagentManagedClaimMisses(ctx, store, target.Conversation, lead.Owner, id); err != nil {
+		return stop.Settled{}, err
+	}
+	return settled, nil
+}
+
+func (s *Server) checkSnajpagentWriterTarget(ctx context.Context, transition *os.File, store snajpagentDeliveryStore,
+	lead sessionlaunch.LeadCustody, target agentbackend.ExecutionHandle, revision uint64, owner ownerlaunch.Owner, ids ...string,
+) error {
 	ref, binding := target.Conversation, lead.Binding
 	if store.managed == nil || lead.Phase != sessionlaunch.InputProved || lead.Spec.Worker.ManagedNewV1 == "" ||
 		!snajpagentNativeID.MatchString(lead.Input.RequestID) ||
@@ -132,10 +165,21 @@ func (s *Server) checkSnajpagentWriterClaims(ctx context.Context, transition *os
 			return errSnajpagentDeliveryClaimCollision
 		}
 	}
-	return s.requireSnajpagentWriterClaimMisses(ctx, store, ref, owner, ids...)
+	return ctx.Err()
 }
 
 func (s *Server) requireSnajpagentWriterClaimMisses(ctx context.Context, store snajpagentDeliveryStore,
+	ref agentbackend.ConversationRef, owner ownerlaunch.Owner, ids ...string,
+) error {
+	root := s.config.UserStateRoot
+	stopDir, err := (stop.Store{Root: root}).RetainedDirectory(ref)
+	if err != nil || !emptySnajpagentClaimDirectory(root, stopDir) {
+		return sessionlaunch.ErrHeld
+	}
+	return s.requireSnajpagentManagedClaimMisses(ctx, store, ref, owner, ids...)
+}
+
+func (s *Server) requireSnajpagentManagedClaimMisses(ctx context.Context, store snajpagentDeliveryStore,
 	ref agentbackend.ConversationRef, owner ownerlaunch.Owner, ids ...string,
 ) error {
 	v2, err := s.snajpagentDeliveryStoreV2(store)
@@ -143,12 +187,8 @@ func (s *Server) requireSnajpagentWriterClaimMisses(ctx context.Context, store s
 		return err
 	}
 	root, workspace := s.config.UserStateRoot, ref.Session.Workspace
-	stopDir, err := (stop.Store{Root: root}).RetainedDirectory(ref)
-	if err != nil {
-		return err
-	}
 	providerDir := (primaryselection.Store{Root: root}).RetainedDirectory(workspace)
-	if !emptySnajpagentClaimDirectory(root, stopDir) || !emptySnajpagentClaimDirectory(root, providerDir) {
+	if !emptySnajpagentClaimDirectory(root, providerDir) {
 		return sessionlaunch.ErrHeld
 	}
 	if v2 {

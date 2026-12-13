@@ -358,6 +358,28 @@ checks as their preview endpoints. They return an attachment with an
 preview limit. Oversized downloads return HTTP 413. Archived repository downloads
 read the recorded final Git object. No new file access is granted by downloading.
 
+### Managed conversation attachments
+
+The existing upload store owns the file bytes. A managed New request reserves
+its original request ID and destination before claiming the selected draft.
+Send retains the exact caption digest, ordered file IDs and rendered prompt in
+its original delivery record. After a lost reply, **Check delivery** looks up
+that record and its original native receipt even if the payload is gone.
+
+Before issuance, the portal verifies retained chunk hashes and compares each
+file with the object visible through the original worker’s mount namespace.
+The final checks reuse metadata from that proof. Moving or replacing a file
+between upload and dispatch can hold the input. The receipt confirms submission
+of a file reference. Evidence of a later tool read belongs to protected history.
+
+Installed permission requires explicit file authority and a qualified producer
+and reader for protected file-bearing turns. The existing clean-pair marker
+does not qualify them. Upload, original delivery recovery and authenticated
+content read have separate checks. Before enabling uploads, fence older catalog
+writers that discard ready-file hashes and qualify a tool-read cycle under the
+installed worker mounts. Ordinary uploads and text-only conversations retain
+their existing contracts.
+
 ## Development cluster controls
 
 Each cluster card shows its state and readiness above the services. Its toolbar

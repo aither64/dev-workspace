@@ -136,6 +136,13 @@ func (s *Server) resolveUploads(ctx context.Context, id string, mutation bool) (
 		if !valid {
 			return unavailable()
 		}
+		binding, err := (session.BackendBindingStore{Root: s.config.UserStateRoot, Workspace: s.config.Workspace}).LoadRetained(slug)
+		if err == nil && binding.Backend == snajpagentNewBackend {
+			if conversationID != slug {
+				return unavailable()
+			}
+			return s.resolveSnajpagentUploads(ctx, slug, mutation)
+		}
 		summary, err := session.Find(s.config.Workspace, slug)
 		if err != nil {
 			return unavailable()
@@ -811,6 +818,15 @@ func (s *Server) serveUploads(w http.ResponseWriter, r *http.Request) {
 		id := strings.SplitN(strings.TrimPrefix(r.URL.Path, "/uploads/s-"), "/", 2)[0]
 		slug, _, valid := parseTeamConversationID(id)
 		if valid {
+			binding, err := (session.BackendBindingStore{Root: s.config.UserStateRoot, Workspace: s.config.Workspace}).LoadRetained(slug)
+			if err == nil && binding.Backend == snajpagentNewBackend {
+				if scoped, ok := s.scopeSnajpagentUpload(r, id); ok && id == slug {
+					s.uploadHandler.ServeHTTP(w, scoped)
+				} else {
+					http.NotFound(w, r)
+				}
+				return
+			}
 			summary, err := session.Find(s.config.Workspace, slug)
 			if err == nil {
 				kind, _, err := s.workflowPageBackend(summary)
