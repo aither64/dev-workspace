@@ -63,7 +63,7 @@ func ReadWorkerLaunch(instanceDirectory string, host Observation, ref WorkerRequ
 		Name: record.Request.Name, SessionID: record.Request.SessionID,
 		ManagedNewV1: record.Request.ManagedNewV1, ConfigDigest: record.Request.ConfigDigest,
 		Cgroup: host.ControlGroup, ResumeCut: record.Request.ManagedResume.Cut,
-		AllowPrimarySelection: record.Request.AllowPrimarySelection,
+		AllowPrimarySelection: record.Request.AllowPrimarySelection, Fork: record.Request.Fork,
 	}
 	return WorkerLaunchProjection{Request: record.Request, Native: native,
 		Predecessor:       ManagedResumePredecessor{Host: host, Worker: ref, EnvironmentDigest: record.Binding.EnvironmentDigest},

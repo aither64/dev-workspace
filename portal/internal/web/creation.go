@@ -1710,6 +1710,9 @@ func (s *Server) earlyCreationRequest(w http.ResponseWriter, r *http.Request, pa
 			return false
 		}
 	}
+	if parts[1] == "fork" && s.snajpagentForkRequest(w, r, parts[0]) {
+		return true
+	}
 	s.withCreationMutation(w, r, func(*os.File) {
 		if parts[1] == "fork" {
 			source, err := session.Find(s.config.Workspace, parts[0])

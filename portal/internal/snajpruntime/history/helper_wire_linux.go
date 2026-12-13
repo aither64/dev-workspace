@@ -14,6 +14,7 @@ import (
 const (
 	helperSetupBytes   = 32 * 1024
 	helperRequestBytes = 512
+	forkRequestBytes   = 768
 	helperReadyBytes   = 256
 	helperTextBytes    = 16 * 1024
 	maxRedactions      = 32

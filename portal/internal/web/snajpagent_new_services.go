@@ -45,6 +45,10 @@ type SnajpagentNewServices struct {
 	// checks and grant nothing to CLI or legacy callers.
 	CheckStop         func(context.Context) error
 	CheckStopRecovery func(context.Context) error
+	// CheckForkTransfer is the write-mode installed permission for one
+	// explicit Fork transfer. The caller separately retains the exact source
+	// audience and destination creation admission through issue.
+	CheckForkTransfer func(context.Context) error
 	// GatewayTextV1 carries the installed declaration's text-only mode for
 	// the qualified audience and pair. Mutations require fresh admission.
 	GatewayTextV1 bool

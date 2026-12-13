@@ -50,6 +50,10 @@ let
   };
   withReadTurns = evaluateNew { gatewayTurns = "read"; };
   withWriteTurns = evaluateNew { gatewayTurns = "write"; };
+  withForkTransfer = evaluateNew {
+    gatewayTurns = "write";
+    forkTransfer = true;
+  };
   selectionMenu = {
     initial = {
       provider = newOptions.gatewayProvider;
@@ -149,6 +153,7 @@ assert authorityMatches withNullTurns schema1;
 assert authorityMatches withLegacyAndNullTurns schema2;
 assert authorityMatches withReadTurns (schema3 "read");
 assert authorityMatches withWriteTurns (schema3 "write");
+assert authorityMatches withForkTransfer ((schema3 "write") // { fork_transfer = true; });
 assert authorityMatches withSelectableTurns ((schema3 "write") // { selection_menu = selectionMenu; });
 assert builtins.all (
   config:

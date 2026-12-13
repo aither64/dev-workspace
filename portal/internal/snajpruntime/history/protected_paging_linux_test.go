@@ -10,10 +10,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -925,6 +927,87 @@ func TestProtectedPagingLimits(t *testing.T) {
 	page, err := reader.ReadPage(t.Context(), view.Identity, "")
 	if !errors.Is(err, ErrInvalidPage) || !reflect.DeepEqual(page, backend.TranscriptPage{}) {
 		t.Fatalf("escaped shared page exceeded its limit: %d entries, %v", len(page.Entries), err)
+	}
+}
+
+func TestProtectedForkPagingUsesInheritedPairWithoutRelabeling(t *testing.T) {
+	ref := testView().Conversation
+	bound := pagingTestBound(20)
+	req := protectedPagingRequest{Watermark: helperWatermark(bound), Instance: protectedInstance,
+		Fork: protectedFork{Source: strings.Repeat("1", 32), Watermark: helperWatermark(pagingTestBound(40)),
+			Operation: strings.Repeat("2", 32), SnapshotSHA256: ForkSnapshotSHA256("fork user", "fork assistant")},
+		Directory: protectedFileID{"1", "2"}, Journal: protectedFileID{"1", "3"}, Through: 20}
+	body, err := json.Marshal(req)
+	if err != nil || len(body)+1 > forkRequestBytes {
+		t.Fatalf("fork request = %s, %v", body, err)
+	}
+	fields := readProtectedObject(body, 7)
+	if len(fields) != 7 || fields["fork"] == nil || fields["initial"] != nil ||
+		fields["sealed"] != nil || fields["snapshot"] != nil {
+		t.Fatalf("fork request keys = %s", body)
+	}
+	var roundTrip protectedPagingRequest
+	if err := json.Unmarshal(body, &roundTrip); err != nil || roundTrip != req {
+		t.Fatalf("fork request round trip = %+v, %v", roundTrip, err)
+	}
+
+	forkRequest, forkTurn, forkResponse, forkItem := strings.Repeat("3", 32), strings.Repeat("4", 32), strings.Repeat("5", 32), strings.Repeat("6", 32)
+	seedProof := map[string]any{"fork": 1, "seq": 2, "request_id": forkRequest, "turn_id": forkTurn,
+		"response_id": forkResponse, "item_id": forkItem}
+	seedRows := []map[string]string{
+		{"id": "fork/" + forkRequest + "/user", "role": "user", "text": "fork user"},
+		{"id": "fork/" + forkItem + "/assistant", "role": "assistant", "text": "fork assistant"},
+	}
+	reply := map[string]any{"type": "protected_pairs_page", "session": ref.NativeID, "request": req,
+		"page_watermark": helperWatermark(bound), "proofs": []any{seedProof}, "rows": seedRows,
+		"next_before": 0, "more": false}
+	state := protectedPagingState{}
+	result, err := state.accept(protectedTestFields(t, reply), ref, req, bound)
+	if err != nil || result.page.More || result.page.NextBefore != 0 || len(result.page.Rows) != 2 ||
+		result.page.Rows[0].ID != "fork/"+forkRequest+"/user" || result.page.Rows[0].TurnID != forkTurn ||
+		result.page.Rows[1].ID != "fork/"+forkItem+"/assistant" || result.page.Rows[1].TurnID != forkTurn {
+		t.Fatalf("seed page = %+v, %v", result.page, err)
+	}
+
+	realTurn, realResponse := strings.Repeat("7", 32), strings.Repeat("8", 32)
+	realProof := map[string]any{"policy": 1, "instance": req.Instance,
+		"input": map[string]any{"seq": 10, "source": "terminal"}, "turn": realTurn, "response": realResponse,
+		"terminal": helperWatermark(pagingTestBound(13)), "receipt": helperWatermark(pagingTestBound(14))}
+	realRows := []map[string]string{
+		{"id": "event/10/input_received", "role": "user", "text": "local user"},
+		{"id": realResponse + "/0", "role": "assistant", "text": "local assistant"},
+	}
+	reply["proofs"] = []any{seedProof, realProof}
+	reply["rows"] = append(slices.Clone(seedRows), realRows...)
+	state = protectedPagingState{}
+	result, err = state.accept(protectedTestFields(t, reply), ref, req, bound)
+	if err != nil || result.page.More || len(result.page.Rows) != 4 || result.page.Rows[2].TurnID != realTurn {
+		t.Fatalf("seed and local page = %+v, %v", result.page, err)
+	}
+
+	for name, mutate := range map[string]func(map[string]any){
+		"wrong digest": func(v map[string]any) {
+			v["rows"].([]map[string]string)[0]["text"] = "changed"
+		},
+		"relabelled row": func(v map[string]any) {
+			v["rows"].([]map[string]string)[0]["id"] = "event/2/input_received"
+		},
+		"receipt proof": func(v map[string]any) {
+			v["proofs"].([]any)[0].(map[string]any)["input"] = map[string]any{"seq": 2, "source": "submit", "request": forkRequest}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			bad := map[string]any{"type": "protected_pairs_page", "session": ref.NativeID, "request": req,
+				"page_watermark": helperWatermark(bound), "proofs": []any{maps.Clone(seedProof)},
+				"rows":        []map[string]string{maps.Clone(seedRows[0]), maps.Clone(seedRows[1])},
+				"next_before": 0, "more": false}
+			mutate(bad)
+			state := protectedPagingState{}
+			got, err := state.accept(protectedTestFields(t, bad), ref, req, bound)
+			if !errors.Is(err, ErrSourceLost) || len(got.page.Rows) != 0 {
+				t.Fatalf("invalid fork page = %+v, %v", got.page, err)
+			}
+		})
 	}
 }
 

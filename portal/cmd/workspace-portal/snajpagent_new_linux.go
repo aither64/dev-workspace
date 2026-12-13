@@ -43,6 +43,7 @@ type snajpagentNewAuthority struct {
 	NixStore        string                  `json:"nix_store"`
 	GatewayTextV1   bool                    `json:"gateway_text_v1,omitempty"`
 	GatewayTurns    string                  `json:"gateway_turns,omitempty"`
+	ForkTransfer    bool                    `json:"fork_transfer,omitempty"`
 	SelectionMenu   snajpagentSelectionMenu `json:"selection_menu,omitempty"`
 }
 
@@ -228,6 +229,9 @@ func (decision *snajpagentColdDecision) composePaired(ctx context.Context) (*por
 	services.CheckStopRecovery = services.CheckAuthority
 	if services.GatewayTurns == portalweb.GatewayTurnsWrite {
 		services.CheckStop = services.CheckAuthority
+		if authority.ForkTransfer {
+			services.CheckForkTransfer = services.CheckAuthority
+		}
 	}
 	return services, nil
 }
@@ -563,6 +567,9 @@ func decodeSnajpagentNewAuthority(data []byte) (snajpagentNewAuthority, error) {
 			return authority, errSnajpagentNewAuthority
 		}
 		fields = append(fields, "gateway_turns")
+		if authority.ForkTransfer {
+			fields = append(fields, "fork_transfer")
+		}
 		if authority.SelectionMenu != "" {
 			fields = append(fields, "selection_menu")
 		}

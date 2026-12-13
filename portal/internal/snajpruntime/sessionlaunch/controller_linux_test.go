@@ -534,6 +534,71 @@ func TestCreationEndsInExactBindingAndNeedsSeparateInputProof(t *testing.T) {
 	checkCalls(t, p, "host-inspect", "observe", "worker-inspect")
 }
 
+func TestForkCreationPublishesOnlyAfterExactInheritedProof(t *testing.T) {
+	c, spec, p := fixture(t)
+	spec.Worker.Fork = ownerlaunch.ForkSeed{
+		Child: strings.Repeat("6", 32), Source: strings.Repeat("7", 32),
+		Watermark: ownerlaunch.ForkWatermark{Sequence: 42, End: 8192, SHA256: strings.Repeat("a", 64)},
+		Operation: spec.InitialOperationID, User: "inherited user", Assistant: "inherited assistant",
+	}
+	var err error
+	spec.Worker.ManagedNewV1, err = spec.Worker.Fork.SHA256()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.spec = spec
+	p.worker, err = supervisor.LeadStageRef(p.supervisor, spec.Worker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	created, err := c.Continue(t.Context(), spec)
+	if err != nil || created.Phase != LeadProved || created.Lead != p.owner {
+		t.Fatalf("Fork creation = %+v, %v", created, err)
+	}
+	checkCalls(t, p, "host-prepare", "host-start", "observe", "worker-stage", "worker-start")
+	if _, err := c.PublishReady(t.Context(), spec, func(context.Context, InitialInputRef) (sessionview.Receipt, error) {
+		return sessionview.Receipt{}, nil
+	}); !errors.Is(err, ErrHeld) {
+		t.Fatalf("Fork accepted ordinary input proof: %v", err)
+	}
+
+	verified := 0
+	verify := func(_ context.Context, ref ForkRef) error {
+		verified++
+		if ref.OperationID != spec.InitialOperationID || ref.Owner != p.owner || ref.Seed != spec.Worker.Fork ||
+			ref.Conversation != (agentbackend.ConversationRef{
+				Session: spec.sessionRef(), Backend: "snajpagent", Member: "lead",
+				Incarnation: spec.LeadIncarnation, NativeID: p.owner.SessionID,
+			}) {
+			t.Fatalf("wrong inherited Fork proof request: %+v", ref)
+		}
+		if verified == 1 {
+			return errLost
+		}
+		return nil
+	}
+	if got, err := c.PublishForkReady(t.Context(), spec, verify); got.Phase != LeadProved || !errors.Is(err, errLost) {
+		t.Fatalf("unknown inherited proof published readiness: %+v, %v", got, err)
+	}
+	checkCalls(t, p, "host-inspect", "observe", "worker-inspect")
+	got, err := cold(c).PublishForkReady(t.Context(), spec, verify)
+	if err != nil || got.Phase != Ready || got.Input != (sessionview.Receipt{}) ||
+		!reflect.DeepEqual(got.Binding, readyBinding(spec, p.owner)) {
+		t.Fatalf("Fork readiness = %+v, %v", got, err)
+	}
+	checkCalls(t, p, "host-inspect", "observe", "worker-inspect")
+	if _, err := cold(c).PublishForkReady(t.Context(), spec, verify); err != nil || verified != 2 {
+		t.Fatalf("Fork readiness replay reran verifier: %d, %v", verified, err)
+	}
+	checkCalls(t, p, "host-inspect", "observe", "worker-inspect")
+
+	changed := spec
+	changed.Worker.Fork.Assistant = "changed"
+	if _, err := cold(c).Continue(t.Context(), changed); !errors.Is(err, ErrConflict) {
+		t.Fatalf("changed inherited seed reopened creation: %v", err)
+	}
+}
+
 func TestUnknownHostStartIsObservedAndNeverReissued(t *testing.T) {
 	c, spec, p := fixture(t)
 	p.hostStartErr = errLost

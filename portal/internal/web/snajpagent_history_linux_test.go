@@ -716,7 +716,7 @@ func TestSnajpagentPairedHistoryRequiresColdAdmission(t *testing.T) {
 func TestSnajpagentPairedHistorySeparatesStopAuthorities(t *testing.T) {
 	for _, mode := range []GatewayTurnsMode{GatewayTurnsRead, GatewayTurnsWrite} {
 		t.Run(string(mode), func(t *testing.T) {
-			fresh, recovery := 0, 0
+			fresh, recovery, fork := 0, 0, 0
 			config := Config{AuthorityDir: "/fixture/authority", CheckSnajpagentColdAdmission: func(context.Context, *os.File) error { return nil },
 				SnajpagentNew: &SnajpagentNewServices{
 					HostStateRoot: "/fixture/native", HostHelper: "/fixture/helper", GatewayTurns: mode,
@@ -724,6 +724,7 @@ func TestSnajpagentPairedHistorySeparatesStopAuthorities(t *testing.T) {
 					CheckAuthority:    func(context.Context) error { return nil },
 					CheckStop:         func(context.Context) error { fresh++; return nil },
 					CheckStopRecovery: func(context.Context) error { recovery++; return nil },
+					CheckForkTransfer: func(context.Context) error { fork++; return nil },
 				}}
 			services := snajpagentHistoryServices(config)
 			if services == nil || services.protected == nil || services.protected.admitStopRecovery == nil ||
@@ -739,13 +740,19 @@ func TestSnajpagentPairedHistorySeparatesStopAuthorities(t *testing.T) {
 				if err := services.protected.admitStop(t.Context(), SnajpagentReceiptScope{}, sessionlaunch.LeadCustody{}, selection); err != nil {
 					t.Fatal(err)
 				}
+				if err := services.protected.admitForkTransfer(t.Context(), SnajpagentReceiptScope{}, sessionlaunch.LeadCustody{}, selection); err != nil {
+					t.Fatal(err)
+				}
+			} else if services.protected.admitForkTransfer != nil {
+				t.Fatal("read-only mode exposed Fork transfer")
 			}
 			selection.HostProvider = "other"
 			if err := services.protected.admitStopRecovery(t.Context(), SnajpagentReceiptScope{}, sessionlaunch.LeadCustody{}, selection); !errors.Is(err, sessionlaunch.ErrHeld) {
 				t.Fatalf("foreign selected gateway reached Stop recovery: %v", err)
 			}
-			if recovery != 1 || fresh != map[bool]int{false: 0, true: 1}[mode == GatewayTurnsWrite] {
-				t.Fatalf("Stop checks = fresh %d recovery %d", fresh, recovery)
+			if recovery != 1 || fresh != map[bool]int{false: 0, true: 1}[mode == GatewayTurnsWrite] ||
+				fork != map[bool]int{false: 0, true: 1}[mode == GatewayTurnsWrite] {
+				t.Fatalf("checks = Stop %d recovery %d Fork %d", fresh, recovery, fork)
 			}
 		})
 	}

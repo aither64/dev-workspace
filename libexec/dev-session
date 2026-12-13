@@ -941,10 +941,13 @@ module DevSession
       receipt = WorkspaceSessionBackends.read!(receipt_path, maximum: 12 * MAX_MESSAGE_BYTES + 16_384)
       request = receipt['request']
       identity = receipt['snajpagent']
+      fork = receipt['schema'].eql?(7) && request.is_a?(Hash) && request['kind'] == 'fork'
       unless Digest::SHA256.hexdigest(read_bounded_file(receipt_path, 'snajpagent receipt', max_size: 12 * MAX_MESSAGE_BYTES + 16_384)) == receipt_sha256 &&
-             receipt['schema'].eql?(6) && receipt['workspace'] == workspace && receipt['workspaceName'] == @env['DEV_WORKSPACE_NAME'] &&
-             WorkspaceSessionBackends.hex?(receipt['receiptId']) && request.is_a?(Hash) && request.values_at('kind', 'backend', 'slug') == ['new', 'snajpagent', slug] &&
-             [true, false].include?(request['sensitive']) && request.dig('initialInput', 'text').is_a?(String) &&
+             [6, 7].include?(receipt['schema']) && receipt['workspace'] == workspace && receipt['workspaceName'] == @env['DEV_WORKSPACE_NAME'] &&
+             WorkspaceSessionBackends.hex?(receipt['receiptId']) && request.is_a?(Hash) && request.values_at('backend', 'slug') == ['snajpagent', slug] &&
+             ((fork && request['fork'].is_a?(Hash) && !request.key?('initialInput')) ||
+              (!fork && receipt['schema'].eql?(6) && request['kind'] == 'new' && request.dig('initialInput', 'text').is_a?(String))) &&
+             [true, false].include?(request['sensitive']) &&
              identity.is_a?(Hash) && identity['backendContract'].eql?(1) && WorkspaceSessionBackends.hex?(identity['sessionIncarnation']) &&
              receipt['deletionHistorySha256'] == completed_removal_history(slug)
         raise Error, 'accepted snajpagent New receipt changed'
@@ -955,7 +958,11 @@ module DevSession
         raise Error, 'snajpagent New tracking has a foreign binding'
       end
       if phase == 'ready'
-        require_snajpagent_tracking_input!(slug, receipt, binding, destination, workspace_id)
+        if fork
+          require_snajpagent_tracking_fork!(slug, receipt, binding, workspace_id)
+        else
+          require_snajpagent_tracking_input!(slug, receipt, binding, destination, workspace_id)
+        end
       elsif binding && binding['state'] != 'creating'
         raise Error, 'snajpagent New prepare cannot use ready binding'
       end
@@ -964,7 +971,8 @@ module DevSession
       paths = [creation_journal_file(slug), fork_journal_file(slug), start_journal_file(slug), File.join(@authority_dir, "#{slug}.json")]
       raise Error, 'snajpagent New tracking has a foreign runtime owner' if paths.any? { |path| path_exists?(path) }
       backend = {'kind' => 'snajpagent', 'contract' => 1, 'session_incarnation' => identity.fetch('sessionIncarnation')}
-      goal_sha = Digest::SHA256.hexdigest(request.fetch('initialInput').fetch('text'))
+      goal_sha = fork ? nil : Digest::SHA256.hexdigest(request.fetch('initialInput').fetch('text'))
+      source_slug = fork ? request.fetch('fork').fetch('sourceSlug') : nil
       sensitive = request.fetch('sensitive')
       path = portal_file(slug)
       manifest = load_portal_manifest(path, required: phase == 'ready', passive_snajpagent: true)
@@ -972,7 +980,7 @@ module DevSession
       if manifest
         unless manifest['schema'].eql?(8) && manifest['backend'] == backend &&
                manifest.dig('creation', 'goal_sha256') == goal_sha && (manifest['sensitive'] == true) == sensitive &&
-               !manifest.key?('forked_from') && !manifest.key?('archive_operation_id') && !manifest.key?('finalized_at') &&
+               manifest['forked_from'] == source_slug && !manifest.key?('archive_operation_id') && !manifest.key?('finalized_at') &&
                (phase == 'ready' || manifest.dig('creation', 'state') == 'creating') &&
                (sensitive ? marker && !marker['archived'] : !marker)
           raise Error, 'snajpagent New tracking projection changed'
@@ -983,7 +991,8 @@ module DevSession
         raise Error, 'snajpagent New tracking is inactive' unless lifecycle_state(read_bounded_file(state_file(slug), 'state.md')) == 'active'
         validate_snajpagent_tracking_privacy!(slug) if sensitive
         if phase == 'ready' && manifest.dig('creation', 'state') == 'creating'
-          manifest['creation'].merge!('state' => 'ready', 'initial_goal_sent' => true)
+          manifest['creation']['state'] = 'ready'
+          manifest['creation']['initial_goal_sent'] = true unless fork
           write_portal_manifest(slug, manifest, snajpagent_new: true)
         else
           fsync_directory(work_dir(slug))
@@ -1000,9 +1009,11 @@ module DevSession
       end
       ensure_tracking_files(slug)
       validate_creation_tracking_files!(slug)
-      manifest = {'schema' => 8, 'slug' => slug, 'backend' => backend,
-        'creation' => {'state' => 'creating', 'initial_goal_sent' => false, 'goal_sha256' => goal_sha},
+      creation = {'state' => 'creating'}
+      creation.merge!('initial_goal_sent' => false, 'goal_sha256' => goal_sha) unless fork
+      manifest = {'schema' => 8, 'slug' => slug, 'backend' => backend, 'creation' => creation,
         'repositories' => [], 'artifacts' => []}
+      manifest['forked_from'] = source_slug if fork
       manifest['sensitive'] = true if sensitive
       write_portal_manifest(slug, manifest, snajpagent_new: true)
       fsync_directory(File.dirname(work_dir(slug)))
@@ -1075,7 +1086,40 @@ module DevSession
       end
     end
 
-    private :require_snajpagent_tracking_exclusive!, :validate_snajpagent_tracking_privacy!, :require_snajpagent_tracking_input!
+
+    def require_snajpagent_tracking_fork!(slug, receipt, binding, workspace_id)
+      unless binding && binding.values_at('revision', 'state') == [3, 'ready'] && binding['conversations'].length == 1
+        raise Error, 'snajpagent Fork tracking requires the exact ready lead'
+      end
+      id = receipt.fetch('receiptId')
+      identity = receipt.fetch('snajpagent')
+      fork = receipt.fetch('request').fetch('fork')
+      seed = fork.fetch('seed')
+      record = WorkspaceSessionBackends.read!(File.join(@workspace_state_root, 'snajpagent', workspace_id, 'creation', "#{slug}.json"))
+      spec = record['spec']
+      worker = spec['worker'] if spec.is_a?(Hash)
+      owner = record['owner']
+      lead = binding['conversations'].first
+      payload = {'version' => 1, 'child' => seed['child'], 'source' => seed['source'], 'watermark' => seed['watermark'],
+        'operation' => seed['operation'], 'user' => seed['user'], 'assistant' => seed['assistant']}
+      commitment = Digest::SHA256.hexdigest(JSON.generate(payload))
+      unless record['schema'].eql?(1) && record['phase'] == 'fork-proved' && spec.is_a?(Hash) &&
+             spec.values_at('receipt_id', 'lead_incarnation', 'initial_operation_id') == [id, identity['leadIncarnation'], seed['operation']] &&
+             worker.is_a?(Hash) && worker['id'] == identity['workerRequestId'] && worker['config_digest'] == identity['configDigest'] &&
+             worker['fork'] == seed && worker['managed_new_v1'] == commitment && !worker['allow_primary_selection'] &&
+             spec.dig('descriptor', 'instance_id') == identity['hostInstanceId'] && spec.dig('descriptor', 'request_id') == identity['hostRequestId'] &&
+             spec.dig('descriptor', 'workspace') == workspace && spec.dig('descriptor', 'slug') == slug &&
+             spec.dig('descriptor', 'session_incarnation') == identity['sessionIncarnation'] &&
+             owner.is_a?(Hash) && owner['SessionID'] == seed['child'] && owner['InstanceID'].is_a?(String) && owner['InstanceID'].match?(/\A[0-9a-f]{32}\z/) &&
+             owner['PID'].is_a?(Integer) && owner['PID'].positive? && owner['StartTicks'].is_a?(Integer) && owner['StartTicks'].positive? &&
+             owner['BootID'].is_a?(String) && !owner['BootID'].empty? && !record.key?('input') &&
+             lead.values_at('address', 'incarnation', 'native_id', 'state') == ['lead', identity['leadIncarnation'], owner['SessionID'], 'ready']
+        raise Error, 'snajpagent Fork tracking lacks exact inherited seed proof'
+      end
+    end
+
+    private :require_snajpagent_tracking_exclusive!, :validate_snajpagent_tracking_privacy!,
+      :require_snajpagent_tracking_input!, :require_snajpagent_tracking_fork!
 
     def pi_creation_tracking(slug, phase:, creation_receipt_id:, creation_evidence:, session_incarnation:, binding_revision:, goal_file:, execution_generation: nil, sensitive: nil, creation_attempt: nil, generation_check:)
       privacy = phase == 'prepare-privacy'

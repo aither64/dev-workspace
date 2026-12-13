@@ -6,6 +6,9 @@ package ownerlaunch
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -58,6 +61,58 @@ type Request struct {
 	// AllowPrimarySelection opts the committed fresh managed owner into exact
 	// idle selection.
 	AllowPrimarySelection bool
+	// Fork is the exact inherited pair supplied to a fresh managed child on
+	// sealed descriptor 4. Its canonical digest is ManagedNewV1.
+	Fork ForkSeed
+}
+
+// ForkWatermark is the closed source journal frontier inherited by a child.
+type ForkWatermark struct {
+	Sequence uint64 `json:"seq"`
+	End      uint64 `json:"end"`
+	SHA256   string `json:"sha256"`
+}
+
+// ForkSeed is the bounded private payload for one new gateway-only child.
+// Version is fixed by the launcher and is not caller-controlled.
+type ForkSeed struct {
+	Child     string        `json:"child"`
+	Source    string        `json:"source"`
+	Watermark ForkWatermark `json:"watermark"`
+	Operation string        `json:"operation"`
+	User      string        `json:"user"`
+	Assistant string        `json:"assistant"`
+}
+
+func (s ForkSeed) IsZero() bool { return s == (ForkSeed{}) }
+
+type forkPayload struct {
+	Version uint8 `json:"version"`
+	ForkSeed
+}
+
+const forkPayloadBytes = 512 * 1024
+
+func (s ForkSeed) payload() ([]byte, string, error) {
+	if !nativeID(s.Child) || !nativeID(s.Source) || s.Child == s.Source || !nativeID(s.Operation) ||
+		s.Watermark.Sequence == 0 || s.Watermark.End == 0 || !lowerHex(s.Watermark.SHA256, 64) ||
+		s.User == "" || len(s.User) > 16*1024 || !utf8.ValidString(s.User) ||
+		s.Assistant == "" || len(s.Assistant) > 16*1024 || !utf8.ValidString(s.Assistant) {
+		return nil, "", errors.New("managed Fork requires an exact bounded inherited pair")
+	}
+	body, err := json.Marshal(forkPayload{Version: 1, ForkSeed: s})
+	if err != nil || len(body) > forkPayloadBytes {
+		return nil, "", errors.New("managed Fork payload exceeds its bound")
+	}
+	digest := sha256.Sum256(body)
+	return body, hex.EncodeToString(digest[:]), nil
+}
+
+// SHA256 returns the commitment placed on argv for this exact canonical FD4
+// payload. Launch independently recomputes it before starting the frontend.
+func (s ForkSeed) SHA256() (string, error) {
+	_, digest, err := s.payload()
+	return digest, err
 }
 
 // Owner identifies one live native incarnation. On ErrUncertain, only fields
@@ -116,6 +171,7 @@ func Launch(ctx context.Context, req Request) (Owner, error) {
 	command := req.command()
 	var report net.Conn
 	var child *os.File
+	var forkFile *os.File
 	if req.ManagedNewV1 != "" {
 		group, err := workerCgroup(int32(os.Getpid()))
 		if err != nil {
@@ -130,16 +186,30 @@ func Launch(ctx context.Context, req Request) (Owner, error) {
 		}
 		defer report.Close()
 		command.ExtraFiles = []*os.File{child}
+		if req.Fork != (ForkSeed{}) {
+			forkFile, err = forkPayloadFile(req.Fork)
+			if err != nil {
+				child.Close()
+				return result, err
+			}
+			command.ExtraFiles = append(command.ExtraFiles, forkFile)
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		if child != nil {
 			child.Close()
+		}
+		if forkFile != nil {
+			forkFile.Close()
 		}
 		return result, err
 	}
 	frontend, err := startFrontend(command)
 	if child != nil {
 		child.Close()
+	}
+	if forkFile != nil {
+		forkFile.Close()
 	}
 	if err != nil {
 		return result, fmt.Errorf("start snajpagent PTY frontend: %w", err)
@@ -279,14 +349,19 @@ func (r Request) validate() error {
 			!lowerHex(r.ConfigDigest, 64) || r.Cgroup == "/" || !filepath.IsAbs(r.Cgroup) || filepath.Clean(r.Cgroup) != r.Cgroup {
 			return errors.New("managed New requires exact auth, config, commitment and cgroup")
 		}
-		if r.SessionID == "" {
+		if r.Fork != (ForkSeed{}) {
+			_, digest, err := r.Fork.payload()
+			if err != nil || digest != r.ManagedNewV1 || r.SessionID != "" || r.ResumeCut != "" || r.AllowPrimarySelection {
+				return errors.New("managed Fork requires its exact fresh gateway payload")
+			}
+		} else if r.SessionID == "" {
 			if r.ResumeCut != "" {
 				return errors.New("fresh managed New cannot carry a resume cut")
 			}
 		} else if !ValidResumeCut(r.ResumeCut) {
 			return errors.New("managed resume requires an exact stopped cut")
 		}
-	} else if r.ConfigDigest != "" || r.Cgroup != "" || r.ResumeCut != "" || r.AllowPrimarySelection {
+	} else if r.ConfigDigest != "" || r.Cgroup != "" || r.ResumeCut != "" || r.AllowPrimarySelection || r.Fork != (ForkSeed{}) {
 		return errors.New("managed New launch fields require an input commitment")
 	}
 	paths := []string{r.Executable, r.WorkingDirectory, r.Dotdir, r.ConfigPath}
@@ -321,7 +396,9 @@ func (r Request) command() *exec.Cmd {
 	if r.ManagedNewV1 != "" {
 		args = append([]string{"--internal-managed-new-v1"}, args...)
 		args = append(args, "--config-sha256", r.ConfigDigest)
-		if r.ResumeCut == "" {
+		if r.Fork != (ForkSeed{}) {
+			args = append(args, "--fork-sha256", r.ManagedNewV1)
+		} else if r.ResumeCut == "" {
 			args = append(args, "--initial-sha256", r.ManagedNewV1)
 		} else {
 			args = append(args, "--resume-cut", r.ResumeCut)
@@ -334,6 +411,38 @@ func (r Request) command() *exec.Cmd {
 	cmd.Dir = r.WorkingDirectory
 	cmd.Env = append(append([]string{}, r.Environment...), "HOME="+r.WorkingDirectory, "TERM=xterm-256color")
 	return cmd
+}
+
+func forkPayloadFile(seed ForkSeed) (*os.File, error) {
+	body, _, err := seed.payload()
+	if err != nil {
+		return nil, err
+	}
+	fd, err := unix.MemfdCreate("snajpagent-fork", unix.MFD_CLOEXEC|unix.MFD_ALLOW_SEALING)
+	if err != nil {
+		return nil, fmt.Errorf("create managed Fork payload: %w", err)
+	}
+	file := os.NewFile(uintptr(fd), "snajpagent Fork payload")
+	failed := true
+	defer func() {
+		if failed {
+			file.Close()
+		}
+	}()
+	if n, err := file.Write(body); err != nil {
+		return nil, fmt.Errorf("write managed Fork payload: %w", err)
+	} else if n != len(body) {
+		return nil, fmt.Errorf("write managed Fork payload: %w", io.ErrShortWrite)
+	}
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return nil, fmt.Errorf("rewind managed Fork payload: %w", err)
+	}
+	seals := unix.F_SEAL_WRITE | unix.F_SEAL_GROW | unix.F_SEAL_SHRINK | unix.F_SEAL_SEAL
+	if _, err := unix.FcntlInt(file.Fd(), unix.F_ADD_SEALS, seals); err != nil {
+		return nil, fmt.Errorf("seal managed Fork payload: %w", err)
+	}
+	failed = false
+	return file, nil
 }
 
 // ValidResumeCut validates the exact private managed-resume handoff. It does

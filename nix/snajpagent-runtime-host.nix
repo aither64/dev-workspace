@@ -94,6 +94,14 @@ in
                 for the matching workspace.
               '';
             };
+            forkTransfer = lib.mkOption {
+              type = lib.types.bool;
+              default = false;
+              description = ''
+                Allow an authorized user to copy one verified exchange into a new managed session.
+                The child starts idle. Requires new.gatewayTurns set to "write".
+              '';
+            };
             selectionMenu = lib.mkOption {
               type = lib.types.nullOr (
                 lib.types.submodule {
@@ -169,6 +177,10 @@ in
         message = "Snajpagent new.gatewayTurns requires new.gatewayTextV1 to be false.";
       }
       {
+        assertion = new == null || !new.forkTransfer || new.gatewayTurns == "write";
+        message = "Snajpagent new.forkTransfer requires new.gatewayTurns to be \"write\".";
+      }
+      {
         assertion = new == null || validSelectionMenu;
         message = "Snajpagent new.selectionMenu requires new.gatewayTurns, the gateway profile first and at least one model and effort per profile.";
       }
@@ -205,6 +217,7 @@ in
         }
         // lib.optionalAttrs (new.gatewayTurns == null && new.gatewayTextV1) { gateway_text_v1 = true; }
         // lib.optionalAttrs (new.gatewayTurns != null) { gateway_turns = new.gatewayTurns; }
+        // lib.optionalAttrs new.forkTransfer { fork_transfer = true; }
         // lib.optionalAttrs (new.selectionMenu != null) {
           selection_menu = {
             initial = new.selectionMenu.initial;

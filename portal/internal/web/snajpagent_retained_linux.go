@@ -15,6 +15,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	"github.com/aither64/dev-workspace/portal/internal/userstate"
 	"golang.org/x/sys/unix"
@@ -120,14 +121,27 @@ func openSnajpagentReadyLead(ctx context.Context, scope SnajpagentReceiptScope, 
 		return recheckSnajpagentReceiptAdmission(ctx, scope, admit, retained.admission)
 	})
 	worker := custody.Spec.Worker
+	fork := retained.receipt.Request.Fork
 	validWorker := worker.Action == supervisor.WorkerStart && worker.Name == scope.Slug ||
 		worker.Action == supervisor.WorkerResume && !worker.ManagedResume.IsZero() && custody.Spec.Descriptor.Slug == scope.Slug
-	if err != nil || custody.Phase != sessionlaunch.InputProved || !validWorker {
+	validPhase := custody.Phase == sessionlaunch.InputProved
+	if fork != nil {
+		validPhase = custody.Phase == sessionlaunch.ForkProved && worker.Action == supervisor.WorkerStart &&
+			worker.Name == scope.Slug && worker.Fork == fork.Seed && custody.Input == (sessionview.Receipt{})
+	}
+	if err != nil || !validPhase || !validWorker {
 		return zero, sessionlaunch.ErrHeld
 	}
 
 	if !matchesSnajpagentLeadCommitment(custody, retained.receipt) {
 		return zero, sessionlaunch.ErrHeld
+	}
+
+	if fork != nil {
+		if err := recheckSnajpagentReceiptAdmission(ctx, scope, admit, retained.admission); err != nil {
+			return zero, sessionlaunch.ErrHeld
+		}
+		return custody, nil
 	}
 
 	file, err := openRetainedSnajpagentFile(retained.directory, snajpagentInitialInputName(retained.receipt))
@@ -148,6 +162,10 @@ func openSnajpagentReadyLead(ctx context.Context, scope SnajpagentReceiptScope, 
 
 func matchesSnajpagentLeadCommitment(custody sessionlaunch.LeadCustody, receipt snajpagentCreationReceipt) bool {
 	commitment := custody.Spec.Worker.ManagedNewV1
+	if fork := receipt.Request.Fork; fork != nil {
+		digest, err := fork.Seed.SHA256()
+		return err == nil && commitment == digest && custody.Spec.Worker.Fork == fork.Seed
+	}
 	initial := receipt.Request.InitialInput
 	return commitment == "" || commitment == planDigest(initial.OperationID+initial.WireSHA256)
 }
@@ -214,7 +232,7 @@ func readAdmittedSnajpagentReceipt(ctx context.Context, scope SnajpagentReceiptS
 			ReceiptID: receipt.ReceiptID, LeadIncarnation: ids.LeadIncarnation,
 			HostInstanceID: ids.HostInstanceID, HostRequestID: ids.HostRequestID,
 			WorkerRequestID: ids.WorkerRequestID, ConfigDigest: ids.ConfigDigest,
-			InitialOperationID: receipt.Request.InitialInput.OperationID,
+			InitialOperationID: receipt.operationID(),
 		},
 		DeletionHistorySHA256: receipt.DeletionHistorySHA256,
 		Sensitive:             receipt.Request.Sensitive,

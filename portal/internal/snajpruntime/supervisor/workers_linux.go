@@ -115,6 +115,7 @@ type WorkerRequest struct {
 	MemberIncarnation     string                  `json:"member_incarnation,omitempty"`
 	ManagedNewV1          string                  `json:"managed_new_v1,omitempty"`
 	AllowPrimarySelection bool                    `json:"allow_primary_selection,omitempty"`
+	Fork                  ownerlaunch.ForkSeed    `json:"fork,omitzero"`
 	ManagedResume         ManagedResumeProjection `json:"managed_resume,omitzero"`
 }
 
@@ -297,6 +298,7 @@ func launchWorker(ctx context.Context, scope WorkerScope, request WorkerRequest,
 		native.Cgroup = binding.ControlGroup
 		native.ResumeCut = request.ManagedResume.Cut
 		native.AllowPrimarySelection = request.AllowPrimarySelection
+		native.Fork = request.Fork
 	}
 	owner, err := start(ctx, native)
 	record.Owner = owner
@@ -451,6 +453,7 @@ func (r WorkerRequest) validate(workspace string) error {
 		return ErrIdentity
 	}
 	managedResume := !r.ManagedResume.IsZero()
+	managedFork := !r.Fork.IsZero()
 	if r.ManagedNewV1 != "" {
 		if r.Member != "lead" || !digestPattern.MatchString(r.ManagedNewV1) ||
 			(managedResume && r.Action != WorkerResume || !managedResume && r.Action != WorkerStart) {
@@ -458,6 +461,13 @@ func (r WorkerRequest) validate(workspace string) error {
 		}
 	} else if managedResume {
 		return ErrIdentity
+	}
+	if managedFork {
+		digest, err := r.Fork.SHA256()
+		if err != nil || digest != r.ManagedNewV1 || managedResume || r.AllowPrimarySelection ||
+			r.Name == "" || r.SessionID != "" || r.PreviousRequestID != "" {
+			return ErrIdentity
+		}
 	}
 	if r.AllowPrimarySelection && r.ManagedNewV1 == "" {
 		return ErrIdentity

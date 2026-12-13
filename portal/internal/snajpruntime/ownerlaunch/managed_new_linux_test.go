@@ -152,6 +152,75 @@ func TestManagedNewReportRequiresExactFrameAndEOF(t *testing.T) {
 	}
 }
 
+func TestManagedForkUsesExactSealedDescriptorAndArguments(t *testing.T) {
+	seed := ForkSeed{
+		Child: strings.Repeat("1", 32), Source: strings.Repeat("2", 32),
+		Watermark: ForkWatermark{Sequence: 42, End: 8192, SHA256: strings.Repeat("a", 64)},
+		Operation: strings.Repeat("3", 32), User: "exact user text", Assistant: "exact assistant text",
+	}
+	body, digest, err := seed.payload()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantBody := `{"version":1,"child":"` + seed.Child + `","source":"` + seed.Source +
+		`","watermark":{"seq":42,"end":8192,"sha256":"` + seed.Watermark.SHA256 +
+		`"},"operation":"` + seed.Operation + `","user":"exact user text","assistant":"exact assistant text"}`
+	if string(body) != wantBody {
+		t.Fatalf("fork payload bytes = %s", body)
+	}
+	if exported, err := seed.SHA256(); err != nil || exported != digest {
+		t.Fatalf("fork payload commitment = %q, %v", exported, err)
+	}
+	file, err := forkPayloadFile(seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	got, err := io.ReadAll(file)
+	if err != nil || !bytes.Equal(got, body) || len(got) == 0 || got[len(got)-1] == '\n' {
+		t.Fatalf("fork payload mismatch: %q, %v", got, err)
+	}
+	if fmt.Sprintf("%x", sha256.Sum256(got)) != digest {
+		t.Fatal("fork payload digest changed")
+	}
+	seals, err := unix.FcntlInt(file.Fd(), unix.F_GET_SEALS, 0)
+	wantSeals := unix.F_SEAL_WRITE | unix.F_SEAL_GROW | unix.F_SEAL_SHRINK | unix.F_SEAL_SEAL
+	if err != nil || seals != wantSeals {
+		t.Fatalf("fork payload seals = %#x, %v", seals, err)
+	}
+
+	req := makeRequest(t, "/bin/snajpagent")
+	req.AuthDirectory, req.Cgroup = t.TempDir(), "/system.slice/managed.fixture"
+	req.ManagedNewV1, req.ConfigDigest, req.Fork = digest, strings.Repeat("b", 64), seed
+	if err := req.validate(); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{req.Executable, "--internal-managed-new-v1", "--dotdir", req.Dotdir, "--config", req.ConfigPath,
+		"--auth-dir", req.AuthDirectory, "--name", req.Name, "--config-sha256", req.ConfigDigest,
+		"--fork-sha256", digest}
+	if got := req.command().Args; !slices.Equal(got, want) {
+		t.Fatalf("fork argv = %q", got)
+	}
+
+	for name, mutate := range map[string]func(*Request){
+		"digest":    func(r *Request) { r.ManagedNewV1 = strings.Repeat("c", 64) },
+		"selection": func(r *Request) { r.AllowPrimarySelection = true },
+		"resume":    func(r *Request) { r.SessionID, r.Name = strings.Repeat("4", 32), "" },
+		"same child": func(r *Request) {
+			r.Fork.Child = r.Fork.Source
+		},
+		"empty text": func(r *Request) { r.Fork.Assistant = "" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			changed := req
+			mutate(&changed)
+			if err := changed.validate(); err == nil {
+				t.Fatal("invalid managed Fork accepted")
+			}
+		})
+	}
+}
+
 func managedFrontendFixture(mode string) int {
 	allowSelection := len(os.Args) == 15 && os.Args[14] == "--allow-primary-selection"
 	if len(os.Args) != 14 && !allowSelection || !slices.Equal([]string{os.Args[1], os.Args[2], os.Args[4], os.Args[6], os.Args[8], os.Args[10], os.Args[12]},

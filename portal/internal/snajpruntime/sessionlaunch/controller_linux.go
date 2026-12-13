@@ -85,6 +85,7 @@ const (
 	WorkerIssued Phase = "worker-issued"
 	LeadProved   Phase = "lead-proved"
 	InputProved  Phase = "input-proved"
+	ForkProved   Phase = "fork-proved"
 	Ready        Phase = "ready"
 )
 
@@ -123,6 +124,17 @@ type InitialInputRef struct {
 // input, payload and owner. It must not submit or retry the input.
 type VerifyInitialInput func(context.Context, InitialInputRef) (sessionview.Receipt, error)
 
+// ForkRef is the exact child and immutable inherited seed that a passive
+// protected read must prove after launch. Verification never resends creation.
+type ForkRef struct {
+	OperationID  string
+	Conversation agentbackend.ConversationRef
+	Owner        ownerlaunch.Owner
+	Seed         ownerlaunch.ForkSeed
+}
+
+type VerifyFork func(context.Context, ForkRef) error
+
 func (s Spec) sessionRef() agentbackend.SessionRef {
 	d := s.Descriptor
 	return agentbackend.SessionRef{Workspace: d.Workspace, Slug: d.Slug, Incarnation: d.Incarnation}
@@ -157,8 +169,17 @@ func (s Spec) validate(workspace string) error {
 		(w.ManagedNewV1 != "" && (!hex64.MatchString(w.ManagedNewV1) || w.AddID != "" || w.MemberIncarnation != "")) {
 		return ErrConflict
 	}
+	if s.isFork() {
+		digest, err := w.Fork.SHA256()
+		if err != nil || digest != w.ManagedNewV1 || s.InitialOperationID != w.Fork.Operation ||
+			w.AllowPrimarySelection || w.Fork.Child == w.Fork.Source {
+			return ErrConflict
+		}
+	}
 	return nil
 }
+
+func (s Spec) isFork() bool { return !s.Worker.Fork.IsZero() }
 
 func absolute(path string) bool {
 	return len(path) <= 4096 && filepath.IsAbs(path) && filepath.Clean(path) == path &&
@@ -242,7 +263,7 @@ func (c *Controller) PreflightOriginalWorker(ctx context.Context, spec Spec, adm
 	if record.Worker == nil {
 		return OriginalWorkerPreflight{Phase: record.Phase}, nil
 	}
-	if record.Phase == InputProved || spec.Worker.ManagedNewV1 == "" || c.Host == nil || c.Worker == nil {
+	if record.Phase == InputProved || record.Phase == ForkProved || spec.Worker.ManagedNewV1 == "" || c.Host == nil || c.Worker == nil {
 		return zero, ErrHeld
 	}
 
@@ -340,7 +361,39 @@ func (c *Controller) bindInstalledStartAdmission(spec Spec) (*Controller, error)
 // PublishReady is the explicit ready boundary. It accepts a verifier for the
 // original operation and exact bound owner, and never sends input itself.
 func (c *Controller) PublishReady(ctx context.Context, spec Spec, verify VerifyInitialInput) (result Progress, err error) {
-	if c.Host == nil || c.Worker == nil || verify == nil {
+	if verify == nil || spec.isFork() {
+		return Progress{}, ErrHeld
+	}
+	return c.publishReady(ctx, spec, InputProved, func(ctx context.Context, ref ForkRef) (*sessionview.Receipt, error) {
+		proof, err := verify(ctx, InitialInputRef{OperationID: ref.OperationID, Conversation: ref.Conversation, Owner: ref.Owner})
+		if err != nil {
+			return nil, fmt.Errorf("%w: initial input admission: %w", ErrHeld, err)
+		}
+		if !inputMatches(proof, spec.InitialOperationID) {
+			return nil, fmt.Errorf("%w: exact committed initial input unproved", ErrHeld)
+		}
+		return &proof, nil
+	})
+}
+
+// PublishForkReady proves the inert inherited pair after the one durable child
+// launch. It never submits input and is safe to repeat after a lost reply.
+func (c *Controller) PublishForkReady(ctx context.Context, spec Spec, verify VerifyFork) (Progress, error) {
+	if verify == nil || !spec.isFork() {
+		return Progress{}, ErrHeld
+	}
+	return c.publishReady(ctx, spec, ForkProved, func(ctx context.Context, ref ForkRef) (*sessionview.Receipt, error) {
+		if err := verify(ctx, ref); err != nil {
+			return nil, fmt.Errorf("%w: inherited Fork admission: %w", ErrHeld, err)
+		}
+		return nil, nil
+	})
+}
+
+func (c *Controller) publishReady(ctx context.Context, spec Spec, proved Phase,
+	verify func(context.Context, ForkRef) (*sessionview.Receipt, error),
+) (result Progress, err error) {
+	if c.Host == nil || c.Worker == nil || verify == nil || proved != InputProved && proved != ForkProved {
 		return Progress{}, ErrHeld
 	}
 	if err := c.admission(ctx, spec); err != nil {
@@ -350,7 +403,7 @@ func (c *Controller) PublishReady(ctx context.Context, spec Spec, verify VerifyI
 	if err != nil {
 		return Progress{}, err
 	}
-	if record.Phase != LeadProved && record.Phase != InputProved {
+	if record.Phase != LeadProved && record.Phase != proved {
 		return Progress{}, ErrHeld
 	}
 	snapshot, err := c.bindingSnapshot(ctx, spec, record)
@@ -375,18 +428,15 @@ func (c *Controller) PublishReady(ctx context.Context, spec Spec, verify VerifyI
 		if err := c.admission(ctx, spec); err != nil {
 			return Progress{}, err
 		}
-		ref := InitialInputRef{OperationID: spec.InitialOperationID, Owner: owner, Conversation: agentbackend.ConversationRef{
+		ref := ForkRef{OperationID: spec.InitialOperationID, Owner: owner, Seed: spec.Worker.Fork, Conversation: agentbackend.ConversationRef{
 			Session: spec.sessionRef(), Backend: snajpagent, Member: "lead", Incarnation: spec.LeadIncarnation, NativeID: owner.SessionID,
 		}}
 		proof, err := verify(ctx, ref)
 		if err != nil {
-			return Progress{}, fmt.Errorf("%w: initial input admission: %w", ErrHeld, err)
-		}
-		if !inputMatches(proof, spec.InitialOperationID) {
-			return Progress{}, fmt.Errorf("%w: exact committed initial input unproved", ErrHeld)
+			return Progress{}, err
 		}
 		if err := c.checkpoint(record, func(next *continuation) {
-			next.Phase, next.Input = InputProved, &proof
+			next.Phase, next.Input = proved, proof
 		}); err != nil {
 			return Progress{}, err
 		}
@@ -651,13 +701,13 @@ func readyBinding(spec Spec, owner ownerlaunch.Owner) session.BackendBinding {
 }
 
 func (r continuation) checkBinding(binding session.BackendBinding) error {
-	if r.Phase != InputProved && reflect.DeepEqual(binding, r.Spec.reservation()) {
+	if r.Phase != InputProved && r.Phase != ForkProved && reflect.DeepEqual(binding, r.Spec.reservation()) {
 		return nil
 	}
 	if r.Owner != nil && reflect.DeepEqual(binding, boundLead(r.Spec, *r.Owner)) {
 		return nil
 	}
-	if r.Phase == InputProved && reflect.DeepEqual(binding, readyBinding(r.Spec, *r.Owner)) {
+	if (r.Phase == InputProved || r.Phase == ForkProved) && reflect.DeepEqual(binding, readyBinding(r.Spec, *r.Owner)) {
 		return nil
 	}
 	return ErrConflict

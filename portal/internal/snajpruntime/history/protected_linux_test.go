@@ -259,6 +259,74 @@ func TestProtectedDirectPageDecoding(t *testing.T) {
 	}
 }
 
+func TestProtectedSnapshotKeepsExactPairAndDigest(t *testing.T) {
+	session := testView().Conversation.NativeID
+	req := protectedRequest{
+		Watermark: helperWatermark{Sequence: 20, End: 2400, SHA256: strings.Repeat("d", 64)},
+		Instance:  protectedInstance, First: 1, Last: 20,
+		Initial:   protectedInitial{Sequence: 2, ID: protectedInitialID},
+		Directory: protectedFileID{Device: "1", Inode: "2"},
+		Journal:   protectedFileID{Device: "1", Inode: "3"}, Snapshot: 1,
+	}
+	requestBody, err := json.Marshal(req)
+	requestFields := readProtectedObject(requestBody, 8)
+	var snapshot uint8
+	if err != nil || len(requestBody)+1 > helperRequestBytes || len(requestFields) != 8 ||
+		!requestFields.read("snapshot", &snapshot) || snapshot != 1 || requestFields["direct"] != nil {
+		t.Fatalf("snapshot request = %s, %v", requestBody, err)
+	}
+	proof := map[string]any{"policy": 1, "instance": req.Instance, "turn": protectedTurn, "response": protectedResponse,
+		"terminal": helperWatermark{Sequence: 7, End: 700, SHA256: strings.Repeat("a", 64)},
+		"receipt":  helperWatermark{Sequence: 8, End: 800, SHA256: strings.Repeat("b", 64)}}
+	rows := []map[string]string{
+		{"id": "event/2/input_received", "role": "user", "text": "exact user"},
+		{"id": protectedResponse + "/0", "role": "assistant", "text": "exact assistant"},
+	}
+	reply := map[string]any{"type": "protected_snapshot", "session": session, "watermark": req.Watermark,
+		"first": req.First, "last": req.Last, "initial": req.Initial, "directory": req.Directory,
+		"journal": req.Journal, "proof": proof, "rows": rows}
+	decoded, err := decodeProtectedPage(protectedTestFields(t, reply), session, req)
+	if err != nil || len(decoded) != 2 || decoded[0].Text != "exact user" || decoded[1].Text != "exact assistant" {
+		t.Fatalf("snapshot rows = %+v, %v", decoded, err)
+	}
+	if got := ForkSnapshotSHA256(decoded[0].Text, decoded[1].Text); got != "66df70b8d73c880da0383847a9087af728516b86ec9cbc28742ad72f0e34b56c" {
+		t.Fatalf("snapshot digest = %s", got)
+	}
+	for name, change := range map[string]func(map[string]any){
+		"wrong kind":    func(v map[string]any) { v["type"] = "protected_initial_page" },
+		"snapshot echo": func(v map[string]any) { v["snapshot"] = 1 },
+		"wrong proof": func(v map[string]any) {
+			v["proof"].(map[string]any)["instance"] = protectedInitialID
+		},
+		"empty user": func(v map[string]any) { v["rows"].([]map[string]string)[0]["text"] = "" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			clone, err := json.Marshal(reply)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var changed map[string]any
+			if err := json.Unmarshal(clone, &changed); err != nil {
+				t.Fatal(err)
+			}
+			// Restore typed nested fixtures for the compact mutators above.
+			var typedRows []map[string]string
+			rowsRaw, _ := json.Marshal(changed["rows"])
+			_ = json.Unmarshal(rowsRaw, &typedRows)
+			changed["rows"] = typedRows
+			var typedProof map[string]any
+			proofRaw, _ := json.Marshal(changed["proof"])
+			_ = json.Unmarshal(proofRaw, &typedProof)
+			changed["proof"] = typedProof
+			change(changed)
+			got, err := decodeProtectedPage(protectedTestFields(t, changed), session, req)
+			if !errors.Is(err, ErrSourceLost) || len(got) != 0 {
+				t.Fatalf("invalid snapshot disclosed rows: %+v, %v", got, err)
+			}
+		})
+	}
+}
+
 func protectedTestFields(t *testing.T, reply map[string]any) helperFields {
 	t.Helper()
 	data, err := json.Marshal(reply)

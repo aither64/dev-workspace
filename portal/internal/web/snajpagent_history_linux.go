@@ -112,6 +112,7 @@ func snajpagentHistoryServices(config Config) *SnajpagentHistoryServices {
 		protected.admitStopRecovery = admit(installed.CheckStopRecovery)
 		if installed.GatewayTurns == GatewayTurnsWrite {
 			protected.admitStop = admit(installed.CheckStop)
+			protected.admitForkTransfer = admit(installed.CheckForkTransfer)
 			check := installed.CheckAuthority
 			if check == nil || gateway == "" {
 				return nil
@@ -516,6 +517,7 @@ type snajpagentProtectedHistoryServices struct {
 	admitSend            func(context.Context, SnajpagentReceiptScope, sessionlaunch.LeadCustody, snajpagentFrontierSelection) error
 	admitStop            func(context.Context, SnajpagentReceiptScope, sessionlaunch.LeadCustody, snajpagentFrontierSelection) error
 	admitStopRecovery    func(context.Context, SnajpagentReceiptScope, sessionlaunch.LeadCustody, snajpagentFrontierSelection) error
+	admitForkTransfer    func(context.Context, SnajpagentReceiptScope, sessionlaunch.LeadCustody, snajpagentFrontierSelection) error
 	direct               *snajpagentDirectNative
 	// selectedDirectBound is set only when the caller has independently
 	// proved the immutable selectable launch binding. An observed native
@@ -530,6 +532,7 @@ type snajpagentProtectedSourceRequest struct {
 	policyRevision, initialID  string
 	initialSequence            uint64
 	paging                     bool
+	fork                       *history.ForkPageOrigin
 }
 
 type snajpagentPinnedHistory struct {
@@ -556,6 +559,20 @@ func openSnajpagentProtectedSource(ctx context.Context, pool *history.HelperPool
 		InitialSequence: request.initialSequence, InitialID: request.initialID,
 	}
 	open := pool.ProtectedSource
+	if request.fork != nil {
+		forkAdmission := history.ForkProtectedAdmission{
+			Conversation: request.ref, Pin: pin, PolicyRevision: request.policyRevision,
+		}
+		source, err := pool.ProtectedForkPagingSource(forkAdmission, *request.fork)
+		if err != nil {
+			pin.Close()
+			return snajpagentPinnedHistory{}, err
+		}
+		return snajpagentPinnedHistory{
+			source: source, bound: history.Watermark{Sequence: snapshot.Sequence, End: snapshot.End, SHA256: snapshot.SHA256},
+			snapshot: snapshot, recheck: pin.Recheck, observe: pin.RecheckState, close: pin.Close,
+		}, nil
+	}
 	if request.paging {
 		open = pool.ProtectedPagingSource
 	}
@@ -940,10 +957,12 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 	}
 	s.render(transport, "session", pageData{
 		ProtectedLead: true, ProtectedPaging: s.snajpagentProtectedPaging(), ProtectedDirectKey: directKey,
-		ProtectedSend:      directKey != "" && runtime.services.protected.admitSend != nil,
-		ProtectedResources: grant.resources != nil && lead.custody.Spec.Worker.ManagedNewV1 != "",
-		GoalReadSupported:  true,
-		MaxMessageBytes:    session.MaxMessageBytes, SessionBackend: string(snajpagentNewBackend), ConversationScope: grant.scope,
+		ProtectedSend:        directKey != "" && runtime.services.protected.admitSend != nil,
+		ProtectedResources:   grant.resources != nil && lead.custody.Spec.Worker.ManagedNewV1 != "",
+		GoalReadSupported:    true,
+		ForkAvailable:        runtime.services.protected.admitForkTransfer != nil,
+		ForkInheritsSettings: runtime.services.protected.admitForkTransfer != nil,
+		MaxMessageBytes:      session.MaxMessageBytes, SessionBackend: string(snajpagentNewBackend), ConversationScope: grant.scope,
 		Session: &session.Summary{Manifest: session.Manifest{Slug: slug, Sensitive: lead.audience.sensitive}},
 	})
 	transport.finish()
@@ -1416,8 +1435,10 @@ type snajpagentHistoryLead struct {
 	audience        snajpagentHistoryAudience
 	binding         session.BackendBinding
 	custody         sessionlaunch.LeadCustody
+	receipt         snajpagentCreationReceipt
 	selection       snajpagentFrontierSelection
 	selectionLaunch *primaryselection.SelectionLaunch
+	fork            *history.ForkPageOrigin
 	automaticGoal   bool
 	runtimeLock     *os.File
 	admit           SnajpagentReceiptAdmit
@@ -1581,7 +1602,8 @@ func (s *Server) openProtectedHistoryLeadLocked(ctx context.Context, scope Snajp
 		return nil, sessionlaunch.ErrHeld
 	}
 	_ = retained.directory.Close()
-	if retained.receipt.Request.InitialInput.Text == "" || len(retained.receipt.Request.InitialInput.AttachmentIDs) != 0 {
+	forkRequest := retained.receipt.Request.Fork
+	if forkRequest == nil && (retained.receipt.Request.InitialInput.Text == "" || len(retained.receipt.Request.InitialInput.AttachmentIDs) != 0) {
 		return nil, sessionlaunch.ErrHeld
 	}
 	admission.ExpectedReceiptSHA256 = retained.facts.ReceiptSHA256
@@ -1603,6 +1625,7 @@ func (s *Server) openProtectedHistoryLeadLocked(ctx context.Context, scope Snajp
 		return nil, sessionlaunch.ErrHeld
 	}
 	lead.custody = custody
+	lead.receipt = retained.receipt
 	policyRevision := "protected-initial-v2"
 	if s.snajpagentProtectedPaging() {
 		request := retained.receipt.Request
@@ -1613,6 +1636,15 @@ func (s *Server) openProtectedHistoryLeadLocked(ctx context.Context, scope Snajp
 			Selectable: s.snajpagentHistory.services.protected.selectedDirectBound,
 		}
 		policyRevision = "protected-pairs-v1"
+		if forkRequest != nil {
+			lead.fork = &history.ForkPageOrigin{
+				Source: forkRequest.Seed.Source,
+				Watermark: history.Watermark{Sequence: forkRequest.Seed.Watermark.Sequence, End: forkRequest.Seed.Watermark.End,
+					SHA256: forkRequest.Seed.Watermark.SHA256},
+				Operation: forkRequest.Seed.Operation, SnapshotSHA256: forkRequest.SnapshotSHA256,
+			}
+			policyRevision = "protected-fork-v1"
+		}
 	}
 	lead.audience = snajpagentHistoryAudience{
 		receipt: scope, sensitive: retained.facts.Sensitive, receiptSHA256: retained.facts.ReceiptSHA256,
@@ -1705,7 +1737,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		dotdir: filepath.Join(instance, "members", "lead", "dotdir"), executable: filepath.Join(s.config.PackageRoot, "bin", "snajpagent"),
 		cgroup: group, owner: custody.Owner, ref: ref, policyRevision: grant.policyRevision,
 		initialID: custody.Input.RequestID, initialSequence: custody.Input.Sequence,
-		paging: paging,
+		paging: paging, fork: lead.fork,
 	})
 	unpin = pinned.close
 	if err != nil || pinned.source == nil || pinned.close == nil || pinned.recheck == nil {

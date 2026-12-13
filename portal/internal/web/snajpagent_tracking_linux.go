@@ -11,8 +11,10 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 )
 
 type snajpagentTrackingLocks struct {
@@ -37,6 +39,39 @@ func (s *Server) finishSnajpagentNewTracking(ctx context.Context, controller *se
 	}
 	ref := snajpagentRetainedInitialInputRef(progress, receipt)
 	if err := controller.Admit(ctx, ref.Conversation.Session, receipt.ReceiptID); err != nil {
+		return progress, err
+	}
+	summary, err := session.FindSnajpagentTracking(receipt.Workspace, receipt.Request.Slug)
+	if err == nil && matchesSnajpagentTracking(summary, receipt, "ready") {
+		return progress, nil
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return progress, err
+	}
+	if err == nil && !matchesSnajpagentTracking(summary, receipt, "prepare") {
+		return progress, sessionlaunch.ErrConflict
+	}
+	return progress, s.writeSnajpagentTracking(ctx, receipt, "ready", locks)
+}
+
+func (s *Server) finishSnajpagentForkTracking(ctx context.Context, controller *sessionlaunch.Controller,
+	receipt snajpagentCreationReceipt, spec sessionlaunch.Spec, progress sessionlaunch.Progress, cause error,
+	locks snajpagentTrackingLocks,
+) (sessionlaunch.Progress, error) {
+	if cause != nil || locks.transition == nil {
+		return progress, cause
+	}
+	progress, err := controller.Inspect(spec)
+	if err != nil {
+		return progress, err
+	}
+	request := receipt.Request.Fork
+	if request == nil || progress.Phase != sessionlaunch.Ready || progress.Binding.Revision != 3 ||
+		progress.Lead.SessionID != request.Seed.Child || progress.Input != (sessionview.Receipt{}) {
+		return progress, sessionlaunch.ErrHeld
+	}
+	ref := agentbackend.SessionRef{Workspace: receipt.Workspace, Slug: receipt.Request.Slug, Incarnation: receipt.Snajpagent.SessionIncarnation}
+	if err := controller.Admit(ctx, ref, receipt.ReceiptID); err != nil {
 		return progress, err
 	}
 	summary, err := session.FindSnajpagentTracking(receipt.Workspace, receipt.Request.Slug)
@@ -123,9 +158,14 @@ func matchesSnajpagentTracking(summary *session.Summary, receipt snajpagentCreat
 	if phase == "ready" {
 		want = "ready"
 	}
+	request := receipt.Request
+	forkedFrom, goalSHA, initialSent := "", planDigest(request.InitialInput.Text), phase == "ready"
+	if request.Fork != nil {
+		forkedFrom, goalSHA, initialSent = request.Fork.SourceSlug, "", false
+	}
 	return !summary.Archived && summary.Root == "work" && summary.Workspace == receipt.Workspace && summary.Lifecycle == "active" &&
-		summary.ForkedFrom == "" && summary.Sensitive == receipt.Request.Sensitive && summary.Backend != nil &&
+		summary.ForkedFrom == forkedFrom && summary.Sensitive == request.Sensitive && summary.Backend != nil &&
 		summary.Backend.SessionIncarnation == receipt.Snajpagent.SessionIncarnation &&
-		summary.Creation.State == want && summary.Creation.GoalSHA256 == planDigest(receipt.Request.InitialInput.Text) &&
-		summary.Creation.InitialGoalSent == (phase == "ready")
+		summary.Creation.State == want && summary.Creation.GoalSHA256 == goalSHA &&
+		summary.Creation.InitialGoalSent == initialSent
 }

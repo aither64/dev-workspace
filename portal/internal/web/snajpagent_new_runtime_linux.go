@@ -16,6 +16,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
@@ -49,6 +50,7 @@ type snajpagentNewRuntime struct {
 	// helper and verifies the native process and socket from the retained owner.
 	host        snajpagentNewHost
 	verifyOwner func(context.Context, string, string, ownerlaunch.Owner) error
+	verifyFork  sessionlaunch.VerifyFork
 
 	// The operation worker carries the grant returned by first acceptance.
 	// A continuation reopened after process loss supplies no grant.
@@ -65,8 +67,12 @@ type snajpagentNewRuntime struct {
 	// the worker's transition lock. The opener must pass the gate through
 	// unchanged so cancellation or withdrawal cannot veto SQLite cleanup.
 	openProvisionedDelivery func(context.Context, inputdelivery.Gate) (snajpagentDeliveryStore, error)
-	accepted                *sessionPreparation
-	discovery               *snajpagentWorkerDiscovery
+	// A Fork supplies a source-aware destination lock owner. The callback
+	// keeps both runtime locks and the source Team/conversation exclusion
+	// through the child issue and checked store close.
+	withDestinationLocks func(context.Context, *os.File, snajpagentCreationReceipt, func(*session.RuntimeLock, *session.RuntimeLock) error) error
+	accepted             *sessionPreparation
+	discovery            *snajpagentWorkerDiscovery
 }
 
 var errSnajpagentWorkerNeedsDiscovery = errors.New("accepted New requires model discovery")
@@ -147,7 +153,7 @@ func (s *Server) continueSnajpagentNew(ctx context.Context, receipt snajpagentCr
 		return ownerlaunch.ConnectView(ctx, dotdir, executable, ref.Owner, cgroup)
 	}
 	run := func() (sessionlaunch.Progress, error) {
-		return s.withSnajpagentCreationControllerLocks(ctx, receipt, spec, host, host, func(ctx context.Context, controller *sessionlaunch.Controller, locks snajpagentTrackingLocks) (sessionlaunch.Progress, error) {
+		return s.withSnajpagentCreationControllerLocksUsing(ctx, receipt, spec, host, host, runtime.withDestinationLocks, func(ctx context.Context, controller *sessionlaunch.Controller, locks snajpagentTrackingLocks) (sessionlaunch.Progress, error) {
 			transition := locks.transition
 			controller.RequireInstalledStartAdmission = runtime.installedWeb
 			if runtime.retainedPolicy != nil {
@@ -223,20 +229,26 @@ func newSnajpagentLaunchSpec(receipt snajpagentCreationReceipt, runtime snajpage
 			ID: ids.WorkerRequestID, Member: "lead", Action: supervisor.WorkerStart,
 			WorkingDirectory: filepath.Join(receipt.Workspace, "work", request.Slug), Name: request.Slug, ConfigDigest: ids.ConfigDigest,
 		},
-		ReceiptID: receipt.ReceiptID, LeadIncarnation: ids.LeadIncarnation, InitialOperationID: request.InitialInput.OperationID,
+		ReceiptID: receipt.ReceiptID, LeadIncarnation: ids.LeadIncarnation, InitialOperationID: receipt.operationID(),
 		InstanceDirectory: instance, PackageRoot: filepath.Join(instance, "requests", ids.HostRequestID, "package-root"),
 		WorkspaceUID: uint32(os.Geteuid()),
 	}
-	if runtime.installedWeb || runtime.gatewayTurns != "" {
-		spec.Worker.ManagedNewV1 = planDigest(request.InitialInput.OperationID + request.InitialInput.WireSHA256)
+	if request.Fork != nil {
+		spec.Worker.Fork = request.Fork.Seed
 	}
-	spec.Worker.AllowPrimarySelection = runtime.SelectionMenu != nil
+	if runtime.installedWeb || runtime.gatewayTurns != "" || request.Fork != nil {
+		spec.Worker.ManagedNewV1, _ = receipt.managedCommitment()
+	}
+	spec.Worker.AllowPrimarySelection = request.Fork == nil && runtime.SelectionMenu != nil
 	return spec
 }
 
 func (s *Server) runSnajpagentNewLocked(ctx context.Context, controller *sessionlaunch.Controller, receipt snajpagentCreationReceipt, spec sessionlaunch.Spec, runtime snajpagentNewRuntime, dotdir string, endpoint snajpagentInitialInputEndpoint, locks snajpagentTrackingLocks, receiptSHA string, transition *os.File) (_ sessionlaunch.Progress, resultErr error) {
 	if profile, err := filepath.EvalSymlinks(s.config.HostProfile); err != nil || profile != runtime.AppStorePath {
 		return sessionlaunch.Progress{}, sessionlaunch.ErrHeld
+	}
+	if receipt.Request.Fork != nil {
+		return s.runSnajpagentForkLocked(ctx, controller, receipt, spec, runtime, dotdir, locks, receiptSHA, transition)
 	}
 	progress, missing, issuance, err := s.inspectSnajpagentNewInput(controller, spec, receipt)
 	if err != nil {
@@ -421,6 +433,122 @@ func (s *Server) runSnajpagentNewLocked(ctx context.Context, controller *session
 	}
 	progress, err = reconcileSnajpagentInitialInputLocked(ctx, controller, receipt, spec, progress, issued, endpoint)
 	return s.finishSnajpagentNewTracking(ctx, controller, receipt, spec, progress, err, locks)
+}
+
+func (s *Server) runSnajpagentForkLocked(ctx context.Context, controller *sessionlaunch.Controller,
+	receipt snajpagentCreationReceipt, spec sessionlaunch.Spec, runtime snajpagentNewRuntime, dotdir string,
+	locks snajpagentTrackingLocks, receiptSHA string, transition *os.File,
+) (progress sessionlaunch.Progress, resultErr error) {
+	request := receipt.Request.Fork
+	if request == nil || runtime.SelectionMenu != nil || runtime.gatewayTurns != GatewayTurnsWrite ||
+		runtime.openProvisionedDelivery == nil || transition == nil || runtime.PackageRoot == nil {
+		return progress, sessionlaunch.ErrHeld
+	}
+	progress, missing, err := inspectSnajpagentNewProgress(controller, spec)
+	if err != nil {
+		return progress, err
+	}
+	if progress.Phase == sessionlaunch.Ready {
+		return s.finishSnajpagentForkTracking(ctx, controller, receipt, spec, progress, nil, locks)
+	}
+	if err := s.requireSnajpagentUnissuedWorker(receipt, progress); err != nil {
+		return progress, err
+	}
+	action := s.snajpagentActionController(controller, receipt, runtime.managedPolicy)
+	ref := agentbackend.SessionRef{Workspace: receipt.Workspace, Slug: receipt.Request.Slug, Incarnation: receipt.Snajpagent.SessionIncarnation}
+	admit := func() error { return action.Admit(ctx, ref, receipt.ReceiptID) }
+	if err := admit(); err != nil {
+		return progress, err
+	}
+	if err := s.checkSnajpagentNewDelivery(ctx, transition, runtime, func(context.Context) error { return admit() }); err != nil {
+		return progress, err
+	}
+	config, err := snajpagentAcceptedProvider(runtime.Provider, receipt, nil)
+	if err != nil {
+		return progress, err
+	}
+	create := missing && runtime.provision.claim(s, receiptSHA)
+	if missing && !create {
+		return progress, sessionlaunch.ErrHeld
+	}
+	if !create {
+		if err := provisionSnajpagentNew(ctx, runtime, spec, dotdir, config, false, nil); err != nil {
+			return progress, fmt.Errorf("%w: retained Fork provisioning unproved: %w", sessionlaunch.ErrHeld, err)
+		}
+	}
+	if err := admit(); err != nil {
+		return progress, err
+	}
+	if locks.transition != nil {
+		if err := s.writeSnajpagentTracking(ctx, receipt, "prepare", locks); err != nil {
+			return progress, err
+		}
+	}
+	if err := checkSnajpagentNewPaths(spec); err != nil {
+		return progress, err
+	}
+	if create {
+		if err := admit(); err != nil {
+			return progress, err
+		}
+		if err := provisionSnajpagentNew(ctx, runtime, spec, dotdir, config, true, admit); err != nil {
+			return progress, err
+		}
+	}
+	progress, err = action.Continue(ctx, spec)
+	if err != nil {
+		return progress, err
+	}
+	verify := runtime.verifyFork
+	if verify == nil {
+		verify = func(ctx context.Context, fork sessionlaunch.ForkRef) error {
+			return verifySnajpagentForkChild(ctx, spec, progress, fork, *request, dotdir)
+		}
+	}
+	progress, err = action.PublishForkReady(ctx, spec, verify)
+	return s.finishSnajpagentForkTracking(ctx, controller, receipt, spec, progress, err, locks)
+}
+
+func verifySnajpagentForkChild(ctx context.Context, spec sessionlaunch.Spec, progress sessionlaunch.Progress,
+	ref sessionlaunch.ForkRef, request snajpagentForkRequest, dotdir string,
+) error {
+	if ref.OperationID != request.Seed.Operation || ref.Seed != request.Seed || ref.Owner != progress.Lead ||
+		ref.Conversation.NativeID != request.Seed.Child || progress.Observed.ControlGroup == "" {
+		return sessionlaunch.ErrHeld
+	}
+	pin, err := ownerlaunch.PinJournal(ctx, dotdir, filepath.Join(spec.Descriptor.AppStorePath, "bin", "snajpagent"),
+		ref.Owner, progress.Observed.ControlGroup)
+	if err != nil {
+		return err
+	}
+	defer pin.Close()
+	snapshot, err := pin.Snapshot()
+	if err != nil {
+		return err
+	}
+	bound := history.Watermark{Sequence: snapshot.Sequence, End: snapshot.End, SHA256: snapshot.SHA256}
+	pool := history.NewHelperPool()
+	defer pool.Close()
+	source, err := pool.ProtectedForkPagingSource(history.ForkProtectedAdmission{
+		Conversation: ref.Conversation, Pin: pin, PolicyRevision: "protected-fork-v1",
+	}, history.ForkPageOrigin{
+		Source: request.Seed.Source, Watermark: history.Watermark{
+			Sequence: request.Seed.Watermark.Sequence, End: request.Seed.Watermark.End, SHA256: request.Seed.Watermark.SHA256,
+		}, Operation: request.Seed.Operation, SnapshotSHA256: request.SnapshotSHA256,
+	})
+	if err != nil {
+		return err
+	}
+	page, err := source.ReadHistoryPage(ctx, history.PageRequest{
+		Target: ref.Conversation, Watermark: bound, Before: bound.Sequence + 1,
+	})
+	if err != nil || page.Target != ref.Conversation || page.Watermark != bound || page.More || page.NextBefore != 0 ||
+		len(page.Rows) != 2 || page.Rows[0].Role != "user" || page.Rows[0].Text != request.Seed.User ||
+		page.Rows[1].Role != "assistant" || page.Rows[1].Text != request.Seed.Assistant ||
+		page.Rows[0].TurnID == "" || page.Rows[0].TurnID != page.Rows[1].TurnID {
+		return errors.Join(sessionlaunch.ErrHeld, err)
+	}
+	return ctx.Err()
 }
 
 func (s *Server) openSnajpagentNewDelivery(ctx context.Context, transition *os.File, runtime snajpagentNewRuntime) (snajpagentDeliveryStore, error) {

@@ -1816,6 +1816,12 @@
           body: JSON.stringify({message: attempt.message, clientUserMessageId: attempt.id, retry}),
         });
       }} : {}),
+      fork(name, creationDate, sensitive = false, browserNotificationsEnabled = true) {
+        return request(`/api/sessions/${encodeURIComponent(slug)}/fork`, {
+          method: "POST", body: JSON.stringify({name, creationDate, browserNotificationsEnabled, ...(sensitive ? {sensitive: true} : {})}),
+          headers: {"X-Workspace-Conversation-Scope": scope},
+        });
+      },
       thread() { throw unavailable(); },
     };
   };
@@ -2065,6 +2071,25 @@
       entries.textContent = "Conversation backend is unavailable.";
       return;
     }
+    const forkDialog = page.getElementById("fork-dialog");
+    const forkForm = page.getElementById("fork-form");
+    page.getElementById("fork-open")?.addEventListener("click", () => forkDialog?.showModal());
+    forkDialog?.querySelector("[data-dialog-close]")?.addEventListener("click", () => forkDialog.close());
+    forkForm?.addEventListener("submit", async event => {
+      event.preventDefault();
+      const controls = Array.from(forkForm.querySelectorAll("button, input, select"));
+      controls.forEach(control => { control.disabled = true; });
+      const progress = timedProgress(page.getElementById("fork-progress"), "Creating fork");
+      try {
+        const result = await client.fork(forkForm.elements.name.value, forkForm.elements.creationDate.value,
+          Boolean(forkForm.elements.sensitive?.checked), forkForm.elements.browserNotificationsEnabled?.checked !== false);
+        progress.stop();
+        browser.location.assign(result.url);
+      } catch (error) {
+        progress.fail(error.message);
+        controls.forEach(control => { control.disabled = false; });
+      }
+    });
     const history = assets.createTranscriptHistory();
     const reads = createReadScope();
     const controls = page.getElementById("history-controls");

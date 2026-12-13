@@ -12,6 +12,10 @@ import (
 
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 )
 
 func snajpagentNewFixture() snajpagentCreationReceipt {
@@ -35,6 +39,91 @@ func snajpagentNewFixture() snajpagentCreationReceipt {
 			HostInstanceID: "11111111-1111-4111-8111-111111111111", HostRequestID: "22222222-2222-4222-8222-222222222222",
 			WorkerRequestID: "33333333-3333-4333-8333-333333333333", ConfigDigest: strings.Repeat("f", 64),
 		},
+	}
+}
+
+func snajpagentForkFixture() snajpagentCreationReceipt {
+	receipt := snajpagentNewFixture()
+	seed := ownerlaunch.ForkSeed{
+		Child: strings.Repeat("1", 32), Source: strings.Repeat("2", 32),
+		Watermark: ownerlaunch.ForkWatermark{Sequence: 42, End: 8192, SHA256: strings.Repeat("3", 64)},
+		Operation: strings.Repeat("4", 32), User: "inherited user", Assistant: "inherited assistant",
+	}
+	receipt.Schema = snajpagentForkReceiptSchema
+	receipt.Request = snajpagentNewRequest{
+		Kind: "fork", Backend: snajpagentNewBackend, Slug: "2026-12-11-fork", Sensitive: true,
+		HostProvider: "fixture-gateway", Profile: "codex-lb", Model: "gpt-6", Effort: "high",
+		Fork: &snajpagentForkRequest{
+			SourceSlug: "2026-12-11-source", SourceReceiptID: strings.Repeat("5", 64),
+			SourceDeletionHistorySHA256: strings.Repeat("6", 64), SourceSessionIncarnation: strings.Repeat("7", 64),
+			SourceLeadIncarnation: strings.Repeat("8", 64), SourceConfigDigest: strings.Repeat("9", 64),
+			SourceOwner: ownerlaunch.Owner{SessionID: seed.Source, InstanceID: strings.Repeat("a", 32), PID: 123,
+				StartTicks: 456, BootID: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"},
+			SnapshotSHA256: history.ForkSnapshotSHA256(seed.User, seed.Assistant), Seed: seed,
+		},
+	}
+	return receipt
+}
+
+func TestSnajpagentForkReceiptRoundTripHasNoInitialInput(t *testing.T) {
+	receipt := snajpagentForkFixture()
+	data, err := receipt.encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(data, []byte("initialInput")) || bytes.Contains(data, []byte("preparationId")) {
+		t.Fatalf("Fork receipt retained New input fields: %s", data)
+	}
+	decoded, err := decodeSnajpagentCreationReceipt(data, receipt.WorkspaceName, receipt.Workspace, receipt.Request.Slug)
+	if err != nil || !reflect.DeepEqual(decoded, receipt) || !receipt.sameRequest(decoded) {
+		t.Fatalf("Fork receipt round trip = %+v, %v", decoded, err)
+	}
+	for _, mutate := range []func(*snajpagentCreationReceipt){
+		func(r *snajpagentCreationReceipt) { r.Request.Fork.Seed.Assistant = "changed" },
+		func(r *snajpagentCreationReceipt) { r.Request.Fork.SourceOwner.InstanceID = "" },
+		func(r *snajpagentCreationReceipt) { r.Request.Fork.SourceDeletionHistorySHA256 = "" },
+		func(r *snajpagentCreationReceipt) { r.Request.AutomaticGoal = true },
+		func(r *snajpagentCreationReceipt) { r.Schema = snajpagentNewReceiptSchema },
+	} {
+		changed := snajpagentForkFixture()
+		mutate(&changed)
+		if _, err := changed.encode(); err == nil {
+			t.Fatal("invalid Fork receipt encoded")
+		}
+	}
+}
+
+func TestSnajpagentForkIntentReopensOnlyExactSource(t *testing.T) {
+	prior := snajpagentForkFixture()
+	fork := prior.Request.Fork
+	source := snajpagentForkSource{
+		scope: SnajpagentReceiptScope{Slug: fork.SourceSlug}, receipt: snajpagentCreationReceipt{
+			ReceiptID: fork.SourceReceiptID, DeletionHistorySHA256: fork.SourceDeletionHistorySHA256,
+			Snajpagent: snajpagentCreationIdentity{SessionIncarnation: fork.SourceSessionIncarnation,
+				LeadIncarnation: fork.SourceLeadIncarnation},
+		},
+		custody: sessionlaunch.LeadCustody{Owner: fork.SourceOwner,
+			Spec: sessionlaunch.Spec{Worker: supervisor.WorkerRequest{ConfigDigest: fork.SourceConfigDigest}}},
+		snapshot: history.ForkSnapshot{
+			Conversation: agentbackend.ConversationRef{NativeID: fork.Seed.Source},
+			Watermark: history.Watermark{Sequence: fork.Seed.Watermark.Sequence, End: fork.Seed.Watermark.End,
+				SHA256: fork.Seed.Watermark.SHA256},
+			User: fork.Seed.User, Assistant: fork.Seed.Assistant, SHA256: fork.SnapshotSHA256,
+		},
+	}
+	candidate := prior
+	candidate.ReceiptID = strings.Repeat("c", 64)
+	candidate.Snajpagent.SessionIncarnation = strings.Repeat("d", 64)
+	candidate.Request.Fork = new(snajpagentForkRequest)
+	*candidate.Request.Fork = *fork
+	candidate.Request.Fork.Seed.Child = strings.Repeat("e", 32)
+	candidate.Request.Fork.Seed.Operation = strings.Repeat("f", 32)
+	if !sameSnajpagentForkIntent(prior, candidate, source) {
+		t.Fatal("exact passive retry did not retain the first Fork operation")
+	}
+	source.snapshot.SHA256 = strings.Repeat("0", 64)
+	if sameSnajpagentForkIntent(prior, candidate, source) {
+		t.Fatal("changed source snapshot reopened the retained Fork")
 	}
 }
 

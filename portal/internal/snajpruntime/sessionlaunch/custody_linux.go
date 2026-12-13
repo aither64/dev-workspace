@@ -113,7 +113,7 @@ func (c *Controller) openLead(ctx context.Context, accepted CreationRef, expecte
 	if err := record.validate(spec); err != nil {
 		return LeadCustody{}, err
 	}
-	if record.Phase != LeadProved && record.Phase != InputProved {
+	if record.Phase != LeadProved && record.Phase != InputProved && record.Phase != ForkProved {
 		return LeadCustody{}, ErrHeld
 	}
 	binding, err := c.retainedBinding(spec, record)

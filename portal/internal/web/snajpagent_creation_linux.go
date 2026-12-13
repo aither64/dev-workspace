@@ -123,6 +123,12 @@ func (s *Server) acceptSnajpagentCreationWithProvision(ctx context.Context, prep
 
 // Caller holds transition, preparation and both destination locks.
 func (s *Server) acceptSnajpagentReceiptLocked(ctx context.Context, transition *os.File, receipt snajpagentCreationReceipt, expected *sessionPreparation) (snajpagentCreationReceipt, *snajpagentProvisionGrant, error) {
+	return s.acceptSnajpagentReceiptLockedPolicy(ctx, transition, receipt, expected, nil)
+}
+
+func (s *Server) acceptSnajpagentReceiptLockedPolicy(ctx context.Context, transition *os.File, receipt snajpagentCreationReceipt,
+	expected *sessionPreparation, policy func(context.Context, snajpagentCreationReceipt) error,
+) (snajpagentCreationReceipt, *snajpagentProvisionGrant, error) {
 	var zero snajpagentCreationReceipt
 	slug := receipt.Request.Slug
 	readExisting := func() (snajpagentCreationReceipt, []byte, error) {
@@ -149,7 +155,7 @@ func (s *Server) acceptSnajpagentReceiptLocked(ctx context.Context, transition *
 	if (expected == nil && occupancy.State != creationFree) || (expected != nil && occupancy.State != creationSameReservation) {
 		return zero, nil, errPreparationOccupied
 	}
-	if err := s.requireSnajpagentFirstReceiptAdmission(ctx, transition, receipt, nil); err != nil {
+	if err := s.requireSnajpagentFirstReceiptAdmission(ctx, transition, receipt, policy); err != nil {
 		return zero, nil, err
 	}
 	if err := s.publishSnajpagentCreationReceipt(receipt); err != nil {
@@ -338,7 +344,7 @@ func (s *Server) requireSnajpagentCreationAdmission(ctx context.Context, transit
 func matchesSnajpagentSpec(receipt snajpagentCreationReceipt, spec sessionlaunch.Spec) bool {
 	identity, descriptor, worker := receipt.Snajpagent, spec.Descriptor, spec.Worker
 	return spec.ReceiptID == receipt.ReceiptID && spec.LeadIncarnation == identity.LeadIncarnation &&
-		spec.InitialOperationID == receipt.Request.InitialInput.OperationID &&
+		spec.InitialOperationID == receipt.operationID() &&
 		descriptor.Workspace == receipt.Workspace && descriptor.Slug == receipt.Request.Slug &&
 		descriptor.Incarnation == identity.SessionIncarnation && descriptor.InstanceID == identity.HostInstanceID &&
 		descriptor.RequestID == identity.HostRequestID && worker.ID == identity.WorkerRequestID &&
@@ -410,6 +416,14 @@ func (s *Server) withSnajpagentCreationController(ctx context.Context, expected 
 }
 
 func (s *Server) withSnajpagentCreationControllerLocks(ctx context.Context, expected snajpagentCreationReceipt, spec sessionlaunch.Spec, host sessionlaunch.Host, worker sessionlaunch.Worker, operation func(context.Context, *sessionlaunch.Controller, snajpagentTrackingLocks) (sessionlaunch.Progress, error)) (sessionlaunch.Progress, error) {
+	return s.withSnajpagentCreationControllerLocksUsing(ctx, expected, spec, host, worker, nil, operation)
+}
+
+func (s *Server) withSnajpagentCreationControllerLocksUsing(ctx context.Context, expected snajpagentCreationReceipt, spec sessionlaunch.Spec,
+	host sessionlaunch.Host, worker sessionlaunch.Worker,
+	withLocks func(context.Context, *os.File, snajpagentCreationReceipt, func(*session.RuntimeLock, *session.RuntimeLock) error) error,
+	operation func(context.Context, *sessionlaunch.Controller, snajpagentTrackingLocks) (sessionlaunch.Progress, error),
+) (sessionlaunch.Progress, error) {
 	var progress sessionlaunch.Progress
 	slug := expected.Request.Slug
 	if err := expected.validate(s.config.WorkspaceName, s.config.Workspace, slug); err != nil {
@@ -436,7 +450,10 @@ func (s *Server) withSnajpagentCreationControllerLocks(ctx context.Context, expe
 		return progress, err
 	}
 	defer unlock()
-	err = s.withSnajpagentDestinationLocks(ctx, transition, expected, func(creation, runtime *session.RuntimeLock) error {
+	if withLocks == nil {
+		withLocks = s.withSnajpagentDestinationLocks
+	}
+	err = withLocks(ctx, transition, expected, func(creation, runtime *session.RuntimeLock) error {
 		receipt, raw, err := s.readSnajpagentCreationReceipt(slug)
 		if err != nil {
 			return err

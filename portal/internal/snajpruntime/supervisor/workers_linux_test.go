@@ -163,6 +163,67 @@ func TestReadWorkerLaunchReconstructsExactSelectableRequest(t *testing.T) {
 	}
 }
 
+func TestManagedForkPersistsExactSeedBeforeSingleLaunch(t *testing.T) {
+	scope, request, directory := workerFixture(t)
+	scope.Executable = filepath.Join(scope.Host.Descriptor.AppStorePath, "bin", "snajpagent")
+	scope.managedNew = true
+	request.Fork = ownerlaunch.ForkSeed{
+		Child: strings.Repeat("1", 32), Source: strings.Repeat("2", 32),
+		Watermark: ownerlaunch.ForkWatermark{Sequence: 42, End: 8192, SHA256: strings.Repeat("a", 64)},
+		Operation: strings.Repeat("3", 32), User: "inherited user", Assistant: "inherited assistant",
+	}
+	var err error
+	request.ManagedNewV1, err = request.Fork.SHA256()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(directory, "requests"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ref, err := StageWorker(scope.InstanceDirectory, scope.Host, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := workerIdentity(scope)
+	starts := 0
+	receipt, err := launchWorker(t.Context(), scope, request, func(_ context.Context, native ownerlaunch.Request) (ownerlaunch.Owner, error) {
+		starts++
+		pending, inspectErr := InspectWorker(scope, "lead")
+		if inspectErr != nil || pending.State != WorkerPending || pending.RequestID != request.ID {
+			t.Fatalf("Fork effect preceded its durable issue: %+v, %v", pending, inspectErr)
+		}
+		if native.Fork != request.Fork || native.ManagedNewV1 != request.ManagedNewV1 ||
+			native.AllowPrimarySelection || native.SessionID != "" || native.Name != request.Name {
+			t.Fatalf("Fork launch projection = %+v", native)
+		}
+		return owner, nil
+	}, prohibitVerify(t))
+	if err != nil || receipt.State != WorkerReady || receipt.Owner != owner || starts != 1 {
+		t.Fatalf("Fork launch = %+v (%d effects), %v", receipt, starts, err)
+	}
+	if repeated, err := launchWorker(t.Context(), scope, request, func(context.Context, ownerlaunch.Request) (ownerlaunch.Owner, error) {
+		starts++
+		return owner, nil
+	}, prohibitVerify(t)); !errors.Is(err, ErrWorkerHeld) || repeated != receipt || starts != 1 {
+		t.Fatalf("Fork replay = %+v (%d effects), %v", repeated, starts, err)
+	}
+	projection, err := ReadWorkerLaunch(scope.InstanceDirectory, scope.Host, ref, owner, scope.Executable, scope.AuthDirectory)
+	if err != nil || projection.Request != request || projection.Native.Fork != request.Fork ||
+		projection.Native.ManagedNewV1 != request.ManagedNewV1 {
+		t.Fatalf("Fork launch projection = %+v, %v", projection, err)
+	}
+	changed := request
+	changed.Fork.Assistant = "different"
+	if _, err := launchWorker(t.Context(), scope, changed, nil, prohibitVerify(t)); !errors.Is(err, ErrIdentity) {
+		t.Fatalf("changed payload with stale digest = %v", err)
+	}
+	changed = request
+	changed.AllowPrimarySelection = true
+	if _, err := StageWorker(scope.InstanceDirectory, scope.Host, changed); !errors.Is(err, ErrIdentity) {
+		t.Fatalf("selectable Fork = %v", err)
+	}
+}
+
 func TestManagedResumeReplacesExactStoppedPredecessorOnce(t *testing.T) {
 	scope, request, directory := workerFixture(t)
 	scope.Executable = filepath.Join(scope.Host.Descriptor.AppStorePath, "bin", "snajpagent")

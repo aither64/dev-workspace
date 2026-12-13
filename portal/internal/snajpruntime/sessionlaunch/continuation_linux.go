@@ -38,9 +38,10 @@ func (r continuation) validate(spec Spec) error {
 	if (r.Schema != 1 && r.Schema != 2) || r.Spec != spec {
 		return ErrConflict
 	}
+	proved := r.Phase == InputProved || r.Phase == ForkProved
 	var requireHost, requireRunning, requireSupervisor, requireWorker, requireOwner bool
 	switch r.Phase {
-	case InputProved, LeadProved:
+	case InputProved, ForkProved, LeadProved:
 		requireOwner = true
 		fallthrough
 	case WorkerIssued:
@@ -61,7 +62,8 @@ func (r continuation) validate(spec Spec) error {
 	if (r.Host != nil) != requireHost || (r.Running != nil) != requireRunning ||
 		(r.Supervisor != nil) != requireSupervisor ||
 		(r.Worker != nil) != requireWorker || (r.Owner != nil) != requireOwner ||
-		(r.Input != nil) != (r.Phase == InputProved) {
+		(r.Input != nil) != (r.Phase == InputProved) ||
+		(proved && (r.Phase == ForkProved) != spec.isFork()) {
 		return ErrConflict
 	}
 	if (requireHost && !hostRefMatches(*r.Host, spec.Descriptor)) ||
