@@ -22,7 +22,6 @@ import (
 
 	"github.com/aither64/codex-web/codex"
 	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
-	"github.com/aither64/dev-workspace/portal/internal/monitoroperation"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 	"github.com/aither64/dev-workspace/portal/internal/turnretry"
@@ -368,70 +367,12 @@ func withProviderForkLocks(ctx context.Context, authority, stateRoot, workspace 
 // Only capture may turn this finite refusal into a waiting disposition. Once a
 // snapshot exists, the same refusal remains an error under ordinary recovery.
 type providerForkCaptureReadiness struct {
-	Reason    string
-	Cause     error
-	MonitorID string
+	Reason string
+	Cause  error
 }
 
 func (e *providerForkCaptureReadiness) Error() string { return "fork source readiness: " + e.Reason }
 func (e *providerForkCaptureReadiness) Unwrap() error { return e.Cause }
-
-type providerMonitorClient interface {
-	monitoroperation.LifecycleClient
-	HasActiveGoal(context.Context, string) (bool, error)
-}
-
-func requireProviderForkMonitors(ctx context.Context, store *monitoroperation.Store, client providerMonitorClient, slug, root string) error {
-	monitors := monitoroperation.Lifecycle{Store: store, Client: client}
-	monitorID := ""
-	blocked := func(err error) error {
-		return &providerForkCaptureReadiness{Reason: "monitor_unproved", Cause: err, MonitorID: monitorID}
-	}
-	inventory, err := monitors.Store.Inventory(ctx, slug, root)
-	if err != nil {
-		return blocked(err)
-	}
-	if len(inventory.Unresolved) > 0 {
-		if id := strings.SplitN(inventory.Unresolved[0], ":", 2)[0]; queueOperationID(id) || len(id) == 32 && strings.Trim(id, "0123456789abcdef") == "" {
-			monitorID = id
-		}
-		return blocked(errors.New("monitor launch or delivery remains unresolved"))
-	}
-	operations, err := monitors.Store.List(ctx, slug)
-	if err != nil {
-		return blocked(err)
-	}
-	for _, op := range operations {
-		if op.Disposition == "archived" {
-			continue
-		}
-		monitorID = op.ID
-		if op.Owner.RootThreadID != root || monitoroperation.HasUnresolvedEffects(op) || op.Launch.TerminatedAt == nil && op.CanceledAt == nil {
-			return blocked(errors.New("monitor execution or external effects remain unresolved"))
-		}
-		// Fresh native/receipt proof may settle a canceled, unsent preparation
-		// without a termination receipt. No watcher or continuation is launched.
-		if err := monitors.ProveQuiescent(ctx, op); err != nil {
-			return blocked(err)
-		}
-		if op.Launch.ThreadID != "" {
-			state, err := monitors.State(ctx, op)
-			if err != nil {
-				return blocked(err)
-			}
-			if state != workspacecodex.ArchiveArchived {
-				active, err := client.HasActiveGoal(ctx, op.Launch.ThreadID)
-				if err != nil {
-					return blocked(err)
-				}
-				if active {
-					return blocked(errors.New("monitor retains an active goal"))
-				}
-			}
-		}
-	}
-	return nil
-}
 
 func requireProviderForkIdle(ctx context.Context, client *workspacecodex.Client, thread providerThread, guardedFailure ...bool) error {
 	guarded := len(guardedFailure) == 1 && guardedFailure[0]
@@ -621,9 +562,6 @@ func captureProviderFork(ctx context.Context, client *workspacecodex.Client, pat
 		inventory, err := buildProviderInventoryAdmission(ctx, client, state.Root, stateRoot, state.Socket, profile, scope, &admission)
 		if err != nil {
 			return err
-		}
-		if len(inventory.Blockers) != 0 {
-			return errors.New("fork scope has unresolved monitor work")
 		}
 		identity, err := session.SocketIdentity(state.Socket)
 		if err != nil {
@@ -1067,9 +1005,6 @@ func providerForkCommand(ctx context.Context, client *workspacecodex.Client, pat
 			var readiness *providerForkCaptureReadiness
 			if errors.As(err, &readiness) {
 				result := map[string]any{"schema": 1, "operationId": operation, "verified": false, "previousStateDigest": providerForkDigest(previous), "reason": readiness.Reason}
-				if readiness.MonitorID != "" {
-					result["monitorOperationId"] = readiness.MonitorID
-				}
 				return json.NewEncoder(os.Stdout).Encode(result)
 			}
 			return err
@@ -1394,7 +1329,7 @@ func recheckProviderForkScopeHistory(ctx context.Context, client *workspacecodex
 			return errors.New("fork session recovery is unresolved")
 		}
 	}
-	if err := recheckProviderForkTemporaryWork(ctx, client, source, stateRoot); err != nil {
+	if err := recheckProviderForkTemporaryWork(ctx, client, source); err != nil {
 		return err
 	}
 	return requireProviderForkEpoch(source.Socket, expectedEpoch)
@@ -1408,19 +1343,7 @@ func requireProviderForkEpoch(socket, expected string) error {
 	return nil
 }
 
-func recheckProviderForkTemporaryWork(ctx context.Context, client *workspacecodex.Client, source providerForkSnapshot, stateRoot string) error {
-	store, err := monitoroperation.NewStore(stateRoot, source.Root)
-	if err != nil {
-		return err
-	}
-	for _, slug := range source.Sessions {
-		if source.Strategy == "fork-v2" && !slices.ContainsFunc(providerForkTargets(source), func(p providerForkSource) bool { return p.Current.Key.Slug == slug && p.Current.Key.Member == "lead" }) {
-			continue
-		}
-		if err := requireProviderForkMonitors(ctx, store, client, slug, source.Rosters[slug].Root); err != nil {
-			return err
-		}
-	}
+func recheckProviderForkTemporaryWork(ctx context.Context, client *workspacecodex.Client, source providerForkSnapshot) error {
 	ids, err := client.LoadedThreadIDs(ctx)
 	if err != nil {
 		return err
@@ -2010,9 +1933,6 @@ func runProviderFork(ctx context.Context, client *workspacecodex.Client, path, s
 func projectProviderForkRecovery(ctx context.Context, client *workspacecodex.Client, source providerForkSnapshot, state codexproviders.State, journal codexproviders.ForkJournal, slug, stateRoot, expectedEpoch string) error {
 	store := session.RecoveryStore{Root: stateRoot, Workspace: source.Root}
 	root := source.Rosters[slug].Root
-	if source.Strategy == "fork-v1" {
-		return store.ProjectCodexBinding(ctx, slug, root, source.Socket)
-	}
 	changes := []session.CodexBindingChange{}
 	for n, row := range journal.Participants {
 		if row.Current.Key.Slug != slug {

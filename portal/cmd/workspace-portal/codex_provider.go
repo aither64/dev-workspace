@@ -389,11 +389,14 @@ func buildProviderInventoryAdmission(ctx context.Context, client *workspacecodex
 		return result, err
 	}
 	service := teamruntime.Service{Store: store, Client: client, Workspace: workspace, HostProfile: profile}
-	monitorStore, err := monitoroperation.NewStore(stateRoot, workspace)
-	if err != nil {
-		return result, err
+	var monitors monitoroperation.Lifecycle
+	if fork == nil {
+		monitorStore, err := monitoroperation.NewStore(stateRoot, workspace)
+		if err != nil {
+			return result, err
+		}
+		monitors = monitoroperation.Lifecycle{Store: monitorStore, Client: client}
 	}
-	monitors := monitoroperation.Lifecycle{Store: monitorStore, Client: client}
 	packageRoot, err := filepath.EvalSymlinks(profile)
 	if err != nil {
 		return result, err
@@ -407,11 +410,6 @@ func buildProviderInventoryAdmission(ctx context.Context, client *workspacecodex
 	seen := map[string]bool{}
 	add := func(thread providerThread) error {
 		if fork != nil {
-			if thread.MonitorOperationID != "" {
-				// Utilities retain their original ownership and never become roster
-				// participants in a provider transaction.
-				return requireProviderForkIdle(ctx, client, thread)
-			}
 			var err error
 			thread, err = fork.resolve(ctx, thread, store)
 			if err != nil {
@@ -494,38 +492,31 @@ func buildProviderInventoryAdmission(ctx context.Context, client *workspacecodex
 		if err := add(providerThread{ID: summary.Codex.ThreadID, Slug: summary.Slug, Cwd: cwd, Settings: codex.ThreadSettings{Policy: workspacecodex.LeadThreadPolicy(summary.Slug, workspace, instructions)}}); err != nil {
 			return result, err
 		}
-		if fork == nil || fork.includesLead(summary.Slug) {
-			if fork != nil {
-				// Utilities keep their original provider and ownership. Their own
-				// lifecycle proof handles canceled, definitely-unsent preparations;
-				// roster-thread readiness cannot interpret those retained receipts.
-				if err := requireProviderForkMonitors(ctx, monitorStore, client, summary.Slug, summary.Codex.ThreadID); err != nil {
-					return result, err
-				}
-			} else {
-				inventory, err := monitorStore.Inventory(ctx, summary.Slug, summary.Codex.ThreadID)
+		// Only the legacy restart inventory owns monitor utilities. A fork leaves
+		// their native conversations and independent operation records in place.
+		if fork == nil {
+			inventory, err := monitors.Store.Inventory(ctx, summary.Slug, summary.Codex.ThreadID)
+			if err != nil {
+				return result, err
+			}
+			result.Blockers = append(result.Blockers, inventory.Unresolved...)
+			result.Blockers = append(result.Blockers, inventory.Blockers...)
+			for _, utility := range inventory.Threads {
+				op, err := monitors.Store.Get(ctx, utility.OperationID)
 				if err != nil {
 					return result, err
 				}
-				result.Blockers = append(result.Blockers, inventory.Unresolved...)
-				result.Blockers = append(result.Blockers, inventory.Blockers...)
-				for _, utility := range inventory.Threads {
-					op, err := monitorStore.Get(ctx, utility.OperationID)
-					if err != nil {
+				state, err := monitors.State(ctx, op)
+				if err != nil {
+					return result, err
+				}
+				if monitoroperation.HasUnresolvedEffects(op) {
+					result.Blockers = append(result.Blockers, utility.OperationID+": external work remains unresolved")
+				}
+				if state != workspacecodex.ArchiveArchived {
+					if err := add(providerThread{ID: utility.ThreadID, Slug: summary.Slug, Cwd: utility.Cwd,
+						MonitorOperationID: utility.OperationID, Settings: utility.Settings}); err != nil {
 						return result, err
-					}
-					state, err := monitors.State(ctx, op)
-					if err != nil {
-						return result, err
-					}
-					if monitoroperation.HasUnresolvedEffects(op) {
-						result.Blockers = append(result.Blockers, utility.OperationID+": external work remains unresolved")
-					}
-					if state != workspacecodex.ArchiveArchived {
-						if err := add(providerThread{ID: utility.ThreadID, Slug: summary.Slug, Cwd: utility.Cwd,
-							MonitorOperationID: utility.OperationID, Settings: utility.Settings}); err != nil {
-							return result, err
-						}
 					}
 				}
 			}

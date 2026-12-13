@@ -236,12 +236,3 @@ func (a *providerForkAdmission) selected(id string) bool {
 	}
 	return true
 }
-
-func (a *providerForkAdmission) includesLead(slug string) bool {
-	for id, c := range a.Currents {
-		if c.Key.Slug == slug && c.Key.Member == "lead" && a.selected(id) {
-			return true
-		}
-	}
-	return false
-}

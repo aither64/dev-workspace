@@ -276,7 +276,7 @@ class WorkspaceHostTest
 
   def test_fork_capture_readiness_updates_only_the_exact_unstarted_operation
     [1, 2].each do |version|
-      %w[active unproved queued monitor stale-digest changed-operation changed-request canceled advanced snapshot journal verified evidence terminals progress settings].each do |mode|
+      %w[active unproved queued stale-digest changed-operation changed-request canceled advanced snapshot journal verified evidence terminals progress settings].each do |mode|
         with_fork_provider(version:) do |host, entry, operation, path, _digest, source|
           File.unlink(path)
           provider_session_fixture(host, entry, 'one', 'root-one')
@@ -287,8 +287,7 @@ class WorkspaceHostTest
             state = provider_state(entry)
             raw = File.binread(provider_state_path(entry))
             result = {'schema' => 1, 'operationId' => operation, 'verified' => false,
-              'previousStateDigest' => Digest::SHA256.hexdigest(raw), 'reason' => {'unproved' => 'source_unproved', 'queued' => 'source_queued', 'monitor' => 'monitor_unproved'}.fetch(mode, 'source_active')}
-            result['monitorOperationId'] = 'c' * 32 if mode == 'monitor'
+              'previousStateDigest' => Digest::SHA256.hexdigest(raw), 'reason' => {'unproved' => 'source_unproved', 'queued' => 'source_queued'}.fetch(mode, 'source_active')}
             test.assert_equal(File::LOCK_SH, lock_modes.last)
             File.open(File.join(provider_directory(entry), 'fork-worker.lock'), File::RDWR) do |probe|
               test.refute(probe.flock(File::LOCK_EX | File::LOCK_NB), 'capture lost worker ownership')
@@ -317,14 +316,13 @@ class WorkspaceHostTest
           end
           catch(:worker_stopped) { host.send(:run_provider_worker, [entry.fetch('name')]) }
           raw = File.binread(host.send(:provider_state_path, entry))
-          if %w[active unproved queued monitor].include?(mode)
+          if %w[active unproved queued].include?(mode)
             current = host.send(:provider_state, entry).fetch('operation')
             assert_equal([operation, 'waiting', 'draining'], current.values_at('id', 'phase', 'stage'), mode)
             assert_equal(source.fetch('state').fetch('operation')['createdAt'], current['createdAt'])
             assert_equal(source.fetch('state').fetch('operation')['roots'], current['roots'])
             assert_equal(1, current['blockers'].length)
-            assert_match({'unproved' => /held/, 'queued' => /queue/, 'monitor' => /original monitor operation/}.fetch(mode, /work to finish/), current['blockers'].first)
-            assert_includes(current['blockers'].first, 'c' * 32) if mode == 'monitor'
+            assert_match({'unproved' => /held/, 'queued' => /queue/}.fetch(mode, /work to finish/), current['blockers'].first)
             refute_equal('2026-11-25T00:00:00Z', current['updatedAt'])
             assert_empty(Dir[path + '*'])
           else
@@ -353,7 +351,6 @@ class WorkspaceHostTest
           when 'missing-digest' then result.delete('previousStateDigest')
           when 'unknown-reason' then result['reason'] = 'arbitrary_private_error'
           when 'malformed-monitor'
-            result['reason'] = 'monitor_unproved'
             result['monitorOperationId'] = 'arbitrary_private_error'
           when 'extra-field' then result['thread'] = 'private-thread'
           when 'success-extra-field' then result['verified'] = true

@@ -33,7 +33,6 @@ func TestRecoveryWorkerBindingProjection(t *testing.T) {
 		{"wrong-key", "bad-key", []string{"root", "member"}, nil, true},
 		{"duplicate-child", "duplicate", []string{"root", "member"}, nil, true},
 		{"missing-record", "missing", nil, nil, true},
-		{"retained-fork-v1", "legacy", []string{"root", "member", "sibling"}, []string{}, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -92,9 +91,6 @@ func TestRecoveryWorkerBindingProjection(t *testing.T) {
 			before, _ := store.Load("example")
 			project := func() error {
 				return store.ProjectCodexWorkerBindings(ctx, "example", origin, socket, epoch, changes, test.transfer)
-			}
-			if test.fault == "legacy" {
-				project = func() error { return store.ProjectCodexBinding(ctx, "example", "root", socket) }
 			}
 			err = project()
 			if strings.HasPrefix(test.fault, "bad-") || test.fault == "duplicate" {

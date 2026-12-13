@@ -153,12 +153,14 @@ complete conversation histories and committing its journal. If it expires,
 recover the original operation; do not remove its snapshot or create a replacement
 request. Large retained histories can take several minutes to process.
 
-Canceled monitor preparations do not block a switch when fresh native and
-submission checks prove that they never launched. Uncertain utility execution,
-unfinished external work and unknown message receipts still hold the switch.
-Status identifies monitoring work as the blocker; inspect the original monitor
-operation and resolve its effects only when the evidence is complete. Utilities
-keep their original provider, owner and history.
+Provider forks can proceed while monitor operations are active or unresolved.
+Monitor utilities keep their original native conversation, provider, and
+receipts. While a fork holds the session lock, an active utility may need to
+retry its report after the switch. If the utility exits before it can report,
+the operation can be marked incomplete. If the switch replaces a lead, delivery
+to its previous native conversation can remain held. Previously recorded results
+and receipts stay available in the monitor record. Runtime restarts still
+require the monitor checks used by their existing recovery procedure.
 
 Readiness checks use metadata without loading transcript pages. The worker locks
 only affected session runtimes and shares the package-generation lock. A session
@@ -577,7 +579,7 @@ workspace scope retains the legacy selection writer. Worker selection-only
 changes use the versioned transaction, preserve native IDs and lineage, and
 complete the required projections without creating a self-link.
 
-`fork-v2` recovery preserves unaffected workers' execution grants and revokes
+Provider fork recovery preserves unaffected execution grants and revokes
 grants for replaced source threads. An automatic transition can transfer a
 source grant to its verified committed child only if the source remains
 permitted in the same socket generation. Policy and Stop checks run under source
@@ -585,7 +587,6 @@ retry admission, which stays held through the atomic recovery write. Stop before
 publication allows route recovery without a new grant; Stop afterward still
 prevents automatic continuation. Manual switches create no child grant through
 this projection, and selection-only requests retain unchanged permissions.
-Existing `fork-v1` recovery keeps its original grant invalidation behavior.
 
 A projection retry retains an exact already-published child grant. Missing or
 revoked permission cannot be recreated from a snapshot, journal or history.

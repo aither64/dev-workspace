@@ -2303,7 +2303,25 @@ end
 					f.rawErrorInfo = "cyberPolicy"
 				}
 			}
+			var monitorPath string
+			var monitorBytes []byte
+			recoveries := session.RecoveryStore{Root: f.root, Workspace: f.root}
+			if fault == "public" {
+				monitorPath, monitorBytes = retainUnsubmittedProviderMonitor(t, f)
+				if err := recoveries.Update(context.Background(), "one", func(record *session.Recovery) error {
+					record.ActiveThreads = append(record.ActiveThreads, "utility")
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
 			output, runErr := invoke()
+			if monitorPath != "" {
+				current, err := os.ReadFile(monitorPath)
+				if err != nil || !bytes.Equal(current, monitorBytes) {
+					t.Fatal("provider fork changed the original monitor record", err)
+				}
+			}
 			if strings.HasPrefix(fault, "public-") {
 				if runErr != nil {
 					t.Fatalf("capture waiting escaped worker: %v\n%s", runErr, output)
@@ -2504,8 +2522,12 @@ end
 				t.Fatalf("collective composition incomplete: %s /%v", data, f.forks)
 			}
 			for _, slug := range []string{"one", "two"} {
-				record, err := (session.RecoveryStore{Root: f.root, Workspace: f.root}).Load(slug)
-				if err != nil || !record.Automatic || record.ThreadID != slug || len(record.ActiveThreads) != 0 {
+				wantGrants := []string{}
+				if fault == "public" && slug == "one" {
+					wantGrants = []string{"utility"}
+				}
+				record, err := recoveries.Load(slug)
+				if err != nil || !record.Automatic || record.ThreadID != slug || !reflect.DeepEqual(record.ActiveThreads, wantGrants) {
 					t.Fatal("recovery preference/origin/grants changed", record, err)
 				}
 				records, err := web.FreezeProviderForkBrowserRecords(f.root, f.root, slug, slug, slug+"-child")
