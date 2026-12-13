@@ -51,6 +51,7 @@ type SnajpagentTeamConfig struct {
 	AuthorityDir  string
 	Catalog       *agentteams.Catalog
 	Check         func(context.Context, *os.File, bool) error
+	IRCWatchPaths []string
 }
 
 // SnajpagentTeamScope keeps the exact current Team and receipt under the

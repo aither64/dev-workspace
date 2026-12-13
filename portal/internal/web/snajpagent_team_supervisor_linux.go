@@ -4,16 +4,19 @@ package web
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
-	"time"
+	"slices"
 
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
+	"github.com/aither64/dev-workspace/portal/internal/userstate"
 	"golang.org/x/sys/unix"
 )
 
@@ -69,7 +72,7 @@ func SnajpagentSupervisorTeam(config SnajpagentTeamConfig, helper string) *super
 		return op, nil
 	}
 	return &supervisor.TeamAuthority{
-		WatchIRC: func(ctx context.Context, host supervisor.Observation, request supervisor.IRCWireRequest, arm func()) error {
+		WatchIRC: func(ctx context.Context, host supervisor.Observation, request supervisor.IRCWireRequest, arm func(func() error)) error {
 			teams, err := teamruntime.NewStore(config.Scope.UserStateRoot, config.Scope.Workspace)
 			if err != nil {
 				return err
@@ -95,22 +98,31 @@ func SnajpagentSupervisorTeam(config SnajpagentTeamConfig, helper string) *super
 				}
 				return ctx.Err()
 			}
+			if len(config.IRCWatchPaths) == 0 {
+				return teamruntime.ErrSnajpagentTeamHeld
+			}
+			slug := host.Descriptor.Slug
+			workspace := config.Scope.Workspace
+			digest := sha256.Sum256([]byte(workspace))
+			locks := filepath.Join(workspace, "worktrees", ".locks")
+			paths := append(slices.Clone(config.IRCWatchPaths),
+				filepath.Join(config.Scope.UserStateRoot, "session-backends", hex.EncodeToString(digest[:]), slug+".json"),
+				filepath.Join(userstate.WorkspaceDirectory(config.Scope.UserStateRoot, "codex-teams", workspace), slug+".json"),
+				filepath.Join(config.AuthorityDir, slug+".lock"), filepath.Join(locks, slug+".archive.json"),
+				filepath.Join(locks, slug+".removal.json"), filepath.Join(locks, slug+".revive.json"))
+			watch, err := watchIRCAuthority(paths)
+			if err != nil {
+				return err
+			}
+			defer watch.close()
 			if err := check(ctx); err != nil {
 				return err
 			}
-			arm()
-			tick := time.NewTicker(500 * time.Millisecond)
-			defer tick.Stop()
-			for {
-				select {
-				case <-ctx.Done():
-					return ctx.Err()
-				case <-tick.C:
-					if err := check(ctx); err != nil {
-						return err
-					}
-				}
+			if err := watch.drain(); err != nil {
+				return err
 			}
+			arm(watch.drain)
+			return watch.wait(ctx, check)
 		},
 		FenceLostIRC: func(ctx context.Context, host supervisor.Observation, request supervisor.IRCWireRequest) error {
 			if config.Scope.Workspace != host.Descriptor.Workspace || config.PackageRoot != host.Descriptor.AppStorePath {

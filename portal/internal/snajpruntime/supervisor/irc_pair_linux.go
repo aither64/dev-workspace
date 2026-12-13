@@ -87,22 +87,25 @@ type ircPair struct {
 	writers         [2]*ircWriter
 	offers          [2]ircFrame
 	streams         [2][2]int // fixed [agent, operator][host, client] topology
-	retired         bool
+	releaseIssued   [2]bool
+	releaseProved   [2]bool
+	releaseInvalid  bool
 	grant, endpoint string
 	streamMu        sync.Mutex
+	cut             bool
 	stopWatch       context.CancelFunc
 }
 
 type admitIRCEffect func(context.Context, func() error) error
 
-func activateIRCPair(ctx context.Context, host, client *ircWriter, endpoint string, admit admitIRCEffect) (_ *ircPair, err error) {
+func activateIRCPair(ctx context.Context, host, client *ircWriter, endpoint string, admit admitIRCEffect, retain func(*ircPair)) (_ *ircPair, err error) {
 	id := strings.TrimPrefix(endpoint, "team/")
 	if host == nil || client == nil || host.channel == nil || client.channel == nil ||
 		host.channel == client.channel || host.owner.PID == client.owner.PID ||
 		host.owner.SessionID == client.owner.SessionID || host.owner.InstanceID == client.owner.InstanceID ||
 		host.paired || client.paired ||
 		host.transfer == ^uint64(0) || client.transfer == ^uint64(0) ||
-		id == endpoint || !invocationPattern.MatchString(id) || admit == nil {
+		id == endpoint || !invocationPattern.MatchString(id) || admit == nil || retain == nil {
 		return nil, ErrIdentity
 	}
 	ctx, cancel := context.WithTimeout(ctx, ircControlWait)
@@ -123,6 +126,7 @@ func activateIRCPair(ctx context.Context, host, client *ircWriter, endpoint stri
 		}
 		pair.streams[role] = streams
 	}
+	retain(pair)
 	host.paired, client.paired = true, true
 	for side, writer := range pair.writers {
 		writer.transfer++
@@ -188,36 +192,45 @@ func issueIRCEffect(ctx context.Context, admit admitIRCEffect, issue func() erro
 
 // release follows a durable policy fence. The supervisor can retire the
 // pair even while the native owners are busy or the original grant is gone.
-func (p *ircPair) release(ctx context.Context) (err error) {
-	if p.retired {
-		return ErrIdentity
-	}
-	p.retired = true
+func (p *ircPair) release(ctx context.Context) error {
+	p.shutdownStreams()
 	if p.stopWatch != nil {
 		p.stopWatch()
 	}
+	if p.releaseInvalid {
+		return ErrIdentity
+	}
 	ctx, cancel := context.WithTimeout(ctx, ircControlWait)
 	defer cancel()
-	defer func() {
-		if err != nil {
-			p.abort()
-		}
-	}()
+	var issueErr error
 	for side, writer := range p.writers {
+		if p.releaseIssued[side] {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return errors.Join(issueErr, err)
+		}
 		frame := p.offers[side]
 		frame[1] = ircRelease
-		err = errors.Join(err, writeWriterPacket(ctx, writer.channel, frame[:]))
-	}
-	p.shutdownStreams()
-	if err != nil {
-		return err
+		// Once the packet may have reached native, only its exact reply can
+		// complete this side. Retrying disable never sends a second release.
+		p.releaseIssued[side] = true
+		issueErr = errors.Join(issueErr, writeWriterPacket(ctx, writer.channel, frame[:]))
 	}
 	for side, writer := range p.writers {
+		if p.releaseProved[side] {
+			continue
+		}
 		frame := p.offers[side]
 		frame[1] = ircReleased
 		if err := readIRCFrame(ctx, writer, frame); err != nil {
-			return err
+			var timeout net.Error
+			if ctx.Err() == nil && (!errors.As(err, &timeout) || !timeout.Timeout()) {
+				p.releaseInvalid = true
+			}
+			return errors.Join(issueErr, err)
 		}
+		p.releaseProved[side] = true
 	}
 	p.writers[0].paired, p.writers[1].paired = false, false
 	return nil
@@ -232,9 +245,31 @@ func (p *ircPair) abort() {
 	}
 }
 
+// Shutdown does not recycle descriptors while an in-flight offer is using
+// them. The mutation owner closes its copies during ordinary retirement.
+func (p *ircPair) cutStreams() {
+	p.streamMu.Lock()
+	defer p.streamMu.Unlock()
+	p.cut = true
+	for _, sockets := range p.streams {
+		for _, fd := range sockets {
+			if fd >= 0 {
+				_ = unix.Shutdown(fd, unix.SHUT_RDWR)
+			}
+		}
+	}
+}
+
+func (p *ircPair) streamsCut() bool {
+	p.streamMu.Lock()
+	defer p.streamMu.Unlock()
+	return p.cut
+}
+
 func (p *ircPair) shutdownStreams() {
 	p.streamMu.Lock()
 	defer p.streamMu.Unlock()
+	p.cut = true
 	for role := range p.streams {
 		for side, fd := range p.streams[role] {
 			if fd >= 0 {

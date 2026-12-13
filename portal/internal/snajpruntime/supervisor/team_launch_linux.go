@@ -22,7 +22,7 @@ type TeamAuthority struct {
 	GrantIRC IRCGrant
 	// WatchIRC follows only this supervisor's active cohort and returns on
 	// loss or uncertainty in its frozen external authority.
-	WatchIRC func(context.Context, Observation, IRCWireRequest, func()) error
+	WatchIRC func(context.Context, Observation, IRCWireRequest, func(func() error)) error
 	// FenceLostIRC only retires the exact retained grant. Authority loss
 	// has already shut down both local stream pairs before this callback.
 	FenceLostIRC func(context.Context, Observation, IRCWireRequest) error

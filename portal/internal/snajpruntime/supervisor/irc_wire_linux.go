@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"sync/atomic"
 	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
@@ -53,6 +54,11 @@ type IRCCohort struct {
 	Lead, Member       WorkerReceipt
 }
 
+type ircReleaseWitness struct {
+	request  IRCWireRequest
+	endpoint string
+}
+
 // IRCGrant must hold the current roster, independently verify both Ready
 // proofs and the operator grant, and run issue once under the same policy
 // lock. Checks run for each effect, outside bounded acknowledgment waits.
@@ -86,7 +92,8 @@ func (s *workerServer) handleIRC(ctx context.Context, request IRCWireRequest) IR
 		pair := s.ircPair
 		authorized := false
 		if err := grant(ctx, func(endpoint string) error {
-			if pair != nil && endpoint != pair.endpoint {
+			if (pair != nil && endpoint != pair.endpoint) ||
+				(pair == nil && (s.ircReleased.request != request || endpoint != s.ircReleased.endpoint)) {
 				return ErrIdentity
 			}
 			authorized = true
@@ -95,19 +102,17 @@ func (s *workerServer) handleIRC(ctx context.Context, request IRCWireRequest) IR
 			return reply
 		}
 		if pair == nil {
-			if s.ircReleased == request {
-				reply.Outcome = "released"
-			}
+			reply.Outcome = "released"
 			return reply
 		}
 		if pair.grant != request.Generation || pair.writers != [2]*ircWriter{host, client} {
 			return reply
 		}
-		s.ircPair = nil
 		if err := pair.release(ctx); err != nil {
 			return reply
 		}
-		s.ircReleased = request
+		s.ircPair = nil
+		s.ircReleased = ircReleaseWitness{request: request, endpoint: pair.endpoint}
 		reply.Outcome = "released"
 		return reply
 	}
@@ -116,39 +121,49 @@ func (s *workerServer) handleIRC(ctx context.Context, request IRCWireRequest) IR
 		return reply
 	}
 	if s.ircPair != nil {
-		if s.ircPair.grant == request.Generation && s.ircPair.endpoint == endpoint && s.ircPair.writers == [2]*ircWriter{host, client} {
+		if !s.ircPair.streamsCut() && s.ircPair.grant == request.Generation && s.ircPair.endpoint == endpoint && s.ircPair.writers == [2]*ircWriter{host, client} {
 			reply.Outcome = "attached"
 		}
 		return reply
 	}
-	if s.ircReleased.Generation == request.Generation {
+	if s.ircReleased.request.Generation == request.Generation || s.ircActivation == request.Generation {
 		return reply
 	}
+	s.ircActivation = request.Generation
 	watch, stopWatch := context.WithCancel(s.teamContext)
-	activated := make(chan *ircPair, 1)
+	streams := make(chan *ircPair, 1)
 	watchResult := make(chan error, 1)
-	armed := make(chan struct{})
+	armed := make(chan func() error, 1)
+	var forceFence atomic.Bool
 	go func() {
-		err := s.team.WatchIRC(watch, s.scope.Host, request, func() { close(armed) })
-		lost := watch.Err() == nil
+		err := s.team.WatchIRC(watch, s.scope.Host, request, func(drain func() error) { armed <- drain })
+		lost := watch.Err() == nil || forceFence.Load()
 		watchResult <- err
 		stopWatch()
-		if pair := <-activated; pair != nil && lost {
-			// This shutdown uses only retained local descriptors. It must
-			// happen before waiting for a later custody reconciliation.
-			pair.shutdownStreams()
-			fence, cancel := context.WithTimeout(s.teamContext, ircControlWait)
-			_ = s.team.FenceLostIRC(fence, s.scope.Host, request)
-			cancel()
+		pair := <-streams
+		// Cut the live streams before waiting for any policy or custody
+		// locks. The handshake keeps its descriptors until mutation ends.
+		if pair != nil {
+			pair.cutStreams()
+		}
+		if !lost {
+			return
+		}
+		fence, cancel := context.WithTimeout(s.teamContext, ircControlWait)
+		fenceErr := s.team.FenceLostIRC(fence, s.scope.Host, request)
+		cancel()
+		if pair != nil && fenceErr == nil {
 			s.retireLostIRC(pair, request)
 		}
 	}()
-	defer close(activated)
+	defer close(streams)
+	var drain func() error
 	select {
-	case <-armed:
+	case drain = <-armed:
 	case <-watch.Done():
 		return reply
 	case <-ctx.Done():
+		forceFence.Store(true)
 		stopWatch()
 		return reply
 	}
@@ -176,18 +191,21 @@ func (s *workerServer) handleIRC(ctx context.Context, request IRCWireRequest) IR
 					return ErrIdentity
 				}
 			}
+			if drain == nil || drain() != nil || watch.Err() != nil {
+				return ErrIdentity
+			}
 			return effect()
 		})
 	}
-	pair, err := activateIRCPair(handshake, host, client, endpoint, check)
+	pair, err := activateIRCPair(handshake, host, client, endpoint, check, func(pair *ircPair) { streams <- pair })
 	if err != nil {
+		forceFence.Store(true)
 		stopWatch()
 		return reply
 	}
 	pair.grant, pair.endpoint = request.Generation, endpoint
 	pair.stopWatch = stopWatch
 	s.ircPair = pair
-	activated <- pair
 	select {
 	case <-watchResult:
 		return reply
@@ -209,10 +227,10 @@ func (s *workerServer) retireLostIRC(pair *ircPair, request IRCWireRequest) {
 			if s.ircPair != pair {
 				return
 			}
-			s.ircPair = nil
 			if err := pair.release(s.teamContext); err == nil {
+				s.ircPair = nil
 				request.Operation = "irc-release"
-				s.ircReleased = request
+				s.ircReleased = ircReleaseWitness{request: request, endpoint: pair.endpoint}
 			}
 			return
 		}

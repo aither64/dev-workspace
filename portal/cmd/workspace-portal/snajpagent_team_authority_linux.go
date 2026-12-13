@@ -49,7 +49,7 @@ func installedSnajpagentSupervisorTeam(ctx context.Context, instance, auth strin
 	}
 	options := serveOptions{transitionLock: filepath.Join(paths.UserStateRoot, "transition.lock")}
 	config := portalweb.SnajpagentTeamConfig{PackageRoot: app, HostStateRoot: authority.StateRoot, AuthorityDir: paths.AuthorityDir,
-		Catalog: policy.Catalog, Scope: portalweb.SnajpagentReceiptScope{
+		Catalog: policy.Catalog, IRCWatchPaths: []string{snajpagentNewAuthorityPath, paths.Registry, paths.HostProfile, options.transitionLock}, Scope: portalweb.SnajpagentReceiptScope{
 			WorkspaceName: authority.WorkspaceName, Workspace: authority.WorkspaceRoot, UserStateRoot: paths.UserStateRoot,
 		}, Check: func(ctx context.Context, transition *os.File, write bool) error {
 			if !validSnajpagentColdTransition(options, transition) || (write && authority.GatewayTurns != "write") {

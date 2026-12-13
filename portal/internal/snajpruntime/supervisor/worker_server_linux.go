@@ -28,7 +28,8 @@ type workerServer struct {
 	teamContext    context.Context
 	ircWriters     map[string]*ircWriter // writer mutation slot
 	ircPair        *ircPair
-	ircReleased    IRCWireRequest
+	ircReleased    ircReleaseWitness
+	ircActivation  string
 }
 
 type workerOutcomeWitness struct {
