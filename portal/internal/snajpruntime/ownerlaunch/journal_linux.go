@@ -577,6 +577,11 @@ func hasWriterDescriptors(ctx context.Context, proc *os.File, directory, journal
 		path := "fd/" + name
 		var stat unix.Stat_t
 		if err := unix.Fstatat(procFD, path, &stat, 0); err != nil {
+			// A connection can close after the directory listing. Only
+			// descriptors positively joined below count towards custody.
+			if errors.Is(err, unix.ENOENT) {
+				continue
+			}
 			return false
 		}
 		switch journalFileID(&stat) {
