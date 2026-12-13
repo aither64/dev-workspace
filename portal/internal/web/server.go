@@ -2462,7 +2462,8 @@ func sessionAPIPath(requestURL *url.URL) ([]string, bool) {
 		return nil, false
 	}
 	if len(parts) == 3 && !(parts[1] == "file" && parts[2] == "download") && parts[1] != "queue" && !(parts[1] == "retry" && (parts[2] == "enabled" || parts[2] == "cancel" || parts[2] == "activity" || parts[2] == "now" || parts[2] == "stop")) && !(parts[1] == "thread" && parts[2] == "page") && !(parts[1] == "worker-provider" && (parts[2] == "models" || parts[2] == "operation")) &&
-		!((parts[1] == "operation" || parts[1] == "creation") && parts[2] == "retry") {
+		!(parts[1] == "operation" && (parts[2] == "retry" || parts[2] == "cancel")) &&
+		!(parts[1] == "creation" && parts[2] == "retry") {
 		return nil, false
 	}
 	return parts, true
@@ -3938,7 +3939,7 @@ func (s *Server) lifecycleStatus(w http.ResponseWriter, slug string) {
 	snapshot.operation.Progress = session.ReadArchiveProgress(s.config.Workspace, s.config.UserStateRoot, slug, snapshot.operation.Options.JournalID)
 	var preparation *archivePreparationStatus
 	if p, ok := s.archivePreparationFor(slug); ok && p.matches(snapshot.operation) {
-		preparation = &archivePreparationStatus{State: p.State, Round: p.Round, NoProgress: p.NoProgress, Check: p.Check, History: p.History}
+		preparation = p.status()
 		if p.active() {
 			snapshot.operation.Progress = nil
 			snapshot.operation.Phase = p.State

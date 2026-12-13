@@ -429,12 +429,18 @@ func (s *Server) captureLifecycleOperation(slug string) (lifecycleOperation, boo
 func (s *Server) proposeLifecycleOperation(slug string, operation lifecycleOperation, exists bool,
 	progress *session.LifecycleProgress, progressErr error, now time.Time,
 ) (lifecycleOperation, bool, error) {
-	if p, ok := s.archivePreparationFor(slug); exists && ok && p.matches(operation) && p.active() {
+	p, ok := s.archivePreparationFor(slug)
+	preparing := exists && ok && p.matches(operation)
+	if preparing && p.active() {
 		operation.State = "running"
 		operation.Phase = p.State
 		return operation, true, nil
 	}
-	if exists && operation.Kind == "archive" && operation.State != "complete" && s.supervisedArchives() {
+	// Cancellation is durable before the receipt write. Repair a split
+	// write on refresh or restart without masking a new lifecycle journal.
+	if preparing && p.State == "canceled" && operation.State != "complete" && progress == nil && progressErr == nil {
+		operation = p.canceledOperation(operation)
+	} else if exists && operation.Kind == "archive" && operation.State != "complete" && s.supervisedArchives() {
 		worker, err := s.archiveWorker(s.operationContext, operation)
 		if err != nil {
 			return operation, true, err

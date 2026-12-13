@@ -1430,6 +1430,7 @@ if (!unitOnly) {
   await automaticClient.archive("complete", "target-1");
   await automaticClient.revive(true, "target-1");
   await automaticClient.deleteSession(true, "deletion-target-1");
+  await automaticClient.cancelArchivePreparation("receipt-1", 2);
   await automaticClient.retryOperation("receipt-1", "journal-1");
   await automaticClient.retryOperation("receipt-2", "journal-2", true);
   await automaticClient.dismissOperation("receipt-1");
@@ -1465,6 +1466,10 @@ if (!unitOnly) {
     {
       path: "/api/sessions/example/delete",
       body: {force: true, targetId: "deletion-target-1"},
+    },
+    {
+      path: "/api/sessions/example/operation/cancel",
+      body: {receiptId: "receipt-1", attempt: 2},
     },
     {
       path: "/api/sessions/example/operation/retry",

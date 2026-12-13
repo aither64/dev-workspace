@@ -317,6 +317,10 @@ type archivePreparation struct {
 	History          []archivePreparationRound `json:"history,omitempty"`
 }
 
+func (p archivePreparation) status() *archivePreparationStatus {
+	return &archivePreparationStatus{State: p.State, Round: p.Round, NoProgress: p.NoProgress, Check: p.Check, History: p.History}
+}
+
 func (p archivePreparation) active() bool {
 	return p.State == "checking" || p.State == "lead_fixing_blockers" || p.State == "rechecking" || p.State == "paused"
 }
@@ -1130,10 +1134,18 @@ func (s *Server) runArchivePreparation(ctx context.Context, op lifecycleOperatio
 	}
 }
 
+func (p archivePreparation) canceledOperation(op lifecycleOperation) lifecycleOperation {
+	op.State = "failed"
+	op.Phase = "canceled"
+	op.Error = p.Error
+	return op
+}
+
 func (s *Server) cancelArchivePreparation(w http.ResponseWriter, r *http.Request, slug string) {
 	r.Body = http.MaxBytesReader(w, r.Body, 4096)
 	var body struct {
 		ReceiptID string `json:"receiptId"`
+		Attempt   int    `json:"attempt"`
 	}
 	if !s.decodeJSON(w, r, &body) {
 		return
@@ -1155,6 +1167,11 @@ func (s *Server) cancelArchivePreparation(w http.ResponseWriter, r *http.Request
 		s.writeJSON(w, http.StatusConflict, map[string]string{"error": "Archive preparation is no longer cancelable."})
 		return
 	}
+	// Retry keeps the receipt ID. A delayed click must not revoke a new attempt.
+	if body.Attempt < 1 || body.Attempt != op.Attempt {
+		s.writeJSON(w, http.StatusConflict, map[string]string{"error": "Reload the page to review the current archive attempt."})
+		return
+	}
 	p.State = "canceled"
 	p.Error = "Archive preparation canceled. An accepted cleanup turn may finish, but archival will not start."
 	if err := s.saveArchivePreparationLocked(p); err != nil {
@@ -1164,14 +1181,15 @@ func (s *Server) cancelArchivePreparation(w http.ResponseWriter, r *http.Request
 	if worker := s.archivePrepWorkers[slug]; worker != nil && worker.receiptID == p.ReceiptID && worker.attempt == p.Attempt {
 		worker.cancel()
 	}
-	op.State = "failed"
-	op.Phase = "checking"
-	op.Error = p.Error
+	op = p.canceledOperation(op)
 	if err := s.replaceLifecycleOperationLocked(slug, op); err != nil {
 		s.writeJSON(w, 500, map[string]string{"error": err.Error()})
 		return
 	}
-	s.writeJSON(w, http.StatusOK, op)
+	s.writeJSON(w, http.StatusOK, struct {
+		lifecycleOperation
+		Preparation *archivePreparationStatus `json:"archivePreparation"`
+	}{op, p.status()})
 }
 
 const archiveMonitorWaitMessage = "Waiting for local CI observation to stop. Archive preparation will continue automatically."

@@ -135,7 +135,7 @@ function lifecycleDetails(pendingLifecycle = "") {
     addEventListener(name,handler){this.listeners[name]=handler;},
     toggleAttribute(name,value){this[name]=value;},querySelector:()=>null});
   for(const id of ["lifecycle-operation-status","lifecycle-operation-title","lifecycle-operation-detail",
-    "lifecycle-operation-retry","archive-session-open","revive-session-open"]) elements.set(id,node());
+    "lifecycle-operation-retry","archive-preparation-cancel","archive-session-open","revive-session-open"]) elements.set(id,node());
   const dialog=node(), form=node(), submit=node();
   dialog.open=false;dialog.showModal=()=>{dialog.open=true;};dialog.close=()=>{dialog.open=false;};
   dialog.querySelector=selector=>selector==="form"?form:dialog.summary;
@@ -151,16 +151,74 @@ function lifecycleDetails(pendingLifecycle = "") {
     document:{...h.context.document,getElementById:id=>elements.get(id)||null,createElement:node},
     location:{reload(){navigations.push("reload");dialog.close();},assign:path=>navigations.push(path)},
     client:{...h.context.client,operation:async()=>operation,revive:async(...args)=>{revivals.push(args);}},
-    clearInterval(){}};
+    setInterval:fn=>{context.clock=fn;return 1;},clearInterval(){context.clock=null;}};
   const section=(start,end)=>source.slice(source.indexOf(start),source.indexOf(end,source.indexOf(start)));
   const script=section("  let lifecycleTargetId =","  let interactive =")+
     section("  const lifecycleStatus =","  const deleteDialog =")+
     section("  const countSnapshots =","  const suspendPageReads")+
     section("  const reviveDialog =","  const reviveRetry =");
-  const api=vm.runInNewContext(script+"\n({open:openLifecycleConfirmation,refresh:refreshSessionDetails,show:showLifecycle,pending:()=>pendingLifecycle,last:()=>lastLifecycleOperation})",context);
+  const api=vm.runInNewContext(script+"\n({open:openLifecycleConfirmation,refresh:refreshSessionDetails,show:showLifecycle,monitor:monitorLifecycle,pending:()=>pendingLifecycle,last:()=>lastLifecycleOperation})",context);
   return {...h,api,context,dialog,form,submit,target,operation,navigations,revivals,
+    cancel:elements.get("archive-preparation-cancel"),detail:elements.get("lifecycle-operation-detail"),
     title:elements.get("lifecycle-operation-title")};
 }
+
+test("the operation list cancels the displayed archive attempt through the session client",async()=>{
+  const {createSessionClient,cleanupCompletedDeleteStorage}=require("./static/app.js");
+  const elements=[], sent=[];
+  const node=()=>{
+    const element={append(){this.childElementCount++;},childElementCount:0,remove(){},insertBefore(){},
+      addEventListener(name,fn){this[name]=fn;}};
+    elements.push(element);
+    return element;
+  };
+  const section=(start,end)=>source.slice(source.indexOf(start),source.indexOf(end,source.indexOf(start)));
+  const render=vm.runInNewContext(section("  const lifecycleKindLabel =","  const lifecyclePresentation =")+
+    section("  const updateText =","  const refreshIndexStatus =")+"\nrenderIndexOperations",{
+      document:{createElement:node,getElementById:node},HTMLAnchorElement:class {},
+      createSessionClient,cleanupCompletedDeleteStorage,lifecyclePresentation,refreshIndexStatus:async()=>{},
+      apiPath:(slug,action)=>`/api/sessions/${slug}/${action}`,
+      request:async(path,options)=>sent.push([path,options.method,JSON.parse(options.body)])});
+  const running={slug:"example",kind:"archive",state:"running",phase:"checking",receiptId:"same",attempt:1};
+  render([running]);
+  const button=()=>elements.findLast(e=>e.textContent==="Cancel preparation");
+  const first=button();
+  render([{...running,attempt:2}]);
+  await first.click();
+  await button().click();
+  assert.deepEqual(sent,[1,2].map(attempt=>["/api/sessions/example/operation/cancel","POST",{receiptId:"same",attempt}]));
+  render([{...running,attempt:2,state:"failed",phase:"canceled",error:"Archival will not start."}]);
+  assert.equal(elements.findLast(e=>e.className?.startsWith("operation-state ")).textContent,"Archive preparation canceled");
+});
+
+test("archive cancellation survives a late status read and keeps a refusal visible",async(t)=>{
+  const h=lifecycleDetails();t.after(()=>h.context.pageReads.pause());
+  const running={kind:"archive",state:"running",phase:"checking",receiptId:"receipt-1",attempt:1};
+  const read=deferred();
+  h.context.client.operation=()=>read.promise;
+  h.api.monitor("archive",running);
+  assert.equal(h.cancel.hidden,false);
+  const poll=[...h.timers.values()].find(timer=>timer.delay===1200).fn();
+  const click=()=>h.cancel.listeners.click({currentTarget:h.cancel});
+  const sent=[];
+  h.context.client.cancelArchivePreparation=async (...args)=>{sent.push(args);throw Error("Request failed (503)");};
+  await click();
+  h.context.clock();
+  h.api.show({...running,phase:"rechecking"});
+  assert.match(h.detail.textContent,/Request failed \(503\)/);
+  assert.equal(h.cancel.disabled,false);
+  const canceled={...running,state:"failed",archivePreparation:{state:"canceled"},error:"Archival will not start."};
+  h.context.client.cancelArchivePreparation=async (...args)=>{sent.push(args);return canceled;};
+  await click();
+  read.resolve(running);await poll;
+  assert.deepEqual(sent,[["receipt-1",1],["receipt-1",1]]);
+  assert.equal(h.api.last().state,"failed");
+  assert.equal(h.title.textContent,"Archive preparation canceled");
+  assert.equal(h.detail.textContent,canceled.error);
+  assert.equal(h.cancel.hidden,true);
+  assert.equal(h.context.clock,null);
+  assert.deepEqual(h.navigations,[]);
+});
 
 test("completed archive history cannot reload away a fresh revival confirmation",async(t)=>{
   const h=lifecycleDetails();t.after(()=>h.context.pageReads.pause());

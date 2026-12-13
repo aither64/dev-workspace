@@ -426,6 +426,8 @@ func TestSessionAPIRejectsNoncanonicalPathsBeforeDispatch(t *testing.T) {
 		{http.MethodPost, "/api/sessions/%65xample/archive"},
 		{http.MethodPost, "/api/sessions/example/delete/"},
 		{http.MethodPost, "/api/sessions/example/operation/%72etry"},
+		{http.MethodPost, "/api/sessions/example/operation/%63ancel"},
+		{http.MethodPost, "/api/sessions/example/creation/cancel"},
 	}
 	handler := server.Handler()
 	for _, test := range tests {

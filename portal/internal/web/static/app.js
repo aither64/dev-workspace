@@ -76,8 +76,8 @@
       method: "POST", body: JSON.stringify({force, targetId, ...(receiptId ? {receiptId} : {})}),
     }),
     operation: () => request(apiPath(slug, "operation")),
-    cancelArchivePreparation: (receiptId) => request(`${apiPath(slug, "operation")}/cancel`, {
-      method: "POST", body: JSON.stringify({receiptId}),
+    cancelArchivePreparation: (receiptId, attempt) => request(`${apiPath(slug, "operation")}/cancel`, {
+      method: "POST", body: JSON.stringify({receiptId, attempt}),
     }),
     retryOperation: (receiptId, journalId, force) => {
       const body = {receiptId, journalId};
@@ -1152,6 +1152,9 @@
         title: `${label}: ${operation.progress?.stage || lifecyclePhaseLabel(operation.phase)}`,
         tone: "running",
       };
+    }
+    if (kind === "archive" && operation.state === "failed" && (operation.phase === "canceled" || preparation?.state === "canceled")) {
+      return {title: "Archive preparation canceled", detail: operation.error, retry: true, tone: "complete"};
     }
     if (operation.state === "failed") {
       return {
@@ -2740,7 +2743,7 @@
       const key = JSON.stringify([operation.slug, operation.kind, operation.receiptId || operation.options?.journalId || ""]);
       present.add(key);
       const preparing = operation.kind === "archive" && operation.state === "running" && ["checking", "lead_fixing_blockers", "rechecking"].includes(operation.phase);
-      const shape = JSON.stringify([operation.state, Boolean(operation.options?.force), preparing]);
+      const shape = JSON.stringify([operation.state, Boolean(operation.options?.force), preparing, preparing && operation.attempt]);
       const elapsedStart = Date.parse(operation.startedAt || operation.updatedAt || "");
       const presentation = lifecyclePresentation(
         operation, "", Number.isFinite(elapsedStart) ? Date.now() - elapsedStart : 0,
@@ -2789,9 +2792,8 @@
           cancel.addEventListener("click", async () => {
             cancel.disabled = true;
             try {
-              await request(`${apiPath(entry.operation.slug, "operation")}/cancel`, {
-                method: "POST", body: JSON.stringify({receiptId: entry.operation.receiptId}),
-              });
+              const {slug, receiptId, attempt} = entry.operation;
+              await createSessionClient(slug, request).cancelArchivePreparation(receiptId, attempt);
               await refreshIndexStatus();
             } catch (error) {
               cancel.disabled = false;
@@ -4353,7 +4355,8 @@
   let lifecycleKind = pendingLifecycle;
   let lifecycleObservedAt = 0;
   let lifecycleClock = null;
-  let lifecyclePollTimer = null;
+  let lifecyclePollTimer = null, lifecycleGeneration = 0;
+  let archiveCancelError = "";
   let lastLifecycleOperation = {state: pendingLifecycle ? "idle" : "idle"};
   let archivePageReloading = false, archiveCompletionRead = null;
   // Polling decodes a new object even for the same retry authority. Diagnostic
@@ -4416,6 +4419,7 @@
     }
   };
   const stopLifecycleTimers = () => {
+    ++lifecycleGeneration; // An outstanding poll can still settle after cancellation.
     if (lifecycleClock !== null) clearInterval(lifecycleClock);
     if (lifecyclePollTimer !== null) clearTimeout(lifecyclePollTimer);
     lifecycleClock = null;
@@ -4444,6 +4448,8 @@
     // Completed receipts retain journal options after their active operation ends.
     if (operation.state !== "complete" && operation.options?.journalExpected) { pendingLifecycle = operation.kind; body.dataset.pendingLifecycle = pendingLifecycle; }
     refreshLifecycleTarget(operation.currentTarget);
+    if (operation.state !== "running" || operation.receiptId !== lastLifecycleOperation.receiptId ||
+        operation.attempt !== lastLifecycleOperation.attempt) archiveCancelError = "";
     lastLifecycleOperation = operation;
     renderArchiveFailure();
     if (!lifecycleObservedAt && operation.startedAt) {
@@ -4456,7 +4462,7 @@
     lifecycleStatus.hidden = presentation.tone === "idle";
     lifecycleStatus.className = `operation-status notice full ${presentation.tone}`;
     lifecycleTitle.textContent = presentation.title;
-    lifecycleDetail.textContent = presentation.detail;
+    lifecycleDetail.textContent = archiveCancelError ? `${archiveCancelError} · ${presentation.detail}` : presentation.detail;
     lifecycleRetry.hidden = !presentation.retry;
     lifecycleRetry.textContent = `Retry ${(operation.kind || pendingKind || "operation")}`;
     const cancel = document.getElementById("archive-preparation-cancel");
@@ -4474,12 +4480,20 @@
   };
   document.getElementById("archive-preparation-cancel")?.addEventListener("click", async event => {
     const button = event.currentTarget;
+    const {receiptId, attempt} = lastLifecycleOperation;
+    const current = () => lastLifecycleOperation.receiptId === receiptId && lastLifecycleOperation.attempt === attempt;
     button.disabled = true;
+    archiveCancelError = "";
     try {
-      const operation = await client.cancelArchivePreparation(lastLifecycleOperation.receiptId);
+      const operation = await client.cancelArchivePreparation(receiptId, attempt);
+      if (!current()) return;
       stopLifecycleTimers(); setLifecycleActionsDisabled(false); showLifecycle(operation);
-    } catch (error) { lifecycleDetail.textContent = error.message; }
-    finally { button.disabled = false; }
+    } catch (error) {
+      if (current() && lastLifecycleOperation.state === "running") {
+        archiveCancelError = `Could not confirm cancellation. ${error.message}`;
+        showLifecycle();
+      }
+    } finally { button.disabled = false; }
   });
   const failLifecycle = (
     kind, error, resetControls = () => {}, phase = "", failedOperation = lastLifecycleOperation,
@@ -4600,9 +4614,11 @@
     setLifecycleActionsDisabled(true);
     showLifecycle(firstOperation || {kind, state: "running"});
     lifecycleClock = setInterval(() => showLifecycle(), 1000);
+    const generation = lifecycleGeneration;
     const poll = async () => {
       try {
         const operation = await client.operation();
+        if (generation !== lifecycleGeneration) return;
         if (!firstOperation?.receiptId || operation.receiptId !== firstOperation.receiptId ||
             operation.kind !== kind) {
           failLifecycle(
@@ -4637,7 +4653,7 @@
         showLifecycle(operation);
         lifecyclePollTimer = setTimeout(poll, 1200);
       } catch (error) {
-        failLifecycle(kind, error.message, resetControls);
+        if (generation === lifecycleGeneration) failLifecycle(kind, error.message, resetControls);
       }
     };
     lifecyclePollTimer = setTimeout(poll, 1200);

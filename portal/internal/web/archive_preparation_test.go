@@ -137,8 +137,7 @@ func TestArchivePreparationCancellationWhileWaitingForSendLock(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("worker never reached send boundary")
 	}
-	response := httptest.NewRecorder()
-	s.cancelArchivePreparation(response, httptest.NewRequest(http.MethodPost, "/", strings.NewReader(fmt.Sprintf(`{"receiptId":%q}`, op.ReceiptID))), op.Slug)
+	response := postArchiveCancellation(s, op)
 	if response.Code != http.StatusOK {
 		t.Fatal(response.Code, response.Body.String())
 	}
@@ -269,6 +268,9 @@ func TestArchivePreparationRepairsBeforeHandoffWithoutLifecycleJournal(t *testin
 	if _, err := os.Stat(filepath.Join(s.config.Workspace, "worktrees", ".locks", "example.archive.json")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("preparation published a lifecycle journal: %v", err)
 	}
+	if late := postArchiveCancellation(s, op); late.Code != http.StatusConflict {
+		t.Fatalf("cancellation after handoff returned %d: %s", late.Code, late.Body.String())
+	}
 }
 
 func TestArchivePreparationStopsAfterThreeUnchangedRepairRounds(t *testing.T) {
@@ -317,12 +319,80 @@ func TestArchivePreparationReconcilesLostResponseOnRetry(t *testing.T) {
 	}
 }
 
+func postArchiveCancellation(s *Server, op lifecycleOperation) *httptest.ResponseRecorder {
+	request := httptest.NewRequest(http.MethodPost, "/api/sessions/"+op.Slug+"/operation/cancel",
+		strings.NewReader(fmt.Sprintf(`{"receiptId":%q,"attempt":%d}`, op.ReceiptID, op.Attempt)))
+	request.Header.Set("Origin", s.config.BaseURL)
+	request.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	s.Handler().ServeHTTP(response, request)
+	return response
+}
+
+func TestArchivePreparationCancellationRejectsEarlierAttempt(t *testing.T) {
+	s, op, _, _ := archivePreparationFixture(t)
+	retry := op
+	retry.Attempt++
+	saveBrowserOperation(t, s, retry)
+	if err := s.beginArchivePreparation(retry); err != nil {
+		t.Fatal(err)
+	}
+	for _, attempt := range []int{op.Attempt, 0} {
+		op.Attempt = attempt
+		if stale := postArchiveCancellation(s, op); stale.Code != http.StatusConflict {
+			t.Fatalf("attempt %d returned %d: %s", attempt, stale.Code, stale.Body.String())
+		}
+	}
+	if p, ok := s.archivePreparationFor(op.Slug); !ok || !p.matches(retry) || !p.active() {
+		t.Fatal("stale cancellation changed the retry")
+	}
+	if response := postArchiveCancellation(s, retry); response.Code != http.StatusOK {
+		t.Fatal(response.Code, response.Body.String())
+	}
+}
+
+func TestArchivePreparationCancellationRecoversReceipt(t *testing.T) {
+	s, op, _, _ := archivePreparationFixture(t)
+	// Fail the receipt rename after the preparation file has been saved.
+	path := s.operationStore.path
+	s.operationStore.path = t.TempDir()
+	response := postArchiveCancellation(s, op)
+	s.operationStore.path = path
+	if response.Code != http.StatusInternalServerError {
+		t.Fatal(response.Code, response.Body.String())
+	}
+	p, ok := s.archivePreparationFor(op.Slug)
+	if !ok || p.State != "canceled" || !p.matches(op) {
+		t.Fatal("missing durable cancellation")
+	}
+	recovered, ok, err := s.lifecycleOperationForSlug(op.Slug)
+	if err != nil || !ok || recovered.State != "failed" || recovered.Phase != "canceled" || recovered.Error != p.Error {
+		t.Fatalf("reconciled cancellation = %#v, %v", recovered, err)
+	}
+	stored, err := s.operationStore.loadArchivePreparation()
+	if err != nil || !sameLifecycleOperation(stored[op.Slug], recovered) {
+		t.Fatal("cancellation was not persisted", err)
+	}
+}
+
 func TestArchivePreparationCancellationRevokesContinuation(t *testing.T) {
 	s, op, c, _ := archivePreparationFixture(t)
-	response := httptest.NewRecorder()
-	s.cancelArchivePreparation(response, httptest.NewRequest(http.MethodPost, "/", strings.NewReader(fmt.Sprintf(`{"receiptId":%q}`, op.ReceiptID))), op.Slug)
+	wrong := op
+	wrong.ReceiptID = "obsolete"
+	if stale := postArchiveCancellation(s, wrong); stale.Code != http.StatusConflict {
+		t.Fatalf("stale cancellation returned %d: %s", stale.Code, stale.Body.String())
+	}
+	response := postArchiveCancellation(s, op)
 	if response.Code != http.StatusOK {
 		t.Fatal(response.Code, response.Body.String())
+	}
+	var result struct {
+		lifecycleOperation
+		Preparation archivePreparationStatus `json:"archivePreparation"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil || result.ReceiptID != op.ReceiptID ||
+		result.Preparation.State != "canceled" || result.State != "failed" || !strings.Contains(result.Error, "will not start") {
+		t.Fatalf("cancellation response = %s (%v)", response.Body.String(), err)
 	}
 	if err := s.runArchivePreparation(context.Background(), op); err == nil {
 		t.Fatal("canceled preparation continued")
@@ -1316,8 +1386,7 @@ func TestArchivePreparationBrowserCancellationJoinsReadiness(t *testing.T) {
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
-	response := httptest.NewRecorder()
-	s.cancelArchivePreparation(response, httptest.NewRequest(http.MethodPost, "/", strings.NewReader(fmt.Sprintf(`{"receiptId":%q}`, op.ReceiptID))), op.Slug)
+	response := postArchiveCancellation(s, op)
 	if response.Code != http.StatusOK {
 		t.Fatal(response.Code, response.Body.String())
 	}

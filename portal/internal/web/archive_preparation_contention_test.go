@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -202,8 +201,7 @@ func TestArchivePreparationRuntimeWaitRechecksCancellationAndIdentity(t *testing
 			awaitArchivePreparation(t, s, func(p archivePreparation) bool { return p.Error == archiveRuntimeWaitMessage })
 			switch scenario {
 			case "cancel":
-				response := httptest.NewRecorder()
-				s.cancelArchivePreparation(response, httptest.NewRequest(http.MethodPost, "/", strings.NewReader(fmt.Sprintf(`{"receiptId":%q}`, op.ReceiptID))), op.Slug)
+				response := postArchiveCancellation(s, op)
 				if response.Code != http.StatusOK {
 					t.Fatal(response.Code, response.Body.String())
 				}

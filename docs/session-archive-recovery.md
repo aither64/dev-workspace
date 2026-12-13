@@ -84,8 +84,12 @@ form an atomic native snapshot. Refusal logs include turn IDs, statuses and a
 category, excluding message contents and tool arguments.
 
 Use **Cancel preparation** to revoke automatic continuation before archival
-starts. An already accepted cleanup turn may finish. The browser can be closed:
-the portal owns preparation and resumes its durable record after restart. Native
+starts. An already accepted cleanup turn may finish. Cancel applies only to
+the attempt shown on the page. If someone retries preparation in another tab,
+reload the page to review the new attempt before canceling it.
+
+You can close the browser. The portal resumes pending preparation after a
+restart and honors a saved cancellation even if the status update failed. Native
 delivery retries use the original message identity. Preparation holds no lifecycle
 reservation or package lock while the lead works. Other sessions remain available.
 Portal shutdown leaves an ordinary retryable receipt for older packages; a capable
