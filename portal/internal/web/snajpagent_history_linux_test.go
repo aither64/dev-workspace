@@ -874,8 +874,10 @@ func TestInstalledSnajpagentProtectedHistoryUsesOriginalCommittedLead(t *testing
 				}
 				token := f.mountedLanding(t)
 				assertProtectedHistoryPage(t, f.mountedRequest(t, f.path, token, nil), f)
-				if checks := pairChecks.Load(); checks != 19 {
-					t.Fatalf("installed Work, shell and read used %d qualification checks, want 19", checks)
+				// Publication reopens lead custody after the final pin check.
+				// That reopen requalifies the package three times.
+				if checks := pairChecks.Load(); checks != 22 {
+					t.Fatalf("installed Work, shell and read used %d qualification checks, want 22", checks)
 				}
 				if f.opens.Load() != 1 || f.reads.Load() != 1 || f.host.inspections.Load() != 2 {
 					t.Fatalf("unexpected protected read count: %d opens, %d reads, %d owner checks",
@@ -913,8 +915,9 @@ func TestInstalledSnajpagentProtectedHistoryUsesOriginalCommittedLead(t *testing
 				f.afterRecheck = func() { pair.Store(false) }
 				denied := f.mountedRequest(t, f.path, last, nil)
 				assertProtectedHistoryHeld(t, denied.ResponseRecorder)
-				if denied.flushes != 0 || !denied.deadline.IsZero() {
-					t.Fatal("withdrawal during the final pin check reached protected transport publication")
+				// The error still needs a deadline for net/http's final flush.
+				if denied.flushes != 0 || denied.deadline.IsZero() {
+					t.Fatal("withdrawal during the final pin check flushed protected bytes or left the refusal unbounded")
 				}
 				if f.opens.Load() != opens+1 || f.reads.Load() != reads+1 || f.rechecks.Load() != rechecks+1 || f.host.inspections.Load() != inspections+2 {
 					t.Fatal("late withdrawal changed native read or custody costs")
@@ -1333,18 +1336,7 @@ func TestSnajpagentHistoryScopeStaysReservedAfterOrdinarySlugReuse(t *testing.T)
 		if scope != "" {
 			req.Header.Set(snajpagentConversationScopeHeader, scope)
 		}
-		aborted := false
-		func() {
-			defer func() {
-				if caught := recover(); caught != nil {
-					if caught != http.ErrAbortHandler {
-						panic(caught)
-					}
-					aborted = true
-				}
-			}()
-			router.ServeHTTP(w, req)
-		}()
+		aborted := recordProtectedHistoryAbort(router, w, req)
 		if scope != "" {
 			if !aborted || legacyCalls != 0 || w.Header().Get("Cache-Control") != "no-store" || w.Body.Len() != 0 {
 				t.Fatal("old managed scope did not stop at the protected refusal boundary")
@@ -1450,6 +1442,20 @@ func (f *protectedHistoryFixture) read(ctx context.Context) *protectedHistoryRes
 	return w
 }
 
+// A direct recorder invocation lacks net/http's transport-abort recovery.
+func recordProtectedHistoryAbort(handler http.Handler, w http.ResponseWriter, req *http.Request) (aborted bool) {
+	defer func() {
+		if caught := recover(); caught != nil {
+			if caught != http.ErrAbortHandler {
+				panic(caught)
+			}
+			aborted = true
+		}
+	}()
+	handler.ServeHTTP(w, req)
+	return false
+}
+
 func assertProtectedHistoryHeld(t *testing.T, w *httptest.ResponseRecorder) {
 	t.Helper()
 	data := w.Body.String()
@@ -1544,14 +1550,26 @@ func TestSnajpagentProtectedHistoryHoldsChangedCustodyAndCoverage(t *testing.T) 
 	assertProtectedHistoryHeld(t, f.read(ctx).ResponseRecorder)
 	f.stalePin.Store(false)
 	canceled, cancel := context.WithCancel(ctx)
+	defer cancel()
 	f.beforeRead = cancel
-	assertProtectedHistoryHeld(t, f.read(canceled).ResponseRecorder)
+	canceledResponse := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
+	handler := f.server.Handler()
+	aborted := recordProtectedHistoryAbort(handler, canceledResponse, f.request(canceled, f.path, f.grant, f.grant.scope))
 	f.beforeRead = nil
+	if !aborted || canceledResponse.Header().Get("Cache-Control") != "no-store" ||
+		canceledResponse.Body.Len() != 0 || canceledResponse.flushes != 0 ||
+		canceledResponse.deadline.IsZero() || canceledResponse.deadline.After(time.Now()) || f.livePins.Load() != 0 {
+		t.Fatal("canceled protected read did not abort without publishing or retaining a pin")
+	}
 
 	// No rows leave through a writer without a bounded write deadline.
 	unbounded := httptest.NewRecorder()
-	f.server.Handler().ServeHTTP(unbounded, f.request(ctx, f.path, f.grant, f.grant.scope))
-	assertProtectedHistoryHeld(t, unbounded)
+	opens := f.opens.Load()
+	if !recordProtectedHistoryAbort(handler, unbounded, f.request(ctx, f.path, f.grant, f.grant.scope)) ||
+		unbounded.Header().Get("Cache-Control") != "no-store" || unbounded.Body.Len() != 0 ||
+		f.opens.Load() != opens || f.livePins.Load() != 0 {
+		t.Fatal("a writer without deadline support produced a response or reached the journal")
+	}
 
 	// A lock replaced while staging cannot protect publication using the old FD.
 	lock := filepath.Join(f.config.AuthorityDir, f.audience.receipt.Slug+".lock")
@@ -1895,6 +1913,10 @@ func (w protectedShortHistoryWriter) Write(data []byte) (int, error) {
 	return n, err
 }
 
+type protectedRefusalWriter struct{ http.ResponseWriter }
+
+func (w protectedRefusalWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
 func TestSnajpagentProtectedHistoryHTTPTransportHolds(t *testing.T) {
 	t.Run("flush timeout closes without a late page", func(t *testing.T) {
 		f := newProtectedHistoryFixture(t, false, false)
@@ -1926,7 +1948,8 @@ func TestSnajpagentProtectedHistoryHTTPTransportHolds(t *testing.T) {
 	t.Run("unknown transport holds before staging", func(t *testing.T) {
 		f := newProtectedHistoryFixture(t, false, false)
 		client, _ := startProtectedHistoryHTTP(t, f, 0, func(w http.ResponseWriter) http.ResponseWriter {
-			return struct{ http.ResponseWriter }{w}
+			// Permit a bounded refusal without attesting the protected flush.
+			return protectedRefusalWriter{w}
 		})
 		status, data := readProtectedHistoryHTTP(t, client)
 		if status != http.StatusNotFound || strings.Contains(string(data), "[masked]") || f.opens.Load() != 0 {
