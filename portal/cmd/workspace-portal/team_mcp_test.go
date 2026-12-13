@@ -680,3 +680,61 @@ func TestCommunicationMCPUsesCurrentChildAndKeepsCallerProof(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkspaceTeamMCPForwardsOnceThroughSelectedProfile(t *testing.T) {
+	b, deps, args := teamMCPFixture(t)
+	deps.forwardCalls = true
+	const payload = `{"name":"maintain_goal","_meta":{"codex/thread-id":"lead-thread"},"arguments":{"objective":"opaque"}}`
+	const call = `{"jsonrpc":"2.0","id":9,"method":"tools/call","params":` + payload + "}\n"
+	second := t.TempDir()
+	for dir, name := range map[string]string{b.hostProfile: "first", second: "second"} {
+		bin := filepath.Join(dir, "bin")
+		if err := os.MkdirAll(bin, 0700); err != nil {
+			t.Fatal(err)
+		}
+		script := `#!/bin/sh
+[ "$1" = team-mcp-call ] || exit 1
+[ "$(cat)" = '` + payload + `' ] || exit 2
+printf '%s' '{"isError":false,"content":[{"type":"text","text":"` + name + `"}]}'
+`
+		if err := os.WriteFile(filepath.Join(bin, "workspace-portal"), []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := deps.withDefaults().run
+	count := 0
+	deps.run = func(ctx context.Context, invocation teamMCPInvocation) error {
+		count++
+		if _, ok := ctx.Deadline(); !ok || invocation.command != filepath.Join(b.hostProfile, "bin/workspace-portal") || invocation.message != payload || invocation.outputLimit == 0 {
+			t.Fatal("lost caller metadata, profile path or bounds")
+		}
+		if count == 3 {
+			invocation.receipt.WriteString(`{"isError":false,"content":[{"type":"text","text":"private"}]} {}`)
+			return nil
+		}
+		if err := run(ctx, invocation); err != nil {
+			return err
+		}
+		if count == 1 {
+			if err := os.Symlink(second, b.hostProfile+".next"); err != nil {
+				return err
+			}
+			return os.Rename(b.hostProfile+".next", b.hostProfile)
+		}
+		return nil
+	}
+	var out, diag bytes.Buffer
+	if err := teamMCPCommand(args[:6], strings.NewReader(call+call+call), &out, &diag, deps); err != nil {
+		t.Fatal(err)
+	}
+	replies := teamMCPResponses(t, out.String())
+	if len(replies) != 3 || count != 3 || strings.Contains(out.String(), "private") || teamMCPResult(t, replies[2])["isError"] != true {
+		t.Fatalf("calls=%d responses=%s", count, out.String())
+	}
+	for i, name := range []string{"first", "second"} {
+		result := teamMCPResult(t, replies[i])
+		if result["isError"] != false || result["content"].([]any)[0].(map[string]any)["text"] != name {
+			t.Fatal(result)
+		}
+	}
+}

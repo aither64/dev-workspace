@@ -40,7 +40,7 @@ class WorkspaceHostTest < Minitest::Test
     end
   end
 
-  def test_goal_tool_package_change_requires_same_native_helper_maintenance_cutover
+  def test_goal_tool_package_change_checks_actual_launch_before_preserving_busy_native
     with_reporting_transition_host(reporting_policy: 4) do |host, paths|
       source = host.candidate
       target = File.join(paths.fetch(:root), 'package-two')
@@ -68,11 +68,21 @@ class WorkspaceHostTest < Minitest::Test
       assert(host.send(:valid_reporting_registration_argv?, changed.argv, entry, target))
       refute_equal(same.argv, changed.argv)
       assert_equal(host.send(:normalized_reporting_argv, same.argv), host.send(:normalized_reporting_argv, changed.argv))
-      refute(host.send(:marker_has_semantics?, marker, codex, changed))
-      assert(host.send(:registration_restart_required?, [[entry, changed]], codex))
-      assert(host.send(:codex_restart_required?, [[entry, changed]], codex, package: target, predecessor: source))
       assert_equal(codex, File.realpath(host.send(:codex_for_package, target)))
-      assert(host.send(:maintenance_switch_required?, prepared.merge('candidatePackage' => target)))
+      [source, target].each do |package|
+        path = File.join(package, 'share/workspace-portal/runtime-contract.json')
+        current = File.binread(path)
+        [4, nil, 5.0, 6].each do |policy|
+          File.write(path, JSON.generate(JSON.parse(current).merge('livePackageSwitchPolicy' => policy)))
+          refute(host.send(:marker_has_semantics?, marker, codex, changed))
+          assert(host.send(:registration_restart_required?, [[entry, changed]], codex))
+          assert(host.send(:maintenance_switch_required?, prepared.merge('candidatePackage' => target)))
+        end
+        File.write(path, current)
+      end
+      assert(host.send(:marker_has_semantics?, marker, codex, changed))
+      refute(host.send(:registration_restart_required?, [[entry, changed]], codex))
+      refute(host.send(:maintenance_switch_required?, prepared.merge('candidatePackage' => target)))
 
       [host.instance_variable_get(:@state), host.instance_variable_get(:@profile), entry.fetch('root'),
        'maintain_goal', 'approve', 'required=true'].each do |value|
@@ -82,7 +92,15 @@ class WorkspaceHostTest < Minitest::Test
         refute(host.send(:marker_has_semantics?, marker, codex, invalid), value)
         assert(host.send(:registration_restart_required?, [[entry, invalid]], codex), value)
       end
-      assert_equal(original, File.binread(marker_path), 'admission decisions rewrote the actual launch marker')
+      host.candidate = target
+      host.busy = ['active lead and member']
+      host.events.clear
+      assert_equal(0, host.run('workspace-host', ['switch', '--source', paths.fetch(:source)]), host.instance_variable_get(:@err).string)
+      assert_equal(target, File.realpath(host.instance_variable_get(:@profile)))
+      assert_equal(codex, File.realpath(host.send(:active_codex)))
+      refute(host.events.any? { |event| %i[sessions_quiesced consumers_restarted].include?(event.first) || event.last.to_s.start_with?('workspace-maintenance@') })
+      assert_nil(host.send(:pending_codex_update))
+      assert_equal(original, File.binread(marker_path), 'live switch rewrote the actual launch marker')
     end
   end
 end

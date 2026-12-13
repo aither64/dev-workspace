@@ -1257,8 +1257,9 @@ launch arguments, and native child-thread capacity as each running workspace's
 launch marker. Compatible reporting policies permit the
 package-dependent MCP executable path to change: both complete invocations must validate against their
 own package and the same workspace, state root, profile and tool policy. The
-retained reporting process resolves the selected profile on every report. Other
-argument changes still require idle restart. Catalog defaults, portal code,
+retained reporting process under live-package policy 5 forwards each tool call
+and its native caller metadata to the selected profile. Discovery stays with
+the launch helper. Other argument changes still require a restart. Catalog defaults, portal code,
 session tools and package paths alone do not require a Codex restart. The host refreshes
 registration inventory and restarts the portal and router; Codex, tmux and
 managed terminal clients keep running. Browser clients reconnect to the portal.
@@ -1280,8 +1281,10 @@ roster, grant, message or receipt migration is required.
 Live-package policy 4 also resolves session communication through the current lead
 after a provider switch. Its tool arguments remain unchanged, but live-package
 policies 3 and 4 require separate helper launches. The ordinary transition replaces the
-helper through idle reconciliation or managed maintenance. Later compatible
-policy-4 package updates can preserve the native process. See
+helper through idle reconciliation or managed maintenance. Live-package policy
+4 ties automatic goal calls to the launch package. Policy 5 allows compatible
+profile changes with goals enabled. See [workspace updates](workspace-updates.md)
+and
 [communication recovery](session-communication-upgrade.md#current-leads-after-provider-switches).
 
 `livePackageSwitchPolicy = 2` requires one ordinary daemon/helper cutover from
@@ -2098,9 +2101,10 @@ resumption.
 
 The App Server can start `team_reporting` from a different package than
 `--host-profile` selects. If the helper cannot read the full inventory, compare
-its running executable with the selected profile package. A compatible update
-that keeps the daemon running does not replace its helper or change the
-retained startup registration. An update that crosses a live-package policy
+the launch marker with the selected profile package. Under live-package policy
+5, check both the retained helper that advertises the tools and the selected
+`workspace-portal team-mcp-call` handler that reads the inventory. A compatible
+update preserves the original startup registration. An update that crosses a live-package policy
 boundary requires the [managed cutover](workspace-updates.md). If the daemon
 still starts an incompatible helper, see the [team reporting reconciliation
 procedure](team-reporting-upgrade.md) and its admission and quiescence requirements. After an authorized change, verify tool

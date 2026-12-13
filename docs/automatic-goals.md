@@ -127,6 +127,13 @@ argv. A warm connection from an older registration requires the ordinary idle
 host cutover; selecting a capable package does not add a tool to it. Do not edit
 markers to claim that cutover happened.
 
+With [live-package policy 5](workspace-updates.md), the launch helper sends
+each call to the selected profile. Both packages must support the same dispatch
+policy and goal tool. The selected handler verifies its own executable under
+the transition lock before it checks the lead, turn and goal permission. If the
+profile changes during a call and the result is uncertain, check the current
+goal before deciding whether another change is needed.
+
 After a real helper cutover, existing opted-in leads also need an explicit
 retained-policy refresh. Updating the helper does not replace developer text
 already retained in a warm native thread. POST the existing setting and its exact

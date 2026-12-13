@@ -1898,6 +1898,9 @@ module DevWorkspaceHost
       environment = codex_environment(entry)
       arguments = [codex, *plan.argv, *provider_arguments, *storage_arguments,
                    'app-server', '--listen', "unix://#{runtime.fetch(:codex)}"]
+      # Codex may spawn a new helper long after profile cleanup has removed
+      # the launch generation. Retain one closure per running workspace.
+      root_codex(File.join(plan.package_root, 'bin/workspace-portal'), File.join(runtime.fetch(:root), 'reporting-package'))
       write_registration_marker(entry, codex, plan)
       maintenance_native_startup(entry, codex, plan)
       exec(environment, *arguments)
@@ -2278,13 +2281,10 @@ module DevWorkspaceHost
                           valid_reporting_registration_argv?(launch['argv'], entry, launch['package_root']) &&
                           valid_reporting_registration_argv?(plan.argv, entry, plan.package_root)
 
-      # Goal callbacks verify their own helper against the selected package.
-      # Preserve that authority check by cutting over even with the same Codex.
-      if launch['package_root'] != plan.package_root
-        return false if [launch['package_root'], plan.package_root].any? do |package|
-          contract = JSON.parse(File.binread(File.join(package, 'share/workspace-portal/runtime-contract.json'), 64 * 1024))
-          contract['codexAutomaticGoals'] == 1
-        end
+      # Policy 5 dispatches every tool call through the selected profile.
+      # Older goal handlers require their own package to remain selected.
+      if plan.argv.any? { |arg| arg.start_with?('mcp_servers.team_reporting.tools.maintain_goal.') }
+        return false unless live_package_switch_contract?(launch['package_root']) && live_package_switch_contract?(plan.package_root)
       end
       normalized_reporting_argv(launch['argv']) == normalized_reporting_argv(plan.argv)
     end
@@ -2555,7 +2555,7 @@ module DevWorkspaceHost
       return false if payload.bytesize > 64 * 1024
 
       contract = parse_strict_json_object(payload, 'live package switch contract', 64 * 1024)
-      contract['livePackageSwitchPolicy'] == RUNTIME_CONTRACT.fetch('livePackageSwitchPolicy')
+      RUNTIME_CONTRACT.fetch('livePackageSwitchPolicy').eql?(contract['livePackageSwitchPolicy'])
     rescue Error, SystemCallError
       false
     end

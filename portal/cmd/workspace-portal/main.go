@@ -785,7 +785,9 @@ func run(args []string) error {
 	case "team":
 		return teamCommand(args[1:])
 	case "team-mcp":
-		return teamMCPCommand(args[1:], os.Stdin, os.Stdout, os.Stderr, teamMCPDependencies{})
+		return teamMCPCommand(args[1:], os.Stdin, os.Stdout, os.Stderr, teamMCPDependencies{forwardCalls: true})
+	case "team-mcp-call":
+		return teamMCPCallCommand(args[1:], os.Stdin, os.Stdout, os.Stderr)
 	case "team-preset":
 		return teamPresetCommand(args[1:])
 	case "agent-teams":

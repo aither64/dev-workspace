@@ -1044,8 +1044,8 @@ func TestNativeMonitorOperation(t *testing.T) {
 		LivePolicy      int `json:"livePackageSwitchPolicy"`
 		ReportingPolicy int `json:"workspaceReportingPolicy"`
 	}
-	if err != nil || json.Unmarshal(contractBytes, &contract) != nil || contract.LivePolicy != 4 || contract.ReportingPolicy != 4 {
-		t.Fatalf("native monitor acceptance requires compiled monitor helper policy3/reporting4: %v", err)
+	if err != nil || json.Unmarshal(contractBytes, &contract) != nil || contract.LivePolicy != 5 || contract.ReportingPolicy != 4 {
+		t.Fatalf("native monitor acceptance requires selected-profile helper policy5/reporting4: %v", err)
 	}
 	version, err := exec.Command(native, "--version").Output()
 	if err != nil {
@@ -1340,6 +1340,9 @@ func monitorNativeRoundTrip(t *testing.T, native, candidate, mode, utilityModel 
 		"exec " + quote(filepath.Join(candidate, "bin/workspace-portal")) + " monitor --workspace " + quote(f.root) +
 		" --user-state-root " + quote(f.state) + " --authority-dir " + quote(f.authority) + " --socket " + quote(f.socket) +
 		" --session-slug example --expected-caller-thread-id \"$DEV_SESSION_EXPECTED_MONITOR_THREAD_ID\"\n"
+	if err := os.Symlink(filepath.Join(candidate, "bin/workspace-portal"), filepath.Join(f.profile, "bin/workspace-portal")); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(f.profile, "bin/dev-session"), []byte(dispatcher), 0700); err != nil {
 		t.Fatal(err)
 	}

@@ -574,6 +574,10 @@ class WorkspaceHostTest < Minitest::Test
       1
     end
 
+    def root_codex(command, root)
+      @events << [:gc_root, command, root]
+    end
+
     def exec(*argv)
       @execution = argv
       raise RegistrationExecStop
@@ -788,6 +792,8 @@ class WorkspaceHostTest < Minitest::Test
 
       assert_raises(RegistrationExecStop) { host.send(:run_codex, [entry.fetch('name')]) }
 
+      assert_includes host.events, [:gc_root, File.join(package, 'bin/workspace-portal'),
+        File.join(host.send(:instance_runtime, entry).fetch(:root), 'reporting-package')]
       execution = host.execution.dup
       environment = execution.shift
       home = host.send(:codex_home, entry)

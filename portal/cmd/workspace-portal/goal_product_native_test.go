@@ -732,10 +732,21 @@ func TestNativeGoalProductComposition(t *testing.T) {
 	if err := recovery.Set(ctx, slug, thread, socket, true, true); err != nil {
 		t.Fatal(err)
 	}
-	server, err = portalweb.New(portalweb.Config{Workspace: workspace, BaseURL: "https://fixture.local", UserStateRoot: stateRoot, AuthorityDir: authorityDir, HostProfile: profile, TransitionLock: filepath.Join(stateRoot, "transition.lock"), DevSession: noLifecycle, Tmux: tmux, Codex: client, CodexSocket: socket, CodexVersion: "0.175.0", PackageRoot: pkg, WorkspaceName: registered, RegistrationMarker: marker, VerifyThread: client.VerifyThread, RecoverSessions: true, Logger: log.New(logFile, "portal ", 0)})
-	if err != nil {
-		t.Fatal("production portal setup", err)
+	startPortal := func(packageRoot string) {
+		t.Helper()
+		var err error
+		server, err = portalweb.New(portalweb.Config{
+			Workspace: workspace, BaseURL: "https://fixture.local", UserStateRoot: stateRoot, AuthorityDir: authorityDir,
+			HostProfile: profile, TransitionLock: filepath.Join(stateRoot, "transition.lock"), DevSession: noLifecycle,
+			Tmux: tmux, Codex: client, CodexSocket: socket, CodexVersion: "0.175.0", PackageRoot: packageRoot,
+			WorkspaceName: registered, RegistrationMarker: marker, VerifyThread: client.VerifyThread,
+			RecoverSessions: true, Logger: log.New(logFile, "portal ", 0),
+		})
+		if err != nil {
+			t.Fatal("production portal setup", err)
+		}
 	}
+	startPortal(pkg)
 	httpCall := func(method, path, body string, status int) []byte {
 		t.Helper()
 		r := httptest.NewRequest(method, "https://fixture.local"+path, strings.NewReader(body)).WithContext(ctx)
@@ -782,6 +793,29 @@ func TestNativeGoalProductComposition(t *testing.T) {
 	}
 	originalCreatedAt.Store(original.CreatedAt)
 	send(followup, "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")
+	// The native process still has the launch helper in its argv. Change the
+	// selected executable path before the next tool call on this active turn.
+	selected := filepath.Join(root, "selected")
+	if err := os.CopyFS(selected, os.DirFS(pkg)); err != nil {
+		t.Fatal(err)
+	}
+	// The portal is bound to the profile symlink generation. Replace it
+	// and its client just as a live switch does, keeping native Codex,
+	// its registered helper and the independent observer connected.
+	server.Close()
+	client.Close()
+	if err := os.Symlink(selected, profile+".next"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(profile+".next", profile); err != nil {
+		t.Fatal(err)
+	}
+	if err := agentteams.RequireAutomaticGoalRegistration(marker, stateRoot, registered, workspace, profile); err != nil {
+		t.Fatal(err)
+	}
+	client = newCodexClient(socket, workspace, stateRoot)
+	client.PackageRoot, client.HostProfile, client.CodexHome = selected, profile, home
+	startPortal(selected)
 	close(releaseFollowup)
 	third := next(3)
 	if !goalProductInputContains(third, followup) {

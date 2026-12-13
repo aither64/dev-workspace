@@ -50,7 +50,8 @@ type teamMCPInvocation struct {
 }
 
 type teamMCPDependencies struct {
-	run func(context.Context, teamMCPInvocation) error
+	forwardCalls bool
+	run          func(context.Context, teamMCPInvocation) error
 }
 
 func (dependencies teamMCPDependencies) withDefaults() teamMCPDependencies {
@@ -58,6 +59,7 @@ func (dependencies teamMCPDependencies) withDefaults() teamMCPDependencies {
 		dependencies.run = func(ctx context.Context, invocation teamMCPInvocation) error {
 			command := exec.CommandContext(ctx, invocation.command, invocation.args...)
 			command.Dir = invocation.workDir
+			command.WaitDelay = 5 * time.Second
 			command.Env = invocation.environment
 			command.Stdin = strings.NewReader(invocation.message)
 			// The CLI writes a roster receipt. Neither it nor its errors belong
@@ -81,6 +83,14 @@ func (dependencies teamMCPDependencies) withDefaults() teamMCPDependencies {
 
 func teamMCPCommand(args []string, input io.Reader, output, diagnostics io.Writer, dependencies teamMCPDependencies) error {
 	dependencies = dependencies.withDefaults()
+	binding, err := parseTeamMCPBinding(args, diagnostics)
+	if err != nil {
+		return err
+	}
+	return binding.serve(context.Background(), input, output, diagnostics, dependencies)
+}
+
+func parseTeamMCPBinding(args []string, diagnostics io.Writer) (teamMCPBinding, error) {
 	flags := flag.NewFlagSet("team-mcp", flag.ContinueOnError)
 	flags.SetOutput(diagnostics)
 	stateRoot := flags.String("user-state-root", "", "private user state root")
@@ -91,39 +101,81 @@ func teamMCPCommand(args []string, input io.Reader, output, diagnostics io.Write
 	address := flags.String("member-address", "", "bound member address")
 	memberThreadID := flags.String("member-thread-id", "", "bound member thread ID")
 	if err := flags.Parse(args); err != nil {
-		return err
+		return teamMCPBinding{}, err
 	}
 	if flags.NArg() != 0 || !canonicalAbsolutePath(*stateRoot) || !canonicalAbsolutePath(*workspace) ||
 		!canonicalAbsolutePath(*hostProfile) {
-		return errors.New("team-mcp requires a canonical state root, host profile, workspace, session, lead thread, member address, and member thread")
+		return teamMCPBinding{}, errors.New("team-mcp requires a canonical state root, host profile, workspace, session, lead thread, member address, and member thread")
 	}
 	legacy := *slug != "" || *rootThreadID != "" || *memberThreadID != "" || *address != ""
 	if legacy && (!session.ValidSlug(*slug) || !teamMCPThreadIDPattern.MatchString(*rootThreadID) ||
 		!teamMCPThreadIDPattern.MatchString(*memberThreadID) || !teamMCPAddressPattern.MatchString(*address)) {
-		return errors.New("team-mcp legacy binding requires every exact session, lead and member identity")
+		return teamMCPBinding{}, errors.New("team-mcp legacy binding requires every exact session, lead and member identity")
 	}
 	resolvedWorkspace, err := filepath.EvalSymlinks(*workspace)
 	if err != nil || resolvedWorkspace != *workspace {
-		return errors.New("team-mcp workspace must be an existing canonical directory")
+		return teamMCPBinding{}, errors.New("team-mcp workspace must be an existing canonical directory")
 	}
 	info, err := os.Stat(*workspace)
 	if err != nil || !info.IsDir() {
-		return errors.New("team-mcp workspace must be an existing directory")
+		return teamMCPBinding{}, errors.New("team-mcp workspace must be an existing directory")
 	}
 	store, err := teamruntime.NewStore(*stateRoot, *workspace)
 	if err != nil {
-		return err
+		return teamMCPBinding{}, err
 	}
 	// Keep the profile symlink in this path. Each report must dispatch through
 	// the currently selected generation, including from a retained MCP process.
 	devSession := filepath.Join(*hostProfile, "bin", "dev-session")
 	if info, err := os.Stat(devSession); err != nil || !info.Mode().IsRegular() || info.Mode()&0o111 == 0 {
-		return errors.New("team-mcp cannot find the selected profile dev-session command")
+		return teamMCPBinding{}, errors.New("team-mcp cannot find the selected profile dev-session command")
 	}
 	binding := teamMCPBinding{stateRoot: *stateRoot, workspace: *workspace, slug: *slug,
 		rootThreadID: *rootThreadID, address: *address, memberThreadID: *memberThreadID,
 		devSession: devSession, hostProfile: *hostProfile, workDir: filepath.Join(*workspace, "work", *slug), store: store}
-	return binding.serve(context.Background(), input, output, diagnostics, dependencies.run)
+	return binding, nil
+}
+
+// The daemon retains the discovery schema and stdio connection. Route the
+// original tools/call params, including native _meta, to the selected package.
+// Never replay a failed call: the selected handler may already have acted.
+func (b teamMCPBinding) forwardCall(ctx context.Context, raw json.RawMessage, run func(context.Context, teamMCPInvocation) error) any {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute+5*time.Second)
+	defer cancel()
+	var receipt bytes.Buffer
+	invocation := teamMCPInvocation{
+		command: filepath.Join(b.hostProfile, "bin", "workspace-portal"), workDir: b.workspace,
+		args:    []string{"team-mcp-call", "--user-state-root", b.stateRoot, "--workspace", b.workspace, "--host-profile", b.hostProfile},
+		message: string(raw), receipt: &receipt, outputLimit: 4 << 20,
+	}
+	var result struct {
+		IsError *bool `json:"isError"`
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	if run(ctx, invocation) != nil || teamMCPDecode(receipt.Bytes(), &result) != nil ||
+		result.IsError == nil || len(result.Content) != 1 || result.Content[0].Type != "text" {
+		return teamMCPToolResult("The workspace could not confirm the tool result. Check the current state before retrying.", true)
+	}
+	return teamMCPToolResult(result.Content[0].Text, *result.IsError)
+}
+
+// One bounded call per process so even a warm native connection uses current
+// roster readers and policy. The goal handler also proves its executable under
+// the transition lock. Other tools recheck admission in the stable host CLI.
+func teamMCPCallCommand(args []string, input io.Reader, output, diagnostics io.Writer) error {
+	b, err := parseTeamMCPBinding(args, diagnostics)
+	if err != nil {
+		return err
+	}
+	raw, err := io.ReadAll(io.LimitReader(input, teamMCPMaxLineBytes+1))
+	if err != nil || len(raw) > teamMCPMaxLineBytes || b.slug != "" {
+		return errors.New("invalid workspace tool request")
+	}
+	result := b.call(context.Background(), raw, diagnostics, (teamMCPDependencies{}).withDefaults().run)
+	return json.NewEncoder(output).Encode(result)
 }
 
 func (binding teamMCPBinding) ready() error {
@@ -214,7 +266,7 @@ func teamMCPValidID(id json.RawMessage) bool {
 }
 
 func (binding teamMCPBinding) serve(ctx context.Context, input io.Reader, output, diagnostics io.Writer,
-	run func(context.Context, teamMCPInvocation) error) error {
+	deps teamMCPDependencies) error {
 	scanner := bufio.NewScanner(input)
 	scanner.Buffer(make([]byte, 4096), teamMCPMaxLineBytes)
 	encoder := json.NewEncoder(output)
@@ -261,7 +313,11 @@ func (binding teamMCPBinding) serve(ctx context.Context, input io.Reader, output
 				}, "required": []string{"message", "message_id"}, "additionalProperties": false},
 			}, communicationMCPTool(), monitorMCPTool(), goalMCPTool()}}
 		case "tools/call":
-			response.Result = binding.call(ctx, request.Params, diagnostics, run)
+			if deps.forwardCalls && binding.slug == "" {
+				response.Result = binding.forwardCall(ctx, request.Params, deps.run)
+			} else {
+				response.Result = binding.call(ctx, request.Params, diagnostics, deps.run)
+			}
 		default:
 			response.Error = &teamMCPError{Code: -32601, Message: "Method not found"}
 		}

@@ -16,12 +16,25 @@ that the helper advertise `local` and `ci` monitor sources and verify caller
 ownership and start arguments before dispatch. The transitions from 1 to 2 and
 from 2 to 3 require a daemon restart even when the Codex executable and
 validated startup arguments are unchanged. Policy 4 requires current-lead
-communication caller resolution after provider switches. Moving from policy 3 to 4 also requires a daemon/helper cutover; the
-reporting policy and stored state formats stay unchanged. Compatible updates
-within policy 4 can keep the daemon running unless goal management is enabled in
-the launch contract. Goal-management callbacks are tied to the helper package,
-so changing that package requires a daemon/helper cutover even when the native
-binary is unchanged.
+communication caller resolution after provider switches. Moving from policy 3
+to 4 requires a daemon/helper cutover. Under policy 4 a launch with automatic
+goals also requires a cutover whenever the helper package changes.
+
+Live-package policy 5 keeps the registered tool list and dispatches each call
+through the selected profile. The host retains the launch package as a Nix
+garbage collection root so Codex can still start a helper after profile cleanup.
+A compatible application switch can now keep active turns running with automatic
+goals enabled. The portal and router restart and browsers reconnect. The native
+process, its socket and the original registration marker stay in place.
+
+Crossing the policy 5 boundary in either direction requires a planned cutover.
+Profile recovery remains [forward-only](workspace-portal.md). Retry the original
+switch or use a compatible newer package. The daemon starts its helper from a command
+line override. Changing the profile or reloading file configuration cannot
+replace that command. Changes to tool discovery, caller metadata or startup
+arguments still need a compatible launch. Follow the
+[goal rollback procedure](automatic-goals.md#package-compatibility) before
+selecting an older goal handler.
 
 Start the ordinary switch from the selected source package. After cutover,
 verify the new launch marker, the serving helper executable, and monitor tool

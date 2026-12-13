@@ -12,9 +12,10 @@ Complete review, verification, exact builds and snapshot preparation before
 activation. Keep the normal system-before-profile order and machine reservation.
 
 A package-only MCP command-path change is compatible when both complete
-invocations retain the same reporting policy, authorities and tools. The host
-preserves the actual launch marker and the retained helper dispatches each
-report through the selected profile. A reporting-policy change requires daemon
+invocations retain the same reporting policy, authorities and tools and meet
+the [live-package requirements](workspace-updates.md). With live-package policy
+5 the host preserves the actual launch marker and the retained helper dispatches
+each call through the selected profile. A reporting-policy change requires daemon
 replacement even when the native executable is unchanged. When maintenance is
 available, the ordinary update uses the pause, interruption and resume workflow
 in [Workspace package updates](workspace-updates.md). Otherwise, reconciliation
