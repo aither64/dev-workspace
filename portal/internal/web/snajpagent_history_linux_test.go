@@ -466,6 +466,9 @@ func newProtectedHistoryFixtureWithPeer(t *testing.T, sensitive, attachments, co
 	if committed {
 		spec.Worker.ManagedNewV1 = planDigest(receipt.Request.InitialInput.OperationID + receipt.Request.InitialInput.WireSHA256)
 	}
+	if peer.configureRetained != nil {
+		peer.configureRetained(&receipt, &spec)
+	}
 	slug := receipt.Request.Slug
 	ctx := t.Context()
 	if _, err := s.acceptSnajpagentCreation(ctx, prepared, receipt); err != nil {

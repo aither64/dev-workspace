@@ -13,6 +13,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/stop"
@@ -73,7 +74,7 @@ type archiveComposerScope struct {
 	initialID    string
 	configDigest string
 	provider     string
-	selectable   bool
+	menu         *providerconfig.LaunchMenu
 	stop         stop.Settled
 	stopID       string
 	retiredStops map[string]stop.Intent
@@ -226,22 +227,16 @@ func (s archiveComposerScope) matchesSettings(raw json.RawMessage) bool {
 		"effort", "host_provider", "model", "provider", "selectable"}); err != nil {
 		return false
 	}
-	var settings struct {
-		AuthorityRevision string `json:"authority_revision"`
-		CatalogRevision   string `json:"catalog_revision"`
-		ConfigDigest      string `json:"config_digest"`
-		Effort            string `json:"effort"`
-		HostProvider      string `json:"host_provider"`
-		Model             string `json:"model"`
-		Provider          string `json:"provider"`
-		Selectable        bool   `json:"selectable"`
+	var settings snajpagentSavedSelection
+	if json.Unmarshal(raw, &settings) != nil || !settings.valid() ||
+		settings.ConfigDigest != s.configDigest || settings.Selectable != (s.menu != nil) {
+		return false
 	}
-	return json.Unmarshal(raw, &settings) == nil && settings.ConfigDigest == s.configDigest && settings.Selectable == s.selectable &&
-		settings.HostProvider == s.provider && validSnajpagentFrontierSelection(snajpagentFrontierSelection{
-		HostProvider: settings.HostProvider, Provider: settings.Provider, Model: settings.Model, Effort: settings.Effort,
-		ConfigDigest: settings.ConfigDigest, AuthorityRevision: settings.AuthorityRevision,
-		CatalogRevision: settings.CatalogRevision, Selectable: settings.Selectable,
-	})
+	if s.menu == nil {
+		return settings.HostProvider == s.provider
+	}
+	return settings.AuthorityRevision == s.menu.AuthorityRevision && settings.CatalogRevision == s.configDigest &&
+		settings.HostProvider == snajpagentArchiveMenuHost(s.menu, settings.Provider, settings.Model, settings.Effort)
 }
 
 func archiveComposerQueueMatches(raw json.RawMessage, seq uint64) bool {

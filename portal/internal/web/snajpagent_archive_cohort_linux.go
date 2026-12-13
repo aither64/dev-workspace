@@ -409,7 +409,7 @@ func sampleSnajpagentArchiveMembers(ctx context.Context, services snajpagentArch
 			return resultCohort, zeroPlan, err
 		}
 		writer := snajpagentArchiveWriterIdle{dotdir: worker.Native.Dotdir, executable: executable, owner: ready.Worker.Owner,
-			ref: ref, initial: ready.FirstInput, last: ready.FirstInput.Sequence, emptyQueue: true, continuity: continuity}
+			ref: ref, initial: ready.FirstInput, last: ready.FirstInput.Sequence, worker: worker.Request, emptyQueue: true, continuity: continuity}
 		cut, err := verifySnajpagentArchiveWriterIdle(ctx, services, writer, verifyHost, check, reopen, verifyLocal)
 		if err != nil {
 			return SnajpagentArchiveCohort{}, zeroPlan, err

@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
@@ -86,6 +88,7 @@ type snajpagentArchiveServices struct {
 	launch            func(string, supervisor.Observation, supervisor.WorkerRequestRef, ownerlaunch.Owner, string, string) (supervisor.WorkerLaunchProjection, error)
 	open              func(context.Context, *history.HelperPool, snajpagentProtectedSourceRequest) (snajpagentPinnedHistory, error)
 	snapshot          func(context.Context, ownerlaunch.JournalSnapshot, string) (ownerlaunch.StoppedJournalSnapshot, error)
+	queueEmpty        func(context.Context, ownerlaunch.JournalSnapshot, string, func(context.Context) error) error
 }
 
 type SnajpagentArchiveSample struct {
@@ -173,8 +176,39 @@ func (s *Server) preflightSnajpagentArchive(ctx context.Context, request session
 		}
 		return proof, nil
 	}
-	lead, proof, err := s.openSnajpagentArchiveLead(ctx, scope, request, access, services, admit)
+	lead, retained, err := s.openSnajpagentArchiveLead(ctx, scope, request, access, services, admit)
 	if err != nil {
+		return sample, sessionlaunch.ErrHeld
+	}
+	proof := retained.admission
+	var menu *providerconfig.LaunchMenu
+	var selectableConfig []byte
+	if lead.Spec.Worker.AllowPrimarySelection {
+		installed := s.config.SnajpagentNew
+		if installed == nil || installed.SelectionMenu == nil || s.checkSnajpagentProviderMenu(ctx) != nil ||
+			lead.Spec.Worker.ConfigDigest != retained.receipt.Snajpagent.ConfigDigest {
+			return sample, sessionlaunch.ErrHeld
+		}
+		frozen := installed.SelectionMenu.Clone()
+		if frozen.Validate() != nil {
+			return sample, sessionlaunch.ErrHeld
+		}
+		selectableConfig, err = snajpagentAcceptedProvider(selectableProviderConfig(frozen), retained.receipt, &frozen)
+		if err != nil {
+			return sample, sessionlaunch.ErrHeld
+		}
+		menu = &frozen
+	}
+	readLaunch := services.launch
+	if readLaunch == nil {
+		readLaunch = supervisor.ReadWorkerLaunch
+	}
+	projection, err := readLaunch(
+		lead.Spec.InstanceDirectory, lead.Supervisor, lead.Worker, lead.Owner,
+		filepath.Join(lead.Spec.Descriptor.AppStorePath, "bin", "snajpagent"), services.authDirectory,
+	)
+	if err != nil || projection.Request != lead.Spec.Worker || projection.Native.AuthDirectory != services.authDirectory ||
+		projection.Predecessor.Worker != lead.Worker || menu != nil && !bytes.Equal(projection.Config, selectableConfig) || !local(ctx) {
 		return sample, sessionlaunch.ErrHeld
 	}
 	ref.NativeID = lead.Owner.SessionID
@@ -205,15 +239,16 @@ func (s *Server) preflightSnajpagentArchive(ctx context.Context, request session
 	recheck := func(ctx context.Context) error {
 		return recheckSnajpagentReceiptAdmission(ctx, scope, admit, proof)
 	}
-	last, communicationPlan, composer, err := readSnajpagentArchiveInputs(ctx, scope, ref, issued, proof, settled, services, recheck, lead.Binding.Revision, continuity)
+	last, communicationPlan, composer, err := readSnajpagentArchiveInputs(ctx, scope, ref, issued, proof, settled, services, menu, recheck, lead.Binding.Revision, continuity)
 	if err != nil || recheck(ctx) != nil ||
 		communicationPlan.cut.Digest != "" && (s.config.SnajpagentNew == nil || s.config.SnajpagentNew.CheckTeam == nil || s.config.SnajpagentNew.CheckTeam(ctx) != nil) ||
 		access.requireCommunicationExpired && communicationPlan.cut.Active {
 		return sample, sessionlaunch.ErrHeld
 	}
 	reopen := func(ctx context.Context) error {
-		current, admission, err := s.openSnajpagentArchiveLead(ctx, scope, request, access, services, admit)
-		if err != nil || admission != proof || !reflect.DeepEqual(current, lead) {
+		current, retained, err := s.openSnajpagentArchiveLead(ctx, scope, request, access, services, admit)
+		if err != nil || retained.admission != proof || !reflect.DeepEqual(current, lead) ||
+			menu != nil && s.checkSnajpagentProviderMenu(ctx) != nil {
 			return sessionlaunch.ErrHeld
 		}
 		return nil
@@ -231,22 +266,10 @@ func (s *Server) preflightSnajpagentArchive(ctx context.Context, request session
 		}
 		return nil
 	}
-	snapshot, err := verifySnajpagentArchiveIdle(ctx, services, lead, ref, settled, last, recheck, reopen, local, access.team, continuity, verifySettled)
+	snapshot, err := verifySnajpagentArchiveIdle(ctx, services, lead, ref, settled, last, recheck, reopen, local, access.team, continuity, verifySettled, menu)
 	if err != nil || !local(ctx) || !composer.coveredBy(history.Watermark{
 		Sequence: snapshot.Sequence, End: snapshot.End, SHA256: snapshot.SHA256,
 	}) {
-		return sample, sessionlaunch.ErrHeld
-	}
-	readLaunch := services.launch
-	if readLaunch == nil {
-		readLaunch = supervisor.ReadWorkerLaunch
-	}
-	projection, err := readLaunch(
-		lead.Spec.InstanceDirectory, lead.Supervisor, lead.Worker, lead.Owner,
-		filepath.Join(lead.Spec.Descriptor.AppStorePath, "bin", "snajpagent"), services.authDirectory,
-	)
-	if err != nil || projection.Request != lead.Spec.Worker || projection.Native.AuthDirectory != services.authDirectory ||
-		projection.Predecessor.Worker != lead.Worker || !local(ctx) {
 		return sample, sessionlaunch.ErrHeld
 	}
 	ready, err := json.Marshal(lead)
@@ -306,29 +329,31 @@ func (s *Server) archiveLocksCurrent(slug string, locks snajpagentArchiveLocks) 
 
 func (s *Server) openSnajpagentArchiveLead(ctx context.Context, scope SnajpagentReceiptScope, request sessionlifecycle.ArchiveRequest,
 	access snajpagentArchiveAccess, services snajpagentArchiveServices, admit SnajpagentReceiptAdmit,
-) (sessionlaunch.LeadCustody, SnajpagentReceiptAdmission, error) {
+) (sessionlaunch.LeadCustody, admittedSnajpagentReceipt, error) {
 	var zero sessionlaunch.LeadCustody
+	var noReceipt admittedSnajpagentReceipt
 	var noProof SnajpagentReceiptAdmission
 	retained, err := openAdmittedSnajpagentReceipt(ctx, scope, admit)
 	if err != nil {
-		return zero, noProof, sessionlaunch.ErrHeld
+		return zero, noReceipt, sessionlaunch.ErrHeld
 	}
 	if err := retained.directory.Close(); err != nil {
-		return zero, noProof, sessionlaunch.ErrHeld
+		return zero, noReceipt, sessionlaunch.ErrHeld
 	}
+	retained.directory = nil
 	input := retained.receipt.Request
 	if retained.facts.Creation != request.Creation || input.Profile != providerconfig.Gateway ||
 		input.HostProvider != services.gateway || input.AutomaticGoal || input.InitialInput.Text == "" ||
 		len(input.InitialInput.AttachmentIDs) != 0 {
-		return zero, noProof, sessionlaunch.ErrHeld
+		return zero, noReceipt, sessionlaunch.ErrHeld
 	}
 	if !access.ownsLifecycle && s.requireSnajpagentCreationAdmission(ctx, access.locks.transition, retained.receipt) != nil {
-		return zero, noProof, sessionlaunch.ErrHeld
+		return zero, noReceipt, sessionlaunch.ErrHeld
 	}
 	binding, err := (session.BackendBindingStore{Root: scope.UserStateRoot, Workspace: scope.Workspace}).LoadRetained(scope.Slug)
 	if err != nil || len(binding.Conversations) == 0 || access.team == nil && len(binding.Conversations) != 1 || binding.Conversations[0].Address != "lead" ||
 		binding.Conversations[0].Incarnation != request.Creation.LeadIncarnation {
-		return zero, noProof, sessionlaunch.ErrHeld
+		return zero, noReceipt, sessionlaunch.ErrHeld
 	}
 	frozen := func(ctx context.Context, selected SnajpagentReceiptScope) (SnajpagentReceiptAdmission, error) {
 		if recheckSnajpagentReceiptAdmission(ctx, selected, admit, retained.admission) != nil {
@@ -347,29 +372,29 @@ func (s *Server) openSnajpagentArchiveLead(ctx context.Context, scope Snajpagent
 		lead.Spec.WorkspaceUID != uint32(os.Geteuid()) ||
 		lead.Spec.InstanceDirectory != filepath.Join(services.hostRoot, "instances", lead.Spec.Descriptor.InstanceID) ||
 		lead.Spec.Worker.WorkingDirectory != filepath.Join(scope.Workspace, "work", scope.Slug) {
-		return zero, noProof, sessionlaunch.ErrHeld
+		return zero, noReceipt, sessionlaunch.ErrHeld
 	}
 	target, err := (sessionlifecycle.Retained{Binding: lead.Binding, Descriptor: lead.Spec.Descriptor,
 		Invocation: lead.Running.InvocationRef}).Target()
 	if err != nil || target != access.target ||
 		!emptySnajpagentClaimDirectory(scope.UserStateRoot, (primaryselection.Store{Root: scope.UserStateRoot}).RetainedDirectory(scope.Workspace)) {
-		return zero, noProof, sessionlaunch.ErrHeld
+		return zero, noReceipt, sessionlaunch.ErrHeld
 	}
 	if access.team != nil {
-		return lead, retained.admission, nil
+		return lead, retained, nil
 	}
 	team := userstate.WorkspaceDirectory(scope.UserStateRoot, "codex-teams", scope.Workspace)
 	directory, err := openRetainedSnajpagentDirectory(scope.UserStateRoot, "codex-teams", filepath.Base(team))
 	if err != nil {
-		return zero, noProof, sessionlaunch.ErrHeld
+		return zero, noReceipt, sessionlaunch.ErrHeld
 	}
 	var info unix.Stat_t
 	err = unix.Fstatat(int(directory.Fd()), scope.Slug+".json", &info, unix.AT_SYMLINK_NOFOLLOW)
 	closeErr := directory.Close()
 	if !errors.Is(err, os.ErrNotExist) || closeErr != nil {
-		return zero, noProof, sessionlaunch.ErrHeld
+		return zero, noReceipt, sessionlaunch.ErrHeld
 	}
-	return lead, retained.admission, nil
+	return lead, retained, nil
 }
 
 func (s *Server) snajpagentArchiveCatalogCurrent(ctx context.Context) bool {
@@ -397,7 +422,7 @@ func openSnajpagentArchiveDelivery(ctx context.Context, scope SnajpagentReceiptS
 
 func readSnajpagentArchiveInputs(ctx context.Context, scope SnajpagentReceiptScope, ref agentbackend.ConversationRef,
 	lead sessionlaunch.LeadCustody, proof SnajpagentReceiptAdmission, settled stop.Settled, services snajpagentArchiveServices,
-	check func(context.Context) error, bindingThrough uint64, continuity ...sessionlaunch.WriterContinuity,
+	menu *providerconfig.LaunchMenu, check func(context.Context) error, bindingThrough uint64, continuity ...sessionlaunch.WriterContinuity,
 ) (uint64, archiveCommunicationPlan, archiveComposerCut, error) {
 	var zero archiveCommunicationPlan
 	var composer archiveComposerCut
@@ -440,7 +465,7 @@ func readSnajpagentArchiveInputs(ctx context.Context, scope SnajpagentReceiptSco
 		if err == nil {
 			composerScope := archiveComposerScope{ref: ref, owner: lead.Owner, binding: lead.Binding.Revision,
 				receipt: proof, initialID: lead.Input.RequestID, configDigest: lead.Spec.Worker.ConfigDigest,
-				provider: services.gateway, selectable: lead.Spec.Worker.AllowPrimarySelection, stop: settled, stopID: stopID}
+				provider: services.gateway, menu: menu, stop: settled, stopID: stopID}
 			if len(continuity) == 1 {
 				composerScope.continuity = continuity[0]
 			}
@@ -575,6 +600,7 @@ func verifySnajpagentArchiveIdle(ctx context.Context, services snajpagentArchive
 	ref agentbackend.ConversationRef, settled stop.Settled, last uint64, check, reopen func(context.Context) error,
 	local func(context.Context) bool, team *snajpagentArchiveTeamRead, continuity sessionlaunch.WriterContinuity,
 	verifySettled func(context.Context, ownerlaunch.JournalSnapshot, string, sessionview.State) error,
+	menu *providerconfig.LaunchMenu,
 ) (ownerlaunch.StoppedJournalSnapshot, error) {
 	host := snajpagentArchiveCurrentHost{snajpagentArchiveHost: services.host, invocation: lead.Running.InvocationRef, check: check}
 	verifyOwner := func(ctx context.Context) (string, error) {
@@ -585,7 +611,7 @@ func verifySnajpagentArchiveIdle(ctx context.Context, services snajpagentArchive
 	}
 	writer := snajpagentArchiveWriterIdle{dotdir: filepath.Join(lead.Spec.InstanceDirectory, "members", "lead", "dotdir"),
 		executable: filepath.Join(lead.Spec.Descriptor.AppStorePath, "bin", "snajpagent"), owner: lead.Owner,
-		ref: ref, initial: lead.Input, settled: settled, selectable: lead.Spec.Worker.AllowPrimarySelection, last: last,
+		ref: ref, initial: lead.Input, settled: settled, worker: lead.Spec.Worker, menu: menu, last: last,
 		emptyQueue: team != nil || continuity.Incoming != nil, continuity: continuity, verifySettled: verifySettled}
 	return verifySnajpagentArchiveWriterIdle(ctx, services, writer, verifyOwner, check, reopen, local)
 }
@@ -598,7 +624,8 @@ type snajpagentArchiveWriterIdle struct {
 	initial            sessionview.Receipt
 	settled            stop.Settled
 	last               uint64
-	selectable         bool
+	worker             supervisor.WorkerRequest
+	menu               *providerconfig.LaunchMenu
 	emptyQueue         bool
 	verifySettled      func(context.Context, ownerlaunch.JournalSnapshot, string, sessionview.State) error
 }
@@ -660,12 +687,15 @@ func verifySnajpagentArchiveWriterIdle(ctx context.Context, services snajpagentA
 		}
 		settled.FinalIdle, settled.GoalSetRevision = stop.Bound(bound), state.ActiveGoals.GoalSetRevision
 	}
-	idle := func(ctx context.Context) bool {
+	idle := func(ctx context.Context) (sessionview.State, bool) {
 		state, err := pin.observe(ctx)
-		return err == nil && archiveIdleAt(state, writer.owner, bound, settled, writer.selectable)
+		return state, err == nil && archiveIdleAt(state, writer.owner, bound, settled, writer.worker, writer.menu)
 	}
-	if !idle(ctx) || check(ctx) != nil || writer.emptyQueue &&
-		verifySnajpagentArchiveQueueEmpty(ctx, pin.snapshot, group, check) != nil {
+	if services.queueEmpty == nil {
+		services.queueEmpty = verifySnajpagentArchiveQueueEmpty
+	}
+	first, ok := idle(ctx)
+	if !ok || check(ctx) != nil || writer.emptyQueue && services.queueEmpty(ctx, pin.snapshot, group, check) != nil {
 		return zero, sessionlaunch.ErrHeld
 	}
 	page, err := pin.source.ReadHistoryPage(ctx, history.PageRequest{Target: writer.ref, Watermark: bound, Before: bound.Sequence + 1})
@@ -679,8 +709,13 @@ func verifySnajpagentArchiveWriterIdle(ctx context.Context, services snajpagentA
 	if current, err := verifyOwner(ctx); err != nil || current != group || check(ctx) != nil {
 		return zero, sessionlaunch.ErrHeld
 	}
-	if services.detached(ctx, dotdir, executable, writer.owner) != nil || !local(ctx) ||
-		!idle(ctx) || !archiveJournalAtEOF(pin.snapshot) {
+	if services.detached(ctx, dotdir, executable, writer.owner) != nil || !local(ctx) {
+		return zero, sessionlaunch.ErrHeld
+	}
+	final, ok := idle(ctx)
+	if !ok || writer.worker.AllowPrimarySelection && (first.SettingsRevision != final.SettingsRevision ||
+		first.Provider != final.Provider || first.Model != final.Model || first.Effort != final.Effort) ||
+		!archiveJournalAtEOF(pin.snapshot) {
 		return zero, sessionlaunch.ErrHeld
 	}
 	if services.snapshot == nil {
@@ -698,15 +733,44 @@ func verifySnajpagentArchiveWriterIdle(ctx context.Context, services snajpagentA
 	return stopped, nil
 }
 
-func archiveIdleAt(state sessionview.State, owner ownerlaunch.Owner, bound history.Watermark, settled stop.Settled, selectable bool) bool {
+func archiveIdleAt(state sessionview.State, owner ownerlaunch.Owner, bound history.Watermark, settled stop.Settled,
+	worker supervisor.WorkerRequest, menu *providerconfig.LaunchMenu,
+) bool {
 	goals := state.ActiveGoals
-	return !state.Active && state.ActiveTurnID == "" && state.ManagedNewOffV1 != selectable &&
-		state.ManagedNewSelectV1 == selectable && state.Provider == string(providerconfig.Gateway) &&
+	return !state.Active && state.ActiveTurnID == "" &&
+		snajpagentGoalMarkerMatches(state, worker.GoalPolicyV1, worker.AllowPrimarySelection) &&
+		archiveProviderAt(state, worker.AllowPrimarySelection, menu) &&
 		goals.Owner == (sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID}) &&
 		goals.TurnID == "" && goals.ActiveGoalCount == 0 && goals.GoalSetRevision <= bound.Sequence &&
 		bound == (history.Watermark{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}) &&
 		(settled.FinalIdle == (stop.Bound{}) ||
 			settled.FinalIdle == stop.Bound(bound) && settled.GoalSetRevision == goals.GoalSetRevision)
+}
+
+func archiveProviderAt(state sessionview.State, selectable bool, menu *providerconfig.LaunchMenu) bool {
+	if !selectable {
+		return state.Provider == string(providerconfig.Gateway)
+	}
+	return messageDigestPattern.MatchString(state.SettingsRevision) &&
+		snajpagentArchiveMenuHost(menu, state.Provider, state.Model, state.Effort) != ""
+}
+
+func snajpagentArchiveMenuHost(menu *providerconfig.LaunchMenu, provider, model, effort string) string {
+	if menu == nil {
+		return ""
+	}
+	for _, profile := range menu.Profiles {
+		if string(profile.Native) != provider {
+			continue
+		}
+		for _, row := range profile.Models {
+			if row.ID == model && slices.Contains(row.Efforts, effort) {
+				return profile.HostProvider
+			}
+		}
+		break
+	}
+	return ""
 }
 
 func archiveJournalAtEOF(snapshot ownerlaunch.JournalSnapshot) bool {

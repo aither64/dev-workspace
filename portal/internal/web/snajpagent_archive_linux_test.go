@@ -13,8 +13,10 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aither64/codex-web/conversation/backend"
+	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
@@ -139,6 +141,11 @@ func newArchiveFixture(t *testing.T, launchApp ...string) *archiveFixture {
 	if len(launchApp) == 1 {
 		peer.launchAppStorePath = launchApp[0]
 	}
+	return newArchiveFixtureWithPeer(t, peer, 1)
+}
+
+func newArchiveFixtureWithPeer(t *testing.T, peer *snajpagentCompositionPeer, storeVersion int) *archiveFixture {
+	t.Helper()
 	historyFixture := newProtectedHistoryFixtureWithPeer(t, false, false, true, peer, "fixture-gateway")
 	f := &archiveFixture{protectedHistoryFixture: historyFixture}
 	s, scope := f.server, f.audience.receipt
@@ -227,7 +234,7 @@ func newArchiveFixture(t *testing.T, launchApp ...string) *archiveFixture {
 	predecessorHost.Descriptor.AppStorePath = "/nix/store/" + strings.Repeat("a", 32) + "-fixture"
 	f.services = snajpagentArchiveServices{
 		host: archiveFixtureHost{f: f, t: t}, hostRoot: f.config.SnajpagentHistory.HostStateRoot,
-		gateway: "fixture-gateway", authDirectory: authDirectory, storeVersion: 1,
+		gateway: "fixture-gateway", authDirectory: authDirectory, storeVersion: storeVersion,
 		launch: func(instance string, host supervisor.Observation, ref supervisor.WorkerRequestRef, owner ownerlaunch.Owner,
 			executable, auth string,
 		) (supervisor.WorkerLaunchProjection, error) {
@@ -258,7 +265,8 @@ func newArchiveFixture(t *testing.T, launchApp ...string) *archiveFixture {
 			f.opens.Add(1)
 			want := snajpagentProtectedSourceRequest{dotdir: f.snapshot.Dotdir, executable: f.snapshot.Executable,
 				cgroup: f.lead.Running.ControlGroup, owner: f.snapshot.Owner, ref: f.audience.handle.Conversation,
-				policyRevision: "protected-pairs-v1", initialID: f.initialID, initialSequence: f.initialSeq, paging: true}
+				policyRevision: "protected-pairs-v1", initialID: f.initialID, initialSequence: f.initialSeq, paging: true,
+				turns: f.services.turns}
 			if pool == nil || req != want {
 				t.Fatal("did not pin the original protected paging scope")
 			}
@@ -301,7 +309,7 @@ func newArchiveFixture(t *testing.T, launchApp ...string) *archiveFixture {
 			return f.stopped, ctx.Err()
 		},
 	}
-	if err := provisionSnajpagentArchiveFixture(t.Context(), s); err != nil {
+	if err := provisionSnajpagentArchiveFixture(t.Context(), s, f.services.storeVersion); err != nil {
 		t.Fatal(err)
 	}
 	f.worker = supervisor.ManagedResumePredecessor{Host: predecessorHost, Worker: f.lead.Worker,
@@ -309,7 +317,7 @@ func newArchiveFixture(t *testing.T, launchApp ...string) *archiveFixture {
 	return f
 }
 
-func provisionSnajpagentArchiveFixture(ctx context.Context, s *Server) (err error) {
+func provisionSnajpagentArchiveFixture(ctx context.Context, s *Server, storeVersion int) (err error) {
 	config := s.config
 	transition, release, err := s.acquireTransitionContext(ctx, unix.LOCK_EX)
 	if err != nil {
@@ -320,7 +328,7 @@ func provisionSnajpagentArchiveFixture(ctx context.Context, s *Server) (err erro
 		return err
 	}
 	scope := inputdelivery.ManagedProvisionScope{
-		WorkspaceName: config.WorkspaceName, Workspace: config.Workspace, StoreVersion: 1,
+		WorkspaceName: config.WorkspaceName, Workspace: config.Workspace, StoreVersion: storeVersion,
 	}
 	store, err := inputdelivery.ProvisionManaged(ctx, config.UserStateRoot, scope,
 		func(ctx context.Context, run func() error) error {
@@ -653,16 +661,302 @@ func TestSnajpagentArchiveComposerBindsOriginalWriterActionAndCut(t *testing.T) 
 
 func TestSnajpagentArchiveIdleRequiresTheOriginalProviderPolicy(t *testing.T) {
 	owner := ownerlaunch.Owner{SessionID: strings.Repeat("a", 32), InstanceID: strings.Repeat("b", 32)}
-	state := sessionview.State{Sequence: 5, End: 1024, SHA256: planDigest("archive idle"),
-		Provider: string(providerconfig.Gateway), ManagedNewSelectV1: true,
+	member := supervisor.WorkerRequest{Member: "implementer0"}
+	state := sessionview.State{Sequence: 5, End: 1024, SHA256: planDigest("member archive idle"),
+		Provider: string(providerconfig.Gateway), ManagedNewOffV1: true,
 		ActiveGoals: sessionview.ActiveGoals{Owner: sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID}}}
 	bound := history.Watermark{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}
-	if !archiveIdleAt(state, owner, bound, stop.Settled{}, true) || archiveIdleAt(state, owner, bound, stop.Settled{}, false) {
-		t.Fatal("the selectable idle cut used the wrong proof lane")
+	if !archiveIdleAt(state, owner, bound, stop.Settled{}, member, nil) {
+		t.Fatal("the legacy fixed member was refused")
 	}
-	state.ManagedNewOffV1, state.ManagedNewSelectV1 = true, false
-	if !archiveIdleAt(state, owner, bound, stop.Settled{}, false) || archiveIdleAt(state, owner, bound, stop.Settled{}, true) {
-		t.Fatal("the fixed idle cut used the wrong proof lane")
+	for _, change := range []func(*sessionview.State){
+		func(s *sessionview.State) { s.ManagedNewOffV1, s.ManagedNewSelectV1 = false, true },
+		func(s *sessionview.State) {
+			s.ManagedNewOffV1 = false
+			s.GoalPolicy = sessionview.ManagedGoalPolicy{Phase: sessionview.GoalPolicyActive}
+		},
+		func(s *sessionview.State) { s.Provider = string(providerconfig.Subscription) },
+	} {
+		crossed := state
+		change(&crossed)
+		if archiveIdleAt(crossed, owner, bound, stop.Settled{}, member, nil) {
+			t.Fatal("the fixed member admitted a crossed marker or provider")
+		}
+	}
+}
+
+func newQualifiedArchiveFixture(t *testing.T, selectable bool) *archiveFixture {
+	t.Helper()
+	peer := newSnajpagentCompositionPeer()
+	peer.selectable = selectable
+	var menu providerconfig.LaunchMenu
+	var config []byte
+	peer.configureRetained = func(receipt *snajpagentCreationReceipt, spec *sessionlaunch.Spec) {
+		receipt.Snajpagent.GoalPolicyV1 = true
+		spec.Worker.GoalPolicyV1 = true
+		if !selectable {
+			return
+		}
+		menu = testSnajpagentSelectionMenu()
+		request := receipt.Request
+		gateway := &menu.Profiles[0]
+		gateway.HostProvider = request.HostProvider
+		gateway.Models = []providerconfig.LaunchModel{{ID: request.Model, Efforts: []string{request.Effort}}}
+		menu.Initial = providerconfig.Selection{Profile: request.Profile, Model: providerconfig.Model{ID: request.Model, Effort: request.Effort}}
+		prepared, err := providerconfig.PrepareSelectable(selectableProviderConfig(menu), menu)
+		if err != nil {
+			t.Fatal(err)
+		}
+		config = prepared.INI
+		receipt.Snajpagent.ConfigDigest = planDigest(string(config))
+		spec.Worker.ConfigDigest = receipt.Snajpagent.ConfigDigest
+	}
+	f := newArchiveFixtureWithPeer(t, peer, 2)
+	f.services.turns = true
+	f.state.ManagedNewOffV1 = false
+	f.state.GoalPolicy = sessionview.ManagedGoalPolicy{Selectable: selectable, Phase: sessionview.GoalPolicyActive}
+	check := func(ctx context.Context) error { return ctx.Err() }
+	f.server.config.SnajpagentNew = &SnajpagentNewServices{
+		ManagedSessionV1: true, GatewayTurns: GatewayTurnsWrite, GatewayProvider: f.services.gateway,
+		CheckAuthority: check, CheckHistoryPair: check, CheckTeam: check,
+	}
+	if selectable {
+		f.server.config.SnajpagentNew.SelectionMenu = &menu
+		f.server.config.SnajpagentNew.CheckProviderMenu = check
+		launch := f.services.launch
+		f.services.launch = func(instance string, host supervisor.Observation, ref supervisor.WorkerRequestRef,
+			owner ownerlaunch.Owner, exe, auth string,
+		) (supervisor.WorkerLaunchProjection, error) {
+			result, err := launch(instance, host, ref, owner, exe, auth)
+			result.Config = config
+			return result, err
+		}
+		f.state.SettingsRevision = planDigest("selected at archive watermark")
+		f.state.Provider, f.state.Model, f.state.Effort = string(providerconfig.Subscription), "subscription-model", "high"
+	}
+	return f
+}
+
+func (f *archiveFixture) retainTeam(t *testing.T) {
+	t.Helper()
+	ctx, scope := t.Context(), f.audience.receipt
+	original := f.lead.Binding
+	teams, err := teamruntime.NewStore(scope.UserStateRoot, scope.Workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bindings := session.BackendBindingStore{Root: scope.UserStateRoot, Workspace: scope.Workspace}
+	admit := func(ctx context.Context, _ agentbackend.SessionRef, _ string) error { return ctx.Err() }
+	prove := func(ctx context.Context, _ teamruntime.SnajpagentRosterMember) error { return ctx.Err() }
+	add := teamruntime.NewSnajpagentRoster(original)
+	add.Revision = 1
+	add.Members = []teamruntime.SnajpagentRosterMember{{
+		Selection: teamruntime.MemberSpec{Role: "implementer", Address: "implementer0", Model: "fixed-model", Effort: "low",
+			Behavior: "implementer", Access: "workspace_write"},
+		AddID: "12345678-1234-4234-8234-123456789abc", Incarnation: planDigest("archive member"),
+		AddedAt: time.Now().UTC(), PriorBindingRevision: original.Revision,
+		GrantDigest: planDigest("archive add"), CatalogDigest: planDigest("archive catalog"), ToolPolicyDigest: planDigest("archive member tool"),
+		ConfigDigest: planDigest("archive member config"), PackageRoot: f.server.config.PackageRoot, ExecutionAccess: "full_access",
+	}}
+	unlock, err := teams.LockOperation(ctx, scope.Slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := teams.CompleteSnajpagentRoster(ctx, bindings, original, nil, add, admit, prove); err != nil {
+		unlock()
+		t.Fatal(err)
+	}
+	ready := add
+	ready.Revision = 2
+	member := add.Members[0]
+	member.Ready = &teamruntime.SnajpagentRosterReady{RosterRevision: 2, BindingRevision: 5, MessageID: member.AddID,
+		InputID: strings.Repeat("7", 32), SessionID: strings.Repeat("8", 32), InstanceID: strings.Repeat("9", 32)}
+	ready.Members = []teamruntime.SnajpagentRosterMember{member}
+	err = teams.CompleteSnajpagentRoster(ctx, bindings, original, &add, ready, admit, prove)
+	unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, err := bindings.LoadRetained(scope.Slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	read, release, err := openSnajpagentArchiveTeamRead(ctx, scope, current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(release)
+	read.original = original
+	f.access.team, f.lead.Binding = read, current
+	f.access.target, err = (sessionlifecycle.Retained{Binding: current, Descriptor: f.lead.Spec.Descriptor,
+		Invocation: f.lead.Running.InvocationRef}).Target()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.access.confirm = func(ctx context.Context, request sessionlifecycle.ArchiveRequest, target sessionlifecycle.StopTarget, locks snajpagentArchiveLocks) error {
+		f.confirmations++
+		if request != f.request || target != f.access.target || locks != f.access.locks {
+			return sessionlaunch.ErrHeld
+		}
+		return ctx.Err()
+	}
+}
+
+func TestSnajpagentArchivePreflightQualifiedPolicyAndSelection(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		selectable, team bool
+	}{{"fixed solo", false, false}, {"fixed Team", false, true}, {"selected Codex", true, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newQualifiedArchiveFixture(t, tc.selectable)
+			f.lock(t)
+			queues := 0
+			if tc.team {
+				f.retainTeam(t)
+				f.services.queueEmpty = func(ctx context.Context, pin ownerlaunch.JournalSnapshot, group string, check func(context.Context) error) error {
+					queues++
+					if pin != f.snapshot || group != f.lead.Running.ControlGroup {
+						t.Fatal("Team queued input was checked on a different writer")
+					}
+					return check(ctx)
+				}
+			}
+			sample, err := f.server.preflightSnajpagentArchive(t.Context(), f.request, f.access, f.services)
+			if err != nil || sample.Journal != f.stopped || sample.Target != f.access.target || tc.team && queues != 1 {
+				t.Fatalf("refused exact qualified preflight: %v", err)
+			}
+			if f.observations != 2 || f.reads.Load() != 1 || f.detached != 2 {
+				t.Fatalf("qualified preflight took %d observations, %d history reads, %d detach checks", f.observations, f.reads.Load(), f.detached)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name       string
+		selectable bool
+		change     func(*archiveFixture)
+	}{
+		{"legacy marker on qualified lead", false, func(f *archiveFixture) {
+			f.state.GoalPolicy, f.state.ManagedNewOffV1 = sessionview.ManagedGoalPolicy{}, true
+		}},
+		{"crossed selection marker", true, func(f *archiveFixture) { f.state.GoalPolicy.Selectable = false }},
+		{"crossed model", true, func(f *archiveFixture) { f.state.Model = f.server.config.SnajpagentNew.SelectionMenu.Initial.Model.ID }},
+		{"unauthorized effort", true, func(f *archiveFixture) { f.state.Effort = "medium" }},
+		{"fixed Codex", false, func(f *archiveFixture) { f.state.Provider = string(providerconfig.Subscription) }},
+		{"changed frozen menu", true, func(f *archiveFixture) {
+			f.server.config.SnajpagentNew.SelectionMenu.AuthorityRevision = planDigest("another archive authority")
+		}},
+		{"changed retained config", true, func(f *archiveFixture) {
+			launch := f.services.launch
+			f.services.launch = func(instance string, host supervisor.Observation, ref supervisor.WorkerRequestRef,
+				owner ownerlaunch.Owner, exe, auth string,
+			) (supervisor.WorkerLaunchProjection, error) {
+				result, err := launch(instance, host, ref, owner, exe, auth)
+				result.Config = nil
+				return result, err
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newQualifiedArchiveFixture(t, tc.selectable)
+			f.lock(t)
+			tc.change(f)
+			if err := f.preflight(t); !errors.Is(err, sessionlaunch.ErrHeld) || f.reads.Load() != 0 {
+				t.Fatalf("unproved preflight reached history sampling: %v", err)
+			}
+		})
+	}
+	t.Run("authorized tuple changed at the same cut", func(t *testing.T) {
+		f := newQualifiedArchiveFixture(t, true)
+		f.lock(t)
+		f.finalState = func() {
+			selection := f.server.config.SnajpagentNew.SelectionMenu.Initial
+			f.state.Provider, f.state.Model, f.state.Effort = string(selection.Profile), selection.Model.ID, selection.Model.Effort
+			f.state.SettingsRevision = planDigest("changed settings at retained cut")
+		}
+		if err := f.preflight(t); !errors.Is(err, sessionlaunch.ErrHeld) || f.observations != 2 || f.reads.Load() != 1 {
+			t.Fatalf("changed selected primary was admitted or final observation was skipped: %v", err)
+		}
+	})
+}
+
+func TestSnajpagentArchivePreflightKeepsHistoricalComposerSelection(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*snajpagentComposerDetail)
+	}{
+		{"Codex claim after gateway switchback", nil},
+		{"crossed host", func(d *snajpagentComposerDetail) { d.Settings.HostProvider = "fixture-gateway" }},
+		{"crossed model", func(d *snajpagentComposerDetail) { d.Settings.Model = "gpt-6" }},
+		{"changed authority", func(d *snajpagentComposerDetail) { d.Settings.AuthorityRevision = planDigest("unproved authority") }},
+		{"changed catalog", func(d *snajpagentComposerDetail) { d.Settings.CatalogRevision = planDigest("unproved catalog") }},
+		{"changed issuer", func(d *snajpagentComposerDetail) { d.Start++ }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newQualifiedArchiveFixture(t, true)
+			menu := f.server.config.SnajpagentNew.SelectionMenu
+			digest := f.lead.Spec.Worker.ConfigDigest
+			owner := f.lead.Owner
+			detail := snajpagentComposerDetail{Schema: 1, Boot: owner.BootID, PID: owner.PID, Start: owner.StartTicks,
+				ReceiptID: f.admitted.ExpectedReceiptID, ReceiptSHA256: f.admitted.ExpectedReceiptSHA256,
+				Settings: snajpagentSavedSelection{AuthorityRevision: menu.AuthorityRevision, CatalogRevision: digest,
+					ConfigDigest: digest, HostProvider: "openai", Provider: f.state.Provider, Model: f.state.Model,
+					Effort: f.state.Effort, Selectable: true}}
+			f.state.Provider, f.state.Model, f.state.Effort = string(menu.Initial.Profile), menu.Initial.Model.ID, menu.Initial.Model.Effort
+			if tc.change != nil {
+				tc.change(&detail)
+			}
+			encoded, err := json.Marshal(detail)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ref := f.audience.handle.Conversation
+			const browser = "12345678-1234-4234-8234-123456789abc"
+			const text = "fixture steering"
+			turn := strings.Repeat("c", 32)
+			request := strings.Repeat("d", 32)
+			row := inputdelivery.ManagedAttempt{Schema: 1,
+				Key: inputdelivery.ManagedKey{Kind: inputdelivery.ManagedComposer, Session: ref.Session,
+					Member: ref.Member, Conversation: ref.Incarnation, ExternalID: browser},
+				Claim: &inputdelivery.ManagedClaim{SessionID: owner.SessionID, InstanceID: owner.InstanceID, RequestID: request},
+				Intent: inputdelivery.ManagedIntent{Mode: inputdelivery.ManagedComposer, ComposerAction: inputdelivery.ComposerSteer,
+					Caller: ref.Member, Target: ref.Incarnation, Incarnation: ref.Incarnation, BindingRevision: f.lead.Binding.Revision,
+					Selection: planDigest("Codex offer"), Operation: browser, Wire: text, TurnID: turn, ControllerGeneration: 1,
+					Frontier:   inputdelivery.ManagedFrontier{Sequence: f.initialSeq + 1, End: 1024, SHA256: planDigest("steering frontier")},
+					TextSHA256: inputdelivery.ManagedTextSHA256(text), Detail: encoded}}
+			ctx := t.Context()
+			check := func(ctx context.Context) error { return ctx.Err() }
+			store, err := openSnajpagentArchiveDelivery(ctx, f.audience.receipt, f.services.storeVersion, check)
+			if err != nil {
+				t.Fatal(err)
+			}
+			save := func(prior *inputdelivery.ManagedAttempt, next inputdelivery.ManagedAttempt) {
+				t.Helper()
+				if ok, err := store.CAS(ctx, prior, next, func(context.Context, inputdelivery.ManagedAttempt) error { return nil }); !ok || err != nil {
+					t.Fatalf("seed Composer claim: %v, %v", ok, err)
+				}
+			}
+			issued := row
+			issued.InputIssued = true
+			terminal := issued
+			terminal.InputProof = inputdelivery.ManagedInputProof{State: inputdelivery.ManagedProofAccepted,
+				RequestID: request, TurnID: turn, Event: "steering_added", Sequence: f.initialSeq + 2,
+				Detail: json.RawMessage(`{"diagnostic":"","schema":1}`)}
+			save(nil, row)
+			save(&row, issued)
+			save(&issued, terminal)
+			if err := store.Close(ctx); err != nil {
+				t.Fatal(err)
+			}
+			f.lock(t)
+			sample, err := f.server.preflightSnajpagentArchive(ctx, f.request, f.access, f.services)
+			if tc.change == nil {
+				if err != nil || !messageDigestPattern.MatchString(sample.ComposerSHA256) {
+					t.Fatalf("historical Codex claim was held after switchback: %v", err)
+				}
+			} else if !errors.Is(err, sessionlaunch.ErrHeld) || f.reads.Load() != 0 {
+				t.Fatalf("unproved historical claim reached history sampling: %v", err)
+			}
+		})
 	}
 }
 

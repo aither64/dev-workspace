@@ -259,15 +259,17 @@ func openSnajpagentArchiveCommand(options snajpagentArchiveOptions) (*snajpagent
 	services.NixStore = authority.NixStore
 	services.AuthDirectory = snajpagentNewAuthDirectory(authority)
 	services.GatewayProvider = authority.GatewayProvider
-	if options.kind == "revive" {
+	if options.kind == "revive" || !options.worktree && options.archivedFrom == "" {
 		menu, err := resolveSnajpagentSelectionMenu(authority)
-		if err != nil {
+		if err != nil && options.kind == "revive" {
 			cancel()
 			return fail()
 		}
+		// Live Archive holds selectable workers without a proved menu.
+		// Fixed workers can still be sampled using their retained launch.
 		services.SelectionMenu = menu
 		baseCheck := services.CheckAuthority
-		services.CheckAuthority = func(ctx context.Context) error {
+		checkMenu := func(ctx context.Context) error {
 			if err := baseCheck(ctx); err != nil {
 				return err
 			}
@@ -277,8 +279,14 @@ func openSnajpagentArchiveCommand(options snajpagentArchiveOptions) (*snajpagent
 			}
 			return ctx.Err()
 		}
-		if menu != nil && len(menu.Profiles) == 2 {
-			services.CheckSubscriptionEnrollment = bindSnajpagentEnrollment(serve, services, registration, verifySnajpagentEnrollmentPair)
+		if menu != nil {
+			services.CheckProviderMenu = checkMenu
+		}
+		if options.kind == "revive" {
+			services.CheckAuthority = checkMenu
+			if menu != nil {
+				services.CheckSubscriptionEnrollment = bindSnajpagentEnrollment(serve, services, registration, verifySnajpagentEnrollmentPair)
+			}
 		}
 	}
 	services.CheckHistoryPair = services.CheckAuthority

@@ -232,6 +232,7 @@ func compositionInputObservation(ref sessionlaunch.InitialInputRef, input snajpa
 type snajpagentCompositionPeer struct {
 	launchAppStorePath string
 	selectable         bool
+	configureRetained  func(*snajpagentCreationReceipt, *sessionlaunch.Spec)
 	owner              ownerlaunch.Owner
 	prepared           int
 	started            int
