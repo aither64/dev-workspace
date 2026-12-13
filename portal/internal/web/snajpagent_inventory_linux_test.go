@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/primaryselection"
@@ -277,6 +278,30 @@ func TestSnajpagentInventoryManagedDeliveryOrphans(t *testing.T) {
 	}
 }
 
+func TestSnajpagentInventoryManagedProvisionPresenceHoldsWithoutOpeningState(t *testing.T) {
+	s, _, _, _ := snajpagentCompositionFixture(t)
+	scope := inventoryFixtureScope(s)
+	assertInventory(t, scope, "absent")
+	path := inputdelivery.ManagedProvisionPath(scope.UserStateRoot, scope.Workspace)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("inventory-canary"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before, err := retainedStamp(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertInventory(t, scope, "unknown")
+	if after, err := retainedStamp(path); err != nil || after != before {
+		t.Fatalf("inventory changed provisioning evidence: %v", err)
+	}
+	if _, err := os.Stat(inputdelivery.ManagedPath(scope.UserStateRoot, scope.Workspace)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("presence inventory opened or created managed state: %v", err)
+	}
+}
+
 func TestSnajpagentInventoryManagedDeliveryAbsenceIsBounded(t *testing.T) {
 	s, _, _, _ := snajpagentCompositionFixture(t)
 	scope := inventoryFixtureScope(s)
@@ -318,6 +343,10 @@ func TestSnajpagentInventoryManagedDeliveryAbsenceIsBounded(t *testing.T) {
 		if !checked || stamp != (inventoryStamp{}) {
 			t.Fatalf("empty inventory did not seal absence of %s", name)
 		}
+	}
+	provision := inputdelivery.ManagedProvisionPath(scope.UserStateRoot, scope.Workspace)
+	if stamp, checked := after.seal[provision]; !checked || stamp != (inventoryStamp{}) {
+		t.Fatal("empty inventory did not seal absence of managed provisioning")
 	}
 	if err := os.WriteFile(filepath.Join(dir, "delivery.sqlite-shm"), nil, 0600); err != nil {
 		t.Fatal(err)

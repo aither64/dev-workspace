@@ -35,12 +35,15 @@ func TestManagedNewLaunchAndDetach(t *testing.T) {
 	if err != nil || group == "/" || filepath.Clean(group) != group {
 		t.Skipf("requires an existing non-root cgroup v2: %q, %v", group, err)
 	}
-	for _, mode := range []string{"exact", "lost-report", "wrong-session", "wrong-config", "no-policy", "wrong-cgroup"} {
+	for _, mode := range []string{"exact", "lost-report", "wrong-session", "wrong-config", "no-policy", "wrong-cgroup",
+		"select-exact", "select-no-policy", "select-wrong-policy", "select-both-policy", "select-malformed-policy",
+		"select-no-capability", "select-missing-revision", "select-flip-policy", "select-lost-attachment"} {
 		t.Run(mode, func(t *testing.T) {
 			req := makeRequest(t, executable)
 			req.AuthDirectory = t.TempDir()
 			req.Environment = []string{"SNAJP_TEST_MANAGED_FRONTEND=" + mode}
 			req.Cgroup, req.ManagedNewV1 = group, managedFixtureCommitment
+			req.AllowPrimarySelection = strings.HasPrefix(mode, "select-")
 			req.ConfigDigest = fmt.Sprintf("%x", sha256.Sum256([]byte("[agent]\nmodel = none\n")))
 			if mode == "wrong-cgroup" {
 				req.Cgroup += "/unadmitted"
@@ -51,6 +54,9 @@ func TestManagedNewLaunchAndDetach(t *testing.T) {
 			want := []string{executable, "--internal-managed-new-v1", "--dotdir", req.Dotdir, "--config",
 				req.ConfigPath, "--auth-dir", req.AuthDirectory, "--name", req.Name,
 				"--config-sha256", req.ConfigDigest, "--initial-sha256", req.ManagedNewV1}
+			if req.AllowPrimarySelection {
+				want = append(want, "--allow-primary-selection")
+			}
 			if cmd := req.command(); !slices.Equal(cmd.Args, want) || cmd.Dir != req.WorkingDirectory {
 				t.Fatal("managed bootstrap changed its pinned argv or work root")
 			}
@@ -61,7 +67,7 @@ func TestManagedNewLaunchAndDetach(t *testing.T) {
 				t.Cleanup(func() { cleanupNativeOwner(t, owner) })
 			}
 			switch mode {
-			case "exact":
+			case "exact", "select-exact":
 				if err != nil || owner.SessionID != observeSession || owner.InstanceID != observeInstance ||
 					owner.PID <= 0 || owner.StartTicks == 0 || owner.BootID == "" {
 					t.Fatalf("managed launch = %+v, %v", owner, err)
@@ -78,8 +84,9 @@ func TestManagedNewLaunchAndDetach(t *testing.T) {
 					t.Fatalf("digest refusal = %+v, %v", owner, err)
 				}
 			default:
+				wantOwner := mode == "no-policy" || strings.HasPrefix(mode, "select-") && mode != "select-lost-attachment"
 				if !errors.Is(err, ErrUncertain) || owner.SessionID != observeSession ||
-					(owner.PID > 0) != (mode == "no-policy") {
+					(owner.PID > 0) != wantOwner {
 					t.Fatalf("startup refusal = %+v, %v", owner, err)
 				}
 			}
@@ -92,6 +99,16 @@ func TestManagedNewLaunchAndDetach(t *testing.T) {
 			}
 		})
 	}
+	t.Run("selection requires a managed commitment", func(t *testing.T) {
+		req := makeRequest(t, executable)
+		req.AllowPrimarySelection = true
+		if err := req.validate(); err == nil {
+			t.Fatal("ordinary launch accepted managed primary selection")
+		}
+		if slices.Contains(req.command().Args, "--allow-primary-selection") {
+			t.Fatal("ordinary argv acquired the managed primary selection option")
+		}
+	})
 }
 
 func TestManagedNewReportRequiresExactFrameAndEOF(t *testing.T) {
@@ -136,7 +153,8 @@ func TestManagedNewReportRequiresExactFrameAndEOF(t *testing.T) {
 }
 
 func managedFrontendFixture(mode string) int {
-	if len(os.Args) != 14 || !slices.Equal([]string{os.Args[1], os.Args[2], os.Args[4], os.Args[6], os.Args[8], os.Args[10], os.Args[12]},
+	allowSelection := len(os.Args) == 15 && os.Args[14] == "--allow-primary-selection"
+	if len(os.Args) != 14 && !allowSelection || !slices.Equal([]string{os.Args[1], os.Args[2], os.Args[4], os.Args[6], os.Args[8], os.Args[10], os.Args[12]},
 		[]string{"--internal-managed-new-v1", "--dotdir", "--config", "--auth-dir", "--name", "--config-sha256", "--initial-sha256"}) {
 		return 90
 	}
@@ -167,6 +185,9 @@ func managedFrontendFixture(mode string) int {
 	}
 	child := exec.Command(os.Args[0], "-test.run=^TestManagedNewOwnerPeer$")
 	child.Env = []string{"SNAJP_MANAGED_FIXTURE_OWNER=" + dir, "SNAJP_MANAGED_FIXTURE_MODE=" + mode}
+	if allowSelection {
+		child.Env = append(child.Env, "SNAJP_MANAGED_FIXTURE_SELECT=1")
+	}
 	child.Stdout, child.Stderr = os.Stdout, os.Stderr
 	child.ExtraFiles = []*os.File{report}
 	// The native owner is outside the frontend's controlling terminal group.
@@ -206,18 +227,42 @@ func TestManagedNewOwnerPeer(t *testing.T) {
 		_, _ = io.Copy(io.Discard, os.Stdin)
 		attached.Store(false)
 	}()
-	managedFlag := `,"managed_new_off_v1":1`
-	if os.Getenv("SNAJP_MANAGED_FIXTURE_MODE") == "no-policy" {
-		managedFlag = ""
-	}
+	mode := os.Getenv("SNAJP_MANAGED_FIXTURE_MODE")
+	allowSelection := os.Getenv("SNAJP_MANAGED_FIXTURE_SELECT") == "1"
 	go serveManagedFixture(view, func(conn *net.UnixConn) bool {
 		hello := fixtureStateFrame(`{"type":"hello","version":1}`)
 		got := make([]byte, len(hello))
 		if _, err := io.ReadFull(conn, got); err != nil || !bytes.Equal(hello, got) {
 			return false
 		}
-		caps := fmt.Sprintf(`{"type":"capabilities","version":1,"session":%q,"instance":%q,"features":["observe","control","submit","receipts"]}`, observeSession, observeInstance)
-		state := fmt.Sprintf(`{"type":"state","state":{"seq":0,"end":0,"schema":4,"sha256":%q,"active":false,"provider":"fixture","model":"none","effort":"low","service_tier":""%s}}`, strings.Repeat("0", 64), managedFlag)
+		features := `"observe","control","submit","receipts"`
+		if allowSelection && mode != "select-no-capability" {
+			features += `,"select_primary"`
+		}
+		managedFlag := `,"managed_new_off_v1":1`
+		if allowSelection {
+			managedFlag = `,"managed_new_select_v1":1`
+		}
+		switch mode {
+		case "no-policy", "select-no-policy":
+			managedFlag = ""
+		case "select-wrong-policy":
+			managedFlag = `,"managed_new_off_v1":1`
+		case "select-both-policy":
+			managedFlag = `,"managed_new_off_v1":1,"managed_new_select_v1":1`
+		case "select-malformed-policy":
+			managedFlag = `,"managed_new_select_v1":true`
+		case "select-flip-policy":
+			if !attached.Load() {
+				managedFlag = `,"managed_new_off_v1":1`
+			}
+		}
+		settings := ""
+		if allowSelection && mode != "select-missing-revision" {
+			settings = `,"settings_revision":"` + strings.Repeat("a", 64) + `"`
+		}
+		caps := fmt.Sprintf(`{"type":"capabilities","version":1,"session":%q,"instance":%q,"features":[%s]}`, observeSession, observeInstance, features)
+		state := fmt.Sprintf(`{"type":"state","state":{"seq":0,"end":0,"schema":4,"sha256":%q,"active":false,"provider":"fixture","model":"none","effort":"low","service_tier":""%s%s}}`, strings.Repeat("0", 64), settings, managedFlag)
 		_, _ = conn.Write(fixtureStateFrame(caps))
 		_, _ = conn.Write(fixtureStateFrame(state))
 		var extra [1]byte
@@ -230,7 +275,7 @@ func TestManagedNewOwnerPeer(t *testing.T) {
 			return false
 		}
 		value := byte(0)
-		if attached.Load() {
+		if attached.Load() && mode != "select-lost-attachment" {
 			value = 1
 		}
 		_, err := io.WriteString(conn, "SA\x05\x13\x01\x00\x00\x00"+string(value))

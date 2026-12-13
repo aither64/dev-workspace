@@ -17,6 +17,7 @@ import (
 	"strings"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
+	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/primaryselection"
@@ -219,6 +220,13 @@ func (inv *retainedInventory) namespace(name string) string {
 }
 
 func (inv *retainedInventory) inspectManagedDelivery() error {
+	// Provisioning survives loss of the database namespace and is itself a
+	// sufficient transition hold. Inventory needs only its fixed path; it never
+	// reads the private record or opens the delivery database.
+	stamp, err := inv.remember(inputdelivery.ManagedProvisionPath(inv.UserStateRoot, inv.Workspace))
+	if err != nil || stamp != (inventoryStamp{}) {
+		return retainedInventoryUnsafe
+	}
 	dir := inv.namespace("snajpagent")
 	exists, err := inv.directory(inv.UserStateRoot, dir)
 	if err != nil || !exists {

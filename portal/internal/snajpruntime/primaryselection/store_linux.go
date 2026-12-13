@@ -4,6 +4,7 @@ package primaryselection
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -21,6 +22,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/aither64/codex-web/conversation/backend"
+	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
@@ -48,8 +50,30 @@ var (
 // Store uses the caller's exact registered workspace and per-slug lock.
 type Store struct {
 	Root string
+	// Managed opts this client into the provisioned v2 selection store. A nil
+	// value preserves the original per-operation file store.
+	Managed *ManagedStorage
 
-	syncDir func(string) error // Simulate uncertain publication in tests.
+	syncDir          func(string) error // Simulate uncertain legacy publication in tests.
+	reserveManaged   func(context.Context, *inputdelivery.ManagedStore, inputdelivery.ManagedSelectionRecord, inputdelivery.ManagedSelectionValidator) (bool, error)
+	finishManaged    func(context.Context, *inputdelivery.ManagedStore, inputdelivery.ManagedSelectionRecord, []byte, inputdelivery.ManagedSelectionValidator) (bool, error)
+	closeManaged     func(context.Context, *inputdelivery.ManagedStore) error
+	afterManagedOpen func()
+}
+
+// ManagedStorage identifies the already-provisioned registered workspace.
+// Provisioning remains a separate offline operation.
+type ManagedStorage struct {
+	WorkspaceName string
+}
+
+// operationStore is opened only while one operation admission owns its
+// transition and runtime locks. Managed handles must be closed before those
+// locks are released; legacy callers retain their original file behavior.
+type operationStore struct {
+	legacy  Store
+	managed *inputdelivery.ManagedStore
+	paired  bool
 }
 
 // Origin is the private identity of the originally admitted invocation.
@@ -300,8 +324,185 @@ func (r record) validTerminal() bool {
 	}
 }
 
+func managedSelectionProjection(value record) (inputdelivery.ManagedSelectionRecord, error) {
+	if !value.valid() {
+		return inputdelivery.ManagedSelectionRecord{}, errEvidence
+	}
+	issued := value
+	issued.Terminal = nil
+	issuedBytes, err := json.Marshal(issued)
+	if err != nil {
+		return inputdelivery.ManagedSelectionRecord{}, errEvidence
+	}
+	var proof []byte
+	if value.Terminal != nil {
+		proof, err = json.Marshal(value.Terminal)
+		if err != nil {
+			return inputdelivery.ManagedSelectionRecord{}, errEvidence
+		}
+	}
+	if len(issuedBytes) == 0 || len(issuedBytes)+len(proof) > maxRecord {
+		return inputdelivery.ManagedSelectionRecord{}, errEvidence
+	}
+	return inputdelivery.ManagedSelectionRecord{
+		Key: inputdelivery.ManagedKey{
+			Kind:         inputdelivery.ManagedSelection,
+			Session:      value.Scope.Session,
+			Member:       "lead",
+			Conversation: value.Scope.LeadIncarnation,
+			ExternalID:   value.Requested.OperationID,
+		},
+		Claim: inputdelivery.ManagedClaim{
+			SessionID:  value.Request.Owner.SessionID,
+			InstanceID: value.Request.Owner.InstanceID,
+			RequestID:  value.Request.RequestID,
+		},
+		Issued: issuedBytes,
+		Proof:  proof,
+	}, nil
+}
+
+func decodeManagedSelection(value inputdelivery.ManagedSelectionRecord) (record, error) {
+	if len(value.Issued) == 0 || len(value.Issued)+len(value.Proof) > maxRecord {
+		return record{}, errEvidence
+	}
+	var issued record
+	if json.Unmarshal(value.Issued, &issued) != nil || issued.Terminal != nil {
+		return record{}, errEvidence
+	}
+	canonical, err := json.Marshal(issued)
+	if err != nil || !bytes.Equal(canonical, value.Issued) {
+		return record{}, errEvidence
+	}
+	if value.Proof != nil {
+		var proof terminal
+		if len(value.Proof) == 0 || json.Unmarshal(value.Proof, &proof) != nil {
+			return record{}, errEvidence
+		}
+		canonical, err = json.Marshal(proof)
+		if err != nil || !bytes.Equal(canonical, value.Proof) {
+			return record{}, errEvidence
+		}
+		issued.Terminal = &proof
+	}
+	if !issued.valid() {
+		return record{}, errEvidence
+	}
+	want, err := managedSelectionProjection(issued)
+	if err != nil || want.Key != value.Key || want.Claim != value.Claim ||
+		!bytes.Equal(want.Issued, value.Issued) ||
+		(want.Proof == nil) != (value.Proof == nil) || !bytes.Equal(want.Proof, value.Proof) {
+		return record{}, errEvidence
+	}
+	return issued, nil
+}
+
+func validateManagedSelection(value inputdelivery.ManagedSelectionRecord) error {
+	_, err := decodeManagedSelection(value)
+	return err
+}
+
+func unconditionalStoreGate(_ context.Context, run func() error) error {
+	return run()
+}
+
+func (s Store) open(ctx context.Context, scope Scope) (*operationStore, error) {
+	opened := &operationStore{legacy: s}
+	if s.Managed == nil {
+		return opened, nil
+	}
+	managed, err := inputdelivery.OpenProvisionedManaged(ctx, s.Root, inputdelivery.ManagedProvisionScope{
+		WorkspaceName: s.Managed.WorkspaceName,
+		Workspace:     scope.Session.Workspace,
+		StoreVersion:  2,
+	}, unconditionalStoreGate)
+	if err != nil {
+		return nil, err
+	}
+	if s.afterManagedOpen != nil {
+		s.afterManagedOpen()
+	}
+	opened.managed, opened.paired = managed, true
+	return opened, nil
+}
+
+func (s *operationStore) Close(ctx context.Context) error {
+	if s == nil || s.managed == nil {
+		return nil
+	}
+	managed := s.managed
+	s.managed = nil
+	if s.legacy.closeManaged != nil {
+		return s.legacy.closeManaged(ctx, managed)
+	}
+	return managed.Close(ctx)
+}
+
+func (s *operationStore) load(ctx context.Context, workspace, uuid string) (record, error) {
+	if !s.paired {
+		return s.legacy.load(workspace, uuid)
+	}
+	value, err := s.managed.LoadSelection(ctx, uuid, validateManagedSelection)
+	if errors.Is(err, inputdelivery.ErrNotFound) {
+		return record{}, os.ErrNotExist
+	}
+	if err != nil {
+		return record{}, err
+	}
+	return decodeManagedSelection(value)
+}
+
+func (s *operationStore) confirm(ctx context.Context, value record) error {
+	if !s.paired {
+		return s.legacy.confirm(value)
+	}
+	loaded, err := s.load(ctx, value.Scope.Session.Workspace, value.Requested.OperationID)
+	if err != nil || !reflect.DeepEqual(loaded, value) {
+		if err != nil {
+			return err
+		}
+		return errEvidence
+	}
+	return nil
+}
+
+func (s *operationStore) save(ctx context.Context, before *record, next record) (bool, error) {
+	if !s.paired {
+		if err := s.legacy.save(before, next); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	projection, err := managedSelectionProjection(next)
+	if err != nil {
+		return false, err
+	}
+	if before == nil {
+		if next.Terminal != nil {
+			return false, errEvidence
+		}
+		if s.legacy.reserveManaged != nil {
+			return s.legacy.reserveManaged(ctx, s.managed, projection, validateManagedSelection)
+		}
+		return s.managed.ReserveSelection(ctx, projection, validateManagedSelection)
+	}
+	issued, err := managedSelectionProjection(*before)
+	if err != nil || before.Terminal != nil || next.Terminal == nil || projection.Proof == nil {
+		return false, errEvidence
+	}
+	nextIssued := projection
+	nextIssued.Proof = nil
+	if issued.Key != nextIssued.Key || issued.Claim != nextIssued.Claim || !bytes.Equal(issued.Issued, nextIssued.Issued) {
+		return false, errEvidence
+	}
+	if s.legacy.finishManaged != nil {
+		return s.legacy.finishManaged(ctx, s.managed, issued, projection.Proof, validateManagedSelection)
+	}
+	return s.managed.FinishSelection(ctx, issued, projection.Proof, validateManagedSelection)
+}
+
 func (s Store) path(workspace, uuid string) (string, error) {
-	if !absolute(s.Root) || !absolute(workspace) || !uuidPattern.MatchString(uuid) {
+	if s.Managed != nil || !absolute(s.Root) || !absolute(workspace) || !uuidPattern.MatchString(uuid) {
 		return "", errEvidence
 	}
 	return filepath.Join(userstate.WorkspaceDirectory(s.Root, namespace, workspace), uuid+".json"), nil

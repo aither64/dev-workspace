@@ -51,6 +51,9 @@ type Request struct {
 	ManagedNewV1 string
 	ConfigDigest string
 	Cgroup       string
+	// AllowPrimarySelection opts the committed fresh managed owner into exact
+	// idle selection.
+	AllowPrimarySelection bool
 }
 
 // Owner identifies one live native incarnation. On ErrUncertain, only fields
@@ -246,7 +249,8 @@ func verifyManagedNewPolicy(ctx context.Context, req Request, owner Owner, attac
 	if err != nil {
 		return err
 	}
-	if !state.ManagedNewOffV1 {
+	if state.ManagedNewSelectV1 != req.AllowPrimarySelection ||
+		state.ManagedNewOffV1 == req.AllowPrimarySelection {
 		return errors.New("native owner did not attest effective managed New policy")
 	}
 	current, err := terminalStatus(ctx, filepath.Join(req.Dotdir, "sessions", owner.SessionID), owner.PID)
@@ -271,7 +275,7 @@ func (r Request) validate() error {
 			!lowerHex(r.ConfigDigest, 64) || r.Cgroup == "/" || !filepath.IsAbs(r.Cgroup) || filepath.Clean(r.Cgroup) != r.Cgroup {
 			return errors.New("managed New requires a fresh named launch with exact auth, config, commitment and cgroup")
 		}
-	} else if r.ConfigDigest != "" || r.Cgroup != "" {
+	} else if r.ConfigDigest != "" || r.Cgroup != "" || r.AllowPrimarySelection {
 		return errors.New("managed New launch fields require an input commitment")
 	}
 	paths := []string{r.Executable, r.WorkingDirectory, r.Dotdir, r.ConfigPath}
@@ -306,6 +310,9 @@ func (r Request) command() *exec.Cmd {
 	if r.ManagedNewV1 != "" {
 		args = append([]string{"--internal-managed-new-v1"}, args...)
 		args = append(args, "--config-sha256", r.ConfigDigest, "--initial-sha256", r.ManagedNewV1)
+		if r.AllowPrimarySelection {
+			args = append(args, "--allow-primary-selection")
+		}
 	}
 	cmd := exec.Command(r.Executable, args...)
 	cmd.Dir = r.WorkingDirectory

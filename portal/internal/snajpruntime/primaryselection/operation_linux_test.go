@@ -3,13 +3,20 @@
 package primaryselection
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"database/sql"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,8 +27,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aither64/codex-web/conversation"
 	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
+	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
@@ -32,41 +41,65 @@ import (
 )
 
 const (
-	browserID   = "01234567-89ab-cdef-0123-456789abcdef"
-	browserNext = "11234567-89ab-cdef-0123-456789abcdef"
-	hostID      = "21234567-89ab-cdef-0123-456789abcdef"
-	hostRequest = "31234567-89ab-cdef-0123-456789abcdef"
-	workerID    = "41234567-89ab-cdef-0123-456789abcdef"
-	nativeRoot  = "5123456789abcdef0123456789abcdef"
-	nativeOwner = "6123456789abcdef0123456789abcdef"
+	browserID    = "01234567-89ab-cdef-0123-456789abcdef"
+	browserNext  = "11234567-89ab-cdef-0123-456789abcdef"
+	browserThird = "91234567-89ab-cdef-0123-456789abcdef"
+	hostID       = "21234567-89ab-cdef-0123-456789abcdef"
+	hostRequest  = "31234567-89ab-cdef-0123-456789abcdef"
+	workerID     = "41234567-89ab-cdef-0123-456789abcdef"
+	nativeRoot   = "5123456789abcdef0123456789abcdef"
+	nativeOwner  = "6123456789abcdef0123456789abcdef"
 )
 
 type managedFixture struct {
 	Client
-	scope   Scope
-	id      backend.Identity
-	live    LiveLead
-	catalog Catalog
-	lost    bool
-	denied  bool
-	events  string
+	scope         Scope
+	id            backend.Identity
+	live          LiveLead
+	catalog       Catalog
+	lost          bool
+	denied        bool
+	deniedAccess  map[Access]bool
+	accesses      []Access
+	events        string
+	pairedBefore  func(context.Context) error
+	pairedCheck   func(context.Context, string) error
+	pairedPhases  []string
+	pairedRelease []string
+	observations  string
+	checkCalls    int
+	afterCheck    func(int)
 }
 
 func newManagedFixture(t *testing.T, mode string) *managedFixture {
+	return newManagedSelectionFixture(t, mode, false, "")
+}
+
+func newSelectableManagedFixture(t *testing.T, mode, policy string) *managedFixture {
+	return newManagedSelectionFixture(t, mode, true, policy)
+}
+
+func newManagedSelectionFixture(t *testing.T, mode string, managed bool, policy string) *managedFixture {
 	t.Helper()
 	home, workspace := t.TempDir(), t.TempDir()
 	scope := Scope{Session: agentbackend.SessionRef{Workspace: workspace, Slug: "2026-12-11-managed-primary", Incarnation: strings.Repeat("a", 64)},
 		DeletionEpoch: strings.Repeat("b", 64), ReceiptID: strings.Repeat("c", 64), ReceiptSHA256: strings.Repeat("d", 64),
 		LeadIncarnation: strings.Repeat("e", 64), NativeSessionID: nativeRoot, BindingRevision: 3}
 	instance := filepath.Join(home, "instances", hostID)
-	dir := filepath.Join(instance, "members", "lead", "dotdir", "sessions", nativeRoot)
+	member := filepath.Join(instance, "members", "lead")
+	dotdir := filepath.Join(member, "dotdir")
+	dir := filepath.Join(dotdir, "sessions", nativeRoot)
+	working := filepath.Join(workspace, "work", scope.Session.Slug)
+	auth := filepath.Join(home, "auth")
 	app := filepath.Join(home, "app")
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		t.Fatal(err)
+	for _, path := range []string{dir, working, auth} {
+		if err := os.MkdirAll(path, 0700); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := os.MkdirAll(filepath.Join(app, "bin"), 0700); err != nil {
 		t.Fatal(err)
@@ -80,11 +113,17 @@ func newManagedFixture(t *testing.T, mode string) *managedFixture {
 	}
 	boot := strings.TrimSpace(fixtureFile(t, "/proc/sys/kernel/random/boot_id"))
 	events := filepath.Join(home, "events")
+	observations := filepath.Join(home, "observations")
 	validator := filepath.Join(home, "issue-witness")
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	child := exec.CommandContext(ctx, exe, "-test.run=^TestManagedPrimaryPeer$")
 	child.Env = []string{"MANAGED_PRIMARY_FIXTURE=" + dir, "MANAGED_PRIMARY_MODE=" + mode,
-		"MANAGED_PRIMARY_EVENTS=" + events, "MANAGED_PRIMARY_ISSUE=" + validator}
+		"MANAGED_PRIMARY_POLICY=" + policy,
+		"MANAGED_PRIMARY_EVENTS=" + events, "MANAGED_PRIMARY_ISSUE=" + validator,
+		"MANAGED_PRIMARY_OBSERVATIONS=" + observations,
+		"MANAGED_PRIMARY_EXECUTABLE=" + filepath.Join(app, "bin", "snajpagent"),
+		"MANAGED_PRIMARY_AUTHORITY=" + filepath.Join(home, "paired-authority"),
+		"MANAGED_PRIMARY_SLUG=" + scope.Session.Slug}
 	child.Stderr = os.Stderr
 	ready, err := child.StdoutPipe()
 	if err != nil {
@@ -115,17 +154,32 @@ func newManagedFixture(t *testing.T, mode string) *managedFixture {
 		Outcome: hostcontroller.Running, MainPID: child.Process.Pid}
 	super := supervisor.Observation{Version: 1, Descriptor: descriptor, Digest: host.Digest, BootID: boot,
 		InvocationID: host.InvocationID, ControlGroup: group, PID: host.MainPID, PIDStart: strconv.FormatUint(start, 10)}
-	worker := supervisor.WorkerRequestRef{Member: "lead", RequestID: workerID, Digest: strings.Repeat("c", 64)}
+	config := []byte("[provider gateway]\nname = fixture\n")
+	configSHA := sha256.Sum256(config)
+	configDigest := hex.EncodeToString(configSHA[:])
+	configPath := filepath.Join(member, "config-"+workerID+".ini")
+	if err := os.WriteFile(configPath, config, 0600); err != nil {
+		t.Fatal(err)
+	}
+	workerRequest := supervisor.WorkerRequest{ID: workerID, Member: "lead", Action: supervisor.WorkerStart,
+		WorkingDirectory: working, ConfigDigest: configDigest, Name: "fixture managed lead"}
+	if managed {
+		workerRequest.ManagedNewV1 = strings.Repeat("7", 64)
+	}
+	worker, err := supervisor.LeadStageRef(super, workerRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
 	spec := sessionlaunch.Spec{Descriptor: descriptor, InstanceDirectory: instance, WorkspaceUID: uint32(os.Geteuid()),
 		ReceiptID: scope.ReceiptID, LeadIncarnation: scope.LeadIncarnation, InitialOperationID: strings.Repeat("d", 32),
-		Worker: supervisor.WorkerRequest{ID: workerID}}
+		Worker: workerRequest}
 	binding := session.BackendBinding{Schema: 1, Backend: "snajpagent", BackendContract: 1, Workspace: workspace, Slug: scope.Session.Slug,
 		SessionIncarnation: scope.Session.Incarnation, CreationReceiptID: scope.ReceiptID, Revision: 3, State: "ready",
 		Conversations: []session.BackendConversation{{Address: "lead", Incarnation: scope.LeadIncarnation, NativeID: nativeRoot, State: "ready"}}}
 	custody := sessionlaunch.LeadCustody{Spec: spec, Phase: sessionlaunch.InputProved, Binding: binding, Host: host.RequestRef,
 		Running: host, Supervisor: super, Worker: worker, Owner: owner, Input: sessionview.Receipt{
 			RequestID: spec.InitialOperationID, Sequence: 1, Status: sessionview.Committed, Event: "input_received"}}
-	f := &managedFixture{scope: scope, events: events,
+	f := &managedFixture{scope: scope, events: events, observations: observations, deniedAccess: make(map[Access]bool),
 		id: backend.Identity{BackendID: "snajpagent", ScopeKey: scope.Session.Incarnation, ConversationID: nativeRoot,
 			Directory: filepath.Join(workspace, "work", scope.Session.Slug), Generation: nativeOwner},
 		live: LiveLead{Custody: custody, Host: host, Supervisor: super, Worker: supervisor.WorkerWireReply{
@@ -146,17 +200,43 @@ func newManagedFixture(t *testing.T, mode string) *managedFixture {
 			Models: []backend.Model{model("first", "low", "high"), model("second", "low", "high")}}},
 		Loaded: []LoadedModel{{Source: source, Model: "first", Efforts: []string{"low"}},
 			{Source: source, Model: "second", Efforts: []string{"high"}}}}
+	if managed {
+		launchCatalog := cloneCatalog(f.catalog)
+		launchCatalog.SettingsRevision = fmt.Sprintf("%064x", 4)
+		f.live.Selection = &SelectionLaunch{Request: ownerlaunch.Request{
+			Executable: filepath.Join(app, "bin", "snajpagent"), WorkingDirectory: working,
+			Dotdir: dotdir, ConfigPath: configPath, AuthDirectory: auth, Name: workerRequest.Name,
+			ManagedNewV1: workerRequest.ManagedNewV1, ConfigDigest: configDigest, Cgroup: group,
+			AllowPrimarySelection: true,
+		}, Catalog: launchCatalog, Initial: sessionview.PrimarySettings{Provider: "gateway", Model: "first", Effort: "low"}}
+	}
 	var lock sync.Mutex
-	f.Client = Client{Store: Store{Root: home}, Admit: func(_ context.Context, id backend.Identity, _ Access) (Admission, error) {
+	f.Client = Client{Store: Store{Root: home}, Admit: func(_ context.Context, id backend.Identity, access Access) (Admission, error) {
 		lock.Lock()
+		if f.denied || id != f.id || f.deniedAccess[access] {
+			lock.Unlock()
+			return Admission{}, errEvidence
+		}
+		f.accesses = append(f.accesses, access)
 		a := Admission{Scope: f.scope, Release: lock.Unlock, Check: func(context.Context) error {
+			f.checkCalls++
 			if f.denied || id != f.id {
 				return errEvidence
+			}
+			if f.afterCheck != nil {
+				f.afterCheck(f.checkCalls)
 			}
 			return nil
 		}, Live: func(context.Context) (LiveLead, error) {
 			if f.lost {
 				return LiveLead{}, errEvidence
+			}
+			if f.live.Selection != nil {
+				data, err := os.ReadFile(f.live.Selection.Request.ConfigPath)
+				digest := sha256.Sum256(data)
+				if err != nil || hex.EncodeToString(digest[:]) != f.live.Selection.Request.ConfigDigest {
+					return LiveLead{}, errEvidence
+				}
 			}
 			return f.live, nil
 		}, Catalog: func(_ context.Context, _ ownerlaunch.Owner, state sessionview.State) (Catalog, error) {
@@ -186,6 +266,61 @@ func fixtureFile(t *testing.T, path string) string {
 	return string(data)
 }
 
+func (f *managedFixture) useProvisionedSelectionStore(t *testing.T) {
+	t.Helper()
+	const workspaceName = "managed-primary-fixture"
+	scope := inputdelivery.ManagedProvisionScope{
+		WorkspaceName: workspaceName,
+		Workspace:     f.scope.Session.Workspace,
+		StoreVersion:  2,
+	}
+	if err := os.MkdirAll(filepath.Dir(inputdelivery.ManagedProvisionPath(f.Store.Root, scope.Workspace)), 0700); err != nil {
+		t.Fatal(err)
+	}
+	gate := func(ctx context.Context, run func() error) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return run()
+	}
+	store, err := inputdelivery.ProvisionManaged(t.Context(), f.Store.Root, scope, gate,
+		func(ctx context.Context, got inputdelivery.ManagedProvisionScope) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if got != scope {
+				return errEvidence
+			}
+			return nil
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	f.Store.Managed = &ManagedStorage{WorkspaceName: workspaceName}
+	if err := os.WriteFile(filepath.Join(f.Store.Root, "issue-witness"),
+		[]byte("sqlite:"+inputdelivery.ManagedPath(f.Store.Root, scope.Workspace)), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func managedSelectionRowCount(t *testing.T, f *managedFixture) int {
+	t.Helper()
+	path := inputdelivery.ManagedPath(f.Store.Root, f.scope.Session.Workspace)
+	database, err := sql.Open("sqlite", "file:"+path+"?mode=ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	var count int
+	if err := database.QueryRow("SELECT count(*) FROM managed_attempts WHERE kind='selection'").Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	return count
+}
+
 func (f *managedFixture) intent(t *testing.T, id string, model, effort *string) backend.WorkerProviderChange {
 	t.Helper()
 	state, err := f.ReadWorkerProvider(t.Context(), f.id)
@@ -205,9 +340,414 @@ func providerCode(err error) string {
 	return ""
 }
 
+type managedProviderVerifier struct {
+	fixture *managedFixture
+	expect  backend.Identity
+	seen    []backend.Identity
+}
+
+func (v *managedProviderVerifier) Verify(ctx context.Context, id backend.Identity) error {
+	v.seen = append(v.seen, id)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if v.fixture.denied || id != v.expect {
+		return errEvidence
+	}
+	return nil
+}
+
+type managedProviderHandler struct {
+	http.Handler
+	verifier *managedProviderVerifier
+	resolved []conversation.ResolveRequest
+	releases int
+}
+
+func newManagedProviderHandler(t *testing.T, f *managedFixture, client Client, id backend.Identity) *managedProviderHandler {
+	t.Helper()
+	result := &managedProviderHandler{verifier: &managedProviderVerifier{fixture: f, expect: f.id}}
+	lock := conversation.NewMutationLock()
+	handler, err := conversation.NewBackendHandler(conversation.BackendOptions{
+		AllowedOrigins: []string{"https://portal.test"}, Logger: log.New(io.Discard, "", 0),
+		Resolver: conversation.BackendResolverFunc(func(_ context.Context, request conversation.ResolveRequest) (conversation.BackendTarget, error) {
+			if request.ID != "managed-primary" {
+				return conversation.BackendTarget{}, errEvidence
+			}
+			valid := request.Operation == "worker-provider" &&
+				(request.Method == http.MethodGet && !request.Mutation || request.Method == http.MethodPost && request.Mutation) ||
+				(request.Operation == "worker-provider/models" || request.Operation == "worker-provider/operation") &&
+					request.Method == http.MethodGet && !request.Mutation
+			if !valid {
+				return conversation.BackendTarget{}, errEvidence
+			}
+			result.resolved = append(result.resolved, request)
+			return conversation.BackendTarget{Identity: id,
+				Operations:   backend.Operations{Verify: result.verifier, WorkerProvider: client},
+				Capabilities: conversation.Capabilities{WorkerProvider: true}, MutationLock: lock,
+				Release: func() { result.releases++ }}, nil
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result.Handler = handler
+	return result
+}
+
+func managedProviderHTTP(h http.Handler, method, route, body string) *httptest.ResponseRecorder {
+	request := httptest.NewRequest(method, "/codex/conversations/managed-primary/"+route, strings.NewReader(body))
+	request.Header.Set("Origin", "https://portal.test")
+	response := httptest.NewRecorder()
+	h.ServeHTTP(response, request)
+	return response
+}
+
+func decodeManagedProvider[T any](t *testing.T, response *httptest.ResponseRecorder, status int) T {
+	t.Helper()
+	if response.Code != status {
+		t.Fatalf("provider response = %d %s", response.Code, response.Body.String())
+	}
+	var result T
+	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+		t.Fatalf("decode provider response: %v", err)
+	}
+	return result
+}
+
+func managedProviderBody(t *testing.T, change backend.WorkerProviderChange) string {
+	t.Helper()
+	data, err := json.Marshal(change)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+func addSecondProvider(f *managedFixture) (Profile, backend.Model) {
+	source := Source{Provider: "fixture-second-gateway", EndpointSHA256: strings.Repeat("9", 64), Protocol: "responses"}
+	model := backend.Model{ID: "second-profile-model", Model: "second-profile-model", DisplayName: "Second profile model",
+		DefaultReasoningEffort: "high", SupportedReasoningEfforts: []backend.ReasoningEffortOption{{ReasoningEffort: "high"}}}
+	profile := Profile{Choice: backend.ProviderChoice{ID: "approved-second", Label: "Second fixture profile"},
+		Source: source, Models: []backend.Model{model}}
+	f.catalog.Revision = "catalog-2"
+	f.catalog.Profiles = append(f.catalog.Profiles, profile)
+	f.catalog.Loaded = append(f.catalog.Loaded, LoadedModel{Source: source, Model: model.Model, Efforts: []string{"high"}})
+	if f.live.Selection != nil {
+		launch := cloneSelectionLaunch(*f.live.Selection)
+		revision := launch.Catalog.SettingsRevision
+		launch.Catalog = cloneCatalog(f.catalog)
+		launch.Catalog.SettingsRevision = revision
+		f.live.Selection = &launch
+	}
+	return profile, model
+}
+
+func TestManagedPrimarySharedProviderHandler(t *testing.T) {
+	t.Run("all four methods retain exact explicit selection", func(t *testing.T) {
+		f := newManagedFixture(t, "noop")
+		profile, model := addSecondProvider(f)
+		h := newManagedProviderHandler(t, f, f.Client, f.id)
+		state := decodeManagedProvider[backend.WorkerProviderState](t,
+			managedProviderHTTP(h, http.MethodGet, "worker-provider", ""), http.StatusOK)
+		if state.DefaultProviderID != "" || state.Inherited || state.ProviderID != "approved-gateway" ||
+			state.Model != "first" || state.ReasoningEffort != "low" {
+			t.Fatalf("explicit gateway state: %+v", state)
+		}
+		models := decodeManagedProvider[[]backend.Model](t,
+			managedProviderHTTP(h, http.MethodGet, "worker-provider/models?providerId="+profile.Choice.ID, ""), http.StatusOK)
+		if len(models) != 1 || models[0].Model != model.Model || len(models[0].SupportedReasoningEfforts) != 1 ||
+			models[0].SupportedReasoningEfforts[0].ReasoningEffort != "high" {
+			t.Fatalf("second profile models: %+v", models)
+		}
+		high := "high"
+		change := backend.WorkerProviderChange{OperationID: browserID, ExpectedRevision: state.Revision,
+			ProviderID: &profile.Choice.ID, Model: &model.Model, ReasoningEffort: &high}
+		operation := decodeManagedProvider[backend.WorkerProviderOperation](t,
+			managedProviderHTTP(h, http.MethodPost, "worker-provider", managedProviderBody(t, change)), http.StatusOK)
+		if operation.State != "completed" || !reflect.DeepEqual(operation.Requested, change) || operation.Applied == nil ||
+			operation.Applied.ProviderID != profile.Choice.ID || operation.Applied.Model != model.Model ||
+			operation.Applied.ReasoningEffort != high {
+			t.Fatalf("explicit selection result: %+v", operation)
+		}
+		read := decodeManagedProvider[backend.WorkerProviderOperation](t,
+			managedProviderHTTP(h, http.MethodGet, "worker-provider/operation?operationId="+browserID, ""), http.StatusOK)
+		if !reflect.DeepEqual(read, operation) || !reflect.DeepEqual(f.accesses,
+			[]Access{ReadSelection, ReadModels, Change, ReadOperation}) || fixtureFile(t, f.events) != "RS" ||
+			len(h.resolved) != 4 || len(h.verifier.seen) != 4 || h.releases != 4 {
+			t.Fatalf("shared method pairing lost identity or effects: read=%+v accesses=%v frames=%q resolved=%d verified=%d released=%d",
+				read, f.accesses, fixtureFile(t, f.events), len(h.resolved), len(h.verifier.seen), h.releases)
+		}
+		for _, id := range h.verifier.seen {
+			if id != f.id {
+				t.Fatalf("handler substituted identity: %+v", id)
+			}
+		}
+	})
+
+	t.Run("omission no-op replay and invalid inheritance", func(t *testing.T) {
+		f := newManagedFixture(t, "noop")
+		addSecondProvider(f)
+		h := newManagedProviderHandler(t, f, f.Client, f.id)
+		state := decodeManagedProvider[backend.WorkerProviderState](t,
+			managedProviderHTTP(h, http.MethodGet, "worker-provider", ""), http.StatusOK)
+		provider := "approved-gateway"
+		change := backend.WorkerProviderChange{OperationID: browserID, ExpectedRevision: state.Revision, ProviderID: &provider}
+		body := managedProviderBody(t, change)
+		first := decodeManagedProvider[backend.WorkerProviderOperation](t,
+			managedProviderHTTP(h, http.MethodPost, "worker-provider", body), http.StatusOK)
+		if first.State != "completed" || first.Applied == nil || first.Applied.Revision != state.Revision ||
+			first.Requested.Model != nil || first.Requested.ReasoningEffort != nil {
+			t.Fatalf("omitted no-op result: %+v", first)
+		}
+		for _, response := range []*httptest.ResponseRecorder{
+			managedProviderHTTP(h, http.MethodPost, "worker-provider", body),
+			managedProviderHTTP(h, http.MethodGet, "worker-provider/operation?operationId="+browserID, ""),
+		} {
+			if got := decodeManagedProvider[backend.WorkerProviderOperation](t, response, http.StatusOK); !reflect.DeepEqual(got, first) {
+				t.Fatalf("no-op replay changed receipt: %+v", got)
+			}
+		}
+		inherit := backend.WorkerProviderChange{OperationID: browserNext, ExpectedRevision: state.Revision, Inherit: true}
+		if response := managedProviderHTTP(h, http.MethodPost, "worker-provider", managedProviderBody(t, inherit)); response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), "invalid_target") {
+			t.Fatalf("inheritance result = %d %s", response.Code, response.Body.String())
+		}
+		changedModel := "second"
+		conflict := change
+		conflict.Model = &changedModel
+		if response := managedProviderHTTP(h, http.MethodPost, "worker-provider", managedProviderBody(t, conflict)); response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), "operation_conflict") {
+			t.Fatalf("changed replay = %d %s", response.Code, response.Body.String())
+		}
+		if fixtureFile(t, f.events) != "RS" {
+			t.Fatalf("replay or refusal repeated the effect: %q", fixtureFile(t, f.events))
+		}
+	})
+
+	t.Run("stale revision survives ABA", func(t *testing.T) {
+		f := newManagedFixture(t, "noop")
+		profile, model := addSecondProvider(f)
+		h := newManagedProviderHandler(t, f, f.Client, f.id)
+		original := decodeManagedProvider[backend.WorkerProviderState](t,
+			managedProviderHTTP(h, http.MethodGet, "worker-provider", ""), http.StatusOK)
+		high := "high"
+		toSecond := backend.WorkerProviderChange{OperationID: browserID, ExpectedRevision: original.Revision,
+			ProviderID: &profile.Choice.ID, Model: &model.Model, ReasoningEffort: &high}
+		second := decodeManagedProvider[backend.WorkerProviderOperation](t,
+			managedProviderHTTP(h, http.MethodPost, "worker-provider", managedProviderBody(t, toSecond)), http.StatusOK)
+		gateway, first, low := "approved-gateway", "first", "low"
+		toGateway := backend.WorkerProviderChange{OperationID: browserNext, ExpectedRevision: second.Applied.Revision,
+			ProviderID: &gateway, Model: &first, ReasoningEffort: &low}
+		back := decodeManagedProvider[backend.WorkerProviderOperation](t,
+			managedProviderHTTP(h, http.MethodPost, "worker-provider", managedProviderBody(t, toGateway)), http.StatusOK)
+		if back.Applied == nil || back.Applied.ProviderID != gateway || back.Applied.Revision == original.Revision {
+			t.Fatalf("ABA did not advance exact revision: original=%+v back=%+v", original, back)
+		}
+		stale := toSecond
+		stale.OperationID = browserThird
+		response := managedProviderHTTP(h, http.MethodPost, "worker-provider", managedProviderBody(t, stale))
+		if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), "stale_revision") ||
+			fixtureFile(t, f.events) != "RSRS" {
+			t.Fatalf("stale ABA request = %d %s frames=%q", response.Code, response.Body.String(), fixtureFile(t, f.events))
+		}
+	})
+
+	t.Run("lost replies recover passively across restart", func(t *testing.T) {
+		f := newManagedFixture(t, "loss")
+		profile, model := addSecondProvider(f)
+		h := newManagedProviderHandler(t, f, f.Client, f.id)
+		state := decodeManagedProvider[backend.WorkerProviderState](t,
+			managedProviderHTTP(h, http.MethodGet, "worker-provider", ""), http.StatusOK)
+		high := "high"
+		firstChange := backend.WorkerProviderChange{OperationID: browserID, ExpectedRevision: state.Revision,
+			ProviderID: &profile.Choice.ID, Model: &model.Model, ReasoningEffort: &high}
+		issued := decodeManagedProvider[backend.WorkerProviderOperation](t,
+			managedProviderHTTP(h, http.MethodPost, "worker-provider", managedProviderBody(t, firstChange)), http.StatusOK)
+		if issued.State != "recovery_required" || issued.Applied != nil || fixtureFile(t, f.events) != "RS" {
+			t.Fatalf("lost first reply: %+v frames=%q", issued, fixtureFile(t, f.events))
+		}
+		first := decodeManagedProvider[backend.WorkerProviderOperation](t,
+			managedProviderHTTP(h, http.MethodGet, "worker-provider/operation?operationId="+browserID, ""), http.StatusOK)
+		if first.State != "completed" || first.Applied == nil || fixtureFile(t, f.events) != "RSL" {
+			t.Fatalf("passive first recovery: %+v frames=%q", first, fixtureFile(t, f.events))
+		}
+		gateway, firstModel, low := "approved-gateway", "first", "low"
+		laterChange := backend.WorkerProviderChange{OperationID: browserNext, ExpectedRevision: first.Applied.Revision,
+			ProviderID: &gateway, Model: &firstModel, ReasoningEffort: &low}
+		later := decodeManagedProvider[backend.WorkerProviderOperation](t,
+			managedProviderHTTP(h, http.MethodPost, "worker-provider", managedProviderBody(t, laterChange)), http.StatusOK)
+		if later.State != "recovery_required" {
+			t.Fatalf("later lost reply: %+v", later)
+		}
+		later = decodeManagedProvider[backend.WorkerProviderOperation](t,
+			managedProviderHTTP(h, http.MethodGet, "worker-provider/operation?operationId="+browserNext, ""), http.StatusOK)
+		if later.State != "completed" || later.Applied == nil || fixtureFile(t, f.events) != "RSLRSL" {
+			t.Fatalf("later passive recovery: %+v frames=%q", later, fixtureFile(t, f.events))
+		}
+
+		reopened := Client{Store: Store{Root: f.Store.Root}, Admit: f.Client.Admit}
+		f.lost = true
+		f.deniedAccess[Change] = true
+		restart := newManagedProviderHandler(t, f, reopened, f.id)
+		historical := decodeManagedProvider[backend.WorkerProviderOperation](t,
+			managedProviderHTTP(restart, http.MethodGet, "worker-provider/operation?operationId="+browserID, ""), http.StatusOK)
+		if !reflect.DeepEqual(historical, first) || len(f.accesses) == 0 ||
+			f.accesses[len(f.accesses)-1] != ReadOperation ||
+			fixtureFile(t, f.events) != "RSLRSL" {
+			t.Fatalf("cold historical read used live control: %+v accesses=%v frames=%q",
+				historical, f.accesses, fixtureFile(t, f.events))
+		}
+		f.lost = false
+		denied := laterChange
+		denied.OperationID = browserThird
+		denied.ExpectedRevision = later.Applied.Revision
+		beforeDenied := len(f.accesses)
+		response := managedProviderHTTP(restart, http.MethodPost, "worker-provider", managedProviderBody(t, denied))
+		var disposition map[string]string
+		if err := json.Unmarshal(response.Body.Bytes(), &disposition); err != nil {
+			t.Fatalf("decode withdrawn write: %v", err)
+		}
+		if response.Code != http.StatusServiceUnavailable || disposition["code"] != "provider_unavailable" ||
+			len(f.accesses) != beforeDenied || fixtureFile(t, f.events) != "RSLRSL" {
+			t.Fatalf("withdrawn write = %d %s accesses=%v frames=%q",
+				response.Code, response.Body.String(), f.accesses, fixtureFile(t, f.events))
+		}
+		if _, err := f.Store.load(f.scope.Session.Workspace, browserThird); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("withdrawn write issued an operation: %v", err)
+		}
+		crossed := f.id
+		crossed.Generation = strings.Repeat("7", 32)
+		wrong := newManagedProviderHandler(t, f, reopened, crossed)
+		if response := managedProviderHTTP(wrong, http.MethodGet, "worker-provider/operation?operationId="+browserID, ""); response.Code != http.StatusNotFound || fixtureFile(t, f.events) != "RSLRSL" {
+			t.Fatalf("crossed identity disclosed result: %d %s", response.Code, response.Body.String())
+		}
+		f.denied = true
+		before := len(f.accesses)
+		if response := managedProviderHTTP(restart, http.MethodGet, "worker-provider/operation?operationId="+browserID, ""); response.Code != http.StatusNotFound || len(f.accesses) != before || fixtureFile(t, f.events) != "RSLRSL" {
+			t.Fatalf("withdrawn read disclosed result: %d %s", response.Code, response.Body.String())
+		}
+	})
+}
+
+func TestManagedPrimaryResolveRechecksAdmissionAfterPeer(t *testing.T) {
+	t.Run("Await peer failure and cancellation", func(t *testing.T) {
+		f := newManagedFixture(t, "peer-fail")
+		change := f.intent(t, browserID, nil, nil)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var peerErr error
+		got, err, checks := func() (backend.WorkerProviderOperation, error, int) {
+			a, err := f.admit(ctx, f.id, Change)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer a.Release()
+			selection, err := a.observe(ctx, f.id, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer selection.client.Close()
+			saved, err := selection.issue(a.Scope, change)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := f.Store.save(nil, saved); err != nil {
+				t.Fatal(err)
+			}
+			recheck := selection.check
+			checks := 0
+			selection.check = func(ctx context.Context) error {
+				checks++
+				err := recheck(ctx)
+				if checks == 3 {
+					peerErr = err
+					cancel()
+				}
+				return err
+			}
+			opened := &operationStore{legacy: f.Store}
+			result, err := f.Client.dispatch(ctx, a, opened, selection.connected, saved)
+			return result, err, checks
+		}()
+		if providerCode(err) != "provider_unavailable" || !errors.Is(err, context.Canceled) ||
+			!reflect.DeepEqual(got, backend.WorkerProviderOperation{}) || checks != 3 || peerErr == nil {
+			t.Fatalf("canceled result after failed peer check = %+v, %v, checks=%d peer=%v", got, err, checks, peerErr)
+		}
+		executable := filepath.Join(f.live.Custody.Spec.Descriptor.AppStorePath, "bin", "snajpagent")
+		if err := os.Symlink(mustExecutable(t), executable); err != nil {
+			t.Fatalf("restore fixture executable: %v", err)
+		}
+		recovered, err := f.ReadWorkerProviderOperation(t.Context(), f.id, browserID)
+		if err != nil || recovered.State != "completed" || recovered.Applied == nil || fixtureFile(t, f.events) != "RSL" {
+			t.Fatalf("fresh passive committed recovery = %+v, %v, frames=%q", recovered, err, fixtureFile(t, f.events))
+		}
+	})
+
+	t.Run("passive Pending peer success and grant loss", func(t *testing.T) {
+		f := newManagedFixture(t, "pending-lost")
+		change := f.intent(t, browserID, nil, nil)
+		issued, err := f.ChangeWorkerProvider(t.Context(), f.id, change)
+		if err != nil || issued.State != "recovery_required" || issued.Applied != nil || fixtureFile(t, f.events) != "RS" {
+			t.Fatalf("issued unresolved selection = %+v, %v, frames=%q", issued, err, fixtureFile(t, f.events))
+		}
+		var peerErr error
+		got, err, checks := func() (backend.WorkerProviderOperation, error, int) {
+			a, err := f.admit(t.Context(), f.id, ReadOperation)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer a.Release()
+			saved, err := f.Store.load(a.Scope.Session.Workspace, browserID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			view, err := a.connect(t.Context(), f.id.Generation, &saved.Origin, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer view.client.Close()
+			if _, err := view.client.NextState(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.check(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			receipt, lookupErr := view.client.LookupSelectPrimaryReceipt(t.Context(), saved.Request)
+			recheck := view.check
+			checks := 0
+			view.check = func(ctx context.Context) error {
+				checks++
+				peerErr = recheck(ctx)
+				f.denied = true
+				return peerErr
+			}
+			opened := &operationStore{legacy: f.Store}
+			result, err := f.Client.resolve(t.Context(), a, opened, view, saved, receipt, lookupErr)
+			return result, err, checks
+		}()
+		if providerCode(err) != "provider_unavailable" || !errors.Is(err, errEvidence) ||
+			!reflect.DeepEqual(got, backend.WorkerProviderOperation{}) || checks != 1 || peerErr != nil {
+			t.Fatalf("withdrawn result after valid peer check = %+v, %v, checks=%d peer=%v", got, err, checks, peerErr)
+		}
+		f.denied = false
+		recovered, err := f.ReadWorkerProviderOperation(t.Context(), f.id, browserID)
+		if err != nil || recovered.State != "running" || recovered.Applied != nil || fixtureFile(t, f.events) != "RSLL" {
+			t.Fatalf("fresh passive Pending recovery = %+v, %v, frames=%q", recovered, err, fixtureFile(t, f.events))
+		}
+	})
+}
+
+func mustExecutable(t *testing.T) string {
+	t.Helper()
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return executable
+}
+
 func (f *managedFixture) withPreflight(t *testing.T, preflight func(context.Context, Scope, Origin, string) error) string {
 	t.Helper()
-	root := filepath.Join(t.TempDir(), "authority")
+	root := filepath.Join(f.Store.Root, "paired-authority")
 	if err := os.Mkdir(root, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -216,13 +756,18 @@ func (f *managedFixture) withPreflight(t *testing.T, preflight func(context.Cont
 		t.Fatal(err)
 	}
 	admit := f.Client.Admit
-	f.Client.Admit = func(ctx context.Context, id backend.Identity, access Access) (Admission, error) {
+	locked := func(ctx context.Context, id backend.Identity, access Access, dispatch bool) (Admission, error) {
+		if dispatch && f.pairedBefore != nil {
+			if err := f.pairedBefore(ctx); err != nil {
+				return Admission{}, err
+			}
+		}
 		file, err := os.Open(path)
 		if err != nil {
 			return Admission{}, err
 		}
 		mode := unix.LOCK_SH
-		if access == Change {
+		if access == Change && !dispatch {
 			mode = unix.LOCK_EX
 		}
 		if err := unix.Flock(int(file.Fd()), mode|unix.LOCK_NB); err != nil {
@@ -240,13 +785,40 @@ func (f *managedFixture) withPreflight(t *testing.T, preflight func(context.Cont
 			file.Close()
 			return Admission{}, err
 		}
+		phase := "initial"
+		if dispatch {
+			phase = "dispatch"
+		}
+		f.pairedPhases = append(f.pairedPhases, phase)
+		check := a.Check
+		a.Check = func(ctx context.Context) error {
+			if f.pairedCheck != nil {
+				if err := f.pairedCheck(ctx, phase); err != nil {
+					return err
+				}
+			}
+			return check(ctx)
+		}
 		release := a.Release
 		a.Release = func() {
+			f.pairedRelease = append(f.pairedRelease, phase)
 			release()
 			runtime.Close()
 			file.Close()
 		}
-		a.Preflight = preflight
+		return a, nil
+	}
+	f.Client.Admit = func(ctx context.Context, id backend.Identity, access Access) (Admission, error) {
+		a, err := locked(ctx, id, access, false)
+		if err != nil {
+			return Admission{}, err
+		}
+		if access == Change {
+			a.Preflight = preflight
+			a.AdmitDispatch = func(ctx context.Context) (Admission, error) {
+				return locked(ctx, id, access, true)
+			}
+		}
 		return a, nil
 	}
 	return path
@@ -346,6 +918,754 @@ func TestManagedPrimaryFreshPreflight(t *testing.T) {
 				t.Fatalf("denied preflight reached control: %v", err)
 			}
 		})
+	}
+	t.Run("withdrawn after peer prevents publication", func(t *testing.T) {
+		f := newManagedFixture(t, "noop")
+		change := f.intent(t, browserID, nil, nil)
+		transition := f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+		peerChecks := 0
+		f.Client.afterIssuePeerCheck = func() {
+			peerChecks++
+			f.denied = true
+		}
+
+		got, err := f.ChangeWorkerProvider(t.Context(), f.id, change)
+		if providerCode(err) != "provider_unavailable" || !errors.Is(err, errEvidence) ||
+			got.OperationID != "" || peerChecks != 1 ||
+			!reflect.DeepEqual(f.pairedPhases, []string{"initial"}) ||
+			!reflect.DeepEqual(f.pairedRelease, []string{"initial"}) {
+			t.Fatalf("withdrawn publication = %+v, %v peer-checks=%d phases=%v releases=%v",
+				got, err, peerChecks, f.pairedPhases, f.pairedRelease)
+		}
+		if _, err := f.Store.load(f.scope.Session.Workspace, change.OperationID); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("withdrawn publication saved an issue: %v", err)
+		}
+		if _, err := os.Stat(f.events); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("withdrawn publication reached native control: %v", err)
+		}
+		file, err := os.Open(transition)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer file.Close()
+		if err := unix.Flock(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+			t.Fatalf("withdrawn publication retained transition custody: %v", err)
+		}
+		runtime, err := session.LockRuntimeExclusiveContext(t.Context(), filepath.Dir(transition), f.scope.Session.Slug)
+		if err != nil {
+			t.Fatalf("withdrawn publication retained runtime custody: %v", err)
+		}
+		if err := runtime.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestManagedPrimaryPairedDispatchAdmission(t *testing.T) {
+	probe := func(path, slug string, free bool) error {
+		file, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer file.Close()
+		err = unix.Flock(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+		if free {
+			if err != nil {
+				return fmt.Errorf("transition EX unavailable in dispatch gap: %w", err)
+			}
+			if err := unix.Flock(int(file.Fd()), unix.LOCK_UN); err != nil {
+				return err
+			}
+		} else {
+			if !errors.Is(err, unix.EWOULDBLOCK) {
+				return fmt.Errorf("dispatch transition EX result: %w", err)
+			}
+			if err := unix.Flock(int(file.Fd()), unix.LOCK_SH|unix.LOCK_NB); err != nil {
+				return fmt.Errorf("dispatch transition SH unavailable: %w", err)
+			}
+		}
+		runtime, runtimeErr := session.LockRuntimeExclusive(filepath.Dir(path), slug)
+		if free {
+			if runtimeErr != nil {
+				return fmt.Errorf("runtime EX unavailable in dispatch gap: %w", runtimeErr)
+			}
+			return runtime.Close()
+		}
+		if runtime != nil {
+			runtime.Close()
+		}
+		if !errors.Is(runtimeErr, unix.EWOULDBLOCK) {
+			return fmt.Errorf("dispatch runtime EX result: %w", runtimeErr)
+		}
+		return nil
+	}
+	prepare := func(t *testing.T, mode string) (*managedFixture, *Admission, *operationStore, selection, record) {
+		t.Helper()
+		f := newManagedFixture(t, mode)
+		change := f.intent(t, browserID, nil, nil)
+		f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+		a, err := f.admit(t.Context(), f.id, Change)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var selected selection
+		t.Cleanup(func() {
+			if selected.client != nil {
+				_ = selected.client.Close()
+			}
+			releaseAdmission(&a)
+		})
+		observeCtx, cancel := context.WithTimeout(t.Context(), time.Second)
+		selected, err = a.observe(observeCtx, f.id, true)
+		cancel()
+		if err != nil {
+			t.Fatal(err)
+		}
+		saved, err := selected.issue(a.Scope, change)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if a.Preflight == nil {
+			t.Fatal("paired fixture omitted Preflight")
+		}
+		if err := a.Preflight(t.Context(), a.Scope, saved.Origin, saved.Request.RequestID); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.check(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if err := selected.check(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.check(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Store.save(nil, saved); err != nil {
+			t.Fatal(err)
+		}
+		opened := &operationStore{legacy: f.Store}
+		if err := f.reenterDispatch(t.Context(), f.id, &a, &opened, selected, saved); err != nil {
+			t.Fatal(err)
+		}
+		return f, &a, opened, selected, saved
+	}
+
+	t.Run("peer withdrawal after controller prevents selection", func(t *testing.T) {
+		f, a, opened, selected, saved := prepare(t, "noop")
+		check := selected.check
+		checks := 0
+		selected.check = func(ctx context.Context) error {
+			checks++
+			err := check(ctx)
+			if checks == 2 {
+				f.denied = true
+			}
+			return err
+		}
+		got, err := f.dispatch(t.Context(), *a, opened, selected.connected, saved)
+		if providerCode(err) != "provider_unavailable" || !errors.Is(err, errEvidence) ||
+			got.OperationID != "" || checks != 2 || fixtureFile(t, f.events) != "R" {
+			t.Fatalf("withdrawal inside peer check = %+v, %v, checks=%d frames=%q",
+				got, err, checks, fixtureFile(t, f.events))
+		}
+		retained, loadErr := f.Store.load(f.scope.Session.Workspace, browserID)
+		if loadErr != nil || retained.Terminal != nil || !reflect.DeepEqual(retained, saved) {
+			t.Fatalf("withdrawal changed issued evidence: %+v, %v", retained, loadErr)
+		}
+		_ = selected.client.Close()
+		releaseAdmission(a)
+		if !reflect.DeepEqual(f.pairedRelease, []string{"initial", "dispatch"}) {
+			t.Fatalf("paired release count = %v", f.pairedRelease)
+		}
+		f.denied = false
+		recovered, err := f.ReadWorkerProviderOperation(t.Context(), f.id, browserID)
+		frames := fixtureFile(t, f.events)
+		if err != nil || recovered.State != "recovery_required" || recovered.Applied != nil ||
+			frames != "R" && frames != "RL" ||
+			!reflect.DeepEqual(f.pairedRelease, []string{"initial", "dispatch", "initial"}) {
+			t.Fatalf("withdrawn selection passive recovery = %+v, %v frames=%q releases=%v",
+				recovered, err, frames, f.pairedRelease)
+		}
+	})
+
+	t.Run("failed controller acquire skips later peer comparison", func(t *testing.T) {
+		f, a, opened, selected, saved := prepare(t, "busy")
+		check := selected.check
+		checks := 0
+		selected.check = func(ctx context.Context) error {
+			checks++
+			return check(ctx)
+		}
+		got, err := f.dispatch(t.Context(), *a, opened, selected.connected, saved)
+		if err != nil || got.State != "failed" || got.Reason != "selection_not_entered" || checks != 1 ||
+			fixtureFile(t, f.events) != "R" {
+			t.Fatalf("busy controller = %+v, %v, checks=%d frames=%q", got, err, checks, fixtureFile(t, f.events))
+		}
+		releaseAdmission(a)
+		if !reflect.DeepEqual(f.pairedRelease, []string{"initial", "dispatch"}) {
+			t.Fatalf("busy release count = %v", f.pairedRelease)
+		}
+	})
+
+	t.Run("paired fresh issue requires preflight", func(t *testing.T) {
+		f := newManagedFixture(t, "noop")
+		change := f.intent(t, browserID, nil, nil)
+		f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+		admit := f.Client.Admit
+		f.Client.Admit = func(ctx context.Context, id backend.Identity, access Access) (Admission, error) {
+			a, err := admit(ctx, id, access)
+			if access == Change {
+				a.Preflight = nil
+			}
+			return a, err
+		}
+		got, err := f.ChangeWorkerProvider(t.Context(), f.id, change)
+		if providerCode(err) != "provider_unavailable" || got.OperationID != "" ||
+			!reflect.DeepEqual(f.pairedPhases, []string{"initial"}) {
+			t.Fatalf("paired issue without preflight = %+v, %v phases=%v", got, err, f.pairedPhases)
+		}
+		if _, err := f.Store.load(f.scope.Session.Workspace, browserID); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("paired issue without preflight wrote a record: %v", err)
+		}
+		if _, err := os.Stat(f.events); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("paired issue without preflight reached control: %v", err)
+		}
+	})
+
+	t.Run("fresh winner narrows locks once", func(t *testing.T) {
+		f := newManagedFixture(t, "pending")
+		change := f.intent(t, browserID, nil, nil)
+		observations := fixtureFile(t, f.observations)
+		preflights := 0
+		path := f.withPreflight(t, func(context.Context, Scope, Origin, string) error {
+			preflights++
+			return nil
+		})
+		f.pairedBefore = func(context.Context) error {
+			return probe(path, f.scope.Session.Slug, true)
+		}
+		checked := false
+		f.pairedCheck = func(_ context.Context, phase string) error {
+			if phase != "dispatch" || checked {
+				return nil
+			}
+			checked = true
+			return probe(path, f.scope.Session.Slug, false)
+		}
+		got, err := f.ChangeWorkerProvider(t.Context(), f.id, change)
+		if err != nil || got.State != "completed" || got.Applied == nil || !checked || preflights != 1 ||
+			!reflect.DeepEqual(f.pairedPhases, []string{"initial", "dispatch"}) || fixtureFile(t, f.events) != "RS" ||
+			fixtureFile(t, f.observations) != observations+"O" {
+			t.Fatalf("paired winner = %+v, %v, checked=%t preflights=%d phases=%v frames=%q observations=%q",
+				got, err, checked, preflights, f.pairedPhases, fixtureFile(t, f.events), fixtureFile(t, f.observations))
+		}
+		got, err = f.ChangeWorkerProvider(t.Context(), f.id, change)
+		if err != nil || got.State != "completed" || preflights != 1 ||
+			!reflect.DeepEqual(f.pairedPhases, []string{"initial", "dispatch", "initial"}) || fixtureFile(t, f.events) != "RS" {
+			t.Fatalf("terminal replay crossed dispatch admission: %+v, %v, preflights=%d phases=%v frames=%q",
+				got, err, preflights, f.pairedPhases, fixtureFile(t, f.events))
+		}
+	})
+
+	t.Run("gap withdrawal holds issued record", func(t *testing.T) {
+		f := newManagedFixture(t, "noop")
+		change := f.intent(t, browserID, nil, nil)
+		f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+		f.pairedBefore = func(context.Context) error {
+			f.denied = true
+			return nil
+		}
+		got, err := f.ChangeWorkerProvider(t.Context(), f.id, change)
+		if providerCode(err) != "provider_unavailable" || got.OperationID != "" {
+			t.Fatalf("withdrawn dispatch returned a result: %+v, %v", got, err)
+		}
+		saved, loadErr := f.Store.load(f.scope.Session.Workspace, browserID)
+		if loadErr != nil || saved.Terminal != nil || len(f.pairedPhases) != 1 {
+			t.Fatalf("withdrawn dispatch lost issued evidence: %+v, %v phases=%v", saved, loadErr, f.pairedPhases)
+		}
+		f.denied = false
+		f.pairedBefore = nil
+		got, err = f.ChangeWorkerProvider(t.Context(), f.id, change)
+		if err != nil || got.State != "recovery_required" || got.Applied != nil ||
+			!reflect.DeepEqual(f.pairedPhases, []string{"initial", "initial", "dispatch"}) || fixtureFile(t, f.events) != "L" {
+			t.Fatalf("passive duplicate after withdrawal = %+v, %v phases=%v frames=%q",
+				got, err, f.pairedPhases, fixtureFile(t, f.events))
+		}
+	})
+
+	t.Run("gap catalog drift holds original issue", func(t *testing.T) {
+		f := newManagedFixture(t, "noop")
+		change := f.intent(t, browserID, nil, nil)
+		f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+		f.pairedBefore = func(context.Context) error {
+			f.catalog.Revision = "catalog-2"
+			return nil
+		}
+		got, err := f.ChangeWorkerProvider(t.Context(), f.id, change)
+		if providerCode(err) != "provider_unavailable" || got.OperationID != "" {
+			t.Fatalf("drifted dispatch returned a result: %+v, %v", got, err)
+		}
+		saved, loadErr := f.Store.load(f.scope.Session.Workspace, browserID)
+		if loadErr != nil || saved.Terminal != nil || saved.CatalogRevision != "catalog-1" ||
+			!reflect.DeepEqual(f.pairedPhases, []string{"initial", "dispatch"}) {
+			t.Fatalf("drifted dispatch changed the original issue: %+v, %v phases=%v", saved, loadErr, f.pairedPhases)
+		}
+		f.catalog.Revision = "catalog-1"
+		f.pairedBefore = nil
+		got, err = f.ChangeWorkerProvider(t.Context(), f.id, change)
+		if err != nil || got.State != "recovery_required" || got.Applied != nil || fixtureFile(t, f.events) != "L" {
+			t.Fatalf("drifted issue passive recovery = %+v, %v frames=%q", got, err, fixtureFile(t, f.events))
+		}
+	})
+
+	t.Run("gap terminal proof prevents dispatch", func(t *testing.T) {
+		f := newManagedFixture(t, "noop")
+		change := f.intent(t, browserID, nil, nil)
+		f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+		f.pairedBefore = func(context.Context) error {
+			saved, err := f.Store.load(f.scope.Session.Workspace, browserID)
+			if err != nil {
+				return err
+			}
+			next := saved
+			next.Terminal = &terminal{State: "failed", Reason: "selection_not_entered"}
+			return f.Store.save(&saved, next)
+		}
+		got, err := f.ChangeWorkerProvider(t.Context(), f.id, change)
+		if providerCode(err) != "provider_unavailable" || got.OperationID != "" ||
+			!reflect.DeepEqual(f.pairedPhases, []string{"initial", "dispatch"}) {
+			t.Fatalf("competing terminal proof returned a result: %+v, %v phases=%v", got, err, f.pairedPhases)
+		}
+		f.pairedBefore = nil
+		got, err = f.ChangeWorkerProvider(t.Context(), f.id, change)
+		if err != nil || got.State != "failed" || got.Reason != "selection_not_entered" ||
+			!reflect.DeepEqual(f.pairedPhases, []string{"initial", "dispatch", "initial"}) {
+			t.Fatalf("terminal replay crossed live handoff: %+v, %v phases=%v", got, err, f.pairedPhases)
+		}
+		if _, err := os.Stat(f.events); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("competing terminal proof reached native control: %v", err)
+		}
+	})
+
+	t.Run("gap cancellation holds original issue", func(t *testing.T) {
+		f := newManagedFixture(t, "noop")
+		change := f.intent(t, browserID, nil, nil)
+		f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+		ctx, cancel := context.WithCancel(t.Context())
+		f.pairedBefore = func(context.Context) error {
+			cancel()
+			return nil
+		}
+		got, err := f.ChangeWorkerProvider(ctx, f.id, change)
+		if providerCode(err) != "provider_unavailable" || !errors.Is(err, context.Canceled) || got.OperationID != "" {
+			t.Fatalf("canceled dispatch returned a result: %+v, %v", got, err)
+		}
+		if saved, loadErr := f.Store.load(f.scope.Session.Workspace, browserID); loadErr != nil || saved.Terminal != nil ||
+			!reflect.DeepEqual(f.pairedPhases, []string{"initial"}) {
+			t.Fatalf("canceled dispatch changed the original issue: %+v, %v phases=%v", saved, loadErr, f.pairedPhases)
+		}
+	})
+
+	for _, fault := range []string{"partial error", "nested phase"} {
+		t.Run(fault+" releases dispatch admission once", func(t *testing.T) {
+			f := newManagedFixture(t, "noop")
+			change := f.intent(t, browserID, nil, nil)
+			f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+			admit := f.Client.Admit
+			releases := 0
+			failure := errors.New("fixture dispatch admission failed")
+			f.Client.Admit = func(ctx context.Context, id backend.Identity, access Access) (Admission, error) {
+				a, err := admit(ctx, id, access)
+				if err != nil || access != Change || a.AdmitDispatch == nil {
+					return a, err
+				}
+				dispatch := a.AdmitDispatch
+				a.AdmitDispatch = func(ctx context.Context) (Admission, error) {
+					next, err := dispatch(ctx)
+					if err != nil {
+						return next, err
+					}
+					release := next.Release
+					next.Release = func() {
+						releases++
+						release()
+					}
+					if fault == "partial error" {
+						return next, failure
+					}
+					next.AdmitDispatch = func(context.Context) (Admission, error) { return Admission{}, nil }
+					return next, nil
+				}
+				return a, nil
+			}
+			got, err := f.ChangeWorkerProvider(t.Context(), f.id, change)
+			if providerCode(err) != "provider_unavailable" || got.OperationID != "" || releases != 1 ||
+				!reflect.DeepEqual(f.pairedPhases, []string{"initial", "dispatch"}) {
+				t.Fatalf("invalid dispatch admission = %+v, %v, releases=%d phases=%v",
+					got, err, releases, f.pairedPhases)
+			}
+			if fault == "partial error" && !errors.Is(err, failure) {
+				t.Fatalf("partial admission lost its error: %v", err)
+			}
+			if saved, loadErr := f.Store.load(f.scope.Session.Workspace, browserID); loadErr != nil || saved.Terminal != nil {
+				t.Fatalf("invalid dispatch admission changed issued evidence: %+v, %v", saved, loadErr)
+			}
+		})
+	}
+
+	t.Run("Pending loss waits for passive receipt", func(t *testing.T) {
+		f := newManagedFixture(t, "pending")
+		change := f.intent(t, browserID, nil, nil)
+		f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+		f.pairedCheck = func(_ context.Context, phase string) error {
+			if phase == "dispatch" {
+				if data, err := os.ReadFile(f.events); err == nil && string(data) == "RS" {
+					f.denied = true
+				}
+			}
+			return nil
+		}
+		got, err := f.ChangeWorkerProvider(t.Context(), f.id, change)
+		if providerCode(err) != "provider_unavailable" || got.OperationID != "" || fixtureFile(t, f.events) != "RS" {
+			t.Fatalf("withdrawn Pending escaped before Await: %+v, %v frames=%q", got, err, fixtureFile(t, f.events))
+		}
+		f.denied = false
+		f.pairedCheck = nil
+		got, err = f.ChangeWorkerProvider(t.Context(), f.id, change)
+		if err != nil || got.State != "completed" || got.Applied == nil || fixtureFile(t, f.events) != "RSL" {
+			t.Fatalf("Pending passive recovery = %+v, %v frames=%q", got, err, fixtureFile(t, f.events))
+		}
+	})
+
+	for _, tc := range []struct {
+		name     string
+		deadline time.Duration
+		maximum  time.Duration
+	}{
+		{name: "one second initial observation", deadline: 5 * time.Second, maximum: 2500 * time.Millisecond},
+		{name: "earlier caller deadline", deadline: 100 * time.Millisecond, maximum: time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newManagedFixture(t, "observe-stall")
+			origin, err := originalLead(f.scope, f.live)
+			if err != nil {
+				t.Fatal(err)
+			}
+			provider := "approved-gateway"
+			revision := fmt.Sprintf("%064x", 4)
+			change := backend.WorkerProviderChange{OperationID: browserID,
+				ExpectedRevision: project(f.scope, origin, f.catalog.AuthorityRevision, f.catalog.Revision,
+					revision, provider, sessionview.PrimarySettings{Provider: "gateway", Model: "first", Effort: "low"},
+					[]backend.ProviderChoice{f.catalog.Profiles[0].Choice}).Revision,
+				ProviderID: &provider}
+			preflights := 0
+			f.withPreflight(t, func(context.Context, Scope, Origin, string) error {
+				preflights++
+				return nil
+			})
+			ctx, cancel := context.WithTimeout(t.Context(), tc.deadline)
+			defer cancel()
+			started := time.Now()
+			got, err := f.ChangeWorkerProvider(ctx, f.id, change)
+			elapsed := time.Since(started)
+			if providerCode(err) != "provider_unavailable" ||
+				got.OperationID != "" || elapsed > tc.maximum || preflights != 0 {
+				t.Fatalf("bounded initial observation = %+v, %v, elapsed=%s preflights=%d",
+					got, err, elapsed, preflights)
+			}
+			if _, err := f.Store.load(f.scope.Session.Workspace, browserID); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("bounded observation published an operation: %v", err)
+			}
+		})
+	}
+}
+
+func TestManagedPrimarySelectableLaunchAuthorization(t *testing.T) {
+	t.Run("positive paired change replay and stale CAS", func(t *testing.T) {
+		f := newSelectableManagedFixture(t, "noop", "select")
+		profile, model := addSecondProvider(f)
+		state, err := f.ReadWorkerProvider(t.Context(), f.id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		high := "high"
+		change := backend.WorkerProviderChange{OperationID: browserID, ExpectedRevision: state.Revision,
+			ProviderID: &profile.Choice.ID, Model: &model.Model, ReasoningEffort: &high}
+		f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+		got, err := f.ChangeWorkerProvider(t.Context(), f.id, change)
+		if err != nil || got.State != "completed" || got.Applied == nil || got.Applied.ProviderID != profile.Choice.ID ||
+			!reflect.DeepEqual(f.pairedPhases, []string{"initial", "dispatch"}) ||
+			!reflect.DeepEqual(f.pairedRelease, []string{"initial", "dispatch"}) || fixtureFile(t, f.events) != "RS" {
+			t.Fatalf("selectable paired change = %+v, %v phases=%v releases=%v frames=%q",
+				got, err, f.pairedPhases, f.pairedRelease, fixtureFile(t, f.events))
+		}
+		replayed, err := f.ChangeWorkerProvider(t.Context(), f.id, change)
+		if err != nil || !reflect.DeepEqual(replayed, got) || fixtureFile(t, f.events) != "RS" {
+			t.Fatalf("selectable replay = %+v, %v frames=%q", replayed, err, fixtureFile(t, f.events))
+		}
+		stale := change
+		stale.OperationID = browserNext
+		stale.ExpectedRevision = state.Revision
+		if _, err := f.ChangeWorkerProvider(t.Context(), f.id, stale); providerCode(err) != "stale_revision" ||
+			fixtureFile(t, f.events) != "RS" {
+			t.Fatalf("selectable stale CAS = %v frames=%q", err, fixtureFile(t, f.events))
+		}
+	})
+
+	t.Run("passive recovery uses frozen launch menu only", func(t *testing.T) {
+		f := newSelectableManagedFixture(t, "pending-lost", "select")
+		change := f.intent(t, browserID, nil, nil)
+		f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+		got, err := f.ChangeWorkerProvider(t.Context(), f.id, change)
+		if err != nil || got.State != "recovery_required" || fixtureFile(t, f.events) != "RS" {
+			t.Fatalf("selectable lost reply = %+v, %v frames=%q", got, err, fixtureFile(t, f.events))
+		}
+		admit := f.Client.Admit
+		f.Client.Admit = func(ctx context.Context, id backend.Identity, access Access) (Admission, error) {
+			a, err := admit(ctx, id, access)
+			if access == ReadOperation {
+				a.Catalog = nil
+			}
+			return a, err
+		}
+		f.deniedAccess[Change] = true
+		f.catalog = Catalog{}
+		got, err = f.ReadWorkerProviderOperation(t.Context(), f.id, browserID)
+		if err != nil || got.State != "running" || got.Applied != nil || fixtureFile(t, f.events) != "RSL" {
+			t.Fatalf("selectable passive recovery = %+v, %v frames=%q", got, err, fixtureFile(t, f.events))
+		}
+		if _, err := f.ChangeWorkerProvider(t.Context(), f.id, change); providerCode(err) != "provider_unavailable" ||
+			fixtureFile(t, f.events) != "RSL" {
+			t.Fatalf("withdrawn Change repeated an effect: %v frames=%q", err, fixtureFile(t, f.events))
+		}
+	})
+
+	t.Run("mismatched recovery witness stays passive", func(t *testing.T) {
+		f := newSelectableManagedFixture(t, "pending-lost", "select")
+		change := f.intent(t, browserID, nil, nil)
+		f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+		got, err := f.ChangeWorkerProvider(t.Context(), f.id, change)
+		if err != nil || got.State != "recovery_required" || fixtureFile(t, f.events) != "RS" {
+			t.Fatalf("selectable lost reply = %+v, %v frames=%q", got, err, fixtureFile(t, f.events))
+		}
+		revision := f.live.Selection.Catalog.Revision
+		f.live.Selection.Catalog.Revision = "different-launch-catalog"
+		got, err = f.ReadWorkerProviderOperation(t.Context(), f.id, browserID)
+		if err != nil || got.State != "recovery_required" || got.Applied != nil || fixtureFile(t, f.events) != "RS" {
+			t.Fatalf("mismatched launch witness reached lookup = %+v, %v frames=%q", got, err, fixtureFile(t, f.events))
+		}
+		f.live.Selection.Catalog.Revision = revision
+		got, err = f.ReadWorkerProviderOperation(t.Context(), f.id, browserID)
+		if err != nil || got.State != "running" || got.Applied != nil || fixtureFile(t, f.events) != "RSL" {
+			t.Fatalf("restored launch witness recovery = %+v, %v frames=%q", got, err, fixtureFile(t, f.events))
+		}
+	})
+
+	t.Run("fresh managed issue requires both paired callbacks", func(t *testing.T) {
+		for _, mode := range []string{"neither", "preflight only", "dispatch only"} {
+			t.Run(mode, func(t *testing.T) {
+				f := newSelectableManagedFixture(t, "noop", "select")
+				change := f.intent(t, browserID, nil, nil)
+				preflights := 0
+				if mode != "neither" {
+					f.withPreflight(t, func(context.Context, Scope, Origin, string) error {
+						preflights++
+						return nil
+					})
+					admit := f.Client.Admit
+					f.Client.Admit = func(ctx context.Context, id backend.Identity, access Access) (Admission, error) {
+						a, err := admit(ctx, id, access)
+						if access == Change {
+							if mode == "preflight only" {
+								a.AdmitDispatch = nil
+							} else {
+								a.Preflight = nil
+							}
+						}
+						return a, err
+					}
+				}
+				got, err := f.ChangeWorkerProvider(t.Context(), f.id, change)
+				if providerCode(err) != "provider_unavailable" || got.OperationID != "" || preflights != 0 {
+					t.Fatalf("managed issue with %s = %+v, %v preflights=%d", mode, got, err, preflights)
+				}
+				if _, err := f.Store.load(f.scope.Session.Workspace, browserID); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("managed issue with %s wrote a record: %v", mode, err)
+				}
+				if _, err := os.Stat(f.events); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("managed issue with %s reached control: %v", mode, err)
+				}
+			})
+		}
+	})
+
+	t.Run("saved terminal needs no live launch or current menu", func(t *testing.T) {
+		f := newSelectableManagedFixture(t, "noop", "select")
+		change := f.intent(t, browserID, nil, nil)
+		f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+		got, err := f.ChangeWorkerProvider(t.Context(), f.id, change)
+		if err != nil || got.State != "completed" {
+			t.Fatalf("selectable terminal = %+v, %v", got, err)
+		}
+		f.lost, f.live.Selection, f.catalog = true, nil, Catalog{}
+		recovered, err := f.ReadWorkerProviderOperation(t.Context(), f.id, browserID)
+		if err != nil || !reflect.DeepEqual(recovered, got) || fixtureFile(t, f.events) != "RS" {
+			t.Fatalf("saved selectable terminal = %+v, %v frames=%q", recovered, err, fixtureFile(t, f.events))
+		}
+	})
+
+	t.Run("dispatch hook does not supply launch authorization", func(t *testing.T) {
+		f := newSelectableManagedFixture(t, "noop", "select")
+		f.live.Selection = nil
+		f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+		provider := "approved-gateway"
+		change := backend.WorkerProviderChange{OperationID: browserID, ExpectedRevision: strings.Repeat("9", 64), ProviderID: &provider}
+		if got, err := f.ChangeWorkerProvider(t.Context(), f.id, change); providerCode(err) != "provider_unavailable" ||
+			got.OperationID != "" || len(f.pairedPhases) != 1 || len(f.pairedRelease) != 1 {
+			t.Fatalf("dispatch hook supplied launch authorization: %+v, %v phases=%v releases=%v",
+				got, err, f.pairedPhases, f.pairedRelease)
+		}
+		if _, err := f.Store.load(f.scope.Session.Workspace, browserID); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("unauthorized dispatch hook published a record: %v", err)
+		}
+		if _, err := os.Stat(f.events); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("unauthorized dispatch hook reached control: %v", err)
+		}
+	})
+
+	for _, test := range []struct {
+		name    string
+		managed bool
+		policy  string
+		mutate  func(*managedFixture)
+	}{
+		{name: "managed off", managed: true, policy: "off"},
+		{name: "managed legacy state", managed: true},
+		{name: "managed contradictory state", managed: true, policy: "both"},
+		{name: "marker without launch", policy: "select"},
+		{name: "commitment without launch", managed: true, policy: "select", mutate: func(f *managedFixture) { f.live.Selection = nil }},
+		{name: "wrong frozen digest", managed: true, policy: "select", mutate: func(f *managedFixture) {
+			f.live.Selection.Request.ConfigDigest = strings.Repeat("8", 64)
+		}},
+		{name: "wrong executable", managed: true, policy: "select", mutate: func(f *managedFixture) {
+			f.live.Selection.Request.Executable += "-replacement"
+		}},
+		{name: "wrong original owner", managed: true, policy: "select", mutate: func(f *managedFixture) {
+			f.live.Selection.Catalog.Owner.StartTicks++
+		}},
+		{name: "unadmitted initial tuple", managed: true, policy: "select", mutate: func(f *managedFixture) {
+			f.live.Selection.Initial.Model = "unapproved"
+		}},
+		{name: "changed launch menu", managed: true, policy: "select", mutate: func(f *managedFixture) {
+			f.catalog.Revision = "different-catalog"
+		}},
+		{name: "changed staged request", managed: true, policy: "select", mutate: func(f *managedFixture) {
+			f.live.Custody.Spec.Worker.Name = "different managed lead"
+		}},
+		{name: "lost original owner", managed: true, policy: "select", mutate: func(f *managedFixture) { f.lost = true }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newManagedSelectionFixture(t, "noop", test.managed, test.policy)
+			if test.mutate != nil {
+				test.mutate(f)
+			}
+			if _, err := f.ReadWorkerProvider(t.Context(), f.id); providerCode(err) != "provider_unavailable" {
+				t.Fatalf("unproved selectable launch admitted: %v", err)
+			}
+			if _, err := os.Stat(f.events); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("unproved selectable launch reached control: %v", err)
+			}
+		})
+	}
+
+	t.Run("ordinary peer remains ordinary", func(t *testing.T) {
+		f := newManagedFixture(t, "noop")
+		state, err := f.ReadWorkerProvider(t.Context(), f.id)
+		if err != nil || state.ProviderID != "approved-gateway" || f.live.Selection != nil {
+			t.Fatalf("ordinary selection changed: %+v, %v", state, err)
+		}
+	})
+}
+
+func TestManagedPrimarySelectableLaunchFreezesCatalogAtReentry(t *testing.T) {
+	f := newSelectableManagedFixture(t, "noop", "select")
+	change := f.intent(t, browserID, nil, nil)
+	f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+	f.pairedBefore = func(context.Context) error {
+		f.catalog.Loaded[0].Efforts[0] = "high"
+		return nil
+	}
+	got, err := f.ChangeWorkerProvider(t.Context(), f.id, change)
+	if providerCode(err) != "provider_unavailable" || got.OperationID != "" {
+		t.Fatalf("same-revision nested catalog change = %+v, %v", got, err)
+	}
+	if _, err := os.Stat(f.events); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("same-revision nested catalog change reached control: %v", err)
+	}
+	saved, err := f.Store.load(f.scope.Session.Workspace, browserID)
+	if err != nil || saved.Terminal != nil {
+		t.Fatalf("same-revision nested catalog change lost issued evidence: %+v, %v", saved, err)
+	}
+}
+
+func TestManagedPrimaryReadProjectionRechecksAdmissionAfterPeer(t *testing.T) {
+	for _, operation := range []string{"selection", "models"} {
+		t.Run(operation, func(t *testing.T) {
+			f := newManagedFixture(t, "noop")
+			f.afterCheck = func(checks int) {
+				if checks == 3 {
+					f.denied = true
+				}
+			}
+			switch operation {
+			case "selection":
+				got, err := f.ReadWorkerProvider(t.Context(), f.id)
+				if providerCode(err) != "provider_unavailable" || !errors.Is(err, errEvidence) ||
+					!reflect.DeepEqual(got, backend.WorkerProviderState{}) {
+					t.Fatalf("withdrawn selection projection = %+v, %v", got, err)
+				}
+			case "models":
+				got, err := f.WorkerProviderModels(t.Context(), f.id, "approved-gateway")
+				if providerCode(err) != "provider_unavailable" || !errors.Is(err, errEvidence) || got != nil {
+					t.Fatalf("withdrawn models projection = %+v, %v", got, err)
+				}
+			}
+			if f.checkCalls != 4 {
+				t.Fatalf("final peer boundary used %d admission checks", f.checkCalls)
+			}
+		})
+	}
+}
+
+func TestManagedPrimarySelectableLaunchRechecksDispatchStage(t *testing.T) {
+	f := newSelectableManagedFixture(t, "noop", "select")
+	change := f.intent(t, browserID, nil, nil)
+	f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+	original := f.live.Custody.Spec.Worker.Name
+	f.pairedBefore = func(context.Context) error {
+		f.live.Custody.Spec.Worker.Name = "changed after first issue"
+		return nil
+	}
+	got, err := f.ChangeWorkerProvider(t.Context(), f.id, change)
+	if providerCode(err) != "provider_unavailable" || got.OperationID != "" ||
+		!reflect.DeepEqual(f.pairedPhases, []string{"initial", "dispatch"}) ||
+		!reflect.DeepEqual(f.pairedRelease, []string{"initial", "dispatch"}) {
+		t.Fatalf("changed dispatch stage = %+v, %v phases=%v releases=%v",
+			got, err, f.pairedPhases, f.pairedRelease)
+	}
+	if _, err := os.Stat(f.events); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("changed dispatch stage reached control: %v", err)
+	}
+	saved, loadErr := f.Store.load(f.scope.Session.Workspace, browserID)
+	if loadErr != nil || saved.Terminal != nil {
+		t.Fatalf("changed dispatch stage lost issued evidence: %+v, %v", saved, loadErr)
+	}
+	f.live.Custody.Spec.Worker.Name = original
+	f.pairedBefore = nil
+	recovered, err := f.ReadWorkerProviderOperation(t.Context(), f.id, browserID)
+	if err != nil || recovered.State != "recovery_required" || recovered.Applied != nil || fixtureFile(t, f.events) != "L" {
+		t.Fatalf("changed dispatch stage passive recovery = %+v, %v frames=%q",
+			recovered, err, fixtureFile(t, f.events))
 	}
 }
 
@@ -811,6 +2131,474 @@ func TestManagedPrimaryFirstPublicationCannotReplaceAcrossSlugs(t *testing.T) {
 	}
 }
 
+func TestManagedPrimaryProvisionedSelectionStore(t *testing.T) {
+	t.Run("store gate hands off a successful callback after cancellation", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		called := false
+		err := unconditionalStoreGate(ctx, func() error {
+			called = true
+			cancel()
+			return nil
+		})
+		if err != nil || !called || !errors.Is(ctx.Err(), context.Canceled) {
+			t.Fatalf("canceled successful callback = called=%t gate=%v context=%v", called, err, ctx.Err())
+		}
+	})
+
+	t.Run("canonical owner projection rejects changed keys claims and payloads", func(t *testing.T) {
+		f := newSelectableManagedFixture(t, "noop", "select")
+		change := f.intent(t, browserID, nil, nil)
+		a, err := f.admit(t.Context(), f.id, Change)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer a.Release()
+		selected, err := a.observe(t.Context(), f.id, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer selected.client.Close()
+		saved, err := selected.issue(a.Scope, change)
+		if err != nil {
+			t.Fatal(err)
+		}
+		projection, err := managedSelectionProjection(saved)
+		if err != nil || validateManagedSelection(projection) != nil {
+			t.Fatalf("valid projection = %+v, %v", projection, err)
+		}
+		decoded, err := decodeManagedSelection(projection)
+		if err != nil || !reflect.DeepEqual(decoded, saved) {
+			t.Fatalf("projection round trip = %+v, %v", decoded, err)
+		}
+		mutations := []func(*inputdelivery.ManagedSelectionRecord){
+			func(value *inputdelivery.ManagedSelectionRecord) { value.Key.Session.Slug = "2026-12-11-other-primary" },
+			func(value *inputdelivery.ManagedSelectionRecord) { value.Key.Member = "worker" },
+			func(value *inputdelivery.ManagedSelectionRecord) { value.Key.Conversation = strings.Repeat("1", 64) },
+			func(value *inputdelivery.ManagedSelectionRecord) { value.Key.ExternalID = browserNext },
+			func(value *inputdelivery.ManagedSelectionRecord) { value.Claim.SessionID = strings.Repeat("1", 32) },
+			func(value *inputdelivery.ManagedSelectionRecord) { value.Claim.InstanceID = strings.Repeat("2", 32) },
+			func(value *inputdelivery.ManagedSelectionRecord) { value.Claim.RequestID = strings.Repeat("3", 32) },
+			func(value *inputdelivery.ManagedSelectionRecord) { value.Issued = append(value.Issued, '\n') },
+			func(value *inputdelivery.ManagedSelectionRecord) { value.Proof = []byte("{}") },
+			func(value *inputdelivery.ManagedSelectionRecord) {
+				value.Issued = bytes.Repeat([]byte("x"), maxRecord+1)
+			},
+		}
+		for i, mutate := range mutations {
+			candidate := projection
+			candidate.Issued = bytes.Clone(projection.Issued)
+			candidate.Proof = bytes.Clone(projection.Proof)
+			mutate(&candidate)
+			if validateManagedSelection(candidate) == nil {
+				t.Fatalf("mutation %d passed owner validation", i)
+			}
+		}
+	})
+
+	t.Run("v2 fresh issue requires both paired hooks before observation", func(t *testing.T) {
+		for _, hooks := range []string{"neither", "preflight", "dispatch"} {
+			t.Run(hooks, func(t *testing.T) {
+				f := newManagedFixture(t, "noop")
+				f.useProvisionedSelectionStore(t)
+				change := f.intent(t, browserID, nil, nil)
+				if err := os.Remove(f.observations); err != nil {
+					t.Fatal(err)
+				}
+				admit := f.Client.Admit
+				f.Client.Admit = func(ctx context.Context, id backend.Identity, access Access) (Admission, error) {
+					a, err := admit(ctx, id, access)
+					if err != nil || access != Change {
+						return a, err
+					}
+					switch hooks {
+					case "preflight":
+						a.Preflight = func(context.Context, Scope, Origin, string) error { return nil }
+					case "dispatch":
+						a.AdmitDispatch = func(ctx context.Context) (Admission, error) {
+							return admit(ctx, id, access)
+						}
+					}
+					return a, nil
+				}
+				got, err := f.ChangeWorkerProvider(t.Context(), f.id, change)
+				_, observationErr := os.Stat(f.observations)
+				_, eventErr := os.Stat(f.events)
+				if providerCode(err) != "provider_unavailable" || got.OperationID != "" ||
+					!errors.Is(observationErr, os.ErrNotExist) || !errors.Is(eventErr, os.ErrNotExist) ||
+					managedSelectionRowCount(t, f) != 0 {
+					t.Fatalf("%s hooks admitted fresh v2 issue: %+v, %v observation=%v event=%v",
+						hooks, got, err, observationErr, eventErr)
+				}
+			})
+		}
+	})
+
+	t.Run("cancellation after open closes before admission release", func(t *testing.T) {
+		f := newSelectableManagedFixture(t, "noop", "select")
+		f.useProvisionedSelectionStore(t)
+		change := f.intent(t, browserID, nil, nil)
+		if err := os.Remove(f.observations); err != nil {
+			t.Fatal(err)
+		}
+		f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		closedBeforeRelease := false
+		f.Store.afterManagedOpen = cancel
+		f.Store.closeManaged = func(ctx context.Context, store *inputdelivery.ManagedStore) error {
+			closedBeforeRelease = len(f.pairedRelease) == 0
+			return store.Close(ctx)
+		}
+		got, err := f.ChangeWorkerProvider(ctx, f.id, change)
+		_, observationErr := os.Stat(f.observations)
+		_, eventErr := os.Stat(f.events)
+		if providerCode(err) != "provider_unavailable" || !errors.Is(err, context.Canceled) || got.OperationID != "" ||
+			!closedBeforeRelease || !reflect.DeepEqual(f.pairedRelease, []string{"initial"}) ||
+			!errors.Is(observationErr, os.ErrNotExist) || !errors.Is(eventErr, os.ErrNotExist) ||
+			managedSelectionRowCount(t, f) != 0 {
+			t.Fatalf("canceled open handoff = %+v, %v closed-before-release=%t releases=%v observation=%v event=%v",
+				got, err, closedBeforeRelease, f.pairedRelease, observationErr, eventErr)
+		}
+	})
+
+	t.Run("finish requires the exact immutable issue", func(t *testing.T) {
+		f := newSelectableManagedFixture(t, "noop", "select")
+		f.useProvisionedSelectionStore(t)
+		change := f.intent(t, browserID, nil, nil)
+		a, err := f.admit(t.Context(), f.id, Change)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer a.Release()
+		opened, err := f.openOperationStore(t.Context(), a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer opened.Close(t.Context())
+		selected, err := a.observe(t.Context(), f.id, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer selected.client.Close()
+		saved, err := selected.issue(a.Scope, change)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if won, err := opened.save(t.Context(), nil, saved); err != nil || !won {
+			t.Fatalf("reserve exact issue: won=%t err=%v", won, err)
+		}
+		next := saved
+		next.Requested.OperationID = browserNext
+		next.Terminal = &terminal{State: "failed", Reason: "selection_not_entered"}
+		if won, err := opened.save(t.Context(), &saved, next); !errors.Is(err, errEvidence) || won {
+			t.Fatalf("changed immutable issue finished: won=%t err=%v", won, err)
+		}
+		retained, err := opened.load(t.Context(), f.scope.Session.Workspace, browserID)
+		if err != nil || retained.Terminal != nil || !reflect.DeepEqual(retained, saved) {
+			t.Fatalf("changed finish altered pending issue: %+v, %v", retained, err)
+		}
+	})
+
+	t.Run("terminal changes survive cold reopen and preserve first result", func(t *testing.T) {
+		f := newSelectableManagedFixture(t, "noop", "select")
+		f.useProvisionedSelectionStore(t)
+		second, model := addSecondProvider(f)
+		f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+
+		state, err := f.ReadWorkerProvider(t.Context(), f.id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		high := "high"
+		firstChange := backend.WorkerProviderChange{OperationID: browserID, ExpectedRevision: state.Revision,
+			ProviderID: &second.Choice.ID, Model: &model.Model, ReasoningEffort: &high}
+		first, err := f.ChangeWorkerProvider(t.Context(), f.id, firstChange)
+		if err != nil || first.State != "completed" || first.Applied == nil ||
+			first.Applied.ProviderID != second.Choice.ID || fixtureFile(t, f.events) != "RS" {
+			t.Fatalf("first provisioned selection = %+v, %v frames=%q", first, err, fixtureFile(t, f.events))
+		}
+
+		cold := f.Client
+		managed := *f.Store.Managed
+		cold.Store = Store{Root: f.Store.Root, Managed: &managed}
+		f.lost = true
+		read, err := cold.ReadWorkerProviderOperation(t.Context(), f.id, browserID)
+		if err != nil || !reflect.DeepEqual(read, first) || fixtureFile(t, f.events) != "RS" {
+			t.Fatalf("cold terminal read = %+v, %v frames=%q", read, err, fixtureFile(t, f.events))
+		}
+		f.lost = false
+
+		state, err = f.ReadWorkerProvider(t.Context(), f.id)
+		if err != nil || state.ProviderID != second.Choice.ID {
+			t.Fatalf("selected provider after first change = %+v, %v", state, err)
+		}
+		original := f.catalog.Profiles[0]
+		modelID, effort := "first", "low"
+		secondChange := backend.WorkerProviderChange{OperationID: browserNext, ExpectedRevision: state.Revision,
+			ProviderID: &original.Choice.ID, Model: &modelID, ReasoningEffort: &effort}
+		returned, err := f.ChangeWorkerProvider(t.Context(), f.id, secondChange)
+		if err != nil || returned.State != "completed" || returned.Applied == nil ||
+			returned.Applied.ProviderID != original.Choice.ID || fixtureFile(t, f.events) != "RSRS" {
+			t.Fatalf("return provisioned selection = %+v, %v frames=%q", returned, err, fixtureFile(t, f.events))
+		}
+		again, err := cold.ReadWorkerProviderOperation(t.Context(), f.id, browserID)
+		if err != nil || !reflect.DeepEqual(again, first) || fixtureFile(t, f.events) != "RSRS" {
+			t.Fatalf("first terminal changed after return = %+v, %v frames=%q", again, err, fixtureFile(t, f.events))
+		}
+		if _, err := os.Stat(f.Store.RetainedDirectory(f.scope.Session.Workspace)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("managed selection created legacy namespace: %v", err)
+		}
+	})
+
+	t.Run("SQL nonwinner recovers exact issue without redispatch", func(t *testing.T) {
+		f := newSelectableManagedFixture(t, "noop", "select")
+		f.useProvisionedSelectionStore(t)
+		change := f.intent(t, browserID, nil, nil)
+		f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+		f.Store.reserveManaged = func(ctx context.Context, store *inputdelivery.ManagedStore,
+			record inputdelivery.ManagedSelectionRecord, validate inputdelivery.ManagedSelectionValidator,
+		) (bool, error) {
+			won, err := store.ReserveSelection(ctx, record, validate)
+			if err == nil && won {
+				return false, nil
+			}
+			return won, err
+		}
+		got, err := f.ChangeWorkerProvider(t.Context(), f.id, change)
+		if err != nil || got.State != "recovery_required" || got.Applied != nil || fixtureFile(t, f.events) != "L" ||
+			!reflect.DeepEqual(f.pairedPhases, []string{"initial", "dispatch"}) {
+			t.Fatalf("SQL nonwinner recovery = %+v, %v frames=%q phases=%v",
+				got, err, fixtureFile(t, f.events), f.pairedPhases)
+		}
+	})
+
+	t.Run("SQL error wrapping legacy existence stays uncertain", func(t *testing.T) {
+		f := newSelectableManagedFixture(t, "noop", "select")
+		f.useProvisionedSelectionStore(t)
+		change := f.intent(t, browserID, nil, nil)
+		f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+		wrapped := fmt.Errorf("SQL acknowledgement: %w", os.ErrExist)
+		f.Store.reserveManaged = func(ctx context.Context, store *inputdelivery.ManagedStore,
+			record inputdelivery.ManagedSelectionRecord, validate inputdelivery.ManagedSelectionValidator,
+		) (bool, error) {
+			won, err := store.ReserveSelection(ctx, record, validate)
+			if err == nil && won {
+				return false, wrapped
+			}
+			return won, err
+		}
+		got, err := f.ChangeWorkerProvider(t.Context(), f.id, change)
+		_, eventErr := os.Stat(f.events)
+		if providerCode(err) != "provider_unavailable" || !errors.Is(err, os.ErrExist) || got.OperationID != "" ||
+			!errors.Is(eventErr, os.ErrNotExist) || managedSelectionRowCount(t, f) != 1 ||
+			!reflect.DeepEqual(f.pairedPhases, []string{"initial"}) {
+			t.Fatalf("wrapped SQL existence entered legacy recovery: %+v, %v frames=%v phases=%v",
+				got, err, eventErr, f.pairedPhases)
+		}
+		f.Store.reserveManaged = nil
+		recovered, err := f.ChangeWorkerProvider(t.Context(), f.id, change)
+		if err != nil || recovered.State != "recovery_required" || fixtureFile(t, f.events) != "L" {
+			t.Fatalf("wrapped SQL existence lost passive recovery: %+v, %v frames=%q",
+				recovered, err, fixtureFile(t, f.events))
+		}
+	})
+
+	t.Run("lost reserve acknowledgement permits only original passive recovery", func(t *testing.T) {
+		f := newSelectableManagedFixture(t, "noop", "select")
+		f.useProvisionedSelectionStore(t)
+		f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+		lost := errors.New("lost reserve acknowledgement")
+		f.Store.reserveManaged = func(ctx context.Context, store *inputdelivery.ManagedStore,
+			record inputdelivery.ManagedSelectionRecord, validate inputdelivery.ManagedSelectionValidator,
+		) (bool, error) {
+			won, err := store.ReserveSelection(ctx, record, validate)
+			if err == nil && won {
+				return false, lost
+			}
+			return won, err
+		}
+		change := f.intent(t, browserID, nil, nil)
+		got, err := f.ChangeWorkerProvider(t.Context(), f.id, change)
+		_, statErr := os.Stat(f.events)
+		if providerCode(err) != "provider_unavailable" || !errors.Is(err, lost) || got.OperationID != "" ||
+			!errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("lost reserve acknowledgement = %+v, %v frames=%v", got, err, statErr)
+		}
+		f.Store.reserveManaged = nil
+		recovery := f.Client
+		admit := f.Client.Admit
+		recovery.Admit = func(ctx context.Context, id backend.Identity, access Access) (Admission, error) {
+			a, err := admit(ctx, id, access)
+			a.Preflight, a.AdmitDispatch = nil, nil
+			return a, err
+		}
+		recovered, err := recovery.ChangeWorkerProvider(t.Context(), f.id, change)
+		if err != nil || recovered.State != "recovery_required" || recovered.Applied != nil || fixtureFile(t, f.events) != "L" {
+			t.Fatalf("passive recovery after lost reserve = %+v, %v frames=%q", recovered, err, fixtureFile(t, f.events))
+		}
+		other := change
+		other.OperationID = browserNext
+		got, err = f.ChangeWorkerProvider(t.Context(), f.id, other)
+		if providerCode(err) != "provider_unavailable" || got.OperationID != "" || fixtureFile(t, f.events) != "L" {
+			t.Fatalf("unresolved hold admitted another issue = %+v, %v frames=%q", got, err, fixtureFile(t, f.events))
+		}
+	})
+
+	t.Run("failed final close withholds a durable terminal", func(t *testing.T) {
+		f := newSelectableManagedFixture(t, "noop", "select")
+		f.useProvisionedSelectionStore(t)
+		change := f.intent(t, browserID, nil, nil)
+		f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+		lost := errors.New("selection close failed")
+		closeCalls := 0
+		f.Store.closeManaged = func(ctx context.Context, store *inputdelivery.ManagedStore) error {
+			closeCalls++
+			err := store.Close(ctx)
+			if closeCalls == 2 {
+				return errors.Join(err, lost)
+			}
+			return err
+		}
+		got, err := f.ChangeWorkerProvider(t.Context(), f.id, change)
+		if providerCode(err) != "provider_unavailable" || !errors.Is(err, lost) || got.OperationID != "" ||
+			closeCalls != 2 || fixtureFile(t, f.events) != "RS" ||
+			!reflect.DeepEqual(f.pairedRelease, []string{"initial", "dispatch"}) {
+			t.Fatalf("failed final close = %+v, %v closes=%d frames=%q releases=%v",
+				got, err, closeCalls, fixtureFile(t, f.events), f.pairedRelease)
+		}
+		f.Store.closeManaged = nil
+		read, err := f.ReadWorkerProviderOperation(t.Context(), f.id, browserID)
+		if err != nil || read.State != "completed" || read.Applied == nil || fixtureFile(t, f.events) != "RS" {
+			t.Fatalf("durable terminal after failed close = %+v, %v frames=%q", read, err, fixtureFile(t, f.events))
+		}
+	})
+
+	t.Run("lost terminal acknowledgement uses exact readback", func(t *testing.T) {
+		f := newSelectableManagedFixture(t, "noop", "select")
+		f.useProvisionedSelectionStore(t)
+		change := f.intent(t, browserID, nil, nil)
+		f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+		lost := errors.New("lost terminal acknowledgement")
+		finishCalls := 0
+		f.Store.finishManaged = func(ctx context.Context, store *inputdelivery.ManagedStore,
+			issued inputdelivery.ManagedSelectionRecord, proof []byte, validate inputdelivery.ManagedSelectionValidator,
+		) (bool, error) {
+			finishCalls++
+			won, err := store.FinishSelection(ctx, issued, proof, validate)
+			if err == nil && won {
+				return false, lost
+			}
+			return won, err
+		}
+		got, err := f.ChangeWorkerProvider(t.Context(), f.id, change)
+		if err != nil || got.State != "completed" || got.Applied == nil || finishCalls != 1 || fixtureFile(t, f.events) != "RS" {
+			t.Fatalf("lost terminal exact readback = %+v, %v calls=%d frames=%q",
+				got, err, finishCalls, fixtureFile(t, f.events))
+		}
+		f.Store.finishManaged = nil
+		read, err := f.ReadWorkerProviderOperation(t.Context(), f.id, browserID)
+		if err != nil || !reflect.DeepEqual(read, got) || fixtureFile(t, f.events) != "RS" {
+			t.Fatalf("terminal after lost acknowledgement = %+v, %v frames=%q", read, err, fixtureFile(t, f.events))
+		}
+	})
+
+	t.Run("failed terminal save recovers passively without redispatch", func(t *testing.T) {
+		f := newSelectableManagedFixture(t, "noop", "select")
+		f.useProvisionedSelectionStore(t)
+		change := f.intent(t, browserID, nil, nil)
+		f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+		lost := errors.New("terminal save failed")
+		f.Store.finishManaged = func(context.Context, *inputdelivery.ManagedStore,
+			inputdelivery.ManagedSelectionRecord, []byte, inputdelivery.ManagedSelectionValidator,
+		) (bool, error) {
+			return false, lost
+		}
+		got, err := f.ChangeWorkerProvider(t.Context(), f.id, change)
+		if providerCode(err) != "provider_unavailable" || !errors.Is(err, lost) || got.OperationID != "" ||
+			fixtureFile(t, f.events) != "RS" {
+			t.Fatalf("failed terminal save = %+v, %v frames=%q", got, err, fixtureFile(t, f.events))
+		}
+		f.Store.finishManaged = nil
+		recovered, err := f.ReadWorkerProviderOperation(t.Context(), f.id, browserID)
+		if err != nil || recovered.State != "completed" || recovered.Applied == nil || fixtureFile(t, f.events) != "RSL" {
+			t.Fatalf("passive terminal recovery = %+v, %v frames=%q", recovered, err, fixtureFile(t, f.events))
+		}
+	})
+
+	t.Run("withdrawal during issue close blocks dispatch and preserves issue", func(t *testing.T) {
+		f := newSelectableManagedFixture(t, "noop", "select")
+		f.useProvisionedSelectionStore(t)
+		change := f.intent(t, browserID, nil, nil)
+		f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+		closeCalls := 0
+		f.Store.closeManaged = func(ctx context.Context, store *inputdelivery.ManagedStore) error {
+			closeCalls++
+			err := store.Close(ctx)
+			f.denied = true
+			return err
+		}
+		got, err := f.ChangeWorkerProvider(t.Context(), f.id, change)
+		_, statErr := os.Stat(f.events)
+		if providerCode(err) != "provider_unavailable" || got.OperationID != "" || closeCalls != 1 ||
+			!errors.Is(statErr, os.ErrNotExist) || !reflect.DeepEqual(f.pairedRelease, []string{"initial"}) {
+			t.Fatalf("withdrawn issue close = %+v, %v closes=%d frames=%v releases=%v",
+				got, err, closeCalls, statErr, f.pairedRelease)
+		}
+		f.denied = false
+		f.Store.closeManaged = nil
+		recovered, err := f.ReadWorkerProviderOperation(t.Context(), f.id, browserID)
+		if err != nil || recovered.State != "recovery_required" || recovered.Applied != nil || fixtureFile(t, f.events) != "L" {
+			t.Fatalf("preserved issue after close withdrawal = %+v, %v frames=%q", recovered, err, fixtureFile(t, f.events))
+		}
+	})
+
+	t.Run("wrong provisioned identity never falls back to files", func(t *testing.T) {
+		f := newSelectableManagedFixture(t, "noop", "select")
+		f.useProvisionedSelectionStore(t)
+		change := f.intent(t, browserID, nil, nil)
+		f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+		f.Store.Managed.WorkspaceName = "wrong-managed-primary"
+		got, err := f.ChangeWorkerProvider(t.Context(), f.id, change)
+		_, statErr := os.Stat(f.events)
+		if providerCode(err) != "provider_unavailable" || got.OperationID != "" || !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("wrong provisioned identity = %+v, %v frames=%v", got, err, statErr)
+		}
+		if _, err := os.Stat(f.Store.RetainedDirectory(f.scope.Session.Workspace)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("wrong provisioned identity reached legacy store: %v", err)
+		}
+	})
+
+	t.Run("foreign scope remains not found for reads and conflicting for change", func(t *testing.T) {
+		f := newSelectableManagedFixture(t, "noop", "select")
+		f.useProvisionedSelectionStore(t)
+		f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+		change := f.intent(t, browserID, nil, nil)
+		if got, err := f.ChangeWorkerProvider(t.Context(), f.id, change); err != nil || got.State != "completed" {
+			t.Fatalf("original selection = %+v, %v", got, err)
+		}
+		foreignScope := f.scope
+		foreignScope.Session.Slug = "2026-12-11-managed-primary-other"
+		foreignID := f.id
+		foreignID.Directory = filepath.Join(foreignScope.Session.Workspace, "work", foreignScope.Session.Slug)
+		foreign := f.Client
+		admit := f.Client.Admit
+		foreign.Admit = func(ctx context.Context, _ backend.Identity, access Access) (Admission, error) {
+			a, err := admit(ctx, f.id, access)
+			a.Scope = foreignScope
+			return a, err
+		}
+		if got, err := foreign.ReadWorkerProviderOperation(t.Context(), foreignID, browserID); providerCode(err) != "operation_not_found" || got.OperationID != "" {
+			t.Fatalf("foreign read = %+v, %v", got, err)
+		}
+		if got, err := foreign.ChangeWorkerProvider(t.Context(), foreignID, change); providerCode(err) != "operation_conflict" || got.OperationID != "" {
+			t.Fatalf("foreign change = %+v, %v", got, err)
+		}
+		if fixtureFile(t, f.events) != "RS" {
+			t.Fatalf("foreign scope reached native: %q", fixtureFile(t, f.events))
+		}
+	})
+}
+
 // The peer is a separate process so attestation exercises SO_PEERCRED and
 // F_GETLK. It answers only the private protocol against disposable fixture data.
 func TestManagedPrimaryPeer(t *testing.T) {
@@ -841,7 +2629,7 @@ func TestManagedPrimaryPeer(t *testing.T) {
 		t.Fatal(err)
 	}
 	mode := os.Getenv("MANAGED_PRIMARY_MODE")
-	peer := fixturePeer{mode: mode, model: "first", effort: "low", sequence: 4, receipts: make(map[string]wire)}
+	peer := fixturePeer{mode: mode, policy: os.Getenv("MANAGED_PRIMARY_POLICY"), provider: "gateway", model: "first", effort: "low", sequence: 4, receipts: make(map[string]wire)}
 	_, _ = os.Stdout.WriteString("R")
 	for {
 		conn, err := listener.AcceptUnix()
@@ -856,9 +2644,9 @@ func TestManagedPrimaryPeer(t *testing.T) {
 type wire map[string]any
 
 type fixturePeer struct {
-	mode, model, effort string
-	sequence            int
-	receipts            map[string]wire
+	mode, policy, provider, model, effort string
+	sequence                              int
+	receipts                              map[string]wire
 }
 
 func (p fixturePeer) revision() string { return fmt.Sprintf("%064x", p.sequence) }
@@ -877,9 +2665,23 @@ func (p *fixturePeer) serve(t *testing.T, conn *net.UnixConn) {
 	if !writeFixture(t, conn, wire{"type": "capabilities", "version": 1, "session": nativeRoot, "instance": nativeOwner, "features": features}) {
 		return
 	}
-	if !writeFixture(t, conn, wire{"type": "state", "state": wire{"seq": p.sequence, "end": 200 * p.sequence,
-		"sha256": p.revision(), "schema": 4, "active": false, "provider": "gateway", "model": p.model, "effort": p.effort,
-		"service_tier": "", "settings_revision": p.revision()}}) {
+	if p.mode == "observe-stall" {
+		_, _ = io.Copy(io.Discard, conn)
+		return
+	}
+	countFixturePath(t, os.Getenv("MANAGED_PRIMARY_OBSERVATIONS"), "O")
+	state := wire{"seq": p.sequence, "end": 200 * p.sequence,
+		"sha256": p.revision(), "schema": 4, "active": false, "provider": p.provider, "model": p.model, "effort": p.effort,
+		"service_tier": "", "settings_revision": p.revision()}
+	switch p.policy {
+	case "select":
+		state["managed_new_select_v1"] = 1
+	case "off":
+		state["managed_new_off_v1"] = 1
+	case "both":
+		state["managed_new_select_v1"], state["managed_new_off_v1"] = 1, 1
+	}
+	if !writeFixture(t, conn, wire{"type": "state", "state": state}) {
 		return
 	}
 	switch request := readFixture(t, conn); request["type"] {
@@ -902,10 +2704,65 @@ func (p *fixturePeer) serve(t *testing.T, conn *net.UnixConn) {
 
 func (p *fixturePeer) selectPrimary(t *testing.T, conn *net.UnixConn) {
 	countFixture(t, "R")
-	dir := fixtureFile(t, os.Getenv("MANAGED_PRIMARY_ISSUE"))
-	files, err := filepath.Glob(filepath.Join(dir, "*.json"))
-	if err != nil || len(files) == 0 {
-		t.Fatalf("controller reserved before private issue: %v", err)
+	if root := os.Getenv("MANAGED_PRIMARY_AUTHORITY"); root != "" {
+		path := filepath.Join(root, "transition.lock")
+		if _, err := os.Stat(path); err == nil {
+			shared, err := os.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer shared.Close()
+			if err := unix.Flock(int(shared.Fd()), unix.LOCK_SH|unix.LOCK_NB); err != nil {
+				t.Fatalf("paired dispatch did not retain transition SH: %v", err)
+			}
+			exclusive, err := os.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer exclusive.Close()
+			if err := unix.Flock(int(exclusive.Fd()), unix.LOCK_EX|unix.LOCK_NB); !errors.Is(err, unix.EWOULDBLOCK) {
+				t.Fatalf("paired dispatch exposed transition EX: %v", err)
+			}
+			runtime, err := session.LockRuntimeExclusive(root, os.Getenv("MANAGED_PRIMARY_SLUG"))
+			if runtime != nil {
+				runtime.Close()
+			}
+			if !errors.Is(err, unix.EWOULDBLOCK) {
+				t.Fatalf("paired dispatch exposed runtime EX: %v", err)
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+	}
+	issue := fixtureFile(t, os.Getenv("MANAGED_PRIMARY_ISSUE"))
+	var issuedRecords []record
+	if path, ok := strings.CutPrefix(issue, "sqlite:"); ok {
+		database, err := sql.Open("sqlite", "file:"+path+"?mode=ro")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var body, proof []byte
+		err = database.QueryRow("SELECT body,proof FROM managed_attempts WHERE kind='selection' AND proof IS NULL").Scan(&body, &proof)
+		closeErr := database.Close()
+		var saved record
+		if err != nil || closeErr != nil || proof != nil || json.Unmarshal(body, &saved) != nil || !saved.valid() || saved.Terminal != nil {
+			t.Fatalf("controller reserved before private SQL issue: query=%v close=%v", err, closeErr)
+		}
+		issuedRecords = append(issuedRecords, saved)
+	} else {
+		files, err := filepath.Glob(filepath.Join(issue, "*.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, file := range files {
+			var saved record
+			if err := json.Unmarshal([]byte(fixtureFile(t, file)), &saved); err == nil {
+				issuedRecords = append(issuedRecords, saved)
+			}
+		}
+		if len(issuedRecords) == 0 {
+			t.Fatal("controller reserved before private file issue")
+		}
 	}
 	if p.mode == "busy" {
 		writeFixture(t, conn, wire{"type": "error", "message": "session already has a controller or reservation"})
@@ -919,16 +2776,15 @@ func (p *fixturePeer) selectPrimary(t *testing.T, conn *net.UnixConn) {
 	request := readFixture(t, conn)
 	// The exact selection request has no access-program option.
 	if len(request) != 9 || request["type"] != "select_primary" || request["session"] != nativeRoot || request["instance"] != nativeOwner ||
-		request["expected_settings_revision"] != p.revision() || request["provider"] != "gateway" || request["generation"] != float64(7) {
+		request["expected_settings_revision"] != p.revision() || request["generation"] != float64(7) {
 		t.Fatalf("selection changed from observed identity: %v", request)
 	}
 	id := request["id"].(string)
 	var issued bool
-	for _, file := range files {
-		var saved record
-		if err := json.Unmarshal([]byte(fixtureFile(t, file)), &saved); err == nil &&
-			saved.Request.RequestID == id && saved.Terminal == nil &&
-			saved.Request.Target.Model == request["model"] && saved.Request.Target.Effort == request["effort"] {
+	for _, saved := range issuedRecords {
+		if saved.Request.RequestID == id && saved.Terminal == nil &&
+			saved.Request.Target.Provider == request["provider"] && saved.Request.Target.Model == request["model"] &&
+			saved.Request.Target.Effort == request["effort"] {
 			issued = true
 		}
 	}
@@ -962,19 +2818,26 @@ func (p *fixturePeer) selectPrimary(t *testing.T, conn *net.UnixConn) {
 			return
 		}
 	}
-	model, effort := request["model"].(string), request["effort"].(string)
-	changed := model != p.model || effort != p.effort
+	provider, model, effort := request["provider"].(string), request["model"].(string), request["effort"].(string)
+	changed := provider != p.provider || model != p.model || effort != p.effort
 	reply["seq"], reply["event"] = 0, ""
 	if changed {
 		p.sequence += 2
-		p.model, p.effort = model, effort
+		p.provider, p.model, p.effort = provider, model, effort
 		reply["seq"], reply["event"] = p.sequence-1, "model_selection_changed"
 	}
 	reply["status"], reply["changed"], reply["draft_cleared"] = "committed", changed, 0
 	reply["settings_revision"] = p.revision()
-	reply["applied"] = wire{"provider": "gateway", "model": model, "effort": effort}
+	reply["applied"] = wire{"provider": provider, "model": model, "effort": effort}
 	reply["boundary"] = wire{"seq": p.sequence, "end": 200 * p.sequence, "sha256": p.revision()}
 	p.receipts[id] = reply
+	if p.mode == "peer-fail" {
+		if err := os.Remove(os.Getenv("MANAGED_PRIMARY_EXECUTABLE")); err != nil {
+			t.Fatal(err)
+		}
+		writeFixture(t, conn, reply)
+		return
+	}
 	if p.mode != "loss" {
 		writeFixture(t, conn, reply)
 	}
@@ -982,7 +2845,12 @@ func (p *fixturePeer) selectPrimary(t *testing.T, conn *net.UnixConn) {
 
 func countFixture(t *testing.T, letter string) {
 	t.Helper()
-	f, err := os.OpenFile(os.Getenv("MANAGED_PRIMARY_EVENTS"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	countFixturePath(t, os.Getenv("MANAGED_PRIMARY_EVENTS"), letter)
+}
+
+func countFixturePath(t *testing.T, path, letter string) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -49,7 +49,33 @@ const (
  CHECK((native_session IS NULL AND native_instance IS NULL AND native_id IS NULL) OR
        (native_session IS NOT NULL AND native_instance IS NOT NULL AND native_id IS NOT NULL))
 )`
-	managedNativeClaimSchema = `CREATE UNIQUE INDEX managed_native_claim ON managed_attempts(native_session,native_instance,native_id) WHERE native_session IS NOT NULL`
+	managedAttemptsSchemaV2 = `CREATE TABLE managed_attempts (
+ kind TEXT NOT NULL,
+ session_workspace TEXT NOT NULL,
+ session_slug TEXT NOT NULL,
+ session_incarnation TEXT NOT NULL,
+ member TEXT NOT NULL,
+ conversation TEXT NOT NULL,
+ external_id TEXT NOT NULL,
+ native_session TEXT,
+ native_instance TEXT,
+ native_id TEXT,
+ body BLOB NOT NULL,
+ proof BLOB,
+ PRIMARY KEY(kind,session_workspace,session_slug,session_incarnation,member,conversation,external_id),
+ CHECK((native_session IS NULL AND native_instance IS NULL AND native_id IS NULL) OR
+       (native_session IS NOT NULL AND native_instance IS NOT NULL AND native_id IS NOT NULL)),
+ CHECK(kind != 'selection' OR native_session IS NOT NULL),
+ CHECK(kind = 'selection' OR proof IS NULL),
+ CHECK(typeof(body) = 'blob'),
+ CHECK(proof IS NULL OR typeof(proof) = 'blob'),
+ CHECK(kind != 'selection' OR (length(body) > 0 AND
+       (proof IS NULL OR length(proof) > 0) AND
+       length(body) + coalesce(length(proof),0) <= 65536))
+)`
+	managedNativeClaimSchema       = `CREATE UNIQUE INDEX managed_native_claim ON managed_attempts(native_session,native_instance,native_id) WHERE native_session IS NOT NULL`
+	managedSelectionExternalSchema = `CREATE UNIQUE INDEX managed_selection_external ON managed_attempts(external_id) WHERE kind='selection'`
+	managedSelectionPendingSchema  = `CREATE UNIQUE INDEX managed_selection_pending ON managed_attempts(kind) WHERE kind='selection' AND proof IS NULL`
 )
 
 const managedStoreSchema = `CREATE TABLE metadata (id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, workspace TEXT NOT NULL);
@@ -57,12 +83,20 @@ const managedStoreSchema = `CREATE TABLE metadata (id INTEGER PRIMARY KEY CHECK(
 ` + managedNativeClaimSchema + `;
 PRAGMA user_version=1;`
 
+const managedStoreSchemaV2 = `CREATE TABLE metadata (id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, workspace TEXT NOT NULL);
+` + managedAttemptsSchemaV2 + `;
+` + managedNativeClaimSchema + `;
+` + managedSelectionExternalSchema + `;
+` + managedSelectionPendingSchema + `;
+PRAGMA user_version=2;`
+
 type ManagedKind string
 
 const (
 	ManagedAssignment ManagedKind = "assignment"
 	ManagedReport     ManagedKind = "report"
 	ManagedDirect     ManagedKind = "direct"
+	ManagedSelection  ManagedKind = "selection"
 )
 
 type ManagedProofState string
@@ -79,6 +113,7 @@ const (
 var (
 	managedSlug   = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}-[a-z0-9][a-z0-9-]*$`)
 	managedMember = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,63}$`)
+	managedUUID   = regexp.MustCompile(`^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
 )
 
 // ManagedKey is the exact logical idempotency key. Assignment deliberately has
@@ -160,6 +195,7 @@ type ManagedStore struct {
 	db              *sql.Conn
 	pool            *sql.DB
 	workspace, path string
+	version         int
 	gate            Gate
 	mu              sync.Mutex
 	closed          bool
@@ -178,7 +214,7 @@ func ManagedPath(root, workspace string) string {
 // offline ProvisionManaged boundary and its fixtures. It refuses an existing
 // file; service and recovery callers must use OpenProvisionedManaged.
 func CreateManaged(ctx context.Context, root, workspace string, gate Gate) (*ManagedStore, error) {
-	return openManaged(ctx, root, workspace, gate, privateSQLiteCreate, true)
+	return openManagedVersion(ctx, root, workspace, gate, privateSQLiteCreate, true, 1)
 }
 
 // OpenManaged is the raw existing-database primitive used by the provisioning
@@ -186,15 +222,15 @@ func CreateManaged(ctx context.Context, root, workspace string, gate Gate) (*Man
 // directory nor database; service and cold-recovery callers must use
 // OpenProvisionedManaged.
 func OpenManaged(ctx context.Context, root, workspace string, gate Gate) (*ManagedStore, error) {
-	return openManaged(ctx, root, workspace, gate, privateSQLiteExisting, false)
+	return openManagedVersion(ctx, root, workspace, gate, privateSQLiteExisting, false, 1)
 }
 
-func openManaged(ctx context.Context, root, workspace string, gate Gate, mode privateSQLiteMode, initialize bool) (*ManagedStore, error) {
-	if gate == nil || !filepath.IsAbs(root) || filepath.Clean(root) != root || !filepath.IsAbs(workspace) || filepath.Clean(workspace) != workspace {
+func openManagedVersion(ctx context.Context, root, workspace string, gate Gate, mode privateSQLiteMode, initialize bool, version int) (*ManagedStore, error) {
+	if gate == nil || version != 1 && version != 2 || !filepath.IsAbs(root) || filepath.Clean(root) != root || !filepath.IsAbs(workspace) || filepath.Clean(workspace) != workspace {
 		return nil, ErrInvalid
 	}
 	stopCtx, stop := context.WithCancel(context.Background())
-	s := &ManagedStore{workspace: workspace, path: ManagedPath(root, workspace), gate: gate, stopCtx: stopCtx, stop: stop}
+	s := &ManagedStore{workspace: workspace, path: ManagedPath(root, workspace), version: version, gate: gate, stopCtx: stopCtx, stop: stop}
 	err := gate(ctx, func() error {
 		for _, suffix := range []string{"-wal", "-shm", "-journal"} {
 			companion := s.path + suffix
@@ -273,32 +309,36 @@ func (s *ManagedStore) initialize(ctx context.Context, create bool) error {
 		if tables != 0 {
 			return ErrInvalid
 		}
-		if _, err := s.db.ExecContext(ctx, managedStoreSchema); err != nil {
+		schema := managedStoreSchema
+		if s.version == 2 {
+			schema = managedStoreSchemaV2
+		}
+		if _, err := s.db.ExecContext(ctx, schema); err != nil {
 			return err
 		}
-		if _, err := s.db.ExecContext(ctx, "INSERT INTO metadata VALUES(1,1,?)", s.workspace); err != nil {
+		if _, err := s.db.ExecContext(ctx, "INSERT INTO metadata VALUES(1,?,?)", s.version, s.workspace); err != nil {
 			return err
 		}
 	}
-	if err := validateManagedSchema(ctx, s.db, s.workspace); err != nil {
+	if err := validateManagedSchema(ctx, s.db, s.workspace, s.version); err != nil {
 		return err
 	}
 	_, err := s.db.ExecContext(ctx, "COMMIT")
 	return err
 }
-func validateManagedSchema(ctx context.Context, connection *sql.Conn, workspace string) error {
+func validateManagedSchema(ctx context.Context, connection *sql.Conn, workspace string, expectedVersion int) error {
 	var version, storedVersion, triggerCount int
 	var storedWorkspace, tableSchema, indexSchema string
 	if err := connection.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return err
 	}
-	if version != 1 {
+	if version != expectedVersion {
 		return ErrInvalid
 	}
 	if err := connection.QueryRowContext(ctx, "SELECT version,workspace FROM metadata WHERE id=1").Scan(&storedVersion, &storedWorkspace); err != nil {
 		return err
 	}
-	if storedVersion != 1 || storedWorkspace != workspace {
+	if storedVersion != expectedVersion || storedWorkspace != workspace {
 		return ErrInvalid
 	}
 	if err := connection.QueryRowContext(ctx,
@@ -315,8 +355,45 @@ func validateManagedSchema(ctx context.Context, connection *sql.Conn, workspace 
 		}
 		return err
 	}
-	if tableSchema != managedAttemptsSchema || indexSchema != managedNativeClaimSchema {
+	wantTable := managedAttemptsSchema
+	if expectedVersion == 2 {
+		wantTable = managedAttemptsSchemaV2
+	}
+	if tableSchema != wantTable || indexSchema != managedNativeClaimSchema {
 		return ErrInvalid
+	}
+	if expectedVersion == 2 {
+		indexes := map[string]string{
+			"managed_native_claim":       managedNativeClaimSchema,
+			"managed_selection_external": managedSelectionExternalSchema,
+			"managed_selection_pending":  managedSelectionPendingSchema,
+		}
+		rows, err := connection.QueryContext(ctx,
+			"SELECT name,sql FROM sqlite_master WHERE type='index' AND tbl_name='managed_attempts' AND sql IS NOT NULL ORDER BY name")
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		seen := 0
+		for rows.Next() {
+			var name, schema string
+			if err := rows.Scan(&name, &schema); err != nil {
+				return err
+			}
+			if indexes[name] != schema {
+				return ErrInvalid
+			}
+			seen++
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		if seen != len(indexes) {
+			return ErrInvalid
+		}
 	}
 	if err := connection.QueryRowContext(ctx,
 		"SELECT count(*) FROM sqlite_master WHERE type='trigger' AND tbl_name='managed_attempts'").Scan(&triggerCount); err != nil {
@@ -413,6 +490,9 @@ FROM managed_attempts WHERE native_session=? AND native_instance=? AND native_id
 		if err != nil {
 			return err
 		}
+		if ManagedKind(kind) == ManagedSelection {
+			return ErrConflict
+		}
 		out, err = decodeManagedIndexed(data, s.workspace, nativeSession, nativeInstance, nativeID)
 		indexed := ManagedKey{Kind: ManagedKind(kind), Session: agentbackend.SessionRef{Workspace: workspace, Slug: slug, Incarnation: incarnation},
 			Member: member, Conversation: conversation, ExternalID: external}
@@ -475,6 +555,15 @@ func (s *ManagedStore) CAS(ctx context.Context, prior *ManagedAttempt, next Mana
 				return ErrInvalid
 			}
 		}
+		if s.version == 2 && managedFreshWriter(prior, next) {
+			held, err := s.selectionPending(ctx)
+			if err != nil {
+				return err
+			}
+			if held {
+				return ErrConflict
+			}
+		}
 		if err := admit(ctx, next); err != nil {
 			return err
 		}
@@ -514,6 +603,14 @@ WHERE kind=? AND session_workspace=? AND session_slug=? AND session_incarnation=
 		return nil
 	})
 	return won, err
+}
+
+func managedFreshWriter(prior *ManagedAttempt, next ManagedAttempt) bool {
+	if prior == nil {
+		return true
+	}
+	return prior.Claim == nil && next.Claim != nil || !prior.WorkerIssued && next.WorkerIssued ||
+		!prior.InputIssued && next.InputIssued
 }
 
 func (s *ManagedStore) load(ctx context.Context, key ManagedKey) (ManagedAttempt, error) {
@@ -606,8 +703,7 @@ func decodeManagedIndexed(data []byte, workspace string, session, instance, requ
 }
 
 func (k ManagedKey) validate(workspace string) error {
-	if k.Session.Workspace != workspace || !filepath.IsAbs(k.Session.Workspace) || filepath.Clean(k.Session.Workspace) != k.Session.Workspace ||
-		!managedSlug.MatchString(k.Session.Slug) || len(k.Session.Slug) > 4096 || !managedHex(k.Session.Incarnation, 64) || !managedMember.MatchString(k.Member) {
+	if k.validateBase(workspace) != nil {
 		return ErrInvalid
 	}
 	switch k.Kind {
@@ -624,6 +720,14 @@ func (k ManagedKey) validate(workspace string) error {
 			return ErrInvalid
 		}
 	default:
+		return ErrInvalid
+	}
+	return nil
+}
+
+func (k ManagedKey) validateBase(workspace string) error {
+	if k.Session.Workspace != workspace || !filepath.IsAbs(k.Session.Workspace) || filepath.Clean(k.Session.Workspace) != k.Session.Workspace ||
+		!managedSlug.MatchString(k.Session.Slug) || len(k.Session.Slug) > 4096 || !managedHex(k.Session.Incarnation, 64) || !managedMember.MatchString(k.Member) {
 		return ErrInvalid
 	}
 	return nil

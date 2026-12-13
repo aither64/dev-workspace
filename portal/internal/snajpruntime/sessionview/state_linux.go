@@ -31,6 +31,8 @@ type State struct {
 	ActiveGoals ActiveGoals
 	// ManagedNewOffV1 attests that the original managed New policy is in effect.
 	ManagedNewOffV1 bool
+	// ManagedNewSelectV1 attests that the managed New selection opt-in is in effect.
+	ManagedNewSelectV1 bool
 }
 
 // Directory evidence stays in the connection's observation. NextState exposes
@@ -97,7 +99,18 @@ func decodeState(reply message, previous stateObservation, goalOwner Identity, s
 		}
 		state.ManagedNewOffV1 = true
 	}
-	if previous.Schema != 0 && state.ManagedNewOffV1 != previous.ManagedNewOffV1 {
+	if _, present := inner["managed_new_select_v1"]; present {
+		var policy uint8
+		if !inner.read("managed_new_select_v1", &policy) || policy != 1 || !selectPrimary {
+			return stateObservation{}, protocolField("managed New selection policy")
+		}
+		state.ManagedNewSelectV1 = true
+	}
+	if state.ManagedNewOffV1 && state.ManagedNewSelectV1 {
+		return stateObservation{}, protocolField("managed New policy")
+	}
+	if previous.Schema != 0 && (state.ManagedNewOffV1 != previous.ManagedNewOffV1 ||
+		state.ManagedNewSelectV1 != previous.ManagedNewSelectV1) {
 		return stateObservation{}, protocolField("managed New policy changed")
 	}
 	if raw, present := inner["managed_auth_directory_v1"]; present {

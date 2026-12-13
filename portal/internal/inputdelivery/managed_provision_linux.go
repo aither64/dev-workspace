@@ -17,9 +17,10 @@ import (
 )
 
 const (
-	managedProvisionStoreVersion = 1
-	managedProvisionLimit        = 4096
-	managedProvisionName         = "snajpagent-delivery.json"
+	managedProvisionStoreVersionV1 = 1
+	managedProvisionStoreVersionV2 = 2
+	managedProvisionLimit          = 4096
+	managedProvisionName           = "snajpagent-delivery.json"
 )
 
 var managedWorkspaceName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
@@ -29,6 +30,9 @@ var managedWorkspaceName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
 type ManagedProvisionScope struct {
 	WorkspaceName string
 	Workspace     string
+	// StoreVersion selects a newly provisioned format. Zero preserves the
+	// original gateway-only version 1 contract.
+	StoreVersion int
 }
 
 // ManagedFirstUse rechecks the caller's positive first-use proof while its
@@ -44,13 +48,21 @@ type managedProvisionRecord struct {
 func (scope ManagedProvisionScope) valid() bool {
 	return managedWorkspaceName.MatchString(scope.WorkspaceName) &&
 		filepath.IsAbs(scope.Workspace) && filepath.Clean(scope.Workspace) == scope.Workspace &&
-		scope.Workspace != "/"
+		scope.Workspace != "/" && (scope.StoreVersion == 0 || scope.StoreVersion == managedProvisionStoreVersionV1 ||
+		scope.StoreVersion == managedProvisionStoreVersionV2)
+}
+
+func (scope ManagedProvisionScope) storeVersion() int {
+	if scope.StoreVersion == 0 {
+		return managedProvisionStoreVersionV1
+	}
+	return scope.StoreVersion
 }
 
 func (scope ManagedProvisionScope) record() managedProvisionRecord {
 	return managedProvisionRecord{
 		WorkspaceName: scope.WorkspaceName, Workspace: scope.Workspace,
-		StoreVersion: managedProvisionStoreVersion,
+		StoreVersion: scope.storeVersion(),
 	}
 }
 
@@ -119,7 +131,7 @@ func ProvisionManaged(ctx context.Context, root string, scope ManagedProvisionSc
 		return nil, err
 	}
 
-	created, err := CreateManaged(ctx, root, scope.Workspace, fresh)
+	created, err := openManagedVersion(ctx, root, scope.Workspace, fresh, privateSQLiteCreate, true, scope.storeVersion())
 	if err != nil {
 		return nil, err
 	}
@@ -130,7 +142,7 @@ func ProvisionManaged(ctx context.Context, root string, scope ManagedProvisionSc
 		return nil, err
 	}
 
-	verified, err := OpenManaged(ctx, root, scope.Workspace, fresh)
+	verified, err := openManagedVersion(ctx, root, scope.Workspace, fresh, privateSQLiteExisting, false, scope.storeVersion())
 	if err != nil {
 		return nil, err
 	}
@@ -157,7 +169,7 @@ func ProvisionManaged(ctx context.Context, root string, scope ManagedProvisionSc
 // OpenProvisionedManaged is the only service/cold-recovery opener for paired
 // delivery. Its caller retains the external exclusion represented by Gate for
 // the returned operation. It validates the exact immutable record and opens an
-// existing v1 database; it never creates or repairs either half.
+// existing exact-version database; it never creates or repairs either half.
 func OpenProvisionedManaged(ctx context.Context, root string, scope ManagedProvisionScope, gate Gate) (*ManagedStore, error) {
 	if err := validateManagedProvision(root, scope, gate); err != nil {
 		return nil, err
@@ -176,7 +188,7 @@ func openProvisionedManaged(ctx context.Context, root string, scope ManagedProvi
 	}); err != nil {
 		return nil, err
 	}
-	store, err := OpenManaged(ctx, root, scope.Workspace, gate)
+	store, err := openManagedVersion(ctx, root, scope.Workspace, gate, privateSQLiteExisting, false, scope.storeVersion())
 	if err != nil {
 		return nil, err
 	}

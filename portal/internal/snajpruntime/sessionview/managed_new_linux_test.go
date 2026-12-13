@@ -3,49 +3,105 @@ package sessionview
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"strings"
 	"testing"
 )
 
 func managedNewStateMessage(suffix string) message {
+	return managedNewStateMessageWithPrimary("fixture", "none", "low", suffix)
+}
+
+func managedNewStateMessageWithPrimary(provider, model, effort, suffix string) message {
 	base := `{"seq":0,"end":0,"schema":4,"sha256":"` + strings.Repeat("0", 64) +
-		`","active":false,"provider":"fixture","model":"none","effort":"low","service_tier":""`
+		fmt.Sprintf(`","active":false,"provider":%q,"model":%q,"effort":%q,"service_tier":""`, provider, model, effort)
 	return message{"type": json.RawMessage(`"state"`), "state": json.RawMessage(base + suffix + "}")}
 }
 
-func TestManagedNewOffV1IsExactAndImmutable(t *testing.T) {
-	state := func(suffix string, previous stateObservation) (stateObservation, error) {
-		return decodeState(managedNewStateMessage(suffix), previous, Identity{}, false)
+func TestManagedNewPolicyIsExactExclusiveAndImmutable(t *testing.T) {
+	const revision = `,"settings_revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"`
+	state := func(suffix string, previous stateObservation, selectPrimary bool) (stateObservation, error) {
+		return decodeState(managedNewStateMessage(suffix), previous, Identity{}, selectPrimary)
 	}
-	for name, suffix := range map[string]string{
-		"absent": "", "integer": `,"managed_new_off_v1":1`,
-		"zero": `,"managed_new_off_v1":0`, "string": `,"managed_new_off_v1":"1"`,
-		"bool": `,"managed_new_off_v1":true`, "null": `,"managed_new_off_v1":null`,
-		"decimal": `,"managed_new_off_v1":1.0`, "duplicate": `,"managed_new_off_v1":1,"managed_new_off_v1":1`,
+	for _, test := range []struct {
+		name          string
+		suffix        string
+		selectPrimary bool
+		off           bool
+		selectMode    bool
+		valid         bool
+	}{
+		{name: "ordinary absent", valid: true},
+		{name: "ordinary select capable", suffix: revision, selectPrimary: true, valid: true},
+		{name: "off integer", suffix: `,"managed_new_off_v1":1`, off: true, valid: true},
+		{name: "select integer", suffix: revision + `,"managed_new_select_v1":1`, selectPrimary: true, selectMode: true, valid: true},
+		{name: "select without capability", suffix: `,"managed_new_select_v1":1`},
+		{name: "select without revision", suffix: `,"managed_new_select_v1":1`, selectPrimary: true},
+		{name: "both", suffix: revision + `,"managed_new_off_v1":1,"managed_new_select_v1":1`, selectPrimary: true},
+		{name: "off zero", suffix: `,"managed_new_off_v1":0`},
+		{name: "off string", suffix: `,"managed_new_off_v1":"1"`},
+		{name: "off bool", suffix: `,"managed_new_off_v1":true`},
+		{name: "off null", suffix: `,"managed_new_off_v1":null`},
+		{name: "off decimal", suffix: `,"managed_new_off_v1":1.0`},
+		{name: "off duplicate", suffix: `,"managed_new_off_v1":1,"managed_new_off_v1":1`},
+		{name: "select zero", suffix: revision + `,"managed_new_select_v1":0`, selectPrimary: true},
+		{name: "select string", suffix: revision + `,"managed_new_select_v1":"1"`, selectPrimary: true},
+		{name: "select bool", suffix: revision + `,"managed_new_select_v1":true`, selectPrimary: true},
+		{name: "select null", suffix: revision + `,"managed_new_select_v1":null`, selectPrimary: true},
+		{name: "select decimal", suffix: revision + `,"managed_new_select_v1":1.0`, selectPrimary: true},
+		{name: "select duplicate", suffix: revision + `,"managed_new_select_v1":1,"managed_new_select_v1":1`, selectPrimary: true},
 	} {
-		t.Run(name, func(t *testing.T) {
-			got, err := state(suffix, stateObservation{})
-			switch name {
-			case "absent", "integer":
-				if err != nil || got.ManagedNewOffV1 != (name == "integer") {
-					t.Fatalf("managed policy = %t, %v", got.ManagedNewOffV1, err)
+		t.Run(test.name, func(t *testing.T) {
+			got, err := state(test.suffix, stateObservation{}, test.selectPrimary)
+			if test.valid {
+				if err != nil || got.ManagedNewOffV1 != test.off || got.ManagedNewSelectV1 != test.selectMode {
+					t.Fatalf("managed policy = off:%t select:%t, %v",
+						got.ManagedNewOffV1, got.ManagedNewSelectV1, err)
 				}
-				if _, err := state(suffix, got); err != nil {
+				if _, err := state(test.suffix, got, test.selectPrimary); err != nil {
 					t.Fatal(err)
 				}
-				if name == "absent" {
-					suffix = `,"managed_new_off_v1":1`
-				} else {
-					suffix = ""
-				}
-				if _, err := state(suffix, got); !errors.Is(err, ErrProtocol) {
-					t.Fatalf("changed managed policy returned %v", err)
-				}
-			default:
-				if !errors.Is(err, ErrProtocol) {
-					t.Fatalf("invalid managed policy returned %v", err)
-				}
+			} else if !errors.Is(err, ErrProtocol) {
+				t.Fatalf("invalid managed policy returned %v", err)
+			}
+		})
+	}
+	for _, test := range []struct {
+		name          string
+		first         string
+		next          string
+		selectPrimary bool
+	}{
+		{name: "off disappears", first: `,"managed_new_off_v1":1`},
+		{name: "off becomes select", first: revision + `,"managed_new_off_v1":1`, next: revision + `,"managed_new_select_v1":1`, selectPrimary: true},
+		{name: "select disappears", first: revision + `,"managed_new_select_v1":1`, next: revision, selectPrimary: true},
+		{name: "ordinary becomes select", first: revision, next: revision + `,"managed_new_select_v1":1`, selectPrimary: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			first, err := state(test.first, stateObservation{}, test.selectPrimary)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := state(test.next, first, test.selectPrimary); !errors.Is(err, ErrProtocol) {
+				t.Fatalf("changed managed policy returned %v", err)
+			}
+		})
+	}
+	for _, field := range []string{"provider", "model", "effort"} {
+		t.Run("select requires "+field, func(t *testing.T) {
+			provider, model, effort := "fixture", "none", "low"
+			switch field {
+			case "provider":
+				provider = ""
+			case "model":
+				model = ""
+			case "effort":
+				effort = ""
+			}
+			reply := managedNewStateMessageWithPrimary(provider, model, effort, revision+`,"managed_new_select_v1":1`)
+			if _, err := decodeState(reply, stateObservation{}, Identity{}, true); !errors.Is(err, ErrProtocol) {
+				t.Fatalf("incomplete select tuple returned %v", err)
 			}
 		})
 	}
