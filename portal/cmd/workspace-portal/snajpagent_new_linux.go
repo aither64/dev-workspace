@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -31,17 +32,18 @@ var snajpagentNewStorePath = regexp.MustCompile(`^/nix/store/[a-z0-9]{32}-[^/]+$
 var errSnajpagentNewAuthority = errors.New("invalid installed snajpagent New authority")
 
 type snajpagentNewAuthority struct {
-	Schema          int    `json:"schema"`
-	WorkspaceName   string `json:"workspace_name"`
-	WorkspaceRoot   string `json:"workspace_root"`
-	GatewayProvider string `json:"gateway_provider"`
-	OwnerUID        int    `json:"owner_uid"`
-	OwnerHome       string `json:"owner_home"`
-	StateRoot       string `json:"state_root"`
-	HostHelper      string `json:"host_helper"`
-	NixStore        string `json:"nix_store"`
-	GatewayTextV1   bool   `json:"gateway_text_v1,omitempty"`
-	GatewayTurns    string `json:"gateway_turns,omitempty"`
+	Schema          int                     `json:"schema"`
+	WorkspaceName   string                  `json:"workspace_name"`
+	WorkspaceRoot   string                  `json:"workspace_root"`
+	GatewayProvider string                  `json:"gateway_provider"`
+	OwnerUID        int                     `json:"owner_uid"`
+	OwnerHome       string                  `json:"owner_home"`
+	StateRoot       string                  `json:"state_root"`
+	HostHelper      string                  `json:"host_helper"`
+	NixStore        string                  `json:"nix_store"`
+	GatewayTextV1   bool                    `json:"gateway_text_v1,omitempty"`
+	GatewayTurns    string                  `json:"gateway_turns,omitempty"`
+	SelectionMenu   snajpagentSelectionMenu `json:"selection_menu,omitempty"`
 }
 
 type snajpagentColdState uint8
@@ -202,7 +204,27 @@ func (decision *snajpagentColdDecision) composePaired(ctx context.Context) (*por
 	services.NixStore = authority.NixStore
 	services.AuthDirectory = snajpagentNewAuthDirectory(authority)
 	services.GatewayProvider = authority.GatewayProvider
+	menu, err := resolveSnajpagentSelectionMenu(authority)
+	if err != nil {
+		return nil, err
+	}
+	services.SelectionMenu = menu
+	baseCheck := services.CheckAuthority
+	services.CheckAuthority = func(ctx context.Context) error {
+		if err := baseCheck(ctx); err != nil {
+			return err
+		}
+		current, err := resolveSnajpagentSelectionMenu(authority)
+		if err != nil || !reflect.DeepEqual(current, menu) {
+			return errSnajpagentNewAuthority
+		}
+		return ctx.Err()
+	}
 	services.CheckHistoryPair = services.CheckAuthority
+	if menu != nil && len(menu.Profiles) == 2 {
+		services.CheckSubscriptionEnrollment = bindSnajpagentEnrollment(
+			decision.options, services, decision.ordinary, verifySnajpagentEnrollmentPair)
+	}
 	services.CheckStopRecovery = services.CheckAuthority
 	if services.GatewayTurns == portalweb.GatewayTurnsWrite {
 		services.CheckStop = services.CheckAuthority
@@ -541,6 +563,9 @@ func decodeSnajpagentNewAuthority(data []byte) (snajpagentNewAuthority, error) {
 			return authority, errSnajpagentNewAuthority
 		}
 		fields = append(fields, "gateway_turns")
+		if authority.SelectionMenu != "" {
+			fields = append(fields, "selection_menu")
+		}
 	default:
 		return authority, errSnajpagentNewAuthority
 	}

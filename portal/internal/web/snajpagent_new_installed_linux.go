@@ -222,10 +222,24 @@ func checkInstalledSnajpagentEnrollment(ctx context.Context, config providerconf
 }
 
 func (s *Server) admitInstalledSnajpagentConfig(ctx context.Context, config providerconfig.Config, receipt snajpagentCreationReceipt) error {
-	if _, err := snajpagentAcceptedProvider(config, receipt); err != nil {
+	menu := s.config.SnajpagentNew.SelectionMenu
+	if _, err := snajpagentAcceptedProvider(config, receipt, menu); err != nil {
 		return err
 	}
-	return checkInstalledSnajpagentEnrollment(ctx, config, s.config.SnajpagentNew)
+	if err := checkInstalledSnajpagentEnrollment(ctx, config, s.config.SnajpagentNew); err != nil {
+		return err
+	}
+	if menu != nil && len(menu.Profiles) == 2 {
+		check := s.config.SnajpagentNew.CheckSubscriptionEnrollment
+		if check == nil {
+			return sessionlaunch.ErrHeld
+		}
+		state, err := check(ctx)
+		if err != nil || state != EnrollmentValid || ctx.Err() != nil {
+			return sessionlaunch.ErrHeld
+		}
+	}
+	return nil
 }
 
 func (s *Server) authorizeInstalledSnajpagentProvider(ctx context.Context, receipt snajpagentCreationReceipt, check func(context.Context) error) (providerconfig.Config, error) {

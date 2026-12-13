@@ -1,0 +1,124 @@
+//go:build linux
+
+package web
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/primaryselection"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+)
+
+func testSnajpagentSelectionMenu() providerconfig.LaunchMenu {
+	profile := func(host string, native providerconfig.ProfileID, endpoint, protocol, model string) providerconfig.LaunchProfile {
+		digest := sha256.Sum256([]byte(endpoint))
+		return providerconfig.LaunchProfile{
+			HostProvider: host, Label: host, Native: native, BaseURL: endpoint, Protocol: protocol,
+			EndpointSHA256: hex.EncodeToString(digest[:]),
+			Models:         []providerconfig.LaunchModel{{ID: model, Efforts: []string{"low", "high"}}},
+		}
+	}
+	gateway := profile("approved-gateway", providerconfig.Gateway, "https://gateway.invalid/v1",
+		providerconfig.ProtocolResponses, "gateway-model")
+	gateway.KeyFile = "/run/credentials/gateway"
+	return providerconfig.LaunchMenu{
+		AuthorityRevision: strings.Repeat("a", 64),
+		Initial: providerconfig.Selection{Profile: providerconfig.Gateway,
+			Model: providerconfig.Model{ID: "gateway-model", Effort: "low"}},
+		Profiles: []providerconfig.LaunchProfile{
+			gateway,
+			profile("openai", providerconfig.Subscription, "https://chatgpt.com/backend-api/codex",
+				providerconfig.ProtocolCodex, "subscription-model"),
+		},
+	}
+}
+
+func TestSnajpagentSelectableLaunchMapsCurrentPrimaryForSend(t *testing.T) {
+	menu := testSnajpagentSelectionMenu()
+	prepared, err := providerconfig.PrepareSelectable(selectableProviderConfig(menu), menu.Clone())
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := ownerlaunch.Owner{SessionID: strings.Repeat("1", 32), InstanceID: strings.Repeat("2", 32)}
+	launch := &primaryselection.SelectionLaunch{
+		Catalog: selectionCatalog(menu, owner, prepared.INI),
+		Initial: sessionview.PrimarySettings{Provider: string(providerconfig.Gateway), Model: "gateway-model", Effort: "low"},
+	}
+	lead := &snajpagentHistoryLead{selectionLaunch: launch, selection: snajpagentFrontierSelection{
+		HostProvider: "approved-gateway", Provider: string(providerconfig.Gateway), Model: "gateway-model", Effort: "low",
+		ConfigDigest: strings.Repeat("b", 64), AuthorityRevision: launch.Catalog.AuthorityRevision,
+		CatalogRevision: launch.Catalog.Revision, Selectable: true,
+	}}
+	revision := strings.Repeat("c", 64)
+	selected, err := currentSnajpagentSelection(lead, sessionview.State{
+		ManagedNewSelectV1: true, SettingsRevision: revision, ProtectedDirectRevision: revision,
+		Provider: string(providerconfig.Subscription), Model: "subscription-model", Effort: "high",
+	})
+	if err != nil || selected.HostProvider != "openai" || selected.Provider != string(providerconfig.Subscription) ||
+		selected.Model != "subscription-model" || selected.Effort != "high" || !validSnajpagentFrontierSelection(selected) {
+		t.Fatalf("current selected Send projection = %+v, %v", selected, err)
+	}
+	if _, err := currentSnajpagentSelection(lead, sessionview.State{
+		ManagedNewSelectV1: true, SettingsRevision: revision, ProtectedDirectRevision: revision,
+		Provider: string(providerconfig.Subscription), Model: "other", Effort: "high",
+	}); err == nil {
+		t.Fatal("accepted a native tuple outside the frozen launch menu")
+	}
+}
+
+func TestSnajpagentAcceptedProviderCommitsSelectableBytes(t *testing.T) {
+	menu := testSnajpagentSelectionMenu()
+	config := selectableProviderConfig(menu)
+	prepared, err := providerconfig.PrepareSelectable(config, menu.Clone())
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt := snajpagentCreationReceipt{Request: snajpagentNewRequest{
+		HostProvider: menu.Profiles[0].HostProvider, Profile: menu.Initial.Profile,
+		Model: menu.Initial.Model.ID, Effort: menu.Initial.Model.Effort,
+	}, Snajpagent: snajpagentCreationIdentity{ConfigDigest: planDigest(string(prepared.INI))}}
+	got, err := snajpagentAcceptedProvider(config, receipt, &menu)
+	if err != nil || string(got) != string(prepared.INI) {
+		t.Fatalf("selectable accepted bytes differ: %v", err)
+	}
+	changed := menu.Clone()
+	changed.Profiles[0].Models[0].Efforts = []string{"low"}
+	if _, err := snajpagentAcceptedProvider(config, receipt, &changed); err == nil {
+		t.Fatal("accepted changed selectable bytes under the original receipt")
+	}
+}
+
+func TestSnajpagentProviderPOSTUsesRequestLocalPublisher(t *testing.T) {
+	f := newProtectedHistoryFixture(t, false, false)
+	menu := testSnajpagentSelectionMenu()
+	history := *f.config.SnajpagentHistory
+	protected := *history.protected
+	protected.selectionMenu = &menu
+	history.protected = &protected
+	f.config.SnajpagentHistory = &history
+	f.openMounted(t, func(ctx context.Context) error { return ctx.Err() }, func(ctx context.Context) error { return ctx.Err() })
+	scope := f.mountedLanding(t)
+	body := `{"operationId":"11111111-1111-4111-8111-111111111111","expectedRevision":"` +
+		strings.Repeat("a", 64) + `","providerId":"approved-gateway"}`
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost,
+		f.config.BaseURL+"/codex/conversations/"+f.audience.receipt.Slug+"/worker-provider", strings.NewReader(body))
+	req.Header.Set("Origin", f.config.BaseURL)
+	req.Header.Set(snajpagentConversationScopeHeader, scope)
+	response := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
+	f.server.Handler().ServeHTTP(response, req)
+	if response.Code != http.StatusServiceUnavailable ||
+		!strings.Contains(response.Body.String(), `"code":"provider_unavailable"`) {
+		t.Fatalf("provider POST did not reach the request-local publisher: %d %s", response.Code, response.Body)
+	}
+	if f.server.snajpagentHistory.provider == nil {
+		t.Fatal("request-local provider handler was not installed")
+	}
+}

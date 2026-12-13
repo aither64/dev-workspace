@@ -17,6 +17,7 @@ const snajpagentSendFrontierHeader = "X-Workspace-Send-Frontier"
 
 type snajpagentFrontierSelection struct {
 	HostProvider, Provider, Model, Effort, ConfigDigest string
+	AuthorityRevision, CatalogRevision                  string
 	Selectable                                          bool
 }
 
@@ -30,8 +31,7 @@ func snajpagentSendFrontier(key [32]byte, grant *snajpagentHistoryGrant, owner o
 	if snapshot.Owner != owner || snapshot.Directory.Inode == 0 || snapshot.Journal.Inode == 0 ||
 		snapshot.Directory == snapshot.Journal || bound != pinned.bound ||
 		!mode || !snajpagentDirectIdle(state, sessionview.DirectWatermark(bound), identity) ||
-		selection.Provider != string(providerconfig.Gateway) || !codexproviders.ValidID(selection.HostProvider) ||
-		selection.HostProvider == "openai" || !messageDigestPattern.MatchString(selection.ConfigDigest) ||
+		!validSnajpagentFrontierSelection(selection) ||
 		state.Provider != selection.Provider || state.Model != selection.Model || state.Effort != selection.Effort {
 		return ""
 	}
@@ -54,4 +54,17 @@ func snajpagentSendFrontier(key [32]byte, grant *snajpagentHistoryGrant, owner o
 	_, _ = mac.Write([]byte("dev-workspace/snajpagent/send-frontier-v1\x00"))
 	_, _ = mac.Write(data)
 	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func validSnajpagentFrontierSelection(selection snajpagentFrontierSelection) bool {
+	if !codexproviders.ValidID(selection.HostProvider) || !messageDigestPattern.MatchString(selection.ConfigDigest) {
+		return false
+	}
+	if selection.Selectable {
+		return selection.AuthorityRevision == "" && selection.CatalogRevision == "" ||
+			messageDigestPattern.MatchString(selection.AuthorityRevision) &&
+				messageDigestPattern.MatchString(selection.CatalogRevision)
+	}
+	return selection.Provider == string(providerconfig.Gateway) && selection.HostProvider != "openai" &&
+		selection.AuthorityRevision == "" && selection.CatalogRevision == ""
 }

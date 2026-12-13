@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 )
 
 // EnrollmentState is the installed native observer's local credential result.
@@ -49,6 +50,9 @@ type SnajpagentNewServices struct {
 	GatewayTextV1 bool
 	// GatewayTurns selects the paired contract. It grants no operation.
 	GatewayTurns GatewayTurnsMode
+	// SelectionMenu is the root-managed finite launch menu. Nil preserves the
+	// existing nonselectable owner contract.
+	SelectionMenu *providerconfig.LaunchMenu
 
 	// Tests supply an isolated catalog. The installed default is host-owned.
 	readProviderCatalog func() (codexproviders.Catalog, error)

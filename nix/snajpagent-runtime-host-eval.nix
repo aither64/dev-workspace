@@ -50,6 +50,37 @@ let
   };
   withReadTurns = evaluateNew { gatewayTurns = "read"; };
   withWriteTurns = evaluateNew { gatewayTurns = "write"; };
+  selectionMenu = {
+    initial = {
+      provider = newOptions.gatewayProvider;
+      model = "gpt-6";
+      effort = "high";
+    };
+    profiles = [
+      {
+        provider = newOptions.gatewayProvider;
+        models = [
+          {
+            model = "gpt-6";
+            efforts = [ "high" "medium" ];
+          }
+        ];
+      }
+      {
+        provider = "openai";
+        models = [
+          {
+            model = "gpt-6.1";
+            efforts = [ "high" ];
+          }
+        ];
+      }
+    ];
+  };
+  withSelectableTurns = evaluateNew {
+    gatewayTurns = "write";
+    inherit selectionMenu;
+  };
   mixedTurns = mode: evaluateNew {
     gatewayTextV1 = true;
     gatewayTurns = mode;
@@ -118,6 +149,7 @@ assert authorityMatches withNullTurns schema1;
 assert authorityMatches withLegacyAndNullTurns schema2;
 assert authorityMatches withReadTurns (schema3 "read");
 assert authorityMatches withWriteTurns (schema3 "write");
+assert authorityMatches withSelectableTurns ((schema3 "write") // { selection_menu = selectionMenu; });
 assert builtins.all (
   config:
   grants config == grants withNew

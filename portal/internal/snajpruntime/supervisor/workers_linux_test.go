@@ -127,6 +127,42 @@ func TestWorkerLaunchPersistsBeforeNativeEffectsAndFencesResume(t *testing.T) {
 	}
 }
 
+func TestReadWorkerLaunchReconstructsExactSelectableRequest(t *testing.T) {
+	scope, request, directory := workerFixture(t)
+	scope.Executable = filepath.Join(scope.Host.Descriptor.AppStorePath, "bin", "snajpagent")
+	scope.managedNew = true
+	request.ManagedNewV1 = strings.Repeat("c", 64)
+	request.AllowPrimarySelection = true
+	if err := os.Mkdir(filepath.Join(directory, "requests"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ref, err := StageWorker(scope.InstanceDirectory, scope.Host, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := workerIdentity(scope)
+	receipt, err := launchWorker(t.Context(), scope, request, func(_ context.Context, native ownerlaunch.Request) (ownerlaunch.Owner, error) {
+		if !native.AllowPrimarySelection || native.Environment == nil {
+			t.Fatalf("selectable launch lost its private environment or opt-in: %+v", native)
+		}
+		return owner, nil
+	}, prohibitVerify(t))
+	if err != nil || receipt.State != WorkerReady {
+		t.Fatalf("selectable worker launch = %+v, %v", receipt, err)
+	}
+	projection, err := ReadWorkerLaunch(scope.InstanceDirectory, scope.Host, ref, owner, scope.Executable, scope.AuthDirectory)
+	if err != nil || projection.Request != request || projection.Native.Environment != nil ||
+		!projection.Native.AllowPrimarySelection || projection.EnvironmentDigest == "" ||
+		string(projection.Config) != "[agent]\nmodel = none\n" {
+		t.Fatalf("selectable launch projection = %+v, %v", projection, err)
+	}
+	wrong := ref
+	wrong.Digest = strings.Repeat("f", 64)
+	if _, err := ReadWorkerLaunch(scope.InstanceDirectory, scope.Host, wrong, owner, scope.Executable, scope.AuthDirectory); err == nil {
+		t.Fatal("accepted a worker reference with a different staged digest")
+	}
+}
+
 func TestWorkerUnknownReconcilesOnlyExactOriginalOwner(t *testing.T) {
 	scope, request, directory := workerFixture(t)
 	expected := workerIdentity(scope)

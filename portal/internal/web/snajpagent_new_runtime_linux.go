@@ -41,6 +41,7 @@ type snajpagentNewRuntime struct {
 	HostStateRoot string
 	HostHelper    string
 	Provider      providerconfig.Config
+	SelectionMenu *providerconfig.LaunchMenu
 	Render        func(context.Context, snajpagentCreationReceipt) (string, error)
 	PackageRoot   func(ctx context.Context, root, app string, register bool) error
 
@@ -104,6 +105,10 @@ func (s *Server) continueSnajpagentNew(ctx context.Context, receipt snajpagentCr
 		runtime.AppStorePath = s.config.PackageRoot
 		runtime.HostStateRoot = installed.HostStateRoot
 		runtime.HostHelper = installed.HostHelper
+		if installed.SelectionMenu != nil {
+			menu := installed.SelectionMenu.Clone()
+			runtime.SelectionMenu = &menu
+		}
 	}
 	if runtime.AppStorePath != s.config.PackageRoot || runtime.HostStateRoot == "/" ||
 		!filepath.IsAbs(runtime.HostStateRoot) || filepath.Clean(runtime.HostStateRoot) != runtime.HostStateRoot {
@@ -225,6 +230,7 @@ func newSnajpagentLaunchSpec(receipt snajpagentCreationReceipt, runtime snajpage
 	if runtime.installedWeb || runtime.gatewayTurns != "" {
 		spec.Worker.ManagedNewV1 = planDigest(request.InitialInput.OperationID + request.InitialInput.WireSHA256)
 	}
+	spec.Worker.AllowPrimarySelection = runtime.SelectionMenu != nil
 	return spec
 }
 
@@ -366,7 +372,7 @@ func (s *Server) runSnajpagentNewLocked(ctx context.Context, controller *session
 	if preflight != nil && (!runtime.Provider.GatewayExactTokenCountOff || runtime.Provider.Fallback != nil) {
 		return progress, sessionlaunch.ErrHeld
 	}
-	config, err := snajpagentAcceptedProvider(runtime.Provider, receipt)
+	config, err := snajpagentAcceptedProvider(runtime.Provider, receipt, runtime.SelectionMenu)
 	if err != nil {
 		return progress, err
 	}
@@ -510,8 +516,9 @@ func inspectSnajpagentNewProgress(controller *sessionlaunch.Controller, spec ses
 }
 
 func (s *Server) installedSnajpagentNeedsEnrollment(receipt snajpagentCreationReceipt) bool {
-	// Installed selection currently holds subscription fallback.
-	return s.config.SnajpagentNew != nil && receipt.Request.Profile == providerconfig.Subscription
+	installed := s.config.SnajpagentNew
+	return installed != nil && (receipt.Request.Profile == providerconfig.Subscription ||
+		installed.SelectionMenu != nil && len(installed.SelectionMenu.Profiles) == 2)
 }
 
 // The native worker retains its own auth directory descriptor. A valid sample
@@ -533,12 +540,20 @@ func snajpagentMayHaveWorker(phase sessionlaunch.Phase) bool {
 	}
 }
 
-func snajpagentAcceptedProvider(config providerconfig.Config, receipt snajpagentCreationReceipt) ([]byte, error) {
+func snajpagentAcceptedProvider(config providerconfig.Config, receipt snajpagentCreationReceipt,
+	menu *providerconfig.LaunchMenu,
+) ([]byte, error) {
 	request := receipt.Request
 	if config.Primary != (providerconfig.Selection{Profile: request.Profile, Model: providerconfig.Model{ID: request.Model, Effort: request.Effort}}) {
 		return nil, sessionlaunch.ErrConflict
 	}
-	prepared, err := providerconfig.Prepare(config)
+	var prepared providerconfig.Prepared
+	var err error
+	if menu != nil {
+		prepared, err = providerconfig.PrepareSelectable(config, menu.Clone())
+	} else {
+		prepared, err = providerconfig.Prepare(config)
+	}
 	if err != nil {
 		return nil, err
 	}

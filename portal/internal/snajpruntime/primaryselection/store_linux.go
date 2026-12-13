@@ -198,7 +198,11 @@ func validChoices(choices []backend.ProviderChoice) bool {
 }
 
 func (c Catalog) valid() bool {
-	if !scalar(c.AuthorityRevision, 256) || !scalar(c.Revision, 256) || !hex64.MatchString(c.SettingsRevision) ||
+	return hex64.MatchString(c.SettingsRevision) && c.staticValid()
+}
+
+func (c Catalog) staticValid() bool {
+	if !scalar(c.AuthorityRevision, 256) || !scalar(c.Revision, 256) ||
 		len(c.Profiles) == 0 || len(c.Profiles) > maxProfiles || len(c.Loaded) == 0 || len(c.Loaded) > maxModelRows {
 		return false
 	}

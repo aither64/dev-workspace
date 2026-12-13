@@ -241,7 +241,7 @@ RUBY
 		t.Fatal(err)
 	}
 	selection.GatewayExactTokenCountOff = true
-	if config, err := snajpagentAcceptedProvider(selection, receipt); err != nil ||
+	if config, err := snajpagentAcceptedProvider(selection, receipt, nil); err != nil ||
 		!strings.Contains(string(config), "exact_token_count = false") {
 		t.Fatalf("accepted config did not freeze counting off: %v", err)
 	}
@@ -568,11 +568,11 @@ func TestInstalledSnajpagentProviderProjection(t *testing.T) {
 			t.Fatal(err)
 		}
 		receipt := snajpagentCreationReceipt{Request: request, Snajpagent: snajpagentCreationIdentity{ConfigDigest: planDigest(string(ini.INI))}}
-		if _, err := snajpagentAcceptedProvider(config, receipt); err != nil {
+		if _, err := snajpagentAcceptedProvider(config, receipt, nil); err != nil {
 			t.Fatal(err)
 		}
 		config.GatewayBaseURL = "http://127.0.0.1:41235/v1"
-		if _, err := snajpagentAcceptedProvider(config, receipt); !errors.Is(err, sessionlaunch.ErrConflict) {
+		if _, err := snajpagentAcceptedProvider(config, receipt, nil); !errors.Is(err, sessionlaunch.ErrConflict) {
 			t.Fatalf("changed effective configuration = %v", err)
 		}
 	}

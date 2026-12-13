@@ -25,6 +25,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/primaryselection"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
@@ -57,6 +58,7 @@ type SnajpagentHistoryRedaction struct {
 type snajpagentHistoryRuntime struct {
 	services SnajpagentHistoryServices
 	helpers  *history.HelperPool
+	provider http.Handler
 	key      [32]byte
 
 	grantChange sync.Mutex
@@ -75,13 +77,22 @@ func snajpagentHistoryServices(config Config) *SnajpagentHistoryServices {
 		return nil
 	}
 	protected := &snajpagentProtectedHistoryServices{
-		hostHelper: installed.HostHelper, checkPair: installed.CheckHistoryPair, requireCommittedLead: true,
+		hostHelper: installed.HostHelper, authDirectory: installed.AuthDirectory,
+		checkPair: installed.CheckHistoryPair, requireCommittedLead: true,
+	}
+	if installed.SelectionMenu != nil {
+		if installed.GatewayTurns == "" {
+			return nil
+		}
+		menu := installed.SelectionMenu.Clone()
+		protected.selectionMenu = &menu
 	}
 	if installed.GatewayTurns != "" {
 		if installed.GatewayTurns != GatewayTurnsRead && installed.GatewayTurns != GatewayTurnsWrite ||
 			installed.GatewayTextV1 || config.AuthorityDir == "" || config.CheckSnajpagentColdAdmission == nil {
 			return nil
 		}
+		protected.gatewayTurns = installed.GatewayTurns
 		protected.paging = true
 		protected.lookupSend = true
 		protected.direct = &snajpagentDirectNative{}
@@ -105,7 +116,9 @@ func snajpagentHistoryServices(config Config) *SnajpagentHistoryServices {
 				return nil
 			}
 			protected.admitSend = func(ctx context.Context, _ SnajpagentReceiptScope, _ sessionlaunch.LeadCustody, selection snajpagentFrontierSelection) error {
-				if selection.HostProvider != gateway || selection.Provider != string(providerconfig.Gateway) {
+				selectable := protected.selectionMenu != nil && selection.Selectable &&
+					selection.AuthorityRevision == protected.selectionMenu.AuthorityRevision
+				if !selectable && (selection.HostProvider != gateway || selection.Provider != string(providerconfig.Gateway)) {
 					return sessionlaunch.ErrHeld
 				}
 				return check(ctx)
@@ -162,6 +175,16 @@ func (s *Server) snajpagentHistoryHandler() (http.Handler, error) {
 		return nil, err
 	}
 	if s.snajpagentHistory.services.protected != nil {
+		if s.snajpagentHistory.services.protected.selectionMenu != nil {
+			s.snajpagentHistory.provider, err = conversation.NewBackendHandler(conversation.BackendOptions{
+				Resolver:       conversation.BackendResolverFunc(s.resolveSnajpagentProvider),
+				AllowedOrigins: s.trustedOrigins, BasePath: "/codex", Shutdown: s.stopping, Logger: s.config.Logger,
+				MaxBodyBytes: session.MaxJSONRequestBodyBytes,
+			})
+			if err != nil {
+				return nil, err
+			}
+		}
 		return s.snajpagentHistory.protectedHandler(handler), nil
 	}
 	return handler, nil
@@ -465,8 +488,10 @@ type snajpagentHistoryHost interface {
 }
 
 type snajpagentProtectedHistoryServices struct {
-	hostHelper string
-	host       snajpagentHistoryHost
+	hostHelper, authDirectory string
+	host                      snajpagentHistoryHost
+	selectionMenu             *providerconfig.LaunchMenu
+	gatewayTurns              GatewayTurnsMode
 	// An installed issuer needs an independent recheck of the qualified
 	// app and native executable. Private test callers can supply a grant
 	// directly without enabling a browser issuer.
@@ -721,7 +746,8 @@ func (s *Server) dispatchSnajpagentHistory(w http.ResponseWriter, req *http.Requ
 	message := req.Method == http.MethodPost && operation == "message"
 	send := message && s.snajpagentProtectedDirect()
 	stop := req.Method == http.MethodPost && operation == "interrupt"
-	if !managed && !stop && !(message && len(req.Header.Values(snajpagentSendFrontierHeader)) != 0) {
+	provider := operation == "worker-provider" || operation == "worker-provider/models" || operation == "worker-provider/operation"
+	if !managed && !stop && !provider && !(message && len(req.Header.Values(snajpagentSendFrontierHeader)) != 0) {
 		if !send {
 			return false
 		}
@@ -735,13 +761,13 @@ func (s *Server) dispatchSnajpagentHistory(w http.ResponseWriter, req *http.Requ
 	if handler == nil || s.snajpagentHistory.services.protected == nil ||
 		len(values) != 1 || member != "" || req.URL.ForceQuery ||
 		req.URL.EscapedPath() != "/codex/conversations/"+slug+"/"+operation ||
-		(!send && !stop && (operation != "thread/page" || req.Method != http.MethodGet ||
+		(!send && !stop && !provider && (operation != "thread/page" || req.Method != http.MethodGet ||
 			req.URL.RawQuery != "" && !s.snajpagentProtectedPaging())) {
 		refuseSnajpagentHTTP(w, req, http.NotFound)
 		return true
 	}
 	if runtime := s.snajpagentHistoryIssuer(); runtime != nil {
-		if !send && !stop && !s.snajpagentHistoryIngress(req) {
+		if !send && !stop && !provider && !s.snajpagentHistoryIngress(req) {
 			refuseSnajpagentHTTP(w, req, http.NotFound)
 			return true
 		}
@@ -758,6 +784,10 @@ func (s *Server) dispatchSnajpagentHistory(w http.ResponseWriter, req *http.Requ
 			return true
 		}
 		req = req.WithContext(context.WithValue(req.Context(), snajpagentHistoryGrantKey{}, grant))
+	}
+	if provider {
+		s.serveSnajpagentProvider(w, req, slug, operation)
+		return true
 	}
 	if send && !s.stageSnajpagentWebDirect(w, req) || stop && !s.stageSnajpagentWebStop(w, req) {
 		return true
@@ -1304,15 +1334,16 @@ var (
 )
 
 type snajpagentHistoryLead struct {
-	audience      snajpagentHistoryAudience
-	binding       session.BackendBinding
-	custody       sessionlaunch.LeadCustody
-	selection     snajpagentFrontierSelection
-	automaticGoal bool
-	runtimeLock   *os.File
-	admit         SnajpagentReceiptAdmit
-	release       func()
-	authorityLost bool
+	audience        snajpagentHistoryAudience
+	binding         session.BackendBinding
+	custody         sessionlaunch.LeadCustody
+	selection       snajpagentFrontierSelection
+	selectionLaunch *primaryselection.SelectionLaunch
+	automaticGoal   bool
+	runtimeLock     *os.File
+	admit           SnajpagentReceiptAdmit
+	release         func()
+	authorityLost   bool
 }
 
 func (s *Server) snajpagentHistoryScope(slug string) SnajpagentReceiptScope {
@@ -1632,12 +1663,23 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 			return sessionlaunch.ErrHeld
 		}
 		var state sessionview.State
+		selection := lead.selection
 		sendEligible := paging && newest && custody.Spec.Worker.ManagedNewV1 != "" && pinned.observe != nil && services.admitSend != nil
+		if sendEligible && services.selectionMenu != nil && s.bindSnajpagentSelectionLaunch(ctx, lead) != nil {
+			sendEligible = false
+		}
 		if sendEligible {
 			// Use the checked state from this pin's final recheck.
 			state, err = pinned.observe(ctx)
 			if err != nil {
 				return sessionlaunch.ErrHeld
+			}
+			selection = lead.selection
+			if selection.Selectable && services.selectionMenu != nil {
+				selection, err = currentSnajpagentSelection(lead, state)
+				if err != nil {
+					return sessionlaunch.ErrHeld
+				}
 			}
 		} else if pinned.recheck(ctx) != nil {
 			return sessionlaunch.ErrHeld
@@ -1647,8 +1689,8 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		}
 		var frontier string
 		if sendEligible && (services.direct == nil || s.installedTeams != nil && !s.installedTeams.Managed) &&
-			services.admitSend(ctx, scope, custody, lead.selection) == nil {
-			frontier = snajpagentSendFrontier(runtime.key, grant, custody.Owner, pinned, lead.selection, state)
+			services.admitSend(ctx, scope, custody, selection) == nil {
+			frontier = snajpagentSendFrontier(runtime.key, grant, custody.Owner, pinned, selection, state)
 		}
 		// Send admission may block independently. Re-read the exact protected
 		// lead and installed pair after it, then bind the response while the
@@ -1689,15 +1731,25 @@ func sameSnajpagentHistoryLock(file *os.File, path string) bool {
 }
 
 func verifySnajpagentHistoryOwner(ctx context.Context, host snajpagentHistoryHost, lead sessionlaunch.LeadCustody) (string, error) {
+	fresh, _, _, err := observeSnajpagentHistoryOwner(ctx, host, lead)
+	if err != nil {
+		return "", err
+	}
+	return fresh.ControlGroup, nil
+}
+
+func observeSnajpagentHistoryOwner(ctx context.Context, host snajpagentHistoryHost, lead sessionlaunch.LeadCustody) (
+	hostcontroller.HostObservation, supervisor.Observation, supervisor.WorkerWireReply, error,
+) {
 	fresh, err := host.Inspect(ctx, lead.Host)
 	if err != nil || fresh.Outcome != hostcontroller.Running || fresh.RequestRef != lead.Host || fresh.InvocationRef != lead.Running.InvocationRef ||
 		fresh.MainPID <= 0 || fresh.MainPID != lead.Running.MainPID {
-		return "", sessionlaunch.ErrHeld
+		return hostcontroller.HostObservation{}, supervisor.Observation{}, supervisor.WorkerWireReply{}, sessionlaunch.ErrHeld
 	}
 	spec := lead.Spec
 	ready, err := host.ObserveReady(ctx, spec.Descriptor, fresh, filepath.Join(spec.InstanceDirectory, "control.sock"), spec.WorkspaceUID)
 	if err != nil || ready != lead.Supervisor {
-		return "", sessionlaunch.ErrHeld
+		return hostcontroller.HostObservation{}, supervisor.Observation{}, supervisor.WorkerWireReply{}, sessionlaunch.ErrHeld
 	}
 	reply, err := host.ExchangeWorker(ctx, fresh, ready, spec.WorkspaceUID, supervisor.WorkerWireInspect, lead.Worker)
 	expected := supervisor.WorkerWireRequest{Version: supervisor.WorkerWireVersion,
@@ -1705,9 +1757,9 @@ func verifySnajpagentHistoryOwner(ctx context.Context, host snajpagentHistoryHos
 	if err != nil || reply.Request != expected || reply.Outcome != supervisor.WorkerFound || reply.Receipt == nil ||
 		reply.Receipt.State != supervisor.WorkerReady || reply.Receipt.RequestID != lead.Worker.RequestID ||
 		reply.Receipt.Owner != lead.Owner || reply.Receipt.PreviousOwner != (ownerlaunch.Owner{}) {
-		return "", sessionlaunch.ErrHeld
+		return hostcontroller.HostObservation{}, supervisor.Observation{}, supervisor.WorkerWireReply{}, sessionlaunch.ErrHeld
 	}
-	return fresh.ControlGroup, nil
+	return fresh, ready, reply, nil
 }
 
 type snajpagentProtectedHistoryPage struct {

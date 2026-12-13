@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/leadattach"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
@@ -30,6 +31,45 @@ func decodeFixtureSnajpagentAuthority(t *testing.T, authority snajpagentNewAutho
 		t.Fatal(err)
 	}
 	return decodeSnajpagentNewAuthority(data)
+}
+
+func TestInstalledSnajpagentSelectionMenuIsSchemaThreeAndCanonical(t *testing.T) {
+	authority := snajpagentNewAuthority{
+		Schema: 3, WorkspaceName: "fixture", WorkspaceRoot: "/workspace", GatewayProvider: "test-gateway",
+		OwnerUID: 1000, OwnerHome: "/home/fixture", StateRoot: "/run/fixture",
+		HostHelper: fixtureSnajpagentHostHelper, NixStore: fixtureSnajpagentNixStore, GatewayTurns: "write",
+		SelectionMenu: snajpagentSelectionMenu(`{"initial":{"effort":"low","model":"model","provider":"test-gateway"},"profiles":[{"models":[{"efforts":["low"],"model":"model"}],"provider":"test-gateway"}]}`),
+	}
+	decoded, err := decodeFixtureSnajpagentAuthority(t, authority)
+	if err != nil || decoded.SelectionMenu != authority.SelectionMenu {
+		t.Fatalf("selection menu decode = %q, %v", decoded.SelectionMenu, err)
+	}
+	catalog := codexproviders.Catalog{Schema: 1, InitialProvider: "test-gateway", Providers: []codexproviders.Provider{
+		{ID: "openai", Label: "OpenAI", Kind: "subscription"},
+		{ID: "test-gateway", Label: "Gateway", Kind: "codex-lb", BaseURL: "https://gateway.invalid/v1", TokenFile: "/run/gateway-key"},
+	}}
+	catalogBytes, err := json.Marshal(catalog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalogPath := filepath.Join(t.TempDir(), "catalog.json")
+	if err := os.WriteFile(catalogPath, catalogBytes, 0644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DEV_WORKSPACES_CODEX_PROVIDERS", catalogPath)
+	menu, err := resolveSnajpagentSelectionMenu(decoded)
+	if err != nil || menu == nil || len(menu.Profiles) != 1 || menu.Profiles[0].HostProvider != "test-gateway" ||
+		menu.Initial.Model.ID != "model" || menu.AuthorityRevision == "" {
+		t.Fatalf("selection menu resolution = %+v, %v", menu, err)
+	}
+	authority.Schema, authority.GatewayTurns = 1, ""
+	if _, err := decodeFixtureSnajpagentAuthority(t, authority); err == nil {
+		t.Fatal("accepted a selection menu on the legacy declaration")
+	}
+	var invalidMenu snajpagentSelectionMenu
+	if err := invalidMenu.UnmarshalJSON([]byte(`{"profiles":[],"initial":{"provider":"x","model":"m","effort":"e"},"profiles":[]}`)); err == nil {
+		t.Fatal("accepted duplicate selection-menu keys")
+	}
 }
 
 func TestInstalledSnajpagentNewOptInAndDrift(t *testing.T) {

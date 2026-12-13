@@ -1,0 +1,576 @@
+//go:build linux
+
+package web
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"reflect"
+	"sync"
+	"time"
+
+	"github.com/aither64/codex-web/conversation"
+	"github.com/aither64/codex-web/conversation/backend"
+	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
+	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/primaryselection"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"golang.org/x/sys/unix"
+)
+
+const (
+	snajpagentProviderResponseLimit = 512 << 10
+	snajpagentProviderBudget        = 30 * time.Second
+)
+
+type snajpagentProviderRequestKey struct{}
+
+// snajpagentProviderRequest is immutable request authority except for the
+// shared handler's lock and release bookkeeping. It never outlives the HTTP
+// request and never replaces or cancels the underlying history grant.
+type snajpagentProviderRequest struct {
+	server    *Server
+	runtime   *snajpagentHistoryRuntime
+	grant     *snajpagentHistoryGrant
+	custody   sessionlaunch.LeadCustody
+	launch    *primaryselection.SelectionLaunch
+	identity  backend.Identity
+	method    string
+	operation string
+	ctx       context.Context
+
+	mu       sync.Mutex
+	locked   bool
+	released bool
+	discard  bool
+}
+
+func (s *Server) serveSnajpagentProvider(w http.ResponseWriter, req *http.Request, slug, operation string) {
+	runtime := s.snajpagentHistory
+	w.Header().Set("Cache-Control", "no-store")
+	transport := newSnajpagentHistoryTransport(w)
+	if runtime == nil || runtime.provider == nil || transport == nil || !snajpagentPrivateHTTP1(req) ||
+		req.URL.EscapedPath() != "/codex/conversations/"+slug+"/"+operation || req.URL.ForceQuery ||
+		!snajpagentProviderMethod(req.Method, operation) || !s.snajpagentCanonicalHost(req) {
+		refuseSnajpagentHTTP(w, req, http.NotFound)
+		return
+	}
+	if req.Method == http.MethodGet {
+		if req.ContentLength != 0 || len(req.TransferEncoding) != 0 || (req.Body != nil && req.Body != http.NoBody) {
+			refuseSnajpagentHTTP(w, req, http.NotFound)
+			return
+		}
+	} else {
+		origins := req.Header.Values("Origin")
+		if len(origins) != 1 || origins[0] != s.config.BaseURL || req.ContentLength <= 0 || req.Body == nil ||
+			len(req.TransferEncoding) != 0 {
+			refuseSnajpagentHTTP(w, req, http.NotFound)
+			return
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(req.Context(), snajpagentProviderBudget)
+	defer cancel()
+	stopServer := context.AfterFunc(s.operationContext, cancel)
+	defer stopServer()
+	access, err := s.freezeSnajpagentProvider(ctx, req.Method, operation, slug)
+	if err != nil {
+		s.withholdSnajpagentProvider(ctx, transport)
+		return
+	}
+	stopGrant := context.AfterFunc(access.grant.ctx, cancel)
+	defer stopGrant()
+	if req.Method == http.MethodPost {
+		if _, status := stageSnajpagentHTTPBody(ctx, req, transport); status != 0 {
+			if ctx.Err() != nil {
+				transport.abort()
+			}
+			http.Error(w, http.StatusText(status), status)
+			return
+		}
+	}
+	if access.check(ctx) != nil {
+		s.withholdSnajpagentProvider(ctx, transport)
+		return
+	}
+	var staged snajpagentProviderResponse
+	request := req.WithContext(context.WithValue(ctx, snajpagentProviderRequestKey{}, access))
+	runtime.provider.ServeHTTP(&staged, request)
+	access.mu.Lock()
+	released, discard := access.released, access.discard
+	access.mu.Unlock()
+	if !released || discard || !staged.complete() || !s.publishSnajpagentProvider(ctx, transport, access, &staged) {
+		s.withholdSnajpagentProvider(ctx, transport)
+	}
+}
+
+func snajpagentProviderMethod(method, operation string) bool {
+	switch operation {
+	case "worker-provider":
+		return method == http.MethodGet || method == http.MethodPost
+	case "worker-provider/models", "worker-provider/operation":
+		return method == http.MethodGet
+	default:
+		return false
+	}
+}
+
+func (s *Server) freezeSnajpagentProvider(ctx context.Context, method, operation, slug string) (*snajpagentProviderRequest, error) {
+	runtime := s.snajpagentHistory
+	grant := runtime.currentHistoryGrant(ctx)
+	scope := s.snajpagentHistoryScope(slug)
+	if grant == nil || grant.audience.receipt != scope || runtime.services.protected.selectionMenu == nil {
+		return nil, sessionlaunch.ErrHeld
+	}
+	lead, err := s.openProtectedHistoryLead(ctx, scope)
+	if err != nil {
+		return nil, err
+	}
+	defer lead.release()
+	if lead.audience != grant.audience || s.bindSnajpagentSelectionLaunch(ctx, lead) != nil {
+		return nil, sessionlaunch.ErrHeld
+	}
+	ref := grant.audience.handle.Conversation
+	access := &snajpagentProviderRequest{
+		server: s, runtime: runtime, grant: grant, custody: lead.custody,
+		launch: lead.selectionLaunch, method: method, operation: operation, ctx: ctx,
+		identity: backend.Identity{
+			BackendID: string(ref.Backend), ScopeKey: grant.scope, ConversationID: ref.NativeID,
+			Directory: lead.custody.Spec.Worker.WorkingDirectory, Generation: grant.audience.handle.Generation,
+		},
+	}
+	if access.check(ctx) != nil {
+		return nil, sessionlaunch.ErrHeld
+	}
+	return access, nil
+}
+
+func (a *snajpagentProviderRequest) current(ctx context.Context) bool {
+	if ctx.Err() != nil || a.ctx.Err() != nil || a.grant.ctx.Err() != nil {
+		return false
+	}
+	a.runtime.publication.RLock()
+	defer a.runtime.publication.RUnlock()
+	return a.runtime.grants[a.grant.audience.receipt] == a.grant
+}
+
+func (a *snajpagentProviderRequest) check(ctx context.Context) error {
+	if !a.current(ctx) {
+		return sessionlaunch.ErrHeld
+	}
+	services := a.runtime.services.protected
+	if services.selectionMenu == nil || services.checkPair == nil || services.checkPair(ctx) != nil || !a.current(ctx) {
+		return sessionlaunch.ErrHeld
+	}
+	return nil
+}
+
+func (a *snajpagentProviderRequest) Verify(ctx context.Context, identity backend.Identity) error {
+	if identity != a.identity {
+		return sessionlaunch.ErrHeld
+	}
+	return a.check(ctx)
+}
+
+func (a *snajpagentProviderRequest) Lock(ctx context.Context) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.locked || a.released || a.method != http.MethodPost || a.check(ctx) != nil {
+		return sessionlaunch.ErrHeld
+	}
+	a.locked = true
+	return nil
+}
+
+func (a *snajpagentProviderRequest) Unlock() {
+	a.mu.Lock()
+	a.locked = false
+	a.mu.Unlock()
+}
+
+func (a *snajpagentProviderRequest) release() {
+	a.mu.Lock()
+	if a.locked {
+		a.discard = true
+	}
+	a.released = true
+	a.mu.Unlock()
+}
+
+func (s *Server) resolveSnajpagentProvider(ctx context.Context, request conversation.ResolveRequest) (conversation.BackendTarget, error) {
+	access, _ := ctx.Value(snajpagentProviderRequestKey{}).(*snajpagentProviderRequest)
+	if access == nil || access.server != s || request.ID != access.grant.audience.receipt.Slug ||
+		request.Method != access.method || request.Operation != access.operation ||
+		request.Mutation != (request.Method == http.MethodPost) || access.check(ctx) != nil {
+		return conversation.BackendTarget{}, sessionlaunch.ErrHeld
+	}
+	client := primaryselection.Client{
+		Store: primaryselection.Store{Root: s.config.UserStateRoot,
+			Managed: &primaryselection.ManagedStorage{WorkspaceName: s.config.WorkspaceName}},
+		Admit: access.admit,
+	}
+	bounded := snajpagentProviderClient{access: access, client: client}
+	return conversation.BackendTarget{
+		Identity:     access.identity,
+		Operations:   backend.Operations{Verify: access, WorkerProvider: bounded},
+		Capabilities: conversation.Capabilities{WorkerProvider: true},
+		MutationLock: access, Release: access.release,
+	}, nil
+}
+
+func (a *snajpagentProviderRequest) admit(ctx context.Context, identity backend.Identity, access primaryselection.Access) (
+	primaryselection.Admission, error,
+) {
+	return a.admitLocked(ctx, identity, access, false)
+}
+
+func (a *snajpagentProviderRequest) admitLocked(ctx context.Context, identity backend.Identity,
+	access primaryselection.Access, dispatch bool,
+) (result primaryselection.Admission, resultErr error) {
+	if identity != a.identity || a.check(ctx) != nil ||
+		access == primaryselection.Change && a.runtime.services.protected.gatewayTurns != GatewayTurnsWrite {
+		return result, sessionlaunch.ErrHeld
+	}
+	mode := unix.LOCK_SH
+	if access == primaryselection.Change && !dispatch {
+		mode = unix.LOCK_EX
+	}
+	transition, unlockTransition, err := a.server.acquireTransitionContext(ctx, mode)
+	if err != nil {
+		return result, err
+	}
+	keepTransition := false
+	defer func() {
+		if !keepTransition {
+			unlockTransition()
+		}
+	}()
+	check := func(ctx context.Context) error {
+		if !sameSnajpagentHistoryLock(transition, a.server.config.TransitionLock) ||
+			a.server.checkSnajpagentHistoryAuthority(ctx, transition, false) != nil || a.check(ctx) != nil {
+			return sessionlaunch.ErrHeld
+		}
+		return nil
+	}
+	if err := check(ctx); err != nil {
+		return result, err
+	}
+	runtimeLock, err := session.LockRuntimeExclusiveContext(ctx, a.server.config.AuthorityDir, a.grant.audience.receipt.Slug)
+	if err != nil {
+		return result, err
+	}
+	lead, err := a.server.openProtectedHistoryLeadLocked(ctx, a.grant.audience.receipt, runtimeLock, check)
+	if err != nil {
+		return result, err
+	}
+	if lead.audience != a.grant.audience || !reflect.DeepEqual(lead.custody, a.custody) ||
+		a.server.bindSnajpagentSelectionLaunch(ctx, lead) != nil || !sameSnajpagentSelectionLaunch(lead.selectionLaunch, a.launch) {
+		lead.release()
+		return result, sessionlaunch.ErrHeld
+	}
+	keepTransition = true
+	released := false
+	release := func() {
+		if released {
+			return
+		}
+		released = true
+		lead.release()
+		unlockTransition()
+	}
+	scope := primaryselection.Scope{
+		Session:       a.grant.audience.handle.Conversation.Session,
+		DeletionEpoch: a.grant.audience.deletionEpoch, ReceiptID: lead.custody.Spec.ReceiptID,
+		ReceiptSHA256: a.grant.audience.receiptSHA256, LeadIncarnation: lead.custody.Spec.LeadIncarnation,
+		NativeSessionID: lead.custody.Owner.SessionID, BindingRevision: lead.custody.Binding.Revision,
+	}
+	result = primaryselection.Admission{
+		Scope: scope, Check: check, Release: release,
+		Live: func(ctx context.Context) (primaryselection.LiveLead, error) {
+			current, err := OpenSnajpagentReadyLead(ctx, a.grant.audience.receipt, lead.binding, lead.admit)
+			if err != nil || !reflect.DeepEqual(current, lead.custody) {
+				return primaryselection.LiveLead{}, sessionlaunch.ErrHeld
+			}
+			host, observed, worker, err := observeSnajpagentHistoryOwner(ctx, a.runtime.services.protected.host, current)
+			if err != nil {
+				return primaryselection.LiveLead{}, err
+			}
+			launch, err := a.server.snajpagentSelectionLaunch(ctx, current)
+			if err != nil || !sameSnajpagentSelectionLaunch(launch, a.launch) {
+				return primaryselection.LiveLead{}, sessionlaunch.ErrHeld
+			}
+			return primaryselection.LiveLead{Custody: current, Host: host, Supervisor: observed, Worker: worker, Selection: launch}, nil
+		},
+		Catalog: func(ctx context.Context, owner ownerlaunch.Owner, state sessionview.State) (primaryselection.Catalog, error) {
+			if owner != lead.custody.Owner || state.SettingsRevision == "" {
+				return primaryselection.Catalog{}, sessionlaunch.ErrHeld
+			}
+			launch, err := a.server.snajpagentSelectionLaunch(ctx, lead.custody)
+			if err != nil || !sameSnajpagentSelectionLaunch(launch, a.launch) {
+				return primaryselection.Catalog{}, sessionlaunch.ErrHeld
+			}
+			catalog := launch.Catalog
+			catalog.SettingsRevision = state.SettingsRevision
+			return catalog, nil
+		},
+	}
+	if dispatch {
+		return result, nil
+	}
+	if access == primaryselection.Change {
+		result.Preflight = func(ctx context.Context, selected primaryselection.Scope, origin primaryselection.Origin,
+			requestID string, store *inputdelivery.ManagedStore,
+		) error {
+			return a.server.preflightSnajpagentProvider(ctx, transition, snajpagentDeliveryStore{
+				managed: store, scope: inputdelivery.ManagedProvisionScope{
+					WorkspaceName: a.server.config.WorkspaceName, Workspace: a.server.config.Workspace, StoreVersion: 2,
+				},
+			}, lead.custody, selected, origin, requestID)
+		}
+		result.AdmitDispatch = func(ctx context.Context) (primaryselection.Admission, error) {
+			return a.admitLocked(ctx, identity, primaryselection.Change, true)
+		}
+	}
+	return result, nil
+}
+
+func (s *Server) publishSnajpagentProvider(ctx context.Context, transport *snajpagentHistoryTransport,
+	access *snajpagentProviderRequest, response *snajpagentProviderResponse,
+) bool {
+	if access.check(ctx) != nil {
+		return false
+	}
+	wait, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	transition, unlock, err := s.acquireTransitionContext(wait, unix.LOCK_SH)
+	if err != nil {
+		return false
+	}
+	defer unlock()
+	check := func(ctx context.Context) error {
+		if !sameSnajpagentHistoryLock(transition, s.config.TransitionLock) ||
+			s.checkSnajpagentHistoryAuthority(ctx, transition, false) != nil || access.check(ctx) != nil {
+			return sessionlaunch.ErrHeld
+		}
+		return nil
+	}
+	lock, err := session.LockExistingRuntimeSharedContext(wait, s.config.AuthorityDir, access.grant.audience.receipt.Slug)
+	if err != nil {
+		return false
+	}
+	cancel()
+	lead, err := s.openProtectedHistoryLeadLocked(ctx, access.grant.audience.receipt, lock, check)
+	if err != nil {
+		return false
+	}
+	defer lead.release()
+	if lead.audience != access.grant.audience || !reflect.DeepEqual(lead.custody, access.custody) ||
+		s.bindSnajpagentSelectionLaunch(ctx, lead) != nil || !sameSnajpagentSelectionLaunch(lead.selectionLaunch, access.launch) ||
+		access.check(ctx) != nil || transport.boundWrite(ctx) != nil {
+		return false
+	}
+	writeSnajpagentProviderResponse(ctx, transport, response.status, response.body.Bytes())
+	return true
+}
+
+func (s *Server) withholdSnajpagentProvider(ctx context.Context, transport *snajpagentHistoryTransport) {
+	if ctx.Err() != nil || s.operationContext.Err() != nil || transport.boundWrite(ctx) != nil {
+		transport.abort()
+	}
+	writeSnajpagentProviderResponse(ctx, transport, http.StatusServiceUnavailable,
+		[]byte("{\"code\":\"provider_unavailable\",\"error\":\"worker provider is unavailable\"}\n"))
+}
+
+func writeSnajpagentProviderResponse(ctx context.Context, transport *snajpagentHistoryTransport, status int, body []byte) {
+	expire := func() { _ = transport.terminal.SetWriteDeadline(time.Now().Add(-time.Second)) }
+	ended := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		expire()
+		close(ended)
+	})
+	flushed := false
+	defer func() {
+		if !stop() {
+			<-ended
+		}
+		if !flushed || ctx.Err() != nil {
+			expire()
+			if flushed {
+				transport.abort()
+			}
+		}
+	}()
+	if ctx.Err() != nil {
+		transport.abort()
+	}
+	transport.Header().Set("Content-Type", "application/json")
+	transport.Header().Set("Cache-Control", "no-store")
+	transport.WriteHeader(status)
+	if n, err := transport.Write(body); err != nil || n != len(body) || ctx.Err() != nil {
+		transport.abort()
+	}
+	transport.finish()
+	flushed = true
+}
+
+var errSnajpagentProviderResponse = errors.New("invalid private worker provider response")
+
+type snajpagentProviderResponse struct {
+	header http.Header
+	status int
+	body   bytes.Buffer
+	failed bool
+}
+
+func (w *snajpagentProviderResponse) Header() http.Header {
+	if w.header == nil {
+		w.header = make(http.Header)
+	}
+	return w.header
+}
+
+func (w *snajpagentProviderResponse) WriteHeader(status int) {
+	if w.status != 0 || status < 200 || status > 599 {
+		w.failed = true
+		return
+	}
+	w.status = status
+}
+
+func (w *snajpagentProviderResponse) Write(data []byte) (int, error) {
+	if w.failed || w.status == 0 || w.body.Len() != 0 || len(data) == 0 || len(data) > snajpagentProviderResponseLimit {
+		w.failed = true
+		return 0, errSnajpagentProviderResponse
+	}
+	return w.body.Write(data)
+}
+
+func (w *snajpagentProviderResponse) complete() bool {
+	return !w.failed && w.status != 0 && w.header.Get("Content-Type") == "application/json" && json.Valid(w.body.Bytes())
+}
+
+type snajpagentProviderEncodingBudget int
+
+func (b *snajpagentProviderEncodingBudget) take(overhead int, fields ...string) bool {
+	*b -= snajpagentProviderEncodingBudget(overhead)
+	for _, field := range fields {
+		if *b < 0 || len(field) > int(*b)/6 {
+			return false
+		}
+		*b -= snajpagentProviderEncodingBudget(6 * len(field))
+	}
+	return *b >= 0
+}
+
+func (b *snajpagentProviderEncodingBudget) state(state backend.WorkerProviderState) bool {
+	if !b.take(256, state.Daybreak, state.Revision, state.ProviderID, state.DefaultProviderID, state.Model, state.ReasoningEffort) {
+		return false
+	}
+	for _, choice := range state.Choices {
+		if !b.take(64, choice.ID, choice.Label) {
+			return false
+		}
+	}
+	return true
+}
+
+func (b *snajpagentProviderEncodingBudget) models(models []backend.Model) bool {
+	for _, model := range models {
+		if !b.take(512, model.ID, model.Model, model.DisplayName, model.Description, model.DefaultReasoningEffort) {
+			return false
+		}
+		for _, option := range model.SupportedReasoningEfforts {
+			if !b.take(128, option.ReasoningEffort, option.Description) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (b *snajpagentProviderEncodingBudget) operation(operation backend.WorkerProviderOperation) bool {
+	request := operation.Requested
+	if !b.take(512, operation.OperationID, operation.State, operation.Reason, request.OperationID, request.ExpectedRevision) {
+		return false
+	}
+	for _, field := range []*string{request.ProviderID, request.Model, request.ReasoningEffort} {
+		if field != nil && !b.take(0, *field) {
+			return false
+		}
+	}
+	return operation.Applied == nil || b.state(*operation.Applied)
+}
+
+type snajpagentProviderClient struct {
+	access *snajpagentProviderRequest
+	client backend.WorkerProviderClient
+}
+
+func (c snajpagentProviderClient) check(ctx context.Context, id backend.Identity) error {
+	if id != c.access.identity {
+		return sessionlaunch.ErrHeld
+	}
+	return c.access.check(ctx)
+}
+
+func (c snajpagentProviderClient) discard() error {
+	c.access.mu.Lock()
+	c.access.discard = true
+	c.access.mu.Unlock()
+	return errSnajpagentProviderResponse
+}
+
+func (c snajpagentProviderClient) ReadWorkerProvider(ctx context.Context, id backend.Identity) (backend.WorkerProviderState, error) {
+	if err := c.check(ctx, id); err != nil {
+		return backend.WorkerProviderState{}, err
+	}
+	result, err := c.client.ReadWorkerProvider(ctx, id)
+	budget := snajpagentProviderEncodingBudget(snajpagentProviderResponseLimit)
+	if err == nil && !budget.state(result) {
+		return backend.WorkerProviderState{}, c.discard()
+	}
+	return result, err
+}
+
+func (c snajpagentProviderClient) WorkerProviderModels(ctx context.Context, id backend.Identity, provider string) ([]backend.Model, error) {
+	if err := c.check(ctx, id); err != nil {
+		return nil, err
+	}
+	result, err := c.client.WorkerProviderModels(ctx, id, provider)
+	budget := snajpagentProviderEncodingBudget(snajpagentProviderResponseLimit)
+	if err == nil && !budget.models(result) {
+		return nil, c.discard()
+	}
+	return result, err
+}
+
+func (c snajpagentProviderClient) ChangeWorkerProvider(ctx context.Context, id backend.Identity,
+	change backend.WorkerProviderChange,
+) (backend.WorkerProviderOperation, error) {
+	if err := c.check(ctx, id); err != nil {
+		return backend.WorkerProviderOperation{}, err
+	}
+	return c.bounded(c.client.ChangeWorkerProvider(ctx, id, change))
+}
+
+func (c snajpagentProviderClient) ReadWorkerProviderOperation(ctx context.Context, id backend.Identity,
+	operation string,
+) (backend.WorkerProviderOperation, error) {
+	if err := c.check(ctx, id); err != nil {
+		return backend.WorkerProviderOperation{}, err
+	}
+	return c.bounded(c.client.ReadWorkerProviderOperation(ctx, id, operation))
+}
+
+func (c snajpagentProviderClient) bounded(result backend.WorkerProviderOperation, err error) (backend.WorkerProviderOperation, error) {
+	budget := snajpagentProviderEncodingBudget(snajpagentProviderResponseLimit)
+	if err == nil && !budget.operation(result) {
+		return backend.WorkerProviderOperation{}, c.discard()
+	}
+	return result, err
+}

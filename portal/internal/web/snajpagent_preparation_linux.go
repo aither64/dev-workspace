@@ -544,7 +544,13 @@ func (s *Server) freezeManagedPreparation(ctx context.Context, record *sessionPr
 	if config.Primary != (providerconfig.Selection{Profile: profile, Model: providerconfig.Model{ID: input.Model.Value, Effort: input.Effort.Value}}) || config.Fallback != nil {
 		return config, sessionlaunch.ErrHeld
 	}
-	prepared, err := providerconfig.Prepare(config)
+	var prepared providerconfig.Prepared
+	var err error
+	if installed := s.config.SnajpagentNew; installed != nil && installed.SelectionMenu != nil {
+		prepared, err = providerconfig.PrepareSelectable(config, installed.SelectionMenu.Clone())
+	} else {
+		prepared, err = providerconfig.Prepare(config)
+	}
 	if err != nil {
 		return config, err
 	}

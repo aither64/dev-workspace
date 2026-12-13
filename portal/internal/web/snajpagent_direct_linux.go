@@ -307,11 +307,12 @@ func (s *Server) resolveSnajpagentWebDirect(ctx context.Context, slug string) (t
 	if err := op.recheck(ctx); err != nil {
 		return target, err
 	}
+	selectable := runtime.services.protected.selectionMenu == nil || s.bindSnajpagentSelectionLaunch(ctx, op.lead) == nil
 	lead := op.lead.custody
 	op.identity = backend.Identity{BackendID: string(ref.Backend), ScopeKey: grant.scope, ConversationID: ref.NativeID,
 		Directory: lead.Spec.Worker.WorkingDirectory, Generation: grant.audience.handle.Generation}
 	stagedRetry, _ := ctx.Value(snajpagentWebDirectRetryKey{}).(bool)
-	canSend := !stagedRetry && op.checkAction(ctx) == nil
+	canSend := !stagedRetry && selectable && op.checkAction(ctx) == nil
 	return conversation.BackendTarget{
 		Identity: op.identity, Operations: backend.Operations{Verify: op, Send: op},
 		Capabilities: conversation.Capabilities{Send: canSend}, LookupSend: op.Send,
@@ -421,7 +422,15 @@ func (op *snajpagentWebDirect) Send(ctx context.Context, identity backend.Identi
 				pinned := snajpagentPinnedHistory{
 					snapshot: snapshot, bound: history.Watermark{Sequence: snapshot.Sequence, End: snapshot.End, SHA256: snapshot.SHA256},
 				}
-				current := snajpagentSendFrontier(op.runtime.key, op.grant, lead.Owner, pinned, op.lead.selection, state)
+				selection := op.lead.selection
+				if selection.Selectable && op.runtime.services.protected.selectionMenu != nil {
+					var err error
+					selection, err = currentSnajpagentSelection(op.lead, state)
+					if err != nil {
+						return errSnajpagentDirectSelection
+					}
+				}
+				current := snajpagentSendFrontier(op.runtime.key, op.grant, lead.Owner, pinned, selection, state)
 				if current == "" || !hmac.Equal([]byte(current), []byte(op.selection)) {
 					return errSnajpagentDirectSelection
 				}

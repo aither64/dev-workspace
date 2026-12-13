@@ -202,7 +202,6 @@ func newManagedSelectionFixture(t *testing.T, mode string, managed bool, policy 
 			{Source: source, Model: "second", Efforts: []string{"high"}}}}
 	if managed {
 		launchCatalog := cloneCatalog(f.catalog)
-		launchCatalog.SettingsRevision = fmt.Sprintf("%064x", 4)
 		f.live.Selection = &SelectionLaunch{Request: ownerlaunch.Request{
 			Executable: filepath.Join(app, "bin", "snajpagent"), WorkingDirectory: working,
 			Dotdir: dotdir, ConfigPath: configPath, AuthDirectory: auth, Name: workerRequest.Name,

@@ -443,7 +443,7 @@ func TestPairedNewSplitWorkerRedecidesOriginalInput(t *testing.T) {
 					if err != nil {
 						return sessionlaunch.Progress{}, err
 					}
-					ini, err := snajpagentAcceptedProvider(selected, receipt)
+					ini, err := snajpagentAcceptedProvider(selected, receipt, nil)
 					if err != nil {
 						return sessionlaunch.Progress{}, err
 					}

@@ -153,6 +153,7 @@ func (s Spec) validate(workspace string) error {
 		!hex64.MatchString(w.ConfigDigest) || w.Name == "" || len(w.Name) > 16384 ||
 		!utf8.ValidString(w.Name) || strings.ContainsFunc(w.Name, unicode.IsControl) ||
 		w.SessionID != "" || w.PreviousRequestID != "" ||
+		(w.AllowPrimarySelection && w.ManagedNewV1 == "") ||
 		(w.ManagedNewV1 != "" && (!hex64.MatchString(w.ManagedNewV1) || w.AddID != "" || w.MemberIncarnation != "")) {
 		return ErrConflict
 	}

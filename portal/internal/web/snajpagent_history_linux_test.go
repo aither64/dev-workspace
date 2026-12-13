@@ -1317,11 +1317,21 @@ func TestSnajpagentHistoryScopeStaysReservedAfterOrdinarySlugReuse(t *testing.T)
 		if scope != "" {
 			req.Header.Set(snajpagentConversationScopeHeader, scope)
 		}
-		router.ServeHTTP(w, req)
+		aborted := false
+		func() {
+			defer func() {
+				if caught := recover(); caught != nil {
+					if caught != http.ErrAbortHandler {
+						panic(caught)
+					}
+					aborted = true
+				}
+			}()
+			router.ServeHTTP(w, req)
+		}()
 		if scope != "" {
-			assertProtectedHistoryHeld(t, w)
-			if legacyCalls != 0 {
-				t.Fatal("old managed scope reached the ordinary reader")
+			if !aborted || legacyCalls != 0 || w.Header().Get("Cache-Control") != "no-store" || w.Body.Len() != 0 {
+				t.Fatal("old managed scope did not stop at the protected refusal boundary")
 			}
 		} else if w.Code != http.StatusNoContent || legacyCalls != 1 {
 			t.Fatal("ordinary page read did not reach its existing reader")

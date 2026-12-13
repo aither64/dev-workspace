@@ -501,7 +501,7 @@ func (f *pairedNewFixture) stage(t *testing.T) sessionlaunch.Progress {
 	t.Helper()
 	ctx := t.Context()
 	dotdir := filepath.Join(f.spec.InstanceDirectory, "members", "lead", "dotdir")
-	ini, err := snajpagentAcceptedProvider(f.runtime.Provider, f.receipt)
+	ini, err := snajpagentAcceptedProvider(f.runtime.Provider, f.receipt, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

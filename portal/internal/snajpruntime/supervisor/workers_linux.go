@@ -62,17 +62,18 @@ type WorkerScope struct {
 // directory. Resume fences the prior request and its retained native ID.
 // AddID and MemberIncarnation bind a member-only start to its reservation.
 type WorkerRequest struct {
-	ID                string       `json:"id"`
-	Member            string       `json:"member"`
-	Action            WorkerAction `json:"action"`
-	WorkingDirectory  string       `json:"working_directory"`
-	ConfigDigest      string       `json:"config_digest"`
-	Name              string       `json:"name,omitempty"`
-	SessionID         string       `json:"session_id,omitempty"`
-	PreviousRequestID string       `json:"previous_request_id,omitempty"`
-	AddID             string       `json:"add_id,omitempty"`
-	MemberIncarnation string       `json:"member_incarnation,omitempty"`
-	ManagedNewV1      string       `json:"managed_new_v1,omitempty"`
+	ID                    string       `json:"id"`
+	Member                string       `json:"member"`
+	Action                WorkerAction `json:"action"`
+	WorkingDirectory      string       `json:"working_directory"`
+	ConfigDigest          string       `json:"config_digest"`
+	Name                  string       `json:"name,omitempty"`
+	SessionID             string       `json:"session_id,omitempty"`
+	PreviousRequestID     string       `json:"previous_request_id,omitempty"`
+	AddID                 string       `json:"add_id,omitempty"`
+	MemberIncarnation     string       `json:"member_incarnation,omitempty"`
+	ManagedNewV1          string       `json:"managed_new_v1,omitempty"`
+	AllowPrimarySelection bool         `json:"allow_primary_selection,omitempty"`
 }
 
 // WorkerReceipt describes the retained attempt, rather than current liveness.
@@ -224,6 +225,7 @@ func launchWorker(ctx context.Context, scope WorkerScope, request WorkerRequest,
 		native.ManagedNewV1 = request.ManagedNewV1
 		native.ConfigDigest = request.ConfigDigest
 		native.Cgroup = binding.ControlGroup
+		native.AllowPrimarySelection = request.AllowPrimarySelection
 	}
 	owner, err := start(ctx, native)
 	record.Owner = owner
@@ -349,6 +351,9 @@ func (r WorkerRequest) validate(workspace string) error {
 		return ErrIdentity
 	}
 	if r.ManagedNewV1 != "" && (r.Member != "lead" || r.Action != WorkerStart || !digestPattern.MatchString(r.ManagedNewV1)) {
+		return ErrIdentity
+	}
+	if r.AllowPrimarySelection && r.ManagedNewV1 == "" {
 		return ErrIdentity
 	}
 	if r.Member == "lead" {

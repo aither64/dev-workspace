@@ -319,8 +319,9 @@ func selectionLaunch(live LiveLead, origin Origin) (*SelectionLaunch, error) {
 		ManagedNewV1: request.ManagedNewV1, ConfigDigest: request.ConfigDigest,
 		Cgroup: live.Supervisor.ControlGroup, AllowPrimarySelection: true,
 	}
-	if !absolute(native.AuthDirectory) || !reflect.DeepEqual(native, expected) ||
-		launch.Catalog.Owner != origin.Owner || !launch.Catalog.valid() || !validTuple(launch.Initial) ||
+	if native.Environment != nil || !absolute(native.AuthDirectory) || !reflect.DeepEqual(native, expected) ||
+		launch.Catalog.Owner != origin.Owner || launch.Catalog.SettingsRevision != "" ||
+		!launch.Catalog.staticValid() || !validTuple(launch.Initial) ||
 		!launch.Catalog.permitsTuple(launch.Initial) {
 		return nil, errEvidence
 	}
@@ -328,7 +329,6 @@ func selectionLaunch(live LiveLead, origin Origin) (*SelectionLaunch, error) {
 }
 
 func cloneSelectionLaunch(launch SelectionLaunch) SelectionLaunch {
-	launch.Request.Environment = slices.Clone(launch.Request.Environment)
 	launch.Catalog = cloneCatalog(launch.Catalog)
 	return launch
 }
@@ -374,7 +374,7 @@ func (c Catalog) authorizedChoices() []backend.ProviderChoice {
 }
 
 func sameLaunchCatalog(current, launch Catalog) bool {
-	current.SettingsRevision = launch.SettingsRevision
+	current.SettingsRevision = ""
 	return reflect.DeepEqual(current, launch)
 }
 

@@ -1,0 +1,209 @@
+package providerconfig
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+)
+
+const (
+	ProtocolResponses = "responses"
+	ProtocolCodex     = "codex"
+)
+
+var (
+	hostProviderID = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
+	nativeModelID  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$`)
+	hexDigest      = regexp.MustCompile(`^[0-9a-f]{64}$`)
+)
+
+// LaunchModel is one finite model row authorized before a managed owner is
+// staged. Efforts retain their declared order.
+type LaunchModel struct {
+	ID      string
+	Efforts []string
+}
+
+// LaunchProfile joins a root-managed provider identity to its native profile
+// and exact private source. KeyFile is a reference, never credential content.
+type LaunchProfile struct {
+	HostProvider, Label, BaseURL, KeyFile string
+	Native                                ProfileID
+	EndpointSHA256, Protocol              string
+	Models                                []LaunchModel
+}
+
+// LaunchMenu is the finite selectable menu committed into one worker config.
+// AuthorityRevision covers the root declaration and installed provider catalog.
+type LaunchMenu struct {
+	AuthorityRevision string
+	Initial           Selection
+	Profiles          []LaunchProfile
+	Fallback          *SubscriptionFallback
+}
+
+func (m LaunchMenu) Clone() LaunchMenu {
+	copy := m
+	copy.Profiles = slices.Clone(m.Profiles)
+	for i := range copy.Profiles {
+		copy.Profiles[i].Models = slices.Clone(copy.Profiles[i].Models)
+		for j := range copy.Profiles[i].Models {
+			copy.Profiles[i].Models[j].Efforts = slices.Clone(copy.Profiles[i].Models[j].Efforts)
+		}
+	}
+	if m.Fallback != nil {
+		fallback := *m.Fallback
+		copy.Fallback = &fallback
+	}
+	return copy
+}
+
+func (m LaunchMenu) Validate() error {
+	if !hexDigest.MatchString(m.AuthorityRevision) || len(m.Profiles) < 1 || len(m.Profiles) > 2 ||
+		m.Profiles[0].Native != Gateway || len(m.Profiles) == 2 && m.Profiles[1].Native != Subscription {
+		return errors.New("invalid selectable provider menu")
+	}
+	seenProfiles := make(map[string]bool, len(m.Profiles))
+	for _, profile := range m.Profiles {
+		if !hostProviderID.MatchString(profile.HostProvider) || seenProfiles[profile.HostProvider] ||
+			!validINIValue(profile.Label, 128) || len(profile.Models) < 1 || len(profile.Models) > 32 {
+			return errors.New("invalid selectable provider profile")
+		}
+		seenProfiles[profile.HostProvider] = true
+		if !hexDigest.MatchString(profile.EndpointSHA256) || profile.EndpointSHA256 != digestText(profile.BaseURL) {
+			return errors.New("invalid selectable provider source")
+		}
+		switch profile.Native {
+		case Gateway:
+			base, err := gatewayBase(profile.BaseURL)
+			if err != nil || base != profile.BaseURL || profile.Protocol != ProtocolResponses || !filepath.IsAbs(profile.KeyFile) ||
+				filepath.Clean(profile.KeyFile) != profile.KeyFile || !validINIValue(profile.KeyFile, maxKeyPathBytes) {
+				return errors.New("invalid selectable gateway source")
+			}
+		case Subscription:
+			if profile.Protocol != ProtocolCodex || profile.BaseURL != subscriptionBase || profile.KeyFile != "" ||
+				profile.HostProvider != "openai" {
+				return errors.New("invalid selectable subscription source")
+			}
+		default:
+			return errors.New("invalid selectable native profile")
+		}
+		seenModels := make(map[string]bool, len(profile.Models))
+		for _, model := range profile.Models {
+			if !nativeModelID.MatchString(model.ID) || seenModels[model.ID] || len(model.Efforts) < 1 || len(model.Efforts) > 32 {
+				return errors.New("invalid selectable model row")
+			}
+			seenModels[model.ID] = true
+			for i, effort := range model.Efforts {
+				if !validINIValue(effort, maxEffortBytes) || strings.Contains(effort, "/") || slices.Contains(model.Efforts[:i], effort) {
+					return errors.New("invalid selectable effort row")
+				}
+			}
+		}
+	}
+	if !m.permits(m.Initial) || m.Fallback != nil &&
+		!m.permits(Selection{Profile: Subscription, Model: m.Fallback.Model}) {
+		return errors.New("invalid selectable initial or fallback selection")
+	}
+	return nil
+}
+
+func (m LaunchMenu) permits(selection Selection) bool {
+	for _, profile := range m.Profiles {
+		if profile.Native != selection.Profile {
+			continue
+		}
+		for _, model := range profile.Models {
+			if model.ID == selection.Model.ID && slices.Contains(model.Efforts, selection.Model.Effort) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+type selectionPrologue struct {
+	Schema            int                        `json:"schema"`
+	AuthorityRevision string                     `json:"authority_revision"`
+	Profiles          []selectionPrologueProfile `json:"profiles"`
+}
+
+type selectionPrologueProfile struct {
+	HostProvider, Label, Native, EndpointSHA256, Protocol string
+}
+
+// PrepareSelectable renders the complete finite menu into the same immutable
+// worker config as the initial selection. It performs no discovery or I/O.
+func PrepareSelectable(config Config, menu LaunchMenu) (Prepared, error) {
+	if err := menu.Validate(); err != nil || config.Primary != menu.Initial || config.Fallback != nil ||
+		!config.GatewayExactTokenCountOff {
+		return Prepared{}, errors.New("invalid selectable provider configuration")
+	}
+	gateway := menu.Profiles[0]
+	if gateway.BaseURL != strings.TrimRight(config.GatewayBaseURL, "/") || gateway.KeyFile != config.GatewayKeyFile {
+		return Prepared{}, errors.New("selectable gateway differs from initial configuration")
+	}
+
+	prologue := selectionPrologue{Schema: 1, AuthorityRevision: menu.AuthorityRevision,
+		Profiles: make([]selectionPrologueProfile, 0, len(menu.Profiles))}
+	for _, profile := range menu.Profiles {
+		prologue.Profiles = append(prologue.Profiles, selectionPrologueProfile{
+			HostProvider: profile.HostProvider, Label: profile.Label, Native: string(profile.Native),
+			EndpointSHA256: profile.EndpointSHA256, Protocol: profile.Protocol,
+		})
+	}
+	metadata, err := json.Marshal(prologue)
+	if err != nil {
+		return Prepared{}, err
+	}
+
+	var ini strings.Builder
+	fmt.Fprintf(&ini, "# dev-workspace-selection-v1 %s\n", hex.EncodeToString(metadata))
+	fmt.Fprintf(&ini, "[agent]\nprovider = %s\nmodel = %s\nreasoning_effort = %s\n",
+		menu.Initial.Profile, menu.Initial.Model.ID, menu.Initial.Model.Effort)
+	if menu.Fallback != nil {
+		fmt.Fprintf(&ini, "fallback_model = %s/\"%s\"/\"%s\"\n",
+			Subscription, menu.Fallback.Model.ID, menu.Fallback.Model.Effort)
+	}
+	for _, profile := range menu.Profiles {
+		fmt.Fprintf(&ini, "\n[provider %s]\n", profile.Native)
+		switch profile.Native {
+		case Gateway:
+			fmt.Fprintf(&ini, "auth = api_key\nbase_url = %s\napi_key = %s\n", profile.BaseURL, profile.KeyFile)
+		case Subscription:
+			fmt.Fprintf(&ini, "auth = chatgpt\nbase_url = %s\n", profile.BaseURL)
+			if menu.Fallback != nil && menu.Fallback.Daybreak {
+				ini.WriteString("fallback_daybreak = true\n")
+			}
+		}
+		ini.WriteString("exact_token_count = false\n")
+		for _, model := range profile.Models {
+			fmt.Fprintf(&ini, "\n[model-alias %s/%s]\nmodel = %s\n", profile.Native, model.ID, model.ID)
+			encoded, _ := json.Marshal(model.Efforts)
+			fmt.Fprintf(&ini, "\n[model-limit %s/%s]\nreasoning_efforts = %s\n", profile.Native, model.ID, encoded)
+		}
+	}
+	if ini.Len() > maxINIBytes {
+		return Prepared{}, errors.New("provider INI exceeds the native file size limit")
+	}
+	var profiles [2]ConfiguredProfile
+	for i, profile := range menu.Profiles {
+		auth := "api_key"
+		if profile.Native == Subscription {
+			auth = "chatgpt"
+		}
+		profiles[i] = ConfiguredProfile{ID: profile.Native, Auth: auth}
+	}
+	return Prepared{INI: []byte(ini.String()), Profiles: profiles}, nil
+}
+
+func digestText(value string) string {
+	digest := sha256.Sum256([]byte(value))
+	return hex.EncodeToString(digest[:])
+}

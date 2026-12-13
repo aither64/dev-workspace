@@ -29,6 +29,20 @@ let
       hostState
     ];
   new = cfg.new;
+  validSelectionMenu =
+    new.selectionMenu == null
+    || (
+      new.gatewayTurns != null
+      && lib.length new.selectionMenu.profiles >= 1
+      && lib.length new.selectionMenu.profiles <= 2
+      && (builtins.head new.selectionMenu.profiles).provider == new.gatewayProvider
+      && (lib.length new.selectionMenu.profiles == 1 || (builtins.elemAt new.selectionMenu.profiles 1).provider == "openai")
+      && lib.any (profile: profile.provider == new.selectionMenu.initial.provider) new.selectionMenu.profiles
+      && lib.all (
+        profile:
+        profile.models != [ ] && lib.all (model: model.efforts != [ ]) profile.models
+      ) new.selectionMenu.profiles
+    );
   validNew =
     builtins.match "[a-z0-9][a-z0-9-]{0,62}" new.workspaceName != null
     && lib.hasPrefix "/" new.workspaceRoot
@@ -80,6 +94,62 @@ in
                 for the matching workspace.
               '';
             };
+            selectionMenu = lib.mkOption {
+              type = lib.types.nullOr (
+                lib.types.submodule {
+                  options = {
+                    initial = lib.mkOption {
+                      type = lib.types.submodule {
+                        options = {
+                          provider = lib.mkOption { type = lib.types.str; };
+                          model = lib.mkOption { type = lib.types.str; };
+                          effort = lib.mkOption { type = lib.types.str; };
+                        };
+                      };
+                    };
+                    profiles = lib.mkOption {
+                      type = lib.types.listOf (
+                        lib.types.submodule {
+                          options = {
+                            provider = lib.mkOption { type = lib.types.str; };
+                            models = lib.mkOption {
+                              type = lib.types.listOf (
+                                lib.types.submodule {
+                                  options = {
+                                    model = lib.mkOption { type = lib.types.str; };
+                                    efforts = lib.mkOption { type = lib.types.listOf lib.types.str; };
+                                  };
+                                }
+                              );
+                            };
+                          };
+                        }
+                      );
+                    };
+                    fallback = lib.mkOption {
+                      default = null;
+                      type = lib.types.nullOr (
+                        lib.types.submodule {
+                          options = {
+                            model = lib.mkOption { type = lib.types.str; };
+                            effort = lib.mkOption { type = lib.types.str; };
+                            daybreak = lib.mkOption {
+                              type = lib.types.bool;
+                              default = false;
+                            };
+                          };
+                        }
+                      );
+                    };
+                  };
+                }
+              );
+              default = null;
+              description = ''
+                Optional finite provider, model and effort menu committed into a selectable
+                managed owner. Absence preserves the existing nonselectable launch bytes.
+              '';
+            };
           };
         }
       );
@@ -96,6 +166,10 @@ in
       {
         assertion = new == null || new.gatewayTurns == null || !new.gatewayTextV1;
         message = "Snajpagent new.gatewayTurns requires new.gatewayTextV1 to be false.";
+      }
+      {
+        assertion = new == null || validSelectionMenu;
+        message = "Snajpagent new.selectionMenu requires a finite gateway-first paired menu.";
       }
       {
         assertion = owner.uid != null && owner.uid > 0;
@@ -130,6 +204,19 @@ in
         }
         // lib.optionalAttrs (new.gatewayTurns == null && new.gatewayTextV1) { gateway_text_v1 = true; }
         // lib.optionalAttrs (new.gatewayTurns != null) { gateway_turns = new.gatewayTurns; }
+        // lib.optionalAttrs (new.selectionMenu != null) {
+          selection_menu = {
+            initial = new.selectionMenu.initial;
+            profiles = map (profile: {
+              inherit (profile) provider;
+              models = map (model: {
+                inherit (model) model efforts;
+              }) profile.models;
+            }) new.selectionMenu.profiles;
+          } // lib.optionalAttrs (new.selectionMenu.fallback != null) {
+            fallback = new.selectionMenu.fallback;
+          };
+        }
       );
     };
     systemd.tmpfiles.rules = [ "d ${hostState} 0700 root root -" ];
