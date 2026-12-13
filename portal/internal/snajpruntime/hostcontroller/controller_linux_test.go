@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"golang.org/x/sys/unix"
@@ -293,6 +294,98 @@ func TestInspectIsPassiveEvenWhenLaunchIsAbsent(t *testing.T) {
 	}
 	if _, err := os.Lstat(path); calls != 1 || !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("inspect was not passive: %d %v", calls, err)
+	}
+}
+
+func TestInspectCurrentUsesOneExactPassiveRequest(t *testing.T) {
+	c, d, path := testLayout(t)
+	_, request, err := c.descriptorBytes(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := invocation(request)
+	running := HostObservation{InvocationRef: ref, Outcome: Running, MainPID: 42}
+	stopped := HostObservation{InvocationRef: ref, Outcome: Stopped}
+	want := []string{"inspect-current", "--instance", ref.InstanceID, "--request", ref.RequestID,
+		"--digest", ref.Digest, "--boot-id", ref.BootID, "--invocation-id", ref.InvocationID}
+	for _, expected := range []HostObservation{running, stopped} {
+		calls := 0
+		c.run = func(ctx context.Context, helper string, args []string) ([]byte, int, error) {
+			calls++
+			deadline, ok := ctx.Deadline()
+			if helper != c.helper || !reflect.DeepEqual(args, want) ||
+				!ok || time.Until(deadline) <= 0 || time.Until(deadline) > HelperTimeout {
+				t.Fatalf("unexpected helper request: %s %v", helper, args)
+			}
+			return wire(t, expected), 0, nil
+		}
+		if got, err := c.InspectCurrent(t.Context(), ref); err != nil || got != expected {
+			t.Fatalf("inspect current: %v %v", got, err)
+		}
+		if _, err := os.Lstat(path); calls != 1 || !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("inspect current was not passive: %d %v", calls, err)
+		}
+	}
+
+	bad := ref
+	bad.ControlGroup = "/system.slice/other.service"
+	c.run = func(context.Context, string, []string) ([]byte, int, error) {
+		t.Fatal("invalid or cancelled inspection reached the helper")
+		return nil, 0, nil
+	}
+	if _, err := c.InspectCurrent(t.Context(), bad); !errors.Is(err, ErrIdentity) {
+		t.Fatalf("invalid cgroup reference: %v", err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := c.InspectCurrent(ctx, ref); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled inspection: %v", err)
+	}
+}
+
+func TestInspectCurrentRefusesUnprovedAndOlderHelperReplies(t *testing.T) {
+	c, _, _ := testLayout(t)
+	ref := invocation(RequestRef{instance, request, strings.Repeat("a", 64)})
+	stopped := HostObservation{InvocationRef: ref, Outcome: Stopped}
+	raw := wire(t, stopped)
+	inexact := stopped
+	inexact.InvocationID = strings.Repeat("2", 32)
+	noInvocation := InvocationRef{RequestRef: ref.RequestRef}
+	starting := HostObservation{InvocationRef: InvocationRef{RequestRef: ref.RequestRef, BootID: ref.BootID},
+		Outcome: Starting}
+	busy := HostObservation{InvocationRef: noInvocation, Outcome: Unknown, ErrorCode: "instance_busy"}
+	superseded := HostObservation{InvocationRef: noInvocation, Outcome: Rejected, ErrorCode: "noncurrent_request"}
+	for _, tc := range []struct {
+		name string
+		data []byte
+		exit int
+		want HostObservation
+	}{
+		{"older helper", []byte(`{"schema":1,"outcome":"rejected","error_code":"invalid_host_request"}`), 1, HostObservation{}},
+		{"starting", wire(t, starting), 0, starting},
+		{"busy", wire(t, busy), 0, busy},
+		{"superseded", wire(t, superseded), 1, superseded},
+		{"wrong boot", bytes.Replace(raw, []byte(ref.BootID), []byte(instance), 1), 0, HostObservation{}},
+		{"wrong invocation", wire(t, inexact), 0, HostObservation{}},
+		{"wrong digest", bytes.Replace(raw, []byte(ref.Digest), []byte(strings.Repeat("f", 64)), 1), 0, HostObservation{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			c.run = func(_ context.Context, _ string, args []string) ([]byte, int, error) {
+				calls++
+				if args[0] != "inspect-current" {
+					t.Fatalf("unexpected fallback verb: %v", args)
+				}
+				return tc.data, tc.exit, nil
+			}
+			got, err := c.InspectCurrent(t.Context(), ref)
+			if !errors.Is(err, ErrUnavailable) || calls != 1 {
+				t.Fatalf("accepted unproved inspection: calls %d, error %v", calls, err)
+			}
+			if got != tc.want {
+				t.Fatalf("unproved inspection result = %+v, want %+v", got, tc.want)
+			}
+		})
 	}
 }
 

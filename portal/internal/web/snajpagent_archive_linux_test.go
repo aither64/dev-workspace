@@ -1,0 +1,961 @@
+package web
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/aither64/codex-web/conversation/backend"
+	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
+	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/primaryselection"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlifecycle"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/stop"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
+	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
+	"github.com/aither64/dev-workspace/portal/internal/userstate"
+	"golang.org/x/sys/unix"
+)
+
+type archiveFixture struct {
+	*protectedHistoryFixture
+	request  sessionlifecycle.ArchiveRequest
+	access   snajpagentArchiveAccess
+	services snajpagentArchiveServices
+	admitted SnajpagentReceiptAdmission
+	lead     sessionlaunch.LeadCustody
+	state    sessionview.State
+	bound    history.Watermark
+	snapshot ownerlaunch.JournalSnapshot
+	stopped  ownerlaunch.StoppedJournalSnapshot
+	journal  string
+
+	withdrawArchive, withdrawRead                                                        context.CancelFunc
+	beforeInspect, beforePage, finalState                                                func()
+	readFailure                                                                          error
+	attached                                                                             bool
+	confirmations, admissions, validated, current, ready, detached, observations, closed int
+}
+
+func newArchiveFixture(t *testing.T) *archiveFixture {
+	t.Helper()
+	historyFixture := newProtectedHistoryFixtureWithCommitment(t, false, false, true, "fixture-gateway")
+	f := &archiveFixture{protectedHistoryFixture: historyFixture}
+	s, scope := f.server, f.audience.receipt
+	receipt, raw, err := s.readSnajpagentCreationReceipt(scope.Slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.admitted = SnajpagentReceiptAdmission{DeletionHistorySHA256: receipt.DeletionHistorySHA256,
+		ExpectedReceiptID: receipt.ReceiptID, ExpectedReceiptSHA256: planDigest(string(raw))}
+	f.access.read = func(ctx context.Context, selected SnajpagentReceiptScope) (SnajpagentReceiptAdmission, error) {
+		f.admissions++
+		if selected != scope {
+			t.Fatal("used another retained receipt scope")
+		}
+		return f.admitted, ctx.Err()
+	}
+	binding, err := (session.BackendBindingStore{Root: scope.UserStateRoot, Workspace: scope.Workspace}).LoadRetained(scope.Slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.lead, err = OpenSnajpagentReadyLead(t.Context(), scope, binding, f.access.read)
+	if err != nil {
+		t.Fatal(err)
+	}
+	facts, err := ReadSnajpagentReceipt(t.Context(), scope, f.access.read)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.request = sessionlifecycle.ArchiveRequest{OperationID: planDigest("confirmed archive"), Mode: "archived", Creation: facts.Creation}
+	f.access.target, err = (sessionlifecycle.Retained{Binding: binding, Descriptor: f.lead.Spec.Descriptor,
+		Invocation: f.lead.Running.InvocationRef}).Target()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.access.archiveLifetime, f.withdrawArchive = context.WithCancel(t.Context())
+	f.access.readLifetime, f.withdrawRead = context.WithCancel(t.Context())
+	t.Cleanup(f.withdrawArchive)
+	t.Cleanup(f.withdrawRead)
+	original, confirmed := f.access.target, f.request
+	f.access.confirm = func(ctx context.Context, request sessionlifecycle.ArchiveRequest, target sessionlifecycle.StopTarget, locks snajpagentArchiveLocks) error {
+		f.confirmations++
+		if request != confirmed || target != original || locks != f.access.locks {
+			return sessionlaunch.ErrHeld
+		}
+		return ctx.Err()
+	}
+	f.bound = history.Watermark{Sequence: f.initialSeq + 128, End: 4096, SHA256: planDigest("archive idle cut")}
+	f.state = sessionview.State{Sequence: f.bound.Sequence, End: f.bound.End, SHA256: f.bound.SHA256,
+		ManagedNewOffV1: true, Provider: "codex-lb", ActiveGoals: sessionview.ActiveGoals{
+			Owner:           sessionview.Identity{SessionID: f.lead.Owner.SessionID, InstanceID: f.lead.Owner.InstanceID},
+			GoalSetRevision: f.initialSeq,
+		}}
+	dotdir := filepath.Join(f.lead.Spec.InstanceDirectory, "members", "lead", "dotdir")
+	directory := filepath.Join(dotdir, "sessions", f.lead.Owner.SessionID)
+	if err := os.MkdirAll(directory, 0700); err != nil {
+		t.Fatal(err)
+	}
+	f.journal = filepath.Join(directory, "journal.bin")
+	if err := os.WriteFile(f.journal, make([]byte, f.bound.End), 0600); err != nil {
+		t.Fatal(err)
+	}
+	identity := func(path string) ownerlaunch.JournalFileID {
+		t.Helper()
+		var value unix.Stat_t
+		if err := unix.Lstat(path, &value); err != nil {
+			t.Fatal(err)
+		}
+		return ownerlaunch.JournalFileID{Device: value.Dev, Inode: value.Ino}
+	}
+	f.snapshot = ownerlaunch.JournalSnapshot{Dotdir: dotdir, Executable: filepath.Join(s.config.PackageRoot, "bin", "snajpagent"),
+		Owner: f.lead.Owner, Directory: identity(directory), Journal: identity(f.journal),
+		Sequence: f.bound.Sequence, End: f.bound.End, SHA256: f.bound.SHA256}
+	lock := filepath.Join(directory, "lock")
+	if err := os.WriteFile(lock, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	f.stopped = ownerlaunch.StoppedJournalSnapshot{JournalSnapshot: f.snapshot, Lock: identity(lock)}
+	var finalChecks int
+	f.services = snajpagentArchiveServices{
+		host: archiveFixtureHost{f: f, t: t}, hostRoot: f.config.SnajpagentHistory.HostStateRoot,
+		gateway: "fixture-gateway", storeVersion: 1,
+		detached: func(ctx context.Context, dotdir, executable string, owner ownerlaunch.Owner) error {
+			f.detached++
+			if f.detached == 2 {
+				finalChecks = f.confirmations
+			}
+			if dotdir != f.snapshot.Dotdir || executable != f.snapshot.Executable || owner != f.snapshot.Owner {
+				t.Fatal("detached checked another native owner")
+			}
+			if f.attached {
+				return sessionlaunch.ErrHeld
+			}
+			return ctx.Err()
+		},
+		open: func(ctx context.Context, pool *history.HelperPool, req snajpagentProtectedSourceRequest) (snajpagentPinnedHistory, error) {
+			f.opens.Add(1)
+			want := snajpagentProtectedSourceRequest{dotdir: f.snapshot.Dotdir, executable: f.snapshot.Executable,
+				cgroup: f.lead.Running.ControlGroup, owner: f.snapshot.Owner, ref: f.audience.handle.Conversation,
+				policyRevision: "protected-pairs-v1", initialID: f.initialID, initialSequence: f.initialSeq, paging: true}
+			if pool == nil || req != want {
+				t.Fatal("did not pin the original protected paging scope")
+			}
+			return snajpagentPinnedHistory{
+				bound: f.bound, snapshot: f.snapshot, close: func() { f.closed++ },
+				observe: func(ctx context.Context) (sessionview.State, error) {
+					f.observations++
+					if f.observations == 2 {
+						if f.detached != 2 || f.confirmations != finalChecks {
+							t.Fatal("final state was sampled before detach or after a waiting admission check")
+						}
+						if f.finalState != nil {
+							f.finalState()
+						}
+					}
+					return f.state, ctx.Err()
+				},
+				source: protectedHistorySourceFunc(func(ctx context.Context, req history.PageRequest) (history.NativePage, error) {
+					f.reads.Add(1)
+					if req.Target != want.ref || req.Watermark != f.bound || req.Before != f.bound.Sequence+1 {
+						t.Fatal("did not read one exact Newest")
+					}
+					if f.beforePage != nil {
+						f.beforePage()
+					}
+					if f.readFailure != nil {
+						return history.NativePage{}, f.readFailure
+					}
+					return history.NativePage{Target: req.Target, Watermark: req.Watermark, Rows: []history.Row{
+						{ID: "original-input", Role: "user", Text: "[masked]"},
+						{ID: "reply", Role: "assistant", Text: "[masked]"},
+					}}, ctx.Err()
+				}),
+			}, ctx.Err()
+		},
+		snapshot: func(ctx context.Context, snapshot ownerlaunch.JournalSnapshot, group string) (ownerlaunch.StoppedJournalSnapshot, error) {
+			if snapshot != f.snapshot || group != f.lead.Running.ControlGroup {
+				t.Fatal("captured another stopped journal source")
+			}
+			return f.stopped, ctx.Err()
+		},
+	}
+	if err := provisionSnajpagentArchiveFixture(t.Context(), s); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+func provisionSnajpagentArchiveFixture(ctx context.Context, s *Server) (err error) {
+	config := s.config
+	transition, release, err := s.acquireTransitionContext(ctx, unix.LOCK_EX)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if err := os.MkdirAll(filepath.Dir(inputdelivery.ManagedProvisionPath(config.UserStateRoot, config.Workspace)), 0700); err != nil {
+		return err
+	}
+	scope := inputdelivery.ManagedProvisionScope{
+		WorkspaceName: config.WorkspaceName, Workspace: config.Workspace, StoreVersion: 1,
+	}
+	store, err := inputdelivery.ProvisionManaged(ctx, config.UserStateRoot, scope,
+		func(ctx context.Context, run func() error) error {
+			if err := s.requireRegisteredWorkspace(ctx, transition); err != nil {
+				return err
+			}
+			return run()
+		}, func(ctx context.Context, current inputdelivery.ManagedProvisionScope) error {
+			if current != scope {
+				return sessionlaunch.ErrHeld
+			}
+			return ctx.Err()
+		})
+	if err != nil {
+		return err
+	}
+	return store.Close(context.WithoutCancel(ctx))
+}
+
+type archiveFixtureHost struct {
+	f *archiveFixture
+	t *testing.T
+}
+
+func (p archiveFixtureHost) ValidateRequest(d supervisor.Descriptor, ref hostcontroller.RequestRef) error {
+	f := p.f
+	f.validated++
+	f.checkStoreClosed(p.t)
+	if d != f.lead.Spec.Descriptor || ref != f.lead.Host {
+		return sessionlaunch.ErrHeld
+	}
+	return f.host.ValidateRequest(d, ref)
+}
+
+func (p archiveFixtureHost) InspectCurrent(ctx context.Context, ref hostcontroller.InvocationRef) (hostcontroller.HostObservation, error) {
+	f := p.f
+	f.current++
+	if ref != f.lead.Running.InvocationRef {
+		return hostcontroller.HostObservation{}, sessionlaunch.ErrHeld
+	}
+	if f.beforeInspect != nil {
+		f.beforeInspect()
+	}
+	return f.host.Inspect(ctx, ref.RequestRef)
+}
+
+func (p archiveFixtureHost) ObserveReady(ctx context.Context, d supervisor.Descriptor, fresh hostcontroller.HostObservation,
+	socket string, uid uint32,
+) (supervisor.Observation, error) {
+	f := p.f
+	f.ready++
+	if socket != filepath.Join(f.lead.Spec.InstanceDirectory, "control.sock") || uid != f.lead.Spec.WorkspaceUID {
+		return supervisor.Observation{}, sessionlaunch.ErrHeld
+	}
+	return f.host.ObserveReady(ctx, d, fresh, socket, uid)
+}
+
+func (p archiveFixtureHost) ExchangeWorker(ctx context.Context, fresh hostcontroller.HostObservation, ready supervisor.Observation,
+	uid uint32, op supervisor.WorkerOperation, ref supervisor.WorkerRequestRef,
+) (supervisor.WorkerWireReply, error) {
+	return p.f.host.ExchangeWorker(ctx, fresh, ready, uid, op, ref)
+}
+
+func (f *archiveFixture) checkStoreClosed(t *testing.T) {
+	t.Helper()
+	scope := f.audience.receipt
+	path := inputdelivery.ManagedPath(scope.UserStateRoot, scope.Workspace)
+	fds, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fd := range fds {
+		target, _ := os.Readlink(filepath.Join("/proc/self/fd", fd.Name()))
+		if target == path || strings.HasPrefix(target, path+"-") {
+			t.Fatal("native sample began with a borrowed store handle open")
+		}
+	}
+}
+
+func (f *archiveFixture) lock(t *testing.T) {
+	t.Helper()
+	ctx, s := t.Context(), f.server
+	transition, unlock, err := s.acquireTransitionContext(ctx, unix.LOCK_SH)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(unlock)
+	borrow := func(lock *session.RuntimeLock, err error) *os.File {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = lock.Close() })
+		file, err := lock.DuplicateForChild()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = file.Close() })
+		return file
+	}
+	scope := f.audience.receipt
+	f.access.locks = snajpagentArchiveLocks{transition: transition,
+		creation: borrow(session.LockCreation(s.config.AuthorityDir, scope.Slug)),
+		runtime:  borrow(session.LockRuntimeExclusive(s.config.AuthorityDir, scope.Slug))}
+}
+
+func (f *archiveFixture) runtimeLockName(suffix string) string {
+	return filepath.Join(f.server.config.AuthorityDir, f.audience.receipt.Slug+suffix)
+}
+
+func tryArchiveLock(t *testing.T, path string, mode int, blocked bool) {
+	t.Helper()
+	file, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	err = unix.Flock(int(file.Fd()), mode|unix.LOCK_NB)
+	if blocked && !errors.Is(err, unix.EWOULDBLOCK) || !blocked && err != nil {
+		t.Fatalf("unexpected lock contention at %s: %v", filepath.Base(path), err)
+	}
+}
+
+func (f *archiveFixture) preflight(t *testing.T) error {
+	t.Helper()
+	_, err := f.server.preflightSnajpagentArchive(t.Context(), f.request, f.access, f.services)
+	return err
+}
+
+func (f *archiveFixture) direct(t *testing.T, count int, change func(int, *inputdelivery.ManagedAttempt, *sessionview.DirectReceipt)) {
+	t.Helper()
+	ctx, scope := t.Context(), f.audience.receipt
+	store, err := inputdelivery.OpenProvisionedManaged(ctx, scope.UserStateRoot,
+		inputdelivery.ManagedProvisionScope{WorkspaceName: scope.WorkspaceName, Workspace: scope.Workspace},
+		func(_ context.Context, run func() error) error { return run() })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := store.Close(context.WithoutCancel(ctx)); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	for i := range count {
+		ref := f.audience.handle.Conversation
+		browser := fmt.Sprintf("00000000-0000-4000-8000-%012x", i+1)
+		id := fmt.Sprintf("%032x", i+10)
+		frontier := sessionview.DirectWatermark{Sequence: f.initialSeq + uint64(i+1), End: 512, SHA256: planDigest(browser)}
+		intent := snajpagentDirectIntent{Recipient: ref, BrowserID: browser, Text: "fixture direct text",
+			Selection: planDigest("fixture selection"), Frontier: frontier}
+		key := inputdelivery.ManagedKey{Kind: inputdelivery.ManagedDirect, Session: ref.Session,
+			Member: ref.Member, Conversation: ref.Incarnation, ExternalID: browser}
+		delivery := snajpagentDirectDelivery{intent: intent, key: key, admission: f.admitted,
+			access: snajpagentDirectAccess{Owner: f.lead.Owner}}
+		row := delivery.reservation(id, directFixtureGeneration)
+		owner := sessionview.Identity{SessionID: f.lead.Owner.SessionID, InstanceID: f.lead.Owner.InstanceID}
+		request, err := sessionview.NewDirectRequest(owner, id, directFixtureGeneration, frontier, intent.Text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		receipt := sessionview.DirectReceipt{Request: request, Scoped: true, Status: sessionview.Committed,
+			Sequence: frontier.Sequence + 1, Event: "input_received"}
+		if change != nil {
+			change(i, &row, &receipt)
+		}
+		save := func(previous *inputdelivery.ManagedAttempt, next inputdelivery.ManagedAttempt) {
+			t.Helper()
+			if ok, err := store.CAS(ctx, previous, next, func(context.Context, inputdelivery.ManagedAttempt) error { return nil }); !ok || err != nil {
+				t.Fatalf("seed direct row %d: %v, %v", i, ok, err)
+			}
+		}
+		retired := row.Retired
+		row.Retired = false
+		save(nil, row)
+		if receipt.Status == "" {
+			continue
+		}
+		issued := row
+		issued.InputIssued = true
+		save(&row, issued)
+		proof, err := snajpagentDirectProof(receipt, receipt.Request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		terminal := issued
+		terminal.InputProof = proof
+		save(&issued, terminal)
+		if retired {
+			next := terminal
+			next.Retired = true
+			save(&terminal, next)
+		}
+	}
+}
+
+func (f *archiveFixture) writeStop(t *testing.T, outcome stop.TerminalKind, mutate func(*stop.Intent)) {
+	t.Helper()
+	final := stop.Bound(f.bound)
+	before := stop.Bound{Sequence: final.Sequence - 3, End: final.End - 48, SHA256: planDigest("before stop")}
+	owner := f.state.ActiveGoals.Owner
+	target := stop.Target{Execution: f.audience.handle, OriginalRoot: owner.SessionID, BindingRevision: 3, Owner: f.lead.Owner}
+	turn := strings.Repeat("a", 32)
+	intent := stop.Intent{
+		Schema: 1, Target: target, OperationID: strings.Repeat("b", 32), PauseID: strings.Repeat("c", 32), CancelID: strings.Repeat("d", 32),
+		Initial: before, FinalIdle: final,
+		Goals:    sessionview.ActiveGoals{Owner: owner, TurnID: turn, GoalSetRevision: f.state.ActiveGoals.GoalSetRevision},
+		Terminal: stop.Terminal{TurnID: turn, Kind: outcome, Sequence: before.Sequence + 2, Through: final},
+	}
+	intent.Pause = stop.PauseStage{Stage: stop.Resolved, Receipt: sessionview.GoalPauseReceipt{
+		Request: sessionview.GoalPauseRequest{Owner: owner, RequestID: intent.PauseID, TurnID: turn, GoalSetRevision: intent.Goals.GoalSetRevision},
+		Status:  sessionview.Noop, Watermark: before, GoalSetRevision: intent.Goals.GoalSetRevision}}
+	intent.Cancel = stop.CancelStage{From: before, Stage: stop.Resolved, Receipt: sessionview.TurnReceipt{
+		Request:   sessionview.TurnRequest{Owner: owner, RequestID: intent.CancelID, TurnID: turn},
+		Operation: sessionview.TurnCancel,
+		Receipt: sessionview.Receipt{RequestID: intent.CancelID, Status: sessionview.Committed,
+			Sequence: before.Sequence + 1, Event: "turn_cancel_requested"}}}
+	if outcome == stop.TurnInterrupted {
+		intent.Terminal.Origin, intent.Terminal.Reason = "user", "cancelled"
+	}
+	if mutate != nil {
+		mutate(&intent)
+	}
+	store := stop.Store{Root: f.audience.receipt.UserStateRoot}
+	ref := f.audience.handle.Conversation
+	dir, err := store.RetainedDirectory(ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(intent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, planDigest(ref.Session.Incarnation+"/"+ref.Incarnation)+".json"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.Load(ref); err != nil || got != intent {
+		t.Fatalf("invalid Stop fixture: %v", err)
+	}
+}
+
+func TestSnajpagentArchivePreflightOneBoundedSample(t *testing.T) {
+	var single [8]int
+	for _, count := range []int{0, 1, 48} {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			f := newArchiveFixture(t)
+			f.direct(t, count, func(i int, _ *inputdelivery.ManagedAttempt, receipt *sessionview.DirectReceipt) {
+				if i%2 == 1 {
+					receipt.Status, receipt.Sequence, receipt.Event = sessionview.Rejected, 0, ""
+				}
+			})
+			f.lock(t)
+			scope := f.audience.receipt
+			roster := userstate.WorkspaceDirectory(scope.UserStateRoot, "codex-teams", scope.Workspace)
+			operation := filepath.Join(roster, scope.Slug+".operation.lock")
+			ref := f.audience.handle.Conversation
+			lead := filepath.Join(roster, scope.Slug+".conversation-"+planDigest(ref.Session.Incarnation+"/"+ref.Incarnation)+".lock")
+			f.beforePage = func() {
+				tryArchiveLock(t, operation, unix.LOCK_SH, false)
+				tryArchiveLock(t, operation, unix.LOCK_EX, true)
+				tryArchiveLock(t, lead, unix.LOCK_SH, true)
+			}
+			sample, err := f.server.preflightSnajpagentArchive(t.Context(), f.request, f.access, f.services)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if sample.Target != f.access.target || sample.Owner != f.lead.Owner || sample.Journal != f.stopped ||
+				sample.LeadIncarnation != f.lead.Spec.LeadIncarnation ||
+				sample.InitialRequestID != f.initialID || sample.InitialSequence != f.initialSeq ||
+				sample.ReceiptID != f.admitted.ExpectedReceiptID || sample.ReceiptSHA256 != f.admitted.ExpectedReceiptSHA256 ||
+				!messageDigestPattern.MatchString(sample.ReadySHA256) || sample.ControlGroup != f.lead.Running.ControlGroup {
+				t.Fatalf("archive sample differs from proved cut: %+v", sample)
+			}
+			native := [8]int{f.validated, f.current, f.ready, int(f.host.inspections.Load()), f.detached,
+				int(f.opens.Load()), int(f.reads.Load()), f.observations}
+			if native != [8]int{2, 2, 2, 2, 2, 1, 1, 2} || f.closed != 1 {
+				t.Fatalf("unexpected native cost: %v, pin closes %d", native, f.closed)
+			}
+			cost := [8]int{f.confirmations, f.admissions, f.validated, f.current, f.ready, f.detached,
+				int(f.reads.Load()), f.observations}
+			if count == 0 {
+				single = cost
+			} else if cost != single {
+				t.Fatalf("cost changed with %d attempts: %v versus %v", count, cost, single)
+			}
+			t.Logf("%d rows: %d parent confirmations, %d retained read checks, native calls %v", count,
+				f.confirmations, f.admissions, native)
+			if !archiveJournalAtEOF(f.snapshot) {
+				t.Fatal("sampling changed the fixture journal")
+			}
+			tryArchiveLock(t, operation, unix.LOCK_EX, false)
+			tryArchiveLock(t, lead, unix.LOCK_EX, false)
+			tryArchiveLock(t, f.server.config.TransitionLock, unix.LOCK_SH, false)
+			tryArchiveLock(t, f.server.config.TransitionLock, unix.LOCK_EX, true)
+			tryArchiveLock(t, f.runtimeLockName(".creation.lock"), unix.LOCK_SH, true)
+			tryArchiveLock(t, f.runtimeLockName(".lock"), unix.LOCK_SH, true)
+		})
+	}
+}
+
+func TestSnajpagentArchivedHistoryJoinsTerminalStoppedProof(t *testing.T) {
+	f := newArchiveFixture(t)
+	scope := f.audience.receipt
+	operation := f.request.OperationID
+	finalizedAt := "2026-12-13T12:00:00Z"
+	work := filepath.Join(scope.Workspace, "work", scope.Slug)
+	archive := filepath.Join(scope.Workspace, "archive", scope.Slug)
+	if err := os.MkdirAll(filepath.Dir(archive), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(work, archive); err != nil {
+		t.Fatal(err)
+	}
+	manifest := filepath.Join(archive, session.ManifestName)
+	data, err := os.ReadFile(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data = append(data, []byte("archive_operation_id: "+operation+"\nfinalized_at: '"+finalizedAt+"'\n")...)
+	if err := os.WriteFile(manifest, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	state := filepath.Join(archive, "state.md")
+	data, err = os.ReadFile(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(state, []byte(strings.Replace(string(data), "lifecycle: active", "lifecycle: archived", 1)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	request := sessionview.PrepareShutdownRequest{
+		Owner:     sessionview.Identity{SessionID: f.lead.Owner.SessionID, InstanceID: f.lead.Owner.InstanceID},
+		RequestID: strings.Repeat("8", 32), Generation: 7,
+		Watermark: sessionview.DirectWatermark{Sequence: f.stopped.Sequence, End: f.stopped.End, SHA256: f.stopped.SHA256},
+	}
+	receipt := sessionview.PrepareShutdownReceipt{Request: request, Status: sessionview.Prepared, Scoped: true,
+		Proof: sessionview.PrepareShutdownProof{Watermark: request.Watermark, DirectCovered: true,
+			InitialSequence: f.initialSeq, InitialRequestID: f.initialID}}
+	record := SnajpagentArchiveRecord{Schema: 1, Phase: "drained", OperationID: operation,
+		Sample: SnajpagentArchiveSample{Target: f.access.target, Owner: f.lead.Owner,
+			LeadIncarnation: f.lead.Spec.LeadIncarnation, ReadySHA256: planDigest("ready"),
+			InitialRequestID: f.initialID, InitialSequence: f.initialSeq,
+			ReceiptID: f.admitted.ExpectedReceiptID, ReceiptSHA256: f.admitted.ExpectedReceiptSHA256,
+			Socket:       filepath.Join(f.lead.Spec.InstanceDirectory, "control.sock"),
+			ControlGroup: f.lead.Running.ControlGroup, Journal: f.stopped},
+		Request: request, Receipt: &receipt, Drained: &f.access.target}
+	if !record.Valid(operation, scope.Workspace, scope.Slug) {
+		t.Fatal("terminal fixture record is invalid")
+	}
+	recovery := filepath.Join(userstate.WorkspaceDirectory(scope.UserStateRoot, "archived-worktrees", scope.Workspace), scope.Slug, operation)
+	if err := os.MkdirAll(recovery, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	document := map[string]any{"schema": 6, "workspace": scope.Workspace, "slug": scope.Slug,
+		"operation_id": operation, "phase": "archived", "mode": "archived", "proven_heads": map[string]string{},
+		"finalized_at": finalizedAt, "retained_thread_id": nil, "target_tracking_sha256": planDigest("tracking"),
+		"snajpagent": record}
+	data, err = json.Marshal(document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(recovery, "lifecycle.json"), append(data, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	archived, err := f.server.openSnajpagentArchivedHistory(t.Context(), scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !archived.audience.archived || archived.audience.lookupSend || !reflect.DeepEqual(archived.record, record) ||
+		archived.audience.handle != f.audience.handle || archived.tracking.ArchiveOperationID != operation {
+		t.Fatalf("archived audience = %+v", archived)
+	}
+	grant := f.server.snajpagentHistory.replaceHistoryGrant(&archived.audience)
+	if grant == nil {
+		t.Fatal("archived grant unavailable")
+	}
+	id := backend.Identity{BackendID: string(snajpagentNewBackend), ScopeKey: grant.scope,
+		ConversationID: f.lead.Owner.SessionID, Directory: work, Generation: f.lead.Owner.InstanceID}
+	admission := history.StoppedProtectedAdmission{Conversation: archived.audience.handle.Conversation, Identity: id,
+		Journal: f.stopped, PolicyRevision: grant.policyRevision,
+		InitialSequence: f.initialSeq, InitialID: f.initialID}
+	reader, err := grant.helpers.OpenStoppedProtectedReader(t.Context(), admission, f.server.snajpagentHistory.key,
+		func(ctx context.Context, supplied history.StoppedProtectedAdmission) error {
+			if supplied != admission {
+				return history.ErrSourceLost
+			}
+			return archived.recheck(ctx)
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reader.Recheck(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	reader.Close()
+	archived.release()
+
+	f.config.SnajpagentHistory.protected.paging = true
+	f.openMounted(t, func(ctx context.Context) error { return ctx.Err() }, func(ctx context.Context) error { return ctx.Err() })
+	if token := f.mountedLanding(t); token == "" || f.grant == nil || !f.grant.audience.archived || f.grant.audience.lookupSend {
+		t.Fatal("archived landing did not install a read-only stopped grant")
+	}
+
+	data = bytes.Replace(data, []byte(`"phase":"archived"`), []byte(`"phase":"prepared"`), 1)
+	if err := os.WriteFile(filepath.Join(recovery, "lifecycle.json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	denied := f.mountedRequest(t, "/"+scope.Slug+"/", "", nil)
+	if denied.Code != http.StatusConflict {
+		t.Fatalf("changed terminal copy retained cold read authority: %d %s", denied.Code, denied.Body)
+	}
+}
+
+func TestSnajpagentArchivePreflightStopAndLateRow(t *testing.T) {
+	for _, outcome := range []stop.TerminalKind{stop.TurnCompletedSilent, stop.TurnInterrupted} {
+		t.Run(string(outcome), func(t *testing.T) {
+			f := newArchiveFixture(t)
+			f.writeStop(t, outcome, nil)
+			f.lock(t)
+			if err := f.preflight(t); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	tests := []struct {
+		name  string
+		setup func(*testing.T, *archiveFixture)
+	}{
+		{name: "unknown last row", setup: func(t *testing.T, f *archiveFixture) {
+			f.direct(t, 12, func(i int, _ *inputdelivery.ManagedAttempt, r *sessionview.DirectReceipt) {
+				if i == 11 {
+					r.Status, r.Sequence, r.Event = sessionview.Unknown, 0, ""
+				}
+			})
+		}},
+		{name: "unissued direct row", setup: func(t *testing.T, f *archiveFixture) {
+			f.direct(t, 1, func(_ int, _ *inputdelivery.ManagedAttempt, r *sessionview.DirectReceipt) {
+				r.Status = ""
+			})
+		}},
+		{name: "retired direct row", setup: func(t *testing.T, f *archiveFixture) {
+			f.direct(t, 1, func(_ int, row *inputdelivery.ManagedAttempt, _ *sessionview.DirectReceipt) {
+				row.Retired = true
+			})
+		}},
+		{name: "retained unsettled Stop with final idle", setup: func(t *testing.T, f *archiveFixture) {
+			f.writeStop(t, stop.TurnCompleted, func(i *stop.Intent) {
+				i.Cancel.Stage, i.Cancel.Problem, i.Cancel.Receipt = stop.Issued, stop.ReceiptUnknown, sessionview.TurnReceipt{}
+			})
+		}},
+		{name: "Stop claim collision", setup: func(t *testing.T, f *archiveFixture) {
+			f.writeStop(t, stop.TurnCompleted, nil)
+			f.direct(t, 1, func(_ int, row *inputdelivery.ManagedAttempt, r *sessionview.DirectReceipt) {
+				row.Claim.RequestID = strings.Repeat("c", 32)
+				r.Request.RequestID = row.Claim.RequestID
+			})
+		}},
+		{name: "Stop cancel claim collision", setup: func(t *testing.T, f *archiveFixture) {
+			f.writeStop(t, stop.TurnCompleted, nil)
+			f.direct(t, 1, func(_ int, row *inputdelivery.ManagedAttempt, r *sessionview.DirectReceipt) {
+				row.Claim.RequestID = strings.Repeat("d", 32)
+				r.Request.RequestID = row.Claim.RequestID
+			})
+		}},
+		{name: "New claim collision", setup: func(t *testing.T, f *archiveFixture) {
+			f.direct(t, 1, func(_ int, row *inputdelivery.ManagedAttempt, r *sessionview.DirectReceipt) {
+				row.Claim.RequestID = f.initialID
+				r.Request.RequestID = row.Claim.RequestID
+			})
+		}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			f := newArchiveFixture(t)
+			test.setup(t, f)
+			f.lock(t)
+			if err := f.preflight(t); !errors.Is(err, sessionlaunch.ErrHeld) ||
+				f.validated != 0 || f.current != 0 || f.detached != 0 || f.opens.Load() != 0 {
+				t.Fatalf("failed retained scan reached native work: %v", err)
+			}
+			f.checkStoreClosed(t)
+		})
+	}
+}
+
+func TestSnajpagentArchivePreflightRefusesChangedObservation(t *testing.T) {
+	tests := []struct {
+		name  string
+		setup func(*testing.T, *archiveFixture)
+		pages int32
+	}{
+		{name: "CLI attached", setup: func(_ *testing.T, f *archiveFixture) { f.attached = true }},
+		{name: "CLI attached after page", pages: 1, setup: func(_ *testing.T, f *archiveFixture) {
+			f.beforePage = func() { f.attached = true }
+		}},
+		{name: "gateway off marker missing", setup: func(_ *testing.T, f *archiveFixture) { f.state.ManagedNewOffV1 = false }},
+		{name: "unpaused goal", setup: func(_ *testing.T, f *archiveFixture) { f.state.ActiveGoals.ActiveGoalCount = 1 }},
+		{name: "Stop goal revision changed", setup: func(t *testing.T, f *archiveFixture) {
+			f.writeStop(t, stop.TurnInterrupted, nil)
+			f.state.ActiveGoals.GoalSetRevision++
+		}},
+		{name: "Stop idle advanced", setup: func(t *testing.T, f *archiveFixture) {
+			f.writeStop(t, stop.TurnCompleted, nil)
+			f.bound.Sequence++
+			f.state.Sequence++
+			f.snapshot.Sequence++
+		}},
+		{name: "committed input outside watermark", setup: func(t *testing.T, f *archiveFixture) {
+			f.direct(t, 3, nil)
+			f.bound.Sequence = f.initialSeq + 3
+			f.state.Sequence, f.snapshot.Sequence = f.bound.Sequence, f.bound.Sequence
+		}},
+		{name: "protected progress", pages: 1, setup: func(_ *testing.T, f *archiveFixture) { f.readFailure = history.ErrHelperUnavailable }},
+		{name: "missing protection", pages: 1, setup: func(_ *testing.T, f *archiveFixture) { f.readFailure = history.ErrProtectedCoverage }},
+		{name: "worker successor", setup: func(_ *testing.T, f *archiveFixture) { f.host.replaced.Store(true) }},
+		{name: "owner state advances after page", pages: 1, setup: func(_ *testing.T, f *archiveFixture) {
+			f.finalState = func() { f.state.Sequence++ }
+		}},
+		{name: "extra bytes at unchanged watermark", pages: 1, setup: func(t *testing.T, f *archiveFixture) {
+			f.finalState = func() {
+				if err := os.Truncate(f.journal, int64(f.bound.End+1)); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}},
+		{name: "named journal changed", pages: 1, setup: func(t *testing.T, f *archiveFixture) {
+			f.finalState = func() {
+				displaceArchiveFile(t, f.journal, make([]byte, f.bound.End))
+			}
+		}},
+		{name: "withdraw after exact state", pages: 1, setup: func(_ *testing.T, f *archiveFixture) { f.finalState = f.withdrawArchive }},
+		{name: "withdraw after host inspection", setup: func(_ *testing.T, f *archiveFixture) { f.beforeInspect = f.withdrawRead }},
+		{name: "runtime lock displaced after page", pages: 1, setup: func(t *testing.T, f *archiveFixture) {
+			f.beforePage = func() { displaceArchiveFile(t, f.runtimeLockName(".lock"), nil) }
+		}},
+		{name: "creation lock displaced after page", pages: 1, setup: func(t *testing.T, f *archiveFixture) {
+			f.beforePage = func() { displaceArchiveFile(t, f.runtimeLockName(".creation.lock"), nil) }
+		}},
+		{name: "transition lock displaced after page", pages: 1, setup: func(t *testing.T, f *archiveFixture) {
+			f.beforePage = func() { displaceArchiveFile(t, f.access.locks.transition.Name(), nil) }
+		}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			f := newArchiveFixture(t)
+			test.setup(t, f)
+			f.lock(t)
+			if err := f.preflight(t); !errors.Is(err, sessionlaunch.ErrHeld) || f.reads.Load() != test.pages || int(f.opens.Load()) != f.closed {
+				t.Fatalf("unproved result: %v, pages %d, opens %d, closes %d", err, f.reads.Load(), f.opens.Load(), f.closed)
+			}
+			if strings.Contains(test.name, "lock displaced") && f.current != 1 {
+				t.Fatal("late lock displacement reached a second owner check")
+			}
+			if test.name == "withdraw after host inspection" && (f.ready != 0 || f.host.inspections.Load() != 0) {
+				t.Fatal("owner work continued after read withdrawal")
+			}
+			f.checkStoreClosed(t)
+		})
+	}
+}
+
+func displaceArchiveFile(t *testing.T, path string, body []byte) {
+	t.Helper()
+	if err := os.Rename(path, path+".displaced"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, body, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSnajpagentArchivePreflightHoldsCompetingEvidence(t *testing.T) {
+	for _, name := range []string{"archive journal", "orphan sidecar", "Team", "provider", "receipt changed"} {
+		t.Run(name, func(t *testing.T) {
+			f := newArchiveFixture(t)
+			scope := f.audience.receipt
+			lifecycle := filepath.Join(scope.Workspace, "worktrees", ".locks", scope.Slug)
+			var path string
+			switch name {
+			case "archive journal":
+				path = lifecycle + ".archive.json"
+			case "orphan sidecar":
+				path = lifecycle + ".services-cleanup.json"
+			case "Team":
+				path = filepath.Join(userstate.WorkspaceDirectory(scope.UserStateRoot, "codex-teams", scope.Workspace), scope.Slug+".json")
+			case "provider":
+				path = filepath.Join((primaryselection.Store{Root: scope.UserStateRoot}).RetainedDirectory(scope.Workspace), "selection.json")
+			case "receipt changed":
+				f.admitted.ExpectedReceiptSHA256 = planDigest("another receipt")
+			}
+			if path != "" {
+				if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte("{}"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.lock(t)
+			if err := f.preflight(t); !errors.Is(err, sessionlaunch.ErrHeld) ||
+				f.current != 0 || f.detached != 0 || f.opens.Load() != 0 {
+				t.Fatalf("competing evidence reached native I/O: %v", err)
+			}
+			if path != "" {
+				bytes, err := os.ReadFile(path)
+				if err != nil || string(bytes) != "{}" {
+					t.Fatal("preflight changed competing evidence")
+				}
+			}
+		})
+	}
+}
+
+func TestSnajpagentArchivePreflightHoldsLossDuringRelease(t *testing.T) {
+	tests := []struct {
+		name      string
+		afterTeam bool
+		lose      func(*testing.T, *archiveFixture)
+	}{
+		{name: "archive withdrawn", lose: func(_ *testing.T, f *archiveFixture) { f.withdrawArchive() }},
+		{name: "retained read withdrawn", afterTeam: true, lose: func(_ *testing.T, f *archiveFixture) { f.withdrawRead() }},
+		{name: "transition displaced", lose: func(t *testing.T, f *archiveFixture) {
+			displaceArchiveFile(t, f.server.config.TransitionLock, nil)
+		}},
+		{name: "creation displaced", afterTeam: true, lose: func(t *testing.T, f *archiveFixture) {
+			displaceArchiveFile(t, f.runtimeLockName(".creation.lock"), nil)
+		}},
+		{name: "runtime displaced", lose: func(t *testing.T, f *archiveFixture) {
+			displaceArchiveFile(t, f.runtimeLockName(".lock"), nil)
+		}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			f := newArchiveFixture(t)
+			f.lock(t)
+			ctx := t.Context()
+			ref := f.audience.handle.Conversation
+			teams, err := teamruntime.NewStore(f.audience.receipt.UserStateRoot, ref.Session.Workspace)
+			if err != nil {
+				t.Fatal(err)
+			}
+			team, err := teams.LockOperationShared(ctx, ref.Session.Slug)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lead, err := teams.LockConversation(ctx, ref.Session.Slug, ref.Session.Incarnation+"/"+ref.Incarnation)
+			if err != nil {
+				team()
+				t.Fatal(err)
+			}
+			count := 0
+			release := func() {
+				count++
+				lead()
+				if !test.afterTeam {
+					test.lose(t, f)
+				}
+				team()
+				if test.afterTeam {
+					test.lose(t, f)
+				}
+			}
+			current := func() bool {
+				return f.server.archiveLocksCurrent(ref.Session.Slug, f.access.locks) && f.access.current(ctx)
+			}
+			if !current() {
+				t.Fatal("fixture did not start with live authority")
+			}
+			result := finishSnajpagentArchive(release, current, nil)
+			if !errors.Is(result, sessionlaunch.ErrHeld) || count != 1 {
+				t.Fatalf("release-time loss returned %v with %d releases", result, count)
+			}
+			scope := f.audience.receipt
+			roster := userstate.WorkspaceDirectory(scope.UserStateRoot, "codex-teams", scope.Workspace)
+			tryArchiveLock(t, filepath.Join(roster, scope.Slug+".operation.lock"), unix.LOCK_EX, false)
+			tryArchiveLock(t, filepath.Join(roster, scope.Slug+".conversation-"+planDigest(ref.Session.Incarnation+"/"+ref.Incarnation)+".lock"), unix.LOCK_EX, false)
+		})
+	}
+}
+
+func TestSnajpagentArchivePreflightReleasesHeldSampleOnce(t *testing.T) {
+	releases, checks := 0, 0
+	result := finishSnajpagentArchive(func() { releases++ }, func() bool { checks++; return true }, sessionlaunch.ErrHeld)
+	if !errors.Is(result, sessionlaunch.ErrHeld) || releases != 1 || checks != 0 {
+		t.Fatalf("held sample returned %v with %d releases and %d checks", result, releases, checks)
+	}
+}
+
+func TestSnajpagentArchivePreflightHoldsTeamAttemptsWithoutRoster(t *testing.T) {
+	tests := []struct {
+		name    string
+		kind    inputdelivery.ManagedKind
+		crossed bool
+	}{
+		{name: "assignment", kind: inputdelivery.ManagedAssignment},
+		{name: "report", kind: inputdelivery.ManagedReport},
+		{name: "other incarnation report", kind: inputdelivery.ManagedReport, crossed: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			f := newArchiveFixture(t)
+			ctx, scope := t.Context(), f.audience.receipt
+			session := f.audience.handle.Conversation.Session
+			if test.crossed {
+				session.Incarnation = planDigest("another creation in the same slug")
+			}
+			row := inputdelivery.ManagedAttempt{Schema: 1, Key: inputdelivery.ManagedKey{
+				Kind: test.kind, Session: session, Member: "implementer0",
+			}, Intent: inputdelivery.ManagedIntent{
+				Caller: "lead", Target: "implementer0", Incarnation: f.lead.Spec.LeadIncarnation,
+				BindingRevision: f.lead.Binding.Revision, Selection: planDigest("fixture Team selection"),
+				Operation: strings.Repeat("b", 32), Mode: test.kind,
+				Wire: "lead -> implementer0\nFixture assignment", Detail: json.RawMessage(`{"schema":1}`),
+			}}
+			if test.kind == inputdelivery.ManagedReport {
+				row.Key.ExternalID = row.Intent.Operation
+				row.Intent.Caller, row.Intent.Target = row.Key.Member, "lead"
+				row.Intent.TurnID, row.Intent.Wire = strings.Repeat("c", 32), "implementer0 -> lead\nFixture report"
+				row.Claim = &inputdelivery.ManagedClaim{SessionID: f.lead.Owner.SessionID, InstanceID: f.lead.Owner.InstanceID,
+					RequestID: strings.Repeat("d", 32)}
+			}
+			store, err := inputdelivery.OpenProvisionedManaged(ctx, scope.UserStateRoot,
+				inputdelivery.ManagedProvisionScope{WorkspaceName: scope.WorkspaceName, Workspace: scope.Workspace},
+				func(_ context.Context, run func() error) error { return run() })
+			if err != nil {
+				t.Fatal(err)
+			}
+			won, err := store.CAS(ctx, nil, row, func(context.Context, inputdelivery.ManagedAttempt) error { return nil })
+			closeErr := store.Close(context.WithoutCancel(ctx))
+			if !won || err != nil || closeErr != nil {
+				t.Fatalf("seed Team evidence: %t, %v, %v", won, err, closeErr)
+			}
+			f.lock(t)
+			err = f.preflight(t)
+			if test.crossed {
+				if err != nil || f.reads.Load() != 1 {
+					t.Fatalf("crossed Team record affected the original sample: %v", err)
+				}
+			} else if !errors.Is(err, sessionlaunch.ErrHeld) || f.validated != 0 || f.opens.Load() != 0 {
+				t.Fatalf("same-session Team evidence admitted the sample: %v", err)
+			}
+			f.checkStoreClosed(t)
+		})
+	}
+}

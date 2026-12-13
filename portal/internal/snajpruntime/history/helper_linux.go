@@ -182,9 +182,14 @@ func (p *HelperPool) source(admission HelperAdmission, forward bool) (*helperSou
 	}, nil
 }
 
-func (p *HelperPool) lease(source *helperSource, older bool) (*helperSlot, error) {
+func (p *HelperPool) lease(ctx context.Context, source *helperSource, older bool) (*helperSlot, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if source.key.protected.stoppedLock.Inode != 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	if p.closed || source.closed {
 		return nil, ErrSourceLost
 	}
@@ -334,7 +339,16 @@ func runHelper[T any](ctx context.Context, source *helperSource, older bool, exc
 	p := source.pool
 	ctx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
-	slot, err := p.lease(source, older)
+	// A stopped source can replace a live slot or evict another idle slot.
+	// Recheck before either effect, outside the pool mutex.
+	if source.key.protected.stoppedLock.Inode != 0 && source.checkPagingPin(ctx) != nil {
+		if err := ctx.Err(); err != nil {
+			return zero, err
+		}
+		source.retireDeniedStoppedAdmission()
+		return zero, ErrSourceLost
+	}
+	slot, err := p.lease(ctx, source, older)
 	if err != nil {
 		return zero, err
 	}
@@ -396,7 +410,7 @@ func (source *helperSource) readyChild(ctx context.Context, slot *helperSlot) er
 	if slot.child != nil {
 		return nil
 	}
-	child, err := source.pool.startChild(ctx, slot)
+	child, err := source.startChild(ctx, slot)
 	if err != nil {
 		return err
 	}
@@ -437,12 +451,18 @@ type historyChild struct {
 	pipesClosed chan struct{}
 }
 
-func (p *HelperPool) startChild(ctx context.Context, slot *helperSlot) (*historyChild, error) {
+func (source *helperSource) startChild(ctx context.Context, slot *helperSlot) (*historyChild, error) {
+	p := source.pool
 	select {
 	case p.running <- struct{}{}:
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case <-slot.ctx.Done():
+		return nil, ErrSourceLost
+	}
+	// Capacity can free up after this stopped call loses its admission.
+	if source.key.protected.stoppedLock.Inode != 0 && (source.checkPagingPin(ctx) != nil || ctx.Err() != nil) {
+		<-p.running
 		return nil, ErrSourceLost
 	}
 	child, err := p.spawn(slot)

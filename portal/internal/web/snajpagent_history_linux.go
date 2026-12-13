@@ -328,6 +328,9 @@ func (s *Server) resolveSnajpagentProtectedGoals(ctx context.Context, slug strin
 	if grant == nil || transport == nil || grant.audience.receipt != scope {
 		return target, sessionlaunch.ErrHeld
 	}
+	if grant.audience.archived {
+		return s.resolveSnajpagentArchivedHistory(ctx, scope, grant, transport)
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	stopServer := context.AfterFunc(s.operationContext, cancel)
 	stopGrant := context.AfterFunc(grant.ctx, cancel)
@@ -573,6 +576,7 @@ type snajpagentHistoryAudience struct {
 	receipt        SnajpagentReceiptScope
 	handle         agentbackend.ExecutionHandle
 	sensitive      bool
+	archived       bool
 	receiptSHA256  string
 	deletionEpoch  string
 	policyRevision string
@@ -800,6 +804,10 @@ func (s *Server) dispatchSnajpagentHistory(w http.ResponseWriter, req *http.Requ
 			})
 			return true
 		}
+		if grant.audience.archived && (operation != "thread/page" || req.Method != http.MethodGet) {
+			refuseSnajpagentHTTP(w, req, http.NotFound)
+			return true
+		}
 		req = req.WithContext(context.WithValue(req.Context(), snajpagentHistoryGrantKey{}, grant))
 	}
 	if provider {
@@ -872,7 +880,7 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 	if runtime == nil {
 		return false
 	}
-	_, trackingErr := session.FindSnajpagentTracking(s.config.Workspace, slug)
+	tracking, trackingErr := session.FindSnajpagentTracking(s.config.Workspace, slug)
 	if trackingErr != nil && !errors.Is(trackingErr, session.ErrIncompleteSnajpagentTracking) {
 		return false
 	}
@@ -882,6 +890,9 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 		req.URL.RawQuery != "" || req.URL.ForceQuery || transport == nil {
 		http.NotFound(w, req)
 		return true
+	}
+	if tracking != nil && tracking.Archived {
+		return s.snajpagentArchivedHistoryLanding(w, req, transport, slug)
 	}
 	scope := s.snajpagentHistoryScope(slug)
 	old, observed := runtime.observedHistoryGrant(scope)
@@ -934,6 +945,56 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 		GoalReadSupported:  true,
 		MaxMessageBytes:    session.MaxMessageBytes, SessionBackend: string(snajpagentNewBackend), ConversationScope: grant.scope,
 		Session: &session.Summary{Manifest: session.Manifest{Slug: slug, Sensitive: lead.audience.sensitive}},
+	})
+	transport.finish()
+	return true
+}
+
+func (s *Server) snajpagentArchivedHistoryLanding(w http.ResponseWriter, req *http.Request, transport *snajpagentHistoryTransport, slug string) bool {
+	runtime := s.snajpagentHistory
+	scope := s.snajpagentHistoryScope(slug)
+	old, observed := runtime.observedHistoryGrant(scope)
+	ctx := req.Context()
+	hold := func() { s.writeError(w, req, http.StatusConflict, "Conversation backend is unavailable.") }
+	archived, err := s.openSnajpagentArchivedHistory(ctx, scope)
+	if err != nil {
+		if errors.Is(err, errSnajpagentHistoryAuthority) && observed != 0 {
+			runtime.clearHistoryGrants(observed, false)
+		} else if ctx.Err() == nil && !errors.Is(err, errSnajpagentHistoryBusy) {
+			runtime.retireHistoryGrant(old)
+		}
+		hold()
+		return true
+	}
+	defer archived.release()
+	grant := runtime.replaceHistoryGrant(&archived.audience)
+	if grant == nil {
+		hold()
+		return true
+	}
+	runtime.publication.RLock()
+	if runtime.grants[scope] != grant || archived.recheck(ctx) != nil || grant.audience != archived.audience {
+		through := runtime.nextGrant
+		runtime.publication.RUnlock()
+		if archived.authorityLost {
+			runtime.clearHistoryGrants(through, false)
+		} else if ctx.Err() == nil {
+			runtime.retireHistoryGrant(grant)
+		}
+		hold()
+		return true
+	}
+	defer runtime.publication.RUnlock()
+	if transport.boundWrite(ctx) != nil {
+		hold()
+		return true
+	}
+	defer transport.abortUnfinished()
+	summary := archived.tracking
+	s.render(transport, "session", pageData{
+		ProtectedLead: true, ProtectedPaging: true,
+		MaxMessageBytes: session.MaxMessageBytes, SessionBackend: string(snajpagentNewBackend), ConversationScope: grant.scope,
+		Session: &summary,
 	})
 	transport.finish()
 	return true
@@ -1732,6 +1793,106 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		}
 		if frontier != "" {
 			transport.Header().Set(snajpagentSendFrontierHeader, frontier)
+		}
+		unlockPublication = runtime.publication.RUnlock
+		publish = true
+		return nil
+	}}
+	return conversation.BackendTarget{Identity: id, Operations: backend.Operations{Verify: reader, Page: page},
+		Capabilities: conversation.Capabilities{Read: true}, Release: release}, nil
+}
+
+func (s *Server) resolveSnajpagentArchivedHistory(ctx context.Context, scope SnajpagentReceiptScope,
+	grant *snajpagentHistoryGrant, transport *snajpagentHistoryTransport,
+) (target conversation.BackendTarget, err error) {
+	runtime := s.snajpagentHistory
+	ctx, cancel := context.WithCancel(ctx)
+	stopServer := context.AfterFunc(s.operationContext, cancel)
+	stopGrant := context.AfterFunc(grant.ctx, cancel)
+	var archived *snajpagentArchivedHistory
+	var reader *history.StoppedProtectedReader
+	var unlockPublication func()
+	var retire bool
+	var withdrawThrough uint64
+	runtime.publication.RLock()
+	observedOrder := runtime.nextGrant
+	runtime.publication.RUnlock()
+	release := func() {
+		defer func() {
+			if unlockPublication != nil {
+				unlockPublication()
+			}
+			if reader != nil {
+				reader.Close()
+			}
+			if archived != nil {
+				archived.release()
+			}
+			stopGrant()
+			stopServer()
+			cancel()
+			if withdrawThrough != 0 {
+				runtime.clearHistoryGrants(withdrawThrough, false)
+			} else if retire {
+				runtime.retireHistoryGrant(grant)
+			}
+		}()
+		if unlockPublication != nil {
+			transport.finish()
+		}
+	}
+	defer func() {
+		if target.Release == nil {
+			release()
+		}
+	}()
+
+	archived, err = s.openSnajpagentArchivedHistory(ctx, scope)
+	if err != nil {
+		retire = ctx.Err() == nil && !errors.Is(err, errSnajpagentHistoryBusy)
+		if errors.Is(err, errSnajpagentHistoryAuthority) {
+			withdrawThrough = observedOrder
+		}
+		return target, sessionlaunch.ErrHeld
+	}
+	if grant.audience != archived.audience {
+		retire = true
+		return target, sessionlaunch.ErrHeld
+	}
+	ref := archived.audience.handle.Conversation
+	id := backend.Identity{BackendID: string(ref.Backend), ScopeKey: grant.scope, ConversationID: ref.NativeID,
+		Directory: filepath.Join(scope.Workspace, "work", scope.Slug), Generation: archived.audience.handle.Generation}
+	admission := history.StoppedProtectedAdmission{Conversation: ref, Identity: id,
+		Journal: archived.record.Sample.Journal, PolicyRevision: grant.policyRevision,
+		InitialSequence: archived.record.Sample.InitialSequence, InitialID: archived.record.Sample.InitialRequestID}
+	reader, err = grant.helpers.OpenStoppedProtectedReader(ctx, admission, runtime.key,
+		func(ctx context.Context, supplied history.StoppedProtectedAdmission) error {
+			if supplied != admission || archived.recheck(ctx) != nil {
+				return history.ErrSourceLost
+			}
+			return nil
+		})
+	if err != nil {
+		return target, sessionlaunch.ErrHeld
+	}
+	page := &snajpagentProtectedHistoryPage{Reader: reader.Reader, ctx: ctx, paging: true, publish: func(bool) error {
+		runtime.publication.RLock()
+		publish := false
+		defer func() {
+			if !publish {
+				runtime.publication.RUnlock()
+			}
+		}()
+		if runtime.grants[scope] != grant || grant.audience != archived.audience || ctx.Err() != nil ||
+			reader.Recheck(ctx) != nil || archived.recheck(ctx) != nil {
+			retire = ctx.Err() == nil
+			if archived.authorityLost {
+				withdrawThrough = runtime.nextGrant
+			}
+			return sessionlaunch.ErrHeld
+		}
+		if transport.boundJSON(ctx) != nil || ctx.Err() != nil {
+			return sessionlaunch.ErrHeld
 		}
 		unlockPublication = runtime.publication.RUnlock
 		publish = true

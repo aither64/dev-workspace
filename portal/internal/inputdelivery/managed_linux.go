@@ -90,6 +90,35 @@ const managedStoreSchemaV2 = `CREATE TABLE metadata (id INTEGER PRIMARY KEY CHEC
 ` + managedSelectionPendingSchema + `;
 PRAGMA user_version=2;`
 
+// Project TEXT as bytes, retaining one extra byte to expose an oversized
+// value. Other storage classes produce an invalid empty key or claim. The
+// matched rows and the order of the original indexed columns stay intact.
+const managedDirectReadQuery = `SELECT
+CASE WHEN typeof(kind)='text' AND typeof(session_workspace)='text' AND typeof(session_slug)='text' AND
+          typeof(session_incarnation)='text' AND typeof(member)='text'
+     THEN substr(CAST(member AS BLOB),1,64+1) ELSE X'' END,
+CASE typeof(conversation) WHEN 'text' THEN substr(CAST(conversation AS BLOB),1,4096+1) ELSE X'' END,
+CASE typeof(external_id) WHEN 'text' THEN substr(CAST(external_id AS BLOB),1,36+1) ELSE X'' END,
+CASE typeof(native_session) WHEN 'text' THEN substr(CAST(native_session AS BLOB),1,32+1) ELSE X'' END,
+CASE typeof(native_instance) WHEN 'text' THEN substr(CAST(native_instance AS BLOB),1,32+1) ELSE X'' END,
+CASE typeof(native_id) WHEN 'text' THEN substr(CAST(native_id AS BLOB),1,32+1) ELSE X'' END,
+CASE WHEN typeof(body)='blob' THEN length(body) END,
+CASE WHEN typeof(body)='blob' AND length(body) BETWEEN 1 AND ? THEN body END
+FROM managed_attempts
+WHERE kind IN (?2,CAST(?2 AS BLOB))
+  AND session_workspace IN (?3,CAST(?3 AS BLOB))
+  AND session_slug IN (?4,CAST(?4 AS BLOB))
+  AND session_incarnation IN (?5,CAST(?5 AS BLOB))
+ORDER BY kind,session_workspace,session_slug,session_incarnation,member,conversation,external_id`
+
+const managedTeamExistsQuery = `SELECT EXISTS(
+SELECT 1 FROM managed_attempts
+WHERE kind IN (?1,CAST(?1 AS BLOB),?2,CAST(?2 AS BLOB))
+  AND session_workspace IN (?3,CAST(?3 AS BLOB))
+  AND session_slug IN (?4,CAST(?4 AS BLOB))
+  AND session_incarnation IN (?5,CAST(?5 AS BLOB))
+)`
+
 type ManagedKind string
 
 const (
@@ -469,6 +498,92 @@ func (s *ManagedStore) Load(ctx context.Context, key ManagedKey) (ManagedAttempt
 	return out, err
 }
 
+// HasTeamAttempts checks for assignment or report evidence at the exact
+// session prefix, irrespective of its body's validity or retention state.
+// The caller keeps its exclusion through use of an absence result.
+func (s *ManagedStore) HasTeamAttempts(ctx context.Context, session agentbackend.SessionRef) (bool, error) {
+	if managedSessionValid(session, s.workspace) != nil {
+		return false, ErrInvalid
+	}
+	var found bool
+	err := s.access(ctx, func(ctx context.Context) error {
+		return s.db.QueryRowContext(ctx, managedTeamExistsQuery, ManagedAssignment, ManagedReport,
+			session.Workspace, session.Slug, session.Incarnation).Scan(&found)
+	})
+	if err != nil {
+		return false, err
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	return found, nil
+}
+
+// ReadDirect validates every direct attempt at the exact session primary-key
+// prefix and passes it to check in deterministic key order. check must be a
+// pure in-memory predicate over facts collected before this call. The caller
+// must not use any predicate result unless ReadDirect returns nil: later rows,
+// cancellation, SQL close, or the enclosing admission can still fail.
+func (s *ManagedStore) ReadDirect(ctx context.Context, session agentbackend.SessionRef, check func(ManagedAttempt) bool) error {
+	if check == nil || managedSessionValid(session, s.workspace) != nil {
+		return ErrInvalid
+	}
+	err := s.access(ctx, func(ctx context.Context) error {
+		rows, err := s.db.QueryContext(ctx, managedDirectReadQuery, managedRecordLimit, ManagedDirect,
+			session.Workspace, session.Slug, session.Incarnation)
+		if err != nil {
+			return err
+		}
+		closeRows := func(result error) error {
+			return errors.Join(result, rows.Close())
+		}
+		for rows.Next() {
+			if err := ctx.Err(); err != nil {
+				return closeRows(err)
+			}
+			var member, conversation, external string
+			var nativeSession, nativeInstance, nativeID sql.NullString
+			var bodySize sql.NullInt64
+			var data []byte
+			if err := rows.Scan(&member, &conversation, &external, &nativeSession, &nativeInstance, &nativeID, &bodySize, &data); err != nil {
+				return closeRows(err)
+			}
+			if !bodySize.Valid || bodySize.Int64 < 1 || bodySize.Int64 > managedRecordLimit || int64(len(data)) != bodySize.Int64 {
+				return closeRows(ErrInvalid)
+			}
+			indexed := ManagedKey{Kind: ManagedDirect, Session: session, Member: member, Conversation: conversation, ExternalID: external}
+			claim := ManagedClaim{SessionID: nativeSession.String, InstanceID: nativeInstance.String, RequestID: nativeID.String}
+			if indexed.validate(s.workspace) != nil || !claim.valid() {
+				return closeRows(ErrInvalid)
+			}
+			record, err := decodeManagedIndexed(data, s.workspace, nativeSession, nativeInstance, nativeID)
+			if err != nil || record.Key != indexed {
+				return closeRows(ErrInvalid)
+			}
+			if !check(record) {
+				return closeRows(ErrInvalid)
+			}
+			if err := ctx.Err(); err != nil {
+				return closeRows(err)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return closeRows(err)
+		}
+		if err := ctx.Err(); err != nil {
+			return closeRows(err)
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		return ctx.Err()
+	})
+	if err != nil {
+		return err
+	}
+	return ctx.Err()
+}
+
 func (s *ManagedStore) Claimed(ctx context.Context, claim ManagedClaim) (ManagedAttempt, error) {
 	if !claim.valid() {
 		return ManagedAttempt{}, ErrInvalid
@@ -727,8 +842,15 @@ func (k ManagedKey) validate(workspace string) error {
 }
 
 func (k ManagedKey) validateBase(workspace string) error {
-	if k.Session.Workspace != workspace || !filepath.IsAbs(k.Session.Workspace) || filepath.Clean(k.Session.Workspace) != k.Session.Workspace ||
-		!managedSlug.MatchString(k.Session.Slug) || len(k.Session.Slug) > 4096 || !managedHex(k.Session.Incarnation, 64) || !managedMember.MatchString(k.Member) {
+	if managedSessionValid(k.Session, workspace) != nil || !managedMember.MatchString(k.Member) {
+		return ErrInvalid
+	}
+	return nil
+}
+
+func managedSessionValid(session agentbackend.SessionRef, workspace string) error {
+	if session.Workspace != workspace || !filepath.IsAbs(session.Workspace) || filepath.Clean(session.Workspace) != session.Workspace ||
+		!managedSlug.MatchString(session.Slug) || len(session.Slug) > 4096 || !managedHex(session.Incarnation, 64) {
 		return ErrInvalid
 	}
 	return nil

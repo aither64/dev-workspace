@@ -3,12 +3,14 @@ package history
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"io"
 	"strconv"
 	"unicode/utf8"
 
+	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 )
@@ -35,16 +37,129 @@ type ProtectedAdmission struct {
 	InitialID       string
 }
 
+// StoppedProtectedAdmission joins the frozen pre-stop journal and initial
+// input to one original conversation and its independently admitted reader.
+type StoppedProtectedAdmission struct {
+	Conversation    agentbackend.ConversationRef
+	Identity        backend.Identity
+	Journal         ownerlaunch.StoppedJournalSnapshot
+	PolicyRevision  string
+	InitialSequence uint64
+	InitialID       string
+}
+
+// StoppedProtectedReader owns one pin. Close after the bounded read and any
+// publication, while the caller still retains lifecycle and read exclusion.
+// A later request reopens the same scope with fresh stopped admission.
+type StoppedProtectedReader struct {
+	*Reader
+	source *helperSource
+	pin    *ownerlaunch.StoppedJournalPin
+}
+
+// OpenStoppedProtectedReader binds one exact stopped source. Check must
+// reprove the supplied original scope and current read access while the
+// caller holds lifecycle exclusion. The pager still verifies native coverage.
+func (p *HelperPool) OpenStoppedProtectedReader(ctx context.Context, admission StoppedProtectedAdmission, key [32]byte, check func(context.Context, StoppedProtectedAdmission) error) (*StoppedProtectedReader, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if check == nil || admission.Journal.Lock.Inode == 0 {
+		return nil, ErrSourceLost
+	}
+	scope := protectedScope{
+		source: admission.Journal.JournalSnapshot, stoppedLock: admission.Journal.Lock, stoppedIdentity: admission.Identity,
+		initial: protectedInitial{admission.InitialSequence, admission.InitialID}, paging: true,
+	}
+	source, err := p.protectedSource(admission.Conversation, admission.PolicyRevision, scope)
+	if err != nil {
+		return nil, err
+	}
+	protected := &ProtectedSource{source: source}
+	reader, err := NewReader(View{
+		Identity: admission.Identity, Conversation: admission.Conversation, Watermark: scope.watermark(), Status: "idle",
+	}, protected, key)
+	if err != nil {
+		return nil, ErrSourceLost
+	}
+	// Keep the existing cursor encoding but exclude every live cursor, even
+	// when its view and final watermark match the archived conversation.
+	digest := sha256.New()
+	digest.Write([]byte("snajpagent-history-stopped-v1\x00"))
+	digest.Write(reader.scope[:])
+	digest.Write([]byte(admission.PolicyRevision + "\x00" + admission.Identity.Directory + "\x00" + admission.Identity.Generation))
+	copy(reader.scope[:], digest.Sum(nil))
+	pin, err := ownerlaunch.OpenStoppedJournal(ctx, admission.Journal, func(ctx context.Context, _ ownerlaunch.StoppedJournalSnapshot) error {
+		return check(ctx, admission)
+	})
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		source.retireDeniedStoppedAdmission()
+		return nil, ErrSourceLost
+	}
+	source.checkPagingPin = pin.Recheck
+	return &StoppedProtectedReader{Reader: reader, source: source, pin: pin}, nil
+}
+
+// A denied attempt may invalidate the exact warm state it could have reused.
+// The latest lease's admission order protects a newer successful rejoin.
+func (source *helperSource) retireDeniedStoppedAdmission() {
+	p := source.pool
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	slot := p.slots[source.member]
+	if slot != nil && slot.key == source.key && slot.admissionOrder <= source.admissionOrder &&
+		(source.slot == nil || source.slot == slot) {
+		p.retireLocked(source.member, slot)
+	}
+}
+
+// Recheck refreshes the same pin and admission for the caller's final use.
+// Loss retires this helper lane and releases this call's pin.
+func (r *StoppedProtectedReader) Recheck(ctx context.Context) error {
+	if err := r.pin.Recheck(ctx); err != nil {
+		r.close(true)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return ErrSourceLost
+	}
+	return nil
+}
+
+// Close releases the pin and leaves a healthy helper warm for the same scope.
+func (r *StoppedProtectedReader) Close() {
+	r.close(false)
+}
+
+func (r *StoppedProtectedReader) close(retire bool) {
+	source := r.source
+	p := source.pool
+	p.mu.Lock()
+	if !source.closed {
+		source.closed = true
+		if retire && source.slot != nil {
+			p.retireLocked(source.member, source.slot)
+		}
+	}
+	p.mu.Unlock()
+	r.pin.Close()
+}
+
 type protectedInitial struct {
 	Sequence uint64 `json:"seq"`
 	ID       string `json:"id"`
 }
 
 type protectedScope struct {
-	source  ownerlaunch.JournalSnapshot
-	initial protectedInitial
-	direct  uint64
-	paging  bool
+	source          ownerlaunch.JournalSnapshot
+	stoppedLock     ownerlaunch.JournalFileID
+	stoppedIdentity backend.Identity
+	initial         protectedInitial
+	direct          uint64
+	paging          bool
 }
 
 func (scope protectedScope) watermark() Watermark {
@@ -113,10 +228,12 @@ func (p *HelperPool) protectedSource(ref agentbackend.ConversationRef, revision 
 	}
 	var pagingBound Watermark
 	if scope.paging {
-		// Only the paging helper can extend the same verified source to a new
-		// current bound. Keep the per-call bound outside its authority key.
 		pagingBound = bound
-		scope.source.Sequence, scope.source.End, scope.source.SHA256 = 0, 0, ""
+		if scope.stoppedLock.Inode == 0 {
+			// Live paging can extend the same source. A stopped scope stays
+			// bound to its retained lock and its one exact final watermark.
+			scope.source.Sequence, scope.source.End, scope.source.SHA256 = 0, 0, ""
+		}
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -497,8 +614,10 @@ type protectedPagingResult struct {
 func (source *helperSource) readProtectedPaging(ctx context.Context, page PageRequest) (NativePage, error) {
 	scope, current, frozen := source.key.protected, source.pagingBound, page.Watermark
 	older := page.Before <= frozen.Sequence
+	stopped := scope.stoppedLock.Inode != 0
 	if source.checkPagingPin == nil || page.Target != source.key.ref || !frozen.valid() ||
 		!sameOrLaterBound(current, frozen) || frozen.End <= binaryHeaderBytes ||
+		(stopped && frozen != current) ||
 		(older && page.Before <= scope.initial.Sequence) ||
 		(!older && (frozen != current || page.Before != current.Sequence+1)) {
 		return NativePage{}, ErrSourceLost
@@ -517,6 +636,11 @@ func (source *helperSource) readProtectedPaging(ctx context.Context, page PageRe
 			return protectedPagingResult{hold: ErrBoundExpired}, nil
 		}
 		if state.current.Sequence != 0 && !sameOrLaterBound(current, state.current) {
+			return protectedPagingResult{}, ErrSourceLost
+		}
+		// A new child waited for startup after the in-lane check. A stopped
+		// call rechecks again before sending its first paging request.
+		if stopped && state.current.Sequence == 0 && source.checkPagingPin(ctx) != nil {
 			return protectedPagingResult{}, ErrSourceLost
 		}
 		fields, err := slot.child.exchangeProtected(req)

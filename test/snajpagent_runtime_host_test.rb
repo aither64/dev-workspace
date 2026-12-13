@@ -16,11 +16,12 @@ class SnajpagentRuntimeHostTest < Minitest::Test
   GROUP = "/system.slice/#{UNIT}"
 
   class FakeManager
-    attr_reader :starts, :stops
+    attr_reader :starts, :stops, :observations, :cgroup_checks
     attr_accessor :state, :empty, :on_start, :on_stop
 
     def initialize
       @starts, @stops = [], []
+      @observations, @cgroup_checks = 0, 0
       @state = {
         'boot_id' => BOOT, 'active_state' => 'inactive', 'job' => '',
         'invocation_id' => nil, 'main_pid' => 0, 'control_group' => ''
@@ -31,12 +32,14 @@ class SnajpagentRuntimeHostTest < Minitest::Test
     def observe(unit)
       raise 'unexpected unit' unless unit == UNIT
 
+      @observations += 1
       state.dup
     end
 
     def empty?(unit)
       raise 'unexpected unit' unless unit == UNIT
 
+      @cgroup_checks += 1
       empty
     end
 
@@ -193,6 +196,141 @@ class SnajpagentRuntimeHostTest < Minitest::Test
     assert_path_exists File.join(@instance, 'var-tmp')
   end
 
+  def assert_current(digest, outcome, reads:, observations:, cgroups:, request: REQUEST,
+                     boot: BOOT, invocation: INVOCATION, error: nil)
+    paths = %w[host.lock launch.json requests.json].map { |file| host_file(file) }
+    files = paths.map { |path| [File.binread(path), File.stat(path).ino, File.mtime(path)] }
+    effects = [@manager.starts.dup, @manager.stops.dup]
+    before = [@manager.observations, @manager.cgroup_checks]
+    operations = []
+    trace = TracePoint.new(:call) do |event|
+      if event.defined_class == Host::HostState && %i[read publish].include?(event.method_id)
+        operations << event.method_id
+      end
+    end
+    result = trace.enable { operate('inspect-current', digest, request, boot: boot, invocation: invocation) }
+    assert_equal [before[0] + observations, before[1] + cgroups], [@manager.observations, @manager.cgroup_checks]
+    assert_equal Array.new(reads, :read), operations
+    assert_equal files, paths.map { |path| [File.binread(path), File.stat(path).ino, File.mtime(path)] }
+    assert_equal effects, [@manager.starts, @manager.stops]
+    base = { 'schema' => 1, 'instance_id' => INSTANCE, 'request_id' => request, 'digest' => digest,
+             'outcome' => outcome }
+    expected = if error
+                 base.merge('error_code' => error)
+               else
+                 base.merge('boot_id' => boot, 'invocation_id' => invocation, 'control_group' => GROUP)
+               end
+    expected['main_pid'] = 123 if outcome == 'running'
+    assert_equal expected, result
+  end
+
+  def test_inspect_current_refuses_a_replayed_predecessor_after_its_successor_stops
+    digest = publish
+    @manager.on_start = -> { @manager.running }
+    assert_equal 'running', operate('start', digest).fetch('outcome')
+    assert_current(digest, 'running', reads: 1, observations: 1, cgroups: 0)
+    ref = { boot: BOOT, invocation: INVOCATION }
+    @manager.on_stop = lambda do
+      @manager.terminal
+      @manager.empty = true
+    end
+    drained = operate('stop', digest, **ref)
+    assert_equal 'stopped', drained.fetch('outcome')
+
+    next_digest = publish(NEXT_REQUEST, replaces_request_id: REQUEST)
+    next_invocation = '2' * 32
+    @manager.on_start = -> { @manager.running(next_invocation) }
+    assert_equal 'running', operate('start', next_digest, NEXT_REQUEST).fetch('outcome')
+    assert_current(digest, 'rejected', reads: 1, observations: 0, cgroups: 0, error: 'noncurrent_request')
+    assert_equal drained, operate('inspect', digest)
+    assert_equal 'stopped', operate('stop', next_digest, NEXT_REQUEST, boot: BOOT,
+                                     invocation: next_invocation).fetch('outcome')
+    assert_current(next_digest, 'stopped', reads: 1, observations: 1, cgroups: 1,
+                   request: NEXT_REQUEST, invocation: next_invocation)
+    assert_current(digest, 'rejected', reads: 1, observations: 0, cgroups: 0, error: 'noncurrent_request')
+    assert_equal drained, operate('inspect', digest)
+    assert_equal drained, operate('start', digest)
+    assert_equal drained, operate('stop', digest, **ref)
+    assert_equal [UNIT, UNIT], @manager.starts
+    assert_equal [UNIT, UNIT], @manager.stops
+  end
+
+  def test_inspect_current_checks_fresh_active_and_terminal_identity
+    digest = publish
+    @manager.on_start = -> { @manager.running }
+    assert_equal 'running', operate('start', digest).fetch('outcome')
+    assert_current('f' * 64, 'rejected', reads: 1, observations: 0, cgroups: 0,
+                   error: 'request_digest_mismatch')
+    assert_current(digest, 'rejected', reads: 1, observations: 0, cgroups: 0, boot: INSTANCE,
+                   error: 'stale_inspection_reference')
+    assert_current(digest, 'rejected', reads: 1, observations: 0, cgroups: 0, invocation: '2' * 32,
+                   error: 'stale_inspection_reference')
+    File.open(host_file('host.lock'), File::RDWR) do |lock|
+      assert lock.flock(File::LOCK_EX | File::LOCK_NB)
+      assert_current(digest, 'unknown', reads: 0, observations: 0, cgroups: 0, error: 'instance_busy')
+      assert lock.flock(File::LOCK_SH)
+      assert_current(digest, 'running', reads: 1, observations: 1, cgroups: 0)
+    end
+
+    held = { reads: 1, observations: 1, cgroups: 0, error: 'current_invocation_unproved' }
+    { 'job' => '42', 'main_pid' => 0, 'invocation_id' => '2' * 32, 'control_group' => '',
+      'active_state' => 'deactivating', 'boot_id' => INSTANCE }.each do |property, other|
+      saved = @manager.state.fetch(property)
+      @manager.state[property] = other
+      assert_current(digest, 'unknown', **held)
+      @manager.state[property] = saved
+    end
+
+    @manager.terminal
+    assert_current(digest, 'unknown', **held.merge(cgroups: 1))
+    @manager.empty = true
+    { 'job' => '42', 'main_pid' => 123, 'invocation_id' => '2' * 32,
+      'control_group' => '/system.slice/foreign.service' }.each do |property, other|
+      saved = @manager.state.fetch(property)
+      @manager.state[property] = other
+      assert_current(digest, 'unknown', **held)
+      @manager.state[property] = saved
+    end
+    assert_current(digest, 'stopped', reads: 1, observations: 1, cgroups: 1)
+    @manager.state.merge!('invocation_id' => INVOCATION, 'control_group' => GROUP, 'active_state' => 'failed')
+    assert_current(digest, 'stopped', reads: 1, observations: 1, cgroups: 1)
+    refute JSON.parse(File.read(host_file('requests.json'))).dig('requests', REQUEST).key?('drained')
+
+    @manager.terminal
+    @manager.state['boot_id'] = INSTANCE
+    assert_current(digest, 'unknown', **held)
+    @manager.state['boot_id'] = BOOT
+    assert_equal 'stopped', operate('stop', digest, boot: BOOT, invocation: INVOCATION).fetch('outcome')
+    @manager.running
+    assert_current(digest, 'unknown', **held)
+    @manager.terminal
+    @manager.empty = true
+    @manager.state['boot_id'] = INSTANCE
+    @manager.state['invocation_id'] = INVOCATION
+    assert_current(digest, 'unknown', **held)
+    @manager.state['invocation_id'] = nil
+    assert_current(digest, 'stopped', reads: 1, observations: 1, cgroups: 1)
+    @manager.empty = false
+    assert_current(digest, 'unknown', **held.merge(cgroups: 1))
+  end
+
+  def test_inspect_current_holds_while_the_original_invocation_is_unrecorded
+    digest = publish
+    assert_equal 'unknown', operate('start', digest).fetch('outcome')
+    @manager.running
+    assert_equal 'running', operate('inspect', digest).fetch('outcome')
+    assert_current(digest, 'rejected', reads: 1, observations: 0, cgroups: 0, error: 'stale_inspection_reference')
+    assert_equal 'running', operate('start', digest).fetch('outcome')
+    assert_current(digest, 'running', reads: 1, observations: 1, cgroups: 0)
+  end
+
+  def test_inspect_current_does_not_create_absent_host_state
+    result = operate('inspect-current', publish, boot: BOOT, invocation: INVOCATION)
+    assert_equal ['rejected', 'unknown_request'], result.values_at('outcome', 'error_code')
+    refute_path_exists File.join(@host_storage, INSTANCE)
+    assert_equal [0, 0, [], []], [@manager.observations, @manager.cgroup_checks, @manager.starts, @manager.stops]
+  end
+
   def test_refuses_unsafe_or_inexact_input_before_native_start
     good_digest = publish
     assert_equal 'launch_identity_mismatch', operate('start', 'f' * 64).fetch('error_code')
@@ -237,7 +375,14 @@ class SnajpagentRuntimeHostTest < Minitest::Test
   def test_helper_accepts_only_the_fixed_verbs_and_flags
     flags = ['--instance', INSTANCE, '--request', REQUEST, '--digest', '1' * 64]
     assert_equal 'inspect', Host.arguments(['inspect', *flags]).first
-    [%w[restart], %w[stop], %w[start --help]].each do |prefix|
+    exact = [*flags, '--boot-id', BOOT, '--invocation-id', INVOCATION]
+    %w[stop inspect-current].each do |verb|
+      assert_equal [verb, INSTANCE, REQUEST, '1' * 64, { boot: BOOT, invocation: INVOCATION }],
+                   Host.arguments([verb, *exact])
+      assert_raises(Host::Invalid) { Host.arguments([verb, *exact[0...-1], '0' * 32]) }
+      assert_raises(Host::Invalid) { Host.arguments([verb, *exact, '--control-group', GROUP]) }
+    end
+    [%w[restart], %w[stop], %w[inspect-current], %w[start --help]].each do |prefix|
       assert_raises(Host::Invalid) { Host.arguments(prefix + flags) }
     end
     assert_raises(Host::Invalid) do
@@ -267,12 +412,22 @@ class SnajpagentRuntimeHostTest < Minitest::Test
     manager.start(UNIT)
     manager.stop(UNIT)
     assert_equal [['--no-block', 'start', '--', UNIT], ['--no-block', 'stop', '--', UNIT]], calls.last(2)
+    values[:LoadState] = 'not-found'
+    assert_raises(Host::Unavailable) { manager.observe(UNIT) }
+    values[:LoadState] = 'loaded'
     values[:ControlGroup] = '/system.slice/unowned.service'
     assert_raises(Host::Unavailable) { manager.observe(UNIT) }
     assert_raises(Host::Unavailable) { manager.empty?(UNIT) }
+    child = File.join(group, 'worker')
+    Dir.mkdir(child)
+    File.write(File.join(group, 'cgroup.procs'), '')
+    File.write(File.join(child, 'cgroup.procs'), "123\n")
     File.write(File.join(group, 'cgroup.events'), "populated 1\nfrozen 0\n")
     refute manager.empty?(UNIT)
+    File.write(File.join(child, 'cgroup.procs'), '')
     File.write(File.join(group, 'cgroup.events'), "populated 0\nfrozen 0\n")
+    assert manager.empty?(UNIT)
+    FileUtils.remove_entry(group)
     assert manager.empty?(UNIT)
   end
 

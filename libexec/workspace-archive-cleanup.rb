@@ -113,8 +113,14 @@ module DevSession
         pi_lifecycle_validate!(capture, slug)
       end
 
-      def archive_cleanup_save_pi!(journal)
+      def archive_cleanup_save_lifecycle!(journal)
         archive_cleanup_recovery(journal.fetch('slug'), journal.fetch('operation_id')).save_lifecycle!(journal)
+      end
+
+      def archive_cleanup_validate_snajpagent!(record, operation_id)
+        unless snajpagent_archive_record?(record, operation_id:)
+          raise Error, 'invalid managed snajpagent archive evidence'
+        end
       end
 
       def archive_cleanup_check_completed!(slug, journal, recorded_retirement:)
@@ -280,6 +286,7 @@ module DevSession
     def captured_binding(record)
       binding = record.slice(*BINDING_KEYS, *(record.key?('pi') ? ['pi'] : []))
       binding['codex_targets'] = WorkspaceCodexTargets.copy(record['codex_targets']) if record.key?('codex_targets')
+      binding['snajpagent'] = canonical(record['snajpagent']) if record.key?('snajpagent')
       binding
     end
 
@@ -292,7 +299,7 @@ module DevSession
       inventory = inventory.merge('tracking_identity' => directory_identity(source),
                                   'source_sha256' => @runner.archive_cleanup_source_digest(@slug))
       sidecar = captured_binding(journal).merge(
-        'schema' => journal.key?('pi') ? 4 : (journal.fetch('schema') >= 4 ? 3 : (journal.fetch('mode') == 'archived' ? 2 : 1)), 'sealed' => true, 'inventory' => inventory,
+        'schema' => journal.key?('pi') ? 4 : (journal.key?('snajpagent') ? 5 : (journal.fetch('schema') >= 4 ? 3 : (journal.fetch('mode') == 'archived' ? 2 : 1))), 'sealed' => true, 'inventory' => inventory,
         'inventory_sha256' => inventory_digest(inventory), 'completed' => false
       )
       @runner.archive_cleanup_prepare_storage!
@@ -309,6 +316,7 @@ module DevSession
         sidecar['pi'] = journal['pi']
       end
       unless sidecar.key?('codex_targets') == journal.key?('codex_targets') && sidecar['codex_targets'] == journal['codex_targets'] &&
+             sidecar.key?('snajpagent') == journal.key?('snajpagent') && sidecar['snajpagent'] == journal['snajpagent'] &&
              BINDING_KEYS.all? { |key| sidecar.fetch(key) == journal.fetch(key) } &&
              journal.fetch('proven_heads') == heads
         raise Error, "archive journal and cleanup sidecar disagree: #{@slug}"
@@ -331,7 +339,7 @@ module DevSession
         raise Error, "prepared archive cleanup inventory changed: #{@slug}"
       end
       captured_binding(sidecar).merge(
-        'schema' => sidecar.key?('pi') ? 5 : (sidecar.fetch('schema') == 3 ? 4 : (sidecar.fetch('mode') == 'archived' ? 3 : 2)), 'phase' => 'prepared',
+        'schema' => sidecar.key?('pi') ? 5 : (sidecar.fetch('schema') == 5 ? 6 : (sidecar.fetch('schema') == 3 ? 4 : (sidecar.fetch('mode') == 'archived' ? 3 : 2))), 'phase' => 'prepared',
         'proven_heads' => sidecar.fetch('mode') == 'complete' ? inventory.fetch('registered_heads') : {}
       )
     end
@@ -447,7 +455,7 @@ module DevSession
       raise Error, "archive cleanup is not completed: #{@slug}" unless sidecar.fetch('completed')
 
       captured_binding(sidecar).merge(
-        'schema' => sidecar.key?('pi') ? 5 : (sidecar.fetch('schema') == 3 ? 4 : (sidecar.fetch('mode') == 'archived' ? 3 : 2)), 'phase' => 'archived',
+        'schema' => sidecar.key?('pi') ? 5 : (sidecar.fetch('schema') == 5 ? 6 : (sidecar.fetch('schema') == 3 ? 4 : (sidecar.fetch('mode') == 'archived' ? 3 : 2))), 'phase' => 'archived',
         'proven_heads' => sidecar.fetch('mode') == 'complete' ? sidecar.fetch('inventory').fetch('registered_heads') : {}
       )
     end
@@ -908,11 +916,12 @@ module DevSession
       inventory = sidecar['inventory'] if sidecar.is_a?(Hash)
       pi = sidecar.is_a?(Hash) && sidecar.key?('pi')
       targets = sidecar.is_a?(Hash) && sidecar.key?('codex_targets')
+      snajpagent = sidecar.is_a?(Hash) && sidecar.key?('snajpagent')
       valid = (!targets || !pi && sidecar['retained_thread_id'] && WorkspaceCodexTargets.valid?(sidecar['codex_targets'])) &&
-        keys?(sidecar, KEYS + (pi ? ['pi'] : []) + (targets ? ['codex_targets'] : [])) && [1, 2, 3, 4].include?(sidecar['schema']) && (sidecar['schema'] == 4) == sidecar.key?('pi') && sidecar['sealed'] == true &&
+        keys?(sidecar, KEYS + (pi ? ['pi'] : []) + (targets ? ['codex_targets'] : []) + (snajpagent ? ['snajpagent'] : [])) && [1, 2, 3, 4, 5].include?(sidecar['schema']) && (sidecar['schema'] == 4) == sidecar.key?('pi') && (sidecar['schema'] == 5) == snajpagent && sidecar['sealed'] == true &&
         sidecar['workspace'] == @workspace && sidecar['slug'] == @slug &&
         sidecar['operation_id'].is_a?(String) && sidecar['operation_id'].match?(DIGEST) &&
-        ([3, 4].include?(sidecar['schema']) ? %w[complete abandoned archived].include?(sidecar['mode']) : (sidecar['schema'] == 2 ? sidecar['mode'] == 'archived' : %w[complete abandoned].include?(sidecar['mode']))) &&
+        ([3, 4, 5].include?(sidecar['schema']) ? %w[complete abandoned archived].include?(sidecar['mode']) : (sidecar['schema'] == 2 ? sidecar['mode'] == 'archived' : %w[complete abandoned].include?(sidecar['mode']))) &&
         timestamp?(sidecar['finalized_at']) &&
         sidecar['target_tracking_sha256'].is_a?(String) && sidecar['target_tracking_sha256'].match?(DIGEST) &&
         (sidecar['retained_thread_id'].nil? || sidecar['retained_thread_id'].is_a?(String) && sidecar['retained_thread_id'].match?(/\A[0-9A-Za-z-]+\z/)) &&
@@ -921,6 +930,7 @@ module DevSession
         inventory['registered_heads'].is_a?(Hash) && inventory['registered_heads'].all? { |name, head| valid_part?(name) && head.is_a?(String) && head.match?(SHA) } &&
         inventory['worktrees'].is_a?(Array) && inventory['containers'].is_a?(Array) && inventory['proofs'].is_a?(Array)
       @runner.archive_cleanup_validate_pi!(sidecar.fetch('pi'), @slug) if valid && sidecar.key?('pi')
+      @runner.archive_cleanup_validate_snajpagent!(sidecar.fetch('snajpagent'), sidecar.fetch('operation_id')) if valid && snajpagent
       if valid
         valid &&= inventory['worktrees'].all? do |record|
           keys?(record, WORKTREE_KEYS) && valid_relative?(record['path']) && valid_part?(record['project']) &&

@@ -1,0 +1,91 @@
+//go:build linux
+
+package main
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlifecycle"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	portalweb "github.com/aither64/dev-workspace/portal/internal/web"
+)
+
+func TestSnajpagentArchivePairPersistsOnlyForwardReceiptTransitions(t *testing.T) {
+	workspace := t.TempDir()
+	locks := filepath.Join(workspace, "worktrees", ".locks")
+	if err := os.MkdirAll(locks, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	options := snajpagentArchiveOptions{workspace: workspace, slug: "2026-12-11-example", operation: strings.Repeat("a", 64)}
+	owner := ownerlaunch.Owner{SessionID: strings.Repeat("1", 32), InstanceID: strings.Repeat("2", 32),
+		PID: 42, StartTicks: 7, BootID: "11111111-1111-4111-8111-111111111111"}
+	watermark := sessionview.DirectWatermark{Sequence: 4, End: 4096, SHA256: strings.Repeat("3", 64)}
+	target := sessionlifecycle.StopTarget{
+		Session:         agentbackend.SessionRef{Workspace: workspace, Slug: options.slug, Incarnation: strings.Repeat("4", 64)},
+		BindingRevision: 3, BindingDigest: strings.Repeat("5", 64),
+		Invocation: hostcontroller.InvocationRef{RequestRef: hostcontroller.RequestRef{
+			InstanceID: "22222222-2222-4222-8222-222222222222", RequestID: "33333333-3333-4333-8333-333333333333",
+			Digest: strings.Repeat("6", 64)}, BootID: "44444444-4444-4444-8444-444444444444",
+			InvocationID: strings.Repeat("7", 32), ControlGroup: "/system.slice/workspace-snajpagent-session@22222222-2222-4222-8222-222222222222.service"},
+	}
+	record := snajpagentArchiveRecord{Schema: 1, Phase: "sampled", OperationID: options.operation,
+		Sample: portalweb.SnajpagentArchiveSample{Target: target, Owner: owner, LeadIncarnation: strings.Repeat("b", 64),
+			ReadySHA256: strings.Repeat("c", 64), InitialRequestID: strings.Repeat("a", 32), InitialSequence: 1,
+			ReceiptID: strings.Repeat("d", 64), ReceiptSHA256: strings.Repeat("e", 64), ControlGroup: target.Invocation.ControlGroup,
+			Journal: ownerlaunch.StoppedJournalSnapshot{JournalSnapshot: ownerlaunch.JournalSnapshot{
+				Dotdir: filepath.Join(workspace, "dot"), Executable: filepath.Join(workspace, "native"), Owner: owner,
+				Directory: ownerlaunch.JournalFileID{Device: 1, Inode: 2}, Journal: ownerlaunch.JournalFileID{Device: 1, Inode: 3},
+				Sequence: watermark.Sequence, End: watermark.End, SHA256: watermark.SHA256},
+				Lock: ownerlaunch.JournalFileID{Device: 1, Inode: 4}}},
+		Request: sessionview.PrepareShutdownRequest{Owner: sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID},
+			RequestID: strings.Repeat("8", 32), Watermark: watermark}}
+	write := func(name string, schema int, value snajpagentArchiveRecord) {
+		t.Helper()
+		document := map[string]any{"schema": schema, "workspace": workspace, "slug": options.slug,
+			"operation_id": options.operation, "phase": "prepared", "mode": "archived",
+			"finalized_at": "2026-12-13T00:00:00Z", "target_tracking_sha256": strings.Repeat("9", 64),
+			"retained_thread_id": "lead", "snajpagent": value}
+		data, err := json.Marshal(document)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(locks, options.slug+name), append(data, '\n'), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(".archive.json", 6, record)
+	write(".archive-cleanup.json", 5, record)
+	pair, err := readSnajpagentArchivePair(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bound := record
+	bound.Phase, bound.Request.Generation = "bound", 9
+	if err := pair.persist(bound); err != nil {
+		t.Fatal(err)
+	}
+	prepared := bound
+	prepared.Phase = "prepared"
+	prepared.Receipt = &sessionview.PrepareShutdownReceipt{Request: prepared.Request, Status: sessionview.Prepared, Scoped: true,
+		Proof: sessionview.PrepareShutdownProof{Watermark: watermark, DirectCovered: true, InitialSequence: 1,
+			InitialRequestID: strings.Repeat("a", 32)}}
+	// Simulate interruption after the sidecar-first publication.
+	if err := writeSnajpagentArchiveDocument(&pair.sidecar, prepared); err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := readSnajpagentArchivePair(options)
+	if err != nil || recovered.journal.record.Phase != "prepared" || !reflect.DeepEqual(recovered.sidecar.record, recovered.journal.record) {
+		t.Fatalf("recovered pair = %+v, %v", recovered, err)
+	}
+	if _, err := decodeUniqueArchiveJSON([]byte(`{"schema":6,"schema":6}`)); err == nil {
+		t.Fatal("duplicate JSON key admitted")
+	}
+}

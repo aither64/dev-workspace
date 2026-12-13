@@ -1,0 +1,237 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlifecycle"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	portalweb "github.com/aither64/dev-workspace/portal/internal/web"
+	"golang.org/x/sys/unix"
+)
+
+var errSnajpagentArchive = errors.New("snajpagent archive preparation unavailable")
+var snajpagentArchiveID = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+type snajpagentArchiveOptions struct {
+	workspace, workspaceName, registry, stateRoot, packageRoot string
+	hostProfile, transitionLock, authorityDir, slug, operation string
+	transitionFD, creationFD, runtimeFD                        int
+}
+
+type snajpagentArchiveRecord = portalweb.SnajpagentArchiveRecord
+
+type snajpagentArchiveCommandScope struct {
+	ctx                           context.Context
+	cancel                        context.CancelFunc
+	options                       snajpagentArchiveOptions
+	transition, creation, runtime *os.File
+	config                        portalweb.Config
+	gateway                       string
+	check                         func(context.Context) error
+}
+
+func parseSnajpagentArchive(args []string) (snajpagentArchiveOptions, error) {
+	var options snajpagentArchiveOptions
+	var transitionFD, creationFD, runtimeFD string
+	fields := map[string]*string{
+		"--workspace": &options.workspace, "--workspace-name": &options.workspaceName,
+		"--registry": &options.registry, "--state-root": &options.stateRoot,
+		"--package-root": &options.packageRoot, "--host-profile": &options.hostProfile,
+		"--transition-lock": &options.transitionLock, "--authority-dir": &options.authorityDir,
+		"--slug": &options.slug, "--operation-id": &options.operation,
+		"--transition-fd": &transitionFD, "--creation-fd": &creationFD, "--runtime-fd": &runtimeFD,
+	}
+	if len(args) != 2*len(fields) {
+		return options, errSnajpagentArchive
+	}
+	for i := 0; i < len(args); i += 2 {
+		field := fields[args[i]]
+		if field == nil || *field != "" || args[i+1] == "" {
+			return options, errSnajpagentArchive
+		}
+		*field = args[i+1]
+	}
+	for _, path := range []string{options.workspace, options.registry, options.stateRoot, options.packageRoot,
+		options.hostProfile, options.transitionLock, options.authorityDir} {
+		if path == "/" || !canonicalAbsolutePath(path) || len(path) > 4096 || !utf8.ValidString(path) ||
+			strings.ContainsFunc(path, unicode.IsControl) {
+			return options, errSnajpagentArchive
+		}
+	}
+	if !workspaceNamePattern.MatchString(options.workspaceName) || !session.ValidSlug(options.slug) ||
+		!snajpagentArchiveID.MatchString(options.operation) ||
+		options.transitionLock != filepath.Join(options.stateRoot, "transition.lock") {
+		return options, errSnajpagentArchive
+	}
+	var err error
+	if options.transitionFD, err = strconv.Atoi(transitionFD); err != nil || options.transitionFD < 3 {
+		return options, errSnajpagentArchive
+	}
+	if options.creationFD, err = strconv.Atoi(creationFD); err != nil || options.creationFD < 3 {
+		return options, errSnajpagentArchive
+	}
+	if options.runtimeFD, err = strconv.Atoi(runtimeFD); err != nil || options.runtimeFD < 3 ||
+		options.transitionFD == options.creationFD || options.transitionFD == options.runtimeFD || options.creationFD == options.runtimeFD {
+		return options, errSnajpagentArchive
+	}
+	return options, nil
+}
+
+func handleSnajpagentArchivePreflight(args []string) error {
+	options, err := parseSnajpagentArchive(args)
+	if err != nil {
+		return err
+	}
+	scope, err := openSnajpagentArchiveCommand(options)
+	if err != nil {
+		return err
+	}
+	defer scope.close()
+	sample, err := scope.preflight(nil)
+	if err != nil {
+		return err
+	}
+	var id [16]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return errSnajpagentArchive
+	}
+	record := snajpagentArchiveRecord{Schema: 1, Phase: "sampled", OperationID: options.operation, Sample: sample,
+		Request: sessionview.PrepareShutdownRequest{
+			Owner:     sessionview.Identity{SessionID: sample.Owner.SessionID, InstanceID: sample.Owner.InstanceID},
+			RequestID: fmt.Sprintf("%x", id[:]),
+			Watermark: sessionview.DirectWatermark{Sequence: sample.Journal.Sequence, End: sample.Journal.End,
+				SHA256: sample.Journal.SHA256},
+		},
+	}
+	if err := json.NewEncoder(os.Stdout).Encode(record); err != nil {
+		return errSnajpagentArchive
+	}
+	return nil
+}
+
+func openSnajpagentArchiveCommand(options snajpagentArchiveOptions) (*snajpagentArchiveCommandScope, error) {
+	transition := os.NewFile(uintptr(options.transitionFD), "snajpagent archive transition")
+	creation := os.NewFile(uintptr(options.creationFD), "snajpagent archive creation")
+	runtime := os.NewFile(uintptr(options.runtimeFD), "snajpagent archive runtime")
+	if transition == nil || creation == nil || runtime == nil {
+		return nil, errSnajpagentArchive
+	}
+	fail := func() (*snajpagentArchiveCommandScope, error) {
+		transition.Close()
+		creation.Close()
+		runtime.Close()
+		return nil, errSnajpagentArchive
+	}
+	for _, fd := range []int{options.transitionFD, options.creationFD, options.runtimeFD} {
+		if _, err := unix.FcntlInt(uintptr(fd), unix.F_SETFD, unix.FD_CLOEXEC); err != nil {
+			return fail()
+		}
+	}
+	lockPaths := []string{options.transitionLock, filepath.Join(options.authorityDir, options.slug+".creation.lock"),
+		filepath.Join(options.authorityDir, options.slug+".lock")}
+	lockModes := []string{"shared", "exclusive", "exclusive"}
+	checkLocks := func() bool {
+		for i, fd := range []int{options.transitionFD, options.creationFD, options.runtimeFD} {
+			if !snajpagentArchiveLock(fd, lockPaths[i], lockModes[i]) {
+				return false
+			}
+		}
+		return true
+	}
+	if !checkLocks() {
+		return fail()
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		return fail()
+	}
+	resolved, err := filepath.EvalSymlinks(executable)
+	if err != nil || resolved != filepath.Join(options.packageRoot, "bin", "workspace-portal") {
+		return fail()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	registration := workspaceRegistrationCheck(options.registry)
+	serve := serveOptions{workspace: options.workspace, workspaceName: options.workspaceName,
+		userStateRoot: options.stateRoot, packageRoot: options.packageRoot, registrationMarker: options.registry,
+		hostProfile: options.hostProfile, transitionLock: options.transitionLock, authorityDir: options.authorityDir}
+	services, cold, err := loadAttachSnajpagentNewCold(ctx, serve, registration, registration)
+	if err != nil || services == nil || services.CheckAuthority == nil || cold == nil || cold(ctx, transition) != nil {
+		cancel()
+		return fail()
+	}
+	authority, err := loadInstalledSnajpagentNewAuthority()
+	if err != nil || authority.Schema != snajpagentGatewayTurnsSchema || authority.WorkspaceName != options.workspaceName ||
+		authority.WorkspaceRoot != options.workspace {
+		cancel()
+		return fail()
+	}
+	check := func(ctx context.Context) error {
+		if ctx.Err() != nil || !checkLocks() ||
+			registration(ctx, options.workspaceName, options.workspace) != nil {
+			return errSnajpagentArchive
+		}
+		return nil
+	}
+	config := portalweb.Config{Workspace: options.workspace, WorkspaceName: options.workspaceName,
+		UserStateRoot: options.stateRoot, PackageRoot: options.packageRoot, AuthorityDir: options.authorityDir,
+		TransitionLock: options.transitionLock, SnajpagentNew: services}
+	return &snajpagentArchiveCommandScope{ctx: ctx, cancel: cancel, options: options,
+		transition: transition, creation: creation, runtime: runtime, config: config,
+		gateway: authority.GatewayProvider, check: check}, nil
+}
+
+func (s *snajpagentArchiveCommandScope) close() {
+	s.cancel()
+	s.transition.Close()
+	s.creation.Close()
+	s.runtime.Close()
+}
+
+func (s *snajpagentArchiveCommandScope) preflight(drain *sessionlifecycle.StopTarget) (portalweb.SnajpagentArchiveSample, error) {
+	sample, err := portalweb.PreflightSnajpagentArchive(s.ctx, portalweb.SnajpagentArchivePreflightOptions{
+		Config: s.config, Slug: s.options.slug, OperationID: s.options.operation,
+		Transition: s.transition, Creation: s.creation, Runtime: s.runtime,
+		GatewayProvider: s.gateway, DrainTarget: drain, Check: s.check,
+	})
+	if err != nil || s.check(s.ctx) != nil {
+		return portalweb.SnajpagentArchiveSample{}, errSnajpagentArchive
+	}
+	return sample, nil
+}
+
+func (s *snajpagentArchiveCommandScope) recoverDrain(sample portalweb.SnajpagentArchiveSample) error {
+	target := sample.Target
+	err := portalweb.RecoverSnajpagentArchiveDrain(s.ctx, portalweb.SnajpagentArchivePreflightOptions{
+		Config: s.config, Slug: s.options.slug, OperationID: s.options.operation,
+		Transition: s.transition, Creation: s.creation, Runtime: s.runtime,
+		GatewayProvider: s.gateway, DrainTarget: &target, Check: s.check,
+	}, sample)
+	if err != nil || s.check(s.ctx) != nil {
+		return errSnajpagentArchive
+	}
+	return nil
+}
+
+func snajpagentArchiveLock(fd int, path, mode string) bool {
+	var named, held unix.Stat_t
+	if unix.Lstat(path, &named) != nil || unix.Fstat(fd, &held) != nil ||
+		named.Mode&unix.S_IFMT != unix.S_IFREG || held.Mode&unix.S_IFMT != unix.S_IFREG ||
+		named.Dev != held.Dev || named.Ino != held.Ino || held.Uid != uint32(os.Geteuid()) || held.Mode&0o777 != 0o600 ||
+		!retainedInventoryHasLock(fd, mode) {
+		return false
+	}
+	return true
+}

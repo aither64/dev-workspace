@@ -10,6 +10,7 @@ type ReceiptStatus string
 
 const (
 	Pending   ReceiptStatus = "pending"
+	Prepared  ReceiptStatus = "prepared"
 	Committed ReceiptStatus = "committed"
 	Rejected  ReceiptStatus = "rejected"
 	Discarded ReceiptStatus = "discarded"
@@ -115,7 +116,7 @@ func (c *Client) awaitReceipt(ctx context.Context, id string, turn turnExpectati
 	}
 	defer c.mu.Unlock()
 	if c.pendingID != id || c.pendingTurn != turn || c.pendingPause.RequestID != "" ||
-		c.pendingSelect.RequestID != "" || c.pendingDirect.RequestID != "" {
+		c.pendingSelect.RequestID != "" || c.pendingDirect.RequestID != "" || c.pendingShutdown.RequestID != "" {
 		return unknown, ErrInvalidInput
 	}
 	if c.terminal.Status == "" {
@@ -216,6 +217,17 @@ func (c *Client) retainTerminal(reply message) error {
 			return ErrProtocol
 		}
 		c.terminalDirect = receipt
+		return nil
+	}
+	if c.pendingShutdown.RequestID != "" {
+		if c.terminalShutdown.Status != "" {
+			return ErrProtocol
+		}
+		receipt, err := decodePrepareShutdownReceipt(reply, c.pendingShutdown, false)
+		if err != nil || receipt.Status == Pending {
+			return ErrProtocol
+		}
+		c.terminalShutdown = receipt
 		return nil
 	}
 	receipt, err := decodeReceipt(reply, c.pendingID, c.pendingTurn, false)

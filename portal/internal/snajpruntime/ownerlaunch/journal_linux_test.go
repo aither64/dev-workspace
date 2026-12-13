@@ -308,6 +308,253 @@ func startJournalFixture(t *testing.T, executable, directory, mode, boot string,
 	return Owner{SessionID: observeSession, InstanceID: observeInstance, BootID: boot, PID: pid, StartTicks: start}, stop
 }
 
+func stoppedJournalFixture(t *testing.T) (StoppedJournalSnapshot, func()) {
+	t.Helper()
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	boot, err := currentBootID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dotdir := filepath.Join(t.TempDir(), "dotdir")
+	dir := filepath.Join(dotdir, "sessions", observeSession)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "journal.bin"), make([]byte, 128), 0600); err != nil {
+		t.Fatal(err)
+	}
+	owner, stop := startJournalFixture(t, executable, dir, "stop idle", boot, -1)
+	state, err := ObserveState(t.Context(), dotdir, executable, owner)
+	if err != nil || state.Active || state.End != 128 {
+		t.Fatalf("freeze original idle owner: %+v, %v", state, err)
+	}
+	identity := func(path string) JournalFileID {
+		var stat unix.Stat_t
+		if err := unix.Lstat(path, &stat); err != nil {
+			t.Fatal(err)
+		}
+		return journalFileID(&stat)
+	}
+	return StoppedJournalSnapshot{JournalSnapshot: JournalSnapshot{
+		Dotdir: dotdir, Executable: executable, Owner: owner, Directory: identity(dir),
+		Journal: identity(filepath.Join(dir, "journal.bin")), Sequence: state.Sequence, End: state.End, SHA256: state.SHA256,
+	}, Lock: identity(filepath.Join(dir, "lock"))}, stop
+}
+
+func TestStoppedJournalPinExcludesPOSIXWriter(t *testing.T) {
+	want, stop := stoppedJournalFixture(t)
+	ctx := t.Context()
+	group, err := workerCgroup(want.Owner.PID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := SnapshotStoppedJournal(ctx, want.JournalSnapshot, group); err != nil || got != want {
+		t.Fatalf("snapshot live stopped source = %+v, %v", got, err)
+	}
+	if got, err := SnapshotStoppedJournal(ctx, want.JournalSnapshot, group+"/other"); err == nil || got != (StoppedJournalSnapshot{}) {
+		t.Fatalf("wrong group captured stopped source = %+v, %v", got, err)
+	}
+	stopped, allowed, checks := false, true, 0
+	check := func(ctx context.Context, supplied StoppedJournalSnapshot) error {
+		checks++
+		if !stopped || !allowed || supplied != want {
+			return errJournalCustody
+		}
+		return ctx.Err()
+	}
+	for _, proof := range []func(context.Context, StoppedJournalSnapshot) error{
+		nil, check, func(context.Context, StoppedJournalSnapshot) error { return nil },
+	} {
+		if pin, err := OpenStoppedJournal(ctx, want, proof); pin != nil || !errors.Is(err, errJournalCustody) {
+			t.Fatalf("stopped admission admitted a live writer: %v", err)
+		}
+	}
+	dir := filepath.Join(want.Dotdir, "sessions", want.Owner.SessionID)
+	if pid, err := writerPID(dir); err != nil || pid != want.Owner.PID {
+		t.Fatalf("refusal disturbed the actual writer: %d, %v", pid, err)
+	}
+	assertStoppedJournalFDs(t, want.Dotdir, 0)
+	stop()
+	stopped = true
+	checks = 0
+	pin, err := OpenStoppedJournal(ctx, want, check)
+	if err != nil || checks != 2 {
+		t.Fatalf("pin after original exit: %v, checks %d", err, checks)
+	}
+	defer pin.Close()
+	assertStoppedJournalFDs(t, want.Dotdir, 3)
+	// A conflict beyond byte zero requires the pin to cover the whole file.
+	lock, err := os.OpenFile(filepath.Join(dir, "lock"), os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tryWrite := func() error {
+		return unix.FcntlFlock(lock.Fd(), unix.F_SETLK, &unix.Flock_t{Type: unix.F_WRLCK, Whence: io.SeekStart, Start: 128, Len: 1})
+	}
+	if err := tryWrite(); !errors.Is(err, unix.EAGAIN) && !errors.Is(err, unix.EACCES) {
+		lock.Close()
+		t.Fatalf("pin did not exclude a POSIX writer: %v", err)
+	}
+	// Closing that separate description must not release the OFD lock.
+	lock.Close()
+	lock, err = os.OpenFile(filepath.Join(dir, "lock"), os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err := tryWrite(); !errors.Is(err, unix.EAGAIN) && !errors.Is(err, unix.EACCES) {
+		t.Fatalf("a metadata close released the OFD lock: %v", err)
+	}
+	if err := pin.Recheck(ctx); err != nil || checks != 3 {
+		t.Fatalf("exact stopped recheck: %v, checks %d", err, checks)
+	}
+	allowed = false
+	if err := pin.Recheck(ctx); !errors.Is(err, errJournalCustody) {
+		t.Fatalf("recheck after access loss: %v", err)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := pin.Recheck(canceled); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled pin recheck: %v", err)
+	}
+	pin.Close()
+	pin.Close()
+	assertStoppedJournalFDs(t, want.Dotdir, 1) // Only the test's contender.
+	if err := tryWrite(); err != nil {
+		t.Fatalf("released pin still excludes the writer: %v", err)
+	}
+}
+
+func TestStoppedJournalPinRejectsChangedNamesAndEOF(t *testing.T) {
+	want, stop := stoppedJournalFixture(t)
+	stop()
+	ctx := t.Context()
+	check := func(ctx context.Context, supplied StoppedJournalSnapshot) error {
+		if supplied.Owner != want.Owner {
+			return errJournalCustody
+		}
+		return ctx.Err()
+	}
+	for _, change := range []func(*StoppedJournalSnapshot){
+		func(s *StoppedJournalSnapshot) { s.Owner.StartTicks++ },
+		func(s *StoppedJournalSnapshot) { s.Directory.Inode++ },
+		func(s *StoppedJournalSnapshot) { s.Lock.Inode++ },
+		func(s *StoppedJournalSnapshot) { s.Journal.Inode++ },
+	} {
+		stale := want
+		change(&stale)
+		if pin, err := OpenStoppedJournal(ctx, stale, check); pin != nil || !errors.Is(err, errJournalCustody) {
+			t.Fatalf("stale frozen identities were accepted: %v", err)
+		}
+		assertStoppedJournalFDs(t, want.Dotdir, 0)
+	}
+	dir := filepath.Join(want.Dotdir, "sessions", want.Owner.SessionID)
+	for _, fault := range []string{"directory", "lock", "journal.bin", "missing lock", "symlink journal", "suffix", "truncation", "cancel during admission"} {
+		t.Run(fault, func(t *testing.T) {
+			admission := check
+			pin, err := OpenStoppedJournal(ctx, want, func(ctx context.Context, s StoppedJournalSnapshot) error {
+				return admission(ctx, s)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pin.Close()
+			journal := filepath.Join(dir, "journal.bin")
+			switch fault {
+			case "suffix", "truncation":
+				offset := int64(1)
+				if fault == "truncation" {
+					offset = -1
+				}
+				if err := os.Truncate(journal, int64(want.End)+offset); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					if err := os.Truncate(journal, int64(want.End)); err != nil {
+						t.Error(err)
+					}
+				})
+			case "cancel during admission":
+				call, cancel := context.WithCancel(ctx)
+				defer cancel()
+				admission = func(context.Context, StoppedJournalSnapshot) error { cancel(); return nil }
+				if err := pin.Recheck(call); !errors.Is(err, context.Canceled) {
+					t.Fatalf("recheck canceled during admission: %v", err)
+				}
+				return
+			default:
+				path := filepath.Join(dir, fault)
+				switch fault {
+				case "directory":
+					path = dir
+				case "missing lock":
+					path = filepath.Join(dir, "lock")
+				case "symlink journal":
+					path = journal
+				}
+				if err := os.Rename(path, path+".old"); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+						t.Error(err)
+					}
+					if err := os.Rename(path+".old", path); err != nil {
+						t.Error(err)
+					}
+				})
+				switch fault {
+				case "directory":
+					err = os.Mkdir(path, 0700)
+				case "lock":
+					err = os.WriteFile(path, nil, 0600)
+				case "journal.bin":
+					err = os.WriteFile(path, make([]byte, want.End), 0600)
+				case "symlink journal":
+					err = os.Symlink(path+".old", path)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := pin.Recheck(ctx); !errors.Is(err, errJournalCustody) {
+				t.Fatalf("changed source retained custody: %v", err)
+			}
+			if other, err := OpenStoppedJournal(ctx, want, check); other != nil || !errors.Is(err, errJournalCustody) {
+				t.Fatalf("changed source reopened: %v", err)
+			}
+			pin.Close()
+			assertStoppedJournalFDs(t, want.Dotdir, 0)
+			if fault == "missing lock" {
+				if _, err := os.Lstat(filepath.Join(dir, "lock")); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("refused read created a lock: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func assertStoppedJournalFDs(t *testing.T, dotdir string, count int) {
+	t.Helper()
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var actual int
+	for _, entry := range entries {
+		name, _ := os.Readlink(filepath.Join("/proc/self/fd", entry.Name()))
+		if strings.HasPrefix(name, dotdir+"/") {
+			actual++
+		}
+	}
+	if actual != count {
+		t.Fatalf("retained journal descriptors = %d, want %d", actual, count)
+	}
+}
+
 // The fixture owns real Linux directory and journal descriptors and a POSIX
 // writer lock. Its socket supports passive hello and state only.
 func TestJournalPinOwnerProcess(t *testing.T) {

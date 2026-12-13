@@ -1,0 +1,466 @@
+package web
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"math"
+	"os"
+	"path/filepath"
+	"reflect"
+
+	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
+	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
+	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
+	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/primaryselection"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlifecycle"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/stop"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
+	"github.com/aither64/dev-workspace/portal/internal/userstate"
+	"golang.org/x/sys/unix"
+)
+
+type snajpagentArchiveLocks struct {
+	transition, creation, runtime *os.File
+}
+
+// The parent confirms the named transition SH, creation EX and runtime EX
+// on these exact descriptions. It keeps them held through return and cancels
+// each original admission lifetime synchronously on withdrawal.
+type snajpagentArchiveAccess struct {
+	locks                         snajpagentArchiveLocks
+	target                        sessionlifecycle.StopTarget
+	confirm                       func(context.Context, sessionlifecycle.ArchiveRequest, sessionlifecycle.StopTarget, snajpagentArchiveLocks) error
+	read                          SnajpagentReceiptAdmit
+	archiveLifetime, readLifetime context.Context
+}
+
+type snajpagentArchiveHost interface {
+	ValidateRequest(supervisor.Descriptor, hostcontroller.RequestRef) error
+	InspectCurrent(context.Context, hostcontroller.InvocationRef) (hostcontroller.HostObservation, error)
+	ObserveReady(context.Context, supervisor.Descriptor, hostcontroller.HostObservation, string, uint32) (supervisor.Observation, error)
+	ExchangeWorker(context.Context, hostcontroller.HostObservation, supervisor.Observation, uint32, supervisor.WorkerOperation, supervisor.WorkerRequestRef) (supervisor.WorkerWireReply, error)
+}
+
+type snajpagentArchiveServices struct {
+	host              snajpagentArchiveHost
+	hostRoot, gateway string
+	storeVersion      int
+	detached          func(context.Context, string, string, ownerlaunch.Owner) error
+	open              func(context.Context, *history.HelperPool, snajpagentProtectedSourceRequest) (snajpagentPinnedHistory, error)
+	snapshot          func(context.Context, ownerlaunch.JournalSnapshot, string) (ownerlaunch.StoppedJournalSnapshot, error)
+}
+
+type SnajpagentArchiveSample struct {
+	Target           sessionlifecycle.StopTarget        `json:"target"`
+	Owner            ownerlaunch.Owner                  `json:"owner"`
+	LeadIncarnation  string                             `json:"lead_incarnation"`
+	ReadySHA256      string                             `json:"ready_sha256"`
+	InitialRequestID string                             `json:"initial_request_id"`
+	InitialSequence  uint64                             `json:"initial_seq"`
+	ReceiptID        string                             `json:"receipt_id"`
+	ReceiptSHA256    string                             `json:"receipt_sha256"`
+	Socket           string                             `json:"socket"`
+	ControlGroup     string                             `json:"control_group"`
+	Journal          ownerlaunch.StoppedJournalSnapshot `json:"journal"`
+}
+
+// preflightSnajpagentArchive samples the original closed lead before any
+// preparation. Neither the result nor any underlying observation grants an
+// effect or reserves that idle boundary after return. The v1 store keeps every
+// logical row and intent intact. SQLite may perform normal WAL housekeeping
+// on open and close.
+func (s *Server) preflightSnajpagentArchive(ctx context.Context, request sessionlifecycle.ArchiveRequest,
+	access snajpagentArchiveAccess, services snajpagentArchiveServices,
+) (sample SnajpagentArchiveSample, result error) {
+	creation := request.Creation
+	scope := SnajpagentReceiptScope{
+		WorkspaceName: s.config.WorkspaceName, Workspace: s.config.Workspace,
+		UserStateRoot: s.config.UserStateRoot, Slug: creation.Session.Slug,
+	}
+	if !scope.valid() || request.Mode != "archived" || !messageDigestPattern.MatchString(request.OperationID) ||
+		creation.Session.Workspace != scope.Workspace || creation.Session != access.target.Session ||
+		!messageDigestPattern.MatchString(creation.LeadIncarnation) || access.confirm == nil || access.read == nil ||
+		services.host == nil || !filepath.IsAbs(services.hostRoot) || filepath.Clean(services.hostRoot) != services.hostRoot ||
+		services.hostRoot == "/" || !codexproviders.ValidID(services.gateway) || services.gateway == "openai" ||
+		s.installedTeams == nil || s.installedTeams.Managed || !access.current(ctx) {
+		return sample, sessionlaunch.ErrHeld
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stopArchive := context.AfterFunc(access.archiveLifetime, cancel)
+	defer stopArchive()
+	stopRead := context.AfterFunc(access.readLifetime, cancel)
+	defer stopRead()
+
+	local := func(ctx context.Context) bool {
+		return s.archiveLocksCurrent(scope.Slug, access.locks) && access.current(ctx)
+	}
+	check := func(ctx context.Context) error {
+		if !local(ctx) || access.confirm(ctx, request, access.target, access.locks) != nil || !local(ctx) {
+			return sessionlaunch.ErrHeld
+		}
+		return nil
+	}
+	if check(ctx) != nil {
+		return sample, sessionlaunch.ErrHeld
+	}
+	ref := agentbackend.ConversationRef{Session: creation.Session, Backend: snajpagentNewBackend,
+		Member: "lead", Incarnation: creation.LeadIncarnation}
+	release, err := s.lockSnajpagentDeliveryDestination(ctx, ref)
+	if err != nil {
+		return sample, sessionlaunch.ErrHeld
+	}
+	defer func() {
+		result = finishSnajpagentArchive(release, func() bool { return local(ctx) }, result)
+		if result != nil {
+			sample = SnajpagentArchiveSample{}
+		}
+	}()
+
+	admit := func(ctx context.Context, selected SnajpagentReceiptScope) (SnajpagentReceiptAdmission, error) {
+		if selected != scope || check(ctx) != nil {
+			return SnajpagentReceiptAdmission{}, sessionlaunch.ErrHeld
+		}
+		proof, err := access.read(ctx, selected)
+		if err != nil || proof.ExpectedReceiptID != creation.ReceiptID || proof.ExpectedReceiptSHA256 == "" ||
+			!local(ctx) {
+			return SnajpagentReceiptAdmission{}, sessionlaunch.ErrHeld
+		}
+		return proof, nil
+	}
+	lead, proof, err := s.openSnajpagentArchiveLead(ctx, scope, request, access, services, admit)
+	if err != nil {
+		return sample, sessionlaunch.ErrHeld
+	}
+	ref.NativeID = lead.Owner.SessionID
+	settled, err := (stop.Store{Root: scope.UserStateRoot}).ReadSettled(stop.Target{
+		Execution:    agentbackend.ExecutionHandle{Conversation: ref, Generation: lead.Owner.InstanceID},
+		OriginalRoot: lead.Owner.SessionID, BindingRevision: lead.Binding.Revision, Owner: lead.Owner,
+	})
+	if err != nil {
+		return sample, sessionlaunch.ErrHeld
+	}
+	recheck := func(ctx context.Context) error {
+		return recheckSnajpagentReceiptAdmission(ctx, scope, admit, proof)
+	}
+	last, err := readSnajpagentArchiveDirect(ctx, scope, ref, lead, proof, settled, services.storeVersion, recheck)
+	if err != nil || recheck(ctx) != nil {
+		return sample, sessionlaunch.ErrHeld
+	}
+	reopen := func(ctx context.Context) error {
+		current, admission, err := s.openSnajpagentArchiveLead(ctx, scope, request, access, services, admit)
+		if err != nil || admission != proof || !reflect.DeepEqual(current, lead) {
+			return sessionlaunch.ErrHeld
+		}
+		return nil
+	}
+	snapshot, err := verifySnajpagentArchiveIdle(ctx, services, lead, ref, settled, last, recheck, reopen, local)
+	if err != nil || !local(ctx) {
+		return sample, sessionlaunch.ErrHeld
+	}
+	ready, err := json.Marshal(lead)
+	if err != nil {
+		return sample, sessionlaunch.ErrHeld
+	}
+	digest := sha256.Sum256(ready)
+	sample = SnajpagentArchiveSample{
+		Target: access.target, Owner: lead.Owner, LeadIncarnation: lead.Spec.LeadIncarnation,
+		ReadySHA256:      hex.EncodeToString(digest[:]),
+		InitialRequestID: lead.Input.RequestID, InitialSequence: lead.Input.Sequence,
+		ReceiptID: proof.ExpectedReceiptID, ReceiptSHA256: proof.ExpectedReceiptSHA256,
+		Socket: filepath.Join(lead.Spec.InstanceDirectory, "control.sock"), ControlGroup: lead.Running.ControlGroup,
+		Journal: snapshot,
+	}
+	return sample, nil
+}
+
+// The destination release can outlast the original admission. Check both
+// lifetimes and the borrowed names after it, without a waiting callback.
+func finishSnajpagentArchive(release func(), current func() bool, result error) error {
+	release()
+	if result == nil && !current() {
+		return sessionlaunch.ErrHeld
+	}
+	return result
+}
+
+func (a snajpagentArchiveAccess) current(ctx context.Context) bool {
+	return a.archiveLifetime != nil && a.readLifetime != nil && a.archiveLifetime.Done() != nil &&
+		a.readLifetime.Done() != nil && a.archiveLifetime.Err() == nil && a.readLifetime.Err() == nil && ctx.Err() == nil
+}
+
+func (s *Server) archiveLocksCurrent(slug string, locks snajpagentArchiveLocks) bool {
+	return locks.transition != nil && locks.creation != nil && locks.runtime != nil &&
+		sameSnajpagentHistoryLock(locks.transition, s.config.TransitionLock) &&
+		sameSnajpagentHistoryLock(locks.creation, filepath.Join(s.config.AuthorityDir, slug+".creation.lock")) &&
+		sameSnajpagentHistoryLock(locks.runtime, filepath.Join(s.config.AuthorityDir, slug+".lock"))
+}
+
+func (s *Server) openSnajpagentArchiveLead(ctx context.Context, scope SnajpagentReceiptScope, request sessionlifecycle.ArchiveRequest,
+	access snajpagentArchiveAccess, services snajpagentArchiveServices, admit SnajpagentReceiptAdmit,
+) (sessionlaunch.LeadCustody, SnajpagentReceiptAdmission, error) {
+	var zero sessionlaunch.LeadCustody
+	var noProof SnajpagentReceiptAdmission
+	retained, err := openAdmittedSnajpagentReceipt(ctx, scope, admit)
+	if err != nil {
+		return zero, noProof, sessionlaunch.ErrHeld
+	}
+	if err := retained.directory.Close(); err != nil {
+		return zero, noProof, sessionlaunch.ErrHeld
+	}
+	input := retained.receipt.Request
+	if retained.facts.Creation != request.Creation || input.Profile != providerconfig.Gateway ||
+		input.HostProvider != services.gateway || input.AutomaticGoal || input.InitialInput.Text == "" ||
+		len(input.InitialInput.AttachmentIDs) != 0 ||
+		s.requireSnajpagentCreationAdmission(ctx, access.locks.transition, retained.receipt) != nil {
+		return zero, noProof, sessionlaunch.ErrHeld
+	}
+	binding, err := (session.BackendBindingStore{Root: scope.UserStateRoot, Workspace: scope.Workspace}).LoadRetained(scope.Slug)
+	if err != nil || len(binding.Conversations) != 1 || binding.Conversations[0].Address != "lead" ||
+		binding.Conversations[0].Incarnation != request.Creation.LeadIncarnation {
+		return zero, noProof, sessionlaunch.ErrHeld
+	}
+	frozen := func(ctx context.Context, selected SnajpagentReceiptScope) (SnajpagentReceiptAdmission, error) {
+		if recheckSnajpagentReceiptAdmission(ctx, selected, admit, retained.admission) != nil {
+			return noProof, sessionlaunch.ErrHeld
+		}
+		return retained.admission, nil
+	}
+	lead, err := OpenSnajpagentReadyLead(ctx, scope, binding, frozen)
+	if err != nil || lead.Spec.Worker.ManagedNewV1 == "" ||
+		lead.Spec.Descriptor.AppStorePath != s.config.PackageRoot || lead.Spec.WorkspaceUID == 0 ||
+		lead.Spec.WorkspaceUID != uint32(os.Geteuid()) ||
+		lead.Spec.InstanceDirectory != filepath.Join(services.hostRoot, "instances", lead.Spec.Descriptor.InstanceID) ||
+		lead.Spec.Worker.WorkingDirectory != filepath.Join(scope.Workspace, "work", scope.Slug) {
+		return zero, noProof, sessionlaunch.ErrHeld
+	}
+	target, err := (sessionlifecycle.Retained{Binding: lead.Binding, Descriptor: lead.Spec.Descriptor,
+		Invocation: lead.Running.InvocationRef}).Target()
+	if err != nil || target != access.target ||
+		!emptySnajpagentClaimDirectory(scope.UserStateRoot, (primaryselection.Store{Root: scope.UserStateRoot}).RetainedDirectory(scope.Workspace)) {
+		return zero, noProof, sessionlaunch.ErrHeld
+	}
+	team := userstate.WorkspaceDirectory(scope.UserStateRoot, "codex-teams", scope.Workspace)
+	directory, err := openRetainedSnajpagentDirectory(scope.UserStateRoot, "codex-teams", filepath.Base(team))
+	if err != nil {
+		return zero, noProof, sessionlaunch.ErrHeld
+	}
+	var info unix.Stat_t
+	err = unix.Fstatat(int(directory.Fd()), scope.Slug+".json", &info, unix.AT_SYMLINK_NOFOLLOW)
+	closeErr := directory.Close()
+	if !errors.Is(err, os.ErrNotExist) || closeErr != nil {
+		return zero, noProof, sessionlaunch.ErrHeld
+	}
+	return lead, retained.admission, nil
+}
+
+func readSnajpagentArchiveDirect(ctx context.Context, scope SnajpagentReceiptScope, ref agentbackend.ConversationRef,
+	lead sessionlaunch.LeadCustody, proof SnajpagentReceiptAdmission, settled stop.Settled, storeVersion int,
+	check func(context.Context) error,
+) (uint64, error) {
+	store, err := inputdelivery.OpenProvisionedManaged(ctx, scope.UserStateRoot, inputdelivery.ManagedProvisionScope{
+		WorkspaceName: scope.WorkspaceName, Workspace: scope.Workspace, StoreVersion: storeVersion,
+	}, func(ctx context.Context, run func() error) error {
+		// The opener and caller use WithoutCancel only to close their own
+		// handle under the borrowed exclusion. Cleanup needs no read grant.
+		if ctx.Done() != nil && check(ctx) != nil {
+			return sessionlaunch.ErrHeld
+		}
+		return run()
+	})
+	if err != nil {
+		return 0, sessionlaunch.ErrHeld
+	}
+	last := lead.Input.Sequence
+	pending := false
+	if storeVersion == 2 {
+		pending, err = store.SelectionPending(ctx)
+	} else if storeVersion != 1 {
+		err = inputdelivery.ErrInvalid
+	}
+	team := false
+	if err == nil && !pending {
+		team, err = store.HasTeamAttempts(ctx, ref.Session)
+	}
+	if err == nil && !team {
+		err = store.ReadDirect(ctx, ref.Session, func(row inputdelivery.ManagedAttempt) bool {
+			seq, ok := snajpagentArchiveDirectSequence(ref, lead, proof, settled, row)
+			if ok {
+				last = max(last, seq)
+			}
+			return ok
+		})
+	}
+	closeErr := store.Close(context.WithoutCancel(ctx))
+	if pending || team || err != nil || closeErr != nil {
+		return 0, sessionlaunch.ErrHeld
+	}
+	return last, nil
+}
+
+func snajpagentArchiveDirectSequence(ref agentbackend.ConversationRef, lead sessionlaunch.LeadCustody,
+	proof SnajpagentReceiptAdmission, settled stop.Settled, row inputdelivery.ManagedAttempt,
+) (uint64, bool) {
+	if row.Retired || !row.InputIssued || row.Claim == nil || row.Key.Member != ref.Member ||
+		row.Key.Conversation != ref.Incarnation {
+		return 0, false
+	}
+	id := row.Claim.RequestID
+	if id == lead.Input.RequestID || id == settled.PauseID || id == settled.CancelID {
+		return 0, false
+	}
+	intent := snajpagentDirectIntent{Recipient: ref, BrowserID: row.Key.ExternalID, Text: row.Intent.Wire,
+		Selection: row.Intent.Selection, Frontier: sessionview.DirectWatermark(row.Intent.Frontier)}
+	delivery := snajpagentDirectDelivery{intent: intent, key: row.Key, admission: proof,
+		access: snajpagentDirectAccess{Owner: lead.Owner}}
+	want := delivery.reservation(id, row.Intent.ControllerGeneration)
+	if !reflect.DeepEqual(want.Intent, row.Intent) || *want.Claim != *row.Claim {
+		return 0, false
+	}
+	owner := sessionview.Identity{SessionID: lead.Owner.SessionID, InstanceID: lead.Owner.InstanceID}
+	request, err := sessionview.NewDirectRequest(owner, id, row.Intent.ControllerGeneration, intent.Frontier, intent.Text)
+	if err != nil {
+		return 0, false
+	}
+	receipt, err := snajpagentSavedDirectReceipt(row.InputProof, request)
+	return receipt.Sequence, err == nil && (receipt.Status == sessionview.Committed || receipt.Status == sessionview.Rejected)
+}
+
+type snajpagentArchiveCurrentHost struct {
+	snajpagentArchiveHost
+	invocation hostcontroller.InvocationRef
+	check      func(context.Context) error
+}
+
+func (h snajpagentArchiveCurrentHost) Inspect(ctx context.Context, request hostcontroller.RequestRef) (hostcontroller.HostObservation, error) {
+	if request != h.invocation.RequestRef || h.check(ctx) != nil {
+		return hostcontroller.HostObservation{}, sessionlaunch.ErrHeld
+	}
+	return h.InspectCurrent(ctx, h.invocation)
+}
+
+func (h snajpagentArchiveCurrentHost) ObserveReady(ctx context.Context, descriptor supervisor.Descriptor,
+	observation hostcontroller.HostObservation, socket string, uid uint32,
+) (supervisor.Observation, error) {
+	if h.check(ctx) != nil {
+		return supervisor.Observation{}, sessionlaunch.ErrHeld
+	}
+	return h.snajpagentArchiveHost.ObserveReady(ctx, descriptor, observation, socket, uid)
+}
+
+func (h snajpagentArchiveCurrentHost) ExchangeWorker(ctx context.Context, observation hostcontroller.HostObservation,
+	ready supervisor.Observation, uid uint32, operation supervisor.WorkerOperation, worker supervisor.WorkerRequestRef,
+) (supervisor.WorkerWireReply, error) {
+	if h.check(ctx) != nil {
+		return supervisor.WorkerWireReply{}, sessionlaunch.ErrHeld
+	}
+	return h.snajpagentArchiveHost.ExchangeWorker(ctx, observation, ready, uid, operation, worker)
+}
+
+func verifySnajpagentArchiveIdle(ctx context.Context, services snajpagentArchiveServices, lead sessionlaunch.LeadCustody,
+	ref agentbackend.ConversationRef, settled stop.Settled, last uint64, check, reopen func(context.Context) error,
+	local func(context.Context) bool,
+) (ownerlaunch.StoppedJournalSnapshot, error) {
+	var zero ownerlaunch.StoppedJournalSnapshot
+	host := snajpagentArchiveCurrentHost{snajpagentArchiveHost: services.host, invocation: lead.Running.InvocationRef, check: check}
+	verifyOwner := func(ctx context.Context) (string, error) {
+		if check(ctx) != nil || host.ValidateRequest(lead.Spec.Descriptor, lead.Host) != nil {
+			return "", sessionlaunch.ErrHeld
+		}
+		return verifySnajpagentHistoryOwner(ctx, host, lead)
+	}
+	group, err := verifyOwner(ctx)
+	if err != nil || check(ctx) != nil {
+		return zero, sessionlaunch.ErrHeld
+	}
+	dotdir := filepath.Join(lead.Spec.InstanceDirectory, "members", "lead", "dotdir")
+	executable := filepath.Join(lead.Spec.Descriptor.AppStorePath, "bin", "snajpagent")
+	if services.detached == nil {
+		services.detached = ownerlaunch.VerifyDetached
+	}
+	if services.open == nil {
+		services.open = openSnajpagentProtectedSource
+	}
+	if services.detached(ctx, dotdir, executable, lead.Owner) != nil || check(ctx) != nil {
+		return zero, sessionlaunch.ErrHeld
+	}
+	pool := history.NewHelperPool()
+	defer pool.Close()
+	pin, err := services.open(ctx, pool, snajpagentProtectedSourceRequest{
+		dotdir: dotdir, executable: executable, cgroup: group, owner: lead.Owner, ref: ref,
+		policyRevision: "protected-pairs-v1", initialID: lead.Input.RequestID, initialSequence: lead.Input.Sequence, paging: true,
+	})
+	if pin.close != nil {
+		defer pin.close()
+	}
+	bound := pin.bound
+	if err != nil || pin.close == nil || pin.observe == nil || pin.source == nil ||
+		bound.Sequence < last || bound.Sequence > math.MaxInt64 || bound.End == 0 || bound.End > math.MaxInt64 ||
+		!messageDigestPattern.MatchString(bound.SHA256) || pin.snapshot.Owner != lead.Owner ||
+		pin.snapshot.Dotdir != dotdir || pin.snapshot.Executable != executable ||
+		bound != (history.Watermark{Sequence: pin.snapshot.Sequence, End: pin.snapshot.End, SHA256: pin.snapshot.SHA256}) ||
+		check(ctx) != nil || !archiveJournalAtEOF(pin.snapshot) {
+		return zero, sessionlaunch.ErrHeld
+	}
+	idle := func(ctx context.Context) bool {
+		state, err := pin.observe(ctx)
+		return err == nil && archiveIdleAt(state, lead.Owner, bound, settled)
+	}
+	if !idle(ctx) || check(ctx) != nil {
+		return zero, sessionlaunch.ErrHeld
+	}
+	page, err := pin.source.ReadHistoryPage(ctx, history.PageRequest{Target: ref, Watermark: bound, Before: bound.Sequence + 1})
+	if err != nil || page.Target != ref || page.Watermark != bound || len(page.Rows) == 0 || len(page.Rows)%2 != 0 {
+		return zero, sessionlaunch.ErrHeld
+	}
+	pool.Close()
+	if reopen(ctx) != nil {
+		return zero, sessionlaunch.ErrHeld
+	}
+	if current, err := verifyOwner(ctx); err != nil || current != group || check(ctx) != nil {
+		return zero, sessionlaunch.ErrHeld
+	}
+	if services.detached(ctx, dotdir, executable, lead.Owner) != nil || !local(ctx) ||
+		!idle(ctx) || !archiveJournalAtEOF(pin.snapshot) {
+		return zero, sessionlaunch.ErrHeld
+	}
+	if services.snapshot == nil {
+		services.snapshot = ownerlaunch.SnapshotStoppedJournal
+	}
+	stopped, err := services.snapshot(ctx, pin.snapshot, group)
+	if err != nil || check(ctx) != nil || !local(ctx) {
+		return zero, sessionlaunch.ErrHeld
+	}
+	return stopped, nil
+}
+
+func archiveIdleAt(state sessionview.State, owner ownerlaunch.Owner, bound history.Watermark, settled stop.Settled) bool {
+	goals := state.ActiveGoals
+	return !state.Active && state.ActiveTurnID == "" && state.ManagedNewOffV1 && state.Provider == string(providerconfig.Gateway) &&
+		goals.Owner == (sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID}) &&
+		goals.TurnID == "" && goals.ActiveGoalCount == 0 && goals.GoalSetRevision <= bound.Sequence &&
+		bound == (history.Watermark{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}) &&
+		(settled.FinalIdle == (stop.Bound{}) ||
+			settled.FinalIdle == stop.Bound(bound) && settled.GoalSetRevision == goals.GoalSetRevision)
+}
+
+func archiveJournalAtEOF(snapshot ownerlaunch.JournalSnapshot) bool {
+	directory := filepath.Join(snapshot.Dotdir, "sessions", snapshot.Owner.SessionID)
+	var dir, journal unix.Stat_t
+	return snapshot.Directory.Inode != 0 && snapshot.Journal.Inode != 0 &&
+		unix.Lstat(directory, &dir) == nil && dir.Mode&unix.S_IFMT == unix.S_IFDIR &&
+		(ownerlaunch.JournalFileID{Device: dir.Dev, Inode: dir.Ino}) == snapshot.Directory &&
+		unix.Lstat(filepath.Join(directory, "journal.bin"), &journal) == nil && journal.Mode&unix.S_IFMT == unix.S_IFREG &&
+		(ownerlaunch.JournalFileID{Device: journal.Dev, Inode: journal.Ino}) == snapshot.Journal &&
+		journal.Size == int64(snapshot.End)
+}

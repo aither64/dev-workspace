@@ -143,6 +143,25 @@ func (c *Controller) Inspect(ctx context.Context, ref RequestRef) (HostObservati
 	return c.request(ctx, "inspect", ref, nil)
 }
 
+// InspectCurrent verifies the exact current host invocation without creating
+// a drain receipt. A historical Inspect result cannot substitute for this check.
+func (c *Controller) InspectCurrent(ctx context.Context, ref InvocationRef) (HostObservation, error) {
+	if !ref.valid() {
+		return HostObservation{}, fmt.Errorf("%w: invalid current inspection reference", ErrIdentity)
+	}
+	result, err := c.request(ctx, "inspect-current", ref.RequestRef, &ref)
+	if err != nil {
+		return HostObservation{}, err
+	}
+	if result.Outcome != Running && result.Outcome != Stopped {
+		return result, fmt.Errorf("%w: current host invocation unproved", ErrUnavailable)
+	}
+	if result.InvocationRef != ref {
+		return HostObservation{}, fmt.Errorf("%w: current inspection result differs from the requested invocation", ErrUnavailable)
+	}
+	return result, nil
+}
+
 // Stop first compares the exact invocation against a fresh host observation,
 // then submits the helper's conditional stop. Even a stopped observation can
 // need the exact stop replay to persist the host drain receipt.
@@ -167,7 +186,7 @@ func (c *Controller) Stop(ctx context.Context, ref InvocationRef) (HostObservati
 	return result, err
 }
 
-func (c *Controller) request(ctx context.Context, verb string, ref RequestRef, stop *InvocationRef) (HostObservation, error) {
+func (c *Controller) request(ctx context.Context, verb string, ref RequestRef, exact *InvocationRef) (HostObservation, error) {
 	if !ref.valid() {
 		return HostObservation{}, fmt.Errorf("%w: invalid host request reference", ErrIdentity)
 	}
@@ -175,8 +194,8 @@ func (c *Controller) request(ctx context.Context, verb string, ref RequestRef, s
 		return HostObservation{}, err
 	}
 	args := []string{verb, "--instance", ref.InstanceID, "--request", ref.RequestID, "--digest", ref.Digest}
-	if stop != nil {
-		args = append(args, "--boot-id", stop.BootID, "--invocation-id", stop.InvocationID)
+	if exact != nil {
+		args = append(args, "--boot-id", exact.BootID, "--invocation-id", exact.InvocationID)
 	}
 	ctx, cancel := context.WithTimeout(ctx, HelperTimeout)
 	defer cancel()

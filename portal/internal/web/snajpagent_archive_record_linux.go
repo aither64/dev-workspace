@@ -1,0 +1,328 @@
+//go:build linux
+
+package web
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"math"
+	"os"
+	"path/filepath"
+	"reflect"
+	"regexp"
+	"time"
+
+	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
+	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlifecycle"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/userstate"
+	"golang.org/x/sys/unix"
+)
+
+var snajpagentArchiveRequestID = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
+// SnajpagentArchiveRecord is the backend-owned portion of the ordinary
+// lifecycle journal and its recovery copy. It is not a second registry.
+type SnajpagentArchiveRecord struct {
+	Schema      int                                 `json:"schema"`
+	Phase       string                              `json:"phase"`
+	OperationID string                              `json:"operation_id"`
+	Sample      SnajpagentArchiveSample             `json:"sample"`
+	Request     sessionview.PrepareShutdownRequest  `json:"prepare"`
+	Receipt     *sessionview.PrepareShutdownReceipt `json:"receipt,omitempty"`
+	Drained     *sessionlifecycle.StopTarget        `json:"drained,omitempty"`
+}
+
+// Valid requires the exact lifecycle scope and every projected stopped key.
+func (r SnajpagentArchiveRecord) Valid(operation, workspace, slug string) bool {
+	journal := r.Sample.Journal
+	if r.Schema != 1 || r.OperationID != operation || !snajpagentArchiveRequestID.MatchString(r.Request.RequestID) ||
+		r.Sample.Target.Session.Workspace != workspace || r.Sample.Target.Session.Slug != slug ||
+		!messageDigestPattern.MatchString(r.Sample.Target.Session.Incarnation) ||
+		r.Sample.Target.BindingRevision != 3 || !messageDigestPattern.MatchString(r.Sample.Target.BindingDigest) ||
+		!messageDigestPattern.MatchString(r.Sample.LeadIncarnation) ||
+		!messageDigestPattern.MatchString(r.Sample.ReadySHA256) ||
+		!messageDigestPattern.MatchString(r.Sample.ReceiptID) || !messageDigestPattern.MatchString(r.Sample.ReceiptSHA256) ||
+		!snajpagentArchiveRequestID.MatchString(r.Sample.InitialRequestID) || r.Sample.InitialSequence == 0 ||
+		r.Request.Owner != (sessionview.Identity{SessionID: r.Sample.Owner.SessionID, InstanceID: r.Sample.Owner.InstanceID}) ||
+		r.Request.Watermark != (sessionview.DirectWatermark{Sequence: journal.Sequence, End: journal.End, SHA256: journal.SHA256}) ||
+		journal.Owner != r.Sample.Owner || journal.Directory.Inode == 0 || journal.Journal.Inode == 0 || journal.Lock.Inode == 0 ||
+		journal.Directory == journal.Journal || journal.Directory == journal.Lock || journal.Journal == journal.Lock ||
+		r.Sample.ControlGroup != r.Sample.Target.Invocation.ControlGroup {
+		return false
+	}
+	switch r.Phase {
+	case "sampled":
+		return r.Request.Generation == 0 && r.Receipt == nil && r.Drained == nil
+	case "bound":
+		return r.Request.Generation > 0 && r.Request.Generation <= math.MaxInt64 && r.Receipt == nil && r.Drained == nil
+	case "prepared":
+		return r.Request.Generation > 0 && r.Receipt != nil && r.Receipt.Status == sessionview.Prepared &&
+			r.Receipt.ScopedFor(r.Request) && r.Drained == nil
+	case "rejected":
+		return r.Request.Generation > 0 && r.Receipt != nil && r.Receipt.Status == sessionview.Rejected &&
+			r.Receipt.ScopedFor(r.Request) && r.Drained == nil
+	case "drained":
+		return r.Request.Generation > 0 && r.Receipt != nil && r.Receipt.Status == sessionview.Prepared &&
+			r.Receipt.ScopedFor(r.Request) && r.Drained != nil && *r.Drained == r.Sample.Target
+	default:
+		return false
+	}
+}
+
+func readSnajpagentArchivedRecord(scope SnajpagentReceiptScope, operation string) (SnajpagentArchiveRecord, string, error) {
+	var zero SnajpagentArchiveRecord
+	if !scope.valid() || !messageDigestPattern.MatchString(operation) {
+		return zero, "", sessionlifecycle.ErrHeld
+	}
+	archive := userstate.WorkspaceDirectory(scope.UserStateRoot, "archived-worktrees", scope.Workspace)
+	directory, err := openRetainedSnajpagentDirectory(scope.UserStateRoot, "archived-worktrees",
+		filepath.Base(archive), scope.Slug, operation)
+	if err != nil {
+		return zero, "", sessionlifecycle.ErrHeld
+	}
+	defer directory.Close()
+	file, err := openRetainedSnajpagentFile(directory, "lifecycle.json")
+	if err != nil {
+		return zero, "", sessionlifecycle.ErrHeld
+	}
+	defer file.Close()
+	data, err := readSnajpagentPrivateRecord(file, 1<<20)
+	if err != nil || !json.Valid(data) || rejectDuplicateCreationJSONKeys(data) != nil {
+		return zero, "", sessionlifecycle.ErrHeld
+	}
+	fields, err := rawCreationObject(data)
+	if err != nil {
+		return zero, "", sessionlifecycle.ErrHeld
+	}
+	required := map[string]bool{
+		"schema": true, "slug": true, "workspace": true, "operation_id": true, "phase": true, "mode": true,
+		"proven_heads": true, "finalized_at": true, "retained_thread_id": true, "target_tracking_sha256": true,
+		"snajpagent": true,
+	}
+	for key := range fields {
+		if !required[key] && key != "codex_targets" {
+			return zero, "", sessionlifecycle.ErrHeld
+		}
+	}
+	for key := range required {
+		if _, present := fields[key]; !present {
+			return zero, "", sessionlifecycle.ErrHeld
+		}
+	}
+	var identity struct {
+		Schema      int    `json:"schema"`
+		Slug        string `json:"slug"`
+		Workspace   string `json:"workspace"`
+		OperationID string `json:"operation_id"`
+		Phase       string `json:"phase"`
+		Mode        string `json:"mode"`
+		FinalizedAt string `json:"finalized_at"`
+		Tracking    string `json:"target_tracking_sha256"`
+	}
+	if json.Unmarshal(data, &identity) != nil || identity.Schema != 6 || identity.Slug != scope.Slug ||
+		identity.Workspace != scope.Workspace || identity.OperationID != operation || identity.Phase != "archived" ||
+		identity.Mode != "archived" || !messageDigestPattern.MatchString(identity.Tracking) {
+		return zero, "", sessionlifecycle.ErrHeld
+	}
+	if _, err := time.Parse(time.RFC3339, identity.FinalizedAt); err != nil {
+		return zero, "", sessionlifecycle.ErrHeld
+	}
+	decoder := json.NewDecoder(bytes.NewReader(fields["snajpagent"]))
+	decoder.DisallowUnknownFields()
+	var record SnajpagentArchiveRecord
+	if decoder.Decode(&record) != nil || !errors.Is(decoder.Decode(&struct{}{}), io.EOF) ||
+		record.Phase != "drained" || !record.Valid(operation, scope.Workspace, scope.Slug) {
+		return zero, "", sessionlifecycle.ErrHeld
+	}
+	return record, identity.FinalizedAt, nil
+}
+
+func matchesSnajpagentArchivedTracking(summary *session.Summary, receipt snajpagentCreationReceipt, operation string) bool {
+	return summary != nil && summary.Archived && summary.Terminal && summary.Root == "archive" &&
+		summary.Workspace == receipt.Workspace && summary.Lifecycle == "archived" && summary.Schema == 8 &&
+		summary.ArchiveOperationID == operation && summary.ForkedFrom == "" &&
+		summary.Sensitive == receipt.Request.Sensitive && summary.Backend != nil &&
+		summary.Backend.Kind == snajpagentNewBackend && summary.Backend.Contract == 1 &&
+		summary.Backend.SessionIncarnation == receipt.Snajpagent.SessionIncarnation &&
+		summary.Creation.State == "ready" && summary.Creation.GoalSHA256 == planDigest(receipt.Request.InitialInput.Text) &&
+		summary.Creation.InitialGoalSent
+}
+
+type snajpagentArchivedHistory struct {
+	audience      snajpagentHistoryAudience
+	record        SnajpagentArchiveRecord
+	tracking      session.Summary
+	runtimeLock   *os.File
+	unlock        func()
+	recheck       func(context.Context) error
+	authorityLost bool
+}
+
+func (a *snajpagentArchivedHistory) release() {
+	if a.runtimeLock != nil {
+		_ = a.runtimeLock.Close()
+	}
+	if a.unlock != nil {
+		a.unlock()
+	}
+}
+
+func (s *Server) openSnajpagentArchivedHistory(ctx context.Context, scope SnajpagentReceiptScope) (result *snajpagentArchivedHistory, err error) {
+	if !scope.valid() || s.config.TransitionLock == "" {
+		return nil, sessionlaunch.ErrHeld
+	}
+	admissionCtx, stopWaiting := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer stopWaiting()
+	transition, unlock, err := s.acquireTransitionContext(admissionCtx, unix.LOCK_SH)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, errSnajpagentHistoryBusy
+		}
+		return nil, sessionlaunch.ErrHeld
+	}
+	keepTransition := false
+	defer func() {
+		if !keepTransition {
+			unlock()
+		}
+	}()
+	checkAuthority := func(ctx context.Context) error {
+		return s.checkSnajpagentHistoryAuthority(ctx, transition, false)
+	}
+	if err := checkAuthority(ctx); err != nil {
+		return nil, err
+	}
+	lock, err := session.LockExistingRuntimeSharedContext(admissionCtx, s.config.AuthorityDir, scope.Slug)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, errSnajpagentHistoryBusy
+		}
+		return nil, sessionlaunch.ErrHeld
+	}
+	defer func() {
+		if result == nil {
+			_ = lock.Close()
+		}
+	}()
+	lockFile, err := lock.DuplicateForChild()
+	if err != nil {
+		return nil, sessionlaunch.ErrHeld
+	}
+	defer func() {
+		if result == nil {
+			_ = lockFile.Close()
+		}
+	}()
+	currentLock := filepath.Join(s.config.AuthorityDir, scope.Slug+".lock")
+	if !sameSnajpagentHistoryLock(lockFile, currentLock) {
+		return nil, sessionlaunch.ErrHeld
+	}
+
+	readScope := func(ctx context.Context) (*session.Summary, SnajpagentArchiveRecord, string, error) {
+		if ctx.Err() != nil || !sameSnajpagentHistoryLock(lockFile, currentLock) {
+			return nil, SnajpagentArchiveRecord{}, "", sessionlaunch.ErrHeld
+		}
+		if err := checkAuthority(ctx); err != nil {
+			return nil, SnajpagentArchiveRecord{}, "", err
+		}
+		if pending, err := session.PendingLifecycle(scope.Workspace, scope.Slug); err != nil || pending != "" ||
+			session.RequireNoPendingRemoval(scope.Workspace, scope.Slug, scope.UserStateRoot) != nil {
+			return nil, SnajpagentArchiveRecord{}, "", sessionlaunch.ErrHeld
+		}
+		tracking, err := session.FindSnajpagentTracking(scope.Workspace, scope.Slug)
+		if err != nil || tracking.Backend == nil || tracking.ArchiveOperationID == "" {
+			return nil, SnajpagentArchiveRecord{}, "", sessionlaunch.ErrHeld
+		}
+		record, finalizedAt, err := readSnajpagentArchivedRecord(scope, tracking.ArchiveOperationID)
+		if err != nil || finalizedAt != tracking.FinalizedAt || record.Sample.Target.Session.Incarnation != tracking.Backend.SessionIncarnation {
+			return nil, SnajpagentArchiveRecord{}, "", sessionlaunch.ErrHeld
+		}
+		epoch, err := session.CompletedRemovalHistory(scope.Workspace, scope.Slug, scope.UserStateRoot)
+		if err != nil {
+			return nil, SnajpagentArchiveRecord{}, "", sessionlaunch.ErrHeld
+		}
+		return tracking, record, epoch, nil
+	}
+	tracking, record, epoch, err := readScope(ctx)
+	if err != nil {
+		return nil, err
+	}
+	archived := &snajpagentArchivedHistory{record: record, tracking: *tracking, runtimeLock: lockFile,
+		unlock: func() { _ = lock.Close(); unlock() }}
+	checkFrozen := func(ctx context.Context) error {
+		current, currentRecord, currentEpoch, err := readScope(ctx)
+		if err != nil {
+			archived.authorityLost = errors.Is(err, errSnajpagentHistoryAuthority)
+			return err
+		}
+		if currentEpoch != epoch || !reflect.DeepEqual(current, &archived.tracking) || !reflect.DeepEqual(currentRecord, archived.record) {
+			return sessionlaunch.ErrHeld
+		}
+		return nil
+	}
+	admission := SnajpagentReceiptAdmission{DeletionHistorySHA256: epoch,
+		ExpectedReceiptID: record.Sample.ReceiptID, ExpectedReceiptSHA256: record.Sample.ReceiptSHA256}
+	admit := func(ctx context.Context, selected SnajpagentReceiptScope) (SnajpagentReceiptAdmission, error) {
+		if selected != scope || checkFrozen(ctx) != nil {
+			return SnajpagentReceiptAdmission{}, sessionlaunch.ErrHeld
+		}
+		return admission, nil
+	}
+	retained, err := openAdmittedSnajpagentReceipt(ctx, scope, admit)
+	if err != nil {
+		if archived.authorityLost {
+			return nil, errSnajpagentHistoryAuthority
+		}
+		return nil, sessionlaunch.ErrHeld
+	}
+	directoryOpen := true
+	defer func() {
+		if directoryOpen {
+			_ = retained.directory.Close()
+		}
+	}()
+	if !matchesSnajpagentArchivedTracking(tracking, retained.receipt, record.OperationID) ||
+		!matchesRetainedSnajpagentArchivedPrivacy(scope, retained.facts.Sensitive) ||
+		retained.facts.Creation.Session != record.Sample.Target.Session ||
+		retained.facts.Creation.LeadIncarnation != record.Sample.LeadIncarnation ||
+		retained.facts.ReceiptSHA256 != record.Sample.ReceiptSHA256 ||
+		retained.receipt.Request.InitialInput.Text == "" || len(retained.receipt.Request.InitialInput.AttachmentIDs) != 0 {
+		return nil, sessionlaunch.ErrHeld
+	}
+	file, err := openRetainedSnajpagentFile(retained.directory, snajpagentInitialInputName(retained.receipt))
+	if err != nil {
+		return nil, sessionlaunch.ErrHeld
+	}
+	issuance, decodeErr := decodeSnajpagentInitialInput(file)
+	closeErr := file.Close()
+	directoryCloseErr := retained.directory.Close()
+	directoryOpen = false
+	binding := session.BackendBinding{Schema: 1, Backend: snajpagentNewBackend,
+		BackendContract: retained.receipt.Snajpagent.BackendContract, Workspace: scope.Workspace, Slug: scope.Slug,
+		SessionIncarnation: retained.receipt.Snajpagent.SessionIncarnation, CreationReceiptID: retained.receipt.ReceiptID,
+		Revision: 3, State: "ready", Conversations: []session.BackendConversation{{Address: "lead",
+			Incarnation: record.Sample.LeadIncarnation, State: "ready", NativeID: record.Sample.Owner.SessionID}}}
+	progress := sessionlaunch.Progress{Phase: sessionlaunch.Ready, Binding: binding, Lead: record.Sample.Owner,
+		Input: sessionview.Receipt{RequestID: record.Sample.InitialRequestID, Status: sessionview.Committed,
+			Sequence: record.Sample.InitialSequence, Event: "input_received"}}
+	if decodeErr != nil || closeErr != nil || directoryCloseErr != nil ||
+		proveSnajpagentReadyInput(retained.receipt, progress, issuance) != nil || checkFrozen(ctx) != nil {
+		return nil, sessionlaunch.ErrHeld
+	}
+	archived.audience = snajpagentHistoryAudience{receipt: scope, archived: true,
+		sensitive: retained.facts.Sensitive, receiptSHA256: retained.facts.ReceiptSHA256,
+		deletionEpoch: retained.facts.DeletionHistorySHA256, policyRevision: "protected-pairs-v1",
+		handle: agentbackend.ExecutionHandle{Conversation: agentbackend.ConversationRef{
+			Session: record.Sample.Target.Session, Backend: snajpagentNewBackend, Member: "lead",
+			Incarnation: record.Sample.LeadIncarnation, NativeID: record.Sample.Owner.SessionID},
+			Generation: record.Sample.Owner.InstanceID}}
+	archived.recheck = checkFrozen
+	keepTransition = true
+	return archived, nil
+}

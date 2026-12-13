@@ -776,6 +776,33 @@ class DevSessionTest < Minitest::Test
         assert_includes(out.string, 'validated 1 portal manifest')
       end
     end
+
+    with_workspace do |workspace|
+      slug = '2026-09-03-example'
+      directory = File.join(workspace, 'work', slug)
+      FileUtils.mkdir_p(directory)
+      File.write(File.join(directory, 'plan.md'), "# Fixture\n")
+      File.write(File.join(directory, 'state.md'), "---\nlifecycle: archived\n---\n")
+      File.binwrite(File.join(directory, 'portal.yml'), data)
+      runner = runner_for(workspace)
+      runner.instance_variable_set(:@explicit_archive_operation_id, 'c' * 64)
+      finalized = runner.send(
+        :finalized_portal_manifest, slug, nil,
+        proven_heads: {}, finalized_at: '2026-09-03T12:00:00Z'
+      )
+      assert_equal(8, finalized['schema'])
+      assert_equal('c' * 64, finalized['archive_operation_id'])
+      assert_equal('2026-09-03T12:00:00Z', finalized['finalized_at'])
+      runner.send(
+        :finalize_portal_manifest, slug, nil,
+        proven_heads: {}, finalized_at: '2026-09-03T12:00:00Z'
+      )
+      saved = runner.send(
+        :load_portal_manifest, File.join(directory, 'portal.yml'),
+        required: true, passive_snajpagent: true
+      )
+      assert_equal(finalized, saved)
+    end
   end
 
   def test_schema8_tracking_rejects_malformed_content_and_wrong_filename

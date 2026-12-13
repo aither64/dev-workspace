@@ -287,13 +287,18 @@ module WorkspaceSnajpagentHost
       store = HostState.new(root: @host_state, instance: instance, uid: @receipt_uid)
       unit = "workspace-snajpagent-session@#{instance}.service"
       admitted = false
-      store.lock(create: verb == 'start', shared: verb == 'inspect') do
+      store.lock(create: verb == 'start', shared: %w[inspect inspect-current].include?(verb)) do
         ledger = store.read
         entry = ledger['requests'][request]
         if entry
           raise Invalid, 'request_digest_mismatch' unless entry['digest'] == digest
 
           admitted = true
+          if verb == 'inspect-current'
+            raise Invalid, 'noncurrent_request' unless request == ledger['current']
+
+            return response.merge(inspect_current(unit, entry, boot, invocation))
+          end
           return response.merge(handle_existing(verb, ledger, store, unit, request, entry, boot, invocation))
         end
         raise Invalid, 'unknown_request' unless verb == 'start'
@@ -364,6 +369,33 @@ module WorkspaceSnajpagentHost
       return stop(ledger, store, unit, entry, boot, invocation) if verb == 'stop'
 
       observe(entry, unit).tap { store.publish(ledger) if verb == 'start' }
+    end
+
+    def inspect_current(unit, entry, boot, invocation)
+      group = "/system.slice/#{unit}"
+      unless entry['boot_id'] == boot && entry['invocation_id'] == invocation &&
+             entry['control_group'] == group && entry['predecessor_invocation_id'] != invocation
+        raise Invalid, 'stale_inspection_reference'
+      end
+
+      native = @manager.observe(unit)
+      same_boot = native['boot_id'] == boot
+      native_invocation = native['invocation_id']
+      native_group = native['control_group']
+      if same_boot && !entry['drained'] && native_invocation == invocation && native_group == group &&
+         native['active_state'] == 'active' && native['job'].empty? && native['main_pid'].positive?
+        return observed_result(entry, 'running').merge('main_pid' => native['main_pid'])
+      end
+
+      # On reboot, only a durable drain rules out lost effects on the original boot.
+      terminal_identity = same_boot ? native_invocation.nil? || native_invocation == invocation :
+        entry['drained'] == true && native_invocation.nil?
+      if terminal_identity && (native_group.empty? || native_group == group) &&
+         terminal?(native) && @manager.empty?(unit)
+        return observed_result(entry, 'stopped')
+      end
+
+      raise Unavailable, 'current_invocation_unproved'
     end
 
     def stop(ledger, store, unit, entry, boot, invocation)
@@ -460,8 +492,9 @@ module WorkspaceSnajpagentHost
   def self.arguments(argv)
     verb = argv.shift
     required = %w[--instance --request --digest]
-    required += %w[--boot-id --invocation-id] if verb == 'stop'
-    unless %w[start inspect stop].include?(verb) && argv.length == required.length * 2
+    exact = %w[stop inspect-current].include?(verb)
+    required += %w[--boot-id --invocation-id] if exact
+    unless %w[start inspect inspect-current stop].include?(verb) && argv.length == required.length * 2
       raise Invalid, 'invalid_arguments'
     end
 
@@ -472,7 +505,7 @@ module WorkspaceSnajpagentHost
     instance, request, digest, boot, invocation =
       flags.values_at('--instance', '--request', '--digest', '--boot-id', '--invocation-id')
     unless match?(instance, UUID) && match?(request, UUID) && match?(digest, DIGEST) &&
-           (verb != 'stop' || (match?(boot, UUID) && match?(invocation, INVOCATION) && invocation != '0' * 32))
+           (!exact || (match?(boot, UUID) && match?(invocation, INVOCATION) && invocation != '0' * 32))
       raise Invalid, 'invalid_arguments'
     end
 

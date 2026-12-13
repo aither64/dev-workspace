@@ -4,18 +4,25 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/aither64/codex-web/conversation/backend"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"golang.org/x/sys/unix"
 )
 
 func pagingTestBound(seq uint64) Watermark {
@@ -41,6 +48,516 @@ func pagingTestReader(t *testing.T, source *helperSource) (*Reader, View) {
 	view.Conversation = source.key.ref
 	view.Watermark = source.pagingBound
 	return testReader(t, view, &ProtectedSource{source: source}), view
+}
+
+func stoppedPagingFixture(t *testing.T, scenario string) (HelperAdmission, StoppedProtectedAdmission, func(context.Context, StoppedProtectedAdmission) error) {
+	t.Helper()
+	admission := fakeAdmission(t, "paging-stopped-"+scenario)
+	dir := filepath.Join(admission.Dotdir, "sessions", admission.Conversation.NativeID)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	lifecycle, err := os.OpenFile(filepath.Join(admission.Dotdir, "lifecycle"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { lifecycle.Close() })
+	if err := unix.Flock(int(lifecycle.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	bound := pagingTestBound(40)
+	journalPath, lockPath := filepath.Join(dir, "journal.bin"), filepath.Join(dir, "lock")
+	journal, err := os.OpenFile(journalPath, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(journal.Truncate(int64(bound.End)), journal.Close()); err != nil {
+		t.Fatal(err)
+	}
+	bound.SHA256, err = pagingFixtureDigest(journalPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	child := exec.CommandContext(ctx, admission.Executable, "-test.run=^TestPagingFixtureWriterProcess$")
+	child.Env = []string{"SNAJP_PAGING_LOCK=" + lockPath}
+	child.Stderr = os.Stderr
+	input, err := child.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	output, err := child.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	var stopped bool
+	defer func() {
+		if !stopped {
+			_ = input.Close()
+			_ = child.Wait()
+		}
+	}()
+	signal, err := bufio.NewReader(output).ReadByte()
+	if err != nil || signal != 'R' {
+		t.Fatalf("writer fixture did not acquire its POSIX lock: %v", err)
+	}
+	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	proc, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", child.Process.Pid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Field 22 follows the command name and the 19 fields starting at 3.
+	fields := strings.Fields(string(proc[bytes.LastIndexByte(proc, ')')+1:]))
+	if len(fields) <= 19 {
+		t.Fatal("writer birth is unavailable")
+	}
+	ticks, err := strconv.ParseUint(fields[19], 10, 64)
+	if err != nil || ticks == 0 {
+		t.Fatalf("writer birth is invalid: %v", err)
+	}
+	id := func(path string) ownerlaunch.JournalFileID {
+		var stat unix.Stat_t
+		if err := unix.Lstat(path, &stat); err != nil {
+			t.Fatal(err)
+		}
+		return ownerlaunch.JournalFileID{Device: uint64(stat.Dev), Inode: stat.Ino}
+	}
+	scope := StoppedProtectedAdmission{
+		Conversation: admission.Conversation, Identity: testView().Identity, PolicyRevision: "policy-1",
+		InitialSequence: 2, InitialID: protectedInitialID,
+		Journal: ownerlaunch.StoppedJournalSnapshot{
+			Lock: id(lockPath),
+			JournalSnapshot: ownerlaunch.JournalSnapshot{
+				Dotdir: admission.Dotdir, Executable: admission.Executable, Directory: id(dir), Journal: id(journalPath),
+				Owner: ownerlaunch.Owner{SessionID: admission.Conversation.NativeID, InstanceID: protectedInstance,
+					PID: int32(child.Process.Pid), StartTicks: ticks, BootID: strings.TrimSpace(string(boot))},
+				Sequence: bound.Sequence, End: bound.End, SHA256: bound.SHA256,
+			},
+		},
+	}
+	_ = input.Close()
+	_, readErr := io.Copy(io.Discard, output)
+	waitErr := child.Wait()
+	stopped = true
+	if err := errors.Join(readErr, waitErr); err != nil {
+		t.Fatal(err)
+	}
+	return admission, scope, func(ctx context.Context, supplied StoppedProtectedAdmission) error {
+		if child.ProcessState == nil || !child.ProcessState.Success() || supplied != scope {
+			return ErrSourceLost
+		}
+		return ctx.Err()
+	}
+}
+
+func pagingFixtureDigest(path string) (string, error) {
+	journal, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer journal.Close()
+	digest := sha256.New()
+	if _, err := io.Copy(digest, journal); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(digest.Sum(nil)), nil
+}
+
+func TestPagingFixtureWriterProcess(t *testing.T) {
+	path := os.Getenv("SNAJP_PAGING_LOCK")
+	if path == "" {
+		t.Skip("subprocess fixture")
+	}
+	lock, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err := unix.FcntlFlock(lock.Fd(), unix.F_SETLK, &unix.Flock_t{Type: unix.F_WRLCK, Whence: io.SeekStart}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stdout.WriteString("R"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.Copy(io.Discard, os.Stdin); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertPagingWriterLock(t *testing.T, scope StoppedProtectedAdmission, blocked bool) {
+	t.Helper()
+	path := filepath.Join(scope.Journal.Dotdir, "sessions", scope.Conversation.NativeID, "lock")
+	lock, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	err = unix.FcntlFlock(lock.Fd(), unix.F_SETLK, &unix.Flock_t{Type: unix.F_WRLCK, Whence: io.SeekStart})
+	if blocked {
+		if !errors.Is(err, unix.EAGAIN) && !errors.Is(err, unix.EACCES) {
+			t.Fatalf("active reader did not exclude a writer: %v", err)
+		}
+	} else if err != nil {
+		t.Fatalf("released reader retained the writer lock: %v", err)
+	}
+}
+
+func TestStoppedProtectedReaderFrozenMaskedPages(t *testing.T) {
+	admission, scope, check := stoppedPagingFixture(t, "progress")
+	pool := NewHelperPool()
+	t.Cleanup(pool.Close)
+	ctx := t.Context()
+	id := scope.Identity
+	if reader, err := pool.OpenStoppedProtectedReader(ctx, scope, testCursorKey, nil); reader != nil || !errors.Is(err, ErrSourceLost) {
+		t.Fatalf("missing stopped proof: %v", err)
+	}
+	crossed := scope
+	crossed.InitialID = protectedInstance
+	if crossed, err := pool.OpenStoppedProtectedReader(ctx, crossed, testCursorKey, check); crossed != nil || !errors.Is(err, ErrSourceLost) {
+		t.Fatalf("crossed original input: %v", err)
+	}
+	allowed := true
+	open := func() *StoppedProtectedReader {
+		t.Helper()
+		reader, err := pool.OpenStoppedProtectedReader(ctx, scope, testCursorKey, func(ctx context.Context, supplied StoppedProtectedAdmission) error {
+			if !allowed {
+				return ErrSourceLost
+			}
+			return check(ctx, supplied)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(reader.Close)
+		return reader
+	}
+	for i := 1; i <= 3; i++ {
+		reader := open()
+		if page, err := reader.ReadPage(ctx, id, ""); !errors.Is(err, ErrHelperUnavailable) || !reflect.DeepEqual(page, backend.TranscriptPage{}) {
+			t.Fatalf("cold progress disclosed a page: %+v, %v", page, err)
+		}
+		assertPagingWriterLock(t, scope, true)
+		reader.Close()
+		assertPagingWriterLock(t, scope, false)
+		if got := strings.Count(traffic(t, admission), "paging-read"); got != i {
+			t.Fatalf("progress ran %d requests, want %d", got, i)
+		}
+	}
+	reader := open()
+	page, err := reader.ReadPage(ctx, id, "")
+	if err != nil || !page.HasOlder || page.OlderCursor == nil || len(page.Entries) != 4 ||
+		page.Entries[0].Text != "[masked user]" || page.Entries[1].Text != "[masked assistant]" {
+		t.Fatalf("stopped newest page: %+v, %v", page, err)
+	}
+	if err := reader.Recheck(ctx); err != nil {
+		t.Fatal(err)
+	}
+	retained := *page.OlderCursor
+	// A live cursor can cover the same original conversation and final W.
+	live := testReader(t, reader.view, reader.Reader.source)
+	// The production live view uses the same scope before its mode changes.
+	liveCursor := live.encodeCursor(reader.view.Watermark, 22)
+	if liveCursor == retained {
+		t.Fatal("stopped cursor reused the live scope")
+	}
+	projected, err := reader.ReadPage(ctx, id, liveCursor)
+	assertCursorError(t, projected, err, "transcript_reset_required")
+	reader.Close()
+	reader = open()
+	older, err := reader.ReadPage(ctx, id, retained)
+	if err != nil || older.HasOlder || older.OlderCursor != nil || len(older.Entries) != 4 ||
+		older.Entries[0].ItemID != "event/2/input_received" {
+		t.Fatalf("stopped older page: %+v, %v", older, err)
+	}
+	prior := pagingTestBound(30)
+	cursor := reader.encodeCursor(prior, 22)
+	projected, err = reader.ReadPage(ctx, id, cursor)
+	assertCursorError(t, projected, err, "transcript_reset_required")
+	allowed = false
+	if err := reader.Recheck(ctx); !errors.Is(err, ErrSourceLost) || reader.source.slot.ctx.Err() == nil {
+		t.Fatalf("final stopped proof loss did not retire the lane: %v", err)
+	}
+	reader.Close()
+	assertPagingWriterLock(t, scope, false)
+	if log := traffic(t, admission); strings.Count(log, "protected-start") != 1 || strings.Count(log, "paging-read") != 5 {
+		t.Fatalf("stopped warm reuse or proof cuts: %q", log)
+	}
+	path := filepath.Join(admission.Dotdir, "sessions", scope.Conversation.NativeID, "journal.bin")
+	if digest, err := pagingFixtureDigest(path); err != nil || digest != scope.Journal.SHA256 {
+		t.Fatalf("stopped pager changed the original bytes: %v", err)
+	}
+}
+
+func TestStoppedProtectedReaderDeniedReopenRetiresWarmSlot(t *testing.T) {
+	admission, scope, check := stoppedPagingFixture(t, "ready")
+	pool := newHelperPool(1, defaultHelperTimeout)
+	t.Cleanup(pool.Close)
+	ctx := t.Context()
+	id := scope.Identity
+	open := func() *StoppedProtectedReader {
+		t.Helper()
+		reader, err := pool.OpenStoppedProtectedReader(ctx, scope, testCursorKey, check)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(reader.Close)
+		return reader
+	}
+	first := open()
+	page, err := first.ReadPage(ctx, id, "")
+	if err != nil || page.OlderCursor == nil {
+		t.Fatalf("warm newest: %+v, %v", page, err)
+	}
+	oldCursor := *page.OlderCursor
+	warm := first.source.slot
+	first.Close()
+	if warm.ctx.Err() != nil {
+		t.Fatal("ordinary close retired healthy custody")
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if denied, err := pool.OpenStoppedProtectedReader(canceled, scope, testCursorKey,
+		func(ctx context.Context, _ StoppedProtectedAdmission) error { cancel(); return ctx.Err() }); denied != nil ||
+		!errors.Is(err, context.Canceled) || warm.ctx.Err() != nil {
+		t.Fatalf("request cancellation retired warm custody or returned the wrong error: %v", err)
+	}
+	if denied, err := pool.OpenStoppedProtectedReader(ctx, scope, testCursorKey,
+		func(context.Context, StoppedProtectedAdmission) error { return ErrSourceLost }); denied != nil || !errors.Is(err, ErrSourceLost) {
+		t.Fatalf("denied stopped reopen: %v", err)
+	}
+	restored := open()
+	held, err := restored.ReadPage(ctx, id, oldCursor)
+	assertCursorError(t, held, err, "transcript_cursor_expired")
+	if warm.ctx.Err() == nil {
+		t.Fatal("denied reopen retained the exact previous helper")
+	}
+	page, err = restored.ReadPage(ctx, id, "")
+	if err != nil || page.OlderCursor == nil || restored.source.slot == warm {
+		t.Fatalf("restored newest did not rebuild the helper: %+v, %v", page, err)
+	}
+	if log := traffic(t, admission); strings.Count(log, "protected-start") != 2 || strings.Count(log, "paging-read") != 2 {
+		t.Fatalf("denied reopen or old cursor exchanged: %q", log)
+	}
+}
+
+func TestStoppedProtectedReaderDeniedReopenPreservesNewerLease(t *testing.T) {
+	admission, scope, check := stoppedPagingFixture(t, "ready")
+	pool := newHelperPool(1, defaultHelperTimeout)
+	t.Cleanup(pool.Close)
+	ctx, cancel := context.WithTimeout(t.Context(), defaultHelperTimeout)
+	defer cancel()
+	id := scope.Identity
+	open := func() *StoppedProtectedReader {
+		t.Helper()
+		reader, err := pool.OpenStoppedProtectedReader(ctx, scope, testCursorKey, check)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(reader.Close)
+		return reader
+	}
+	first := open()
+	page, err := first.ReadPage(ctx, id, "")
+	if err != nil || page.OlderCursor == nil {
+		t.Fatalf("warm newest: %+v, %v", page, err)
+	}
+	cursor := *page.OlderCursor
+	warm := first.source.slot
+	first.Close()
+
+	entered, refuse := make(chan struct{}), make(chan struct{})
+	finished := make(chan error, 1)
+	go func() {
+		reader, err := pool.OpenStoppedProtectedReader(ctx, scope, testCursorKey, func(ctx context.Context, _ StoppedProtectedAdmission) error {
+			close(entered)
+			select {
+			case <-refuse:
+				return ErrSourceLost
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		})
+		if reader != nil {
+			reader.Close()
+		}
+		finished <- err
+	}()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("older reopen did not enter its stopped check")
+	case <-time.After(5 * time.Second):
+		t.Fatal("older reopen did not reach admission")
+	}
+	newer := open()
+	older, err := newer.ReadPage(ctx, id, cursor)
+	if err != nil || len(older.Entries) != 4 || newer.source.slot != warm {
+		t.Fatalf("newer authorized lease failed to reuse the held scope: %+v, %v", older, err)
+	}
+	close(refuse)
+	if err := <-finished; !errors.Is(err, ErrSourceLost) || warm.ctx.Err() != nil {
+		t.Fatalf("older denial retired the newer lease: %v", err)
+	}
+	if next, err := newer.ReadPage(ctx, id, cursor); err != nil || !reflect.DeepEqual(next, older) {
+		t.Fatalf("older denial disturbed the newer cursor: %+v, %v", next, err)
+	}
+	if log := traffic(t, admission); strings.Count(log, "protected-start") != 1 || strings.Count(log, "paging-read") != 3 {
+		t.Fatalf("denied reopen changed the newer helper: %q", log)
+	}
+}
+
+func TestStoppedProtectedReaderDeniedLeasePreservesOtherHelper(t *testing.T) {
+	for _, mode := range []string{"same member live", "other idle protected at capacity"} {
+		t.Run(mode, func(t *testing.T) {
+			admission, scope, check := stoppedPagingFixture(t, "ready")
+			pool := newHelperPool(1, defaultHelperTimeout)
+			t.Cleanup(pool.Close)
+			ctx := t.Context()
+			live := fakeAdmission(t, "paging-ready")
+			if mode == "other idle protected at capacity" {
+				live.Conversation.Member = "other"
+			}
+			source := pagingTestSource(t, pool, live, pagingTestBound(40))
+			reader, view := pagingTestReader(t, source)
+			first, err := reader.ReadPage(ctx, view.Identity, "")
+			if err != nil || first.OlderCursor == nil {
+				t.Fatalf("live newest: %+v, %v", first, err)
+			}
+			warm := source.slot
+			allowed := true
+			stopped, err := pool.OpenStoppedProtectedReader(ctx, scope, testCursorKey, func(ctx context.Context, supplied StoppedProtectedAdmission) error {
+				if !allowed {
+					if !pool.mu.TryLock() {
+						t.Error("stopped admission ran under the pool mutex")
+					} else {
+						pool.mu.Unlock()
+					}
+					return ErrSourceLost
+				}
+				return check(ctx, supplied)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stopped.Close()
+			allowed = false
+			result, err := stopped.ReadPage(ctx, scope.Identity, "")
+			assertCursorError(t, result, err, "transcript_reset_required")
+			if denied, err := pool.OpenStoppedProtectedReader(ctx, scope, testCursorKey,
+				func(context.Context, StoppedProtectedAdmission) error { return ErrSourceLost }); denied != nil || !errors.Is(err, ErrSourceLost) {
+				t.Fatalf("denied stopped reopen against other custody: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(admission.Dotdir, "traffic")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("denied stopped read started a helper: %v", err)
+			}
+			if warm.ctx.Err() != nil || stopped.source.slot != nil {
+				t.Fatal("denied stopped read modified the prior pool lane")
+			}
+			older, err := reader.ReadPage(ctx, view.Identity, *first.OlderCursor)
+			if err != nil || len(older.Entries) != 4 || older.Entries[0].ItemID != "event/2/input_received" {
+				t.Fatalf("denied stopped read disturbed the live cursor: %+v, %v", older, err)
+			}
+			if log := traffic(t, live); strings.Count(log, "protected-start") != 1 || strings.Count(log, "paging-read") != 2 {
+				t.Fatalf("prior helper was replaced or reused by the wrong scope: %q", log)
+			}
+		})
+	}
+}
+
+func TestStoppedProtectedReaderRechecksAfterWaits(t *testing.T) {
+	for _, cut := range []string{"capacity", "ready", "reply", "canceled"} {
+		t.Run(cut, func(t *testing.T) {
+			scenario := "ready"
+			if cut == "canceled" {
+				scenario = "blocked"
+			}
+			admission, scope, check := stoppedPagingFixture(t, scenario)
+			pool := newHelperPool(1, defaultHelperTimeout)
+			t.Cleanup(pool.Close)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var checks atomic.Int32
+			var withdrawn atomic.Bool
+			beforeCapacity := make(chan struct{})
+			reader, err := pool.OpenStoppedProtectedReader(ctx, scope, testCursorKey, func(ctx context.Context, supplied StoppedProtectedAdmission) error {
+				if err := check(ctx, supplied); err != nil {
+					return err
+				}
+				lost := withdrawn.Load()
+				if cut == "capacity" && checks.Add(1) == 4 {
+					close(beforeCapacity)
+				}
+				if cut == "ready" || cut == "reply" {
+					log, _ := os.ReadFile(filepath.Join(admission.Dotdir, "traffic"))
+					marker := "protected-start"
+					if cut == "reply" {
+						marker = "paging-read"
+					}
+					lost = bytes.Contains(log, []byte(marker))
+				}
+				if lost {
+					return ErrSourceLost
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reader.Close()
+			if cut == "capacity" {
+				pool.running <- struct{}{}
+			}
+			type result struct {
+				page backend.TranscriptPage
+				err  error
+			}
+			done := make(chan result, 1)
+			go func() {
+				page, err := reader.ReadPage(ctx, scope.Identity, "")
+				done <- result{page, err}
+			}()
+			if cut == "capacity" {
+				select {
+				case <-beforeCapacity:
+				case <-time.After(5 * time.Second):
+					t.Fatal("reader did not reach the full capacity lane")
+				}
+				withdrawn.Store(true)
+				<-pool.running
+			}
+			if cut == "canceled" {
+				awaitPagingTest(t, func() bool {
+					log, _ := os.ReadFile(filepath.Join(admission.Dotdir, "traffic"))
+					return bytes.Contains(log, []byte("paging-read"))
+				})
+				cancel()
+			}
+			got := <-done
+			if cut == "canceled" {
+				if !errors.Is(got.err, context.Canceled) || !reflect.DeepEqual(got.page, backend.TranscriptPage{}) {
+					t.Fatalf("canceled exchange = %+v, %v", got.page, got.err)
+				}
+			} else {
+				assertCursorError(t, got.page, got.err, "transcript_reset_required")
+			}
+			log, logErr := os.ReadFile(filepath.Join(admission.Dotdir, "traffic"))
+			if cut == "capacity" && !errors.Is(logErr, os.ErrNotExist) ||
+				cut == "ready" && string(log) != "protected-start\n" ||
+				(cut == "reply" || cut == "canceled") && strings.Count(string(log), "paging-read") != 1 ||
+				len(pool.running) != 0 {
+				t.Fatalf("cut exchanged or retained a helper: %q, %v, running %d", log, logErr, len(pool.running))
+			}
+			reader.Close()
+			assertPagingWriterLock(t, scope, false)
+		})
+	}
 }
 
 func TestProtectedPagingColdWarmAndOlderAfterAppend(t *testing.T) {
@@ -441,16 +958,41 @@ func pagingTestPage(session string, req protectedPagingRequest, inputs ...uint64
 
 func fakeProtectedPager(scanner *bufio.Scanner, out *json.Encoder, log *os.File, scenario, session string) int {
 	out.SetEscapeHTML(false)
+	directory, journal := protectedFileID{"1", "2"}, protectedFileID{"1", "18446744073709551615"}
+	var stoppedDigest string
+	if stopped, ok := strings.CutPrefix(scenario, "paging-stopped-"); ok {
+		dir := filepath.Join(filepath.Dir(log.Name()), "sessions", session)
+		path := filepath.Join(dir, "journal.bin")
+		var stats [2]unix.Stat_t
+		if unix.Lstat(dir, &stats[0]) != nil || unix.Lstat(path, &stats[1]) != nil {
+			return 2
+		}
+		var err error
+		stoppedDigest, err = pagingFixtureDigest(path)
+		if err != nil {
+			return 2
+		}
+		fileID := func(stat unix.Stat_t) protectedFileID {
+			return protectedIdentity(ownerlaunch.JournalFileID{Device: uint64(stat.Dev), Inode: stat.Ino})
+		}
+		directory, journal = fileID(stats[0]), fileID(stats[1])
+		scenario = "paging-" + stopped
+	}
 	var reads int
 	var latest uint64
 	for scanner.Scan() {
 		var req protectedPagingRequest
 		dec := json.NewDecoder(bytes.NewReader(scanner.Bytes()))
 		dec.DisallowUnknownFields()
-		if dec.Decode(&req) != nil || !echoesProtectedPaging(scanner.Bytes(), req) ||
+		err := dec.Decode(&req)
+		bound := pagingTestBound(req.Watermark.Sequence)
+		if stoppedDigest != "" {
+			bound.SHA256 = stoppedDigest
+		}
+		if err != nil || !echoesProtectedPaging(scanner.Bytes(), req) ||
 			req.Instance != protectedInstance || req.Initial != (protectedInitial{Sequence: 2, ID: protectedInitialID}) ||
-			req.Directory != (protectedFileID{"1", "2"}) || req.Journal != (protectedFileID{"1", "18446744073709551615"}) ||
-			req.Watermark != helperWatermark(pagingTestBound(req.Watermark.Sequence)) ||
+			req.Directory != directory || req.Journal != journal ||
+			req.Watermark != helperWatermark(bound) ||
 			(req.Before == 0 && req.Through != req.Watermark.Sequence) || (req.Before != 0 && req.Before != 22) {
 			fmt.Fprintln(log, "invalid-request")
 			return 2
@@ -502,6 +1044,9 @@ func fakeProtectedPager(scanner *bufio.Scanner, out *json.Encoder, log *os.File,
 			} else {
 				reply, _, _ = pagingTestPage(session, req, req.Through-18, req.Through-8)
 			}
+		}
+		if stoppedDigest != "" && reply["type"] == "protected_pairs_page" {
+			reply["page_watermark"] = req.Watermark
 		}
 		latest = req.Watermark.Sequence
 		if out.Encode(reply) != nil {

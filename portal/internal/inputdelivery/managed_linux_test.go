@@ -5,6 +5,7 @@ package inputdelivery
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -64,6 +65,17 @@ func managedFixture(workspace string, kind ManagedKind) ManagedAttempt {
 	return record
 }
 
+func managedDirectFixtureAt(workspace string, session agentbackend.SessionRef, conversation, externalID, nativeID string) ManagedAttempt {
+	record := managedFixture(workspace, ManagedDirect)
+	record.Key.Session = session
+	record.Key.Conversation = conversation
+	record.Key.ExternalID = externalID
+	record.Intent.Target = conversation
+	record.Intent.Operation = externalID
+	record.Claim.RequestID = nativeID
+	return record
+}
+
 func TestManagedStoreFixedPathFreshCreateAndColdOpen(t *testing.T) {
 	ctx := t.Context()
 	root, workspace := t.TempDir(), t.TempDir()
@@ -104,6 +116,391 @@ func TestManagedStoreFixedPathFreshCreateAndColdOpen(t *testing.T) {
 	}
 	if _, err := os.Stat(Path(root, workspace)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("managed store created or changed the Pi database: %v", err)
+	}
+}
+
+func TestManagedReadDirectExactPrefixHotReopen(t *testing.T) {
+	ctx := t.Context()
+	root, scope := managedProvisionFixture(t)
+	store, err := ProvisionManaged(ctx, root, scope, testGate, managedFirstUseAllow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close(context.Background())
+	session := managedFixture(scope.Workspace, ManagedDirect).Key.Session
+	reserved := managedDirectFixtureAt(scope.Workspace, session, "conversation-a", fmt.Sprintf("%032x", 3), fmt.Sprintf("%032x", 103))
+	issued := managedDirectFixtureAt(scope.Workspace, session, "conversation-a", fmt.Sprintf("%032x", 1), fmt.Sprintf("%032x", 101))
+	retired := managedDirectFixtureAt(scope.Workspace, session, "conversation-b", fmt.Sprintf("%032x", 2), fmt.Sprintf("%032x", 102))
+	for _, record := range []ManagedAttempt{reserved, issued, retired} {
+		if won, err := store.CAS(ctx, nil, record, managedAllow); err != nil || !won {
+			t.Fatalf("insert %q = %t, %v", record.Key.ExternalID, won, err)
+		}
+	}
+	issuedNext := issued
+	issuedNext.InputIssued = true
+	if won, err := store.CAS(ctx, &issued, issuedNext, managedAllow); err != nil || !won {
+		t.Fatalf("issue direct = %t, %v", won, err)
+	}
+	issued = issuedNext
+	retiredNext := retired
+	retiredNext.Retired = true
+	if won, err := store.CAS(ctx, &retired, retiredNext, managedAllow); err != nil || !won {
+		t.Fatalf("retire direct = %t, %v", won, err)
+	}
+	retired = retiredNext
+
+	report := managedFixture(scope.Workspace, ManagedReport)
+	report.Key.Session = session
+	if won, err := store.CAS(ctx, nil, report, managedAllow); err != nil || !won {
+		t.Fatalf("insert other kind = %t, %v", won, err)
+	}
+	otherSession := session
+	otherSession.Incarnation = strings.Repeat("e", 64)
+	other := managedDirectFixtureAt(scope.Workspace, otherSession, "conversation-a", fmt.Sprintf("%032x", 4), fmt.Sprintf("%032x", 104))
+	if won, err := store.CAS(ctx, nil, other, managedAllow); err != nil || !won {
+		t.Fatalf("insert other tuple = %t, %v", won, err)
+	}
+	for i := 0; i < 64; i++ {
+		unrelatedSession := session
+		unrelatedSession.Slug = fmt.Sprintf("2026-12-12-managed-unrelated-%02d", i)
+		unrelated := managedDirectFixtureAt(scope.Workspace, unrelatedSession, "conversation-unrelated",
+			fmt.Sprintf("%032x", 1000+i), fmt.Sprintf("%032x", 2000+i))
+		if won, err := store.CAS(ctx, nil, unrelated, managedAllow); err != nil || !won {
+			t.Fatalf("insert unrelated %d = %t, %v", i, won, err)
+		}
+	}
+
+	// Keep the first handle live so the reader proves ordinary WAL visibility
+	// through a separately opened provisioned store.
+	reader, err := OpenProvisionedManaged(ctx, root, scope, testGate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close(context.Background())
+	want := []ManagedAttempt{issued, reserved, retired}
+	position := 0
+	originalGate := reader.gate
+	var readGates atomic.Int32
+	reader.gate = func(ctx context.Context, run func() error) error {
+		readGates.Add(1)
+		return originalGate(ctx, run)
+	}
+	defer func() { reader.gate = originalGate }()
+	if err := reader.ReadDirect(ctx, session, func(record ManagedAttempt) bool {
+		if position >= len(want) || !reflect.DeepEqual(record, want[position]) {
+			return false
+		}
+		position++
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if readGates.Load() != 1 {
+		t.Fatalf("direct prefix gate calls = %d, want 1", readGates.Load())
+	}
+	reader.gate = originalGate
+	if position != len(want) {
+		t.Fatalf("direct prefix rows = %d, want %d", position, len(want))
+	}
+	empty := session
+	empty.Incarnation = strings.Repeat("f", 64)
+	if err := reader.ReadDirect(ctx, empty, func(ManagedAttempt) bool {
+		t.Fatal("empty prefix invoked predicate")
+		return false
+	}); err != nil {
+		t.Fatalf("empty prefix: %v", err)
+	}
+
+	if err := reader.access(ctx, func(ctx context.Context) error {
+		plans, err := reader.db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+managedDirectReadQuery, managedRecordLimit, ManagedDirect,
+			session.Workspace, session.Slug, session.Incarnation)
+		if err != nil {
+			return err
+		}
+		defer plans.Close()
+		search, invalid := false, false
+		for plans.Next() {
+			var id, parent, unused int
+			var step string
+			if err := plans.Scan(&id, &parent, &unused, &step); err != nil {
+				return err
+			}
+			search = search || strings.Contains(step, "SEARCH managed_attempts USING INDEX sqlite_autoindex_managed_attempts_1")
+			invalid = invalid || strings.Contains(step, "SCAN managed_attempts") || strings.Contains(step, "USE TEMP B-TREE")
+		}
+		if err := plans.Err(); err != nil {
+			return err
+		}
+		if !search || invalid {
+			return fmt.Errorf("direct prefix query is not primary-key bounded and ordered")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func setManagedFixturePrefix(t *testing.T, store *ManagedStore, key ManagedKey, blobMask, differentColumn int) {
+	t.Helper()
+	prefix := [...]string{string(key.Kind), key.Session.Workspace, key.Session.Slug, key.Session.Incarnation}
+	var args [6]any
+	for i, value := range prefix {
+		if i == differentColumn {
+			value += "-different"
+		}
+		if blobMask&(1<<i) != 0 {
+			args[i] = []byte(value)
+		} else {
+			args[i] = value
+		}
+	}
+	args[4], args[5] = key.Member, key.ExternalID
+	result, err := store.db.ExecContext(t.Context(), `UPDATE managed_attempts
+SET kind=?, session_workspace=?, session_slug=?, session_incarnation=?
+WHERE member=? AND external_id=?`, args[:]...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count, err := result.RowsAffected(); err != nil || count != 1 {
+		t.Fatalf("changed %d rows: %v", count, err)
+	}
+}
+
+func TestManagedReadDirectBlobPrefix(t *testing.T) {
+	ctx := t.Context()
+	store, err := CreateManaged(ctx, t.TempDir(), t.TempDir(), testGate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close(context.WithoutCancel(ctx))
+	session := managedFixture(store.workspace, ManagedDirect).Key.Session
+	first := managedDirectFixtureAt(store.workspace, session, "conversation-a",
+		fmt.Sprintf("%032x", 1), fmt.Sprintf("%032x", 101))
+	last := managedDirectFixtureAt(store.workspace, session, "conversation-z",
+		fmt.Sprintf("%032x", 2), fmt.Sprintf("%032x", 102))
+	for _, row := range []ManagedAttempt{last, first} {
+		if won, err := store.CAS(ctx, nil, row, managedAllow); err != nil || !won {
+			t.Fatal(won, err)
+		}
+	}
+
+	check := func(t *testing.T, wantErr error, want ...ManagedKey) {
+		t.Helper()
+		var got []ManagedKey
+		err := store.ReadDirect(t.Context(), session, func(row ManagedAttempt) bool {
+			got = append(got, row.Key)
+			return true
+		})
+		if !errors.Is(err, wantErr) || !reflect.DeepEqual(got, want) {
+			t.Errorf("direct pass saw keys %v with error %v, want %v with %v", got, err, want, wantErr)
+		}
+	}
+	check(t, nil, first.Key, last.Key)
+	for mask := 1; mask < 16; mask++ {
+		t.Run(fmt.Sprintf("mask-%04b", mask), func(t *testing.T) {
+			setManagedFixturePrefix(t, store, last.Key, mask, -1)
+			check(t, ErrInvalid, first.Key)
+		})
+	}
+	for column := 0; column < 4; column++ {
+		t.Run(fmt.Sprintf("different-column-%d", column), func(t *testing.T) {
+			setManagedFixturePrefix(t, store, last.Key, 1<<column, column)
+			check(t, nil, first.Key)
+		})
+	}
+}
+
+func TestManagedReadDirectRefusesIndexedAndCanonicalDrift(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		change func(*testing.T, *ManagedStore, ManagedAttempt)
+	}{
+		{"indexed key", func(t *testing.T, store *ManagedStore, record ManagedAttempt) {
+			if _, err := store.db.ExecContext(t.Context(), "UPDATE managed_attempts SET external_id=? WHERE external_id=?",
+				strings.Repeat("f", 32), record.Key.ExternalID); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"indexed claim", func(t *testing.T, store *ManagedStore, record ManagedAttempt) {
+			if _, err := store.db.ExecContext(t.Context(), "UPDATE managed_attempts SET native_id=? WHERE external_id=?",
+				strings.Repeat("e", 32), record.Key.ExternalID); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"partial claim", func(t *testing.T, store *ManagedStore, record ManagedAttempt) {
+			if _, err := store.db.ExecContext(t.Context(), "PRAGMA ignore_check_constraints=ON"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.db.ExecContext(t.Context(), "UPDATE managed_attempts SET native_instance=NULL WHERE external_id=?",
+				record.Key.ExternalID); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"noncanonical body", func(t *testing.T, store *ManagedStore, record ManagedAttempt) {
+			if _, err := store.db.ExecContext(t.Context(), "UPDATE managed_attempts SET body=? WHERE external_id=?",
+				[]byte("{}"), record.Key.ExternalID); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"oversized body", func(t *testing.T, store *ManagedStore, record ManagedAttempt) {
+			if _, err := store.db.ExecContext(t.Context(), "UPDATE managed_attempts SET body=? WHERE external_id=?",
+				bytes.Repeat([]byte("x"), managedRecordLimit+1), record.Key.ExternalID); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			store, err := CreateManaged(t.Context(), t.TempDir(), t.TempDir(), testGate)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close(context.Background())
+			session := managedFixture(store.workspace, ManagedDirect).Key.Session
+			first := managedDirectFixtureAt(store.workspace, session, "conversation-a", fmt.Sprintf("%032x", 1), fmt.Sprintf("%032x", 101))
+			corrupt := managedDirectFixtureAt(store.workspace, session, "conversation-z", fmt.Sprintf("%032x", 2), fmt.Sprintf("%032x", 102))
+			for _, record := range []ManagedAttempt{first, corrupt} {
+				if won, err := store.CAS(t.Context(), nil, record, managedAllow); err != nil || !won {
+					t.Fatal(won, err)
+				}
+			}
+			test.change(t, store, corrupt)
+			calls := 0
+			accepted := false
+			err = store.ReadDirect(t.Context(), session, func(ManagedAttempt) bool {
+				calls++
+				return true
+			})
+			if err == nil {
+				accepted = true
+			}
+			if !errors.Is(err, ErrInvalid) || accepted || calls > 1 {
+				t.Fatalf("corrupt prefix = calls=%d accepted=%t err=%v", calls, accepted, err)
+			}
+		})
+	}
+}
+
+func TestManagedReadDirectProjectionBoundsOnlyBlobBytes(t *testing.T) {
+	for _, test := range []struct {
+		name          string
+		body          any
+		wantSizeValid bool
+		wantSize      int64
+	}{
+		{"oversized blob", bytes.Repeat([]byte("x"), managedRecordLimit+1), true, managedRecordLimit + 1},
+		{"oversized text characters", strings.Repeat("x", managedRecordLimit+1), false, 0},
+		{"oversized text multibyte", strings.Repeat("é", managedRecordLimit/2+1), false, 0},
+		{"oversized text after NUL", strings.Repeat("x", 64) + "\x00" + strings.Repeat("y", managedRecordLimit), false, 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			store, err := CreateManaged(t.Context(), t.TempDir(), t.TempDir(), testGate)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close(context.Background())
+			session := managedFixture(store.workspace, ManagedDirect).Key.Session
+			record := managedDirectFixtureAt(store.workspace, session, "conversation-a",
+				fmt.Sprintf("%032x", 1), fmt.Sprintf("%032x", 101))
+			if won, err := store.CAS(t.Context(), nil, record, managedAllow); err != nil || !won {
+				t.Fatal(won, err)
+			}
+			if _, err := store.db.ExecContext(t.Context(), "UPDATE managed_attempts SET body=? WHERE external_id=?",
+				test.body, record.Key.ExternalID); err != nil {
+				t.Fatal(err)
+			}
+
+			var member, conversation, external string
+			var nativeSession, nativeInstance, nativeID sql.NullString
+			var bodySize sql.NullInt64
+			var projected []byte
+			if err := store.db.QueryRowContext(t.Context(), managedDirectReadQuery, managedRecordLimit, ManagedDirect,
+				session.Workspace, session.Slug, session.Incarnation).Scan(&member, &conversation, &external, &nativeSession, &nativeInstance, &nativeID, &bodySize, &projected); err != nil {
+				t.Fatal(err)
+			}
+			if bodySize.Valid != test.wantSizeValid || bodySize.Int64 != test.wantSize || len(projected) != 0 {
+				t.Fatalf("bounded projection = size %+v data %d bytes", bodySize, len(projected))
+			}
+			if err := store.ReadDirect(t.Context(), session, func(ManagedAttempt) bool {
+				t.Fatal("malformed payload reached predicate")
+				return false
+			}); !errors.Is(err, ErrInvalid) {
+				t.Fatalf("malformed projection = %v", err)
+			}
+		})
+	}
+}
+
+func TestManagedReadDirectCancellationPredicateAndFinalAdmission(t *testing.T) {
+	store, err := CreateManaged(t.Context(), t.TempDir(), t.TempDir(), testGate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close(context.Background())
+	session := managedFixture(store.workspace, ManagedDirect).Key.Session
+	for i := 1; i <= 2; i++ {
+		record := managedDirectFixtureAt(store.workspace, session, fmt.Sprintf("conversation-%d", i),
+			fmt.Sprintf("%032x", i), fmt.Sprintf("%032x", 100+i))
+		if won, err := store.CAS(t.Context(), nil, record, managedAllow); err != nil || !won {
+			t.Fatal(won, err)
+		}
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	calls := 0
+	err = store.ReadDirect(ctx, session, func(ManagedAttempt) bool {
+		calls++
+		cancel()
+		return true
+	})
+	if !errors.Is(err, context.Canceled) || calls != 1 {
+		t.Fatalf("between-row cancellation = calls=%d err=%v", calls, err)
+	}
+
+	calls = 0
+	if err := store.ReadDirect(t.Context(), session, func(ManagedAttempt) bool {
+		calls++
+		return false
+	}); !errors.Is(err, ErrInvalid) || calls != 1 {
+		t.Fatalf("predicate refusal = calls=%d err=%v", calls, err)
+	}
+
+	denied := errors.New("fixture final authority withdrawn")
+	originalGate := store.gate
+	store.gate = func(ctx context.Context, run func() error) error {
+		if err := run(); err != nil {
+			return err
+		}
+		return denied
+	}
+	calls = 0
+	err = store.ReadDirect(t.Context(), session, func(ManagedAttempt) bool {
+		calls++
+		return true
+	})
+	store.gate = originalGate
+	if !errors.Is(err, denied) || calls != 2 {
+		t.Fatalf("final admission withdrawal = calls=%d err=%v", calls, err)
+	}
+
+	postGateCtx, postGateCancel := context.WithCancel(t.Context())
+	store.gate = func(ctx context.Context, run func() error) error {
+		if err := run(); err != nil {
+			return err
+		}
+		postGateCancel()
+		return nil
+	}
+	calls = 0
+	err = store.ReadDirect(postGateCtx, session, func(ManagedAttempt) bool {
+		calls++
+		return true
+	})
+	store.gate = originalGate
+	if !errors.Is(err, context.Canceled) || calls != 2 {
+		t.Fatalf("post-gate cancellation = calls=%d err=%v", calls, err)
+	}
+	if err := store.ReadDirect(t.Context(), session, nil); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("nil predicate = %v", err)
 	}
 }
 
@@ -1173,5 +1570,237 @@ func managedWait(t *testing.T, ready func() bool) {
 			t.Fatal("managed fixture did not become ready")
 		}
 		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestManagedReadDirectProjectionBoundsIndexedBytes(t *testing.T) {
+	tests := []struct {
+		name, column string
+		value        any
+		columnIndex  int
+		wantBytes    int
+	}{
+		{"member", "member", strings.Repeat("z", 5000), 0, 65},
+		{"conversation multibyte", "conversation", strings.Repeat("é", 2050), 1, 4097},
+		{"external ID", "external_id", strings.Repeat("z", 4000), 2, 37},
+		{"native session", "native_session", strings.Repeat("a", 5000), 3, 33},
+		{"native instance", "native_instance", strings.Repeat("b", 5000), 4, 33},
+		{"native ID after NUL", "native_id", strings.Repeat("c", 32) + "\x00" + strings.Repeat("d", 5000), 5, 33},
+		{"native ID stored as blob", "native_id", []byte(fmt.Sprintf("%032x", 102)), 5, 0},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := t.Context()
+			store, err := CreateManaged(ctx, t.TempDir(), t.TempDir(), testGate)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close(context.Background())
+			session := managedFixture(store.workspace, ManagedDirect).Key.Session
+			first := managedDirectFixtureAt(store.workspace, session, strings.Repeat("é", 2048), managedReportID, fmt.Sprintf("%032x", 101))
+			first.Key.Member = strings.Repeat("a", 64)
+			first.Intent.Caller = first.Key.Member
+			last := managedDirectFixtureAt(store.workspace, session, "conversation-z", fmt.Sprintf("%032x", 2), fmt.Sprintf("%032x", 102))
+			for _, row := range []ManagedAttempt{first, last} {
+				if won, err := store.CAS(ctx, nil, row, managedAllow); err != nil || !won {
+					t.Fatal(won, err)
+				}
+			}
+			if _, err := store.db.ExecContext(ctx, "UPDATE managed_attempts SET "+test.column+"=? WHERE external_id=?",
+				test.value, last.Key.ExternalID); err != nil {
+				t.Fatal(err)
+			}
+			rows, err := store.db.QueryContext(ctx, managedDirectReadQuery, managedRecordLimit, ManagedDirect,
+				session.Workspace, session.Slug, session.Incarnation)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rows.Close()
+			var lengths []int
+			for rows.Next() {
+				var projected [6][]byte
+				var size sql.NullInt64
+				var body []byte
+				if err := rows.Scan(&projected[0], &projected[1], &projected[2],
+					&projected[3], &projected[4], &projected[5], &size, &body); err != nil {
+					t.Fatal(err)
+				}
+				lengths = append(lengths, len(projected[test.columnIndex]))
+			}
+			if err := rows.Err(); err != nil {
+				t.Fatal(err)
+			}
+			if len(lengths) != 2 || lengths[1] != test.wantBytes {
+				t.Errorf("projection lengths %v, want the bad row visible with %d bytes", lengths, test.wantBytes)
+			}
+			calls := 0
+			err = store.ReadDirect(ctx, session, func(row ManagedAttempt) bool {
+				calls++
+				if !reflect.DeepEqual(row, first) {
+					t.Error("the predicate saw the bad row")
+				}
+				return true
+			})
+			if !errors.Is(err, ErrInvalid) || calls != 1 {
+				t.Fatalf("bad last row did not hold the complete read: calls=%d err=%v", calls, err)
+			}
+		})
+	}
+}
+
+func TestManagedHasTeamAttemptsExactPrefixHotWAL(t *testing.T) {
+	for _, kind := range []ManagedKind{ManagedAssignment, ManagedReport} {
+		t.Run(string(kind), func(t *testing.T) {
+			ctx := t.Context()
+			root, scope := managedProvisionFixture(t)
+			writer, err := ProvisionManaged(ctx, root, scope, testGate, managedFirstUseAllow)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := writer.Close(context.WithoutCancel(ctx)); err != nil {
+					t.Fatal(err)
+				}
+			}()
+			reader, err := OpenProvisionedManaged(ctx, root, scope, testGate)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := reader.Close(context.WithoutCancel(ctx)); err != nil {
+					t.Fatal(err)
+				}
+			}()
+			save := func(before *ManagedAttempt, row ManagedAttempt) {
+				t.Helper()
+				if won, err := writer.CAS(ctx, before, row, managedAllow); err != nil || !won {
+					t.Fatalf("seed retained row: %t, %v", won, err)
+				}
+			}
+			gates := 0
+			reader.gate = func(ctx context.Context, run func() error) error {
+				gates++
+				return testGate(ctx, run)
+			}
+			direct := managedFixture(scope.Workspace, ManagedDirect)
+			session := direct.Key.Session
+			requirePresence := func(want bool) {
+				t.Helper()
+				before := gates
+				got, err := reader.HasTeamAttempts(ctx, session)
+				if err != nil || got != want || gates != before+1 {
+					t.Fatalf("prefix presence = %t, %v with %d gates, want %t and one gate", got, err, gates-before, want)
+				}
+			}
+			save(nil, direct)
+			crossedSlug := managedFixture(scope.Workspace, ManagedAssignment)
+			crossedSlug.Key.Session.Slug = "2026-12-12-other-session"
+			save(nil, crossedSlug)
+			crossedIncarnation := managedFixture(scope.Workspace, ManagedReport)
+			crossedIncarnation.Key.Session.Incarnation = strings.Repeat("f", 64)
+			crossedIncarnation.Claim.RequestID = strings.Repeat("e", 32)
+			save(nil, crossedIncarnation)
+			requirePresence(false)
+			foreign := session
+			foreign.Workspace = t.TempDir()
+			before := gates
+			if found, err := reader.HasTeamAttempts(ctx, foreign); found || !errors.Is(err, ErrInvalid) || gates != before {
+				t.Fatalf("foreign workspace reached the gate: %t, %v", found, err)
+			}
+
+			row := managedFixture(scope.Workspace, kind)
+			save(nil, row)
+			requirePresence(true)
+			next := row
+			if kind == ManagedAssignment {
+				next.Retired = true
+			} else {
+				next.InputIssued = true
+			}
+			save(&row, next)
+			requirePresence(true)
+			if got, err := writer.Load(ctx, row.Key); err != nil || !reflect.DeepEqual(got, next) {
+				t.Fatalf("presence read changed retained logical evidence: %v", err)
+			}
+			if _, err := writer.db.ExecContext(ctx, `UPDATE managed_attempts SET body=zeroblob(?)
+WHERE kind=? AND session_workspace=? AND session_slug=? AND session_incarnation=?`,
+				managedRecordLimit+1, kind, session.Workspace, session.Slug, session.Incarnation); err != nil {
+				t.Fatal(err)
+			}
+			requirePresence(true)
+			var bodySize int
+			if err := writer.db.QueryRowContext(ctx, `SELECT length(body) FROM managed_attempts
+WHERE kind=? AND session_workspace=? AND session_slug=? AND session_incarnation=?`,
+				kind, session.Workspace, session.Slug, session.Incarnation).Scan(&bodySize); err != nil || bodySize != managedRecordLimit+1 {
+				t.Fatalf("presence read changed invalid retained evidence: %d bytes, %v", bodySize, err)
+			}
+
+			plan, err := reader.db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+managedTeamExistsQuery,
+				ManagedAssignment, ManagedReport, session.Workspace, session.Slug, session.Incarnation)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer plan.Close()
+			covering, invalid := false, false
+			for plan.Next() {
+				var id, parent, unused int
+				var step string
+				if err := plan.Scan(&id, &parent, &unused, &step); err != nil {
+					t.Fatal(err)
+				}
+				covering = covering || strings.Contains(step, "SEARCH managed_attempts USING COVERING INDEX sqlite_autoindex_managed_attempts_1")
+				invalid = invalid || strings.Contains(step, "SCAN managed_attempts") || strings.Contains(step, "USE TEMP B-TREE")
+			}
+			if err := plan.Err(); err != nil || !covering || invalid {
+				t.Fatalf("presence check did not use only the covering primary-key prefix: %v", err)
+			}
+
+			cancelCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			reader.gate = func(ctx context.Context, run func() error) error {
+				err := testGate(ctx, run)
+				cancel()
+				return err
+			}
+			if found, err := reader.HasTeamAttempts(cancelCtx, session); found || !errors.Is(err, context.Canceled) {
+				t.Fatalf("result survived cancellation just before gate return: %t, %v", found, err)
+			}
+		})
+	}
+}
+
+func TestManagedHasTeamAttemptsBlobPrefix(t *testing.T) {
+	for _, kind := range []ManagedKind{ManagedAssignment, ManagedReport} {
+		t.Run(string(kind), func(t *testing.T) {
+			ctx := t.Context()
+			store, err := CreateManaged(ctx, t.TempDir(), t.TempDir(), testGate)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close(context.WithoutCancel(ctx))
+			row := managedFixture(store.workspace, kind)
+			if won, err := store.CAS(ctx, nil, row, managedAllow); err != nil || !won {
+				t.Fatal(won, err)
+			}
+			check := func(t *testing.T, want bool) {
+				t.Helper()
+				if got, err := store.HasTeamAttempts(t.Context(), row.Key.Session); err != nil || got != want {
+					t.Errorf("Team prefix present = %t with error %v, want %t", got, err, want)
+				}
+			}
+			check(t, true)
+			for mask := 1; mask < 16; mask++ {
+				t.Run(fmt.Sprintf("mask-%04b", mask), func(t *testing.T) {
+					setManagedFixturePrefix(t, store, row.Key, mask, -1)
+					check(t, true)
+				})
+			}
+			for column := 0; column < 4; column++ {
+				t.Run(fmt.Sprintf("different-column-%d", column), func(t *testing.T) {
+					setManagedFixturePrefix(t, store, row.Key, 1<<column, column)
+					check(t, false)
+				})
+			}
+		})
 	}
 }

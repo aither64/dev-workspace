@@ -59,19 +59,21 @@ type Client struct {
 	identity Identity
 	features map[string]bool
 
-	mu             sync.Mutex
-	generation     uint64
-	state          stateObservation
-	stateUnread    bool
-	pendingID      string
-	pendingTurn    turnExpectation
-	terminal       Receipt
-	pendingPause   GoalPauseRequest
-	terminalPause  GoalPauseReceipt
-	pendingSelect  SelectPrimaryRequest
-	terminalSelect SelectPrimaryReceipt
-	pendingDirect  DirectRequest
-	terminalDirect DirectReceipt
+	mu               sync.Mutex
+	generation       uint64
+	state            stateObservation
+	stateUnread      bool
+	pendingID        string
+	pendingTurn      turnExpectation
+	terminal         Receipt
+	pendingPause     GoalPauseRequest
+	terminalPause    GoalPauseReceipt
+	pendingSelect    SelectPrimaryRequest
+	terminalSelect   SelectPrimaryReceipt
+	pendingDirect    DirectRequest
+	terminalDirect   DirectReceipt
+	pendingShutdown  PrepareShutdownRequest
+	terminalShutdown PrepareShutdownReceipt
 }
 
 // Probe performs a passive hello for the exact native session and returns the

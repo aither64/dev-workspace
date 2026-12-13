@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -34,6 +35,214 @@ type JournalSnapshot struct {
 	Directory, Journal JournalFileID
 	Sequence, End      uint64
 	SHA256             string
+}
+
+// StoppedJournalSnapshot is the exact journal and writer lock frozen before
+// the original owner stopped. The caller retains independent evidence of
+// that stop and supplies the same snapshot on every subsequent read.
+type StoppedJournalSnapshot struct {
+	JournalSnapshot
+	Lock JournalFileID
+}
+
+// StoppedJournalPin holds the original writer lock against a POSIX writer.
+// The caller retains lifecycle exclusion and read access through use.
+type StoppedJournalPin struct {
+	mu                 sync.Mutex
+	snapshot           StoppedJournalSnapshot
+	check              func(context.Context, StoppedJournalSnapshot) error
+	dir, lock, journal *os.File
+}
+
+// SnapshotStoppedJournal captures the private lock identity while the exact
+// original writer is still live. The returned coordinates grant nothing; a
+// caller must later prove the host stop and use OpenStoppedJournal under its
+// own lifecycle and read admission.
+func SnapshotStoppedJournal(ctx context.Context, expected JournalSnapshot, controlGroup string) (StoppedJournalSnapshot, error) {
+	var zero StoppedJournalSnapshot
+	source, state, err := openJournalSource(ctx, expected.Dotdir, expected.Executable, expected.Owner, controlGroup, true)
+	if err != nil {
+		return zero, fmt.Errorf("%w: open stopped snapshot source: %v", journalRefusal(ctx), err)
+	}
+	defer source.close()
+	if source.snapshot != expected || state.Active || !source.sameBound(state) {
+		return zero, fmt.Errorf("%w: stopped snapshot changed", journalRefusal(ctx))
+	}
+	if !source.currentWriter(ctx) {
+		return zero, fmt.Errorf("%w: stopped snapshot lost its writer", journalRefusal(ctx))
+	}
+	lock, err := openStoppedAt(source.directory, "lock", unix.O_RDWR|unix.O_NONBLOCK)
+	if err != nil {
+		return zero, fmt.Errorf("%w: open stopped snapshot lock: %v", journalRefusal(ctx), err)
+	}
+	defer lock.Close()
+	identity, err := privateJournalFD(lock, unix.S_IFREG)
+	if err != nil {
+		return zero, fmt.Errorf("%w: identify stopped snapshot lock: %v", journalRefusal(ctx), err)
+	}
+	var named unix.Stat_t
+	claim := unix.Flock_t{Type: unix.F_WRLCK, Whence: io.SeekStart}
+	if unix.Fstatat(int(source.directory.Fd()), "lock", &named, unix.AT_SYMLINK_NOFOLLOW) != nil ||
+		!privateJournalStat(&named, unix.S_IFREG) || journalFileID(&named) != identity {
+		return zero, fmt.Errorf("%w: stopped snapshot lock changed", journalRefusal(ctx))
+	}
+	if err := unix.FcntlFlock(lock.Fd(), unix.F_GETLK, &claim); err != nil {
+		return zero, fmt.Errorf("%w: inspect stopped snapshot writer lock: %v", journalRefusal(ctx), err)
+	}
+	if claim.Type != unix.F_WRLCK || claim.Pid != expected.Owner.PID {
+		return zero, fmt.Errorf("%w: stopped snapshot writer lock changed", journalRefusal(ctx))
+	}
+	if !source.currentWriter(ctx) || !source.currentNames() {
+		return zero, fmt.Errorf("%w: stopped snapshot changed after lock inspection", journalRefusal(ctx))
+	}
+	return StoppedJournalSnapshot{JournalSnapshot: expected, Lock: identity}, nil
+}
+
+// OpenStoppedJournal opens existing private files only. Check must freshly
+// prove the exact current stopped invocation and read access under the
+// caller's lifecycle exclusion. Neither the files nor a free lock can prove
+// that admission. The protected reader verifies the frozen hash.
+func OpenStoppedJournal(ctx context.Context, want StoppedJournalSnapshot, check func(context.Context, StoppedJournalSnapshot) error) (*StoppedJournalPin, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	owner := want.Owner
+	if check == nil || !nativeID(owner.SessionID) || !nativeID(owner.InstanceID) ||
+		owner.PID <= 0 || owner.StartTicks == 0 || owner.BootID == "" ||
+		!filepath.IsAbs(want.Dotdir) || filepath.Clean(want.Dotdir) != want.Dotdir ||
+		!filepath.IsAbs(want.Executable) || filepath.Clean(want.Executable) != want.Executable ||
+		want.Directory.Inode == 0 || want.Lock.Inode == 0 || want.Journal.Inode == 0 ||
+		want.Directory == want.Lock || want.Directory == want.Journal || want.Lock == want.Journal ||
+		want.Sequence == 0 || want.Sequence > math.MaxInt64 || want.End == 0 || want.End > math.MaxInt64 ||
+		!lowerHex(want.SHA256, 64) {
+		return nil, errJournalCustody
+	}
+	pin := &StoppedJournalPin{snapshot: want, check: check}
+	if err := pin.admit(ctx); err != nil {
+		return nil, err
+	}
+	if err := pin.open(); err != nil {
+		pin.Close()
+		return nil, journalRefusal(ctx)
+	}
+	if err := pin.Recheck(ctx); err != nil {
+		pin.Close()
+		return nil, err
+	}
+	return pin, nil
+}
+
+func (pin *StoppedJournalPin) open() error {
+	want := pin.snapshot
+	var err error
+	pin.dir, err = openStoppedSessionDir(want)
+	if err != nil {
+		return err
+	}
+	if id, err := privateJournalFD(pin.dir, unix.S_IFDIR); err != nil || id != want.Directory {
+		return errJournalCustody
+	}
+	for _, entry := range []struct {
+		name string
+		file **os.File
+		id   JournalFileID
+	}{{"lock", &pin.lock, want.Lock}, {"journal.bin", &pin.journal, want.Journal}} {
+		*entry.file, err = openStoppedAt(pin.dir, entry.name, unix.O_NONBLOCK)
+		if err != nil {
+			return err
+		}
+		if id, err := privateJournalFD(*entry.file, unix.S_IFREG); err != nil || id != entry.id {
+			return errJournalCustody
+		}
+	}
+	// A zero length covers the entire file, including future growth. The OFD
+	// lock survives closing metadata descriptors and conflicts with F_SETLK.
+	return unix.FcntlFlock(pin.lock.Fd(), unix.F_OFD_SETLK, &unix.Flock_t{Type: unix.F_RDLCK, Whence: io.SeekStart})
+}
+
+func (pin *StoppedJournalPin) admit(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := pin.check(ctx, pin.snapshot); err != nil {
+		return journalRefusal(ctx)
+	}
+	return ctx.Err()
+}
+
+// Recheck refreshes stopped admission and compares the existing names and
+// exact EOF after that observation. Keep the pin through use of the result.
+func (pin *StoppedJournalPin) Recheck(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	pin.mu.Lock()
+	defer pin.mu.Unlock()
+	if pin.dir == nil {
+		return errJournalCustody
+	}
+	if err := pin.admit(ctx); err != nil {
+		return err
+	}
+	if !pin.currentNames() {
+		return journalRefusal(ctx)
+	}
+	return ctx.Err()
+}
+
+func (pin *StoppedJournalPin) currentNames() bool {
+	want := pin.snapshot
+	dir, err := openStoppedSessionDir(want)
+	if err != nil {
+		return false
+	}
+	defer dir.Close()
+	id, err := privateJournalFD(dir, unix.S_IFDIR)
+	var lock, journal unix.Stat_t
+	return err == nil && id == want.Directory &&
+		unix.Fstatat(int(dir.Fd()), "lock", &lock, unix.AT_SYMLINK_NOFOLLOW) == nil &&
+		privateJournalStat(&lock, unix.S_IFREG) && journalFileID(&lock) == want.Lock &&
+		unix.Fstatat(int(dir.Fd()), "journal.bin", &journal, unix.AT_SYMLINK_NOFOLLOW) == nil &&
+		privateJournalStat(&journal, unix.S_IFREG) && journalFileID(&journal) == want.Journal &&
+		journal.Size == int64(want.End)
+}
+
+func openStoppedSessionDir(want StoppedJournalSnapshot) (*os.File, error) {
+	dotdir, err := openPrivateDir(want.Dotdir)
+	if err != nil {
+		return nil, err
+	}
+	defer dotdir.Close()
+	sessions, err := openStoppedAt(dotdir, "sessions", unix.O_DIRECTORY)
+	if err != nil {
+		return nil, err
+	}
+	defer sessions.Close()
+	if _, err := privateJournalFD(sessions, unix.S_IFDIR); err != nil {
+		return nil, err
+	}
+	return openStoppedAt(sessions, want.Owner.SessionID, unix.O_DIRECTORY)
+}
+
+func openStoppedAt(parent *os.File, name string, flags int) (*os.File, error) {
+	fd, err := unix.Openat(int(parent.Fd()), name, flags|unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	return os.NewFile(uintptr(fd), name), nil
+}
+
+// Close releases the journal and directory, then the OFD lock. It is safe to
+// call again, including after a partially failed open.
+func (pin *StoppedJournalPin) Close() {
+	pin.mu.Lock()
+	defer pin.mu.Unlock()
+	for _, file := range []*os.File{pin.journal, pin.dir, pin.lock} {
+		if file != nil {
+			file.Close()
+		}
+	}
+	pin.dir, pin.lock, pin.journal = nil, nil, nil
 }
 
 // JournalPin retains read-only descriptors for one original live source.
@@ -94,6 +303,69 @@ func OpenStopJournal(ctx context.Context, dotdir, executable string, expected Ow
 		return nil
 	}
 	return source.directory, source.journal, state, recheck, nil
+}
+
+// PrepareShutdown joins one already journaled request to the exact live writer.
+// Fresh is true only for the first invocation after the lifecycle owner has
+// durably stored the request. Recovery performs the passive original-ID lookup
+// and never reserves a controller or repeats the action.
+func PrepareShutdown(ctx context.Context, expected JournalSnapshot, controlGroup string,
+	request sessionview.PrepareShutdownRequest, fresh bool,
+	bind func(context.Context, sessionview.PrepareShutdownRequest) error,
+) (sessionview.PrepareShutdownRequest, sessionview.PrepareShutdownReceipt, error) {
+	unknown := sessionview.PrepareShutdownReceipt{Request: request, Status: sessionview.Unknown}
+	source, state, err := openJournalSource(ctx, expected.Dotdir, expected.Executable, expected.Owner, controlGroup, true)
+	if err != nil {
+		return request, unknown, err
+	}
+	defer source.close()
+	if source.snapshot != expected || state.Active || state.Sequence != request.Watermark.Sequence ||
+		state.End != request.Watermark.End || state.SHA256 != request.Watermark.SHA256 ||
+		request.Owner != (sessionview.Identity{SessionID: expected.Owner.SessionID, InstanceID: expected.Owner.InstanceID}) {
+		return request, unknown, errJournalCustody
+	}
+	socket := filepath.Join(expected.Dotdir, "sessions", expected.Owner.SessionID, "view.sock")
+	client, peer, err := sessionview.DialWithPeer(ctx, socket, request.Owner)
+	if err != nil {
+		return request, unknown, journalRefusal(ctx)
+	}
+	defer client.Close()
+	if peer.PID != expected.Owner.PID || !source.currentNames() || !source.currentWriter(ctx) {
+		return request, unknown, journalRefusal(ctx)
+	}
+	observed, err := client.NextState(ctx)
+	if err != nil || observed.Active || observed.Sequence != request.Watermark.Sequence ||
+		observed.End != request.Watermark.End || observed.SHA256 != request.Watermark.SHA256 {
+		return request, unknown, journalRefusal(ctx)
+	}
+	var receipt sessionview.PrepareShutdownReceipt
+	if fresh {
+		if request.Generation != 0 || bind == nil {
+			return request, unknown, errJournalCustody
+		}
+		controller, err := client.AcquireController(ctx)
+		if err != nil {
+			return request, unknown, journalRefusal(ctx)
+		}
+		request.Generation = controller.Generation
+		unknown.Request = request
+		if err := bind(ctx, request); err != nil {
+			return request, unknown, err
+		}
+		receipt, err = client.PrepareShutdown(ctx, controller, request)
+		if err == nil && receipt.Status == sessionview.Pending {
+			receipt, err = client.AwaitPrepareShutdownReceipt(ctx, request)
+		}
+	} else {
+		if request.Generation == 0 || bind != nil {
+			return request, unknown, errJournalCustody
+		}
+		receipt, err = client.LookupPrepareShutdownReceipt(ctx, request)
+	}
+	if err != nil || !source.currentNames() || !source.currentWriter(ctx) {
+		return request, unknown, journalRefusal(ctx)
+	}
+	return request, receipt, nil
 }
 
 func openJournalSource(ctx context.Context, dotdir, executable string, expected Owner, controlGroup string, stop bool) (*journalSource, sessionview.State, error) {

@@ -169,6 +169,8 @@ workspace-snajpagent-host start   --instance UUID --request UUID --digest SHA256
 workspace-snajpagent-host inspect --instance UUID --request UUID --digest SHA256
 workspace-snajpagent-host stop    --instance UUID --request UUID --digest SHA256
                                  --boot-id UUID --invocation-id HEX32
+workspace-snajpagent-host inspect-current --instance UUID --request UUID --digest SHA256
+                                         --boot-id UUID --invocation-id HEX32
 ```
 
 The helper derives the unit and paths. It serializes requests by instance
@@ -193,6 +195,15 @@ A completed drain requires a loaded terminal unit without a job or main
 process, and an empty or absent exact cgroup. Retry the original exact
 stop to record drain after an asynchronous stop. A stored terminal reply
 can be replayed after a later request without stopping the later unit.
+
+Use `inspect-current` with the same arguments as `stop` to check whether the
+original request is still current. The helper rejects a superseded request
+even after its successor stops. To report a stopped invocation, the helper
+must find the unit loaded in a terminal state, with no pending job, main
+process or processes left in its cgroup or descendants. After a reboot, it
+also requires a recorded drain for the original invocation and a fresh
+observation with no invocation ID. This check leaves the drain record
+unchanged. Older helpers reject `inspect-current`.
 
 Ordinary resume may submit a new request naming the verified drained
 predecessor under the same retained instance. Preserve the workspace,

@@ -285,6 +285,14 @@ func openRetainedSnajpagentFile(directory *os.File, name string) (*os.File, erro
 // Either a missing marker for sensitive tracking or a marker alongside a
 // nonsensitive projection is contradictory evidence.
 func matchesRetainedSnajpagentPrivacy(scope SnajpagentReceiptScope, sensitive bool) bool {
+	return matchesRetainedSnajpagentPrivacyState(scope, sensitive, false)
+}
+
+func matchesRetainedSnajpagentArchivedPrivacy(scope SnajpagentReceiptScope, sensitive bool) bool {
+	return matchesRetainedSnajpagentPrivacyState(scope, sensitive, true)
+}
+
+func matchesRetainedSnajpagentPrivacyState(scope SnajpagentReceiptScope, sensitive, archived bool) bool {
 	const namespace = "sensitive-sessions"
 	key := filepath.Base(userstate.WorkspaceDirectory(scope.UserStateRoot, namespace, scope.Workspace))
 	directory, err := openRetainedSnajpagentDirectory(scope.UserStateRoot, namespace, key)
@@ -315,5 +323,5 @@ func matchesRetainedSnajpagentPrivacy(scope SnajpagentReceiptScope, sensitive bo
 		Archived  bool   `json:"archived"`
 	}
 	return json.Unmarshal(data, &marker) == nil && marker.Schema == 1 &&
-		marker.Workspace == scope.Workspace && marker.Slug == scope.Slug && !marker.Archived
+		marker.Workspace == scope.Workspace && marker.Slug == scope.Slug && marker.Archived == archived
 }
