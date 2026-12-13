@@ -14,6 +14,7 @@ import (
 
 	"github.com/aither64/codex-web/codex"
 	"github.com/aither64/codex-web/conversation"
+	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
@@ -44,6 +45,8 @@ type activityMonitor struct {
 	clock      func() time.Time
 	baselineMu sync.Mutex
 	baselines  map[codexproviders.ResolvedBinding]activityBaseline
+
+	queueWatches map[string]chan struct{}
 }
 
 const activityReadConcurrency = 4
@@ -151,6 +154,7 @@ func (s *Server) startActivityMonitor() {
 		// Missing timing must not prevent conversation access or answering requests.
 		s.config.Logger.Printf("open Codex activity recorder: %v", err)
 	}
+	watches := queueNoticeWatches(s.config.QueueNoticeThreads)
 	observer := codex.NewWithOptions(s.config.CodexSocket, codex.ClientOptions{
 		HistoryReader: s.config.HistoryReader,
 		ClientInfo:    codex.ClientInfo{Name: "dev-workspace-observer", Title: "Workspace activity", Version: "0.1.0"},
@@ -159,7 +163,7 @@ func (s *Server) startActivityMonitor() {
 			return s.requireMaintenanceAdmission() == nil && s.providerThreadResumeAllowed(thread) && (!s.config.RecoverSessions || s.recoveryStore().AllowsImplicitResume(s.config.CodexSocket, thread))
 		},
 	})
-	s.activity = &activityMonitor{server: s, observer: observer, recorder: recorder, workers: make(map[string]activityWorker)}
+	s.activity = &activityMonitor{server: s, queueWatches: watches, observer: observer, recorder: recorder, workers: make(map[string]activityWorker)}
 	s.operationWG.Add(1)
 	go s.activity.run(s.operationContext)
 }
@@ -486,6 +490,12 @@ func (m *activityMonitor) reconcile(ctx context.Context) {
 		m.workers[slug] = activityWorker{threadID: threadID, cancel: cancel}
 		m.wg.Add(1)
 		go m.observe(workerContext, slug, threadID)
+		if changes := m.queueWatches[threadID]; changes != nil && session.ValidSlug(slug) {
+			if client, ok := m.server.config.Codex.(agentbackend.QueueNotices); ok {
+				m.wg.Add(1)
+				go m.watchQueue(workerContext, slug, threadID, changes, client)
+			}
+		}
 	}
 }
 
@@ -634,6 +644,8 @@ func (m *activityMonitor) observe(ctx context.Context, slug, threadID string) {
 	nextRead := time.Time{}
 	nextActivityRead := time.Time{}
 	forceNext := false
+	var queueState queueActivity
+	queueChanges := m.queueWatches[threadID]
 	for {
 		if delay := time.Until(nextRead); delay > 0 {
 			timer := time.NewTimer(delay)
@@ -676,6 +688,9 @@ func (m *activityMonitor) observe(ctx context.Context, slug, threadID string) {
 			snapshot, err = m.readSnapshotValidated(readContext, threadID, forceNext, func() error { return m.validateActivityTarget(slug, threadID) }, func(raw codex.ActivitySnapshot) (codex.ActivitySnapshot, error) {
 				return m.presentBoundActivity(slug, threadID, raw)
 			})
+			if err == nil && queueChanges != nil {
+				queueState.observe(snapshot, queueChanges)
+			}
 			if err == nil && snapshot.CurrentState == "idle" {
 				interval = 30 * time.Second
 			}

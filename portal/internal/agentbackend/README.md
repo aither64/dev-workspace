@@ -85,6 +85,40 @@ the same immutable request. See [Pi input acceptance and recovery](../../../docs
 and [team delivery](../../../docs/pi-teams.md#one-attempted-delivery-and-explicit-reports)
 for the owning native witness, callback and recovery rules.
 
+### Queue reminders
+
+`QueueNotices` requires passive observation and durable steering to one
+exact active turn. Codex implements it for managed lead queue entries with
+a saved queue admission and a current retry binding. Pi lacks this
+exact-turn operation and keeps its native follow-up behavior. The portal
+never substitutes a regular send, queue mutation, interruption or resume.
+
+Portal queue mutations, prompt replies and changes in the active turn or
+blocking requests trigger a fresh check. The portal also checks when the
+watch starts. Edits from another client may only be seen at the next check.
+The portal does not subscribe to raw notification payloads. A reminder
+rechecks the current lead under normal mutation locks, including recovery,
+provider and maintenance admission. Waiting for input or approval, a
+paused, blocked or limited goal, and missing proof prevent delivery.
+Native clients can still change state after these checks. A stale reminder
+contains only a scheduling hint. It carries no queued content or authority.
+
+The adapter uses the existing submission database format under the private
+state root in `submissions/queue-notices/<socket-hash>.sqlite`. Keeping advisory attempts
+separate prevents uncertain reminders from blocking real input. Preserve
+this database and its migration fences across upgrades. The client ID
+depends on the thread and turn alone. An exact retry returns the saved
+receipt or reconciles a submitted attempt against native history without
+redispatching it. Retries require fresh eligibility. If the turn ends or
+the queue disappears, an unresolved attempt may stay unknown. Never
+replace its ID or resend it manually. Older packages ignore this store.
+After a lost acknowledgement the SDK may need to page through native
+history. The portal gives admission, dispatch and reconciliation a shared
+500 ms context deadline per attempt to limit contention with Stop and
+user input. Local storage and cleanup can still take additional time.
+The ordinary retry proof includes the steer without canceling a pending
+operation. See [trial settings](../../../docs/workspace-portal.md#optional-queue-reminders).
+
 ### Portal-owned durable input
 
 The optional shared

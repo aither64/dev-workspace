@@ -83,6 +83,7 @@ type Config struct {
 	HistoryReader          codex.HistoryReader
 	RecoverSessions        bool
 	ObserveActivity        bool
+	QueueNoticeThreads     string
 	CollectUploads         bool
 	Workspace              string
 	BaseURL                string
@@ -4811,7 +4812,12 @@ func (s *Server) resolveConversationOnce(
 		PresentTranscript: s.presentTranscript,
 		Activity:          activity,
 		ProviderInfo:      codexScopedProviderInfo{server: s, slug: slug, address: address, thread: threadID},
-		Release:           func() { once.Do(release) },
+		Release: func() {
+			once.Do(func() {
+				release()
+				s.activity.queueMutation(threadID, request)
+			})
+		},
 	}, nil
 }
 

@@ -23,6 +23,13 @@ import (
 // This fixture drives the production wrappers and exact rollout/history reader.
 // It models native warm-object retention, not a native compatibility test.
 type retrySettingsWire struct {
+	noticeFlags  []string
+	noticeGoal   *codex.Goal
+	noticeSteers int
+	loseNotice   bool
+	cancelNotice context.CancelFunc
+	noticePages  int
+
 	mu                                                                     sync.Mutex
 	t                                                                      *testing.T
 	client                                                                 *Client
@@ -187,7 +194,11 @@ func (w *retrySettingsWire) serve(conn *websocket.Conn) error {
 			w.pendingQuestion = false
 			question = map[string]any{"id": "fixture-question", "method": "item/tool/requestUserInput", "params": map[string]any{"threadId": w.thread, "turnId": w.turn, "itemId": "question-item", "questions": []any{map[string]any{"id": "q", "header": "Fixture", "question": "Synthetic pending question", "options": nil}}}}
 		}
+		lost := req["method"] == "turn/steer" && w.loseNotice
 		w.mu.Unlock()
+		if lost {
+			return nil
+		}
 		if question != nil {
 			if err := writeObject(conn, question); err != nil {
 				return nil
@@ -219,7 +230,7 @@ func (w *retrySettingsWire) reply(req map[string]any) (any, string, any) {
 		if w.boundary && w.change == "postcheck-error" {
 			return nil, "synthetic postcheck failure", nil
 		}
-		return map[string]any{"thread": map[string]any{"id": w.thread, "cwd": w.cwd, "source": "vscode", "path": w.rollout, "modelProvider": w.provider, "model": w.model, "reasoningEffort": w.effort, "status": map[string]any{"type": w.loaded}}}, "", nil
+		return map[string]any{"thread": map[string]any{"id": w.thread, "cwd": w.cwd, "source": "vscode", "path": w.rollout, "modelProvider": w.provider, "model": w.model, "reasoningEffort": w.effort, "status": map[string]any{"type": w.loaded, "activeFlags": w.noticeFlags}}}, "", nil
 	case "thread/turns/list":
 		return map[string]any{"data": []any{map[string]any{"id": w.turn, "status": w.status, "error": map[string]any{"codexErrorInfo": w.failureCode, "message": w.failureMessage, "additionalDetails": nil, "misalignment": nil}}}}, "", nil
 	case "thread/resume":
@@ -301,6 +312,17 @@ func (w *retrySettingsWire) reply(req map[string]any) (any, string, any) {
 		w.queue = append(w.queue, entry)
 		return map[string]any{"queuedSubmission": map[string]any{"id": entry.ID, "clientUserMessageId": entry.ClientUserMessageID, "input": p["input"]}}, "", nil
 	case "thread/items/list":
+		if w.cancelNotice != nil && w.noticeSteers > 0 {
+			w.noticePages++
+			if w.noticePages == 11 {
+				w.cancelNotice()
+			}
+			page := make([]any, 100)
+			for i := range page {
+				page[i] = map[string]any{"turnId": "old", "item": map[string]any{"id": fmt.Sprintf("old-%d-%d", w.noticePages, i), "type": "agentMessage"}}
+			}
+			return map[string]any{"data": page, "nextCursor": fmt.Sprint(w.noticePages)}, "", nil
+		}
 		if p["sortDirection"] == "asc" {
 			w.retryPageCalls++
 			items := []any{}
@@ -336,10 +358,24 @@ func (w *retrySettingsWire) reply(req map[string]any) (any, string, any) {
 	case "thread/queue/list":
 		entries := []any{}
 		for _, entry := range w.queue {
+			if p["limit"] == float64(1) && len(entries) == 1 {
+				break
+			}
 			entries = append(entries, map[string]any{"id": entry.ID, "clientUserMessageId": entry.ClientUserMessageID, "input": []any{map[string]any{"type": "text", "text": entry.Text}}})
 		}
 		return map[string]any{"data": entries, "nextCursor": nil}, "", nil
+	case "turn/steer":
+		w.noticeSteers++
+		if p["expectedTurnId"] != w.turn || p["threadId"] != w.thread ||
+			fmt.Sprint(p["input"]) != fmt.Sprint([]map[string]any{{"type": "text", "text": queueNoticeText}}) {
+			w.t.Errorf("incorrect notice target or content: %v", p)
+		}
+		w.items = append(w.items, retrySettingsInput(w.turn, p["clientUserMessageId"].(string), queueNoticeText)...)
+		return map[string]any{"turnId": w.turn}, "", nil
 	case "thread/goal/get":
+		if w.noticeGoal != nil {
+			return map[string]any{"goal": w.noticeGoal}, "", nil
+		}
 		if w.goalActive {
 			return map[string]any{"goal": map[string]any{"threadId": w.thread, "status": "active"}}, "", nil
 		}

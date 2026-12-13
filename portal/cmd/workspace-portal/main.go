@@ -1016,10 +1016,11 @@ func serve(args []string) error {
 	closeClient := sync.OnceFunc(func() { closePortalResource(logger, "client", codexClient.Close) })
 	defer closeClient()
 	application, err := portalweb.NewContext(stopContext, portalweb.Config{
-		ObserveActivity: true,
-		HistoryReader:   history,
-		CollectUploads:  true,
-		Workspace:       options.workspace, BaseURL: options.baseURL, DisplayLabel: options.displayLabel,
+		ObserveActivity:    true,
+		QueueNoticeThreads: os.Getenv("DEV_WORKSPACE_QUEUE_NOTICE_THREADS"),
+		HistoryReader:      history,
+		CollectUploads:     true,
+		Workspace:          options.workspace, BaseURL: options.baseURL, DisplayLabel: options.displayLabel,
 		TrustedOrigins: options.trustedOrigins,
 		HostLabel:      options.hostLabel, SSHHost: options.sshHost, DevSession: options.devSession,
 		HostProfile: options.hostProfile, GH: options.gh, Tmux: options.tmux, AuthorityDir: options.authorityDir,

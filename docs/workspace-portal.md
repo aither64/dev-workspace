@@ -910,6 +910,36 @@ retries metadata reads with backoff. Activity reads have a five-second budget
 while active and a thirty-second budget while idle; focus and reconnection prompt
 a fresh read.
 
+### Optional queue reminders
+
+To try reminders, set `DEV_WORKSPACE_QUEUE_NOTICE_THREADS` in the workspace
+portal service environment to a space-separated list of up to 16 exact
+Codex lead thread UUIDs and restart the portal. The default is empty.
+An invalid list disables reminders. Changes of provider that replace the
+thread, new sessions and forks need their own selection. Removing the
+setting and restarting stops new reminders. Team reporting and automatic
+goal preferences are independent of this setting.
+
+The portal watches the selected leads even with the browser closed.
+After two minutes with the same managed **Queue next** message first in
+line during the same active turn, the portal can ask the lead to finish
+its current unit and yield if safe. The timer starts on observation,
+including after a portal restart. A brief disconnection preserves the timer
+if the same head and turn are still present. The request can still wait for tools,
+approval or work that has no safe continuation. **Steer now** remains
+available for immediate direction. A reminder receipt says nothing about
+when the queued message reached the model. Check its original client ID
+in native turn history to confirm consumption.
+
+Before rollback, let the current package reconcile uncertain deliveries
+while the original turn and queue are still eligible. Remove the setting
+and restart the portal before switching packages. This also stops retries.
+Preserve the [reminder store](../portal/internal/agentbackend/README.md#queue-reminders)
+and its migration files. An unresolved reminder can safely stay unknown.
+It carries no user input and cannot prevent normal delivery. Never replay
+it manually. If re-enabled, the original package can check the same receipt
+while that turn and queue are still eligible.
+
 ## Session goals
 
 Supported lead conversations show one goal row above the composer. Long objectives
