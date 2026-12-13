@@ -113,6 +113,42 @@ func TestWorkerProviderCASRejectsChangedSourceSettingsBeforeHostEffects(t *testi
 	}
 }
 
+func TestWorkerProviderBusyRefusalDiffersFromLostHostReply(t *testing.T) {
+	s, _, p, id := workerProviderFixture(t)
+	source, err := p.ReadWorkerProvider(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(s.config.HostProfile, "bin")
+	if err := os.MkdirAll(bin, 0700); err != nil {
+		t.Fatal(err)
+	}
+	provider := "openai"
+	change := backend.WorkerProviderChange{OperationID: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", ExpectedRevision: source.Revision, ProviderID: &provider}
+	for _, stage := range []string{"request_lock_acquired", "service_start_wait", "rejected_busy"} {
+		script := "#!/bin/sh\n"
+		if stage == "rejected_busy" {
+			// The competing switch can make the worker projection unavailable.
+			script += "unlink '" + filepath.Join(s.config.AuthorityDir, "example.json") + "' || exit 2\n"
+		}
+		script += "echo 'workspace-host: provider_request stage=" + stage + "' >&2\nexit 1\n"
+		if err := os.WriteFile(filepath.Join(bin, "workspace-host"), []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+		result, err := p.ChangeWorkerProvider(context.Background(), id, change)
+		if stage == "rejected_busy" {
+			if err != nil || result.State != "failed" || result.Reason != "switch_in_progress" || result.Applied != nil || !reflect.DeepEqual(result.Requested, change) {
+				t.Fatal(result, err)
+			}
+		} else {
+			var disposition *backend.WorkerProviderError
+			if !errors.As(err, &disposition) || disposition.Code != "provider_unavailable" {
+				t.Fatal("uncertain request treated as a definite refusal", stage, result, err)
+			}
+		}
+	}
+}
+
 func TestWorkerProviderReceiptSeparatesIntentFromConfirmedProjection(t *testing.T) {
 	_, _, p, id := workerProviderFixture(t)
 	snapshot, err := p.snapshot(context.Background(), id)

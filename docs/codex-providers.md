@@ -212,6 +212,11 @@ workspace-host provider request WORKSPACE PROVIDER UUID --session SLUG \
   [--reasoning-effort TARGET_EFFORT]
 ```
 
+If another switch is in progress, the host refuses the new request before
+saving it. Check **Provider and limits**. When the switch finishes, reopen
+settings and try again. If the reply was lost, retry the same selection in
+the dialog so the portal can check the original request ID.
+
 The operation receipt binds the resolved original worker, scope, inheritance and
 requested/source settings. Retrying an accepted UUID retains that exact intent.
 It cannot select a replacement worker at the same address.

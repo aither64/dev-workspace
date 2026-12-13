@@ -45,8 +45,8 @@ func TestBrowserAssetVersionsForRetryAndQuestionUI(t *testing.T) {
 		t.Fatalf("expected three provider helper imports, got %d", len(providerHelpers))
 	}
 	for _, helper := range providerHelpers {
-		if helper[1] != "11" {
-			t.Fatalf("provider helper import did not select v11: %s", helper[0])
+		if helper[1] != "12" {
+			t.Fatalf("provider helper import did not select v12: %s", helper[0])
 		}
 	}
 	session := read("templates/session.html")
@@ -74,7 +74,7 @@ func TestBrowserAssetVersionsForRetryAndQuestionUI(t *testing.T) {
 	// bytes, including navigation from index/archival to the conversation.
 	var appVersion int
 	for _, name := range []string{"session.html", "index.html", "automatic-archival.html"} {
-		version := versionAfter(read("templates/"+name), "/static/app.js", 110)
+		version := versionAfter(read("templates/"+name), "/static/app.js", 112)
 		if appVersion != 0 && version != appVersion {
 			t.Fatalf("%s selects app v%d, expected v%d", name, version, appVersion)
 		}

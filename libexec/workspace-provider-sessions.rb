@@ -975,6 +975,7 @@ module DevWorkspaceHost
             raise Error, 'provider request UUID has a different target or scope' unless saved == receipt
           else
             if %w[waiting applying recovery-required].include?(state.dig('operation', 'phase'))
+              provider_request_checkpoint('rejected_busy')
               raise Error, 'another provider request is pending; inspect its progress or cancel it'
             end
             sessions = slug ? provider_scoped_sessions(entry, state, slug) : {}

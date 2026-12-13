@@ -303,6 +303,7 @@ export function renderProviderOperation(container, operation, providers, feedbac
 
 export function workerProviderOperationText(operation) {
   if (!operation) return "";
+  if (operation.reason === "switch_in_progress") return "Another provider switch is in progress. Check Provider and limits. When the switch finishes, reopen settings and try again.";
   if (operation.reason === "operation_superseded") return "A later provider request replaced this result. Reload settings to see the current selection.";
   if (operation.reason === "operation_result_unavailable") return "This result could not be confirmed. Reload settings to see the current selection.";
   return ({pending:"Provider request accepted. The confirmed provider is shown until the switch finishes.",

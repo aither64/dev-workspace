@@ -307,6 +307,15 @@ func (p codexWorkerProvider) ChangeWorkerProvider(ctx context.Context, id backen
 	diagnostic := boundedCoordinationBuffer{limit: 4096, truncate: true}
 	command.Stderr = &diagnostic
 	err = command.Run()
+	// The host refuses a busy request under the lock after checking for
+	// replay. Recheck the receipt independently because the competing
+	// switch can temporarily make the worker's settings unavailable.
+	if err != nil && strings.Contains(diagnostic.String(), "workspace-host: provider_request stage=rejected_busy\n") {
+		_, fresh, stateErr := p.server.providerState()
+		if _, accepted := fresh.Receipts[change.OperationID]; stateErr == nil && !accepted {
+			return backend.WorkerProviderOperation{OperationID: change.OperationID, Requested: change, State: "failed", Reason: "switch_in_progress"}, nil
+		}
+	}
 	// A lost host acknowledgement is reconciled by the same ID before erroring.
 	result, readErr := p.ReadWorkerProviderOperation(ctx, id, change.OperationID)
 	if readErr == nil {

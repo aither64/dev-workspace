@@ -51,6 +51,24 @@ test("worker switch keeps confirmed selection and exact ID after uncertain accep
   assert.equal(control.state().current.providerId,"openai"); assert.equal(control.state().pending,false);
 });
 
+test("busy worker switch gives feedback without polling an unaccepted ID", async () => {
+  const {createWorkerProviderSettings,workerProviderOperationText} = await import(moduleURL);
+  let reads = 0, requests = 0;
+  const control = createWorkerProviderSettings({onChange(){}, randomUUID:()=>String(++requests)});
+  const client = {workerProvider:async()=>workerSelection(),
+    changeWorkerProvider:async requested=>({operationId:requested.operationId,requested,state:"failed",reason:"switch_in_progress"}),
+    workerProviderOperation:async()=>{reads++; throw Error("missing receipt");}};
+  await control.open(client,"member");
+  await control.change("openai");
+  await control.refresh();
+  assert.equal(reads,0);
+  assert.equal(control.state().pending,false);
+  assert.equal(control.state().current.providerId,"pool");
+  assert.match(workerProviderOperationText(control.state().operation),/Another provider switch.*reopen settings and try again/);
+  await control.change("openai");
+  assert.equal(requests,2);
+});
+
 test("worker inheritance request includes only explicit settings and unsupported stays explicit", async () => {
   const {createWorkerProviderSettings} = await import(moduleURL); let sent;
   const control = createWorkerProviderSettings({onChange(){},randomUUID:()=>"id"});

@@ -2161,7 +2161,7 @@
     const resetStatus = dialog.querySelector("[data-reset-status]");
     let limitsSnapshot = null, resetAction = null, limits = null, limitsLeaving = false, providers = null;
     let providerBusy = false, providerAttempt = null, observedActiveProvider = "";
-    const {providerUsageSummary, providerResetSummary} = await import("/static/codex-providers.js?v=11");
+    const {providerUsageSummary, providerResetSummary} = await import("/static/codex-providers.js?v=12");
     const creditFormatter = new Intl.NumberFormat(undefined, {maximumFractionDigits: 0});
     const formatCreditBalance = balance => {
       if (balance == null || String(balance).trim() === "") return null;
@@ -2467,7 +2467,7 @@
     resetAction = createResetCreditAction({request, store, withLock,
       confirm: message => globalThis.confirm(message), randomUUID: () => crypto.randomUUID(),
       refresh: async () => {limits.invalidate(); await limits.refresh(true);}, onChange: renderAccountDetails});
-    const {createProviderPreview, renderProviderOperation} = await import("/static/codex-providers.js?v=11");
+    const {createProviderPreview, renderProviderOperation} = await import("/static/codex-providers.js?v=12");
     const providerControls = dialog.querySelector("[data-provider-controls]");
     const providerSelect = dialog.querySelector("[data-provider-select]");
     const providerScope = dialog.querySelector("[data-provider-scope]");
@@ -8299,7 +8299,7 @@
     }
   });
 
-  const {createWorkerProviderSettings, workerProviderOperationText, renderProviderOperation} = await import("/static/codex-providers.js?v=11");
+  const {createWorkerProviderSettings, workerProviderOperationText, renderProviderOperation} = await import("/static/codex-providers.js?v=12");
   // Both settings popups share the same draft, validation and uncertain-save rules.
   const createSettingsPopup = ({prefix, editable, targetClient, onConfirm, onSaved, onDaybreakSaved, onBusy = () => {}, catalog = () => models, loadCatalog = null, targetKey = () => conversationID, onProviderConfirmed = () => {}}) => {
     const dialog = document.getElementById(`${prefix}-settings-dialog`);

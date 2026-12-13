@@ -1134,6 +1134,11 @@ class WorkspaceHostTest
       host.send(:provider_command, arguments)
       assert_equal(before, File.binread(host.send(:provider_state_path, entry)))
       assert_equal([command, command], host.calls)
+      other = arguments.dup
+      other[3] = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+      assert_raises(DevWorkspaceHost::Error) { host.send(:provider_command, other) }
+      assert_includes(diagnostics.string, "workspace-host: provider_request stage=rejected_busy\n")
+      assert_equal(before, File.binread(host.send(:provider_state_path, entry)))
       host.send(:provider_command, ['cancel', 'example', id])
       assert_equal('canceled', host.send(:provider_state, entry).dig('operation', 'phase'))
     end
