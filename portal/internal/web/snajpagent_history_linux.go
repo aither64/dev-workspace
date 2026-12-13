@@ -411,7 +411,7 @@ func (s *Server) resolveSnajpagentProtectedGoals(ctx context.Context, slug strin
 		if !managed || s.verifySnajpagentGoalOperator(ctx) != nil || installed.CheckGoalWrite == nil {
 			return target, sessionlaunch.ErrHeld
 		}
-		unlockDelivery, err = s.lockSnajpagentDeliveryDestination(ctx, ref)
+		unlockDelivery, err = lead.lockDeliveryDestination(ctx, s, ref)
 		if err != nil {
 			return target, err
 		}
@@ -1667,15 +1667,27 @@ type snajpagentHistoryLead struct {
 	transition      *os.File
 	admit           SnajpagentReceiptAdmit
 	team            sessionlaunch.TeamBindingRead
+	teamHeld        bool
 	release         func()
 	authorityLost   bool
 }
 
 func (lead *snajpagentHistoryLead) reopen(ctx context.Context, scope SnajpagentReceiptScope) (sessionlaunch.LeadCustody, error) {
+	return lead.reopenAdmitted(ctx, scope, lead.admit)
+}
+
+func (lead *snajpagentHistoryLead) reopenAdmitted(ctx context.Context, scope SnajpagentReceiptScope, admit SnajpagentReceiptAdmit) (sessionlaunch.LeadCustody, error) {
 	if lead.team != nil {
-		return OpenSnajpagentTeamLead(ctx, scope, lead.binding, lead.admit, lead.team)
+		return OpenSnajpagentTeamLead(ctx, scope, lead.binding, admit, lead.team)
 	}
-	return OpenSnajpagentReadyLead(ctx, scope, lead.binding, lead.admit)
+	return OpenSnajpagentReadyLead(ctx, scope, lead.binding, admit)
+}
+
+// Retained writer claims use the proved initial lead revision.
+func (lead *snajpagentHistoryLead) writerCustody() sessionlaunch.LeadCustody {
+	custody := lead.custody
+	custody.Binding = lead.originalBinding
+	return custody
 }
 
 func (s *Server) snajpagentHistoryScope(slug string) SnajpagentReceiptScope {
@@ -1819,6 +1831,7 @@ func (s *Server) openProtectedHistoryLeadFD(ctx context.Context, scope Snajpagen
 		if err != nil {
 			return nil, err
 		}
+		lead.teamHeld = true
 	} else if binding.Revision != 3 || len(binding.Conversations) != 1 {
 		return nil, sessionlaunch.ErrHeld
 	}
@@ -2051,7 +2064,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 
 		var stopCut stop.Settled
 		stopTarget := stop.Target{
-			Execution: audience.handle, OriginalRoot: custody.Owner.SessionID, BindingRevision: custody.Binding.Revision, Owner: custody.Owner,
+			Execution: audience.handle, OriginalRoot: custody.Owner.SessionID, BindingRevision: lead.originalBinding.Revision, Owner: custody.Owner,
 		}
 		sendEligible := paging && newest && custody.Spec.Worker.ManagedNewV1 != "" && pinned.observe != nil && services.admitSend != nil
 		if sendEligible && services.direct != nil {
@@ -2063,7 +2076,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 			// and refuses this selection if a Stop was installed in between.
 			if sendEligible && !emptySnajpagentClaimDirectory(scope.UserStateRoot, directory) {
 				wait, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
-				unlock, err := s.lockSnajpagentDeliveryDestination(wait, ref)
+				unlock, err := lead.lockDeliveryDestination(wait, s, ref)
 				cancel()
 				if err != nil {
 					sendEligible = false
@@ -2122,14 +2135,14 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 			return sessionlaunch.ErrHeld
 		}
 		var frontier string
-		if sendEligible && (services.direct == nil || s.installedTeams != nil && !s.installedTeams.Managed) &&
+		if sendEligible && (services.direct == nil || s.installedTeams != nil && (lead.teamHeld || !s.installedTeams.Managed)) &&
 			services.admitSend(ctx, scope, custody, selection) == nil &&
 			s.checkSnajpagentEffectiveGoalPolicy(ctx, lead, state) == nil &&
 			verifySnajpagentStopContinuation(ctx, stopCut, stopTarget, pinned.snapshot, group, state, func(ctx context.Context) error {
 				_, err := lead.admit(ctx, scope)
 				return err
 			}) {
-			frontier = snajpagentSendFrontier(runtime.key, grant, custody.Owner, pinned, selection, state, stopCut.OperationID)
+			frontier = snajpagentSendFrontier(runtime.key, grant, custody.Owner, pinned, selection, state, stopCut.OperationID, lead.binding.Revision)
 		}
 		// Send admission may block independently. Re-read the exact protected
 		// lead and installed pair after it, then bind the response while the

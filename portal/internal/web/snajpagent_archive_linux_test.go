@@ -567,7 +567,7 @@ func TestSnajpagentArchiveComposerBindsOriginalWriterActionAndCut(t *testing.T) 
 	settled := stop.Settled{PauseID: strings.Repeat("a", 32), CancelID: strings.Repeat("b", 32), FinalIdle: stop.Bound{Sequence: 4}}
 	proofScope := archiveComposerScope{ref: ref, owner: owner, binding: f.lead.Binding.Revision,
 		receipt: f.admitted, initialID: f.initialID, configDigest: f.lead.Spec.Worker.ConfigDigest,
-		provider: f.services.gateway, stop: settled, stopID: "11111111-1111-4111-8111-111111111111"}
+		provider: f.services.gateway, stop: settled, stopID: strings.Repeat("1", 32)}
 	row := inputdelivery.ManagedAttempt{InputIssued: true,
 		Key: inputdelivery.ManagedKey{Kind: inputdelivery.ManagedKind("composer"), Session: ref.Session,
 			Member: ref.Member, Conversation: ref.Incarnation},
@@ -634,6 +634,31 @@ func TestSnajpagentArchiveComposerBindsOriginalWriterActionAndCut(t *testing.T) 
 	bound.Sequence++
 	if !cut.coveredBy(bound) {
 		t.Fatal("the terminal event at W was held")
+	}
+	previous := strings.Repeat("d", 32)
+	proofScope.retiredStops = map[string]stop.Intent{previous: {FinalIdle: stop.Bound{Sequence: 4}}}
+	proofScope.stop.FinalIdle.Sequence = 8
+	if !proofScope.matchesStop(previous, row.Intent.Frontier, row.InputProof.Sequence) {
+		t.Fatal("the proved prior Stop did not join the older Composer receipt")
+	}
+	if proofScope.matchesStop(previous, row.Intent.Frontier, 8) ||
+		proofScope.matchesStop(strings.Repeat("f", 32), row.Intent.Frontier, row.InputProof.Sequence) {
+		t.Fatal("a receipt on the later Stop boundary or an unproved Stop passed")
+	}
+}
+
+func TestSnajpagentArchiveIdleRequiresTheOriginalProviderPolicy(t *testing.T) {
+	owner := ownerlaunch.Owner{SessionID: strings.Repeat("a", 32), InstanceID: strings.Repeat("b", 32)}
+	state := sessionview.State{Sequence: 5, End: 1024, SHA256: planDigest("archive idle"),
+		Provider: string(providerconfig.Gateway), ManagedNewSelectV1: true,
+		ActiveGoals: sessionview.ActiveGoals{Owner: sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID}}}
+	bound := history.Watermark{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}
+	if !archiveIdleAt(state, owner, bound, stop.Settled{}, true) || archiveIdleAt(state, owner, bound, stop.Settled{}, false) {
+		t.Fatal("the selectable idle cut used the wrong proof lane")
+	}
+	state.ManagedNewOffV1, state.ManagedNewSelectV1 = true, false
+	if !archiveIdleAt(state, owner, bound, stop.Settled{}, false) || archiveIdleAt(state, owner, bound, stop.Settled{}, true) {
+		t.Fatal("the fixed idle cut used the wrong proof lane")
 	}
 }
 

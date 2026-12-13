@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentteams"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
@@ -24,8 +25,13 @@ func (s *Server) admitSnajpagentLeadTeam(ctx context.Context, scope SnajpagentRe
 	if err != nil {
 		return nil, nil, err
 	}
-	unlock, err := teams.LockOperationShared(ctx, scope.Slug)
+	wait, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	unlock, err := teams.LockOperationShared(wait, scope.Slug)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, nil, errSnajpagentHistoryBusy
+		}
 		return nil, nil, err
 	}
 	roster, err := teams.LoadSnajpagent(scope.Slug)

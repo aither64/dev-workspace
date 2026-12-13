@@ -120,10 +120,14 @@ func openSnajpagentDirectLive(ctx context.Context, intent *snajpagentDirectInten
 	if intent.Frontier == (sessionview.DirectWatermark{}) {
 		intent.Frontier = sessionview.DirectWatermark{Sequence: pin.snapshot.Sequence, End: pin.snapshot.End, SHA256: pin.snapshot.SHA256}
 	}
+	bindingRevision := issue.bindingRevision
+	if bindingRevision == 0 {
+		bindingRevision = lead.Binding.Revision
+	}
 	if !snajpagentDirectIdle(pin.initial, intent.Frontier, id) ||
 		!verifySnajpagentStopContinuation(ctx, issue.stop, stop.Target{
 			Execution:    agentbackend.ExecutionHandle{Conversation: intent.Recipient, Generation: lead.Owner.InstanceID},
-			OriginalRoot: lead.Owner.SessionID, BindingRevision: lead.Binding.Revision, Owner: lead.Owner,
+			OriginalRoot: lead.Owner.SessionID, BindingRevision: bindingRevision, Owner: lead.Owner,
 		}, pin.snapshot, group, pin.initial, read) {
 		return zero, errSnajpagentDirectBeforeEffect
 	}

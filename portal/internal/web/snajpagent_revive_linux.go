@@ -74,9 +74,14 @@ func (s *Server) checkSnajpagentResumeLaunch(ctx context.Context, scope Snajpage
 	receipt, raw, err := readSnajpagentLifecycleReceipt(scope)
 	worker, menu := launch.Request, installed.SelectionMenu
 	if err != nil || receipt.ReceiptID != sample.ReceiptID || planDigest(string(raw)) != sample.ReceiptSHA256 ||
+		receipt.operationID() != sample.InitialRequestID ||
 		worker.ConfigDigest != receipt.Snajpagent.ConfigDigest || worker.IRCControl != (receipt.Snajpagent.IRCControlVersion == 1) ||
 		worker.AllowPrimarySelection != (menu != nil) || worker.IRCControl && (installed.CheckTeam == nil || installed.CheckTeam(ctx) != nil) ||
 		menu != nil && (len(menu.Profiles) != 2 || menu.Profiles[0].Native != providerconfig.Gateway || menu.Profiles[1].Native != providerconfig.Subscription) {
+		return sessionlaunch.ErrHeld
+	}
+	commitment, err := receipt.managedCommitment()
+	if err != nil || worker.ManagedNewV1 != commitment {
 		return sessionlaunch.ErrHeld
 	}
 	config, err := s.installedSnajpagentSelection(receipt.Request)

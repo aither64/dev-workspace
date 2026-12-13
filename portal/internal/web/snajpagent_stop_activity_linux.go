@@ -25,14 +25,15 @@ const snajpagentControllerAttachedHeader = "X-Workspace-Controller-Attached"
 
 type snajpagentStopSelectorKey struct{}
 
-func snajpagentStopFrontier(key [32]byte, grant *snajpagentHistoryGrant, target stop.Target, predecessor string, state sessionview.State) string {
+func snajpagentStopFrontier(key [32]byte, grant *snajpagentHistoryGrant, target stop.Target, predecessor string, state sessionview.State, bindingRevision uint64) string {
 	exact, err := json.Marshal(struct {
 		Grant, Epoch, Predecessor, Turn string
 		Target                          stop.Target
+		BindingRevision                 uint64
 		GoalsRevision, GoalsCount       uint64
 	}{
 		Grant: grant.scope, Epoch: grant.audience.deletionEpoch, Target: target, Predecessor: predecessor,
-		Turn: state.ActiveTurnID, GoalsRevision: state.ActiveGoals.GoalSetRevision, GoalsCount: uint64(state.ActiveGoals.ActiveGoalCount),
+		Turn: state.ActiveTurnID, BindingRevision: bindingRevision, GoalsRevision: state.ActiveGoals.GoalSetRevision, GoalsCount: uint64(state.ActiveGoals.ActiveGoalCount),
 	})
 	if err != nil {
 		return ""
@@ -176,14 +177,14 @@ func (s *Server) openSnajpagentObservation(ctx context.Context, slug string, nee
 	if needDestination || s.snajpagentSelectedStop() ||
 		s.snajpagentProtectedComposer() && s.config.SnajpagentNew.CheckOperator(ctx) == nil {
 		lockCtx, stopWaiting := context.WithTimeout(ctx, 200*time.Millisecond)
-		unlock, err = s.lockSnajpagentDeliveryDestination(lockCtx, ref)
+		unlock, err = lead.lockDeliveryDestination(lockCtx, s, ref)
 		stopWaiting()
 		if err != nil && needDestination {
 			return result, err
 		}
 		op.destinationHeld = err == nil
 	}
-	target := stop.Target{Execution: lead.audience.handle, OriginalRoot: custody.Owner.SessionID, BindingRevision: custody.Binding.Revision, Owner: custody.Owner}
+	target := stop.Target{Execution: lead.audience.handle, OriginalRoot: custody.Owner.SessionID, BindingRevision: lead.originalBinding.Revision, Owner: custody.Owner}
 	identity := backend.Identity{BackendID: string(ref.Backend), ScopeKey: grant.scope, ConversationID: ref.NativeID,
 		Directory: custody.Spec.Worker.WorkingDirectory, Generation: target.Execution.Generation}
 	op.lead, op.target, op.identity, op.release = lead, target, identity, release
@@ -308,7 +309,7 @@ func (s *Server) snajpagentActivityStopSelector(ctx context.Context, grant *snaj
 			laterTurn := state.ActiveTurnID != "" && state.ActiveTurnID != saved.Goals.TurnID
 			laterGoals := state.ActiveGoals.ActiveGoalCount > 0 && state.ActiveGoals.GoalSetRevision > saved.FinalIdle.Sequence
 			if state.Sequence > saved.FinalIdle.Sequence && state.End > saved.FinalIdle.End && (laterTurn || laterGoals) {
-				selector = snajpagentStopFrontier(runtime.key, grant, target, saved.OperationID, state)
+				selector = snajpagentStopFrontier(runtime.key, grant, target, saved.OperationID, state, lead.binding.Revision)
 				permit = services.admitStop
 			}
 		} else {
@@ -316,7 +317,7 @@ func (s *Server) snajpagentActivityStopSelector(ctx context.Context, grant *snaj
 			permit = services.admitStopRecovery
 		}
 	case errors.Is(err, os.ErrNotExist) && (state.Active || state.ActiveGoals.ActiveGoalCount > 0):
-		selector = snajpagentStopFrontier(runtime.key, grant, target, "", state)
+		selector = snajpagentStopFrontier(runtime.key, grant, target, "", state, lead.binding.Revision)
 		permit = services.admitStop
 	}
 	if permit == nil || permit(ctx, scope, lead.custody, lead.selection) != nil {

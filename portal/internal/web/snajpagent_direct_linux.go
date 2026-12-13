@@ -76,13 +76,14 @@ type snajpagentDirectAccess struct {
 }
 
 type snajpagentDirectIssue struct {
-	RequestID string
-	host      snajpagentHistoryHost
-	action    func(context.Context, snajpagentDirectIntent) error
-	selection func(context.Context, snajpagentDirectIntent, ownerlaunch.JournalSnapshot, sessionview.State) error
-	native    snajpagentDirectNative
-	stop      stop.Settled
-	files     func(context.Context) (*uploads.UploadClaimProof, error)
+	RequestID       string
+	host            snajpagentHistoryHost
+	action          func(context.Context, snajpagentDirectIntent) error
+	selection       func(context.Context, snajpagentDirectIntent, ownerlaunch.JournalSnapshot, sessionview.State) error
+	native          snajpagentDirectNative
+	stop            stop.Settled
+	bindingRevision uint64
+	files           func(context.Context) (*uploads.UploadClaimProof, error)
 }
 
 // deliverSnajpagentDirect operates on the existing managed store. Opening the
@@ -259,12 +260,13 @@ func (s *Server) deliverSnajpagentDirect(ctx context.Context, intent snajpagentD
 		return err
 	}
 	if access.destination != nil {
-		settled, err := s.preflightSnajpagentDirectAfterStop(ctx, access.Transition, guard, access.destination.custody,
+		settled, err := s.preflightSnajpagentDirectAfterStop(ctx, access.Transition, guard, access.destination.writerCustody(),
 			access.destination.audience.handle, claim.RequestID)
 		if err != nil {
 			return result, err
 		}
 		issue.stop = settled
+		issue.bindingRevision = access.destination.originalBinding.Revision
 		err = dispatch(claim)
 		return result, err
 	} else {
@@ -380,7 +382,7 @@ func (s *Server) resolveSnajpagentWebDirect(ctx context.Context, slug string) (t
 		return target, err
 	}
 	ref := grant.audience.handle.Conversation
-	unlockDestination, err = s.lockSnajpagentDeliveryDestination(wait, ref)
+	unlockDestination, err = op.lead.lockDeliveryDestination(wait, s, ref)
 	if err != nil {
 		return target, err
 	}
@@ -462,7 +464,7 @@ func (op *snajpagentWebDirect) recheckLocked(ctx context.Context) error {
 		op.retire = true
 		return sessionlaunch.ErrHeld
 	}
-	current, err := OpenSnajpagentReadyLead(ctx, scope, lead.binding, lead.admit)
+	current, err := lead.reopen(ctx, scope)
 	if err != nil || !reflect.DeepEqual(current, lead.custody) {
 		if ctx.Err() == nil && op.ctx.Err() == nil {
 			if lead.authorityLost {
@@ -478,7 +480,7 @@ func (op *snajpagentWebDirect) recheckLocked(ctx context.Context) error {
 
 func (op *snajpagentWebDirect) checkAction(ctx context.Context) error {
 	admit := op.runtime.services.protected.admitSend
-	if admit == nil || op.server.installedTeams == nil || op.server.installedTeams.Managed {
+	if admit == nil || op.server.installedTeams == nil || op.server.installedTeams.Managed && !op.lead.teamHeld {
 		return sessionlaunch.ErrHeld
 	}
 	return admit(ctx, op.grant.audience.receipt, op.lead.custody, op.lead.selection)
@@ -563,7 +565,7 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 						return errSnajpagentDirectSelection
 					}
 				}
-				current := snajpagentSendFrontier(op.runtime.key, op.grant, lead.Owner, pinned, selection, state, issue.stop.OperationID)
+				current := snajpagentSendFrontier(op.runtime.key, op.grant, lead.Owner, pinned, selection, state, issue.stop.OperationID, op.lead.binding.Revision)
 				if current == "" || !hmac.Equal([]byte(current), []byte(op.selection)) {
 					return errSnajpagentDirectSelection
 				}
@@ -885,6 +887,14 @@ func (s *Server) recoverSnajpagentDirect(ctx context.Context, scope SnajpagentRe
 }
 
 func (d snajpagentDirectDelivery) readyLead(ctx context.Context, scope SnajpagentReceiptScope, read SnajpagentReceiptAdmit) (sessionlaunch.LeadCustody, error) {
+	if destination := d.access.destination; destination != nil {
+		current, err := destination.reopenAdmitted(ctx, scope, read)
+		if err != nil || !reflect.DeepEqual(current, destination.custody) || current.Owner != d.access.Owner ||
+			destination.audience.handle.Conversation != d.intent.Recipient {
+			return sessionlaunch.LeadCustody{}, sessionlaunch.ErrHeld
+		}
+		return current, nil
+	}
 	binding, err := (session.BackendBindingStore{Root: scope.UserStateRoot, Workspace: scope.Workspace}).LoadRetained(scope.Slug)
 	ref := d.intent.Recipient
 	if err != nil || binding.Backend != ref.Backend || binding.SessionIncarnation != ref.Session.Incarnation ||

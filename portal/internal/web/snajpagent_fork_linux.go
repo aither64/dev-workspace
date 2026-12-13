@@ -174,7 +174,7 @@ func (s *Server) captureSnajpagentFork(ctx context.Context, grant *snajpagentHis
 		return result, nil, err
 	}
 	if !deliveryHeld {
-		releaseDelivery, err := s.lockSnajpagentDeliveryDestination(ctx, lead.audience.handle.Conversation)
+		releaseDelivery, err := lead.lockDeliveryDestination(ctx, s, lead.audience.handle.Conversation)
 		if err != nil {
 			return result, nil, err
 		}
@@ -429,7 +429,7 @@ func (s *Server) withSnajpagentForkDestinationLocks(ctx context.Context, transit
 		return err
 	}
 	defer lead.release()
-	releaseDelivery, err := s.lockSnajpagentDeliveryDestination(ctx, lead.audience.handle.Conversation)
+	releaseDelivery, err := lead.lockDeliveryDestination(ctx, s, lead.audience.handle.Conversation)
 	if err != nil {
 		return err
 	}

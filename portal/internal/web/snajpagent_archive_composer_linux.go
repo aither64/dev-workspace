@@ -16,7 +16,6 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/stop"
-	"github.com/google/uuid"
 )
 
 type archiveComposerCut struct {
@@ -77,6 +76,56 @@ type archiveComposerScope struct {
 	selectable   bool
 	stop         stop.Settled
 	stopID       string
+	retiredStops map[string]stop.Intent
+}
+
+type archiveComposerStopHistory interface {
+	LoadRetiredEntry(agentbackend.ConversationRef, string) (stop.Intent, error)
+	CheckRetiredNativeIDs(stop.Target, ...string) error
+}
+
+func (s *archiveComposerScope) readRetiredStops(ctx context.Context, store *inputdelivery.ManagedStore, stateRoot string) error {
+	operations := map[string]bool{}
+	var claims []string
+	err := store.ReadComposer(ctx, s.ref.Session, func(row inputdelivery.ManagedAttempt) bool {
+		var hint struct {
+			StopOperation string `json:"stop_operation"`
+		}
+		if row.Claim == nil || json.Unmarshal(row.Intent.Detail, &hint) != nil {
+			return false
+		}
+		if hint.StopOperation != "" && hint.StopOperation != s.stopID {
+			if !snajpagentNativeID.MatchString(hint.StopOperation) {
+				return false
+			}
+			operations[hint.StopOperation] = true
+		}
+		claims = append(claims, row.Claim.RequestID)
+		return true
+	})
+	if err != nil || len(claims) == 0 {
+		return err
+	}
+	// The paired Composer producer also supplies the retained Stop reader.
+	// Check it outside SQLite's row callback, through the same exclusion.
+	retired, ok := any(stop.Store{Root: stateRoot}).(archiveComposerStopHistory)
+	target := stop.Target{Execution: agentbackend.ExecutionHandle{Conversation: s.ref, Generation: s.owner.InstanceID},
+		OriginalRoot: s.owner.SessionID, BindingRevision: s.binding, Owner: s.owner}
+	if !ok || retired.CheckRetiredNativeIDs(target, claims...) != nil {
+		return sessionlaunch.ErrHeld
+	}
+	s.retiredStops = make(map[string]stop.Intent, len(operations))
+	for operation := range operations {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		intent, err := retired.LoadRetiredEntry(s.ref, "operation-"+operation)
+		if err != nil || intent.Target != target || intent.OperationID != operation {
+			return sessionlaunch.ErrHeld
+		}
+		s.retiredStops[operation] = intent
+	}
+	return nil
 }
 
 func (s archiveComposerScope) matches(row inputdelivery.ManagedAttempt) bool {
@@ -107,9 +156,7 @@ func (s archiveComposerScope) matches(row inputdelivery.ManagedAttempt) bool {
 		return false
 	}
 	if fields["stop_operation"] != nil {
-		operation, err := uuid.Parse(detail.StopOperation)
-		if err != nil || operation.String() != detail.StopOperation || detail.StopOperation != s.stopID ||
-			intent.Frontier.Sequence < s.stop.FinalIdle.Sequence {
+		if !snajpagentNativeID.MatchString(detail.StopOperation) || !s.matchesStop(detail.StopOperation, intent.Frontier, proof.Sequence) {
 			return false
 		}
 	} else if s.stopID != "" && intent.Frontier.Sequence >= s.stop.FinalIdle.Sequence {
@@ -142,6 +189,19 @@ func (s archiveComposerScope) matches(row inputdelivery.ManagedAttempt) bool {
 	default:
 		return false
 	}
+}
+
+func (s archiveComposerScope) matchesStop(operation string, frontier inputdelivery.ManagedFrontier, sequence uint64) bool {
+	idle := s.stop.FinalIdle
+	if operation != s.stopID {
+		prior, ok := s.retiredStops[operation]
+		if !ok || frontier.Sequence >= idle.Sequence || sequence >= idle.Sequence {
+			return false
+		}
+		idle = prior.FinalIdle
+	}
+	return idle.Sequence > 0 && (frontier.Sequence > idle.Sequence ||
+		frontier.Sequence == idle.Sequence && frontier.End == idle.End && frontier.SHA256 == idle.SHA256)
 }
 
 func (s archiveComposerScope) matchesSettings(raw json.RawMessage) bool {

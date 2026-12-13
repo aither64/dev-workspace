@@ -127,7 +127,7 @@ func (s *Server) resolveSnajpagentWebStop(ctx context.Context, slug string) (tar
 		return target, err
 	}
 	ref := grant.audience.handle.Conversation
-	unlockDestination, err = s.lockSnajpagentDeliveryDestination(wait, ref)
+	unlockDestination, err = op.lead.lockDeliveryDestination(wait, s, ref)
 	if err != nil {
 		return target, err
 	}
@@ -139,7 +139,7 @@ func (s *Server) resolveSnajpagentWebStop(ctx context.Context, slug string) (tar
 	op.identity = backend.Identity{BackendID: string(ref.Backend), ScopeKey: grant.scope, ConversationID: ref.NativeID,
 		Directory: op.lead.custody.Spec.Worker.WorkingDirectory, Generation: grant.audience.handle.Generation}
 	op.target = stop.Target{Execution: grant.audience.handle, OriginalRoot: op.lead.custody.Owner.SessionID,
-		BindingRevision: op.lead.binding.Revision, Owner: op.lead.custody.Owner}
+		BindingRevision: op.lead.originalBinding.Revision, Owner: op.lead.custody.Owner}
 	op.selector, _ = ctx.Value(snajpagentStopSelectorKey{}).(string)
 	store := stop.Store{Root: scope.UserStateRoot}
 	intent, loadErr := store.ReadCurrent(op.target)
@@ -223,7 +223,7 @@ func (op *snajpagentWebStop) recheckLocked(ctx context.Context) error {
 		op.lead.audience != op.grant.audience || op.target.Execution != op.grant.audience.handle {
 		return sessionlaunch.ErrHeld
 	}
-	current, err := OpenSnajpagentReadyLead(ctx, scope, op.lead.binding, op.lead.admit)
+	current, err := op.lead.reopen(ctx, scope)
 	if err != nil || !reflect.DeepEqual(current, op.lead.custody) {
 		if ctx.Err() == nil && op.ctx.Err() == nil {
 			if op.lead.authorityLost {
@@ -276,7 +276,7 @@ func (op *snajpagentWebStop) Stop(ctx context.Context, identity backend.Identity
 		return backend.StopResult{}, sessionlaunch.ErrHeld
 	}
 	access := snajpagentStopAccess{
-		transition: op.transition, store: op.store, provision: op.provision, runtimeLock: op.lead.runtimeLock,
+		transition: op.transition, store: op.store, provision: op.provision, runtimeLock: op.lead.runtimeLock, destination: op.lead,
 		read: op.readAdmission, readLifetime: op.grant.ctx, actionLifetime: op.actionCtx, recoveryLifetime: op.recoveryCtx,
 		action: func(ctx context.Context, target stop.Target) error {
 			if target != op.target {
@@ -319,7 +319,7 @@ func (op *snajpagentWebStop) Stop(ctx context.Context, identity backend.Identity
 				if prior != nil {
 					predecessor = prior.OperationID
 				}
-				want := snajpagentStopFrontier(op.runtime.key, op.grant, op.target, predecessor, state)
+				want := snajpagentStopFrontier(op.runtime.key, op.grant, op.target, predecessor, state, op.lead.binding.Revision)
 				if !hmac.Equal([]byte(want), []byte(op.selector)) {
 					return stop.ErrConflict
 				}
@@ -369,6 +369,7 @@ type snajpagentStopAccess struct {
 	// runtimeLock is borrowed together with the caller's Team SH and exact
 	// destination EX. A nil value retains the standalone lock path.
 	runtimeLock *os.File
+	destination *snajpagentHistoryLead
 	read        SnajpagentReceiptAdmit
 	action      func(context.Context, stop.Target) error
 	recover     func(context.Context, stop.Target) error
@@ -509,11 +510,15 @@ func (s *Server) runSnajpagentStop(ctx context.Context, target stop.Target, oper
 				return err
 			}
 			store := snajpagentDeliveryStore{managed: access.store, scope: access.provision}
+			writer := call.lead
+			if access.destination != nil {
+				writer = access.destination.writerCustody()
+			}
 			if call.predecessor == nil {
-				if err := s.preflightSnajpagentStop(ctx, access.transition, store, call.lead, target, pauseID, cancelID); err != nil {
+				if err := s.preflightSnajpagentStop(ctx, access.transition, store, writer, target, pauseID, cancelID); err != nil {
 					return err
 				}
-			} else if err := s.preflightSnajpagentStopRollover(ctx, access.transition, store, call.lead, target, pauseID, cancelID); err != nil {
+			} else if err := s.preflightSnajpagentStopRollover(ctx, access.transition, store, writer, target, pauseID, cancelID); err != nil {
 				return err
 			}
 			call.intent.pauseID, call.intent.cancelID = pauseID, cancelID
@@ -713,6 +718,19 @@ func (c *snajpagentStopCall) read(ctx context.Context, scope SnajpagentReceiptSc
 func (c *snajpagentStopCall) openLead(ctx context.Context) (sessionlaunch.LeadCustody, error) {
 	var zero sessionlaunch.LeadCustody
 	scope := c.scope
+	if destination := c.access.destination; destination != nil {
+		current, err := destination.reopenAdmitted(ctx, scope, c.read)
+		if err != nil || !reflect.DeepEqual(current, destination.custody) ||
+			current.Phase != sessionlaunch.InputProved || current.Spec.Worker.ManagedNewV1 == "" ||
+			current.Spec.Descriptor.AppStorePath != c.server.config.PackageRoot {
+			return zero, stop.ErrHeld
+		}
+		if c.target != (stop.Target{Execution: destination.audience.handle, OriginalRoot: current.Owner.SessionID,
+			BindingRevision: destination.originalBinding.Revision, Owner: current.Owner}) {
+			return zero, stop.ErrConflict
+		}
+		return current, nil
+	}
 	if _, err := c.read(ctx, scope); err != nil {
 		return zero, err
 	}

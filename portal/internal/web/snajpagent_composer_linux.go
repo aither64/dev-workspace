@@ -150,7 +150,7 @@ func (op *snajpagentWebDirect) recoverComposer(ctx context.Context, input snajpa
 	var detail snajpagentComposerDetail
 	if json.Unmarshal(row.Intent.Detail, &detail) != nil || !row.InputIssued || row.Retired || row.Claim == nil ||
 		row.Intent.ComposerAction != input.action || row.Intent.Wire != input.text || row.Intent.Selection != input.selector ||
-		row.Intent.BindingRevision != lead.Binding.Revision || detail.Schema != 1 ||
+		row.Intent.BindingRevision != op.lead.originalBinding.Revision || detail.Schema != 1 ||
 		detail.ReceiptID != op.lead.receipt.ReceiptID || detail.ReceiptSHA256 != op.grant.audience.receiptSHA256 ||
 		detail.Boot != lead.Owner.BootID || detail.PID != lead.Owner.PID || detail.Start != lead.Owner.StartTicks ||
 		row.Claim.SessionID != lead.Owner.SessionID || row.Claim.InstanceID != lead.Owner.InstanceID ||
@@ -200,7 +200,7 @@ func (op *snajpagentWebDirect) issueComposer(ctx context.Context, input snajpage
 		WorkspaceName: srv.config.WorkspaceName, Workspace: delivery.key.Session.Workspace, StoreVersion: 2,
 	}}
 	handle := op.grant.audience.handle
-	settled, err := srv.preflightSnajpagentDirectAfterStop(ctx, op.transition, store, lead, handle, requestID)
+	settled, err := srv.preflightSnajpagentDirectAfterStop(ctx, op.transition, store, op.lead.writerCustody(), handle, requestID)
 	if err != nil {
 		return held, err
 	}
@@ -229,7 +229,7 @@ func (op *snajpagentWebDirect) issueComposer(ctx context.Context, input snajpage
 	if err := action(ctx); err != nil {
 		return held, err
 	}
-	target := stop.Target{Execution: handle, OriginalRoot: lead.Owner.SessionID, BindingRevision: lead.Binding.Revision, Owner: lead.Owner}
+	target := stop.Target{Execution: handle, OriginalRoot: lead.Owner.SessionID, BindingRevision: op.lead.originalBinding.Revision, Owner: lead.Owner}
 	bound := stop.Bound{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}
 	if settled.OperationID != "" && (!matchesSnajpagentDirectStop(state, settled) || state.Active) {
 		dotdir := filepath.Join(lead.Spec.InstanceDirectory, "members", "lead", "dotdir")
@@ -244,7 +244,7 @@ func (op *snajpagentWebDirect) issueComposer(ctx context.Context, input snajpage
 		}
 	}
 	projection := snajpagentQueueProjection{key: op.runtime.key, grant: op.grant, target: target,
-		selection: selection, settled: settled.OperationID, editable: true}
+		selection: selection, settled: settled.OperationID, revision: op.lead.binding.Revision, editable: true}
 	feature, turn := "", ""
 	switch input.action {
 	case inputdelivery.ComposerEnqueue:
@@ -312,7 +312,7 @@ func (op *snajpagentWebDirect) issueComposer(ctx context.Context, input snajpage
 		Schema: 1, Key: delivery.key,
 		Claim: &inputdelivery.ManagedClaim{SessionID: lead.Owner.SessionID, InstanceID: lead.Owner.InstanceID, RequestID: requestID},
 		Intent: inputdelivery.ManagedIntent{Mode: inputdelivery.ManagedComposer, ComposerAction: input.action, Caller: delivery.key.Member,
-			Target: delivery.key.Conversation, Incarnation: delivery.key.Conversation, BindingRevision: lead.Binding.Revision, Selection: input.selector,
+			Target: delivery.key.Conversation, Incarnation: delivery.key.Conversation, BindingRevision: op.lead.originalBinding.Revision, Selection: input.selector,
 			Operation: input.id, Wire: input.text, TurnID: turn, ControllerGeneration: controller.Generation,
 			Frontier: inputdelivery.ManagedFrontier(bound), TextSHA256: inputdelivery.ManagedTextSHA256(input.text), Detail: detailJSON},
 	}
@@ -422,7 +422,7 @@ func (op *snajpagentObservation) composerOffers(ctx context.Context, client *ses
 	s := op.server
 	services := op.runtime.services.protected
 	if !s.snajpagentProtectedComposer() || !state.Active || services.admitSend == nil ||
-		s.installedTeams == nil || s.installedTeams.Managed || !client.Supports("receipts") {
+		s.installedTeams == nil || s.installedTeams.Managed && !op.lead.teamHeld || !client.Supports("receipts") {
 		return "", ""
 	}
 	operator := s.config.SnajpagentNew.CheckOperator
@@ -442,7 +442,7 @@ func (op *snajpagentObservation) composerOffers(ctx context.Context, client *ses
 		return "", ""
 	}
 	projection := snajpagentQueueProjection{key: op.runtime.key, grant: op.grant, target: op.target,
-		selection: selection, settled: settled.OperationID}
+		selection: selection, settled: settled.OperationID, revision: op.lead.binding.Revision}
 	if client.Supports("queue") && client.Supports(sessionview.QueueReadCapability) {
 		queue = projection.offer(inputdelivery.ComposerEnqueue, "")
 	}

@@ -381,7 +381,9 @@ func readSnajpagentArchiveInputs(ctx context.Context, scope SnajpagentReceiptSco
 			composerScope := archiveComposerScope{ref: ref, owner: lead.Owner, binding: lead.Binding.Revision,
 				receipt: proof, initialID: lead.Input.RequestID, configDigest: lead.Spec.Worker.ConfigDigest,
 				provider: services.gateway, selectable: lead.Spec.Worker.AllowPrimarySelection, stop: settled, stopID: stopID}
-			composer, err = readArchiveComposerCut(ctx, store, ref.Session, composerScope.matches)
+			if err = composerScope.readRetiredStops(ctx, store, scope.UserStateRoot); err == nil {
+				composer, err = readArchiveComposerCut(ctx, store, ref.Session, composerScope.matches)
+			}
 		}
 	}
 	closeErr := store.Close(context.WithoutCancel(ctx))
@@ -527,7 +529,7 @@ func verifySnajpagentArchiveIdle(ctx context.Context, services snajpagentArchive
 	}
 	idle := func(ctx context.Context) bool {
 		state, err := pin.observe(ctx)
-		return err == nil && archiveIdleAt(state, lead.Owner, bound, settled)
+		return err == nil && archiveIdleAt(state, lead.Owner, bound, settled, lead.Spec.Worker.AllowPrimarySelection)
 	}
 	if !idle(ctx) || check(ctx) != nil {
 		return zero, sessionlaunch.ErrHeld
@@ -557,9 +559,10 @@ func verifySnajpagentArchiveIdle(ctx context.Context, services snajpagentArchive
 	return stopped, nil
 }
 
-func archiveIdleAt(state sessionview.State, owner ownerlaunch.Owner, bound history.Watermark, settled stop.Settled) bool {
+func archiveIdleAt(state sessionview.State, owner ownerlaunch.Owner, bound history.Watermark, settled stop.Settled, selectable bool) bool {
 	goals := state.ActiveGoals
-	return !state.Active && state.ActiveTurnID == "" && state.ManagedNewOffV1 && state.Provider == string(providerconfig.Gateway) &&
+	return !state.Active && state.ActiveTurnID == "" && state.ManagedNewOffV1 != selectable &&
+		state.ManagedNewSelectV1 == selectable && state.Provider == string(providerconfig.Gateway) &&
 		goals.Owner == (sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID}) &&
 		goals.TurnID == "" && goals.ActiveGoalCount == 0 && goals.GoalSetRevision <= bound.Sequence &&
 		bound == (history.Watermark{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}) &&

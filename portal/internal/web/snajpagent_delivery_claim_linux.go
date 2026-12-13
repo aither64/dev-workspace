@@ -108,15 +108,30 @@ func (s *Server) withSnajpagentDeliveryClaim(ctx context.Context, transition *os
 
 // The caller holds transition SH and the original slug runtime SH.
 func (s *Server) lockSnajpagentDeliveryDestination(ctx context.Context, ref agentbackend.ConversationRef) (func(), error) {
+	return s.lockSnajpagentDeliveryConversation(ctx, ref, false)
+}
+
+func (lead *snajpagentHistoryLead) lockDeliveryDestination(ctx context.Context, s *Server, ref agentbackend.ConversationRef) (func(), error) {
+	if lead.audience.handle.Conversation != ref {
+		return nil, sessionlaunch.ErrHeld
+	}
+	return s.lockSnajpagentDeliveryConversation(ctx, ref, lead.teamHeld)
+}
+
+func (s *Server) lockSnajpagentDeliveryConversation(ctx context.Context, ref agentbackend.ConversationRef, teamHeld bool) (func(), error) {
 	targets, err := teamruntime.NewStore(s.config.UserStateRoot, ref.Session.Workspace)
 	if err != nil {
 		return nil, sessionlaunch.ErrHeld
+	}
+	key := ref.Session.Incarnation + "/" + ref.Incarnation
+	if teamHeld {
+		return targets.LockConversation(ctx, ref.Session.Slug, key)
 	}
 	team, err := targets.LockOperationShared(ctx, ref.Session.Slug)
 	if err != nil {
 		return nil, err
 	}
-	conversation, err := targets.LockConversation(ctx, ref.Session.Slug, ref.Session.Incarnation+"/"+ref.Incarnation)
+	conversation, err := targets.LockConversation(ctx, ref.Session.Slug, key)
 	if err != nil {
 		team()
 		return nil, err

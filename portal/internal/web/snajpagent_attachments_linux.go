@@ -264,7 +264,7 @@ func (s *Server) resolveSnajpagentUploads(ctx context.Context, slug string, muta
 	ref := lead.audience.handle.Conversation
 	wait, stopWaiting := context.WithTimeout(ctx, 200*time.Millisecond)
 	defer stopWaiting()
-	unlock, err := s.lockSnajpagentDeliveryDestination(wait, ref)
+	unlock, err := lead.lockDeliveryDestination(wait, s, ref)
 	if err != nil {
 		lead.release()
 		return conversation.UploadTarget{}, snajpagentFileUnavailable()
@@ -283,7 +283,7 @@ func (s *Server) resolveSnajpagentUploads(ctx context.Context, slug string, muta
 		}
 		runtime.publication.RLock()
 		defer runtime.publication.RUnlock()
-		current, err := OpenSnajpagentReadyLead(ctx, scope, lead.binding, lead.admit)
+		current, err := lead.reopen(ctx, scope)
 		if runtime.grants[scope] != grant || err != nil || !reflect.DeepEqual(current, lead.custody) {
 			return snajpagentFileUnavailable()
 		}

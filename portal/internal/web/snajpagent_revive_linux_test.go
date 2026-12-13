@@ -116,9 +116,13 @@ func TestSnajpagentResumeBindsQualifiedLeadIRCToFrozenProviderMenu(t *testing.T)
 			webConfig.SnajpagentNew = installed
 			server := Server{config: webConfig}
 			scope := server.snajpagentHistoryScope(receipt.Request.Slug)
-			sample := SnajpagentArchiveSample{ReceiptID: receipt.ReceiptID, ReceiptSHA256: planDigest(string(raw))}
+			sample := SnajpagentArchiveSample{ReceiptID: receipt.ReceiptID, ReceiptSHA256: planDigest(string(raw)), InitialRequestID: receipt.operationID()}
+			commitment, err := receipt.managedCommitment()
+			if err != nil {
+				t.Fatal(err)
+			}
 			launch := supervisor.WorkerLaunchProjection{Config: ini, Request: supervisor.WorkerRequest{
-				Member: "lead", ManagedNewV1: strings.Repeat("a", 64), ConfigDigest: receipt.Snajpagent.ConfigDigest,
+				Member: "lead", ManagedNewV1: commitment, ConfigDigest: receipt.Snajpagent.ConfigDigest,
 				IRCControl: true, AllowPrimarySelection: selectable}}
 			if err := server.checkSnajpagentResumeLaunch(t.Context(), scope, sample, launch); err != nil {
 				t.Fatal("the qualified original lead launch was held", err)
@@ -132,6 +136,11 @@ func TestSnajpagentResumeBindsQualifiedLeadIRCToFrozenProviderMenu(t *testing.T)
 			changed.Config = prepared.INI
 			if err := server.checkSnajpagentResumeLaunch(t.Context(), scope, sample, changed); !errors.Is(err, sessionlaunch.ErrHeld) {
 				t.Fatal("a replacement dropped the frozen IRC configuration", err)
+			}
+			changed = launch
+			changed.Request.ManagedNewV1 = strings.Repeat("a", 64)
+			if err := server.checkSnajpagentResumeLaunch(t.Context(), scope, sample, changed); !errors.Is(err, sessionlaunch.ErrHeld) {
+				t.Fatal("a replacement changed the original input commitment", err)
 			}
 			if selectable {
 				installed.CheckSubscriptionEnrollment = func(context.Context) (EnrollmentState, error) { return EnrollmentExpired, nil }

@@ -24,6 +24,7 @@ func (s *Server) snajpagentProtectedComposer() bool {
 }
 
 type snajpagentQueueProjection struct {
+	revision  uint64
 	key       [32]byte
 	grant     *snajpagentHistoryGrant
 	target    stop.Target
@@ -41,11 +42,12 @@ func (p snajpagentQueueProjection) entryID(target sessionview.QueueTarget) strin
 	exact, err := json.Marshal(struct {
 		Grant, Epoch, Receipt, Stop string
 		Target                      stop.Target
+		BindingRevision             uint64
 		Selection                   snajpagentFrontierSelection
 		Entry                       sessionview.QueueTarget
 	}{
 		Grant: p.grant.scope, Epoch: p.grant.audience.deletionEpoch, Receipt: p.grant.audience.receiptSHA256,
-		Stop: p.settled, Target: p.target, Selection: p.selection, Entry: target,
+		Stop: p.settled, Target: p.target, Selection: p.selection, Entry: target, BindingRevision: p.revision,
 	})
 	if err != nil {
 		return ""
@@ -151,7 +153,7 @@ func (s *Server) resolveSnajpagentQueueView(ctx context.Context, slug string) (c
 		settled, stopErr := (stop.Store{Root: scope.UserStateRoot}).ReadSettled(op.target)
 		// Read visibility does not depend on fresh Send or a settled Stop.
 		projection := snajpagentQueueProjection{key: op.runtime.key, grant: op.grant, target: op.target,
-			selection: selection, settled: settled.OperationID}
+			selection: selection, settled: settled.OperationID, revision: lead.binding.Revision}
 		if stopErr != nil {
 			projection.settled = "unsettled"
 		} else if services.admitSend != nil {

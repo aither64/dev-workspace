@@ -22,7 +22,7 @@ type snajpagentFrontierSelection struct {
 }
 
 func snajpagentSendFrontier(key [32]byte, grant *snajpagentHistoryGrant, owner ownerlaunch.Owner, pinned snajpagentPinnedHistory,
-	selection snajpagentFrontierSelection, state sessionview.State, stopOperation string) string {
+	selection snajpagentFrontierSelection, state sessionview.State, stopOperation string, bindingRevision uint64) string {
 	snapshot := pinned.snapshot
 	bound := history.Watermark{Sequence: snapshot.Sequence, End: snapshot.End, SHA256: snapshot.SHA256}
 	identity := sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID}
@@ -41,6 +41,7 @@ func snajpagentSendFrontier(key [32]byte, grant *snajpagentHistoryGrant, owner o
 	data, err := json.Marshal(struct {
 		Grant, Policy, Receipt, Epoch string
 		StopOperation                 string
+		BindingRevision               uint64
 		Scope                         SnajpagentReceiptScope
 		Owner                         ownerlaunch.Owner
 		Directory, Journal            ownerlaunch.JournalFileID
@@ -50,7 +51,7 @@ func snajpagentSendFrontier(key [32]byte, grant *snajpagentHistoryGrant, owner o
 	}{
 		Grant: grant.scope, Policy: grant.policyRevision, Receipt: grant.audience.receiptSHA256,
 		Epoch: grant.audience.deletionEpoch, StopOperation: stopOperation, Scope: grant.audience.receipt, Owner: owner,
-		Directory: snapshot.Directory, Journal: snapshot.Journal, Bound: bound, Selection: selection, GoalPolicy: policy,
+		Directory: snapshot.Directory, Journal: snapshot.Journal, Bound: bound, Selection: selection, BindingRevision: bindingRevision, GoalPolicy: policy,
 	})
 	if err != nil {
 		return ""
