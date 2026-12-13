@@ -652,7 +652,13 @@ func TestManagedSessionPackage(t *testing.T) {
 
 	const privateLiteral = "package-synthetic-private-fragment"
 	const memberText = "package member assignment"
+	const memberInstruction = "[snajpagent host continuation — not a new user message]\n" +
+		"Use host_record_fixture for a report."
 	const leadText = packageQuestion + "\n" + privateLiteral
+	rounds := []struct {
+		prompt    string
+		hostTools int
+	}{{leadText, 0}, {packageQuestion, 0}, {memberText, 1}}
 	var calls atomic.Int32
 	gateway := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		call := calls.Add(1)
@@ -667,26 +673,24 @@ func TestManagedSessionPackage(t *testing.T) {
 			}
 		}
 		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 128<<10))
-		if call > 2 || r.Method != http.MethodPost || r.URL.RequestURI() != "/v1/responses" ||
+		if int(call) > len(rounds) || r.Method != http.MethodPost || r.URL.RequestURI() != "/v1/responses" ||
 			r.Header.Get("Authorization") != "Bearer "+packageActiveKey || decoder.Decode(&request) != nil ||
 			decoder.Decode(new(json.RawMessage)) != io.EOF {
 			t.Error("unexpected combined fixture provider request")
 			http.Error(w, "unexpected fixture request", http.StatusBadRequest)
 			return
 		}
-		prompt := leadText
-		if call == 2 {
-			prompt = memberText
-		}
+		expected := rounds[call-1]
 		inputs, instructions, tools := 0, 0, 0
 		for _, input := range request.Input {
-			var value string
-			if json.Unmarshal(input.Content, &value) == nil {
-				if input.Role == "user" && value == prompt {
-					inputs++
-				}
+			var content string
+			if input.Role != "user" || json.Unmarshal(input.Content, &content) != nil {
+				continue
 			}
-			if input.Role != "user" && strings.Contains(string(input.Content), "Use host_record_fixture for a report.") {
+			switch content {
+			case expected.prompt:
+				inputs++
+			case memberInstruction:
 				instructions++
 			}
 		}
@@ -695,9 +699,9 @@ func TestManagedSessionPackage(t *testing.T) {
 				tools++
 			}
 		}
-		if inputs != 1 || (call == 1 && (tools != 0 || instructions != 0)) ||
-			(call == 2 && (tools != 1 || instructions != 1)) {
-			t.Error("fixture input or private tool registration differs")
+		if inputs != 1 || tools != expected.hostTools || instructions != expected.hostTools {
+			t.Errorf("fixture request %d has %d matching inputs, %d host instructions and %d host tools",
+				call, inputs, instructions, tools)
 			http.Error(w, "invalid fixture input", http.StatusBadRequest)
 			return
 		}
@@ -736,7 +740,7 @@ func TestManagedSessionPackage(t *testing.T) {
 	}
 	initial, err := writer.SubmitPrivate(ctx, controller, packageInitialID, leadText, annotation)
 	initial = packageInputReceipt(t, ctx, writer, initial, err)
-	bound := packageCompleted(t, ctx, observer, initial.Sequence)
+	bound := packageCompleted(t, ctx, writer, initial.Sequence)
 	if bound.GoalPolicy != (sessionview.ManagedGoalPolicy{Selectable: true, Phase: sessionview.GoalPolicyActive}) ||
 		!writer.Supports(sessionview.SelectPrimaryCapability) || !writer.Supports(sessionview.DirectSubmitCapability) {
 		t.Fatal("original writer lost its selectable manual goal policy")
@@ -750,18 +754,41 @@ func TestManagedSessionPackage(t *testing.T) {
 		t.Fatal("protected v4 page did not prove the complete masked private-input turn")
 	}
 
-	cut := packageSealForResume(t, ctx, writer, controller, identity, leadDir, initial, bound)
+	packageSealForResume(t, ctx, writer, controller, identity, leadDir, initial, bound, false)
 	writer.Close()
 	observer.Close()
 	stopLead()
-	resumed, stopResume := startPackageProbeOwner(t, ctx, root, binary, python, script, "--session-resume", port, cut, lead.SessionID)
+
+	// Resume of a selectable owner requires a clean protected prefix.
+	cleanRoot := filepath.Join(root, "clean")
+	if err := os.Mkdir(cleanRoot, 0700); err != nil {
+		t.Fatal(err)
+	}
+	clean, stopClean := startPackageProbeOwner(t, ctx, cleanRoot, binary, python, script, "--session-lead", port, commitment(packageQuestion, ""))
+	defer stopClean()
+	cleanDir := filepath.Join(cleanRoot, "page", "state", "sessions", clean.SessionID)
+	cleanWriter, cleanID := packageSessionPeer(t, ctx, cleanDir, clean, true)
+	defer cleanWriter.Close()
+	cleanController, err := cleanWriter.AcquireController(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanInput, err := cleanWriter.Submit(ctx, cleanController, packageInitialID, packageQuestion)
+	cleanInput = packageInputReceipt(t, ctx, cleanWriter, cleanInput, err)
+	cleanBound := packageCompleted(t, ctx, cleanWriter, cleanInput.Sequence)
+	cut := packageSealForResume(t, ctx, cleanWriter, cleanController, cleanID, cleanDir, cleanInput, cleanBound, true)
+	cleanWriter.Close()
+	stopClean()
+
+	resumed, stopResume := startPackageProbeOwner(t, ctx, cleanRoot, binary, python, script, "--session-resume", port, cut, clean.SessionID)
 	defer stopResume()
-	resumeView, _ := packageSessionPeer(t, ctx, leadDir, resumed, true)
+	resumeView, _ := packageSessionPeer(t, ctx, cleanDir, resumed, true)
 	defer resumeView.Close()
 	resumedState, err := resumeView.NextState(ctx)
-	if err != nil || resumed.SessionID != lead.SessionID || resumed.InstanceID == lead.InstanceID ||
+	if err != nil || resumed.SessionID != clean.SessionID || resumed.InstanceID == clean.InstanceID ||
 		resumedState.GoalPolicy != (sessionview.ManagedGoalPolicy{Selectable: true, Phase: sessionview.GoalPolicyHeld}) ||
-		resumedState.Sequence != bound.Sequence || resumedState.End != bound.End || resumedState.SHA256 != bound.SHA256 || calls.Load() != 1 {
+		resumedState.Sequence != cleanBound.Sequence || resumedState.End != cleanBound.End ||
+		resumedState.SHA256 != cleanBound.SHA256 || calls.Load() != 2 {
 		t.Fatalf("resumed writer did not retain the sealed manual turn: %v", err)
 	}
 	stopResume()
@@ -800,7 +827,7 @@ func TestManagedSessionPackage(t *testing.T) {
 	defer forkView.Close()
 	forkState, err := forkView.NextState(ctx)
 	if err != nil || fork.SessionID != seed.Child || forkState.GoalPolicy != (sessionview.ManagedGoalPolicy{Phase: sessionview.GoalPolicyHeld}) ||
-		forkState.Active || forkState.ActiveGoals.ActiveGoalCount != 0 || calls.Load() != 1 {
+		forkState.Active || forkState.ActiveGoals.ActiveGoalCount != 0 || calls.Load() != 2 {
 		t.Fatalf("Fork did not start held on its exact new identity: %v", err)
 	}
 	directory, err := forkView.ReadGoalAccountingPage(ctx, sessionview.GoalReadScope{Owner: forkIdentity,
@@ -825,7 +852,7 @@ func TestManagedSessionPackage(t *testing.T) {
 	}
 	memberInput, err := memberWriter.Submit(ctx, memberController, packageInitialID, memberText)
 	memberInput = packageInputReceipt(t, ctx, memberWriter, memberInput, err)
-	if done := packageCompleted(t, ctx, memberView, memberInput.Sequence); calls.Load() != 2 || !done.ManagedNewOffV1 || done.GoalPolicy.Present() {
+	if done := packageCompleted(t, ctx, memberView, memberInput.Sequence); calls.Load() != 3 || !done.ManagedNewOffV1 || done.GoalPolicy.Present() {
 		t.Fatal("member tool and inert IRC did not retain independent startup modes")
 	}
 	stopMember()
@@ -878,7 +905,7 @@ func packageCompleted(t *testing.T, ctx context.Context, client *sessionview.Cli
 }
 
 func packageSealForResume(t *testing.T, ctx context.Context, client *sessionview.Client, controller sessionview.Controller,
-	id sessionview.Identity, directory string, input sessionview.Receipt, state sessionview.State,
+	id sessionview.Identity, directory string, input sessionview.Receipt, state sessionview.State, wantCovered bool,
 ) string {
 	t.Helper()
 	request := sessionview.PrepareShutdownRequest{Owner: id, RequestID: "ab200000000000000000000000000002",
@@ -887,9 +914,14 @@ func packageSealForResume(t *testing.T, ctx context.Context, client *sessionview
 	if err == nil && result.Status == sessionview.Pending {
 		result, err = client.AwaitPrepareShutdownReceipt(ctx, request)
 	}
-	if err != nil || result.Status != sessionview.Prepared || !result.ScopedFor(request) || !result.Proof.DirectCovered ||
+	if err != nil || result.Status != sessionview.Prepared || !result.ScopedFor(request) ||
+		result.Proof.DirectCovered != wantCovered ||
 		result.Proof.InitialSequence != input.Sequence || result.Proof.InitialRequestID != input.RequestID {
-		t.Fatalf("managed startup did not seal the exact original admission: %v (%s)", err, result.Detail)
+		t.Fatalf("managed shutdown status %s, proof %+v, detail %q, want exact original admission with coverage %t: %v",
+			result.Status, result.Proof, result.Detail, wantCovered, err)
+	}
+	if !wantCovered {
+		return ""
 	}
 	parts := make([]string, 0, 12)
 	for _, file := range []string{directory, filepath.Join(directory, "lock"), filepath.Join(directory, "journal.bin")} {

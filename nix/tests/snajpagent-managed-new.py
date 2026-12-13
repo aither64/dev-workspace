@@ -138,6 +138,7 @@ auto_compact_input_tokens = 0
 auth = api_key
 base_url = http://127.0.0.1:{port}/v1
 api_key = {spare}
+exact_token_count = false
 """
     raw = text.encode()
     config.write_bytes(raw)
