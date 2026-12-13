@@ -189,6 +189,85 @@ func TestOpenProvisionedManagedRequiresExactPrivatePair(t *testing.T) {
 	}
 }
 
+func TestManagedStoreScopeBindingUsesActualOpener(t *testing.T) {
+	t.Run("provisioned v1", func(t *testing.T) {
+		root, scope := managedProvisionFixture(t)
+		store, err := ProvisionManaged(t.Context(), root, scope, testGate, managedFirstUseAllow)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close(context.Background())
+		if !store.MatchesManagedScope(root, scope) {
+			t.Fatal("provisioned v1 did not match its zero-version scope")
+		}
+		explicit := scope
+		explicit.StoreVersion = 1
+		if !store.MatchesManagedScope(root, explicit) {
+			t.Fatal("provisioned v1 did not match its explicit scope")
+		}
+		for _, change := range []func(*string, *ManagedProvisionScope){
+			func(root *string, _ *ManagedProvisionScope) { *root = t.TempDir() },
+			func(_ *string, scope *ManagedProvisionScope) { scope.WorkspaceName = "other-name" },
+			func(_ *string, scope *ManagedProvisionScope) { scope.Workspace = t.TempDir() },
+			func(_ *string, scope *ManagedProvisionScope) { scope.StoreVersion = 2 },
+			func(_ *string, scope *ManagedProvisionScope) { scope.WorkspaceName = "" },
+		} {
+			selectedRoot, selected := root, explicit
+			change(&selectedRoot, &selected)
+			if store.MatchesManagedScope(selectedRoot, selected) {
+				t.Fatalf("provisioned v1 matched foreign scope: root=%q scope=%+v", selectedRoot, selected)
+			}
+		}
+	})
+
+	t.Run("provisioned v2", func(t *testing.T) {
+		root, scope := managedProvisionFixture(t)
+		scope.StoreVersion = 2
+		store, err := ProvisionManaged(t.Context(), root, scope, testGate, managedFirstUseAllow)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close(context.Background())
+		if !store.MatchesManagedScope(root, scope) {
+			t.Fatal("provisioned v2 did not match its exact scope")
+		}
+		for _, version := range []int{0, 1} {
+			selected := scope
+			selected.StoreVersion = version
+			if store.MatchesManagedScope(root, selected) {
+				t.Fatalf("provisioned v2 matched version %d", version)
+			}
+		}
+		empty := ManagedProvisionScope{Workspace: scope.Workspace, StoreVersion: 1}
+		if store.MatchesManagedScope(root, empty) {
+			t.Fatal("provisioned v2 matched the raw v1 scope")
+		}
+	})
+
+	t.Run("raw v1", func(t *testing.T) {
+		root, scope := managedProvisionFixture(t)
+		if err := os.MkdirAll(filepath.Dir(ManagedPath(root, scope.Workspace)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		store, err := CreateManaged(t.Context(), root, scope.Workspace, testGate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close(context.Background())
+		raw := ManagedProvisionScope{Workspace: scope.Workspace, StoreVersion: 1}
+		if !store.MatchesManagedScope(root, raw) {
+			t.Fatal("raw v1 did not match its empty-name fixture scope")
+		}
+		if store.MatchesManagedScope(root, scope) {
+			t.Fatal("raw v1 matched a provisioned scope")
+		}
+		raw.StoreVersion = 2
+		if store.MatchesManagedScope(root, raw) {
+			t.Fatal("raw v1 matched v2")
+		}
+	})
+}
+
 func createOrdinaryDatabaseAtManagedPath(t *testing.T, root string, scope ManagedProvisionScope) {
 	t.Helper()
 	pool, connection, err := openPrivateSQLite(t.Context(), ManagedPath(root, scope.Workspace), privateSQLiteCreate)

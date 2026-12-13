@@ -8,10 +8,13 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"syscall"
+	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
+	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
@@ -54,6 +57,25 @@ type snajpagentNewRuntime struct {
 	managedPolicy  func(context.Context, snajpagentCreationReceipt) error
 	retainedPolicy func(context.Context, *os.File) error
 	installedWeb   bool
+	gatewayTurns   GatewayTurnsMode
+
+	// The private caller opens only the already provisioned workspace store
+	// with this gate. Open, use and checked close run synchronously under
+	// the worker's transition lock. The opener must pass the gate through
+	// unchanged so cancellation or withdrawal cannot veto SQLite cleanup.
+	openProvisionedDelivery func(context.Context, inputdelivery.Gate) (snajpagentDeliveryStore, error)
+	accepted                *sessionPreparation
+	discovery               *snajpagentWorkerDiscovery
+}
+
+var errSnajpagentWorkerNeedsDiscovery = errors.New("accepted New requires model discovery")
+
+type snajpagentWorkerDiscovery struct {
+	config   providerconfig.Config
+	progress sessionlaunch.Progress
+	missing  bool
+	worker   sessionlaunch.OriginalWorkerPreflight
+	err      error
 }
 
 func (s *Server) runSnajpagentNew(ctx context.Context, receipt snajpagentCreationReceipt, runtime snajpagentNewRuntime) (sessionlaunch.Progress, error) {
@@ -74,7 +96,11 @@ func (s *Server) continueSnajpagentNew(ctx context.Context, receipt snajpagentCr
 	if !s.config.EnableInternalSnajpagentCreation {
 		return zero, sessionlaunch.ErrHeld
 	}
+	runtime.gatewayTurns = s.snajpagentGatewayTurns()
 	if installed := s.config.SnajpagentNew; installed != nil {
+		if mode := runtime.gatewayTurns; mode != "" && ((mode != GatewayTurnsRead && mode != GatewayTurnsWrite) || installed.GatewayTextV1) {
+			return zero, sessionlaunch.ErrHeld
+		}
 		runtime.AppStorePath = s.config.PackageRoot
 		runtime.HostStateRoot = installed.HostStateRoot
 		runtime.HostHelper = installed.HostHelper
@@ -96,7 +122,8 @@ func (s *Server) continueSnajpagentNew(ctx context.Context, receipt snajpagentCr
 		host = controller
 	}
 	spec := newSnajpagentLaunchSpec(receipt, runtime)
-	if installed := s.config.SnajpagentNew; installed != nil {
+	if installed := s.config.SnajpagentNew; installed != nil &&
+		(runtime.gatewayTurns == "" || runtime.host == nil || runtime.PackageRoot == nil) {
 		runtime.PackageRoot = newSnajpagentRootVerifier(installed.NixStore, installed.HostStateRoot, spec.PackageRoot, spec.Descriptor.AppStorePath)
 	}
 	member := filepath.Join(spec.InstanceDirectory, "members", "lead")
@@ -114,38 +141,69 @@ func (s *Server) continueSnajpagentNew(ctx context.Context, receipt snajpagentCr
 		}
 		return ownerlaunch.ConnectView(ctx, dotdir, executable, ref.Owner, cgroup)
 	}
-	return s.withSnajpagentCreationControllerLocks(ctx, receipt, spec, host, host, func(ctx context.Context, controller *sessionlaunch.Controller, locks snajpagentTrackingLocks) (sessionlaunch.Progress, error) {
-		controller.RequireInstalledStartAdmission = runtime.installedWeb
-		if runtime.retainedPolicy != nil {
-			if err := runtime.retainedPolicy(ctx, locks.transition); err != nil {
-				return sessionlaunch.Progress{}, err
-			}
-			admit := controller.Admit
+	run := func() (sessionlaunch.Progress, error) {
+		return s.withSnajpagentCreationControllerLocks(ctx, receipt, spec, host, host, func(ctx context.Context, controller *sessionlaunch.Controller, locks snajpagentTrackingLocks) (sessionlaunch.Progress, error) {
 			transition := locks.transition
-			controller.Admit = func(ctx context.Context, ref agentbackend.SessionRef, id string) error {
-				if err := admit(ctx, ref, id); err != nil {
-					return err
+			controller.RequireInstalledStartAdmission = runtime.installedWeb
+			if runtime.retainedPolicy != nil {
+				if err := runtime.retainedPolicy(ctx, transition); err != nil {
+					return sessionlaunch.Progress{}, err
 				}
-				return runtime.retainedPolicy(ctx, transition)
+				admit := controller.Admit
+				controller.Admit = func(ctx context.Context, ref agentbackend.SessionRef, id string) error {
+					if err := admit(ctx, ref, id); err != nil {
+						return err
+					}
+					return runtime.retainedPolicy(ctx, transition)
+				}
 			}
-		}
-		receiptSHA := locks.receiptSHA256
-		if grant := runtime.provision; track && runtime.installedWeb && grant != nil &&
-			grant.server == s && grant.receiptSHA == receiptSHA {
-			grant.handoffMu.Lock()
-			grant.handoffActive = true
-			grant.handoffMu.Unlock()
-			defer func() {
+			if record := runtime.accepted; record != nil {
+				if runtime.retainedPolicy == nil {
+					return sessionlaunch.Progress{}, sessionlaunch.ErrHeld
+				}
+				current, err := s.readManagedPreparation(record.RequestID)
+				if err != nil || preparationDigest(current) != preparationDigest(*record) {
+					return sessionlaunch.Progress{}, errors.Join(sessionlaunch.ErrHeld, err)
+				}
+			}
+			receiptSHA := locks.receiptSHA256
+			if grant := runtime.provision; track && runtime.installedWeb && grant != nil &&
+				grant.server == s && grant.receiptSHA == receiptSHA {
 				grant.handoffMu.Lock()
-				grant.handoffActive = false
+				grant.handoffActive = true
 				grant.handoffMu.Unlock()
-			}()
-		}
-		if !track {
-			locks = snajpagentTrackingLocks{}
-		}
-		return s.runSnajpagentNewLocked(ctx, controller, receipt, spec, runtime, dotdir, endpoint, locks, receiptSHA)
-	})
+				defer func() {
+					grant.handoffMu.Lock()
+					grant.handoffActive = false
+					grant.handoffMu.Unlock()
+				}()
+			}
+			if !track {
+				locks = snajpagentTrackingLocks{}
+			}
+			return s.runSnajpagentNewLocked(ctx, controller, receipt, spec, runtime, dotdir, endpoint, locks, receiptSHA, transition)
+		})
+	}
+	if runtime.accepted != nil {
+		runtime.discovery = &snajpagentWorkerDiscovery{}
+	}
+	progress, err := run()
+	if !errors.Is(err, errSnajpagentWorkerNeedsDiscovery) {
+		return progress, err
+	}
+	// The locked callback cleared the local winner and closed its store.
+	// Use a single bounded query, then redecide the original issuance even
+	// if the query failed. No helper call inherits the parent's locks.
+	query, cancel := context.WithTimeout(ctx, 20*time.Second)
+	stop := context.AfterFunc(s.operationContext, cancel)
+	if err := s.operationContext.Err(); err != nil {
+		runtime.discovery.err = err
+	} else {
+		runtime.discovery.err = s.readSnajpagentNewModelMembership(query, receipt.Request)
+	}
+	stop()
+	cancel()
+	return run()
 }
 
 func newSnajpagentLaunchSpec(receipt snajpagentCreationReceipt, runtime snajpagentNewRuntime) sessionlaunch.Spec {
@@ -164,13 +222,13 @@ func newSnajpagentLaunchSpec(receipt snajpagentCreationReceipt, runtime snajpage
 		InstanceDirectory: instance, PackageRoot: filepath.Join(instance, "requests", ids.HostRequestID, "package-root"),
 		WorkspaceUID: uint32(os.Geteuid()),
 	}
-	if runtime.installedWeb {
+	if runtime.installedWeb || runtime.gatewayTurns != "" {
 		spec.Worker.ManagedNewV1 = planDigest(request.InitialInput.OperationID + request.InitialInput.WireSHA256)
 	}
 	return spec
 }
 
-func (s *Server) runSnajpagentNewLocked(ctx context.Context, controller *sessionlaunch.Controller, receipt snajpagentCreationReceipt, spec sessionlaunch.Spec, runtime snajpagentNewRuntime, dotdir string, endpoint snajpagentInitialInputEndpoint, locks snajpagentTrackingLocks, receiptSHA string) (sessionlaunch.Progress, error) {
+func (s *Server) runSnajpagentNewLocked(ctx context.Context, controller *sessionlaunch.Controller, receipt snajpagentCreationReceipt, spec sessionlaunch.Spec, runtime snajpagentNewRuntime, dotdir string, endpoint snajpagentInitialInputEndpoint, locks snajpagentTrackingLocks, receiptSHA string, transition *os.File) (_ sessionlaunch.Progress, resultErr error) {
 	if profile, err := filepath.EvalSymlinks(s.config.HostProfile); err != nil || profile != runtime.AppStorePath {
 		return sessionlaunch.Progress{}, sessionlaunch.ErrHeld
 	}
@@ -197,6 +255,19 @@ func (s *Server) runSnajpagentNewLocked(ctx context.Context, controller *session
 		progress, err = reconcileSnajpagentInitialInputLocked(ctx, controller, receipt, spec, progress, *issuance, endpoint)
 		return s.finishSnajpagentNewTracking(ctx, controller, receipt, spec, progress, err, locks)
 	}
+	paired := runtime.gatewayTurns != ""
+	if paired && (runtime.gatewayTurns != GatewayTurnsWrite || runtime.openProvisionedDelivery == nil || transition == nil) {
+		return progress, sessionlaunch.ErrHeld
+	}
+	discovery := runtime.discovery
+	if discovery != nil && discovery.config != (providerconfig.Config{}) {
+		if discovery.err != nil {
+			return progress, discovery.err
+		}
+		if discovery.missing != missing || !reflect.DeepEqual(discovery.progress, progress) {
+			return progress, sessionlaunch.ErrHeld
+		}
+	}
 	if err := s.requireSnajpagentUnissuedWorker(receipt, progress); err != nil {
 		return progress, err
 	}
@@ -220,6 +291,54 @@ func (s *Server) runSnajpagentNewLocked(ctx context.Context, controller *session
 		return progress, err
 	}
 
+	var store snajpagentDeliveryStore
+	closeStore := func() error {
+		handle := store.managed
+		store = snajpagentDeliveryStore{}
+		return closeSnajpagentNewDelivery(ctx, handle)
+	}
+	if discovery != nil {
+		selected, err := s.installedSnajpagentProvider(ctx, receipt)
+		if err != nil {
+			return progress, err
+		}
+		if discovery.config == (providerconfig.Config{}) {
+			if err := s.checkSnajpagentNewDelivery(ctx, transition, runtime, func(context.Context) error { return admit() }); err != nil {
+				return progress, err
+			}
+			discovery.config, discovery.progress, discovery.missing, discovery.worker = selected, progress, missing, originalWorker
+			return progress, errSnajpagentWorkerNeedsDiscovery
+		}
+		if selected != discovery.config || originalWorker != discovery.worker {
+			return progress, sessionlaunch.ErrHeld
+		}
+		runtime.Provider = selected
+		store, err = s.openSnajpagentNewDelivery(ctx, transition, runtime)
+		if err != nil {
+			return progress, err
+		}
+		defer func() { resultErr = joinSnajpagentNewClose(resultErr, closeStore()) }()
+		if err := admit(); err != nil {
+			return progress, err
+		}
+	}
+	var preflight snajpagentInitialInputPreflight
+	if paired {
+		preflight = func(ctx context.Context, spec sessionlaunch.Spec, progress sessionlaunch.Progress, issuance snajpagentInitialInputIssuance) (err error) {
+			if store.managed == nil {
+				store, err = s.openSnajpagentNewDelivery(ctx, transition, runtime)
+				if err != nil {
+					return err
+				}
+			}
+			defer func() { err = joinSnajpagentNewClose(err, closeStore()) }()
+			if err := s.preflightSnajpagentNew(ctx, transition, store, receipt, spec, progress, issuance); err != nil {
+				return errors.Join(sessionlaunch.ErrHeld, err)
+			}
+			return nil
+		}
+	}
+
 	if runtime.Render == nil || runtime.PackageRoot == nil {
 		return progress, sessionlaunch.ErrHeld
 	}
@@ -234,7 +353,7 @@ func (s *Server) runSnajpagentNewLocked(ctx context.Context, controller *session
 	if err := admit(); err != nil {
 		return progress, err
 	}
-	if s.config.SnajpagentNew != nil {
+	if discovery == nil && s.config.SnajpagentNew != nil {
 		runtime.Provider, err = s.authorizeInstalledSnajpagentProvider(ctx, receipt, func(ctx context.Context) error {
 			return s.checkSnajpagentNewActionPolicy(ctx, receipt, runtime.managedPolicy, func(ctx context.Context) error {
 				return controller.Admit(ctx, ref, receipt.ReceiptID)
@@ -243,6 +362,9 @@ func (s *Server) runSnajpagentNewLocked(ctx context.Context, controller *session
 		if err != nil {
 			return progress, err
 		}
+	}
+	if preflight != nil && (!runtime.Provider.GatewayExactTokenCountOff || runtime.Provider.Fallback != nil) {
+		return progress, sessionlaunch.ErrHeld
 	}
 	config, err := snajpagentAcceptedProvider(runtime.Provider, receipt)
 	if err != nil {
@@ -284,7 +406,7 @@ func (s *Server) runSnajpagentNewLocked(ctx context.Context, controller *session
 		(originalWorker.Owner != progress.Lead || originalWorker.Supervisor != progress.Observed || originalWorker.Worker != progress.Worker) {
 		return progress, sessionlaunch.ErrHeld
 	}
-	if err := s.dispatchSnajpagentInitialInputLocked(ctx, &action, receipt, progress, wire, endpoint); err != nil {
+	if err := s.dispatchSnajpagentInitialInputLocked(ctx, &action, receipt, spec, progress, wire, endpoint, preflight); err != nil {
 		return progress, err
 	}
 	issued, err := s.readSnajpagentInitialInput(receipt)
@@ -293,6 +415,59 @@ func (s *Server) runSnajpagentNewLocked(ctx context.Context, controller *session
 	}
 	progress, err = reconcileSnajpagentInitialInputLocked(ctx, controller, receipt, spec, progress, issued, endpoint)
 	return s.finishSnajpagentNewTracking(ctx, controller, receipt, spec, progress, err, locks)
+}
+
+func (s *Server) openSnajpagentNewDelivery(ctx context.Context, transition *os.File, runtime snajpagentNewRuntime) (snajpagentDeliveryStore, error) {
+	if runtime.openProvisionedDelivery == nil {
+		return snajpagentDeliveryStore{}, sessionlaunch.ErrHeld
+	}
+	if err := s.requireRegisteredWorkspace(ctx, transition); err != nil {
+		return snajpagentDeliveryStore{}, errors.Join(sessionlaunch.ErrHeld, err)
+	}
+	// The worker or handoff owns the lock through cleanup. Only the held
+	// lock belongs inside the synchronous store gate.
+	gate := func(_ context.Context, run func() error) error { return run() }
+	store, err := runtime.openProvisionedDelivery(ctx, gate)
+	if err == nil {
+		// New always borrows a provisioned pair, including on v1.
+		if store.scope.WorkspaceName == "" {
+			err = sessionlaunch.ErrHeld
+		} else {
+			_, err = s.snajpagentDeliveryStoreV2(store)
+		}
+	}
+	if err != nil {
+		return snajpagentDeliveryStore{}, joinSnajpagentNewClose(errors.Join(sessionlaunch.ErrHeld, err), closeSnajpagentNewDelivery(ctx, store.managed))
+	}
+	return store, nil
+}
+
+func (s *Server) checkSnajpagentNewDelivery(ctx context.Context, transition *os.File, runtime snajpagentNewRuntime, admit func(context.Context) error) (err error) {
+	store, err := s.openSnajpagentNewDelivery(ctx, transition, runtime)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		err = joinSnajpagentNewClose(err, closeSnajpagentNewDelivery(ctx, store.managed))
+		if err == nil {
+			err = admit(ctx)
+		}
+	}()
+	return admit(ctx)
+}
+
+func closeSnajpagentNewDelivery(ctx context.Context, store *inputdelivery.ManagedStore) error {
+	if store == nil {
+		return nil
+	}
+	return store.Close(context.WithoutCancel(ctx))
+}
+
+func joinSnajpagentNewClose(err, closeErr error) error {
+	if closeErr != nil {
+		return errors.Join(sessionlaunch.ErrHeld, err, closeErr)
+	}
+	return err
 }
 
 // Inspect the whole retained input claim before opening any action path.

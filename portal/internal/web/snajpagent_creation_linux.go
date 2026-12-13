@@ -230,6 +230,10 @@ func (s *Server) linkSnajpagentCreationReceiptLocked(slug string, data []byte) e
 }
 
 func publishSnajpagentPrivateFile(path string, data []byte) error {
+	return publishSnajpagentPrivateFileWithSync(path, data, syncPreparationDirectory)
+}
+
+func publishSnajpagentPrivateFileWithSync(path string, data []byte, syncDirectory func(string) error) error {
 	directory := filepath.Dir(path)
 	if err := privatePreparationDirectory(directory); err != nil {
 		return err
@@ -248,7 +252,7 @@ func publishSnajpagentPrivateFile(path string, data []byte) error {
 	if err := os.Link(file.Name(), path); err != nil {
 		return err
 	}
-	return syncPreparationDirectory(directory)
+	return syncDirectory(directory)
 }
 
 func (s *Server) acquireSnajpagentCreationTransition(ctx context.Context) (*os.File, func(), error) {

@@ -11,9 +11,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
-	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/primaryselection"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
-	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/stop"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 	"golang.org/x/sys/unix"
 )
@@ -33,8 +31,8 @@ type snajpagentDeliveryClaim struct {
 // supplies passive revalidation of its authority. Publication runs under the
 // same transition, runtime, Team and conversation locks. The borrowed
 // transition can be used by the store gate without acquiring it again.
-func (s *Server) withSnajpagentDeliveryClaim(ctx context.Context, transition *os.File, claim snajpagentDeliveryClaim,
-	admit SnajpagentReceiptAdmit, publish func(snajpagentDeliveryClaim) error,
+func (s *Server) withSnajpagentDeliveryClaim(ctx context.Context, transition *os.File, store snajpagentDeliveryStore, claim snajpagentDeliveryClaim,
+	admit SnajpagentReceiptAdmit, beforeClaims func() error, publish func(snajpagentDeliveryClaim) error,
 ) error {
 	ref := claim.Recipient
 	scope := SnajpagentReceiptScope{
@@ -100,21 +98,19 @@ func (s *Server) withSnajpagentDeliveryClaim(ctx context.Context, transition *os
 	if err != nil || lead.Spec.Worker.ManagedNewV1 == "" || lead.Spec.Descriptor.AppStorePath != s.config.PackageRoot || lead.Owner != claim.Owner {
 		return sessionlaunch.ErrHeld
 	}
-	stopDir, err := (stop.Store{Root: scope.UserStateRoot}).RetainedDirectory(ref)
-	if err != nil {
-		return sessionlaunch.ErrHeld
-	}
-	providerDir := (primaryselection.Store{Root: scope.UserStateRoot}).RetainedDirectory(scope.Workspace)
-	for _, path := range []string{stopDir, providerDir} {
-		if !emptySnajpagentClaimDirectory(scope.UserStateRoot, path) {
-			return sessionlaunch.ErrHeld
-		}
-	}
 	if err := recheckSnajpagentReceiptAdmission(ctx, scope, authorize, first); err != nil {
 		return sessionlaunch.ErrHeld
 	}
 	if claim.RequestID == lead.Input.RequestID {
 		return errSnajpagentDeliveryClaimCollision
+	}
+	if beforeClaims != nil {
+		if err := beforeClaims(); err != nil {
+			return err
+		}
+	}
+	if err := s.requireSnajpagentWriterClaimMisses(ctx, store, ref, claim.Owner, claim.RequestID); err != nil {
+		return err
 	}
 	return publish(claim)
 }

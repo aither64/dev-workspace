@@ -844,7 +844,7 @@ printf '%s\n' "$SNAJPAGENT_FIXTURE_MODELS"
 	run := func(endpoint snajpagentInitialInputEndpoint) (sessionlaunch.Progress, error) {
 		return s.withSnajpagentCreationControllerLocks(ctx, receipt, spec, peer, peer,
 			func(ctx context.Context, controller *sessionlaunch.Controller, locks snajpagentTrackingLocks) (sessionlaunch.Progress, error) {
-				return s.runSnajpagentNewLocked(ctx, controller, receipt, spec, runtime, "", endpoint, snajpagentTrackingLocks{}, locks.receiptSHA256)
+				return s.runSnajpagentNewLocked(ctx, controller, receipt, spec, runtime, "", endpoint, snajpagentTrackingLocks{}, locks.receiptSHA256, locks.transition)
 			})
 	}
 	beforeCatalog := catalogReads
@@ -1139,7 +1139,7 @@ func TestInstalledSnajpagentHoldsUnissuedWorkerWithoutDirectoryProof(t *testing.
 			run := func(endpoint snajpagentInitialInputEndpoint) (sessionlaunch.Progress, error) {
 				return s.withSnajpagentCreationControllerLocks(ctx, receipt, spec, peer, peer,
 					func(ctx context.Context, controller *sessionlaunch.Controller, locks snajpagentTrackingLocks) (sessionlaunch.Progress, error) {
-						return s.runSnajpagentNewLocked(ctx, controller, receipt, spec, runtime, dotdir, endpoint, snajpagentTrackingLocks{}, locks.receiptSHA256)
+						return s.runSnajpagentNewLocked(ctx, controller, receipt, spec, runtime, dotdir, endpoint, snajpagentTrackingLocks{}, locks.receiptSHA256, locks.transition)
 					})
 			}
 			contacted := 0
@@ -1362,4 +1362,49 @@ func installedWorkerFixture(t *testing.T, s *Server, request snajpagentNewReques
 		CheckAuthority:      func(context.Context) error { return nil },
 		readProviderCatalog: func() (codexproviders.Catalog, error) { return catalog, nil },
 	}, config, prepared.INI
+}
+
+func TestInstalledSnajpagentPairedProviderProjection(t *testing.T) {
+	s, _, receipt, _ := snajpagentCompositionFixture(t)
+	request := receipt.Request
+	request.HostProvider = "fixture-gateway"
+	s.config.SnajpagentNew, _, _ = installedWorkerFixture(t, s, request)
+	for _, test := range []struct {
+		name      string
+		mode      GatewayTurnsMode
+		legacy    bool
+		alternate string
+		automatic bool
+		wantHold  bool
+	}{
+		{name: "unset"},
+		{name: "read", mode: GatewayTurnsRead},
+		{name: "write", mode: GatewayTurnsWrite},
+		{name: "mixed", mode: GatewayTurnsWrite, legacy: true, wantHold: true},
+		{name: "malformed", mode: "invalid", wantHold: true},
+		{name: "foreign gateway", mode: GatewayTurnsRead, alternate: "foreign", wantHold: true},
+		{name: "automatic goal", mode: GatewayTurnsWrite, automatic: true, wantHold: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s.config.SnajpagentNew.GatewayTurns = test.mode
+			s.config.SnajpagentNew.GatewayTextV1 = test.legacy
+			selected := request
+			if test.alternate != "" {
+				selected.HostProvider = test.alternate
+			}
+			selected.AutomaticGoal = test.automatic
+			config, err := s.installedSnajpagentSelection(selected)
+			if test.wantHold {
+				if !errors.Is(err, sessionlaunch.ErrHeld) || config != (providerconfig.Config{}) {
+					t.Fatalf("invalid paired provider projection = %+v, %v", config, err)
+				}
+				return
+			}
+			ini, prepareErr := providerconfig.Prepare(config)
+			if err != nil || prepareErr != nil || config.Fallback != nil ||
+				strings.Contains(string(ini.INI), "\nexact_token_count = false\n") != (test.mode != "") {
+				t.Fatalf("paired INI projection = %v, %v", err, prepareErr)
+			}
+		})
+	}
 }

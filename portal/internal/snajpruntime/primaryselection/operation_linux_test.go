@@ -745,7 +745,7 @@ func mustExecutable(t *testing.T) string {
 	return executable
 }
 
-func (f *managedFixture) withPreflight(t *testing.T, preflight func(context.Context, Scope, Origin, string) error) string {
+func (f *managedFixture) withPreflight(t *testing.T, preflight func(context.Context, Scope, Origin, string, *inputdelivery.ManagedStore) error) string {
 	t.Helper()
 	root := filepath.Join(f.Store.Root, "paired-authority")
 	if err := os.Mkdir(root, 0700); err != nil {
@@ -837,7 +837,7 @@ func TestManagedPrimaryFreshPreflight(t *testing.T) {
 			}
 			var requestID string
 			denied := errors.New("fixture preflight denied")
-			transition := f.withPreflight(t, func(ctx context.Context, scope Scope, origin Origin, id string) error {
+			transition := f.withPreflight(t, func(ctx context.Context, scope Scope, origin Origin, id string, managed *inputdelivery.ManagedStore) error {
 				if scope != f.scope || origin != expected || !hex32.MatchString(id) || requestID != "" ||
 					id == strings.ReplaceAll(change.OperationID, "-", "") {
 					t.Fatal("preflight lost the exact generated native request")
@@ -922,7 +922,7 @@ func TestManagedPrimaryFreshPreflight(t *testing.T) {
 	t.Run("withdrawn after peer prevents publication", func(t *testing.T) {
 		f := newManagedFixture(t, "noop")
 		change := f.intent(t, browserID, nil, nil)
-		transition := f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+		transition := f.withPreflight(t, func(context.Context, Scope, Origin, string, *inputdelivery.ManagedStore) error { return nil })
 		peerChecks := 0
 		f.Client.afterIssuePeerCheck = func() {
 			peerChecks++
@@ -1003,7 +1003,7 @@ func TestManagedPrimaryPairedDispatchAdmission(t *testing.T) {
 		t.Helper()
 		f := newManagedFixture(t, mode)
 		change := f.intent(t, browserID, nil, nil)
-		f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+		f.withPreflight(t, func(context.Context, Scope, Origin, string, *inputdelivery.ManagedStore) error { return nil })
 		a, err := f.admit(t.Context(), f.id, Change)
 		if err != nil {
 			t.Fatal(err)
@@ -1028,7 +1028,7 @@ func TestManagedPrimaryPairedDispatchAdmission(t *testing.T) {
 		if a.Preflight == nil {
 			t.Fatal("paired fixture omitted Preflight")
 		}
-		if err := a.Preflight(t.Context(), a.Scope, saved.Origin, saved.Request.RequestID); err != nil {
+		if err := a.Preflight(t.Context(), a.Scope, saved.Origin, saved.Request.RequestID, nil); err != nil {
 			t.Fatal(err)
 		}
 		if err := a.check(t.Context()); err != nil {
@@ -1110,7 +1110,7 @@ func TestManagedPrimaryPairedDispatchAdmission(t *testing.T) {
 	t.Run("paired fresh issue requires preflight", func(t *testing.T) {
 		f := newManagedFixture(t, "noop")
 		change := f.intent(t, browserID, nil, nil)
-		f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+		f.withPreflight(t, func(context.Context, Scope, Origin, string, *inputdelivery.ManagedStore) error { return nil })
 		admit := f.Client.Admit
 		f.Client.Admit = func(ctx context.Context, id backend.Identity, access Access) (Admission, error) {
 			a, err := admit(ctx, id, access)
@@ -1137,7 +1137,7 @@ func TestManagedPrimaryPairedDispatchAdmission(t *testing.T) {
 		change := f.intent(t, browserID, nil, nil)
 		observations := fixtureFile(t, f.observations)
 		preflights := 0
-		path := f.withPreflight(t, func(context.Context, Scope, Origin, string) error {
+		path := f.withPreflight(t, func(context.Context, Scope, Origin, string, *inputdelivery.ManagedStore) error {
 			preflights++
 			return nil
 		})
@@ -1170,7 +1170,7 @@ func TestManagedPrimaryPairedDispatchAdmission(t *testing.T) {
 	t.Run("gap withdrawal holds issued record", func(t *testing.T) {
 		f := newManagedFixture(t, "noop")
 		change := f.intent(t, browserID, nil, nil)
-		f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+		f.withPreflight(t, func(context.Context, Scope, Origin, string, *inputdelivery.ManagedStore) error { return nil })
 		f.pairedBefore = func(context.Context) error {
 			f.denied = true
 			return nil
@@ -1196,7 +1196,7 @@ func TestManagedPrimaryPairedDispatchAdmission(t *testing.T) {
 	t.Run("gap catalog drift holds original issue", func(t *testing.T) {
 		f := newManagedFixture(t, "noop")
 		change := f.intent(t, browserID, nil, nil)
-		f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+		f.withPreflight(t, func(context.Context, Scope, Origin, string, *inputdelivery.ManagedStore) error { return nil })
 		f.pairedBefore = func(context.Context) error {
 			f.catalog.Revision = "catalog-2"
 			return nil
@@ -1221,7 +1221,7 @@ func TestManagedPrimaryPairedDispatchAdmission(t *testing.T) {
 	t.Run("gap terminal proof prevents dispatch", func(t *testing.T) {
 		f := newManagedFixture(t, "noop")
 		change := f.intent(t, browserID, nil, nil)
-		f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+		f.withPreflight(t, func(context.Context, Scope, Origin, string, *inputdelivery.ManagedStore) error { return nil })
 		f.pairedBefore = func(context.Context) error {
 			saved, err := f.Store.load(f.scope.Session.Workspace, browserID)
 			if err != nil {
@@ -1250,7 +1250,7 @@ func TestManagedPrimaryPairedDispatchAdmission(t *testing.T) {
 	t.Run("gap cancellation holds original issue", func(t *testing.T) {
 		f := newManagedFixture(t, "noop")
 		change := f.intent(t, browserID, nil, nil)
-		f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+		f.withPreflight(t, func(context.Context, Scope, Origin, string, *inputdelivery.ManagedStore) error { return nil })
 		ctx, cancel := context.WithCancel(t.Context())
 		f.pairedBefore = func(context.Context) error {
 			cancel()
@@ -1270,7 +1270,7 @@ func TestManagedPrimaryPairedDispatchAdmission(t *testing.T) {
 		t.Run(fault+" releases dispatch admission once", func(t *testing.T) {
 			f := newManagedFixture(t, "noop")
 			change := f.intent(t, browserID, nil, nil)
-			f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+			f.withPreflight(t, func(context.Context, Scope, Origin, string, *inputdelivery.ManagedStore) error { return nil })
 			admit := f.Client.Admit
 			releases := 0
 			failure := errors.New("fixture dispatch admission failed")
@@ -1316,7 +1316,7 @@ func TestManagedPrimaryPairedDispatchAdmission(t *testing.T) {
 	t.Run("Pending loss waits for passive receipt", func(t *testing.T) {
 		f := newManagedFixture(t, "pending")
 		change := f.intent(t, browserID, nil, nil)
-		f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+		f.withPreflight(t, func(context.Context, Scope, Origin, string, *inputdelivery.ManagedStore) error { return nil })
 		f.pairedCheck = func(_ context.Context, phase string) error {
 			if phase == "dispatch" {
 				if data, err := os.ReadFile(f.events); err == nil && string(data) == "RS" {
@@ -1359,7 +1359,7 @@ func TestManagedPrimaryPairedDispatchAdmission(t *testing.T) {
 					[]backend.ProviderChoice{f.catalog.Profiles[0].Choice}).Revision,
 				ProviderID: &provider}
 			preflights := 0
-			f.withPreflight(t, func(context.Context, Scope, Origin, string) error {
+			f.withPreflight(t, func(context.Context, Scope, Origin, string, *inputdelivery.ManagedStore) error {
 				preflights++
 				return nil
 			})
@@ -1391,7 +1391,7 @@ func TestManagedPrimarySelectableLaunchAuthorization(t *testing.T) {
 		high := "high"
 		change := backend.WorkerProviderChange{OperationID: browserID, ExpectedRevision: state.Revision,
 			ProviderID: &profile.Choice.ID, Model: &model.Model, ReasoningEffort: &high}
-		f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+		f.withPreflight(t, func(context.Context, Scope, Origin, string, *inputdelivery.ManagedStore) error { return nil })
 		got, err := f.ChangeWorkerProvider(t.Context(), f.id, change)
 		if err != nil || got.State != "completed" || got.Applied == nil || got.Applied.ProviderID != profile.Choice.ID ||
 			!reflect.DeepEqual(f.pairedPhases, []string{"initial", "dispatch"}) ||
@@ -1415,7 +1415,7 @@ func TestManagedPrimarySelectableLaunchAuthorization(t *testing.T) {
 	t.Run("passive recovery uses frozen launch menu only", func(t *testing.T) {
 		f := newSelectableManagedFixture(t, "pending-lost", "select")
 		change := f.intent(t, browserID, nil, nil)
-		f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+		f.withPreflight(t, func(context.Context, Scope, Origin, string, *inputdelivery.ManagedStore) error { return nil })
 		got, err := f.ChangeWorkerProvider(t.Context(), f.id, change)
 		if err != nil || got.State != "recovery_required" || fixtureFile(t, f.events) != "RS" {
 			t.Fatalf("selectable lost reply = %+v, %v frames=%q", got, err, fixtureFile(t, f.events))
@@ -1443,7 +1443,7 @@ func TestManagedPrimarySelectableLaunchAuthorization(t *testing.T) {
 	t.Run("mismatched recovery witness stays passive", func(t *testing.T) {
 		f := newSelectableManagedFixture(t, "pending-lost", "select")
 		change := f.intent(t, browserID, nil, nil)
-		f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+		f.withPreflight(t, func(context.Context, Scope, Origin, string, *inputdelivery.ManagedStore) error { return nil })
 		got, err := f.ChangeWorkerProvider(t.Context(), f.id, change)
 		if err != nil || got.State != "recovery_required" || fixtureFile(t, f.events) != "RS" {
 			t.Fatalf("selectable lost reply = %+v, %v frames=%q", got, err, fixtureFile(t, f.events))
@@ -1468,7 +1468,7 @@ func TestManagedPrimarySelectableLaunchAuthorization(t *testing.T) {
 				change := f.intent(t, browserID, nil, nil)
 				preflights := 0
 				if mode != "neither" {
-					f.withPreflight(t, func(context.Context, Scope, Origin, string) error {
+					f.withPreflight(t, func(context.Context, Scope, Origin, string, *inputdelivery.ManagedStore) error {
 						preflights++
 						return nil
 					})
@@ -1502,7 +1502,7 @@ func TestManagedPrimarySelectableLaunchAuthorization(t *testing.T) {
 	t.Run("saved terminal needs no live launch or current menu", func(t *testing.T) {
 		f := newSelectableManagedFixture(t, "noop", "select")
 		change := f.intent(t, browserID, nil, nil)
-		f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+		f.withPreflight(t, func(context.Context, Scope, Origin, string, *inputdelivery.ManagedStore) error { return nil })
 		got, err := f.ChangeWorkerProvider(t.Context(), f.id, change)
 		if err != nil || got.State != "completed" {
 			t.Fatalf("selectable terminal = %+v, %v", got, err)
@@ -1517,7 +1517,7 @@ func TestManagedPrimarySelectableLaunchAuthorization(t *testing.T) {
 	t.Run("dispatch hook does not supply launch authorization", func(t *testing.T) {
 		f := newSelectableManagedFixture(t, "noop", "select")
 		f.live.Selection = nil
-		f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+		f.withPreflight(t, func(context.Context, Scope, Origin, string, *inputdelivery.ManagedStore) error { return nil })
 		provider := "approved-gateway"
 		change := backend.WorkerProviderChange{OperationID: browserID, ExpectedRevision: strings.Repeat("9", 64), ProviderID: &provider}
 		if got, err := f.ChangeWorkerProvider(t.Context(), f.id, change); providerCode(err) != "provider_unavailable" ||
@@ -1590,7 +1590,7 @@ func TestManagedPrimarySelectableLaunchAuthorization(t *testing.T) {
 func TestManagedPrimarySelectableLaunchFreezesCatalogAtReentry(t *testing.T) {
 	f := newSelectableManagedFixture(t, "noop", "select")
 	change := f.intent(t, browserID, nil, nil)
-	f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+	f.withPreflight(t, func(context.Context, Scope, Origin, string, *inputdelivery.ManagedStore) error { return nil })
 	f.pairedBefore = func(context.Context) error {
 		f.catalog.Loaded[0].Efforts[0] = "high"
 		return nil
@@ -1640,7 +1640,7 @@ func TestManagedPrimaryReadProjectionRechecksAdmissionAfterPeer(t *testing.T) {
 func TestManagedPrimarySelectableLaunchRechecksDispatchStage(t *testing.T) {
 	f := newSelectableManagedFixture(t, "noop", "select")
 	change := f.intent(t, browserID, nil, nil)
-	f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+	f.withPreflight(t, func(context.Context, Scope, Origin, string, *inputdelivery.ManagedStore) error { return nil })
 	original := f.live.Custody.Spec.Worker.Name
 	f.pairedBefore = func(context.Context) error {
 		f.live.Custody.Spec.Worker.Name = "changed after first issue"
@@ -2055,7 +2055,7 @@ func TestManagedPrimaryPublicationUncertainty(t *testing.T) {
 			f := newManagedFixture(t, "noop")
 			change := f.intent(t, browserID, nil, nil)
 			var requestID string
-			f.withPreflight(t, func(_ context.Context, _ Scope, _ Origin, id string) error {
+			f.withPreflight(t, func(_ context.Context, _ Scope, _ Origin, id string, _ *inputdelivery.ManagedStore) error {
 				if requestID != "" {
 					t.Fatal("retained recovery repeated the fresh claim check")
 				}
@@ -2212,7 +2212,7 @@ func TestManagedPrimaryProvisionedSelectionStore(t *testing.T) {
 					}
 					switch hooks {
 					case "preflight":
-						a.Preflight = func(context.Context, Scope, Origin, string) error { return nil }
+						a.Preflight = func(context.Context, Scope, Origin, string, *inputdelivery.ManagedStore) error { return nil }
 					case "dispatch":
 						a.AdmitDispatch = func(ctx context.Context) (Admission, error) {
 							return admit(ctx, id, access)
@@ -2240,7 +2240,7 @@ func TestManagedPrimaryProvisionedSelectionStore(t *testing.T) {
 		if err := os.Remove(f.observations); err != nil {
 			t.Fatal(err)
 		}
-		f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+		f.withPreflight(t, func(context.Context, Scope, Origin, string, *inputdelivery.ManagedStore) error { return nil })
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		closedBeforeRelease := false
@@ -2303,7 +2303,18 @@ func TestManagedPrimaryProvisionedSelectionStore(t *testing.T) {
 		f := newSelectableManagedFixture(t, "noop", "select")
 		f.useProvisionedSelectionStore(t)
 		second, model := addSecondProvider(f)
-		f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+		preflights := 0
+		f.withPreflight(t, func(ctx context.Context, _ Scope, _ Origin, _ string, store *inputdelivery.ManagedStore) error {
+			preflights++
+			if store == nil {
+				return errors.New("v2 preflight did not borrow its admitted store")
+			}
+			pending, err := store.SelectionPending(ctx)
+			if err != nil || pending {
+				return errors.Join(errEvidence, err)
+			}
+			return nil
+		})
 
 		state, err := f.ReadWorkerProvider(t.Context(), f.id)
 		if err != nil {
@@ -2348,13 +2359,16 @@ func TestManagedPrimaryProvisionedSelectionStore(t *testing.T) {
 		if _, err := os.Stat(f.Store.RetainedDirectory(f.scope.Session.Workspace)); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("managed selection created legacy namespace: %v", err)
 		}
+		if preflights != 2 {
+			t.Fatalf("fresh v2 preflight calls = %d, want 2", preflights)
+		}
 	})
 
 	t.Run("SQL nonwinner recovers exact issue without redispatch", func(t *testing.T) {
 		f := newSelectableManagedFixture(t, "noop", "select")
 		f.useProvisionedSelectionStore(t)
 		change := f.intent(t, browserID, nil, nil)
-		f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+		f.withPreflight(t, func(context.Context, Scope, Origin, string, *inputdelivery.ManagedStore) error { return nil })
 		f.Store.reserveManaged = func(ctx context.Context, store *inputdelivery.ManagedStore,
 			record inputdelivery.ManagedSelectionRecord, validate inputdelivery.ManagedSelectionValidator,
 		) (bool, error) {
@@ -2376,7 +2390,7 @@ func TestManagedPrimaryProvisionedSelectionStore(t *testing.T) {
 		f := newSelectableManagedFixture(t, "noop", "select")
 		f.useProvisionedSelectionStore(t)
 		change := f.intent(t, browserID, nil, nil)
-		f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+		f.withPreflight(t, func(context.Context, Scope, Origin, string, *inputdelivery.ManagedStore) error { return nil })
 		wrapped := fmt.Errorf("SQL acknowledgement: %w", os.ErrExist)
 		f.Store.reserveManaged = func(ctx context.Context, store *inputdelivery.ManagedStore,
 			record inputdelivery.ManagedSelectionRecord, validate inputdelivery.ManagedSelectionValidator,
@@ -2406,7 +2420,7 @@ func TestManagedPrimaryProvisionedSelectionStore(t *testing.T) {
 	t.Run("lost reserve acknowledgement permits only original passive recovery", func(t *testing.T) {
 		f := newSelectableManagedFixture(t, "noop", "select")
 		f.useProvisionedSelectionStore(t)
-		f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+		f.withPreflight(t, func(context.Context, Scope, Origin, string, *inputdelivery.ManagedStore) error { return nil })
 		lost := errors.New("lost reserve acknowledgement")
 		f.Store.reserveManaged = func(ctx context.Context, store *inputdelivery.ManagedStore,
 			record inputdelivery.ManagedSelectionRecord, validate inputdelivery.ManagedSelectionValidator,
@@ -2448,7 +2462,7 @@ func TestManagedPrimaryProvisionedSelectionStore(t *testing.T) {
 		f := newSelectableManagedFixture(t, "noop", "select")
 		f.useProvisionedSelectionStore(t)
 		change := f.intent(t, browserID, nil, nil)
-		f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+		f.withPreflight(t, func(context.Context, Scope, Origin, string, *inputdelivery.ManagedStore) error { return nil })
 		lost := errors.New("selection close failed")
 		closeCalls := 0
 		f.Store.closeManaged = func(ctx context.Context, store *inputdelivery.ManagedStore) error {
@@ -2477,7 +2491,7 @@ func TestManagedPrimaryProvisionedSelectionStore(t *testing.T) {
 		f := newSelectableManagedFixture(t, "noop", "select")
 		f.useProvisionedSelectionStore(t)
 		change := f.intent(t, browserID, nil, nil)
-		f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+		f.withPreflight(t, func(context.Context, Scope, Origin, string, *inputdelivery.ManagedStore) error { return nil })
 		lost := errors.New("lost terminal acknowledgement")
 		finishCalls := 0
 		f.Store.finishManaged = func(ctx context.Context, store *inputdelivery.ManagedStore,
@@ -2506,7 +2520,7 @@ func TestManagedPrimaryProvisionedSelectionStore(t *testing.T) {
 		f := newSelectableManagedFixture(t, "noop", "select")
 		f.useProvisionedSelectionStore(t)
 		change := f.intent(t, browserID, nil, nil)
-		f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+		f.withPreflight(t, func(context.Context, Scope, Origin, string, *inputdelivery.ManagedStore) error { return nil })
 		lost := errors.New("terminal save failed")
 		f.Store.finishManaged = func(context.Context, *inputdelivery.ManagedStore,
 			inputdelivery.ManagedSelectionRecord, []byte, inputdelivery.ManagedSelectionValidator,
@@ -2529,7 +2543,7 @@ func TestManagedPrimaryProvisionedSelectionStore(t *testing.T) {
 		f := newSelectableManagedFixture(t, "noop", "select")
 		f.useProvisionedSelectionStore(t)
 		change := f.intent(t, browserID, nil, nil)
-		f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+		f.withPreflight(t, func(context.Context, Scope, Origin, string, *inputdelivery.ManagedStore) error { return nil })
 		closeCalls := 0
 		f.Store.closeManaged = func(ctx context.Context, store *inputdelivery.ManagedStore) error {
 			closeCalls++
@@ -2556,7 +2570,7 @@ func TestManagedPrimaryProvisionedSelectionStore(t *testing.T) {
 		f := newSelectableManagedFixture(t, "noop", "select")
 		f.useProvisionedSelectionStore(t)
 		change := f.intent(t, browserID, nil, nil)
-		f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+		f.withPreflight(t, func(context.Context, Scope, Origin, string, *inputdelivery.ManagedStore) error { return nil })
 		f.Store.Managed.WorkspaceName = "wrong-managed-primary"
 		got, err := f.ChangeWorkerProvider(t.Context(), f.id, change)
 		_, statErr := os.Stat(f.events)
@@ -2571,7 +2585,7 @@ func TestManagedPrimaryProvisionedSelectionStore(t *testing.T) {
 	t.Run("foreign scope remains not found for reads and conflicting for change", func(t *testing.T) {
 		f := newSelectableManagedFixture(t, "noop", "select")
 		f.useProvisionedSelectionStore(t)
-		f.withPreflight(t, func(context.Context, Scope, Origin, string) error { return nil })
+		f.withPreflight(t, func(context.Context, Scope, Origin, string, *inputdelivery.ManagedStore) error { return nil })
 		change := f.intent(t, browserID, nil, nil)
 		if got, err := f.ChangeWorkerProvider(t.Context(), f.id, change); err != nil || got.State != "completed" {
 			t.Fatalf("original selection = %+v, %v", got, err)

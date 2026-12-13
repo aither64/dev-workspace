@@ -77,7 +77,8 @@ func TestSnajpagentReciprocalNewClaim(t *testing.T) {
 	for _, mode := range []string{"exact-miss", "changed-receipt", "changed-spec", "changed-package",
 		"changed-owner", "changed-binding", "ready-binding", "already-proved", "missing-commitment", "changed-commitment",
 		"changed-issuance", "canceled", "orphan-stop", "provider-one", "provider-many", "unavailable-directory",
-		"missing-store", "closed-store", "live-collision", "retired-collision", "other-instance", "one-row", "many-rows"} {
+		"missing-store", "closed-store", "live-collision", "retired-collision", "other-instance", "one-row", "many-rows",
+		"v2-exact-miss", "v2-pending-other-slug", "v2-terminal-claim", "v2-terminal-many", "v2-mixed-file", "v2-wrong-scope"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := t.Context()
 			s, prepared, receipt, spec := snajpagentCompositionFixture(t)
@@ -119,15 +120,32 @@ func TestSnajpagentReciprocalNewClaim(t *testing.T) {
 			root, workspace := s.config.UserStateRoot, s.config.Workspace
 			path := inputdelivery.ManagedPath(root, workspace)
 			var store *inputdelivery.ManagedStore
+			guard := snajpagentDeliveryStore{}
 			probes := 0
 			if mode != "missing-store" {
-				store, err = inputdelivery.CreateManaged(ctx, root, workspace, func(ctx context.Context, run func() error) error {
+				gate := func(ctx context.Context, run func() error) error {
 					probes++
 					if err := ctx.Err(); err != nil {
 						return err
 					}
 					return run()
-				})
+				}
+				if strings.HasPrefix(mode, "v2-") {
+					scope := inputdelivery.ManagedProvisionScope{
+						WorkspaceName: s.config.WorkspaceName, Workspace: workspace, StoreVersion: 2,
+					}
+					store, err = inputdelivery.ProvisionManaged(ctx, root, scope, gate,
+						func(ctx context.Context, got inputdelivery.ManagedProvisionScope) error {
+							if got != scope {
+								return sessionlaunch.ErrHeld
+							}
+							return ctx.Err()
+						})
+					guard = snajpagentDeliveryStore{managed: store, scope: scope}
+				} else {
+					store, err = inputdelivery.CreateManaged(ctx, root, workspace, gate)
+					guard = snajpagentDeliveryStore{managed: store}
+				}
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -143,6 +161,35 @@ func TestSnajpagentReciprocalNewClaim(t *testing.T) {
 			switch mode {
 			case "exact-miss":
 				want, wantProbes = nil, 1
+			case "v2-exact-miss":
+				want, wantProbes = nil, 2
+			case "v2-pending-other-slug":
+				other := ref.Conversation
+				other.Session.Slug = "2026-12-11-other-primary"
+				seedSnajpagentSelection(t, ctx, store, other, ref.Owner,
+					"21111111-1111-4111-8111-111111111111", strings.Repeat("8", 32), false)
+				want, wantProbes = errSnajpagentDeliveryClaimCollision, 1
+			case "v2-terminal-claim":
+				seedSnajpagentSelection(t, ctx, store, ref.Conversation, ref.Owner,
+					"31111111-1111-4111-8111-111111111111", ref.OperationID, true)
+				want, wantProbes = errSnajpagentDeliveryClaimCollision, 2
+			case "v2-terminal-many":
+				for i := 0; i < 40; i++ {
+					seedSnajpagentSelection(t, ctx, store, ref.Conversation, ref.Owner,
+						fmt.Sprintf("41111111-1111-4111-8111-%012x", i+1), fmt.Sprintf("%032x", i+100), true)
+				}
+				want, wantProbes = nil, 2
+			case "v2-mixed-file":
+				if err := os.MkdirAll((primaryselection.Store{Root: root}).RetainedDirectory(workspace), 0700); err != nil {
+					t.Fatal(err)
+				}
+				entry := filepath.Join((primaryselection.Store{Root: root}).RetainedDirectory(workspace), "legacy.json")
+				if err := os.WriteFile(entry, nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+				watched = append(watched, entry)
+			case "v2-wrong-scope":
+				guard.scope.WorkspaceName = "wrong-workspace"
 			case "changed-receipt":
 				receipt.ReceiptID = strings.Repeat("d", 64)
 			case "changed-spec":
@@ -243,7 +290,7 @@ func TestSnajpagentReciprocalNewClaim(t *testing.T) {
 			db, wal := readStore(path), readStore(path+"-wal")
 			before := probes
 			check := func() {
-				if err := s.preflightSnajpagentNew(ctx, transition, store, receipt, spec, progress, issuance); !errors.Is(err, want) {
+				if err := s.preflightSnajpagentNew(ctx, transition, guard, receipt, spec, progress, issuance); !errors.Is(err, want) {
 					t.Errorf("fresh New preflight = %v, want %v", err, want)
 				}
 			}
@@ -383,7 +430,7 @@ func TestSnajpagentReciprocalStopClaim(t *testing.T) {
 				claim := func() {
 					lead, err := f.reciprocalLead(ctx)
 					if err == nil {
-						err = f.server.preflightSnajpagentStop(ctx, transition, store, lead, target, pauseID, cancelID)
+						err = f.server.preflightSnajpagentStop(ctx, transition, snajpagentDeliveryStore{managed: store}, lead, target, pauseID, cancelID)
 					}
 					if !errors.Is(err, want) {
 						t.Errorf("fresh preflight = %v, want %v", err, want)
@@ -416,125 +463,391 @@ func TestSnajpagentReciprocalStopClaim(t *testing.T) {
 	}
 }
 
-func TestSnajpagentReciprocalStopAndDirectPublication(t *testing.T) {
-	for _, stopFirst := range []bool{false, true} {
-		t.Run(fmt.Sprint("stop-first=", stopFirst), func(t *testing.T) {
+func TestSnajpagentReciprocalV2StopClaims(t *testing.T) {
+	for _, name := range []string{"clear-one", "clear-many", "pending-other-slug", "pause-selection", "cancel-selection", "pause-retired"} {
+		t.Run(name, func(t *testing.T) {
 			f := newDeliveryClaimFixture(t, true)
 			ctx := t.Context()
-			target := f.reciprocalStopTarget()
-			err := f.withManagedStore(ctx, true, func(transition *os.File, store *inputdelivery.ManagedStore) error {
-				firstLocked, secondStarted := make(chan struct{}), make(chan struct{})
-				share := func() {
-					close(firstLocked)
-					<-secondStarted
-				}
-				control := 0
-				coordinator := stop.Coordinator{
-					Store: stop.Store{Root: f.server.config.UserStateRoot},
-					Lock:  f.reciprocalStopLock,
-					Admit: func(ctx context.Context, got stop.Target) error {
-						if got != target {
-							return stop.ErrConflict
-						}
-						return f.server.requireRegisteredWorkspace(ctx, transition)
-					},
-					Preflight: func(ctx context.Context, got stop.Target, pauseID, cancelID string) error {
-						if stopFirst {
-							probe := f.lockFixture(false)
-							probe.ProbeProvider = true
-							if output, err := probe.command(t).CombinedOutput(); err != nil {
-								return fmt.Errorf("second-slug provider probe: %w\n%s", err, output)
-							}
-							share()
-						}
-						lead, err := f.reciprocalLead(ctx)
-						if err != nil {
-							return err
-						}
-						return f.server.preflightSnajpagentStop(ctx, transition, store, lead, got, pauseID, cancelID)
-					},
-					Observe: func(context.Context, stop.Target) (sessionview.State, error) {
-						return sessionview.State{Sequence: 4, End: 128, SHA256: planDigest("stop observation"),
-							ActiveGoals: sessionview.ActiveGoals{Owner: sessionview.Identity{
-								SessionID: target.Owner.SessionID, InstanceID: target.Owner.InstanceID,
-							}}}, nil
-					},
-					Acquire: func(context.Context, stop.Target) (stop.Lease, error) {
-						control++
-						return nil, stop.ErrHeld
-					},
-					LookupPause: func(context.Context, stop.Target, sessionview.GoalPauseRequest) (sessionview.GoalPauseReceipt, error) {
-						return sessionview.GoalPauseReceipt{}, stop.ErrHeld
-					},
-					LookupCancel: func(context.Context, stop.Target, sessionview.TurnRequest) (sessionview.TurnReceipt, error) {
-						return sessionview.TurnReceipt{}, stop.ErrHeld
-					},
-					VerifyChain: func(context.Context, stop.Target, stop.Bound, stop.Bound) error { return nil },
-					ReadTerminal: func(context.Context, stop.Target, string, stop.Bound) (stop.Terminal, error) {
-						return stop.Terminal{}, stop.ErrHeld
-					},
-				}
-				reservation := managedLeadReservation(f.claim)
-				runDirect := func() error {
-					if _, err := store.Load(ctx, reservation.Key); !errors.Is(err, inputdelivery.ErrNotFound) {
-						return fmt.Errorf("direct attempt is not fresh: %v", err)
-					}
-					return f.server.withSnajpagentDeliveryClaim(ctx, transition, f.claim, f.admit, func(proved snajpagentDeliveryClaim) error {
-						if !stopFirst {
-							share()
-						}
-						won, err := store.CAS(ctx, nil, reservation, managedLeadAdmission(proved, reservation))
-						if err == nil && !won {
-							return errors.New("fresh direct reservation did not publish")
-						}
-						return err
+			probes := 0
+			err := f.withProvisionedManagedStore(ctx, unix.LOCK_SH, true, &probes,
+				func(transition *os.File, guarded snajpagentDeliveryStore) error {
+					release, err := f.reciprocalStopLock(ctx, agentbackend.ConversationRef{
+						Session: f.claim.Recipient.Session, Backend: f.claim.Recipient.Backend,
+						Member: "lead", Incarnation: f.claim.Recipient.Incarnation,
 					})
-				}
-				stopResult := make(chan error, 1)
-				directResult := make(chan error, 1)
-				runStop := func() {
-					_, err := coordinator.Stop(ctx, target)
-					stopResult <- err
-				}
-				if stopFirst {
-					go runStop()
-					select {
-					case <-firstLocked:
-					case err := <-stopResult:
-						return fmt.Errorf("Stop did not reach preflight: %v", err)
+					if err != nil {
+						return err
 					}
-					go func() { close(secondStarted); directResult <- runDirect() }()
-				} else {
-					go func() { directResult <- runDirect() }()
-					select {
-					case <-firstLocked:
-					case err := <-directResult:
-						return fmt.Errorf("direct did not reach publication: %v", err)
+					defer release()
+					lead, err := f.reciprocalLead(ctx)
+					if err != nil {
+						return err
 					}
-					go func() { close(secondStarted); runStop() }()
-				}
-				stopErr, directErr := <-stopResult, <-directResult
-				if !errors.Is(stopErr, stop.ErrHeld) || control != 1 {
-					return fmt.Errorf("Stop failed to retain its hold at the fixture controller: %v, controls %d", stopErr, control)
-				}
-				saved, err := coordinator.Store.Load(target.Execution.Conversation)
-				if err != nil || saved.Target != target || saved.PauseID == saved.CancelID {
-					return fmt.Errorf("original Stop intent: %+v, %v", saved, err)
-				}
-				_, found := store.Load(ctx, reservation.Key)
-				if stopFirst {
-					if !errors.Is(directErr, sessionlaunch.ErrHeld) || !errors.Is(found, inputdelivery.ErrNotFound) {
-						return fmt.Errorf("direct escaped the retained Stop fence: %v, %v", directErr, found)
+					target := f.reciprocalStopTarget()
+					pauseID, cancelID := strings.Repeat("4", 32), strings.Repeat("5", 32)
+					want, wantProbes := error(nil), 3
+					switch name {
+					case "clear-many":
+						for i := 0; i < 40; i++ {
+							seedSnajpagentSelection(t, ctx, guarded.managed, f.claim.Recipient, f.claim.Owner,
+								fmt.Sprintf("51111111-1111-4111-8111-%012x", i+1), fmt.Sprintf("%032x", i+100), true)
+						}
+					case "pending-other-slug":
+						other := f.claim.Recipient
+						other.Session.Slug = "2026-12-11-other-primary"
+						seedSnajpagentSelection(t, ctx, guarded.managed, other, f.claim.Owner,
+							"61111111-1111-4111-8111-111111111111", strings.Repeat("c", 32), false)
+						want, wantProbes = errSnajpagentDeliveryClaimCollision, 1
+					case "pause-selection", "cancel-selection":
+						requestID := pauseID
+						if name == "cancel-selection" {
+							requestID = cancelID
+						}
+						seedSnajpagentSelection(t, ctx, guarded.managed, f.claim.Recipient, f.claim.Owner,
+							"71111111-1111-4111-8111-111111111111", requestID, true)
+						want = errSnajpagentDeliveryClaimCollision
+						if name == "pause-selection" {
+							wantProbes = 2
+						}
+					case "pause-retired":
+						claim := f.claim
+						claim.RequestID = pauseID
+						row := managedLeadReservation(claim)
+						if won, err := guarded.managed.CAS(ctx, nil, row, managedLeadAdmission(claim, row)); err != nil || !won {
+							return fmt.Errorf("reserve Stop collision: %t, %v", won, err)
+						}
+						retired := row
+						retired.Retired = true
+						if won, err := guarded.managed.CAS(ctx, &row, retired, managedLeadAdmission(claim, retired)); err != nil || !won {
+							return fmt.Errorf("retire Stop collision: %t, %v", won, err)
+						}
+						want, wantProbes = errSnajpagentDeliveryClaimCollision, 2
 					}
-				} else if directErr != nil || found != nil {
-					return fmt.Errorf("the disjoint direct tuple was not retained: %v, %v", directErr, found)
-				}
-				return nil
-			})
+					before := probes
+					err = f.server.preflightSnajpagentStop(ctx, transition, guarded, lead, target, pauseID, cancelID)
+					if !errors.Is(err, want) || probes-before != wantProbes {
+						return fmt.Errorf("v2 Stop %s = %v probes=%d, want %v/%d", name, err, probes-before, want, wantProbes)
+					}
+					return nil
+				})
 			if err != nil {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestSnajpagentReciprocalRejectsUnboundManagedStore(t *testing.T) {
+	for _, name := range []string{"v2-labeled-empty", "v2-labeled-zero", "v2-labeled-one", "foreign-workspace", "foreign-root"} {
+		t.Run(name, func(t *testing.T) {
+			f := newDeliveryClaimFixture(t, true)
+			ctx := t.Context()
+			probes := 0
+			err := f.withProvisionedManagedStore(ctx, unix.LOCK_SH, true, &probes,
+				func(transition *os.File, expected snajpagentDeliveryStore) (err error) {
+					release, err := f.reciprocalStopLock(ctx, agentbackend.ConversationRef{
+						Session: f.claim.Recipient.Session, Backend: f.claim.Recipient.Backend,
+						Member: "lead", Incarnation: f.claim.Recipient.Incarnation,
+					})
+					if err != nil {
+						return err
+					}
+					defer release()
+					lead, err := f.reciprocalLead(ctx)
+					if err != nil {
+						return err
+					}
+					seedSnajpagentSelection(t, ctx, expected.managed, f.claim.Recipient, f.claim.Owner,
+						"91111111-1111-4111-8111-111111111111", strings.Repeat("9", 32), false)
+
+					guarded := expected
+					foreignProbes := 0
+					var foreign *inputdelivery.ManagedStore
+					switch name {
+					case "v2-labeled-empty":
+						guarded.scope = inputdelivery.ManagedProvisionScope{}
+					case "v2-labeled-zero":
+						guarded.scope.StoreVersion = 0
+					case "v2-labeled-one":
+						guarded.scope.StoreVersion = 1
+					case "foreign-workspace", "foreign-root":
+						root := f.server.config.UserStateRoot
+						scope := expected.scope
+						if name == "foreign-workspace" {
+							scope.WorkspaceName = "foreign-workspace"
+							scope.Workspace = filepath.Join(f.server.config.Workspace, "foreign-workspace")
+						} else {
+							root = t.TempDir()
+						}
+						if err := os.MkdirAll(filepath.Dir(inputdelivery.ManagedProvisionPath(root, scope.Workspace)), 0o700); err != nil {
+							return err
+						}
+						gate := func(_ context.Context, run func() error) error {
+							foreignProbes++
+							return run()
+						}
+						foreign, err = inputdelivery.ProvisionManaged(ctx, root, scope, gate,
+							func(ctx context.Context, got inputdelivery.ManagedProvisionScope) error {
+								if got != scope {
+									return sessionlaunch.ErrHeld
+								}
+								return ctx.Err()
+							})
+						if err != nil {
+							return err
+						}
+						defer func() { err = errors.Join(err, foreign.Close(context.WithoutCancel(ctx))) }()
+						guarded.managed = foreign
+						// The supplied label falsely describes this handle as the
+						// server's expected workspace and root.
+						guarded.scope = expected.scope
+					}
+
+					before, foreignBefore := probes, foreignProbes
+					target := f.reciprocalStopTarget()
+					err = f.server.preflightSnajpagentStop(ctx, transition, guarded, lead, target,
+						strings.Repeat("4", 32), strings.Repeat("5", 32))
+					if !errors.Is(err, sessionlaunch.ErrHeld) {
+						return fmt.Errorf("unbound %s store admitted fresh Stop: %v", name, err)
+					}
+					if probes != before || foreignProbes != foreignBefore {
+						return fmt.Errorf("unbound %s store reached SQL: expected=%d foreign=%d",
+							name, probes-before, foreignProbes-foreignBefore)
+					}
+					stopDir, err := (stop.Store{Root: f.server.config.UserStateRoot}).RetainedDirectory(target.Execution.Conversation)
+					if err != nil {
+						return err
+					}
+					if _, err := os.Lstat(stopDir); !errors.Is(err, os.ErrNotExist) {
+						return fmt.Errorf("unbound %s store published Stop state: %v", name, err)
+					}
+					return nil
+				})
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestSnajpagentReciprocalRejectsMislabeledV1Store(t *testing.T) {
+	for _, name := range []string{"provisioned-v1-as-v2", "raw-v1-as-provisioned", "wrong-provisioned-name"} {
+		t.Run(name, func(t *testing.T) {
+			f := newDeliveryClaimFixture(t, true)
+			ctx := t.Context()
+			transition, release, err := f.server.acquireTransitionContext(ctx, unix.LOCK_SH)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer release()
+			locked, err := f.reciprocalStopLock(ctx, agentbackend.ConversationRef{
+				Session: f.claim.Recipient.Session, Backend: f.claim.Recipient.Backend,
+				Member: "lead", Incarnation: f.claim.Recipient.Incarnation,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer locked()
+			lead, err := f.reciprocalLead(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			probes := 0
+			gate := func(_ context.Context, run func() error) error {
+				probes++
+				return run()
+			}
+			config := f.server.config
+			expected := inputdelivery.ManagedProvisionScope{
+				WorkspaceName: config.WorkspaceName, Workspace: config.Workspace, StoreVersion: 1,
+			}
+			actual := expected
+			var store *inputdelivery.ManagedStore
+			switch name {
+			case "provisioned-v1-as-v2":
+				store, err = inputdelivery.ProvisionManaged(ctx, config.UserStateRoot, actual, gate,
+					func(ctx context.Context, got inputdelivery.ManagedProvisionScope) error {
+						if got != actual {
+							return sessionlaunch.ErrHeld
+						}
+						return ctx.Err()
+					})
+				expected.StoreVersion = 2
+			case "raw-v1-as-provisioned":
+				if err := os.MkdirAll(filepath.Dir(inputdelivery.ManagedPath(config.UserStateRoot, config.Workspace)), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				store, err = inputdelivery.CreateManaged(ctx, config.UserStateRoot, config.Workspace, gate)
+			case "wrong-provisioned-name":
+				actual.WorkspaceName = "wrong-workspace-name"
+				actual.StoreVersion, expected.StoreVersion = 2, 2
+				store, err = inputdelivery.ProvisionManaged(ctx, config.UserStateRoot, actual, gate,
+					func(ctx context.Context, got inputdelivery.ManagedProvisionScope) error {
+						if got != actual {
+							return sessionlaunch.ErrHeld
+						}
+						return ctx.Err()
+					})
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := store.Close(context.WithoutCancel(ctx)); err != nil {
+					t.Error(err)
+				}
+			}()
+
+			before := probes
+			target := f.reciprocalStopTarget()
+			err = f.server.preflightSnajpagentStop(ctx, transition,
+				snajpagentDeliveryStore{managed: store, scope: expected}, lead, target,
+				strings.Repeat("4", 32), strings.Repeat("5", 32))
+			if !errors.Is(err, sessionlaunch.ErrHeld) || probes != before {
+				t.Fatalf("mislabeled %s store = %v probes=%d", name, err, probes-before)
+			}
+			stopDir, err := (stop.Store{Root: config.UserStateRoot}).RetainedDirectory(target.Execution.Conversation)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Lstat(stopDir); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("mislabeled %s store published Stop state: %v", name, err)
+			}
+		})
+	}
+}
+
+func TestSnajpagentReciprocalStopAndDirectPublication(t *testing.T) {
+	for _, v2 := range []bool{false, true} {
+		for _, stopFirst := range []bool{false, true} {
+			t.Run(fmt.Sprintf("v2=%t/stop-first=%t", v2, stopFirst), func(t *testing.T) {
+				f := newDeliveryClaimFixture(t, true)
+				ctx := t.Context()
+				target := f.reciprocalStopTarget()
+				run := func(transition *os.File, guarded snajpagentDeliveryStore) error {
+					store := guarded.managed
+					firstLocked, secondStarted := make(chan struct{}), make(chan struct{})
+					share := func() {
+						close(firstLocked)
+						<-secondStarted
+					}
+					control := 0
+					coordinator := stop.Coordinator{
+						Store: stop.Store{Root: f.server.config.UserStateRoot},
+						Lock:  f.reciprocalStopLock,
+						Admit: func(ctx context.Context, got stop.Target) error {
+							if got != target {
+								return stop.ErrConflict
+							}
+							return f.server.requireRegisteredWorkspace(ctx, transition)
+						},
+						Preflight: func(ctx context.Context, got stop.Target, pauseID, cancelID string) error {
+							if stopFirst {
+								probe := f.lockFixture(false)
+								probe.ProbeProvider = true
+								if output, err := probe.command(t).CombinedOutput(); err != nil {
+									return fmt.Errorf("second-slug provider probe: %w\n%s", err, output)
+								}
+								share()
+							}
+							lead, err := f.reciprocalLead(ctx)
+							if err != nil {
+								return err
+							}
+							return f.server.preflightSnajpagentStop(ctx, transition, guarded, lead, got, pauseID, cancelID)
+						},
+						Observe: func(context.Context, stop.Target) (sessionview.State, error) {
+							return sessionview.State{Sequence: 4, End: 128, SHA256: planDigest("stop observation"),
+								ActiveGoals: sessionview.ActiveGoals{Owner: sessionview.Identity{
+									SessionID: target.Owner.SessionID, InstanceID: target.Owner.InstanceID,
+								}}}, nil
+						},
+						Acquire: func(context.Context, stop.Target) (stop.Lease, error) {
+							control++
+							return nil, stop.ErrHeld
+						},
+						LookupPause: func(context.Context, stop.Target, sessionview.GoalPauseRequest) (sessionview.GoalPauseReceipt, error) {
+							return sessionview.GoalPauseReceipt{}, stop.ErrHeld
+						},
+						LookupCancel: func(context.Context, stop.Target, sessionview.TurnRequest) (sessionview.TurnReceipt, error) {
+							return sessionview.TurnReceipt{}, stop.ErrHeld
+						},
+						VerifyChain: func(context.Context, stop.Target, stop.Bound, stop.Bound) error { return nil },
+						ReadTerminal: func(context.Context, stop.Target, string, stop.Bound) (stop.Terminal, error) {
+							return stop.Terminal{}, stop.ErrHeld
+						},
+					}
+					reservation := managedLeadReservation(f.claim)
+					runDirect := func() error {
+						if _, err := store.Load(ctx, reservation.Key); !errors.Is(err, inputdelivery.ErrNotFound) {
+							return fmt.Errorf("direct attempt is not fresh: %v", err)
+						}
+						return f.server.withSnajpagentDeliveryClaim(ctx, transition, guarded, f.claim, f.admit, nil, func(proved snajpagentDeliveryClaim) error {
+							if !stopFirst {
+								share()
+							}
+							won, err := store.CAS(ctx, nil, reservation, managedLeadAdmission(proved, reservation))
+							if err == nil && !won {
+								return errors.New("fresh direct reservation did not publish")
+							}
+							return err
+						})
+					}
+					stopResult := make(chan error, 1)
+					directResult := make(chan error, 1)
+					runStop := func() {
+						_, err := coordinator.Stop(ctx, target)
+						stopResult <- err
+					}
+					if stopFirst {
+						go runStop()
+						select {
+						case <-firstLocked:
+						case err := <-stopResult:
+							return fmt.Errorf("Stop did not reach preflight: %v", err)
+						}
+						go func() { close(secondStarted); directResult <- runDirect() }()
+					} else {
+						go func() { directResult <- runDirect() }()
+						select {
+						case <-firstLocked:
+						case err := <-directResult:
+							return fmt.Errorf("direct did not reach publication: %v", err)
+						}
+						go func() { close(secondStarted); runStop() }()
+					}
+					stopErr, directErr := <-stopResult, <-directResult
+					if !errors.Is(stopErr, stop.ErrHeld) || control != 1 {
+						return fmt.Errorf("Stop failed to retain its hold at the fixture controller: %v, controls %d", stopErr, control)
+					}
+					saved, err := coordinator.Store.Load(target.Execution.Conversation)
+					if err != nil || saved.Target != target || saved.PauseID == saved.CancelID {
+						return fmt.Errorf("original Stop intent: %+v, %v", saved, err)
+					}
+					_, found := store.Load(ctx, reservation.Key)
+					if stopFirst {
+						if !errors.Is(directErr, sessionlaunch.ErrHeld) || !errors.Is(found, inputdelivery.ErrNotFound) {
+							return fmt.Errorf("direct escaped the retained Stop fence: %v, %v", directErr, found)
+						}
+					} else if directErr != nil || found != nil {
+						return fmt.Errorf("the disjoint direct tuple was not retained: %v, %v", directErr, found)
+					}
+					return nil
+				}
+				var err error
+				if v2 {
+					err = f.withProvisionedManagedStore(ctx, unix.LOCK_SH, true, nil, run)
+				} else {
+					err = f.withManagedStore(ctx, true, func(transition *os.File, store *inputdelivery.ManagedStore) error {
+						return run(transition, snajpagentDeliveryStore{managed: store})
+					})
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+			})
+		}
 	}
 }
 
@@ -574,7 +887,7 @@ func TestSnajpagentReciprocalProviderClaim(t *testing.T) {
 		}
 		check := func(scope primaryselection.Scope, origin primaryselection.Origin, id string, want error) {
 			t.Helper()
-			if err := f.server.preflightSnajpagentProvider(ctx, transition, store, lead, scope, origin, id); !errors.Is(err, want) {
+			if err := f.server.preflightSnajpagentProvider(ctx, transition, snajpagentDeliveryStore{managed: store}, lead, scope, origin, id); !errors.Is(err, want) {
 				t.Fatalf("provider writer claim = %v, want %v", err, want)
 			}
 		}
@@ -595,6 +908,67 @@ func TestSnajpagentReciprocalProviderClaim(t *testing.T) {
 		}
 		return nil
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSnajpagentReciprocalV2ProviderClaim(t *testing.T) {
+	f := newDeliveryClaimFixture(t, true)
+	ctx := t.Context()
+	probes := 0
+	err := f.withProvisionedManagedStore(ctx, unix.LOCK_EX, true, &probes,
+		func(transition *os.File, guarded snajpagentDeliveryStore) error {
+			ref := f.claim.Recipient
+			runtime, err := session.LockRuntimeExclusiveContext(ctx, f.server.config.AuthorityDir, ref.Session.Slug)
+			if err != nil {
+				return err
+			}
+			defer runtime.Close()
+			lead, err := f.reciprocalLead(ctx)
+			if err != nil {
+				return err
+			}
+			receipt, raw, err := f.server.readSnajpagentCreationReceipt(ref.Session.Slug)
+			if err != nil {
+				return err
+			}
+			scope := primaryselection.Scope{
+				Session: ref.Session, ReceiptID: receipt.ReceiptID, ReceiptSHA256: planDigest(string(raw)),
+				DeletionEpoch: receipt.DeletionHistorySHA256, LeadIncarnation: ref.Incarnation,
+				NativeSessionID: ref.NativeID, BindingRevision: 3,
+			}
+			origin := primaryselection.Origin{
+				Package: lead.Spec.Descriptor.AppStorePath, Invocation: lead.Running.InvocationRef, MainPID: lead.Running.MainPID,
+				Supervisor: lead.Supervisor.WorkerHost(), Worker: lead.Worker, Owner: lead.Owner,
+			}
+			preflight := func(ctx context.Context, selected primaryselection.Scope, got primaryselection.Origin, id string,
+				store *inputdelivery.ManagedStore,
+			) error {
+				return f.server.preflightSnajpagentProvider(ctx, transition,
+					snajpagentDeliveryStore{managed: store, scope: guarded.scope}, lead, selected, got, id)
+			}
+			check := func(id string, want error, wantProbes int) error {
+				before := probes
+				err := preflight(ctx, scope, origin, id, guarded.managed)
+				if !errors.Is(err, want) || probes-before != wantProbes {
+					return fmt.Errorf("v2 Change preflight = %v probes=%d, want %v/%d", err, probes-before, want, wantProbes)
+				}
+				return nil
+			}
+			if err := check(f.claim.RequestID, nil, 2); err != nil {
+				return err
+			}
+			if err := preflight(ctx, scope, origin, f.claim.RequestID, nil); !errors.Is(err, sessionlaunch.ErrHeld) {
+				return fmt.Errorf("v2 Change preflight accepted a nil borrowed store: %v", err)
+			}
+			seedSnajpagentSelection(t, ctx, guarded.managed, ref, f.claim.Owner,
+				"81111111-1111-4111-8111-111111111111", strings.Repeat("9", 32), false)
+			if err := check(f.claim.RequestID, errSnajpagentDeliveryClaimCollision, 1); err != nil {
+				return err
+			}
+			return nil
+		})
 	if err != nil {
 		t.Fatal(err)
 	}

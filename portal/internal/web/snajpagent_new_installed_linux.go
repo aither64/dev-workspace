@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/aither64/codex-web/codex"
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
+	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"golang.org/x/sys/unix"
@@ -48,6 +50,36 @@ func projectSnajpagentProvider(catalog codexproviders.Catalog, gatewayID string,
 	}, nil
 }
 
+// Bind the prospective paired writer to the trusted workspace and selected
+// gateway. The handoff and worker recheck the declaration, read authority
+// and exact accepted receipt under their own exclusions.
+func (s *Server) bindInstalledPairedNew(runtime *snajpagentNewRuntime, installed *SnajpagentNewServices) {
+	scope := inputdelivery.ManagedProvisionScope{WorkspaceName: s.config.WorkspaceName, Workspace: s.config.Workspace}
+	root, gateway := s.config.UserStateRoot, installed.GatewayProvider
+	runtime.managedPolicy = func(ctx context.Context, receipt snajpagentCreationReceipt) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		request, input := receipt.Request, receipt.Request.InitialInput
+		text := strings.TrimSpace(input.Text)
+		if s.config.SnajpagentNew != installed || installed.GatewayTurns != GatewayTurnsWrite || installed.GatewayTextV1 ||
+			installed.GatewayProvider != gateway || request.HostProvider != gateway || gateway == "openai" ||
+			request.Profile != providerconfig.Gateway || request.AutomaticGoal || len(input.AttachmentIDs) != 0 ||
+			input.BrowserID != request.PreparationID || text == "" || strings.HasPrefix(text, "/") ||
+			input.WireSHA256 != planDigest(text) {
+			return sessionlaunch.ErrHeld
+		}
+		return receipt.validate(scope.WorkspaceName, scope.Workspace, request.Slug)
+	}
+	runtime.openProvisionedDelivery = func(ctx context.Context, gate inputdelivery.Gate) (snajpagentDeliveryStore, error) {
+		if err := ctx.Err(); err != nil {
+			return snajpagentDeliveryStore{}, err
+		}
+		store, err := inputdelivery.OpenProvisionedManaged(ctx, root, scope, gate)
+		return snajpagentDeliveryStore{managed: store, scope: scope}, err
+	}
+}
+
 // Keep the receipt and destination admission on the retained controller.
 // Only callers that proved an unissued attempt may bind action admission.
 func (s *Server) snajpagentActionController(retained *sessionlaunch.Controller, receipt snajpagentCreationReceipt, policy func(context.Context, snajpagentCreationReceipt) error) sessionlaunch.Controller {
@@ -77,6 +109,15 @@ func (s *Server) requireSnajpagentNewAction(ctx context.Context, receipt snajpag
 func (s *Server) checkSnajpagentNewActionPolicy(ctx context.Context, receipt snajpagentCreationReceipt, policy func(context.Context, snajpagentCreationReceipt) error, admit func(context.Context) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if installed := s.config.SnajpagentNew; installed != nil && installed.GatewayTurns != "" {
+		request := receipt.Request
+		if installed.GatewayTurns != GatewayTurnsWrite || installed.GatewayTextV1 || policy == nil ||
+			request.Profile != providerconfig.Gateway || request.HostProvider != installed.GatewayProvider ||
+			request.AutomaticGoal || len(request.InitialInput.AttachmentIDs) != 0 ||
+			(s.installedTeams != nil && s.installedTeams.Managed) {
+			return sessionlaunch.ErrHeld
+		}
 	}
 	if err := admit(ctx); err != nil {
 		return err
@@ -114,7 +155,15 @@ func (s *Server) installedSnajpagentSelection(request snajpagentNewRequest) (pro
 	}
 	web := s.config.snajpagentWebNew
 	countOff := web != nil && web.runtime.installedWeb
-	if countOff && (!installed.GatewayTextV1 || request.HostProvider != installed.GatewayProvider ||
+	if mode := installed.GatewayTurns; mode != "" {
+		if (mode != GatewayTurnsRead && mode != GatewayTurnsWrite) || installed.GatewayTextV1 {
+			return providerconfig.Config{}, sessionlaunch.ErrHeld
+		}
+		countOff = true
+	} else if countOff && !installed.GatewayTextV1 {
+		return providerconfig.Config{}, sessionlaunch.ErrHeld
+	}
+	if countOff && (request.HostProvider != installed.GatewayProvider ||
 		request.Profile != providerconfig.Gateway || request.AutomaticGoal) {
 		return providerconfig.Config{}, sessionlaunch.ErrHeld
 	}
@@ -189,14 +238,8 @@ func (s *Server) authorizeInstalledSnajpagentProvider(ctx context.Context, recei
 	if err := check(ctx); err != nil {
 		return providerconfig.Config{}, err
 	}
-	models, err := codexproviders.ReadModels(ctx, s.config.HostProfile, s.config.Workspace, s.config.WorkspaceName, request.HostProvider)
-	if err != nil {
-		return providerconfig.Config{}, errors.Join(sessionlaunch.ErrHeld, err)
-	}
-	if err := validateModelMembership(models, codex.ThreadSettings{
-		Model: request.Model, ReasoningEffort: request.Effort,
-	}, false); err != nil {
-		return providerconfig.Config{}, errors.Join(sessionlaunch.ErrHeld, err)
+	if err := s.readSnajpagentNewModelMembership(ctx, request); err != nil {
+		return providerconfig.Config{}, err
 	}
 	// Match a fresh catalog projection after the model query. This holds a
 	// withdrawn or changed source even if the old catalog returned a model.
@@ -217,4 +260,19 @@ func (s *Server) authorizeInstalledSnajpagentProvider(ctx context.Context, recei
 		return providerconfig.Config{}, err
 	}
 	return current, nil
+}
+
+// The caller freezes the exact provider selection under admission and
+// revalidates it after this bounded query.
+func (s *Server) readSnajpagentNewModelMembership(ctx context.Context, request snajpagentNewRequest) error {
+	models, err := codexproviders.ReadModels(ctx, s.config.HostProfile, s.config.Workspace, s.config.WorkspaceName, request.HostProvider)
+	if err != nil {
+		return errors.Join(sessionlaunch.ErrHeld, err)
+	}
+	if err := validateModelMembership(models, codex.ThreadSettings{
+		Model: request.Model, ReasoningEffort: request.Effort,
+	}, false); err != nil {
+		return errors.Join(sessionlaunch.ErrHeld, err)
+	}
+	return ctx.Err()
 }

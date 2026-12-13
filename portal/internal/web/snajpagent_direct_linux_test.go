@@ -3,10 +3,12 @@ package web
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"reflect"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -18,6 +20,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
+	"golang.org/x/sys/unix"
 )
 
 const directFixtureGeneration = 7
@@ -41,6 +44,85 @@ func (f snajpagentDirectFixture) key() inputdelivery.ManagedKey {
 	return managedLeadReservation(f.claim).Key
 }
 
+func (f snajpagentDirectFixture) provisionScope(version int) inputdelivery.ManagedProvisionScope {
+	config := f.server.config
+	return inputdelivery.ManagedProvisionScope{
+		WorkspaceName: config.WorkspaceName, Workspace: config.Workspace, StoreVersion: version,
+	}
+}
+
+// Direct tests use the real provisioned v1 pair. Independent claim/store
+// fixtures retain deliveryClaimFixture.withManagedStore and its raw v1 store.
+func (f snajpagentDirectFixture) withManagedStore(ctx context.Context, create bool,
+	run func(*os.File, *inputdelivery.ManagedStore) error,
+) (err error) {
+	transition, release, err := f.server.acquireTransitionContext(ctx, unix.LOCK_SH)
+	if err != nil {
+		return err
+	}
+	defer release()
+	gate := func(_ context.Context, call func() error) error { return call() }
+	scope := f.provisionScope(1)
+	var store *inputdelivery.ManagedStore
+	if create {
+		store, err = inputdelivery.ProvisionManaged(ctx, f.server.config.UserStateRoot, scope, gate,
+			func(ctx context.Context, got inputdelivery.ManagedProvisionScope) error {
+				if got != scope {
+					return sessionlaunch.ErrHeld
+				}
+				return ctx.Err()
+			})
+	} else {
+		store, err = inputdelivery.OpenProvisionedManaged(ctx, f.server.config.UserStateRoot, scope, gate)
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, store.Close(context.WithoutCancel(ctx))) }()
+	return run(transition, store)
+}
+
+func (f snajpagentDirectFixture) withProvisionedStore(t *testing.T,
+	run func(*os.File, inputdelivery.ManagedProvisionScope) error,
+) {
+	t.Helper()
+	ctx := t.Context()
+	transition, release, err := f.server.acquireTransitionContext(ctx, unix.LOCK_SH)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	config := f.server.config
+	scope := f.provisionScope(2)
+	gate := func(_ context.Context, call func() error) error { return call() }
+	store, err := inputdelivery.ProvisionManaged(ctx, config.UserStateRoot, scope, gate,
+		func(ctx context.Context, got inputdelivery.ManagedProvisionScope) error {
+			if got != scope {
+				return sessionlaunch.ErrHeld
+			}
+			return ctx.Err()
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(context.WithoutCancel(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(transition, scope); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (f snajpagentDirectFixture) openProvisioned(t *testing.T, scope inputdelivery.ManagedProvisionScope) *inputdelivery.ManagedStore {
+	t.Helper()
+	store, err := inputdelivery.OpenProvisionedManaged(t.Context(), f.server.config.UserStateRoot, scope,
+		func(_ context.Context, call func() error) error { return call() })
+	if err != nil {
+		t.Fatal(err)
+	}
+	return store
+}
+
 func (f snajpagentDirectFixture) connect(t *testing.T, transition *os.File,
 	run func(*initialInputWirePeer) error,
 ) (snajpagentDirectAccess, <-chan error) {
@@ -62,7 +144,7 @@ func (f snajpagentDirectFixture) connect(t *testing.T, transition *os.File,
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = client.Close() })
-	return snajpagentDirectAccess{Transition: transition, Owner: owner, Client: client, Read: f.admit,
+	return snajpagentDirectAccess{Transition: transition, Provision: f.provisionScope(1), Owner: owner, Client: client, Read: f.admit,
 		Recheck: func(ctx context.Context) error { return ctx.Err() }}, done
 }
 
@@ -122,7 +204,7 @@ func (f snajpagentDirectFixture) live(t *testing.T, transition *os.File, run fun
 		calls.done = done
 		return access.Client, access.Recheck, ctx.Err()
 	}
-	return snajpagentDirectAccess{Transition: transition, Owner: f.claim.Owner, Read: f.admit}, issue, calls
+	return snajpagentDirectAccess{Transition: transition, Provision: f.provisionScope(1), Owner: f.claim.Owner, Read: f.admit}, issue, calls
 }
 
 func (f snajpagentDirectFixture) bindWire(w *initialInputWirePeer) error {
@@ -251,6 +333,185 @@ func TestSnajpagentDirectStoresOnlyExactSettlement(t *testing.T) {
 			})
 			if err != nil {
 				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestSnajpagentDirectProvisionedV2ReciprocalGuard(t *testing.T) {
+	t.Run("fresh off-mode delivery", func(t *testing.T) {
+		f := newSnajpagentDirectFixture(t)
+		f.withProvisionedStore(t, func(transition *os.File, scope inputdelivery.ManagedProvisionScope) error {
+			access, issue, live := f.live(t, transition, func(w *initialInputWirePeer) error {
+				if err := f.allowSend(w); err != nil {
+					return err
+				}
+				if err := w.expect(f.submit()); err != nil {
+					return err
+				}
+				if err := w.reply(f.reply(sessionview.Committed, 5, "input_received")); err != nil {
+					return err
+				}
+				return w.closed()
+			})
+			access.Provision = scope
+			result, err := f.server.deliverSnajpagentDirect(t.Context(), f.intent, access, issue)
+			awaitInitialInputPeer(t, live.done)
+			if err != nil || result.Outcome != backend.Accepted || live.pins != 1 || live.connections != 1 || live.pinCloses != 1 {
+				return fmt.Errorf("v2 direct = %+v, %v live=%+v", result, err, live)
+			}
+			passive, done := f.connect(t, transition, func(w *initialInputWirePeer) error {
+				if err := w.expect(initialInputFrame{"type": "receipt", "id": f.claim.RequestID}); err != nil {
+					return err
+				}
+				if err := w.reply(f.reply(sessionview.Committed, 5, "input_received")); err != nil {
+					return err
+				}
+				return w.closed()
+			})
+			passive.Provision = scope
+			result, err = f.server.deliverSnajpagentDirect(t.Context(), f.intent, passive, nil)
+			_ = passive.Client.Close()
+			awaitInitialInputPeer(t, done)
+			if err != nil || result.Outcome != backend.Accepted {
+				return fmt.Errorf("v2 passive direct = %+v, %v", result, err)
+			}
+			return nil
+		})
+	})
+
+	t.Run("unresolved selection holds before native", func(t *testing.T) {
+		f := newSnajpagentDirectFixture(t)
+		f.withProvisionedStore(t, func(transition *os.File, scope inputdelivery.ManagedProvisionScope) error {
+			store := f.openProvisioned(t, scope)
+			seedSnajpagentSelection(t, t.Context(), store, f.claim.Recipient, f.claim.Owner,
+				"91111111-1111-4111-8111-111111111111", strings.Repeat("a", 32), false)
+			if err := store.Close(t.Context()); err != nil {
+				return err
+			}
+			access, issue, live := f.live(t, transition, (*initialInputWirePeer).closed)
+			access.Provision = scope
+			result, err := f.server.deliverSnajpagentDirect(t.Context(), f.intent, access, issue)
+			if !errors.Is(err, errSnajpagentDeliveryClaimCollision) || result.Outcome != backend.Unknown ||
+				live.pins != 0 || live.connections != 0 || live.observations != 0 {
+				return fmt.Errorf("pending selection reached direct native work: %+v, %v live=%+v", result, err, live)
+			}
+			return nil
+		})
+	})
+
+	t.Run("wrong version never falls back", func(t *testing.T) {
+		f := newSnajpagentDirectFixture(t)
+		f.withProvisionedStore(t, func(transition *os.File, scope inputdelivery.ManagedProvisionScope) error {
+			access, issue, live := f.live(t, transition, (*initialInputWirePeer).closed)
+			access.Provision = scope
+			access.Provision.StoreVersion = 1
+			result, err := f.server.deliverSnajpagentDirect(t.Context(), f.intent, access, issue)
+			if err == nil || result.Outcome != backend.Unknown || live.pins != 0 || live.connections != 0 {
+				return fmt.Errorf("wrong-version direct = %+v, %v live=%+v", result, err, live)
+			}
+			return nil
+		})
+	})
+
+	t.Run("failed close withholds success", func(t *testing.T) {
+		f := newSnajpagentDirectFixture(t)
+		f.withProvisionedStore(t, func(transition *os.File, scope inputdelivery.ManagedProvisionScope) error {
+			access, issue, live := f.live(t, transition, func(w *initialInputWirePeer) error {
+				if err := f.allowSend(w); err != nil {
+					return err
+				}
+				if err := w.expect(f.submit()); err != nil {
+					return err
+				}
+				if err := w.reply(f.reply(sessionview.Committed, 5, "input_received")); err != nil {
+					return err
+				}
+				return w.closed()
+			})
+			access.Provision = scope
+			closeFailure := errors.New("fixture managed close failed")
+			access.closeStore = func(ctx context.Context, store *inputdelivery.ManagedStore) error {
+				return errors.Join(store.Close(ctx), closeFailure)
+			}
+			result, err := f.server.deliverSnajpagentDirect(t.Context(), f.intent, access, issue)
+			awaitInitialInputPeer(t, live.done)
+			if !errors.Is(err, closeFailure) || result.Outcome != backend.Unknown || live.connections != 1 || live.pinCloses != 1 {
+				return fmt.Errorf("failed close exposed direct success: %+v, %v live=%+v", result, err, live)
+			}
+			return nil
+		})
+	})
+}
+
+func TestSnajpagentDirectRequiresProvisionedV1Pair(t *testing.T) {
+	t.Run("raw store cannot authorize fresh delivery", func(t *testing.T) {
+		f := newSnajpagentDirectFixture(t)
+		err := f.deliveryClaimFixture.withManagedStore(t.Context(), true,
+			func(transition *os.File, store *inputdelivery.ManagedStore) error {
+				access, issue, live := f.live(t, transition, (*initialInputWirePeer).closed)
+				result, err := f.server.deliverSnajpagentDirect(t.Context(), f.intent, access, issue)
+				if err == nil || result.Outcome != backend.Unknown || live.pins != 0 || live.connections != 0 {
+					return fmt.Errorf("raw v1 authorized direct delivery: %+v, %v live=%+v", result, err, live)
+				}
+				if _, loadErr := store.Load(t.Context(), f.key()); !errors.Is(loadErr, inputdelivery.ErrNotFound) {
+					return fmt.Errorf("raw refusal changed the logical key: %v", loadErr)
+				}
+				return nil
+			})
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	for _, fault := range []string{"wrong supplied identity", "missing record", "wrong record"} {
+		t.Run(fault, func(t *testing.T) {
+			f := newSnajpagentDirectFixture(t)
+			ctx := t.Context()
+			if err := f.withManagedStore(ctx, true, func(transition *os.File, store *inputdelivery.ManagedStore) error {
+				scope := f.server.snajpagentHistoryScope(f.intent.Recipient.Session.Slug)
+				proof, err := f.admit(ctx, scope)
+				if err != nil {
+					return err
+				}
+				access := snajpagentDirectAccess{Transition: transition, Provision: f.provisionScope(1),
+					Owner: f.claim.Owner, Read: f.admit}
+				delivery := snajpagentDirectDelivery{intent: f.intent, key: f.key(), access: access, admission: proof, store: store}
+				return delivery.save(ctx, nil, delivery.reservation(f.claim.RequestID, directFixtureGeneration))
+			}); err != nil {
+				t.Fatal(err)
+			}
+			provisionPath := inputdelivery.ManagedProvisionPath(f.server.config.UserStateRoot, f.server.config.Workspace)
+			switch fault {
+			case "missing record":
+				if err := os.Remove(provisionPath); err != nil {
+					t.Fatal(err)
+				}
+			case "wrong record":
+				wrong, err := json.Marshal(map[string]any{
+					"workspaceName": "wrong-workspace", "workspace": f.server.config.Workspace, "storeVersion": 1,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(provisionPath, wrong, 0600); err != nil {
+					t.Fatalf("write wrong provision record: %v", err)
+				}
+			}
+			transition, release, err := f.server.acquireTransitionContext(ctx, unix.LOCK_SH)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer release()
+			access, done := f.connect(t, transition, (*initialInputWirePeer).closed)
+			if fault == "wrong supplied identity" {
+				access.Provision.WorkspaceName = "wrong-workspace"
+			}
+			result, err := f.server.deliverSnajpagentDirect(ctx, f.intent, access, nil)
+			_ = access.Client.Close()
+			awaitInitialInputPeer(t, done)
+			if err == nil || errors.Is(err, errSnajpagentDirectReserved) || result.Outcome != backend.Unknown {
+				t.Fatalf("%s passive pair = %+v, %v", fault, result, err)
 			}
 		})
 	}
@@ -556,16 +817,20 @@ func TestSnajpagentDirectColdLookupRetainsStrongestProof(t *testing.T) {
 }
 
 func TestSnajpagentDirectRechecksKeyBeforeAcquiringController(t *testing.T) {
-	t.Run("found", func(t *testing.T) { checkSnajpagentDirectLateKey(t, false) })
-	t.Run("unreadable", func(t *testing.T) { checkSnajpagentDirectLateKey(t, true) })
+	for _, v2 := range []bool{false, true} {
+		t.Run(fmt.Sprintf("v2=%t", v2), func(t *testing.T) {
+			t.Run("found", func(t *testing.T) { checkSnajpagentDirectLateKey(t, false, v2) })
+			t.Run("unreadable", func(t *testing.T) { checkSnajpagentDirectLateKey(t, true, v2) })
+		})
+	}
 }
 
-func checkSnajpagentDirectLateKey(t *testing.T, unreadable bool) {
+func checkSnajpagentDirectLateKey(t *testing.T, unreadable, v2 bool) {
 	t.Helper()
 	f := newSnajpagentDirectFixture(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	err := f.withManagedStore(ctx, true, func(transition *os.File, store *inputdelivery.ManagedStore) error {
+	run := func(transition *os.File, store *inputdelivery.ManagedStore, provision inputdelivery.ManagedProvisionScope) error {
 		targets, err := teamruntime.NewStore(f.server.config.UserStateRoot, f.server.config.Workspace)
 		if err != nil {
 			return err
@@ -597,6 +862,7 @@ func checkSnajpagentDirectLateKey(t *testing.T, unreadable bool) {
 			return registry(ctx, name, workspace)
 		}
 		access, issue, live := f.live(t, transition, (*initialInputWirePeer).closed)
+		access.Provision = provision
 		finished := make(chan error, 1)
 		go func() {
 			result, err := f.server.deliverSnajpagentDirect(ctx, f.intent, access, issue)
@@ -666,7 +932,18 @@ func checkSnajpagentDirectLateKey(t *testing.T, unreadable bool) {
 			t.Fatalf("winner changed: %v", err)
 		}
 		return nil
-	})
+	}
+	var err error
+	if v2 {
+		err = f.withProvisionedManagedStore(ctx, unix.LOCK_SH, true, nil,
+			func(transition *os.File, guarded snajpagentDeliveryStore) error {
+				return run(transition, guarded.managed, guarded.scope)
+			})
+	} else {
+		err = f.withManagedStore(ctx, true, func(transition *os.File, store *inputdelivery.ManagedStore) error {
+			return run(transition, store, f.provisionScope(1))
+		})
+	}
 	if err != nil {
 		t.Fatal(err)
 	}

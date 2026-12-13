@@ -31,10 +31,12 @@ type snajpagentDirectIntent struct {
 // passive recovery. Fresh work acquires its own single attested controller.
 type snajpagentDirectAccess struct {
 	Transition *os.File
+	Provision  inputdelivery.ManagedProvisionScope
 	Read       SnajpagentReceiptAdmit
 	Client     *sessionview.Client
 	Owner      ownerlaunch.Owner
 	Recheck    func(context.Context) error
+	closeStore func(context.Context, *inputdelivery.ManagedStore) error
 }
 
 type snajpagentDirectIssue struct {
@@ -74,17 +76,30 @@ func (s *Server) deliverSnajpagentDirect(ctx context.Context, intent snajpagentD
 	}
 	key := inputdelivery.ManagedKey{Kind: inputdelivery.ManagedDirect, Session: ref.Session,
 		Member: ref.Member, Conversation: ref.Incarnation, ExternalID: intent.BrowserID}
-	store, err := inputdelivery.OpenManaged(ctx, scope.UserStateRoot, scope.Workspace,
-		func(ctx context.Context, run func() error) error {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			return run()
-		})
+	if access.Provision.WorkspaceName != scope.WorkspaceName || access.Provision.Workspace != scope.Workspace ||
+		access.Provision.StoreVersion < 0 || access.Provision.StoreVersion > 2 {
+		return result, sessionlaunch.ErrHeld
+	}
+	provision := inputdelivery.ManagedProvisionScope{
+		WorkspaceName: scope.WorkspaceName, Workspace: scope.Workspace, StoreVersion: access.Provision.StoreVersion,
+	}
+	gate := func(_ context.Context, run func() error) error { return run() }
+	store, err := inputdelivery.OpenProvisionedManaged(ctx, scope.UserStateRoot, provision, gate)
 	if err != nil {
 		return result, err
 	}
-	defer func() { err = errors.Join(err, store.Close(context.WithoutCancel(ctx))) }()
+	defer func() {
+		closeStore := func(ctx context.Context, store *inputdelivery.ManagedStore) error { return store.Close(ctx) }
+		if access.closeStore != nil {
+			closeStore = access.closeStore
+		}
+		closeErr := closeStore(context.WithoutCancel(ctx), store)
+		_, readErr := read(ctx, scope)
+		if closeErr != nil || readErr != nil {
+			result = backend.SendResult{Outcome: backend.Unknown}
+			err = errors.Join(err, closeErr, readErr)
+		}
+	}()
 
 	// Resolve the logical attempt before inspecting candidate native IDs or
 	// entering the fresh claim path.
@@ -119,14 +134,18 @@ func (s *Server) deliverSnajpagentDirect(ctx context.Context, intent snajpagentD
 		return result, sessionlaunch.ErrHeld
 	}
 	claim := snajpagentDeliveryClaim{Recipient: ref, Owner: access.Owner, RequestID: issue.RequestID}
-	err = s.withSnajpagentDeliveryClaim(ctx, access.Transition, claim, read, func(proved snajpagentDeliveryClaim) error {
-		if proved != claim {
-			return sessionlaunch.ErrHeld
-		}
+	guard := snajpagentDeliveryStore{managed: store, scope: access.Provision}
+	lateKey := func() error {
 		if _, err := store.Load(ctx, key); err == nil {
 			return inputdelivery.ErrConflict
 		} else if !errors.Is(err, inputdelivery.ErrNotFound) {
 			return err
+		}
+		return nil
+	}
+	err = s.withSnajpagentDeliveryClaim(ctx, access.Transition, guard, claim, read, lateKey, func(proved snajpagentDeliveryClaim) error {
+		if proved != claim {
+			return sessionlaunch.ErrHeld
 		}
 		checkRead := func(ctx context.Context) error {
 			_, err := read(ctx, scope)

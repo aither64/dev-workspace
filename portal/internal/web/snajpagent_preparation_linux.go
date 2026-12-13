@@ -58,6 +58,9 @@ func (s *Server) executeManagedNew(ctx context.Context, id string, input prepara
 
 func (s *Server) runAcceptedManagedNew(ctx context.Context, record sessionPreparation, runtime snajpagentNewRuntime, grant *snajpagentProvisionGrant) (sessionlaunch.Progress, error) {
 	runtime.provision = grant
+	if s.snajpagentGatewayTurns() != "" {
+		runtime.accepted = &record
+	}
 	runtime.Render = func(ctx context.Context, receipt snajpagentCreationReceipt) (string, error) {
 		if !receipt.sameRequest(record.managedReceipt()) {
 			return "", sessionlaunch.ErrConflict
@@ -204,6 +207,7 @@ func (s *Server) handoffManagedNewLocked(ctx context.Context, transition *os.Fil
 			return policy(ctx, receipt)
 		}
 	}
+	runtime.gatewayTurns = s.snajpagentGatewayTurns()
 	app, state := s.managedNewRuntimeScope(runtime)
 	if app != s.config.PackageRoot {
 		return zero, nil, sessionlaunch.ErrHeld
@@ -211,7 +215,8 @@ func (s *Server) handoffManagedNewLocked(ctx context.Context, transition *os.Fil
 	digest := versionedPreparationDigest(input, managedNewPreparationSchema)
 	record, err = s.readManagedPreparation(id)
 	if errors.Is(err, os.ErrNotExist) {
-		if active || options.retryID != "" || runtime.managedPolicy == nil {
+		if active || options.retryID != "" || runtime.managedPolicy == nil ||
+			(runtime.gatewayTurns != "" && (runtime.gatewayTurns != GatewayTurnsWrite || options.checkRead == nil || options.discovery == nil || runtime.openProvisionedDelivery == nil)) {
 			return zero, nil, sessionlaunch.ErrHeld
 		}
 		now := time.Now().UTC().Format(time.RFC3339Nano)
@@ -264,6 +269,7 @@ func (s *Server) handoffManagedNewLocked(ctx context.Context, transition *os.Fil
 		return record, nil, err
 	}
 	runtime.AppStorePath, runtime.HostStateRoot = app, state
+	runtime.gatewayTurns = s.snajpagentGatewayTurns()
 	spec := newSnajpagentLaunchSpec(receipt, runtime)
 	controller := &sessionlaunch.Controller{
 		Bindings: session.BackendBindingStore{Root: s.config.UserStateRoot, Workspace: s.config.Workspace},
@@ -317,6 +323,11 @@ func (s *Server) handoffManagedNewLocked(ctx context.Context, transition *os.Fil
 	}
 	if err := s.requireSnajpagentNewAction(ctx, receipt, runtime.managedPolicy, admit); err != nil {
 		return record, nil, err
+	}
+	if runtime.gatewayTurns != "" {
+		if err := s.checkSnajpagentNewDelivery(ctx, transition, runtime, admit); err != nil {
+			return record, nil, err
+		}
 	}
 	if record.State != "handed_off" {
 		if err := syncPreparationDirectory(s.creationDirectory()); err != nil {
@@ -473,6 +484,11 @@ func (s *Server) publishManagedNewLocked(ctx context.Context, transition *os.Fil
 		if discovery.config != config || discovery.receipt.DeletionHistorySHA256 != receipt.DeletionHistorySHA256 ||
 			discovery.receipt.Request.PreparationDigest != receipt.Request.PreparationDigest {
 			return zero, nil, sessionlaunch.ErrConflict
+		}
+	}
+	if runtime.gatewayTurns != "" {
+		if err := s.checkSnajpagentNewDelivery(ctx, transition, runtime, admit); err != nil {
+			return zero, nil, err
 		}
 	}
 	if err := s.requireSnajpagentNewAction(ctx, receipt, runtime.managedPolicy, admit); err != nil {
@@ -656,6 +672,7 @@ func (s *Server) inspectManagedNewLocked(ctx context.Context, transition *os.Fil
 		return managedNewStatus(record, "paused", err), err
 	}
 	runtime.AppStorePath, runtime.HostStateRoot = app, state
+	runtime.gatewayTurns = s.snajpagentGatewayTurns()
 	spec := newSnajpagentLaunchSpec(receipt, runtime)
 	controller := sessionlaunch.Controller{Bindings: session.BackendBindingStore{Root: s.config.UserStateRoot, Workspace: s.config.Workspace}}
 	progress, err := controller.Inspect(spec)

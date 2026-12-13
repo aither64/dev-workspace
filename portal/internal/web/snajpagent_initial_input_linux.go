@@ -135,7 +135,9 @@ func readSnajpagentPrivateRecord(file *os.File, limit int64) ([]byte, error) {
 	return raw, nil
 }
 
-// dispatchSnajpagentInitialInput is the only initial Submit path. The trusted
+type snajpagentInitialInputPreflight func(context.Context, sessionlaunch.Spec, sessionlaunch.Progress, snajpagentInitialInputIssuance) error
+
+// dispatchSnajpagentInitialInput is the standalone unpaired Submit path. The trusted
 // caller passes the originally authorized rendered wire, and its private
 // native operation ID is allocated exclusively to this issuance on this lead.
 // A retained or uncertain claim can never dispatch again.
@@ -149,12 +151,12 @@ func (s *Server) dispatchSnajpagentInitialInput(ctx context.Context, receipt sna
 			return progress, sessionlaunch.ErrHeld
 		}
 		action := s.snajpagentActionController(controller, receipt, nil)
-		return progress, s.dispatchSnajpagentInitialInputLocked(ctx, &action, receipt, progress, wire, endpoint)
+		return progress, s.dispatchSnajpagentInitialInputLocked(ctx, &action, receipt, spec, progress, wire, endpoint, nil)
 	})
 	return err
 }
 
-func (s *Server) dispatchSnajpagentInitialInputLocked(ctx context.Context, controller *sessionlaunch.Controller, receipt snajpagentCreationReceipt, progress sessionlaunch.Progress, wire string, endpoint snajpagentInitialInputEndpoint) error {
+func (s *Server) dispatchSnajpagentInitialInputLocked(ctx context.Context, controller *sessionlaunch.Controller, receipt snajpagentCreationReceipt, spec sessionlaunch.Spec, progress sessionlaunch.Progress, wire string, endpoint snajpagentInitialInputEndpoint, preflight snajpagentInitialInputPreflight) error {
 	if endpoint == nil {
 		return sessionlaunch.ErrHeld
 	}
@@ -181,6 +183,15 @@ func (s *Server) dispatchSnajpagentInitialInputLocked(ctx context.Context, contr
 			return sessionlaunch.ErrConflict
 		}
 		return sessionlaunch.ErrHeld
+	}
+	mode := s.snajpagentGatewayTurns()
+	if mode != "" {
+		if mode != GatewayTurnsWrite || preflight == nil {
+			return sessionlaunch.ErrHeld
+		}
+		if err := preflight(ctx, spec, progress, issuance); err != nil {
+			return err
+		}
 	}
 	adapter, identity, err := issuance.bind(ref)
 	if err != nil {
@@ -209,7 +220,7 @@ func (s *Server) dispatchSnajpagentInitialInputLocked(ctx context.Context, contr
 	if err := recheck(ctx); err != nil {
 		return err
 	}
-	if controller.RequireInstalledStartAdmission {
+	if controller.RequireInstalledStartAdmission || mode == GatewayTurnsWrite {
 		if err := observeInstalledSnajpagentInput(ctx, client, receipt.Request); err != nil {
 			return err
 		}
@@ -221,7 +232,7 @@ func (s *Server) dispatchSnajpagentInitialInputLocked(ctx context.Context, contr
 	if err != nil {
 		return err
 	}
-	if err := publishSnajpagentPrivateFile(s.snajpagentInitialInputPath(receipt), data); err != nil {
+	if err := publishSnajpagentPrivateFileWithSync(s.snajpagentInitialInputPath(receipt), data, s.syncPreparationDirectory); err != nil {
 		return fmt.Errorf("%w: cannot confirm initial input issuance: %w", sessionlaunch.ErrHeld, err)
 	}
 	result, err := adapter.DispatchClient(ctx, identity, client, recheck)

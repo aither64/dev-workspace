@@ -18,6 +18,7 @@ import (
 
 	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
+	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
@@ -110,12 +111,14 @@ type Catalog struct {
 // Change, supplies Preflight for the fresh native ID before the first save and
 // supplies AdmitDispatch to re-enter the same grant under the dispatch locks.
 type Admission struct {
-	Scope         Scope
-	Check         func(context.Context) error
-	Release       func()
-	Live          func(context.Context) (LiveLead, error)
-	Catalog       func(context.Context, ownerlaunch.Owner, sessionview.State) (Catalog, error)
-	Preflight     func(ctx context.Context, scope Scope, origin Origin, requestID string) error
+	Scope   Scope
+	Check   func(context.Context) error
+	Release func()
+	Live    func(context.Context) (LiveLead, error)
+	Catalog func(context.Context, ownerlaunch.Owner, sessionview.State) (Catalog, error)
+	// Preflight synchronously borrows store for this callback only. File mode
+	// passes nil. The callback must not retain, reopen, relock, or close it.
+	Preflight     func(ctx context.Context, scope Scope, origin Origin, requestID string, store *inputdelivery.ManagedStore) error
 	AdmitDispatch func(context.Context) (Admission, error)
 }
 
@@ -646,7 +649,7 @@ func (c Client) ChangeWorkerProvider(ctx context.Context, id backend.Identity, c
 		return backend.WorkerProviderOperation{}, err
 	}
 	if a.Preflight != nil {
-		if err := a.Preflight(ctx, a.Scope, record.Origin, record.Request.RequestID); err != nil {
+		if err := a.Preflight(ctx, a.Scope, record.Origin, record.Request.RequestID, opened.managed); err != nil {
 			return backend.WorkerProviderOperation{}, unavailable(err)
 		}
 	}

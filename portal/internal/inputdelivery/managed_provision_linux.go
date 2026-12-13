@@ -208,7 +208,21 @@ func openProvisionedManaged(ctx context.Context, root string, scope ManagedProvi
 		}
 		return nil, errors.Join(err, closeErr)
 	}
+	store.provisionedWorkspaceName = scope.WorkspaceName
 	return store, nil
+}
+
+// MatchesManagedScope compares immutable opener facts only. An empty name is
+// the raw v1 fixture contract; provisioned handles retain their validated name.
+func (store *ManagedStore) MatchesManagedScope(root string, scope ManagedProvisionScope) bool {
+	if store == nil || !filepath.IsAbs(root) || filepath.Clean(root) != root || root == "/" ||
+		!filepath.IsAbs(scope.Workspace) || filepath.Clean(scope.Workspace) != scope.Workspace || scope.Workspace == "/" ||
+		scope.StoreVersion < 0 || scope.StoreVersion > managedProvisionStoreVersionV2 ||
+		scope.WorkspaceName != "" && !managedWorkspaceName.MatchString(scope.WorkspaceName) {
+		return false
+	}
+	return store.provisionedWorkspaceName == scope.WorkspaceName && store.version == scope.storeVersion() &&
+		store.workspace == scope.Workspace && store.path == ManagedPath(root, scope.Workspace)
 }
 
 func publishManagedProvision(path string, data []byte) error {

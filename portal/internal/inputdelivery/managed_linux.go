@@ -192,18 +192,19 @@ type ManagedAttempt struct {
 type ManagedAdmission func(context.Context, ManagedAttempt) error
 
 type ManagedStore struct {
-	db              *sql.Conn
-	pool            *sql.DB
-	workspace, path string
-	version         int
-	gate            Gate
-	mu              sync.Mutex
-	closed          bool
-	closeErr        error
-	stopCtx         context.Context
-	stop            context.CancelFunc
-	active          sync.WaitGroup
-	commit          func(context.Context) error
+	db                       *sql.Conn
+	pool                     *sql.DB
+	workspace, path          string
+	version                  int
+	provisionedWorkspaceName string
+	gate                     Gate
+	mu                       sync.Mutex
+	closed                   bool
+	closeErr                 error
+	stopCtx                  context.Context
+	stop                     context.CancelFunc
+	active                   sync.WaitGroup
+	commit                   func(context.Context) error
 }
 
 func ManagedPath(root, workspace string) string {

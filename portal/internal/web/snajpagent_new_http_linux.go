@@ -32,14 +32,26 @@ func (s *Server) composeInstalledSnajpagentWebNew() {
 	if history == nil || !history.services.protected.requireCommittedLead {
 		return
 	}
-	runtime := snajpagentNewRuntime{installedWeb: true}
-	if installed.GatewayTextV1 {
-		runtime.managedPolicy = func(ctx context.Context, receipt snajpagentCreationReceipt) error {
-			if receipt.Request.AutomaticGoal || len(receipt.Request.InitialInput.AttachmentIDs) != 0 {
-				return sessionlaunch.ErrHeld
+	runtime := snajpagentNewRuntime{installedWeb: true, gatewayTurns: installed.GatewayTurns}
+	switch installed.GatewayTurns {
+	case "":
+		if installed.GatewayTextV1 {
+			runtime.managedPolicy = func(ctx context.Context, receipt snajpagentCreationReceipt) error {
+				if receipt.Request.AutomaticGoal || len(receipt.Request.InitialInput.AttachmentIDs) != 0 {
+					return sessionlaunch.ErrHeld
+				}
+				return ctx.Err()
 			}
-			return ctx.Err()
 		}
+	case GatewayTurnsRead, GatewayTurnsWrite:
+		if installed.GatewayTextV1 {
+			return
+		}
+		if installed.GatewayTurns == GatewayTurnsWrite {
+			s.bindInstalledPairedNew(&runtime, installed)
+		}
+	default:
+		return
 	}
 	s.config.snajpagentWebNew = &snajpagentWebNew{gateway: installed.GatewayProvider, runtime: runtime}
 }
@@ -69,8 +81,22 @@ func (s *Server) snajpagentWebCapability() *snajpagentWebNew {
 	if app != s.config.PackageRoot || state != s.snajpagentHistory.services.HostStateRoot {
 		return nil
 	}
-	if installed := s.config.SnajpagentNew; installed != nil && (!installed.GatewayTextV1 || installed.GatewayProvider != candidate.gateway) {
-		return nil
+	if installed := s.config.SnajpagentNew; installed != nil {
+		if installed.GatewayProvider != candidate.gateway {
+			return nil
+		}
+		switch installed.GatewayTurns {
+		case "":
+			if !installed.GatewayTextV1 {
+				return nil
+			}
+		case GatewayTurnsWrite:
+			if installed.GatewayTextV1 || candidate.runtime.openProvisionedDelivery == nil {
+				return nil
+			}
+		default:
+			return nil
+		}
 	}
 	for _, name := range []string{"static/app.js", "static/preparation.js", "static/creation.js"} {
 		if _, err := fs.Stat(assets, name); err != nil {
@@ -107,6 +133,7 @@ func (s *Server) snajpagentNewGateway(r *http.Request) string {
 
 func (s *Server) snajpagentWebRuntime() snajpagentNewRuntime {
 	runtime := s.config.snajpagentWebNew.runtime
+	runtime.gatewayTurns = s.snajpagentGatewayTurns()
 	policy := runtime.managedPolicy
 	if policy != nil && s.snajpagentWebCapability() != nil {
 		runtime.managedPolicy = func(ctx context.Context, receipt snajpagentCreationReceipt) error {

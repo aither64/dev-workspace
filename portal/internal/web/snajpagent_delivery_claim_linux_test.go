@@ -22,6 +22,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/primaryselection"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
@@ -71,12 +72,15 @@ func newDeliveryClaimFixture(t *testing.T, committed bool) deliveryClaimFixture 
 }
 
 func (f deliveryClaimFixture) withClaim(ctx context.Context, claim snajpagentDeliveryClaim, admit SnajpagentReceiptAdmit, publish func(snajpagentDeliveryClaim) error) error {
-	transition, release, err := f.server.acquireTransitionContext(ctx, unix.LOCK_SH)
-	if err != nil {
+	config := f.server.config
+	_, err := os.Lstat(inputdelivery.ManagedPath(config.UserStateRoot, config.Workspace))
+	create := errors.Is(err, os.ErrNotExist)
+	if err != nil && !create {
 		return err
 	}
-	defer release()
-	return f.server.withSnajpagentDeliveryClaim(ctx, transition, claim, admit, publish)
+	return f.withManagedStore(ctx, create, func(transition *os.File, store *inputdelivery.ManagedStore) error {
+		return f.server.withSnajpagentDeliveryClaim(ctx, transition, snajpagentDeliveryStore{managed: store}, claim, admit, nil, publish)
+	})
 }
 
 func (f deliveryClaimFixture) requireHeld(t *testing.T, claim snajpagentDeliveryClaim, admit SnajpagentReceiptAdmit, want error) {
@@ -595,6 +599,74 @@ func (f deliveryClaimFixture) withManagedStoreTransition(ctx context.Context, mo
 	return run(transition, store)
 }
 
+func (f deliveryClaimFixture) withProvisionedManagedStore(ctx context.Context, mode int, create bool, probes *int,
+	run func(*os.File, snajpagentDeliveryStore) error,
+) (err error) {
+	transition, release, err := f.server.acquireTransitionContext(ctx, mode)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if transition == nil {
+		return sessionlaunch.ErrHeld
+	}
+	gate := func(_ context.Context, run func() error) error {
+		if probes != nil {
+			*probes++
+		}
+		return run()
+	}
+	config := f.server.config
+	scope := inputdelivery.ManagedProvisionScope{
+		WorkspaceName: config.WorkspaceName, Workspace: config.Workspace, StoreVersion: 2,
+	}
+	var store *inputdelivery.ManagedStore
+	if create {
+		store, err = inputdelivery.ProvisionManaged(ctx, config.UserStateRoot, scope, gate,
+			func(ctx context.Context, got inputdelivery.ManagedProvisionScope) error {
+				if got != scope {
+					return sessionlaunch.ErrHeld
+				}
+				return ctx.Err()
+			})
+	} else {
+		store, err = inputdelivery.OpenProvisionedManaged(ctx, config.UserStateRoot, scope, gate)
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, store.Close(context.WithoutCancel(ctx))) }()
+	return run(transition, snajpagentDeliveryStore{managed: store, scope: scope})
+}
+
+func seedSnajpagentSelection(t *testing.T, ctx context.Context, store *inputdelivery.ManagedStore,
+	ref agentbackend.ConversationRef, owner ownerlaunch.Owner, operationID, requestID string, terminal bool,
+) {
+	t.Helper()
+	value := inputdelivery.ManagedSelectionRecord{
+		Key: inputdelivery.ManagedKey{Kind: inputdelivery.ManagedSelection, Session: ref.Session,
+			Member: "lead", Conversation: ref.Incarnation, ExternalID: operationID},
+		Claim:  inputdelivery.ManagedClaim{SessionID: owner.SessionID, InstanceID: owner.InstanceID, RequestID: requestID},
+		Issued: []byte("fixture canonical selection issue"),
+	}
+	validate := func(got inputdelivery.ManagedSelectionRecord) error {
+		want := value
+		want.Proof = got.Proof
+		if !reflect.DeepEqual(got, want) {
+			return inputdelivery.ErrInvalid
+		}
+		return nil
+	}
+	if won, err := store.ReserveSelection(ctx, value, validate); err != nil || !won {
+		t.Fatalf("seed selection reserve = %t, %v", won, err)
+	}
+	if terminal {
+		if won, err := store.FinishSelection(ctx, value, []byte("fixture terminal selection proof"), validate); err != nil || !won {
+			t.Fatalf("seed selection finish = %t, %v", won, err)
+		}
+	}
+}
+
 func managedLeadReservation(claim snajpagentDeliveryClaim) inputdelivery.ManagedAttempt {
 	ref := claim.Recipient
 	const wire = "One direct delivery to the original lead."
@@ -633,7 +705,7 @@ func managedLeadAdmission(proved snajpagentDeliveryClaim, frozen inputdelivery.M
 func (f deliveryClaimFixture) issueManagedLead(ctx context.Context, transition *os.File, store *inputdelivery.ManagedStore,
 	reservation inputdelivery.ManagedAttempt, afterIssue func() error,
 ) error {
-	return f.server.withSnajpagentDeliveryClaim(ctx, transition, f.claim, f.admit, func(proved snajpagentDeliveryClaim) error {
+	return f.server.withSnajpagentDeliveryClaim(ctx, transition, snajpagentDeliveryStore{managed: store}, f.claim, f.admit, nil, func(proved snajpagentDeliveryClaim) error {
 		won, err := store.CAS(ctx, nil, reservation, managedLeadAdmission(proved, reservation))
 		if err != nil || !won {
 			return err
@@ -715,14 +787,13 @@ func TestSnajpagentDeliveryClaimManagedStoreHolds(t *testing.T) {
 					next.Key.ExternalID = "22222222-2222-4222-8222-222222222222"
 					next.Intent.Operation = next.Key.ExternalID
 					frozen = next
-					want = inputdelivery.ErrConflict
-					wantPublication = true
+					want = errSnajpagentDeliveryClaimCollision
 				}
 				if _, err := store.Load(ctx, next.Key); !errors.Is(err, inputdelivery.ErrNotFound) {
 					t.Fatalf("logical key was not fresh: %v", err)
 				}
 				published := false
-				err := f.server.withSnajpagentDeliveryClaim(attemptCtx, transition, claim, admit, func(proved snajpagentDeliveryClaim) error {
+				err := f.server.withSnajpagentDeliveryClaim(attemptCtx, transition, snajpagentDeliveryStore{managed: store}, claim, admit, nil, func(proved snajpagentDeliveryClaim) error {
 					published = true
 					won, err := store.CAS(ctx, nil, next, managedLeadAdmission(proved, frozen))
 					if won {
@@ -793,13 +864,19 @@ func TestSnajpagentDeliveryClaimManagedStoreRace(t *testing.T) {
 		}
 	}
 	close(compete)
+	winners, collisions := 0, 0
 	for range 2 {
-		if err := <-result; err != nil {
-			t.Error(err)
+		switch err := <-result; {
+		case err == nil:
+			winners++
+		case errors.Is(err, errSnajpagentDeliveryClaimCollision):
+			collisions++
+		default:
+			t.Errorf("unexpected contender result: %v", err)
 		}
 	}
-	if effects.Load() != 1 {
-		t.Fatalf("subsequent effects = %d, want one", effects.Load())
+	if winners != 1 || collisions != 1 || effects.Load() != 1 {
+		t.Fatalf("winners = %d, early collisions = %d, subsequent effects = %d, want one each", winners, collisions, effects.Load())
 	}
 	if err := f.withManagedStore(ctx, false, func(_ *os.File, store *inputdelivery.ManagedStore) error {
 		expected := reservation

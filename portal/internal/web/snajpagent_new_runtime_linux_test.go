@@ -12,10 +12,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
+	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
+	"golang.org/x/sys/unix"
 )
 
 func TestSnajpagentNewRuntimeProvisionsWorkerRequests(t *testing.T) {
@@ -312,6 +316,11 @@ func TestSnajpagentNewProvisionRejectsColdRepair(t *testing.T) {
 
 func startSnajpagentNewRuntimePeer(t *testing.T, directory string, done chan<- error, exchange func(*initialInputWirePeer, int) error) {
 	t.Helper()
+	startSnajpagentNewRuntimePeerConnections(t, directory, done, 3, exchange)
+}
+
+func startSnajpagentNewRuntimePeerConnections(t *testing.T, directory string, done chan<- error, connections int, exchange func(*initialInputWirePeer, int) error) {
+	t.Helper()
 	dir, err := os.Open(directory)
 	if err != nil {
 		t.Fatal(err)
@@ -330,7 +339,7 @@ func startSnajpagentNewRuntimePeer(t *testing.T, directory string, done chan<- e
 		t.Fatal(err)
 	}
 	go func() {
-		for index := range 3 {
+		for index := range connections {
 			conn, err := listener.AcceptUnix()
 			if err != nil {
 				done <- err
@@ -347,4 +356,809 @@ func startSnajpagentNewRuntimePeer(t *testing.T, directory string, done chan<- e
 		}
 		done <- nil
 	}()
+}
+
+type pairedNewFixture struct {
+	server    *Server
+	prepared  snajpagentPreparedNew
+	receipt   snajpagentCreationReceipt
+	runtime   snajpagentNewRuntime
+	spec      sessionlaunch.Spec
+	peer      *snajpagentCompositionPeer
+	scope     inputdelivery.ManagedProvisionScope
+	storeUses int
+	owners    int
+	renders   int
+}
+
+func newPairedNewFixture(t *testing.T, storeVersion int) *pairedNewFixture {
+	t.Helper()
+	s, prepared, receipt, _ := snajpagentCompositionFixture(t)
+	receipt.Request.HostProvider = "fixture-gateway"
+	preparation := &prepared.Preparation
+	receipt.Request.InitialInput.AttachmentIDs = []string{}
+	receipt.Request.InitialInput.PayloadDigest = receipt.Request.InitialInput.digest()
+	preparation.Snapshot.Input.Attachments = []string{}
+	prepared.Wire = receipt.Request.InitialInput.Text
+	receipt.Request.InitialInput.WireSHA256 = planDigest(prepared.Wire)
+	preparation.Snapshot.Goal = prepared.Wire
+	preparation.Snapshot.Input.Provider = receipt.Request.HostProvider
+	preparation.InputDigest = versionedPreparationDigest(preparation.Snapshot.Input, preparation.InputVersion)
+	preparation.SnapshotDigest = preparationDigest(preparation.Snapshot)
+	receipt.Request.PreparationDigest = preparation.SnapshotDigest
+	services, provider, _ := installedWorkerFixture(t, s, receipt.Request)
+	provider.GatewayExactTokenCountOff = true
+	config, err := providerconfig.Prepare(provider)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt.Snajpagent.ConfigDigest = planDigest(string(config.INI))
+	services.GatewayTurns = GatewayTurnsWrite
+	f := attachPairedNewFixture(t, s, prepared, receipt, services, provider, newSnajpagentCompositionPeer(), storeVersion)
+	s.config.SnajpagentNew = services
+	marker := inputdelivery.ManagedProvisionPath(s.config.UserStateRoot, receipt.Workspace)
+	if err := os.MkdirAll(filepath.Dir(marker), 0700); err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	transition, unlock, err := s.acquireTransitionContext(ctx, unix.LOCK_EX)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	if err := s.requireRegisteredWorkspace(ctx, transition); err != nil {
+		t.Fatal(err)
+	}
+	gate := func(_ context.Context, run func() error) error { return run() }
+	store, err := inputdelivery.ProvisionManaged(ctx, s.config.UserStateRoot, f.scope,
+		gate, func(context.Context, inputdelivery.ManagedProvisionScope) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+func attachPairedNewFixture(t *testing.T, s *Server, prepared snajpagentPreparedNew, receipt snajpagentCreationReceipt,
+	services *SnajpagentNewServices, provider providerconfig.Config, peer *snajpagentCompositionPeer, storeVersion int) *pairedNewFixture {
+	t.Helper()
+	f := &pairedNewFixture{server: s, prepared: prepared, receipt: receipt, peer: peer,
+		scope: inputdelivery.ManagedProvisionScope{
+			Workspace: receipt.Workspace, WorkspaceName: receipt.WorkspaceName, StoreVersion: storeVersion,
+		}}
+	ctx := t.Context()
+	var provision *snajpagentProvisionGrant
+	if s.snajpagentGatewayTurns() == "" {
+		_, accepted, err := s.acceptSnajpagentCreationWithProvision(ctx, prepared, receipt)
+		if err != nil || accepted == nil {
+			t.Fatalf("private fixture acceptance: %v", err)
+		}
+		provision = accepted
+	} else {
+		// Seed an independently accepted receipt for the second slug. The
+		// legacy acceptance helper carries no paired write grant.
+		transition, unlock, err := s.acquireSnajpagentCreationTransition(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unlock()
+		err = s.withSnajpagentDestination(ctx, transition, receipt, func() error {
+			return s.publishSnajpagentCreationReceipt(receipt)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, raw, err := s.readSnajpagentCreationReceipt(receipt.Request.Slug)
+		if err != nil {
+			t.Fatal(err)
+		}
+		provision = &snajpagentProvisionGrant{server: s, receiptSHA: planDigest(string(raw))}
+	}
+	f.runtime = snajpagentNewRuntime{
+		AppStorePath: s.config.PackageRoot, HostStateRoot: services.HostStateRoot, Provider: provider,
+		host: peer, gatewayTurns: services.GatewayTurns, provision: provision,
+		PackageRoot: func(_ context.Context, root, app string, register bool) error {
+			if register {
+				return os.Symlink(app, root)
+			}
+			return nil
+		},
+		Render: func(_ context.Context, got snajpagentCreationReceipt) (string, error) {
+			f.renders++
+			if !receipt.sameRequest(got) {
+				return "", sessionlaunch.ErrConflict
+			}
+			return prepared.Wire, nil
+		},
+		managedPolicy: func(ctx context.Context, got snajpagentCreationReceipt) error {
+			if !receipt.sameRequest(got) {
+				return sessionlaunch.ErrHeld
+			}
+			return ctx.Err()
+		},
+		openProvisionedDelivery: func(ctx context.Context, gate inputdelivery.Gate) (snajpagentDeliveryStore, error) {
+			managed, err := inputdelivery.OpenProvisionedManaged(ctx, s.config.UserStateRoot, f.scope, func(ctx context.Context, run func() error) error {
+				f.storeUses++
+				return gate(ctx, run)
+			})
+			return snajpagentDeliveryStore{managed: managed, scope: f.scope}, err
+		},
+		verifyOwner: func(context.Context, string, string, ownerlaunch.Owner) error {
+			f.owners++
+			return sessionlaunch.ErrHeld
+		},
+	}
+	f.spec = newSnajpagentLaunchSpec(receipt, f.runtime)
+	if err := os.MkdirAll(f.spec.Worker.WorkingDirectory, 0700); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+func (f *pairedNewFixture) stage(t *testing.T) sessionlaunch.Progress {
+	t.Helper()
+	ctx := t.Context()
+	dotdir := filepath.Join(f.spec.InstanceDirectory, "members", "lead", "dotdir")
+	ini, err := snajpagentAcceptedProvider(f.runtime.Provider, f.receipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := provisionSnajpagentNew(ctx, f.runtime, f.spec, dotdir, ini, true, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	progress, err := f.server.withSnajpagentCreationController(ctx, f.receipt, f.spec, f.peer, f.peer,
+		func(ctx context.Context, controller *sessionlaunch.Controller) (sessionlaunch.Progress, error) {
+			return controller.Continue(ctx, f.spec)
+		})
+	if err != nil || progress.Phase != sessionlaunch.LeadProved {
+		t.Fatalf("fixture lead = %s, %v", progress.Phase, err)
+	}
+	return progress
+}
+
+func (f *pairedNewFixture) seedCollision(t *testing.T, progress sessionlaunch.Progress, retired bool) {
+	t.Helper()
+	ctx := t.Context()
+	transition, unlock, err := f.server.acquireTransitionContext(ctx, unix.LOCK_SH)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	if err := f.server.requireRegisteredWorkspace(ctx, transition); err != nil {
+		t.Fatal(err)
+	}
+	gate := func(_ context.Context, run func() error) error { return run() }
+	store, err := inputdelivery.OpenProvisionedManaged(ctx, f.server.config.UserStateRoot, f.scope, gate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := store.Close(ctx); err != nil {
+			t.Error(err)
+		}
+	}()
+	ref := snajpagentRetainedInitialInputRef(progress, f.receipt)
+	claim := snajpagentDeliveryClaim{Recipient: ref.Conversation, Owner: ref.Owner, RequestID: ref.OperationID}
+	row := managedLeadReservation(claim)
+	if won, err := store.CAS(ctx, nil, row, managedLeadAdmission(claim, row)); err != nil || !won {
+		t.Fatalf("seed native tuple = %t, %v", won, err)
+	}
+	if retired {
+		retired := row
+		retired.Retired = true
+		if won, err := store.CAS(ctx, &row, retired, managedLeadAdmission(claim, retired)); err != nil || !won {
+			t.Fatalf("retire native tuple = %t, %v", won, err)
+		}
+	}
+}
+
+func (f *pairedNewFixture) wirePeer(t *testing.T, connections, wantGateCalls int, run func(*initialInputWirePeer, int) error) <-chan error {
+	t.Helper()
+	done := make(chan error, 1)
+	f.runtime.verifyOwner = func(_ context.Context, dotdir, executable string, owner ownerlaunch.Owner) error {
+		f.owners++
+		if dotdir != filepath.Join(f.spec.InstanceDirectory, "members", "lead", "dotdir") ||
+			executable != filepath.Join(f.spec.Descriptor.AppStorePath, "bin", "snajpagent") || owner != f.peer.owner {
+			return sessionlaunch.ErrConflict
+		}
+		if f.owners != 1 {
+			return nil
+		}
+		if f.storeUses != wantGateCalls {
+			return fmt.Errorf("store has not closed after the claim checks: %d gate calls, want %d", f.storeUses, wantGateCalls)
+		}
+		directory := filepath.Join(dotdir, "sessions", owner.SessionID)
+		if err := os.MkdirAll(directory, 0700); err != nil {
+			return err
+		}
+		startSnajpagentNewRuntimePeerConnections(t, directory, done, connections, run)
+		return nil
+	}
+	return done
+}
+
+func (f *pairedNewFixture) exchange(w *initialInputWirePeer, state bool) error {
+	owner := f.peer.owner
+	if !state {
+		return w.hello(owner.SessionID, owner.InstanceID)
+	}
+	if err := w.exchange(initialInputFrame{"type": "hello", "version": 1}, initialInputFrame{
+		"type": "capabilities", "version": 1, "session": owner.SessionID, "instance": owner.InstanceID,
+		"features": []string{"observe", "control", "submit", "receipts", sessionview.GoalPauseCapability},
+	}); err != nil {
+		return err
+	}
+	request := f.receipt.Request
+	return w.reply(initialInputFrame{"type": "state", "state": initialInputFrame{
+		"seq": 1, "end": 64, "sha256": strings.Repeat("a", 64), "schema": 4,
+		"active": false, "active_turn_id": nil, "provider": string(request.Profile),
+		"model": request.Model, "effort": request.Effort, "service_tier": "",
+		"managed_new_off_v1": 1, "active_goal_count": 0, "goal_set_revision": 0,
+	}})
+}
+
+func (f *pairedNewFixture) run(ctx context.Context) (sessionlaunch.Progress, error) {
+	return f.server.runSnajpagentNew(ctx, f.receipt, f.runtime)
+}
+
+func (f *pairedNewFixture) noIssuance(t *testing.T) {
+	t.Helper()
+	if _, err := f.server.readSnajpagentInitialInput(f.receipt); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("held worker left a compound slot: %v", err)
+	}
+}
+
+func TestSnajpagentPairedNewRequiresPrivateJoin(t *testing.T) {
+	for _, name := range []string{"read", "unknown", "legacy-bit", "missing-policy", "wrong-policy", "missing-opener", "missing-provision",
+		"standalone", "live-collision", "retired-collision", "withdrawn-after-observation"} {
+		t.Run(name, func(t *testing.T) {
+			f := newPairedNewFixture(t, 1)
+			s, ctx := f.server, t.Context()
+			want, uses, owners := sessionlaunch.ErrHeld, 0, 0
+			switch name {
+			case "read":
+				s.config.SnajpagentNew.GatewayTurns = GatewayTurnsRead
+			case "unknown":
+				s.config.SnajpagentNew.GatewayTurns = "other"
+			case "legacy-bit":
+				s.config.SnajpagentNew.GatewayTextV1 = true
+			case "missing-policy":
+				f.runtime.managedPolicy = nil
+			case "wrong-policy":
+				f.runtime.managedPolicy = func(context.Context, snajpagentCreationReceipt) error { return sessionlaunch.ErrHeld }
+			case "missing-opener":
+				f.runtime.openProvisionedDelivery = nil
+			case "missing-provision":
+				f.stage(t)
+				marker := inputdelivery.ManagedProvisionPath(s.config.UserStateRoot, f.receipt.Workspace)
+				if err := os.Remove(marker); err != nil {
+					t.Fatal(err)
+				}
+				uses = 1
+			case "standalone":
+				f.stage(t)
+				endpoint := func(context.Context, sessionlaunch.InitialInputRef, string) (*sessionview.Client, func(context.Context) error, error) {
+					t.Error("standalone paired wrapper resolved an endpoint")
+					return nil, nil, sessionlaunch.ErrHeld
+				}
+				err := s.dispatchSnajpagentInitialInput(ctx, f.receipt, f.spec, f.peer, f.peer, f.prepared.Wire, endpoint)
+				if !errors.Is(err, sessionlaunch.ErrHeld) {
+					t.Fatalf("standalone paired wrapper = %v", err)
+				}
+				f.noIssuance(t)
+				return
+			case "live-collision", "retired-collision":
+				f.seedCollision(t, f.stage(t), name == "retired-collision")
+				want, uses = errSnajpagentDeliveryClaimCollision, 5
+			case "withdrawn-after-observation":
+				f.stage(t)
+				done := f.wirePeer(t, 1, 5, func(w *initialInputWirePeer, _ int) error {
+					if err := f.exchange(w, true); err != nil {
+						return err
+					}
+					return w.closed()
+				})
+				fresh := f.runtime.managedPolicy
+				liveChecks := 0
+				f.runtime.managedPolicy = func(ctx context.Context, got snajpagentCreationReceipt) error {
+					if f.owners > 0 {
+						liveChecks++
+						// Two policy checks surround the provider check on
+						// connection. Withdraw at the post-state action check.
+						if liveChecks > 2 {
+							return sessionlaunch.ErrHeld
+						}
+					}
+					return fresh(ctx, got)
+				}
+				defer awaitInitialInputPeer(t, done)
+				uses, owners = 5, 1
+			}
+			if _, err := f.run(ctx); !errors.Is(err, want) {
+				t.Fatalf("paired New refusal = %v, want %v", err, want)
+			}
+			f.noIssuance(t)
+			if f.storeUses != uses || f.owners != owners {
+				t.Fatalf("store gate use=%d, owner resolutions=%d, want %d/%d", f.storeUses, f.owners, uses, owners)
+			}
+			if uses == 0 && (f.peer.started != 0 || f.peer.workersStarted != 0 || f.renders != 0) {
+				t.Fatal("a cold ungranted worker started fresh work")
+			}
+		})
+	}
+}
+
+func (f *pairedNewFixture) submit(w *initialInputWirePeer, status string) error {
+	if err := f.exchange(w, true); err != nil {
+		return err
+	}
+	if err := w.exchange(initialInputFrame{"type": "reserve"}, initialInputFrame{"type": "reserved", "generation": 7}); err != nil {
+		return err
+	}
+	if err := w.exchange(initialInputFrame{"type": "commit", "generation": 7}, initialInputFrame{"type": "bound", "generation": 7, "unrouted_drafts": true}); err != nil {
+		return err
+	}
+	id := f.receipt.Request.InitialInput.OperationID
+	if err := w.expect(initialInputFrame{"type": "submit", "generation": 7, "id": id, "text": f.prepared.Wire}); err != nil {
+		return err
+	}
+	issuance, err := f.server.readSnajpagentInitialInput(f.receipt)
+	if err != nil || issuance.Observation.OperationID != id || issuance.Wire != f.prepared.Wire {
+		return fmt.Errorf("Submit without the exact compound issuance: %v", err)
+	}
+	return w.reply(f.nativeResult(status))
+}
+
+func (f *pairedNewFixture) nativeResult(status string) initialInputFrame {
+	result := initialInputFrame{"type": "result", "id": f.receipt.Request.InitialInput.OperationID, "status": status}
+	if status == "committed" {
+		result["seq"], result["event"], result["draft_cleared"] = 25, "input_received", 0
+	}
+	return result
+}
+
+func (f *pairedNewFixture) passiveLookup(w *initialInputWirePeer, status string) error {
+	if err := f.exchange(w, false); err != nil {
+		return err
+	}
+	if err := w.exchange(initialInputFrame{"type": "receipt", "id": f.receipt.Request.InitialInput.OperationID}, f.nativeResult(status)); err != nil {
+		return err
+	}
+	return w.closed()
+}
+
+func (f *pairedNewFixture) prepareTracking(t *testing.T) {
+	t.Helper()
+	ctx := t.Context()
+	child := filepath.Join(f.server.config.PackageRoot, "libexec", "workspace-portal", "dev-session")
+	if err := os.MkdirAll(filepath.Dir(child), 0700); err != nil {
+		t.Fatal(err)
+	}
+	source, err := filepath.Abs("../../../libexec/dev-session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SNAJPAGENT_TRACKING_TEST_RUBY", source)
+	if err := os.WriteFile(child, []byte("#!/bin/sh\nexec ruby \"$SNAJPAGENT_TRACKING_TEST_RUBY\" \"$@\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	runWebGit(t, "-C", f.receipt.Workspace, "init", "-q")
+	if err := os.Remove(f.spec.Worker.WorkingDirectory); err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.server.withSnajpagentCreationControllerLocks(ctx, f.receipt, f.spec, f.peer, f.peer,
+		func(ctx context.Context, _ *sessionlaunch.Controller, locks snajpagentTrackingLocks) (sessionlaunch.Progress, error) {
+			return sessionlaunch.Progress{}, f.server.writeSnajpagentTracking(ctx, f.receipt, "prepare", locks)
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSnajpagentPairedNewColdRecoveryAndTracking(t *testing.T) {
+	f := newPairedNewFixture(t, 1)
+	f.prepareTracking(t)
+	ctx := t.Context()
+	done := f.wirePeer(t, 3, 5, func(w *initialInputWirePeer, index int) error {
+		switch index {
+		case 0:
+			return f.submit(w, "pending")
+		case 1:
+			return f.passiveLookup(w, "unknown")
+		default:
+			return f.passiveLookup(w, "committed")
+		}
+	})
+	progress, err := f.run(ctx)
+	if !errors.Is(err, sessionlaunch.ErrHeld) || progress.Phase != sessionlaunch.LeadProved || f.storeUses != 5 || f.owners != 1 {
+		t.Fatalf("first paired Pending = %s, %v; store=%d owner=%d", progress.Phase, err, f.storeUses, f.owners)
+	}
+	path := f.server.snajpagentInitialInputPath(f.receipt)
+	original, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := f.server.config
+	f.server.Close()
+	config.SnajpagentNew.GatewayTurns = GatewayTurnsRead
+	cold, err := New(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cold.Close)
+	ini, err := os.ReadFile(filepath.Join(f.spec.InstanceDirectory, "members", "lead", "config.ini"))
+	if err != nil || !bytes.Contains(ini, []byte("\nexact_token_count = false\n")) ||
+		planDigest(string(ini)) != f.receipt.Snajpagent.ConfigDigest {
+		t.Fatalf("paired worker did not launch its frozen count-off INI: %v", err)
+	}
+	// No caller-issued write, store or provisioning handle survives restart.
+	f.runtime.openProvisionedDelivery, f.runtime.managedPolicy, f.runtime.provision = nil, nil, nil
+	progress, err = cold.runSnajpagentNew(ctx, f.receipt, f.runtime)
+	if !errors.Is(err, sessionlaunch.ErrHeld) || progress.Phase != sessionlaunch.LeadProved {
+		t.Fatalf("cold unknown = %s, %v", progress.Phase, err)
+	}
+	progress, err = cold.runSnajpagentNew(ctx, f.receipt, f.runtime)
+	if err != nil || progress.Phase != sessionlaunch.Ready || progress.Binding.Revision != 3 || progress.Input.Sequence != 25 {
+		t.Fatalf("cold original commit = %s, %v", progress.Phase, err)
+	}
+	awaitInitialInputPeer(t, done)
+
+	progress, err = cold.runTrackedSnajpagentNew(ctx, f.receipt, f.runtime)
+	tracking, trackingErr := session.FindSnajpagentTracking(f.receipt.Workspace, f.receipt.Request.Slug)
+	if err != nil || progress.Phase != sessionlaunch.Ready || trackingErr != nil || !matchesSnajpagentTracking(tracking, f.receipt, "ready") {
+		t.Fatalf("read-only r3 repair = %s, %v; tracking: %v", progress.Phase, err, trackingErr)
+	}
+	assertManagedNewFile(t, path, original)
+	if f.storeUses != 5 || f.owners != 3 || f.renders != 1 || f.peer.started != 1 || f.peer.workersStarted != 1 {
+		t.Fatalf("cold recovery or tracking repair repeated fresh work: store=%d owners=%d render=%d host=%d worker=%d",
+			f.storeUses, f.owners, f.renders, f.peer.started, f.peer.workersStarted)
+	}
+}
+
+func (f *pairedNewFixture) sendClaim(ctx context.Context, id string, publish func(snajpagentDeliveryClaim) error) (resultErr error) {
+	s, receipt := f.server, f.receipt
+	transition, unlock, err := s.acquireTransitionContext(ctx, unix.LOCK_SH)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	_, raw, err := s.readSnajpagentCreationReceipt(receipt.Request.Slug)
+	if err != nil {
+		return err
+	}
+	progress := sessionlaunch.Progress{Lead: f.peer.owner, Binding: session.BackendBinding{
+		Workspace: receipt.Workspace, Slug: receipt.Request.Slug, Backend: snajpagentNewBackend, SessionIncarnation: receipt.Snajpagent.SessionIncarnation,
+	}}
+	ref := snajpagentRetainedInitialInputRef(progress, receipt)
+	claim := snajpagentDeliveryClaim{Recipient: ref.Conversation, Owner: ref.Owner, RequestID: id}
+	gate := func(_ context.Context, run func() error) error { return run() }
+	managed, err := inputdelivery.OpenProvisionedManaged(ctx, s.config.UserStateRoot, f.scope, gate)
+	if err != nil {
+		return err
+	}
+	defer func() { resultErr = joinSnajpagentNewClose(resultErr, closeSnajpagentNewDelivery(ctx, managed)) }()
+	store := snajpagentDeliveryStore{managed: managed, scope: f.scope}
+	return s.withSnajpagentDeliveryClaim(ctx, transition, store, claim, func(ctx context.Context, scope SnajpagentReceiptScope) (SnajpagentReceiptAdmission, error) {
+		if scope.WorkspaceName != receipt.WorkspaceName || scope.Workspace != receipt.Workspace || scope.Slug != receipt.Request.Slug {
+			return SnajpagentReceiptAdmission{}, sessionlaunch.ErrHeld
+		}
+		return SnajpagentReceiptAdmission{
+			DeletionHistorySHA256: receipt.DeletionHistorySHA256, ExpectedReceiptID: receipt.ReceiptID, ExpectedReceiptSHA256: planDigest(string(raw)),
+		}, ctx.Err()
+	}, nil, publish)
+}
+
+func TestSnajpagentPairedNewReciprocalSend(t *testing.T) {
+	f := newPairedNewFixture(t, 2)
+	f.prepareTracking(t)
+	f.stage(t)
+	ctx := t.Context()
+	const otherID = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+	unexpected := func(snajpagentDeliveryClaim) error {
+		t.Error("blocked Send reached publication")
+		return sessionlaunch.ErrHeld
+	}
+	if err := f.sendClaim(ctx, otherID, unexpected); !errors.Is(err, sessionlaunch.ErrHeld) {
+		t.Fatalf("Send without r3 = %v", err)
+	}
+	open := f.runtime.openProvisionedDelivery
+	f.runtime.openProvisionedDelivery = func(ctx context.Context, gate inputdelivery.Gate) (snajpagentDeliveryStore, error) {
+		wait, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+		defer cancel()
+		if err := f.sendClaim(wait, otherID, unexpected); !errors.Is(err, context.DeadlineExceeded) {
+			return snajpagentDeliveryStore{}, fmt.Errorf("Send runtime SH passed the New EX: %v", err)
+		}
+		return open(ctx, gate)
+	}
+	exchange := func(f *pairedNewFixture) func(*initialInputWirePeer, int) error {
+		return func(w *initialInputWirePeer, index int) error {
+			if index == 0 {
+				return f.submit(w, "committed")
+			}
+			return f.passiveLookup(w, "committed")
+		}
+	}
+	done := f.wirePeer(t, 2, 6, exchange(f))
+	progress, err := f.server.runTrackedSnajpagentNew(ctx, f.receipt, f.runtime)
+	if err != nil || progress.Binding.Revision != 3 || f.storeUses != 6 {
+		t.Fatalf("New wins runtime EX = %s, %v, store=%d", progress.Phase, err, f.storeUses)
+	}
+	awaitInitialInputPeer(t, done)
+	if err := f.sendClaim(ctx, f.receipt.Request.InitialInput.OperationID, unexpected); !errors.Is(err, errSnajpagentDeliveryClaimCollision) {
+		t.Fatalf("same native ID after r3 = %v", err)
+	}
+
+	receipt := f.receipt
+	receipt.Request.Slug = "2026-12-11-other"
+	receipt.Request.PreparationID = "87777777-7777-4777-8777-777777777777"
+	receipt.ReceiptID = strings.Repeat("b", 64)
+	receipt.DeletionHistorySHA256, err = session.CompletedRemovalHistory(receipt.Workspace, receipt.Request.Slug, f.server.config.UserStateRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt.Snajpagent.HostInstanceID = "91111111-1111-4111-8111-111111111111"
+	receipt.Snajpagent.HostRequestID = "92222222-2222-4222-8222-222222222222"
+	receipt.Snajpagent.WorkerRequestID = "93333333-3333-4333-8333-333333333333"
+	receipt.Snajpagent.SessionIncarnation, receipt.Snajpagent.LeadIncarnation = strings.Repeat("f", 64), strings.Repeat("4", 64)
+	prepared := f.prepared
+	snapshot := *prepared.Preparation.Snapshot
+	snapshot.Input.CustomName = "other"
+	prepared.Preparation.Snapshot = &snapshot
+	prepared.Preparation.InputDigest = versionedPreparationDigest(snapshot.Input, prepared.Preparation.InputVersion)
+	prepared.Preparation.SnapshotDigest = preparationDigest(&snapshot)
+	receipt.Request.PreparationDigest = prepared.Preparation.SnapshotDigest
+	prepared.Preparation.Slug, prepared.Preparation.RequestID, prepared.Preparation.ReceiptID, prepared.Preparation.Epoch =
+		receipt.Request.Slug, receipt.Request.PreparationID, receipt.ReceiptID, receipt.DeletionHistorySHA256
+	peer := newSnajpagentCompositionPeer()
+	peer.owner.SessionID, peer.owner.InstanceID, peer.owner.PID = strings.Repeat("5", 32), strings.Repeat("6", 32), 457
+	other := attachPairedNewFixture(t, f.server, prepared, receipt, f.server.config.SnajpagentNew, f.runtime.Provider, peer, f.scope.StoreVersion)
+	if other.spec.InstanceDirectory == f.spec.InstanceDirectory || other.peer.owner == f.peer.owner {
+		t.Fatal("second slug shared the first instance")
+	}
+	secondWire := other.wirePeer(t, 2, 6, exchange(other))
+	// The Send preflight has positively joined the original Ready lead and
+	// retains runtime SH during publication. Exercise New while it is held.
+	if err := f.sendClaim(ctx, otherID, func(snajpagentDeliveryClaim) error {
+		wait, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+		defer cancel()
+		if _, err := f.run(wait); !errors.Is(err, context.DeadlineExceeded) {
+			return fmt.Errorf("New runtime EX passed the Send SH: %v", err)
+		}
+		progress, err := other.run(ctx)
+		if err == nil && (progress.Binding.Revision != 3 || other.storeUses != 6) {
+			err = fmt.Errorf("different slug New = %s, store=%d", progress.Phase, other.storeUses)
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	awaitInitialInputPeer(t, secondWire)
+	if f.storeUses != 6 || f.owners != 2 || f.renders != 1 || other.owners != 2 || f.peer.started != 1 || other.peer.started != 1 {
+		t.Fatalf("lock order repeated work or shared an owner: New1 %d/%d/%d, New2 %d/%d",
+			f.storeUses, f.owners, f.renders, other.storeUses, other.owners)
+	}
+}
+
+func TestSnajpagentPairedNewUnconfirmedCompoundSync(t *testing.T) {
+	f := newPairedNewFixture(t, 2)
+	f.stage(t)
+	ctx := t.Context()
+	lostSync := errors.New("fixture lost compound directory sync")
+	syncs := 0
+	f.server.preparationSync = func(dir string) error {
+		syncs++
+		issuance, err := f.server.readSnajpagentInitialInput(f.receipt)
+		if dir != f.server.creationDirectory() || err != nil || issuance.Wire != f.prepared.Wire {
+			t.Errorf("sync cut missed the compound publication: %v", err)
+		}
+		return lostSync
+	}
+	done := f.wirePeer(t, 2, 6, func(w *initialInputWirePeer, index int) error {
+		if index == 0 {
+			if err := f.exchange(w, true); err != nil {
+				return err
+			}
+			return w.closed()
+		}
+		return f.passiveLookup(w, "unknown")
+	})
+	if _, err := f.run(ctx); !errors.Is(err, lostSync) || !errors.Is(err, sessionlaunch.ErrHeld) || syncs != 1 {
+		t.Fatalf("unconfirmed compound publication = %v, syncs=%d", err, syncs)
+	}
+	path := f.server.snajpagentInitialInputPath(f.receipt)
+	original, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.run(ctx); !errors.Is(err, sessionlaunch.ErrHeld) {
+		t.Fatalf("unconfirmed compound received a fresh dispatch: %v", err)
+	}
+	awaitInitialInputPeer(t, done)
+	assertManagedNewFile(t, path, original)
+	if syncs != 1 || f.storeUses != 6 || f.owners != 2 || f.renders != 1 {
+		t.Fatalf("passive recovery repeated fresh work: syncs=%d store=%d owners=%d renders=%d", syncs, f.storeUses, f.owners, f.renders)
+	}
+}
+
+func pairedNewDeliveryFDs(t *testing.T, db string) int {
+	t.Helper()
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	for _, entry := range entries {
+		target, err := os.Readlink(filepath.Join("/proc/self/fd", entry.Name()))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch strings.TrimSuffix(target, " (deleted)") {
+		case db, db + "-wal", db + "-shm", db + "-journal":
+			count++
+		}
+	}
+	return count
+}
+
+func TestSnajpagentPairedNewClosesUnboundStore(t *testing.T) {
+	for _, name := range []string{"raw without scope", "raw with scope", "wrong version", "crossed name", "crossed workspace", "crossed state root"} {
+		t.Run(name, func(t *testing.T) {
+			version := 2
+			raw := strings.HasPrefix(name, "raw ")
+			if raw {
+				version = 1
+			}
+			f := newPairedNewFixture(t, version)
+			f.stage(t)
+			ctx, s := t.Context(), f.server
+			root := s.config.UserStateRoot
+			scope := f.scope
+			actualRoot := root
+			if name == "crossed state root" {
+				actualRoot = t.TempDir()
+				if err := os.MkdirAll(filepath.Dir(inputdelivery.ManagedProvisionPath(actualRoot, scope.Workspace)), 0700); err != nil {
+					t.Fatal(err)
+				}
+				withFixtureTransition := func() (err error) {
+					_, release, err := s.acquireTransitionContext(ctx, unix.LOCK_EX)
+					if err != nil {
+						return err
+					}
+					defer release()
+					gate := func(_ context.Context, run func() error) error { return run() }
+					managed, err := inputdelivery.ProvisionManaged(ctx, actualRoot, scope, gate,
+						func(context.Context, inputdelivery.ManagedProvisionScope) error { return nil })
+					return joinSnajpagentNewClose(err, closeSnajpagentNewDelivery(ctx, managed))
+				}
+				if err := withFixtureTransition(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			db := inputdelivery.ManagedPath(actualRoot, scope.Workspace)
+			var openFDs int
+			f.runtime.openProvisionedDelivery = func(ctx context.Context, gate inputdelivery.Gate) (snajpagentDeliveryStore, error) {
+				counted := func(ctx context.Context, run func() error) error {
+					f.storeUses++
+					return gate(ctx, run)
+				}
+				if raw {
+					managed, err := inputdelivery.OpenManaged(ctx, actualRoot, scope.Workspace, counted)
+					openFDs = pairedNewDeliveryFDs(t, db)
+					label := scope
+					if name == "raw without scope" {
+						label = inputdelivery.ManagedProvisionScope{}
+					}
+					return snajpagentDeliveryStore{managed: managed, scope: label}, err
+				}
+				managed, err := inputdelivery.OpenProvisionedManaged(ctx, actualRoot, scope, counted)
+				openFDs = pairedNewDeliveryFDs(t, db)
+				label := scope
+				switch name {
+				case "wrong version":
+					label.StoreVersion = 0
+				case "crossed name":
+					label.WorkspaceName = "other"
+				case "crossed workspace":
+					label.Workspace = "/other"
+				}
+				return snajpagentDeliveryStore{managed: managed, scope: label}, err
+			}
+			progress, err := f.run(ctx)
+			if !errors.Is(err, sessionlaunch.ErrHeld) || progress.Phase != sessionlaunch.LeadProved ||
+				progress.Lead != f.peer.owner || f.owners != 0 || f.peer.started != 1 || f.peer.workersStarted != 1 {
+				t.Fatalf("unbound store reached an effect: phase=%s owner checks=%d error=%v", progress.Phase, f.owners, err)
+			}
+			f.noIssuance(t)
+			wantCalls := 4
+			if raw {
+				wantCalls = 2
+			}
+			if openFDs == 0 || pairedNewDeliveryFDs(t, db) != 0 || f.storeUses != wantCalls {
+				t.Fatalf("unbound handle was not closed before probes: initial FDs=%d, gate calls=%d, want %d", openFDs, f.storeUses, wantCalls)
+			}
+		})
+	}
+}
+
+func TestSnajpagentPairedNewClosesStoreOnLateHold(t *testing.T) {
+	for _, test := range []struct {
+		name, fault string
+		cancelled   bool
+	}{
+		{name: "withdrawn", fault: "registration"},
+		{name: "cancelled", fault: "registration", cancelled: true},
+		{name: "unproved provision record", fault: "provision"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newPairedNewFixture(t, 2)
+			f.stage(t)
+			s := f.server
+			db := inputdelivery.ManagedPath(s.config.UserStateRoot, f.receipt.Workspace)
+			countDeliveryFDs := func() int { return pairedNewDeliveryFDs(t, db) }
+			if open := countDeliveryFDs(); open != 0 {
+				t.Fatalf("fixture started with %d open delivery descriptors", open)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			withdrawn := errors.New("fixture registration withdrawn after opening delivery")
+			var failures, openAtFailure int
+			want := error(withdrawn)
+			if test.fault == "registration" {
+				registered := s.config.CheckWorkspaceRegistration
+				s.config.CheckWorkspaceRegistration = func(ctx context.Context, name, root string) error {
+					// The owning connection opens before the third gate call.
+					if f.storeUses < 3 {
+						return registered(ctx, name, root)
+					}
+					failures++
+					openAtFailure = countDeliveryFDs()
+					if test.cancelled {
+						cancel()
+						return errors.Join(withdrawn, ctx.Err())
+					}
+					return withdrawn
+				}
+				if test.cancelled {
+					want = context.Canceled
+				}
+			} else {
+				want = os.ErrNotExist
+				marker := inputdelivery.ManagedProvisionPath(s.config.UserStateRoot, f.receipt.Workspace)
+				open := f.runtime.openProvisionedDelivery
+				f.runtime.openProvisionedDelivery = func(ctx context.Context, gate inputdelivery.Gate) (snajpagentDeliveryStore, error) {
+					return open(ctx, func(ctx context.Context, run func() error) error {
+						// Lose the record at the final validation in the opener.
+						if f.storeUses == 3 {
+							failures++
+							openAtFailure = countDeliveryFDs()
+							if err := os.Remove(marker); err != nil {
+								t.Error(err)
+							}
+						}
+						return gate(ctx, run)
+					})
+				}
+			}
+			_, err := f.run(ctx)
+			if !errors.Is(err, sessionlaunch.ErrHeld) || !errors.Is(err, want) ||
+				failures != 1 || openAtFailure == 0 {
+				t.Fatalf("late delivery hold = %v, failures=%d, open at failure=%d", err, failures, openAtFailure)
+			}
+			f.noIssuance(t)
+			if f.owners != 0 || f.peer.started != 1 || f.peer.workersStarted != 1 {
+				t.Fatal("late delivery hold reached the native input owner or launched again")
+			}
+			if open := countDeliveryFDs(); open != 0 {
+				t.Fatalf("late delivery hold retained %d delivery descriptors", open)
+			}
+			if f.storeUses != 4 {
+				t.Fatalf("store gate calls=%d, want three open calls and close", f.storeUses)
+			}
+		})
+	}
 }

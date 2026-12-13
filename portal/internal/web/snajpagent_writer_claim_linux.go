@@ -15,7 +15,40 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/stop"
 )
 
-func (s *Server) preflightSnajpagentStop(ctx context.Context, transition *os.File, store *inputdelivery.ManagedStore, lead sessionlaunch.LeadCustody,
+// snajpagentDeliveryStore keeps the trusted provisioning scope next to the
+// admitted handle. Zero and version 1 retain the gateway-only claim rules;
+// version 2 additionally participates in reciprocal selection exclusion.
+type snajpagentDeliveryStore struct {
+	managed *inputdelivery.ManagedStore
+	scope   inputdelivery.ManagedProvisionScope
+}
+
+func (s *Server) snajpagentDeliveryStoreV2(store snajpagentDeliveryStore) (bool, error) {
+	if store.managed == nil {
+		return false, sessionlaunch.ErrHeld
+	}
+	if store.scope == (inputdelivery.ManagedProvisionScope{}) {
+		raw := inputdelivery.ManagedProvisionScope{Workspace: s.config.Workspace, StoreVersion: 1}
+		if !store.managed.MatchesManagedScope(s.config.UserStateRoot, raw) {
+			return false, sessionlaunch.ErrHeld
+		}
+		return false, nil
+	}
+	if store.scope.WorkspaceName != s.config.WorkspaceName || store.scope.Workspace != s.config.Workspace ||
+		!store.managed.MatchesManagedScope(s.config.UserStateRoot, store.scope) {
+		return false, sessionlaunch.ErrHeld
+	}
+	switch store.scope.StoreVersion {
+	case 0, 1:
+		return false, nil
+	case 2:
+		return true, nil
+	default:
+		return false, sessionlaunch.ErrHeld
+	}
+}
+
+func (s *Server) preflightSnajpagentStop(ctx context.Context, transition *os.File, store snajpagentDeliveryStore, lead sessionlaunch.LeadCustody,
 	target stop.Target, pauseID, cancelID string,
 ) error {
 	if target.OriginalRoot != lead.Owner.SessionID || pauseID == cancelID {
@@ -26,7 +59,7 @@ func (s *Server) preflightSnajpagentStop(ctx context.Context, transition *os.Fil
 
 // The paired Change caller takes transition EX before admitting the workspace.
 // This also excludes publications for other slugs in the provider directory.
-func (s *Server) preflightSnajpagentProvider(ctx context.Context, transition *os.File, store *inputdelivery.ManagedStore,
+func (s *Server) preflightSnajpagentProvider(ctx context.Context, transition *os.File, store snajpagentDeliveryStore,
 	lead sessionlaunch.LeadCustody, scope primaryselection.Scope, origin primaryselection.Origin, requestID string,
 ) error {
 	expected := primaryselection.Origin{
@@ -47,11 +80,11 @@ func (s *Server) preflightSnajpagentProvider(ctx context.Context, transition *os
 // The caller keeps transition SH, creation EX, and destination runtime EX.
 // It supplies the admitted workspace store, the original proved progress and
 // the prospective issuance after proving the compound slot absent.
-func (s *Server) preflightSnajpagentNew(ctx context.Context, transition *os.File, store *inputdelivery.ManagedStore,
+func (s *Server) preflightSnajpagentNew(ctx context.Context, transition *os.File, store snajpagentDeliveryStore,
 	receipt snajpagentCreationReceipt, spec sessionlaunch.Spec, progress sessionlaunch.Progress, issuance snajpagentInitialInputIssuance,
 ) error {
 	binding, input := progress.Binding, receipt.Request.InitialInput
-	if store == nil || progress.Phase != sessionlaunch.LeadProved || progress.Input != (sessionview.Receipt{}) ||
+	if store.managed == nil || progress.Phase != sessionlaunch.LeadProved || progress.Input != (sessionview.Receipt{}) ||
 		binding.Revision != 2 || binding.State != "creating" || s.config.PackageRoot == "" ||
 		spec.Descriptor.AppStorePath != s.config.PackageRoot ||
 		receipt.validate(s.config.WorkspaceName, s.config.Workspace, receipt.Request.Slug) != nil ||
@@ -72,11 +105,11 @@ func (s *Server) preflightSnajpagentNew(ctx context.Context, transition *os.File
 // current authority and locks. It admits the existing store for this exact
 // workspace and state root with a Gate borrowing its transition, and retains
 // that transition and destination exclusion through first publication.
-func (s *Server) checkSnajpagentWriterClaims(ctx context.Context, transition *os.File, store *inputdelivery.ManagedStore, lead sessionlaunch.LeadCustody,
+func (s *Server) checkSnajpagentWriterClaims(ctx context.Context, transition *os.File, store snajpagentDeliveryStore, lead sessionlaunch.LeadCustody,
 	target agentbackend.ExecutionHandle, revision uint64, owner ownerlaunch.Owner, ids ...string,
 ) error {
 	ref, binding := target.Conversation, lead.Binding
-	if store == nil || lead.Phase != sessionlaunch.InputProved || lead.Spec.Worker.ManagedNewV1 == "" ||
+	if store.managed == nil || lead.Phase != sessionlaunch.InputProved || lead.Spec.Worker.ManagedNewV1 == "" ||
 		!snajpagentNativeID.MatchString(lead.Input.RequestID) ||
 		ref.Session.Workspace != s.config.Workspace || ref.Session.Workspace != binding.Workspace ||
 		ref.Session.Slug != binding.Slug || ref.Session.Incarnation != binding.SessionIncarnation ||
@@ -102,9 +135,13 @@ func (s *Server) checkSnajpagentWriterClaims(ctx context.Context, transition *os
 	return s.requireSnajpagentWriterClaimMisses(ctx, store, ref, owner, ids...)
 }
 
-func (s *Server) requireSnajpagentWriterClaimMisses(ctx context.Context, store *inputdelivery.ManagedStore,
+func (s *Server) requireSnajpagentWriterClaimMisses(ctx context.Context, store snajpagentDeliveryStore,
 	ref agentbackend.ConversationRef, owner ownerlaunch.Owner, ids ...string,
 ) error {
+	v2, err := s.snajpagentDeliveryStoreV2(store)
+	if err != nil {
+		return err
+	}
 	root, workspace := s.config.UserStateRoot, ref.Session.Workspace
 	stopDir, err := (stop.Store{Root: root}).RetainedDirectory(ref)
 	if err != nil {
@@ -114,14 +151,25 @@ func (s *Server) requireSnajpagentWriterClaimMisses(ctx context.Context, store *
 	if !emptySnajpagentClaimDirectory(root, stopDir) || !emptySnajpagentClaimDirectory(root, providerDir) {
 		return sessionlaunch.ErrHeld
 	}
+	if v2 {
+		pending, err := store.managed.SelectionPending(ctx)
+		if err != nil {
+			return err
+		}
+		if pending {
+			return errSnajpagentDeliveryClaimCollision
+		}
+	}
 
 	for _, id := range ids {
-		_, err := store.Claimed(ctx, inputdelivery.ManagedClaim{
+		_, err := store.managed.Claimed(ctx, inputdelivery.ManagedClaim{
 			SessionID: owner.SessionID, InstanceID: owner.InstanceID, RequestID: id,
 		})
 		switch {
 		case errors.Is(err, inputdelivery.ErrNotFound):
 			continue
+		case errors.Is(err, inputdelivery.ErrConflict):
+			return errSnajpagentDeliveryClaimCollision
 		case err != nil:
 			return err
 		default:

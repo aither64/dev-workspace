@@ -17,6 +17,15 @@ const (
 	EnrollmentUnknown    EnrollmentState = "unknown"
 )
 
+// GatewayTurnsMode selects the paired gateway contract. The zero value
+// keeps the legacy contract.
+type GatewayTurnsMode string
+
+const (
+	GatewayTurnsRead  GatewayTurnsMode = "read"
+	GatewayTurnsWrite GatewayTurnsMode = "write"
+)
+
 // SnajpagentNewServices is supplied only by trusted installed portal startup.
 // CheckAuthority reopens the root-managed declaration and checks the selected
 // package. The creation owner independently checks registration and generation
@@ -33,7 +42,16 @@ type SnajpagentNewServices struct {
 	// GatewayTextV1 carries the installed declaration's text-only mode for
 	// the qualified audience and pair. Mutations require fresh admission.
 	GatewayTextV1 bool
+	// GatewayTurns selects the paired contract. It grants no operation.
+	GatewayTurns GatewayTurnsMode
 
 	// Tests supply an isolated catalog. The installed default is host-owned.
 	readProviderCatalog func() (codexproviders.Catalog, error)
+}
+
+func (s *Server) snajpagentGatewayTurns() GatewayTurnsMode {
+	if services := s.config.SnajpagentNew; services != nil {
+		return services.GatewayTurns
+	}
+	return ""
 }
