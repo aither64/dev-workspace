@@ -40,15 +40,15 @@ func (s *Server) publishSnajpagentTeamJSON(ctx context.Context, w http.ResponseW
 	transport.finish()
 }
 
-func (s *Server) snajpagentTeamMemberScope(roster *teamruntime.SnajpagentRoster, member teamruntime.SnajpagentRosterMember, generation string) string {
-	if member.Ready == nil || roster == nil || generation == "" {
+func (s *Server) snajpagentTeamMemberScope(roster *teamruntime.SnajpagentRoster, member teamruntime.SnajpagentRosterMember, custody string) string {
+	if member.Ready == nil || roster == nil || custody == "" {
 		return ""
 	}
 	key := s.snajpagentHistory.key
 	mac := hmac.New(sha256.New, key[:])
 	for _, field := range []string{"team-member-v1", roster.Workspace, roster.Slug,
 		roster.RootCreationID, strconv.FormatUint(roster.Revision, 10), member.AddID, member.Incarnation,
-		member.Ready.SessionID, member.Ready.InstanceID, generation} {
+		member.Ready.SessionID, member.Ready.InstanceID, custody} {
 		_, _ = mac.Write([]byte(field + "\x00"))
 	}
 	return hex.EncodeToString(mac.Sum(nil))
@@ -72,6 +72,10 @@ func (s *Server) snajpagentTeamThreadAPI(w http.ResponseWriter, r *http.Request,
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), snajpagentTeamReadTimeout)
 	defer cancel()
+	if summary.Archived {
+		s.serveSnajpagentArchivedMember(ctx, w, r, summary.Slug, address[0], cursor)
+		return true
+	}
 	config := s.snajpagentTeamRequestConfig(r, summary.Slug)
 	op, err := OpenSnajpagentTeamScope(ctx, config, false, false, "", nil)
 	if err != nil {
@@ -278,4 +282,119 @@ func (s *Server) setSnajpagentTeamPage(ctx context.Context, r *http.Request, dat
 	data.TeamView, data.ProtectedTeam, data.TeamExecutionAccess = view, true, "full_access"
 	data.TeamRoles = teamRoles(s.directTeamPresets())
 	data.TeamOperatorScope = SnajpagentTeamScopeKey(lead.binding)
+}
+
+// dispatchSnajpagentArchivedTeamRead precedes ordinary session lookup. The
+// archive-owned read is available only through the protected member scope.
+func (s *Server) dispatchSnajpagentArchivedTeamRead(w http.ResponseWriter, r *http.Request, parts []string) bool {
+	if len(parts) != 2 || parts[1] != "team-thread" || !s.retainedSnajpagentTeam(parts[0]) {
+		return false
+	}
+	tracking, err := session.FindSnajpagentTracking(s.config.Workspace, parts[0])
+	if err != nil || tracking == nil || !tracking.Archived {
+		return false
+	}
+	if r.Method != http.MethodGet || r.URL.EscapedPath() != "/api/sessions/"+parts[0]+"/team-thread" || !s.snajpagentTeamThreadAPI(w, r, tracking) {
+		http.NotFound(w, r)
+	}
+	return true
+}
+
+func (s *Server) serveSnajpagentArchivedMember(ctx context.Context, w http.ResponseWriter, r *http.Request, slug, address string,
+	cursor backend.HistoryCursor,
+) {
+	if r.Method != http.MethodGet || s.checkSnajpagentTeamOperator(ctx, r) != nil || s.snajpagentHistoryIssuer() == nil {
+		http.NotFound(w, r)
+		return
+	}
+	archived, err := s.openSnajpagentArchivedHistory(ctx, s.snajpagentHistoryScope(slug))
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer archived.release()
+	roster, err := archivedTeamRoster(archived)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	for i, m := range roster.Members {
+		if m.Selection.Address != address {
+			continue
+		}
+		memberScope := s.snajpagentTeamMemberScope(&roster, m, archived.record.OperationID)
+		authority := r.Header.Values(snajpagentConversationScopeHeader)
+		seal := archived.record.Cohort.Members[i]
+		if memberScope == "" || len(authority) != 1 || authority[0] != memberScope || m.Ready.SessionID != seal.Sampled.Owner.SessionID ||
+			m.Ready.InstanceID != seal.Sampled.Owner.InstanceID || m.Ready.InputID != seal.FirstInput.RequestID ||
+			m.AddID != seal.Worker.Worker.AddID || m.Incarnation != seal.Worker.Worker.MemberIncarnation {
+			break
+		}
+		cut := archived.record.Cohort.memberCut(i)
+		ref := agentbackend.ConversationRef{Session: roster.Scope(), Backend: snajpagentNewBackend,
+			Member: address, Incarnation: m.Incarnation, NativeID: cut.Owner.SessionID}
+		id := backend.Identity{BackendID: string(ref.Backend), ScopeKey: memberScope, ConversationID: cut.Owner.SessionID,
+			Generation: cut.Owner.InstanceID, Directory: cut.Dotdir}
+		admission := history.StoppedProtectedAdmission{Conversation: ref, Identity: id, Journal: cut,
+			PolicyRevision: "protected-team-member-v1", InitialID: seal.FirstInput.RequestID, InitialSequence: seal.FirstInput.Sequence}
+		pool := history.NewHelperPool()
+		defer pool.Close()
+		reader, err := pool.OpenStoppedProtectedReader(ctx, admission, s.snajpagentHistory.key,
+			func(ctx context.Context, current history.StoppedProtectedAdmission) error {
+				if current != admission || archived.recheck(ctx) != nil || s.checkSnajpagentTeamOperator(ctx, r) != nil {
+					return history.ErrSourceLost
+				}
+				return nil
+			})
+		if err != nil {
+			break
+		}
+		defer reader.Close()
+		page, err := reader.ReadPage(ctx, id, cursor)
+		if err != nil || reader.Recheck(ctx) != nil || s.checkSnajpagentTeamOperator(ctx, r) != nil {
+			break
+		}
+		page.ThreadID = memberScope
+		s.publishSnajpagentTeamJSON(ctx, w, map[string]any{"member": address, "transcript": page})
+		return
+	}
+	http.NotFound(w, r)
+}
+
+func archivedTeamRoster(archived *snajpagentArchivedHistory) (teamruntime.SnajpagentRoster, error) {
+	var zero teamruntime.SnajpagentRoster
+	c := archived.record.Cohort
+	if c == nil || archived.record.Phase != "drained" {
+		return zero, teamruntime.ErrSnajpagentTeamHeld
+	}
+	scope := archived.audience.receipt
+	teams, err := teamruntime.NewStore(scope.UserStateRoot, scope.Workspace)
+	if err != nil {
+		return zero, err
+	}
+	roster, err := teams.LoadSnajpagent(scope.Slug)
+	if err != nil || len(roster.Members) != len(c.Members) || !c.matchesTerminalRoster(roster) {
+		return zero, teamruntime.ErrSnajpagentTeamHeld
+	}
+	return roster, nil
+}
+
+func (s *Server) setSnajpagentArchivedTeamPage(ctx context.Context, r *http.Request, data *pageData, archived *snajpagentArchivedHistory) {
+	if s.checkSnajpagentTeamOperator(ctx, r) != nil {
+		return
+	}
+	roster, err := archivedTeamRoster(archived)
+	if err != nil {
+		return
+	}
+	view := &teamManagementView{Rows: []teamMemberView{{Address: "lead", State: "archived", StateLabel: "Archived"}}}
+	for _, m := range roster.Members {
+		if m.Ready == nil {
+			return
+		}
+		view.Rows = append(view.Rows, teamMemberView{Address: m.Selection.Address, State: "archived", StateLabel: "Archived",
+			Model: m.Selection.Model, Effort: m.Selection.Effort, Access: m.Selection.Access, ProtectedHistory: true,
+			Scope: s.snajpagentTeamMemberScope(&roster, m, archived.record.OperationID)})
+	}
+	data.TeamView, data.ProtectedTeam = view, true
 }

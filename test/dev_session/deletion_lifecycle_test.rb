@@ -4,6 +4,28 @@ require_relative '../support/dev_session_test_case'
 
 class DevSessionTest < Minitest::Test
   def test_snajpagent_delete_reuses_metadata_and_keeps_private_custody
+    assert_managed_delete_retains_selectors(cohort: false)
+  end
+
+  def test_snajpagent_team_delete_keeps_original_selector_and_moves_revoked_roster
+    assert_managed_delete_retains_selectors(cohort: true)
+  end
+
+  def test_snajpagent_cohort_capacity_holds_before_the_lifecycle_fence
+    with_workspace do |workspace|
+      slug = '2026-06-06-managed-delete'
+      runner = runner_for(workspace, authority_dir: File.join(workspace, 'authority'))
+      sample = {'schema' => 4, 'phase' => 'sampled', 'sample' => {'journal' => {}},
+                'cohort' => {'members' => [{'sampled' => {}}], 'irc' => {'state' => 'enabled'}}}
+      limit = DevSession::AUTHORITY_MAX_SIZE
+      removal = {'snajpagent' => sample, 'worktrees' => ['a' * (limit - 4096)]}
+      error = assert_raises(DevSession::Error) { runner.send(:write_removal_journal!, slug, removal) }
+      assert_equal('managed snajpagent archive evidence exceeds its bound', error.message)
+      refute(File.exist?(runner.send(:lifecycle_journal_file, slug, 'delete')))
+    end
+  end
+
+  def assert_managed_delete_retains_selectors(cohort:)
     with_workspace do |workspace|
       slug = '2026-06-06-managed-delete'
       operation = 'a' * 64
@@ -28,13 +50,26 @@ class DevSessionTest < Minitest::Test
                      'receipt_id' => receipt_id, 'receipt_sha256' => Digest::SHA256.hexdigest(receipt_bytes),
                      'lead_incarnation' => 'd' * 64}
       }
+      if cohort
+        original_roster = JSON.generate({'schema' => 6, 'irc' => {'state' => 'enabled'}}) + "\n"
+        revoked_roster = JSON.generate({'schema' => 6, 'irc' => {'state' => 'revoked'}}) + "\n"
+        sample['schema'] = 4
+        sample['sample']['journal'] = {}
+        sample['cohort'] = {'roster_sha256' => Digest::SHA256.hexdigest(original_roster.chomp),
+                            'irc' => {'state' => 'enabled'}, 'members' => [{'sampled' => {}}]}
+      end
       paths = runner.send(:snajpagent_removal_paths, slug, {'snajpagent' => sample, 'snajpagent_tracking' => {}})
       binding = {
         'schema' => 1, 'workspace' => workspace, 'slug' => slug, 'backend' => 'snajpagent', 'backend_contract' => 1,
         'session_incarnation' => 'b' * 64, 'creation_receipt_id' => receipt_id, 'revision' => 3, 'state' => 'ready',
         'conversations' => [{'address' => 'lead', 'incarnation' => 'd' * 64, 'native_id' => '1' * 32, 'state' => 'ready'}]
       }
+      if cohort
+        binding['revision'] = 5
+        binding['conversations'] << {'address' => 'implementer0', 'incarnation' => '9' * 64, 'native_id' => '2' * 32, 'state' => 'ready'}
+      end
       expected = {'creation' => receipt_bytes, 'binding' => JSON.generate(binding), 'continuation' => '{}', 'input' => '{}'}
+      expected['roster'] = original_roster if cohort
       expected.each do |name, bytes|
         FileUtils.mkdir_p(File.dirname(paths.fetch(name)), mode: 0700)
         File.write(paths.fetch(name), bytes, perm: 0600)
@@ -50,7 +85,12 @@ class DevSessionTest < Minitest::Test
         else
           saved = load_removal_journal(slug)
           raise 'effect before durable removal' unless saved['phase'] == 'thread_retiring' && saved.fetch('snajpagent') == sample
-          sample.merge('phase' => 'drained', 'prepare' => {'Generation' => 7}, 'receipt' => {}, 'drained' => {})
+          drained = sample.merge('phase' => 'drained', 'prepare' => {'Generation' => 7}, 'receipt' => {}, 'drained' => {})
+          if cohort
+            File.write(paths.fetch('roster'), revoked_roster, perm: 0600)
+            drained['cohort'] = sample.fetch('cohort').merge('final' => {'roster_sha256' => Digest::SHA256.hexdigest(revoked_roster.chomp)})
+          end
+          drained
         end
       end
       runner.define_singleton_method(:retire_portal_thread!) { |*| raise 'selected Codex retirement' }
@@ -76,6 +116,10 @@ class DevSessionTest < Minitest::Test
       marker = JSON.parse(File.read(File.join(recovery, 'recovery.json')))
       assert_equal([3, 'removed', operation], marker.values_at('schema', 'phase', 'operation_id'))
       assert_equal(digest, Digest::SHA256.file(File.join(recovery, 'work', 'portal.yml')).hexdigest)
+      if cohort
+        assert_equal(sample.dig('cohort', 'roster_sha256'), marker.dig('snajpagent_selectors', 'roster'))
+        expected['roster'] = revoked_roster
+      end
       expected.each do |name, bytes|
         refute(File.exist?(paths.fetch(name)))
         assert_equal(bytes, File.binread(File.join(recovery, 'snajpagent-selectors', name + '.json')))

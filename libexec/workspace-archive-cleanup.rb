@@ -302,6 +302,7 @@ module DevSession
         'schema' => journal.key?('pi') ? 4 : (journal.key?('snajpagent') ? 5 : (journal.fetch('schema') >= 4 ? 3 : (journal.fetch('mode') == 'archived' ? 2 : 1))), 'sealed' => true, 'inventory' => inventory,
         'inventory_sha256' => inventory_digest(inventory), 'completed' => false
       )
+      @runner.require_snajpagent_cohort_capacity!(sidecar, MAX_BYTES)
       @runner.archive_cleanup_prepare_storage!
       write(sidecar, create: true)
       sidecar

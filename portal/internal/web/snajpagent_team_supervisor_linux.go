@@ -207,20 +207,20 @@ func SnajpagentSupervisorTeam(config SnajpagentTeamConfig, helper string) *super
 			member, exists := op.member(wire.Member)
 			if !exists || wire.Member != grant.Member || wire.Generation != grant.Generation ||
 				(wire.Operation == "irc-activate" && grant.State != "enabled") ||
-				(wire.Operation == "irc-release" && grant.State != "closing") ||
-				cohort.LeadRef != op.Custody.Worker || cohort.Lead.Owner != op.Custody.Owner ||
-				cohort.Lead.Owner.SessionID != grant.LeadSession || cohort.Lead.Owner.InstanceID != grant.LeadInstance ||
-				cohort.Member.Owner.SessionID != grant.MemberSession || cohort.Member.Owner.InstanceID != grant.MemberInstance {
+				(wire.Operation == "irc-release" && grant.State != "closing") {
 				return teamruntime.ErrSnajpagentTeamHeld
 			}
-			if wire.Operation == "irc-activate" {
-				store, err := op.Delivery(ctx)
-				if err != nil {
-					return err
-				}
-				if _, _, err := teamruntime.ReadySnajpagentMember(ctx, store, op.leadCaller().Session, member, cohort.MemberRef, cohort.Member.Owner); err != nil {
-					return err
-				}
+			store, err := op.Delivery(ctx)
+			if err != nil {
+				return err
+			}
+			current, err := teamruntime.CurrentSnajpagentReadyMember(ctx, store, op.leadCaller().Session, member, op.Custody)
+			lead := op.Custody
+			leadProof := supervisor.WorkerReceipt{RequestID: lead.Worker.RequestID, State: supervisor.WorkerReady,
+				Owner: lead.Owner, PreviousOwner: lead.Spec.Worker.ManagedResume.Owner}
+			if err != nil || !matchesSnajpagentIRCGrant(*grant, lead, current) || cohort.LeadRef != lead.Worker || cohort.Lead != leadProof ||
+				cohort.MemberRef != current.WorkerRef || cohort.Member != current.Worker {
+				return teamruntime.ErrSnajpagentTeamHeld
 			}
 			if err := op.Check(ctx); err != nil {
 				return err

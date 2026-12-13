@@ -2599,6 +2599,9 @@ func (s *Server) sessionAPI(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	if s.dispatchSnajpagentArchivedTeamRead(w, r, parts) {
+		return
+	}
 	if s.dispatchSnajpagentActivityRoutes(w, r, parts) || s.dispatchSnajpagentNavigation(w, r, parts) {
 		return
 	}

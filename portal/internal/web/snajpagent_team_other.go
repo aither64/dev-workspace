@@ -34,3 +34,7 @@ func (s *Server) holdSnajpagentCommunicationRead(context.Context, communication.
 func (s *Server) snajpagentTeamLifecycleControls(context.Context, session.BackendBindingStore, session.BackendBinding) bool {
 	return false
 }
+
+func (s *Server) dispatchSnajpagentArchivedTeamRead(http.ResponseWriter, *http.Request, []string) bool {
+	return false
+}

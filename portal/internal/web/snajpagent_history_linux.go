@@ -1198,6 +1198,7 @@ func (s *Server) snajpagentArchivedHistoryLanding(w http.ResponseWriter, req *ht
 		Session: &summary,
 	}
 	s.setSnajpagentLifecyclePage(ctx, &data, &summary)
+	s.setSnajpagentArchivedTeamPage(ctx, req, &data, archived)
 	s.render(transport, "session", data)
 	transport.finish()
 	return true

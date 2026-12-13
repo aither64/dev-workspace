@@ -185,11 +185,15 @@ func archiveCohortFitsTerminalPair(pair *snajpagentArchivePair) bool {
 		}
 	}
 	for _, current := range []snajpagentArchiveDocument{pair.journal, pair.sidecar} {
+		limit := 64 << 10
+		if current.value["schema"] == json.Number("5") && current.path == pair.sidecar.path {
+			limit = snajpagentArchivePairLimit
+		}
 		document := maps.Clone(current.value)
 		document["snajpagent"] = record
 		data, err := json.MarshalIndent(document, "", "  ")
 		// Reserve space for the existing operating phase and terminal metadata.
-		if err != nil || len(data) > (64<<10)-2048 {
+		if err != nil || len(data) > limit-2048 {
 			return false
 		}
 	}

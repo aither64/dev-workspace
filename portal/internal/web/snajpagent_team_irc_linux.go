@@ -7,10 +7,13 @@ import (
 	"errors"
 	"net/http"
 	"path/filepath"
+	"reflect"
 
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 )
@@ -22,94 +25,106 @@ func (s *Server) setSnajpagentIRC(ctx context.Context, w http.ResponseWriter, co
 		request.modelProvided || request.effortProvided {
 		return teamruntime.ErrSnajpagentTeamPolicy
 	}
-	op, err := OpenSnajpagentTeamScope(ctx, config, enable, true, "", nil)
+	observed, err := OpenSnajpagentTeamScope(ctx, config, enable, false, "", nil)
 	if err != nil {
 		return err
 	}
-	defer func() { resultErr = errors.Join(resultErr, op.Close(ctx)) }()
-	if op.Roster == nil || !op.Custody.Spec.Worker.IRCControl {
+	defer func() {
+		if observed != nil {
+			resultErr = errors.Join(resultErr, observed.Close(ctx))
+		}
+	}()
+	if observed.Roster == nil || !observed.Custody.Spec.Worker.IRCControl {
 		return teamruntime.ErrSnajpagentTeamHeld
 	}
 	if enable {
-		for _, member := range op.Roster.Members {
+		for _, member := range observed.Roster.Members {
 			if member.Ready == nil {
 				return teamruntime.ErrSnajpagentTeamHeld
 			}
 		}
 	}
-	host, err := hostcontroller.New(config.HostStateRoot, s.config.SnajpagentNew.HostHelper)
-	if err != nil {
-		return err
-	}
-	lead := op.Custody
-	member, exists := op.member(request.Address)
-	if !exists || member.Ready == nil {
+	lead, prior := observed.Custody, *observed.Roster
+	member, exists := observed.member(request.Address)
+	if !exists || member.Ready == nil || observed.Check(ctx) != nil {
 		return teamruntime.ErrSnajpagentTeamHeld
 	}
-	store, err := op.Delivery(ctx)
-	if err != nil {
-		return err
-	}
-	proof, err := teamruntime.ReadSnajpagentReadyMember(ctx, store, op.leadCaller().Session, member)
-	if err != nil {
-		return err
-	}
-	executable := filepath.Join(config.PackageRoot, "bin", "snajpagent")
-	memberView, memberPeer, err := ownerlaunch.ConnectView(ctx, proof.Caller.Identity.Directory, executable, proof.Worker.Owner, lead.Supervisor.ControlGroup)
-	if err != nil {
-		return err
-	}
-	defer memberView.Close()
-	check := func(ctx context.Context) error { return errors.Join(op.Check(ctx), memberPeer(ctx)) }
-	var grant teamruntime.SnajpagentIRCGrant
-	if enable {
-		if op.Roster.IRC != nil && op.Roster.IRC.State != "revoked" {
-			grant = *op.Roster.IRC
-			if grant.State != "enabled" || grant.Member != request.Address || grant.Generation != request.MessageID {
-				return teamruntime.ErrSnajpagentTeamConflict
-			}
-		} else {
-			grant = teamruntime.SnajpagentIRCGrant{
-				State: "enabled", Generation: request.MessageID, RosterRevision: op.Roster.Revision,
-				Endpoint: "team/" + inputdelivery.Digest([]any{"same-team-irc", op.Roster.Scope(), op.Roster.RootCreationID})[:32],
-				Member:   member.Selection.Address, MemberIncarnation: member.Incarnation, AddID: member.AddID,
-				LeadSession: lead.Owner.SessionID, LeadInstance: lead.Owner.InstanceID,
-				MemberSession: proof.Worker.Owner.SessionID, MemberInstance: proof.Worker.Owner.InstanceID,
-			}
-			updated, err := op.teams.WriteSnajpagentIRCGrant(ctx, *op.Roster, grant, check)
-			if err != nil {
-				return err
-			}
-			op.Roster = &updated
-		}
-	} else {
-		if op.Roster.IRC == nil || op.Roster.IRC.Member != request.Address || op.Roster.IRC.Generation != request.MessageID {
+	if !enable {
+		if prior.IRC == nil || prior.IRC.Member != request.Address || prior.IRC.Generation != request.MessageID {
 			return teamruntime.ErrSnajpagentTeamConflict
 		}
-		grant = *op.Roster.IRC
-		if grant.State == "revoked" {
-			s.writeJSON(w, http.StatusOK, map[string]string{"state": "revoked"})
+		if prior.IRC.State == "revoked" {
+			s.publishSnajpagentTeamJSON(ctx, w, map[string]string{"state": "revoked"})
 			return nil
 		}
-		if grant.State == "enabled" {
+	}
+	helper := s.config.SnajpagentNew.HostHelper
+	proof, err := observed.VerifyReadyMember(ctx, member.Selection.Address, helper)
+	if err != nil {
+		return err
+	}
+	_, _, peers, closePeers, err := openSnajpagentIRCPeers(ctx, observed, proof)
+	if err != nil {
+		return err
+	}
+	defer closePeers()
+	if peers(ctx) != nil || observed.Check(ctx) != nil {
+		return teamruntime.ErrSnajpagentTeamHeld
+	}
+	if err := observed.Close(ctx); err != nil {
+		return err
+	}
+	op, err := OpenSnajpagentTeamScope(ctx, config, enable, true, "", nil)
+	if err != nil {
+		return err
+	}
+	defer func() { resultErr = errors.Join(resultErr, op.Close(ctx)) }()
+	if op.Roster == nil || !reflect.DeepEqual(*op.Roster, prior) || !reflect.DeepEqual(op.Custody, lead) {
+		return teamruntime.ErrSnajpagentTeamHeld
+	}
+	check := func(ctx context.Context) error {
+		return errors.Join(op.Check(ctx), peers(ctx), checkSnajpagentIRCMember(ctx, op, member, proof))
+	}
+	if err := check(ctx); err != nil {
+		return err
+	}
+	var grant teamruntime.SnajpagentIRCGrant
+	if enable && (prior.IRC == nil || prior.IRC.State == "revoked") {
+		grant = teamruntime.SnajpagentIRCGrant{State: "enabled", Generation: request.MessageID, RosterRevision: prior.Revision,
+			Endpoint: "team/" + inputdelivery.Digest([]any{"same-team-irc", prior.Scope(), prior.RootCreationID})[:32],
+			Member:   member.Selection.Address, MemberIncarnation: member.Incarnation, AddID: member.AddID,
+			LeadSession: lead.Owner.SessionID, LeadInstance: lead.Owner.InstanceID,
+			MemberSession: proof.Worker.Owner.SessionID, MemberInstance: proof.Worker.Owner.InstanceID}
+		if _, err := op.teams.WriteSnajpagentIRCGrant(ctx, prior, grant, check); err != nil {
+			return err
+		}
+	} else {
+		grant = *prior.IRC
+		if grant.Member != request.Address || grant.Generation != request.MessageID || !matchesSnajpagentIRCGrant(grant, lead, proof) ||
+			enable && grant.State != "enabled" {
+			return teamruntime.ErrSnajpagentTeamConflict
+		}
+		if !enable && grant.State == "enabled" {
 			grant.State = "closing"
-			updated, err := op.teams.WriteSnajpagentIRCGrant(ctx, *op.Roster, grant, op.Check)
-			if err != nil {
+			if _, err := op.teams.WriteSnajpagentIRCGrant(ctx, prior, grant, check); err != nil {
 				return err
 			}
-			op.Roster = &updated
 		}
 	}
 	if err := op.Close(ctx); err != nil {
 		return err
 	}
-	observed, err := OpenSnajpagentTeamScope(ctx, config, enable, false, "", nil)
+	observed, err = OpenSnajpagentTeamScope(ctx, config, enable, false, "", nil)
 	if err != nil {
 		return err
 	}
-	defer observed.Close(ctx)
-	if observed.Roster == nil || observed.Roster.IRC == nil || *observed.Roster.IRC != grant {
+	if observed.Roster == nil || observed.Roster.IRC == nil || *observed.Roster.IRC != grant ||
+		!reflect.DeepEqual(observed.Custody, lead) || peers(ctx) != nil || checkSnajpagentIRCMember(ctx, observed, member, proof) != nil {
 		return teamruntime.ErrSnajpagentTeamConflict
+	}
+	host, err := hostcontroller.New(config.HostStateRoot, helper)
+	if err != nil {
+		return err
 	}
 	fresh, ready, _, err := observeSnajpagentHistoryOwner(ctx, host, observed.Custody)
 	if err != nil {
@@ -122,7 +137,7 @@ func (s *Server) setSnajpagentIRC(ctx context.Context, w http.ResponseWriter, co
 	reply, err := host.ExchangeIRC(ctx, fresh, ready, observed.Custody.Spec.WorkspaceUID, supervisor.IRCWireRequest{
 		Version: 1, Operation: operation, Host: ready.WorkerHost(), Member: grant.Member, Generation: grant.Generation,
 	})
-	if err != nil || reply.Outcome != expected || observed.Check(ctx) != nil {
+	if err != nil || reply.Outcome != expected || peers(ctx) != nil || observed.Check(ctx) != nil {
 		return teamruntime.ErrSnajpagentTeamHeld
 	}
 	if enable {
@@ -138,14 +153,57 @@ func (s *Server) setSnajpagentIRC(ctx context.Context, w http.ResponseWriter, co
 		return err
 	}
 	defer final.Close(ctx)
-	if final.Roster == nil || final.Roster.IRC == nil || *final.Roster.IRC != grant {
+	if final.Roster == nil || final.Roster.IRC == nil || *final.Roster.IRC != grant || !reflect.DeepEqual(final.Custody, lead) {
 		return teamruntime.ErrSnajpagentTeamConflict
 	}
 	grant.State = "revoked"
-	if _, err := final.teams.WriteSnajpagentIRCGrant(ctx, *final.Roster, grant, final.Check); err != nil {
+	if _, err := final.teams.WriteSnajpagentIRCGrant(ctx, *final.Roster, grant, func(ctx context.Context) error {
+		return errors.Join(final.Check(ctx), peers(ctx), checkSnajpagentIRCMember(ctx, final, member, proof))
+	}); err != nil {
 		return err
 	}
 	s.writeJSON(w, http.StatusOK, map[string]string{"state": "revoked"})
 	_ = http.NewResponseController(w).Flush()
 	return nil
+}
+
+func matchesSnajpagentIRCGrant(grant teamruntime.SnajpagentIRCGrant, lead sessionlaunch.LeadCustody,
+	member teamruntime.SnajpagentReadyMember,
+) bool {
+	return grant.LeadSession == lead.Owner.SessionID && grant.LeadInstance == lead.Owner.InstanceID &&
+		grant.Member == member.Caller.Member && grant.MemberIncarnation == member.Caller.Incarnation &&
+		grant.AddID == member.WorkerRef.AddID && grant.MemberSession == member.Worker.Owner.SessionID &&
+		grant.MemberInstance == member.Worker.Owner.InstanceID
+}
+
+func checkSnajpagentIRCMember(ctx context.Context, op *SnajpagentTeamScope, member teamruntime.SnajpagentRosterMember,
+	want teamruntime.SnajpagentReadyMember,
+) error {
+	store, err := op.Delivery(ctx)
+	if err != nil {
+		return err
+	}
+	got, err := teamruntime.CurrentSnajpagentReadyMember(ctx, store, op.leadCaller().Session, member, op.Custody)
+	if err != nil || got != want {
+		return teamruntime.ErrSnajpagentTeamHeld
+	}
+	return ctx.Err()
+}
+
+func openSnajpagentIRCPeers(ctx context.Context, op *SnajpagentTeamScope, member teamruntime.SnajpagentReadyMember) (
+	*sessionview.Client, *sessionview.Client, func(context.Context) error, func(), error,
+) {
+	executable := filepath.Join(op.config.PackageRoot, "bin", "snajpagent")
+	group := op.Custody.Supervisor.ControlGroup
+	lead, leadPeer, err := ownerlaunch.ConnectView(ctx, op.leadCaller().Identity.Directory, executable, op.Custody.Owner, group)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	worker, workerPeer, err := ownerlaunch.ConnectView(ctx, member.Caller.Identity.Directory, executable, member.Worker.Owner, group)
+	if err != nil {
+		lead.Close()
+		return nil, nil, nil, nil, err
+	}
+	return lead, worker, func(ctx context.Context) error { return errors.Join(leadPeer(ctx), workerPeer(ctx)) },
+		func() { lead.Close(); worker.Close() }, nil
 }

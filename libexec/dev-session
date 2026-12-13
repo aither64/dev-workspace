@@ -8926,6 +8926,7 @@ module DevSession
 
     def write_removal_journal!(slug, removal)
       validate_codex_targets_record!(removal, 'delete')
+      require_snajpagent_cohort_capacity!(removal, AUTHORITY_MAX_SIZE)
       encoded = JSON.generate(removal) + "\n"
       raise Error, 'removal journal exceeds 64 KiB' if encoded.bytesize > AUTHORITY_MAX_SIZE
       path = lifecycle_journal_file(slug, 'delete')
@@ -8945,6 +8946,7 @@ module DevSession
 
     def write_removal_metadata!(destination, metadata)
       validate_codex_targets_record!(metadata, 'delete')
+      require_snajpagent_cohort_capacity!(metadata, AUTHORITY_MAX_SIZE, pretty: true)
       encoded = JSON.pretty_generate(metadata) + "\n"
       raise Error, 'removal metadata exceeds 64 KiB' if encoded.bytesize > AUTHORITY_MAX_SIZE
       path = File.join(destination, 'recovery.json')
@@ -9876,6 +9878,7 @@ module DevSession
       journal['codex_targets'] = WorkspaceCodexTargets.copy(codex_targets) unless codex_targets.nil?
       validate_codex_targets_record!(journal, 'archive')
       raise Error, 'archive journal exceeds 64 KiB' if JSON.generate(journal).bytesize + 1 > AUTHORITY_MAX_SIZE
+      require_snajpagent_cohort_capacity!(journal, AUTHORITY_MAX_SIZE)
       # Sidecar first: a crash here reserves the exact prepared intent, while
       # leaving the ordinary schema-2 journal's format and phase order intact.
       cleanup.create(journal, inventory) if cleanup
@@ -9885,6 +9888,29 @@ module DevSession
       announce_lifecycle_phase('archive', 'prepared')
       journal
     end
+
+    # Creating the lifecycle fence wakes the retained IRC authority watcher.
+    # Reserve the bounded receipt and final-cut growth before publishing it.
+    def require_snajpagent_cohort_capacity!(document, limit, pretty: false)
+      record = document['snajpagent']
+      return unless record && record['schema'] == 4 && record['phase'] == 'sampled'
+
+      cohort = record.fetch('cohort')
+      members = cohort.fetch('members')
+      journals = [record.fetch('sample').fetch('journal')] + members.map { |member| member.fetch('sampled') }
+      # Allow 2 KiB for each prepare receipt and wider generation, then 2 KiB
+      # for one escaped refusal, the drain target and outer phase metadata.
+      growth = (journals.length + 1) * 2048
+      if cohort['irc']
+        growth += journals.sum do |journal|
+          rendered = JSON.pretty_generate(journal)
+          rendered.bytesize + rendered.count("\n") * 8 + 512
+        end
+      end
+      encoded = pretty ? JSON.pretty_generate(document) : JSON.generate(document)
+      raise Error, 'managed snajpagent archive evidence exceeds its bound' if encoded.bytesize + growth + 1 > limit
+    end
+    public :require_snajpagent_cohort_capacity!
 
     def snajpagent_archive_preflight(slug, operation_id)
       snajpagent_archive_command('archive-preflight', slug, operation_id)

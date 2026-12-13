@@ -33,13 +33,14 @@ func (g SnajpagentIRCGrant) valid(r SnajpagentRoster) bool {
 		(g.State != "enabled" && g.State != "closing" && g.State != "revoked") ||
 		(g.State != "revoked" && g.RosterRevision != r.Revision) || g.RosterRevision == 0 || g.RosterRevision > r.Revision ||
 		!snajpagentNativeID.MatchString(g.LeadSession) || !snajpagentNativeID.MatchString(g.LeadInstance) ||
+		!snajpagentNativeID.MatchString(g.MemberInstance) ||
 		g.LeadSession == g.MemberSession || g.LeadInstance == g.MemberInstance {
 		return false
 	}
 	for _, m := range r.Members {
 		if m.Selection.Address == g.Member {
 			return m.Ready != nil && m.AddID == g.AddID && m.Incarnation == g.MemberIncarnation &&
-				m.Ready.RosterRevision <= g.RosterRevision && m.Ready.SessionID == g.MemberSession && m.Ready.InstanceID == g.MemberInstance
+				m.Ready.RosterRevision <= g.RosterRevision && m.Ready.SessionID == g.MemberSession
 		}
 	}
 	return false

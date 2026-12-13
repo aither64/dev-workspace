@@ -45,24 +45,38 @@ func (s *Server) snajpagentIRCAction(ctx context.Context, w http.ResponseWriter,
 	if owner.SessionID != grant.LeadSession || owner.InstanceID != grant.LeadInstance {
 		return teamruntime.ErrSnajpagentTeamHeld
 	}
-	executable := filepath.Join(config.PackageRoot, "bin", "snajpagent")
 	group := op.Custody.Supervisor.ControlGroup
+	executable := filepath.Join(config.PackageRoot, "bin", "snajpagent")
+	var client *sessionview.Client
+	var checkPeer func(context.Context) error
 	if !lookup || request.Address != "lead" {
 		member, err := op.VerifyReadyMember(ctx, grant.Member, s.config.SnajpagentNew.HostHelper)
-		if err != nil || member.Worker.Owner.SessionID != grant.MemberSession || member.Worker.Owner.InstanceID != grant.MemberInstance {
+		if err != nil || !matchesSnajpagentIRCGrant(grant, op.Custody, member) {
 			return teamruntime.ErrSnajpagentTeamHeld
 		}
+		leadView, memberView, peers, closePeers, err := openSnajpagentIRCPeers(ctx, op, member)
+		if err != nil {
+			return err
+		}
+		defer closePeers()
+		client, checkPeer = leadView, peers
 		if request.Address != "lead" {
-			caller, owner = member.Caller, member.Worker.Owner
+			caller, owner, client = member.Caller, member.Worker.Owner, memberView
 		}
 	} else {
 		host, err := hostcontroller.New(config.HostStateRoot, s.config.SnajpagentNew.HostHelper)
 		if err != nil {
 			return err
 		}
-		if _, err := verifySnajpagentHistoryOwner(ctx, host, op.Custody); err != nil {
+		group, err := verifySnajpagentHistoryOwner(ctx, host, op.Custody)
+		if err != nil {
 			return err
 		}
+		client, checkPeer, err = ownerlaunch.ConnectView(ctx, caller.Identity.Directory, executable, owner, group)
+		if err != nil {
+			return err
+		}
+		defer client.Close()
 	}
 	if send || lookup {
 		release, err := op.teams.LockConversation(ctx, caller.Session.Slug, caller.Session.Incarnation+"/"+caller.Incarnation)
@@ -71,11 +85,7 @@ func (s *Server) snajpagentIRCAction(ctx context.Context, w http.ResponseWriter,
 		}
 		defer release()
 	}
-	client, checkPeer, err := ownerlaunch.ConnectView(ctx, caller.Identity.Directory, executable, owner, group)
-	if err != nil {
-		return err
-	}
-	defer client.Close()
+
 	check := func(ctx context.Context) error { return errors.Join(op.Check(ctx), checkPeer(ctx)) }
 	if lookup {
 		status, err := lookupSnajpagentIRC(ctx, op, caller, owner, client, request.MessageID, grant, check)
