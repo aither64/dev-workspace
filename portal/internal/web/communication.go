@@ -115,15 +115,7 @@ func (s *Server) communicationAPI(w http.ResponseWriter, r *http.Request, summar
 			http.NotFound(w, r)
 			return
 		}
-		if r.Method == http.MethodGet {
-			release, err := s.holdSnajpagentCommunicationRead(r.Context(), caller)
-			if err != nil {
-				http.NotFound(w, r)
-				return
-			}
-			defer release()
-			defer func() { _ = http.NewResponseController(w).Flush() }()
-		}
+
 	}
 	// The operator CLI carries native caller metadata separately from the stable
 	// grant scope. Recheck it inside the service's sorted session locks too.
@@ -153,23 +145,24 @@ func (s *Server) communicationAPI(w http.ResponseWriter, r *http.Request, summar
 			s.writeError(w, r, http.StatusConflict, err.Error())
 			return
 		}
-		view, err := service.ReadEndpoint(r.Context(), caller)
-		if err != nil {
-			s.writeError(w, r, http.StatusServiceUnavailable, err.Error())
-			return
-		}
-		candidates := []string{}
-		all, err := session.List(s.config.Workspace)
+		candidates, err := s.communicationCandidates(r, caller, service.Snajpagent != nil)
 		if err != nil {
 			s.writeError(w, r, http.StatusServiceUnavailable, "Sessions could not be listed.")
 			return
 		}
-		for _, other := range all {
-			if other.Slug != caller.Slug() && !other.Archived && other.Creation.State != "creating" {
-				if _, err := communication.EndpointFor(s.config.Workspace, s.config.UserStateRoot, other.Slug, false); err == nil {
-					candidates = append(candidates, other.Slug)
-				}
+		if caller.Snajpagent != nil {
+			release, err := s.holdSnajpagentCommunicationRead(r.Context(), caller)
+			if err != nil {
+				http.NotFound(w, r)
+				return
 			}
+			defer release()
+			defer func() { _ = http.NewResponseController(w).Flush() }()
+		}
+		view, err := service.ReadEndpoint(r.Context(), caller)
+		if err != nil {
+			s.writeError(w, r, http.StatusServiceUnavailable, err.Error())
+			return
 		}
 		type presentedMessage struct {
 			communication.PiMessageRecord
@@ -258,6 +251,46 @@ func (s *Server) communicationAPI(w http.ResponseWriter, r *http.Request, summar
 		view.Messages = view.Messages[len(view.Messages)-10:]
 	}
 	s.writeJSON(w, http.StatusOK, view)
+}
+
+// Managed peers receive the same current admission as an endpoint read.
+// Check peers before holding the caller's runtime and Team guards.
+func (s *Server) communicationCandidates(r *http.Request, caller communication.EndpointRecord, managed bool) ([]string, error) {
+	ordinary, native, err := session.Discover(s.config.Workspace)
+	if err != nil {
+		return nil, err
+	}
+	candidates := []string{}
+	for _, other := range ordinary {
+		if other.Slug != caller.Slug() && !other.Archived && other.Creation.State != "creating" {
+			if _, err := communication.EndpointFor(s.config.Workspace, s.config.UserStateRoot, other.Slug, false); err == nil {
+				candidates = append(candidates, other.Slug)
+			}
+		}
+	}
+	if !managed || s.checkSnajpagentTeamOperator(r.Context(), r) != nil {
+		return candidates, nil
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 200*time.Millisecond)
+	defer cancel()
+	for _, slug := range native {
+		if ctx.Err() != nil {
+			break
+		}
+		if slug == caller.Slug() {
+			continue
+		}
+		peer, err := communication.EndpointFor(s.config.Workspace, s.config.UserStateRoot, slug, false)
+		if err != nil || peer.Snajpagent == nil {
+			continue
+		}
+		release, err := s.holdSnajpagentCommunicationRead(ctx, peer)
+		if err == nil {
+			candidates = append(candidates, slug)
+			release()
+		}
+	}
+	return candidates, r.Context().Err()
 }
 
 func (s *Server) startCommunication() {

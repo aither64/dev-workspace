@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
@@ -134,5 +136,59 @@ func TestCommunicationForwardKeepsOwningScopeAndExactApproval(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestCommunicationCommandSelectsManagedTrackingBeforeForwarding(t *testing.T) {
+	workspace, stateRoot := t.TempDir(), t.TempDir()
+	body := t.TempDir()
+	slug := "managed-fixture"
+	sessionID := strings.Repeat("a", 64)
+	tracking := filepath.Join(workspace, "work", slug)
+	if err := os.MkdirAll(tracking, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for name, text := range map[string]string{
+		"plan.md": "fixture\n", "state.md": "---\nlifecycle: active\n---\n",
+		"portal.yml": "schema: 8\nslug: " + slug + "\nbackend:\n  kind: snajpagent\n  contract: 1\n  session_incarnation: " +
+			sessionID + "\ncreation:\n  state: ready\n  initial_goal_sent: true\n  goal_sha256: " + strings.Repeat("d", 64) +
+			"\nrepositories: []\nartifacts: []\n",
+	} {
+		if err := os.WriteFile(filepath.Join(tracking, name), []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	binding := session.BackendBinding{Schema: 1, Backend: "snajpagent", BackendContract: 1,
+		Workspace: workspace, Slug: slug, SessionIncarnation: sessionID, CreationReceiptID: strings.Repeat("b", 64),
+		Revision: 3, State: "ready", Conversations: []session.BackendConversation{
+			{Address: "lead", Incarnation: strings.Repeat("c", 64), State: "ready", NativeID: strings.Repeat("a", 32)},
+		}}
+	cursor := filepath.Join(stateRoot, "session-backends", fmt.Sprintf("%x", sha256.Sum256([]byte(workspace))))
+	if err := os.MkdirAll(cursor, 0700); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(binding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cursor, slug+".json"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(body, "request.json")
+	if err := os.WriteFile(path, []byte(`{"action":"history"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	request, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer request.Close()
+	saved := os.Stdin
+	os.Stdin = request
+	defer func() { os.Stdin = saved }()
+	err = communicationCommand([]string{"--workspace", workspace, "--user-state-root", stateRoot,
+		"--authority-dir", filepath.Join(stateRoot, "authority"), "--session-slug", slug})
+	if err == nil || err.Error() != "communication parent invocation is required" {
+		t.Fatalf("managed CLI did not reach the protected forwarding route: %v", err)
 	}
 }

@@ -78,7 +78,11 @@ func EndpointFor(workspace, stateRoot, slug string, archived bool) (EndpointReco
 	if err != nil {
 		return EndpointRecord{}, err
 	}
-	summary, err := session.Find(workspace, slug)
+	find := session.Find
+	if binding.Backend == "snajpagent" {
+		find = session.FindSnajpagentTracking
+	}
+	summary, err := find(workspace, slug)
 	if err != nil || summary.Archived && !archived || summary.Codex.ThreadID != "" {
 		return EndpointRecord{}, piruntime.ErrScope
 	}
@@ -89,7 +93,10 @@ func EndpointFor(workspace, stateRoot, slug string, archived bool) (EndpointReco
 		}
 	}
 	if binding.Backend == "snajpagent" {
-		if binding.State != "ready" || len(binding.Conversations) == 0 || binding.Conversations[0].Address != "lead" ||
+		if summary.Schema != 8 || summary.Backend == nil || summary.Backend.Kind != binding.Backend ||
+			summary.Backend.Contract != binding.BackendContract || summary.Backend.SessionIncarnation != binding.SessionIncarnation ||
+			summary.Creation.State != "ready" || !summary.Archived && (summary.Lifecycle != "active" || summary.ArchiveOperationID != "") ||
+			binding.State != "ready" || len(binding.Conversations) == 0 || binding.Conversations[0].Address != "lead" ||
 			binding.Conversations[0].State != "ready" || binding.Revision < 3 {
 			return EndpointRecord{}, piruntime.ErrScope
 		}
