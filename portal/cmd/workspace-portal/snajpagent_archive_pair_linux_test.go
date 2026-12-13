@@ -15,6 +15,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlifecycle"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	portalweb "github.com/aither64/dev-workspace/portal/internal/web"
 )
 
@@ -36,11 +37,20 @@ func TestSnajpagentArchivePairPersistsOnlyForwardReceiptTransitions(t *testing.T
 			Digest: strings.Repeat("6", 64)}, BootID: "44444444-4444-4444-8444-444444444444",
 			InvocationID: strings.Repeat("7", 32), ControlGroup: "/system.slice/workspace-snajpagent-session@22222222-2222-4222-8222-222222222222.service"},
 	}
+	workerHost := supervisor.Observation{Version: 1, Descriptor: supervisor.Descriptor{
+		Schema: 1, Workspace: workspace, Slug: options.slug, Incarnation: target.Session.Incarnation,
+		BindingRevision: 1, InstanceID: target.Invocation.InstanceID, RequestID: target.Invocation.RequestID,
+		AppStorePath: "/nix/store/" + strings.Repeat("a", 32) + "-snajpagent-app",
+	}, Digest: target.Invocation.Digest, BootID: target.Invocation.BootID, InvocationID: target.Invocation.InvocationID,
+		PID: os.Getpid(), PIDStart: "1", ControlGroup: target.Invocation.ControlGroup}
+	worker := supervisor.ManagedResumePredecessor{Host: workerHost,
+		Worker:            supervisor.WorkerRequestRef{Member: "lead", RequestID: "55555555-5555-4555-8555-555555555555", Digest: strings.Repeat("f", 64)},
+		EnvironmentDigest: strings.Repeat("0", 64)}
 	record := snajpagentArchiveRecord{Schema: 1, Phase: "sampled", OperationID: options.operation,
 		Sample: portalweb.SnajpagentArchiveSample{Target: target, Owner: owner, LeadIncarnation: strings.Repeat("b", 64),
 			ReadySHA256: strings.Repeat("c", 64), InitialRequestID: strings.Repeat("a", 32), InitialSequence: 1,
 			ReceiptID: strings.Repeat("d", 64), ReceiptSHA256: strings.Repeat("e", 64), ControlGroup: target.Invocation.ControlGroup,
-			Journal: ownerlaunch.StoppedJournalSnapshot{JournalSnapshot: ownerlaunch.JournalSnapshot{
+			Worker: worker, Journal: ownerlaunch.StoppedJournalSnapshot{JournalSnapshot: ownerlaunch.JournalSnapshot{
 				Dotdir: filepath.Join(workspace, "dot"), Executable: filepath.Join(workspace, "native"), Owner: owner,
 				Directory: ownerlaunch.JournalFileID{Device: 1, Inode: 2}, Journal: ownerlaunch.JournalFileID{Device: 1, Inode: 3},
 				Sequence: watermark.Sequence, End: watermark.End, SHA256: watermark.SHA256},

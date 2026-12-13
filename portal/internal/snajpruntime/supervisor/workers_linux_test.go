@@ -163,6 +163,77 @@ func TestReadWorkerLaunchReconstructsExactSelectableRequest(t *testing.T) {
 	}
 }
 
+func TestManagedResumeReplacesExactStoppedPredecessorOnce(t *testing.T) {
+	scope, request, directory := workerFixture(t)
+	scope.Executable = filepath.Join(scope.Host.Descriptor.AppStorePath, "bin", "snajpagent")
+	scope.managedNew = true
+	request.ManagedNewV1 = strings.Repeat("c", 64)
+	request.AllowPrimarySelection = true
+	if err := os.Mkdir(filepath.Join(directory, "requests"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	oldRef, err := StageWorker(scope.InstanceDirectory, scope.Host, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldOwner := workerIdentity(scope)
+	if receipt, err := launchWorker(t.Context(), scope, request,
+		func(context.Context, ownerlaunch.Request) (ownerlaunch.Owner, error) { return oldOwner, nil }, prohibitVerify(t)); err != nil || receipt.State != WorkerReady {
+		t.Fatalf("predecessor launch = %+v, %v", receipt, err)
+	}
+	old, err := ReadWorkerLaunch(scope.InstanceDirectory, scope.Host, oldRef, oldOwner, scope.Executable, scope.AuthDirectory)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	next := scope
+	next.Host.Descriptor.RequestID = resumeID
+	next.Host.Descriptor.ReplacesRequestID = scope.Host.Descriptor.RequestID
+	next.Host.Digest = strings.Repeat("e", 64)
+	next.Host.InvocationID = strings.Repeat("f", 32)
+	cut := "1:2:1:3:1:4:42:8192:" + strings.Repeat("a", 64) + ":1:" + strings.Repeat("d", 32)
+	resume := WorkerRequest{
+		ID: resumeID, Member: "lead", Action: WorkerResume, WorkingDirectory: request.WorkingDirectory,
+		ConfigDigest: request.ConfigDigest, SessionID: oldOwner.SessionID, PreviousRequestID: request.ID,
+		ManagedNewV1: request.ManagedNewV1, AllowPrimarySelection: true,
+		ManagedResume: ManagedResumeProjection{
+			Predecessor: old.Predecessor, Owner: oldOwner, ReadySHA256: strings.Repeat("b", 64), Cut: cut,
+		},
+	}
+	newRef, err := StageWorker(next.InstanceDirectory, next.Host, resume)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newOwner := oldOwner
+	newOwner.InstanceID = strings.Repeat("8", 32)
+	starts := 0
+	receipt, err := launchWorker(t.Context(), next, resume, func(_ context.Context, native ownerlaunch.Request) (ownerlaunch.Owner, error) {
+		starts++
+		if native.SessionID != oldOwner.SessionID || native.ResumeCut != cut || native.ManagedNewV1 != request.ManagedNewV1 ||
+			native.ConfigPath != configSnapshot(directory, resume.ID) || !native.AllowPrimarySelection {
+			t.Fatalf("managed successor launch = %+v", native)
+		}
+		if retained, err := os.ReadFile(native.ConfigPath); err != nil || sumHex(retained) != request.ConfigDigest {
+			t.Fatalf("managed successor config = %q, %v", retained, err)
+		}
+		return newOwner, nil
+	}, prohibitVerify(t))
+	if err != nil || receipt.State != WorkerReady || receipt.Owner != newOwner || receipt.PreviousOwner != oldOwner || starts != 1 {
+		t.Fatalf("managed successor = %+v, starts=%d, %v", receipt, starts, err)
+	}
+	if repeated, err := launchWorker(t.Context(), next, resume,
+		func(context.Context, ownerlaunch.Request) (ownerlaunch.Owner, error) {
+			t.Fatal("managed resume was reissued")
+			return ownerlaunch.Owner{}, nil
+		}, prohibitVerify(t)); !errors.Is(err, ErrWorkerHeld) || repeated != receipt || starts != 1 {
+		t.Fatalf("managed successor retry = %+v, starts=%d, %v", repeated, starts, err)
+	}
+	projection, err := ReadWorkerLaunch(next.InstanceDirectory, next.Host, newRef, newOwner, next.Executable, next.AuthDirectory)
+	if err != nil || projection.Native.ResumeCut != cut || projection.Predecessor.Worker != newRef || projection.Request != resume {
+		t.Fatalf("successor projection = %+v, %v", projection, err)
+	}
+}
+
 func TestWorkerUnknownReconcilesOnlyExactOriginalOwner(t *testing.T) {
 	scope, request, directory := workerFixture(t)
 	expected := workerIdentity(scope)

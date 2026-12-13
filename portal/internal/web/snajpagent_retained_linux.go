@@ -15,6 +15,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	"github.com/aither64/dev-workspace/portal/internal/userstate"
 	"golang.org/x/sys/unix"
 )
@@ -88,6 +89,12 @@ func ReadSnajpagentReceipt(ctx context.Context, scope SnajpagentReceiptScope, ad
 // evidence. The caller retains its admitted locks through use and separately
 // proves any current owner, installation or terminal authority.
 func OpenSnajpagentReadyLead(ctx context.Context, scope SnajpagentReceiptScope, expectedBinding session.BackendBinding, admit SnajpagentReceiptAdmit) (sessionlaunch.LeadCustody, error) {
+	return openSnajpagentReadyLead(ctx, scope, expectedBinding, admit, false)
+}
+
+func openSnajpagentReadyLead(ctx context.Context, scope SnajpagentReceiptScope, expectedBinding session.BackendBinding,
+	admit SnajpagentReceiptAdmit, original bool,
+) (sessionlaunch.LeadCustody, error) {
 	var zero sessionlaunch.LeadCustody
 	retained, err := openAdmittedSnajpagentReceipt(ctx, scope, admit)
 	if err != nil {
@@ -105,10 +112,17 @@ func OpenSnajpagentReadyLead(ctx context.Context, scope SnajpagentReceiptScope, 
 	}
 
 	controller := sessionlaunch.Controller{Bindings: session.BackendBindingStore{Root: scope.UserStateRoot, Workspace: scope.Workspace}}
-	custody, err := controller.OpenLead(ctx, retained.facts.Creation, expectedBinding, func(ctx context.Context, _ sessionlaunch.CreationRef) error {
+	open := controller.OpenLead
+	if original {
+		open = controller.OpenOriginalLead
+	}
+	custody, err := open(ctx, retained.facts.Creation, expectedBinding, func(ctx context.Context, _ sessionlaunch.CreationRef) error {
 		return recheckSnajpagentReceiptAdmission(ctx, scope, admit, retained.admission)
 	})
-	if err != nil || custody.Phase != sessionlaunch.InputProved || custody.Spec.Worker.Name != scope.Slug {
+	worker := custody.Spec.Worker
+	validWorker := worker.Action == supervisor.WorkerStart && worker.Name == scope.Slug ||
+		worker.Action == supervisor.WorkerResume && !worker.ManagedResume.IsZero() && custody.Spec.Descriptor.Slug == scope.Slug
+	if err != nil || custody.Phase != sessionlaunch.InputProved || !validWorker {
 		return zero, sessionlaunch.ErrHeld
 	}
 

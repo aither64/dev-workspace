@@ -3255,7 +3255,8 @@ module DevSession
         else
           with_creation_lock(slug) do
             with_slug_lock(slug) do
-              prepare_revive_runtime_start!(slug, operation_id:)
+              current = prepare_revive_runtime_start!(slug, operation_id:)
+              snajpagent_revive_runtime!(slug, current)
             end
           end
         end
@@ -9553,9 +9554,13 @@ module DevSession
       snajpagent_archive_command('archive-preflight', slug, operation_id)
     end
 
-    def snajpagent_archive_command(action, slug, operation_id)
-      unless %w[archive-preflight archive-continue].include?(action)
+    def snajpagent_archive_command(action, slug, operation_id, revive_operation_id: nil)
+      unless %w[archive-preflight archive-continue revive-continue].include?(action)
         raise Error, 'invalid managed snajpagent archive action'
+      end
+      revive = action == 'revive-continue'
+      if revive != !revive_operation_id.nil? || revive && !revive_operation_id.match?(/\A[0-9a-f]{64}\z/)
+        raise Error, 'invalid managed snajpagent revive identity'
       end
       invocation = @communication_invocation
       creation = @held_creation_lock
@@ -9573,26 +9578,50 @@ module DevSession
       unless File.file?(helper) && File.executable?(helper)
         raise Error, 'managed snajpagent archive helper is unavailable'
       end
-      command = [helper, 'snajpagent-runtime', action,
-                 '--workspace', workspace, '--workspace-name', workspace_name,
-                 '--registry', registry, '--state-root', @workspace_state_root,
-                 '--package-root', invocation.package, '--host-profile', invocation.profile,
-                 '--transition-lock', invocation.path, '--authority-dir', @authority_dir,
-                 '--slug', slug, '--operation-id', operation_id,
-                 '--transition-fd', invocation.file.fileno.to_s,
-                 '--creation-fd', creation.fetch(:file).fileno.to_s,
-                 '--runtime-fd', runtime.fetch(:file).fileno.to_s]
+      command = [helper, 'snajpagent-runtime', action]
+      command << revive_operation_id if revive
+      command.concat([
+                       '--workspace', workspace, '--workspace-name', workspace_name,
+                       '--registry', registry, '--state-root', @workspace_state_root,
+                       '--package-root', invocation.package, '--host-profile', invocation.profile,
+                       '--transition-lock', invocation.path, '--authority-dir', @authority_dir,
+                       '--slug', slug, '--operation-id', operation_id,
+                       '--transition-fd', invocation.file.fileno.to_s,
+                       '--creation-fd', creation.fetch(:file).fileno.to_s,
+                       '--runtime-fd', runtime.fetch(:file).fileno.to_s
+                     ])
       output, = @command_runner.capture(
         command, pass_fds: [invocation.file, creation.fetch(:file), runtime.fetch(:file)]
       )
       raise Error, 'managed snajpagent archive evidence exceeds its bound' if output.bytesize > AUTHORITY_MAX_SIZE
       record = JSON.parse(output, object_class: StrictJSONHash)
+      if revive
+        unless record == { 'schema' => 1, 'operation_id' => revive_operation_id, 'status' => 'resumed' }
+          raise Error, 'managed snajpagent revive helper returned invalid evidence'
+        end
+        return record
+      end
       unless snajpagent_archive_record?(record, operation_id:)
         raise Error, 'managed snajpagent archive helper returned invalid evidence'
       end
       record
     rescue JSON::ParserError, IOError, SystemCallError => e
       raise Error, "managed snajpagent archive preparation failed: #{e.message}"
+    end
+
+    def snajpagent_revive_runtime!(slug, journal)
+      archive_operation = journal['archive_operation_id']
+      return unless archive_operation
+
+      manifest = load_portal_manifest(portal_file(slug), required: true)
+      return unless manifest.dig('backend', 'kind') == 'snajpagent'
+      unless manifest['schema'] == 8 && manifest.dig('backend', 'contract') == 1
+        raise Error, "invalid managed snajpagent revive tracking: #{slug}"
+      end
+      snajpagent_archive_command(
+        'revive-continue', slug, archive_operation,
+        revive_operation_id: journal.fetch('operation_id')
+      )
     end
 
     def snajpagent_archive_record?(record, operation_id:)

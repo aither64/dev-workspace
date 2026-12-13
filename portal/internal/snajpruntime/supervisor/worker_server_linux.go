@@ -72,6 +72,12 @@ func (s *workerServer) handle(ctx context.Context, wire WorkerWireRequest) Worke
 	if member || request.ManagedNewV1 != "" {
 		// Existing v2 member and managed New attempts are Inspect-only.
 		_, outcome := s.lookup(request)
+		if !request.ManagedResume.IsZero() && outcome == WorkerHeld {
+			// The retained predecessor has the old invocation binding. Only
+			// launchWorker may reopen and replace that exact record under the
+			// member lock; malformed and ambiguous records still hold there.
+			goto launch
+		}
 		switch outcome {
 		case WorkerMissing:
 			if member {
@@ -89,6 +95,7 @@ func (s *workerServer) handle(ctx context.Context, wire WorkerWireRequest) Worke
 		}
 	}
 
+launch:
 	// The supervisor owns an admitted attempt after the complete frame. A
 	// client disconnect only loses the reply; the first attempt still records
 	// its outcome. Supervisor cancellation retains the usual unknown fence.

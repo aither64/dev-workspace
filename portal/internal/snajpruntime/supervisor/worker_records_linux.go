@@ -70,9 +70,14 @@ func readWorkerAttempt(directory string, binding workerBinding, member string) (
 		record.Request.Member != member || record.Request.validate(binding.Descriptor.Workspace) != nil {
 		return workerAttempt{}, fmt.Errorf("%w: worker record does not match the admitted invocation", ErrWorkerHeld)
 	}
+	previousBoot := binding.BootID
+	if !record.Request.ManagedResume.IsZero() {
+		previousBoot = record.Request.ManagedResume.Owner.BootID
+	}
 	if record.Request.Action == WorkerStart && record.PreviousOwner != (ownerlaunch.Owner{}) ||
-		record.Request.Action == WorkerResume && (!completeWorkerOwner(record.PreviousOwner, binding.BootID) ||
-			record.PreviousOwner.SessionID != record.Request.SessionID) {
+		record.Request.Action == WorkerResume && (!completeWorkerOwner(record.PreviousOwner, previousBoot) ||
+			record.PreviousOwner.SessionID != record.Request.SessionID ||
+			!record.Request.ManagedResume.IsZero() && record.PreviousOwner != record.Request.ManagedResume.Owner) {
 		return workerAttempt{}, fmt.Errorf("%w: worker record does not match the retained predecessor", ErrWorkerHeld)
 	}
 	if record.Request.ManagedNewV1 != "" && binding.AuthDirectory == "" {

@@ -57,23 +57,65 @@ type WorkerScope struct {
 	managedNew        bool
 }
 
+// ManagedResumePredecessor identifies the exact retained Ready record that a
+// lifecycle caller already joined to its terminal archive evidence. The
+// supervisor reopens that record under the member lock before replacing it.
+type ManagedResumePredecessor struct {
+	Host              Observation      `json:"host"`
+	Worker            WorkerRequestRef `json:"worker"`
+	EnvironmentDigest string           `json:"environment_digest"`
+}
+
+func (p ManagedResumePredecessor) Valid() bool {
+	h := p.Host
+	encoded, err := json.Marshal(h.Descriptor)
+	if err != nil {
+		return false
+	}
+	_, err = decodeDescriptor(encoded)
+	return err == nil && h.Version == protocolVersion && h.WorkerHost().valid() &&
+		p.Worker.valid(WorkerWireVersion) && digestPattern.MatchString(p.EnvironmentDigest)
+}
+
+// ManagedResumeProjection binds a new staged worker request to the stopped
+// predecessor and the native cut. ReadySHA256 is rechecked by the lifecycle
+// caller against the frozen LeadCustody before staging.
+type ManagedResumeProjection struct {
+	Predecessor ManagedResumePredecessor `json:"predecessor"`
+	Owner       ownerlaunch.Owner        `json:"owner"`
+	ReadySHA256 string                   `json:"ready_sha256"`
+	Cut         string                   `json:"cut"`
+}
+
+func (p ManagedResumeProjection) IsZero() bool {
+	return p == (ManagedResumeProjection{})
+}
+
+func (p ManagedResumeProjection) valid() bool {
+	return p.Predecessor.Valid() &&
+		idPattern.MatchString(p.Owner.BootID) && completeWorkerOwner(p.Owner, p.Owner.BootID) &&
+		digestPattern.MatchString(p.ReadySHA256) &&
+		ownerlaunch.ValidResumeCut(p.Cut)
+}
+
 // WorkerRequest binds a member and native settings to a durable operation ID.
 // ConfigDigest covers the exact private config.ini prepared in the member
 // directory. Resume fences the prior request and its retained native ID.
 // AddID and MemberIncarnation bind a member-only start to its reservation.
 type WorkerRequest struct {
-	ID                    string       `json:"id"`
-	Member                string       `json:"member"`
-	Action                WorkerAction `json:"action"`
-	WorkingDirectory      string       `json:"working_directory"`
-	ConfigDigest          string       `json:"config_digest"`
-	Name                  string       `json:"name,omitempty"`
-	SessionID             string       `json:"session_id,omitempty"`
-	PreviousRequestID     string       `json:"previous_request_id,omitempty"`
-	AddID                 string       `json:"add_id,omitempty"`
-	MemberIncarnation     string       `json:"member_incarnation,omitempty"`
-	ManagedNewV1          string       `json:"managed_new_v1,omitempty"`
-	AllowPrimarySelection bool         `json:"allow_primary_selection,omitempty"`
+	ID                    string                  `json:"id"`
+	Member                string                  `json:"member"`
+	Action                WorkerAction            `json:"action"`
+	WorkingDirectory      string                  `json:"working_directory"`
+	ConfigDigest          string                  `json:"config_digest"`
+	Name                  string                  `json:"name,omitempty"`
+	SessionID             string                  `json:"session_id,omitempty"`
+	PreviousRequestID     string                  `json:"previous_request_id,omitempty"`
+	AddID                 string                  `json:"add_id,omitempty"`
+	MemberIncarnation     string                  `json:"member_incarnation,omitempty"`
+	ManagedNewV1          string                  `json:"managed_new_v1,omitempty"`
+	AllowPrimarySelection bool                    `json:"allow_primary_selection,omitempty"`
+	ManagedResume         ManagedResumeProjection `json:"managed_resume,omitzero"`
 }
 
 // WorkerReceipt describes the retained attempt, rather than current liveness.
@@ -151,8 +193,32 @@ func launchWorker(ctx context.Context, scope WorkerScope, request WorkerRequest,
 		}
 		return WorkerReceipt{}, err
 	}
+	managedResume := !request.ManagedResume.IsZero()
 	existing, err := readWorkerAttempt(directory, binding, request.Member)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	if managedResume {
+		switch {
+		case err == nil:
+			// A record under the successor binding means this request has
+			// already crossed the issue boundary. Recovery is Inspect-only.
+			return existing.receipt(), ErrWorkerHeld
+		case errors.Is(err, os.ErrNotExist):
+			// Absence is loss, not permission to synthesize PreviousOwner.
+			return WorkerReceipt{}, ErrWorkerHeld
+		case !errors.Is(err, ErrWorkerHeld):
+			return WorkerReceipt{}, err
+		}
+		oldBinding, bindErr := managedResumeBinding(scope, binding, request.ManagedResume)
+		if bindErr != nil {
+			return WorkerReceipt{}, bindErr
+		}
+		existing, err = readWorkerAttempt(directory, oldBinding, request.Member)
+		if err != nil {
+			return WorkerReceipt{}, ErrWorkerHeld
+		}
+		if err := validateManagedResumePredecessor(request, existing); err != nil {
+			return existing.receipt(), err
+		}
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return WorkerReceipt{}, err
 	}
 	dotdir := filepath.Join(directory, "dotdir")
@@ -165,10 +231,10 @@ func launchWorker(ctx context.Context, scope WorkerScope, request WorkerRequest,
 		}
 		return replayWorker(ctx, directory, dotdir, &existing, verify)
 	}
-	if errors.Is(err, os.ErrNotExist) && request.Action != WorkerStart {
+	if !managedResume && errors.Is(err, os.ErrNotExist) && request.Action != WorkerStart {
 		return WorkerReceipt{}, ErrWorkerConflict
 	}
-	if err == nil {
+	if err == nil && !managedResume {
 		if existing.Request.ManagedNewV1 != "" || request.ManagedNewV1 != "" {
 			return existing.receipt(), ErrWorkerHeld
 		}
@@ -201,7 +267,11 @@ func launchWorker(ctx context.Context, scope WorkerScope, request WorkerRequest,
 		}
 		return WorkerReceipt{}, err
 	}
-	config, err := readWorkerConfig(filepath.Join(directory, "config.ini"), request.ConfigDigest)
+	configPath := filepath.Join(directory, "config.ini")
+	if managedResume {
+		configPath = configSnapshot(directory, existing.Request.ID)
+	}
+	config, err := readWorkerConfig(configPath, request.ConfigDigest)
 	if err != nil {
 		return WorkerReceipt{}, err
 	}
@@ -225,6 +295,7 @@ func launchWorker(ctx context.Context, scope WorkerScope, request WorkerRequest,
 		native.ManagedNewV1 = request.ManagedNewV1
 		native.ConfigDigest = request.ConfigDigest
 		native.Cgroup = binding.ControlGroup
+		native.ResumeCut = request.ManagedResume.Cut
 		native.AllowPrimarySelection = request.AllowPrimarySelection
 	}
 	owner, err := start(ctx, native)
@@ -239,6 +310,35 @@ func launchWorker(ctx context.Context, scope WorkerScope, request WorkerRequest,
 		return finishWorker(directory, &record, WorkerUnknown, ErrIdentity)
 	}
 	return finishWorker(directory, &record, WorkerReady, nil)
+}
+
+func managedResumeBinding(scope WorkerScope, current workerBinding, projection ManagedResumeProjection) (workerBinding, error) {
+	old, next := projection.Predecessor.Host, scope.Host
+	oldDescriptor, nextDescriptor := old.Descriptor, next.Descriptor
+	if !projection.valid() || nextDescriptor.ReplacesRequestID != oldDescriptor.RequestID ||
+		oldDescriptor.InstanceID != nextDescriptor.InstanceID || oldDescriptor.InstanceID != filepath.Base(scope.InstanceDirectory) ||
+		oldDescriptor.Workspace != nextDescriptor.Workspace || oldDescriptor.Slug != nextDescriptor.Slug ||
+		oldDescriptor.Incarnation != nextDescriptor.Incarnation || oldDescriptor.BindingRevision != nextDescriptor.BindingRevision ||
+		oldDescriptor.AppStorePath != nextDescriptor.AppStorePath || current.InstanceDirectory != scope.InstanceDirectory ||
+		current.Executable != filepath.Join(oldDescriptor.AppStorePath, "bin", "snajpagent") {
+		return workerBinding{}, ErrIdentity
+	}
+	return workerBinding{Observation: old, InstanceDirectory: scope.InstanceDirectory,
+		Executable: current.Executable, AuthDirectory: current.AuthDirectory,
+		EnvironmentDigest: projection.Predecessor.EnvironmentDigest}, nil
+}
+
+func validateManagedResumePredecessor(request WorkerRequest, record workerAttempt) error {
+	projection := request.ManagedResume
+	ref, err := LeadStageRef(projection.Predecessor.Host, record.Request)
+	if err != nil || ref != projection.Predecessor.Worker || record.State != WorkerReady ||
+		record.Owner != projection.Owner || record.Request.Member != request.Member ||
+		record.Request.ManagedNewV1 == "" || record.Request.ManagedNewV1 != request.ManagedNewV1 ||
+		record.Request.ConfigDigest != request.ConfigDigest || record.Request.WorkingDirectory != request.WorkingDirectory ||
+		record.Request.AllowPrimarySelection != request.AllowPrimarySelection || record.Owner.SessionID != request.SessionID {
+		return ErrWorkerHeld
+	}
+	return nil
 }
 
 func replayWorker(ctx context.Context, directory, dotdir string, record *workerAttempt,
@@ -350,7 +450,13 @@ func (r WorkerRequest) validate(workspace string) error {
 		!validPath(r.WorkingDirectory) || pathErr != nil || relative == ".." || strings.HasPrefix(relative, "../") {
 		return ErrIdentity
 	}
-	if r.ManagedNewV1 != "" && (r.Member != "lead" || r.Action != WorkerStart || !digestPattern.MatchString(r.ManagedNewV1)) {
+	managedResume := !r.ManagedResume.IsZero()
+	if r.ManagedNewV1 != "" {
+		if r.Member != "lead" || !digestPattern.MatchString(r.ManagedNewV1) ||
+			(managedResume && r.Action != WorkerResume || !managedResume && r.Action != WorkerStart) {
+			return ErrIdentity
+		}
+	} else if managedResume {
 		return ErrIdentity
 	}
 	if r.AllowPrimarySelection && r.ManagedNewV1 == "" {
@@ -365,13 +471,15 @@ func (r WorkerRequest) validate(workspace string) error {
 	}
 	switch r.Action {
 	case WorkerStart:
-		if r.PreviousRequestID == "" && r.SessionID == "" && r.Name != "" && len(r.Name) <= 16384 &&
+		if !managedResume && r.PreviousRequestID == "" && r.SessionID == "" && r.Name != "" && len(r.Name) <= 16384 &&
 			utf8.ValidString(r.Name) && !strings.ContainsFunc(r.Name, unicode.IsControl) {
 			return nil
 		}
 	case WorkerResume:
 		if r.Name == "" && invocationPattern.MatchString(r.SessionID) && idPattern.MatchString(r.PreviousRequestID) &&
-			r.PreviousRequestID != r.ID {
+			r.PreviousRequestID != r.ID && (!managedResume || r.ManagedResume.valid() &&
+			r.PreviousRequestID == r.ManagedResume.Predecessor.Worker.RequestID &&
+			r.SessionID == r.ManagedResume.Owner.SessionID) {
 			return nil
 		}
 	}

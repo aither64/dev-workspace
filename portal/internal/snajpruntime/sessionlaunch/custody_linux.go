@@ -59,6 +59,22 @@ type LeadCustody struct {
 // the current retained binding and keep the transition and destination locks
 // held throughout. It reads only the original continuation and binding.
 func (c *Controller) OpenLead(ctx context.Context, accepted CreationRef, expected session.BackendBinding, admit ReadAdmission) (LeadCustody, error) {
+	return c.openLead(ctx, accepted, expected, admit, false)
+}
+
+// OpenOriginalLead reopens the immutable predecessor after a managed resume
+// has been reserved. Lifecycle recovery uses it only to compare terminal
+// archive evidence and the stored successor request. Ordinary readers use
+// OpenLead and receive the proved current owner.
+func (c *Controller) OpenOriginalLead(ctx context.Context, accepted CreationRef, expected session.BackendBinding,
+	admit ReadAdmission,
+) (LeadCustody, error) {
+	return c.openLead(ctx, accepted, expected, admit, true)
+}
+
+func (c *Controller) openLead(ctx context.Context, accepted CreationRef, expected session.BackendBinding,
+	admit ReadAdmission, original bool,
+) (LeadCustody, error) {
 	if err := ctx.Err(); err != nil {
 		return LeadCustody{}, err
 	}
@@ -117,10 +133,12 @@ func (c *Controller) OpenLead(ctx context.Context, accepted CreationRef, expecte
 	if err := ctx.Err(); err != nil {
 		return LeadCustody{}, err
 	}
-	proof := LeadCustody{Spec: spec, Phase: record.Phase, Binding: binding, Host: *record.Host,
-		Running: *record.Running, Supervisor: *record.Supervisor, Worker: *record.Worker, Owner: *record.Owner}
-	if record.Input != nil {
-		proof.Input = *record.Input
+	proof := record.custodyWithBinding(binding)
+	if !original {
+		proof, err = record.currentCustody(binding)
+	}
+	if err != nil {
+		return LeadCustody{}, err
 	}
 	return proof, nil
 }

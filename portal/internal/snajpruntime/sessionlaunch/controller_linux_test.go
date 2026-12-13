@@ -3,6 +3,7 @@ package sessionlaunch
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -35,28 +36,31 @@ var (
 )
 
 type peers struct {
-	t                *testing.T
-	spec             Spec
-	host             hostcontroller.HostObservation
-	supervisor       supervisor.Observation
-	worker           supervisor.WorkerRequestRef
-	owner            ownerlaunch.Owner
-	workerOutcome    supervisor.WorkerOutcome
-	workerState      supervisor.WorkerState
-	hostStartErr     error
-	hostInspectErr   error
-	validateErr      error
-	observeErr       error
-	workerStartErr   error
-	workerInspectErr error
-	hostStart        *hostcontroller.HostObservation
-	hostInspect      *hostcontroller.HostObservation
-	afterHostStart   func()
-	afterHostInspect func()
-	startDeadline    time.Time
-	inspectDeadline  time.Time
-	changeReply      bool
-	calls            []string
+	t                   *testing.T
+	spec                Spec
+	host                hostcontroller.HostObservation
+	supervisor          supervisor.Observation
+	worker              supervisor.WorkerRequestRef
+	owner               ownerlaunch.Owner
+	workerOutcome       supervisor.WorkerOutcome
+	workerState         supervisor.WorkerState
+	hostStartErr        error
+	hostInspectErr      error
+	validateErr         error
+	observeErr          error
+	workerStartErr      error
+	workerResumeErr     error
+	workerInspectErr    error
+	hostStart           *hostcontroller.HostObservation
+	hostInspect         *hostcontroller.HostObservation
+	afterHostStart      func()
+	afterHostInspect    func()
+	startDeadline       time.Time
+	inspectDeadline     time.Time
+	changeReply         bool
+	expectedPredecessor *hostcontroller.InvocationRef
+	previousOwner       ownerlaunch.Owner
+	calls               []string
 }
 
 func fixture(t *testing.T) (*Controller, Spec, *peers) {
@@ -122,7 +126,7 @@ func (p *peers) ValidateRequest(d supervisor.Descriptor, ref hostcontroller.Requ
 func (p *peers) Start(ctx context.Context, d supervisor.Descriptor, ref hostcontroller.RequestRef, predecessor *hostcontroller.InvocationRef) (hostcontroller.HostObservation, error) {
 	p.t.Helper()
 	p.calls = append(p.calls, "host-start")
-	if d != p.spec.Descriptor || ref != p.host.RequestRef || predecessor != nil {
+	if d != p.spec.Descriptor || ref != p.host.RequestRef || !reflect.DeepEqual(predecessor, p.expectedPredecessor) {
 		p.t.Fatal("host start escaped accepted scope")
 	}
 	p.startDeadline, _ = ctx.Deadline()
@@ -178,6 +182,9 @@ func (p *peers) ExchangeWorker(_ context.Context, fresh hostcontroller.HostObser
 	if op == supervisor.WorkerWireStart && p.workerStartErr != nil {
 		return supervisor.WorkerWireReply{}, p.workerStartErr
 	}
+	if op == supervisor.WorkerWireResume && p.workerResumeErr != nil {
+		return supervisor.WorkerWireReply{}, p.workerResumeErr
+	}
 	if op == supervisor.WorkerWireInspect && p.workerInspectErr != nil {
 		return supervisor.WorkerWireReply{}, p.workerInspectErr
 	}
@@ -192,7 +199,8 @@ func (p *peers) ExchangeWorker(_ context.Context, fresh hostcontroller.HostObser
 		if state == "" {
 			state = supervisor.WorkerReady
 		}
-		reply.Receipt = &supervisor.WorkerReceipt{RequestID: ref.RequestID, State: state, Owner: p.owner}
+		reply.Receipt = &supervisor.WorkerReceipt{RequestID: ref.RequestID, State: state, Owner: p.owner,
+			PreviousOwner: p.previousOwner}
 	}
 	return reply, nil
 }
@@ -775,6 +783,108 @@ func TestManagedNewControllerBindsExactStagedCommitment(t *testing.T) {
 				t.Fatalf("passive custody performed an effect: %v", p.calls)
 			}
 		})
+	}
+}
+
+func TestManagedResumePersistsSuccessorWithoutChangingOriginalInput(t *testing.T) {
+	c, spec, p := fixture(t)
+	spec.Worker.ManagedNewV1 = strings.Repeat("7", 64)
+	spec.Worker.AllowPrimarySelection = true
+	p.spec = spec
+	var err error
+	p.worker, err = supervisor.LeadStageRef(p.supervisor, spec.Worker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	created, err := c.Continue(t.Context(), spec)
+	if err != nil || created.Phase != LeadProved {
+		t.Fatalf("original managed owner = %+v, %v", created, err)
+	}
+	ready, err := c.PublishReady(t.Context(), spec, func(context.Context, InitialInputRef) (sessionview.Receipt, error) {
+		return sessionview.Receipt{RequestID: spec.InitialOperationID, Sequence: 1,
+			Status: sessionview.Committed, Event: "input_received"}, nil
+	})
+	if err != nil || ready.Phase != Ready {
+		t.Fatalf("original ready = %+v, %v", ready, err)
+	}
+	predecessor, err := c.OpenLead(t.Context(), spec.creationRef(), ready.Binding, permitCustodyRead)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkCalls(t, p, "host-prepare", "host-start", "observe", "worker-stage", "worker-start",
+		"host-inspect", "observe", "worker-inspect")
+
+	encoded, err := json.Marshal(predecessor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := spec
+	next.Descriptor.RequestID = "22222222-2222-4222-8222-aaaaaaaaaaaa"
+	next.Descriptor.ReplacesRequestID = spec.Descriptor.RequestID
+	next.PackageRoot = filepath.Join(next.InstanceDirectory, "requests", next.Descriptor.RequestID, "package-root")
+	cut := "1:2:1:3:1:4:42:8192:" + strings.Repeat("a", 64) + ":1:" + spec.InitialOperationID
+	next.Worker = supervisor.WorkerRequest{
+		ID: "22222222-2222-4222-8222-bbbbbbbbbbbb", Member: "lead", Action: supervisor.WorkerResume,
+		WorkingDirectory: spec.Worker.WorkingDirectory, ConfigDigest: spec.Worker.ConfigDigest,
+		SessionID: predecessor.Owner.SessionID, PreviousRequestID: spec.Worker.ID,
+		ManagedNewV1: spec.Worker.ManagedNewV1, AllowPrimarySelection: true,
+		ManagedResume: supervisor.ManagedResumeProjection{
+			Predecessor: supervisor.ManagedResumePredecessor{Host: predecessor.Supervisor, Worker: predecessor.Worker,
+				EnvironmentDigest: strings.Repeat("6", 64)},
+			Owner: predecessor.Owner, ReadySHA256: fmt.Sprintf("%x", sha256.Sum256(encoded)), Cut: cut,
+		},
+	}
+	request := ManagedResumeSpec{OperationID: strings.Repeat("5", 64), Spec: next}
+	p.spec = next
+	p.expectedPredecessor = &predecessor.Running.InvocationRef
+	p.previousOwner = predecessor.Owner
+	p.host.RequestID = next.Descriptor.RequestID
+	p.host.Digest = strings.Repeat("4", 64)
+	p.host.InvocationID = strings.Repeat("2", 32)
+	p.supervisor = supervisor.Observation{Version: 1, Descriptor: next.Descriptor, Digest: p.host.Digest,
+		BootID: p.host.BootID, InvocationID: p.host.InvocationID, ControlGroup: p.host.ControlGroup,
+		PID: p.host.MainPID, PIDStart: "23456"}
+	p.owner.InstanceID = strings.Repeat("8", 32)
+	p.worker, err = supervisor.LeadStageRef(p.supervisor, next.Worker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	releases := 0
+	p.workerResumeErr = errLost
+	if _, err := c.ResumeManaged(t.Context(), predecessor, request, func() error {
+		releases++
+		return nil
+	}); !errors.Is(err, errLost) || releases != 1 {
+		t.Fatalf("lost managed successor reply releases=%d, %v", releases, err)
+	}
+	checkCalls(t, p, "host-prepare", "host-start", "observe", "worker-stage", "worker-resume")
+	stored, found, err := cold(c).InspectManagedResume(t.Context(), predecessor, request.OperationID)
+	if err != nil || !found || stored.Request != request || stored.Phase != WorkerIssued {
+		t.Fatalf("stored managed successor = %+v, found=%v, %v", stored, found, err)
+	}
+	p.workerResumeErr = nil
+	current, err := cold(c).ResumeManaged(t.Context(), predecessor, request, func() error {
+		t.Fatal("issued managed successor recovery released the stopped cut again")
+		return errors.New("unreachable")
+	})
+	if err != nil || current.Spec != next || current.Owner != p.owner || current.Input != predecessor.Input || releases != 1 {
+		t.Fatalf("managed successor = %+v, releases=%d, %v", current, releases, err)
+	}
+	checkCalls(t, p, "host-inspect", "observe", "worker-inspect")
+	reopened, err := cold(c).OpenLead(t.Context(), spec.creationRef(), ready.Binding, permitCustodyRead)
+	if err != nil || !reflect.DeepEqual(reopened, current) {
+		t.Fatalf("cold successor custody = %+v, %v", reopened, err)
+	}
+	original, err := cold(c).OpenOriginalLead(t.Context(), spec.creationRef(), ready.Binding, permitCustodyRead)
+	if err != nil || !reflect.DeepEqual(original, predecessor) {
+		t.Fatalf("cold predecessor custody = %+v, %v", original, err)
+	}
+	again, err := cold(c).ResumeManaged(t.Context(), predecessor, request, func() error {
+		t.Fatal("terminal managed resume released the stopped cut again")
+		return nil
+	})
+	if err != nil || !reflect.DeepEqual(again, current) || len(p.calls) != 0 {
+		t.Fatalf("terminal managed retry = %+v calls=%v, %v", again, p.calls, err)
 	}
 }
 

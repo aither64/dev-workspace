@@ -54,24 +54,27 @@ type snajpagentArchiveHost interface {
 type snajpagentArchiveServices struct {
 	host              snajpagentArchiveHost
 	hostRoot, gateway string
+	authDirectory     string
 	storeVersion      int
 	detached          func(context.Context, string, string, ownerlaunch.Owner) error
+	launch            func(string, supervisor.Observation, supervisor.WorkerRequestRef, ownerlaunch.Owner, string, string) (supervisor.WorkerLaunchProjection, error)
 	open              func(context.Context, *history.HelperPool, snajpagentProtectedSourceRequest) (snajpagentPinnedHistory, error)
 	snapshot          func(context.Context, ownerlaunch.JournalSnapshot, string) (ownerlaunch.StoppedJournalSnapshot, error)
 }
 
 type SnajpagentArchiveSample struct {
-	Target           sessionlifecycle.StopTarget        `json:"target"`
-	Owner            ownerlaunch.Owner                  `json:"owner"`
-	LeadIncarnation  string                             `json:"lead_incarnation"`
-	ReadySHA256      string                             `json:"ready_sha256"`
-	InitialRequestID string                             `json:"initial_request_id"`
-	InitialSequence  uint64                             `json:"initial_seq"`
-	ReceiptID        string                             `json:"receipt_id"`
-	ReceiptSHA256    string                             `json:"receipt_sha256"`
-	Socket           string                             `json:"socket"`
-	ControlGroup     string                             `json:"control_group"`
-	Journal          ownerlaunch.StoppedJournalSnapshot `json:"journal"`
+	Target           sessionlifecycle.StopTarget         `json:"target"`
+	Owner            ownerlaunch.Owner                   `json:"owner"`
+	LeadIncarnation  string                              `json:"lead_incarnation"`
+	ReadySHA256      string                              `json:"ready_sha256"`
+	InitialRequestID string                              `json:"initial_request_id"`
+	InitialSequence  uint64                              `json:"initial_seq"`
+	ReceiptID        string                              `json:"receipt_id"`
+	ReceiptSHA256    string                              `json:"receipt_sha256"`
+	Socket           string                              `json:"socket"`
+	ControlGroup     string                              `json:"control_group"`
+	Journal          ownerlaunch.StoppedJournalSnapshot  `json:"journal"`
+	Worker           supervisor.ManagedResumePredecessor `json:"worker"`
 }
 
 // preflightSnajpagentArchive samples the original closed lead before any
@@ -168,6 +171,18 @@ func (s *Server) preflightSnajpagentArchive(ctx context.Context, request session
 	if err != nil || !local(ctx) {
 		return sample, sessionlaunch.ErrHeld
 	}
+	readLaunch := services.launch
+	if readLaunch == nil {
+		readLaunch = supervisor.ReadWorkerLaunch
+	}
+	projection, err := readLaunch(
+		lead.Spec.InstanceDirectory, lead.Supervisor, lead.Worker, lead.Owner,
+		filepath.Join(lead.Spec.Descriptor.AppStorePath, "bin", "snajpagent"), services.authDirectory,
+	)
+	if err != nil || projection.Request != lead.Spec.Worker || projection.Native.AuthDirectory != services.authDirectory ||
+		projection.Predecessor.Worker != lead.Worker || !local(ctx) {
+		return sample, sessionlaunch.ErrHeld
+	}
 	ready, err := json.Marshal(lead)
 	if err != nil {
 		return sample, sessionlaunch.ErrHeld
@@ -179,7 +194,7 @@ func (s *Server) preflightSnajpagentArchive(ctx context.Context, request session
 		InitialRequestID: lead.Input.RequestID, InitialSequence: lead.Input.Sequence,
 		ReceiptID: proof.ExpectedReceiptID, ReceiptSHA256: proof.ExpectedReceiptSHA256,
 		Socket: filepath.Join(lead.Spec.InstanceDirectory, "control.sock"), ControlGroup: lead.Running.ControlGroup,
-		Journal: snapshot,
+		Journal: snapshot, Worker: projection.Predecessor,
 	}
 	return sample, nil
 }

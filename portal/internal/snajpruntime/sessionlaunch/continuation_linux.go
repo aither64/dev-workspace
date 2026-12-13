@@ -31,10 +31,11 @@ type continuation struct {
 	Worker     *supervisor.WorkerRequestRef    `json:"worker,omitempty"`
 	Owner      *ownerlaunch.Owner              `json:"owner,omitempty"`
 	Input      *sessionview.Receipt            `json:"input,omitempty"`
+	Resume     *managedResumeContinuation      `json:"resume,omitempty"`
 }
 
 func (r continuation) validate(spec Spec) error {
-	if r.Schema != 1 || r.Spec != spec {
+	if (r.Schema != 1 && r.Schema != 2) || r.Spec != spec {
 		return ErrConflict
 	}
 	var requireHost, requireRunning, requireSupervisor, requireWorker, requireOwner bool
@@ -78,7 +79,57 @@ func (r continuation) validate(spec Spec) error {
 			return ErrConflict
 		}
 	}
+	if r.Resume == nil {
+		if r.Schema != 1 {
+			return ErrConflict
+		}
+	} else if r.Schema != 2 || r.Phase != InputProved || r.Resume.validate(r) != nil {
+		return ErrConflict
+	}
 	return nil
+}
+
+func (r continuation) custody() LeadCustody {
+	proof := LeadCustody{Spec: r.Spec, Phase: r.Phase}
+	if r.Host != nil {
+		proof.Host = *r.Host
+	}
+	if r.Running != nil {
+		proof.Running = *r.Running
+	}
+	if r.Supervisor != nil {
+		proof.Supervisor = *r.Supervisor
+	}
+	if r.Worker != nil {
+		proof.Worker = *r.Worker
+	}
+	if r.Owner != nil {
+		proof.Owner = *r.Owner
+	}
+	if r.Input != nil {
+		proof.Input = *r.Input
+	}
+	return proof
+}
+
+func (r continuation) custodyWithBinding(binding session.BackendBinding) LeadCustody {
+	proof := r.custody()
+	proof.Binding = binding
+	return proof
+}
+
+func (r continuation) currentCustody(binding session.BackendBinding) (LeadCustody, error) {
+	if r.Resume == nil {
+		return r.custodyWithBinding(binding), nil
+	}
+	resume := r.Resume
+	if resume.Phase != LeadProved || resume.Host == nil || resume.Running == nil || resume.Supervisor == nil ||
+		resume.Worker == nil || resume.Owner == nil {
+		return LeadCustody{}, ErrHeld
+	}
+	return LeadCustody{Spec: resume.Request.Spec, Phase: InputProved, Binding: binding,
+		Host: *resume.Host, Running: *resume.Running, Supervisor: *resume.Supervisor,
+		Worker: *resume.Worker, Owner: *resume.Owner, Input: *r.Input}, nil
 }
 
 func (r continuation) progress(binding session.BackendBinding) Progress {

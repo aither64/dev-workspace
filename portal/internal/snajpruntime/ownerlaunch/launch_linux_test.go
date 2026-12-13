@@ -88,6 +88,34 @@ func TestPublicArgumentsAndWorkingRoot(t *testing.T) {
 	if args := req.command().Args; !slices.Equal(args, append(withAuth, "--resume", req.SessionID)) {
 		t.Fatalf("resume args %q", args)
 	}
+	cut := "1:2:1:3:1:4:42:8192:" + strings.Repeat("b", 64) + ":1:" + strings.Repeat("c", 32)
+	req.ManagedNewV1, req.ConfigDigest = strings.Repeat("d", 64), strings.Repeat("e", 64)
+	req.Cgroup, req.ResumeCut, req.AllowPrimarySelection = "/system.slice/managed.fixture", cut, true
+	if err := req.validate(); err != nil {
+		t.Fatal(err)
+	}
+	wantManaged := []string{req.Executable, "--internal-managed-new-v1", "--dotdir", req.Dotdir, "--config", req.ConfigPath,
+		"--auth-dir", req.AuthDirectory, "--resume", req.SessionID, "--config-sha256", req.ConfigDigest,
+		"--resume-cut", cut, "--allow-primary-selection"}
+	if args := req.command().Args; !slices.Equal(args, wantManaged) {
+		t.Fatalf("managed resume args %q", args)
+	}
+	req.ResumeCut = cut + ":" + strings.Repeat("f", 32) + ".7.8.9.10"
+	if err := req.validate(); err != nil {
+		t.Fatalf("mixed managed resume cut: %v", err)
+	}
+	for _, invalid := range []string{
+		"", "01:2:1:3:1:4:42:8192:" + strings.Repeat("b", 64) + ":1:" + strings.Repeat("c", 32),
+		"1:2:1:2:1:4:42:8192:" + strings.Repeat("b", 64) + ":1:" + strings.Repeat("c", 32),
+		"1:2:1:3:1:4:42:8192:" + strings.Repeat("b", 64) + ":42:" + strings.Repeat("c", 32),
+		cut + ":" + strings.Repeat("f", 32) + ".7.8.9.1000000000",
+	} {
+		req.ResumeCut = invalid
+		if err := req.validate(); err == nil {
+			t.Fatalf("invalid managed resume cut %q accepted", invalid)
+		}
+	}
+	req.ManagedNewV1, req.ConfigDigest, req.Cgroup, req.ResumeCut, req.AllowPrimarySelection = "", "", "", "", false
 	for _, id := range []string{"a", strings.Repeat("A", 32), "../../another"} {
 		req.SessionID = id
 		if err := req.validate(); err == nil {

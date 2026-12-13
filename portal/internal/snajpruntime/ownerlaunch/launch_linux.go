@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -51,6 +52,9 @@ type Request struct {
 	ManagedNewV1 string
 	ConfigDigest string
 	Cgroup       string
+	// ResumeCut binds a managed retained launch to its stopped journal and
+	// original Submit. It is empty for fresh and ordinary retained launches.
+	ResumeCut string
 	// AllowPrimarySelection opts the committed fresh managed owner into exact
 	// idle selection.
 	AllowPrimarySelection bool
@@ -271,11 +275,18 @@ func ownerStarting(err error) bool {
 
 func (r Request) validate() error {
 	if r.ManagedNewV1 != "" {
-		if r.SessionID != "" || r.AuthDirectory == "" || !lowerHex(r.ManagedNewV1, 64) ||
+		if r.AuthDirectory == "" || !lowerHex(r.ManagedNewV1, 64) ||
 			!lowerHex(r.ConfigDigest, 64) || r.Cgroup == "/" || !filepath.IsAbs(r.Cgroup) || filepath.Clean(r.Cgroup) != r.Cgroup {
-			return errors.New("managed New requires a fresh named launch with exact auth, config, commitment and cgroup")
+			return errors.New("managed New requires exact auth, config, commitment and cgroup")
 		}
-	} else if r.ConfigDigest != "" || r.Cgroup != "" || r.AllowPrimarySelection {
+		if r.SessionID == "" {
+			if r.ResumeCut != "" {
+				return errors.New("fresh managed New cannot carry a resume cut")
+			}
+		} else if !ValidResumeCut(r.ResumeCut) {
+			return errors.New("managed resume requires an exact stopped cut")
+		}
+	} else if r.ConfigDigest != "" || r.Cgroup != "" || r.ResumeCut != "" || r.AllowPrimarySelection {
 		return errors.New("managed New launch fields require an input commitment")
 	}
 	paths := []string{r.Executable, r.WorkingDirectory, r.Dotdir, r.ConfigPath}
@@ -309,7 +320,12 @@ func (r Request) command() *exec.Cmd {
 	}
 	if r.ManagedNewV1 != "" {
 		args = append([]string{"--internal-managed-new-v1"}, args...)
-		args = append(args, "--config-sha256", r.ConfigDigest, "--initial-sha256", r.ManagedNewV1)
+		args = append(args, "--config-sha256", r.ConfigDigest)
+		if r.ResumeCut == "" {
+			args = append(args, "--initial-sha256", r.ManagedNewV1)
+		} else {
+			args = append(args, "--resume-cut", r.ResumeCut)
+		}
 		if r.AllowPrimarySelection {
 			args = append(args, "--allow-primary-selection")
 		}
@@ -318,6 +334,55 @@ func (r Request) command() *exec.Cmd {
 	cmd.Dir = r.WorkingDirectory
 	cmd.Env = append(append([]string{}, r.Environment...), "HOME="+r.WorkingDirectory, "TERM=xterm-256color")
 	return cmd
+}
+
+// ValidResumeCut validates the exact private managed-resume handoff. It does
+// not open any of the named files or grant a launch.
+func ValidResumeCut(value string) bool {
+	parts := strings.Split(value, ":")
+	if len(parts) != 11 && len(parts) != 12 || !lowerHex(parts[8], 64) || !nativeID(parts[10]) {
+		return false
+	}
+	values := make([]uint64, 8)
+	for i, part := range parts[:8] {
+		if part == "" || len(part) > 20 || part != strconv.FormatUint(parseResumeUint(part), 10) {
+			return false
+		}
+		values[i] = parseResumeUint(part)
+		if values[i] == 0 {
+			return false
+		}
+	}
+	initial := parseResumeUint(parts[9])
+	if initial == 0 || parts[9] != strconv.FormatUint(initial, 10) ||
+		values[0] == values[2] && values[1] == values[3] ||
+		values[0] == values[4] && values[1] == values[5] ||
+		values[2] == values[4] && values[3] == values[5] || initial >= values[6] {
+		return false
+	}
+	return len(parts) == 11 || validAuthRevision(parts[11])
+}
+
+func parseResumeUint(value string) uint64 {
+	parsed, err := strconv.ParseUint(value, 10, 64)
+	if err != nil {
+		return 0
+	}
+	return parsed
+}
+
+func validAuthRevision(value string) bool {
+	parts := strings.Split(value, ".")
+	if len(parts) != 5 || !nativeID(parts[0]) {
+		return false
+	}
+	for i, part := range parts[1:] {
+		value := parseResumeUint(part)
+		if part == "" || len(part) > 20 || part != strconv.FormatUint(value, 10) || i < 3 && value == 0 || i == 3 && value >= 1_000_000_000 {
+			return false
+		}
+	}
+	return true
 }
 
 func nativeID(s string) bool {

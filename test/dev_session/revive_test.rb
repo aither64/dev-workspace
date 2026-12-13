@@ -6,6 +6,27 @@ require_relative '../support/pi_creation_fixture'
 class DevSessionTest < Minitest::Test
   include PiCreationFixture
 
+  def test_snajpagent_revive_routes_the_archived_operation_to_one_successor
+    with_workspace do |workspace|
+      runner = runner_for(workspace)
+      calls = []
+      runner.define_singleton_method(:load_portal_manifest) do |*, **|
+        { 'schema' => 8, 'backend' => { 'kind' => 'snajpagent', 'contract' => 1 } }
+      end
+      runner.define_singleton_method(:snajpagent_archive_command) do |*args, **keywords|
+        calls << [args, keywords]
+      end
+      runner.send(:snajpagent_revive_runtime!, 'managed', {
+                    'archive_operation_id' => 'a' * 64,
+                    'operation_id' => 'b' * 64
+                  })
+      assert_equal(
+        [[['revive-continue', 'managed', 'a' * 64], { revive_operation_id: 'b' * 64 }]],
+        calls
+      )
+    end
+  end
+
   def test_pi_lifecycle_revive_retry_uses_one_frozen_successor_without_create_or_send
     with_workspace do |workspace|
       f = pi_lifecycle_fixture(workspace)

@@ -41,6 +41,7 @@ type archiveFixture struct {
 	bound    history.Watermark
 	snapshot ownerlaunch.JournalSnapshot
 	stopped  ownerlaunch.StoppedJournalSnapshot
+	worker   supervisor.ManagedResumePredecessor
 	journal  string
 
 	withdrawArchive, withdrawRead                                                        context.CancelFunc
@@ -130,9 +131,30 @@ func newArchiveFixture(t *testing.T) *archiveFixture {
 	}
 	f.stopped = ownerlaunch.StoppedJournalSnapshot{JournalSnapshot: f.snapshot, Lock: identity(lock)}
 	var finalChecks int
+	authDirectory := filepath.Join(f.lead.Spec.InstanceDirectory, "members", "lead", "dotdir", "auth")
+	if err := os.MkdirAll(authDirectory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	predecessorHost := f.lead.Supervisor
+	// The composition fixture uses a temporary package directory. The
+	// production projection has already qualified a Nix store application.
+	predecessorHost.Descriptor.AppStorePath = "/nix/store/" + strings.Repeat("a", 32) + "-fixture"
 	f.services = snajpagentArchiveServices{
 		host: archiveFixtureHost{f: f, t: t}, hostRoot: f.config.SnajpagentHistory.HostStateRoot,
-		gateway: "fixture-gateway", storeVersion: 1,
+		gateway: "fixture-gateway", authDirectory: authDirectory, storeVersion: 1,
+		launch: func(instance string, host supervisor.Observation, ref supervisor.WorkerRequestRef, owner ownerlaunch.Owner,
+			executable, auth string,
+		) (supervisor.WorkerLaunchProjection, error) {
+			if instance != f.lead.Spec.InstanceDirectory || host != f.lead.Supervisor || ref != f.lead.Worker ||
+				owner != f.lead.Owner || executable != filepath.Join(f.lead.Spec.Descriptor.AppStorePath, "bin", "snajpagent") ||
+				auth != authDirectory {
+				t.Fatal("archive projected another worker launch")
+			}
+			predecessor := supervisor.ManagedResumePredecessor{Host: predecessorHost, Worker: ref,
+				EnvironmentDigest: strings.Repeat("d", 64)}
+			return supervisor.WorkerLaunchProjection{Request: f.lead.Spec.Worker,
+				Native: ownerlaunch.Request{AuthDirectory: authDirectory}, Predecessor: predecessor}, nil
+		},
 		detached: func(ctx context.Context, dotdir, executable string, owner ownerlaunch.Owner) error {
 			f.detached++
 			if f.detached == 2 {
@@ -196,6 +218,8 @@ func newArchiveFixture(t *testing.T) *archiveFixture {
 	if err := provisionSnajpagentArchiveFixture(t.Context(), s); err != nil {
 		t.Fatal(err)
 	}
+	f.worker = supervisor.ManagedResumePredecessor{Host: predecessorHost, Worker: f.lead.Worker,
+		EnvironmentDigest: strings.Repeat("d", 64)}
 	return f
 }
 
@@ -557,10 +581,10 @@ func TestSnajpagentArchivedHistoryJoinsTerminalStoppedProof(t *testing.T) {
 			InitialRequestID: f.initialID, InitialSequence: f.initialSeq,
 			ReceiptID: f.admitted.ExpectedReceiptID, ReceiptSHA256: f.admitted.ExpectedReceiptSHA256,
 			Socket:       filepath.Join(f.lead.Spec.InstanceDirectory, "control.sock"),
-			ControlGroup: f.lead.Running.ControlGroup, Journal: f.stopped},
+			ControlGroup: f.lead.Running.ControlGroup, Journal: f.stopped, Worker: f.worker},
 		Request: request, Receipt: &receipt, Drained: &f.access.target}
 	if !record.Valid(operation, scope.Workspace, scope.Slug) {
-		t.Fatal("terminal fixture record is invalid")
+		t.Fatalf("terminal fixture record is invalid: worker=%+v target=%+v", record.Sample.Worker, record.Sample.Target)
 	}
 	recovery := filepath.Join(userstate.WorkspaceDirectory(scope.UserStateRoot, "archived-worktrees", scope.Workspace), scope.Slug, operation)
 	if err := os.MkdirAll(recovery, 0o700); err != nil {

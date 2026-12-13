@@ -1,0 +1,276 @@
+//go:build linux
+
+package web
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
+	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlifecycle"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
+	"github.com/google/uuid"
+)
+
+// SnajpagentManagedResumeOptions is the narrow command-owned revive cut. The
+// caller keeps the lifecycle transition and both destination locks held.
+type SnajpagentManagedResumeOptions struct {
+	Config                                Config
+	Slug, ArchiveOperationID, OperationID string
+	Transition, Creation, Runtime         *os.File
+	Check                                 func(context.Context) error
+}
+
+// ResumeSnajpagentArchivedLead stages or reconciles one successor from the
+// terminal archive record. It never repeats New or the native resume write
+// after its durable worker issue checkpoint.
+func ResumeSnajpagentArchivedLead(ctx context.Context, options SnajpagentManagedResumeOptions) (sessionlaunch.LeadCustody, error) {
+	var zero sessionlaunch.LeadCustody
+	config, installed := options.Config, options.Config.SnajpagentNew
+	if options.Check == nil || installed == nil || installed.CheckAuthority == nil || installed.CheckHistoryPair == nil ||
+		options.Transition == nil || options.Creation == nil || options.Runtime == nil || ctx.Done() == nil ||
+		!messageDigestPattern.MatchString(options.ArchiveOperationID) || !messageDigestPattern.MatchString(options.OperationID) {
+		return zero, sessionlaunch.ErrHeld
+	}
+	host, err := hostcontroller.New(installed.HostStateRoot, installed.HostHelper)
+	if err != nil {
+		return zero, sessionlaunch.ErrHeld
+	}
+	scope := SnajpagentReceiptScope{WorkspaceName: config.WorkspaceName, Workspace: config.Workspace,
+		UserStateRoot: config.UserStateRoot, Slug: options.Slug}
+	check := func(ctx context.Context) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if options.Check(ctx) != nil || installed.CheckAuthority(ctx) != nil || installed.CheckHistoryPair(ctx) != nil {
+			return sessionlaunch.ErrHeld
+		}
+		return ctx.Err()
+	}
+	server := &Server{config: config}
+	admit := func(ctx context.Context, selected SnajpagentReceiptScope) (SnajpagentReceiptAdmission, error) {
+		var zero SnajpagentReceiptAdmission
+		if selected != scope || check(ctx) != nil {
+			return zero, sessionlaunch.ErrHeld
+		}
+		receipt, raw, err := server.readSnajpagentCreationReceipt(scope.Slug)
+		if err != nil {
+			return zero, sessionlaunch.ErrHeld
+		}
+		removed, err := session.CompletedRemovalHistory(scope.Workspace, scope.Slug, scope.UserStateRoot)
+		if err != nil || removed != receipt.DeletionHistorySHA256 || check(ctx) != nil {
+			return zero, sessionlaunch.ErrHeld
+		}
+		digest := sha256.Sum256(raw)
+		return SnajpagentReceiptAdmission{DeletionHistorySHA256: removed,
+			ExpectedReceiptID: receipt.ReceiptID, ExpectedReceiptSHA256: hex.EncodeToString(digest[:])}, nil
+	}
+	facts, err := ReadSnajpagentReceipt(ctx, scope, admit)
+	if err != nil {
+		return zero, sessionlaunch.ErrHeld
+	}
+	binding, err := (session.BackendBindingStore{Root: scope.UserStateRoot, Workspace: scope.Workspace}).LoadRetained(scope.Slug)
+	if err != nil {
+		return zero, sessionlaunch.ErrHeld
+	}
+	predecessor, err := openSnajpagentReadyLead(ctx, scope, binding, admit, true)
+	if err != nil {
+		return zero, sessionlaunch.ErrHeld
+	}
+	record, _, err := readSnajpagentArchivedRecord(scope, options.ArchiveOperationID)
+	if err != nil || record.Receipt == nil || record.Phase != "drained" {
+		return zero, sessionlaunch.ErrHeld
+	}
+	retainedTarget, err := (sessionlifecycle.Retained{Binding: predecessor.Binding,
+		Descriptor: predecessor.Spec.Descriptor, Invocation: predecessor.Running.InvocationRef}).Target()
+	ready, errReady := json.Marshal(predecessor)
+	readyDigest := sha256.Sum256(ready)
+	sample := record.Sample
+	if err != nil || errReady != nil || sample.Target != retainedTarget || record.Drained == nil || *record.Drained != retainedTarget ||
+		sample.Owner != predecessor.Owner || sample.Worker.Host != predecessor.Supervisor || sample.Worker.Worker != predecessor.Worker ||
+		sample.Worker.EnvironmentDigest == "" || sample.LeadIncarnation != predecessor.Spec.LeadIncarnation ||
+		sample.InitialRequestID != predecessor.Input.RequestID || sample.InitialSequence != predecessor.Input.Sequence ||
+		sample.ReceiptID != facts.Creation.ReceiptID || sample.ReceiptSHA256 != facts.ReceiptSHA256 ||
+		sample.ReadySHA256 != hex.EncodeToString(readyDigest[:]) {
+		return zero, sessionlaunch.ErrHeld
+	}
+	cut, err := snajpagentManagedResumeCut(record, predecessor.Spec.Worker.AllowPrimarySelection)
+	if err != nil {
+		return zero, err
+	}
+	controller := &sessionlaunch.Controller{
+		Bindings: session.BackendBindingStore{Root: scope.UserStateRoot, Workspace: scope.Workspace},
+		Host:     host, Worker: host, RequireInstalledStartAdmission: true,
+		Admit: func(ctx context.Context, selected agentbackend.SessionRef, id string) error {
+			if selected != facts.Creation.Session || id != facts.Creation.ReceiptID || check(ctx) != nil {
+				return sessionlaunch.ErrHeld
+			}
+			_, err := admit(ctx, scope)
+			return err
+		},
+	}
+	progress, found, err := controller.InspectManagedResume(ctx, predecessor, options.OperationID)
+	if err != nil {
+		return zero, err
+	}
+	request := progress.Request
+	if !found {
+		request, err = newSnajpagentManagedResume(options.OperationID, predecessor, sample, cut)
+		if err != nil {
+			return zero, err
+		}
+	}
+	if request.Spec.Worker.ManagedResume.Cut != cut {
+		return zero, sessionlaunch.ErrConflict
+	}
+	if !found || progress.Phase != sessionlaunch.WorkerIssued && progress.Phase != sessionlaunch.LeadProved {
+		launch, err := supervisor.ReadWorkerLaunch(predecessor.Spec.InstanceDirectory, sample.Worker.Host,
+			sample.Worker.Worker, sample.Owner, filepath.Join(predecessor.Spec.Descriptor.AppStorePath, "bin", "snajpagent"),
+			installed.AuthDirectory)
+		if err != nil || launch.Request != predecessor.Spec.Worker || launch.Predecessor != sample.Worker ||
+			launch.Native.SessionID != predecessor.Owner.SessionID || launch.Native.ConfigDigest != predecessor.Spec.Worker.ConfigDigest {
+			return zero, sessionlaunch.ErrHeld
+		}
+		runtime := snajpagentNewRuntime{AppStorePath: predecessor.Spec.Descriptor.AppStorePath,
+			HostStateRoot: installed.HostStateRoot,
+			PackageRoot: newSnajpagentRootVerifier(installed.NixStore, installed.HostStateRoot,
+				request.Spec.PackageRoot, predecessor.Spec.Descriptor.AppStorePath)}
+		if err := provisionSnajpagentNew(ctx, runtime, request.Spec, launch.Native.Dotdir, launch.Config, !found, func() error {
+			return check(ctx)
+		}); err != nil {
+			return zero, err
+		}
+	}
+	needStopped := !found || progress.Phase != sessionlaunch.WorkerIssued && progress.Phase != sessionlaunch.LeadProved
+	var pin *ownerlaunch.StoppedJournalPin
+	if needStopped {
+		pin, err = ownerlaunch.OpenStoppedJournal(ctx, sample.Journal, func(ctx context.Context, current ownerlaunch.StoppedJournalSnapshot) error {
+			if current != sample.Journal || check(ctx) != nil {
+				return sessionlaunch.ErrHeld
+			}
+			archived, _, err := readSnajpagentArchivedRecord(scope, options.ArchiveOperationID)
+			if err != nil || archived != record {
+				return sessionlaunch.ErrHeld
+			}
+			observed, err := host.Inspect(ctx, sample.Target.Invocation.RequestRef)
+			if err != nil || observed.Outcome != hostcontroller.Stopped || observed.InvocationRef != sample.Target.Invocation {
+				return sessionlaunch.ErrHeld
+			}
+			return ctx.Err()
+		})
+		if err != nil {
+			return zero, err
+		}
+		defer pin.Close()
+	}
+	releaseStopped := func() error {
+		if pin == nil {
+			return sessionlaunch.ErrHeld
+		}
+		if err := pin.Recheck(ctx); err != nil {
+			return err
+		}
+		pin.Close()
+		pin = nil
+		return nil
+	}
+	result, err := controller.ResumeManaged(ctx, predecessor, request, releaseStopped)
+	checkErr := check(ctx)
+	if err != nil || checkErr != nil {
+		return zero, errors.Join(err, checkErr)
+	}
+	if err := verifySnajpagentManagedResume(ctx, result, record.Receipt.Proof.Watermark, check); err != nil {
+		return zero, err
+	}
+	return result, nil
+}
+
+func verifySnajpagentManagedResume(ctx context.Context, successor sessionlaunch.LeadCustody,
+	watermark sessionview.DirectWatermark, check func(context.Context) error,
+) error {
+	dotdir := filepath.Join(successor.Spec.InstanceDirectory, "members", "lead", "dotdir")
+	executable := filepath.Join(successor.Spec.Descriptor.AppStorePath, "bin", "snajpagent")
+	client, recheck, err := ownerlaunch.ConnectView(ctx, dotdir, executable, successor.Owner,
+		successor.Running.ControlGroup)
+	if err != nil {
+		return errors.Join(sessionlaunch.ErrHeld, err)
+	}
+	state, stateErr := client.NextState(ctx)
+	recheckErr := recheck(ctx)
+	closeErr := client.Close()
+	authorityErr := check(ctx)
+	selectable := successor.Spec.Worker.AllowPrimarySelection
+	if stateErr != nil || recheckErr != nil || closeErr != nil || authorityErr != nil || state.Active || state.ActiveTurnID != "" ||
+		state.Sequence != watermark.Sequence || state.End != watermark.End || state.SHA256 != watermark.SHA256 ||
+		state.ManagedNewSelectV1 != selectable || state.ManagedNewOffV1 == selectable {
+		return errors.Join(sessionlaunch.ErrHeld, stateErr, recheckErr, closeErr, authorityErr)
+	}
+	detachedErr := ownerlaunch.VerifyDetached(ctx, dotdir, executable, successor.Owner)
+	authorityErr = check(ctx)
+	if detachedErr != nil || authorityErr != nil {
+		return errors.Join(sessionlaunch.ErrHeld, detachedErr, authorityErr)
+	}
+	return nil
+}
+
+func newSnajpagentManagedResume(operation string, predecessor sessionlaunch.LeadCustody,
+	sample SnajpagentArchiveSample, cut string,
+) (sessionlaunch.ManagedResumeSpec, error) {
+	var zero sessionlaunch.ManagedResumeSpec
+	hostID, err := uuid.NewRandom()
+	if err != nil {
+		return zero, err
+	}
+	workerID, err := uuid.NewRandom()
+	if err != nil {
+		return zero, err
+	}
+	next := predecessor.Spec
+	next.Descriptor.RequestID = hostID.String()
+	next.Descriptor.ReplacesRequestID = predecessor.Spec.Descriptor.RequestID
+	next.PackageRoot = filepath.Join(next.InstanceDirectory, "requests", next.Descriptor.RequestID, "package-root")
+	next.Worker.ID, next.Worker.Action, next.Worker.Name = workerID.String(), supervisor.WorkerResume, ""
+	next.Worker.SessionID, next.Worker.PreviousRequestID = predecessor.Owner.SessionID, predecessor.Spec.Worker.ID
+	next.Worker.ManagedResume = supervisor.ManagedResumeProjection{Predecessor: sample.Worker,
+		Owner: sample.Owner, ReadySHA256: sample.ReadySHA256, Cut: cut}
+	return sessionlaunch.ManagedResumeSpec{OperationID: operation, Spec: next}, nil
+}
+
+func snajpagentManagedResumeCut(record SnajpagentArchiveRecord, selectable bool) (string, error) {
+	if record.Receipt == nil || record.Receipt.Status != sessionview.Prepared || !record.Receipt.ScopedFor(record.Request) {
+		return "", sessionlaunch.ErrHeld
+	}
+	proof, journal := record.Receipt.Proof, record.Sample.Journal
+	if !proof.DirectCovered || proof.InitialSequence != record.Sample.InitialSequence ||
+		proof.InitialRequestID != record.Sample.InitialRequestID || selectable != (proof.AuthRevision != "") {
+		return "", sessionlaunch.ErrHeld
+	}
+	parts := []string{
+		strconv.FormatUint(journal.Directory.Device, 10), strconv.FormatUint(journal.Directory.Inode, 10),
+		strconv.FormatUint(journal.Lock.Device, 10), strconv.FormatUint(journal.Lock.Inode, 10),
+		strconv.FormatUint(journal.Journal.Device, 10), strconv.FormatUint(journal.Journal.Inode, 10),
+		strconv.FormatUint(proof.Watermark.Sequence, 10), strconv.FormatUint(proof.Watermark.End, 10),
+		proof.Watermark.SHA256, strconv.FormatUint(proof.InitialSequence, 10), proof.InitialRequestID,
+	}
+	if proof.AuthRevision != "" {
+		parts = append(parts, proof.AuthRevision)
+	}
+	cut := strings.Join(parts, ":")
+	if !ownerlaunch.ValidResumeCut(cut) {
+		return "", fmt.Errorf("%w: invalid managed resume cut", sessionlaunch.ErrHeld)
+	}
+	return cut, nil
+}

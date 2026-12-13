@@ -56,6 +56,17 @@ func (r SnajpagentArchiveRecord) Valid(operation, workspace, slug string) bool {
 		r.Sample.ControlGroup != r.Sample.Target.Invocation.ControlGroup {
 		return false
 	}
+	worker := r.Sample.Worker
+	host := worker.Host
+	if !worker.Valid() || host.Descriptor.Workspace != workspace || host.Descriptor.Slug != slug ||
+		host.Descriptor.Incarnation != r.Sample.Target.Session.Incarnation ||
+		host.Descriptor.InstanceID != r.Sample.Target.Invocation.InstanceID ||
+		host.Descriptor.RequestID != r.Sample.Target.Invocation.RequestID ||
+		host.Digest != r.Sample.Target.Invocation.Digest || host.BootID != r.Sample.Target.Invocation.BootID ||
+		host.InvocationID != r.Sample.Target.Invocation.InvocationID || host.ControlGroup != r.Sample.ControlGroup ||
+		worker.Worker.Member != "lead" {
+		return false
+	}
 	switch r.Phase {
 	case "sampled":
 		return r.Request.Generation == 0 && r.Receipt == nil && r.Drained == nil
