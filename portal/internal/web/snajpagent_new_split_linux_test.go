@@ -822,6 +822,46 @@ func TestInstalledPairedNewComposition(t *testing.T) {
 	}
 }
 
+func TestInstalledPairedNewRechecksAutomaticGoalGrant(t *testing.T) {
+	f := newPairedNewSplitFixture(t, GatewayTurnsWrite, 2)
+	granted, checks := true, 0
+	f.useInstalledComposition(t, func(config *SnajpagentNewServices) {
+		config.CheckGoalPolicy = func(ctx context.Context) error {
+			checks++
+			if !granted {
+				return sessionlaunch.ErrHeld
+			}
+			return ctx.Err()
+		}
+	})
+	s, ctx := f.server, t.Context()
+	if !s.snajpagentGoalLaunchQualified() || s.snajpagentWebCapability() == nil {
+		t.Fatal("fixture did not compose a qualified New writer")
+	}
+	policy := s.snajpagentWebRuntime().managedPolicy
+	receipt := snajpagentNewFixture()
+	receipt.Workspace = s.config.Workspace
+	receipt.Snajpagent.GoalPolicyV1 = true
+	request := &receipt.Request
+	request.HostProvider, request.AutomaticGoal = s.config.SnajpagentNew.GatewayProvider, true
+	input := &request.InitialInput
+	input.BrowserID, input.AttachmentIDs = request.PreparationID, []string{}
+	input.WireSHA256 = planDigest(strings.TrimSpace(input.Text))
+	input.PayloadDigest = input.digest()
+
+	if err := policy(ctx, receipt); err != nil || checks != 1 {
+		t.Fatalf("qualified opt-in with its goal grant = %v, checks %d", err, checks)
+	}
+	granted = false
+	if err := policy(ctx, receipt); !errors.Is(err, sessionlaunch.ErrHeld) || checks != 2 {
+		t.Fatalf("same opt-in after withdrawing only the goal grant = %v, checks %d", err, checks)
+	}
+	request.AutomaticGoal = false
+	if err := policy(ctx, receipt); err != nil || checks != 2 {
+		t.Fatalf("manual-off request needed the automatic goal grant: %v, checks %d", err, checks)
+	}
+}
+
 func TestInstalledPairedNewUsesExactProvisionedOpen(t *testing.T) {
 	for _, name := range []string{"exact", "marker missing", "DB missing", "foreign name", "v2 store", "changed after open", "cancelled"} {
 		t.Run(name, func(t *testing.T) {
