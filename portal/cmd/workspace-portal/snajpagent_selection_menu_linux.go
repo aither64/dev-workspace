@@ -78,9 +78,9 @@ func resolveSnajpagentSelectionMenu(authority snajpagentNewAuthority) (*provider
 		return nil, nil
 	}
 	wire, err := authority.SelectionMenu.wire()
-	if err != nil || len(wire.Profiles) < 1 || len(wire.Profiles) > 2 ||
+	if err != nil || len(wire.Profiles) != 2 ||
 		wire.Profiles[0].Provider != authority.GatewayProvider ||
-		len(wire.Profiles) == 2 && wire.Profiles[1].Provider != "openai" {
+		wire.Profiles[1].Provider != "openai" {
 		return nil, errSnajpagentNewAuthority
 	}
 	catalog, err := codexproviders.ReadCatalog(codexproviders.CatalogPath())

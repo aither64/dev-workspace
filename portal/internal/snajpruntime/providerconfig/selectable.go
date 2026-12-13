@@ -65,8 +65,8 @@ func (m LaunchMenu) Clone() LaunchMenu {
 }
 
 func (m LaunchMenu) Validate() error {
-	if !hexDigest.MatchString(m.AuthorityRevision) || len(m.Profiles) < 1 || len(m.Profiles) > 2 ||
-		m.Profiles[0].Native != Gateway || len(m.Profiles) == 2 && m.Profiles[1].Native != Subscription {
+	if !hexDigest.MatchString(m.AuthorityRevision) || len(m.Profiles) != 2 ||
+		m.Profiles[0].Native != Gateway || m.Profiles[1].Native != Subscription {
 		return errors.New("invalid selectable provider menu")
 	}
 	seenProfiles := make(map[string]bool, len(m.Profiles))

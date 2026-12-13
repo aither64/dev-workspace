@@ -97,6 +97,12 @@ let
     gatewayTurns = "write";
     inherit selectionMenu;
   };
+  withoutSubscription = evaluateNew {
+    gatewayTurns = "write";
+    selectionMenu = selectionMenu // {
+      profiles = [ (builtins.head selectionMenu.profiles) ];
+    };
+  };
   mixedTurns = mode: evaluateNew {
     gatewayTextV1 = true;
     gatewayTurns = mode;
@@ -175,6 +181,11 @@ assert builtins.all (
   ) (invalidPlan flag).assertions
 ) [ "planSame" "planTransfer" ];
 assert authorityMatches withSelectableTurns ((schema3 "write") // { selection_menu = selectionMenu; });
+assert builtins.any (
+  item:
+  !item.assertion
+  && item.message == "Snajpagent new.selectionMenu requires new.gatewayTurns, the gateway followed by the OpenAI subscription, and at least one model and effort per profile."
+) withoutSubscription.assertions;
 assert builtins.all (
   config:
   grants config == grants withNew

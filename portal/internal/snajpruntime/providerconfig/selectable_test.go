@@ -10,6 +10,7 @@ import (
 func selectableFixture() (Config, LaunchMenu) {
 	gateway := "https://gateway.example.invalid/v1"
 	digest := sha256.Sum256([]byte(gateway))
+	subscriptionDigest := sha256.Sum256([]byte(subscriptionBase))
 	menu := LaunchMenu{
 		AuthorityRevision: strings.Repeat("a", 64),
 		Initial:           Selection{Profile: Gateway, Model: Model{ID: "gateway-model", Effort: "low"}},
@@ -18,6 +19,9 @@ func selectableFixture() (Config, LaunchMenu) {
 				KeyFile: "/run/credentials/gateway", Native: Gateway,
 				EndpointSHA256: hex.EncodeToString(digest[:]), Protocol: ProtocolResponses,
 				Models: []LaunchModel{{ID: "gateway-model", Efforts: []string{"low", "high"}}}},
+			{HostProvider: "openai", Label: "OpenAI", BaseURL: subscriptionBase, Native: Subscription,
+				EndpointSHA256: hex.EncodeToString(subscriptionDigest[:]), Protocol: ProtocolCodex,
+				Models: []LaunchModel{{ID: "subscription-model", Efforts: []string{"high"}}}},
 		},
 	}
 	return Config{GatewayBaseURL: gateway, GatewayKeyFile: menu.Profiles[0].KeyFile,
@@ -45,6 +49,12 @@ func TestPrepareSelectableProviderMenu(t *testing.T) {
 	again, err := PrepareSelectable(config, menu.Clone())
 	if err != nil || string(again.INI) != ini {
 		t.Fatalf("selectable rendering was not deterministic: %v", err)
+	}
+
+	gatewayOnly := menu.Clone()
+	gatewayOnly.Profiles = gatewayOnly.Profiles[:1]
+	if _, err := PrepareSelectable(config, gatewayOnly); err == nil {
+		t.Fatal("accepted a selectable launch without its subscription profile")
 	}
 
 	changed := menu.Clone()

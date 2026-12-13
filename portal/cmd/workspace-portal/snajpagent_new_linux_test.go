@@ -14,6 +14,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/leadattach"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	portalweb "github.com/aither64/dev-workspace/portal/internal/web"
 	"golang.org/x/sys/unix"
@@ -38,7 +39,7 @@ func TestInstalledSnajpagentSelectionMenuIsSchemaThreeAndCanonical(t *testing.T)
 		Schema: 3, WorkspaceName: "fixture", WorkspaceRoot: "/workspace", GatewayProvider: "test-gateway",
 		OwnerUID: 1000, OwnerHome: "/home/fixture", StateRoot: "/run/fixture",
 		HostHelper: fixtureSnajpagentHostHelper, NixStore: fixtureSnajpagentNixStore, GatewayTurns: "write",
-		SelectionMenu: snajpagentSelectionMenu(`{"initial":{"effort":"low","model":"model","provider":"test-gateway"},"profiles":[{"models":[{"efforts":["low"],"model":"model"}],"provider":"test-gateway"}]}`),
+		SelectionMenu: snajpagentSelectionMenu(`{"initial":{"effort":"low","model":"model","provider":"test-gateway"},"profiles":[{"models":[{"efforts":["low"],"model":"model"}],"provider":"test-gateway"},{"models":[{"efforts":["high"],"model":"subscription-model"}],"provider":"openai"}]}`),
 	}
 	decoded, err := decodeFixtureSnajpagentAuthority(t, authority)
 	if err != nil || decoded.SelectionMenu != authority.SelectionMenu {
@@ -58,9 +59,19 @@ func TestInstalledSnajpagentSelectionMenuIsSchemaThreeAndCanonical(t *testing.T)
 	}
 	t.Setenv("DEV_WORKSPACES_CODEX_PROVIDERS", catalogPath)
 	menu, err := resolveSnajpagentSelectionMenu(decoded)
-	if err != nil || menu == nil || len(menu.Profiles) != 1 || menu.Profiles[0].HostProvider != "test-gateway" ||
-		menu.Initial.Model.ID != "model" || menu.AuthorityRevision == "" {
+	if err != nil || menu == nil || len(menu.Profiles) != 2 || menu.Profiles[0].HostProvider != "test-gateway" ||
+		menu.Profiles[1].Native != providerconfig.Subscription || menu.Profiles[1].Protocol != providerconfig.ProtocolCodex ||
+		menu.Initial.Model.ID != "model" || menu.AuthorityRevision == "" || menu.Fallback != nil {
 		t.Fatalf("selection menu resolution = %+v, %v", menu, err)
+	}
+	gatewayOnly := decoded
+	gatewayOnly.SelectionMenu = snajpagentSelectionMenu(`{"initial":{"effort":"low","model":"model","provider":"test-gateway"},"profiles":[{"models":[{"efforts":["low"],"model":"model"}],"provider":"test-gateway"}]}`)
+	if menu, err := resolveSnajpagentSelectionMenu(gatewayOnly); !errors.Is(err, errSnajpagentNewAuthority) || menu != nil {
+		t.Fatalf("gateway-only selectable menu = %+v, %v", menu, err)
+	}
+	gatewayOnly.SelectionMenu = ""
+	if menu, err := resolveSnajpagentSelectionMenu(gatewayOnly); menu != nil || err != nil {
+		t.Fatalf("fixed gateway declaration = %+v, %v", menu, err)
 	}
 	authority.Schema, authority.GatewayTurns = 1, ""
 	if _, err := decodeFixtureSnajpagentAuthority(t, authority); err == nil {

@@ -36,10 +36,9 @@ let
     new.selectionMenu == null
     || (
       new.gatewayTurns != null
-      && lib.length new.selectionMenu.profiles >= 1
-      && lib.length new.selectionMenu.profiles <= 2
+      && lib.length new.selectionMenu.profiles == 2
       && (builtins.head new.selectionMenu.profiles).provider == new.gatewayProvider
-      && (lib.length new.selectionMenu.profiles == 1 || (builtins.elemAt new.selectionMenu.profiles 1).provider == "openai")
+      && (builtins.elemAt new.selectionMenu.profiles 1).provider == "openai"
       && lib.any (profile: profile.provider == new.selectionMenu.initial.provider) new.selectionMenu.profiles
       && lib.all (
         profile:
@@ -203,8 +202,8 @@ in
               default = null;
               description = ''
                 Providers, models and reasoning efforts available in new managed sessions.
-                List the gateway first and the optional OpenAI subscription second. Leave unset
-                to keep the launch configuration unchanged and provider switching disabled.
+                List the gateway first and the OpenAI subscription second. Leave this option
+                unset to keep the launch configuration unchanged and provider switching disabled.
               '';
             };
           };
@@ -242,7 +241,7 @@ in
       }
       {
         assertion = new == null || validSelectionMenu;
-        message = "Snajpagent new.selectionMenu requires new.gatewayTurns, the gateway profile first and at least one model and effort per profile.";
+        message = "Snajpagent new.selectionMenu requires new.gatewayTurns, the gateway followed by the OpenAI subscription, and at least one model and effort per profile.";
       }
       {
         assertion = owner.uid != null && owner.uid > 0;
