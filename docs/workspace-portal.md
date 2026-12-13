@@ -686,6 +686,11 @@ delivery; accepted queued work appears under **Queued messages**. Native FIFO
 and **Start next** still apply to that queue. The local dispatch order does not
 promise a combined execution order across steers, queued turns and other clients.
 
+The queue shows why the first message is waiting and how long this page
+has seen it in the queue. Codex supplies no enqueue timestamp. Reloading
+starts the displayed time over. The display follows the existing queue
+refresh and has no effect on delivery.
+
 Reloading the same tab retains submission order. A saved message that has not
 been dispatched resumes automatically when the current conversation is ready.
 The portal keeps its original action, ID, text, attachments and delivery mode.

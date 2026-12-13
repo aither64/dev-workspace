@@ -201,6 +201,7 @@
         <div id="message-receipts" class="message-receipts" hidden></div>
         <section id="queue-panel" class="queue-panel" hidden>
           <div class="queue-heading"><h3>Queued messages</h3><button id="queue-start" type="button" class="quiet">Start next</button></div>
+          <p id="queue-wait" class="lane-status"></p>
           <ol id="queue-list"></ol>
         </section>
         {{if .ConversationInteractive}}<p id="queue-status" class="lane-status" role="status" hidden><span></span> <button id="queue-retry" type="button" class="quiet" hidden>Retry</button></p>{{end}}
@@ -425,7 +426,7 @@
       <button id="goal-close" type="button" class="quiet" autofocus>Close</button>
     </div>
   </dialog>{{end}}
-  <script src="/static/app.js?v=115" defer></script>
+  <script src="/static/app.js?v=116" defer></script>
   <script src="/static/session-attention-store.js?v=4" defer></script>
   <script src="/static/browser-notifications.js?v=6" defer></script>
   <script src="/static/session-attention.js?v=3" defer></script>

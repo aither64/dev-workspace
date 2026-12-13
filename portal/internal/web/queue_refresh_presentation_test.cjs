@@ -3,7 +3,7 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
-const {messageReceiptLabel, messageReceiptDescription} = require("./static/app.js");
+const {messageReceiptLabel, messageReceiptDescription, queueWaitPresentation} = require("./static/app.js");
 const source = fs.readFileSync(__dirname + "/static/app.js", "utf8");
 const tick = () => new Promise(setImmediate);
 
@@ -31,7 +31,7 @@ class Element {
 function mount(assets) {
   let now = 100_000, sequence = 0, automaticError = null;
   const timers = new Map(), listeners = new Map(), notices = [], reads = [], alerts = [];
-  const ids = new Map(["queue-panel", "queue-list", "queue-start", "queue-status", "queue-retry",
+  const ids = new Map(["queue-panel", "queue-list", "queue-wait", "queue-start", "queue-status", "queue-retry",
     "message-receipts", "message-submission-status"].map(id => [id, new Element()]));
   for (const id of ["queue-panel", "queue-status", "queue-retry", "message-receipts", "message-submission-status"]) ids.get(id).hidden = true;
   ids.get("queue-status").append(new Element("span"));
@@ -47,6 +47,7 @@ function mount(assets) {
   const clear = id => timers.delete(id);
   const context = {
     Error, AbortController, DOMException, Date: class extends Date { static now() { return now; } },
+    queueWaitPresentation, performance: {now: () => now}, actionablePrompts: () => [],
     document: page, setTimeout: later, clearTimeout: clear, refreshPolicy: assets.refreshPolicy,
     codexBackend: true, piBackend: false, interactive: true, executionHeld: false, threadActive: false, liveSettingsSaving: false,
     canSubmitExplicitInput: () => context.interactive && !context.executionHeld,
@@ -130,6 +131,7 @@ module.exports = async assets => {
     assert.equal(list.children.length, 0);
     await h.settle(rows);
     assert(!panel.hidden); assert.match(list.textContent, /confirmed queued prompt/);
+    assert.match(h.ids.get("queue-wait").textContent, /next turn .*at least 0s/);
     await h.advance(queueMs);
     await h.begin(false);
     const confirmedRow = list.children[0];
@@ -156,6 +158,16 @@ module.exports = async assets => {
     assert(!status.hidden); assert.doesNotMatch(status.textContent, /checking/i);
     await h.settle(rows);
     assert(status.hidden); assert(retry.hidden);
+
+    assert.doesNotMatch(h.ids.get("queue-wait").textContent, /at least 0s$/);
+    h.context.threadActive = true;
+    await h.begin();
+    await h.settle([{id: "replacement", text: "New head"}, ...rows]);
+    assert.match(h.ids.get("queue-wait").textContent, /this turn to finish .*at least 0s/);
+    h.context.threadActive = false;
+    await h.begin();
+    await h.settle(rows);
+    assert.doesNotMatch(h.ids.get("queue-wait").textContent, /at least 0s$/);
 
     // Silent observation cannot hide or resolve actual pending delivery/mutation failures.
     for (const [id, state] of [["sending", "sending"], ["unknown", "unknown"]]) {

@@ -19,7 +19,7 @@ const {
   shouldSubmitMessage, storeQueueAttempt,
   storeRequestInputDraft, storeSendAttempt, transcriptEntriesForFilter,
   transcriptEntryVisible, transcriptErrorPresentation, wrapMarkdownTables, encodeQuestionAnswer,
-  fileChangeDiffs, formatElapsed, autoArchivePresentation, archiveFailurePresentation,
+  fileChangeDiffs, formatElapsed, queueWaitPresentation, autoArchivePresentation, archiveFailurePresentation,
   createPromptSnooze, promptIdentity, respondWithRecovery, createReadScope, createTimingClock, activityAge, activityPresentation, activityWaitLabel, activityStatusLabel, activityStatusPresentation, teamActivityPresentation, teamWorkPresentation, indexStatusFreshForPage, indexStatusOrder,
   createLifecycleTargetState, lifecycleOperationMatches, lifecyclePresentation, lifecycleRecoveryAction, sessionTabFromHash, sessionTabFromLocation,
   configureDurableAttemptStore, creationDraftCatalogRecovery, creationSubmitEligible, effortSelectionForModelRefresh, loadCreationDraft, planSessionCreationSettings, planSessionDraftKey,
@@ -505,6 +505,10 @@ const timing = {
   betweenTurnsMs: 120_000, openWaitingMs: 5_000, stateSinceMs: 1000,
   startedAtMs: 1000, observedAtMs: 76000, messages: 3, toolCalls: 7,
 };
+assert.equal(queueWaitPresentation(121000, {interactive: true, active: true}), "Waiting for this turn to finish · In this queue for at least 2m 01s");
+assert.match(queueWaitPresentation(0, {interactive: true, active: true, blocking: true}), /reply or approval/);
+assert.match(queueWaitPresentation(1000, {interactive: true, held: true, active: true}), /on hold/);
+assert.match(queueWaitPresentation(1000, {interactive: true}), /next turn/);
 const waitingView = activityPresentation(timing, 2000);
 assert.equal(waitingView.working, "1m 00s");
 assert.equal(waitingView.waiting, "17s");

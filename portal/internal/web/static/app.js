@@ -879,6 +879,12 @@
     const hours = Math.floor(minutes / 60);
     return `${hours}h ${String(minutes % 60).padStart(2, "0")}m`;
   };
+  const queueWaitPresentation = (age, {held, blocking, active, interactive}) => {
+    const reason = held ? "Execution is on hold" : !interactive ? "Session unavailable" :
+      blocking ? "Waiting for a reply or approval" : active ? "Waiting for this turn to finish" :
+      "Waiting for the next turn";
+    return reason + " · In this queue for at least " + formatElapsed(age);
+  };
   const activityPresentation = (snapshot, elapsedSinceRead = 0) => {
     const elapsed = Math.max(0, elapsedSinceRead);
     const stale = Boolean(snapshot.stale) || elapsed > 15_000;
@@ -1874,7 +1880,7 @@
       refreshLegacyTranscriptView,
       cleanupCompletedDeleteStorage,
       encodeQuestionAnswer,
-      createReadScope, createTimingClock, projectActivityDisplay, createActivityPresentation, activityAge, activityPresentation, fileChangeDiffs, formatElapsed, indexStatusFreshForPage,
+      createReadScope, createTimingClock, projectActivityDisplay, createActivityPresentation, activityAge, activityPresentation, fileChangeDiffs, formatElapsed, queueWaitPresentation, indexStatusFreshForPage,
       indexStatusOrder, indexClusterPresentation, createLifecycleTargetState, lifecycleOperationMatches, lifecyclePresentation, lifecycleRecoveryAction,
       resourceCountPresentation, sessionTabFromHash, sessionTabFromLocation, activityWaitLabel, activityStatusLabel, activityStatusPresentation, teamActivityPresentation, teamWorkPresentation,
       transcriptEntriesForFilter, transcriptEntryVisible,
@@ -7241,10 +7247,19 @@
   const queueList = document.getElementById("queue-list");
   const queueStart = document.getElementById("queue-start");
   let queueStartInFlight = false;
+  const queueWait = document.getElementById("queue-wait");
+  let queueFirstSeen = new Map();
 
   const renderQueue = (entries) => {
     if (!queuePanel || !queueList) return;
     queueList.replaceChildren();
+    // Native queue entries have no timestamp. Retain observations only for
+    // this conversation and entries still present, including across reorder.
+    const now = performance.now();
+    queueFirstSeen = new Map(entries.map(({id}) => [id, queueFirstSeen.get(id) ?? now]));
+    if (queueWait) queueWait.textContent = entries.length ? queueWaitPresentation(now - queueFirstSeen.get(entries[0].id), {
+      held: executionHeld, active: threadActive, interactive, blocking: actionablePrompts().some(entry => entry.isBlocking),
+    }) : "";
     for (const entry of entries) {
       const item = document.createElement("li");
       const text = document.createElement("span");
