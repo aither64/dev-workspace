@@ -1,0 +1,190 @@
+package web
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"reflect"
+
+	"github.com/aither64/codex-web/conversation/backend"
+	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/uploads"
+)
+
+type snajpagentAttachmentHistorySource struct {
+	history.Source
+	initial history.ProtectedTurnInput
+	rows    []history.Row
+}
+
+func (s *snajpagentAttachmentHistorySource) ReadHistoryPage(ctx context.Context, req history.PageRequest) (history.NativePage, error) {
+	page, err := s.Source.ReadHistoryPage(ctx, req)
+	if err != nil {
+		return page, err
+	}
+	if s.initial.PrivateInputSHA256 != "" {
+		id := fmt.Sprintf("event/%d/input_received", s.initial.Sequence)
+		for _, row := range page.Rows {
+			// A qualified turns reader cannot project an attached New
+			// as an unannotated clean pair.
+			if (row.ID == id || row.Input.Sequence == s.initial.Sequence ||
+				row.Input.Request == s.initial.Request) && row.Input != s.initial {
+				return history.NativePage{}, history.ErrInvalidPage
+			}
+		}
+	}
+	s.rows = page.Rows
+	return page, nil
+}
+
+func (s *Server) snajpagentHistoryAttachments(ctx context.Context, grant *snajpagentHistoryGrant, lead *snajpagentHistoryLead,
+	rows []history.Row, page *backend.TranscriptPage,
+) {
+	if len(rows) != len(page.Entries) {
+		return
+	}
+	ref := grant.audience.handle.Conversation
+	check := s.snajpagentHistory.services.protected.checkFileDownload
+	if check == nil || s.uploadStore == nil || lead.transition == nil {
+		return
+	}
+	var indexes []int
+	for i, row := range rows {
+		if row.Input.PrivateInputSHA256 != "" && row.Role == "user" && page.Entries[i].ItemID == row.ID {
+			indexes = append(indexes, i)
+		}
+	}
+	if len(indexes) == 0 || check(ctx) != nil {
+		return
+	}
+	// The catalog and Direct store are only read while the original request's
+	// transition and runtime SH are held. Claims are immutable once issued.
+	var store *inputdelivery.ManagedStore
+	var storeTried bool
+	claims := make([]uploads.HistoryClaim, len(indexes))
+	for n, i := range indexes {
+		input := rows[i].Input
+		if input.Sequence == lead.custody.Input.Sequence {
+			claims[n] = s.snajpagentInitialHistoryClaim(lead, input)
+			continue
+		}
+		if !storeTried {
+			storeTried = true
+			store, _ = inputdelivery.OpenProvisionedManaged(ctx, s.config.UserStateRoot, inputdelivery.ManagedProvisionScope{
+				WorkspaceName: s.config.WorkspaceName, Workspace: ref.Session.Workspace, StoreVersion: 2,
+			}, func(_ context.Context, run func() error) error { return run() })
+		}
+		if store != nil {
+			claims[n] = snajpagentDirectHistoryClaim(ctx, store, lead, rows[i])
+		}
+	}
+	if store != nil && store.Close(context.WithoutCancel(ctx)) != nil {
+		return
+	}
+	if err := ctx.Err(); err != nil {
+		return
+	}
+	var any bool
+	for _, claim := range claims {
+		any = any || claim.ScopeID != ""
+	}
+	if !any {
+		return
+	}
+	catalog := uploads.Backend{Store: s.uploadStore, BaseURL: "/uploads/s-" + ref.Session.Slug, ConversationScope: grant.scope}
+	files, err := catalog.ReadHistoryClaims(ctx, ref.Session.Slug, snajpagentUploadThread(ref), grant.audience.deletionEpoch, claims)
+	if err != nil {
+		return
+	}
+	var added bool
+	for n, i := range indexes {
+		if len(files[n].Files) == 0 {
+			continue
+		}
+		_, digest, err := snajpagentAttachmentProjection(claims[n].Wire, files[n].Projection)
+		if err == nil && digest == rows[i].Input.PrivateInputSHA256 {
+			page.Entries[i].Attachments = files[n].Files
+			added = true
+		}
+	}
+	if !added {
+		return
+	}
+	// The published page keeps the existing byte budget. File metadata is
+	// optional and can be dropped without changing the historical cut.
+	data, err := json.Marshal(page)
+	if err != nil || len(data)+1 > history.MaxPageBytes {
+		clearSnajpagentHistoryAttachments(page)
+	}
+}
+
+func (s *Server) snajpagentInitialHistoryClaim(lead *snajpagentHistoryLead, input history.ProtectedTurnInput) uploads.HistoryClaim {
+	receipt := lead.receipt
+	original := receipt.Request.InitialInput
+	if input.Request != lead.custody.Input.RequestID || input.Request != original.OperationID ||
+		input.PrivateInputSHA256 != original.PrivateInputSHA256 || original.PrivateInputSHA256 == "" {
+		return uploads.HistoryClaim{}
+	}
+	record, err := s.readManagedPreparation(receipt.Request.PreparationID)
+	if err != nil || !record.managedReceipt().sameRequest(receipt) {
+		return uploads.HistoryClaim{}
+	}
+	claim := managedNewFileClaim(record)
+	return uploads.HistoryClaim{
+		ScopeID: claim.ScopeID, Kind: "initial", Attempt: "preparation:" + claim.RequestID,
+		TextSHA256: planDigest(claim.OriginalText), Wire: claim.Wire, FileIDs: claim.FileIDs,
+	}
+}
+
+func snajpagentDirectHistoryClaim(ctx context.Context, store *inputdelivery.ManagedStore, lead *snajpagentHistoryLead, proved history.Row) uploads.HistoryClaim {
+	ref, owner := lead.audience.handle.Conversation, lead.custody.Owner
+	input := proved.Input
+	claim := inputdelivery.ManagedClaim{SessionID: owner.SessionID, InstanceID: owner.InstanceID, RequestID: input.Request}
+	row, err := store.Claimed(ctx, claim)
+	if err != nil || row.Retired || !row.InputIssued ||
+		row.Key.Kind != inputdelivery.ManagedDirect || row.Key.Session != ref.Session ||
+		row.Key.Member != ref.Member || row.Key.Conversation != ref.Incarnation ||
+		input.Sequence == 0 || row.Intent.Frontier.Sequence != input.Sequence-1 {
+		return uploads.HistoryClaim{}
+	}
+	switch row.InputProof.State {
+	case "", inputdelivery.ManagedProofPending, inputdelivery.ManagedProofUnknown:
+	case inputdelivery.ManagedProofAccepted:
+		if row.InputProof.RequestID != input.Request || row.InputProof.Sequence != input.Sequence || row.InputProof.Event != "input_received" {
+			return uploads.HistoryClaim{}
+		}
+	default:
+		return uploads.HistoryClaim{}
+	}
+	var detail snajpagentDirectIntentDetail
+	if json.Unmarshal(row.Intent.Detail, &detail) != nil || detail.Files == nil ||
+		detail.Files.PrivateInputSHA256 != input.PrivateInputSHA256 ||
+		!messageDigestPattern.MatchString(detail.Files.CaptionSHA256) {
+		return uploads.HistoryClaim{}
+	}
+	expected := snajpagentDirectDelivery{
+		key: row.Key,
+		intent: snajpagentDirectIntent{
+			Recipient: ref, BrowserID: row.Key.ExternalID, Text: row.Intent.Wire,
+			Selection: row.Intent.Selection, Frontier: sessionview.DirectWatermark(row.Intent.Frontier),
+			ProtectedDirectRevision: detail.ProtectedDirectRevision, Files: detail.Files,
+		},
+		access:    snajpagentDirectAccess{Owner: owner},
+		admission: SnajpagentReceiptAdmission{ExpectedReceiptID: lead.receipt.ReceiptID, ExpectedReceiptSHA256: lead.audience.receiptSHA256},
+	}.reservation(input.Request, row.Intent.ControllerGeneration)
+	if !reflect.DeepEqual(expected.Intent, row.Intent) || expected.Claim == nil || *expected.Claim != claim {
+		return uploads.HistoryClaim{}
+	}
+	return uploads.HistoryClaim{
+		ScopeID: detail.Files.Scope, Kind: "send", Attempt: row.Key.ExternalID, ItemID: proved.ID,
+		TextSHA256: detail.Files.CaptionSHA256, Wire: row.Intent.Wire, FileIDs: detail.Files.IDs,
+	}
+}
+
+func clearSnajpagentHistoryAttachments(page *backend.TranscriptPage) {
+	for i := range page.Entries {
+		page.Entries[i].Attachments = nil
+	}
+}

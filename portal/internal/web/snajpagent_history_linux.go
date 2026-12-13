@@ -1433,13 +1433,14 @@ type snajpagentHistoryTerminal interface {
 
 type snajpagentHistoryTransport struct {
 	http.ResponseWriter
-	terminal snajpagentHistoryTerminal
-	deadline *snajpagentHTTPDeadline
-	refusal  context.Context
-	single   bool
-	status   int
-	wrote    bool
-	finished bool
+	terminal         snajpagentHistoryTerminal
+	deadline         *snajpagentHTTPDeadline
+	refusal          context.Context
+	checkPublication func(context.Context) error
+	single           bool
+	status           int
+	wrote            bool
+	finished         bool
 }
 
 func newSnajpagentHistoryTransport(w http.ResponseWriter) *snajpagentHistoryTransport {
@@ -1478,7 +1479,6 @@ func (w *snajpagentHistoryTransport) checkWrite() {
 		w.deadline.ctx.Err() != nil {
 		w.abort()
 	}
-
 }
 
 func (w *snajpagentHistoryTransport) WriteHeader(status int) {
@@ -1509,6 +1509,7 @@ func (w *snajpagentHistoryTransport) Write(data []byte) (int, error) {
 		if w.status != http.StatusOK {
 			header.Del(snajpagentSendFrontierHeader)
 		}
+		w.checkAdditionalPublication()
 		// The shared JSON encoder supplies the complete response, including
 		// the newline, in one Write. Forward its bytes without a second copy.
 		header.Set("Content-Length", strconv.Itoa(len(data)))
@@ -1525,11 +1526,20 @@ func (w *snajpagentHistoryTransport) Write(data []byte) (int, error) {
 // Finish the admitted result through both HTTP/1 buffers before releasing
 // its authorities. A local flush does not prove client receipt.
 func (w *snajpagentHistoryTransport) finish() {
-	if !w.wrote || w.finished || w.deadline == nil || w.deadline.ctx.Err() != nil ||
-		w.terminal.FlushError() != nil || w.deadline.end(true) != nil {
+	if !w.wrote || w.finished || w.deadline == nil || w.deadline.ctx.Err() != nil {
+		w.abort()
+	}
+	w.checkAdditionalPublication()
+	if w.terminal.FlushError() != nil || w.deadline.end(true) != nil {
 		w.abort()
 	}
 	w.finished = true
+}
+
+func (w *snajpagentHistoryTransport) checkAdditionalPublication() {
+	if w.checkPublication != nil && (w.checkPublication(w.deadline.ctx) != nil || w.deadline.ctx.Err() != nil) {
+		w.abort()
+	}
 }
 
 func (w *snajpagentHistoryTransport) abortUnfinished() {
@@ -1562,6 +1572,7 @@ type snajpagentHistoryLead struct {
 	fork            *history.ForkPageOrigin
 	automaticGoal   bool
 	runtimeLock     *os.File
+	transition      *os.File
 	admit           SnajpagentReceiptAdmit
 	team            sessionlaunch.TeamBindingRead
 	release         func()
@@ -1657,6 +1668,7 @@ func (s *Server) openProtectedHistoryLead(ctx context.Context, scope SnajpagentR
 	if err != nil {
 		return nil, err
 	}
+	lead.transition = transition
 	closeRuntime := lead.release
 	lead.release = func() {
 		closeRuntime()
@@ -1743,8 +1755,15 @@ func (s *Server) openProtectedHistoryLeadLocked(ctx context.Context, scope Snajp
 	}
 	_ = retained.directory.Close()
 	forkRequest := retained.receipt.Request.Fork
-	if forkRequest == nil && (retained.receipt.Request.InitialInput.Text == "" || len(retained.receipt.Request.InitialInput.AttachmentIDs) != 0) {
-		return nil, sessionlaunch.ErrHeld
+	if forkRequest == nil {
+		input := retained.receipt.Request.InitialInput
+		if len(input.AttachmentIDs) != 0 {
+			if input.PrivateInputSHA256 == "" || !s.snajpagentProtectedPaging() || !s.snajpagentHistory.services.protected.turns {
+				return nil, sessionlaunch.ErrHeld
+			}
+		} else if input.Text == "" {
+			return nil, sessionlaunch.ErrHeld
+		}
 	}
 	admission.ExpectedReceiptSHA256 = retained.facts.ReceiptSHA256
 	admission.DeletionHistorySHA256 = retained.facts.DeletionHistorySHA256
@@ -1890,12 +1909,26 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 	}
 	id := backend.Identity{BackendID: string(ref.Backend), ScopeKey: grant.scope, ConversationID: ref.NativeID,
 		Directory: custody.Spec.Worker.WorkingDirectory, Generation: audience.handle.Generation}
-	reader, err := history.NewReader(history.View{Identity: id, Conversation: ref, Status: "idle", Watermark: pinned.bound}, pinned.source, runtime.key)
+	source := pinned.source
+	var annotated *snajpagentAttachmentHistorySource
+	if paging && services.turns {
+		annotated = &snajpagentAttachmentHistorySource{Source: source, initial: history.ProtectedTurnInput{
+			Sequence: custody.Input.Sequence, Request: custody.Input.RequestID,
+			PrivateInputSHA256: lead.receipt.Request.InitialInput.PrivateInputSHA256,
+		}}
+		source = annotated
+	}
+	reader, err := history.NewReader(history.View{Identity: id, Conversation: ref, Status: "idle", Watermark: pinned.bound}, source, runtime.key)
 	if err != nil {
 		return target, sessionlaunch.ErrHeld
 	}
 
-	page := &snajpagentProtectedHistoryPage{Reader: reader, ctx: ctx, paging: paging, turns: paging && services.turns, publish: func(newest bool) error {
+	page := &snajpagentProtectedHistoryPage{Reader: reader, ctx: ctx, paging: paging, turns: paging && services.turns}
+	page.publish = func(newest bool, page *backend.TranscriptPage) error {
+		if annotated != nil {
+			s.snajpagentHistoryAttachments(ctx, grant, lead, annotated.rows, page)
+		}
+
 		runtime.publication.RLock()
 		publish := false
 		defer func() {
@@ -1952,6 +1985,17 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		// Send admission may block independently. Re-read the exact protected
 		// lead and installed pair after it, then bind the response while the
 		// original publication slot is still held.
+		for i := range page.Entries {
+			if len(page.Entries[i].Attachments) == 0 {
+				continue
+			}
+			if services.checkFileDownload == nil || services.checkFileDownload(ctx) != nil {
+				clearSnajpagentHistoryAttachments(page)
+			} else {
+				transport.checkPublication = services.checkFileDownload
+			}
+			break
+		}
 		current, err = lead.reopen(ctx, scope)
 		if runtime.grants[scope] != grant || grant.audience != audience || err != nil ||
 			!reflect.DeepEqual(current, custody) || ctx.Err() != nil {
@@ -1975,7 +2019,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		unlockPublication = runtime.publication.RUnlock
 		publish = true
 		return nil
-	}}
+	}
 	return conversation.BackendTarget{Identity: id, Operations: backend.Operations{Verify: reader, Page: page},
 		Capabilities: conversation.Capabilities{Read: true}, Release: release}, nil
 }
@@ -2053,7 +2097,7 @@ func (s *Server) resolveSnajpagentArchivedHistory(ctx context.Context, scope Sna
 	if err != nil {
 		return target, sessionlaunch.ErrHeld
 	}
-	page := &snajpagentProtectedHistoryPage{Reader: reader.Reader, ctx: ctx, paging: true, publish: func(bool) error {
+	page := &snajpagentProtectedHistoryPage{Reader: reader.Reader, ctx: ctx, paging: true, publish: func(bool, *backend.TranscriptPage) error {
 		runtime.publication.RLock()
 		publish := false
 		defer func() {
@@ -2144,7 +2188,7 @@ type snajpagentProtectedHistoryPage struct {
 	ctx     context.Context
 	paging  bool
 	turns   bool
-	publish func(newest bool) error
+	publish func(newest bool, page *backend.TranscriptPage) error
 }
 
 func (p *snajpagentProtectedHistoryPage) ReadPage(ctx context.Context, id backend.Identity, cursor backend.HistoryCursor) (backend.TranscriptPage, error) {
@@ -2163,7 +2207,7 @@ func (p *snajpagentProtectedHistoryPage) ReadPage(ctx context.Context, id backen
 			!p.turns && (len(page.Entries) == 0 || len(page.Entries)%2 != 0)) {
 		return backend.TranscriptPage{}, history.ErrInvalidPage
 	}
-	if err := p.publish(cursor == ""); err != nil {
+	if err := p.publish(cursor == "", &page); err != nil {
 		return backend.TranscriptPage{}, err
 	}
 	return page, nil

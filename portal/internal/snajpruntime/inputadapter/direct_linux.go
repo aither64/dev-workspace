@@ -48,6 +48,7 @@ func BindDirect(target Target, original Attempt, generation uint64, watermark se
 	if err != nil {
 		return nil, err
 	}
+	request.PrivateInputSHA256 = original.PrivateInputSHA256
 	return &DirectAdapter{bound: bound, request: request}, nil
 }
 
@@ -61,7 +62,13 @@ func (a *DirectAdapter) DispatchClient(ctx context.Context, identity backend.Ide
 	if err := checkClient(ctx, recheck); err != nil {
 		return directResultOf(backend.NotSubmitted), err
 	}
-	receipt, err := client.SubmitDirect(ctx, controller, a.request, a.bound.original.Request.Message)
+	var receipt sessionview.DirectReceipt
+	var err error
+	if private := a.bound.original.PrivateInput; private != nil {
+		receipt, err = client.SubmitPrivateDirect(ctx, controller, a.request, a.bound.original.Request.Message, *private)
+	} else {
+		receipt, err = client.SubmitDirect(ctx, controller, a.request, a.bound.original.Request.Message)
+	}
 	changed := checkClient(ctx, recheck)
 	if err != nil && receipt == (sessionview.DirectReceipt{}) {
 		return directResultOf(backend.NotSubmitted), errors.Join(err, changed)

@@ -63,10 +63,11 @@ type preparationInput struct {
 }
 
 type preparationSnapshot struct {
-	Input  preparationInput    `json:"input"`
-	Preset *teamruntime.Preset `json:"preset,omitempty"`
-	Goal   string              `json:"goal"`
-	Pi     *preparationPi      `json:"pi,omitempty"`
+	Input              preparationInput    `json:"input"`
+	Preset             *teamruntime.Preset `json:"preset,omitempty"`
+	Goal               string              `json:"goal"`
+	Pi                 *preparationPi      `json:"pi,omitempty"`
+	PrivateInputSHA256 string              `json:"privateInputSha256,omitempty"`
 }
 
 type preparationPi struct {
@@ -144,7 +145,8 @@ func managedNewInput(input preparationInput) (string, bool) {
 func (record sessionPreparation) managedReceipt() snajpagentCreationReceipt {
 	input := record.Snapshot.Input
 	initial := snajpagentInitialInput{BrowserID: record.RequestID, OperationID: record.Managed.OperationID,
-		Text: normalizedCreationGoal(input.RawPrompt), AttachmentIDs: input.Attachments, WireSHA256: planDigest(record.Snapshot.Goal)}
+		Text: normalizedCreationGoal(input.RawPrompt), AttachmentIDs: input.Attachments, WireSHA256: planDigest(record.Snapshot.Goal),
+		PrivateInputSHA256: record.Snapshot.PrivateInputSHA256}
 	initial.PayloadDigest = initial.digest()
 	return snajpagentCreationReceipt{
 		Schema: snajpagentNewReceiptSchema, Workspace: record.Workspace, WorkspaceName: record.Managed.WorkspaceName,

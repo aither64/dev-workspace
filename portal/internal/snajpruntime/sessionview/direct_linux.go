@@ -29,6 +29,7 @@ type DirectRequest struct {
 	Watermark               DirectWatermark
 	TextSHA256              string
 	ProtectedDirectRevision string
+	PrivateInputSHA256      string
 }
 
 // NewDirectRequest commits the exact text without retaining it in the witness.
@@ -61,7 +62,8 @@ func (r DirectRequest) valid() bool {
 		lowerHex(r.RequestID, 32) && r.Generation > 0 && r.Generation <= math.MaxInt64 &&
 		r.Watermark.Sequence > 0 && validJournalBoundary(r.Watermark.Sequence, r.Watermark.End, r.Watermark.SHA256) &&
 		lowerHex(r.TextSHA256, 64) &&
-		(r.ProtectedDirectRevision == "" || lowerHex(r.ProtectedDirectRevision, 64))
+		(r.ProtectedDirectRevision == "" || lowerHex(r.ProtectedDirectRevision, 64)) &&
+		(r.PrivateInputSHA256 == "" || lowerHex(r.PrivateInputSHA256, 64))
 }
 
 // DirectReceipt separates an exact scoped observation from a bare unknown
@@ -100,10 +102,27 @@ func (r DirectReceipt) ScopedFor(target DirectRequest) bool {
 // lease and boundary. The owner checks eligibility at commit. A zero receipt
 // with an error means the client did not enter the submission exchange.
 func (c *Client) SubmitDirect(ctx context.Context, controller Controller, target DirectRequest, text string) (DirectReceipt, error) {
+	return c.submitDirect(ctx, controller, target, text, nil)
+}
+
+// SubmitPrivateDirect requires both the full text commitment and the original
+// private input commitment before entering the conditional append exchange.
+func (c *Client) SubmitPrivateDirect(ctx context.Context, controller Controller, target DirectRequest, text string, private PrivateInput) (DirectReceipt, error) {
+	return c.submitDirect(ctx, controller, target, text, &private)
+}
+
+func (c *Client) submitDirect(ctx context.Context, controller Controller, target DirectRequest, text string, private *PrivateInput) (DirectReceipt, error) {
 	if err := c.checkDirect(target); err != nil {
 		return DirectReceipt{}, err
 	}
 	if !validInput(target.RequestID, text) || directTextDigest(text) != target.TextSHA256 {
+		return DirectReceipt{}, ErrInvalidInput
+	}
+	if private == nil {
+		if target.PrivateInputSHA256 != "" {
+			return DirectReceipt{}, ErrInvalidInput
+		}
+	} else if digest, err := private.Digest(text); err != nil || digest != target.PrivateInputSHA256 {
 		return DirectReceipt{}, ErrInvalidInput
 	}
 	done, err := c.begin(ctx, true)
@@ -134,6 +153,9 @@ func (c *Client) SubmitDirect(ctx context.Context, controller Controller, target
 	}
 	if target.ProtectedDirectRevision != "" {
 		request["protected_direct_revision"] = target.ProtectedDirectRevision
+	}
+	if private != nil {
+		request["private_input"] = *private
 	}
 	reply, err := c.sendSubmission(ctx, request, target.RequestID)
 	if err != nil {
@@ -271,6 +293,9 @@ func matchesDirectExpectation(raw []byte, target DirectRequest) bool {
 	if target.ProtectedDirectRevision != "" {
 		fields++
 	}
+	if target.PrivateInputSHA256 != "" {
+		fields++
+	}
 	if err != nil || len(expected) != fields {
 		return false
 	}
@@ -278,6 +303,9 @@ func matchesDirectExpectation(raw []byte, target DirectRequest) bool {
 	actual.RequestID = target.RequestID
 	if target.ProtectedDirectRevision != "" &&
 		!expected.read("protected_direct_revision", &actual.ProtectedDirectRevision) {
+		return false
+	}
+	if target.PrivateInputSHA256 != "" && !expected.read("private_input_sha256", &actual.PrivateInputSHA256) {
 		return false
 	}
 	watermark, err := decodeObject(expected["watermark"])

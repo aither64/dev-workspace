@@ -191,15 +191,12 @@ func matchesSnajpagentLeadCommitment(custody sessionlaunch.LeadCustody, receipt 
 		return false
 	}
 	commitment := custody.Spec.Worker.ManagedNewV1
+	expected, err := receipt.managedCommitment()
 	if fork := receipt.Request.Fork; fork != nil {
-		digest, err := fork.Seed.SHA256()
-		return err == nil && commitment == digest && custody.Spec.Worker.Fork == fork.Seed
+		return err == nil && commitment == expected && custody.Spec.Worker.Fork == fork.Seed
 	}
-	initial := receipt.Request.InitialInput
-	if receipt.Snajpagent.GoalPolicyV1 && commitment == "" {
-		return false
-	}
-	return commitment == "" || commitment == planDigest(initial.OperationID+initial.WireSHA256)
+	return err == nil && (commitment == expected ||
+		!receipt.Snajpagent.GoalPolicyV1 && commitment == "" && receipt.Request.InitialInput.PrivateInputSHA256 == "")
 }
 
 type admittedSnajpagentReceipt struct {

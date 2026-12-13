@@ -28,7 +28,7 @@ func TestProtectedTurnsScopedPage(t *testing.T) {
 		tool   = "event/17/tool_started"
 	)
 	for _, name := range []string{
-		"mixed", "initial v4", "empty advancing", "irc", "no negotiation", "wrong envelope", "wrong initial", "duplicate group",
+		"mixed", "initial v4", "annotated initial", "annotation on terminal", "empty advancing", "irc", "no negotiation", "wrong envelope", "wrong initial", "duplicate group",
 		"overlap", "wrong role", "wrong queue source", "wrong steer source", "tool payload", "assistant starts at one",
 		"normal without final", "before includes receipt", "wrong end", "missing groups",
 	} {
@@ -50,9 +50,15 @@ func TestProtectedTurnsScopedPage(t *testing.T) {
 				"page_watermark": watermark(24), "proofs": []map[string]any{first, last}, "rows": rows, "next_before": 0, "more": false}
 			items := last["items"].([]map[string]any)
 			switch name {
-			case "initial v4":
+			case "initial v4", "annotated initial", "annotation on terminal":
 				last["start"], last["kind"] = 7, "direct"
 				last["input"] = map[string]any{"seq": 7, "source": "submit", "request": requestID}
+				if name != "initial v4" {
+					last["input"].(map[string]any)["private_input_sha256"] = digest
+				}
+				if name == "annotation on terminal" {
+					last["input"] = map[string]any{"seq": 7, "source": "terminal", "private_input_sha256": digest}
+				}
 				last["items"] = []map[string]any{item(7, direct, "user"), item(22, final+"/0", "assistant")}
 				reply["proofs"], reply["rows"] = []map[string]any{last}, []map[string]string{rows[0], rows[5]}
 			case "empty advancing", "irc":
@@ -110,9 +116,13 @@ func TestProtectedTurnsScopedPage(t *testing.T) {
 				if err != nil || entries[5].TurnStatus != "completed" || entries[0].ClientUserMessageID != "" {
 					t.Fatalf("private receipt leaked into projection: %+v, %v", entries, err)
 				}
-			case "initial v4":
+			case "initial v4", "annotated initial":
+				want := ProtectedTurnInput{Sequence: 7, Request: requestID}
+				if name == "annotated initial" {
+					want.PrivateInputSHA256 = digest
+				}
 				if err != nil || len(result.page.Rows) != 2 || result.page.More ||
-					result.page.Rows[0].Input != (ProtectedTurnInput{Sequence: 7, Request: requestID}) ||
+					result.page.Rows[0].Input != want ||
 					result.page.Rows[1].TurnStatus != "completed" {
 					t.Fatalf("v4 initial page = %+v, %v", result.page, err)
 				}

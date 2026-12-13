@@ -1241,25 +1241,28 @@ func (store *Store) ClaimPreparation(ctx context.Context, requestID, scopeID, te
 
 // PreviewPreparation renders the candidate wire from an existing draft
 // without writing a claim, timestamps or a compacted catalog.
-func (store *Store) PreviewPreparation(ctx context.Context, requestID, scopeID, text string, ids []string) (string, error) {
+func (store *Store) PreviewPreparation(ctx context.Context, requestID, scopeID, text string, ids []string) (string, PromptProjection, error) {
 	if !idPattern.MatchString(requestID) || !idPattern.MatchString(scopeID) || len(ids) == 0 ||
 		store.ValidateInitialText(text) != nil {
-		return "", ErrUploadCustody
+		return "", PromptProjection{}, ErrUploadCustody
 	}
 	lock, err := store.lockCatalog(ctx, true)
 	if err != nil {
-		return "", err
+		return "", PromptProjection{}, err
 	}
 	defer lock.Close()
 	if store.catalogUnconfirmed.Load() {
-		return "", ErrPersistenceUnconfirmed
+		return "", PromptProjection{}, ErrPersistenceUnconfirmed
 	}
 	data, err := store.readCatalog(true)
 	if err != nil {
-		return "", err
+		return "", PromptProjection{}, err
 	}
 	wire, _, err := store.preparePreparation(ctx, &data, requestID, scopeID, text, ids)
-	return wire, errors.Join(err, ctx.Err())
+	if err := errors.Join(err, ctx.Err()); err != nil {
+		return "", PromptProjection{}, err
+	}
+	return wire, store.projectClaim(text, ids, data.Files), nil
 }
 
 // ValidatePreparation checks the same ready-file and exclusive-scope rules
@@ -1669,9 +1672,33 @@ type UploadClaimFile struct {
 	Size          int64
 }
 
+// PromptProjection comes from an ordered managed upload selection. Its
+// literals are generated from the same catalog paths used by the wire renderer.
+type PromptProjection struct {
+	VisibleBytes int
+	Literals     []string
+}
+
+func (store *Store) projectClaim(text string, ids []string, records map[string]fileRecord) PromptProjection {
+	projection := PromptProjection{VisibleBytes: len(strings.TrimSpace(text)), Literals: make([]string, 0, 2*len(ids))}
+	seen := make(map[string]bool, 2*len(ids))
+	for _, id := range ids {
+		path := store.filePath(records[id], false)
+		encoded, _ := json.Marshal(path)
+		for _, literal := range []string{path, string(encoded[1 : len(encoded)-1])} {
+			if !seen[literal] {
+				projection.Literals = append(projection.Literals, literal)
+				seen[literal] = true
+			}
+		}
+	}
+	return projection
+}
+
 type UploadClaimProof struct {
-	Files   []UploadClaimFile
-	Recheck func(context.Context) error
+	Files      []UploadClaimFile
+	Projection PromptProjection
+	Recheck    func(context.Context) error
 }
 
 // VerifyPreparationClaim proves the original bound draft when thread is
@@ -1696,13 +1723,14 @@ func (store *Store) VerifyPreparationClaim(ctx context.Context, claim Preparatio
 // ClaimSend freezes a managed attachment selection in the exact existing
 // conversation scope. The caller has already checked its delivery key under
 // destination exclusion. A lost claim acknowledgement can reopen this claim.
-func (store *Store) ClaimSend(ctx context.Context, claim SendClaim) (string, error) {
+func (store *Store) ClaimSend(ctx context.Context, claim SendClaim) (string, PromptProjection, error) {
 	if !idPattern.MatchString(claim.ScopeID) || !idPattern.MatchString(claim.Attempt) ||
 		!session.ValidSlug(claim.Slug) || claim.Thread == "" || !validPreparationEpoch(claim.Epoch) ||
 		len(claim.FileIDs) == 0 || store.ValidateInitialText(claim.Text) != nil {
-		return "", ErrUploadCustody
+		return "", PromptProjection{}, ErrUploadCustody
 	}
 	var wire string
+	var projection PromptProjection
 	err := store.transaction(ctx, func(data *catalog) (bool, error) {
 		scope := data.Scopes[claim.ScopeID]
 		if scope.ID != claim.ScopeID || scope.Deleted || scope.Draft || scope.Slug != claim.Slug ||
@@ -1716,9 +1744,16 @@ func (store *Store) ClaimSend(ctx context.Context, claim SendClaim) (string, err
 		var changed bool
 		var err error
 		wire, changed, err = store.prepareSubmission(data, scope.ID, "send", claim.Attempt, claim.Text, claim.FileIDs, true)
-		return changed, err
+		if err != nil {
+			return false, err
+		}
+		if _, err := store.preparationFileMetadata(ctx, data.Files, data.Submissions[key], false); err != nil {
+			return false, err
+		}
+		projection = store.projectClaim(claim.Text, claim.FileIDs, data.Files)
+		return changed, nil
 	})
-	return wire, err
+	return wire, projection, err
 }
 
 // SettleSendClaim records the original proved input item, or ends a claim
@@ -1751,6 +1786,76 @@ func (store *Store) SettleSendClaim(ctx context.Context, claim SendClaim, item s
 	})
 }
 
+// HistoryClaim identifies a retained submission joined to a proved input row.
+type HistoryClaim struct {
+	ScopeID, Kind, Attempt, ItemID string
+	TextSHA256, Wire               string
+	FileIDs                        []string
+}
+
+// HistoryAttachments returns presentation metadata and the projection derived
+// from the retained wire. It owns neither transcript nor file permission.
+type HistoryAttachments struct {
+	Files      []conversationbackend.Attachment
+	Projection PromptProjection
+}
+
+// ReadHistoryClaims checks a page's original claims against one catalog view.
+// It does not open payloads, mutate submissions or confirm an uncertain write.
+func (backend *Backend) ReadHistoryClaims(ctx context.Context, slug, thread, epoch string, claims []HistoryClaim) ([]HistoryAttachments, error) {
+	store := backend.Store
+	lock, err := store.lockCatalog(ctx, true)
+	if err != nil {
+		return nil, err
+	}
+	defer lock.Close()
+	if store.catalogUnconfirmed.Load() {
+		return nil, ErrPersistenceUnconfirmed
+	}
+	data, err := store.readCatalog(true)
+	if err != nil {
+		return nil, err
+	}
+	resolved := make([]HistoryAttachments, len(claims))
+	for i, claim := range claims {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		scope := data.Scopes[claim.ScopeID]
+		entry := data.Submissions[claim.ScopeID+"/"+claim.Kind+"/"+claim.Attempt]
+		if scope.ID == "" || scope.ID != claim.ScopeID || scope.Deleted || scope.Draft ||
+			scope.Slug != slug || scope.Thread != thread || scope.Epoch != epoch ||
+			entry.Scope != scope.ID || entry.Kind != claim.Kind || entry.Attempt != claim.Attempt ||
+			entry.Wire != claim.Wire || digestText(entry.Text) != claim.TextSHA256 ||
+			entry.QueueID != "" || !slices.Equal(entry.Files, claim.FileIDs) || len(entry.Files) == 0 {
+			continue
+		}
+		switch claim.Kind {
+		case "initial":
+			if entry.State != "observed" || entry.ItemID != "" {
+				continue
+			}
+		case "send":
+			if !(entry.State == "pending" && entry.ItemID == "" || entry.State == "observed" && entry.ItemID == claim.ItemID) {
+				continue
+			}
+		default:
+			continue
+		}
+		if _, err := store.preparationFileMetadata(ctx, data.Files, entry, false); err != nil {
+			continue
+		}
+		files := make([]conversationbackend.Attachment, 0, len(entry.Files))
+		for _, id := range entry.Files {
+			record := data.Files[id]
+			link := backend.BaseURL + "/" + id + "/content?conversationScope=" + url.QueryEscape(backend.ConversationScope)
+			files = append(files, conversationbackend.Attachment{ID: id, Name: record.Name, Size: record.Size, State: record.State, DownloadURL: link})
+		}
+		resolved[i] = HistoryAttachments{Files: files, Projection: store.projectClaim(entry.Text, entry.Files, data.Files)}
+	}
+	return resolved, ctx.Err()
+}
+
 // VerifySendClaim proves the exact pending Send without preparing or
 // renewing it. The proof and its metadata recheck confirm the retained
 // catalog directory. The caller retains its existing exclusions through
@@ -1774,8 +1879,15 @@ func (store *Store) verifyUploadClaim(ctx context.Context, scope Scope, claim su
 	}
 	claim.Files = slices.Clone(claim.Files)
 	var records []fileRecord
+	var projection PromptProjection
 	if err := store.readUploadClaim(ctx, scope, claim, func(found []fileRecord) error {
 		records = found
+		// The catalog has already matched its exact ordered selection and wire.
+		paths := make(map[string]fileRecord, len(records))
+		for _, record := range records {
+			paths[record.ID] = record
+		}
+		projection = store.projectClaim(claim.Text, claim.Files, paths)
 		return nil
 	}); err != nil {
 		return nil, err
@@ -1849,7 +1961,7 @@ func (store *Store) verifyUploadClaim(ctx context.Context, scope Scope, claim su
 	for i, record := range records {
 		identities[i] = UploadClaimFile{Path: store.filePath(record, false), Device: pins[i].Dev, Inode: pins[i].Ino, Size: pins[i].Size}
 	}
-	return &UploadClaimProof{Files: identities, Recheck: recheck}, nil
+	return &UploadClaimProof{Files: identities, Projection: projection, Recheck: recheck}, nil
 }
 
 func (store *Store) readUploadClaim(ctx context.Context, scope Scope, claim submission, use func([]fileRecord) error) error {

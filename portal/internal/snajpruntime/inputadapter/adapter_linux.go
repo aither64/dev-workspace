@@ -4,6 +4,7 @@ package inputadapter
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -25,6 +26,10 @@ type Attempt struct {
 	Identity      backend.Identity
 	OwnerInstance string
 	Request       backend.SendRequest
+	PrivateInput  *sessionview.PrivateInput
+	// A passive lookup can carry the immutable commitment without retaining
+	// the optional annotation body.
+	PrivateInputSHA256 string
 }
 
 // Result preserves the native admission witness separately from the shared
@@ -58,6 +63,15 @@ func Bind(target Target, original Attempt) (*Adapter, error) {
 		original.Request.Message == "" || !utf8.ValidString(original.Request.Message) ||
 		strings.ContainsRune(original.Request.Message, 0) {
 		return nil, sessionview.ErrInvalidInput
+	}
+	if original.PrivateInput != nil {
+		annotation := *original.PrivateInput
+		annotation.Literals = slices.Clone(annotation.Literals)
+		digest, err := annotation.Digest(original.Request.Message)
+		if err != nil || digest != original.PrivateInputSHA256 {
+			return nil, sessionview.ErrInvalidInput
+		}
+		original.PrivateInput = &annotation
 	}
 	return &Adapter{target: target, original: original}, nil
 }
@@ -156,9 +170,14 @@ func (a *Adapter) dispatchClient(ctx context.Context, client *sessionview.Client
 		return resultOf(backend.NotSubmitted), err
 	}
 	var receipt sessionview.Receipt
-	if feature == "queue" {
+	switch {
+	case a.original.PrivateInput != nil && feature == "submit":
+		receipt, err = client.SubmitPrivate(ctx, controller, request.ClientUserMessageID, request.Message, *a.original.PrivateInput)
+	case a.original.PrivateInputSHA256 != "":
+		return resultOf(backend.NotSubmitted), sessionview.ErrInvalidInput
+	case feature == "queue":
 		receipt, err = client.Queue(ctx, controller, request.ClientUserMessageID, request.Message)
-	} else {
+	default:
 		receipt, err = client.Submit(ctx, controller, request.ClientUserMessageID, request.Message)
 	}
 	if changed := checkClient(ctx, recheck); changed != nil {
@@ -309,7 +328,8 @@ func (a *Adapter) lookupIdentity(identity backend.Identity) bool {
 }
 
 func (a *Adapter) dispatchFeature() (string, error) {
-	if a.original.Request.ActionContext != "" {
+	if a.original.Request.ActionContext != "" ||
+		a.original.PrivateInputSHA256 != "" && (a.original.PrivateInput == nil || a.original.Request.Delivery != "") {
 		return "", sessionview.ErrUnsupported
 	}
 	switch a.original.Request.Delivery {

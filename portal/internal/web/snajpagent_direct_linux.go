@@ -43,6 +43,7 @@ type snajpagentDirectIntent struct {
 	Frontier                   sessionview.DirectWatermark
 	Files                      *snajpagentDirectFiles
 	Caption                    string
+	PrivateInput               *sessionview.PrivateInput
 }
 
 // The caller owns transition SH. Client and Recheck are supplied only for
@@ -211,6 +212,11 @@ func (s *Server) deliverSnajpagentDirect(ctx context.Context, intent snajpagentD
 				}
 				return err
 			}
+			private, digest, err := snajpagentAttachmentProjection(delivery.intent.Text, files.Projection)
+			if err != nil || digest != delivery.intent.Files.PrivateInputSHA256 {
+				return sessionlaunch.ErrConflict
+			}
+			delivery.intent.PrivateInput = private
 		}
 		live, err := openSnajpagentDirectLive(ctx, &delivery.intent, *issue, checkRead, openLead)
 		if err != nil {
@@ -463,6 +469,7 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 	services := op.runtime.services.protected
 	read := op.readAdmission
 	var caption string
+	var private *sessionview.PrivateInput
 	if files != nil {
 		caption, request.Message = request.Message, ""
 		read = func(ctx context.Context, scope SnajpagentReceiptScope) (SnajpagentReceiptAdmission, error) {
@@ -475,7 +482,7 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 		if request.Retry || request.ClientUserMessageID != prepared.claim.Attempt || request.Message != prepared.claim.Wire {
 			return held, sessionlaunch.ErrHeld
 		}
-		files, caption = &prepared.files, prepared.claim.Text
+		files, caption, private = &prepared.files, prepared.claim.Text, prepared.private
 	} else if op.server.uploadStore != nil && op.server.uploadStore.ValidateInitialText(request.Message) != nil {
 		return held, sessionlaunch.ErrHeld
 	}
@@ -515,7 +522,7 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 				return ctx.Err()
 			},
 		}
-		if op.prepared != nil && op.prepared.fresh {
+		if op.prepared != nil && private != nil {
 			issue.files = func(ctx context.Context) (*uploads.UploadClaimProof, error) {
 				return op.server.uploadStore.VerifySendClaim(ctx, op.prepared.claim)
 			}
@@ -523,7 +530,7 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 	}
 	result, err := op.server.deliverSnajpagentDirect(ctx, snajpagentDirectIntent{
 		Recipient: op.grant.audience.handle.Conversation,
-		BrowserID: request.ClientUserMessageID, Text: request.Message, Selection: op.selection, Files: files, Caption: caption,
+		BrowserID: request.ClientUserMessageID, Text: request.Message, Selection: op.selection, Files: files, Caption: caption, PrivateInput: private,
 	}, snajpagentDirectAccess{
 		Transition: op.transition, Read: read, Owner: lead.Owner, store: op.store,
 		Provision: inputdelivery.ManagedProvisionScope{
@@ -628,7 +635,11 @@ func (d snajpagentDirectDelivery) bind(row inputdelivery.ManagedAttempt) (*input
 		ScopeKey: row.Key.Conversation, Directory: row.Key.Session.Workspace, Generation: row.Claim.InstanceID}
 	target := inputadapter.Target{Identity: identity, OwnerInstance: row.Claim.InstanceID}
 	attempt := inputadapter.Attempt{Identity: identity, OwnerInstance: row.Claim.InstanceID,
-		Request: backend.SendRequest{ClientUserMessageID: row.Claim.RequestID, Message: row.Intent.Wire}}
+		Request:      backend.SendRequest{ClientUserMessageID: row.Claim.RequestID, Message: row.Intent.Wire},
+		PrivateInput: d.intent.PrivateInput}
+	if d.intent.Files != nil {
+		attempt.PrivateInputSHA256 = d.intent.Files.PrivateInputSHA256
+	}
 	generation, frontier := row.Intent.ControllerGeneration, sessionview.DirectWatermark(row.Intent.Frontier)
 	guard := []string(nil)
 	if d.intent.ProtectedDirectRevision != "" {
@@ -638,6 +649,7 @@ func (d snajpagentDirectDelivery) bind(row inputdelivery.ManagedAttempt) (*input
 	if err != nil {
 		return nil, identity, request, err
 	}
+	request.PrivateInputSHA256 = attempt.PrivateInputSHA256
 	adapter, err := inputadapter.BindDirect(target, attempt, generation, frontier, guard...)
 	return adapter, identity, request, err
 }

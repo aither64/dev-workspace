@@ -701,12 +701,26 @@ func (f *pairedNewFixture) submit(w *initialInputWirePeer, status string) error 
 		return err
 	}
 	id := f.receipt.Request.InitialInput.OperationID
-	if err := w.expect(initialInputFrame{"type": "submit", "generation": 7, "id": id, "text": f.prepared.Wire}); err != nil {
-		return err
-	}
 	issuance, err := f.server.readSnajpagentInitialInput(f.receipt)
 	if err != nil || issuance.Observation.OperationID != id || issuance.Wire != f.prepared.Wire {
 		return fmt.Errorf("Submit without the exact compound issuance: %v", err)
+	}
+	frame := initialInputFrame{"type": "submit", "generation": 7, "id": id, "text": f.prepared.Wire}
+	if private := issuance.PrivateInput; private != nil {
+		in := f.receipt.Request.InitialInput
+		if len(in.AttachmentIDs) != 1 || in.Text != "" {
+			return fmt.Errorf("unexpected file-only New fixture")
+		}
+		path := filepath.Join(f.server.uploadStore.Directory, "files", in.AttachmentIDs[0], "file.txt")
+		if in.PrivateInputSHA256 != planDigest("0\x00"+path+"\x00") {
+			return fmt.Errorf("New did not commit the file-only annotation")
+		}
+		frame["private_input"] = initialInputFrame{"visible_bytes": 0, "literals": []string{path}}
+	} else if f.receipt.Request.InitialInput.PrivateInputSHA256 != "" {
+		return fmt.Errorf("required private annotation did not survive issuance")
+	}
+	if err := w.expect(frame); err != nil {
+		return err
 	}
 	return w.reply(f.nativeResult(status))
 }

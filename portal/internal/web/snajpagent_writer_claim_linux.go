@@ -83,12 +83,13 @@ func (s *Server) preflightSnajpagentProvider(ctx context.Context, transition *os
 func (s *Server) preflightSnajpagentNew(ctx context.Context, transition *os.File, store snajpagentDeliveryStore,
 	receipt snajpagentCreationReceipt, spec sessionlaunch.Spec, progress sessionlaunch.Progress, issuance snajpagentInitialInputIssuance,
 ) error {
-	binding, input := progress.Binding, receipt.Request.InitialInput
+	binding := progress.Binding
+	commitment, err := receipt.managedCommitment()
 	if store.managed == nil || progress.Phase != sessionlaunch.LeadProved || progress.Input != (sessionview.Receipt{}) ||
 		binding.Revision != 2 || binding.State != "creating" || s.config.PackageRoot == "" ||
 		spec.Descriptor.AppStorePath != s.config.PackageRoot ||
 		receipt.validate(s.config.WorkspaceName, s.config.Workspace, receipt.Request.Slug) != nil ||
-		!matchesSnajpagentSpec(receipt, spec) || spec.Worker.ManagedNewV1 != planDigest(input.OperationID+input.WireSHA256) {
+		!matchesSnajpagentSpec(receipt, spec) || err != nil || spec.Worker.ManagedNewV1 != commitment {
 		return sessionlaunch.ErrHeld
 	}
 	ref := snajpagentRetainedInitialInputRef(progress, receipt)

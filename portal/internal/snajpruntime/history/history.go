@@ -78,8 +78,9 @@ type Row struct {
 // ProtectedTurnInput is the native receipt join retained only on a proved
 // direct user row. The browser projection excludes it.
 type ProtectedTurnInput struct {
-	Sequence uint64
-	Request  string
+	Sequence           uint64
+	Request            string
+	PrivateInputSHA256 string
 }
 
 // Source performs one passive, exact-prefix read. It must enforce MaxEntries

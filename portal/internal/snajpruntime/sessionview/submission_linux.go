@@ -32,6 +32,20 @@ func (c *Client) Submit(ctx context.Context, controller Controller, id, text str
 	return c.submit(ctx, controller, "submit", id, text)
 }
 
+// SubmitPrivate sends one managed initial input with the upload owner's
+// exact projection. It never falls back to an unannotated Submit.
+func (c *Client) SubmitPrivate(ctx context.Context, controller Controller, id, text string, private PrivateInput) (Receipt, error) {
+	if !validInput(id, text) {
+		return Receipt{}, ErrInvalidInput
+	}
+	if _, err := private.Digest(text); err != nil {
+		return Receipt{}, err
+	}
+	return c.submitAdmission(ctx, controller, "submit", id, turnExpectation{}, map[string]any{
+		"text": text, "private_input": private,
+	})
+}
+
 // Queue submits one future rollout input with the caller's exact ID.
 func (c *Client) Queue(ctx context.Context, controller Controller, id, text string) (Receipt, error) {
 	return c.submit(ctx, controller, "queue", id, text)

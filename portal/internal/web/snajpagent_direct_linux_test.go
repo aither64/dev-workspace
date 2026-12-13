@@ -278,6 +278,9 @@ func (f snajpagentDirectFixture) submit() initialInputFrame {
 	if f.intent.ProtectedDirectRevision != "" {
 		frame["protected_direct_revision"] = f.intent.ProtectedDirectRevision
 	}
+	if private := f.intent.PrivateInput; private != nil {
+		frame["private_input"] = initialInputFrame{"visible_bytes": private.VisibleBytes, "literals": private.Literals}
+	}
 	return frame
 }
 
@@ -287,6 +290,9 @@ func (f snajpagentDirectFixture) reply(status sessionview.ReceiptStatus, seq uin
 			"generation": directFixtureGeneration, "watermark": f.intent.Frontier, "text_sha256": inputdelivery.ManagedTextSHA256(f.intent.Text)}}
 	if f.intent.ProtectedDirectRevision != "" {
 		frame["expected"].(initialInputFrame)["protected_direct_revision"] = f.intent.ProtectedDirectRevision
+	}
+	if f.intent.Files != nil {
+		frame["expected"].(initialInputFrame)["private_input_sha256"] = f.intent.Files.PrivateInputSHA256
 	}
 	if status != sessionview.Pending {
 		frame["seq"], frame["event"], frame["draft_cleared"] = seq, event, 0

@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"syscall"
 	"time"
 
@@ -39,11 +40,12 @@ func dialSnajpagentInputFixture(ctx context.Context, socket string, ref sessionl
 // An issuance is not a native acknowledgement. It permits passive lookup after
 // any uncertain outcome, including a crash before the submit went on the wire.
 type snajpagentInitialInputIssuance struct {
-	Schema      int                               `json:"schema"`
-	ReceiptID   string                            `json:"receiptId"`
-	Observation snajpagentInitialInputObservation `json:"observation"`
-	Owner       ownerlaunch.Owner                 `json:"owner"`
-	Wire        string                            `json:"wire"`
+	Schema       int                               `json:"schema"`
+	ReceiptID    string                            `json:"receiptId"`
+	Observation  snajpagentInitialInputObservation `json:"observation"`
+	Owner        ownerlaunch.Owner                 `json:"owner"`
+	Wire         string                            `json:"wire"`
+	PrivateInput *sessionview.PrivateInput         `json:"privateInput,omitempty"`
 }
 
 func snajpagentRetainedInitialInputRef(progress sessionlaunch.Progress, receipt snajpagentCreationReceipt) sessionlaunch.InitialInputRef {
@@ -62,6 +64,14 @@ func snajpagentInitialInputTarget(ref sessionlaunch.InitialInputRef) agentbacken
 }
 
 func (i snajpagentInitialInputIssuance) matches(receipt snajpagentCreationReceipt, binding session.BackendBinding, ref sessionlaunch.InitialInputRef) bool {
+	input := receipt.Request.InitialInput
+	if i.PrivateInput == nil {
+		if input.PrivateInputSHA256 != "" {
+			return false
+		}
+	} else if digest, err := i.PrivateInput.Digest(i.Wire); err != nil || digest != input.PrivateInputSHA256 || len(input.AttachmentIDs) == 0 {
+		return false
+	}
 	return i.Schema == 1 && i.ReceiptID == receipt.ReceiptID &&
 		ref.OperationID == receipt.Request.InitialInput.OperationID && i.Owner == ref.Owner &&
 		ref.Conversation.NativeID == ref.Owner.SessionID && ref.Owner.PID > 0 && ref.Owner.StartTicks > 0 && ref.Owner.BootID != "" &&
@@ -75,9 +85,18 @@ func (i snajpagentInitialInputIssuance) bind(ref sessionlaunch.InitialInputRef) 
 		ScopeKey:       preparationDigest([]string{"snajpagent-new-input-v1", i.ReceiptID, conversation.Session.Workspace, conversation.Session.Slug, conversation.Session.Incarnation, conversation.Incarnation}),
 		ConversationID: conversation.NativeID, Directory: conversation.Session.Workspace, Generation: ref.Owner.InstanceID,
 	}
+	var digest string
+	if i.PrivateInput != nil {
+		var err error
+		digest, err = i.PrivateInput.Digest(i.Wire)
+		if err != nil {
+			return nil, identity, err
+		}
+	}
 	adapter, err := inputadapter.Bind(inputadapter.Target{Identity: identity, OwnerInstance: ref.Owner.InstanceID},
 		inputadapter.Attempt{Identity: identity, OwnerInstance: ref.Owner.InstanceID,
-			Request: backend.SendRequest{ClientUserMessageID: i.Observation.OperationID, Message: i.Wire}})
+			Request:      backend.SendRequest{ClientUserMessageID: i.Observation.OperationID, Message: i.Wire},
+			PrivateInput: i.PrivateInput, PrivateInputSHA256: digest})
 	return adapter, identity, err
 }
 
@@ -166,11 +185,18 @@ func (s *Server) dispatchSnajpagentInitialInputLocked(ctx context.Context, contr
 		return sessionlaunch.ErrConflict
 	}
 	var files *uploads.UploadClaimProof
+	var private *sessionview.PrivateInput
 	if len(input.AttachmentIDs) != 0 {
 		if len(fileProof) != 1 || fileProof[0] == nil || len(fileProof[0].Files) != len(input.AttachmentIDs) {
 			return sessionlaunch.ErrHeld
 		}
 		files = fileProof[0]
+		var digest string
+		var err error
+		private, digest, err = snajpagentAttachmentProjection(wire, files.Projection)
+		if err != nil || digest != input.PrivateInputSHA256 {
+			return errors.Join(sessionlaunch.ErrHeld, err)
+		}
 	}
 	if progress.Phase != sessionlaunch.LeadProved || progress.Binding.State != "creating" || progress.Binding.Revision != 2 {
 		return sessionlaunch.ErrHeld
@@ -179,7 +205,7 @@ func (s *Server) dispatchSnajpagentInitialInputLocked(ctx context.Context, contr
 		return err
 	}
 	ref := snajpagentRetainedInitialInputRef(progress, receipt)
-	issuance := snajpagentInitialInputIssuance{Schema: 1, ReceiptID: receipt.ReceiptID, Owner: ref.Owner, Wire: wire,
+	issuance := snajpagentInitialInputIssuance{Schema: 1, ReceiptID: receipt.ReceiptID, Owner: ref.Owner, Wire: wire, PrivateInput: private,
 		Observation: snajpagentInitialInputObservation{Target: snajpagentInitialInputTarget(ref),
 			BrowserID: input.BrowserID, OperationID: input.OperationID, PayloadDigest: input.PayloadDigest, WireSHA256: input.WireSHA256},
 	}
@@ -187,7 +213,7 @@ func (s *Server) dispatchSnajpagentInitialInputLocked(ctx context.Context, contr
 		return sessionlaunch.ErrConflict
 	}
 	if retained, err := s.readSnajpagentInitialInput(receipt); !errors.Is(err, os.ErrNotExist) {
-		if err != nil || retained != issuance {
+		if err != nil || !reflect.DeepEqual(retained, issuance) {
 			return sessionlaunch.ErrConflict
 		}
 		return sessionlaunch.ErrHeld

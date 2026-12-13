@@ -19,19 +19,21 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/uploads"
 )
 
 type snajpagentDirectFiles struct {
-	CaptionSHA256 string   `json:"caption_sha256"`
-	IDs           []string `json:"ids"`
-	Scope         string   `json:"scope"`
+	CaptionSHA256      string   `json:"caption_sha256"`
+	IDs                []string `json:"ids"`
+	PrivateInputSHA256 string   `json:"private_input_sha256,omitempty"`
+	Scope              string   `json:"scope"`
 }
 
 type snajpagentPreparedSendFiles struct {
-	claim uploads.SendClaim
-	files snajpagentDirectFiles
-	fresh bool
+	claim   uploads.SendClaim
+	files   snajpagentDirectFiles
+	private *sessionview.PrivateInput
 }
 
 func snajpagentUploadThread(ref agentbackend.ConversationRef) string {
@@ -91,7 +93,7 @@ func (op *snajpagentWebDirect) Prepare(ctx context.Context, kind, attempt, capti
 	selected := snajpagentDirectFiles{CaptionSHA256: planDigest(caption), IDs: slices.Clone(ids)}
 	claim := uploads.SendClaim{Attempt: attempt, Slug: ref.Session.Slug, Thread: snajpagentUploadThread(ref),
 		Epoch: op.grant.audience.deletionEpoch, Text: caption, FileIDs: selected.IDs}
-	fresh := false
+	var private *sessionview.PrivateInput
 	switch {
 	case err == nil:
 		if row.Retired || row.Intent.Selection != op.selection || row.Claim == nil ||
@@ -111,15 +113,19 @@ func (op *snajpagentWebDirect) Prepare(ctx context.Context, kind, attempt, capti
 		if op.checkUpload(ctx) != nil || op.recheck(ctx) != nil {
 			return "", sessionlaunch.ErrHeld
 		}
-		claim.Wire, err = op.server.uploadStore.ClaimSend(ctx, claim)
+		var projection uploads.PromptProjection
+		claim.Wire, projection, err = op.server.uploadStore.ClaimSend(ctx, claim)
 		if err != nil {
 			return "", err
 		}
-		fresh = true
+		private, selected.PrivateInputSHA256, err = snajpagentAttachmentProjection(claim.Wire, projection)
+		if err != nil {
+			return "", err
+		}
 	default:
 		return "", err
 	}
-	op.prepared = &snajpagentPreparedSendFiles{claim: claim, files: selected, fresh: fresh}
+	op.prepared = &snajpagentPreparedSendFiles{claim: claim, files: selected, private: private}
 	return claim.Wire, nil
 }
 
@@ -139,11 +145,12 @@ func (op *snajpagentWebDirect) lookupFiles(ctx context.Context, id backend.Ident
 func matchSnajpagentDirectFiles(row inputdelivery.ManagedAttempt, files *snajpagentDirectFiles) bool {
 	var detail snajpagentDirectIntentDetail
 	if json.Unmarshal(row.Intent.Detail, &detail) != nil || detail.Files == nil || detail.Files.Scope == "" ||
+		detail.Files.PrivateInputSHA256 != "" && !messageDigestPattern.MatchString(detail.Files.PrivateInputSHA256) ||
 		files.CaptionSHA256 != detail.Files.CaptionSHA256 || !slices.Equal(files.IDs, detail.Files.IDs) ||
 		(files.Scope != "" && files.Scope != detail.Files.Scope) {
 		return false
 	}
-	files.Scope = detail.Files.Scope
+	files.Scope, files.PrivateInputSHA256 = detail.Files.Scope, detail.Files.PrivateInputSHA256
 	return true
 }
 
@@ -151,6 +158,15 @@ func snajpagentPlainDirectCaption(text string) bool {
 	first := strings.TrimLeft(text, " \t\r\n\v\f")
 	return (text == "" || validCreationRequestText(text, session.MaxMessageBytes)) &&
 		(!strings.HasPrefix(first, "/") || strings.HasPrefix(first, "//"))
+}
+
+func snajpagentAttachmentProjection(wire string, projection uploads.PromptProjection) (*sessionview.PrivateInput, string, error) {
+	input := &sessionview.PrivateInput{VisibleBytes: projection.VisibleBytes, Literals: projection.Literals}
+	digest, err := input.Digest(wire)
+	if err != nil {
+		return nil, "", err
+	}
+	return input, digest, nil
 }
 
 func checkSnajpagentAttachmentVisibility(ctx context.Context, owner ownerlaunch.Owner, proof *uploads.UploadClaimProof, live func(context.Context) error) error {

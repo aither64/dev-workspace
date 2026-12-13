@@ -212,7 +212,11 @@ async function checkFileDelivery(page, baseURL, slug) {
   assert.equal(requests.length, 2);
   assert.deepEqual(requests[1].postDataJSON(), {...original, retry: true});
   assert.equal(requests[1].headers()["x-workspace-send-frontier"], requests[0].headers()["x-workspace-send-frontier"]);
-  console.log("Mounted file-only Send uploaded one file and recovered the original attempt");
+  const fileLink = page.locator("#transcript").getByRole("link", {name: "fixture.txt", exact: true});
+  await expect(fileLink).toHaveAttribute("href", new RegExp(
+    `^/uploads/s-${slug}/${original.attachmentIds[0]}/content\\?conversationScope=[0-9a-f]{64}$`));
+  await expect(page.locator("#transcript")).not.toContainText("Attached local files");
+  console.log("Mounted file-only Send recovered its original attempt and rendered its scoped file link");
 }
 
 async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {

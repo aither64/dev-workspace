@@ -658,7 +658,12 @@ func checkPairedNewSplitWorker(t *testing.T, version int, wantGates int32, colli
 		}
 	} else {
 		if err != nil || progress.Phase != sessionlaunch.Ready || progress.Binding.Revision != 3 || progress.Input.Sequence != 25 {
-			t.Fatalf("accepted worker = %s, %v", progress.Phase, err)
+			select {
+			case peerErr := <-wireDone:
+				t.Fatalf("accepted worker = %s, %v; peer: %v", progress.Phase, err, peerErr)
+			default:
+				t.Fatalf("accepted worker = %s, %v", progress.Phase, err)
+			}
 		}
 		awaitInitialInputPeer(t, wireDone)
 		wantOwners = 2

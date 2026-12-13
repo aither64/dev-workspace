@@ -101,11 +101,12 @@ func (d *protectedTurnDecoder) turn(fields helperFields) bool {
 		return false
 	}
 	var input protectedInitial
+	var privateSHA string
 	leading := ""
 	switch kind {
 	case "direct":
 		var ok bool
-		input, ok = readProtectedInput(fields["input"])
+		input, privateSHA, ok = readProtectedTurnInput(fields["input"])
 		if ok {
 			leading = "input_received"
 		} else {
@@ -135,10 +136,25 @@ func (d *protectedTurnDecoder) turn(fields helperFields) bool {
 	default:
 		return false
 	}
-	if !d.bindItems(fields["items"], turn, status, leading, input, start, close.Sequence, outcome == "turn_completed") {
+	if !d.bindItems(fields["items"], turn, status, leading, input, privateSHA, start, close.Sequence, outcome == "turn_completed") {
 		return false
 	}
 	return d.advance(start, receipt.Sequence, close.End, receipt.End)
+}
+
+func readProtectedTurnInput(raw json.RawMessage) (protectedInitial, string, bool) {
+	fields := readHelperObject(raw)
+	if fields["private_input_sha256"] == nil {
+		input, ok := readProtectedInput(raw)
+		return input, "", ok
+	}
+	var input protectedInitial
+	var source, digest string
+	ok := len(fields) == 4 && fields.read("seq", &input.Sequence) && input.Sequence > 0 &&
+		fields.read("source", &source) && source == "submit" &&
+		fields.read("request", &input.ID) && lowerHex(input.ID, 32) &&
+		fields.read("private_input_sha256", &digest) && lowerHex(digest, 64)
+	return input, digest, ok
 }
 
 func readProtectedIRCInput(raw json.RawMessage) (protectedInitial, bool) {
@@ -187,7 +203,7 @@ func (d *protectedTurnDecoder) bindTurn(turn, input string) bool {
 }
 
 func (d *protectedTurnDecoder) bindItems(raw json.RawMessage, turn, status, leading string,
-	input protectedInitial, start, close uint64, needsFinal bool,
+	input protectedInitial, privateSHA string, start, close uint64, needsFinal bool,
 ) bool {
 	items := json.NewDecoder(bytes.NewReader(raw))
 	if token, err := items.Token(); err != nil || token != json.Delim('[') {
@@ -218,7 +234,7 @@ func (d *protectedTurnDecoder) bindItems(raw json.RawMessage, turn, status, lead
 				return false
 			}
 			if leading == "input_received" {
-				row.Input = ProtectedTurnInput{Sequence: input.Sequence, Request: input.ID}
+				row.Input = ProtectedTurnInput{Sequence: input.Sequence, Request: input.ID, PrivateInputSHA256: privateSHA}
 			}
 		} else {
 			switch role {

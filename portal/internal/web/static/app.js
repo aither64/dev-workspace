@@ -2626,6 +2626,13 @@
       if (!entry || (entry.text !== undefined && typeof entry.text !== "string") ||
         !/^[0-9a-f]{32}$/.test(entry.turnId) ||
         (entry.turnStatus !== undefined && !["completed", "interrupted"].includes(entry.turnStatus))) return false;
+      if (entry.attachments !== undefined && (entry.kind !== "userMessage" ||
+        !/^event\/[1-9][0-9]*\/input_received$/.test(entry.itemId) || !Array.isArray(entry.attachments) ||
+        entry.attachments.length > 50 || entry.attachments.some(file => !file ||
+          !/^[0-9a-f-]{36}$/.test(file.id) || typeof file.name !== "string" ||
+          !Number.isSafeInteger(file.size) || file.size < 0 || file.state !== "ready" ||
+          file.downloadUrl !== `/uploads/s-${slug}/${file.id}/content?conversationScope=${scope}` ||
+          file.deleteUrl !== undefined || file.references !== undefined))) return false;
       switch (entry.kind) {
         case "userMessage":
           return /^(event\/[1-9][0-9]*\/(input_received|future_turn_queued|future_turn_edited|steering_added)|fork\/[0-9a-f]{32}\/user)$/.test(entry.itemId);
@@ -2655,10 +2662,15 @@
       if (!isCurrent()) return;
       if (retired || !currentScope()) { clear(); return; }
       if (paging) {
+        const rowContent = entry => {
+          if (!turns) return JSON.stringify(entry);
+          const {attachments: _attachments, ...content} = entry;
+          return JSON.stringify(content);
+        };
         const previous = new Map(history.entries.map(entry => [entry.itemId, entry]));
         if (result.entries.some(entry => {
           const existing = previous.get(entry.itemId);
-          return existing && JSON.stringify(existing) !== JSON.stringify(entry);
+          return existing && rowContent(existing) !== rowContent(entry);
         })) throw changedHistory;
       }
       threadID = result.threadId;
@@ -2680,6 +2692,7 @@
           message.dataset.transcriptEntryKey = key;
           renderMessageMarkdown(message, {text: entry.text});
           wrapPlainMessageText(message, entry);
+          if (turns && entry.attachments?.length) message.append(assets.renderAttachments(entry.attachments));
           const footer = page.createElement("div");
           footer.className = "message-footer";
           footer.append(assets.createTranscriptCopyButton(entry));

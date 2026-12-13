@@ -467,11 +467,15 @@ func (s *Server) publishManagedNewLocked(ctx context.Context, transition *os.Fil
 			return zero, nil, sessionlaunch.ErrHeld
 		}
 		input := record.Snapshot.Input
-		wire, err := s.uploadStore.PreviewPreparation(ctx, id, input.UploadScope, input.RawPrompt, input.Attachments)
+		wire, projection, err := s.uploadStore.PreviewPreparation(ctx, id, input.UploadScope, input.RawPrompt, input.Attachments)
 		if err != nil {
 			return zero, nil, err
 		}
-		record.Snapshot.Goal = wire
+		_, digest, err := snajpagentAttachmentProjection(wire, projection)
+		if err != nil {
+			return zero, nil, err
+		}
+		record.Snapshot.Goal, record.Snapshot.PrivateInputSHA256 = wire, digest
 	}
 	config, err := s.freezeManagedPreparation(ctx, &record, runtime.Provider)
 	if err != nil {

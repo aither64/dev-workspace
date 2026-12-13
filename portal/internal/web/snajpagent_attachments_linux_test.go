@@ -15,7 +15,9 @@ import (
 	"testing"
 
 	"github.com/aither64/codex-web/conversation"
+	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 )
@@ -36,6 +38,7 @@ func TestProtectedAttachmentHTTPLostReply(t *testing.T) {
 			return ctx.Err()
 		}
 	}
+	grant.turns = true
 	grant.checkUpload = check(&allowUpload)
 	grant.checkFileDownload = check(&allowDownload)
 	grant.checkFileRecovery = check(&allowRecovery)
@@ -107,7 +110,8 @@ func TestProtectedAttachmentHTTPLostReply(t *testing.T) {
 		if !strings.Contains(wire, path) || !strings.Contains(wire, file.Name) {
 			return fmt.Errorf("generated wire did not contain the exact file reference")
 		}
-		proved, err = f.directFixture(wire).acceptWebSubmit(w)
+		expected := directAttachmentFixture(f, wire, path)
+		proved, err = expected.acceptWebSubmit(w)
 		return err // Close after the frame, leaving native delivery uncertain.
 	}
 	sent := post("", file.ID, false)
@@ -115,11 +119,71 @@ func TestProtectedAttachmentHTTPLostReply(t *testing.T) {
 	if sent.Code != http.StatusConflict || proved.claim.RequestID == "" || f.pins.Load() != 1 || f.connects.Load() != 1 {
 		t.Fatalf("file-only Send: %d %s", sent.Code, sent.Body)
 	}
+	// Only the protected producer's caption is shown. A proved submitted
+	// input can resolve the saved file claim before a lost reply is recovered.
+	f.send.Store(false)
+	open := grant.open
+	digest := proved.intent.Files.PrivateInputSHA256
+	seq := proved.intent.Frontier.Sequence + 1
+	grant.open = func(ctx context.Context, pool *history.HelperPool, req snajpagentProtectedSourceRequest) (snajpagentPinnedHistory, error) {
+		pin, err := open(ctx, pool, req)
+		if err != nil {
+			return pin, err
+		}
+		pin.bound = history.Watermark{Sequence: seq + 5, End: 5000, SHA256: strings.Repeat("a", 64)}
+		pin.source = protectedHistorySourceFunc(func(_ context.Context, read history.PageRequest) (history.NativePage, error) {
+			return history.NativePage{Target: read.Target, Watermark: pin.bound, Rows: []history.Row{{
+				ID: fmt.Sprintf("event/%d/input_received", seq), Role: "user", Text: "", TurnID: strings.Repeat("c", 32),
+				TurnStatus: "interrupted", Input: history.ProtectedTurnInput{
+					Sequence: seq, Request: proved.claim.RequestID, PrivateInputSHA256: digest,
+				},
+			}}}, nil
+		})
+		return pin, nil
+	}
+	checkPage := func(wantFiles bool) {
+		t.Helper()
+		w := f.mountedRequest(t, f.path, scope, nil)
+		var transcript backend.TranscriptPage
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &transcript) != nil || len(transcript.Entries) != 1 {
+			t.Fatalf("protected attachment page: %d %s", w.Code, w.Body)
+		}
+		entry := transcript.Entries[0]
+		if entry.Text != "" || strings.Contains(w.Body.String(), "Attached local files") ||
+			strings.Contains(w.Body.String(), f.server.uploadStore.Directory) ||
+			strings.Contains(w.Body.String(), proved.claim.RequestID) || strings.Contains(w.Body.String(), digest) ||
+			(len(entry.Attachments) != 0) != wantFiles {
+			t.Fatalf("protected metadata or caption: %+v", entry)
+		}
+		if wantFiles && (len(entry.Attachments) != 1 || entry.Attachments[0].ID != file.ID ||
+			entry.Attachments[0].DownloadURL != base+contentURL || entry.Attachments[0].DeleteURL != "") {
+			t.Fatalf("protected attachment points outside its scope: %+v", entry.Attachments)
+		}
+	}
+	checkPage(true)
+	allowDownload = false
+	checkPage(false)
+	allowDownload = true
+	originalDigest := digest
+	digest = strings.Repeat("d", 64)
+	checkPage(false)
+	digest = originalDigest
+	var fileReads int
+	grant.checkFileDownload = func(ctx context.Context) error {
+		fileReads++
+		if fileReads > 1 {
+			return sessionlaunch.ErrHeld
+		}
+		return ctx.Err()
+	}
+	checkPage(false)
+	grant.checkFileDownload = check(&allowDownload)
 	if err := os.Remove(filepath.Join(f.server.uploadStore.Directory, "files", file.ID, "file.txt")); err != nil {
 		t.Fatal(err)
 	}
+	// A passive history read never opens the file bytes.
+	checkPage(true)
 	allowUpload = false
-	f.send.Store(false)
 	allowRecovery = false
 	if w := post("", file.ID, true); w.Code == http.StatusAccepted || f.connects.Load() != 1 {
 		t.Fatalf("withdrawn recovery: %d %s", w.Code, w.Body)
@@ -183,6 +247,38 @@ func TestProtectedAttachmentMountedBrowser(t *testing.T) {
 	permissions.checkUpload = func(ctx context.Context) error { return ctx.Err() }
 	permissions.checkFileRecovery = func(ctx context.Context) error { return ctx.Err() }
 
+	permissions.turns = true
+	permissions.checkFileDownload = func(ctx context.Context) error { return ctx.Err() }
+	var protectedRow atomic.Pointer[history.Row]
+	open := permissions.open
+	permissions.open = func(ctx context.Context, pool *history.HelperPool, req snajpagentProtectedSourceRequest) (snajpagentPinnedHistory, error) {
+		pin, err := open(ctx, pool, req)
+		if err != nil {
+			return pin, err
+		}
+		initial := pin.source
+		originalBound := pin.bound
+		row := protectedRow.Load()
+		if row != nil {
+			pin.bound = history.Watermark{Sequence: row.Input.Sequence + 5, End: 5000, SHA256: strings.Repeat("a", 64)}
+		}
+		pin.source = protectedHistorySourceFunc(func(ctx context.Context, req history.PageRequest) (history.NativePage, error) {
+			req.Watermark, req.Before = originalBound, originalBound.Sequence+1
+			page, err := initial.ReadHistoryPage(ctx, req)
+			page.Watermark = pin.bound
+			if err == nil && row != nil {
+				page.Rows = append(page.Rows, *row)
+			}
+			for i := range page.Rows {
+				if page.Rows[i].TurnID == "" {
+					page.Rows[i].TurnID, page.Rows[i].TurnStatus = strings.Repeat("a", 32), "completed"
+				}
+			}
+			return page, err
+		})
+		return pin, nil
+	}
+
 	f.directLanding(t)
 
 	submissions := make(chan snajpagentDirectFixture, 1)
@@ -194,7 +290,12 @@ func TestProtectedAttachmentMountedBrowser(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			proved, err := f.directFixture(wire).acceptWebSubmit(peer)
+			var files []struct{ Path string }
+			index := strings.LastIndex(wire, "[")
+			if index < 0 || json.Unmarshal([]byte(wire[index:]), &files) != nil || len(files) != 1 {
+				return fmt.Errorf("incorrect persisted upload wire")
+			}
+			proved, err := directAttachmentFixture(f, wire, files[0].Path).acceptWebSubmit(peer)
 			if err == nil {
 				submissions <- proved
 				f.send.Store(false)
@@ -203,6 +304,13 @@ func TestProtectedAttachmentMountedBrowser(t *testing.T) {
 		case 2:
 			select {
 			case proved := <-submissions:
+				seq := proved.intent.Frontier.Sequence + 1
+				protectedRow.Store(&history.Row{
+					ID: fmt.Sprintf("event/%d/input_received", seq), Role: "user", TurnID: strings.Repeat("c", 32), TurnStatus: "interrupted",
+					Input: history.ProtectedTurnInput{
+						Sequence: seq, Request: proved.claim.RequestID, PrivateInputSHA256: proved.intent.Files.PrivateInputSHA256,
+					},
+				})
 				if err := peer.exchange(initialInputFrame{"type": "receipt", "id": proved.claim.RequestID},
 					proved.reply(sessionview.Committed, proved.intent.Frontier.Sequence+1, "input_received")); err != nil {
 					return err
@@ -229,4 +337,11 @@ func TestProtectedAttachmentMountedBrowser(t *testing.T) {
 		t.Fatal("mounted delivery did not use exactly one send and one passive contact")
 	}
 	awaitInitialInputPeer(t, f.done)
+}
+
+func directAttachmentFixture(f *protectedDirectHTTPFixture, wire, path string) snajpagentDirectFixture {
+	expected := f.directFixture(wire)
+	expected.intent.PrivateInput = &sessionview.PrivateInput{VisibleBytes: 0, Literals: []string{path}}
+	expected.intent.Files = &snajpagentDirectFiles{PrivateInputSHA256: planDigest("0\x00" + path + "\x00")}
+	return expected
 }

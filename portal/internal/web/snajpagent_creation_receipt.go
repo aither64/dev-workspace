@@ -105,17 +105,18 @@ type snajpagentCreationIdentity struct {
 }
 
 type snajpagentInitialInput struct {
-	BrowserID     string   `json:"browserId"`
-	OperationID   string   `json:"operationId"`
-	Text          string   `json:"text"`
-	AttachmentIDs []string `json:"attachmentIds"`
-	PayloadDigest string   `json:"payloadDigest"`
-	WireSHA256    string   `json:"wireSha256"`
+	BrowserID          string   `json:"browserId"`
+	OperationID        string   `json:"operationId"`
+	Text               string   `json:"text"`
+	AttachmentIDs      []string `json:"attachmentIds"`
+	PayloadDigest      string   `json:"payloadDigest"`
+	WireSHA256         string   `json:"wireSha256"`
+	PrivateInputSHA256 string   `json:"privateInputSha256,omitempty"`
 }
 
 func (i snajpagentInitialInput) IsZero() bool {
 	return i.BrowserID == "" && i.OperationID == "" && i.Text == "" && len(i.AttachmentIDs) == 0 &&
-		i.PayloadDigest == "" && i.WireSHA256 == ""
+		i.PayloadDigest == "" && i.WireSHA256 == "" && i.PrivateInputSHA256 == ""
 }
 
 func (i snajpagentInitialInput) digest() string {
@@ -130,7 +131,8 @@ func (i snajpagentInitialInput) valid() bool {
 	if !queueClientMessageIDPattern.MatchString(i.BrowserID) || !snajpagentNativeID.MatchString(i.OperationID) ||
 		(i.Text != "" && !validCreationRequestText(i.Text, session.MaxMessageBytes)) || normalizedCreationGoal(i.Text) != i.Text ||
 		i.AttachmentIDs == nil || len(i.AttachmentIDs) > 100 || (i.Text == "" && len(i.AttachmentIDs) == 0) ||
-		i.PayloadDigest != i.digest() || !messageDigestPattern.MatchString(i.WireSHA256) {
+		i.PayloadDigest != i.digest() || !messageDigestPattern.MatchString(i.WireSHA256) ||
+		i.PrivateInputSHA256 != "" && (len(i.AttachmentIDs) == 0 || !messageDigestPattern.MatchString(i.PrivateInputSHA256)) {
 		return false
 	}
 	seen := make(map[string]bool, len(i.AttachmentIDs))
@@ -253,7 +255,7 @@ func decodeSnajpagentCreationReceipt(data []byte, workspaceName, workspace, slug
 		if _, present := request["fork"]; present {
 			return receipt, errors.New("snajpagent New receipt contains Fork state")
 		}
-		if _, err := snajpagentReceiptFields(request["initialInput"], []string{"browserId", "operationId", "text", "attachmentIds", "payloadDigest", "wireSha256"}); err != nil {
+		if _, err := snajpagentReceiptFields(request["initialInput"], []string{"browserId", "operationId", "text", "attachmentIds", "payloadDigest", "wireSha256"}, "privateInputSha256"); err != nil {
 			return receipt, err
 		}
 	case "fork":
@@ -398,7 +400,8 @@ func (r snajpagentCreationReceipt) managedCommitment() (string, error) {
 	if !r.Request.InitialInput.valid() {
 		return "", sessionlaunch.ErrConflict
 	}
-	return planDigest(r.Request.InitialInput.OperationID + r.Request.InitialInput.WireSHA256), nil
+	input := r.Request.InitialInput
+	return planDigest(input.OperationID + input.WireSHA256 + input.PrivateInputSHA256), nil
 }
 
 type snajpagentInitialInputObservation struct {
