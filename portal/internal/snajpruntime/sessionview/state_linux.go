@@ -123,7 +123,8 @@ func decodeState(reply message, previous stateObservation, goalOwner Identity, s
 	}
 	if raw, present := inner[GoalPolicyMarker]; present {
 		policy, err := decodeManagedGoalPolicy(raw)
-		if err != nil || policy.Selectable != selectPrimary || !policy.follows(previous.GoalPolicy) {
+		// The command can be advertised even when the launch policy is fixed.
+		if err != nil || (policy.Selectable && !selectPrimary) || !policy.follows(previous.GoalPolicy) {
 			return stateObservation{}, protocolField("managed goal policy")
 		}
 		state.GoalPolicy = policy

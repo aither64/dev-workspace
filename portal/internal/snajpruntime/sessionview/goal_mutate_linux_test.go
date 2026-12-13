@@ -2,6 +2,7 @@ package sessionview
 
 import (
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -38,6 +39,117 @@ func TestManagedGoalPolicyChangesAtSameWatermark(t *testing.T) {
 	}
 	if _, err := client.NextState(t.Context()); !errors.Is(err, ErrProtocol) {
 		t.Fatalf("same-generation regression = %v", err)
+	}
+}
+
+func TestManagedGoalPolicySelectionModeIsIndependentOfVerb(t *testing.T) {
+	const seq = 25
+	revision := strings.Repeat("a", 64)
+	for _, test := range []struct {
+		name                               string
+		selectable, capability, offer, bad bool
+	}{
+		{name: "fixed without verb"},
+		{name: "fixed with verb", capability: true},
+		{name: "selectable with verb", selectable: true, capability: true, offer: true},
+		{name: "selectable without verb", selectable: true, bad: true},
+		{name: "fixed with guarded offer", capability: true, offer: true, bad: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			features := []string{GoalReadCapability, GoalMutateCapability, GoalPolicyCapability}
+			if test.capability {
+				features = append(features, SelectPrimaryCapability)
+			}
+			policy := ManagedGoalPolicy{Selectable: test.selectable, Phase: GoalPolicyActive}
+			state := managedGoalState(policy)
+			inner := state["state"].(wireObject)
+			if test.capability {
+				inner["settings_revision"] = revision
+			}
+			if test.offer {
+				inner["protected_direct_revision"] = revision
+			}
+			socket := startOwner(t, func(o ownerFixture) {
+				o.hello(features...)
+				o.reply(state)
+				if !test.bad && test.capability {
+					// The same verb cannot change the actual owner mode.
+					inner[GoalPolicyMarker] = wireObject{
+						"selectable": !policy.Selectable, "policy_generation": 1,
+						"enabled": false, "phase": GoalPolicyHeld,
+					}
+					delete(inner, "protected_direct_revision")
+					o.reply(state)
+				}
+				o.wantClose()
+			})
+			client := dialTestOwner(t, socket)
+			got, err := client.NextState(t.Context())
+			if test.bad {
+				if !errors.Is(err, ErrProtocol) {
+					t.Fatalf("crossed selection evidence returned %v", err)
+				}
+				return
+			}
+			if err != nil || got.GoalPolicy != policy || got.Sequence != seq ||
+				(got.SettingsRevision == revision) != test.capability ||
+				(got.ProtectedDirectRevision == revision) != test.offer {
+				t.Fatalf("state settings/policy = %+v, %v", got, err)
+			}
+			if test.capability {
+				if _, err := client.NextState(t.Context()); !errors.Is(err, ErrProtocol) {
+					t.Fatalf("changed owner mode returned %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestManagedGoalPolicyReceiptMatchesObservedSelectionMode(t *testing.T) {
+	request := GoalRequest{Owner: testIdentity, RequestID: testRequest, GoalSetRevision: 10,
+		PolicyGeneration: 1, Action: GoalHoldPolicy, Enabled: true}
+	for _, test := range []struct {
+		name                                       string
+		known, observed, receipt, capability, good bool
+	}{
+		{name: "fixed with verb", known: true, capability: true, good: true},
+		{name: "fixed without verb", known: true, good: true},
+		{name: "selectable with verb", known: true, observed: true, receipt: true, capability: true, good: true},
+		{name: "fixed before state", capability: true, good: true},
+		{name: "selectable before state", receipt: true, capability: true, good: true},
+		{name: "selectable without verb", receipt: true},
+		{name: "selectable receipt on fixed owner", known: true, receipt: true, capability: true},
+		{name: "fixed receipt on selectable owner", known: true, observed: true, capability: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			policy := ManagedGoalPolicy{Selectable: test.receipt, Generation: 2, Enabled: true, Phase: GoalPolicyHeld}
+			raw, err := json.Marshal(wireObject{
+				"type": "result", "id": testRequest, "status": Committed, "operation": GoalPolicyCapability,
+				"expected": request.fields(true), "draft_cleared": 0, "seq": 0, "event": "", "goal_set_revision": 10,
+				"watermark": wireObject{"seq": 25, "end": 5000, "sha256": strings.Repeat("b", 64)},
+				GoalPolicyMarker: wireObject{"selectable": policy.Selectable, "policy_generation": policy.Generation,
+					"enabled": policy.Enabled, "phase": policy.Phase},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			reply, err := decodeObject(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			client := Client{features: map[string]bool{SelectPrimaryCapability: test.capability}}
+			if test.known {
+				client.state.GoalPolicy = ManagedGoalPolicy{Selectable: test.observed, Generation: 3, Phase: GoalPolicyActive}
+			}
+			got, err := client.decodeGoalReceipt(reply, request, true)
+			if test.good {
+				if err != nil || got.Status != Committed || !got.Scoped || got.Policy != policy {
+					t.Fatalf("policy receipt = %+v, %v", got, err)
+				}
+			} else if !errors.Is(err, ErrProtocol) {
+				t.Fatalf("crossed policy receipt returned %v", err)
+			}
+		})
 	}
 }
 

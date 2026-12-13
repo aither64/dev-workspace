@@ -292,10 +292,17 @@ func (c *Client) LookupGoalReceipt(ctx context.Context, r GoalRequest) (GoalRece
 
 func (c *Client) decodeGoalReceipt(reply message, r GoalRequest, lookup bool) (GoalReceipt, error) {
 	result, err := decodeGoalReceipt(reply, r, lookup)
-	if err == nil && result.Policy.Present() && result.Policy.Selectable != c.Supports(SelectPrimaryCapability) {
+	if err != nil || !result.Policy.Present() {
+		return result, err
+	}
+	// A historical receipt can precede the observed generation, but the
+	// actual selection mode stays fixed for the life of this owner.
+	observed := c.state.GoalPolicy
+	if (result.Policy.Selectable && !c.Supports(SelectPrimaryCapability)) ||
+		(observed.Present() && result.Policy.Selectable != observed.Selectable) {
 		return GoalReceipt{}, protocolField("goal policy receipt selection")
 	}
-	return result, err
+	return result, nil
 }
 
 func decodeGoalReceipt(reply message, r GoalRequest, lookup bool) (GoalReceipt, error) {
