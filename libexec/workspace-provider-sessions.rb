@@ -122,6 +122,7 @@ module DevWorkspaceHost
           state = provider_state(entry)
           current = state.fetch('operation')
           raise Error, 'fork worker operation changed' unless current['id'] == operation['id'] && ProviderBindings.fork_strategy?(current['strategy'])
+          next nil unless %w[waiting applying recovery-required].include?(current['phase'])
           path = File.join(provider_directory(entry), "#{current.fetch('id')}.snapshot.json")
           raise Error, 'fork snapshot path changed' if current['snapshot'] && current['snapshot'] != path
           if current['phase'] == 'waiting' && !File.exist?(path)
@@ -179,7 +180,8 @@ module DevWorkspaceHost
         else
           ProviderBindings.shape!(result, base.merge('previousStateDigest' => String, 'reason' => String))
           raise Error, 'fork capture readiness proof changed' unless ProviderBindings.digest?(result['previousStateDigest']) &&
-            %w[source_active source_unproved source_queued].include?(result['reason'])
+            (%w[source_active source_unproved source_queued].include?(result['reason']) ||
+             (result['reason'] == 'retry_stopped' && operation['automatic']))
           provider_fork_capture_wait(entry, operation, result)
         end
       end
@@ -216,6 +218,11 @@ module DevWorkspaceHost
           end
         end
         next if retained
+        if result['reason'] == 'retry_stopped'
+          provider_finish(state, 'canceled', 'Automatic retry was canceled before the provider switch started.')
+          provider_write_state(entry, state)
+          next
+        end
         current['stage'] = 'draining'
         current['blockers'] = [{
           'source_active' => 'Waiting for source work to finish.',

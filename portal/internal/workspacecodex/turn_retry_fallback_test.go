@@ -172,8 +172,28 @@ func TestFallbackSourceAdmissionOrdersStopAndDurableIntent(t *testing.T) {
 		t.Fatal("Stop/recovery identity lost", err)
 	}
 	called := false
-	if err := w.client.WithProviderFallbackSource(ctx, current, w.thread, guard, func() error { called = true; return nil }); err == nil || called {
-		t.Fatal("saved Stop allowed another intent")
+	if err := w.client.WithProviderFallbackSource(ctx, current, w.thread, guard, func() error { called = true; return nil }); !errors.Is(err, ErrProviderFallbackStopped) || called {
+		t.Fatal("saved Stop did not refuse the exact pending intent", err)
+	}
+	for _, reason := range []string{"identity_changed", "disabled"} {
+		tx, err := w.client.RetryStore().Lock(ctx, w.scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx.State.Cancel(reason)
+		err = tx.Save()
+		tx.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = w.client.RequireProviderFallbackSource(ctx, current, w.thread, guard)
+		if err == nil || errors.Is(err, ErrProviderFallbackStopped) != (reason == "disabled") {
+			t.Fatal("incorrect cancellation disposition", reason, err)
+		}
+	}
+	guard.RetryEpoch++
+	if err := w.client.RequireProviderFallbackSource(ctx, current, w.thread, guard); err == nil || errors.Is(err, ErrProviderFallbackStopped) {
+		t.Fatal("foreign retry treated as a saved Stop", err)
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()

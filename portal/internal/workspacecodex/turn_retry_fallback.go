@@ -15,6 +15,10 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/turnretry"
 )
 
+// ErrProviderFallbackStopped identifies a saved Stop or policy disablement.
+// Only the host can prove the request has no native intent or snapshot.
+var ErrProviderFallbackStopped = errors.New("automatic provider retry was stopped")
+
 var ErrProviderFallbackPending = errors.New("provider switch is pending; retry the same input after completion")
 
 // RequireProviderFallbackInput is a read-only hint for callers that can wait
@@ -166,6 +170,11 @@ func (c *Client) WithProviderFallbackSource(ctx context.Context, current codexpr
 	defer tx.Close()
 	s := &tx.State
 	if err := s.ValidateFallbackSource(guard); err != nil {
+		if s.Cancelled && s.Phase == "cancelled" && (s.Reason == "cancelled" || s.Reason == "disabled") &&
+			s.ValidateFallbackRecovery(guard) == nil && s.Fallback.Key == current.Key &&
+			s.Fallback.SourceProof.Provider == current.Provider && s.Scope.Thread == thread {
+			return ErrProviderFallbackStopped
+		}
 		return err
 	}
 	f := s.Fallback

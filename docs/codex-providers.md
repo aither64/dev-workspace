@@ -497,6 +497,12 @@ accepted provider operations, bindings or receipts. Recover an uncertain switch
 using its original UUID and target; do not delete records, downgrade schemas or
 rewrite histories to make an older package load them. Stopping automatic retry
 prevents another accepted native intent and any automatic continuation.
+When Stop or a disabled retry policy cancels the exact source chain, the
+provider worker releases its waiting request if it has no snapshot or effects.
+If the first worker request fails or is canceled before it reserves bindings,
+the result stays on the previous routing schema. While that result is current,
+the next package must advertise `codexProviderUnreservedTerminal = 1`. Older
+readers cannot load the result. Keep the receipt and use a compatible package.
 A known child from an earlier acknowledged intent still
 finishes verification and route/settings projection under the original operation;
 Stop does not promise to undo accepted provider effects. An unknown fork outcome

@@ -333,6 +333,38 @@ class WorkspaceHostTest
     end
   end
 
+  def test_stopped_automatic_retry_releases_only_its_unstarted_request
+    %w[waiting snapshot stale manual].each do |mode|
+      with_fork_provider(version: 2) do |host, entry, operation, path|
+        File.unlink(path)
+        provider_session_fixture(host, entry, 'one', 'root-one')
+        state = host.send(:provider_state, entry)
+        unless mode == 'manual'
+          state['operation'].merge!('model' => 'fixture-model', 'reasoningEffort' => 'low',
+            'automatic' => {'transitionId' => operation, 'failedTurnId' => 'failed', 'retryEpoch' => 1, 'proofDigest' => 'b' * 64})
+          host.send(:provider_write_state, entry, state)
+        end
+        host.define_singleton_method(:provider_thread_environment) { |*| {} }
+        host.define_singleton_method(:capture_env!) do |*|
+          digest = Digest::SHA256.file(provider_state_path(entry)).hexdigest
+          atomic_private_file(path, '{}') if mode == 'snapshot'
+          JSON.generate('schema' => 1, 'operationId' => operation, 'verified' => false,
+            'previousStateDigest' => mode == 'stale' ? 'f' * 64 : digest, 'reason' => 'retry_stopped')
+        end
+        run = -> { catch(:worker_stopped) { host.send(:run_provider_worker, [entry.fetch('name')]) } }
+        mode == 'manual' ? assert_raises(DevWorkspaceHost::Error, &run) : run.call
+        current = host.send(:provider_state, entry).fetch('operation')
+        assert_equal(operation, current['id'])
+        assert_equal(mode == 'waiting' ? 'canceled' : 'waiting', current['phase'], mode)
+        if mode == 'waiting'
+          host.define_singleton_method(:capture_env!) { |*| raise 'stale worker invoked helper' }
+          host.send(:provider_fork_run_helper, entry, state.fetch('operation'))
+          assert_equal(current, host.send(:provider_state, entry).fetch('operation'))
+        end
+      end
+    end
+  end
+
   def test_fork_capture_readiness_does_not_swallow_invalid_results_or_helper_errors
     %w[error invalid-json wrong-operation missing-digest unknown-reason malformed-monitor extra-field success-extra-field oversized].each do |mode|
       with_fork_provider do |host, entry, operation, path|
@@ -543,6 +575,34 @@ class WorkspaceHostTest
           targets = DevWorkspaceHost::ProviderBindings.receipt_targets(committed, key, true, ->(_) { seal })
           assert_equal %w[member-one-child member-one], targets.map { |r| r['threadId'] }
         end
+      end
+    end
+  end
+
+  def test_unreserved_worker_result_requires_compatible_package_only_while_retained
+    with_fork_provider(version: 2) do |host, entry, _, path|
+      File.unlink(path)
+      host.define_singleton_method(:preselection_session_package) { package_root }
+      profile = host.instance_variable_get(:@profile)
+      FileUtils.mkdir_p(File.dirname(profile))
+      File.symlink(host.send(:package_root), profile)
+      target = make_package(File.dirname(profile), 'worker-result-target')
+      contract = File.join(target, 'share/workspace-portal/runtime-contract.json')
+      current = DevWorkspaceHost::RUNTIME_CONTRACT
+      older = current.reject { |key, _| key == 'codexProviderUnreservedTerminal' }
+      File.write(contract, JSON.generate(older))
+      host.send(:require_provider_package_transition_admission!, entry, target)
+      state = host.send(:provider_state, entry)
+      %w[canceled failed].each do |phase|
+        host.send(:provider_finish, state, phase)
+        host.send(:provider_write_state, entry, state)
+        [older, current.merge('codexProviderUnreservedTerminal' => 1.0)].each do |invalid|
+          File.write(contract, JSON.generate(invalid))
+          error = assert_raises(DevWorkspaceHost::Error) { host.send(:require_provider_package_transition_admission!, entry, target) }
+          assert_includes(error.message, 'unreserved worker provider result')
+        end
+        File.write(contract, JSON.generate(current))
+        host.send(:require_provider_package_transition_admission!, entry, target)
       end
     end
   end

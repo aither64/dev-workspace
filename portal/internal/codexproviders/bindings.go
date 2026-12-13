@@ -346,11 +346,14 @@ func ValidateForkOperation(state State) error {
 	if o.Strategy == "fork-v1" && (o.Worker != nil || o.ExpectedRevision != 0 || o.Model != "" || o.ReasoningEffort != "" || o.SourceModel != "" || o.SourceReasoningEffort != "" || o.Automatic != nil) {
 		return errors.New("legacy fork has worker fields")
 	}
+	waiting := slices.Contains([]string{"accepted", "waiting-creation", "waiting-package", "draining"}, o.Stage)
 	if o.Strategy == "fork-v2" {
 		if err := validateWorkerIntent(*o, state.Root); err != nil {
 			return err
 		}
-		if (state.Schema != 4 && o.Phase != "waiting") || o.Worker != nil && (!validBindingKey(*o.Worker) || o.Worker.Workspace != state.Root || o.Worker.Slug != o.Session || o.Roots[o.Session] != o.Worker.RootThreadID) || (o.Model != "" || o.ReasoningEffort != "") && o.Worker == nil {
+		// Finishing before reservation leaves the prior routing schema intact.
+		unreserved := waiting && (o.Phase == "waiting" || o.Phase == "canceled" || o.Phase == "failed")
+		if (state.Schema != 4 && !unreserved) || o.Worker != nil && (!validBindingKey(*o.Worker) || o.Worker.Workspace != state.Root || o.Worker.Slug != o.Session || o.Roots[o.Session] != o.Worker.RootThreadID) || (o.Model != "" || o.ReasoningEffort != "") && o.Worker == nil {
 			return errors.New("invalid worker fork scope")
 		}
 	}
@@ -359,7 +362,6 @@ func ValidateForkOperation(state State) error {
 			return errors.New("invalid fork operation roots")
 		}
 	}
-	waiting := slices.Contains([]string{"accepted", "waiting-creation", "waiting-package", "draining"}, o.Stage)
 	applying := slices.Contains([]string{"preparing", "forking", "verifying", "committing", "restoring-terminals"}, o.Stage)
 	if !waiting && !applying || o.Phase == "waiting" && !waiting || o.Reserved() && !applying ||
 		!slices.Contains([]string{"waiting", "applying", "recovery-required", "applied", "canceled", "failed"}, o.Phase) ||

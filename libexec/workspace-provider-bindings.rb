@@ -155,13 +155,13 @@ module DevWorkspaceHost
         OPERATION.match?(o['id']) && id?(o['target']) && digest?(o['catalogDigest']) && sessions.is_a?(Array) && sessions.length <= 4096 &&
         sessions.sort == sessions && sessions.uniq == sessions && roots.is_a?(Hash) && roots.keys.sort == sessions &&
         sessions.all? { |slug| id?(slug) && thread?(roots[slug]) } && (!o['session'] || sessions == [o['session']]) && (!o['inherit'] || o['session'])
+      waiting = %w[accepted waiting-creation waiting-package draining].include?(o['stage'])
       if o['strategy'] == 'fork-v1'
         refuse!('legacy fork has worker fields') unless (o.keys & WORKER_FIELDS.keys.map { |k| k.delete_suffix('?') }).empty?
       else
         validate_worker_intent(o, state['root'])
-        refuse!('invalid worker fork scope') unless (state['schema'] == 4 || o['phase'] == 'waiting') && (!o['worker'] || key?(o['worker']) && o['worker']['workspace'] == state['root'] && o['worker']['slug'] == o['session'] && o['roots'][o['session']] == o['worker']['rootThreadId']) && (!(o['model'] || o['reasoningEffort']) || o['worker'])
+        refuse!('invalid worker fork scope') unless (state['schema'] == 4 || (waiting && %w[waiting canceled failed].include?(o['phase']))) && (!o['worker'] || key?(o['worker']) && o['worker']['workspace'] == state['root'] && o['worker']['slug'] == o['session'] && o['roots'][o['session']] == o['worker']['rootThreadId']) && (!(o['model'] || o['reasoningEffort']) || o['worker'])
       end
-      waiting = %w[accepted waiting-creation waiting-package draining].include?(o['stage'])
       applying = %w[preparing forking verifying committing restoring-terminals].include?(o['stage'])
       refuse!('invalid fork operation stage') unless (waiting || applying) && (o['phase'] != 'waiting' || waiting) &&
         (!%w[applying recovery-required].include?(o['phase']) || applying) &&

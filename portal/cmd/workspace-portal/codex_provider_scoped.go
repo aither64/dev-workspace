@@ -1002,6 +1002,11 @@ func providerForkCommand(ctx context.Context, client *workspacecodex.Client, pat
 			return values, nil
 		}
 		if err := captureProviderFork(ctx, client, path, stateRoot, authority, profile, selected, previous, catalog, required, environment, func(ctx context.Context, a session.RuntimeAuthority) error { return a.VerifyTmux(ctx, "") }); err != nil {
+			// A stopped retry can release only this pre-capture request.
+			// Once a snapshot exists the original recovery owner must continue.
+			if state.Operation.Automatic != nil && errors.Is(err, workspacecodex.ErrProviderFallbackStopped) {
+				err = &providerForkCaptureReadiness{Reason: "retry_stopped", Cause: err}
+			}
 			var readiness *providerForkCaptureReadiness
 			if errors.As(err, &readiness) {
 				result := map[string]any{"schema": 1, "operationId": operation, "verified": false, "previousStateDigest": providerForkDigest(previous), "reason": readiness.Reason}

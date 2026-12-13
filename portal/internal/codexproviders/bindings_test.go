@@ -90,6 +90,16 @@ func TestWorkerIntentRetainsZeroCASAndEmptyRoutingMaps(t *testing.T) {
 	if !reflect.DeepEqual(s, decoded) {
 		t.Fatal("read-only worker intent round trip changed source snapshot")
 	}
+	for _, phase := range []string{"canceled", "failed"} {
+		s.Operation.Phase, s.Operation.Stage = phase, "draining"
+		if _, err := DecodeBindingState(corpusBytes(s), s.Workspace, s.Root, s.Socket, doc.Catalog); err != nil {
+			t.Fatal("unreserved worker request became unreadable", phase, err)
+		}
+		s.Operation.Stage = "forking"
+		if _, err := DecodeBindingState(corpusBytes(s), s.Workspace, s.Root, s.Socket, doc.Catalog); err == nil {
+			t.Fatal("accepted a reserved worker on a legacy schema")
+		}
+	}
 }
 
 func corpusJSON(t testing.TB, data []byte, result any) {

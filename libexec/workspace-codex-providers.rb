@@ -238,6 +238,13 @@ module DevWorkspaceHost
       end
       contract = parse_strict_json_object(File.binread(File.join(target, 'share/workspace-portal/runtime-contract.json'), 64 * 1024 + 1), 'provider contract', 64 * 1024)
       require_codex_binding_contract!(contract, worker: provider_worker_requirement?(entry))
+      # Earlier readers understand waiting requests on the original schema,
+      # but reject them once canceled or failed without a binding reservation.
+      if state['schema'] < 4 && state.dig('operation', 'strategy') == 'fork-v2' &&
+         %w[canceled failed].include?(state.dig('operation', 'phase')) &&
+         !1.eql?(contract['codexProviderUnreservedTerminal'])
+        raise Error, 'target workspace package cannot read the last unreserved worker provider result'
+      end
       if %w[applying recovery-required].include?(state.dig('operation', 'phase'))
         raise Error, 'workspace provider transition is reserved; wait or run workspace-host provider recover'
       end
