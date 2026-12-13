@@ -20,10 +20,17 @@
           <h1>{{.Session.Slug}}</h1>
           {{if .Session.Sensitive}}<span class="badge sensitive">Sensitive</span>{{end}}
         </header>
+        {{if .ProtectedResources}}
+        <nav class="tabs" role="tablist" aria-label="Session sections" aria-orientation="vertical">
+          <a id="session-tab-codex" class="tab active" href="#codex" role="tab" aria-selected="true" aria-controls="codex" data-session-tab="codex" title="Conversation"><span class="rail-icon" aria-hidden="true">◇</span><span class="rail-label">Conversation</span></a>
+          <a id="session-tab-resources" class="tab" href="#resources" role="tab" aria-selected="false" aria-controls="resources" data-session-tab="resources" title="Resources" tabindex="-1"><span class="rail-icon" aria-hidden="true">▦</span><span class="rail-label">Resources</span></a>
+        </nav>
+        {{end}}
       </div>
     </aside>
     <main class="page session-page">
-      <section id="codex" class="tab-panel chat-panel active">
+      {{if .ProtectedResources}}<div class="session-tabs">{{end}}
+      <section id="codex" class="tab-panel chat-panel active"{{if .ProtectedResources}} role="tabpanel" aria-labelledby="session-tab-codex"{{end}}>
         <div class="chat-heading"><h2>Conversation</h2></div>
         {{template "session-connection-notice"}}
         <div class="transcript-history">
@@ -35,6 +42,17 @@
         {{if .ProtectedSend}}{{template "session-message-form" .}}{{else}}{{template "session-check-delivery" .}}{{end}}
         {{end}}
       </section>
+      {{if .ProtectedResources}}
+      <section id="resources" class="tab-panel" role="tabpanel" aria-labelledby="session-tab-resources">
+        <section class="panel">
+          <div class="section-heading"><h2>Resources</h2><button id="session-resources-refresh" type="button" class="quiet">Refresh</button></div>
+          <p>These estimates cover the session’s local processes and visible scratch files. They exclude the portal, shared Nix builds, remote workloads, separate host services, worktree storage and deleted files that are still open. Scratch totals show usage only. They do not indicate a quota.</p>
+          <p id="session-resources-status" class="notice" role="status" hidden></p>
+          <div id="session-resource-sample"></div>
+        </section>
+      </section>
+      </div>
+      {{end}}
     </main>
   </div>
   {{else}}
@@ -512,4 +530,13 @@
           <div class="chat-actions"><div class="composer-actions"><span id="message-upload-controls"></span><button id="message-send" type="submit" disabled>Send</button><button id="message-queue" type="button" class="quiet" hidden>Queue next</button>{{if and .GoalReadSupported .GoalWriteSupported}}<button id="goal-set" type="button" class="quiet" aria-haspopup="dialog" aria-controls="goal-dialog" hidden disabled>Set goal</button>{{end}}<div id="codex-mode" class="mode-toggle" aria-label="{{if eq .SessionBackend "pi"}}Pi{{else}}Codex{{end}} mode" hidden></div><span id="codex-mode-status" class="lane-status" role="status" hidden></span></div><div class="composer-controls"><div class="composer-settings"><span id="codex-settings-summary" class="settings-summary">Settings unavailable</span><button id="codex-settings-open" type="button" class="quiet icon-button" title="Edit {{if eq .SessionBackend "pi"}}Pi{{else}}Codex{{end}} settings" aria-label="Edit {{if eq .SessionBackend "pi"}}Pi{{else}}Codex{{end}} settings" aria-haspopup="dialog" aria-controls="codex-settings-dialog" disabled><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="m15 5 4 4M4 20l4-1L20 7a2.8 2.8 0 0 0-4-4L4 15z"/></svg></button></div><button id="interrupt" type="button" class="danger"{{if or (not .ConversationInteractive) .ConversationHeld}} disabled{{end}}>Stop</button></div></div>
           {{end}}
         </form>
+{{end}}
+
+{{define "session-resource-sample"}}
+<p>{{if .Historical}}Last observation before the session stopped{{else}}Observed at{{end}} <time datetime="{{.ObservedAt}}">{{.Timestamp}}</time></p>
+<dl>
+  {{range .Rows}}
+  <dt>{{.Name}}</dt><dd>{{if .Known}}{{.Measure.Value}}{{if .Partial}} (Partial){{end}}{{else}}Unavailable{{end}}</dd>
+  {{end}}
+</dl>
 {{end}}

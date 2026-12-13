@@ -727,6 +727,7 @@ func TestSnajpagentPairedHistorySeparatesStopAuthorities(t *testing.T) {
 				}}
 			services := snajpagentHistoryServices(config)
 			if services == nil || services.protected == nil || services.protected.admitStopRecovery == nil ||
+				services.protected.resources == nil ||
 				(services.protected.admitStop != nil) != (mode == GatewayTurnsWrite) {
 				t.Fatal("paired mode did not preserve distinct fresh and recovery Stop grants")
 			}

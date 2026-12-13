@@ -79,6 +79,7 @@ func snajpagentHistoryServices(config Config) *SnajpagentHistoryServices {
 	protected := &snajpagentProtectedHistoryServices{
 		hostHelper: installed.HostHelper, authDirectory: installed.AuthDirectory,
 		checkPair: installed.CheckHistoryPair, requireCommittedLead: true,
+		resources: &snajpagentResourceReader{},
 	}
 	if installed.SelectionMenu != nil {
 		if installed.GatewayTurns == "" {
@@ -153,6 +154,14 @@ func newSnajpagentHistoryRuntime(services *SnajpagentHistoryServices) *snajpagen
 		}
 		if protected.open == nil {
 			protected.open = openSnajpagentProtectedSource
+		}
+		if protected.resources != nil && protected.resources.host == nil {
+			host, ok := protected.host.(snajpagentResourceHost)
+			if !ok {
+				return nil
+			}
+			reader := newSnajpagentResourceReader(host, services.HostStateRoot)
+			protected.resources = &reader
 		}
 		runtime.services.protected = &protected
 	}
@@ -497,6 +506,7 @@ type snajpagentProtectedHistoryServices struct {
 	// directly without enabling a browser issuer.
 	checkPair            func(context.Context) error
 	requireCommittedLead bool
+	resources            *snajpagentResourceReader
 	open                 func(context.Context, *history.HelperPool, snajpagentProtectedSourceRequest) (snajpagentPinnedHistory, error)
 	paging               bool
 	lookupSend           bool
@@ -577,6 +587,7 @@ type snajpagentHistoryGrant struct {
 	ctx            context.Context
 	cancel         context.CancelFunc
 	helpers        *history.HelperPool
+	resources      *snajpagentResourceGrant
 }
 
 type snajpagentHistoryGrantKey struct{}
@@ -632,6 +643,9 @@ func (r *snajpagentHistoryRuntime) replaceHistoryGrant(audience *snajpagentHisto
 		audience: *audience, scope: planDigest(rand.Text()), policyRevision: planDigest(rand.Text()),
 		order: r.nextGrant, ctx: ctx, cancel: cancel, helpers: history.NewHelperPool(),
 	}
+	if r.services.protected.resources != nil {
+		grant.resources = &snajpagentResourceGrant{}
+	}
 	r.grants[audience.receipt] = grant
 	r.publication.Unlock()
 	return grant
@@ -640,6 +654,9 @@ func (r *snajpagentHistoryRuntime) replaceHistoryGrant(audience *snajpagentHisto
 func closeSnajpagentHistoryGrant(grant *snajpagentHistoryGrant) {
 	if grant != nil {
 		grant.cancel()
+		if grant.resources != nil {
+			grant.resources.close()
+		}
 		grant.helpers.Close()
 	}
 }
@@ -912,9 +929,10 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 	}
 	s.render(transport, "session", pageData{
 		ProtectedLead: true, ProtectedPaging: s.snajpagentProtectedPaging(), ProtectedDirectKey: directKey,
-		ProtectedSend:     directKey != "" && runtime.services.protected.admitSend != nil,
-		GoalReadSupported: true,
-		MaxMessageBytes:   session.MaxMessageBytes, SessionBackend: string(snajpagentNewBackend), ConversationScope: grant.scope,
+		ProtectedSend:      directKey != "" && runtime.services.protected.admitSend != nil,
+		ProtectedResources: grant.resources != nil && lead.custody.Spec.Worker.ManagedNewV1 != "",
+		GoalReadSupported:  true,
+		MaxMessageBytes:    session.MaxMessageBytes, SessionBackend: string(snajpagentNewBackend), ConversationScope: grant.scope,
 		Session: &session.Summary{Manifest: session.Manifest{Slug: slug, Sensitive: lead.audience.sensitive}},
 	})
 	transport.finish()
@@ -1742,14 +1760,34 @@ func observeSnajpagentHistoryOwner(ctx context.Context, host snajpagentHistoryHo
 	hostcontroller.HostObservation, supervisor.Observation, supervisor.WorkerWireReply, error,
 ) {
 	fresh, err := host.Inspect(ctx, lead.Host)
-	if err != nil || fresh.Outcome != hostcontroller.Running || fresh.RequestRef != lead.Host || fresh.InvocationRef != lead.Running.InvocationRef ||
-		fresh.MainPID <= 0 || fresh.MainPID != lead.Running.MainPID {
+	if err != nil {
 		return hostcontroller.HostObservation{}, supervisor.Observation{}, supervisor.WorkerWireReply{}, sessionlaunch.ErrHeld
+	}
+	ready, reply, err := observeSnajpagentRunningOwner(ctx, host, lead, fresh)
+	return fresh, ready, reply, err
+}
+
+func verifySnajpagentRunningOwner(ctx context.Context, host snajpagentHistoryHost, lead sessionlaunch.LeadCustody,
+	fresh hostcontroller.HostObservation,
+) (string, error) {
+	_, _, err := observeSnajpagentRunningOwner(ctx, host, lead, fresh)
+	if err != nil {
+		return "", err
+	}
+	return fresh.ControlGroup, nil
+}
+
+func observeSnajpagentRunningOwner(ctx context.Context, host snajpagentHistoryHost, lead sessionlaunch.LeadCustody,
+	fresh hostcontroller.HostObservation,
+) (supervisor.Observation, supervisor.WorkerWireReply, error) {
+	if fresh.Outcome != hostcontroller.Running || fresh.RequestRef != lead.Host || fresh.InvocationRef != lead.Running.InvocationRef ||
+		fresh.MainPID <= 0 || fresh.MainPID != lead.Running.MainPID {
+		return supervisor.Observation{}, supervisor.WorkerWireReply{}, sessionlaunch.ErrHeld
 	}
 	spec := lead.Spec
 	ready, err := host.ObserveReady(ctx, spec.Descriptor, fresh, filepath.Join(spec.InstanceDirectory, "control.sock"), spec.WorkspaceUID)
 	if err != nil || ready != lead.Supervisor {
-		return hostcontroller.HostObservation{}, supervisor.Observation{}, supervisor.WorkerWireReply{}, sessionlaunch.ErrHeld
+		return supervisor.Observation{}, supervisor.WorkerWireReply{}, sessionlaunch.ErrHeld
 	}
 	reply, err := host.ExchangeWorker(ctx, fresh, ready, spec.WorkspaceUID, supervisor.WorkerWireInspect, lead.Worker)
 	expected := supervisor.WorkerWireRequest{Version: supervisor.WorkerWireVersion,
@@ -1757,9 +1795,9 @@ func observeSnajpagentHistoryOwner(ctx context.Context, host snajpagentHistoryHo
 	if err != nil || reply.Request != expected || reply.Outcome != supervisor.WorkerFound || reply.Receipt == nil ||
 		reply.Receipt.State != supervisor.WorkerReady || reply.Receipt.RequestID != lead.Worker.RequestID ||
 		reply.Receipt.Owner != lead.Owner || reply.Receipt.PreviousOwner != (ownerlaunch.Owner{}) {
-		return hostcontroller.HostObservation{}, supervisor.Observation{}, supervisor.WorkerWireReply{}, sessionlaunch.ErrHeld
+		return supervisor.Observation{}, supervisor.WorkerWireReply{}, sessionlaunch.ErrHeld
 	}
-	return fresh, ready, reply, nil
+	return ready, reply, nil
 }
 
 type snajpagentProtectedHistoryPage struct {

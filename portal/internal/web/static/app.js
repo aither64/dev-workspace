@@ -1936,9 +1936,122 @@
     return {update, pause};
   };
 
+  const mountSessionRail = (page, browser) => {
+    const sessionTabBar = page.querySelector('[aria-label="Session sections"]');
+    const sessionTabs = Array.from(sessionTabBar?.children || []).filter((element) => (
+      element.matches("a[data-session-tab]")
+    ));
+    const sessionPanels = Array.from(page.querySelectorAll(".session-tabs > .tab-panel"));
+    const defaultSessionTab = sessionTabs.find((tab) => tab.classList.contains("active"))?.dataset.sessionTab ||
+      sessionTabs[0]?.dataset.sessionTab || "";
+    const activateSessionTab = (target) => {
+      if (!sessionTabs.some((tab) => tab.dataset.sessionTab === target)) return;
+      sessionTabs.forEach((tab) => {
+        const selected = tab.dataset.sessionTab === target;
+        tab.classList.toggle("active", selected);
+        tab.setAttribute("aria-selected", selected ? "true" : "false");
+        tab.tabIndex = selected ? 0 : -1;
+      });
+      sessionPanels.forEach((panel) => panel.classList.toggle("active", panel.id === target));
+      page.dispatchEvent(new browser.CustomEvent("session-section-change", {detail: target}));
+    };
+    sessionTabs.forEach((tab, index) => {
+      tab.addEventListener("click", () => activateSessionTab(tab.dataset.sessionTab));
+      tab.addEventListener("keydown", (event) => {
+        const next = event.key === "ArrowDown" ? (index + 1) % sessionTabs.length :
+          event.key === "ArrowUp" ? (index + sessionTabs.length - 1) % sessionTabs.length :
+            event.key === "Home" ? 0 : event.key === "End" ? sessionTabs.length - 1 : -1;
+        if (next < 0) return;
+        event.preventDefault();
+        // Native fragment navigation can move focus away after the key handler.
+        const oldURL = browser.location.href;
+        if (oldURL !== sessionTabs[next].href) browser.history.pushState(null, "", sessionTabs[next].href);
+        browser.dispatchEvent(new browser.HashChangeEvent("hashchange", {oldURL, newURL: browser.location.href}));
+        sessionTabs[next].focus();
+      });
+    });
+    return {sessionTabs, sessionPanels, defaultSessionTab, activateSessionTab};
+  };
+
+  const mountProtectedResources = ({body, page, browser, assets, request, currentScope, isRetired, onRetired}) => {
+    const panel = page.getElementById("resources");
+    const result = page.getElementById("session-resource-sample");
+    const notice = page.getElementById("session-resources-status");
+    const button = page.getElementById("session-resources-refresh");
+    if (!panel || !result || !notice || !button) return null;
+    const {sessionTabs, defaultSessionTab, activateSessionTab} = mountSessionRail(page, browser);
+    const tabs = sessionTabs.map(tab => tab.dataset.sessionTab);
+    const {session: slug, sessionBackend: backend, conversationScope: scope} = body.dataset;
+    const reads = createReadScope();
+    let visible = false, inPage = true;
+    const show = (message, warning = false) => {
+      notice.textContent = message;
+      notice.hidden = !message;
+      notice.classList.toggle("warning", warning);
+    };
+    const clear = () => {
+      visible = false;
+      reads.pause();
+      result.replaceChildren();
+      const retired = isRetired();
+      show(retired ? "Resources are unavailable." : "", retired);
+      button.disabled = retired;
+    };
+    const active = () => inPage && !page.hidden && currentScope() && panel.classList.contains("active");
+    const refresh = async () => {
+      if (!active()) { clear(); return; }
+      reads.pause();
+      reads.resume();
+      const read = reads.begin(assets.refreshPolicy.detailsDeadlineMs);
+      const current = () => active() && read.isCurrent();
+      result.replaceChildren();
+      show("Loading resources…");
+      button.disabled = true;
+      try {
+        const payload = await request(`${apiPath(slug, "details")}?section=resources`, {
+          signal: read.signal, mode: "same-origin", credentials: "same-origin", redirect: "error", cache: "no-store",
+          headers: {"X-Workspace-Conversation-Scope": scope},
+        });
+        if (!current()) return;
+        read.signal.throwIfAborted();
+        if (payload?.sessionBackend !== backend || payload.conversationScope !== scope || typeof payload.resourcesHTML !== "string") {
+          throw new Error("Resources are unavailable.");
+        }
+        result.innerHTML = payload.resourcesHTML;
+        show("");
+      } catch (error) {
+        if (!current()) return;
+        if (error.status === 404 && error.code === "conversation_scope_retired") onRetired();
+        else show("Resources are unavailable.", true);
+      } finally {
+        if (current()) button.disabled = false;
+        read.finish();
+      }
+    };
+    const syncVisibility = () => {
+      if (!active()) clear();
+      else if (!visible) { visible = true; void refresh(); }
+    };
+    const activateHash = () => activateSessionTab(sessionTabFromLocation(browser.location, tabs, defaultSessionTab));
+    page.addEventListener("session-section-change", syncVisibility);
+    page.addEventListener("visibilitychange", syncVisibility);
+    button.addEventListener("click", refresh);
+    browser.addEventListener("hashchange", activateHash);
+    browser.addEventListener("popstate", activateHash);
+    browser.addEventListener("pagehide", () => { inPage = false; clear(); });
+    browser.addEventListener("pageshow", event => {
+      if (event.persisted) { inPage = true; activateHash(); }
+    });
+    new browser.MutationObserver(() => { if (!currentScope()) clear(); }).observe(body, {
+      attributes: true, attributeFilter: ["data-session", "data-session-backend", "data-conversation-scope"],
+    });
+    activateHash();
+    return clear;
+  };
+
   const mountProtectedLeadConversation = ({body, page, browser, assets, request, fetchRequest}) => {
     const slug = body.dataset.session;
-    const scope = body.dataset.conversationScope;
+    const {conversationScope: scope, sessionBackend: backend} = body.dataset;
     const paging = body.dataset.protectedPaging === "true";
     const directKey = body.dataset.protectedDirectKey || "";
     const direct = paging && /^[0-9a-f]{64}$/.test(directKey);
@@ -1959,9 +2072,10 @@
     const repair = page.getElementById("repair-history");
     let threadID = "", sync = null;
     let historyRead = null, displayedFrontier = "", retryKind = "";
-    let newestFence = new AbortController(), historyLost = false, composer = null;
+    let newestFence = new AbortController(), historyLost = false, composer = null, clearResources = null;
     const changedHistory = new Error("Conversation history changed");
-    const currentScope = () => !page.hidden && body.dataset.session === slug && body.dataset.conversationScope === scope &&
+    const currentScope = () => !page.hidden && body.dataset.session === slug && body.dataset.sessionBackend === backend &&
+      body.dataset.conversationScope === scope &&
       (body.dataset.protectedPaging === "true") === paging && (body.dataset.protectedDirectKey || "") === directKey;
     const consume = () => {
       displayedFrontier = "";
@@ -1999,6 +2113,7 @@
       clear();
       composer?.pause();
       goalView?.invalidate?.();
+      clearResources?.();
       sync?.destroy();
       showConnectionLoss("Conversation backend is unavailable", () => {
         if (navigating || !currentScope()) return;
@@ -2182,7 +2297,11 @@
         if (strip) { strip.hidden = false; strip.disabled = true; }
       });
     }
-    const suspend = () => { clear(); composer?.pause(); };
+    clearResources = mountProtectedResources({
+      body, page, browser, assets, request, currentScope: () => !retired && currentScope(),
+      isRetired: () => retired, onRetired: retire,
+    });
+    const suspend = () => { clear(); composer?.pause(); clearResources?.(); };
     browser.addEventListener("pagehide", suspend);
     page.addEventListener("visibilitychange", () => { if (page.hidden) suspend(); });
     return {sendFrontier: () => {
@@ -4573,39 +4692,7 @@
     }
   });
 
-  const sessionTabBar = document.querySelector('[aria-label="Session sections"]');
-  const sessionTabs = Array.from(sessionTabBar?.children || []).filter((element) => (
-    element.matches("a[data-session-tab]")
-  ));
-  const sessionPanels = Array.from(document.querySelectorAll(".session-tabs > .tab-panel"));
-  const defaultSessionTab = sessionTabs.find((tab) => tab.classList.contains("active"))?.dataset.sessionTab ||
-    sessionTabs[0]?.dataset.sessionTab || "";
-  const activateSessionTab = (target) => {
-    if (!sessionTabs.some((tab) => tab.dataset.sessionTab === target)) return;
-    sessionTabs.forEach((tab) => {
-      const selected = tab.dataset.sessionTab === target;
-      tab.classList.toggle("active", selected);
-      tab.setAttribute("aria-selected", selected ? "true" : "false");
-      tab.tabIndex = selected ? 0 : -1;
-    });
-    sessionPanels.forEach((panel) => panel.classList.toggle("active", panel.id === target));
-    document.dispatchEvent(new CustomEvent("session-section-change", {detail: target}));
-  };
-  sessionTabs.forEach((tab, index) => {
-    tab.addEventListener("click", () => activateSessionTab(tab.dataset.sessionTab));
-    tab.addEventListener("keydown", (event) => {
-      const next = event.key === "ArrowDown" ? (index + 1) % sessionTabs.length :
-        event.key === "ArrowUp" ? (index + sessionTabs.length - 1) % sessionTabs.length :
-          event.key === "Home" ? 0 : event.key === "End" ? sessionTabs.length - 1 : -1;
-      if (next < 0) return;
-      event.preventDefault();
-      // Native fragment navigation can move focus away after the key handler.
-      const oldURL = location.href;
-      if (oldURL !== sessionTabs[next].href) history.pushState(null, "", sessionTabs[next].href);
-      dispatchEvent(new HashChangeEvent("hashchange", {oldURL, newURL: location.href}));
-      sessionTabs[next].focus();
-    });
-  });
+  const {sessionTabs, sessionPanels, defaultSessionTab, activateSessionTab} = mountSessionRail(document, window);
   const settingsTabs = [...document.querySelectorAll("[data-settings-tab]")];
   const activateSettingsTab = name => {
     settingsTabs.forEach(tab => {

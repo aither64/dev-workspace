@@ -45,7 +45,8 @@ type ResourceSample struct {
 	ObservedAt   time.Time
 	CPUUsageUsec Measurement
 	MemoryBytes  Measurement
-	PIDs         Measurement
+	PIDs         Measurement // Cgroup tasks, including threads.
+	Processes    Measurement // Unique processes, only for a verified leaf cgroup.
 	IO           IOUsage
 	Scratch      ScratchUsage
 }
@@ -62,10 +63,11 @@ func SampleResources(ctx context.Context, cgroupDir string, scratchRoots [2]stri
 	}
 	if fd, err := openDirectory(cgroupDir); err == nil {
 		defer unix.Close(fd)
-		result.CPUUsageUsec = parseCPU(readCounter(ctx, fd, "cpu.stat"))
+		result.CPUUsageUsec = parseNamedCounter(readCounter(ctx, fd, "cpu.stat"), "usage_usec")
 		result.MemoryBytes = parseScalar(readCounter(ctx, fd, "memory.current"))
 		result.PIDs = parseScalar(readCounter(ctx, fd, "pids.current"))
 		result.IO = parseIO(readCounter(ctx, fd, "io.stat"))
+		result.Processes = sampleProcesses(ctx, fd)
 	}
 	result.Scratch = scanScratch(ctx, scratchRoots, maxScratchEntries, openScratchEntry)
 	return result
@@ -119,7 +121,7 @@ func parseUnsigned(value string) Measurement {
 	return complete(n)
 }
 
-func parseCPU(data *string) Measurement {
+func parseNamedCounter(data *string, name string) Measurement {
 	var measurement Measurement
 	if data == nil {
 		return measurement
@@ -127,7 +129,7 @@ func parseCPU(data *string) Measurement {
 	found := false
 	for line := range strings.SplitSeq(*data, "\n") {
 		fields := strings.Fields(line)
-		if len(fields) == 0 || fields[0] != "usage_usec" {
+		if len(fields) == 0 || fields[0] != name {
 			continue
 		}
 		if found || len(fields) != 2 {
@@ -137,6 +139,29 @@ func parseCPU(data *string) Measurement {
 		found = true
 	}
 	return measurement
+}
+
+func sampleProcesses(ctx context.Context, dir int) Measurement {
+	stat := readCounter(ctx, dir, "cgroup.stat")
+	if stat == nil || !strings.HasSuffix(*stat, "\n") || parseNamedCounter(stat, "nr_descendants") != complete(0) {
+		return Measurement{}
+	}
+	// cgroup.procs lists only this group. Linux can repeat an ID during a
+	// read, so count unique positive PIDs and require a complete line for each.
+	data := readCounter(ctx, dir, "cgroup.procs")
+	if data == nil || !strings.HasSuffix(*data, "\n") {
+		return Measurement{}
+	}
+	seen := make(map[uint64]struct{})
+	for line := range strings.SplitSeq(strings.TrimSuffix(*data, "\n"), "\n") {
+		// Linux pid_t is signed, and zero is not a visible process ID.
+		pid, err := strconv.ParseUint(line, 10, 31)
+		if err != nil || pid == 0 {
+			return Measurement{}
+		}
+		seen[pid] = struct{}{}
+	}
+	return complete(uint64(len(seen)))
 }
 
 func parseIO(data *string) IOUsage {

@@ -307,6 +307,7 @@ type pageData struct {
 	ProtectedPaging              bool
 	ProtectedDirectKey           string
 	ProtectedSend                bool
+	ProtectedResources           bool
 	ConversationScope            string
 	HasConversation              bool
 	CodexAutomaticGoalsSupported bool
@@ -2556,7 +2557,7 @@ func (s *Server) sessionAPI(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if s.creationAPI(w, r, parts) || s.earlyCreationRequest(w, r, parts) {
+	if s.dispatchSnajpagentResources(w, r, parts) || s.creationAPI(w, r, parts) || s.earlyCreationRequest(w, r, parts) {
 		return
 	}
 	if len(parts) == 2 && parts[1] == "pi-runtime-upgrade" {

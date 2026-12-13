@@ -146,8 +146,9 @@ in
               );
               default = null;
               description = ''
-                Optional finite provider, model and effort menu committed into a selectable
-                managed owner. Absence preserves the existing nonselectable launch bytes.
+                Providers, models and reasoning efforts available in new managed sessions.
+                List the gateway first and the optional OpenAI subscription second. Leave unset
+                to keep the launch configuration unchanged and provider switching disabled.
               '';
             };
           };
@@ -169,7 +170,7 @@ in
       }
       {
         assertion = new == null || validSelectionMenu;
-        message = "Snajpagent new.selectionMenu requires a finite gateway-first paired menu.";
+        message = "Snajpagent new.selectionMenu requires new.gatewayTurns, the gateway profile first and at least one model and effort per profile.";
       }
       {
         assertion = owner.uid != null && owner.uid > 0;

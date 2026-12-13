@@ -16,7 +16,9 @@ func TestSampleResources(t *testing.T) {
 	dir := t.TempDir()
 	writeFixture(t, dir, "cpu.stat", "user_usec 30\nusage_usec 42\nsystem_usec 12\n")
 	writeFixture(t, dir, "memory.current", "8192\n")
-	writeFixture(t, dir, "pids.current", "3\n")
+	writeFixture(t, dir, "pids.current", "7\n")
+	writeFixture(t, dir, "cgroup.stat", "nr_descendants 0\nnr_dying_descendants 0\n")
+	writeFixture(t, dir, "cgroup.procs", "13\n23\n")
 	writeFixture(t, dir, "io.stat", "8:0 wios=4 rbytes=2048 wbytes=512 rios=2\n8:16 rbytes=1024 wbytes=0 rios=1 wios=0 dbytes=5\n")
 	roots := [2]string{t.TempDir(), t.TempDir()}
 
@@ -25,7 +27,7 @@ func TestSampleResources(t *testing.T) {
 	if got.ObservedAt.Before(start) || got.ObservedAt.After(time.Now()) || got.ObservedAt.Location() != time.UTC {
 		t.Fatalf("unexpected observation time %v", got.ObservedAt)
 	}
-	if got.CPUUsageUsec != complete(42) || got.MemoryBytes != complete(8192) || got.PIDs != complete(3) {
+	if got.CPUUsageUsec != complete(42) || got.MemoryBytes != complete(8192) || got.PIDs != complete(7) || got.Processes != complete(2) {
 		t.Fatalf("unexpected cgroup counters: %+v", got)
 	}
 	if want := (IOUsage{complete(3072), complete(512), complete(3), complete(4)}); got.IO != want {
@@ -49,9 +51,14 @@ func TestCounterAvailability(t *testing.T) {
 	}
 
 	writeFixture(t, dir, "io.stat", "")
+	writeFixture(t, dir, "cgroup.stat", "nr_descendants 0\n")
+	writeFixture(t, dir, "cgroup.procs", "2\n")
 	got = SampleResources(t.Context(), dir, [2]string{})
 	if want := (IOUsage{complete(0), complete(0), complete(0), complete(0)}); got.IO != want {
 		t.Fatalf("empty io.stat = %+v, want %+v", got.IO, want)
+	}
+	if got.PIDs != (Measurement{}) || got.Processes != complete(1) {
+		t.Fatalf("unavailable task count changed complete process count: %+v", got)
 	}
 
 	writeFixture(t, dir, "io.stat", "8:0 rbytes=18446744073709551615 wbytes=11 rios=1 wios=bad\n8:16 rbytes=1 rios=0\n")
@@ -62,6 +69,55 @@ func TestCounterAvailability(t *testing.T) {
 	}
 	if got.IO != want {
 		t.Fatalf("incomplete io.stat = %+v, want %+v", got.IO, want)
+	}
+}
+
+func TestSampleResourcesProcessAvailability(t *testing.T) {
+	text := func(value string) *string { return &value }
+	leaf := "nr_descendants 0\nnr_dying_descendants 0\n"
+	full := strings.Repeat("1\n", maxCounterBytes/2-1) + "2\n"
+	for _, tc := range []struct {
+		name       string
+		stat, list *string
+		want       Measurement
+	}{
+		{"duplicate and unordered", &leaf, text("23\n2\n23\n1\n2\n"), complete(3)},
+		{"exact list byte limit", &leaf, &full, complete(2)},
+		{"oversized list", &leaf, text(full + "1\n"), Measurement{}},
+		{"missing list", &leaf, nil, Measurement{}},
+		{"empty running list", &leaf, text(""), Measurement{}},
+		{"unterminated final row", &leaf, text("23\n2"), Measurement{}},
+		{"empty row", &leaf, text("23\n\n2\n"), Measurement{}},
+		{"nondecimal PID", &leaf, text("23\n0x10\n"), Measurement{}},
+		{"zero PID", &leaf, text("23\n0\n"), Measurement{}},
+		{"negative PID", &leaf, text("23\n-2\n"), Measurement{}},
+		{"overflow PID", &leaf, text("23\n2147483648\n"), Measurement{}},
+		{"multiple PID fields", &leaf, text("23 2\n"), Measurement{}},
+		{"child cgroup", text("nr_descendants 1\nnr_dying_descendants 0\n"), text("23\n"), Measurement{}},
+		{"missing cgroup.stat", nil, text("23\n"), Measurement{}},
+		{"missing descendant field", text("nr_dying_descendants 0\n"), text("23\n"), Measurement{}},
+		{"duplicate descendant field", text(leaf + "nr_descendants 0\n"), text("23\n"), Measurement{}},
+		{"malformed descendant field", text("nr_descendants wrong\n"), text("23\n"), Measurement{}},
+		{"unterminated cgroup.stat", text("nr_descendants 0"), text("23\n"), Measurement{}},
+		{"oversized cgroup.stat", text(leaf + strings.Repeat("0", maxCounterBytes)), text("23\n"), Measurement{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeFixture(t, dir, "pids.current", "9\n")
+			writeFixture(t, dir, "cpu.stat", "usage_usec 0\n")
+			writeFixture(t, dir, "io.stat", "1:2 rbytes=8 wbytes=0 rios=1 wios=0\n1:3 wbytes=2 rios=2 wios=0\n")
+			if tc.stat != nil {
+				writeFixture(t, dir, "cgroup.stat", *tc.stat)
+			}
+			if tc.list != nil {
+				writeFixture(t, dir, "cgroup.procs", *tc.list)
+			}
+			got := SampleResources(t.Context(), dir, [2]string{})
+			if got.Processes != tc.want || got.PIDs != complete(9) || got.CPUUsageUsec != complete(0) ||
+				got.IO.ReadBytes != (Measurement{Value: 8, State: MeasurementPartial}) || got.MemoryBytes != (Measurement{}) {
+				t.Fatalf("sample = %+v, want processes %+v and independent counters", got, tc.want)
+			}
+		})
 	}
 }
 

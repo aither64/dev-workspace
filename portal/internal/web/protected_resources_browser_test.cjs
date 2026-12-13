@@ -1,0 +1,103 @@
+"use strict";
+
+const assert = require("node:assert/strict");
+const {chromium, expect} = require("@playwright/test");
+const url = process.argv[2];
+
+async function main() {
+  const browser = await chromium.launch({headless: true, channel: "chromium"});
+  try {
+    const page = await browser.newPage({ignoreHTTPSErrors: true});
+    const errors = [];
+    let reads = 0;
+    page.on("pageerror", error => errors.push(error.message));
+    page.on("request", request => {
+      if (!request.url().endsWith("/details?section=resources")) return;
+      assert.match(request.headers()["x-workspace-conversation-scope"], /^[0-9a-f]{64}$/);
+      reads++;
+    });
+    await page.addInitScript(() => {
+      const fetchPage = window.fetch;
+      window.fixtureResources = null;
+      window.fetch = (input, options) => {
+        if (!window.fixtureResources || !String(input).endsWith("/details?section=resources")) return fetchPage(input, options);
+        // Model a cached/late response that arrives despite an abort.
+        return new Promise(resolve => window.fixtureResources.push({options, resolve}));
+      };
+    });
+    await page.goto(url);
+    const conversation = page.getByRole("tab", {name: "Conversation"});
+    const resources = page.getByRole("tab", {name: "Resources"});
+    const refresh = page.getByRole("button", {name: "Refresh", exact: true});
+    const sample = page.locator("#session-resource-sample");
+    const notice = page.locator("#session-resources-status");
+    await expect(page.locator("#transcript .message")).toHaveCount(2);
+    assert.equal(reads, 0, "conversation did not sample");
+    await conversation.focus();
+    await conversation.press("ArrowDown");
+    await expect(resources).toBeFocused();
+    await expect(page).toHaveURL(url + "#resources");
+    await expect(sample).toContainText("9007199254740993");
+    await expect(sample).toContainText("8 (Partial)");
+    assert.equal(reads, 1, "one entry sample");
+    await refresh.click();
+    await expect(sample).toContainText("9007199254740993");
+    assert.equal(reads, 2, "one explicit refresh");
+    await page.goBack();
+    await expect(conversation).toHaveAttribute("aria-selected", "true");
+    await expect(sample).toBeEmpty();
+
+    // Deliver held replies in reverse order across rail and visibility changes.
+    await page.evaluate(() => { window.fixtureResources = []; });
+    const waiting = () => page.evaluate(() => window.fixtureResources.length);
+    const answer = (position, html, status = 200, code) => page.evaluate(({position, html, status, code}) => {
+      const {options, resolve} = window.fixtureResources[position];
+      const scope = new Headers(options.headers).get("X-Workspace-Conversation-Scope");
+      const payload = code ? {code} : {sessionBackend: "snajpagent", conversationScope: scope, resourcesHTML: html};
+      resolve(Response.json(payload, {status}));
+    }, {position, html, status, code});
+    await resources.click();
+    await expect.poll(waiting).toBe(1);
+    await conversation.click();
+    await resources.click();
+    await expect.poll(waiting).toBe(2);
+    await answer(1, "<p>Current sample</p>");
+    await expect(sample).toHaveText("Current sample");
+    await answer(0, "<p>Expired sample</p>");
+    await expect(sample).toHaveText("Current sample");
+
+    await page.evaluate(() => {
+      Object.defineProperty(document, "hidden", {configurable: true, value: true});
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await expect(sample).toBeEmpty();
+    assert.equal(await waiting(), 2, "hidden panel must not read");
+    await page.evaluate(() => {
+      delete document.hidden;
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await expect.poll(waiting).toBe(3);
+    await conversation.click();
+    await resources.click();
+    await expect.poll(waiting).toBe(4);
+    await answer(3, "<p>Recovered sample</p>");
+    await expect(sample).toHaveText("Recovered sample");
+    await answer(2, "", 404, "conversation_scope_retired");
+    await expect(sample).toHaveText("Recovered sample");
+    await expect(notice).toBeHidden();
+
+    await refresh.click();
+    await expect.poll(waiting).toBe(5);
+    await answer(4, "", 404, "conversation_scope_retired");
+    await expect(sample).toBeEmpty();
+    await expect(notice).toHaveText("Resources are unavailable.");
+    await expect(refresh).toBeDisabled();
+    await expect(page.locator("#transcript .message")).toHaveCount(0);
+    assert.deepEqual(errors, []);
+    console.log("Mounted Resources panel verified");
+  } finally {
+    await browser.close();
+  }
+}
+
+main().catch(error => { console.error(error); process.exitCode = 1; });
