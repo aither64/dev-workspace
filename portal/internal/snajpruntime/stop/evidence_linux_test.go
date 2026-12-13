@@ -519,3 +519,43 @@ func TestEvidenceTransferChainKeepsOneCurrentAdmission(t *testing.T) {
 	}
 	f.assertClosed()
 }
+
+func TestReadSettledVerifiedSameOwnerLaterIdle(t *testing.T) {
+	stopped := newFixture(t, "", 1)
+	ctx := t.Context()
+	if _, err := stopped.coordinator.Stop(ctx, stopped.target); err != nil {
+		t.Fatal(err)
+	}
+	saved := stopped.load()
+	evidence := newEvidenceFixture(t)
+	evidence.target = stopped.target
+	evidence.from = saved.FinalIdle
+	evidence.through = boundary(saved.FinalIdle.Sequence + 2)
+	if err := os.Truncate(evidence.journal, int64(evidence.through.End)); err != nil {
+		t.Fatal(err)
+	}
+	evidence.reply(string(mustJSON(t, evidence.response("", evidence.through))), 0)
+	reader := evidence.reader()
+	release, err := stopped.coordinator.Lock(ctx, stopped.target.Execution.Conversation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	got, err := stopped.coordinator.Store.ReadSettledVerified(ctx, stopped.target, func(ctx context.Context, prior Intent) error {
+		if prior != saved {
+			return ErrConflict
+		}
+		return reader.VerifyChain(ctx, prior.Target, prior.FinalIdle, evidence.through)
+	})
+	if err != nil || got.Issuer != stopped.target || got.OperationID != saved.OperationID ||
+		got.FinalIdle != saved.FinalIdle || stopped.load() != saved || len(stopped.mutations) != 1 {
+		t.Fatalf("later idle read changed or lost the settled Stop: %+v, %v", got, err)
+	}
+	req := evidenceRequest{Directory: pathIdentity(t, evidence.directory), Journal: pathIdentity(t, evidence.journal),
+		From: wireEvidenceBound(saved.FinalIdle), Through: wireEvidenceBound(evidence.through)}
+	wire, err := os.ReadFile(evidence.requestLog)
+	if err != nil || !bytes.Equal(wire, mustJSON(t, req)) {
+		t.Fatalf("later idle proof did not use the exact same-owner journal range: %v", err)
+	}
+	evidence.assertClosed()
+}

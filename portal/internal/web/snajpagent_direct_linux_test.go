@@ -26,9 +26,11 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 	"golang.org/x/sys/unix"
 )
@@ -1417,6 +1419,130 @@ func (f *protectedDirectHTTPFixture) directFixture(text string) snajpagentDirect
 		intent.ProtectedDirectRevision = strings.Repeat("d", 64)
 	}
 	return snajpagentDirectFixture{deliveryClaimFixture: deliveryClaimFixture{server: f.server, claim: claim}, intent: intent}
+}
+
+type resumedDirectPeer struct {
+	*snajpagentCompositionPeer
+	previous ownerlaunch.Owner
+}
+
+func (p resumedDirectPeer) ExchangeWorker(ctx context.Context, fresh hostcontroller.HostObservation,
+	ready supervisor.Observation, uid uint32, op supervisor.WorkerOperation, ref supervisor.WorkerRequestRef,
+) (supervisor.WorkerWireReply, error) {
+	reply, err := p.snajpagentCompositionPeer.ExchangeWorker(ctx, fresh, ready, uid, op, ref)
+	if err == nil {
+		reply.Receipt.PreviousOwner = p.previous
+	}
+	return reply, err
+}
+
+func TestSnajpagentProtectedDirectHTTPRecoversAcrossResume(t *testing.T) {
+	app := os.Getenv("SNAG_TEST_RESUME_APP_STORE_PATH")
+	if app == "" {
+		t.Skip("set an existing application store path for the exact Resume descriptor")
+	}
+	originalPeer := newSnajpagentCompositionPeer()
+	originalPeer.launchAppStorePath = app
+	f := newProtectedDirectHTTPFixtureWithPeer(t, true, originalPeer)
+	// Keep the fixture's service definitions. Match its profile and launch
+	// to a real store path so the supervisor can validate the predecessor.
+	profile := filepath.Join(t.TempDir(), "host-profile")
+	if err := os.Symlink(app, profile); err != nil {
+		t.Fatal(err)
+	}
+	profileIdentity, err := readHostProfileIdentity(profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.config.HostProfile, f.config.PackageRoot = profile, app
+	f.server.config.HostProfile, f.server.config.PackageRoot = profile, app
+	f.server.hostProfile = profileIdentity
+	scope := f.directLanding(t)
+	frontier := f.newestFrontier(t, scope)
+	wire := f.directFixture(directHTTPText)
+	f.peer = func(w *initialInputWirePeer) error {
+		proved, err := wire.acceptWebSubmit(w)
+		if err != nil {
+			return err
+		}
+		if err := w.reply(proved.reply(sessionview.Committed, wire.intent.Frontier.Sequence+1, "input_received")); err != nil {
+			return err
+		}
+		return w.closed()
+	}
+	sent := f.post(t, scope, frontier, directHTTPBody(false), nil, nil)
+	if sent.Code != http.StatusAccepted {
+		t.Fatalf("seed Send = %d %s", sent.Code, sent.Body)
+	}
+	awaitInitialInputPeer(t, f.done)
+
+	ctx, custodyScope := t.Context(), f.audience.receipt
+	receipt, raw, err := f.server.readSnajpagentCreationReceipt(custodyScope.Slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	controller := snajpagentContinuityController(custodyScope)
+	binding, err := controller.Bindings.LoadRetained(custodyScope.Slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admission := SnajpagentReceiptAdmission{DeletionHistorySHA256: receipt.DeletionHistorySHA256,
+		ExpectedReceiptID: receipt.ReceiptID, ExpectedReceiptSHA256: planDigest(string(raw))}
+	original, err := OpenSnajpagentReadyLead(ctx, custodyScope, binding,
+		func(ctx context.Context, scope SnajpagentReceiptScope) (SnajpagentReceiptAdmission, error) {
+			if scope != custodyScope {
+				t.Fatal("replacement read a different receipt scope")
+			}
+			return admission, ctx.Err()
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	spec := original.Spec
+	spec.Descriptor.ReplacesRequestID = spec.Descriptor.RequestID
+	spec.Descriptor.RequestID = "9bd4e916-3d4b-46a1-82be-9934eb3c2303"
+	spec.PackageRoot = filepath.Join(spec.InstanceDirectory, "requests", spec.Descriptor.RequestID, "package-root")
+	worker := &spec.Worker
+	worker.PreviousRequestID, worker.ID = worker.ID, "9bd4e916-3d4b-46a1-82be-9934eb3c2304"
+	worker.Action, worker.Name, worker.SessionID = supervisor.WorkerResume, "", original.Owner.SessionID
+	worker.ManagedResume = supervisor.ManagedResumeProjection{
+		Predecessor: supervisor.ManagedResumePredecessor{Host: original.Supervisor, Worker: original.Worker,
+			EnvironmentDigest: planDigest("original environment")},
+		Owner: original.Owner, ReadySHA256: inputdelivery.Digest(original),
+		Cut: fmt.Sprintf("1:2:1:3:1:4:%d:%d:%s:%d:%s", wire.intent.Frontier.Sequence+2,
+			wire.intent.Frontier.End+128, planDigest("sealed after delivery"), original.Input.Sequence, original.Input.RequestID),
+	}
+	peer := resumedDirectPeer{snajpagentCompositionPeer: f.host.snajpagentCompositionPeer, previous: original.Owner}
+	peer.owner.InstanceID, peer.owner.PID = strings.Repeat("d", 32), peer.owner.PID+1
+	controller.Host, controller.Worker = peer, peer
+	controller.Admit = func(ctx context.Context, ref agentbackend.SessionRef, id string) error {
+		if ref != f.audience.handle.Conversation.Session || id != receipt.ReceiptID {
+			return sessionlaunch.ErrConflict
+		}
+		return ctx.Err()
+	}
+	current, err := controller.ResumeManaged(ctx, original,
+		sessionlaunch.ManagedResumeSpec{OperationID: planDigest("resume after delivery"), Spec: spec}, func() error { return nil })
+	if err != nil || current.Owner != peer.owner || current.Input != original.Input {
+		t.Fatalf("replacement custody = %+v, %v", current, err)
+	}
+
+	// Reopen the ordinary protected route on the published successor. Only
+	// supervisor Inspect is needed to recover the old terminal Send.
+	f.server.snajpagentHistory.services.protected.host = peer
+	currentScope := f.directLanding(t)
+	if currentScope == scope || f.grant.audience.handle.Generation != current.Owner.InstanceID {
+		t.Fatal("the mounted route kept the previous writer grant")
+	}
+	f.send.Store(false)
+	pins, connections := f.pins.Load(), f.connects.Load()
+	recovered := f.post(t, currentScope, frontier, directHTTPBody(true), nil, nil)
+	if recovered.Code != http.StatusAccepted || !strings.Contains(recovered.Body.String(), directHTTPBrowserID) ||
+		f.pins.Load() != pins || f.connects.Load() != connections {
+		t.Fatalf("passive recovery = %d %s, pins %d→%d, connections %d→%d",
+			recovered.Code, recovered.Body, pins, f.pins.Load(), connections, f.connects.Load())
+	}
 }
 
 func TestSnajpagentProtectedSelectedDirectHTTPRecovery(t *testing.T) {
