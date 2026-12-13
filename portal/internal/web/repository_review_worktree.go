@@ -153,7 +153,7 @@ func (s *Server) captureWorktreeReview(ctx context.Context, summary *session.Sum
 	if kind == "unstaged" {
 		label = "Index → Working tree"
 	}
-	snapshot := &repositoryReviewSnapshot{Slug: summary.Slug, Scope: scope, Repo: repo,
+	snapshot := &repositoryReviewSnapshot{Slug: summary.Slug, Incarnation: repositoryIncarnation(summary), Scope: scope, Repo: repo,
 		Pair: repository.ReviewPair{Base: capture.SourceHead, Head: capture.SourceHead, BaseLabel: label}, Worktree: &capture}
 	if err := service.putWorktree(snapshot, reservation); err != nil {
 		if errors.Is(err, repository.ErrReviewLimit) {

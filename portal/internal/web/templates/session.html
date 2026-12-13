@@ -10,7 +10,7 @@
   <link rel="stylesheet" href="/static/style.css?v=41">
   <link rel="stylesheet" href="/codex/assets/uploads.css?v=3">
 </head>
-<body class="session-body" data-session="{{.Session.Slug}}" data-session-backend="{{.SessionBackend}}" data-conversation-scope="{{.ConversationScope}}" data-pi-team-scope="{{.PiTeamScope}}" data-pi-workflow="{{.PiWorkflow}}" data-session-observation="{{.Session.ObservationIdentity}}" data-thread-id="{{if .SelectedThreadID}}{{.SelectedThreadID}}{{else}}{{.Session.Codex.ThreadID}}{{end}}" data-root-thread-id="{{.Session.Codex.ThreadID}}" data-conversation-id="{{.ConversationID}}" data-selected-member="{{.SelectedMember}}" data-lifecycle-target-id="{{.LifecycleTargetID}}" data-target-identity-version="2" data-archived="{{.Session.Archived}}" data-interactive="{{.ConversationInteractive}}" data-execution-held="{{.ConversationHeld}}" data-lifecycle="{{.Session.Lifecycle}}" data-pending-lifecycle="{{.PendingLifecycle}}"{{if .ProtectedLead}} data-protected-lead{{end}}{{if .ProtectedPaging}} data-protected-paging="true"{{end}}{{if .ProtectedTurns}} data-protected-turns="true"{{end}}{{if .ProtectedDirectKey}} data-protected-direct-key="{{.ProtectedDirectKey}}"{{end}}>
+<body class="session-body" data-session="{{.Session.Slug}}" data-session-backend="{{.SessionBackend}}" data-conversation-scope="{{.ConversationScope}}" data-pi-team-scope="{{.PiTeamScope}}" data-pi-workflow="{{.PiWorkflow}}" data-session-observation="{{.Session.ObservationIdentity}}" data-thread-id="{{if .SelectedThreadID}}{{.SelectedThreadID}}{{else}}{{.Session.Codex.ThreadID}}{{end}}" data-root-thread-id="{{.Session.Codex.ThreadID}}" data-conversation-id="{{.ConversationID}}" data-selected-member="{{.SelectedMember}}" data-lifecycle-target-id="{{.LifecycleTargetID}}" data-target-identity-version="2" data-archived="{{.Session.Archived}}" data-interactive="{{.ConversationInteractive}}" data-execution-held="{{.ConversationHeld}}" data-lifecycle="{{.Session.Lifecycle}}" data-pending-lifecycle="{{.PendingLifecycle}}"{{if .ProtectedLead}} data-protected-lead{{end}}{{if .ProtectedNavigation}} data-protected-navigation="true"{{end}}{{if .ProtectedPaging}} data-protected-paging="true"{{end}}{{if .ProtectedTurns}} data-protected-turns="true"{{end}}{{if .ProtectedDirectKey}} data-protected-direct-key="{{.ProtectedDirectKey}}"{{end}}>
   {{if .ProtectedLead}}
   <div class="workspace-shell">
     <aside class="workspace-sidebar">
@@ -20,18 +20,19 @@
           <h1>{{.Session.Slug}}</h1>
           {{if .Session.Sensitive}}<span class="badge sensitive">Sensitive</span>{{end}}
         </header>
-        {{if or .ProtectedResources .ProtectedTeam}}
+        {{if or .ProtectedResources .ProtectedTeam .ProtectedNavigation}}
         <nav class="tabs" role="tablist" aria-label="Session sections" aria-orientation="vertical">
           <a id="session-tab-codex" class="tab active" href="#codex" role="tab" aria-selected="true" aria-controls="codex" data-session-tab="codex" title="Conversation"><span class="rail-icon" aria-hidden="true">◇</span><span class="rail-label">Conversation</span></a>
           {{if .ProtectedTeam}}<a id="session-tab-team" class="tab" href="#team" role="tab" aria-selected="false" aria-controls="team" data-session-tab="team" tabindex="-1"><span class="rail-icon" aria-hidden="true">♙</span><span class="rail-label">Team</span></a>{{end}}
           {{if .ProtectedResources}}<a id="session-tab-resources" class="tab" href="#resources" role="tab" aria-selected="false" aria-controls="resources" data-session-tab="resources" title="Resources" tabindex="-1"><span class="rail-icon" aria-hidden="true">▦</span><span class="rail-label">Resources</span></a>{{end}}
+          {{if .ProtectedNavigation}}{{template "session-tab-repositories"}}{{template "session-tab-files"}}{{end}}
         </nav>
         {{end}}
       </div>
     </aside>
     <main class="page session-page">
-      {{if or .ProtectedResources .ProtectedTeam}}<div class="session-tabs">{{end}}
-      <section id="codex" class="tab-panel chat-panel active"{{if or .ProtectedResources .ProtectedTeam}} role="tabpanel" aria-labelledby="session-tab-codex"{{end}}>
+      {{if or .ProtectedResources .ProtectedTeam .ProtectedNavigation}}<div class="session-tabs">{{end}}
+      <section id="codex" class="tab-panel chat-panel active"{{if or .ProtectedResources .ProtectedTeam .ProtectedNavigation}} role="tabpanel" aria-labelledby="session-tab-codex"{{end}}>
         <div class="chat-heading"><h2>Conversation</h2>
           {{if .GoalReadSupported}}<button id="goal-strip" type="button" class="quiet" data-goal-write="{{.GoalWriteSupported}}" data-goal-field="{{.ProtectedGoalField}}" data-goal-accounting="{{.ProtectedGoalAccounting}}" aria-haspopup="dialog" aria-controls="goal-dialog" hidden>Goals</button>{{end}}
           {{if and .GoalReadSupported .GoalWriteSupported (not .ProtectedSend)}}<button id="goal-set" type="button" class="quiet" aria-haspopup="dialog" aria-controls="goal-dialog" hidden disabled>Set goal</button>{{end}}
@@ -86,7 +87,11 @@
         </section>
       </section>
       {{end}}
-      {{if or .ProtectedResources .ProtectedTeam}}</div>{{end}}
+      {{if .ProtectedNavigation}}
+      <section id="repositories" class="tab-panel" role="tabpanel" aria-labelledby="session-tab-repositories"></section>
+      {{template "session-files-panel" .}}
+      {{end}}
+      {{if or .ProtectedResources .ProtectedTeam .ProtectedNavigation}}</div>{{end}}
     </main>
   </div>
   {{else}}
@@ -102,13 +107,13 @@
         {{if .HasConversation}}<a id="session-tab-codex" class="tab active" href="#codex" role="tab" aria-selected="true" aria-controls="codex" data-session-tab="codex" title="{{if eq .SessionBackend "pi"}}Pi{{else}}Codex{{end}}" aria-label="{{if eq .SessionBackend "pi"}}Pi{{else}}Codex{{end}}"><span class="rail-icon" aria-hidden="true">◇<span id="codex-waiting-indicator" class="codex-waiting-indicator" hidden></span></span><span class="rail-label">{{if eq .SessionBackend "pi"}}Pi{{else}}Codex{{end}}</span></a>{{end}}
         <a id="session-tab-handoff" class="tab {{if not .HasConversation}}active{{end}}" href="#handoff" role="tab" aria-selected="{{if .HasConversation}}false{{else}}true{{end}}" aria-controls="handoff" data-session-tab="handoff" title="Handoff" aria-label="Handoff"><span class="rail-icon" aria-hidden="true">↗</span><span class="rail-label">Handoff</span></a>
         {{if .HasConversation}}<a id="session-tab-team" class="tab" href="#team" role="tab" aria-selected="false" aria-controls="team" data-session-tab="team" data-team-count-known="{{.TeamCount.Known}}" data-team-count-value="{{.TeamCount.Value}}" data-team-count-observed-at="{{.TeamCount.ObservedAt}}" title="Team ({{.TeamCount.Display}})" aria-label="Team ({{.TeamCount.Display}})"><span class="rail-icon" aria-hidden="true">♙</span><span class="rail-label">Team ({{.TeamCount.Display}})</span></a>{{end}}
-        <a id="session-tab-repositories" class="tab" href="#repositories" role="tab" aria-selected="false" aria-controls="repositories" data-session-tab="repositories" title="Repositories" aria-label="Repositories"><span class="rail-icon" aria-hidden="true">⌘</span><span class="rail-label">Repositories</span></a>
+        {{template "session-tab-repositories"}}
         <a id="session-tab-resources" class="tab" href="#resources" role="tab" aria-selected="false" aria-controls="resources" data-session-tab="resources" title="Resources" aria-label="Resources. {{.ClusterCount.Description "Clusters"}}. Held machines: count unavailable. {{.ServiceCount.Description "Services"}}"><span class="rail-icon" aria-hidden="true">▦</span><span class="rail-label">Resources</span><span class="resource-counts">
           <span data-resource-count="clusters" data-count-known="{{.ClusterCount.Known}}" data-count-value="{{.ClusterCount.Value}}" data-count-stale="{{.ClusterCount.Stale}}" data-count-observed-at="{{.ClusterCount.ObservedAt}}" title="{{.ClusterCount.Description "Clusters"}}" aria-label="{{.ClusterCount.Description "Clusters"}}"{{if .ClusterCount.Hidden}} hidden{{end}}><span aria-hidden="true">▦ </span><span data-count-text>{{.ClusterCount.Display}}</span></span>
           <span data-resource-count="reservations" title="Held machines: count unavailable" aria-label="Held machines: count unavailable"><span aria-hidden="true">▣ </span><span data-count-text>?</span></span>
           <span data-resource-count="services" data-count-known="{{.ServiceCount.Known}}" data-count-value="{{.ServiceCount.Value}}" data-count-observed-at="{{.ServiceCount.ObservedAt}}" title="{{.ServiceCount.Description "Services"}}" aria-label="{{.ServiceCount.Description "Services"}}"{{if .ServiceCount.Hidden}} hidden{{end}}><span aria-hidden="true">◉ </span><span data-count-text>{{.ServiceCount.Display}}</span></span>
         </span></a>
-        <a id="session-tab-files" class="tab" href="#files" role="tab" aria-selected="false" aria-controls="files" data-session-tab="files" title="Files" aria-label="Files"><span class="rail-icon" aria-hidden="true">▤</span><span class="rail-label">Files</span></a>
+        {{template "session-tab-files"}}
         <a id="session-tab-settings" class="tab" href="#settings" role="tab" aria-selected="false" aria-controls="settings" data-session-tab="settings" title="Settings" aria-label="Settings"><span class="rail-icon" aria-hidden="true">⚙</span><span class="rail-label">Settings</span></a>
       </nav>
     {{end}}
@@ -345,25 +350,7 @@
         {{template "repositories" .}}
       </section>
 
-      <section id="files" class="tab-panel files-panel" role="tabpanel" aria-labelledby="session-tab-files">
-        <div class="section-heading"><h2>Files</h2><button id="files-refresh" type="button" class="quiet">Refresh</button></div>
-        <p id="files-status" class="notice" role="status" hidden></p>
-        <div class="files-layout">
-          <nav id="session-files" class="artifact-list" aria-label="Session files"></nav>
-          <section class="files-view" aria-labelledby="files-title">
-            <header class="files-heading">
-              <h3 id="files-title">Select a file</h3>
-              <div class="source-file-actions">
-                <button id="files-mode" type="button" class="quiet icon-button" title="Show preview" aria-label="Show preview" hidden>◉</button>
-                <button id="files-copy" type="button" class="quiet icon-button" title="Copy content" aria-label="Copy content" disabled>⧉</button>
-                <a id="files-download" class="button-link icon-button" title="Download file" aria-label="Download file" download hidden>↓</a>
-              </div>
-            </header>
-            <p id="files-content-status" class="notice" role="status" hidden></p>
-            <div id="files-content" class="file-content"></div>
-          </section>
-        </div>
-      </section>
+      {{template "session-files-panel" .}}
     </section>
     {{end}}
   </main>
@@ -632,3 +619,33 @@
 {{end}}
 
 {{define "session-fork-open"}}<button id="fork-open" type="button" class="quiet" title="Fork session" aria-label="Fork session"><span class="rail-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="7" cy="5" r="2.5"/><circle cx="17" cy="5" r="2.5"/><circle cx="7" cy="19" r="2.5"/><path d="M7 7.5v9M17 7.5v1A4.5 4.5 0 0 1 12.5 13H7"/></svg></span><span class="rail-label">Fork session</span></button>{{end}}
+
+{{define "session-files-panel"}}
+      <section id="files" class="tab-panel files-panel" role="tabpanel" aria-labelledby="session-tab-files">
+        <div class="section-heading"><h2>Files</h2><button id="files-refresh" type="button" class="quiet">Refresh</button></div>
+        <p id="files-status" class="notice" role="status" hidden></p>
+        <div class="files-layout">
+          <nav id="session-files" class="artifact-list" aria-label="Session files"></nav>
+          <section class="files-view" aria-labelledby="files-title">
+            <header class="files-heading">
+              <h3 id="files-title">Select a file</h3>
+              <div class="source-file-actions">
+                <button id="files-mode" type="button" class="quiet icon-button" title="Show preview" aria-label="Show preview" hidden>◉</button>
+                <button id="files-copy" type="button" class="quiet icon-button" title="Copy content" aria-label="Copy content" disabled>⧉</button>
+                <a id="files-download" class="button-link icon-button" title="Download file" aria-label="Download file" download hidden>↓</a>
+              </div>
+            </header>
+            <p id="files-content-status" class="notice" role="status" hidden></p>
+            <div id="files-content" class="file-content"></div>
+          </section>
+        </div>
+      </section>
+{{end}}
+
+{{define "session-tab-repositories"}}
+        <a id="session-tab-repositories" class="tab" href="#repositories" role="tab" aria-selected="false" aria-controls="repositories" data-session-tab="repositories" title="Repositories" aria-label="Repositories"><span class="rail-icon" aria-hidden="true">⌘</span><span class="rail-label">Repositories</span></a>
+{{end}}
+
+{{define "session-tab-files"}}
+        <a id="session-tab-files" class="tab" href="#files" role="tab" aria-selected="false" aria-controls="files" data-session-tab="files" title="Files" aria-label="Files"><span class="rail-icon" aria-hidden="true">▤</span><span class="rail-label">Files</span></a>
+{{end}}

@@ -1015,7 +1015,7 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 	w.Header().Set("Cache-Control", "no-store")
 	transport := snajpagentHistoryRequestTransport(w, req)
 	if !s.snajpagentHistoryIngress(req) || req.URL.EscapedPath() != "/"+slug+"/" ||
-		req.URL.RawQuery != "" || req.URL.ForceQuery || transport == nil {
+		req.URL.RawQuery != "" && !validSnajpagentNavigationQuery(req.URL.RawQuery) || req.URL.ForceQuery || transport == nil {
 		http.NotFound(w, req)
 		return true
 	}
@@ -1068,6 +1068,10 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 		ref := grant.audience.handle.Conversation
 		directKey = planDigest("snajpagent-direct-v1\x00" + ref.Session.Incarnation + ref.Incarnation + grant.audience.receiptSHA256)
 	}
+	summary, trackingErr := readySnajpagentNavigationTracking(lead)
+	if trackingErr != nil {
+		summary = &session.Summary{Manifest: session.Manifest{Slug: slug, Sensitive: lead.audience.sensitive}}
+	}
 	managedGoals := lead.custody.Spec.Worker.GoalPolicyV1
 	installed := s.config.SnajpagentNew
 	operator := managedGoals && s.verifySnajpagentGoalOperator(ctx) == nil
@@ -1079,7 +1083,7 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 			ref.Incarnation + lead.audience.handle.Generation + lead.audience.receiptSHA256)
 	}
 	data := pageData{
-		ProtectedLead: true, ProtectedPaging: s.snajpagentProtectedPaging(), ProtectedDirectKey: directKey,
+		ProtectedLead: true, ProtectedNavigation: trackingErr == nil, ProtectedPaging: s.snajpagentProtectedPaging(), ProtectedDirectKey: directKey,
 		ProtectedTurns:            s.snajpagentProtectedPaging() && runtime.services.protected.turns,
 		ProtectedStop:             s.snajpagentSelectedStop(),
 		ProtectedSend:             directKey != "" && runtime.services.protected.admitSend != nil,
@@ -1095,7 +1099,7 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 		ForkAvailable:             runtime.services.protected.admitForkTransfer != nil,
 		ForkInheritsSettings:      runtime.services.protected.admitForkTransfer != nil,
 		MaxMessageBytes:           session.MaxMessageBytes, SessionBackend: string(snajpagentNewBackend), ConversationScope: grant.scope,
-		Session:      &session.Summary{Manifest: session.Manifest{Slug: slug, Sensitive: lead.audience.sensitive}},
+		Session:      summary,
 		CreationDate: time.Now().Format(time.DateOnly),
 	}
 	s.setSnajpagentTeamPage(ctx, req, &data, lead)
@@ -1146,7 +1150,7 @@ func (s *Server) snajpagentArchivedHistoryLanding(w http.ResponseWriter, req *ht
 	defer transport.abortUnfinished()
 	summary := archived.tracking
 	s.render(transport, "session", pageData{
-		ProtectedLead: true, ProtectedPaging: true,
+		ProtectedLead: true, ProtectedNavigation: true, ProtectedPaging: true,
 		MaxMessageBytes: session.MaxMessageBytes, SessionBackend: string(snajpagentNewBackend), ConversationScope: grant.scope,
 		Session: &summary,
 	})
@@ -1156,7 +1160,7 @@ func (s *Server) snajpagentArchivedHistoryLanding(w http.ResponseWriter, req *ht
 
 // Dashboard reads share discovery with the ordinary list and only keep
 // request-local custody. They never install a grant or start a helper.
-func (s *Server) withSnajpagentWorkLinks(w http.ResponseWriter, req *http.Request, publish func(http.ResponseWriter, []string)) {
+func (s *Server) withSnajpagentWorkLinks(w http.ResponseWriter, req *http.Request, archived bool, publish func(http.ResponseWriter, []string)) {
 	runtime := s.snajpagentHistoryIssuer()
 	if runtime == nil || !s.snajpagentHistoryIngress(req) {
 		publish(w, nil)
@@ -1167,7 +1171,7 @@ func (s *Server) withSnajpagentWorkLinks(w http.ResponseWriter, req *http.Reques
 		publish(w, nil)
 		return
 	}
-	slugs := session.DiscoverSnajpagentWork(s.config.Workspace)
+	slugs := session.DiscoverSnajpagentNavigation(s.config.Workspace, archived)
 	if len(slugs) == 0 || s.config.TransitionLock == "" {
 		publish(w, nil)
 		return
@@ -1179,10 +1183,15 @@ func (s *Server) withSnajpagentWorkLinks(w http.ResponseWriter, req *http.Reques
 		publish(w, nil)
 		return
 	}
-	var admitted []*snajpagentHistoryLead
+	type candidate struct {
+		slug    string
+		recheck func(context.Context) error
+		release func()
+	}
+	var admitted []candidate
 	release := func() {
-		for _, lead := range admitted {
-			lead.release()
+		for _, item := range admitted {
+			item.release()
 		}
 		admitted = nil
 		if unlock != nil {
@@ -1201,7 +1210,10 @@ func (s *Server) withSnajpagentWorkLinks(w http.ResponseWriter, req *http.Reques
 	deadline, _ := ctx.Deadline()
 	candidates, stopCandidates := context.WithDeadline(ctx, deadline.Add(-100*time.Millisecond))
 	defer stopCandidates()
-	if s.checkSnajpagentHistoryAuthority(candidates, transition, true) != nil {
+	checkAuthority := func(ctx context.Context) error {
+		return s.checkSnajpagentHistoryAuthority(ctx, transition, !archived)
+	}
+	if checkAuthority(candidates) != nil {
 		withhold()
 		return
 	}
@@ -1214,27 +1226,42 @@ func (s *Server) withSnajpagentWorkLinks(w http.ResponseWriter, req *http.Reques
 		if err != nil {
 			continue
 		}
+		if archived {
+			cold, err := s.openSnajpagentArchivedHistoryLocked(candidates, scope, lock, checkAuthority)
+			if err == nil {
+				admitted = append(admitted, candidate{slug, cold.recheck, cold.release})
+			}
+			continue
+		}
 		lead, err := s.openProtectedHistoryLeadLocked(candidates, scope, lock, nil)
 		if err == nil {
-			admitted = append(admitted, lead)
+			admitted = append(admitted, candidate{slug, func(ctx context.Context) error {
+				current, err := lead.reopen(ctx, scope)
+				if err != nil || !reflect.DeepEqual(current, lead.custody) {
+					return sessionlaunch.ErrHeld
+				}
+				return nil
+			}, lead.release})
 		}
 	}
 	stopCandidates()
 	rechecks, stopRechecks := context.WithDeadline(ctx, deadline.Add(-40*time.Millisecond))
 	defer stopRechecks()
 	var links []string
-	for _, lead := range admitted {
+	for _, item := range admitted {
 		if rechecks.Err() != nil {
 			break
 		}
-		scope := lead.audience.receipt
-		current, err := lead.reopen(rechecks, scope)
-		if err == nil && reflect.DeepEqual(current, lead.custody) {
-			links = append(links, scope.Slug)
+		if item.recheck(rechecks) == nil {
+			links = append(links, item.slug)
 		}
 	}
-	if len(links) == 0 || s.checkSnajpagentHistoryAuthority(ctx, transition, true) != nil ||
-		transport.boundWrite(req.Context()) != nil {
+	writeContext := req.Context()
+	if archived {
+		writeContext = ctx
+	}
+	if len(links) == 0 || checkAuthority(ctx) != nil ||
+		transport.boundWrite(writeContext) != nil {
 		withhold()
 		return
 	}
@@ -1455,6 +1482,7 @@ type snajpagentHistoryTransport struct {
 	single           bool
 	status           int
 	wrote            bool
+	started          bool
 	finished         bool
 }
 
@@ -1499,6 +1527,7 @@ func (w *snajpagentHistoryTransport) checkWrite() {
 func (w *snajpagentHistoryTransport) WriteHeader(status int) {
 	w.checkWrite()
 	if !w.single {
+		w.startPublication()
 		w.ResponseWriter.WriteHeader(status)
 		return
 	}
@@ -1529,6 +1558,8 @@ func (w *snajpagentHistoryTransport) Write(data []byte) (int, error) {
 		// the newline, in one Write. Forward its bytes without a second copy.
 		header.Set("Content-Length", strconv.Itoa(len(data)))
 		w.ResponseWriter.WriteHeader(w.status)
+	} else {
+		w.startPublication()
 	}
 	n, err := w.ResponseWriter.Write(data)
 	if err != nil || n != len(data) || w.deadline.ctx.Err() != nil {
@@ -1541,7 +1572,7 @@ func (w *snajpagentHistoryTransport) Write(data []byte) (int, error) {
 // Finish the admitted result through both HTTP/1 buffers before releasing
 // its authorities. A local flush does not prove client receipt.
 func (w *snajpagentHistoryTransport) finish() {
-	if !w.wrote || w.finished || w.deadline == nil || w.deadline.ctx.Err() != nil {
+	if !w.wrote && !w.started || w.finished || w.deadline == nil || w.deadline.ctx.Err() != nil {
 		w.abort()
 	}
 	w.checkAdditionalPublication()
@@ -1549,6 +1580,13 @@ func (w *snajpagentHistoryTransport) finish() {
 		w.abort()
 	}
 	w.finished = true
+}
+
+func (w *snajpagentHistoryTransport) startPublication() {
+	if w.checkPublication != nil && !w.started {
+		w.checkAdditionalPublication()
+		w.started = true
+	}
 }
 
 func (w *snajpagentHistoryTransport) checkAdditionalPublication() {
@@ -1695,17 +1733,28 @@ func (s *Server) openProtectedHistoryLead(ctx context.Context, scope SnajpagentR
 
 // The caller owns transition SH. A nil check is used only when Work owns
 // common admission for the whole batch. This function takes the runtime lock.
-func (s *Server) openProtectedHistoryLeadLocked(ctx context.Context, scope SnajpagentReceiptScope, lock *session.RuntimeLock, check func(context.Context) error) (result *snajpagentHistoryLead, err error) {
-	var lockFile *os.File
+func (s *Server) openProtectedHistoryLeadLocked(ctx context.Context, scope SnajpagentReceiptScope, lock *session.RuntimeLock, check func(context.Context) error) (*snajpagentHistoryLead, error) {
+	file, err := lock.DuplicateForChild()
+	if err != nil {
+		_ = lock.Close()
+		return nil, sessionlaunch.ErrHeld
+	}
+	return s.openProtectedHistoryLeadFD(ctx, scope, file, check, func() {
+		_ = file.Close()
+		_ = lock.Close()
+	})
+}
+
+// The command path borrows the runtime descriptor from its Ruby parent.
+func (s *Server) openProtectedHistoryLeadFD(ctx context.Context, scope SnajpagentReceiptScope,
+	lockFile *os.File, check func(context.Context) error, release func(),
+) (result *snajpagentHistoryLead, err error) {
 	var unlockTeam func()
 	closeRuntime := func() {
 		if unlockTeam != nil {
 			unlockTeam()
 		}
-		if lockFile != nil {
-			_ = lockFile.Close()
-		}
-		_ = lock.Close()
+		release()
 	}
 	defer func() {
 		if result == nil {
@@ -1713,10 +1762,6 @@ func (s *Server) openProtectedHistoryLeadLocked(ctx context.Context, scope Snajp
 		}
 	}()
 	if !scope.valid() || ctx.Err() != nil {
-		return nil, sessionlaunch.ErrHeld
-	}
-	lockFile, err = lock.DuplicateForChild()
-	if err != nil {
 		return nil, sessionlaunch.ErrHeld
 	}
 	currentLock := filepath.Join(s.config.AuthorityDir, scope.Slug+".lock")

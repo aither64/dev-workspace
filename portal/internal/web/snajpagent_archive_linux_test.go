@@ -641,9 +641,27 @@ func TestSnajpagentArchivedHistoryJoinsTerminalStoppedProof(t *testing.T) {
 		t.Fatal("archived landing did not install a read-only stopped grant")
 	}
 
+	archiveLinks := f.mountedRequest(t, "/api/index-status?archive=1", "", nil)
+	var links struct {
+		Slugs []string `json:"protectedArchiveLinks"`
+	}
+	if archiveLinks.Code != http.StatusOK || json.Unmarshal(archiveLinks.Body.Bytes(), &links) != nil ||
+		len(links.Slugs) != 1 || links.Slugs[0] != scope.Slug {
+		t.Fatalf("admitted Archive link = %d %s", archiveLinks.Code, archiveLinks.Body)
+	}
+	for _, path := range []string{"/", "/api/index-status", "/api/index-status?progress=1"} {
+		response := f.mountedRequest(t, path, "", nil)
+		if strings.Contains(response.Body.String(), scope.Slug) {
+			t.Fatalf("ordinary refresh %s exposed archived tracking", path)
+		}
+	}
 	data = bytes.Replace(data, []byte(`"phase":"archived"`), []byte(`"phase":"prepared"`), 1)
 	if err := os.WriteFile(filepath.Join(recovery, "lifecycle.json"), data, 0o600); err != nil {
 		t.Fatal(err)
+	}
+	archiveLinks = f.mountedRequest(t, "/api/index-status?archive=1", "", nil)
+	if archiveLinks.Code != http.StatusOK || strings.Contains(archiveLinks.Body.String(), scope.Slug) {
+		t.Fatalf("unproved Archive link remained visible: %d %s", archiveLinks.Code, archiveLinks.Body)
 	}
 	denied := f.mountedRequest(t, "/"+scope.Slug+"/", "", nil)
 	if denied.Code != http.StatusConflict {

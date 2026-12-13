@@ -3805,7 +3805,7 @@ module DevSession
       validate_part!(project, 'project')
       validate_part!(name, 'worktree name') if name
 
-      with_worktree_session_lock(slug, wait_for_readers: true) do |pi|
+      with_worktree_session_lock(slug, wait_for_readers: true) do |pi, managed|
         branch ||= slug
         validate_git_branch!(branch)
         name ||= project
@@ -3816,10 +3816,10 @@ module DevSession
           raise Error, 'worktree name "workspace" is reserved for the workspace repository'
         end
 
-        if !pi && slug_state_exists?(slug)
+        if !pi && !managed && slug_state_exists?(slug)
           require_ordinary_manifest_ready!(slug, load_portal_manifest(portal_file(slug), required: true))
         end
-        ensure_tracking_files(slug) unless pi
+        ensure_tracking_files(slug) unless pi || managed
 
         repo = repository_common_dir(project)
 
@@ -3828,9 +3828,9 @@ module DevSession
         default_branch = origin_head(repo)
         requested_base = base
         path = File.join(worktrees_dir(slug), name)
-        ensure_worktree_group!(slug, create: true)
+        ensure_worktree_group!(slug, create: !managed)
 
-        manifest = ensure_portal_manifest(slug, tracking_only: true)
+        manifest = managed ? managed.fetch(:manifest) : ensure_portal_manifest(slug, tracking_only: true)
         registered = manifest.fetch('repositories', []).find do |item|
           item.is_a?(Hash) && item['name'] == name
         end
@@ -3885,7 +3885,8 @@ module DevSession
               github:,
               branch:,
               base_sha:,
-              default_branch:
+              default_branch:,
+              managed:
             )
           end
         else
@@ -3896,9 +3897,11 @@ module DevSession
             github:,
             branch:,
             base_sha:,
-            default_branch:
+            default_branch:,
+            managed:
           ) unless registered
 
+          verify_snajpagent_worktree!(slug, managed) if managed
           if branch_exists?(repo, branch)
             @command_runner.run(['git', "--git-dir=#{repo}", 'worktree', 'add', *('workspace' == project ? ['--no-checkout'] : []), path, branch])
           else
@@ -3919,7 +3922,7 @@ module DevSession
         if project == 'workspace'
           WorkspaceSourceCheckout.configure(path, ->(argv, **options) { @command_runner.capture(argv, **options) }, initialize_index: fresh_checkout)
         end
-        sync_worktree_repositories(slug, pi:)
+        sync_worktree_repositories(slug, pi:, managed:)
         @out.puts path
       end
     end
@@ -3928,7 +3931,13 @@ module DevSession
       slug = lookup_slug(input, as_is:)
       validate_part!(name, 'worktree name')
       raise Error, '--base and --head must be supplied together' if base.nil? != head.nil?
-      with_worktree_session_lock(slug) do
+      with_worktree_session_lock(slug) do |_pi, managed|
+        if managed
+          options = ['--name', name]
+          options += ['--base', base, '--head', head] if base
+          @out.puts snajpagent_worktree_command(slug, 'capture-comparison', options)
+          next
+        end
         raise Error, 'workspace-portal is required to capture a comparison' unless @portal_command && !@portal_command.empty?
 
         command = [*@portal_command, 'capture-comparison', '--workspace', workspace,
@@ -3943,20 +3952,25 @@ module DevSession
       slug = lookup_slug(input, as_is:)
       validate_part!(name, 'worktree name')
       raise Error, '--base and --clear cannot be combined' if base && clear
-      operation = lambda do
-        raise Error, 'workspace-portal is required to select a review base' unless @portal_command && !@portal_command.empty?
+      operation = lambda do |managed|
+        options = ['--name', name]
+        options += ['--base', base] if base
+        options << '--clear' if clear
+        stdout = if managed
+                   snajpagent_worktree_command(slug, 'review-base', options)
+                 else
+                   raise Error, 'workspace-portal is required to select a review base' unless @portal_command && !@portal_command.empty?
 
-        command = [*@portal_command, 'review-base', '--workspace', workspace,
-                   '--user-state-root', @workspace_state_root, '--slug', slug, '--name', name]
-        command += ['--base', base] if base
-        command << '--clear' if clear
-        stdout, _stderr, _status = @command_runner.capture(command)
+                   command = [*@portal_command, 'review-base', '--workspace', workspace,
+                              '--user-state-root', @workspace_state_root, '--slug', slug, *options]
+                   @command_runner.capture(command).first
+                 end
         @out.puts(json ? stdout : JSON.parse(stdout).fetch('base').then { |value| value.empty? ? 'automatic' : value })
       end
-      if base || clear
-        with_worktree_session_lock(slug) { operation.call }
+      if base || clear || snajpagent_worktree_selected?(slug)
+        with_worktree_session_lock(slug) { |_pi, managed| operation.call(managed) }
       else
-        operation.call
+        operation.call(nil)
       end
     end
 
@@ -3964,7 +3978,7 @@ module DevSession
       slug = lookup_slug(input, as_is:)
       validate_part!(name, 'worktree name')
 
-      with_worktree_session_lock(slug) do |pi|
+      with_worktree_session_lock(slug) do |pi, managed|
         path = File.join(worktrees_dir(slug), name)
         raise Error, "worktree not found: #{path}" unless File.directory?(path)
 
@@ -3976,9 +3990,10 @@ module DevSession
           raise Error, "worktree has uncommitted changes: #{path}"
         end
 
-        record_portal_repository_head(slug, name, path, common_dir)
+        record_portal_repository_head(slug, name, path, common_dir, managed:)
+        verify_snajpagent_worktree!(slug, managed) if managed
         remove_worktree_path(slug, entry, common_dir:, force:)
-        sync_worktree_repositories(slug, pi:)
+        sync_worktree_repositories(slug, pi:, managed:)
       end
     end
 
@@ -3995,14 +4010,82 @@ module DevSession
       raise Error, e.message
     end
 
+    def snajpagent_worktree_selected?(slug)
+      binding = WorkspaceSessionBackends.retained_binding(@workspace_state_root, workspace, slug)
+      return true if binding && binding['backend'] == 'snajpagent'
+
+      [portal_file(slug), File.join(archive_dir(slug), PORTAL_MANIFEST)].any? do |path|
+        load_portal_manifest(path, required: false, expected_slug: slug, passive_snajpagent: true)&.fetch('schema') == 8
+      end
+    rescue WorkspaceSessionBackends::Error => e
+      raise Error, e.message
+    end
+
     def with_worktree_session_lock(slug, wait_for_readers: false)
+      if snajpagent_worktree_selected?(slug)
+        unless @authority_dir && @communication_invocation
+          raise Error, 'managed session worktree admission is unavailable'
+        end
+        path = session_lock_file(slug)
+        raise Error, 'managed session worktree admission is unavailable' unless File.file?(path)
+
+        with_host_lock(path, "development session lock for #{slug}", wait_for_readers:,
+          busy_message: "another dev-session command is changing #{slug}") do |file|
+          previous = @held_slug_lock
+          @held_slug_lock = { slug:, path:, file:, mode: File::LOCK_EX }
+          managed = { contents: read_bounded_file(portal_file(slug), 'portal manifest', max_size: PORTAL_MANIFEST_MAX_SIZE),
+                      manifest: load_portal_manifest(portal_file(slug), required: true, passive_snajpagent: true) }
+          verify_snajpagent_worktree!(slug, managed)
+          yield false, managed
+        ensure
+          @held_slug_lock = previous
+        end
+        return
+      end
       with_ready_session_lock(slug, wait_for_readers:) do |pi|
         unless pi
           select_tmux_for_slug!(slug)
           reject_conflicting_lifecycle_journal!(slug)
         end
-        yield pi
+        yield pi, nil
       end
+    end
+
+    def verify_snajpagent_worktree!(slug, managed)
+      unless managed.fetch(:manifest).fetch('schema') == 8 && snajpagent_worktree_command(slug, 'check', []) == "ready\n" &&
+             read_bounded_file(portal_file(slug), 'portal manifest', max_size: PORTAL_MANIFEST_MAX_SIZE) == managed.fetch(:contents)
+        raise Error, 'managed session worktree admission is unavailable'
+      end
+    end
+
+    def snajpagent_worktree_command(slug, action, options)
+      invocation = @communication_invocation
+      runtime = @held_slug_lock
+      name, registry = @env.values_at('DEV_WORKSPACE_NAME', 'DEV_WORKSPACES_CONFIG')
+      unless invocation && runtime&.values_at(:slug, :mode) == [slug, File::LOCK_EX] &&
+             name && registry && @authority_dir
+        raise Error, 'managed session worktree admission is unavailable'
+      end
+      invocation.arguments
+      file = runtime.fetch(:file)
+      command = [File.join(invocation.package, 'bin/workspace-portal'), 'snajpagent-runtime', 'worktree', action,
+                 '--workspace', workspace, '--workspace-name', name, '--registry', registry,
+                 '--state-root', @workspace_state_root, '--package-root', invocation.package,
+                 '--host-profile', invocation.profile, '--transition-lock', invocation.path,
+                 '--authority-dir', @authority_dir, '--slug', slug,
+                 '--transition-fd', invocation.file.fileno.to_s, '--runtime-fd', file.fileno.to_s, '--', *options]
+      @command_runner.capture(command, pass_fds: [invocation.file, file]).first
+    end
+
+    def write_worktree_portal_manifest(slug, manifest, managed)
+      unless managed
+        write_portal_manifest(slug, manifest)
+        return
+      end
+      verify_snajpagent_worktree!(slug, managed)
+      write_portal_manifest(slug, manifest, expected_contents: managed.fetch(:contents), snajpagent_new: true,
+                            repositories_only: true)
+      managed[:contents] = read_bounded_file(portal_file(slug), 'portal manifest', max_size: PORTAL_MANIFEST_MAX_SIZE)
     end
 
     # Local mutations share strict ready-Pi admission without selecting a Codex
@@ -4056,8 +4139,12 @@ module DevSession
       raise Error, e.message
     end
 
-    def sync_worktree_repositories(slug, pi:)
-      pi ? sync_portal_repositories(slug, worktree_entries(slug)) : sync_slug(slug, require_session: false)
+    def sync_worktree_repositories(slug, pi:, managed: nil)
+      if pi || managed
+        sync_portal_repositories(slug, worktree_entries(slug), managed:)
+      else
+        sync_slug(slug, require_session: false)
+      end
     end
 
     def build_slug(input, as_is:)
@@ -6558,11 +6645,14 @@ module DevSession
       raise Error, "cannot read #{label}: #{e.message}"
     end
 
-    def write_portal_manifest(slug, manifest, expected_contents: nil, snajpagent_new: false)
+    def write_portal_manifest(slug, manifest, expected_contents: nil, snajpagent_new: false, repositories_only: false)
       path = portal_file(slug)
       validate_work_directory!(slug)
       validate_portal_manifest!(manifest, slug, path, passive_snajpagent: snajpagent_new)
-      data = YAML.dump(manifest)
+      # The strict reader can normalize legacy artifact labels. A repository
+      # update must carry the other original schema-8 values through unchanged.
+      output = repositories_only ? YAML.safe_load(expected_contents).merge('repositories' => manifest.fetch('repositories')) : manifest
+      data = YAML.dump(output)
       if data.bytesize > PORTAL_MANIFEST_MAX_SIZE
         raise Error, "portal manifest exceeds #{PORTAL_MANIFEST_MAX_SIZE / (1024 * 1024)} MiB: #{path}"
       end
@@ -7353,9 +7443,10 @@ module DevSession
       github:,
       branch:,
       base_sha:,
-      default_branch:
+      default_branch:,
+      managed: nil
     )
-      manifest = ensure_portal_manifest(slug)
+      manifest = managed ? managed.fetch(:manifest) : ensure_portal_manifest(slug)
       repository = {
         'name' => name,
         'project' => project,
@@ -7369,7 +7460,7 @@ module DevSession
       index = repositories.index { |item| item.is_a?(Hash) && item['name'] == name }
       index ? repositories[index] = repository : repositories << repository
       manifest['repositories'] = repositories.sort_by { |item| item.fetch('name', '') }
-      write_portal_manifest(slug, manifest)
+      write_worktree_portal_manifest(slug, manifest, managed)
     end
 
     def github_repository(remote)
@@ -7739,8 +7830,8 @@ module DevSession
       nil
     end
 
-    def record_portal_repository_head(slug, name, worktree, common_dir)
-      manifest = load_portal_manifest(portal_file(slug), required: false)
+    def record_portal_repository_head(slug, name, worktree, common_dir, managed: nil)
+      manifest = managed ? managed.fetch(:manifest) : load_portal_manifest(portal_file(slug), required: false)
       return unless manifest
 
       repository = manifest.fetch('repositories', []).find do |item|
@@ -7751,11 +7842,14 @@ module DevSession
       end
 
       validate_portal_repository_identity!(repository, common_dir, worktree)
+      if managed && git_capture(['git', '-C', worktree, 'symbolic-ref', '--quiet', '--short', 'HEAD']).strip != repository.fetch('branch')
+        raise Error, 'managed session worktree admission is unavailable'
+      end
 
       repository['final_head_sha'] = git_capture([
         'git', '-C', worktree, 'rev-parse', 'HEAD'
       ]).strip
-      write_portal_manifest(slug, manifest)
+      write_worktree_portal_manifest(slug, manifest, managed)
     end
 
     def validate_portal_repository_identity!(repository, common_dir, worktree)
@@ -11570,8 +11664,8 @@ module DevSession
       revalidate_session!(session)
     end
 
-    def sync_portal_repositories(slug, entries, unexpected: unexpected_worktree_entries(slug, entries))
-      manifest = load_portal_manifest(portal_file(slug), required: true)
+    def sync_portal_repositories(slug, entries, unexpected: unexpected_worktree_entries(slug, entries), managed: nil)
+      manifest = managed ? managed.fetch(:manifest) : load_portal_manifest(portal_file(slug), required: true)
 
       repositories = manifest.fetch('repositories', [])
       by_name = repositories.to_h { |repository| [repository.fetch('name'), repository] }
@@ -11661,7 +11755,7 @@ module DevSession
       end
       if changed
         manifest['repositories'] = repositories.sort_by { |repository| repository.fetch('name') }
-        write_portal_manifest(slug, manifest)
+        write_worktree_portal_manifest(slug, manifest, managed)
       end
       proven
     end
@@ -12819,7 +12913,7 @@ module DevSession
           validate_command_generation!
           if command == 'attach'
             run_attach(file)
-          elsif command == 'communication' || command == 'archive-check' && @argv.include?('--archive-preparation-input')
+          elsif %w[communication worktree].include?(command) || command == 'archive-check' && @argv.include?('--archive-preparation-input')
             with_communication_invocation(file) { run_command(command) }
           else
             run_command(command)

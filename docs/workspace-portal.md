@@ -171,6 +171,19 @@ Origin header.
 Provider IDs must exist in the immutable package extension catalog. Workspace
 files cannot choose executable paths or labels.
 
+## Managed session navigation
+
+Open a verified managed session from **Work** or expand **Archive** to see
+its retained entry. **Files** and **Repositories** load when selected.
+Use your browser’s Find command to search the conversation already displayed.
+Select **Load older** before searching earlier messages.
+
+A file bookmark or download checks current access each time it opens.
+Following a repository comparison link after archival opens its saved commits.
+Archived sessions show retained tracking files and committed repository content.
+Working changes and uploads are unavailable on archived pages. When a lifecycle
+operation is pending, use the session’s lifecycle controls.
+
 ## File links
 
 Absolute file links in conversations and Markdown artifacts open a read-only

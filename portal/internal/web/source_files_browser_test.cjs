@@ -126,7 +126,7 @@ const fs = require("node:fs");
   // Execute the shipped inline Files block with controlled request completion.
   // This retains its real read scopes, selection guards, toolbar and event logic.
   const appSource=fs.readFileSync("static/app.js","utf8");
-  const filesBlock=appSource.slice(appSource.indexOf('  const artifactList = document.getElementById("session-files");'),appSource.indexOf('  const pageReads = createReadScope();'));
+  const filesBlock=appSource.slice(appSource.indexOf('  function mountSessionFiles('),appSource.indexOf('  const {pause: pauseFiles, resume: resumeFiles} = mountSessionFiles('));
   const inlineElements=Object.fromEntries(["session-files","files-status","files-refresh","files-content","files-title","files-content-status","files-mode","files-copy","files-download","files"].map(id=>[id,new Node()]));
   inlineElements.files.classList.add("active");
   globalThis.document={hidden:false,createElement:()=>new Node(),createDocumentFragment:()=>new Node(),
@@ -143,10 +143,14 @@ const fs = require("node:fs");
   };
   const inlineModule={renderSourceFileContent};
   const {createReadScope}=require("./static/app.js");
-  const mountInline=new Function("document","client","slug","createReadScope","refreshPolicy","inlineModule","apiPath",
-    filesBlock.replace('await import("/static/source-file.js?v=3")','inlineModule')+'return {selectFile,pauseFiles,resumeFiles,refreshFiles,directories,rootDirectory};');
+  let currentScope=true;
+  const mountInline=new Function("document","client","slug","createReadScope","refreshPolicy","inlineModule","apiPath","current",
+    filesBlock.replace('await import("/static/source-file.js?v=4")','inlineModule')
+      .replace('return {pause: pauseFiles, resume: resumeFiles, clear};',
+        'return {selectFile,pauseFiles,resumeFiles,refreshFiles,directories,rootDirectory,clear};')
+      +'return mountSessionFiles({slug,client,current});');
   globalThis.sourceEditorImport=originalImporter;
-  const inline=mountInline(document,client,"example",createReadScope,{detailsDeadlineMs:10000},inlineModule,(slug,operation)=>`/api/sessions/${encodeURIComponent(slug)}/${operation}`);
+  const inline=mountInline(document,client,"example",createReadScope,{detailsDeadlineMs:10000},inlineModule,(slug,operation)=>`/api/sessions/${encodeURIComponent(slug)}/${operation}`,()=>currentScope);
   const settle=async()=>{for(let i=0;i<3;i++) await new Promise(setImmediate);};
   const directory=path=>inline.directories.get(path);
   const toggle=(path,open)=>{directory(path).details.open=open;directory(path).details.handlers.toggle();};
@@ -239,4 +243,10 @@ const fs = require("node:fs");
   assert.match(directory("").error,/Reload the page/);assert.equal(directory("").entries.length,4,"Invalid old-server shape retains rows");
   inline.pauseFiles();
   console.log("Source file URL, lazy directory, cancellation and selection contracts passed.");
+  currentScope=false;
+  inline.clear();
+  assert.equal(inlineElements["files-content"].children.length,0);
+  assert.equal(inlineElements["session-files"].children.length,0);
+  assert.equal(inlineElements["files-download"].hidden,true);
+
 })().catch(error => { console.error(error); process.exitCode = 1; });

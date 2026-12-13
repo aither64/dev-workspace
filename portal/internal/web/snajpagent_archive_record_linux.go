@@ -216,6 +216,20 @@ func (s *Server) openSnajpagentArchivedHistory(ctx context.Context, scope Snajpa
 		}
 		return nil, sessionlaunch.ErrHeld
 	}
+	archived, err := s.openSnajpagentArchivedHistoryLocked(ctx, scope, lock, checkAuthority)
+	if err != nil {
+		return nil, err
+	}
+	closeLock := archived.unlock
+	archived.unlock = func() { closeLock(); unlock() }
+	keepTransition = true
+	return archived, nil
+}
+
+// The locked opener takes custody of lock, even on refusal.
+func (s *Server) openSnajpagentArchivedHistoryLocked(ctx context.Context, scope SnajpagentReceiptScope,
+	lock *session.RuntimeLock, checkAuthority func(context.Context) error,
+) (result *snajpagentArchivedHistory, err error) {
 	defer func() {
 		if result == nil {
 			_ = lock.Close()
@@ -265,7 +279,7 @@ func (s *Server) openSnajpagentArchivedHistory(ctx context.Context, scope Snajpa
 		return nil, err
 	}
 	archived := &snajpagentArchivedHistory{record: record, tracking: *tracking, runtimeLock: lockFile,
-		unlock: func() { _ = lock.Close(); unlock() }}
+		unlock: func() { _ = lock.Close() }}
 	checkFrozen := func(ctx context.Context) error {
 		current, currentRecord, currentEpoch, err := readScope(ctx)
 		if err != nil {
@@ -334,6 +348,5 @@ func (s *Server) openSnajpagentArchivedHistory(ctx context.Context, scope Snajpa
 			Incarnation: record.Sample.LeadIncarnation, NativeID: record.Sample.Owner.SessionID},
 			Generation: record.Sample.Owner.InstanceID}}
 	archived.recheck = checkFrozen
-	keepTransition = true
 	return archived, nil
 }

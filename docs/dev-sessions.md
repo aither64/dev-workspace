@@ -1510,6 +1510,12 @@ before cleanup. Archival verifies the project identity and records the last
 commit of every remaining worktree, so archived pages retain trustworthy
 immutable comparison links.
 
+For a managed snajpagent session, worktree add, remove, capture-comparison and
+review-base require the current workspace package and a ready session in
+**Work**. The commands keep the existing tracking and update repository
+registrations under the session lock. After removing a checkout, re-add it
+using its retained branch and base.
+
 Before fetching or creating a branch, the helper resolves the repository and
 requires it to be a bare clone directly under the canonical `repos/` root.
 An in-root alias to another canonical bare clone is accepted; a symlink to an

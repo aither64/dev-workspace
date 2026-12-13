@@ -19,11 +19,15 @@ const {chromium, firefox, expect} = require("@playwright/test");
         error: "tracking files have no prior commit: plan.md, state.md", options: {journalId: "b".repeat(64)}};
       const running = {slug: "running", kind: "archive", state: "running", phase: "prepared",
         receiptId: "c".repeat(64), startedAt: "2026-10-19T12:00:02Z", updatedAt: "2026-10-19T12:00:02Z"};
-      let operations = [failed, running], reads = 0, retries = [], releaseRetry;
+      let operations = [failed, running], reads = 0, archiveReads = 0, retries = [], releaseRetry;
       let olderSnapshot = false, statusUnavailable = false, protectedWorkLinks = [];
       const sessions = ["first", "second"].map((slug, i) => ({slug, archived: true,
         updatedAt: `2020-10-19T12:00:0${2 - i}Z`, repositoryCount: 0, runningClusters: 0}));
       await page.route("**/api/index-status*", route => {
+        if (new URL(route.request().url()).searchParams.get("archive") === "1") {
+          archiveReads++;
+          return route.fulfill({json: {protectedArchiveLinks: ["protected-cold"]}});
+        }
         reads++;
         if (statusUnavailable) return route.fulfill({status: 503, json: {error: "Status unavailable"}});
         return route.fulfill({json: {generatedAt: new Date(Date.now() + (olderSnapshot ? -86400_000 : 86400_000)).toISOString(),
@@ -42,8 +46,19 @@ const {chromium, firefox, expect} = require("@playwright/test");
       await page.goto(process.argv[2] + "/");
       const detail = page.locator(".operation-error");
       await expect(detail).toContainText("tracking files have no prior commit");
-      await page.locator(".archive-list summary").click();
+      assert.equal(archiveReads, 0, "a closed archive never opens cold proofs");
+      const archive = page.locator(".archive-list summary");
+      const coldLink = page.locator('[data-protected-archive-links] a');
+      await archive.click();
       await expect(page.locator('[data-session-slug="first"]')).toBeVisible();
+      await expect(coldLink).toHaveAttribute("href", "/protected-cold/");
+      await expect(page.locator("#archive-count")).toHaveText("3");
+      assert.equal(archiveReads, 1, "one request for the opened disclosure");
+      await archive.click();
+      await expect(coldLink).toHaveCount(0);
+      await expect(page.locator("#archive-count")).toHaveText("2");
+      await archive.click();
+      await expect(coldLink).toHaveCount(1);
       await detail.evaluate(element => {
         window.savedError = element;
         window.savedText = element.firstChild;

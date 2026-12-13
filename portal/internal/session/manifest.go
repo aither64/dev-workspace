@@ -381,10 +381,16 @@ func Discover(workspace string) (ordinary []Summary, managedSlugs []string, err 
 // DiscoverSnajpagentWork returns only active candidates from ordinary
 // discovery. Callers must acquire current authority before exposing a link.
 func DiscoverSnajpagentWork(workspace string) []string {
+	return DiscoverSnajpagentNavigation(workspace, false)
+}
+
+// DiscoverSnajpagentNavigation selects candidates for just one index section.
+// A terminal archive candidate still needs the exact terminal opener.
+func DiscoverSnajpagentNavigation(workspace string, archived bool) []string {
 	values, _ := discoverSummaries(workspace)
 	var slugs []string
 	for _, value := range values {
-		if value.Schema == snajpagentManifestSchema && !value.Archived && !value.Terminal {
+		if value.Schema == snajpagentManifestSchema && value.Archived == archived && value.Terminal == archived {
 			slugs = append(slugs, value.Slug)
 		}
 	}

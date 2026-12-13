@@ -6,6 +6,89 @@ require_relative '../support/pi_creation_fixture'
 class DevSessionTest < Minitest::Test
   include PiCreationFixture
 
+  def test_managed_worktree_commands_keep_ready_tracking_and_repository_base
+    with_workspace do |workspace|
+      slug = '2026-06-06-managed'
+      create_bare_repo(workspace, 'sample')
+      authority = File.join(workspace, 'authority')
+      FileUtils.mkdir_p(authority, mode: 0o700)
+      File.write(File.join(authority, "#{slug}.lock"), '', perm: 0o600)
+      package = File.join(workspace, 'candidate')
+      profile = File.join(workspace, 'profile')
+      FileUtils.mkdir_p(File.join(package, 'bin'))
+      File.symlink(package, profile)
+      proof_log = File.join(workspace, 'admission')
+      held_path = File.join(workspace, 'held')
+      helper = File.join(package, 'bin', 'workspace-portal')
+      File.write(helper, <<~RUBY, perm: 0o700)
+        #!#{RbConfig.ruby}
+        require 'json'
+        action = ARGV.fetch(2)
+        abort unless ARGV.take(2) == %w[snajpagent-runtime worktree]
+        abort unless File.for_fd(Integer(ARGV.fetch(ARGV.index('--transition-fd') + 1)), autoclose: false).stat.file?
+        fd = Integer(ARGV.fetch(ARGV.index('--runtime-fd') + 1))
+        abort unless File.read("/proc/self/fdinfo/#{'#{fd}'}").split.each_cons(3).include?(%w[FLOCK ADVISORY WRITE])
+        abort if File.exist?(#{held_path.inspect})
+        File.open(#{proof_log.inspect}, 'a') { |file| file.puts(action) }
+        case action
+        when 'check' then puts 'ready'
+        when 'capture-comparison' then puts '{}'
+        when 'review-base' then puts JSON.generate('base' => '')
+        else abort
+        end
+      RUBY
+
+      out = StringIO.new
+      runner = runner_for(workspace, authority_dir: authority, out:,
+        env: {'DEV_WORKSPACE_NAME' => 'example', 'DEV_WORKSPACES_CONFIG' => File.join(workspace, 'registry.json')})
+      runner.ensure_tracking_files(slug)
+      FileUtils.mkdir_p(File.join(workspace, 'worktrees', slug))
+      tracking = File.join(workspace, 'work', slug)
+      manifest_path = File.join(tracking, 'portal.yml')
+      manifest = {
+        'schema' => 8, 'slug' => slug,
+        'creation' => { 'state' => 'ready', 'initial_goal_sent' => true, 'goal_sha256' => 'b' * 64 },
+        'backend' => { 'kind' => 'snajpagent', 'contract' => 1, 'session_incarnation' => 'a' * 64 },
+        'repositories' => [], 'artifacts' => [{ 'name' => 'Report', 'path' => 'report.md' }]
+      }
+      File.write(manifest_path, YAML.dump(manifest))
+      before = %w[plan.md state.md].map { |file| File.binread(File.join(tracking, file)) }
+      add = ->(base) { runner.worktree_add(slug, 'sample', as_is: true, name: nil, branch: nil, base:, fetch: false) }
+      error = assert_raises(DevSession::Error) { add.call('master') }
+      assert_match(/admission is unavailable/, error.message)
+      refute_path_exists(File.join(workspace, 'worktrees', slug, 'sample'))
+
+      transition_path = File.join(workspace, 'transition.lock')
+      File.open(transition_path, File::RDWR | File::CREAT, 0o600) do |transition|
+        transition.flock(File::LOCK_SH)
+        invocation = DevSession::CommunicationInvocation.new(file: transition, path: transition_path, package:, profile:)
+        runner.with_communication_invocation(invocation) do
+          add.call('master')
+          repo = YAML.safe_load_file(manifest_path).fetch('repositories').fetch(0)
+          base = repo.fetch('initial_base_sha')
+          assert_match(/\A[0-9a-f]{40}\z/, base)
+          runner.worktree_capture_comparison(slug, 'sample', as_is: true, base: nil, head: nil)
+          runner.worktree_review_base(slug, 'sample', as_is: true, base: nil, clear: false, json: false)
+          runner.worktree_remove(slug, 'sample', as_is: true, force: false)
+          assert_equal(base, YAML.safe_load_file(manifest_path).fetch('repositories').fetch(0).fetch('final_head_sha'))
+          add.call(nil)
+          after = YAML.safe_load_file(manifest_path)
+          assert_equal(base, after.fetch('repositories').fetch(0).fetch('initial_base_sha'))
+          assert_equal(manifest, after.merge('repositories' => []))
+          assert_equal(before, %w[plan.md state.md].map { |file| File.binread(File.join(tracking, file)) })
+          File.write(held_path, '')
+          original = File.binread(manifest_path)
+          assert_raises(DevSession::CommandError) { runner.worktree_remove(slug, 'sample', as_is: true, force: false) }
+          assert_equal(original, File.binread(manifest_path))
+          assert_path_exists(File.join(workspace, 'worktrees', slug, 'sample', '.git'))
+        end
+      end
+      assert_includes(File.readlines(proof_log, chomp: true), 'capture-comparison')
+      assert_includes(File.readlines(proof_log, chomp: true), 'review-base')
+      assert_includes(out.string.lines.map(&:strip), 'automatic')
+    end
+  end
+
   def test_pi_worktrees_preserve_creation_and_register_capture_remove_without_tmux
     [false, true].each do |fork|
       with_workspace do |workspace|

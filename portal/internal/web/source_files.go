@@ -144,8 +144,15 @@ func (s *Server) sourceRedirect(w http.ResponseWriter, r *http.Request) {
 func (s *Server) sourcePage(w http.ResponseWriter, r *http.Request) {
 	slug := strings.TrimPrefix(r.URL.Path, "/files/")
 	data := pageData{}
+	_, ok := sourceTarget(r.URL.RawQuery)
+	if s.withSnajpagentNavigation(w, r, slug, true, true, ok && r.URL.EscapedPath() == "/files/"+slug,
+		func(writer http.ResponseWriter, _ *http.Request, summary *session.Summary, scope string) {
+			s.render(writer, "source-file", pageData{Session: summary, ConversationScope: scope})
+		}) {
+		return
+	}
 	summary, err := session.Find(s.config.Workspace, slug)
-	if _, ok := sourceTarget(r.URL.RawQuery); err != nil || !ok {
+	if err != nil || !ok {
 		data.Error = "This file is unavailable. Check that the session and file link still exist."
 		s.renderStatus(w, http.StatusNotFound, "source-file", data)
 		return

@@ -25,13 +25,14 @@
       </div>
     </section>
 
-    <details class="archive-list">
+    <details class="archive-list" data-archive-demand>
       <summary>Archive <span id="archive-count">{{len .Archived}}</span></summary>
       <div class="session-grid" data-session-list="archived">
         {{range .Archived}}
           {{template "session-card" .}}
         {{else}}<p class="empty">No portal-enabled archived sessions.</p>{{end}}
       </div>
+      <div class="session-grid" data-protected-archive-links hidden></div>
     </details>
     </div>
     {{template "codex-limits" .}}

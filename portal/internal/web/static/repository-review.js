@@ -102,7 +102,7 @@ export function fullFileVersion(file, requested) {
 
 export const largeDiff = file => Number.isFinite(file.additions) && Number.isFinite(file.deletions) && file.additions + file.deletions > 2000;
 
-export function mount({slug, nonce, element, createCopyButton, onComparisonChange = () => {}}) {
+export function mount({slug, nonce, element, createCopyButton, requestReview = request, onComparisonChange = () => {}}) {
   if (!document.querySelector('link[data-repository-review-styles]')) {
     const sheet = node("link"); sheet.rel = "stylesheet"; sheet.href = "/static/repository-review.css?v=3";
     sheet.dataset.repositoryReviewStyles = "true"; document.head.append(sheet);
@@ -122,7 +122,7 @@ export function mount({slug, nonce, element, createCopyButton, onComparisonChang
     options.signal?.addEventListener("abort", cancel, {once: true});
     if (paused || destroyed || options.signal?.aborted) abort.abort();
     const timer = setTimeout(cancel, 15000);
-    try { return await request(path, {...options, signal: abort.signal}); }
+    try { return await requestReview(path, {...options, signal: abort.signal}); }
     finally { clearTimeout(timer); reads.delete(abort); options.signal?.removeEventListener("abort", cancel); }
   };
   let active = null, sequence = 0, checking = false, destroyed = false;

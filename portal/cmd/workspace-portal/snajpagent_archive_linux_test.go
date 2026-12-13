@@ -45,4 +45,16 @@ func TestParseSnajpagentArchiveRequiresExactBorrowedScope(t *testing.T) {
 			t.Fatalf("invalid archive scope admitted: %q, %v", bad, err)
 		}
 	}
+	worktree := append(append([]string(nil), args[:18]...), "--transition-fd", "7", "--runtime-fd", "9")
+	got, err = parseSnajpagentRuntimeLocks(worktree, true)
+	if err != nil || !got.worktree || got.transitionFD != 7 || got.runtimeFD != 9 || got.creationFD != 0 {
+		t.Fatalf("valid worktree scope = %+v, %v", got, err)
+	}
+	if _, err := parseSnajpagentRuntimeLocks(args, true); !errors.Is(err, errSnajpagentArchive) {
+		t.Fatal("worktree command accepted an archive lifecycle scope")
+	}
+	worktree[len(worktree)-1] = "7"
+	if _, err := parseSnajpagentRuntimeLocks(worktree, true); !errors.Is(err, errSnajpagentArchive) {
+		t.Fatal("worktree command accepted identical runtime and transition descriptors")
+	}
 }

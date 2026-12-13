@@ -336,6 +336,7 @@ type pageData struct {
 	Active                       []session.Summary
 	Archived                     []session.Summary
 	ProtectedWorkLinks           []string
+	ProtectedNavigation          bool
 	WorkCount                    int
 	Session                      *session.Summary
 	Repositories                 []repository.Status
@@ -374,8 +375,8 @@ type pageData struct {
 	ProtectedGoalAccounting           bool
 	ProtectedProviderSettings         string
 	ProtectedProviderWrite            bool
-	TeamIRCMember, TeamIRCGeneration string
-	TeamOperatorScope                string
+	TeamIRCMember, TeamIRCGeneration  string
+	TeamOperatorScope                 string
 }
 
 type teamRoleOption struct {
@@ -1450,7 +1451,7 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 			data.Active = append(data.Active, summary)
 		}
 	}
-	s.withSnajpagentWorkLinks(w, r, func(writer http.ResponseWriter, slugs []string) {
+	s.withSnajpagentWorkLinks(w, r, false, func(writer http.ResponseWriter, slugs []string) {
 		data.ProtectedWorkLinks = slugs
 		data.WorkCount = len(data.Active) + len(slugs)
 		s.render(writer, "index", data)
@@ -1458,6 +1459,13 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) indexStatus(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if r.URL.RawQuery == "archive=1" {
+		s.withSnajpagentWorkLinks(w, r, true, func(writer http.ResponseWriter, slugs []string) {
+			s.writeJSON(writer, http.StatusOK, map[string]any{"protectedArchiveLinks": slugs})
+		})
+		return
+	}
 	progressOnly := r.URL.Query().Get("progress") == "1"
 	if !progressOnly {
 		s.requestDisplayRefresh(true)
@@ -1468,7 +1476,6 @@ func (s *Server) indexStatus(w http.ResponseWriter, r *http.Request) {
 	operations, _ := s.lifecycleOperations()
 	loading := result.created.IsZero() && result.warning == ""
 
-	w.Header().Set("Cache-Control", "no-store")
 	status := map[string]any{
 		"sessions": result.statuses, "generatedAt": result.created,
 		"operations": operations, "warning": result.warning,
@@ -1479,7 +1486,8 @@ func (s *Server) indexStatus(w http.ResponseWriter, r *http.Request) {
 		s.writeJSON(w, http.StatusOK, status)
 		return
 	}
-	s.withSnajpagentWorkLinks(w, r, func(writer http.ResponseWriter, slugs []string) {
+
+	s.withSnajpagentWorkLinks(w, r, false, func(writer http.ResponseWriter, slugs []string) {
 		if len(slugs) != 0 {
 			status["protectedWorkLinks"] = slugs
 		}
@@ -2500,13 +2508,24 @@ func (s *Server) serveArtifactFile(w http.ResponseWriter, r *http.Request, remai
 		http.NotFound(w, r)
 		return
 	}
+	if s.withSnajpagentNavigation(w, r, parts[0], true, false,
+		r.URL.RawQuery == "" && !r.URL.ForceQuery,
+		func(writer http.ResponseWriter, request *http.Request, summary *session.Summary, _ string) {
+			s.serveTrackingArtifact(writer, request, summary, parts[1], imageOnly)
+		}) {
+		return
+	}
 	summary, err := session.Find(s.config.Workspace, parts[0])
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
+	s.serveTrackingArtifact(w, r, summary, parts[1], imageOnly)
+}
+
+func (s *Server) serveTrackingArtifact(w http.ResponseWriter, r *http.Request, summary *session.Summary, path string, imageOnly bool) {
 	if !imageOnly {
-		result, err := s.trackingSourceContent(r.Context(), summary, parts[1], true)
+		result, err := s.trackingSourceContent(r.Context(), summary, path, true)
 		if s.sourceDownloadError(w, err) {
 			return
 		}
@@ -2517,7 +2536,7 @@ func (s *Server) serveArtifactFile(w http.ResponseWriter, r *http.Request, remai
 		s.serveSourceContent(w, result, true)
 		return
 	}
-	file, info, canonical, err := session.OpenTrackingFile(summary, parts[1])
+	file, info, canonical, err := session.OpenTrackingFile(summary, path)
 	if err != nil {
 		http.NotFound(w, r)
 		return
@@ -2572,6 +2591,9 @@ func (s *Server) sessionAPI(w http.ResponseWriter, r *http.Request) {
 	parts, ok := sessionAPIPath(r.URL)
 	if !ok {
 		http.NotFound(w, r)
+		return
+	}
+	if s.dispatchSnajpagentNavigation(w, r, parts) {
 		return
 	}
 	if s.dispatchSnajpagentResources(w, r, parts) || s.creationAPI(w, r, parts) || s.earlyCreationRequest(w, r, parts) {

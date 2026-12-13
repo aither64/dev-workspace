@@ -1979,7 +1979,8 @@
   };
 
   const mountSessionRail = (page, browser) => {
-    const sessionTabBar = page.querySelector('[aria-label="Session sections"]');
+    const sessionTabBar = page.querySelector?.('[aria-label="Session sections"]');
+    if (!sessionTabBar) return {sessionTabs: [], sessionPanels: [], defaultSessionTab: "", activateSessionTab: () => {}};
     const sessionTabs = Array.from(sessionTabBar?.children || []).filter((element) => (
       element.matches("a[data-session-tab]")
     ));
@@ -2015,14 +2016,75 @@
     return {sessionTabs, sessionPanels, defaultSessionTab, activateSessionTab};
   };
 
+  const mountProtectedNavigation = ({page, browser, assets, request, slug, scope, current, retire}) => {
+    const element = page.getElementById("repositories");
+    const scopedRequest = async (path, options = {}) => {
+      if (!current()) throw new Error("Session navigation is unavailable.");
+      try {
+        return await request(path, {...options, mode: "same-origin", credentials: "same-origin",
+          redirect: "error", cache: "no-store", headers: {...options.headers, "X-Workspace-Conversation-Scope": scope}});
+      } catch (error) {
+        if (error.status === 404 && error.code === "conversation_scope_retired") retire();
+        throw error;
+      }
+    };
+    const files = mountSessionFiles({slug, client: createSessionClient(slug, scopedRequest), current});
+    const reads = createReadScope();
+    let review = null, loading = null, inPage = true;
+    const active = () => inPage && current() && element.classList.contains("active");
+    const clear = () => {
+      reads.pause(); loading = null;
+      review?.destroy(); review = null;
+      element.replaceChildren();
+    };
+    const sync = async () => {
+      if (!active()) { clear(); return; }
+      if (review || loading) return;
+      reads.resume();
+      const read = reads.begin(assets.refreshPolicy.detailsDeadlineMs);
+      loading = read;
+      try {
+        const payload = await scopedRequest(`${apiPath(slug, "details")}?section=repositories`, {signal: read.signal});
+        if (!active() || !read.isCurrent()) return;
+        if (payload?.conversationScope !== scope || typeof payload.repositoriesHTML !== "string") {
+          throw new Error("Session navigation is unavailable.");
+        }
+        const module = await import("/static/repository-review.js?v=13");
+        if (!active() || !read.isCurrent()) return;
+        element.innerHTML = payload.repositoriesHTML;
+        review = module.mount({slug, element, requestReview: scopedRequest, createCopyButton: assets.createCopyButton,
+          nonce: page.querySelector('meta[name="style-nonce"]')?.content || ""});
+      } catch (error) {
+        if (active() && read.isCurrent()) {
+          const notice = page.createElement("p");
+          notice.className = "notice warning"; notice.textContent = error.message;
+          element.replaceChildren(notice);
+        }
+      } finally {
+        if (loading === read) loading = null;
+        read.finish();
+      }
+    };
+    const update = () => {
+      if (!inPage || !current()) files.clear(); else files.resume();
+      void sync();
+    };
+    page.addEventListener("session-section-change", sync);
+    page.addEventListener("visibilitychange", update);
+    browser.addEventListener("pagehide", () => { inPage = false; update(); });
+    browser.addEventListener("pageshow", () => { inPage = true; update(); });
+    new browser.MutationObserver(() => { if (!current()) update(); }).observe(page.body, {
+      attributes: true, attributeFilter: ["data-session", "data-session-backend", "data-conversation-scope"],
+    });
+    return () => { clear(); files.clear(); };
+  };
+
   const mountProtectedResources = ({body, page, browser, assets, request, currentScope, isRetired, onRetired}) => {
     const panel = page.getElementById("resources");
     const result = page.getElementById("session-resource-sample");
     const notice = page.getElementById("session-resources-status");
     const button = page.getElementById("session-resources-refresh");
     if (!panel || !result || !notice || !button) return null;
-    const {sessionTabs, defaultSessionTab, activateSessionTab} = mountSessionRail(page, browser);
-    const tabs = sessionTabs.map(tab => tab.dataset.sessionTab);
     const {session: slug, sessionBackend: backend, conversationScope: scope} = body.dataset;
     const reads = createReadScope();
     let visible = false, inPage = true;
@@ -2074,20 +2136,16 @@
       if (!active()) clear();
       else if (!visible) { visible = true; void refresh(); }
     };
-    const activateHash = () => activateSessionTab(sessionTabFromLocation(browser.location, tabs, defaultSessionTab));
     page.addEventListener("session-section-change", syncVisibility);
     page.addEventListener("visibilitychange", syncVisibility);
     button.addEventListener("click", refresh);
-    browser.addEventListener("hashchange", activateHash);
-    browser.addEventListener("popstate", activateHash);
     browser.addEventListener("pagehide", () => { inPage = false; clear(); });
     browser.addEventListener("pageshow", event => {
-      if (event.persisted) { inPage = true; activateHash(); }
+      if (event.persisted) { inPage = true; syncVisibility(); }
     });
     new browser.MutationObserver(() => { if (!currentScope()) clear(); }).observe(body, {
       attributes: true, attributeFilter: ["data-session", "data-session-backend", "data-conversation-scope"],
     });
-    activateHash();
     return clear;
   };
 
@@ -2451,14 +2509,6 @@
     if (!panel?.hasAttribute("data-protected-team")) return null;
     const slug = body.dataset.session;
     const active = () => currentScope() && panel.classList.contains("active");
-    if (!page.getElementById("resources")) {
-      const rail = mountSessionRail(page, browser);
-      const tabs = rail.sessionTabs.map(tab => tab.dataset.sessionTab);
-      const select = () => rail.activateSessionTab(sessionTabFromLocation(browser.location, tabs, rail.defaultSessionTab));
-      browser.addEventListener("hashchange", select);
-      browser.addEventListener("popstate", select);
-      select();
-    }
     const send = (body, signal) => request(apiPath(slug, "team"), {
       signal,
       method: "POST", mode: "same-origin", credentials: "same-origin", redirect: "error", cache: "no-store",
@@ -2647,7 +2697,7 @@
     const repair = page.getElementById("repair-history");
     let threadID = "", sync = null;
     let historyRead = null, displayedFrontier = "", retryKind = "";
-    let newestFence = new AbortController(), historyLost = false, composer = null, clearResources = null, clearTeam = null, stop = null;
+    let newestFence = new AbortController(), historyLost = false, composer = null, clearResources = null, clearTeam = null, clearNavigation = null, stop = null;
     const changedHistory = new Error("Conversation history changed");
     const currentScope = () => !page.hidden && body.dataset.session === slug && body.dataset.sessionBackend === backend &&
       body.dataset.conversationScope === scope &&
@@ -2694,6 +2744,7 @@
       protectedSettings?.suspend();
       clearResources?.();
       clearTeam?.();
+      clearNavigation?.();
       sync?.destroy();
       showConnectionLoss("Conversation backend is unavailable", () => {
         if (navigating || !currentScope()) return;
@@ -2941,6 +2992,15 @@
       isRetired: () => retired, onRetired: retire,
     });
     clearTeam = mountProtectedTeam({body, page, browser, assets, request, currentScope: () => !retired && currentScope()});
+    if (body.dataset.protectedNavigation === "true") {
+      clearNavigation = mountProtectedNavigation({page, browser, assets, request, slug, scope, current: currentGoalScope, retire});
+    }
+    const rail = mountSessionRail(page, browser);
+    const tabs = rail.sessionTabs.map(tab => tab.dataset.sessionTab);
+    const selectSection = () => rail.activateSessionTab(sessionTabFromLocation(browser.location, tabs, rail.defaultSessionTab));
+    browser.addEventListener("hashchange", selectSection);
+    browser.addEventListener("popstate", selectSection);
+    selectSection();
     const suspend = () => { clear(); composer?.pause(); stop?.clear(); protectedSettings?.suspend(); clearResources?.(); clearTeam?.(); };
     browser.addEventListener("pagehide", suspend);
     page.addEventListener("visibilitychange", () => { if (page.hidden) suspend(); });
@@ -4125,8 +4185,11 @@
     }
   };
 
-  const refreshProtectedWorkLinks = (slugs) => {
-    const list = document.querySelector("[data-protected-work-links]");
+  const archiveDetails = document.querySelector("[data-archive-demand]");
+  const archiveReads = createReadScope();
+  let protectedArchiveCount = 0;
+  const refreshProtectedLinks = (slugs, selector, archived = false) => {
+    const list = document.querySelector(selector);
     if (!list) return 0;
     const existing = new Map(Array.from(list.children).map(link => [link.getAttribute("href"), link]));
     const names = new Set((Array.isArray(slugs) ? slugs : []).filter(slug =>
@@ -4136,7 +4199,7 @@
       const previous = existing.get(href);
       if (previous) { existing.delete(href); return previous; }
       const link = document.createElement("a");
-      link.className = "session-card"; link.setAttribute("href", href);
+      link.className = archived ? "session-card archived" : "session-card"; link.setAttribute("href", href);
       const label = document.createElement("strong");
       label.textContent = slug; link.append(label);
       return link;
@@ -4146,6 +4209,27 @@
     list.hidden = links.length === 0;
     return links.length;
   };
+
+  const clearArchiveLinks = () => {
+    archiveReads.pause();
+    protectedArchiveCount = refreshProtectedLinks([], "[data-protected-archive-links]", true);
+    if (archiveDetails) updateIndexSessionCount("archived");
+  };
+  const refreshArchiveLinks = async () => {
+    clearArchiveLinks();
+    if (!archiveDetails?.open || document.hidden || indexReads.paused) return;
+    archiveReads.resume();
+    const read = archiveReads.begin(refreshPolicy.detailsDeadlineMs);
+    try {
+      const payload = await request("/api/index-status?archive=1", {signal: read.signal});
+      if (!read.isCurrent() || !archiveDetails.open || document.hidden) return;
+      protectedArchiveCount = refreshProtectedLinks(payload.protectedArchiveLinks, "[data-protected-archive-links]", true);
+      updateIndexSessionCount("archived", protectedArchiveCount);
+    } catch (error) {
+      if (read.isCurrent()) indexNotice.failure(error);
+    } finally { read.finish(); }
+  };
+  archiveDetails?.addEventListener("toggle", refreshArchiveLinks);
 
   const refreshIndexStatus = async () => {
     if (!body.hasAttribute("data-index")) return;
@@ -4161,7 +4245,7 @@
       indexHasRunningOperations = renderIndexOperations(payload.operations);
       scheduleIndexProgress();
       updateIndexSnapshotNotice(payload);
-      const protectedCount = refreshProtectedWorkLinks(payload.protectedWorkLinks);
+      const protectedCount = refreshProtectedLinks(payload.protectedWorkLinks, "[data-protected-work-links]");
       const statuses = indexStatusOrder(payload.sessions);
       if (!indexStatusFreshForPage(body.dataset.indexGeneratedAt, payload.generatedAt)) {
         updateIndexSessionCount("active", protectedCount);
@@ -4190,7 +4274,7 @@
         if (card.parentElement !== target) target.append(card);
       }
       updateIndexSessionCount("active", protectedCount);
-      updateIndexSessionCount("archived");
+      updateIndexSessionCount("archived", protectedArchiveCount);
       const cards = Array.from(document.querySelectorAll("[data-session-slug]"));
       const bySlug = new Map(statuses.map((item) => [item.slug, item]));
       for (const card of cards) {
@@ -4232,7 +4316,7 @@
     } catch (error) {
       nextRefresh = refreshPolicy.indexRetryMs;
       if (read.isCurrent()) {
-        refreshProtectedWorkLinks([]);
+        refreshProtectedLinks([], "[data-protected-work-links]");
         updateIndexSessionCount("active");
         indexNotice.failure(error);
       }
@@ -4274,13 +4358,16 @@
   };
   const pauseIndexReads = () => {
     indexReads.pause();
+    clearArchiveLinks();
     if (indexRefreshTimer !== null) clearTimeout(indexRefreshTimer);
     if (indexProgressTimer !== null) clearTimeout(indexProgressTimer);
     indexRefreshTimer = indexProgressTimer = null;
   };
   const resumeIndexReads = () => {
     if (document.hidden || indexNavigationPending) return;
+    const restoreArchive = indexReads.paused && archiveDetails?.open;
     indexReads.resume();
+    if (restoreArchive) void refreshArchiveLinks();
     if (indexRefreshTimer === null && !indexRefreshRunning) indexRefreshTimer = setTimeout(refreshIndexStatus, Math.max(0, indexFullNextAt - Date.now()));
     scheduleIndexProgress();
   };
@@ -4773,7 +4860,11 @@
     addEventListener("pagehide", pauseIndexReads);
     addEventListener("pageshow", resumeIndexReads);
     addEventListener("focus", resumeIndexReads);
-    if (document.hidden) pauseIndexReads(); else void refreshIndexStatus();
+    if (document.hidden) pauseIndexReads();
+    else {
+      if (archiveDetails?.open) void refreshArchiveLinks();
+      void refreshIndexStatus();
+    }
   }
   let models = [];
   const modelCatalogs = new Map(), selectModelCatalogs = new WeakMap(), selectModelReads = new WeakMap();
@@ -6022,257 +6113,271 @@
     }
   });
 
-  const artifactList = document.getElementById("session-files");
-  const filesStatus = document.getElementById("files-status");
-  const filesRefresh = document.getElementById("files-refresh");
-  const fileContent = document.getElementById("files-content");
-  const fileTitle = document.getElementById("files-title");
-  const fileNotice = document.getElementById("files-content-status");
-  const fileToggle = document.getElementById("files-mode");
-  const fileCopy = document.getElementById("files-copy");
-  const fileDownload = document.getElementById("files-download");
-  const fileReads = createReadScope();
-  let fileRead = null, fileStale = false;
-  let selectedPath = "", selectedFile = null, fileMode = "raw", fileRenderer = null, fileRenderEpoch = 0, fileNeedsRender = false;
-  const filesActive = () => !document.hidden && document.getElementById("files")?.classList.contains("active");
-  const fileMessage = (message, error = false) => {
-    fileNotice.textContent = message; fileNotice.hidden = !message; fileNotice.classList.toggle("error", error);
-  };
-  const fileText = () => selectedFile && !selectedFile.content.binary && !selectedFile.content.limited && typeof selectedFile.content.text === "string" ? selectedFile.content.text : null;
-  const updateFileControls = () => {
-    fileCopy.disabled = fileText() === null;
-    fileToggle.hidden = !["markdown", "image"].includes(selectedFile?.preview?.kind);
-    fileToggle.title = fileToggle.ariaLabel = fileMode === "preview" ? "Show raw" : "Show preview";
-    fileToggle.textContent = fileMode === "preview" ? "‹›" : "◉";
-    fileDownload.hidden = !selectedFile;
-    if (selectedFile) fileDownload.href = `${apiPath(slug, "file")}/download?artifact=${encodeURIComponent(selectedPath)}`;
-    else fileDownload.removeAttribute("href");
-  };
-  const renderSelectedFile = async () => {
-    if (!selectedFile || !filesActive()) { fileNeedsRender = true; return; }
-    const epoch = ++fileRenderEpoch, file = selectedFile;
-    const current = () => epoch === fileRenderEpoch && file === selectedFile && !fileReads.paused && filesActive();
-    fileRenderer?.destroy(); fileRenderer = null; fileContent.replaceChildren(); fileNeedsRender = true;
-    updateFileControls();
-    try {
-      const {renderSourceFileContent} = await import("/static/source-file.js?v=3");
-      if (!current()) return;
-      const renderer = await renderSourceFileContent({parent: fileContent, file, mode: fileMode,
-        nonce: document.querySelector('meta[name="style-nonce"]')?.content || "", isCurrent: current,
-        lineURL: (_side, line) => `/files/${encodeURIComponent(slug)}?artifact=${encodeURIComponent(file.path)}#L${line}`});
-      if (!current()) { renderer.destroy(); return; }
-      fileRenderer = renderer; fileNeedsRender = false;
-    } catch (error) { if (current()) { fileNeedsRender = false; fileMessage(error.message || "Unable to display this file.", true); } }
-  };
-  const loadSelectedFile = async () => {
-    if (!selectedPath || (selectedFile && !fileStale) || !filesActive() || fileReads.paused || fileRead?.isCurrent()) return;
-    const read = fileReads.begin(refreshPolicy.detailsDeadlineMs), path = selectedPath;
-    fileRead = read; fileMessage("Loading file…");
-    try {
-      const file = await client.file(path, {signal: read.signal});
-      if (!read.isCurrent() || read.signal.aborted || path !== selectedPath || !filesActive()) return;
-      if (file.path !== path || !file.content) throw new Error("The file response is invalid.");
-      const previous = selectedFile;
-      const unchanged = previous && JSON.stringify(previous) === JSON.stringify(file);
-      selectedFile = unchanged ? previous : file; fileStale = false;
-      if (!previous) fileMode = ["markdown", "image"].includes(file.preview?.kind) ? "preview" : "raw";
-      fileMessage(""); read.finish();
-      if (!unchanged || fileNeedsRender) await renderSelectedFile();
-    } catch (error) {
-      if (read.isCurrent() && path === selectedPath && filesActive()) {
-        if (error.status === 404) {
-          selectedFile = null; fileStale = false; ++fileRenderEpoch;
-          fileRenderer?.destroy(); fileRenderer = null; fileContent.replaceChildren(); updateFileControls();
+  function mountSessionFiles({slug, client, current = () => true}) {
+    const artifactList = document.getElementById("session-files");
+    if (!artifactList) return {pause: () => {}, resume: () => {}, clear: () => {}};
+    const filesStatus = document.getElementById("files-status");
+    const filesRefresh = document.getElementById("files-refresh");
+    const fileContent = document.getElementById("files-content");
+    const fileTitle = document.getElementById("files-title");
+    const fileNotice = document.getElementById("files-content-status");
+    const fileToggle = document.getElementById("files-mode");
+    const fileCopy = document.getElementById("files-copy");
+    const fileDownload = document.getElementById("files-download");
+    const fileReads = createReadScope();
+    let fileRead = null, fileStale = false;
+    let selectedPath = "", selectedFile = null, fileMode = "raw", fileRenderer = null, fileRenderEpoch = 0, fileNeedsRender = false;
+    const filesActive = () => current() && !document.hidden && document.getElementById("files")?.classList.contains("active");
+    const fileMessage = (message, error = false) => {
+      fileNotice.textContent = message; fileNotice.hidden = !message; fileNotice.classList.toggle("error", error);
+    };
+    const fileText = () => selectedFile && !selectedFile.content.binary && !selectedFile.content.limited && typeof selectedFile.content.text === "string" ? selectedFile.content.text : null;
+    const updateFileControls = () => {
+      fileCopy.disabled = fileText() === null;
+      fileToggle.hidden = !["markdown", "image"].includes(selectedFile?.preview?.kind);
+      fileToggle.title = fileToggle.ariaLabel = fileMode === "preview" ? "Show raw" : "Show preview";
+      fileToggle.textContent = fileMode === "preview" ? "‹›" : "◉";
+      fileDownload.hidden = !selectedFile;
+      if (selectedFile) fileDownload.href = `${apiPath(slug, "file")}/download?artifact=${encodeURIComponent(selectedPath)}`;
+      else fileDownload.removeAttribute("href");
+    };
+    const renderSelectedFile = async () => {
+      if (!selectedFile || !filesActive()) { fileNeedsRender = true; return; }
+      const epoch = ++fileRenderEpoch, file = selectedFile;
+      const current = () => epoch === fileRenderEpoch && file === selectedFile && !fileReads.paused && filesActive();
+      fileRenderer?.destroy(); fileRenderer = null; fileContent.replaceChildren(); fileNeedsRender = true;
+      updateFileControls();
+      try {
+        const {renderSourceFileContent} = await import("/static/source-file.js?v=4");
+        if (!current()) return;
+        const renderer = await renderSourceFileContent({parent: fileContent, file, mode: fileMode,
+          nonce: document.querySelector('meta[name="style-nonce"]')?.content || "", isCurrent: current,
+          lineURL: (_side, line) => `/files/${encodeURIComponent(slug)}?artifact=${encodeURIComponent(file.path)}#L${line}`});
+        if (!current()) { renderer.destroy(); return; }
+        fileRenderer = renderer; fileNeedsRender = false;
+      } catch (error) { if (current()) { fileNeedsRender = false; fileMessage(error.message || "Unable to display this file.", true); } }
+    };
+    const loadSelectedFile = async () => {
+      if (!selectedPath || (selectedFile && !fileStale) || !filesActive() || fileReads.paused || fileRead?.isCurrent()) return;
+      const read = fileReads.begin(refreshPolicy.detailsDeadlineMs), path = selectedPath;
+      fileRead = read; fileMessage("Loading file…");
+      try {
+        const file = await client.file(path, {signal: read.signal});
+        if (!read.isCurrent() || read.signal.aborted || path !== selectedPath || !filesActive()) return;
+        if (file.path !== path || !file.content) throw new Error("The file response is invalid.");
+        const previous = selectedFile;
+        const unchanged = previous && JSON.stringify(previous) === JSON.stringify(file);
+        selectedFile = unchanged ? previous : file; fileStale = false;
+        if (!previous) fileMode = ["markdown", "image"].includes(file.preview?.kind) ? "preview" : "raw";
+        fileMessage(""); read.finish();
+        if (!unchanged || fileNeedsRender) await renderSelectedFile();
+      } catch (error) {
+        if (read.isCurrent() && path === selectedPath && filesActive()) {
+          if (error.status === 404) {
+            selectedFile = null; fileStale = false; ++fileRenderEpoch;
+            fileRenderer?.destroy(); fileRenderer = null; fileContent.replaceChildren(); updateFileControls();
+          }
+          fileMessage(read.error(error).message, true);
         }
-        fileMessage(read.error(error).message, true);
+      } finally { read.finish(); if (fileRead === read) fileRead = null; }
+    };
+    const selectFile = path => {
+      if (selectedPath === path && selectedFile) return;
+      fileReads.pause(); if (filesActive()) fileReads.resume(); fileRead = null;
+      ++fileRenderEpoch; fileRenderer?.destroy(); fileRenderer = null;
+      selectedPath = path; selectedFile = null; fileStale = false; fileNeedsRender = false;
+      fileTitle.textContent = path || "Select a file"; fileContent.replaceChildren();
+      fileMessage(""); updateFileControls();
+      for (const link of artifactList.querySelectorAll("[data-file-path]")) {
+        if (link.dataset.filePath === path) link.setAttribute("aria-current", "true"); else link.removeAttribute("aria-current");
       }
-    } finally { read.finish(); if (fileRead === read) fileRead = null; }
-  };
-  const selectFile = path => {
-    if (selectedPath === path && selectedFile) return;
-    fileReads.pause(); if (filesActive()) fileReads.resume(); fileRead = null;
-    ++fileRenderEpoch; fileRenderer?.destroy(); fileRenderer = null;
-    selectedPath = path; selectedFile = null; fileStale = false; fileNeedsRender = false;
-    fileTitle.textContent = path || "Select a file"; fileContent.replaceChildren();
-    fileMessage(""); updateFileControls();
-    for (const link of artifactList.querySelectorAll("[data-file-path]")) {
-      if (link.dataset.filePath === path) link.setAttribute("aria-current", "true"); else link.removeAttribute("aria-current");
-    }
-    if (path) void loadSelectedFile();
-  };
-  fileToggle?.addEventListener("click", () => {
-    fileMode = fileMode === "preview" ? "raw" : "preview"; fileMessage(""); void renderSelectedFile();
-  });
-  fileCopy?.addEventListener("click", async () => {
-    const text = fileText(), file = selectedFile, epoch = fileRenderEpoch;
-    if (text === null) return;
-    try { await navigator.clipboard.writeText(text); if (file === selectedFile && epoch === fileRenderEpoch && filesActive()) fileMessage("Content copied."); }
-    catch (_) { if (file === selectedFile && epoch === fileRenderEpoch && filesActive()) fileMessage("Unable to copy the content. Download the file instead.", true); }
-  });
-  // Each directory retains only pages explicitly requested by the user. Read
-  // scopes fence late results independently, while this queue caps concurrency.
-  const directories = new Map();
-  const directoryQueue = [];
-  let directoryReads = 0, filesPaused = false;
-  const newDirectory = (path, parent, rows, status, details = null) => {
-    const node = {path, parent, rows, status, details, entries: [], loaded: false, stale: true,
-      cursor: null, changed: false, error: "", pending: null, resumeMode: null, read: null, scope: createReadScope()};
-    directories.set(path, node); return node;
-  };
-  const rootDirectory = newDirectory("", null, artifactList, filesStatus);
-  const directoryVisible = node => {
-    for (let current = node; current.parent; current = current.parent) {
-      if (!current.details.open || !current.parent.entries.some(entry => entry.kind === "directory" && entry.path === current.path)) return false;
-    }
-    return true;
-  };
-  const withinDirectory = (path, parent) => parent === "" || path === parent || path.startsWith(`${parent}/`);
-  const cancelDirectory = node => {
-    node.resumeMode = node.pending || (node.read?.isCurrent() ? node.read.mode : node.resumeMode);
-    node.scope.pause(); node.pending = null;
-    for (let i = directoryQueue.length - 1; i >= 0; --i) if (directoryQueue[i] === node) directoryQueue.splice(i, 1);
-    renderDirectoryStatus(node);
-  };
-  const renderDirectoryStatus = node => {
-    const status = node.status; status.replaceChildren(); status.classList.toggle("error", Boolean(node.error));
-    const loading = node.pending || (node.read?.isCurrent() && !node.read.signal.aborted);
-    const message = loading ? "Loading directory…" : node.error || (node.loaded && !node.entries.length ? "This directory is empty." : "");
-    if (message) { const text = document.createElement("span"); text.textContent = message; status.append(text); }
-    if (!loading && (node.error || node.cursor)) {
-      const button = document.createElement("button"); button.type = "button"; button.className = "quiet";
-      button.textContent = node.changed ? "Reload directory" : node.error ? "Retry" : "Load more";
-      button.addEventListener("click", () => queueDirectory(node, node.changed || node.stale || !node.loaded ? "replace" : "append"));
-      status.append(button);
-    }
-    status.hidden = !status.children.length;
-  };
-  const renderDirectory = node => {
-    const top = artifactList.scrollTop, left = artifactList.scrollLeft;
-    const tree = document.createDocumentFragment();
-    for (const entry of node.entries) {
-      if (entry.kind === "directory") {
-        let child = directories.get(entry.path);
-        if (!child) {
-          const details = document.createElement("details"); details.className = "artifact-directory";
-          details.dataset.fileDirectory = entry.path;
-          const summary = document.createElement("summary"); summary.textContent = entry.path.split("/").at(-1); summary.title = entry.path;
-          const rows = document.createElement("div"), status = document.createElement("p"); status.className = "notice"; status.hidden = true;
-          details.append(summary, rows, status);
-          child = newDirectory(entry.path, node, rows, status, details);
-          details.addEventListener("toggle", () => {
-            if (details.open) {
-              for (const descendant of directories.values()) if (withinDirectory(descendant.path, child.path) && directoryVisible(descendant)) {
-                descendant.scope.resume();
-                if (!descendant.changed && !descendant.error && (descendant.resumeMode || !descendant.loaded || descendant.stale))
-                  queueDirectory(descendant, descendant.resumeMode || "replace");
-              }
-            } else {
-              for (const descendant of directories.values()) if (withinDirectory(descendant.path, child.path)) cancelDirectory(descendant);
-            }
-          });
-        }
-        tree.append(child.details);
-      } else {
-        const row = document.createElement("div"); row.className = "session-file";
-        const link = document.createElement("a"); link.textContent = entry.path.split("/").at(-1); link.dataset.filePath = entry.path;
-        link.href = `/files/${encodeURIComponent(slug)}?artifact=${encodeURIComponent(entry.path)}`; link.title = entry.path;
-        if (entry.path === selectedPath) link.setAttribute("aria-current", "true");
-        link.addEventListener("click", event => {
-          if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.defaultPrevented) return;
-          event.preventDefault(); selectFile(entry.path);
-        });
-        row.append(link); tree.append(row);
+      if (path) void loadSelectedFile();
+    };
+    fileToggle?.addEventListener("click", () => {
+      fileMode = fileMode === "preview" ? "raw" : "preview"; fileMessage(""); void renderSelectedFile();
+    });
+    fileCopy?.addEventListener("click", async () => {
+      const text = fileText(), file = selectedFile, epoch = fileRenderEpoch;
+      if (text === null) return;
+      try { await navigator.clipboard.writeText(text); if (file === selectedFile && epoch === fileRenderEpoch && filesActive()) fileMessage("Content copied."); }
+      catch (_) { if (file === selectedFile && epoch === fileRenderEpoch && filesActive()) fileMessage("Unable to copy the content. Download the file instead.", true); }
+    });
+    // Each directory retains only pages explicitly requested by the user. Read
+    // scopes fence late results independently, while this queue caps concurrency.
+    const directories = new Map();
+    const directoryQueue = [];
+    let directoryReads = 0, filesPaused = false;
+    const newDirectory = (path, parent, rows, status, details = null) => {
+      const node = {path, parent, rows, status, details, entries: [], loaded: false, stale: true,
+        cursor: null, changed: false, error: "", pending: null, resumeMode: null, read: null, scope: createReadScope()};
+      directories.set(path, node); return node;
+    };
+    const rootDirectory = newDirectory("", null, artifactList, filesStatus);
+    const directoryVisible = node => {
+      for (let current = node; current.parent; current = current.parent) {
+        if (!current.details.open || !current.parent.entries.some(entry => entry.kind === "directory" && entry.path === current.path)) return false;
       }
-    }
-    node.rows.replaceChildren(tree); artifactList.scrollTop = top; artifactList.scrollLeft = left;
-    renderDirectoryStatus(node);
-    // A directory previously seen on a later page can reappear after refresh.
-    // Retain its expansion, but load fresh rows before using its old cursor.
-    for (const child of directories.values()) if (child.parent === node && directoryVisible(child)) {
-      child.scope.resume();
-      if (!child.changed && !child.error && (child.resumeMode || !child.loaded || child.stale)) queueDirectory(child, child.resumeMode || "replace");
-    }
-  };
-  const validDirectoryPage = (node, page) => page?.path === node.path && Array.isArray(page.entries) &&
-    (page.nextCursor === null || (typeof page.nextCursor === "string" && page.nextCursor.length > 0)) &&
-    page.entries.every(entry => typeof entry.path === "string" && ["directory", "file"].includes(entry.kind) &&
-      entry.path !== node.path && entry.path.split("/").slice(0, -1).join("/") === node.path);
-  const pumpDirectories = () => {
-    if (filesPaused || !filesActive()) return;
-    while (directoryReads < 2 && directoryQueue.length) {
-      const index = directoryQueue.findIndex(node => node.pending && !node.read && directoryVisible(node));
-      if (index < 0) break;
-      const [node] = directoryQueue.splice(index, 1);
-      const mode = node.pending, cursor = mode === "append" ? node.cursor : null;
-      node.pending = null; node.scope.resume();
-      const read = node.scope.begin(refreshPolicy.detailsDeadlineMs); read.mode = mode; node.read = read; ++directoryReads;
+      return true;
+    };
+    const withinDirectory = (path, parent) => parent === "" || path === parent || path.startsWith(`${parent}/`);
+    const cancelDirectory = node => {
+      node.resumeMode = node.pending || (node.read?.isCurrent() ? node.read.mode : node.resumeMode);
+      node.scope.pause(); node.pending = null;
+      for (let i = directoryQueue.length - 1; i >= 0; --i) if (directoryQueue[i] === node) directoryQueue.splice(i, 1);
       renderDirectoryStatus(node);
-      void (async () => {
-        try {
-          const page = await client.directory(node.path, cursor, {signal: read.signal});
-          if (!read.isCurrent() || read.signal.aborted || !filesActive()) return;
-          if (!validDirectoryPage(node, page)) throw new Error("Directory browsing is unavailable. Reload the page to update the portal.");
-          if (mode === "replace") {
-            const surviving = new Set(page.entries.filter(entry => entry.kind === "directory").map(entry => entry.path));
-            for (const child of Array.from(directories.values())) {
-              if (child.parent === node && !surviving.has(child.path)) {
-                for (const descendant of Array.from(directories.values())) if (withinDirectory(descendant.path, child.path)) {
-                  cancelDirectory(descendant); descendant.stale = true; descendant.cursor = null; descendant.resumeMode = null;
+    };
+    const renderDirectoryStatus = node => {
+      const status = node.status; status.replaceChildren(); status.classList.toggle("error", Boolean(node.error));
+      const loading = node.pending || (node.read?.isCurrent() && !node.read.signal.aborted);
+      const message = loading ? "Loading directory…" : node.error || (node.loaded && !node.entries.length ? "This directory is empty." : "");
+      if (message) { const text = document.createElement("span"); text.textContent = message; status.append(text); }
+      if (!loading && (node.error || node.cursor)) {
+        const button = document.createElement("button"); button.type = "button"; button.className = "quiet";
+        button.textContent = node.changed ? "Reload directory" : node.error ? "Retry" : "Load more";
+        button.addEventListener("click", () => queueDirectory(node, node.changed || node.stale || !node.loaded ? "replace" : "append"));
+        status.append(button);
+      }
+      status.hidden = !status.children.length;
+    };
+    const renderDirectory = node => {
+      const top = artifactList.scrollTop, left = artifactList.scrollLeft;
+      const tree = document.createDocumentFragment();
+      for (const entry of node.entries) {
+        if (entry.kind === "directory") {
+          let child = directories.get(entry.path);
+          if (!child) {
+            const details = document.createElement("details"); details.className = "artifact-directory";
+            details.dataset.fileDirectory = entry.path;
+            const summary = document.createElement("summary"); summary.textContent = entry.path.split("/").at(-1); summary.title = entry.path;
+            const rows = document.createElement("div"), status = document.createElement("p"); status.className = "notice"; status.hidden = true;
+            details.append(summary, rows, status);
+            child = newDirectory(entry.path, node, rows, status, details);
+            details.addEventListener("toggle", () => {
+              if (details.open) {
+                for (const descendant of directories.values()) if (withinDirectory(descendant.path, child.path) && directoryVisible(descendant)) {
+                  descendant.scope.resume();
+                  if (!descendant.changed && !descendant.error && (descendant.resumeMode || !descendant.loaded || descendant.stale))
+                    queueDirectory(descendant, descendant.resumeMode || "replace");
+                }
+              } else {
+                for (const descendant of directories.values()) if (withinDirectory(descendant.path, child.path)) cancelDirectory(descendant);
+              }
+            });
+          }
+          tree.append(child.details);
+        } else {
+          const row = document.createElement("div"); row.className = "session-file";
+          const link = document.createElement("a"); link.textContent = entry.path.split("/").at(-1); link.dataset.filePath = entry.path;
+          link.href = `/files/${encodeURIComponent(slug)}?artifact=${encodeURIComponent(entry.path)}`; link.title = entry.path;
+          if (entry.path === selectedPath) link.setAttribute("aria-current", "true");
+          link.addEventListener("click", event => {
+            if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.defaultPrevented) return;
+            event.preventDefault(); selectFile(entry.path);
+          });
+          row.append(link); tree.append(row);
+        }
+      }
+      node.rows.replaceChildren(tree); artifactList.scrollTop = top; artifactList.scrollLeft = left;
+      renderDirectoryStatus(node);
+      // A directory previously seen on a later page can reappear after refresh.
+      // Retain its expansion, but load fresh rows before using its old cursor.
+      for (const child of directories.values()) if (child.parent === node && directoryVisible(child)) {
+        child.scope.resume();
+        if (!child.changed && !child.error && (child.resumeMode || !child.loaded || child.stale)) queueDirectory(child, child.resumeMode || "replace");
+      }
+    };
+    const validDirectoryPage = (node, page) => page?.path === node.path && Array.isArray(page.entries) &&
+      (page.nextCursor === null || (typeof page.nextCursor === "string" && page.nextCursor.length > 0)) &&
+      page.entries.every(entry => typeof entry.path === "string" && ["directory", "file"].includes(entry.kind) &&
+        entry.path !== node.path && entry.path.split("/").slice(0, -1).join("/") === node.path);
+    const pumpDirectories = () => {
+      if (filesPaused || !filesActive()) return;
+      while (directoryReads < 2 && directoryQueue.length) {
+        const index = directoryQueue.findIndex(node => node.pending && !node.read && directoryVisible(node));
+        if (index < 0) break;
+        const [node] = directoryQueue.splice(index, 1);
+        const mode = node.pending, cursor = mode === "append" ? node.cursor : null;
+        node.pending = null; node.scope.resume();
+        const read = node.scope.begin(refreshPolicy.detailsDeadlineMs); read.mode = mode; node.read = read; ++directoryReads;
+        renderDirectoryStatus(node);
+        void (async () => {
+          try {
+            const page = await client.directory(node.path, cursor, {signal: read.signal});
+            if (!read.isCurrent() || read.signal.aborted || !filesActive()) return;
+            if (!validDirectoryPage(node, page)) throw new Error("Directory browsing is unavailable. Reload the page to update the portal.");
+            if (mode === "replace") {
+              const surviving = new Set(page.entries.filter(entry => entry.kind === "directory").map(entry => entry.path));
+              for (const child of Array.from(directories.values())) {
+                if (child.parent === node && !surviving.has(child.path)) {
+                  for (const descendant of Array.from(directories.values())) if (withinDirectory(descendant.path, child.path)) {
+                    cancelDirectory(descendant); descendant.stale = true; descendant.cursor = null; descendant.resumeMode = null;
+                  }
                 }
               }
             }
+            node.entries = mode === "append" ? [...node.entries, ...page.entries] : page.entries;
+            node.cursor = page.nextCursor; node.loaded = true; node.stale = false; node.changed = false; node.error = ""; node.resumeMode = null;
+            renderDirectory(node);
+          } catch (error) {
+            if (!read.isCurrent() || !filesActive()) return;
+            node.changed = error.status === 409 && error.code === "directory_changed";
+            if (node.changed) { node.cursor = null; node.stale = true; }
+            node.resumeMode = null;
+            node.error = error.status === 404 ? "Directory browsing is unavailable. Reload the page or retry this directory." : read.error(error).message;
+          } finally {
+            read.finish(); --directoryReads;
+            if (node.read === read) node.read = null;
+            renderDirectoryStatus(node); pumpDirectories();
           }
-          node.entries = mode === "append" ? [...node.entries, ...page.entries] : page.entries;
-          node.cursor = page.nextCursor; node.loaded = true; node.stale = false; node.changed = false; node.error = ""; node.resumeMode = null;
-          renderDirectory(node);
-        } catch (error) {
-          if (!read.isCurrent() || !filesActive()) return;
-          node.changed = error.status === 409 && error.code === "directory_changed";
-          if (node.changed) { node.cursor = null; node.stale = true; }
-          node.resumeMode = null;
-          node.error = error.status === 404 ? "Directory browsing is unavailable. Reload the page or retry this directory." : read.error(error).message;
-        } finally {
-          read.finish(); --directoryReads;
-          if (node.read === read) node.read = null;
-          renderDirectoryStatus(node); pumpDirectories();
-        }
-      })();
-    }
-  };
-  const queueDirectory = (node, mode) => {
-    if (filesPaused || !filesActive() || !directoryVisible(node) || node.pending || (node.read && node.read.isCurrent())) return;
-    node.pending = mode; node.error = "";
-    if (!directoryQueue.includes(node)) directoryQueue.push(node);
-    renderDirectoryStatus(node); pumpDirectories();
-  };
-  const refreshFiles = () => {
-    const targets = Array.from(directories.values()).filter(node => node === rootDirectory || (node.loaded && directoryVisible(node)));
-    for (const node of directories.values()) {
-      cancelDirectory(node); node.stale = true; node.cursor = null; node.changed = false; node.resumeMode = null;
-    }
-    for (const node of targets) queueDirectory(node, "replace");
-    if (selectedPath) {
-      fileReads.pause(); if (filesActive()) fileReads.resume(); fileRead = null; fileStale = true;
-      void loadSelectedFile();
-    }
-  };
-  const pauseFiles = () => {
-    filesPaused = true; for (const node of directories.values()) cancelDirectory(node);
-    fileReads.pause(); if (fileNeedsRender) ++fileRenderEpoch;
-  };
-  const resumeFiles = () => {
-    if (!filesActive()) return;
-    filesPaused = false; fileReads.resume();
-    for (const node of directories.values()) if (directoryVisible(node)) {
-      node.scope.resume(); if ((node.resumeMode || !node.loaded || node.stale) && !node.changed && !node.error) queueDirectory(node, node.resumeMode || "replace");
-    }
-    if (selectedPath && (!selectedFile || fileStale)) void loadSelectedFile();
-    else if (selectedFile && fileNeedsRender) void renderSelectedFile();
-    pumpDirectories();
-  };
-  filesRefresh?.addEventListener("click", () => { refreshFiles(); });
-  document.addEventListener("session-section-change", event => { if (event.detail === "files") resumeFiles(); else pauseFiles(); });
-  if (artifactList) { updateFileControls(); resumeFiles(); }
+        })();
+      }
+    };
+    const queueDirectory = (node, mode) => {
+      if (filesPaused || !filesActive() || !directoryVisible(node) || node.pending || (node.read && node.read.isCurrent())) return;
+      node.pending = mode; node.error = "";
+      if (!directoryQueue.includes(node)) directoryQueue.push(node);
+      renderDirectoryStatus(node); pumpDirectories();
+    };
+    const refreshFiles = () => {
+      const targets = Array.from(directories.values()).filter(node => node === rootDirectory || (node.loaded && directoryVisible(node)));
+      for (const node of directories.values()) {
+        cancelDirectory(node); node.stale = true; node.cursor = null; node.changed = false; node.resumeMode = null;
+      }
+      for (const node of targets) queueDirectory(node, "replace");
+      if (selectedPath) {
+        fileReads.pause(); if (filesActive()) fileReads.resume(); fileRead = null; fileStale = true;
+        void loadSelectedFile();
+      }
+    };
+    const pauseFiles = () => {
+      filesPaused = true; for (const node of directories.values()) cancelDirectory(node);
+      fileReads.pause(); if (fileNeedsRender) ++fileRenderEpoch;
+    };
+    const resumeFiles = () => {
+      if (!filesActive()) return;
+      filesPaused = false; fileReads.resume();
+      for (const node of directories.values()) if (directoryVisible(node)) {
+        node.scope.resume(); if ((node.resumeMode || !node.loaded || node.stale) && !node.changed && !node.error) queueDirectory(node, node.resumeMode || "replace");
+      }
+      if (selectedPath && (!selectedFile || fileStale)) void loadSelectedFile();
+      else if (selectedFile && fileNeedsRender) void renderSelectedFile();
+      pumpDirectories();
+    };
+    filesRefresh?.addEventListener("click", () => { refreshFiles(); });
+    document.addEventListener("session-section-change", event => { if (event.detail === "files") resumeFiles(); else pauseFiles(); });
+    updateFileControls(); resumeFiles();
+    const clear = () => {
+      pauseFiles();
+      selectFile("");
+      directories.clear();
+      directories.set("", rootDirectory);
+      Object.assign(rootDirectory, {entries: [], cursor: null, loaded: false, stale: true, changed: false, error: "", resumeMode: null});
+      artifactList.replaceChildren();
+      renderDirectoryStatus(rootDirectory);
+    };
+    return {pause: pauseFiles, resume: resumeFiles, clear};
+  }
+  const {pause: pauseFiles, resume: resumeFiles} = mountSessionFiles({slug, client});
 
   const pageReads = createReadScope();
   if (document.getElementById("monitors")) {
@@ -6303,7 +6408,7 @@
     if (repositoryReview || repositoryReviewLoading) return repositoryReviewLoading;
     const element = document.getElementById("repositories");
     if (!element) return;
-    repositoryReviewLoading = import("/static/repository-review.js?v=12").then((module) => {
+    repositoryReviewLoading = import("/static/repository-review.js?v=13").then((module) => {
       repositoryReview = module.mount({
         slug, element, nonce: document.querySelector('meta[name="style-nonce"]')?.content || "",
         createCopyButton: conversationAssets.createCopyButton,
@@ -6390,7 +6495,7 @@
   }});
   const refreshSessionDetails = async () => {
     liveSettingsController?.refreshProvider(); teamSettingsController?.refreshProvider();
-    if (detailsRead?.isCurrent() || pageReads.paused || document.hidden || !artifactList) return;
+    if (detailsRead?.isCurrent() || pageReads.paused || document.hidden || !document.getElementById("session-files")) return;
     if (detailsTimer !== null) clearTimeout(detailsTimer);
     const read = pageReads.begin(refreshPolicy.detailsDeadlineMs);
     detailsRead = read;

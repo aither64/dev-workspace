@@ -18,6 +18,9 @@ func handleSnajpagentRuntime(args []string) error {
 	if len(args) > 0 && args[0] == "retained-inventory" {
 		return handleSnajpagentInventory(args[1:])
 	}
+	if len(args) > 0 && args[0] == "worktree" {
+		return handleSnajpagentWorktree(args[1:])
+	}
 	if len(args) > 0 && args[0] == "archive-preflight" {
 		return handleSnajpagentArchivePreflight(args[1:])
 	}

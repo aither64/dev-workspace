@@ -9,9 +9,15 @@ async function main() {
   try {
     const page = await browser.newPage({ignoreHTTPSErrors: true});
     const errors = [];
-    let reads = 0;
+    let reads = 0, fileReads = 0, repositoryReads = 0;
     page.on("pageerror", error => errors.push(error.message));
     page.on("request", request => {
+      const path = new URL(request.url());
+      if (path.pathname.endsWith("/directory") || path.search === "?section=repositories") {
+        assert.match(request.headers()["x-workspace-conversation-scope"], /^[0-9a-f]{64}$/);
+        if (path.pathname.endsWith("/directory")) fileReads++;
+        else repositoryReads++;
+      }
       if (!request.url().endsWith("/details?section=resources")) return;
       assert.match(request.headers()["x-workspace-conversation-scope"], /^[0-9a-f]{64}$/);
       reads++;
@@ -33,6 +39,18 @@ async function main() {
     const notice = page.locator("#session-resources-status");
     await expect(page.locator("#transcript .message")).toHaveCount(2);
     assert.equal(reads, 0, "conversation did not sample");
+    {
+      assert.equal(fileReads + repositoryReads, 0, "conversation did not load hidden panels");
+      await page.getByRole("tab", {name: "Files", exact: true}).click();
+      await expect.poll(() => fileReads).toBe(1);
+      await page.getByRole("tab", {name: "Repositories", exact: true}).click();
+      await expect(page.getByRole("heading", {name: "Repositories", exact: true})).toBeVisible();
+      assert.equal(repositoryReads, 1);
+      await page.goBack();
+      await expect(page.getByRole("tab", {name: "Files", exact: true})).toHaveAttribute("aria-selected", "true");
+      await page.goBack();
+      await expect(conversation).toHaveAttribute("aria-selected", "true");
+    }
     await conversation.focus();
     await conversation.press("ArrowDown");
     await expect(resources).toBeFocused();

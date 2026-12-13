@@ -31,6 +31,7 @@ type snajpagentArchiveOptions struct {
 	hostProfile, transitionLock, authorityDir, slug, operation string
 	kind, archivedFrom                                         string
 	transitionFD, creationFD, runtimeFD                        int
+	worktree                                                   bool
 }
 
 type snajpagentArchiveRecord = portalweb.SnajpagentArchiveRecord
@@ -46,15 +47,23 @@ type snajpagentArchiveCommandScope struct {
 }
 
 func parseSnajpagentArchive(args []string) (snajpagentArchiveOptions, error) {
-	var options snajpagentArchiveOptions
+	return parseSnajpagentRuntimeLocks(args, false)
+}
+
+func parseSnajpagentRuntimeLocks(args []string, worktree bool) (snajpagentArchiveOptions, error) {
+	options := snajpagentArchiveOptions{worktree: worktree}
 	var transitionFD, creationFD, runtimeFD string
 	fields := map[string]*string{
 		"--workspace": &options.workspace, "--workspace-name": &options.workspaceName,
 		"--registry": &options.registry, "--state-root": &options.stateRoot,
 		"--package-root": &options.packageRoot, "--host-profile": &options.hostProfile,
 		"--transition-lock": &options.transitionLock, "--authority-dir": &options.authorityDir,
-		"--slug": &options.slug, "--operation-id": &options.operation,
-		"--transition-fd": &transitionFD, "--creation-fd": &creationFD, "--runtime-fd": &runtimeFD,
+		"--slug":          &options.slug,
+		"--transition-fd": &transitionFD, "--runtime-fd": &runtimeFD,
+	}
+	if !worktree {
+		fields["--operation-id"] = &options.operation
+		fields["--creation-fd"] = &creationFD
 	}
 	if len(args) != 2*len(fields) {
 		return options, errSnajpagentArchive
@@ -74,7 +83,7 @@ func parseSnajpagentArchive(args []string) (snajpagentArchiveOptions, error) {
 		}
 	}
 	if !workspaceNamePattern.MatchString(options.workspaceName) || !session.ValidSlug(options.slug) ||
-		!snajpagentArchiveID.MatchString(options.operation) ||
+		!worktree && !snajpagentArchiveID.MatchString(options.operation) ||
 		options.transitionLock != filepath.Join(options.stateRoot, "transition.lock") {
 		return options, errSnajpagentArchive
 	}
@@ -82,7 +91,7 @@ func parseSnajpagentArchive(args []string) (snajpagentArchiveOptions, error) {
 	if options.transitionFD, err = strconv.Atoi(transitionFD); err != nil || options.transitionFD < 3 {
 		return options, errSnajpagentArchive
 	}
-	if options.creationFD, err = strconv.Atoi(creationFD); err != nil || options.creationFD < 3 {
+	if options.creationFD, err = strconv.Atoi(creationFD); !worktree && (err != nil || options.creationFD < 3) {
 		return options, errSnajpagentArchive
 	}
 	if options.runtimeFD, err = strconv.Atoi(runtimeFD); err != nil || options.runtimeFD < 3 ||
@@ -138,27 +147,37 @@ func writeSnajpagentShutdownSample(options snajpagentArchiveOptions) error {
 
 func openSnajpagentArchiveCommand(options snajpagentArchiveOptions) (*snajpagentArchiveCommandScope, error) {
 	transition := os.NewFile(uintptr(options.transitionFD), "snajpagent archive transition")
-	creation := os.NewFile(uintptr(options.creationFD), "snajpagent archive creation")
+	var creation *os.File
+	if !options.worktree {
+		creation = os.NewFile(uintptr(options.creationFD), "snajpagent archive creation")
+	}
 	runtime := os.NewFile(uintptr(options.runtimeFD), "snajpagent archive runtime")
-	if transition == nil || creation == nil || runtime == nil {
+	if transition == nil || !options.worktree && creation == nil || runtime == nil {
 		return nil, errSnajpagentArchive
 	}
 	fail := func() (*snajpagentArchiveCommandScope, error) {
 		transition.Close()
-		creation.Close()
+		if creation != nil {
+			creation.Close()
+		}
 		runtime.Close()
 		return nil, errSnajpagentArchive
 	}
-	for _, fd := range []int{options.transitionFD, options.creationFD, options.runtimeFD} {
+	lockFDs := []int{options.transitionFD, options.runtimeFD}
+	lockPaths := []string{options.transitionLock, filepath.Join(options.authorityDir, options.slug+".lock")}
+	lockModes := []string{"shared", "exclusive"}
+	if !options.worktree {
+		lockFDs = append(lockFDs, options.creationFD)
+		lockPaths = append(lockPaths, filepath.Join(options.authorityDir, options.slug+".creation.lock"))
+		lockModes = append(lockModes, "exclusive")
+	}
+	for _, fd := range lockFDs {
 		if _, err := unix.FcntlInt(uintptr(fd), unix.F_SETFD, unix.FD_CLOEXEC); err != nil {
 			return fail()
 		}
 	}
-	lockPaths := []string{options.transitionLock, filepath.Join(options.authorityDir, options.slug+".creation.lock"),
-		filepath.Join(options.authorityDir, options.slug+".lock")}
-	lockModes := []string{"shared", "exclusive", "exclusive"}
 	checkLocks := func() bool {
-		for i, fd := range []int{options.transitionFD, options.creationFD, options.runtimeFD} {
+		for i, fd := range lockFDs {
 			if !snajpagentArchiveLock(fd, lockPaths[i], lockModes[i]) {
 				return false
 			}
@@ -186,7 +205,12 @@ func openSnajpagentArchiveCommand(options snajpagentArchiveOptions) (*snajpagent
 	serve := serveOptions{workspace: options.workspace, workspaceName: options.workspaceName,
 		userStateRoot: options.stateRoot, packageRoot: options.packageRoot, registrationMarker: options.registry,
 		hostProfile: options.hostProfile, transitionLock: options.transitionLock, authorityDir: options.authorityDir}
-	services, cold, err := loadAttachSnajpagentNewCold(ctx, serve, registration, registration)
+	load := loadAttachSnajpagentNewCold
+	if options.worktree {
+		serve.snajpagentReadAudience = registration
+		load = loadServeSnajpagentNewCold
+	}
+	services, cold, err := load(ctx, serve, registration, registration)
 	if err != nil || services == nil || services.CheckAuthority == nil || cold == nil || cold(ctx, transition) != nil {
 		cancel()
 		return fail()
@@ -209,7 +233,7 @@ func openSnajpagentArchiveCommand(options snajpagentArchiveOptions) (*snajpagent
 	services.NixStore = authority.NixStore
 	services.AuthDirectory = snajpagentNewAuthDirectory(authority)
 	services.CheckHistoryPair = services.CheckAuthority
-	config := portalweb.Config{Workspace: options.workspace, WorkspaceName: options.workspaceName,
+	config := portalweb.Config{CheckSnajpagentColdAdmission: cold, Workspace: options.workspace, WorkspaceName: options.workspaceName,
 		UserStateRoot: options.stateRoot, PackageRoot: options.packageRoot, AuthorityDir: options.authorityDir,
 		TransitionLock: options.transitionLock, SnajpagentNew: services}
 	return &snajpagentArchiveCommandScope{ctx: ctx, cancel: cancel, options: options,
@@ -220,7 +244,9 @@ func openSnajpagentArchiveCommand(options snajpagentArchiveOptions) (*snajpagent
 func (s *snajpagentArchiveCommandScope) close() {
 	s.cancel()
 	s.transition.Close()
-	s.creation.Close()
+	if s.creation != nil {
+		s.creation.Close()
+	}
 	s.runtime.Close()
 }
 
