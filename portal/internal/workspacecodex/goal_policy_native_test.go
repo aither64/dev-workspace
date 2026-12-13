@@ -187,7 +187,7 @@ func TestNativeGoalPolicyRetainedOverlay(t *testing.T) {
 		t.Fatal("enabled policy injection started a turn")
 	}
 	enabled := send(2)
-	if !bytes.Contains(enabled, []byte(automaticGoalInstructions)) {
+	if !bytes.Contains(enabled, []byte(automaticGoalInstructions)) || !bytes.Contains(enabled, []byte("routine progress alone require no goal read or write")) {
 		t.Fatal("native next request omitted enabled developer policy")
 	}
 	before = hits.Load()

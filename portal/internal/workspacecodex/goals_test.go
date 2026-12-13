@@ -37,6 +37,21 @@ func TestGoalPolicyPreservesRoleAndAccessAndRevokesPriorAutomaticPermission(t *t
 	}
 }
 
+func TestGoalPolicyFollowUpGuidanceUsesOnlyTheRetainedItem(t *testing.T) {
+	scope := userstate.GoalPolicyScope{Workspace: "/workspace", Slug: "example", Root: "lead", Thread: "lead"}
+	enabled := GoalPolicyInstructions(scope, true)
+	disabled := GoalPolicyInstructions(scope, false)
+	bound := goalThreadPolicy(LeadThreadPolicy(scope.Slug, scope.Workspace, "Frozen role"), true)
+	for _, rule := range []string{
+		"when the user changes scope", "recovery leaves the current goal uncertain", "resolve a write conflict",
+		"Team and peer reports, monitor events, queue notices, tool results and routine progress alone require no goal read or write",
+	} {
+		if !strings.Contains(enabled, rule) || strings.Contains(disabled, rule) || strings.Contains(bound.DeveloperInstructions, rule) {
+			t.Errorf("follow-up rule must apply only to the enabled retained item: %q", rule)
+		}
+	}
+}
+
 func TestPendingGoalPreferenceNeverAuthorizesMaintenance(t *testing.T) {
 	for _, p := range []userstate.GoalPolicy{{Enabled: false}, {Enabled: false, Pending: true}, {Enabled: true, Pending: true}} {
 		if requireAutomaticGoalPolicy(p) == nil {

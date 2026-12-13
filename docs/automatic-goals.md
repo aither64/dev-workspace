@@ -51,8 +51,15 @@ request. Questions, quoted text and peer reports do not by themselves authorize
 a new task. Progress, status and informational messages require no goal write.
 Paused, blocked and limited work requires an explicit user Resume.
 
-For an actionable follow-up, the lead reads native `get_goal` and reconciles the
-request through `maintain_goal`. All five fields are required:
+The lead handles goal maintenance in the current response. It reads
+`get_goal` when the user changes scope, when recovery leaves the goal
+uncertain or when resolving a write conflict. Team reports, peer messages,
+monitor events, queue notices, tool results and progress alone require no
+goal read or write. The lead interprets intent. The workspace runs no
+separate model or periodic check for these decisions.
+
+For a user change to the current task, the lead calls `maintain_goal`
+with all five fields.
 
 | Field | Meaning |
 | --- | --- |
@@ -134,10 +141,16 @@ the transition lock before it checks the lead, turn and goal permission. If the
 profile changes during a call and the result is uncertain, check the current
 goal before deciding whether another change is needed.
 
-After a real helper cutover, existing opted-in leads also need an explicit
-retained-policy refresh. Updating the helper does not replace developer text
-already retained in a warm native thread. POST the existing setting and its exact
-current expectations to `/api/sessions/<slug>/goal-policy`, adding `refresh: true`:
+The helper that launched with Codex still answers `tools/list`. Tool descriptions
+change at the next daemon cutover, even if a client reconnects sooner. The
+lead receives follow-up guidance separately, in a retained developer message
+at creation or policy activation. This keeps the thread policy used to prove
+retry and provider fallback unchanged during a compatible profile switch.
+
+Existing opted-in leads need an explicit refresh to receive new guidance.
+You can refresh an idle lead independently of the daemon cutover. POST the
+existing setting and its exact current expectations to
+`/api/sessions/<slug>/goal-policy` with `refresh: true`.
 
 ```json
 {"enabled":true,"expectedEnabled":true,"expectedPending":false,"refresh":true}

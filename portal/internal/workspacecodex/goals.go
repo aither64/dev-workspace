@@ -128,7 +128,12 @@ func LeadThreadPolicyWithGoals(ctx context.Context, stateRoot, workspace, slug, 
 func GoalPolicyInstructions(scope userstate.GoalPolicyScope, enabled bool) string {
 	text := automaticGoalDisabledInstructions
 	if enabled {
-		text = automaticGoalInstructions
+		// Retry and provider fallback compare the entire thread policy with
+		// the saved binding. Clarify follow-ups in the retained developer
+		// item so a live package switch preserves proof for active turns.
+		text = automaticGoalInstructions + "\nFor goal maintenance, an actionable follow-up is a change in scope requested by this session's user. " +
+			"Handle it in the current response. Read get_goal when the user changes scope, when recovery leaves the current goal uncertain, or to resolve a write conflict. " +
+			"Team and peer reports, monitor events, queue notices, tool results and routine progress alone require no goal read or write."
 	}
 	return fmt.Sprintf("Automatic goal policy for workspace %q, session %q, native lead %q. "+
 		"This item replaces earlier automatic goal policy for this lead. Its grant does not apply to copied history, a fork, a specialist or a replacement native thread.\n%s",
