@@ -28,7 +28,9 @@ func shutdownWireReceipt(request PrepareShutdownRequest, status ReceiptStatus) w
 		"session": request.Owner.SessionID, "instance": request.Owner.InstanceID, "generation": request.Generation,
 		"watermark": directWireWatermark(DirectRequest{Watermark: request.Watermark}),
 	}
-	reply["draft_cleared"] = 0
+	if status != Pending {
+		reply["draft_cleared"] = 0
+	}
 	return reply
 }
 
@@ -87,12 +89,14 @@ func TestPrepareShutdownRetainsExactBufferedProof(t *testing.T) {
 
 func TestLookupPrepareShutdownReceiptIsPassiveAndExact(t *testing.T) {
 	request := shutdownFixtureRequest()
-	for _, mode := range []string{"prepared", "rejected", "missing"} {
+	for _, mode := range []string{"pending", "prepared", "rejected", "missing"} {
 		t.Run(mode, func(t *testing.T) {
 			socket := startOwner(t, func(o ownerFixture) {
 				o.hello(PrepareShutdownCapability, "receipts")
 				o.want(wireObject{"type": "receipt", "id": request.RequestID})
 				switch mode {
+				case "pending":
+					o.reply(shutdownWireReceipt(request, Pending))
 				case "prepared":
 					o.reply(shutdownPrepared(request, ""))
 				case "rejected":
@@ -110,6 +114,10 @@ func TestLookupPrepareShutdownReceiptIsPassiveAndExact(t *testing.T) {
 				t.Fatal(err)
 			}
 			switch mode {
+			case "pending":
+				if got != (PrepareShutdownReceipt{Request: request, Status: Pending, Scoped: true}) || !got.ScopedFor(request) {
+					t.Fatalf("pending lookup = %+v", got)
+				}
 			case "prepared":
 				if got.Status != Prepared || !got.Scoped || !got.Proof.DirectCovered || got.Proof.InitialRequestID == "" {
 					t.Fatalf("prepared lookup = %+v", got)
@@ -122,6 +130,58 @@ func TestLookupPrepareShutdownReceiptIsPassiveAndExact(t *testing.T) {
 				if got != (PrepareShutdownReceipt{Request: request, Status: Unknown}) {
 					t.Fatalf("bare lookup miss = %+v", got)
 				}
+			}
+		})
+	}
+}
+
+func TestPrepareShutdownReceiptRejectsWrongShape(t *testing.T) {
+	request := shutdownFixtureRequest()
+	for _, test := range []struct {
+		name   string
+		status ReceiptStatus
+		lookup bool
+		mutate func(wireObject)
+	}{
+		{"pending with terminal draft field", Pending, false, func(reply wireObject) { reply["draft_cleared"] = 0 }},
+		{"pending unexpected proof", Pending, true, func(reply wireObject) { reply["direct_covered"] = true }},
+		{"pending wrong operation", Pending, true, func(reply wireObject) { reply["operation"] = "submit_direct" }},
+		{"pending wrong id", Pending, false, func(reply wireObject) { reply["id"] = strings.Repeat("4", 32) }},
+		{"pending wrong generation", Pending, false, func(reply wireObject) {
+			reply["expected"].(wireObject)["generation"] = request.Generation + 1
+		}},
+		{"pending wrong boundary", Pending, true, func(reply wireObject) {
+			reply["expected"].(wireObject)["watermark"].(wireObject)["end"] = request.Watermark.End + 1
+		}},
+		{"prepared missing draft field", Prepared, false, func(reply wireObject) { delete(reply, "draft_cleared") }},
+		{"rejected nonzero draft field", Rejected, true, func(reply wireObject) { reply["draft_cleared"] = 1 }},
+		{"bare live miss", Unknown, false, func(reply wireObject) {
+			delete(reply, "operation")
+			delete(reply, "expected")
+			delete(reply, "draft_cleared")
+		}},
+		{"scoped passive miss", Unknown, true, func(wireObject) {}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			reply := shutdownWireReceipt(request, test.status)
+			switch test.status {
+			case Prepared:
+				reply = shutdownPrepared(request, "")
+			case Rejected:
+				reply["seq"], reply["event"] = 0, "owner is not at the prepared frontier"
+			}
+			test.mutate(reply)
+			data, err := jsonMarshalWire(reply)
+			if err != nil {
+				t.Fatal(err)
+			}
+			message, err := decodeObject(data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, err := decodePrepareShutdownReceipt(message, request, test.lookup); !errors.Is(err, ErrProtocol) ||
+				got != (PrepareShutdownReceipt{}) {
+				t.Fatalf("invalid receipt accepted: %+v, %v", got, err)
 			}
 		})
 	}

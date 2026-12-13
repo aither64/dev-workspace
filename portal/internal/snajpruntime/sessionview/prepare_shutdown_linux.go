@@ -187,18 +187,22 @@ func decodePrepareShutdownReceipt(reply message, target PrepareShutdownRequest, 
 		return receipt, nil
 	}
 	var operation string
-	var draftCleared uint64
 	if !reply.read("operation", &operation) || operation != PrepareShutdownCapability ||
-		!matchesPrepareShutdownExpectation(reply["expected"], target) ||
-		!reply.read("draft_cleared", &draftCleared) || draftCleared != 0 {
+		!matchesPrepareShutdownExpectation(reply["expected"], target) {
 		return PrepareShutdownReceipt{}, protocolField("shutdown preparation expectation")
 	}
 	receipt.Scoped = true
-	switch receipt.Status {
-	case Pending:
-		if len(reply) != 6 {
+	if receipt.Status == Pending {
+		if len(reply) != 5 {
 			return PrepareShutdownReceipt{}, ErrProtocol
 		}
+		return receipt, nil
+	}
+	var draftCleared uint64
+	if !reply.read("draft_cleared", &draftCleared) || draftCleared != 0 {
+		return PrepareShutdownReceipt{}, protocolField("shutdown preparation draft")
+	}
+	switch receipt.Status {
 	case Prepared:
 		fields := 10
 		if _, present := reply["auth_revision"]; present {
