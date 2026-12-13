@@ -197,6 +197,34 @@ class WorkspaceHostTest < Minitest::Test
     end
   end
 
+  def test_native_creation_receipts_require_the_paired_forward_inventory
+    Dir.mktmpdir do |directory|
+      _package, entry, host = registration_host(directory)
+      workspace = entry.fetch('root')
+      slug = '2026-12-13-native-receipt'
+      creations = host.send(:private_portal_creation_directory, entry)
+      unless creations
+        key = "#{File.basename(workspace)}-#{Digest::SHA256.hexdigest(workspace)[0, 16]}"
+        creations = File.join(host.instance_variable_get(:@state), 'portal', key, 'creations')
+        FileUtils.mkdir_p(creations, mode: 0o700)
+      end
+      path = File.join(creations, "#{slug}.json")
+      { 6 => 'new', 7 => 'fork', 8 => 'plan' }.each do |schema, kind|
+        request = { 'backend' => 'snajpagent', 'kind' => kind, 'slug' => slug }
+        receipt = { 'schema' => schema, 'workspace' => workspace, 'request' => request, 'snajpagent' => {} }
+        File.write(path, JSON.generate(receipt))
+        File.chmod(0o600, path)
+        assert_empty host.send(:unfinished_portal_managed_creations, entry, snajpagent_recovery: true)
+        assert_raises(DevWorkspaceHost::Error) { host.send(:unfinished_portal_managed_creations, entry) }
+        request['kind'] = 'ordinary'
+        File.write(path, JSON.generate(receipt))
+        assert_raises(DevWorkspaceHost::Error) do
+          host.send(:unfinished_portal_managed_creations, entry, snajpagent_recovery: true)
+        end
+      end
+    end
+  end
+
   def test_provider_plan_receipts_survive_managed_and_direct_host_inspection
     Dir.mktmpdir do |directory|
       _package, entry, host = registration_host(directory)

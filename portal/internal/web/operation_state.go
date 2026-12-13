@@ -353,6 +353,7 @@ func operationRedirect(slug, kind string) string {
 }
 
 func (operation *lifecycleOperation) applyProgressOptions(progress session.LifecycleProgress) {
+	operation.Managed = operation.Managed || progress.ManagedDrain || progress.ManagedRevive != nil
 	operation.Options.CodexTargets = progress.CodexTargets.Clone()
 	operation.Options.JournalID = progress.JournalID
 	operation.Options.JournalExpected = true

@@ -152,7 +152,7 @@ func piTeamHeader(data []byte, limit int) (int, error) {
 		return 0, errors.New("invalid retained record JSON")
 	}
 	var schema int
-	if json.Unmarshal(fields["schema"], &schema) != nil || (schema != 1 && schema != 2 && schema != 3 && schema != 4 && schema != 5) {
+	if json.Unmarshal(fields["schema"], &schema) != nil || schema < 1 || schema > 6 {
 		return 0, errors.New("unsupported retained record schema")
 	}
 	if schema == 1 {
@@ -264,6 +264,9 @@ func (s *piTeamScanner) inventory(ctx context.Context, namespace, kind string, l
 				return err
 			}
 			schema, err := piTeamHeader(data, limit)
+			if err == nil && schema == 6 && kind != "roster" {
+				err = errors.New("unsupported schema for retained store")
+			}
 			if err == nil {
 				err = consume(owners[entry.Name()], path, data, schema)
 			}
@@ -343,6 +346,14 @@ func (s *piTeamScanner) roster(workspace, path string, data []byte, schema int) 
 		return err
 	}
 	slug := strings.TrimSuffix(filepath.Base(path), ".json")
+	if schema == 6 {
+		if record.Snajpagent == nil || record.Snajpagent.Workspace != workspace || record.Snajpagent.Slug != slug {
+			return errors.New("managed roster path differs")
+		}
+		// Native inventory owns these claims. The Pi result must not promote
+		// a snajpagent roster into a Pi execution or package requirement.
+		return nil
+	}
 	if schema == 1 {
 		if record.Legacy == nil || record.Legacy.Workspace != workspace || record.Legacy.Slug != slug {
 			return errors.New("legacy roster path differs")
@@ -421,7 +432,9 @@ func (s *piTeamScanner) communication(workspace, path string, data []byte, schem
 		return errors.New("communication workspace differs")
 	}
 	before := len(s.claims)
+	native := false
 	endpoint := func(kind, id string, e communication.EndpointRecord) error {
+		native = native || e.Snajpagent != nil
 		if e.Pi == nil {
 			return nil
 		}
@@ -441,7 +454,7 @@ func (s *piTeamScanner) communication(workspace, path string, data []byte, schem
 			}
 		}
 	}
-	if len(s.claims) == before {
+	if len(s.claims) == before && !native {
 		return errors.New("orphan schema-2 communication has no original Pi fence owner")
 	}
 	return nil

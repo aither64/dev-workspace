@@ -14,10 +14,13 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"time"
 
+	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/userstate"
+	portalweb "github.com/aither64/dev-workspace/portal/internal/web"
 	"golang.org/x/sys/unix"
 )
 
@@ -46,9 +49,24 @@ func handleSnajpagentArchiveContinue(args []string) error {
 	}
 	defer scope.close()
 	pair, err := readSnajpagentArchivePair(options)
+	if errors.Is(err, os.ErrNotExist) {
+		root := filepath.Join(options.workspace, "worktrees", ".locks")
+		sidecar, err := readSnajpagentArchiveDocument(filepath.Join(root, options.slug+".archive-cleanup.json"), 5, options)
+		if err != nil || sidecar.value["completed"] != true {
+			return errSnajpagentArchive
+		}
+		proof := scope.preflightOptions(nil)
+		proof.ArchivedFrom = options.operation
+		archived, err := portalweb.ProveSnajpagentArchivedStopped(scope.ctx, proof)
+		if err != nil || !reflect.DeepEqual(archived, sidecar.record) {
+			return errSnajpagentArchive
+		}
+		return json.NewEncoder(os.Stdout).Encode(archived)
+	}
 	if err != nil {
 		return errSnajpagentArchive
 	}
+	scope.archiveFinalizedAt, _ = pair.journal.value["finalized_at"].(string)
 	return continueSnajpagentShutdown(scope, pair)
 }
 
@@ -61,12 +79,23 @@ func continueSnajpagentShutdown(scope *snajpagentArchiveCommandScope, pair *snaj
 		}
 		return json.NewEncoder(os.Stdout).Encode(record)
 	}
-	if record.Phase == "sampled" || record.Phase == "bound" {
+	if record.Schema == 2 && record.Phase == "sampled" {
+		record.Phase = "quiescing"
+		if err := pair.persist(record); err != nil {
+			return err
+		}
+	}
+	if record.Phase == "quiescing" {
+		if err := scope.quiesceCommunication(record.Sample); err != nil {
+			return err
+		}
+	}
+	if record.Phase == "sampled" || record.Phase == "quiescing" || record.Phase == "bound" {
 		sample, err := scope.preflight(nil)
 		if err != nil || sample != record.Sample {
 			return errSnajpagentArchive
 		}
-		fresh := record.Phase == "sampled"
+		fresh := record.Phase != "bound"
 		request, receipt, err := ownerlaunch.PrepareShutdown(scope.ctx, record.Sample.Journal.JournalSnapshot,
 			record.Sample.ControlGroup, record.Request, fresh,
 			func(ctx context.Context, request sessionview.PrepareShutdownRequest) error {
@@ -96,7 +125,7 @@ func continueSnajpagentShutdown(scope *snajpagentArchiveCommandScope, pair *snaj
 		return errSnajpagentArchive
 	}
 	if record.Phase == "prepared" {
-		sample, err := scope.preflight(&record.Sample.Target)
+		sample, err := scope.preflight(&record.Sample)
 		if err != nil {
 			if scope.recoverDrain(record.Sample) != nil {
 				return errSnajpagentArchive
@@ -193,8 +222,21 @@ func readSnajpagentArchiveDocument(path string, schema int, options snajpagentAr
 		if options.archivedFrom != "" {
 			recordOperation = options.archivedFrom
 		}
-	} else if document["mode"] != "archived" || document["phase"] != "prepared" {
-		return snajpagentArchiveDocument{}, errSnajpagentArchive
+	} else {
+		finalized, _ := document["finalized_at"].(string)
+		_, timeErr := time.Parse(time.RFC3339, finalized)
+		_, rootRecorded := document["retained_thread_id"]
+		phase, hasPhase := document["phase"]
+		if document["mode"] != "archived" || timeErr != nil || !rootRecorded || document["retained_thread_id"] != nil {
+			return snajpagentArchiveDocument{}, errSnajpagentArchive
+		}
+		if schema == 5 {
+			if _, completed := document["completed"].(bool); hasPhase || document["sealed"] != true || !completed {
+				return snajpagentArchiveDocument{}, errSnajpagentArchive
+			}
+		} else if named, ok := phase.(string); !ok || !session.ValidLifecyclePhase("archive", named) {
+			return snajpagentArchiveDocument{}, errSnajpagentArchive
+		}
 	}
 	raw, err := json.Marshal(document["snajpagent"])
 	if err != nil {
@@ -207,7 +249,13 @@ func readSnajpagentArchiveDocument(path string, schema int, options snajpagentAr
 		!record.Valid(recordOperation, options.workspace, options.slug) {
 		return snajpagentArchiveDocument{}, errSnajpagentArchive
 	}
-	if options.kind == "delete" && document["phase"] != "thread_retiring" && record.Phase != "drained" {
+	advanced := document["phase"] != "prepared"
+	if options.kind == "delete" {
+		advanced = document["phase"] != "thread_retiring"
+	} else if schema == 5 {
+		advanced = document["completed"] == true
+	}
+	if advanced && record.Phase != "drained" {
 		return snajpagentArchiveDocument{}, errSnajpagentArchive
 	}
 	return snajpagentArchiveDocument{path: path, file: ownerlaunch.JournalFileID{Device: uint64(stat.Dev), Inode: stat.Ino},
@@ -270,7 +318,8 @@ func archiveRecordNext(before, after snajpagentArchiveRecord) bool {
 		before.Request.Watermark != after.Request.Watermark {
 		return false
 	}
-	return before.Phase == "sampled" && after.Phase == "bound" ||
+	return before.Phase == "sampled" && ((before.Schema == 1 && after.Phase == "bound") || (before.Schema == 2 && after.Phase == "quiescing")) ||
+		before.Schema == 2 && before.Phase == "quiescing" && after.Phase == "bound" ||
 		before.Phase == "bound" && (after.Phase == "prepared" || after.Phase == "rejected") ||
 		before.Phase == "prepared" && after.Phase == "drained"
 }

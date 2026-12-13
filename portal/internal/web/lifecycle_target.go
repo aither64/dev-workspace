@@ -14,6 +14,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
+	"github.com/aither64/dev-workspace/portal/internal/userstate"
 	"golang.org/x/sys/unix"
 )
 
@@ -342,10 +343,45 @@ func (s *Server) prepareLifecycleRetry(operation *lifecycleOperation, progress *
 }
 
 func (s *Server) findLifecycleTracking(slug, kind string) (*session.Summary, error) {
-	if kind == "delete" {
+	if kind == "delete" || kind == "archive" || kind == "revive" {
 		return session.FindDeletionTracking(s.config.Workspace, slug)
 	}
 	return session.Find(s.config.Workspace, slug)
+}
+
+func (s *Server) managedLifecycleOperator(ctx context.Context) bool {
+	installed := s.config.SnajpagentNew
+	return installed != nil && installed.CheckOperator != nil && ctx.Err() == nil && installed.CheckOperator(ctx) == nil
+}
+
+func (s *Server) setSnajpagentLifecyclePage(ctx context.Context, data *pageData, summary *session.Summary) bool {
+	if summary == nil || summary.Schema != 8 || summary.Backend == nil || summary.Creation.State != "ready" ||
+		summary.ForkedFrom != "" || !s.managedLifecycleOperator(ctx) {
+		return false
+	}
+	installed := s.config.SnajpagentNew
+	if installed.CheckHistoryPair == nil || installed.CheckHistoryPair(ctx) != nil ||
+		installed.CheckTeam == nil || installed.CheckTeam(ctx) != nil {
+		return false
+	}
+	binding, err := (session.BackendBindingStore{Root: s.config.UserStateRoot, Workspace: s.config.Workspace}).LoadRetained(summary.Slug)
+	if err != nil || binding.Backend != snajpagentNewBackend || binding.State != "ready" ||
+		binding.SessionIncarnation != summary.Backend.SessionIncarnation || binding.Revision != 3 ||
+		len(binding.Conversations) != 1 || binding.Conversations[0].Address != "lead" {
+		return false
+	}
+	roster := filepath.Join(userstate.WorkspaceDirectory(s.config.UserStateRoot, "codex-teams", s.config.Workspace), summary.Slug+".json")
+	if _, err := os.Lstat(roster); !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	target, err := lifecycleTargetIdentity(summary)
+	if err != nil || !s.managedLifecycleOperator(ctx) {
+		return false
+	}
+	data.Session = &session.Summary{Manifest: session.Manifest{Slug: summary.Slug, Sensitive: summary.Sensitive},
+		Archived: summary.Archived, Lifecycle: summary.Lifecycle}
+	data.LifecycleTargetID, data.ProtectedLifecycle = target, true
+	return true
 }
 
 func (s *Server) bindLifecycleJournalTarget(operation *lifecycleOperation, progress session.LifecycleProgress) {
@@ -355,7 +391,7 @@ func (s *Server) bindLifecycleJournalTarget(operation *lifecycleOperation, progr
 	if operation.Kind != "delete" && !progress.RootRecorded {
 		return
 	}
-	summary, err := session.Find(s.config.Workspace, operation.Slug)
+	summary, err := s.findLifecycleTracking(operation.Slug, operation.Kind)
 	if err != nil {
 		return
 	}

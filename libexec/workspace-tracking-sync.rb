@@ -69,6 +69,8 @@ module DevSession
     end
 
     def local_tracking_journal?(journal)
+      return journal.fetch('snajpagent_tracking_local') if journal['schema'] == 7 && journal.key?('lifecycle')
+
       journal.fetch('schema') >= (journal.key?('lifecycle') ? 5 : 4)
     end
 

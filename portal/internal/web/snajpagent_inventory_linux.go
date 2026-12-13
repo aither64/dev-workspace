@@ -25,6 +25,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlifecycle"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/stop"
+	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 	"github.com/aither64/dev-workspace/portal/internal/userstate"
 	"golang.org/x/sys/unix"
 )
@@ -59,6 +60,7 @@ type retainedInventory struct {
 	phases  map[string]bool
 	drains  map[string]SnajpagentArchiveSample
 	retired map[string]SnajpagentArchiveSample
+	rosters map[string]teamruntime.SnajpagentRoster
 }
 
 type retainedSession struct {
@@ -357,7 +359,9 @@ func (inv *retainedInventory) inspectCreations() error {
 				return retainedInventoryUnsafe
 			}
 			fact := inv.fact(slug)
-			if schema == snajpagentNewReceiptSchema {
+			// The private native identity routes every managed arm through the
+			// paired receipt decoder, including an input-bearing Plan receipt.
+			if schema == snajpagentNewReceiptSchema || schema == snajpagentForkReceiptSchema || raw["snajpagent"] != nil {
 				receipt, data, err := readSnajpagentCreationReceiptAt(receiptDir, inv.WorkspaceName, inv.Workspace, slug)
 				if err != nil {
 					return err
@@ -501,7 +505,14 @@ func (inv *retainedInventory) inspectBindingsAndContinuations() error {
 		if fact.record == nil {
 			return retainedInventoryUnsafe
 		}
-		custody, err := sessionlaunch.InspectRetained(inv.ctx, bindings, slug)
+		roster, hasRoster := inv.rosters[slug]
+		custody, err := sessionlaunch.InspectRetained(inv.ctx, bindings, slug,
+			func(_ context.Context, original, current session.BackendBinding) error {
+				if !hasRoster {
+					return retainedInventoryUnsafe
+				}
+				return roster.VerifyBinding(original, current)
+			})
 		if err != nil || !matchesSnajpagentSpec(*fact.record, custody.Spec) ||
 			(custody.Binding.Revision == 0 && fact.binding != nil) ||
 			(custody.Binding.Revision != 0 && (fact.binding == nil || !reflect.DeepEqual(*fact.binding, custody.Binding))) {
@@ -513,7 +524,7 @@ func (inv *retainedInventory) inspectBindingsAndContinuations() error {
 		}
 		fact.lead = &custody
 		inv.phases[string(custody.Phase)] = true
-		if custody.Binding.Revision == 3 {
+		if custody.Binding.Revision >= 3 {
 			inv.phases["binding-ready"] = true
 		} else if custody.Binding.Revision == 2 {
 			inv.phases["binding-lead"] = true
@@ -598,7 +609,7 @@ func (inv *retainedInventory) inspectTracking() error {
 
 func (inv *retainedInventory) inspect() error {
 	for _, inspect := range []func() error{
-		inv.inspectManagedDelivery, inv.inspectCreations, inv.inspectPreparations, inv.inspectBindingsAndContinuations,
+		inv.inspectManagedDelivery, inv.inspectCreations, inv.inspectPreparations, inv.inspectTeamRosters, inv.inspectBindingsAndContinuations,
 		inv.inspectTracking, inv.inspectLifecycle,
 	} {
 		if err := inspect(); err != nil {
@@ -620,6 +631,11 @@ func (inv *retainedInventory) inspect() error {
 		if err := inv.inspectCompletedNativeRemovals(); err != nil {
 			return err
 		}
+	}
+	if err := inv.inspectCommunication(); err != nil {
+		return err
+	}
+	if inv.retired != nil {
 		existing, err := inv.list(inv.HostStateRoot, filepath.Join(inv.HostStateRoot, "instances"))
 		if err != nil || len(existing) != len(inv.drains)+len(inv.retired) ||
 			inv.phases["provider-pending"] || inv.IncludeRetired && len(inv.phases) != 0 {
@@ -710,6 +726,13 @@ func (inv *retainedInventory) inspectCompletedNativeRemovals() error {
 }
 
 func (inv *retainedInventory) join(slug string, fact *retainedSession) error {
+	if _, hasRoster := inv.rosters[slug]; hasRoster {
+		if fact.binding == nil || fact.lead == nil || fact.lead.Phase != sessionlaunch.InputProved ||
+			fact.binding.Revision <= 3 {
+			return retainedInventoryUnsafe
+		}
+		inv.phases["team-retained"] = true
+	}
 	receipt := fact.record
 	if receipt == nil && fact.prepared != nil {
 		projected := fact.prepared.managedReceipt()
@@ -732,6 +755,13 @@ func (inv *retainedInventory) join(slug string, fact *retainedSession) error {
 	}
 	if fact.ordinary || fact.otherLifecycle || fact.binding != nil && fact.lead == nil || fact.record == nil && fact.marker {
 		return retainedInventoryUnsafe
+	}
+	readyPhase := sessionlaunch.InputProved
+	if receipt.Request.Fork != nil {
+		readyPhase = sessionlaunch.ForkProved
+		if fact.issuance != "" || fact.archive || inv.drains != nil {
+			return retainedInventoryUnsafe
+		}
 	}
 	epoch, err := session.CompletedRemovalHistory(inv.Workspace, slug, inv.UserStateRoot)
 	if err != nil || epoch != receipt.DeletionHistorySHA256 {
@@ -805,7 +835,7 @@ func (inv *retainedInventory) join(slug string, fact *retainedSession) error {
 		return retainedInventoryUnsafe
 	}
 	if fact.tracking != nil && fact.tracking.Creation.State == "ready" &&
-		(fact.lead == nil || fact.lead.Binding.Revision != 3 || fact.lead.Phase != sessionlaunch.InputProved) {
+		(fact.lead == nil || fact.lead.Binding.Revision < 3 || fact.lead.Phase != readyPhase) {
 		return retainedInventoryUnsafe
 	}
 	if fact.archive {

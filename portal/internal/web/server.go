@@ -166,6 +166,7 @@ type cachedIndexStatus struct {
 type lifecycleOperation struct {
 	Slug                  string                      `json:"slug,omitempty"`
 	Kind                  string                      `json:"kind,omitempty"`
+	Managed               bool                        `json:"managed,omitempty"`
 	State                 string                      `json:"state"`
 	Phase                 string                      `json:"phase,omitempty"`
 	StartedAt             string                      `json:"startedAt,omitempty"`
@@ -352,6 +353,7 @@ type pageData struct {
 	PendingLifecycle             string
 	LifecycleOnly                bool
 	LifecycleTargetID            string
+	ProtectedLifecycle           bool
 	AgentTeams                   *agentTeamsPage
 	TeamStatusError              string
 	DirectTeam                   *teamruntime.Roster
@@ -2645,9 +2647,13 @@ func (s *Server) sessionAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(parts) == 2 && r.Method == http.MethodPost && parts[1] == "archive" {
-		summary, err := session.Find(s.config.Workspace, parts[0])
+		summary, err := s.findLifecycleTracking(parts[0], "archive")
 		if err != nil {
 			http.NotFound(w, r)
+			return
+		}
+		if summary.Schema == 8 && !s.managedLifecycleOperator(r.Context()) {
+			s.writeJSON(w, http.StatusForbidden, map[string]string{"error": "Request refused."})
 			return
 		}
 		s.startArchive(w, r, summary)
@@ -2658,9 +2664,13 @@ func (s *Server) sessionAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(parts) == 2 && r.Method == http.MethodPost && parts[1] == "revive" {
-		summary, err := session.Find(s.config.Workspace, parts[0])
+		summary, err := s.findLifecycleTracking(parts[0], "revive")
 		if err != nil {
 			http.NotFound(w, r)
+			return
+		}
+		if summary.Schema == 8 && !s.managedLifecycleOperator(r.Context()) {
+			s.writeJSON(w, http.StatusForbidden, map[string]string{"error": "Request refused."})
 			return
 		}
 		s.startRevive(w, r, summary)
@@ -3288,7 +3298,7 @@ func (s *Server) deleteSession(w http.ResponseWriter, r *http.Request, slug stri
 		args = append(args, "--force")
 	}
 	args = append(args, "--portal-operation-id", deletionJournalID)
-	s.startLifecycleOperation(w, slug, "delete", "/", args, lifecycleOperationOptions{
+	s.startLifecycleOperation(r.Context(), w, slug, "delete", "/", args, lifecycleOperationOptions{
 		Force: force, TargetID: deletionTargetID, DeletedThreadID: deletedThreadID,
 		JournalID: deletionJournalID,
 	}, "", body.ReceiptID)
@@ -3732,7 +3742,7 @@ func (s *Server) startArchive(w http.ResponseWriter, r *http.Request, summary *s
 	}
 	args = append(args, "--portal-operation-id", journalID)
 	s.startLifecycleOperation(
-		w, summary.Slug, "archive", "/", args,
+		r.Context(), w, summary.Slug, "archive", "/", args,
 		lifecycleOperationOptions{
 			Mode: body.Mode, TargetID: targetID, JournalID: journalID,
 		}, "", body.ReceiptID,
@@ -3786,7 +3796,7 @@ func (s *Server) startRevive(w http.ResponseWriter, r *http.Request, summary *se
 	}
 	args = append(args, "--portal-operation-id", journalID)
 	s.startLifecycleOperation(
-		w, summary.Slug, "revive", "/"+summary.Slug+"/", args,
+		r.Context(), w, summary.Slug, "revive", "/"+summary.Slug+"/", args,
 		lifecycleOperationOptions{
 			AllowAbandoned: body.AllowAbandoned || summary.Lifecycle == "abandoned",
 			TargetID:       targetID,
@@ -3796,7 +3806,7 @@ func (s *Server) startRevive(w http.ResponseWriter, r *http.Request, summary *se
 }
 
 func (s *Server) startLifecycleOperation(
-	w http.ResponseWriter, slug, kind, redirect string, args []string,
+	request context.Context, w http.ResponseWriter, slug, kind, redirect string, args []string,
 	options lifecycleOperationOptions, expectedReceiptID string, supersedeReceiptIDs ...string,
 ) {
 	options.CodexTargets = options.CodexTargets.Clone()
@@ -3985,6 +3995,19 @@ func (s *Server) startLifecycleOperation(
 			"error": "lifecycle operation history is full; dismiss finished operations and retry",
 		})
 		return
+	}
+	if kind == "archive" || kind == "revive" || kind == "delete" {
+		summary, _ := s.findLifecycleTracking(slug, kind)
+		binding, _ := (session.BackendBindingStore{Root: s.config.UserStateRoot, Workspace: s.config.Workspace}).LoadRetained(slug)
+		operation.Managed = expectedReceiptID != "" && originalOperation.Managed || binding.Backend == snajpagentNewBackend ||
+			summary != nil && summary.Schema == 8 || progress != nil && (progress.ManagedDrain || progress.ManagedRevive != nil)
+		if operation.Managed {
+			if !s.managedLifecycleOperator(request) || kind == "archive" && options.Mode != "archived" {
+				s.operationMu.Unlock()
+				s.writeJSON(w, http.StatusForbidden, map[string]string{"error": "Request refused."})
+				return
+			}
+		}
 	}
 	if err := s.beginArchivePreparation(operation); err != nil {
 		s.operationMu.Unlock()
@@ -4336,7 +4359,7 @@ func (s *Server) retryLifecycleOperation(w http.ResponseWriter, r *http.Request,
 	}
 	args = append(args, "--portal-operation-id", operation.Options.JournalID)
 	s.startLifecycleOperation(
-		w, slug, operation.Kind, operation.Redirect, args, operation.Options,
+		r.Context(), w, slug, operation.Kind, operation.Redirect, args, operation.Options,
 		operation.ReceiptID,
 	)
 }

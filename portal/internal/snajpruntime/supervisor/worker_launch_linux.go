@@ -16,6 +16,7 @@ import (
 type WorkerLaunchProjection struct {
 	Request           WorkerRequest
 	Native            ownerlaunch.Request
+	Owner             ownerlaunch.Owner
 	Predecessor       ManagedResumePredecessor
 	EnvironmentDigest string
 	Config            []byte
@@ -47,7 +48,11 @@ func ReadWorkerLaunch(instanceDirectory string, host Observation, ref WorkerRequ
 	binding := workerBinding{Observation: host, InstanceDirectory: instanceDirectory,
 		Executable: executable, AuthDirectory: authDirectory, EnvironmentDigest: raw.Binding.EnvironmentDigest}
 	record, err := readWorkerAttempt(directory, binding, ref.Member)
-	expectedRef, refErr := LeadStageRef(host, record.Request)
+	stageRef := LeadStageRef
+	if ref.Member != "lead" {
+		stageRef = MemberStageRef
+	}
+	expectedRef, refErr := stageRef(host, record.Request)
 	if err != nil || refErr != nil || record.State != WorkerReady || record.Owner != owner || expectedRef != ref ||
 		record.Request.ManagedNewV1 == "" {
 		return WorkerLaunchProjection{}, ErrIdentity
@@ -66,7 +71,7 @@ func ReadWorkerLaunch(instanceDirectory string, host Observation, ref WorkerRequ
 		AllowPrimarySelection: record.Request.AllowPrimarySelection, Fork: record.Request.Fork,
 		GoalPolicyV1: record.Request.GoalPolicyV1,
 	}
-	return WorkerLaunchProjection{Request: record.Request, Native: native,
+	return WorkerLaunchProjection{Request: record.Request, Native: native, Owner: record.Owner,
 		Predecessor:       ManagedResumePredecessor{Host: host, Worker: ref, EnvironmentDigest: record.Binding.EnvironmentDigest},
 		EnvironmentDigest: record.Binding.EnvironmentDigest, Config: config}, nil
 }

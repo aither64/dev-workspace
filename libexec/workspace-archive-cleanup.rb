@@ -73,7 +73,7 @@ module DevSession
 
       def archive_cleanup_manifest(slug)
         tracking = path_exists?(work_dir(slug)) ? work_dir(slug) : archive_dir(slug)
-        load_portal_manifest(File.join(tracking, PORTAL_MANIFEST), required: false)
+        load_portal_manifest(File.join(tracking, PORTAL_MANIFEST), required: false, passive_snajpagent: snajpagent_archive_selected?(slug))
       end
 
       def archive_cleanup_session(slug)

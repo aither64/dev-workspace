@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -49,6 +50,86 @@ type archiveFixture struct {
 	readFailure                                                                          error
 	attached                                                                             bool
 	confirmations, admissions, validated, current, ready, detached, observations, closed int
+}
+
+func TestSnajpagentArchiveSelectsNativePreflightAndRequiresOperator(t *testing.T) {
+	fixture := newArchiveFixture(t)
+	server, scope := fixture.server, fixture.audience.receipt
+	summary, err := server.findLifecycleTracking(scope.Slug, "archive")
+	if err != nil || summary.Schema != 8 {
+		t.Fatal("managed tracking did not reach lifecycle admission", err)
+	}
+	target, err := lifecycleTargetIdentity(summary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := server.beginArchivePreparation(lifecycleOperation{
+		Slug: scope.Slug, Kind: "archive", Options: lifecycleOperationOptions{Mode: "archived", TargetID: target},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := server.archivePreparationFor(scope.Slug); exists {
+		t.Fatal("managed Archive started the ordinary conversation repair")
+	}
+	response := httptest.NewRecorder()
+	server.sessionAPI(response, httptest.NewRequest(http.MethodPost, "/api/sessions/"+scope.Slug+"/archive",
+		strings.NewReader(`{"mode":"archived","targetId":"`+target+`"}`)))
+	if response.Code != http.StatusForbidden {
+		t.Fatalf("managed Archive without operator proof returned %d", response.Code)
+	}
+	if _, exists := server.operations[scope.Slug]; exists {
+		t.Fatal("unproved operator published a lifecycle operation")
+	}
+}
+
+func TestSnajpagentProtectedLifecyclePageRequiresOperatorAndSoleLead(t *testing.T) {
+	fixture := newArchiveFixture(t)
+	config, scope := fixture.server.config, fixture.audience.receipt
+	allow := func(ctx context.Context) error { return ctx.Err() }
+	services := SnajpagentNewServices{CheckHistoryPair: allow, CheckTeam: allow}
+	config.SnajpagentNew = &services
+	server := &Server{config: config, templates: fixture.server.templates}
+	tracking, err := server.findLifecycleTracking(scope.Slug, "archive")
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := pageData{ProtectedLead: true, Session: &session.Summary{Manifest: session.Manifest{Slug: scope.Slug}}}
+	if server.setSnajpagentLifecyclePage(t.Context(), &page, tracking) {
+		t.Fatal("offered protected lifecycle controls without operator proof")
+	}
+	services.CheckOperator = allow
+	if !server.setSnajpagentLifecyclePage(t.Context(), &page, tracking) || page.LifecycleTargetID == "" {
+		t.Fatal("did not offer lifecycle controls for the proved native lead")
+	}
+	for _, pending := range []bool{false, true} {
+		page.LifecycleOnly = pending
+		if pending {
+			page.PendingLifecycle = "archive"
+		}
+		response := httptest.NewRecorder()
+		server.render(response, "session", page)
+		body := response.Body.String()
+		for _, control := range []string{`data-protected-lifecycle`, `id="archive-session-form"`, `id="revive-session-form"`,
+			`id="delete-session-form"`, `id="lifecycle-operation-status"`, `Force deletion of dirty worktrees`} {
+			if !strings.Contains(body, control) {
+				t.Errorf("protected page is missing %q", control)
+			}
+		}
+		if strings.Contains(body, fixture.lead.Owner.SessionID) || strings.Contains(body, "or an active Codex turn") ||
+			strings.Contains(body, `id="transcript"`) == pending {
+			t.Fatal("protected page rendered private, incompatible or unfenced content")
+		}
+	}
+	roster := filepath.Join(userstate.WorkspaceDirectory(scope.UserStateRoot, "codex-teams", scope.Workspace), scope.Slug+".json")
+	if err := os.MkdirAll(filepath.Dir(roster), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(roster, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if server.setSnajpagentLifecyclePage(t.Context(), &pageData{}, tracking) {
+		t.Fatal("offered lifecycle controls with unproved Team custody")
+	}
 }
 
 func newArchiveFixture(t *testing.T) *archiveFixture {

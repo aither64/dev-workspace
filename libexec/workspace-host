@@ -3152,7 +3152,16 @@ module DevWorkspaceHost
 		  receipt = parse_strict_json_object(data, 'portal creation receipt', 12 * 20_000 + 16_384)
 		  schema = receipt['schema']
 		  next if schema.is_a?(Integer) && schema == 1
-		  next if snajpagent_recovery && schema.eql?(6)
+		  if snajpagent_recovery && [6, 7, 8].include?(schema) && schema.is_a?(Integer)
+			request = receipt['request']
+			kind = { 6 => 'new', 7 => 'fork', 8 => 'plan' }.fetch(schema)
+			if receipt['workspace'] == workspace && receipt['snajpagent'].is_a?(Hash) && request.is_a?(Hash) &&
+			   request.values_at('backend', 'kind', 'slug') == ['snajpagent', kind, slug]
+			  # Both selected package readers have already verified the full receipt.
+			  require_private_portal_creation_receipt!(path)
+			  next
+			end
+		  end
 
           if schema.is_a?(Integer) && schema == 4
             require_private_portal_creation_receipt!(path)
@@ -3924,7 +3933,7 @@ module DevWorkspaceHost
       allowed = %w[receipt-accepted preparation-reserving preparation-initializing accepted host-issued host-running
                    host-ready worker-issued lead-proved input-proved binding-creating binding-lead binding-ready
                    tracking-creating tracking-ready input-issued stop-retained archive-prepared archive-drained
-                   provider-pending provider-terminal]
+                   provider-pending provider-terminal team-retained communication-retained]
       if reply.keys.sort == %w[disposition phases reason version] && reply['disposition'] == 'retained' &&
          reply['reason'] == 'retained' && !phases.empty? && phases.uniq == phases && (phases - allowed).empty?
         return 'retained'

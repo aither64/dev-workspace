@@ -4120,7 +4120,7 @@ func TestLifecycleRetryCompareAndSwapRejectsAReplacementReceipt(t *testing.T) {
 	server.operationMu.Unlock()
 	response := httptest.NewRecorder()
 	server.startLifecycleOperation(
-		response, "example", "archive", "/", []string{"archive", "example"},
+		t.Context(), response, "example", "archive", "/", []string{"archive", "example"},
 		replacement.Options, strings.Repeat("a", 64),
 	)
 	if response.Code != http.StatusConflict ||

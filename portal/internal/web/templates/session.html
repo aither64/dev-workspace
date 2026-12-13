@@ -10,7 +10,7 @@
   <link rel="stylesheet" href="/static/style.css?v=41">
   <link rel="stylesheet" href="/codex/assets/uploads.css?v=3">
 </head>
-<body class="session-body" data-session="{{.Session.Slug}}" data-session-backend="{{.SessionBackend}}" data-conversation-scope="{{.ConversationScope}}" data-pi-team-scope="{{.PiTeamScope}}" data-pi-workflow="{{.PiWorkflow}}" data-session-observation="{{.Session.ObservationIdentity}}" data-thread-id="{{if .SelectedThreadID}}{{.SelectedThreadID}}{{else}}{{.Session.Codex.ThreadID}}{{end}}" data-root-thread-id="{{.Session.Codex.ThreadID}}" data-conversation-id="{{.ConversationID}}" data-selected-member="{{.SelectedMember}}" data-lifecycle-target-id="{{.LifecycleTargetID}}" data-target-identity-version="2" data-archived="{{.Session.Archived}}" data-interactive="{{.ConversationInteractive}}" data-execution-held="{{.ConversationHeld}}" data-lifecycle="{{.Session.Lifecycle}}" data-pending-lifecycle="{{.PendingLifecycle}}"{{if .ProtectedLead}} data-protected-lead{{end}}{{if .ProtectedNavigation}} data-protected-navigation="true"{{end}}{{if .ProtectedPaging}} data-protected-paging="true"{{end}}{{if .ProtectedTurns}} data-protected-turns="true"{{end}}{{if .ProtectedComposer}} data-protected-composer="true"{{end}}{{if .ProtectedDirectKey}} data-protected-direct-key="{{.ProtectedDirectKey}}"{{end}}>
+<body class="session-body" data-session="{{.Session.Slug}}" data-session-backend="{{.SessionBackend}}" data-conversation-scope="{{.ConversationScope}}" data-pi-team-scope="{{.PiTeamScope}}" data-pi-workflow="{{.PiWorkflow}}" data-session-observation="{{.Session.ObservationIdentity}}" data-thread-id="{{if .SelectedThreadID}}{{.SelectedThreadID}}{{else}}{{.Session.Codex.ThreadID}}{{end}}" data-root-thread-id="{{.Session.Codex.ThreadID}}" data-conversation-id="{{.ConversationID}}" data-selected-member="{{.SelectedMember}}" data-lifecycle-target-id="{{.LifecycleTargetID}}" data-target-identity-version="2" data-archived="{{.Session.Archived}}" data-interactive="{{.ConversationInteractive}}" data-execution-held="{{.ConversationHeld}}" data-lifecycle="{{.Session.Lifecycle}}" data-pending-lifecycle="{{.PendingLifecycle}}"{{if .ProtectedLead}} data-protected-lead{{end}}{{if .ProtectedLifecycle}} data-protected-lifecycle{{end}}{{if .LifecycleOnly}} data-lifecycle-only{{end}}{{if .ProtectedNavigation}} data-protected-navigation="true"{{end}}{{if .ProtectedPaging}} data-protected-paging="true"{{end}}{{if .ProtectedTurns}} data-protected-turns="true"{{end}}{{if .ProtectedComposer}} data-protected-composer="true"{{end}}{{if .ProtectedDirectKey}} data-protected-direct-key="{{.ProtectedDirectKey}}"{{end}}>
   {{if .ProtectedLead}}
   <div class="workspace-shell">
     <aside class="workspace-sidebar">
@@ -20,7 +20,7 @@
           <h1>{{.Session.Slug}}</h1>
           {{if .Session.Sensitive}}<span class="badge sensitive">Sensitive</span>{{end}}
         </header>
-        {{if or .ProtectedResources .ProtectedTeam .ProtectedNavigation}}
+        {{if and (not .LifecycleOnly) (or .ProtectedResources .ProtectedTeam .ProtectedNavigation)}}
         <nav class="tabs" role="tablist" aria-label="Session sections" aria-orientation="vertical">
           <a id="session-tab-codex" class="tab active" href="#codex" role="tab" aria-selected="true" aria-controls="codex" data-session-tab="codex" title="Conversation"><span class="rail-icon" aria-hidden="true">◇</span><span class="rail-label">Conversation</span></a>
           {{if .ProtectedTeam}}<a id="session-tab-team" class="tab" href="#team" role="tab" aria-selected="false" aria-controls="team" data-session-tab="team" tabindex="-1"><span class="rail-icon" aria-hidden="true">♙</span><span class="rail-label">Team</span></a>{{end}}
@@ -29,8 +29,16 @@
         </nav>
         {{end}}
       </div>
+      {{if .ProtectedLifecycle}}
+      <div class="sidebar-actions">
+        <div class="session-action-split">{{template "session-lifecycle-primary" .}}</div>
+        {{template "session-delete-action" .}}
+      </div>
+      {{end}}
     </aside>
     <main class="page session-page">
+      {{if .ProtectedLifecycle}}{{template "session-lifecycle-status" .}}{{end}}
+      {{if not .LifecycleOnly}}
       {{if or .ProtectedResources .ProtectedTeam .ProtectedNavigation}}<div class="session-tabs">{{end}}
       <section id="codex" class="tab-panel chat-panel active"{{if or .ProtectedResources .ProtectedTeam .ProtectedNavigation}} role="tabpanel" aria-labelledby="session-tab-codex"{{end}}>
         <div class="chat-heading"><h2>Conversation</h2>
@@ -103,6 +111,7 @@
       {{template "session-files-panel" .}}
       {{end}}
       {{if or .ProtectedResources .ProtectedTeam .ProtectedNavigation}}</div>{{end}}
+      {{end}}
     </main>
   </div>
   {{else}}
@@ -132,14 +141,12 @@
     {{template "codex-limits" .}}
     <div class="sidebar-actions">
       <div class="session-action-split">
-      <button id="archive-session-open" type="button" class="quiet session-action-primary" title="Archive session" aria-label="Archive session"{{if not (or (eq .PendingLifecycle "archive") (and (not .PendingLifecycle) (not .Session.Archived)))}} hidden{{end}}><span class="rail-icon" aria-hidden="true">▣</span><span class="rail-label">{{if eq .PendingLifecycle "archive"}}Retry archive{{else}}Archive session{{end}}</span></button>
-      <button id="revive-session-open" type="button" class="quiet session-action-primary" title="Revive session" aria-label="Revive session"{{if or .PendingLifecycle (not .Session.Archived)}} hidden{{end}}><span class="rail-icon" aria-hidden="true">↻</span><span class="rail-label">Revive session</span></button>
-      {{if eq .PendingLifecycle "revive"}}<button id="revive-session-retry" type="button" class="quiet session-action-primary" title="Retry revive" aria-label="Retry revive"><span class="rail-icon" aria-hidden="true">↻</span><span class="rail-label">Retry revive</span></button>{{end}}
+      {{template "session-lifecycle-primary" .}}
       <button id="session-actions-toggle" class="quiet session-action-more" type="button" popovertarget="session-actions" title="More session actions" aria-label="More session actions"><span aria-hidden="true">⌄</span></button>
       </div>
       <nav id="session-actions" class="sidebar-menu session-actions-popover" popover="auto" aria-label="Session actions">
       {{if or .Session.Interactive .ForkAvailable}}{{template "session-fork-open" .}}{{end}}
-      <button id="delete-session-open" type="button" class="danger" title="Delete session" aria-label="Delete session"><span class="rail-icon" aria-hidden="true">×</span><span class="rail-label">{{if eq .PendingLifecycle "delete"}}Retry delete…{{else}}Delete session…{{end}}</span></button>
+      {{template "session-delete-action" .}}
       </nav>
       {{if .Session.Sensitive}}<span class="badge">Sensitive</span>{{end}}
       <span class="badge {{if .PendingLifecycle}}warning{{else if .Session.Archived}}archived{{else if .ConversationInteractive}}active{{else}}warning{{end}}">{{if .PendingLifecycle}}{{.PendingLifecycle}} pending{{else if .Session.Archived}}Archived{{else if eq .Session.Lifecycle "complete"}}Complete · open{{else if eq .Session.Lifecycle "abandoned"}}Abandoned · open{{else if .ConversationInteractive}}Active{{else if or .ConversationReady .Session.PersistedThread}}Read-only{{else}}Creating{{end}}</span>
@@ -157,11 +164,7 @@
     <p id="session-details-warning" class="notice warning full" role="status" hidden></p>
     {{if .MemberNotice}}<p class="notice warning full">{{.MemberNotice}}</p>{{end}}
     {{if .Error}}<p class="notice error full">{{.Error}}</p>{{end}}
-    <section id="lifecycle-operation-status" class="operation-status notice full" role="status" aria-live="polite" hidden>
-      <div><strong id="lifecycle-operation-title"></strong><span id="lifecycle-operation-detail"></span></div>
-      <button id="lifecycle-operation-retry" type="button" class="quiet" hidden>Retry</button>
-      <button id="archive-preparation-cancel" type="button" class="quiet" hidden>Cancel preparation</button>
-    </section>
+    {{template "session-lifecycle-status" .}}
     <details id="archive-preparation-details" hidden><summary>Archive preparation details</summary><pre></pre></details>
     <p id="archive-last-failure" class="notice warning full" role="status" hidden><span></span> <a href="#settings-automation">Technical details</a></p>
     {{if eq .PendingLifecycle "archive"}}<p class="notice full">Archiving is unfinished. This conversation is read-only until it finishes.</p>{{end}}
@@ -386,6 +389,49 @@
     </form>
   </dialog>
   {{end}}
+  <dialog id="chat-image-dialog" aria-label="Expand image">
+    <div class="message-image-actions">
+      <a class="button-link icon-button" title="Download image" aria-label="Download image" download><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5"/></svg></a>
+      <a class="button-link icon-button" title="Open original image in new tab" aria-label="Open original image in new tab" target="_blank" rel="noopener noreferrer"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M14 3h7v7m0-7L10 14M10 3H3v18h18v-7"/></svg></a>
+      <button type="button" class="quiet icon-button" title="Close image viewer" aria-label="Close image viewer" autofocus><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+    </div>
+    <img alt="">
+  </dialog>
+  {{end}}
+  {{template "session-goal-dialog" .}}
+  {{if .ProtectedLead}}{{template "session-fork-dialog" .}}{{end}}
+  {{if or (not .ProtectedLead) .ProtectedLifecycle}}{{template "session-lifecycle-dialogs" .}}{{end}}
+  <script src="/static/app.js?v=118" defer></script>
+  {{if not .ProtectedLead}}
+  <script src="/static/session-attention-store.js?v=4" defer></script>
+  <script src="/static/browser-notifications.js?v=6" defer></script>
+  <script src="/static/session-attention.js?v=3" defer></script>
+  <script src="/static/coordination.js?v=7" defer></script>
+  <script src="/static/communication.js?v=5" defer></script>
+  {{end}}
+</body>
+</html>
+{{end}}
+
+{{define "session-lifecycle-primary"}}
+      <button id="archive-session-open" type="button" class="quiet session-action-primary" title="Archive session" aria-label="Archive session"{{if not (or (eq .PendingLifecycle "archive") (and (not .PendingLifecycle) (not .Session.Archived)))}} hidden{{end}}><span class="rail-icon" aria-hidden="true">▣</span><span class="rail-label">{{if eq .PendingLifecycle "archive"}}Retry archive{{else}}Archive session{{end}}</span></button>
+      <button id="revive-session-open" type="button" class="quiet session-action-primary" title="Revive session" aria-label="Revive session"{{if or .PendingLifecycle (not .Session.Archived)}} hidden{{end}}><span class="rail-icon" aria-hidden="true">↻</span><span class="rail-label">Revive session</span></button>
+      {{if eq .PendingLifecycle "revive"}}<button id="revive-session-retry" type="button" class="quiet session-action-primary" title="Retry revive" aria-label="Retry revive"><span class="rail-icon" aria-hidden="true">↻</span><span class="rail-label">Retry revive</span></button>{{end}}
+{{end}}
+
+{{define "session-delete-action"}}
+      <button id="delete-session-open" type="button" class="danger" title="Delete session" aria-label="Delete session"><span class="rail-icon" aria-hidden="true">×</span><span class="rail-label">{{if eq .PendingLifecycle "delete"}}Retry delete…{{else}}Delete session…{{end}}</span></button>
+{{end}}
+
+{{define "session-lifecycle-status"}}
+    <section id="lifecycle-operation-status" class="operation-status notice full" role="status" aria-live="polite" hidden>
+      <div><strong id="lifecycle-operation-title"></strong><span id="lifecycle-operation-detail"></span></div>
+      <button id="lifecycle-operation-retry" type="button" class="quiet" hidden>Retry</button>
+      <button id="archive-preparation-cancel" type="button" class="quiet" hidden>Cancel preparation</button>
+    </section>
+{{end}}
+
+{{define "session-lifecycle-dialogs"}}
   <dialog id="archive-session-dialog">
     <form id="archive-session-form" class="stack">
       <div><p class="eyebrow">Close session</p><h2>Archive session</h2><p>Archive stops active agents and registered temporary services, deletes uncommitted changes and build output, removes worktrees, and releases development clusters. Conversations and queued prompt records are kept.</p></div>
@@ -402,31 +448,10 @@
   <dialog id="delete-session-dialog">
     <form id="delete-session-form" class="stack">
       <div><p class="eyebrow danger-text">Destructive action</p><h2>Delete session</h2><p>This stops registered temporary services and removes the session, worktrees, cluster state, and browser and terminal runtime. Git branches are retained. Tracking is moved to private recovery storage.</p></div>
-      <label class="checkbox"><input name="force" type="checkbox"> Force deletion of dirty worktrees or an active Codex turn</label>
+      <label class="checkbox"><input name="force" type="checkbox"> Force deletion of dirty worktrees{{if not .ProtectedLead}} or an active Codex turn{{end}}</label>
       <div class="dialog-actions"><button type="button" class="quiet" data-dialog-close>Cancel</button><button type="submit" class="danger">Delete session</button></div>
     </form>
   </dialog>
-  <dialog id="chat-image-dialog" aria-label="Expand image">
-    <div class="message-image-actions">
-      <a class="button-link icon-button" title="Download image" aria-label="Download image" download><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5"/></svg></a>
-      <a class="button-link icon-button" title="Open original image in new tab" aria-label="Open original image in new tab" target="_blank" rel="noopener noreferrer"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M14 3h7v7m0-7L10 14M10 3H3v18h18v-7"/></svg></a>
-      <button type="button" class="quiet icon-button" title="Close image viewer" aria-label="Close image viewer" autofocus><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
-    </div>
-    <img alt="">
-  </dialog>
-  {{end}}
-  {{template "session-goal-dialog" .}}
-  {{if .ProtectedLead}}{{template "session-fork-dialog" .}}{{end}}
-  <script src="/static/app.js?v=118" defer></script>
-  {{if not .ProtectedLead}}
-  <script src="/static/session-attention-store.js?v=4" defer></script>
-  <script src="/static/browser-notifications.js?v=6" defer></script>
-  <script src="/static/session-attention.js?v=3" defer></script>
-  <script src="/static/coordination.js?v=7" defer></script>
-  <script src="/static/communication.js?v=5" defer></script>
-  {{end}}
-</body>
-</html>
 {{end}}
 
 {{define "member-status"}}

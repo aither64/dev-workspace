@@ -677,6 +677,14 @@ journal. For active tracking, it uses the original closed and idle owner.
 Force permits dirty worktree removal under the ordinary rules. The native
 owner still needs to pass the same shutdown checks.
 
+For a managed session with only the lead, Archive and Delete save the operation,
+then revoke Communication for that lead before stopping the host. Pending
+messages are canceled only if delivery has not been captured. The original
+delivery claims and receipts remain available. If a delivery outcome is
+uncertain, recovery checks the original owner for a receipt. It cannot proceed
+without proof and never resends the message. After Revive, you must approve the
+pair again.
+
 The host checks each registered workspace before package selection and checks
 the selected workspace before unregistering it. Verified absence permits the
 ordinary host checks. Forward recovery with retained sessions requires paired

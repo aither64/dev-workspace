@@ -25,7 +25,7 @@ func TestSnajpagentArchivePairPersistsOnlyForwardReceiptTransitions(t *testing.T
 	if err := os.MkdirAll(locks, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	options := snajpagentArchiveOptions{workspace: workspace, slug: "2026-12-11-example", operation: strings.Repeat("a", 64)}
+	options := snajpagentArchiveOptions{workspace: workspace, slug: "2026-12-11-example", operation: strings.Repeat("a", 64), kind: "archive"}
 	owner := ownerlaunch.Owner{SessionID: strings.Repeat("1", 32), InstanceID: strings.Repeat("2", 32),
 		PID: 42, StartTicks: 7, BootID: "11111111-1111-4111-8111-111111111111"}
 	watermark := sessionview.DirectWatermark{Sequence: 4, End: 4096, SHA256: strings.Repeat("3", 64)}
@@ -62,7 +62,11 @@ func TestSnajpagentArchivePairPersistsOnlyForwardReceiptTransitions(t *testing.T
 		document := map[string]any{"schema": schema, "workspace": workspace, "slug": options.slug,
 			"operation_id": options.operation, "phase": "prepared", "mode": "archived",
 			"finalized_at": "2026-12-13T00:00:00Z", "target_tracking_sha256": strings.Repeat("9", 64),
-			"retained_thread_id": "lead", "snajpagent": value}
+			"retained_thread_id": nil, "snajpagent": value}
+		if schema == 5 {
+			delete(document, "phase")
+			document["sealed"], document["completed"] = true, false
+		}
 		data, err := json.Marshal(document)
 		if err != nil {
 			t.Fatal(err)
@@ -97,6 +101,51 @@ func TestSnajpagentArchivePairPersistsOnlyForwardReceiptTransitions(t *testing.T
 	}
 	if _, err := decodeUniqueArchiveJSON([]byte(`{"schema":6,"schema":6}`)); err == nil {
 		t.Fatal("duplicate JSON key admitted")
+	}
+
+	// The newer communication cut must survive a lost quiescing publication,
+	// and cannot go directly from a sample to native shutdown issuance.
+	versioned := record
+	versioned.Schema, versioned.Sample.CommunicationSHA256 = 2, strings.Repeat("d", 64)
+	write(".archive.json", 6, versioned)
+	quiescing := versioned
+	quiescing.Phase = "quiescing"
+	write(".archive-cleanup.json", 5, quiescing)
+	cutPair, err := readSnajpagentArchivePair(options)
+	if err != nil || cutPair.journal.record != quiescing || cutPair.sidecar.record != quiescing {
+		t.Fatalf("lost quiescing publication did not recover: %v", err)
+	}
+	issued := quiescing
+	issued.Phase, issued.Request.Generation = "bound", 11
+	if archiveRecordNext(versioned, issued) || !archiveRecordNext(quiescing, issued) {
+		t.Fatal("communication cut admitted an unquiesced native request")
+	}
+	issued.Sample.CommunicationSHA256 = strings.Repeat("e", 64)
+	if err := cutPair.persist(issued); err == nil {
+		t.Fatal("issuance replaced the frozen communication scope")
+	}
+	// Once ordinary Archive has moved tracking, only an already-drained
+	// record is eligible for passive verification.
+	drained := prepared
+	drained.Phase, drained.Drained = "drained", &target
+	write(".archive.json", 6, drained)
+	write(".archive-cleanup.json", 5, drained)
+	finished, err := readSnajpagentArchivePair(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finished.journal.value["phase"] = "tracking_archived"
+	if err := writeSnajpagentArchiveDocument(&finished.journal, drained); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readSnajpagentArchivePair(options); err != nil {
+		t.Fatal("late exact Archive proof could not be reopened", err)
+	}
+	if err := writeSnajpagentArchiveDocument(&finished.journal, prepared); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readSnajpagentArchivePair(options); err == nil {
+		t.Fatal("late Archive phase admitted a new native drain")
 	}
 
 	options.kind = "delete"

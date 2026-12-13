@@ -148,10 +148,7 @@ func (c snajpagentCommunication) Deliver(ctx context.Context, grant communicatio
 	key := inputdelivery.ManagedKey{Kind: inputdelivery.ManagedCommunication, Session: ref.Session,
 		Member: "lead", Conversation: ref.NativeID, ExternalID: message.ID}
 	digest := inputdelivery.ManagedTextSHA256(message.Envelope)
-	// Revocation is intentionally excluded from the immutable grant identity
-	// so an exact passive lookup can use the original claim.
-	grant.RevokedAt, grant.Reason = nil, ""
-	selection := inputdelivery.Digest([]any{grant, message.From, message.To, message.ID, message.ReplyTo})
+	selection := communication.SnajpagentDeliverySelection(grant, message)
 	save := func(prior *inputdelivery.ManagedAttempt, next inputdelivery.ManagedAttempt) error {
 		if err := check(ctx); err != nil {
 			return err

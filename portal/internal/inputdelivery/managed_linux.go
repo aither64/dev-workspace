@@ -530,13 +530,17 @@ func (s *ManagedStore) Load(ctx context.Context, key ManagedKey) (ManagedAttempt
 // session prefix, irrespective of its body's validity or retention state.
 // The caller keeps its exclusion through use of an absence result.
 func (s *ManagedStore) HasTeamAttempts(ctx context.Context, session agentbackend.SessionRef) (bool, error) {
+	return s.hasLifecycleAttempts(ctx, session, ManagedCommunication)
+}
+
+func (s *ManagedStore) hasLifecycleAttempts(ctx context.Context, session agentbackend.SessionRef, extra ManagedKind) (bool, error) {
 	if managedSessionValid(session, s.workspace) != nil {
 		return false, ErrInvalid
 	}
 	var found bool
 	err := s.access(ctx, func(ctx context.Context) error {
 		return s.db.QueryRowContext(ctx, managedTeamExistsQuery, ManagedAssignment, ManagedReport,
-			session.Workspace, session.Slug, session.Incarnation, ManagedCommunication, ManagedIRC).Scan(&found)
+			session.Workspace, session.Slug, session.Incarnation, extra, ManagedIRC).Scan(&found)
 	})
 	if err != nil {
 		return false, err
@@ -547,17 +551,30 @@ func (s *ManagedStore) HasTeamAttempts(ctx context.Context, session agentbackend
 	return found, nil
 }
 
+// HasMemberAttempts includes retained IRC claims even if their roster is gone.
+func (s *ManagedStore) HasMemberAttempts(ctx context.Context, session agentbackend.SessionRef) (bool, error) {
+	return s.hasLifecycleAttempts(ctx, session, ManagedIRC)
+}
+
 // ReadDirect validates every direct attempt at the exact session primary-key
 // prefix and passes it to check in deterministic key order. check must be a
 // pure in-memory predicate over facts collected before this call. The caller
 // must not use any predicate result unless ReadDirect returns nil: later rows,
 // cancellation, SQL close, or the enclosing admission can still fail.
 func (s *ManagedStore) ReadDirect(ctx context.Context, session agentbackend.SessionRef, check func(ManagedAttempt) bool) error {
+	return s.readLifecycleAttempts(ctx, session, ManagedDirect, check)
+}
+
+func (s *ManagedStore) ReadCommunication(ctx context.Context, session agentbackend.SessionRef, check func(ManagedAttempt) bool) error {
+	return s.readLifecycleAttempts(ctx, session, ManagedCommunication, check)
+}
+
+func (s *ManagedStore) readLifecycleAttempts(ctx context.Context, session agentbackend.SessionRef, kind ManagedKind, check func(ManagedAttempt) bool) error {
 	if check == nil || managedSessionValid(session, s.workspace) != nil {
 		return ErrInvalid
 	}
 	err := s.access(ctx, func(ctx context.Context) error {
-		rows, err := s.db.QueryContext(ctx, managedDirectReadQuery, managedRecordLimit, ManagedDirect,
+		rows, err := s.db.QueryContext(ctx, managedDirectReadQuery, managedRecordLimit, kind,
 			session.Workspace, session.Slug, session.Incarnation)
 		if err != nil {
 			return err
@@ -579,7 +596,7 @@ func (s *ManagedStore) ReadDirect(ctx context.Context, session agentbackend.Sess
 			if !bodySize.Valid || bodySize.Int64 < 1 || bodySize.Int64 > managedRecordLimit || int64(len(data)) != bodySize.Int64 {
 				return closeRows(ErrInvalid)
 			}
-			indexed := ManagedKey{Kind: ManagedDirect, Session: session, Member: member, Conversation: conversation, ExternalID: external}
+			indexed := ManagedKey{Kind: kind, Session: session, Member: member, Conversation: conversation, ExternalID: external}
 			claim := ManagedClaim{SessionID: nativeSession.String, InstanceID: nativeInstance.String, RequestID: nativeID.String}
 			if indexed.validate(s.workspace) != nil || !claim.valid() {
 				return closeRows(ErrInvalid)

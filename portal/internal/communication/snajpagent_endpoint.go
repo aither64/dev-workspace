@@ -1,7 +1,6 @@
 package communication
 
 import (
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"regexp"
@@ -64,34 +63,4 @@ func sameSnajpagentDelivery(prior, next *SnajpagentDelivery) bool {
 	progressed := first.Outcome == second.Outcome || rank[first.Outcome] < rank[second.Outcome]
 	first.Outcome, second.Outcome = "", ""
 	return progressed && first == second
-}
-
-// HasSnajpagentExposure is a passive exact-incarnation hold for an original
-// ready lead. The lifecycle caller retains exclusive runtime ownership.
-func (s *Store) HasSnajpagentExposure(ctx context.Context, lead agentbackend.ConversationRef) (bool, error) {
-	if lead.Backend != "snajpagent" || lead.Member != "lead" || lead.Session.Workspace != s.workspace {
-		return false, piruntime.ErrScope
-	}
-	matches := func(endpoint EndpointRecord) bool {
-		return endpoint.Snajpagent != nil && endpoint.Conversation() == lead
-	}
-	var held bool
-	err := s.locked(ctx, false, func(st *state) error {
-		state := st.aggregate()
-		for _, grant := range state.Grants {
-			if grant.RevokedAt == nil && (matches(grant.A) || matches(grant.B)) {
-				held = true
-				return nil
-			}
-		}
-		for _, message := range state.Messages {
-			if message.Status == "submitting" && (matches(message.From) || matches(message.To)) &&
-				(message.SnajpagentDelivery == nil || message.SnajpagentDelivery.Outcome != "refused") {
-				held = true
-				break
-			}
-		}
-		return nil
-	})
-	return held, err
 }

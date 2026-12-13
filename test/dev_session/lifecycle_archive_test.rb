@@ -4,6 +4,130 @@ require 'timeout'
 require_relative '../support/dev_session_test_case'
 
 class DevSessionTest < Minitest::Test
+  def test_snajpagent_archive_recovers_the_exact_sidecar_without_codex
+    with_workspace do |workspace|
+      slug, operation = '2026-06-06-managed-archive', 'a' * 64
+      state = File.join(workspace, '.xdg-state', 'dev-workspaces')
+      authority = File.join(workspace, 'authority')
+      package = File.join(workspace, 'package')
+      profile = File.join(workspace, 'profile')
+      runner = runner_for(workspace, authority_dir: authority, env: {
+                            'DEV_WORKSPACE_NAME' => 'fixture', 'DEV_WORKSPACES_CONFIG' => File.join(workspace, 'registry'),
+                            'DEV_WORKSPACE_DEFER_TRACKING' => '1'
+                          })
+      runner.ensure_tracking_files(slug)
+      original = File.join(workspace, 'work', slug)
+      manifest = {
+        'schema' => 8, 'slug' => slug, 'backend' => {'kind' => 'snajpagent', 'contract' => 1, 'session_incarnation' => 'b' * 64},
+        'repositories' => [], 'creation' => {'state' => 'ready', 'goal_sha256' => 'c' * 64, 'initial_goal_sent' => true}
+      }
+      File.write(File.join(original, 'portal.yml'), YAML.dump(manifest))
+      commit_terminal_tracking_only(workspace, slug, lifecycle: 'active')
+      binding_dir = WorkspaceSessionBackends.binding_directory(state, workspace)
+      FileUtils.mkdir_p(binding_dir, mode: 0700)
+      binding = {
+        'schema' => 1, 'workspace' => workspace, 'slug' => slug, 'backend' => 'snajpagent', 'backend_contract' => 1,
+        'session_incarnation' => 'b' * 64, 'creation_receipt_id' => 'd' * 64, 'revision' => 3, 'state' => 'ready',
+        'conversations' => [{'address' => 'lead', 'incarnation' => 'e' * 64, 'native_id' => '1' * 32, 'state' => 'ready'}]
+      }
+      File.write(File.join(binding_dir, slug + '.json'), JSON.generate(binding), perm: 0600)
+      %i[require_codex_session_backend! require_archive_check! quiesce_explicit_archive! quiesce_and_require_idle!
+         ensure_archive_conversations_ready! expire_communication! retire_session_runtime!].each do |method|
+        runner.define_singleton_method(method) { |*, **| raise "selected ordinary backend action #{method}" }
+      end
+
+      journal_path = runner.send(:lifecycle_journal_file, slug, 'archive')
+      sidecar_path = DevSession::ArchiveCleanup.new(runner, slug).path
+      recovery = File.join(state, 'archived-worktrees', File.basename(File.dirname(runner.send(:direct_team_state_path, slug))), slug, operation)
+      terminal_path = File.join(recovery, 'lifecycle.json')
+      runner.define_singleton_method(:archive_cleanup_check_completed!) do |target, journal, recorded_retirement:|
+        if recorded_retirement && !@fixture_archive_retirement_interrupted
+          @fixture_archive_retirement_interrupted = true
+          raise DevSession::Error, 'fixture interrupted after terminal archive publication'
+        end
+        super(target, journal, recorded_retirement:)
+      end
+      calls = File.join(workspace, 'archive-helper-calls')
+      helper = File.join(package, 'bin', 'workspace-portal')
+      FileUtils.mkdir_p(File.dirname(helper))
+      File.write(helper, <<~RUBY, perm: 0700)
+        #!#{RbConfig.ruby}
+        require 'json'
+        verb, action, *remainder = ARGV
+        flags = remainder.each_slice(2).to_h
+        abort unless verb == 'snajpagent-runtime' && flags.fetch('--operation-id') == #{operation.inspect} &&
+          flags.fetch('--slug') == #{slug.inspect}
+        %w[transition creation runtime].each { |name| IO.for_fd(Integer(flags.fetch('--' + name + '-fd')), autoclose: false).stat }
+        File.open(#{calls.inspect}, 'a') { |file| file.puts(action) }
+        journal_path, sidecar_path = #{[journal_path, sidecar_path].inspect}
+        if action == 'archive-preflight'
+          abort if File.exist?(journal_path) || File.exist?(sidecar_path)
+          puts JSON.generate('schema' => 2, 'phase' => 'sampled', 'operation_id' => #{operation.inspect},
+            'sample' => {'communication_sha256' => 'f' * 64}, 'prepare' => {'Generation' => 0})
+        elsif action == 'archive-continue'
+          sidecar = JSON.parse(File.read(sidecar_path))
+          if !File.exist?(journal_path)
+            terminal = JSON.parse(File.read(#{terminal_path.inspect}))
+            abort unless sidecar['completed'] && terminal['phase'] == 'archived' && terminal['snajpagent'] == sidecar['snajpagent']
+            puts JSON.generate(terminal.fetch('snajpagent'))
+            exit
+          end
+          journal = JSON.parse(File.read(journal_path))
+          abort unless journal['schema'] == 6 && sidecar['schema'] == 5 && sidecar['sealed'] && !sidecar.key?('phase')
+          record = journal.fetch('snajpagent')
+          case record['phase']
+          when 'sampled'
+            abort unless journal['phase'] == 'prepared'
+            copy = sidecar.fetch('snajpagent')
+            if copy['phase'] == 'sampled'
+              copy['phase'] = 'quiescing'
+              File.write(sidecar_path, JSON.generate(sidecar))
+              exit 9
+            end
+            abort unless copy['phase'] == 'quiescing'
+            record.update('phase' => 'drained', 'prepare' => {'Generation' => 7}, 'receipt' => {}, 'drained' => {})
+            sidecar['snajpagent'] = record
+            File.write(sidecar_path, JSON.generate(sidecar))
+            File.write(journal_path, JSON.generate(journal))
+          when 'drained'
+            abort unless record == sidecar['snajpagent']
+          else
+            abort
+          end
+          puts JSON.generate(record)
+        else
+          abort
+        end
+      RUBY
+      File.symlink(package, profile)
+      transition_path = File.join(state, 'transition.lock')
+      File.open(transition_path, File::RDWR | File::CREAT, 0600) do |file|
+        file.flock(File::LOCK_SH)
+        invocation = DevSession::CommunicationInvocation.new(file:, path: transition_path, package:, profile:)
+        runner.with_communication_invocation(invocation) do
+          archive = -> { runner.archive(slug, as_is: true, explicit: true, operation_id: operation) }
+          interruption = assert_raises(DevSession::CommandError, &archive)
+          assert_equal(9, interruption.status.exitstatus, interruption.message)
+          assert_equal('sampled', JSON.parse(File.read(journal_path)).dig('snajpagent', 'phase'))
+          assert_equal('quiescing', JSON.parse(File.read(sidecar_path)).dig('snajpagent', 'phase'))
+          assert_equal(manifest, YAML.safe_load_file(File.join(original, 'portal.yml')))
+
+          assert_raises(DevSession::Error) { runner.archive(slug, as_is: true, explicit: true, operation_id: '9' * 64) }
+          assert_equal('fixture interrupted after terminal archive publication', assert_raises(DevSession::Error, &archive).message)
+          refute(File.exist?(journal_path))
+          assert(File.exist?(sidecar_path))
+          archive.call
+          refute(File.exist?(journal_path))
+          refute(File.exist?(sidecar_path))
+          result = YAML.safe_load_file(File.join(workspace, 'archive', slug, 'portal.yml'))
+          assert_equal([8, operation, manifest['creation']], result.values_at('schema', 'archive_operation_id', 'creation'))
+          assert_equal(%w[archive-preflight archive-continue archive-continue archive-continue archive-continue archive-continue],
+                       File.readlines(calls, chomp: true))
+        end
+      end
+    end
+  end
+
   def test_stop_rejects_an_archive_without_committed_active_history
     skip 'git is not available' unless command_available?('git')
 

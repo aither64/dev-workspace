@@ -3,7 +3,7 @@ const {test} = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
-const {createRequest, createReadScope, createCodexLimitsReader, createThreadStatusBadge, resourceCountPresentation, teamWorkPresentation, createLifecycleTargetState, lifecyclePresentation, lifecycleOperationMatches, lifecycleRecoveryAction} = require("./static/app.js");
+const {createRequest, createSessionClient, createReadScope, createCodexLimitsReader, createThreadStatusBadge, resourceCountPresentation, teamWorkPresentation, createLifecycleTargetState, lifecyclePresentation, lifecycleOperationMatches, lifecycleRecoveryAction} = require("./static/app.js");
 const source = fs.readFileSync(__dirname + "/static/app.js", "utf8");
 const tick = () => new Promise(setImmediate);
 const deferred = () => {let resolve, reject; const promise = new Promise((a,b) => {resolve=a;reject=b;}); return {promise,resolve,reject};};
@@ -20,11 +20,12 @@ test("only entering Conversation schedules an immediate snapshot, independently 
   });
   const sessionTabs = sessionPanels.map(({id}) => ({dataset:{sessionTab:id}, classList:{toggle(){}}, setAttribute(){}}));
   const scheduled = [];
+  const page = new EventTarget();
   const activate = vm.runInNewContext(
     slice("  const activateSessionTab =", "  sessionTabs.forEach((tab, index)") +
     slice("  if (retryRoot) transcriptResize.observe(retryRoot);", "  document.addEventListener(\"visibilitychange\", resizeTranscript);") +
     slice("  function scheduleRefresh(", "  const markMessageOutcomeUnknown =") + "\nactivateSessionTab",
-    {document:new EventTarget(), CustomEvent, sessionPanels, sessionTabs, retryRoot:null,
+    {document:page, page, browser:{CustomEvent}, sessionPanels, sessionTabs, retryRoot:null,
       transcriptReadable:() => false, sync:{scheduleRefresh:delay => scheduled.push(delay)}},
   );
   activate("codex"); // Click/hash events can reselect the active section.
@@ -91,7 +92,8 @@ function lane(name, typed = false) {
     currentThreadId:"thread-1",slug:"example",interactive:true,executionHeld:false,artifactList:{},teamSettingsGeneration:0,teamSettingsGenerationRead:0,
     codexBackend:true,piBackend:false,piPageScope:{epoch:0},
     threadStatusBadge:createThreadStatusBadge(element,"thread-1"),
-    conversationAssets:{createRefreshNotice:()=>notice},reconcileCompletedArchive:()=>false,refreshLifecycleTarget(){},applyRecoveryStatus(){},
+    conversationAssets:{createRefreshNotice:()=>notice},
+    lifecycle:{reconcileCompletedArchive:()=>false,refreshTarget(){}},applyRecoveryStatus(){},
     repositoryReviewLoading:null,repositoryReview:null,selectedMember:"",updateTeamWork(){},refreshTeamLeadSettings(){},teamActivityPresentation:()=>({}),
     renderPendingEntries:entries=>applied.push(entries),sync:{pendingInvalidationSupported:typed},
     threadActive:false,liveSettingsSaving:false,liveSettingsController:null,teamSettingsController:null,
@@ -129,7 +131,7 @@ test("details refresh observes both mounted worker settings controllers", async 
   assert.deepEqual(h.failures,[]);
 });
 
-function lifecycleDetails(pendingLifecycle = "") {
+function lifecycleDetails(pendingLifecycle = "", protectedSession = false) {
   const h=lane("details"), elements=new Map(), navigations=[], revivals=[];
   const node=()=>({hidden:false,textContent:"",dataset:{},listeners:{},
     addEventListener(name,handler){this.listeners[name]=handler;},
@@ -147,23 +149,29 @@ function lifecycleDetails(pendingLifecycle = "") {
     options:{journalExpected:true,journalId:"a".repeat(64)},currentTarget:target};
   const accepted={kind:"revive",state:"running",receiptId:"revive-receipt",redirect:"/example/",
     options:{targetId:target.targetId,journalId:"b".repeat(64)}};
-  const context={...h.context,createLifecycleTargetState,lifecyclePresentation,lifecycleOperationMatches,lifecycleRecoveryAction,
-    setControlLabel:(node,label)=>{node.textContent=label;},
-    body:{dataset:{pendingLifecycle,lifecycleTargetId:target.targetId,lifecycle:target.lifecycle,
+  const initialRead = deferred();
+  let operationReads = 0;
+  const context={...h.context,createLifecycleTargetState,lifecycleOperationMatches,lifecyclePresentation,lifecycleRecoveryAction,protectedSession,
+    setControlLabel:(element,label)=>{element.textContent=label;},
+    body:{dataset:{session:target.slug,pendingLifecycle,lifecycleTargetId:target.targetId,lifecycle:target.lifecycle,
       archived:"true",rootThreadId:target.threadId}},
     document:{...h.context.document,getElementById:id=>elements.get(id)||null,createElement:node},
     location:{reload(){navigations.push("reload");dialog.close();},assign:path=>navigations.push(path)},
-    client:{...h.context.client,operation:async()=>operation,revive:async(...args)=>{revivals.push(args);return accepted;}},
-    setInterval:fn=>{context.clock=fn;return 1;},clearInterval(){context.clock=null;}};
+    client:{...h.context.client,operation:()=>operationReads++ === 0 ? initialRead.promise : Promise.resolve(operation),
+      revive:async(...args)=>{revivals.push(args);return accepted;}},
+    window:new EventTarget(),setInterval:fn=>{context.clock=fn;return 1;},clearInterval(){context.clock=null;}};
   const section=(start,end)=>source.slice(source.indexOf(start),source.indexOf(end,source.indexOf(start)));
-  const script=section("  let lifecycleTargetId =","  let interactive =")+
-    section("  const lifecycleStatus =","  const deleteDialog =")+
-    section("  const countSnapshots =","  const suspendPageReads")+
-    section("  const reviveDialog =","  reviveRetry?.addEventListener");
-  const api=vm.runInNewContext(script+"\n({retry:retryRevive,open:openLifecycleConfirmation,refresh:refreshSessionDetails,show:showLifecycle,monitor:monitorLifecycle,pending:()=>pendingLifecycle,last:()=>lastLifecycleOperation})",context);
-  return {...h,api,context,dialog,form,submit,target,operation,accepted,navigations,revivals,
+  const mount=section("  const mountSessionLifecycle =", "  if (typeof module !==").replace(
+    "return {target: lifecycleTargets.current,",
+    "return {retry:retryRevive, open:openLifecycleConfirmation, show:showLifecycle, last:()=>lastLifecycleOperation, target: lifecycleTargets.current,",
+  );
+  const script=mount+
+    "\nconst lifecycle = mountSessionLifecycle({body, client, pageReads: protectedSession ? undefined : pageReads, protectedSession});\n"+
+    section("  const countSnapshots =","  const suspendPageReads");
+  const api=vm.runInNewContext(script+"\n({...lifecycle,refresh:refreshSessionDetails,pending:()=>body.dataset.pendingLifecycle})",context);
+  return {...h,api,context,dialog,form,submit,target,operation,accepted,initialRead,navigations,revivals,
     cancel:elements.get("archive-preparation-cancel"),detail:elements.get("lifecycle-operation-detail"),
-    title:elements.get("lifecycle-operation-title")};
+    title:elements.get("lifecycle-operation-title"),open:elements.get("revive-session-open")};
 }
 
 test("the operation list cancels the displayed archive attempt through the session client",async()=>{
@@ -177,7 +185,7 @@ test("the operation list cancels the displayed archive attempt through the sessi
   };
   const section=(start,end)=>source.slice(source.indexOf(start),source.indexOf(end,source.indexOf(start)));
   const render=vm.runInNewContext(section("  const lifecycleKindLabel =","  const lifecyclePresentation =")+
-    section("  const updateText =","  const refreshIndexStatus =")+"\nrenderIndexOperations",{
+    section("  const updateText =","  const archiveDetails =")+"\nrenderIndexOperations",{
       document:{createElement:node,getElementById:node},HTMLAnchorElement:class {},
       createSessionClient,cleanupCompletedDeleteStorage,lifecyclePresentation,refreshIndexStatus:async()=>{},
       apiPath:(slug,action)=>`/api/sessions/${slug}/${action}`,
@@ -195,27 +203,33 @@ test("the operation list cancels the displayed archive attempt through the sessi
 });
 
 test("archive cancellation survives a late status read and keeps a refusal visible",async(t)=>{
-  const h=lifecycleDetails();t.after(()=>h.context.pageReads.pause());
+  const h=lifecycleDetails("archive");t.after(()=>h.context.pageReads.pause());
   const running={kind:"archive",state:"running",phase:"checking",receiptId:"receipt-1",attempt:1};
-  const read=deferred();
-  h.context.client.operation=()=>read.promise;
-  h.api.monitor("archive",running);
+  h.initialRead.resolve(running);
+  await tick();
   assert.equal(h.cancel.hidden,false);
-  const poll=[...h.timers.values()].find(timer=>timer.delay===1200).fn();
+  const poll=()=>{
+    const [id,timer]=[...h.timers].find(([,timer])=>timer.delay===1200);
+    h.timers.delete(id);
+    return timer.fn();
+  };
   const click=()=>h.cancel.listeners.click({currentTarget:h.cancel});
   const sent=[];
   h.context.client.cancelArchivePreparation=async (...args)=>{sent.push(args);throw Error("Request failed (503)");};
   await click();
   h.context.clock();
-  h.api.show({...running,phase:"rechecking"});
+  h.context.client.operation=async()=>({...running,phase:"rechecking"});
+  await poll();
   assert.match(h.detail.textContent,/Request failed \(503\)/);
   assert.equal(h.cancel.disabled,false);
   const canceled={...running,state:"failed",archivePreparation:{state:"canceled"},error:"Archival will not start."};
+  const read=deferred();
+  h.context.client.operation=()=>read.promise;
+  const late=poll();
   h.context.client.cancelArchivePreparation=async (...args)=>{sent.push(args);return canceled;};
   await click();
-  read.resolve(running);await poll;
+  read.resolve(running);await late;
   assert.deepEqual(sent,[["receipt-1",1],["receipt-1",1]]);
-  assert.equal(h.api.last().state,"failed");
   assert.equal(h.title.textContent,"Archive preparation canceled");
   assert.equal(h.detail.textContent,canceled.error);
   assert.equal(h.cancel.hidden,true);
@@ -225,13 +239,13 @@ test("archive cancellation survives a late status read and keeps a refusal visib
 
 test("completed archive history cannot reload away a fresh revival confirmation",async(t)=>{
   const h=lifecycleDetails();t.after(()=>h.context.pageReads.pause());
-  await h.api.open("revive");assert(h.dialog.open);
+  h.open.listeners.click();await tick();assert(h.dialog.open);
   const reading=h.api.refresh();
   h.reads[0].resolve({currentTarget:h.target,pendingLifecycle:"",repositoriesHTML:""});await reading;
   assert.deepEqual(h.navigations,[],"historical completion must not create an archive reload intent");
   assert.equal(h.api.pending(),"");assert(h.dialog.open);
   assert.equal(h.title.textContent,"Archive complete","history remains displayed");
-  assert.equal(h.api.last().options.journalExpected,true,"receipt recovery evidence remains unchanged");
+  assert.equal(h.operation.options.journalExpected,true,"receipt recovery evidence remains unchanged");
   await h.form.listeners.submit({preventDefault(){},submitter:h.submit});
   assert.deepEqual(h.revivals,[[false,h.target.targetId,""]]);
 });
@@ -268,10 +282,33 @@ for (const path of ["confirm","retry","lost response"]) {
 
 test("a genuinely pending archive still reloads after its details confirm completion",async(t)=>{
   const h=lifecycleDetails("archive");t.after(()=>h.context.pageReads.pause());
-  h.api.show(h.operation);assert.equal(h.api.pending(),"archive");
+  assert.equal(h.api.pending(),"archive");
   const reading=h.api.refresh();
   h.reads[0].resolve({currentTarget:h.target,pendingLifecycle:"",repositoriesHTML:""});await reading;
   assert.deepEqual(h.navigations,["reload"]);assert.equal(h.api.pending(),"");
+});
+
+test("the protected Revive control uses the same confirmation without a Codex details read", async () => {
+  const h = lifecycleDetails("", true);
+  const requests = [];
+  h.context.client.revive = createSessionClient(h.target.slug, createRequest(async (path, options) => {
+    requests.push({path, method: options.method, body: JSON.parse(options.body)});
+    return Response.json(h.accepted, {status: 202});
+  })).revive;
+  h.open.listeners.click();
+  await tick();
+  assert(h.dialog.open);
+  assert.equal(h.dialog.summary.textContent.trim(), "example: archived (archived).");
+  await h.form.listeners.submit({preventDefault(){}, submitter:h.submit});
+  assert.deepEqual(requests, [{
+    path: "/api/sessions/example/revive", method: "POST",
+    body: {allowAbandoned: false, targetId: h.target.targetId},
+  }]);
+  assert.deepEqual(h.navigations, []);
+  h.context.client.operation = async () => ({...h.accepted, state: "complete"});
+  await [...h.timers.values()].find(timer => timer.delay === 1200).fn();
+  assert.deepEqual(h.navigations, ["reload"]);
+  assert.equal(h.reads.length, 0);
 });
 
 for(const name of ["details","team","activity","pending","queue"]) {

@@ -209,6 +209,93 @@ func TestPendingLifecycleProgressReadsReviveOperationIdentity(t *testing.T) {
 	}
 }
 
+func TestPendingLifecycleProgressBindsManagedReviveArchive(t *testing.T) {
+	workspace := t.TempDir()
+	path := filepath.Join(workspace, "worktrees", ".locks", "example.revive.json")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	archive, digest := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	journal := map[string]any{
+		"schema": 7, "workspace": workspace, "slug": "example", "operation_id": strings.Repeat("c", 64),
+		"phase": "prepared", "lifecycle": "archived", "retained_thread_id": nil,
+		"archive_operation_id": archive, "snajpagent_archive_sha256": digest, "snajpagent_tracking_local": true,
+	}
+	read := func() (*LifecycleProgress, error) {
+		t.Helper()
+		wire, err := json.Marshal(journal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, wire, 0600); err != nil {
+			t.Fatal(err)
+		}
+		return PendingLifecycleProgress(workspace, "example")
+	}
+	before, err := read()
+	if err != nil || before.ManagedRevive == nil ||
+		*before.ManagedRevive != (ManagedReviveOrigin{ArchiveOperation: archive, ArchiveSHA256: digest}) {
+		t.Fatal("managed revive archive proof is missing", err)
+	}
+	journal["phase"] = "runtime_starting"
+	after, err := read()
+	if err != nil || after.Evidence != before.Evidence {
+		t.Fatal("managed revive changed archive proof across phase publication", err)
+	}
+	journal["retained_thread_id"] = "other"
+	if _, err := read(); err == nil {
+		t.Fatal("managed revive admitted a Codex root")
+	}
+	journal["retained_thread_id"] = nil
+	delete(journal, "snajpagent_archive_sha256")
+	if _, err := read(); err == nil {
+		t.Fatal("managed revive admitted a missing archive proof")
+	}
+}
+
+func TestPendingLifecycleProgressKeepsManagedArchiveAcrossDrain(t *testing.T) {
+	workspace := t.TempDir()
+	path := filepath.Join(workspace, "worktrees", ".locks", "example.archive.json")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	prepare := map[string]any{"Generation": 0, "RequestID": strings.Repeat("a", 32)}
+	record := map[string]any{
+		"schema": 2, "phase": "sampled", "prepare": prepare,
+		"sample": map[string]string{"communication_sha256": strings.Repeat("b", 64)},
+	}
+	journal := map[string]any{
+		"schema": 6, "workspace": workspace, "slug": "example", "operation_id": strings.Repeat("c", 64),
+		"phase": "prepared", "mode": "archived", "retained_thread_id": nil, "snajpagent": record,
+	}
+	read := func() string {
+		t.Helper()
+		wire, err := json.Marshal(journal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, wire, 0600); err != nil {
+			t.Fatal(err)
+		}
+		progress, err := PendingLifecycleProgress(workspace, "example")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return progress.Evidence
+	}
+	before := read()
+	prepare["Generation"] = uint64(9007199254740993)
+	record["phase"], record["receipt"], record["drained"] = "drained", map[string]string{}, map[string]string{}
+	journal["phase"] = "tracking_archived"
+	if got := read(); got != before {
+		t.Fatal("proved progress changed the original operation")
+	}
+	prepare["RequestID"] = strings.Repeat("d", 32)
+	if got := read(); got == before {
+		t.Fatal("a replacement managed prepare request matched the original operation")
+	}
+}
+
 func TestPendingLifecycleProgressBindsImmutableEvidenceAcrossPhaseWrites(t *testing.T) {
 	workspace := t.TempDir()
 	root := filepath.Join(workspace, "worktrees", ".locks")

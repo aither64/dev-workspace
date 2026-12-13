@@ -221,18 +221,24 @@ func ValidateDeletionJournalTargets(data []byte) (*CodexTargets, error) {
 }
 
 type LifecycleProgress struct {
-	CodexTargets           *CodexTargets `json:"-"`
-	ServicePrelude         bool          `json:"-"`
-	ServicePreludeEvidence string        `json:"-"`
-	Operation              string        `json:"operation"`
-	Phase                  string        `json:"phase"`
-	Mode                   string        `json:"mode,omitempty"`
-	Force                  bool          `json:"force,omitempty"`
-	JournalID              string        `json:"journalId,omitempty"`
-	Evidence               string        `json:"-"`
-	RetainedThreadID       *string       `json:"-"`
-	RootRecorded           bool          `json:"-"`
-	UpdatedAt              time.Time     `json:"updatedAt"`
+	CodexTargets           *CodexTargets        `json:"-"`
+	ServicePrelude         bool                 `json:"-"`
+	ServicePreludeEvidence string               `json:"-"`
+	Operation              string               `json:"operation"`
+	Phase                  string               `json:"phase"`
+	Mode                   string               `json:"mode,omitempty"`
+	Force                  bool                 `json:"force,omitempty"`
+	JournalID              string               `json:"journalId,omitempty"`
+	Evidence               string               `json:"-"`
+	RetainedThreadID       *string              `json:"-"`
+	RootRecorded           bool                 `json:"-"`
+	ManagedDrain           bool                 `json:"-"`
+	ManagedRevive          *ManagedReviveOrigin `json:"-"`
+	UpdatedAt              time.Time            `json:"updatedAt"`
+}
+
+type ManagedReviveOrigin struct {
+	ArchiveOperation, ArchiveSHA256 string
 }
 
 // PendingLifecycles discovers lifecycle journals, including deletions whose
@@ -449,7 +455,8 @@ func readLifecycleProgressFile(
 	}
 	// Legacy progress explicitly records a threadless retained root as null.
 	// This exception belongs only to progress, not command or deletion input.
-	if raw, ok := fields["retained_thread_id"]; ok && bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+	threadless := bytes.Equal(bytes.TrimSpace(fields["retained_thread_id"]), []byte("null"))
+	if threadless {
 		delete(fields, "retained_thread_id")
 	}
 	targets, err := validateLifecycleFields(fields)
@@ -457,6 +464,7 @@ func readLifecycleProgressFile(
 		return nil, false, err
 	}
 	var payload struct {
+		Schema      int    `json:"schema"`
 		Slug        string `json:"slug"`
 		Workspace   string `json:"workspace"`
 		Phase       string `json:"phase"`
@@ -482,6 +490,24 @@ func readLifecycleProgressFile(
 	if !validLifecycleJournalID(payload.OperationID) {
 		return nil, false, errors.New("lifecycle journal has an invalid operation identity")
 	}
+	var managedRevive *ManagedReviveOrigin
+	if operation == "revive" && payload.Schema == 7 {
+		var origin ManagedReviveOrigin
+		var local bool
+		var lifecycle string
+		if targets != nil || fields["pi"] != nil || !threadless ||
+			json.Unmarshal(fields["lifecycle"], &lifecycle) != nil || lifecycle != "archived" ||
+			json.Unmarshal(fields["archive_operation_id"], &origin.ArchiveOperation) != nil ||
+			json.Unmarshal(fields["snajpagent_archive_sha256"], &origin.ArchiveSHA256) != nil ||
+			json.Unmarshal(fields["snajpagent_tracking_local"], &local) != nil ||
+			!validLifecycleJournalID(origin.ArchiveOperation) || !validLifecycleJournalID(origin.ArchiveSHA256) ||
+			(local && payload.Phase == "tracking_committed") || (!local && payload.Phase == "tracking_saved") {
+			return nil, false, errors.New("managed revive journal has an invalid archived owner")
+		}
+		managedRevive = &origin
+	} else if fields["snajpagent_archive_sha256"] != nil || fields["snajpagent_tracking_local"] != nil {
+		return nil, false, errors.New("unexpected managed revive journal fields")
+	}
 	force := false
 	if payload.Force != nil {
 		force = *payload.Force
@@ -500,6 +526,15 @@ func readLifecycleProgressFile(
 		immutable["codex_targets"] = targets
 	}
 	delete(immutable, "phase")
+	record := fields["snajpagent"]
+	managedDrain := record != nil && (operation == "archive" && payload.Schema == 6 || operation == "delete" && payload.Schema == 3)
+	if managedDrain {
+		evidence, err := managedDrainEvidence(record)
+		if err != nil {
+			return nil, false, err
+		}
+		immutable["snajpagent"] = evidence
+	}
 	if pi, ok := immutable["pi"].(map[string]any); ok {
 		encoded, _ := json.Marshal(pi)
 		if err := validatePiLifecycleField(encoded, workspace, slug); err != nil {
@@ -529,7 +564,26 @@ func readLifecycleProgressFile(
 		CodexTargets: targets, Operation: operation, Phase: payload.Phase, Mode: payload.Mode,
 		Force: force, JournalID: payload.OperationID, UpdatedAt: opened.ModTime(),
 		Evidence: fmt.Sprintf("%x", sha256.Sum256(encoded)), RetainedThreadID: retained, RootRecorded: rootRecorded,
+		ManagedDrain: managedDrain, ManagedRevive: managedRevive,
 	}, true, nil
+}
+
+func managedDrainEvidence(data json.RawMessage) (json.RawMessage, error) {
+	var record, request map[string]json.RawMessage
+	if json.Unmarshal(data, &record) != nil || json.Unmarshal(record["prepare"], &request) != nil ||
+		record["sample"] == nil || record["phase"] == nil || request["Generation"] == nil {
+		return nil, errors.New("managed drain journal has no frozen request")
+	}
+	delete(record, "phase")
+	delete(record, "receipt")
+	delete(record, "drained")
+	delete(request, "Generation")
+	prepare, err := json.Marshal(request)
+	if err != nil {
+		return nil, err
+	}
+	record["prepare"] = prepare
+	return json.Marshal(record)
 }
 
 func validLifecycleJournalID(value string) bool {

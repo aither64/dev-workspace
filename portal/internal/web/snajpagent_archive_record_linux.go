@@ -41,7 +41,9 @@ type SnajpagentArchiveRecord struct {
 // Valid requires the exact lifecycle scope and every projected stopped key.
 func (r SnajpagentArchiveRecord) Valid(operation, workspace, slug string) bool {
 	journal := r.Sample.Journal
-	if r.Schema != 1 || r.OperationID != operation || !snajpagentArchiveRequestID.MatchString(r.Request.RequestID) ||
+	validSchema := r.Schema == 1 && r.Sample.CommunicationSHA256 == "" ||
+		r.Schema == 2 && messageDigestPattern.MatchString(r.Sample.CommunicationSHA256)
+	if !validSchema || r.OperationID != operation || !snajpagentArchiveRequestID.MatchString(r.Request.RequestID) ||
 		r.Sample.Target.Session.Workspace != workspace || r.Sample.Target.Session.Slug != slug ||
 		!messageDigestPattern.MatchString(r.Sample.Target.Session.Incarnation) ||
 		r.Sample.Target.BindingRevision != 3 || !messageDigestPattern.MatchString(r.Sample.Target.BindingDigest) ||
@@ -68,8 +70,8 @@ func (r SnajpagentArchiveRecord) Valid(operation, workspace, slug string) bool {
 		return false
 	}
 	switch r.Phase {
-	case "sampled":
-		return r.Request.Generation == 0 && r.Receipt == nil && r.Drained == nil
+	case "sampled", "quiescing":
+		return (r.Phase == "sampled" || r.Schema == 2) && r.Request.Generation == 0 && r.Receipt == nil && r.Drained == nil
 	case "bound":
 		return r.Request.Generation > 0 && r.Request.Generation <= math.MaxInt64 && r.Receipt == nil && r.Drained == nil
 	case "prepared":
@@ -267,6 +269,9 @@ func (s *Server) openSnajpagentArchivedHistoryLocked(ctx context.Context, scope 
 		record, finalizedAt, err := readSnajpagentArchivedRecord(scope, tracking.ArchiveOperationID)
 		if err != nil || finalizedAt != tracking.FinalizedAt || record.Sample.Target.Session.Incarnation != tracking.Backend.SessionIncarnation {
 			return nil, SnajpagentArchiveRecord{}, "", sessionlaunch.ErrHeld
+		}
+		if err := checkSnajpagentArchiveCommunication(ctx, scope.UserStateRoot, record.Sample); err != nil {
+			return nil, SnajpagentArchiveRecord{}, "", err
 		}
 		epoch, err := session.CompletedRemovalHistory(scope.Workspace, scope.Slug, scope.UserStateRoot)
 		if err != nil {

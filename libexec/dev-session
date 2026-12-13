@@ -2536,6 +2536,10 @@ module DevSession
       end
       coordination_store.require_lifecycle_idle!(workspace, slug)
       coordination_store.require_lifecycle_capacity!(workspace, slug, 'archive')
+      if snajpagent_archive_selected?(slug)
+        sync_monitor_lifecycle!(slug, 'require-idle')
+        return operation_id
+      end
       tracking = path_exists?(portal_file(slug)) ? portal_file(slug) : File.join(archive_dir(slug), PORTAL_MANIFEST)
       manifest = load_portal_manifest(tracking, required: true, expected_slug: slug)
       root = manifest.dig('codex', 'thread_id').to_s
@@ -2633,7 +2637,7 @@ module DevSession
         tracking = File.join(removal.fetch('recovery'), removal.fetch('tracking'), PORTAL_MANIFEST)
       end
       manifest = load_portal_manifest(tracking, required: true, expected_slug: slug,
-                                     passive_snajpagent: snajpagent_removal_selected?(slug))
+                                     passive_snajpagent: snajpagent_removal_selected?(slug) || snajpagent_archive_selected?(slug))
       if removal && manifest.fetch('backend', {}).slice('kind', 'contract', 'session_incarnation') !=
          {'kind' => 'pi', 'contract' => removal.dig('pi', 'binding', 'backend_contract'),
           'session_incarnation' => removal.dig('pi', 'binding', 'session_incarnation')}
@@ -2933,14 +2937,17 @@ module DevSession
       end
       with_creation_lock(slug) do
         with_slug_lock(slug) do
-          select_tmux_for_slug!(slug)
+          managed_archive = snajpagent_archive_selected?(slug)
+          select_tmux_for_slug!(slug) unless managed_archive
           reject_conflicting_lifecycle_journal!(slug, operation: 'archive')
           services = session_services(slug)
           services_prelude = services.prelude
           journal = load_archive_journal(slug, operation_id:)
           @pi_archive_operation_id = journal.fetch('operation_id') if journal && journal['pi']
           cleanup = ArchiveCleanup.new(self, slug)
-          sidecar = cleanup.load(journal:, operation_id:)
+          # The installed managed helper repairs a synced sidecar-first
+          # transition before Ruby requires the two copies to match.
+          sidecar = cleanup.load(journal: managed_archive ? nil : journal, operation_id: operation_id || journal&.fetch('operation_id'))
           # A retry retains the policy sealed by the previous package.
           mode = (journal || sidecar || services_prelude).fetch('mode') if explicit && (journal || sidecar || services_prelude)
           if services_prelude
@@ -2950,9 +2957,12 @@ module DevSession
             operation_id ||= services_prelude.fetch('operation_id')
             raise Error, 'service cleanup requires its original archive mode' unless mode == services_prelude.fetch('mode')
           end
+          if managed_archive && (automatic || mode != 'archived')
+            raise Error, 'managed snajpagent sessions require explicit archive'
+          end
           operation_id = quiesce_archive_observers!(slug, mode:, operation_id:) if mode == 'archived' && !automatic
-          require_archive_check!(slug) if mode == 'archived' && !journal && !sidecar && !services_prelude
-          unless automatic
+          require_archive_check!(slug) if !managed_archive && mode == 'archived' && !journal && !sidecar && !services_prelude
+          unless automatic || managed_archive
             retry_root = load_portal_manifest(portal_file(slug), required: false)&.dig('codex', 'thread_id')
             recovery_state!(slug, retry_root, 'cancel-retries') if retry_root
           end
@@ -2983,8 +2993,10 @@ module DevSession
           operation_id = quiesce_archive_observers!(slug, mode:, operation_id:) unless mode == 'archived'
           unless journal
             coordination_store.require_lifecycle_capacity!(workspace, slug, 'archive')
-            require_ordinary_manifest_ready!(slug, load_portal_manifest(portal_file(slug), required: true))
-              source = validate_work_directory!(slug)
+            unless managed_archive
+              require_ordinary_manifest_ready!(slug, load_portal_manifest(portal_file(slug), required: true))
+            end
+            source = validate_work_directory!(slug)
             destination = archive_dir(slug)
             raise Error, "archive already exists: #{destination}" if path_exists?(destination)
 
@@ -2996,15 +3008,12 @@ module DevSession
             # Local tracking receipts prove closure independently of Git history.
             # A prepared intent still owns its original executor's commit policy.
             validate_tracking_committed!(slug) unless (prepared ? local_tracking_journal?(prepared) : defer_tracking?)
-            if managed_attach_incarnation(slug)
-              raise Error, 'managed snajpagent sessions require explicit archive' unless mode == 'archived'
-              snajpagent ||= snajpagent_archive_preflight(slug, operation_id)
-            end
+            snajpagent ||= snajpagent_archive_preflight(slug, operation_id) if managed_archive
             if sidecar
               cleanup.revalidate!(sidecar, journal: prepared)
               inventory = sidecar.fetch('inventory')
             else
-              quiesce_explicit_archive!(slug) if mode == 'archived' && !pi_lifecycle_selected?(slug)
+              quiesce_explicit_archive!(slug) if !managed_archive && mode == 'archived' && !pi_lifecycle_selected?(slug)
               inventory = cleanup.prove(cleanup.discover(clean: mode != 'archived'), mode, operation_id:)
             end
             plan = cleanup.plan(inventory)
@@ -3019,11 +3028,11 @@ module DevSession
             end
             # Fresh explicit readiness already checked the target. Recheck
             # after publishing the journal, before any checkout removal.
-            unless mode == 'archived' && !prepared
+            unless managed_archive || (mode == 'archived' && !prepared)
               ensure_archive_conversations_ready!(slug, expected_operation_id: preflight_id,
                                                   archive_mode: preflight_id ? mode : nil)
             end
-            ensure_retirement_identity!(slug, cleanup_session(slug))
+            ensure_retirement_identity!(slug, cleanup_session(slug)) unless managed_archive
             validate_development_cluster_helpers!
             validate_archive_move_command!
             archive_root = File.join(workspace, 'archive')
@@ -3054,7 +3063,7 @@ module DevSession
               WorkspaceTrackingSummaries.prune(work_dir(slug), apply: true)
               journal = prepare_archive_journal!(
                 slug, mode, proven_heads, plan, operation_id:, cleanup:, inventory:,
-                codex_targets: lifecycle_codex_targets!(slug, 'archive', [journal, sidecar, services_prelude]),
+                codex_targets: managed_archive ? nil : lifecycle_codex_targets!(slug, 'archive', [journal, sidecar, services_prelude]),
                 snajpagent:
               )
               sidecar = cleanup.load(journal:)
@@ -3063,10 +3072,15 @@ module DevSession
           unless journal.fetch('mode') == mode
             raise Error, "resuming archival of #{slug} requires mode #{journal.fetch('mode')}"
           end
-          if journal['snajpagent'] && journal['snajpagent'].fetch('phase') != 'drained'
+          if journal['snajpagent']
+            unless managed_archive
+              raise Error, 'invalid managed snajpagent archive evidence'
+            end
             snajpagent_archive_command('archive-continue', slug, journal.fetch('operation_id'))
             journal = load_archive_journal(slug, operation_id: journal.fetch('operation_id'))
             sidecar = cleanup.load(journal:, operation_id: journal.fetch('operation_id'))
+          elsif managed_archive
+            raise Error, 'invalid managed snajpagent archive evidence'
           end
           if journal['snajpagent'] && journal['snajpagent'].fetch('phase') != 'drained'
             raise Error, 'managed snajpagent archive is awaiting shutdown preparation'
@@ -3074,7 +3088,7 @@ module DevSession
           if journal['snajpagent'] && services.needs_cleanup?
             services.prepare_cleanup!(operation: 'archive', operation_id: journal.fetch('operation_id'), mode:, force: nil,
               automatic: services_prelude ? services_prelude.fetch('automatic') : !automatic.nil?,
-              codex_targets: lifecycle_codex_targets!(slug, 'archive', [journal, sidecar, services_prelude]))
+              codex_targets: nil)
             services.cleanup!
             services.verify_clean!
             services_prelude = services.prelude
@@ -3082,7 +3096,7 @@ module DevSession
           service_cleanup_guard!(slug, journal:, operation: 'archive',
             automatic: services_prelude ? services_prelude.fetch('automatic') : !automatic.nil?)
           coordination_store.bind_lifecycle(workspace, slug, 'archive', journal.fetch('operation_id'))
-          expire_communication!(slug)
+          expire_communication!(slug) unless journal['snajpagent']
           sync_monitor_lifecycle!(slug, 'revoke')
           recover_archive_phase!(slug, journal)
           # Prove the journal's tracking before any retry reads its retained
@@ -3096,10 +3110,10 @@ module DevSession
           else
             verify_archived_tracking_tree!(slug, journal)
           end
-          if archive_phase_before?(journal, 'thread_retired')
+          if !managed_archive && archive_phase_before?(journal, 'thread_retired')
             ensure_archive_conversations_ready!(slug, expected_operation_id: journal.fetch('operation_id'), archive_mode: mode)
           end
-          ensure_retirement_identity!(slug, cleanup_session(slug))
+          ensure_retirement_identity!(slug, cleanup_session(slug)) unless managed_archive
           unless sidecar
             # Temporary compatibility: old schema-2 journals cannot adopt the
             # new auxiliary layout. Preserve their historical cleanup rules.
@@ -3113,7 +3127,7 @@ module DevSession
             end
             if journal['pi']
               pi_lifecycle_retire!(slug, journal, operation: 'archive')
-            else
+            elsif !managed_archive
               quiesce_and_require_idle!(slug, plan.session, archive: true,
                                        expected_operation_id: journal.fetch('operation_id'), archive_mode: mode)
             end
@@ -3133,6 +3147,7 @@ module DevSession
             plan = sidecar ? cleanup.plan(sidecar.fetch('inventory')) : prepare_cleanup(slug, force: false)
             reprove_exact_heads_merged!(slug, plan, journal.fetch('proven_heads')) if mode == 'complete' && !sidecar
             verify_pending_archive_tracking!(slug, journal, plan)
+            snajpagent_archive_command('archive-continue', slug, journal.fetch('operation_id')) if managed_archive
             set_tracking_lifecycle!(slug, mode)
             finalize_locked!(
               slug,
@@ -3158,7 +3173,7 @@ module DevSession
           verify_committed_archive_tracking!(slug, journal)
           if archive_phase_before?(journal, 'thread_retired')
             cleanup.revalidate!(sidecar, journal:) if sidecar
-            ensure_archive_conversations_ready!(slug, expected_operation_id: journal.fetch('operation_id'), archive_mode: mode)
+            ensure_archive_conversations_ready!(slug, expected_operation_id: journal.fetch('operation_id'), archive_mode: mode) unless managed_archive
             if journal['pi']
               pi_lifecycle_command(slug, 'check', journal.fetch('pi'))
             elsif journal.fetch('retained_thread_id')
@@ -3167,7 +3182,7 @@ module DevSession
               sync_team_lifecycle!(slug, 'require-archived')
               ensure_archive_conversations_ready!(slug, expected_operation_id: journal.fetch('operation_id'), archive_mode: mode)
               retire_portal_thread!(slug, force: mode == 'archived')
-            elsif mode != 'archived'
+            elsif !managed_archive && mode != 'archived'
               # Preserve the historical completion and abandonment checks.
               # Explicit threadless retirement has no intervening native action.
               ensure_archive_conversations_ready!(slug, expected_operation_id: journal.fetch('operation_id'), archive_mode: mode)
@@ -3179,7 +3194,11 @@ module DevSession
             if archive_phase_before?(journal, 'runtime_retired')
               cleanup.revalidate!(sidecar, journal:) if sidecar
               verify_committed_archive_tracking!(slug, journal)
-              retire_session_runtime!(slug, pi_lifecycle_selected?(slug) ? nil : @tmux.session(slug))
+              if managed_archive
+                snajpagent_archive_command('archive-continue', slug, journal.fetch('operation_id'))
+              else
+                retire_session_runtime!(slug, pi_lifecycle_selected?(slug) ? nil : @tmux.session(slug))
+              end
               advance_archive!(slug, journal, 'runtime_retired')
             end
             finish_archive_journal!(slug, journal, cleanup: sidecar ? cleanup : nil, sidecar:)
@@ -3258,7 +3277,14 @@ module DevSession
           current = load_revive_journal(slug, operation_id:)
           unless current
             coordination_store.require_lifecycle_capacity!(workspace, slug, 'revive')
-            require_ordinary_manifest_ready!(slug, load_portal_manifest(File.join(archive_dir(slug), PORTAL_MANIFEST), required: true, expected_slug: slug))
+            manifest = load_portal_manifest(File.join(archive_dir(slug), PORTAL_MANIFEST), required: true,
+                                           expected_slug: slug, passive_snajpagent: snajpagent_revive_selected?(slug))
+            if manifest['schema'] == 8
+              operation_id ||= SecureRandom.hex(32)
+              archive_sha256 = snajpagent_revive_preflight!(slug, manifest, operation_id)
+            else
+              require_ordinary_manifest_ready!(slug, manifest)
+            end
             lifecycle = lifecycle_state(
               read_bounded_file(File.join(archive_dir(slug), 'state.md'), 'state.md')
             )
@@ -3270,7 +3296,8 @@ module DevSession
               lifecycle,
               abandoned_confirmed: lifecycle != 'abandoned' || allow_abandoned,
               operation_id:,
-              codex_targets: lifecycle_codex_targets!(slug, 'revive', [current])
+              codex_targets: archive_sha256 ? nil : lifecycle_codex_targets!(slug, 'revive', [current]),
+              snajpagent_archive_sha256: archive_sha256
             )
           end
           coordination_store.bind_revival(workspace, slug, operation_id: current.fetch('operation_id'), archive_operation_id: current['archive_operation_id'])
@@ -3353,7 +3380,7 @@ module DevSession
       end
       with_creation_lock(slug) do
         with_slug_lock(slug) do
-		  sync_team_lifecycle!(slug, 'revive')
+          sync_team_lifecycle!(slug, 'revive') unless snajpagent_revive_selected?(slug)
           auto_archive_reset(slug)
           finish_revive_journal!(slug, load_revive_journal(slug, operation_id:))
         end
@@ -3495,7 +3522,7 @@ module DevSession
     def delete_confirmation_target(slug)
       [portal_file(slug), File.join(archive_dir(slug), PORTAL_MANIFEST)].each do |path|
         manifest = load_portal_manifest(path, required: false, expected_slug: slug, passive_snajpagent: true)
-        return lifecycle_access_target(slug, managed_delete: true) if manifest && manifest['schema'] == 8
+        return lifecycle_access_target(slug, passive_snajpagent: true) if manifest && manifest['schema'] == 8
       end
       nil
     end
@@ -3555,7 +3582,7 @@ module DevSession
           retry_root = load_portal_manifest(portal_file(slug), required: false)&.dig('codex', 'thread_id') unless managed_removal
           recovery_state!(slug, retry_root, 'cancel-retries') if retry_root
           coordination_store.bind_lifecycle(workspace, slug, 'delete', removal.fetch('operation_id'))
-          expire_communication!(slug)
+          expire_communication!(slug) unless managed_removal
           sync_monitor_lifecycle!(slug, 'revoke')
           plan = prepare_cleanup(slug, force:)
           drained_here = false
@@ -3678,6 +3705,10 @@ module DevSession
       if journal && journal['pi']
         raise Error, 'Pi archive is not drained' unless journal['pi']['terminal']
         pi_lifecycle_command(slug, 'check', journal.fetch('pi'))
+      elsif journal && journal['snajpagent']
+        unless snajpagent_archive_selected?(slug) && journal['snajpagent']['phase'] == 'drained'
+          raise Error, 'invalid managed snajpagent archive evidence'
+        end
       else
         quiesced = quiesce_and_require_idle!(slug, plan.session, archive: !journal.nil?,
                                           expected_operation_id: journal&.fetch('operation_id'),
@@ -4454,7 +4485,7 @@ module DevSession
     end
 
     def select_tmux_for_slug!(slug, read_only: false)
-      if pi_lifecycle_selected?(slug)
+      if !snajpagent_revive_selected?(slug) && pi_lifecycle_selected?(slug)
         @tmux = @default_tmux
         @selected_authority = nil
         return
@@ -8178,7 +8209,7 @@ module DevSession
     end
 
     def cleanup_session(slug)
-      return nil if snajpagent_removal_selected?(slug) || pi_lifecycle_selected?(slug)
+      return nil if snajpagent_removal_selected?(slug) || snajpagent_archive_selected?(slug) || pi_lifecycle_selected?(slug)
       named = @tmux.session(slug)
       return named unless @selected_authority
 
@@ -9543,6 +9574,12 @@ module DevSession
 
       if source_exists
         verify_revive_originals!(source, journal)
+        if journal['schema'] == 7
+          manifest = load_portal_manifest(File.join(source, PORTAL_MANIFEST), required: true, passive_snajpagent: true)
+          unless snajpagent_revive_preflight!(slug, manifest, journal.fetch('operation_id')) == journal['snajpagent_archive_sha256']
+            raise Error, 'managed snajpagent archive helper returned invalid evidence'
+          end
+        end
         ensure_directory!(File.join(workspace, 'work'), 'work root', create: true)
         unless File.stat(source).dev == File.stat(File.join(workspace, 'work')).dev
           raise Error, 'work and archive directories must be on the same filesystem'
@@ -9640,7 +9677,7 @@ module DevSession
     end
 
     def revived_portal_content(path, plan_sha256:, state_sha256:)
-      manifest = load_portal_manifest(path, required: true)
+      manifest = load_portal_manifest(path, required: true, passive_snajpagent: snajpagent_revive_selected?(File.basename(File.dirname(path))))
       apply_revived_portal_transition!(
         manifest,
         File.basename(File.dirname(path)),
@@ -9668,17 +9705,17 @@ module DevSession
             manifest['schema'] = 1 unless [6, 7].include?(manifest['schema'])
         manifest.delete('archive_operation_id')
       end
-      manifest.delete('archive_operation_id') if [4, 5, 6, 7].include?(manifest['schema'])
+      manifest.delete('archive_operation_id') if [4, 5, 6, 7, 8].include?(manifest['schema'])
       manifest.delete('finalized_at')
       manifest.fetch('repositories', []).each { |repository| repository.delete('final_head_sha') }
       creation = manifest['creation']
       clear_preserved_tracking_metadata!(manifest) if creation
-      if creation && creation['state'] == 'ready' && ![4, 5].include?(manifest['schema'])
+      if creation && creation['state'] == 'ready' && ![4, 5, 8].include?(manifest['schema'])
         creation['tracking_origin'] = 'revived'
         creation['tracking_plan_sha256'] = plan_sha256
         creation['tracking_state_sha256'] = state_sha256
       end
-      validate_portal_manifest!(manifest, slug, path)
+      validate_portal_manifest!(manifest, slug, path, passive_snajpagent: manifest['schema'] == 8)
       manifest
     end
 
@@ -9805,7 +9842,7 @@ module DevSession
       if operation_id && !operation_id.match?(/\A[0-9a-f]{64}\z/)
         raise Error, 'invalid session archive operation identity'
       end
-      if pi_lifecycle_selected?(slug)
+      if !snajpagent && pi_lifecycle_selected?(slug)
         operation_id ||= SecureRandom.hex(32)
         @pi_archive_operation_id = operation_id
       end
@@ -9825,7 +9862,7 @@ module DevSession
         'retained_thread_id' => retained_thread_id,
         'target_tracking_sha256' => target_tracking_sha256
       }
-      if pi_lifecycle_selected?(slug)
+      if !snajpagent && pi_lifecycle_selected?(slug)
         journal['schema'] = 5
         journal['pi'] = pi_lifecycle_capture!(slug)
       end
@@ -10055,10 +10092,10 @@ module DevSession
     end
 
     def snajpagent_archive_command(action, slug, operation_id, revive_operation_id: nil, archived_from: nil)
-      unless %w[archive-preflight archive-continue revive-continue delete-preflight delete-continue].include?(action)
+      unless %w[archive-preflight archive-continue revive-preflight revive-continue delete-preflight delete-continue].include?(action)
         raise Error, 'invalid managed snajpagent archive action'
       end
-      revive = action == 'revive-continue'
+      revive = action.start_with?('revive-')
       if revive != !revive_operation_id.nil? || revive && !revive_operation_id.match?(/\A[0-9a-f]{64}\z/)
         raise Error, 'invalid managed snajpagent revive identity'
       end
@@ -10096,6 +10133,13 @@ module DevSession
       )
       raise Error, 'managed snajpagent archive evidence exceeds its bound' if output.bytesize > AUTHORITY_MAX_SIZE
       record = JSON.parse(output, object_class: StrictJSONHash)
+      if action == 'revive-preflight'
+        unless record.is_a?(Hash) && record.keys.sort == %w[archive_sha256 schema] && record['schema'] == 1 &&
+               WorkspaceSessionBackends.hex?(record['archive_sha256'])
+          raise Error, 'managed snajpagent revive helper returned invalid evidence'
+        end
+        return record.fetch('archive_sha256')
+      end
       if revive
         unless record == { 'schema' => 1, 'operation_id' => revive_operation_id, 'status' => 'resumed' }
           raise Error, 'managed snajpagent revive helper returned invalid evidence'
@@ -10114,7 +10158,7 @@ module DevSession
       archive_operation = journal['archive_operation_id']
       return unless archive_operation
 
-      manifest = load_portal_manifest(portal_file(slug), required: true)
+      manifest = load_portal_manifest(portal_file(slug), required: true, passive_snajpagent: journal['schema'] == 7)
       return unless manifest.dig('backend', 'kind') == 'snajpagent'
       unless manifest['schema'] == 8 && manifest.dig('backend', 'contract') == 1
         raise Error, "invalid managed snajpagent revive tracking: #{slug}"
@@ -10125,16 +10169,29 @@ module DevSession
       )
     end
 
+    def snajpagent_revive_preflight!(slug, manifest, operation_id)
+      archive_operation = manifest['archive_operation_id']
+      unless manifest['schema'] == 8 && manifest.dig('creation', 'state') == 'ready' &&
+             WorkspaceSessionBackends.hex?(archive_operation) && !manifest.key?('forked_from')
+        raise Error, "invalid managed snajpagent revive tracking: #{slug}"
+      end
+      snajpagent_archive_command('revive-preflight', slug, archive_operation, revive_operation_id: operation_id)
+    end
+
     def snajpagent_archive_record?(record, operation_id:)
-      return false unless record.is_a?(Hash) && %w[sampled bound prepared rejected drained].include?(record['phase'])
+      return false unless record.is_a?(Hash) && %w[sampled quiescing bound prepared rejected drained].include?(record['phase'])
 
       keys = %w[operation_id phase prepare sample schema]
       keys << 'receipt' if %w[prepared rejected drained].include?(record['phase'])
       keys << 'drained' if record['phase'] == 'drained'
       generation = record.dig('prepare', 'Generation')
-      record.keys.sort == keys.sort && record.values_at('schema', 'operation_id') == [1, operation_id] &&
+      schema = record['schema']
+      communication = record['sample'].is_a?(Hash) && record['sample']['communication_sha256']
+      valid_version = (schema == 1 && !communication && record['phase'] != 'quiescing') ||
+                      (schema == 2 && communication.is_a?(String) && communication.match?(/\A[0-9a-f]{64}\z/))
+      record.keys.sort == keys.sort && valid_version && record['operation_id'] == operation_id &&
         record['sample'].is_a?(Hash) && record['prepare'].is_a?(Hash) && generation.is_a?(Integer) &&
-        (record['phase'] == 'sampled' ? generation.zero? : generation.positive?) &&
+        (%w[sampled quiescing].include?(record['phase']) ? generation.zero? : generation.positive?) &&
         (!record.key?('receipt') || record['receipt'].is_a?(Hash)) &&
         (!record.key?('drained') || record['drained'].is_a?(Hash)) &&
         JSON.generate(record).bytesize + 1 <= AUTHORITY_MAX_SIZE
@@ -10227,6 +10284,13 @@ module DevSession
     end
 
     def require_completed_archive_retirement!(slug, journal, recorded_retirement: false)
+      if journal['snajpagent']
+        unless snajpagent_archive_selected?(slug) && journal['snajpagent']['phase'] == 'drained'
+          raise Error, 'invalid managed snajpagent archive evidence'
+        end
+        snajpagent_archive_command('archive-continue', slug, journal.fetch('operation_id')) unless recorded_retirement
+        return
+      end
       if journal['pi']
         capture = pi_lifecycle_validate!(journal.fetch('pi'), slug)
         raise Error, 'Pi archive has no terminal proof' unless capture['terminal']
@@ -10280,6 +10344,16 @@ module DevSession
         pi_lifecycle_validate!(journal['pi'], slug)
         raise Error, 'Pi revive successor is missing' unless journal['pi']['successor']
       end
+      if journal['schema'] == 7
+        keys += %w[snajpagent_archive_sha256 snajpagent_tracking_local]
+        unless journal['lifecycle'] == 'archived' && journal['retained_thread_id'].nil? &&
+               !journal['legacy_without_portal'] && !journal.key?('codex_targets') &&
+               WorkspaceSessionBackends.hex?(journal['portal_sha256']) &&
+               WorkspaceSessionBackends.hex?(journal['snajpagent_archive_sha256']) &&
+               [true, false].include?(journal['snajpagent_tracking_local'])
+          raise Error, "invalid managed snajpagent revive tracking: #{slug}"
+        end
+      end
       digests = %w[
         target_tracking_sha256 plan_sha256 state_sha256 target_state_sha256
         target_portal_sha256
@@ -10288,7 +10362,7 @@ module DevSession
              ((journal['schema'] == 3 && %w[complete abandoned].include?(journal['lifecycle'])) ||
                (journal['schema'] == 4 && journal['lifecycle'] == 'archived' &&
                 journal['archive_operation_id']&.match?(/\A[0-9a-f]{64}\z/)) ||
-               ([5, 6].include?(journal['schema']) && (journal['lifecycle'] != 'archived' || journal['archive_operation_id']&.match?(/\A[0-9a-f]{64}\z/)))) && revive_phases(journal).include?(journal['phase']) &&
+               ([5, 6, 7].include?(journal['schema']) && (journal['lifecycle'] != 'archived' || journal['archive_operation_id']&.match?(/\A[0-9a-f]{64}\z/)))) && revive_phases(journal).include?(journal['phase']) &&
              journal['operation_id'].is_a?(String) &&
              journal['operation_id'].match?(/\A[0-9a-f]{64}\z/) &&
              %w[complete abandoned archived].include?(journal['lifecycle']) &&
@@ -10318,7 +10392,8 @@ module DevSession
       lifecycle,
       abandoned_confirmed: lifecycle != 'abandoned',
       operation_id: nil,
-      codex_targets: nil
+      codex_targets: nil,
+      snajpagent_archive_sha256: nil
     )
       if operation_id && !operation_id.match?(/\A[0-9a-f]{64}\z/)
         raise Error, 'invalid session revive operation identity'
@@ -10328,7 +10403,9 @@ module DevSession
       if path_exists?(worktrees_dir(slug))
         raise Error, "worktree group already exists: #{worktrees_dir(slug)}"
       end
-      raise Error, "live tmux session already exists: #{slug}" if !pi_lifecycle_selected?(slug) && @tmux.session(slug)
+      if (snajpagent_revive_selected?(slug) || !pi_lifecycle_selected?(slug)) && @tmux.session(slug)
+        raise Error, "live tmux session already exists: #{slug}"
+      end
       raise Error, "session authority still exists: #{slug}" if @selected_authority
       validate_tracking_transition_commit!(slug, local_only: defer_tracking?)
       source = archive_dir(slug)
@@ -10389,6 +10466,14 @@ module DevSession
         archive_proof = pi_lifecycle_archived_proof!(slug, archived_manifest.fetch('archive_operation_id'))
         journal['schema'] = 6
         journal['pi'] = pi_lifecycle_command(slug, 'prepare-restore', archive_proof.fetch('pi'))
+      end
+      if archived_manifest&.fetch('schema') == 8
+        unless WorkspaceSessionBackends.hex?(snajpagent_archive_sha256) && lifecycle == 'archived' && codex_targets.nil?
+          raise Error, "invalid managed snajpagent revive tracking: #{slug}"
+        end
+        journal['schema'] = 7
+        journal['snajpagent_archive_sha256'] = snajpagent_archive_sha256
+        journal['snajpagent_tracking_local'] = defer_tracking?
       end
       journal['codex_targets'] = WorkspaceCodexTargets.copy(codex_targets) unless codex_targets.nil?
       write_lifecycle_journal(
@@ -10453,7 +10538,7 @@ module DevSession
       verify_revived_tracking_tree!(slug, journal)
       return if journal.fetch('legacy_without_portal')
 
-      manifest = load_portal_manifest(portal_file(slug), required: true)
+      manifest = load_portal_manifest(portal_file(slug), required: true, passive_snajpagent: journal['schema'] == 7)
       unless manifest.dig('codex', 'thread_id') == journal['retained_thread_id']
         raise Error, "revived Codex thread identity changed during recovery: #{slug}"
       end
@@ -10878,6 +10963,8 @@ module DevSession
         allowed << 'pi'
         pi_lifecycle_validate!(journal.fetch('pi'), journal.fetch('slug'))
       end
+      allowed << 'snajpagent' if command == 'archive' && journal['schema'] == 6
+      allowed += %w[snajpagent_archive_sha256 snajpagent_tracking_local] if command == 'revive' && journal['schema'] == 7
       unless journal.keys.sort == allowed.sort
         raise Error, "invalid lifecycle journal fields: #{path}"
       end
@@ -11235,7 +11322,7 @@ module DevSession
       @lifecycle_access = {
         slug:, operation:, operation_id:, wait:, journal:, receipt:,
         target: journal ? nil : (receipt ? receipt.dig('options', 'targetId') :
-          confirmed_target || lifecycle_access_target(slug, managed_delete: operation == 'delete')),
+          confirmed_target || lifecycle_access_target(slug, passive_snajpagent: true)),
         admitted: false
       }
       @archive_progress_operation_id = operation_id if operation == 'archive'
@@ -11303,7 +11390,7 @@ module DevSession
 
     # Same version-2 identity as the portal: administrative writes do not change
     # confirmation, but replacing tracking, its location or its root does.
-    def lifecycle_access_target(slug, origin: nil, managed_delete: false)
+    def lifecycle_access_target(slug, origin: nil, passive_snajpagent: false)
       location = path_exists?(work_dir(slug)) ? 'work' : 'archive'
       directory = File.join(workspace, location, slug)
       return nil unless path_exists?(directory)
@@ -11311,7 +11398,7 @@ module DevSession
       stat = File.lstat(directory)
       raise Error, 'session tracking is not a directory' unless stat.directory?
       manifest = load_portal_manifest(File.join(directory, PORTAL_MANIFEST), required: false, expected_slug: slug,
-                                     passive_snajpagent: managed_delete)
+                                     passive_snajpagent:)
       thread = manifest&.dig('codex', 'thread_id')
       root = thread && !thread.empty? ? "present\0#{thread}" : 'absent'
       if manifest && manifest['schema'] == 8
@@ -11346,7 +11433,7 @@ module DevSession
       if removal && request[:operation_id] && request[:operation_id] != removal['operation_id']
         raise Error, 'another lifecycle operation started while waiting; retry its original request'
       end
-      if !journal && request[:target] != lifecycle_access_target(slug, managed_delete: request[:operation] == 'delete')
+      if !journal && request[:target] != lifecycle_access_target(slug, passive_snajpagent: true)
         raise Error, 'session changed while waiting; review the current session and confirm again'
       end
       request[:admitted] = true
@@ -11369,7 +11456,7 @@ module DevSession
     end
 
     def require_lock_session_backend!(slug)
-      return if snajpagent_removal_selected?(slug)
+      return if snajpagent_removal_selected?(slug) || snajpagent_revive_selected?(slug) || snajpagent_archive_selected?(slug)
 
       return require_codex_session_backend!(slug) unless pi_lifecycle_lock_owner?(slug)
       operation = @lifecycle_access.fetch(:operation)
@@ -11382,6 +11469,38 @@ module DevSession
       end
     rescue WorkspaceSessionBackends::Error, KeyError => e
       raise Error, "Pi lifecycle admission failed: #{e.message}"
+    end
+
+    def snajpagent_archive_selected?(slug)
+      return false unless @lifecycle_access&.values_at(:slug, :operation) == [slug, 'archive']
+
+      binding = WorkspaceSessionBackends.retained_binding(@workspace_state_root, workspace, slug)
+      return false unless binding && binding['backend'] == 'snajpagent'
+
+      unless binding['revision'] == 3 && binding['state'] == 'ready' &&
+             binding['conversations'].map { |member| member.values_at('address', 'state') } == [%w[lead ready]] &&
+             !direct_team_state_present?(slug) && !(@authority_dir && path_exists?(authority_file(slug)))
+        raise Error, 'invalid managed snajpagent archive evidence'
+      end
+      true
+    rescue WorkspaceSessionBackends::Error => e
+      raise Error, e.message
+    end
+
+    def snajpagent_revive_selected?(slug)
+      return false unless @lifecycle_access&.values_at(:slug, :operation) == [slug, 'revive']
+
+      binding = WorkspaceSessionBackends.retained_binding(@workspace_state_root, workspace, slug)
+      return false unless binding && binding['backend'] == 'snajpagent'
+
+      unless binding['revision'] == 3 && binding['state'] == 'ready' &&
+             binding['conversations'].map { |member| member.values_at('address', 'state') } == [%w[lead ready]] &&
+             !direct_team_state_present?(slug)
+        raise Error, "invalid managed snajpagent revive tracking: #{slug}"
+      end
+      true
+    rescue WorkspaceSessionBackends::Error => e
+      raise Error, e.message
     end
 
     def with_creation_lock(slug, &block)
@@ -11414,8 +11533,8 @@ module DevSession
 
     def with_slug_lock(slug, wait: false, wait_for_readers: false, diagnose_contention: false, mode: File::LOCK_EX, &block)
       require_lock_session_backend!(slug)
-      managed_removal = snajpagent_removal_selected?(slug)
-      authority = load_session_authority(slug, required: false) if @authority_dir && !managed_removal && !pi_lifecycle_lock_owner?(slug)
+      managed_lifecycle = snajpagent_removal_selected?(slug) || snajpagent_revive_selected?(slug) || snajpagent_archive_selected?(slug)
+      authority = load_session_authority(slug, required: false) if @authority_dir && !managed_lifecycle && !pi_lifecycle_lock_owner?(slug)
       path = session_lock_file(slug)
       with_host_lock(
         path,
@@ -11430,7 +11549,7 @@ module DevSession
         require_lock_session_backend!(slug)
         previous = @held_slug_lock
         @held_slug_lock = { slug:, path:, file:, mode: }
-        unless managed_removal || @env['DEV_WORKSPACE_PROVIDER_TERMINAL_SNAPSHOT']
+        unless managed_lifecycle || @env['DEV_WORKSPACE_PROVIDER_TERMINAL_SNAPSHOT']
           if @lifecycle_access
             require_lifecycle_provider_admission!(slug)
           else

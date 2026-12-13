@@ -3400,6 +3400,588 @@
     return {refresh, updateConversation(value) { conversation = value; current?.updateConversation(value); }, checkRequest(id) { return current?.checkRequest(id); }, invalidate() { blockedKey = key; unmount(); }, destroy() { destroyed = true; unmount(); }};
   };
 
+  const mountSessionLifecycle = ({body, client, pageReads, pageLeaving = () => false,
+                                  loadAutoArchive = () => {}, autoArchiveState = () => null, protectedSession = false}) => {
+    const slug = body.dataset.session;
+    let lifecycleTargetId = body.dataset.lifecycleTargetId || "";
+    const lifecycleTargets = createLifecycleTargetState({targetId: lifecycleTargetId, targetIdentityVersion: 2,
+      slug, lifecycle: body.dataset.lifecycle, archived: body.dataset.archived === "true", threadId: body.dataset.rootThreadId || ""});
+    const refreshLifecycleTarget = snapshot => {
+      if (!snapshot) return;
+      const current = lifecycleTargets.refresh(snapshot);
+      lifecycleTargetId = current.targetId;
+      body.dataset.lifecycleTargetId = current.targetId;
+      body.dataset.lifecycle = current.lifecycle;
+      const pending = body.dataset.pendingLifecycle || "";
+      const archive = document.getElementById("archive-session-open");
+      if (archive) archive.hidden = pending ? pending !== "archive" : current.archived;
+      const revive = document.getElementById("revive-session-open");
+      if (revive) revive.hidden = Boolean(pending) || !current.archived;
+      const hold = document.getElementById("auto-archive-hold-label");
+      if (hold) hold.hidden = current.archived;
+      const warning = document.getElementById("revive-abandoned-warning");
+      if (warning) warning.hidden = current.lifecycle !== "abandoned";
+    };
+
+    const lifecycleStatus = document.getElementById("lifecycle-operation-status");
+    const lifecycleTitle = document.getElementById("lifecycle-operation-title");
+    const lifecycleDetail = document.getElementById("lifecycle-operation-detail");
+    const lifecycleRetry = document.getElementById("lifecycle-operation-retry");
+    let pendingLifecycle = body.dataset.pendingLifecycle || "";
+    let lifecycleKind = pendingLifecycle;
+    let lifecycleObservedAt = 0;
+    let lifecycleClock = null;
+    let lifecyclePollTimer = null, lifecycleGeneration = 0;
+    let archiveCancelError = "";
+    let lastLifecycleOperation = {state: "idle"};
+    let archivePageReloading = false, archiveCompletionRead = null;
+    // Polling decodes a new object even for the same retry authority. Diagnostic
+    // text/timestamps may refresh while the journal check is in flight.
+    const lifecycleRetryState = ({kind, receiptId, state, phase, code, options, currentTarget}) =>
+      JSON.stringify({kind, receiptId, state, phase, code, options, currentTarget});
+    const reconcileCompletedArchive = payload => {
+      if (archivePageReloading) return true;
+      const target = payload?.currentTarget;
+      if (pendingLifecycle !== "archive" || payload?.pendingLifecycle !== "" ||
+          target?.slug !== slug || !target.archived || target.location !== "archive") return false;
+      archivePageReloading = true;
+      pendingLifecycle = "";
+      body.dataset.pendingLifecycle = "";
+      stopLifecycleTimers();
+      refreshLifecycleTarget(target);
+      if (lifecycleStatus) lifecycleStatus.hidden = true;
+      if (lifecycleRetry) lifecycleRetry.hidden = true;
+      location.reload();
+      return true;
+    };
+    const refreshArchiveCompletion = async () => {
+      if (archivePageReloading) return true;
+      if (pendingLifecycle !== "archive" || !pageReads) return false;
+      if (pageReads.paused || pageLeaving()) throw new DOMException("Archive status check was canceled.", "AbortError");
+      if (!archiveCompletionRead) {
+        const observedOperation = lifecycleRetryState(lastLifecycleOperation);
+        const read = pageReads.begin(refreshPolicy.detailsDeadlineMs);
+        archiveCompletionRead = client.details({signal: read.signal}).then(payload => {
+          if (!read.isCurrent() || lifecycleRetryState(lastLifecycleOperation) !== observedOperation) {
+            throw new DOMException("Archive status check was canceled.", "AbortError");
+          }
+          return reconcileCompletedArchive(payload);
+        }).finally(() => { read.finish(); archiveCompletionRead = null; });
+      }
+      return archiveCompletionRead;
+    };
+    const lifecycleOperationBelongsToPage = (kind, operation) => lifecycleOperationMatches(
+      kind, lifecycleTargetId, pendingLifecycle, operation,
+    );
+    const operationForRetry = async (kind) => {
+      let operation = lastLifecycleOperation;
+      if (kind === "archive" || !lifecycleOperationBelongsToPage(kind, operation)) operation = await client.operation();
+      if (kind === "archive" && await refreshArchiveCompletion()) return null;
+      refreshLifecycleTarget(operation.currentTarget);
+      if (operation.code === "target_changed") {
+        const error = new Error(operation.error || "Review the current session and confirm it again.");
+        Object.assign(error, {code: "target_changed", currentTarget: operation.currentTarget, receiptId: operation.receiptId});
+        throw error;
+      }
+      if (!lifecycleOperationBelongsToPage(kind, operation)) {
+        throw new Error("This operation belongs to an older session. Reload the page before continuing.");
+      }
+      return operation;
+    };
+
+    const setLifecycleActionsDisabled = (disabled) => {
+      for (const id of ["archive-session-open", "revive-session-open", "revive-session-retry", "delete-session-open"]) {
+        document.getElementById(id)?.toggleAttribute("disabled", disabled);
+      }
+    };
+    const stopLifecycleTimers = () => {
+      ++lifecycleGeneration; // An outstanding poll can still settle after cancellation.
+      if (lifecycleClock !== null) clearInterval(lifecycleClock);
+      if (lifecyclePollTimer !== null) clearTimeout(lifecyclePollTimer);
+      lifecycleClock = null;
+      lifecyclePollTimer = null;
+    };
+    const clearBrowserThreadStorage = (deletedThreadId) => {
+      if (!deletedThreadId) return;
+      let localStorage = null;
+      let sessionStorage = null;
+      try { localStorage = globalThis.localStorage; } catch (_error) {}
+      try { sessionStorage = globalThis.sessionStorage; } catch (_error) {}
+      clearThreadStorage(localStorage, slug, deletedThreadId);
+      clearThreadStorage(sessionStorage, slug, deletedThreadId);
+    };
+    const archiveFailure = document.getElementById("archive-last-failure");
+    function renderArchiveFailure() {
+      if (!archiveFailure) return;
+      const failure = archiveFailurePresentation(lastLifecycleOperation, autoArchiveState(), body.dataset.rootThreadId);
+      archiveFailure.hidden = !failure || document.getElementById("settings")?.classList.contains("active");
+      archiveFailure.querySelector("span").textContent = failure ?
+        `Last automatic attempt failed (${new Date(failure.attemptedAt).toLocaleString()}): ${failure.message}` : "";
+    }
+    document.addEventListener("session-section-change", renderArchiveFailure);
+    const showLifecycle = (operation = lastLifecycleOperation, pendingKind = "") => {
+      if (!lifecycleStatus || !lifecycleTitle || !lifecycleDetail || !lifecycleRetry) return;
+      // Completed receipts retain journal options after their active operation ends.
+      if (operation.state !== "complete" && operation.options?.journalExpected) { pendingLifecycle = operation.kind; body.dataset.pendingLifecycle = pendingLifecycle; }
+      refreshLifecycleTarget(operation.currentTarget);
+      if (operation.state !== "running" || operation.receiptId !== lastLifecycleOperation.receiptId ||
+          operation.attempt !== lastLifecycleOperation.attempt) archiveCancelError = "";
+      lastLifecycleOperation = operation;
+      renderArchiveFailure();
+      if (!lifecycleObservedAt && operation.startedAt) {
+        const startedAt = Date.parse(operation.startedAt);
+        if (Number.isFinite(startedAt)) lifecycleObservedAt = startedAt;
+      }
+      const observedAt = operation.state === "paused" ? Date.parse(operation.updatedAt) : lifecycleObservedAt;
+      const elapsed = Number.isFinite(observedAt) && observedAt ? Math.max(0, Date.now() - observedAt) : 0;
+      const presentation = lifecyclePresentation(operation, pendingKind, elapsed);
+      lifecycleStatus.hidden = presentation.tone === "idle";
+      lifecycleStatus.className = `operation-status notice full ${presentation.tone}`;
+      lifecycleTitle.textContent = presentation.title;
+      lifecycleDetail.textContent = archiveCancelError ? `${archiveCancelError} · ${presentation.detail}` : presentation.detail;
+      lifecycleRetry.hidden = !presentation.retry;
+      lifecycleRetry.textContent = `Retry ${(operation.kind || pendingKind || "operation")}`;
+      const cancel = document.getElementById("archive-preparation-cancel");
+      if (cancel) cancel.hidden = !(operation.kind === "archive" && operation.state === "running" && ["checking", "lead_fixing_blockers", "rechecking"].includes(operation.phase));
+      const details = document.getElementById("archive-preparation-details");
+      if (details) {
+        const preparation = operation.archivePreparation;
+        details.hidden = !preparation?.check;
+        if (preparation?.check) details.querySelector("pre").textContent =
+          `Repair turns: ${preparation.round}. Consecutive turns without progress: ${preparation.noProgress}.\n` +
+          (preparation.history || []).map(round => `After ${round.round} repair turns: ${round.passedChecks} checks passed, ${round.blockerCount} blockers.`).join("\n") + "\n" +
+          `${preparation.check.passedChecks} checks passed; ${preparation.check.blockerCount} blockers.\n` +
+          preparation.check.blockers.map(blocker => blocker.message).join("\n");
+      }
+    };
+    document.getElementById("archive-preparation-cancel")?.addEventListener("click", async event => {
+      const button = event.currentTarget;
+      const {receiptId, attempt} = lastLifecycleOperation;
+      const current = () => lastLifecycleOperation.receiptId === receiptId && lastLifecycleOperation.attempt === attempt;
+      button.disabled = true;
+      archiveCancelError = "";
+      try {
+        const operation = await client.cancelArchivePreparation(receiptId, attempt);
+        if (!current()) return;
+        stopLifecycleTimers(); setLifecycleActionsDisabled(false); showLifecycle(operation);
+      } catch (error) {
+        if (current() && lastLifecycleOperation.state === "running") {
+          archiveCancelError = `Could not confirm cancellation. ${error.message}`;
+          showLifecycle();
+        }
+      } finally { button.disabled = false; }
+    });
+    const failLifecycle = (
+      kind, error, resetControls = () => {}, phase = "", failedOperation = lastLifecycleOperation,
+    ) => {
+      stopLifecycleTimers();
+      lifecycleKind = kind;
+      setLifecycleActionsDisabled(false);
+      resetControls();
+      showLifecycle({
+        ...failedOperation,
+        kind,
+        state: "failed",
+        phase,
+        error: error || "The operation did not finish.",
+      });
+    };
+    let freshLifecycleConfirmation = null;
+    const lifecycleConfirmations = new Map();
+    const openLifecycleConfirmation = async (kind, snapshot = null, receiptId = "") => {
+      if (!snapshot) {
+        const operation = await client.operation();
+        refreshLifecycleTarget(operation.currentTarget);
+        if (operation.state !== "idle") showLifecycle(operation);
+        if (operation.state === "failed" && !operation.options?.journalExpected && operation.code === "target_changed") receiptId = operation.receiptId;
+      } else {
+        refreshLifecycleTarget(snapshot);
+        if (!receiptId) {
+          const operation = await client.operation();
+          if (operation.kind === kind && operation.state === "failed" && !operation.options?.journalExpected) receiptId = operation.receiptId;
+          if (operation.options?.journalExpected) {
+            showLifecycle(operation);
+            throw new Error("This session has an unfinished operation. Use its Retry action.");
+          }
+        }
+      }
+      const dialog = document.getElementById(`${kind}-session-dialog`);
+      if (!dialog) throw new Error("Confirmation is unavailable for this operation.");
+      const current = lifecycleTargets.confirmation();
+      if ((kind === "archive" && current.archived) || (kind === "revive" && !current.archived)) {
+        failLifecycle(kind, `Session ${current.slug} is now ${current.lifecycle}. Choose an available action for the current session.`);
+        return;
+      }
+      lifecycleConfirmations.set(kind, current);
+      freshLifecycleConfirmation = {kind, receiptId};
+      if (kind === "delete" && (receiptId || snapshot)) document.getElementById("delete-session-form").elements.force.checked = false;
+      let summary = dialog.querySelector("[data-lifecycle-target-summary]");
+      if (!summary) {
+        summary = document.createElement("p"); summary.dataset.lifecycleTargetSummary = "";
+        dialog.querySelector("form").prepend(summary);
+      }
+      summary.textContent = `${current.slug}: ${current.archived ? "archived" : "active"} (${current.lifecycle}).`;
+      if (!protectedSession) summary.textContent += current.threadId ? ` Conversation: ${current.threadId}.` : " No retained conversation.";
+      if (!dialog.open) dialog.showModal();
+    };
+    const recoverChangedLifecycleTarget = async (kind, error, resetControls) => {
+      if (error?.code !== "target_changed") return false;
+      stopLifecycleTimers(); setLifecycleActionsDisabled(false); resetControls();
+      try {
+        await openLifecycleConfirmation(kind, error.currentTarget, error.receiptId || "");
+      } catch (recoveryError) {
+        failLifecycle(kind, recoveryError.message, resetControls);
+      }
+      return true;
+    };
+    const confirmationForLifecycle = kind => {
+      const confirmation = lifecycleConfirmations.get(kind);
+      if (!lifecycleTargets.matches(confirmation)) {
+        const error = new Error("The session changed while confirmation was open. Review it again.");
+        Object.assign(error, {code: "target_changed", currentTarget: lifecycleTargets.current(),
+          receiptId: freshLifecycleConfirmation?.kind === kind ? freshLifecycleConfirmation.receiptId : ""});
+        throw error;
+      }
+      return confirmation;
+    };
+    const finishLifecycle = (operation) => {
+      if (operation.kind === "revive") {
+        location.reload();
+        return;
+      }
+      if (operation.kind === "delete") clearBrowserThreadStorage(operation.options?.deletedThreadId);
+      location.assign(operation.redirect || "/");
+    };
+    const adoptLifecycleAfterRequestFailure = async (kind, expected, error, resetControls) => {
+      if (await recoverChangedLifecycleTarget(kind, error, resetControls)) return;
+      error = error?.message || error;
+      try {
+        const operation = await client.operation();
+        refreshLifecycleTarget(operation.currentTarget);
+        switch (lifecycleRecoveryAction(kind, expected, operation)) {
+          case "confirm":
+            await openLifecycleConfirmation(kind, operation.currentTarget, operation.receiptId);
+            resetControls();
+            return;
+          case "complete":
+            finishLifecycle(operation);
+            return;
+          case "monitor":
+            monitorLifecycle(kind, operation, resetControls);
+            return;
+          case "retry":
+            failLifecycle(
+              kind,
+              operation.error || error,
+              resetControls,
+              operation.phase,
+              operation,
+            );
+            return;
+          case "unchanged":
+            failLifecycle(kind, error, resetControls, operation.phase, operation);
+            return;
+          default:
+            break;
+        }
+      } catch (_statusError) {
+        // Keep the initiating request's error when status recovery is unavailable.
+      }
+      failLifecycle(kind, error, resetControls, "", {});
+    };
+    const monitorLifecycle = (kind, firstOperation, resetControls = () => {}) => {
+      stopLifecycleTimers();
+      lifecycleKind = kind;
+      const startedAt = Date.parse(firstOperation?.startedAt || "");
+      lifecycleObservedAt = Number.isFinite(startedAt) ? startedAt : Date.now();
+      setLifecycleActionsDisabled(true);
+      showLifecycle(firstOperation || {kind, state: "running"});
+      lifecycleClock = setInterval(() => showLifecycle(), 1000);
+      const generation = lifecycleGeneration;
+      const poll = async () => {
+        try {
+          const operation = await client.operation();
+          if (generation !== lifecycleGeneration) return;
+          if (!firstOperation?.receiptId || operation.receiptId !== firstOperation.receiptId ||
+              operation.kind !== kind) {
+            failLifecycle(
+              kind,
+              "The lifecycle operation changed. Reload the page before continuing.",
+              resetControls,
+            );
+            return;
+          }
+          if (operation.state === "complete") {
+            stopLifecycleTimers();
+            finishLifecycle(operation);
+            return;
+          }
+          if (operation.state === "failed") {
+            failLifecycle(
+              operation.kind || kind,
+              operation.error,
+              resetControls,
+              operation.phase,
+              operation,
+            );
+            return;
+          }
+          if (operation.state !== "running") {
+            failLifecycle(kind, "The operation stopped before it finished.", resetControls);
+            return;
+          }
+          showLifecycle(operation);
+          lifecyclePollTimer = setTimeout(poll, 1200);
+        } catch (error) {
+          if (generation === lifecycleGeneration) failLifecycle(kind, error.message, resetControls);
+        }
+      };
+      lifecyclePollTimer = setTimeout(poll, 1200);
+    };
+    const deleteDialog = document.getElementById("delete-session-dialog");
+    const deleteForm = document.getElementById("delete-session-form");
+    const deleteOpen = document.getElementById("delete-session-open");
+    let deleteRetryForce = false;
+    const openDeleteDialog = async () => {
+      let operation = lastLifecycleOperation;
+      if (pendingLifecycle === "delete" &&
+          (operation.kind !== "delete" || !operation.receiptId)) {
+        try {
+          operation = await client.operation();
+          if (operation.kind === "delete") showLifecycle(operation, "delete");
+        } catch (_error) {}
+      }
+      deleteForm.elements.force.checked = lifecycleOperationBelongsToPage("delete", operation) &&
+        Boolean(operation.options?.force);
+      await openLifecycleConfirmation("delete");
+    };
+    deleteOpen?.addEventListener("click", () => void openDeleteDialog().catch(error => failLifecycle("delete", error.message)));
+    deleteDialog?.querySelector("[data-dialog-close]")?.addEventListener("click", () => deleteDialog.close());
+    deleteForm?.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const controls = Array.from(deleteForm.querySelectorAll("button, input"));
+      const resetControls = () => controls.forEach((control) => { control.disabled = false; });
+      controls.forEach((control) => { control.disabled = true; });
+      deleteDialog.close();
+      const operation = lastLifecycleOperation;
+      const isRetry = !freshLifecycleConfirmation?.receiptId && lifecycleOperationBelongsToPage("delete", operation) &&
+        (operation.state === "failed" || operation.state === "paused");
+      deleteRetryForce = deleteForm.elements.force.checked ||
+        Boolean(isRetry && operation.options?.force);
+      try {
+        if (isRetry) {
+          await client.retryOperation(
+            operation.receiptId,
+            operation.options?.journalId || "",
+            deleteRetryForce,
+          );
+        } else {
+          const confirmation = confirmationForLifecycle("delete");
+          await client.deleteSession(deleteRetryForce, confirmation.targetId, freshLifecycleConfirmation?.receiptId);
+        }
+        location.assign("/");
+      } catch (error) {
+        const expected = isRetry ? {
+          journalId: operation.options?.journalId || "",
+          receiptId: operation.receiptId,
+        } : {
+          targetId: lifecycleTargetId,
+          force: deleteRetryForce,
+        };
+        await adoptLifecycleAfterRequestFailure("delete", expected, error, resetControls);
+      }
+    });
+
+    const archiveDialog = document.getElementById("archive-session-dialog");
+    const archiveForm = document.getElementById("archive-session-form");
+    const archiveOpen = document.getElementById("archive-session-open");
+    const retryArchive = async () => {
+      const resetControl = () => {
+        archiveOpen.disabled = false;
+        setControlLabel(archiveOpen, "Retry archive");
+      };
+      archiveOpen.disabled = true;
+      setControlLabel(archiveOpen, "Archiving…");
+      let operation = null;
+      try {
+        operation = await operationForRetry("archive");
+        if (!operation) return;
+        await client.retryOperation(
+          operation.receiptId || "",
+          operation.options?.journalId || "",
+        );
+        location.assign("/");
+      } catch (error) {
+        if (error.name === "AbortError") {
+          if (lastLifecycleOperation.state !== "running") resetControl();
+          return;
+        }
+        if (operation?.options?.journalExpected) {
+          await adoptLifecycleAfterRequestFailure("archive", {
+            journalId: operation.options.journalId,
+            receiptId: operation.receiptId,
+          }, error, resetControl);
+        } else {
+          if (!(await recoverChangedLifecycleTarget("archive", error, resetControl))) failLifecycle("archive", error.message, resetControl);
+        }
+      }
+    };
+    archiveOpen?.addEventListener("click", () => {
+      if (pendingLifecycle === "archive" || (lastLifecycleOperation.kind === "archive" &&
+          ["failed", "paused"].includes(lastLifecycleOperation.state) && lastLifecycleOperation.code !== "target_changed" &&
+          lifecycleOperationBelongsToPage("archive", lastLifecycleOperation))) void retryArchive();
+      else void openLifecycleConfirmation("archive").catch(error => failLifecycle("archive", error.message));
+    });
+    archiveDialog?.querySelector("[data-dialog-close]")?.addEventListener("click", () => archiveDialog.close());
+    archiveForm?.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const mode = "archived";
+      const button = event.submitter;
+      const controls = Array.from(archiveForm.querySelectorAll("button"));
+      const idleLabel = "Archive";
+      const resetControls = () => {
+        controls.forEach((control) => { control.disabled = false; });
+        button.textContent = idleLabel;
+      };
+      controls.forEach((control) => { control.disabled = true; });
+      button.textContent = "Archiving…";
+      try {
+        const confirmation = confirmationForLifecycle("archive");
+        await client.archive(mode, confirmation.targetId, freshLifecycleConfirmation?.receiptId);
+        archiveDialog.close();
+        location.assign("/");
+      } catch (error) {
+        archiveDialog.close();
+        await adoptLifecycleAfterRequestFailure("archive", {
+          targetId: lifecycleTargetId,
+          mode,
+        }, error, resetControls);
+      }
+    });
+
+    const reviveDialog = document.getElementById("revive-session-dialog");
+    const reviveForm = document.getElementById("revive-session-form");
+    document.getElementById("revive-session-open")?.addEventListener("click", () => void openLifecycleConfirmation("revive").catch(error => failLifecycle("revive", error.message)));
+    reviveDialog?.querySelector("[data-dialog-close]")?.addEventListener("click", () => reviveDialog.close());
+    reviveForm?.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const button = event.submitter;
+      const controls = Array.from(reviveForm.querySelectorAll("button"));
+      const resetControls = () => {
+        controls.forEach((control) => { control.disabled = false; });
+        button.textContent = "Revive session";
+      };
+      controls.forEach((control) => { control.disabled = true; });
+      button.textContent = "Reviving…";
+      try {
+        const confirmation = confirmationForLifecycle("revive");
+        const started = await client.revive(confirmation.lifecycle === "abandoned", confirmation.targetId, freshLifecycleConfirmation?.receiptId);
+        reviveDialog.close();
+        monitorLifecycle("revive", started, resetControls);
+      } catch (error) {
+        reviveDialog.close();
+        await adoptLifecycleAfterRequestFailure("revive", {
+          targetId: lifecycleTargetId,
+          allowAbandoned: body.dataset.lifecycle === "abandoned",
+        }, error, resetControls);
+      }
+    });
+    const reviveRetry = document.getElementById("revive-session-retry");
+    const retryRevive = async (control = reviveRetry || lifecycleRetry) => {
+      const resetControl = () => {
+        if (!control) return;
+        control.disabled = false;
+        setControlLabel(control, "Retry revive");
+      };
+      if (control) {
+        control.disabled = true;
+        setControlLabel(control, "Reviving…");
+      }
+      let operation = null;
+      try {
+        operation = await operationForRetry("revive");
+        const started = await client.retryOperation(
+          operation.receiptId || "",
+          operation.options?.journalId || "",
+        );
+        monitorLifecycle("revive", started, resetControl);
+      } catch (error) {
+        // Retry can be accepted before the recovery journal exists.
+        if (operation?.receiptId && operation.options?.journalId) {
+          await adoptLifecycleAfterRequestFailure("revive", {
+            journalId: operation.options.journalId,
+            receiptId: operation.receiptId,
+            requireSameReceipt: !operation.options.journalExpected,
+          }, error, resetControl);
+        } else {
+          if (!(await recoverChangedLifecycleTarget("revive", error, resetControl))) failLifecycle("revive", error.message, resetControl);
+        }
+      }
+    };
+    reviveRetry?.addEventListener("click", () => void retryRevive(reviveRetry));
+    lifecycleRetry?.addEventListener("click", () => {
+      const needsOptions = !pendingLifecycle &&
+        !lifecycleOperationBelongsToPage(lifecycleKind, lastLifecycleOperation);
+      if (lifecycleKind === "archive" && (needsOptions || lastLifecycleOperation.code === "target_changed")) void openLifecycleConfirmation("archive").catch(error => failLifecycle("archive", error.message));
+      else if (lifecycleKind === "archive") void retryArchive();
+      else if (lifecycleKind === "delete") void openDeleteDialog().catch(error => failLifecycle("delete", error.message));
+      else if (lifecycleKind === "revive" && (needsOptions || lastLifecycleOperation.code === "target_changed")) void openLifecycleConfirmation("revive").catch(error => failLifecycle("revive", error.message));
+      else if (lifecycleKind === "revive") void retryRevive(lifecycleRetry);
+    });
+    // Worker diagnostics are historical evidence; they never replace a live retry.
+    let archiveRefreshRunning = false, archiveRefreshAt = -Infinity;
+    const refreshPendingArchive = async () => {
+      if (pendingLifecycle !== "archive" || document.hidden || archiveRefreshRunning ||
+          Date.now() - archiveRefreshAt < refreshPolicy.archivalMs || lastLifecycleOperation.state === "complete") return;
+      archiveRefreshRunning = true;
+      archiveRefreshAt = Date.now();
+      const observedOperation = lastLifecycleOperation;
+      try {
+        await Promise.all([loadAutoArchive(), (async () => {
+          const operation = await client.operation();
+          if (lastLifecycleOperation === observedOperation && observedOperation.state !== "running") {
+            if (operation.state === "idle" && await refreshArchiveCompletion()) return;
+            if (lastLifecycleOperation !== observedOperation || archivePageReloading) return;
+            if (operation.state === "running") monitorLifecycle("archive", operation);
+            else showLifecycle(operation, operation.state === "complete" ? "" : pendingLifecycle);
+            if (operation.state === "complete") location.reload();
+          }
+        })()]);
+      } catch (_error) {
+        // Keep the last confirmed attempt and its timestamp when a read fails.
+      } finally { archiveRefreshRunning = false; }
+    };
+    if (pendingLifecycle === "archive") {
+      let timer = setInterval(() => void refreshPendingArchive(), refreshPolicy.archivalMs);
+      document.addEventListener("visibilitychange", () => void refreshPendingArchive());
+      window.addEventListener("pageshow", () => {
+        if (timer === null) timer = setInterval(() => void refreshPendingArchive(), refreshPolicy.archivalMs);
+        void refreshPendingArchive();
+      });
+      window.addEventListener("pagehide", () => { clearInterval(timer); timer = null; });
+    }
+    client.operation().then(async (operation) => {
+      const observedOperation = lastLifecycleOperation;
+      if (operation.state === "idle" && await refreshArchiveCompletion()) return;
+      if (lastLifecycleOperation !== observedOperation || archivePageReloading) return;
+      refreshLifecycleTarget(operation.currentTarget);
+      if (operation.code === "target_changed") { lifecycleKind = operation.kind; showLifecycle(operation); return; }
+      if (!pendingLifecycle && !lifecycleOperationBelongsToPage(operation.kind, operation)) return;
+      if (operation.state === "running") {
+        monitorLifecycle(operation.kind || pendingLifecycle, operation);
+      } else if (operation.state !== "complete" && (operation.state !== "idle" || pendingLifecycle)) {
+        lifecycleKind = operation.kind || pendingLifecycle;
+        showLifecycle(operation, pendingLifecycle);
+      }
+      void refreshPendingArchive();
+    }).catch((error) => {
+      if (error.name === "AbortError") return;
+      if (pendingLifecycle) failLifecycle(pendingLifecycle, error.message);
+    });
+
+    return {target: lifecycleTargets.current, refreshTarget: refreshLifecycleTarget, reconcileCompletedArchive, renderArchiveFailure};
+  };
+
   if (typeof module !== "undefined" && module.exports) {
     module.exports = {
       workspaceArchivePresentation, automaticReasoningLabel, createRequest, createSessionClient, createCodexLimitsReader, createScopedProviderReader, autoArchivePresentation, archiveFailurePresentation,
@@ -3429,7 +4011,7 @@
       creationSubmitEligible, effortSelectionForModelRefresh, loadCreationDraft, normalizeCreationDraft, automaticGoalsCreationFields, restoreAutomaticGoalsCreation,
       creationDraftCatalogRecovery, planSessionCreationSettings, planSessionDraftKey, storeCreationDraft,
       creationCLICommand, createPiWorkflowPage, createPiConversationScope, scopedConversationStorage, storageThreadSegment,
-      createProtectedLeadClient, mountProtectedLeadConversation, mountProtectedDirectComposer,
+      createProtectedLeadClient, mountProtectedLeadConversation, mountProtectedDirectComposer, mountSessionLifecycle,
     };
     return;
   }
@@ -3440,8 +4022,14 @@
   refreshPolicy = conversationAssets.refreshPolicy;
   const body = document.body;
   if (body.hasAttribute("data-protected-lead")) {
-    mountProtectedLeadConversation({body, page: document, browser: window, assets: conversationAssets,
-      request: createRequest(globalThis.fetch.bind(globalThis)), fetchRequest: globalThis.fetch.bind(globalThis)});
+    const request = createRequest(globalThis.fetch.bind(globalThis));
+    if (body.hasAttribute("data-protected-lifecycle")) {
+      mountSessionLifecycle({body, client: createSessionClient(body.dataset.session, request), protectedSession: true});
+    }
+    if (!body.hasAttribute("data-lifecycle-only")) {
+      mountProtectedLeadConversation({body, page: document, browser: window, assets: conversationAssets,
+        request, fetchRequest: globalThis.fetch.bind(globalThis)});
+    }
     return;
   }
   const imageDialog = document.getElementById("chat-image-dialog");
@@ -3537,25 +4125,6 @@
   updateSidebar();
   document.querySelectorAll(".document").forEach(wrapMarkdownTables);
   const slug = body.dataset.session;
-  let lifecycleTargetId = body.dataset.lifecycleTargetId || "";
-  const lifecycleTargets = createLifecycleTargetState({targetId: lifecycleTargetId, targetIdentityVersion: 2,
-    slug, lifecycle: body.dataset.lifecycle, archived: body.dataset.archived === "true", threadId: body.dataset.rootThreadId || ""});
-  const refreshLifecycleTarget = snapshot => {
-    if (!snapshot) return;
-    const current = lifecycleTargets.refresh(snapshot);
-    lifecycleTargetId = current.targetId;
-    body.dataset.lifecycleTargetId = current.targetId;
-    body.dataset.lifecycle = current.lifecycle;
-    const pending = body.dataset.pendingLifecycle || "";
-    const archive = document.getElementById("archive-session-open");
-    if (archive) archive.hidden = pending ? pending !== "archive" : current.archived;
-    const revive = document.getElementById("revive-session-open");
-    if (revive) revive.hidden = Boolean(pending) || !current.archived;
-    const hold = document.getElementById("auto-archive-hold-label");
-    if (hold) hold.hidden = current.archived;
-    const warning = document.getElementById("revive-abandoned-warning");
-    if (warning) warning.hidden = current.lifecycle !== "abandoned";
-  };
   let interactive = body.dataset.interactive === "true";
   let executionHeld = body.dataset.executionHeld === "true";
   let recoveryState = executionHeld ? "unavailable" : "active";
@@ -4394,7 +4963,8 @@
             forceRetry.addEventListener("click", async () => {
               const operation = entry.operation;
               if (!globalThis.confirm(
-                "Force deletion may discard dirty worktrees or interrupt an active Codex turn. Continue?",
+                operation.managed ? "Force deletion may discard dirty worktrees. Continue?" :
+                  "Force deletion may discard dirty worktrees or interrupt an active Codex turn. Continue?",
               )) return;
               forceRetry.disabled = true;
               forceRetry.textContent = "Forcing…";
@@ -5972,9 +6542,9 @@
     autoArchiveDetails.querySelector("pre").textContent = diagnostics.join("\n\n");
   };
   const renderAutoArchive = (state) => {
-    refreshLifecycleTarget(state.currentTarget);
+    lifecycle.refreshTarget(state.currentTarget);
     lastAutoArchive = state;
-    renderArchiveFailure();
+    lifecycle.renderArchiveFailure();
     const presentation = autoArchivePresentation(state);
     const fields = document.createElement("dl"); fields.className = "auto-archive-fields";
     for (const [label, value] of presentation.fields) {
@@ -6028,7 +6598,7 @@
       autoArchiveSaving = true; ++autoArchiveRead;
       autoArchiveHold.disabled = true;
       try {
-        const saved = await client.autoArchiveHold(held, lifecycleTargetId);
+        const saved = await client.autoArchiveHold(held, lifecycle.target().targetId);
         renderAutoArchive({...lastAutoArchive, ...saved});
       } catch (error) {
         autoArchiveHold.checked = lastAutoArchive?.hold || false;
@@ -6039,381 +6609,12 @@
       await autoArchiveLoading;
       await loadAutoArchive(true);
       if (saveError?.code === "target_changed") {
-        refreshLifecycleTarget(saveError.currentTarget);
-        const current = lifecycleTargets.current();
+        lifecycle.refreshTarget(saveError.currentTarget);
+        const current = lifecycle.target();
         failAutoArchive(saveError, `Session ${current.slug} is now ${current.lifecycle}. Review its current archival settings, then choose Keep open again.`);
       } else if (saveError) failAutoArchive(saveError, "Could not confirm the Keep open change. The checkbox shows the last confirmed setting.");
     });
   }
-  const lifecycleStatus = document.getElementById("lifecycle-operation-status");
-  const lifecycleTitle = document.getElementById("lifecycle-operation-title");
-  const lifecycleDetail = document.getElementById("lifecycle-operation-detail");
-  const lifecycleRetry = document.getElementById("lifecycle-operation-retry");
-  let pendingLifecycle = body.dataset.pendingLifecycle || "";
-  let lifecycleKind = pendingLifecycle;
-  let lifecycleObservedAt = 0;
-  let lifecycleClock = null;
-  let lifecyclePollTimer = null, lifecycleGeneration = 0;
-  let archiveCancelError = "";
-  let lastLifecycleOperation = {state: pendingLifecycle ? "idle" : "idle"};
-  let archivePageReloading = false, archiveCompletionRead = null;
-  // Polling decodes a new object even for the same retry authority. Diagnostic
-  // text/timestamps may refresh while the journal check is in flight.
-  const lifecycleRetryState = ({kind, receiptId, state, phase, code, options, currentTarget}) =>
-    JSON.stringify({kind, receiptId, state, phase, code, options, currentTarget});
-  const reconcileCompletedArchive = payload => {
-    if (archivePageReloading) return true;
-    const target = payload?.currentTarget;
-    if (pendingLifecycle !== "archive" || payload?.pendingLifecycle !== "" ||
-        target?.slug !== slug || !target.archived || target.location !== "archive") return false;
-    archivePageReloading = true;
-    pendingLifecycle = "";
-    body.dataset.pendingLifecycle = "";
-    stopLifecycleTimers();
-    refreshLifecycleTarget(target);
-    if (lifecycleStatus) lifecycleStatus.hidden = true;
-    if (lifecycleRetry) lifecycleRetry.hidden = true;
-    location.reload();
-    return true;
-  };
-  const refreshArchiveCompletion = async () => {
-    if (archivePageReloading) return true;
-    if (pendingLifecycle !== "archive") return false;
-    if (pageReads.paused || pageLeaving) throw new DOMException("Archive status check was canceled.", "AbortError");
-    if (!archiveCompletionRead) {
-      const observedOperation = lifecycleRetryState(lastLifecycleOperation);
-      const read = pageReads.begin(refreshPolicy.detailsDeadlineMs);
-      archiveCompletionRead = client.details({signal: read.signal}).then(payload => {
-        if (!read.isCurrent() || lifecycleRetryState(lastLifecycleOperation) !== observedOperation) {
-          throw new DOMException("Archive status check was canceled.", "AbortError");
-        }
-        return reconcileCompletedArchive(payload);
-      }).finally(() => { read.finish(); archiveCompletionRead = null; });
-    }
-    return archiveCompletionRead;
-  };
-  const lifecycleOperationBelongsToPage = (kind, operation) => lifecycleOperationMatches(
-    kind, lifecycleTargetId, pendingLifecycle, operation,
-  );
-  const operationForRetry = async (kind) => {
-    let operation = lastLifecycleOperation;
-    if (kind === "archive" || !lifecycleOperationBelongsToPage(kind, operation)) operation = await client.operation();
-    if (kind === "archive" && await refreshArchiveCompletion()) return null;
-    refreshLifecycleTarget(operation.currentTarget);
-    if (operation.code === "target_changed") {
-      const error = new Error(operation.error || "Review the current session and confirm it again.");
-      Object.assign(error, {code: "target_changed", currentTarget: operation.currentTarget, receiptId: operation.receiptId});
-      throw error;
-    }
-    if (!lifecycleOperationBelongsToPage(kind, operation)) {
-      throw new Error("This operation belongs to an older session. Reload the page before continuing.");
-    }
-    return operation;
-  };
-
-  const setLifecycleActionsDisabled = (disabled) => {
-    for (const id of ["archive-session-open", "revive-session-open", "revive-session-retry", "delete-session-open"]) {
-      document.getElementById(id)?.toggleAttribute("disabled", disabled);
-    }
-  };
-  const stopLifecycleTimers = () => {
-    ++lifecycleGeneration; // An outstanding poll can still settle after cancellation.
-    if (lifecycleClock !== null) clearInterval(lifecycleClock);
-    if (lifecyclePollTimer !== null) clearTimeout(lifecyclePollTimer);
-    lifecycleClock = null;
-    lifecyclePollTimer = null;
-  };
-  const clearBrowserThreadStorage = (deletedThreadId) => {
-    if (!deletedThreadId) return;
-    let localStorage = null;
-    let sessionStorage = null;
-    try { localStorage = globalThis.localStorage; } catch (_error) {}
-    try { sessionStorage = globalThis.sessionStorage; } catch (_error) {}
-    clearThreadStorage(localStorage, slug, deletedThreadId);
-    clearThreadStorage(sessionStorage, slug, deletedThreadId);
-  };
-  const archiveFailure = document.getElementById("archive-last-failure");
-  function renderArchiveFailure() {
-    if (!archiveFailure) return;
-    const failure = archiveFailurePresentation(lastLifecycleOperation, lastAutoArchive, body.dataset.rootThreadId);
-    archiveFailure.hidden = !failure || document.getElementById("settings")?.classList.contains("active");
-    archiveFailure.querySelector("span").textContent = failure ?
-      `Last automatic attempt failed (${new Date(failure.attemptedAt).toLocaleString()}): ${failure.message}` : "";
-  }
-  document.addEventListener("session-section-change", renderArchiveFailure);
-  const showLifecycle = (operation = lastLifecycleOperation, pendingKind = "") => {
-    if (!lifecycleStatus || !lifecycleTitle || !lifecycleDetail || !lifecycleRetry) return;
-    // Completed receipts retain journal options after their active operation ends.
-    if (operation.state !== "complete" && operation.options?.journalExpected) { pendingLifecycle = operation.kind; body.dataset.pendingLifecycle = pendingLifecycle; }
-    refreshLifecycleTarget(operation.currentTarget);
-    if (operation.state !== "running" || operation.receiptId !== lastLifecycleOperation.receiptId ||
-        operation.attempt !== lastLifecycleOperation.attempt) archiveCancelError = "";
-    lastLifecycleOperation = operation;
-    renderArchiveFailure();
-    if (!lifecycleObservedAt && operation.startedAt) {
-      const startedAt = Date.parse(operation.startedAt);
-      if (Number.isFinite(startedAt)) lifecycleObservedAt = startedAt;
-    }
-    const observedAt = operation.state === "paused" ? Date.parse(operation.updatedAt) : lifecycleObservedAt;
-    const elapsed = Number.isFinite(observedAt) && observedAt ? Math.max(0, Date.now() - observedAt) : 0;
-    const presentation = lifecyclePresentation(operation, pendingKind, elapsed);
-    lifecycleStatus.hidden = presentation.tone === "idle";
-    lifecycleStatus.className = `operation-status notice full ${presentation.tone}`;
-    lifecycleTitle.textContent = presentation.title;
-    lifecycleDetail.textContent = archiveCancelError ? `${archiveCancelError} · ${presentation.detail}` : presentation.detail;
-    lifecycleRetry.hidden = !presentation.retry;
-    lifecycleRetry.textContent = `Retry ${(operation.kind || pendingKind || "operation")}`;
-    const cancel = document.getElementById("archive-preparation-cancel");
-    if (cancel) cancel.hidden = !(operation.kind === "archive" && operation.state === "running" && ["checking", "lead_fixing_blockers", "rechecking"].includes(operation.phase));
-    const details = document.getElementById("archive-preparation-details");
-    if (details) {
-      const preparation = operation.archivePreparation;
-      details.hidden = !preparation?.check;
-      if (preparation?.check) details.querySelector("pre").textContent =
-        `Repair turns: ${preparation.round}. Consecutive turns without progress: ${preparation.noProgress}.\n` +
-        (preparation.history || []).map(round => `After ${round.round} repair turns: ${round.passedChecks} checks passed, ${round.blockerCount} blockers.`).join("\n") + "\n" +
-        `${preparation.check.passedChecks} checks passed; ${preparation.check.blockerCount} blockers.\n` +
-        preparation.check.blockers.map(blocker => blocker.message).join("\n");
-    }
-  };
-  document.getElementById("archive-preparation-cancel")?.addEventListener("click", async event => {
-    const button = event.currentTarget;
-    const {receiptId, attempt} = lastLifecycleOperation;
-    const current = () => lastLifecycleOperation.receiptId === receiptId && lastLifecycleOperation.attempt === attempt;
-    button.disabled = true;
-    archiveCancelError = "";
-    try {
-      const operation = await client.cancelArchivePreparation(receiptId, attempt);
-      if (!current()) return;
-      stopLifecycleTimers(); setLifecycleActionsDisabled(false); showLifecycle(operation);
-    } catch (error) {
-      if (current() && lastLifecycleOperation.state === "running") {
-        archiveCancelError = `Could not confirm cancellation. ${error.message}`;
-        showLifecycle();
-      }
-    } finally { button.disabled = false; }
-  });
-  const failLifecycle = (
-    kind, error, resetControls = () => {}, phase = "", failedOperation = lastLifecycleOperation,
-  ) => {
-    stopLifecycleTimers();
-    lifecycleKind = kind;
-    setLifecycleActionsDisabled(false);
-    resetControls();
-    showLifecycle({
-      ...failedOperation,
-      kind,
-      state: "failed",
-      phase,
-      error: error || "The operation did not finish.",
-    });
-  };
-  let freshLifecycleConfirmation = null;
-  const lifecycleConfirmations = new Map();
-  const openLifecycleConfirmation = async (kind, snapshot = null, receiptId = "") => {
-    if (!snapshot) {
-      const operation = await client.operation();
-      refreshLifecycleTarget(operation.currentTarget);
-      if (operation.state !== "idle") showLifecycle(operation);
-      if (operation.state === "failed" && !operation.options?.journalExpected && operation.code === "target_changed") receiptId = operation.receiptId;
-    } else {
-      refreshLifecycleTarget(snapshot);
-      if (!receiptId) {
-        const operation = await client.operation();
-        if (operation.kind === kind && operation.state === "failed" && !operation.options?.journalExpected) receiptId = operation.receiptId;
-        if (operation.options?.journalExpected) {
-          showLifecycle(operation);
-          throw new Error("This session has an unfinished operation. Use its Retry action.");
-        }
-      }
-    }
-    const dialog = document.getElementById(`${kind}-session-dialog`);
-    if (!dialog) throw new Error("Confirmation is unavailable for this operation.");
-    const current = lifecycleTargets.confirmation();
-    if ((kind === "archive" && current.archived) || (kind === "revive" && !current.archived)) {
-      failLifecycle(kind, `Session ${current.slug} is now ${current.lifecycle}. Choose an available action for the current session.`);
-      return;
-    }
-    lifecycleConfirmations.set(kind, current);
-    freshLifecycleConfirmation = {kind, receiptId};
-    if (kind === "delete" && (receiptId || snapshot)) document.getElementById("delete-session-form").elements.force.checked = false;
-    let summary = dialog.querySelector("[data-lifecycle-target-summary]");
-    if (!summary) {
-      summary = document.createElement("p"); summary.dataset.lifecycleTargetSummary = "";
-      dialog.querySelector("form").prepend(summary);
-    }
-    summary.textContent = `${current.slug}: ${current.archived ? "archived" : "active"} (${current.lifecycle}). ` +
-      (current.threadId ? `Conversation: ${current.threadId}.` : "No retained conversation.");
-    if (!dialog.open) dialog.showModal();
-  };
-  const recoverChangedLifecycleTarget = async (kind, error, resetControls) => {
-    if (error?.code !== "target_changed") return false;
-    stopLifecycleTimers(); setLifecycleActionsDisabled(false); resetControls();
-    try {
-      await openLifecycleConfirmation(kind, error.currentTarget, error.receiptId || "");
-    } catch (recoveryError) {
-      failLifecycle(kind, recoveryError.message, resetControls);
-    }
-    return true;
-  };
-  const confirmationForLifecycle = kind => {
-    const confirmation = lifecycleConfirmations.get(kind);
-    if (!lifecycleTargets.matches(confirmation)) {
-      const error = new Error("The session changed while confirmation was open. Review it again.");
-      Object.assign(error, {code: "target_changed", currentTarget: lifecycleTargets.current(),
-        receiptId: freshLifecycleConfirmation?.kind === kind ? freshLifecycleConfirmation.receiptId : ""});
-      throw error;
-    }
-    return confirmation;
-  };
-  const finishLifecycle = (operation) => {
-    if (operation.kind === "revive") {
-      location.reload();
-      return;
-    }
-    if (operation.kind === "delete") clearBrowserThreadStorage(operation.options?.deletedThreadId);
-    location.assign(operation.redirect || "/");
-  };
-  const adoptLifecycleAfterRequestFailure = async (kind, expected, error, resetControls) => {
-    if (await recoverChangedLifecycleTarget(kind, error, resetControls)) return;
-    error = error?.message || error;
-    try {
-      const operation = await client.operation();
-      refreshLifecycleTarget(operation.currentTarget);
-      switch (lifecycleRecoveryAction(kind, expected, operation)) {
-        case "confirm":
-          await openLifecycleConfirmation(kind, operation.currentTarget, operation.receiptId);
-          resetControls();
-          return;
-        case "complete":
-          finishLifecycle(operation);
-          return;
-        case "monitor":
-          monitorLifecycle(kind, operation, resetControls);
-          return;
-        case "retry":
-          failLifecycle(
-            kind,
-            operation.error || error,
-            resetControls,
-            operation.phase,
-            operation,
-          );
-          return;
-        case "unchanged":
-          failLifecycle(kind, error, resetControls, operation.phase, operation);
-          return;
-        default:
-          break;
-      }
-    } catch (_statusError) {
-      // Keep the initiating request's error when status recovery is unavailable.
-    }
-    failLifecycle(kind, error, resetControls, "", {});
-  };
-  const monitorLifecycle = (kind, firstOperation, resetControls = () => {}) => {
-    stopLifecycleTimers();
-    lifecycleKind = kind;
-    const startedAt = Date.parse(firstOperation?.startedAt || "");
-    lifecycleObservedAt = Number.isFinite(startedAt) ? startedAt : Date.now();
-    setLifecycleActionsDisabled(true);
-    showLifecycle(firstOperation || {kind, state: "running"});
-    lifecycleClock = setInterval(() => showLifecycle(), 1000);
-    const generation = lifecycleGeneration;
-    const poll = async () => {
-      try {
-        const operation = await client.operation();
-        if (generation !== lifecycleGeneration) return;
-        if (!firstOperation?.receiptId || operation.receiptId !== firstOperation.receiptId ||
-            operation.kind !== kind) {
-          failLifecycle(
-            kind,
-            "The lifecycle operation changed. Reload the page before continuing.",
-            resetControls,
-          );
-          return;
-        }
-        if (operation.state === "complete") {
-          stopLifecycleTimers();
-          finishLifecycle(operation);
-          return;
-        }
-        if (operation.state === "failed") {
-          failLifecycle(
-            operation.kind || kind,
-            operation.error,
-            resetControls,
-            operation.phase,
-            operation,
-          );
-          return;
-        }
-        if (operation.state !== "running") {
-          failLifecycle(kind, "The operation stopped before it finished.", resetControls);
-          return;
-        }
-        showLifecycle(operation);
-        lifecyclePollTimer = setTimeout(poll, 1200);
-      } catch (error) {
-        if (generation === lifecycleGeneration) failLifecycle(kind, error.message, resetControls);
-      }
-    };
-    lifecyclePollTimer = setTimeout(poll, 1200);
-  };
-  const deleteDialog = document.getElementById("delete-session-dialog");
-  const deleteForm = document.getElementById("delete-session-form");
-  const deleteOpen = document.getElementById("delete-session-open");
-  let deleteRetryForce = false;
-  const openDeleteDialog = async () => {
-    let operation = lastLifecycleOperation;
-    if (pendingLifecycle === "delete" &&
-        (operation.kind !== "delete" || !operation.receiptId)) {
-      try {
-        operation = await client.operation();
-        if (operation.kind === "delete") showLifecycle(operation, "delete");
-      } catch (_error) {}
-    }
-    deleteForm.elements.force.checked = lifecycleOperationBelongsToPage("delete", operation) &&
-      Boolean(operation.options?.force);
-    await openLifecycleConfirmation("delete");
-  };
-  deleteOpen?.addEventListener("click", () => void openDeleteDialog().catch(error => failLifecycle("delete", error.message)));
-  deleteDialog?.querySelector("[data-dialog-close]")?.addEventListener("click", () => deleteDialog.close());
-  deleteForm?.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const controls = Array.from(deleteForm.querySelectorAll("button, input"));
-    const resetControls = () => controls.forEach((control) => { control.disabled = false; });
-    controls.forEach((control) => { control.disabled = true; });
-    deleteDialog.close();
-    const operation = lastLifecycleOperation;
-    const isRetry = !freshLifecycleConfirmation?.receiptId && lifecycleOperationBelongsToPage("delete", operation) &&
-      (operation.state === "failed" || operation.state === "paused");
-    deleteRetryForce = deleteForm.elements.force.checked ||
-      Boolean(isRetry && operation.options?.force);
-    try {
-      if (isRetry) {
-        await client.retryOperation(
-          operation.receiptId,
-          operation.options?.journalId || "",
-          deleteRetryForce,
-        );
-      } else {
-        const confirmation = confirmationForLifecycle("delete");
-        await client.deleteSession(deleteRetryForce, confirmation.targetId, freshLifecycleConfirmation?.receiptId);
-      }
-      location.assign("/");
-    } catch (error) {
-      const expected = isRetry ? {
-        journalId: operation.options?.journalId || "",
-        receiptId: operation.receiptId,
-      } : {
-        targetId: lifecycleTargetId,
-        force: deleteRetryForce,
-      };
-      await adoptLifecycleAfterRequestFailure("delete", expected, error, resetControls);
-    }
-  });
-
   function mountSessionFiles({slug, client, current = () => true}) {
     const artifactList = document.getElementById("session-files");
     if (!artifactList) return {pause: () => {}, resume: () => {}, clear: () => {}};
@@ -6832,8 +7033,8 @@
         updateMessageActions();
         if (changed) restartConversationSync();
       }
-      if (reconcileCompletedArchive(payload)) return;
-      refreshLifecycleTarget(payload.currentTarget);
+      if (lifecycle.reconcileCompletedArchive(payload)) return;
+      lifecycle.refreshTarget(payload.currentTarget);
       if (codexBackend) applyRecoveryStatus(payload.recovery, payload.interactive, badgeRead);
       if (typeof payload.clustersHTML === "string" && payload.clustersHTML !== lastClustersHTML) {
         const clusters = document.getElementById("clusters");
@@ -7026,194 +7227,10 @@
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) suspendPageReads(); else resumePageReads();
   });
+  const lifecycle = mountSessionLifecycle({body, client, pageReads, pageLeaving: () => pageLeaving,
+    loadAutoArchive, autoArchiveState: () => lastAutoArchive});
   if (document.hidden) suspendPageReads(); else void refreshSessionDetails();
 
-  const archiveDialog = document.getElementById("archive-session-dialog");
-  const archiveForm = document.getElementById("archive-session-form");
-  const archiveOpen = document.getElementById("archive-session-open");
-  const retryArchive = async () => {
-    const resetControl = () => {
-      archiveOpen.disabled = false;
-      setControlLabel(archiveOpen, "Retry archive");
-    };
-    archiveOpen.disabled = true;
-    setControlLabel(archiveOpen, "Archiving…");
-    let operation = null;
-    try {
-      operation = await operationForRetry("archive");
-      if (!operation) return;
-      await client.retryOperation(
-        operation.receiptId || "",
-        operation.options?.journalId || "",
-      );
-      location.assign("/");
-    } catch (error) {
-      if (error.name === "AbortError") {
-        if (lastLifecycleOperation.state !== "running") resetControl();
-        return;
-      }
-      if (operation?.options?.journalExpected) {
-        await adoptLifecycleAfterRequestFailure("archive", {
-          journalId: operation.options.journalId,
-          receiptId: operation.receiptId,
-        }, error, resetControl);
-      } else {
-        if (!(await recoverChangedLifecycleTarget("archive", error, resetControl))) failLifecycle("archive", error.message, resetControl);
-      }
-    }
-  };
-  archiveOpen?.addEventListener("click", () => {
-    if (pendingLifecycle === "archive" || (lastLifecycleOperation.kind === "archive" &&
-        ["failed", "paused"].includes(lastLifecycleOperation.state) && lastLifecycleOperation.code !== "target_changed" &&
-        lifecycleOperationBelongsToPage("archive", lastLifecycleOperation))) void retryArchive();
-    else void openLifecycleConfirmation("archive").catch(error => failLifecycle("archive", error.message));
-  });
-  archiveDialog?.querySelector("[data-dialog-close]")?.addEventListener("click", () => archiveDialog.close());
-  archiveForm?.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const mode = "archived";
-    const button = event.submitter;
-    const controls = Array.from(archiveForm.querySelectorAll("button"));
-    const idleLabel = "Archive";
-    const resetControls = () => {
-      controls.forEach((control) => { control.disabled = false; });
-      button.textContent = idleLabel;
-    };
-    controls.forEach((control) => { control.disabled = true; });
-    button.textContent = "Archiving…";
-    try {
-      const confirmation = confirmationForLifecycle("archive");
-      await client.archive(mode, confirmation.targetId, freshLifecycleConfirmation?.receiptId);
-      archiveDialog.close();
-      location.assign("/");
-    } catch (error) {
-      archiveDialog.close();
-      await adoptLifecycleAfterRequestFailure("archive", {
-        targetId: lifecycleTargetId,
-        mode,
-      }, error, resetControls);
-    }
-  });
-
-  const reviveDialog = document.getElementById("revive-session-dialog");
-  const reviveForm = document.getElementById("revive-session-form");
-  document.getElementById("revive-session-open")?.addEventListener("click", () => void openLifecycleConfirmation("revive").catch(error => failLifecycle("revive", error.message)));
-  reviveDialog?.querySelector("[data-dialog-close]")?.addEventListener("click", () => reviveDialog.close());
-  reviveForm?.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const button = event.submitter;
-    const controls = Array.from(reviveForm.querySelectorAll("button"));
-    const resetControls = () => {
-      controls.forEach((control) => { control.disabled = false; });
-      button.textContent = "Revive session";
-    };
-    controls.forEach((control) => { control.disabled = true; });
-    button.textContent = "Reviving…";
-    try {
-      const confirmation = confirmationForLifecycle("revive");
-      const started = await client.revive(confirmation.lifecycle === "abandoned", confirmation.targetId, freshLifecycleConfirmation?.receiptId);
-      reviveDialog.close();
-      monitorLifecycle("revive", started, resetControls);
-    } catch (error) {
-      reviveDialog.close();
-      await adoptLifecycleAfterRequestFailure("revive", {
-        targetId: lifecycleTargetId,
-        allowAbandoned: body.dataset.lifecycle === "abandoned",
-      }, error, resetControls);
-    }
-  });
-  const reviveRetry = document.getElementById("revive-session-retry");
-  const retryRevive = async (control = reviveRetry || lifecycleRetry) => {
-    const resetControl = () => {
-      if (!control) return;
-      control.disabled = false;
-      setControlLabel(control, "Retry revive");
-    };
-    if (control) {
-      control.disabled = true;
-      setControlLabel(control, "Reviving…");
-    }
-    let operation = null;
-    try {
-      operation = await operationForRetry("revive");
-      const started = await client.retryOperation(
-        operation.receiptId || "",
-        operation.options?.journalId || "",
-      );
-      monitorLifecycle("revive", started, resetControl);
-    } catch (error) {
-      // Retry can be accepted before the recovery journal exists.
-      if (operation?.receiptId && operation.options?.journalId) {
-        await adoptLifecycleAfterRequestFailure("revive", {
-          journalId: operation.options.journalId,
-          receiptId: operation.receiptId,
-          requireSameReceipt: !operation.options.journalExpected,
-        }, error, resetControl);
-      } else {
-        if (!(await recoverChangedLifecycleTarget("revive", error, resetControl))) failLifecycle("revive", error.message, resetControl);
-      }
-    }
-  };
-  reviveRetry?.addEventListener("click", () => void retryRevive(reviveRetry));
-  lifecycleRetry?.addEventListener("click", () => {
-    const needsOptions = !pendingLifecycle &&
-      !lifecycleOperationBelongsToPage(lifecycleKind, lastLifecycleOperation);
-    if (lifecycleKind === "archive" && (needsOptions || lastLifecycleOperation.code === "target_changed")) void openLifecycleConfirmation("archive").catch(error => failLifecycle("archive", error.message));
-    else if (lifecycleKind === "archive") void retryArchive();
-    else if (lifecycleKind === "delete") void openDeleteDialog().catch(error => failLifecycle("delete", error.message));
-    else if (lifecycleKind === "revive" && (needsOptions || lastLifecycleOperation.code === "target_changed")) void openLifecycleConfirmation("revive").catch(error => failLifecycle("revive", error.message));
-    else if (lifecycleKind === "revive") void retryRevive(lifecycleRetry);
-  });
-  // Worker diagnostics are historical evidence; they never replace a live retry.
-  let archiveRefreshRunning = false, archiveRefreshAt = -Infinity;
-  const refreshPendingArchive = async () => {
-    if (pendingLifecycle !== "archive" || document.hidden || archiveRefreshRunning ||
-        Date.now() - archiveRefreshAt < refreshPolicy.archivalMs || lastLifecycleOperation.state === "complete") return;
-    archiveRefreshRunning = true;
-    archiveRefreshAt = Date.now();
-    const observedOperation = lastLifecycleOperation;
-    try {
-      await Promise.all([loadAutoArchive(), (async () => {
-        const operation = await client.operation();
-        if (lastLifecycleOperation === observedOperation && observedOperation.state !== "running") {
-          if (operation.state === "idle" && await refreshArchiveCompletion()) return;
-          if (lastLifecycleOperation !== observedOperation || archivePageReloading) return;
-          if (operation.state === "running") monitorLifecycle("archive", operation);
-          else showLifecycle(operation, operation.state === "complete" ? "" : pendingLifecycle);
-          if (operation.state === "complete") location.reload();
-        }
-      })()]);
-    } catch (_error) {
-      // Keep the last confirmed attempt and its timestamp when a read fails.
-    } finally { archiveRefreshRunning = false; }
-  };
-  if (pendingLifecycle === "archive") {
-    let timer = setInterval(() => void refreshPendingArchive(), refreshPolicy.archivalMs);
-    document.addEventListener("visibilitychange", () => void refreshPendingArchive());
-    window.addEventListener("pageshow", () => {
-      if (timer === null) timer = setInterval(() => void refreshPendingArchive(), refreshPolicy.archivalMs);
-      void refreshPendingArchive();
-    });
-    window.addEventListener("pagehide", () => { clearInterval(timer); timer = null; });
-  }
-  client.operation().then(async (operation) => {
-    const observedOperation = lastLifecycleOperation;
-    if (operation.state === "idle" && await refreshArchiveCompletion()) return;
-    if (lastLifecycleOperation !== observedOperation || archivePageReloading) return;
-    refreshLifecycleTarget(operation.currentTarget);
-    if (operation.code === "target_changed") { lifecycleKind = operation.kind; showLifecycle(operation); return; }
-    if (!pendingLifecycle && !lifecycleOperationBelongsToPage(operation.kind, operation)) return;
-    if (operation.state === "running") {
-      monitorLifecycle(operation.kind || pendingLifecycle, operation);
-    } else if (operation.state !== "complete" && (operation.state !== "idle" || pendingLifecycle)) {
-      lifecycleKind = operation.kind || pendingLifecycle;
-      showLifecycle(operation, pendingLifecycle);
-    }
-    void refreshPendingArchive();
-  }).catch((error) => {
-    if (error.name === "AbortError") return;
-    if (pendingLifecycle) failLifecycle(pendingLifecycle, error.message);
-  });
   const transcript = document.getElementById("transcript");
   const transcriptEntriesRoot = document.getElementById("transcript-entries");
   const pending = document.getElementById("pending");

@@ -152,7 +152,8 @@ func TestReadWorkerLaunchReconstructsExactSelectableRequest(t *testing.T) {
 		t.Fatalf("selectable worker launch = %+v, %v", receipt, err)
 	}
 	projection, err := ReadWorkerLaunch(scope.InstanceDirectory, scope.Host, ref, owner, scope.Executable, scope.AuthDirectory)
-	if err != nil || projection.Request != request || projection.Native.Environment != nil ||
+	if err != nil || projection.Request != request || projection.Owner != owner ||
+		projection.Native.SessionID != "" || projection.Native.Environment != nil ||
 		!projection.Native.AllowPrimarySelection || projection.EnvironmentDigest == "" ||
 		string(projection.Config) != "[agent]\nmodel = none\n" {
 		t.Fatalf("selectable launch projection = %+v, %v", projection, err)
@@ -161,6 +162,33 @@ func TestReadWorkerLaunchReconstructsExactSelectableRequest(t *testing.T) {
 	wrong.Digest = strings.Repeat("f", 64)
 	if _, err := ReadWorkerLaunch(scope.InstanceDirectory, scope.Host, wrong, owner, scope.Executable, scope.AuthDirectory); err == nil {
 		t.Fatal("accepted a worker reference with a different staged digest")
+	}
+}
+
+func TestReadWorkerLaunchUsesMemberStageAndNamedOwner(t *testing.T) {
+	scope, request, _ := workerFixture(t)
+	scope.Executable = filepath.Join(scope.Host.Descriptor.AppStorePath, "bin", "snajpagent")
+	scope.managedNew = true
+	request.ManagedNewV1 = strings.Repeat("a", 64)
+	member, wire, directory := stageMemberOutcomeFixture(t, scope, request, "implementer0", resumeID, laterID)
+	if err := os.Mkdir(filepath.Join(directory, "dotdir"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	owner := workerIdentity(scope)
+	receipt, err := launchWorker(t.Context(), scope, member,
+		func(_ context.Context, _ ownerlaunch.Request) (ownerlaunch.Owner, error) { return owner, nil }, prohibitVerify(t))
+	if err != nil || receipt.State != WorkerReady {
+		t.Fatal("member launch fixture did not persist Ready", err)
+	}
+	launch, err := ReadWorkerLaunch(scope.InstanceDirectory, scope.Host, wire.Worker, owner, scope.Executable, scope.AuthDirectory)
+	if err != nil || launch.Request != member || launch.Native.SessionID != "" || launch.Owner != owner ||
+		launch.Predecessor.Worker != wire.Worker {
+		t.Fatal("member projection lost its exact named launch or Ready owner", err)
+	}
+	other := owner
+	other.InstanceID = strings.Repeat("d", 32)
+	if _, err := ReadWorkerLaunch(scope.InstanceDirectory, scope.Host, wire.Worker, other, scope.Executable, scope.AuthDirectory); err == nil {
+		t.Fatal("a replacement instance passed as the original member")
 	}
 }
 

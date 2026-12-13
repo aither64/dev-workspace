@@ -1035,6 +1035,20 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 		http.NotFound(w, req)
 		return true
 	}
+	if progress, err := session.PendingLifecycleProgress(s.config.Workspace, slug); err == nil && progress != nil &&
+		(progress.ManagedDrain || progress.ManagedRevive != nil) {
+		data := pageData{ProtectedLead: true, LifecycleOnly: true, PendingLifecycle: progress.Operation,
+			SessionBackend: string(snajpagentNewBackend)}
+		if s.setSnajpagentLifecyclePage(req.Context(), &data, tracking) {
+			if transport.boundWrite(req.Context()) != nil {
+				return true
+			}
+			defer transport.abortUnfinished()
+			s.render(transport, "session", data)
+			transport.finish()
+			return true
+		}
+	}
 	if tracking != nil && tracking.Archived {
 		return s.snajpagentArchivedHistoryLanding(w, req, transport, slug)
 	}
@@ -1122,6 +1136,9 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 		CreationDate: time.Now().Format(time.DateOnly),
 	}
 	s.setSnajpagentTeamPage(ctx, req, &data, lead)
+	if trackingErr == nil {
+		s.setSnajpagentLifecyclePage(ctx, &data, summary)
+	}
 	s.render(transport, "session", data)
 	transport.finish()
 	return true
@@ -1168,11 +1185,13 @@ func (s *Server) snajpagentArchivedHistoryLanding(w http.ResponseWriter, req *ht
 	}
 	defer transport.abortUnfinished()
 	summary := archived.tracking
-	s.render(transport, "session", pageData{
+	data := pageData{
 		ProtectedLead: true, ProtectedNavigation: true, ProtectedPaging: true,
 		MaxMessageBytes: session.MaxMessageBytes, SessionBackend: string(snajpagentNewBackend), ConversationScope: grant.scope,
 		Session: &summary,
-	})
+	}
+	s.setSnajpagentLifecyclePage(ctx, &data, &summary)
+	s.render(transport, "session", data)
 	transport.finish()
 	return true
 }

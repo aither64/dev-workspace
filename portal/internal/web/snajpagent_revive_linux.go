@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 
@@ -22,6 +23,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlifecycle"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
+	"github.com/aither64/dev-workspace/portal/internal/userstate"
 	"github.com/google/uuid"
 )
 
@@ -32,6 +34,33 @@ type SnajpagentManagedResumeOptions struct {
 	Slug, ArchiveOperationID, OperationID string
 	Transition, Creation, Runtime         *os.File
 	Check                                 func(context.Context) error
+}
+
+// PreflightSnajpagentArchivedResume binds the original sealed archive before
+// the tracking restore. The probe never stages a host or a worker.
+func PreflightSnajpagentArchivedResume(ctx context.Context, options SnajpagentArchivePreflightOptions) (string, error) {
+	record, err := ProveSnajpagentArchivedStopped(ctx, options)
+	if err != nil {
+		return "", err
+	}
+	sample := record.Sample
+	launch, err := supervisor.ReadWorkerLaunch(filepath.Dir(sample.Socket), sample.Worker.Host,
+		sample.Worker.Worker, sample.Owner, sample.Journal.Executable, options.Config.SnajpagentNew.AuthDirectory)
+	if err != nil || launch.Owner != sample.Owner || launch.Predecessor != sample.Worker {
+		return "", sessionlaunch.ErrHeld
+	}
+	if _, err := snajpagentManagedResumeCut(record, launch.Request.AllowPrimarySelection); err != nil {
+		return "", err
+	}
+	return snajpagentArchiveDigest(record)
+}
+
+func snajpagentArchiveDigest(record SnajpagentArchiveRecord) (string, error) {
+	encoded, err := json.Marshal(record)
+	if err != nil {
+		return "", err
+	}
+	return planDigest(string(encoded)), nil
 }
 
 // ResumeSnajpagentArchivedLead stages or reconciles one successor from the
@@ -51,11 +80,26 @@ func ResumeSnajpagentArchivedLead(ctx context.Context, options SnajpagentManaged
 	}
 	scope := SnajpagentReceiptScope{WorkspaceName: config.WorkspaceName, Workspace: config.Workspace,
 		UserStateRoot: config.UserStateRoot, Slug: options.Slug}
+	progress, err := session.PendingLifecycleProgress(scope.Workspace, scope.Slug)
+	if err != nil || progress == nil || progress.Operation != "revive" || progress.Phase != "runtime_starting" ||
+		progress.JournalID != options.OperationID || progress.ManagedRevive == nil ||
+		progress.ManagedRevive.ArchiveOperation != options.ArchiveOperationID {
+		return zero, sessionlaunch.ErrHeld
+	}
+	roster := filepath.Join(userstate.WorkspaceDirectory(scope.UserStateRoot, "codex-teams", scope.Workspace), scope.Slug+".json")
 	check := func(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if options.Check(ctx) != nil || installed.CheckAuthority(ctx) != nil || installed.CheckHistoryPair(ctx) != nil {
+			return sessionlaunch.ErrHeld
+		}
+		current, err := session.PendingLifecycleProgress(scope.Workspace, scope.Slug)
+		if err != nil || current == nil || current.Phase != progress.Phase || current.Evidence != progress.Evidence {
+			return sessionlaunch.ErrHeld
+		}
+		if _, err := os.Lstat(roster); !errors.Is(err, os.ErrNotExist) ||
+			session.RequireNoPendingRemoval(scope.Workspace, scope.Slug, scope.UserStateRoot) != nil {
 			return sessionlaunch.ErrHeld
 		}
 		return ctx.Err()
@@ -94,6 +138,10 @@ func ResumeSnajpagentArchivedLead(ctx context.Context, options SnajpagentManaged
 	if err != nil || record.Receipt == nil || record.Phase != "drained" {
 		return zero, sessionlaunch.ErrHeld
 	}
+	archiveSHA256, err := snajpagentArchiveDigest(record)
+	if err != nil || archiveSHA256 != progress.ManagedRevive.ArchiveSHA256 {
+		return zero, sessionlaunch.ErrHeld
+	}
 	retainedTarget, err := (sessionlifecycle.Retained{Binding: predecessor.Binding,
 		Descriptor: predecessor.Spec.Descriptor, Invocation: predecessor.Running.InvocationRef}).Target()
 	ready, errReady := json.Marshal(predecessor)
@@ -105,6 +153,9 @@ func ResumeSnajpagentArchivedLead(ctx context.Context, options SnajpagentManaged
 		sample.InitialRequestID != predecessor.Input.RequestID || sample.InitialSequence != predecessor.Input.Sequence ||
 		sample.ReceiptID != facts.Creation.ReceiptID || sample.ReceiptSHA256 != facts.ReceiptSHA256 ||
 		sample.ReadySHA256 != hex.EncodeToString(readyDigest[:]) {
+		return zero, sessionlaunch.ErrHeld
+	}
+	if checkSnajpagentArchiveCommunication(ctx, scope.UserStateRoot, sample) != nil {
 		return zero, sessionlaunch.ErrHeld
 	}
 	cut, err := snajpagentManagedResumeCut(record, predecessor.Spec.Worker.AllowPrimarySelection)
@@ -122,11 +173,11 @@ func ResumeSnajpagentArchivedLead(ctx context.Context, options SnajpagentManaged
 			return err
 		},
 	}
-	progress, found, err := controller.InspectManagedResume(ctx, predecessor, options.OperationID)
+	resume, found, err := controller.InspectManagedResume(ctx, predecessor, options.OperationID)
 	if err != nil {
 		return zero, err
 	}
-	request := progress.Request
+	request := resume.Request
 	if !found {
 		request, err = newSnajpagentManagedResume(options.OperationID, predecessor, sample, cut)
 		if err != nil {
@@ -136,12 +187,12 @@ func ResumeSnajpagentArchivedLead(ctx context.Context, options SnajpagentManaged
 	if request.Spec.Worker.ManagedResume.Cut != cut {
 		return zero, sessionlaunch.ErrConflict
 	}
-	if !found || progress.Phase != sessionlaunch.WorkerIssued && progress.Phase != sessionlaunch.LeadProved {
+	if !found || resume.Phase != sessionlaunch.WorkerIssued && resume.Phase != sessionlaunch.LeadProved {
 		launch, err := supervisor.ReadWorkerLaunch(predecessor.Spec.InstanceDirectory, sample.Worker.Host,
 			sample.Worker.Worker, sample.Owner, filepath.Join(predecessor.Spec.Descriptor.AppStorePath, "bin", "snajpagent"),
 			installed.AuthDirectory)
 		if err != nil || launch.Request != predecessor.Spec.Worker || launch.Predecessor != sample.Worker ||
-			launch.Native.SessionID != predecessor.Owner.SessionID || launch.Native.ConfigDigest != predecessor.Spec.Worker.ConfigDigest {
+			launch.Owner != sample.Owner || launch.Native.ConfigDigest != predecessor.Spec.Worker.ConfigDigest {
 			return zero, sessionlaunch.ErrHeld
 		}
 		runtime := snajpagentNewRuntime{AppStorePath: predecessor.Spec.Descriptor.AppStorePath,
@@ -154,7 +205,7 @@ func ResumeSnajpagentArchivedLead(ctx context.Context, options SnajpagentManaged
 			return zero, err
 		}
 	}
-	needStopped := !found || progress.Phase != sessionlaunch.WorkerIssued && progress.Phase != sessionlaunch.LeadProved
+	needStopped := !found || resume.Phase != sessionlaunch.WorkerIssued && resume.Phase != sessionlaunch.LeadProved
 	var pin *ownerlaunch.StoppedJournalPin
 	if needStopped {
 		pin, err = ownerlaunch.OpenStoppedJournal(ctx, sample.Journal, func(ctx context.Context, current ownerlaunch.StoppedJournalSnapshot) error {
@@ -162,8 +213,11 @@ func ResumeSnajpagentArchivedLead(ctx context.Context, options SnajpagentManaged
 				return sessionlaunch.ErrHeld
 			}
 			archived, _, err := readSnajpagentArchivedRecord(scope, options.ArchiveOperationID)
-			if err != nil || archived != record {
+			if err != nil || !reflect.DeepEqual(archived, record) {
 				return sessionlaunch.ErrHeld
+			}
+			if err := checkSnajpagentArchiveCommunication(ctx, scope.UserStateRoot, sample); err != nil {
+				return err
 			}
 			observed, err := host.Inspect(ctx, sample.Target.Invocation.RequestRef)
 			if err != nil || observed.Outcome != hostcontroller.Stopped || observed.InvocationRef != sample.Target.Invocation {

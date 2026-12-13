@@ -45,6 +45,8 @@ type snajpagentArchiveAccess struct {
 	// The installed lifecycle command supplies its own locked admission.
 	// The private sample uses the ordinary pre-preparation fence.
 	ownsLifecycle                 bool
+	communicationExpected         *SnajpagentArchiveSample
+	requireCommunicationExpired   bool
 	archiveLifetime, readLifetime context.Context
 }
 
@@ -67,18 +69,19 @@ type snajpagentArchiveServices struct {
 }
 
 type SnajpagentArchiveSample struct {
-	Target           sessionlifecycle.StopTarget         `json:"target"`
-	Owner            ownerlaunch.Owner                   `json:"owner"`
-	LeadIncarnation  string                              `json:"lead_incarnation"`
-	ReadySHA256      string                              `json:"ready_sha256"`
-	InitialRequestID string                              `json:"initial_request_id"`
-	InitialSequence  uint64                              `json:"initial_seq"`
-	ReceiptID        string                              `json:"receipt_id"`
-	ReceiptSHA256    string                              `json:"receipt_sha256"`
-	Socket           string                              `json:"socket"`
-	ControlGroup     string                              `json:"control_group"`
-	Journal          ownerlaunch.StoppedJournalSnapshot  `json:"journal"`
-	Worker           supervisor.ManagedResumePredecessor `json:"worker"`
+	Target              sessionlifecycle.StopTarget         `json:"target"`
+	Owner               ownerlaunch.Owner                   `json:"owner"`
+	LeadIncarnation     string                              `json:"lead_incarnation"`
+	ReadySHA256         string                              `json:"ready_sha256"`
+	InitialRequestID    string                              `json:"initial_request_id"`
+	InitialSequence     uint64                              `json:"initial_seq"`
+	ReceiptID           string                              `json:"receipt_id"`
+	ReceiptSHA256       string                              `json:"receipt_sha256"`
+	Socket              string                              `json:"socket"`
+	ControlGroup        string                              `json:"control_group"`
+	Journal             ownerlaunch.StoppedJournalSnapshot  `json:"journal"`
+	CommunicationSHA256 string                              `json:"communication_sha256,omitempty"`
+	Worker              supervisor.ManagedResumePredecessor `json:"worker"`
 }
 
 // preflightSnajpagentArchive samples the original closed lead before any
@@ -99,7 +102,7 @@ func (s *Server) preflightSnajpagentArchive(ctx context.Context, request session
 		!messageDigestPattern.MatchString(creation.LeadIncarnation) || access.confirm == nil || access.read == nil ||
 		services.host == nil || !filepath.IsAbs(services.hostRoot) || filepath.Clean(services.hostRoot) != services.hostRoot ||
 		services.hostRoot == "/" || !codexproviders.ValidID(services.gateway) || services.gateway == "openai" ||
-		s.installedTeams == nil || s.installedTeams.Managed || !access.current(ctx) {
+		!s.snajpagentArchiveCatalogCurrent(ctx) || !access.current(ctx) {
 		return sample, sessionlaunch.ErrHeld
 	}
 	ctx, cancel := context.WithCancel(ctx)
@@ -160,8 +163,10 @@ func (s *Server) preflightSnajpagentArchive(ctx context.Context, request session
 	recheck := func(ctx context.Context) error {
 		return recheckSnajpagentReceiptAdmission(ctx, scope, admit, proof)
 	}
-	last, err := readSnajpagentArchiveDirect(ctx, scope, ref, lead, proof, settled, services.storeVersion, recheck)
-	if err != nil || recheck(ctx) != nil {
+	last, communicationPlan, err := readSnajpagentArchiveInputs(ctx, scope, ref, lead, proof, settled, services.storeVersion, recheck)
+	if err != nil || recheck(ctx) != nil ||
+		communicationPlan.cut.Digest != "" && (s.config.SnajpagentNew == nil || s.config.SnajpagentNew.CheckTeam == nil || s.config.SnajpagentNew.CheckTeam(ctx) != nil) ||
+		access.requireCommunicationExpired && communicationPlan.cut.Active {
 		return sample, sessionlaunch.ErrHeld
 	}
 	reopen := func(ctx context.Context) error {
@@ -198,7 +203,20 @@ func (s *Server) preflightSnajpagentArchive(ctx context.Context, request session
 		InitialRequestID: lead.Input.RequestID, InitialSequence: lead.Input.Sequence,
 		ReceiptID: proof.ExpectedReceiptID, ReceiptSHA256: proof.ExpectedReceiptSHA256,
 		Socket: filepath.Join(lead.Spec.InstanceDirectory, "control.sock"), ControlGroup: lead.Running.ControlGroup,
-		Journal: snapshot, Worker: projection.Predecessor,
+		Journal: snapshot, Worker: projection.Predecessor, CommunicationSHA256: communicationPlan.cut.Digest,
+	}
+	if access.communicationExpected != nil {
+		if sample != *access.communicationExpected || check(ctx) != nil {
+			return SnajpagentArchiveSample{}, sessionlaunch.ErrHeld
+		}
+		store, err := openSnajpagentArchiveDelivery(ctx, scope, services.storeVersion, recheck)
+		if err != nil {
+			return SnajpagentArchiveSample{}, err
+		}
+		err = communicationPlan.expire(ctx, scope, ref, store, sample.CommunicationSHA256, recheck)
+		if err := errors.Join(err, store.Close(context.WithoutCancel(ctx))); err != nil {
+			return SnajpagentArchiveSample{}, err
+		}
 	}
 	return sample, nil
 }
@@ -285,29 +303,45 @@ func (s *Server) openSnajpagentArchiveLead(ctx context.Context, scope Snajpagent
 	return lead, retained.admission, nil
 }
 
-func readSnajpagentArchiveDirect(ctx context.Context, scope SnajpagentReceiptScope, ref agentbackend.ConversationRef,
-	lead sessionlaunch.LeadCustody, proof SnajpagentReceiptAdmission, settled stop.Settled, storeVersion int,
+func (s *Server) snajpagentArchiveCatalogCurrent(ctx context.Context) bool {
+	if s.installedTeams == nil {
+		return false
+	}
+	installed := s.config.SnajpagentNew
+	return !s.installedTeams.Managed || s.installedTeams.Catalog.FullExecutionAccess() &&
+		installed != nil && installed.CheckTeam != nil && installed.CheckTeam(ctx) == nil
+}
+
+func openSnajpagentArchiveDelivery(ctx context.Context, scope SnajpagentReceiptScope, storeVersion int,
 	check func(context.Context) error,
-) (uint64, error) {
-	communications, err := communication.NewStore(scope.UserStateRoot, scope.Workspace)
-	if err != nil {
-		return 0, sessionlaunch.ErrHeld
-	}
-	if held, err := communications.HasSnajpagentExposure(ctx, ref); err != nil || held || check(ctx) != nil {
-		return 0, sessionlaunch.ErrHeld
-	}
-	store, err := inputdelivery.OpenProvisionedManaged(ctx, scope.UserStateRoot, inputdelivery.ManagedProvisionScope{
+) (*inputdelivery.ManagedStore, error) {
+	return inputdelivery.OpenProvisionedManaged(ctx, scope.UserStateRoot, inputdelivery.ManagedProvisionScope{
 		WorkspaceName: scope.WorkspaceName, Workspace: scope.Workspace, StoreVersion: storeVersion,
 	}, func(ctx context.Context, run func() error) error {
-		// The opener and caller use WithoutCancel only to close their own
-		// handle under the borrowed exclusion. Cleanup needs no read grant.
+		// Close only releases this handle under the borrowed exclusion.
 		if ctx.Done() != nil && check(ctx) != nil {
 			return sessionlaunch.ErrHeld
 		}
 		return run()
 	})
+}
+
+func readSnajpagentArchiveInputs(ctx context.Context, scope SnajpagentReceiptScope, ref agentbackend.ConversationRef,
+	lead sessionlaunch.LeadCustody, proof SnajpagentReceiptAdmission, settled stop.Settled, storeVersion int,
+	check func(context.Context) error,
+) (uint64, archiveCommunicationPlan, error) {
+	var zero archiveCommunicationPlan
+	communications, err := communication.NewStore(scope.UserStateRoot, scope.Workspace)
 	if err != nil {
-		return 0, sessionlaunch.ErrHeld
+		return 0, zero, err
+	}
+	cut, err := communications.ReadSnajpagentLifecycle(ctx, ref)
+	if err != nil || check(ctx) != nil {
+		return 0, zero, sessionlaunch.ErrHeld
+	}
+	store, err := openSnajpagentArchiveDelivery(ctx, scope, storeVersion, check)
+	if err != nil {
+		return 0, zero, err
 	}
 	last := lead.Input.Sequence
 	pending := false
@@ -318,9 +352,13 @@ func readSnajpagentArchiveDirect(ctx context.Context, scope SnajpagentReceiptSco
 	}
 	team := false
 	if err == nil && !pending {
-		team, err = store.HasTeamAttempts(ctx, ref.Session)
+		team, err = store.HasMemberAttempts(ctx, ref.Session)
 	}
-	if err == nil && !team {
+	var plan archiveCommunicationPlan
+	if err == nil && !pending && !team {
+		plan, err = readArchiveCommunication(ctx, store, cut, ref, lead)
+	}
+	if err == nil && !pending && !team {
 		err = store.ReadDirect(ctx, ref.Session, func(row inputdelivery.ManagedAttempt) bool {
 			seq, ok := snajpagentArchiveDirectSequence(ref, lead, proof, settled, row)
 			if ok {
@@ -331,9 +369,13 @@ func readSnajpagentArchiveDirect(ctx context.Context, scope SnajpagentReceiptSco
 	}
 	closeErr := store.Close(context.WithoutCancel(ctx))
 	if pending || team || err != nil || closeErr != nil {
-		return 0, sessionlaunch.ErrHeld
+		return 0, zero, sessionlaunch.ErrHeld
 	}
-	return last, nil
+	communicationSequence, err := plan.resolve(ctx, lead, check)
+	if err != nil {
+		return 0, zero, err
+	}
+	return max(last, communicationSequence), plan, ctx.Err()
 }
 
 func snajpagentArchiveDirectSequence(ref agentbackend.ConversationRef, lead sessionlaunch.LeadCustody,

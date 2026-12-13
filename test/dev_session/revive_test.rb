@@ -27,6 +27,102 @@ class DevSessionTest < Minitest::Test
     end
   end
 
+  def test_snajpagent_revive_keeps_schema_eight_and_retries_the_original_operation
+    with_workspace do |workspace|
+      slug = '2026-06-06-managed-revive'
+      archive_operation = 'a' * 64
+      revive_operation = 'b' * 64
+      sealed_archive = 'c' * 64
+      state = File.join(workspace, '.xdg-state', 'dev-workspaces')
+      authority = File.join(workspace, 'authority')
+      package = File.join(workspace, 'package')
+      profile = File.join(workspace, 'profile')
+      runner = runner_for(workspace, authority_dir: authority, env: {
+                            'DEV_WORKSPACE_NAME' => 'fixture', 'DEV_WORKSPACES_CONFIG' => File.join(workspace, 'registry'),
+                            'DEV_WORKSPACE_DEFER_TRACKING' => '1'
+                          })
+      runner.ensure_tracking_files(slug)
+      commit_terminal_tracking_only(workspace, slug, lifecycle: 'active')
+      set_lifecycle(workspace, slug, 'archived')
+      archived = File.join(workspace, 'archive', slug)
+      FileUtils.mkdir_p(File.dirname(archived))
+      File.rename(File.join(workspace, 'work', slug), archived)
+      Dir.rmdir(File.join(workspace, 'worktrees', slug))
+      manifest = {
+        'schema' => 8, 'slug' => slug, 'backend' => {'kind' => 'snajpagent', 'contract' => 1, 'session_incarnation' => 'd' * 64},
+        'repositories' => [], 'creation' => {'state' => 'ready', 'goal_sha256' => 'e' * 64, 'initial_goal_sent' => true},
+        'archive_operation_id' => archive_operation, 'finalized_at' => '2026-06-06T00:00:00Z'
+      }
+      File.write(File.join(archived, 'portal.yml'), YAML.dump(manifest))
+      commit_archive_move(workspace, slug)
+
+      binding_dir = WorkspaceSessionBackends.binding_directory(state, workspace)
+      FileUtils.mkdir_p(binding_dir, mode: 0700)
+      binding = {
+        'schema' => 1, 'workspace' => workspace, 'slug' => slug, 'backend' => 'snajpagent', 'backend_contract' => 1,
+        'session_incarnation' => 'd' * 64, 'creation_receipt_id' => 'f' * 64, 'revision' => 3, 'state' => 'ready',
+        'conversations' => [{'address' => 'lead', 'incarnation' => 'a' * 64, 'native_id' => '1' * 32, 'state' => 'ready'}]
+      }
+      File.write(File.join(binding_dir, slug + '.json'), JSON.generate(binding), perm: 0600)
+      roster = runner.send(:direct_team_state_path, slug)
+      FileUtils.mkdir_p(File.dirname(roster), mode: 0700)
+      File.write(roster, '{}', perm: 0600)
+      recovery = File.join(state, 'archived-worktrees', File.basename(File.dirname(roster)), slug, archive_operation)
+      FileUtils.mkdir_p(recovery, mode: 0700)
+      File.write(File.join(recovery, 'inventory.json'), JSON.generate('schema' => 3, 'worktrees' => []), perm: 0600)
+      journal_path = runner.send(:lifecycle_journal_file, slug, 'revive')
+      calls = File.join(workspace, 'helper-calls')
+      helper = File.join(package, 'bin', 'workspace-portal')
+      FileUtils.mkdir_p(File.dirname(helper))
+      File.write(helper, <<~RUBY, perm: 0700)
+        #!#{RbConfig.ruby}
+        require 'json'
+        verb, action, operation, *remainder = ARGV
+        flags = remainder.each_slice(2).to_h
+        abort unless verb == 'snajpagent-runtime' && operation == #{revive_operation.inspect} &&
+          flags.fetch('--operation-id') == #{archive_operation.inspect} && flags.fetch('--slug') == #{slug.inspect}
+        %w[transition creation runtime].each { |name| IO.for_fd(Integer(flags.fetch('--' + name + '-fd')), autoclose: false).stat }
+        File.open(#{calls.inspect}, 'a') { |file| file.puts(action) }
+        if action == 'revive-preflight'
+          puts JSON.generate('schema' => 1, 'archive_sha256' => #{sealed_archive.inspect})
+        elsif action == 'revive-continue'
+          journal = JSON.parse(File.read(#{journal_path.inspect}))
+          abort unless journal.values_at('schema', 'phase', 'snajpagent_archive_sha256') == [7, 'runtime_starting', #{sealed_archive.inspect}]
+          exit 9 if File.readlines(#{calls.inspect}, chomp: true).count(action) == 1
+          puts JSON.generate('schema' => 1, 'operation_id' => operation, 'status' => 'resumed')
+        else
+          abort
+        end
+      RUBY
+      File.symlink(package, profile)
+      transition_path = File.join(state, 'transition.lock')
+      File.open(transition_path, File::RDWR | File::CREAT, 0600) do |file|
+        file.flock(File::LOCK_SH)
+        invocation = DevSession::CommunicationInvocation.new(file:, path: transition_path, package:, profile:)
+        runner.with_communication_invocation(invocation) do
+          revive = -> { runner.revive(slug, as_is: true, operation_id: revive_operation) }
+          assert_raises(DevSession::Error, &revive)
+          assert_equal(manifest, YAML.safe_load_file(File.join(archived, 'portal.yml')))
+          refute(File.exist?(journal_path))
+          refute(File.exist?(calls))
+          File.unlink(roster)
+
+          interruption = assert_raises(DevSession::CommandError, &revive)
+          assert_equal(9, interruption.status.exitstatus, interruption.message)
+          journal = JSON.parse(File.read(journal_path))
+          assert_equal([revive_operation, 'runtime_starting', sealed_archive], journal.values_at('operation_id', 'phase', 'snajpagent_archive_sha256'))
+          revived = YAML.safe_load_file(File.join(workspace, 'work', slug, 'portal.yml'))
+          assert_equal(manifest.reject { |key| %w[archive_operation_id finalized_at].include?(key) }, revived)
+
+          assert_raises(DevSession::Error) { runner.revive(slug, as_is: true, operation_id: '9' * 64) }
+          revive.call
+          refute(File.exist?(journal_path))
+          assert_equal(%w[revive-preflight revive-preflight revive-continue revive-continue], File.readlines(calls, chomp: true))
+        end
+      end
+    end
+  end
+
   def test_pi_lifecycle_revive_retry_uses_one_frozen_successor_without_create_or_send
     with_workspace do |workspace|
       f = pi_lifecycle_fixture(workspace)

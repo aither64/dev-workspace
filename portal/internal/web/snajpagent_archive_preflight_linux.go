@@ -22,17 +22,19 @@ import (
 // The caller keeps all three inherited lock descriptions and its explicit
 // lifecycle authority live through return.
 type SnajpagentArchivePreflightOptions struct {
-	Config          Config
-	Slug            string
-	OperationID     string
-	Transition      *os.File
-	Creation        *os.File
-	Runtime         *os.File
-	GatewayProvider string
-	Operation       string
-	ArchivedFrom    string
-	DrainTarget     *sessionlifecycle.StopTarget
-	Check           func(context.Context) error
+	Config                Config
+	Slug                  string
+	OperationID           string
+	Transition            *os.File
+	Creation              *os.File
+	Runtime               *os.File
+	GatewayProvider       string
+	Operation             string
+	ArchivedFrom          string
+	InProgressFinalizedAt string
+	DrainSample           *SnajpagentArchiveSample
+	CommunicationExpected *SnajpagentArchiveSample
+	Check                 func(context.Context) error
 }
 
 // PreflightSnajpagentArchive samples the original owner without changing it.
@@ -48,14 +50,14 @@ func PreflightSnajpagentArchive(ctx context.Context, options SnajpagentArchivePr
 		return zero, sessionlaunch.ErrHeld
 	}
 	teams, err := agentteams.LoadInstalled(config.PackageRoot)
-	if err != nil || teams.Managed {
+	server := &Server{config: config, installedTeams: &teams}
+	if err != nil || !server.snajpagentArchiveCatalogCurrent(ctx) {
 		return zero, sessionlaunch.ErrHeld
 	}
 	host, err := hostcontroller.New(installed.HostStateRoot, installed.HostHelper)
 	if err != nil {
 		return zero, sessionlaunch.ErrHeld
 	}
-	server := &Server{config: config, installedTeams: &teams}
 	scope := SnajpagentReceiptScope{WorkspaceName: config.WorkspaceName, Workspace: config.Workspace,
 		UserStateRoot: config.UserStateRoot, Slug: options.Slug}
 	check := func(ctx context.Context) error {
@@ -115,7 +117,8 @@ func PreflightSnajpagentArchive(ctx context.Context, options SnajpagentArchivePr
 		return check(ctx)
 	}
 	access := snajpagentArchiveAccess{locks: locks, target: target, confirm: confirm, read: admit, ownsLifecycle: true,
-		archiveLifetime: ctx, readLifetime: ctx}
+		archiveLifetime: ctx, readLifetime: ctx, communicationExpected: options.CommunicationExpected,
+		requireCommunicationExpired: options.DrainSample != nil}
 	sample, err := server.preflightSnajpagentArchive(ctx, archiveRequest, access, snajpagentArchiveServices{
 		host: host, hostRoot: installed.HostStateRoot, gateway: options.GatewayProvider,
 		authDirectory: installed.AuthDirectory, storeVersion: installed.deliveryStoreVersion(),
@@ -123,10 +126,10 @@ func PreflightSnajpagentArchive(ctx context.Context, options SnajpagentArchivePr
 	if err != nil || check(ctx) != nil {
 		return zero, errors.Join(err, sessionlaunch.ErrHeld)
 	}
-	if options.DrainTarget != nil {
+	if options.DrainSample != nil {
 		current := sessionlifecycle.Retained{Binding: lead.Binding, Descriptor: lead.Spec.Descriptor,
 			Invocation: lead.Running.InvocationRef}
-		if *options.DrainTarget != sample.Target {
+		if *options.DrainSample != sample {
 			return zero, sessionlaunch.ErrHeld
 		}
 		proof, err := (sessionlifecycle.Controller{Host: host}).Stop(ctx, current, sample.Target)
@@ -142,11 +145,13 @@ func PreflightSnajpagentArchive(ctx context.Context, options SnajpagentArchivePr
 
 func checkSnajpagentArchiveOperation(options SnajpagentArchivePreflightOptions) error {
 	progress, err := session.PendingLifecycleProgress(options.Config.Workspace, options.Slug)
-	if err != nil || (options.Operation != "archive" && options.Operation != "delete") ||
+	archivedRevive := options.Operation == "revive" && options.ArchivedFrom != "" && options.DrainSample != nil
+	if err != nil || (!archivedRevive && options.Operation != "archive" && options.Operation != "delete") ||
+		options.CommunicationExpected != nil && (progress == nil || options.DrainSample != nil || options.ArchivedFrom != "") ||
 		progress != nil && (progress.Operation != options.Operation || progress.JournalID != options.OperationID) {
 		return sessionlaunch.ErrHeld
 	}
-	if options.Operation == "archive" &&
+	if (options.Operation == "archive" || archivedRevive) &&
 		session.RequireNoPendingRemoval(options.Config.Workspace, options.Slug, options.Config.UserStateRoot) != nil {
 		return sessionlaunch.ErrHeld
 	}
@@ -162,15 +167,16 @@ func RecoverSnajpagentArchiveDrain(ctx context.Context, options SnajpagentArchiv
 ) error {
 	config := options.Config
 	installed := config.SnajpagentNew
-	if options.Check == nil || installed == nil || installed.CheckAuthority == nil || options.DrainTarget == nil ||
-		*options.DrainTarget != sample.Target || ctx.Done() == nil {
+	if options.Check == nil || installed == nil || installed.CheckAuthority == nil || options.DrainSample == nil ||
+		*options.DrainSample != sample || ctx.Done() == nil {
 		return sessionlaunch.ErrHeld
 	}
 	if err := checkSnajpagentArchiveOperation(options); err != nil {
 		return err
 	}
 	teams, err := agentteams.LoadInstalled(config.PackageRoot)
-	if err != nil || teams.Managed {
+	server := &Server{config: config, installedTeams: &teams}
+	if err != nil || !server.snajpagentArchiveCatalogCurrent(ctx) {
 		return sessionlaunch.ErrHeld
 	}
 	host, err := hostcontroller.New(installed.HostStateRoot, installed.HostHelper)
@@ -214,20 +220,49 @@ func RecoverSnajpagentArchiveDrain(ctx context.Context, options SnajpagentArchiv
 		return sessionlaunch.ErrHeld
 	}
 	var lead sessionlaunch.LeadCustody
-	if options.ArchivedFrom != "" {
-		if options.Operation != "delete" {
+	tracking, trackingErr := session.FindSnajpagentTracking(scope.Workspace, scope.Slug)
+	if trackingErr != nil {
+		return sessionlaunch.ErrHeld
+	}
+	if options.ArchivedFrom != "" || tracking.Archived || tracking.Lifecycle == "archived" && options.InProgressFinalizedAt != "" {
+		origin := options.ArchivedFrom
+		finalized := options.InProgressFinalizedAt
+		switch {
+		case origin != "" && (options.Operation == "delete" || options.Operation == "revive" ||
+			options.Operation == "archive" && origin == options.OperationID):
+			archived, at, err := readSnajpagentArchivedRecord(scope, origin)
+			if err != nil || archived.Sample != sample {
+				return sessionlaunch.ErrHeld
+			}
+			finalized = at
+		case origin == "" && options.Operation == "archive" && finalized != "":
+			origin = options.OperationID
+		default:
 			return sessionlaunch.ErrHeld
 		}
-		archived, finalized, readErr := readSnajpagentArchivedRecord(scope, options.ArchivedFrom)
-		tracking, trackingErr := session.FindSnajpagentTracking(scope.Workspace, scope.Slug)
 		receipt, raw, receiptErr := readSnajpagentLifecycleReceipt(scope)
 		roster := filepath.Join(userstate.WorkspaceDirectory(scope.UserStateRoot, "codex-teams", scope.Workspace), scope.Slug+".json")
 		_, rosterErr := os.Lstat(roster)
-		if readErr != nil || trackingErr != nil || receiptErr != nil || archived.Sample != sample ||
-			!matchesSnajpagentArchivedTracking(tracking, receipt, options.ArchivedFrom) ||
-			!matchesRetainedSnajpagentArchivedPrivacy(scope, facts.Sensitive) || tracking.FinalizedAt != finalized ||
-			planDigest(string(raw)) != facts.ReceiptSHA256 || !errors.Is(rosterErr, os.ErrNotExist) {
+		if receiptErr != nil || planDigest(string(raw)) != facts.ReceiptSHA256 || !errors.Is(rosterErr, os.ErrNotExist) {
 			return sessionlaunch.ErrHeld
+		}
+		if tracking.Archived {
+			if !matchesSnajpagentArchivedTracking(tracking, receipt, origin) || tracking.FinalizedAt != finalized ||
+				!matchesRetainedSnajpagentArchivedPrivacy(scope, facts.Sensitive) {
+				return sessionlaunch.ErrHeld
+			}
+		} else {
+			// A crash can leave work tracking after the state or manifest
+			// write, but before the directory moves into archive.
+			projected := *tracking
+			projected.Lifecycle = "active"
+			if options.Operation != "archive" || options.ArchivedFrom != "" ||
+				!matchesSnajpagentTracking(&projected, receipt, "ready") ||
+				!matchesRetainedSnajpagentPrivacy(scope, facts.Sensitive) ||
+				(tracking.ArchiveOperationID == "" && tracking.FinalizedAt != "") ||
+				(tracking.ArchiveOperationID != "" && (tracking.ArchiveOperationID != origin || tracking.FinalizedAt != finalized)) {
+				return sessionlaunch.ErrHeld
+			}
 		}
 		controller := sessionlaunch.Controller{Bindings: session.BackendBindingStore{Root: scope.UserStateRoot, Workspace: scope.Workspace}}
 		lead, err = controller.OpenLead(ctx, facts.Creation, binding, func(ctx context.Context, _ sessionlaunch.CreationRef) error {
@@ -249,7 +284,7 @@ func RecoverSnajpagentArchiveDrain(ctx context.Context, options SnajpagentArchiv
 			return sessionlaunch.ErrHeld
 		}
 	}
-	if check(ctx) != nil {
+	if check(ctx) != nil || checkSnajpagentArchiveCommunication(ctx, scope.UserStateRoot, sample) != nil {
 		return sessionlaunch.ErrHeld
 	}
 	return verifySnajpagentDrainedLead(ctx, host, lead, facts.ReceiptSHA256, sample, check)
@@ -286,9 +321,9 @@ func verifySnajpagentDrainedLead(ctx context.Context, host *hostcontroller.Contr
 	return proveSnajpagentArchiveStopped(ctx, sample, check)
 }
 
-// ProveSnajpagentArchivedRemoval returns the original drained archive evidence
+// ProveSnajpagentArchivedStopped returns the original drained archive evidence
 // after rechecking the same stopped invocation and sealed journal.
-func ProveSnajpagentArchivedRemoval(ctx context.Context, options SnajpagentArchivePreflightOptions) (SnajpagentArchiveRecord, error) {
+func ProveSnajpagentArchivedStopped(ctx context.Context, options SnajpagentArchivePreflightOptions) (SnajpagentArchiveRecord, error) {
 	config := options.Config
 	scope := SnajpagentReceiptScope{WorkspaceName: config.WorkspaceName, Workspace: config.Workspace,
 		UserStateRoot: config.UserStateRoot, Slug: options.Slug}
@@ -296,7 +331,7 @@ func ProveSnajpagentArchivedRemoval(ctx context.Context, options SnajpagentArchi
 	if err != nil {
 		return SnajpagentArchiveRecord{}, err
 	}
-	options.DrainTarget = record.Drained
+	options.DrainSample = &record.Sample
 	if err := RecoverSnajpagentArchiveDrain(ctx, options, record.Sample); err != nil {
 		return SnajpagentArchiveRecord{}, err
 	}

@@ -575,9 +575,14 @@ func (s *Server) beginArchivePreparation(op lifecycleOperation) error {
 	if op.Kind != "archive" || op.Options.Mode != "archived" || op.Options.JournalExpected {
 		return nil
 	}
-	summary, err := session.Find(s.config.Workspace, op.Slug)
+	summary, err := s.findLifecycleTracking(op.Slug, op.Kind)
 	if err != nil {
 		return err
+	}
+	if summary.Schema == 8 {
+		// The managed archive executor performs its own passive preflight
+		// against the native owner under lifecycle exclusion.
+		return nil
 	}
 	p := archivePreparation{Schema: 1, Workspace: s.config.Workspace, Slug: op.Slug,
 		ReceiptID: op.ReceiptID, Attempt: op.Attempt, JournalID: op.Options.JournalID,

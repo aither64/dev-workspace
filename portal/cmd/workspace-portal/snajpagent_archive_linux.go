@@ -17,7 +17,6 @@ import (
 
 	"github.com/aither64/dev-workspace/portal/internal/maintenance"
 	"github.com/aither64/dev-workspace/portal/internal/session"
-	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlifecycle"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	portalweb "github.com/aither64/dev-workspace/portal/internal/web"
 	"golang.org/x/sys/unix"
@@ -43,6 +42,7 @@ type snajpagentArchiveCommandScope struct {
 	transition, creation, runtime *os.File
 	config                        portalweb.Config
 	gateway                       string
+	archiveFinalizedAt            string
 	check                         func(context.Context) error
 }
 
@@ -117,7 +117,7 @@ func writeSnajpagentShutdownSample(options snajpagentArchiveOptions) error {
 	}
 	defer scope.close()
 	if options.archivedFrom != "" {
-		record, err := portalweb.ProveSnajpagentArchivedRemoval(scope.ctx, scope.preflightOptions(nil))
+		record, err := portalweb.ProveSnajpagentArchivedStopped(scope.ctx, scope.preflightOptions(nil))
 		if err != nil {
 			return errSnajpagentArchive
 		}
@@ -131,7 +131,11 @@ func writeSnajpagentShutdownSample(options snajpagentArchiveOptions) error {
 	if _, err := rand.Read(id[:]); err != nil {
 		return errSnajpagentArchive
 	}
-	record := snajpagentArchiveRecord{Schema: 1, Phase: "sampled", OperationID: options.operation, Sample: sample,
+	schema := 1
+	if sample.CommunicationSHA256 != "" {
+		schema = 2
+	}
+	record := snajpagentArchiveRecord{Schema: schema, Phase: "sampled", OperationID: options.operation, Sample: sample,
 		Request: sessionview.PrepareShutdownRequest{
 			Owner:     sessionview.Identity{SessionID: sample.Owner.SessionID, InstanceID: sample.Owner.InstanceID},
 			RequestID: fmt.Sprintf("%x", id[:]),
@@ -233,6 +237,13 @@ func openSnajpagentArchiveCommand(options snajpagentArchiveOptions) (*snajpagent
 	services.NixStore = authority.NixStore
 	services.AuthDirectory = snajpagentNewAuthDirectory(authority)
 	services.CheckHistoryPair = services.CheckAuthority
+	paths, pathErr := readSnajpagentTeamPaths(authority.HostHelper)
+	if pathErr == nil && paths.Registry == options.registry && paths.UserStateRoot == options.stateRoot &&
+		paths.HostProfile == options.hostProfile && paths.AuthorityDir == options.authorityDir {
+		services.CheckTeam = func(ctx context.Context) error {
+			return errors.Join(check(ctx), paths.check(ctx, options.packageRoot, authority, ""))
+		}
+	}
 	config := portalweb.Config{CheckSnajpagentColdAdmission: cold, Workspace: options.workspace, WorkspaceName: options.workspaceName,
 		UserStateRoot: options.stateRoot, PackageRoot: options.packageRoot, AuthorityDir: options.authorityDir,
 		TransitionLock: options.transitionLock, SnajpagentNew: services}
@@ -250,7 +261,7 @@ func (s *snajpagentArchiveCommandScope) close() {
 	s.runtime.Close()
 }
 
-func (s *snajpagentArchiveCommandScope) preflight(drain *sessionlifecycle.StopTarget) (portalweb.SnajpagentArchiveSample, error) {
+func (s *snajpagentArchiveCommandScope) preflight(drain *portalweb.SnajpagentArchiveSample) (portalweb.SnajpagentArchiveSample, error) {
 	sample, err := portalweb.PreflightSnajpagentArchive(s.ctx, s.preflightOptions(drain))
 	if err != nil || s.check(s.ctx) != nil {
 		return portalweb.SnajpagentArchiveSample{}, errSnajpagentArchive
@@ -258,20 +269,31 @@ func (s *snajpagentArchiveCommandScope) preflight(drain *sessionlifecycle.StopTa
 	return sample, nil
 }
 
+func (s *snajpagentArchiveCommandScope) quiesceCommunication(sample portalweb.SnajpagentArchiveSample) error {
+	options := s.preflightOptions(nil)
+	options.CommunicationExpected = &sample
+	current, err := portalweb.PreflightSnajpagentArchive(s.ctx, options)
+	if err != nil || current != sample || s.check(s.ctx) != nil {
+		return errSnajpagentArchive
+	}
+	return nil
+}
+
 func (s *snajpagentArchiveCommandScope) recoverDrain(sample portalweb.SnajpagentArchiveSample) error {
-	err := portalweb.RecoverSnajpagentArchiveDrain(s.ctx, s.preflightOptions(&sample.Target), sample)
+	err := portalweb.RecoverSnajpagentArchiveDrain(s.ctx, s.preflightOptions(&sample), sample)
 	if err != nil || s.check(s.ctx) != nil {
 		return errSnajpagentArchive
 	}
 	return nil
 }
 
-func (s *snajpagentArchiveCommandScope) preflightOptions(drain *sessionlifecycle.StopTarget) portalweb.SnajpagentArchivePreflightOptions {
+func (s *snajpagentArchiveCommandScope) preflightOptions(drain *portalweb.SnajpagentArchiveSample) portalweb.SnajpagentArchivePreflightOptions {
 	return portalweb.SnajpagentArchivePreflightOptions{
 		Config: s.config, Slug: s.options.slug, OperationID: s.options.operation,
 		Transition: s.transition, Creation: s.creation, Runtime: s.runtime,
-		GatewayProvider: s.gateway, DrainTarget: drain, Check: s.check,
+		GatewayProvider: s.gateway, DrainSample: drain, Check: s.check,
 		Operation: s.options.kind, ArchivedFrom: s.options.archivedFrom,
+		InProgressFinalizedAt: s.archiveFinalizedAt,
 	}
 }
 
