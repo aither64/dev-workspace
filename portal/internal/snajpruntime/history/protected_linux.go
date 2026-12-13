@@ -37,6 +37,7 @@ type ProtectedAdmission struct {
 	PolicyRevision  string
 	InitialSequence uint64
 	InitialID       string
+	Continuity      *ProtectedContinuity
 }
 
 // ForkProtectedAdmission identifies one child source without fabricating an
@@ -57,6 +58,7 @@ type StoppedProtectedAdmission struct {
 	InitialSequence uint64
 	InitialID       string
 	Turns           bool
+	Continuity      *ProtectedContinuity
 }
 
 // StoppedProtectedReader owns one pin. Close after the bounded read and any
@@ -82,14 +84,18 @@ func (p *HelperPool) OpenStoppedProtectedReader(ctx context.Context, admission S
 		source: admission.Journal.JournalSnapshot, stoppedLock: admission.Journal.Lock, stoppedIdentity: admission.Identity,
 		initial: protectedInitial{admission.InitialSequence, admission.InitialID}, paging: true, turns: admission.Turns,
 	}
+	if err := scope.bindContinuity(admission.Continuity); err != nil {
+		return nil, err
+	}
 	source, err := p.protectedSource(admission.Conversation, admission.PolicyRevision, scope)
 	if err != nil {
 		return nil, err
 	}
+	source.continuity = admission.Continuity
 	protected := &ProtectedSource{source: source}
 	reader, err := NewReader(View{
 		Identity: admission.Identity, Conversation: admission.Conversation, Watermark: scope.watermark(), Status: "idle",
-	}, protected, key)
+	}, protected, admission.Continuity.CursorKey(key))
 	if err != nil {
 		return nil, ErrSourceLost
 	}
@@ -168,15 +174,17 @@ type protectedInitial struct {
 }
 
 type protectedScope struct {
-	source          ownerlaunch.JournalSnapshot
-	stoppedLock     ownerlaunch.JournalFileID
-	stoppedIdentity backend.Identity
-	initial         protectedInitial
-	direct          uint64
-	paging          bool
-	turns           bool
-	snapshot        uint8
-	fork            protectedFork
+	source           ownerlaunch.JournalSnapshot
+	stoppedLock      ownerlaunch.JournalFileID
+	stoppedIdentity  backend.Identity
+	initial          protectedInitial
+	direct           uint64
+	paging           bool
+	turns            bool
+	snapshot         uint8
+	fork             protectedFork
+	sealed           Watermark
+	continuityDigest [32]byte
 }
 
 type protectedFork struct {
@@ -295,6 +303,9 @@ func (p *HelperPool) openProtectedSource(admission ProtectedAdmission, scope pro
 	if scope.fork == (protectedFork{}) {
 		scope.initial = protectedInitial{admission.InitialSequence, admission.InitialID}
 	}
+	if err := scope.bindContinuity(admission.Continuity); err != nil {
+		return nil, err
+	}
 	source, err := p.protectedSource(admission.Conversation, admission.PolicyRevision, scope)
 	if err != nil {
 		return nil, err
@@ -302,6 +313,7 @@ func (p *HelperPool) openProtectedSource(admission ProtectedAdmission, scope pro
 	if scope.paging {
 		source.checkPagingPin = admission.Pin.Recheck
 	}
+	source.continuity = admission.Continuity
 	return &ProtectedSource{source: source, pin: admission.Pin}, nil
 }
 
@@ -795,6 +807,7 @@ func readProtectedFile(raw json.RawMessage, actual *protectedFileID) bool {
 
 type protectedPagingRequest struct {
 	Watermark helperWatermark
+	Sealed    helperWatermark
 	Instance  string
 	Initial   protectedInitial
 	Fork      protectedFork
@@ -804,10 +817,16 @@ type protectedPagingRequest struct {
 	Before    uint64
 	Turns     uint8
 	Final     uint8
+
+	// This proof is held by Go admission and never serialized to the helper.
+	continuity *ProtectedContinuity
 }
 
 func (req protectedPagingRequest) MarshalJSON() ([]byte, error) {
 	if req.Fork != (protectedFork{}) {
+		if req.Sealed != (helperWatermark{}) {
+			return nil, ErrSourceLost
+		}
 		return json.Marshal(struct {
 			Watermark helperWatermark `json:"watermark"`
 			Instance  string          `json:"instance"`
@@ -820,8 +839,13 @@ func (req protectedPagingRequest) MarshalJSON() ([]byte, error) {
 			Final     uint8           `json:"final,omitempty"`
 		}{req.Watermark, req.Instance, req.Fork, req.Directory, req.Journal, req.Through, req.Before, req.Turns, req.Final})
 	}
+	var sealed *helperWatermark
+	if req.Sealed != (helperWatermark{}) {
+		sealed = &req.Sealed
+	}
 	return json.Marshal(struct {
 		Watermark helperWatermark  `json:"watermark"`
+		Sealed    *helperWatermark `json:"sealed,omitempty"`
 		Instance  string           `json:"instance"`
 		Initial   protectedInitial `json:"initial"`
 		Directory protectedFileID  `json:"directory"`
@@ -830,11 +854,11 @@ func (req protectedPagingRequest) MarshalJSON() ([]byte, error) {
 		Before    uint64           `json:"before"`
 		Turns     uint8            `json:"turns,omitempty"`
 		Final     uint8            `json:"final,omitempty"`
-	}{req.Watermark, req.Instance, req.Initial, req.Directory, req.Journal, req.Through, req.Before, req.Turns, req.Final})
+	}{req.Watermark, sealed, req.Instance, req.Initial, req.Directory, req.Journal, req.Through, req.Before, req.Turns, req.Final})
 }
 
 func (req *protectedPagingRequest) UnmarshalJSON(body []byte) error {
-	fields := readProtectedObject(body, 9)
+	fields := readProtectedObject(body, 10)
 	*req = protectedPagingRequest{}
 	fieldCount := 7
 	if fields["turns"] != nil {
@@ -849,6 +873,9 @@ func (req *protectedPagingRequest) UnmarshalJSON(body []byte) error {
 			return ErrSourceLost
 		}
 	}
+	if fields["sealed"] != nil {
+		fieldCount++
+	}
 	if len(fields) != fieldCount {
 		return ErrSourceLost
 	}
@@ -862,13 +889,21 @@ func (req *protectedPagingRequest) UnmarshalJSON(body []byte) error {
 		return ErrSourceLost
 	}
 	req.Watermark = helperWatermark(bound)
+	if fields["sealed"] != nil {
+		seal, ok := readHelperWatermark(fields["sealed"])
+		if !ok || fields["fork"] != nil || !sameOrLaterBound(bound, seal) {
+			return ErrSourceLost
+		}
+		req.Sealed = helperWatermark(seal)
+	}
 	if fields["fork"] != nil && fields["initial"] == nil {
 		if !readProtectedFork(fields["fork"], &req.Fork) {
 			return ErrSourceLost
 		}
 		return nil
 	}
-	if fields["initial"] != nil && fields["fork"] == nil && !decodeProtectedInitial(fields["initial"], &req.Initial) {
+	if fields["initial"] != nil && fields["fork"] == nil && (!decodeProtectedInitial(fields["initial"], &req.Initial) ||
+		req.Sealed != (helperWatermark{}) && Watermark(req.Sealed).Sequence <= req.Initial.Sequence) {
 		return ErrSourceLost
 	}
 	if fields["initial"] != nil && fields["fork"] == nil {
@@ -911,6 +946,7 @@ func (source *helperSource) readProtectedPagingMode(ctx context.Context, page Pa
 	}
 	req := protectedPagingRequest{
 		Watermark: helperWatermark(current), Instance: scope.source.Owner.InstanceID, Initial: scope.initial,
+		Sealed: helperWatermark(scope.sealed), continuity: source.continuity,
 		Fork:      scope.fork,
 		Directory: protectedIdentity(scope.source.Directory), Journal: protectedIdentity(scope.source.Journal),
 		Through: frozen.Sequence,
@@ -943,6 +979,8 @@ func (source *helperSource) readProtectedPagingMode(ctx context.Context, page Pa
 		limit := helperRequestBytes
 		if req.Fork != (protectedFork{}) {
 			limit = forkRequestBytes
+		} else if req.Sealed != (helperWatermark{}) {
+			limit = sealedRequestBytes
 		}
 		fields, err := slot.child.exchangeProtectedLimit(req, limit)
 		if err != nil {
@@ -972,6 +1010,10 @@ func (state *protectedPagingState) accept(fields helperFields, ref agentbackend.
 		return result, protectedRefusal(fields, kind)
 	}
 	if !fields.read("session", &session) || session != ref.NativeID || !echoesProtectedPaging(fields["request"], req) {
+		return result, ErrSourceLost
+	}
+	if req.continuity == nil && req.Sealed != (helperWatermark{}) || req.continuity != nil &&
+		req.Sealed != helperWatermark(snapshotWatermark(req.continuity.seal().JournalSnapshot)) {
 		return result, ErrSourceLost
 	}
 	current := Watermark(req.Watermark)
@@ -1025,6 +1067,7 @@ func (state *protectedPagingState) accept(fields helperFields, ref agentbackend.
 
 func echoesProtectedPaging(raw json.RawMessage, want protectedPagingRequest) bool {
 	var got protectedPagingRequest
+	want.continuity = nil
 	return json.Unmarshal(raw, &got) == nil && got == want
 }
 
@@ -1076,8 +1119,10 @@ func decodeProtectedPairs(fields helperFields, bound Watermark, req protectedPag
 			req.Fork != (protectedFork{}) && input.Sequence <= 2 {
 			return nil, 0, ErrSourceLost
 		}
-		proof, ok := readProtectedProof(proofFields, bound, req.Instance, input.Sequence)
-		if !ok || (havePrevious && (input.Sequence <= previous.receipt.Sequence+1 || proof.terminal.End <= previous.receipt.End)) ||
+		producer := req.producer(input.Sequence)
+		proof, ok := readProtectedProof(proofFields, bound, producer.instance, input.Sequence)
+		if !ok || !producer.covers(proof.terminal, proof.receipt, proof.receipt.Sequence+1) ||
+			(havePrevious && (input.Sequence <= previous.receipt.Sequence+1 || proof.terminal.End <= previous.receipt.End)) ||
 			(req.Before != 0 && req.Before <= proof.receipt.Sequence+1) ||
 			turns[proof.turn] || responses[proof.response] || submits[input.ID] ||
 			inherited[proof.turn] || inherited[proof.response] || inherited[input.ID] ||

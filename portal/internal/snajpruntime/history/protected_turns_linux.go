@@ -80,8 +80,10 @@ func (d *protectedTurnDecoder) pair(fields helperFields) bool {
 	if !ok || len(fields) != 7 || len(d.rows) < 2 || !d.validOrigin(input.Sequence, input.ID, "direct") {
 		return false
 	}
-	proof, ok := readProtectedProof(fields, d.bound, d.request.Instance, input.Sequence)
-	if !ok || d.replies[proof.response] || d.inherited(proof.response) ||
+	producer := d.request.producer(input.Sequence)
+	proof, ok := readProtectedProof(fields, d.bound, producer.instance, input.Sequence)
+	if !ok || !producer.covers(proof.terminal, proof.receipt, proof.receipt.Sequence+1) ||
+		d.replies[proof.response] || d.inherited(proof.response) ||
 		!d.bindTurn(proof.turn, input.ID) || !proof.bindRows(d.rows[:2], input.Sequence) ||
 		!d.advance(input.Sequence, proof.receipt.Sequence+1, proof.terminal.End, proof.receipt.End) {
 		return false
@@ -100,7 +102,7 @@ func (d *protectedTurnDecoder) turn(fields helperFields) bool {
 	close, closeOK := readHelperWatermark(fields["close"])
 	receipt, receiptOK := readHelperWatermark(fields["receipt"])
 	if !fields.read("v", &version) || version != 4 ||
-		!fields.read("instance", &instance) || instance != d.request.Instance ||
+		!fields.read("instance", &instance) ||
 		!fields.read("policy", &policy) || policy != protectedPolicy ||
 		!fields.read("turn", &turn) || !lowerHex(turn, 32) ||
 		!fields.read("kind", &kind) || !fields.read("outcome", &outcome) ||
@@ -108,6 +110,10 @@ func (d *protectedTurnDecoder) turn(fields helperFields) bool {
 		!closeOK || !receiptOK || close.Sequence <= start || close.End < binaryHeaderBytes ||
 		receipt.Sequence <= close.Sequence || receipt.Sequence-close.Sequence != 1 ||
 		receipt.End <= close.End || !sameOrLaterBound(d.bound, receipt) {
+		return false
+	}
+	producer := d.request.producer(start)
+	if instance != producer.instance || !producer.covers(close, receipt, receipt.Sequence) {
 		return false
 	}
 	var input protectedInitial

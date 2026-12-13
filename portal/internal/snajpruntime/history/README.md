@@ -42,6 +42,26 @@ exchange closes its pipes and reaps the child before returning. The process
 slot stays held until the operating system reports the child exited. The
 reverse projection contains committed terminal items.
 
+## Protected pages after Revive
+
+The lifecycle caller authenticates the original input, current writer and
+ordered predecessor seals on the same files before admitting a read. Pass
+the predecessor seals to `NewProtectedContinuity` for live and stopped
+pages. The final stopped seal stays in the stopped admission. Only the
+immediate predecessor's watermark is sent as `sealed`. The helper must echo
+it on every page and progress reply and verify it against the journal.
+
+Each pair or turn must fit the interval of its actual issuer. The incoming
+cut is exclusive and the outgoing cut is inclusive. Equal cuts leave the
+intervening writer with no rows. The issuer check includes the full group
+through close and receipt, including empty and interrupted groups. The
+normal single-writer and inherited Fork paths keep their existing requests.
+
+The ordered sealed prefix participates in helper and cursor identity. Each
+admitted read copies and hashes its predecessor seals once. Each group uses
+a binary search over those seals. The exchange performs no archive lookups
+per group, and retains the same page, process and deadline limits.
+
 ## Private live preview fixture
 
 `ForwardFixture` opens a separate forward lane for an authorized live fixture.

@@ -31,6 +31,185 @@ func pagingTestBound(seq uint64) Watermark {
 	return Watermark{Sequence: seq, End: 64*1024*1024 + seq*100, SHA256: fmt.Sprintf("%064x", seq)}
 }
 
+const (
+	firstProtectedFixtureInstance  = "55555555555555555555555555555555"
+	secondProtectedFixtureInstance = "66666666666666666666666666666666"
+)
+
+func pagingFixtureSeals(snapshot ownerlaunch.StoppedJournalSnapshot, second uint64) []ownerlaunch.StoppedJournalSnapshot {
+	seals := []ownerlaunch.StoppedJournalSnapshot{snapshot, snapshot}
+	for i, seq := range []uint64{11, second} {
+		bound := pagingTestBound(seq)
+		seal := &seals[i]
+		seal.Sequence, seal.End, seal.SHA256 = bound.Sequence, bound.End, bound.SHA256
+	}
+	seals[0].Owner.InstanceID = firstProtectedFixtureInstance
+	seals[1].Owner.InstanceID = secondProtectedFixtureInstance
+	return seals
+}
+
+func TestProtectedPagingAcrossRepeatedWriters(t *testing.T) {
+	for _, scenario := range []string{"live", "stopped", "unchanged-writer"} {
+		t.Run(scenario, func(t *testing.T) {
+			pool := NewHelperPool()
+			t.Cleanup(pool.Close)
+			var reader *Reader
+			var admission HelperAdmission
+			if scenario == "live" {
+				admission = fakeAdmission(t, "paging-continuity")
+				scope := fakeProtectedScope(admission)
+				bound := pagingTestBound(40)
+				scope.paging = true
+				scope.source.Sequence, scope.source.End, scope.source.SHA256 = bound.Sequence, bound.End, bound.SHA256
+				seals := pagingFixtureSeals(ownerlaunch.StoppedJournalSnapshot{JournalSnapshot: scope.source,
+					Lock: ownerlaunch.JournalFileID{Device: 1, Inode: 5}}, 21)
+				continuity, err := NewProtectedContinuity(seals)
+				if err != nil || scope.bindContinuity(continuity) != nil {
+					t.Fatalf("live continuity was not admitted: %v", err)
+				}
+				source, err := pool.protectedSource(admission.Conversation, "policy-1", scope)
+				if err != nil {
+					t.Fatal(err)
+				}
+				source.continuity = continuity
+				source.checkPagingPin = func(ctx context.Context) error { return ctx.Err() }
+				view := testView()
+				view.Conversation, view.Watermark = admission.Conversation, bound
+				reader, err = NewReader(view, &ProtectedSource{source: source}, continuity.CursorKey(testCursorKey))
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				name, second := "continuity", uint64(21)
+				if scenario == "unchanged-writer" {
+					name, second = scenario, 11
+				}
+				fixture, stopped, check := stoppedPagingFixture(t, name)
+				admission = fixture
+				continuity, err := NewProtectedContinuity(pagingFixtureSeals(stopped.Journal, second))
+				if err != nil {
+					t.Fatal(err)
+				}
+				original := stopped
+				stopped.Continuity = continuity
+				opened, err := pool.OpenStoppedProtectedReader(t.Context(), stopped, testCursorKey,
+					func(ctx context.Context, supplied StoppedProtectedAdmission) error {
+						if supplied != stopped {
+							return ErrSourceLost
+						}
+						return check(ctx, original)
+					})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(opened.Close)
+				reader = opened.Reader
+			}
+			ctx, id := t.Context(), reader.view.Identity
+			newest, err := reader.ReadPage(ctx, id, "")
+			if err != nil || newest.OlderCursor == nil || len(newest.Entries) != 2 || newest.Entries[1].Text != "[masked assistant]" {
+				t.Fatalf("newest masked page = %+v, %v", newest, err)
+			}
+			for range 2 {
+				older, err := reader.ReadPage(ctx, id, *newest.OlderCursor)
+				if err != nil || older.HasOlder || len(older.Entries) != 4 || older.Entries[0].Text != "[masked user]" {
+					t.Fatalf("older masked page = %+v, %v", older, err)
+				}
+			}
+			if log := traffic(t, admission); strings.Count(log, "protected-start") != 1 || strings.Count(log, "paging-read") != 3 {
+				t.Fatalf("unbounded or restarted page exchange: %q", log)
+			}
+		})
+	}
+}
+
+func TestProtectedPagingRefusesWrongIssuerOrCrossedSeal(t *testing.T) {
+	ref := testView().Conversation
+	bound := pagingTestBound(40)
+	seals := pagingFixtureSeals(ownerlaunch.StoppedJournalSnapshot{JournalSnapshot: ownerlaunch.JournalSnapshot{
+		Owner: ownerlaunch.Owner{SessionID: ref.NativeID, InstanceID: protectedInstance},
+	}, Lock: ownerlaunch.JournalFileID{Inode: 9}}, 21)
+	for _, cut := range []struct {
+		name   string
+		modify func(map[string]any, []map[string]any)
+	}{
+		{"normal", nil},
+		{"wrong older issuer", func(_ map[string]any, p []map[string]any) { p[0]["instance"] = secondProtectedFixtureInstance }},
+		{"wrong current issuer", func(_ map[string]any, p []map[string]any) { p[2]["instance"] = secondProtectedFixtureInstance }},
+		{"close crosses seal", func(_ map[string]any, p []map[string]any) {
+			p[1]["terminal"], p[1]["receipt"] = helperWatermark(pagingTestBound(20)), helperWatermark(pagingTestBound(21))
+		}},
+		{"missing seal echo", func(page map[string]any, _ []map[string]any) {
+			echo := page["request"].(protectedPagingRequest)
+			echo.Sealed = helperWatermark{}
+			page["request"] = echo
+		}},
+	} {
+		t.Run(cut.name, func(t *testing.T) {
+			continuity, err := NewProtectedContinuity(seals)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := protectedPagingRequest{Watermark: helperWatermark(bound), Instance: protectedInstance,
+				Initial: protectedInitial{Sequence: 2, ID: protectedInitialID}, Through: 40,
+				Sealed: helperWatermark(pagingTestBound(21)), continuity: continuity,
+				Directory: protectedFileID{"1", "2"}, Journal: protectedFileID{"1", "3"},
+			}
+			page, proofs, _ := pagingTestPage(ref.NativeID, req, 2, 12, 24)
+			proofs[0]["instance"], proofs[1]["instance"] = firstProtectedFixtureInstance, secondProtectedFixtureInstance
+			if cut.modify != nil {
+				cut.modify(page, proofs)
+			}
+			result, err := new(protectedPagingState).accept(protectedTestFields(t, page), ref, req, bound)
+			if cut.modify == nil && (err != nil || len(result.page.Rows) != 6) ||
+				cut.modify != nil && (!errors.Is(err, ErrSourceLost) || len(result.page.Rows) != 0) {
+				t.Fatalf("continuity result = %+v, %v", result, err)
+			}
+		})
+	}
+}
+
+func TestProtectedContinuationCacheIdentity(t *testing.T) {
+	admission := fakeAdmission(t, "paging-continuity")
+	scope := fakeProtectedScope(admission)
+	bound := pagingTestBound(40)
+	scope.paging = true
+	scope.source.Sequence, scope.source.End, scope.source.SHA256 = bound.Sequence, bound.End, bound.SHA256
+	seals := pagingFixtureSeals(ownerlaunch.StoppedJournalSnapshot{JournalSnapshot: scope.source,
+		Lock: ownerlaunch.JournalFileID{Device: 1, Inode: 5}}, 21)
+	first, err := NewProtectedContinuity(seals)
+	if err != nil {
+		t.Fatal(err)
+	}
+	same, err := NewProtectedContinuity(seals)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seals[0].Owner.InstanceID = strings.Repeat("d", 32)
+	changed, err := NewProtectedContinuity(seals)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := NewHelperPool()
+	defer pool.Close()
+	key := func(c *ProtectedContinuity) helperKey {
+		t.Helper()
+		boundScope := scope
+		if err := boundScope.bindContinuity(c); err != nil {
+			t.Fatal(err)
+		}
+		source, err := pool.protectedSource(admission.Conversation, "policy-1", boundScope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return source.key
+	}
+	if key(first) != key(same) || key(first) == key(changed) || key(first).protected.sealed != key(changed).protected.sealed ||
+		first.CursorKey(testCursorKey) != same.CursorKey(testCursorKey) || first.CursorKey(testCursorKey) == changed.CursorKey(testCursorKey) {
+		t.Fatal("an earlier issuer change did not invalidate both cache identities")
+	}
+}
+
 func pagingTestSource(t *testing.T, pool *HelperPool, admission HelperAdmission, bound Watermark) *helperSource {
 	t.Helper()
 	scope := fakeProtectedScope(admission)
@@ -1084,6 +1263,24 @@ func fakeProtectedPager(scanner *bufio.Scanner, out *json.Encoder, log *os.File,
 		reads++
 		var reply map[string]any
 		switch scenario {
+		case "paging-continuity", "paging-unchanged-writer":
+			sealSeq := uint64(21)
+			if scenario == "paging-unchanged-writer" {
+				sealSeq = 11
+			}
+			if req.Sealed != helperWatermark(pagingTestBound(sealSeq)) {
+				fmt.Fprintln(log, "invalid-seal")
+				return 2
+			}
+			page, proofs, _ := pagingTestPage(session, req, 22)
+			if req.Before != 0 {
+				page, proofs, _ = pagingTestPage(session, req, 2, 12)
+				proofs[0]["instance"] = firstProtectedFixtureInstance
+				if scenario == "paging-continuity" {
+					proofs[1]["instance"] = secondProtectedFixtureInstance
+				}
+			}
+			reply = page
 		case "paging-old":
 			reply = map[string]any{"type": "protected_direct_page", "rows": []string{}}
 		case "paging-stalled":

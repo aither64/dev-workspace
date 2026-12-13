@@ -110,6 +110,7 @@ type helperSource struct {
 	key            helperKey
 	startup        []byte
 	pagingBound    Watermark
+	continuity     *ProtectedContinuity
 	checkPagingPin func(context.Context) error
 	admissionOrder uint64
 	slot           *helperSlot // protected by pool.mu, pinned once used

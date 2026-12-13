@@ -5,6 +5,8 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 )
 
 func TestProtectedTurnsScopedPage(t *testing.T) {
@@ -33,6 +35,7 @@ func TestProtectedTurnsScopedPage(t *testing.T) {
 		"normal without final", "before includes receipt", "wrong end", "missing groups",
 		"final answer", "final answer absent", "final answer missing", "final answer older group",
 		"final answer wrong response", "final answer not negotiated", "final answer on Older", "final answer lossy",
+		"repeated final answer", "repeated empty", "repeated wrong issuer", "repeated crossing",
 	} {
 		t.Run(name, func(t *testing.T) {
 			bound := Watermark{Sequence: 24, End: 1240, SHA256: digest}
@@ -51,13 +54,40 @@ func TestProtectedTurnsScopedPage(t *testing.T) {
 			reply := map[string]any{"type": "protected_turns_page", "session": f.NativeID, "request": req,
 				"page_watermark": watermark(24), "proofs": []map[string]any{first, last}, "rows": rows, "next_before": 0, "more": false}
 			items := last["items"].([]map[string]any)
-			if strings.HasPrefix(name, "final answer") {
+			if strings.HasPrefix(name, "final answer") || name == "repeated final answer" {
 				req.Final = 1
 				reply["request"] = req
 				reply["final"] = map[string]any{"turn": last["turn"], "response": final,
 					"item": strings.Repeat("3", 32), "id": final + "/0"}
 			}
+			if strings.HasPrefix(name, "repeated") {
+				sealedSequence := uint64(11)
+				if name == "repeated crossing" {
+					sealedSequence = 20
+					last["instance"] = secondProtectedFixtureInstance
+				}
+				journal := ownerlaunch.JournalSnapshot{
+					Owner:    ownerlaunch.Owner{SessionID: f.NativeID, InstanceID: firstProtectedFixtureInstance},
+					Sequence: 11, End: 1110, SHA256: digest,
+				}
+				firstSeal := ownerlaunch.StoppedJournalSnapshot{JournalSnapshot: journal, Lock: ownerlaunch.JournalFileID{Inode: 5}}
+				secondSeal := firstSeal
+				secondSeal.Owner.InstanceID = secondProtectedFixtureInstance
+				secondSeal.Sequence, secondSeal.End = sealedSequence, 1000+sealedSequence*10
+				var err error
+				req.continuity, err = NewProtectedContinuity([]ownerlaunch.StoppedJournalSnapshot{firstSeal, secondSeal})
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Sealed = helperWatermark(snapshotWatermark(secondSeal.JournalSnapshot))
+				reply["request"], first["instance"] = req, firstProtectedFixtureInstance
+			}
 			switch name {
+			case "repeated empty":
+				last["outcome"], last["kind"], last["items"] = "turn_interrupted", "goal", []map[string]any{}
+				reply["rows"] = rows[:2]
+			case "repeated wrong issuer":
+				last["instance"] = secondProtectedFixtureInstance
 			case "final answer absent":
 				reply["final"] = nil
 			case "final answer missing":
@@ -132,11 +162,15 @@ func TestProtectedTurnsScopedPage(t *testing.T) {
 			}
 			result, err := new(protectedPagingState).accept(readProtectedObject(wire, 11), f, req, bound)
 			switch name {
-			case "final answer":
+			case "final answer", "repeated final answer":
 				if err != nil || result.page.final == nil || result.page.final.Text != "final answer" ||
 					result.page.final.TurnID != last["turn"] || result.page.final.ResponseID != final ||
 					result.page.final.ItemID != strings.Repeat("3", 32) || result.page.final.RowID != final+"/0" {
 					t.Fatalf("final-answer offer = %+v, %v", result.page.final, err)
+				}
+			case "repeated empty":
+				if err != nil || len(result.page.Rows) != 2 || result.page.More {
+					t.Fatalf("empty successor group changed the earlier rows: %+v, %v", result.page, err)
 				}
 			case "final answer absent":
 				if err != nil || result.page.final != nil {
