@@ -216,7 +216,10 @@ The operation receipt binds the resolved original worker, scope, inheritance and
 requested/source settings. Retrying an accepted UUID retains that exact intent.
 It cannot select a replacement worker at the same address.
 
-Terminal clients restore automatically. A terminal restoration failure leaves
+After a lead switch the host resumes an attached terminal on the new thread.
+A detached terminal stays at its shell so the browser can accept the next
+message. Use `dev-session attach SLUG --as-is` to resume terminal work.
+A terminal restoration failure leaves
 the selected provider in place and reports that `dev-session sync SLUG --as-is`
 is needed. The portal separately rejoins its event and activity subscriptions.
 That durable notification survives another provider request or portal restart.

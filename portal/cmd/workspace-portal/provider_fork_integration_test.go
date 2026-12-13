@@ -50,6 +50,22 @@ func TestManagedProviderForkPortalIntegration(t *testing.T) {
 	f.cli("start", target, "--as-is", "--no-attach", "--team", "solo", "--model", "gpt-5.5", "--effort", "low", "--provider", "openai", "--goal-file", f.goal("PORTAL_ROOT_SEED"))
 	f.cli("team", "add", target, "implementer", "--as-is", "--model", "gpt-5.5", "--effort", "low")
 	f.cli("start", control, "--as-is", "--no-attach", "--team", "solo", "--model", "gpt-5.5", "--effort", "low", "--provider", "openai", "--goal-file", f.goal("PORTAL_CONTROL_SEED"))
+	// Exercise automatic terminal restoration with a real attached client.
+	// Detached sessions retain the paused shell for browser activation.
+	client := exec.CommandContext(f.smoke.context(), "/run/current-system/sw/bin/tmux", "-S", f.tmux, "-C", "attach-session", "-t", target)
+	stdin, err := client.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = stdin.Close()
+		if err := client.Wait(); err != nil {
+			t.Errorf("attached terminal client: %v", err)
+		}
+	}()
 	root := f.summary(target).Codex.ThreadID
 	controlRoot := f.summary(control).Codex.ThreadID
 	store, err := teamruntime.NewStore(f.state, f.workspace)

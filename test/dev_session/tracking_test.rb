@@ -57,7 +57,9 @@ class DevSessionTest < Minitest::Test
         pending_commands.empty? ? current_command : pending_commands.shift
       end
       status=Struct.new(:exitstatus).new(0)
-      tmux.define_singleton_method(:capture) { |*_args| [JSON.generate(start_command)+"\n",'',status] }
+      tmux.define_singleton_method(:capture) do |*args|
+        [args.last == '#{session_attached}' ? "1\n" : JSON.generate(start_command)+"\n", '', status]
+      end
       tmux.define_singleton_method(:run) do |*args|
         calls << args
         selected.codex_thread_id=args.last if args.first=='set-option'
@@ -254,6 +256,16 @@ class DevSessionTest < Minitest::Test
       expected = runner.send(:native_client_arguments, slug, model: 'retained-model', effort: 'high',
         provider_arguments: arguments).map(&:shellescape).join(' ')
       expected += " --remote #{("unix://" + native_socket).shellescape} resume #{child.shellescape}"
+      2.times do
+        runner.send(:project_provider_terminal!, slug, binding, root, arguments, 'retained-model', 'high')
+        assert_equal child, tmux.session_by_id(selected.id).codex_thread_id
+        assert_equal paused_pid, tmux.capture('display-message', '-p', '-t', pane, '#{pane_pid}').first.strip
+        assert_equal File.basename(shell), tmux.pane_current_command(pane)
+        refute File.exist?(started), 'detached projection started a client and blocked portal input'
+      end
+      # A newly attached user still needs the exact provider command.
+      client = IO.popen(tmux.argv('-C', 'attach-session', '-t', target), 'r+')
+      Timeout.timeout(5) { client.gets until tmux.capture('display-message', '-p', '-t', pane, '#{session_attached}').first == "1\n" }
       runner.send(:project_provider_terminal!, slug, binding, root, arguments, 'retained-model', 'high')
       actual = tmux.session_by_id(selected.id)
       assert actual, 'final session exists'
@@ -278,6 +290,7 @@ class DevSessionTest < Minitest::Test
       assert_equal 'terminal projection owner changed', error.message
       assert_equal pane_process, tmux.capture('display-message', '-p', '-t', pane, '#{pane_pid}').first.strip
     ensure
+      client&.close
       tmux&.capture('kill-server', allow_failure: true)
     end
   end

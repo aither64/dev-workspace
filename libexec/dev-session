@@ -4507,6 +4507,23 @@ module DevSession
       unless native_client_process_names.include?(current) || native_client_shell?(current)
         raise Error,'terminal projection pane is running an unrelated command'
       end
+      # A manual switch revokes the old lead's execution grant. Starting
+      # a detached client here would block the browser's first explicit input.
+      attached, = @tmux.capture('display-message', '-p', '-t', selected.codex_pane_id, '#{session_attached}')
+      raise Error, 'cannot verify terminal attachment' unless attached.match?(/\A[0-9]+\n\z/)
+      if attached.to_i.zero? && native_client_shell?(current)
+        unless selected.codex_thread_id == child
+          @tmux.run('set-option', '-t', Tmux.session_target(selected.id), SESSION_CODEX_THREAD, child)
+        end
+        actual = @tmux.session_by_id(selected.id)
+        expected = selected.dup
+        expected.codex_thread_id = child
+        unless actual == expected && @tmux.pane_session_id(actual.codex_pane_id) == actual.id &&
+            native_client_shell?(@tmux.pane_current_command(actual.codex_pane_id))
+          raise Error, 'detached terminal binding requires synchronization'
+        end
+        return actual
+      end
       # Replace only the owned CLI pane. This neither cancels nor unloads a
       # native thread, and never sends input or a continuation to either ID.
       @tmux.run('respawn-pane','-k','-t',selected.codex_pane_id,'-c',work_dir(slug),@shell_command)
