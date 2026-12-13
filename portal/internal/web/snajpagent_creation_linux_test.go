@@ -81,6 +81,24 @@ func snajpagentCompositionFixture(t *testing.T) (*Server, snajpagentPreparedNew,
 	return s, prepared, receipt, spec
 }
 
+func snajpagentTextCompositionFixture(t *testing.T) (*Server, snajpagentPreparedNew, snajpagentCreationReceipt, sessionlaunch.Spec) {
+	t.Helper()
+	s, prepared, receipt, spec := snajpagentCompositionFixture(t)
+	input := &receipt.Request.InitialInput
+	input.AttachmentIDs = []string{}
+	prepared.Wire = input.Text
+	input.WireSHA256 = planDigest(prepared.Wire)
+	input.PayloadDigest = input.digest()
+	preparation := &prepared.Preparation
+	preparation.Snapshot.Input.Attachments = []string{}
+	preparation.Snapshot.Input.UploadScope = ""
+	preparation.Snapshot.Goal = prepared.Wire
+	preparation.InputDigest = versionedPreparationDigest(preparation.Snapshot.Input, preparation.InputVersion)
+	preparation.SnapshotDigest = preparationDigest(preparation.Snapshot)
+	receipt.Request.PreparationDigest = preparation.SnapshotDigest
+	return s, prepared, receipt, spec
+}
+
 func TestSnajpagentCandidateAcceptanceAndColdLoad(t *testing.T) {
 	ctx := context.Background()
 	s, prepared, receipt, _ := snajpagentCompositionFixture(t)

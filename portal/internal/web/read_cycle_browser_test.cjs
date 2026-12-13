@@ -138,6 +138,7 @@ function lifecycleDetails(pendingLifecycle = "", protectedSession = false) {
     toggleAttribute(name,value){this[name]=value;},querySelector:()=>null});
   for(const id of ["lifecycle-operation-status","lifecycle-operation-title","lifecycle-operation-detail",
     "lifecycle-operation-retry","archive-preparation-cancel","archive-session-open","revive-session-open"]) elements.set(id,node());
+  if (!protectedSession) elements.set("session-files",node());
   const dialog=node(), form=node(), submit=node();
   dialog.open=false;dialog.showModal=()=>{dialog.open=true;};dialog.close=()=>{dialog.open=false;};
   dialog.querySelector=selector=>selector==="form"?form:dialog.summary;

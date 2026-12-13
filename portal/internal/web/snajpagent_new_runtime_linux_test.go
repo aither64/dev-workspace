@@ -66,7 +66,7 @@ func TestSnajpagentNewRuntimeProvisionsWorkerRequests(t *testing.T) {
 }
 
 func TestSnajpagentNewRuntimeContinuesExactAcceptedInput(t *testing.T) {
-	s, prepared, receipt, _ := snajpagentCompositionFixture(t)
+	s, prepared, receipt, _ := snajpagentTextCompositionFixture(t)
 	ctx := t.Context()
 	peer := newSnajpagentCompositionPeer()
 	provider := providerconfig.Config{
@@ -224,7 +224,7 @@ func TestSnajpagentNewRuntimeContinuesExactAcceptedInput(t *testing.T) {
 }
 
 func TestSnajpagentNewProvisionRejectsColdRepair(t *testing.T) {
-	s, prepared, receipt, _ := snajpagentCompositionFixture(t)
+	s, prepared, receipt, _ := snajpagentTextCompositionFixture(t)
 	ctx := t.Context()
 	provider := providerconfig.Config{
 		GatewayBaseURL: "http://127.0.0.1:41234/v1",

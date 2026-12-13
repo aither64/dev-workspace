@@ -863,14 +863,18 @@ func TestInstalledPairedNewRechecksAutomaticGoalGrant(t *testing.T) {
 }
 
 func TestInstalledPairedNewUsesExactProvisionedOpen(t *testing.T) {
-	for _, name := range []string{"exact", "marker missing", "DB missing", "foreign name", "v2 store", "changed after open", "cancelled"} {
+	for _, name := range []string{"exact", "exact v2", "marker missing", "DB missing", "foreign name", "v2 store with v1 reader", "changed after open", "cancelled"} {
 		t.Run(name, func(t *testing.T) {
 			version := 1
-			if name == "v2 store" {
+			if name == "exact v2" || name == "v2 store with v1 reader" {
 				version = 2
 			}
 			f := newPairedNewSplitFixture(t, GatewayTurnsWrite, version)
-			f.useInstalledComposition(t, nil)
+			f.useInstalledComposition(t, func(config *SnajpagentNewServices) {
+				if name == "v2 store with v1 reader" {
+					config.ManagedSessionV1 = false
+				}
+			})
 			s := f.server
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
@@ -886,7 +890,7 @@ func TestInstalledPairedNewUsesExactProvisionedOpen(t *testing.T) {
 			db := inputdelivery.ManagedPath(s.config.UserStateRoot, s.config.Workspace)
 			wantCalls := 4
 			switch name {
-			case "v2 store":
+			case "v2 store with v1 reader":
 				wantCalls = 1
 			case "marker missing":
 				wantCalls = 1
@@ -928,7 +932,7 @@ func TestInstalledPairedNewUsesExactProvisionedOpen(t *testing.T) {
 			}
 			runtime := s.snajpagentWebRuntime()
 			store, err := runtime.openProvisionedDelivery(ctx, gate)
-			if name == "exact" {
+			if name == "exact" || name == "exact v2" {
 				if err != nil || store.managed == nil ||
 					!store.managed.MatchesManagedScope(s.config.UserStateRoot, f.scope) ||
 					!store.managed.MatchesManagedScope(s.config.UserStateRoot, store.scope) {

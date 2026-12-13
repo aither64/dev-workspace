@@ -322,10 +322,12 @@ func TestSnajpagentResourcesHTTPWithdrawalAfterObservation(t *testing.T) {
 		}, nil
 	}
 	w := f.mountedRequest(t, f.path, scope, nil)
+	// The bounded JSON transport flushes the retirement error itself once.
 	if w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), "conversation_scope_retired") ||
-		strings.Contains(w.Body.String(), "resourcesHTML") || w.flushes != 0 ||
+		strings.Contains(w.Body.String(), "resourcesHTML") || w.flushes != 1 ||
 		f.host.hostReads != 2 || f.grant.resources.sample != nil {
-		t.Fatalf("withdrawn after observation: %d %s", w.Code, w.Body)
+		t.Fatalf("withdrawn after observation: %d %s (flushes=%d, host reads=%d, sample retained=%t)",
+			w.Code, w.Body, w.flushes, f.host.hostReads, f.grant.resources.sample != nil)
 	}
 }
 

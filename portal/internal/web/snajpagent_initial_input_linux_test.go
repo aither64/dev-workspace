@@ -22,7 +22,7 @@ import (
 
 func TestInstalledSnajpagentInitialInputUsesAttestedStateAndPassiveRecovery(t *testing.T) {
 	ctx := t.Context()
-	s, prepared, receipt, spec := snajpagentCompositionFixture(t)
+	s, prepared, receipt, spec := snajpagentTextCompositionFixture(t)
 	peer := newSnajpagentCompositionPeer()
 	if _, err := s.acceptSnajpagentCreation(ctx, prepared, receipt); err != nil {
 		t.Fatal(err)
@@ -158,7 +158,7 @@ func TestInstalledSnajpagentInitialInputUsesAttestedStateAndPassiveRecovery(t *t
 
 func TestSnajpagentInitialInputDispatchOnceAndReconcilesOriginalOwner(t *testing.T) {
 	ctx := t.Context()
-	s, prepared, receipt, spec := snajpagentCompositionFixture(t)
+	s, prepared, receipt, spec := snajpagentTextCompositionFixture(t)
 	peer := newSnajpagentCompositionPeer()
 	if _, err := s.acceptSnajpagentCreation(ctx, prepared, receipt); err != nil {
 		t.Fatal(err)
@@ -173,8 +173,8 @@ func TestSnajpagentInitialInputDispatchOnceAndReconcilesOriginalOwner(t *testing
 	if _, err := s.reconcileSnajpagentInitialInput(ctx, receipt, spec, peer, peer, neverResolve); !errors.Is(err, sessionlaunch.ErrHeld) {
 		t.Fatalf("lookup without an admitted issuance: %v", err)
 	}
-	if err := s.dispatchSnajpagentInitialInput(ctx, receipt, spec, peer, peer, receipt.Request.InitialInput.Text, neverResolve); !errors.Is(err, sessionlaunch.ErrConflict) {
-		t.Fatalf("dispatch accepted the unrendered prompt: %v", err)
+	if err := s.dispatchSnajpagentInitialInput(ctx, receipt, spec, peer, peer, prepared.Wire+"\n", neverResolve); !errors.Is(err, sessionlaunch.ErrConflict) {
+		t.Fatalf("dispatch accepted changed input bytes: %v", err)
 	}
 	if _, err := os.Stat(s.snajpagentInitialInputPath(receipt)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("refused dispatch retained an issuance: %v", err)
@@ -289,7 +289,7 @@ func TestSnajpagentInitialInputDispatchOnceAndReconcilesOriginalOwner(t *testing
 
 func TestSnajpagentInitialInputWithdrawalAfterControlAcquisition(t *testing.T) {
 	ctx := t.Context()
-	s, prepared, receipt, spec := snajpagentCompositionFixture(t)
+	s, prepared, receipt, spec := snajpagentTextCompositionFixture(t)
 	peer := newSnajpagentCompositionPeer()
 	if _, err := s.acceptSnajpagentCreation(ctx, prepared, receipt); err != nil {
 		t.Fatal(err)

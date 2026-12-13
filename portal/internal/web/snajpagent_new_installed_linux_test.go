@@ -644,7 +644,7 @@ func TestInstalledSnajpagentProviderProjection(t *testing.T) {
 
 func TestInstalledSnajpagentEnrollmentFencesNewAndPreservesColdIssuance(t *testing.T) {
 	ctx := t.Context()
-	s, prepared, receipt, spec := snajpagentCompositionFixture(t)
+	s, prepared, receipt, spec := snajpagentTextCompositionFixture(t)
 	spec.Descriptor.AppStorePath = s.config.PackageRoot
 	request := &receipt.Request
 	request.HostProvider, request.Profile = "openai", providerconfig.Subscription
@@ -1080,7 +1080,7 @@ func TestInstalledSnajpagentHoldsUnissuedWorkerWithoutDirectoryProof(t *testing.
 	for _, mode := range []string{"replacement", "unchanged", "uncertain start", "missing binding", "cold before worker", "fresh launch", "gateway"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := t.Context()
-			s, prepared, receipt, _ := snajpagentCompositionFixture(t)
+			s, prepared, receipt, _ := snajpagentTextCompositionFixture(t)
 			if mode == "gateway" {
 				receipt.Request.HostProvider = "fixture-gateway"
 			} else {
