@@ -87,6 +87,44 @@ func ReadSnajpagentReadyMember(ctx context.Context, store *inputdelivery.Managed
 	return SnajpagentReadyMember{Caller: caller, WorkerRef: r.WorkerRef, Worker: *r.Worker, FirstInput: *r.Receipt}, nil
 }
 
+// CurrentSnajpagentReadyMember keeps the original Add and first assignment
+// proof, resolving the writer only through the published successor custody.
+func CurrentSnajpagentReadyMember(ctx context.Context, store *inputdelivery.ManagedStore, ref agentbackend.SessionRef,
+	member SnajpagentRosterMember, lead sessionlaunch.LeadCustody,
+) (SnajpagentReadyMember, error) {
+	original, err := ReadSnajpagentReadyMember(ctx, store, ref, member)
+	if err != nil || lead.Spec.Worker.Action != supervisor.WorkerResume {
+		return original, err
+	}
+	var zero SnajpagentReadyMember
+	readySHA256 := inputdelivery.Digest(original)
+	for _, current := range lead.Members {
+		worker := current.Spec.Request
+		if worker.Member != member.Selection.Address {
+			continue
+		}
+		ref, refErr := supervisor.MemberStageRef(lead.Supervisor, worker)
+		prior := worker.ManagedResume
+		_, tool, toolErr := supervisor.MemberReportTool(member.Selection.Instructions)
+		if refErr != nil || toolErr != nil || ref != current.Worker || member.AddID != worker.AddID ||
+			member.Incarnation != worker.MemberIncarnation || member.ConfigDigest != worker.ConfigDigest ||
+			member.PackageRoot != lead.Spec.Descriptor.AppStorePath || member.ExecutionAccess != "full_access" ||
+			member.ToolPolicyDigest != tool || worker.HostToolSHA256 != tool ||
+			prior.ReadySHA256 != readySHA256 || prior.Predecessor.Worker != original.WorkerRef ||
+			prior.Owner != original.Worker.Owner || current.Spec.FirstInput != original.FirstInput ||
+			current.Ready.State != supervisor.WorkerReady || current.Ready.RequestID != worker.ID ||
+			current.Ready.PreviousOwner != original.Worker.Owner || current.Ready.Owner.SessionID != original.Worker.Owner.SessionID ||
+			current.Ready.Owner.InstanceID == original.Worker.Owner.InstanceID || current.Ready.Owner.BootID != lead.Supervisor.BootID {
+			return zero, ErrSnajpagentTeamHeld
+		}
+		original.WorkerRef, original.Worker = current.Worker, current.Ready
+		original.Caller.Owner.InstanceID = current.Ready.Owner.InstanceID
+		original.Caller.Identity.Generation = current.Ready.Owner.InstanceID
+		return original, ctx.Err()
+	}
+	return zero, ErrSnajpagentTeamHeld
+}
+
 // VerifySnajpagentMemberStage joins the installed supervisor's original v2
 // request to current admitted Add metadata and its exact issued assignment.
 // The caller obtains lead custody and delivery access under live authority.

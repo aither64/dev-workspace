@@ -395,11 +395,11 @@ func ownerStarting(err error) bool {
 
 func (r Request) validate() error {
 	if (r.HostTool == nil) != (r.HostToolSHA256 == "") ||
-		(r.HostTool != nil && !lowerHex(r.HostToolSHA256, 64)) ||
+		(r.HostTool != nil && (!lowerHex(r.HostToolSHA256, 64) || r.AllowPrimarySelection)) ||
 		((r.HostTool != nil || r.IRCControl != nil) &&
-			(r.ManagedNewV1 == "" || r.SessionID != "" || !r.Fork.IsZero())) ||
+			(r.ManagedNewV1 == "" || !r.Fork.IsZero())) ||
 		(r.HostTool != nil && r.IRCControl != nil && r.HostTool.Fd() == r.IRCControl.Fd()) {
-		return errors.New("private Team channels require an exact fresh managed owner")
+		return errors.New("private Team channels require an exact managed owner")
 	}
 	if r.ManagedNewV1 != "" {
 		if r.AuthDirectory == "" || !lowerHex(r.ManagedNewV1, 64) ||

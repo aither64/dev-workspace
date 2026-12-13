@@ -98,6 +98,13 @@ type SnajpagentTeamReportAdmission struct {
 	LeadExecutable string
 	LeadCgroup     string
 	TurnID         string
+	Predecessors   *SnajpagentReportPredecessors
+}
+
+// SnajpagentReportPredecessors comes only from the published lifecycle
+// mapping. Original assignments and terminal reports remain with these owners.
+type SnajpagentReportPredecessors struct {
+	Lead, Member ownerlaunch.Owner
 }
 
 // SnajpagentTeamAdmission supplies caller-authenticated, current authority.
@@ -530,7 +537,12 @@ func (d SnajpagentTeamDelivery) Report(ctx context.Context, caller SnajpagentTea
 	if err := admission.check(ctx); err != nil {
 		return SnajpagentTeamReportResult{}, err
 	}
-	if !found || assignment.State != SnajpagentTeamAccepted || !assignment.Ready || assignment.MessageID != request.AssignmentID || !assignmentCaller(assignment, caller) || assignment.Lead != admission.Lead {
+	assignmentAdmission, err := reportAssignmentAdmission(admission)
+	if err != nil {
+		return SnajpagentTeamReportResult{}, err
+	}
+	if !found || assignment.State != SnajpagentTeamAccepted || !assignment.Ready || assignment.MessageID != request.AssignmentID ||
+		!assignmentCaller(assignment, assignmentAdmission.Member) || assignment.Lead != assignmentAdmission.Lead {
 		return SnajpagentTeamReportResult{}, ErrSnajpagentTeamHeld
 	}
 	record, found, err := d.Records.Report(ctx, assignment.Session, assignment.Member.Member, request.MessageID)
@@ -550,6 +562,10 @@ func (d SnajpagentTeamDelivery) Report(ctx context.Context, caller SnajpagentTea
 		return SnajpagentTeamReportResult{}, err
 	}
 	if !sameReport(record, admission, caller, request) {
+		if admission.Predecessors != nil && (record.State == SnajpagentTeamAccepted || record.State == SnajpagentTeamRefused) &&
+			sameReport(record, assignmentAdmission, assignmentAdmission.Member, request) {
+			return checkedReportResult(ctx, admission.SnajpagentTeamLease, record)
+		}
 		return record.reportResult(), ErrSnajpagentTeamConflict
 	}
 	if record.State == SnajpagentTeamAccepted || record.State == SnajpagentTeamRefused {
@@ -570,6 +586,22 @@ func (d SnajpagentTeamDelivery) Report(ctx context.Context, caller SnajpagentTea
 		return record.reportResult(), ErrSnajpagentTeamConflict
 	}
 	return d.reportTurn(ctx, admission, record, dispatch)
+}
+
+func reportAssignmentAdmission(current SnajpagentTeamReportAdmission) (SnajpagentTeamReportAdmission, error) {
+	old := current.Predecessors
+	if old == nil {
+		return current, nil
+	}
+	if old.Member.SessionID != current.Member.Owner.SessionID || old.Member.InstanceID == current.Member.Owner.InstanceID ||
+		old.Member.PID <= 0 || old.Member.StartTicks == 0 || !projectUUIDPattern.MatchString(old.Member.BootID) ||
+		old.Lead.SessionID != current.Lead.Owner.SessionID || old.Lead.InstanceID == current.Lead.Owner.InstanceID {
+		return SnajpagentTeamReportAdmission{}, ErrSnajpagentTeamHeld
+	}
+	current.Member.Owner.InstanceID, current.Member.Identity.Generation = old.Member.InstanceID, old.Member.InstanceID
+	current.Lead.Owner.InstanceID, current.Lead.Identity.Generation = old.Lead.InstanceID, old.Lead.InstanceID
+	current.LeadOwner, current.Predecessors = old.Lead, nil
+	return current, validReportAdmission(current.Member, current)
 }
 
 func (d SnajpagentTeamDelivery) reserveReport(ctx context.Context, admission SnajpagentTeamReportAdmission, caller SnajpagentTeamCaller, request SnajpagentTeamReport, assignment snajpagentTeamAssignmentRecord) (snajpagentTeamReportRecord, error) {

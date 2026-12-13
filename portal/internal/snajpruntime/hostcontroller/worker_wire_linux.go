@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 )
 
@@ -61,21 +62,21 @@ func (c *Controller) ExchangeWorker(ctx context.Context, fresh HostObservation, 
 	return c.exchangeWorker(ctx, fresh, ready, workspaceUID, request)
 }
 
-// ExchangeMember uses the member-only start and inspect protocol. The caller
-// must prove package compatibility and durably claim start issuance. After
-// issuance, use inspect for recovery on this exact staged request.
+// ExchangeMember requires package compatibility and durable issuance. The
+// caller passes the archived owner when using Resume or inspecting its stage.
+// Inspect recovers only that invocation and never issues a launch.
 func (c *Controller) ExchangeMember(ctx context.Context, fresh HostObservation, ready supervisor.Observation,
-	workspaceUID uint32, operation supervisor.WorkerOperation, ref supervisor.WorkerRequestRef,
+	workspaceUID uint32, operation supervisor.WorkerOperation, ref supervisor.WorkerRequestRef, previous ...ownerlaunch.Owner,
 ) (supervisor.WorkerWireReply, error) {
 	request := supervisor.WorkerWireRequest{Version: supervisor.MemberWorkerWireVersion, Operation: operation,
 		Host: ready.WorkerHost(), Worker: ref}
-	return c.exchangeWorker(ctx, fresh, ready, workspaceUID, request)
+	return c.exchangeWorker(ctx, fresh, ready, workspaceUID, request, previous...)
 }
 
 func (c *Controller) exchangeWorker(ctx context.Context, fresh HostObservation, ready supervisor.Observation,
-	workspaceUID uint32, request supervisor.WorkerWireRequest,
+	workspaceUID uint32, request supervisor.WorkerWireRequest, previous ...ownerlaunch.Owner,
 ) (supervisor.WorkerWireReply, error) {
-	data, err := request.Encode()
+	data, err := request.Encode(previous...)
 	if err != nil {
 		return supervisor.WorkerWireReply{}, err
 	}
@@ -89,7 +90,7 @@ func (c *Controller) exchangeWorker(ctx context.Context, fresh HostObservation, 
 	if err != nil {
 		return supervisor.WorkerWireReply{}, err
 	}
-	reply, err := supervisor.DecodeWorkerReply(body, request)
+	reply, err := supervisor.DecodeWorkerReply(body, request, previous...)
 	if err != nil && request.Operation != supervisor.WorkerWireInspect {
 		return supervisor.WorkerWireReply{}, fmt.Errorf("%w: %w", ErrWorkerUnknown, err)
 	}
@@ -174,6 +175,9 @@ func (c *Controller) exchangeVerifiedSupervisor(ctx context.Context, fresh HostO
 	}
 	body, err := io.ReadAll(io.LimitReader(conn, supervisor.WorkerWireLimit+1))
 	if err != nil {
+		return lost(err)
+	}
+	if err := ctx.Err(); err != nil {
 		return lost(err)
 	}
 	return body, nil

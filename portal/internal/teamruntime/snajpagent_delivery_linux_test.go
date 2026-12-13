@@ -272,6 +272,42 @@ func TestSnajpagentTeamFirstAssignmentAndAuthenticatedReport(t *testing.T) {
 	}
 }
 
+func TestSnajpagentTeamSuccessorCanReadOnlyTheExactPredecessorReport(t *testing.T) {
+	f := newSnajpagentTeamFixture(t)
+	if result, err := f.delivery().Assign(t.Context(), f.lead, f.assignment); err != nil || !result.Ready {
+		t.Fatal("original assignment did not reach Ready", err)
+	}
+	saved, err := f.delivery().Report(t.Context(), f.memberCaller, f.report)
+	if err != nil || saved.State != SnajpagentTeamAccepted {
+		t.Fatal("original report did not commit", err)
+	}
+	predecessors := SnajpagentReportPredecessors{Lead: f.leadOwner, Member: f.memberOwner}
+	f.reportPlan.Predecessors = &predecessors
+	f.reportPlan.TurnID = ""
+	f.reportPlan.LeadOwner.InstanceID, f.reportPlan.LeadOwner.PID = strings.Repeat("d", 32), f.leadOwner.PID+1
+	f.reportPlan.Lead.Owner.InstanceID = f.reportPlan.LeadOwner.InstanceID
+	f.reportPlan.Lead.Identity.Generation = f.reportPlan.LeadOwner.InstanceID
+	f.memberCaller.Owner.InstanceID = strings.Repeat("e", 32)
+	f.memberCaller.Identity.Generation = f.memberCaller.Owner.InstanceID
+	f.reportPlan.Member = f.memberCaller
+	connections := f.connects
+	if replay, err := f.delivery().Report(t.Context(), f.memberCaller, f.report); err != nil || !reflect.DeepEqual(replay, saved) {
+		t.Fatal("the exact terminal predecessor receipt was not available", err)
+	}
+	changed := f.report
+	changed.Text = "Another report."
+	if _, err := f.delivery().Report(t.Context(), f.memberCaller, changed); !errors.Is(err, ErrSnajpagentTeamConflict) {
+		t.Fatal("a replacement body recovered the original report", err)
+	}
+	predecessors.Member.InstanceID = strings.Repeat("f", 32)
+	if _, err := f.delivery().Report(t.Context(), f.memberCaller, f.report); !errors.Is(err, ErrSnajpagentTeamHeld) {
+		t.Fatal("a different predecessor passed the original assignment proof", err)
+	}
+	if f.connects != connections {
+		t.Fatal("terminal report recovery contacted a native owner")
+	}
+}
+
 func TestSnajpagentTeamReportPendingSurvivesPassiveLossAndConflict(t *testing.T) {
 	unknown := teamWire{"type": "result", "id": teamReportNative, "status": "unknown"}
 	f := newSnajpagentTeamFixtureWith(t,

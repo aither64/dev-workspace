@@ -79,7 +79,7 @@ func continueSnajpagentShutdown(scope *snajpagentArchiveCommandScope, pair *snaj
 		}
 		return json.NewEncoder(os.Stdout).Encode(record)
 	}
-	if record.Schema == 2 && record.Phase == "sampled" {
+	if record.Sample.CommunicationSHA256 != "" && record.Phase == "sampled" {
 		record.Phase = "quiescing"
 		if err := pair.persist(record); err != nil {
 			return err
@@ -318,8 +318,9 @@ func archiveRecordNext(before, after snajpagentArchiveRecord) bool {
 		before.Request.Watermark != after.Request.Watermark {
 		return false
 	}
-	return before.Phase == "sampled" && ((before.Schema == 1 && after.Phase == "bound") || (before.Schema == 2 && after.Phase == "quiescing")) ||
-		before.Schema == 2 && before.Phase == "quiescing" && after.Phase == "bound" ||
+	communication := before.Sample.CommunicationSHA256 != ""
+	return before.Phase == "sampled" && ((!communication && after.Phase == "bound") || (communication && after.Phase == "quiescing")) ||
+		communication && before.Phase == "quiescing" && after.Phase == "bound" ||
 		before.Phase == "bound" && (after.Phase == "prepared" || after.Phase == "rejected") ||
 		before.Phase == "prepared" && after.Phase == "drained"
 }

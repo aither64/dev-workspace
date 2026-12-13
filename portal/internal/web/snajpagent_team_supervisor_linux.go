@@ -20,7 +20,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// VerifyReadyMember obtains one current original supervisor/member witness.
+// VerifyReadyMember obtains the exact current supervisor/member witness.
 // The caller retains its separately admitted Team scope through use.
 func (op *SnajpagentTeamScope) VerifyReadyMember(ctx context.Context, address, helper string) (teamruntime.SnajpagentReadyMember, error) {
 	var zero teamruntime.SnajpagentReadyMember
@@ -32,7 +32,7 @@ func (op *SnajpagentTeamScope) VerifyReadyMember(ctx context.Context, address, h
 	if err != nil {
 		return zero, err
 	}
-	proof, err := teamruntime.ReadSnajpagentReadyMember(ctx, store, op.leadCaller().Session, member)
+	proof, err := teamruntime.CurrentSnajpagentReadyMember(ctx, store, op.leadCaller().Session, member, op.Custody)
 	if err != nil {
 		return zero, err
 	}
@@ -44,7 +44,11 @@ func (op *SnajpagentTeamScope) VerifyReadyMember(ctx context.Context, address, h
 	if err != nil {
 		return zero, err
 	}
-	reply, err := host.ExchangeMember(ctx, fresh, observed, op.Custody.Spec.WorkspaceUID, supervisor.WorkerWireInspect, proof.WorkerRef)
+	var previous []ownerlaunch.Owner
+	if proof.Worker.PreviousOwner != (ownerlaunch.Owner{}) {
+		previous = append(previous, proof.Worker.PreviousOwner)
+	}
+	reply, err := host.ExchangeMember(ctx, fresh, observed, op.Custody.Spec.WorkspaceUID, supervisor.WorkerWireInspect, proof.WorkerRef, previous...)
 	if err != nil || reply.Outcome != supervisor.WorkerFound || reply.Receipt == nil || *reply.Receipt != proof.Worker {
 		return zero, teamruntime.ErrSnajpagentTeamHeld
 	}
@@ -152,7 +156,7 @@ func SnajpagentSupervisorTeam(config SnajpagentTeamConfig, helper string) *super
 		},
 		IRC: func(ctx context.Context, host supervisor.Observation, request supervisor.WorkerRequest) error {
 			if host.Descriptor.Workspace != config.Scope.Workspace || host.Descriptor.AppStorePath != config.PackageRoot ||
-				request.Action != supervisor.WorkerStart || request.ManagedNewV1 == "" || !request.Fork.IsZero() {
+				request.ManagedNewV1 == "" || !request.Fork.IsZero() {
 				return teamruntime.ErrSnajpagentTeamPolicy
 			}
 			path := filepath.Join(config.Scope.UserStateRoot, "transition.lock")
@@ -163,6 +167,12 @@ func SnajpagentSupervisorTeam(config SnajpagentTeamConfig, helper string) *super
 			defer lock.Close()
 			if err := unix.Flock(int(lock.Fd()), unix.LOCK_SH|unix.LOCK_NB); err != nil {
 				return err
+			}
+			if request.Action == supervisor.WorkerResume {
+				return checkSnajpagentLeadResumeIRC(ctx, config, lock, host, request)
+			}
+			if request.Action != supervisor.WorkerStart {
+				return teamruntime.ErrSnajpagentTeamPolicy
 			}
 			return config.Check(ctx, lock, true)
 		},
@@ -214,13 +224,29 @@ func SnajpagentSupervisorTeam(config SnajpagentTeamConfig, helper string) *super
 				}
 			}()
 			member, ok := op.member(wire.Worker.Member)
-			if !ok || member.CatalogDigest != op.config.Catalog.CatalogDigest ||
-				stage.Name != op.config.Scope.Slug+"/"+member.Selection.Address || wire.Worker.RequestID != member.AddID {
+			if !ok || member.CatalogDigest != op.config.Catalog.CatalogDigest {
 				return proof, teamruntime.ErrSnajpagentTeamHeld
 			}
 			store, err := op.Delivery(ctx)
 			if err != nil {
 				return proof, err
+			}
+			if stage.Action == supervisor.WorkerResume {
+				if wire.Operation != supervisor.WorkerWireInspect || op.Custody.Supervisor != host {
+					return proof, teamruntime.ErrSnajpagentTeamHeld
+				}
+				current, err := teamruntime.CurrentSnajpagentReadyMember(ctx, store, op.leadCaller().Session, member, op.Custody)
+				if err != nil || current.WorkerRef != wire.Worker || current.Worker.PreviousOwner != stage.ManagedResume.Owner {
+					return proof, teamruntime.ErrSnajpagentTeamHeld
+				}
+				proof = supervisor.MemberLaunchAdmission{LeadRef: op.Custody.Worker,
+					Lead: supervisor.WorkerReceipt{RequestID: op.Custody.Worker.RequestID, State: supervisor.WorkerReady,
+						Owner: op.Custody.Owner, PreviousOwner: op.Custody.Spec.Worker.ManagedResume.Owner},
+					Instructions: member.Selection.Instructions, Check: op.Check, Release: func() { _ = op.Close(ctx) }}
+				return proof, op.Check(ctx)
+			}
+			if stage.Name != op.config.Scope.Slug+"/"+member.Selection.Address || wire.Worker.RequestID != member.AddID {
+				return proof, teamruntime.ErrSnajpagentTeamHeld
 			}
 			proof, err = teamruntime.VerifySnajpagentMemberStage(ctx, store, op.Custody, member, host, wire, stage)
 			proof.Check, proof.Release = op.Check, func() { _ = op.Close(ctx) }
@@ -252,10 +278,11 @@ func (op *SnajpagentTeamScope) deliverMemberReport(ctx context.Context, helper s
 		return supervisor.MemberReportUnknown
 	}
 	lead := op.leadCaller()
-	caller, assignmentID, err := teamruntime.ReadySnajpagentMember(ctx, store, lead.Session, member, worker, owner)
-	if err != nil {
+	proof, err := teamruntime.CurrentSnajpagentReadyMember(ctx, store, lead.Session, member, op.Custody)
+	if err != nil || proof.WorkerRef != worker || proof.Worker.Owner != owner {
 		return supervisor.MemberReportUnknown
 	}
+	caller, assignmentID := proof.Caller, member.Ready.MessageID
 	runtime, err := hostcontroller.New(op.config.HostStateRoot, helper)
 	if err != nil {
 		return supervisor.MemberReportUnknown
@@ -283,7 +310,7 @@ func (op *SnajpagentTeamScope) deliverMemberReport(ctx context.Context, helper s
 	if err != nil {
 		return supervisor.MemberReportUnknown
 	}
-	release, err := op.teams.LockConversation(ctx, op.config.Scope.Slug, lead.Owner.SessionID)
+	release, err := op.teams.LockConversation(ctx, lead.Session.Slug, lead.Session.Incarnation+"/"+lead.Incarnation)
 	if err != nil {
 		return supervisor.MemberReportUnknown
 	}
@@ -294,6 +321,11 @@ func (op *SnajpagentTeamScope) deliverMemberReport(ctx context.Context, helper s
 		Member:              caller, Lead: lead, LeadOwner: op.Custody.Owner, LeadDotdir: lead.Identity.Directory,
 		LeadExecutable: executable, LeadCgroup: fresh.ControlGroup, TurnID: leadState.ActiveTurnID,
 	}}
+	if proof.Worker.PreviousOwner != (ownerlaunch.Owner{}) {
+		admission.report.Predecessors = &teamruntime.SnajpagentReportPredecessors{
+			Lead: op.Custody.Spec.Worker.ManagedResume.Owner, Member: proof.Worker.PreviousOwner,
+		}
+	}
 	durable := func(ctx context.Context, attempt inputdelivery.ManagedAttempt) error {
 		if attempt.Key.Kind != inputdelivery.ManagedReport || attempt.Key.Session != lead.Session ||
 			attempt.Key.Member != member.Selection.Address || attempt.Key.ExternalID != id {

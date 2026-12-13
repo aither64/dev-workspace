@@ -58,6 +58,7 @@ type LeadCustody struct {
 	Worker     supervisor.WorkerRequestRef
 	Owner      ownerlaunch.Owner
 	Input      sessionview.Receipt
+	Members    []ManagedResumeMemberCustody `json:",omitempty"`
 }
 
 // OpenLead reopens the original proved lead for an admitted reader. Supply
@@ -67,16 +68,15 @@ func (c *Controller) OpenLead(ctx context.Context, accepted CreationRef, expecte
 	return c.openLead(ctx, accepted, expected, admit, false, nil)
 }
 
-// OpenTeamLead requires the original InputProved lead. A longer binding
-// requires an explicit ordered Add proof from the Team owner. Creation,
-// resume and lifecycle readers keep their existing exact binding checks.
+// OpenTeamLead retains the immutable InputProved lead and requires the Team
+// reader to verify the ordered binding. It returns only published custody.
 func (c *Controller) OpenTeamLead(ctx context.Context, accepted CreationRef, expected session.BackendBinding,
 	admit ReadAdmission, verify TeamBindingRead,
 ) (LeadCustody, error) {
 	if verify == nil {
 		return LeadCustody{}, ErrHeld
 	}
-	return c.openLead(ctx, accepted, expected, admit, true, verify)
+	return c.openLead(ctx, accepted, expected, admit, false, verify)
 }
 
 // OpenOriginalLead reopens the immutable predecessor after a managed resume
@@ -87,6 +87,15 @@ func (c *Controller) OpenOriginalLead(ctx context.Context, accepted CreationRef,
 	admit ReadAdmission,
 ) (LeadCustody, error) {
 	return c.openLead(ctx, accepted, expected, admit, true, nil)
+}
+
+func (c *Controller) OpenOriginalTeamLead(ctx context.Context, accepted CreationRef, expected session.BackendBinding,
+	admit ReadAdmission, verify TeamBindingRead,
+) (LeadCustody, error) {
+	if verify == nil {
+		return LeadCustody{}, ErrHeld
+	}
+	return c.openLead(ctx, accepted, expected, admit, true, verify)
 }
 
 func (c *Controller) openLead(ctx context.Context, accepted CreationRef, expected session.BackendBinding,
@@ -134,7 +143,7 @@ func (c *Controller) openLead(ctx context.Context, accepted CreationRef, expecte
 		return LeadCustody{}, ErrHeld
 	}
 	if verifyTeam != nil {
-		if record.Phase != InputProved || record.Resume != nil || record.Owner == nil {
+		if record.Phase != InputProved || record.Owner == nil {
 			return LeadCustody{}, ErrHeld
 		}
 		binding, err := c.Bindings.LoadRetained(spec.Descriptor.Slug)
@@ -144,17 +153,7 @@ func (c *Controller) openLead(ctx context.Context, accepted CreationRef, expecte
 		if !reflect.DeepEqual(binding, expected) {
 			return LeadCustody{}, ErrConflict
 		}
-		ready := readyBinding(spec, *record.Owner)
-		if len(binding.Conversations) < len(ready.Conversations) || binding.Revision < ready.Revision {
-			return LeadCustody{}, ErrConflict
-		}
-		prefix := binding
-		prefix.Revision, prefix.Conversations = ready.Revision, binding.Conversations[:len(ready.Conversations)]
-		if !reflect.DeepEqual(prefix, ready) ||
-			(len(binding.Conversations) == len(ready.Conversations)) != (binding.Revision == ready.Revision) {
-			return LeadCustody{}, ErrConflict
-		}
-		if err := verifyTeam(ctx, ready, binding); err != nil {
+		if err := record.verifyTeamBinding(ctx, binding, verifyTeam); err != nil {
 			return LeadCustody{}, err
 		}
 		if err := admit(ctx, accepted); err != nil {
@@ -163,7 +162,10 @@ func (c *Controller) openLead(ctx context.Context, accepted CreationRef, expecte
 		if err := ctx.Err(); err != nil {
 			return LeadCustody{}, err
 		}
-		return record.custodyWithBinding(binding), nil
+		if original {
+			return record.custodyWithBinding(binding), nil
+		}
+		return record.currentCustody(binding)
 	}
 	binding, err := c.retainedBinding(spec, record)
 	if errors.Is(err, agentbackend.ErrNotBound) {
@@ -190,4 +192,18 @@ func (c *Controller) openLead(ctx context.Context, accepted CreationRef, expecte
 		return LeadCustody{}, err
 	}
 	return proof, nil
+}
+
+func (r continuation) verifyTeamBinding(ctx context.Context, binding session.BackendBinding, verify TeamBindingRead) error {
+	if r.Phase != InputProved || r.Owner == nil || verify == nil || len(binding.Conversations) == 0 {
+		return ErrHeld
+	}
+	ready := readyBinding(r.Spec, *r.Owner)
+	prefix := binding
+	prefix.Revision, prefix.Conversations = ready.Revision, binding.Conversations[:1]
+	if !reflect.DeepEqual(prefix, ready) || binding.Revision < ready.Revision ||
+		(len(binding.Conversations) == 1) != (binding.Revision == ready.Revision) {
+		return ErrConflict
+	}
+	return verify(ctx, ready, binding)
 }

@@ -35,7 +35,7 @@ type continuation struct {
 }
 
 func (r continuation) validate(spec Spec) error {
-	if (r.Schema != 1 && r.Schema != 2) || r.Spec != spec {
+	if r.Spec != spec {
 		return ErrConflict
 	}
 	proved := r.Phase == InputProved || r.Phase == ForkProved
@@ -85,8 +85,14 @@ func (r continuation) validate(spec Spec) error {
 		if r.Schema != 1 {
 			return ErrConflict
 		}
-	} else if r.Schema != 2 || r.Phase != InputProved || r.Resume.validate(r) != nil {
-		return ErrConflict
+	} else {
+		schema := 2
+		if r.Resume.Request.Cohort != nil {
+			schema = 3
+		}
+		if r.Schema != schema || r.Phase != InputProved || r.Resume.validate(r) != nil {
+			return ErrConflict
+		}
 	}
 	return nil
 }
@@ -125,13 +131,22 @@ func (r continuation) currentCustody(binding session.BackendBinding) (LeadCustod
 		return r.custodyWithBinding(binding), nil
 	}
 	resume := r.Resume
-	if resume.Phase != LeadProved || resume.Host == nil || resume.Running == nil || resume.Supervisor == nil ||
-		resume.Worker == nil || resume.Owner == nil {
+	if (resume.Request.Cohort == nil && resume.Phase != LeadProved) || (resume.Request.Cohort != nil && resume.Phase != Ready) ||
+		resume.Host == nil || resume.Running == nil || resume.Supervisor == nil || resume.Worker == nil || resume.Owner == nil {
 		return LeadCustody{}, ErrHeld
 	}
-	return LeadCustody{Spec: resume.Request.Spec, Phase: InputProved, Binding: binding,
+	if err := resume.Request.validate(r.Spec, r.custodyWithBinding(binding)); err != nil {
+		return LeadCustody{}, err
+	}
+	proof := LeadCustody{Spec: resume.Request.Spec, Phase: InputProved, Binding: binding,
 		Host: *resume.Host, Running: *resume.Running, Supervisor: *resume.Supervisor,
-		Worker: *resume.Worker, Owner: *resume.Owner, Input: *r.Input}, nil
+		Worker: *resume.Worker, Owner: *resume.Owner, Input: *r.Input}
+	if resume.Request.Cohort != nil {
+		for i, m := range resume.Members {
+			proof.Members = append(proof.Members, ManagedResumeMemberCustody{Spec: resume.Request.Cohort.Members[i], Worker: m.Worker, Ready: *m.Ready})
+		}
+	}
+	return proof, nil
 }
 
 func (r continuation) progress(binding session.BackendBinding) Progress {

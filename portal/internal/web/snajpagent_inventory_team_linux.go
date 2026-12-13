@@ -125,6 +125,9 @@ func (inv *retainedInventory) verifyArchivedCommunication(cuts map[agentbackend.
 			if err != nil || team {
 				return retainedInventoryUnsafe
 			}
+			if err := checkArchivedComposerCut(inv.ctx, store, sample); err != nil {
+				return retainedInventoryUnsafe
+			}
 			custody := sessionlaunch.LeadCustody{
 				Owner: sample.Owner, Binding: session.BackendBinding{Revision: sample.Target.BindingRevision},
 				Input: sessionview.Receipt{RequestID: sample.InitialRequestID},

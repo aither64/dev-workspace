@@ -569,6 +569,10 @@ func (s *ManagedStore) ReadCommunication(ctx context.Context, session agentbacke
 	return s.readLifecycleAttempts(ctx, session, ManagedCommunication, check)
 }
 
+func (s *ManagedStore) ReadComposer(ctx context.Context, session agentbackend.SessionRef, check func(ManagedAttempt) bool) error {
+	return s.readLifecycleAttempts(ctx, session, ManagedKind("composer"), check)
+}
+
 func (s *ManagedStore) readLifecycleAttempts(ctx context.Context, session agentbackend.SessionRef, kind ManagedKind, check func(ManagedAttempt) bool) error {
 	if check == nil || managedSessionValid(session, s.workspace) != nil {
 		return ErrInvalid

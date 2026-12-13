@@ -139,7 +139,7 @@ func (c snajpagentCommunication) Deliver(ctx context.Context, grant communicatio
 		return "", err
 	}
 	defer client.Close()
-	unlock, err := op.teams.LockConversation(ctx, ref.Session.Slug, ref.NativeID)
+	unlock, err := op.teams.LockConversation(ctx, ref.Session.Slug, ref.Session.Incarnation+"/"+ref.Incarnation)
 	if err != nil {
 		return "", err
 	}

@@ -189,7 +189,13 @@ func openSnajpagentLeadCustody(ctx context.Context, scope SnajpagentReceiptScope
 	}
 	defer file.Close()
 	issuance, err := decodeSnajpagentInitialInput(file)
-	progress := sessionlaunch.Progress{Phase: sessionlaunch.Ready, Binding: inputBinding, Lead: custody.Owner, Input: custody.Input}
+	inputOwner := custody.Owner
+	if worker.Action == supervisor.WorkerResume {
+		// The successor has a fresh instance. Its launch projects the immutable
+		// predecessor joined by sessionlaunch to the original InputProved lead.
+		inputOwner = worker.ManagedResume.Owner
+	}
+	progress := sessionlaunch.Progress{Phase: sessionlaunch.Ready, Binding: inputBinding, Lead: inputOwner, Input: custody.Input}
 	if err != nil || proveSnajpagentReadyInput(retained.receipt, progress, issuance) != nil {
 		return zero, sessionlaunch.ErrHeld
 	}

@@ -87,8 +87,8 @@ type WorkerWireRequest struct {
 	Worker    WorkerRequestRef `json:"worker"`
 }
 
-func (r WorkerWireRequest) Encode() ([]byte, error) {
-	if !r.valid() {
+func (r WorkerWireRequest) Encode(previous ...ownerlaunch.Owner) ([]byte, error) {
+	if _, ok := r.expectedPrevious(previous); !r.valid() || !ok {
 		return nil, ErrIdentity
 	}
 	return workerJSON(r, WorkerWireLimit)
@@ -96,8 +96,7 @@ func (r WorkerWireRequest) Encode() ([]byte, error) {
 
 func (r WorkerWireRequest) valid() bool {
 	return r.Host.valid() && r.Worker.valid(r.Version) &&
-		(r.Operation == WorkerWireStart || r.Operation == WorkerWireInspect ||
-			r.Version == WorkerWireVersion && r.Operation == WorkerWireResume)
+		(r.Operation == WorkerWireStart || r.Operation == WorkerWireInspect || r.Operation == WorkerWireResume)
 }
 
 type WorkerOutcome string
@@ -118,23 +117,42 @@ type WorkerWireReply struct {
 
 // DecodeWorkerReply authenticates the binding of the returned receipt to the
 // request. The caller separately authenticates the Unix peer on this exchange.
-func DecodeWorkerReply(data []byte, request WorkerWireRequest) (WorkerWireReply, error) {
+func DecodeWorkerReply(data []byte, request WorkerWireRequest, previous ...ownerlaunch.Owner) (WorkerWireReply, error) {
 	var reply WorkerWireReply
-	if !request.valid() || decodeWorkerJSON(data, WorkerWireLimit, &reply) != nil || reply.Request != request || !reply.valid() {
+	owner, ok := request.expectedPrevious(previous)
+	if !ok || !request.valid() ||
+		decodeWorkerJSON(data, WorkerWireLimit, &reply) != nil || reply.Request != request || !reply.validForPrevious(owner) {
 		return WorkerWireReply{}, ErrIdentity
 	}
 	return reply, nil
 }
 
-func (r WorkerWireReply) valid() bool {
+// The previous owner is local to the caller's frozen stage and is never sent
+// as authority over the wire. v2 Inspect can resolve either kind of launch.
+func (request WorkerWireRequest) expectedPrevious(previous []ownerlaunch.Owner) (ownerlaunch.Owner, bool) {
+	if len(previous) == 0 {
+		return ownerlaunch.Owner{}, request.Version != MemberWorkerWireVersion || request.Operation != WorkerWireResume
+	}
+	if len(previous) != 1 || request.Version != MemberWorkerWireVersion || request.Operation == WorkerWireStart {
+		return ownerlaunch.Owner{}, false
+	}
+	owner := previous[0]
+	return owner, idPattern.MatchString(owner.BootID) && completeWorkerOwner(owner, owner.BootID)
+}
+
+func (r WorkerWireReply) validForPrevious(previous ownerlaunch.Owner) bool {
 	if r.Receipt != nil {
 		if r.Receipt.RequestID != r.Request.Worker.RequestID ||
-			(r.Request.Version == MemberWorkerWireVersion && r.Receipt.PreviousOwner != (ownerlaunch.Owner{})) {
+			(r.Request.Version == MemberWorkerWireVersion && r.Receipt.PreviousOwner != previous) {
 			return false
 		}
 		switch r.Receipt.State {
 		case WorkerReady:
 			if !completeWorkerOwner(r.Receipt.Owner, r.Request.Host.BootID) {
+				return false
+			}
+			if previous != (ownerlaunch.Owner{}) &&
+				(r.Receipt.Owner.SessionID != previous.SessionID || r.Receipt.Owner.InstanceID == previous.InstanceID) {
 				return false
 			}
 		case WorkerPending, WorkerRefused, WorkerUnknown:

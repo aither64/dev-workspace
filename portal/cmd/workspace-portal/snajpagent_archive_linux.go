@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -135,6 +136,9 @@ func writeSnajpagentShutdownSample(options snajpagentArchiveOptions) error {
 	if sample.CommunicationSHA256 != "" {
 		schema = 2
 	}
+	if sample.ComposerSHA256 != "" {
+		schema = 3
+	}
 	record := snajpagentArchiveRecord{Schema: schema, Phase: "sampled", OperationID: options.operation, Sample: sample,
 		Request: sessionview.PrepareShutdownRequest{
 			Owner:     sessionview.Identity{SessionID: sample.Owner.SessionID, InstanceID: sample.Owner.InstanceID},
@@ -236,6 +240,29 @@ func openSnajpagentArchiveCommand(options snajpagentArchiveOptions) (*snajpagent
 	}
 	services.NixStore = authority.NixStore
 	services.AuthDirectory = snajpagentNewAuthDirectory(authority)
+	services.GatewayProvider = authority.GatewayProvider
+	if options.kind == "revive" {
+		menu, err := resolveSnajpagentSelectionMenu(authority)
+		if err != nil {
+			cancel()
+			return fail()
+		}
+		services.SelectionMenu = menu
+		baseCheck := services.CheckAuthority
+		services.CheckAuthority = func(ctx context.Context) error {
+			if err := baseCheck(ctx); err != nil {
+				return err
+			}
+			current, err := resolveSnajpagentSelectionMenu(authority)
+			if err != nil || !reflect.DeepEqual(current, menu) {
+				return errSnajpagentArchive
+			}
+			return ctx.Err()
+		}
+		if menu != nil && len(menu.Profiles) == 2 {
+			services.CheckSubscriptionEnrollment = bindSnajpagentEnrollment(serve, services, registration, verifySnajpagentEnrollmentPair)
+		}
+	}
 	services.CheckHistoryPair = services.CheckAuthority
 	paths, pathErr := readSnajpagentTeamPaths(authority.HostHelper)
 	if pathErr == nil && paths.Registry == options.registry && paths.UserStateRoot == options.stateRoot &&

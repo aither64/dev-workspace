@@ -284,7 +284,7 @@ func RecoverSnajpagentArchiveDrain(ctx context.Context, options SnajpagentArchiv
 			return sessionlaunch.ErrHeld
 		}
 	}
-	if check(ctx) != nil || checkSnajpagentArchiveCommunication(ctx, scope.UserStateRoot, sample) != nil {
+	if check(ctx) != nil || checkSnajpagentArchiveDeliveries(ctx, scope, sample, check) != nil {
 		return sessionlaunch.ErrHeld
 	}
 	return verifySnajpagentDrainedLead(ctx, host, lead, facts.ReceiptSHA256, sample, check)

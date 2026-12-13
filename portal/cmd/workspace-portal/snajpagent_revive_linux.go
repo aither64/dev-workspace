@@ -18,6 +18,7 @@ func handleSnajpagentManagedResume(args []string, preflight bool) error {
 	if err != nil {
 		return err
 	}
+	options.kind = "revive"
 	scope, err := openSnajpagentArchiveCommand(options)
 	if err != nil {
 		return err

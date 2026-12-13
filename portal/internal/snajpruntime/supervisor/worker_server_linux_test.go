@@ -372,10 +372,9 @@ func TestWorkerWireMemberReservedStartAndPassiveRecovery(t *testing.T) {
 		}
 	}
 	for name, change := range map[string]func(*WorkerWireRequest){
-		"v1 member":     func(w *WorkerWireRequest) { w.Version = WorkerWireVersion },
-		"v2 lead":       func(w *WorkerWireRequest) { w.Worker.Member = "lead" },
-		"member resume": func(w *WorkerWireRequest) { w.Operation = WorkerWireResume },
-		"new version":   func(w *WorkerWireRequest) { w.Version++ },
+		"v1 member":   func(w *WorkerWireRequest) { w.Version = WorkerWireVersion },
+		"v2 lead":     func(w *WorkerWireRequest) { w.Worker.Member = "lead" },
+		"new version": func(w *WorkerWireRequest) { w.Version++ },
 	} {
 		wrong := wire
 		change(&wrong)
@@ -389,6 +388,20 @@ func TestWorkerWireMemberReservedStartAndPassiveRecovery(t *testing.T) {
 		if body := exchangeWorkerFixture(t, address, raw, false); len(body) != 0 {
 			t.Fatalf("%s returned a reply: %q", name, body)
 		}
+	}
+	resume := wire
+	resume.Operation = WorkerWireResume
+	if _, err := resume.Encode(); !errors.Is(err, ErrIdentity) {
+		t.Fatal("member Resume encoded without local predecessor proof", err)
+	}
+	raw, err := workerJSON(resume, WorkerWireLimit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rejected WorkerWireReply
+	if body := exchangeWorkerFixture(t, address, raw, false); decodeWorkerJSON(body, WorkerWireLimit, &rejected) != nil ||
+		rejected.Request != resume || rejected.Outcome != WorkerRejected || rejected.Receipt != nil {
+		t.Fatal("the supervisor accepted Resume against a staged Start")
 	}
 	inspect := wire
 	inspect.Operation = WorkerWireInspect

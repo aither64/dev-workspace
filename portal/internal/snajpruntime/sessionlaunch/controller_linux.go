@@ -65,10 +65,11 @@ type Worker interface {
 }
 
 type Controller struct {
-	Bindings session.BackendBindingStore
-	Admit    session.SnajpagentBindingAdmission
-	Host     Host
-	Worker   Worker
+	Bindings   session.BackendBindingStore
+	Admit      session.SnajpagentBindingAdmission
+	Host       Host
+	Worker     Worker
+	ResumeTeam *ManagedResumeTeamAdmission
 
 	// Installed managed New sets this from trusted composition. Continue
 	// then requires one installed host controller for both ports.

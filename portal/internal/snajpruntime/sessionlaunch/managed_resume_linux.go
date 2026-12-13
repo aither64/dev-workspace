@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"reflect"
 
+	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
+	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
@@ -20,8 +22,9 @@ import (
 // Spec retains the original creation identity while replacing only the host
 // request and worker launch. The archive caller owns stopped-file admission.
 type ManagedResumeSpec struct {
-	OperationID string `json:"operation_id"`
-	Spec        Spec   `json:"spec"`
+	OperationID string               `json:"operation_id"`
+	Spec        Spec                 `json:"spec"`
+	Cohort      *ManagedResumeCohort `json:"cohort,omitempty"`
 }
 
 type managedResumeContinuation struct {
@@ -32,13 +35,16 @@ type managedResumeContinuation struct {
 	Supervisor *supervisor.Observation         `json:"supervisor,omitempty"`
 	Worker     *supervisor.WorkerRequestRef    `json:"worker,omitempty"`
 	Owner      *ownerlaunch.Owner              `json:"owner,omitempty"`
+	Members    []managedResumeMember           `json:"members,omitempty"`
 }
 
 // ManagedResumeProgress is the durable successor request and its last
 // checkpoint. It grants no host, worker or stopped-journal operation.
 type ManagedResumeProgress struct {
-	Request ManagedResumeSpec
-	Phase   Phase
+	Request    ManagedResumeSpec
+	Phase      Phase
+	Supervisor supervisor.Observation
+	Worker     supervisor.WorkerRequestRef
 }
 
 func (r ManagedResumeSpec) validateIdentity(original Spec, predecessor LeadCustody) error {
@@ -58,6 +64,7 @@ func (r ManagedResumeSpec) validateIdentity(original Spec, predecessor LeadCusto
 		w.Action != supervisor.WorkerResume || w.Name != "" || w.SessionID != predecessor.Owner.SessionID ||
 		w.PreviousRequestID != oldWorker.ID || w.WorkingDirectory != oldWorker.WorkingDirectory ||
 		w.ConfigDigest != oldWorker.ConfigDigest || w.ManagedNewV1 == "" || w.ManagedNewV1 != oldWorker.ManagedNewV1 ||
+		w.IRCControl != oldWorker.IRCControl ||
 		w.AllowPrimarySelection != oldWorker.AllowPrimarySelection ||
 		w.GoalPolicyV1 != oldWorker.GoalPolicyV1 || projection.IsZero() ||
 		projection.Predecessor.Host != predecessor.Supervisor || projection.Predecessor.Worker != predecessor.Worker ||
@@ -79,7 +86,7 @@ func (r ManagedResumeSpec) validate(original Spec, predecessor LeadCustody) erro
 	if r.Spec.Worker.ManagedResume.ReadySHA256 != hex.EncodeToString(digest[:]) {
 		return ErrConflict
 	}
-	return nil
+	return r.verifyCohortBinding(predecessor.Binding)
 }
 
 func (r managedResumeContinuation) validate(original continuation) error {
@@ -88,6 +95,11 @@ func (r managedResumeContinuation) validate(original continuation) error {
 	}
 	var host, running, ready, worker, owner bool
 	switch r.Phase {
+	case Ready:
+		if r.Request.Cohort == nil || len(r.Members) != len(r.Request.Cohort.Members) {
+			return ErrConflict
+		}
+		fallthrough
 	case LeadProved:
 		owner = true
 		fallthrough
@@ -126,7 +138,7 @@ func (r managedResumeContinuation) validate(original continuation) error {
 			return ErrConflict
 		}
 	}
-	return nil
+	return r.validateMembers(original)
 }
 
 // InspectManagedResume passively reads an already reserved successor. The
@@ -145,7 +157,7 @@ func (c *Controller) InspectManagedResume(ctx context.Context, predecessor LeadC
 	if err != nil {
 		return zero, false, err
 	}
-	binding, err := c.retainedBinding(predecessor.Spec, record)
+	binding, err := c.managedResumeBinding(ctx, record, len(predecessor.Binding.Conversations) > 1)
 	if err != nil || !reflect.DeepEqual(record.custodyWithBinding(binding), predecessor) {
 		return zero, false, ErrConflict
 	}
@@ -156,7 +168,11 @@ func (c *Controller) InspectManagedResume(ctx context.Context, predecessor LeadC
 	if request.OperationID != operationID || request.validate(predecessor.Spec, predecessor) != nil {
 		return zero, false, ErrConflict
 	}
-	return ManagedResumeProgress{Request: request, Phase: record.Resume.Phase}, true, nil
+	progress := ManagedResumeProgress{Request: request, Phase: record.Resume.Phase}
+	if record.Resume.Worker != nil {
+		progress.Supervisor, progress.Worker = *record.Resume.Supervisor, *record.Resume.Worker
+	}
+	return progress, true, nil
 }
 
 // ResumeManaged stages or passively reconciles one exact archived successor.
@@ -165,9 +181,29 @@ func (c *Controller) InspectManagedResume(ctx context.Context, predecessor LeadC
 func (c *Controller) ResumeManaged(ctx context.Context, predecessor LeadCustody, request ManagedResumeSpec,
 	releaseStopped func() error,
 ) (LeadCustody, error) {
-	if c.Host == nil || c.Worker == nil || releaseStopped == nil || predecessor.Phase != InputProved {
+	if c.Host == nil || c.Worker == nil || releaseStopped == nil || predecessor.Phase != InputProved ||
+		request.Cohort != nil && !c.teamResumeConfigured() {
 		return LeadCustody{}, ErrHeld
 	}
+	if request.Cohort != nil {
+		if c.Admit == nil {
+			return LeadCustody{}, ErrHeld
+		}
+		attempt := *c
+		attempt.Admit = func(ctx context.Context, ref agentbackend.SessionRef, id string) error {
+			if err := c.Admit(ctx, ref, id); err != nil {
+				return err
+			}
+			return c.ResumeTeam.Check(ctx, request)
+		}
+		return attempt.resumeManaged(ctx, predecessor, request, releaseStopped)
+	}
+	return c.resumeManaged(ctx, predecessor, request, releaseStopped)
+}
+
+func (c *Controller) resumeManaged(ctx context.Context, predecessor LeadCustody, request ManagedResumeSpec,
+	releaseStopped func() error,
+) (LeadCustody, error) {
 	original := predecessor.Spec
 	if err := c.admission(ctx, original); err != nil {
 		return LeadCustody{}, err
@@ -176,7 +212,7 @@ func (c *Controller) ResumeManaged(ctx context.Context, predecessor LeadCustody,
 	if err != nil {
 		return LeadCustody{}, err
 	}
-	binding, err := c.retainedBinding(original, record)
+	binding, err := c.managedResumeBinding(ctx, record, request.Cohort != nil)
 	if err != nil || !reflect.DeepEqual(record.custodyWithBinding(binding), predecessor) {
 		return LeadCustody{}, ErrConflict
 	}
@@ -186,14 +222,17 @@ func (c *Controller) ResumeManaged(ctx context.Context, predecessor LeadCustody,
 	if record.Resume == nil {
 		if err := c.checkpoint(record, func(next *continuation) {
 			next.Schema = 2
+			if request.Cohort != nil {
+				next.Schema = 3
+			}
 			next.Resume = &managedResumeContinuation{Request: request, Phase: Accepted}
 		}); err != nil {
 			return LeadCustody{}, err
 		}
-	} else if record.Resume.Request != request {
+	} else if !reflect.DeepEqual(record.Resume.Request, request) {
 		return LeadCustody{}, ErrConflict
 	}
-	if record.Resume.Phase == LeadProved {
+	if record.Resume.Phase == Ready || record.Resume.Phase == LeadProved && request.Cohort == nil {
 		if err := c.admission(ctx, original); err != nil {
 			return LeadCustody{}, err
 		}
@@ -219,7 +258,26 @@ func (c *Controller) ResumeManaged(ctx context.Context, predecessor LeadCustody,
 	if resume.Phase != LeadProved || resume.Owner == nil || *resume.Owner != owner {
 		return LeadCustody{}, ErrHeld
 	}
+	if request.Cohort != nil {
+		if err := c.continueResumeMembers(ctx, record, binding); err != nil {
+			return LeadCustody{}, err
+		}
+	}
 	return record.currentCustody(binding)
+}
+
+func (c *Controller) managedResumeBinding(ctx context.Context, r *continuation, cohort bool) (session.BackendBinding, error) {
+	if !cohort {
+		return c.retainedBinding(r.Spec, r)
+	}
+	if c.ResumeTeam == nil {
+		return session.BackendBinding{}, ErrHeld
+	}
+	binding, err := c.Bindings.LoadRetained(r.Spec.Descriptor.Slug)
+	if err != nil {
+		return session.BackendBinding{}, err
+	}
+	return binding, r.verifyTeamBinding(ctx, binding, c.ResumeTeam.Binding)
 }
 
 func (c *Controller) continueManagedResumeHost(ctx context.Context, record *continuation,
@@ -325,7 +383,7 @@ func (c *Controller) continueManagedResumeWorker(ctx context.Context, record *co
 		r = record.Resume
 		op = supervisor.WorkerWireResume
 	}
-	if r.Phase != WorkerIssued || r.Worker == nil {
+	if (r.Phase != WorkerIssued && r.Phase != LeadProved) || r.Worker == nil {
 		return ownerlaunch.Owner{}, ErrHeld
 	}
 	if err := c.admission(ctx, record.Spec); err != nil {
@@ -354,6 +412,12 @@ func (c *Controller) continueManagedResumeWorker(ctx context.Context, record *co
 	owner := reply.Receipt.Owner
 	if err := c.admission(ctx, record.Spec); err != nil {
 		return ownerlaunch.Owner{}, err
+	}
+	if r.Phase == LeadProved {
+		if r.Owner == nil || *r.Owner != owner {
+			return ownerlaunch.Owner{}, ErrConflict
+		}
+		return owner, nil
 	}
 	if err := c.checkpoint(record, func(next *continuation) {
 		next.Resume.Phase, next.Resume.Owner = LeadProved, &owner

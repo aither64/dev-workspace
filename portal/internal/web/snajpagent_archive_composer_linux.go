@@ -1,0 +1,227 @@
+//go:build linux
+
+package web
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+
+	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
+	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/stop"
+	"github.com/google/uuid"
+)
+
+type archiveComposerCut struct {
+	Digest   string
+	Last     uint64
+	Frontier sessionview.DirectWatermark
+}
+
+func (c archiveComposerCut) coveredBy(bound history.Watermark) bool {
+	return c.Last <= bound.Sequence && (c.Frontier.Sequence < bound.Sequence ||
+		c.Frontier == (sessionview.DirectWatermark{Sequence: bound.Sequence, End: bound.End, SHA256: bound.SHA256}))
+}
+
+func readArchiveComposerCut(ctx context.Context, store *inputdelivery.ManagedStore, ref agentbackend.SessionRef,
+	validate func(inputdelivery.ManagedAttempt) bool,
+) (archiveComposerCut, error) {
+	var cut archiveComposerCut
+	hash := sha256.New()
+	count := 0
+	err := store.ReadComposer(ctx, ref, func(row inputdelivery.ManagedAttempt) bool {
+		if !validate(row) {
+			return false
+		}
+		frontier := sessionview.DirectWatermark(row.Intent.Frontier)
+		if frontier.Sequence == cut.Frontier.Sequence && frontier != cut.Frontier {
+			return false
+		}
+		if frontier.Sequence > cut.Frontier.Sequence {
+			cut.Frontier = frontier
+		}
+		cut.Last = max(cut.Last, frontier.Sequence, row.InputProof.Sequence)
+		encoded, err := json.Marshal(row)
+		if err != nil {
+			return false
+		}
+		digest := sha256.Sum256(encoded)
+		_, _ = hash.Write(digest[:])
+		count++
+		return true
+	})
+	if err != nil {
+		return archiveComposerCut{}, err
+	}
+	if count != 0 {
+		cut.Digest = hex.EncodeToString(hash.Sum(nil))
+	}
+	return cut, nil
+}
+
+type archiveComposerScope struct {
+	ref          agentbackend.ConversationRef
+	owner        ownerlaunch.Owner
+	binding      uint64
+	receipt      SnajpagentReceiptAdmission
+	initialID    string
+	configDigest string
+	provider     string
+	selectable   bool
+	stop         stop.Settled
+	stopID       string
+}
+
+func (s archiveComposerScope) matches(row inputdelivery.ManagedAttempt) bool {
+	key, intent, claim, proof := row.Key, row.Intent, row.Claim, row.InputProof
+	if key.Kind != inputdelivery.ManagedKind("composer") || key.Session != s.ref.Session ||
+		key.Member != s.ref.Member || key.Conversation != s.ref.Incarnation ||
+		intent.BindingRevision != s.binding || claim == nil || claim.SessionID != s.owner.SessionID || claim.InstanceID != s.owner.InstanceID ||
+		claim.RequestID == s.initialID || claim.RequestID == s.stop.PauseID || claim.RequestID == s.stop.CancelID {
+		return false
+	}
+	fields, err := snajpagentReceiptFields(intent.Detail,
+		[]string{"boot", "pid", "receipt_id", "receipt_sha256", "schema", "settings", "start"}, "queue", "stop_operation")
+	if err != nil {
+		return false
+	}
+	var detail struct {
+		Boot          string `json:"boot"`
+		PID           int32  `json:"pid"`
+		ReceiptID     string `json:"receipt_id"`
+		ReceiptSHA256 string `json:"receipt_sha256"`
+		Schema        int    `json:"schema"`
+		Start         uint64 `json:"start"`
+		StopOperation string `json:"stop_operation"`
+	}
+	if json.Unmarshal(intent.Detail, &detail) != nil || detail.Schema != 1 || detail.Boot != s.owner.BootID || detail.PID != s.owner.PID ||
+		detail.Start != s.owner.StartTicks || detail.ReceiptID != s.receipt.ExpectedReceiptID || detail.ReceiptSHA256 != s.receipt.ExpectedReceiptSHA256 ||
+		!s.matchesSettings(fields["settings"]) {
+		return false
+	}
+	if fields["stop_operation"] != nil {
+		operation, err := uuid.Parse(detail.StopOperation)
+		if err != nil || operation.String() != detail.StopOperation || detail.StopOperation != s.stopID ||
+			intent.Frontier.Sequence < s.stop.FinalIdle.Sequence {
+			return false
+		}
+	} else if s.stopID != "" && intent.Frontier.Sequence >= s.stop.FinalIdle.Sequence {
+		return false
+	}
+	if queue := fields["queue"]; queue != nil {
+		if !archiveComposerQueueMatches(queue, intent.Frontier.Sequence) || intent.TurnID != "" {
+			return false
+		}
+	}
+	if proof.State == "" {
+		return row.Retired && !row.InputIssued
+	}
+	if row.Retired || !row.InputIssued || proof.RequestID != claim.RequestID || proof.TurnID != intent.TurnID || !archiveComposerProofDetail(proof.Detail) {
+		return false
+	}
+	if proof.State == inputdelivery.ManagedProofRefused {
+		return proof.Event == "" && proof.Sequence == 0
+	}
+	if proof.State != inputdelivery.ManagedProofAccepted || proof.Sequence <= intent.Frontier.Sequence {
+		return false
+	}
+	switch proof.Event {
+	case "future_turn_queued":
+		return fields["queue"] == nil && intent.TurnID == ""
+	case "future_turn_edited", "future_turn_cancelled":
+		return fields["queue"] != nil && intent.TurnID == ""
+	case "steering_added":
+		return fields["queue"] == nil && snajpagentNativeID.MatchString(intent.TurnID)
+	default:
+		return false
+	}
+}
+
+func (s archiveComposerScope) matchesSettings(raw json.RawMessage) bool {
+	if _, err := snajpagentReceiptFields(raw, []string{"authority_revision", "catalog_revision", "config_digest",
+		"effort", "host_provider", "model", "provider", "selectable"}); err != nil {
+		return false
+	}
+	var settings struct {
+		AuthorityRevision string `json:"authority_revision"`
+		CatalogRevision   string `json:"catalog_revision"`
+		ConfigDigest      string `json:"config_digest"`
+		Effort            string `json:"effort"`
+		HostProvider      string `json:"host_provider"`
+		Model             string `json:"model"`
+		Provider          string `json:"provider"`
+		Selectable        bool   `json:"selectable"`
+	}
+	return json.Unmarshal(raw, &settings) == nil && settings.ConfigDigest == s.configDigest && settings.Selectable == s.selectable &&
+		settings.HostProvider == s.provider && validSnajpagentFrontierSelection(snajpagentFrontierSelection{
+		HostProvider: settings.HostProvider, Provider: settings.Provider, Model: settings.Model, Effort: settings.Effort,
+		ConfigDigest: settings.ConfigDigest, AuthorityRevision: settings.AuthorityRevision,
+		CatalogRevision: settings.CatalogRevision, Selectable: settings.Selectable,
+	})
+}
+
+func archiveComposerQueueMatches(raw json.RawMessage, seq uint64) bool {
+	if _, err := snajpagentReceiptFields(raw, []string{"queue_id", "queue_seq", "text_seq"}); err != nil {
+		return false
+	}
+	var target struct {
+		ID       string `json:"queue_id"`
+		Sequence uint64 `json:"queue_seq"`
+		Text     uint64 `json:"text_seq"`
+	}
+	return json.Unmarshal(raw, &target) == nil && snajpagentNativeID.MatchString(target.ID) &&
+		target.Sequence > 0 && target.Sequence <= target.Text && target.Text <= seq
+}
+
+func archiveComposerProofDetail(raw json.RawMessage) bool {
+	if _, err := snajpagentReceiptFields(raw, []string{"diagnostic", "schema"}); err != nil {
+		return false
+	}
+	var data snajpagentDirectProofDetail
+	return json.Unmarshal(raw, &data) == nil && data.Schema == 1
+}
+
+func archiveComposerStopID(root string, ref agentbackend.ConversationRef, settled stop.Settled) (string, error) {
+	if settled == (stop.Settled{}) {
+		return "", nil
+	}
+	intent, err := (stop.Store{Root: root}).Load(ref)
+	if err != nil || intent.PauseID != settled.PauseID || intent.CancelID != settled.CancelID || intent.FinalIdle != settled.FinalIdle {
+		return "", sessionlaunch.ErrHeld
+	}
+	return intent.OperationID, nil
+}
+
+func checkArchivedComposerCut(ctx context.Context, store *inputdelivery.ManagedStore, sample SnajpagentArchiveSample) error {
+	ref := archiveCommunicationRef(sample)
+	cut, err := readArchiveComposerCut(ctx, store, ref.Session, func(row inputdelivery.ManagedAttempt) bool {
+		return row.Key.Member == ref.Member && row.Key.Conversation == ref.Incarnation && row.Claim != nil &&
+			row.Claim.SessionID == sample.Owner.SessionID && row.Claim.InstanceID == sample.Owner.InstanceID
+	})
+	bound := history.Watermark{Sequence: sample.Journal.Sequence, End: sample.Journal.End, SHA256: sample.Journal.SHA256}
+	if err != nil || cut.Digest != sample.ComposerSHA256 || !cut.coveredBy(bound) {
+		return sessionlaunch.ErrHeld
+	}
+	return nil
+}
+
+func checkSnajpagentArchiveDeliveries(ctx context.Context, scope SnajpagentReceiptScope, sample SnajpagentArchiveSample,
+	check func(context.Context) error,
+) error {
+	if err := checkSnajpagentArchiveCommunication(ctx, scope.UserStateRoot, sample); err != nil || sample.ComposerSHA256 == "" {
+		return err
+	}
+	store, err := openSnajpagentArchiveDelivery(ctx, scope, 2, check)
+	if err != nil {
+		return err
+	}
+	err = checkArchivedComposerCut(ctx, store, sample)
+	return errors.Join(err, store.Close(context.WithoutCancel(ctx)))
+}

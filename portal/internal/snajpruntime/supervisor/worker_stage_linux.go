@@ -76,7 +76,11 @@ func stageWorker(instanceDirectory string, host Observation, request WorkerReque
 			return WorkerRequestRef{}, err
 		}
 		member := filepath.Dir(filepath.Dir(path))
-		if _, err := readWorkerConfig(filepath.Join(member, "config.ini"), request.ConfigDigest); err != nil {
+		config := filepath.Join(member, "config.ini")
+		if request.Action == WorkerResume {
+			config = configSnapshot(member, request.PreviousRequestID)
+		}
+		if _, err := readWorkerConfig(config, request.ConfigDigest); err != nil {
 			return WorkerRequestRef{}, err
 		}
 	}

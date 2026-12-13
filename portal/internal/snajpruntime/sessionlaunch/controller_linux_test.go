@@ -852,6 +852,45 @@ func TestManagedNewControllerBindsExactStagedCommitment(t *testing.T) {
 }
 
 func TestManagedResumePersistsSuccessorWithoutChangingOriginalInput(t *testing.T) {
+	testManagedResume(t, false)
+}
+
+func TestManagedTeamResumePublishesOnlyAfterPassiveMemberRecovery(t *testing.T) {
+	testManagedResume(t, true)
+}
+
+type resumeTeamPeer struct {
+	*peers
+	member   ManagedResumeMemberSpec
+	ready    supervisor.WorkerReceipt
+	exchange []supervisor.WorkerOperation
+}
+
+func (p *resumeTeamPeer) StageMember(host supervisor.Observation, request supervisor.WorkerRequest) (supervisor.WorkerRequestRef, error) {
+	if host != p.supervisor || request != p.member.Request {
+		p.t.Fatal("staged a different archived member")
+	}
+	return supervisor.MemberStageRef(host, request)
+}
+
+func (p *resumeTeamPeer) ExchangeMember(_ context.Context, fresh hostcontroller.HostObservation, host supervisor.Observation,
+	uid uint32, op supervisor.WorkerOperation, worker supervisor.WorkerRequestRef, previous ...ownerlaunch.Owner,
+) (supervisor.WorkerWireReply, error) {
+	ref, err := supervisor.MemberStageRef(host, p.member.Request)
+	if err != nil || fresh != p.host || host != p.supervisor || uid != p.spec.WorkspaceUID ||
+		worker != ref || len(previous) != 1 || previous[0] != p.ready.PreviousOwner {
+		p.t.Fatal("member exchange escaped the frozen replacement")
+	}
+	p.exchange = append(p.exchange, op)
+	if op == supervisor.WorkerWireResume {
+		return supervisor.WorkerWireReply{}, errLost
+	}
+	return supervisor.WorkerWireReply{Request: supervisor.WorkerWireRequest{Version: supervisor.MemberWorkerWireVersion,
+		Operation: op, Host: host.WorkerHost(), Worker: worker}, Outcome: supervisor.WorkerFound, Receipt: &p.ready}, nil
+}
+
+func testManagedResume(t *testing.T, cohort bool) {
+	t.Helper()
 	c, spec, p := fixture(t)
 	spec.Worker.ManagedNewV1 = strings.Repeat("7", 64)
 	spec.Worker.AllowPrimarySelection = true
@@ -872,7 +911,38 @@ func TestManagedResumePersistsSuccessorWithoutChangingOriginalInput(t *testing.T
 	if err != nil || ready.Phase != Ready {
 		t.Fatalf("original ready = %+v, %v", ready, err)
 	}
-	predecessor, err := c.OpenLead(t.Context(), spec.creationRef(), ready.Binding, permitCustodyRead)
+	binding := ready.Binding
+	memberOwner := p.owner
+	slot := session.BackendConversation{Address: "implementer0", Incarnation: strings.Repeat("d", 64), State: "creating"}
+	if cohort {
+		memberOwner.SessionID, memberOwner.InstanceID = strings.Repeat("c", 32), strings.Repeat("d", 32)
+		memberOwner.PID++
+		snapshot, err := c.Bindings.LoadSnajpagentBindingSnapshot(spec.Descriptor.Slug)
+		if err != nil {
+			t.Fatal(err)
+		}
+		snapshot, err = c.Bindings.AppendSnajpagentMember(t.Context(), snapshot, slot, c.Admit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		binding = snapshot.Binding()
+		binding.Revision++
+		slot.State, slot.NativeID = "ready", memberOwner.SessionID
+		binding.Conversations[1] = slot
+		if _, err := c.Bindings.CompareAndSwapSnajpagent(t.Context(), snapshot, binding, c.Admit); err != nil {
+			t.Fatal(err)
+		}
+	}
+	verifyTeam := func(_ context.Context, original, current session.BackendBinding) error {
+		if !reflect.DeepEqual(original, ready.Binding) || !reflect.DeepEqual(current, binding) {
+			return ErrConflict
+		}
+		return nil
+	}
+	open := func(controller *Controller) (LeadCustody, error) {
+		return controller.OpenTeamLead(t.Context(), spec.creationRef(), binding, permitCustodyRead, verifyTeam)
+	}
+	predecessor, err := open(c)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -900,6 +970,55 @@ func TestManagedResumePersistsSuccessorWithoutChangingOriginalInput(t *testing.T
 		},
 	}
 	request := ManagedResumeSpec{OperationID: strings.Repeat("5", 64), Spec: next}
+	var team *resumeTeamPeer
+	memberReleases := 0
+	if cohort {
+		prior := supervisor.WorkerRequest{ID: "22222222-2222-4222-8222-cccccccccccc",
+			Member: slot.Address, Action: supervisor.WorkerStart, WorkingDirectory: spec.Worker.WorkingDirectory,
+			ConfigDigest: spec.Worker.ConfigDigest, Name: "fixture/implementer0", ManagedNewV1: strings.Repeat("c", 64),
+			HostToolSHA256: strings.Repeat("d", 64), MemberIncarnation: slot.Incarnation, AddID: "22222222-2222-4222-8222-dddddddddddd"}
+		priorRef, err := supervisor.MemberStageRef(predecessor.Supervisor, prior)
+		if err != nil {
+			t.Fatal(err)
+		}
+		first := sessionview.Receipt{RequestID: strings.Repeat("e", 32), Sequence: 2, Status: sessionview.Committed, Event: "input_received"}
+		worker := prior
+		worker.ID, worker.Action, worker.Name, worker.SessionID, worker.PreviousRequestID =
+			"22222222-2222-4222-8222-eeeeeeeeeeee", supervisor.WorkerResume, "", memberOwner.SessionID, prior.ID
+		worker.ManagedResume = supervisor.ManagedResumeProjection{Predecessor: supervisor.ManagedResumePredecessor{
+			Host: predecessor.Supervisor, Worker: priorRef, EnvironmentDigest: strings.Repeat("6", 64)}, Owner: memberOwner,
+			ReadySHA256: strings.Repeat("7", 64), Cut: "1:5:1:6:1:7:41:8192:" + strings.Repeat("a", 64) + ":2:" + first.RequestID}
+		member := ManagedResumeMemberSpec{Request: worker, FirstInput: first}
+		bound, err := json.Marshal(binding)
+		if err != nil {
+			t.Fatal(err)
+		}
+		request.Cohort = &ManagedResumeCohort{BindingSHA256: fmt.Sprintf("%x", sha256.Sum256(bound)),
+			RosterSHA256: strings.Repeat("a", 64), Members: []ManagedResumeMemberSpec{member}}
+		successor := memberOwner
+		successor.InstanceID, successor.PID = strings.Repeat("f", 32), memberOwner.PID+1
+		team = &resumeTeamPeer{peers: p, member: member, ready: supervisor.WorkerReceipt{
+			RequestID: worker.ID, State: supervisor.WorkerReady, Owner: successor, PreviousOwner: memberOwner}}
+		c.Worker = team
+		c.ResumeTeam = &ManagedResumeTeamAdmission{Binding: verifyTeam,
+			Check: func(_ context.Context, got ManagedResumeSpec) error {
+				if !reflect.DeepEqual(got, request) {
+					return ErrConflict
+				}
+				return nil
+			}, ReleaseStopped: func(_ context.Context, got ManagedResumeMemberSpec) error {
+				if got != member {
+					return ErrConflict
+				}
+				memberReleases++
+				return nil
+			}, VerifyReady: func(_ context.Context, got ManagedResumeMemberCustody) error {
+				if got.Spec != member || got.Ready != team.ready {
+					return ErrConflict
+				}
+				return nil
+			}}
+	}
 	p.spec = next
 	p.expectedPredecessor = &predecessor.Running.InvocationRef
 	p.previousOwner = predecessor.Owner
@@ -924,23 +1043,47 @@ func TestManagedResumePersistsSuccessorWithoutChangingOriginalInput(t *testing.T
 	}
 	checkCalls(t, p, "host-prepare", "host-start", "observe", "worker-stage", "worker-resume")
 	stored, found, err := cold(c).InspectManagedResume(t.Context(), predecessor, request.OperationID)
-	if err != nil || !found || stored.Request != request || stored.Phase != WorkerIssued {
+	if err != nil || !found || !reflect.DeepEqual(stored.Request, request) || stored.Phase != WorkerIssued {
 		t.Fatalf("stored managed successor = %+v, found=%v, %v", stored, found, err)
 	}
 	p.workerResumeErr = nil
-	current, err := cold(c).ResumeManaged(t.Context(), predecessor, request, func() error {
-		t.Fatal("issued managed successor recovery released the stopped cut again")
-		return errors.New("unreachable")
-	})
+	resume := func() (LeadCustody, error) {
+		return cold(c).ResumeManaged(t.Context(), predecessor, request, func() error {
+			t.Fatal("issued managed successor recovery released the stopped cut again")
+			return errors.New("unreachable")
+		})
+	}
+	if cohort {
+		if _, err := resume(); !errors.Is(err, errLost) || memberReleases != 1 {
+			t.Fatal("did not retain the exact lost member Resume", err)
+		}
+		checkCalls(t, p, "host-inspect", "observe", "worker-inspect")
+		if _, err := open(cold(c)); !errors.Is(err, ErrHeld) {
+			t.Fatal("a successor lead escaped before the entire cohort was proved", err)
+		}
+	}
+	current, err := resume()
 	if err != nil || current.Spec != next || current.Owner != p.owner || current.Input != predecessor.Input || releases != 1 {
 		t.Fatalf("managed successor = %+v, releases=%d, %v", current, releases, err)
 	}
 	checkCalls(t, p, "host-inspect", "observe", "worker-inspect")
-	reopened, err := cold(c).OpenLead(t.Context(), spec.creationRef(), ready.Binding, permitCustodyRead)
+	if cohort && (!reflect.DeepEqual(team.exchange, []supervisor.WorkerOperation{supervisor.WorkerWireResume, supervisor.WorkerWireInspect}) ||
+		memberReleases != 1 || len(current.Members) != 1 || current.Members[0].Ready != team.ready) {
+		t.Fatal("successor cohort was not published from the exact passive receipt")
+	}
+	reopened, err := open(cold(c))
 	if err != nil || !reflect.DeepEqual(reopened, current) {
 		t.Fatalf("cold successor custody = %+v, %v", reopened, err)
 	}
-	original, err := cold(c).OpenOriginalLead(t.Context(), spec.creationRef(), ready.Binding, permitCustodyRead)
+	single, err := cold(c).OpenLead(t.Context(), spec.creationRef(), binding, permitCustodyRead)
+	if cohort {
+		if !errors.Is(err, ErrConflict) {
+			t.Fatal("the conventional lead reader admitted a member suffix", err)
+		}
+	} else if err != nil || !reflect.DeepEqual(single, current) {
+		t.Fatal("the conventional lead reader lost sole-lead successor custody", err)
+	}
+	original, err := cold(c).OpenOriginalTeamLead(t.Context(), spec.creationRef(), binding, permitCustodyRead, verifyTeam)
 	if err != nil || !reflect.DeepEqual(original, predecessor) {
 		t.Fatalf("cold predecessor custody = %+v, %v", original, err)
 	}

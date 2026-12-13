@@ -124,6 +124,23 @@ func TestSnajpagentArchivePairPersistsOnlyForwardReceiptTransitions(t *testing.T
 	if err := cutPair.persist(issued); err == nil {
 		t.Fatal("issuance replaced the frozen communication scope")
 	}
+	composer := record
+	composer.Schema, composer.Sample.ComposerSHA256 = 3, strings.Repeat("d", 64)
+	write(".archive.json", 6, composer)
+	composerBound := composer
+	composerBound.Phase, composerBound.Request.Generation = "bound", 10
+	write(".archive-cleanup.json", 5, composerBound)
+	composerPair, err := readSnajpagentArchivePair(options)
+	if err != nil || composerPair.journal.record != composerBound || composerPair.sidecar.record != composerBound {
+		t.Fatal("the frozen Composer cut did not survive an interrupted journal update", err)
+	}
+	combined := composer
+	combined.Sample.CommunicationSHA256 = versioned.Sample.CommunicationSHA256
+	combinedBound := composerBound
+	combinedBound.Sample = combined.Sample
+	if archiveRecordNext(combined, combinedBound) {
+		t.Fatal("a Composer cut bypassed required Communication quiescing")
+	}
 	// Once ordinary Archive has moved tracking, only an already-drained
 	// record is eligible for passive verification.
 	drained := prepared

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
@@ -81,6 +82,7 @@ type SnajpagentArchiveSample struct {
 	ControlGroup        string                              `json:"control_group"`
 	Journal             ownerlaunch.StoppedJournalSnapshot  `json:"journal"`
 	CommunicationSHA256 string                              `json:"communication_sha256,omitempty"`
+	ComposerSHA256      string                              `json:"composer_sha256,omitempty"`
 	Worker              supervisor.ManagedResumePredecessor `json:"worker"`
 }
 
@@ -163,7 +165,7 @@ func (s *Server) preflightSnajpagentArchive(ctx context.Context, request session
 	recheck := func(ctx context.Context) error {
 		return recheckSnajpagentReceiptAdmission(ctx, scope, admit, proof)
 	}
-	last, communicationPlan, err := readSnajpagentArchiveInputs(ctx, scope, ref, lead, proof, settled, services.storeVersion, recheck)
+	last, communicationPlan, composer, err := readSnajpagentArchiveInputs(ctx, scope, ref, lead, proof, settled, services, recheck)
 	if err != nil || recheck(ctx) != nil ||
 		communicationPlan.cut.Digest != "" && (s.config.SnajpagentNew == nil || s.config.SnajpagentNew.CheckTeam == nil || s.config.SnajpagentNew.CheckTeam(ctx) != nil) ||
 		access.requireCommunicationExpired && communicationPlan.cut.Active {
@@ -177,7 +179,9 @@ func (s *Server) preflightSnajpagentArchive(ctx context.Context, request session
 		return nil
 	}
 	snapshot, err := verifySnajpagentArchiveIdle(ctx, services, lead, ref, settled, last, recheck, reopen, local)
-	if err != nil || !local(ctx) {
+	if err != nil || !local(ctx) || !composer.coveredBy(history.Watermark{
+		Sequence: snapshot.Sequence, End: snapshot.End, SHA256: snapshot.SHA256,
+	}) {
 		return sample, sessionlaunch.ErrHeld
 	}
 	readLaunch := services.launch
@@ -204,6 +208,7 @@ func (s *Server) preflightSnajpagentArchive(ctx context.Context, request session
 		ReceiptID: proof.ExpectedReceiptID, ReceiptSHA256: proof.ExpectedReceiptSHA256,
 		Socket: filepath.Join(lead.Spec.InstanceDirectory, "control.sock"), ControlGroup: lead.Running.ControlGroup,
 		Journal: snapshot, Worker: projection.Predecessor, CommunicationSHA256: communicationPlan.cut.Digest,
+		ComposerSHA256: composer.Digest,
 	}
 	if access.communicationExpected != nil {
 		if sample != *access.communicationExpected || check(ctx) != nil {
@@ -327,21 +332,23 @@ func openSnajpagentArchiveDelivery(ctx context.Context, scope SnajpagentReceiptS
 }
 
 func readSnajpagentArchiveInputs(ctx context.Context, scope SnajpagentReceiptScope, ref agentbackend.ConversationRef,
-	lead sessionlaunch.LeadCustody, proof SnajpagentReceiptAdmission, settled stop.Settled, storeVersion int,
+	lead sessionlaunch.LeadCustody, proof SnajpagentReceiptAdmission, settled stop.Settled, services snajpagentArchiveServices,
 	check func(context.Context) error,
-) (uint64, archiveCommunicationPlan, error) {
+) (uint64, archiveCommunicationPlan, archiveComposerCut, error) {
 	var zero archiveCommunicationPlan
+	var composer archiveComposerCut
 	communications, err := communication.NewStore(scope.UserStateRoot, scope.Workspace)
 	if err != nil {
-		return 0, zero, err
+		return 0, zero, composer, err
 	}
 	cut, err := communications.ReadSnajpagentLifecycle(ctx, ref)
 	if err != nil || check(ctx) != nil {
-		return 0, zero, sessionlaunch.ErrHeld
+		return 0, zero, composer, sessionlaunch.ErrHeld
 	}
+	storeVersion := services.storeVersion
 	store, err := openSnajpagentArchiveDelivery(ctx, scope, storeVersion, check)
 	if err != nil {
-		return 0, zero, err
+		return 0, zero, composer, err
 	}
 	last := lead.Input.Sequence
 	pending := false
@@ -367,15 +374,25 @@ func readSnajpagentArchiveInputs(ctx context.Context, scope SnajpagentReceiptSco
 			return ok
 		})
 	}
+	if err == nil && !pending && !team {
+		var stopID string
+		stopID, err = archiveComposerStopID(scope.UserStateRoot, ref, settled)
+		if err == nil {
+			composerScope := archiveComposerScope{ref: ref, owner: lead.Owner, binding: lead.Binding.Revision,
+				receipt: proof, initialID: lead.Input.RequestID, configDigest: lead.Spec.Worker.ConfigDigest,
+				provider: services.gateway, selectable: lead.Spec.Worker.AllowPrimarySelection, stop: settled, stopID: stopID}
+			composer, err = readArchiveComposerCut(ctx, store, ref.Session, composerScope.matches)
+		}
+	}
 	closeErr := store.Close(context.WithoutCancel(ctx))
 	if pending || team || err != nil || closeErr != nil {
-		return 0, zero, sessionlaunch.ErrHeld
+		return 0, zero, archiveComposerCut{}, sessionlaunch.ErrHeld
 	}
 	communicationSequence, err := plan.resolve(ctx, lead, check)
 	if err != nil {
-		return 0, zero, err
+		return 0, zero, archiveComposerCut{}, err
 	}
-	return max(last, communicationSequence), plan, ctx.Err()
+	return max(last, communicationSequence, composer.Last), plan, composer, ctx.Err()
 }
 
 func snajpagentArchiveDirectSequence(ref agentbackend.ConversationRef, lead sessionlaunch.LeadCustody,
@@ -389,16 +406,42 @@ func snajpagentArchiveDirectSequence(ref agentbackend.ConversationRef, lead sess
 	if id == lead.Input.RequestID || id == settled.PauseID || id == settled.CancelID {
 		return 0, false
 	}
+	var detail struct {
+		Revision string `json:"protected_direct_revision"`
+		Plan     string `json:"plan_context"`
+	}
+	if json.Unmarshal(row.Intent.Detail, &detail) != nil || detail.Revision != "" && !messageDigestPattern.MatchString(detail.Revision) {
+		return 0, false
+	}
 	intent := snajpagentDirectIntent{Recipient: ref, BrowserID: row.Key.ExternalID, Text: row.Intent.Wire,
-		Selection: row.Intent.Selection, Frontier: sessionview.DirectWatermark(row.Intent.Frontier)}
+		Selection: row.Intent.Selection, Frontier: sessionview.DirectWatermark(row.Intent.Frontier),
+		ProtectedDirectRevision: detail.Revision}
 	delivery := snajpagentDirectDelivery{intent: intent, key: row.Key, admission: proof,
 		access: snajpagentDirectAccess{Owner: lead.Owner}}
 	want := delivery.reservation(id, row.Intent.ControllerGeneration)
+	if detail.Plan != "" {
+		planKey, plan := strings.CutPrefix(detail.Plan, "plan:")
+		turn, digest, valid := strings.Cut(planKey, ":")
+		if !plan || !valid || !snajpagentNativeID.MatchString(turn) || !messageDigestPattern.MatchString(digest) ||
+			intent.Text != "Implement the plan." || detail.Revision == "" {
+			return 0, false
+		}
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(want.Intent.Detail, &fields) != nil {
+			return 0, false
+		}
+		fields["plan_context"], _ = json.Marshal(detail.Plan)
+		want.Intent.Detail, _ = json.Marshal(fields)
+	}
 	if !reflect.DeepEqual(want.Intent, row.Intent) || *want.Claim != *row.Claim {
 		return 0, false
 	}
 	owner := sessionview.Identity{SessionID: lead.Owner.SessionID, InstanceID: lead.Owner.InstanceID}
-	request, err := sessionview.NewDirectRequest(owner, id, row.Intent.ControllerGeneration, intent.Frontier, intent.Text)
+	var guard []string
+	if detail.Revision != "" {
+		guard = append(guard, detail.Revision)
+	}
+	request, err := sessionview.NewDirectRequest(owner, id, row.Intent.ControllerGeneration, intent.Frontier, intent.Text, guard...)
 	if err != nil {
 		return 0, false
 	}

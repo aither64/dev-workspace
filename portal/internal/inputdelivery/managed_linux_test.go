@@ -119,6 +119,41 @@ func TestManagedStoreFixedPathFreshCreateAndColdOpen(t *testing.T) {
 	}
 }
 
+func TestManagedReadComposerRejectsAnUnprovedRowAtTheExactPrefix(t *testing.T) {
+	ctx := t.Context()
+	root, scope := managedProvisionFixture(t)
+	store, err := ProvisionManaged(ctx, root, scope, testGate, managedFirstUseAllow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close(context.Background())
+	direct := managedFixture(scope.Workspace, ManagedDirect)
+	if won, err := store.CAS(ctx, nil, direct, managedAllow); err != nil || !won {
+		t.Fatal("could not seed the neighboring Direct arm", err)
+	}
+	check := func(ManagedAttempt) bool {
+		t.Fatal("an unproved Composer row reached the lifecycle predicate")
+		return false
+	}
+	if err := store.ReadComposer(ctx, direct.Key.Session, check); err != nil {
+		t.Fatal("the reader searched the neighboring Direct arm", err)
+	}
+	if _, err := store.db.ExecContext(ctx, `UPDATE managed_attempts SET kind='composer' WHERE kind='direct'`); err != nil {
+		t.Fatal(err)
+	}
+	other := direct.Key.Session
+	other.Incarnation = strings.Repeat("d", 64)
+	if err := store.ReadComposer(ctx, other, check); err != nil {
+		t.Fatal("a foreign incarnation affected the selected prefix", err)
+	}
+	if err := store.ReadComposer(ctx, direct.Key.Session, check); !errors.Is(err, ErrInvalid) {
+		t.Fatal("the selected malformed Composer row did not hold lifecycle", err)
+	}
+	if found, err := store.HasMemberAttempts(ctx, direct.Key.Session); err != nil || found {
+		t.Fatal("Composer changed the Team predicate", err)
+	}
+}
+
 func TestManagedReadDirectExactPrefixHotReopen(t *testing.T) {
 	ctx := t.Context()
 	root, scope := managedProvisionFixture(t)

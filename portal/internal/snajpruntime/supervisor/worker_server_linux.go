@@ -33,8 +33,9 @@ type workerServer struct {
 }
 
 type workerOutcomeWitness struct {
-	ref     WorkerRequestRef
-	receipt WorkerReceipt
+	ref      WorkerRequestRef
+	receipt  WorkerReceipt
+	channels startedWriterChannels
 }
 
 func (s *workerServer) handle(ctx context.Context, wire WorkerWireRequest) WorkerWireReply {
@@ -51,7 +52,8 @@ func (s *workerServer) handle(ctx context.Context, wire WorkerWireRequest) Worke
 	if err != nil {
 		return reply
 	}
-	if (member || request.ManagedNewV1 != "") && !s.scope.permitsLaunchMode(request) {
+	if (member || request.ManagedNewV1 != "") && !s.scope.permitsLaunchMode(request) ||
+		member && request.Action == WorkerResume && s.team == nil {
 		return reply
 	}
 	if wire.Operation == WorkerWireInspect {
@@ -114,10 +116,6 @@ launch:
 	defer started.close()
 	switch {
 	case err == nil:
-		if !member && request.ManagedNewV1 != "" && receipt.State == WorkerReady {
-			// A successful managed launch has already synced the Ready directory.
-			s.managedReady.Store(&workerOutcomeWitness{ref: wire.Worker, receipt: receipt})
-		}
 		reply.Receipt, reply.Outcome = &receipt, WorkerFound
 	case errors.Is(err, ErrWorkerHeld):
 		reply.Outcome = WorkerHeld
@@ -127,14 +125,28 @@ launch:
 	case errors.Is(err, ErrWorkerConflict):
 		reply.Outcome = WorkerConflict
 	}
-	if member && reply.Receipt != nil && reply.valid() &&
+	witness := workerOutcomeWitness{ref: wire.Worker, receipt: receipt}
+	memberResume := member && request.Action == WorkerResume
+	if reply.Outcome == WorkerFound && receipt.State == WorkerReady {
+		if memberResume && !reply.validForPrevious(request.ManagedResume.Owner) {
+			return WorkerWireReply{Request: wire, Outcome: WorkerHeld}
+		}
+		requireChannels := request.Action == WorkerResume && (memberResume || request.IRCControl)
+		witness, err = s.retainWriterChannels(ctx, witness, request, &started, requireChannels)
+		if err != nil {
+			return WorkerWireReply{Request: wire, Outcome: WorkerHeld}
+		}
+		if !member && request.ManagedNewV1 != "" {
+			// A recovered Ready requires this invocation's synced record and
+			// any fresh channels named by the replacement request.
+			s.managedReady.Store(&witness)
+		}
+	}
+	if member && reply.Receipt != nil && reply.validForPrevious(request.ManagedResume.Owner) &&
 		(reply.Outcome == WorkerFound && receipt.State == WorkerReady ||
 			reply.Outcome == WorkerHeld && receipt.State == WorkerRefused) {
 		// In either case launch synced the terminal record before returning.
-		s.memberOutcomes.Store(request.Member, workerOutcomeWitness{ref: wire.Worker, receipt: receipt})
-	}
-	if reply.Outcome == WorkerFound && receipt.State == WorkerReady {
-		s.retainWriterChannels(ctx, wire.Worker, request, receipt, &started)
+		s.memberOutcomes.Store(request.Member, witness)
 	}
 	return reply
 }
@@ -156,7 +168,8 @@ func (s *workerServer) inspect(ctx context.Context, wire WorkerWireRequest, requ
 	receipt, outcome := s.lookup(request)
 	if wire.Version == WorkerWireVersion && request.ManagedNewV1 != "" && receipt != nil && receipt.State == WorkerReady {
 		witness := s.managedReady.Load()
-		if witness == nil || witness.ref != wire.Worker || witness.receipt != *receipt {
+		if witness == nil || witness.ref != wire.Worker || witness.receipt != *receipt ||
+			request.Action == WorkerResume && !witness.channels.prove(request) {
 			return nil, WorkerHeld
 		}
 	}
@@ -164,6 +177,9 @@ func (s *workerServer) inspect(ctx context.Context, wire WorkerWireRequest, requ
 		value, _ := s.memberOutcomes.Load(request.Member)
 		witness, ok := value.(workerOutcomeWitness)
 		if !ok || witness.ref != wire.Worker || witness.receipt != *receipt {
+			return nil, WorkerHeld
+		}
+		if receipt.State == WorkerReady && request.Action == WorkerResume && !witness.channels.prove(request) {
 			return nil, WorkerHeld
 		}
 	}

@@ -260,7 +260,7 @@ func TestManagedResumeReplacesExactStoppedPredecessorOnce(t *testing.T) {
 	scope.managedNew = true
 	scope.managedSessionV1 = true
 	request.ManagedNewV1 = strings.Repeat("c", 64)
-	request.AllowPrimarySelection = true
+	request.AllowPrimarySelection, request.IRCControl = true, true
 	if err := os.Mkdir(filepath.Join(directory, "requests"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -283,11 +283,11 @@ func TestManagedResumeReplacesExactStoppedPredecessorOnce(t *testing.T) {
 	next.Host.Descriptor.ReplacesRequestID = scope.Host.Descriptor.RequestID
 	next.Host.Digest = strings.Repeat("e", 64)
 	next.Host.InvocationID = strings.Repeat("f", 32)
-	cut := "1:2:1:3:1:4:42:8192:" + strings.Repeat("a", 64) + ":1:" + strings.Repeat("d", 32)
+	cut := "1:2:1:3:1:4:42:8192:" + strings.Repeat("a", 64) + ":1:" + strings.Repeat("d", 32) + ":" + strings.Repeat("e", 32) + ".7.8.9.10"
 	resume := WorkerRequest{
 		ID: resumeID, Member: "lead", Action: WorkerResume, WorkingDirectory: request.WorkingDirectory,
 		ConfigDigest: request.ConfigDigest, SessionID: oldOwner.SessionID, PreviousRequestID: request.ID,
-		ManagedNewV1: request.ManagedNewV1, AllowPrimarySelection: true,
+		ManagedNewV1: request.ManagedNewV1, AllowPrimarySelection: true, IRCControl: true,
 		ManagedResume: ManagedResumeProjection{
 			Predecessor: old.Predecessor, Owner: oldOwner, ReadySHA256: strings.Repeat("b", 64), Cut: cut,
 		},
@@ -299,6 +299,14 @@ func TestManagedResumeReplacesExactStoppedPredecessorOnce(t *testing.T) {
 	newOwner := oldOwner
 	newOwner.InstanceID = strings.Repeat("8", 32)
 	starts := 0
+	withoutIRC := resume
+	withoutIRC.IRCControl = false
+	if _, err := launchWorker(t.Context(), next, withoutIRC, func(context.Context, ownerlaunch.Request) (ownerlaunch.Owner, error) {
+		t.Fatal("an ineligible replacement shed the original IRC channel")
+		return ownerlaunch.Owner{}, nil
+	}, prohibitVerify(t)); !errors.Is(err, ErrWorkerHeld) {
+		t.Fatal("IRC eligibility disappeared from the resumed lead request", err)
+	}
 	receipt, err := launchWorker(t.Context(), next, resume, func(_ context.Context, native ownerlaunch.Request) (ownerlaunch.Owner, error) {
 		starts++
 		if native.SessionID != oldOwner.SessionID || native.ResumeCut != cut || native.ManagedNewV1 != request.ManagedNewV1 ||
@@ -323,6 +331,116 @@ func TestManagedResumeReplacesExactStoppedPredecessorOnce(t *testing.T) {
 	projection, err := ReadWorkerLaunch(next.InstanceDirectory, next.Host, newRef, newOwner, next.Executable, next.AuthDirectory)
 	if err != nil || projection.Native.ResumeCut != cut || projection.Predecessor.Worker != newRef || projection.Request != resume {
 		t.Fatalf("successor projection = %+v, %v", projection, err)
+	}
+}
+
+func TestManagedMemberResumePreservesTheExactNamedPredecessor(t *testing.T) {
+	scope, request, _ := workerFixture(t)
+	scope.Executable = filepath.Join(scope.Host.Descriptor.AppStorePath, "bin", "snajpagent")
+	scope.managedNew = true
+	request.ManagedNewV1, request.HostToolSHA256 = strings.Repeat("a", 64), strings.Repeat("c", 64)
+	request.IRCControl = true
+	member, wire, directory := stageMemberOutcomeFixture(t, scope, request, "implementer0", startID, laterID)
+	if err := os.Mkdir(filepath.Join(directory, "dotdir"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	oldOwner := workerIdentity(scope)
+	if receipt, err := launchWorker(t.Context(), scope, member,
+		func(context.Context, ownerlaunch.Request) (ownerlaunch.Owner, error) { return oldOwner, nil }, prohibitVerify(t)); err != nil || receipt.State != WorkerReady {
+		t.Fatal("member predecessor did not reach Ready", err)
+	}
+	old, err := ReadWorkerLaunch(scope.InstanceDirectory, scope.Host, wire.Worker, oldOwner, scope.Executable, scope.AuthDirectory)
+	if err != nil || !old.Predecessor.Valid() || old.Native.SessionID != "" {
+		t.Fatal("missing named predecessor evidence", err)
+	}
+	next := scope
+	next.Host.Descriptor.RequestID, next.Host.Descriptor.ReplacesRequestID = resumeID, scope.Host.Descriptor.RequestID
+	next.Host.Digest, next.Host.InvocationID = strings.Repeat("e", 64), strings.Repeat("f", 32)
+	resume := member
+	resume.ID, resume.Action, resume.Name, resume.SessionID, resume.PreviousRequestID = resumeID, WorkerResume, "", oldOwner.SessionID, member.ID
+	resume.ManagedResume = ManagedResumeProjection{Predecessor: old.Predecessor, Owner: oldOwner, ReadySHA256: strings.Repeat("b", 64),
+		Cut: "1:2:1:3:1:4:42:8192:" + strings.Repeat("a", 64) + ":1:" + strings.Repeat("d", 32)}
+	ref, err := StageMember(next.InstanceDirectory, next.Host, resume)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, change := range []func(*WorkerRequest){
+		func(r *WorkerRequest) { r.ManagedResume.Predecessor.Worker.Digest = strings.Repeat("d", 64) },
+		func(r *WorkerRequest) { r.HostToolSHA256 = strings.Repeat("d", 64) },
+		func(r *WorkerRequest) { r.IRCControl = false },
+	} {
+		wrong := resume
+		change(&wrong)
+		if _, err := launchWorker(t.Context(), next, wrong, func(context.Context, ownerlaunch.Request) (ownerlaunch.Owner, error) {
+			t.Fatal("a changed predecessor reached launch")
+			return ownerlaunch.Owner{}, nil
+		}, prohibitVerify(t)); !errors.Is(err, ErrWorkerHeld) {
+			t.Fatal("changed predecessor was not held", err)
+		}
+	}
+	newOwner := oldOwner
+	newOwner.InstanceID = strings.Repeat("8", 32)
+	launches := 0
+	launch := func(_ context.Context, native ownerlaunch.Request) (ownerlaunch.Owner, error) {
+		launches++
+		if native.SessionID != oldOwner.SessionID || native.Name != "" || native.ResumeCut != resume.ManagedResume.Cut ||
+			native.ConfigPath != configSnapshot(directory, resume.ID) || native.AllowPrimarySelection {
+			t.Fatal("replacement launch changed the frozen cut or worker mode")
+		}
+		return newOwner, nil
+	}
+	receipt, err := launchWorker(t.Context(), next, resume, launch, prohibitVerify(t))
+	if err != nil || receipt.State != WorkerReady || receipt.PreviousOwner != oldOwner || receipt.Owner != newOwner {
+		t.Fatal("missing exact resumed member receipt", err)
+	}
+	if _, err := launchWorker(t.Context(), next, resume, launch, prohibitVerify(t)); !errors.Is(err, ErrWorkerHeld) || launches != 1 {
+		t.Fatal("a repeated Resume did not require passive recovery", err)
+	}
+	for _, operation := range []WorkerOperation{WorkerWireResume, WorkerWireInspect} {
+		wire := WorkerWireRequest{Version: MemberWorkerWireVersion, Host: next.Host.WorkerHost(), Worker: ref, Operation: operation}
+		payload, err := workerJSON(WorkerWireReply{Request: wire, Outcome: WorkerFound, Receipt: &receipt}, WorkerWireLimit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := DecodeWorkerReply(payload, wire, oldOwner); err != nil {
+			t.Fatal("the exact private predecessor was rejected", err)
+		}
+		if _, err := DecodeWorkerReply(payload, wire); !errors.Is(err, ErrIdentity) {
+			t.Fatal("a reply was accepted without the exact previous owner", err)
+		}
+		if _, err := DecodeWorkerReply(payload, wire, newOwner); !errors.Is(err, ErrIdentity) {
+			t.Fatal("a reply accepted a different previous owner", err)
+		}
+	}
+	reader := workerServer{scope: next, admitMember: func(context.Context, Observation, WorkerWireRequest, WorkerRequest) error {
+		return nil
+	}}
+	inspect := WorkerWireRequest{Version: MemberWorkerWireVersion, Host: next.Host.WorkerHost(), Worker: ref, Operation: WorkerWireInspect}
+	if got, outcome := reader.inspect(t.Context(), inspect, resume); got != nil || outcome != WorkerHeld {
+		t.Fatal("an unwitnessed disk Ready recovered a lost reply")
+	}
+	report, reportPeer, err := newWriterChannel()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer report.Close()
+	defer reportPeer.Close()
+	irc, ircPeer, err := newWriterChannel()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer irc.Close()
+	defer ircPeer.Close()
+	reader.memberOutcomes.Store(resume.Member, workerOutcomeWitness{ref: ref, receipt: receipt,
+		channels: startedWriterChannels{report: report, irc: irc}})
+	if got, outcome := reader.inspect(t.Context(), inspect, resume); got == nil || *got != receipt || outcome != WorkerFound {
+		t.Fatal("passive recovery lost the original invocation's retained channel witness")
+	}
+	if err := ircPeer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got, outcome := reader.inspect(t.Context(), inspect, resume); got != nil || outcome != WorkerHeld {
+		t.Fatal("a closed IRC peer left behind an affirmative Resume witness")
 	}
 }
 

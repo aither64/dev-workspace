@@ -64,6 +64,13 @@ func (s *Server) snajpagentIRCAction(ctx context.Context, w http.ResponseWriter,
 			return err
 		}
 	}
+	if send || lookup {
+		release, err := op.teams.LockConversation(ctx, caller.Session.Slug, caller.Session.Incarnation+"/"+caller.Incarnation)
+		if err != nil {
+			return err
+		}
+		defer release()
+	}
 	client, checkPeer, err := ownerlaunch.ConnectView(ctx, caller.Identity.Directory, executable, owner, group)
 	if err != nil {
 		return err
@@ -222,11 +229,6 @@ func (s *Server) submitSnajpagentIRC(ctx context.Context, op *SnajpagentTeamScop
 	if err != nil {
 		return "unknown", err
 	}
-	lock, err := op.teams.LockConversation(ctx, op.config.Scope.Slug, owner.SessionID)
-	if err != nil {
-		return "unknown", err
-	}
-	defer lock()
 	key := snajpagentIRCKey(caller, request.MessageID)
 	digest := inputdelivery.ManagedTextSHA256(request.Message)
 	selection := inputdelivery.Digest([]any{grant.Generation, route.Route, digest})

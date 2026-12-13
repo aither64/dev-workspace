@@ -69,13 +69,17 @@ type ManagedResumePredecessor struct {
 
 func (p ManagedResumePredecessor) Valid() bool {
 	h := p.Host
+	version := WorkerWireVersion
+	if p.Worker.Member != "lead" {
+		version = MemberWorkerWireVersion
+	}
 	encoded, err := json.Marshal(h.Descriptor)
 	if err != nil {
 		return false
 	}
 	_, err = decodeDescriptor(encoded)
 	return err == nil && h.Version == protocolVersion && h.WorkerHost().valid() &&
-		p.Worker.valid(WorkerWireVersion) && digestPattern.MatchString(p.EnvironmentDigest)
+		p.Worker.valid(version) && digestPattern.MatchString(p.EnvironmentDigest)
 }
 
 // ManagedResumeProjection binds a new staged worker request to the stopped
@@ -94,7 +98,7 @@ func (p ManagedResumeProjection) IsZero() bool {
 
 func (p ManagedResumeProjection) valid() bool {
 	return p.Predecessor.Valid() &&
-		idPattern.MatchString(p.Owner.BootID) && completeWorkerOwner(p.Owner, p.Owner.BootID) &&
+		completeWorkerOwner(p.Owner, p.Predecessor.Host.BootID) &&
 		digestPattern.MatchString(p.ReadySHA256) &&
 		ownerlaunch.ValidResumeCut(p.Cut)
 }
@@ -340,11 +344,18 @@ func managedResumeBinding(scope WorkerScope, current workerBinding, projection M
 
 func validateManagedResumePredecessor(request WorkerRequest, record workerAttempt) error {
 	projection := request.ManagedResume
-	ref, err := LeadStageRef(projection.Predecessor.Host, record.Request)
+	stageRef := LeadStageRef
+	if request.Member != "lead" {
+		stageRef = MemberStageRef
+	}
+	ref, err := stageRef(projection.Predecessor.Host, record.Request)
 	if err != nil || ref != projection.Predecessor.Worker || record.State != WorkerReady ||
 		record.Owner != projection.Owner || record.Request.Member != request.Member ||
 		record.Request.ManagedNewV1 == "" || record.Request.ManagedNewV1 != request.ManagedNewV1 ||
 		record.Request.ConfigDigest != request.ConfigDigest || record.Request.WorkingDirectory != request.WorkingDirectory ||
+		record.Request.AddID != request.AddID || record.Request.MemberIncarnation != request.MemberIncarnation ||
+		record.Request.HostToolSHA256 != request.HostToolSHA256 ||
+		record.Request.IRCControl != request.IRCControl ||
 		record.Request.AllowPrimarySelection != request.AllowPrimarySelection ||
 		record.Request.GoalPolicyV1 != request.GoalPolicyV1 || record.Owner.SessionID != request.SessionID {
 		return ErrWorkerHeld
@@ -490,14 +501,15 @@ func (r WorkerRequest) validate(workspace string) error {
 		return ErrIdentity
 	}
 	if r.HostToolSHA256 != "" && (r.Member == "lead" || !digestPattern.MatchString(r.HostToolSHA256)) ||
-		((r.HostToolSHA256 != "" || r.IRCControl) && (r.ManagedNewV1 == "" || r.Action != WorkerStart || managedFork || managedResume)) {
+		((r.HostToolSHA256 != "" || r.IRCControl) && (r.ManagedNewV1 == "" || managedFork)) {
 		return ErrIdentity
 	}
 	if r.Member == "lead" {
 		if r.AddID != "" || r.MemberIncarnation != "" {
 			return ErrIdentity
 		}
-	} else if r.Action != WorkerStart || managedFork || managedResume || r.AllowPrimarySelection ||
+	} else if r.Action != WorkerStart && !managedResume || managedFork || r.AllowPrimarySelection ||
+		managedResume && r.HostToolSHA256 == "" ||
 		!reservedMember(r.Member, r.AddID, r.MemberIncarnation) {
 		return ErrIdentity
 	}
@@ -510,6 +522,9 @@ func (r WorkerRequest) validate(workspace string) error {
 	case WorkerResume:
 		if r.Name == "" && invocationPattern.MatchString(r.SessionID) && idPattern.MatchString(r.PreviousRequestID) &&
 			r.PreviousRequestID != r.ID && (!managedResume || r.ManagedResume.valid() &&
+			r.ManagedResume.Predecessor.Worker.Member == r.Member &&
+			r.ManagedResume.Predecessor.Worker.AddID == r.AddID &&
+			r.ManagedResume.Predecessor.Worker.MemberIncarnation == r.MemberIncarnation &&
 			r.PreviousRequestID == r.ManagedResume.Predecessor.Worker.RequestID &&
 			r.SessionID == r.ManagedResume.Owner.SessionID) {
 			return nil

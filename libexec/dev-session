@@ -10186,9 +10186,17 @@ module DevSession
       keys << 'drained' if record['phase'] == 'drained'
       generation = record.dig('prepare', 'Generation')
       schema = record['schema']
-      communication = record['sample'].is_a?(Hash) && record['sample']['communication_sha256']
-      valid_version = (schema == 1 && !communication && record['phase'] != 'quiescing') ||
-                      (schema == 2 && communication.is_a?(String) && communication.match?(/\A[0-9a-f]{64}\z/))
+      sample = record['sample']
+      return false unless schema.is_a?(Integer) && sample.is_a?(Hash)
+
+      communication = !sample.key?('communication_sha256') || WorkspaceSessionBackends.hex?(sample['communication_sha256'])
+      valid_version = case schema
+                      when 1 then !sample.key?('communication_sha256') && !sample.key?('composer_sha256')
+                      when 2 then sample.key?('communication_sha256') && communication && !sample.key?('composer_sha256')
+                      when 3 then communication && WorkspaceSessionBackends.hex?(sample['composer_sha256'])
+                      else false
+                      end
+      return false if record['phase'] == 'quiescing' && !sample.key?('communication_sha256')
       record.keys.sort == keys.sort && valid_version && record['operation_id'] == operation_id &&
         record['sample'].is_a?(Hash) && record['prepare'].is_a?(Hash) && generation.is_a?(Integer) &&
         (%w[sampled quiescing].include?(record['phase']) ? generation.zero? : generation.positive?) &&

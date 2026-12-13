@@ -21,6 +21,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/primaryselection"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlifecycle"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
@@ -556,6 +557,141 @@ func (f *archiveFixture) writeStop(t *testing.T, outcome stop.TerminalKind, muta
 	}
 	if got, err := store.Load(ref); err != nil || got != intent {
 		t.Fatalf("invalid Stop fixture: %v", err)
+	}
+}
+
+func TestSnajpagentArchiveComposerBindsOriginalWriterActionAndCut(t *testing.T) {
+	f := newArchiveFixture(t)
+	ref := f.audience.handle.Conversation
+	owner := f.lead.Owner
+	settled := stop.Settled{PauseID: strings.Repeat("a", 32), CancelID: strings.Repeat("b", 32), FinalIdle: stop.Bound{Sequence: 4}}
+	proofScope := archiveComposerScope{ref: ref, owner: owner, binding: f.lead.Binding.Revision,
+		receipt: f.admitted, initialID: f.initialID, configDigest: f.lead.Spec.Worker.ConfigDigest,
+		provider: f.services.gateway, stop: settled, stopID: "11111111-1111-4111-8111-111111111111"}
+	row := inputdelivery.ManagedAttempt{InputIssued: true,
+		Key: inputdelivery.ManagedKey{Kind: inputdelivery.ManagedKind("composer"), Session: ref.Session,
+			Member: ref.Member, Conversation: ref.Incarnation},
+		Claim: &inputdelivery.ManagedClaim{SessionID: owner.SessionID, InstanceID: owner.InstanceID, RequestID: strings.Repeat("c", 32)},
+		Intent: inputdelivery.ManagedIntent{BindingRevision: f.lead.Binding.Revision,
+			Frontier: inputdelivery.ManagedFrontier{Sequence: 5, End: 1024, SHA256: planDigest("archive composer source")}},
+		InputProof: inputdelivery.ManagedInputProof{State: inputdelivery.ManagedProofAccepted, Sequence: 6,
+			Detail: json.RawMessage(`{"diagnostic":"","schema":1}`)}}
+	row.InputProof.RequestID = row.Claim.RequestID
+	detail := map[string]any{"boot": owner.BootID, "pid": owner.PID, "start": owner.StartTicks, "schema": 1,
+		"receipt_id": f.admitted.ExpectedReceiptID, "receipt_sha256": f.admitted.ExpectedReceiptSHA256, "stop_operation": proofScope.stopID,
+		"settings": map[string]any{"authority_revision": "", "catalog_revision": "", "config_digest": proofScope.configDigest,
+			"effort": "medium", "host_provider": f.services.gateway, "model": "fixture", "provider": string(providerconfig.Gateway), "selectable": false}}
+	for _, event := range []string{"future_turn_queued", "future_turn_edited", "future_turn_cancelled", "steering_added"} {
+		t.Run(event, func(t *testing.T) {
+			candidate := row
+			candidate.InputProof.Event = event
+			if event == "steering_added" {
+				candidate.Intent.TurnID = strings.Repeat("d", 32)
+				candidate.InputProof.TurnID = candidate.Intent.TurnID
+			}
+			if event == "future_turn_edited" || event == "future_turn_cancelled" {
+				detail["queue"] = map[string]any{"queue_id": strings.Repeat("e", 32), "queue_seq": 2, "text_seq": 3}
+				defer delete(detail, "queue")
+			}
+			encoded, err := json.Marshal(detail)
+			if err != nil {
+				t.Fatal(err)
+			}
+			candidate.Intent.Detail = encoded
+			if !proofScope.matches(candidate) {
+				t.Fatal("an exact terminal Composer claim was held")
+			}
+			var altered map[string]json.RawMessage
+			if err := json.Unmarshal(encoded, &altered); err != nil {
+				t.Fatal(err)
+			}
+			for _, field := range []string{"boot", "receipt_id", "stop_operation"} {
+				copy := altered[field]
+				altered[field] = json.RawMessage(`null`)
+				candidate.Intent.Detail, _ = json.Marshal(altered)
+				if proofScope.matches(candidate) {
+					t.Fatal("null Composer evidence passed", field)
+				}
+				altered[field] = copy
+			}
+			candidate.Intent.Detail = encoded
+			candidate.InputProof.State = inputdelivery.ManagedProofPending
+			if proofScope.matches(candidate) {
+				t.Fatal("an unsettled original claim passed")
+			}
+			candidate.InputProof, candidate.InputIssued, candidate.Retired = inputdelivery.ManagedInputProof{}, false, true
+			if !proofScope.matches(candidate) {
+				t.Fatal("an exactly retired unissued claim was discarded")
+			}
+		})
+	}
+	frontier := sessionview.DirectWatermark(row.Intent.Frontier)
+	cut := archiveComposerCut{Last: row.InputProof.Sequence, Frontier: frontier}
+	bound := history.Watermark{Sequence: 5, End: frontier.End, SHA256: frontier.SHA256}
+	if cut.coveredBy(bound) {
+		t.Fatal("an event at W+1 passed")
+	}
+	bound.Sequence++
+	if !cut.coveredBy(bound) {
+		t.Fatal("the terminal event at W was held")
+	}
+}
+
+func TestSnajpagentArchiveDirectProofKeepsApprovedPlanContext(t *testing.T) {
+	f := newArchiveFixture(t)
+	ref := f.audience.handle.Conversation
+	frontier := sessionview.DirectWatermark{Sequence: f.initialSeq + 1, End: 512, SHA256: planDigest("archive plan cut")}
+	intent := snajpagentDirectIntent{Recipient: ref, BrowserID: "00000000-0000-4000-8000-000000000001", Text: "Implement the plan.",
+		Selection: planDigest("archive selection"), Frontier: frontier, ProtectedDirectRevision: planDigest("protected revision")}
+	delivery := snajpagentDirectDelivery{intent: intent, admission: f.admitted, access: snajpagentDirectAccess{Owner: f.lead.Owner},
+		key: inputdelivery.ManagedKey{Kind: inputdelivery.ManagedDirect, Session: ref.Session,
+			Member: ref.Member, Conversation: ref.Incarnation, ExternalID: intent.BrowserID}}
+	id := strings.Repeat("d", 32)
+	row := delivery.reservation(id, directFixtureGeneration)
+	owner := sessionview.Identity{SessionID: f.lead.Owner.SessionID, InstanceID: f.lead.Owner.InstanceID}
+	request, err := sessionview.NewDirectRequest(owner, id, directFixtureGeneration, frontier, intent.Text, intent.ProtectedDirectRevision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt := sessionview.DirectReceipt{Request: request, Scoped: true, Status: sessionview.Committed,
+		Sequence: frontier.Sequence + 1, Event: "input_received"}
+	row.InputIssued = true
+	row.InputProof, err = snajpagentDirectProof(receipt, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, candidate := range []struct {
+		name   string
+		change func(map[string]any)
+		want   bool
+	}{
+		{"guarded Direct", func(map[string]any) {}, true},
+		{"approved Plan", func(detail map[string]any) {
+			detail["plan_context"] = "plan:" + strings.Repeat("e", 32) + ":" + planDigest("plan")
+		}, true},
+		{"malformed Plan", func(detail map[string]any) { detail["plan_context"] = "plan:wrong:" + planDigest("plan") }, false},
+		{"wrong owner", func(detail map[string]any) { detail["boot"] = "foreign" }, false},
+		{"files", func(detail map[string]any) { detail["files"] = map[string]any{} }, false},
+	} {
+		t.Run(candidate.name, func(t *testing.T) {
+			// Use raw values so the large native start tick stays exact.
+			var detail map[string]any
+			decoder := json.NewDecoder(bytes.NewReader(row.Intent.Detail))
+			decoder.UseNumber()
+			if err := decoder.Decode(&detail); err != nil {
+				t.Fatal(err)
+			}
+			candidate.change(detail)
+			updated := row
+			updated.Intent.Detail, err = json.Marshal(detail)
+			if err != nil {
+				t.Fatal(err)
+			}
+			seq, ok := snajpagentArchiveDirectSequence(ref, f.lead, f.admitted, stop.Settled{}, updated)
+			if ok != candidate.want || ok && seq != receipt.Sequence {
+				t.Fatal("Direct archive proof disposition did not match")
+			}
+		})
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"golang.org/x/sys/unix"
 )
 
 // TeamAuthority is local command composition. Member must re-open the exact
@@ -83,6 +84,27 @@ type startedWriterChannels struct {
 
 func (channels *startedWriterChannels) close() { closeWriterChannels(channels.report, channels.irc) }
 
+func (channels startedWriterChannels) prove(request WorkerRequest) bool {
+	return (request.HostToolSHA256 == "" || writerChannelOpen(channels.report)) && (!request.IRCControl || writerChannelOpen(channels.irc))
+}
+
+func writerChannelOpen(conn *net.UnixConn) bool {
+	if conn == nil {
+		return false
+	}
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		return false
+	}
+	var open bool
+	err = raw.Control(func(fd uintptr) {
+		poll := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLRDHUP}}
+		_, err := unix.Poll(poll, 0)
+		open = err == nil && poll[0].Revents&(unix.POLLHUP|unix.POLLERR|unix.POLLRDHUP|unix.POLLNVAL) == 0
+	})
+	return err == nil && open
+}
+
 func (s *workerServer) launchRequest(ctx context.Context, request WorkerRequest, proof MemberLaunchAdmission) (WorkerReceipt, startedWriterChannels, error) {
 	var channels startedWriterChannels
 	if request.HostToolSHA256 == "" && !request.IRCControl {
@@ -98,6 +120,11 @@ func (s *workerServer) launchRequest(ctx context.Context, request WorkerRequest,
 		}
 	}
 	receipt, err := launchWorker(ctx, s.scope, request, func(ctx context.Context, native ownerlaunch.Request) (ownerlaunch.Owner, error) {
+		if request.IRCControl && request.Action == WorkerResume {
+			if err := s.team.IRC(ctx, s.scope.Host, request); err != nil {
+				return ownerlaunch.Owner{}, err
+			}
+		}
 		var createErr error
 		if request.HostToolSHA256 != "" {
 			channels.report, native.HostTool, createErr = prepareMemberReportTool(ctx, proof.Instructions, request.HostToolSHA256)
@@ -131,9 +158,15 @@ func (s *workerServer) launchRequest(ctx context.Context, request WorkerRequest,
 	return receipt, channels, err
 }
 
-func (s *workerServer) retainWriterChannels(ctx context.Context, ref WorkerRequestRef, request WorkerRequest, receipt WorkerReceipt, channels *startedWriterChannels) {
+func (s *workerServer) retainWriterChannels(ctx context.Context, witness workerOutcomeWitness,
+	request WorkerRequest, channels *startedWriterChannels, require bool,
+) (workerOutcomeWitness, error) {
+	ref, receipt := witness.ref, witness.receipt
+	if require && !channels.prove(request) {
+		return witness, ErrWorkerHeld
+	}
 	if channels.report == nil && channels.irc == nil {
-		return
+		return witness, nil
 	}
 	dotdir := filepath.Join(s.scope.InstanceDirectory, "members", ref.Member, "dotdir")
 	recheck := func(ctx context.Context) error {
@@ -146,22 +179,32 @@ func (s *workerServer) retainWriterChannels(ctx context.Context, ref WorkerReque
 	}
 	if channels.irc != nil {
 		writer, err := registerIRCWriter(ctx, channels.irc, receipt.Owner, recheck)
-		if err == nil {
+		if err != nil {
+			if require {
+				return witness, ErrWorkerHeld
+			}
+		} else {
 			s.ircWriters[ref.Member] = writer
 			conn := writer.channel
 			context.AfterFunc(s.teamContext, func() { _ = conn.Close() })
+			if require {
+				witness.channels.irc = conn
+			}
 			channels.irc = nil
 		}
 	}
 	if channels.report != nil {
 		report := s.team.Report
 		conn := channels.report
+		if require {
+			witness.channels.report = conn
+		}
 		channels.report = nil
 		go func() {
-			_ = serveMemberReports(s.teamContext, conn, s.scope.Host, workerOutcomeWitness{ref: ref, receipt: receipt},
+			_ = serveMemberReports(s.teamContext, conn, s.scope.Host, witness,
 				func(ctx context.Context, host Observation, stage WorkerRequestRef, owner ownerlaunch.Owner, turn, id, message string) MemberReportResult {
 					value, _ := s.memberOutcomes.Load(ref.Member)
-					if value != (workerOutcomeWitness{ref: ref, receipt: receipt}) || request.HostToolSHA256 == "" {
+					if value != witness || request.HostToolSHA256 == "" {
 						return MemberReportRejected
 					}
 					view, check, err := ownerlaunch.ConnectView(ctx, dotdir, s.scope.Executable, owner, host.ControlGroup)
@@ -178,4 +221,10 @@ func (s *workerServer) retainWriterChannels(ctx context.Context, ref WorkerReque
 				})
 		}()
 	}
+	if require && !witness.channels.prove(request) {
+		witness.channels.close()
+		delete(s.ircWriters, ref.Member)
+		return witness, ErrWorkerHeld
+	}
+	return witness, nil
 }
