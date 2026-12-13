@@ -86,19 +86,22 @@ func communicationCommand(args []string) error {
 	service.ResolveEndpoint = func(slug string) (communication.EndpointRecord, error) {
 		return communication.EndpointFor(*workspace, *state, slug, false)
 	}
+	if caller.Snajpagent != nil && (request.Action == "list" || request.Action == "history") {
+		return forwardCommunication(ctx, *workspace, *state, *authority, *portalSocket, *portalOrigin, caller, request, admission, os.Stdout, *expected)
+	}
 	if request.Action != "list" && request.Action != "history" {
 		peer, err := service.ResolveEndpoint(request.Peer)
 		if err != nil {
 			return err
 		}
-		forward := caller.Pi != nil || peer.Pi != nil
+		forward := caller.Codex == nil || peer.Codex == nil
 		if request.MessageID != "" || request.ReplyTo != "" {
 			previous, err := service.ReadEndpoint(ctx, caller)
 			if err != nil {
 				return err
 			}
 			for _, message := range previous.Messages {
-				if (message.ID == request.MessageID || message.ID == request.ReplyTo) && (message.From.Pi != nil || message.To.Pi != nil) {
+				if (message.ID == request.MessageID || message.ID == request.ReplyTo) && (message.From.Codex == nil || message.To.Codex == nil) {
 					forward = true
 				}
 			}

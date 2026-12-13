@@ -85,6 +85,7 @@ type Service struct {
 	ResolveEndpoint   func(string) (EndpointRecord, error)
 	AuthorizeEndpoint func(context.Context, EndpointRecord) error
 	Pi                PiTransport
+	Snajpagent        SnajpagentTransport
 }
 
 var messageIDPattern = regexp.MustCompile(`^(?:[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$`)

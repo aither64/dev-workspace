@@ -70,9 +70,13 @@ func parseRetainedInventory(args []string) (retainedInventoryOptions, error) {
 }
 
 func handleSnajpagentInventory(args []string) error {
+	recovery, retired := len(args) > 0 && args[0] == "--forward-recovery", len(args) > 0 && args[0] == "--verify-retired"
+	if recovery || retired {
+		args = args[1:]
+	}
 	options, err := parseRetainedInventory(args)
-	if err != nil {
-		return err
+	if err != nil || (recovery || retired) && (options.mode != "exclusive" || options.profileIdentity == nil) {
+		return errSnajpagentInventory
 	}
 	if _, err := unix.FcntlInt(retainedInventoryTransitionFD, unix.F_SETFD, unix.FD_CLOEXEC); err != nil {
 		return errSnajpagentInventory
@@ -93,7 +97,12 @@ func handleSnajpagentInventory(args []string) error {
 		}
 		return nil
 	}
-	answer, err := readRetainedSnajpagentInventory(ctx, options.scope, admit, loadInstalledSnajpagentNewAuthority)
+	var answer portalweb.SnajpagentInventoryResult
+	if recovery || retired {
+		answer, err = readSnajpagentForwardRecovery(ctx, options, admit, retired)
+	} else {
+		answer, err = readRetainedSnajpagentInventory(ctx, options.scope, admit, loadInstalledSnajpagentNewAuthority)
+	}
 	if err != nil {
 		return err
 	}
@@ -101,6 +110,44 @@ func handleSnajpagentInventory(args []string) error {
 		return errSnajpagentInventory
 	}
 	return nil
+}
+
+func readSnajpagentForwardRecovery(ctx context.Context, options retainedInventoryOptions,
+	admit func(context.Context) error, retired bool,
+) (portalweb.SnajpagentInventoryResult, error) {
+	var zero portalweb.SnajpagentInventoryResult
+	if admit(ctx) != nil {
+		return zero, errSnajpagentInventory
+	}
+	authority, err := loadInstalledSnajpagentNewAuthority()
+	scope := options.scope
+	if errors.Is(err, os.ErrNotExist) ||
+		err == nil && (authority.WorkspaceRoot != scope.Workspace || authority.WorkspaceName != scope.WorkspaceName) {
+		return readRetainedSnajpagentInventory(ctx, scope, admit, loadInstalledSnajpagentNewAuthority)
+	}
+	if err != nil || authority.Schema != snajpagentGatewayTurnsSchema || authority.GatewayTurns != "read" ||
+		authority.OwnerUID != os.Getuid() || authority.OwnerUID != os.Geteuid() {
+		return zero, errSnajpagentInventory
+	}
+	native, err := verifySnajpagentGatewayTurnsPackageWith(serveOptions{
+		packageRoot: options.packageRoot, workspace: scope.Workspace, workspaceName: scope.WorkspaceName,
+	}, authority, 0, verifySnajpagentNewPackageFiles, snajpagentReadNative)
+	if err != nil {
+		return zero, err
+	}
+	scope.HostStateRoot, scope.HostHelper, scope.NixStore = authority.StateRoot, authority.HostHelper, authority.NixStore
+	if retired {
+		scope.IncludeRetired = true
+	} else {
+		scope.RecoveryNative = native
+	}
+	return portalweb.ReadSnajpagentInventory(ctx, scope, func(ctx context.Context) error {
+		current, err := loadInstalledSnajpagentNewAuthority()
+		if err != nil || current != authority {
+			return errSnajpagentInventory
+		}
+		return admit(ctx)
+	}), nil
 }
 
 func readRetainedSnajpagentInventory(ctx context.Context, scope portalweb.SnajpagentInventoryScope,

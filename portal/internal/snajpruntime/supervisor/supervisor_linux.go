@@ -95,6 +95,9 @@ func run(ctx context.Context, launch Launch, verifyExecutable func(string) error
 			Executable:    filepath.Join(descriptor.AppStorePath, "bin", "snajpagent"),
 			AuthDirectory: launch.AuthDirectory, Environment: workerEnvironment(), managedNew: managedNew,
 		}, launch: LaunchWorker}
+		if launch.Team != nil && managedNew {
+			worker.bindTeam(ctx, *launch.Team)
+		}
 	}
 	return serve(ctx, dir, observation, worker)
 }
@@ -102,7 +105,17 @@ func run(ctx context.Context, launch Launch, verifyExecutable func(string) error
 // ReadManagedNewMarker checks the package marker for the qualified native
 // executable in the same immutable app as the supervisor.
 func ReadManagedNewMarker(app string) (bool, error) {
-	path := filepath.Join(app, "share", "dev-workspace", "snajpagent-managed-new.json")
+	return readManagedMarker(app, "snajpagent-managed-new.json", `{"schema":1,"managed_new_contract":1}`, false)
+}
+
+// ReadManagedSessionMarker checks the common managed-session capability in
+// the same qualified application output. Its wire has one trailing LF.
+func ReadManagedSessionMarker(app string) (bool, error) {
+	return readManagedMarker(app, "snajpagent-managed-session.json", "{\"schema\":1,\"managed_session_contract\":1}\n", true)
+}
+
+func readManagedMarker(app, name, wire string, exact bool) (bool, error) {
+	path := filepath.Join(app, "share", "dev-workspace", name)
 	marker, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
@@ -119,12 +132,20 @@ func ReadManagedNewMarker(app string) (bool, error) {
 	if !ok || stat.Uid != 0 || !info.Mode().IsRegular() || info.Mode().Perm() != 0o444 {
 		return false, ErrIdentity
 	}
-	const exact = `{"schema":1,"managed_new_contract":1}`
+	if exact && (info.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 || info.Size() != int64(len(wire))) {
+		return false, ErrIdentity
+	}
 	data, err := io.ReadAll(io.LimitReader(marker, 128))
 	if err != nil {
 		return false, err
 	}
-	if len(data) == 128 || !bytes.Equal(bytes.TrimSpace(data), []byte(exact)) {
+	if len(data) == 128 {
+		return false, ErrIdentity
+	}
+	if !exact {
+		data = bytes.TrimSpace(data)
+	}
+	if !bytes.Equal(data, []byte(wire)) {
 		return false, ErrIdentity
 	}
 	return true, nil
@@ -245,15 +266,24 @@ func servePeer(ctx context.Context, conn *net.UnixConn, data []byte, worker *wor
 		_, _ = conn.Write(data)
 		return
 	}
-	var request WorkerWireRequest
-	if worker == nil || decodeWorkerJSON(input, WorkerWireLimit, &request) != nil || !request.valid() {
+	if worker == nil {
 		return
 	}
 	// Worker messages end with a write-half close to exclude extra input.
 	if _, err := reader.ReadByte(); err != io.EOF {
 		return
 	}
-	reply := worker.handle(ctx, request)
+	var reply any
+	var request WorkerWireRequest
+	if decodeWorkerJSON(input, WorkerWireLimit, &request) == nil && request.valid() {
+		reply = worker.handle(ctx, request)
+	} else {
+		var irc IRCWireRequest
+		if decodeWorkerJSON(input, WorkerWireLimit, &irc) != nil || !irc.valid() {
+			return
+		}
+		reply = worker.handleIRC(ctx, irc)
+	}
 	output, err := workerJSON(reply, WorkerWireLimit)
 	if err == nil && conn.SetWriteDeadline(time.Now().Add(observeTimeout)) == nil {
 		_, _ = conn.Write(output)

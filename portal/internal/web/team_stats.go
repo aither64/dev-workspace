@@ -24,6 +24,9 @@ type teamActivity struct {
 }
 
 func (s *Server) teamStatsAPI(w http.ResponseWriter, r *http.Request, summary *session.Summary) {
+	if s.snajpagentTeamStatsAPI(w, r, summary) {
+		return
+	}
 	kind, binding, err := s.workflowPageBackend(summary)
 	if err != nil {
 		s.writeJSON(w, http.StatusConflict, map[string]string{"error": "Conversation backend is unavailable."})

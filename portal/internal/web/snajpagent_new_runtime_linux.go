@@ -245,6 +245,7 @@ func newSnajpagentLaunchSpec(receipt snajpagentCreationReceipt, runtime snajpage
 	}
 	spec.Worker.GoalPolicyV1 = ids.GoalPolicyV1
 	spec.Worker.AllowPrimarySelection = request.Fork == nil && runtime.SelectionMenu != nil
+	spec.Worker.IRCControl = ids.IRCControlVersion == 1
 	return spec
 }
 
@@ -715,6 +716,9 @@ func snajpagentAcceptedProvider(config providerconfig.Config, receipt snajpagent
 	}
 	if err != nil {
 		return nil, err
+	}
+	if receipt.Snajpagent.IRCControlVersion == 1 {
+		prepared.INI = snajpagentTeamIRCConfig(prepared.INI, receipt.Snajpagent.LeadIncarnation)
 	}
 	if planDigest(string(prepared.INI)) != receipt.Snajpagent.ConfigDigest {
 		return nil, sessionlaunch.ErrConflict

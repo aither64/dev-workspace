@@ -1,0 +1,165 @@
+//go:build linux
+
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+
+	portalweb "github.com/aither64/dev-workspace/portal/internal/web"
+	"golang.org/x/sys/unix"
+)
+
+const nginxOperatorCgroup = "/system.slice/nginx.service"
+
+var errOperatorPeer = errors.New("workspace operator peer is unavailable")
+
+type operatorPeer struct {
+	unix.Ucred
+	identity, cgroup string
+}
+
+func readOperatorPeer(conn *net.UnixConn, accept func(operatorPeer) bool) (operatorPeer, error) {
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		return operatorPeer{}, errOperatorPeer
+	}
+	var credential *unix.Ucred
+	pidfd := -1
+	if err := raw.Control(func(fd uintptr) {
+		credential, _ = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
+		if credential != nil && credential.Pid > 0 {
+			// The connected peer's pidfd avoids attributing a recycled PID to
+			// the original socket. Unsupported kernels leave admission closed.
+			if file, err := unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_PEERPIDFD); err == nil {
+				pidfd = file
+				unix.CloseOnExec(pidfd)
+			}
+		}
+	}); err != nil || credential == nil || pidfd < 0 {
+		return operatorPeer{}, errOperatorPeer
+	}
+	defer unix.Close(pidfd)
+	live := func() bool {
+		ready, err := unix.Poll([]unix.PollFd{{Fd: int32(pidfd), Events: unix.POLLIN}}, 0)
+		return err == nil && ready == 0
+	}
+	if !live() {
+		return operatorPeer{}, errOperatorPeer
+	}
+	pid := int(credential.Pid)
+	identity, err := processIdentity(pid)
+	if err != nil {
+		return operatorPeer{}, errOperatorPeer
+	}
+	group, err := processCgroup(pid)
+	if err != nil || !canonicalAbsolutePath(group) {
+		return operatorPeer{}, errOperatorPeer
+	}
+	peer := operatorPeer{Ucred: *credential, identity: identity, cgroup: group}
+	if !accept(peer) {
+		return operatorPeer{}, errOperatorPeer
+	}
+	if current, err := processCgroup(pid); err != nil || current != group || !live() {
+		return operatorPeer{}, errOperatorPeer
+	}
+	return peer, nil
+}
+
+func workspaceOperatorConnection(allow func(operatorPeer) bool) func(context.Context, net.Conn) context.Context {
+	return func(ctx context.Context, conn net.Conn) context.Context {
+		unixConn, ok := conn.(*net.UnixConn)
+		if !ok {
+			return ctx
+		}
+		// HTTP may carry multiple requests on this connection. The kernel
+		// peer remains anchored, and each guarded effect rechecks that peer.
+		peer, err := readOperatorPeer(unixConn, allow)
+		if err != nil {
+			return ctx
+		}
+		return portalweb.WithWorkspaceOperator(ctx, func(ctx context.Context) error {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			current, err := readOperatorPeer(unixConn, allow)
+			if err != nil || current != peer {
+				return errOperatorPeer
+			}
+			return nil
+		})
+	}
+}
+
+func nginxOperatorConnection() func(context.Context, net.Conn) context.Context {
+	return workspaceOperatorConnection(func(peer operatorPeer) bool { return peer.cgroup == nginxOperatorCgroup })
+}
+
+// Production has one nginx ingress. Keeping this restriction on the serving
+// listener stops an ordinary local client from borrowing the router's unit.
+func authenticatedWorkspaceRouter(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if portalweb.RequireWorkspaceOperator(r.Context()) != nil {
+			http.NotFound(w, r)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func installedPortalOperatorConnection(options serveOptions) func(context.Context, net.Conn) context.Context {
+	group, err := processCgroup(os.Getpid())
+	slice := fmt.Sprintf("/user.slice/user-%d.slice/user@%d.service/", os.Geteuid(), os.Geteuid())
+	if err != nil || !canonicalAbsolutePath(group) || !strings.HasPrefix(group, slice) ||
+		!workspaceNamePattern.MatchString(options.workspaceName) || filepath.Base(group) != "workspace-portal@"+options.workspaceName+".service" {
+		return nil
+	}
+	executable := filepath.Join(options.packageRoot, "bin", "workspace-portal")
+	router := filepath.Join(filepath.Dir(group), "workspace-router.service")
+	allow := portalOperatorPolicy(executable, router, uint32(os.Geteuid()))
+	if allow == nil {
+		return nil
+	}
+	return workspaceOperatorConnection(allow)
+}
+
+func portalOperatorPolicy(executable, router string, uid uint32) func(operatorPeer) bool {
+	app, err := os.Stat(executable)
+	self, selfErr := os.Stat("/proc/self/exe")
+	hostMount, mountErr := os.Stat("/proc/self/ns/mnt")
+	if err != nil || selfErr != nil || mountErr != nil || !os.SameFile(app, self) {
+		return nil
+	}
+	return func(peer operatorPeer) bool {
+		if peer.Uid != uid || isManagedOperatorPeerGroup(peer.cgroup) {
+			return false
+		}
+		proc := fmt.Sprintf("/proc/%d", peer.Pid)
+		binary, err := os.Stat(filepath.Join(proc, "exe"))
+		if err != nil || !os.SameFile(binary, app) {
+			return false
+		}
+		if peer.cgroup == router {
+			// This exact selected router has the nginx-only serving ingress.
+			return true
+		}
+		mount, err := os.Stat(filepath.Join(proc, "ns", "mnt"))
+		return err == nil && os.SameFile(mount, hostMount)
+	}
+}
+
+func isManagedOperatorPeerGroup(group string) bool {
+	for component := range strings.SplitSeq(group, "/") {
+		if (strings.HasPrefix(component, "workspace-snajpagent-session@") || strings.HasPrefix(component, "workspace-pi-session@")) &&
+			strings.HasSuffix(component, ".service") {
+			return true
+		}
+	}
+	return false
+}

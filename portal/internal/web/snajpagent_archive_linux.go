@@ -13,6 +13,7 @@ import (
 
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
+	"github.com/aither64/dev-workspace/portal/internal/communication"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
@@ -37,10 +38,13 @@ type snajpagentArchiveLocks struct {
 // on these exact descriptions. It keeps them held through return and cancels
 // each original admission lifetime synchronously on withdrawal.
 type snajpagentArchiveAccess struct {
-	locks                         snajpagentArchiveLocks
-	target                        sessionlifecycle.StopTarget
-	confirm                       func(context.Context, sessionlifecycle.ArchiveRequest, sessionlifecycle.StopTarget, snajpagentArchiveLocks) error
-	read                          SnajpagentReceiptAdmit
+	locks   snajpagentArchiveLocks
+	target  sessionlifecycle.StopTarget
+	confirm func(context.Context, sessionlifecycle.ArchiveRequest, sessionlifecycle.StopTarget, snajpagentArchiveLocks) error
+	read    SnajpagentReceiptAdmit
+	// The installed lifecycle command supplies its own locked admission.
+	// The private sample uses the ordinary pre-preparation fence.
+	ownsLifecycle                 bool
 	archiveLifetime, readLifetime context.Context
 }
 
@@ -236,8 +240,10 @@ func (s *Server) openSnajpagentArchiveLead(ctx context.Context, scope Snajpagent
 	input := retained.receipt.Request
 	if retained.facts.Creation != request.Creation || input.Profile != providerconfig.Gateway ||
 		input.HostProvider != services.gateway || input.AutomaticGoal || input.InitialInput.Text == "" ||
-		len(input.InitialInput.AttachmentIDs) != 0 ||
-		s.requireSnajpagentCreationAdmission(ctx, access.locks.transition, retained.receipt) != nil {
+		len(input.InitialInput.AttachmentIDs) != 0 {
+		return zero, noProof, sessionlaunch.ErrHeld
+	}
+	if !access.ownsLifecycle && s.requireSnajpagentCreationAdmission(ctx, access.locks.transition, retained.receipt) != nil {
 		return zero, noProof, sessionlaunch.ErrHeld
 	}
 	binding, err := (session.BackendBindingStore{Root: scope.UserStateRoot, Workspace: scope.Workspace}).LoadRetained(scope.Slug)
@@ -283,6 +289,13 @@ func readSnajpagentArchiveDirect(ctx context.Context, scope SnajpagentReceiptSco
 	lead sessionlaunch.LeadCustody, proof SnajpagentReceiptAdmission, settled stop.Settled, storeVersion int,
 	check func(context.Context) error,
 ) (uint64, error) {
+	communications, err := communication.NewStore(scope.UserStateRoot, scope.Workspace)
+	if err != nil {
+		return 0, sessionlaunch.ErrHeld
+	}
+	if held, err := communications.HasSnajpagentExposure(ctx, ref); err != nil || held || check(ctx) != nil {
+		return 0, sessionlaunch.ErrHeld
+	}
 	store, err := inputdelivery.OpenProvisionedManaged(ctx, scope.UserStateRoot, inputdelivery.ManagedProvisionScope{
 		WorkspaceName: scope.WorkspaceName, Workspace: scope.Workspace, StoreVersion: storeVersion,
 	}, func(ctx context.Context, run func() error) error {

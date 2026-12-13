@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
@@ -33,6 +34,8 @@ const retainedInventoryEntries = 32768
 type SnajpagentInventoryScope struct {
 	WorkspaceName, Workspace, UserStateRoot string
 	HostStateRoot, HostHelper               string
+	RecoveryNative, NixStore                string
+	IncludeRetired                          bool
 }
 
 // SnajpagentInventoryResult contains only closed, scope-wide host diagnostics.
@@ -41,6 +44,7 @@ type SnajpagentInventoryResult struct {
 	Disposition string   `json:"disposition"`
 	Phases      []string `json:"phases"`
 	Reason      string   `json:"reason,omitempty"`
+	Recovery    string   `json:"recovery,omitempty"`
 }
 
 var retainedInventoryUnsafe = errors.New("retained inventory is unverified")
@@ -52,6 +56,8 @@ type retainedInventory struct {
 	entries int
 	facts   map[string]*retainedSession
 	phases  map[string]bool
+	drains  map[string]SnajpagentArchiveSample
+	retired map[string]SnajpagentArchiveSample
 }
 
 type retainedSession struct {
@@ -96,6 +102,12 @@ func ReadSnajpagentInventory(ctx context.Context, scope SnajpagentInventoryScope
 	}
 	inv := retainedInventory{ctx: ctx, SnajpagentInventoryScope: scope,
 		seal: map[string]inventoryStamp{}, facts: map[string]*retainedSession{}, phases: map[string]bool{}}
+	if scope.RecoveryNative != "" {
+		inv.drains = make(map[string]SnajpagentArchiveSample)
+	}
+	if inv.drains != nil || scope.IncludeRetired {
+		inv.retired = make(map[string]SnajpagentArchiveSample)
+	}
 	if inv.inspect() != nil || !inv.unchanged() || admit(ctx) != nil || ctx.Err() != nil {
 		return unknown
 	}
@@ -104,8 +116,16 @@ func ReadSnajpagentInventory(ctx context.Context, scope SnajpagentInventoryScope
 		phases = append(phases, phase)
 	}
 	slices.Sort(phases)
-	if len(phases) == 0 {
+	if len(phases) == 0 && inv.drains == nil {
 		return SnajpagentInventoryResult{Version: 1, Disposition: "absent", Phases: phases}
+	}
+	if inv.drains != nil {
+		data, err := json.Marshal([]map[string]SnajpagentArchiveSample{inv.drains, inv.retired})
+		if err != nil {
+			return unknown
+		}
+		return SnajpagentInventoryResult{Version: 1, Disposition: "recovery",
+			Phases: []string{"archive-drained"}, Recovery: planDigest(string(data))}
 	}
 	return SnajpagentInventoryResult{Version: 1, Disposition: "retained", Phases: phases, Reason: "retained"}
 }
@@ -220,6 +240,23 @@ func (inv *retainedInventory) namespace(name string) string {
 }
 
 func (inv *retainedInventory) inspectManagedDelivery() error {
+	if inv.drains != nil || inv.IncludeRetired {
+		gate := func(_ context.Context, run func() error) error { return run() }
+		store, err := inputdelivery.OpenProvisionedManaged(inv.ctx, inv.UserStateRoot, inputdelivery.ManagedProvisionScope{
+			WorkspaceName: inv.WorkspaceName, Workspace: inv.Workspace, StoreVersion: 2,
+		}, gate)
+		if err != nil {
+			return err
+		}
+		pending, probeErr := store.SelectionPending(inv.ctx)
+		if closeErr := store.Close(context.WithoutCancel(inv.ctx)); closeErr != nil || probeErr != nil || pending {
+			return retainedInventoryUnsafe
+		}
+		if err := inv.required(inputdelivery.ManagedProvisionPath(inv.UserStateRoot, inv.Workspace), true, 4096); err != nil {
+			return err
+		}
+		return nil
+	}
 	// Provisioning survives loss of the database namespace and is itself a
 	// sufficient transition hold. Inventory needs only its fixed path; it never
 	// reads the private record or opens the delivery database.
@@ -571,7 +608,100 @@ func (inv *retainedInventory) inspect() error {
 	if err := inv.inspectStops(); err != nil {
 		return err
 	}
-	return inv.inspectProviders()
+	if err := inv.inspectProviders(); err != nil {
+		return err
+	}
+	if inv.retired != nil {
+		if err := inv.inspectCompletedNativeRemovals(); err != nil {
+			return err
+		}
+		existing, err := inv.list(inv.HostStateRoot, filepath.Join(inv.HostStateRoot, "instances"))
+		if err != nil || len(existing) != len(inv.drains)+len(inv.retired) ||
+			inv.phases["provider-pending"] || inv.IncludeRetired && len(inv.phases) != 0 {
+			return retainedInventoryUnsafe
+		}
+		for _, id := range existing {
+			_, retained := inv.drains[id]
+			_, retired := inv.retired[id]
+			if retained == retired {
+				return retainedInventoryUnsafe
+			}
+		}
+	}
+	return nil
+}
+
+func (inv *retainedInventory) inspectCompletedNativeRemovals() error {
+	path := inv.namespace("removed")
+	names, err := inv.list(inv.UserStateRoot, path)
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		dir := filepath.Join(path, name)
+		if exists, err := inv.directory(inv.UserStateRoot, dir); err != nil || !exists {
+			return retainedInventoryUnsafe
+		}
+		marker := filepath.Join(dir, "recovery.json")
+		if err := inv.required(marker, true, 64<<10); err != nil {
+			return err
+		}
+		file, err := os.OpenFile(marker, os.O_RDONLY|unix.O_NONBLOCK|unix.O_NOFOLLOW, 0)
+		if err != nil {
+			return err
+		}
+		raw, err := readSnajpagentPrivateRecord(file, 64<<10)
+		closeErr := file.Close()
+		if err != nil || closeErr != nil || rejectDuplicateCreationJSONKeys(raw) != nil {
+			return retainedInventoryUnsafe
+		}
+		var markerFields struct {
+			Schema                    int
+			Workspace, Slug, Recovery string
+			OperationID               string                  `json:"operation_id"`
+			Record                    SnajpagentArchiveRecord `json:"snajpagent"`
+			ArchiveOperation          string                  `json:"snajpagent_archive_operation"`
+		}
+		if json.Unmarshal(raw, &markerFields) != nil || markerFields.Workspace != inv.Workspace || markerFields.Recovery != dir {
+			return retainedInventoryUnsafe
+		}
+		if markerFields.Schema == 1 || markerFields.Schema == 2 {
+			continue
+		}
+		if markerFields.Schema != 3 {
+			return retainedInventoryUnsafe
+		}
+		valid, err := session.CompletedRemoval(inv.Workspace, markerFields.Slug, inv.UserStateRoot, markerFields.OperationID, time.Time{})
+		record := markerFields.Record
+		operation := markerFields.OperationID
+		if markerFields.ArchiveOperation != "" {
+			operation = markerFields.ArchiveOperation
+		}
+		if err != nil || !valid || record.Phase != "drained" || !record.Valid(operation, inv.Workspace, markerFields.Slug) {
+			return retainedInventoryUnsafe
+		}
+		sample := record.Sample
+		id := sample.Target.Invocation.InstanceID
+		if _, duplicate := inv.retired[id]; duplicate {
+			return retainedInventoryUnsafe
+		}
+		app := sample.Worker.Host.Descriptor.AppStorePath
+		root := filepath.Join(inv.HostStateRoot, "instances", id, "requests", sample.Target.Invocation.RequestID, "package-root")
+		if newSnajpagentRootVerifier(inv.NixStore, inv.HostStateRoot, root, app)(inv.ctx, root, app, false) != nil {
+			return retainedInventoryUnsafe
+		}
+		host, err := hostcontroller.New(inv.HostStateRoot, inv.HostHelper)
+		if err != nil || host.ValidateRequest(sample.Worker.Host.Descriptor, sample.Target.Invocation.RequestRef) != nil {
+			return retainedInventoryUnsafe
+		}
+		observed, err := host.InspectCurrent(inv.ctx, sample.Target.Invocation)
+		if err != nil || observed.Outcome != hostcontroller.Stopped || observed.MainPID != 0 ||
+			proveSnajpagentArchiveStopped(inv.ctx, sample, func(ctx context.Context) error { return ctx.Err() }) != nil {
+			return retainedInventoryUnsafe
+		}
+		inv.retired[id] = sample
+	}
+	return nil
 }
 
 func (inv *retainedInventory) join(slug string, fact *retainedSession) error {
@@ -622,12 +752,22 @@ func (inv *retainedInventory) join(slug string, fact *retainedSession) error {
 			return retainedInventoryUnsafe
 		}
 		scope := SnajpagentReceiptScope{WorkspaceName: inv.WorkspaceName, Workspace: inv.Workspace, UserStateRoot: inv.UserStateRoot, Slug: slug}
-		if !worktree || !matchesSnajpagentTracking(tracking, *receipt, phase) ||
-			fact.marker != tracking.Sensitive || !matchesRetainedSnajpagentPrivacy(scope, tracking.Sensitive) {
+		if fact.marker != tracking.Sensitive {
+			return retainedInventoryUnsafe
+		}
+		if inv.drains != nil {
+			if worktree || inv.inspectArchivedRecovery(scope, fact, *receipt) != nil {
+				return retainedInventoryUnsafe
+			}
+		} else if !worktree || !matchesSnajpagentTracking(tracking, *receipt, phase) ||
+			!matchesRetainedSnajpagentPrivacy(scope, tracking.Sensitive) {
 			return retainedInventoryUnsafe
 		}
 		inv.phases["tracking-"+tracking.Creation.State] = true
 	} else {
+		if inv.drains != nil {
+			return retainedInventoryUnsafe
+		}
 		work, err := inv.directory(inv.Workspace, filepath.Join(inv.Workspace, "work", slug))
 		if err != nil || fact.marker || work || worktree {
 			return retainedInventoryUnsafe
@@ -678,6 +818,48 @@ func (inv *retainedInventory) join(slug string, fact *retainedSession) error {
 			inv.phases["archive-drained"] = true
 		}
 	}
+	return nil
+}
+
+func (inv *retainedInventory) inspectArchivedRecovery(scope SnajpagentReceiptScope, fact *retainedSession, receipt snajpagentCreationReceipt) error {
+	tracking, lead := fact.tracking, fact.lead
+	if lead == nil || lead.Phase != sessionlaunch.InputProved || fact.binding == nil || len(lead.Binding.Conversations) != 1 ||
+		fact.archive || fact.archiveCleanup || !matchesSnajpagentArchivedTracking(tracking, receipt, tracking.ArchiveOperationID) ||
+		!matchesRetainedSnajpagentArchivedPrivacy(scope, tracking.Sensitive) {
+		return retainedInventoryUnsafe
+	}
+	roster := filepath.Join(inv.namespace("codex-teams"), scope.Slug+".json")
+	if present, err := inv.regular(roster, true, 1<<20); err != nil || present {
+		return retainedInventoryUnsafe
+	}
+	dir := filepath.Join(inv.namespace("archived-worktrees"), scope.Slug, tracking.ArchiveOperationID)
+	if exists, err := inv.directory(inv.UserStateRoot, dir); err != nil || !exists ||
+		inv.required(filepath.Join(dir, "lifecycle.json"), true, 1<<20) != nil {
+		return retainedInventoryUnsafe
+	}
+	record, finalized, err := readSnajpagentArchivedRecord(scope, tracking.ArchiveOperationID)
+	if err != nil || finalized != tracking.FinalizedAt || lead.Spec.ReceiptID != record.Sample.ReceiptID {
+		return retainedInventoryUnsafe
+	}
+	if _, err := snajpagentManagedResumeCut(record, lead.Spec.Worker.AllowPrimarySelection); err != nil {
+		return retainedInventoryUnsafe
+	}
+	app := lead.Spec.Descriptor.AppStorePath
+	native, err := os.Readlink(filepath.Join(app, "bin", "snajpagent"))
+	if err != nil || native != inv.RecoveryNative ||
+		newSnajpagentRootVerifier(inv.NixStore, inv.HostStateRoot, lead.Spec.PackageRoot, app)(inv.ctx, lead.Spec.PackageRoot, app, false) != nil {
+		return retainedInventoryUnsafe
+	}
+	host, err := hostcontroller.New(inv.HostStateRoot, inv.HostHelper)
+	if err != nil || verifySnajpagentDrainedLead(inv.ctx, host, *lead, planDigest(string(fact.raw)), record.Sample,
+		func(ctx context.Context) error { return ctx.Err() }) != nil {
+		return retainedInventoryUnsafe
+	}
+	id := lead.Spec.Descriptor.InstanceID
+	if _, duplicate := inv.drains[id]; duplicate {
+		return retainedInventoryUnsafe
+	}
+	inv.drains[id] = record.Sample
 	return nil
 }
 

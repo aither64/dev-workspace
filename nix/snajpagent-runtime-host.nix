@@ -15,6 +15,9 @@ let
     ownerUid = owner.uid;
     ownerHome = owner.home;
     ownerName = workspace.owner;
+    teamAuthority =
+      if new == null || new.teamAuthority == null then null
+      else { schema = 1; } // new.teamAuthority;
   };
   validStateRoot =
     lib.hasPrefix "/" cfg.stateRoot
@@ -68,6 +71,30 @@ in
             workspaceName = lib.mkOption { type = lib.types.str; };
             workspaceRoot = lib.mkOption { type = lib.types.str; };
             gatewayProvider = lib.mkOption { type = lib.types.str; };
+            teamAuthority = lib.mkOption {
+              default = null;
+              type = lib.types.nullOr (lib.types.submodule {
+                options = {
+                  registry = lib.mkOption {
+                    type = lib.types.str;
+                    default = "${owner.home}/.config/dev-workspaces/registry.json";
+                  };
+                  user_state_root = lib.mkOption {
+                    type = lib.types.str;
+                    default = "${owner.home}/.local/state/dev-workspaces";
+                  };
+                  host_profile = lib.mkOption {
+                    type = lib.types.str;
+                    default = "${owner.home}/.local/state/dev-workspaces/profile";
+                  };
+                  authority_dir = lib.mkOption {
+                    type = lib.types.str;
+                    default = "/run/user/${toString owner.uid}/dev-workspaces/${new.workspaceName}/authority";
+                  };
+                };
+              });
+              description = "Installed Team paths matching the workspace registration and portal invocation.";
+            };
             gatewayTextV1 = lib.mkOption {
               type = lib.types.bool;
               default = false;

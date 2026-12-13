@@ -73,7 +73,7 @@ func (s *Server) snajpagentWebCanRead() bool {
 
 func (s *Server) snajpagentWebCapability() *snajpagentWebNew {
 	candidate := s.config.snajpagentWebNew
-	if candidate == nil || !s.snajpagentWebCanRead() || s.installedTeams == nil || s.installedTeams.Managed ||
+	if candidate == nil || !s.snajpagentWebCanRead() || s.installedTeams == nil || (s.installedTeams.Managed && !s.snajpagentTeamPackageAvailable()) ||
 		candidate.runtime.managedPolicy == nil || candidate.gateway == "openai" || !codexproviders.ValidID(candidate.gateway) {
 		return nil
 	}

@@ -537,7 +537,7 @@ func (s *Server) lifecycleOperationView(slug string, operation lifecycleOperatio
 	}
 	operation.CurrentTarget = s.lifecycleSnapshot(slug)
 	if operation.State == "failed" && !operation.Options.JournalExpected {
-		if summary, err := session.Find(s.config.Workspace, slug); err == nil {
+		if summary, err := s.findLifecycleTracking(slug, operation.Kind); err == nil {
 			var changed *lifecycleTargetChangedError
 			if _, err := validateLifecycleReceiptTarget(summary, operation); errors.As(err, &changed) {
 				operation.ErrorCode = "target_changed"
@@ -572,7 +572,7 @@ func (s *Server) acceptLifecycleReconciliation(slug string, original lifecycleOp
 }
 
 func (s *Server) lifecycleOperationSucceeded(slug string, operation lifecycleOperation) (bool, error) {
-	summary, err := session.Find(s.config.Workspace, slug)
+	summary, err := s.findLifecycleTracking(slug, operation.Kind)
 	if errors.Is(err, fs.ErrNotExist) {
 		if operation.Kind != "delete" {
 			return false, nil
@@ -584,6 +584,10 @@ func (s *Server) lifecycleOperationSucceeded(slug string, operation lifecycleOpe
 		if operation.Options.CodexTargets != nil || operation.Options.DeletedThreadID != "" {
 			return session.CompletedRemovalForTarget(s.config.Workspace, slug, s.config.UserStateRoot,
 				operation.Options.JournalID, startedAt, operation.Options.DeletedThreadID, operation.Options.CodexTargets.Clone())
+		}
+		if operation.TargetIdentityVersion == lifecycleTargetIdentityVersion {
+			return session.CompletedRemovalAtTracking(s.config.Workspace, slug, s.config.UserStateRoot,
+				operation.Options.JournalID, startedAt, operation.Options.TargetID)
 		}
 		return session.CompletedRemoval(
 			s.config.Workspace, slug, s.config.UserStateRoot,

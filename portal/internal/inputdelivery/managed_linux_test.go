@@ -1736,7 +1736,7 @@ WHERE kind=? AND session_workspace=? AND session_slug=? AND session_incarnation=
 			}
 
 			plan, err := reader.db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+managedTeamExistsQuery,
-				ManagedAssignment, ManagedReport, session.Workspace, session.Slug, session.Incarnation)
+				ManagedAssignment, ManagedReport, session.Workspace, session.Slug, session.Incarnation, ManagedCommunication, ManagedIRC)
 			if err != nil {
 				t.Fatal(err)
 			}

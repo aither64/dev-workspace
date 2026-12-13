@@ -209,6 +209,9 @@ func lifecycleTargetIdentityAt(summary *session.Summary, location string) (strin
 	if summary.Codex.ThreadID != "" {
 		root = "present\x00" + summary.Codex.ThreadID
 	}
+	if summary.Schema == 8 && summary.Backend != nil && summary.Backend.Kind == snajpagentNewBackend {
+		root = "snajpagent\x00" + summary.Backend.SessionIncarnation + "\x00" + summary.ArchiveOperationID
+	}
 	identity := fmt.Sprintf("2\x00%s\x00%s\x00%s\x00%d\x00%d\x00%s",
 		workspace, summary.Slug, location, stat.Dev, stat.Ino, root)
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(identity))), nil
@@ -294,7 +297,7 @@ func (s *Server) writeLifecycleError(w http.ResponseWriter, err error) {
 }
 
 func (s *Server) lifecycleSnapshot(slug string) *lifecycleTargetSnapshot {
-	summary, err := session.Find(s.config.Workspace, slug)
+	summary, err := session.FindDeletionTracking(s.config.Workspace, slug)
 	if err != nil {
 		return nil
 	}
@@ -318,7 +321,7 @@ func (s *Server) prepareLifecycleRetry(operation *lifecycleOperation, progress *
 	if operation.Options.JournalExpected {
 		return errors.New("The lifecycle recovery journal is no longer available.")
 	}
-	summary, err := session.Find(s.config.Workspace, operation.Slug)
+	summary, err := s.findLifecycleTracking(operation.Slug, operation.Kind)
 	if err != nil {
 		return err
 	}
@@ -336,6 +339,13 @@ func (s *Server) prepareLifecycleRetry(operation *lifecycleOperation, progress *
 	}
 	operation.Options.TargetLocation = summary.Root
 	return nil
+}
+
+func (s *Server) findLifecycleTracking(slug, kind string) (*session.Summary, error) {
+	if kind == "delete" {
+		return session.FindDeletionTracking(s.config.Workspace, slug)
+	}
+	return session.Find(s.config.Workspace, slug)
 }
 
 func (s *Server) bindLifecycleJournalTarget(operation *lifecycleOperation, progress session.LifecycleProgress) {

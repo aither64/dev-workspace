@@ -50,6 +50,7 @@ type State struct {
 type stateObservation struct {
 	State
 	authDirectory managedAuthDirectory
+	irc           []IRCObservation
 }
 
 type ManagedAuthDirectory struct {
@@ -197,6 +198,10 @@ func decodeState(reply message, previous stateObservation, goalOwner Identity, s
 			return stateObservation{}, protocolField("active goals")
 		}
 		state.ActiveGoals = goals
+	}
+	state.irc, err = decodeIRCObservations(inner)
+	if err != nil {
+		return stateObservation{}, err
 	}
 	return state, nil
 }

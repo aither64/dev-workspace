@@ -40,6 +40,11 @@ func (s Spec) creationRef() CreationRef {
 // holds transition and destination ownership. It only grants a retained read.
 type ReadAdmission func(context.Context, CreationRef) error
 
+// TeamBindingRead verifies the separately admitted roster against the original
+// ready binding and every member in the current binding. The reader retains
+// the runtime and Team locks through any use of the resulting custody.
+type TeamBindingRead func(ctx context.Context, original, current session.BackendBinding) error
+
 // LeadCustody is evidence frozen during the original creation. The running
 // and supervisor observations describe that creation's invocation. Fresh
 // liveness, successor ownership and lifecycle effects require other proof.
@@ -59,7 +64,19 @@ type LeadCustody struct {
 // the current retained binding and keep the transition and destination locks
 // held throughout. It reads only the original continuation and binding.
 func (c *Controller) OpenLead(ctx context.Context, accepted CreationRef, expected session.BackendBinding, admit ReadAdmission) (LeadCustody, error) {
-	return c.openLead(ctx, accepted, expected, admit, false)
+	return c.openLead(ctx, accepted, expected, admit, false, nil)
+}
+
+// OpenTeamLead requires the original InputProved lead. A longer binding
+// requires an explicit ordered Add proof from the Team owner. Creation,
+// resume and lifecycle readers keep their existing exact binding checks.
+func (c *Controller) OpenTeamLead(ctx context.Context, accepted CreationRef, expected session.BackendBinding,
+	admit ReadAdmission, verify TeamBindingRead,
+) (LeadCustody, error) {
+	if verify == nil {
+		return LeadCustody{}, ErrHeld
+	}
+	return c.openLead(ctx, accepted, expected, admit, true, verify)
 }
 
 // OpenOriginalLead reopens the immutable predecessor after a managed resume
@@ -69,11 +86,11 @@ func (c *Controller) OpenLead(ctx context.Context, accepted CreationRef, expecte
 func (c *Controller) OpenOriginalLead(ctx context.Context, accepted CreationRef, expected session.BackendBinding,
 	admit ReadAdmission,
 ) (LeadCustody, error) {
-	return c.openLead(ctx, accepted, expected, admit, true)
+	return c.openLead(ctx, accepted, expected, admit, true, nil)
 }
 
 func (c *Controller) openLead(ctx context.Context, accepted CreationRef, expected session.BackendBinding,
-	admit ReadAdmission, original bool,
+	admit ReadAdmission, original bool, verifyTeam TeamBindingRead,
 ) (LeadCustody, error) {
 	if err := ctx.Err(); err != nil {
 		return LeadCustody{}, err
@@ -115,6 +132,38 @@ func (c *Controller) openLead(ctx context.Context, accepted CreationRef, expecte
 	}
 	if record.Phase != LeadProved && record.Phase != InputProved && record.Phase != ForkProved {
 		return LeadCustody{}, ErrHeld
+	}
+	if verifyTeam != nil {
+		if record.Phase != InputProved || record.Resume != nil || record.Owner == nil {
+			return LeadCustody{}, ErrHeld
+		}
+		binding, err := c.Bindings.LoadRetained(spec.Descriptor.Slug)
+		if err != nil {
+			return LeadCustody{}, err
+		}
+		if !reflect.DeepEqual(binding, expected) {
+			return LeadCustody{}, ErrConflict
+		}
+		ready := readyBinding(spec, *record.Owner)
+		if len(binding.Conversations) < len(ready.Conversations) || binding.Revision < ready.Revision {
+			return LeadCustody{}, ErrConflict
+		}
+		prefix := binding
+		prefix.Revision, prefix.Conversations = ready.Revision, binding.Conversations[:len(ready.Conversations)]
+		if !reflect.DeepEqual(prefix, ready) ||
+			(len(binding.Conversations) == len(ready.Conversations)) != (binding.Revision == ready.Revision) {
+			return LeadCustody{}, ErrConflict
+		}
+		if err := verifyTeam(ctx, ready, binding); err != nil {
+			return LeadCustody{}, err
+		}
+		if err := admit(ctx, accepted); err != nil {
+			return LeadCustody{}, fmt.Errorf("%w: read admission: %w", ErrHeld, err)
+		}
+		if err := ctx.Err(); err != nil {
+			return LeadCustody{}, err
+		}
+		return record.custodyWithBinding(binding), nil
 	}
 	binding, err := c.retainedBinding(spec, record)
 	if errors.Is(err, agentbackend.ErrNotBound) {

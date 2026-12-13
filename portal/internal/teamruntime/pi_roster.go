@@ -212,9 +212,10 @@ func (store *Store) SavePi(ctx context.Context, admission monitoroperation.PiTea
 // RosterRecord is the existing-path codec union. Legacy bytes are returned
 // verbatim until a legacy writer changes them; Pi is never decoded as Codex.
 type RosterRecord struct {
-	Legacy   *Roster
-	Pi       *PiRoster
-	original json.RawMessage
+	Legacy     *Roster
+	Pi         *PiRoster
+	Snajpagent *SnajpagentRoster
+	original   json.RawMessage
 }
 
 func DecodeRosterRecord(data []byte) (RosterRecord, error) {
@@ -227,6 +228,14 @@ func DecodeRosterRecord(data []byte) (RosterRecord, error) {
 	if header.Schema == 2 || header.Schema == 3 || header.Schema == 4 || header.Schema == 5 {
 		r, err := DecodePiRoster(data)
 		return RosterRecord{Pi: &r}, err
+	}
+	if header.Schema == snajpagentRosterSchema {
+		var r SnajpagentRoster
+		err := monitoroperation.DecodePiRecord(data, &r, maxRosterBytes)
+		if err == nil {
+			err = r.Validate()
+		}
+		return RosterRecord{Snajpagent: &r}, err
 	}
 	var r Roster
 	if header.Schema != 1 {
@@ -241,10 +250,13 @@ func DecodeRosterRecord(data []byte) (RosterRecord, error) {
 	return RosterRecord{Legacy: &r, original: append([]byte(nil), data...)}, nil
 }
 func (r RosterRecord) MarshalJSON() ([]byte, error) {
-	if r.Pi != nil && r.Legacy == nil {
+	if r.Snajpagent != nil && r.Pi == nil && r.Legacy == nil {
+		return json.Marshal(r.Snajpagent)
+	}
+	if r.Pi != nil && r.Legacy == nil && r.Snajpagent == nil {
 		return json.Marshal(r.Pi)
 	}
-	if r.Legacy != nil && r.Pi == nil {
+	if r.Legacy != nil && r.Pi == nil && r.Snajpagent == nil {
 		if r.original != nil {
 			var original Roster
 			if json.Unmarshal(r.original, &original) == nil && reflect.DeepEqual(original, *r.Legacy) {

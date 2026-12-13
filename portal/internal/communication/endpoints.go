@@ -43,7 +43,7 @@ func (v EndpointView) ValidatePublic() error {
 	ids := map[string]bool{}
 	for _, m := range v.Messages {
 		g, ok := grants[m.GrantID]
-		if !ok || ids[m.ID] || !messageIDPattern.MatchString(m.ID) || m.From.Validate() != nil || m.To.Validate() != nil || m.CreatedAt.IsZero() || len(m.Text) > session.MaxMessageBytes || !utf8.ValidString(m.Text) || m.Envelope != "" || m.Options != nil || m.Receipt != nil || m.PiDelivery != nil || !((m.From.equal(g.A) && m.To.equal(g.B)) || (m.From.equal(g.B) && m.To.equal(g.A))) {
+		if !ok || ids[m.ID] || !messageIDPattern.MatchString(m.ID) || m.From.Validate() != nil || m.To.Validate() != nil || m.CreatedAt.IsZero() || len(m.Text) > session.MaxMessageBytes || !utf8.ValidString(m.Text) || m.Envelope != "" || m.Options != nil || m.Receipt != nil || m.PiDelivery != nil || m.SnajpagentDelivery != nil || !((m.From.equal(g.A) && m.To.equal(g.B)) || (m.From.equal(g.B) && m.To.equal(g.A))) {
 			return piruntime.ErrScope
 		}
 		switch m.Status {
@@ -70,7 +70,7 @@ type PiTransport interface {
 }
 
 func EndpointFor(workspace, stateRoot, slug string, archived bool) (EndpointRecord, error) {
-	binding, err := (session.BackendBindingStore{Root: stateRoot, Workspace: workspace}).Load(slug)
+	binding, err := (session.BackendBindingStore{Root: stateRoot, Workspace: workspace}).LoadRetained(slug)
 	if errors.Is(err, agentbackend.ErrNotBound) {
 		identity, err := IdentityFor(workspace, slug, archived)
 		return EndpointRecord{Codex: &identity}, err
@@ -88,6 +88,17 @@ func EndpointFor(workspace, stateRoot, slug string, archived bool) (EndpointReco
 			return EndpointRecord{}, errors.Join(piruntime.ErrHeld, err)
 		}
 	}
+	if binding.Backend == "snajpagent" {
+		if binding.State != "ready" || len(binding.Conversations) == 0 || binding.Conversations[0].Address != "lead" ||
+			binding.Conversations[0].State != "ready" || binding.Revision < 3 {
+			return EndpointRecord{}, piruntime.ErrScope
+		}
+		lead := binding.Conversations[0]
+		endpoint := EndpointRecord{Snajpagent: &SnajpagentEndpoint{Backend: "snajpagent",
+			Session:         monitoroperation.PiSessionRecord{Workspace: workspace, Slug: slug, Incarnation: binding.SessionIncarnation},
+			LeadIncarnation: lead.Incarnation, NativeID: lead.NativeID}}
+		return endpoint, endpoint.Validate()
+	}
 	lead, err := binding.Resolve("lead")
 	if err != nil {
 		return EndpointRecord{}, err
@@ -98,6 +109,9 @@ func EndpointFor(workspace, stateRoot, slug string, archived bool) (EndpointReco
 
 func (e EndpointRecord) Slug() string { return e.slug() }
 func (e EndpointRecord) Conversation() agentbackend.ConversationRef {
+	if e.Snajpagent != nil {
+		return e.Snajpagent.conversation()
+	}
 	if e.Pi == nil {
 		return agentbackend.ConversationRef{}
 	}
@@ -135,7 +149,7 @@ func (st *state) replaceAggregate(p PiCommunicationState) error {
 	}
 	hasPi := st.Schema == 2
 	for _, g := range p.Grants {
-		hasPi = hasPi || g.A.Pi != nil || g.B.Pi != nil
+		hasPi = hasPi || g.A.Codex == nil || g.B.Codex == nil
 	}
 	if hasPi {
 		data, err := json.Marshal(p)
@@ -178,6 +192,7 @@ func (s Service) ReadEndpoint(ctx context.Context, caller EndpointRecord) (Endpo
 				m.Options = nil
 				m.Receipt = nil
 				m.PiDelivery = nil
+				m.SnajpagentDelivery = nil
 				view.Messages = append(view.Messages, m)
 			}
 		}
@@ -245,7 +260,10 @@ func (s Service) authorizeEndpoint(ctx context.Context, endpoint EndpointRecord,
 		if err := s.AuthorizeEndpoint(ctx, endpoint); err != nil {
 			return err
 		}
-	} else if endpoint.Pi != nil {
+	} else if endpoint.Pi != nil || endpoint.Snajpagent != nil {
+		return piruntime.ErrUnavailable
+	}
+	if endpoint.Snajpagent != nil && s.Snajpagent == nil {
 		return piruntime.ErrUnavailable
 	}
 	if delivery && endpoint.Pi != nil {
@@ -283,7 +301,8 @@ func (s Service) RunEndpoint(ctx context.Context, caller EndpointRecord, req Req
 			return EndpointView{}, err
 		}
 	}
-	err = s.writeEndpoints(ctx, caller.Pi != nil || peer.Pi != nil, func(st *state) error {
+	mixed := caller.Codex == nil || peer.Codex == nil
+	err = s.writeEndpoints(ctx, mixed, func(st *state) error {
 		p := st.aggregate()
 		old, _ := json.Marshal(p)
 		var grant *PiGrantRecord
@@ -333,7 +352,7 @@ func (s Service) RunEndpoint(ctx context.Context, caller EndpointRecord, req Req
 			}
 			p.Messages = append(p.Messages, message)
 		}
-		if caller.Pi != nil || peer.Pi != nil {
+		if mixed {
 			if err := validatePiCommunicationTransition(old, p); err != nil {
 				return err
 			}
@@ -360,7 +379,7 @@ func revokeEndpoint(st *PiCommunicationState, g *PiGrantRecord, reason string, a
 		if m.GrantID != g.ID || m.Status != "pending" && m.Status != "held" {
 			continue
 		}
-		if m.To.Pi != nil && m.PiDelivery != nil || m.From.Pi != nil && m.To.Codex != nil && m.Options != nil {
+		if m.To.Pi != nil && m.PiDelivery != nil || m.From.Codex == nil && m.To.Codex != nil && m.Options != nil || m.SnajpagentDelivery != nil {
 			continue
 		}
 		m.Status = "canceled"
@@ -387,7 +406,7 @@ func (s Service) dispatchEndpoint(ctx context.Context, id string) error {
 		return err
 	}
 	defer unlock()
-	mixed := original.From.Pi != nil || original.To.Pi != nil
+	mixed := original.From.Codex == nil || original.To.Codex == nil
 	err = s.writeEndpoints(ctx, mixed, func(st *state) error {
 		p := st.aggregate()
 		var old []byte
@@ -435,7 +454,7 @@ func (s Service) dispatchEndpoint(ctx context.Context, id string) error {
 		// Captured Pi lookup makes no mutation in this callback. All remaining
 		// paths retain the old aggregate BEFORE modifying it or any alias.
 		old, _ = json.Marshal(p)
-		if m.To.Codex != nil && (m.Status == "submitting" || m.From.Pi != nil && m.Options != nil) {
+		if m.To.Codex != nil && (m.Status == "submitting" || m.From.Codex == nil && m.Options != nil) {
 			if s.Transport == nil {
 				return errors.New("communication transport unavailable")
 			}
@@ -450,7 +469,7 @@ func (s Service) dispatchEndpoint(ctx context.Context, id string) error {
 				m.Detail = "Delivery is unconfirmed; reconciliation will retry"
 				return save()
 			}
-			if m.From.Pi != nil {
+			if m.From.Codex == nil {
 				proof, supported := s.Transport.(OriginalSubmitter)
 				canSubmit := false
 				if allowed && supported {
@@ -461,6 +480,9 @@ func (s Service) dispatchEndpoint(ctx context.Context, id string) error {
 					return save()
 				}
 			}
+		}
+		if m.To.Snajpagent != nil {
+			return errSnajpagentCommunicationDispatch
 		}
 		if !allowed {
 			m.Status = "canceled"
@@ -566,6 +588,9 @@ func (s Service) dispatchEndpoint(ctx context.Context, id string) error {
 	})
 	if errors.Is(err, errPiLookupRequired) {
 		return s.reconcileCapturedPi(ctx, id)
+	}
+	if errors.Is(err, errSnajpagentCommunicationDispatch) {
+		return s.dispatchSnajpagentCommunication(ctx, id)
 	}
 	return err
 }

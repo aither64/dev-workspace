@@ -580,6 +580,13 @@ func (s *Server) freezeManagedPreparation(ctx context.Context, record *sessionPr
 		HostInstanceID: nativeRequests[0], HostRequestID: nativeRequests[1], WorkerRequestID: nativeRequests[2], ConfigDigest: planDigest(string(prepared.INI)),
 	}
 	record.Managed.Identity.GoalPolicyV1 = s.snajpagentGoalLaunchQualified()
+	if s.snajpagentTeamPackageAvailable() {
+		if err := s.config.SnajpagentNew.CheckTeam(ctx); err != nil {
+			return config, err
+		}
+		record.Managed.Identity.IRCControlVersion = 1
+		record.Managed.Identity.ConfigDigest = planDigest(string(snajpagentTeamIRCConfig(prepared.INI, record.Managed.Identity.LeadIncarnation)))
+	}
 	record.SnapshotDigest = preparationDigest(record.Snapshot)
 	return config, validatePreparation(*record, s.config.Workspace)
 }

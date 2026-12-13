@@ -118,6 +118,8 @@ type WorkerRequest struct {
 	GoalPolicyV1          bool                    `json:"goal_policy_v1,omitempty"`
 	Fork                  ownerlaunch.ForkSeed    `json:"fork,omitzero"`
 	ManagedResume         ManagedResumeProjection `json:"managed_resume,omitzero"`
+	HostToolSHA256        string                  `json:"host_tool_sha256,omitempty"`
+	IRCControl            bool                    `json:"irc_control,omitempty"`
 }
 
 // WorkerReceipt describes the retained attempt, rather than current liveness.
@@ -154,6 +156,9 @@ func inspectWorkerAttempt(scope WorkerScope, member string) (workerAttempt, erro
 // A legacy retry can return or reconcile the original request. Managed
 // recovery uses wire Inspect. Neither path launches a second worker.
 func LaunchWorker(ctx context.Context, scope WorkerScope, request WorkerRequest) (WorkerReceipt, error) {
+	if request.HostToolSHA256 != "" || request.IRCControl {
+		return WorkerReceipt{}, ErrIdentity
+	}
 	return launchWorker(ctx, scope, request, ownerlaunch.Launch, ownerlaunch.VerifyDetached)
 }
 
@@ -389,7 +394,7 @@ func (s WorkerScope) permitsLaunchMode(request WorkerRequest) bool {
 			s.Executable == filepath.Join(s.Host.Descriptor.AppStorePath, "bin", "snajpagent") &&
 			s.Host.ControlGroup != "/" && validPath(s.Host.ControlGroup)
 	}
-	return !s.managedNew || request.Member != "lead" || request.Action != WorkerStart
+	return !s.managedNew || request.Action != WorkerStart
 }
 
 func (s WorkerScope) binding() (workerBinding, error) {
@@ -458,7 +463,7 @@ func (r WorkerRequest) validate(workspace string) error {
 	managedResume := !r.ManagedResume.IsZero()
 	managedFork := !r.Fork.IsZero()
 	if r.ManagedNewV1 != "" {
-		if r.Member != "lead" || !digestPattern.MatchString(r.ManagedNewV1) ||
+		if !digestPattern.MatchString(r.ManagedNewV1) ||
 			(managedResume && r.Action != WorkerResume || !managedResume && r.Action != WorkerStart) {
 			return ErrIdentity
 		}
@@ -479,11 +484,16 @@ func (r WorkerRequest) validate(workspace string) error {
 	if r.GoalPolicyV1 && (r.Member != "lead" || r.ManagedNewV1 == "") {
 		return ErrIdentity
 	}
+	if r.HostToolSHA256 != "" && (r.Member == "lead" || !digestPattern.MatchString(r.HostToolSHA256)) ||
+		((r.HostToolSHA256 != "" || r.IRCControl) && (r.ManagedNewV1 == "" || r.Action != WorkerStart || managedFork || managedResume)) {
+		return ErrIdentity
+	}
 	if r.Member == "lead" {
 		if r.AddID != "" || r.MemberIncarnation != "" {
 			return ErrIdentity
 		}
-	} else if r.Action != WorkerStart || !reservedMember(r.Member, r.AddID, r.MemberIncarnation) {
+	} else if r.Action != WorkerStart || managedFork || managedResume || r.AllowPrimarySelection ||
+		!reservedMember(r.Member, r.AddID, r.MemberIncarnation) {
 		return ErrIdentity
 	}
 	switch r.Action {

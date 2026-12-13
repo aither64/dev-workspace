@@ -967,8 +967,8 @@ module DevWorkspaceHost
 
         require_current_pending_codex_plans!(pending, candidate, candidate_codex, maintenance_target:)
         verify_registration_semantics!(candidate_plans, candidate_codex)
-        require_no_retained_snajpagent!(registry.entries, reconcile: true)
-        require_compatible_session_backends!(candidate)
+        recovered = require_no_retained_snajpagent!(registry.entries, reconcile: true, recovery_candidate: candidate)
+        require_compatible_session_backends!(candidate, snajpagent_recovery: recovered)
         startup = maintenance_startup_selection
         actual_maintenance_target = startup.fetch('pending') ? startup.fetch('targetEnabled') : startup.fetch('enabled')
         raise Error, pending_codex_target_changed unless actual_maintenance_target == maintenance_target
@@ -1525,6 +1525,7 @@ module DevWorkspaceHost
 
     def suspend(argv)
       raise Error, 'suspend takes no arguments' unless argv.empty?
+      require_no_retained_snajpagent!(registry.entries)
       require_no_unfinished_lifecycle_operations!(operation: 'workspace suspension')
       require_no_pending_provider!(registry.entries)
       raise Error, 'workspace suspension waits for admitted coordination workers' if coordination_store.read['jobs'].values.any? { |job| WorkspaceCoordination::CLAIMED.include?(job['state']) }
@@ -2628,7 +2629,13 @@ module DevWorkspaceHost
       raise Error, 'reconcile-codex takes only --pending-only' unless argv.empty?
       return if pending_only && pending_codex_update.nil?
 
-      require_no_unfinished_lifecycle_operations!(operation: 'Codex reconciliation')
+      target = pending_codex_update&.fetch('package_root')
+      recovery = if target == File.realpath(package_root)
+                   require_no_retained_snajpagent!(registry.entries, reconcile: true, recovery_candidate: target)
+                 else
+                   []
+                 end
+      require_no_unfinished_lifecycle_operations!(operation: 'Codex reconciliation', snajpagent_recovery: recovery)
 
       reconcile_codex_update(defer_busy: false)
     end
@@ -2892,7 +2899,7 @@ module DevWorkspaceHost
     def require_no_unfinished_lifecycle_operations!(
       entries = registry.entries,
       operation: 'workspace operation', preserved_pi_creations: {}, package_transition_target: nil,
-      allow_maintenance_owner: true
+      allow_maintenance_owner: true, snajpagent_recovery: []
     )
       require_no_foreign_maintenance!(allow_owner: allow_maintenance_owner)
       entries.each do |entry|
@@ -2918,7 +2925,8 @@ module DevWorkspaceHost
 
           "#{entry.fetch('name')}/#{slug} (creation)"
         end
-		portal_creations = unfinished_portal_managed_creations(entry, preserved_pi_creations:)
+		portal_creations = unfinished_portal_managed_creations(entry, preserved_pi_creations:,
+          snajpagent_recovery: snajpagent_recovery.include?(entry.fetch('root')))
         forks = Dir.glob(File.join(root, '*.fork.json')).sort.map do |path|
           slug = File.basename(path, '.fork.json')
           "#{entry.fetch('name')}/#{slug} (fork)"
@@ -3116,7 +3124,7 @@ module DevWorkspaceHost
 	  value.is_a?(Hash) && (value.key?('provider') || value.key?('destinationSettings'))
 	end
 
-	def unfinished_portal_managed_creations(entry, preserved_pi_creations: {})
+	def unfinished_portal_managed_creations(entry, preserved_pi_creations: {}, snajpagent_recovery: false)
 	  workspace = entry.fetch('root')
 	  directory = private_portal_creation_directory(entry)
 	  return [] unless directory
@@ -3126,6 +3134,7 @@ module DevWorkspaceHost
 		  next if PORTAL_CREATION_EVIDENCE_NAME.match?(name)
 		  # writeDirectTeamPreset owns this auxiliary input, not a durable receipt.
 		  next if PORTAL_DIRECT_TEAM_PRESET_NAME.match?(name)
+		  next if snajpagent_recovery && /\A[0-9]{4}-[0-9]{2}-[0-9]{2}-[a-z0-9][a-z0-9-]*\.[0-9a-f]{64}\.initial-input\.json\z/.match?(name)
 		  next unless name.end_with?('.json')
 
 		  match = PORTAL_CREATION_RECEIPT_NAME.match(name)
@@ -3143,6 +3152,7 @@ module DevWorkspaceHost
 		  receipt = parse_strict_json_object(data, 'portal creation receipt', 12 * 20_000 + 16_384)
 		  schema = receipt['schema']
 		  next if schema.is_a?(Integer) && schema == 1
+		  next if snajpagent_recovery && schema.eql?(6)
 
           if schema.is_a?(Integer) && schema == 4
             require_private_portal_creation_receipt!(path)
@@ -3469,20 +3479,23 @@ module DevWorkspaceHost
     # Pi creation. It preserves state only; the original retry still owns every
     # Start/Create/Send. Each transition/process boundary must derive it afresh.
     def require_profile_transition_sessions!(package, maintenance_target: nil, selected: false)
-      require_no_retained_snajpagent!(registry.entries, selected:)
+      recovery_target = package unless selected && pending_codex_update&.fetch('package_root') != File.realpath(package)
+      recovery = require_no_retained_snajpagent!(registry.entries, selected:, recovery_candidate: recovery_target)
       require_compatible_provider_state!(package)
       stopped = {}
-      require_compatible_session_backends!(package, stopped_creations: stopped)
-      require_no_unfinished_lifecycle_operations!(operation: 'workspace package transition', preserved_pi_creations: stopped, package_transition_target: package)
-      return {preserved: false} if stopped.empty?
+      require_compatible_session_backends!(package, stopped_creations: stopped, snajpagent_recovery: recovery)
+      require_no_unfinished_lifecycle_operations!(operation: 'workspace package transition', preserved_pi_creations: stopped,
+        package_transition_target: package, snajpagent_recovery: recovery)
+      return {preserved: false} if stopped.empty? && recovery.empty?
 
       startup = maintenance_startup_selection
       target = maintenance_target.nil? ? startup.fetch('enabled') : maintenance_target
       codex = File.realpath(codex_for_package(package))
       plans = with_maintenance_registration_target(target) { registration_plans(package:) }
       if @maintenance_operation || startup.fetch('pending') || target != startup.fetch('enabled') ||
-         codex_restart_required?(plans, codex, package:, predecessor: preselection_session_package)
-        raise Error, 'preserved Pi creation requires unchanged native registration and maintenance'
+         !stopped.empty? && codex_restart_required?(plans, codex, package:, predecessor: preselection_session_package)
+        raise Error, recovery.empty? ? 'preserved Pi creation requires unchanged native registration and maintenance' :
+          'Workspace maintenance changed. Forward recovery cannot continue.'
       end
       if selected && (!profile_selects_package?(package) || pending_codex_update != pending_codex_target(package, codex, plans))
         raise Error, 'preserved Pi creation requires the exact selected pending transition'
@@ -3490,7 +3503,7 @@ module DevWorkspaceHost
       {preserved: true, plans:}
     end
 
-    def require_compatible_session_backends!(package, entries = registry.entries, stopped_creations: nil)
+    def require_compatible_session_backends!(package, entries = registry.entries, stopped_creations: nil, snajpagent_recovery: [])
       daybreak_checked = false
       roots = entries.map { |entry| entry.fetch('root') }
       WorkspaceSessionBackends.require_empty_team_namespaces!(@state) if roots.empty?
@@ -3522,7 +3535,17 @@ module DevWorkspaceHost
       end
       entries.each do |entry|
         workspace = entry.fetch('root')
-        slugs = WorkspaceSessionBackends.binding_slugs(@state, workspace)
+        recovered = snajpagent_recovery.include?(workspace)
+        managed = []
+        slugs = if recovered
+                  WorkspaceSessionBackends.each_binding_slug(@state, workspace) do |slug|
+                    binding = WorkspaceSessionBackends.retained_binding(@state, workspace, slug)
+                    raise Error, 'retained binding changed' unless binding
+                    managed << slug if binding['backend'] == 'snajpagent'
+                  end
+                else
+                  WorkspaceSessionBackends.binding_slugs(@state, workspace)
+                end
         retained = team.fetch('sessions').select { |claim| claim.fetch('session').fetch('workspace') == workspace }.map { |claim| claim.fetch('session').fetch('slug') }.uniq
         slugs.concat(retained)
         runtimes = team.fetch('piRuntimes', []).select { |reference| reference.fetch('session').fetch('workspace') == workspace }
@@ -3573,6 +3596,13 @@ module DevWorkspaceHost
         end
         pi_present = false
         slugs.uniq.sort.each do |slug|
+          if managed.include?(slug)
+            if authorities[slug] || retained.include?(slug) || lifecycle.fetch(slug).any? ||
+               runtimes.any? { |reference| reference.dig('session', 'slug') == slug }
+              raise Error, 'Cannot verify which runtime controls the snajpagent session.'
+            end
+            next
+          end
           selected = WorkspaceSessionBackends.binding(@state, workspace, slug)
           if !selected && lifecycle.fetch(slug, []).any? { |capture| capture['terminal'] }
             pi_present = true
@@ -3607,9 +3637,9 @@ module DevWorkspaceHost
 
     # A read-only child of the proven executing package, never the target.
     # Keep stdout/stderr bounded and join the owned child on every exit path.
-    def require_no_retained_snajpagent!(entries, unregister: false, selected: false, reconcile: false)
+    def require_no_retained_snajpagent!(entries, unregister: false, selected: false, reconcile: false, recovery_candidate: nil)
       transition = @inventory_transition || ((selected || reconcile) && inherited_exclusive_transition_file)
-      return if entries.empty? && (!(selected || reconcile) || (transition && @inventory_lock_mode != File::LOCK_SH))
+      return [] if entries.empty? && (!(selected || reconcile) || (transition && @inventory_lock_mode != File::LOCK_SH))
 
       if transition
         mode = @inventory_lock_mode == File::LOCK_SH ? 'shared' : 'exclusive'
@@ -3630,7 +3660,15 @@ module DevWorkspaceHost
           'unknown'
         end
       end
-      return if disposition == 'absent'
+      return [] if disposition == 'absent'
+      if unregister && transition && @inventory_lock_mode == File::LOCK_EX &&
+         scan_retained_snajpagent(entries, transition, 'exclusive', unregister: true, verify_retired: true) == 'absent'
+        return []
+      end
+      if recovery_candidate && !unregister
+        recovered = forward_snajpagent_inventory(entries, recovery_candidate, transition)
+        return recovered if recovered && !recovered.empty?
+      end
 
       action = if reconcile
                  'reconcile Codex'
@@ -3647,6 +3685,32 @@ module DevWorkspaceHost
                  'because the retained snajpagent state could not be verified.'
                end
       raise Error, "Cannot #{action} #{reason}"
+    end
+
+    def forward_snajpagent_inventory(entries, candidate, transition)
+      token = profile_link_token
+      return nil unless token && @inventory_lock_mode != File::LOCK_SH
+
+      selected = File.realpath(@profile)
+      return nil unless File.realpath(candidate) == candidate
+
+      compare = lambda do |held|
+        next nil unless profile_link_token == token && registry.entries == entries
+
+        before = scan_retained_snajpagent(entries, held, 'exclusive', unregister: false, recovery_reader: selected)
+        next nil unless before.is_a?(Hash)
+
+        after = candidate == selected ? before :
+          scan_retained_snajpagent(entries, held, 'exclusive', unregister: false, recovery_reader: candidate)
+        next nil unless before == after && profile_link_token == token && registry.entries == entries
+
+        before.keys
+      end
+      return compare.call(transition) if transition
+
+      with_transition_lock(File::LOCK_EX | File::LOCK_NB, &compare)
+    rescue Error, SystemCallError
+      nil
     end
 
     def registration_inventory_identity(path, mode: nil)
@@ -3687,14 +3751,16 @@ module DevWorkspaceHost
       end
     end
 
-    def scan_retained_snajpagent(entries, transition, mode, unregister:, prospective: nil)
+    def scan_retained_snajpagent(entries, transition, mode, unregister:, prospective: nil, recovery_reader: nil, verify_retired: false)
       return 'unknown' if entries.length > 1024
 
-      reader_package = File.realpath(package_root)
+      reader_package = recovery_reader || File.realpath(package_root)
       helper = File.join(reader_package, 'bin/workspace-portal')
       return 'unknown' unless File.executable?(helper) && File.realpath(helper) == helper
 
       registry_path = File.expand_path(prospective || @config)
+      registry_identity = registration_inventory_identity(registry_path)
+      return 'unknown' if registry_identity == false
       full_registry = Registry.new(registry_path).entries
       return 'unknown' unless (entries - full_registry).empty? &&
                               (unregister || full_registry == entries)
@@ -3707,21 +3773,32 @@ module DevWorkspaceHost
                          end
       deadline = retained_snajpagent_deadline
       retained = false
+      recovery = {}
       entries.each do |entry|
-        args = [helper, 'snajpagent-runtime', 'retained-inventory',
+        args = [helper, 'snajpagent-runtime', 'retained-inventory']
+        args << '--forward-recovery' if recovery_reader
+        args << '--verify-retired' if verify_retired
+        args.concat([
                 '--workspace', entry.fetch('root'), '--workspace-name', entry.fetch('name'),
                 '--registry', registry_path, '--state-root', File.expand_path(@state),
                 '--package-root', reader_package, '--host-profile', File.expand_path(@profile),
                 '--transition-lock', File.expand_path(transition_lock_file), '--lock-mode', mode,
-                '--profile-identity', JSON.generate(profile_identity)]
+                '--profile-identity', JSON.generate(profile_identity)])
         result = run_retained_snajpagent_reader(args, transition, deadline)
+        if recovery_reader && result.is_a?(Hash) && result['recovery']
+          recovery[entry.fetch('root')] = result.fetch('recovery')
+          next
+        end
         return 'unknown' unless %w[absent retained].include?(result)
+        return 'unknown' if recovery_reader && result != 'absent'
 
         retained ||= result == 'retained'
       end
-      return 'unknown' unless Registry.new(registry_path).entries == full_registry && profile_link_token == profile &&
-                              File.realpath(package_root) == reader_package
+      return 'unknown' unless Registry.new(registry_path).entries == full_registry &&
+                              registration_inventory_identity(registry_path) == registry_identity && profile_link_token == profile &&
+                              (recovery_reader || File.realpath(package_root) == reader_package)
 
+      return recovery if recovery_reader
       retained ? 'retained' : 'absent'
     rescue Error, SystemCallError, IOError
       'unknown'
@@ -3840,6 +3917,10 @@ module DevWorkspaceHost
       end
 
       phases = reply['phases']
+      if reply.keys.sort == %w[disposition phases recovery version] && reply['disposition'] == 'recovery' &&
+         phases == %w[archive-drained] && reply['recovery'].is_a?(String) && reply['recovery'].match?(/\A[0-9a-f]{64}\z/)
+        return {'recovery' => reply.fetch('recovery')}
+      end
       allowed = %w[receipt-accepted preparation-reserving preparation-initializing accepted host-issued host-running
                    host-ready worker-issued lead-proved input-proved binding-creating binding-lead binding-ready
                    tracking-creating tracking-ready input-issued stop-retained archive-prepared archive-drained
@@ -4493,7 +4574,9 @@ module DevWorkspaceHost
         raise Error, 'held maintenance registration requires its owning maintenance recover; generic reconciliation is not admitted'
       end
 
-      require_no_retained_snajpagent!(registry.entries, reconcile: true)
+      recovery_target = pending_codex_update&.fetch('package_root')
+      recovery_target = nil unless recovery_target == File.realpath(package_root)
+      require_no_retained_snajpagent!(registry.entries, reconcile: true, recovery_candidate: recovery_target)
     end
 
     def require_current_pending_codex_plans!(expected, package, codex, maintenance_target: nil)
@@ -4512,7 +4595,7 @@ module DevWorkspaceHost
       unless token && profile_link_token == token && profile_selects_package?(package)
         raise Error, pending_codex_target_changed
       end
-      require_no_retained_snajpagent!(registry.entries, reconcile: true)
+      require_no_retained_snajpagent!(registry.entries, reconcile: true, recovery_candidate: package)
       unless profile_link_token == token && profile_selects_package?(package) && File.realpath(active_codex) == codex
         raise Error, pending_codex_target_changed
       end

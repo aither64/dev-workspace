@@ -20,17 +20,18 @@
           <h1>{{.Session.Slug}}</h1>
           {{if .Session.Sensitive}}<span class="badge sensitive">Sensitive</span>{{end}}
         </header>
-        {{if .ProtectedResources}}
+        {{if or .ProtectedResources .ProtectedTeam}}
         <nav class="tabs" role="tablist" aria-label="Session sections" aria-orientation="vertical">
           <a id="session-tab-codex" class="tab active" href="#codex" role="tab" aria-selected="true" aria-controls="codex" data-session-tab="codex" title="Conversation"><span class="rail-icon" aria-hidden="true">◇</span><span class="rail-label">Conversation</span></a>
-          <a id="session-tab-resources" class="tab" href="#resources" role="tab" aria-selected="false" aria-controls="resources" data-session-tab="resources" title="Resources" tabindex="-1"><span class="rail-icon" aria-hidden="true">▦</span><span class="rail-label">Resources</span></a>
+          {{if .ProtectedTeam}}<a id="session-tab-team" class="tab" href="#team" role="tab" aria-selected="false" aria-controls="team" data-session-tab="team" tabindex="-1"><span class="rail-icon" aria-hidden="true">♙</span><span class="rail-label">Team</span></a>{{end}}
+          {{if .ProtectedResources}}<a id="session-tab-resources" class="tab" href="#resources" role="tab" aria-selected="false" aria-controls="resources" data-session-tab="resources" title="Resources" tabindex="-1"><span class="rail-icon" aria-hidden="true">▦</span><span class="rail-label">Resources</span></a>{{end}}
         </nav>
         {{end}}
       </div>
     </aside>
     <main class="page session-page">
-      {{if .ProtectedResources}}<div class="session-tabs">{{end}}
-      <section id="codex" class="tab-panel chat-panel active"{{if .ProtectedResources}} role="tabpanel" aria-labelledby="session-tab-codex"{{end}}>
+      {{if or .ProtectedResources .ProtectedTeam}}<div class="session-tabs">{{end}}
+      <section id="codex" class="tab-panel chat-panel active"{{if or .ProtectedResources .ProtectedTeam}} role="tabpanel" aria-labelledby="session-tab-codex"{{end}}>
         <div class="chat-heading"><h2>Conversation</h2>
           {{if .GoalReadSupported}}<button id="goal-strip" type="button" class="quiet" data-goal-write="{{.GoalWriteSupported}}" data-goal-field="{{.ProtectedGoalField}}" data-goal-accounting="{{.ProtectedGoalAccounting}}" aria-haspopup="dialog" aria-controls="goal-dialog" hidden>Goals</button>{{end}}
           {{if and .GoalReadSupported .GoalWriteSupported (not .ProtectedSend)}}<button id="goal-set" type="button" class="quiet" aria-haspopup="dialog" aria-controls="goal-dialog" hidden disabled>Set goal</button>{{end}}
@@ -48,6 +49,31 @@
         {{if .ProtectedSend}}{{template "session-message-form" .}}{{else}}{{template "session-check-delivery" .}}{{end}}
         {{end}}
       </section>
+      {{if .ProtectedTeam}}
+      <section id="team" class="tab-panel" role="tabpanel" aria-labelledby="session-tab-team" data-protected-team="{{.TeamOperatorScope}}">
+        <div id="team-member-status">{{template "member-status" .}}</div>
+        {{if .TeamIRCGeneration}}
+        <section class="panel" data-team-irc="{{.TeamIRCGeneration}}">
+          <div class="section-heading"><h3>Team IRC</h3><button type="button" class="quiet" data-irc-refresh>Refresh</button></div>
+          <label>Conversation<select data-irc-route disabled></select></label>
+          <div data-irc-history role="log" aria-label="Team IRC"></div>
+          <button type="button" class="quiet" data-irc-older hidden>Load older</button>
+          <form class="stack" data-irc-send hidden>
+            <label>Message<textarea name="message" required maxlength="{{.MaxMessageBytes}}"></textarea></label>
+            <button type="submit">Send</button>
+          </form>
+          <button type="button" class="quiet" data-irc-lookup hidden>Check delivery</button>
+          <p class="notice" data-irc-status role="status" hidden></p>
+        </section>
+        {{end}}
+        <div id="team-member-history" hidden>
+          <h3 id="team-member-history-title">Conversation</h3>
+          <div id="team-member-history-entries"></div>
+          <button type="button" class="quiet" id="team-member-history-older" hidden>Load older</button>
+          <p class="notice" id="team-member-history-status" role="status" hidden></p>
+        </div>
+      </section>
+      {{end}}
       {{if .ProtectedResources}}
       <section id="resources" class="tab-panel" role="tabpanel" aria-labelledby="session-tab-resources">
         <section class="panel">
@@ -57,8 +83,8 @@
           <div id="session-resource-sample"></div>
         </section>
       </section>
-      </div>
       {{end}}
+      {{if or .ProtectedResources .ProtectedTeam}}</div>{{end}}
     </main>
   </div>
   {{else}}
@@ -422,13 +448,34 @@
   {{if .TeamManagement.CanAdd}}
   <div id="team-role-defaults" hidden>{{range .TeamRoleDefaults}}<span data-role="{{.Role}}" data-model="{{.Model}}" data-effort="{{.Effort}}" data-source="{{.Source}}"></span>{{end}}</div>
   <form class="stack managed-team-form" data-direct-team-form data-action="add">
-    <h3>Add member</h3><div class="field-grid team-add-fields"><label>Role<select name="role" required>{{range .TeamRoles}}<option value="{{.ID}}"{{if eq .ID "implementer"}} selected{{end}}>{{.Label}}</option>{{end}}</select></label><label>Model<select name="model" data-model-select required><option value="">Loading models…</option></select></label><label>Reasoning<select name="effort" data-effort-select required><option value="">Loading efforts…</option></select></label></div>
+    <h3>Add member</h3><div class="field-grid team-add-fields"><label>Role<select name="role" required>{{range .TeamRoles}}<option value="{{.ID}}"{{if eq .ID "implementer"}} selected{{end}}>{{.Label}}</option>{{end}}</select></label>{{if not .ProtectedTeam}}<label>Model<select name="model" data-model-select required><option value="">Loading models…</option></select></label><label>Reasoning<select name="effort" data-effort-select required><option value="">Loading efforts…</option></select></label>{{end}}</div>
     <button type="submit">Add member</button><p class="operation-progress" role="status" aria-live="polite" hidden></p>
   </form>
   {{end}}
+  {{if .ProtectedTeam}}
+  {{if .TeamManagement.CanAdd}}{{range .TeamManagement.Rows}}{{if eq .State "creating"}}
+  <form class="stack managed-team-form" data-direct-team-form data-action="assign">
+    <input type="hidden" name="to" value="{{.Address}}">
+    <label>First assignment · {{.Address}}<textarea name="message" required maxlength="{{$.MaxMessageBytes}}"></textarea></label>
+    <button type="submit">Send assignment</button><p class="operation-progress" role="status" aria-live="polite" hidden></p>
+  </form>
+  {{end}}{{end}}{{end}}
+  {{if .TeamIRCGeneration}}
+  <form class="stack managed-team-form" data-direct-team-form data-action="irc-disable">
+    <input type="hidden" name="address" value="{{.TeamIRCMember}}"><input type="hidden" name="generation" value="{{.TeamIRCGeneration}}">
+    <button type="submit">Disable Team IRC · {{.TeamIRCMember}}</button><p class="operation-progress" role="status" aria-live="polite" hidden></p>
+  </form>
+  {{else if .TeamManagement.CanAdd}}{{range .TeamManagement.Rows}}{{if and (ne .Address "lead") (eq .State "ready")}}
+  <form class="stack managed-team-form" data-direct-team-form data-action="irc-enable">
+    <input type="hidden" name="address" value="{{.Address}}">
+    <label><input type="checkbox" name="confirmIRC" required> Team members with IRC access can see the room history. Mentions and direct messages can start work. Use Send assignment for formal assignments.</label>
+    <button type="submit">Enable Team IRC · {{.Address}}</button><p class="operation-progress" role="status" aria-live="polite" hidden></p>
+  </form>
+  {{end}}{{end}}{{end}}
+  {{end}}
   <h3>Members</h3>
   {{if eq .TeamExecutionAccess "full_access"}}<p>Full access for every member. Saved role access below does not restrict command execution.</p>{{end}}
-  <p class="muted">Messages count incoming prompts and outgoing replies. Working, waiting and idle are separate lifetime totals. Partial statistics mark unobserved time or incomplete history.</p>
+  {{if not .ProtectedTeam}}<p class="muted">Messages count incoming prompts and outgoing replies. Working, waiting and idle are separate lifetime totals. Partial statistics mark unobserved time or incomplete history.</p>{{end}}
   <div class="team-table-scroll"><table class="team-table" data-current-team>{{template "team-table-header"}}<tbody>
   {{range .TeamManagement.Rows}}{{template "team-member-row" .}}{{end}}
   </tbody></table></div>
@@ -443,7 +490,7 @@
 {{define "settings-edit-icon"}}<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="m15 5 4 4M4 20l4-1L20 7a2.8 2.8 0 0 0-4-4L4 15z"/></svg>{{end}}
 {{define "team-thread-id"}}{{if .}}<div class="team-thread"><code title="{{.}}">{{shortThread .}}</code><button type="button" class="quiet icon-button" data-copy data-copy-value="{{.}}" title="Copy thread ID" aria-label="Copy thread ID"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V4H4v12h4"/></svg></button><span class="copy-feedback visually-hidden" role="status"></span></div>{{end}}{{end}}
 {{define "team-member-row"}}
-<tr{{if .Stats}} data-team-stats="{{.Address}}" data-monitor-thread="{{.Thread}}"{{end}}><td>{{if .URL}}<a href="{{.URL}}"><code>{{.Address}}</code></a>{{else}}<code>{{.Address}}</code>{{end}}<small class="team-member-detail muted">{{.StateLabel}} · Saved: {{if eq .Access "workspace_write"}}Workspace write{{else if eq .Access "read_only"}}Read only{{else}}Access unrecorded{{end}}</small>{{template "team-thread-id" .Thread}}</td>{{if .Stats}}{{template "team-statistic-cells"}}{{else}}<td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td>{{end}}<td><div class="team-settings"><span><span data-team-settings-summary="{{.Address}}">{{if .Model}}{{.Model}} · {{.Effort}}{{else}}Loading settings…{{end}}</span><span class="badge" data-team-daybreak-badge="{{.Address}}" hidden>Daybreak</span><small class="team-member-detail muted" data-team-provider-summary="{{.Address}}"></small></span><button type="button" class="quiet icon-button" data-team-settings="{{.Address}}"{{if .DeferredModel}} data-deferred-model{{end}} data-model="{{.Model}}" data-effort="{{.Effort}}" data-conversation-scope="{{.Scope}}" data-generation="{{.Generation}}" aria-label="Edit {{.Address}} settings" title="{{if .CanSettings}}Edit {{.Address}} settings{{else}}{{.SettingsReason}}{{end}}" aria-haspopup="dialog" aria-controls="team-settings-dialog"{{if not .CanSettings}} disabled{{end}}>{{template "settings-edit-icon"}}</button></div></td><td>{{if .CanRemove}}<button type="button" class="quiet team-action" data-team-remove="{{.Address}}">Remove</button>{{end}}{{if .CanRetry}}<button type="button" class="quiet team-action" data-team-retry="{{.Address}}">Retry</button>{{end}}</td></tr>
+<tr{{if .Stats}} data-team-stats="{{.Address}}" data-monitor-thread="{{.Thread}}"{{end}}><td>{{if .URL}}<a href="{{.URL}}"><code>{{.Address}}</code></a>{{else}}<code>{{.Address}}</code>{{end}}<small class="team-member-detail muted">{{.StateLabel}} · Saved: {{if eq .Access "workspace_write"}}Workspace write{{else if eq .Access "read_only"}}Read only{{else}}Access unrecorded{{end}}</small>{{template "team-thread-id" .Thread}}</td>{{if .Stats}}{{template "team-statistic-cells"}}{{else}}<td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td>{{end}}<td><div class="team-settings"><span><span data-team-settings-summary="{{.Address}}">{{if .Model}}{{.Model}} · {{.Effort}}{{else}}Loading settings…{{end}}</span><span class="badge" data-team-daybreak-badge="{{.Address}}" hidden>Daybreak</span><small class="team-member-detail muted" data-team-provider-summary="{{.Address}}"></small></span><button type="button" class="quiet icon-button" data-team-settings="{{.Address}}"{{if .DeferredModel}} data-deferred-model{{end}} data-model="{{.Model}}" data-effort="{{.Effort}}" data-conversation-scope="{{.Scope}}" data-generation="{{.Generation}}" aria-label="Edit {{.Address}} settings" title="{{if .CanSettings}}Edit {{.Address}} settings{{else}}{{.SettingsReason}}{{end}}" aria-haspopup="dialog" aria-controls="team-settings-dialog"{{if not .CanSettings}} disabled{{end}}>{{template "settings-edit-icon"}}</button></div></td><td>{{if .ProtectedHistory}}<button type="button" class="quiet team-action" data-team-member-history="{{.Address}}" data-team-member-scope="{{.Scope}}">Conversation</button>{{end}}{{if .CanRemove}}<button type="button" class="quiet team-action" data-team-remove="{{.Address}}">Remove</button>{{end}}{{if .CanRetry}}<button type="button" class="quiet team-action" data-team-retry="{{.Address}}">Retry</button>{{end}}</td></tr>
 {{end}}
 
 

@@ -11,6 +11,7 @@
   ownerHome,
   stateRoot,
   hostState,
+  teamAuthority ? null,
 }:
 let
   configuration = writeText "workspace-snajpagent-host.json" (builtins.toJSON {
@@ -36,8 +37,9 @@ let
   host = wrapper "controller" ''SUDO_UID="''${SUDO_UID-}"'';
   entry = wrapper "entry" ''
     CREDENTIALS_DIRECTORY="''${CREDENTIALS_DIRECTORY-}" INVOCATION_ID="''${INVOCATION_ID-}"'';
+  team = if teamAuthority == null then null else writeText "workspace-snajpagent-team-authority.json" (builtins.toJSON teamAuthority);
 in
 runCommand "workspace-snajpagent-host" { } ''
   install -Dm555 ${host} "$out/bin/workspace-snajpagent-host"
-  install -Dm555 ${entry} "$out/bin/workspace-snajpagent-session-entry"
+  install -Dm555 ${entry} "$out/bin/workspace-snajpagent-session-entry"${lib.optionalString (team != null) "\ninstall -Dm444 ${team} \"$out/share/dev-workspace/snajpagent-team-authority.json\""}
 ''

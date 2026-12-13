@@ -39,6 +39,7 @@ func verifySnajpagentGatewayTurnsPackageWith(options serveOptions, authority sna
 }
 
 func readSnajpagentGatewayTurnsMarker(app string, uid uint32) error {
+	wire := snajpagentGatewayTurnsMarkerWire
 	path := filepath.Join(app, snajpagentGatewayTurnsMarker)
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
@@ -50,11 +51,11 @@ func readSnajpagentGatewayTurnsMarker(app string, uid uint32) error {
 	var info unix.Stat_t
 	if err := unix.Fstat(fd, &info); err != nil || info.Uid != uid ||
 		info.Mode&unix.S_IFMT != unix.S_IFREG || info.Mode&07777 != 0444 ||
-		info.Size != int64(len(snajpagentGatewayTurnsMarkerWire)) {
+		info.Size != int64(len(wire)) {
 		return errSnajpagentNewAuthority
 	}
-	data, err := io.ReadAll(io.LimitReader(file, int64(len(snajpagentGatewayTurnsMarkerWire)+1)))
-	if err != nil || !bytes.Equal(data, []byte(snajpagentGatewayTurnsMarkerWire)) {
+	data, err := io.ReadAll(io.LimitReader(file, int64(len(wire)+1)))
+	if err != nil || !bytes.Equal(data, []byte(wire)) {
 		return errSnajpagentNewAuthority
 	}
 	return nil

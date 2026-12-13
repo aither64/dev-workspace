@@ -37,6 +37,13 @@ func LeadStageRef(host Observation, request WorkerRequest) (WorkerRequestRef, er
 	return ref, err
 }
 
+// MemberStageRef freezes a v2 reference before reserving issuance or opening
+// the stage file.
+func MemberStageRef(host Observation, request WorkerRequest) (WorkerRequestRef, error) {
+	_, ref, err := encodeWorkerStage(host, request, MemberWorkerWireVersion)
+	return ref, err
+}
+
 func encodeWorkerStage(host Observation, request WorkerRequest, version int) ([]byte, WorkerRequestRef, error) {
 	identity := host.WorkerHost()
 	workspace := host.Descriptor.Workspace

@@ -1036,6 +1036,10 @@ func serve(args []string) error {
 	if snajpagentNewErr != nil {
 		logger.Print("installed snajpagent New authority is unavailable")
 	}
+	operatorConnection := installedPortalOperatorConnection(*options)
+	if snajpagentNew != nil && operatorConnection != nil {
+		snajpagentNew.CheckOperator = portalweb.RequireWorkspaceOperator
+	}
 	naming := startNamingRuntime(options.packageRoot, options.unixSocket, options.workspaceName, options.codexVersion, logger)
 	closeNaming := sync.OnceFunc(func() { closePortalResource(logger, "naming", naming.Close) })
 	defer closeNaming()
@@ -1091,7 +1095,7 @@ func serve(args []string) error {
 		return err
 	}
 	defer listener.Close()
-	return servePortalHTTP(stopContext, application, listener, logger, options.baseURL)
+	return servePortalHTTP(stopContext, application, listener, logger, options.baseURL, operatorConnection)
 }
 
 type portalHTTPApplication interface {
@@ -1107,7 +1111,7 @@ func closePortalResource(logger *log.Logger, phase string, close func()) {
 
 // All HTTP exit paths close application workers before serve's owned-child
 // defer runs. Constructor/listener errors use the same outer defer ordering.
-func servePortalHTTP(stopContext context.Context, application portalHTTPApplication, listener net.Listener, logger *log.Logger, baseURL string) error {
+func servePortalHTTP(stopContext context.Context, application portalHTTPApplication, listener net.Listener, logger *log.Logger, baseURL string, operatorConnection ...func(context.Context, net.Conn) context.Context) error {
 	defer application.Close()
 	// Shutdown waits for handlers but does not cancel their contexts. Ordinary
 	// reads and resolver/subscription setup must stop with this serving lifetime.
@@ -1118,6 +1122,9 @@ func servePortalHTTP(stopContext context.Context, application portalHTTPApplicat
 		Handler: application.Handler(), ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout: 90 * time.Second, MaxHeaderBytes: 32 * 1024,
 		BaseContext: func(net.Listener) context.Context { return requestContext },
+	}
+	if len(operatorConnection) == 1 {
+		httpServer.ConnContext = operatorConnection[0]
 	}
 	serveDone := make(chan struct{})
 	shutdownDone := make(chan error, 1)
@@ -1251,6 +1258,7 @@ func teamCommand(args []string) error {
 	to := flags.String("to", "", "recipient address")
 	message := flags.String("message", "", "assignment message")
 	messageID := flags.String("message-id", "", "stable assignment retry ID")
+	confirmIRC := flags.Bool("confirm-irc", false, "confirm Team IRC access and work triggers")
 	inputFile := flags.String("input-file", "", "file containing an assignment message")
 	model := flags.String("model", "", "Codex model")
 	effort := flags.String("effort", "", "Codex reasoning effort")
@@ -1276,17 +1284,19 @@ func teamCommand(args []string) error {
 	if !*preparationInput && (*transitionLock != "" || *transitionFD != "" || *profileIdentity != "") {
 		return errors.New("archive preparation input is only valid for team require-archive-identities")
 	}
-	binding, bindingErr := (session.BackendBindingStore{Root: *stateRoot, Workspace: *workspace}).Load(*slug)
-	if bindingErr == nil && binding.Backend == agentbackend.Pi {
-
+	binding, bindingErr := (session.BackendBindingStore{Root: *stateRoot, Workspace: *workspace}).LoadRetained(*slug)
+	if bindingErr == nil && (binding.Backend == agentbackend.Pi || binding.Backend == "snajpagent") {
+		managedIRC := binding.Backend == "snajpagent" && (command == "irc-enable" || command == "irc-disable")
 		unsupported := false
 		flags.Visit(func(value *flag.Flag) {
 			switch value.Name {
 			case "user-state-root", "workspace", "session-slug", "authority-dir", "portal-socket", "portal-origin", "from":
 			case "message-id":
-				unsupported = unsupported || (command != "assign" && command != "add")
+				unsupported = unsupported || (command != "assign" && command != "add" && !managedIRC)
+			case "confirm-irc":
+				unsupported = unsupported || !managedIRC || command != "irc-enable"
 			case "address":
-				unsupported = unsupported || command != "remove"
+				unsupported = unsupported || (command != "remove" && !managedIRC)
 			case "role", "model", "effort":
 				unsupported = unsupported || command != "add"
 			case "to", "message", "input-file":
@@ -1295,7 +1305,7 @@ func teamCommand(args []string) error {
 				unsupported = true
 			}
 		})
-		if unsupported {
+		if unsupported || (managedIRC && command == "irc-enable" && !*confirmIRC) {
 			return piruntime.ErrScope
 		}
 		if *rootThread != "" || *expectedMemberThread != "" || (command != "add" && (*model != "" || *effort != "")) {
@@ -1308,7 +1318,10 @@ func teamCommand(args []string) error {
 			}
 			*message = string(contents)
 		}
-		return runPiTeamCommand(context.Background(), piTeamCommandOptions{StateRoot: *stateRoot, AuthorityDir: *authorityDir, Workspace: *workspace, Slug: *slug, Socket: *portalSocket, Origin: *portalOrigin, Command: command, Address: *address, From: *from, To: *to, Message: *message, MessageID: *messageID, Role: *role, Model: *model, Effort: *effort}, os.Stdout)
+		return runInstalledTeamCommand(context.Background(), binding, piTeamCommandOptions{StateRoot: *stateRoot, AuthorityDir: *authorityDir, Workspace: *workspace, Slug: *slug, Socket: *portalSocket, Origin: *portalOrigin, Command: command, Address: *address, From: *from, To: *to, Message: *message, MessageID: *messageID, Role: *role, Model: *model, Effort: *effort}, os.Stdout)
+	}
+	if *confirmIRC {
+		return piruntime.ErrScope
 	}
 	if bindingErr != nil && !errors.Is(bindingErr, agentbackend.ErrNotBound) {
 		return bindingErr

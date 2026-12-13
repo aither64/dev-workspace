@@ -486,6 +486,16 @@ func Find(workspace, slug string) (*Summary, error) {
 	return findTracking(workspace, slug, loadSummary)
 }
 
+// FindDeletionTracking admits schema 8 only for explicit lifecycle target
+// selection. The removal executor still has to prove exact native custody.
+func FindDeletionTracking(workspace, slug string) (*Summary, error) {
+	summary, err := Find(workspace, slug)
+	if errors.Is(err, errSnajpagentTrackingOnly) {
+		return FindSnajpagentTracking(workspace, slug)
+	}
+	return summary, err
+}
+
 // FindSnajpagentTracking reads the exact slug's schema 8 tracking projection.
 // It supplies repository and artifact metadata without granting any native
 // session, lifecycle, or portal capability.

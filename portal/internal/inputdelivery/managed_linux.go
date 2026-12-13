@@ -113,7 +113,7 @@ ORDER BY kind,session_workspace,session_slug,session_incarnation,member,conversa
 
 const managedTeamExistsQuery = `SELECT EXISTS(
 SELECT 1 FROM managed_attempts
-WHERE kind IN (?1,CAST(?1 AS BLOB),?2,CAST(?2 AS BLOB))
+WHERE kind IN (?1,CAST(?1 AS BLOB),?2,CAST(?2 AS BLOB),?6,CAST(?6 AS BLOB),?7,CAST(?7 AS BLOB))
   AND session_workspace IN (?3,CAST(?3 AS BLOB))
   AND session_slug IN (?4,CAST(?4 AS BLOB))
   AND session_incarnation IN (?5,CAST(?5 AS BLOB))
@@ -122,10 +122,12 @@ WHERE kind IN (?1,CAST(?1 AS BLOB),?2,CAST(?2 AS BLOB))
 type ManagedKind string
 
 const (
-	ManagedAssignment ManagedKind = "assignment"
-	ManagedReport     ManagedKind = "report"
-	ManagedDirect     ManagedKind = "direct"
-	ManagedSelection  ManagedKind = "selection"
+	ManagedAssignment    ManagedKind = "assignment"
+	ManagedReport        ManagedKind = "report"
+	ManagedDirect        ManagedKind = "direct"
+	ManagedCommunication ManagedKind = "communication"
+	ManagedIRC           ManagedKind = "irc"
+	ManagedSelection     ManagedKind = "selection"
 )
 
 type ManagedProofState string
@@ -498,7 +500,7 @@ func (s *ManagedStore) Load(ctx context.Context, key ManagedKey) (ManagedAttempt
 	return out, err
 }
 
-// HasTeamAttempts checks for assignment or report evidence at the exact
+// HasTeamAttempts checks for assignment, report or Communication evidence at the exact
 // session prefix, irrespective of its body's validity or retention state.
 // The caller keeps its exclusion through use of an absence result.
 func (s *ManagedStore) HasTeamAttempts(ctx context.Context, session agentbackend.SessionRef) (bool, error) {
@@ -508,7 +510,7 @@ func (s *ManagedStore) HasTeamAttempts(ctx context.Context, session agentbackend
 	var found bool
 	err := s.access(ctx, func(ctx context.Context) error {
 		return s.db.QueryRowContext(ctx, managedTeamExistsQuery, ManagedAssignment, ManagedReport,
-			session.Workspace, session.Slug, session.Incarnation).Scan(&found)
+			session.Workspace, session.Slug, session.Incarnation, ManagedCommunication, ManagedIRC).Scan(&found)
 	})
 	if err != nil {
 		return false, err
@@ -835,6 +837,14 @@ func (k ManagedKey) validate(workspace string) error {
 		if !managedScalar(k.Conversation, 4096) || !idPattern.MatchString(k.ExternalID) {
 			return ErrInvalid
 		}
+	case ManagedCommunication:
+		if k.Member != "lead" || !managedHex(k.Conversation, 32) || !idPattern.MatchString(k.ExternalID) {
+			return ErrInvalid
+		}
+	case ManagedIRC:
+		if !managedHex(k.Conversation, 32) || !managedHex(k.ExternalID, 32) {
+			return ErrInvalid
+		}
 	default:
 		return ErrInvalid
 	}
@@ -873,8 +883,25 @@ func (i ManagedIntent) validate(key ManagedKey) error {
 			i.ControllerGeneration != 0 || i.Frontier != (ManagedFrontier{}) || i.TextSHA256 != "" {
 			return ErrInvalid
 		}
+	case ManagedIRC:
+		if i.Caller != key.Member || i.Target != key.Conversation || i.Operation != key.ExternalID ||
+			i.TurnID != "" || i.ControllerGeneration == 0 || i.ControllerGeneration > math.MaxInt64 ||
+			i.Frontier != (ManagedFrontier{}) || !managedHex(i.Wire, 64) || i.Wire != i.TextSHA256 {
+			return ErrInvalid
+		}
+	case ManagedCommunication:
+		if i.Target != key.Conversation || i.Operation != key.ExternalID || i.TextSHA256 != ManagedTextSHA256(i.Wire) {
+			return ErrInvalid
+		}
+		if i.TurnID != "" {
+			if !managedHex(i.TurnID, 32) || i.ControllerGeneration != 0 || i.Frontier != (ManagedFrontier{}) {
+				return ErrInvalid
+			}
+			break
+		}
+		fallthrough
 	case ManagedDirect:
-		if i.Caller != key.Member || i.Target != key.Conversation || i.Operation != key.ExternalID || i.TurnID != "" ||
+		if (key.Kind == ManagedDirect && i.Caller != key.Member) || i.Target != key.Conversation || i.Operation != key.ExternalID || i.TurnID != "" ||
 			i.ControllerGeneration == 0 || i.ControllerGeneration > math.MaxInt64 || i.Frontier.Sequence == 0 ||
 			i.Frontier.Sequence > math.MaxInt64 || i.Frontier.End == 0 || i.Frontier.End > math.MaxInt64 ||
 			!managedHex(i.Frontier.SHA256, 64) || !managedHex(i.TextSHA256, 64) || i.TextSHA256 != ManagedTextSHA256(i.Wire) {
@@ -917,7 +944,7 @@ func (p ManagedInputProof) validate(key ManagedKey, intent ManagedIntent, claim 
 		return false
 	}
 	turn := ""
-	if key.Kind == ManagedReport {
+	if key.Kind == ManagedReport || key.Kind == ManagedCommunication {
 		turn = intent.TurnID
 	}
 	if p.TurnID != turn {
@@ -932,13 +959,17 @@ func (p ManagedInputProof) validate(key ManagedKey, intent ManagedIntent, claim 
 			p.Sequence > 0 && p.Sequence <= math.MaxInt64
 	case ManagedProofAccepted:
 		event := "input_received"
-		if key.Kind == ManagedReport {
+		if key.Kind == ManagedReport || key.Kind == ManagedCommunication && intent.TurnID != "" {
 			event = "steering_added"
+		}
+		if key.Kind == ManagedIRC {
+			event = "irc_event_v2"
 		}
 		if p.Event != event || p.Sequence == 0 || p.Sequence > math.MaxInt64 {
 			return false
 		}
-		return key.Kind != ManagedDirect || p.Sequence == intent.Frontier.Sequence+1
+		return (key.Kind != ManagedDirect && (key.Kind != ManagedCommunication || intent.TurnID != "")) ||
+			p.Sequence == intent.Frontier.Sequence+1
 	default:
 		return false
 	}
@@ -963,8 +994,11 @@ func (r ManagedAttempt) Validate(workspace string) error {
 		if r.ReadyPublished && r.InputProof.State != ManagedProofAccepted {
 			return ErrInvalid
 		}
-	case ManagedReport, ManagedDirect:
+	case ManagedReport, ManagedDirect, ManagedCommunication, ManagedIRC:
 		if r.Claim == nil || r.WorkerIssued || !reflect.DeepEqual(r.WorkerProof, ManagedWorkerProof{}) || r.ReadyPublished {
+			return ErrInvalid
+		}
+		if (r.Key.Kind == ManagedCommunication || r.Key.Kind == ManagedIRC) && r.Claim.SessionID != r.Key.Conversation {
 			return ErrInvalid
 		}
 	}
@@ -1061,6 +1095,10 @@ func managedWire(kind ManagedKind, value string) bool {
 		limit = managedReportWireLimit
 	case ManagedDirect:
 		limit = managedDirectWireLimit
+	case ManagedCommunication:
+		limit = managedDirectWireLimit
+	case ManagedIRC:
+		limit = 64
 	}
 	return value != "" && len(value) <= limit && utf8.ValidString(value) && !strings.ContainsRune(value, 0)
 }

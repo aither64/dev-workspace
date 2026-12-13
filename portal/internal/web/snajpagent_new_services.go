@@ -4,6 +4,8 @@ import (
 	"context"
 
 	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
+	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
+	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/userstate"
 )
@@ -50,6 +52,12 @@ type SnajpagentNewServices struct {
 	// explicit Fork transfer. The caller separately retains the exact source
 	// audience and destination creation admission through issue.
 	CheckForkTransfer func(context.Context) error
+	// CheckTeam proves the same selected app/native pair also supports the
+	// managed member host-tool and IRC contracts. It grants no Team action.
+	CheckTeam func(context.Context) error
+	// CheckOperator verifies the original request's transport-owned operator
+	// provenance. A nil callback holds operator actions for a qualified pair.
+	CheckOperator func(context.Context) error
 	// GatewayTextV1 carries the installed declaration's text-only mode for
 	// the qualified audience and pair. Mutations require fresh admission.
 	GatewayTextV1 bool
@@ -97,4 +105,20 @@ func (s *Server) snajpagentAutomaticGoalsSupported(ctx context.Context) bool {
 	return s.verifySnajpagentGoalOperator(ctx) == nil &&
 		s.config.SnajpagentNew.CheckGoalPolicy != nil &&
 		s.config.SnajpagentNew.CheckGoalPolicy(ctx) == nil
+}
+
+const SnajpagentTeamScopeHeader = "X-Workspace-Team-Scope"
+
+// SnajpagentTeamScopeKey correlates a user request to the original ready
+// lead. It is independent of transport identity and survives roster appends.
+func SnajpagentTeamScopeKey(binding session.BackendBinding) string {
+	if binding.Backend != "snajpagent" || binding.State != "ready" || binding.Revision < 3 || len(binding.Conversations) == 0 {
+		return ""
+	}
+	lead := binding.Conversations[0]
+	if lead.Address != "lead" || lead.State != "ready" || lead.NativeID == "" {
+		return ""
+	}
+	return inputdelivery.Digest([]any{"snajpagent-team-scope-v1", binding.Workspace, binding.Slug,
+		binding.SessionIncarnation, binding.CreationReceiptID, lead})
 }

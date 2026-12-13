@@ -82,6 +82,7 @@ func (s *Server) communicationService(invocation ...*piPackageInvocation) (commu
 			_, err := pi.current(ctx, e)
 			return err
 		}
+		s.bindSnajpagentCommunication(&service)
 	}
 	if err == nil && len(invocation) == 1 && invocation[0] != nil {
 		if invocation[0].file != nil {
@@ -106,6 +107,21 @@ func (s *Server) communicationAPI(w http.ResponseWriter, r *http.Request, summar
 	if err != nil {
 		s.writeError(w, r, http.StatusConflict, err.Error())
 		return
+	}
+	if caller.Snajpagent != nil {
+		if service.Snajpagent == nil || s.checkSnajpagentTeamOperator(r.Context(), r) != nil {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Method == http.MethodGet {
+			release, err := s.holdSnajpagentCommunicationRead(r.Context(), caller)
+			if err != nil {
+				http.NotFound(w, r)
+				return
+			}
+			defer release()
+			defer func() { _ = http.NewResponseController(w).Flush() }()
+		}
 	}
 	// The operator CLI carries native caller metadata separately from the stable
 	// grant scope. Recheck it inside the service's sorted session locks too.
@@ -205,6 +221,15 @@ func (s *Server) communicationAPI(w http.ResponseWriter, r *http.Request, summar
 	if err := s.checkCommunicationSource(r, caller, true); err != nil {
 		s.writeError(w, r, http.StatusConflict, err.Error())
 		return
+	}
+	if caller.Snajpagent != nil && (request.Action == "list" || request.Action == "history") {
+		release, err := s.holdSnajpagentCommunicationRead(r.Context(), caller)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		defer release()
+		defer func() { _ = http.NewResponseController(w).Flush() }()
 	}
 	view, err := service.RunEndpoint(r.Context(), caller, request)
 	if err != nil {
@@ -310,6 +335,12 @@ func runCommunicationPass(ctx context.Context, service communication.Service, ne
 func (s *Server) checkCommunicationSource(r *http.Request, e communication.EndpointRecord, required bool) error {
 	values := r.Header.Values("X-Workspace-Conversation-Scope")
 	generations := r.Header.Values("X-Workspace-Pi-Generation")
+	if e.Snajpagent != nil {
+		if s.checkSnajpagentTeamOperator(r.Context(), r) != nil || len(generations) != 0 || len(values) != 1 || values[0] != PiConversationScope(e.Conversation()) {
+			return piruntime.ErrScope
+		}
+		return nil
+	}
 	if e.Pi == nil {
 		if len(generations) != 0 || len(values) > 1 || required && len(values) != 1 {
 			return piruntime.ErrScope

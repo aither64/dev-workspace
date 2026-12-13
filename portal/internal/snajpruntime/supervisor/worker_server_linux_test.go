@@ -566,7 +566,7 @@ func TestManagedNewWorkerAttemptIsInspectOnly(t *testing.T) {
 					ConfigDigest: request.ConfigDigest, SessionID: owner.SessionID, PreviousRequestID: startID, ManagedNewV1: request.ManagedNewV1},
 				{ID: startID, Member: "other", Action: WorkerStart, WorkingDirectory: request.WorkingDirectory,
 					ConfigDigest: request.ConfigDigest, Name: "other", AddID: laterID, MemberIncarnation: request.ManagedNewV1,
-					ManagedNewV1: request.ManagedNewV1},
+					ManagedNewV1: request.ManagedNewV1, AllowPrimarySelection: true},
 			} {
 				if err := rejected.validate(scope.Host.Descriptor.Workspace); !errors.Is(err, ErrIdentity) {
 					t.Fatalf("invalid mixed request accepted: %+v, %v", rejected, err)
@@ -712,6 +712,74 @@ func stageMemberOutcomeFixture(t *testing.T, scope WorkerScope, request WorkerRe
 	}
 	return request, WorkerWireRequest{Version: MemberWorkerWireVersion,
 		Host: scope.Host.WorkerHost(), Worker: ref, Operation: WorkerWireStart}, directory
+}
+
+func TestFreshManagedMemberUsesItsOwnWitness(t *testing.T) {
+	scope, lead, leadDirectory := workerFixture(t)
+	scope.Host.ControlGroup = "/fixture.slice/team.scope"
+	scope.Executable = filepath.Join(scope.Host.Descriptor.AppStorePath, "bin", "snajpagent")
+	scope.managedNew = true
+	lead.ManagedNewV1 = strings.Repeat("a", 64)
+	if err := os.Mkdir(filepath.Join(leadDirectory, "requests"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	leadRef, err := StageWorker(scope.InstanceDirectory, scope.Host, lead)
+	if err != nil {
+		t.Fatal(err)
+	}
+	startLead := WorkerWireRequest{Version: WorkerWireVersion, Host: scope.Host.WorkerHost(), Worker: leadRef, Operation: WorkerWireStart}
+	fresh := lead
+	fresh.ManagedNewV1 = strings.Repeat("b", 64)
+	member, startMember, memberDirectory := stageMemberOutcomeFixture(t, scope, fresh, "implementer0", resumeID, laterID)
+	if ref, err := MemberStageRef(scope.Host, member); err != nil || ref != startMember.Worker {
+		t.Fatalf("fresh member stage differs from its frozen reference: %v", err)
+	}
+	ordinary := fresh
+	ordinary.ManagedNewV1 = ""
+	ordinary, startOrdinary, _ := stageMemberOutcomeFixture(t, scope, ordinary, "implementer1",
+		"823f8068-b684-419a-8faa-60f934e7e473", laterID)
+	binding, err := scope.binding()
+	if err != nil {
+		t.Fatal(err)
+	}
+	launches := 0
+	server := &workerServer{scope: scope,
+		admitMember: func(_ context.Context, observed Observation, wire WorkerWireRequest, frozen WorkerRequest) error {
+			if observed == scope.Host && (wire.Worker == startMember.Worker && frozen == member ||
+				wire.Worker == startOrdinary.Worker && frozen == ordinary) {
+				return nil
+			}
+			return ErrIdentity
+		},
+		launch: func(_ context.Context, _ WorkerScope, request WorkerRequest) (WorkerReceipt, error) {
+			launches++
+			directory, owner := leadDirectory, workerIdentity(scope)
+			if request == member {
+				directory = memberDirectory
+				owner.SessionID, owner.InstanceID = strings.Repeat("c", 32), strings.Repeat("d", 32)
+			}
+			record := workerAttempt{Schema: 1, Binding: binding, Request: request, Owner: owner}
+			return finishWorker(directory, &record, WorkerReady, nil)
+		}}
+	if reply := server.handle(t.Context(), startOrdinary); reply.Outcome != WorkerRejected || launches != 0 {
+		t.Fatalf("ordinary member entered a qualified scope: %+v", reply)
+	}
+	for _, wire := range []WorkerWireRequest{startLead, startMember} {
+		if reply := server.handle(t.Context(), wire); reply.Outcome != WorkerFound || reply.Receipt == nil || reply.Receipt.State != WorkerReady {
+			t.Fatalf("fresh worker was not witnessed: %+v", reply)
+		}
+	}
+	for _, wire := range []WorkerWireRequest{startLead, startMember} {
+		wire.Operation = WorkerWireInspect
+		if reply := server.handle(t.Context(), wire); reply.Outcome != WorkerFound || reply.Receipt == nil || reply.Receipt.State != WorkerReady {
+			t.Fatalf("other worker replaced the original witness: %+v", reply)
+		}
+	}
+	startMember.Operation = WorkerWireInspect
+	replacement := &workerServer{scope: scope, admitMember: server.admitMember}
+	if reply := replacement.handle(t.Context(), startMember); reply.Outcome != WorkerHeld || reply.Receipt != nil || launches != 2 {
+		t.Fatalf("replacement recovered a terminal witness: %+v", reply)
+	}
 }
 
 func TestMemberInspectRequiresOriginalSyncedOutcome(t *testing.T) {

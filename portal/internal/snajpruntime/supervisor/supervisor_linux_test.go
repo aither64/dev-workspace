@@ -269,3 +269,28 @@ func TestManagedNewMarkerRefusesUnqualifiedFile(t *testing.T) {
 		t.Fatalf("symlink marker = %v, %v", got, err)
 	}
 }
+
+func TestManagedSessionMarkerUsesExactSharedWire(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "share", "dev-workspace", "snajpagent-managed-session.json")
+	if enabled, err := ReadManagedSessionMarker(root); err != nil || enabled {
+		t.Fatalf("unmarked output: %v, %v", enabled, err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	const wire = `{"schema":1,"managed_session_contract":1}`
+	for _, suffix := range []string{"", "\n\n", "\n"} {
+		if err := os.WriteFile(path, []byte(wire+suffix), 0444); err != nil {
+			t.Fatal(err)
+		}
+		enabled, err := ReadManagedSessionMarker(root)
+		want := suffix == "\n" && os.Geteuid() == 0
+		if enabled != want || (err == nil) != want {
+			t.Fatalf("shared marker: %v, %v, want %v", enabled, err, want)
+		}
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

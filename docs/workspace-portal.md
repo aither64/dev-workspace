@@ -2403,6 +2403,25 @@ The catalog defines a verification watcher separately from the team. The
 site selects its model and effort for each fresh, operation-scoped subagent;
 it is not a persistent team member.
 
+### Managed snajpagent member admission
+
+Managed snajpagent Teams require the same qualified application and native
+output, the matching installed host authority, and explicit schema 6 full
+execution access. The protected Team caller also needs operator provenance
+from its transport. A saved role, a scope token or an IRC nickname grants
+none of these permissions. On Linux the router accepts the nginx service's
+Unix connections, and the portal recognizes the exact selected router. A
+local CLI uses the selected portal executable in the portal's host mount
+namespace outside managed worker units. The Linux kernel must expose the
+connected peer's PID file descriptor for this proof.
+
+Adding a member first reserves its distinct conversation. The first formal
+assignment starts that member and records the original input proof before
+publishing Ready. Reports use the member's private host-tool channel. Team IRC
+has a separate operator grant for the exact lead and member. A withdrawn or
+uncertain operation retains its evidence for exact recovery. Communication
+keeps its existing pair approval and its own delivery receipt.
+
 ## Team activity statistics
 
 The Team tab shows activity separately from roster state for the lead and every

@@ -13,9 +13,11 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/userstate"
 	"golang.org/x/sys/unix"
 )
 
@@ -37,6 +39,7 @@ func handleSnajpagentArchiveContinue(args []string) error {
 	if err != nil {
 		return err
 	}
+	options.kind = "archive"
 	scope, err := openSnajpagentArchiveCommand(options)
 	if err != nil {
 		return err
@@ -46,12 +49,23 @@ func handleSnajpagentArchiveContinue(args []string) error {
 	if err != nil {
 		return errSnajpagentArchive
 	}
+	return continueSnajpagentShutdown(scope, pair)
+}
+
+func continueSnajpagentShutdown(scope *snajpagentArchiveCommandScope, pair *snajpagentArchivePair) error {
+	options := scope.options
 	record := pair.journal.record
-	sample, err := scope.preflight(nil)
-	if err != nil || !reflect.DeepEqual(sample, record.Sample) {
-		return errSnajpagentArchive
+	if options.archivedFrom != "" {
+		if record.Phase != "drained" || scope.recoverDrain(record.Sample) != nil {
+			return errSnajpagentArchive
+		}
+		return json.NewEncoder(os.Stdout).Encode(record)
 	}
 	if record.Phase == "sampled" || record.Phase == "bound" {
+		sample, err := scope.preflight(nil)
+		if err != nil || sample != record.Sample {
+			return errSnajpagentArchive
+		}
 		fresh := record.Phase == "sampled"
 		request, receipt, err := ownerlaunch.PrepareShutdown(scope.ctx, record.Sample.Journal.JournalSnapshot,
 			record.Sample.ControlGroup, record.Request, fresh,
@@ -95,7 +109,8 @@ func handleSnajpagentArchiveContinue(args []string) error {
 			return errSnajpagentArchive
 		}
 	}
-	if record.Phase != "drained" || !record.Valid(options.operation, options.workspace, options.slug) || scope.check(scope.ctx) != nil {
+	if record.Phase != "drained" || !record.Valid(options.operation, options.workspace, options.slug) ||
+		scope.recoverDrain(record.Sample) != nil || scope.check(scope.ctx) != nil {
 		return errSnajpagentArchive
 	}
 	return json.NewEncoder(os.Stdout).Encode(record)
@@ -113,26 +128,33 @@ func readSnajpagentArchivePair(options snajpagentArchiveOptions) (*snajpagentArc
 	if err != nil {
 		return nil, err
 	}
-	for _, key := range []string{"workspace", "slug", "operation_id", "mode", "finalized_at", "target_tracking_sha256", "retained_thread_id", "codex_targets"} {
+	if err := pair.reconcile([]string{"workspace", "slug", "operation_id", "mode", "finalized_at", "target_tracking_sha256", "retained_thread_id", "codex_targets"}); err != nil {
+		return nil, err
+	}
+	return pair, nil
+}
+
+func (pair *snajpagentArchivePair) reconcile(keys []string) error {
+	for _, key := range keys {
 		left, lok := pair.journal.value[key]
 		right, rok := pair.sidecar.value[key]
 		if lok != rok || !reflect.DeepEqual(left, right) {
-			return nil, errSnajpagentArchive
+			return errSnajpagentArchive
 		}
 	}
 	if reflect.DeepEqual(pair.journal.record, pair.sidecar.record) {
-		return pair, nil
+		return nil
 	}
 	if !archiveRecordNext(pair.journal.record, pair.sidecar.record) {
-		return nil, errSnajpagentArchive
+		return errSnajpagentArchive
 	}
 	// Publication is sidecar first. If the caller was interrupted between the
 	// two renames, complete only that already validated transition.
 	pair.journal.record = pair.sidecar.record
 	if err := writeSnajpagentArchiveDocument(&pair.journal, pair.sidecar.record); err != nil {
-		return nil, err
+		return err
 	}
-	return pair, nil
+	return nil
 }
 
 func readSnajpagentArchiveDocument(path string, schema int, options snajpagentArchiveOptions) (snajpagentArchiveDocument, error) {
@@ -157,8 +179,21 @@ func readSnajpagentArchiveDocument(path string, schema int, options snajpagentAr
 	}
 	document, ok := value.(map[string]any)
 	if !ok || document["schema"] != json.Number(fmt.Sprint(schema)) || document["workspace"] != options.workspace ||
-		document["slug"] != options.slug || document["operation_id"] != options.operation || document["mode"] != "archived" ||
-		document["phase"] != "prepared" {
+		document["slug"] != options.slug || document["operation_id"] != options.operation {
+		return snajpagentArchiveDocument{}, errSnajpagentArchive
+	}
+	recordOperation := options.operation
+	if options.kind == "delete" {
+		if (document["phase"] != "thread_retiring" && document["phase"] != "thread_retired" && document["phase"] != "clusters_released") ||
+			document["state"] != "prepared" || document["codex_targets"] != nil ||
+			(document["tracking"] != "work" || document["snajpagent_archive_operation"] != nil) &&
+				(document["tracking"] != "archive" || options.archivedFrom == "" || document["snajpagent_archive_operation"] != options.archivedFrom) {
+			return snajpagentArchiveDocument{}, errSnajpagentArchive
+		}
+		if options.archivedFrom != "" {
+			recordOperation = options.archivedFrom
+		}
+	} else if document["mode"] != "archived" || document["phase"] != "prepared" {
 		return snajpagentArchiveDocument{}, errSnajpagentArchive
 	}
 	raw, err := json.Marshal(document["snajpagent"])
@@ -169,11 +204,64 @@ func readSnajpagentArchiveDocument(path string, schema int, options snajpagentAr
 	decoder.DisallowUnknownFields()
 	var record snajpagentArchiveRecord
 	if decoder.Decode(&record) != nil || decoder.Decode(&struct{}{}) != io.EOF ||
-		!record.Valid(options.operation, options.workspace, options.slug) {
+		!record.Valid(recordOperation, options.workspace, options.slug) {
+		return snajpagentArchiveDocument{}, errSnajpagentArchive
+	}
+	if options.kind == "delete" && document["phase"] != "thread_retiring" && record.Phase != "drained" {
 		return snajpagentArchiveDocument{}, errSnajpagentArchive
 	}
 	return snajpagentArchiveDocument{path: path, file: ownerlaunch.JournalFileID{Device: uint64(stat.Dev), Inode: stat.Ino},
 		value: document, record: record}, nil
+}
+
+func handleSnajpagentDelete(args []string, continuation bool) error {
+	if len(args) < 1 {
+		return errSnajpagentArchive
+	}
+	archivedFrom := args[0]
+	if archivedFrom != "-" && !snajpagentArchiveID.MatchString(archivedFrom) {
+		return errSnajpagentArchive
+	}
+	options, err := parseSnajpagentArchive(args[1:])
+	if err != nil {
+		return err
+	}
+	options.kind = "delete"
+	if archivedFrom != "-" {
+		options.archivedFrom = archivedFrom
+	}
+	if !continuation {
+		return writeSnajpagentShutdownSample(options)
+	}
+	scope, err := openSnajpagentArchiveCommand(options)
+	if err != nil {
+		return err
+	}
+	defer scope.close()
+	journal, err := readSnajpagentArchiveDocument(filepath.Join(options.workspace, "worktrees", ".locks", options.slug+".removal.json"), 3, options)
+	if err != nil {
+		return errSnajpagentArchive
+	}
+	recovery, ok := journal.value["recovery"].(string)
+	root := userstate.WorkspaceDirectory(options.stateRoot, "removed", options.workspace)
+	if !ok || filepath.Dir(recovery) != root || !strings.Contains(filepath.Base(recovery), "-"+options.slug+"-") {
+		return errSnajpagentArchive
+	}
+	var directory unix.Stat_t
+	if unix.Lstat(recovery, &directory) != nil || directory.Mode&unix.S_IFMT != unix.S_IFDIR ||
+		directory.Mode&0o777 != 0o700 || directory.Uid != uint32(os.Geteuid()) {
+		return errSnajpagentArchive
+	}
+	metadata, err := readSnajpagentArchiveDocument(filepath.Join(recovery, "recovery.json"), 3, options)
+	if err != nil {
+		return errSnajpagentArchive
+	}
+	pair := &snajpagentArchivePair{journal: journal, sidecar: metadata}
+	if err := pair.reconcile([]string{"workspace", "slug", "operation_id", "state", "phase", "tracking", "force",
+		"recovery", "created_at", "snajpagent_archive_operation", "snajpagent_selectors", "snajpagent_tracking"}); err != nil {
+		return errSnajpagentArchive
+	}
+	return continueSnajpagentShutdown(scope, pair)
 }
 
 func archiveRecordNext(before, after snajpagentArchiveRecord) bool {

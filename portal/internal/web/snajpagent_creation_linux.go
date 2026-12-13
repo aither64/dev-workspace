@@ -349,6 +349,7 @@ func matchesSnajpagentSpec(receipt snajpagentCreationReceipt, spec sessionlaunch
 		descriptor.Incarnation == identity.SessionIncarnation && descriptor.InstanceID == identity.HostInstanceID &&
 		descriptor.RequestID == identity.HostRequestID && worker.ID == identity.WorkerRequestID &&
 		worker.ConfigDigest == identity.ConfigDigest && worker.Name == receipt.Request.Slug &&
+		worker.IRCControl == (identity.IRCControlVersion == 1) &&
 		worker.WorkingDirectory == filepath.Join(receipt.Workspace, "work", receipt.Request.Slug)
 }
 

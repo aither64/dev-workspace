@@ -1,0 +1,298 @@
+//go:build linux
+
+package web
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
+	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
+	"golang.org/x/sys/unix"
+)
+
+// VerifyReadyMember obtains one current original supervisor/member witness.
+// The caller retains its separately admitted Team scope through use.
+func (op *SnajpagentTeamScope) VerifyReadyMember(ctx context.Context, address, helper string) (teamruntime.SnajpagentReadyMember, error) {
+	var zero teamruntime.SnajpagentReadyMember
+	member, exists := op.member(address)
+	if !exists || member.PackageRoot != op.config.PackageRoot {
+		return zero, teamruntime.ErrSnajpagentTeamHeld
+	}
+	store, err := op.Delivery(ctx)
+	if err != nil {
+		return zero, err
+	}
+	proof, err := teamruntime.ReadSnajpagentReadyMember(ctx, store, op.leadCaller().Session, member)
+	if err != nil {
+		return zero, err
+	}
+	host, err := hostcontroller.New(op.config.HostStateRoot, helper)
+	if err != nil {
+		return zero, err
+	}
+	fresh, observed, _, err := observeSnajpagentHistoryOwner(ctx, host, op.Custody)
+	if err != nil {
+		return zero, err
+	}
+	reply, err := host.ExchangeMember(ctx, fresh, observed, op.Custody.Spec.WorkspaceUID, supervisor.WorkerWireInspect, proof.WorkerRef)
+	if err != nil || reply.Outcome != supervisor.WorkerFound || reply.Receipt == nil || *reply.Receipt != proof.Worker {
+		return zero, teamruntime.ErrSnajpagentTeamHeld
+	}
+	return proof, op.Check(ctx)
+}
+
+// SnajpagentSupervisorTeam uses the same admitted receipt and Team store as
+// the portal. The original supervisor separately matches the lead and member
+// Ready witnesses and kernel-authenticated writers.
+func SnajpagentSupervisorTeam(config SnajpagentTeamConfig, helper string) *supervisor.TeamAuthority {
+	open := func(ctx context.Context, host supervisor.Observation, write bool) (*SnajpagentTeamScope, error) {
+		if host.Descriptor.Workspace != config.Scope.Workspace || host.Descriptor.AppStorePath != config.PackageRoot {
+			return nil, teamruntime.ErrSnajpagentTeamPolicy
+		}
+		scoped := config
+		scoped.Scope.Slug = host.Descriptor.Slug
+		op, err := OpenSnajpagentTeamScope(ctx, scoped, write, false, "", nil)
+		if err != nil {
+			return nil, err
+		}
+		if op.Custody.Supervisor != host {
+			_ = op.Close(ctx)
+			return nil, teamruntime.ErrSnajpagentTeamHeld
+		}
+		return op, nil
+	}
+	return &supervisor.TeamAuthority{
+		WatchIRC: func(ctx context.Context, host supervisor.Observation, request supervisor.IRCWireRequest, arm func()) error {
+			teams, err := teamruntime.NewStore(config.Scope.UserStateRoot, config.Scope.Workspace)
+			if err != nil {
+				return err
+			}
+			check := func(ctx context.Context) error {
+				path := filepath.Join(config.Scope.UserStateRoot, "transition.lock")
+				lock, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+				if err != nil {
+					return err
+				}
+				defer lock.Close()
+				if err := unix.Flock(int(lock.Fd()), unix.LOCK_SH|unix.LOCK_NB); err != nil {
+					return err
+				}
+				if err := config.Check(ctx, lock, true); err != nil {
+					return err
+				}
+				roster, err := teams.LoadSnajpagent(host.Descriptor.Slug)
+				if err != nil || roster.IRC == nil || roster.IRC.State != "enabled" ||
+					roster.IRC.Generation != request.Generation || roster.IRC.Member != request.Member ||
+					roster.SessionIncarnation != host.Descriptor.Incarnation {
+					return teamruntime.ErrSnajpagentTeamHeld
+				}
+				return ctx.Err()
+			}
+			if err := check(ctx); err != nil {
+				return err
+			}
+			arm()
+			tick := time.NewTicker(500 * time.Millisecond)
+			defer tick.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-tick.C:
+					if err := check(ctx); err != nil {
+						return err
+					}
+				}
+			}
+		},
+		FenceLostIRC: func(ctx context.Context, host supervisor.Observation, request supervisor.IRCWireRequest) error {
+			if config.Scope.Workspace != host.Descriptor.Workspace || config.PackageRoot != host.Descriptor.AppStorePath {
+				return teamruntime.ErrSnajpagentTeamPolicy
+			}
+			teams, err := teamruntime.NewStore(config.Scope.UserStateRoot, config.Scope.Workspace)
+			if err != nil {
+				return err
+			}
+			unlock, err := teams.LockOperation(ctx, host.Descriptor.Slug)
+			if err != nil {
+				return err
+			}
+			defer unlock()
+			current, err := teams.LoadSnajpagent(host.Descriptor.Slug)
+			if err != nil || current.SessionIncarnation != host.Descriptor.Incarnation || current.IRC == nil ||
+				current.IRC.Generation != request.Generation || current.IRC.Member != request.Member {
+				return teamruntime.ErrSnajpagentTeamHeld
+			}
+			grant := *current.IRC
+			if grant.State != "enabled" {
+				return nil
+			}
+			grant.State = "closing"
+			_, err = teams.WriteSnajpagentIRCGrant(ctx, current, grant, func(ctx context.Context) error { return ctx.Err() })
+			return err
+		},
+		IRC: func(ctx context.Context, host supervisor.Observation, request supervisor.WorkerRequest) error {
+			if host.Descriptor.Workspace != config.Scope.Workspace || host.Descriptor.AppStorePath != config.PackageRoot ||
+				request.Action != supervisor.WorkerStart || request.ManagedNewV1 == "" || !request.Fork.IsZero() {
+				return teamruntime.ErrSnajpagentTeamPolicy
+			}
+			path := filepath.Join(config.Scope.UserStateRoot, "transition.lock")
+			lock, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+			if err != nil {
+				return err
+			}
+			defer lock.Close()
+			if err := unix.Flock(int(lock.Fd()), unix.LOCK_SH|unix.LOCK_NB); err != nil {
+				return err
+			}
+			return config.Check(ctx, lock, true)
+		},
+		GrantIRC: func(ctx context.Context, host supervisor.Observation, wire supervisor.IRCWireRequest,
+			cohort supervisor.IRCCohort, issue func(string) error,
+		) (resultErr error) {
+			// A persisted closing grant may always fence the exact retained
+			// pair. Fresh activation also needs current write authority.
+			op, err := open(ctx, host, wire.Operation == "irc-activate")
+			if err != nil {
+				return err
+			}
+			defer func() { resultErr = errors.Join(resultErr, op.Close(ctx)) }()
+			if op.Roster == nil || op.Roster.IRC == nil || !op.Custody.Spec.Worker.IRCControl {
+				return teamruntime.ErrSnajpagentTeamHeld
+			}
+			grant := op.Roster.IRC
+			member, exists := op.member(wire.Member)
+			if !exists || wire.Member != grant.Member || wire.Generation != grant.Generation ||
+				(wire.Operation == "irc-activate" && grant.State != "enabled") ||
+				(wire.Operation == "irc-release" && grant.State != "closing") ||
+				cohort.LeadRef != op.Custody.Worker || cohort.Lead.Owner != op.Custody.Owner ||
+				cohort.Lead.Owner.SessionID != grant.LeadSession || cohort.Lead.Owner.InstanceID != grant.LeadInstance ||
+				cohort.Member.Owner.SessionID != grant.MemberSession || cohort.Member.Owner.InstanceID != grant.MemberInstance {
+				return teamruntime.ErrSnajpagentTeamHeld
+			}
+			if wire.Operation == "irc-activate" {
+				store, err := op.Delivery(ctx)
+				if err != nil {
+					return err
+				}
+				if _, _, err := teamruntime.ReadySnajpagentMember(ctx, store, op.leadCaller().Session, member, cohort.MemberRef, cohort.Member.Owner); err != nil {
+					return err
+				}
+			}
+			if err := op.Check(ctx); err != nil {
+				return err
+			}
+			return issue(grant.Endpoint)
+		},
+		Member: func(ctx context.Context, host supervisor.Observation, wire supervisor.WorkerWireRequest, stage supervisor.WorkerRequest) (proof supervisor.MemberLaunchAdmission, resultErr error) {
+			op, err := open(ctx, host, wire.Operation == supervisor.WorkerWireStart)
+			if err != nil {
+				return proof, err
+			}
+			defer func() {
+				if resultErr != nil {
+					resultErr = errors.Join(resultErr, op.Close(ctx))
+				}
+			}()
+			member, ok := op.member(wire.Worker.Member)
+			if !ok || member.CatalogDigest != op.config.Catalog.CatalogDigest ||
+				stage.Name != op.config.Scope.Slug+"/"+member.Selection.Address || wire.Worker.RequestID != member.AddID {
+				return proof, teamruntime.ErrSnajpagentTeamHeld
+			}
+			store, err := op.Delivery(ctx)
+			if err != nil {
+				return proof, err
+			}
+			proof, err = teamruntime.VerifySnajpagentMemberStage(ctx, store, op.Custody, member, host, wire, stage)
+			proof.Check, proof.Release = op.Check, func() { _ = op.Close(ctx) }
+			return proof, errors.Join(err, op.Check(ctx))
+		},
+		Report: func(ctx context.Context, host supervisor.Observation, worker supervisor.WorkerRequestRef, owner ownerlaunch.Owner, turn, id, message string) supervisor.MemberReportResult {
+			op, err := open(ctx, host, true)
+			if err != nil {
+				return supervisor.MemberReportUnknown
+			}
+			outcome := op.deliverMemberReport(ctx, helper, host, worker, owner, turn, id, message)
+			if err := op.Close(ctx); err != nil {
+				return supervisor.MemberReportUnknown
+			}
+			return outcome
+		},
+	}
+}
+
+func (op *SnajpagentTeamScope) deliverMemberReport(ctx context.Context, helper string, observed supervisor.Observation,
+	worker supervisor.WorkerRequestRef, owner ownerlaunch.Owner, turn, id, message string,
+) supervisor.MemberReportResult {
+	member, exists := op.member(worker.Member)
+	if !exists || member.CatalogDigest != op.config.Catalog.CatalogDigest {
+		return supervisor.MemberReportRejected
+	}
+	store, err := op.Delivery(ctx)
+	if err != nil {
+		return supervisor.MemberReportUnknown
+	}
+	lead := op.leadCaller()
+	caller, assignmentID, err := teamruntime.ReadySnajpagentMember(ctx, store, lead.Session, member, worker, owner)
+	if err != nil {
+		return supervisor.MemberReportUnknown
+	}
+	runtime, err := hostcontroller.New(op.config.HostStateRoot, helper)
+	if err != nil {
+		return supervisor.MemberReportUnknown
+	}
+	fresh, current, _, err := observeSnajpagentHistoryOwner(ctx, runtime, op.Custody)
+	if err != nil || current != observed {
+		return supervisor.MemberReportUnknown
+	}
+	executable := filepath.Join(op.config.PackageRoot, "bin", "snajpagent")
+	memberView, memberPeer, err := ownerlaunch.ConnectView(ctx, caller.Identity.Directory, executable, owner, fresh.ControlGroup)
+	if err != nil {
+		return supervisor.MemberReportUnknown
+	}
+	defer memberView.Close()
+	state, err := memberView.NextState(ctx)
+	if err != nil || !state.Active || state.ActiveTurnID != turn {
+		return supervisor.MemberReportRejected
+	}
+	leadView, leadPeer, err := ownerlaunch.ConnectView(ctx, lead.Identity.Directory, executable, op.Custody.Owner, fresh.ControlGroup)
+	if err != nil {
+		return supervisor.MemberReportUnknown
+	}
+	defer leadView.Close()
+	leadState, err := leadView.NextState(ctx)
+	if err != nil {
+		return supervisor.MemberReportUnknown
+	}
+	release, err := op.teams.LockConversation(ctx, op.config.Scope.Slug, lead.Owner.SessionID)
+	if err != nil {
+		return supervisor.MemberReportUnknown
+	}
+	defer release()
+	check := func(ctx context.Context) error { return errors.Join(op.Check(ctx), memberPeer(ctx), leadPeer(ctx)) }
+	admission := snajpagentTeamAdmission{report: teamruntime.SnajpagentTeamReportAdmission{
+		SnajpagentTeamLease: teamruntime.SnajpagentTeamLease{Check: check, Release: func() {}},
+		Member:              caller, Lead: lead, LeadOwner: op.Custody.Owner, LeadDotdir: lead.Identity.Directory,
+		LeadExecutable: executable, LeadCgroup: fresh.ControlGroup, TurnID: leadState.ActiveTurnID,
+	}}
+	durable := func(ctx context.Context, attempt inputdelivery.ManagedAttempt) error {
+		if attempt.Key.Kind != inputdelivery.ManagedReport || attempt.Key.Session != lead.Session ||
+			attempt.Key.Member != member.Selection.Address || attempt.Key.ExternalID != id {
+			return teamruntime.ErrSnajpagentTeamPolicy
+		}
+		return ctx.Err()
+	}
+	delivery, err := teamruntime.NewSnajpagentTeamDelivery(store, admission, nil, durable)
+	if err != nil {
+		return supervisor.MemberReportUnknown
+	}
+	result, err := delivery.Report(ctx, caller, teamruntime.SnajpagentTeamReport{MessageID: id, AssignmentID: assignmentID, Text: message})
+	return teamruntime.ReportResultForHost(result, err)
+}

@@ -67,6 +67,61 @@ func setManagedTeamMember(f *snajpagentTeamFixture, member string) {
 	f.reportPlan.Member = f.memberCaller
 }
 
+func TestSnajpagentFreshMemberCommitsFirstAssignmentBeforeStage(t *testing.T) {
+	var id, wire string
+	prepared := make(chan struct{})
+	f := newSnajpagentTeamFixtureWith(t, []snajpagentTeamPeerHandler{func(p snajpagentTeamPeer) {
+		<-prepared
+		p.hello("control", "submit", "receipts")
+		p.bind()
+		p.want(teamWire{"type": "submit", "generation": uint64(7), "id": id, "text": wire})
+		p.reply(teamTerminal(id, "committed", "input_received", 12, ""))
+		p.wantClose()
+	}}, nil)
+	id = snajpagentFirstAssignmentID(f.member, f.worker.AddID, f.assignment.MessageID)
+	wire = teamAssignmentEnvelope("lead", f.assignment.To, f.assignment.Text)
+	close(prepared)
+	if alternative := snajpagentFirstAssignmentID(f.member, f.worker.AddID, strings.ReplaceAll(f.assignment.MessageID, "-", "")); alternative == id {
+		t.Fatal("the native commitment conflated the external IDs")
+	}
+	root := t.TempDir()
+	store, records := openManagedTeamRecords(t, root, f.workspace, true, allowManagedTeam)
+	delivery := useManagedTeamRecords(f, records)
+	key := inputdelivery.ManagedKey{Kind: inputdelivery.ManagedAssignment, Session: f.lead.Session, Member: f.member.Member}
+	stages := 0
+	f.assignmentPlan.Stage = func(ctx context.Context, commitment string) (supervisor.WorkerRequestRef, error) {
+		stages++
+		attempt, err := store.Load(ctx, key)
+		assignment, found, readErr := records.Assignment(ctx, f.member.Session, f.member.Member)
+		if err != nil || readErr != nil || !found || attempt.WorkerIssued || attempt.InputIssued || attempt.Claim != nil ||
+			assignment.FirstInputID != id || attempt.Intent.Wire != wire || f.memberControl.starts != 0 ||
+			commitment != snajpagentFirstAssignmentCommitment(id, wire) {
+			t.Fatalf("stage lacked the durable, unclaimed first assignment: %v, %v", err, readErr)
+		}
+		return f.worker, nil
+	}
+	delivery.newNativeID = func() (string, error) {
+		t.Error("fresh member tried to allocate a replacement input ID")
+		return "", ErrSnajpagentTeamConflict
+	}
+	result, err := delivery.Assign(t.Context(), f.lead, f.assignment)
+	if err != nil || !result.Ready || result.NativeID != id || result.Receipt == nil ||
+		result.Receipt.Event != "input_received" || f.memberControl.starts != 1 {
+		t.Fatalf("first assignment was not accepted: %+v, %v", result, err)
+	}
+	if err := store.Close(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	store, records = openManagedTeamRecords(t, root, f.workspace, false, allowManagedTeam)
+	defer store.Close(context.Background())
+	delivery.Records = records
+	replay, err := delivery.Assign(t.Context(), f.lead, f.assignment)
+	if err != nil || !reflect.DeepEqual(replay, result) || stages != 1 || f.memberControl.starts != 1 ||
+		f.connects != 1 || f.readyCalls != 1 {
+		t.Fatalf("cold replay repeated an effect: %+v, %v", replay, err)
+	}
+}
+
 func TestSnajpagentManagedStoreFullEnvelopeColdReplay(t *testing.T) {
 	member := "i" + strings.Repeat("m", 63)
 	assignmentText := strings.Repeat("<", 20_000)

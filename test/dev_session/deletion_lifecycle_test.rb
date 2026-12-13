@@ -3,6 +3,88 @@
 require_relative '../support/dev_session_test_case'
 
 class DevSessionTest < Minitest::Test
+  def test_snajpagent_delete_reuses_metadata_and_keeps_private_custody
+    with_workspace do |workspace|
+      slug = '2026-06-06-managed-delete'
+      operation = 'a' * 64
+      authority = File.join(workspace, 'authority')
+      runner = runner_for(workspace, authority_dir: authority)
+      runner.ensure_tracking_files(slug)
+      tracking = File.join(workspace, 'work', slug)
+      manifest = {
+        'schema' => 8, 'slug' => slug, 'backend' => {'kind' => 'snajpagent', 'contract' => 1, 'session_incarnation' => 'b' * 64},
+        'repositories' => [], 'creation' => {'state' => 'ready', 'goal_sha256' => 'e' * 64, 'initial_goal_sent' => true}
+      }
+      manifest_path = File.join(tracking, 'portal.yml')
+      File.write(manifest_path, YAML.dump(manifest))
+      digest = Digest::SHA256.file(manifest_path).hexdigest
+      state = File.join(workspace, '.xdg-state', 'dev-workspaces')
+      receipt_id = 'c' * 64
+      receipt = {'receiptId' => receipt_id, 'request' => {'slug' => slug}}
+      receipt_bytes = JSON.generate(receipt) + "\n"
+      sample = {
+        'schema' => 1, 'phase' => 'sampled', 'operation_id' => operation, 'prepare' => {'Generation' => 0},
+        'sample' => {'target' => {'session' => {'Workspace' => workspace, 'Slug' => slug, 'Incarnation' => 'b' * 64}},
+                     'receipt_id' => receipt_id, 'receipt_sha256' => Digest::SHA256.hexdigest(receipt_bytes),
+                     'lead_incarnation' => 'd' * 64}
+      }
+      paths = runner.send(:snajpagent_removal_paths, slug, {'snajpagent' => sample, 'snajpagent_tracking' => {}})
+      binding = {
+        'schema' => 1, 'workspace' => workspace, 'slug' => slug, 'backend' => 'snajpagent', 'backend_contract' => 1,
+        'session_incarnation' => 'b' * 64, 'creation_receipt_id' => receipt_id, 'revision' => 3, 'state' => 'ready',
+        'conversations' => [{'address' => 'lead', 'incarnation' => 'd' * 64, 'native_id' => '1' * 32, 'state' => 'ready'}]
+      }
+      expected = {'creation' => receipt_bytes, 'binding' => JSON.generate(binding), 'continuation' => '{}', 'input' => '{}'}
+      expected.each do |name, bytes|
+        FileUtils.mkdir_p(File.dirname(paths.fetch(name)), mode: 0700)
+        File.write(paths.fetch(name), bytes, perm: 0600)
+      end
+      shared = File.join(state, 'shared-delivery')
+      File.write(shared, 'retained workspace claim')
+      calls = []
+      runner.define_singleton_method(:snajpagent_archive_command) do |action, target, id, archived_from:|
+        raise 'foreign managed removal' unless target == slug && id == operation && archived_from.nil?
+        calls << action
+        if action == 'delete-preflight'
+          sample
+        else
+          saved = load_removal_journal(slug)
+          raise 'effect before durable removal' unless saved['phase'] == 'thread_retiring' && saved.fetch('snajpagent') == sample
+          sample.merge('phase' => 'drained', 'prepare' => {'Generation' => 7}, 'receipt' => {}, 'drained' => {})
+        end
+      end
+      runner.define_singleton_method(:retire_portal_thread!) { |*| raise 'selected Codex retirement' }
+      runner.define_singleton_method(:write_removal_journal!) do |*args|
+        if calls == ['delete-preflight'] && !@test_removal_interrupted
+          @test_removal_interrupted = true
+          raise DevSession::Error, 'fixture interrupted after metadata sync'
+        end
+        super(*args)
+      end
+
+      confirmation = runner.delete_confirmation_target(slug)
+      assert_equal('fixture interrupted after metadata sync',
+        assert_raises(DevSession::Error) { runner.delete(slug, as_is: true, force: false, operation_id: operation, confirmed_target: confirmation) }.message)
+      recovery = removal_recovery(workspace, slug)
+      assert_equal('sampled', JSON.parse(File.read(File.join(recovery, 'recovery.json'))).dig('snajpagent', 'phase'))
+      refute(File.exist?(runner.send(:lifecycle_journal_file, slug, 'delete')))
+      assert_raises(DevSession::Error) { runner.delete(slug, as_is: true, force: false, operation_id: 'f' * 64) }
+      assert_equal(['delete-preflight'], calls)
+
+      runner.delete(slug, as_is: true, force: false, operation_id: operation, confirmed_target: confirmation)
+      assert_equal(%w[delete-preflight delete-continue], calls)
+      marker = JSON.parse(File.read(File.join(recovery, 'recovery.json')))
+      assert_equal([3, 'removed', operation], marker.values_at('schema', 'phase', 'operation_id'))
+      assert_equal(digest, Digest::SHA256.file(File.join(recovery, 'work', 'portal.yml')).hexdigest)
+      expected.each do |name, bytes|
+        refute(File.exist?(paths.fetch(name)))
+        assert_equal(bytes, File.binread(File.join(recovery, 'snajpagent-selectors', name + '.json')))
+      end
+      assert_equal('retained workspace claim', File.read(shared))
+      assert_equal(Digest::SHA256.hexdigest(operation), runner.send(:completed_removal_history, slug))
+    end
+  end
+
   def test_delete_completed_monitor_uses_ordinary_retirement_order
     with_workspace do |workspace|
       slug = '2026-06-06-monitor-delete'

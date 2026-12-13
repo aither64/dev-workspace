@@ -35,14 +35,15 @@ func newSnajpagentManagedRecords(store *inputdelivery.ManagedStore, admit inputd
 }
 
 type snajpagentManagedAssignmentIntent struct {
-	Version    int                         `json:"version"`
-	Session    agentbackend.SessionRef     `json:"session"`
-	Lead       SnajpagentTeamCaller        `json:"lead"`
-	AddID      string                      `json:"add_id"`
-	Member     SnajpagentTeamMemberRoute   `json:"member"`
-	WorkerHost supervisor.WorkerHostRef    `json:"worker_host"`
-	Worker     supervisor.WorkerRequestRef `json:"worker"`
-	MessageID  string                      `json:"message_id"`
+	Version      int                         `json:"version"`
+	Session      agentbackend.SessionRef     `json:"session"`
+	Lead         SnajpagentTeamCaller        `json:"lead"`
+	AddID        string                      `json:"add_id"`
+	Member       SnajpagentTeamMemberRoute   `json:"member"`
+	WorkerHost   supervisor.WorkerHostRef    `json:"worker_host"`
+	Worker       supervisor.WorkerRequestRef `json:"worker"`
+	MessageID    string                      `json:"message_id"`
+	FirstInputID string                      `json:"first_input_id,omitempty"`
 }
 
 type snajpagentManagedReportIntent struct {
@@ -238,7 +239,8 @@ func snajpagentAssignmentToManaged(record snajpagentTeamAssignmentRecord) (input
 		return inputdelivery.ManagedAttempt{}, ErrSnajpagentTeamConflict
 	}
 	detail := snajpagentManagedAssignmentIntent{Version: 1, Session: record.Session, Lead: record.Lead,
-		AddID: record.AddID, Member: record.Member, WorkerHost: record.WorkerHost, Worker: record.WorkerRef, MessageID: record.MessageID}
+		AddID: record.AddID, Member: record.Member, WorkerHost: record.WorkerHost, Worker: record.WorkerRef,
+		MessageID: record.MessageID, FirstInputID: record.FirstInputID}
 	raw, err := snajpagentManagedDetail(detail)
 	if err != nil {
 		return inputdelivery.ManagedAttempt{}, ErrSnajpagentTeamConflict
@@ -485,7 +487,7 @@ func snajpagentAssignmentFromManaged(attempt inputdelivery.ManagedAttempt) (snaj
 		return snajpagentTeamAssignmentRecord{}, ErrSnajpagentTeamConflict
 	}
 	record := snajpagentTeamAssignmentRecord{Schema: 1, Session: detail.Session, Lead: detail.Lead, AddID: detail.AddID,
-		Member: detail.Member, WorkerHost: detail.WorkerHost, WorkerRef: detail.Worker, MessageID: detail.MessageID,
+		Member: detail.Member, WorkerHost: detail.WorkerHost, WorkerRef: detail.Worker, MessageID: detail.MessageID, FirstInputID: detail.FirstInputID,
 		Wire: attempt.Intent.Wire, Ready: attempt.ReadyPublished, State: SnajpagentTeamReserved}
 	if attempt.WorkerIssued {
 		record.State = SnajpagentTeamWorkerIssued

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 )
@@ -82,51 +83,85 @@ func (c *Controller) exchangeWorker(ctx context.Context, fresh HostObservation, 
 	if request.Operation != supervisor.WorkerWireInspect {
 		wait = supervisor.WorkerWireLaunchWait
 	}
-	ctx, cancel := context.WithTimeout(ctx, wait)
-	defer cancel()
-	path := filepath.Join(c.stateRoot, "instances", request.Host.InstanceID, "control.sock")
-	conn, err := dialSupervisor(ctx, path, workspaceUID)
+	body, err := c.exchangeVerifiedSupervisor(ctx, fresh, ready, workspaceUID, data, wait,
+		request.Version == supervisor.WorkerWireVersion && request.Operation == supervisor.WorkerWireStart,
+		request.Operation != supervisor.WorkerWireInspect)
 	if err != nil {
 		return supervisor.WorkerWireReply{}, err
+	}
+	reply, err := supervisor.DecodeWorkerReply(body, request)
+	if err != nil && request.Operation != supervisor.WorkerWireInspect {
+		return supervisor.WorkerWireReply{}, fmt.Errorf("%w: %w", ErrWorkerUnknown, err)
+	}
+	return reply, err
+}
+
+func (c *Controller) ExchangeIRC(ctx context.Context, fresh HostObservation, ready supervisor.Observation, uid uint32,
+	request supervisor.IRCWireRequest,
+) (supervisor.IRCWireReply, error) {
+	data, err := request.Encode()
+	if err != nil || request.Host != ready.WorkerHost() {
+		return supervisor.IRCWireReply{}, ErrIdentity
+	}
+	body, err := c.exchangeVerifiedSupervisor(ctx, fresh, ready, uid, data, supervisor.WorkerWireLaunchWait, false, true)
+	if err != nil {
+		return supervisor.IRCWireReply{}, err
+	}
+	reply, err := supervisor.DecodeIRCReply(body, request)
+	if err != nil {
+		return supervisor.IRCWireReply{}, fmt.Errorf("%w: %w", ErrWorkerUnknown, err)
+	}
+	return reply, nil
+}
+
+func (c *Controller) exchangeVerifiedSupervisor(ctx context.Context, fresh HostObservation, ready supervisor.Observation,
+	workspaceUID uint32, data []byte, wait time.Duration, startAdmission, effect bool,
+) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, wait)
+	defer cancel()
+	path := filepath.Join(c.stateRoot, "instances", ready.Descriptor.InstanceID, "control.sock")
+	conn, err := dialSupervisor(ctx, path, workspaceUID)
+	if err != nil {
+		return nil, err
 	}
 	defer conn.Close()
 	stopClose := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stopClose()
 	deadline, _ := ctx.Deadline()
 	if err := conn.SetDeadline(deadline); err != nil {
-		return supervisor.WorkerWireReply{}, err
+		return nil, err
 	}
 	peer, err := supervisorPeer(conn)
 	if err != nil {
-		return supervisor.WorkerWireReply{}, err
+		return nil, err
 	}
 	if workspaceUID == 0 || peer.UID != workspaceUID || peer.PID != fresh.MainPID || peer.PID <= 0 {
-		return supervisor.WorkerWireReply{}, ErrIdentity
+		return nil, ErrIdentity
 	}
 	peer.PIDStart, err = readPeerBirth(peer.PID)
 	if err != nil {
-		return supervisor.WorkerWireReply{}, err
+		return nil, err
 	}
 	if err := c.VerifyReady(ready.Descriptor, fresh, ready, peer, workspaceUID); err != nil {
-		return supervisor.WorkerWireReply{}, err
+		return nil, err
 	}
-	if request.Version == supervisor.WorkerWireVersion && request.Operation == supervisor.WorkerWireStart {
+	if startAdmission {
 		if err := c.checkStartAdmission(ctx); err != nil {
-			return supervisor.WorkerWireReply{}, err
+			return nil, err
 		}
 	} else if err := ctx.Err(); err != nil {
-		return supervisor.WorkerWireReply{}, err
+		return nil, err
 	}
 
 	n, err := conn.Write(data)
-	lost := func(err error) (supervisor.WorkerWireReply, error) {
+	lost := func(err error) ([]byte, error) {
 		if ctx.Err() != nil {
 			err = ctx.Err()
 		}
-		if n != 0 && request.Operation != supervisor.WorkerWireInspect {
+		if n != 0 && effect {
 			err = fmt.Errorf("%w: %w", ErrWorkerUnknown, err)
 		}
-		return supervisor.WorkerWireReply{}, err
+		return nil, err
 	}
 	if err != nil {
 		return lost(err)
@@ -141,9 +176,5 @@ func (c *Controller) exchangeWorker(ctx context.Context, fresh HostObservation, 
 	if err != nil {
 		return lost(err)
 	}
-	reply, err := supervisor.DecodeWorkerReply(body, request)
-	if err != nil {
-		return lost(err)
-	}
-	return reply, nil
+	return body, nil
 }

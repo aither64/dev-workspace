@@ -54,7 +54,8 @@ func routeWorkspaces(args []string) error {
 	logger := log.New(os.Stderr, "workspace-router: ", log.LstdFlags|log.LUTC)
 	handler := workspaceRouterHandler(*registryPath, *runtimeDir, logger)
 	server := &http.Server{
-		Handler:           handler,
+		Handler:           authenticatedWorkspaceRouter(handler),
+		ConnContext:       nginxOperatorConnection(),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       90 * time.Second,
 		MaxHeaderBytes:    32 * 1024,

@@ -1,0 +1,316 @@
+//go:build linux
+
+package web
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"path/filepath"
+
+	"github.com/aither64/dev-workspace/portal/internal/communication"
+	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
+)
+
+type snajpagentCommunication struct{ server *Server }
+
+func (s *Server) bindSnajpagentCommunication(service *communication.Service) {
+	if !s.snajpagentTeamPackageAvailable() {
+		return
+	}
+	transport := snajpagentCommunication{s}
+	service.Snajpagent = transport
+	original := service.AuthorizeEndpoint
+	service.AuthorizeEndpoint = func(ctx context.Context, endpoint communication.EndpointRecord) error {
+		if endpoint.Snajpagent == nil {
+			return original(ctx, endpoint)
+		}
+		op, err := transport.open(ctx, endpoint, false)
+		if err != nil {
+			return err
+		}
+		return errors.Join(op.Check(ctx), op.Close(ctx))
+	}
+}
+
+func (s *Server) holdSnajpagentCommunicationRead(ctx context.Context, endpoint communication.EndpointRecord) (func(), error) {
+	op, err := (snajpagentCommunication{s}).open(ctx, endpoint, false)
+	if err != nil {
+		return nil, err
+	}
+	return func() { _ = op.Close(ctx) }, nil
+}
+
+func (c snajpagentCommunication) open(ctx context.Context, endpoint communication.EndpointRecord, write bool) (*SnajpagentTeamScope, error) {
+	if endpoint.Snajpagent == nil || endpoint.Validate() != nil {
+		return nil, teamruntime.ErrSnajpagentTeamPolicy
+	}
+	op, err := OpenSnajpagentTeamScope(ctx, c.server.snajpagentTeamConfig(endpoint.Slug()), write, false, "", nil)
+	if err != nil {
+		return nil, err
+	}
+	lead := op.leadCaller()
+	ref := endpoint.Conversation()
+	if lead.Session != ref.Session || lead.Incarnation != ref.Incarnation || lead.Owner.SessionID != ref.NativeID {
+		_ = op.Close(ctx)
+		return nil, teamruntime.ErrSnajpagentTeamHeld
+	}
+	return op, nil
+}
+
+func (c snajpagentCommunication) Deliver(ctx context.Context, grant communication.PiGrantRecord,
+	message communication.PiMessageRecord, recoverOnly bool, persist func(communication.SnajpagentDelivery) error, issue func(func() error) error,
+) (outcome string, resultErr error) {
+	s := c.server
+	op, err := c.open(ctx, message.To, !recoverOnly)
+	if err != nil {
+		return "", err
+	}
+	defer func() {
+		if err := op.Close(ctx); err != nil {
+			outcome, resultErr = "unknown", errors.Join(resultErr, err)
+		}
+	}()
+	ref := message.To.Conversation()
+	store, err := op.Delivery(ctx)
+	if err != nil {
+		return "", err
+	}
+	lead := op.Custody
+	runtime, err := hostcontroller.New(op.config.HostStateRoot, s.config.SnajpagentNew.HostHelper)
+	if err != nil {
+		return "", err
+	}
+	group, err := verifySnajpagentHistoryOwner(ctx, runtime, lead)
+	if err != nil {
+		return "", err
+	}
+	dotdir, executable := op.leadCaller().Identity.Directory, filepath.Join(op.config.PackageRoot, "bin", "snajpagent")
+	client, peer, err := ownerlaunch.ConnectView(ctx, dotdir, executable, lead.Owner, group)
+	if err != nil {
+		return "", err
+	}
+	defer client.Close()
+	unlock, err := op.teams.LockConversation(ctx, ref.Session.Slug, ref.NativeID)
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
+	check := func(ctx context.Context) error { return errors.Join(op.Check(ctx), peer(ctx)) }
+	key := inputdelivery.ManagedKey{Kind: inputdelivery.ManagedCommunication, Session: ref.Session,
+		Member: "lead", Conversation: ref.NativeID, ExternalID: message.ID}
+	digest := inputdelivery.ManagedTextSHA256(message.Envelope)
+	// Revocation is intentionally excluded from the immutable grant identity
+	// so an exact passive lookup can use the original claim.
+	grant.RevokedAt, grant.Reason = nil, ""
+	selection := inputdelivery.Digest([]any{grant, message.From, message.To, message.ID, message.ReplyTo})
+	save := func(prior *inputdelivery.ManagedAttempt, next inputdelivery.ManagedAttempt) error {
+		if err := check(ctx); err != nil {
+			return err
+		}
+		won, err := store.CAS(ctx, prior, next, func(ctx context.Context, row inputdelivery.ManagedAttempt) error {
+			if row.Key != key || row.Intent.Selection != selection {
+				return teamruntime.ErrSnajpagentTeamConflict
+			}
+			return ctx.Err()
+		})
+		if err == nil && !won {
+			return inputdelivery.ErrConflict
+		}
+		return err
+	}
+	row, err := store.Load(ctx, key)
+	if err != nil && !errors.Is(err, inputdelivery.ErrNotFound) {
+		return "", err
+	}
+	var selected sessionview.Controller
+	mode := "steer"
+	var directRevision string
+	if !recoverOnly {
+		if message.SnajpagentDelivery != nil || persist == nil || issue == nil {
+			return "", teamruntime.ErrSnajpagentTeamConflict
+		}
+		if err == nil {
+			// A crash before publishing the Communication reference may
+			// reuse only the exact existing unissued destination reservation.
+			if row.InputIssued {
+				return "unknown", teamruntime.ErrSnajpagentTeamHeld
+			}
+		} else {
+			state, err := client.NextState(ctx)
+			if err != nil {
+				return "", err
+			}
+			var frontier sessionview.DirectWatermark
+			if !state.Active {
+				pin, err := openSnajpagentDirectPin(ctx, dotdir, executable, lead.Owner, group)
+				if err != nil {
+					return "", err
+				}
+				defer pin.close()
+				state = pin.initial
+				frontier = sessionview.DirectWatermark{Sequence: pin.snapshot.Sequence, End: pin.snapshot.End, SHA256: pin.snapshot.SHA256}
+				if !snajpagentDirectIdle(state, frontier, client.Identity()) {
+					return "", teamruntime.ErrSnajpagentTeamHeld
+				}
+				mode, directRevision = "direct", state.ProtectedDirectRevision
+			}
+			if !state.Active && mode != "direct" || state.Active && !snajpagentNativeID.MatchString(state.ActiveTurnID) {
+				return "", teamruntime.ErrSnajpagentTeamHeld
+			}
+			if mode == "direct" && (!client.Supports(sessionview.DirectSubmitCapability) ||
+				state.ManagedNewSelectV1 && directRevision == "") || mode == "steer" && !client.Supports(string(sessionview.TurnSteer)) {
+				return "", teamruntime.ErrSnajpagentTeamHeld
+			}
+			selected, err = client.AcquireController(ctx)
+			if err != nil {
+				return "", err
+			}
+			id := inputdelivery.Digest([]string{"snajpagent-communication", selection, message.ID})[:32]
+			if id == lead.Input.RequestID {
+				return "", inputdelivery.ErrConflict
+			}
+			if err := s.requireSnajpagentWriterClaimMisses(ctx, snajpagentDeliveryStore{managed: store,
+				scope: inputdelivery.ManagedProvisionScope{WorkspaceName: op.config.Scope.WorkspaceName,
+					Workspace: ref.Session.Workspace, StoreVersion: 2}}, ref, lead.Owner, id); err != nil {
+				return "", err
+			}
+			row = inputdelivery.ManagedAttempt{Schema: 1, Key: key, Claim: &inputdelivery.ManagedClaim{
+				SessionID: lead.Owner.SessionID, InstanceID: lead.Owner.InstanceID, RequestID: id},
+				Intent: inputdelivery.ManagedIntent{Caller: message.From.Slug(), Target: ref.NativeID,
+					Incarnation: ref.Incarnation, BindingRevision: lead.Binding.Revision, Selection: selection, Operation: message.ID,
+					Mode: inputdelivery.ManagedCommunication, Wire: message.Envelope, TurnID: state.ActiveTurnID,
+					Frontier: inputdelivery.ManagedFrontier(frontier), TextSHA256: digest}}
+			if mode == "direct" {
+				row.Intent.ControllerGeneration = selected.Generation
+			}
+			row.Intent.Detail = snajpagentCommunicationDetail(lead.Owner, directRevision)
+			if err := save(nil, row); err != nil {
+				return "", err
+			}
+		}
+	}
+	if row.Claim == nil || row.Retired || row.Claim.InstanceID != lead.Owner.InstanceID || row.Claim.SessionID != lead.Owner.SessionID ||
+		row.Intent.Incarnation != ref.Incarnation || row.Intent.BindingRevision != lead.Binding.Revision ||
+		row.Intent.Wire != message.Envelope || row.Intent.TextSHA256 != digest || row.Intent.Selection != selection {
+		return "unknown", teamruntime.ErrSnajpagentTeamHeld
+	}
+	var detail struct {
+		Revision string `json:"revision"`
+	}
+	if json.Unmarshal(row.Intent.Detail, &detail) != nil ||
+		string(row.Intent.Detail) != string(snajpagentCommunicationDetail(lead.Owner, detail.Revision)) {
+		return "unknown", teamruntime.ErrSnajpagentTeamHeld
+	}
+	if row.Intent.TurnID == "" {
+		mode = "direct"
+	}
+	reference := communication.SnajpagentDelivery{Instance: row.Claim.InstanceID, RequestID: row.Claim.RequestID,
+		Mode: mode, WireSHA256: digest, Outcome: "unknown"}
+	if recoverOnly {
+		saved := message.SnajpagentDelivery
+		if saved == nil || saved.Instance != reference.Instance || saved.RequestID != reference.RequestID ||
+			saved.Mode != reference.Mode || saved.WireSHA256 != reference.WireSHA256 || !row.InputIssued {
+			return "unknown", teamruntime.ErrSnajpagentTeamHeld
+		}
+		if row.InputProof.State == inputdelivery.ManagedProofAccepted || row.InputProof.State == inputdelivery.ManagedProofRefused {
+			return string(row.InputProof.State), check(ctx)
+		}
+	} else if err := persist(reference); err != nil {
+		return "unknown", err
+	}
+	// A cold reservation no longer owns its original controller. Saving its
+	// reference permits inspection and never reacquires control to issue it.
+	if !recoverOnly && selected.Generation == 0 {
+		return "unknown", teamruntime.ErrSnajpagentTeamHeld
+	}
+	observe := func() (inputdelivery.ManagedInputProof, error) {
+		input := inputdelivery.ManagedInputProof{RequestID: reference.RequestID, TurnID: row.Intent.TurnID, Detail: json.RawMessage(`{"schema":1}`)}
+		var status sessionview.ReceiptStatus
+		if mode == "direct" {
+			var revisions []string
+			if detail.Revision != "" {
+				revisions = append(revisions, detail.Revision)
+			}
+			target, err := sessionview.NewDirectRequest(client.Identity(), reference.RequestID, row.Intent.ControllerGeneration,
+				sessionview.DirectWatermark(row.Intent.Frontier), row.Intent.Wire, revisions...)
+			if err != nil {
+				return inputdelivery.ManagedInputProof{}, err
+			}
+			var receipt sessionview.DirectReceipt
+			if recoverOnly {
+				receipt, err = client.LookupDirectReceipt(ctx, target)
+			} else {
+				receipt, err = client.SubmitDirect(ctx, selected, target, row.Intent.Wire)
+			}
+			if err != nil || !receipt.ScopedFor(target) {
+				return inputdelivery.ManagedInputProof{}, err
+			}
+			status, input.Event, input.Sequence = receipt.Status, receipt.Event, receipt.Sequence
+		} else {
+			target := sessionview.TurnRequest{Owner: client.Identity(), RequestID: reference.RequestID, TurnID: row.Intent.TurnID}
+			var receipt sessionview.TurnReceipt
+			var err error
+			if recoverOnly {
+				receipt, err = client.LookupTurnReceipt(ctx, target, sessionview.TurnSteer)
+			} else {
+				receipt, err = client.Steer(ctx, selected, target, row.Intent.Wire)
+			}
+			if err != nil || receipt.Request != target || receipt.Operation != sessionview.TurnSteer {
+				return inputdelivery.ManagedInputProof{}, err
+			}
+			status, input.Event, input.Sequence = receipt.Status, receipt.Event, receipt.Sequence
+		}
+		switch status {
+		case sessionview.Committed:
+			input.State = inputdelivery.ManagedProofAccepted
+		case sessionview.Pending:
+			input.State = inputdelivery.ManagedProofPending
+		case sessionview.Rejected:
+			input.State = inputdelivery.ManagedProofRefused
+		default:
+			return inputdelivery.ManagedInputProof{}, nil
+		}
+		return input, nil
+	}
+	var proof inputdelivery.ManagedInputProof
+	if recoverOnly {
+		proof, err = observe()
+	} else {
+		err = issue(func() error {
+			next := row
+			next.InputIssued = true
+			if err := save(&row, next); err != nil {
+				return err
+			}
+			row = next
+			if err := check(ctx); err != nil {
+				return err
+			}
+			var err error
+			proof, err = observe()
+			return err
+		})
+	}
+	if err != nil || proof.State == "" {
+		return "unknown", err
+	}
+	if row.InputProof.State != proof.State {
+		next := row
+		next.InputProof = proof
+		if err := save(&row, next); err != nil {
+			return "unknown", err
+		}
+	}
+	return string(proof.State), check(ctx)
+}
+
+func snajpagentCommunicationDetail(owner ownerlaunch.Owner, revision string) []byte {
+	data, _ := json.Marshal(map[string]any{"boot": owner.BootID, "pid": owner.PID, "revision": revision,
+		"schema": 1, "start": owner.StartTicks})
+	return data
+}

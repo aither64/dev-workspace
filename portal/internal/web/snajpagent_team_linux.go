@@ -1,0 +1,309 @@
+//go:build linux
+
+package web
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"time"
+
+	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
+	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
+	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
+	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
+)
+
+func snajpagentTeamIRCConfig(original []byte, incarnation string) []byte {
+	return fmt.Appendf(slices.Clone(original), "\n[irc]\nroom_name = #team\nmodel_nick = agent_%s\noperator_nick = operator_%s\n",
+		incarnation[:16], incarnation[:16])
+}
+
+func (s *Server) snajpagentTeamPackageAvailable() bool {
+	installed, teams := s.config.SnajpagentNew, s.installedTeams
+	return installed != nil && installed.CheckTeam != nil && teams != nil && teams.Managed && teams.Catalog.FullExecutionAccess()
+}
+
+func (s *Server) snajpagentTeamConfig(slug string) SnajpagentTeamConfig {
+	installed, teams := s.config.SnajpagentNew, s.installedTeams
+	if !s.snajpagentTeamPackageAvailable() ||
+		s.snajpagentHistoryIssuer() == nil {
+		return SnajpagentTeamConfig{}
+	}
+	return SnajpagentTeamConfig{Scope: s.snajpagentHistoryScope(slug), PackageRoot: s.config.PackageRoot,
+		HostStateRoot: installed.HostStateRoot, AuthorityDir: s.config.AuthorityDir, Catalog: teams.Catalog,
+		Check: func(ctx context.Context, transition *os.File, write bool) error {
+			if err := s.checkSnajpagentHistoryAuthority(ctx, transition, false); err != nil {
+				return err
+			}
+			if err := installed.CheckTeam(ctx); err != nil {
+				return err
+			}
+			if write {
+				if installed.GatewayTurns != GatewayTurnsWrite {
+					return teamruntime.ErrSnajpagentTeamPolicy
+				}
+				return s.requireProviderAdmission(slug)
+			}
+			return ctx.Err()
+		},
+	}
+}
+
+func (s *Server) checkSnajpagentTeamOperator(ctx context.Context, r *http.Request) error {
+	installed := s.config.SnajpagentNew
+	if installed == nil || installed.CheckOperator == nil {
+		return teamruntime.ErrSnajpagentTeamPolicy
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return installed.CheckOperator(r.Context())
+}
+
+func (s *Server) snajpagentTeamRequestConfig(r *http.Request, slug string) SnajpagentTeamConfig {
+	config := s.snajpagentTeamConfig(slug)
+	if check := config.Check; check != nil {
+		config.Check = func(ctx context.Context, transition *os.File, write bool) error {
+			return errors.Join(s.checkSnajpagentTeamOperator(ctx, r), check(ctx, transition, write))
+		}
+	}
+	return config
+}
+
+func (s *Server) snajpagentTeamAPI(w http.ResponseWriter, r *http.Request, summary *session.Summary) bool {
+	binding, err := (session.BackendBindingStore{Root: s.config.UserStateRoot, Workspace: s.config.Workspace}).LoadRetained(summary.Slug)
+	if err != nil || binding.Backend != snajpagentNewBackend {
+		return false
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	if !s.snajpagentWebIngress(r) || (r.Method != http.MethodGet && r.Method != http.MethodPost) {
+		http.NotFound(w, r)
+		return true
+	}
+	config := s.snajpagentTeamRequestConfig(r, summary.Slug)
+	expected := SnajpagentTeamScopeKey(binding)
+	values := r.Header.Values(SnajpagentTeamScopeHeader)
+	if expected == "" || len(values) != 1 || values[0] != expected {
+		http.NotFound(w, r)
+		return true
+	}
+	if check := config.Check; check != nil {
+		config.Check = func(ctx context.Context, transition *os.File, write bool) error {
+			current, err := (session.BackendBindingStore{Root: config.Scope.UserStateRoot, Workspace: config.Scope.Workspace}).LoadRetained(config.Scope.Slug)
+			if err != nil || SnajpagentTeamScopeKey(current) != expected {
+				return teamruntime.ErrSnajpagentTeamHeld
+			}
+			return check(ctx, transition, write)
+		}
+	}
+	var request teamRequestBody
+	if r.Method == http.MethodPost && !s.decodeJSON(w, r, &request) {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+	defer cancel()
+	if request.IRC != nil {
+		if err := s.snajpagentIRCAction(ctx, w, config, request); err != nil {
+			s.writeJSON(w, http.StatusConflict, map[string]string{"error": "Team roster is unavailable."})
+		}
+		return true
+	}
+	if request.Action == "irc-enable" || request.Action == "irc-disable" {
+		if err := s.setSnajpagentIRC(ctx, w, config, request); err != nil {
+			s.writeJSON(w, http.StatusConflict, map[string]string{"error": "Team roster is unavailable."})
+		}
+		return true
+	}
+	if request.ConfirmIRC {
+		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unsupported team operation"})
+		return true
+	}
+	exclusive := r.Method == http.MethodPost && request.Action == "add"
+	addID := ""
+	var assignment *teamruntime.SnajpagentTeamAssignment
+	if exclusive {
+		addID = request.MessageID
+	} else if request.Action == "assign" {
+		assignment = &teamruntime.SnajpagentTeamAssignment{MessageID: request.MessageID, To: request.To, Text: request.Message}
+	}
+	operation, err := OpenSnajpagentTeamScope(ctx, config, r.Method == http.MethodPost, exclusive, addID, assignment)
+	if err != nil {
+		s.writeJSON(w, http.StatusConflict, map[string]string{"error": "Team roster is unavailable."})
+		return true
+	}
+	defer operation.Close(ctx)
+	if r.Method == http.MethodPost {
+		switch request.Action {
+		case "add":
+			err = s.addSnajpagentTeamMember(ctx, operation, request)
+		case "assign":
+			err = s.assignSnajpagentTeamMember(ctx, operation, request)
+		default:
+			err = teamruntime.ErrSnajpagentTeamPolicy
+		}
+		if err != nil {
+			s.writeJSON(w, http.StatusConflict, map[string]string{"error": "Team roster is unavailable."})
+			return true
+		}
+	}
+	type memberView struct {
+		teamruntime.Member
+		Scope string `json:"scope,omitempty"`
+	}
+	view := struct {
+		Members []memberView `json:"members"`
+	}{Members: []memberView{}}
+	if operation.Roster != nil {
+		for _, member := range operation.Roster.Members {
+			state := "creating"
+			if member.Ready != nil {
+				state = "ready"
+			}
+			selection := member.Selection
+			view.Members = append(view.Members, memberView{Member: teamruntime.Member{Address: selection.Address, Index: member.Index,
+				Role: selection.Role, Model: selection.Model, Effort: selection.Effort, Behavior: selection.Behavior,
+				Purpose: selection.Purpose, Access: selection.Access, State: state, AddedAt: member.AddedAt},
+				Scope: s.snajpagentTeamMemberScope(operation.Roster, member)})
+		}
+	}
+	if operation.Check(ctx) != nil {
+		http.NotFound(w, r)
+		return true
+	}
+	presets := s.directTeamPresets()
+	payload := map[string]any{"roster": view, "presets": presets,
+		"roleDefaults": s.roleDefaults(nil, teamRoles(presets)), "executionAccess": "full_access"}
+	if r.Method == http.MethodPost && request.Action == "assign" {
+		payload["outcome"] = "accepted"
+	}
+	s.publishSnajpagentTeamJSON(ctx, w, payload)
+	return true
+}
+
+func (s *Server) addSnajpagentTeamMember(ctx context.Context, op *SnajpagentTeamScope, request teamRequestBody) error {
+	if request.Preset != "" || request.Address != "" || request.To != "" || request.Message != "" ||
+		(request.From != "" && request.From != "lead") || request.settingsNull || len(request.MessageID) != 36 ||
+		!queueClientMessageIDPattern.MatchString(request.MessageID) || request.modelProvided != request.effortProvided {
+		return teamruntime.ErrSnajpagentTeamPolicy
+	}
+	if op.Roster != nil && op.Roster.IRC != nil && op.Roster.IRC.State != "revoked" {
+		return teamruntime.ErrSnajpagentTeamHeld
+	}
+	catalog := op.config.Catalog
+	resolved, err := teamruntime.ResolveRole(catalog, "", request.Role, true)
+	if err != nil || resolved.Instructions == "" {
+		return teamruntime.ErrSnajpagentTeamPolicy
+	}
+	model, effort := resolved.Model, resolved.Effort
+	if request.modelProvided {
+		if request.Model != model || (request.Effort != effort && !slices.Contains(resolved.AllowedEfforts, request.Effort)) {
+			return teamruntime.ErrSnajpagentTeamPolicy
+		}
+		effort = request.Effort
+	}
+	selection := teamruntime.MemberSpec{Role: request.Role, Model: model, Effort: effort,
+		Behavior: resolved.Behavior, Purpose: resolved.Purpose, Instructions: resolved.Instructions, Access: resolved.Access}
+	if err := op.Check(ctx); err != nil {
+		return err
+	}
+	host, err := hostcontroller.New(op.config.HostStateRoot, s.config.SnajpagentNew.HostHelper)
+	if err != nil {
+		return err
+	}
+	if _, err := verifySnajpagentHistoryOwner(ctx, host, op.Custody); err != nil {
+		return err
+	}
+	leadDir := filepath.Join(op.Custody.Spec.InstanceDirectory, "members", "lead", "dotdir")
+	executable := filepath.Join(op.config.PackageRoot, "bin", "snajpagent")
+	client, checkPeer, err := ownerlaunch.ConnectView(ctx, leadDir, executable, op.Custody.Owner, op.Custody.Supervisor.ControlGroup)
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+	configRequest := snajpagentNewRequest{HostProvider: s.config.SnajpagentNew.GatewayProvider, Profile: providerconfig.Gateway, Model: model, Effort: effort}
+	provider, err := s.installedSnajpagentSelection(configRequest)
+	if err != nil || checkInstalledSnajpagentEnrollment(ctx, provider, s.config.SnajpagentNew) != nil {
+		return teamruntime.ErrSnajpagentTeamHeld
+	}
+	if err := s.readSnajpagentNewModelMembership(ctx, configRequest); err != nil {
+		return err
+	}
+	prepared, err := providerconfig.Prepare(provider)
+	if err != nil {
+		return err
+	}
+	_, toolDigest, err := supervisor.MemberReportTool(selection.Instructions)
+	if err != nil {
+		return err
+	}
+	next := teamruntime.NewSnajpagentRoster(op.Original)
+	previous := op.Roster
+	var index uint64
+	verify := func(ctx context.Context, _ teamruntime.SnajpagentRosterMember) error {
+		return errors.Join(op.Check(ctx), checkPeer(ctx))
+	}
+	admit := func(ctx context.Context, ref agentbackend.SessionRef, receipt string) error {
+		if ref != next.Scope() || receipt != next.RootCreationID {
+			return teamruntime.ErrSnajpagentTeamPolicy
+		}
+		_, err := op.admit(ctx, op.config.Scope)
+		return err
+	}
+	if previous != nil {
+		next = *previous
+		for _, member := range previous.Members {
+			if member.AddID == request.MessageID {
+				selection.Address = member.Selection.Address
+				if member.Selection != selection || member.ConfigDigest != planDigest(string(snajpagentTeamIRCConfig(prepared.INI, member.Incarnation))) ||
+					member.ToolPolicyDigest != toolDigest || member.CatalogDigest != catalog.CatalogDigest ||
+					member.PackageRoot != op.config.PackageRoot {
+					return teamruntime.ErrSnajpagentTeamConflict
+				}
+				if previous.VerifyBinding(op.Original, op.Custody.Binding) == nil {
+					return verify(ctx, member)
+				}
+				prior, ok := previous.BeforeLastAdd(request.MessageID)
+				if !ok {
+					return teamruntime.ErrSnajpagentTeamConflict
+				}
+				return op.teams.CompleteSnajpagentRoster(ctx, op.bindings, op.Original, prior, next, admit, verify)
+			}
+			if member.Selection.Role == selection.Role {
+				index = max(index, member.Index+1)
+			}
+		}
+		if previous.VerifyBinding(op.Original, op.Custody.Binding) != nil {
+			return teamruntime.ErrSnajpagentTeamHeld
+		}
+	}
+	team, found := catalog.Team(resolved.Source)
+	if !found || len(next.Members)+1 >= team.MaxOpenAgents {
+		return teamruntime.ErrSnajpagentTeamPolicy
+	}
+	selection.Address = request.Role + strconv.FormatUint(index, 10)
+	grant := inputdelivery.Digest([]any{next.Scope(), next.RootCreationID, request.MessageID, selection,
+		next.Revision, op.Custody.Binding.Revision, catalog.CatalogDigest, op.config.PackageRoot})
+	member := teamruntime.SnajpagentRosterMember{Selection: selection, Index: index, AddID: request.MessageID,
+		Incarnation: inputdelivery.Digest([]string{"snajpagent-member-v1", grant}), AddedAt: time.Now().UTC(),
+		PriorRosterRevision: next.Revision, PriorBindingRevision: op.Custody.Binding.Revision, GrantDigest: grant,
+		CatalogDigest: catalog.CatalogDigest, PackageRoot: op.config.PackageRoot, ExecutionAccess: "full_access",
+		ToolPolicyDigest: toolDigest}
+	member.ConfigDigest = planDigest(string(snajpagentTeamIRCConfig(prepared.INI, member.Incarnation)))
+	next.Revision++
+	next.Members = append(slices.Clone(next.Members), member)
+	if err := op.teams.CompleteSnajpagentRoster(ctx, op.bindings, op.Original, previous, next, admit, verify); err != nil {
+		return err
+	}
+	op.Roster = &next
+	return nil
+}

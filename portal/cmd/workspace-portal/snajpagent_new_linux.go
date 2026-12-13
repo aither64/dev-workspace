@@ -222,6 +222,19 @@ func (decision *snajpagentColdDecision) composePaired(ctx context.Context) (*por
 		return ctx.Err()
 	}
 	services.CheckHistoryPair = baseCheck
+	paths, teamErr := readSnajpagentTeamPaths(authority.HostHelper)
+	if teamErr == nil && paths.Registry == os.Getenv("DEV_WORKSPACES_CONFIG") &&
+		paths.UserStateRoot == decision.options.userStateRoot && paths.HostProfile == decision.options.hostProfile &&
+		paths.AuthorityDir == decision.options.authorityDir && decision.options.transitionLock == filepath.Join(paths.UserStateRoot, "transition.lock") &&
+		paths.verifyPackage(decision.options.packageRoot, authority, decision.pairedNative) == nil {
+		app := decision.options.packageRoot
+		services.CheckTeam = func(ctx context.Context) error {
+			if err := services.CheckAuthority(ctx); err != nil {
+				return err
+			}
+			return paths.check(ctx, app, authority, decision.pairedNative)
+		}
+	}
 	if menu != nil && len(menu.Profiles) == 2 {
 		services.CheckSubscriptionEnrollment = bindSnajpagentEnrollment(
 			decision.options, services, decision.ordinary, verifySnajpagentEnrollmentPair)
@@ -598,14 +611,24 @@ func decodeSnajpagentNewAuthority(data []byte) (snajpagentNewAuthority, error) {
 }
 
 func verifySnajpagentNewPackage(options serveOptions, authority snajpagentNewAuthority) error {
-	if !snajpagentNewStorePath.MatchString(options.packageRoot) || !canonicalAbsolutePath(options.hostProfile) {
+	if !canonicalAbsolutePath(options.hostProfile) {
 		return errSnajpagentNewAuthority
 	}
 	if info, err := os.Lstat(options.hostProfile); err != nil || info.Mode()&os.ModeSymlink == 0 {
 		return errSnajpagentNewAuthority
 	}
+	if real, err := filepath.EvalSymlinks(options.hostProfile); err != nil || real != options.packageRoot {
+		return errSnajpagentNewAuthority
+	}
+	return verifySnajpagentNewPackageFiles(options, authority)
+}
+
+func verifySnajpagentNewPackageFiles(options serveOptions, authority snajpagentNewAuthority) error {
+	if !snajpagentNewStorePath.MatchString(options.packageRoot) {
+		return errSnajpagentNewAuthority
+	}
 	for path, want := range map[string]string{
-		options.hostProfile: options.packageRoot, options.workspace: options.workspace, options.packageRoot: options.packageRoot,
+		options.workspace: options.workspace, options.packageRoot: options.packageRoot,
 		authority.HostHelper: authority.HostHelper,
 	} {
 		if real, err := filepath.EvalSymlinks(path); err != nil || real != want {

@@ -363,6 +363,9 @@ func (s *Store) withPendingSelection(ctx context.Context, project func([]PiMessa
 		}
 		pending := []PiMessageRecord{}
 		for _, m := range value.aggregate().Messages {
+			if m.SnajpagentDelivery != nil && m.SnajpagentDelivery.Outcome == "refused" {
+				continue
+			}
 			if (m.Status == "pending" || m.Status == "held" || m.Status == "submitting") && (m.PiDelivery == nil || m.PiDelivery.Outcome != "accepted" && m.PiDelivery.Outcome != "not_submitted") {
 				pending = append(pending, m)
 			}

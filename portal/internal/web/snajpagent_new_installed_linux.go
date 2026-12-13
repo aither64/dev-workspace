@@ -123,8 +123,13 @@ func (s *Server) checkSnajpagentNewActionPolicy(ctx context.Context, receipt sna
 		if installed.GatewayTurns != GatewayTurnsWrite || installed.GatewayTextV1 || policy == nil ||
 			request.Profile != providerconfig.Gateway || request.HostProvider != installed.GatewayProvider ||
 			len(request.InitialInput.AttachmentIDs) != 0 ||
-			(s.installedTeams != nil && s.installedTeams.Managed) {
+			(s.installedTeams != nil && s.installedTeams.Managed && !s.snajpagentTeamPackageAvailable()) {
 			return sessionlaunch.ErrHeld
+		}
+		if s.installedTeams != nil && s.installedTeams.Managed {
+			if err := installed.CheckTeam(ctx); err != nil {
+				return err
+			}
 		}
 	}
 	if err := admit(ctx); err != nil {

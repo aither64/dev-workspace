@@ -1,0 +1,247 @@
+//go:build linux
+
+package supervisor
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"net"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"golang.org/x/sys/unix"
+)
+
+const (
+	ircRegister byte = iota + 1
+	ircOffer
+	ircRelease
+	ircAccepted
+	ircReleased
+	ircActivate
+	ircActivated
+)
+
+const ircControlWait = 4 * time.Second
+
+type ircFrame [363]byte // header, owner IDs, transfer, endpoint, ordered stream identities
+
+func ircControlFrame(owner ownerlaunch.Owner, side, operation byte, transfer uint64, endpoint string) ircFrame {
+	var out ircFrame
+	out[0], out[1], out[2] = 1, operation, side
+	copy(out[3:35], owner.SessionID)
+	copy(out[35:67], owner.InstanceID)
+	binary.LittleEndian.PutUint64(out[67:75], transfer)
+	copy(out[75:331], endpoint)
+	return out
+}
+
+type ircWriter struct {
+	owner    ownerlaunch.Owner
+	channel  *net.UnixConn
+	transfer uint64
+	paired   bool
+}
+
+func readIRCFrame(ctx context.Context, writer *ircWriter, expected ircFrame) error {
+	var actual ircFrame
+	n, err := readWriterPacket(ctx, writer.channel, actual[:], writer.owner)
+	if err != nil {
+		return err
+	}
+	if n != len(actual) || actual != expected {
+		return ErrIdentity
+	}
+	return nil
+}
+
+// registerIRCWriter is called only after the final detached owner has been
+// proved. The frontend and any substituted process cannot register for it.
+func registerIRCWriter(ctx context.Context, conn *net.UnixConn, owner ownerlaunch.Owner, recheck func(context.Context) error) (*ircWriter, error) {
+	if conn == nil || recheck == nil || !invocationPattern.MatchString(owner.SessionID) || !invocationPattern.MatchString(owner.InstanceID) {
+		closeWriterChannels(conn)
+		return nil, ErrIdentity
+	}
+	writer := &ircWriter{owner: owner, channel: conn}
+	ctx, cancel := context.WithTimeout(ctx, ircControlWait)
+	defer cancel()
+	if err := readIRCFrame(ctx, writer, ircControlFrame(owner, 0, ircRegister, 0, "")); err != nil {
+		closeWriterChannels(conn)
+		return nil, err
+	}
+	if err := recheck(ctx); err != nil {
+		closeWriterChannels(conn)
+		return nil, err
+	}
+	return writer, nil
+}
+
+// The original supervisor serializes use of its writers and pairs. An
+// activation callback owns the exact cohort and grant check and serializes
+// each synchronous write with withdrawal. It releases record locks before
+// returning to a peer wait. Attachment proves no message or JOIN.
+type ircPair struct {
+	writers         [2]*ircWriter
+	offers          [2]ircFrame
+	streams         [2][2]int // fixed [agent, operator][host, client] topology
+	retired         bool
+	grant, endpoint string
+	streamMu        sync.Mutex
+	stopWatch       context.CancelFunc
+}
+
+type admitIRCEffect func(context.Context, func() error) error
+
+func activateIRCPair(ctx context.Context, host, client *ircWriter, endpoint string, admit admitIRCEffect) (_ *ircPair, err error) {
+	id := strings.TrimPrefix(endpoint, "team/")
+	if host == nil || client == nil || host.channel == nil || client.channel == nil ||
+		host.channel == client.channel || host.owner.PID == client.owner.PID ||
+		host.owner.SessionID == client.owner.SessionID || host.owner.InstanceID == client.owner.InstanceID ||
+		host.paired || client.paired ||
+		host.transfer == ^uint64(0) || client.transfer == ^uint64(0) ||
+		id == endpoint || !invocationPattern.MatchString(id) || admit == nil {
+		return nil, ErrIdentity
+	}
+	ctx, cancel := context.WithTimeout(ctx, ircControlWait)
+	defer cancel()
+	if err := issueIRCEffect(ctx, admit, ctx.Err); err != nil {
+		return nil, err
+	}
+	pair := &ircPair{writers: [2]*ircWriter{host, client}, streams: [2][2]int{{-1, -1}, {-1, -1}}}
+	defer func() {
+		if err != nil {
+			pair.abort()
+		}
+	}()
+	for role := range pair.streams {
+		streams, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+		if err != nil {
+			return nil, err
+		}
+		pair.streams[role] = streams
+	}
+	host.paired, client.paired = true, true
+	for side, writer := range pair.writers {
+		writer.transfer++
+		offer := ircControlFrame(writer.owner, byte(side), ircOffer, writer.transfer, endpoint)
+		pair.offers[side] = offer
+		expected := offer
+		expected[1] = ircAccepted
+		fds := [2]int{pair.streams[0][side], pair.streams[1][side]}
+		for role, fd := range fds {
+			var stat unix.Stat_t
+			if err := unix.Fstat(fd, &stat); err != nil {
+				return nil, err
+			}
+			at := 331 + role*16
+			binary.LittleEndian.PutUint64(expected[at:at+8], stat.Dev)
+			binary.LittleEndian.PutUint64(expected[at+8:at+16], stat.Ino)
+		}
+		if err := issueIRCEffect(ctx, admit, func() error {
+			return writeWriterPacket(ctx, writer.channel, offer[:], fds[:]...)
+		}); err != nil {
+			return nil, err
+		}
+		if err := readIRCFrame(ctx, writer, expected); err != nil {
+			return nil, err
+		}
+	}
+	for side, writer := range pair.writers {
+		activate := pair.offers[side]
+		activate[1] = ircActivate
+		if err := issueIRCEffect(ctx, admit, func() error {
+			return writeWriterPacket(ctx, writer.channel, activate[:])
+		}); err != nil {
+			return nil, err
+		}
+		activate[1] = ircActivated
+		if err := readIRCFrame(ctx, writer, activate); err != nil {
+			return nil, err
+		}
+	}
+	if err := issueIRCEffect(ctx, admit, ctx.Err); err != nil {
+		return nil, err
+	}
+	return pair, nil
+}
+
+func issueIRCEffect(ctx context.Context, admit admitIRCEffect, issue func() error) error {
+	called := false
+	var effectErr error
+	err := admit(ctx, func() error {
+		if called {
+			effectErr = ErrIdentity
+			return effectErr
+		}
+		called = true
+		effectErr = issue()
+		return effectErr
+	})
+	if !called && err == nil {
+		return ErrIdentity
+	}
+	return errors.Join(err, effectErr)
+}
+
+// release follows a durable policy fence. The supervisor can retire the
+// pair even while the native owners are busy or the original grant is gone.
+func (p *ircPair) release(ctx context.Context) (err error) {
+	if p.retired {
+		return ErrIdentity
+	}
+	p.retired = true
+	if p.stopWatch != nil {
+		p.stopWatch()
+	}
+	ctx, cancel := context.WithTimeout(ctx, ircControlWait)
+	defer cancel()
+	defer func() {
+		if err != nil {
+			p.abort()
+		}
+	}()
+	for side, writer := range p.writers {
+		frame := p.offers[side]
+		frame[1] = ircRelease
+		err = errors.Join(err, writeWriterPacket(ctx, writer.channel, frame[:]))
+	}
+	p.shutdownStreams()
+	if err != nil {
+		return err
+	}
+	for side, writer := range p.writers {
+		frame := p.offers[side]
+		frame[1] = ircReleased
+		if err := readIRCFrame(ctx, writer, frame); err != nil {
+			return err
+		}
+	}
+	p.writers[0].paired, p.writers[1].paired = false, false
+	return nil
+}
+
+func (p *ircPair) abort() {
+	p.shutdownStreams()
+	for _, writer := range p.writers {
+		closeWriterChannels(writer.channel)
+		writer.channel = nil
+		writer.paired = false
+	}
+}
+
+func (p *ircPair) shutdownStreams() {
+	p.streamMu.Lock()
+	defer p.streamMu.Unlock()
+	for role := range p.streams {
+		for side, fd := range p.streams[role] {
+			if fd >= 0 {
+				_ = unix.Shutdown(fd, unix.SHUT_RDWR)
+				_ = unix.Close(fd)
+				p.streams[role][side] = -1
+			}
+		}
+	}
+}

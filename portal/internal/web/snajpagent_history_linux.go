@@ -473,7 +473,7 @@ func (s *Server) resolveSnajpagentProtectedGoals(ctx context.Context, slug strin
 				runtime.publication.RUnlock()
 			}
 		}()
-		current, err := OpenSnajpagentReadyLead(ctx, scope, lead.binding, lead.admit)
+		current, err := lead.reopen(ctx, scope)
 		if runtime.grants[scope] != grant || err != nil || !reflect.DeepEqual(current, custody) {
 			retire = ctx.Err() == nil
 			if lead.authorityLost {
@@ -1004,7 +1004,7 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 		return true
 	}
 	runtime.publication.RLock()
-	current, err := OpenSnajpagentReadyLead(ctx, scope, lead.binding, lead.admit)
+	current, err := lead.reopen(ctx, scope)
 	if runtime.grants[scope] != grant || err != nil || !reflect.DeepEqual(current, lead.custody) {
 		through := runtime.nextGrant
 		runtime.publication.RUnlock()
@@ -1037,7 +1037,7 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 		providerSettings = planDigest("snajpagent-provider-v1\x00" + ref.Session.Incarnation +
 			ref.Incarnation + lead.audience.handle.Generation + lead.audience.receiptSHA256)
 	}
-	s.render(transport, "session", pageData{
+	data := pageData{
 		ProtectedLead: true, ProtectedPaging: s.snajpagentProtectedPaging(), ProtectedDirectKey: directKey,
 		ProtectedSend:             directKey != "" && runtime.services.protected.admitSend != nil,
 		ProtectedResources:        grant.resources != nil && lead.custody.Spec.Worker.ManagedNewV1 != "",
@@ -1053,7 +1053,9 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 		MaxMessageBytes:           session.MaxMessageBytes, SessionBackend: string(snajpagentNewBackend), ConversationScope: grant.scope,
 		Session:      &session.Summary{Manifest: session.Manifest{Slug: slug, Sensitive: lead.audience.sensitive}},
 		CreationDate: time.Now().Format(time.DateOnly),
-	})
+	}
+	s.setSnajpagentTeamPage(ctx, req, &data, lead)
+	s.render(transport, "session", data)
 	transport.finish()
 	return true
 }
@@ -1182,7 +1184,7 @@ func (s *Server) withSnajpagentWorkLinks(w http.ResponseWriter, req *http.Reques
 			break
 		}
 		scope := lead.audience.receipt
-		current, err := OpenSnajpagentReadyLead(rechecks, scope, lead.binding, lead.admit)
+		current, err := lead.reopen(rechecks, scope)
 		if err == nil && reflect.DeepEqual(current, lead.custody) {
 			links = append(links, scope.Slug)
 		}
@@ -1532,8 +1534,16 @@ type snajpagentHistoryLead struct {
 	automaticGoal   bool
 	runtimeLock     *os.File
 	admit           SnajpagentReceiptAdmit
+	team            sessionlaunch.TeamBindingRead
 	release         func()
 	authorityLost   bool
+}
+
+func (lead *snajpagentHistoryLead) reopen(ctx context.Context, scope SnajpagentReceiptScope) (sessionlaunch.LeadCustody, error) {
+	if lead.team != nil {
+		return OpenSnajpagentTeamLead(ctx, scope, lead.binding, lead.admit, lead.team)
+	}
+	return OpenSnajpagentReadyLead(ctx, scope, lead.binding, lead.admit)
 }
 
 func (s *Server) snajpagentHistoryScope(slug string) SnajpagentReceiptScope {
@@ -1631,7 +1641,11 @@ func (s *Server) openProtectedHistoryLead(ctx context.Context, scope SnajpagentR
 // common admission for the whole batch. This function takes the runtime lock.
 func (s *Server) openProtectedHistoryLeadLocked(ctx context.Context, scope SnajpagentReceiptScope, lock *session.RuntimeLock, check func(context.Context) error) (result *snajpagentHistoryLead, err error) {
 	var lockFile *os.File
+	var unlockTeam func()
 	closeRuntime := func() {
+		if unlockTeam != nil {
+			unlockTeam()
+		}
 		if lockFile != nil {
 			_ = lockFile.Close()
 		}
@@ -1655,11 +1669,18 @@ func (s *Server) openProtectedHistoryLeadLocked(ctx context.Context, scope Snajp
 	}
 	store := session.BackendBindingStore{Root: scope.UserStateRoot, Workspace: scope.Workspace}
 	binding, err := store.LoadRetained(scope.Slug)
-	if err != nil || binding.Backend != snajpagentNewBackend || binding.State != "ready" ||
-		binding.Revision != 3 || len(binding.Conversations) != 1 {
+	if err != nil || binding.Backend != snajpagentNewBackend || binding.State != "ready" {
 		return nil, sessionlaunch.ErrHeld
 	}
 	lead := &snajpagentHistoryLead{binding: binding, release: closeRuntime, runtimeLock: lockFile}
+	if s.snajpagentTeamPackageAvailable() {
+		unlockTeam, lead.team, err = s.admitSnajpagentLeadTeam(ctx, scope, binding)
+		if err != nil {
+			return nil, err
+		}
+	} else if binding.Revision != 3 || len(binding.Conversations) != 1 {
+		return nil, sessionlaunch.ErrHeld
+	}
 	admission := SnajpagentReceiptAdmission{ExpectedReceiptID: binding.CreationReceiptID}
 	lead.admit = func(ctx context.Context, requested SnajpagentReceiptScope) (SnajpagentReceiptAdmission, error) {
 		if requested != scope || ctx.Err() != nil || !sameSnajpagentHistoryLock(lockFile, currentLock) {
@@ -1698,7 +1719,7 @@ func (s *Server) openProtectedHistoryLeadLocked(ctx context.Context, scope Snajp
 	}
 	admission.ExpectedReceiptSHA256 = retained.facts.ReceiptSHA256
 	admission.DeletionHistorySHA256 = retained.facts.DeletionHistorySHA256
-	custody, err := OpenSnajpagentReadyLead(ctx, scope, binding, lead.admit)
+	custody, err := lead.reopen(ctx, scope)
 	if err != nil {
 		if lead.authorityLost {
 			return nil, errSnajpagentHistoryAuthority
@@ -1853,7 +1874,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		if runtime.grants[scope] != grant || ctx.Err() != nil {
 			return sessionlaunch.ErrHeld
 		}
-		current, err := OpenSnajpagentReadyLead(ctx, scope, lead.binding, lead.admit)
+		current, err := lead.reopen(ctx, scope)
 		if err != nil || !reflect.DeepEqual(current, custody) {
 			retire = ctx.Err() == nil
 			if lead.authorityLost {
@@ -1899,7 +1920,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		// Send admission may block independently. Re-read the exact protected
 		// lead and installed pair after it, then bind the response while the
 		// original publication slot is still held.
-		current, err = OpenSnajpagentReadyLead(ctx, scope, lead.binding, lead.admit)
+		current, err = lead.reopen(ctx, scope)
 		if runtime.grants[scope] != grant || grant.audience != audience || err != nil ||
 			!reflect.DeepEqual(current, custody) || ctx.Err() != nil {
 			if err != nil && ctx.Err() == nil {

@@ -308,6 +308,7 @@ type pageData struct {
 	ProtectedDirectKey           string
 	ProtectedSend                bool
 	ProtectedResources           bool
+	ProtectedTeam                bool
 	ConversationScope            string
 	HasConversation              bool
 	CodexAutomaticGoalsSupported bool
@@ -369,6 +370,8 @@ type pageData struct {
 	ProtectedGoalAccounting           bool
 	ProtectedProviderSettings         string
 	ProtectedProviderWrite            bool
+	TeamIRCMember, TeamIRCGeneration string
+	TeamOperatorScope                string
 }
 
 type teamRoleOption struct {
@@ -2917,19 +2920,28 @@ func (s *Server) sessionAPIForSummary(
 }
 
 type teamRequestBody struct {
-	Action         string `json:"action"`
-	Preset         string `json:"preset"`
-	Role           string `json:"role"`
-	Address        string `json:"address"`
-	From           string `json:"from"`
-	To             string `json:"to"`
-	Message        string `json:"message"`
-	MessageID      string `json:"messageId"`
-	Model          string `json:"model"`
-	Effort         string `json:"reasoningEffort"`
+	Action         string          `json:"action"`
+	Preset         string          `json:"preset"`
+	Role           string          `json:"role"`
+	Address        string          `json:"address"`
+	From           string          `json:"from"`
+	To             string          `json:"to"`
+	Message        string          `json:"message"`
+	MessageID      string          `json:"messageId"`
+	Model          string          `json:"model"`
+	Effort         string          `json:"reasoningEffort"`
+	IRC            *teamIRCRequest `json:"irc,omitempty"`
+	ConfirmIRC     bool            `json:"confirmIRC,omitempty"`
 	modelProvided  bool
 	effortProvided bool
 	settingsNull   bool
+}
+
+type teamIRCRequest struct {
+	Generation string `json:"generation"`
+	Route      string `json:"route,omitempty"`
+	Boundary   string `json:"boundary,omitempty"`
+	Before     uint64 `json:"before,omitempty"`
 }
 
 func (request *teamRequestBody) UnmarshalJSON(data []byte) error {
@@ -3011,6 +3023,9 @@ func (s *Server) loadTeamRoster(summary *session.Summary) (*teamruntime.Roster, 
 // reaches the retired virtual-team dispatcher: it either changes the roster or
 // sends one normal, client-correlated turn to the selected independent thread.
 func (s *Server) teamAPI(w http.ResponseWriter, r *http.Request, summary *session.Summary) {
+	if s.snajpagentTeamAPI(w, r, summary) {
+		return
+	}
 	kind, binding, err := s.workflowPageBackend(summary)
 	if err != nil {
 		s.writeJSON(w, http.StatusConflict, map[string]string{"error": "Team roster is unavailable."})
@@ -3085,6 +3100,10 @@ func (s *Server) teamAPI(w http.ResponseWriter, r *http.Request, summary *sessio
 		return
 	}
 	request.Action, request.Address, request.Role = strings.TrimSpace(request.Action), strings.TrimSpace(request.Address), strings.TrimSpace(request.Role)
+	if request.IRC != nil || request.ConfirmIRC {
+		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unsupported team operation"})
+		return
+	}
 	if request.Action == "assign" && strings.TrimSpace(request.From) != "" && strings.TrimSpace(request.From) != "lead" {
 		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "The portal can only assign work as lead."})
 		return
@@ -3157,6 +3176,9 @@ func (s *Server) teamAPI(w http.ResponseWriter, r *http.Request, summary *sessio
 // teamThreadAPI accepts only a roster address, never a raw thread ID. This
 // keeps read-only member transcripts inside the owning session boundary.
 func (s *Server) teamThreadAPI(w http.ResponseWriter, r *http.Request, summary *session.Summary) {
+	if s.snajpagentTeamThreadAPI(w, r, summary) {
+		return
+	}
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", http.MethodGet)
 		s.writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "team transcripts are read-only"})
@@ -3250,7 +3272,7 @@ func newLifecycleOperationID() (string, error) {
 }
 
 func (s *Server) revalidateLifecycleTarget(slug, kind, expectedTargetID string) error {
-	summary, err := session.Find(s.config.Workspace, slug)
+	summary, err := s.findLifecycleTracking(slug, kind)
 	if errors.Is(err, fs.ErrNotExist) {
 		return errors.New("The session no longer exists. Reload the workspace before retrying it.")
 	}
@@ -3267,7 +3289,7 @@ func (s *Server) resolveDeletionTarget(
 	if journalOwned {
 		return expectedTargetID, retainedThreadID, nil
 	}
-	summary, err := session.Find(s.config.Workspace, slug)
+	summary, err := session.FindDeletionTracking(s.config.Workspace, slug)
 	if errors.Is(err, fs.ErrNotExist) {
 		return "", "", errors.New("The session no longer exists. Reload the workspace before deleting it.")
 	}
@@ -3850,7 +3872,7 @@ func (s *Server) startLifecycleOperation(
 				proofErr = errors.New("Retry the existing operation or explicitly confirm replacing its failed request.")
 			}
 			if proofErr == nil {
-				summary, findErr := session.Find(s.config.Workspace, slug)
+				summary, findErr := s.findLifecycleTracking(slug, kind)
 				proofErr = findErr
 				if proofErr == nil {
 					_, proofErr = validateLifecycleTarget(summary, options.TargetID, kind)
@@ -3862,7 +3884,7 @@ func (s *Server) startLifecycleOperation(
 							defer release()
 							// The locked capture cannot authorize another tracking
 							// target accepted from a stale browser page.
-							current, err := session.Find(s.config.Workspace, slug)
+							current, err := s.findLifecycleTracking(slug, kind)
 							proofErr = err
 							if proofErr == nil {
 								_, proofErr = validateLifecycleTarget(current, options.TargetID, kind)

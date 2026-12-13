@@ -98,4 +98,31 @@ func TestSnajpagentArchivePairPersistsOnlyForwardReceiptTransitions(t *testing.T
 	if _, err := decodeUniqueArchiveJSON([]byte(`{"schema":6,"schema":6}`)); err == nil {
 		t.Fatal("duplicate JSON key admitted")
 	}
+
+	options.kind = "delete"
+	removePath := filepath.Join(locks, options.slug+".removal.json")
+	removal := map[string]any{"schema": 3, "workspace": workspace, "slug": options.slug, "operation_id": options.operation,
+		"state": "prepared", "phase": "thread_retiring", "tracking": "work", "snajpagent": bound}
+	read := func() (snajpagentArchiveDocument, error) {
+		t.Helper()
+		wire, err := json.Marshal(removal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(removePath, wire, 0600); err != nil {
+			t.Fatal(err)
+		}
+		return readSnajpagentArchiveDocument(removePath, 3, options)
+	}
+	if document, err := read(); err != nil || document.record.Phase != "bound" {
+		t.Fatalf("same-operation deletion evidence: %v", err)
+	}
+	removal["operation_id"] = strings.Repeat("b", 64)
+	if _, err := read(); err == nil {
+		t.Fatal("foreign removal reused the bound record")
+	}
+	removal["operation_id"], removal["phase"] = options.operation, "thread_retired"
+	if _, err := read(); err == nil {
+		t.Fatal("bound record was treated as drained after retirement")
+	}
 }

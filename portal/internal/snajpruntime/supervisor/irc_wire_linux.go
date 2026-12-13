@@ -1,0 +1,225 @@
+//go:build linux
+
+package supervisor
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"time"
+
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+)
+
+type IRCWireRequest struct {
+	Version    int           `json:"version"`
+	Operation  string        `json:"operation"`
+	Host       WorkerHostRef `json:"host"`
+	Member     string        `json:"member"`
+	Generation string        `json:"generation"`
+}
+
+func (r IRCWireRequest) valid() bool {
+	return r.Version == 1 && r.Host.valid() && r.Member != "lead" && memberName.MatchString(r.Member) &&
+		(idPattern.MatchString(r.Generation) || invocationPattern.MatchString(r.Generation)) &&
+		(r.Operation == "irc-activate" || r.Operation == "irc-release")
+}
+
+func (r IRCWireRequest) Encode() ([]byte, error) {
+	if !r.valid() {
+		return nil, ErrIdentity
+	}
+	return workerJSON(r, WorkerWireLimit)
+}
+
+type IRCWireReply struct {
+	Request IRCWireRequest `json:"request"`
+	Outcome string         `json:"outcome"`
+}
+
+func DecodeIRCReply(input []byte, request IRCWireRequest) (IRCWireReply, error) {
+	var out IRCWireReply
+	if !request.valid() || decodeWorkerJSON(input, WorkerWireLimit, &out) != nil || out.Request != request ||
+		(out.Outcome != "attached" && out.Outcome != "released" && out.Outcome != "held") ||
+		(out.Outcome == "attached" && request.Operation != "irc-activate") ||
+		(out.Outcome == "released" && request.Operation != "irc-release") {
+		return IRCWireReply{}, ErrIdentity
+	}
+	return out, nil
+}
+
+type IRCCohort struct {
+	LeadRef, MemberRef WorkerRequestRef
+	Lead, Member       WorkerReceipt
+}
+
+// IRCGrant must hold the current roster, independently verify both Ready
+// proofs and the operator grant, and run issue once under the same policy
+// lock. Checks run for each effect, outside bounded acknowledgment waits.
+type IRCGrant func(ctx context.Context, host Observation, wire IRCWireRequest, cohort IRCCohort, issue func(endpoint string) error) error
+
+func (s *workerServer) handleIRC(ctx context.Context, request IRCWireRequest) IRCWireReply {
+	reply := IRCWireReply{Request: request, Outcome: "held"}
+	if request.Host != s.scope.Host.WorkerHost() || s.team == nil || s.team.GrantIRC == nil || s.team.WatchIRC == nil || s.team.FenceLostIRC == nil {
+		return reply
+	}
+	generation := s.mutation.Load()
+	if generation%2 != 0 || !s.mutation.CompareAndSwap(generation, generation+1) {
+		return reply
+	}
+	defer s.mutation.Add(1)
+	lead := s.managedReady.Load()
+	value, _ := s.memberOutcomes.Load(request.Member)
+	member, exists := value.(workerOutcomeWitness)
+	if lead == nil || !exists || lead.receipt.State != WorkerReady || member.receipt.State != WorkerReady {
+		return reply
+	}
+	cohort := IRCCohort{LeadRef: lead.ref, MemberRef: member.ref, Lead: lead.receipt, Member: member.receipt}
+	host, client := s.ircWriters["lead"], s.ircWriters[request.Member]
+	if host == nil || client == nil || host.owner != cohort.Lead.Owner || client.owner != cohort.Member.Owner {
+		return reply
+	}
+	grant := func(ctx context.Context, issue func(string) error) error {
+		return s.team.GrantIRC(ctx, s.scope.Host, request, cohort, issue)
+	}
+	if request.Operation == "irc-release" {
+		pair := s.ircPair
+		authorized := false
+		if err := grant(ctx, func(endpoint string) error {
+			if pair != nil && endpoint != pair.endpoint {
+				return ErrIdentity
+			}
+			authorized = true
+			return nil
+		}); err != nil || !authorized {
+			return reply
+		}
+		if pair == nil {
+			if s.ircReleased == request {
+				reply.Outcome = "released"
+			}
+			return reply
+		}
+		if pair.grant != request.Generation || pair.writers != [2]*ircWriter{host, client} {
+			return reply
+		}
+		s.ircPair = nil
+		if err := pair.release(ctx); err != nil {
+			return reply
+		}
+		s.ircReleased = request
+		reply.Outcome = "released"
+		return reply
+	}
+	var endpoint string
+	if err := grant(ctx, func(value string) error { endpoint = value; return nil }); err != nil || endpoint == "" {
+		return reply
+	}
+	if s.ircPair != nil {
+		if s.ircPair.grant == request.Generation && s.ircPair.endpoint == endpoint && s.ircPair.writers == [2]*ircWriter{host, client} {
+			reply.Outcome = "attached"
+		}
+		return reply
+	}
+	if s.ircReleased.Generation == request.Generation {
+		return reply
+	}
+	watch, stopWatch := context.WithCancel(s.teamContext)
+	activated := make(chan *ircPair, 1)
+	watchResult := make(chan error, 1)
+	armed := make(chan struct{})
+	go func() {
+		err := s.team.WatchIRC(watch, s.scope.Host, request, func() { close(armed) })
+		lost := watch.Err() == nil
+		watchResult <- err
+		stopWatch()
+		if pair := <-activated; pair != nil && lost {
+			// This shutdown uses only retained local descriptors. It must
+			// happen before waiting for a later custody reconciliation.
+			pair.shutdownStreams()
+			fence, cancel := context.WithTimeout(s.teamContext, ircControlWait)
+			_ = s.team.FenceLostIRC(fence, s.scope.Host, request)
+			cancel()
+			s.retireLostIRC(pair, request)
+		}
+	}()
+	defer close(activated)
+	select {
+	case <-armed:
+	case <-watch.Done():
+		return reply
+	case <-ctx.Done():
+		stopWatch()
+		return reply
+	}
+	handshake, cancel := context.WithCancel(ctx)
+	stopHandshake := context.AfterFunc(watch, cancel)
+	defer stopHandshake()
+	defer cancel()
+	check := func(ctx context.Context, effect func() error) error {
+		return grant(ctx, func(current string) error {
+			if current != endpoint {
+				return ErrIdentity
+			}
+			for _, witness := range []workerOutcomeWitness{*lead, member} {
+				dotdir := filepath.Join(s.scope.InstanceDirectory, "members", witness.ref.Member, "dotdir")
+				view, peer, err := ownerlaunch.ConnectView(ctx, dotdir, s.scope.Executable, witness.receipt.Owner, s.scope.Host.ControlGroup)
+				if err != nil {
+					return err
+				}
+				state, stateErr := view.NextState(ctx)
+				err = errors.Join(stateErr, peer(ctx), view.Close())
+				if err != nil {
+					return err
+				}
+				if state.Active {
+					return ErrIdentity
+				}
+			}
+			return effect()
+		})
+	}
+	pair, err := activateIRCPair(handshake, host, client, endpoint, check)
+	if err != nil {
+		stopWatch()
+		return reply
+	}
+	pair.grant, pair.endpoint = request.Generation, endpoint
+	pair.stopWatch = stopWatch
+	s.ircPair = pair
+	activated <- pair
+	select {
+	case <-watchResult:
+		return reply
+	default:
+	}
+	reply.Outcome = "attached"
+	return reply
+}
+
+func (s *workerServer) retireLostIRC(pair *ircPair, request IRCWireRequest) {
+	// Native I/O is already fenced. Serialize exact release with the
+	// original supervisor's mutation slot, including a concurrent disable.
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		generation := s.mutation.Load()
+		if generation%2 == 0 && s.mutation.CompareAndSwap(generation, generation+1) {
+			defer s.mutation.Add(1)
+			if s.ircPair != pair {
+				return
+			}
+			s.ircPair = nil
+			if err := pair.release(s.teamContext); err == nil {
+				request.Operation = "irc-release"
+				s.ircReleased = request
+			}
+			return
+		}
+		select {
+		case <-s.teamContext.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}

@@ -28,10 +28,12 @@ import (
 const snajpagentAttachTransitionFD = 4
 
 var snajpagentAttachIncarnation = regexp.MustCompile(`^[0-9a-f]{64}$`)
+var snajpagentAttachMember = regexp.MustCompile(`^[a-z][a-z0-9]{0,31}[0-9]+$`)
 
 type snajpagentAttachOptions struct {
 	install                     serveOptions
 	registry, slug, incarnation string
+	member                      string
 	profile                     communicationProfileIdentity
 }
 
@@ -46,6 +48,9 @@ func parseSnajpagentAttachOptions(args []string) (snajpagentAttachOptions, error
 		"--expected-profile-identity": &token, "--slug": &o.slug, "--session-incarnation": &o.incarnation,
 	}
 	invalid := fmt.Errorf("%w: invalid private attach invocation", leadattach.ErrHeld)
+	if len(args) == 2*len(fields)+2 {
+		fields["--member"] = &o.member
+	}
 	if len(args) != 2*len(fields) {
 		return o, invalid
 	}
@@ -64,7 +69,8 @@ func parseSnajpagentAttachOptions(args []string) (snajpagentAttachOptions, error
 		}
 	}
 	if !workspaceNamePattern.MatchString(o.install.workspaceName) || len(o.slug) > 256 || !session.ValidSlug(o.slug) ||
-		!snajpagentAttachIncarnation.MatchString(o.incarnation) {
+		!snajpagentAttachIncarnation.MatchString(o.incarnation) ||
+		(o.member != "" && o.member != "lead" && !snajpagentAttachMember.MatchString(o.member)) {
 		return o, invalid
 	}
 	profile, err := decodeCommunicationProfileIdentity(token)
@@ -181,6 +187,13 @@ func runSnajpagentAttach(ctx context.Context, o snajpagentAttachOptions, executa
 	}
 	store := session.BackendBindingStore{Root: install.userStateRoot, Workspace: install.workspace}
 	binding, err := store.LoadRetained(o.slug)
+	if err == nil && binding.Backend == "snajpagent" && (o.member != "" || binding.Revision > 3) {
+		return runSnajpagentTeamAttach(ctx, o, binding, checkInvocation, services, streams, interrupt, func() error {
+			closed := errors.Join(runtime.Close(), transition.Close())
+			runtime, transition = nil, nil
+			return closed
+		})
+	}
 	if err != nil || binding.Backend != "snajpagent" || binding.State != "ready" || binding.Revision != 3 ||
 		binding.SessionIncarnation != o.incarnation || len(binding.Conversations) != 1 || binding.Conversations[0].Address != "lead" {
 		return fmt.Errorf("%w: original ready lead binding unavailable", leadattach.ErrHeld)

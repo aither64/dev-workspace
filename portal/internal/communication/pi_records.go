@@ -22,16 +22,20 @@ type PiEndpoint struct {
 	NativeID        string                           `json:"nativeId"`
 }
 type EndpointRecord struct {
-	Codex *Identity
-	Pi    *PiEndpoint
+	Codex      *Identity
+	Pi         *PiEndpoint
+	Snajpagent *SnajpagentEndpoint
 }
 
 func (e EndpointRecord) MarshalJSON() ([]byte, error) {
-	if e.Codex != nil && e.Pi == nil {
+	if e.Codex != nil && e.Pi == nil && e.Snajpagent == nil {
 		return json.Marshal(e.Codex)
 	}
-	if e.Pi != nil && e.Codex == nil {
+	if e.Pi != nil && e.Codex == nil && e.Snajpagent == nil {
 		return json.Marshal(e.Pi)
+	}
+	if e.Snajpagent != nil && e.Codex == nil && e.Pi == nil {
+		return json.Marshal(e.Snajpagent)
 	}
 	return nil, piruntime.ErrScope
 }
@@ -40,12 +44,27 @@ func (e *EndpointRecord) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &h); err != nil {
 		return err
 	}
-	if _, pi := h["backend"]; pi {
-		var p PiEndpoint
-		if err := monitoroperation.DecodePiRecord(data, &p, 16*1024); err != nil {
+	if raw, typed := h["backend"]; typed {
+		var kind string
+		if err := json.Unmarshal(raw, &kind); err != nil {
 			return err
 		}
-		*e = EndpointRecord{Pi: &p}
+		switch kind {
+		case "pi":
+			var p PiEndpoint
+			if err := monitoroperation.DecodePiRecord(data, &p, 16*1024); err != nil {
+				return err
+			}
+			*e = EndpointRecord{Pi: &p}
+		case "snajpagent":
+			var p SnajpagentEndpoint
+			if err := monitoroperation.DecodePiRecord(data, &p, 16*1024); err != nil {
+				return err
+			}
+			*e = EndpointRecord{Snajpagent: &p}
+		default:
+			return piruntime.ErrScope
+		}
 	} else {
 		var c Identity
 		if err := monitoroperation.DecodePiRecord(data, &c, 16*1024); err != nil {
@@ -56,22 +75,28 @@ func (e *EndpointRecord) UnmarshalJSON(data []byte) error {
 	return e.Validate()
 }
 func (e EndpointRecord) Validate() error {
-	if e.Codex != nil && e.Pi == nil {
+	if e.Codex != nil && e.Pi == nil && e.Snajpagent == nil {
 		c := e.Codex
 		if session.ValidSlug(c.Slug) && c.Thread != "" && c.Incarnation != "" {
 			return nil
 		}
 	}
-	if e.Pi != nil && e.Codex == nil {
+	if e.Pi != nil && e.Codex == nil && e.Snajpagent == nil {
 		p := e.Pi
 		if p.Backend == "pi" && p.Session.Validate() == nil && len(p.LeadIncarnation) == 64 && p.NativeID != "" && len(p.NativeID) <= 4096 {
 			c := monitoroperation.PiConversationRecord{Session: p.Session, Backend: "pi", Member: "lead", Incarnation: p.LeadIncarnation, NativeID: p.NativeID}
 			return c.Validate()
 		}
 	}
+	if e.Snajpagent != nil && e.Codex == nil && e.Pi == nil {
+		return e.Snajpagent.Validate()
+	}
 	return piruntime.ErrScope
 }
 func (e EndpointRecord) slug() string {
+	if e.Snajpagent != nil {
+		return e.Snajpagent.Session.Slug
+	}
 	if e.Pi != nil {
 		return e.Pi.Session.Slug
 	}
@@ -93,19 +118,20 @@ type PiGrantRecord struct {
 	Reason     string         `json:"reason,omitempty"`
 }
 type PiMessageRecord struct {
-	ID         string                             `json:"id"`
-	GrantID    string                             `json:"grantId"`
-	From       EndpointRecord                     `json:"from"`
-	To         EndpointRecord                     `json:"to"`
-	Text       string                             `json:"text"`
-	ReplyTo    string                             `json:"replyTo,omitempty"`
-	CreatedAt  time.Time                          `json:"createdAt"`
-	Status     string                             `json:"status"`
-	Detail     string                             `json:"detail,omitempty"`
-	Envelope   string                             `json:"envelope,omitempty"`
-	Options    *codex.TurnOptions                 `json:"options,omitempty"`
-	Receipt    *codex.SendReceipt                 `json:"receipt,omitempty"`
-	PiDelivery *monitoroperation.PiDeliveryRecord `json:"piDelivery,omitempty"`
+	ID                 string                             `json:"id"`
+	GrantID            string                             `json:"grantId"`
+	From               EndpointRecord                     `json:"from"`
+	To                 EndpointRecord                     `json:"to"`
+	Text               string                             `json:"text"`
+	ReplyTo            string                             `json:"replyTo,omitempty"`
+	CreatedAt          time.Time                          `json:"createdAt"`
+	Status             string                             `json:"status"`
+	Detail             string                             `json:"detail,omitempty"`
+	Envelope           string                             `json:"envelope,omitempty"`
+	Options            *codex.TurnOptions                 `json:"options,omitempty"`
+	Receipt            *codex.SendReceipt                 `json:"receipt,omitempty"`
+	PiDelivery         *monitoroperation.PiDeliveryRecord `json:"piDelivery,omitempty"`
+	SnajpagentDelivery *SnajpagentDelivery                `json:"snajpagentDelivery,omitempty"`
 }
 type PiCommunicationState struct {
 	Schema    int               `json:"schema"`
@@ -128,7 +154,8 @@ func (p PiCommunicationState) Validate() error {
 		}
 		grants[g.ID] = g
 		for _, e := range []EndpointRecord{g.A, g.B} {
-			if e.Pi != nil && e.Pi.Session.Workspace != p.Workspace {
+			if (e.Pi != nil && e.Pi.Session.Workspace != p.Workspace) ||
+				(e.Snajpagent != nil && e.Snajpagent.Session.Workspace != p.Workspace) {
 				return piruntime.ErrScope
 			}
 		}
@@ -146,7 +173,18 @@ func (p PiCommunicationState) Validate() error {
 		default:
 			return piruntime.ErrScope
 		}
-		if m.To.Pi != nil {
+		if m.SnajpagentDelivery != nil && m.To.Snajpagent == nil {
+			return piruntime.ErrScope
+		}
+		if m.To.Snajpagent != nil {
+			delivery := m.SnajpagentDelivery
+			if m.Options != nil || m.Receipt != nil || m.PiDelivery != nil ||
+				(delivery == nil && (m.Status == "submitting" || m.Status == "delivered")) ||
+				(delivery != nil && (!delivery.valid(m.Envelope) || m.Status == "canceled" ||
+					(m.Status == "delivered") != (delivery.Outcome == "accepted"))) {
+				return piruntime.ErrScope
+			}
+		} else if m.To.Pi != nil {
 			if m.Options != nil || m.Receipt != nil {
 				return piruntime.ErrScope
 			}
@@ -249,12 +287,12 @@ func (s *state) aggregate() PiCommunicationState {
 	p := PiCommunicationState{Schema: 2, Workspace: s.Workspace, Grants: []PiGrantRecord{}, Messages: []PiMessageRecord{}}
 	if s.Pi != nil {
 		for _, g := range s.Pi.Grants {
-			if g.A.Pi != nil || g.B.Pi != nil {
+			if g.A.Codex == nil || g.B.Codex == nil {
 				p.Grants = append(p.Grants, g)
 			}
 		}
 		for _, m := range s.Pi.Messages {
-			if m.From.Pi != nil || m.To.Pi != nil {
+			if m.From.Codex == nil || m.To.Codex == nil {
 				p.Messages = append(p.Messages, m)
 			}
 		}
@@ -356,6 +394,17 @@ func validatePiCommunicationTransition(old []byte, next PiCommunicationState) er
 							m.Status == "delivered" && !reflect.DeepEqual(m, n) || m.Status == "canceled" && n.Status != "canceled" || m.Options != nil && n.Status == "canceled" {
 							return piruntime.ErrConflict
 						}
+					}
+				} else if m.To.Snajpagent != nil {
+					a, b := m, n
+					a.Status, b.Status = "", ""
+					a.Detail, b.Detail = "", ""
+					a.Envelope, b.Envelope = "", ""
+					a.SnajpagentDelivery, b.SnajpagentDelivery = nil, nil
+					if !reflect.DeepEqual(a, b) || m.Envelope != "" && m.Envelope != n.Envelope ||
+						!sameSnajpagentDelivery(m.SnajpagentDelivery, n.SnajpagentDelivery) ||
+						(m.Status == "delivered" || m.Status == "canceled") && !reflect.DeepEqual(m, n) {
+						return piruntime.ErrConflict
 					}
 				} else {
 					a, b := m, n

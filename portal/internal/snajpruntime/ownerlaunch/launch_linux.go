@@ -51,7 +51,7 @@ type Request struct {
 	Environment      []string
 	Name             string
 	SessionID        string
-	// ManagedNewV1 is the first-input commitment for an authorized fresh lead.
+	// ManagedNewV1 is the first-input commitment for an authorized fresh owner.
 	// The native bootstrap checks ConfigDigest against the bytes it parses.
 	ManagedNewV1 string
 	ConfigDigest string
@@ -67,6 +67,11 @@ type Request struct {
 	// Fork is the exact inherited pair supplied to a fresh managed child on
 	// sealed descriptor 4. Its canonical digest is ManagedNewV1.
 	Fork ForkSeed
+	// Launch consumes these fresh-writer endpoints on every result. They
+	// are never represented in a retained owner receipt.
+	HostTool       *os.File
+	HostToolSHA256 string
+	IRCControl     *os.File
 }
 
 // ForkWatermark is the closed source journal frontier inherited by a child.
@@ -152,6 +157,17 @@ const (
 // releases its lease. The native owner keeps its own PTY and remains in the
 // caller's cgroup. Launch reaps only the frontend it started.
 func Launch(ctx context.Context, req Request) (Owner, error) {
+	closePrivate := func() {
+		if req.HostTool != nil {
+			_ = req.HostTool.Close()
+			req.HostTool = nil
+		}
+		if req.IRCControl != nil {
+			_ = req.IRCControl.Close()
+			req.IRCControl = nil
+		}
+	}
+	defer closePrivate()
 	result := Owner{SessionID: req.SessionID}
 	if err := req.validate(); err != nil {
 		return result, err
@@ -210,6 +226,15 @@ func Launch(ctx context.Context, req Request) (Owner, error) {
 			}
 			command.ExtraFiles = append(command.ExtraFiles, forkFile)
 		}
+		if req.HostTool != nil {
+			command.ExtraFiles = append(command.ExtraFiles, req.HostTool)
+		}
+		if req.IRCControl != nil {
+			if len(command.ExtraFiles) == 1 {
+				command.ExtraFiles = append(command.ExtraFiles, nil)
+			}
+			command.ExtraFiles = append(command.ExtraFiles, req.IRCControl)
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		if child != nil {
@@ -221,6 +246,7 @@ func Launch(ctx context.Context, req Request) (Owner, error) {
 		return result, err
 	}
 	frontend, err := startFrontend(command)
+	closePrivate()
 	if child != nil {
 		child.Close()
 	}
@@ -368,6 +394,13 @@ func ownerStarting(err error) bool {
 }
 
 func (r Request) validate() error {
+	if (r.HostTool == nil) != (r.HostToolSHA256 == "") ||
+		(r.HostTool != nil && !lowerHex(r.HostToolSHA256, 64)) ||
+		((r.HostTool != nil || r.IRCControl != nil) &&
+			(r.ManagedNewV1 == "" || r.SessionID != "" || !r.Fork.IsZero())) ||
+		(r.HostTool != nil && r.IRCControl != nil && r.HostTool.Fd() == r.IRCControl.Fd()) {
+		return errors.New("private Team channels require an exact fresh managed owner")
+	}
 	if r.ManagedNewV1 != "" {
 		if r.AuthDirectory == "" || !lowerHex(r.ManagedNewV1, 64) ||
 			!lowerHex(r.ConfigDigest, 64) || r.Cgroup == "/" || !filepath.IsAbs(r.Cgroup) || filepath.Clean(r.Cgroup) != r.Cgroup {
@@ -434,6 +467,12 @@ func (r Request) command() *exec.Cmd {
 		}
 		if r.GoalPolicyV1 {
 			args = append(args, "--goal-policy-v1")
+		}
+		if r.HostTool != nil {
+			args = append(args, "--host-tool-v1", r.HostToolSHA256)
+		}
+		if r.IRCControl != nil {
+			args = append(args, "--irc-control-v1")
 		}
 	}
 	cmd := exec.Command(r.Executable, args...)

@@ -2240,6 +2240,268 @@
     }, refresh: updatePolicy};
   }
 
+  const bindTeamForms = ({root, browser, send, permitted, managed, protectedTeam = false, validateAdd, restoreAdd, updateAdd, onAdd, reload}) => root.addEventListener("submit", async (event) => {
+    const form = event.target.closest("[data-direct-team-form]");
+    if (!form) return;
+    event.preventDefault();
+    const action = form.dataset.action;
+    if (!permitted() || form.dataset.teamSubmitting) return;
+    if (action === "add" && validateAdd && !validateAdd(form)) return;
+    const status = form.querySelector("[role=status]");
+    const controls = Array.from(form.querySelectorAll("button, input, select, textarea"));
+    const value = name => form.elements[name]?.value?.trim() || "";
+    const body = {action};
+    if (!protectedTeam || form.elements.model) {
+      body.model = value("model"); body.reasoningEffort = value("effort");
+    }
+    if (action === "assign") {
+      if (!form.dataset.piAssignment) form.dataset.piAssignment = JSON.stringify({action, from: "lead", to: value("to"), message: value("message"), messageId: browser.crypto.randomUUID()});
+      Object.assign(body, JSON.parse(form.dataset.piAssignment));
+    }
+    if (action === "preset") body.preset = value("preset");
+    if (action === "add") {
+      body.role = value("role"); form.dataset.teamDirty = "true";
+      if (managed) {
+        if (!form.dataset.piAddition) form.dataset.piAddition = JSON.stringify({...body, messageId: browser.crypto.randomUUID()});
+        Object.assign(body, JSON.parse(form.dataset.piAddition));
+        restoreAdd?.(form);
+      }
+    }
+    if (action === "irc-enable" || action === "irc-disable") {
+      if (action === "irc-enable" && !form.elements.confirmIRC.checked) return;
+      if (!form.dataset.ircGrant) form.dataset.ircGrant = value("generation") || browser.crypto.randomUUID();
+      Object.assign(body, {address: value("address"), messageId: form.dataset.ircGrant});
+      if (action === "irc-enable") body.confirmIRC = true;
+    }
+    form.dataset.teamSubmitting = "true";
+    controls.forEach(control => { control.disabled = true; });
+    if (status) { status.textContent = "Saving team…"; status.hidden = false; }
+    try {
+      const result = await send(body);
+      if (action === "assign" && result.outcome !== "accepted") {
+        if (status) status.textContent = result.outcome === "pending" ? "Pending" : "Unknown";
+        delete form.dataset.teamSubmitting;
+        form.querySelector('button[type="submit"]').disabled = false;
+        return;
+      }
+      if (status) status.textContent = "Saved.";
+      if (action === "add" && onAdd) onAdd(form, body, controls);
+      else reload();
+    } catch (error) {
+      delete form.dataset.teamSubmitting;
+      form.dataset.teamDirty = "true";
+      if (status) status.textContent = action === "add" && managed ?
+        `Could not confirm the addition. Retry with the same selection. ${error.message}` : error.message;
+      const retained = action === "assign" || protectedTeam && (action === "add" || action === "irc-enable" || action === "irc-disable");
+      controls.forEach(control => { control.disabled = retained && control.type !== "submit"; });
+      if (action === "add") updateAdd?.();
+    }
+  });
+
+  const mountTeamIRC = ({panel, send, page, browser, active}) => {
+    const irc = panel.querySelector("[data-team-irc]");
+    if (!irc) return () => {};
+    const generation = irc.dataset.teamIrc;
+    const routes = irc.querySelector("[data-irc-route]");
+    const history = irc.querySelector("[data-irc-history]");
+    const older = irc.querySelector("[data-irc-older]");
+    const form = irc.querySelector("[data-irc-send]");
+    const lookup = irc.querySelector("[data-irc-lookup]");
+    const status = irc.querySelector("[data-irc-status]");
+    const reads = createReadScope();
+    const seen = new Set(), streams = new Set();
+    let target, cursor, original, sending = false;
+    const show = message => { status.textContent = message; status.hidden = !message; };
+    const update = () => {
+      form.hidden = !target?.canSend || Boolean(original) || sending;
+      older.hidden = !cursor;
+      lookup.hidden = !original || sending;
+    };
+    const clearHistory = () => { cursor = null; seen.clear(); streams.clear(); history.replaceChildren(); };
+    const reset = () => {
+      reads.pause(); target = null; routes.replaceChildren(); routes.disabled = true;
+      clearHistory(); show(""); update();
+    };
+    const request = (action, selected = {}, extra = {}, signal) => send({action, address: "lead",
+      irc: {generation, ...selected}, ...extra}, signal);
+    const readHistory = async read => {
+      if (!target || !active()) return;
+      const selected = target;
+      const pageBefore = cursor;
+      const result = await request("irc-read", {route: selected.token, boundary: selected.boundary, before: pageBefore || 0}, {}, read.signal);
+      if (!read.isCurrent() || !active() || selected !== target) return;
+      const nodes = [];
+      for (const row of result.rows) {
+        if (row.stream) streams.add(row.stream);
+        const chat = row.kind === "message" || row.kind === "notice";
+        if (chat && row.stream) {
+          const key = `${row.stream}:${row.sequence}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+        }
+        if (!chat && (!row.state || row.state === "none")) continue;
+        const node = page.createElement("p");
+        node.textContent = chat ? `${row.nick}: ${row.text}` : row.state;
+        nodes.push(node);
+      }
+      history.prepend(...nodes);
+      if (result.streamReset || streams.size > 1 || result.rows.some(row => row.gap)) show("Message or tool history is incomplete.");
+      cursor = result.more ? result.before : null;
+      update();
+    };
+    const runRead = async run => {
+      if (!active()) return;
+      reads.pause(); reads.resume();
+      const read = reads.begin(8_000);
+      try { await run(read); }
+      catch (_) { if (read.isCurrent() && active()) { clearHistory(); show("Conversation backend is unavailable."); update(); } }
+      finally { read.finish(); }
+    };
+    const refresh = () => runRead(async read => {
+      const old = routes.selectedOptions[0]?.textContent;
+      const result = await request("irc-status", {}, {}, read.signal);
+      if (!read.isCurrent() || !active()) return;
+      routes.replaceChildren(...result.routes.map(route => {
+        const option = page.createElement("option");
+        option.value = route.token;
+        option.textContent = `${route.room || route.peer} · ${route.identity}`;
+        option.dataset.boundary = result.boundary;
+        option.dataset.canSend = String(route.canSend);
+        option.selected = option.textContent === old;
+        return option;
+      }));
+      routes.disabled = routes.options.length === 0;
+      await select(read);
+    });
+    const select = async read => {
+      const option = routes.selectedOptions[0];
+      target = option ? {token: option.value, boundary: option.dataset.boundary, canSend: option.dataset.canSend === "true"} : null;
+      clearHistory(); show(""); update();
+      await readHistory(read);
+    };
+    irc.querySelector("[data-irc-refresh]").addEventListener("click", refresh);
+    routes.addEventListener("change", () => runRead(select));
+    older.addEventListener("click", () => runRead(readHistory));
+    form.addEventListener("submit", async event => {
+      event.preventDefault();
+      if (!active() || !target?.canSend || original || sending) return;
+      original = browser.crypto.randomUUID().replaceAll("-", "");
+      sending = true; update();
+      try {
+        const result = await request("irc-send", {route: target.token, boundary: target.boundary},
+          {messageId: original, message: form.elements.message.value});
+        if (result.state === "accepted" || result.state === "refused") original = null;
+        if (active()) show(result.state === "accepted" ? "Accepted locally." : result.state === "refused" ? "Request refused." : "Unknown");
+        if (result.state === "accepted") form.reset();
+      } catch (_) { if (active()) show("Unknown"); }
+      finally { sending = false; update(); }
+    });
+    lookup.addEventListener("click", async () => {
+      if (!active() || !original || sending) return;
+      sending = true; update();
+      try {
+        const result = await request("irc-lookup", {}, {messageId: original});
+        if (result.state === "accepted" || result.state === "refused") original = null;
+        if (active()) show(result.state === "accepted" ? "Accepted locally." : result.state === "refused" ? "Request refused." : "Unknown");
+        if (result.state === "accepted") form.reset();
+      } catch (_) { if (active()) show("Unknown"); }
+      finally { sending = false; update(); }
+    });
+    return reset;
+  };
+
+  const mountProtectedTeam = ({body, page, browser, assets, request, currentScope}) => {
+    const panel = page.getElementById("team");
+    if (!panel?.hasAttribute("data-protected-team")) return null;
+    const slug = body.dataset.session;
+    const active = () => currentScope() && panel.classList.contains("active");
+    if (!page.getElementById("resources")) {
+      const rail = mountSessionRail(page, browser);
+      const tabs = rail.sessionTabs.map(tab => tab.dataset.sessionTab);
+      const select = () => rail.activateSessionTab(sessionTabFromLocation(browser.location, tabs, rail.defaultSessionTab));
+      browser.addEventListener("hashchange", select);
+      browser.addEventListener("popstate", select);
+      select();
+    }
+    const send = (body, signal) => request(apiPath(slug, "team"), {
+      signal,
+      method: "POST", mode: "same-origin", credentials: "same-origin", redirect: "error", cache: "no-store",
+      headers: {"X-Workspace-Team-Scope": panel.dataset.protectedTeam},
+      body: JSON.stringify(body),
+    });
+    bindTeamForms({root: panel, browser, send, permitted: active, managed: true, protectedTeam: true,
+      reload: () => browser.location.reload(),
+    });
+
+    const clearIRC = mountTeamIRC({panel, send, page, browser, active});
+    const historyPanel = page.getElementById("team-member-history");
+    const title = page.getElementById("team-member-history-title");
+    const entries = page.getElementById("team-member-history-entries");
+    const older = page.getElementById("team-member-history-older");
+    const status = page.getElementById("team-member-history-status");
+    const reads = createReadScope();
+    let selected, cursor;
+    const clear = () => {
+      clearIRC();
+      reads.pause();
+      selected = cursor = null;
+      historyPanel.hidden = true;
+      entries.replaceChildren();
+      older.hidden = status.hidden = true;
+    };
+    const load = async () => {
+      if (!selected || !active()) return;
+      const target = selected, before = cursor;
+      const read = reads.begin(assets.refreshPolicy?.transcriptDeadlineMs);
+      const current = () => read.isCurrent() && active() && selected === target;
+      const params = new URLSearchParams({member: target.address});
+      if (before) params.set("cursor", before);
+      older.disabled = true;
+      status.hidden = true;
+      try {
+        const result = await request(`${apiPath(slug, "team-thread")}?${params}`, {
+          signal: read.signal, mode: "same-origin", credentials: "same-origin", redirect: "error", cache: "no-store",
+          headers: {"X-Workspace-Conversation-Scope": target.scope},
+        });
+        if (!current()) return;
+        const transcript = result.transcript;
+        if (result.member !== target.address || transcript?.threadId !== target.scope || !Array.isArray(transcript.entries)) throw Error();
+        const nodes = transcript.entries.map(entry => {
+          const node = page.createElement("article");
+          node.className = `message ${assets.transcriptEntryPresentation(entry).kind}`;
+          renderMessageMarkdown(node, {text: entry.text});
+          return node;
+        });
+        entries.prepend(...nodes);
+        cursor = transcript.olderCursor || null;
+        older.hidden = !cursor;
+      } catch (_) {
+        if (!current()) return;
+        entries.replaceChildren();
+        older.hidden = true;
+        status.textContent = "Conversation backend is unavailable.";
+        status.hidden = false;
+      } finally {
+        if (current()) older.disabled = false;
+        read.finish();
+      }
+    };
+    panel.addEventListener("click", event => {
+      const control = event.target.closest("[data-team-member-history]");
+      if (!control || !active()) return;
+      clear(); reads.resume();
+      selected = {address: control.dataset.teamMemberHistory, scope: control.dataset.teamMemberScope};
+      title.textContent = selected.address;
+      historyPanel.hidden = false;
+      void load();
+    });
+    older.addEventListener("click", load);
+    page.addEventListener("session-section-change", () => { if (!active()) clear(); });
+    page.addEventListener("visibilitychange", () => { if (!active()) clear(); });
+    browser.addEventListener("pagehide", clear);
+    return clear;
+  };
+
   const mountProtectedLeadConversation = ({body, page, browser, assets, request, fetchRequest}) => {
     const slug = body.dataset.session;
     const {conversationScope: scope, sessionBackend: backend} = body.dataset;
@@ -2282,7 +2544,7 @@
     const repair = page.getElementById("repair-history");
     let threadID = "", sync = null;
     let historyRead = null, displayedFrontier = "", retryKind = "";
-    let newestFence = new AbortController(), historyLost = false, composer = null, clearResources = null;
+    let newestFence = new AbortController(), historyLost = false, composer = null, clearResources = null, clearTeam = null;
     const changedHistory = new Error("Conversation history changed");
     const currentScope = () => !page.hidden && body.dataset.session === slug && body.dataset.sessionBackend === backend &&
       body.dataset.conversationScope === scope &&
@@ -2326,6 +2588,7 @@
       goalView?.invalidate?.();
       protectedSettings?.suspend();
       clearResources?.();
+      clearTeam?.();
       sync?.destroy();
       showConnectionLoss("Conversation backend is unavailable", () => {
         if (navigating || !currentScope()) return;
@@ -2524,7 +2787,8 @@
       body, page, browser, assets, request, currentScope: () => !retired && currentScope(),
       isRetired: () => retired, onRetired: retire,
     });
-    const suspend = () => { clear(); composer?.pause(); protectedSettings?.suspend(); clearResources?.(); };
+    clearTeam = mountProtectedTeam({body, page, browser, assets, request, currentScope: () => !retired && currentScope()});
+    const suspend = () => { clear(); composer?.pause(); protectedSettings?.suspend(); clearResources?.(); clearTeam?.(); };
     browser.addEventListener("pagehide", suspend);
     page.addEventListener("visibilitychange", () => { if (page.hidden) suspend(); });
     return {sendFrontier: () => {
@@ -5103,67 +5367,25 @@
     teamActionStatus.textContent = message;
     teamActionStatus.hidden = false;
   };
-  document.addEventListener("submit", async (event) => {
-    const form = event.target.closest("[data-direct-team-form]");
-    if (!form) return;
-    event.preventDefault();
-    const action = form.dataset.action;
-    if (!interactive || form.dataset.teamSubmitting) return;
-    if (action === "add" && !restorePiAdditionSelection(form)) {
-      const selectedModel = models.find(model => model.model === form.elements.model.value);
-      if (!selectedModel?.supportedReasoningEfforts?.some(option => option.reasoningEffort === form.elements.effort.value)) {
-        updateAddMemberEligibility(); return;
-      }
-    }
-    const status = form.querySelector("[role=status]");
-    const controls = Array.from(form.querySelectorAll("button, input, select, textarea"));
-    const value = name => form.elements[name]?.value?.trim() || "";
-    const body = {action, model: value("model"), reasoningEffort: value("effort")};
-    if (action === "assign") {
-      if (!form.dataset.piAssignment) form.dataset.piAssignment = JSON.stringify({action, from: "lead", to: value("to"), message: value("message"), messageId: crypto.randomUUID()});
-      Object.assign(body, JSON.parse(form.dataset.piAssignment));
-    }
-    if (action === "preset") body.preset = value("preset");
-    if (action === "add") {
-      body.role = value("role"); form.dataset.teamDirty = "true";
-      if (piBackend) {
-        if (!form.dataset.piAddition) form.dataset.piAddition = JSON.stringify({...body, messageId: crypto.randomUUID()});
-        Object.assign(body, JSON.parse(form.dataset.piAddition));
-        restorePiAdditionSelection(form);
-      }
-    }
-    form.dataset.teamSubmitting = "true";
-    controls.forEach(control => { control.disabled = true; });
-    if (status) { status.textContent = "Saving team…"; status.hidden = false; }
-    try {
-      const result = await directTeamRequest(body);
-      if (action === "assign" && result.outcome !== "accepted") {
-        if (status) status.textContent = result.outcome === "pending" ? "Pending" : "Unknown";
-        delete form.dataset.teamSubmitting;
-        form.querySelector('button[type="submit"]').disabled = false;
-        return;
-      }
-      if (status) status.textContent = "Saved.";
-      if (action === "add") {
-        delete form.dataset.piAddition;
-        // Keep the exact captured selection and its populated options for the
-        // next addition; a reload used to expose a transient default effort.
-        form.elements.role.value = body.role;
-        form.elements.model.value = body.model;
-        form.elements.effort.value = body.reasoningEffort;
-        delete form.dataset.teamSubmitting;
-        controls.forEach(control => { control.disabled = false; });
-        updateAddMemberEligibility();
-        void refreshSessionDetails();
-      } else setTimeout(() => location.reload(), 250);
-    } catch (error) {
+  bindTeamForms({root: document, browser: window, send: directTeamRequest, permitted: () => interactive,
+    managed: piBackend, restoreAdd: restorePiAdditionSelection, updateAdd: updateAddMemberEligibility,
+    validateAdd(form) {
+      if (restorePiAdditionSelection(form)) return true;
+      const model = models.find(value => value.model === form.elements.model.value);
+      const allowed = model?.supportedReasoningEfforts?.some(option => option.reasoningEffort === form.elements.effort.value);
+      if (!allowed) updateAddMemberEligibility();
+      return allowed;
+    },
+    onAdd(form, body, controls) {
+      delete form.dataset.piAddition;
+      form.elements.role.value = body.role;
+      form.elements.model.value = body.model;
+      form.elements.effort.value = body.reasoningEffort;
       delete form.dataset.teamSubmitting;
-      form.dataset.teamDirty = "true";
-      if (status) status.textContent = action === "add" && piBackend ?
-        `Could not confirm the addition. Retry with the same selection. ${error.message}` : error.message;
-      controls.forEach(control => { control.disabled = action === "assign" && control.type !== "submit"; });
-      if (action === "add") updateAddMemberEligibility();
-    }
+      controls.forEach(control => { control.disabled = false; });
+      updateAddMemberEligibility();
+      void refreshSessionDetails();
+    }, reload: () => setTimeout(() => location.reload(), 250),
   });
   document.addEventListener("change", (event) => {
     const form = event.target.closest("[data-direct-team-form]");

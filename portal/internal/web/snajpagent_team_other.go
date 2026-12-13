@@ -1,0 +1,32 @@
+//go:build !linux
+
+package web
+
+import (
+	"context"
+	"errors"
+	"net/http"
+
+	"github.com/aither64/dev-workspace/portal/internal/communication"
+	"github.com/aither64/dev-workspace/portal/internal/session"
+)
+
+func (s *Server) snajpagentTeamAPI(http.ResponseWriter, *http.Request, *session.Summary) bool {
+	return false
+}
+func (s *Server) snajpagentTeamThreadAPI(http.ResponseWriter, *http.Request, *session.Summary) bool {
+	return false
+}
+func (s *Server) snajpagentTeamStatsAPI(http.ResponseWriter, *http.Request, *session.Summary) bool {
+	return false
+}
+
+func (s *Server) checkSnajpagentTeamOperator(context.Context, *http.Request) error {
+	return errors.New("Team operator is unavailable")
+}
+
+func (s *Server) bindSnajpagentCommunication(*communication.Service) {}
+
+func (s *Server) holdSnajpagentCommunicationRead(context.Context, communication.EndpointRecord) (func(), error) {
+	return nil, errors.New("communication backend is unavailable")
+}

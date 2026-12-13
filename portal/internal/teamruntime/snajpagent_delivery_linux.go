@@ -5,6 +5,7 @@ package teamruntime
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -81,7 +82,11 @@ type SnajpagentTeamAssignmentAdmission struct {
 	Member     SnajpagentTeamMemberRoute
 	WorkerHost supervisor.WorkerHostRef
 	Worker     supervisor.WorkerRequestRef
-	Ready      func(context.Context, SnajpagentTeamAssignmentResult) error
+	// Stage publishes the exact fresh managed New request after assignment
+	// reservation. Its argument commits to the sole permitted initial input.
+	// A nil Stage preserves the private ordinary-worker fixture path.
+	Stage func(context.Context, string) (supervisor.WorkerRequestRef, error)
+	Ready func(context.Context, SnajpagentTeamAssignmentResult) error
 }
 
 type SnajpagentTeamReportAdmission struct {
@@ -142,8 +147,6 @@ type SnajpagentTeamReportResult struct {
 	Receipt      *sessionview.TurnReceipt
 }
 
-// These records are the private fixture seam for the later Team/inputdelivery
-// owner. There is intentionally no installed store or route in this slice.
 type snajpagentTeamAssignmentRecord struct {
 	Schema     int
 	Session    agentbackend.SessionRef
@@ -153,14 +156,17 @@ type snajpagentTeamAssignmentRecord struct {
 	WorkerHost supervisor.WorkerHostRef
 	WorkerRef  supervisor.WorkerRequestRef
 	MessageID  string
-	NativeID   string
-	Wire       string
-	State      SnajpagentTeamState
-	Worker     *supervisor.WorkerReceipt
-	Owner      ownerlaunch.Owner
-	Identity   backend.Identity
-	Receipt    *sessionview.Receipt
-	Ready      bool
+	// FirstInputID is frozen before staging. NativeID is the destination claim
+	// acquired only after witnessing the fresh worker and matching its peer.
+	FirstInputID string
+	NativeID     string
+	Wire         string
+	State        SnajpagentTeamState
+	Worker       *supervisor.WorkerReceipt
+	Owner        ownerlaunch.Owner
+	Identity     backend.Identity
+	Receipt      *sessionview.Receipt
+	Ready        bool
 }
 
 type snajpagentTeamReportRecord struct {
@@ -237,6 +243,9 @@ func (d SnajpagentTeamDelivery) Assign(ctx context.Context, caller SnajpagentTea
 			WorkerHost: admission.WorkerHost, WorkerRef: admission.Worker,
 			MessageID: request.MessageID,
 			Wire:      teamAssignmentEnvelope("lead", request.To, request.Text), State: SnajpagentTeamReserved}
+		if admission.Stage != nil {
+			record.FirstInputID = snajpagentFirstAssignmentID(record.Member, record.AddID, record.MessageID)
+		}
 		if err := admission.check(ctx); err != nil {
 			return SnajpagentTeamAssignmentResult{}, err
 		}
@@ -265,6 +274,15 @@ func (d SnajpagentTeamDelivery) continueAssignment(ctx context.Context, admissio
 	if record.Worker == nil || record.Worker.State != supervisor.WorkerReady {
 		start := false
 		if record.State == SnajpagentTeamReserved {
+			if admission.Stage != nil {
+				ref, err := admission.Stage(ctx, snajpagentFirstAssignmentCommitment(record.FirstInputID, record.Wire))
+				if err != nil {
+					return record.assignmentResult(), err
+				}
+				if ref != record.WorkerRef {
+					return record.assignmentResult(), ErrSnajpagentTeamConflict
+				}
+			}
 			next := record
 			next.State = SnajpagentTeamWorkerIssued
 			if err := d.updateAssignment(ctx, admission.SnajpagentTeamLease, record, next); err != nil {
@@ -420,9 +438,13 @@ func (d SnajpagentTeamDelivery) bindAssignment(ctx context.Context, check func(c
 	identity := backend.Identity{BackendID: "snajpagent", ScopeKey: record.Member.ScopeKey,
 		ConversationID: owner.SessionID, Directory: record.Member.Directory, Generation: owner.InstanceID}
 	for range 8 {
-		nativeID, err := d.allocateNativeID()
-		if err != nil {
-			return record, err
+		nativeID := record.FirstInputID
+		if nativeID == "" {
+			var err error
+			nativeID, err = d.allocateNativeID()
+			if err != nil {
+				return record, err
+			}
 		}
 		next := record
 		next.NativeID, next.Owner, next.Identity = nativeID, owner, identity
@@ -443,12 +465,15 @@ func (d SnajpagentTeamDelivery) bindAssignment(ctx context.Context, check func(c
 			}
 			return record, err
 		}
+		if record.FirstInputID != "" {
+			return record, ErrSnajpagentTeamConflict
+		}
 	}
 	return record, ErrSnajpagentTeamConflict
 }
 
 func sameAssignmentBinding(prior, current snajpagentTeamAssignmentRecord, owner ownerlaunch.Owner, identity backend.Identity) bool {
-	if !lowerHexTeam(current.NativeID, 32) || current.Owner != owner || current.Identity != identity {
+	if !validAssignmentBinding(current) || current.NativeID == "" || current.Owner != owner || current.Identity != identity {
 		return false
 	}
 	current.NativeID = ""
@@ -814,16 +839,35 @@ func lowerHexTeam(value string, length int) bool {
 func sameAssignment(r snajpagentTeamAssignmentRecord, a SnajpagentTeamAssignmentAdmission, request SnajpagentTeamAssignment) bool {
 	return r.Schema == 1 && r.Session == a.Member.Session && r.Lead == a.Lead && r.AddID == a.AddID &&
 		r.Member == a.Member && r.WorkerHost == a.WorkerHost && r.WorkerRef == a.Worker && r.MessageID == request.MessageID &&
-		r.Wire == teamAssignmentEnvelope("lead", request.To, request.Text) && validAssignmentBinding(r)
+		r.Wire == teamAssignmentEnvelope("lead", request.To, request.Text) &&
+		(r.FirstInputID != "") == (a.Stage != nil) && validAssignmentBinding(r)
 }
 
 func validAssignmentBinding(r snajpagentTeamAssignmentRecord) bool {
+	if r.FirstInputID != "" && (r.FirstInputID != snajpagentFirstAssignmentID(r.Member, r.AddID, r.MessageID) ||
+		r.NativeID != "" && r.NativeID != r.FirstInputID) {
+		return false
+	}
 	if r.NativeID == "" {
 		return r.Owner == (ownerlaunch.Owner{}) && r.Identity == (backend.Identity{})
 	}
 	return lowerHexTeam(r.NativeID, 32) && r.Worker != nil && r.Worker.State == supervisor.WorkerReady &&
 		r.Owner == r.Worker.Owner && r.Identity == (backend.Identity{BackendID: "snajpagent", ScopeKey: r.Member.ScopeKey,
 		ConversationID: r.Owner.SessionID, Directory: r.Member.Directory, Generation: r.Owner.InstanceID})
+}
+
+func snajpagentFirstAssignmentID(member SnajpagentTeamMemberRoute, addID, messageID string) string {
+	// The participating identity fields are validated scalars, without NUL.
+	key := strings.Join([]string{"snajpagent-team-first-assignment-v1", member.Session.Workspace,
+		member.Session.Slug, member.Session.Incarnation, member.Member, member.Incarnation, addID, messageID}, "\x00")
+	digest := sha256.Sum256([]byte(key))
+	return hex.EncodeToString(digest[:16])
+}
+
+func snajpagentFirstAssignmentCommitment(id, wire string) string {
+	digest := sha256.Sum256([]byte(wire))
+	commitment := sha256.Sum256([]byte(id + hex.EncodeToString(digest[:])))
+	return hex.EncodeToString(commitment[:])
 }
 
 func sameReport(r snajpagentTeamReportRecord, a SnajpagentTeamReportAdmission, caller SnajpagentTeamCaller, request SnajpagentTeamReport) bool {
@@ -860,7 +904,8 @@ func applyWorkerReply(record snajpagentTeamAssignmentRecord, reply supervisor.Wo
 		case supervisor.WorkerReady:
 			if receipt.PreviousOwner != (ownerlaunch.Owner{}) || !lowerHexTeam(receipt.Owner.SessionID, 32) ||
 				!lowerHexTeam(receipt.Owner.InstanceID, 32) || receipt.Owner.PID <= 0 || receipt.Owner.StartTicks == 0 ||
-				receipt.Owner.BootID != record.WorkerHost.BootID {
+				receipt.Owner.BootID != record.WorkerHost.BootID ||
+				receipt.Owner.SessionID == record.Lead.Owner.SessionID || receipt.Owner.InstanceID == record.Lead.Owner.InstanceID {
 				record.State = SnajpagentTeamUnknown
 				return record, ErrSnajpagentTeamConflict
 			}

@@ -339,6 +339,42 @@ class WorkspaceHostTest < Minitest::Test
     end
   end
 
+  def test_snajpagent_forward_recovery_requires_matching_readers_and_never_grants_rollback
+    with_transition_host do |host, paths|
+      source = make_package(paths.fetch(:root), 'inventory-forward-source')
+      target = host.candidate
+      profile = host.instance_variable_get(:@profile)
+      FileUtils.mkdir_p(File.dirname(profile), mode: 0700)
+      File.symlink(source, profile)
+      host.executing_package = source
+      entries = host.send(:registry).entries
+      checks = []
+      dispositions = {source => 'a' * 64, target => 'b' * 64}
+      host.define_singleton_method(:scan_retained_snajpagent) do |registered, transition, mode, unregister:, recovery_reader: nil, **_options|
+        raise 'inventory changed workspace' unless registered == entries
+        if recovery_reader
+          raise 'recovery requires transition exclusion' unless mode == 'exclusive' && transition.flock(File::LOCK_EX | File::LOCK_NB)
+          checks << recovery_reader
+          {registered.first.fetch('root') => dispositions.fetch(recovery_reader)}
+        else
+          'retained'
+        end
+      end
+      assert_raises(DevWorkspaceHost::Error) do
+        host.send(:require_no_retained_snajpagent!, entries, recovery_candidate: target)
+      end
+      assert_equal([source, target], checks)
+      dispositions[target] = dispositions.fetch(source)
+      assert_equal([entries.first.fetch('root')], host.send(:require_no_retained_snajpagent!, entries, recovery_candidate: target))
+      host.send(:with_transition_lock) do
+        assert_raises(DevWorkspaceHost::Error) { host.send(:require_no_retained_snajpagent!, entries, unregister: true) }
+      end
+      assert_raises(DevWorkspaceHost::Error) { host.send(:rollback, []) }
+      assert_equal(source, File.realpath(profile))
+      refute(host.events.any? { |event| %i[configured sessions_quiesced profile_set].include?(event.first) })
+    end
+  end
+
   def test_snajpagent_inventory_refuses_old_or_malformed_reader
     with_transition_host do |host, paths|
       fixture = make_package(paths.fetch(:root), 'inventory-reader', empty_pi_state_root: host.instance_variable_get(:@state))

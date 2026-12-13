@@ -663,14 +663,29 @@ An incomplete receipt without its journal remains a refusal.
 
 ## Package changes with retained snajpagent sessions
 
+Delete verifies that the original managed owner has stopped, then moves
+the session’s tracking data and private selectors into removal recovery.
+A retry continues the same removal. The instance, its original package
+root and workspace-wide delivery claims remain available. The workspace
+refuses incompatible package switches and blocks unregistration if it
+cannot verify that removal is safe.
+
+The managed removal record binds Delete to the original tracking directory,
+the native receipt, and the private selectors before shutdown is issued.
+For archived tracking, Delete rechecks the completed archive drain and sealed
+journal. For active tracking, it uses the original closed and idle owner.
+Force permits dirty worktree removal under the ordinary rules. The native
+owner still needs to pass the same shutdown checks.
+
 The host checks each registered workspace before package selection and checks
-the selected workspace before unregistering it. Only a verified empty native
-inventory passes this check. Managed New preparations, accepted receipts,
-tracking, launch and input evidence, Stop intents, archive drain checkpoints
-and provider operations all remain protected after a process exits. An
-unverified inventory also holds the operation. Leave the recovery files and
-their original package available. The read does not restart a session or
-complete its recovery.
+the selected workspace before unregistering it. Verified absence permits the
+ordinary host checks. Forward recovery with retained sessions requires paired
+read mode, an unchanged maintenance setting, and matching inventory results
+from the selected and candidate packages under the exclusive transition lock.
+Each retained session needs its completed archive drain, the exact stopped
+journal, and its original app root with the qualified native executable.
+Unregistration separately verifies completed removal and stopped custody
+for every retained instance. These reads leave the recovery files available.
 
 A compatible host passes its held exclusive transition lock to the selected
 package. The selected package checks that lock and rescans the inventory.

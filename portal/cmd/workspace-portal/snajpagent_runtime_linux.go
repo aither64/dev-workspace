@@ -24,6 +24,9 @@ func handleSnajpagentRuntime(args []string) error {
 	if len(args) > 0 && args[0] == "archive-continue" {
 		return handleSnajpagentArchiveContinue(args[1:])
 	}
+	if len(args) > 0 && (args[0] == "delete-preflight" || args[0] == "delete-continue") {
+		return handleSnajpagentDelete(args[1:], args[0] == "delete-continue")
+	}
 	if len(args) > 0 && args[0] == "revive-continue" {
 		return handleSnajpagentManagedResume(args[1:])
 	}
@@ -46,5 +49,6 @@ func handleSnajpagentRuntime(args []string) error {
 	return supervisor.Run(ctx, supervisor.Launch{
 		LaunchRequest: args[2], InstanceID: args[4], RequestID: args[6], Digest: args[8], InstanceDirectory: args[10],
 		CredentialsDir: os.Getenv("CREDENTIALS_DIRECTORY"), InvocationID: os.Getenv("INVOCATION_ID"), AuthDirectory: auth,
+		Team: installedSnajpagentSupervisorTeam(ctx, args[10], auth),
 	})
 }

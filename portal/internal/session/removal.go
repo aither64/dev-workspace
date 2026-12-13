@@ -59,6 +59,17 @@ func CompletedRemovalForTarget(workspace, slug, configuredStateRoot, operationID
 	return len(removals) != 0 && err == nil, err
 }
 
+// CompletedRemovalAtTracking checks a schema-3 removal against the target
+// digest accepted before tracking moved. Ordinary markers retain their
+// operation-only completion rule.
+func CompletedRemovalAtTracking(workspace, slug, stateRoot, operationID string, notBefore time.Time, targetID string) (bool, error) {
+	if !validLifecycleJournalID(operationID) || !validLifecycleJournalID(targetID) {
+		return false, errors.New("invalid removal operation or target")
+	}
+	removals, err := completedRemovals(workspace, slug, stateRoot, operationID, notBefore, &completedRemovalTarget{trackingID: targetID})
+	return len(removals) == 1 && err == nil, err
+}
+
 // CompletedRemovalHistory identifies completed deletion operations without
 // ordering them by wall-clock time. Callers hold the session runtime lock.
 func CompletedRemovalHistory(workspace, slug, configuredStateRoot string) (string, error) {
@@ -399,7 +410,7 @@ func RequireNoPendingRemoval(workspace, slug, configuredStateRoot string) error 
 		if err != nil {
 			return err
 		}
-		if marker.Schema != 1 && marker.Schema != 2 || marker.Workspace != workspace || marker.Recovery != directory ||
+		if !validRemovalSchema(marker.Schema) || marker.Workspace != workspace || marker.Recovery != directory ||
 			!validLifecycleJournalID(marker.OperationID) || seenOperations[marker.OperationID] {
 			return ownerChanged
 		}
@@ -445,6 +456,7 @@ type completedRemoval struct {
 type completedRemovalTarget struct {
 	originalRoot string
 	targets      *CodexTargets
+	trackingID   string
 }
 
 func removalRecoveryCandidates(workspace, slug, configuredStateRoot string) ([]string, error) {
@@ -581,7 +593,7 @@ func completedRemovalCandidate(
 		return nil, err
 	}
 	var captured *CodexTargets
-	if target != nil && marker.OperationID == operationID {
+	if target != nil && target.trackingID == "" && marker.OperationID == operationID {
 		_, value, err := decodeLifecycleObject(data, removalRecoveryMaxBytes)
 		if err != nil {
 			return nil, err
@@ -595,12 +607,12 @@ func completedRemovalCandidate(
 		if !SameCodexTargets(target.targets, captured) {
 			return nil, errors.New("completed removal captured targets changed")
 		}
-		if marker.Schema != 1 && marker.Schema != 2 || marker.Slug != slug || marker.Workspace != workspace || marker.State != "removed" || marker.Phase != "removed" ||
+		if !validRemovalSchema(marker.Schema) || marker.Slug != slug || marker.Workspace != workspace || marker.State != "removed" || marker.Phase != "removed" ||
 			marker.Recovery != directory || marker.Tracking != "work" && marker.Tracking != "archive" {
 			return nil, errors.New("captured removal candidate is incomplete or changed")
 		}
 	}
-	if (marker.Schema != 1 && marker.Schema != 2) || marker.Slug != slug || marker.Workspace != workspace ||
+	if !validRemovalSchema(marker.Schema) || marker.Slug != slug || marker.Workspace != workspace ||
 		marker.State != "removed" || marker.Phase != "removed" ||
 		(marker.Tracking != "work" && marker.Tracking != "archive") ||
 		marker.Recovery != directory || !validLifecycleJournalID(marker.OperationID) ||
@@ -632,7 +644,18 @@ func completedRemovalCandidate(
 	if !trackingInfo.IsDir() || trackingInfo.Mode()&os.ModeSymlink != 0 {
 		return nil, errors.New("preserved removal tracking is unsafe")
 	}
-	if target != nil {
+	if marker.Schema == 3 {
+		trackingID := ""
+		if target != nil {
+			trackingID = target.trackingID
+		}
+		if target != nil && (target.originalRoot != "" || target.targets != nil) ||
+			verifyRemovedSnajpagentTracking(marker, data, trackingInfo, trackingID) != nil {
+			return nil, errors.New("invalid managed snajpagent removal proof")
+		}
+		return &completedRemoval{OperationID: marker.OperationID, RemovedAt: removedAt}, nil
+	}
+	if target != nil && target.trackingID == "" {
 		file, info, err := OpenRegularFile(directory, filepath.Join(marker.Tracking, ManifestName))
 		if err != nil {
 			return nil, fmt.Errorf("read captured removal original manifest: %w", err)
@@ -657,6 +680,101 @@ func completedRemovalCandidate(
 		}
 	}
 	return &completedRemoval{OperationID: marker.OperationID, RemovedAt: removedAt}, nil
+}
+
+func validRemovalSchema(schema int) bool {
+	return schema == 1 || schema == 2 || schema == 3
+}
+
+func verifyRemovedSnajpagentTracking(marker removalRecoveryMarker, data []byte, tracking os.FileInfo, trackingID string) error {
+	held := errors.New("invalid managed snajpagent removal proof")
+	fields, targets, err := decodeLifecycleObject(data, removalRecoveryMaxBytes)
+	if err != nil || targets != nil {
+		return held
+	}
+	var native struct {
+		Tracking struct {
+			Device   uint64 `json:"device"`
+			Inode    uint64 `json:"inode"`
+			Manifest string `json:"manifest_sha256"`
+		} `json:"snajpagent_tracking"`
+		Selectors map[string]string `json:"snajpagent_selectors"`
+		Archive   string            `json:"snajpagent_archive_operation"`
+		Record    struct {
+			Schema    int    `json:"schema"`
+			Phase     string `json:"phase"`
+			Operation string `json:"operation_id"`
+			Sample    struct {
+				ReceiptSHA string `json:"receipt_sha256"`
+				Target     struct {
+					Session struct{ Workspace, Slug, Incarnation string } `json:"session"`
+				} `json:"target"`
+			} `json:"sample"`
+		} `json:"snajpagent"`
+	}
+	if len(fields["pi"]) != 0 || json.Unmarshal(data, &native) != nil {
+		return held
+	}
+	operation := marker.OperationID
+	if marker.Tracking == "archive" {
+		if !validLifecycleJournalID(native.Archive) {
+			return held
+		}
+		operation = native.Archive
+	} else if native.Archive != "" {
+		return held
+	}
+	record, identity := native.Record, native.Record.Sample.Target.Session
+	stat, ok := tracking.Sys().(*syscall.Stat_t)
+	if !ok || stat.Dev != native.Tracking.Device || stat.Ino != native.Tracking.Inode ||
+		record.Schema != 1 || record.Phase != "drained" || record.Operation != operation ||
+		identity.Workspace != marker.Workspace || identity.Slug != marker.Slug ||
+		!validLifecycleJournalID(identity.Incarnation) || !validLifecycleJournalID(native.Tracking.Manifest) ||
+		!validLifecycleJournalID(record.Sample.ReceiptSHA) || record.Sample.ReceiptSHA != native.Selectors["creation"] {
+		return held
+	}
+	original := fmt.Sprintf("2\x00%s\x00%s\x00%s\x00%d\x00%d\x00snajpagent\x00%s\x00%s",
+		marker.Workspace, marker.Slug, marker.Tracking, stat.Dev, stat.Ino, identity.Incarnation, native.Archive)
+	digest := sha256.Sum256([]byte(original))
+	if trackingID != "" && hex.EncodeToString(digest[:]) != trackingID {
+		return held
+	}
+	verifyDigest := func(relative, expected string) error {
+		file, info, err := OpenRegularFile(marker.Recovery, relative)
+		if err != nil {
+			return err
+		}
+		defer file.Close()
+		if info.Size() > manifestMaxSize {
+			return held
+		}
+		sum := sha256.New()
+		if size, err := io.Copy(sum, io.LimitReader(file, manifestMaxSize+1)); err != nil || size != info.Size() ||
+			hex.EncodeToString(sum.Sum(nil)) != expected {
+			return held
+		}
+		return nil
+	}
+	for _, name := range []string{"binding", "creation", "continuation", "input"} {
+		if native.Selectors[name] == "" {
+			return held
+		}
+	}
+	if (native.Selectors["archive"] != "") != (native.Archive != "") ||
+		native.Selectors["mapping"] != "" && native.Selectors["preparation"] != "" {
+		return held
+	}
+	for name, digest := range native.Selectors {
+		switch name {
+		case "binding", "creation", "continuation", "input", "archive", "privacy", "stop", "mapping", "preparation":
+		default:
+			return held
+		}
+		if !validLifecycleJournalID(digest) || verifyDigest(filepath.Join("snajpagent-selectors", name+".json"), digest) != nil {
+			return held
+		}
+	}
+	return verifyDigest(filepath.Join(marker.Tracking, ManifestName), native.Tracking.Manifest)
 }
 
 func validatePrivateRemovalDirectory(info os.FileInfo) error {

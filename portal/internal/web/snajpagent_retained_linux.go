@@ -96,6 +96,23 @@ func OpenSnajpagentReadyLead(ctx context.Context, scope SnajpagentReceiptScope, 
 func openSnajpagentReadyLead(ctx context.Context, scope SnajpagentReceiptScope, expectedBinding session.BackendBinding,
 	admit SnajpagentReceiptAdmit, original bool,
 ) (sessionlaunch.LeadCustody, error) {
+	return openSnajpagentLeadCustody(ctx, scope, expectedBinding, admit, original, nil)
+}
+
+// OpenSnajpagentTeamLead joins the original receipt and initial input to an
+// independently admitted Team binding. Callers hold those guards through use.
+func OpenSnajpagentTeamLead(ctx context.Context, scope SnajpagentReceiptScope, binding session.BackendBinding,
+	admit SnajpagentReceiptAdmit, verify sessionlaunch.TeamBindingRead,
+) (sessionlaunch.LeadCustody, error) {
+	if verify == nil {
+		return sessionlaunch.LeadCustody{}, sessionlaunch.ErrHeld
+	}
+	return openSnajpagentLeadCustody(ctx, scope, binding, admit, false, verify)
+}
+
+func openSnajpagentLeadCustody(ctx context.Context, scope SnajpagentReceiptScope, expectedBinding session.BackendBinding,
+	admit SnajpagentReceiptAdmit, original bool, verifyTeam sessionlaunch.TeamBindingRead,
+) (sessionlaunch.LeadCustody, error) {
 	var zero sessionlaunch.LeadCustody
 	retained, err := openAdmittedSnajpagentReceipt(ctx, scope, admit)
 	if err != nil {
@@ -103,7 +120,7 @@ func openSnajpagentReadyLead(ctx context.Context, scope SnajpagentReceiptScope, 
 	}
 	defer retained.directory.Close()
 
-	if expectedBinding.Revision != 3 || expectedBinding.State != "ready" {
+	if expectedBinding.Revision < 3 || (verifyTeam == nil && expectedBinding.Revision != 3) || expectedBinding.State != "ready" {
 		return zero, sessionlaunch.ErrHeld
 	}
 	tracking, err := session.FindSnajpagentTracking(scope.Workspace, scope.Slug)
@@ -114,8 +131,16 @@ func openSnajpagentReadyLead(ctx context.Context, scope SnajpagentReceiptScope, 
 
 	controller := sessionlaunch.Controller{Bindings: session.BackendBindingStore{Root: scope.UserStateRoot, Workspace: scope.Workspace}}
 	open := controller.OpenLead
+	inputBinding := expectedBinding
 	if original {
 		open = controller.OpenOriginalLead
+	} else if verifyTeam != nil {
+		open = func(ctx context.Context, accepted sessionlaunch.CreationRef, current session.BackendBinding, admit sessionlaunch.ReadAdmission) (sessionlaunch.LeadCustody, error) {
+			return controller.OpenTeamLead(ctx, accepted, current, admit, func(ctx context.Context, original, full session.BackendBinding) error {
+				inputBinding = original
+				return verifyTeam(ctx, original, full)
+			})
+		}
 	}
 	custody, err := open(ctx, retained.facts.Creation, expectedBinding, func(ctx context.Context, _ sessionlaunch.CreationRef) error {
 		return recheckSnajpagentReceiptAdmission(ctx, scope, admit, retained.admission)
@@ -133,7 +158,7 @@ func openSnajpagentReadyLead(ctx context.Context, scope SnajpagentReceiptScope, 
 		return zero, sessionlaunch.ErrHeld
 	}
 
-	if !matchesSnajpagentLeadCommitment(custody, retained.receipt) {
+	if (verifyTeam != nil && worker.ManagedNewV1 == "") || !matchesSnajpagentLeadCommitment(custody, retained.receipt) {
 		return zero, sessionlaunch.ErrHeld
 	}
 
@@ -150,7 +175,7 @@ func openSnajpagentReadyLead(ctx context.Context, scope SnajpagentReceiptScope, 
 	}
 	defer file.Close()
 	issuance, err := decodeSnajpagentInitialInput(file)
-	progress := sessionlaunch.Progress{Phase: sessionlaunch.Ready, Binding: custody.Binding, Lead: custody.Owner, Input: custody.Input}
+	progress := sessionlaunch.Progress{Phase: sessionlaunch.Ready, Binding: inputBinding, Lead: custody.Owner, Input: custody.Input}
 	if err != nil || proveSnajpagentReadyInput(retained.receipt, progress, issuance) != nil {
 		return zero, sessionlaunch.ErrHeld
 	}
@@ -161,7 +186,8 @@ func openSnajpagentReadyLead(ctx context.Context, scope SnajpagentReceiptScope, 
 }
 
 func matchesSnajpagentLeadCommitment(custody sessionlaunch.LeadCustody, receipt snajpagentCreationReceipt) bool {
-	if custody.Spec.Worker.GoalPolicyV1 != receipt.Snajpagent.GoalPolicyV1 {
+	if custody.Spec.Worker.GoalPolicyV1 != receipt.Snajpagent.GoalPolicyV1 ||
+		custody.Spec.Worker.IRCControl != (receipt.Snajpagent.IRCControlVersion == 1) {
 		return false
 	}
 	commitment := custody.Spec.Worker.ManagedNewV1

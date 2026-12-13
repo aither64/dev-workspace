@@ -173,6 +173,43 @@ func waitFrontend(child *exec.Cmd, interrupts <-chan os.Signal) error {
 	}
 }
 
+// RunTerminal connects the independently admitted exact current Team owner
+// and hands its terminal to the same foreground client as the lead route.
+// The caller supplies and releases its complete admission after Start.
+func RunTerminal(ctx context.Context, dotdir, executable string, owner ownerlaunch.Owner, cgroup string,
+	check func(context.Context) error, release func() error, streams Stdio, interrupts <-chan os.Signal,
+) (result error) {
+	if check == nil || release == nil {
+		return ErrHeld
+	}
+	defer func() {
+		if release != nil {
+			result = errors.Join(result, release())
+		}
+	}()
+	ctx, cancel := context.WithTimeout(ctx, admissionTimeout)
+	defer cancel()
+	if err := check(ctx); err != nil {
+		return err
+	}
+	terminal, err := ownerlaunch.ConnectTerminal(ctx, dotdir, executable, owner, cgroup)
+	if err != nil {
+		return err
+	}
+	if err := check(ctx); err != nil {
+		terminal.Close()
+		return err
+	}
+	child, err := startFrontend(ctx, executable, terminal, streams)
+	if err != nil {
+		return err
+	}
+	closeErr := release()
+	release = nil
+	cancel()
+	return errors.Join(waitFrontend(child, interrupts), closeErr)
+}
+
 func startFrontend(ctx context.Context, executable string, terminal *net.UnixConn, streams Stdio) (*exec.Cmd, error) {
 	defer terminal.Close()
 	fd, err := terminal.File()

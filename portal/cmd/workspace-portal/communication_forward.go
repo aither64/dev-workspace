@@ -45,6 +45,8 @@ func forwardCommunication(ctx context.Context, workspace, stateRoot, authorityDi
 			return errors.New("communication source lead changed")
 		}
 		scope, generation = portalweb.PiConversationScope(lead), authority.Generation
+	} else if caller.Snajpagent != nil {
+		scope = portalweb.PiConversationScope(caller.Conversation())
 	} else {
 		scope = caller.Codex.Incarnation
 	}

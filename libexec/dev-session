@@ -1066,6 +1066,7 @@ module DevSession
       unless record['schema'].eql?(1) && record['phase'] == 'input-proved' && spec.is_a?(Hash) &&
              spec.values_at('receipt_id', 'lead_incarnation', 'initial_operation_id') == [id, identity['leadIncarnation'], input['operationId']] &&
              spec.dig('worker', 'id') == identity['workerRequestId'] && spec.dig('worker', 'config_digest') == identity['configDigest'] &&
+             spec.dig('worker', 'irc_control') == (identity['ircControlVersion'].eql?(1) ? true : nil) &&
              spec.dig('descriptor', 'instance_id') == identity['hostInstanceId'] && spec.dig('descriptor', 'request_id') == identity['hostRequestId'] &&
              spec.dig('descriptor', 'workspace') == workspace && spec.dig('descriptor', 'slug') == slug &&
              spec.dig('descriptor', 'session_incarnation') == identity['sessionIncarnation'] &&
@@ -1794,13 +1795,14 @@ module DevSession
       goal_snapshot&.close!
     end
 
-    def attach(input, as_is:, ordinary_admission: nil)
+    def attach(input, as_is:, ordinary_admission: nil, member: nil)
       slug = lookup_slug(input, as_is:)
       if (incarnation = managed_attach_incarnation(slug))
         raise Error, 'managed snajpagent attach requires the installed command' unless block_given?
 
         return yield slug, incarnation
       end
+      raise Error, 'This session has no managed Team terminal.' if member
       ordinary_admission&.call
       session = with_slug_lock(slug) do
         raise Error, 'session backend changed during attach; rerun it' if managed_attach_incarnation(slug)
@@ -1843,8 +1845,8 @@ module DevSession
 
       incarnation = binding&.fetch('session_incarnation')
       lead = binding&.fetch('conversations')
-      unless native_binding && binding.values_at('revision', 'state') == [3, 'ready'] &&
-             lead.length == 1 && lead.first.values_at('address', 'state') == %w[lead ready] &&
+      unless native_binding && binding['revision'] >= 3 && binding['state'] == 'ready' &&
+             lead.first.values_at('address', 'state') == %w[lead ready] &&
              work&.fetch('schema') == 8 && work.dig('backend', 'session_incarnation') == incarnation &&
              work.dig('creation', 'state') == 'ready' && !work.key?('forked_from') &&
              !work.key?('finalized_at') && !work.key?('archive_operation_id') && !archived &&
@@ -2604,7 +2606,8 @@ module DevSession
         # belongs to its unchanged selected helper and must be proved there.
         tracking = File.join(removal.fetch('recovery'), removal.fetch('tracking'), PORTAL_MANIFEST)
       end
-      manifest = load_portal_manifest(tracking, required: true, expected_slug: slug)
+      manifest = load_portal_manifest(tracking, required: true, expected_slug: slug,
+                                     passive_snajpagent: snajpagent_removal_selected?(slug))
       if removal && manifest.fetch('backend', {}).slice('kind', 'contract', 'session_incarnation') !=
          {'kind' => 'pi', 'contract' => removal.dig('pi', 'binding', 'backend_contract'),
           'session_incarnation' => removal.dig('pi', 'binding', 'session_incarnation')}
@@ -2643,8 +2646,8 @@ module DevSession
 	  end
 	  return invoke_team_command(slug, action:, archive_preparation_input:, preset:, role:, address:, access:, from:, to:, message:, message_id:, model:, effort:, source_slug:, source_root_thread:) if lifecycle
 	  return invoke_team_command(slug, action:, archive_preparation_input:, preset:, role:, address:, access:, from:, to:, message:, message_id:, model:, effort:, source_slug:, source_root_thread:) if action == 'list'
-	  current = load_portal_manifest(portal_file(slug), required: true, expected_slug: slug)
-	  if current.dig('backend', 'kind') == 'pi'
+	  current = load_portal_manifest(portal_file(slug), required: true, expected_slug: slug, passive_snajpagent: true)
+	  if %w[pi snajpagent].include?(current.dig('backend', 'kind'))
 		return invoke_team_command(slug, action:, archive_preparation_input:, preset:, role:, address:, access:, from:, to:, message:, message_id:, model:, effort:, source_slug:, source_root_thread:)
 	  end
 
@@ -2689,11 +2692,14 @@ module DevSession
 
 	def invoke_team_command(slug, action:, archive_preparation_input: nil, preset:, role:, address:, access: nil, from:, to:, message:, message_id: nil, model:, effort:, source_slug:, source_root_thread:)
       tracking = path_exists?(work_dir(slug)) ? portal_file(slug) : File.join(archive_dir(slug), PORTAL_MANIFEST)
-      manifest = load_portal_manifest(tracking, required: true, expected_slug: slug)
-      if manifest.dig('backend', 'kind') == 'pi'
-        raise Error, 'unsupported team operation' unless %w[list assign add remove].include?(action)
+      manifest = load_portal_manifest(tracking, required: true, expected_slug: slug, passive_snajpagent: true)
+      kind = manifest.dig('backend', 'kind')
+      if %w[pi snajpagent].include?(kind)
+        allowed = kind == 'pi' ? %w[list assign add remove] : %w[list assign add irc-enable irc-disable]
+        raise Error, 'unsupported team operation' unless allowed.include?(action)
+        raise Error, 'Team controls require the operator' if kind == 'snajpagent' && @env[ENV_MEMBER_ADDRESS].to_s != ''
         unsupported = [preset, access, source_slug, source_root_thread]
-        unsupported << address unless action == 'remove'
+        unsupported << address unless %w[remove irc-enable irc-disable].include?(action)
         unsupported += [role, model, effort] unless action == 'add'
         if unsupported.any? { |value| !value.nil? }
           raise Error, 'unsupported team operation'
@@ -2710,6 +2716,10 @@ module DevSession
           command.concat(['--to', to.to_s, '--message-id', message_id.to_s, '--input-file', '/dev/stdin'])
         end
         command.concat(['--address', address.to_s]) if action == 'remove'
+        if %w[irc-enable irc-disable].include?(action)
+          command.concat(['--address', address.to_s, '--message-id', message_id.to_s])
+          command << '--confirm-irc' if action == 'irc-enable'
+        end
         if action == 'add'
           command.concat(['--role', role.to_s, '--message-id', message_id.to_s])
           command.concat(['--model', model, '--effort', effort]) if model && effort
@@ -3456,9 +3466,17 @@ module DevSession
     end
     private :pi_delete_recovery_context!
 
-    def delete(input, as_is:, force:, operation_id: nil)
+    def delete_confirmation_target(slug)
+      [portal_file(slug), File.join(archive_dir(slug), PORTAL_MANIFEST)].each do |path|
+        manifest = load_portal_manifest(path, required: false, expected_slug: slug, passive_snajpagent: true)
+        return lifecycle_access_target(slug, managed_delete: true) if manifest && manifest['schema'] == 8
+      end
+      nil
+    end
+
+    def delete(input, as_is:, force:, operation_id: nil, confirmed_target: nil)
       slug = lookup_slug(input, as_is:)
-      with_lifecycle_access(slug, 'delete', operation_id:, wait: !@env.key?('DEV_SESSION_PI_DELETE_RECOVERY')) do
+      with_lifecycle_access(slug, 'delete', operation_id:, confirmed_target:, wait: !@env.key?('DEV_SESSION_PI_DELETE_RECOVERY')) do
         operation_id ||= @lifecycle_access[:operation_id]
         delete_with_access(slug, as_is: true, force:, operation_id:)
       end
@@ -3481,7 +3499,11 @@ module DevSession
           if pi_delete_recovery_context!(slug, operation_id, force)
             pi_lifecycle_command(slug, 'check', load_removal_journal(slug).fetch('pi'))
           end
-          select_tmux_for_slug!(slug)
+          managed_removal = snajpagent_removal_selected?(slug)
+          if managed_removal && complete_synced_snajpagent_removal!(slug, operation_id, force)
+            next
+          end
+          select_tmux_for_slug!(slug) unless managed_removal
           deletion_context = failed_creation_start_context(slug)
           reject_conflicting_lifecycle_journal!(slug, operation: 'delete', deletion_context:)
           unless path_exists?(lifecycle_journal_file(slug, 'delete'))
@@ -3489,22 +3511,28 @@ module DevSession
             validate_removal_recovery_location!(slug, tracking)
           end
           coordination_store.require_lifecycle_idle!(workspace, slug)
-          coordination_store.require_lifecycle_capacity!(workspace, slug, 'delete') unless load_removal_journal(slug)
+          existing_removal = load_removal_journal(slug)
+          existing_removal ||= pending_removal_metadata(slug) if managed_removal
+          coordination_store.require_lifecycle_capacity!(workspace, slug, 'delete') unless existing_removal
           session = cleanup_session(slug)
           publish_failed_creation_delete_authority!(slug, session, deletion_context) if deletion_context
-          ensure_retirement_identity!(slug, session)
+          ensure_retirement_identity!(slug, session) unless managed_removal
           sync_monitor_lifecycle!(slug, 'require-idle')
-          removal = prepare_removal!(slug, force:, operation_id:,
-            codex_targets: lifecycle_codex_targets!(slug, 'delete', lifecycle_codex_records(slug, 'delete')))
+          if managed_removal && @lifecycle_access.dig(:receipt, 'options', 'codex_targets')
+            raise Error, 'managed snajpagent deletion cannot use a Codex target'
+          end
+          codex_targets = lifecycle_codex_targets!(slug, 'delete', lifecycle_codex_records(slug, 'delete')) unless managed_removal
+          removal = prepare_removal!(slug, force:, operation_id:, codex_targets:)
           @service_removal = removal
           saved_services = File.join(removal.fetch('recovery'), 'services-marker.json')
           preserve_removed_services!(slug, removal) if path_exists?(saved_services)
-          retry_root = load_portal_manifest(portal_file(slug), required: false)&.dig('codex', 'thread_id')
+          retry_root = load_portal_manifest(portal_file(slug), required: false)&.dig('codex', 'thread_id') unless managed_removal
           recovery_state!(slug, retry_root, 'cancel-retries') if retry_root
           coordination_store.bind_lifecycle(workspace, slug, 'delete', removal.fetch('operation_id'))
           expire_communication!(slug)
           sync_monitor_lifecycle!(slug, 'revoke')
           plan = prepare_cleanup(slug, force:)
+          drained_here = false
           if removal_phase_before?(removal, 'validated')
             validate_removal_tracking!(slug)
             validate_removed_tracking_commit!(slug, removal)
@@ -3514,24 +3542,31 @@ module DevSession
             advance_removal!(slug, removal, 'validated')
           end
           if removal_phase_before?(removal, 'thread_retiring')
-            prepare_team_delete!(slug, removal, check_only: true)
-            quiesced = quiesce_native_client!(slug, plan.session) unless removal['pi']
+            prepare_team_delete!(slug, removal, check_only: true) unless managed_removal
+            quiesced = quiesce_native_client!(slug, plan.session) unless removal['pi'] || managed_removal
             advance_removal!(slug, removal, 'thread_retiring')
           end
           transfer_failed_creation_start!(slug, removal, deletion_context) if deletion_context
           if removal_phase_before?(removal, 'thread_retired')
             sync_monitor_lifecycle!(slug, 'archive')
-            prepare_team_delete!(slug, removal, check_only: false)
-            sync_team_lifecycle!(slug, removal.fetch('force') ? 'retire' : 'archive')
-            if removal['pi']
+            unless managed_removal
+              prepare_team_delete!(slug, removal, check_only: false)
+              sync_team_lifecycle!(slug, removal.fetch('force') ? 'retire' : 'archive')
+            end
+            if managed_removal
+              snajpagent_removal_drain!(slug, removal)
+              drained_here = true
+            elsif removal['pi']
               pi_lifecycle_retire!(slug, removal, operation: 'delete')
             else
               retire_portal_thread!(slug, force: removal.fetch('force'))
             end
-            retained_root = load_portal_manifest(portal_file(slug), required: false)&.dig('codex', 'thread_id')
+            retained_root = load_portal_manifest(portal_file(slug), required: false)&.dig('codex', 'thread_id') unless managed_removal
             recovery_state!(slug, retained_root, 'delete') if retained_root
             advance_removal!(slug, removal, 'thread_retired')
           end
+          snajpagent_confirm_removal_drain!(slug, removal) if managed_removal && !drained_here &&
+            removal_phase_before?(removal, 'worktrees_removed')
           service_cleanup_guard!(slug, journal: removal, operation: 'delete')
           seal_removal_worktrees!(slug, removal)
           if removal_phase_before?(removal, 'clusters_released')
@@ -3544,7 +3579,12 @@ module DevSession
             advance_removal!(slug, removal, 'worktrees_removed')
           end
           if removal_phase_before?(removal, 'runtime_retired')
-            retire_session_runtime!(slug, plan.session)
+            if managed_removal
+              recheck_snajpagent_removal_tracking!(slug, removal, validate_removal_tracking!(slug))
+              snajpagent_removal_selectors!(slug, removal)
+            else
+              retire_session_runtime!(slug, plan.session)
+            end
             advance_removal!(slug, removal, 'runtime_retired')
           end
           if removal_phase_before?(removal, 'tracking_preserved')
@@ -3558,8 +3598,7 @@ module DevSession
           remove_session_uploads!(slug, removal)
           preserve_removed_services!(slug, removal)
           finalize_removal!(slug, removal)
-          @out.puts "deleted session: #{slug}"
-          @out.puts "recovery: #{removal.fetch('recovery')}"
+          announce_completed_removal(slug, removal)
         rescue StandardError
           if quiesced && removal && removal_phase_before?(removal, 'thread_retiring') &&
              @tmux.session_by_id(quiesced.id)
@@ -5716,7 +5755,9 @@ module DevSession
              managed['operationId'].match?(/\A[0-9a-f]{32}\z/) &&
              managed['workspaceName'].is_a?(String) && managed['workspaceName'].match?(/\A[a-z0-9][a-z0-9-]{0,62}\z/) &&
              %w[package hostStateRoot].all? { |key| managed[key].is_a?(String) && managed[key].start_with?('/') && File.expand_path(managed[key]) == managed[key] && managed[key] != '/' && !managed[key].match?(/[\r\n]/) } &&
-             identity.is_a?(Hash) && identity.keys.sort == %w[backendContract configDigest hostInstanceId hostRequestId leadIncarnation sessionIncarnation workerRequestId] &&
+             identity.is_a?(Hash) &&
+             (identity.keys - ['ircControlVersion']).sort == %w[backendContract configDigest hostInstanceId hostRequestId leadIncarnation sessionIncarnation workerRequestId] &&
+             (!identity.key?('ircControlVersion') || (identity['ircControlVersion'].eql?(1) && managed['profile'] == 'codex-lb')) &&
              identity['backendContract'].eql?(1) &&
              identity.values_at('configDigest', 'leadIncarnation', 'sessionIncarnation').all? { |value| WorkspaceSessionBackends.hex?(value) } &&
              identity.values_at('hostInstanceId', 'hostRequestId', 'workerRequestId').all? { |value| value.is_a?(String) && value.match?(uuid) } &&
@@ -5982,7 +6023,7 @@ module DevSession
         next unless name.include?("-#{slug}-")
         directory = File.join(root, name)
         metadata = JSON.parse(read_bounded_file(File.join(directory, 'recovery.json'), 'removal recovery marker', max_size: AUTHORITY_MAX_SIZE), object_class: StrictJSONHash)
-        next unless metadata.is_a?(Hash) && [1, 2].include?(metadata['schema']) && metadata['workspace'] == workspace &&
+        next unless metadata.is_a?(Hash) && [1, 2, 3].include?(metadata['schema']) && metadata['workspace'] == workspace &&
                     metadata['slug'] == slug && metadata['state'] == 'removed' &&
                     metadata['phase'] == 'removed' && metadata['recovery'] == directory &&
                     metadata['operation_id'].is_a?(String) && metadata['operation_id'].match?(/\A[0-9a-f]{64}\z/) &&
@@ -5994,6 +6035,7 @@ module DevSession
         unless File.directory?(tracking) && !File.symlink?(tracking)
           raise Error, 'completed deletion has no preserved session tracking'
         end
+        verify_completed_snajpagent_removal!(slug, metadata) if metadata['schema'] == 3
         metadata.fetch('operation_id')
       end
       Digest::SHA256.hexdigest((operations.uniq - [excluding_operation]).sort.join("\n"))
@@ -7805,7 +7847,7 @@ module DevSession
         raise Error, "invalid worktree inventory for deletion: #{slug}"
       end
 
-      snapshot_registered_removal_heads(slug, plan, inventory)
+      snapshot_registered_removal_heads(slug, plan, inventory) unless removal['snajpagent']
       candidate = removal.merge('worktrees' => inventory, 'worktrees_sealed' => false)
       if JSON.generate(candidate).bytesize + 1 > AUTHORITY_MAX_SIZE
         raise Error, "worktree inventory is too large for deletion recovery: #{slug}"
@@ -7839,7 +7881,9 @@ module DevSession
       end
       removal['worktrees'] = refreshed
       removal['worktrees_sealed'] = true
-      snapshot_registered_removal_heads(slug, plan, refreshed)
+      # The managed target keeps the original manifest bytes. The removal
+      # inventory already stores each exact final worktree head.
+      snapshot_registered_removal_heads(slug, plan, refreshed) unless removal['snajpagent']
       write_removal_metadata!(removal.fetch('recovery'), removal)
       write_removal_journal!(slug, removal)
     end
@@ -8000,7 +8044,7 @@ module DevSession
     end
 
     def cleanup_session(slug)
-      return nil if pi_lifecycle_selected?(slug)
+      return nil if snajpagent_removal_selected?(slug) || pi_lifecycle_selected?(slug)
       named = @tmux.session(slug)
       return named unless @selected_authority
 
@@ -8474,6 +8518,15 @@ module DevSession
         if operation_id && existing.fetch('operation_id') != operation_id
           raise Error, "session deletion operation changed: #{slug}"
         end
+        if journal_present && existing['schema'] == 3
+          saved = read_private_json_object(File.join(existing.fetch('recovery'), 'recovery.json'),
+                                           'removal recovery owner', max_size: AUTHORITY_MAX_SIZE, mode: 0o600)
+          if REMOVAL_PHASES.index(saved['phase']) == REMOVAL_PHASES.index(existing.fetch('phase')) + 1
+            validate_removal_record!(slug, saved, File.join(existing.fetch('recovery'), 'recovery.json'))
+            existing = saved
+            write_removal_journal!(slug, existing)
+          end
+        end
         if !existing.fetch('force') && force
           existing['force'] = true
           write_removal_metadata!(existing.fetch('recovery'), existing)
@@ -8492,11 +8545,17 @@ module DevSession
       root = removal_recovery_root
       # Capture before allocating an unsealed removal candidate: Pi's original
       # creation proof includes the strict completed-removal history reader.
-      pi_capture = pi_lifecycle_capture!(slug, force_delete: force) if pi_lifecycle_selected?(slug)
+      operation_id ||= SecureRandom.hex(32)
+      if snajpagent_removal_selected?(slug)
+        native_capture = snajpagent_capture_removal!(slug, tracking, operation_id)
+      elsif pi_lifecycle_selected?(slug)
+        pi_capture = pi_lifecycle_capture!(slug, force_delete: force)
+      end
 
       stamp = Time.now.utc.strftime('%Y%m%dT%H%M%S.%6NZ')
       destination = File.join(root, "#{stamp}-#{slug}-#{$$}")
       FileUtils.mkdir(destination, mode: 0o700)
+      fsync_directory(root) if native_capture
       sources = [tracking]
       journal = creation_journal_file(slug)
       if path_exists?(journal)
@@ -8513,7 +8572,7 @@ module DevSession
         'slug' => slug,
         'workspace' => workspace,
         'created_at' => Time.now.utc.iso8601(6),
-        'operation_id' => operation_id || SecureRandom.hex(32),
+        'operation_id' => operation_id,
         'state' => 'prepared',
         'phase' => 'prepared',
         'force' => force,
@@ -8524,6 +8583,7 @@ module DevSession
         removal['schema'] = 2
         removal['pi'] = pi_capture
       end
+      removal.merge!(native_capture) if native_capture
       removal['codex_targets'] = WorkspaceCodexTargets.copy(codex_targets) unless codex_targets.nil?
       validate_codex_targets_record!(removal, 'delete')
       write_removal_metadata!(destination, removal)
@@ -8565,8 +8625,14 @@ module DevSession
         required << 'pi'; allowed << 'pi'
         pi_lifecycle_validate!(data['pi'], slug)
       end
+      if data['schema'] == 3
+        native_fields = %w[snajpagent snajpagent_selectors snajpagent_tracking]
+        required.concat(native_fields)
+        allowed.concat(native_fields + %w[snajpagent_archive_operation])
+        validate_snajpagent_removal!(slug, data)
+      end
       unless data.is_a?(Hash) && (required - data.keys).empty? && (data.keys - allowed).empty? &&
-             [1, 2].include?(data['schema']) && data['slug'] == slug && data['workspace'] == workspace &&
+             [1, 2, 3].include?(data['schema']) && data['slug'] == slug && data['workspace'] == workspace &&
              data['operation_id'].is_a?(String) && data['operation_id'].match?(/\A[0-9a-f]{64}\z/) &&
              REMOVAL_PHASES.include?(data['phase']) && [true, false].include?(data['force']) &&
              %w[work archive].include?(data['tracking']) && data['recovery'].is_a?(String) &&
@@ -8585,7 +8651,10 @@ module DevSession
         metadata = read_private_json_object(metadata_path, 'removal recovery owner', max_size: AUTHORITY_MAX_SIZE, mode: 0o600)
         validate_codex_targets_record!(metadata, 'delete')
         unless data.values_at('workspace', 'slug', 'operation_id', 'tracking', 'recovery') == metadata.values_at('workspace', 'slug', 'operation_id', 'tracking', 'recovery') &&
-            data.key?('codex_targets') == metadata.key?('codex_targets') && data['codex_targets'] == metadata['codex_targets']
+            data.key?('codex_targets') == metadata.key?('codex_targets') && data['codex_targets'] == metadata['codex_targets'] &&
+            data.slice('snajpagent_selectors', 'snajpagent_tracking', 'snajpagent_archive_operation') ==
+              metadata.slice('snajpagent_selectors', 'snajpagent_tracking', 'snajpagent_archive_operation') &&
+            data.dig('snajpagent', 'sample') == metadata.dig('snajpagent', 'sample')
           raise Error, 'removal journal and recovery targets disagree'
         end
       end
@@ -8593,7 +8662,7 @@ module DevSession
 
     # Metadata precedes the outer journal. A retry reuses that exact accepted
     # owner rather than allocating another candidate or resolving targets again.
-    def pending_removal_metadata(slug)
+    def pending_removal_metadata(slug, completed_operation: nil)
       root = removal_recovery_root_path
       return nil unless path_exists?(root)
       stat = File.lstat(root)
@@ -8624,8 +8693,13 @@ module DevSession
           required = %w[schema slug workspace created_at operation_id state phase force tracking recovery removed_at]
           required << 'pi' if record['schema'] == 2
           optional = %w[git_tracked worktrees worktrees_sealed codex_targets]
+          if record['schema'] == 3
+            required.concat(%w[snajpagent snajpagent_selectors snajpagent_tracking])
+            optional << 'snajpagent_archive_operation'
+            verify_completed_snajpagent_removal!(owner, record)
+          end
           unless stamp && !File.symlink?(path) && (required - record.keys).empty? && (record.keys - required - optional).empty? &&
-                 record['schema'].is_a?(Integer) && [1, 2].include?(record['schema']) &&
+                 record['schema'].is_a?(Integer) && [1, 2, 3].include?(record['schema']) &&
                  record.values_at('state', 'phase') == %w[removed removed] && [true, false].include?(record['force']) &&
                  %w[work archive].include?(record['tracking']) &&
                  %w[git_tracked worktrees_sealed].all? { |key| !record.key?(key) || [true, false].include?(record[key]) } &&
@@ -8656,7 +8730,12 @@ module DevSession
           end
           next
         end
-        next if record['state'] == 'removed' && record['phase'] == 'removed'
+        if record['state'] == 'removed' && record['phase'] == 'removed'
+          verify_completed_snajpagent_removal!(slug, record) if record['schema'] == 3
+          next record if record['schema'] == 3 && operation_id == completed_operation
+          next
+        end
+        next if completed_operation
         validate_removal_record!(slug, record, path)
         record
       end
@@ -8746,6 +8825,11 @@ module DevSession
       destination = removal.fetch('recovery')
       tracking_target = File.join(destination, removal.fetch('tracking'))
       if path_exists?(tracking_target) && removal_phase_before?(removal, 'tracking_preserved')
+        if removal['snajpagent']
+          recheck_snajpagent_removal_tracking!(slug, removal, tracking_target)
+          fsync_directory(File.dirname(File.join(workspace, removal_tracking_path(slug, removal))))
+          fsync_directory(destination)
+        end
         removal['phase'] = 'tracking_preserved'
         write_removal_journal!(slug, removal)
       end
@@ -8803,6 +8887,7 @@ module DevSession
       unless tracking == (kind == 'work' ? work_dir(slug) : archive_dir(slug))
         raise Error, "session tracking kind changed during removal: #{slug}"
       end
+      recheck_snajpagent_removal_tracking!(slug, removal, tracking) if removal['snajpagent']
       move_to_removal_recovery!(tracking, recovery, kind) unless path_exists?(File.join(recovery, kind))
     end
 
@@ -8926,7 +9011,7 @@ module DevSession
                   WorkspaceSessionBackends.pi_upload_threads(capture)
                 else
                   tracking = File.join(removal.fetch('recovery'), removal.fetch('tracking'), PORTAL_MANIFEST)
-                  manifest = load_portal_manifest(tracking, required: false, expected_slug: slug)
+                  manifest = load_portal_manifest(tracking, required: false, expected_slug: slug, passive_snajpagent: !!removal['snajpagent'])
                   [manifest&.dig('codex', 'thread_id').to_s]
                 end
       threads.each do |thread_id|
@@ -8941,13 +9026,49 @@ module DevSession
     def finalize_removal!(slug, removal)
       removal['phase'] = 'removed'
       removal['state'] = 'removed'
-      removal['removed_at'] = Time.now.utc.iso8601(6)
+      removal['removed_at'] ||= Time.now.utc.iso8601(6)
+      verify_completed_snajpagent_removal!(slug, removal) if removal['schema'] == 3
       write_removal_metadata!(removal.fetch('recovery'), removal)
       discard_tracking_sync!(slug)
       coordination_store.lifecycle_completed(workspace, slug, 'delete', operation_id: removal.fetch('operation_id'))
       path = lifecycle_journal_file(slug, 'delete')
       File.unlink(path) if path_exists?(path)
       fsync_directory(File.dirname(path))
+    end
+
+    def announce_completed_removal(slug, removal)
+      @out.puts "deleted session: #{slug}"
+      @out.puts "recovery: #{removal.fetch('recovery')}"
+    end
+
+    def complete_synced_snajpagent_removal!(slug, operation_id, force)
+      journal = load_removal_journal(slug)
+      if !journal && operation_id
+        saved = pending_removal_metadata(slug, completed_operation: operation_id)
+        return false unless saved
+        unless force == saved['force'] && valid_rfc3339_timestamp?(saved['removed_at']) &&
+               !path_exists?(work_dir(slug)) && !path_exists?(archive_dir(slug)) && !path_exists?(worktrees_dir(slug))
+          raise Error, 'managed snajpagent deletion completion changed'
+        end
+        announce_completed_removal(slug, saved)
+        return true
+      end
+      return false unless journal && journal['schema'] == 3 && !removal_phase_before?(journal, 'tracking_committed')
+
+      recovery = journal.fetch('recovery')
+      saved = read_private_json_object(File.join(recovery, 'recovery.json'), 'removal recovery owner',
+                                       max_size: AUTHORITY_MAX_SIZE, mode: 0o600)
+      return false unless saved['phase'] == 'removed' && saved['state'] == 'removed'
+      unless (!operation_id || operation_id == saved['operation_id']) && force == saved['force'] &&
+             valid_rfc3339_timestamp?(saved['removed_at']) &&
+             saved.reject { |key, _| %w[phase state removed_at].include?(key) } ==
+               journal.reject { |key, _| %w[phase state removed_at].include?(key) } &&
+             !path_exists?(work_dir(slug)) && !path_exists?(archive_dir(slug)) && !path_exists?(worktrees_dir(slug))
+        raise Error, 'managed snajpagent deletion completion changed'
+      end
+      finalize_removal!(slug, saved)
+      announce_completed_removal(slug, saved)
+      true
     end
 
     def validate_development_cluster_helpers!
@@ -9598,8 +9719,209 @@ module DevSession
       snajpagent_archive_command('archive-preflight', slug, operation_id)
     end
 
-    def snajpagent_archive_command(action, slug, operation_id, revive_operation_id: nil)
-      unless %w[archive-preflight archive-continue revive-continue].include?(action)
+    def snajpagent_removal_selected?(slug)
+      return false unless @lifecycle_access&.values_at(:slug, :operation) == [slug, 'delete']
+
+      pending = load_removal_journal(slug)
+      return pending['schema'] == 3 if pending
+
+      binding = WorkspaceSessionBackends.retained_binding(@workspace_state_root, workspace, slug)
+      return true if binding && binding['backend'] == 'snajpagent'
+
+      native = [portal_file(slug), File.join(archive_dir(slug), PORTAL_MANIFEST)].any? do |path|
+        manifest = load_portal_manifest(path, required: false, expected_slug: slug, passive_snajpagent: true)
+        manifest && manifest['schema'] == 8
+      end
+      return true if native
+      return false if path_exists?(work_dir(slug)) || path_exists?(archive_dir(slug))
+
+      operation_id = @lifecycle_access[:operation_id]
+      return false unless operation_id
+
+      pending_removal_metadata(slug, completed_operation: operation_id) != nil
+    rescue WorkspaceSessionBackends::Error => e
+      raise Error, e.message
+    end
+
+    def snajpagent_capture_removal!(slug, tracking, operation_id)
+      manifest = load_portal_manifest(File.join(tracking, PORTAL_MANIFEST), required: true,
+                                     expected_slug: slug, passive_snajpagent: true)
+      origin = manifest['archive_operation_id']
+      unless manifest['schema'] == 8 && manifest.dig('creation', 'state') == 'ready' &&
+             (tracking == archive_dir(slug)) == !origin.nil? &&
+             @authority_dir && !path_exists?(creation_journal_file(slug)) && !path_exists?(direct_team_state_path(slug)) &&
+             !path_exists?(authority_file(slug))
+        raise Error, 'managed snajpagent deletion has no exclusive original owner'
+      end
+      sample = snajpagent_archive_command('delete-preflight', slug, operation_id, archived_from: origin)
+      receipt_id = sample.dig('sample', 'receipt_id')
+      receipt_digest = sample.dig('sample', 'receipt_sha256')
+      receipt_path, = WorkspaceSessionBackends.creation_paths(@workspace_state_root, workspace, slug)
+      receipt = WorkspaceSessionBackends.read!(receipt_path, maximum: 12 * MAX_MESSAGE_BYTES + 16_384)
+      unless receipt['receiptId'] == receipt_id && Digest::SHA256.file(receipt_path).hexdigest == receipt_digest &&
+             sample.dig('sample', 'target', 'session', 'Incarnation') == manifest.dig('backend', 'session_incarnation')
+        raise Error, 'managed snajpagent deletion target changed'
+      end
+      preparation = receipt.dig('request', 'preparationId')
+      stat = File.lstat(tracking)
+      capture = {
+        'schema' => 3, 'snajpagent' => sample,
+        'snajpagent_tracking' => {'device' => stat.dev, 'inode' => stat.ino,
+                                 'manifest_sha256' => Digest::SHA256.file(File.join(tracking, PORTAL_MANIFEST)).hexdigest}
+      }
+      capture['snajpagent_archive_operation'] = origin if origin
+      capture['snajpagent_tracking']['preparation'] = preparation if preparation
+      paths = snajpagent_removal_paths(slug, capture)
+      required = %w[binding creation continuation input]
+      required << 'archive' if origin
+      capture['snajpagent_selectors'] = paths.filter_map do |name, path|
+        if path_exists?(path)
+          [name, snajpagent_removal_file_digest(path)]
+        elsif required.include?(name)
+          raise Error, 'managed snajpagent deletion is missing original custody'
+        end
+      end.to_h
+      validate_snajpagent_removal!(slug, capture.merge('tracking' => tracking == archive_dir(slug) ? 'archive' : 'work',
+                                                       'operation_id' => operation_id, 'phase' => 'prepared'))
+      capture
+    end
+
+    def snajpagent_removal_paths(slug, removal)
+      sample = removal.fetch('snajpagent').fetch('sample')
+      receipt_id, lead = sample.values_at('receipt_id', 'lead_incarnation')
+      incarnation = sample.dig('target', 'session', 'Incarnation')
+      origin = removal['snajpagent_archive_operation']
+      preparation = removal.fetch('snajpagent_tracking')['preparation']
+      unless [receipt_id, lead, incarnation, origin].compact.all? { |id| id.is_a?(String) && id.match?(/\A[0-9a-f]{64}\z/) } &&
+             receipt_id && lead && incarnation && (!preparation || preparation.is_a?(String) &&
+             preparation.match?(/\A[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/))
+        raise Error, 'managed snajpagent deletion has invalid selector identities'
+      end
+      key = "#{File.basename(workspace)}-#{Digest::SHA256.hexdigest(workspace)[0, 16]}"
+      portal = File.join(@workspace_state_root, 'portal', key)
+      paths = {
+        'binding' => File.join(WorkspaceSessionBackends.binding_directory(@workspace_state_root, workspace), "#{slug}.json"),
+        'creation' => File.join(portal, 'creations', "#{slug}.json"),
+        'continuation' => File.join(@workspace_state_root, 'snajpagent', key, 'creation', "#{slug}.json"),
+        'input' => File.join(portal, 'creations', "#{slug}.#{receipt_id}.initial-input.json"),
+        'privacy' => sensitivity_file(slug),
+        'stop' => File.join(@workspace_state_root, 'snajpagent-stop', key, slug, Digest::SHA256.hexdigest("#{incarnation}/#{lead}") + '.json')
+      }
+      paths['archive'] = File.join(@workspace_state_root, 'archived-worktrees', key, slug, origin, 'lifecycle.json') if origin
+      if preparation
+        paths['preparation'] = File.join(portal, 'session-preparations', "#{preparation}.json")
+        paths['mapping'] = File.join(portal, 'session-preparation-mappings', "#{preparation}.json")
+      end
+      paths
+    end
+
+    def validate_snajpagent_removal!(slug, removal)
+      origin = removal['snajpagent_archive_operation']
+      record = removal.fetch('snajpagent')
+      tracking = removal.fetch('snajpagent_tracking')
+      selectors = removal.fetch('snajpagent_selectors')
+      unless !removal.key?('codex_targets') && (removal['tracking'] == 'archive') == !origin.nil? &&
+             snajpagent_archive_record?(record, operation_id: origin || removal.fetch('operation_id')) &&
+             (origin.nil? || record['phase'] == 'drained') &&
+             (removal_phase_before?(removal, 'thread_retired') || record['phase'] == 'drained') &&
+             tracking.is_a?(Hash) && (tracking.keys - %w[device inode manifest_sha256 preparation]).empty? &&
+             tracking['device'].is_a?(Integer) && tracking['device'] >= 0 &&
+             tracking['inode'].is_a?(Integer) && tracking['inode'].positive? &&
+             WorkspaceSessionBackends.hex?(tracking['manifest_sha256']) &&
+             selectors.is_a?(Hash) && (%w[binding creation continuation input] - selectors.keys).empty? &&
+             selectors.key?('archive') == !origin.nil? && !(selectors.key?('preparation') && selectors.key?('mapping')) &&
+             (selectors.keys - snajpagent_removal_paths(slug, removal).keys).empty? &&
+             selectors.values.all? { |digest| WorkspaceSessionBackends.hex?(digest) } &&
+             selectors['creation'] == record.dig('sample', 'receipt_sha256')
+        raise Error, 'invalid managed snajpagent removal evidence'
+      end
+    rescue KeyError, TypeError, NoMethodError
+      raise Error, 'invalid managed snajpagent removal evidence'
+    end
+
+    def recheck_snajpagent_removal_tracking!(slug, removal, path)
+      stat = File.lstat(path)
+      expected = removal.fetch('snajpagent_tracking')
+      manifest_path = File.join(path, PORTAL_MANIFEST)
+      unless stat.directory? && stat.dev == expected.fetch('device') && stat.ino == expected.fetch('inode') &&
+             File.lstat(manifest_path).file? && Digest::SHA256.file(manifest_path).hexdigest == expected.fetch('manifest_sha256')
+        raise Error, 'managed snajpagent deletion tracking changed'
+      end
+    end
+
+    def snajpagent_removal_file_digest(path)
+      reject_symlink_components!(File.dirname(path), 'managed snajpagent selector directory')
+      WorkspaceSessionBackends.read!(path, maximum: 1 << 20)
+      Digest::SHA256.file(path).hexdigest
+    end
+
+    def verify_completed_snajpagent_removal!(slug, removal)
+      validate_snajpagent_removal!(slug, removal)
+      recovery = validate_removal_recovery!(slug, removal)
+      recheck_snajpagent_removal_tracking!(slug, removal, File.join(recovery, removal.fetch('tracking')))
+      directory = File.join(recovery, 'snajpagent-selectors')
+      WorkspaceSessionBackends.private_directory!(directory)
+      removal.fetch('snajpagent_selectors').each do |name, digest|
+        unless snajpagent_removal_file_digest(File.join(directory, name + '.json')) == digest
+          raise Error, 'managed snajpagent retirement evidence changed'
+        end
+      end
+    rescue WorkspaceSessionBackends::Error => e
+      raise Error, e.message
+    end
+
+    def snajpagent_removal_drain!(slug, removal)
+      record = snajpagent_confirm_removal_drain!(slug, removal)
+      removal['snajpagent'] = record
+    end
+
+    def snajpagent_confirm_removal_drain!(slug, removal)
+      recheck_snajpagent_removal_tracking!(slug, removal, validate_removal_tracking!(slug))
+      snajpagent_removal_selectors!(slug, removal, move: false)
+      record = snajpagent_archive_command('delete-continue', slug, removal.fetch('operation_id'),
+                                         archived_from: removal['snajpagent_archive_operation'])
+      unless record['phase'] == 'drained' && record['sample'] == removal.dig('snajpagent', 'sample')
+        raise Error, 'managed snajpagent deletion has no matching drain receipt'
+      end
+      record
+    end
+
+    def snajpagent_removal_selectors!(slug, removal, move: true)
+      selectors = removal.fetch('snajpagent_selectors')
+      directory = File.join(removal.fetch('recovery'), 'snajpagent-selectors')
+      if move
+        raise Error, 'managed snajpagent deletion requires a completed drain' unless removal.dig('snajpagent', 'phase') == 'drained'
+        Dir.mkdir(directory, 0o700) unless path_exists?(directory)
+        WorkspaceSessionBackends.private_directory!(directory)
+      end
+      moves = snajpagent_removal_paths(slug, removal).filter_map do |name, source|
+        target = File.join(directory, name + '.json')
+        have_source, have_target = path_exists?(source), path_exists?(target)
+        digest = selectors[name]
+        if digest.nil?
+          raise Error, 'unexpected managed snajpagent selector' if have_source || have_target
+          next
+        end
+        unless (have_source != have_target) && (move || have_source) &&
+               snajpagent_removal_file_digest(have_source ? source : target) == digest
+          raise Error, 'managed snajpagent selector changed during deletion'
+        end
+        [source, target] if have_source
+      end
+      return unless move
+
+      moves.each { |source, target| move_to_removal_recovery!(source, directory, File.basename(target)) }
+      snajpagent_removal_paths(slug, removal).values_at(*selectors.keys).map { |path| File.dirname(path) }.uniq.each do |parent|
+        fsync_directory(parent)
+      end
+      fsync_directory(directory)
+      fsync_directory(removal.fetch('recovery'))
+    rescue WorkspaceSessionBackends::Error => e
+      raise Error, e.message
+    end
+
+    def snajpagent_archive_command(action, slug, operation_id, revive_operation_id: nil, archived_from: nil)
+      unless %w[archive-preflight archive-continue revive-continue delete-preflight delete-continue].include?(action)
         raise Error, 'invalid managed snajpagent archive action'
       end
       revive = action == 'revive-continue'
@@ -9624,6 +9946,7 @@ module DevSession
       end
       command = [helper, 'snajpagent-runtime', action]
       command << revive_operation_id if revive
+      command << (archived_from || '-') if action.start_with?('delete-')
       command.concat([
                        '--workspace', workspace, '--workspace-name', workspace_name,
                        '--registry', registry, '--state-root', @workspace_state_root,
@@ -9645,7 +9968,7 @@ module DevSession
         end
         return record
       end
-      unless snajpagent_archive_record?(record, operation_id:)
+      unless snajpagent_archive_record?(record, operation_id: archived_from || operation_id)
         raise Error, 'managed snajpagent archive helper returned invalid evidence'
       end
       record
@@ -10761,7 +11084,7 @@ module DevSession
 
     # Scope waiting to the accepted lifecycle request, including revive's start
     # and reacquisitions. Other writers and background scans remain opportunistic.
-    def with_lifecycle_access(slug, operation, operation_id:, wait: true)
+    def with_lifecycle_access(slug, operation, operation_id:, wait: true, confirmed_target: nil)
       if @lifecycle_access
         unless @lifecycle_access.values_at(:slug, :operation) == [slug, operation]
           raise Error, 'another lifecycle request owns this executor'
@@ -10777,7 +11100,8 @@ module DevSession
       receipt = portal_lifecycle_receipt(slug, operation, operation_id) if @require_runtime && operation_id && wait
       @lifecycle_access = {
         slug:, operation:, operation_id:, wait:, journal:, receipt:,
-        target: journal ? nil : (receipt ? receipt.dig('options', 'targetId') : lifecycle_access_target(slug)),
+        target: journal ? nil : (receipt ? receipt.dig('options', 'targetId') :
+          confirmed_target || lifecycle_access_target(slug, managed_delete: operation == 'delete')),
         admitted: false
       }
       @archive_progress_operation_id = operation_id if operation == 'archive'
@@ -10845,16 +11169,20 @@ module DevSession
 
     # Same version-2 identity as the portal: administrative writes do not change
     # confirmation, but replacing tracking, its location or its root does.
-    def lifecycle_access_target(slug, origin: nil)
+    def lifecycle_access_target(slug, origin: nil, managed_delete: false)
       location = path_exists?(work_dir(slug)) ? 'work' : 'archive'
       directory = File.join(workspace, location, slug)
       return nil unless path_exists?(directory)
 
       stat = File.lstat(directory)
       raise Error, 'session tracking is not a directory' unless stat.directory?
-      manifest = load_portal_manifest(File.join(directory, PORTAL_MANIFEST), required: false, expected_slug: slug)
+      manifest = load_portal_manifest(File.join(directory, PORTAL_MANIFEST), required: false, expected_slug: slug,
+                                     passive_snajpagent: managed_delete)
       thread = manifest&.dig('codex', 'thread_id')
       root = thread && !thread.empty? ? "present\0#{thread}" : 'absent'
+      if manifest && manifest['schema'] == 8
+        root = "snajpagent\0#{manifest.dig('backend', 'session_incarnation')}\0#{manifest['archive_operation_id']}"
+      end
       Digest::SHA256.hexdigest("2\0#{workspace}\0#{slug}\0#{origin || location}\0#{stat.dev}\0#{stat.ino}\0#{root}")
     end
 
@@ -10880,7 +11208,11 @@ module DevSession
       unless journal == request[:journal] || (journal && journal == request[:operation_id])
         raise Error, 'another lifecycle operation started while waiting; retry its original request'
       end
-      if !journal && request[:target] != lifecycle_access_target(slug)
+      removal = pending_removal_metadata(slug) if !journal && request[:operation] == 'delete' && snajpagent_removal_selected?(slug)
+      if removal && request[:operation_id] && request[:operation_id] != removal['operation_id']
+        raise Error, 'another lifecycle operation started while waiting; retry its original request'
+      end
+      if !journal && request[:target] != lifecycle_access_target(slug, managed_delete: request[:operation] == 'delete')
         raise Error, 'session changed while waiting; review the current session and confirm again'
       end
       request[:admitted] = true
@@ -10903,6 +11235,8 @@ module DevSession
     end
 
     def require_lock_session_backend!(slug)
+      return if snajpagent_removal_selected?(slug)
+
       return require_codex_session_backend!(slug) unless pi_lifecycle_lock_owner?(slug)
       operation = @lifecycle_access.fetch(:operation)
       path = lifecycle_journal_file(slug, operation)
@@ -10946,7 +11280,8 @@ module DevSession
 
     def with_slug_lock(slug, wait: false, wait_for_readers: false, diagnose_contention: false, mode: File::LOCK_EX, &block)
       require_lock_session_backend!(slug)
-      authority = load_session_authority(slug, required: false) if @authority_dir && !pi_lifecycle_lock_owner?(slug)
+      managed_removal = snajpagent_removal_selected?(slug)
+      authority = load_session_authority(slug, required: false) if @authority_dir && !managed_removal && !pi_lifecycle_lock_owner?(slug)
       path = session_lock_file(slug)
       with_host_lock(
         path,
@@ -10961,7 +11296,7 @@ module DevSession
         require_lock_session_backend!(slug)
         previous = @held_slug_lock
         @held_slug_lock = { slug:, path:, file:, mode: }
-        unless @env['DEV_WORKSPACE_PROVIDER_TERMINAL_SNAPSHOT']
+        unless managed_removal || @env['DEV_WORKSPACE_PROVIDER_TERMINAL_SNAPSHOT']
           if @lifecycle_access
             require_lifecycle_provider_admission!(slug)
           else
@@ -12958,14 +13293,18 @@ module DevSession
     end
 
     def run_attach(transition)
-      run_single_slug do |runner, input, opts|
-        runner.attach(input, as_is: opts.fetch(:as_is), ordinary_admission: method(:validate_host_generation!)) do |slug, incarnation|
-          exec_managed_attach(runner.workspace, slug, incarnation, transition)
-        end
+      opts = { as_is: false, member: nil }
+      OptionParser.new do |flags|
+        flags.on('--as-is') { opts[:as_is] = true }
+        flags.on('--member ADDRESS') { |address| opts[:member] = address }
+      end.parse!(@argv)
+      require_arity!(1, @argv, 'attach')
+      runner.attach(@argv.fetch(0), **opts, ordinary_admission: method(:validate_host_generation!)) do |slug, incarnation|
+        exec_managed_attach(runner.workspace, slug, incarnation, transition, member: opts[:member])
       end
     end
 
-    def exec_managed_attach(workspace, slug, incarnation, transition)
+    def exec_managed_attach(workspace, slug, incarnation, transition, member: nil)
       workspace_name = @env['DEV_WORKSPACE_NAME']
       registry = @env['DEV_WORKSPACES_CONFIG']
       state = @env['DEV_WORKSPACES_STATE']
@@ -12991,10 +13330,12 @@ module DevSession
       end
       identity = JSON.generate(CommunicationInvocation.profile_identity(@host_profile))
       validate_selected_generation!
+      member_args = member ? ['--member', member] : []
       exec(helper, 'snajpagent-runtime', 'attach-lead', '--workspace', workspace, '--workspace-name', workspace_name,
            '--workspace-registry', registry, '--authority-dir', @authority_dir, '--user-state-root', state,
            '--package-root', package, '--host-profile', @host_profile, '--transition-lock', @transition_lock,
            '--expected-profile-identity', identity, '--slug', slug, '--session-incarnation', incarnation,
+           *member_args,
            4 => transition, close_others: true)
     rescue WorkspaceSessionBackends::Error
       raise Error, 'selected package does not support managed snajpagent attach'
@@ -13091,7 +13432,7 @@ module DevSession
       action = @argv.shift
       raise Error, 'usage: team list|preset|add|configure|update-access|remove|assign <session> ...' unless action
       opts = { as_is: false, model: nil, effort: nil, access: nil, from: 'lead', to: nil, message: nil,
-               message_id: nil, message_stdin: false, message_option: false }
+               message_id: nil, message_stdin: false, message_option: false, confirm_irc: false }
       parser = OptionParser.new do |flags|
         flags.on('--as-is') { opts[:as_is] = true }
         flags.on('--model MODEL') { |value| opts[:model] = value }
@@ -13103,10 +13444,11 @@ module DevSession
         flags.on('--message TEXT') { |value| opts[:message], opts[:message_option] = value, true }
 		flags.on('--message-stdin') { opts[:message_stdin] = true }
         flags.on('--message-id ID') { |value| opts[:message_id] = value }
+        flags.on('--confirm-irc') { opts[:confirm_irc] = true }
       end
       parser.parse!(@argv)
       expected = { 'list' => 1, 'preset' => 2, 'add' => 2, 'configure' => 2,
-                   'update-access' => 2, 'remove' => 2, 'assign' => 1 }
+                   'update-access' => 2, 'remove' => 2, 'assign' => 1, 'irc-enable' => 2, 'irc-disable' => 2 }
       raise Error, "unknown team action: #{action}" unless expected.key?(action)
       require_arity!(expected.fetch(action), @argv, "team #{action}")
       raise Error, '--compact is only available for team list' if opts[:compact] && action != 'list'
@@ -13117,12 +13459,19 @@ module DevSession
 		raise Error, "team message exceeds #{MAX_MESSAGE_BYTES} bytes" if opts[:message].bytesize > MAX_MESSAGE_BYTES
 	  end
       slug = runner.resolve_slug(@argv.fetch(0), as_is: opts.fetch(:as_is))
+      if action == 'irc-enable' && !opts[:confirm_irc]
+        raise Error, 'Team members with IRC access can see the room history. Mentions and direct messages can start work. Use Send assignment for formal assignments. Repeat with --confirm-irc and the same --message-id to enable IRC.'
+      end
+      raise Error, '--confirm-irc requires team irc-enable' if opts[:confirm_irc] && action != 'irc-enable'
+      if %w[irc-enable irc-disable].include?(action) && opts[:message_id].to_s.empty?
+        raise Error, 'Supply --message-id for the IRC grant.'
+      end
       opts[:message_id] ||= SecureRandom.uuid if %w[assign add].include?(action)
       parameters = { model: opts[:model], effort: opts[:effort], access: opts[:access], from: opts[:from], to: opts[:to], message: opts[:message], message_id: opts[:message_id] }
       case action
       when 'preset' then parameters[:preset] = @argv.fetch(1)
       when 'add' then parameters[:role] = @argv.fetch(1)
-      when 'configure', 'update-access', 'remove' then parameters[:address] = @argv.fetch(1)
+      when 'configure', 'update-access', 'remove', 'irc-enable', 'irc-disable' then parameters[:address] = @argv.fetch(1)
       end
       result = runner.team(slug, action:, **parameters)
       @out.write(opts[:compact] ? compact_team_list(result) : result)
@@ -13218,11 +13567,14 @@ module DevSession
         if opts.fetch(:portal_operation_id)
           raise Error, '--portal-operation-id requires --portal-authorized'
         end
+        confirmed_target = runner.delete_confirmation_target(slug)
         warnings = [
           'This removes the session from workspace discovery.',
           'Git branches are retained and tracking is moved to private recovery storage.'
         ]
-        warnings << 'Dirty worktrees and an active Codex turn will be discarded.' if opts.fetch(:force)
+        if opts.fetch(:force)
+          warnings << (confirmed_target ? 'Dirty worktree changes will be discarded.' : 'Dirty worktrees and an active Codex turn will be discarded.')
+        end
         authorize_yes_no!(
           slug,
           command: 'delete',
@@ -13236,7 +13588,8 @@ module DevSession
           slug,
           as_is: true,
           force: opts.fetch(:force),
-          operation_id: opts.fetch(:portal_operation_id)
+          operation_id: opts.fetch(:portal_operation_id),
+          confirmed_target:
         )
       end
     end

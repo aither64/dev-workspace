@@ -58,6 +58,9 @@ type Launch struct {
 	Digest            string
 	InvocationID      string
 	AuthDirectory     string
+	// Team is injected by the exact installed command composition. It is
+	// absent for older packages and fixtures that only admit the lead.
+	Team *TeamAuthority
 }
 
 func (l Launch) validate() error {

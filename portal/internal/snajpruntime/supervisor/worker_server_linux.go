@@ -24,6 +24,11 @@ type workerServer struct {
 	managedReady atomic.Pointer[workerOutcomeWitness]
 	// Each admitted member has one synced terminal result for this invocation.
 	memberOutcomes sync.Map // string (member address) -> workerOutcomeWitness
+	team           *TeamAuthority
+	teamContext    context.Context
+	ircWriters     map[string]*ircWriter // writer mutation slot
+	ircPair        *ircPair
+	ircReleased    IRCWireRequest
 }
 
 type workerOutcomeWitness struct {
@@ -37,7 +42,7 @@ func (s *workerServer) handle(ctx context.Context, wire WorkerWireRequest) Worke
 		return reply
 	}
 	member := wire.Version == MemberWorkerWireVersion
-	if member && (s.admitMember == nil || s.scope.AuthDirectory == "" ||
+	if member && ((s.admitMember == nil && s.team == nil) || s.scope.AuthDirectory == "" ||
 		s.scope.Executable != filepath.Join(s.scope.Host.Descriptor.AppStorePath, "bin", "snajpagent")) {
 		return reply
 	}
@@ -45,7 +50,7 @@ func (s *workerServer) handle(ctx context.Context, wire WorkerWireRequest) Worke
 	if err != nil {
 		return reply
 	}
-	if request.ManagedNewV1 != "" && !s.scope.permitsLaunchMode(request) {
+	if (member || request.ManagedNewV1 != "") && !s.scope.permitsLaunchMode(request) {
 		return reply
 	}
 	if wire.Operation == WorkerWireInspect {
@@ -64,9 +69,14 @@ func (s *workerServer) handle(ctx context.Context, wire WorkerWireRequest) Worke
 		return reply
 	}
 	defer s.mutation.Add(1)
+	var memberProof MemberLaunchAdmission
 	if member {
-		if s.admitMember(ctx, s.scope.Host, wire, request) != nil || ctx.Err() != nil {
+		memberProof, err = s.checkMember(ctx, wire, request)
+		if err != nil {
 			return reply
+		}
+		if memberProof.Release != nil {
+			defer memberProof.Release()
 		}
 	}
 	if member || request.ManagedNewV1 != "" {
@@ -99,10 +109,11 @@ launch:
 	// The supervisor owns an admitted attempt after the complete frame. A
 	// client disconnect only loses the reply; the first attempt still records
 	// its outcome. Supervisor cancellation retains the usual unknown fence.
-	receipt, err := s.launch(ctx, s.scope, request)
+	receipt, started, err := s.launchRequest(ctx, request, memberProof)
+	defer started.close()
 	switch {
 	case err == nil:
-		if request.ManagedNewV1 != "" && receipt.State == WorkerReady {
+		if !member && request.ManagedNewV1 != "" && receipt.State == WorkerReady {
 			// A successful managed launch has already synced the Ready directory.
 			s.managedReady.Store(&workerOutcomeWitness{ref: wire.Worker, receipt: receipt})
 		}
@@ -121,6 +132,9 @@ launch:
 		// In either case launch synced the terminal record before returning.
 		s.memberOutcomes.Store(request.Member, workerOutcomeWitness{ref: wire.Worker, receipt: receipt})
 	}
+	if reply.Outcome == WorkerFound && receipt.State == WorkerReady {
+		s.retainWriterChannels(ctx, wire.Worker, request, receipt, &started)
+	}
 	return reply
 }
 
@@ -129,12 +143,17 @@ func (s *workerServer) inspect(ctx context.Context, wire WorkerWireRequest, requ
 	if generation%2 != 0 {
 		return nil, WorkerHeld
 	}
-	if wire.Version == MemberWorkerWireVersion &&
-		(s.admitMember(ctx, s.scope.Host, wire, request) != nil || ctx.Err() != nil) {
-		return nil, WorkerRejected
+	if wire.Version == MemberWorkerWireVersion {
+		proof, err := s.checkMember(ctx, wire, request)
+		if err != nil {
+			return nil, WorkerRejected
+		}
+		if proof.Release != nil {
+			defer proof.Release()
+		}
 	}
 	receipt, outcome := s.lookup(request)
-	if request.ManagedNewV1 != "" && receipt != nil && receipt.State == WorkerReady {
+	if wire.Version == WorkerWireVersion && request.ManagedNewV1 != "" && receipt != nil && receipt.State == WorkerReady {
 		witness := s.managedReady.Load()
 		if witness == nil || witness.ref != wire.Worker || witness.receipt != *receipt {
 			return nil, WorkerHeld

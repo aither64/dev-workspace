@@ -35,10 +35,13 @@ const fs = require("node:fs"), vm = require("node:vm"), assert = require("node:a
     pairedEffortSelect: () => elements.effort,
     restoreManagedCreationDrafts: () => {}, updateCreationCLI: () => {},
   };
+  context.window = {crypto: context.crypto};
+  const bind = section("  bindTeamForms({root: document", '  document.addEventListener("change", (event) => {');
   vm.runInNewContext([
     section("  const restorePiAdditionSelection =", "  const bindModelSelects ="),
     section("  const updateAddMemberEligibility =", '  document.addEventListener("change", (event) => {'),
-    section('  document.addEventListener("submit", async (event) => {\n    const form = event.target.closest("[data-direct-team-form]");', '  document.addEventListener("change", (event) => {'),
+    section("  const bindTeamForms =", "  const mountProtectedTeam ="),
+    bind,
     "globalThis.addControls = {updateAddMemberEligibility, applyMemberDefaults, applyCurrentSettings, loadModels};",
   ].join("\n"), context);
   const event = {target:{closest: () => form}, preventDefault(){}};
@@ -58,6 +61,7 @@ const fs = require("node:fs"), vm = require("node:vm"), assert = require("node:a
   elements.effort.value = "unsupported"; await submit(event); assert.equal(requests.length,3);
 
   context.piBackend = true;
+  vm.runInNewContext(bind, context);
   const capturedVisible = () => {
     assert.equal(elements.role.value,"implementer"); assert.equal(elements.model.value,"model-1");
     assert.equal(elements.effort.value,"xhigh");

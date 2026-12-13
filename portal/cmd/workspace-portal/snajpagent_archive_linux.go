@@ -15,6 +15,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/aither64/dev-workspace/portal/internal/maintenance"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlifecycle"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
@@ -28,6 +29,7 @@ var snajpagentArchiveID = regexp.MustCompile(`^[0-9a-f]{64}$`)
 type snajpagentArchiveOptions struct {
 	workspace, workspaceName, registry, stateRoot, packageRoot string
 	hostProfile, transitionLock, authorityDir, slug, operation string
+	kind, archivedFrom                                         string
 	transitionFD, creationFD, runtimeFD                        int
 }
 
@@ -95,11 +97,23 @@ func handleSnajpagentArchivePreflight(args []string) error {
 	if err != nil {
 		return err
 	}
+	options.kind = "archive"
+	return writeSnajpagentShutdownSample(options)
+}
+
+func writeSnajpagentShutdownSample(options snajpagentArchiveOptions) error {
 	scope, err := openSnajpagentArchiveCommand(options)
 	if err != nil {
 		return err
 	}
 	defer scope.close()
+	if options.archivedFrom != "" {
+		record, err := portalweb.ProveSnajpagentArchivedRemoval(scope.ctx, scope.preflightOptions(nil))
+		if err != nil {
+			return errSnajpagentArchive
+		}
+		return json.NewEncoder(os.Stdout).Encode(record)
+	}
 	sample, err := scope.preflight(nil)
 	if err != nil {
 		return err
@@ -162,6 +176,11 @@ func openSnajpagentArchiveCommand(options snajpagentArchiveOptions) (*snajpagent
 	if err != nil || resolved != filepath.Join(options.packageRoot, "bin", "workspace-portal") {
 		return fail()
 	}
+	profileIdentity, err := readCommunicationProfileIdentity(options.hostProfile)
+	selected, selectErr := filepath.EvalSymlinks(options.hostProfile)
+	if err != nil || selectErr != nil || selected != options.packageRoot {
+		return fail()
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	registration := workspaceRegistrationCheck(options.registry)
 	serve := serveOptions{workspace: options.workspace, workspaceName: options.workspaceName,
@@ -179,12 +198,17 @@ func openSnajpagentArchiveCommand(options snajpagentArchiveOptions) (*snajpagent
 		return fail()
 	}
 	check := func(ctx context.Context) error {
-		if ctx.Err() != nil || !checkLocks() ||
-			registration(ctx, options.workspaceName, options.workspace) != nil {
+		identity, err := readCommunicationProfileIdentity(options.hostProfile)
+		if ctx.Err() != nil || !checkLocks() || err != nil || identity != profileIdentity ||
+			registration(ctx, options.workspaceName, options.workspace) != nil ||
+			maintenance.RequireAdmission(options.stateRoot, options.hostProfile, options.workspace) != nil {
 			return errSnajpagentArchive
 		}
 		return nil
 	}
+	services.NixStore = authority.NixStore
+	services.AuthDirectory = snajpagentNewAuthDirectory(authority)
+	services.CheckHistoryPair = services.CheckAuthority
 	config := portalweb.Config{Workspace: options.workspace, WorkspaceName: options.workspaceName,
 		UserStateRoot: options.stateRoot, PackageRoot: options.packageRoot, AuthorityDir: options.authorityDir,
 		TransitionLock: options.transitionLock, SnajpagentNew: services}
@@ -201,11 +225,7 @@ func (s *snajpagentArchiveCommandScope) close() {
 }
 
 func (s *snajpagentArchiveCommandScope) preflight(drain *sessionlifecycle.StopTarget) (portalweb.SnajpagentArchiveSample, error) {
-	sample, err := portalweb.PreflightSnajpagentArchive(s.ctx, portalweb.SnajpagentArchivePreflightOptions{
-		Config: s.config, Slug: s.options.slug, OperationID: s.options.operation,
-		Transition: s.transition, Creation: s.creation, Runtime: s.runtime,
-		GatewayProvider: s.gateway, DrainTarget: drain, Check: s.check,
-	})
+	sample, err := portalweb.PreflightSnajpagentArchive(s.ctx, s.preflightOptions(drain))
 	if err != nil || s.check(s.ctx) != nil {
 		return portalweb.SnajpagentArchiveSample{}, errSnajpagentArchive
 	}
@@ -213,16 +233,20 @@ func (s *snajpagentArchiveCommandScope) preflight(drain *sessionlifecycle.StopTa
 }
 
 func (s *snajpagentArchiveCommandScope) recoverDrain(sample portalweb.SnajpagentArchiveSample) error {
-	target := sample.Target
-	err := portalweb.RecoverSnajpagentArchiveDrain(s.ctx, portalweb.SnajpagentArchivePreflightOptions{
-		Config: s.config, Slug: s.options.slug, OperationID: s.options.operation,
-		Transition: s.transition, Creation: s.creation, Runtime: s.runtime,
-		GatewayProvider: s.gateway, DrainTarget: &target, Check: s.check,
-	}, sample)
+	err := portalweb.RecoverSnajpagentArchiveDrain(s.ctx, s.preflightOptions(&sample.Target), sample)
 	if err != nil || s.check(s.ctx) != nil {
 		return errSnajpagentArchive
 	}
 	return nil
+}
+
+func (s *snajpagentArchiveCommandScope) preflightOptions(drain *sessionlifecycle.StopTarget) portalweb.SnajpagentArchivePreflightOptions {
+	return portalweb.SnajpagentArchivePreflightOptions{
+		Config: s.config, Slug: s.options.slug, OperationID: s.options.operation,
+		Transition: s.transition, Creation: s.creation, Runtime: s.runtime,
+		GatewayProvider: s.gateway, DrainTarget: drain, Check: s.check,
+		Operation: s.options.kind, ArchivedFrom: s.options.archivedFrom,
+	}
 }
 
 func snajpagentArchiveLock(fd int, path, mode string) bool {

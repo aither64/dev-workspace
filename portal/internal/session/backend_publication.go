@@ -130,6 +130,21 @@ func (s SnajpagentBindingSnapshot) Binding() BackendBinding {
 	return binding
 }
 
+// LoadSnajpagentBindingSnapshot reads the exact binding and file identity for
+// a Team CAS. The caller must independently verify the original lead and any
+// current Team suffix while holding the runtime and Team locks.
+func (s BackendBindingStore) LoadSnajpagentBindingSnapshot(slug string) (SnajpagentBindingSnapshot, error) {
+	var file bindingFileIdentity
+	binding, err := s.load(slug, true, &file)
+	if err != nil {
+		return SnajpagentBindingSnapshot{}, err
+	}
+	if err := s.validateSnajpagentPublication(binding); err != nil {
+		return SnajpagentBindingSnapshot{}, err
+	}
+	return SnajpagentBindingSnapshot{binding, file}, nil
+}
+
 // ReserveSnajpagent reserves the immutable creation receipt and its ordered
 // member slots. An exact replay returns the current binding, even if the
 // original owner already advanced it. Replay does not create a new revision.
@@ -173,6 +188,32 @@ func (s BackendBindingStore) CompareAndSwapSnajpagent(ctx context.Context, expec
 	if err := validateBindingAdvance(&expected.binding, expected.binding.Revision, next); err != nil {
 		return SnajpagentBindingSnapshot{}, err
 	}
+	return s.replaceSnajpagentBinding(ctx, expected, next, admit)
+}
+
+// AppendSnajpagentMember appends the single creating member already reserved in
+// the Team roster. The caller owns the roster-first Add and its exact authority.
+// The original lead and every existing member remain byte-for-byte identical.
+func (s BackendBindingStore) AppendSnajpagentMember(ctx context.Context, expected SnajpagentBindingSnapshot, member BackendConversation, admit SnajpagentBindingAdmission) (SnajpagentBindingSnapshot, error) {
+	next := expected.Binding()
+	if next.Revision < 3 || next.Revision == math.MaxUint64 || next.State != "ready" ||
+		member.Address == "lead" || member.State != "creating" || member.NativeID != "" {
+		return SnajpagentBindingSnapshot{}, agentbackend.ErrBindingConflict
+	}
+	for _, current := range next.Conversations {
+		if member.Incarnation == current.Incarnation {
+			return SnajpagentBindingSnapshot{}, agentbackend.ErrBindingConflict
+		}
+	}
+	next.Revision++
+	next.Conversations = append(next.Conversations, member)
+	if err := s.validateSnajpagentPublication(next); err != nil {
+		return SnajpagentBindingSnapshot{}, err
+	}
+	return s.replaceSnajpagentBinding(ctx, expected, next, admit)
+}
+
+func (s BackendBindingStore) replaceSnajpagentBinding(ctx context.Context, expected SnajpagentBindingSnapshot, next BackendBinding, admit SnajpagentBindingAdmission) (SnajpagentBindingSnapshot, error) {
 	if err := recheckSnajpagentAdmission(ctx, next, admit); err != nil {
 		return SnajpagentBindingSnapshot{}, err
 	}

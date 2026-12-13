@@ -101,6 +101,7 @@ type snajpagentCreationIdentity struct {
 	WorkerRequestID    string `json:"workerRequestId"`
 	ConfigDigest       string `json:"configDigest"`
 	GoalPolicyV1       bool   `json:"goalPolicyV1,omitempty"`
+	IRCControlVersion  uint8  `json:"ircControlVersion,omitempty"`
 }
 
 type snajpagentInitialInput struct {
@@ -168,6 +169,9 @@ func (r snajpagentCreationReceipt) validate(workspaceName, workspace, slug strin
 		!queueClientMessageIDPattern.MatchString(identity.WorkerRequestID) || !messageDigestPattern.MatchString(identity.ConfigDigest) {
 		return errors.New("invalid snajpagent New launch identity")
 	}
+	if identity.IRCControlVersion > 1 || identity.IRCControlVersion != 0 && (request.Fork != nil || request.Profile != providerconfig.Gateway) {
+		return errors.New("invalid snajpagent IRC launch identity")
+	}
 	if (request.Profile != providerconfig.Subscription && request.Profile != providerconfig.Gateway) ||
 		(request.HostProvider != "" && !codexproviders.ValidID(request.HostProvider)) ||
 		!validSnajpagentCreationSetting(request.Model, 255) || request.Model == "none" || strings.HasPrefix(request.Model, "gpt-daybreak-") ||
@@ -232,7 +236,7 @@ func decodeSnajpagentCreationReceipt(data []byte, workspaceName, workspace, slug
 	}
 	if _, err := snajpagentReceiptFields(raw["snajpagent"], []string{
 		"backendContract", "sessionIncarnation", "leadIncarnation", "hostInstanceId", "hostRequestId", "workerRequestId", "configDigest",
-	}); err != nil {
+	}, "ircControlVersion"); err != nil {
 		return receipt, err
 	}
 	var kind string
