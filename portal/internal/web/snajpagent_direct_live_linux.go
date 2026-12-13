@@ -141,7 +141,8 @@ func openSnajpagentDirectLive(ctx context.Context, intent *snajpagentDirectInten
 	}
 	if intent.ProtectedDirectRevision != "" {
 		state, err := client.NextState(ctx)
-		if err != nil || !state.ManagedNewSelectV1 || state.Active || state.ActiveTurnID != "" ||
+		if err != nil || !snajpagentGoalMarkerMatches(state, lead.Spec.Worker.GoalPolicyV1, true) ||
+			state.GoalPolicy != pin.initial.GoalPolicy || state.Active || state.ActiveTurnID != "" ||
 			state.ProtectedDirectRevision != intent.ProtectedDirectRevision ||
 			(sessionview.DirectWatermark{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}) != intent.Frontier ||
 			state.Provider != pin.initial.Provider || state.Model != pin.initial.Model || state.Effort != pin.initial.Effort {
@@ -197,6 +198,7 @@ func (l snajpagentDirectLive) admit(ctx context.Context, request sessionview.Dir
 	state, err := l.pin.observe(ctx)
 	initial := l.pin.initial
 	if err != nil || !snajpagentDirectIdle(state, request.Watermark, request.Owner) ||
+		state.GoalPolicy != initial.GoalPolicy ||
 		state.ProtectedDirectRevision != request.ProtectedDirectRevision ||
 		state.Provider != initial.Provider || state.Model != initial.Model || state.Effort != initial.Effort {
 		return errors.Join(sessionlaunch.ErrHeld, err)
@@ -218,6 +220,10 @@ func snajpagentDirectIdle(state sessionview.State, frontier sessionview.DirectWa
 	bound := sessionview.DirectWatermark{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}
 	mode := state.ManagedNewOffV1 && state.ProtectedDirectRevision == "" ||
 		state.ManagedNewSelectV1 && state.ProtectedDirectRevision != ""
+	if state.GoalPolicy.Present() {
+		mode = state.GoalPolicy.Phase == sessionview.GoalPolicyActive &&
+			state.GoalPolicy.Selectable == (state.ProtectedDirectRevision != "")
+	}
 	return !state.Active && state.ActiveTurnID == "" && mode && bound == frontier &&
 		state.ActiveGoals.Owner == owner && state.ActiveGoals.ActiveGoalCount == 0 && state.ActiveGoals.TurnID == ""
 }

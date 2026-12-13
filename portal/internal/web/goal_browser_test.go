@@ -107,6 +107,15 @@ func TestGoalViewProjectionAndBrowser(t *testing.T) {
 			t.Fatal("new-session automatic management must remain outside collapsed Options after notifications")
 		}
 	}
+	policyOnly := httptest.NewRecorder()
+	server.render(policyOnly, "session", pageData{
+		Session:       &session.Summary{Manifest: session.Manifest{Slug: "goal-fixture"}},
+		ProtectedLead: true, SessionBackend: "snajpagent", GoalPolicySupported: true,
+	})
+	if markup := policyOnly.Body.String(); policyOnly.Code != http.StatusOK ||
+		!strings.Contains(markup, `id="goal-policy"`) || strings.Contains(markup, `id="goal-strip"`) {
+		t.Fatal("protected automatic settings require only their own capability")
+	}
 	args := []string{"--test", "goal_browser_test.cjs"}
 	if os.Getenv("PORTAL_BROWSER_TEST") == "1" {
 		browserServer := httptest.NewTLSServer(fixture)
@@ -117,7 +126,7 @@ func TestGoalViewProjectionAndBrowser(t *testing.T) {
 	// Use the same shipped-module fixture pattern as the existing browser API
 	// contract. The joined-read tests exercise the selected dependency's client.
 	moduleDirectory := t.TempDir()
-	for _, name := range []string{"conversation.js", "uploads.js", "sync.js", "refresh.js", "questions.js", "citations.js", "retry.js", "retry_activity.js", "delivery_retry.js", "deliveries.js"} {
+	for _, name := range []string{"conversation.js", "goal-ui.js", "uploads.js", "sync.js", "refresh.js", "questions.js", "citations.js", "retry.js", "retry_activity.js", "delivery_retry.js", "deliveries.js"} {
 		response := httptest.NewRecorder()
 		portal.ServeHTTP(response, httptest.NewRequest("GET", "/codex/assets/"+name, nil))
 		if response.Code != http.StatusOK {

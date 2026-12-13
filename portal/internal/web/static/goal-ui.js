@@ -420,19 +420,19 @@ export function mountGoalView({document, isCurrent, directory, canWrite = () => 
 
 // Settings are desired policy, separate from the native goal snapshot. Pending
 // never certifies that a requested permission change has become effective.
-export function mountGoalPolicyView({document, request, path, isCurrent, canChange}) {
+export function mountGoalPolicyView({document, request, path, isCurrent, canChange,
+  pendingMessage = "The requested change has not taken effect yet."}) {
   const panel = document.getElementById("goal-policy"), toggle = document.getElementById("goal-policy-enabled");
   const retry = document.getElementById("goal-policy-retry"), status = document.getElementById("goal-policy-status");
   let saved = null, usable = false, busy = false, idle = false, notice = "", generation = 0, pendingRead = null, refreshAfterWrite = false;
   const valid = value => value && typeof value.enabled === "boolean" && typeof value.pending === "boolean";
   const current = revision => isCurrent() && revision === generation;
-  const pendingText = () => "The requested change has not taken effect yet.";
   function render() {
     toggle.checked = saved?.enabled === true;
     toggle.disabled = !usable || busy || !idle || !canChange() || saved?.pending === true;
     retry.hidden = saved?.pending !== true;
     retry.disabled = !usable || busy || !idle || !canChange();
-    status.textContent = notice || (saved?.pending ? pendingText() : !idle && saved ? "Wait for the current turn to finish, or use Stop, before changing automatic goals." : "");
+    status.textContent = notice || (saved?.pending ? pendingMessage : !idle && saved ? "Wait for the current turn to finish, or use Stop, before changing automatic goals." : "");
     status.hidden = !status.textContent;
   }
   async function refresh(message = "") {
@@ -444,7 +444,7 @@ export function mountGoalPolicyView({document, request, path, isCurrent, canChan
       const value = await request(path, {signal: controller.signal});
       if (!current(revision)) return;
       if (!valid(value)) throw new Error("Invalid automatic goal setting");
-      saved = value; usable = true; notice = value.pending ? pendingText() : message; panel.hidden = false;
+      saved = value; usable = true; notice = value.pending ? pendingMessage : message; panel.hidden = false;
     } catch (error) {
       if (!current(revision) || controller.signal.aborted) return;
       usable = false; notice = "Automatic goal settings are unavailable.";
@@ -462,7 +462,7 @@ export function mountGoalPolicyView({document, request, path, isCurrent, canChan
       if (!current(revision)) return;
       if (!valid(value)) throw new Error("Invalid automatic goal setting");
       saved = value; usable = true;
-      notice = value.pending ? pendingText() : `Automatic goals are ${value.enabled ? "on" : "off"}.`;
+      notice = value.pending ? pendingMessage : `Automatic goals are ${value.enabled ? "on" : "off"}.`;
     } catch (_) {
       if (!current(revision)) return;
       usable = false; reread = true;

@@ -121,7 +121,6 @@ func managedNewPlainText(input preparationInput) (string, bool) {
 	return text, input.Backend == snajpagentNewBackend && input.PiProviderDigest == "" && !input.Daybreak &&
 		len(input.Attachments) == 0 && input.Attachments != nil && input.UploadScope == "" &&
 		input.Team == (preparationValue{}) && input.Catalog == (preparationValue{}) &&
-		(input.AutomaticGoals == nil || !*input.AutomaticGoals) &&
 		codexproviders.ValidID(input.Provider) && input.Model.Present && input.Effort.Present &&
 		validSnajpagentCreationSetting(input.Model.Value, 255) && validSnajpagentCreationSetting(input.Effort.Value, 63) &&
 		validCreationRequestText(input.RawPrompt, session.MaxMessageBytes) && validCreationRequestText(text, session.MaxMessageBytes) &&
@@ -139,7 +138,8 @@ func (record sessionPreparation) managedReceipt() snajpagentCreationReceipt {
 		Request: snajpagentNewRequest{
 			Kind: "new", Backend: snajpagentNewBackend, Slug: record.Slug, PreparationID: record.RequestID,
 			PreparationDigest: record.SnapshotDigest, Sensitive: input.Sensitive, BrowserNotificationsEnabled: input.BrowserNotificationsEnabled,
-			HostProvider: input.Provider, Profile: record.Managed.Profile, Model: input.Model.Value, Effort: input.Effort.Value, InitialInput: initial,
+			AutomaticGoal: input.AutomaticGoals != nil && *input.AutomaticGoals,
+			HostProvider:  input.Provider, Profile: record.Managed.Profile, Model: input.Model.Value, Effort: input.Effort.Value, InitialInput: initial,
 		},
 		Snajpagent: record.Managed.Identity,
 	}

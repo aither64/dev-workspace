@@ -26,14 +26,17 @@ func snajpagentSendFrontier(key [32]byte, grant *snajpagentHistoryGrant, owner o
 	snapshot := pinned.snapshot
 	bound := history.Watermark{Sequence: snapshot.Sequence, End: snapshot.End, SHA256: snapshot.SHA256}
 	identity := sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID}
-	mode := state.ManagedNewOffV1 && !selection.Selectable ||
-		state.ManagedNewSelectV1 && selection.Selectable
+	mode := snajpagentGoalMarkerMatches(state, state.GoalPolicy.Present(), selection.Selectable)
 	if snapshot.Owner != owner || snapshot.Directory.Inode == 0 || snapshot.Journal.Inode == 0 ||
 		snapshot.Directory == snapshot.Journal || bound != pinned.bound ||
 		!mode || !snajpagentDirectIdle(state, sessionview.DirectWatermark(bound), identity) ||
 		!validSnajpagentFrontierSelection(selection) ||
 		state.Provider != selection.Provider || state.Model != selection.Model || state.Effort != selection.Effort {
 		return ""
+	}
+	var policy *sessionview.ManagedGoalPolicy
+	if state.GoalPolicy.Present() {
+		policy = &state.GoalPolicy
 	}
 	data, err := json.Marshal(struct {
 		Grant, Policy, Receipt, Epoch string
@@ -42,10 +45,11 @@ func snajpagentSendFrontier(key [32]byte, grant *snajpagentHistoryGrant, owner o
 		Directory, Journal            ownerlaunch.JournalFileID
 		Bound                         history.Watermark
 		Selection                     snajpagentFrontierSelection
+		GoalPolicy                    *sessionview.ManagedGoalPolicy `json:",omitempty"`
 	}{
 		Grant: grant.scope, Policy: grant.policyRevision, Receipt: grant.audience.receiptSHA256,
 		Epoch: grant.audience.deletionEpoch, Scope: grant.audience.receipt, Owner: owner,
-		Directory: snapshot.Directory, Journal: snapshot.Journal, Bound: bound, Selection: selection,
+		Directory: snapshot.Directory, Journal: snapshot.Journal, Bound: bound, Selection: selection, GoalPolicy: policy,
 	})
 	if err != nil {
 		return ""

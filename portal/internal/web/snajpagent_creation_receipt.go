@@ -100,6 +100,7 @@ type snajpagentCreationIdentity struct {
 	HostRequestID      string `json:"hostRequestId"`
 	WorkerRequestID    string `json:"workerRequestId"`
 	ConfigDigest       string `json:"configDigest"`
+	GoalPolicyV1       bool   `json:"goalPolicyV1,omitempty"`
 }
 
 type snajpagentInitialInput struct {
@@ -173,6 +174,9 @@ func (r snajpagentCreationReceipt) validate(workspaceName, workspace, slug strin
 		!validSnajpagentCreationSetting(request.Effort, 63) {
 		return errors.New("invalid snajpagent New provider selection")
 	}
+	if request.AutomaticGoal && !identity.GoalPolicyV1 {
+		return errors.New("automatic goal policy requires a qualified managed owner")
+	}
 	switch {
 	case r.Schema == snajpagentNewReceiptSchema && request.Kind == "new" && request.Fork == nil:
 		if !validPreparationID(request.PreparationID) || !messageDigestPattern.MatchString(request.PreparationDigest) ||
@@ -181,7 +185,8 @@ func (r snajpagentCreationReceipt) validate(workspaceName, workspace, slug strin
 		}
 	case r.Schema == snajpagentForkReceiptSchema && request.Kind == "fork" && request.Fork != nil:
 		if request.PreparationID != "" || request.PreparationDigest != "" ||
-			!request.InitialInput.IsZero() || request.AutomaticGoal || !request.Fork.valid(request.Slug) {
+			!request.InitialInput.IsZero() || request.AutomaticGoal || !request.Fork.valid(request.Slug) ||
+			request.Fork.Seed.Goals != "" && !identity.GoalPolicyV1 {
 			return errors.New("invalid snajpagent Fork source")
 		}
 	default:

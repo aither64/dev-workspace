@@ -71,7 +71,7 @@ func TestGoalReadOneExchangePerCall(t *testing.T) {
 	})
 	client := dialTestOwner(t, socket)
 	state, err := client.NextState(t.Context())
-	scope := GoalReadScope{state.ActiveGoals.Owner, state.ActiveGoals.GoalSetRevision}
+	scope := GoalReadScope{Owner: state.ActiveGoals.Owner, GoalSetRevision: state.ActiveGoals.GoalSetRevision}
 	if err != nil || scope != goalScope || state.ActiveGoals.ActiveGoalCount != 0 {
 		t.Fatalf("read-only goal observation = %+v, %v", state, err)
 	}

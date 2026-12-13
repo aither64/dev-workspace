@@ -5,6 +5,7 @@ import (
 
 	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
+	"github.com/aither64/dev-workspace/portal/internal/userstate"
 )
 
 // EnrollmentState is the installed native observer's local credential result.
@@ -57,6 +58,12 @@ type SnajpagentNewServices struct {
 	// SelectionMenu is the root-managed finite launch menu. Nil preserves the
 	// existing nonselectable owner contract.
 	SelectionMenu *providerconfig.LaunchMenu
+	// ManagedSessionV1 is set only by the qualified app/native composition.
+	ManagedSessionV1 bool
+	CheckOperator    func(context.Context) error
+	CheckGoalField   func(context.Context) error
+	CheckGoalWrite   func(context.Context) error
+	CheckGoalPolicy  func(context.Context) error
 
 	// Tests supply an isolated catalog. The installed default is host-owned.
 	readProviderCatalog func() (codexproviders.Catalog, error)
@@ -67,4 +74,24 @@ func (s *Server) snajpagentGatewayTurns() GatewayTurnsMode {
 		return services.GatewayTurns
 	}
 	return ""
+}
+
+func (s *Server) snajpagentGoalLaunchQualified() bool {
+	services := s.config.SnajpagentNew
+	return services != nil && services.ManagedSessionV1 && services.GatewayTurns == GatewayTurnsWrite &&
+		!services.GatewayTextV1
+}
+
+func (s *Server) verifySnajpagentGoalOperator(ctx context.Context) error {
+	installed := s.config.SnajpagentNew
+	if !s.snajpagentGoalLaunchQualified() || installed.CheckOperator == nil {
+		return userstate.ErrGoalPolicyUnavailable
+	}
+	return installed.CheckOperator(ctx)
+}
+
+func (s *Server) snajpagentAutomaticGoalsSupported(ctx context.Context) bool {
+	return s.verifySnajpagentGoalOperator(ctx) == nil &&
+		s.config.SnajpagentNew.CheckGoalPolicy != nil &&
+		s.config.SnajpagentNew.CheckGoalPolicy(ctx) == nil
 }

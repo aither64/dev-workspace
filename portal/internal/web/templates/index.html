@@ -44,7 +44,7 @@
       <div><p class="eyebrow">Start work</p><h2>New session</h2><p class="muted" data-codex-creation-guidance>Codex will decide which repositories the request affects. From {{.HostLabel}}, use <code>dev-session start &lt;short-name&gt;</code>.</p></div>
       <form id="new-session-form" method="post" action="/sessions" class="stack">
         <input type="hidden" name="creation_date" value="{{.CreationDate}}">
-        <label>Backend<select name="backend" data-creation-backend disabled><option value="codex" data-automatic-goals-supported="{{.CodexAutomaticGoalsSupported}}" data-supports-daybreak selected>Codex</option>{{if .PiCreation}}<option value="pi" data-automatic-goals-supported="false">Pi</option>{{end}}{{if .SnajpagentGateway}}<option value="snajpagent" data-fixed-provider="{{.SnajpagentGateway}}" data-text-only data-cli-preview="false" data-automatic-goals-supported="false">snajpagent</option>{{end}}</select></label>
+        <label>Backend<select name="backend" data-creation-backend disabled><option value="codex" data-automatic-goals-supported="{{.CodexAutomaticGoalsSupported}}" data-supports-daybreak selected>Codex</option>{{if .PiCreation}}<option value="pi" data-automatic-goals-supported="false">Pi</option>{{end}}{{if .SnajpagentGateway}}<option value="snajpagent" data-fixed-provider="{{.SnajpagentGateway}}" data-text-only data-cli-preview="false" data-automatic-goals-supported="{{.SnajpagentAutomaticGoalsSupported}}">snajpagent</option>{{end}}</select></label>
         {{if .SnajpagentGateway}}<p class="muted" data-text-creation-help hidden>Enter a text request and add a custom short name under Options.</p>{{end}}
         <p class="muted" data-pi-creation-help hidden>For Pi, select Solo and add a message or files. Leave the name blank for automatic naming. If you attach files without a message, enter a name.</p>
         {{if .PiCreation}}<input type="hidden" name="piProviderDigest" disabled value="{{.PiCreation.Digest}}" data-pi-models="{{.PiCreation.ModelsJSON}}" data-pi-model="{{.PiCreation.Model}}" data-pi-thinking="{{.PiCreation.Thinking}}"><p class="muted" data-pi-provider hidden>Provider: {{.PiCreation.Provider}}</p>{{end}}
@@ -61,7 +61,7 @@
         <label class="checkbox"><input type="checkbox" name="sensitive" value="true"> Sensitive session (records stay local)</label>
         <label class="checkbox"><input type="checkbox" name="daybreak" value="true"> Enable Daybreak for the lead and starting team</label>
         <label class="checkbox"><input name="browserNotificationsEnabled" type="checkbox" checked> Browser notifications for this session</label>
-        {{if .CodexAutomaticGoalsSupported}}<div data-automatic-goals><label class="checkbox"><input name="automaticGoals" type="checkbox" checked> Manage goals automatically</label><p class="muted">Let the lead create and update a goal for work you request in chat.</p></div>{{end}}
+        {{if or .CodexAutomaticGoalsSupported .SnajpagentAutomaticGoalsSupported}}<div data-automatic-goals><label class="checkbox"><input name="automaticGoals" type="checkbox" checked> Manage goals automatically</label><p class="muted">Let the lead create and update a goal for work you request in chat.</p></div>{{end}}
         <details><summary>Options</summary>
         <div class="stack">
         <label>Custom short name<span data-creation-name-optional> (optional)</span><input name="name" maxlength="48" pattern="[A-Za-z0-9][A-Za-z0-9_\-]*" placeholder="api-token-rotation"></label>
@@ -107,7 +107,7 @@
   <template id="session-card-template">{{template "session-card"}}</template>
   <script src="/static/session-attention-store.js?v=4" defer></script>
   <script src="/static/browser-notifications.js?v=6" defer></script>
-  <script src="/static/preparation.js?v=11" defer></script>
+  <script src="/static/preparation.js?v=12" defer></script>
   <script src="/static/app.js?v=118" defer></script>
   <script src="/static/coordination.js?v=7" defer></script>
 </body>

@@ -58,7 +58,8 @@ func (r ManagedResumeSpec) validateIdentity(original Spec, predecessor LeadCusto
 		w.Action != supervisor.WorkerResume || w.Name != "" || w.SessionID != predecessor.Owner.SessionID ||
 		w.PreviousRequestID != oldWorker.ID || w.WorkingDirectory != oldWorker.WorkingDirectory ||
 		w.ConfigDigest != oldWorker.ConfigDigest || w.ManagedNewV1 == "" || w.ManagedNewV1 != oldWorker.ManagedNewV1 ||
-		w.AllowPrimarySelection != oldWorker.AllowPrimarySelection || projection.IsZero() ||
+		w.AllowPrimarySelection != oldWorker.AllowPrimarySelection ||
+		w.GoalPolicyV1 != oldWorker.GoalPolicyV1 || projection.IsZero() ||
 		projection.Predecessor.Host != predecessor.Supervisor || projection.Predecessor.Worker != predecessor.Worker ||
 		projection.Owner != predecessor.Owner {
 		return ErrConflict

@@ -176,3 +176,24 @@ An older package must not be selected over an enabled or pending policy. Removin
 a tool or rolling back a package does not revoke retained native instructions,
 stop an active goal or preserve the reconciliation safeguards. Preserve native
 goals, accounting and existing creation/recovery receipts.
+
+## Managed snajpagent leads
+
+The Goals dialog can show multiple goals on a compatible managed lead.
+Access to goal wording, goal changes and automatic settings is granted
+separately. Editing requires all three permissions and the complete original
+objective from the current goal revision. Usage and time cover the lead's
+work. Goals can share a turn, so their usage totals can overlap. The dialog
+marks usage or time as unknown when the native owner cannot verify it.
+
+Automatic goals start off unless the operator explicitly enables them. The
+portal records the choice under the original managed session identity. It
+confirms the setting with the live writer before permitting work. A pending
+setting leaves Send and goal Resume held. Stop and passive reads remain
+available. Use Retry change to confirm the same choice at an idle boundary.
+Reading settings never enables goals or starts work.
+
+A qualified Fork can copy the verified exchange and its goals. Unfinished
+goals start paused and usage and turn counts start at zero. The child has its
+own policy. A resumed writer and a qualified Fork start with policy held and
+require explicit policy confirmation before admitting new work.

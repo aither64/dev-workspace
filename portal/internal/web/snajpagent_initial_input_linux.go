@@ -221,7 +221,7 @@ func (s *Server) dispatchSnajpagentInitialInputLocked(ctx context.Context, contr
 		return err
 	}
 	if controller.RequireInstalledStartAdmission || mode == GatewayTurnsWrite {
-		if err := observeInstalledSnajpagentInput(ctx, client, receipt.Request); err != nil {
+		if err := s.observeInstalledSnajpagentInput(ctx, client, receipt, spec.Worker.AllowPrimarySelection); err != nil {
 			return err
 		}
 		if err := recheck(ctx); err != nil {
@@ -251,17 +251,25 @@ func snajpagentCommittedInput(native sessionview.Receipt, operationID string) bo
 
 // Read the first observation on the connection that will acquire control.
 // The native commitment independently guards idle admission at the append.
-func observeInstalledSnajpagentInput(ctx context.Context, client *sessionview.Client, request snajpagentNewRequest) error {
+func (s *Server) observeInstalledSnajpagentInput(ctx context.Context, client *sessionview.Client, receipt snajpagentCreationReceipt, selectable bool) error {
 	if !client.Supports("control") || !client.Supports("submit") || !client.Supports("receipts") {
 		return sessionlaunch.ErrHeld
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
 	state, err := client.NextState(ctx)
-	if err != nil || !state.ManagedNewOffV1 || state.Active || state.ActiveTurnID != "" ||
+	request := receipt.Request
+	if err != nil || !snajpagentGoalMarkerMatches(state, receipt.Snajpagent.GoalPolicyV1, selectable) ||
+		state.Active || state.ActiveTurnID != "" ||
 		state.ActiveGoals.Owner != client.Identity() || state.ActiveGoals.ActiveGoalCount != 0 ||
 		state.Provider != string(request.Profile) || state.Model != request.Model || state.Effort != request.Effort {
 		return errors.Join(sessionlaunch.ErrHeld, err)
+	}
+	if receipt.Snajpagent.GoalPolicyV1 {
+		saved, err := s.snajpagentGoalStore().Load(snajpagentGoalPreference(receipt, client.Identity().SessionID))
+		if err != nil || !snajpagentGoalEffective(saved, request.AutomaticGoal, state.GoalPolicy) {
+			return sessionlaunch.ErrHeld
+		}
 	}
 	return nil
 }
@@ -312,7 +320,7 @@ func reconcileSnajpagentInitialInputLocked(ctx context.Context, controller *sess
 			observationCtx, cancel := context.WithTimeout(ctx, time.Second)
 			state, err := client.NextState(observationCtx)
 			cancel()
-			if err != nil || !state.ManagedNewOffV1 {
+			if err != nil || !snajpagentGoalMarkerMatches(state, receipt.Snajpagent.GoalPolicyV1, spec.Worker.AllowPrimarySelection) {
 				return snajpagentObservedInput{}, errors.Join(sessionlaunch.ErrHeld, err)
 			}
 		}

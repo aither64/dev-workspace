@@ -22,6 +22,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"golang.org/x/sys/unix"
 )
 
@@ -61,6 +62,8 @@ type Request struct {
 	// AllowPrimarySelection opts the committed fresh managed owner into exact
 	// idle selection.
 	AllowPrimarySelection bool
+	// GoalPolicyV1 identifies a qualified managed lead, independently of consent.
+	GoalPolicyV1 bool
 	// Fork is the exact inherited pair supplied to a fresh managed child on
 	// sealed descriptor 4. Its canonical digest is ManagedNewV1.
 	Fork ForkSeed
@@ -76,12 +79,14 @@ type ForkWatermark struct {
 // ForkSeed is the bounded private payload for one new gateway-only child.
 // Version is fixed by the launcher and is not caller-controlled.
 type ForkSeed struct {
-	Child     string        `json:"child"`
-	Source    string        `json:"source"`
-	Watermark ForkWatermark `json:"watermark"`
-	Operation string        `json:"operation"`
-	User      string        `json:"user"`
-	Assistant string        `json:"assistant"`
+	Child           string        `json:"child"`
+	Source          string        `json:"source"`
+	Watermark       ForkWatermark `json:"watermark"`
+	Operation       string        `json:"operation"`
+	User            string        `json:"user"`
+	Assistant       string        `json:"assistant"`
+	GoalSetRevision uint64        `json:"goal_set_revision,omitempty"`
+	Goals           ForkGoals     `json:"goals,omitempty"`
 }
 
 func (s ForkSeed) IsZero() bool { return s == (ForkSeed{}) }
@@ -93,6 +98,8 @@ type forkPayload struct {
 
 const forkPayloadBytes = 512 * 1024
 
+const ForkSeedLimit = forkPayloadBytes
+
 func (s ForkSeed) payload() ([]byte, string, error) {
 	if !nativeID(s.Child) || !nativeID(s.Source) || s.Child == s.Source || !nativeID(s.Operation) ||
 		s.Watermark.Sequence == 0 || s.Watermark.End == 0 || !lowerHex(s.Watermark.SHA256, 64) ||
@@ -100,7 +107,16 @@ func (s ForkSeed) payload() ([]byte, string, error) {
 		s.Assistant == "" || len(s.Assistant) > 16*1024 || !utf8.ValidString(s.Assistant) {
 		return nil, "", errors.New("managed Fork requires an exact bounded inherited pair")
 	}
-	body, err := json.Marshal(forkPayload{Version: 1, ForkSeed: s})
+	version := uint8(1)
+	if s.Goals != "" {
+		if !s.Goals.valid() || s.GoalSetRevision == 0 || s.GoalSetRevision > s.Watermark.Sequence {
+			return nil, "", errors.New("managed Fork has an invalid goal directory")
+		}
+		version = 2
+	} else if s.GoalSetRevision != 0 {
+		return nil, "", errors.New("managed Fork has a goal revision without rows")
+	}
+	body, err := json.Marshal(forkPayload{Version: version, ForkSeed: s})
 	if err != nil || len(body) > forkPayloadBytes {
 		return nil, "", errors.New("managed Fork payload exceeds its bound")
 	}
@@ -323,8 +339,16 @@ func verifyManagedNewPolicy(ctx context.Context, req Request, owner Owner, attac
 	if err != nil {
 		return err
 	}
-	if state.ManagedNewSelectV1 != req.AllowPrimarySelection ||
-		state.ManagedNewOffV1 == req.AllowPrimarySelection {
+	expected := sessionview.ManagedGoalPolicy{}
+	if req.GoalPolicyV1 {
+		expected = sessionview.ManagedGoalPolicy{Selectable: req.AllowPrimarySelection, Phase: sessionview.GoalPolicyActive}
+		if req.ResumeCut != "" || !req.Fork.IsZero() {
+			expected.Phase = sessionview.GoalPolicyHeld
+		}
+	}
+	if state.GoalPolicy != expected ||
+		(!req.GoalPolicyV1 && (state.ManagedNewSelectV1 != req.AllowPrimarySelection ||
+			state.ManagedNewOffV1 == req.AllowPrimarySelection)) {
 		return errors.New("native owner did not attest effective managed New policy")
 	}
 	current, err := terminalStatus(ctx, filepath.Join(req.Dotdir, "sessions", owner.SessionID), owner.PID)
@@ -351,7 +375,8 @@ func (r Request) validate() error {
 		}
 		if r.Fork != (ForkSeed{}) {
 			_, digest, err := r.Fork.payload()
-			if err != nil || digest != r.ManagedNewV1 || r.SessionID != "" || r.ResumeCut != "" || r.AllowPrimarySelection {
+			if err != nil || digest != r.ManagedNewV1 || r.SessionID != "" || r.ResumeCut != "" ||
+				r.AllowPrimarySelection || r.Fork.Goals != "" && !r.GoalPolicyV1 {
 				return errors.New("managed Fork requires its exact fresh gateway payload")
 			}
 		} else if r.SessionID == "" {
@@ -361,7 +386,8 @@ func (r Request) validate() error {
 		} else if !ValidResumeCut(r.ResumeCut) {
 			return errors.New("managed resume requires an exact stopped cut")
 		}
-	} else if r.ConfigDigest != "" || r.Cgroup != "" || r.ResumeCut != "" || r.AllowPrimarySelection || r.Fork != (ForkSeed{}) {
+	} else if r.ConfigDigest != "" || r.Cgroup != "" || r.ResumeCut != "" || r.AllowPrimarySelection ||
+		r.GoalPolicyV1 || !r.Fork.IsZero() {
 		return errors.New("managed New launch fields require an input commitment")
 	}
 	paths := []string{r.Executable, r.WorkingDirectory, r.Dotdir, r.ConfigPath}
@@ -405,6 +431,9 @@ func (r Request) command() *exec.Cmd {
 		}
 		if r.AllowPrimarySelection {
 			args = append(args, "--allow-primary-selection")
+		}
+		if r.GoalPolicyV1 {
+			args = append(args, "--goal-policy-v1")
 		}
 	}
 	cmd := exec.Command(r.Executable, args...)

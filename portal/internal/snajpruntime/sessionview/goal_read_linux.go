@@ -27,17 +27,20 @@ var (
 type GoalReadScope struct {
 	Owner           Identity
 	GoalSetRevision uint64
+	Policy          ManagedGoalPolicy
 }
 
 type GoalStatus string
 
 const (
-	GoalActive    GoalStatus = "active"
-	GoalPaused    GoalStatus = "paused"
-	GoalBlocked   GoalStatus = "blocked"
-	GoalCompleted GoalStatus = "completed"
-	GoalCancelled GoalStatus = "cancelled"
-	GoalReplaced  GoalStatus = "replaced"
+	GoalActive        GoalStatus = "active"
+	GoalPaused        GoalStatus = "paused"
+	GoalBlocked       GoalStatus = "blocked"
+	GoalCompleted     GoalStatus = "completed"
+	GoalCancelled     GoalStatus = "cancelled"
+	GoalReplaced      GoalStatus = "replaced"
+	GoalUsageLimited  GoalStatus = "usage_limited"
+	GoalBudgetLimited GoalStatus = "budget_limited"
 )
 
 // GoalRow describes one directory entry. Revision counts changes to wording.
@@ -50,6 +53,15 @@ type GoalRow struct {
 	Turns      uint64
 	Parent     *string
 	ReplacedBy *string
+	Accounting *GoalAccounting
+}
+
+// GoalAccounting is absent for an unknown legacy budget. Inside the
+// projection a nil budget means unlimited and nil totals mean unknown.
+type GoalAccounting struct {
+	TokenBudget *int64
+	TokensUsed  *int64
+	ActiveMS    *int64
 }
 
 // GoalPage retains native directory order. A non-nil Next is the cut for the
@@ -70,6 +82,17 @@ const (
 // ReadGoalPage requests one passive page. Pass nil for the first page, then
 // pass the previous Next. On ErrGoalConflict restart with a fresh observation.
 func (c *Client) ReadGoalPage(ctx context.Context, scope GoalReadScope, after *string) (GoalPage, error) {
+	return c.readGoalPage(ctx, scope, after, false)
+}
+
+func (c *Client) ReadGoalAccountingPage(ctx context.Context, scope GoalReadScope, after *string) (GoalPage, error) {
+	if !scope.Policy.Present() {
+		return GoalPage{}, ErrInvalidInput
+	}
+	return c.readGoalPage(ctx, scope, after, true)
+}
+
+func (c *Client) readGoalPage(ctx context.Context, scope GoalReadScope, after *string, accounting bool) (GoalPage, error) {
 	var cut string
 	if after != nil {
 		cut = *after
@@ -79,10 +102,14 @@ func (c *Client) ReadGoalPage(ctx context.Context, scope GoalReadScope, after *s
 		after = &cut
 	}
 	var page GoalPage
-	err := c.readGoal(ctx, scope, GoalReadCapability, "goal_page", map[string]any{"after": after},
+	request := map[string]any{"after": after}
+	if accounting {
+		request["accounting"] = true
+	}
+	err := c.readGoal(ctx, scope, GoalReadCapability, "goal_page", request,
 		func(reply message) error {
 			var err error
-			page, err = decodeGoalPage(reply, cut)
+			page, err = decodeGoalPage(reply, cut, accounting)
 			return err
 		})
 	if err != nil {
@@ -129,6 +156,9 @@ func (c *Client) readGoal(ctx context.Context, scope GoalReadScope, requestType,
 	if !c.Supports(GoalReadCapability) {
 		return ErrUnsupported
 	}
+	if scope.Policy.Present() && !c.Supports(GoalPolicyCapability) {
+		return ErrUnsupported
+	}
 	if scope.GoalSetRevision > math.MaxInt64 {
 		return ErrInvalidInput
 	}
@@ -137,6 +167,9 @@ func (c *Client) readGoal(ctx context.Context, scope GoalReadScope, requestType,
 		return err
 	}
 	defer done()
+	if scope.Policy.Present() && scope.Policy != c.state.GoalPolicy {
+		return ErrGoalConflict
+	}
 	request["type"], request["session"], request["instance"] = requestType, scope.Owner.SessionID, scope.Owner.InstanceID
 	request["goal_set_revision"] = scope.GoalSetRevision
 	if err := c.send(ctx, request); err != nil {
@@ -158,7 +191,8 @@ func (c *Client) readGoal(ctx context.Context, scope GoalReadScope, requestType,
 	if err := decode(reply); err != nil {
 		return c.fail(ctx, err)
 	}
-	if c.state.ActiveGoals.GoalSetRevision > scope.GoalSetRevision {
+	if c.state.ActiveGoals.GoalSetRevision > scope.GoalSetRevision ||
+		scope.Policy.Present() && scope.Policy != c.state.GoalPolicy {
 		return ErrGoalConflict
 	}
 	return ctx.Err()
@@ -200,7 +234,7 @@ func decodeGoalReply(reply message, scope GoalReadScope, field bool) error {
 	return protocolField("goal reply status")
 }
 
-func decodeGoalPage(reply message, cut string) (GoalPage, error) {
+func decodeGoalPage(reply message, cut string, accounting bool) (GoalPage, error) {
 	var raw []json.RawMessage
 	if len(reply) != 7 || !reply.read("goals", &raw) || len(raw) > goalPageRows {
 		return GoalPage{}, protocolField("goal page")
@@ -212,7 +246,7 @@ func decodeGoalPage(reply message, cut string) (GoalPage, error) {
 	page := GoalPage{Goals: make([]GoalRow, len(raw)), Next: next}
 	seen := make(map[string]bool, len(raw))
 	for i, item := range raw {
-		row, err := decodeGoalRow(item)
+		row, err := decodeGoalRow(item, accounting)
 		if err != nil {
 			return GoalPage{}, err
 		}
@@ -227,10 +261,11 @@ func decodeGoalPage(reply message, cut string) (GoalPage, error) {
 	return page, nil
 }
 
-func decodeGoalRow(raw []byte) (GoalRow, error) {
+func decodeGoalRow(raw []byte, accounting bool) (GoalRow, error) {
 	fields, err := decodeObject(raw)
 	var row GoalRow
-	if err != nil || len(fields) != 7 || !fields.read("id", &row.ID) || !lowerHex(row.ID, 32) ||
+	if err != nil || len(fields) != 7 && !(accounting && len(fields) == 10) ||
+		!fields.read("id", &row.ID) || !lowerHex(row.ID, 32) ||
 		!fields.read("status", &row.Status) || !fields.read("revision", &row.Revision) ||
 		row.Revision == 0 || row.Revision > math.MaxInt64 || !fields.read("locked", &row.Locked) ||
 		!fields.read("turns", &row.Turns) || row.Turns > math.MaxInt64 {
@@ -238,6 +273,10 @@ func decodeGoalRow(raw []byte) (GoalRow, error) {
 	}
 	switch row.Status {
 	case GoalActive, GoalPaused, GoalBlocked, GoalCompleted, GoalCancelled, GoalReplaced:
+	case GoalUsageLimited, GoalBudgetLimited:
+		if !accounting {
+			return GoalRow{}, protocolField("goal row status")
+		}
 	default:
 		return GoalRow{}, protocolField("goal row status")
 	}
@@ -247,7 +286,27 @@ func decodeGoalRow(raw []byte) (GoalRow, error) {
 		return GoalRow{}, protocolField("goal row lineage")
 	}
 	row.Parent, row.ReplacedBy = parent, replacedBy
+	if len(fields) == 10 {
+		budget, budgetOK := nullableGoalCount(fields, "token_budget", 1)
+		tokens, tokensOK := nullableGoalCount(fields, "tokens_used", 0)
+		elapsed, elapsedOK := nullableGoalCount(fields, "active_ms", 0)
+		if !budgetOK || !tokensOK || !elapsedOK {
+			return GoalRow{}, protocolField("goal row accounting")
+		}
+		row.Accounting = &GoalAccounting{TokenBudget: budget, TokensUsed: tokens, ActiveMS: elapsed}
+	}
 	return row, nil
+}
+
+func nullableGoalCount(fields message, key string, minimum int64) (*int64, bool) {
+	if bytes.Equal(fields[key], []byte("null")) {
+		return nil, true
+	}
+	var value int64
+	if !fields.read(key, &value) || value < minimum {
+		return nil, false
+	}
+	return &value, true
 }
 
 func nullableGoalID(fields message, key string) (*string, bool) {

@@ -103,6 +103,10 @@ func (s *Server) continueSnajpagentNew(ctx context.Context, receipt snajpagentCr
 	if !s.config.EnableInternalSnajpagentCreation {
 		return zero, sessionlaunch.ErrHeld
 	}
+	if receipt.Snajpagent.GoalPolicyV1 && (s.config.SnajpagentNew == nil ||
+		!s.config.SnajpagentNew.ManagedSessionV1) {
+		return zero, sessionlaunch.ErrHeld
+	}
 	runtime.gatewayTurns = s.snajpagentGatewayTurns()
 	if installed := s.config.SnajpagentNew; installed != nil {
 		if mode := runtime.gatewayTurns; mode != "" && ((mode != GatewayTurnsRead && mode != GatewayTurnsWrite) || installed.GatewayTextV1) {
@@ -236,9 +240,10 @@ func newSnajpagentLaunchSpec(receipt snajpagentCreationReceipt, runtime snajpage
 	if request.Fork != nil {
 		spec.Worker.Fork = request.Fork.Seed
 	}
-	if runtime.installedWeb || runtime.gatewayTurns != "" || request.Fork != nil {
+	if runtime.installedWeb || runtime.gatewayTurns != "" || request.Fork != nil || ids.GoalPolicyV1 {
 		spec.Worker.ManagedNewV1, _ = receipt.managedCommitment()
 	}
+	spec.Worker.GoalPolicyV1 = ids.GoalPolicyV1
 	spec.Worker.AllowPrimarySelection = request.Fork == nil && runtime.SelectionMenu != nil
 	return spec
 }
@@ -424,6 +429,9 @@ func (s *Server) runSnajpagentNewLocked(ctx context.Context, controller *session
 		(originalWorker.Owner != progress.Lead || originalWorker.Supervisor != progress.Observed || originalWorker.Worker != progress.Worker) {
 		return progress, sessionlaunch.ErrHeld
 	}
+	if err := s.activateInitialSnajpagentGoalPolicy(ctx, receipt, progress, endpoint, admit); err != nil {
+		return progress, err
+	}
 	if err := s.dispatchSnajpagentInitialInputLocked(ctx, &action, receipt, spec, progress, wire, endpoint, preflight); err != nil {
 		return progress, err
 	}
@@ -516,12 +524,18 @@ func verifySnajpagentForkChild(ctx context.Context, spec sessionlaunch.Spec, pro
 		ref.Conversation.NativeID != request.Seed.Child || progress.Observed.ControlGroup == "" {
 		return sessionlaunch.ErrHeld
 	}
-	pin, err := ownerlaunch.PinJournal(ctx, dotdir, filepath.Join(spec.Descriptor.AppStorePath, "bin", "snajpagent"),
+	pin, state, err := ownerlaunch.PinJournalWithState(ctx, dotdir, filepath.Join(spec.Descriptor.AppStorePath, "bin", "snajpagent"),
 		ref.Owner, progress.Observed.ControlGroup)
 	if err != nil {
 		return err
 	}
 	defer pin.Close()
+	if spec.Worker.GoalPolicyV1 &&
+		(!snajpagentGoalIdle(state, sessionview.Identity{SessionID: ref.Owner.SessionID, InstanceID: ref.Owner.InstanceID}) ||
+			state.ActiveGoals.ActiveGoalCount != 0 ||
+			state.GoalPolicy != (sessionview.ManagedGoalPolicy{Phase: sessionview.GoalPolicyHeld})) {
+		return sessionlaunch.ErrHeld
+	}
 	snapshot, err := pin.Snapshot()
 	if err != nil {
 		return err
@@ -529,13 +543,13 @@ func verifySnajpagentForkChild(ctx context.Context, spec sessionlaunch.Spec, pro
 	bound := history.Watermark{Sequence: snapshot.Sequence, End: snapshot.End, SHA256: snapshot.SHA256}
 	pool := history.NewHelperPool()
 	defer pool.Close()
+	origin, err := snajpagentForkPageOrigin(request)
+	if err != nil {
+		return err
+	}
 	source, err := pool.ProtectedForkPagingSource(history.ForkProtectedAdmission{
 		Conversation: ref.Conversation, Pin: pin, PolicyRevision: "protected-fork-v1",
-	}, history.ForkPageOrigin{
-		Source: request.Seed.Source, Watermark: history.Watermark{
-			Sequence: request.Seed.Watermark.Sequence, End: request.Seed.Watermark.End, SHA256: request.Seed.Watermark.SHA256,
-		}, Operation: request.Seed.Operation, SnapshotSHA256: request.SnapshotSHA256,
-	})
+	}, origin)
 	if err != nil {
 		return err
 	}
@@ -548,7 +562,24 @@ func verifySnajpagentForkChild(ctx context.Context, spec sessionlaunch.Spec, pro
 		page.Rows[0].TurnID == "" || page.Rows[0].TurnID != page.Rows[1].TurnID {
 		return errors.Join(sessionlaunch.ErrHeld, err)
 	}
+	if err := pin.Recheck(ctx); err != nil {
+		return err
+	}
 	return ctx.Err()
+}
+
+func snajpagentForkPageOrigin(request snajpagentForkRequest) (history.ForkPageOrigin, error) {
+	origin := history.ForkPageOrigin{
+		Source: request.Seed.Source, Watermark: history.Watermark{
+			Sequence: request.Seed.Watermark.Sequence, End: request.Seed.Watermark.End, SHA256: request.Seed.Watermark.SHA256,
+		}, Operation: request.Seed.Operation, SnapshotSHA256: request.SnapshotSHA256,
+	}
+	if request.Seed.Goals == "" {
+		return origin, nil
+	}
+	digest, err := request.Seed.SHA256()
+	origin.SeedSHA256 = digest
+	return origin, err
 }
 
 func (s *Server) openSnajpagentNewDelivery(ctx context.Context, transition *os.File, runtime snajpagentNewRuntime) (snajpagentDeliveryStore, error) {

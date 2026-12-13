@@ -215,7 +215,9 @@ func verifySnajpagentManagedResume(ctx context.Context, successor sessionlaunch.
 	selectable := successor.Spec.Worker.AllowPrimarySelection
 	if stateErr != nil || recheckErr != nil || closeErr != nil || authorityErr != nil || state.Active || state.ActiveTurnID != "" ||
 		state.Sequence != watermark.Sequence || state.End != watermark.End || state.SHA256 != watermark.SHA256 ||
-		state.ManagedNewSelectV1 != selectable || state.ManagedNewOffV1 == selectable {
+		!snajpagentGoalMarkerMatches(state, successor.Spec.Worker.GoalPolicyV1, selectable) ||
+		(successor.Spec.Worker.GoalPolicyV1 &&
+			state.GoalPolicy != (sessionview.ManagedGoalPolicy{Selectable: selectable, Phase: sessionview.GoalPolicyHeld})) {
 		return errors.Join(sessionlaunch.ErrHeld, stateErr, recheckErr, closeErr, authorityErr)
 	}
 	detachedErr := ownerlaunch.VerifyDetached(ctx, dotdir, executable, successor.Owner)

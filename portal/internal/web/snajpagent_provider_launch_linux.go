@@ -141,7 +141,8 @@ func (s *Server) bindSnajpagentSelectionLaunch(ctx context.Context, lead *snajpa
 }
 
 func currentSnajpagentSelection(lead *snajpagentHistoryLead, state sessionview.State) (snajpagentFrontierSelection, error) {
-	if lead == nil || lead.selectionLaunch == nil || !state.ManagedNewSelectV1 || state.ManagedNewOffV1 ||
+	if lead == nil || lead.selectionLaunch == nil ||
+		!snajpagentGoalMarkerMatches(state, lead.custody.Spec.Worker.GoalPolicyV1, true) ||
 		state.SettingsRevision == "" || state.ProtectedDirectRevision != state.SettingsRevision {
 		return snajpagentFrontierSelection{}, sessionlaunch.ErrHeld
 	}

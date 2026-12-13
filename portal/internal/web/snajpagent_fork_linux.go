@@ -30,12 +30,14 @@ type snajpagentForkForm struct {
 }
 
 type snajpagentForkSource struct {
-	scope     SnajpagentReceiptScope
-	audience  snajpagentHistoryAudience
-	custody   sessionlaunch.LeadCustody
-	selection snajpagentFrontierSelection
-	receipt   snajpagentCreationReceipt
-	snapshot  history.ForkSnapshot
+	scope        SnajpagentReceiptScope
+	audience     snajpagentHistoryAudience
+	custody      sessionlaunch.LeadCustody
+	selection    snajpagentFrontierSelection
+	receipt      snajpagentCreationReceipt
+	snapshot     history.ForkSnapshot
+	goalRevision uint64
+	goals        ownerlaunch.ForkGoals
 }
 
 func (s *Server) snajpagentForkRequest(w http.ResponseWriter, r *http.Request, slug string) bool {
@@ -160,7 +162,8 @@ func (s *Server) captureSnajpagentFork(ctx context.Context, grant *snajpagentHis
 		}
 		defer lead.release()
 	}
-	if lead.audience != grant.audience || lead.receipt.Request.Fork != nil || lead.automaticGoal ||
+	if lead.audience != grant.audience || lead.receipt.Request.Fork != nil ||
+		(lead.automaticGoal && !lead.custody.Spec.Worker.GoalPolicyV1) ||
 		lead.selection.Selectable || lead.selection.Provider != string(providerconfig.Gateway) ||
 		lead.selection.ConfigDigest != lead.custody.Spec.Worker.ConfigDigest {
 		return result, nil, sessionlaunch.ErrHeld
@@ -197,7 +200,35 @@ func (s *Server) captureSnajpagentFork(ctx context.Context, grant *snajpagentHis
 	if err != nil {
 		return result, nil, err
 	}
-	source, err := grant.helpers.ProtectedSnapshotSource(history.ProtectedAdmission{
+	client, check, err := ownerlaunch.ConnectView(ctx, dotdir, executable, lead.custody.Owner, group)
+	if err != nil {
+		return result, nil, err
+	}
+	defer client.Close()
+	watermark := sessionview.DirectWatermark{Sequence: bound.Sequence, End: bound.End, SHA256: bound.SHA256}
+	protected := grant.helpers.ProtectedSnapshotSource
+	var goals ownerlaunch.ForkGoals
+	var revision uint64
+	if lead.custody.Spec.Worker.GoalPolicyV1 {
+		gate := func(ctx context.Context) error {
+			installed := s.config.SnajpagentNew
+			if s.verifySnajpagentGoalOperator(ctx) != nil || installed.CheckGoalField == nil ||
+				installed.CheckGoalField(ctx) != nil || check(ctx) != nil || pin.Recheck(ctx) != nil {
+				return sessionlaunch.ErrHeld
+			}
+			return s.checkSnajpagentForkGrant(ctx, grant, snajpagentForkSource{
+				scope: scope, audience: lead.audience, custody: lead.custody, selection: lead.selection,
+			})
+		}
+		goals, revision, err = captureSnajpagentForkGoals(ctx, client, watermark, gate)
+		if err != nil {
+			return result, nil, err
+		}
+		if goals != "" {
+			protected = grant.helpers.ProtectedGoalSnapshotSource
+		}
+	}
+	source, err := protected(history.ProtectedAdmission{
 		Conversation: lead.audience.handle.Conversation, Pin: pin, PolicyRevision: "protected-fork-snapshot-v1",
 		InitialSequence: lead.custody.Input.Sequence, InitialID: lead.custody.Input.RequestID,
 	})
@@ -212,13 +243,12 @@ func (s *Server) captureSnajpagentFork(ctx context.Context, grant *snajpagentHis
 	if err != nil {
 		return result, nil, err
 	}
-	client, check, err := ownerlaunch.ConnectView(ctx, dotdir, executable, lead.custody.Owner, group)
-	if err != nil {
-		return result, nil, err
+	if goals != "" {
+		err = client.GoalSnapshotReady(ctx, watermark, revision)
+	} else {
+		err = client.SnapshotReady(ctx, watermark)
 	}
-	defer client.Close()
-	watermark := sessionview.DirectWatermark{Sequence: snapshot.Watermark.Sequence, End: snapshot.Watermark.End, SHA256: snapshot.Watermark.SHA256}
-	if err := client.SnapshotReady(ctx, watermark); err != nil {
+	if err != nil {
 		return result, nil, err
 	}
 	if err := check(ctx); err != nil || pin.Recheck(ctx) != nil || s.checkSnajpagentForkGrant(ctx, grant, snajpagentForkSource{
@@ -227,12 +257,19 @@ func (s *Server) captureSnajpagentFork(ctx context.Context, grant *snajpagentHis
 		return result, nil, sessionlaunch.ErrHeld
 	}
 	result = snajpagentForkSource{scope: scope, audience: lead.audience, custody: lead.custody,
-		selection: lead.selection, receipt: lead.receipt, snapshot: snapshot}
+		selection: lead.selection, receipt: lead.receipt, snapshot: snapshot, goals: goals, goalRevision: revision}
 	keepPin = true
 	release = func(ctx context.Context) error {
 		defer pin.Close()
 		if pin.Recheck(ctx) != nil || check(ctx) != nil || s.checkSnajpagentForkGrant(ctx, grant, result) != nil {
 			return sessionlaunch.ErrHeld
+		}
+		if result.goals != "" {
+			installed := s.config.SnajpagentNew
+			if s.verifySnajpagentGoalOperator(ctx) != nil || installed.CheckGoalField == nil ||
+				installed.CheckGoalField(ctx) != nil {
+				return sessionlaunch.ErrHeld
+			}
 		}
 		return nil
 	}
@@ -275,6 +312,7 @@ func (s *Server) newSnajpagentForkReceipt(ctx context.Context, source snajpagent
 		Watermark: ownerlaunch.ForkWatermark{Sequence: source.snapshot.Watermark.Sequence, End: source.snapshot.Watermark.End,
 			SHA256: source.snapshot.Watermark.SHA256},
 		Operation: hex.EncodeToString(random[144:160]), User: source.snapshot.User, Assistant: source.snapshot.Assistant,
+		GoalSetRevision: source.goalRevision, Goals: source.goals,
 	}
 	receipt := snajpagentCreationReceipt{
 		Schema: snajpagentForkReceiptSchema, WorkspaceName: s.config.WorkspaceName, Workspace: s.config.Workspace,
@@ -295,6 +333,7 @@ func (s *Server) newSnajpagentForkReceipt(ctx context.Context, source snajpagent
 		Snajpagent: snajpagentCreationIdentity{
 			BackendContract: 1, SessionIncarnation: hex.EncodeToString(random[32:64]), LeadIncarnation: hex.EncodeToString(random[64:96]),
 			HostInstanceID: native[0], HostRequestID: native[1], WorkerRequestID: native[2], ConfigDigest: planDigest(string(prepared.INI)),
+			GoalPolicyV1: s.snajpagentGoalLaunchQualified(),
 		},
 	}
 	return receipt, config, receipt.validate(s.config.WorkspaceName, s.config.Workspace, slug)
@@ -403,6 +442,7 @@ func (s *Server) withSnajpagentForkDestinationLocks(ctx context.Context, transit
 		return sessionlaunch.ErrHeld
 	}
 	if err := s.requireSnajpagentCreationAdmission(ctx, transition, receipt); err != nil {
+		_ = releaseSource(context.WithoutCancel(ctx))
 		return err
 	}
 	operationErr := operation(creation, destinationLock)
@@ -428,5 +468,6 @@ func sameSnajpagentForkIntent(prior, candidate snajpagentCreationReceipt, source
 		fork.Seed.Watermark == (ownerlaunch.ForkWatermark{Sequence: source.snapshot.Watermark.Sequence,
 			End: source.snapshot.Watermark.End, SHA256: source.snapshot.Watermark.SHA256}) &&
 		fork.Seed.User == source.snapshot.User && fork.Seed.Assistant == source.snapshot.Assistant &&
+		fork.Seed.GoalSetRevision == source.goalRevision && fork.Seed.Goals == source.goals &&
 		prior.validate(candidate.WorkspaceName, candidate.Workspace, candidate.Request.Slug) == nil
 }

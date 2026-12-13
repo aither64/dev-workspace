@@ -317,7 +317,7 @@ func selectionLaunch(live LiveLead, origin Origin) (*SelectionLaunch, error) {
 		Dotdir: filepath.Join(member, "dotdir"), ConfigPath: filepath.Join(member, "config-"+request.ID+".ini"),
 		AuthDirectory: native.AuthDirectory, Environment: slices.Clone(native.Environment), Name: request.Name,
 		ManagedNewV1: request.ManagedNewV1, ConfigDigest: request.ConfigDigest,
-		Cgroup: live.Supervisor.ControlGroup, AllowPrimarySelection: true,
+		Cgroup: live.Supervisor.ControlGroup, AllowPrimarySelection: true, GoalPolicyV1: request.GoalPolicyV1,
 	}
 	if native.Environment != nil || !absolute(native.AuthDirectory) || !reflect.DeepEqual(native, expected) ||
 		launch.Catalog.Owner != origin.Owner || launch.Catalog.SettingsRevision != "" ||
@@ -399,10 +399,15 @@ func (l SelectionLaunch) permitsRecord(saved record) bool {
 
 func validateManagedState(state sessionview.State, launch *SelectionLaunch) error {
 	if launch != nil {
-		if state.ManagedNewSelectV1 && !state.ManagedNewOffV1 {
+		if launch.Request.GoalPolicyV1 {
+			if state.GoalPolicy.Present() && state.GoalPolicy.Selectable &&
+				state.GoalPolicy.Phase == sessionview.GoalPolicyActive {
+				return nil
+			}
+		} else if state.ManagedNewSelectV1 && !state.ManagedNewOffV1 {
 			return nil
 		}
-	} else if !state.ManagedNewSelectV1 && !state.ManagedNewOffV1 {
+	} else if !state.ManagedNewSelectV1 && !state.ManagedNewOffV1 && !state.GoalPolicy.Present() {
 		return nil
 	}
 	return errEvidence

@@ -419,6 +419,9 @@ func (op *snajpagentWebDirect) Send(ctx context.Context, identity backend.Identi
 				return op.checkAction(ctx)
 			},
 			selection: func(ctx context.Context, _ snajpagentDirectIntent, snapshot ownerlaunch.JournalSnapshot, state sessionview.State) error {
+				if op.server.checkSnajpagentEffectiveGoalPolicy(ctx, op.lead, state) != nil {
+					return errSnajpagentDirectSelection
+				}
 				pinned := snajpagentPinnedHistory{
 					snapshot: snapshot, bound: history.Watermark{Sequence: snapshot.Sequence, End: snapshot.End, SHA256: snapshot.SHA256},
 				}

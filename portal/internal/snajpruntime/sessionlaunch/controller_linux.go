@@ -166,13 +166,14 @@ func (s Spec) validate(workspace string) error {
 		!utf8.ValidString(w.Name) || strings.ContainsFunc(w.Name, unicode.IsControl) ||
 		w.SessionID != "" || w.PreviousRequestID != "" ||
 		(w.AllowPrimarySelection && w.ManagedNewV1 == "") ||
+		(w.GoalPolicyV1 && (w.Member != "lead" || w.ManagedNewV1 == "")) ||
 		(w.ManagedNewV1 != "" && (!hex64.MatchString(w.ManagedNewV1) || w.AddID != "" || w.MemberIncarnation != "")) {
 		return ErrConflict
 	}
 	if s.isFork() {
 		digest, err := w.Fork.SHA256()
 		if err != nil || digest != w.ManagedNewV1 || s.InitialOperationID != w.Fork.Operation ||
-			w.AllowPrimarySelection || w.Fork.Child == w.Fork.Source {
+			w.AllowPrimarySelection || w.Fork.Child == w.Fork.Source || w.Fork.Goals != "" && !w.GoalPolicyV1 {
 			return ErrConflict
 		}
 	}

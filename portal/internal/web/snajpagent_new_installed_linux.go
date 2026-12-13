@@ -68,9 +68,13 @@ func (s *Server) bindInstalledPairedNew(runtime *snajpagentNewRuntime, installed
 		text := strings.TrimSpace(input.Text)
 		if s.config.SnajpagentNew != installed || installed.GatewayTurns != GatewayTurnsWrite || installed.GatewayTextV1 ||
 			installed.GatewayProvider != gateway || request.HostProvider != gateway || gateway == "openai" ||
-			request.Profile != providerconfig.Gateway || request.AutomaticGoal || len(input.AttachmentIDs) != 0 ||
+			request.Profile != providerconfig.Gateway || len(input.AttachmentIDs) != 0 ||
 			input.BrowserID != request.PreparationID || text == "" || strings.HasPrefix(text, "/") ||
 			input.WireSHA256 != planDigest(text) {
+			return sessionlaunch.ErrHeld
+		}
+		if request.AutomaticGoal && (!receipt.Snajpagent.GoalPolicyV1 || installed.CheckGoalPolicy == nil ||
+			installed.CheckGoalPolicy(ctx) != nil) {
 			return sessionlaunch.ErrHeld
 		}
 		return receipt.validate(scope.WorkspaceName, scope.Workspace, request.Slug)
@@ -118,7 +122,7 @@ func (s *Server) checkSnajpagentNewActionPolicy(ctx context.Context, receipt sna
 		request := receipt.Request
 		if installed.GatewayTurns != GatewayTurnsWrite || installed.GatewayTextV1 || policy == nil ||
 			request.Profile != providerconfig.Gateway || request.HostProvider != installed.GatewayProvider ||
-			request.AutomaticGoal || len(request.InitialInput.AttachmentIDs) != 0 ||
+			len(request.InitialInput.AttachmentIDs) != 0 ||
 			(s.installedTeams != nil && s.installedTeams.Managed) {
 			return sessionlaunch.ErrHeld
 		}
@@ -168,7 +172,7 @@ func (s *Server) installedSnajpagentSelection(request snajpagentNewRequest) (pro
 		return providerconfig.Config{}, sessionlaunch.ErrHeld
 	}
 	if countOff && (request.HostProvider != installed.GatewayProvider ||
-		request.Profile != providerconfig.Gateway || request.AutomaticGoal) {
+		request.Profile != providerconfig.Gateway || request.AutomaticGoal && !s.snajpagentGoalLaunchQualified()) {
 		return providerconfig.Config{}, sessionlaunch.ErrHeld
 	}
 	read := installed.readProviderCatalog

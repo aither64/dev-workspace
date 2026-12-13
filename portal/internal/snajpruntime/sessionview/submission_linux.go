@@ -186,6 +186,17 @@ func (c *Client) retainTerminal(reply message) error {
 	if c.pendingID == "" || c.terminal.Status != "" {
 		return ErrProtocol
 	}
+	if c.pendingGoal.RequestID != "" {
+		if c.terminalGoal.Status != "" {
+			return ErrProtocol
+		}
+		receipt, err := c.decodeGoalReceipt(reply, c.pendingGoal, false)
+		if err != nil || receipt.Status == Pending {
+			return ErrProtocol
+		}
+		c.terminalGoal = receipt
+		return nil
+	}
 	if c.pendingPause.RequestID != "" {
 		if c.terminalPause.Status != "" {
 			return ErrProtocol

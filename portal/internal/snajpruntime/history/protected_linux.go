@@ -170,7 +170,7 @@ type protectedScope struct {
 	initial         protectedInitial
 	direct          uint64
 	paging          bool
-	snapshot        bool
+	snapshot        uint8
 	fork            protectedFork
 }
 
@@ -178,13 +178,24 @@ type protectedFork struct {
 	Source         string          `json:"source"`
 	Watermark      helperWatermark `json:"watermark"`
 	Operation      string          `json:"operation"`
-	SnapshotSHA256 string          `json:"snapshot_sha256"`
+	SnapshotSHA256 string          `json:"snapshot_sha256,omitempty"`
+	SeedSHA256     string          `json:"seed_sha256,omitempty"`
+	PairSHA256     string          `json:"-"`
 }
 
 func (fork protectedFork) valid(child string) bool {
 	bound := Watermark(fork.Watermark)
 	return lowerHex(fork.Source, 32) && fork.Source != child && bound.valid() &&
-		lowerHex(fork.Operation, 32) && lowerHex(fork.SnapshotSHA256, 64)
+		lowerHex(fork.Operation, 32) &&
+		(fork.SeedSHA256 == "" && lowerHex(fork.SnapshotSHA256, 64) && fork.PairSHA256 == "" ||
+			fork.SnapshotSHA256 == "" && lowerHex(fork.SeedSHA256, 64) && lowerHex(fork.PairSHA256, 64))
+}
+
+func (fork protectedFork) pairSHA256() string {
+	if fork.SeedSHA256 != "" {
+		return fork.PairSHA256
+	}
+	return fork.SnapshotSHA256
 }
 
 func (scope protectedScope) watermark() Watermark {
@@ -219,7 +230,11 @@ func (p *HelperPool) ProtectedPagingSource(admission ProtectedAdmission) (*Prote
 // ProtectedSnapshotSource prepares the exact original pair at one closed
 // parent frontier. The caller retains the pin and authority through transfer.
 func (p *HelperPool) ProtectedSnapshotSource(admission ProtectedAdmission) (*ProtectedSource, error) {
-	return p.openProtectedSource(admission, protectedScope{snapshot: true})
+	return p.openProtectedSource(admission, protectedScope{snapshot: 1})
+}
+
+func (p *HelperPool) ProtectedGoalSnapshotSource(admission ProtectedAdmission) (*ProtectedSource, error) {
+	return p.openProtectedSource(admission, protectedScope{snapshot: 2})
 }
 
 // ForkPageOrigin is the immutable parent proof projected by the child's
@@ -229,16 +244,21 @@ type ForkPageOrigin struct {
 	Watermark      Watermark
 	Operation      string
 	SnapshotSHA256 string
+	SeedSHA256     string
 }
 
 // ProtectedForkPagingSource prepares the child's ordinary retained pager with
 // its exact inherited origin replacing the original Submit projection.
 func (p *HelperPool) ProtectedForkPagingSource(admission ForkProtectedAdmission, origin ForkPageOrigin) (*ProtectedSource, error) {
-	return p.openProtectedSource(ProtectedAdmission{Conversation: admission.Conversation, Pin: admission.Pin,
-		PolicyRevision: admission.PolicyRevision}, protectedScope{paging: true, fork: protectedFork{
+	fork := protectedFork{
 		Source: origin.Source, Watermark: helperWatermark(origin.Watermark), Operation: origin.Operation,
 		SnapshotSHA256: origin.SnapshotSHA256,
-	}})
+	}
+	if origin.SeedSHA256 != "" {
+		fork.SeedSHA256, fork.PairSHA256, fork.SnapshotSHA256 = origin.SeedSHA256, origin.SnapshotSHA256, ""
+	}
+	return p.openProtectedSource(ProtectedAdmission{Conversation: admission.Conversation, Pin: admission.Pin,
+		PolicyRevision: admission.PolicyRevision}, protectedScope{paging: true, fork: fork})
 }
 
 func (p *HelperPool) newProtectedPagingSource(admission ProtectedAdmission) (*ProtectedSource, error) {
@@ -273,10 +293,10 @@ func (p *HelperPool) protectedSource(ref agentbackend.ConversationRef, revision 
 		!bound.valid() || bound.End <= binaryHeaderBytes ||
 		(scope.fork == (protectedFork{}) && (initial.Sequence == 0 || initial.Sequence >= bound.Sequence ||
 			bound.Sequence-initial.Sequence < 3 || !lowerHex(initial.ID, 32))) ||
-		(scope.fork != (protectedFork{}) && (!scope.paging || scope.snapshot || scope.direct != 0 ||
+		(scope.fork != (protectedFork{}) && (!scope.paging || scope.snapshot != 0 || scope.direct != 0 ||
 			!scope.fork.valid(ref.NativeID) || bound.Sequence < 2)) ||
-		(scope.direct != 0 && (scope.direct != protectedDirectTurns || scope.paging || scope.snapshot)) ||
-		(scope.snapshot && scope.paging) {
+		(scope.direct != 0 && (scope.direct != protectedDirectTurns || scope.paging || scope.snapshot != 0)) ||
+		(scope.snapshot != 0 && scope.paging) {
 		return nil, ErrSourceLost
 	}
 	if !scope.paging && bound.End > protectedBoundBytes {
@@ -314,7 +334,7 @@ func (s *ProtectedSource) ReadHistoryPage(ctx context.Context, req PageRequest) 
 	if s.source.key.protected.paging {
 		return s.source.readProtectedPaging(ctx, req)
 	}
-	if s.source.key.protected.snapshot {
+	if s.source.key.protected.snapshot != 0 {
 		return NativePage{}, ErrSourceLost
 	}
 	if !s.source.protectedRequest(req) {
@@ -349,7 +369,7 @@ func (s *ProtectedSource) ReadForkSnapshot(ctx context.Context, req PageRequest)
 	if err := ctx.Err(); err != nil {
 		return ForkSnapshot{}, err
 	}
-	if !s.source.key.protected.snapshot || !s.source.protectedRequest(req) {
+	if s.source.key.protected.snapshot == 0 || !s.source.protectedRequest(req) {
 		return ForkSnapshot{}, ErrSourceLost
 	}
 	if err := s.recheck(ctx); err != nil {
@@ -462,9 +482,7 @@ func (child *historyChild) protectedPage(ref agentbackend.ConversationRef, scope
 		Directory: protectedIdentity(scope.source.Directory), Journal: protectedIdentity(scope.source.Journal),
 		Direct: scope.direct,
 	}
-	if scope.snapshot {
-		req.Snapshot = 1
-	}
+	req.Snapshot = scope.snapshot
 	fields, err := child.exchangeProtected(req)
 	if err != nil {
 		return NativePage{}, err
@@ -531,7 +549,7 @@ func readProtectedObject(raw []byte, maxFields int) helperFields {
 }
 
 func decodeProtectedPage(fields helperFields, session string, req protectedRequest) ([]Row, error) {
-	if req.Snapshot > 1 || req.Snapshot != 0 && req.Direct != 0 {
+	if req.Snapshot > 2 || req.Snapshot != 0 && req.Direct != 0 {
 		return nil, ErrSourceLost
 	}
 	var kind string
@@ -545,8 +563,15 @@ func decodeProtectedPage(fields helperFields, session string, req protectedReque
 	var first, last uint64
 	bound, ok := readHelperWatermark(fields["watermark"])
 	wantKind, wantFields := "protected_initial_page", 10
-	if req.Snapshot == 1 {
+	if req.Snapshot != 0 {
 		wantKind = "protected_snapshot"
+		if req.Snapshot == 2 {
+			var version uint8
+			if !fields.read("snapshot", &version) || version != req.Snapshot {
+				return nil, ErrSourceLost
+			}
+			wantFields++
+		}
 	}
 	if req.Direct == protectedDirectTurns {
 		var direct uint64
@@ -578,7 +603,7 @@ func decodeProtectedPage(fields helperFields, session string, req protectedReque
 	if err != nil || len(rows) != 2 || !proof.bindRows(rows, req.Initial.Sequence) {
 		return nil, ErrSourceLost
 	}
-	if req.Snapshot == 1 && (rows[0].Text == "" || rows[1].Text == "") {
+	if req.Snapshot != 0 && (rows[0].Text == "" || rows[1].Text == "") {
 		return nil, ErrSourceLost
 	}
 	return rows, nil
@@ -718,7 +743,11 @@ func readProtectedFork(raw json.RawMessage, actual *protectedFork) bool {
 	fields := readProtectedObject(raw, 4)
 	bound, ok := readHelperWatermark(fields["watermark"])
 	if len(fields) != 4 || !ok || !fields.read("source", &actual.Source) ||
-		!fields.read("operation", &actual.Operation) || !fields.read("snapshot_sha256", &actual.SnapshotSHA256) {
+		!fields.read("operation", &actual.Operation) {
+		return false
+	}
+	if !fields.read("snapshot_sha256", &actual.SnapshotSHA256) &&
+		!fields.read("seed_sha256", &actual.SeedSHA256) {
 		return false
 	}
 	actual.Watermark = helperWatermark(bound)
@@ -727,6 +756,7 @@ func readProtectedFork(raw json.RawMessage, actual *protectedFork) bool {
 
 func echoesProtectedFork(raw json.RawMessage, want protectedFork) bool {
 	var actual protectedFork
+	want.PairSHA256 = ""
 	return readProtectedFork(raw, &actual) && actual == want
 }
 
@@ -985,7 +1015,7 @@ func decodeProtectedPairs(fields helperFields, bound Watermark, req protectedPag
 				turnID == responseID || turnID == itemID || responseID == itemID ||
 				rows[i].Role != "user" || rows[i].ID != "fork/"+requestID+"/user" || rows[i].Text == "" ||
 				rows[i+1].Role != "assistant" || rows[i+1].ID != "fork/"+itemID+"/assistant" || rows[i+1].Text == "" ||
-				ForkSnapshotSHA256(rows[i].Text, rows[i+1].Text) != req.Fork.SnapshotSHA256 {
+				ForkSnapshotSHA256(rows[i].Text, rows[i+1].Text) != req.Fork.pairSHA256() {
 				return nil, 0, ErrSourceLost
 			}
 			rows[i].TurnID, rows[i+1].TurnID = turnID, turnID

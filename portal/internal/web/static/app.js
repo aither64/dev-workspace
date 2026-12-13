@@ -2055,6 +2055,8 @@
     return clear;
   };
 
+  const loadGoalPolicy = () => import("/static/goal-ui.js?v=5");
+
   const mountProtectedLeadConversation = ({body, page, browser, assets, request, fetchRequest}) => {
     const slug = body.dataset.session;
     const {conversationScope: scope, sessionBackend: backend} = body.dataset;
@@ -2064,7 +2066,8 @@
     const entries = page.getElementById("transcript-entries");
     const notice = page.getElementById("conversation-connection");
     const transcript = paging ? page.getElementById("transcript") : null;
-    let retired = false, navigating = false, goalView = null;
+    const goalSettings = page.getElementById("protected-goal-settings");
+    let retired = false, navigating = false, goalView = null, protectedGoalPolicy = null;
     const client = createProtectedLeadClient({slug, scope, paging, direct, request, onRetired: retire});
     if (!entries || !notice) return;
     if (!client || !hasTranscriptPagingHelpers(assets)) {
@@ -2102,6 +2105,7 @@
     const currentScope = () => !page.hidden && body.dataset.session === slug && body.dataset.sessionBackend === backend &&
       body.dataset.conversationScope === scope &&
       (body.dataset.protectedPaging === "true") === paging && (body.dataset.protectedDirectKey || "") === directKey;
+    const currentGoalScope = () => !retired && currentScope();
     const consume = () => {
       displayedFrontier = "";
       newestFence.abort();
@@ -2138,6 +2142,7 @@
       clear();
       composer?.pause();
       goalView?.invalidate?.();
+      protectedGoalPolicy?.suspend();
       clearResources?.();
       sync?.destroy();
       showConnectionLoss("Conversation backend is unavailable", () => {
@@ -2155,8 +2160,10 @@
           (!paging && (result.hasOlder || result.entries.length !== 2)) ||
           !result.entries.length || result.entries.length % 2 !== 0 ||
           result.entries.some((entry, index) => typeof entry?.text !== "string" ||
-            (index % 2 === 0 ? entry.kind !== "userMessage" || !/^event\/[1-9][0-9]*\/input_received$/.test(entry.itemId) :
-              entry.kind !== "agentMessage" || !/^[0-9a-f]{32}\/0$/.test(entry.itemId)))) {
+            (index % 2 === 0 ? entry.kind !== "userMessage" ||
+              !/^(?:event\/[1-9][0-9]*\/input_received|fork\/[0-9a-f]{32}\/user)$/.test(entry.itemId) :
+              entry.kind !== "agentMessage" ||
+              !/^(?:[0-9a-f]{32}\/0|fork\/[0-9a-f]{32}\/assistant)$/.test(entry.itemId)))) {
         throw new Error("Conversation backend is unavailable");
       }
       return result;
@@ -2204,6 +2211,7 @@
         displayedFrontier = paging && !history.gap && typeof value === "string" && /^[0-9a-f]{64}$/.test(value) ? value : "";
         retryKind = "";
         composer?.update();
+        if (goalSettings?.open && (reset || changed.size)) void protectedGoalPolicy?.refresh();
       }
       renderHistoryControls();
       if (anchor?.isConnected) {
@@ -2294,8 +2302,9 @@
         if (!currentScope()) { clear(); composer?.pause(); }
       }).observe(body, {attributes: true, attributeFilter: ["data-session", "data-conversation-scope", "data-protected-paging", "data-protected-direct-key"]});
     }
-    if (page.getElementById("goal-strip") && typeof fetchRequest === "function" &&
-        typeof assets.createConversationClient === "function") {
+    const goalStrip = page.getElementById("goal-strip");
+    if (goalStrip && typeof fetchRequest === "function" &&
+        typeof assets.createConversationClient === "function" && typeof assets.mountGoalView === "function") {
       const scopedFetch = (path, options = {}) => {
         if (retired || !currentScope()) return Promise.reject(new Error("Conversation backend is unavailable"));
         const headers = new Headers(options.headers);
@@ -2307,26 +2316,49 @@
           redirect: "error", cache: "no-store"});
       };
       const goals = assets.createConversationClient({id: slug, basePath: "/codex", fetch: scopedFetch});
-      const goalPage = async options => {
-        try { return await goals.goalPage(options); }
+      const scopedGoal = call => async (...args) => {
+        try { return await call(...args); }
         catch (error) {
-          if (!options?.signal?.aborted && error.status === 404 && error.code === "conversation_scope_retired") retire();
+          if (currentGoalScope() && error.status === 404 && error.code === "conversation_scope_retired") retire();
           throw error;
         }
       };
-      import("/static/goal-ui.js?v=3").then(({mountGoalView}) => {
-        if (!retired && currentScope()) goalView = mountGoalView({document: page,
-          isCurrent: () => !retired && currentScope(), directory: {goalPage}});
-      }).catch(() => {
-        const strip = page.getElementById("goal-strip");
-        if (strip) { strip.hidden = false; strip.disabled = true; }
+      const canWrite = () => currentGoalScope() && goalStrip.dataset.goalWrite === "true";
+      const canReadField = () => currentGoalScope() && goalStrip.dataset.goalField === "true";
+      const goalField = scopedGoal(goals.goalField);
+      goalView = assets.mountGoalView({document: page, isCurrent: currentGoalScope,
+        confirm: text => browser.confirm(text), directory: {
+          goalPage: scopedGoal(goals.goalPage), accounting: goalStrip.dataset.goalAccounting === "true",
+          goalField, canReadField, canWrite,
+          readEditObjective: selection => goalField({...selection, field: "objective"}),
+          canEditObjective: () => canWrite() && canReadField() && Boolean(goalSettings),
+          mutateGoalDirectory: scopedGoal(goals.mutateGoalDirectory),
+        }});
+    }
+    if (goalSettings) {
+      void loadGoalPolicy().then(({mountGoalPolicyView}) => {
+        if (!currentGoalScope()) return;
+        const path = `/codex/conversations/${encodeURIComponent(slug)}/goal-policy`;
+        protectedGoalPolicy = mountGoalPolicyView({document: page, path, isCurrent: currentGoalScope,
+          pendingMessage: "The automatic goal setting is pending. Wait for the current turn to finish or use Stop, then select Retry change.",
+          canChange: () => goalSettings.open && currentGoalScope(), request: async (target, options) => {
+            const value = await request(target, {...options, mode: "same-origin", credentials: "same-origin",
+              redirect: "error", cache: "no-store", headers: {"X-Workspace-Conversation-Scope": scope}});
+            protectedGoalPolicy.setIdle(currentGoalScope() && value.idle === true);
+            return value;
+          }});
+        goalSettings.addEventListener("toggle", () => {
+          if (goalSettings.open) void protectedGoalPolicy.refresh();
+          else protectedGoalPolicy.suspend();
+        });
+        if (goalSettings.open) void protectedGoalPolicy.refresh();
       });
     }
     clearResources = mountProtectedResources({
       body, page, browser, assets, request, currentScope: () => !retired && currentScope(),
       isRetired: () => retired, onRetired: retire,
     });
-    const suspend = () => { clear(); composer?.pause(); clearResources?.(); };
+    const suspend = () => { clear(); composer?.pause(); protectedGoalPolicy?.suspend(); clearResources?.(); };
     browser.addEventListener("pagehide", suspend);
     page.addEventListener("visibilitychange", () => { if (page.hidden) suspend(); });
     return {sendFrontier: () => {
@@ -2696,7 +2728,7 @@
   goalIsCurrent = () => !goalPageInvalid && goalBinding() === initialGoalBinding && client.isCurrentConversation();
   if (document.getElementById("goal-strip")) {
     try {
-      const {mountGoalView} = await import("/static/goal-ui.js?v=3");
+      const {mountGoalView} = await import("/static/goal-ui.js?v=5");
       if (goalIsCurrent()) goalView = mountGoalView({document, isCurrent: goalIsCurrent,
         canWrite: () => document.getElementById("goal-strip").dataset.goalWrite === "true" && interactive && !executionHeld,
         readGoal: options => client.goal(options), writeGoal: (change, options) => client.mutateGoal(change, options),
@@ -4070,7 +4102,8 @@
           }
           if (requested === "snajpagent") {
             savedRequest.selectBackend(requested, {provider, model: "", effort: "",
-              ...(original === "codex" && codexPair?.automaticGoals === false ? {automaticGoals:false} : {})}, uploadCount);
+              ...(selectedCreationOption(form)?.dataset.automaticGoalsSupported === "true" ||
+                (original === "codex" && codexPair?.automaticGoals === false) ? {automaticGoals: false} : {})}, uploadCount);
             ++uploadEpoch;
             applyFixedCreationProvider(form, provider);
             form.elements.model.replaceChildren();
@@ -4135,7 +4168,7 @@
         updateManagedFormSubmitEligibility(form, {inFlight: true});
         const creationProgress = timedProgress(progress, "Preparing session");
         try {
-          const pending = savedRequest.submit(creationUploads?.ids() || [], Boolean(form.elements.team));
+          const pending = savedRequest.submit(creationUploads?.ids() || [], !textOnlyCreation(form) && Boolean(form.elements.team));
           lockRequest();
           await pending;
           creationProgress.stop(); followAccepted();
@@ -4799,7 +4832,7 @@
   }
   if (document.getElementById("goal-policy")) {
     try {
-      const {mountGoalPolicyView} = await import("/static/goal-ui.js?v=3");
+      const {mountGoalPolicyView} = await loadGoalPolicy();
       goalPolicyView = mountGoalPolicyView({document, request, path: apiPath(slug, "goal-policy"),
         // Policy activation may finish while execution recovery remains held.
         isCurrent: () => goalIsCurrent(), canChange: () => interactive && body.dataset.archived !== "true"});

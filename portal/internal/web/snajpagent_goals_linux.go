@@ -30,9 +30,12 @@ type snajpagentGoalDirectory struct {
 	connect func(context.Context) (*sessionview.Client, func(context.Context) error, error)
 	field   func(context.Context, backend.Identity, backend.GoalDirectoryScope, string, backend.GoalDirectoryField) error
 	publish func(context.Context, backend.Identity) error
+	managed bool
+	write   func(context.Context, backend.Identity, sessionview.State, backend.GoalAction) error
 }
 
 var _ backend.GoalDirectoryReader = snajpagentGoalDirectory{}
+var _ backend.GoalDirectoryWriter = snajpagentGoalDirectory{}
 var _ backend.Verifier = snajpagentGoalDirectory{}
 
 var snajpagentGoalToken = base64.RawURLEncoding.Strict()
@@ -42,6 +45,7 @@ type snajpagentGoalRead struct {
 	check  func(context.Context) error
 	native sessionview.GoalReadScope
 	scope  backend.GoalDirectoryScope
+	state  sessionview.State
 }
 
 func (d snajpagentGoalDirectory) Verify(ctx context.Context, id backend.Identity) error {
@@ -91,7 +95,7 @@ func (d snajpagentGoalDirectory) open(ctx context.Context, id backend.Identity) 
 		return zero, backend.ErrGoalUnsupported
 	}
 	state, err := client.NextState(ctx)
-	if err != nil || state.ActiveGoals.Owner != d.owner {
+	if err != nil || state.ActiveGoals.Owner != d.owner || state.GoalPolicy.Present() != d.managed {
 		return zero, backend.ErrGoalUnavailable
 	}
 	if err := check(ctx); err != nil {
@@ -100,8 +104,8 @@ func (d snajpagentGoalDirectory) open(ctx context.Context, id backend.Identity) 
 	revision := state.ActiveGoals.GoalSetRevision
 	keep = true
 	return snajpagentGoalRead{
-		client: client, check: check, native: sessionview.GoalReadScope{Owner: d.owner, GoalSetRevision: revision},
-		scope: d.observation(revision),
+		client: client, check: check, native: sessionview.GoalReadScope{Owner: d.owner, GoalSetRevision: revision, Policy: state.GoalPolicy},
+		scope: d.observationAt(revision, state.GoalPolicy), state: state,
 	}, nil
 }
 
@@ -121,7 +125,12 @@ func (d snajpagentGoalDirectory) ReadGoalPage(ctx context.Context, id backend.Id
 		}
 		after = &cut
 	}
-	native, err := read.client.ReadGoalPage(ctx, read.native, after)
+	var native sessionview.GoalPage
+	if d.managed {
+		native, err = read.client.ReadGoalAccountingPage(ctx, read.native, after)
+	} else {
+		native, err = read.client.ReadGoalPage(ctx, read.native, after)
+	}
 	if err != nil {
 		if check := read.check(ctx); check != nil {
 			return zero, check
@@ -136,6 +145,12 @@ func (d snajpagentGoalDirectory) ReadGoalPage(ctx context.Context, id backend.Id
 		page.Goals[i] = backend.GoalDirectoryEntry{
 			ID: row.ID, Status: backend.GoalDirectoryStatus(row.Status), Revision: int64(row.Revision),
 			Locked: row.Locked, Turns: int64(row.Turns), Parent: row.Parent, ReplacedBy: row.ReplacedBy,
+		}
+		if row.Accounting != nil {
+			page.Goals[i].Accounting = &backend.GoalDirectoryAccounting{
+				TokenBudget: row.Accounting.TokenBudget, TokensUsed: row.Accounting.TokensUsed,
+				ActiveMS: row.Accounting.ActiveMS,
+			}
 		}
 	}
 	if native.Next != nil {
@@ -211,10 +226,18 @@ func snajpagentGoalReadError(err error) error {
 }
 
 func (d snajpagentGoalDirectory) observation(revision uint64) backend.GoalDirectoryScope {
+	return d.observationAt(revision, sessionview.ManagedGoalPolicy{})
+}
+
+func (d snajpagentGoalDirectory) observationAt(revision uint64, policy sessionview.ManagedGoalPolicy) backend.GoalDirectoryScope {
 	id, ref := d.identity, d.ref
-	sum := d.mac("snajpagent-goal-directory-v1", id.BackendID, id.ScopeKey, id.ConversationID, id.Directory, id.Generation,
+	values := []string{id.BackendID, id.ScopeKey, id.ConversationID, id.Directory, id.Generation,
 		ref.Session.Workspace, ref.Session.Slug, ref.Session.Incarnation, ref.Member, ref.Incarnation,
-		d.audience, d.grant, d.owner.SessionID, d.owner.InstanceID, strconv.FormatUint(revision, 10))
+		d.audience, d.grant, d.owner.SessionID, d.owner.InstanceID, strconv.FormatUint(revision, 10)}
+	if policy.Present() {
+		values = append(values, strconv.FormatUint(policy.Generation, 10), string(policy.Phase), strconv.FormatBool(policy.Enabled))
+	}
+	sum := d.mac("snajpagent-goal-directory-v1", values...)
 	return backend.GoalDirectoryScope(snajpagentGoalToken.EncodeToString(sum))
 }
 

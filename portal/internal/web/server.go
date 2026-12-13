@@ -363,6 +363,10 @@ type pageData struct {
 	Recovery                     recoveryStatus
 	SourceFileAPI                string
 	ProviderOverviewJSON         string
+
+	SnajpagentAutomaticGoalsSupported bool
+	ProtectedGoalField                bool
+	ProtectedGoalAccounting           bool
 }
 
 type teamRoleOption struct {
@@ -1419,6 +1423,7 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 		BaseURL: s.config.BaseURL, CreationDate: now.Format(time.DateOnly),
 		IndexGeneratedAt: now.Format(time.RFC3339Nano), MaxMessageBytes: session.MaxMessageBytes,
 		AgentTeams: s.agentTeamsPage(), PiCreation: s.piCreationPage(), SnajpagentGateway: s.snajpagentNewGateway(r), CodexAutomaticGoalsSupported: s.codexAutomaticGoalsSupported(),
+		SnajpagentAutomaticGoalsSupported: s.snajpagentAutomaticGoalsSupported(r.Context()),
 	}
 	if !cached.created.IsZero() {
 		data.IndexGeneratedAt = cached.created.Format(time.RFC3339Nano)

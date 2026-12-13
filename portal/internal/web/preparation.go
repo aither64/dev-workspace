@@ -451,7 +451,7 @@ func preparationForm(r *http.Request) (string, preparationInput, error) {
 		input.BrowserNotificationsEnabled = &enabled
 	}
 	if values, found := r.Form["automaticGoals"]; found {
-		if input.Backend == "pi" || len(values) != 1 || (values[0] != "true" && values[0] != "false") || (input.Backend == snajpagentNewBackend && values[0] != "false") {
+		if input.Backend == "pi" || len(values) != 1 || (values[0] != "true" && values[0] != "false") {
 			return "", input, errors.New("invalid automatic goal preference")
 		}
 		enabled := values[0] == "true"

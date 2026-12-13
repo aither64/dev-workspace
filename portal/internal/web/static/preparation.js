@@ -48,7 +48,7 @@
     if (value && value.sensitive === undefined) value = {...value, sensitive: ""};
     if (value && value.browserNotificationsEnabled === undefined) value = {...value, browserNotificationsEnabled: true};
     if (!value || ![2, 3, 4, 5, 6, 7, 8].includes(value.schema) || typeof value.requestId !== "string" || !uuid.test(value.requestId) || !validFields(value) || typeof value.browserNotificationsEnabled !== "boolean" ||
-        (Object.hasOwn(value, "automaticGoals") ? ![6, 7, 8].includes(value.schema) || typeof value.automaticGoals !== "boolean" || (value.schema === 8 && value.automaticGoals) : value.schema === 6 && !value.daybreak) ||
+        (Object.hasOwn(value, "automaticGoals") ? ![6, 7, 8].includes(value.schema) || typeof value.automaticGoals !== "boolean" : value.schema === 6 && !value.daybreak) ||
         (value.migratedUploads !== undefined && typeof value.migratedUploads !== "boolean") ||
         (value.daybreakError !== undefined && (typeof value.daybreakError !== "string" || value.daybreakError.length > 4096)) ||
         (value.catalogRejected !== undefined && typeof value.catalogRejected !== "boolean") ||
@@ -199,7 +199,10 @@
         else if (backend === "snajpagent") {
           if (attachmentCount !== 0) throw new Error("The session draft is invalid.");
           Object.assign(next, {schema: 8, backend, team: "", catalogDigest: "", daybreak: "", provider: fields.provider, model: fields.model, effort: fields.effort});
-          if (fields.automaticGoals === false) next.automaticGoals = false;
+          if (Object.hasOwn(fields, "automaticGoals")) {
+            if (typeof fields.automaticGoals !== "boolean") throw new Error("The session draft is invalid.");
+            next.automaticGoals = fields.automaticGoals;
+          }
         } else {
           Object.assign(next, {model: fields.model, effort: fields.effort, provider: fields.provider || ""});
           if (Object.hasOwn(fields, "automaticGoals")) {

@@ -161,12 +161,18 @@ func openSnajpagentReadyLead(ctx context.Context, scope SnajpagentReceiptScope, 
 }
 
 func matchesSnajpagentLeadCommitment(custody sessionlaunch.LeadCustody, receipt snajpagentCreationReceipt) bool {
+	if custody.Spec.Worker.GoalPolicyV1 != receipt.Snajpagent.GoalPolicyV1 {
+		return false
+	}
 	commitment := custody.Spec.Worker.ManagedNewV1
 	if fork := receipt.Request.Fork; fork != nil {
 		digest, err := fork.Seed.SHA256()
 		return err == nil && commitment == digest && custody.Spec.Worker.Fork == fork.Seed
 	}
 	initial := receipt.Request.InitialInput
+	if receipt.Snajpagent.GoalPolicyV1 && commitment == "" {
+		return false
+	}
 	return commitment == "" || commitment == planDigest(initial.OperationID+initial.WireSHA256)
 }
 

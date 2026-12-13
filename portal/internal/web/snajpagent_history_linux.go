@@ -213,8 +213,13 @@ func (s *Server) resolveSnajpagentHistory(ctx context.Context, request conversat
 	if request.Operation == "interrupt" && request.Method == http.MethodPost && request.Mutation && runtime.services.protected != nil {
 		return s.resolveSnajpagentWebStop(ctx, slug)
 	}
-	if request.Operation == "goal" && request.Method == http.MethodGet && !request.Mutation && runtime.services.protected != nil {
-		return s.resolveSnajpagentProtectedGoals(ctx, slug)
+	if request.Operation == "goal" && runtime.services.protected != nil {
+		if request.Method == http.MethodGet && !request.Mutation {
+			return s.resolveSnajpagentProtectedGoals(ctx, slug, false)
+		}
+		if request.Method == http.MethodPost && request.Mutation {
+			return s.resolveSnajpagentProtectedGoals(ctx, slug, true)
+		}
 	}
 	if request.Mutation || request.Method != http.MethodGet || request.Operation != "thread/page" {
 		return target, sessionlaunch.ErrHeld
@@ -321,7 +326,7 @@ func (s *Server) resolveSnajpagentHistory(ctx context.Context, request conversat
 		Capabilities: conversation.Capabilities{Read: true}, Release: release}, nil
 }
 
-func (s *Server) resolveSnajpagentProtectedGoals(ctx context.Context, slug string) (target conversation.BackendTarget, err error) {
+func (s *Server) resolveSnajpagentProtectedGoals(ctx context.Context, slug string, write bool) (target conversation.BackendTarget, err error) {
 	runtime := s.snajpagentHistory
 	grant := runtime.currentHistoryGrant(ctx)
 	transport, _ := ctx.Value(snajpagentHistoryWriteKey{}).(*snajpagentHistoryTransport)
@@ -336,6 +341,7 @@ func (s *Server) resolveSnajpagentProtectedGoals(ctx context.Context, slug strin
 	stopServer := context.AfterFunc(s.operationContext, cancel)
 	stopGrant := context.AfterFunc(grant.ctx, cancel)
 	var lead *snajpagentHistoryLead
+	var unlockDelivery func()
 	publicationLocked := false
 	retire := false
 	withdrawThrough := uint64(0)
@@ -343,6 +349,9 @@ func (s *Server) resolveSnajpagentProtectedGoals(ctx context.Context, slug strin
 		defer func() {
 			if publicationLocked {
 				runtime.publication.RUnlock()
+			}
+			if unlockDelivery != nil {
+				unlockDelivery()
 			}
 			if lead != nil {
 				lead.release()
@@ -381,6 +390,17 @@ func (s *Server) resolveSnajpagentProtectedGoals(ctx context.Context, slug strin
 	}
 	custody := lead.custody
 	ref := audience.handle.Conversation
+	installed := s.config.SnajpagentNew
+	managed := custody.Spec.Worker.GoalPolicyV1
+	if write {
+		if !managed || s.verifySnajpagentGoalOperator(ctx) != nil || installed.CheckGoalWrite == nil {
+			return target, sessionlaunch.ErrHeld
+		}
+		unlockDelivery, err = s.lockSnajpagentDeliveryDestination(ctx, ref)
+		if err != nil {
+			return target, err
+		}
+	}
 	services := runtime.services.protected
 	group, err := verifySnajpagentHistoryOwner(ctx, services.host, custody)
 	if err != nil {
@@ -409,12 +429,37 @@ func (s *Server) resolveSnajpagentProtectedGoals(ctx context.Context, slug strin
 	directory := snajpagentGoalDirectory{
 		identity: id, ref: ref,
 		owner:    sessionview.Identity{SessionID: custody.Owner.SessionID, InstanceID: custody.Owner.InstanceID},
-		audience: grant.scope, grant: grant.policyRevision, key: runtime.key, read: read,
+		audience: grant.scope, grant: grant.policyRevision, key: runtime.key, read: read, managed: managed,
 		connect: func(ctx context.Context) (*sessionview.Client, func(context.Context) error, error) {
 			return ownerlaunch.ConnectView(ctx,
 				filepath.Join(custody.Spec.InstanceDirectory, "members", "lead", "dotdir"),
 				filepath.Join(custody.Spec.Descriptor.AppStorePath, "bin", "snajpagent"), custody.Owner, group)
 		},
+	}
+	if managed && installed != nil && installed.CheckGoalField != nil {
+		directory.field = func(ctx context.Context, got backend.Identity, _ backend.GoalDirectoryScope,
+			_ string, _ backend.GoalDirectoryField,
+		) error {
+			if got != id || s.config.SnajpagentNew != installed {
+				return sessionlaunch.ErrHeld
+			}
+			return installed.CheckGoalField(ctx)
+		}
+	}
+	if write {
+		directory.write = func(ctx context.Context, got backend.Identity, state sessionview.State, action backend.GoalAction) error {
+			if got != id || s.config.SnajpagentNew != installed ||
+				s.verifySnajpagentGoalOperator(ctx) != nil || installed.CheckGoalWrite(ctx) != nil {
+				return sessionlaunch.ErrHeld
+			}
+			if action == backend.GoalPause {
+				return nil
+			}
+			if action == backend.GoalEdit && (installed.CheckGoalPolicy == nil || installed.CheckGoalPolicy(ctx) != nil) {
+				return sessionlaunch.ErrHeld
+			}
+			return s.checkSnajpagentEffectiveGoalPolicy(ctx, lead, state)
+		}
 	}
 	directory.publish = func(ctx context.Context, got backend.Identity) error {
 		if got != id || publicationLocked || ctx.Err() != nil {
@@ -444,10 +489,23 @@ func (s *Server) resolveSnajpagentProtectedGoals(ctx context.Context, slug strin
 		keep = true
 		return nil
 	}
-	return conversation.BackendTarget{
-		Identity: id, Operations: backend.Operations{Verify: directory, GoalDirectory: directory},
-		Capabilities: conversation.Capabilities{GoalRead: true}, Release: release,
-	}, nil
+	operations := backend.Operations{Verify: directory, GoalDirectory: directory}
+	if write {
+		operations.GoalDirectoryWrite = directory
+	}
+	target = conversation.BackendTarget{Identity: id, Operations: operations,
+		Capabilities: conversation.Capabilities{GoalRead: true, GoalWrite: write}, Release: release}
+	if directory.field != nil {
+		target.PresentGoalField = func(ctx context.Context, got backend.Identity, scope backend.GoalDirectoryScope,
+			goal string, field backend.GoalDirectoryField, value *string,
+		) (*string, error) {
+			if !field.Valid(value) || directory.field(ctx, got, scope, goal, field) != nil {
+				return nil, backend.ErrGoalUnavailable
+			}
+			return value, nil
+		}
+	}
+	return target, nil
 }
 
 func (s *Server) openSnajpagentHistoryLead(ctx context.Context, transition *os.File, store session.BackendBindingStore, binding session.BackendBinding) (sessionlaunch.LeadCustody, error) {
@@ -785,6 +843,11 @@ func (s *Server) dispatchSnajpagentHistory(w http.ResponseWriter, req *http.Requ
 	send := message && s.snajpagentProtectedDirect()
 	stop := req.Method == http.MethodPost && operation == "interrupt"
 	provider := operation == "worker-provider" || operation == "worker-provider/models" || operation == "worker-provider/operation"
+	goalRead := operation == "goal" && req.Method == http.MethodGet
+	goalWrite := operation == "goal" && req.Method == http.MethodPost && req.URL.RawQuery == "view=directory"
+	goalPolicy := operation == "goal-policy" && req.URL.RawQuery == "" &&
+		(req.Method == http.MethodGet || req.Method == http.MethodPost)
+	goalPolicyWrite := goalPolicy && req.Method == http.MethodPost
 	if !managed && !stop && !provider && !(message && len(req.Header.Values(snajpagentSendFrontierHeader)) != 0) {
 		if !send {
 			return false
@@ -799,13 +862,14 @@ func (s *Server) dispatchSnajpagentHistory(w http.ResponseWriter, req *http.Requ
 	if handler == nil || s.snajpagentHistory.services.protected == nil ||
 		len(values) != 1 || member != "" || req.URL.ForceQuery ||
 		req.URL.EscapedPath() != "/codex/conversations/"+slug+"/"+operation ||
-		(!send && !stop && !provider && (operation != "thread/page" || req.Method != http.MethodGet ||
-			req.URL.RawQuery != "" && !s.snajpagentProtectedPaging())) {
+		(!send && !stop && !provider && !goalRead && !goalWrite && !goalPolicy &&
+			(operation != "thread/page" || req.Method != http.MethodGet ||
+				req.URL.RawQuery != "" && !s.snajpagentProtectedPaging())) {
 		refuseSnajpagentHTTP(w, req, http.NotFound)
 		return true
 	}
 	if runtime := s.snajpagentHistoryIssuer(); runtime != nil {
-		if !send && !stop && !provider && !s.snajpagentHistoryIngress(req) {
+		if !send && !stop && !provider && !goalWrite && !goalPolicyWrite && !s.snajpagentHistoryIngress(req) {
 			refuseSnajpagentHTTP(w, req, http.NotFound)
 			return true
 		}
@@ -832,6 +896,13 @@ func (s *Server) dispatchSnajpagentHistory(w http.ResponseWriter, req *http.Requ
 		return true
 	}
 	if send && !s.stageSnajpagentWebDirect(w, req) || stop && !s.stageSnajpagentWebStop(w, req) {
+		return true
+	}
+	if (goalWrite || goalPolicyWrite) && !s.stageSnajpagentGoalWrite(w, req) {
+		return true
+	}
+	if goalPolicy {
+		s.serveSnajpagentGoalPolicy(w, req, slug)
 		return true
 	}
 	handler.ServeHTTP(w, req)
@@ -955,15 +1026,23 @@ func (s *Server) snajpagentHistoryLanding(w http.ResponseWriter, req *http.Reque
 		ref := grant.audience.handle.Conversation
 		directKey = planDigest("snajpagent-direct-v1\x00" + ref.Session.Incarnation + ref.Incarnation + grant.audience.receiptSHA256)
 	}
+	managedGoals := lead.custody.Spec.Worker.GoalPolicyV1
+	installed := s.config.SnajpagentNew
+	operator := managedGoals && s.verifySnajpagentGoalOperator(ctx) == nil
 	s.render(transport, "session", pageData{
 		ProtectedLead: true, ProtectedPaging: s.snajpagentProtectedPaging(), ProtectedDirectKey: directKey,
-		ProtectedSend:        directKey != "" && runtime.services.protected.admitSend != nil,
-		ProtectedResources:   grant.resources != nil && lead.custody.Spec.Worker.ManagedNewV1 != "",
-		GoalReadSupported:    true,
-		ForkAvailable:        runtime.services.protected.admitForkTransfer != nil,
-		ForkInheritsSettings: runtime.services.protected.admitForkTransfer != nil,
-		MaxMessageBytes:      session.MaxMessageBytes, SessionBackend: string(snajpagentNewBackend), ConversationScope: grant.scope,
-		Session: &session.Summary{Manifest: session.Manifest{Slug: slug, Sensitive: lead.audience.sensitive}},
+		ProtectedSend:           directKey != "" && runtime.services.protected.admitSend != nil,
+		ProtectedResources:      grant.resources != nil && lead.custody.Spec.Worker.ManagedNewV1 != "",
+		GoalReadSupported:       true,
+		GoalWriteSupported:      operator && installed.CheckGoalWrite != nil && installed.CheckGoalWrite(ctx) == nil,
+		GoalPolicySupported:     operator && installed.CheckGoalPolicy != nil && installed.CheckGoalPolicy(ctx) == nil,
+		ProtectedGoalField:      managedGoals && installed != nil && installed.CheckGoalField != nil && installed.CheckGoalField(ctx) == nil,
+		ProtectedGoalAccounting: managedGoals,
+		ForkAvailable:           runtime.services.protected.admitForkTransfer != nil,
+		ForkInheritsSettings:    runtime.services.protected.admitForkTransfer != nil,
+		MaxMessageBytes:         session.MaxMessageBytes, SessionBackend: string(snajpagentNewBackend), ConversationScope: grant.scope,
+		Session:      &session.Summary{Manifest: session.Manifest{Slug: slug, Sensitive: lead.audience.sensitive}},
+		CreationDate: time.Now().Format(time.DateOnly),
 	})
 	transport.finish()
 	return true
@@ -1121,7 +1200,8 @@ func (r *snajpagentHistoryRuntime) protectedHandler(handler http.Handler) http.H
 		var transport *snajpagentHistoryTransport
 		_, send := req.Context().Value(snajpagentWebDirectKey{}).(string)
 		_, stop := req.Context().Value(snajpagentWebStopKey{}).(bool)
-		if (send || stop) && snajpagentPrivateHTTP1(req) {
+		_, goal := req.Context().Value(snajpagentWebGoalWriteKey{}).(bool)
+		if (send || stop || goal) && snajpagentPrivateHTTP1(req) {
 			transport = newSnajpagentHistoryTransport(w)
 		} else {
 			transport = snajpagentHistoryRequestTransport(w, req)
@@ -1637,13 +1717,15 @@ func (s *Server) openProtectedHistoryLeadLocked(ctx context.Context, scope Snajp
 		}
 		policyRevision = "protected-pairs-v1"
 		if forkRequest != nil {
-			lead.fork = &history.ForkPageOrigin{
-				Source: forkRequest.Seed.Source,
-				Watermark: history.Watermark{Sequence: forkRequest.Seed.Watermark.Sequence, End: forkRequest.Seed.Watermark.End,
-					SHA256: forkRequest.Seed.Watermark.SHA256},
-				Operation: forkRequest.Seed.Operation, SnapshotSHA256: forkRequest.SnapshotSHA256,
+			origin, err := snajpagentForkPageOrigin(*forkRequest)
+			if err != nil {
+				return nil, sessionlaunch.ErrHeld
 			}
+			lead.fork = &origin
 			policyRevision = "protected-fork-v1"
+			if origin.SeedSHA256 != "" {
+				policyRevision = "protected-fork-v2"
+			}
 		}
 	}
 	lead.audience = snajpagentHistoryAudience{
@@ -1800,7 +1882,8 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		}
 		var frontier string
 		if sendEligible && (services.direct == nil || s.installedTeams != nil && !s.installedTeams.Managed) &&
-			services.admitSend(ctx, scope, custody, selection) == nil {
+			services.admitSend(ctx, scope, custody, selection) == nil &&
+			s.checkSnajpagentEffectiveGoalPolicy(ctx, lead, state) == nil {
 			frontier = snajpagentSendFrontier(runtime.key, grant, custody.Owner, pinned, selection, state)
 		}
 		// Send admission may block independently. Re-read the exact protected

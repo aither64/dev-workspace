@@ -128,6 +128,13 @@ func (s *Server) handoffManagedNewLocked(ctx context.Context, transition *os.Fil
 	if err != nil || !plain || !validPreparationID(id) || s.requireCreationWriter() != nil {
 		return zero, nil, sessionlaunch.ErrHeld
 	}
+	if input.AutomaticGoals != nil && *input.AutomaticGoals {
+		installed := s.config.SnajpagentNew
+		if s.verifySnajpagentGoalOperator(ctx) != nil || installed.CheckGoalPolicy == nil ||
+			installed.CheckGoalPolicy(ctx) != nil {
+			return zero, nil, sessionlaunch.ErrHeld
+		}
+	}
 	if err := s.uploadCreationMu.Lock(ctx); err != nil {
 		return zero, nil, err
 	}
@@ -572,6 +579,7 @@ func (s *Server) freezeManagedPreparation(ctx context.Context, record *sessionPr
 		BackendContract: 1, SessionIncarnation: hex.EncodeToString(random[32:64]), LeadIncarnation: hex.EncodeToString(random[64:96]),
 		HostInstanceID: nativeRequests[0], HostRequestID: nativeRequests[1], WorkerRequestID: nativeRequests[2], ConfigDigest: planDigest(string(prepared.INI)),
 	}
+	record.Managed.Identity.GoalPolicyV1 = s.snajpagentGoalLaunchQualified()
 	record.SnapshotDigest = preparationDigest(record.Snapshot)
 	return config, validatePreparation(*record, s.config.Workspace)
 }

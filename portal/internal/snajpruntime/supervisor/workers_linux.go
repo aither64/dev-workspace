@@ -115,6 +115,7 @@ type WorkerRequest struct {
 	MemberIncarnation     string                  `json:"member_incarnation,omitempty"`
 	ManagedNewV1          string                  `json:"managed_new_v1,omitempty"`
 	AllowPrimarySelection bool                    `json:"allow_primary_selection,omitempty"`
+	GoalPolicyV1          bool                    `json:"goal_policy_v1,omitempty"`
 	Fork                  ownerlaunch.ForkSeed    `json:"fork,omitzero"`
 	ManagedResume         ManagedResumeProjection `json:"managed_resume,omitzero"`
 }
@@ -298,6 +299,7 @@ func launchWorker(ctx context.Context, scope WorkerScope, request WorkerRequest,
 		native.Cgroup = binding.ControlGroup
 		native.ResumeCut = request.ManagedResume.Cut
 		native.AllowPrimarySelection = request.AllowPrimarySelection
+		native.GoalPolicyV1 = request.GoalPolicyV1
 		native.Fork = request.Fork
 	}
 	owner, err := start(ctx, native)
@@ -337,7 +339,8 @@ func validateManagedResumePredecessor(request WorkerRequest, record workerAttemp
 		record.Owner != projection.Owner || record.Request.Member != request.Member ||
 		record.Request.ManagedNewV1 == "" || record.Request.ManagedNewV1 != request.ManagedNewV1 ||
 		record.Request.ConfigDigest != request.ConfigDigest || record.Request.WorkingDirectory != request.WorkingDirectory ||
-		record.Request.AllowPrimarySelection != request.AllowPrimarySelection || record.Owner.SessionID != request.SessionID {
+		record.Request.AllowPrimarySelection != request.AllowPrimarySelection ||
+		record.Request.GoalPolicyV1 != request.GoalPolicyV1 || record.Owner.SessionID != request.SessionID {
 		return ErrWorkerHeld
 	}
 	return nil
@@ -465,11 +468,15 @@ func (r WorkerRequest) validate(workspace string) error {
 	if managedFork {
 		digest, err := r.Fork.SHA256()
 		if err != nil || digest != r.ManagedNewV1 || managedResume || r.AllowPrimarySelection ||
-			r.Name == "" || r.SessionID != "" || r.PreviousRequestID != "" {
+			r.Name == "" || r.SessionID != "" || r.PreviousRequestID != "" ||
+			r.Fork.Goals != "" && !r.GoalPolicyV1 {
 			return ErrIdentity
 		}
 	}
 	if r.AllowPrimarySelection && r.ManagedNewV1 == "" {
+		return ErrIdentity
+	}
+	if r.GoalPolicyV1 && (r.Member != "lead" || r.ManagedNewV1 == "") {
 		return ErrIdentity
 	}
 	if r.Member == "lead" {

@@ -563,6 +563,22 @@ module.exports = async () => {
     row.hidden = true; assert.deepEqual(automaticGoalsCreationFields(form), {});
     assert.deepEqual(automaticGoalsCreationFields({elements: {}}), {});
   });
+  await test("managed goal opt-in is frozen only when explicitly selected", async () => {
+    const saved = storage();
+    const draft = helpers.createRequestDraft({storage: saved, fields: {...fields, name: "managed-goals", automaticGoals: true},
+      randomUUID: () => id, fetch: async () => {throw Error("lost");}});
+    draft.selectBackend("snajpagent", {provider: "fixture-gateway", model: "fixture-model", effort: "low"});
+    assert.equal(Object.hasOwn(draft.draft, "automaticGoals"), false);
+    draft.update({automaticGoals: true});
+    await assert.rejects(draft.submit([], false), /lost/);
+    const frozen = draft.draft;
+    assert.equal(frozen.schema, 8);
+    assert.equal(new URLSearchParams(frozen.body).get("automaticGoals"), "true");
+    const reopened = helpers.createRequestDraft({storage: saved, fields,
+      randomUUID: () => assert.fail("new ID"), fetch: async () => assert.fail("restore network")});
+    assert.equal(reopened.draft.body, frozen.body);
+    assert.equal(reopened.draft.automaticGoals, true);
+  });
   await test("form reset treats schema6 as native and preserves absent predecessor consent", async () => {
     const source = require("node:fs").readFileSync("static/app.js", "utf8"), vm = require("node:vm");
     const begin = source.indexOf('      form.addEventListener("reset", event => {'), end = source.indexOf("      void initCreationUploads();", begin);

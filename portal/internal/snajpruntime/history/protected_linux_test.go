@@ -325,6 +325,21 @@ func TestProtectedSnapshotKeepsExactPairAndDigest(t *testing.T) {
 			}
 		})
 	}
+	t.Run("goal-bearing snapshot", func(t *testing.T) {
+		req.Snapshot = 2
+		if got, err := decodeProtectedPage(protectedTestFields(t, reply), session, req); !errors.Is(err, ErrSourceLost) || len(got) != 0 {
+			t.Fatalf("predecessor snapshot passed as v2: %+v, %v", got, err)
+		}
+		reply["snapshot"] = 2
+		got, err := decodeProtectedPage(protectedTestFields(t, reply), session, req)
+		if err != nil || len(got) != 2 || ForkSnapshotSHA256(got[0].Text, got[1].Text) != ForkSnapshotSHA256(decoded[0].Text, decoded[1].Text) {
+			t.Fatalf("v2 snapshot changed the verified pair: %+v, %v", got, err)
+		}
+		req.Snapshot = 1
+		if got, err := decodeProtectedPage(protectedTestFields(t, reply), session, req); !errors.Is(err, ErrSourceLost) || len(got) != 0 {
+			t.Fatalf("v2 snapshot passed as predecessor: %+v, %v", got, err)
+		}
+	})
 }
 
 func protectedTestFields(t *testing.T, reply map[string]any) helperFields {

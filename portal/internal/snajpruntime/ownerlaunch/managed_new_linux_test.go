@@ -221,6 +221,58 @@ func TestManagedForkUsesExactSealedDescriptorAndArguments(t *testing.T) {
 	}
 }
 
+func TestManagedGoalForkUsesDistinctSealedCommitment(t *testing.T) {
+	seed := ForkSeed{Child: strings.Repeat("1", 32), Source: strings.Repeat("2", 32),
+		Watermark: ForkWatermark{Sequence: 42, End: 8192, SHA256: strings.Repeat("a", 64)},
+		Operation: strings.Repeat("3", 32), User: "first", Assistant: "second"}
+	v1, digest1, err := seed.payload()
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := ForkGoal{ID: strings.Repeat("4", 32), Status: "active", Revision: 5, Objective: "unfinished"}
+	goals, err := NewForkGoals([]ForkGoal{row})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed.GoalSetRevision, seed.Goals = 41, goals
+	v2, digest2, err := seed.payload()
+	if err != nil || digest1 == digest2 || !bytes.HasPrefix(v1, []byte(`{"version":1,`)) ||
+		!bytes.HasPrefix(v2, []byte(`{"version":2,`)) ||
+		!bytes.HasSuffix(v2, []byte(`,"goal_set_revision":41,"goals":`+string(goals)+`}`)) {
+		t.Fatalf("v2 fork envelope = %s, %v", v2, err)
+	}
+	req := makeRequest(t, "/bin/snajpagent")
+	req.AuthDirectory, req.Cgroup = t.TempDir(), "/system.slice/managed.fixture"
+	plain := seed
+	plain.GoalSetRevision, plain.Goals = 0, ""
+	req.ManagedNewV1, req.ConfigDigest, req.Fork = digest1, strings.Repeat("b", 64), plain
+	req.GoalPolicyV1 = true
+	if err := req.validate(); err != nil {
+		t.Fatal(err)
+	}
+	argv := req.command().Args
+	if got := argv[len(argv)-3:]; !slices.Equal(got, []string{"--fork-sha256", digest1, "--goal-policy-v1"}) {
+		t.Fatalf("qualified v1 fork tail = %q", got)
+	}
+	req.GoalPolicyV1 = false
+	req.ManagedNewV1, req.ConfigDigest, req.Fork = digest2, strings.Repeat("b", 64), seed
+	if err := req.validate(); err == nil {
+		t.Fatal("v2 seed accepted on an unqualified launch")
+	}
+	req.GoalPolicyV1 = true
+	if err := req.validate(); err != nil {
+		t.Fatal(err)
+	}
+	argv = req.command().Args
+	if got := argv[len(argv)-3:]; !slices.Equal(got, []string{"--fork-sha256", digest2, "--goal-policy-v1"}) {
+		t.Fatalf("v2 fork tail = %q", got)
+	}
+	row.Parent = &row.ID
+	if _, err := NewForkGoals([]ForkGoal{row}); err == nil {
+		t.Fatal("self-referential lineage accepted")
+	}
+}
+
 func managedFrontendFixture(mode string) int {
 	allowSelection := len(os.Args) == 15 && os.Args[14] == "--allow-primary-selection"
 	if len(os.Args) != 14 && !allowSelection || !slices.Equal([]string{os.Args[1], os.Args[2], os.Args[4], os.Args[6], os.Args[8], os.Args[10], os.Args[12]},

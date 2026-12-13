@@ -33,6 +33,8 @@ type State struct {
 	ManagedNewOffV1 bool
 	// ManagedNewSelectV1 attests that the managed New selection opt-in is in effect.
 	ManagedNewSelectV1 bool
+	// GoalPolicy is the negotiated managed lead policy. A zero value is absent.
+	GoalPolicy ManagedGoalPolicy
 	// ProtectedDirectRevision is an idle one-shot offer for a conditional
 	// direct submission. It is empty when this exact observation has no offer.
 	ProtectedDirectRevision string
@@ -109,11 +111,20 @@ func decodeState(reply message, previous stateObservation, goalOwner Identity, s
 		}
 		state.ManagedNewSelectV1 = true
 	}
-	if state.ManagedNewOffV1 && state.ManagedNewSelectV1 {
+	if raw, present := inner[GoalPolicyMarker]; present {
+		policy, err := decodeManagedGoalPolicy(raw)
+		if err != nil || policy.Selectable != selectPrimary || !policy.follows(previous.GoalPolicy) {
+			return stateObservation{}, protocolField("managed goal policy")
+		}
+		state.GoalPolicy = policy
+	}
+	if state.ManagedNewOffV1 && state.ManagedNewSelectV1 ||
+		state.GoalPolicy.Present() && (state.ManagedNewOffV1 || state.ManagedNewSelectV1) {
 		return stateObservation{}, protocolField("managed New policy")
 	}
 	if previous.Schema != 0 && (state.ManagedNewOffV1 != previous.ManagedNewOffV1 ||
-		state.ManagedNewSelectV1 != previous.ManagedNewSelectV1) {
+		state.ManagedNewSelectV1 != previous.ManagedNewSelectV1 ||
+		state.GoalPolicy.Present() != previous.GoalPolicy.Present()) {
 		return stateObservation{}, protocolField("managed New policy changed")
 	}
 	if raw, present := inner["managed_auth_directory_v1"]; present {
@@ -157,7 +168,8 @@ func decodeState(reply message, previous stateObservation, goalOwner Identity, s
 	if _, present := inner["protected_direct_revision"]; present {
 		if !inner.read("protected_direct_revision", &state.ProtectedDirectRevision) ||
 			!lowerHex(state.ProtectedDirectRevision, 64) || state.Active || state.Sequence == 0 ||
-			!state.ManagedNewSelectV1 || state.ProtectedDirectRevision != state.SettingsRevision {
+			!(state.ManagedNewSelectV1 || state.GoalPolicy.Selectable) ||
+			state.ProtectedDirectRevision != state.SettingsRevision {
 			return stateObservation{}, protocolField("protected direct revision")
 		}
 	}

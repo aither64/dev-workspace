@@ -68,6 +68,8 @@ type Client struct {
 	terminal         Receipt
 	pendingPause     GoalPauseRequest
 	terminalPause    GoalPauseReceipt
+	pendingGoal      GoalRequest
+	terminalGoal     GoalReceipt
 	pendingSelect    SelectPrimaryRequest
 	terminalSelect   SelectPrimaryReceipt
 	pendingDirect    DirectRequest
@@ -156,6 +158,10 @@ func (c *Client) hello(ctx context.Context, expected Identity) error {
 	}
 	if !c.Supports("observe") {
 		return ErrUnsupported
+	}
+	if c.Supports(GoalPolicyCapability) &&
+		(!c.Supports(GoalReadCapability) || !c.Supports(GoalMutateCapability)) {
+		return ErrProtocol
 	}
 	c.identity = identity
 	return nil
@@ -376,6 +382,9 @@ func (c *Client) receive(ctx context.Context) (message, string, error) {
 		state, err := decodeState(reply, c.state, goalOwner, c.Supports(SelectPrimaryCapability))
 		if err != nil {
 			return nil, "", c.fail(ctx, err)
+		}
+		if state.GoalPolicy.Present() != c.Supports(GoalPolicyCapability) {
+			return nil, "", c.fail(ctx, protocolField("managed goal policy capability"))
 		}
 		c.state, c.stateUnread = state, true
 	case "exit":
