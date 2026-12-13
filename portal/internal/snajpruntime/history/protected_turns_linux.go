@@ -10,44 +10,53 @@ import (
 // Each group consumes exactly its own chronological rows. An empty group
 // still moves the cursor across a proved close.
 type protectedTurnDecoder struct {
-	request protectedPagingRequest
-	bound   Watermark
-	rows    []Row
-	start   uint64
-	end     uint64
-	endByte uint64
-	turns   map[string]bool
-	inputs  map[string]bool
-	replies map[string]bool
-	seed    protectedSeedIDs
+	request   protectedPagingRequest
+	bound     Watermark
+	rows      []Row
+	start     uint64
+	end       uint64
+	endByte   uint64
+	turns     map[string]bool
+	inputs    map[string]bool
+	replies   map[string]bool
+	seed      protectedSeedIDs
+	finalTurn string
 }
 
-func decodeProtectedTurnGroups(fields helperFields, bound Watermark, req protectedPagingRequest) ([]Row, uint64, error) {
+func decodeProtectedTurnGroups(fields helperFields, bound Watermark, req protectedPagingRequest) ([]Row, uint64, *ProtectedFinalAnswer, error) {
 	rows, err := readHelperRows(fields["rows"])
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, nil, err
 	}
 	d := protectedTurnDecoder{request: req, bound: bound, rows: rows,
 		turns: make(map[string]bool), inputs: make(map[string]bool), replies: make(map[string]bool)}
 	proofs := json.NewDecoder(bytes.NewReader(fields["proofs"]))
 	if start, err := proofs.Token(); err != nil || start != json.Delim('[') {
-		return nil, 0, ErrSourceLost
+		return nil, 0, nil, ErrSourceLost
 	}
 	for count := 0; proofs.More(); count++ {
 		var raw json.RawMessage
 		if count == MaxEntries || proofs.Decode(&raw) != nil ||
 			!d.group(readProtectedObject(raw, 11)) {
-			return nil, 0, ErrSourceLost
+			return nil, 0, nil, ErrSourceLost
 		}
 	}
 	if end, err := proofs.Token(); err != nil || end != json.Delim(']') ||
 		d.start == 0 || len(d.rows) != 0 {
-		return nil, 0, ErrSourceLost
+		return nil, 0, nil, ErrSourceLost
 	}
-	return rows, d.start, nil
+	var final *ProtectedFinalAnswer
+	if req.Final == 1 {
+		final, err = readProtectedFinalMarker(fields["final"], rows, fields["rows"])
+		if err != nil || final != nil && final.TurnID != d.finalTurn {
+			return nil, 0, nil, ErrSourceLost
+		}
+	}
+	return rows, d.start, final, nil
 }
 
 func (d *protectedTurnDecoder) group(proof helperFields) bool {
+	d.finalTurn = ""
 	switch {
 	case proof["fork"] != nil:
 		if d.start != 0 || d.request.Fork == (protectedFork{}) || len(d.rows) < 2 {
@@ -78,6 +87,7 @@ func (d *protectedTurnDecoder) pair(fields helperFields) bool {
 		return false
 	}
 	d.rows[0].Input = ProtectedTurnInput{Sequence: input.Sequence, Request: input.ID}
+	d.finalTurn = proof.turn
 	d.rows = d.rows[2:]
 	d.replies[proof.response] = true
 	return true
@@ -138,6 +148,9 @@ func (d *protectedTurnDecoder) turn(fields helperFields) bool {
 	}
 	if !d.bindItems(fields["items"], turn, status, leading, input, privateSHA, start, close.Sequence, outcome == "turn_completed") {
 		return false
+	}
+	if outcome == "turn_completed" {
+		d.finalTurn = turn
 	}
 	return d.advance(start, receipt.Sequence, close.End, receipt.End)
 }

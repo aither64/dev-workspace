@@ -63,6 +63,13 @@ type NativePage struct {
 	NextBefore uint64
 	More       bool
 	Rows       []Row
+	final      *ProtectedFinalAnswer
+}
+
+// ProtectedFinalAnswer is the separately negotiated native proof of the
+// latest full, unchanged final answer at the admitted watermark.
+type ProtectedFinalAnswer struct {
+	TurnID, ResponseID, ItemID, RowID, Text string
 }
 
 type Row struct {

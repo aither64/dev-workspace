@@ -131,7 +131,7 @@ func (c *Client) awaitReceipt(ctx context.Context, id string, turn turnExpectati
 	defer c.mu.Unlock()
 	if c.pendingID != id || c.pendingTurn != turn || c.pendingPause.RequestID != "" ||
 		c.pendingSelect.RequestID != "" || c.pendingDirect.RequestID != "" || c.pendingShutdown.RequestID != "" ||
-		c.pendingGoal.RequestID != "" {
+		c.pendingGoal.RequestID != "" || c.pendingQueue.RequestID != "" {
 		return unknown, ErrInvalidInput
 	}
 	if c.terminal.Status == "" {
@@ -210,6 +210,17 @@ func (c *Client) retainTerminal(reply message) error {
 			return ErrProtocol
 		}
 		c.terminalGoal = receipt
+		return nil
+	}
+	if c.pendingQueue.RequestID != "" {
+		if c.terminalQueue.Status != "" {
+			return ErrProtocol
+		}
+		receipt, err := decodeQueueMutationReceipt(reply, c.pendingQueue, false)
+		if err != nil || receipt.Status == Pending {
+			return ErrProtocol
+		}
+		c.terminalQueue = receipt
 		return nil
 	}
 	if c.pendingPause.RequestID != "" {

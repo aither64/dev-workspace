@@ -64,6 +64,8 @@ type Client struct {
 	state            stateObservation
 	stateUnread      bool
 	pendingID        string
+	pendingQueue     QueueMutationRequest
+	terminalQueue    QueueMutationReceipt
 	pendingTurn      turnExpectation
 	terminal         Receipt
 	pendingPause     GoalPauseRequest

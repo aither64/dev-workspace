@@ -31,6 +31,8 @@ func TestProtectedTurnsScopedPage(t *testing.T) {
 		"mixed", "initial v4", "annotated initial", "annotation on terminal", "empty advancing", "irc", "no negotiation", "wrong envelope", "wrong initial", "duplicate group",
 		"overlap", "wrong role", "wrong queue source", "wrong steer source", "tool payload", "assistant starts at one",
 		"normal without final", "before includes receipt", "wrong end", "missing groups",
+		"final answer", "final answer absent", "final answer missing", "final answer older group",
+		"final answer wrong response", "final answer not negotiated", "final answer on Older", "final answer lossy",
 	} {
 		t.Run(name, func(t *testing.T) {
 			bound := Watermark{Sequence: 24, End: 1240, SHA256: digest}
@@ -49,7 +51,28 @@ func TestProtectedTurnsScopedPage(t *testing.T) {
 			reply := map[string]any{"type": "protected_turns_page", "session": f.NativeID, "request": req,
 				"page_watermark": watermark(24), "proofs": []map[string]any{first, last}, "rows": rows, "next_before": 0, "more": false}
 			items := last["items"].([]map[string]any)
+			if strings.HasPrefix(name, "final answer") {
+				req.Final = 1
+				reply["request"] = req
+				reply["final"] = map[string]any{"turn": last["turn"], "response": final,
+					"item": strings.Repeat("3", 32), "id": final + "/0"}
+			}
 			switch name {
+			case "final answer absent":
+				reply["final"] = nil
+			case "final answer missing":
+				delete(reply, "final")
+			case "final answer older group":
+				reply["final"] = map[string]any{"turn": first["turn"], "response": first["response"],
+					"item": strings.Repeat("3", 32), "id": strings.Repeat("f", 32) + "/0"}
+			case "final answer wrong response":
+				reply["final"].(map[string]any)["response"] = strings.Repeat("f", 32)
+			case "final answer not negotiated":
+				req.Final = 0
+				reply["request"] = req
+			case "final answer on Older":
+				req.Before = 24
+				reply["request"] = req
 			case "initial v4", "annotated initial", "annotation on terminal":
 				last["start"], last["kind"] = 7, "direct"
 				last["input"] = map[string]any{"seq": 7, "source": "submit", "request": requestID}
@@ -104,8 +127,22 @@ func TestProtectedTurnsScopedPage(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if name == "final answer lossy" {
+				wire = []byte(strings.Replace(string(wire), `"final answer"`, `"final \ud800"`, 1))
+			}
 			result, err := new(protectedPagingState).accept(readProtectedObject(wire, 11), f, req, bound)
 			switch name {
+			case "final answer":
+				if err != nil || result.page.final == nil || result.page.final.Text != "final answer" ||
+					result.page.final.TurnID != last["turn"] || result.page.final.ResponseID != final ||
+					result.page.final.ItemID != strings.Repeat("3", 32) || result.page.final.RowID != final+"/0" {
+					t.Fatalf("final-answer offer = %+v, %v", result.page.final, err)
+				}
+			case "final answer absent":
+				if err != nil || result.page.final != nil {
+					t.Fatalf("null plan offer = %+v, %v", result.page.final, err)
+				}
+
 			case "mixed":
 				if err != nil || len(result.page.Rows) != len(rows) ||
 					result.page.Rows[0].Input != (ProtectedTurnInput{Sequence: 7, Request: requestID}) ||

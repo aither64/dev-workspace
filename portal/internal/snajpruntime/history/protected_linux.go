@@ -803,6 +803,7 @@ type protectedPagingRequest struct {
 	Through   uint64
 	Before    uint64
 	Turns     uint8
+	Final     uint8
 }
 
 func (req protectedPagingRequest) MarshalJSON() ([]byte, error) {
@@ -816,7 +817,8 @@ func (req protectedPagingRequest) MarshalJSON() ([]byte, error) {
 			Through   uint64          `json:"through"`
 			Before    uint64          `json:"before"`
 			Turns     uint8           `json:"turns,omitempty"`
-		}{req.Watermark, req.Instance, req.Fork, req.Directory, req.Journal, req.Through, req.Before, req.Turns})
+			Final     uint8           `json:"final,omitempty"`
+		}{req.Watermark, req.Instance, req.Fork, req.Directory, req.Journal, req.Through, req.Before, req.Turns, req.Final})
 	}
 	return json.Marshal(struct {
 		Watermark helperWatermark  `json:"watermark"`
@@ -827,23 +829,36 @@ func (req protectedPagingRequest) MarshalJSON() ([]byte, error) {
 		Through   uint64           `json:"through"`
 		Before    uint64           `json:"before"`
 		Turns     uint8            `json:"turns,omitempty"`
-	}{req.Watermark, req.Instance, req.Initial, req.Directory, req.Journal, req.Through, req.Before, req.Turns})
+		Final     uint8            `json:"final,omitempty"`
+	}{req.Watermark, req.Instance, req.Initial, req.Directory, req.Journal, req.Through, req.Before, req.Turns, req.Final})
 }
 
 func (req *protectedPagingRequest) UnmarshalJSON(body []byte) error {
-	fields := readProtectedObject(body, 8)
+	fields := readProtectedObject(body, 9)
 	*req = protectedPagingRequest{}
+	fieldCount := 7
 	if fields["turns"] != nil {
-		if len(fields) != 8 || !fields.read("turns", &req.Turns) || req.Turns != 1 {
+		fieldCount++
+		if !fields.read("turns", &req.Turns) || req.Turns != 1 {
 			return ErrSourceLost
 		}
-	} else if len(fields) != 7 {
+	}
+	if fields["final"] != nil {
+		fieldCount++
+		if req.Turns != 1 || !fields.read("final", &req.Final) || req.Final != 1 {
+			return ErrSourceLost
+		}
+	}
+	if len(fields) != fieldCount {
 		return ErrSourceLost
 	}
 	bound, ok := readHelperWatermark(fields["watermark"])
 	if !ok || !fields.read("instance", &req.Instance) || !fields.read("through", &req.Through) ||
 		!fields.read("before", &req.Before) || !readProtectedFile(fields["directory"], &req.Directory) ||
 		!readProtectedFile(fields["journal"], &req.Journal) {
+		return ErrSourceLost
+	}
+	if req.Final == 1 && (req.Before != 0 || req.Through != bound.Sequence) {
 		return ErrSourceLost
 	}
 	req.Watermark = helperWatermark(bound)
@@ -876,6 +891,10 @@ type protectedPagingResult struct {
 }
 
 func (source *helperSource) readProtectedPaging(ctx context.Context, page PageRequest) (NativePage, error) {
+	return source.readProtectedPagingMode(ctx, page, false)
+}
+
+func (source *helperSource) readProtectedPagingMode(ctx context.Context, page PageRequest, final bool) (NativePage, error) {
 	scope, current, frozen := source.key.protected, source.pagingBound, page.Watermark
 	floor := scope.initial.Sequence
 	if scope.fork != (protectedFork{}) {
@@ -898,6 +917,12 @@ func (source *helperSource) readProtectedPaging(ctx context.Context, page PageRe
 	}
 	if scope.turns {
 		req.Turns = 1
+	}
+	if final {
+		if !scope.turns || older || stopped {
+			return NativePage{}, ErrSourceLost
+		}
+		req.Final = 1
 	}
 	if older {
 		req.Before = page.Before
@@ -965,18 +990,23 @@ func (state *protectedPagingState) accept(fields helperFields, ref agentbackend.
 	if req.Turns == 1 {
 		wantKind = "protected_turns_page"
 	}
-	if kind != wantKind || len(fields) != 8 {
+	if kind != wantKind || len(fields) != 8+int(req.Final) || req.Final == 0 && fields["final"] != nil {
 		return result, ErrSourceLost
 	}
 	ancestor, ok := readHelperWatermark(fields["page_watermark"])
 	if !ok || ancestor != frozen {
 		return result, ErrSourceLost
 	}
-	decode := decodeProtectedPairs
+	var rows []Row
+	var first uint64
+	var final *ProtectedFinalAnswer
+	var err error
 	if req.Turns == 1 {
-		decode = decodeProtectedTurnGroups
+		rows, first, final, err = decodeProtectedTurnGroups(fields, ancestor, req)
+	} else {
+		rows, first, err = decodeProtectedPairs(fields, ancestor, req)
 	}
-	rows, first, err := decode(fields, ancestor, req)
+
 	if err != nil {
 		return result, err
 	}
@@ -990,7 +1020,7 @@ func (state *protectedPagingState) accept(fields helperFields, ref agentbackend.
 		state.firstNewest = ancestor
 	}
 	state.current, state.staged, state.checked = current, current.Sequence, current.Sequence
-	return protectedPagingResult{page: NativePage{Target: ref, Watermark: ancestor, Rows: rows, NextBefore: next, More: more}}, nil
+	return protectedPagingResult{page: NativePage{Target: ref, Watermark: ancestor, Rows: rows, NextBefore: next, More: more, final: final}}, nil
 }
 
 func echoesProtectedPaging(raw json.RawMessage, want protectedPagingRequest) bool {
