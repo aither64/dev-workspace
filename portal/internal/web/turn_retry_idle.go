@@ -159,7 +159,7 @@ func (s *Server) retryIdleCandidate(ctx context.Context, client turnRetryClient,
 		return empty, false, nil
 	}
 	authority, err := session.LoadRuntimeAuthority(s.config.AuthorityDir, slug, s.config.Workspace)
-	if err != nil || authority.State != "ready" || authority.CodexThreadID != summary.Codex.ThreadID || authority.CodexSocketPath != summary.Codex.SocketPath || authority.CodexClientVersion != summary.Codex.ClientVersion {
+	if err != nil || authority.State != "ready" || authority.CodexThreadID != summary.Codex.ThreadID || authority.CodexSocketPath != summary.Codex.SocketPath || authority.CodexClientVersion != s.retryClientVersion(summary) {
 		return empty, false, nil
 	}
 	roster, err := s.loadTeamRoster(summary)

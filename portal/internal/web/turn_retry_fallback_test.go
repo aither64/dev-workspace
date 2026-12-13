@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,6 +23,20 @@ func TestFallbackUsesExistingStopActionWithoutDispatch(t *testing.T) {
 		t.Run(map[bool]string{false: "lead", true: "member"}[member], func(t *testing.T) {
 			f := newPlanDeliveryFixture(t)
 			scope, identity, policy, _, id := prepareHTTPRetry(t, f, member)
+			// A package upgrade refreshes runtime authority, but the manifest
+			// still records the client that originally created the session.
+			path := filepath.Join(f.wire.cwd, "portal.yml")
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			manifest := strings.Replace(string(data), "client_version: "+f.s.config.CodexVersion, "client_version: 0.151.0", 1)
+			if manifest == string(data) {
+				t.Fatal("fixture is missing the current client version")
+			}
+			if err := os.WriteFile(path, []byte(manifest), 0600); err != nil {
+				t.Fatal(err)
+			}
 			tx, err := f.client.RetryStore().Lock(context.Background(), scope)
 			if err != nil {
 				t.Fatal(err)
@@ -36,6 +51,7 @@ func TestFallbackUsesExistingStopActionWithoutDispatch(t *testing.T) {
 			if err := tx.State.PrepareFallback(turnretry.FallbackPlan{Key: key, Selection: selection}, turnretry.Observation{Turn: "failed", Status: "failed", Code: "cyberPolicy"}, time.Now(), turnretry.Decision{Revision: policy.Revision, Capacity: true, Cybersecurity: true}); err != nil {
 				t.Fatal(err)
 			}
+			tx.State.Fallback.Phase = "switching"
 			guard := tx.State.FallbackGuard()
 			if err := tx.Save(); err != nil {
 				t.Fatal(err)
@@ -51,12 +67,29 @@ func TestFallbackUsesExistingStopActionWithoutDispatch(t *testing.T) {
 			f.wire.mu.Lock()
 			starts, updates := f.wire.starts, f.wire.updates
 			f.wire.mu.Unlock()
-			response := retryRequest(f.s, context.Background(), "POST", retryActivityPath(id)+"/retry/stop", `{"token":"`+status.Activity.StopToken+`"}`)
+			stop := func() *httptest.ResponseRecorder {
+				return retryRequest(f.s, context.Background(), "POST", retryActivityPath(id)+"/retry/stop", `{"token":"`+status.Activity.StopToken+`"}`)
+			}
+			current := f.s.config.CodexVersion
+			f.s.config.CodexVersion = "0.153.0"
+			if response := stop(); response.Code == 200 {
+				t.Fatal("accepted runtime authority from a different selected client")
+			}
+			f.s.config.CodexVersion = current
+			response := stop()
 			if response.Code != 200 {
 				t.Fatal(response.Code, response.Body.String())
 			}
+			// A failed host response can arrive after Stop has committed.
+			if err := f.s.holdProviderFallback(context.Background(), f.client, scope, guard.TransitionID, "fallback_switch_recovery"); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.s.cancelProviderFallback(context.Background(), f.client, scope, guard.TransitionID, "disabled"); err != nil {
+				t.Fatal(err)
+			}
 			state, err := f.client.RetryStore().Load(scope)
-			if err != nil || !state.Cancelled || state.FallbackGuard() != guard || state.Transitions != 1 || state.Pending != nil || state.ValidateFallbackSource(guard) == nil {
+			if err != nil || !state.Cancelled || state.Phase != "cancelled" || state.Reason != "cancelled" ||
+				state.FallbackGuard() != guard || state.Transitions != 1 || state.Pending != nil || state.ValidateFallbackSource(guard) == nil {
 				t.Fatal("Stop lost transition or permitted source effects", err)
 			}
 			var stopped struct {

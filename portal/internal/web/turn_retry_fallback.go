@@ -372,6 +372,9 @@ func (s *Server) holdProviderFallback(ctx context.Context, client turnRetryClien
 	if tx.State.Fallback == nil || tx.State.Fallback.ID != id {
 		return errors.New("fallback identity changed")
 	}
+	if tx.State.Cancelled {
+		return nil
+	}
 	tx.State.Reason = reason
 	return tx.Save()
 }
@@ -384,6 +387,9 @@ func (s *Server) cancelProviderFallback(ctx context.Context, client turnRetryCli
 	defer tx.Close()
 	if tx.State.Fallback == nil || tx.State.Fallback.ID != id {
 		return errors.New("fallback identity changed")
+	}
+	if tx.State.Cancelled {
+		return nil
 	}
 	tx.State.Cancel(reason)
 	return tx.Save()

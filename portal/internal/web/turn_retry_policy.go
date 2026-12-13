@@ -181,6 +181,15 @@ func (s *Server) transactRetryPolicy(ctx context.Context, client turnRetryClient
 	})
 }
 
+// The manifest records the original client. Reconciliation refreshes the
+// runtime authority and tmux binding to the selected client after upgrades.
+func (s *Server) retryClientVersion(summary *session.Summary) string {
+	if s.config.CodexVersion != "" {
+		return s.config.CodexVersion
+	}
+	return summary.Codex.ClientVersion
+}
+
 func (s *Server) retryPolicyAuthority(ctx context.Context, slug string) (*session.Summary, turnretry.PolicyScope, session.RuntimeAuthority, error) {
 	var empty turnretry.PolicyScope
 	var noAuthority session.RuntimeAuthority
@@ -204,7 +213,7 @@ func (s *Server) retryPolicyAuthority(ctx context.Context, slug string) (*sessio
 		return nil, empty, noAuthority, err
 	}
 	authority, err := session.LoadRuntimeAuthority(s.config.AuthorityDir, slug, s.config.Workspace)
-	if err != nil || authority.State != "ready" || authority.CodexThreadID != summary.Codex.ThreadID || authority.CodexSocketPath != summary.Codex.SocketPath || authority.CodexClientVersion != summary.Codex.ClientVersion {
+	if err != nil || authority.State != "ready" || authority.CodexThreadID != summary.Codex.ThreadID || authority.CodexSocketPath != summary.Codex.SocketPath || authority.CodexClientVersion != s.retryClientVersion(summary) {
 		return nil, empty, noAuthority, turnretry.ErrPolicyUnavailable
 	}
 	if err := authority.VerifyTmux(ctx, s.config.Tmux); err != nil {

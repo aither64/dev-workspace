@@ -385,7 +385,7 @@ func (s *Server) reconcileTurnRetry(ctx context.Context, client turnRetryClient,
 		return nil
 	}
 	authority, err := session.LoadRuntimeAuthority(s.config.AuthorityDir, slug, s.config.Workspace)
-	if err != nil || authority.CodexThreadID != scope.Root || authority.CodexSocketPath != scope.Socket || authority.CodexClientVersion != summary.Codex.ClientVersion {
+	if err != nil || authority.CodexThreadID != scope.Root || authority.CodexSocketPath != scope.Socket || authority.CodexClientVersion != s.retryClientVersion(summary) {
 		return errors.New("retained runtime authority changed")
 	}
 	// Cold identity reads are allowed here; tmux/execution permission remains

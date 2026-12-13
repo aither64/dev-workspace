@@ -187,6 +187,11 @@ Merged context must fit the existing settings and request limits; repeating
 identical context does not
 increase it. This compaction neither stores nor replays original prompt text.
 
+After a Codex upgrade, retry controls check the runtime authority against the
+client selected by the host. The manifest keeps the version that created the
+session. If the running client and authority disagree, reconcile the runtime
+before retrying. Leave the original manifest version intact.
+
 The admission lock is shared by portal, CLI and direct team mutations. Lock
 ordering is package transition, session runtime, roster operation when needed,
 conversation mutex, then per-thread admission. Atomic state writes and native
