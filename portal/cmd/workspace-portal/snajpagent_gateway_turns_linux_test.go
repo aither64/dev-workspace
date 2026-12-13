@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestSnajpagentGatewayTurnsPackageRequiresExactPair(t *testing.T) {
@@ -93,7 +95,7 @@ func TestSnajpagentGatewayTurnsMarkerIsClosed(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(marker), 0755); err != nil {
 		t.Fatal(err)
 	}
-	write := func(data string, mode os.FileMode) {
+	write := func(t *testing.T, data string, mode os.FileMode) {
 		t.Helper()
 		if err := os.Remove(marker); err != nil && !errors.Is(err, os.ErrNotExist) {
 			t.Fatal(err)
@@ -106,7 +108,7 @@ func TestSnajpagentGatewayTurnsMarkerIsClosed(t *testing.T) {
 		}
 	}
 	wire := snajpagentGatewayTurnsMarkerWire
-	write(wire, 0444)
+	write(t, wire, 0444)
 	if err := readSnajpagentGatewayTurnsMarker(root, uint32(os.Geteuid())); err != nil {
 		t.Fatalf("valid marker: %v", err)
 	}
@@ -121,24 +123,30 @@ func TestSnajpagentGatewayTurnsMarkerIsClosed(t *testing.T) {
 		{"unknown field", "{\"schema\":1,\"gateway_turns_contract\":1,\"extra\":1}\n", 0444},
 		{"writable", wire, 0644},
 		{"owner only", wire, 0400},
-		{"setuid", wire, 0444 | os.ModeSetuid},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			write(tt.data, tt.mode)
+			write(t, tt.data, tt.mode)
 			if err := readSnajpagentGatewayTurnsMarker(root, uint32(os.Geteuid())); !errors.Is(err, errSnajpagentNewAuthority) {
 				t.Fatalf("closed marker = %v", err)
 			}
 		})
 	}
+	t.Run("setuid", func(t *testing.T) {
+		// The Nix build sandbox can refuse chmod with S_ISUID.
+		const regular = unix.S_IFREG | 0444
+		if !validSnajpagentGatewayTurnsMarkerMode(regular) || validSnajpagentGatewayTurnsMarkerMode(regular|unix.S_ISUID) {
+			t.Fatal("marker mode must accept 0444 and reject 0444 with setuid")
+		}
+	})
 
 	t.Run("wrong owner", func(t *testing.T) {
-		write(wire, 0444)
+		write(t, wire, 0444)
 		if err := readSnajpagentGatewayTurnsMarker(root, uint32(os.Geteuid()+1)); !errors.Is(err, errSnajpagentNewAuthority) {
 			t.Fatalf("wrong owner = %v", err)
 		}
 	})
 	t.Run("symlink", func(t *testing.T) {
-		write(wire, 0444)
+		write(t, wire, 0444)
 		target := marker + ".target"
 		if err := os.Rename(marker, target); err != nil {
 			t.Fatal(err)

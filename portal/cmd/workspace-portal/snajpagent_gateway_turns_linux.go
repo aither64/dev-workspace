@@ -50,7 +50,7 @@ func readSnajpagentGatewayTurnsMarker(app string, uid uint32) error {
 
 	var info unix.Stat_t
 	if err := unix.Fstat(fd, &info); err != nil || info.Uid != uid ||
-		info.Mode&unix.S_IFMT != unix.S_IFREG || info.Mode&07777 != 0444 ||
+		!validSnajpagentGatewayTurnsMarkerMode(info.Mode) ||
 		info.Size != int64(len(wire)) {
 		return errSnajpagentNewAuthority
 	}
@@ -59,4 +59,8 @@ func readSnajpagentGatewayTurnsMarker(app string, uid uint32) error {
 		return errSnajpagentNewAuthority
 	}
 	return nil
+}
+
+func validSnajpagentGatewayTurnsMarkerMode(mode uint32) bool {
+	return mode&unix.S_IFMT == unix.S_IFREG && mode&07777 == 0444
 }
