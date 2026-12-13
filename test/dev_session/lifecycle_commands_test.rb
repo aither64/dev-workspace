@@ -166,6 +166,43 @@ class DevSessionTest < Minitest::Test
     end
   end
 
+  def test_compact_team_list_projects_each_fresh_authorized_response
+    runner = Object.new
+    runner.define_singleton_method(:resolve_slug) { |slug, as_is:| slug if as_is }
+    member = { 'address' => 'worker0', 'role' => 'worker', 'purpose' => 'implementation',
+               'access' => 'workspace_write', 'model' => 'saved', 'reasoningEffort' => 'high', 'state' => 'ready' }
+    roster = { 'revision' => 1, 'slug' => 'example', 'members' => [member.merge('instructions' => 'private')] }
+    data = { 'roster' => roster, 'presets' => ['x' * 50_000], 'executionAccess' => 'full_access' }
+    runner.define_singleton_method(:team) do |slug, action:, **|
+      raise 'missing roster check' unless slug == 'example' && action == 'list'
+      JSON.generate(data) + "\n"
+    end
+    run_list = lambda do |*flags|
+      out = StringIO.new
+      cli = DevSession::CLI.new(%w[team list example --as-is] + flags, out:, err: StringIO.new)
+      cli.define_singleton_method(:runner) { runner }
+      assert_equal(0, cli.run)
+      out.string
+    end
+    assert_equal(JSON.generate(data) + "\n", run_list.call)
+    compact = run_list.call('--compact')
+    assert_operator(compact.bytesize, :<, 512)
+    assert_equal({ 'roster' => roster.merge('members' => [member]), 'executionAccess' => 'full_access' }, JSON.parse(compact))
+    roster['members'][0]['access'] = 'read_only'
+    roster['revision'] = 2
+    data = { 'backend' => 'pi', 'roster' => roster }
+    assert_equal('read_only', JSON.parse(run_list.call('--compact')).dig('roster', 'members', 0, 'access'))
+    data = { 'backend' => 'pi', 'roster' => nil, 'derivedSolo' => { 'leadModel' => 'saved', 'members' => [] } }
+    assert_equal(data, JSON.parse(run_list.call('--compact')))
+    data = { 'roster' => nil }
+    assert_equal(data, JSON.parse(run_list.call('--compact')))
+    data = { 'roster' => { 'members' => nil } }
+    assert_empty(JSON.parse(run_list.call('--compact')).dig('roster', 'members'))
+    cli = DevSession::CLI.new(%w[team remove example worker0 --compact], err: StringIO.new)
+    cli.define_singleton_method(:runner) { runner }
+    assert_equal(1, cli.run)
+  end
+
   def test_other_read_only_commands_use_the_existing_read_only_lock
     Dir.mktmpdir('dev-session-read-only-commands-test') do |directory|
       path = File.join(directory, 'transition.lock')

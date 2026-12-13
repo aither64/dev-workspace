@@ -614,6 +614,12 @@ dev-session team add api-token-rotation implementer --model gpt-6-sol --effort x
 dev-session team assign api-token-rotation --to implementer0 --message 'Implement the approved plan.'
 ```
 
+For allocation, use `dev-session team list api-token-rotation --compact`.
+It reads the same live roster and keeps member addresses, purposes, saved
+access, model settings and state. Omit `--compact` for full instructions,
+presets and history. Check capacity with the owner before assigning more
+work. A ready member can still be busy.
+
 In a Codex session, a team assignment shares runtime and team ownership with
 conversation reads and sends to other recipients. Native sends to the same
 recipient remain serialized, including receipt recovery. Lifecycle and provider

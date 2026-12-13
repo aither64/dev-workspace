@@ -244,7 +244,7 @@ module DevSession
       dev-session communication allow|revoke|list|send|reply|history <session> [--as-is]
         [--peer SLUG] [--approval REFERENCE] [--message TEXT | --message-stdin]
         [--message-id ID] [--reply-to ID] [--json]
-      dev-session team list <name-or-slug> [--as-is]
+      dev-session team list <name-or-slug> [--as-is] [--compact]
 	  dev-session team preset <name-or-slug> <package-team-id> [--as-is]
         [--model MODEL] [--effort EFFORT]
       dev-session team add <name-or-slug> <role> [--model MODEL --effort EFFORT] [--as-is]
@@ -12446,6 +12446,7 @@ module DevSession
         flags.on('--model MODEL') { |value| opts[:model] = value }
         flags.on('--effort EFFORT') { |value| opts[:effort] = value }
         flags.on('--access ACCESS') { |value| opts[:access] = value }
+        flags.on('--compact') { opts[:compact] = true }
         flags.on('--from ADDRESS') { |value| opts[:from] = value }
         flags.on('--to ADDRESS') { |value| opts[:to] = value }
         flags.on('--message TEXT') { |value| opts[:message], opts[:message_option] = value, true }
@@ -12457,6 +12458,7 @@ module DevSession
                    'update-access' => 2, 'remove' => 2, 'assign' => 1 }
       raise Error, "unknown team action: #{action}" unless expected.key?(action)
       require_arity!(expected.fetch(action), @argv, "team #{action}")
+      raise Error, '--compact is only available for team list' if opts[:compact] && action != 'list'
 	  if opts[:message_stdin]
 		raise Error, '--message-stdin is only available for team assign' unless action == 'assign'
 		raise Error, '--message and --message-stdin cannot be combined' if opts[:message_option]
@@ -12471,7 +12473,35 @@ module DevSession
       when 'add' then parameters[:role] = @argv.fetch(1)
       when 'configure', 'update-access', 'remove' then parameters[:address] = @argv.fetch(1)
       end
-      @out.write(runner.team(slug, action:, **parameters))
+      result = runner.team(slug, action:, **parameters)
+      @out.write(opts[:compact] ? compact_team_list(result) : result)
+    end
+
+    # Both backends have already checked the live roster and caller. Only
+    # project the display here, keeping the full response for existing CLI users.
+    def compact_team_list(result)
+      data = JSON.parse(result)
+      raise Error, 'Invalid team list response.' unless data.is_a?(Hash) && data.key?('roster')
+      view = data.slice('backend', 'session', 'generation', 'executionAccess')
+      roster = data['roster']
+      raise Error, 'Invalid team roster.' unless roster.nil? || roster.is_a?(Hash)
+      view['roster'] = roster&.slice(
+        'workspace', 'slug', 'rootThreadId', 'revision', 'presetId',
+        'leadModel', 'leadEffort', 'leadIncarnation', 'members'
+      )
+      if view['roster']
+        members = view['roster'].fetch('members') || []
+        raise Error, 'Invalid team members.' unless members.is_a?(Array) && members.all?(Hash)
+        view['roster']['members'] = members.map do |member|
+          member.slice('address', 'role', 'purpose', 'behavior', 'access', 'state',
+                       'model', 'reasoningEffort', 'retireIntent', 'removedAt')
+        end
+      elsif data['derivedSolo']
+        view['derivedSolo'] = data['derivedSolo'].slice('leadModel', 'leadEffort', 'members')
+      end
+      JSON.generate(view) + "\n"
+    rescue JSON::ParserError, KeyError, TypeError
+      raise Error, 'Invalid team list response.'
     end
 
     def run_service
