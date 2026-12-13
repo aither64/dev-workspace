@@ -45,9 +45,9 @@ type ReadAdmission func(context.Context, CreationRef) error
 // the runtime and Team locks through any use of the resulting custody.
 type TeamBindingRead func(ctx context.Context, original, current session.BackendBinding) error
 
-// LeadCustody is evidence frozen during the original creation. The running
-// and supervisor observations describe that creation's invocation. Fresh
-// liveness, successor ownership and lifecycle effects require other proof.
+// LeadCustody records the original creation or one fully published successor.
+// The first-input receipt stays with creation. Observations identify the
+// selected invocation and require fresh proof before any live effect.
 type LeadCustody struct {
 	Spec       Spec
 	Phase      Phase
@@ -61,9 +61,9 @@ type LeadCustody struct {
 	Members    []ManagedResumeMemberCustody `json:",omitempty"`
 }
 
-// OpenLead reopens the original proved lead for an admitted reader. Supply
-// the current retained binding and keep the transition and destination locks
-// held throughout. It reads only the original continuation and binding.
+// OpenLead reopens the proved current lead for an admitted reader. The caller
+// keeps the transition and destination locks through use. The original New
+// receipt selects the continuation and any exact linked archive records.
 func (c *Controller) OpenLead(ctx context.Context, accepted CreationRef, expected session.BackendBinding, admit ReadAdmission) (LeadCustody, error) {
 	return c.openLead(ctx, accepted, expected, admit, false, nil)
 }

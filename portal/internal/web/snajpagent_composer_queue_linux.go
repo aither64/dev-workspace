@@ -137,7 +137,7 @@ func (s *Server) resolveSnajpagentQueueView(ctx context.Context, slug string) (c
 	view := snajpagentQueueView{id: op.identity, read: func(_ context.Context) ([]backend.QueueEntry, error) {
 		readCtx, cancelRead := context.WithTimeout(op.ctx, time.Second)
 		defer cancelRead()
-		client, peer, err := op.connect(readCtx)
+		client, peer, group, err := s.connectSnajpagentProtectedOwner(readCtx, lead.custody)
 		if err != nil {
 			return nil, err
 		}
@@ -150,14 +150,21 @@ func (s *Server) resolveSnajpagentQueueView(ctx context.Context, slug string) (c
 		if err != nil {
 			return nil, err
 		}
-		settled, stopErr := (stop.Store{Root: scope.UserStateRoot}).ReadSettled(op.target)
 		// Read visibility does not depend on fresh Send or a settled Stop.
 		projection := snajpagentQueueProjection{key: op.runtime.key, grant: op.grant, target: op.target,
-			selection: selection, settled: settled.OperationID, revision: lead.binding.Revision}
+			selection: selection, revision: lead.binding.Revision}
+		var settled stop.Settled
+		var stopErr error
+		if services.admitSend != nil && services.admitSend(readCtx, scope, lead.custody, selection) == nil {
+			read := func(ctx context.Context) error { return errors.Join(peer(ctx), op.checkRead(ctx)) }
+			settled, _, stopErr = s.readSnajpagentLiveSettledStop(readCtx, lead, op.target, group, state, read)
+			projection.editable = stopErr == nil
+		} else {
+			settled, stopErr = (stop.Store{Root: scope.UserStateRoot}).ReadSettled(op.target)
+		}
+		projection.settled = settled.OperationID
 		if stopErr != nil {
 			projection.settled = "unsettled"
-		} else if services.admitSend != nil {
-			projection.editable = services.admitSend(readCtx, scope, lead.custody, selection) == nil
 		}
 		cut := sessionview.DirectWatermark{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}
 		entries, err := projection.read(readCtx, client, cut)

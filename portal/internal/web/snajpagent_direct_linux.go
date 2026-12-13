@@ -83,6 +83,7 @@ type snajpagentDirectIssue struct {
 	selection       func(context.Context, snajpagentDirectIntent, ownerlaunch.JournalSnapshot, sessionview.State) error
 	native          snajpagentDirectNative
 	stop            stop.Settled
+	readStop        func(context.Context, stop.Target, ownerlaunch.JournalSnapshot, string, sessionview.State) error
 	bindingRevision uint64
 	files           func(context.Context) (*uploads.UploadClaimProof, error)
 }
@@ -261,13 +262,19 @@ func (s *Server) deliverSnajpagentDirect(ctx context.Context, intent snajpagentD
 		return err
 	}
 	if access.destination != nil {
-		settled, err := s.preflightSnajpagentDirectAfterStop(ctx, access.Transition, guard, access.destination.writerCustody(),
-			access.destination.audience.handle, claim.RequestID)
-		if err != nil {
-			return result, err
+		destination := access.destination
+		issue.bindingRevision = destination.originalBinding.Revision
+		issue.readStop = func(ctx context.Context, target stop.Target, pin ownerlaunch.JournalSnapshot, group string, state sessionview.State) error {
+			settled, err := s.readSnajpagentDirectStop(ctx, destination, target, pin, group, state, checkRead)
+			if err != nil {
+				return err
+			}
+			if err := s.checkSnajpagentDirectStopClaims(ctx, access.Transition, guard, destination.writerCustody(), target, settled, claim.RequestID); err != nil {
+				return err
+			}
+			issue.stop = settled
+			return nil
 		}
-		issue.stop = settled
-		issue.bindingRevision = access.destination.originalBinding.Revision
 		err = dispatch(claim)
 		return result, err
 	} else {
@@ -746,13 +753,21 @@ func (d snajpagentDirectDelivery) bind(row inputdelivery.ManagedAttempt) (*input
 	if d.intent.ProtectedDirectRevision != "" {
 		guard = append(guard, d.intent.ProtectedDirectRevision)
 	}
-	request, err := sessionview.NewDirectRequest(d.access.Client.Identity(), row.Claim.RequestID, generation, frontier, row.Intent.Wire, guard...)
+	request, err := d.directRequest(row, d.access.Client.Identity(), guard...)
 	if err != nil {
 		return nil, identity, request, err
 	}
-	request.PrivateInputSHA256 = attempt.PrivateInputSHA256
 	adapter, err := inputadapter.BindDirect(target, attempt, generation, frontier, guard...)
 	return adapter, identity, request, err
+}
+
+func (d snajpagentDirectDelivery) directRequest(row inputdelivery.ManagedAttempt, issuer sessionview.Identity, guard ...string) (sessionview.DirectRequest, error) {
+	request, err := sessionview.NewDirectRequest(issuer, row.Claim.RequestID, row.Intent.ControllerGeneration,
+		sessionview.DirectWatermark(row.Intent.Frontier), row.Intent.Wire, guard...)
+	if err == nil && d.intent.Files != nil {
+		request.PrivateInputSHA256 = d.intent.Files.PrivateInputSHA256
+	}
+	return request, err
 }
 
 func (d snajpagentDirectDelivery) issue(ctx context.Context, issue snajpagentDirectIssue,
@@ -866,6 +881,15 @@ func (s *Server) recoverSnajpagentDirect(ctx context.Context, scope SnajpagentRe
 		return held, agentbackend.ErrBindingConflict
 	}
 	d.intent.ProtectedDirectRevision = detail.ProtectedDirectRevision
+	current := d.access.Owner
+	issuer := ownerlaunch.Owner{SessionID: row.Claim.SessionID, InstanceID: row.Claim.InstanceID,
+		PID: detail.PID, StartTicks: detail.Start, BootID: detail.Boot}
+	if issuer != current {
+		if d.access.destination == nil || issue != nil {
+			return held, agentbackend.ErrBindingConflict
+		}
+		d.access.Owner = issuer
+	}
 	original := d.reservation(row.Claim.RequestID, row.Intent.ControllerGeneration)
 	if !reflect.DeepEqual(row.Intent, original.Intent) || *row.Claim != *original.Claim ||
 		(d.access.destination == nil && issue != nil && issue.RequestID != row.Claim.RequestID) {
@@ -873,6 +897,20 @@ func (s *Server) recoverSnajpagentDirect(ctx context.Context, scope SnajpagentRe
 	}
 	if !row.InputIssued {
 		return held, errSnajpagentDirectReserved
+	}
+	if issuer != current {
+		var guard []string
+		if detail.ProtectedDirectRevision != "" {
+			guard = []string{detail.ProtectedDirectRevision}
+		}
+		request, err := d.directRequest(row, sessionview.Identity{SessionID: issuer.SessionID, InstanceID: issuer.InstanceID}, guard...)
+		if err != nil {
+			return held, err
+		}
+		if _, err := snajpagentSavedDirectReceipt(row.InputProof, request); err != nil {
+			return held, err
+		}
+		return recoverSnajpagentHistoricalDelivery(ctx, d.access.destination, d.store, row, issuer, d.checkRead)
 	}
 	// The older direct fixture borrows only transition SH. Mounted Send
 	// already owns runtime, Team and destination exclusion through response.

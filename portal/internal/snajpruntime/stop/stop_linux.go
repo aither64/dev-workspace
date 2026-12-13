@@ -80,6 +80,9 @@ func (c Coordinator) Reconcile(ctx context.Context, target Target, operationID s
 type Selected struct {
 	OperationID string
 	Authorize   func(context.Context, *Intent, sessionview.State) error
+	// VerifyPredecessor proves a settled Stop from a different owner through
+	// the coordinator's current observation. It never authorizes replay.
+	VerifyPredecessor func(context.Context, Intent, sessionview.State) error
 }
 
 func (c Coordinator) StartSelected(ctx context.Context, target Target, selection Selected) (Outcome, error) {
@@ -122,7 +125,9 @@ func (c Coordinator) run(ctx context.Context, target Target, operationID string,
 	}
 	defer unlock()
 	saved, err := c.Store.Load(ref)
-	if selection != nil || exactReplay {
+	if selection != nil && selection.VerifyPredecessor != nil {
+		saved, err = c.Store.readCurrent(target, false)
+	} else if selection != nil || exactReplay {
 		saved, err = c.Store.ReadCurrent(target)
 	}
 	switch {
@@ -223,7 +228,15 @@ func (c Coordinator) start(ctx context.Context, target Target, selection *Select
 			if bound.Sequence <= prior.FinalIdle.Sequence || bound.End <= prior.FinalIdle.End || !laterTurn && !laterGoals {
 				return zero, IdleUnproved, ErrHeld
 			}
-			if err := c.VerifyChain(ctx, target, prior.FinalIdle, bound); err != nil {
+			if prior.Target != target {
+				if selection.VerifyPredecessor == nil {
+					return zero, IdleUnproved, ErrHeld
+				}
+				err = selection.VerifyPredecessor(ctx, *prior, state)
+			} else {
+				err = c.VerifyChain(ctx, target, prior.FinalIdle, bound)
+			}
+			if err != nil {
 				return zero, IdleUnproved, err
 			}
 		}

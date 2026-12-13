@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentteams"
@@ -37,6 +38,8 @@ type SnajpagentArchivePreflightOptions struct {
 	InProgressFinalizedAt string
 	DrainSample           *SnajpagentArchiveSample
 	CommunicationExpected *SnajpagentArchiveSample
+	CompletedResume       **sessionlaunch.ManagedResumeRecord
+	ExpectedRecord        *SnajpagentArchiveRecord
 	Check                 func(context.Context) error
 }
 
@@ -52,6 +55,7 @@ type snajpagentArchiveCohortPreflight struct {
 	previous   *SnajpagentArchiveRecord
 	reconciled SnajpagentArchiveRecord
 	cohort     SnajpagentArchiveCohort
+	completed  *sessionlaunch.ManagedResumeRecord
 }
 
 // SampleSnajpagentArchiveCohort captures one complete, passive cohort cut.
@@ -65,7 +69,12 @@ func SampleSnajpagentArchiveCohort(ctx context.Context, options SnajpagentArchiv
 	if err != nil {
 		return SnajpagentArchiveRecord{}, err
 	}
-	record := SnajpagentArchiveRecord{Schema: 4, Phase: "sampled", OperationID: options.OperationID, Sample: sample, Cohort: &team.cohort,
+	schema := 4
+	if team.completed != nil {
+		schema = 5
+	}
+	record := SnajpagentArchiveRecord{Schema: schema, Phase: "sampled", OperationID: options.OperationID, Sample: sample,
+		Cohort: &team.cohort, CompletedResume: team.completed,
 		Request: sessionview.PrepareShutdownRequest{Owner: sessionview.Identity{SessionID: sample.Owner.SessionID, InstanceID: sample.Owner.InstanceID},
 			RequestID: id, Watermark: archiveShutdownWatermark(sample.Journal)}}
 	if !record.Valid(options.OperationID, options.Config.Workspace, options.Slug) {
@@ -80,7 +89,7 @@ func SampleSnajpagentArchiveCohort(ctx context.Context, options SnajpagentArchiv
 func RecheckSnajpagentArchiveCohort(ctx context.Context, options SnajpagentArchivePreflightOptions,
 	record SnajpagentArchiveRecord,
 ) (SnajpagentArchiveRecord, error) {
-	if record.Schema != 4 || record.Cohort == nil || matchingArchiveCohortOperation(options, record) != nil ||
+	if record.Cohort == nil || matchingArchiveCohortOperation(options, record) != nil ||
 		(record.Phase != "quiescing" && record.Phase != "bound" && record.Phase != "prepared") {
 		return SnajpagentArchiveRecord{}, sessionlaunch.ErrHeld
 	}
@@ -121,7 +130,8 @@ func preflightSnajpagentArchiveCommand(ctx context.Context, options SnajpagentAr
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if options.Check(ctx) != nil || installed.CheckAuthority(ctx) != nil {
+		if options.Check(ctx) != nil || installed.CheckAuthority(ctx) != nil ||
+			installed.ManagedSessionV1 && (installed.CheckHistoryPair == nil || installed.CheckHistoryPair(ctx) != nil) {
 			return sessionlaunch.ErrHeld
 		}
 		return ctx.Err()
@@ -169,7 +179,6 @@ func preflightSnajpagentArchiveCommand(ctx context.Context, options SnajpagentAr
 			return zero, err
 		}
 		defer release()
-		teamRead.afterIRCRelease = team.previous != nil && team.previous.Cohort.IRC != nil
 		lead, err = OpenSnajpagentTeamLead(ctx, scope, binding, admit, func(ctx context.Context, original, current session.BackendBinding) error {
 			teamRead.original = original
 			return teamRead.verify(ctx, original, current)
@@ -177,6 +186,25 @@ func preflightSnajpagentArchiveCommand(ctx context.Context, options SnajpagentAr
 	}
 	if err != nil {
 		return zero, sessionlaunch.ErrHeld
+	}
+	if team != nil || options.CompletedResume != nil || options.ExpectedRecord != nil {
+		controller := snajpagentContinuityController(scope)
+		completed, err := controller.CompletedResume(ctx, lead)
+		if err != nil {
+			return zero, err
+		}
+		if options.ExpectedRecord != nil && !reflect.DeepEqual(options.ExpectedRecord.CompletedResume, completed) {
+			return zero, sessionlaunch.ErrConflict
+		}
+		if options.CompletedResume != nil {
+			*options.CompletedResume = completed
+		}
+		if team != nil {
+			team.completed = completed
+			if team.previous != nil && !reflect.DeepEqual(team.previous.CompletedResume, completed) {
+				return zero, sessionlaunch.ErrConflict
+			}
+		}
 	}
 	target, err := (sessionlifecycle.Retained{Binding: lead.Binding, Descriptor: lead.Spec.Descriptor,
 		Invocation: lead.Running.InvocationRef}).Target()
@@ -196,7 +224,7 @@ func preflightSnajpagentArchiveCommand(ctx context.Context, options SnajpagentAr
 		archiveLifetime: ctx, readLifetime: ctx, communicationExpected: options.CommunicationExpected,
 		requireCommunicationExpired: options.DrainSample != nil, team: teamRead}
 	services := snajpagentArchiveServices{host: host, hostRoot: installed.HostStateRoot, gateway: options.GatewayProvider,
-		authDirectory: installed.AuthDirectory, storeVersion: installed.deliveryStoreVersion()}
+		authDirectory: installed.AuthDirectory, storeVersion: installed.deliveryStoreVersion(), turns: installed.ManagedSessionV1}
 	sample, err := server.preflightSnajpagentArchive(ctx, archiveRequest, access, services)
 	if err != nil || check(ctx) != nil {
 		return zero, errors.Join(err, sessionlaunch.ErrHeld)
@@ -330,7 +358,8 @@ func RecoverSnajpagentArchiveDrain(ctx context.Context, options SnajpagentArchiv
 		case origin != "" && (options.Operation == "delete" || options.Operation == "revive" ||
 			options.Operation == "archive" && origin == options.OperationID):
 			archived, at, err := readSnajpagentArchivedRecord(scope, origin)
-			if err != nil || archived.Sample != sample {
+			if err != nil || archived.Sample != sample ||
+				options.ExpectedRecord != nil && !reflect.DeepEqual(archived, *options.ExpectedRecord) {
 				return sessionlaunch.ErrHeld
 			}
 			finalized = at
@@ -363,11 +392,23 @@ func RecoverSnajpagentArchiveDrain(ctx context.Context, options SnajpagentArchiv
 				return sessionlaunch.ErrHeld
 			}
 		}
-		controller := sessionlaunch.Controller{Bindings: session.BackendBindingStore{Root: scope.UserStateRoot, Workspace: scope.Workspace}}
-		lead, err = controller.OpenLead(ctx, facts.Creation, binding, func(ctx context.Context, _ sessionlaunch.CreationRef) error {
+		controller := snajpagentContinuityController(scope)
+		lead, err = controller.OpenOriginalLead(ctx, facts.Creation, binding, func(ctx context.Context, _ sessionlaunch.CreationRef) error {
 			_, err := admit(ctx, scope)
 			return err
 		})
+		if err == nil {
+			switch {
+			case options.ArchivedFrom != "":
+				archived, _, readErr := readSnajpagentArchivedRecord(scope, options.ArchivedFrom)
+				if readErr != nil {
+					return readErr
+				}
+				lead, err = openSnajpagentArchivedPredecessor(ctx, scope, lead, archived)
+			case options.ExpectedRecord != nil:
+				lead, err = openSnajpagentArchivedPredecessor(ctx, scope, lead, *options.ExpectedRecord)
+			}
+		}
 	} else {
 		lead, err = OpenSnajpagentReadyLead(ctx, scope, binding, admit)
 	}
@@ -383,10 +424,31 @@ func RecoverSnajpagentArchiveDrain(ctx context.Context, options SnajpagentArchiv
 			return sessionlaunch.ErrHeld
 		}
 	}
-	if check(ctx) != nil || checkSnajpagentArchiveDeliveries(ctx, scope, sample, check) != nil {
+	if check(ctx) != nil {
 		return sessionlaunch.ErrHeld
 	}
-	return verifySnajpagentDrainedLead(ctx, host, lead, facts.ReceiptSHA256, sample, check)
+	var continuity []sessionlaunch.WriterContinuity
+	if record := options.ExpectedRecord; record != nil {
+		proof, err := loadSnajpagentLeadWriterContinuity(ctx, scope, lead, record)
+		if err != nil {
+			return err
+		}
+		continuity = append(continuity, proof)
+	}
+	if err := checkSnajpagentArchiveDeliveries(ctx, scope, sample, check, continuity...); err != nil {
+		return err
+	}
+	if err := verifySnajpagentDrainedLead(ctx, host, lead, facts.ReceiptSHA256, sample, check); err != nil {
+		return err
+	}
+	if len(continuity) != 0 && installed.ManagedSessionV1 {
+		if err := verifySnajpagentArchivedCommunication(ctx, scope, sample, continuity[0], check, installed.deliveryStoreVersion()); err != nil {
+			return err
+		}
+		_, err := readArchivedSnajpagentStop(ctx, scope.UserStateRoot, archiveCommunicationRef(sample), sample.Journal, continuity[0], check)
+		return err
+	}
+	return nil
 }
 
 func readSnajpagentLifecycleReceipt(scope SnajpagentReceiptScope) (snajpagentCreationReceipt, []byte, error) {
@@ -430,13 +492,14 @@ func ProveSnajpagentArchivedStopped(ctx context.Context, options SnajpagentArchi
 	if err != nil {
 		return SnajpagentArchiveRecord{}, err
 	}
-	if record.Schema == 4 {
+	if record.Cohort != nil {
 		if err := ProveSnajpagentCohortDrain(ctx, options, record, false); err != nil {
 			return SnajpagentArchiveRecord{}, err
 		}
 		return record, nil
 	}
 	options.DrainSample = &record.Sample
+	options.ExpectedRecord = &record
 	if err := RecoverSnajpagentArchiveDrain(ctx, options, record.Sample); err != nil {
 		return SnajpagentArchiveRecord{}, err
 	}

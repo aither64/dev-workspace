@@ -9,6 +9,7 @@ import (
 	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/uploads"
 )
@@ -40,7 +41,7 @@ func (s *snajpagentAttachmentHistorySource) ReadHistoryPage(ctx context.Context,
 }
 
 func (s *Server) snajpagentHistoryAttachments(ctx context.Context, grant *snajpagentHistoryGrant, lead *snajpagentHistoryLead,
-	rows []history.Row, page *backend.TranscriptPage,
+	continuity *history.ProtectedContinuity, rows []history.Row, page *backend.TranscriptPage,
 ) {
 	if len(rows) != len(page.Entries) {
 		return
@@ -77,7 +78,8 @@ func (s *Server) snajpagentHistoryAttachments(ctx context.Context, grant *snajpa
 			}, func(_ context.Context, run func() error) error { return run() })
 		}
 		if store != nil {
-			claims[n] = snajpagentDirectHistoryClaim(ctx, store, lead, rows[i])
+			issuer := continuity.Issuer(input.Sequence, lead.custody.Owner)
+			claims[n] = snajpagentDirectHistoryClaim(ctx, store, lead, issuer, rows[i])
 		}
 	}
 	if store != nil && store.Close(context.WithoutCancel(ctx)) != nil {
@@ -138,8 +140,10 @@ func (s *Server) snajpagentInitialHistoryClaim(lead *snajpagentHistoryLead, inpu
 	}
 }
 
-func snajpagentDirectHistoryClaim(ctx context.Context, store *inputdelivery.ManagedStore, lead *snajpagentHistoryLead, proved history.Row) uploads.HistoryClaim {
-	ref, owner := lead.audience.handle.Conversation, lead.custody.Owner
+func snajpagentDirectHistoryClaim(ctx context.Context, store *inputdelivery.ManagedStore, lead *snajpagentHistoryLead,
+	owner ownerlaunch.Owner, proved history.Row,
+) uploads.HistoryClaim {
+	ref := lead.audience.handle.Conversation
 	input := proved.Input
 	claim := inputdelivery.ManagedClaim{SessionID: owner.SessionID, InstanceID: owner.InstanceID, RequestID: input.Request}
 	row, err := store.Claimed(ctx, claim)

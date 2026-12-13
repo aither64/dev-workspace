@@ -107,20 +107,28 @@ func CurrentSnajpagentReadyMember(ctx context.Context, store *inputdelivery.Mana
 		ref, refErr := supervisor.MemberStageRef(lead.Supervisor, worker)
 		prior := worker.ManagedResume
 		_, tool, toolErr := supervisor.MemberReportTool(member.Selection.Instructions)
+		originalTransfer := prior.Predecessor.Worker == original.WorkerRef
 		if refErr != nil || toolErr != nil || ref != current.Worker || member.AddID != worker.AddID ||
 			member.Incarnation != worker.MemberIncarnation || member.ConfigDigest != worker.ConfigDigest ||
 			member.PackageRoot != lead.Spec.Descriptor.AppStorePath || member.ExecutionAccess != "full_access" ||
 			member.ToolPolicyDigest != tool || worker.HostToolSHA256 != tool ||
-			prior.ReadySHA256 != readySHA256 || prior.Predecessor.Worker != original.WorkerRef ||
-			prior.Owner != original.Worker.Owner || current.Spec.FirstInput != original.FirstInput ||
+			originalTransfer && (prior.ReadySHA256 != readySHA256 || prior.Owner != original.Worker.Owner) ||
+			prior.Predecessor.Worker.AddID != member.AddID || prior.Predecessor.Worker.MemberIncarnation != member.Incarnation ||
+			prior.Owner.SessionID != original.Worker.Owner.SessionID || current.Spec.FirstInput != original.FirstInput ||
 			current.Ready.State != supervisor.WorkerReady || current.Ready.RequestID != worker.ID ||
-			current.Ready.PreviousOwner != original.Worker.Owner || current.Ready.Owner.SessionID != original.Worker.Owner.SessionID ||
-			current.Ready.Owner.InstanceID == original.Worker.Owner.InstanceID || current.Ready.Owner.BootID != lead.Supervisor.BootID {
+			current.Ready.PreviousOwner != prior.Owner || current.Ready.Owner.SessionID != original.Worker.Owner.SessionID ||
+			current.Ready.Owner.InstanceID == prior.Owner.InstanceID || current.Ready.Owner.BootID != lead.Supervisor.BootID {
 			return zero, ErrSnajpagentTeamHeld
 		}
 		original.WorkerRef, original.Worker = current.Worker, current.Ready
 		original.Caller.Owner.InstanceID = current.Ready.Owner.InstanceID
 		original.Caller.Identity.Generation = current.Ready.Owner.InstanceID
+		return original, ctx.Err()
+	}
+	// The complete restored prefix has two publication revisions per member.
+	// An Add published after that prefix starts on this host.
+	if member.Ready.BindingRevision > 3+uint64(len(lead.Members))*2 && original.Worker.Owner.BootID == lead.Supervisor.BootID &&
+		original.Worker.PreviousOwner == (ownerlaunch.Owner{}) {
 		return original, ctx.Err()
 	}
 	return zero, ErrSnajpagentTeamHeld
@@ -171,7 +179,8 @@ func VerifySnajpagentMemberStage(ctx context.Context, store *inputdelivery.Manag
 		return zero, ErrSnajpagentTeamHeld
 	}
 	return supervisor.MemberLaunchAdmission{LeadRef: custody.Worker,
-		Lead:         supervisor.WorkerReceipt{RequestID: custody.Worker.RequestID, State: supervisor.WorkerReady, Owner: custody.Owner},
+		Lead: supervisor.WorkerReceipt{RequestID: custody.Worker.RequestID, State: supervisor.WorkerReady,
+			Owner: custody.Owner, PreviousOwner: custody.Spec.Worker.ManagedResume.Owner},
 		Instructions: member.Selection.Instructions}, nil
 }
 
@@ -204,9 +213,11 @@ func ReportResultForHost(result SnajpagentTeamReportResult, err error) superviso
 // SnajpagentLifecycleMember pairs the original Add with the exact ready
 // assignment and its sealed writer boundary.
 type SnajpagentLifecycleMember struct {
-	Member SnajpagentRosterMember
-	Ready  SnajpagentReadyMember
-	Cut    uint64
+	Member     SnajpagentRosterMember
+	Ready      SnajpagentReadyMember
+	Original   SnajpagentReadyMember
+	Continuity sessionlaunch.WriterContinuity
+	Cut        uint64
 }
 
 // ReadSnajpagentLifecycleTeam checks both directions of the frozen assignment
@@ -215,10 +226,23 @@ type SnajpagentLifecycleMember struct {
 // occur here. checkReport may collect exact unsettled records for passive lookup.
 func ReadSnajpagentLifecycleTeam(ctx context.Context, store *inputdelivery.ManagedStore, lead SnajpagentTeamCaller,
 	leadOwner ownerlaunch.Owner, executable, cgroup string, members map[string]SnajpagentLifecycleMember,
-	checkReport func(inputdelivery.ManagedAttempt) bool,
+	checkReport func(inputdelivery.ManagedAttempt) bool, continuity ...sessionlaunch.WriterContinuity,
 ) error {
 	if store == nil || !validSnajpagentTeamCaller(lead) || lead.Member != "lead" || checkReport == nil {
 		return ErrSnajpagentTeamHeld
+	}
+	leadProof := sessionlaunch.WriterContinuity{}
+	if len(continuity) == 1 {
+		leadProof = continuity[0]
+	}
+	from := func(scope sessionlaunch.WriterContinuity, current SnajpagentTeamCaller, saved SnajpagentTeamCaller) (sessionlaunch.WriterInterval, bool) {
+		if len(scope.Intervals) == 0 {
+			return sessionlaunch.WriterInterval{}, current == saved
+		}
+		window, ok := scope.ClaimedBy(saved.Owner.SessionID, saved.Owner.InstanceID)
+		current.Owner = saved.Owner
+		current.Identity.Generation = saved.Owner.InstanceID
+		return window, ok && current == saved && window.Outgoing != nil
 	}
 	seen := make(map[string]bool, len(members))
 	if err := store.ReadTeamLifecycle(ctx, lead.Session, inputdelivery.ManagedAssignment, func(row inputdelivery.ManagedAttempt) bool {
@@ -228,13 +252,29 @@ func ReadSnajpagentLifecycleTeam(ctx context.Context, store *inputdelivery.Manag
 			return false
 		}
 		assignment, err := snajpagentAssignmentFromManaged(row)
-		if err != nil || assignment.Lead != lead || assignment.Member.Cgroup != cgroup || assignment.Receipt == nil ||
-			assignment.Worker == nil || *assignment.Worker != saved.Ready.Worker || *assignment.Receipt != saved.Ready.FirstInput ||
-			assignment.Receipt.Sequence > saved.Cut || assignment.WorkerRef != saved.Ready.WorkerRef {
+		original := saved.Original
+		if original.WorkerRef == (supervisor.WorkerRequestRef{}) {
+			original = saved.Ready
+		}
+		issuer, issued := from(leadProof, lead, assignment.Lead)
+		assignmentGroup := cgroup
+		if len(leadProof.Intervals) != 0 {
+			assignmentGroup = issuer.ControlGroup
+			issued = issued && issuer.Supervisor.WorkerHost() == assignment.WorkerHost
+		}
+		if err != nil || !issued || assignment.Member.Cgroup != assignmentGroup || assignment.Receipt == nil ||
+			assignment.Worker == nil || *assignment.Worker != original.Worker || *assignment.Receipt != original.FirstInput ||
+			assignment.Receipt.Sequence > saved.Cut || assignment.WorkerRef != original.WorkerRef {
 			return false
 		}
-		caller, err := validateSnajpagentReadyMember(assignment, saved.Member, saved.Ready.WorkerRef, saved.Ready.Worker.Owner)
-		if err != nil || caller != saved.Ready.Caller || !snajpagentLifecycleEnvelope(assignment.Wire, "lead", address, assignment.MessageID) {
+		if len(saved.Continuity.Intervals) != 0 {
+			memberIssuer, ok := saved.Continuity.Issuer(original.Worker.Owner)
+			if !ok || memberIssuer.Supervisor != issuer.Supervisor || !memberIssuer.Contains(original.FirstInput.Sequence, saved.Cut) {
+				return false
+			}
+		}
+		caller, err := validateSnajpagentReadyMember(assignment, saved.Member, original.WorkerRef, original.Worker.Owner)
+		if err != nil || caller != original.Caller || !snajpagentLifecycleEnvelope(assignment.Wire, "lead", address, assignment.MessageID) {
 			return false
 		}
 		seen[address] = true
@@ -250,9 +290,20 @@ func ReadSnajpagentLifecycleTeam(ctx context.Context, store *inputdelivery.Manag
 		reportRow := row
 		reportRow.Retired = false // A fenced unissued claim retains its original intent.
 		report, err := snajpagentReportFromManaged(reportRow)
-		return err == nil && report.Lead == lead && report.LeadOwner == leadOwner && report.LeadCgroup == cgroup &&
+		if err != nil {
+			return false
+		}
+		leadIssuer, leadOK := from(leadProof, lead, report.Lead)
+		memberIssuer, memberOK := from(saved.Continuity, saved.Ready.Caller, report.Member)
+		owner, group := leadOwner, cgroup
+		if len(leadProof.Intervals) != 0 {
+			owner, group = leadIssuer.Owner, leadIssuer.ControlGroup
+			leadOK = leadOK && leadIssuer.Supervisor == memberIssuer.Supervisor &&
+				(row.InputProof.Sequence == 0 || leadIssuer.Contains(row.InputProof.Sequence, 0))
+		}
+		return leadOK && memberOK && report.LeadOwner == owner && report.LeadCgroup == group &&
 			report.LeadDotdir == lead.Identity.Directory && report.LeadExecutable == executable &&
-			report.Member == saved.Ready.Caller && report.AssignmentID == saved.Member.Ready.MessageID &&
+			report.AssignmentID == saved.Member.Ready.MessageID &&
 			snajpagentLifecycleEnvelope(report.Wire, report.Member.Member, "lead", report.MessageID) && checkReport(row)
 	})
 }

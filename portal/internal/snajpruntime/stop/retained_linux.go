@@ -1,6 +1,7 @@
 package stop
 
 import (
+	"context"
 	"errors"
 	"io"
 	"os"
@@ -38,26 +39,58 @@ type Settled struct {
 	OperationID, PauseID, CancelID string
 	FinalIdle                      Bound
 	GoalSetRevision                uint64
+	Issuer                         Target
 }
 
 // ReadSettled checks the one canonical Stop slot while the caller excludes
 // writers for target. The caller must independently verify the same idle cut
 // and goal revision on the original live owner before relying on the result.
 func (s Store) ReadSettled(target Target) (Settled, error) {
-	intent, err := s.ReadCurrent(target)
+	return s.readSettled(context.Background(), target, nil)
+}
+
+// ReadSettledVerified admits a prior issuer only under the caller's held
+// destination exclusion and proof of the complete original intent. The
+// verifier must cover the file continuity and the exact issuing interval.
+func (s Store) ReadSettledVerified(ctx context.Context, target Target, verify func(context.Context, Intent) error) (Settled, error) {
+	if verify == nil {
+		return Settled{}, ErrHeld
+	}
+	return s.readSettled(ctx, target, verify)
+}
+
+func (s Store) readSettled(ctx context.Context, target Target, verify func(context.Context, Intent) error) (Settled, error) {
+	if ctx.Err() != nil {
+		return Settled{}, ctx.Err()
+	}
+	intent, err := s.readCurrent(target, verify == nil)
 	if errors.Is(err, os.ErrNotExist) {
-		return Settled{}, nil
+		return Settled{}, ctx.Err()
 	}
 	if err != nil || !intent.settled() || s.confirm(target.Execution.Conversation) != nil {
 		return Settled{}, ErrHeld
 	}
-	return Settled{OperationID: intent.OperationID, PauseID: intent.PauseID, CancelID: intent.CancelID, FinalIdle: intent.FinalIdle,
-		GoalSetRevision: intent.Pause.Receipt.GoalSetRevision}, nil
+	result := Settled{OperationID: intent.OperationID, PauseID: intent.PauseID, CancelID: intent.CancelID, FinalIdle: intent.FinalIdle,
+		GoalSetRevision: intent.Pause.Receipt.GoalSetRevision}
+	if verify != nil {
+		if err := verify(ctx, intent); err != nil {
+			return Settled{}, errors.Join(ErrHeld, err)
+		}
+		result.Issuer = intent.Target
+	}
+	if ctx.Err() != nil {
+		return Settled{}, ctx.Err()
+	}
+	return result, nil
 }
 
 // ReadCurrent verifies the active slot and refuses unfinished rollover. The
 // caller owns destination exclusion and supplies the exact current target.
 func (s Store) ReadCurrent(target Target) (Intent, error) {
+	return s.readCurrent(target, true)
+}
+
+func (s Store) readCurrent(target Target, exact bool) (Intent, error) {
 	var zero Intent
 	if !target.valid() {
 		return zero, ErrHeld
@@ -121,10 +154,15 @@ func (s Store) ReadCurrent(target Target) (Intent, error) {
 		}
 	}
 	intent, err := s.Load(ref)
-	if !found || err != nil || intent.Target != target || s.checkUnfinishedRollover(intent) != nil {
+	if !found || err != nil || !sameTargetScope(intent.Target, target) || exact && intent.Target != target || s.checkUnfinishedRollover(intent) != nil {
 		return zero, ErrHeld
 	}
 	return intent, nil
+}
+
+func sameTargetScope(issuer, current Target) bool {
+	return issuer.Execution.Conversation == current.Execution.Conversation &&
+		issuer.OriginalRoot == current.OriginalRoot && issuer.BindingRevision == current.BindingRevision
 }
 
 func (i Intent) settled() bool {

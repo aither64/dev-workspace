@@ -37,6 +37,7 @@ type archiveTeamLookup func(context.Context, inputdelivery.ManagedAttempt) (inpu
 func readArchiveTeamAttempts(ctx context.Context, store *inputdelivery.ManagedStore, roster teamruntime.SnajpagentRoster,
 	lead teamruntime.SnajpagentTeamCaller, leadCut ownerlaunch.StoppedJournalSnapshot, leadInitial, cgroup string,
 	members map[string]teamruntime.SnajpagentLifecycleMember, lookup archiveTeamLookup,
+	continuity ...sessionlaunch.WriterContinuity,
 ) (archiveTeamAttempts, error) {
 	var plan archiveTeamAttempts
 	if roster.Validate() != nil || len(roster.Members) != len(members) || roster.Scope() != lead.Session ||
@@ -53,18 +54,36 @@ func readArchiveTeamAttempts(ctx context.Context, store *inputdelivery.ManagedSt
 		err := teamruntime.ReadSnajpagentLifecycleTeam(ctx, store, lead, leadCut.Owner, leadCut.Executable, cgroup, members,
 			func(row inputdelivery.ManagedAttempt) bool {
 				return row.Claim != nil && row.Claim.RequestID != leadInitial && record(row, leadCut.Sequence)
-			})
+			}, continuity...)
 		if err != nil {
 			return err
 		}
 		return store.ReadTeamLifecycle(ctx, roster.Scope(), inputdelivery.ManagedIRC, func(row inputdelivery.ManagedAttempt) bool {
 			caller, owner, initial, bound := lead, leadCut.Owner, leadInitial, leadCut.Sequence
+			var proof sessionlaunch.WriterContinuity
+			if len(continuity) == 1 {
+				proof = continuity[0]
+			}
 			if row.Key.Member != "lead" {
 				m, exists := members[row.Key.Member]
 				if !exists {
 					return false
 				}
 				caller, owner, initial, bound = m.Ready.Caller, m.Ready.Worker.Owner, m.Ready.FirstInput.RequestID, m.Cut
+				proof = m.Continuity
+			}
+			if len(proof.Intervals) != 0 {
+				if row.Claim == nil {
+					return false
+				}
+				interval, ok := proof.ClaimedBy(row.Claim.SessionID, row.Claim.InstanceID)
+				if !ok || interval.Outgoing == nil || row.Intent.BindingRevision < interval.FromRevision ||
+					row.Intent.BindingRevision > interval.Binding.Revision ||
+					row.InputProof.Sequence != 0 && !interval.Contains(row.InputProof.Sequence, 0) {
+					return false
+				}
+				owner, bound = interval.Owner, interval.Outgoing.Sequence
+				caller.Owner.InstanceID, caller.Identity.Generation = owner.InstanceID, owner.InstanceID
 			}
 			return archiveIRCIntentMatches(row, roster, caller, owner, initial) && record(row, bound)
 		})

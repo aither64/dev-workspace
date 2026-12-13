@@ -25,6 +25,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlifecycle"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
+	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 	"github.com/aither64/dev-workspace/portal/internal/userstate"
 	"github.com/google/uuid"
 )
@@ -45,6 +46,11 @@ func PreflightSnajpagentArchivedResume(ctx context.Context, options SnajpagentAr
 	if err != nil {
 		return "", err
 	}
+	scope := SnajpagentReceiptScope{WorkspaceName: options.Config.WorkspaceName, Workspace: options.Config.Workspace,
+		UserStateRoot: options.Config.UserStateRoot, Slug: options.Slug}
+	if err := proveSnajpagentUnissuedArchiveResume(ctx, scope, record); err != nil {
+		return "", err
+	}
 	sample := record.LeadCut()
 	launch, err := supervisor.ReadWorkerLaunch(filepath.Dir(sample.Socket), sample.Worker.Host,
 		sample.Worker.Worker, sample.Owner, sample.Journal.Executable, options.Config.SnajpagentNew.AuthDirectory)
@@ -54,8 +60,6 @@ func PreflightSnajpagentArchivedResume(ctx context.Context, options SnajpagentAr
 	if _, err := snajpagentManagedResumeCut(record, launch.Request.AllowPrimarySelection); err != nil {
 		return "", err
 	}
-	scope := SnajpagentReceiptScope{WorkspaceName: options.Config.WorkspaceName, Workspace: options.Config.Workspace,
-		UserStateRoot: options.Config.UserStateRoot, Slug: options.Slug}
 	server := Server{config: options.Config}
 	if err := server.checkSnajpagentResumeLaunch(ctx, scope, sample, launch); err != nil {
 		return "", err
@@ -66,6 +70,40 @@ func PreflightSnajpagentArchivedResume(ctx context.Context, options SnajpagentAr
 		}
 	}
 	return snajpagentArchiveDigest(record)
+}
+
+// The archived caller already proved the selected terminal record under
+// lifecycle exclusion. Tracking may be restored only while that same whole
+// arm is still current and no successor issue has been reserved.
+func proveSnajpagentUnissuedArchiveResume(ctx context.Context, scope SnajpagentReceiptScope, record SnajpagentArchiveRecord) error {
+	controller := snajpagentContinuityReadController(scope)
+	var verify sessionlaunch.TeamBindingRead
+	if record.Cohort != nil {
+		teams, err := teamruntime.NewStore(scope.UserStateRoot, scope.Workspace)
+		if err != nil {
+			return err
+		}
+		roster, err := teams.LoadSnajpagent(scope.Slug)
+		if err != nil || !record.Cohort.matchesTerminalRoster(roster) {
+			return sessionlaunch.ErrHeld
+		}
+		verify = func(ctx context.Context, original, current session.BackendBinding) error {
+			return errors.Join(ctx.Err(), roster.VerifyBinding(original, current))
+		}
+	}
+	original, err := sessionlaunch.InspectRetained(ctx, controller.Bindings, scope.Slug, verify)
+	if err != nil || original.Spec.ReceiptID != record.Sample.ReceiptID {
+		return sessionlaunch.ErrHeld
+	}
+	lead, err := controller.ArchivedLead(ctx, original, record.resumeArchive())
+	if err != nil {
+		return err
+	}
+	completed, err := controller.CompletedResume(ctx, lead)
+	if err != nil || !reflect.DeepEqual(completed, record.CompletedResume) {
+		return sessionlaunch.ErrHeld
+	}
+	return nil
 }
 
 func (s *Server) checkSnajpagentResumeLaunch(ctx context.Context, scope SnajpagentReceiptScope, sample SnajpagentArchiveSample,
@@ -215,6 +253,10 @@ func ResumeSnajpagentArchivedLead(ctx context.Context, options SnajpagentManaged
 	if err != nil {
 		return zero, sessionlaunch.ErrHeld
 	}
+	predecessor, err = openSnajpagentArchivedPredecessor(ctx, scope, predecessor, record)
+	if err != nil {
+		return zero, err
+	}
 	requireTeam = requireTeam || predecessor.Spec.Worker.IRCControl
 	if check(ctx) != nil {
 		return zero, sessionlaunch.ErrHeld
@@ -232,24 +274,25 @@ func ResumeSnajpagentArchivedLead(ctx context.Context, options SnajpagentManaged
 		sample.ReadySHA256 != hex.EncodeToString(readyDigest[:]) {
 		return zero, sessionlaunch.ErrHeld
 	}
-	if checkSnajpagentArchiveDeliveries(ctx, scope, sample, check) != nil {
+	continuity, err := loadSnajpagentLeadWriterContinuity(ctx, scope, predecessor, &record)
+	if err != nil || checkSnajpagentArchiveDeliveries(ctx, scope, sample, check, continuity) != nil ||
+		installed.ManagedSessionV1 && verifySnajpagentArchivedCommunication(ctx, scope, sample, continuity, check, installed.deliveryStoreVersion()) != nil {
 		return zero, sessionlaunch.ErrHeld
 	}
 	cut, err := snajpagentManagedResumeCut(record, predecessor.Spec.Worker.AllowPrimarySelection)
 	if err != nil {
 		return zero, err
 	}
-	controller := &sessionlaunch.Controller{
-		Bindings: session.BackendBindingStore{Root: scope.UserStateRoot, Workspace: scope.Workspace},
-		Host:     host, Worker: host, RequireInstalledStartAdmission: true,
-		Admit: func(ctx context.Context, selected agentbackend.SessionRef, id string) error {
-			if selected != facts.Creation.Session || id != facts.Creation.ReceiptID || check(ctx) != nil {
-				return sessionlaunch.ErrHeld
-			}
-			_, err := admit(ctx, scope)
-			return err
-		},
+	controller := snajpagentContinuityController(scope)
+	controller.Host, controller.Worker, controller.RequireInstalledStartAdmission = host, host, true
+	controller.Admit = func(ctx context.Context, selected agentbackend.SessionRef, id string) error {
+		if selected != facts.Creation.Session || id != facts.Creation.ReceiptID || check(ctx) != nil {
+			return sessionlaunch.ErrHeld
+		}
+		_, err := admit(ctx, scope)
+		return err
 	}
+	link := sessionlaunch.ManagedResumeLink{ArchiveOperation: options.ArchiveOperationID, ArchiveSHA256: archiveSHA256}
 	var teamPins *snajpagentResumeTeamPins
 	if teamRead != nil {
 		if err := checkSnajpagentArchiveCohortAttempts(ctx, scope, predecessor, teamRead, record, check); err != nil {
@@ -260,7 +303,7 @@ func ResumeSnajpagentArchivedLead(ctx context.Context, options SnajpagentManaged
 		controller.ResumeTeam = &sessionlaunch.ManagedResumeTeamAdmission{Binding: teamRead.verify,
 			Check: teamPins.checkSpec, ReleaseStopped: teamPins.release, VerifyReady: teamPins.verifyReady}
 	}
-	resume, found, err := controller.InspectManagedResume(ctx, predecessor, options.OperationID)
+	resume, found, err := controller.InspectManagedResume(ctx, predecessor, options.OperationID, link)
 	if err != nil {
 		return zero, err
 	}
@@ -270,6 +313,7 @@ func ResumeSnajpagentArchivedLead(ctx context.Context, options SnajpagentManaged
 		if err != nil {
 			return zero, err
 		}
+		request.Archive = &link
 	}
 	if teamRead != nil {
 		plan, err := server.readSnajpagentResumeTeam(ctx, scope, record, len(resume.Members))
@@ -322,7 +366,7 @@ func ResumeSnajpagentArchivedLead(ctx context.Context, options SnajpagentManaged
 			if err != nil || !reflect.DeepEqual(archived, record) {
 				return sessionlaunch.ErrHeld
 			}
-			if err := checkSnajpagentArchiveDeliveries(ctx, scope, sample, check); err != nil {
+			if err := checkSnajpagentArchiveDeliveries(ctx, scope, sample, check, continuity); err != nil {
 				return err
 			}
 			observed, err := host.Inspect(ctx, sample.Target.Invocation.RequestRef)

@@ -103,12 +103,12 @@ native ID at revision 2. At ready revision 3 the continuation must retain the
 exact committed initial-input receipt. An interrupted ready publication can
 have input proof while its binding still says creating.
 
-The returned spec, host request, host and supervisor observations, native
-worker request and owner describe the original creation. The caller needs
-fresh invocation and owner evidence before using a live runtime. A successor
-or teardown needs its own ownership and lifecycle proof. Each call performs
-one admission and at most two bounded retained file reads for one session,
-without native connections, process launches, scans or record writes.
+The returned spec and observations identify the original creation or the fully
+published successor. The caller needs fresh invocation and owner evidence
+before using a live runtime. A successor or teardown requires its own lifecycle
+proof. A first read uses the retained continuation and binding. A successor read
+also checks each explicitly linked archive once. These checks do not start a
+native connection, launch a process, scan for ancestors or rewrite records.
 
 
 ## Team lifecycle custody

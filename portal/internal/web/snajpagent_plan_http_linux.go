@@ -142,10 +142,15 @@ func (s *Server) captureSnajpagentPlan(ctx context.Context, grant *snajpagentHis
 	if err != nil {
 		return zero, err
 	}
+	_, continuity, err := lead.historyWriterContinuity(ctx, group)
+	if err != nil {
+		return zero, err
+	}
 	pin, err := services.open(ctx, grant.helpers, snajpagentProtectedSourceRequest{
 		dotdir: filepath.Join(custody.Spec.InstanceDirectory, "members", "lead", "dotdir"), executable: filepath.Join(s.config.PackageRoot, "bin", "snajpagent"),
 		cgroup: group, owner: custody.Owner, ref: grant.audience.handle.Conversation, policyRevision: grant.policyRevision,
-		initialID: custody.Input.RequestID, initialSequence: custody.Input.Sequence, paging: true, turns: true, fork: lead.fork,
+		initialID: custody.Input.RequestID, initialSequence: custody.Input.Sequence, paging: true, turns: true,
+		fork: lead.fork, continuity: continuity,
 	})
 	if err != nil || pin.close == nil {
 		return zero, sessionlaunch.ErrHeld

@@ -9893,10 +9893,10 @@ module DevSession
     # Reserve the bounded receipt and final-cut growth before publishing it.
     def require_snajpagent_cohort_capacity!(document, limit, pretty: false)
       record = document['snajpagent']
-      return unless record && record['schema'] == 4 && record['phase'] == 'sampled'
+      return unless record && [4, 5].include?(record['schema']) && record['phase'] == 'sampled'
 
-      cohort = record.fetch('cohort')
-      members = cohort.fetch('members')
+      cohort = record.fetch('cohort', {})
+      members = cohort.fetch('members', [])
       journals = [record.fetch('sample').fetch('journal')] + members.map { |member| member.fetch('sampled') }
       # Allow 2 KiB for each prepare receipt and wider generation, then 2 KiB
       # for one escaped refusal, the drain target and outer phase metadata.
@@ -9950,7 +9950,7 @@ module DevSession
         raise Error, 'managed snajpagent deletion has no exclusive original owner'
       end
       sample = snajpagent_archive_command('delete-preflight', slug, operation_id, archived_from: origin)
-      unless direct_team_state_present?(slug) == (sample['schema'] == 4)
+      unless direct_team_state_present?(slug) == sample.key?('cohort')
         raise Error, 'managed snajpagent deletion has no exclusive original owner'
       end
       receipt_id = sample.dig('sample', 'receipt_id')
@@ -9973,7 +9973,7 @@ module DevSession
       paths = snajpagent_removal_paths(slug, capture)
       required = %w[binding creation continuation input]
       required << 'archive' if origin
-      required << 'roster' if sample['schema'] == 4
+      required << 'roster' if sample.key?('cohort')
       capture['snajpagent_selectors'] = paths.filter_map do |name, path|
         if path_exists?(path)
           [name, name == 'roster' ? snajpagent_removal_roster_digest(path) : snajpagent_removal_file_digest(path)]
@@ -10008,7 +10008,7 @@ module DevSession
         'stop' => File.join(@workspace_state_root, 'snajpagent-stop', key, slug, Digest::SHA256.hexdigest("#{incarnation}/#{lead}") + '.json')
       }
       paths['archive'] = File.join(@workspace_state_root, 'archived-worktrees', key, slug, origin, 'lifecycle.json') if origin
-      paths['roster'] = direct_team_state_path(slug) if removal.dig('snajpagent', 'schema') == 4
+      paths['roster'] = direct_team_state_path(slug) if removal.fetch('snajpagent').key?('cohort')
       if preparation
         paths['preparation'] = File.join(portal, 'session-preparations', "#{preparation}.json")
         paths['mapping'] = File.join(portal, 'session-preparation-mappings', "#{preparation}.json")
@@ -10031,7 +10031,7 @@ module DevSession
              WorkspaceSessionBackends.hex?(tracking['manifest_sha256']) &&
              selectors.is_a?(Hash) && (%w[binding creation continuation input] - selectors.keys).empty? &&
              selectors.key?('archive') == !origin.nil? && !(selectors.key?('preparation') && selectors.key?('mapping')) &&
-             selectors.key?('roster') == (record['schema'] == 4) &&
+             selectors.key?('roster') == record.key?('cohort') &&
              selectors['roster'] == snajpagent_removal_roster_expected(record, terminal: !origin.nil?) &&
              (selectors.keys - snajpagent_removal_paths(slug, removal).keys).empty? &&
              selectors.values.all? { |digest| WorkspaceSessionBackends.hex?(digest) } &&
@@ -10059,7 +10059,7 @@ module DevSession
     end
 
     def snajpagent_removal_roster_expected(record, terminal:)
-      return nil unless record['schema'] == 4
+      return nil unless record.key?('cohort')
 
       cohort = record.fetch('cohort')
       terminal && cohort['final'] ? cohort.fetch('final').fetch('roster_sha256') : cohort.fetch('roster_sha256')
@@ -10104,7 +10104,8 @@ module DevSession
       snajpagent_removal_selectors!(slug, removal, move: false)
       record = snajpagent_archive_command('delete-continue', slug, removal.fetch('operation_id'),
                                          archived_from: removal['snajpagent_archive_operation'])
-      unless record['phase'] == 'drained' && record['sample'] == removal.dig('snajpagent', 'sample')
+      unless record['phase'] == 'drained' && record['sample'] == removal.dig('snajpagent', 'sample') &&
+             record['completed_resume'] == removal.dig('snajpagent', 'completed_resume')
         raise Error, 'managed snajpagent deletion has no matching drain receipt'
       end
       record
@@ -10253,21 +10254,29 @@ module DevSession
       schema = record['schema']
       sample = record['sample']
       return false unless schema.is_a?(Integer) && sample.is_a?(Hash)
-      if schema == 4
+      team = record.key?('cohort')
+      if team
+        return false unless [4, 5].include?(schema) && record['cohort'].is_a?(Hash)
+
         keys << 'cohort'
         keys << 'receipt' if record['phase'] == 'bound' && record.key?('receipt')
       end
+      if schema == 5
+        keys << 'completed_resume'
+        return false unless snajpagent_completed_resume?(record['completed_resume'], sample, operation_id)
+      end
 
       communication = !sample.key?('communication_sha256') || WorkspaceSessionBackends.hex?(sample['communication_sha256'])
+      composer = !sample.key?('composer_sha256') || WorkspaceSessionBackends.hex?(sample['composer_sha256'])
       valid_version = case schema
                       when 1 then !sample.key?('communication_sha256') && !sample.key?('composer_sha256')
                       when 2 then sample.key?('communication_sha256') && communication && !sample.key?('composer_sha256')
-                      when 3 then communication && WorkspaceSessionBackends.hex?(sample['composer_sha256'])
-                      when 4 then communication && (!sample.key?('composer_sha256') || WorkspaceSessionBackends.hex?(sample['composer_sha256'])) &&
-                                  record['cohort'].is_a?(Hash)
+                      when 3 then communication && sample.key?('composer_sha256') && composer
+                      when 4 then communication && composer && team
+                      when 5 then communication && composer
                       else false
                       end
-      return false if schema != 4 && (record['phase'] == 'draining' ||
+      return false if !team && (record['phase'] == 'draining' ||
         (record['phase'] == 'quiescing' && !sample.key?('communication_sha256')))
       record.keys.sort == keys.sort && valid_version && record['operation_id'] == operation_id &&
         record['sample'].is_a?(Hash) && record['prepare'].is_a?(Hash) && generation.is_a?(Integer) &&
@@ -10275,8 +10284,37 @@ module DevSession
         (!record.key?('receipt') || record['receipt'].is_a?(Hash)) &&
         (!record.key?('drained') || record['drained'].is_a?(Hash)) &&
         JSON.generate(record).bytesize + 1 <= AUTHORITY_MAX_SIZE
-    rescue JSON::GeneratorError
+    rescue JSON::GeneratorError, TypeError
       false
+    end
+
+    def snajpagent_completed_resume?(resume, sample, archive_operation)
+      return false unless resume.is_a?(Hash) && resume['request'].is_a?(Hash)
+
+      request = resume.fetch('request')
+      team = request.key?('cohort')
+      keys = %w[host owner phase request running supervisor worker]
+      keys << 'members' if team
+      request_keys = %w[operation_id spec]
+      request_keys << 'cohort' if team
+      if request.key?('archive')
+        request_keys << 'archive'
+        link = request.fetch('archive')
+        return false unless link.is_a?(Hash) && link.keys.sort == %w[archive_operation archive_sha256] &&
+                            WorkspaceSessionBackends.hex?(link['archive_operation']) &&
+                            WorkspaceSessionBackends.hex?(link['archive_sha256']) &&
+                            link['archive_operation'] != archive_operation &&
+                            link['archive_operation'] != request['operation_id']
+      end
+      if team
+        return false unless request.dig('cohort', 'members').is_a?(Array) && resume['members'].is_a?(Array) &&
+                            !resume['members'].empty? && resume['members'].length == request.dig('cohort', 'members').length
+      end
+      resume.keys.sort == keys.sort && request.keys.sort == request_keys.sort &&
+        resume['phase'] == (team ? 'ready' : 'lead-proved') && WorkspaceSessionBackends.hex?(request['operation_id']) &&
+        request['spec'].is_a?(Hash) && resume['owner'] == sample['owner'] &&
+        resume['worker'] == sample.dig('worker', 'worker') && resume['supervisor'] == sample.dig('worker', 'host') &&
+        resume['host'].is_a?(Hash) && resume['running'].is_a?(Hash)
     end
 
     def archive_phase_before?(journal, phase)

@@ -458,6 +458,9 @@ func newProtectedHistoryFixtureWithPeer(t *testing.T, sensitive, attachments, co
 	prepared.Preparation.SnapshotDigest = preparationDigest(prepared.Preparation.Snapshot)
 	receipt.Request.PreparationDigest = prepared.Preparation.SnapshotDigest
 	spec.Descriptor.AppStorePath = s.config.PackageRoot
+	if peer.launchAppStorePath != "" {
+		spec.Descriptor.AppStorePath = peer.launchAppStorePath
+	}
 	spec.WorkspaceUID = uint32(os.Geteuid())
 	spec.Worker.AllowPrimarySelection = peer.selectable
 	if committed {

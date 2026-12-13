@@ -77,6 +77,7 @@ type archiveComposerScope struct {
 	stop         stop.Settled
 	stopID       string
 	retiredStops map[string]stop.Intent
+	continuity   sessionlaunch.WriterContinuity
 }
 
 type archiveComposerStopHistory interface {
@@ -120,8 +121,16 @@ func (s *archiveComposerScope) readRetiredStops(ctx context.Context, store *inpu
 			return err
 		}
 		intent, err := retired.LoadRetiredEntry(s.ref, "operation-"+operation)
-		if err != nil || intent.Target != target || intent.OperationID != operation {
+		if err != nil || intent.OperationID != operation || intent.Target.Execution.Conversation != s.ref ||
+			intent.Target.OriginalRoot != target.OriginalRoot || intent.Target.BindingRevision != target.BindingRevision {
 			return sessionlaunch.ErrHeld
+		}
+		if intent.Target != target {
+			issuer, ok := s.continuity.Issuer(intent.Target.Owner)
+			if !ok || issuer.Outgoing == nil || !issuer.Contains(intent.FinalIdle.Sequence, 0) ||
+				!issuer.ContainsFrontier(sessionview.DirectWatermark(intent.FinalIdle)) {
+				return sessionlaunch.ErrHeld
+			}
 		}
 		s.retiredStops[operation] = intent
 	}
@@ -130,6 +139,14 @@ func (s *archiveComposerScope) readRetiredStops(ctx context.Context, store *inpu
 
 func (s archiveComposerScope) matches(row inputdelivery.ManagedAttempt) bool {
 	key, intent, claim, proof := row.Key, row.Intent, row.Claim, row.InputProof
+	if claim != nil && claim.InstanceID != s.owner.InstanceID {
+		issuer, ok := s.continuity.ClaimedBy(claim.SessionID, claim.InstanceID)
+		if !ok || issuer.Outgoing == nil || !issuer.ContainsFrontier(sessionview.DirectWatermark(intent.Frontier)) ||
+			proof.Sequence != 0 && !issuer.Contains(proof.Sequence, 0) {
+			return false
+		}
+		s.owner = issuer.Owner
+	}
 	if key.Kind != inputdelivery.ManagedKind("composer") || key.Session != s.ref.Session ||
 		key.Member != s.ref.Member || key.Conversation != s.ref.Incarnation ||
 		intent.BindingRevision != s.binding || claim == nil || claim.SessionID != s.owner.SessionID || claim.InstanceID != s.owner.InstanceID ||
@@ -259,11 +276,24 @@ func archiveComposerStopID(root string, ref agentbackend.ConversationRef, settle
 	return intent.OperationID, nil
 }
 
-func checkArchivedComposerCut(ctx context.Context, store *inputdelivery.ManagedStore, sample SnajpagentArchiveSample) error {
+func checkArchivedComposerCut(ctx context.Context, store *inputdelivery.ManagedStore, sample SnajpagentArchiveSample,
+	continuity ...sessionlaunch.WriterContinuity,
+) error {
 	ref := archiveCommunicationRef(sample)
 	cut, err := readArchiveComposerCut(ctx, store, ref.Session, func(row inputdelivery.ManagedAttempt) bool {
-		return row.Key.Member == ref.Member && row.Key.Conversation == ref.Incarnation && row.Claim != nil &&
-			row.Claim.SessionID == sample.Owner.SessionID && row.Claim.InstanceID == sample.Owner.InstanceID
+		if row.Key.Member != ref.Member || row.Key.Conversation != ref.Incarnation || row.Claim == nil ||
+			row.Claim.SessionID != sample.Owner.SessionID {
+			return false
+		}
+		if row.Claim.InstanceID == sample.Owner.InstanceID && len(continuity) == 0 {
+			return true
+		}
+		if len(continuity) != 1 {
+			return false
+		}
+		issuer, ok := continuity[0].ClaimedBy(row.Claim.SessionID, row.Claim.InstanceID)
+		return ok && issuer.Outgoing != nil && issuer.ContainsFrontier(sessionview.DirectWatermark(row.Intent.Frontier)) &&
+			(row.InputProof.Sequence == 0 || issuer.Contains(row.InputProof.Sequence, 0))
 	})
 	bound := history.Watermark{Sequence: sample.Journal.Sequence, End: sample.Journal.End, SHA256: sample.Journal.SHA256}
 	if err != nil || cut.Digest != sample.ComposerSHA256 || !cut.coveredBy(bound) {
@@ -273,15 +303,31 @@ func checkArchivedComposerCut(ctx context.Context, store *inputdelivery.ManagedS
 }
 
 func checkSnajpagentArchiveDeliveries(ctx context.Context, scope SnajpagentReceiptScope, sample SnajpagentArchiveSample,
-	check func(context.Context) error,
+	check func(context.Context) error, continuity ...sessionlaunch.WriterContinuity,
 ) error {
-	if err := checkSnajpagentArchiveCommunication(ctx, scope.UserStateRoot, sample); err != nil || sample.ComposerSHA256 == "" {
+	if err := checkSnajpagentArchiveCommunication(ctx, scope.UserStateRoot, sample); err != nil {
 		return err
 	}
-	store, err := openSnajpagentArchiveDelivery(ctx, scope, 2, check)
+	if len(continuity) != 1 && sample.ComposerSHA256 == "" {
+		return nil
+	}
+	version := 2
+	if len(continuity) == 1 && continuity[0].Incoming == nil && sample.ComposerSHA256 == "" && sample.CommunicationSHA256 == "" {
+		// Legacy slot shapes predate the typed provision. The original
+		// lifecycle preflight already checked its direct ledger.
+		return nil
+	}
+	store, err := openSnajpagentArchiveDelivery(ctx, scope, version, check)
 	if err != nil {
 		return err
 	}
-	err = checkArchivedComposerCut(ctx, store, sample)
-	return errors.Join(err, store.Close(context.WithoutCancel(ctx)))
+	ref := archiveCommunicationRef(sample)
+	lead := sessionlaunch.LeadCustody{Owner: sample.Owner, Input: sessionview.Receipt{RequestID: sample.InitialRequestID}}
+	proof := SnajpagentReceiptAdmission{ExpectedReceiptID: sample.ReceiptID, ExpectedReceiptSHA256: sample.ReceiptSHA256}
+	seq, directErr := readSnajpagentArchiveDirectCut(ctx, store, ref, lead, proof, stop.Settled{}, continuity...)
+	if directErr == nil && seq > sample.Journal.Sequence {
+		directErr = sessionlaunch.ErrHeld
+	}
+	composerErr := checkArchivedComposerCut(ctx, store, sample, continuity...)
+	return errors.Join(directErr, composerErr, store.Close(context.WithoutCancel(ctx)))
 }

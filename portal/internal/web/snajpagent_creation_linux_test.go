@@ -230,11 +230,12 @@ func compositionInputObservation(ref sessionlaunch.InitialInputRef, input snajpa
 }
 
 type snajpagentCompositionPeer struct {
-	selectable     bool
-	owner          ownerlaunch.Owner
-	prepared       int
-	started        int
-	workersStarted int
+	launchAppStorePath string
+	selectable         bool
+	owner              ownerlaunch.Owner
+	prepared           int
+	started            int
+	workersStarted     int
 }
 
 func newSnajpagentCompositionPeer() *snajpagentCompositionPeer {

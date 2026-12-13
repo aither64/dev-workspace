@@ -11,6 +11,10 @@ class DevSessionTest < Minitest::Test
     assert_managed_delete_retains_selectors(cohort: true)
   end
 
+  def test_snajpagent_live_delete_after_revive_preserves_invocation_chain
+    assert_managed_delete_retains_selectors(cohort: true, resumed: true)
+  end
+
   def test_snajpagent_cohort_capacity_holds_before_the_lifecycle_fence
     with_workspace do |workspace|
       slug = '2026-06-06-managed-delete'
@@ -25,7 +29,7 @@ class DevSessionTest < Minitest::Test
     end
   end
 
-  def assert_managed_delete_retains_selectors(cohort:)
+  def assert_managed_delete_retains_selectors(cohort:, resumed: false)
     with_workspace do |workspace|
       slug = '2026-06-06-managed-delete'
       operation = 'a' * 64
@@ -57,6 +61,18 @@ class DevSessionTest < Minitest::Test
         sample['sample']['journal'] = {}
         sample['cohort'] = {'roster_sha256' => Digest::SHA256.hexdigest(original_roster.chomp),
                             'irc' => {'state' => 'enabled'}, 'members' => [{'sampled' => {}}]}
+      end
+      if resumed
+        sample['schema'] = 5
+        sample['sample']['owner'] = {'InstanceID' => '1' * 32}
+        sample['sample']['worker'] = {'worker' => {'request_id' => 'fixture'}, 'host' => {'version' => 1}}
+        sample['completed_resume'] = {
+          'request' => {'operation_id' => 'b' * 64, 'spec' => {}, 'cohort' => {'members' => [{}]},
+                        'archive' => {'archive_operation' => 'c' * 64, 'archive_sha256' => 'd' * 64}},
+          'phase' => 'ready', 'host' => {}, 'running' => {}, 'supervisor' => sample.dig('sample', 'worker', 'host'),
+          'worker' => sample.dig('sample', 'worker', 'worker'), 'owner' => sample.dig('sample', 'owner'),
+          'members' => [{'worker' => {}, 'ready' => {}}]
+        }
       end
       paths = runner.send(:snajpagent_removal_paths, slug, {'snajpagent' => sample, 'snajpagent_tracking' => {}})
       binding = {
@@ -115,6 +131,7 @@ class DevSessionTest < Minitest::Test
       assert_equal(%w[delete-preflight delete-continue], calls)
       marker = JSON.parse(File.read(File.join(recovery, 'recovery.json')))
       assert_equal([3, 'removed', operation], marker.values_at('schema', 'phase', 'operation_id'))
+      assert_equal(sample.fetch('completed_resume'), marker.dig('snajpagent', 'completed_resume')) if resumed
       assert_equal(digest, Digest::SHA256.file(File.join(recovery, 'work', 'portal.yml')).hexdigest)
       if cohort
         assert_equal(sample.dig('cohort', 'roster_sha256'), marker.dig('snajpagent_selectors', 'roster'))

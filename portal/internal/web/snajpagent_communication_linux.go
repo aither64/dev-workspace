@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"reflect"
 
 	"github.com/aither64/dev-workspace/portal/internal/communication"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
@@ -125,6 +126,45 @@ func (c snajpagentCommunication) Deliver(ctx context.Context, grant communicatio
 		return "", err
 	}
 	lead := op.Custody
+	unlock, err := op.teams.LockConversation(ctx, ref.Session.Slug, ref.Session.Incarnation+"/"+ref.Incarnation)
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
+	key := inputdelivery.ManagedKey{Kind: inputdelivery.ManagedCommunication, Session: ref.Session,
+		Member: "lead", Conversation: ref.NativeID, ExternalID: message.ID}
+	digest := inputdelivery.ManagedTextSHA256(message.Envelope)
+	selection := communication.SnajpagentDeliverySelection(grant, message)
+	row, err := store.Load(ctx, key)
+	if err != nil && !errors.Is(err, inputdelivery.ErrNotFound) {
+		return "", err
+	}
+	if recoverOnly && err == nil && row.Claim != nil && row.Claim.InstanceID != lead.Owner.InstanceID {
+		continuity, err := loadSnajpagentLeadWriterContinuity(ctx, op.config.Scope, lead, nil)
+		if err != nil {
+			return "unknown", err
+		}
+		interval, ok := continuity.ClaimedBy(row.Claim.SessionID, row.Claim.InstanceID)
+		if !ok || interval.Outgoing == nil || !row.InputIssued || row.Retired || !archiveTeamTerminal(row) ||
+			row.Intent.BindingRevision < interval.FromRevision ||
+			row.Intent.Frontier.Sequence != 0 && !interval.ContainsFrontier(sessionview.DirectWatermark(row.Intent.Frontier)) ||
+			row.InputProof.Sequence != 0 && !interval.Contains(row.InputProof.Sequence, 0) ||
+			row.Validate(ref.Session.Workspace) != nil {
+			return "unknown", teamruntime.ErrSnajpagentTeamHeld
+		}
+		issuer := lead
+		issuer.Owner, issuer.Binding = interval.Owner, op.Original
+		original := communication.SnajpagentLifecycleInput{Record: message, Selection: selection, Envelope: message.Envelope}
+		if message.SnajpagentDelivery == nil || !archiveCommunicationMatches(row, original, ref, issuer, interval.Binding.Revision) {
+			return "unknown", teamruntime.ErrSnajpagentTeamHeld
+		}
+		indexed, err := store.Claimed(ctx, *row.Claim)
+		if err != nil || !reflect.DeepEqual(indexed, row) {
+			return "unknown", teamruntime.ErrSnajpagentTeamHeld
+		}
+		return string(row.InputProof.State), op.Check(ctx)
+	}
+	found := err == nil
 	runtime, err := hostcontroller.New(op.config.HostStateRoot, s.config.SnajpagentNew.HostHelper)
 	if err != nil {
 		return "", err
@@ -139,16 +179,7 @@ func (c snajpagentCommunication) Deliver(ctx context.Context, grant communicatio
 		return "", err
 	}
 	defer client.Close()
-	unlock, err := op.teams.LockConversation(ctx, ref.Session.Slug, ref.Session.Incarnation+"/"+ref.Incarnation)
-	if err != nil {
-		return "", err
-	}
-	defer unlock()
 	check := func(ctx context.Context) error { return errors.Join(op.Check(ctx), peer(ctx)) }
-	key := inputdelivery.ManagedKey{Kind: inputdelivery.ManagedCommunication, Session: ref.Session,
-		Member: "lead", Conversation: ref.NativeID, ExternalID: message.ID}
-	digest := inputdelivery.ManagedTextSHA256(message.Envelope)
-	selection := communication.SnajpagentDeliverySelection(grant, message)
 	save := func(prior *inputdelivery.ManagedAttempt, next inputdelivery.ManagedAttempt) error {
 		if err := check(ctx); err != nil {
 			return err
@@ -164,10 +195,6 @@ func (c snajpagentCommunication) Deliver(ctx context.Context, grant communicatio
 		}
 		return err
 	}
-	row, err := store.Load(ctx, key)
-	if err != nil && !errors.Is(err, inputdelivery.ErrNotFound) {
-		return "", err
-	}
 	var selected sessionview.Controller
 	mode := "steer"
 	var directRevision string
@@ -175,7 +202,7 @@ func (c snajpagentCommunication) Deliver(ctx context.Context, grant communicatio
 		if message.SnajpagentDelivery != nil || persist == nil || issue == nil {
 			return "", teamruntime.ErrSnajpagentTeamConflict
 		}
-		if err == nil {
+		if found {
 			// A crash before publishing the Communication reference may
 			// reuse only the exact existing unissued destination reservation.
 			if row.InputIssued {
@@ -236,7 +263,8 @@ func (c snajpagentCommunication) Deliver(ctx context.Context, grant communicatio
 		}
 	}
 	if row.Claim == nil || row.Retired || row.Claim.InstanceID != lead.Owner.InstanceID || row.Claim.SessionID != lead.Owner.SessionID ||
-		row.Intent.Incarnation != ref.Incarnation || row.Intent.BindingRevision != lead.Binding.Revision ||
+		row.Intent.Incarnation != ref.Incarnation || row.Intent.BindingRevision < op.Original.Revision ||
+		row.Intent.BindingRevision > lead.Binding.Revision || !recoverOnly && row.Intent.BindingRevision != lead.Binding.Revision ||
 		row.Intent.Wire != message.Envelope || row.Intent.TextSHA256 != digest || row.Intent.Selection != selection {
 		return "unknown", teamruntime.ErrSnajpagentTeamHeld
 	}

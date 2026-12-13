@@ -116,7 +116,8 @@ func (s Store) saveIntent(before *Intent, next Intent, rollover bool) error {
 			}
 			return err
 		}
-	} else if err != nil || prior != *before || (!rollover && next.OperationID != prior.OperationID) || next.Target != prior.Target {
+	} else if err != nil || prior != *before || !sameTargetScope(next.Target, prior.Target) ||
+		!rollover && (next.OperationID != prior.OperationID || next.Target != prior.Target) {
 		return ErrConflict
 	}
 	dir := filepath.Dir(path)

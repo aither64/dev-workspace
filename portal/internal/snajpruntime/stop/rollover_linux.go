@@ -79,14 +79,14 @@ func (s Store) LoadRetiredEntry(ref agentbackend.ConversationRef, name string) (
 // RetiredOperation identifies an already superseded selector. It grants no
 // permission to reconcile against the current slot.
 func (s Store) RetiredOperation(target Target, operationID string) (bool, error) {
-	if !lowerHex(operationID, 32) {
+	if !target.valid() || !lowerHex(operationID, 32) {
 		return false, ErrConflict
 	}
 	intent, err := s.LoadRetiredEntry(target.Execution.Conversation, "operation-"+operationID)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
-	if err != nil || intent.Target != target {
+	if err != nil || !sameTargetScope(intent.Target, target) {
 		return false, ErrConflict
 	}
 	return true, nil
@@ -143,7 +143,7 @@ func (s Store) checkUnfinishedRollover(current Intent) error {
 func (s Store) rollover(prior, next Intent) error {
 	ref := prior.Target.Execution.Conversation
 	active, err := s.path(ref)
-	if err != nil || !prior.settled() || !next.valid() || next.Target != prior.Target ||
+	if err != nil || !prior.settled() || !next.valid() || !sameTargetScope(next.Target, prior.Target) ||
 		next.OperationID == prior.OperationID || next.PauseID == prior.PauseID || next.PauseID == prior.CancelID ||
 		next.CancelID == prior.PauseID || next.CancelID == prior.CancelID ||
 		next.Pause.Stage != Unissued || next.Cancel.Stage != Unissued {

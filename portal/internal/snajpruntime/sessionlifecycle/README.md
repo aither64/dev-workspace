@@ -66,3 +66,29 @@ retry of the acknowledged checkpoint revalidates current ownership and
 returns the retained proof. The lifecycle owner must add compatible journal
 recovery and separately prove stopped history and safe retention before
 advancing an archive. That later integration also owns the cleanup sidecar.
+
+## Archive and removal after managed Resume
+
+The installed archive and removal commands keep the current writer and original
+input evidence in the existing paired lifecycle record. Schema 5 of the
+private snajpagent subrecord carries the entire completed Resume arm, including
+the link to the source archive when present. The outer lifecycle, cleanup and
+removal schemas keep their existing meanings. The pair admits ordinary phase
+advances only when the completed arm is unchanged. Before entering quiescence,
+the existing size checks reserve room for the eventual receipts and final cut.
+
+A later Resume loads the immutable subrecord from the exact selected archive.
+The new continuation names that archive and its digest. It replaces the prior
+arm under the held lifecycle exclusion, then records each issue before
+sending it. After possible issue the same operation can only inspect. The
+lead and members retain their original initial input and publish together
+after the new supervisor proves every current writer.
+
+Archive, removal and inventory use each original issue's writer and binding
+prefix. Terminal receipts survive without reissuing input. A prior Stop is
+compared from its settled idle cut through its issuing seal, intervening seals
+and the current idle cut. The stopped reader holds the final writer lock
+while checking those bounds. A fresh Archive samples the current writer's
+protected journal through EOF, including typed turn coverage on the paired
+package. The files and consent records stay private, and Resume carries no
+Communication or IRC grant to the new invocation.

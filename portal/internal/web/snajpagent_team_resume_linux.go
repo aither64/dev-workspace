@@ -93,19 +93,23 @@ func checkSnajpagentLeadResumeIRC(ctx context.Context, config SnajpagentTeamConf
 		return teamruntime.ErrSnajpagentTeamHeld
 	}
 	predecessor, err := openSnajpagentReadyLead(ctx, scope, binding, admit, true)
+	if err == nil {
+		predecessor, err = openSnajpagentArchivedPredecessor(ctx, scope, predecessor, archive)
+	}
 	if err != nil || !predecessor.Spec.Worker.IRCControl || predecessor.Owner != sample.Owner ||
 		predecessor.Worker != sample.Worker.Worker || predecessor.Input.RequestID != sample.InitialRequestID ||
 		predecessor.Input.Sequence != sample.InitialSequence {
 		return teamruntime.ErrSnajpagentTeamHeld
 	}
-	controller := sessionlaunch.Controller{Bindings: bindings,
-		Admit: func(ctx context.Context, ref agentbackend.SessionRef, id string) error {
-			if ref != sample.Target.Session || id != sample.ReceiptID {
-				return teamruntime.ErrSnajpagentTeamHeld
-			}
-			return check(ctx)
-		}}
-	progress, found, err := controller.InspectManagedResume(ctx, predecessor, journal.JournalID)
+	controller := snajpagentContinuityController(scope)
+	controller.Admit = func(ctx context.Context, ref agentbackend.SessionRef, id string) error {
+		if ref != sample.Target.Session || id != sample.ReceiptID {
+			return teamruntime.ErrSnajpagentTeamHeld
+		}
+		return check(ctx)
+	}
+	progress, found, err := controller.InspectManagedResume(ctx, predecessor, journal.JournalID,
+		sessionlaunch.ManagedResumeLink{ArchiveOperation: archive.OperationID, ArchiveSHA256: journal.ManagedRevive.ArchiveSHA256})
 	ref, refErr := supervisor.LeadStageRef(host, request)
 	if err != nil || refErr != nil || !found || progress.Phase != sessionlaunch.WorkerIssued || progress.Supervisor != host ||
 		progress.Worker != ref || progress.Request.Spec.Worker != request || progress.Request.Spec.Descriptor != host.Descriptor {
@@ -199,19 +203,24 @@ func admitSnajpagentCohortResume(ctx context.Context, config SnajpagentTeamConfi
 		return check(ctx)
 	}
 	predecessor, err := openSnajpagentLeadCustody(ctx, scope, binding, admit, true, verify, snajpagentCreationReceipt.hasInitialInput)
+	if err == nil {
+		predecessor, err = openSnajpagentArchivedPredecessor(ctx, scope, predecessor, record)
+	}
 	if err != nil || inputdelivery.Digest(predecessor) != sample.ReadySHA256 || predecessor.Owner != sample.Owner ||
 		predecessor.Supervisor != sample.Worker.Host || predecessor.Worker != sample.Worker.Worker {
 		return proof, teamruntime.ErrSnajpagentTeamHeld
 	}
-	controller := sessionlaunch.Controller{Bindings: bindings, ResumeTeam: &sessionlaunch.ManagedResumeTeamAdmission{Binding: verify},
-		Admit: func(ctx context.Context, ref agentbackend.SessionRef, id string) error {
-			if ref != sample.Target.Session || id != sample.ReceiptID {
-				return teamruntime.ErrSnajpagentTeamHeld
-			}
-			return check(ctx)
-		}}
+	controller := snajpagentContinuityController(scope)
+	controller.ResumeTeam = &sessionlaunch.ManagedResumeTeamAdmission{Binding: verify}
+	controller.Admit = func(ctx context.Context, ref agentbackend.SessionRef, id string) error {
+		if ref != sample.Target.Session || id != sample.ReceiptID {
+			return teamruntime.ErrSnajpagentTeamHeld
+		}
+		return check(ctx)
+	}
 	inspect := func(ctx context.Context) (sessionlaunch.ManagedResumeProgress, error) {
-		current, found, err := controller.InspectManagedResume(ctx, predecessor, progress.JournalID)
+		current, found, err := controller.InspectManagedResume(ctx, predecessor, progress.JournalID,
+			sessionlaunch.ManagedResumeLink{ArchiveOperation: record.OperationID, ArchiveSHA256: progress.ManagedRevive.ArchiveSHA256})
 		if err != nil || !found || current.Supervisor != host || current.Request.Spec.Descriptor != host.Descriptor || current.Request.Cohort == nil ||
 			current.Request.Cohort.BindingSHA256 != sample.Target.BindingDigest || current.Request.Cohort.RosterSHA256 != inputdelivery.Digest(roster) {
 			return sessionlaunch.ManagedResumeProgress{}, teamruntime.ErrSnajpagentTeamHeld
@@ -258,7 +267,7 @@ func admitSnajpagentCohortResume(ctx context.Context, config SnajpagentTeamConfi
 		if err != nil {
 			return proof, err
 		}
-		ready, readyErr := teamruntime.ReadSnajpagentReadyMember(ctx, store, roster.Scope(), m)
+		ready, readyErr := teamruntime.CurrentSnajpagentReadyMember(ctx, store, roster.Scope(), m, predecessor)
 		closeErr := store.Close(context.WithoutCancel(ctx))
 		if readyErr != nil || closeErr != nil || ready.WorkerRef != seal.Worker.Worker || ready.Worker.Owner != seal.Sampled.Owner ||
 			ready.FirstInput != seal.FirstInput || inputdelivery.Digest(ready) != seal.ReadySHA256 || check(ctx) != nil {

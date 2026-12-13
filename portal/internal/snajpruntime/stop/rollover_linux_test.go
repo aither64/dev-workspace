@@ -99,3 +99,82 @@ func TestSelectedStopPartialRolloverHoldsBothOperations(t *testing.T) {
 		}
 	}
 }
+
+func TestSelectedStopKeepsOriginalClaimsAcrossSuccessors(t *testing.T) {
+	f := newFixture(t, "", 1)
+	ctx := t.Context()
+	store := f.coordinator.Store
+	if _, err := f.coordinator.Stop(ctx, f.target); err != nil {
+		t.Fatal(err)
+	}
+	first := f.load()
+	predecessor := first
+	for i, generation := range []string{strings.Repeat("a", 32), strings.Repeat("b", 32)} {
+		f.target.Owner.InstanceID = generation
+		f.target.Owner.PID++
+		f.target.Execution.Generation = generation
+		verified := 0
+		verify := func(_ context.Context, saved Intent) error {
+			if saved != predecessor {
+				return ErrConflict
+			}
+			verified++
+			return nil
+		}
+		if _, err := store.ReadSettled(f.target); !errors.Is(err, ErrHeld) {
+			t.Fatalf("strict read accepted previous owner: %v", err)
+		}
+		wrong := f.target
+		wrong.Execution.Conversation.NativeID = strings.Repeat("c", 32)
+		wrong.Owner.SessionID = wrong.Execution.Conversation.NativeID
+		wrong.OriginalRoot = wrong.Owner.SessionID
+		if _, err := store.ReadSettledVerified(ctx, wrong, verify); !errors.Is(err, ErrHeld) || verified != 0 {
+			t.Fatalf("foreign native root reached verifier: %v", err)
+		}
+		barrier, err := store.ReadSettledVerified(ctx, f.target, verify)
+		if err != nil || barrier.Issuer != predecessor.Target || barrier.FinalIdle != predecessor.FinalIdle ||
+			barrier.PauseID != predecessor.PauseID || barrier.CancelID != predecessor.CancelID || verified != 1 {
+			t.Fatalf("inherited Stop was not kept intact: %+v, %v", barrier, err)
+		}
+		selection := Selected{OperationID: generation, Authorize: func(_ context.Context, before *Intent, _ sessionview.State) error {
+			if before == nil || *before != predecessor {
+				return ErrConflict
+			}
+			return nil
+		}, VerifyPredecessor: func(ctx context.Context, prior Intent, state sessionview.State) error {
+			if state != f.state {
+				return ErrConflict
+			}
+			return verify(ctx, prior)
+		}}
+		if _, err := f.coordinator.ReconcileSelected(ctx, f.target, predecessor.OperationID, true); !errors.Is(err, ErrHeld) {
+			t.Fatalf("successor replayed the predecessor: %v", err)
+		}
+		f.setState(predecessor.FinalIdle.Sequence, predecessor.FinalIdle.Sequence, 1, "")
+		if _, err := f.coordinator.StartSelected(ctx, f.target, selection); !errors.Is(err, ErrHeld) || verified != 1 {
+			t.Fatalf("equal cut authorized rollover: %v", err)
+		}
+		later := predecessor.FinalIdle.Sequence + 3
+		f.setState(later, later-1, 1, "")
+		refused := selection
+		refused.VerifyPredecessor = func(context.Context, Intent, sessionview.State) error { return ErrConflict }
+		if _, err := f.coordinator.StartSelected(ctx, f.target, refused); !errors.Is(err, ErrConflict) || f.load() != predecessor {
+			t.Fatalf("unverified successor changed slot: %v", err)
+		}
+		if outcome, err := f.coordinator.StartSelected(ctx, f.target, selection); err != nil || !outcome.Result.Complete() || verified != 2 || len(f.mutations) != i+2 {
+			t.Fatalf("verified successor Stop: %+v, %v", outcome, err)
+		}
+		for _, alias := range retiredStopNames(predecessor) {
+			if original, err := store.LoadRetiredEntry(f.target.Execution.Conversation, alias); err != nil || original != predecessor {
+				t.Fatalf("predecessor alias changed: %+v, %v", original, err)
+			}
+		}
+		predecessor = f.load()
+	}
+	if err := store.CheckRetiredNativeIDs(f.target, first.PauseID, first.CancelID); !errors.Is(err, ErrConflict) {
+		t.Fatalf("first issuer's claims were reusable: %v", err)
+	}
+	if retired, err := store.RetiredOperation(f.target, first.OperationID); err != nil || !retired || len(f.lookups) != 0 {
+		t.Fatalf("stale first operation: %t, %v, lookups %v", retired, err, f.lookups)
+	}
+}

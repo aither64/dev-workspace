@@ -33,6 +33,27 @@ incomplete. The final result requires a fresh idle observation on the same
 verified chain with the proved pause revision and zero active goals.
 An observed successor turn or competing goal revision leaves a durable hold.
 
+A settled Stop can remain a barrier after Archive and Revive. With destination
+exclusion held, the caller uses `ReadSettledVerified` to validate the original
+intent against the exact issuing interval in verified writer custody. The
+original final idle boundary must join to the issuer's seal, each successor
+seal, and the admitted current boundary on the same directory, journal, and
+writer lock. The evidence reader opens one current source and verifies each
+distinct interval within the existing helper limits. Equal cuts prove
+continuity without proving later work. Same-owner explicit Send can continue
+from a later idle cut once the bounded journal check reaches that cut.
+
+A fresh Stop can replace that barrier when a verified later boundary has a
+different active turn or active goals with a revision beyond the original
+final idle sequence. The store syncs three aliases for the old intent, keyed
+by its browser operation and both native request IDs, before replacing the
+exact prior slot. Both native IDs stay reserved even when a step was unissued.
+An interrupted replacement holds the slot. A retry of an old selector is
+stale after transfer or retirement. Passive Direct and Composer recovery can
+return a saved terminal result after transfer when the original attempt and
+indexed claim match the sealed issuer. An accepted event must lie within that
+issuer's interval. These reads use the ledger and verified custody alone.
+
 The transport has no atomic goal-revision argument on cancel. It compares
 the exact turn and refuses active goals. The coordinator rechecks the pause
 revision under the acquired lease and at final reconciliation. A goal

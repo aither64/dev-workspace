@@ -232,6 +232,33 @@ func openStoppedAt(parent *os.File, name string, flags int) (*os.File, error) {
 	return os.NewFile(uintptr(fd), name), nil
 }
 
+// EvidenceFiles duplicates the admitted read-only descriptors. The caller
+// keeps this pin and its stopped writer exclusion through all evidence reads.
+func (pin *StoppedJournalPin) EvidenceFiles() (*os.File, *os.File, error) {
+	pin.mu.Lock()
+	defer pin.mu.Unlock()
+	if pin.dir == nil || pin.journal == nil || pin.lock == nil {
+		return nil, nil, errJournalCustody
+	}
+	duplicate := func(file *os.File) (*os.File, error) {
+		fd, err := unix.FcntlInt(file.Fd(), unix.F_DUPFD_CLOEXEC, 0)
+		if err != nil {
+			return nil, err
+		}
+		return os.NewFile(uintptr(fd), file.Name()), nil
+	}
+	directory, err := duplicate(pin.dir)
+	if err != nil {
+		return nil, nil, err
+	}
+	journal, err := duplicate(pin.journal)
+	if err != nil {
+		directory.Close()
+		return nil, nil, err
+	}
+	return directory, journal, nil
+}
+
 // Close releases the journal and directory, then the OFD lock. It is safe to
 // call again, including after a partially failed open.
 func (pin *StoppedJournalPin) Close() {

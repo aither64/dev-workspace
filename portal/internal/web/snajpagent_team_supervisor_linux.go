@@ -15,6 +15,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 	"github.com/aither64/dev-workspace/portal/internal/userstate"
@@ -359,10 +360,37 @@ func (op *SnajpagentTeamScope) deliverMemberReport(ctx context.Context, helper s
 		LeadExecutable: executable, LeadCgroup: fresh.ControlGroup, TurnID: leadState.ActiveTurnID,
 	}}
 	if proof.Worker.PreviousOwner != (ownerlaunch.Owner{}) {
-		admission.report.Predecessors = &teamruntime.SnajpagentReportPredecessors{
-			Lead: op.Custody.Spec.Worker.ManagedResume.Owner, Member: proof.Worker.PreviousOwner,
+		controller := snajpagentContinuityReadController(op.config.Scope)
+		leadContinuity, err := controller.ReadWriterContinuity(ctx, op.Custody, nil)
+		original, originalErr := teamruntime.ReadSnajpagentReadyMember(ctx, store, lead.Session, member)
+		if err != nil || originalErr != nil {
+			return supervisor.MemberReportUnknown
+		}
+		memberContinuity, err := resolveSnajpagentMemberContinuity(ctx, &controller, op.Custody, member, original, proof, nil)
+		if err != nil || len(memberContinuity.Intervals) == 0 {
+			return supervisor.MemberReportUnknown
+		}
+		originalHost := memberContinuity.Intervals[0].Supervisor
+		for _, issuer := range leadContinuity.Intervals {
+			if issuer.Supervisor == originalHost && issuer.Outgoing != nil {
+				admission.report.Predecessors = &teamruntime.SnajpagentReportPredecessors{Lead: issuer.Owner, Member: original.Worker.Owner}
+				break
+			}
+		}
+		if admission.report.Predecessors == nil {
+			return supervisor.MemberReportUnknown
+		}
+		admission.report.Historical = func(ctx context.Context, leadOwner ownerlaunch.Owner, memberOwner sessionview.Identity, sequence uint64) (*teamruntime.SnajpagentReportPredecessors, error) {
+			leadIssuer, leadOK := leadContinuity.Issuer(leadOwner)
+			memberIssuer, memberOK := memberContinuity.ClaimedBy(memberOwner.SessionID, memberOwner.InstanceID)
+			if !leadOK || !memberOK || leadIssuer.Outgoing == nil || memberIssuer.Outgoing == nil ||
+				leadIssuer.Supervisor != memberIssuer.Supervisor || sequence != 0 && !leadIssuer.Contains(sequence, 0) {
+				return nil, teamruntime.ErrSnajpagentTeamHeld
+			}
+			return &teamruntime.SnajpagentReportPredecessors{Lead: leadOwner, Member: memberIssuer.Owner}, check(ctx)
 		}
 	}
+
 	durable := func(ctx context.Context, attempt inputdelivery.ManagedAttempt) error {
 		if attempt.Key.Kind != inputdelivery.ManagedReport || attempt.Key.Session != lead.Session ||
 			attempt.Key.Member != member.Selection.Address || attempt.Key.ExternalID != id {

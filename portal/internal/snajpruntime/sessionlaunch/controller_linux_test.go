@@ -864,18 +864,25 @@ type resumeTeamPeer struct {
 	member   ManagedResumeMemberSpec
 	ready    supervisor.WorkerReceipt
 	exchange []supervisor.WorkerOperation
+	extra    *resumeTeamPeer
 }
 
 func (p *resumeTeamPeer) StageMember(host supervisor.Observation, request supervisor.WorkerRequest) (supervisor.WorkerRequestRef, error) {
+	if p.extra != nil && request.Member == p.extra.member.Request.Member {
+		return p.extra.StageMember(host, request)
+	}
 	if host != p.supervisor || request != p.member.Request {
 		p.t.Fatal("staged a different archived member")
 	}
 	return supervisor.MemberStageRef(host, request)
 }
 
-func (p *resumeTeamPeer) ExchangeMember(_ context.Context, fresh hostcontroller.HostObservation, host supervisor.Observation,
+func (p *resumeTeamPeer) ExchangeMember(ctx context.Context, fresh hostcontroller.HostObservation, host supervisor.Observation,
 	uid uint32, op supervisor.WorkerOperation, worker supervisor.WorkerRequestRef, previous ...ownerlaunch.Owner,
 ) (supervisor.WorkerWireReply, error) {
+	if p.extra != nil && worker.Member == p.extra.member.Request.Member {
+		return p.extra.ExchangeMember(ctx, fresh, host, uid, op, worker, previous...)
+	}
 	ref, err := supervisor.MemberStageRef(host, p.member.Request)
 	if err != nil || fresh != p.host || host != p.supervisor || uid != p.spec.WorkspaceUID ||
 		worker != ref || len(previous) != 1 || previous[0] != p.ready.PreviousOwner {
@@ -1094,6 +1101,36 @@ func testManagedResume(t *testing.T, cohort bool) {
 	if err != nil || !reflect.DeepEqual(again, current) || len(p.calls) != 0 {
 		t.Fatalf("terminal managed retry = %+v calls=%v, %v", again, p.calls, err)
 	}
+	// Add a new member to the published successor before taking the next
+	// archive cut. The old transfer must still resolve on its frozen prefix.
+	if cohort {
+		add := session.BackendConversation{Address: "implementer1", Incarnation: strings.Repeat("3", 64), State: "creating"}
+		snapshot, err := c.Bindings.LoadSnajpagentBindingSnapshot(spec.Descriptor.Slug)
+		if err != nil {
+			t.Fatal(err)
+		}
+		snapshot, err = c.Bindings.AppendSnajpagentMember(t.Context(), snapshot, add, c.Admit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		binding = snapshot.Binding()
+		withCreating, err := open(c)
+		if err != nil || withCreating.Owner != current.Owner || len(withCreating.Members) != 1 {
+			t.Fatal("proved Add suffix changed the restored cohort", err)
+		}
+		add.State, add.NativeID = "ready", strings.Repeat("7", 32)
+		binding = snapshot.Binding()
+		binding.Revision++
+		binding.Conversations[len(binding.Conversations)-1] = add
+		if _, err := c.Bindings.CompareAndSwapSnajpagent(t.Context(), snapshot, binding, c.Admit); err != nil {
+			t.Fatal(err)
+		}
+		current, err = open(c)
+		if err != nil || len(current.Members) != 1 {
+			t.Fatal("proved Ready suffix changed the saved transfer", err)
+		}
+		original.Binding = binding
+	}
 	// Freeze only the completed arm on the terminal archive. Its cut belongs
 	// to the current writer and advances on the same files after Resume.
 	saved, err := c.CompletedResume(t.Context(), current)
@@ -1140,8 +1177,40 @@ func testManagedResume(t *testing.T, cohort bool) {
 		team.member = ManagedResumeMemberSpec{Request: worker, FirstInput: m.Spec.FirstInput}
 		team.ready.RequestID, team.ready.PreviousOwner = worker.ID, m.Ready.Owner
 		team.ready.Owner.InstanceID, team.ready.Owner.PID = strings.Repeat("9", 32), m.Ready.Owner.PID+1
+		slot := binding.Conversations[2]
+		newOwner := current.Owner
+		newOwner.SessionID, newOwner.InstanceID, newOwner.PID = slot.NativeID, strings.Repeat("4", 32), current.Owner.PID+8
+		start := supervisor.WorkerRequest{ID: "44444444-4444-4444-8444-eeeeeeeeeeee",
+			Member: slot.Address, Action: supervisor.WorkerStart, WorkingDirectory: worker.WorkingDirectory,
+			ConfigDigest: worker.ConfigDigest, Name: "fixture/implementer1", ManagedNewV1: worker.ManagedNewV1,
+			HostToolSHA256: worker.HostToolSHA256, AddID: "44444444-4444-4444-8444-eeeeeeeeeeee", MemberIncarnation: slot.Incarnation}
+		newRef, err := supervisor.MemberStageRef(current.Supervisor, start)
+		if err != nil {
+			t.Fatal(err)
+		}
+		first := sessionview.Receipt{RequestID: strings.Repeat("c", 32), Event: "input_received", Status: sessionview.Committed, Sequence: 2}
+		newResume := start
+		newResume.ID, newResume.PreviousRequestID, newResume.Action =
+			"44444444-4444-4444-8444-ffffffffffff", start.ID, supervisor.WorkerResume
+		newResume.Name, newResume.SessionID = "", newOwner.SessionID
+		newResume.ManagedResume = supervisor.ManagedResumeProjection{
+			Predecessor: supervisor.ManagedResumePredecessor{Host: current.Supervisor, Worker: newRef,
+				EnvironmentDigest: strings.Repeat("6", 64)},
+			Owner: newOwner, ReadySHA256: strings.Repeat("e", 64),
+			Cut: "1:8:1:9:1:10:17:2048:" + strings.Repeat("d", 64) + ":2:" + first.RequestID,
+		}
+		newCut, err := managedCut(newResume.ManagedResume, spec, first)
+		if err != nil {
+			t.Fatal(err)
+		}
+		currentOwner := newOwner
+		currentOwner.InstanceID, currentOwner.PID = strings.Repeat("5", 32), newOwner.PID+1
+		team.extra = &resumeTeamPeer{peers: p, member: ManagedResumeMemberSpec{Request: newResume, FirstInput: first},
+			ready: supervisor.WorkerReceipt{RequestID: newResume.ID, State: supervisor.WorkerReady, Owner: currentOwner, PreviousOwner: newOwner}}
+		source.Members = append(source.Members, SealedResumeWriter{Worker: newResume.ManagedResume.Predecessor,
+			Journal: newCut, ReadySHA256: newResume.ManagedResume.ReadySHA256})
 		againRequest.Cohort = &ManagedResumeCohort{BindingSHA256: digestValue(binding), RosterSHA256: request.Cohort.RosterSHA256,
-			Members: []ManagedResumeMemberSpec{team.member}}
+			Members: []ManagedResumeMemberSpec{team.member, team.extra.member}}
 		memberReleases = 0
 		c.ResumeTeam.Check = func(_ context.Context, next ManagedResumeSpec) error {
 			if !reflect.DeepEqual(next, againRequest) {
@@ -1150,14 +1219,14 @@ func testManagedResume(t *testing.T, cohort bool) {
 			return nil
 		}
 		c.ResumeTeam.ReleaseStopped = func(_ context.Context, next ManagedResumeMemberSpec) error {
-			if next != team.member {
+			if next != team.member && next != team.extra.member {
 				return ErrConflict
 			}
 			memberReleases++
 			return nil
 		}
 		c.ResumeTeam.VerifyReady = func(_ context.Context, ready ManagedResumeMemberCustody) error {
-			if ready.Spec != team.member || ready.Ready != team.ready {
+			if (ready.Spec != team.member || ready.Ready != team.ready) && (ready.Spec != team.extra.member || ready.Ready != team.extra.ready) {
 				return ErrConflict
 			}
 			return nil
@@ -1213,6 +1282,15 @@ func testManagedResume(t *testing.T, cohort bool) {
 		}
 		checkCalls(t, p, "host-inspect", "observe", "worker-inspect")
 	}
+	if cohort {
+		if _, err := second(); !errors.Is(err, errLost) || memberReleases != 2 {
+			t.Fatal("new Add was not issued only on the next transfer", err, memberReleases)
+		}
+		checkCalls(t, p, "host-inspect", "observe", "worker-inspect")
+		if _, err := open(cold(c)); !errors.Is(err, ErrHeld) {
+			t.Fatal("cohort visible before added member Ready", err)
+		}
+	}
 	final, err := second()
 	if err != nil || final.Owner != p.owner || final.Input != original.Input || releases != 2 {
 		t.Fatal("second Resume did not passively publish the successor", err, releases)
@@ -1231,6 +1309,53 @@ func testManagedResume(t *testing.T, cohort bool) {
 	source = stale
 	if _, err := c.ReadWriterContinuity(t.Context(), final, nil); !errors.Is(err, ErrHeld) {
 		t.Fatal("changed archived seal survived the exact cut join", err)
+	}
+
+	source.Lead.Journal.End--
+	// Publish a later Add against the current host. The frozen Resume prefix
+	// still hashes at the old binding revision and cannot claim this writer.
+	late := session.BackendConversation{Address: "implementer2", Incarnation: strings.Repeat("2", 64), State: "creating"}
+	snapshot, err := c.Bindings.LoadSnajpagentBindingSnapshot(spec.Descriptor.Slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err = c.Bindings.AppendSnajpagentMember(t.Context(), snapshot, late, c.Admit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding = snapshot.Binding()
+	creating, err := open(c)
+	if err != nil || creating.Owner != final.Owner || len(creating.Members) != len(final.Members) {
+		t.Fatal("proved Add suffix changed the restored cohort", err)
+	}
+	late.State, late.NativeID = "ready", strings.Repeat("2", 32)
+	binding = snapshot.Binding()
+	binding.Revision++
+	binding.Conversations[len(binding.Conversations)-1] = late
+	if _, err := c.Bindings.CompareAndSwapSnajpagent(t.Context(), snapshot, binding, c.Admit); err != nil {
+		t.Fatal(err)
+	}
+	withAdd, err := open(c)
+	if err != nil || len(withAdd.Members) != len(final.Members) || withAdd.Binding.Revision != final.Binding.Revision+2 {
+		t.Fatal("Ready suffix changed the frozen transfer", err)
+	}
+	lateOwner := final.Owner
+	lateOwner.SessionID, lateOwner.InstanceID, lateOwner.PID = late.NativeID, strings.Repeat("6", 32), lateOwner.PID+8
+	ref := supervisor.WorkerRequestRef{Member: late.Address, MemberIncarnation: late.Incarnation,
+		RequestID: "44444444-4444-4444-8444-dddddddddddd", AddID: "44444444-4444-4444-8444-dddddddddddd",
+		Digest: strings.Repeat("c", 64)}
+	writerReady := supervisor.WorkerReceipt{RequestID: ref.RequestID, State: supervisor.WorkerReady, Owner: lateOwner}
+	input := sessionview.Receipt{RequestID: strings.Repeat("5", 32), Event: "input_received", Status: sessionview.Committed, Sequence: 2}
+	memberProof, err := c.ReadMemberWriterContinuity(t.Context(), withAdd, nil, ref, writerReady, writerReady, ref, input,
+		binding.Revision, func(supervisor.WorkerRequestRef, supervisor.WorkerReceipt) string { return "" })
+	if err != nil || memberProof.Owner != lateOwner || memberProof.Incoming != nil || len(memberProof.Intervals) != 1 ||
+		memberProof.Intervals[0].Supervisor != final.Supervisor || memberProof.Intervals[0].FromRevision != binding.Revision {
+		t.Fatal("new Add inherited an older writer", memberProof, err)
+	}
+	writerReady.PreviousOwner = final.Owner
+	if _, err := c.ReadMemberWriterContinuity(t.Context(), withAdd, nil, ref, writerReady, writerReady, ref, input,
+		binding.Revision, func(supervisor.WorkerRequestRef, supervisor.WorkerReceipt) string { return "" }); !errors.Is(err, ErrHeld) {
+		t.Fatal("new Add used an invented predecessor", err)
 	}
 
 }

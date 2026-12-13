@@ -143,7 +143,7 @@ func openSnajpagentLeadCustody(ctx context.Context, scope SnajpagentReceiptScope
 		return zero, sessionlaunch.ErrHeld
 	}
 
-	controller := sessionlaunch.Controller{Bindings: session.BackendBindingStore{Root: scope.UserStateRoot, Workspace: scope.Workspace}}
+	controller := snajpagentContinuityController(scope)
 	open := controller.OpenLead
 	inputBinding := expectedBinding
 	if verifyTeam != nil {
@@ -195,9 +195,12 @@ func openSnajpagentLeadCustody(ctx context.Context, scope SnajpagentReceiptScope
 	issuance, err := decodeSnajpagentInitialInput(file)
 	inputOwner := custody.Owner
 	if worker.Action == supervisor.WorkerResume {
-		// The successor has a fresh instance. Its launch projects the immutable
-		// predecessor joined by sessionlaunch to the original InputProved lead.
-		inputOwner = worker.ManagedResume.Owner
+		// Initial input remains attached to New across every replacement.
+		var ownerErr error
+		inputOwner, ownerErr = controller.OriginalInputOwner(custody)
+		if ownerErr != nil {
+			return zero, sessionlaunch.ErrHeld
+		}
 	}
 	progress := sessionlaunch.Progress{Phase: sessionlaunch.Ready, Binding: inputBinding, Lead: inputOwner, Input: custody.Input}
 	if err != nil || proveSnajpagentReadyInput(retained.receipt, progress, issuance) != nil {
@@ -278,20 +281,23 @@ func readAdmittedSnajpagentReceipt(ctx context.Context, scope SnajpagentReceiptS
 		(before.ExpectedReceiptSHA256 != "" && before.ExpectedReceiptSHA256 != digest) {
 		return zero, SnajpagentReceiptClaimHeld
 	}
-	ids := receipt.Snajpagent
 	facts := ReceiptFacts{
-		Creation: sessionlaunch.CreationRef{
-			Session:   agentbackend.SessionRef{Workspace: scope.Workspace, Slug: scope.Slug, Incarnation: ids.SessionIncarnation},
-			ReceiptID: receipt.ReceiptID, LeadIncarnation: ids.LeadIncarnation,
-			HostInstanceID: ids.HostInstanceID, HostRequestID: ids.HostRequestID,
-			WorkerRequestID: ids.WorkerRequestID, ConfigDigest: ids.ConfigDigest,
-			InitialOperationID: receipt.operationID(),
-		},
+		Creation:              retainedSnajpagentCreationRef(receipt),
 		DeletionHistorySHA256: receipt.DeletionHistorySHA256,
 		Sensitive:             receipt.Request.Sensitive,
 		ReceiptSHA256:         digest,
 	}
 	return admittedSnajpagentReceipt{directory: directory, admission: before, receipt: receipt, facts: facts}, nil
+}
+
+func retainedSnajpagentCreationRef(receipt snajpagentCreationReceipt) sessionlaunch.CreationRef {
+	ids := receipt.Snajpagent
+	return sessionlaunch.CreationRef{
+		Session:   agentbackend.SessionRef{Workspace: receipt.Workspace, Slug: receipt.Request.Slug, Incarnation: ids.SessionIncarnation},
+		ReceiptID: receipt.ReceiptID, LeadIncarnation: ids.LeadIncarnation,
+		HostInstanceID: ids.HostInstanceID, HostRequestID: ids.HostRequestID,
+		WorkerRequestID: ids.WorkerRequestID, ConfigDigest: ids.ConfigDigest, InitialOperationID: receipt.operationID(),
+	}
 }
 
 func (scope SnajpagentReceiptScope) valid() bool {

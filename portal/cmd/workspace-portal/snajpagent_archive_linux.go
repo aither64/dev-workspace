@@ -18,6 +18,7 @@ import (
 
 	"github.com/aither64/dev-workspace/portal/internal/maintenance"
 	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	portalweb "github.com/aither64/dev-workspace/portal/internal/web"
 	"golang.org/x/sys/unix"
@@ -135,8 +136,11 @@ func writeSnajpagentShutdownSample(options snajpagentArchiveOptions) error {
 		}
 		return json.NewEncoder(os.Stdout).Encode(record)
 	}
-	sample, err := scope.preflight(nil)
-	if err != nil {
+	var completed *sessionlaunch.ManagedResumeRecord
+	preflight := scope.preflightOptions(nil)
+	preflight.CompletedResume = &completed
+	sample, err := portalweb.PreflightSnajpagentArchive(scope.ctx, preflight)
+	if err != nil || scope.check(scope.ctx) != nil {
 		return err
 	}
 	var id [16]byte
@@ -150,7 +154,10 @@ func writeSnajpagentShutdownSample(options snajpagentArchiveOptions) error {
 	if sample.ComposerSHA256 != "" {
 		schema = 3
 	}
-	record := snajpagentArchiveRecord{Schema: schema, Phase: "sampled", OperationID: options.operation, Sample: sample,
+	if completed != nil {
+		schema = 5
+	}
+	record := snajpagentArchiveRecord{Schema: schema, Phase: "sampled", OperationID: options.operation, Sample: sample, CompletedResume: completed,
 		Request: sessionview.PrepareShutdownRequest{
 			Owner:     sessionview.Identity{SessionID: sample.Owner.SessionID, InstanceID: sample.Owner.InstanceID},
 			RequestID: fmt.Sprintf("%x", id[:]),
@@ -299,26 +306,35 @@ func (s *snajpagentArchiveCommandScope) close() {
 	s.runtime.Close()
 }
 
-func (s *snajpagentArchiveCommandScope) preflight(drain *portalweb.SnajpagentArchiveSample) (portalweb.SnajpagentArchiveSample, error) {
-	sample, err := portalweb.PreflightSnajpagentArchive(s.ctx, s.preflightOptions(drain))
+func (s *snajpagentArchiveCommandScope) preflight(record *snajpagentArchiveRecord, drain bool) (portalweb.SnajpagentArchiveSample, error) {
+	var sample *portalweb.SnajpagentArchiveSample
+	if drain {
+		sample = &record.Sample
+	}
+	options := s.preflightOptions(sample)
+	options.ExpectedRecord = record
+	current, err := portalweb.PreflightSnajpagentArchive(s.ctx, options)
 	if err != nil || s.check(s.ctx) != nil {
 		return portalweb.SnajpagentArchiveSample{}, errSnajpagentArchive
 	}
-	return sample, nil
+	return current, nil
 }
 
-func (s *snajpagentArchiveCommandScope) quiesceCommunication(sample portalweb.SnajpagentArchiveSample) error {
+func (s *snajpagentArchiveCommandScope) quiesceCommunication(record snajpagentArchiveRecord) error {
 	options := s.preflightOptions(nil)
-	options.CommunicationExpected = &sample
+	options.ExpectedRecord = &record
+	options.CommunicationExpected = &record.Sample
 	current, err := portalweb.PreflightSnajpagentArchive(s.ctx, options)
-	if err != nil || current != sample || s.check(s.ctx) != nil {
+	if err != nil || current != record.Sample || s.check(s.ctx) != nil {
 		return errSnajpagentArchive
 	}
 	return nil
 }
 
-func (s *snajpagentArchiveCommandScope) recoverDrain(sample portalweb.SnajpagentArchiveSample) error {
-	err := portalweb.RecoverSnajpagentArchiveDrain(s.ctx, s.preflightOptions(&sample), sample)
+func (s *snajpagentArchiveCommandScope) recoverDrain(record snajpagentArchiveRecord) error {
+	options := s.preflightOptions(&record.Sample)
+	options.ExpectedRecord = &record
+	err := portalweb.RecoverSnajpagentArchiveDrain(s.ctx, options, record.Sample)
 	if err != nil || s.check(s.ctx) != nil {
 		return errSnajpagentArchive
 	}

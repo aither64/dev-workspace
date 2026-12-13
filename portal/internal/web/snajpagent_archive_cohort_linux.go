@@ -180,7 +180,7 @@ func (c SnajpagentArchiveCohort) valid(record SnajpagentArchiveRecord) bool {
 // AdvancesCohort compares both copies of a paired lifecycle record. Only one
 // persisted final cut or one prepare checkpoint may be added at a time.
 func (r SnajpagentArchiveRecord) AdvancesCohort(previous SnajpagentArchiveRecord) bool {
-	if r.Schema != 4 || previous.Schema != 4 || r.Cohort == nil || previous.Cohort == nil || r.Sample != previous.Sample ||
+	if r.Schema != previous.Schema || !reflect.DeepEqual(r.CompletedResume, previous.CompletedResume) || r.Cohort == nil || previous.Cohort == nil || r.Sample != previous.Sample ||
 		!previous.Valid(previous.OperationID, previous.Sample.Target.Session.Workspace, previous.Sample.Target.Session.Slug) ||
 		r.OperationID != previous.OperationID || !r.Valid(r.OperationID, r.Sample.Target.Session.Workspace, r.Sample.Target.Session.Slug) {
 		return false
@@ -329,7 +329,7 @@ func sampleSnajpagentArchiveMembers(ctx context.Context, services snajpagentArch
 	var resultCohort SnajpagentArchiveCohort
 	var zeroPlan archiveTeamAttempts
 	if len(roster.Members) == 0 || len(roster.Members)+1 != len(lead.Binding.Conversations) ||
-		lead.Spec.Worker.Action != supervisor.WorkerStart || lead.Owner != leadSample.Owner ||
+		lead.Owner != leadSample.Owner ||
 		lead.Supervisor != leadSample.Worker.Host || check == nil || check(ctx) != nil {
 		return resultCohort, zeroPlan, sessionlaunch.ErrHeld
 	}
@@ -350,11 +350,21 @@ func sampleSnajpagentArchiveMembers(ctx context.Context, services snajpagentArch
 		resultCohort.IRC = roster.IRC
 	}
 	verifyLocal := func(ctx context.Context) bool { return check(ctx) == nil }
+	controller := snajpagentContinuityReadController(scope)
+	leadContinuity, err := controller.ReadWriterContinuity(ctx, lead, nil)
+	if err != nil {
+		return resultCohort, zeroPlan, err
+	}
+	leadContinuity, err = leadContinuity.Seal(leadSample.Journal)
+	if err != nil {
+		return resultCohort, zeroPlan, err
+	}
 	roleProofs := make(map[string]teamruntime.SnajpagentLifecycleMember, len(roster.Members))
 	cuts := map[string]ownerlaunch.StoppedJournalSnapshot{"lead": leadSample.Journal}
 	for i, m := range roster.Members {
-		ready, err := teamruntime.ReadSnajpagentReadyMember(ctx, store, roster.Scope(), m)
-		if err != nil || m.PackageRoot != lead.Spec.Descriptor.AppStorePath || ready.Worker.PreviousOwner != (ownerlaunch.Owner{}) ||
+		original, originalErr := teamruntime.ReadSnajpagentReadyMember(ctx, store, roster.Scope(), m)
+		ready, err := teamruntime.CurrentSnajpagentReadyMember(ctx, store, roster.Scope(), m, lead)
+		if err != nil || originalErr != nil || m.PackageRoot != lead.Spec.Descriptor.AppStorePath ||
 			ready.Worker.Owner.BootID != lead.Supervisor.BootID || m.ExecutionAccess != "full_access" {
 			return SnajpagentArchiveCohort{}, zeroPlan, errors.Join(err, sessionlaunch.ErrHeld)
 		}
@@ -364,7 +374,7 @@ func sampleSnajpagentArchiveMembers(ctx context.Context, services snajpagentArch
 		}
 		executable := leadSample.Journal.Executable
 		worker, err := readLaunch(lead.Spec.InstanceDirectory, lead.Supervisor, ready.WorkerRef, ready.Worker.Owner, executable, services.authDirectory)
-		if err != nil || worker.Owner != ready.Worker.Owner || worker.Request.Action != supervisor.WorkerStart ||
+		if err != nil || worker.Owner != ready.Worker.Owner ||
 			worker.Request.ConfigDigest != m.ConfigDigest || worker.Native.AuthDirectory != services.authDirectory ||
 			worker.Native.Dotdir != ready.Caller.Identity.Directory || worker.Request.AllowPrimarySelection ||
 			worker.Predecessor.Worker != ready.WorkerRef || worker.Predecessor.Host != lead.Supervisor {
@@ -372,8 +382,18 @@ func sampleSnajpagentArchiveMembers(ctx context.Context, services snajpagentArch
 		}
 		wire := supervisor.WorkerWireRequest{Version: supervisor.MemberWorkerWireVersion, Operation: supervisor.WorkerWireInspect,
 			Host: lead.Supervisor.WorkerHost(), Worker: ready.WorkerRef}
-		if _, err := teamruntime.VerifySnajpagentMemberStage(ctx, store, lead, m, lead.Supervisor, wire, worker.Request); err != nil {
-			return SnajpagentArchiveCohort{}, zeroPlan, err
+		switch worker.Request.Action {
+		case supervisor.WorkerStart:
+			if _, err := teamruntime.VerifySnajpagentMemberStage(ctx, store, lead, m, lead.Supervisor, wire, worker.Request); err != nil {
+				return SnajpagentArchiveCohort{}, zeroPlan, err
+			}
+		case supervisor.WorkerResume:
+			if i >= len(lead.Members) || lead.Members[i].Spec.Request != worker.Request ||
+				lead.Members[i].Worker != ready.WorkerRef || lead.Members[i].Ready != ready.Worker {
+				return SnajpagentArchiveCohort{}, zeroPlan, sessionlaunch.ErrHeld
+			}
+		default:
+			return SnajpagentArchiveCohort{}, zeroPlan, sessionlaunch.ErrHeld
 		}
 		reopen := func(ctx context.Context) error {
 			current, err := readLaunch(lead.Spec.InstanceDirectory, lead.Supervisor, ready.WorkerRef, ready.Worker.Owner, executable, services.authDirectory)
@@ -384,8 +404,12 @@ func sampleSnajpagentArchiveMembers(ctx context.Context, services snajpagentArch
 		}
 		ref := agentbackend.ConversationRef{Session: roster.Scope(), Backend: snajpagentNewBackend,
 			Member: m.Selection.Address, Incarnation: m.Incarnation, NativeID: ready.Worker.Owner.SessionID}
+		continuity, err := resolveSnajpagentMemberContinuity(ctx, &controller, lead, m, original, ready, nil)
+		if err != nil {
+			return resultCohort, zeroPlan, err
+		}
 		writer := snajpagentArchiveWriterIdle{dotdir: worker.Native.Dotdir, executable: executable, owner: ready.Worker.Owner,
-			ref: ref, initial: ready.FirstInput, last: ready.FirstInput.Sequence, emptyQueue: true}
+			ref: ref, initial: ready.FirstInput, last: ready.FirstInput.Sequence, emptyQueue: true, continuity: continuity}
 		cut, err := verifySnajpagentArchiveWriterIdle(ctx, services, writer, verifyHost, check, reopen, verifyLocal)
 		if err != nil {
 			return SnajpagentArchiveCohort{}, zeroPlan, err
@@ -403,7 +427,13 @@ func sampleSnajpagentArchiveMembers(ctx context.Context, services snajpagentArch
 			requestID = previous.Members[i].Request.RequestID
 		}
 		cuts[m.Selection.Address] = cut
-		roleProofs[m.Selection.Address] = teamruntime.SnajpagentLifecycleMember{Member: m, Ready: ready, Cut: cut.Sequence}
+		continuity, err = continuity.Seal(cut)
+		if err != nil {
+			return resultCohort, zeroPlan, err
+		}
+		roleProofs[m.Selection.Address] = teamruntime.SnajpagentLifecycleMember{
+			Member: m, Original: original, Ready: ready, Continuity: continuity, Cut: cut.Sequence,
+		}
 		resultCohort.Members = append(resultCohort.Members, SnajpagentArchiveMemberSeal{ReadySHA256: inputdelivery.Digest(ready),
 			FirstInput: ready.FirstInput, Worker: worker.Predecessor, Sampled: cut,
 			Request: sessionview.PrepareShutdownRequest{Owner: ready.Caller.Owner, RequestID: requestID, Watermark: archiveShutdownWatermark(cut)}})
@@ -412,7 +442,7 @@ func sampleSnajpagentArchiveMembers(ctx context.Context, services snajpagentArch
 	plan, err := readArchiveTeamAttempts(ctx, store, roster, caller, leadSample.Journal, leadSample.InitialRequestID, leadSample.ControlGroup, roleProofs,
 		func(ctx context.Context, row inputdelivery.ManagedAttempt) (inputdelivery.ManagedInputProof, error) {
 			return lookupArchiveTeamAttempt(ctx, row, roster, cuts, leadSample.ControlGroup, check)
-		})
+		}, leadContinuity)
 	if err != nil {
 		return SnajpagentArchiveCohort{}, zeroPlan, err
 	}

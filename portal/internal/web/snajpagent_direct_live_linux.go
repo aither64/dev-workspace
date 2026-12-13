@@ -113,6 +113,21 @@ func openSnajpagentDirectLive(ctx context.Context, intent *snajpagentDirectInten
 		}
 	}()
 	id := sessionview.Identity{SessionID: lead.Owner.SessionID, InstanceID: lead.Owner.InstanceID}
+	bindingRevision := issue.bindingRevision
+	if bindingRevision == 0 {
+		bindingRevision = lead.Binding.Revision
+	}
+	target := stop.Target{
+		Execution:    agentbackend.ExecutionHandle{Conversation: intent.Recipient, Generation: lead.Owner.InstanceID},
+		OriginalRoot: lead.Owner.SessionID, BindingRevision: bindingRevision, Owner: lead.Owner,
+	}
+	if issue.readStop != nil {
+		if err := issue.readStop(ctx, target, pin.snapshot, group, pin.initial); err != nil {
+			return zero, err
+		}
+	} else if !verifySnajpagentStopContinuation(ctx, issue.stop, target, pin.snapshot, group, pin.initial, read) {
+		return zero, errSnajpagentDirectBeforeEffect
+	}
 	if issue.plan != nil {
 		if err := issue.plan(ctx, intent); err != nil {
 			return zero, err
@@ -125,15 +140,7 @@ func openSnajpagentDirectLive(ctx context.Context, intent *snajpagentDirectInten
 	if intent.Frontier == (sessionview.DirectWatermark{}) {
 		intent.Frontier = sessionview.DirectWatermark{Sequence: pin.snapshot.Sequence, End: pin.snapshot.End, SHA256: pin.snapshot.SHA256}
 	}
-	bindingRevision := issue.bindingRevision
-	if bindingRevision == 0 {
-		bindingRevision = lead.Binding.Revision
-	}
-	if !snajpagentDirectIdle(pin.initial, intent.Frontier, id) ||
-		!verifySnajpagentStopContinuation(ctx, issue.stop, stop.Target{
-			Execution:    agentbackend.ExecutionHandle{Conversation: intent.Recipient, Generation: lead.Owner.InstanceID},
-			OriginalRoot: lead.Owner.SessionID, BindingRevision: bindingRevision, Owner: lead.Owner,
-		}, pin.snapshot, group, pin.initial, read) {
+	if !snajpagentDirectIdle(pin.initial, intent.Frontier, id) {
 		return zero, errSnajpagentDirectBeforeEffect
 	}
 	intent.ProtectedDirectRevision = pin.initial.ProtectedDirectRevision
@@ -273,7 +280,14 @@ func verifySnajpagentStopContinuation(ctx context.Context, settled stop.Settled,
 func verifySnajpagentStopChain(ctx context.Context, settled stop.Settled, target stop.Target, dotdir, executable, group string,
 	bound stop.Bound, match func(sessionview.State) bool, read func(context.Context) error,
 ) bool {
-	reader := stop.EvidenceReader{
+	reader := snajpagentStopChainReader(target, dotdir, executable, group, match, read)
+	return reader.VerifyChain(ctx, target, settled.FinalIdle, bound) == nil
+}
+
+func snajpagentStopChainReader(target stop.Target, dotdir, executable, group string,
+	match func(sessionview.State) bool, read func(context.Context) error,
+) stop.EvidenceReader {
+	return stop.EvidenceReader{
 		Admit: func(ctx context.Context, want stop.Target) (stop.EvidenceSource, error) {
 			if want != target || read(ctx) != nil {
 				return stop.EvidenceSource{}, stop.ErrHeld
@@ -299,7 +313,6 @@ func verifySnajpagentStopChain(ctx context.Context, settled stop.Settled, target
 			return read(ctx)
 		},
 	}
-	return reader.VerifyChain(ctx, target, settled.FinalIdle, bound) == nil
 }
 
 func snajpagentDirectIdle(state sessionview.State, frontier sessionview.DirectWatermark, owner sessionview.Identity) bool {

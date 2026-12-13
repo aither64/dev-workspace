@@ -535,7 +535,9 @@ func (s *Server) openSnajpagentHistoryLead(ctx context.Context, transition *os.F
 		return sessionlaunch.LeadCustody{}, sessionlaunch.ErrHeld
 	}
 	ids := receipt.Snajpagent
-	controller := sessionlaunch.Controller{Bindings: store}
+	controller := snajpagentContinuityController(SnajpagentReceiptScope{
+		WorkspaceName: s.config.WorkspaceName, Workspace: store.Workspace, UserStateRoot: store.Root, Slug: slug,
+	})
 	custody, err := controller.OpenLead(ctx, sessionlaunch.CreationRef{
 		Session:   agentbackend.SessionRef{Workspace: store.Workspace, Slug: slug, Incarnation: ids.SessionIncarnation},
 		ReceiptID: receipt.ReceiptID, LeadIncarnation: ids.LeadIncarnation,
@@ -612,6 +614,7 @@ type snajpagentProtectedSourceRequest struct {
 	paging                     bool
 	turns                      bool
 	fork                       *history.ForkPageOrigin
+	continuity                 *history.ProtectedContinuity
 }
 
 type snajpagentPinnedHistory struct {
@@ -636,9 +639,14 @@ func openSnajpagentProtectedSource(ctx context.Context, pool *history.HelperPool
 	admission := history.ProtectedAdmission{
 		Conversation: request.ref, Pin: pin, PolicyRevision: request.policyRevision,
 		InitialSequence: request.initialSequence, InitialID: request.initialID,
+		Continuity: request.continuity,
 	}
 	open := pool.ProtectedSource
 	if request.fork != nil {
+		if request.continuity != nil {
+			pin.Close()
+			return snajpagentPinnedHistory{}, history.ErrSourceLost
+		}
 		forkAdmission := history.ForkProtectedAdmission{
 			Conversation: request.ref, Pin: pin, PolicyRevision: request.policyRevision,
 		}
@@ -2038,11 +2046,15 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 	if err != nil {
 		return target, sessionlaunch.ErrHeld
 	}
+	writerContinuity, continuity, err := lead.historyWriterContinuity(ctx, group)
+	if err != nil {
+		return target, sessionlaunch.ErrHeld
+	}
 	pinned, err := services.open(ctx, grant.helpers, snajpagentProtectedSourceRequest{
 		dotdir: filepath.Join(instance, "members", "lead", "dotdir"), executable: filepath.Join(s.config.PackageRoot, "bin", "snajpagent"),
 		cgroup: group, owner: custody.Owner, ref: ref, policyRevision: grant.policyRevision,
 		initialID: custody.Input.RequestID, initialSequence: custody.Input.Sequence,
-		paging: paging, turns: paging && services.turns, fork: lead.fork,
+		paging: paging, turns: paging && services.turns, fork: lead.fork, continuity: continuity,
 	})
 	unpin = pinned.close
 	if err != nil || pinned.source == nil || pinned.close == nil || pinned.recheck == nil {
@@ -2063,7 +2075,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		}}
 		source = annotated
 	}
-	reader, err := history.NewReader(history.View{Identity: id, Conversation: ref, Status: "idle", Watermark: pinned.bound}, source, runtime.key)
+	reader, err := history.NewReader(history.View{Identity: id, Conversation: ref, Status: "idle", Watermark: pinned.bound}, source, continuity.CursorKey(runtime.key))
 	if err != nil {
 		return target, sessionlaunch.ErrHeld
 	}
@@ -2071,10 +2083,11 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 	page := &snajpagentProtectedHistoryPage{Reader: reader, ctx: ctx, paging: paging, turns: paging && services.turns}
 	page.publish = func(newest bool, page *backend.TranscriptPage) error {
 		if annotated != nil {
-			s.snajpagentHistoryAttachments(ctx, grant, lead, annotated.rows, page)
+			s.snajpagentHistoryAttachments(ctx, grant, lead, continuity, annotated.rows, page)
 		}
 
 		var stopCut stop.Settled
+		var checkStop bool
 		stopTarget := stop.Target{
 			Execution: audience.handle, OriginalRoot: custody.Owner.SessionID, BindingRevision: lead.originalBinding.Revision, Owner: custody.Owner,
 		}
@@ -2094,8 +2107,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 					sendEligible = false
 				} else {
 					unlockDestination = unlock
-					stopCut, err = store.ReadSettled(stopTarget)
-					sendEligible = err == nil
+					checkStop = true
 				}
 			}
 		}
@@ -2150,14 +2162,18 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		if ctx.Err() != nil {
 			return sessionlaunch.ErrHeld
 		}
+		if sendEligible && checkStop {
+			stopCut, err = s.readSnajpagentHistoryStop(ctx, stopTarget, writerContinuity, pinned.snapshot, group, state,
+				func(ctx context.Context) error {
+					_, err := lead.admit(ctx, scope)
+					return err
+				})
+			sendEligible = err == nil
+		}
 		var frontier string
 		if sendEligible && (services.direct == nil || s.installedTeams != nil && (lead.teamHeld || !s.installedTeams.Managed)) &&
 			services.admitSend(ctx, scope, custody, selection) == nil &&
-			s.checkSnajpagentEffectiveGoalPolicy(ctx, lead, state) == nil &&
-			verifySnajpagentStopContinuation(ctx, stopCut, stopTarget, pinned.snapshot, group, state, func(ctx context.Context) error {
-				_, err := lead.admit(ctx, scope)
-				return err
-			}) {
+			s.checkSnajpagentEffectiveGoalPolicy(ctx, lead, state) == nil {
 			frontier = snajpagentSendFrontier(runtime.key, grant, custody.Owner, pinned, selection, state, stopCut.OperationID, lead.binding.Revision)
 		}
 		var planRow, planSame, planTransfer string
@@ -2312,9 +2328,15 @@ func (s *Server) resolveSnajpagentArchivedHistory(ctx context.Context, scope Sna
 	ref := archived.audience.handle.Conversation
 	id := backend.Identity{BackendID: string(ref.Backend), ScopeKey: grant.scope, ConversationID: ref.NativeID,
 		Directory: filepath.Join(scope.Workspace, "work", scope.Slug), Generation: archived.audience.handle.Generation}
+	cut := archived.record.LeadCut()
+	continuity, err := snajpagentProtectedContinuity(archived.leadContinuity, cut.Owner, cut.InitialSequence, cut.InitialRequestID, &cut.Journal)
+	if err != nil {
+		return target, sessionlaunch.ErrHeld
+	}
 	admission := history.StoppedProtectedAdmission{Conversation: ref, Identity: id,
-		Journal: archived.record.LeadCut().Journal, PolicyRevision: grant.policyRevision,
-		InitialSequence: archived.record.Sample.InitialSequence, InitialID: archived.record.Sample.InitialRequestID}
+		Journal: cut.Journal, PolicyRevision: grant.policyRevision,
+		InitialSequence: cut.InitialSequence, InitialID: cut.InitialRequestID,
+		Turns: runtime.services.protected.turns, Continuity: continuity}
 	reader, err = grant.helpers.OpenStoppedProtectedReader(ctx, admission, runtime.key,
 		func(ctx context.Context, supplied history.StoppedProtectedAdmission) error {
 			if supplied != admission || archived.recheck(ctx) != nil {
@@ -2325,7 +2347,7 @@ func (s *Server) resolveSnajpagentArchivedHistory(ctx context.Context, scope Sna
 	if err != nil {
 		return target, sessionlaunch.ErrHeld
 	}
-	page := &snajpagentProtectedHistoryPage{Reader: reader.Reader, ctx: ctx, paging: true, publish: func(bool, *backend.TranscriptPage) error {
+	page := &snajpagentProtectedHistoryPage{Reader: reader.Reader, ctx: ctx, paging: true, turns: admission.Turns, publish: func(bool, *backend.TranscriptPage) error {
 		runtime.publication.RLock()
 		publish := false
 		defer func() {

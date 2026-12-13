@@ -5,6 +5,14 @@ require_relative '../support/dev_session_test_case'
 
 class DevSessionTest < Minitest::Test
   def test_snajpagent_archive_recovers_the_exact_sidecar_without_codex
+    assert_snajpagent_archive_recovers_exact_sidecar(resumed: false)
+  end
+
+  def test_snajpagent_archive_after_revive_retains_completed_arm_on_exact_retry
+    assert_snajpagent_archive_recovers_exact_sidecar(resumed: true)
+  end
+
+  def assert_snajpagent_archive_recovers_exact_sidecar(resumed:)
     with_workspace do |workspace|
       slug, operation = '2026-06-06-managed-archive', 'a' * 64
       state = File.join(workspace, '.xdg-state', 'dev-workspaces')
@@ -50,6 +58,20 @@ class DevSessionTest < Minitest::Test
       calls = File.join(workspace, 'archive-helper-calls')
       helper = File.join(package, 'bin', 'workspace-portal')
       FileUtils.mkdir_p(File.dirname(helper))
+      sample = {'communication_sha256' => 'f' * 64}
+      record = {'schema' => resumed ? 5 : 2, 'phase' => 'sampled', 'operation_id' => operation,
+                'sample' => sample, 'prepare' => {'Generation' => 0}}
+      if resumed
+        sample['journal'] = {}
+        sample['owner'] = {'InstanceID' => '1' * 32}
+        sample['worker'] = {'worker' => {'request_id' => 'fixture'}, 'host' => {'version' => 1}}
+        record['completed_resume'] = {
+          'request' => {'operation_id' => 'b' * 64, 'spec' => {},
+                        'archive' => {'archive_operation' => 'c' * 64, 'archive_sha256' => 'd' * 64}},
+          'phase' => 'lead-proved', 'host' => {}, 'running' => {}, 'supervisor' => sample.dig('worker', 'host'),
+          'worker' => sample.dig('worker', 'worker'), 'owner' => sample.fetch('owner')
+        }
+      end
       File.write(helper, <<~RUBY, perm: 0700)
         #!#{RbConfig.ruby}
         require 'json'
@@ -62,8 +84,7 @@ class DevSessionTest < Minitest::Test
         journal_path, sidecar_path = #{[journal_path, sidecar_path].inspect}
         if action == 'archive-preflight'
           abort if File.exist?(journal_path) || File.exist?(sidecar_path)
-          puts JSON.generate('schema' => 2, 'phase' => 'sampled', 'operation_id' => #{operation.inspect},
-            'sample' => {'communication_sha256' => 'f' * 64}, 'prepare' => {'Generation' => 0})
+          puts #{JSON.generate(record).inspect}
         elsif action == 'archive-continue'
           sidecar = JSON.parse(File.read(sidecar_path))
           if !File.exist?(journal_path)
@@ -121,6 +142,13 @@ class DevSessionTest < Minitest::Test
           refute(File.exist?(sidecar_path))
           result = YAML.safe_load_file(File.join(workspace, 'archive', slug, 'portal.yml'))
           assert_equal([8, operation, manifest['creation']], result.values_at('schema', 'archive_operation_id', 'creation'))
+          terminal = JSON.parse(File.read(terminal_path)).fetch('snajpagent')
+          assert_equal(record['schema'], terminal['schema'])
+          if resumed
+            assert_equal(record.fetch('completed_resume'), terminal.fetch('completed_resume'))
+          else
+            refute(terminal.key?('completed_resume'))
+          end
           assert_equal(%w[archive-preflight archive-continue archive-continue archive-continue archive-continue archive-continue],
                        File.readlines(calls, chomp: true))
         end

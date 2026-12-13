@@ -133,9 +133,13 @@ func TestSnajpagentProtectedLifecyclePageRequiresOperatorAndSoleLead(t *testing.
 	}
 }
 
-func newArchiveFixture(t *testing.T) *archiveFixture {
+func newArchiveFixture(t *testing.T, launchApp ...string) *archiveFixture {
 	t.Helper()
-	historyFixture := newProtectedHistoryFixtureWithCommitment(t, false, false, true, "fixture-gateway")
+	peer := newSnajpagentCompositionPeer()
+	if len(launchApp) == 1 {
+		peer.launchAppStorePath = launchApp[0]
+	}
+	historyFixture := newProtectedHistoryFixtureWithPeer(t, false, false, true, peer, "fixture-gateway")
 	f := &archiveFixture{protectedHistoryFixture: historyFixture}
 	s, scope := f.server, f.audience.receipt
 	receipt, raw, err := s.readSnajpagentCreationReceipt(scope.Slug)
@@ -780,7 +784,7 @@ func TestSnajpagentArchivePreflightOneBoundedSample(t *testing.T) {
 }
 
 func TestSnajpagentArchivedHistoryJoinsTerminalStoppedProof(t *testing.T) {
-	f := newArchiveFixture(t)
+	f := newArchiveFixture(t, "/nix/store/"+strings.Repeat("a", 32)+"-fixture")
 	scope := f.audience.receipt
 	operation := f.request.OperationID
 	finalizedAt := "2026-12-13T12:00:00Z"
@@ -819,7 +823,7 @@ func TestSnajpagentArchivedHistoryJoinsTerminalStoppedProof(t *testing.T) {
 			InitialSequence: f.initialSeq, InitialRequestID: f.initialID}}
 	record := SnajpagentArchiveRecord{Schema: 1, Phase: "drained", OperationID: operation,
 		Sample: SnajpagentArchiveSample{Target: f.access.target, Owner: f.lead.Owner,
-			LeadIncarnation: f.lead.Spec.LeadIncarnation, ReadySHA256: planDigest("ready"),
+			LeadIncarnation: f.lead.Spec.LeadIncarnation, ReadySHA256: inputdelivery.Digest(f.lead),
 			InitialRequestID: f.initialID, InitialSequence: f.initialSeq,
 			ReceiptID: f.admitted.ExpectedReceiptID, ReceiptSHA256: f.admitted.ExpectedReceiptSHA256,
 			Socket:       filepath.Join(f.lead.Spec.InstanceDirectory, "control.sock"),

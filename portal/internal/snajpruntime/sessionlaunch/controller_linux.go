@@ -72,6 +72,8 @@ type Controller struct {
 	ResumeTeam    *ManagedResumeTeamAdmission
 	ResumeArchive ResumeArchiveReader
 
+	retiredContinuation string
+
 	// Installed managed New sets this from trusted composition. Continue
 	// then requires one installed host controller for both ports.
 	RequireInstalledStartAdmission bool

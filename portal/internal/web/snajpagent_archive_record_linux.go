@@ -20,6 +20,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlifecycle"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 	"github.com/aither64/dev-workspace/portal/internal/userstate"
 	"golang.org/x/sys/unix"
 )
@@ -29,14 +30,15 @@ var snajpagentArchiveRequestID = regexp.MustCompile(`^[0-9a-f]{32}$`)
 // SnajpagentArchiveRecord is the backend-owned portion of the ordinary
 // lifecycle journal and its recovery copy. It is not a second registry.
 type SnajpagentArchiveRecord struct {
-	Schema      int                                 `json:"schema"`
-	Phase       string                              `json:"phase"`
-	OperationID string                              `json:"operation_id"`
-	Sample      SnajpagentArchiveSample             `json:"sample"`
-	Request     sessionview.PrepareShutdownRequest  `json:"prepare"`
-	Receipt     *sessionview.PrepareShutdownReceipt `json:"receipt,omitempty"`
-	Drained     *sessionlifecycle.StopTarget        `json:"drained,omitempty"`
-	Cohort      *SnajpagentArchiveCohort            `json:"cohort,omitempty"`
+	Schema          int                                 `json:"schema"`
+	Phase           string                              `json:"phase"`
+	OperationID     string                              `json:"operation_id"`
+	Sample          SnajpagentArchiveSample             `json:"sample"`
+	Request         sessionview.PrepareShutdownRequest  `json:"prepare"`
+	Receipt         *sessionview.PrepareShutdownReceipt `json:"receipt,omitempty"`
+	Drained         *sessionlifecycle.StopTarget        `json:"drained,omitempty"`
+	Cohort          *SnajpagentArchiveCohort            `json:"cohort,omitempty"`
+	CompletedResume *sessionlaunch.ManagedResumeRecord  `json:"completed_resume,omitempty"`
 }
 
 // Valid requires the exact lifecycle scope and every projected stopped key.
@@ -46,7 +48,7 @@ func (r SnajpagentArchiveRecord) Valid(operation, workspace, slug string) bool {
 	validSchema := r.Schema == 1 && communication == "" && composer == "" ||
 		r.Schema == 2 && messageDigestPattern.MatchString(communication) && composer == "" ||
 		r.Schema == 3 && messageDigestPattern.MatchString(composer) && (communication == "" || messageDigestPattern.MatchString(communication)) ||
-		r.Schema == 4 && (communication == "" || messageDigestPattern.MatchString(communication)) &&
+		(r.Schema == 4 || r.Schema == 5) && (communication == "" || messageDigestPattern.MatchString(communication)) &&
 			(composer == "" || messageDigestPattern.MatchString(composer))
 	if !validSchema || r.OperationID != operation || !snajpagentArchiveRequestID.MatchString(r.Request.RequestID) ||
 		r.Sample.Target.Session.Workspace != workspace || r.Sample.Target.Session.Slug != slug ||
@@ -63,11 +65,23 @@ func (r SnajpagentArchiveRecord) Valid(operation, workspace, slug string) bool {
 		r.Sample.ControlGroup != r.Sample.Target.Invocation.ControlGroup {
 		return false
 	}
-	if r.Schema == 4 {
-		if r.Cohort == nil || !r.Cohort.valid(r) {
+	if (r.Schema == 5) != (r.CompletedResume != nil) || r.Schema == 4 && r.Cohort == nil {
+		return false
+	}
+	if prior := r.CompletedResume; prior != nil {
+		if !prior.Complete() || prior.Request.Archive != nil && (!prior.Request.Archive.Valid() ||
+			prior.Request.Archive.ArchiveOperation == operation) ||
+			prior.Host == nil || prior.Running == nil || prior.Owner == nil || prior.Worker == nil || prior.Supervisor == nil ||
+			*prior.Owner != r.Sample.Owner || *prior.Worker != r.Sample.Worker.Worker ||
+			*prior.Supervisor != r.Sample.Worker.Host || prior.Running.InvocationRef != r.Sample.Target.Invocation {
 			return false
 		}
-	} else if r.Cohort != nil || r.Sample.Target.BindingRevision != 3 {
+	}
+	if r.Cohort != nil {
+		if (r.Schema != 4 && r.Schema != 5) || !r.Cohort.valid(r) {
+			return false
+		}
+	} else if r.Sample.Target.BindingRevision != 3 {
 		return false
 	}
 	worker := r.Sample.Worker
@@ -184,13 +198,15 @@ func matchesSnajpagentArchivedTracking(summary *session.Summary, receipt snajpag
 }
 
 type snajpagentArchivedHistory struct {
-	audience      snajpagentHistoryAudience
-	record        SnajpagentArchiveRecord
-	tracking      session.Summary
-	runtimeLock   *os.File
-	unlock        func()
-	recheck       func(context.Context) error
-	authorityLost bool
+	audience         snajpagentHistoryAudience
+	record           SnajpagentArchiveRecord
+	tracking         session.Summary
+	runtimeLock      *os.File
+	unlock           func()
+	recheck          func(context.Context) error
+	authorityLost    bool
+	leadContinuity   sessionlaunch.WriterContinuity
+	memberContinuity func(context.Context, string) (sessionlaunch.WriterContinuity, error)
 }
 
 func (a *snajpagentArchivedHistory) release() {
@@ -286,21 +302,6 @@ func (s *Server) openSnajpagentArchivedHistoryLocked(ctx context.Context, scope 
 		if err != nil || finalizedAt != tracking.FinalizedAt || record.Sample.Target.Session.Incarnation != tracking.Backend.SessionIncarnation {
 			return nil, SnajpagentArchiveRecord{}, "", sessionlaunch.ErrHeld
 		}
-		check := func(ctx context.Context) error {
-			if !sameSnajpagentHistoryLock(lockFile, currentLock) {
-				return sessionlaunch.ErrHeld
-			}
-			return checkAuthority(ctx)
-		}
-		if record.Schema == 4 {
-			options := SnajpagentArchivePreflightOptions{Config: s.config, Slug: scope.Slug, OperationID: record.OperationID,
-				ArchivedFrom: record.OperationID, Transition: transition, Runtime: lockFile, Check: check}
-			if err := proveSnajpagentCohortDrain(ctx, options, record, false, true); err != nil {
-				return nil, SnajpagentArchiveRecord{}, "", err
-			}
-		} else if err := checkSnajpagentArchiveDeliveries(ctx, scope, record.Sample, check); err != nil {
-			return nil, SnajpagentArchiveRecord{}, "", err
-		}
 		epoch, err := session.CompletedRemovalHistory(scope.Workspace, scope.Slug, scope.UserStateRoot)
 		if err != nil {
 			return nil, SnajpagentArchiveRecord{}, "", sessionlaunch.ErrHeld
@@ -323,6 +324,13 @@ func (s *Server) openSnajpagentArchivedHistoryLocked(ctx context.Context, scope 
 			return sessionlaunch.ErrHeld
 		}
 		return nil
+	}
+	if record.Cohort != nil {
+		options := SnajpagentArchivePreflightOptions{Config: s.config, Slug: scope.Slug, OperationID: record.OperationID,
+			ArchivedFrom: record.OperationID, Transition: transition, Runtime: lockFile, Check: checkFrozen}
+		if err := proveSnajpagentCohortDrain(ctx, options, record, false, true); err != nil {
+			return nil, err
+		}
 	}
 	admission := SnajpagentReceiptAdmission{DeletionHistorySHA256: epoch,
 		ExpectedReceiptID: record.Sample.ReceiptID, ExpectedReceiptSHA256: record.Sample.ReceiptSHA256}
@@ -366,9 +374,91 @@ func (s *Server) openSnajpagentArchivedHistoryLocked(ctx context.Context, scope 
 		SessionIncarnation: retained.receipt.Snajpagent.SessionIncarnation, CreationReceiptID: retained.receipt.ReceiptID,
 		Revision: 3, State: "ready", Conversations: []session.BackendConversation{{Address: "lead",
 			Incarnation: record.Sample.LeadIncarnation, State: "ready", NativeID: record.Sample.Owner.SessionID}}}
-	progress := sessionlaunch.Progress{Phase: sessionlaunch.Ready, Binding: binding, Lead: record.Sample.Owner,
-		Input: sessionview.Receipt{RequestID: record.Sample.InitialRequestID, Status: sessionview.Committed,
-			Sequence: record.Sample.InitialSequence, Event: "input_received"}}
+	controller := snajpagentContinuityController(scope)
+	full, err := controller.Bindings.LoadRetained(scope.Slug)
+	if err != nil {
+		return nil, err
+	}
+	read := func(ctx context.Context, selected sessionlaunch.CreationRef) error {
+		if selected != retained.facts.Creation {
+			return sessionlaunch.ErrConflict
+		}
+		return checkFrozen(ctx)
+	}
+	var original sessionlaunch.LeadCustody
+	if record.Cohort == nil {
+		original, err = controller.OpenOriginalLead(ctx, retained.facts.Creation, full, read)
+	} else {
+		original, err = controller.OpenOriginalTeamLead(ctx, retained.facts.Creation, full, read,
+			func(ctx context.Context, original, current session.BackendBinding) error {
+				teams, err := teamruntime.NewStore(scope.UserStateRoot, scope.Workspace)
+				if err != nil {
+					return err
+				}
+				roster, err := teams.LoadSnajpagent(scope.Slug)
+				if err != nil || !record.Cohort.matchesTerminalRoster(roster) || roster.VerifyBinding(original, current) != nil {
+					return sessionlaunch.ErrHeld
+				}
+				return ctx.Err()
+			})
+	}
+	if err != nil {
+		return nil, err
+	}
+	lead, err := openSnajpagentArchivedPredecessor(ctx, scope, original, record)
+	if err != nil {
+		return nil, err
+	}
+	archived.leadContinuity, err = loadSnajpagentLeadWriterContinuity(ctx, scope, lead, &record)
+	if err != nil {
+		return nil, err
+	}
+	if record.Cohort == nil && checkSnajpagentArchiveDeliveries(ctx, scope, record.Sample, checkFrozen, archived.leadContinuity) != nil {
+		return nil, sessionlaunch.ErrHeld
+	}
+	if record.Cohort != nil {
+		archived.memberContinuity = func(ctx context.Context, address string) (sessionlaunch.WriterContinuity, error) {
+			var zero sessionlaunch.WriterContinuity
+			if err := checkFrozen(ctx); err != nil {
+				return zero, err
+			}
+			teams, err := teamruntime.NewStore(scope.UserStateRoot, scope.Workspace)
+			if err != nil {
+				return zero, err
+			}
+			release, err := teams.LockOperationShared(ctx, scope.Slug)
+			if err != nil {
+				return zero, err
+			}
+			defer release()
+			roster, err := teams.LoadSnajpagent(scope.Slug)
+			if err != nil || !record.Cohort.matchesTerminalRoster(roster) || roster.VerifyBinding(binding, full) != nil {
+				return zero, sessionlaunch.ErrHeld
+			}
+			var incarnation string
+			for _, member := range roster.Members {
+				if member.Selection.Address == address {
+					incarnation = member.Incarnation
+					break
+				}
+			}
+			if incarnation == "" {
+				return zero, sessionlaunch.ErrHeld
+			}
+			unlock, err := teams.LockConversation(ctx, scope.Slug, roster.SessionIncarnation+"/"+incarnation)
+			if err != nil {
+				return zero, err
+			}
+			defer unlock()
+			store, err := openSnajpagentArchiveDelivery(ctx, scope, 2, checkFrozen)
+			if err != nil {
+				return zero, err
+			}
+			proof, readErr := readSnajpagentMemberContinuity(ctx, scope, lead, roster, store, address, &record)
+			return proof, errors.Join(readErr, store.Close(context.WithoutCancel(ctx)))
+		}
+	}
+	progress := sessionlaunch.Progress{Phase: sessionlaunch.Ready, Binding: binding, Lead: original.Owner, Input: original.Input}
 	if decodeErr != nil || closeErr != nil || directoryCloseErr != nil ||
 		proveSnajpagentReadyInput(retained.receipt, progress, issuance) != nil || checkFrozen(ctx) != nil {
 		return nil, sessionlaunch.ErrHeld

@@ -99,6 +99,7 @@ type SnajpagentTeamReportAdmission struct {
 	LeadCgroup     string
 	TurnID         string
 	Predecessors   *SnajpagentReportPredecessors
+	Historical     func(context.Context, ownerlaunch.Owner, sessionview.Identity, uint64) (*SnajpagentReportPredecessors, error)
 }
 
 // SnajpagentReportPredecessors comes only from the published lifecycle
@@ -562,9 +563,23 @@ func (d SnajpagentTeamDelivery) Report(ctx context.Context, caller SnajpagentTea
 		return SnajpagentTeamReportResult{}, err
 	}
 	if !sameReport(record, admission, caller, request) {
-		if admission.Predecessors != nil && (record.State == SnajpagentTeamAccepted || record.State == SnajpagentTeamRefused) &&
-			sameReport(record, assignmentAdmission, assignmentAdmission.Member, request) {
-			return checkedReportResult(ctx, admission.SnajpagentTeamLease, record)
+		if record.State == SnajpagentTeamAccepted || record.State == SnajpagentTeamRefused {
+			historical := assignmentAdmission
+			if admission.Historical != nil && record.Receipt != nil {
+				pair, err := admission.Historical(ctx, record.LeadOwner, record.Member.Owner, record.Receipt.Sequence)
+				if err != nil || pair == nil {
+					return SnajpagentTeamReportResult{}, ErrSnajpagentTeamHeld
+				}
+				historical = admission
+				historical.Predecessors = pair
+				historical, err = reportAssignmentAdmission(historical)
+				if err != nil {
+					return SnajpagentTeamReportResult{}, err
+				}
+			}
+			if admission.Predecessors != nil && sameReport(record, historical, historical.Member, request) {
+				return checkedReportResult(ctx, admission.SnajpagentTeamLease, record)
+			}
 		}
 		return record.reportResult(), ErrSnajpagentTeamConflict
 	}

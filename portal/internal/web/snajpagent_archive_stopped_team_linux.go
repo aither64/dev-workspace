@@ -34,7 +34,7 @@ func proveSnajpagentCohortDrain(ctx context.Context, options SnajpagentArchivePr
 	scope := SnajpagentReceiptScope{WorkspaceName: config.WorkspaceName, Workspace: config.Workspace,
 		UserStateRoot: config.UserStateRoot, Slug: options.Slug}
 	if !scope.valid() || ctx.Done() == nil || options.Check == nil || installed == nil || installed.CheckAuthority == nil ||
-		installed.CheckTeam == nil || record.Schema != 4 || record.Cohort == nil ||
+		installed.CheckTeam == nil || record.Cohort == nil ||
 		!record.Valid(record.OperationID, scope.Workspace, scope.Slug) || record.Phase != "draining" && record.Phase != "drained" ||
 		issue && (record.Phase != "draining" || options.ArchivedFrom != "" || coldRead) ||
 		coldRead && (options.ArchivedFrom == "" || record.Phase != "drained") {
@@ -119,6 +119,9 @@ func proveSnajpagentCohortDrain(ctx context.Context, options SnajpagentArchivePr
 			team.original = original
 			return team.verify(ctx, original, current)
 		})
+	if err == nil {
+		lead, err = openSnajpagentArchivedPredecessor(ctx, scope, lead, record)
+	}
 	if err != nil || lead.Phase != sessionlaunch.InputProved || lead.Owner != sample.Owner || lead.Worker != sample.Worker.Worker ||
 		lead.Supervisor != sample.Worker.Host || inputdelivery.Digest(lead) != sample.ReadySHA256 ||
 		lead.Input.RequestID != sample.InitialRequestID || lead.Input.Sequence != sample.InitialSequence ||
@@ -162,6 +165,21 @@ func proveSnajpagentCohortDrain(ctx context.Context, options SnajpagentArchivePr
 		return errors.Join(err, sessionlaunch.ErrHeld)
 	}
 	if err := proveSnajpagentArchiveCohortFiles(ctx, record, check); err != nil {
+		return err
+	}
+
+	continuity, err := loadSnajpagentLeadWriterContinuity(ctx, scope, lead, &record)
+	if err != nil {
+		return err
+	}
+	if _, err := readArchivedSnajpagentStop(ctx, scope.UserStateRoot, archiveCommunicationRef(sample), sample.Journal, continuity,
+		func(ctx context.Context) error {
+			current, err := observe(ctx)
+			if err != nil || current != observed {
+				return sessionlaunch.ErrHeld
+			}
+			return check(ctx)
+		}); err != nil {
 		return err
 	}
 
@@ -213,7 +231,13 @@ func checkSnajpagentArchiveCohortAttempts(ctx context.Context, scope SnajpagentR
 	team *snajpagentArchiveTeamRead, record SnajpagentArchiveRecord, check func(context.Context) error,
 ) (result error) {
 	sample := record.LeadCut()
-	if err := checkSnajpagentArchiveDeliveries(ctx, scope, sample, check); err != nil {
+	controller := snajpagentContinuityReadController(scope)
+	archive := record.resumeArchive()
+	continuity, err := controller.ReadWriterContinuity(ctx, lead, &archive)
+	if err != nil {
+		return err
+	}
+	if err := checkSnajpagentArchiveDeliveries(ctx, scope, sample, check, continuity); err != nil {
 		return err
 	}
 	store, err := openSnajpagentArchiveDelivery(ctx, scope, 2, check)
@@ -232,33 +256,65 @@ func checkSnajpagentArchiveCohortAttempts(ctx context.Context, scope SnajpagentR
 	}
 	issuer := lead
 	issuer.Binding = team.original
-	comm, err := readArchiveCommunication(ctx, store, cut, ref, issuer, lead.Binding.Revision)
+	comm, err := readArchiveCommunication(ctx, store, cut, ref, issuer, lead.Binding.Revision, continuity)
 	if err != nil || !comm.settledAt(sample.Journal.Sequence) {
 		return errors.Join(err, sessionlaunch.ErrHeld)
 	}
 	caller := (&SnajpagentTeamScope{Custody: lead}).leadCaller()
-	return checkArchiveTeamAttemptCut(ctx, store, team.roster, caller, record)
+	return checkArchiveTeamAttemptCut(ctx, store, team.roster, caller, record, &archiveTeamContinuity{controller: &controller, lead: lead, proof: continuity})
+}
+
+type archiveTeamContinuity struct {
+	controller *sessionlaunch.Controller
+	lead       sessionlaunch.LeadCustody
+	proof      sessionlaunch.WriterContinuity
 }
 
 func checkArchiveTeamAttemptCut(ctx context.Context, store *inputdelivery.ManagedStore, roster teamruntime.SnajpagentRoster,
-	caller teamruntime.SnajpagentTeamCaller, record SnajpagentArchiveRecord,
+	caller teamruntime.SnajpagentTeamCaller, record SnajpagentArchiveRecord, sources ...*archiveTeamContinuity,
 ) error {
 	if record.Cohort == nil || len(roster.Members) != len(record.Cohort.Members) ||
 		!record.Cohort.matchesTerminalRoster(roster) {
 		return sessionlaunch.ErrHeld
 	}
 	sample := record.LeadCut()
+	var source *archiveTeamContinuity
+	var chain []sessionlaunch.WriterContinuity
+	if len(sources) == 1 && sources[0] != nil {
+		source = sources[0]
+		chain = append(chain, source.proof)
+	}
+	if source == nil && record.CompletedResume != nil {
+		return sessionlaunch.ErrHeld
+	}
 	roles := make(map[string]teamruntime.SnajpagentLifecycleMember, len(roster.Members))
 	for i, m := range roster.Members {
-		ready, err := teamruntime.ReadSnajpagentReadyMember(ctx, store, roster.Scope(), m)
+		original, err := teamruntime.ReadSnajpagentReadyMember(ctx, store, roster.Scope(), m)
+		if err != nil {
+			return err
+		}
+		ready := original
+		var proof sessionlaunch.WriterContinuity
+		if source != nil {
+			ready, err = teamruntime.CurrentSnajpagentReadyMember(ctx, store, roster.Scope(), m, source.lead)
+			if err != nil {
+				return err
+			}
+			proof, err = resolveSnajpagentMemberContinuity(ctx, source.controller, source.lead, m, original, ready, &record)
+			if err != nil {
+				return err
+			}
+		}
 		seal := record.Cohort.Members[i]
 		if err != nil || ready.WorkerRef != seal.Worker.Worker || ready.Worker.Owner != seal.Sampled.Owner ||
 			ready.FirstInput != seal.FirstInput || inputdelivery.Digest(ready) != seal.ReadySHA256 {
 			return errors.Join(err, sessionlaunch.ErrHeld)
 		}
-		roles[m.Selection.Address] = teamruntime.SnajpagentLifecycleMember{Member: m, Ready: ready, Cut: record.Cohort.memberCut(i).Sequence}
+		roles[m.Selection.Address] = teamruntime.SnajpagentLifecycleMember{
+			Member: m, Original: original, Ready: ready, Continuity: proof, Cut: record.Cohort.memberCut(i).Sequence,
+		}
 	}
-	plan, err := readArchiveTeamAttempts(ctx, store, roster, caller, sample.Journal, sample.InitialRequestID, sample.ControlGroup, roles, nil)
+	plan, err := readArchiveTeamAttempts(ctx, store, roster, caller, sample.Journal, sample.InitialRequestID, sample.ControlGroup, roles, nil, chain...)
 	if err != nil || plan.Digest != record.Cohort.AttemptsSHA256 || len(plan.retire) > 0 {
 		return errors.Join(err, sessionlaunch.ErrHeld)
 	}

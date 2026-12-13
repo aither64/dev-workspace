@@ -72,6 +72,80 @@ func (r EvidenceReader) VerifyChain(ctx context.Context, target Target, from, th
 	return err
 }
 
+// VerifyTransferChain compares the seals of admitted predecessor writers on
+// the current writer's already admitted files. A zero through uses the
+// authenticated ceiling. Each distinct seal is verified on those descriptors.
+func (r EvidenceReader) VerifyTransferChain(ctx context.Context, target Target, from Bound,
+	seals []ownerlaunch.StoppedJournalSnapshot, through Bound,
+) error {
+	if !target.valid() || !validBound(from) || len(seals) == 0 || r.Admit == nil || r.VerifyHelper == nil {
+		return ErrHeld
+	}
+	ctx, cancel := context.WithTimeout(ctx, evidenceTimeout)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	source, err := r.Admit(ctx, target)
+	if source.Directory != nil {
+		defer source.Directory.Close()
+	}
+	if source.Journal != nil {
+		defer source.Journal.Close()
+	}
+	if err != nil || source.Target != target || source.Live == nil || source.Recheck == nil ||
+		!absoluteEvidencePath(source.Dotdir) || !absoluteEvidencePath(source.Executable) {
+		return evidenceHold(ctx)
+	}
+	ceiling, ok := source.ceiling()
+	if !ok {
+		return ErrHeld
+	}
+	if through == (Bound{}) {
+		through = ceiling
+	}
+	pins, ok := source.pins(ceiling)
+	if !ok {
+		return ErrHeld
+	}
+	var lock unix.Stat_t
+	if unix.Fstatat(int(source.Directory.Fd()), "lock", &lock, unix.AT_SYMLINK_NOFOLLOW) != nil {
+		return ErrHeld
+	}
+	lockID, ok := evidenceFileIdentity(lock, unix.S_IFREG)
+	if !ok {
+		return ErrHeld
+	}
+	previous := from
+	for _, seal := range seals {
+		cut := Bound{Sequence: seal.Sequence, End: seal.End, SHA256: seal.SHA256}
+		if seal.Owner.SessionID != target.Owner.SessionID || seal.Dotdir != source.Dotdir || seal.Executable != source.Executable ||
+			evidenceIdentity(seal.Directory) != pins.directory ||
+			evidenceIdentity(seal.Journal) != pins.journal || evidenceIdentity(seal.Lock) != lockID ||
+			!follows(previous, cut) || !follows(cut, through) {
+			return ErrConflict
+		}
+		if previous != cut {
+			if _, err := readEvidenceSource(ctx, source, previous, cut, ceiling, "", r.VerifyHelper); err != nil {
+				return err
+			}
+			previous = cut
+		}
+	}
+	if previous != through || previous == from {
+		if _, err := readEvidenceSource(ctx, source, previous, through, ceiling, "", r.VerifyHelper); err != nil {
+			return err
+		}
+	}
+	if unix.Fstatat(int(source.Directory.Fd()), "lock", &lock, unix.AT_SYMLINK_NOFOLLOW) != nil {
+		return ErrHeld
+	}
+	if current, ok := evidenceFileIdentity(lock, unix.S_IFREG); !ok || current != lockID {
+		return ErrConflict
+	}
+	return ctx.Err()
+}
+
 // ReadTerminal verifies the selected turn transition through a freshly
 // admitted upper bound. The caller supplies the original observed active turn
 // at initial. Full semantic replay and ingress attribution require other

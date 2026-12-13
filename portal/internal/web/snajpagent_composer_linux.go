@@ -9,11 +9,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"path/filepath"
 
 	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
@@ -152,15 +152,33 @@ func (op *snajpagentWebDirect) recoverComposer(ctx context.Context, input snajpa
 		row.Intent.ComposerAction != input.action || row.Intent.Wire != input.text || row.Intent.Selection != input.selector ||
 		row.Intent.BindingRevision != op.lead.originalBinding.Revision || detail.Schema != 1 ||
 		detail.ReceiptID != op.lead.receipt.ReceiptID || detail.ReceiptSHA256 != op.grant.audience.receiptSHA256 ||
-		detail.Boot != lead.Owner.BootID || detail.PID != lead.Owner.PID || detail.Start != lead.Owner.StartTicks ||
-		row.Claim.SessionID != lead.Owner.SessionID || row.Claim.InstanceID != lead.Owner.InstanceID ||
-		!detail.Settings.valid() ||
+		!detail.Settings.valid() || detail.StopOperation != "" && !snajpagentNativeID.MatchString(detail.StopOperation) ||
 		((input.action == inputdelivery.ComposerEdit || input.action == inputdelivery.ComposerWithdraw) != (detail.Queue != nil)) {
 		return held, sessionlaunch.ErrConflict
 	}
 	canonical, err := json.Marshal(detail)
 	if err != nil || !bytes.Equal(canonical, row.Intent.Detail) {
 		return held, sessionlaunch.ErrConflict
+	}
+	issuer := ownerlaunch.Owner{SessionID: row.Claim.SessionID, InstanceID: row.Claim.InstanceID,
+		PID: detail.PID, StartTicks: detail.Start, BootID: detail.Boot}
+	if issuer != lead.Owner {
+		if detail.Queue != nil {
+			identity := sessionview.Identity{SessionID: issuer.SessionID, InstanceID: issuer.InstanceID}
+			if _, err := sessionview.NewQueueMutationRequest(identity, row.Claim.RequestID, row.Intent.ControllerGeneration,
+				sessionview.QueueMutationAction(input.action), *detail.Queue, input.text); err != nil {
+				return held, err
+			}
+		}
+		var evidence snajpagentDirectProofDetail
+		if json.Unmarshal(row.InputProof.Detail, &evidence) != nil || evidence.Schema != 1 {
+			return held, sessionlaunch.ErrConflict
+		}
+		encoded, err := json.Marshal(evidence)
+		if err != nil || !bytes.Equal(encoded, row.InputProof.Detail) {
+			return held, sessionlaunch.ErrConflict
+		}
+		return recoverSnajpagentHistoricalDelivery(ctx, op.lead, op.store, row, issuer, delivery.checkRead)
 	}
 	client, peer, _, err := op.server.connectSnajpagentProtectedOwner(ctx, lead)
 	if err != nil {
@@ -200,10 +218,6 @@ func (op *snajpagentWebDirect) issueComposer(ctx context.Context, input snajpage
 		WorkspaceName: srv.config.WorkspaceName, Workspace: delivery.key.Session.Workspace, StoreVersion: 2,
 	}}
 	handle := op.grant.audience.handle
-	settled, err := srv.preflightSnajpagentDirectAfterStop(ctx, op.transition, store, op.lead.writerCustody(), handle, requestID)
-	if err != nil {
-		return held, err
-	}
 	client, peer, group, err := srv.connectSnajpagentProtectedOwner(ctx, lead)
 	if err != nil {
 		return held, err
@@ -230,18 +244,13 @@ func (op *snajpagentWebDirect) issueComposer(ctx context.Context, input snajpage
 		return held, err
 	}
 	target := stop.Target{Execution: handle, OriginalRoot: lead.Owner.SessionID, BindingRevision: op.lead.originalBinding.Revision, Owner: lead.Owner}
-	bound := stop.Bound{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}
-	if settled.OperationID != "" && (!matchesSnajpagentDirectStop(state, settled) || state.Active) {
-		dotdir := filepath.Join(lead.Spec.InstanceDirectory, "members", "lead", "dotdir")
-		executable := filepath.Join(srv.config.PackageRoot, "bin", "snajpagent")
-		match := func(live sessionview.State) bool {
-			return snajpagentStopExecution(lead, live) && live.Provider == state.Provider && live.Model == state.Model &&
-				live.Effort == state.Effort && (input.action != inputdelivery.ComposerSteer || live.ActiveTurnID == state.ActiveTurnID)
-		}
-		if bound.Sequence <= settled.FinalIdle.Sequence || bound.End <= settled.FinalIdle.End ||
-			!verifySnajpagentStopChain(ctx, settled, target, dotdir, executable, group, bound, match, read) {
-			return held, sessionlaunch.ErrHeld
-		}
+	bound := snajpagentStopBound(state)
+	settled, _, err := srv.readSnajpagentLiveSettledStop(ctx, op.lead, target, group, state, read)
+	if err != nil {
+		return held, err
+	}
+	if err := srv.checkSnajpagentDirectStopClaims(ctx, op.transition, store, op.lead.writerCustody(), target, settled, requestID); err != nil {
+		return held, err
 	}
 	projection := snajpagentQueueProjection{key: op.runtime.key, grant: op.grant, target: target,
 		selection: selection, settled: settled.OperationID, revision: op.lead.binding.Revision, editable: true}
@@ -417,7 +426,7 @@ func retainSnajpagentComposer(ctx context.Context, delivery snajpagentDirectDeli
 	return snajpagentComposerResult(*row, proof), nil
 }
 
-func (op *snajpagentObservation) composerOffers(ctx context.Context, client *sessionview.Client, state sessionview.State,
+func (op *snajpagentObservation) composerOffers(ctx context.Context, client *sessionview.Client, state sessionview.State, settled stop.Settled,
 ) (queue, steer string) {
 	s := op.server
 	services := op.runtime.services.protected
@@ -430,8 +439,7 @@ func (op *snajpagentObservation) composerOffers(ctx context.Context, client *ses
 		return "", ""
 	}
 	scope := op.grant.audience.receipt
-	settled, err := (stop.Store{Root: scope.UserStateRoot}).ReadSettled(op.target)
-	if err != nil || settled.OperationID != "" && (state.Sequence <= settled.FinalIdle.Sequence || state.End <= settled.FinalIdle.End) {
+	if settled.OperationID != "" && (state.Sequence <= settled.FinalIdle.Sequence || state.End <= settled.FinalIdle.End) {
 		return "", ""
 	}
 	selection, err := s.snajpagentComposerSelection(ctx, op.lead, state)

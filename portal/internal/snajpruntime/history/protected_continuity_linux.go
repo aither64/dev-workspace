@@ -103,7 +103,7 @@ func (req protectedPagingRequest) producer(start uint64) protectedProducer {
 		return p
 	}
 	seals := req.continuity.seals
-	index := sort.Search(len(seals), func(index int) bool { return seals[index].Sequence >= start })
+	index := req.continuity.issuerIndex(start)
 	if index > 0 {
 		p.below = snapshotWatermark(seals[index-1].JournalSnapshot)
 	}
@@ -112,6 +112,21 @@ func (req protectedPagingRequest) producer(start uint64) protectedProducer {
 		p.through = snapshotWatermark(seals[index].JournalSnapshot)
 	}
 	return p
+}
+
+func (c *ProtectedContinuity) issuerIndex(sequence uint64) int {
+	return sort.Search(len(c.seals), func(index int) bool { return c.seals[index].Sequence >= sequence })
+}
+
+// Issuer finds the owner of an already validated page's sequence. The
+// caller keeps the same continuation and current pin through use.
+func (c *ProtectedContinuity) Issuer(sequence uint64, current ownerlaunch.Owner) ownerlaunch.Owner {
+	if c != nil {
+		if index := c.issuerIndex(sequence); index < len(c.seals) {
+			return c.seals[index].Owner
+		}
+	}
+	return current
 }
 
 func (p protectedProducer) covers(first, receipt Watermark, endSequence uint64) bool {

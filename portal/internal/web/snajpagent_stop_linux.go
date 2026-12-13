@@ -153,23 +153,34 @@ func (s *Server) resolveSnajpagentWebStop(ctx context.Context, slug string) (tar
 			(intent.Pause.Stage == stop.Unissued || intent.Cancel.Stage == stop.Unissued) {
 			op.continueUnissued = op.checkAdmission(ctx, false) == nil
 		}
-	case loadErr == nil:
-		if _, err := store.ReadSettled(op.target); err != nil {
+	case errors.Is(loadErr, os.ErrNotExist) && op.selector == "" && !s.snajpagentSelectedStop():
+		if op.checkAdmission(ctx, false) != nil {
+			return target, sessionlaunch.ErrHeld
+		}
+	default:
+		if op.selector == "" || op.checkAdmission(ctx, false) != nil {
 			return target, sessionlaunch.ErrHeld
 		}
 		if retired, err := store.RetiredOperation(op.target, op.selector); retired || err != nil {
 			return target, sessionlaunch.ErrHeld
 		}
-		op.predecessor = &intent
-		if op.checkAdmission(ctx, false) != nil {
-			return target, sessionlaunch.ErrHeld
+		if !errors.Is(loadErr, os.ErrNotExist) {
+			settled, err := store.ReadSettledVerified(ctx, op.target, func(ctx context.Context, prior stop.Intent) error {
+				if prior.OperationID == op.selector {
+					return stop.ErrConflict
+				}
+				if prior.Target != op.target {
+					if err := s.verifySnajpagentPreviousStop(ctx, op.lead, op.target, prior, op.group, nil, op.recheck); err != nil {
+						return err
+					}
+				}
+				op.predecessor = &prior
+				return op.recheck(ctx)
+			})
+			if err != nil || settled.OperationID == "" {
+				return target, sessionlaunch.ErrHeld
+			}
 		}
-	case errors.Is(loadErr, os.ErrNotExist):
-		if op.checkAdmission(ctx, false) != nil {
-			return target, sessionlaunch.ErrHeld
-		}
-	default:
-		return target, sessionlaunch.ErrHeld
 	}
 	op.provision = inputdelivery.ManagedProvisionScope{WorkspaceName: s.config.WorkspaceName, Workspace: s.config.Workspace, StoreVersion: op.runtime.services.protected.storeVersion}
 	gate := func(_ context.Context, run func() error) error { return run() }
@@ -325,6 +336,14 @@ func (op *snajpagentWebStop) Stop(ctx context.Context, identity backend.Identity
 				}
 				return op.checkAdmission(ctx, false)
 			}}
+			if op.predecessor != nil && op.predecessor.Target != op.target {
+				access.selection.VerifyPredecessor = func(ctx context.Context, prior stop.Intent, state sessionview.State) error {
+					if prior != *op.predecessor {
+						return stop.ErrConflict
+					}
+					return op.server.verifySnajpagentPreviousStop(ctx, op.lead, op.target, prior, op.group, &state, op.recheck)
+				}
+			}
 			access.predecessor = op.predecessor
 		}
 	}
@@ -518,7 +537,7 @@ func (s *Server) runSnajpagentStop(ctx context.Context, target stop.Target, oper
 				if err := s.preflightSnajpagentStop(ctx, access.transition, store, writer, target, pauseID, cancelID); err != nil {
 					return err
 				}
-			} else if err := s.preflightSnajpagentStopRollover(ctx, access.transition, store, writer, target, pauseID, cancelID); err != nil {
+			} else if err := s.preflightSnajpagentStopRollover(ctx, access.transition, store, writer, target, *call.predecessor, pauseID, cancelID); err != nil {
 				return err
 			}
 			call.intent.pauseID, call.intent.cancelID = pauseID, cancelID
@@ -574,13 +593,16 @@ func (c *snajpagentStopCall) openHold(ctx context.Context, operationID string) e
 	if _, err := c.read(ctx, c.scope); err != nil {
 		return err
 	}
-	intent, err := c.loadIntent()
-	switch {
-	case err == nil && c.access.predecessor != nil:
-		if intent != *c.access.predecessor || c.access.selection == nil {
+	if prior := c.access.predecessor; prior != nil {
+		intent, err := c.store.ReadCurrent(prior.Target)
+		if err != nil || intent != *prior || c.access.selection == nil {
 			return stop.ErrConflict
 		}
 		c.predecessor = &intent
+		return c.checkRuntime(ctx)
+	}
+	intent, err := c.loadIntent()
+	switch {
 	case err == nil:
 		if operationID != "" && intent.OperationID != operationID {
 			return stop.ErrConflict
@@ -603,10 +625,13 @@ func loadSnajpagentStopIntent(root string, target stop.Target) (stop.Intent, err
 
 func (c *snajpagentStopCall) checkIntent(ctx context.Context) error {
 	// A name without its exact record is uncertainty, even before publication.
-	saved, err := c.loadIntent()
-	if c.predecessor != nil && err == nil && saved == *c.predecessor {
-		return c.checkRuntime(ctx)
+	if c.predecessor != nil {
+		prior, err := c.store.ReadCurrent(c.predecessor.Target)
+		if err == nil && prior == *c.predecessor {
+			return c.checkRuntime(ctx)
+		}
 	}
+	saved, err := c.loadIntent()
 	if !c.intentRequired {
 		if !errors.Is(err, os.ErrNotExist) {
 			return stop.ErrHeld

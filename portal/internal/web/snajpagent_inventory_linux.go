@@ -24,6 +24,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/primaryselection"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlifecycle"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/stop"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 	"github.com/aither64/dev-workspace/portal/internal/userstate"
@@ -62,6 +63,7 @@ type retainedInventory struct {
 	retired map[string]SnajpagentArchiveSample
 	rosters map[string]teamruntime.SnajpagentRoster
 	cohorts map[string]retainedTeamDrain
+	issuers map[string]archiveTeamContinuity
 }
 
 type retainedTeamDrain struct {
@@ -75,6 +77,7 @@ type retainedSession struct {
 	prepared         *sessionPreparation
 	binding          *session.BackendBinding
 	lead             *sessionlaunch.LeadCustody
+	current          *sessionlaunch.LeadCustody
 	tracking         *session.Summary
 	issuance         string
 	marker           bool
@@ -631,16 +634,16 @@ func (inv *retainedInventory) inspect() error {
 			return err
 		}
 	}
+	if inv.retired != nil {
+		if err := inv.inspectCompletedNativeRemovals(); err != nil {
+			return err
+		}
+	}
 	if err := inv.inspectStops(); err != nil {
 		return err
 	}
 	if err := inv.inspectProviders(); err != nil {
 		return err
-	}
-	if inv.retired != nil {
-		if err := inv.inspectCompletedNativeRemovals(); err != nil {
-			return err
-		}
 	}
 	if err := inv.inspectCommunication(); err != nil {
 		return err
@@ -692,6 +695,7 @@ func (inv *retainedInventory) inspectCompletedNativeRemovals() error {
 			OperationID               string                  `json:"operation_id"`
 			Record                    SnajpagentArchiveRecord `json:"snajpagent"`
 			ArchiveOperation          string                  `json:"snajpagent_archive_operation"`
+			Selectors                 map[string]string       `json:"snajpagent_selectors"`
 		}
 		if json.Unmarshal(raw, &markerFields) != nil || markerFields.Workspace != inv.Workspace || markerFields.Recovery != dir {
 			return retainedInventoryUnsafe
@@ -730,16 +734,81 @@ func (inv *retainedInventory) inspectCompletedNativeRemovals() error {
 			proveSnajpagentArchiveStopped(inv.ctx, sample, func(ctx context.Context) error { return ctx.Err() }) != nil {
 			return retainedInventoryUnsafe
 		}
+		var roster *teamruntime.SnajpagentRoster
 		if record.Cohort != nil {
 			rosterRaw, err := inv.readTeamArtifact(filepath.Join(dir, "snajpagent-selectors", "roster.json"), 256<<10)
 			decoded, decodeErr := teamruntime.DecodeRosterRecord(rosterRaw)
 			if err != nil || decodeErr != nil || decoded.Snajpagent == nil || inv.retainCohortDrain(id, record, *decoded.Snajpagent) != nil {
 				return retainedInventoryUnsafe
 			}
+			roster = decoded.Snajpagent
+		}
+		if record.CompletedResume != nil {
+			scope := SnajpagentReceiptScope{Workspace: inv.Workspace, WorkspaceName: inv.WorkspaceName,
+				UserStateRoot: inv.UserStateRoot, Slug: markerFields.Slug}
+			if err := inv.readRetiredArchiveIssuers(dir, scope, record, roster, markerFields.Selectors); err != nil {
+				return err
+			}
 		}
 		inv.retired[id] = sample
 	}
 	return nil
+}
+
+func (inv *retainedInventory) readRetiredArchiveIssuers(dir string, scope SnajpagentReceiptScope, record SnajpagentArchiveRecord,
+	roster *teamruntime.SnajpagentRoster, selectors map[string]string,
+) error {
+	directory := filepath.Join(dir, "snajpagent-selectors")
+	read := func(name string, limit int64) ([]byte, error) {
+		raw, err := inv.readTeamArtifact(filepath.Join(directory, name+".json"), limit)
+		if err != nil || planDigest(string(raw)) != selectors[name] {
+			return nil, retainedInventoryUnsafe
+		}
+		return raw, nil
+	}
+	raw, err := read("binding", 64<<10)
+	var binding session.BackendBinding
+	if err != nil || rejectDuplicateCreationJSONKeys(raw) != nil || json.Unmarshal(raw, &binding) != nil ||
+		inputdelivery.Digest(binding) != record.Sample.Target.BindingDigest {
+		return retainedInventoryUnsafe
+	}
+	raw, err = read("creation", 1<<20)
+	receipt, decodeErr := decodeSnajpagentCreationReceipt(raw, scope.WorkspaceName, scope.Workspace, scope.Slug)
+	if err != nil || decodeErr != nil || !receipt.hasInitialInput() || planDigest(string(raw)) != record.Sample.ReceiptSHA256 {
+		return retainedInventoryUnsafe
+	}
+	if _, err := read("continuation", 64<<10); err != nil {
+		return err
+	}
+	var verify sessionlaunch.TeamBindingRead
+	if roster != nil {
+		verify = func(ctx context.Context, original, current session.BackendBinding) error {
+			return errors.Join(ctx.Err(), roster.VerifyBinding(original, current))
+		}
+	}
+	controller, original, err := inv.continuityController(scope).FromRemoval(inv.ctx, filepath.Join(directory, "continuation.json"),
+		retainedSnajpagentCreationRef(receipt), binding, verify)
+	if err != nil || !matchesSnajpagentSpec(receipt, original.Spec) {
+		return retainedInventoryUnsafe
+	}
+	raw, err = read("input", 1<<20)
+	if err != nil {
+		return err
+	}
+	input, err := os.OpenFile(filepath.Join(directory, "input.json"), os.O_RDONLY|unix.O_NONBLOCK|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return err
+	}
+	issuance, err := decodeSnajpagentInitialInput(input)
+	closeErr := input.Close()
+	prefix := binding
+	prefix.Revision, prefix.Conversations = 3, prefix.Conversations[:1]
+	progress := sessionlaunch.Progress{Phase: sessionlaunch.Ready, Binding: prefix, Lead: original.Owner, Input: original.Input}
+	if err != nil || closeErr != nil || proveSnajpagentReadyInput(receipt, progress, issuance) != nil {
+		return retainedInventoryUnsafe
+	}
+	_, err = inv.retainArchivedIssuers(scope, controller, original, record)
+	return err
 }
 
 func (inv *retainedInventory) join(slug string, fact *retainedSession) error {
@@ -815,6 +884,30 @@ func (inv *retainedInventory) join(slug string, fact *retainedSession) error {
 			!matchesRetainedSnajpagentPrivacy(scope, tracking.Sensitive) {
 			return retainedInventoryUnsafe
 		}
+		if !tracking.Archived && fact.lead != nil && fact.lead.Phase == sessionlaunch.InputProved {
+			controller := inv.continuityController(scope)
+			admit := func(ctx context.Context, ref sessionlaunch.CreationRef) error {
+				if ref != retainedSnajpagentCreationRef(*receipt) {
+					return retainedInventoryUnsafe
+				}
+				return ctx.Err()
+			}
+			var current sessionlaunch.LeadCustody
+			var err error
+			ref := retainedSnajpagentCreationRef(*receipt)
+			if roster, ok := inv.rosters[scope.Slug]; ok {
+				current, err = controller.OpenTeamLead(inv.ctx, ref, fact.lead.Binding, admit,
+					func(ctx context.Context, original, full session.BackendBinding) error {
+						return errors.Join(ctx.Err(), roster.VerifyBinding(original, full))
+					})
+			} else {
+				current, err = controller.OpenLead(inv.ctx, ref, fact.lead.Binding, admit)
+			}
+			if err != nil || inv.inspectLaunch(current) != nil {
+				return retainedInventoryUnsafe
+			}
+			fact.current = &current
+		}
 		inv.phases["tracking-"+tracking.Creation.State] = true
 	} else {
 		if inv.drains != nil {
@@ -842,7 +935,11 @@ func (inv *retainedInventory) join(slug string, fact *retainedSession) error {
 		}
 		issuance, err := decodeSnajpagentInitialInput(file)
 		file.Close()
-		progress := sessionlaunch.Progress{Binding: fact.lead.Binding, Lead: fact.lead.Owner}
+		binding := fact.lead.Binding
+		if binding.Revision > 3 && len(binding.Conversations) > 1 {
+			binding.Revision, binding.Conversations = 3, binding.Conversations[:1]
+		}
+		progress := sessionlaunch.Progress{Binding: binding, Lead: fact.lead.Owner}
 		ref := snajpagentRetainedInitialInputRef(progress, *receipt)
 		if err != nil || !issuance.matches(*receipt, progress.Binding, ref) {
 			return retainedInventoryUnsafe
@@ -856,21 +953,75 @@ func (inv *retainedInventory) join(slug string, fact *retainedSession) error {
 		return retainedInventoryUnsafe
 	}
 	if fact.archive {
-		if fact.lead == nil || fact.lead.Binding.Revision != 3 || fact.tracking == nil || fact.tracking.Creation.State != "ready" {
+		lead := fact.current
+		if lead == nil {
+			lead = fact.lead
+		}
+		if lead == nil || fact.tracking == nil || fact.tracking.Creation.State != "ready" {
 			return retainedInventoryUnsafe
 		}
-		ack, err := sessionlifecycle.InspectRetainedArchiveDrain(inv.Workspace, slug, sessionlifecycle.Retained{
-			Binding: fact.lead.Binding, Descriptor: fact.lead.Spec.Descriptor, Invocation: fact.lead.Running.InvocationRef,
-		})
-		if err != nil {
-			return err
+		custody := sessionlifecycle.Retained{Binding: lead.Binding, Descriptor: lead.Spec.Descriptor, Invocation: lead.Running.InvocationRef}
+		var drained bool
+		if progress, record, err := readSnajpagentManagedDrain(inv.Workspace, slug); err == nil {
+			target, err := custody.Target()
+			if err != nil || target != record.Sample.Target || progress.Operation != "archive" ||
+				record.Sample.Owner != lead.Owner || record.Sample.ReadySHA256 != inputdelivery.Digest(*lead) ||
+				record.Sample.Worker.Host != lead.Supervisor || record.Sample.Worker.Worker != lead.Worker {
+				return retainedInventoryUnsafe
+			}
+			controller := inv.continuityController(SnajpagentReceiptScope{
+				WorkspaceName: inv.WorkspaceName, Workspace: inv.Workspace, UserStateRoot: inv.UserStateRoot, Slug: slug,
+			})
+			arm, err := controller.CompletedResume(inv.ctx, *lead)
+			if err != nil || !reflect.DeepEqual(arm, record.CompletedResume) {
+				return retainedInventoryUnsafe
+			}
+			drained = record.Phase == "drained"
+		} else {
+			ack, err := sessionlifecycle.InspectRetainedArchiveDrain(inv.Workspace, slug, custody)
+			if err != nil {
+				return err
+			}
+			drained = ack
 		}
 		inv.phases["archive-prepared"] = true
-		if ack {
+		if drained {
 			inv.phases["archive-drained"] = true
 		}
 	}
 	return nil
+}
+
+func (inv *retainedInventory) continuityController(scope SnajpagentReceiptScope) sessionlaunch.Controller {
+	controller := snajpagentContinuityReadController(scope)
+	reader := controller.ResumeArchive
+	controller.ResumeArchive = func(ctx context.Context, link sessionlaunch.ManagedResumeLink) (sessionlaunch.ManagedResumeArchive, error) {
+		if !link.Valid() || inv.required(filepath.Join(inv.namespace("archived-worktrees"), scope.Slug, link.ArchiveOperation, "lifecycle.json"),
+			true, 1<<20) != nil {
+			return sessionlaunch.ManagedResumeArchive{}, retainedInventoryUnsafe
+		}
+		return reader(ctx, link)
+	}
+	return controller
+}
+
+func (inv *retainedInventory) retainArchivedIssuers(scope SnajpagentReceiptScope, controller sessionlaunch.Controller,
+	original sessionlaunch.LeadCustody, record SnajpagentArchiveRecord,
+) (sessionlaunch.LeadCustody, error) {
+	archive := record.resumeArchive()
+	lead, err := controller.ArchivedLead(inv.ctx, original, archive)
+	if err != nil {
+		return sessionlaunch.LeadCustody{}, err
+	}
+	writer, err := controller.ReadWriterContinuity(inv.ctx, lead, &archive)
+	if err != nil {
+		return sessionlaunch.LeadCustody{}, err
+	}
+	if inv.issuers == nil {
+		inv.issuers = make(map[string]archiveTeamContinuity)
+	}
+	inv.issuers[lead.Spec.Descriptor.InstanceID] = archiveTeamContinuity{controller: &controller, lead: lead, proof: writer}
+	return lead, nil
 }
 
 func (inv *retainedInventory) inspectArchivedRecovery(scope SnajpagentReceiptScope, fact *retainedSession, receipt snajpagentCreationReceipt) error {
@@ -893,6 +1044,12 @@ func (inv *retainedInventory) inspectArchivedRecovery(scope SnajpagentReceiptSco
 	if hasRoster != (record.Cohort != nil) || (!hasRoster && len(lead.Binding.Conversations) != 1) {
 		return retainedInventoryUnsafe
 	}
+	controller := inv.continuityController(scope)
+	current, err := inv.retainArchivedIssuers(scope, controller, *lead, record)
+	if err != nil {
+		return retainedInventoryUnsafe
+	}
+	fact.current, lead = &current, &current
 	if _, err := snajpagentManagedResumeCut(record, lead.Spec.Worker.AllowPrimarySelection); err != nil {
 		return retainedInventoryUnsafe
 	}
@@ -1034,6 +1191,15 @@ func (inv *retainedInventory) inspectStops() error {
 	if err != nil {
 		return err
 	}
+	store := stop.Store{Root: inv.UserStateRoot}
+	retired := make(map[string]SnajpagentArchiveSample, len(inv.retired))
+	for _, sample := range inv.retired {
+		path, err := store.RetiredDirectory(archiveCommunicationRef(sample))
+		if err != nil {
+			return retainedInventoryUnsafe
+		}
+		retired[path] = sample
+	}
 	for _, slug := range slugs {
 		if !session.ValidSlug(slug) {
 			return retainedInventoryUnsafe
@@ -1047,47 +1213,106 @@ func (inv *retainedInventory) inspectStops() error {
 			continue
 		}
 		fact := inv.facts[slug]
-		if fact == nil || fact.record == nil || fact.lead == nil || fact.lead.Binding.Revision != 3 {
-			return retainedInventoryUnsafe
-		}
-		progress := sessionlaunch.Progress{Binding: fact.lead.Binding, Lead: fact.lead.Owner}
-		ref := snajpagentRetainedInitialInputRef(progress, *fact.record)
-		target := stop.Target{Execution: snajpagentInitialInputTarget(ref), BindingRevision: fact.lead.Binding.Revision,
-			Owner: fact.lead.Owner, OriginalRoot: fact.lead.Owner.SessionID}
-		store := stop.Store{Root: inv.UserStateRoot}
-		known, err := store.ReadCurrent(target)
-		if err != nil {
-			return retainedInventoryUnsafe
-		}
-		retired, err := store.RetiredDirectory(ref.Conversation)
-		if err != nil {
-			return retainedInventoryUnsafe
+
+		var current stop.Intent
+		var ref agentbackend.ConversationRef
+		var proof sessionlaunch.WriterContinuity
+		var activePath, retiredPath string
+		if fact != nil && fact.record != nil && fact.lead != nil && fact.lead.Binding.Revision >= 3 {
+			lead := fact.lead
+			if fact.current != nil {
+				lead = fact.current
+			}
+			ref = agentbackend.ConversationRef{Session: retainedSnajpagentCreationRef(*fact.record).Session,
+				Backend: snajpagentNewBackend, Member: "lead", Incarnation: lead.Spec.LeadIncarnation, NativeID: lead.Owner.SessionID}
+			scope := SnajpagentReceiptScope{Workspace: inv.Workspace, WorkspaceName: inv.WorkspaceName,
+				UserStateRoot: inv.UserStateRoot, Slug: slug}
+			if archived, ok := inv.issuers[lead.Spec.Descriptor.InstanceID]; ok {
+				proof = archived.proof
+			} else {
+				reader := inv.continuityController(scope)
+				proof, err = reader.ReadWriterContinuity(inv.ctx, *lead, nil)
+				if err != nil {
+					return retainedInventoryUnsafe
+				}
+			}
+			retiredPath, err = store.RetiredDirectory(ref)
+			if err != nil {
+				return retainedInventoryUnsafe
+			}
+			activePath = filepath.Join(directory, planDigest(ref.Session.Incarnation+"/"+ref.Incarnation)+".json")
+			current, err = store.Load(ref)
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return retainedInventoryUnsafe
+			}
+			if err == nil {
+				retained, err := store.ReadCurrent(current.Target)
+				if err != nil || retained != current || !archiveStopIssuer(proof, ref, current) {
+					return retainedInventoryUnsafe
+				}
+				if sample, exists := inv.drains[lead.Spec.Descriptor.InstanceID]; exists {
+					if _, err := readArchivedSnajpagentStop(inv.ctx, inv.UserStateRoot, ref, sample.Journal, proof,
+						func(ctx context.Context) error { return ctx.Err() }); err != nil {
+						return retainedInventoryUnsafe
+					}
+				}
+				inv.phases["stop-retained"] = true
+			}
 		}
 		for _, name := range names {
 			path := filepath.Join(directory, name)
-			if path != retired {
-				intent, err := store.LoadRetainedEntry(ref.Conversation, name)
-				if err != nil || intent != known || inv.required(path, true, 16<<10) != nil {
+			switch {
+			case path == activePath:
+				intent, err := store.LoadRetainedEntry(ref, name)
+				if err != nil || intent != current || inv.required(path, true, 16<<10) != nil {
 					return retainedInventoryUnsafe
 				}
-				continue
-			}
-			aliases, err := inv.list(inv.UserStateRoot, retired)
-			if err != nil || len(aliases) == 0 || len(aliases)%3 != 0 {
-				return retainedInventoryUnsafe
-			}
-			for _, alias := range aliases {
-				if inv.required(filepath.Join(retired, alias), true, 16<<10) != nil {
+			case path == retiredPath:
+				if current == (stop.Intent{}) || inv.inspectStopAliases(store, path, ref, proof, current.Initial) != nil {
 					return retainedInventoryUnsafe
 				}
-				intent, err := store.LoadRetiredEntry(ref.Conversation, alias)
-				if err != nil || intent.Target != target || intent.FinalIdle.Sequence >= known.Initial.Sequence ||
-					intent.FinalIdle.End >= known.Initial.End {
+			default:
+				sample, ok := retired[path]
+				if !ok {
+					return retainedInventoryUnsafe
+				}
+				issuer := inv.issuers[sample.Target.Invocation.InstanceID].proof
+				through := stop.Bound{Sequence: sample.Journal.Sequence, End: sample.Journal.End, SHA256: sample.Journal.SHA256}
+				if inv.inspectStopAliases(store, path, archiveCommunicationRef(sample), issuer, through) != nil {
 					return retainedInventoryUnsafe
 				}
 			}
 		}
-		inv.phases["stop-retained"] = true
+	}
+	return nil
+}
+
+func archiveStopIssuer(proof sessionlaunch.WriterContinuity, ref agentbackend.ConversationRef, intent stop.Intent) bool {
+	issuer, ok := proof.Issuer(intent.Target.Owner)
+	if !ok || intent.Target != archiveStopTarget(ref, issuer.Owner) ||
+		!issuer.ContainsFrontier(sessionview.DirectWatermark(intent.Initial)) {
+		return false
+	}
+	return issuer.Outgoing == nil || issuer.Contains(intent.FinalIdle.Sequence, 0) &&
+		issuer.ContainsFrontier(sessionview.DirectWatermark(intent.FinalIdle))
+}
+
+func (inv *retainedInventory) inspectStopAliases(store stop.Store, path string, ref agentbackend.ConversationRef,
+	proof sessionlaunch.WriterContinuity, bound stop.Bound,
+) error {
+	aliases, err := inv.list(inv.UserStateRoot, path)
+	if err != nil || len(aliases) == 0 || len(aliases)%3 != 0 {
+		return retainedInventoryUnsafe
+	}
+	for _, alias := range aliases {
+		if inv.required(filepath.Join(path, alias), true, 16<<10) != nil {
+			return retainedInventoryUnsafe
+		}
+		intent, err := store.LoadRetiredEntry(ref, alias)
+		if err != nil || !archiveStopIssuer(proof, ref, intent) ||
+			intent.FinalIdle.Sequence >= bound.Sequence || intent.FinalIdle.End >= bound.End {
+			return retainedInventoryUnsafe
+		}
 	}
 	return nil
 }

@@ -58,7 +58,7 @@ func (s *Server) preflightSnajpagentStop(ctx context.Context, transition *os.Fil
 }
 
 func (s *Server) preflightSnajpagentStopRollover(ctx context.Context, transition *os.File, store snajpagentDeliveryStore,
-	lead sessionlaunch.LeadCustody, target stop.Target, pauseID, cancelID string,
+	lead sessionlaunch.LeadCustody, target stop.Target, prior stop.Intent, pauseID, cancelID string,
 ) error {
 	if target.OriginalRoot != lead.Owner.SessionID || pauseID == cancelID {
 		return sessionlaunch.ErrHeld
@@ -67,13 +67,13 @@ func (s *Server) preflightSnajpagentStopRollover(ctx context.Context, transition
 		return err
 	}
 	retained := stop.Store{Root: s.config.UserStateRoot}
-	settled, err := retained.ReadSettled(target)
-	if err != nil || settled.OperationID == "" ||
+	saved, err := retained.ReadCurrent(prior.Target)
+	if err != nil || saved != prior ||
 		retained.CheckRetiredNativeIDs(target, pauseID, cancelID) != nil {
 		return sessionlaunch.ErrHeld
 	}
 	for _, id := range []string{pauseID, cancelID} {
-		if id == settled.PauseID || id == settled.CancelID {
+		if id == prior.PauseID || id == prior.CancelID {
 			return errSnajpagentDeliveryClaimCollision
 		}
 	}
@@ -142,27 +142,27 @@ func (s *Server) checkSnajpagentWriterClaims(ctx context.Context, transition *os
 // still require absence. The Direct pin proves the settled cut before the
 // controller is acquired and on each subsequent admission.
 func (s *Server) preflightSnajpagentDirectAfterStop(ctx context.Context, transition *os.File,
-	store snajpagentDeliveryStore, lead sessionlaunch.LeadCustody, target agentbackend.ExecutionHandle, id string,
+	store snajpagentDeliveryStore, lead sessionlaunch.LeadCustody, handle agentbackend.ExecutionHandle, id string,
 ) (stop.Settled, error) {
-	if err := s.checkSnajpagentWriterTarget(ctx, transition, store, lead, target, 3, lead.Owner, id); err != nil {
-		return stop.Settled{}, err
-	}
-	settled, err := (stop.Store{Root: s.config.UserStateRoot}).ReadSettled(stop.Target{
-		Execution: target, OriginalRoot: lead.Owner.SessionID, BindingRevision: lead.Binding.Revision, Owner: lead.Owner,
-	})
+	target := stop.Target{Execution: handle, OriginalRoot: lead.Owner.SessionID, BindingRevision: lead.Binding.Revision, Owner: lead.Owner}
+	settled, err := (stop.Store{Root: s.config.UserStateRoot}).ReadSettled(target)
 	if err != nil {
 		return stop.Settled{}, errors.Join(sessionlaunch.ErrHeld, err)
 	}
+	return settled, s.checkSnajpagentDirectStopClaims(ctx, transition, store, lead, target, settled, id)
+}
+
+func (s *Server) checkSnajpagentDirectStopClaims(ctx context.Context, transition *os.File,
+	store snajpagentDeliveryStore, lead sessionlaunch.LeadCustody, target stop.Target, settled stop.Settled, id string,
+) error {
+	if err := s.checkSnajpagentWriterTarget(ctx, transition, store, lead, target.Execution, target.BindingRevision, lead.Owner, id); err != nil {
+		return err
+	}
 	if id == settled.PauseID || id == settled.CancelID ||
-		(stop.Store{Root: s.config.UserStateRoot}).CheckRetiredNativeIDs(stop.Target{
-			Execution: target, OriginalRoot: lead.Owner.SessionID, BindingRevision: lead.Binding.Revision, Owner: lead.Owner,
-		}, id) != nil {
-		return stop.Settled{}, errSnajpagentDeliveryClaimCollision
+		(stop.Store{Root: s.config.UserStateRoot}).CheckRetiredNativeIDs(target, id) != nil {
+		return errSnajpagentDeliveryClaimCollision
 	}
-	if err := s.requireSnajpagentManagedClaimMisses(ctx, store, target.Conversation, lead.Owner, id); err != nil {
-		return stop.Settled{}, err
-	}
-	return settled, nil
+	return s.requireSnajpagentManagedClaimMisses(ctx, store, target.Execution.Conversation, lead.Owner, id)
 }
 
 func (s *Server) checkSnajpagentWriterTarget(ctx context.Context, transition *os.File, store snajpagentDeliveryStore,

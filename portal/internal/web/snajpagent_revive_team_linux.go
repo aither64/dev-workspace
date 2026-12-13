@@ -65,8 +65,9 @@ func (s *Server) readSnajpagentResumeTeam(ctx context.Context, scope SnajpagentR
 			launch, err = supervisor.ReadWorkerLaunch(filepath.Dir(record.Sample.Socket), seal.Worker.Host,
 				seal.Worker.Worker, seal.Sampled.Owner, seal.Sampled.Executable, installed.AuthDirectory)
 			if err != nil || launch.Predecessor != seal.Worker || launch.Owner != seal.Sampled.Owner ||
-				m.Ready == nil || m.Ready.SessionID != launch.Owner.SessionID || m.Ready.InstanceID != launch.Owner.InstanceID ||
-				m.Ready.InputID != seal.FirstInput.RequestID || s.checkSnajpagentResumeMemberLaunch(ctx, scope, teams.Catalog, m, launch) != nil {
+				m.Ready == nil || m.Ready.SessionID != launch.Owner.SessionID ||
+				m.Ready.InputID != seal.FirstInput.RequestID || !matchesSnajpagentMemberPredecessor(record, i, m, launch) ||
+				s.checkSnajpagentResumeMemberLaunch(ctx, scope, teams.Catalog, m, launch) != nil {
 				return zero, errors.Join(err, sessionlaunch.ErrHeld)
 			}
 		}
@@ -85,6 +86,21 @@ func (s *Server) readSnajpagentResumeTeam(ctx context.Context, scope SnajpagentR
 	return plan, ctx.Err()
 }
 
+func matchesSnajpagentMemberPredecessor(record SnajpagentArchiveRecord, i int, m teamruntime.SnajpagentRosterMember,
+	launch supervisor.WorkerLaunchProjection,
+) bool {
+	worker := launch.Request
+	if completed := record.CompletedResume; completed != nil && i < len(completed.Members) {
+		cohort := completed.Request.Cohort
+		return cohort != nil && i < len(cohort.Members) && completed.Members[i].Ready != nil &&
+			cohort.Members[i].Request == worker && completed.Members[i].Worker == launch.Predecessor.Worker &&
+			completed.Members[i].Ready.Owner == launch.Owner &&
+			completed.Members[i].Ready.PreviousOwner == worker.ManagedResume.Owner
+	}
+	return m.Ready != nil && m.Ready.InstanceID == launch.Owner.InstanceID && worker.Action == supervisor.WorkerStart &&
+		worker.ID == m.AddID && worker.Name == record.Sample.Target.Session.Slug+"/"+m.Selection.Address && worker.SessionID == ""
+}
+
 func (s *Server) checkSnajpagentResumeMemberLaunch(ctx context.Context, scope SnajpagentReceiptScope, catalog *agentteams.Catalog,
 	member teamruntime.SnajpagentRosterMember, launch supervisor.WorkerLaunchProjection,
 ) error {
@@ -95,9 +111,9 @@ func (s *Server) checkSnajpagentResumeMemberLaunch(ctx context.Context, scope Sn
 		member.PackageRoot != s.config.PackageRoot || selected.Model != current.Model ||
 		(selected.Effort != current.Effort && !slices.Contains(current.AllowedEfforts, selected.Effort)) ||
 		selected.Behavior != current.Behavior || selected.Purpose != current.Purpose || selected.Access != current.Access ||
-		selected.Instructions != current.Instructions || worker.Action != supervisor.WorkerStart || worker.AllowPrimarySelection ||
-		worker.Member != selected.Address || worker.ID != member.AddID || worker.AddID != member.AddID || worker.MemberIncarnation != member.Incarnation ||
-		worker.Name != scope.Slug+"/"+selected.Address || worker.SessionID != "" || worker.ManagedNewV1 == "" || !worker.IRCControl ||
+		selected.Instructions != current.Instructions || worker.AllowPrimarySelection ||
+		worker.Member != selected.Address || worker.AddID != member.AddID || worker.MemberIncarnation != member.Incarnation ||
+		worker.ManagedNewV1 == "" || !worker.IRCControl ||
 		worker.WorkingDirectory != filepath.Join(scope.Workspace, "work", scope.Slug) || worker.ConfigDigest != member.ConfigDigest ||
 		launch.Native.ConfigDigest != member.ConfigDigest || launch.Native.AuthDirectory != installed.AuthDirectory {
 		return sessionlaunch.ErrHeld
@@ -121,9 +137,6 @@ func (s *Server) checkSnajpagentResumeMemberLaunch(ctx context.Context, scope Sn
 func (p snajpagentResumeTeamPlan) build(record SnajpagentArchiveRecord) (*sessionlaunch.ManagedResumeCohort, error) {
 	cohort := &sessionlaunch.ManagedResumeCohort{BindingSHA256: record.Sample.Target.BindingDigest, RosterSHA256: inputdelivery.Digest(p.roster)}
 	for i, launch := range p.launches {
-		if launch.Request.Action != supervisor.WorkerStart {
-			return nil, sessionlaunch.ErrHeld
-		}
 		id, err := uuid.NewRandom()
 		if err != nil {
 			return nil, err

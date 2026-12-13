@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"golang.org/x/sys/unix"
 )
@@ -466,4 +467,55 @@ func entryNames(entries []os.DirEntry) []string {
 		names[i] = entry.Name()
 	}
 	return names
+}
+
+func TestEvidenceTransferChainKeepsOneCurrentAdmission(t *testing.T) {
+	f := newEvidenceFixture(t)
+	lock := filepath.Join(f.directory, "lock")
+	if err := os.WriteFile(lock, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	sealAt := func(ownerID string, cut Bound) ownerlaunch.StoppedJournalSnapshot {
+		owner := f.target.Owner
+		owner.InstanceID = ownerID
+		return ownerlaunch.StoppedJournalSnapshot{
+			JournalSnapshot: ownerlaunch.JournalSnapshot{
+				Owner: owner, Dotdir: f.root, Executable: f.executable, Sequence: cut.Sequence, End: cut.End, SHA256: cut.SHA256,
+				Directory: ownerlaunch.JournalFileID(pathIdentity(t, f.directory)),
+				Journal:   ownerlaunch.JournalFileID(pathIdentity(t, f.journal)),
+			},
+			Lock: ownerlaunch.JournalFileID(pathIdentity(t, lock)),
+		}
+	}
+	cut := boundary(11)
+	seals := []ownerlaunch.StoppedJournalSnapshot{sealAt(strings.Repeat("a", 32), cut), sealAt(strings.Repeat("b", 32), cut)}
+	chain := func(from, through Bound) string {
+		req := evidenceRequest{Directory: pathIdentity(t, f.directory), Journal: pathIdentity(t, f.journal),
+			From: wireEvidenceBound(from), Through: wireEvidenceBound(through)}
+		reply := f.response("", through)
+		reply["from"] = wireEvidenceBound(from)
+		return fmt.Sprintf("'%s') printf '%%s\n' '%s' ;;", mustJSON(t, req), mustJSON(t, reply))
+	}
+	f.script("case \"$input\" in\n" + chain(f.from, cut) + "\n" + chain(cut, f.through) + "\n*) exit 7 ;;\nesac")
+	reader := f.reader()
+	if err := reader.VerifyTransferChain(t.Context(), f.target, f.from, seals, f.through); err != nil {
+		t.Fatal(err)
+	}
+	if f.calls != ([3]int{1, 2, 2}) {
+		t.Fatalf("same-file A to B to C should check two distinct segments under one admission: %v", f.calls)
+	}
+	if err := reader.VerifyTransferChain(t.Context(), f.target, f.from, seals, cut); err != nil {
+		t.Fatal(err)
+	}
+	if f.calls != ([3]int{2, 3, 3}) {
+		t.Fatalf("unchanged terminal cut repeated a helper call: %v", f.calls)
+	}
+	seals[0].Lock.Inode++
+	if err := reader.VerifyTransferChain(t.Context(), f.target, f.from, seals, f.through); !errors.Is(err, ErrConflict) {
+		t.Fatalf("wrong writer lock accepted: %v", err)
+	}
+	if f.calls != ([3]int{3, 3, 3}) {
+		t.Fatalf("a mismatched source reached the helper: %v", f.calls)
+	}
+	f.assertClosed()
 }

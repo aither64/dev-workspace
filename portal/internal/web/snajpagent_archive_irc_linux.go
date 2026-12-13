@@ -40,7 +40,7 @@ func admitSnajpagentLifecycleIRCRelease(ctx context.Context, config SnajpagentTe
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	if decoder.Decode(&record) != nil || decoder.Decode(&struct{}{}) != io.EOF || !record.Valid(progress.JournalID, scope.Workspace, scope.Slug) ||
-		record.Schema != 4 || record.Phase != "quiescing" || record.Cohort == nil || record.Cohort.IRC == nil || record.Cohort.Final != nil ||
+		record.Phase != "quiescing" || record.Cohort == nil || record.Cohort.IRC == nil || record.Cohort.Final != nil ||
 		record.Sample.Worker.Host != host || record.Sample.Worker.Worker != cohort.LeadRef || record.Sample.Owner != cohort.Lead.Owner ||
 		cohort.Lead.State != supervisor.WorkerReady || cohort.Member.State != supervisor.WorkerReady {
 		return sessionlaunch.ErrHeld
@@ -120,7 +120,9 @@ func admitSnajpagentLifecycleIRCRelease(ctx context.Context, config SnajpagentTe
 	lead, err := OpenSnajpagentTeamLead(ctx, scope, binding, admit, func(_ context.Context, original, current session.BackendBinding) error {
 		return roster.VerifyBinding(original, current)
 	})
-	if err != nil || lead.Supervisor != host || lead.Worker != cohort.LeadRef || lead.Owner != cohort.Lead.Owner ||
+	leadReady := supervisor.WorkerReceipt{RequestID: lead.Worker.RequestID, State: supervisor.WorkerReady,
+		Owner: lead.Owner, PreviousOwner: lead.Spec.Worker.ManagedResume.Owner}
+	if err != nil || lead.Supervisor != host || lead.Worker != cohort.LeadRef || leadReady != cohort.Lead ||
 		inputdelivery.Digest(lead) != record.Sample.ReadySHA256 || !lead.Spec.Worker.IRCControl {
 		return sessionlaunch.ErrHeld
 	}
@@ -152,7 +154,7 @@ func revokeSnajpagentArchiveIRC(ctx context.Context, options SnajpagentArchivePr
 	var zero teamruntime.SnajpagentRoster
 	config, installed := options.Config, options.Config.SnajpagentNew
 	c := record.Cohort
-	if record.Schema != 4 || record.Phase != "quiescing" || c == nil || c.IRC == nil || c.Final != nil ||
+	if record.Phase != "quiescing" || c == nil || c.IRC == nil || c.Final != nil ||
 		installed == nil || installed.CheckTeam == nil || options.Check == nil || checkSnajpagentArchiveOperation(options) != nil {
 		return zero, sessionlaunch.ErrHeld
 	}
@@ -224,19 +226,27 @@ func revokeSnajpagentArchiveIRC(ctx context.Context, options SnajpagentArchivePr
 }
 
 func matchingArchiveCohortOperation(options SnajpagentArchivePreflightOptions, record SnajpagentArchiveRecord) error {
-	progress, raw, err := session.ReadManagedDrainProgress(options.Config.Workspace, options.Slug)
-	if err != nil || progress == nil || !progress.ManagedDrain || progress.JournalID != options.OperationID ||
-		progress.Operation != options.Operation || rejectDuplicateCreationJSONKeys(raw) != nil ||
+	progress, current, err := readSnajpagentManagedDrain(options.Config.Workspace, options.Slug)
+	if err != nil || progress.JournalID != options.OperationID || progress.Operation != options.Operation ||
 		record.Phase != "drained" && !(progress.Operation == "archive" && progress.Phase == "prepared" ||
-			progress.Operation == "delete" && progress.Phase == "thread_retiring") {
-		return sessionlaunch.ErrHeld
-	}
-	var current SnajpagentArchiveRecord
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&current) != nil || decoder.Decode(&struct{}{}) != io.EOF || !reflect.DeepEqual(current, record) ||
-		!current.Valid(options.OperationID, options.Config.Workspace, options.Slug) {
+			progress.Operation == "delete" && progress.Phase == "thread_retiring") ||
+		!reflect.DeepEqual(current, record) {
 		return sessionlaunch.ErrHeld
 	}
 	return nil
+}
+
+func readSnajpagentManagedDrain(workspace, slug string) (*session.LifecycleProgress, SnajpagentArchiveRecord, error) {
+	var record SnajpagentArchiveRecord
+	progress, raw, err := session.ReadManagedDrainProgress(workspace, slug)
+	if err != nil || progress == nil || !progress.ManagedDrain || rejectDuplicateCreationJSONKeys(raw) != nil {
+		return nil, record, sessionlaunch.ErrHeld
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&record) != nil || decoder.Decode(&struct{}{}) != io.EOF ||
+		!record.Valid(progress.JournalID, workspace, slug) {
+		return nil, SnajpagentArchiveRecord{}, sessionlaunch.ErrHeld
+	}
+	return progress, record, nil
 }

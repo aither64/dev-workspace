@@ -25,7 +25,7 @@ type prepareSnajpagentWriter func(context.Context, ownerlaunch.JournalSnapshot, 
 // The caller rechecks the entire final cut before entering this stage.
 func prepareSnajpagentCohort(ctx context.Context, pair *snajpagentArchivePair, check func(context.Context) error, prepare prepareSnajpagentWriter) error {
 	record := pair.journal.record
-	if record.Schema != 4 || record.Cohort == nil || !record.Valid(record.OperationID, record.Sample.Target.Session.Workspace, record.Sample.Target.Session.Slug) ||
+	if record.Cohort == nil || !record.Valid(record.OperationID, record.Sample.Target.Session.Workspace, record.Sample.Target.Session.Slug) ||
 		record.Phase != "quiescing" && record.Phase != "bound" || record.Cohort.IRC != nil && record.Cohort.Final == nil || check(ctx) != nil {
 		return errSnajpagentArchive
 	}
@@ -155,12 +155,13 @@ func continueSnajpagentCohortShutdown(scope *snajpagentArchiveCommandScope, pair
 // generation, plus a bounded refusal for each possible prepare outcome.
 func archiveCohortFitsTerminalPair(pair *snajpagentArchivePair) bool {
 	record := pair.journal.record
-	if record.Cohort == nil {
-		return false
+	var cohort portalweb.SnajpagentArchiveCohort
+	if record.Cohort != nil {
+		cohort = *record.Cohort
+		cohort.Members = slices.Clone(cohort.Members)
+		record.Cohort = &cohort
 	}
-	cohort := *record.Cohort
-	cohort.Members = slices.Clone(cohort.Members)
-	record.Cohort, record.Phase, record.Drained = &cohort, "drained", &record.Sample.Target
+	record.Phase, record.Drained = "drained", &record.Sample.Target
 	watermark := sessionview.DirectWatermark{Sequence: math.MaxInt64, End: math.MaxInt64, SHA256: strings.Repeat("a", 64)}
 	finalCut := func(j ownerlaunch.StoppedJournalSnapshot) ownerlaunch.StoppedJournalSnapshot {
 		j.Sequence, j.End, j.SHA256 = watermark.Sequence, watermark.End, watermark.SHA256

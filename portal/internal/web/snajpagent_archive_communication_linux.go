@@ -11,6 +11,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/communication"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
+	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
@@ -32,6 +33,38 @@ func checkSnajpagentArchiveCommunication(ctx context.Context, stateRoot string, 
 		return sessionlaunch.ErrHeld
 	}
 	return ctx.Err()
+}
+
+// Compare both retained sides for a terminal solo or Team archive.
+func verifySnajpagentArchivedCommunication(ctx context.Context, scope SnajpagentReceiptScope, sample SnajpagentArchiveSample,
+	continuity sessionlaunch.WriterContinuity, check func(context.Context) error, version int,
+) (result error) {
+	if sample.CommunicationSHA256 == "" && version != 2 {
+		return checkSnajpagentArchiveCommunication(ctx, scope.UserStateRoot, sample)
+	}
+	comms, err := communication.NewStore(scope.UserStateRoot, scope.Workspace)
+	if err != nil {
+		return err
+	}
+	ref := archiveCommunicationRef(sample)
+	cut, err := comms.ReadSnajpagentLifecycle(ctx, ref)
+	if err != nil || cut.Active || cut.Digest != sample.CommunicationSHA256 {
+		return sessionlaunch.ErrHeld
+	}
+	store, err := openSnajpagentArchiveDelivery(ctx, scope, version, check)
+	if err != nil {
+		return err
+	}
+	defer func() { result = errors.Join(result, store.Close(context.WithoutCancel(ctx))) }()
+	issuer := sessionlaunch.LeadCustody{
+		Owner: sample.Owner, Binding: session.BackendBinding{Revision: 3},
+		Input: sessionview.Receipt{RequestID: sample.InitialRequestID},
+	}
+	plan, err := readArchiveCommunication(ctx, store, cut, ref, issuer, sample.Target.BindingRevision, continuity)
+	if err != nil || !plan.settledAt(sample.Journal.Sequence) {
+		return sessionlaunch.ErrHeld
+	}
+	return check(ctx)
 }
 
 type archiveCommunicationAttempt struct {
@@ -64,12 +97,24 @@ func (p archiveCommunicationPlan) settledAt(sequence uint64) bool {
 
 func readArchiveCommunication(ctx context.Context, store *inputdelivery.ManagedStore, cut communication.SnajpagentLifecycle,
 	ref agentbackend.ConversationRef, lead sessionlaunch.LeadCustody, bindingThrough uint64,
+	continuity ...sessionlaunch.WriterContinuity,
 ) (archiveCommunicationPlan, error) {
 	plan := archiveCommunicationPlan{cut: cut}
 	seen := make(map[string]bool)
 	err := store.ReadCommunication(ctx, ref.Session, func(row inputdelivery.ManagedAttempt) bool {
 		original, exists := cut.Incoming[row.Key.ExternalID]
-		if !exists || seen[row.Key.ExternalID] || !archiveCommunicationMatches(row, original, ref, lead, bindingThrough) {
+		issuer, through := lead, bindingThrough
+		if len(continuity) == 1 && row.Claim != nil {
+			interval, ok := continuity[0].ClaimedBy(row.Claim.SessionID, row.Claim.InstanceID)
+			if !ok || row.Intent.BindingRevision < interval.FromRevision || row.Intent.BindingRevision > interval.Binding.Revision ||
+				row.Intent.Frontier.Sequence != 0 && !interval.ContainsFrontier(sessionview.DirectWatermark(row.Intent.Frontier)) ||
+				interval.Outgoing != nil && row.InputIssued && !archiveTeamTerminal(row) ||
+				interval.Outgoing != nil && row.InputProof.Sequence != 0 && !interval.Contains(row.InputProof.Sequence, 0) {
+				return false
+			}
+			issuer.Owner, through = interval.Owner, interval.Binding.Revision
+		}
+		if !exists || seen[row.Key.ExternalID] || !archiveCommunicationMatches(row, original, ref, issuer, through) {
 			return false
 		}
 		seen[row.Key.ExternalID] = true
@@ -151,6 +196,9 @@ func (p *archiveCommunicationPlan) resolve(ctx context.Context, lead sessionlaun
 			continue
 		}
 		if attempt.proof.State != inputdelivery.ManagedProofAccepted && attempt.proof.State != inputdelivery.ManagedProofRefused {
+			if attempt.row.Claim == nil || attempt.row.Claim.SessionID != lead.Owner.SessionID || attempt.row.Claim.InstanceID != lead.Owner.InstanceID {
+				return 0, sessionlaunch.ErrHeld
+			}
 			if client == nil {
 				var err error
 				client, peer, err = ownerlaunch.ConnectView(ctx, filepath.Join(lead.Spec.InstanceDirectory, "members", "lead", "dotdir"),

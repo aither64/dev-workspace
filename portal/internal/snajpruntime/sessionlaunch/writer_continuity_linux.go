@@ -14,6 +14,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
+	"github.com/aither64/dev-workspace/portal/internal/userstate"
 )
 
 // ResumeArchiveReader opens the given exact terminal record and verifies its
@@ -48,6 +49,8 @@ type WriterInterval struct {
 	Owner        ownerlaunch.Owner
 	Worker       supervisor.WorkerRequestRef
 	ControlGroup string
+	Supervisor   supervisor.Observation
+	FromRevision uint64
 	Binding      session.BackendBinding
 	Incoming     *ownerlaunch.StoppedJournalSnapshot
 	Outgoing     *ownerlaunch.StoppedJournalSnapshot
@@ -74,11 +77,31 @@ func (p WriterContinuity) Issuer(owner ownerlaunch.Owner) (WriterInterval, bool)
 	return WriterInterval{}, false
 }
 
+func (p WriterContinuity) ClaimedBy(sessionID, instanceID string) (WriterInterval, bool) {
+	for _, interval := range p.Intervals {
+		if interval.Owner.SessionID == sessionID && interval.Owner.InstanceID == instanceID {
+			return interval, true
+		}
+	}
+	return WriterInterval{}, false
+}
+
+// ContainsFrontier allows the incoming cut as the observation for a fresh
+// action. Its effect still has to fall strictly after that cut.
+func (i WriterInterval) ContainsFrontier(bound sessionview.DirectWatermark) bool {
+	proposed := ownerlaunch.JournalSnapshot{Sequence: bound.Sequence, End: bound.End, SHA256: bound.SHA256}
+	return (i.Incoming == nil || advancesJournal(i.Incoming.JournalSnapshot, proposed)) &&
+		(i.Outgoing == nil || advancesJournal(proposed, i.Outgoing.JournalSnapshot))
+}
+
 // Through verifies the current authenticated bound against the incoming cut.
 // The caller retains pin authority and verifies the journal chain where needed.
 func (p WriterContinuity) Through(pin ownerlaunch.JournalSnapshot) bool {
 	if p.Owner != pin.Owner || len(p.Intervals) == 0 || p.Intervals[len(p.Intervals)-1].Owner != pin.Owner {
 		return false
+	}
+	if outgoing := p.Intervals[len(p.Intervals)-1].Outgoing; outgoing != nil {
+		return outgoing.JournalSnapshot == pin
 	}
 	if p.Incoming == nil {
 		return pin.Sequence >= p.FirstInput.Sequence
@@ -188,7 +211,7 @@ func (c *Controller) resolveResumeChain(ctx context.Context, original continuati
 	var empty WriterContinuity
 	lead := original.custodyWithBinding(binding)
 	writer := WriterContinuity{Owner: lead.Owner, FirstOwner: lead.Owner, FirstInput: lead.Input,
-		Intervals: []WriterInterval{{Owner: lead.Owner, Worker: lead.Worker, ControlGroup: lead.Supervisor.ControlGroup, Binding: binding}}}
+		Intervals: []WriterInterval{{Owner: lead.Owner, Worker: lead.Worker, ControlGroup: lead.Supervisor.ControlGroup, Supervisor: lead.Supervisor, FromRevision: 3, Binding: binding}}}
 	if last == nil {
 		return lead, writer, nil, nil
 	}
@@ -257,7 +280,7 @@ func (c *Controller) resolveResumeChain(ctx context.Context, original continuati
 		owners[lead.Owner.InstanceID] = true
 		writer.Owner, writer.Incoming = lead.Owner, &cut
 		writer.Intervals = append(writer.Intervals, WriterInterval{Owner: lead.Owner, Worker: lead.Worker,
-			ControlGroup: lead.Supervisor.ControlGroup, Binding: prefix, Incoming: &cut})
+			ControlGroup: lead.Supervisor.ControlGroup, Supervisor: lead.Supervisor, FromRevision: prefix.Revision, Binding: prefix, Incoming: &cut})
 		transfers = append(transfers, step)
 	}
 	lead.Binding = binding
@@ -312,6 +335,9 @@ func (c *Controller) loadOriginalForCustody(current LeadCustody) (*continuation,
 	path, err := c.continuationPathForSlug(current.Spec.Descriptor.Slug)
 	if err != nil {
 		return nil, err
+	}
+	if c.retiredContinuation != "" {
+		path = c.retiredContinuation
 	}
 	r, err := readContinuation(path)
 	if err != nil {
@@ -387,6 +413,7 @@ func (c *Controller) ReadMemberWriterContinuity(ctx context.Context, lead LeadCu
 	proof := WriterContinuity{FirstOwner: first.Owner, FirstInput: input}
 	ready, ref := first, firstRef
 	host := *record.Supervisor
+	fromRevision := readyRevision
 	seenOwners := map[string]bool{first.Owner.InstanceID: true}
 	for _, step := range transfers {
 		r := step.Resume
@@ -411,8 +438,9 @@ func (c *Controller) ReadMemberWriterContinuity(ctx context.Context, lead LeadCu
 					return zero, ErrConflict
 				}
 				proof.Intervals = append(proof.Intervals, WriterInterval{Owner: ready.Owner, Worker: ref,
-					ControlGroup: host.ControlGroup, Binding: prefix, Incoming: proof.Incoming, Outgoing: &cut})
+					ControlGroup: host.ControlGroup, Supervisor: host, FromRevision: fromRevision, Binding: prefix, Incoming: proof.Incoming, Outgoing: &cut})
 				proof.Incoming = &cut
+				fromRevision = prefix.Revision
 				ready, ref = *next.Ready, next.Worker
 				seenOwners[ready.Owner.InstanceID] = true
 				break
@@ -426,7 +454,7 @@ func (c *Controller) ReadMemberWriterContinuity(ctx context.Context, lead LeadCu
 	}
 	proof.Owner = ready.Owner
 	proof.Intervals = append(proof.Intervals, WriterInterval{Owner: ready.Owner, Worker: ref,
-		ControlGroup: host.ControlGroup, Binding: lead.Binding, Incoming: proof.Incoming})
+		ControlGroup: host.ControlGroup, Supervisor: host, FromRevision: fromRevision, Binding: lead.Binding, Incoming: proof.Incoming})
 	if archive != nil {
 		for _, member := range archive.Members {
 			if member.Worker.Worker == ref && member.Worker.Host == host && member.ReadySHA256 == digest(ref, ready) {
@@ -436,4 +464,31 @@ func (c *Controller) ReadMemberWriterContinuity(ctx context.Context, lead LeadCu
 		return zero, ErrHeld
 	}
 	return proof, nil
+}
+
+// FromRemoval proves the original continuation held by one already admitted
+// terminal removal selector. It never consults a later binding at the slug.
+func (c Controller) FromRemoval(ctx context.Context, path string, accepted CreationRef,
+	binding session.BackendBinding, verify TeamBindingRead,
+) (Controller, LeadCustody, error) {
+	root := userstate.WorkspaceDirectory(c.Bindings.Root, "removed", c.Bindings.Workspace)
+	directory := filepath.Dir(path)
+	if ctx.Err() != nil || filepath.Base(path) != "continuation.json" || filepath.Base(directory) != "snajpagent-selectors" ||
+		filepath.Dir(filepath.Dir(directory)) != root || filepath.Clean(path) != path {
+		return Controller{}, LeadCustody{}, ErrConflict
+	}
+	r, err := readContinuation(path)
+	if err != nil || r.Spec.creationRef() != accepted || r.Spec.validate(c.Bindings.Workspace) != nil ||
+		r.Phase != InputProved || r.validate(r.Spec) != nil {
+		return Controller{}, LeadCustody{}, ErrConflict
+	}
+	if verify != nil {
+		if err := r.verifyTeamBinding(ctx, binding, verify); err != nil {
+			return Controller{}, LeadCustody{}, err
+		}
+	} else if !reflect.DeepEqual(binding, readyBinding(r.Spec, *r.Owner)) {
+		return Controller{}, LeadCustody{}, ErrConflict
+	}
+	c.retiredContinuation = path
+	return c, r.custodyWithBinding(binding), ctx.Err()
 }

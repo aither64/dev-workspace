@@ -73,11 +73,14 @@ func handleSnajpagentArchiveContinue(args []string) error {
 func continueSnajpagentShutdown(scope *snajpagentArchiveCommandScope, pair *snajpagentArchivePair) error {
 	options := scope.options
 	record := pair.journal.record
-	if record.Schema == 4 {
+	if record.Cohort != nil {
 		return continueSnajpagentCohortShutdown(scope, pair)
 	}
+	if record.Phase == "sampled" && record.CompletedResume != nil && !archiveCohortFitsTerminalPair(pair) {
+		return errSnajpagentArchive
+	}
 	if options.archivedFrom != "" {
-		if record.Phase != "drained" || scope.recoverDrain(record.Sample) != nil {
+		if record.Phase != "drained" || scope.recoverDrain(record) != nil {
 			return errSnajpagentArchive
 		}
 		return json.NewEncoder(os.Stdout).Encode(record)
@@ -89,12 +92,12 @@ func continueSnajpagentShutdown(scope *snajpagentArchiveCommandScope, pair *snaj
 		}
 	}
 	if record.Phase == "quiescing" {
-		if err := scope.quiesceCommunication(record.Sample); err != nil {
+		if err := scope.quiesceCommunication(record); err != nil {
 			return err
 		}
 	}
 	if record.Phase == "sampled" || record.Phase == "quiescing" || record.Phase == "bound" {
-		sample, err := scope.preflight(nil)
+		sample, err := scope.preflight(&record, false)
 		if err != nil || sample != record.Sample {
 			return errSnajpagentArchive
 		}
@@ -128,9 +131,9 @@ func continueSnajpagentShutdown(scope *snajpagentArchiveCommandScope, pair *snaj
 		return errSnajpagentArchive
 	}
 	if record.Phase == "prepared" {
-		sample, err := scope.preflight(&record.Sample)
+		sample, err := scope.preflight(&record, true)
 		if err != nil {
-			if scope.recoverDrain(record.Sample) != nil {
+			if scope.recoverDrain(record) != nil {
 				return errSnajpagentArchive
 			}
 		} else if !reflect.DeepEqual(sample, record.Sample) {
@@ -142,7 +145,7 @@ func continueSnajpagentShutdown(scope *snajpagentArchiveCommandScope, pair *snaj
 		}
 	}
 	if record.Phase != "drained" || !record.Valid(options.operation, options.workspace, options.slug) ||
-		scope.recoverDrain(record.Sample) != nil || scope.check(scope.ctx) != nil {
+		scope.recoverDrain(record) != nil || scope.check(scope.ctx) != nil {
 		return errSnajpagentArchive
 	}
 	return json.NewEncoder(os.Stdout).Encode(record)
@@ -316,10 +319,11 @@ func handleSnajpagentDelete(args []string, continuation bool) error {
 }
 
 func archiveRecordNext(before, after snajpagentArchiveRecord) bool {
-	if before.Schema == 4 || after.Schema == 4 {
+	if before.Cohort != nil || after.Cohort != nil {
 		return after.AdvancesCohort(before)
 	}
 	if before.Schema != after.Schema || before.OperationID != after.OperationID || before.Sample != after.Sample ||
+		!reflect.DeepEqual(before.CompletedResume, after.CompletedResume) ||
 		before.Request.Owner != after.Request.Owner || before.Request.RequestID != after.Request.RequestID ||
 		before.Request.Watermark != after.Request.Watermark {
 		return false

@@ -18,6 +18,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/stop"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 	"golang.org/x/sys/unix"
 )
@@ -124,6 +125,11 @@ func (inv *retainedInventory) verifyArchivedCommunication(cuts map[agentbackend.
 				return retainedInventoryUnsafe
 			}
 			rev := sample.Target.BindingRevision
+			issuer, hasProof := inv.issuers[id]
+			var chain []sessionlaunch.WriterContinuity
+			if hasProof {
+				chain = append(chain, issuer.proof)
+			}
 			if team, exists := inv.cohorts[id]; exists {
 				rev = 3
 				caller := teamruntime.SnajpagentTeamCaller{Session: ref.Session, Incarnation: ref.Incarnation, Member: "lead",
@@ -131,20 +137,29 @@ func (inv *retainedInventory) verifyArchivedCommunication(cuts map[agentbackend.
 					Identity: backend.Identity{BackendID: string(ref.Backend), ConversationID: ref.NativeID, Directory: sample.Journal.Dotdir,
 						Generation: sample.Owner.InstanceID,
 						ScopeKey:   inputdelivery.Digest([]string{"snajpagent-team-lead", sample.ReceiptID, sample.LeadIncarnation})}}
-				if checkArchiveTeamAttemptCut(inv.ctx, store, team.Roster, caller, team.Record) != nil {
+				var proof *archiveTeamContinuity
+				if hasProof {
+					proof = &issuer
+				}
+				if checkArchiveTeamAttemptCut(inv.ctx, store, team.Roster, caller, team.Record, proof) != nil {
 					return retainedInventoryUnsafe
 				}
 			} else if present, err := store.HasMemberAttempts(inv.ctx, ref.Session); err != nil || present {
 				return retainedInventoryUnsafe
 			}
-			if err := checkArchivedComposerCut(inv.ctx, store, sample); err != nil {
+			if err := checkArchivedComposerCut(inv.ctx, store, sample, chain...); err != nil {
 				return retainedInventoryUnsafe
 			}
 			custody := sessionlaunch.LeadCustody{
 				Owner: sample.Owner, Binding: session.BackendBinding{Revision: rev},
 				Input: sessionview.Receipt{RequestID: sample.InitialRequestID},
 			}
-			plan, err := readArchiveCommunication(inv.ctx, store, cut, ref, custody, sample.Target.BindingRevision)
+			proof := SnajpagentReceiptAdmission{ExpectedReceiptID: sample.ReceiptID, ExpectedReceiptSHA256: sample.ReceiptSHA256}
+			seq, err := readSnajpagentArchiveDirectCut(inv.ctx, store, ref, custody, proof, stop.Settled{}, chain...)
+			if err != nil || seq > sample.Journal.Sequence {
+				return retainedInventoryUnsafe
+			}
+			plan, err := readArchiveCommunication(inv.ctx, store, cut, ref, custody, sample.Target.BindingRevision, chain...)
 			if err != nil || !plan.settledAt(sample.Journal.Sequence) {
 				return retainedInventoryUnsafe
 			}
