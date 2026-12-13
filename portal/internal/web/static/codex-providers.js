@@ -358,7 +358,7 @@ export function createWorkerProviderSettings({onChange, randomUUID = () => crypt
       return active(ticket, client) ? available : null;
     },
     async change(selection, settings = {}) {
-      const ticket = generation, client = selectedClient, key = scope;
+      const client = selectedClient, key = scope;
       if (!current || !client) throw new Error("Reload the worker settings before switching provider.");
       const intent = {expectedRevision: current.revision,
         ...(selection ? {providerId:selection} : {inherit:true}), ...settings};
@@ -369,19 +369,24 @@ export function createWorkerProviderSettings({onChange, randomUUID = () => crypt
       } else {
         attempt = {operationId:randomUUID(), ...intent}; attempts.set(key, attempt);
       }
-      error = ""; changed();
+      // Retire any older status read on retry. The details refresh must not
+      // look up this ID until the host has had a chance to save the request.
+      const ticket = ++generation;
+      loading = true; operation = null; error = ""; changed();
       try {
         const value = await client.changeWorkerProvider(attempt);
         if (!active(ticket, client)) return null;
         operation = value;
         if (value.state === "completed" && value.applied) current = value.applied;
         if (["completed", "failed", "cancelled"].includes(value.state)) attempts.delete(key);
-        changed(); return value;
+        return value;
       } catch (failure) {
         if (!active(ticket, client)) return null;
         // These explicit pre-admission rejections prove that no intent was saved.
         if (["stale_revision", "invalid_target", "operation_conflict"].includes(failure.code)) attempts.delete(key);
-        error = failure.message; changed(); throw failure;
+        error = failure.message; throw failure;
+      } finally {
+        if (active(ticket, client)) {loading = false; changed();}
       }
     },
     async refresh() {

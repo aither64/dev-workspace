@@ -31,23 +31,74 @@ test("worker settings retire late reads/models for a different dialog worker", a
   }
 });
 
+test("worker refresh waits for submission before reading the operation ID", async () => {
+  const {createWorkerProviderSettings,workerProviderOperationText} = await import(moduleURL);
+  for (const lostReply of [false,true]) {
+    const reads = [], sent = [];
+    let settle, accepted = false;
+    const control = createWorkerProviderSettings({onChange(){}, randomUUID:()=>"stable-id"});
+    const client = {workerProvider:async()=>workerSelection("openai"),
+      changeWorkerProvider:request=>new Promise((resolve,reject)=>{
+        sent.push(request);
+        settle = () => {
+          accepted = true;
+          if (lostReply) reject(Error("lost reply"));
+          else resolve({operationId:request.operationId,state:"waiting",requested:request});
+        };
+      }),
+      workerProviderOperation:async operationId=>{
+        reads.push(operationId);
+        if (!accepted) throw Error("worker provider operation is unavailable");
+        return {operationId,state:"completed",applied:workerSelection("pool","applied")};
+      }};
+    await control.open(client,"member");
+    const submit = control.change("pool");
+    await control.refresh();
+    assert.deepEqual(reads,[]);
+    assert.equal(control.state().error,"");
+    settle();
+    if (lostReply) await assert.rejects(submit,/lost reply/);
+    else {
+      await submit;
+      assert.equal(control.state().error,"");
+      assert.match(workerProviderOperationText(control.state().operation),/Waiting/);
+    }
+    assert(control.state().pending);
+    assert.equal(control.state().current.providerId,"openai");
+    await control.refresh();
+    await control.refresh();
+    assert.deepEqual(reads,["stable-id"]);
+    assert.equal(sent.length,1);
+    assert.equal(control.state().error,"");
+    assert.equal(control.state().current.providerId,"pool");
+    assert.equal(control.state().pending,false);
+  }
+});
+
 test("worker switch keeps confirmed selection and exact ID after uncertain acceptance", async () => {
   const {createWorkerProviderSettings} = await import(moduleURL);
-  const sent = [], original = workerSelection(); let completed = false;
+  const sent = [], original = workerSelection(); let rejectRead;
   const client = {workerProvider:async()=>original,
     changeWorkerProvider:async request => {sent.push(request); if(sent.length===1) throw Error("lost reply");
       return {operationId:request.operationId,state:"waiting",requested:request};},
-    workerProviderOperation:async operationId => ({operationId,state:completed?"completed":"waiting",
-      requested:sent[0],...(completed?{applied:{...workerSelection("openai","applied"),inherited:false}}:{})})};
+    workerProviderOperation:async operationId => {
+      if (sent.length === 1) return new Promise((_,reject)=>{rejectRead=reject;});
+      return {operationId,state:"completed",requested:sent[0],applied:{...workerSelection("openai","applied"),inherited:false}};
+    }};
   const control = createWorkerProviderSettings({onChange(){},randomUUID:()=>"stable-id"});
   await control.open(client,"member");
   await assert.rejects(control.change("openai"),/lost reply/);
   assert(control.state().pending); assert.equal(control.state().current.providerId,"pool");
+  const oldRead = control.refresh();
   await control.change("openai"); assert.deepEqual(sent[0],sent[1]);
+  rejectRead(Error("missing receipt"));
+  await oldRead;
+  assert.equal(control.state().error,"");
+  assert.equal(control.state().operation.state,"waiting");
   assert.deepEqual(sent[0],{operationId:"stable-id",expectedRevision:"revision-one",providerId:"openai"});
   assert.equal(control.state().current.reasoningEffort,"xhigh");
   await assert.rejects(control.change("pool"),/previous provider request/);
-  completed=true; await control.refresh();
+  await control.refresh();
   assert.equal(control.state().current.providerId,"openai"); assert.equal(control.state().pending,false);
 });
 
