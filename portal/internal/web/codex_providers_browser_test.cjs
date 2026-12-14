@@ -256,6 +256,89 @@ test("the shipped settings popup submits provider and model drafts independently
   });
 });
 
+test("protected Settings opens the provider once for the current dialog", async t => {
+  const helpers = await import(moduleURL);
+  const source = readFileSync(__dirname + "/static/app.js", "utf8");
+  const start = source.indexOf("  function mountProtectedSettings(");
+  const end = source.indexOf("  const bindTeamForms = ", start);
+  const moduleImport = 'import("/static/codex-providers.js?v=14")';
+  const block = source.slice(start, end);
+  assert(block.includes(moduleImport));
+
+  for (const scenario of ["warm", "reopen while loading", "scope withdrawn", "read only"]) await t.test(scenario, async () => {
+    const element = () => ({
+      listeners: new Map(),
+      addEventListener(type, listener) {
+        const listeners = this.listeners.get(type) || [];
+        listeners.push(listener);
+        this.listeners.set(type, listeners);
+      },
+      async emit(type) {
+        for (const listener of this.listeners.get(type) || []) {
+          listener();
+          // A trusted event may run microtasks between its listeners.
+          await tick();
+        }
+      },
+      replaceChildren() {},
+      append() {},
+    });
+    const nodes = new Map([
+      "settings-open", "settings-dialog", "settings-provider", "settings-close", "settings-save",
+      "settings-check", "settings-status", "provider", "model", "effort", "provider-observations",
+    ].map(name => [`codex-${name}`, element()]));
+    const node = name => nodes.get(`codex-${name}`);
+    const dialog = node("settings-dialog");
+    const writable = scenario !== "read only";
+    dialog.dataset = {providerSettings: "exact-worker", providerWrite: String(writable)};
+    if (!writable) nodes.delete("codex-settings-save");
+    dialog.showModal = () => { dialog.open = true; };
+    dialog.close = () => { dialog.open = false; return dialog.emit("close"); };
+    const setup = Promise.withResolvers();
+    const make = vm.runInNewContext(block.replace(moduleImport, "loadProviderSettings()") + "\nmountProtectedSettings", {
+      loadProviderSettings: () => setup.promise,
+    });
+    let current = true, reads = 0, modelReads = 0;
+    make({
+      page: {getElementById: id => nodes.get(id), createElement: element},
+      browser: {}, current: () => current, slug: "example", scope: "exact-scope",
+      assets: {
+        createConversationClient: () => ({
+          workerProvider: async () => {
+            assert(dialog.open && current);
+            reads++;
+            return {...workerSelection(), inherited: false, defaultProviderId: ""};
+          },
+          workerProviderModels: async () => { modelReads++; return []; },
+        }),
+        createDurableAttemptStore: () => ({load: () => []}),
+      },
+    });
+
+    if (scenario === "warm" || !writable) {
+      setup.resolve(helpers);
+      await tick();
+    }
+    await node("settings-open").emit("click");
+    assert(dialog.open);
+    if (scenario === "reopen while loading") {
+      await dialog.close();
+      await node("settings-open").emit("click");
+    }
+    if (scenario === "scope withdrawn") current = false;
+    setup.resolve(helpers);
+    await tick();
+    const expected = scenario === "scope withdrawn" ? 0 : 1;
+    assert.equal(reads, expected);
+    assert.equal(modelReads, writable ? expected : 0);
+    if (!writable) assert(node("provider").disabled);
+    if (expected) assert.equal(node("settings-status").textContent, "");
+    await node("settings-open").emit("click");
+    await tick();
+    assert.equal(reads, expected, "an already open dialog must not read again");
+  });
+});
+
 function creationSelectionHelpers() {
   const source=readFileSync(__dirname+"/static/app.js","utf8");
   const anchors=["  const isPiCreation = ","  const selectedCreationOption = ","  const textOnlyCreation = ",

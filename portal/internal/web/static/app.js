@@ -2384,7 +2384,7 @@
       headers.set("X-Workspace-Conversation-Scope", scope);
       return {...init, headers, mode: "same-origin", credentials: "same-origin", redirect: "error", cache: "no-store"};
     };
-    let policy = null, worker = null, catalogRead = 0;
+    let policy = null, worker = null, providerSetup = null, catalogRead = 0, openGeneration = 0;
     const updatePolicy = () => {
       if (active() && automationPanel && !automationPanel.hidden) void policy?.refresh();
     };
@@ -2419,7 +2419,7 @@
       const effort = page.getElementById("codex-effort");
       const save = page.getElementById("codex-settings-save");
       const check = page.getElementById("codex-settings-check");
-      const status = page.getElementById("codex-provider-status");
+      const status = page.getElementById("codex-settings-status");
       const observations = page.getElementById("codex-provider-observations");
       const writable = dialog.dataset.providerWrite === "true";
       let state = {}, catalog = [], draft = null;
@@ -2499,7 +2499,7 @@
       }});
       let storage;
       try {storage = browser.sessionStorage;} catch (_) {}
-      const setup = import("/static/codex-providers.js?v=14").then(({createExplicitWorkerProviderSettings}) => {
+      providerSetup = import("/static/codex-providers.js?v=14").then(({createExplicitWorkerProviderSettings}) => {
         worker = createExplicitWorkerProviderSettings({client: providerClient, currentScope: active,
           createAttemptStore: codec => assets.createDurableAttemptStore({...codec, storage,
             key: `workspace-portal.worker-provider.${dialog.dataset.providerSettings}`}),
@@ -2512,10 +2512,6 @@
               void readTargetModels();
             } else render();
           }});
-      });
-      page.getElementById("codex-settings-open")?.addEventListener("click", async () => {
-        await setup;
-        if (active()) void worker.open();
       });
       provider.addEventListener("change", () => {
         draft = {providerId: provider.value, model: "", reasoningEffort: ""}; void readTargetModels();
@@ -2538,13 +2534,18 @@
       });
     }
     const suspend = () => {
+      ++openGeneration;
       ++catalogRead;
       worker?.close(); policy?.suspend();
     };
-    page.getElementById("codex-settings-open")?.addEventListener("click", () => {
+    page.getElementById("codex-settings-open")?.addEventListener("click", async () => {
       if (!current() || dialog.open) return;
+      const opening = ++openGeneration;
       dialog.showModal();
       updatePolicy();
+      if (!providerSetup) return;
+      await providerSetup;
+      if (opening === openGeneration && active()) void worker.open();
     });
     page.getElementById("codex-settings-close")?.addEventListener("click", () => dialog.close());
     dialog.addEventListener("close", suspend);
