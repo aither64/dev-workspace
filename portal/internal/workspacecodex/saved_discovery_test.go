@@ -275,3 +275,44 @@ func TestSavedHeaderReaderBoundsPrefixRatherThanTurnBody(t *testing.T) {
 type zeroBody struct{}
 
 func (zeroBody) Read(data []byte) (int, error) { clear(data); return len(data), nil }
+
+func TestSavedScopeRecheckAllocationBudget(t *testing.T) {
+	for _, count := range []int{1, 32} {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			home := t.TempDir()
+			client := &Client{CodexHome: home}
+			dir := filepath.Join(home, "sessions")
+			if err := os.Mkdir(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			for i := range count {
+				id := fmt.Sprintf("aaaaaaaa-aaaa-4aaa-8aaa-%012d", i)
+				path := filepath.Join(dir, "rollout-2026-10-05T10-00-00-"+id+".jsonl")
+				header := `{"type":"session_meta","payload":{"id":"` + id + `","cwd":"/unrelated"}}` + "\n"
+				if err := os.WriteFile(path, []byte(header), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx := context.Background()
+			var proof *savedScopes
+			scan := testing.AllocsPerRun(3, func() {
+				var err error
+				proof, err = client.savedConversationScopes(ctx, "/target")
+				if err != nil || len(proof.files) != count {
+					t.Fatalf("incomplete scope proof: %v", err)
+				}
+			})
+			recheck := testing.AllocsPerRun(3, func() {
+				if err := proof.recheck(ctx, client); err != nil {
+					t.Fatal(err)
+				}
+			})
+			// Reading and comparing the prefixes must stay substantially
+			// cheaper than decoding all the JSON records again.
+			t.Logf("scan %.0f, recheck %.0f allocations", scan, recheck)
+			if recheck > scan*0.6 {
+				t.Fatalf("recheck used %.0f allocations for a %.0f allocation scan", recheck, scan)
+			}
+		})
+	}
+}

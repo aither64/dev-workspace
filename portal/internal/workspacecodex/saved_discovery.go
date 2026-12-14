@@ -1,8 +1,8 @@
 package workspacecodex
 
 import (
-	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -105,9 +105,9 @@ func (c *Client) absenceProjects(ctx context.Context) ([]string, error) {
 }
 
 type savedScopeFile struct {
-	info     os.FileInfo
-	prefix   []byte
-	metadata *codex.ThreadMetadata // exact public fallback, only when the header cannot prove scope
+	info       os.FileInfo
+	prefixHash [sha256.Size]byte
+	metadata   *codex.ThreadMetadata // exact public fallback, only when the header cannot prove scope
 }
 type savedScopeDirectory struct {
 	info  os.FileInfo
@@ -179,11 +179,15 @@ func (c *Client) savedConversationScopes(ctx context.Context, cwd string) (*save
 					return err
 				}
 			} else {
-				header, prefix, err := savedHeader(path, info)
-				file.prefix = prefix
+				prefix, err := savedPrefix(path, info)
+				if err != nil {
+					return err
+				}
+				file.prefixHash = sha256.Sum256(prefix)
 				if len(prefix) > archiveHeaderLimit {
 					return errors.New("saved first metadata record exceeds its bound")
 				}
+				header, err := decodeArchiveHeader(prefix)
 				if err == nil && header.ID != match[1] {
 					return errors.New("saved header contradicts its filename identity")
 				}
@@ -221,18 +225,18 @@ func sameSavedSpelling(path, metadataPath string) bool {
 	return canonicalArchivePath(metadataPath) && strings.TrimSuffix(path, ".zst") == strings.TrimSuffix(metadataPath, ".zst")
 }
 
-func savedHeader(path string, before os.FileInfo) (archiveHeader, []byte, error) {
+func savedPrefix(path string, before os.FileInfo) ([]byte, error) {
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
-		return archiveHeader{}, nil, err
+		return nil, err
 	}
 	file := os.NewFile(uintptr(fd), path)
 	defer file.Close()
 	opened, err := file.Stat()
 	if err != nil || !os.SameFile(before, opened) || !opened.Mode().IsRegular() {
-		return archiveHeader{}, nil, errors.New("saved rollout changed while opening")
+		return nil, errors.New("saved rollout changed while opening")
 	}
-	return readArchiveHeaderRecord(file)
+	return readArchivePrefix(file)
 }
 
 func (proof *savedScopes) recheck(ctx context.Context, c *Client) error {
@@ -276,8 +280,10 @@ func (proof *savedScopes) recheck(ctx context.Context, c *Client) error {
 			return unknown()
 		}
 		if !strings.HasSuffix(path, ".zst") {
-			_, prefix, _ := savedHeader(path, info)
-			if !bytes.Equal(prefix, file.prefix) {
+			// Re-read the same bounded bytes. A second JSON decode cannot
+			// strengthen the identity proved by the first pass.
+			prefix, err := savedPrefix(path, info)
+			if err != nil || sha256.Sum256(prefix) != file.prefixHash {
 				return unknown()
 			}
 		}
