@@ -156,6 +156,7 @@ class WorkspaceHostTest < Minitest::Test
       refute_nil(disable)
       assert_includes(disable, 'workspace-portal@example-workspace.service')
       assert_includes(disable, 'workspace-codex@example-workspace.service')
+      assert_includes(disable, 'workspace-saved-scope@example-workspace.service')
       assert_includes(disable, 'workspace-tmux@example-workspace.service')
       refute(File.exist?(File.join(runtime, 'example-workspace')))
 

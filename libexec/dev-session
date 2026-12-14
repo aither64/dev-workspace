@@ -2719,8 +2719,8 @@ module DevSession
                preflight_id == @lifecycle_access[:monitor_archive_operation_id]
               preflight_id = nil
             end
-            # Fresh explicit operations obtain their full conversation proof
-            # after the capture journal exists, before any checkout removal.
+            # Fresh explicit readiness already checked the target. Recheck
+            # after publishing the journal, before any checkout removal.
             unless mode == 'archived' && !prepared
               ensure_archive_conversations_ready!(slug, expected_operation_id: preflight_id,
                                                   archive_mode: preflight_id ? mode : nil)
@@ -2852,9 +2852,9 @@ module DevSession
               sync_team_lifecycle!(slug, 'require-archived')
               ensure_archive_conversations_ready!(slug, expected_operation_id: journal.fetch('operation_id'), archive_mode: mode)
               retire_portal_thread!(slug, force: mode == 'archived')
-            else
-              # Negative proof owns this threadless operation. Do not use the
-              # generic retirement fallback to discover and adopt a late root.
+            elsif mode != 'archived'
+              # Preserve the historical completion and abandonment checks.
+              # Explicit threadless retirement has no intervening native action.
               ensure_archive_conversations_ready!(slug, expected_operation_id: journal.fetch('operation_id'), archive_mode: mode)
             end
             recovery_state!(slug, journal.fetch('retained_thread_id'), 'archive') if journal['retained_thread_id']
@@ -11340,6 +11340,21 @@ module DevSession
       @command_runner.capture(command)
     end
 
+    def require_threadless_conversation_absence!(slug, directory, operation_id:, archive_mode:, threadless_check: false)
+      identity = auto_archive_tracking_identity(slug, directory, nil)
+      observation = auto_archive_session_observation(slug, identity, operation_id:, archive_mode:, threadless_check:)
+      return if observation['activityKnown'] && observation['idle'] && observation['subjects'].empty?
+
+      code = observation.dig('diagnostics', 0, 'code') || 'unexpected_subject'
+      if code == 'saved_reader_unavailable'
+        raise WorkspaceAutoArchive::ObservationFailure.new(code, 'The saved conversation reader is unavailable. Retry once it has restarted.')
+      end
+      if code == 'saved_inventory_changed'
+        raise Error, "The list of saved conversations kept changing. Retry the archive of #{slug} when other sessions finish archiving (#{code})."
+      end
+      raise Error, "Cannot verify that #{slug} has no conversations (#{code}). Resolve the conflict and retry the archive."
+    end
+
     def ensure_archive_conversations_ready!(slug, expected_operation_id: nil, archive_mode: nil, monitor_local_checked: false)
       if pi_lifecycle_selected?(slug)
         journal = load_archive_journal(slug, operation_id: expected_operation_id)
@@ -11363,16 +11378,7 @@ module DevSession
         elsif @tmux.session(slug) || @selected_authority
           raise Error, "live runtime contradicts threadless archive: #{slug}"
         end
-        directory = File.dirname(tracking)
-        identity = auto_archive_tracking_identity(slug, directory, nil)
-        observation = auto_archive_session_observation(slug, identity, operation_id: expected_operation_id, archive_mode:)
-        unless observation['activityKnown'] && observation['idle'] && observation['subjects'].empty?
-          code = observation.dig('diagnostics', 0, 'code') || 'unexpected_subject'
-          if code == 'saved_inventory_changed'
-            raise Error, "The list of saved conversations kept changing. Retry the archive of #{slug} when other sessions finish archiving (#{code})."
-          end
-          raise Error, "Cannot verify that #{slug} has no conversations (#{code}). Resolve the conflict and retry the archive."
-        end
+        require_threadless_conversation_absence!(slug, File.dirname(tracking), operation_id: expected_operation_id, archive_mode:)
         return
       end
       require_ordinary_manifest_ready!(slug, manifest)

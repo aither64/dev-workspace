@@ -28,6 +28,8 @@ func sessionCommand(args []string) error {
 	stateRoot := flags.String("user-state-root", "", "selected private user state root")
 	authorityDir := flags.String("authority-dir", "", "selected runtime authority directory")
 	codexHome := flags.String("codex-home", "", "selected Codex home")
+	readiness := flags.Bool("threadless-archive-check", false, "check an owned shell before cleanup")
+	shared := flags.Bool("saved-scope", false, "use the selected saved scope reader")
 	expectedID := flags.String("expected-operation-id", "", "validated executing archive operation")
 	expectedMode := flags.String("expected-archive-mode", "", "validated executing archive mode")
 	expectedStart := flags.String("expected-start-tmux-identity", "", "validated child start journal identity")
@@ -65,6 +67,9 @@ func sessionCommand(args []string) error {
 	summary, err := session.Find(*workspace, *slug)
 	if err != nil {
 		return err
+	}
+	if *readiness && (recovery || summary.Archived || summary.Codex.ThreadID != "" || *expectedMode != "" && *expectedMode != "archived" || *expectedStart != "" || *expectedRevive != "") {
+		return errors.New("threadless archive check requires active tracking without a retained root")
 	}
 	if summary.Archived && *expectedID == "" {
 		return errors.New("semantic inactivity observation requires active tracking")
@@ -123,7 +128,7 @@ func sessionCommand(args []string) error {
 				return err
 			}
 			requireRuntime := session.RequireNoRuntime
-			if *expectedMode == "archived" {
+			if *expectedMode == "archived" || *readiness {
 				requireRuntime = session.RequireThreadlessArchiveRuntime
 			}
 			runtimeCtx, cancel := context.WithTimeout(ctx, time.Minute)
@@ -140,14 +145,22 @@ func sessionCommand(args []string) error {
 		for attempt := 1; ; attempt++ {
 			if err := check(); err != nil {
 				result.Unknown("absence_unverified", "Threadless tracking or operation absence cannot be verified.")
-			} else if err := workspacecodex.RequireThreadlessConversations(ctx, client, cwd); err != nil {
+			} else if err := client.CheckThreadlessScope(ctx, cwd, *shared); err != nil {
 				code := "absence_unverified"
 				var failure *workspacecodex.ObservationError
 				if errors.As(err, &failure) {
 					code = failure.Code
 				}
-				if *expectedMode == "archived" && code == "saved_inventory_changed" && attempt < 3 {
-					continue
+				if *expectedMode == "archived" && attempt < 4 {
+					if code == "saved_inventory_changed" && attempt < 3 {
+						continue
+					}
+					// Browser preparation owns its cancelable wait outside
+					// admission. The executor retries only this observation.
+					if code == "saved_reader_unavailable" && !*readiness {
+						time.Sleep(time.Second << (attempt - 1))
+						continue
+					}
 				}
 				result.Unknown(code, "Threadless conversation or submission absence cannot be verified.")
 			} else if err := check(); err != nil {

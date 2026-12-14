@@ -29,6 +29,8 @@ module DevSession
         before = count
         begin
           block.call
+        rescue WorkspaceAutoArchive::ObservationFailure => e
+          add.call(e.code, e.message)
         rescue Error, WorkspaceCoordination::Error, WorkspaceCleanupPermissions::Error, WorkspaceSessionServices::Error, SystemCallError => e
           add.call(code, e.message)
         end
@@ -66,7 +68,7 @@ module DevSession
           validate_authority_session!(slug, selected, require_creation_identity: true)
         end
         manifest = load_portal_manifest(portal_file(slug), required: true)
-        if archive_preparation_input && (!manifest.dig('codex', 'thread_id') || [4, 5].include?(manifest['schema']))
+        if archive_preparation_input && [4, 5].include?(manifest['schema'])
           raise Error, 'archive preparation requires its original Codex root'
         end
         if [4, 5].include?(manifest['schema'])
@@ -78,6 +80,19 @@ module DevSession
         else
           require_threadless_archive_tracking!(slug, manifest, explicit: true)
           require_threadless_archive_runtime!(slug)
+          # Only the synchronous portal check or the already admitted executor
+          # can name an accepted request. A standalone check gets no exemption.
+          operation_id = @lifecycle_access&.dig(:receipt, 'options', 'journalId')
+          if archive_preparation_input
+            expected = WorkspaceCoordination.parse(archive_preparation_input, limit: 64 * 1024)
+            unless expected['originalRoot'] == '' && !expected.key?('codex_targets') &&
+                   expected['workspace'] == workspace && expected['slug'] == slug
+              raise Error, 'archive preparation does not match threadless tracking'
+            end
+            operation_id = expected.fetch('journalId')
+          end
+          require_threadless_conversation_absence!(slug, work_dir(slug), operation_id:,
+                                                   archive_mode: operation_id ? 'archived' : nil, threadless_check: true)
         end
       end
       check.call('filesystem') do

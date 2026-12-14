@@ -1198,8 +1198,9 @@ team, creation and conflicting operation state, directory submission binding,
 and saved active/archived or loaded conversations at its exact original work CWD.
 Loaded-only threads count even before their first turn or persisted history;
 unreadable discovery is unknown. Missing `portal.yml` alone proves no absence.
-Automatic archival repeats this proof and never adopts a conversation during
-retirement. Archived members retain the bounded unloaded proof described in
+The [saved conversation reader](session-archive-recovery.md#threadless-conversation-absence)
+checks changed files across sessions. Automatic archival repeats the proof
+for the original directory and never adopts a conversation during retirement. Archived members retain the bounded unloaded proof described in
 [archive recovery](session-archive-recovery.md#retained-conversations-and-selected-executor-recovery).
 
 The first scan after enabling starts a fresh period for existing sessions.

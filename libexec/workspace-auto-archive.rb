@@ -695,7 +695,7 @@ module WorkspaceAutoArchive
         'blockers' => diagnostics.map { |entry| entry.fetch('message') } }
     end
 
-    def auto_archive_session_observation(slug, identity, operation_id: nil, archive_mode: nil, start_tmux_identity: nil, revive_operation_id: nil)
+    def auto_archive_session_observation(slug, identity, threadless_check: false, operation_id: nil, archive_mode: nil, start_tmux_identity: nil, revive_operation_id: nil)
       unless (!operation_id && !archive_mode) ||
              (operation_id.is_a?(String) && operation_id.match?(/\A[0-9a-f]{64}\z/) && %w[complete abandoned archived].include?(archive_mode))
         raise ObservationFailure.new('operation_invalid', 'Archive observation needs its exact operation and mode together.')
@@ -710,6 +710,8 @@ module WorkspaceAutoArchive
       command = [*@portal_command, 'session', 'observe', '--workspace', workspace, '--session-slug', slug,
                  '--socket', @codex_socket, '--user-state-root', @workspace_state_root,
                  '--authority-dir', @authority_dir, '--codex-home', @env['DEV_WORKSPACE_CODEX_HOME']]
+      command << '--saved-scope' if @env['DEV_WORKSPACE_SAVED_SCOPE'] == '1'
+      command << '--threadless-archive-check' if threadless_check
       command += ['--expected-operation-id', operation_id, '--expected-archive-mode', archive_mode] if operation_id
       command += ['--expected-start-tmux-identity', start_tmux_identity] if start_tmux_identity
       command += ['--expected-revive-operation-id', revive_operation_id] if revive_operation_id

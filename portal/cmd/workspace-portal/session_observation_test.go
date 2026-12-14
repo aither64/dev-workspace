@@ -17,7 +17,7 @@ import (
 
 func TestExplicitThreadlessArchiveUsesRealObserverAndPreparedReceipt(t *testing.T) {
 	for _, scenario := range []string{
-		"terminal", "absent", "automatic", "native identity", "pane identity", "changed terminal", "unaccepted context", "conversation",
+		"terminal", "absent", "automatic", "readiness", "readiness with sidecar", "native identity", "pane identity", "changed terminal", "unaccepted context", "conversation",
 		"other archive", "same directory import", "continuous changes", "changed receipt", "automatic change",
 	} {
 		t.Run(scenario, func(t *testing.T) {
@@ -67,7 +67,7 @@ func TestExplicitThreadlessArchiveUsesRealObserverAndPreparedReceipt(t *testing.
 				}
 				t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
 			}
-			if scenario != "unaccepted context" {
+			if scenario != "unaccepted context" && scenario != "readiness" {
 				locks := filepath.Join(workspace, "worktrees", ".locks")
 				if err := os.MkdirAll(locks, 0700); err != nil {
 					t.Fatal(err)
@@ -150,7 +150,13 @@ func TestExplicitThreadlessArchiveUsesRealObserverAndPreparedReceipt(t *testing.
 			previous := os.Stdout
 			os.Stdout = writer
 			defer func() { os.Stdout = previous }()
-			err = sessionCommand([]string{"observe", "--workspace", workspace, "--session-slug", "example", "--socket", socket, "--user-state-root", stateRoot, "--authority-dir", authorityDir, "--codex-home", home, "--expected-operation-id", strings.Repeat("a", 64), "--expected-archive-mode", mode})
+			args := []string{"observe", "--workspace", workspace, "--session-slug", "example", "--socket", socket, "--user-state-root", stateRoot, "--authority-dir", authorityDir, "--codex-home", home}
+			if strings.HasPrefix(scenario, "readiness") {
+				args = append(args, "--threadless-archive-check")
+			} else {
+				args = append(args, "--expected-operation-id", strings.Repeat("a", 64), "--expected-archive-mode", mode)
+			}
+			err = sessionCommand(args)
 			writer.Close()
 			os.Stdout = previous
 			data, _ := io.ReadAll(reader)
@@ -162,7 +168,7 @@ func TestExplicitThreadlessArchiveUsesRealObserverAndPreparedReceipt(t *testing.
 			if err := json.Unmarshal(data, &result); err != nil {
 				t.Fatal(err)
 			}
-			allowed := scenario == "terminal" || scenario == "absent" || scenario == "other archive"
+			allowed := scenario == "readiness" || scenario == "terminal" || scenario == "absent" || scenario == "other archive"
 			if got := int(lists.Load()); wantReads > 0 && got != wantReads {
 				t.Fatalf("got %d index reads, want %d, observation=%s", got, wantReads, data)
 			}

@@ -181,12 +181,13 @@ batch. It preserves partial retirement on timeout; retry the original archive
 to reconcile uncertain outcomes and continue the remaining retirement.
 
 A threadless session can retain its verified shell until tracking is saved.
-The capture journal exists before the full conversation absence check, so fresh
-CLI attempts and browser attempts use the same accepted operation proof. If the
-first check fails, the worktrees remain intact. Archive checks again after it
-removes the worktrees and saves tracking. If that check fails, retry the same
-archive to finish retirement from the saved journal. Closing the terminal that
-started the archive does not interrupt completion.
+Archive preparation checks for conversations before stopping registered
+services. The executor verifies the session again under the lifecycle locks
+and checks its journal before removing worktrees. If preparation fails, the
+worktrees remain intact. Archive checks the original work directory again
+after removing worktrees and saving tracking. If that check fails, retry the
+same archive to finish retirement from the saved journal. Closing the terminal
+that started the archive does not interrupt completion.
 
 Git-registered checkouts beneath the exact session group belong to canonical bare
 repositories or the shared workspace repository. Explicit archival pins their
@@ -771,33 +772,54 @@ selectors propagate an unavailable native database instead of accepting an empty
 index response. Every query includes active or archived state and all supported
 source kinds and providers.
 
-Saved rollouts may be imported without an index entry. The reader checks their
-first `session_meta` record within 1 MiB, with strict identity and duplicate-key
-validation, then rechecks file identities, prefixes and directory entries.
-It does not read turn bodies; append-only body updates do not change the scope.
-A same-directory import blocks readiness. A positively identified different
-CWD is harmless. Compressed-only files or unusable headers need exact public
-metadata bound to that saved path; unavailable or contradictory scope refuses.
-The native plain sibling takes precedence when both representations exist.
+A copied rollout can be missing from the native index. The workspace user
+service `workspace-saved-scope@NAME.service` watches both `sessions` and
+`archived_sessions` in the selected Codex home. It reads the first
+`session_meta` record of each file at startup, with a 1 MiB limit, strict
+identity checks and duplicate-key validation. It keeps directory membership
+in memory and discards the record. The portal can restart independently.
 
-Another session can move a saved conversation while the reader checks these
-directories. If the file list changes, an explicit archive repeats the full
-check up to twice. Each attempt verifies the same archive request and reads
-the current evidence again. Native requests have time limits independent of
-the local file scan. All fallback metadata reads in an attempt share one
-minute across both passes. Automatic observations still use one time limit
-for the whole check.
+The CLI, portal and automatic worker ask this service about the original
+`work/<slug>` directory before and after native checks. The reader processes
+pending file changes before it answers. A move between the two trees for a
+different session leaves this check valid. A conversation that uses this
+directory blocks archival, even if it has no turns. Directory matches never
+authorize the executor to adopt or stop a conversation.
 
-If you see `saved_inventory_changed`, wait for other archives to finish and
-choose **Retry archive** or repeat the original CLI command. If the reader
-finds a conversation for this directory, check who owns it before retrying.
-Keep the journal and saved conversations intact.
+The plain file takes precedence over a compressed sibling. Compressed-only
+files and incomplete headers require fresh public metadata for the exact
+saved path. Both passes share one minute for these requests. A conflict,
+inconsistent metadata or an unreadable file blocks the check. Automatic
+observation retains its deadline for the entire check.
 
-This is fresh sampled proof, not a writer exclusion or a saved inventory cache.
-Restore or replace a Codex home only through the existing stopped-writer and
-selected-home procedure, then obtain new proof. The reader never imports,
-resumes, repairs or adopts a conversation. Normal session/package locks and
-external writer exclusions retain their existing responsibilities.
+### Recover the saved conversation reader
+
+A lost watch, queue overflow or replaced home invalidates the reader.
+The service restarts and rebuilds its view. An interrupted observation
+cannot continue on a different reader. Preparation waits briefly for the
+reader and can be canceled. Once cleanup starts, the executor retries only
+the read. If the reader stays unavailable, check the service as the
+workspace user. Substitute the registered workspace name for `NAME`.
+
+```sh
+systemctl --user status workspace-saved-scope@NAME.service
+journalctl --user -u workspace-saved-scope@NAME.service -n 40
+```
+
+Check access to the selected home and the user's inotify limits. For
+`saved_inventory_changed`, let the files settle. For a conflict, verify
+who owns the conversation. Keep the journal and saved conversations intact.
+Choose **Retry archive** or repeat the original CLI command.
+
+Use a local Linux filesystem that reports file changes through inotify.
+The reader samples changes between checks. It cannot cover writes through
+memory mappings or changes made remotely on another host. Keep external
+writers stopped during home replacement or restore. Preserve the
+[workspace's private native state](workspace-portal.md#user-profile-state)
+and restart the reader before allowing archives. The service uses
+a private socket tied to the installed package and workspace. Package
+activation restarts it. Older packages use their own full scan and need no
+data conversion. An unavailable installed reader blocks archival.
 
 ## Old automatic observation conversion
 

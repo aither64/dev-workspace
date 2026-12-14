@@ -262,9 +262,10 @@ func (s *Server) runArchivePreparationCheck(ctx context.Context, op lifecycleOpe
 	if _, err = validateLifecycleTarget(summary, p.TargetID, "archive"); err != nil {
 		return "", "", err
 	}
-	// Threadless and Pi preparation have no Codex identity helper. Preserve
-	// their ordinary archive-check path rather than inventing a Codex owner.
-	if summary.Codex.ThreadID == "" {
+	// Only normalized tracking can prove an empty conversation scope. Other
+	// backends keep their own readiness check and receive no Codex context.
+	threadless := session.RequireNormalizedThreadless(summary) == nil
+	if summary.Codex.ThreadID == "" && !threadless {
 		command := exec.Command(s.config.DevSession, "archive-check", p.Slug, "--as-is", "--json")
 		return runDevSessionCommand(ctx, command)
 	}
@@ -273,7 +274,13 @@ func (s *Server) runArchivePreparationCheck(ctx context.Context, op lifecycleOpe
 	if err != nil {
 		return "", "", err
 	}
-	if _, err = DecodeArchivePreparationInput(data); err != nil {
+	if threadless {
+		// The parent checks the exact attempt and target on both sides of
+		// this synchronous read. The observer separately checks its receipt.
+		if expected.CodexTargets != nil || p.Thread != "" || !messageDigestPattern.MatchString(expected.JournalID) {
+			return "", "", errors.New("threadless archive preparation changed")
+		}
+	} else if _, err = DecodeArchivePreparationInput(data); err != nil {
 		return "", "", err
 	}
 	command := exec.Command(s.config.DevSession, "archive-check", p.Slug, "--as-is", "--json", "--archive-preparation-input")
@@ -876,6 +883,7 @@ func (s *Server) runArchivePreparation(ctx context.Context, op lifecycleOperatio
 			return err
 		}
 	}
+	readerRetries := 0
 	fail := func(err error) error {
 		if ctx.Err() == nil {
 			_, _ = s.updateArchivePreparation(p, func(value *archivePreparation) {
@@ -1036,19 +1044,29 @@ func (s *Server) runArchivePreparation(ctx context.Context, op lifecycleOperatio
 			}
 			return fail(err)
 		}
-		if monitorWaiting {
-			p, err = s.updateArchivePreparation(p, func(value *archivePreparation) { value.Check = &result; value.Error = archiveMonitorWaitMessage })
+		readerWaiting := p.Thread == "" && result.Count == 1 && result.Blockers[0].Code == "saved_reader_unavailable"
+		if monitorWaiting || readerWaiting {
+			message, delay := archiveMonitorWaitMessage, 100*time.Millisecond
+			if readerWaiting {
+				message = archiveReaderWaitMessage
+				delay = time.Second << min(readerRetries, 3)
+				readerRetries++
+			}
+			p, err = s.updateArchivePreparation(p, func(value *archivePreparation) { value.Check = &result; value.Error = message })
 			if err != nil {
 				return err
+			}
+			if readerWaiting && readerRetries > 6 {
+				return fail(errors.New("The saved conversation reader is still unavailable. Check the workspace service and retry the archive."))
 			}
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
-			case <-time.After(100 * time.Millisecond):
+			case <-time.After(delay):
 			}
-			continue // No repair round, history or no-progress accounting for joins.
+			continue // No repair round or no-progress accounting during waits.
 		}
-		if p.Error == archiveMonitorWaitMessage {
+		if p.Error == archiveMonitorWaitMessage || p.Error == archiveReaderWaitMessage {
 			p, err = s.updateArchivePreparation(p, func(value *archivePreparation) { value.Error = "" })
 			if err != nil {
 				return err
@@ -1196,6 +1214,7 @@ func (s *Server) cancelArchivePreparation(w http.ResponseWriter, r *http.Request
 	}{op, p.status()})
 }
 
+const archiveReaderWaitMessage = "Waiting for the saved conversation reader. Archive preparation will retry automatically."
 const archiveMonitorWaitMessage = "Waiting for local CI observation to stop. Archive preparation will continue automatically."
 
 // Called immediately after the ordinary readiness check in the same admission.

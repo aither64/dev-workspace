@@ -334,7 +334,7 @@ pkgs.testers.runNixOSTest {
              "&& git --git-dir=" + root + "/repos/project.git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/master")
         user("nix-env --profile " + state + "/profile --set " + package)
         user(package + "/bin/workspace-host register fixture " + root + " --hostname fixture.workspace.example.test")
-        for service in ["workspace-codex@fixture", "workspace-portal@fixture", "workspace-tmux@fixture", "workspace-router"]:
+        for service in ["workspace-saved-scope@fixture", "workspace-codex@fixture", "workspace-portal@fixture", "workspace-tmux@fixture", "workspace-router"]:
             machine.wait_until_succeeds(user_prefix + "systemctl --user is-active " + service)
         # Keep the registered portal's exact admitted argv/environment, adding
         # only its existing --gh dependency injection inside this disposable VM.
@@ -353,9 +353,12 @@ pkgs.testers.runNixOSTest {
         user("printf %s " + shlex.quote(launch) + " > /tmp/archive-portal-exec.py")
         dropin = "/home/developer/.config/systemd/user/workspace-portal@fixture.service.d"
         override = "[Service]\nExecStart=\nExecStart=${pkgs.python3}/bin/python3 /tmp/archive-portal-exec.py\n"
+        reader = "systemctl --user show workspace-saved-scope@fixture -p InvocationID --value"
+        generation = user(reader).strip()
         user("mkdir -p " + dropin + " && printf %s " + shlex.quote(override) + " > " + dropin + "/gh-fixture.conf"
              + " && systemctl --user daemon-reload && systemctl --user restart workspace-portal@fixture")
         machine.wait_until_succeeds(user_prefix + "test -S /run/user/1000/dev-workspaces/fixture/portal.sock")
+        assert generation and generation == user(reader).strip()
         # Disable automatic retries only inside this disposable VM; tests drive sync explicitly.
         user("systemctl --user stop workspace-tracking-sync@fixture.timer")
 
@@ -485,6 +488,28 @@ pkgs.testers.runNixOSTest {
             assert retried["receiptId"] == accepted["receiptId"]
             assert retried["options"]["journalId"] == accepted["options"]["journalId"]
             assert retried["attempt"] == accepted["attempt"] + 1
+            archived(slug, checkout)
+            revive(slug, checkout)
+
+        with subtest("an unindexed import blocks archive before cleanup and the same request recovers"):
+            slug = "2026-12-14-saved-import"
+            checkout = fixture(slug)
+            directory = state + "/codex-homes/fixture/sessions/2026/12/14"
+            thread_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+            rollout = directory + "/rollout-2026-12-14T01-00-00-" + thread_id + ".jsonl"
+            record = json.dumps({"type": "session_meta", "payload": {"id": thread_id, "cwd": root + "/work/" + slug}})
+            user("mkdir -p " + directory + " && printf '%s\\n' " + shlex.quote(record) + " > " + rollout)
+            check = "cd " + root + " && " + cli + " archive-check " + slug + " --as-is --json"
+            result = json.loads(user(check))
+            assert not result["ready"] and "conversation_residue" in str(result["blockers"]), result
+            accepted = browser(slug, "archive")
+            wait_operation(slug, "failed")
+            user("test -d " + checkout + " && test ! -f " + root + "/worktrees/.locks/" + slug + ".archive.json")
+            user("rm " + rollout + " && systemctl --user stop workspace-saved-scope@fixture")
+            retried = browser(slug, "retry")
+            assert retried["receiptId"] == accepted["receiptId"]
+            assert retried["options"]["journalId"] == accepted["options"]["journalId"]
+            user("systemctl --user start workspace-saved-scope@fixture")
             archived(slug, checkout)
             revive(slug, checkout)
 

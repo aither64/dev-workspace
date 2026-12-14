@@ -1406,6 +1406,9 @@ class WorkspaceHostTest < Minitest::Test
       commands = host.events.filter_map { |event| event.drop(1) if event.first == :command }
       portal = 'workspace-portal@example-workspace.service'
       assert_includes(commands, ['systemctl', '--user', 'enable', portal])
+      scope = 'workspace-saved-scope@example-workspace.service'
+      assert_includes(commands, ['systemctl', '--user', 'enable', scope])
+      assert_includes(commands, ['systemctl', '--user', 'restart', scope])
       refute(commands.any? { |command| command.include?(portal) && (command.include?('--now') || command.include?('try-restart') || command.include?('start')) })
     end
   end

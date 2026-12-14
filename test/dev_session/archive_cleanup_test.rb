@@ -6,6 +6,28 @@ require_relative '../support/pi_creation_fixture'
 class DevSessionTest < Minitest::Test
   include PiCreationFixture
 
+  def test_threadless_import_during_cluster_release_blocks_checkout_removal
+    with_archive_cleanup_fixture do |runner, workspace, slug, _common, checkout|
+      operation_id = 'e' * 64
+      conflict = File.join(workspace, slug + '.conversation-residue')
+      runner.define_singleton_method(:release_development_clusters!) do |input, operation:|
+        super(input, operation:)
+        File.write(conflict, 'late import')
+      end
+
+      assert_raises(WorkspaceAutoArchive::ObservationFailure) do
+        runner.archive(slug, as_is: true, explicit: true, operation_id:)
+      end
+      assert(File.directory?(checkout))
+      journal = runner.send(:load_archive_journal, slug, operation_id:)
+      assert_equal('clusters_released', journal.fetch('phase'))
+      File.unlink(conflict)
+      runner.archive(slug, as_is: true, explicit: true, operation_id:)
+      refute(File.exist?(checkout))
+      assert_nil(runner.send(:load_archive_journal, slug))
+    end
+  end
+
   def test_threadless_archive_reports_inventory_changes_and_resumes_after_tracking_saved
     with_archive_cleanup_fixture do |runner, workspace, slug, _common, checkout|
       runner.instance_variable_get(:@env)['DEV_WORKSPACE_DEFER_TRACKING'] = '1'

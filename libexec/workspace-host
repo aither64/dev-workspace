@@ -450,6 +450,13 @@ module DevWorkspaceHost
         activate(argv)
       when 'run-router' then run_router(argv)
       when 'run-portal' then run_portal(argv)
+      when 'run-saved-scope'
+        entry = instance_argument(argv, 'run-saved-scope')
+        runtime = instance_runtime(entry)
+        FileUtils.mkdir_p(runtime.fetch(:root), mode: 0o700)
+        exec({'DEV_WORKSPACE_CODEX_HOME' => codex_home(entry)},
+             File.join(package_root, 'bin/workspace-portal'), 'saved-scope',
+             '--workspace', entry.fetch('root'), '--socket', runtime.fetch(:codex))
       when 'run-codex' then run_codex(argv)
       when 'provider' then provider_command(argv)
       when 'maintenance' then maintenance_command(argv)
@@ -570,7 +577,7 @@ module DevWorkspaceHost
       raise Error, "workspace unregister has coordination blockers: #{blockers.join(', ')}" unless blockers.empty?
 
       quiesced = quiesce_sessions([entry])
-      units = %w[portal codex tmux].map { |kind| "workspace-#{kind}@#{name}.service" }
+      units = %w[portal saved-scope codex tmux].map { |kind| "workspace-#{kind}@#{name}.service" }
       units << provider_worker_unit(entry) if File.exist?(provider_state_path(entry))
       disable_started = false
       retired_runtime = nil
@@ -1391,6 +1398,7 @@ module DevWorkspaceHost
         name = entry.fetch('name')
         [
           "workspace-portal@#{name}.service",
+          "workspace-saved-scope@#{name}.service",
           "workspace-codex@#{name}.service",
           "workspace-tmux@#{name}.service"
         ]
@@ -1609,6 +1617,11 @@ module DevWorkspaceHost
       # second lock waiter during the current switch.
       system! 'systemctl', '--user', 'enable', 'workspace-codex-reconcile.service'
       system! 'systemctl', '--user', 'enable', '--now', *common, *instances
+      scopes = registry.entries.map { |entry| "workspace-saved-scope@#{entry.fetch('name')}.service" }
+      unless scopes.empty?
+        system! 'systemctl', '--user', 'enable', *scopes
+        system! 'systemctl', '--user', 'restart', *scopes
+      end
       portals = registry.entries.map do |entry|
         "workspace-portal@#{entry.fetch('name')}.service"
       end
@@ -1698,6 +1711,7 @@ module DevWorkspaceHost
         'DEV_WORKSPACE_NAME' => entry.fetch('name'),
         'DEV_WORKSPACE_CODEX_HOME' => codex_home(entry),
         'DEV_WORKSPACE_DEFER_TRACKING' => '1',
+        'DEV_WORKSPACE_SAVED_SCOPE' => '1',
         'DEV_WORKSPACES_STATE' => @state
       )
       [environment, private_command, arguments]

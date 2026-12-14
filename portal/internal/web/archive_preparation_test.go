@@ -1292,7 +1292,7 @@ func TestArchivePreparationCheckForwardsOriginalReceipt(t *testing.T) {
 	}
 }
 
-func TestArchivePreparationThreadlessCheckKeepsOrdinaryCommand(t *testing.T) {
+func TestArchivePreparationThreadlessCheckBindsOriginalRequest(t *testing.T) {
 	s, op, _, _ := archivePreparationFixture(t)
 	manifest := filepath.Join(s.config.Workspace, "work", op.Slug, "portal.yml")
 	if err := os.WriteFile(manifest, []byte("schema: 1\nslug: example\nrepositories: []\nartifacts: []\n"), 0600); err != nil {
@@ -1311,13 +1311,15 @@ func TestArchivePreparationThreadlessCheckKeepsOrdinaryCommand(t *testing.T) {
 	p.TargetID = target
 	p.Thread = ""
 	helper := filepath.Join(t.TempDir(), "dev-session")
-	script := "#!/bin/sh\n[ \"$1\" = archive-check ] && [ \"$#\" = 4 ] || exit 23\nprintf 'ordinary-threadless-check'\n"
+	script := "#!/bin/sh\n[ \"$1\" = archive-check ] && [ \"$5\" = --archive-preparation-input ] || exit 23\ncat\n"
 	if err := os.WriteFile(helper, []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
 	s.config.DevSession = helper
 	output, _, err := s.runArchivePreparationCheck(context.Background(), op, p)
-	if err != nil || output != "ordinary-threadless-check" {
+	var got ArchivePreparationInput
+	if err != nil || json.Unmarshal([]byte(output), &got) != nil || got.OriginalRoot != "" || got.CodexTargets != nil ||
+		got.JournalID != p.JournalID || got.Attempt != op.Attempt || got.ReceiptID != op.ReceiptID || got.TargetID != target {
 		t.Fatal(output, err)
 	}
 }
@@ -1422,5 +1424,61 @@ func TestArchivePreparationBrowserCancellationJoinsReadiness(t *testing.T) {
 	p, _ := s.archivePreparationFor(op.Slug)
 	if p.State != "canceled" {
 		t.Fatal("worker overwrote cancellation", p.State)
+	}
+}
+
+func TestArchivePreparationReaderWait(t *testing.T) {
+	for _, cancelWait := range []bool{false, true} {
+		s, op, c, marker := archivePreparationFixture(t)
+		manifest := filepath.Join(s.config.Workspace, "work", op.Slug, "portal.yml")
+		if err := os.WriteFile(manifest, []byte("schema: 1\nslug: example\nrepositories: []\nartifacts: []\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		summary, err := session.Find(s.config.Workspace, op.Slug)
+		if err != nil {
+			t.Fatal(err)
+		}
+		op.Options.TargetID, err = lifecycleTargetIdentity(summary)
+		if err != nil {
+			t.Fatal(err)
+		}
+		op.ReceiptID = strings.Repeat("c", 64)
+		saveBrowserOperation(t, s, op)
+		if err := s.beginArchivePreparation(op); err != nil {
+			t.Fatal(err)
+		}
+		script, err := os.ReadFile(s.config.DevSession)
+		if err != nil {
+			t.Fatal(err)
+		}
+		script = []byte(strings.ReplaceAll(string(script), "unmanaged_entry", "saved_reader_unavailable"))
+		if err := os.WriteFile(s.config.DevSession, script, 0700); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- s.runArchivePreparation(ctx, op) }()
+		for {
+			p, _ := s.archivePreparationFor(op.Slug)
+			if p.Error == archiveReaderWaitMessage {
+				break
+			}
+			select {
+			case err := <-done:
+				t.Fatalf("no wait: %v %#v", err, p)
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+		if cancelWait {
+			cancel()
+		} else if err := os.WriteFile(marker, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		err = <-done
+		p, _ := s.archivePreparationFor(op.Slug)
+		if c.sends != 0 || p.NoProgress != 0 || !p.matches(op) || cancelWait && !errors.Is(err, context.Canceled) || !cancelWait && (err != nil || p.State != "archiving") {
+			t.Fatal(p, err)
+		}
 	}
 }

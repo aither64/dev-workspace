@@ -1,0 +1,13 @@
+[Unit]
+Description=Workspace saved conversation directory lookup for %i
+After=workspace-codex@%i.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/state/dev-workspaces/profile/bin/workspace-host run-saved-scope %i
+Restart=on-failure
+RestartSec=2s
+UMask=0077
+
+[Install]
+WantedBy=default.target

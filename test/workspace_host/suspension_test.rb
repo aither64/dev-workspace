@@ -18,6 +18,7 @@ class WorkspaceHostTest < Minitest::Test
       refute_nil(disable)
       assert_includes(disable, '--now')
       assert_includes(disable, 'workspace-codex@example-workspace.service')
+      assert_includes(disable, 'workspace-saved-scope@example-workspace.service')
       assert_includes(disable, 'workspace-tmux@example-workspace.service')
     end
   end

@@ -311,18 +311,39 @@ class DevSessionTest < Minitest::Test
         end
         commit_archive_fixture(workspace, slug, lifecycle: 'active')
         configure_workspace_origin(workspace)
-        assert_raises(contradiction == 'team' ? DevSession::Error : WorkspaceAutoArchive::ObservationFailure) do
-          runner.archive(slug, as_is: true, explicit: true)
-        end
-        if contradiction == 'team'
-          refute(File.exist?(DevSession::ArchiveCleanup.new(runner, slug).path))
-          refute(File.exist?(runner.send(:lifecycle_journal_file, slug, 'archive')))
-        else
-          assert(File.exist?(DevSession::ArchiveCleanup.new(runner, slug).path))
-          assert(File.exist?(runner.send(:lifecycle_journal_file, slug, 'archive')))
-        end
+        refute(runner.archive_check(slug, as_is: true).fetch('ready'))
+        assert_raises(DevSession::Error) { runner.archive(slug, as_is: true, explicit: true) }
+        refute(File.exist?(DevSession::ArchiveCleanup.new(runner, slug).path))
+        refute(File.exist?(runner.send(:lifecycle_journal_file, slug, 'archive')))
         assert(File.directory?(File.join(workspace, 'work', slug)))
       end
+    end
+  end
+
+  def test_threadless_archive_check_binds_accepted_preparation_only
+    with_workspace do |workspace|
+      slug = '2026-06-06-threadless-check'
+      runner = archive_runner_for(workspace, env: { 'DEV_WORKSPACE_SAVED_SCOPE' => '1' })
+      runner.ensure_tracking_files(slug)
+      commit_archive_fixture(workspace, slug, lifecycle: 'active')
+      configure_workspace_origin(workspace)
+      runner.instance_variable_set(:@communication_invocation, Object.new)
+      input = { 'workspace' => workspace, 'slug' => slug, 'originalRoot' => '', 'journalId' => 'd' * 64,
+                'receiptId' => 'e' * 64, 'attempt' => 1, 'targetId' => 'f' * 64 }
+      assert(runner.archive_check(slug, as_is: true).fetch('ready'))
+      result = runner.archive_check(slug, as_is: true, archive_preparation_input: JSON.generate(input))
+      assert(result.fetch('ready'), result.inspect)
+      invalid = JSON.generate(input.merge('originalRoot' => 'unexpected'))
+      refute(runner.archive_check(slug, as_is: true, archive_preparation_input: invalid).fetch('ready'))
+      checks = File.readlines(File.join(workspace, 'archive-observations.jsonl')).map { |line| JSON.parse(line).fetch('args') }
+      assert_equal(2, checks.size)
+      checks.each do |args|
+        assert_includes(args, '--threadless-archive-check')
+        assert_includes(args, '--saved-scope')
+      end
+      refute_includes(checks.first, '--expected-operation-id')
+      assert_equal(input.fetch('journalId'), checks.last.fetch(checks.last.index('--expected-operation-id') + 1))
+      assert_equal('archived', checks.last.fetch(checks.last.index('--expected-archive-mode') + 1))
     end
   end
 
