@@ -9197,9 +9197,13 @@ module DevSession
                   capture = pi_lifecycle_validate!(removal.fetch('pi'), slug)
                   raise Error, 'Pi deletion recovery requires the original terminal shutdown and drain proof' unless capture['terminal']
                   WorkspaceSessionBackends.pi_upload_threads(capture)
+                elsif removal['snajpagent']
+                  recovery = validate_removal_recovery!(slug, removal)
+                  recheck_snajpagent_removal_tracking!(slug, removal, File.join(recovery, removal.fetch('tracking')))
+                  ['']
                 else
                   tracking = File.join(removal.fetch('recovery'), removal.fetch('tracking'), PORTAL_MANIFEST)
-                  manifest = load_portal_manifest(tracking, required: false, expected_slug: slug, passive_snajpagent: !!removal['snajpagent'])
+                  manifest = load_portal_manifest(tracking, required: false, expected_slug: slug)
                   [manifest&.dig('codex', 'thread_id').to_s]
                 end
       threads.each do |thread_id|

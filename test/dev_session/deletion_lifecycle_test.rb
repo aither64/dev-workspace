@@ -20,7 +20,7 @@ class DevSessionTest < Minitest::Test
   end
 
   def test_snajpagent_archived_fork_delete_preserves_the_original_archive_selector
-    assert_managed_delete_retains_selectors(cohort: false, kind: 'fork', archived: true)
+    assert_managed_delete_retains_selectors(cohort: false, kind: 'fork', archived: true, uploads: true)
   end
 
   def test_snajpagent_plan_delete_keeps_the_original_input
@@ -50,7 +50,7 @@ class DevSessionTest < Minitest::Test
     end
   end
 
-  def assert_managed_delete_retains_selectors(cohort:, resumed: false, kind: 'new', invalid: nil, archived: false)
+  def assert_managed_delete_retains_selectors(cohort:, resumed: false, kind: 'new', invalid: nil, archived: false, uploads: false)
     with_workspace do |workspace|
       slug = '2026-06-06-managed-delete'
       operation = 'a' * 64
@@ -175,6 +175,23 @@ class DevSessionTest < Minitest::Test
           drained
         end
       end
+      if uploads
+        upload_calls = File.join(workspace, 'upload-calls')
+        upload_helper = File.join(workspace, 'fixture-uploads.rb')
+        expected_args = ['uploads', 'remove-session', '--workspace', workspace, '--user-state-root', state,
+                         '--session-slug', slug, '--thread-id', '']
+        File.write(upload_helper, <<~RUBY)
+          abort unless ARGV == #{expected_args.inspect}
+          File.open(#{upload_calls.inspect}, 'a') { |file| file.puts('retired uploads') }
+        RUBY
+        runner.define_singleton_method(:remove_session_uploads!) do |target, removal|
+          previous = @portal_command
+          @portal_command = [RbConfig.ruby, upload_helper]
+          super(target, removal)
+        ensure
+          @portal_command = previous
+        end
+      end
       runner.define_singleton_method(:retire_portal_thread!) { |*| raise 'selected Codex retirement' }
       runner.define_singleton_method(:write_removal_journal!) do |*args|
         if calls == ['delete-preflight'] && !@test_removal_interrupted
@@ -226,6 +243,7 @@ class DevSessionTest < Minitest::Test
         end
       end
       delete.call
+      assert_equal(['retired uploads'], File.readlines(upload_calls, chomp: true)) if uploads
       assert_equal(%w[delete-preflight delete-continue], calls)
       marker = JSON.parse(File.read(File.join(recovery, 'recovery.json')))
       assert_equal([3, 'removed', operation], marker.values_at('schema', 'phase', 'operation_id'))
