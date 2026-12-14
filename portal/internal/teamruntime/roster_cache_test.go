@@ -175,7 +175,9 @@ func TestRosterCacheConcurrentUpdates(t *testing.T) {
 	store, _, _ := rosterCacheFixture(t, 2)
 	var wg sync.WaitGroup
 	for worker := 0; worker < 4; worker++ {
-		wg.Go(func() {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
 			for i := 0; i < 10; i++ {
 				value, err := store.Load("example", "root")
 				if err != nil || value.Members[0].Thread != "member-0" {
@@ -188,7 +190,7 @@ func TestRosterCacheConcurrentUpdates(t *testing.T) {
 					return
 				}
 			}
-		})
+		}()
 	}
 	wg.Wait()
 }
