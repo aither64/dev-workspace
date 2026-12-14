@@ -356,7 +356,13 @@ func (s *Server) confirmManagedPreparationStatus(r *http.Request, id string, pag
 			return zero, true, errPreparationPersistenceUnconfirmed
 		}
 	}
-	if s.snajpagentWebRead(ctx, transition, true) != nil {
+	if err := s.snajpagentWebRead(ctx, transition, true); err != nil {
+		// This poll already proved its receipt. Treat local proof expiry
+		// as a transient read failure.
+		if !page && errors.Is(err, context.DeadlineExceeded) &&
+			ctx.Err() == context.DeadlineExceeded && r.Context().Err() == nil {
+			return zero, true, errors.New(http.StatusText(http.StatusServiceUnavailable))
+		}
 		return zero, true, nil
 	}
 	keep = true

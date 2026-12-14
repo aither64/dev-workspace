@@ -226,6 +226,7 @@ if [ "$last" = ready ] && [ -f "$SNAJPAGENT_FIXTURE_HOLD_TRACKING" ]; then exit 
 	}
 	var roots, submits, lookups, authorityReads atomic.Int32
 	var actionOff, readOff atomic.Bool
+	type progressDeadlineKey struct{}
 	runtime.managedPolicy = func(context.Context, snajpagentCreationReceipt) error {
 		if actionOff.Load() {
 			return sessionlaunch.ErrHeld
@@ -298,10 +299,17 @@ if [ "$last" = ready ] && [ -f "$SNAJPAGENT_FIXTURE_HOLD_TRACKING" ]; then exit 
 	config.BaseURL = "https://" + web.Listener.Addr().String()
 	config.SnajpagentHistory = &SnajpagentHistoryServices{
 		HostStateRoot: runtime.HostStateRoot,
-		protected: &snajpagentProtectedHistoryServices{host: peer, checkPair: func(context.Context) error {
+		protected: &snajpagentProtectedHistoryServices{host: peer, checkPair: func(ctx context.Context) error {
 			authorityReads.Add(1)
 			if readOff.Load() {
 				return sessionlaunch.ErrHeld
+			}
+			if remaining, ok := ctx.Value(progressDeadlineKey{}).(*int); ok {
+				*remaining -= 1
+				if *remaining == 0 {
+					<-ctx.Done()
+					return ctx.Err()
+				}
 			}
 			return nil
 		}},
@@ -449,6 +457,14 @@ if [ "$last" = ready ] && [ -f "$SNAJPAGENT_FIXTURE_HOLD_TRACKING" ]; then exit 
 			readOff.Store(true)
 			w.WriteHeader(http.StatusNoContent)
 		default:
+			if checks := r.Header.Get("X-Fixture-Progress-Deadline"); checks != "" {
+				remaining, err := strconv.Atoi(checks)
+				if err != nil || remaining < 2 {
+					http.Error(w, "invalid final progress proof count", http.StatusBadRequest)
+					return
+				}
+				r = r.WithContext(context.WithValue(r.Context(), progressDeadlineKey{}, &remaining))
+			}
 			if r.Header.Get("X-Fixture-Portal") == "foreign" {
 				foreign.Handler().ServeHTTP(w, r)
 				return

@@ -1,6 +1,8 @@
 "use strict";
 const assert = require("node:assert/strict");
-const {createRequestDraft, draftKey} = require("./static/preparation.js");
+const {runInNewContext} = require("node:vm");
+const sessionPreparation = require("./static/preparation.js");
+const {createRequestDraft, draftKey} = sessionPreparation;
 const baseURL = process.argv[2];
 const id = number => `00000000-0000-4000-8000-${String(number).padStart(12,"0")}`;
 const storage = () => { const values = new Map(); return {
@@ -174,6 +176,7 @@ async function managedNewHTTP(sensitive) {
   const proof = {"X-Workspace-Preparation-Receipt":accepted.receiptId};
   await expectResponse(await get(endpoint),404);
   await expectResponse(await get(endpoint,{"X-Workspace-Preparation-Receipt":"a".repeat(64)}),404);
+  await expectResponse(await get(`/api/session-creations/${id(99)}`,proof),404);
   await expectResponse(await get(endpoint,{...proof, Origin:"https://another.invalid"}),404);
   for (const [field,value] of [["daybreak","true"],["piProviderDigest","a".repeat(64)],["team","solo"],
     ["attachmentIds",id(79)],["uploadScope",id(78)],["provider","openai"],["name",""]]) {
@@ -272,6 +275,58 @@ async function managedNewHTTP(sensitive) {
   assert.equal(ready.receiptId,accepted.receiptId);
   assert.equal(ready.attempt,accepted.attempt);
   assert.equal(ready.canRetry,false);
+
+  const beforeProof = await counts();
+  assert.deepEqual(JSON.parse(await expectResponse(await get(endpoint,proof),200)),ready);
+  const finalCheck = (await counts()).authority - beforeProof.authority;
+  assert.ok(finalCheck > 1, "Ready status must recheck the admitted authority");
+  const script = /<script src="(\/static\/creation\.js\?v=\d+)"/.exec(rawPage)?.[1];
+  assert.ok(script, "mounted progress document omitted creation.js");
+  const progressScript = await expectResponse(await get(script),200);
+  const reads = [], destinations = [], scheduled = [];
+  const nextPoll = Promise.withResolvers();
+  const elements = new Map();
+  await runInNewContext(progressScript, {
+    sessionPreparation,
+    document: {
+      body: {dataset: {preparation: requestId, preparationBackend: "snajpagent",
+        receiptId: accepted.receiptId, acceptedAt: accepted.startedAt}},
+      getElementById(name) {
+        if (name === "creation-name-form") return null;
+        if (!elements.has(name)) elements.set(name,{addEventListener() {}});
+        return elements.get(name);
+      },
+    },
+    window: {
+      setTimeout(poll, delay) {
+        scheduled.push(delay);
+        nextPoll.resolve(poll);
+      },
+      location: {replace: destination => destinations.push(destination)},
+    },
+    async fetch(path, options) {
+      const request = {path, method: options.method ?? "GET", receipt: options.headers?.["X-Workspace-Preparation-Receipt"]};
+      reads.push(request);
+      const response = await fetch(baseURL + path, {...options, headers: {...options.headers,
+        ...(reads.length === 1 ? {"X-Fixture-Progress-Deadline": String(finalCheck)} : {})}});
+      request.status = response.status;
+      request.body = await response.clone().text();
+      return response;
+    },
+  });
+  const poll = await nextPoll.promise;
+  assert.equal(reads[0].status,503,"expired final proof must hold the status");
+  assert.deepEqual(JSON.parse(reads[0].body),{error:"Service Unavailable"});
+  assert.equal(elements.get("creation-retry").disabled,true);
+  assert.deepEqual(destinations,[]);
+  await poll();
+  assert.deepEqual(reads.map(({path,method,receipt,status})=>[path,method,receipt,status]),[
+    [endpoint,"GET",accepted.receiptId,503], [endpoint,"GET",accepted.receiptId,200],
+  ]);
+  assert.deepEqual(JSON.parse(reads[1].body),ready);
+  assert.deepEqual(scheduled,[1000]);
+  assert.deepEqual(destinations,[ready.canonicalUrl]);
+
   await expectResponse(await retry({receiptId:accepted.receiptId, attempt:1}),409);
   const landing = await expectResponse(await get(ready.canonicalUrl),200);
   const scope = /data-conversation-scope="([0-9a-f]{64})"/.exec(landing)?.[1];
