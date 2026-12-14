@@ -53,6 +53,7 @@ type snajpagentArchiveAccess struct {
 	requireCommunicationExpired   bool
 	archiveLifetime, readLifetime context.Context
 	team                          *snajpagentArchiveTeamRead
+	previous                      *SnajpagentArchiveRecord
 }
 
 type snajpagentArchiveTeamRead struct {
@@ -278,12 +279,6 @@ func (s *Server) preflightSnajpagentArchive(ctx context.Context, request session
 		}
 		return nil
 	}
-	snapshot, err := verifySnajpagentArchiveIdle(ctx, services, lead, ref, settled, last, recheck, reopen, local, access.team, continuity, verifySettled, menu, forkOrigin)
-	if err != nil || !local(ctx) || !composer.coveredBy(history.Watermark{
-		Sequence: snapshot.Sequence, End: snapshot.End, SHA256: snapshot.SHA256,
-	}) {
-		return sample, sessionlaunch.ErrHeld
-	}
 	ready, err := json.Marshal(lead)
 	if err != nil {
 		return sample, sessionlaunch.ErrHeld
@@ -295,9 +290,26 @@ func (s *Server) preflightSnajpagentArchive(ctx context.Context, request session
 		InitialRequestID: operation, InitialSequence: sequence,
 		ReceiptID: proof.ExpectedReceiptID, ReceiptSHA256: proof.ExpectedReceiptSHA256,
 		Socket: filepath.Join(lead.Spec.InstanceDirectory, "control.sock"), ControlGroup: lead.Running.ControlGroup,
-		Journal: snapshot, Worker: projection.Predecessor, CommunicationSHA256: communicationPlan.cut.Digest,
+		Worker: projection.Predecessor, CommunicationSHA256: communicationPlan.cut.Digest,
 		ComposerSHA256: composer.Digest,
 	}
+	var queueCut *ownerlaunch.StoppedJournalSnapshot
+	if previous := access.previous; previous != nil && previous.Request.Generation != 0 {
+		expected := previous.LeadCut()
+		cut := expected.Journal
+		expected.Journal = ownerlaunch.StoppedJournalSnapshot{}
+		if sample != expected {
+			return sample, sessionlaunch.ErrHeld
+		}
+		queueCut = &cut
+	}
+	snapshot, err := verifySnajpagentArchiveIdle(ctx, services, lead, ref, settled, last, recheck, reopen, local, access.team, continuity, verifySettled, menu, forkOrigin, queueCut)
+	if err != nil || !local(ctx) || !composer.coveredBy(history.Watermark{
+		Sequence: snapshot.Sequence, End: snapshot.End, SHA256: snapshot.SHA256,
+	}) {
+		return sample, sessionlaunch.ErrHeld
+	}
+	sample.Journal = snapshot
 	if access.team != nil {
 		access.team.communication = communicationPlan
 	}
@@ -630,7 +642,7 @@ func verifySnajpagentArchiveIdle(ctx context.Context, services snajpagentArchive
 	ref agentbackend.ConversationRef, settled stop.Settled, last uint64, check, reopen func(context.Context) error,
 	local func(context.Context) bool, team *snajpagentArchiveTeamRead, continuity sessionlaunch.WriterContinuity,
 	verifySettled func(context.Context, ownerlaunch.JournalSnapshot, string, sessionview.State) error,
-	menu *providerconfig.LaunchMenu, fork *history.ForkPageOrigin,
+	menu *providerconfig.LaunchMenu, fork *history.ForkPageOrigin, queueCut *ownerlaunch.StoppedJournalSnapshot,
 ) (ownerlaunch.StoppedJournalSnapshot, error) {
 	host := snajpagentArchiveCurrentHost{snajpagentArchiveHost: services.host, invocation: lead.Running.InvocationRef, check: check}
 	verifyOwner := func(ctx context.Context) (string, error) {
@@ -642,7 +654,8 @@ func verifySnajpagentArchiveIdle(ctx context.Context, services snajpagentArchive
 	writer := snajpagentArchiveWriterIdle{dotdir: filepath.Join(lead.Spec.InstanceDirectory, "members", "lead", "dotdir"),
 		executable: filepath.Join(lead.Spec.Descriptor.AppStorePath, "bin", "snajpagent"), owner: lead.Owner,
 		ref: ref, initial: lead.Input, fork: fork, settled: settled, worker: lead.Spec.Worker, menu: menu, last: last,
-		emptyQueue: team != nil || fork != nil || continuity.Incoming != nil, continuity: continuity, verifySettled: verifySettled}
+		emptyQueue: team != nil || fork != nil || continuity.Incoming != nil, queueCut: queueCut,
+		continuity: continuity, verifySettled: verifySettled}
 	return verifySnajpagentArchiveWriterIdle(ctx, services, writer, verifyOwner, check, reopen, local)
 }
 
@@ -658,7 +671,10 @@ type snajpagentArchiveWriterIdle struct {
 	worker             supervisor.WorkerRequest
 	menu               *providerconfig.LaunchMenu
 	emptyQueue         bool
-	verifySettled      func(context.Context, ownerlaunch.JournalSnapshot, string, sessionview.State) error
+	// A validated binding names this exact cut. Prepared proves its Queue;
+	// an unresolved binding defers that proof to the caller's passive lookup.
+	queueCut      *ownerlaunch.StoppedJournalSnapshot
+	verifySettled func(context.Context, ownerlaunch.JournalSnapshot, string, sessionview.State) error
 }
 
 func verifySnajpagentArchiveWriterIdle(ctx context.Context, services snajpagentArchiveServices, writer snajpagentArchiveWriterIdle,
@@ -709,6 +725,7 @@ func verifySnajpagentArchiveWriterIdle(ctx context.Context, services snajpagentA
 		!messageDigestPattern.MatchString(bound.SHA256) || pin.snapshot.Owner != writer.owner ||
 		pin.snapshot.Dotdir != dotdir || pin.snapshot.Executable != executable ||
 		bound != (history.Watermark{Sequence: pin.snapshot.Sequence, End: pin.snapshot.End, SHA256: pin.snapshot.SHA256}) ||
+		writer.queueCut != nil && pin.snapshot != writer.queueCut.JournalSnapshot ||
 		check(ctx) != nil || !archiveJournalAtEOF(pin.snapshot) {
 		return zero, sessionlaunch.ErrHeld
 	}
@@ -731,7 +748,7 @@ func verifySnajpagentArchiveWriterIdle(ctx context.Context, services snajpagentA
 		services.queueEmpty = verifySnajpagentArchiveQueueEmpty
 	}
 	first, ok := idle(ctx)
-	if !ok || check(ctx) != nil || writer.emptyQueue && services.queueEmpty(ctx, pin.snapshot, group, check) != nil {
+	if !ok || check(ctx) != nil || writer.emptyQueue && writer.queueCut == nil && services.queueEmpty(ctx, pin.snapshot, group, check) != nil {
 		return zero, sessionlaunch.ErrHeld
 	}
 	page, err := pin.source.ReadHistoryPage(ctx, history.PageRequest{Target: writer.ref, Watermark: bound, Before: bound.Sequence + 1})
@@ -758,7 +775,7 @@ func verifySnajpagentArchiveWriterIdle(ctx context.Context, services snajpagentA
 		services.snapshot = ownerlaunch.SnapshotStoppedJournal
 	}
 	stopped, err := services.snapshot(ctx, pin.snapshot, group)
-	if err != nil || check(ctx) != nil || !local(ctx) {
+	if err != nil || check(ctx) != nil || !local(ctx) || writer.queueCut != nil && stopped != *writer.queueCut {
 		return zero, sessionlaunch.ErrHeld
 	}
 	if writer.continuity.Incoming != nil {

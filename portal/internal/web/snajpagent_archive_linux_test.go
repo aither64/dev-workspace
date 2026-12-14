@@ -1691,6 +1691,194 @@ func TestSnajpagentArchivePreflightUsesForkOrigin(t *testing.T) {
 	}
 }
 
+func TestSnajpagentArchiveForkQueueEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		alter    func(*archiveFixture, *SnajpagentArchiveRecord, *SnajpagentArchivePreflightOptions)
+		admitted bool
+		passes   bool
+		counts   [3]int
+	}{
+		{name: "prepared", admitted: true, passes: true, counts: [3]int{0, 2, 1}},
+		{name: "prepared live Delete", admitted: true, passes: true, counts: [3]int{0, 2, 1}, alter: func(_ *archiveFixture, _ *SnajpagentArchiveRecord, o *SnajpagentArchivePreflightOptions) {
+			o.Operation = "delete"
+		}},
+		{name: "bound without receipt", admitted: true, passes: true, counts: [3]int{0, 2, 1}, alter: func(_ *archiveFixture, r *SnajpagentArchiveRecord, o *SnajpagentArchivePreflightOptions) {
+			r.Phase, r.Receipt, o.DrainSample = "bound", nil, nil
+		}},
+		{name: "unbound requires a Queue reply", admitted: true, counts: [3]int{1, 1, 0}, alter: func(_ *archiveFixture, r *SnajpagentArchiveRecord, o *SnajpagentArchivePreflightOptions) {
+			r.Phase, r.Request.Generation, r.Receipt, o.DrainSample = "sampled", 0, nil, nil
+		}},
+		{name: "crossed receipt generation", alter: func(_ *archiveFixture, r *SnajpagentArchiveRecord, _ *SnajpagentArchivePreflightOptions) {
+			r.Receipt.Request.Generation++
+		}},
+		{name: "prepared receipt on another owner", admitted: true, alter: func(_ *archiveFixture, r *SnajpagentArchiveRecord, _ *SnajpagentArchivePreflightOptions) {
+			r.Sample.Owner.StartTicks++
+			r.Sample.Journal.Owner = r.Sample.Owner
+		}},
+		{name: "prepared cut moved", admitted: true, counts: [3]int{0, 1, 0}, alter: func(_ *archiveFixture, r *SnajpagentArchiveRecord, _ *SnajpagentArchivePreflightOptions) {
+			r.Sample.Journal.Sequence++
+			r.Request.Watermark.Sequence++
+			r.Receipt.Request = r.Request
+			r.Receipt.Proof.Watermark = r.Request.Watermark
+		}},
+		{name: "changed lock", admitted: true, counts: [3]int{0, 2, 1}, alter: func(f *archiveFixture, _ *SnajpagentArchiveRecord, _ *SnajpagentArchivePreflightOptions) {
+			f.stopped.Lock.Inode++
+		}},
+		{name: "authority withdrawn after page", admitted: true, counts: [3]int{0, 1, 1}, alter: func(f *archiveFixture, _ *SnajpagentArchiveRecord, _ *SnajpagentArchivePreflightOptions) {
+			f.beforePage = f.withdrawArchive
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, _ := newRetainedForkArchiveFixture(t)
+			f.services.turns = true
+			f.lock(t)
+			queueCalls := 0
+			f.services.queueEmpty = func(ctx context.Context, got ownerlaunch.JournalSnapshot, _ string, check func(context.Context) error) error {
+				queueCalls++
+				if got != f.snapshot {
+					t.Fatal("Queue observation selected another writer")
+				}
+				if queueCalls > 1 {
+					// The qualified native returns this refusal after sealing.
+					return fmt.Errorf("%w: queue page", sessionview.ErrProtocol)
+				}
+				return check(ctx)
+			}
+			ctx := t.Context()
+			sample, err := f.server.preflightSnajpagentArchive(ctx, f.request, f.access, f.services)
+			if err != nil || queueCalls != 1 || f.current != 2 || f.reads.Load() != 1 {
+				t.Fatalf("unbound sample: %v (Queue %d, InspectCurrent %d, page %d)", err, queueCalls, f.current, f.reads.Load())
+			}
+			request := sessionview.PrepareShutdownRequest{
+				Owner:     sessionview.Identity{SessionID: sample.Owner.SessionID, InstanceID: sample.Owner.InstanceID},
+				RequestID: strings.Repeat("8", 32), Generation: 7, Watermark: archiveShutdownWatermark(sample.Journal),
+			}
+			record := SnajpagentArchiveRecord{Schema: 1, Phase: "prepared", OperationID: f.request.OperationID, Sample: sample,
+				Request: request, Receipt: &sessionview.PrepareShutdownReceipt{Request: request, Status: sessionview.Prepared, Scoped: true,
+					Proof: sessionview.PrepareShutdownProof{Watermark: request.Watermark, InitialSequence: sample.InitialSequence, InitialRequestID: sample.InitialRequestID}}}
+			o := SnajpagentArchivePreflightOptions{Config: f.config, Slug: sample.Target.Session.Slug, Operation: "archive",
+				OperationID: f.request.OperationID, ExpectedRecord: &record, DrainSample: &record.Sample}
+			if tc.alter != nil {
+				tc.alter(f, &record, &o)
+			}
+			suffix := ".archive.json"
+			journal := map[string]any{"schema": 6, "workspace": f.config.Workspace, "slug": o.Slug,
+				"operation_id": o.OperationID, "mode": "archived", "phase": "prepared", "snajpagent": record}
+			if o.Operation == "delete" {
+				suffix = ".removal.json"
+				journal["schema"], journal["phase"], journal["force"] = 3, "thread_retiring", false
+			}
+			path := filepath.Join(f.config.Workspace, "worktrees", ".locks", o.Slug+suffix)
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			body, err := json.Marshal(journal)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, body, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			f.access.ownsLifecycle = true
+			f.access.previous, err = previousSnajpagentArchiveQueueRecord(o)
+			if (err == nil) != tc.admitted {
+				t.Fatalf("prior record admission: %v", err)
+			}
+			if !tc.admitted {
+				return
+			}
+			got, err := f.server.preflightSnajpagentArchive(ctx, f.request, f.access, f.services)
+			if tc.passes && (err != nil || got != sample) || !tc.passes && !errors.Is(err, sessionlaunch.ErrHeld) {
+				t.Fatalf("recheck: %v", err)
+			}
+			counts := [3]int{queueCalls - 1, f.current - 2, int(f.reads.Load()) - 1}
+			if counts != tc.counts {
+				t.Fatalf("Queue, InspectCurrent, page = %v, want %v", counts, tc.counts)
+			}
+			t.Logf("Queue, InspectCurrent, page = %v", counts)
+		})
+	}
+}
+
+func TestSnajpagentArchiveCohortQueueEvidence(t *testing.T) {
+	f := newArchiveFixture(t)
+	member := SnajpagentArchiveMemberSeal{Worker: f.worker, ReadySHA256: planDigest("ready member"), FirstInput: f.lead.Input, Sampled: f.stopped,
+		Request: sessionview.PrepareShutdownRequest{RequestID: strings.Repeat("8", 32)}}
+	final := f.stopped
+	final.Sequence++
+	next := member
+	next.Worker.Worker.Member = "next"
+	next.Request.RequestID = strings.Repeat("9", 32)
+	cohort := SnajpagentArchiveCohort{Members: []SnajpagentArchiveMemberSeal{member, next},
+		Final: &SnajpagentArchiveCohortCut{Members: []ownerlaunch.StoppedJournalSnapshot{final, f.stopped}}}
+	for _, tc := range []struct {
+		name       string
+		generation uint64
+		prepared   bool
+	}{
+		{name: "unbound final IRC cut"},
+		{name: "unresolved bound member", generation: 7},
+		{name: "prepared member prefix", generation: 7, prepared: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cohort.Members[0].Request.Generation = tc.generation
+			if tc.prepared {
+				cohort.Members[0].Receipt = &sessionview.PrepareShutdownReceipt{Status: sessionview.Prepared}
+			}
+			id, cut, err := cohort.memberQueueEvidence(0, member.Worker, member.ReadySHA256, member.FirstInput)
+			if err != nil || id != member.Request.RequestID || (cut == nil) != (tc.generation == 0) || cut != nil && *cut != final {
+				t.Fatalf("prior member queue cut: %v, %v", cut, err)
+			}
+			id, cut, err = cohort.memberQueueEvidence(1, next.Worker, next.ReadySHA256, next.FirstInput)
+			if err != nil || cut != nil || id != next.Request.RequestID {
+				t.Fatalf("unbound sibling inherited another member's Queue proof: %v, %v", cut, err)
+			}
+			if _, _, err := cohort.memberQueueEvidence(0, next.Worker, next.ReadySHA256, next.FirstInput); !errors.Is(err, sessionlaunch.ErrHeld) {
+				t.Fatalf("crossed member was not held: %v", err)
+			}
+		})
+	}
+}
+
+func TestSnajpagentArchiveResumedQueueEvidence(t *testing.T) {
+	f := newArchiveFixture(t)
+	f.services.turns = true
+	incoming := f.stopped
+	incoming.Owner.InstanceID = strings.Repeat("2", 32)
+	incoming.Sequence--
+	incoming.End--
+	continuity := sessionlaunch.WriterContinuity{Owner: f.lead.Owner, FirstOwner: incoming.Owner, FirstInput: f.lead.Input,
+		Incoming: &incoming, Intervals: []sessionlaunch.WriterInterval{{Owner: incoming.Owner, Outgoing: &incoming},
+			{Owner: f.lead.Owner, Incoming: &incoming}}}
+	open := f.services.open
+	f.services.open = func(ctx context.Context, pool *history.HelperPool, req snajpagentProtectedSourceRequest) (snajpagentPinnedHistory, error) {
+		if req.continuity == nil {
+			t.Fatal("resumed writer lost its protected history continuity")
+		}
+		req.continuity = nil
+		return open(ctx, pool, req)
+	}
+	queues := 0
+	f.services.queueEmpty = func(ctx context.Context, _ ownerlaunch.JournalSnapshot, _ string, check func(context.Context) error) error {
+		queues++
+		return check(ctx)
+	}
+	ctx := t.Context()
+	check := func(ctx context.Context) error { return ctx.Err() }
+	ref := f.audience.handle.Conversation
+	for _, cut := range []*ownerlaunch.StoppedJournalSnapshot{nil, &f.stopped} {
+		got, err := verifySnajpagentArchiveIdle(ctx, f.services, f.lead, ref, stop.Settled{}, f.initialSeq, check, check,
+			func(ctx context.Context) bool { return ctx.Err() == nil }, nil, continuity, nil, nil, nil, cut)
+		if err != nil || got != f.stopped {
+			t.Fatalf("recheck resumed writer: %v", err)
+		}
+	}
+	if queues != 1 || f.current != 4 || f.reads.Load() != 2 {
+		t.Fatalf("resumed writer Queue %d, InspectCurrent %d, pages %d", queues, f.current, f.reads.Load())
+	}
+}
+
 func TestSnajpagentArchivedUploadRemainsColdOnly(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("the managed owner requires a non-root workspace UID")

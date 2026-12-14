@@ -323,6 +323,7 @@ func sampleSnajpagentArchiveMembers(ctx context.Context, services snajpagentArch
 	var resultCohort SnajpagentArchiveCohort
 	var zeroPlan archiveTeamAttempts
 	if len(roster.Members) == 0 || len(roster.Members)+1 != len(lead.Binding.Conversations) ||
+		previous != nil && len(previous.Members) != len(roster.Members) ||
 		lead.Owner != leadSample.Owner ||
 		lead.Supervisor != leadSample.Worker.Host || check == nil || check(ctx) != nil {
 		return resultCohort, zeroPlan, sessionlaunch.ErrHeld
@@ -402,23 +403,27 @@ func sampleSnajpagentArchiveMembers(ctx context.Context, services snajpagentArch
 		if err != nil {
 			return resultCohort, zeroPlan, err
 		}
+		readySHA := inputdelivery.Digest(ready)
+		var requestID string
+		var queueCut *ownerlaunch.StoppedJournalSnapshot
+		if previous != nil {
+			requestID, queueCut, err = previous.memberQueueEvidence(i, worker.Predecessor, readySHA, ready.FirstInput)
+			if err != nil {
+				return resultCohort, zeroPlan, err
+			}
+		}
 		writer := snajpagentArchiveWriterIdle{dotdir: worker.Native.Dotdir, executable: executable, owner: ready.Worker.Owner,
-			ref: ref, initial: ready.FirstInput, last: ready.FirstInput.Sequence, worker: worker.Request, emptyQueue: true, continuity: continuity}
+			ref: ref, initial: ready.FirstInput, last: ready.FirstInput.Sequence, worker: worker.Request,
+			emptyQueue: true, queueCut: queueCut, continuity: continuity}
 		cut, err := verifySnajpagentArchiveWriterIdle(ctx, services, writer, verifyHost, check, reopen, verifyLocal)
 		if err != nil {
 			return SnajpagentArchiveCohort{}, zeroPlan, err
 		}
-		var requestID string
 		if previous == nil {
 			requestID, err = archiveCohortRequestID()
 			if err != nil {
 				return SnajpagentArchiveCohort{}, zeroPlan, err
 			}
-		} else {
-			if len(previous.Members) != len(roster.Members) || previous.Members[i].Worker != worker.Predecessor {
-				return SnajpagentArchiveCohort{}, zeroPlan, sessionlaunch.ErrHeld
-			}
-			requestID = previous.Members[i].Request.RequestID
 		}
 		cuts[m.Selection.Address] = cut
 		continuity, err = continuity.Seal(cut)
@@ -428,7 +433,7 @@ func sampleSnajpagentArchiveMembers(ctx context.Context, services snajpagentArch
 		roleProofs[m.Selection.Address] = teamruntime.SnajpagentLifecycleMember{
 			Member: m, Original: original, Ready: ready, Continuity: continuity, Cut: cut.Sequence,
 		}
-		resultCohort.Members = append(resultCohort.Members, SnajpagentArchiveMemberSeal{ReadySHA256: inputdelivery.Digest(ready),
+		resultCohort.Members = append(resultCohort.Members, SnajpagentArchiveMemberSeal{ReadySHA256: readySHA,
 			FirstInput: ready.FirstInput, Worker: worker.Predecessor, Sampled: cut,
 			Request: sessionview.PrepareShutdownRequest{Owner: ready.Caller.Owner, RequestID: requestID, Watermark: archiveShutdownWatermark(cut)}})
 	}
@@ -442,6 +447,22 @@ func sampleSnajpagentArchiveMembers(ctx context.Context, services snajpagentArch
 	}
 	resultCohort.AttemptsSHA256 = plan.Digest
 	return resultCohort, plan, check(ctx)
+}
+
+// memberQueueEvidence joins the ordered writer to the already validated cohort.
+// A later unbound member still needs its own live Queue read.
+func (c SnajpagentArchiveCohort) memberQueueEvidence(index int, worker supervisor.ManagedResumePredecessor,
+	readySHA string, firstInput sessionview.Receipt,
+) (string, *ownerlaunch.StoppedJournalSnapshot, error) {
+	member := c.Members[index]
+	if member.Worker != worker || member.ReadySHA256 != readySHA || member.FirstInput != firstInput {
+		return "", nil, sessionlaunch.ErrHeld
+	}
+	if member.Request.Generation == 0 {
+		return member.Request.RequestID, nil, nil
+	}
+	cut := c.memberCut(index)
+	return member.Request.RequestID, &cut, nil
 }
 
 func archiveCohortRequestID() (string, error) {

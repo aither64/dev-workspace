@@ -224,7 +224,16 @@ func preflightSnajpagentArchiveCommand(ctx context.Context, options SnajpagentAr
 		}
 		return check(ctx)
 	}
-	access := snajpagentArchiveAccess{locks: locks, target: target, confirm: confirm, read: admit, ownsLifecycle: true,
+	var previous *SnajpagentArchiveRecord
+	if team != nil {
+		previous = team.previous
+	} else {
+		previous, err = previousSnajpagentArchiveQueueRecord(options)
+		if err != nil {
+			return zero, err
+		}
+	}
+	access := snajpagentArchiveAccess{locks: locks, target: target, confirm: confirm, read: admit, ownsLifecycle: true, previous: previous,
 		archiveLifetime: ctx, readLifetime: ctx, communicationExpected: options.CommunicationExpected,
 		requireCommunicationExpired: options.DrainSample != nil, team: teamRead}
 	services := snajpagentArchiveServices{host: host, hostRoot: installed.HostStateRoot, gateway: options.GatewayProvider,
@@ -282,6 +291,22 @@ func preflightSnajpagentArchiveCommand(ctx context.Context, options SnajpagentAr
 		}
 	}
 	return sample, nil
+}
+
+func previousSnajpagentArchiveQueueRecord(options SnajpagentArchivePreflightOptions) (*SnajpagentArchiveRecord, error) {
+	previous := options.ExpectedRecord
+	if previous == nil || previous.Request.Generation == 0 {
+		return nil, nil
+	}
+	// A bound solo sample returns to the command for original-ID lookup.
+	// Only a prepared sample may supply an exact drain target.
+	if previous.Cohort != nil || options.ArchivedFrom != "" || options.CommunicationExpected != nil ||
+		options.DrainSample == nil && previous.Phase != "bound" ||
+		options.DrainSample != nil && (previous.Phase != "prepared" || *options.DrainSample != previous.Sample) ||
+		matchingArchiveCohortOperation(options, *previous) != nil {
+		return nil, sessionlaunch.ErrHeld
+	}
+	return previous, nil
 }
 
 func checkSnajpagentArchiveOperation(options SnajpagentArchivePreflightOptions) error {
