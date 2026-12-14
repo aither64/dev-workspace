@@ -598,9 +598,13 @@ func managedDrainEvidence(data json.RawMessage) (json.RawMessage, error) {
 	delete(request, "Generation")
 	if record["cohort"] != nil {
 		var schema int
-		if json.Unmarshal(record["schema"], &schema) != nil || schema != 4 {
+		completed := bytes.TrimSpace(record["completed_resume"])
+		if json.Unmarshal(record["schema"], &schema) != nil ||
+			!(schema == 4 && len(completed) == 0 || schema == 5 && len(completed) > 0 && completed[0] == '{') {
 			return nil, errors.New("managed drain journal has an unsupported cohort")
 		}
+		// Freeze only shutdown progress. The previous Resume stays in the
+		// retry evidence in full, with its owner and all member custody.
 		if err := freezeManagedDrainCohort(record); err != nil {
 			return nil, err
 		}
