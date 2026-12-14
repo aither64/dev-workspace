@@ -1765,6 +1765,15 @@ func TestSnajpagentArchivedUploadRemainsColdOnly(t *testing.T) {
 	s, scope := f.server, f.audience.receipt
 	s.config.SnajpagentNew = installed
 	record, _, _ := writeTerminalSnajpagentArchiveFixture(t, f, false)
+	originalApp := spec.Descriptor.AppStorePath
+	if s.config.PackageRoot == originalApp {
+		t.Fatal("fixture reader must differ from the original app")
+	}
+	inv := retainedInventory{SnajpagentInventoryScope: SnajpagentInventoryScope{RecoveryApp: s.config.PackageRoot}}
+	terminal, _, err := readSnajpagentArchivedRecord(scope, record.OperationID)
+	if err != nil || !inv.canRecoverArchivedApp(originalApp, terminal) {
+		t.Fatalf("crossed app held the annotated cold-only archive: %v", err)
+	}
 	archived, err := s.openSnajpagentArchivedHistory(ctx, scope)
 	if err != nil {
 		t.Fatal("proved archived upload was held", err)

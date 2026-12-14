@@ -18,6 +18,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/primaryselection"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlifecycle"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/stop"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	"github.com/aither64/dev-workspace/portal/internal/userstate"
@@ -149,6 +150,56 @@ func TestSnajpagentInventoryEmptyAndOrdinary(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertInventory(t, scope, "absent")
+
+	if err := provisionSnajpagentArchiveFixture(t.Context(), s, 2); err != nil {
+		t.Fatal(err)
+	}
+	scope.HostStateRoot = t.TempDir()
+	scope.ManagedSessionV1 = true
+	scope.IncludeRetired = true
+	assertInventory(t, scope, "absent")
+
+	scope.IncludeRetired = false
+	scope.RecoveryNative = "/nix/store/" + strings.Repeat("a", 32) + "-native/bin/snajpagent"
+	assertInventory(t, scope, "unknown")
+	scope.RecoveryApp = "/nix/store/" + strings.Repeat("b", 32) + "-app"
+	assertInventory(t, scope, "recovery", "archive-drained")
+}
+
+func TestSnajpagentInventoryArchivedApp(t *testing.T) {
+	original := "/nix/store/" + strings.Repeat("a", 32) + "-app"
+	candidate := "/nix/store/" + strings.Repeat("b", 32) + "-app"
+
+	// Exercise the package policy at the terminal join. Native and root
+	// qualification are separate prerequisites before this policy is applied.
+	for _, tc := range []struct {
+		name      string
+		cohort    bool
+		covered   bool
+		crossedOK bool
+	}{
+		{name: "resumable solo", covered: true},
+		{name: "resumable team", cohort: true, covered: true},
+		{name: "cold team", cohort: true},
+		{name: "cold solo", crossedOK: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			record := SnajpagentArchiveRecord{Receipt: &sessionview.PrepareShutdownReceipt{
+				Proof: sessionview.PrepareShutdownProof{DirectCovered: tc.covered},
+			}}
+			if tc.cohort {
+				record.Cohort = &SnajpagentArchiveCohort{}
+			}
+			inv := retainedInventory{SnajpagentInventoryScope: SnajpagentInventoryScope{RecoveryApp: original}}
+			if !inv.canRecoverArchivedApp(original, record) {
+				t.Fatal("original app reader held")
+			}
+			inv.RecoveryApp = candidate
+			if got := inv.canRecoverArchivedApp(original, record); got != tc.crossedOK {
+				t.Fatalf("crossed app reader admitted = %t, want %t", got, tc.crossedOK)
+			}
+		})
+	}
 }
 
 func TestSnajpagentInventoryOrdinaryGoalTemporary(t *testing.T) {

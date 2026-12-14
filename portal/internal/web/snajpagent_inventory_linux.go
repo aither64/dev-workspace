@@ -36,7 +36,7 @@ const retainedInventoryEntries = 32768
 type SnajpagentInventoryScope struct {
 	WorkspaceName, Workspace, UserStateRoot string
 	HostStateRoot, HostHelper               string
-	RecoveryNative, NixStore                string
+	RecoveryApp, RecoveryNative, NixStore   string
 	IncludeRetired                          bool
 	ManagedSessionV1                        bool
 }
@@ -115,6 +115,9 @@ func ReadSnajpagentInventory(ctx context.Context, scope SnajpagentInventoryScope
 	inv := retainedInventory{ctx: ctx, SnajpagentInventoryScope: scope,
 		seal: map[string]inventoryStamp{}, facts: map[string]*retainedSession{}, phases: map[string]bool{}}
 	if scope.RecoveryNative != "" {
+		if !snajpagentAppStorePath.MatchString(scope.RecoveryApp) {
+			return unknown
+		}
 		inv.drains = make(map[string]SnajpagentArchiveSample)
 	}
 	if inv.drains != nil || scope.IncludeRetired {
@@ -1075,8 +1078,18 @@ func (inv *retainedInventory) inspectArchivedRecovery(scope SnajpagentReceiptSco
 	if hasRoster && inv.retainCohortDrain(id, record, roster) != nil {
 		return retainedInventoryUnsafe
 	}
+	if !inv.canRecoverArchivedApp(app, record) {
+		return retainedInventoryUnsafe
+	}
 	inv.drains[id] = record.LeadCut()
 	return nil
+}
+
+// canRecoverArchivedApp applies to a verified terminal record, whose prepared
+// receipt carries the stopped lead's coverage. Cohort custody and replacement
+// require the original app even when the candidate links the same native binary.
+func (inv *retainedInventory) canRecoverArchivedApp(app string, record SnajpagentArchiveRecord) bool {
+	return app == inv.RecoveryApp || (record.Cohort == nil && !record.Receipt.Proof.DirectCovered)
 }
 
 func (inv *retainedInventory) retainCohortDrain(id string, record SnajpagentArchiveRecord, roster teamruntime.SnajpagentRoster) error {

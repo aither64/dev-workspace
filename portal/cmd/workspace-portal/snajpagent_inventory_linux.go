@@ -158,7 +158,7 @@ func readSnajpagentForwardRecovery(ctx context.Context, options retainedInventor
 	if retired {
 		scope.IncludeRetired = true
 	} else {
-		scope.RecoveryNative = pair.native
+		scope.RecoveryApp, scope.RecoveryNative = options.packageRoot, pair.native
 	}
 	return portalweb.ReadSnajpagentInventory(ctx, scope, func(ctx context.Context) error {
 		current, err := loadInstalledSnajpagentNewAuthority()

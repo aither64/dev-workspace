@@ -692,6 +692,11 @@ read mode, an unchanged maintenance setting, and matching inventory results
 from the selected and candidate packages under the exclusive transition lock.
 Each retained session needs its completed archive drain, the exact stopped
 journal, and its original app root with the qualified native executable.
+If an archived session has team members or its journal is marked as resumable,
+both packages must use the original application store path. For a solo session
+limited to cold access, a compatible switch preserves access to the history and
+the option to delete the session. Revive remains unavailable for that session.
+
 Unregistration separately verifies completed removal and stopped custody
 for every retained instance. These reads leave the recovery files available.
 
