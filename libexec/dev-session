@@ -942,15 +942,11 @@ module DevSession
       receipt = WorkspaceSessionBackends.read!(receipt_path, maximum: 12 * MAX_MESSAGE_BYTES + 16_384)
       request = receipt['request']
       identity = receipt['snajpagent']
-      fork = receipt['schema'].eql?(7) && request.is_a?(Hash) && request['kind'] == 'fork'
-      plan = receipt['schema'].eql?(8) && request.is_a?(Hash) && request['kind'] == 'plan' &&
-             request['plan'].is_a?(Hash) && !request.key?('fork')
-      new_input = receipt['schema'].eql?(6) && request.is_a?(Hash) && request['kind'] == 'new'
+      kind = snajpagent_creation_kind(receipt, slug)
+      fork = kind == 'fork'
       unless Digest::SHA256.hexdigest(read_bounded_file(receipt_path, 'snajpagent receipt', max_size: 12 * MAX_MESSAGE_BYTES + 16_384)) == receipt_sha256 &&
              receipt['workspace'] == workspace && receipt['workspaceName'] == @env['DEV_WORKSPACE_NAME'] &&
-             WorkspaceSessionBackends.hex?(receipt['receiptId']) && request.is_a?(Hash) && request.values_at('backend', 'slug') == ['snajpagent', slug] &&
-             ((fork && request['fork'].is_a?(Hash) && !request.key?('initialInput')) ||
-              ((new_input || plan) && request.dig('initialInput', 'text').is_a?(String))) &&
+             WorkspaceSessionBackends.hex?(receipt['receiptId']) && kind &&
              [true, false].include?(request['sensitive']) &&
              identity.is_a?(Hash) && identity['backendContract'].eql?(1) && WorkspaceSessionBackends.hex?(identity['sessionIncarnation']) &&
              receipt['deletionHistorySha256'] == completed_removal_history(slug)
@@ -960,6 +956,9 @@ module DevSession
       if binding && (binding.values_at('backend', 'backend_contract', 'creation_receipt_id', 'session_incarnation') !=
                      ['snajpagent', 1, receipt['receiptId'], identity['sessionIncarnation']])
         raise Error, 'snajpagent New tracking has a foreign binding'
+      end
+      if fork && path_exists?(File.join(destination, "#{slug}.#{receipt.fetch('receiptId')}.initial-input.json"))
+        raise Error, 'snajpagent Fork tracking lacks exact inherited seed proof'
       end
       if phase == 'ready'
         if fork
@@ -1025,6 +1024,25 @@ module DevSession
     rescue WorkspaceSessionBackends::Error, SystemCallError, TypeError, KeyError
       raise Error, 'snajpagent New tracking evidence could not be verified'
     end
+
+    def snajpagent_creation_kind(receipt, slug)
+      request = receipt['request']
+      return unless receipt['schema'].is_a?(Integer) && request.is_a?(Hash) &&
+                    request.values_at('backend', 'slug') == ['snajpagent', slug]
+
+      case [receipt['schema'], request['kind']]
+      when [7, 'fork']
+        return 'fork' if request['fork'].is_a?(Hash) && request.dig('fork', 'seed').is_a?(Hash) &&
+                         valid_part?(request.dig('fork', 'sourceSlug')) && request.dig('fork', 'sourceSlug') != slug &&
+                         %w[initialInput preparationId preparationDigest plan].none? { |key| request.key?(key) }
+      when [6, 'new'], [8, 'plan']
+        kind = request['kind']
+        return kind if request['initialInput'].is_a?(Hash) && request.dig('initialInput', 'text').is_a?(String) &&
+                       !request.key?('fork') && (kind == 'plan' ? request['plan'].is_a?(Hash) : !request.key?('plan'))
+      end
+      nil
+    end
+    private :snajpagent_creation_kind
 
     def require_snajpagent_tracking_exclusive!(fd, path)
       inherited = File.for_fd(fd, autoclose: false)
@@ -8810,7 +8828,10 @@ module DevSession
               valid_removal_worktree_inventory?(slug, data['worktrees']))
         raise Error, "invalid removal journal: #{path}"
       end
-      validate_removal_recovery!(slug, data)
+      recovery = validate_removal_recovery!(slug, data)
+      if data['schema'] == 3
+        verify_snajpagent_removal_origin!(slug, data, recovery, completed: data['phase'] == 'removed')
+      end
       metadata_path = File.join(data.fetch('recovery'), 'recovery.json')
       if path != metadata_path && path_exists?(metadata_path)
         metadata = read_private_json_object(metadata_path, 'removal recovery owner', max_size: AUTHORITY_MAX_SIZE, mode: 0o600)
@@ -9953,15 +9974,20 @@ module DevSession
       unless direct_team_state_present?(slug) == sample.key?('cohort')
         raise Error, 'managed snajpagent deletion has no exclusive original owner'
       end
-      receipt_id = sample.dig('sample', 'receipt_id')
-      receipt_digest = sample.dig('sample', 'receipt_sha256')
       receipt_path, = WorkspaceSessionBackends.creation_paths(@workspace_state_root, workspace, slug)
-      receipt = WorkspaceSessionBackends.read!(receipt_path, maximum: 12 * MAX_MESSAGE_BYTES + 16_384)
-      unless receipt['receiptId'] == receipt_id && Digest::SHA256.file(receipt_path).hexdigest == receipt_digest &&
-             sample.dig('sample', 'target', 'session', 'Incarnation') == manifest.dig('backend', 'session_incarnation')
+      receipt, kind = snajpagent_removal_creation!(slug, sample.fetch('sample'), receipt_path)
+      preparation = receipt.dig('request', 'preparationId')
+      expected_creation = {'state' => 'ready'}
+      if kind == 'fork'
+        source = receipt.dig('request', 'fork', 'sourceSlug')
+      else
+        expected_creation.merge!('goal_sha256' => Digest::SHA256.hexdigest(receipt.dig('request', 'initialInput', 'text')),
+                                 'initial_goal_sent' => true)
+      end
+      unless manifest['creation'] == expected_creation && manifest['forked_from'] == source &&
+             manifest.dig('backend', 'session_incarnation') == receipt.dig('snajpagent', 'sessionIncarnation')
         raise Error, 'managed snajpagent deletion target changed'
       end
-      preparation = receipt.dig('request', 'preparationId')
       stat = File.lstat(tracking)
       capture = {
         'schema' => 3, 'snajpagent' => sample,
@@ -9971,10 +9997,14 @@ module DevSession
       capture['snajpagent_archive_operation'] = origin if origin
       capture['snajpagent_tracking']['preparation'] = preparation if preparation
       paths = snajpagent_removal_paths(slug, capture)
-      required = %w[binding creation continuation input]
+      required = %w[binding creation continuation]
+      required << 'input' unless kind == 'fork'
       required << 'archive' if origin
       required << 'roster' if sample.key?('cohort')
       capture['snajpagent_selectors'] = paths.filter_map do |name, path|
+        if name == 'input' && kind == 'fork' && path_exists?(path)
+          raise Error, 'unexpected managed snajpagent selector'
+        end
         if path_exists?(path)
           [name, name == 'roster' ? snajpagent_removal_roster_digest(path) : snajpagent_removal_file_digest(path)]
         elsif required.include?(name)
@@ -9983,6 +10013,8 @@ module DevSession
       end.to_h
       validate_snajpagent_removal!(slug, capture.merge('tracking' => tracking == archive_dir(slug) ? 'archive' : 'work',
                                                        'operation_id' => operation_id, 'phase' => 'prepared'))
+      continuation = snajpagent_removal_evidence!(paths.fetch('continuation'), capture.fetch('snajpagent_selectors').fetch('continuation'))
+      require_snajpagent_removal_origin!(sample.fetch('sample'), receipt, kind, continuation)
       capture
     end
 
@@ -10029,7 +10061,7 @@ module DevSession
              tracking['device'].is_a?(Integer) && tracking['device'] >= 0 &&
              tracking['inode'].is_a?(Integer) && tracking['inode'].positive? &&
              WorkspaceSessionBackends.hex?(tracking['manifest_sha256']) &&
-             selectors.is_a?(Hash) && (%w[binding creation continuation input] - selectors.keys).empty? &&
+             selectors.is_a?(Hash) && (%w[binding creation continuation] - selectors.keys).empty? &&
              selectors.key?('archive') == !origin.nil? && !(selectors.key?('preparation') && selectors.key?('mapping')) &&
              selectors.key?('roster') == record.key?('cohort') &&
              selectors['roster'] == snajpagent_removal_roster_expected(record, terminal: !origin.nil?) &&
@@ -10040,6 +10072,90 @@ module DevSession
       end
     rescue KeyError, TypeError, NoMethodError
       raise Error, 'invalid managed snajpagent removal evidence'
+    end
+
+    def snajpagent_removal_evidence!(path, digest, maximum: 1 << 20)
+      reject_symlink_components!(File.dirname(path), 'managed snajpagent selector directory')
+      record = WorkspaceSessionBackends.read!(path, maximum:)
+      unless Digest::SHA256.file(path).hexdigest == digest
+        raise Error, 'managed snajpagent selector changed during deletion'
+      end
+      record
+    rescue WorkspaceSessionBackends::Error, SystemCallError
+      raise Error, 'managed snajpagent selector changed during deletion'
+    end
+
+    def snajpagent_removal_creation!(slug, sample, path)
+      receipt = snajpagent_removal_evidence!(path, sample['receipt_sha256'], maximum: 12 * MAX_MESSAGE_BYTES + 16_384)
+      identity = receipt['snajpagent']
+      kind = snajpagent_creation_kind(receipt, slug)
+      unless kind && identity.is_a?(Hash) && identity['backendContract'].eql?(1) &&
+             receipt.values_at('workspace', 'receiptId') == [workspace, sample['receipt_id']] &&
+             identity['leadIncarnation'] == sample['lead_incarnation'] &&
+             sample.dig('target', 'session') == {'Workspace' => workspace, 'Slug' => slug, 'Incarnation' => identity['sessionIncarnation']}
+        raise Error, 'managed snajpagent deletion target changed'
+      end
+      [receipt, kind]
+    end
+
+    def require_snajpagent_removal_origin!(sample, receipt, kind, continuation)
+      request = receipt.fetch('request')
+      if kind == 'fork'
+        seed = request.fetch('fork').fetch('seed')
+        sequence, operation = 2, seed['operation']
+        proved = continuation['phase'] == 'fork-proved' && !continuation.key?('input') &&
+          continuation.dig('owner', 'SessionID') == seed['child'] && continuation.dig('spec', 'worker', 'fork') == seed
+      else
+        input = continuation['input']
+        operation = request.dig('initialInput', 'operationId')
+        sequence = input['Sequence'] if input.is_a?(Hash)
+        proved = continuation['phase'] == 'input-proved' && input.is_a?(Hash) &&
+          input.values_at('RequestID', 'Status', 'Event') == [operation, 'committed', 'input_received']
+      end
+      spec = continuation['spec']
+      unless proved && continuation['schema'].eql?(1) && spec.is_a?(Hash) &&
+             spec.values_at('receipt_id', 'lead_incarnation', 'initial_operation_id') ==
+               [sample['receipt_id'], sample['lead_incarnation'], operation] &&
+             operation.is_a?(String) && operation.match?(/\A[0-9a-f]{32}\z/) && sequence.is_a?(Integer) && sequence.positive? &&
+             sample['initial_seq'].eql?(sequence) && sample['initial_request_id'] == operation
+        raise Error, 'invalid managed snajpagent removal evidence'
+      end
+    end
+
+    def verify_snajpagent_removal_origin!(slug, removal, recovery, completed: false)
+      paths = snajpagent_removal_paths(slug, removal)
+      selectors = removal.fetch('snajpagent_selectors')
+      directory = File.join(recovery, 'snajpagent-selectors')
+      WorkspaceSessionBackends.private_directory!(directory) if path_exists?(directory)
+      before_moves = removal_phase_before?(removal, 'worktrees_removed')
+      after_moves = !removal_phase_before?(removal, 'runtime_retired')
+      selector_path = lambda do |name|
+        source = paths.fetch(name)
+        target = File.join(directory, name + '.json')
+        return target if completed
+
+        have_source, have_target = path_exists?(source), path_exists?(target)
+        if have_source == have_target || before_moves && have_target || after_moves && have_source
+          raise Error, 'managed snajpagent selector changed during deletion'
+        end
+        have_source ? source : target
+      end
+      sample = removal.fetch('snajpagent').fetch('sample')
+      receipt, kind = snajpagent_removal_creation!(slug, sample, selector_path.call('creation'))
+      unless removal.dig('snajpagent_tracking', 'preparation') == receipt.dig('request', 'preparationId')
+        raise Error, 'invalid managed snajpagent removal evidence'
+      end
+      if kind == 'fork'
+        if selectors.key?('input') || path_exists?(paths.fetch('input')) || path_exists?(File.join(directory, 'input.json'))
+          raise Error, 'unexpected managed snajpagent selector'
+        end
+      elsif !selectors.key?('input') || snajpagent_removal_file_digest(selector_path.call('input')) != selectors['input']
+        raise Error, 'managed snajpagent deletion is missing original custody'
+      end
+      continuation = snajpagent_removal_evidence!(selector_path.call('continuation'), selectors.fetch('continuation'))
+      require_snajpagent_removal_origin!(sample, receipt, kind, continuation)
+    rescue WorkspaceSessionBackends::Error => e
+      raise Error, e.message
     end
 
     def recheck_snajpagent_removal_tracking!(slug, removal, path)
@@ -10077,10 +10193,13 @@ module DevSession
     def verify_completed_snajpagent_removal!(slug, removal)
       validate_snajpagent_removal!(slug, removal)
       recovery = validate_removal_recovery!(slug, removal)
+      verify_snajpagent_removal_origin!(slug, removal, recovery, completed: true)
       recheck_snajpagent_removal_tracking!(slug, removal, File.join(recovery, removal.fetch('tracking')))
       directory = File.join(recovery, 'snajpagent-selectors')
       WorkspaceSessionBackends.private_directory!(directory)
       removal.fetch('snajpagent_selectors').each do |name, digest|
+        next if %w[creation continuation input].include?(name) # Verified with the origin above.
+
         path = File.join(directory, name + '.json')
         if name == 'roster'
           digest = snajpagent_removal_roster_expected(removal.fetch('snajpagent'), terminal: true)

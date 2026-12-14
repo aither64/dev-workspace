@@ -15,6 +15,27 @@ class DevSessionTest < Minitest::Test
     assert_managed_delete_retains_selectors(cohort: true, resumed: true)
   end
 
+  def test_snajpagent_fork_delete_requires_absence_in_original_and_retired_selectors
+    assert_managed_delete_retains_selectors(cohort: false, kind: 'fork')
+  end
+
+  def test_snajpagent_archived_fork_delete_preserves_the_original_archive_selector
+    assert_managed_delete_retains_selectors(cohort: false, kind: 'fork', archived: true)
+  end
+
+  def test_snajpagent_plan_delete_keeps_the_original_input
+    assert_managed_delete_retains_selectors(cohort: false, kind: 'plan')
+  end
+
+  def test_snajpagent_delete_rejects_missing_input_and_crossed_origin
+    assert_managed_delete_retains_selectors(cohort: false, kind: 'new', invalid: :missing_input)
+    assert_managed_delete_retains_selectors(cohort: false, kind: 'plan', invalid: :missing_input)
+    assert_managed_delete_retains_selectors(cohort: false, kind: 'fork', invalid: :fork_source)
+    assert_managed_delete_retains_selectors(cohort: false, kind: 'fork', invalid: :operation)
+    assert_managed_delete_retains_selectors(cohort: false, kind: 'fork', invalid: :phase)
+    assert_managed_delete_retains_selectors(cohort: false, kind: 'fork', invalid: :schema)
+  end
+
   def test_snajpagent_cohort_capacity_holds_before_the_lifecycle_fence
     with_workspace do |workspace|
       slug = '2026-06-06-managed-delete'
@@ -29,7 +50,7 @@ class DevSessionTest < Minitest::Test
     end
   end
 
-  def assert_managed_delete_retains_selectors(cohort:, resumed: false)
+  def assert_managed_delete_retains_selectors(cohort:, resumed: false, kind: 'new', invalid: nil, archived: false)
     with_workspace do |workspace|
       slug = '2026-06-06-managed-delete'
       operation = 'a' * 64
@@ -37,22 +58,63 @@ class DevSessionTest < Minitest::Test
       runner = runner_for(workspace, authority_dir: authority)
       runner.ensure_tracking_files(slug)
       tracking = File.join(workspace, 'work', slug)
+      if archived
+        archive_operation = '8' * 64
+        set_lifecycle(workspace, slug, 'archived')
+        destination = File.join(workspace, 'archive', slug)
+        FileUtils.mkdir_p(File.dirname(destination))
+        File.rename(tracking, destination)
+        Dir.rmdir(File.join(workspace, 'worktrees', slug))
+        tracking = destination
+      end
+      fork = kind == 'fork'
+      caption = kind == 'new' ? '' : 'Approved Plan body'
+      input_operation = '4' * 32
+      initial_sequence = fork ? 2 : 7
+      source = '2026-06-05-fork-parent'
+      lead = '1' * 32
       manifest = {
         'schema' => 8, 'slug' => slug, 'backend' => {'kind' => 'snajpagent', 'contract' => 1, 'session_incarnation' => 'b' * 64},
-        'repositories' => [], 'creation' => {'state' => 'ready', 'goal_sha256' => 'e' * 64, 'initial_goal_sent' => true}
+        'repositories' => [], 'creation' => {'state' => 'ready'}
       }
+      if fork
+        manifest['forked_from'] = invalid == :fork_source ? '2026-06-05-different-parent' : source
+      else
+        manifest.fetch('creation').merge!('goal_sha256' => Digest::SHA256.hexdigest(caption), 'initial_goal_sent' => true)
+      end
+      if archived
+        manifest.merge!('archive_operation_id' => archive_operation, 'finalized_at' => '2026-06-06T00:00:00Z')
+      end
       manifest_path = File.join(tracking, 'portal.yml')
       File.write(manifest_path, YAML.dump(manifest))
       digest = Digest::SHA256.file(manifest_path).hexdigest
       state = File.join(workspace, '.xdg-state', 'dev-workspaces')
       receipt_id = 'c' * 64
-      receipt = {'receiptId' => receipt_id, 'request' => {'slug' => slug}}
+      request = {'backend' => 'snajpagent', 'slug' => slug, 'kind' => kind, 'automaticGoal' => kind == 'new'}
+      spec = {'receipt_id' => receipt_id, 'lead_incarnation' => 'd' * 64, 'initial_operation_id' => input_operation, 'worker' => {}}
+      continuation = {'schema' => 1, 'spec' => spec, 'owner' => {'SessionID' => lead}}
+      if fork
+        seed = {'child' => lead, 'operation' => input_operation}
+        request['fork'] = {'sourceSlug' => source, 'seed' => seed}
+        spec['worker']['fork'] = seed
+        continuation['phase'] = invalid == :phase ? 'input-proved' : 'fork-proved'
+      else
+        request['initialInput'] = {'text' => caption, 'operationId' => input_operation}
+        request['initialInput']['attachmentIds'] = ['fixture-upload'] if kind == 'new'
+        request['plan'] = {'sourceSlug' => source} if kind == 'plan'
+        continuation['phase'] = 'input-proved'
+        continuation['input'] = {'RequestID' => input_operation, 'Sequence' => initial_sequence, 'Status' => 'committed', 'Event' => 'input_received'}
+      end
+      receipt = {'schema' => {'new' => 6, 'fork' => 7, 'plan' => 8}.fetch(kind), 'workspace' => workspace, 'receiptId' => receipt_id,
+                 'request' => request, 'snajpagent' => {'backendContract' => 1, 'sessionIncarnation' => 'b' * 64, 'leadIncarnation' => 'd' * 64}}
+      receipt['schema'] = 7.0 if invalid == :schema
       receipt_bytes = JSON.generate(receipt) + "\n"
       sample = {
-        'schema' => 1, 'phase' => 'sampled', 'operation_id' => operation, 'prepare' => {'Generation' => 0},
+        'schema' => 1, 'phase' => 'sampled', 'operation_id' => archive_operation || operation, 'prepare' => {'Generation' => 0},
         'sample' => {'target' => {'session' => {'Workspace' => workspace, 'Slug' => slug, 'Incarnation' => 'b' * 64}},
                      'receipt_id' => receipt_id, 'receipt_sha256' => Digest::SHA256.hexdigest(receipt_bytes),
-                     'lead_incarnation' => 'd' * 64}
+                     'lead_incarnation' => 'd' * 64, 'initial_seq' => initial_sequence,
+                     'initial_request_id' => invalid == :operation ? '5' * 32 : input_operation}
       }
       if cohort
         original_roster = JSON.generate({'schema' => 6, 'irc' => {'state' => 'enabled'}}) + "\n"
@@ -74,7 +136,9 @@ class DevSessionTest < Minitest::Test
           'members' => [{'worker' => {}, 'ready' => {}}]
         }
       end
-      paths = runner.send(:snajpagent_removal_paths, slug, {'snajpagent' => sample, 'snajpagent_tracking' => {}})
+      sample.merge!('phase' => 'drained', 'prepare' => {'Generation' => 7}, 'receipt' => {}, 'drained' => {}) if archived
+      paths = runner.send(:snajpagent_removal_paths, slug, {'snajpagent' => sample, 'snajpagent_tracking' => {},
+                                                          'snajpagent_archive_operation' => archive_operation})
       binding = {
         'schema' => 1, 'workspace' => workspace, 'slug' => slug, 'backend' => 'snajpagent', 'backend_contract' => 1,
         'session_incarnation' => 'b' * 64, 'creation_receipt_id' => receipt_id, 'revision' => 3, 'state' => 'ready',
@@ -84,8 +148,10 @@ class DevSessionTest < Minitest::Test
         binding['revision'] = 5
         binding['conversations'] << {'address' => 'implementer0', 'incarnation' => '9' * 64, 'native_id' => '2' * 32, 'state' => 'ready'}
       end
-      expected = {'creation' => receipt_bytes, 'binding' => JSON.generate(binding), 'continuation' => '{}', 'input' => '{}'}
+      expected = {'creation' => receipt_bytes, 'binding' => JSON.generate(binding), 'continuation' => JSON.generate(continuation)}
+      expected['input'] = '{}' unless fork || invalid == :missing_input
       expected['roster'] = original_roster if cohort
+      expected['archive'] = JSON.generate(sample) if archived
       expected.each do |name, bytes|
         FileUtils.mkdir_p(File.dirname(paths.fetch(name)), mode: 0700)
         File.write(paths.fetch(name), bytes, perm: 0600)
@@ -94,7 +160,7 @@ class DevSessionTest < Minitest::Test
       File.write(shared, 'retained workspace claim')
       calls = []
       runner.define_singleton_method(:snajpagent_archive_command) do |action, target, id, archived_from:|
-        raise 'foreign managed removal' unless target == slug && id == operation && archived_from.nil?
+        raise 'foreign managed removal' unless target == slug && id == operation && archived_from == archive_operation
         calls << action
         if action == 'delete-preflight'
           sample
@@ -119,20 +185,52 @@ class DevSessionTest < Minitest::Test
       end
 
       confirmation = runner.delete_confirmation_target(slug)
+      delete = -> { runner.delete(slug, as_is: true, force: false, operation_id: operation, confirmed_target: confirmation) }
+      if invalid
+        error = assert_raises(DevSession::Error, &delete)
+        expected_error = case invalid
+                         when :missing_input then 'managed snajpagent deletion is missing original custody'
+                         when :fork_source, :schema then 'managed snajpagent deletion target changed'
+                         else 'invalid managed snajpagent removal evidence'
+                         end
+        assert_equal(expected_error, error.message)
+        assert_equal(['delete-preflight'], calls)
+        assert(File.exist?(manifest_path))
+        refute(File.exist?(runner.send(:lifecycle_journal_file, slug, 'delete')))
+        next
+      end
       assert_equal('fixture interrupted after metadata sync',
         assert_raises(DevSession::Error) { runner.delete(slug, as_is: true, force: false, operation_id: operation, confirmed_target: confirmation) }.message)
       recovery = removal_recovery(workspace, slug)
-      assert_equal('sampled', JSON.parse(File.read(File.join(recovery, 'recovery.json'))).dig('snajpagent', 'phase'))
+      assert_equal(sample.fetch('phase'), JSON.parse(File.read(File.join(recovery, 'recovery.json'))).dig('snajpagent', 'phase'))
       refute(File.exist?(runner.send(:lifecycle_journal_file, slug, 'delete')))
       assert_raises(DevSession::Error) { runner.delete(slug, as_is: true, force: false, operation_id: 'f' * 64) }
       assert_equal(['delete-preflight'], calls)
 
-      runner.delete(slug, as_is: true, force: false, operation_id: operation, confirmed_target: confirmation)
+      if fork
+        runner.define_singleton_method(:move_to_removal_recovery!) do |source_path, destination, name|
+          super(source_path, destination, name)
+          if name == 'creation.json' && File.basename(destination) == 'snajpagent-selectors' && !@test_selectors_interrupted
+            @test_selectors_interrupted = true
+            raise DevSession::Error, 'fixture interrupted during selector move'
+          end
+        end
+        assert_equal('fixture interrupted during selector move', assert_raises(DevSession::Error, &delete).message)
+        assert(File.exist?(File.join(recovery, 'snajpagent-selectors', 'creation.json')))
+        assert(File.exist?(paths.fetch('continuation')))
+        [paths.fetch('input'), File.join(recovery, 'snajpagent-selectors', 'input.json')].each do |stray|
+          File.write(stray, '{}', perm: 0600)
+          assert_raises(DevSession::Error, &delete)
+          assert(File.exist?(paths.fetch('continuation')))
+          File.unlink(stray)
+        end
+      end
+      delete.call
       assert_equal(%w[delete-preflight delete-continue], calls)
       marker = JSON.parse(File.read(File.join(recovery, 'recovery.json')))
       assert_equal([3, 'removed', operation], marker.values_at('schema', 'phase', 'operation_id'))
       assert_equal(sample.fetch('completed_resume'), marker.dig('snajpagent', 'completed_resume')) if resumed
-      assert_equal(digest, Digest::SHA256.file(File.join(recovery, 'work', 'portal.yml')).hexdigest)
+      assert_equal(digest, Digest::SHA256.file(File.join(recovery, archived ? 'archive' : 'work', 'portal.yml')).hexdigest)
       if cohort
         assert_equal(sample.dig('cohort', 'roster_sha256'), marker.dig('snajpagent_selectors', 'roster'))
         expected['roster'] = revoked_roster
@@ -143,6 +241,15 @@ class DevSessionTest < Minitest::Test
       end
       assert_equal('retained workspace claim', File.read(shared))
       assert_equal(Digest::SHA256.hexdigest(operation), runner.send(:completed_removal_history, slug))
+      if fork
+        refute(marker.fetch('snajpagent_selectors').key?('input'))
+        stray = File.join(recovery, 'snajpagent-selectors', 'input.json')
+        File.write(stray, '{}', perm: 0600)
+        assert_raises(DevSession::Error) { runner.send(:completed_removal_history, slug) }
+      elsif kind == 'plan'
+        File.unlink(File.join(recovery, 'snajpagent-selectors', 'input.json'))
+        assert_raises(DevSession::Error) { runner.send(:completed_removal_history, slug) }
+      end
     end
   end
 
