@@ -169,6 +169,7 @@ const {chromium, firefox, expect} = require("@playwright/test");
       await page.reload();
       await expect(values).toContainText("Archiving session records: archived tracking changed during recovery:");
       await expect(page.locator("#auto-archive-details")).not.toHaveAttribute("open");
+      await page.locator("#settings-tab-automation").click();
       await page.locator("#auto-archive-details summary").click();
       await expect(page.locator("#auto-archive-details pre")).toContainText(failure.last_attempt_error);
       failure.result = "archived";
@@ -177,6 +178,7 @@ const {chromium, firefox, expect} = require("@playwright/test");
       await page.reload();
       await expect(values).toHaveText("Session archived.");
       await expect(page.locator("#auto-archive-details")).not.toHaveAttribute("open");
+      await page.locator("#settings-tab-automation").click();
       await page.locator("#auto-archive-details summary").click();
       await expect(page.locator("#auto-archive-details pre")).toContainText("The cached observation is older than two hours.");
       // Completion must clear the historical warning and reload the final page.
@@ -290,6 +292,29 @@ const {chromium, firefox, expect} = require("@playwright/test");
         }
         racingRead = 0;
       }
+      const diagnostic = "command failed with exit 1: /nix/store/" + "x".repeat(1400) +
+        "\nworkspace-portal: archive preparation ready authority changed";
+      operation = {kind: "archive", state: "failed", phase: "lead_fixing_blockers",
+        receiptId: "receipt-3", options: {}, error: "Activate the retained lead before retrying archive preparation.",
+        archivePreparation: {state: "failed", check: {blockers: [{message: diagnostic}]}}};
+      await page.goto(process.argv[2] + "/example/");
+      await expect(operationDetail).toContainText("ready authority changed");
+      await expect(operationDetail).not.toContainText("/nix/store/");
+      await expect(page.locator("#archive-preparation-details pre")).toContainText(diagnostic);
+      for (const width of [1280, 360]) {
+        await page.setViewportSize({width, height: 720});
+        const retry = page.locator("#lifecycle-operation-retry");
+        await expect(retry).toBeVisible();
+        await expect(retry).toHaveText("Retry archive");
+        assert.equal(await retry.evaluate(button => {
+          const label = document.createRange();
+          label.selectNodeContents(button);
+          const box = button.getBoundingClientRect();
+          return label.getClientRects().length === 1 && box.width >= label.getBoundingClientRect().width &&
+            box.left >= 0 && box.right <= innerWidth && box.bottom <= innerHeight;
+        }), true, "Retry archive should fit on one line inside the viewport");
+      }
+      await page.setViewportSize({width: 1280, height: 720});
       await page.route("**/api/index-status*", async route => {
         const response = await route.fetch(), payload = await response.json();
         payload.authoritative = true;

@@ -1137,13 +1137,18 @@
     const label = String(phase || "starting").replaceAll("_", " ");
     return label.charAt(0).toUpperCase() + label.slice(1);
   };
+  const archiveErrorSummary = message => {
+    const reason = message.split(/\r?\n/).map(line => line.trim())
+      .find(line => line && !line.startsWith("command failed with exit"));
+    return (reason || message).slice(0, 400);
+  };
   const lifecyclePresentation = (operation = {}, pendingKind = "", elapsedMilliseconds = 0) => {
     const kind = operation.kind || pendingKind;
     const label = lifecycleKindLabel(kind);
     const preparation = kind === "archive" && operation.archivePreparation;
     const preparationDetail = detail => {
       if (!preparation || preparation.state === "archiving") return detail;
-      const blocker = preparation.check?.blockers?.[0]?.message;
+      const blocker = archiveErrorSummary(preparation.check?.blockers?.[0]?.message || "");
       return [detail, blocker && !detail.includes(blocker) ? blocker : "",
         "Service cleanup has not started; registered services may still be running. Check Resources → Services."].filter(Boolean).join(" · ");
     };
@@ -1153,7 +1158,7 @@
     }
     if (operation.state === "running") {
       return {
-        detail: preparationDetail(`${operation.progress?.path ? operation.progress.path + " · " : ""}${["checking", "lead_fixing_blockers", "rechecking"].includes(operation.phase) && operation.error ? operation.error + " · " : ""}Running · ${formatElapsed(elapsedMilliseconds)} elapsed`),
+        detail: preparationDetail(`${operation.progress?.path ? operation.progress.path + " · " : ""}${["checking", "lead_fixing_blockers", "rechecking"].includes(operation.phase) && operation.error ? archiveErrorSummary(operation.error) + " · " : ""}Running · ${formatElapsed(elapsedMilliseconds)} elapsed`),
         retry: false,
         title: `${label}: ${operation.progress?.stage || lifecyclePhaseLabel(operation.phase)}`,
         tone: "running",
@@ -1556,13 +1561,12 @@
     if (Array.isArray(state.diagnostics)) {
       const failedAttempt = state.last_attempt_error && ["deferred", "error"].includes(state.result);
       if (failedAttempt) {
-        const reason = state.last_attempt_error.split(/\r?\n/).map(line => line.trim())
-          .find(line => line && !line.startsWith("command failed with exit")) || state.last_attempt_error;
+        const reason = archiveErrorSummary(state.last_attempt_error);
         const step = {prepared: "Stopping session activity", quiesced: "Releasing development clusters",
           clusters_released: "Archiving session records", tracking_archived: "Committing archive records",
           tracking_committed: "Closing conversations", tracking_saved: "Closing conversations", thread_retired: "Stopping session runtime",
           runtime_retired: "Finishing archive", archived: "Finishing archive"}[state.journal?.phase];
-        blockers.push(step ? `${step}: ${reason.slice(0, 400)}` : reason.slice(0, 400));
+        blockers.push(step ? `${step}: ${reason}` : reason);
       }
       for (const entry of state.diagnostics) {
         if (failedAttempt && ["archive_proof_failed", "cleanup_proof_failed", "archive_operation_pending", "observation_stale"].includes(entry.code)) continue;
