@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -18,8 +19,10 @@ import (
 	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 )
 
 type privateProtectedPagingFixture struct {
@@ -29,6 +32,7 @@ type privateProtectedPagingFixture struct {
 	expired                                           atomic.Bool
 	observations, sendChecks                          atomic.Int32
 	read                                              func(context.Context) error
+	observeState                                      func(*sessionview.State)
 }
 
 func newPrivateProtectedPagingFixture(t *testing.T, baseURL string) *privateProtectedPagingFixture {
@@ -103,6 +107,9 @@ func newPrivateProtectedPagingFixtureWithPeer(t *testing.T, baseURL string, peer
 				if f.goals.Load() {
 					state.ActiveGoals.ActiveGoalCount = 1
 				}
+				if f.observeState != nil {
+					f.observeState(&state)
+				}
 				return state, check(ctx)
 			},
 			source: protectedHistorySourceFunc(func(ctx context.Context, read history.PageRequest) (history.NativePage, error) {
@@ -149,6 +156,124 @@ func newPrivateProtectedPagingFixtureWithPeer(t *testing.T, baseURL string, peer
 		return ctx.Err()
 	}, func(ctx context.Context) error { return ctx.Err() })
 	return f
+}
+
+func TestSnajpagentSelectableHistoryWithoutSendOffer(t *testing.T) {
+	peer := newSnajpagentCompositionPeer()
+	peer.selectable = true
+	menu := testSnajpagentSelectionMenu()
+	var config []byte
+	peer.configureRetained = func(receipt *snajpagentCreationReceipt, spec *sessionlaunch.Spec) {
+		request := receipt.Request
+		menu.Profiles[0].HostProvider = request.HostProvider
+		menu.Profiles[0].Models = []providerconfig.LaunchModel{{ID: request.Model, Efforts: []string{request.Effort}}}
+		menu.Initial = providerconfig.Selection{Profile: request.Profile, Model: providerconfig.Model{ID: request.Model, Effort: request.Effort}}
+		prepared, err := providerconfig.PrepareSelectable(selectableProviderConfig(menu), menu)
+		if err != nil {
+			t.Fatal(err)
+		}
+		config = prepared.INI
+		receipt.Snajpagent.ConfigDigest = planDigest(string(config))
+		spec.Worker.ConfigDigest = receipt.Snajpagent.ConfigDigest
+	}
+	f := newPrivateProtectedPagingFixtureWithPeer(t, "", peer)
+	services := f.server.snajpagentHistory.services.protected
+	services.selectionMenu, services.authDirectory = &menu, t.TempDir()
+	lead, err := f.server.openProtectedHistoryLead(t.Context(), f.audience.receipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	custody := lead.custody
+	lead.release()
+	// Supply the canonical retained supervisor record and exact INI. The
+	// mounted reader still reopens them through ReadWorkerLaunch.
+	binding := struct {
+		supervisor.Observation `json:"host"`
+		InstanceDirectory      string `json:"instance_directory"`
+		Executable             string `json:"executable"`
+		AuthDirectory          string `json:"auth_directory,omitempty"`
+		EnvironmentDigest      string `json:"environment_digest"`
+	}{
+		Observation: custody.Supervisor, InstanceDirectory: custody.Spec.InstanceDirectory,
+		Executable:    filepath.Join(custody.Spec.Descriptor.AppStorePath, "bin", "snajpagent"),
+		AuthDirectory: services.authDirectory, EnvironmentDigest: planDigest("fixture environment"),
+	}
+	record, err := json.Marshal(struct {
+		Schema        int                      `json:"schema"`
+		Binding       any                      `json:"binding"`
+		Request       supervisor.WorkerRequest `json:"request"`
+		State         supervisor.WorkerState   `json:"state"`
+		Owner         ownerlaunch.Owner        `json:"owner"`
+		PreviousOwner ownerlaunch.Owner        `json:"previous_owner"`
+	}{Schema: 1, Binding: binding, Request: custody.Spec.Worker, State: supervisor.WorkerReady, Owner: custody.Owner})
+	if err != nil {
+		t.Fatal(err)
+	}
+	directory := filepath.Join(custody.Spec.InstanceDirectory, "members", "lead")
+	if err := os.MkdirAll(directory, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range map[string][]byte{
+		"worker-launch.json": append(record, '\n'), "config-" + custody.Spec.Worker.ID + ".ini": config,
+	} {
+		if err := os.WriteFile(filepath.Join(directory, name), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := f.server.snajpagentSelectionLaunch(t.Context(), custody, lead.receipt); err != nil {
+		t.Fatalf("fixture did not admit its exact selectable launch: %v", err)
+	}
+	f.selected.Store(true)
+	f.send.Store(true)
+	scope := f.mountedLanding(t)
+	for _, step := range []struct {
+		name                               string
+		active, offer, admitSend, withdraw bool
+		model, revision                    string
+		wantPage, wantSend                 bool
+	}{
+		{name: "busy", active: true, model: "subscription-model", wantPage: true},
+		{name: "idle without offer", model: "subscription-model", wantPage: true},
+		{name: "idle with offer", offer: true, admitSend: true, model: "subscription-model", wantPage: true, wantSend: true},
+		{name: "send withdrawn", offer: true, admitSend: true, model: "subscription-model", wantPage: true},
+		{name: "foreign tuple without offer", model: "unconfigured-model"},
+		{name: "busy with an offer", active: true, offer: true, model: "subscription-model"},
+		{name: "mismatched revision", model: "subscription-model", revision: strings.Repeat("e", 64)},
+		{name: "read withdrawn after pin", model: "subscription-model", withdraw: true},
+	} {
+		t.Run(step.name, func(t *testing.T) {
+			f.observeState = func(state *sessionview.State) {
+				state.Provider, state.Model, state.Effort = string(providerconfig.Subscription), step.model, "high"
+				state.ProtectedDirectRevision = step.revision
+				if step.offer {
+					state.ProtectedDirectRevision = state.SettingsRevision
+				}
+				state.Active = step.active
+				if step.active {
+					state.ActiveTurnID = strings.Repeat("a", 32)
+					state.ActiveGoals.TurnID = state.ActiveTurnID
+				}
+			}
+			f.send.Store(step.wantSend)
+			f.withdraw.Store(step.withdraw)
+			beforeChecks := f.sendChecks.Load()
+			result := f.mountedRequest(t, f.path, scope, nil)
+			frontier := result.Header().Get(snajpagentSendFrontierHeader)
+			body := result.Body.String()
+			if (result.Code == http.StatusOK) != step.wantPage ||
+				strings.Contains(body, "Latest answer [masked]") != step.wantPage ||
+				(frontier != "") != step.wantSend || step.wantSend && !messageDigestPattern.MatchString(frontier) {
+				t.Fatalf("page %d, frontier present=%t: %s", result.Code, frontier != "", body)
+			}
+			checks := int32(0)
+			if step.admitSend {
+				checks = 1
+			}
+			if f.sendChecks.Load()-beforeChecks != checks {
+				t.Fatal("unexpected Send authority check")
+			}
+		})
+	}
 }
 
 func TestSnajpagentProtectedHistoryPrivatePaging(t *testing.T) {

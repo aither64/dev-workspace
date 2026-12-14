@@ -58,13 +58,18 @@ func TestSnajpagentSelectableLaunchMapsCurrentPrimaryForSend(t *testing.T) {
 		CatalogRevision: launch.Catalog.Revision, Selectable: true,
 	}}
 	revision := strings.Repeat("c", 64)
-	selected, err := currentSnajpagentSelection(lead, sessionview.State{
+	state := sessionview.State{
 		ManagedNewSelectV1: true, SettingsRevision: revision, ProtectedDirectRevision: revision,
 		Provider: string(providerconfig.Subscription), Model: "subscription-model", Effort: "high",
-	})
+	}
+	selected, err := currentSnajpagentSelection(lead, state)
 	if err != nil || selected.HostProvider != "openai" || selected.Provider != string(providerconfig.Subscription) ||
 		selected.Model != "subscription-model" || selected.Effort != "high" || !validSnajpagentFrontierSelection(selected) {
 		t.Fatalf("current selected Send projection = %+v, %v", selected, err)
+	}
+	state.ProtectedDirectRevision = ""
+	if _, err := currentSnajpagentSelection(lead, state); err == nil {
+		t.Fatal("Send accepted a valid selection without a guarded offer")
 	}
 	if _, err := currentSnajpagentSelection(lead, sessionview.State{
 		ManagedNewSelectV1: true, SettingsRevision: revision, ProtectedDirectRevision: revision,

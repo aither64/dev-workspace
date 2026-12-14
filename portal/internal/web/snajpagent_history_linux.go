@@ -2151,10 +2151,11 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 			}
 			selection = lead.selection
 			if sendEligible && selection.Selectable && services.selectionMenu != nil {
-				selection, err = currentSnajpagentSelection(lead, state)
+				selection, err = observedSnajpagentSelection(lead, state)
 				if err != nil {
 					return sessionlaunch.ErrHeld
 				}
+				sendEligible = state.ProtectedDirectRevision != ""
 			}
 		} else if pinned.recheck(ctx) != nil {
 			return sessionlaunch.ErrHeld
