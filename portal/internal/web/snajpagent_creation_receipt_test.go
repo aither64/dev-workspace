@@ -2,6 +2,7 @@ package web
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -11,9 +12,11 @@ import (
 	"testing"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
+	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 )
@@ -90,6 +93,93 @@ func TestSnajpagentForkReceiptRoundTripHasNoInitialInput(t *testing.T) {
 		if _, err := changed.encode(); err == nil {
 			t.Fatal("invalid Fork receipt encoded")
 		}
+	}
+}
+
+func TestSnajpagentForkReceiptUsesAcceptedIRCParent(t *testing.T) {
+	s, _, parent, spec := snajpagentTextCompositionFixture(t)
+	parent.Request.HostProvider = "fixture-gateway"
+	catalog := codexproviders.Catalog{Providers: []codexproviders.Provider{{
+		ID: parent.Request.HostProvider, Kind: "codex-lb", BaseURL: "https://gateway.invalid/v1", TokenFile: "/run/fixture/gateway",
+	}}}
+	s.config.SnajpagentNew = &SnajpagentNewServices{
+		GatewayProvider: parent.Request.HostProvider, GatewayTurns: GatewayTurnsWrite, ManagedSessionV1: true,
+		readProviderCatalog: func() (codexproviders.Catalog, error) { return catalog, nil },
+	}
+	config, err := s.installedSnajpagentSelection(parent.Request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := providerconfig.Prepare(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent.Snajpagent.IRCControlVersion = 1
+	parent.Snajpagent.ConfigDigest = planDigest(string(snajpagentTeamIRCConfig(prepared.INI, parent.Snajpagent.LeadIncarnation)))
+	spec.Worker.ConfigDigest, spec.Worker.IRCControl = parent.Snajpagent.ConfigDigest, true
+	seed := snajpagentForkFixture().Request.Fork.Seed
+	owner := newSnajpagentCompositionPeer().owner
+	source := snajpagentForkSource{
+		scope: s.snajpagentHistoryScope(parent.Request.Slug), receipt: parent,
+		custody: sessionlaunch.LeadCustody{Spec: spec, Owner: owner},
+		snapshot: history.ForkSnapshot{
+			User: seed.User, Assistant: seed.Assistant, SHA256: history.ForkSnapshotSHA256(seed.User, seed.Assistant),
+			Watermark: history.Watermark{Sequence: seed.Watermark.Sequence, End: seed.Watermark.End, SHA256: seed.Watermark.SHA256},
+		},
+	}
+	if _, err := parent.encode(); err != nil {
+		t.Fatalf("invalid qualified parent fixture: %v", err)
+	}
+	form := snajpagentForkForm{Name: "child", CreationDate: "2026-12-11", Sensitive: true}
+	child, childConfig, err := s.newSnajpagentForkReceipt(t.Context(), source, form)
+	if err != nil {
+		t.Fatalf("Fork from exact IRC-qualified parent held: %v", err)
+	}
+	wire, err := snajpagentAcceptedProvider(childConfig, child, nil)
+	if err != nil || !bytes.Equal(wire, prepared.INI) || child.Snajpagent.IRCControlVersion != 0 ||
+		child.Request.Fork.SourceConfigDigest != parent.Snajpagent.ConfigDigest ||
+		child.Request.Fork.Seed.Source != owner.SessionID || child.Request.Fork.SnapshotSHA256 != source.snapshot.SHA256 {
+		t.Fatalf("Fork lost its source or used the parent config for its child: %v", err)
+	}
+	for _, change := range []struct {
+		name string
+		edit func(*snajpagentForkSource)
+	}{
+		{"wrong held worker digest", func(source *snajpagentForkSource) {
+			source.custody.Spec.Worker.ConfigDigest = planDigest(string(prepared.INI))
+		}},
+		{"wrong original receipt digest", func(source *snajpagentForkSource) {
+			source.receipt.Snajpagent.ConfigDigest = planDigest(string(prepared.INI))
+		}},
+		{"parent suffix omitted from both proofs", func(source *snajpagentForkSource) {
+			source.receipt.Snajpagent.ConfigDigest = planDigest(string(prepared.INI))
+			source.custody.Spec.Worker.ConfigDigest = source.receipt.Snajpagent.ConfigDigest
+		}},
+		{"installed provider changed", func(source *snajpagentForkSource) {
+			catalog.Providers[0].BaseURL = "https://different.invalid/v1"
+		}},
+	} {
+		t.Run(change.name, func(t *testing.T) {
+			candidate := source
+			change.edit(&candidate)
+			if _, _, err := s.newSnajpagentForkReceipt(t.Context(), candidate, form); !errors.Is(err, sessionlaunch.ErrHeld) {
+				t.Fatalf("unproved parent config passed: %v", err)
+			}
+		})
+	}
+}
+
+func TestSnajpagentForkHoldsSelectableParentBeforeGrant(t *testing.T) {
+	peer := newSnajpagentCompositionPeer()
+	peer.selectable = true
+	f := newPrivateProtectedPagingFixtureWithPeer(t, "", peer)
+	f.mountedLanding(t)
+	f.server.snajpagentHistory.services.protected.admitForkTransfer = func(context.Context, SnajpagentReceiptScope, sessionlaunch.LeadCustody, snajpagentFrontierSelection) error {
+		t.Error("selectable parent reached the Fork grant")
+		return sessionlaunch.ErrHeld
+	}
+	if _, release, err := f.server.captureSnajpagentFork(t.Context(), f.grant, nil, false); release != nil || !errors.Is(err, sessionlaunch.ErrHeld) {
+		t.Fatalf("selectable parent was not held before capture: %v", err)
 	}
 }
 

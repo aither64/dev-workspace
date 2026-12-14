@@ -164,6 +164,7 @@ func (s *Server) captureSnajpagentFork(ctx context.Context, grant *snajpagentHis
 	}
 	if lead.audience != grant.audience || lead.receipt.Request.Fork != nil ||
 		(lead.automaticGoal && !lead.custody.Spec.Worker.GoalPolicyV1) ||
+		lead.custody.Spec.Worker.AllowPrimarySelection ||
 		lead.selection.Selectable || lead.selection.Provider != string(providerconfig.Gateway) ||
 		lead.selection.ConfigDigest != lead.custody.Spec.Worker.ConfigDigest {
 		return result, nil, sessionlaunch.ErrHeld
@@ -287,8 +288,12 @@ func (s *Server) newSnajpagentForkReceipt(ctx context.Context, source snajpagent
 	if err != nil || config.Primary.Profile != providerconfig.Gateway || config.Fallback != nil {
 		return zero, providerconfig.Config{}, sessionlaunch.ErrHeld
 	}
+	if _, err := snajpagentAcceptedProvider(config, source.receipt, nil); err != nil ||
+		source.receipt.Snajpagent.ConfigDigest != source.custody.Spec.Worker.ConfigDigest {
+		return zero, providerconfig.Config{}, sessionlaunch.ErrHeld
+	}
 	prepared, err := providerconfig.Prepare(config)
-	if err != nil || planDigest(string(prepared.INI)) != source.custody.Spec.Worker.ConfigDigest {
+	if err != nil {
 		return zero, providerconfig.Config{}, sessionlaunch.ErrHeld
 	}
 	epoch, err := session.CompletedRemovalHistory(s.config.Workspace, slug, s.config.UserStateRoot)
