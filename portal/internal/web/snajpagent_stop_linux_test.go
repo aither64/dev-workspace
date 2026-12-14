@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -65,6 +66,82 @@ func TestSnajpagentStopLocalRecheckUsesEarlierDeadline(t *testing.T) {
 			t.Errorf("%s reached retained admission with deadline %v, want %v; held %t, error %v",
 				check.name, observed, check.want, op.held, err)
 		}
+	}
+}
+
+func TestProtectedStopBorrowedCustodyRechecksAdmission(t *testing.T) {
+	for _, mode := range []string{"current", "changed origin", "authority withdrawn", "canceled", "recovery denied"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newProtectedDirectHTTPFixture(t, true)
+			f.reopenPaired(t, GatewayTurnsWrite)
+			s := f.server
+			services := s.snajpagentHistory.services.protected
+			services.turns = true
+			services.admitStop = func(ctx context.Context, _ SnajpagentReceiptScope, _ sessionlaunch.LeadCustody, _ snajpagentFrontierSelection) error {
+				return ctx.Err()
+			}
+			f.directLanding(t)
+			scope := f.audience.receipt
+			ctx := context.WithValue(t.Context(), snajpagentHistoryGrantKey{}, f.grant)
+			transport := newSnajpagentHistoryTransport(&protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()})
+			ctx = context.WithValue(ctx, snajpagentHistoryWriteKey{}, transport)
+			ctx = context.WithValue(ctx, snajpagentStopSelectorKey{}, strings.Repeat("a", 32))
+			resolved, err := s.resolveSnajpagentWebStop(ctx, scope.Slug)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resolved.Release()
+			if err := resolved.Operations.Verify.Verify(ctx, resolved.Identity); err != nil {
+				t.Fatal(err)
+			}
+			if err := resolved.MutationLock.Lock(ctx); err != nil {
+				t.Fatal(err)
+			}
+			defer resolved.MutationLock.Unlock()
+			op := resolved.Operations.Stop.(*snajpagentWebStop)
+			readCtx, cancel := context.WithCancel(op.ctx)
+			defer cancel()
+			leaves, recoveryChecks := 0, 0
+			checkPair := services.checkPair
+			services.checkPair = func(ctx context.Context) error {
+				leaves++
+				if mode == "authority withdrawn" {
+					return sessionlaunch.ErrHeld
+				}
+				if mode == "canceled" {
+					cancel()
+				}
+				return checkPair(ctx)
+			}
+			if mode == "changed origin" {
+				if err := os.WriteFile(s.snajpagentInitialInputPath(op.lead.receipt), []byte("{}"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			call := &snajpagentStopCall{server: s, scope: scope, target: op.target,
+				runtimeLock: op.lead.runtimeLock, runtimeLockPath: filepath.Join(s.config.AuthorityDir, scope.Slug+".lock"),
+				access: snajpagentStopAccess{transition: op.transition, read: op.readAdmission, web: op}}
+			if mode == "recovery denied" {
+				call.recovery = true
+				call.access.recover = func(context.Context, stop.Target) error {
+					recoveryChecks++
+					return stop.ErrHeld
+				}
+			}
+			current, err := call.openLead(readCtx)
+			if mode == "current" {
+				if err != nil || current.Owner != op.target.Owner || leaves != 3 {
+					t.Fatalf("borrowed open = %v, leaf admissions %d, want 3", err, leaves)
+				}
+				leaves = 0
+				if _, err := call.read(readCtx, scope); err != nil || leaves != 4 {
+					t.Fatalf("independent read = %v, leaf admissions %d, want 4", err, leaves)
+				}
+			} else if !errors.Is(err, stop.ErrHeld) || op.retire != (mode == "changed origin") ||
+				(op.withdraw != 0) != (mode == "authority withdrawn") || (recoveryChecks == 1) != (mode == "recovery denied") {
+				t.Fatalf("failed custody = %v, retire %t, withdraw %d, recovery checks %d", err, op.retire, op.withdraw, recoveryChecks)
+			}
+		})
 	}
 }
 

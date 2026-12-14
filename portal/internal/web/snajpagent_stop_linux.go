@@ -245,23 +245,35 @@ func (op *snajpagentWebStop) recheck(ctx context.Context) error {
 }
 
 func (op *snajpagentWebStop) recheckLocked(ctx context.Context) error {
-	scope := op.grant.audience.receipt
-	if op.runtime.grants[scope] != op.grant || ctx.Err() != nil || op.ctx.Err() != nil ||
-		op.lead.audience != op.grant.audience || op.target.Execution != op.grant.audience.handle {
+	if !op.currentGrantLocked(ctx) {
 		return sessionlaunch.ErrHeld
 	}
-	current, err := op.lead.reopen(ctx, scope)
+	current, err := op.lead.reopen(ctx, op.grant.audience.receipt)
+	return op.compareCustodyLocked(ctx, current, err)
+}
+
+func (op *snajpagentWebStop) currentGrantLocked(ctx context.Context) bool {
+	return op.runtime.grants[op.grant.audience.receipt] == op.grant && ctx.Err() == nil && op.ctx.Err() == nil &&
+		op.lead.audience == op.grant.audience && op.target.Execution == op.grant.audience.handle
+}
+
+func (op *snajpagentWebStop) compareCustodyLocked(ctx context.Context, current sessionlaunch.LeadCustody, err error) error {
 	if err != nil || !reflect.DeepEqual(current, op.lead.custody) {
-		if ctx.Err() == nil && op.ctx.Err() == nil {
-			if op.lead.authorityLost {
-				op.withdraw = op.runtime.nextGrant
-			} else {
-				op.retire = true
-			}
-		}
+		op.noteCustodyLossLocked(ctx)
 		return sessionlaunch.ErrHeld
 	}
 	return nil
+}
+
+func (op *snajpagentWebStop) noteCustodyLossLocked(ctx context.Context) {
+	if ctx.Err() != nil || op.ctx.Err() != nil {
+		return
+	}
+	if op.lead.authorityLost {
+		op.withdraw = op.runtime.nextGrant
+	} else {
+		op.retire = true
+	}
 }
 
 func (op *snajpagentWebStop) checkAdmission(ctx context.Context, recovery bool) error {
@@ -289,6 +301,21 @@ func (op *snajpagentWebStop) readAdmission(ctx context.Context, scope Snajpagent
 	return op.lead.admit(ctx, scope)
 }
 
+// Used only inside the full custody reader. Each receipt check still joins the
+// current grant and real leaf admission without recursively reopening custody.
+func (op *snajpagentWebStop) admitReopeningReceipt(ctx context.Context, scope SnajpagentReceiptScope) (SnajpagentReceiptAdmission, error) {
+	op.runtime.publication.RLock()
+	defer op.runtime.publication.RUnlock()
+	if scope != op.grant.audience.receipt || !op.currentGrantLocked(ctx) {
+		return SnajpagentReceiptAdmission{}, sessionlaunch.ErrHeld
+	}
+	proof, err := op.lead.admit(ctx, scope)
+	if err != nil {
+		op.noteCustodyLossLocked(ctx)
+	}
+	return proof, err
+}
+
 func (op *snajpagentWebStop) closeStore(ctx context.Context) error {
 	if op.store == nil {
 		return sessionlaunch.ErrHeld
@@ -308,7 +335,7 @@ func (op *snajpagentWebStop) Stop(ctx context.Context, identity backend.Identity
 	fresh := op.fresh
 	op.fresh = hostcontroller.HostObservation{}
 	access := snajpagentStopAccess{
-		transition: op.transition, store: op.store, provision: op.provision, runtimeLock: op.lead.runtimeLock, destination: op.lead,
+		transition: op.transition, store: op.store, provision: op.provision, runtimeLock: op.lead.runtimeLock, web: op,
 		read: op.readAdmission, readLifetime: op.grant.ctx, actionLifetime: op.actionCtx, recoveryLifetime: op.recoveryCtx,
 		action: func(ctx context.Context, target stop.Target) error {
 			if target != op.target {
@@ -407,9 +434,9 @@ type snajpagentStopAccess struct {
 	store      *inputdelivery.ManagedStore
 	provision  inputdelivery.ManagedProvisionScope
 	// runtimeLock is borrowed together with the caller's Team SH and exact
-	// destination EX. A nil value retains the standalone lock path.
+	// destination EX. A nil web operation retains the standalone lock path.
 	runtimeLock *os.File
-	destination *snajpagentHistoryLead
+	web         *snajpagentWebStop
 	read        SnajpagentReceiptAdmit
 	action      func(context.Context, stop.Target) error
 	recover     func(context.Context, stop.Target) error
@@ -477,7 +504,7 @@ func (s *Server) reconcileSnajpagentStop(ctx context.Context, target stop.Target
 }
 
 func (s *Server) runSnajpagentStop(ctx context.Context, target stop.Target, operationID string, access snajpagentStopAccess) (stop.Outcome, error) {
-	if access.destination == nil {
+	if access.web == nil {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, snajpagentStopTimeout)
 		defer cancel()
@@ -527,7 +554,7 @@ func (s *Server) runSnajpagentStop(ctx context.Context, target stop.Target, oper
 	call.lead = lead
 	call.executable = filepath.Join(lead.Spec.Descriptor.AppStorePath, "bin", "snajpagent")
 	call.dotdir = filepath.Join(lead.Spec.InstanceDirectory, "members", "lead", "dotdir")
-	if access.destination == nil {
+	if access.web == nil {
 		call.fresh, _, _, err = observeSnajpagentHistoryOwner(ctx, access.host, lead)
 	} else {
 		call.fresh = access.fresh
@@ -562,8 +589,8 @@ func (s *Server) runSnajpagentStop(ctx context.Context, target stop.Target, oper
 			}
 			store := snajpagentDeliveryStore{managed: access.store, scope: access.provision}
 			writer := call.lead
-			if access.destination != nil {
-				writer = access.destination.writerCustody()
+			if access.web != nil {
+				writer = access.web.lead.writerCustody()
 			}
 			if call.predecessor == nil {
 				if err := s.preflightSnajpagentStop(ctx, access.transition, store, writer, target, pauseID, cancelID); err != nil {
@@ -738,6 +765,10 @@ func (c *snajpagentStopCall) checkRuntime(ctx context.Context) error {
 }
 
 func (c *snajpagentStopCall) read(ctx context.Context, scope SnajpagentReceiptScope) (SnajpagentReceiptAdmission, error) {
+	return c.readWithAdmission(ctx, scope, c.access.read)
+}
+
+func (c *snajpagentStopCall) readWithAdmission(ctx context.Context, scope SnajpagentReceiptScope, admit SnajpagentReceiptAdmit) (SnajpagentReceiptAdmission, error) {
 	var zero SnajpagentReceiptAdmission
 	s := c.server
 	if scope != c.scope || c.checkRuntime(ctx) != nil || s.requireRegisteredWorkspace(ctx, c.access.transition) != nil ||
@@ -756,7 +787,7 @@ func (c *snajpagentStopCall) read(ctx context.Context, scope SnajpagentReceiptSc
 			return zero, err
 		}
 	}
-	proof, err := c.access.read(ctx, scope)
+	proof, err := admit(ctx, scope)
 	if err != nil {
 		return zero, err
 	}
@@ -775,9 +806,9 @@ func (c *snajpagentStopCall) read(ctx context.Context, scope SnajpagentReceiptSc
 func (c *snajpagentStopCall) openLead(ctx context.Context) (sessionlaunch.LeadCustody, error) {
 	var zero sessionlaunch.LeadCustody
 	scope := c.scope
-	if destination := c.access.destination; destination != nil {
-		current, err := destination.reopenAdmitted(ctx, scope, c.read)
-		if err != nil || !reflect.DeepEqual(current, destination.custody) ||
+	if op := c.access.web; op != nil {
+		current, err := c.reopenWebLead(ctx, op)
+		if err != nil ||
 			current.Spec.Worker.ManagedNewV1 == "" ||
 			current.Spec.Descriptor.AppStorePath != c.server.config.PackageRoot {
 			return zero, stop.ErrHeld
@@ -785,8 +816,8 @@ func (c *snajpagentStopCall) openLead(ctx context.Context) (sessionlaunch.LeadCu
 		if _, _, err := current.Origin(); err != nil {
 			return zero, stop.ErrHeld
 		}
-		if c.target != (stop.Target{Execution: destination.audience.handle, OriginalRoot: current.Owner.SessionID,
-			BindingRevision: destination.originalBinding.Revision, Owner: current.Owner}) {
+		if c.target != (stop.Target{Execution: op.lead.audience.handle, OriginalRoot: current.Owner.SessionID,
+			BindingRevision: op.lead.originalBinding.Revision, Owner: current.Owner}) {
 			return zero, stop.ErrConflict
 		}
 		return current, nil
@@ -822,6 +853,23 @@ func (c *snajpagentStopCall) openLead(ctx context.Context) (sessionlaunch.LeadCu
 		return zero, stop.ErrHeld
 	}
 	return lead, nil
+}
+
+func (c *snajpagentStopCall) reopenWebLead(ctx context.Context, op *snajpagentWebStop) (sessionlaunch.LeadCustody, error) {
+	var denied bool
+	current, err := op.lead.reopenAdmitted(ctx, c.scope, func(ctx context.Context, scope SnajpagentReceiptScope) (SnajpagentReceiptAdmission, error) {
+		proof, err := c.readWithAdmission(ctx, scope, op.admitReopeningReceipt)
+		denied = err != nil
+		return proof, err
+	})
+	op.runtime.publication.RLock()
+	defer op.runtime.publication.RUnlock()
+	// An independent admission denial is already handled by its own check.
+	// Retire or withdraw only for a failed custody proof under the current grant.
+	if denied || !op.currentGrantLocked(ctx) || op.compareCustodyLocked(ctx, current, err) != nil {
+		return sessionlaunch.LeadCustody{}, stop.ErrHeld
+	}
+	return current, nil
 }
 
 func (c *snajpagentStopCall) live(ctx context.Context, target stop.Target) error {
