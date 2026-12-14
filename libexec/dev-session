@@ -9198,9 +9198,7 @@ module DevSession
                   raise Error, 'Pi deletion recovery requires the original terminal shutdown and drain proof' unless capture['terminal']
                   WorkspaceSessionBackends.pi_upload_threads(capture)
                 elsif removal['snajpagent']
-                  recovery = validate_removal_recovery!(slug, removal)
-                  recheck_snajpagent_removal_tracking!(slug, removal, File.join(recovery, removal.fetch('tracking')))
-                  ['']
+                  [snajpagent_removal_upload_thread!(slug, removal)]
                 else
                   tracking = File.join(removal.fetch('recovery'), removal.fetch('tracking'), PORTAL_MANIFEST)
                   manifest = load_portal_manifest(tracking, required: false, expected_slug: slug)
@@ -10078,10 +10076,12 @@ module DevSession
       raise Error, 'invalid managed snajpagent removal evidence'
     end
 
-    def snajpagent_removal_evidence!(path, digest, maximum: 1 << 20)
+    def snajpagent_removal_evidence!(path, digest, maximum: 1 << 20, payload_digest: nil)
       reject_symlink_components!(File.dirname(path), 'managed snajpagent selector directory')
       record = WorkspaceSessionBackends.read!(path, maximum:)
-      unless Digest::SHA256.file(path).hexdigest == digest
+      raw = read_bounded_file(path, 'managed snajpagent selector', max_size: maximum)
+      unless Digest::SHA256.hexdigest(raw) == digest &&
+             (!payload_digest || Digest::SHA256.hexdigest(raw.delete_suffix("\n")) == payload_digest)
         raise Error, 'managed snajpagent selector changed during deletion'
       end
       record
@@ -10160,6 +10160,44 @@ module DevSession
       require_snajpagent_removal_origin!(sample, receipt, kind, continuation)
     rescue WorkspaceSessionBackends::Error => e
       raise Error, e.message
+    end
+
+    def snajpagent_removal_upload_thread!(slug, removal)
+      recovery = validate_removal_recovery!(slug, removal)
+      recheck_snajpagent_removal_tracking!(slug, removal, File.join(recovery, removal.fetch('tracking')))
+      record = removal.fetch('snajpagent')
+      sample = record.fetch('sample')
+      target = sample.fetch('target')
+      session_incarnation = target.dig('session', 'Incarnation')
+      lead_incarnation = sample.fetch('lead_incarnation')
+      native_id = sample.dig('owner', 'SessionID')
+      unless removal['phase'] == 'tracking_committed' && record['phase'] == 'drained' &&
+             target.fetch('session') == {'Workspace' => workspace, 'Slug' => slug, 'Incarnation' => session_incarnation} &&
+             [session_incarnation, lead_incarnation, target['binding_digest']].all? { |id| WorkspaceSessionBackends.hex?(id) } &&
+             native_id.is_a?(String) && native_id.match?(/\A[0-9a-f]{32}\z/)
+        raise Error, 'invalid managed snajpagent removal evidence'
+      end
+
+      directory = File.join(recovery, 'snajpagent-selectors')
+      selectors = removal.fetch('snajpagent_selectors')
+      binding = snajpagent_removal_evidence!(File.join(directory, 'binding.json'), selectors.fetch('binding'),
+                                           maximum: AUTHORITY_MAX_SIZE, payload_digest: target.fetch('binding_digest'))
+      continuation = snajpagent_removal_evidence!(File.join(directory, 'continuation.json'), selectors.fetch('continuation'))
+      conversations = binding['conversations']
+      lead = conversations.first if conversations.is_a?(Array)
+      unless binding['schema'].eql?(1) && binding['backend_contract'].eql?(1) && binding['revision'].eql?(target['binding_revision']) &&
+             binding.values_at('backend', 'workspace', 'slug', 'session_incarnation', 'creation_receipt_id', 'state') ==
+               ['snajpagent', workspace, slug, session_incarnation, sample['receipt_id'], 'ready'] &&
+             lead.is_a?(Hash) && lead.values_at('address', 'incarnation', 'native_id', 'state') == ['lead', lead_incarnation, native_id, 'ready'] &&
+             continuation.dig('owner', 'SessionID') == native_id
+        raise Error, 'invalid managed snajpagent removal evidence'
+      end
+
+      # Match the browser upload key across writer replacement. A successor
+      # keeps this native session ID and has its own process identity.
+      "snajpagent:#{session_incarnation}/#{lead_incarnation}/#{native_id}"
+    rescue KeyError, TypeError
+      raise Error, 'invalid managed snajpagent removal evidence'
     end
 
     def recheck_snajpagent_removal_tracking!(slug, removal, path)

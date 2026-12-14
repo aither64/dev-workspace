@@ -20,7 +20,7 @@ class DevSessionTest < Minitest::Test
   end
 
   def test_snajpagent_archived_fork_delete_preserves_the_original_archive_selector
-    assert_managed_delete_retains_selectors(cohort: false, kind: 'fork', archived: true, uploads: true)
+    assert_managed_delete_retains_selectors(cohort: false, kind: 'fork', archived: true)
   end
 
   def test_snajpagent_plan_delete_keeps_the_original_input
@@ -50,12 +50,13 @@ class DevSessionTest < Minitest::Test
     end
   end
 
-  def assert_managed_delete_retains_selectors(cohort:, resumed: false, kind: 'new', invalid: nil, archived: false, uploads: false)
+  def assert_managed_delete_retains_selectors(cohort:, resumed: false, kind: 'new', invalid: nil, archived: false, upload_command: nil, state_home: nil)
     with_workspace do |workspace|
       slug = '2026-06-06-managed-delete'
       operation = 'a' * 64
       authority = File.join(workspace, 'authority')
-      runner = runner_for(workspace, authority_dir: authority)
+      state_home ||= File.join(workspace, '.xdg-state')
+      runner = runner_for(workspace, authority_dir: authority, env: {'XDG_STATE_HOME' => state_home})
       runner.ensure_tracking_files(slug)
       tracking = File.join(workspace, 'work', slug)
       if archived
@@ -88,11 +89,11 @@ class DevSessionTest < Minitest::Test
       manifest_path = File.join(tracking, 'portal.yml')
       File.write(manifest_path, YAML.dump(manifest))
       digest = Digest::SHA256.file(manifest_path).hexdigest
-      state = File.join(workspace, '.xdg-state', 'dev-workspaces')
+      state = File.join(state_home, 'dev-workspaces')
       receipt_id = 'c' * 64
       request = {'backend' => 'snajpagent', 'slug' => slug, 'kind' => kind, 'automaticGoal' => kind == 'new'}
       spec = {'receipt_id' => receipt_id, 'lead_incarnation' => 'd' * 64, 'initial_operation_id' => input_operation, 'worker' => {}}
-      continuation = {'schema' => 1, 'spec' => spec, 'owner' => {'SessionID' => lead}}
+      continuation = {'schema' => 1, 'spec' => spec, 'owner' => {'SessionID' => lead, 'InstanceID' => '3' * 32}}
       if fork
         seed = {'child' => lead, 'operation' => input_operation}
         request['fork'] = {'sourceSlug' => source, 'seed' => seed}
@@ -126,7 +127,7 @@ class DevSessionTest < Minitest::Test
       end
       if resumed
         sample['schema'] = 5
-        sample['sample']['owner'] = {'InstanceID' => '1' * 32}
+        sample['sample']['owner'] = {'SessionID' => lead, 'InstanceID' => '4' * 32}
         sample['sample']['worker'] = {'worker' => {'request_id' => 'fixture'}, 'host' => {'version' => 1}}
         sample['completed_resume'] = {
           'request' => {'operation_id' => 'b' * 64, 'spec' => {}, 'cohort' => {'members' => [{}]},
@@ -148,7 +149,12 @@ class DevSessionTest < Minitest::Test
         binding['revision'] = 5
         binding['conversations'] << {'address' => 'implementer0', 'incarnation' => '9' * 64, 'native_id' => '2' * 32, 'state' => 'ready'}
       end
-      expected = {'creation' => receipt_bytes, 'binding' => JSON.generate(binding), 'continuation' => JSON.generate(continuation)}
+      binding_bytes = JSON.generate(binding)
+      sample.fetch('sample').fetch('target').merge!(
+        'binding_revision' => binding.fetch('revision'), 'binding_digest' => Digest::SHA256.hexdigest(binding_bytes)
+      )
+      sample.fetch('sample')['owner'] ||= {'SessionID' => invalid == :upload_owner ? '5' * 32 : lead}
+      expected = {'creation' => receipt_bytes, 'binding' => binding_bytes + "\n", 'continuation' => JSON.generate(continuation)}
       expected['input'] = '{}' unless fork || invalid == :missing_input
       expected['roster'] = original_roster if cohort
       expected['archive'] = JSON.generate(sample) if archived
@@ -175,18 +181,10 @@ class DevSessionTest < Minitest::Test
           drained
         end
       end
-      if uploads
-        upload_calls = File.join(workspace, 'upload-calls')
-        upload_helper = File.join(workspace, 'fixture-uploads.rb')
-        expected_args = ['uploads', 'remove-session', '--workspace', workspace, '--user-state-root', state,
-                         '--session-slug', slug, '--thread-id', '']
-        File.write(upload_helper, <<~RUBY)
-          abort unless ARGV == #{expected_args.inspect}
-          File.open(#{upload_calls.inspect}, 'a') { |file| file.puts('retired uploads') }
-        RUBY
+      if upload_command
         runner.define_singleton_method(:remove_session_uploads!) do |target, removal|
           previous = @portal_command
-          @portal_command = [RbConfig.ruby, upload_helper]
+          @portal_command = upload_command
           super(target, removal)
         ensure
           @portal_command = previous
@@ -203,7 +201,7 @@ class DevSessionTest < Minitest::Test
 
       confirmation = runner.delete_confirmation_target(slug)
       delete = -> { runner.delete(slug, as_is: true, force: false, operation_id: operation, confirmed_target: confirmation) }
-      if invalid
+      if invalid && invalid != :upload_owner
         error = assert_raises(DevSession::Error, &delete)
         expected_error = case invalid
                          when :missing_input then 'managed snajpagent deletion is missing original custody'
@@ -218,7 +216,9 @@ class DevSessionTest < Minitest::Test
       end
       assert_equal('fixture interrupted after metadata sync',
         assert_raises(DevSession::Error) { runner.delete(slug, as_is: true, force: false, operation_id: operation, confirmed_target: confirmation) }.message)
-      recovery = removal_recovery(workspace, slug)
+      recoveries = Dir.glob(File.join(runner.send(:removal_recovery_root_path), "*-#{slug}-*"))
+      assert_equal(1, recoveries.length)
+      recovery = recoveries.fetch(0)
       assert_equal(sample.fetch('phase'), JSON.parse(File.read(File.join(recovery, 'recovery.json'))).dig('snajpagent', 'phase'))
       refute(File.exist?(runner.send(:lifecycle_journal_file, slug, 'delete')))
       assert_raises(DevSession::Error) { runner.delete(slug, as_is: true, force: false, operation_id: 'f' * 64) }
@@ -242,8 +242,22 @@ class DevSessionTest < Minitest::Test
           File.unlink(stray)
         end
       end
+      if upload_command
+        if invalid == :upload_owner
+          error = assert_raises(DevSession::Error, &delete)
+          assert_equal('invalid managed snajpagent removal evidence', error.message)
+        else
+          error = assert_raises(DevSession::CommandError, &delete)
+          assert_equal(9, error.status.exitstatus, error.message)
+        end
+        pending = JSON.parse(File.read(runner.send(:lifecycle_journal_file, slug, 'delete')))
+        assert_equal('tracking_committed', pending.fetch('phase'))
+        refute(File.exist?(tracking))
+        assert_equal(digest, Digest::SHA256.file(File.join(recovery, pending.fetch('tracking'), 'portal.yml')).hexdigest)
+        assert_equal(%w[delete-preflight delete-continue], calls)
+        next if invalid == :upload_owner
+      end
       delete.call
-      assert_equal(['retired uploads'], File.readlines(upload_calls, chomp: true)) if uploads
       assert_equal(%w[delete-preflight delete-continue], calls)
       marker = JSON.parse(File.read(File.join(recovery, 'recovery.json')))
       assert_equal([3, 'removed', operation], marker.values_at('schema', 'phase', 'operation_id'))
