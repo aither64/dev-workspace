@@ -22,6 +22,7 @@ type archivePreparationAdmission struct {
 	runtime                                          *os.File
 	workspace, stateRoot, authorityDir, slug, socket string
 	expected                                         portalweb.ArchivePreparationInput
+	authority                                        session.RuntimeAuthority
 }
 
 func admitArchivePreparationRead(input io.Reader, options communicationAdmissionOptions, workspace, stateRoot, authorityDir, slug, root, socket, home, cwd string) (*archivePreparationAdmission, error) {
@@ -133,10 +134,15 @@ func (a *archivePreparationAdmission) recheck() error {
 	if err != nil {
 		return err
 	}
+	// The manifest records the original client version. The parent checks
+	// the live tmux version against its authority, which can survive multiple
+	// upgrades while a conversation is idle. Pin that whole record across
+	// the native reads instead of comparing it with the creation version.
 	if authority.State != "ready" || authority.CodexThreadID != a.expected.OriginalRoot || authority.CodexSocketPath != a.socket ||
-		authority.CodexClientVersion != summary.Codex.ClientVersion || summary.Codex.SocketPath != a.socket {
+		summary.Codex.SocketPath != a.socket || (a.authority.State != "" && authority != a.authority) {
 		return errors.New("archive preparation ready authority changed")
 	}
+	a.authority = authority
 	if summary.Codex.BindingSchema >= 3 {
 		if a.expected.CodexTargets == nil || authority.Schema != summary.Codex.BindingSchema || authority.TmuxIdentity != a.expected.CodexTargets.Incarnation || authority.CodexBindingRevision != a.expected.CodexTargets.Revision || authority.CodexActiveThreadID != a.expected.CodexTargets.ThreadID {
 			return errors.New("archive preparation binding authority changed")

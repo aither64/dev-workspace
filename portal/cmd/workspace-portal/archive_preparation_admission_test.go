@@ -46,7 +46,7 @@ func TestArchivePreparationTeamProcess(t *testing.T) {
 }
 
 func TestArchivePreparationFreshRubyReceiptRegression(t *testing.T) {
-	for _, kind := range []string{"legacy", "marked", "worker", "worker-authority", "identity-error", "receipt-drift", "target-drift"} {
+	for _, kind := range []string{"legacy", "marked", "worker", "worker-upgraded", "worker-authority", "authority-drift", "identity-error", "receipt-drift", "target-drift"} {
 		t.Run(kind, func(t *testing.T) { testArchivePreparationFreshRuby(t, kind) })
 	}
 }
@@ -130,6 +130,18 @@ func testArchivePreparationFreshRuby(t *testing.T, kind string) {
 				// A passive helper must neither answer this request nor resume a thread.
 				if err := threadCommandWriteObject(c, map[string]any{"id": "inbound-sentinel", "method": "item/commandExecution/requestApproval", "params": map[string]any{"threadId": id}}); err != nil {
 					return err
+				}
+				if kind == "authority-drift" {
+					path := filepath.Join(authority, slug+".json")
+					data, err := os.ReadFile(path)
+					if err != nil {
+						return err
+					}
+					data = bytes.Replace(data, []byte("0.172.0"), []byte("0.175.0"), 1)
+					if err = os.WriteFile(path, data, 0600); err != nil {
+						return err
+					}
+					changes[path] = string(data)
 				}
 				if kind == "receipt-drift" {
 					data, err := os.ReadFile(receiptPath)
@@ -286,7 +298,11 @@ func testArchivePreparationFreshRuby(t *testing.T, kind string) {
 		if kind == "worker-authority" {
 			authoritySchema = 3
 		}
-		authorityData, _ = json.Marshal(session.RuntimeAuthority{Schema: authoritySchema, State: "ready", Slug: slug, Workspace: root, TmuxSocket: filepath.Join(root, "tmux.sock"), TmuxSessionID: "$1", TmuxIdentity: inc, CodexThreadID: thread, CodexActiveThreadID: nativeRoot, CodexBindingRevision: 2, CodexSocketPath: socket, CodexClientVersion: "0.172.0"})
+		clientVersion := "0.172.0"
+		if kind == "worker-upgraded" {
+			clientVersion = "0.175.0" // The manifest still records the original client.
+		}
+		authorityData, _ = json.Marshal(session.RuntimeAuthority{Schema: authoritySchema, State: "ready", Slug: slug, Workspace: root, TmuxSocket: filepath.Join(root, "tmux.sock"), TmuxSessionID: "$1", TmuxIdentity: inc, CodexThreadID: thread, CodexActiveThreadID: nativeRoot, CodexBindingRevision: 2, CodexSocketPath: socket, CodexClientVersion: clientVersion})
 		if err := os.WriteFile(filepath.Join(authority, slug+".json"), authorityData, 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -358,6 +374,8 @@ class ArchivePreparationRubySeam < DevSessionTest
      refute_nil(blocker)
     when 'identity-error'
      assert_includes(blocker.fetch('message'),'identity-read-sentinel')
+    when 'authority-drift'
+     assert_includes(blocker.fetch('message'),'archive preparation ready authority changed')
     when 'receipt-drift'
      assert_includes(blocker.fetch('message'),'archive preparation receipt changed')
     when 'target-drift'
