@@ -407,6 +407,10 @@ func (s *Server) managedPreparationStatus(ctx context.Context, transition *os.Fi
 		controller := &sessionlaunch.Controller{
 			Bindings: session.BackendBindingStore{Root: s.config.UserStateRoot, Workspace: s.config.Workspace},
 		}
+		spec, err := inspectSnajpagentNewLaunchSpec(ctx, controller, spec)
+		if err != nil {
+			return status, nil
+		}
 		progress, _, issuance, err := s.inspectSnajpagentNewInput(controller, spec, record.managedReceipt())
 		if err == nil {
 			if progress.Phase == sessionlaunch.Ready {

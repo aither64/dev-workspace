@@ -812,6 +812,10 @@ func (s *Server) inspectManagedNewLocked(ctx context.Context, transition *os.Fil
 	runtime.gatewayTurns = s.snajpagentGatewayTurns()
 	spec := newSnajpagentLaunchSpec(receipt, runtime)
 	controller := sessionlaunch.Controller{Bindings: session.BackendBindingStore{Root: s.config.UserStateRoot, Workspace: s.config.Workspace}}
+	spec, err = inspectSnajpagentNewLaunchSpec(ctx, &controller, spec)
+	if err != nil {
+		return managedNewStatus(record, "paused", err), err
+	}
 	progress, err := controller.Inspect(spec)
 	if errors.Is(err, os.ErrNotExist) {
 		return managedNewStatus(record, "paused", nil), nil
