@@ -34,6 +34,7 @@ import (
 )
 
 const goalProductProvider = "fixture"
+const goalProductCreateSearchID = "goal-search-call-0"
 const goalProductSearchCallID = "goal-search-call-3"
 
 func goalProductProviderCatalog(baseURL, tokenFile string) codexproviders.Catalog {
@@ -155,7 +156,7 @@ func TestGoalProductNativeStartupConfig(t *testing.T) {
 		t.Skip("set DEV_WORKSPACE_GOAL_NATIVE for pinned config-only validation")
 	}
 	data, err := os.ReadFile(native)
-	if err != nil || fmt.Sprintf("%x", sha256.Sum256(data)) != "27c5550bc39d2f4a424cc5ab9220392c2e54bca4f0ebe56dc06b9fe802e87b59" {
+	if err != nil || fmt.Sprintf("%x", sha256.Sum256(data)) != "a7a026cc54e2270db709f2e2f4420eb62c3e2fc3000c077b3044127e49abcfd8" {
 		t.Fatal("config validation requires the exact pinned raw native", err)
 	}
 	cwd, args, environment := goalProductPreflight(t)
@@ -348,9 +349,9 @@ func TestGoalProductMCPStartup(t *testing.T) {
 func TestNativeGoalProductComposition(t *testing.T) {
 	native := os.Getenv("DEV_WORKSPACE_GOAL_NATIVE")
 	if native == "" {
-		t.Skip("set DEV_WORKSPACE_GOAL_NATIVE to the pinned raw 0.175.0 binary")
+		t.Skip("set DEV_WORKSPACE_GOAL_NATIVE to the pinned raw 0.177.3 binary")
 	}
-	nativeReportingRequireBinary(t, native, "0.175.0", "27c5550bc39d2f4a424cc5ab9220392c2e54bca4f0ebe56dc06b9fe802e87b59")
+	nativeReportingRequireBinary(t, native, "0.177.3", "a7a026cc54e2270db709f2e2f4420eb62c3e2fc3000c077b3044127e49abcfd8")
 	// Keep the Unix socket below sockaddr_un's bound regardless of -test.tmpdir.
 	root, err := os.MkdirTemp("/tmp", "goal-product-")
 	if err != nil {
@@ -443,7 +444,8 @@ func TestNativeGoalProductComposition(t *testing.T) {
 			http.Error(w, "invalid fixture Responses request", http.StatusBadRequest)
 			return
 		}
-		n := int(hits.Add(1))
+		// Request zero discovers the native goal tools before creation.
+		n := int(hits.Add(1)) - 1
 		select {
 		case requests <- goalProductRequest{n, data}:
 		case <-ctx.Done():
@@ -486,9 +488,13 @@ func TestNativeGoalProductComposition(t *testing.T) {
 			http.Error(w, err.Error(), http.StatusConflict)
 		}
 		var item map[string]any
-		if n == 3 {
+		if n == 0 || n == 3 {
 			var err error
-			item, err = goalProductDiscoveryCall(body["tools"])
+			if n == 0 {
+				item, err = goalProductDiscoveryCall(body["tools"], "goal", goalProductCreateSearchID)
+			} else {
+				item, err = goalProductDiscoveryCall(body["tools"], "maintain_goal", goalProductSearchCallID)
+			}
 			if err != nil {
 				fail(err)
 				return
@@ -496,21 +502,16 @@ func TestNativeGoalProductComposition(t *testing.T) {
 		} else if n == 1 || n == 4 {
 			name, args := "create_goal", map[string]any{"objective": objective, "token_budget": budget}
 			var tool string
+			callID, expectedNamespace := goalProductCreateSearchID, "goals"
 			if n == 4 {
 				name, args = "maintain_goal", map[string]any{"action": "extend", "expectedObjective": objective, "expectedCreatedAt": originalCreatedAt.Load(), "expectedStatus": "active", "objective": followup}
-				var err error
-				tool, err = goalProductDiscoveredNamespace(body["input"])
-				if err != nil {
-					fail(err)
-					return
-				}
-			} else {
-				var found bool
-				tool, found = goalProductOfferedTool(body["tools"], "", name)
-				if !found {
-					fail(fmt.Errorf("omitted offered %s", name))
-					return
-				}
+				callID, expectedNamespace = goalProductSearchCallID, "mcp__team_reporting"
+			}
+			var err error
+			tool, err = goalProductDiscoveredNamespace(body["input"], callID, name, expectedNamespace)
+			if err != nil {
+				fail(err)
+				return
 			}
 			encoded, _ := json.Marshal(args)
 			item = map[string]any{"type": "function_call", "id": fmt.Sprintf("goal-tool-%d", n), "call_id": fmt.Sprintf("goal-call-%d", n), "name": name, "arguments": string(encoded)}
@@ -657,7 +658,7 @@ func TestNativeGoalProductComposition(t *testing.T) {
 	// These are disposable runtime/accepted-ID fixture records, not effective
 	// policy or goal state. An accepted empty root has no initial-input receipt.
 	manifest := func(phase string) []byte {
-		return []byte(fmt.Sprintf("schema: 1\nslug: %s\nrepositories: []\nartifacts: []\ncodex:\n  thread_id: %s\n  socket_path: %s\n  client_version: 0.175.0\ncreation:\n  state: %s\n", slug, thread, socket, phase))
+		return []byte(fmt.Sprintf("schema: 1\nslug: %s\nrepositories: []\nartifacts: []\ncodex:\n  thread_id: %s\n  socket_path: %s\n  client_version: 0.177.3\ncreation:\n  state: %s\n", slug, thread, socket, phase))
 	}
 	write(filepath.Join(cwd, "portal.yml"), manifest("creating"), 0600)
 	write(filepath.Join(cwd, "state.md"), []byte("---\nlifecycle: active\n---\n"), 0600)
@@ -721,10 +722,10 @@ func TestNativeGoalProductComposition(t *testing.T) {
 		t.Fatal("preparation started a native turn", initialTurns, err)
 	}
 	write(filepath.Join(cwd, "portal.yml"), manifest("ready"), 0600)
-	authority := session.RuntimeAuthority{Schema: 1, State: "ready", Slug: slug, Workspace: workspace, TmuxSocket: filepath.Join(root, "tmux.sock"), TmuxSessionID: "$1", TmuxIdentity: incarnation, CodexThreadID: thread, CodexSocketPath: socket, CodexClientVersion: "0.175.0"}
+	authority := session.RuntimeAuthority{Schema: 1, State: "ready", Slug: slug, Workspace: workspace, TmuxSocket: filepath.Join(root, "tmux.sock"), TmuxSessionID: "$1", TmuxIdentity: incarnation, CodexThreadID: thread, CodexSocketPath: socket, CodexClientVersion: "0.177.3"}
 	writeJSON(filepath.Join(authorityDir, slug+".json"), authority)
 	tmux := filepath.Join(root, "tmux")
-	line := strings.Join([]string{"$1", slug, "1", slug, workspace, slug, authority.TmuxSocket, thread, socket, "0.175.0", "%1", incarnation}, "\t")
+	line := strings.Join([]string{"$1", slug, "1", slug, workspace, slug, authority.TmuxSocket, thread, socket, "0.177.3", "%1", incarnation}, "\t")
 	write(tmux, []byte("#!/bin/sh\ncase \"$*\" in\n*'pane_dead'*) printf '%s\\n' '%1\t$1\t1\tsh\t/bin/sh';;\n*) printf '%s\\n' '"+line+"';;\nesac\n"), 0700)
 	noLifecycle := filepath.Join(root, "no-lifecycle")
 	write(noLifecycle, []byte("#!/bin/sh\nexit 1\n"), 0700)
@@ -738,7 +739,7 @@ func TestNativeGoalProductComposition(t *testing.T) {
 		server, err = portalweb.New(portalweb.Config{
 			Workspace: workspace, BaseURL: "https://fixture.local", UserStateRoot: stateRoot, AuthorityDir: authorityDir,
 			HostProfile: profile, TransitionLock: filepath.Join(stateRoot, "transition.lock"), DevSession: noLifecycle,
-			Tmux: tmux, Codex: client, CodexSocket: socket, CodexVersion: "0.175.0", PackageRoot: packageRoot,
+			Tmux: tmux, Codex: client, CodexSocket: socket, CodexVersion: "0.177.3", PackageRoot: packageRoot,
 			WorkspaceName: registered, RegistrationMarker: marker, VerifyThread: client.VerifyThread,
 			RecoverSessions: true, Logger: log.New(logFile, "portal ", 0),
 		})
@@ -782,10 +783,11 @@ func TestNativeGoalProductComposition(t *testing.T) {
 		httpCall(http.MethodPost, conversationPath+"/message", string(body), http.StatusAccepted)
 	}
 	send("Implement the disposable colour fixture. Use a token budget of 100000.", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
-	first := next(1)
+	first := next(0)
 	if !goalProductInputContains(first, workspacecodex.GoalPolicyInstructions(scope, true)) {
 		t.Fatal("first ordinary model input omitted exact-lead enabled permission")
 	}
+	next(1) // Only the correlated discovery result can authorize creation.
 	next(2) // The native create_goal call has completed; keep its turn active.
 	original, err := raw.GetGoal(ctx, thread)
 	if err != nil || original == nil || original.Objective != objective || original.Status != codex.GoalActive || original.TokenBudget == nil || *original.TokenBudget != budget {
@@ -959,7 +961,7 @@ func TestNativeGoalProductComposition(t *testing.T) {
 	}
 	assertRecoveryUnchanged("setting Retry")
 	goal, err := raw.GetGoal(ctx, thread)
-	if err != nil || goal == nil || goal.Status != codex.GoalPaused || hits.Load() != 6 {
+	if err != nil || goal == nil || goal.Status != codex.GoalPaused || hits.Load() != 7 {
 		t.Fatal("setting operations restarted goal work", goal, hits.Load(), err)
 	}
 	finalIdleCtx, stopFinalIdle := context.WithTimeout(ctx, 5*time.Second)
@@ -991,14 +993,14 @@ type goalProductRequest struct {
 	body   []byte
 }
 
-// Match the pinned native's client-side discovery wire shape (2d42293d,
+// Match the pinned native's client-side discovery wire shape (58a34cde,
 // protocol/src/models.rs tool_search_call), without inventing an MCP tool.
-func goalProductDiscoveryCall(tools any) (map[string]any, error) {
+func goalProductDiscoveryCall(tools any, query, callID string) (map[string]any, error) {
 	specs, _ := tools.([]any)
 	for _, spec := range specs {
 		tool, _ := spec.(map[string]any)
 		if tool["type"] == "tool_search" && tool["execution"] == "client" {
-			return map[string]any{"type": "tool_search_call", "id": "goal-search-3", "call_id": goalProductSearchCallID, "execution": "client", "arguments": map[string]any{"query": "maintain_goal", "limit": 1}}, nil
+			return map[string]any{"type": "tool_search_call", "id": callID + "-item", "call_id": callID, "execution": "client", "arguments": map[string]any{"query": query}}, nil
 		}
 	}
 	return nil, fmt.Errorf("omitted offered client tool_search")
@@ -1022,17 +1024,17 @@ func goalProductToolOutput(input any, kind, callID string) (map[string]any, erro
 	return result, nil
 }
 
-func goalProductDiscoveredNamespace(input any) (string, error) {
-	result, err := goalProductToolOutput(input, "tool_search_output", goalProductSearchCallID)
+func goalProductDiscoveredNamespace(input any, callID, name, expected string) (string, error) {
+	result, err := goalProductToolOutput(input, "tool_search_output", callID)
 	if err != nil {
 		return "", err
 	}
 	if result["status"] != "completed" || result["execution"] != "client" {
 		return "", fmt.Errorf("goal discovery did not complete as a client search")
 	}
-	namespace, found := goalProductOfferedTool(result["tools"], "", "maintain_goal")
-	if !found || namespace != "mcp__team_reporting" {
-		return "", fmt.Errorf("goal discovery omitted exact team_reporting maintain_goal")
+	namespace, found := goalProductOfferedTool(result["tools"], "", name)
+	if !found || namespace != expected {
+		return "", fmt.Errorf("goal discovery omitted %s.%s", expected, name)
 	}
 	return namespace, nil
 }
@@ -1076,20 +1078,20 @@ func TestGoalProductToolDiscovery(t *testing.T) {
 	}
 	// These are pinned native protocol shapes, not recovered G7 request bodies.
 	request := decode(`{"tools":[{"type":"tool_search","execution":"client","parameters":{"type":"object"}}]}`)
-	call, err := goalProductDiscoveryCall(request["tools"])
-	want := decode(`{"type":"tool_search_call","id":"goal-search-3","call_id":"goal-search-call-3","execution":"client","arguments":{"query":"maintain_goal","limit":1}}`)
+	call, err := goalProductDiscoveryCall(request["tools"], "maintain_goal", goalProductSearchCallID)
+	want := decode(`{"type":"tool_search_call","id":"goal-search-call-3-item","call_id":"goal-search-call-3","execution":"client","arguments":{"query":"maintain_goal"}}`)
 	got, _ := json.Marshal(call)
 	if err != nil || !reflect.DeepEqual(decode(string(got)), want) {
 		t.Fatal("client discovery call did not use the pinned typed/object-argument shape", call, err)
 	}
 	for _, tools := range []string{`[]`, `[{"type":"function","name":"tool_search"}]`, `[{"type":"tool_search","execution":"server"}]`} {
-		if _, err := goalProductDiscoveryCall(decode(`{"tools":` + tools + `}`)["tools"]); err == nil {
+		if _, err := goalProductDiscoveryCall(decode(`{"tools":` + tools + `}`)["tools"], "maintain_goal", goalProductSearchCallID); err == nil {
 			t.Fatal("accepted unoffered client discovery", tools)
 		}
 	}
 	const result = `{"type":"tool_search_output","call_id":"goal-search-call-3","status":"completed","execution":"client","tools":[{"type":"namespace","name":"mcp__team_reporting","tools":[{"type":"function","name":"maintain_goal","parameters":{"type":"object"}}]}]}`
 	input := decode(`{"input":[{"type":"tool_search_output","call_id":"unrelated","status":"completed","execution":"client","tools":[]},` + result + `]}`)["input"]
-	if namespace, err := goalProductDiscoveredNamespace(input); err != nil || namespace != "mcp__team_reporting" {
+	if namespace, err := goalProductDiscoveredNamespace(input, goalProductSearchCallID, "maintain_goal", "mcp__team_reporting"); err != nil || namespace != "mcp__team_reporting" {
 		t.Fatal("correlated native discovery did not select the returned MCP identity", namespace, err)
 	}
 	for _, tc := range []struct{ name, input string }{
@@ -1101,7 +1103,7 @@ func TestGoalProductToolDiscovery(t *testing.T) {
 		{"duplicate", `[` + result + `,` + result + `]`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := goalProductDiscoveredNamespace(decode(`{"input":` + tc.input + `}`)["input"]); err == nil {
+			if _, err := goalProductDiscoveredNamespace(decode(`{"input":` + tc.input + `}`)["input"], goalProductSearchCallID, "maintain_goal", "mcp__team_reporting"); err == nil {
 				t.Fatal("accepted invalid discovery result", tc.input)
 			}
 		})

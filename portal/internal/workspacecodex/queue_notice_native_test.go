@@ -105,7 +105,7 @@ func TestNativeQueueNoticeFIFO(t *testing.T) {
 	}
 	for name, body := range map[string]string{
 		"state.md": "---\nlifecycle: active\n---\n", "plan.md": "# Queue fixture\n",
-		"portal.yml": fmt.Sprintf("schema: 1\nslug: example\nrepositories: []\nartifacts: []\ncodex:\n  thread_id: %s\n  socket_path: %s\n  client_version: 0.175.0\n", thread, setup.socket),
+		"portal.yml": fmt.Sprintf("schema: 1\nslug: example\nrepositories: []\nartifacts: []\ncodex:\n  thread_id: %s\n  socket_path: %s\n  client_version: 0.177.3\n", thread, setup.socket),
 	} {
 		if err := os.WriteFile(filepath.Join(cwd, name), []byte(body), 0600); err != nil {
 			t.Fatal(err)

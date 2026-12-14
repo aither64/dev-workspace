@@ -39,7 +39,10 @@ def validate(schema_directory):
     for field in ("modelProvider", "model", "cwd", "approvalPolicy", "approvalsReviewer", "sandbox"):
         if field not in resume.get("required", []):
             raise ValueError(f"provider transition requires effective resume field {field}")
-    turn_properties = response_schema.get("definitions", {}).get("Turn", {}).get("properties", {})
+    turn_ref = response_schema["properties"]["data"]["items"]["$ref"]
+    if turn_ref not in ("#/definitions/Turn", "#/definitions/ThreadTurnsListTurn"):
+        raise ValueError(f"unexpected thread/turns/list entry: {turn_ref}")
+    turn_properties = response_schema["definitions"][turn_ref.rsplit("/", 1)[1]]["properties"]
     for field in ("id", "status", "startedAt", "completedAt"):
         if field not in turn_properties:
             raise ValueError(f"semantic observation requires declared Turn.{field}")

@@ -61,8 +61,8 @@ and byte-length assertions, and actual-binary fixtures together. Preserve old
 version fixtures that test retained installations. For the selected release,
 require the ordinary host version to match exactly before executing even the
 bundled version probe. Require the probe to return that exact version as well.
-Select `ephemeral_luna_models_0172.json`, 62,432 bytes, SHA-256
-`8e13505e9735049a6fd25579d30525bb8c3a1d016b00d9a0cdf98d804fa579b8`, at child
+Select `ephemeral_luna_models_0177.json`, 62,432 bytes, SHA-256
+`6ee3502083c2d11d597e370823db0ea850a77c56b621d9ea07fff7e87214814a`, at child
 startup and preserve the immutable-file and `cmp` checks. Keep the local-only
 marker, trusted home and provider selection, Luna/high, thirty-second total budget
 and retry rules requiring settled execution and successful cleanup. Source or catalog checks do not certify native

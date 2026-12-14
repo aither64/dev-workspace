@@ -28,10 +28,11 @@ import (
 )
 
 const (
-	goalBudgetSource     = "e238de1bcd1053af0d24da373a37391f5dd4df63"
-	goalBudgetBinarySHA  = "27c5550bc39d2f4a424cc5ab9220392c2e54bca4f0ebe56dc06b9fe802e87b59"
+	goalBudgetSource     = "58a34cdec07973026e933ce8ee6d436df11d22b9"
+	goalBudgetBinarySHA  = "a7a026cc54e2270db709f2e2f4420eb62c3e2fc3000c077b3044127e49abcfd8"
 	goalBudgetObjective  = "Finish the disposable finite-budget sapphire fixture"
 	goalBudgetCommentary = "I am inspecting the unfinished sapphire fixture before wrapping up."
+	goalBudgetSearchID   = "budget-search-goal"
 	goalBudgetCallID     = "budget-get-goal-call-2"
 )
 
@@ -54,7 +55,7 @@ func goalBudgetNativeSetup(root, endpoint, path string) goalBudgetSetup {
 	}
 }
 
-// Native 2d422 records R1 usage before its next sampling iteration. The R2
+// After a zero-usage discovery, native records R1 usage before its next sampling iteration. The R2
 // get_goal completion hook then accounts that usage and injects budget steering.
 func goalBudgetResponse(n int, namespace string) []byte {
 	id := fmt.Sprintf("budget-response-%d", n)
@@ -63,6 +64,10 @@ func goalBudgetResponse(n int, namespace string) []byte {
 		phase, text, input, output, endTurn = "final_answer", "The budget is exhausted and the fixture remains unfinished. Next, inspect the sapphire requirement before authorizing more work.", 1, 1, true
 	}
 	item := map[string]any{"type": "message", "role": "assistant", "id": id + "-item", "phase": phase, "content": []any{map[string]any{"type": "output_text", "text": text}}}
+	if n == 0 {
+		input, output = 0, 0
+		item = map[string]any{"type": "tool_search_call", "id": id + "-item", "call_id": goalBudgetSearchID, "execution": "client", "arguments": map[string]any{"query": "goal"}}
+	}
 	if n == 2 {
 		input, output = 0, 0
 		item = map[string]any{"type": "function_call", "id": id + "-item", "call_id": goalBudgetCallID, "name": "get_goal", "arguments": "{}"}
@@ -83,6 +88,7 @@ func goalBudgetResponse(n int, namespace string) []byte {
 	return data.Bytes()
 }
 
+// Native search results keep defer_loading on the returned definitions.
 func goalBudgetOfferedRead(tools any) (string, error) {
 	count, namespace := 0, ""
 	var visit func(any, string)
@@ -99,7 +105,7 @@ func goalBudgetOfferedRead(tools any) (string, error) {
 			if value["type"] == "namespace" {
 				ns, _ := value["name"].(string)
 				visit(value["tools"], ns)
-			} else if value["type"] == "function" && value["name"] == "get_goal" && value["defer_loading"] != true {
+			} else if value["type"] == "function" && value["name"] == "get_goal" && value["defer_loading"] == true {
 				count++
 				namespace = parent
 			}
@@ -108,6 +114,28 @@ func goalBudgetOfferedRead(tools any) (string, error) {
 	visit(tools, "")
 	if count != 1 {
 		return "", fmt.Errorf("expected one actually offered get_goal, got %d", count)
+	}
+	return namespace, nil
+}
+
+func goalBudgetDiscoveredRead(body map[string]any) (string, error) {
+	input, _ := body["input"].([]any)
+	var result map[string]any
+	for _, item := range input {
+		value, _ := item.(map[string]any)
+		if value["type"] == "tool_search_output" && value["call_id"] == goalBudgetSearchID {
+			if result != nil {
+				return "", errors.New("duplicate goal search result")
+			}
+			result = value
+		}
+	}
+	if result["execution"] != "client" || result["status"] != "completed" {
+		return "", errors.New("missing completed goal search")
+	}
+	namespace, err := goalBudgetOfferedRead(result["tools"])
+	if err != nil || namespace != "goals" {
+		return "", fmt.Errorf("missing discovered goals.get_goal: %s %v", namespace, err)
 	}
 	return namespace, nil
 }
@@ -188,7 +216,7 @@ func goalBudgetWrapUpInput(input any, thread string) error {
 func TestNativeGoalBudgetWrapUp(t *testing.T) {
 	binary := os.Getenv("DEV_WORKSPACE_GOAL_NATIVE")
 	if binary == "" {
-		t.Skip("set DEV_WORKSPACE_GOAL_NATIVE to pinned raw 0.175.0")
+		t.Skip("set DEV_WORKSPACE_GOAL_NATIVE to pinned raw 0.177.3")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -199,7 +227,7 @@ func TestNativeGoalBudgetWrapUp(t *testing.T) {
 	versionCtx, stopVersion := context.WithTimeout(ctx, 5*time.Second)
 	version, err := exec.CommandContext(versionCtx, binary, "--version").Output()
 	stopVersion()
-	if err != nil || strings.TrimSpace(string(version)) != "codex-cli 0.175.0" {
+	if err != nil || strings.TrimSpace(string(version)) != "codex-cli 0.177.3" {
 		t.Fatal("wrong native version", string(version), err)
 	}
 	root, err := os.MkdirTemp("/tmp", "dw-goal-budget-")
@@ -219,12 +247,28 @@ func TestNativeGoalBudgetWrapUp(t *testing.T) {
 		}
 	}
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		n := int(hits.Add(1))
+		n := int(hits.Add(1)) - 1
 		bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, (2<<20)+1))
 		var body map[string]any
 		if err != nil || len(bodyBytes) > 2<<20 || json.Unmarshal(bodyBytes, &body) != nil || r.URL.Path != "/v1/responses" || n > 3 {
 			fail(fmt.Errorf("unexpected provider request %d/path=%s/bytes=%d/read=%v", n, r.URL.Path, len(bodyBytes), err))
 			http.Error(w, "invalid budget fixture request", http.StatusConflict)
+			return
+		}
+		if n == 0 {
+			specs, _ := body["tools"].([]any)
+			for _, spec := range specs {
+				tool, _ := spec.(map[string]any)
+				if tool["type"] == "tool_search" && tool["execution"] == "client" {
+					w.Header().Set("Content-Type", "text/event-stream")
+					if _, err := w.Write(goalBudgetResponse(0, "")); err != nil {
+						fail(err)
+					}
+					return
+				}
+			}
+			fail(errors.New("native request omitted client tool search"))
+			http.Error(w, "missing discovery", http.StatusConflict)
 			return
 		}
 		var relevant []any
@@ -236,7 +280,7 @@ func TestNativeGoalBudgetWrapUp(t *testing.T) {
 				relevant = append(relevant, value)
 			}
 		}
-		diagnosticNamespace, toolErr := goalBudgetOfferedRead(body["tools"])
+		diagnosticNamespace, toolErr := goalBudgetDiscoveredRead(body)
 		encoded, _ := json.Marshal(map[string]any{"number": n, "client_metadata": body["client_metadata"], "offered_get_goal_namespace": diagnosticNamespace, "tool_error": fmt.Sprint(toolErr), "input": relevant})
 		if len(encoded) > 4096 {
 			encoded = append(encoded[:4096], []byte(" [truncated]")...)
@@ -260,7 +304,7 @@ func TestNativeGoalBudgetWrapUp(t *testing.T) {
 		}
 		namespace := ""
 		if n == 2 {
-			namespace, err = goalBudgetOfferedRead(body["tools"])
+			namespace, err = goalBudgetDiscoveredRead(body)
 			if err != nil {
 				fail(err)
 				http.Error(w, err.Error(), http.StatusConflict)
@@ -438,8 +482,8 @@ func TestNativeGoalBudgetWrapUp(t *testing.T) {
 		defer stop()
 		select {
 		case body := <-requests:
-			if hits.Load() != int32(n) {
-				t.Fatalf("request count %d want %d", hits.Load(), n)
+			if hits.Load() != int32(n+1) {
+				t.Fatalf("request count %d want %d", hits.Load(), n+1)
 			}
 			return body
 		case err := <-failures:
@@ -467,7 +511,7 @@ func TestNativeGoalBudgetWrapUp(t *testing.T) {
 	if same, err := goalBudgetRequestTurn(second); err != nil || same != turn || !goalBudgetHasCommentary(second["input"]) {
 		t.Fatal("second request lost same turn/nonfinal commentary", same, err)
 	}
-	if _, err := goalBudgetOfferedRead(second["tools"]); err != nil {
+	if _, err := goalBudgetDiscoveredRead(second); err != nil {
 		t.Fatal(err)
 	}
 	close(gates[1])
@@ -528,7 +572,7 @@ func TestNativeGoalBudgetWrapUp(t *testing.T) {
 		}
 		turnErr := client.Request(check, "thread/turns/list", map[string]any{"threadId": thread}, &currentTurns)
 		stop()
-		if goalErr != nil || stateErr != nil || turnErr != nil || goal == nil || !reflect.DeepEqual(final, *goal) || !reflect.DeepEqual(state, current) || !reflect.DeepEqual(turns, currentTurns) || hits.Load() != 3 {
+		if goalErr != nil || stateErr != nil || turnErr != nil || goal == nil || !reflect.DeepEqual(final, *goal) || !reflect.DeepEqual(state, current) || !reflect.DeepEqual(turns, currentTurns) || hits.Load() != 4 {
 			t.Fatal("passive reads reactivated/changed limited work", goal, current, currentTurns, hits.Load(), goalErr, stateErr, turnErr)
 		}
 		select {
@@ -558,7 +602,7 @@ func TestGoalBudgetNativeFixture(t *testing.T) {
 	if !reflect.DeepEqual(setup.argv, []string{"-c", "sqlite_home=\"/private/budget/home\"", "-c", "log_dir=\"/private/budget/home/log\"", "app-server", "--strict-config", "--listen", "unix:///private/budget/native.sock"}) || !reflect.DeepEqual(setup.environment, []string{"PATH=/fixture/bin", "HOME=/private/budget/home", "CODEX_HOME=/private/budget/home", "CODEX_SQLITE_HOME=/private/budget/home", "XDG_CONFIG_HOME=/private/budget/home", "XDG_STATE_HOME=/private/budget/home", "XDG_CACHE_HOME=/private/budget/home", "RUST_LOG=error"}) {
 		t.Fatal("storage/environment/argv mismatch", setup)
 	}
-	for n := 1; n <= 3; n++ {
+	for n := 0; n <= 3; n++ {
 		var events []map[string]any
 		for _, line := range bytes.Split(goalBudgetResponse(n, "functions"), []byte{'\n'}) {
 			if bytes.HasPrefix(line, []byte("data: ")) {
@@ -575,25 +619,35 @@ func TestGoalBudgetNativeFixture(t *testing.T) {
 		item := events[2]["item"].(map[string]any)
 		response := events[3]["response"].(map[string]any)
 		usage := response["usage"].(map[string]any)
-		wantInput, wantOutput := []int{30, 0, 1}[n-1], []int{10, 0, 1}[n-1]
+		wantInput, wantOutput := []int{0, 30, 0, 1}[n], []int{0, 10, 0, 1}[n]
 		if response["id"] != fmt.Sprintf("budget-response-%d", n) || response["end_turn"] != (n == 3) || usage["input_tokens"] != float64(wantInput) || usage["output_tokens"] != float64(wantOutput) || usage["total_tokens"] != float64(wantInput+wantOutput) || usage["input_tokens_details"].(map[string]any)["cached_tokens"] != float64(0) {
 			t.Fatal("wrong usage/end-turn", response)
 		}
 		if n == 2 && (item["type"] != "function_call" || item["name"] != "get_goal" || item["namespace"] != "functions" || item["call_id"] != goalBudgetCallID || item["arguments"] != "{}") {
 			t.Fatal("wrong native read call", item)
 		}
-		if n != 2 && (item["type"] != "message" || item["role"] != "assistant" || item["phase"] != map[bool]string{true: "final_answer", false: "commentary"}[n == 3]) {
+		if n == 0 && (item["type"] != "tool_search_call" || item["call_id"] != goalBudgetSearchID || item["execution"] != "client") {
+			t.Fatal("wrong native search", item)
+		}
+		if n != 0 && n != 2 && (item["type"] != "message" || item["role"] != "assistant" || item["phase"] != map[bool]string{true: "final_answer", false: "commentary"}[n == 3]) {
 			t.Fatal("wrong assistant phase", item)
 		}
 	}
-	tools := []any{map[string]any{"type": "namespace", "name": "functions", "tools": []any{map[string]any{"type": "function", "name": "get_goal"}}}}
-	if ns, err := goalBudgetOfferedRead(tools); err != nil || ns != "functions" {
+	tools := []any{map[string]any{"type": "namespace", "name": "goals", "tools": []any{map[string]any{"type": "function", "name": "get_goal", "defer_loading": true}}}}
+	search := map[string]any{"type": "tool_search_output", "call_id": goalBudgetSearchID, "execution": "client", "status": "completed", "tools": tools}
+	result := map[string]any{"input": []any{search}}
+	if ns, err := goalBudgetDiscoveredRead(result); err != nil || ns != "goals" {
 		t.Fatal(ns, err)
 	}
-	for _, bad := range []any{nil, []any{map[string]any{"type": "function", "name": "get_goal", "defer_loading": true}}, append(tools, tools...)} {
-		if _, err := goalBudgetOfferedRead(bad); err == nil {
-			t.Fatal("accepted missing/deferred/duplicate read", bad)
+	for _, bad := range []any{nil, []any{map[string]any{"type": "function", "name": "get_goal"}}, append(tools, tools...)} {
+		search["tools"] = bad
+		if _, err := goalBudgetDiscoveredRead(result); err == nil {
+			t.Fatal("accepted missing, unqualified or duplicate read", bad)
 		}
+	}
+	search["tools"], search["call_id"] = tools, "other-call"
+	if _, err := goalBudgetDiscoveredRead(result); err == nil {
+		t.Fatal("accepted an unrelated discovery result")
 	}
 	request := map[string]any{"model": "gpt-5.5", "reasoning": map[string]any{"effort": "low"}, "client_metadata": map[string]any{"turn_id": "budget-turn"}}
 	if turn, err := goalBudgetRequestTurn(request); err != nil || turn != "budget-turn" {
