@@ -849,7 +849,12 @@ module DevSession
       identity = directory_identity(admin)
       pointer = File.binread(File.join(admin, 'gitdir'), 4097).strip
       checkout = File.dirname(pointer)
-      unless identity != record.fetch('admin_identity') && pointer == File.expand_path(pointer) &&
+      # After confirmed removal the filesystem may recycle the admin inode
+      # too. Require a distinct checkout in that case, and always prove the
+      # replacement registration in both directions.
+      replaced = identity != record.fetch('admin_identity') ||
+                 (record.fetch('removed') && directory_identity(checkout) != record.fetch('identity'))
+      unless replaced && pointer == File.expand_path(pointer) &&
              File.basename(pointer) == '.git' && !below_group?(checkout) && checkout != @group &&
              File.file?(pointer) && !File.symlink?(pointer) &&
              File.binread(pointer, 4097).strip == "gitdir: #{admin}" &&

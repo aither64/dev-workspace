@@ -143,6 +143,19 @@ class DevSessionTest < Minitest::Test
         assert_equal(expected, listed.sort)
         runner.singleton_class.remove_method(:retire_session_runtime!)
         cleanup = DevSession::ArchiveCleanup.new(runner, slug)
+        # Reproduce an allocator recycling the directory inode as well as
+        # Git reusing the name. An interrupted removal still needs proof.
+        record = cleanup.load(journal:).fetch('inventory').fetch('worktrees').first
+        cleanup.define_singleton_method(:directory_identity) do |path|
+          path == admin ? record.fetch('admin_identity') : super(path)
+        end
+        registrations = cleanup.send(:list_worktree_registrations)
+        assert_raises(DevSession::Error) do
+          cleanup.send(:prove_absent!, record.merge('removed' => false), registrations:)
+        end
+        with_archive_cleanup_instance(cleanup) do
+          runner.with_verified_removed_archive(slug, journal) { assert(true) }
+        end
         cleanup.define_singleton_method(:discard_completed!) { |*, **| raise DevSession::Error, 'pause after journal removal' }
         with_archive_cleanup_instance(cleanup) do
           error = assert_raises(DevSession::Error) { runner.archive(slug, as_is: true) }

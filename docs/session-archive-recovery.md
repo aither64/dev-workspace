@@ -533,10 +533,12 @@ even at the same HEAD, is refused. Retention proof continues after removal: a
 deleted or rewound ref that no longer reaches the sealed commit blocks recovery.
 
 Git can reuse a removed worktree's internal administration name for a new
-checkout. Recovery accepts that reuse only when the directory has a different
-identity, its reciprocal Git pointers and registration identify a checkout
-outside the archived session, and its common repository is unchanged. It reads
-the replacement's identity without changing its files, Git state or runtime.
+checkout. Recovery checks that the reciprocal Git pointers and registration
+identify a checkout outside the archived session in the same common repository.
+The administration directory must have a different identity. If the filesystem
+also reused its inode, recovery requires recorded removal of the old checkout
+and a distinct checkout directory identity. The check leaves the replacement's
+files, Git state and runtime untouched.
 An unverified or dangling administration directory still blocks recovery.
 
 After the final journal phase, the command marks the sidecar complete before
