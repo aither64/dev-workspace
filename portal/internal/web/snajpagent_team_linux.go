@@ -52,7 +52,7 @@ func (s *Server) snajpagentTeamConfig(slug string) SnajpagentTeamConfig {
 				if installed.GatewayTurns != GatewayTurnsWrite {
 					return teamruntime.ErrSnajpagentTeamPolicy
 				}
-				return s.requireProviderAdmission(slug)
+				return s.requireSnajpagentProviderAdmission(slug)
 			}
 			return ctx.Err()
 		},

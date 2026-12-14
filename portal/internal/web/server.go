@@ -1259,6 +1259,10 @@ func (s *Server) withPortalMutation(w http.ResponseWriter, r *http.Request, slug
 }
 
 func (s *Server) withPortalMutationInvocation(w http.ResponseWriter, r *http.Request, slug string, mutate func(*piPackageInvocation)) {
+	s.withPortalMutationProviderAdmission(w, r, func() error { return s.requireProviderAdmission(slug) }, mutate)
+}
+
+func (s *Server) withPortalMutationProviderAdmission(w http.ResponseWriter, r *http.Request, admit func() error, mutate func(*piPackageInvocation)) {
 	file, unlock, err := s.acquireTransitionContext(r.Context(), unix.LOCK_SH)
 	if err != nil {
 		s.writeError(w, r, http.StatusServiceUnavailable, "workspace runtime is changing; retry shortly")
@@ -1267,11 +1271,15 @@ func (s *Server) withPortalMutationInvocation(w http.ResponseWriter, r *http.Req
 	defer unlock()
 	invocation := s.piPackageInvocation(file)
 	defer invocation.expire()
-	if err := s.requireCurrentHostProfileFor(slug); err != nil {
+	if err := s.requireCurrentHostProfileIdentity(); err != nil {
 		s.writeError(w, r, http.StatusServiceUnavailable, err.Error())
 		return
 	}
-	if err := s.requireProviderAdmission(slug); err != nil {
+	if err := admit(); err != nil {
+		s.writeError(w, r, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	if err := admit(); err != nil {
 		s.writeError(w, r, http.StatusConflict, err.Error())
 		return
 	}

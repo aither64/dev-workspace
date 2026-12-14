@@ -46,9 +46,9 @@ func (s *Server) dispatchSnajpagentActivityRoutes(w http.ResponseWriter, r *http
 			return true
 		}
 		if r.Method == http.MethodPost {
-			s.withPortalMutationInvocation(w, r, slug, func(invocation *piPackageInvocation) {
-				s.communicationAPI(w, r, tracking, invocation)
-			})
+			s.withPortalMutationProviderAdmission(w, r,
+				func() error { return s.requireSnajpagentProviderAdmission(slug) },
+				func(invocation *piPackageInvocation) { s.communicationAPI(w, r, tracking, invocation) })
 		} else {
 			s.communicationAPI(w, r, tracking)
 		}
