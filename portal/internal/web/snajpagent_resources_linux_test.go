@@ -131,13 +131,14 @@ func newResourceFixture(t *testing.T) *resourceFixture {
 			if err := w.hello(owner.SessionID, owner.InstanceID); err != nil {
 				return err
 			}
-			// A busy writer can send a state spontaneously. The caller must
-			// neither wait for idle nor attempt a wire operation on either peer.
+			// A busy writer can send a state spontaneously. The caller may
+			// already have finished after the hello. Still check that it sent
+			// no further frames, even if the state write raced with close.
 			if !attached {
 				if err := w.reply(initialInputFrame{"type": "state", "state": initialInputFrame{
 					"seq": 123, "end": 4096, "sha256": snajpagentHistoryTestDigest, "schema": 4, "active": true,
 					"provider": "gateway", "model": "fixture", "effort": "high", "service_tier": "",
-				}}); err != nil {
+				}}); err != nil && !errors.Is(err, unix.EPIPE) && !errors.Is(err, unix.ECONNRESET) {
 					return err
 				}
 				var unexpected [1]byte
