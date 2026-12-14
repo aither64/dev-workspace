@@ -187,10 +187,13 @@ Codex and Pi requests may contain files without text; these offer manual name se
 The CLI preview requires a custom name; CLI, fork and plan session naming are
 unchanged.
 
-Finish pending uploads and remove any attachments before switching to
-snajpagent. When the workspace offers snajpagent, select it under Backend and
-enter a text request. Under Options, enter a custom short name and check the
-gateway model and reasoning effort. A snajpagent session starts with the lead
+Wait for uploads to finish before switching backends. If your workspace
+supports attachments with snajpagent, you can start with a message, files, or
+both. Otherwise, remove any attachments before switching and enter a text
+request.
+
+Select snajpagent under Backend. Under Options, enter a custom short name and
+check the gateway model and reasoning effort. The session starts with the lead
 alone. If your workspace allows you to add team members, you can do so once the
 session is ready.
 
