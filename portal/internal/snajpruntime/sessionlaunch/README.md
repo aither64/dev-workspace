@@ -119,6 +119,14 @@ the startup payload. Writer continuity records the original seed identity
 separately from receipt-bearing input and each current producer interval.
 
 
+Shutdown samples and stopped pages use that same creation evidence. A
+qualified Archive or Delete can preserve cold custody after exact Prepare
+and a protected page through the sealed journal end. Revive also requires
+positive replacement coverage for every owner. A New with private input
+annotations stays cold-only. Removal keeps each receipt-bearing origin's
+issuance and requires its absence for a Fork.
+
+
 ## Team lifecycle custody
 
 The ready Team reader verifies the original revision-3 lead prefix before it

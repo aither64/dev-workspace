@@ -690,3 +690,124 @@ func TestRequireNoPendingRemovalUsesExistingPrivateCandidateOwner(t *testing.T) 
 		})
 	}
 }
+
+func TestCompletedSnajpagentRemovalBindsOriginalCreation(t *testing.T) {
+	for _, tc := range []struct {
+		name, kind, change string
+		schema             int
+		archived           bool
+	}{
+		{"New legacy archive", "new", "", 1, true},
+		{"Plan live removal", "plan", "", 3, false},
+		{"Fork seed-only archive", "fork", "", 3, true},
+		{"Fork after repeated Resume", "fork", "", 5, false},
+		{"New missing issuance", "new", "missing-input", 1, false},
+		{"Fork stray issuance", "fork", "stray-input", 5, false},
+		{"Fork crossed origin", "fork", "crossed-origin", 3, true},
+		{"New changed creation digest", "new", "changed-creation", 1, false},
+		{"Fork crossed successor", "fork", "crossed-successor", 5, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id := func(value string) string { return strings.Repeat(value, 64) }
+			marker := removalRecoveryMarker{Workspace: t.TempDir(), Slug: "child", Tracking: "work", Recovery: t.TempDir(), OperationID: id("a")}
+			var archive string
+			if tc.archived {
+				marker.Tracking, archive = "archive", id("b")
+			}
+			selectorDir := filepath.Join(marker.Recovery, "snajpagent-selectors")
+			trackingDir := filepath.Join(marker.Recovery, marker.Tracking)
+			for _, dir := range []string{selectorDir, trackingDir} {
+				if err := os.Mkdir(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write := func(path string, value any) string {
+				t.Helper()
+				data, err := json.Marshal(value)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, data, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				return fmt.Sprintf("%x", sha256.Sum256(data))
+			}
+			manifest := write(filepath.Join(trackingDir, ManifestName), map[string]any{"slug": marker.Slug})
+			info, err := os.Lstat(trackingDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stat := info.Sys().(*syscall.Stat_t)
+			origin, seq := strings.Repeat("c", 32), 7
+			owner := map[string]any{"SessionID": strings.Repeat("d", 32), "InstanceID": strings.Repeat("a", 32)}
+			request := map[string]any{"backend": "snajpagent", "kind": tc.kind, "slug": marker.Slug}
+			worker := map[string]any{}
+			continuation := map[string]any{"schema": 1, "owner": owner, "spec": map[string]any{
+				"receipt_id": id("e"), "lead_incarnation": id("f"), "initial_operation_id": origin, "worker": worker,
+			}}
+			receiptSchema := 6
+			if tc.kind == "fork" {
+				seq, receiptSchema = 2, 7
+				seed := map[string]any{"operation": origin, "child": owner["SessionID"]}
+				request["fork"] = map[string]any{"sourceSlug": "parent", "seed": seed}
+				worker["fork"], continuation["phase"] = seed, "fork-proved"
+			} else {
+				request["initialInput"] = map[string]any{"operationId": origin, "text": "original goal"}
+				continuation["phase"] = "input-proved"
+				continuation["input"] = map[string]any{"RequestID": origin, "Status": "committed", "Event": "input_received", "Sequence": seq}
+				if tc.kind == "plan" {
+					request["plan"], receiptSchema = map[string]any{}, 8
+				}
+			}
+			creation := map[string]any{"schema": receiptSchema, "workspace": marker.Workspace, "receiptId": id("e"),
+				"snajpagent": map[string]any{"sessionIncarnation": id("d"), "leadIncarnation": id("f")}, "request": request}
+			selector := func(name string, value any) string { return write(filepath.Join(selectorDir, name+".json"), value) }
+			selectors := map[string]string{"creation": selector("creation", creation),
+				"continuation": selector("continuation", continuation), "binding": selector("binding", map[string]any{})}
+			if tc.kind != "fork" && tc.change != "missing-input" {
+				selectors["input"] = selector("input", map[string]any{})
+			}
+			if tc.change == "stray-input" {
+				selector("input", map[string]any{})
+			}
+			if tc.change == "changed-creation" {
+				selector("creation", map[string]any{"changed": true})
+			}
+			if tc.change == "crossed-origin" {
+				seq++
+			}
+			if tc.archived {
+				selectors["archive"] = selector("archive", map[string]any{})
+			}
+			operation := marker.OperationID
+			if archive != "" {
+				operation = archive
+			}
+			host := map[string]any{"version": 1}
+			workerRef := map[string]any{"member": "lead"}
+			sample := map[string]any{"receipt_id": id("e"), "lead_incarnation": id("f"), "receipt_sha256": selectors["creation"],
+				"initial_request_id": origin, "initial_seq": seq, "owner": owner,
+				"worker": map[string]any{"host": host, "worker": workerRef},
+				"target": map[string]any{"session": map[string]any{"workspace": marker.Workspace, "slug": marker.Slug, "incarnation": id("d")}}}
+			record := map[string]any{"schema": tc.schema, "phase": "drained", "operation_id": operation, "sample": sample}
+			if tc.schema == 5 {
+				completed := map[string]any{"phase": "lead-proved", "owner": owner, "host": host, "running": host,
+					"supervisor": host, "worker": workerRef, "request": map[string]any{"operation_id": id("1"), "spec": map[string]any{},
+						"archive": map[string]any{"archive_operation": id("2"), "archive_sha256": id("3")}}}
+				if tc.change == "crossed-successor" {
+					completed["owner"] = map[string]any{"SessionID": strings.Repeat("1", 32)}
+				}
+				record["completed_resume"] = completed
+			}
+			data, err := json.Marshal(map[string]any{"snajpagent": record, "snajpagent_selectors": selectors,
+				"snajpagent_archive_operation": archive, "snajpagent_tracking": map[string]any{
+					"device": stat.Dev, "inode": stat.Ino, "manifest_sha256": manifest}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := verifyRemovedSnajpagentTracking(marker, data, info, ""); (err != nil) != (tc.change != "") {
+				t.Fatalf("completed removal verify = %v", err)
+			}
+		})
+	}
+}

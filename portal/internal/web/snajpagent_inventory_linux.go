@@ -743,7 +743,7 @@ func (inv *retainedInventory) inspectCompletedNativeRemovals() error {
 			}
 			roster = decoded.Snajpagent
 		}
-		if record.CompletedResume != nil {
+		if markerFields.Selectors["input"] == "" || record.CompletedResume != nil {
 			scope := SnajpagentReceiptScope{Workspace: inv.Workspace, WorkspaceName: inv.WorkspaceName,
 				UserStateRoot: inv.UserStateRoot, Slug: markerFields.Slug}
 			if err := inv.readRetiredArchiveIssuers(dir, scope, record, roster, markerFields.Selectors); err != nil {
@@ -774,7 +774,7 @@ func (inv *retainedInventory) readRetiredArchiveIssuers(dir string, scope Snajpa
 	}
 	raw, err = read("creation", 1<<20)
 	receipt, decodeErr := decodeSnajpagentCreationReceipt(raw, scope.WorkspaceName, scope.Workspace, scope.Slug)
-	if err != nil || decodeErr != nil || !receipt.hasInitialInput() || planDigest(string(raw)) != record.Sample.ReceiptSHA256 {
+	if err != nil || decodeErr != nil || planDigest(string(raw)) != record.Sample.ReceiptSHA256 {
 		return retainedInventoryUnsafe
 	}
 	if _, err := read("continuation", 64<<10); err != nil {
@@ -791,20 +791,21 @@ func (inv *retainedInventory) readRetiredArchiveIssuers(dir string, scope Snajpa
 	if err != nil || !matchesSnajpagentSpec(receipt, original.Spec) {
 		return retainedInventoryUnsafe
 	}
-	raw, err = read("input", 1<<20)
+	if receipt.hasInitialInput() {
+		if _, err := read("input", 1<<20); err != nil {
+			return err
+		}
+	} else if receipt.Request.Fork == nil || selectors["input"] != "" {
+		return retainedInventoryUnsafe
+	}
+	inputDir, err := openRetainedSnajpagentDirectory(inv.UserStateRoot, "removed", filepath.Base(inv.namespace("removed")), filepath.Base(dir), "snajpagent-selectors")
 	if err != nil {
 		return err
 	}
-	input, err := os.OpenFile(filepath.Join(directory, "input.json"), os.O_RDONLY|unix.O_NONBLOCK|unix.O_NOFOLLOW, 0)
-	if err != nil {
-		return err
-	}
-	issuance, err := decodeSnajpagentInitialInput(input)
-	closeErr := input.Close()
 	prefix := binding
 	prefix.Revision, prefix.Conversations = 3, prefix.Conversations[:1]
-	progress := sessionlaunch.Progress{Phase: sessionlaunch.Ready, Binding: prefix, Lead: original.Owner, Input: original.Input}
-	if err != nil || closeErr != nil || proveSnajpagentReadyInput(receipt, progress, issuance) != nil {
+	err = verifySnajpagentLeadOrigin(inputDir, "input.json", receipt, original, prefix, original.Owner)
+	if closeErr := inputDir.Close(); err != nil || closeErr != nil {
 		return retainedInventoryUnsafe
 	}
 	_, err = inv.retainArchivedIssuers(scope, controller, original, record)
@@ -845,7 +846,7 @@ func (inv *retainedInventory) join(slug string, fact *retainedSession) error {
 	readyPhase := sessionlaunch.InputProved
 	if receipt.Request.Fork != nil {
 		readyPhase = sessionlaunch.ForkProved
-		if fact.issuance != "" || fact.archive || inv.drains != nil {
+		if fact.issuance != "" || fact.prepared != nil {
 			return retainedInventoryUnsafe
 		}
 	}
@@ -884,7 +885,7 @@ func (inv *retainedInventory) join(slug string, fact *retainedSession) error {
 			!matchesRetainedSnajpagentPrivacy(scope, tracking.Sensitive) {
 			return retainedInventoryUnsafe
 		}
-		if !tracking.Archived && fact.lead != nil && fact.lead.Phase == sessionlaunch.InputProved {
+		if !tracking.Archived && fact.lead != nil && fact.lead.Phase == readyPhase {
 			controller := inv.continuityController(scope)
 			admit := func(ctx context.Context, ref sessionlaunch.CreationRef) error {
 				if ref != retainedSnajpagentCreationRef(*receipt) {
@@ -964,7 +965,10 @@ func (inv *retainedInventory) join(slug string, fact *retainedSession) error {
 		var drained bool
 		if progress, record, err := readSnajpagentManagedDrain(inv.Workspace, slug); err == nil {
 			target, err := custody.Target()
-			if err != nil || target != record.Sample.Target || progress.Operation != "archive" ||
+			sequence, operation, originErr := lead.Origin()
+			if err != nil || originErr != nil || target != record.Sample.Target || progress.Operation != "archive" ||
+				!snajpagentArchiveOriginSupported(*receipt, inv.ManagedSessionV1) ||
+				record.Sample.InitialSequence != sequence || record.Sample.InitialRequestID != operation ||
 				record.Sample.Owner != lead.Owner || record.Sample.ReadySHA256 != inputdelivery.Digest(*lead) ||
 				record.Sample.Worker.Host != lead.Supervisor || record.Sample.Worker.Worker != lead.Worker {
 				return retainedInventoryUnsafe
@@ -978,6 +982,9 @@ func (inv *retainedInventory) join(slug string, fact *retainedSession) error {
 			}
 			drained = record.Phase == "drained"
 		} else {
+			if receipt.Request.Fork != nil {
+				return retainedInventoryUnsafe
+			}
 			ack, err := sessionlifecycle.InspectRetainedArchiveDrain(inv.Workspace, slug, custody)
 			if err != nil {
 				return err
@@ -1026,7 +1033,7 @@ func (inv *retainedInventory) retainArchivedIssuers(scope SnajpagentReceiptScope
 
 func (inv *retainedInventory) inspectArchivedRecovery(scope SnajpagentReceiptScope, fact *retainedSession, receipt snajpagentCreationReceipt) error {
 	tracking, lead := fact.tracking, fact.lead
-	if lead == nil || lead.Phase != sessionlaunch.InputProved || fact.binding == nil ||
+	if lead == nil || fact.binding == nil || !snajpagentArchiveOriginSupported(receipt, inv.ManagedSessionV1) ||
 		fact.archive || fact.archiveCleanup || !matchesSnajpagentArchivedTracking(tracking, receipt, tracking.ArchiveOperationID) ||
 		!matchesRetainedSnajpagentArchivedPrivacy(scope, tracking.Sensitive) {
 		return retainedInventoryUnsafe
@@ -1050,9 +1057,6 @@ func (inv *retainedInventory) inspectArchivedRecovery(scope SnajpagentReceiptSco
 		return retainedInventoryUnsafe
 	}
 	fact.current, lead = &current, &current
-	if _, err := snajpagentManagedResumeCut(record, lead.Spec.Worker.AllowPrimarySelection); err != nil {
-		return retainedInventoryUnsafe
-	}
 	app := lead.Spec.Descriptor.AppStorePath
 	native, err := os.Readlink(filepath.Join(app, "bin", "snajpagent"))
 	if err != nil || native != inv.RecoveryNative ||

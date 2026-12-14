@@ -146,7 +146,11 @@ func newArchiveFixture(t *testing.T, launchApp ...string) *archiveFixture {
 
 func newArchiveFixtureWithPeer(t *testing.T, peer *snajpagentCompositionPeer, storeVersion int) *archiveFixture {
 	t.Helper()
-	historyFixture := newProtectedHistoryFixtureWithPeer(t, false, false, true, peer, "fixture-gateway")
+	return newArchiveFixtureForHistory(t, newProtectedHistoryFixtureWithPeer(t, false, false, true, peer, "fixture-gateway"), storeVersion)
+}
+
+func newArchiveFixtureForHistory(t *testing.T, historyFixture *protectedHistoryFixture, storeVersion int) *archiveFixture {
+	t.Helper()
 	f := &archiveFixture{protectedHistoryFixture: historyFixture}
 	s, scope := f.server, f.audience.receipt
 	receipt, raw, err := s.readSnajpagentCreationReceipt(scope.Slug)
@@ -168,7 +172,7 @@ func newArchiveFixtureWithPeer(t *testing.T, peer *snajpagentCompositionPeer, st
 	}
 	f.lead, err = OpenSnajpagentReadyLead(t.Context(), scope, binding, f.access.read)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("open retained lead:", err)
 	}
 	facts, err := ReadSnajpagentReceipt(t.Context(), scope, f.access.read)
 	if err != nil {
@@ -267,7 +271,14 @@ func newArchiveFixtureWithPeer(t *testing.T, peer *snajpagentCompositionPeer, st
 				cgroup: f.lead.Running.ControlGroup, owner: f.snapshot.Owner, ref: f.audience.handle.Conversation,
 				policyRevision: "protected-pairs-v1", initialID: f.initialID, initialSequence: f.initialSeq, paging: true,
 				turns: f.services.turns}
-			if pool == nil || req != want {
+			if fork := receipt.Request.Fork; fork != nil {
+				origin, err := snajpagentForkPageOrigin(*fork)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want.initialID, want.initialSequence, want.fork = "", 0, &origin
+			}
+			if pool == nil || !reflect.DeepEqual(req, want) {
 				t.Fatal("did not pin the original protected paging scope")
 			}
 			return snajpagentPinnedHistory{
@@ -1077,8 +1088,8 @@ func TestSnajpagentArchivePreflightOneBoundedSample(t *testing.T) {
 	}
 }
 
-func TestSnajpagentArchivedHistoryJoinsTerminalStoppedProof(t *testing.T) {
-	f := newArchiveFixture(t, "/nix/store/"+strings.Repeat("a", 32)+"-fixture")
+func writeTerminalSnajpagentArchiveFixture(t *testing.T, f *archiveFixture, directCovered bool) (SnajpagentArchiveRecord, string, []byte) {
+	t.Helper()
 	scope := f.audience.receipt
 	operation := f.request.OperationID
 	finalizedAt := "2026-12-13T12:00:00Z"
@@ -1113,7 +1124,7 @@ func TestSnajpagentArchivedHistoryJoinsTerminalStoppedProof(t *testing.T) {
 		Watermark: sessionview.DirectWatermark{Sequence: f.stopped.Sequence, End: f.stopped.End, SHA256: f.stopped.SHA256},
 	}
 	receipt := sessionview.PrepareShutdownReceipt{Request: request, Status: sessionview.Prepared, Scoped: true,
-		Proof: sessionview.PrepareShutdownProof{Watermark: request.Watermark, DirectCovered: true,
+		Proof: sessionview.PrepareShutdownProof{Watermark: request.Watermark, DirectCovered: directCovered,
 			InitialSequence: f.initialSeq, InitialRequestID: f.initialID}}
 	record := SnajpagentArchiveRecord{Schema: 1, Phase: "drained", OperationID: operation,
 		Sample: SnajpagentArchiveSample{Target: f.access.target, Owner: f.lead.Owner,
@@ -1141,6 +1152,16 @@ func TestSnajpagentArchivedHistoryJoinsTerminalStoppedProof(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(recovery, "lifecycle.json"), append(data, '\n'), 0o600); err != nil {
 		t.Fatal(err)
 	}
+
+	return record, filepath.Join(recovery, "lifecycle.json"), data
+}
+
+func TestSnajpagentArchivedHistoryJoinsTerminalStoppedProof(t *testing.T) {
+	f := newArchiveFixture(t, "/nix/store/"+strings.Repeat("a", 32)+"-fixture")
+	record, recoveryPath, data := writeTerminalSnajpagentArchiveFixture(t, f, true)
+	scope := f.audience.receipt
+	operation := f.request.OperationID
+	work := filepath.Join(scope.Workspace, "work", scope.Slug)
 
 	archived, err := f.server.openSnajpagentArchivedHistory(t.Context(), scope)
 	if err != nil {
@@ -1196,7 +1217,7 @@ func TestSnajpagentArchivedHistoryJoinsTerminalStoppedProof(t *testing.T) {
 		}
 	}
 	data = bytes.Replace(data, []byte(`"phase":"archived"`), []byte(`"phase":"prepared"`), 1)
-	if err := os.WriteFile(filepath.Join(recovery, "lifecycle.json"), data, 0o600); err != nil {
+	if err := os.WriteFile(recoveryPath, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	archiveLinks = f.mountedRequest(t, "/api/index-status?archive=1", "", nil)
@@ -1556,5 +1577,219 @@ func TestSnajpagentArchiveQueueRequiresExactEmptyCut(t *testing.T) {
 		if archiveQueueEmpty(page, want) {
 			t.Fatal("an inexact or nonempty queue was accepted")
 		}
+	}
+}
+
+func newRetainedForkArchiveFixture(t *testing.T) (*archiveFixture, snajpagentCreationReceipt) {
+	t.Helper()
+	if os.Geteuid() == 0 {
+		t.Skip("the managed owner requires a non-root workspace UID")
+	}
+	s, _, receipt, spec := snajpagentCompositionFixture(t)
+	seed := snajpagentForkFixture().Request.Fork
+	receipt.Schema = snajpagentForkReceiptSchema
+	receipt.Request.Kind, receipt.Request.Fork = "fork", seed
+	receipt.Request.InitialInput = snajpagentInitialInput{}
+	receipt.Request.PreparationID, receipt.Request.PreparationDigest = "", ""
+	receipt.Request.HostProvider, receipt.Request.Sensitive = "fixture-gateway", false
+	spec.Descriptor.AppStorePath = s.config.PackageRoot
+	spec.WorkspaceUID = uint32(os.Geteuid())
+	spec.InitialOperationID, spec.Worker.Fork = seed.Seed.Operation, seed.Seed
+	commitment, err := receipt.managedCommitment()
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec.Worker.ManagedNewV1 = commitment
+	if err := s.publishSnajpagentCreationReceipt(receipt); err != nil {
+		t.Fatal(err)
+	}
+	peer := newSnajpagentCompositionPeer()
+	peer.owner.SessionID = seed.Seed.Child
+	ctx := t.Context()
+	progress, err := s.continueSnajpagentCreation(ctx, receipt, spec, peer, peer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	progress, err = s.withSnajpagentCreationController(ctx, receipt, spec, peer, peer,
+		func(ctx context.Context, controller *sessionlaunch.Controller) (sessionlaunch.Progress, error) {
+			return controller.PublishForkReady(ctx, spec, func(ctx context.Context, ref sessionlaunch.ForkRef) error {
+				if ref.Seed != seed.Seed || ref.Owner != peer.owner {
+					t.Fatal("proved a different inherited origin")
+				}
+				return ctx.Err()
+			})
+		})
+	if err != nil || progress.Phase != sessionlaunch.Ready || progress.Input != (sessionview.Receipt{}) {
+		t.Fatalf("Fork Ready proof: %+v, %v", progress, err)
+	}
+	dir := spec.Worker.WorkingDirectory
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	manifest := fmt.Sprintf("schema: 8\nslug: %s\nbackend:\n  kind: snajpagent\n  contract: 1\n  session_incarnation: %s\ncreation:\n  state: ready\nforked_from: %s\nrepositories: []\n",
+		receipt.Request.Slug, spec.Descriptor.Incarnation, seed.SourceSlug)
+	if err := os.WriteFile(filepath.Join(dir, session.ManifestName), []byte(manifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "state.md"), []byte("---\nlifecycle: active\n---\n# Fork\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return newArchiveFixtureForRetainedOrigin(t, s, receipt, spec, peer, 2), receipt
+}
+
+func newArchiveFixtureForRetainedOrigin(t *testing.T, s *Server, receipt snajpagentCreationReceipt,
+	spec sessionlaunch.Spec, peer *snajpagentCompositionPeer, sequence uint64) *archiveFixture {
+	t.Helper()
+	scope := s.snajpagentHistoryScope(receipt.Request.Slug)
+	if err := os.WriteFile(filepath.Join(spec.Worker.WorkingDirectory, "plan.md"), []byte("# Fixture\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if tracking, err := session.FindSnajpagentTracking(scope.Workspace, scope.Slug); err != nil || !matchesSnajpagentTracking(tracking, receipt, "ready") {
+		t.Fatalf("retained origin tracking did not match: %+v, %v", tracking, err)
+	}
+	config := s.config
+	s.Close()
+	host := &protectedHistoryHostFixture{snajpagentCompositionPeer: peer}
+	config.SnajpagentHistory = &SnajpagentHistoryServices{
+		HostStateRoot: filepath.Dir(filepath.Dir(spec.InstanceDirectory)),
+		protected:     &snajpagentProtectedHistoryServices{host: host},
+	}
+	fixture := &protectedHistoryFixture{config: config, host: host, initialID: receipt.operationID(), initialSeq: sequence,
+		audience: snajpagentHistoryAudience{receipt: scope, policyRevision: "protected-pairs-v1", handle: agentbackend.ExecutionHandle{
+			Conversation: agentbackend.ConversationRef{Session: retainedSnajpagentCreationRef(receipt).Session,
+				Backend: snajpagentNewBackend, Member: "lead", Incarnation: spec.LeadIncarnation, NativeID: peer.owner.SessionID},
+			Generation: peer.owner.InstanceID}}}
+	fixture.reopen(t)
+	return newArchiveFixtureForHistory(t, fixture, 2)
+}
+
+func TestSnajpagentArchivePreflightUsesForkOrigin(t *testing.T) {
+	f, receipt := newRetainedForkArchiveFixture(t)
+	s, seed, ctx := f.server, receipt.Request.Fork, t.Context()
+	f.services.turns = true
+	f.services.queueEmpty = func(ctx context.Context, got ownerlaunch.JournalSnapshot, _ string, check func(context.Context) error) error {
+		if got != f.snapshot {
+			t.Fatal("verified another queue")
+		}
+		return check(ctx)
+	}
+	f.lock(t)
+	sample, err := s.preflightSnajpagentArchive(ctx, f.request, f.access, f.services)
+	if err != nil || sample.InitialSequence != 2 || sample.InitialRequestID != seed.Seed.Operation || f.reads.Load() != 1 {
+		t.Fatalf("Fork Archive sample = %+v, %v", sample, err)
+	}
+	f.services.turns = false
+	if err := f.preflight(t); !errors.Is(err, sessionlaunch.ErrHeld) || f.reads.Load() != 1 {
+		t.Fatalf("incompatible Archive reader sampled Fork: %v", err)
+	}
+	f.services.turns = true
+	if err := os.WriteFile(s.snajpagentInitialInputPath(receipt), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.preflight(t); !errors.Is(err, sessionlaunch.ErrHeld) || f.reads.Load() != 1 {
+		t.Fatalf("Fork with a stray issuance reached paging: %v", err)
+	}
+}
+
+func TestSnajpagentArchivedUploadRemainsColdOnly(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("the managed owner requires a non-root workspace UID")
+	}
+	s, prepared, receipt, spec := snajpagentCompositionFixture(t)
+	receipt.Request.HostProvider, receipt.Request.Sensitive, receipt.Request.AutomaticGoal = "fixture-gateway", false, true
+	receipt.Snajpagent.GoalPolicyV1 = true
+	input := &receipt.Request.InitialInput
+	input.Text = ""
+	input.PayloadDigest = input.digest()
+	private := &sessionview.PrivateInput{Literals: []string{prepared.Wire}}
+	var err error
+	input.PrivateInputSHA256, err = private.Digest(prepared.Wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec.WorkspaceUID = uint32(os.Geteuid())
+	spec.Descriptor.AppStorePath = "/nix/store/" + strings.Repeat("a", 32) + "-fixture"
+	installed, provider, _ := installedWorkerFixture(t, s, receipt.Request)
+	installed.ManagedSessionV1, installed.GatewayTurns = true, GatewayTurnsWrite
+	installed.CheckHistoryPair = func(ctx context.Context) error { return ctx.Err() }
+	provider.GatewayExactTokenCountOff = true
+	ini, err := providerconfig.Prepare(provider)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec.Worker.ConfigDigest = planDigest(string(ini.INI))
+	receipt.Snajpagent.ConfigDigest = spec.Worker.ConfigDigest
+	spec.Worker.GoalPolicyV1 = true
+	spec.Worker.ManagedNewV1, err = receipt.managedCommitment()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.publishSnajpagentCreationReceipt(receipt); err != nil {
+		t.Fatal(err)
+	}
+	ctx, peer := t.Context(), newSnajpagentCompositionPeer()
+	progress, err := s.continueSnajpagentCreation(ctx, receipt, spec, peer, peer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := snajpagentRetainedInitialInputRef(progress, receipt)
+	observed := compositionInputObservation(ref, *input)
+	issuance, err := json.Marshal(snajpagentInitialInputIssuance{Schema: 1, ReceiptID: receipt.ReceiptID, Observation: observed.Observation,
+		Owner: ref.Owner, Wire: prepared.Wire, PrivateInput: private})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := publishSnajpagentPrivateFile(s.snajpagentInitialInputPath(receipt), issuance); err != nil {
+		t.Fatal(err)
+	}
+	progress, err = s.publishSnajpagentCreationReady(ctx, receipt, spec, peer, peer,
+		func(context.Context, sessionlaunch.InitialInputRef) (snajpagentObservedInput, error) {
+			return observed, nil
+		})
+	if err != nil || progress.Phase != sessionlaunch.Ready {
+		t.Fatalf("annotated initial input was not proved: %v", err)
+	}
+	dir := spec.Worker.WorkingDirectory
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	manifest := fmt.Sprintf("schema: 8\nslug: %s\nbackend:\n  kind: snajpagent\n  contract: 1\n  session_incarnation: %s\ncreation:\n  state: ready\n  goal_sha256: %s\n  initial_goal_sent: true\nrepositories: []\n",
+		receipt.Request.Slug, spec.Descriptor.Incarnation, planDigest(""))
+	if err := os.WriteFile(filepath.Join(dir, session.ManifestName), []byte(manifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "state.md"), []byte("---\nlifecycle: active\n---\n# Upload\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f := newArchiveFixtureForRetainedOrigin(t, s, receipt, spec, peer, observed.Native.Sequence)
+	s, scope := f.server, f.audience.receipt
+	s.config.SnajpagentNew = installed
+	record, _, _ := writeTerminalSnajpagentArchiveFixture(t, f, false)
+	archived, err := s.openSnajpagentArchivedHistory(ctx, scope)
+	if err != nil {
+		t.Fatal("proved archived upload was held", err)
+	}
+	if !archived.audience.archived || archived.leadFork != nil || archived.leadContinuity.FirstInput != observed.Native {
+		t.Error("cold read did not retain the original annotated Submit")
+	}
+	archived.release()
+	if _, err := snajpagentManagedResumeCut(record, false); !errors.Is(err, sessionlaunch.ErrHeld) {
+		t.Fatalf("Resume admitted cold-only coverage: %v", err)
+	}
+	covered := *record.Receipt
+	covered.Proof.DirectCovered = true
+	record.Receipt = &covered
+	if _, err := snajpagentManagedResumeCut(record, false); err != nil {
+		t.Fatal("upload refusal fixture did not otherwise carry positive coverage", err)
+	}
+	if err := s.checkSnajpagentResumeLaunch(ctx, scope, record.Sample, supervisor.WorkerLaunchProjection{Config: ini.INI, Request: spec.Worker}); !errors.Is(err, sessionlaunch.ErrHeld) {
+		t.Fatalf("annotated origin was eligible for replacement: %v", err)
+	}
+	installed.ManagedSessionV1 = false
+	if incompatible, err := s.openSnajpagentArchivedHistory(ctx, scope); !errors.Is(err, sessionlaunch.ErrHeld) {
+		if incompatible != nil {
+			incompatible.release()
+		}
+		t.Fatalf("incompatible archive reader admitted annotated upload: %v", err)
 	}
 }

@@ -51,7 +51,8 @@ func proveSnajpagentCohortDrain(ctx context.Context, options SnajpagentArchivePr
 		return server.archiveLocksCurrent(scope.Slug, locks)
 	}
 	check := func(ctx context.Context) error {
-		if options.Check(ctx) != nil || installed.CheckAuthority(ctx) != nil || installed.CheckTeam(ctx) != nil || !locksCurrent() {
+		if options.Check(ctx) != nil || installed.CheckAuthority(ctx) != nil || installed.CheckTeam(ctx) != nil || !locksCurrent() ||
+			installed.ManagedSessionV1 && (installed.CheckHistoryPair == nil || installed.CheckHistoryPair(ctx) != nil) {
 			return sessionlaunch.ErrHeld
 		}
 		if options.ArchivedFrom != "" {
@@ -128,6 +129,10 @@ func proveSnajpagentCohortDrain(ctx context.Context, options SnajpagentArchivePr
 		lead.Spec.Descriptor.AppStorePath != config.PackageRoot {
 		return sessionlaunch.ErrHeld
 	}
+	if !snajpagentArchiveOriginSupported(receipt, installed.ManagedSessionV1) ||
+		verifySnajpagentLifecycleOrigin(scope, receipt, lead, team.original) != nil {
+		return sessionlaunch.ErrHeld
+	}
 	retained := sessionlifecycle.Retained{Binding: lead.Binding, Descriptor: lead.Spec.Descriptor, Invocation: lead.Running.InvocationRef}
 	target, err := retained.Target()
 	if err != nil || target != sample.Target || team.verify(ctx, team.original, binding) != nil || check(ctx) != nil {
@@ -171,6 +176,42 @@ func proveSnajpagentCohortDrain(ctx context.Context, options SnajpagentArchivePr
 	continuity, err := loadSnajpagentLeadWriterContinuity(ctx, scope, lead, &record)
 	if err != nil {
 		return err
+	}
+	if !coldRead && installed.ManagedSessionV1 {
+		pageCheck := func(ctx context.Context) error {
+			current, err := observe(ctx)
+			if err != nil || current != observed || team.verify(ctx, team.original, binding) != nil {
+				return sessionlaunch.ErrHeld
+			}
+			return check(ctx)
+		}
+		if err := proveSnajpagentStoppedProtectedPage(ctx, archiveCommunicationRef(sample), sample.Journal, continuity,
+			sample.InitialSequence, sample.InitialRequestID, nil, pageCheck); err != nil {
+			return err
+		}
+		store, err := openSnajpagentArchiveDelivery(ctx, scope, 2, pageCheck)
+		if err != nil {
+			return err
+		}
+		readErr := func() error {
+			for i, m := range record.Cohort.Members {
+				address := m.Worker.Worker.Member
+				writers, err := readSnajpagentMemberContinuity(ctx, scope, lead, roster, store, address, &record)
+				if err != nil {
+					return err
+				}
+				ref := archiveCommunicationRef(sample)
+				cut := record.Cohort.memberCut(i)
+				ref.Member, ref.Incarnation, ref.NativeID = address, m.Worker.Worker.MemberIncarnation, cut.Owner.SessionID
+				if err := proveSnajpagentStoppedProtectedPage(ctx, ref, cut, writers, m.FirstInput.Sequence, m.FirstInput.RequestID, nil, pageCheck); err != nil {
+					return err
+				}
+			}
+			return nil
+		}()
+		if err := errors.Join(readErr, store.Close(context.WithoutCancel(ctx))); err != nil {
+			return err
+		}
 	}
 	if _, err := readArchivedSnajpagentStop(ctx, scope.UserStateRoot, archiveCommunicationRef(sample), sample.Journal, continuity,
 		func(ctx context.Context) error {

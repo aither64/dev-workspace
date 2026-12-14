@@ -152,7 +152,7 @@ func (inv *retainedInventory) verifyArchivedCommunication(cuts map[agentbackend.
 			}
 			custody := sessionlaunch.LeadCustody{
 				Owner: sample.Owner, Binding: session.BackendBinding{Revision: rev},
-				Input: sessionview.Receipt{RequestID: sample.InitialRequestID},
+				Spec: sessionlaunch.Spec{InitialOperationID: sample.InitialRequestID},
 			}
 			proof := SnajpagentReceiptAdmission{ExpectedReceiptID: sample.ReceiptID, ExpectedReceiptSHA256: sample.ReceiptSHA256}
 			seq, err := readSnajpagentArchiveDirectCut(inv.ctx, store, ref, custody, proof, stop.Settled{}, chain...)

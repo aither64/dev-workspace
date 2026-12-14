@@ -317,7 +317,7 @@ func checkSnajpagentArchiveDeliveries(ctx context.Context, scope SnajpagentRecei
 		return err
 	}
 	ref := archiveCommunicationRef(sample)
-	lead := sessionlaunch.LeadCustody{Owner: sample.Owner, Input: sessionview.Receipt{RequestID: sample.InitialRequestID}}
+	lead := sessionlaunch.LeadCustody{Owner: sample.Owner, Spec: sessionlaunch.Spec{InitialOperationID: sample.InitialRequestID}}
 	proof := SnajpagentReceiptAdmission{ExpectedReceiptID: sample.ReceiptID, ExpectedReceiptSHA256: sample.ReceiptSHA256}
 	seq, directErr := readSnajpagentArchiveDirectCut(ctx, store, ref, lead, proof, stop.Settled{}, continuity...)
 	if directErr == nil && seq > sample.Journal.Sequence {

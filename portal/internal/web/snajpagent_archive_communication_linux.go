@@ -58,7 +58,7 @@ func verifySnajpagentArchivedCommunication(ctx context.Context, scope Snajpagent
 	defer func() { result = errors.Join(result, store.Close(context.WithoutCancel(ctx))) }()
 	issuer := sessionlaunch.LeadCustody{
 		Owner: sample.Owner, Binding: session.BackendBinding{Revision: 3},
-		Input: sessionview.Receipt{RequestID: sample.InitialRequestID},
+		Spec: sessionlaunch.Spec{InitialOperationID: sample.InitialRequestID},
 	}
 	plan, err := readArchiveCommunication(ctx, store, cut, ref, issuer, sample.Target.BindingRevision, continuity)
 	if err != nil || !plan.settledAt(sample.Journal.Sequence) {
@@ -137,7 +137,7 @@ func archiveCommunicationMatches(row inputdelivery.ManagedAttempt, original comm
 ) bool {
 	claim, intent, record := row.Claim, row.Intent, original.Record
 	if claim == nil || row.Key.Conversation != ref.NativeID || row.Key.Member != "lead" || claim.SessionID != lead.Owner.SessionID ||
-		claim.InstanceID != lead.Owner.InstanceID || claim.RequestID == lead.Input.RequestID ||
+		claim.InstanceID != lead.Owner.InstanceID || claim.RequestID == lead.Spec.InitialOperationID ||
 		claim.RequestID != inputdelivery.Digest([]string{"snajpagent-communication", original.Selection, record.ID})[:32] ||
 		intent.Caller != record.From.Slug() || intent.Incarnation != ref.Incarnation || intent.BindingRevision < lead.Binding.Revision || intent.BindingRevision > bindingThrough ||
 		intent.Selection != original.Selection || intent.Wire != original.Envelope || intent.TextSHA256 != inputdelivery.ManagedTextSHA256(original.Envelope) ||

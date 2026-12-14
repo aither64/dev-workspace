@@ -180,6 +180,18 @@ func (s *Server) preflightSnajpagentArchive(ctx context.Context, request session
 	if err != nil {
 		return sample, sessionlaunch.ErrHeld
 	}
+	sequence, operation, err := lead.Origin()
+	if err != nil {
+		return sample, err
+	}
+	var forkOrigin *history.ForkPageOrigin
+	if fork := retained.receipt.Request.Fork; fork != nil {
+		origin, err := snajpagentForkPageOrigin(*fork)
+		if err != nil {
+			return sample, err
+		}
+		forkOrigin = &origin
+	}
 	proof := retained.admission
 	var menu *providerconfig.LaunchMenu
 	var selectableConfig []byte
@@ -266,7 +278,7 @@ func (s *Server) preflightSnajpagentArchive(ctx context.Context, request session
 		}
 		return nil
 	}
-	snapshot, err := verifySnajpagentArchiveIdle(ctx, services, lead, ref, settled, last, recheck, reopen, local, access.team, continuity, verifySettled, menu)
+	snapshot, err := verifySnajpagentArchiveIdle(ctx, services, lead, ref, settled, last, recheck, reopen, local, access.team, continuity, verifySettled, menu, forkOrigin)
 	if err != nil || !local(ctx) || !composer.coveredBy(history.Watermark{
 		Sequence: snapshot.Sequence, End: snapshot.End, SHA256: snapshot.SHA256,
 	}) {
@@ -280,7 +292,7 @@ func (s *Server) preflightSnajpagentArchive(ctx context.Context, request session
 	sample = SnajpagentArchiveSample{
 		Target: access.target, Owner: lead.Owner, LeadIncarnation: lead.Spec.LeadIncarnation,
 		ReadySHA256:      hex.EncodeToString(digest[:]),
-		InitialRequestID: lead.Input.RequestID, InitialSequence: lead.Input.Sequence,
+		InitialRequestID: operation, InitialSequence: sequence,
 		ReceiptID: proof.ExpectedReceiptID, ReceiptSHA256: proof.ExpectedReceiptSHA256,
 		Socket: filepath.Join(lead.Spec.InstanceDirectory, "control.sock"), ControlGroup: lead.Running.ControlGroup,
 		Journal: snapshot, Worker: projection.Predecessor, CommunicationSHA256: communicationPlan.cut.Digest,
@@ -343,8 +355,8 @@ func (s *Server) openSnajpagentArchiveLead(ctx context.Context, scope Snajpagent
 	retained.directory = nil
 	input := retained.receipt.Request
 	if retained.facts.Creation != request.Creation || input.Profile != providerconfig.Gateway ||
-		input.HostProvider != services.gateway || input.AutomaticGoal || input.InitialInput.Text == "" ||
-		len(input.InitialInput.AttachmentIDs) != 0 {
+		input.HostProvider != services.gateway || !snajpagentArchiveOriginSupported(retained.receipt, services.turns) ||
+		input.Fork != nil && access.team != nil {
 		return zero, noReceipt, sessionlaunch.ErrHeld
 	}
 	if !access.ownsLifecycle && s.requireSnajpagentCreationAdmission(ctx, access.locks.transition, retained.receipt) != nil {
@@ -397,6 +409,21 @@ func (s *Server) openSnajpagentArchiveLead(ctx context.Context, scope Snajpagent
 	return lead, retained, nil
 }
 
+func snajpagentArchiveOriginSupported(receipt snajpagentCreationReceipt, qualified bool) bool {
+	request := receipt.Request
+	if request.Fork != nil {
+		return qualified && receipt.Schema == snajpagentForkReceiptSchema
+	}
+	if !receipt.hasInitialInput() {
+		return false
+	}
+	initial := request.InitialInput
+	if len(initial.AttachmentIDs) != 0 {
+		return qualified && messageDigestPattern.MatchString(initial.PrivateInputSHA256)
+	}
+	return initial.Text != "" && (qualified || !request.AutomaticGoal)
+}
+
 func (s *Server) snajpagentArchiveCatalogCurrent(ctx context.Context) bool {
 	if s.installedTeams == nil {
 		return false
@@ -426,6 +453,10 @@ func readSnajpagentArchiveInputs(ctx context.Context, scope SnajpagentReceiptSco
 ) (uint64, archiveCommunicationPlan, archiveComposerCut, error) {
 	var zero archiveCommunicationPlan
 	var composer archiveComposerCut
+	last, operation, err := lead.Origin()
+	if err != nil {
+		return 0, zero, composer, err
+	}
 	communications, err := communication.NewStore(scope.UserStateRoot, scope.Workspace)
 	if err != nil {
 		return 0, zero, composer, err
@@ -439,7 +470,6 @@ func readSnajpagentArchiveInputs(ctx context.Context, scope SnajpagentReceiptSco
 	if err != nil {
 		return 0, zero, composer, err
 	}
-	last := lead.Input.Sequence
 	pending := false
 	if storeVersion == 2 {
 		pending, err = store.SelectionPending(ctx)
@@ -464,7 +494,7 @@ func readSnajpagentArchiveInputs(ctx context.Context, scope SnajpagentReceiptSco
 		stopID, err = archiveComposerStopID(scope.UserStateRoot, ref, settled)
 		if err == nil {
 			composerScope := archiveComposerScope{ref: ref, owner: lead.Owner, binding: lead.Binding.Revision,
-				receipt: proof, initialID: lead.Input.RequestID, configDigest: lead.Spec.Worker.ConfigDigest,
+				receipt: proof, initialID: operation, configDigest: lead.Spec.Worker.ConfigDigest,
 				provider: services.gateway, menu: menu, stop: settled, stopID: stopID}
 			if len(continuity) == 1 {
 				composerScope.continuity = continuity[0]
@@ -519,7 +549,7 @@ func snajpagentArchiveDirectSequence(ref agentbackend.ConversationRef, lead sess
 		return 0, false
 	}
 	id := row.Claim.RequestID
-	if id == lead.Input.RequestID || id == settled.PauseID || id == settled.CancelID {
+	if id == lead.Spec.InitialOperationID || id == settled.PauseID || id == settled.CancelID {
 		return 0, false
 	}
 	var detail struct {
@@ -600,7 +630,7 @@ func verifySnajpagentArchiveIdle(ctx context.Context, services snajpagentArchive
 	ref agentbackend.ConversationRef, settled stop.Settled, last uint64, check, reopen func(context.Context) error,
 	local func(context.Context) bool, team *snajpagentArchiveTeamRead, continuity sessionlaunch.WriterContinuity,
 	verifySettled func(context.Context, ownerlaunch.JournalSnapshot, string, sessionview.State) error,
-	menu *providerconfig.LaunchMenu,
+	menu *providerconfig.LaunchMenu, fork *history.ForkPageOrigin,
 ) (ownerlaunch.StoppedJournalSnapshot, error) {
 	host := snajpagentArchiveCurrentHost{snajpagentArchiveHost: services.host, invocation: lead.Running.InvocationRef, check: check}
 	verifyOwner := func(ctx context.Context) (string, error) {
@@ -611,8 +641,8 @@ func verifySnajpagentArchiveIdle(ctx context.Context, services snajpagentArchive
 	}
 	writer := snajpagentArchiveWriterIdle{dotdir: filepath.Join(lead.Spec.InstanceDirectory, "members", "lead", "dotdir"),
 		executable: filepath.Join(lead.Spec.Descriptor.AppStorePath, "bin", "snajpagent"), owner: lead.Owner,
-		ref: ref, initial: lead.Input, settled: settled, worker: lead.Spec.Worker, menu: menu, last: last,
-		emptyQueue: team != nil || continuity.Incoming != nil, continuity: continuity, verifySettled: verifySettled}
+		ref: ref, initial: lead.Input, fork: fork, settled: settled, worker: lead.Spec.Worker, menu: menu, last: last,
+		emptyQueue: team != nil || fork != nil || continuity.Incoming != nil, continuity: continuity, verifySettled: verifySettled}
 	return verifySnajpagentArchiveWriterIdle(ctx, services, writer, verifyOwner, check, reopen, local)
 }
 
@@ -622,6 +652,7 @@ type snajpagentArchiveWriterIdle struct {
 	owner              ownerlaunch.Owner
 	ref                agentbackend.ConversationRef
 	initial            sessionview.Receipt
+	fork               *history.ForkPageOrigin
 	settled            stop.Settled
 	last               uint64
 	worker             supervisor.WorkerRequest
@@ -653,7 +684,11 @@ func verifySnajpagentArchiveWriterIdle(ctx context.Context, services snajpagentA
 		if !services.turns {
 			return zero, sessionlaunch.ErrHeld
 		}
-		continuity, err = snajpagentProtectedContinuity(writer.continuity, writer.owner, writer.initial.Sequence, writer.initial.RequestID, nil)
+		if writer.fork != nil {
+			continuity, err = snajpagentProtectedForkContinuity(writer.continuity, writer.owner, nil)
+		} else {
+			continuity, err = snajpagentProtectedContinuity(writer.continuity, writer.owner, writer.initial.Sequence, writer.initial.RequestID, nil)
+		}
 		if err != nil {
 			return zero, err
 		}
@@ -662,7 +697,8 @@ func verifySnajpagentArchiveWriterIdle(ctx context.Context, services snajpagentA
 	defer pool.Close()
 	pin, err := services.open(ctx, pool, snajpagentProtectedSourceRequest{
 		dotdir: dotdir, executable: executable, cgroup: group, owner: writer.owner, ref: writer.ref,
-		policyRevision: "protected-pairs-v1", initialID: writer.initial.RequestID, initialSequence: writer.initial.Sequence, paging: true, turns: services.turns, continuity: continuity,
+		policyRevision: "protected-pairs-v1", initialID: writer.initial.RequestID, initialSequence: writer.initial.Sequence, paging: true, turns: services.turns,
+		fork: writer.fork, continuity: continuity,
 	})
 	if pin.close != nil {
 		defer pin.close()

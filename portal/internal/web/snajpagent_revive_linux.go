@@ -116,11 +116,26 @@ func (s *Server) checkSnajpagentResumeLaunch(ctx context.Context, scope Snajpage
 	}
 	receipt, raw, err := readSnajpagentLifecycleReceipt(scope)
 	worker, menu := launch.Request, installed.SelectionMenu
+	if receipt.Request.Fork != nil {
+		// Inherited origins always use their original fixed provider lane.
+		menu = nil
+	}
 	if err != nil || receipt.ReceiptID != sample.ReceiptID || planDigest(string(raw)) != sample.ReceiptSHA256 ||
 		receipt.operationID() != sample.InitialRequestID ||
+		!snajpagentArchiveOriginSupported(receipt, installed.ManagedSessionV1) || len(receipt.Request.InitialInput.AttachmentIDs) != 0 ||
 		worker.ConfigDigest != receipt.Snajpagent.ConfigDigest || worker.IRCControl != (receipt.Snajpagent.IRCControlVersion == 1) ||
+		worker.GoalPolicyV1 != receipt.Snajpagent.GoalPolicyV1 ||
 		worker.AllowPrimarySelection != (menu != nil) || worker.IRCControl && (installed.CheckTeam == nil || installed.CheckTeam(ctx) != nil) ||
 		menu != nil && (len(menu.Profiles) != 2 || menu.Profiles[0].Native != providerconfig.Gateway || menu.Profiles[1].Native != providerconfig.Subscription) {
+		return sessionlaunch.ErrHeld
+	}
+	if fork := receipt.Request.Fork; fork != nil {
+		if sample.InitialSequence != 2 || worker.AllowPrimarySelection || worker.IRCControl ||
+			!(worker.Action == supervisor.WorkerStart && worker.Fork == fork.Seed ||
+				worker.Action == supervisor.WorkerResume && worker.Fork.IsZero()) {
+			return sessionlaunch.ErrHeld
+		}
+	} else if !worker.Fork.IsZero() {
 		return sessionlaunch.ErrHeld
 	}
 	commitment, err := receipt.managedCommitment()
@@ -134,6 +149,9 @@ func (s *Server) checkSnajpagentResumeLaunch(ctx context.Context, scope Snajpage
 	ini, err := snajpagentAcceptedProvider(config, receipt, menu)
 	if err != nil || !bytes.Equal(ini, launch.Config) {
 		return sessionlaunch.ErrHeld
+	}
+	if receipt.Request.Fork != nil {
+		return checkInstalledSnajpagentEnrollment(ctx, config, installed)
 	}
 	return s.admitInstalledSnajpagentConfig(ctx, config, receipt)
 }
@@ -266,10 +284,11 @@ func ResumeSnajpagentArchivedLead(ctx context.Context, options SnajpagentManaged
 	ready, errReady := json.Marshal(predecessor)
 	readyDigest := sha256.Sum256(ready)
 	sample := record.LeadCut()
-	if err != nil || errReady != nil || sample.Target != retainedTarget || record.Drained == nil || *record.Drained != retainedTarget ||
+	sequence, operation, originErr := predecessor.Origin()
+	if err != nil || errReady != nil || originErr != nil || sample.Target != retainedTarget || record.Drained == nil || *record.Drained != retainedTarget ||
 		sample.Owner != predecessor.Owner || sample.Worker.Host != predecessor.Supervisor || sample.Worker.Worker != predecessor.Worker ||
 		sample.Worker.EnvironmentDigest == "" || sample.LeadIncarnation != predecessor.Spec.LeadIncarnation ||
-		sample.InitialRequestID != predecessor.Input.RequestID || sample.InitialSequence != predecessor.Input.Sequence ||
+		sample.InitialRequestID != operation || sample.InitialSequence != sequence ||
 		sample.ReceiptID != facts.Creation.ReceiptID || sample.ReceiptSHA256 != facts.ReceiptSHA256 ||
 		sample.ReadySHA256 != hex.EncodeToString(readyDigest[:]) {
 		return zero, sessionlaunch.ErrHeld
@@ -450,6 +469,7 @@ func newSnajpagentManagedResume(operation string, predecessor sessionlaunch.Lead
 	next.PackageRoot = filepath.Join(next.InstanceDirectory, "requests", next.Descriptor.RequestID, "package-root")
 	next.Worker.ID, next.Worker.Action, next.Worker.Name = workerID.String(), supervisor.WorkerResume, ""
 	next.Worker.SessionID, next.Worker.PreviousRequestID = predecessor.Owner.SessionID, predecessor.Spec.Worker.ID
+	next.Worker.Fork = ownerlaunch.ForkSeed{}
 	next.Worker.ManagedResume = supervisor.ManagedResumeProjection{Predecessor: sample.Worker,
 		Owner: sample.Owner, ReadySHA256: sample.ReadySHA256, Cut: cut}
 	return sessionlaunch.ManagedResumeSpec{OperationID: operation, Spec: next}, nil

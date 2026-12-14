@@ -104,12 +104,6 @@ func (c SnajpagentArchiveCohort) valid(record SnajpagentArchiveRecord) bool {
 	instances := map[string]bool{record.Sample.Owner.InstanceID: true}
 	ids := map[string]bool{record.Request.RequestID: true, record.Sample.InitialRequestID: true}
 	files := map[ownerlaunch.JournalFileID]bool{record.Sample.Journal.Directory: true, record.Sample.Journal.Journal: true, record.Sample.Journal.Lock: true}
-	if record.Receipt != nil && record.Receipt.Status == sessionview.Prepared {
-		proof := record.Receipt.Proof
-		if !proof.DirectCovered || proof.InitialSequence != record.Sample.InitialSequence || proof.InitialRequestID != record.Sample.InitialRequestID {
-			return false
-		}
-	}
 	grantMatched := c.IRC == nil
 	readyCount, refusalCount := 0, 0
 	unfinished := record.Receipt == nil || record.Receipt.Status != sessionview.Prepared

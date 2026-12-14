@@ -59,6 +59,7 @@ func (r SnajpagentArchiveRecord) Valid(operation, workspace, slug string) bool {
 		!messageDigestPattern.MatchString(r.Sample.ReadySHA256) ||
 		!messageDigestPattern.MatchString(r.Sample.ReceiptID) || !messageDigestPattern.MatchString(r.Sample.ReceiptSHA256) ||
 		!snajpagentArchiveRequestID.MatchString(r.Sample.InitialRequestID) || r.Sample.InitialSequence == 0 ||
+		r.Sample.InitialSequence > journal.Sequence || r.Sample.InitialRequestID == r.Request.RequestID ||
 		r.Request.Owner != (sessionview.Identity{SessionID: r.Sample.Owner.SessionID, InstanceID: r.Sample.Owner.InstanceID}) ||
 		r.Request.Watermark != (sessionview.DirectWatermark{Sequence: journal.Sequence, End: journal.End, SHA256: journal.SHA256}) ||
 		journal.Owner != r.Sample.Owner || journal.Directory.Inode == 0 || journal.Journal.Inode == 0 || journal.Lock.Inode == 0 ||
@@ -67,6 +68,10 @@ func (r SnajpagentArchiveRecord) Valid(operation, workspace, slug string) bool {
 		return false
 	}
 	if (r.Schema == 5) != (r.CompletedResume != nil) || r.Schema == 4 && r.Cohort == nil {
+		return false
+	}
+	if r.Receipt != nil && r.Receipt.Status == sessionview.Prepared &&
+		(r.Receipt.Proof.InitialSequence != r.Sample.InitialSequence || r.Receipt.Proof.InitialRequestID != r.Sample.InitialRequestID) {
 		return false
 	}
 	if prior := r.CompletedResume; prior != nil {
@@ -188,14 +193,17 @@ func readSnajpagentArchivedRecord(scope SnajpagentReceiptScope, operation string
 }
 
 func matchesSnajpagentArchivedTracking(summary *session.Summary, receipt snajpagentCreationReceipt, operation string) bool {
+	forkedFrom, goalSHA, initialSent := "", planDigest(receipt.Request.InitialInput.Text), true
+	if fork := receipt.Request.Fork; fork != nil {
+		forkedFrom, goalSHA, initialSent = fork.SourceSlug, "", false
+	}
 	return summary != nil && summary.Archived && summary.Terminal && summary.Root == "archive" &&
 		summary.Workspace == receipt.Workspace && summary.Lifecycle == "archived" && summary.Schema == 8 &&
-		summary.ArchiveOperationID == operation && summary.ForkedFrom == "" &&
+		summary.ArchiveOperationID == operation && summary.ForkedFrom == forkedFrom &&
 		summary.Sensitive == receipt.Request.Sensitive && summary.Backend != nil &&
 		summary.Backend.Kind == snajpagentNewBackend && summary.Backend.Contract == 1 &&
 		summary.Backend.SessionIncarnation == receipt.Snajpagent.SessionIncarnation &&
-		summary.Creation.State == "ready" && summary.Creation.GoalSHA256 == planDigest(receipt.Request.InitialInput.Text) &&
-		summary.Creation.InitialGoalSent
+		summary.Creation.State == "ready" && summary.Creation.GoalSHA256 == goalSHA && summary.Creation.InitialGoalSent == initialSent
 }
 
 type snajpagentArchivedHistory struct {
@@ -355,22 +363,16 @@ func (s *Server) openSnajpagentArchivedHistoryLocked(ctx context.Context, scope 
 			_ = retained.directory.Close()
 		}
 	}()
+	installed := s.config.SnajpagentNew
 	if !matchesSnajpagentArchivedTracking(tracking, retained.receipt, record.OperationID) ||
 		!matchesRetainedSnajpagentArchivedPrivacy(scope, retained.facts.Sensitive) ||
 		retained.facts.Creation.Session != record.Sample.Target.Session ||
 		retained.facts.Creation.LeadIncarnation != record.Sample.LeadIncarnation ||
 		retained.facts.ReceiptSHA256 != record.Sample.ReceiptSHA256 ||
-		retained.receipt.Request.InitialInput.Text == "" || len(retained.receipt.Request.InitialInput.AttachmentIDs) != 0 {
+		!snajpagentArchiveOriginSupported(retained.receipt, installed != nil && installed.ManagedSessionV1) ||
+		retained.receipt.Request.Fork != nil && record.Cohort != nil {
 		return nil, sessionlaunch.ErrHeld
 	}
-	file, err := openRetainedSnajpagentFile(retained.directory, snajpagentInitialInputName(retained.receipt))
-	if err != nil {
-		return nil, sessionlaunch.ErrHeld
-	}
-	issuance, decodeErr := decodeSnajpagentInitialInput(file)
-	closeErr := file.Close()
-	directoryCloseErr := retained.directory.Close()
-	directoryOpen = false
 	binding := session.BackendBinding{Schema: 1, Backend: snajpagentNewBackend,
 		BackendContract: retained.receipt.Snajpagent.BackendContract, Workspace: scope.Workspace, Slug: scope.Slug,
 		SessionIncarnation: retained.receipt.Snajpagent.SessionIncarnation, CreationReceiptID: retained.receipt.ReceiptID,
@@ -406,6 +408,14 @@ func (s *Server) openSnajpagentArchivedHistoryLocked(ctx context.Context, scope 
 	}
 	if err != nil {
 		return nil, err
+	}
+	if verifySnajpagentLeadOrigin(retained.directory, snajpagentInitialInputName(retained.receipt), retained.receipt, original, binding, original.Owner) != nil {
+		return nil, sessionlaunch.ErrHeld
+	}
+	closeErr := retained.directory.Close()
+	directoryOpen = false
+	if closeErr != nil {
+		return nil, sessionlaunch.ErrHeld
 	}
 	lead, err := openSnajpagentArchivedPredecessor(ctx, scope, original, record)
 	if err != nil {
@@ -460,9 +470,14 @@ func (s *Server) openSnajpagentArchivedHistoryLocked(ctx context.Context, scope 
 			return proof, errors.Join(readErr, store.Close(context.WithoutCancel(ctx)))
 		}
 	}
-	progress := sessionlaunch.Progress{Phase: sessionlaunch.Ready, Binding: binding, Lead: original.Owner, Input: original.Input}
-	if decodeErr != nil || closeErr != nil || directoryCloseErr != nil ||
-		proveSnajpagentReadyInput(retained.receipt, progress, issuance) != nil || checkFrozen(ctx) != nil {
+	if fork := retained.receipt.Request.Fork; fork != nil {
+		origin, err := snajpagentForkPageOrigin(*fork)
+		if err != nil {
+			return nil, err
+		}
+		archived.leadFork = &origin
+	}
+	if checkFrozen(ctx) != nil {
 		return nil, sessionlaunch.ErrHeld
 	}
 	archived.audience = snajpagentHistoryAudience{receipt: scope, archived: true,

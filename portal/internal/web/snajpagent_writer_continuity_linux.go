@@ -51,6 +51,7 @@ func (r SnajpagentArchiveRecord) resumeArchive() sessionlaunch.ManagedResumeArch
 	lead := r.LeadCut()
 	out := sessionlaunch.ManagedResumeArchive{
 		BindingRevision: lead.Target.BindingRevision, BindingSHA256: lead.Target.BindingDigest,
+		OriginSequence: lead.InitialSequence, OriginOperation: lead.InitialRequestID,
 		Lead:      sessionlaunch.SealedResumeWriter{Worker: lead.Worker, Journal: lead.Journal, ReadySHA256: lead.ReadySHA256},
 		Completed: r.CompletedResume,
 	}

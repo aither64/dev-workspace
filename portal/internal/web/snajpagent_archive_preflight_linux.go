@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -11,8 +12,11 @@ import (
 	"reflect"
 	"slices"
 
+	"github.com/aither64/codex-web/conversation/backend"
+	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/agentteams"
 	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
@@ -254,6 +258,11 @@ func preflightSnajpagentArchiveCommand(ctx context.Context, options SnajpagentAr
 		}
 	}
 	if options.DrainSample != nil {
+		if installed.ManagedSessionV1 && (options.ExpectedRecord == nil ||
+			options.ExpectedRecord.Phase != "prepared" || options.ExpectedRecord.Sample != *options.DrainSample ||
+			!options.ExpectedRecord.Valid(options.OperationID, scope.Workspace, scope.Slug)) {
+			return zero, sessionlaunch.ErrHeld
+		}
 		current := sessionlifecycle.Retained{Binding: lead.Binding, Descriptor: lead.Spec.Descriptor,
 			Invocation: lead.Running.InvocationRef}
 		if *options.DrainSample != sample {
@@ -265,6 +274,11 @@ func preflightSnajpagentArchiveCommand(ctx context.Context, options SnajpagentAr
 		}
 		if err := proveSnajpagentArchiveStopped(ctx, sample, check); err != nil {
 			return zero, err
+		}
+		if installed.ManagedSessionV1 {
+			if err := proveSnajpagentTerminalLeadPage(ctx, scope, lead, *options.ExpectedRecord, check); err != nil {
+				return zero, err
+			}
 		}
 	}
 	return sample, nil
@@ -316,7 +330,8 @@ func RecoverSnajpagentArchiveDrain(ctx context.Context, options SnajpagentArchiv
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if options.Check(ctx) != nil || installed.CheckAuthority(ctx) != nil {
+		if options.Check(ctx) != nil || installed.CheckAuthority(ctx) != nil ||
+			installed.ManagedSessionV1 && (installed.CheckHistoryPair == nil || installed.CheckHistoryPair(ctx) != nil) {
 			return sessionlaunch.ErrHeld
 		}
 		return ctx.Err()
@@ -340,6 +355,11 @@ func RecoverSnajpagentArchiveDrain(ctx context.Context, options SnajpagentArchiv
 	}
 	facts, err := ReadSnajpagentReceipt(ctx, scope, admit)
 	if err != nil || facts.Creation.Session != sample.Target.Session {
+		return sessionlaunch.ErrHeld
+	}
+	receipt, raw, receiptErr := readSnajpagentLifecycleReceipt(scope)
+	if receiptErr != nil || planDigest(string(raw)) != facts.ReceiptSHA256 ||
+		!snajpagentArchiveOriginSupported(receipt, installed.ManagedSessionV1) {
 		return sessionlaunch.ErrHeld
 	}
 	binding, err := (session.BackendBindingStore{Root: scope.UserStateRoot, Workspace: scope.Workspace}).LoadRetained(scope.Slug)
@@ -368,10 +388,9 @@ func RecoverSnajpagentArchiveDrain(ctx context.Context, options SnajpagentArchiv
 		default:
 			return sessionlaunch.ErrHeld
 		}
-		receipt, raw, receiptErr := readSnajpagentLifecycleReceipt(scope)
 		roster := filepath.Join(userstate.WorkspaceDirectory(scope.UserStateRoot, "codex-teams", scope.Workspace), scope.Slug+".json")
 		_, rosterErr := os.Lstat(roster)
-		if receiptErr != nil || planDigest(string(raw)) != facts.ReceiptSHA256 || !errors.Is(rosterErr, os.ErrNotExist) {
+		if !errors.Is(rosterErr, os.ErrNotExist) {
 			return sessionlaunch.ErrHeld
 		}
 		if tracking.Archived {
@@ -412,7 +431,7 @@ func RecoverSnajpagentArchiveDrain(ctx context.Context, options SnajpagentArchiv
 	} else {
 		lead, err = OpenSnajpagentReadyLead(ctx, scope, binding, admit)
 	}
-	if err != nil {
+	if err != nil || verifySnajpagentLifecycleOrigin(scope, receipt, lead, binding) != nil {
 		return sessionlaunch.ErrHeld
 	}
 	app := lead.Spec.Descriptor.AppStorePath
@@ -441,6 +460,14 @@ func RecoverSnajpagentArchiveDrain(ctx context.Context, options SnajpagentArchiv
 	if err := verifySnajpagentDrainedLead(ctx, host, lead, facts.ReceiptSHA256, sample, check); err != nil {
 		return err
 	}
+	if installed.ManagedSessionV1 {
+		if options.ExpectedRecord == nil {
+			return sessionlaunch.ErrHeld
+		}
+		if err := proveSnajpagentTerminalLeadPage(ctx, scope, lead, *options.ExpectedRecord, check); err != nil {
+			return err
+		}
+	}
 	if len(continuity) != 0 && installed.ManagedSessionV1 {
 		if err := verifySnajpagentArchivedCommunication(ctx, scope, sample, continuity[0], check, installed.deliveryStoreVersion()); err != nil {
 			return err
@@ -449,6 +476,73 @@ func RecoverSnajpagentArchiveDrain(ctx context.Context, options SnajpagentArchiv
 		return err
 	}
 	return nil
+}
+
+func proveSnajpagentTerminalLeadPage(ctx context.Context, scope SnajpagentReceiptScope, lead sessionlaunch.LeadCustody,
+	record SnajpagentArchiveRecord, check func(context.Context) error,
+) error {
+	sample := record.LeadCut()
+	var fork *history.ForkPageOrigin
+	if lead.Phase == sessionlaunch.ForkProved {
+		receipt, raw, err := readSnajpagentLifecycleReceipt(scope)
+		if err != nil || planDigest(string(raw)) != sample.ReceiptSHA256 || receipt.Request.Fork == nil || !matchesSnajpagentLeadCommitment(lead, receipt) {
+			return sessionlaunch.ErrHeld
+		}
+		origin, err := snajpagentForkPageOrigin(*receipt.Request.Fork)
+		if err != nil {
+			return err
+		}
+		fork = &origin
+	}
+	writers, err := loadSnajpagentLeadWriterContinuity(ctx, scope, lead, &record)
+	if err != nil {
+		return err
+	}
+	return proveSnajpagentStoppedProtectedPage(ctx, archiveCommunicationRef(sample), sample.Journal, writers, sample.InitialSequence, sample.InitialRequestID, fork, check)
+}
+
+func proveSnajpagentStoppedProtectedPage(ctx context.Context, ref agentbackend.ConversationRef, journal ownerlaunch.StoppedJournalSnapshot,
+	writers sessionlaunch.WriterContinuity, sequence uint64, operation string, fork *history.ForkPageOrigin, check func(context.Context) error,
+) error {
+	var continuity *history.ProtectedContinuity
+	var err error
+	policy := "protected-pairs-v1"
+	if fork == nil {
+		continuity, err = snajpagentProtectedContinuity(writers, journal.Owner, sequence, operation, &journal)
+	} else {
+		if sequence != 2 || operation != fork.Operation {
+			return sessionlaunch.ErrHeld
+		}
+		continuity, err = snajpagentProtectedForkContinuity(writers, journal.Owner, &journal)
+		sequence, operation, policy = 0, "", "protected-fork-v1"
+	}
+	if err != nil || check(ctx) != nil {
+		return sessionlaunch.ErrHeld
+	}
+	id := backend.Identity{BackendID: string(ref.Backend), ScopeKey: ref.Incarnation, ConversationID: ref.NativeID,
+		Directory: filepath.Join(ref.Session.Workspace, "work", ref.Session.Slug), Generation: journal.Owner.InstanceID}
+	admission := history.StoppedProtectedAdmission{Conversation: ref, Identity: id, Journal: journal, PolicyRevision: policy,
+		InitialSequence: sequence, InitialID: operation, Turns: true, Continuity: continuity, Fork: fork}
+	var key [32]byte
+	if _, err := rand.Read(key[:]); err != nil {
+		return err
+	}
+	pool := history.NewHelperPool()
+	defer pool.Close()
+	reader, err := pool.OpenStoppedProtectedReader(ctx, admission, key, func(ctx context.Context, supplied history.StoppedProtectedAdmission) error {
+		if supplied != admission {
+			return sessionlaunch.ErrConflict
+		}
+		return check(ctx)
+	})
+	if err != nil {
+		return err
+	}
+	defer reader.Close()
+	if _, err := reader.ReadPage(ctx, id, ""); err != nil {
+		return err
+	}
+	return reader.Recheck(ctx)
 }
 
 func readSnajpagentLifecycleReceipt(scope SnajpagentReceiptScope) (snajpagentCreationReceipt, []byte, error) {
@@ -464,8 +558,9 @@ func verifySnajpagentDrainedLead(ctx context.Context, host *hostcontroller.Contr
 	receiptSHA string, sample SnajpagentArchiveSample, check func(context.Context) error,
 ) error {
 	ready, err := json.Marshal(lead)
-	if err != nil || planDigest(string(ready)) != sample.ReadySHA256 || receiptSHA != sample.ReceiptSHA256 ||
-		lead.Owner != sample.Owner {
+	sequence, operation, originErr := lead.Origin()
+	if err != nil || originErr != nil || planDigest(string(ready)) != sample.ReadySHA256 || receiptSHA != sample.ReceiptSHA256 ||
+		lead.Owner != sample.Owner || sample.InitialSequence != sequence || sample.InitialRequestID != operation {
 		return sessionlaunch.ErrHeld
 	}
 	current := sessionlifecycle.Retained{Binding: lead.Binding, Descriptor: lead.Spec.Descriptor,

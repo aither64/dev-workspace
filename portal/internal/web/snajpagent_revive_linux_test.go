@@ -74,7 +74,7 @@ func TestSnajpagentResumeBindsQualifiedLeadIRCToFrozenProviderMenu(t *testing.T)
 			name = "selectable gateway and subscription"
 		}
 		t.Run(name, func(t *testing.T) {
-			fixture, _, receipt, _ := snajpagentCompositionFixture(t)
+			fixture, _, receipt, _ := snajpagentTextCompositionFixture(t)
 			receipt.Request.Profile, receipt.Request.HostProvider, receipt.Request.AutomaticGoal = providerconfig.Gateway, "fixture-gateway", false
 			receipt.Snajpagent.IRCControlVersion = 1
 			installed, config, _ := installedWorkerFixture(t, fixture, receipt.Request)

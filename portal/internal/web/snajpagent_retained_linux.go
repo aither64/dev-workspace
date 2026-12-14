@@ -14,8 +14,8 @@ import (
 
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
-	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	"github.com/aither64/dev-workspace/portal/internal/userstate"
 	"golang.org/x/sys/unix"
@@ -164,37 +164,13 @@ func openSnajpagentLeadCustody(ctx context.Context, scope SnajpagentReceiptScope
 		return recheckSnajpagentReceiptAdmission(ctx, scope, admit, retained.admission)
 	})
 	worker := custody.Spec.Worker
-	fork := retained.receipt.Request.Fork
 	validWorker := worker.Action == supervisor.WorkerStart && worker.Name == scope.Slug ||
 		worker.Action == supervisor.WorkerResume && !worker.ManagedResume.IsZero() && custody.Spec.Descriptor.Slug == scope.Slug
-	validPhase := custody.Phase == sessionlaunch.InputProved
-	if fork != nil {
-		validPhase = custody.Phase == sessionlaunch.ForkProved && worker.Action == supervisor.WorkerStart &&
-			worker.Name == scope.Slug && worker.Fork == fork.Seed && custody.Input == (sessionview.Receipt{})
-	}
-	if err != nil || !validPhase || !validWorker {
+	if err != nil || !validWorker || verifyTeam != nil && worker.ManagedNewV1 == "" {
 		return zero, sessionlaunch.ErrHeld
 	}
-
-	if (verifyTeam != nil && worker.ManagedNewV1 == "") || !matchesSnajpagentLeadCommitment(custody, retained.receipt) {
-		return zero, sessionlaunch.ErrHeld
-	}
-
-	if fork != nil {
-		if err := recheckSnajpagentReceiptAdmission(ctx, scope, admit, retained.admission); err != nil {
-			return zero, sessionlaunch.ErrHeld
-		}
-		return custody, nil
-	}
-
-	file, err := openRetainedSnajpagentFile(retained.directory, snajpagentInitialInputName(retained.receipt))
-	if err != nil {
-		return zero, sessionlaunch.ErrHeld
-	}
-	defer file.Close()
-	issuance, err := decodeSnajpagentInitialInput(file)
 	inputOwner := custody.Owner
-	if worker.Action == supervisor.WorkerResume {
+	if worker.Action == supervisor.WorkerResume && retained.receipt.hasInitialInput() {
 		// Initial input remains attached to New across every replacement.
 		var ownerErr error
 		inputOwner, ownerErr = controller.OriginalInputOwner(custody)
@@ -202,14 +178,64 @@ func openSnajpagentLeadCustody(ctx context.Context, scope SnajpagentReceiptScope
 			return zero, sessionlaunch.ErrHeld
 		}
 	}
-	progress := sessionlaunch.Progress{Phase: sessionlaunch.Ready, Binding: inputBinding, Lead: inputOwner, Input: custody.Input}
-	if err != nil || proveSnajpagentReadyInput(retained.receipt, progress, issuance) != nil {
+	if verifySnajpagentLeadOrigin(retained.directory, snajpagentInitialInputName(retained.receipt), retained.receipt, custody, inputBinding, inputOwner) != nil {
 		return zero, sessionlaunch.ErrHeld
 	}
 	if err := recheckSnajpagentReceiptAdmission(ctx, scope, admit, retained.admission); err != nil {
 		return zero, sessionlaunch.ErrHeld
 	}
 	return custody, nil
+}
+
+// Match the admitted origin to its immutable receipt and the exact issuance
+// selector. An inherited pair has no submission file at that selector.
+func verifySnajpagentLeadOrigin(directory *os.File, inputName string, receipt snajpagentCreationReceipt,
+	lead sessionlaunch.LeadCustody, binding session.BackendBinding, originalOwner ownerlaunch.Owner,
+) error {
+	_, operation, err := lead.Origin()
+	if err != nil || operation != receipt.operationID() || !matchesSnajpagentLeadCommitment(lead, receipt) {
+		return sessionlaunch.ErrHeld
+	}
+	file, err := openRetainedSnajpagentFile(directory, inputName)
+	if receipt.Request.Fork != nil {
+		if file != nil {
+			_ = file.Close()
+		}
+		if lead.Phase != sessionlaunch.ForkProved || !errors.Is(err, os.ErrNotExist) {
+			return sessionlaunch.ErrHeld
+		}
+		return nil
+	}
+	if !receipt.hasInitialInput() || lead.Phase != sessionlaunch.InputProved || err != nil {
+		if file != nil {
+			_ = file.Close()
+		}
+		return sessionlaunch.ErrHeld
+	}
+	issuance, readErr := decodeSnajpagentInitialInput(file)
+	closeErr := file.Close()
+	progress := sessionlaunch.Progress{Phase: sessionlaunch.Ready, Binding: binding, Lead: originalOwner, Input: lead.Input}
+	return errors.Join(readErr, closeErr, proveSnajpagentReadyInput(receipt, progress, issuance))
+}
+
+func verifySnajpagentLifecycleOrigin(scope SnajpagentReceiptScope, receipt snajpagentCreationReceipt,
+	lead sessionlaunch.LeadCustody, binding session.BackendBinding,
+) error {
+	owner := lead.Owner
+	if receipt.hasInitialInput() && lead.Spec.Worker.Action == supervisor.WorkerResume {
+		controller := snajpagentContinuityController(scope)
+		var err error
+		owner, err = controller.OriginalInputOwner(lead)
+		if err != nil {
+			return err
+		}
+	}
+	directory, err := openRetainedSnajpagentReceiptDirectory(scope)
+	if err != nil {
+		return err
+	}
+	err = verifySnajpagentLeadOrigin(directory, snajpagentInitialInputName(receipt), receipt, lead, binding, owner)
+	return errors.Join(err, directory.Close())
 }
 
 func matchesSnajpagentLeadCommitment(custody sessionlaunch.LeadCustody, receipt snajpagentCreationReceipt) bool {
@@ -220,7 +246,10 @@ func matchesSnajpagentLeadCommitment(custody sessionlaunch.LeadCustody, receipt 
 	commitment := custody.Spec.Worker.ManagedNewV1
 	expected, err := receipt.managedCommitment()
 	if fork := receipt.Request.Fork; fork != nil {
-		return err == nil && commitment == expected && custody.Spec.Worker.Fork == fork.Seed
+		worker := custody.Spec.Worker
+		return err == nil && commitment == expected &&
+			(worker.Action == supervisor.WorkerStart && worker.Fork == fork.Seed ||
+				worker.Action == supervisor.WorkerResume && worker.Fork.IsZero())
 	}
 	return err == nil && (commitment == expected ||
 		!receipt.Snajpagent.GoalPolicyV1 && commitment == "" && receipt.Request.InitialInput.PrivateInputSHA256 == "")
