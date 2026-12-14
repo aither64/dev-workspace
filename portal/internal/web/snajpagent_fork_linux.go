@@ -22,6 +22,11 @@ import (
 	"github.com/google/uuid"
 )
 
+const (
+	snajpagentForkRequestTimeout    = 90 * time.Second
+	snajpagentForkAcceptanceTimeout = 15 * time.Second
+)
+
 type snajpagentForkForm struct {
 	Name                        string `json:"name"`
 	CreationDate                string `json:"creationDate"`
@@ -69,7 +74,7 @@ func (s *Server) snajpagentForkRequest(w http.ResponseWriter, r *http.Request, s
 	if !s.decodeJSON(w, r, &form) {
 		return true
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), snajpagentForkRequestTimeout)
 	defer cancel()
 	stopServer := context.AfterFunc(s.operationContext, cancel)
 	defer stopServer()
@@ -347,6 +352,9 @@ func (s *Server) newSnajpagentForkReceipt(ctx context.Context, source snajpagent
 func (s *Server) acceptSnajpagentFork(ctx context.Context, grant *snajpagentHistoryGrant, frozen snajpagentForkSource,
 	receipt snajpagentCreationReceipt,
 ) (accepted snajpagentCreationReceipt, provision *snajpagentProvisionGrant, err error) {
+	// Acceptance holds operationMu, which also gates server shutdown.
+	ctx, cancel := context.WithTimeout(ctx, snajpagentForkAcceptanceTimeout)
+	defer cancel()
 	transition, unlock, err := s.acquireSnajpagentCreationTransition(ctx)
 	if err != nil {
 		return accepted, nil, err
@@ -358,6 +366,9 @@ func (s *Server) acceptSnajpagentFork(ctx context.Context, grant *snajpagentHist
 	defer s.uploadCreationMu.Unlock()
 	s.operationMu.Lock()
 	defer s.operationMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return accepted, nil, err
+	}
 	if s.closing {
 		return accepted, nil, sessionlaunch.ErrHeld
 	}
@@ -386,6 +397,9 @@ func (s *Server) acceptSnajpagentFork(ctx context.Context, grant *snajpagentHist
 		accepted, provision, acceptErr = s.acceptSnajpagentReceiptLockedPolicy(ctx, transition, receipt, nil, policy)
 		return acceptErr
 	})
+	if err == nil {
+		err = ctx.Err()
+	}
 	return accepted, provision, err
 }
 

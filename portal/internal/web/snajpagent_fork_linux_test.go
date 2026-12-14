@@ -1,0 +1,228 @@
+//go:build linux
+
+package web
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/userstate"
+)
+
+// The protected fixture models host inspection. The installed check proves
+// the complete child launch and its inherited seed against the native owner.
+func TestSnajpagentForkContinuationKeepsRequestBudget(t *testing.T) {
+	f := newPrivateProtectedPagingFixture(t, "")
+	f.mountedLanding(t)
+	s := f.server
+	source := f.audience.receipt
+	lead, err := s.openProtectedHistoryLead(t.Context(), source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frozen := snajpagentForkSource{scope: source, audience: lead.audience, custody: lead.custody, selection: lead.selection, receipt: lead.receipt}
+	lead.release()
+	authority := true
+	s.snajpagentHistory.services.protected.admitForkTransfer = func(ctx context.Context, scope SnajpagentReceiptScope, custody sessionlaunch.LeadCustody, selection snajpagentFrontierSelection) error {
+		if !authority || scope != frozen.scope || custody.Owner != frozen.custody.Owner || selection != frozen.selection {
+			return sessionlaunch.ErrHeld
+		}
+		return ctx.Err()
+	}
+	receipt := snajpagentForkFixture()
+	receipt.WorkspaceName, receipt.Workspace = source.WorkspaceName, source.Workspace
+	receipt.Request.Sensitive = false
+	fork := receipt.Request.Fork
+	fork.SourceSlug, fork.SourceReceiptID = source.Slug, frozen.receipt.ReceiptID
+	fork.SourceDeletionHistorySHA256 = frozen.receipt.DeletionHistorySHA256
+	fork.SourceSessionIncarnation = frozen.receipt.Snajpagent.SessionIncarnation
+	fork.SourceLeadIncarnation = frozen.receipt.Snajpagent.LeadIncarnation
+	fork.SourceConfigDigest = frozen.custody.Spec.Worker.ConfigDigest
+	fork.SourceOwner, fork.Seed.Source = frozen.custody.Owner, frozen.custody.Owner.SessionID
+	slug := receipt.Request.Slug
+	receipt.DeletionHistorySHA256, err = session.CompletedRemovalHistory(source.Workspace, slug, source.UserStateRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), snajpagentForkRequestTimeout)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	tr, unlock, err := s.acquireSnajpagentCreationTransition(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	accepted, provision, err := func() (accepted snajpagentCreationReceipt, provision *snajpagentProvisionGrant, err error) {
+		defer unlock()
+		if err = s.uploadCreationMu.Lock(ctx); err != nil {
+			return
+		}
+		defer s.uploadCreationMu.Unlock()
+		s.operationMu.Lock()
+		defer s.operationMu.Unlock()
+		err = s.withSnajpagentDestinationLocks(ctx, tr, receipt, func(_, _ *session.RuntimeLock) error {
+			accepted, provision, err = s.acceptSnajpagentReceiptLockedPolicy(ctx, tr, receipt, nil, func(ctx context.Context, _ snajpagentCreationReceipt) error {
+				return s.checkSnajpagentForkGrant(ctx, f.grant, frozen)
+			})
+			return err
+		})
+		return
+	}()
+	if err != nil || provision == nil || !accepted.sameRequest(receipt) {
+		t.Fatalf("fixture receipt acceptance = %v, grant=%t", err, provision != nil)
+	}
+	_, original, err := s.readSnajpagentCreationReceipt(slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.checkSnajpagentForkGrant(ctx, f.grant, frozen); err != nil {
+		t.Fatalf("healthy final grant on accepted receipt: %v", err)
+	}
+
+	// Enter the last source inspection with enough time under the request
+	// budget, but too late to complete it under the old 15-second cap.
+	wait := time.NewTimer(snajpagentForkAcceptanceTimeout - time.Second)
+	defer wait.Stop()
+	select {
+	case <-wait.C:
+	case <-ctx.Done():
+		t.Fatal("request expired before the delayed continuation")
+	}
+	hostReached := false
+	var hostErr error
+	f.host.inspect = func(ctx context.Context, _ int32, fresh hostcontroller.HostObservation) (hostcontroller.HostObservation, error) {
+		if fresh.RequestRef != frozen.custody.Host {
+			t.Fatal("delay reached a different host")
+		}
+		hostReached = true
+		hostErr = delayProtectedHostInspect(ctx)
+		return fresh, hostErr
+	}
+	starts := f.host.started
+	runtime := snajpagentNewRuntime{
+		AppStorePath: s.config.PackageRoot, HostStateRoot: s.snajpagentHistory.services.HostStateRoot,
+		host: f.host, provision: provision,
+		withDestinationLocks: func(ctx context.Context, tr *os.File, got snajpagentCreationReceipt, run func(*session.RuntimeLock, *session.RuntimeLock) error) error {
+			return s.withSnajpagentForkDestinationLocks(ctx, tr, f.grant, frozen, got, run)
+		},
+	}
+	progress, runErr := s.runTrackedSnajpagentNew(ctx, accepted, runtime)
+	if !hostReached || hostErr != nil || ctx.Err() != nil ||
+		time.Until(deadline) >= snajpagentForkRequestTimeout-snajpagentForkAcceptanceTimeout ||
+		!errors.Is(runErr, sessionlaunch.ErrHeld) || progress.Phase != "" ||
+		provision.used.Load() || f.host.started != starts || f.grant.ctx.Err() != nil {
+		t.Fatalf("delayed source inspect: host reached %t, host error %v, request error %v, continuation error %v, phase %s",
+			hostReached, hostErr, ctx.Err(), runErr, progress.Phase)
+	}
+	if err := s.checkSnajpagentForkGrant(ctx, f.grant, frozen); err != nil {
+		t.Fatalf("live authority did not survive the delayed Inspect: %v", err)
+	}
+	authority = false
+	if err := s.checkSnajpagentForkGrant(ctx, f.grant, frozen); !errors.Is(err, sessionlaunch.ErrHeld) {
+		t.Fatalf("lost authority after receipt was not held: %v", err)
+	}
+	_, after, err := s.readSnajpagentCreationReceipt(slug)
+	if err != nil || !bytes.Equal(original, after) {
+		t.Fatal("post-link hold did not retain the exact receipt")
+	}
+	store := session.BackendBindingStore{Root: source.UserStateRoot, Workspace: source.Workspace}
+	if _, err := store.LoadRetained(slug); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected destination binding: %v", err)
+	}
+	path := filepath.Join(userstate.WorkspaceDirectory(source.UserStateRoot, "snajpagent", source.Workspace), "creation", slug+".json")
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected destination continuation: %v", err)
+	}
+}
+
+func TestSnajpagentForkRequestCancellation(t *testing.T) {
+	for _, owner := range []string{"caller", "caller-deadline", "shutdown", "grant", "accept-deadline"} {
+		t.Run(owner, func(t *testing.T) {
+			f := newPrivateProtectedPagingFixture(t, "")
+			scope := f.mountedLanding(t)
+			s := f.server
+			s.snajpagentHistory.services.protected.admitForkTransfer = func(ctx context.Context, _ SnajpagentReceiptScope, _ sessionlaunch.LeadCustody, _ snajpagentFrontierSelection) error {
+				return ctx.Err()
+			}
+			starts := f.host.started
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if owner == "caller-deadline" {
+				var stop context.CancelFunc
+				ctx, stop = context.WithTimeout(ctx, 600*time.Millisecond)
+				defer stop()
+			}
+			reached := false
+			f.host.inspect = func(inspectCtx context.Context, _ int32, fresh hostcontroller.HostObservation) (hostcontroller.HostObservation, error) {
+				reached = true
+				deadline, ok := inspectCtx.Deadline()
+				left := time.Until(deadline)
+				switch owner {
+				case "caller":
+					if !ok || left <= snajpagentForkAcceptanceTimeout || left > snajpagentForkRequestTimeout {
+						t.Fatalf("unexpected request budget %s", left)
+					}
+					cancel()
+				case "caller-deadline":
+					parent, _ := ctx.Deadline()
+					if !ok || !deadline.Equal(parent) {
+						t.Fatal("Fork extended the caller deadline")
+					}
+				case "shutdown":
+					s.cancelOperations()
+				case "grant":
+					f.grant.cancel()
+				case "accept-deadline":
+					if !ok || left <= 0 || left > snajpagentForkAcceptanceTimeout {
+						t.Fatalf("unexpected acceptance budget %s", left)
+					}
+					cancel()
+				}
+				return fresh, delayProtectedHostInspect(inspectCtx)
+			}
+			slug := "2026-12-11-fork"
+			if owner == "accept-deadline" {
+				lead, err := s.openProtectedHistoryLead(ctx, f.audience.receipt)
+				if err != nil {
+					t.Fatal(err)
+				}
+				frozen := snajpagentForkSource{scope: f.audience.receipt, audience: lead.audience, custody: lead.custody, selection: lead.selection}
+				lead.release()
+				receipt := snajpagentForkFixture()
+				receipt.WorkspaceName, receipt.Workspace = s.config.WorkspaceName, s.config.Workspace
+				_, provision, err := s.acceptSnajpagentFork(ctx, f.grant, frozen, receipt)
+				if !errors.Is(err, sessionlaunch.ErrHeld) || provision != nil {
+					t.Fatalf("canceled acceptance returned %v, provision %t", err, provision != nil)
+				}
+			} else {
+				path := "/api/sessions/" + f.audience.receipt.Slug + "/fork"
+				req := httptest.NewRequestWithContext(ctx, http.MethodPost, s.config.BaseURL+path,
+					strings.NewReader(`{"name":"fork","creationDate":"2026-12-11"}`))
+				req.Header.Set("Origin", s.config.BaseURL)
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set(snajpagentConversationScopeHeader, scope)
+				res := httptest.NewRecorder()
+				s.Handler().ServeHTTP(res, req)
+				if res.Code != http.StatusConflict || strings.TrimSpace(res.Body.String()) != `{"error":"Conversation backend is unavailable."}` {
+					t.Fatalf("canceled Fork = %d %q", res.Code, res.Body.String())
+				}
+			}
+			if !reached || s.snajpagentHistory == nil || f.host.started != starts {
+				t.Fatalf("unexpected Fork effects: inspect %t, starts %d -> %d", reached, starts, f.host.started)
+			}
+			if _, err := os.Stat(s.creationPath(slug)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("canceled Fork published a receipt: %v", err)
+			}
+		})
+	}
+}
