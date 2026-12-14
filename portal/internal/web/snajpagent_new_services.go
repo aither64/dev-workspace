@@ -7,6 +7,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/userstate"
 )
 
@@ -20,6 +21,15 @@ const (
 	EnrollmentRefreshDue EnrollmentState = "refresh_due"
 	EnrollmentUnknown    EnrollmentState = "unknown"
 )
+
+// SnajpagentEnrollmentPin is private to one trusted operation. Its callbacks
+// keep the installed directory open without exposing the descriptor to Web.
+type SnajpagentEnrollmentPin struct {
+	Directory sessionview.ManagedAuthDirectory
+	Sample    func(context.Context) (EnrollmentState, error)
+	Recheck   func(context.Context) error
+	Close     func() error
+}
 
 // GatewayTurnsMode selects the paired gateway contract. The zero value
 // keeps the legacy contract.
@@ -39,6 +49,7 @@ type SnajpagentNewServices struct {
 	AuthDirectory, GatewayProvider      string
 	CheckAuthority                      func(context.Context) error
 	CheckSubscriptionEnrollment         func(context.Context) (EnrollmentState, error)
+	OpenSubscriptionEnrollment          func(context.Context) (*SnajpagentEnrollmentPin, error)
 	// CheckHistoryPair rechecks the declaration and exact qualified app/native
 	// pair. It admits no action. The Web caller independently checks ingress
 	// and the installed audience under its transition lock.

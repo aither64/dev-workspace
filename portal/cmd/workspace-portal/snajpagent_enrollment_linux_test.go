@@ -54,7 +54,7 @@ func TestSnajpagentEnrollmentPinsSelectedAuthority(t *testing.T) {
 					if mode == "stale authority" {
 						return errors.New("private-fixture-canary")
 					}
-					if mode == "changed profile" && authChecks == 2 {
+					if mode == "changed profile" && authChecks == 3 {
 						replacement := options.hostProfile + ".new"
 						if err := os.Symlink(options.packageRoot, replacement); err != nil {
 							t.Fatal(err)
@@ -71,7 +71,7 @@ func TestSnajpagentEnrollmentPinsSelectedAuthority(t *testing.T) {
 				if name != options.workspaceName || workspace != options.workspace {
 					t.Fatal("observed a foreign workspace")
 				}
-				if mode == "withdrawn registry" && registryChecks == 2 {
+				if mode == "withdrawn registry" && registryChecks == 3 {
 					return errors.New("private-fixture-canary")
 				}
 				return nil
@@ -102,7 +102,7 @@ func TestSnajpagentEnrollmentPinsSelectedAuthority(t *testing.T) {
 			}
 			got, err := check(t.Context())
 			if mode == "exact" {
-				if got != portalweb.EnrollmentValid || err != nil || authChecks != 2 || registryChecks != 2 || packageChecks != 3 {
+				if got != portalweb.EnrollmentValid || err != nil || authChecks != 3 || registryChecks != 3 || packageChecks != 4 {
 					t.Fatalf("pinned sample = %q, %v; rechecks %d/%d/%d", got, err, authChecks, registryChecks, packageChecks)
 				}
 			} else if got != portalweb.EnrollmentUnknown || !errors.Is(err, errSnajpagentEnrollment) {
@@ -118,6 +118,12 @@ func TestSnajpagentEnrollmentPinsSelectedAuthority(t *testing.T) {
 			}
 		})
 	}
+}
+
+func observeSnajpagentEnrollment(ctx context.Context, executable, directory string, uid uint32, admit func(context.Context) error) (portalweb.EnrollmentState, error) {
+	return sampleSnajpagentEnrollment(func(ctx context.Context) (*portalweb.SnajpagentEnrollmentPin, error) {
+		return pinSnajpagentEnrollment(ctx, executable, directory, uid, admit)
+	})(ctx)
 }
 
 func TestSnajpagentEnrollmentPrivateInvocation(t *testing.T) {
@@ -151,7 +157,7 @@ func TestSnajpagentEnrollmentPrivateInvocation(t *testing.T) {
 				(err != nil && err.Error() != errSnajpagentEnrollment.Error()) {
 				t.Fatalf("observation = %q, %v", got, err)
 			}
-			if !tt.held && checks != 2 {
+			if !tt.held && checks != 3 {
 				t.Fatalf("accepted reply with %d authority checks", checks)
 			}
 		})
@@ -195,16 +201,16 @@ func TestSnajpagentEnrollmentRejectsRevokedOrReplacedScope(t *testing.T) {
 			got, err := observeSnajpagentEnrollment(ctx, helper, dir, uid, func(context.Context) error {
 				checks++
 				switch {
-				case mode == "before", mode == "after" && checks == 2:
+				case mode == "before", mode == "after" && checks == 3:
 					return errors.New("private-fixture-canary")
-				case mode == "directory swap" && checks == 2:
+				case mode == "directory swap" && checks == 3:
 					if err := os.Rename(dir, dir+"-old"); err != nil {
 						t.Fatal(err)
 					}
 					if err := os.Mkdir(dir, 0700); err != nil {
 						t.Fatal(err)
 					}
-				case mode == "context" && checks == 2:
+				case mode == "context" && checks == 3:
 					cancel()
 				}
 				return nil
@@ -218,6 +224,32 @@ func TestSnajpagentEnrollmentRejectsRevokedOrReplacedScope(t *testing.T) {
 				t.Fatalf("helper spawn want %t, stat returned %v", wantInvocation, err)
 			}
 		})
+	}
+}
+
+func TestSnajpagentEnrollmentPinRejectsReplacedDirectoryAfterSample(t *testing.T) {
+	ctx := t.Context()
+	directory := enrollmentFixtureDirectory(t)
+	helper := writeEnrollmentHelper(t, "printf 'enrollment-v1 valid\\n'")
+	pin, err := pinSnajpagentEnrollment(ctx, helper, directory, uint32(os.Geteuid()), func(ctx context.Context) error { return ctx.Err() })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pin.Close()
+	if state, err := pin.Sample(ctx); err != nil || state != portalweb.EnrollmentValid || pin.Directory.Inode == 0 {
+		t.Fatalf("initial pinned observation = %s, %v", state, err)
+	}
+	if err := os.Rename(directory, directory+"-old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(directory, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := pin.Recheck(ctx); !errors.Is(err, errSnajpagentEnrollment) {
+		t.Fatalf("old sample admitted the replacement: %v", err)
+	}
+	if state, err := pin.Sample(ctx); state != portalweb.EnrollmentUnknown || !errors.Is(err, errSnajpagentEnrollment) {
+		t.Fatalf("old pin observed the replacement: %s, %v", state, err)
 	}
 }
 

@@ -108,6 +108,15 @@ following permissions separately. They default to off.
 Each operation still checks the original conversation, current authority and
 native proof. Automatic continuation requires a separate explicit choice.
 
+If a session allows provider switching, the portal checks local subscription
+enrollment even when the session starts on the gateway. Before sending the
+first input, it verifies that the original worker has the same authentication
+directory open. If the directory has been replaced or the portal cannot verify
+the match, startup pauses. Once the portal has recorded an attempt to send the
+input, it can look up the receipt on the original worker without checking
+enrollment again. The local check cannot confirm account entitlement or
+provider availability.
+
 ## Storage
 
 `services.dev-workspaces.snajpagentRuntime.stateRoot` defaults to

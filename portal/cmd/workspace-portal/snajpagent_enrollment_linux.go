@@ -9,16 +9,25 @@ import (
 	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/processgroup"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	portalweb "github.com/aither64/dev-workspace/portal/internal/web"
 	"golang.org/x/sys/unix"
 )
 
 var errSnajpagentEnrollment = errors.New("native subscription enrollment observation unavailable")
 
-const snajpagentEnrollmentMarker = "share/dev-workspace/snajpagent-codex-enrollment.json"
+const (
+	snajpagentEnrollmentMarker  = "share/dev-workspace/snajpagent-codex-enrollment.json"
+	snajpagentEnrollmentTimeout = 2 * time.Second
+)
 
 func bindSnajpagentEnrollment(options serveOptions, services *portalweb.SnajpagentNewServices, checkRegistration func(context.Context, string, string) error,
 	verifyPair func(string) (string, error)) func(context.Context) (portalweb.EnrollmentState, error) {
+	return sampleSnajpagentEnrollment(bindSnajpagentEnrollmentPin(options, services, checkRegistration, verifyPair))
+}
+
+func bindSnajpagentEnrollmentPin(options serveOptions, services *portalweb.SnajpagentNewServices, checkRegistration func(context.Context, string, string) error,
+	verifyPair func(string) (string, error)) func(context.Context) (*portalweb.SnajpagentEnrollmentPin, error) {
 	executable, err := verifyPair(options.packageRoot)
 	if err != nil {
 		return nil
@@ -29,8 +38,8 @@ func bindSnajpagentEnrollment(options serveOptions, services *portalweb.Snajpage
 	}
 	directory, checkAuthority := services.AuthDirectory, services.CheckAuthority
 	uid := uint32(os.Geteuid())
-	return func(ctx context.Context) (portalweb.EnrollmentState, error) {
-		return observeSnajpagentEnrollment(ctx, executable, directory, uid, func(ctx context.Context) error {
+	return func(ctx context.Context) (*portalweb.SnajpagentEnrollmentPin, error) {
+		return pinSnajpagentEnrollment(ctx, executable, directory, uid, func(ctx context.Context) error {
 			if checkAuthority(ctx) != nil || checkRegistration(ctx, options.workspaceName, options.workspace) != nil {
 				return errSnajpagentEnrollment
 			}
@@ -84,21 +93,80 @@ func validSnajpagentEnrollmentMarker(data []byte) bool {
 		marker.Schema == 1 && marker.Enrollment == 1
 }
 
-// The caller admits the exact executable and workspace. Keep the directory
-// open through the selection recheck so a replacement cannot inherit a sample.
-func observeSnajpagentEnrollment(ctx context.Context, executable, directory string, uid uint32, admit func(context.Context) error) (portalweb.EnrollmentState, error) {
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+func sampleSnajpagentEnrollment(open func(context.Context) (*portalweb.SnajpagentEnrollmentPin, error)) func(context.Context) (portalweb.EnrollmentState, error) {
+	if open == nil {
+		return nil
+	}
+	return func(ctx context.Context) (portalweb.EnrollmentState, error) {
+		ctx, cancel := context.WithTimeout(ctx, snajpagentEnrollmentTimeout)
+		defer cancel()
+		pin, err := open(ctx)
+		if err != nil {
+			return portalweb.EnrollmentUnknown, err
+		}
+		defer pin.Close()
+		return pin.Sample(ctx)
+	}
+}
+
+// The caller admits the executable and workspace. The canonical name can
+// confirm this descriptor across waits, including Start, but cannot replace it.
+func pinSnajpagentEnrollment(ctx context.Context, executable, directory string, uid uint32, admit func(context.Context) error) (*portalweb.SnajpagentEnrollmentPin, error) {
+	ctx, cancel := context.WithTimeout(ctx, snajpagentEnrollmentTimeout)
 	defer cancel()
 	if ctx.Err() != nil || uid != uint32(os.Getuid()) || uid != uint32(os.Geteuid()) ||
 		admit == nil || admit(ctx) != nil {
-		return portalweb.EnrollmentUnknown, errSnajpagentEnrollment
+		return nil, errSnajpagentEnrollment
 	}
 	auth, identity, err := openSnajpagentEnrollmentDirectory(directory, uid)
 	if err != nil {
-		return portalweb.EnrollmentUnknown, errSnajpagentEnrollment
+		return nil, errSnajpagentEnrollment
 	}
-	defer auth.Close()
+	recheck := func(ctx context.Context) error {
+		ctx, cancel := context.WithTimeout(ctx, snajpagentEnrollmentTimeout)
+		defer cancel()
+		if ctx.Err() != nil || admit(ctx) != nil {
+			return errSnajpagentEnrollment
+		}
+		var held unix.Stat_t
+		if unix.Fstat(int(auth.Fd()), &held) != nil || !sameSnajpagentEnrollmentDirectory(held, identity) {
+			return errSnajpagentEnrollment
+		}
+		current, now, err := openSnajpagentEnrollmentDirectory(directory, uid)
+		if err != nil {
+			return errSnajpagentEnrollment
+		}
+		defer current.Close()
+		if !sameSnajpagentEnrollmentDirectory(now, identity) || ctx.Err() != nil {
+			return errSnajpagentEnrollment
+		}
+		return nil
+	}
+	return &portalweb.SnajpagentEnrollmentPin{
+		Directory: sessionview.ManagedAuthDirectory{Device: uint64(identity.Dev), Inode: identity.Ino},
+		Sample: func(ctx context.Context) (portalweb.EnrollmentState, error) {
+			ctx, cancel := context.WithTimeout(ctx, snajpagentEnrollmentTimeout)
+			defer cancel()
+			if err := recheck(ctx); err != nil {
+				return portalweb.EnrollmentUnknown, err
+			}
+			state, err := readSnajpagentEnrollmentSample(ctx, executable, auth)
+			if err != nil || recheck(ctx) != nil {
+				return portalweb.EnrollmentUnknown, errSnajpagentEnrollment
+			}
+			return state, nil
+		},
+		Recheck: recheck,
+		Close:   auth.Close,
+	}, nil
+}
 
+func sameSnajpagentEnrollmentDirectory(current, pinned unix.Stat_t) bool {
+	return current.Dev == pinned.Dev && current.Ino == pinned.Ino && current.Ctim == pinned.Ctim &&
+		current.Uid == pinned.Uid && current.Mode == pinned.Mode && current.Nlink != 0
+}
+
+func readSnajpagentEnrollmentSample(ctx context.Context, executable string, auth *os.File) (portalweb.EnrollmentState, error) {
 	var reply snajpagentEnrollmentReply
 	defer clear(reply.bytes[:])
 	command := exec.Command(executable, "--internal-codex-enrollment-v1")
@@ -111,19 +179,7 @@ func observeSnajpagentEnrollment(ctx context.Context, executable, directory stri
 	if err := processgroup.Run(ctx, command); err != nil || ctx.Err() != nil {
 		return portalweb.EnrollmentUnknown, errSnajpagentEnrollment
 	}
-	state, err := reply.state()
-	if err != nil || admit(ctx) != nil {
-		return portalweb.EnrollmentUnknown, errSnajpagentEnrollment
-	}
-	current, now, err := openSnajpagentEnrollmentDirectory(directory, uid)
-	if err != nil {
-		return portalweb.EnrollmentUnknown, errSnajpagentEnrollment
-	}
-	defer current.Close()
-	if now.Dev != identity.Dev || now.Ino != identity.Ino || now.Ctim != identity.Ctim || ctx.Err() != nil {
-		return portalweb.EnrollmentUnknown, errSnajpagentEnrollment
-	}
-	return state, nil
+	return reply.state()
 }
 
 func openSnajpagentEnrollmentDirectory(path string, uid uint32) (*os.File, unix.Stat_t, error) {
@@ -139,7 +195,7 @@ func openSnajpagentEnrollmentDirectory(path string, uid uint32) (*os.File, unix.
 		return nil, stat, errSnajpagentEnrollment
 	}
 	if err := unix.Fstat(fd, &stat); err != nil || stat.Uid != uid || stat.Mode&unix.S_IFMT != unix.S_IFDIR ||
-		stat.Mode&0777 != 0700 || stat.Nlink == 0 {
+		stat.Mode&07777 != 0700 || stat.Nlink == 0 {
 		unix.Close(fd)
 		return nil, stat, errSnajpagentEnrollment
 	}

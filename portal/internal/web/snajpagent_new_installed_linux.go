@@ -15,6 +15,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"golang.org/x/sys/unix"
 )
 
@@ -99,15 +100,19 @@ func (s *Server) bindInstalledPairedNew(runtime *snajpagentNewRuntime, installed
 
 // Keep the receipt and destination admission on the retained controller.
 // Only callers that proved an unissued attempt may bind action admission.
-func (s *Server) snajpagentActionController(retained *sessionlaunch.Controller, receipt snajpagentCreationReceipt, policy func(context.Context, snajpagentCreationReceipt) error) sessionlaunch.Controller {
+func (s *Server) snajpagentActionController(retained *sessionlaunch.Controller, receipt snajpagentCreationReceipt, policy func(context.Context, snajpagentCreationReceipt) error, pin *SnajpagentEnrollmentPin) sessionlaunch.Controller {
 	action := *retained
 	action.Admit = func(ctx context.Context, ref agentbackend.SessionRef, id string) error {
-		return s.requireSnajpagentNewAction(ctx, receipt, policy, func(ctx context.Context) error { return retained.Admit(ctx, ref, id) })
+		return s.requireSnajpagentNewActionWithPin(ctx, receipt, policy, func(ctx context.Context) error { return retained.Admit(ctx, ref, id) }, pin)
 	}
 	return action
 }
 
 func (s *Server) requireSnajpagentNewAction(ctx context.Context, receipt snajpagentCreationReceipt, policy func(context.Context, snajpagentCreationReceipt) error, admit func(context.Context) error) error {
+	return s.requireSnajpagentNewActionWithPin(ctx, receipt, policy, admit, nil)
+}
+
+func (s *Server) requireSnajpagentNewActionWithPin(ctx context.Context, receipt snajpagentCreationReceipt, policy func(context.Context, snajpagentCreationReceipt) error, admit func(context.Context) error, pin *SnajpagentEnrollmentPin) error {
 	check := func(ctx context.Context) error { return s.checkSnajpagentNewActionPolicy(ctx, receipt, policy, admit) }
 	if err := check(ctx); err != nil {
 		return err
@@ -115,12 +120,22 @@ func (s *Server) requireSnajpagentNewAction(ctx context.Context, receipt snajpag
 	if s.config.SnajpagentNew == nil {
 		return nil
 	}
-	if _, err := s.installedSnajpagentProvider(ctx, receipt); err != nil {
+	config, err := s.installedSnajpagentSelection(receipt.Request)
+	if err != nil {
 		return err
 	}
-	// The offline sample can wait. Reopen both authorities before handing
-	// control back to the effect caller.
-	return check(ctx)
+	if err := s.admitInstalledSnajpagentConfigWithPin(ctx, config, receipt, pin); err != nil {
+		return err
+	}
+	// The offline sample and admission can wait. Reopen both authorities
+	// and match the original pin again before handing back control.
+	if err := check(ctx); err != nil {
+		return err
+	}
+	if pin != nil {
+		return pin.check(ctx)
+	}
+	return nil
 }
 
 func (s *Server) checkSnajpagentNewActionPolicy(ctx context.Context, receipt snajpagentCreationReceipt, policy func(context.Context, snajpagentCreationReceipt) error, admit func(context.Context) error) error {
@@ -212,10 +227,17 @@ func (s *Server) installedSnajpagentSelection(request snajpagentNewRequest) (pro
 // inside native execution. A private auth directory is a launch prerequisite
 // even for the gateway. Subscription needs separate positive native evidence.
 func checkInstalledSnajpagentEnrollment(ctx context.Context, config providerconfig.Config, installed *SnajpagentNewServices) error {
+	return checkInstalledSnajpagentEnrollmentWithPin(ctx, config, installed, nil)
+}
+
+func checkInstalledSnajpagentEnrollmentWithPin(ctx context.Context, config providerconfig.Config, installed *SnajpagentNewServices, pin *SnajpagentEnrollmentPin) error {
 	if ctx.Err() != nil || config.Fallback != nil {
 		return sessionlaunch.ErrHeld
 	}
 	if config.Primary.Profile == providerconfig.Subscription {
+		if pin != nil {
+			return pin.check(ctx)
+		}
 		if installed.CheckSubscriptionEnrollment == nil {
 			return fmt.Errorf("%w: native subscription enrollment observation unavailable", sessionlaunch.ErrHeld)
 		}
@@ -248,14 +270,21 @@ func snajpagentGatewayKeyReadable(path string) bool {
 }
 
 func (s *Server) admitInstalledSnajpagentConfig(ctx context.Context, config providerconfig.Config, receipt snajpagentCreationReceipt) error {
+	return s.admitInstalledSnajpagentConfigWithPin(ctx, config, receipt, nil)
+}
+
+func (s *Server) admitInstalledSnajpagentConfigWithPin(ctx context.Context, config providerconfig.Config, receipt snajpagentCreationReceipt, pin *SnajpagentEnrollmentPin) error {
 	menu := s.config.SnajpagentNew.SelectionMenu
 	if _, err := snajpagentAcceptedProvider(config, receipt, menu); err != nil {
 		return err
 	}
-	if err := checkInstalledSnajpagentEnrollment(ctx, config, s.config.SnajpagentNew); err != nil {
+	if err := checkInstalledSnajpagentEnrollmentWithPin(ctx, config, s.config.SnajpagentNew, pin); err != nil {
 		return err
 	}
 	if menu != nil && len(menu.Profiles) == 2 {
+		if pin != nil {
+			return pin.check(ctx)
+		}
 		check := s.config.SnajpagentNew.CheckSubscriptionEnrollment
 		if check == nil {
 			return sessionlaunch.ErrHeld
@@ -269,6 +298,10 @@ func (s *Server) admitInstalledSnajpagentConfig(ctx context.Context, config prov
 }
 
 func (s *Server) authorizeInstalledSnajpagentProvider(ctx context.Context, receipt snajpagentCreationReceipt, check func(context.Context) error) (providerconfig.Config, error) {
+	return s.authorizeInstalledSnajpagentProviderWithPin(ctx, receipt, check, nil)
+}
+
+func (s *Server) authorizeInstalledSnajpagentProviderWithPin(ctx context.Context, receipt snajpagentCreationReceipt, check func(context.Context) error, pin *SnajpagentEnrollmentPin) (providerconfig.Config, error) {
 	request := receipt.Request
 	config, err := s.installedSnajpagentSelection(request)
 	if err != nil {
@@ -276,7 +309,23 @@ func (s *Server) authorizeInstalledSnajpagentProvider(ctx context.Context, recei
 	}
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	if err := s.admitInstalledSnajpagentConfig(ctx, config, receipt); err != nil {
+	if pin == nil && s.installedSnajpagentNeedsEnrollment(receipt) && s.config.SnajpagentNew.OpenSubscriptionEnrollment != nil {
+		if _, err := snajpagentAcceptedProvider(config, receipt, s.config.SnajpagentNew.SelectionMenu); err != nil {
+			return providerconfig.Config{}, err
+		}
+		if err := check(ctx); err != nil {
+			return providerconfig.Config{}, err
+		}
+		pin, err = s.openInstalledSnajpagentNewEnrollment(ctx, receipt)
+		if err != nil {
+			return providerconfig.Config{}, err
+		}
+		defer pin.Close()
+		if err := pin.sampleValid(ctx); err != nil {
+			return providerconfig.Config{}, err
+		}
+	}
+	if err := s.admitInstalledSnajpagentConfigWithPin(ctx, config, receipt, pin); err != nil {
 		return providerconfig.Config{}, err
 	}
 	if err := check(ctx); err != nil {
@@ -297,13 +346,57 @@ func (s *Server) authorizeInstalledSnajpagentProvider(ctx context.Context, recei
 	if current != config {
 		return providerconfig.Config{}, sessionlaunch.ErrConflict
 	}
-	if err := s.admitInstalledSnajpagentConfig(ctx, current, receipt); err != nil {
+	if pin != nil {
+		if err := pin.sampleValid(ctx); err != nil {
+			return providerconfig.Config{}, err
+		}
+	}
+	if err := s.admitInstalledSnajpagentConfigWithPin(ctx, current, receipt, pin); err != nil {
 		return providerconfig.Config{}, err
 	}
 	if err := check(ctx); err != nil {
 		return providerconfig.Config{}, err
 	}
+	if pin != nil {
+		if err := pin.check(ctx); err != nil {
+			return providerconfig.Config{}, err
+		}
+	}
 	return current, nil
+}
+
+// Opening a pin does not authorize an effect. The caller retains the existing
+// admission and owns the pin through the exact locked attempt.
+func (s *Server) openInstalledSnajpagentNewEnrollment(ctx context.Context, receipt snajpagentCreationReceipt) (*SnajpagentEnrollmentPin, error) {
+	if !s.installedSnajpagentNeedsEnrollment(receipt) || s.config.SnajpagentNew.OpenSubscriptionEnrollment == nil {
+		return nil, nil
+	}
+	pin, err := s.config.SnajpagentNew.OpenSubscriptionEnrollment(ctx)
+	if err != nil || pin == nil || pin.Directory.Inode == 0 || pin.Close == nil || pin.Sample == nil || pin.Recheck == nil {
+		if pin != nil && pin.Close != nil {
+			pin.Close()
+		}
+		return nil, sessionlaunch.ErrHeld
+	}
+	return pin, nil
+}
+
+func (pin *SnajpagentEnrollmentPin) sampleValid(ctx context.Context) error {
+	if state, err := pin.Sample(ctx); err != nil || state != EnrollmentValid {
+		return sessionlaunch.ErrHeld
+	}
+	return pin.check(ctx)
+}
+
+func (pin *SnajpagentEnrollmentPin) check(ctx context.Context) error {
+	if pin.Recheck(ctx) != nil {
+		return sessionlaunch.ErrHeld
+	}
+	return ctx.Err()
+}
+
+func (pin *SnajpagentEnrollmentPin) matches(state sessionview.State) bool {
+	return state.AuthDirectory == pin.Directory
 }
 
 // The caller freezes the exact provider selection under admission and

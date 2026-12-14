@@ -170,13 +170,13 @@ func (s *Server) dispatchSnajpagentInitialInput(ctx context.Context, receipt sna
 		if issuance != nil {
 			return progress, sessionlaunch.ErrHeld
 		}
-		action := s.snajpagentActionController(controller, receipt, nil)
-		return progress, s.dispatchSnajpagentInitialInputLocked(ctx, &action, receipt, spec, progress, wire, endpoint, nil)
+		action := s.snajpagentActionController(controller, receipt, nil, nil)
+		return progress, s.dispatchSnajpagentInitialInputLocked(ctx, &action, receipt, spec, progress, wire, endpoint, nil, nil)
 	})
 	return err
 }
 
-func (s *Server) dispatchSnajpagentInitialInputLocked(ctx context.Context, controller *sessionlaunch.Controller, receipt snajpagentCreationReceipt, spec sessionlaunch.Spec, progress sessionlaunch.Progress, wire string, endpoint snajpagentInitialInputEndpoint, preflight snajpagentInitialInputPreflight, fileProof ...*uploads.UploadClaimProof) error {
+func (s *Server) dispatchSnajpagentInitialInputLocked(ctx context.Context, controller *sessionlaunch.Controller, receipt snajpagentCreationReceipt, spec sessionlaunch.Spec, progress sessionlaunch.Progress, wire string, endpoint snajpagentInitialInputEndpoint, preflight snajpagentInitialInputPreflight, pin *SnajpagentEnrollmentPin, fileProof ...*uploads.UploadClaimProof) error {
 	if endpoint == nil {
 		return sessionlaunch.ErrHeld
 	}
@@ -201,8 +201,8 @@ func (s *Server) dispatchSnajpagentInitialInputLocked(ctx context.Context, contr
 	if progress.Phase != sessionlaunch.LeadProved || progress.Binding.State != "creating" || progress.Binding.Revision != 2 {
 		return sessionlaunch.ErrHeld
 	}
-	if err := s.requireSnajpagentUnissuedWorker(receipt, progress); err != nil {
-		return err
+	if pin == nil && (spec.Worker.AllowPrimarySelection || s.installedSnajpagentNeedsEnrollment(receipt)) {
+		return sessionlaunch.ErrHeld
 	}
 	ref := snajpagentRetainedInitialInputRef(progress, receipt)
 	issuance := snajpagentInitialInputIssuance{Schema: 1, ReceiptID: receipt.ReceiptID, Owner: ref.Owner, Wire: wire, PrivateInput: private,
@@ -254,8 +254,8 @@ func (s *Server) dispatchSnajpagentInitialInputLocked(ctx context.Context, contr
 	if err := recheck(ctx); err != nil {
 		return err
 	}
-	if controller.RequireInstalledStartAdmission || mode == GatewayTurnsWrite {
-		if err := s.observeInstalledSnajpagentInput(ctx, client, receipt, spec.Worker.AllowPrimarySelection); err != nil {
+	if controller.RequireInstalledStartAdmission || mode == GatewayTurnsWrite || pin != nil {
+		if err := s.observeInstalledSnajpagentInput(ctx, client, receipt, spec.Worker.AllowPrimarySelection, pin); err != nil {
 			return err
 		}
 		if err := recheck(ctx); err != nil {
@@ -279,6 +279,11 @@ func (s *Server) dispatchSnajpagentInitialInputLocked(ctx context.Context, contr
 	data, err := json.Marshal(issuance)
 	if err != nil {
 		return err
+	}
+	if pin != nil {
+		if err := recheck(ctx); err != nil {
+			return err
+		}
 	}
 	if err := publishSnajpagentPrivateFileWithSync(s.snajpagentInitialInputPath(receipt), data, s.syncPreparationDirectory); err != nil {
 		return fmt.Errorf("%w: cannot confirm initial input issuance: %w", sessionlaunch.ErrHeld, err)
@@ -310,21 +315,57 @@ func snajpagentCommittedInput(native sessionview.Receipt, operationID string) bo
 	return native.RequestID == operationID && native.Status == sessionview.Committed && native.Event == "input_received" && native.Sequence > 0
 }
 
+// A retained worker must attest its open directory before dependent work.
+// This passive peer remains checked while the operation uses its proof.
+func openSnajpagentEnrollmentPeer(ctx context.Context, receipt snajpagentCreationReceipt, progress sessionlaunch.Progress, endpoint snajpagentInitialInputEndpoint, pin *SnajpagentEnrollmentPin) (*sessionview.Client, func(context.Context) error, error) {
+	if endpoint == nil {
+		return nil, nil, sessionlaunch.ErrHeld
+	}
+	observation, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	ref := snajpagentRetainedInitialInputRef(progress, receipt)
+	client, live, err := endpoint(observation, ref, progress.Observed.ControlGroup)
+	if err != nil {
+		return nil, nil, err
+	}
+	if client == nil {
+		return nil, nil, sessionlaunch.ErrHeld
+	}
+	if live == nil || client.Identity() != (sessionview.Identity{SessionID: ref.Owner.SessionID, InstanceID: ref.Owner.InstanceID}) {
+		client.Close()
+		return nil, nil, sessionlaunch.ErrHeld
+	}
+	state, err := client.NextState(observation)
+	if err != nil || !pin.matches(state) || live(observation) != nil || pin.Recheck(observation) != nil {
+		client.Close()
+		return nil, nil, errors.Join(sessionlaunch.ErrHeld, err)
+	}
+	return client, live, nil
+}
+
 // Read the first observation on the connection that will acquire control.
 // The native commitment independently guards idle admission at the append.
-func (s *Server) observeInstalledSnajpagentInput(ctx context.Context, client *sessionview.Client, receipt snajpagentCreationReceipt, selectable bool) error {
+func (s *Server) observeInstalledSnajpagentInput(ctx context.Context, client *sessionview.Client, receipt snajpagentCreationReceipt, selectable bool, pin *SnajpagentEnrollmentPin) error {
 	if !client.Supports("control") || !client.Supports("submit") || !client.Supports("receipts") {
 		return sessionlaunch.ErrHeld
 	}
-	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	observation, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
-	state, err := client.NextState(ctx)
+	state, err := client.NextState(observation)
 	request := receipt.Request
 	if err != nil || !snajpagentGoalMarkerMatches(state, receipt.Snajpagent.GoalPolicyV1, selectable) ||
 		state.Active || state.ActiveTurnID != "" ||
 		state.ActiveGoals.Owner != client.Identity() || state.ActiveGoals.ActiveGoalCount != 0 ||
 		state.Provider != string(request.Profile) || state.Model != request.Model || state.Effort != request.Effort {
 		return errors.Join(sessionlaunch.ErrHeld, err)
+	}
+	if pin != nil {
+		if !pin.matches(state) {
+			return sessionlaunch.ErrHeld
+		}
+		if err := pin.sampleValid(ctx); err != nil {
+			return err
+		}
 	}
 	if receipt.Snajpagent.GoalPolicyV1 {
 		saved, err := s.snajpagentGoalStore().Load(snajpagentGoalPreference(receipt, client.Identity().SessionID))

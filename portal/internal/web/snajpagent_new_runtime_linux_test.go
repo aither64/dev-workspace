@@ -373,6 +373,11 @@ type pairedNewFixture struct {
 
 func newPairedNewFixture(t *testing.T, storeVersion int) *pairedNewFixture {
 	t.Helper()
+	return newPairedNewFixtureWithMenu(t, storeVersion, false)
+}
+
+func newPairedNewFixtureWithMenu(t *testing.T, storeVersion int, selectable bool) *pairedNewFixture {
+	t.Helper()
 	s, prepared, receipt, _ := snajpagentCompositionFixture(t)
 	receipt.Request.HostProvider = "fixture-gateway"
 	preparation := &prepared.Preparation
@@ -388,14 +393,31 @@ func newPairedNewFixture(t *testing.T, storeVersion int) *pairedNewFixture {
 	receipt.Request.PreparationDigest = preparation.SnapshotDigest
 	services, provider, _ := installedWorkerFixture(t, s, receipt.Request)
 	provider.GatewayExactTokenCountOff = true
-	config, err := providerconfig.Prepare(provider)
+	var preparedConfig providerconfig.Prepared
+	var err error
+	if selectable {
+		menu := testSnajpagentSelectionMenu()
+		menu.Initial = provider.Primary
+		gateway := &menu.Profiles[0]
+		gateway.HostProvider, gateway.KeyFile = receipt.Request.HostProvider, provider.GatewayKeyFile
+		gateway.BaseURL, gateway.EndpointSHA256 = provider.GatewayBaseURL, planDigest(provider.GatewayBaseURL)
+		gateway.Models = []providerconfig.LaunchModel{{ID: receipt.Request.Model, Efforts: []string{receipt.Request.Effort}}}
+		services.SelectionMenu, services.ManagedSessionV1 = &menu, true
+		services.CheckProviderMenu = func(ctx context.Context) error { return ctx.Err() }
+		receipt.Snajpagent.GoalPolicyV1 = true
+		preparedConfig, err = providerconfig.PrepareSelectable(provider, menu)
+	} else {
+		preparedConfig, err = providerconfig.Prepare(provider)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
-	receipt.Snajpagent.ConfigDigest = planDigest(string(config.INI))
+	receipt.Snajpagent.ConfigDigest = planDigest(string(preparedConfig.INI))
 	services.GatewayTurns = GatewayTurnsWrite
 	f := attachPairedNewFixture(t, s, prepared, receipt, services, provider, newSnajpagentCompositionPeer(), storeVersion)
 	s.config.SnajpagentNew = services
+	f.runtime.SelectionMenu = services.SelectionMenu
+	f.spec = newSnajpagentLaunchSpec(receipt, f.runtime)
 	marker := inputdelivery.ManagedProvisionPath(s.config.UserStateRoot, receipt.Workspace)
 	if err := os.MkdirAll(filepath.Dir(marker), 0700); err != nil {
 		t.Fatal(err)

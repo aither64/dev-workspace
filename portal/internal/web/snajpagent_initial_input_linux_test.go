@@ -62,7 +62,7 @@ func TestInstalledSnajpagentInitialInputUsesAttestedStateAndPassiveRecovery(t *t
 	}
 	dispatch := func(endpoint snajpagentInitialInputEndpoint) error {
 		_, err := withController(func(ctx context.Context, controller *sessionlaunch.Controller, progress sessionlaunch.Progress) (sessionlaunch.Progress, error) {
-			return progress, s.dispatchSnajpagentInitialInputLocked(ctx, controller, receipt, spec, progress, prepared.Wire, endpoint, nil)
+			return progress, s.dispatchSnajpagentInitialInputLocked(ctx, controller, receipt, spec, progress, prepared.Wire, endpoint, nil, nil)
 		})
 		return err
 	}

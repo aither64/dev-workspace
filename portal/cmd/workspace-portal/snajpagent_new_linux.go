@@ -204,7 +204,8 @@ func (decision *snajpagentColdDecision) prepareWith(ctx context.Context,
 	decision.services = snajpagentColdService(services)
 	decision.compositionFailed = err != nil
 	if services != nil {
-		services.CheckSubscriptionEnrollment = bindSnajpagentEnrollment(decision.options, services, decision.ordinary, verifySnajpagentEnrollmentPair)
+		services.OpenSubscriptionEnrollment = bindSnajpagentEnrollmentPin(decision.options, services, decision.ordinary, verifySnajpagentEnrollmentPair)
+		services.CheckSubscriptionEnrollment = sampleSnajpagentEnrollment(services.OpenSubscriptionEnrollment)
 	}
 	return services, check, err
 }
@@ -260,8 +261,9 @@ func (decision *snajpagentColdDecision) composePaired(ctx context.Context) (*por
 		}
 	}
 	if menu != nil && len(menu.Profiles) == 2 {
-		services.CheckSubscriptionEnrollment = bindSnajpagentEnrollment(
+		services.OpenSubscriptionEnrollment = bindSnajpagentEnrollmentPin(
 			decision.options, services, decision.ordinary, verifySnajpagentEnrollmentPair)
+		services.CheckSubscriptionEnrollment = sampleSnajpagentEnrollment(services.OpenSubscriptionEnrollment)
 	}
 	if authority.ForkTransfer && services.GatewayTurns == portalweb.GatewayTurnsWrite {
 		services.CheckForkTransfer = baseCheck

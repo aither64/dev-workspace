@@ -299,8 +299,16 @@ func (s *Server) handoffManagedNewLocked(ctx context.Context, transition *os.Fil
 	runtime.AppStorePath, runtime.HostStateRoot = app, state
 	runtime.gatewayTurns = s.snajpagentGatewayTurns()
 	spec := newSnajpagentLaunchSpec(receipt, runtime)
+	if installed := s.config.SnajpagentNew; installed != nil {
+		spec.Worker.AllowPrimarySelection = receipt.Request.Fork == nil && installed.SelectionMenu != nil
+	}
+	freshSelectable := spec.Worker.AllowPrimarySelection
 	controller := &sessionlaunch.Controller{
 		Bindings: session.BackendBindingStore{Root: s.config.UserStateRoot, Workspace: s.config.Workspace},
+	}
+	spec, err = inspectSnajpagentNewLaunchSpec(ctx, controller, spec)
+	if err != nil {
+		return record, nil, err
 	}
 	progress, _, issuance, err := s.inspectSnajpagentNewInput(controller, spec, receipt)
 	if err != nil {
@@ -337,8 +345,13 @@ func (s *Server) handoffManagedNewLocked(ctx context.Context, transition *os.Fil
 	if issuance != nil {
 		return record, nil, nil
 	}
-	if err := s.requireSnajpagentUnissuedWorker(receipt, progress); err != nil {
-		return record, nil, err
+	if spec.Worker.AllowPrimarySelection != freshSelectable {
+		return record, nil, sessionlaunch.ErrHeld
+	}
+	if s.installedSnajpagentNeedsEnrollment(receipt) && snajpagentMayHaveWorker(progress.Phase) {
+		// The handed-off worker must prove the original live peer before
+		// dependent admission. This retry carries no provisioning grant.
+		return record, nil, nil
 	}
 	if runtime.managedPolicy == nil {
 		return record, nil, sessionlaunch.ErrHeld
@@ -506,7 +519,22 @@ func (s *Server) publishManagedNewLocked(ctx context.Context, transition *os.Fil
 		}
 		return nil
 	}
-	if err := s.requireSnajpagentNewAction(ctx, receipt, runtime.managedPolicy, admit); err != nil {
+	if s.installedSnajpagentNeedsEnrollment(receipt) && s.config.SnajpagentNew.OpenSubscriptionEnrollment != nil {
+		if err := s.checkSnajpagentNewActionPolicy(ctx, receipt, runtime.managedPolicy, admit); err != nil {
+			return zero, nil, err
+		}
+	}
+	pin, err := s.openInstalledSnajpagentNewEnrollment(ctx, receipt)
+	if err != nil {
+		return zero, nil, err
+	}
+	if pin != nil {
+		defer pin.Close()
+		if err := pin.sampleValid(ctx); err != nil {
+			return zero, nil, err
+		}
+	}
+	if err := s.requireSnajpagentNewActionWithPin(ctx, receipt, runtime.managedPolicy, admit, pin); err != nil {
 		return zero, nil, err
 	}
 	if len(receipt.Request.InitialInput.AttachmentIDs) == 0 {
@@ -515,7 +543,7 @@ func (s *Server) publishManagedNewLocked(ctx context.Context, transition *os.Fil
 		}
 	}
 	if discovery == nil {
-		if err := s.requireSnajpagentFirstReceiptAdmission(ctx, transition, receipt, runtime.managedPolicy); err != nil {
+		if err := s.requireSnajpagentFirstReceiptAdmissionWithPin(ctx, transition, receipt, runtime.managedPolicy, pin); err != nil {
 			return zero, nil, err
 		}
 	} else {
@@ -540,19 +568,32 @@ func (s *Server) publishManagedNewLocked(ctx context.Context, transition *os.Fil
 			return zero, nil, err
 		}
 	}
-	if err := s.requireSnajpagentNewAction(ctx, receipt, runtime.managedPolicy, admit); err != nil {
-		return zero, nil, err
-	}
 	if verifyPlan != nil {
 		if err := verifyPlan(ctx); err != nil {
 			return zero, nil, err
 		}
 	}
+	if err := s.requireSnajpagentNewActionWithPin(ctx, receipt, runtime.managedPolicy, admit, pin); err != nil {
+		return zero, nil, err
+	}
 	if err := s.publishManagedPreparationWithFiles(ctx, record, false, func() error {
-		if len(receipt.Request.InitialInput.AttachmentIDs) == 0 {
-			return nil
+		if len(receipt.Request.InitialInput.AttachmentIDs) != 0 {
+			if err := s.bindManagedNewFiles(ctx, record, func(ctx context.Context) error {
+				if err := admit(ctx); err != nil {
+					return err
+				}
+				if pin != nil {
+					return pin.check(ctx)
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
 		}
-		return s.bindManagedNewFiles(ctx, record, admit)
+		if pin != nil {
+			return pin.check(ctx)
+		}
+		return nil
 	}); err != nil {
 		if errors.Is(err, os.ErrExist) {
 			return zero, nil, sessionlaunch.ErrConflict
@@ -566,7 +607,7 @@ func (s *Server) publishManagedNewLocked(ctx context.Context, transition *os.Fil
 	if err := s.checkManagedNewReceipt(record); err != nil {
 		return record, nil, err
 	}
-	if err := s.requireSnajpagentNewAction(ctx, receipt, runtime.managedPolicy, admit); err != nil {
+	if err := s.requireSnajpagentNewActionWithPin(ctx, receipt, runtime.managedPolicy, admit, pin); err != nil {
 		return record, nil, err
 	}
 	if verifyPlan != nil {

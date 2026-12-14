@@ -117,6 +117,7 @@ func (s *Server) continueSnajpagentNew(ctx context.Context, receipt snajpagentCr
 		runtime.AppStorePath = s.config.PackageRoot
 		runtime.HostStateRoot = installed.HostStateRoot
 		runtime.HostHelper = installed.HostHelper
+		runtime.SelectionMenu = nil
 		if installed.SelectionMenu != nil {
 			menu := installed.SelectionMenu.Clone()
 			runtime.SelectionMenu = &menu
@@ -258,6 +259,11 @@ func (s *Server) runSnajpagentNewLocked(ctx context.Context, controller *session
 	if receipt.Request.Fork != nil {
 		return s.runSnajpagentForkLocked(ctx, controller, receipt, spec, runtime, dotdir, locks, receiptSHA, transition)
 	}
+	freshSelectable := spec.Worker.AllowPrimarySelection
+	spec, err := inspectSnajpagentNewLaunchSpec(ctx, controller, spec)
+	if err != nil {
+		return sessionlaunch.Progress{}, err
+	}
 	progress, missing, issuance, err := s.inspectSnajpagentNewInput(controller, spec, receipt)
 	if err != nil {
 		return progress, err
@@ -281,6 +287,9 @@ func (s *Server) runSnajpagentNewLocked(ctx context.Context, controller *session
 		progress, err = reconcileSnajpagentInitialInputLocked(ctx, controller, receipt, spec, progress, *issuance, endpoint)
 		return s.finishSnajpagentNewTracking(ctx, controller, receipt, spec, progress, err, locks)
 	}
+	if spec.Worker.AllowPrimarySelection != freshSelectable {
+		return progress, sessionlaunch.ErrHeld
+	}
 	paired := runtime.gatewayTurns != ""
 	if paired && (runtime.gatewayTurns != GatewayTurnsWrite || runtime.openProvisionedDelivery == nil || transition == nil) {
 		return progress, sessionlaunch.ErrHeld
@@ -294,16 +303,18 @@ func (s *Server) runSnajpagentNewLocked(ctx context.Context, controller *session
 			return progress, sessionlaunch.ErrHeld
 		}
 	}
-	if err := s.requireSnajpagentUnissuedWorker(receipt, progress); err != nil {
-		return progress, err
+	needsEnrollment := s.installedSnajpagentNeedsEnrollment(receipt)
+	if needsEnrollment && snajpagentMayHaveWorker(progress.Phase) &&
+		(s.config.SnajpagentNew.OpenSubscriptionEnrollment == nil || !runtime.installedWeb ||
+			progress.Phase != sessionlaunch.WorkerIssued && progress.Phase != sessionlaunch.LeadProved) {
+		return progress, sessionlaunch.ErrHeld
 	}
+	ref := agentbackend.SessionRef{Workspace: receipt.Workspace, Slug: receipt.Request.Slug, Incarnation: receipt.Snajpagent.SessionIncarnation}
 	var originalWorker sessionlaunch.OriginalWorkerPreflight
 	if runtime.installedWeb && snajpagentMayHaveWorker(progress.Phase) {
 		// Confirm the possible original launch before any unissued work.
 		preflight, err := controller.PreflightOriginalWorker(ctx, spec, func(ctx context.Context, _ sessionlaunch.CreationRef) error {
-			return controller.Admit(ctx, agentbackend.SessionRef{
-				Workspace: receipt.Workspace, Slug: receipt.Request.Slug, Incarnation: receipt.Snajpagent.SessionIncarnation,
-			}, receipt.ReceiptID)
+			return controller.Admit(ctx, ref, receipt.ReceiptID)
 		})
 		if err != nil || preflight.Phase != progress.Phase || preflight.Owner == (ownerlaunch.Owner{}) {
 			return progress, errors.Join(sessionlaunch.ErrHeld, err)
@@ -322,8 +333,48 @@ func (s *Server) runSnajpagentNewLocked(ctx context.Context, controller *session
 			return runtime.managedPolicy(ctx, current)
 		}
 	}
-	action := s.snajpagentActionController(controller, receipt, policy)
-	ref := agentbackend.SessionRef{Workspace: receipt.Workspace, Slug: receipt.Request.Slug, Incarnation: receipt.Snajpagent.SessionIncarnation}
+	readAdmission := func(ctx context.Context) error { return controller.Admit(ctx, ref, receipt.ReceiptID) }
+	if needsEnrollment && s.config.SnajpagentNew.OpenSubscriptionEnrollment != nil {
+		if err := s.checkSnajpagentNewActionPolicy(ctx, receipt, policy, readAdmission); err != nil {
+			return progress, err
+		}
+	}
+	pin, err := s.openInstalledSnajpagentNewEnrollment(ctx, receipt)
+	if err != nil {
+		return progress, err
+	}
+	var originalLive func(context.Context) error
+	if pin != nil {
+		defer pin.Close()
+		if originalWorker.Owner != (ownerlaunch.Owner{}) {
+			observed := progress
+			observed.Lead, observed.Observed = originalWorker.Owner, originalWorker.Supervisor
+			client, live, err := openSnajpagentEnrollmentPeer(ctx, receipt, observed, endpoint, pin)
+			if err != nil {
+				return progress, err
+			}
+			defer client.Close()
+			originalLive = live
+		}
+		if err := pin.sampleValid(ctx); err != nil {
+			return progress, err
+		}
+	} else if needsEnrollment && runtime.installedWeb {
+		return progress, sessionlaunch.ErrHeld
+	}
+	action := s.snajpagentActionController(controller, receipt, policy, pin)
+	if pin != nil {
+		admit := action.Admit
+		action.Admit = func(ctx context.Context, ref agentbackend.SessionRef, id string) error {
+			if err := admit(ctx, ref, id); err != nil {
+				return err
+			}
+			if originalLive != nil {
+				return originalLive(ctx)
+			}
+			return nil
+		}
+	}
 	admit := func() error { return action.Admit(ctx, ref, receipt.ReceiptID) }
 	if err := admit(); err != nil {
 		return progress, err
@@ -336,7 +387,10 @@ func (s *Server) runSnajpagentNewLocked(ctx context.Context, controller *session
 		return closeSnajpagentNewDelivery(ctx, handle)
 	}
 	if discovery != nil {
-		selected, err := s.installedSnajpagentProvider(ctx, receipt)
+		selected, err := s.installedSnajpagentSelection(receipt.Request)
+		if err == nil {
+			err = s.admitInstalledSnajpagentConfigWithPin(ctx, selected, receipt, pin)
+		}
 		if err != nil {
 			return progress, err
 		}
@@ -403,12 +457,21 @@ func (s *Server) runSnajpagentNewLocked(ctx context.Context, controller *session
 		return progress, err
 	}
 	if discovery == nil && s.config.SnajpagentNew != nil {
-		runtime.Provider, err = s.authorizeInstalledSnajpagentProvider(ctx, receipt, func(ctx context.Context) error {
-			return s.checkSnajpagentNewActionPolicy(ctx, receipt, runtime.managedPolicy, func(ctx context.Context) error {
-				return controller.Admit(ctx, ref, receipt.ReceiptID)
-			})
-		})
+		runtime.Provider, err = s.authorizeInstalledSnajpagentProviderWithPin(ctx, receipt, func(ctx context.Context) error {
+			if err := s.checkSnajpagentNewActionPolicy(ctx, receipt, policy, readAdmission); err != nil {
+				return err
+			}
+			if originalLive != nil {
+				return originalLive(ctx)
+			}
+			return nil
+		}, pin)
 		if err != nil {
+			return progress, err
+		}
+	}
+	if pin != nil {
+		if err := pin.sampleValid(ctx); err != nil {
 			return progress, err
 		}
 	}
@@ -455,10 +518,26 @@ func (s *Server) runSnajpagentNewLocked(ctx context.Context, controller *session
 		(originalWorker.Owner != progress.Lead || originalWorker.Supervisor != progress.Observed || originalWorker.Worker != progress.Worker) {
 		return progress, sessionlaunch.ErrHeld
 	}
+	if pin != nil && receipt.Snajpagent.GoalPolicyV1 && receipt.Request.AutomaticGoal {
+		if originalLive == nil {
+			client, live, err := openSnajpagentEnrollmentPeer(ctx, receipt, progress, endpoint, pin)
+			if err != nil {
+				return progress, err
+			}
+			defer client.Close()
+			originalLive = live
+		}
+		if err := pin.sampleValid(ctx); err != nil {
+			return progress, err
+		}
+	}
+	if needsEnrollment && pin == nil {
+		return progress, sessionlaunch.ErrHeld
+	}
 	if err := s.activateInitialSnajpagentGoalPolicy(ctx, receipt, progress, endpoint, admit); err != nil {
 		return progress, err
 	}
-	if err := s.dispatchSnajpagentInitialInputLocked(ctx, &action, receipt, spec, progress, wire, endpoint, preflight, fileProof); err != nil {
+	if err := s.dispatchSnajpagentInitialInputLocked(ctx, &action, receipt, spec, progress, wire, endpoint, preflight, pin, fileProof); err != nil {
 		return progress, err
 	}
 	issued, err := s.readSnajpagentInitialInput(receipt)
@@ -488,7 +567,7 @@ func (s *Server) runSnajpagentForkLocked(ctx context.Context, controller *sessio
 	if err := s.requireSnajpagentUnissuedWorker(receipt, progress); err != nil {
 		return progress, err
 	}
-	action := s.snajpagentActionController(controller, receipt, runtime.managedPolicy)
+	action := s.snajpagentActionController(controller, receipt, runtime.managedPolicy, nil)
 	ref := agentbackend.SessionRef{Workspace: receipt.Workspace, Slug: receipt.Request.Slug, Incarnation: receipt.Snajpagent.SessionIncarnation}
 	admit := func() error { return action.Admit(ctx, ref, receipt.ReceiptID) }
 	if err := admit(); err != nil {
@@ -706,9 +785,8 @@ func (s *Server) installedSnajpagentNeedsEnrollment(receipt snajpagentCreationRe
 		installed.SelectionMenu != nil && len(installed.SelectionMenu.Profiles) == 2)
 }
 
-// The native worker retains its own auth directory descriptor. A valid sample
-// of the configured path cannot authorize new dependent effects once a worker
-// may have started. Keep the original issued input's passive path independent.
+// Standalone callers have no operation pin and cannot adopt a worker that
+// may already have opened its own enrollment directory.
 func (s *Server) requireSnajpagentUnissuedWorker(receipt snajpagentCreationReceipt, progress sessionlaunch.Progress) error {
 	if s.installedSnajpagentNeedsEnrollment(receipt) && snajpagentMayHaveWorker(progress.Phase) {
 		return fmt.Errorf("%w: original worker enrollment directory is unproved", sessionlaunch.ErrHeld)

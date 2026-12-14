@@ -177,12 +177,16 @@ func (s *Server) acceptSnajpagentReceiptLockedPolicy(ctx context.Context, transi
 }
 
 func (s *Server) requireSnajpagentFirstReceiptAdmission(ctx context.Context, transition *os.File, receipt snajpagentCreationReceipt, policy func(context.Context, snajpagentCreationReceipt) error) error {
+	return s.requireSnajpagentFirstReceiptAdmissionWithPin(ctx, transition, receipt, policy, nil)
+}
+
+func (s *Server) requireSnajpagentFirstReceiptAdmissionWithPin(ctx context.Context, transition *os.File, receipt snajpagentCreationReceipt, policy func(context.Context, snajpagentCreationReceipt) error, pin *SnajpagentEnrollmentPin) error {
 	check := s.snajpagentFirstReceiptCheck(transition, receipt, policy)
 	if err := check(ctx); err != nil {
 		return err
 	}
 	if s.config.SnajpagentNew != nil {
-		_, err := s.authorizeInstalledSnajpagentProvider(ctx, receipt, check)
+		_, err := s.authorizeInstalledSnajpagentProviderWithPin(ctx, receipt, check, pin)
 		return err
 	}
 	return nil
@@ -373,10 +377,13 @@ func (s *Server) continueSnajpagentCreation(ctx context.Context, receipt snajpag
 		if issuance != nil {
 			return progress, sessionlaunch.ErrHeld
 		}
+		if spec.Worker.AllowPrimarySelection && snajpagentMayHaveWorker(progress.Phase) {
+			return progress, sessionlaunch.ErrHeld
+		}
 		if err := s.requireSnajpagentUnissuedWorker(receipt, progress); err != nil {
 			return progress, err
 		}
-		action := s.snajpagentActionController(controller, receipt, nil)
+		action := s.snajpagentActionController(controller, receipt, nil, nil)
 		return action.Continue(ctx, spec)
 	})
 }
