@@ -722,9 +722,17 @@ maintenance handoff. On eligible pairs the entry is
 the reviewed composed source. A prepared artifact and a queued activation
 do not qualify for this first upgrade.
 
-Registration with `codexAutomaticGoals` requires a Codex restart when the
-workspace package changes, even with the same Codex binary and registration
-arguments. That configuration needs a separately reviewed upgrade path.
+With `codexAutomaticGoals` enabled, a package change under live-package
+policy 4 requires a Codex restart even when the binary and registration
+arguments stay the same. Crossing the policy 5 boundary in either
+direction also requires a restart. In either case, use a separately
+reviewed upgrade path if the source host cannot pass the transition lock.
+
+When both packages support policy 5, Codex can keep running if the
+binary, launch marker and registration meet the
+[live-update requirements](workspace-updates.md). The first-upgrade
+and lock requirements above still apply.
+
 If selection has already started, retain the selected generation and its
 pending state for forward recovery.
 
