@@ -2149,7 +2149,7 @@ pkgs.testers.runNixOSTest {
             print(json.dumps({"failureDiagnosticError": str(diagnostic_error)[:1000]}))
         raise
     finally:
-        machine.copy_from_vm("/tmp/creation-evidence", "creation-evidence")
-        machine.copy_from_vm("/tmp/creation-model", "creation-model")
+        machine.copy_from_machine("/tmp/creation-evidence", "creation-evidence")
+        machine.copy_from_machine("/tmp/creation-model", "creation-model")
   '';
 }

@@ -128,7 +128,9 @@ func TestMaintenanceConcurrentWireReplacement(t *testing.T) {
 	}
 	var wg sync.WaitGroup
 	for _, store := range stores {
-		wg.Go(func() {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
 			for i := 0; i < 10; i++ {
 				o, err := store.Load(testID)
 				if err != nil || o.Profile != store.Profile {
@@ -136,7 +138,7 @@ func TestMaintenanceConcurrentWireReplacement(t *testing.T) {
 					return
 				}
 			}
-		})
+		}()
 	}
 	wg.Wait()
 }
