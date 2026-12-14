@@ -65,14 +65,22 @@ func prepareSnajpagentCohort(ctx context.Context, pair *snajpagentArchivePair, c
 			}
 			return pair.persist(next)
 		}
-		bound, prepared, err := prepare(ctx, journal.JournalSnapshot, record.Sample.ControlGroup, request, fresh,
-			func(ctx context.Context, bound sessionview.PrepareShutdownRequest) error {
-				if !fresh || check(ctx) != nil {
+		var bind func(context.Context, sessionview.PrepareShutdownRequest) error
+		if fresh {
+			bind = func(ctx context.Context, bound sessionview.PrepareShutdownRequest) error {
+				if check(ctx) != nil {
 					return errSnajpagentArchive
 				}
-				return save(bound, nil)
-			})
-		if err != nil || check(ctx) != nil || prepared.Status != sessionview.Prepared && prepared.Status != sessionview.Rejected {
+				if err := save(bound, nil); err != nil {
+					return err
+				}
+				request = bound
+				return nil
+			}
+		}
+		bound, prepared, err := prepare(ctx, journal.JournalSnapshot, record.Sample.ControlGroup, request, fresh, bind)
+		if err != nil || check(ctx) != nil || bound != request ||
+			prepared.Status != sessionview.Prepared && prepared.Status != sessionview.Rejected {
 			return errSnajpagentArchive
 		}
 		if err := save(bound, &prepared); err != nil {

@@ -94,6 +94,105 @@ func TestSnajpagentArchivePairPersistsOnlyForwardReceiptTransitions(t *testing.T
 	prepared.Receipt = &sessionview.PrepareShutdownReceipt{Request: prepared.Request, Status: sessionview.Prepared, Scoped: true,
 		Proof: sessionview.PrepareShutdownProof{Watermark: watermark, DirectCovered: true, InitialSequence: 1,
 			InitialRequestID: strings.Repeat("a", 32)}}
+	t.Run("solo-prepare-recovery", func(t *testing.T) {
+		write(".archive.json", 6, record)
+		write(".archive-cleanup.json", 5, record)
+		opened, err := readSnajpagentArchivePair(options)
+		if err != nil {
+			t.Fatal(err)
+		}
+		issued, lookups := 0, 0
+		reply := sessionview.PrepareShutdownReceipt{Status: sessionview.Unknown}
+		prepare := func(ctx context.Context, journal ownerlaunch.JournalSnapshot, group string, request sessionview.PrepareShutdownRequest,
+			fresh bool, bind func(context.Context, sessionview.PrepareShutdownRequest) error,
+		) (sessionview.PrepareShutdownRequest, sessionview.PrepareShutdownReceipt, error) {
+			if journal != record.Sample.Journal.JournalSnapshot || group != record.Sample.ControlGroup ||
+				fresh != (request.Generation == 0) || fresh != (bind != nil) {
+				t.Fatal("solo prepare changed the writer or callback contract")
+			}
+			if fresh {
+				if request != record.Request {
+					t.Fatal("fresh prepare crossed the original request")
+				}
+				if err := bind(ctx, bound.Request); err != nil {
+					t.Fatal(err)
+				}
+				synced, err := readSnajpagentArchivePair(options)
+				if err != nil || synced.journal.record != bound || synced.sidecar.record != bound {
+					t.Fatal("native issuance preceded durable bind", err)
+				}
+				issued++
+				return bound.Request, reply, errors.New("lost acknowledgement")
+			}
+			lookups++
+			if request != bound.Request {
+				t.Fatal("passive lookup crossed the original request")
+			}
+			return request, reply, nil
+		}
+		check := func(ctx context.Context) error { return ctx.Err() }
+		if err := prepareSnajpagentSolo(t.Context(), opened, check, prepare); err == nil {
+			t.Fatal("lost solo acknowledgement advanced")
+		}
+		opened, err = readSnajpagentArchivePair(options)
+		if err != nil || opened.journal.record != bound || opened.sidecar.record != bound {
+			t.Fatal("lost acknowledgement changed the solo bind", err)
+		}
+		crossed := *prepared.Receipt
+		crossed.Request.Generation++
+		for _, refusal := range []sessionview.PrepareShutdownReceipt{
+			{Status: sessionview.Unknown},
+			{Status: sessionview.Pending, Request: bound.Request, Scoped: true},
+			crossed,
+		} {
+			reply = refusal
+			if err := prepareSnajpagentSolo(t.Context(), opened, check, prepare); err == nil ||
+				opened.journal.record != bound || opened.sidecar.record != bound {
+				t.Fatal("uncertain or crossed receipt advanced the solo bind", err)
+			}
+		}
+		reply = *prepared.Receipt
+		if err := prepareSnajpagentSolo(t.Context(), opened, check, prepare); err != nil {
+			t.Fatal(err)
+		}
+		opened, err = readSnajpagentArchivePair(options)
+		if err != nil || !reflect.DeepEqual(opened.journal.record, prepared) ||
+			!reflect.DeepEqual(opened.sidecar.record, prepared) || issued != 1 || lookups != 4 {
+			t.Fatalf("solo recovery failed, issues=%d lookups=%d: %v", issued, lookups, err)
+		}
+		t.Logf("solo issues=%d lookups=%d journal=%s sidecar=%s", issued, lookups, opened.journal.record.Phase, opened.sidecar.record.Phase)
+	})
+	t.Run("solo-pair-immutable-evidence", func(t *testing.T) {
+		drained := prepared
+		drained.Phase, drained.Drained = "drained", &target
+		newGeneration, newReceipt := prepared, drained
+		newGeneration.Request.Generation++
+		receipt := *prepared.Receipt
+		receipt.Request = newGeneration.Request
+		newGeneration.Receipt = &receipt
+		changed := *prepared.Receipt
+		changed.Proof.DirectCovered = false
+		newReceipt.Receipt = &changed
+		for _, trial := range []struct{ prior, side snajpagentArchiveRecord }{
+			{bound, newGeneration},
+			{prepared, newReceipt},
+		} {
+			if !trial.side.Valid(options.operation, options.workspace, options.slug) {
+				t.Fatal("negative control is not independently valid")
+			}
+			write(".archive.json", 6, trial.prior)
+			write(".archive-cleanup.json", 5, trial.side)
+			if _, err := readSnajpagentArchivePair(options); err == nil {
+				t.Fatal("accepted a crossed generation or replaced a prepared receipt")
+			}
+		}
+	})
+	write(".archive.json", 6, bound)
+	write(".archive-cleanup.json", 5, bound)
+	pair, err = readSnajpagentArchivePair(options)
+	if err != nil {
+		t.Fatal(err)
+	}
 	// Simulate interruption after the sidecar-first publication.
 	if err := writeSnajpagentArchiveDocument(&pair.sidecar, prepared); err != nil {
 		t.Fatal(err)
@@ -192,17 +291,24 @@ func TestSnajpagentArchivePairPersistsOnlyForwardReceiptTransitions(t *testing.T
 		t.Fatal("a final idle cut replaced the one already synced")
 	}
 	check := func(ctx context.Context) error { return ctx.Err() }
-	var issuedLead, issuedMember, lookedUpMember int
+	var issuedLead, issuedMember, lookedUpLead, lookedUpMember int
 	prepare := func(ctx context.Context, journal ownerlaunch.JournalSnapshot, _ string, request sessionview.PrepareShutdownRequest,
 		fresh bool, bind func(context.Context, sessionview.PrepareShutdownRequest) error,
 	) (sessionview.PrepareShutdownRequest, sessionview.PrepareShutdownReceipt, error) {
+		if fresh != (bind != nil) || fresh != (request.Generation == 0) {
+			t.Fatal("cohort prepare changed the callback contract")
+		}
 		initial := cohort.Sample.InitialRequestID
 		switch journal.Owner {
 		case cohort.Sample.Owner:
-			if !fresh || journal != finalLead.JournalSnapshot {
+			if journal != finalLead.JournalSnapshot {
 				t.Fatal("lead preparation did not use the single final cut")
 			}
-			issuedLead++
+			if fresh {
+				issuedLead++
+			} else {
+				lookedUpLead++
+			}
 		case memberOwner:
 			if journal != member.Sampled.JournalSnapshot {
 				t.Fatal("member preparation changed its own cut")
@@ -221,13 +327,20 @@ func TestSnajpagentArchivePairPersistsOnlyForwardReceiptTransitions(t *testing.T
 			if err := bind(ctx, request); err != nil {
 				return request, sessionview.PrepareShutdownReceipt{}, err
 			}
-			if journal.Owner == memberOwner {
-				return request, sessionview.PrepareShutdownReceipt{}, errors.New("synthetic lost member acknowledgement")
-			}
+			return request, sessionview.PrepareShutdownReceipt{}, errors.New("synthetic lost acknowledgement")
 		}
 		return request, sessionview.PrepareShutdownReceipt{Request: request, Scoped: true, Status: sessionview.Prepared,
 			Proof: sessionview.PrepareShutdownProof{Watermark: request.Watermark, DirectCovered: true,
 				InitialSequence: 1, InitialRequestID: initial}}, nil
+	}
+	if err := prepareSnajpagentCohort(t.Context(), teamPair, check, prepare); err == nil {
+		t.Fatal("lost lead acknowledgement was reported prepared")
+	}
+	teamPair, err = readSnajpagentArchivePair(options)
+	if err != nil || teamPair.journal.record.Phase != "bound" || teamPair.journal.record.Request.Generation == 0 ||
+		teamPair.journal.record.Receipt != nil || teamPair.journal.record.Cohort.Members[0].Request.Generation != 0 ||
+		issuedLead != 1 || issuedMember != 0 {
+		t.Fatal("interrupted lead prepare touched an unissued member", err)
 	}
 	if err := prepareSnajpagentCohort(t.Context(), teamPair, check, prepare); err == nil {
 		t.Fatal("lost member acknowledgement was reported prepared")
@@ -238,9 +351,12 @@ func TestSnajpagentArchivePairPersistsOnlyForwardReceiptTransitions(t *testing.T
 		t.Fatal("interrupted cohort did not retain the exact per-owner issue boundary", err)
 	}
 	if err := prepareSnajpagentCohort(t.Context(), teamPair, check, prepare); err != nil || issuedLead != 1 || issuedMember != 1 ||
-		lookedUpMember != 1 || teamPair.journal.record.Phase != "prepared" {
+		lookedUpLead != 1 || lookedUpMember != 1 || teamPair.journal.record.Phase != "prepared" ||
+		!reflect.DeepEqual(teamPair.journal.record, teamPair.sidecar.record) {
 		t.Fatal("cohort recovery did not use one exact passive member lookup", err)
 	}
+	t.Logf("cohort issues lead=%d member=%d lookups lead=%d member=%d journal=%s sidecar=%s",
+		issuedLead, issuedMember, lookedUpLead, lookedUpMember, teamPair.journal.record.Phase, teamPair.sidecar.record.Phase)
 	complete := teamPair.journal.record
 	stopped := complete
 	stopped.Phase, stopped.Drained = "drained", &stopped.Sample.Target

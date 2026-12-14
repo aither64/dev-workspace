@@ -101,31 +101,10 @@ func continueSnajpagentShutdown(scope *snajpagentArchiveCommandScope, pair *snaj
 		if err != nil || sample != record.Sample {
 			return errSnajpagentArchive
 		}
-		fresh := record.Phase != "bound"
-		request, receipt, err := ownerlaunch.PrepareShutdown(scope.ctx, record.Sample.Journal.JournalSnapshot,
-			record.Sample.ControlGroup, record.Request, fresh,
-			func(ctx context.Context, request sessionview.PrepareShutdownRequest) error {
-				if !fresh || ctx.Err() != nil || scope.check(ctx) != nil {
-					return errSnajpagentArchive
-				}
-				record.Phase, record.Request = "bound", request
-				return pair.persist(record)
-			})
-		record.Request = request
-		if err != nil || scope.check(scope.ctx) != nil {
-			return errSnajpagentArchive
+		if err := prepareSnajpagentSolo(scope.ctx, pair, scope.check, ownerlaunch.PrepareShutdown); err != nil {
+			return err
 		}
-		switch receipt.Status {
-		case sessionview.Prepared:
-			record.Phase, record.Receipt = "prepared", &receipt
-		case sessionview.Rejected:
-			record.Phase, record.Receipt = "rejected", &receipt
-		default:
-			return errSnajpagentArchive
-		}
-		if err := pair.persist(record); err != nil {
-			return errSnajpagentArchive
-		}
+		record = pair.journal.record
 	}
 	if record.Phase == "rejected" {
 		return errSnajpagentArchive
@@ -149,6 +128,39 @@ func continueSnajpagentShutdown(scope *snajpagentArchiveCommandScope, pair *snaj
 		return errSnajpagentArchive
 	}
 	return json.NewEncoder(os.Stdout).Encode(record)
+}
+
+func prepareSnajpagentSolo(ctx context.Context, pair *snajpagentArchivePair, check func(context.Context) error, prepare prepareSnajpagentWriter) error {
+	record := pair.journal.record
+	fresh := record.Phase != "bound"
+	var bind func(context.Context, sessionview.PrepareShutdownRequest) error
+	if fresh {
+		bind = func(ctx context.Context, request sessionview.PrepareShutdownRequest) error {
+			if ctx.Err() != nil || check(ctx) != nil {
+				return errSnajpagentArchive
+			}
+			record.Phase, record.Request = "bound", request
+			return pair.persist(record)
+		}
+	}
+	request, receipt, err := prepare(ctx, record.Sample.Journal.JournalSnapshot, record.Sample.ControlGroup, record.Request, fresh, bind)
+	if err != nil || check(ctx) != nil || request != pair.journal.record.Request {
+		return errSnajpagentArchive
+	}
+	switch receipt.Status {
+	case sessionview.Prepared:
+		record.Phase = "prepared"
+	case sessionview.Rejected:
+		record.Phase = "rejected"
+	default:
+		return errSnajpagentArchive
+	}
+	record.Receipt = &receipt
+	if !record.Valid(record.OperationID, record.Sample.Target.Session.Workspace, record.Sample.Target.Session.Slug) ||
+		pair.persist(record) != nil {
+		return errSnajpagentArchive
+	}
+	return nil
 }
 
 func readSnajpagentArchivePair(options snajpagentArchiveOptions) (*snajpagentArchivePair, error) {
@@ -325,7 +337,9 @@ func archiveRecordNext(before, after snajpagentArchiveRecord) bool {
 	if before.Schema != after.Schema || before.OperationID != after.OperationID || before.Sample != after.Sample ||
 		!reflect.DeepEqual(before.CompletedResume, after.CompletedResume) ||
 		before.Request.Owner != after.Request.Owner || before.Request.RequestID != after.Request.RequestID ||
-		before.Request.Watermark != after.Request.Watermark {
+		before.Request.Watermark != after.Request.Watermark ||
+		before.Request.Generation != 0 && before.Request.Generation != after.Request.Generation ||
+		before.Receipt != nil && !reflect.DeepEqual(before.Receipt, after.Receipt) {
 		return false
 	}
 	communication := before.Sample.CommunicationSHA256 != ""
