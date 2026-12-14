@@ -17,6 +17,7 @@ import (
 
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlifecycle"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
@@ -206,6 +207,7 @@ type snajpagentArchivedHistory struct {
 	recheck          func(context.Context) error
 	authorityLost    bool
 	leadContinuity   sessionlaunch.WriterContinuity
+	leadFork         *history.ForkPageOrigin
 	memberContinuity func(context.Context, string) (sessionlaunch.WriterContinuity, error)
 }
 
