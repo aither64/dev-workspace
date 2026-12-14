@@ -2797,21 +2797,19 @@ func (p *fixturePeer) selectPrimary(t *testing.T, conn *net.UnixConn) {
 	if root := os.Getenv("MANAGED_PRIMARY_AUTHORITY"); root != "" {
 		path := filepath.Join(root, "transition.lock")
 		if _, err := os.Stat(path); err == nil {
-			shared, err := os.Open(path)
+			transition, err := os.Open(path)
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer shared.Close()
-			if err := unix.Flock(int(shared.Fd()), unix.LOCK_SH|unix.LOCK_NB); err != nil {
-				t.Fatalf("paired dispatch did not retain transition SH: %v", err)
-			}
-			exclusive, err := os.Open(path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer exclusive.Close()
-			if err := unix.Flock(int(exclusive.Fd()), unix.LOCK_EX|unix.LOCK_NB); !errors.Is(err, unix.EWOULDBLOCK) {
+			// Check exclusion before taking our own shared probe. Release
+			// that probe before replying so it cannot block a passive retry.
+			if err := unix.Flock(int(transition.Fd()), unix.LOCK_EX|unix.LOCK_NB); !errors.Is(err, unix.EWOULDBLOCK) {
+				_ = transition.Close()
 				t.Fatalf("paired dispatch exposed transition EX: %v", err)
+			}
+			sharedErr := unix.Flock(int(transition.Fd()), unix.LOCK_SH|unix.LOCK_NB)
+			if err := errors.Join(sharedErr, transition.Close()); err != nil {
+				t.Fatalf("paired dispatch transition SH probe: %v", err)
 			}
 			runtime, err := session.LockRuntimeExclusive(root, os.Getenv("MANAGED_PRIMARY_SLUG"))
 			if runtime != nil {
