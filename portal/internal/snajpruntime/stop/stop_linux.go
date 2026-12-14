@@ -23,6 +23,11 @@ var (
 
 const operationTimeout = 15 * time.Second
 
+// SelectedOperationTimeout bounds an explicitly selected Stop, including
+// recovery of that same operation. The caller may already have an earlier
+// ingress deadline that remains in force.
+const SelectedOperationTimeout = 30 * time.Second
+
 // Lease is bound to the exact admitted owner on one mutation connection.
 type Lease interface {
 	PauseActiveGoals(context.Context, sessionview.GoalPauseRequest) (sessionview.GoalPauseReceipt, error)
@@ -111,7 +116,11 @@ func (c Coordinator) run(ctx context.Context, target Target, operationID string,
 		c.LookupPause == nil || c.LookupCancel == nil || c.VerifyChain == nil || c.ReadTerminal == nil {
 		return Outcome{}, ErrConflict
 	}
-	ctx, cancel := context.WithTimeout(ctx, operationTimeout)
+	timeout := operationTimeout
+	if selection != nil || exactReplay {
+		timeout = SelectedOperationTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	ref := target.Execution.Conversation
 	lockScope := ref

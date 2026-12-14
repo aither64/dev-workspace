@@ -63,12 +63,17 @@ func (s *Server) resolveSnajpagentWebStop(ctx context.Context, slug string) (tar
 	if grant == nil || grant.audience.receipt != scope || transport == nil {
 		return target, sessionlaunch.ErrHeld
 	}
-	ctx, cancel := context.WithTimeout(ctx, snajpagentStopTimeout)
+	selector, _ := ctx.Value(snajpagentStopSelectorKey{}).(string)
+	timeout := snajpagentStopTimeout
+	if selector != "" {
+		timeout = stop.SelectedOperationTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	actionCtx, actionCancel := context.WithCancel(grant.ctx)
 	recoveryCtx, recoveryCancel := context.WithCancel(grant.ctx)
 	stopServer := context.AfterFunc(s.operationContext, cancel)
 	stopGrant := context.AfterFunc(grant.ctx, cancel)
-	op := &snajpagentWebStop{server: s, runtime: runtime, grant: grant, transport: transport, ctx: ctx, cancel: cancel,
+	op := &snajpagentWebStop{server: s, runtime: runtime, grant: grant, transport: transport, selector: selector, ctx: ctx, cancel: cancel,
 		actionCtx: actionCtx, actionCancel: actionCancel, recoveryCtx: recoveryCtx, recoveryCancel: recoveryCancel}
 	var unlockTransition, unlockDestination func()
 	op.release = func() {
@@ -144,7 +149,6 @@ func (s *Server) resolveSnajpagentWebStop(ctx context.Context, slug string) (tar
 		Directory: op.lead.custody.Spec.Worker.WorkingDirectory, Generation: grant.audience.handle.Generation}
 	op.target = stop.Target{Execution: grant.audience.handle, OriginalRoot: op.lead.custody.Owner.SessionID,
 		BindingRevision: op.lead.originalBinding.Revision, Owner: op.lead.custody.Owner}
-	op.selector, _ = ctx.Value(snajpagentStopSelectorKey{}).(string)
 	store := stop.Store{Root: scope.UserStateRoot}
 	intent, loadErr := store.ReadCurrent(op.target)
 	switch {

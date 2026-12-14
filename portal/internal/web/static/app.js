@@ -2920,7 +2920,7 @@
       button.textContent = "Stopping…";
       show("Stopping…");
       try {
-        const result = await client.interrupt(selection, AbortSignal.any([request.signal, AbortSignal.timeout(20000)]));
+        const result = await client.interrupt(selection, AbortSignal.any([request.signal, AbortSignal.timeout(35000)]));
         if (stopping !== request || !currentScope()) return;
         show(stopOutcomeMessage(result));
         frontier = "";

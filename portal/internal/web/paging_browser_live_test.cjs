@@ -282,8 +282,16 @@ async function checkPostSendStop(page, baseURL, slug, order) {
   const activity = {currentState: "working", currentTurnId: turn};
   const stopOffer = {json: activity, headers: {"X-Workspace-Stop-Frontier": stopFrontier}};
   const withdrawOffer = order === "failed-activity" || order === "missing-offer";
-  await page.addInitScript(({trackBody, holdOffer}) => {
+  await page.addInitScript(({trackBody, holdOffer, trackStopTimeout}) => {
     const fetch = window.fetch;
+    if (trackStopTimeout) {
+      const timeout = AbortSignal.timeout;
+      window.fixtureTimeouts = [];
+      AbortSignal.timeout = milliseconds => {
+        window.fixtureTimeouts.push(milliseconds);
+        return timeout(milliseconds);
+      };
+    }
     const bodyGate = holdOffer && Promise.withResolvers();
     if (bodyGate) window.releaseActivityBody = bodyGate.resolve;
     window.fetch = async (input, options) => {
@@ -312,7 +320,8 @@ async function checkPostSendStop(page, baseURL, slug, order) {
       }
       return response;
     };
-  }, {trackBody: delayed || order === "scope-change-pending", holdOffer: order === "scope-change-pending"});
+  }, {trackBody: delayed || order === "scope-change-pending", holdOffer: order === "scope-change-pending",
+    trackStopTimeout: order === "click"});
   await page.route(`**/codex/conversations/${slug}/thread/page`, async route => {
     if (!sends.length) return route.fulfill({json: readOnly, headers: {"X-Workspace-Send-Frontier": sendFrontier}});
     if (++historyReads > 1) return route.fulfill(withdrawOffer ? {json: readOnly} : {status: 404});
@@ -445,9 +454,13 @@ async function checkPostSendStop(page, baseURL, slug, order) {
     await expect(send).toBeDisabled();
     await expect(queueNext).toBeDisabled();
   }
+  const priorTimeouts = order === "click" ? await page.evaluate(() => window.fixtureTimeouts.length) : 0;
   await stop.click();
   await expect(page.locator("#message-stop-status")).toHaveText("Stop confirmed.");
   await expect(stop).toBeDisabled();
+  if (order === "click") {
+    assert((await page.evaluate(prior => window.fixtureTimeouts.slice(prior), priorTimeouts)).includes(35000));
+  }
   const frontier = order === "superseded" ? "d".repeat(32) : stopFrontier;
   assert.deepEqual(stops, [{method: "POST", body: {}, scope, frontier}]);
   if (delayed || order === "superseded") {

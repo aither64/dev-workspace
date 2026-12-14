@@ -70,7 +70,7 @@ func TestSnajpagentStopLocalRecheckUsesEarlierDeadline(t *testing.T) {
 }
 
 func TestProtectedStopBorrowedCustodyRechecksAdmission(t *testing.T) {
-	for _, mode := range []string{"current", "changed origin", "authority withdrawn", "canceled", "recovery denied"} {
+	for _, mode := range []string{"current", "earlier deadline", "changed origin", "authority withdrawn", "canceled", "recovery denied"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newProtectedDirectHTTPFixture(t, true)
 			f.reopenPaired(t, GatewayTurnsWrite)
@@ -86,6 +86,12 @@ func TestProtectedStopBorrowedCustodyRechecksAdmission(t *testing.T) {
 			transport := newSnajpagentHistoryTransport(&protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()})
 			ctx = context.WithValue(ctx, snajpagentHistoryWriteKey{}, transport)
 			ctx = context.WithValue(ctx, snajpagentStopSelectorKey{}, strings.Repeat("a", 32))
+			if mode == "earlier deadline" {
+				earlier, cancel := context.WithTimeout(ctx, 15*time.Second)
+				defer cancel()
+				ctx = earlier
+			}
+			start := time.Now()
 			resolved, err := s.resolveSnajpagentWebStop(ctx, scope.Slug)
 			if err != nil {
 				t.Fatal(err)
@@ -99,6 +105,14 @@ func TestProtectedStopBorrowedCustodyRechecksAdmission(t *testing.T) {
 			}
 			defer resolved.MutationLock.Unlock()
 			op := resolved.Operations.Stop.(*snajpagentWebStop)
+			deadline, _ := op.ctx.Deadline()
+			if earlier, ok := ctx.Deadline(); mode == "earlier deadline" && ok {
+				if !deadline.Equal(earlier) {
+					t.Fatalf("resolver deadline = %v, want ingress deadline %v", deadline, earlier)
+				}
+			} else if deadline.Before(start.Add(30*time.Second)) || deadline.After(time.Now().Add(30*time.Second)) {
+				t.Fatalf("resolver deadline = %v from start, want 30s", deadline.Sub(start))
+			}
 			readCtx, cancel := context.WithCancel(op.ctx)
 			defer cancel()
 			leaves, recoveryChecks := 0, 0
@@ -129,7 +143,7 @@ func TestProtectedStopBorrowedCustodyRechecksAdmission(t *testing.T) {
 				}
 			}
 			current, err := call.openLead(readCtx)
-			if mode == "current" {
+			if mode == "current" || mode == "earlier deadline" {
 				if err != nil || current.Owner != op.target.Owner || leaves != 3 {
 					t.Fatalf("borrowed open = %v, leaf admissions %d, want 3", err, leaves)
 				}

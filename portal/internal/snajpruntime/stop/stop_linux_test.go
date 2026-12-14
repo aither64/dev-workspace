@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
@@ -14,6 +15,51 @@ import (
 )
 
 const turn = "1234567890abcdef1234567890abcdef"
+
+func TestStopOperationDeadlines(t *testing.T) {
+	operation := strings.Repeat("a", 32)
+	selection := Selected{OperationID: operation, Authorize: func(context.Context, *Intent, sessionview.State) error {
+		t.Fatal("Stop continued after the lock refused")
+		return ErrHeld
+	}}
+	for _, test := range []struct {
+		name string
+		want time.Duration
+		run  func(Coordinator, context.Context, Target) (Outcome, error)
+	}{
+		{"stop", 15 * time.Second, Coordinator.Stop},
+		{"reconcile", 15 * time.Second, func(c Coordinator, ctx context.Context, target Target) (Outcome, error) {
+			return c.Reconcile(ctx, target, operation)
+		}},
+		{"selected", 30 * time.Second, func(c Coordinator, ctx context.Context, target Target) (Outcome, error) {
+			return c.StartSelected(ctx, target, selection)
+		}},
+		{"selected recovery", 30 * time.Second, func(c Coordinator, ctx context.Context, target Target) (Outcome, error) {
+			return c.ReconcileSelected(ctx, target, operation, true)
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newFixture(t, turn, 0)
+			var observed, checkedAt time.Time
+			f.coordinator.Lock = func(ctx context.Context, _ agentbackend.ConversationRef) (func(), error) {
+				checkedAt = time.Now()
+				observed, _ = ctx.Deadline()
+				return nil, ErrHeld
+			}
+			start := time.Now()
+			if _, err := test.run(f.coordinator, t.Context(), f.target); !errors.Is(err, ErrHeld) ||
+				observed.Before(start.Add(test.want)) || observed.After(checkedAt.Add(test.want)) {
+				t.Fatalf("lock deadline = %v from start, want %v, error %v", observed.Sub(start), test.want, err)
+			}
+			earlier, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			deadline, _ := earlier.Deadline()
+			if _, err := test.run(f.coordinator, earlier, f.target); !errors.Is(err, ErrHeld) || !observed.Equal(deadline) {
+				t.Fatalf("lock deadline = %v, want caller deadline %v, error %v", observed, deadline, err)
+			}
+		})
+	}
+}
 
 func fixtureTarget(t *testing.T) Target {
 	owner := ownerlaunch.Owner{SessionID: strings.Repeat("a", 32), InstanceID: strings.Repeat("b", 32),
