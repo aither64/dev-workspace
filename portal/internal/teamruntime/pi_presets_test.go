@@ -44,3 +44,14 @@ func TestPiPresetProjectionOnlyChangesNewModelChoices(t *testing.T) {
 		t.Fatal("projection lost configured observer effort or source identity", custom, err)
 	}
 }
+
+func TestPiPresetPreservesCatalogAstraVersion(t *testing.T) {
+	for _, model := range []string{"gpt-6.2-astra", "gpt-6.3-astra"} {
+		base := Preset{CatalogDigest: strings.Repeat("a", 64), TeamDigest: strings.Repeat("b", 64),
+			LeadModel: "gpt-6.2-sol", Members: []MemberSpec{{Role: "reviewer", Model: model, Effort: "xhigh"}}}
+		projected, err := ProjectPiPreset(base)
+		if err != nil || !reflect.DeepEqual(projected.Members, base.Members) {
+			t.Fatalf("projecting %s: %#v, %v", model, projected, err)
+		}
+	}
+}

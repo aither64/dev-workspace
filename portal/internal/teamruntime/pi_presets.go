@@ -18,6 +18,10 @@ func ProjectPiPreset(base Preset) (Preset, error) {
 	projected.Roles = append([]string{}, base.Roles...)
 	projected.Members = append([]MemberSpec{}, base.Members...)
 	model := func(value string) string {
+		// Retained catalogs must reproduce their original 6.2 projection.
+		if value == "gpt-6.3-astra" {
+			return value
+		}
 		if strings.Contains(value, "astra") {
 			return "gpt-6.2-astra"
 		}

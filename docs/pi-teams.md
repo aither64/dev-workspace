@@ -28,7 +28,9 @@ selected reader's defaults do not replace historical permissions. Missing or
 conflicting provenance refuses admission; runtime binding, native verification
 and delivery checks still apply.
 
-New Pi presets map Astra roles to `gpt-6.2-astra` and Sol roles to `gpt-6.2-sol`.
+Pi presets keep `gpt-6.3-astra` when the catalog selects it. Older Astra
+selections still map to `gpt-6.2-astra` so their saved team digests remain
+valid. Sol roles use `gpt-6.2-sol`.
 They preserve each role’s reasoning effort and remaining settings, including
 observers. The projection retains the original catalog provenance and freezes its
 own team digest. Saved rosters and Codex presets remain unchanged. The team table
