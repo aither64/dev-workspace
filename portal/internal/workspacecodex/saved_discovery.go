@@ -18,6 +18,27 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// The shared reader covers the saved-file part only. Require the exact
+// same indexed, loaded and submission evidence inside its two samples.
+func (c *Client) CheckThreadlessScope(ctx context.Context, cwd string, shared bool) error {
+	if !shared {
+		return RequireThreadlessConversations(ctx, c, cwd)
+	}
+	return c.withSavedScope(ctx, cwd, func() error {
+		return RequireThreadlessConversations(ctx, indexedObservation{c}, cwd)
+	})
+}
+
+type indexedObservation struct{ *Client }
+
+func (c indexedObservation) RequireSavedConversationAbsence(ctx context.Context, cwd string) error {
+	projects, err := c.checkSavedIndex(ctx, cwd)
+	if err != nil {
+		return err
+	}
+	return c.recheckProjects(ctx, projects)
+}
+
 // Selected 0.160's bare state-only list can turn an unavailable DB into empty.
 // Explicit project selectors and project/list propagate those errors instead.
 // Saved headers independently account for imports that have never been indexed.
@@ -33,13 +54,20 @@ func (c *Client) RequireSavedConversationAbsence(ctx context.Context, cwd string
 	if err != nil {
 		return err
 	}
+	if err := c.recheckProjects(ctx, projects); err != nil {
+		return err
+	}
+	return files.recheck(ctx, c)
+}
+
+func (c *Client) recheckProjects(ctx context.Context, projects []string) error {
 	recheck, cancel := context.WithTimeout(ctx, time.Minute)
 	again, err := c.absenceProjects(recheck)
 	cancel()
 	if err != nil || !slices.Equal(projects, again) {
 		return observationFailure("absence_unavailable", "Native projects changed during conversation absence proof.")
 	}
-	return files.recheck(ctx, c)
+	return nil
 }
 
 // Bound native calls separately from the local rollout scan. The caller
@@ -120,9 +148,10 @@ func (c *Client) absenceProjects(ctx context.Context) ([]string, error) {
 }
 
 type savedScopeFile struct {
-	info       os.FileInfo
-	prefixHash [sha256.Size]byte
-	metadata   *codex.ThreadMetadata // exact public fallback, only when the header cannot prove scope
+	cwd, fallbackID string
+	info            os.FileInfo
+	prefixHash      [sha256.Size]byte
+	metadata        *codex.ThreadMetadata // exact public fallback, only when the header cannot prove scope
 }
 type savedScopeDirectory struct {
 	info  os.FileInfo
@@ -199,54 +228,21 @@ func (c *Client) savedConversationScopes(ctx context.Context, cwd string) (*save
 				proof.directories[path] = savedScopeDirectory{info: info, names: names}
 				return nil
 			}
-			if !info.Mode().IsRegular() {
-				return errors.New("saved rollout is not a regular file")
+			file, err := classifySavedFile(path, info)
+			if err != nil {
+				return err
 			}
-			match := archiveRolloutPattern.FindStringSubmatch(strings.TrimSuffix(filepath.Base(path), ".zst"))
-			if len(match) != 2 {
-				return errors.New("saved rollout filename has no exact thread identity")
-			}
-			file := savedScopeFile{info: info}
-			if strings.HasSuffix(path, ".zst") {
-				plain := strings.TrimSuffix(path, ".zst")
-				if sibling, err := os.Lstat(plain); err == nil {
-					if !sibling.Mode().IsRegular() || !ownedSavedInfo(sibling) {
-						return errors.New("plain rollout sibling is invalid")
-					}
-					proof.files[path] = file
-					return nil // native plain-first convention; WalkDir also proves that sibling
-				} else if !errors.Is(err, os.ErrNotExist) {
-					return err
-				}
-			} else {
-				prefix, err := savedPrefix(path, info)
+			if file.fallbackID != "" {
+				metadata, err := proof.resolveSavedFile(ctx, c, path, file.fallbackID)
 				if err != nil {
 					return err
 				}
-				file.prefixHash = sha256.Sum256(prefix)
-				if len(prefix) > archiveHeaderLimit {
-					return errors.New("saved first metadata record exceeds its bound")
-				}
-				header, err := decodeArchiveHeader(prefix)
-				if err == nil && header.ID != match[1] {
-					return errors.New("saved header contradicts its filename identity")
-				}
-				if err == nil && header.Cwd != nil && canonicalObservationCWD(*header.Cwd) {
-					if *header.Cwd == cwd {
-						return observationFailure("conversation_residue", "A saved conversation uses the session directory.")
-					}
-					proof.files[path] = file
-					return nil
-				}
+				file.metadata = &metadata
+				file.cwd = metadata.Cwd
 			}
-			metadata, err := proof.savedMetadata(ctx, c, match[1])
-			if err != nil || metadata.ID != match[1] || !canonicalObservationCWD(metadata.Cwd) || metadata.Path == nil || !sameSavedSpelling(path, *metadata.Path) {
-				return errors.New("saved conversation scope cannot be positively verified")
+			if file.cwd == cwd {
+				return savedConflict()
 			}
-			if metadata.Cwd == cwd {
-				return observationFailure("conversation_residue", "A saved conversation uses the session directory.")
-			}
-			file.metadata = &metadata
 			proof.files[path] = file
 			return nil
 		})
@@ -262,6 +258,60 @@ func (c *Client) savedConversationScopes(ctx context.Context, cwd string) (*save
 		}
 	}
 	return proof, nil
+}
+
+func savedConflict() error {
+	return observationFailure("conversation_residue", "A saved conversation uses the session directory.")
+}
+
+func (proof *savedScopes) resolveSavedFile(ctx context.Context, c *Client, path, id string) (codex.ThreadMetadata, error) {
+	metadata, err := proof.savedMetadata(ctx, c, id)
+	if err != nil || metadata.ID != id || !canonicalObservationCWD(metadata.Cwd) || metadata.Path == nil || !sameSavedSpelling(path, *metadata.Path) {
+		return codex.ThreadMetadata{}, errors.New("saved conversation scope cannot be positively verified")
+	}
+	return metadata, nil
+}
+
+// Both the one-shot scanner and the change reader use the same strict
+// classification. Never cache an identity obtained through native fallback.
+func classifySavedFile(path string, info os.FileInfo) (savedScopeFile, error) {
+	file := savedScopeFile{info: info}
+	if !ownedSavedInfo(info) || !info.Mode().IsRegular() {
+		return file, errors.New("saved rollout is not a regular owned file")
+	}
+	match := archiveRolloutPattern.FindStringSubmatch(strings.TrimSuffix(filepath.Base(path), ".zst"))
+	if len(match) != 2 {
+		return file, errors.New("saved rollout filename has no exact thread identity")
+	}
+	if strings.HasSuffix(path, ".zst") {
+		if sibling, err := os.Lstat(strings.TrimSuffix(path, ".zst")); err == nil {
+			if !sibling.Mode().IsRegular() || !ownedSavedInfo(sibling) {
+				return file, errors.New("plain rollout sibling is invalid")
+			}
+			return file, nil // native plain-first convention
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return file, err
+		}
+	} else {
+		prefix, err := savedPrefix(path, info)
+		if err != nil {
+			return file, err
+		}
+		file.prefixHash = sha256.Sum256(prefix)
+		if len(prefix) > archiveHeaderLimit {
+			return file, errors.New("saved first metadata record exceeds its bound")
+		}
+		header, err := decodeArchiveHeader(prefix)
+		if err == nil && header.ID != match[1] {
+			return file, errors.New("saved header contradicts its filename identity")
+		}
+		if err == nil && header.Cwd != nil && canonicalObservationCWD(*header.Cwd) {
+			file.cwd = *header.Cwd
+			return file, nil
+		}
+	}
+	file.fallbackID = match[1]
+	return file, nil
 }
 
 func sameSavedSpelling(path, metadataPath string) bool {

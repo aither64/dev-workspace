@@ -770,6 +770,19 @@ func run(args []string) error {
 		return routeWorkspaces(args[1:])
 	case "session":
 		return sessionCommand(args[1:])
+	case "saved-scope":
+		flags := flag.NewFlagSet("saved-scope", flag.ContinueOnError)
+		root := flags.String("workspace", "", "registered workspace")
+		socket := flags.String("socket", "", "registered native socket")
+		if err := flags.Parse(args[1:]); err != nil {
+			return err
+		}
+		if flags.NArg() != 0 || !canonicalAbsolutePath(*root) || !canonicalAbsolutePath(*socket) || !canonicalAbsolutePath(os.Getenv("DEV_WORKSPACE_CODEX_HOME")) {
+			return errors.New("saved-scope requires selected runtime coordinates")
+		}
+		reader := newTransitionClient(*socket, *root)
+		defer reader.Close()
+		return reader.ServeSavedIndex()
 	case "recovery":
 		return recoveryCommand(args[1:])
 	case "thread":
