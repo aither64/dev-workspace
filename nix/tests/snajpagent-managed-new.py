@@ -275,8 +275,8 @@ def combined_fixture(root, mode, port, proof, resume_id=None):
             for endpoint in (local, child):
                 endpoint.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
             extra[5] = child
-        if mode == "--session-resume":
-            base = root / "page"
+        if mode in ("--session-resume", "--session-fork-resume"):
+            base = root / ("fork" if mode == "--session-fork-resume" else "page")
             work, dotdir, auth = (base / name for name in ("work", "state", "auth"))
             config = base / "config.ini"
             args = ["--internal-managed-new-v1", "--dotdir", str(dotdir), "--config", str(config),
@@ -293,6 +293,8 @@ def combined_fixture(root, mode, port, proof, resume_id=None):
             args[10] = hashlib.sha256(config.read_bytes()).hexdigest()
         if mode in ("--session-lead", "--session-resume"):
             args += ["--allow-primary-selection", "--goal-policy-v1"]
+        elif mode == "--session-fork-resume":
+            args += ["--goal-policy-v1"]
         elif mode == "--session-fork":
             args[11] = "--fork-sha256"
             seed = (root / "fork.json").read_bytes()

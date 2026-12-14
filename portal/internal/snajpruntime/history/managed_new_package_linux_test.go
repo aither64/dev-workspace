@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
@@ -655,10 +656,13 @@ func TestManagedSessionPackage(t *testing.T) {
 	const memberInstruction = "[snajpagent host continuation — not a new user message]\n" +
 		"Use host_record_fixture for a report."
 	const leadText = packageQuestion + "\n" + privateLiteral
+	const forkUser = "fixture seed question"
+	const forkAnswer = "fixture seed answer"
+	const forkText = "fork follow-up " + packageActiveKey + " then " + packageSpareKey
 	rounds := []struct {
 		prompt    string
 		hostTools int
-	}{{leadText, 0}, {packageQuestion, 0}, {memberText, 1}}
+	}{{leadText, 0}, {packageQuestion, 0}, {memberText, 1}, {forkText, 0}}
 	var calls atomic.Int32
 	gateway := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		call := calls.Add(1)
@@ -682,9 +686,16 @@ func TestManagedSessionPackage(t *testing.T) {
 		}
 		expected := rounds[call-1]
 		inputs, instructions, tools := 0, 0, 0
+		var forkInputs []string
 		for _, input := range request.Input {
 			var content string
-			if input.Role != "user" || json.Unmarshal(input.Content, &content) != nil {
+			if json.Unmarshal(input.Content, &content) != nil {
+				continue
+			}
+			if expected.prompt == forkText && (content == forkUser || content == forkAnswer || content == forkText) {
+				forkInputs = append(forkInputs, input.Role+":"+content)
+			}
+			if input.Role != "user" {
 				continue
 			}
 			switch content {
@@ -699,7 +710,9 @@ func TestManagedSessionPackage(t *testing.T) {
 				tools++
 			}
 		}
-		if inputs != 1 || tools != expected.hostTools || instructions != expected.hostTools {
+		forkOrder := []string{"user:" + forkUser, "assistant:" + forkAnswer, "user:" + forkText}
+		if inputs != 1 || tools != expected.hostTools || instructions != expected.hostTools ||
+			(expected.prompt == forkText && !reflect.DeepEqual(forkInputs, forkOrder)) {
 			t.Errorf("fixture request %d has %d matching inputs, %d host instructions and %d host tools",
 				call, inputs, instructions, tools)
 			http.Error(w, "invalid fixture input", http.StatusBadRequest)
@@ -730,7 +743,7 @@ func TestManagedSessionPackage(t *testing.T) {
 	defer stopLead()
 	leadDotdir := filepath.Join(root, "page", "state")
 	leadDir := filepath.Join(leadDotdir, "sessions", lead.SessionID)
-	observer, identity := packageSessionPeer(t, ctx, leadDir, lead, true)
+	observer, _ := packageSessionPeer(t, ctx, leadDir, lead, true)
 	defer observer.Close()
 	writer, _ := packageSessionPeer(t, ctx, leadDir, lead, true)
 	defer writer.Close()
@@ -754,10 +767,12 @@ func TestManagedSessionPackage(t *testing.T) {
 		t.Fatal("protected v4 page did not prove the complete masked private-input turn")
 	}
 
-	packageSealForResume(t, ctx, writer, controller, identity, leadDir, initial, bound, false)
+	packageSealForResume(t, ctx, writer, controller, lead, binary, leadDotdir, initial.Sequence, initial.RequestID, bound, false)
 	writer.Close()
 	observer.Close()
 	stopLead()
+	parentJournal := filepath.Join(leadDir, "journal.bin")
+	parent := packageJournalDigest(t, parentJournal)
 
 	// Resume of a selectable owner requires a clean protected prefix.
 	cleanRoot := filepath.Join(root, "clean")
@@ -766,8 +781,9 @@ func TestManagedSessionPackage(t *testing.T) {
 	}
 	clean, stopClean := startPackageProbeOwner(t, ctx, cleanRoot, binary, python, script, "--session-lead", port, commitment(packageQuestion, ""))
 	defer stopClean()
-	cleanDir := filepath.Join(cleanRoot, "page", "state", "sessions", clean.SessionID)
-	cleanWriter, cleanID := packageSessionPeer(t, ctx, cleanDir, clean, true)
+	cleanDotdir := filepath.Join(cleanRoot, "page", "state")
+	cleanDir := filepath.Join(cleanDotdir, "sessions", clean.SessionID)
+	cleanWriter, _ := packageSessionPeer(t, ctx, cleanDir, clean, true)
 	defer cleanWriter.Close()
 	cleanController, err := cleanWriter.AcquireController(ctx)
 	if err != nil {
@@ -776,7 +792,8 @@ func TestManagedSessionPackage(t *testing.T) {
 	cleanInput, err := cleanWriter.Submit(ctx, cleanController, packageInitialID, packageQuestion)
 	cleanInput = packageInputReceipt(t, ctx, cleanWriter, cleanInput, err)
 	cleanBound := packageCompleted(t, ctx, cleanWriter, cleanInput.Sequence)
-	cut := packageSealForResume(t, ctx, cleanWriter, cleanController, cleanID, cleanDir, cleanInput, cleanBound, true)
+	cut, _ := packageSealForResume(t, ctx, cleanWriter, cleanController, clean, binary, cleanDotdir,
+		cleanInput.Sequence, cleanInput.RequestID, cleanBound, true)
 	cleanWriter.Close()
 	stopClean()
 
@@ -805,7 +822,7 @@ func TestManagedSessionPackage(t *testing.T) {
 	}
 	seed := ownerlaunch.ForkSeed{Child: "ab200000000000000000000000000003", Source: lead.SessionID,
 		Watermark: ownerlaunch.ForkWatermark{Sequence: bound.Sequence, End: bound.End, SHA256: bound.SHA256},
-		Operation: "ab200000000000000000000000000004", User: "fixture seed question", Assistant: "fixture seed answer",
+		Operation: "ab200000000000000000000000000004", User: forkUser, Assistant: forkAnswer,
 		GoalSetRevision: 1, Goals: goals}
 	seedBytes, err := json.Marshal(struct {
 		Version int `json:"version"`
@@ -823,22 +840,27 @@ func TestManagedSessionPackage(t *testing.T) {
 	}
 	fork, stopFork := startPackageProbeOwner(t, ctx, root, binary, python, script, "--session-fork", port, seedDigest)
 	defer stopFork()
-	forkView, forkIdentity := packageSessionPeer(t, ctx, filepath.Join(root, "fork", "state", "sessions", fork.SessionID), fork, false)
+	forkDotdir := filepath.Join(root, "fork", "state")
+	forkDir := filepath.Join(forkDotdir, "sessions", fork.SessionID)
+	forkView, forkIdentity := packageSessionPeer(t, ctx, forkDir, fork, false)
 	defer forkView.Close()
 	forkState, err := forkView.NextState(ctx)
 	if err != nil || fork.SessionID != seed.Child || forkState.GoalPolicy != (sessionview.ManagedGoalPolicy{Phase: sessionview.GoalPolicyHeld}) ||
 		forkState.Active || forkState.ActiveGoals.ActiveGoalCount != 0 || calls.Load() != 2 {
 		t.Fatalf("Fork did not start held on its exact new identity: %v", err)
 	}
-	directory, err := forkView.ReadGoalAccountingPage(ctx, sessionview.GoalReadScope{Owner: forkIdentity,
-		GoalSetRevision: forkState.ActiveGoals.GoalSetRevision, Policy: forkState.GoalPolicy}, nil)
+	forkGoalScope := sessionview.GoalReadScope{Owner: forkIdentity,
+		GoalSetRevision: forkState.ActiveGoals.GoalSetRevision, Policy: forkState.GoalPolicy}
+	directory, err := forkView.ReadGoalAccountingPage(ctx, forkGoalScope, nil)
 	if err != nil || len(directory.Goals) != 1 || directory.Next != nil || directory.Goals[0].Status != sessionview.GoalPaused ||
 		directory.Goals[0].Turns != 0 || directory.Goals[0].Accounting == nil || directory.Goals[0].Accounting.TokenBudget == nil ||
 		*directory.Goals[0].Accounting.TokenBudget != 250 {
 		t.Fatalf("held Fork did not publish its paused inherited budget: %v", err)
 	}
-	stopFork()
-
+	wording, err := forkView.ReadGoalField(ctx, forkGoalScope, directory.Goals[0].ID, sessionview.GoalObjective)
+	if err != nil || wording == nil || *wording != "Synthetic retained goal" {
+		t.Fatalf("fresh Fork did not publish the copied goal objective: %v", err)
+	}
 	member, stopMember := startPackageProbeOwner(t, ctx, root, binary, python, script, "--session-member", port, commitment(memberText, ""))
 	defer stopMember()
 	memberDir := filepath.Join(root, "member", "state", "sessions", member.SessionID)
@@ -856,6 +878,93 @@ func TestManagedSessionPackage(t *testing.T) {
 		t.Fatal("member tool and inert IRC did not retain independent startup modes")
 	}
 	stopMember()
+
+	if !t.Run("fork-lifecycle", func(t *testing.T) {
+		origin := ForkPageOrigin{Source: seed.Source, Operation: seed.Operation, SeedSHA256: seedDigest,
+			Watermark: Watermark(seed.Watermark), SnapshotSHA256: ForkSnapshotSHA256(seed.User, seed.Assistant)}
+		childJournal := filepath.Join(forkDir, "journal.bin")
+		untouched := packageJournalDigest(t, childJournal)
+		controller, err := forkView.AcquireController(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cut, original := packageSealForResume(t, ctx, forkView, controller, fork, binary, forkDotdir, 2, seed.Operation, forkState, true)
+		forkView.Close()
+		stopFork()
+		inherited := packageStoppedForkPage(t, ctx, pool, original, origin, nil)
+		if len(inherited) != 2 || inherited[0].Kind != "userMessage" || inherited[0].Text != seed.User ||
+			inherited[1].Kind != "agentMessage" || inherited[1].Text != seed.Assistant ||
+			inherited[0].TurnID == "" || inherited[0].TurnID != inherited[1].TurnID {
+			t.Fatal("seed-only cold page did not preserve the inherited exchange")
+		}
+
+		next, stopNext := startPackageProbeOwner(t, ctx, root, binary, python, script, "--session-fork-resume", port, cut, fork.SessionID)
+		defer stopNext()
+		client, identity := packageSessionPeer(t, ctx, forkDir, next, false)
+		defer client.Close()
+		state, err := client.NextState(ctx)
+		if err != nil || next.SessionID != fork.SessionID || next.InstanceID == fork.InstanceID {
+			t.Fatalf("Fork replacement did not publish its new writer identity: %v", err)
+		}
+		wantGoals := forkState.ActiveGoals
+		wantGoals.Owner = identity
+		if state.Active || state.GoalPolicy != forkState.GoalPolicy || state.ActiveGoals != wantGoals {
+			t.Fatal("Fork replacement did not stay idle with its goal policy held")
+		}
+		if (Watermark{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}) != snapshotWatermark(original.JournalSnapshot) ||
+			calls.Load() != 3 || packageJournalDigest(t, childJournal) != untouched {
+			t.Fatal("Fork replacement changed its seed-only cut, journal or provider request count")
+		}
+		goalScope := sessionview.GoalReadScope{Owner: identity, GoalSetRevision: state.ActiveGoals.GoalSetRevision, Policy: state.GoalPolicy}
+		copied, err := client.ReadGoalAccountingPage(ctx, goalScope, nil)
+		if err != nil || !reflect.DeepEqual(copied, directory) {
+			t.Fatalf("Fork replacement changed its paused goal or accounting: %v", err)
+		}
+		restoredWording, err := client.ReadGoalField(ctx, goalScope, copied.Goals[0].ID, sessionview.GoalObjective)
+		if err != nil || restoredWording == nil || *restoredWording != *wording {
+			t.Fatalf("Fork replacement did not preserve the protected goal objective: %v", err)
+		}
+		controller, err = client.AcquireController(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		activatePackageForkPolicy(t, ctx, client, controller, goalScope, original.JournalSnapshot)
+		request, err := sessionview.NewDirectRequest(identity, "ab200000000000000000000000000006", controller.Generation,
+			sessionview.DirectWatermark{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}, forkText)
+		if err != nil {
+			t.Fatal(err)
+		}
+		receipt, err := client.SubmitDirect(ctx, controller, request, forkText)
+		if err == nil && receipt.Status == sessionview.Pending {
+			receipt, err = client.AwaitDirectReceipt(ctx, request)
+		}
+		if err != nil || receipt.Status != sessionview.Committed || !receipt.ScopedFor(request) {
+			t.Fatalf("Fork follow-up did not commit at the unchanged held boundary: %v", err)
+		}
+		done := packageCompleted(t, ctx, client, receipt.Sequence)
+		if done.ActiveGoals != state.ActiveGoals || calls.Load() != 4 {
+			t.Fatal("explicit Fork follow-up changed the goal set or provider request count")
+		}
+		_, resealed := packageSealForResume(t, ctx, client, controller, next, binary, forkDotdir, 2, seed.Operation, done, true)
+		client.Close()
+		stopNext()
+		continuity, err := NewProtectedContinuity([]ownerlaunch.StoppedJournalSnapshot{original})
+		if err != nil {
+			t.Fatal(err)
+		}
+		current := packageJournalDigest(t, childJournal)
+		entries := packageStoppedForkPage(t, ctx, pool, resealed, origin, continuity)
+		if len(entries) != 4 || !reflect.DeepEqual(entries[:2], inherited) ||
+			entries[2].ItemID != fmt.Sprintf("event/%d/input_received", receipt.Sequence) ||
+			entries[2].Kind != "userMessage" || entries[2].Text != "fork follow-up"+packageMaskedPair ||
+			entries[3].Kind != "agentMessage" || entries[3].Text != "answer"+packageMaskedPair ||
+			entries[2].TurnID == "" || entries[2].TurnID == inherited[0].TurnID || entries[2].TurnID != entries[3].TurnID ||
+			packageJournalDigest(t, childJournal) != current || packageJournalDigest(t, parentJournal) != parent {
+			t.Fatal("Fork reseal did not preserve the seed, masked child turn and both journals")
+		}
+	}) {
+		return
+	}
 	fmt.Println("managed session package proof passed")
 }
 
@@ -905,10 +1014,10 @@ func packageCompleted(t *testing.T, ctx context.Context, client *sessionview.Cli
 }
 
 func packageSealForResume(t *testing.T, ctx context.Context, client *sessionview.Client, controller sessionview.Controller,
-	id sessionview.Identity, directory string, input sessionview.Receipt, state sessionview.State, wantCovered bool,
-) string {
+	owner ownerlaunch.Owner, binary, dotdir string, originSeq uint64, originID string, state sessionview.State, wantCovered bool,
+) (string, ownerlaunch.StoppedJournalSnapshot) {
 	t.Helper()
-	request := sessionview.PrepareShutdownRequest{Owner: id, RequestID: "ab200000000000000000000000000002",
+	request := sessionview.PrepareShutdownRequest{Owner: client.Identity(), RequestID: "ab200000000000000000000000000002",
 		Generation: controller.Generation, Watermark: sessionview.DirectWatermark{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}}
 	result, err := client.PrepareShutdown(ctx, controller, request)
 	if err == nil && result.Status == sessionview.Pending {
@@ -916,23 +1025,30 @@ func packageSealForResume(t *testing.T, ctx context.Context, client *sessionview
 	}
 	if err != nil || result.Status != sessionview.Prepared || !result.ScopedFor(request) ||
 		result.Proof.DirectCovered != wantCovered ||
-		result.Proof.InitialSequence != input.Sequence || result.Proof.InitialRequestID != input.RequestID {
+		result.Proof.InitialSequence != originSeq || result.Proof.InitialRequestID != originID {
 		t.Fatalf("managed shutdown status %s, proof %+v, detail %q, want exact original admission with coverage %t: %v",
 			result.Status, result.Proof, result.Detail, wantCovered, err)
 	}
 	if !wantCovered {
-		return ""
+		return "", ownerlaunch.StoppedJournalSnapshot{}
 	}
+	directory := filepath.Join(dotdir, "sessions", owner.SessionID)
+	snapshot := ownerlaunch.StoppedJournalSnapshot{JournalSnapshot: ownerlaunch.JournalSnapshot{
+		Dotdir: dotdir, Executable: binary, Owner: owner, Sequence: state.Sequence, End: state.End, SHA256: state.SHA256,
+	}}
 	parts := make([]string, 0, 12)
-	for _, file := range []string{directory, filepath.Join(directory, "lock"), filepath.Join(directory, "journal.bin")} {
+	paths := []string{directory, filepath.Join(directory, "lock"), filepath.Join(directory, "journal.bin")}
+	ids := []*ownerlaunch.JournalFileID{&snapshot.Directory, &snapshot.Lock, &snapshot.Journal}
+	for i, file := range paths {
 		var stat unix.Stat_t
 		if err := unix.Lstat(file, &stat); err != nil {
 			t.Fatal(err)
 		}
+		*ids[i] = ownerlaunch.JournalFileID{Device: uint64(stat.Dev), Inode: stat.Ino}
 		parts = append(parts, strconv.FormatUint(uint64(stat.Dev), 10), strconv.FormatUint(stat.Ino, 10))
 	}
 	parts = append(parts, strconv.FormatUint(state.Sequence, 10), strconv.FormatUint(state.End, 10), state.SHA256,
-		strconv.FormatUint(input.Sequence, 10), input.RequestID)
+		strconv.FormatUint(originSeq, 10), originID)
 	if result.Proof.AuthRevision != "" {
 		parts = append(parts, result.Proof.AuthRevision)
 	}
@@ -940,5 +1056,75 @@ func packageSealForResume(t *testing.T, ctx context.Context, client *sessionview
 	if !ownerlaunch.ValidResumeCut(cut) {
 		t.Fatal("native seal did not identify a usable resume cut")
 	}
-	return cut
+	return cut, snapshot
+}
+
+func packageJournalDigest(t *testing.T, path string) [32]byte {
+	t.Helper()
+	journal, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sha256.Sum256(journal)
+}
+
+func packageStoppedForkPage(t *testing.T, ctx context.Context, pool *HelperPool, stopped ownerlaunch.StoppedJournalSnapshot,
+	origin ForkPageOrigin, continuity *ProtectedContinuity,
+) []backend.TranscriptEntry {
+	t.Helper()
+	id := backend.Identity{BackendID: "snajpagent", ScopeKey: "managed-package-fork",
+		ConversationID: stopped.Owner.SessionID, Generation: stopped.Owner.InstanceID,
+		Directory: filepath.Join(stopped.Dotdir, "sessions", stopped.Owner.SessionID)}
+	admission := StoppedProtectedAdmission{
+		Conversation: agentbackend.ConversationRef{Backend: "snajpagent", NativeID: id.ConversationID,
+			Session: agentbackend.SessionRef{Workspace: stopped.Dotdir, Slug: id.ScopeKey, Incarnation: strings.Repeat("a", 64)},
+			Member:  "lead", Incarnation: strings.Repeat("b", 64)},
+		Identity: id, Journal: stopped, PolicyRevision: "fork-package-probe", Fork: &origin, Turns: true, Continuity: continuity,
+	}
+	// The package fixture has exclusive custody and has joined the original
+	// PTY supervisor before entering the stopped read.
+	reader, err := pool.OpenStoppedProtectedReader(ctx, admission, [32]byte{1},
+		func(ctx context.Context, supplied StoppedProtectedAdmission) error {
+			if supplied != admission {
+				return ErrSourceLost
+			}
+			return ctx.Err()
+		})
+	if err != nil {
+		t.Fatalf("open stopped Fork history: %v", err)
+	}
+	defer reader.Close()
+	page, err := reader.ReadPage(ctx, id, "")
+	if err != nil || page.Transcript.ThreadID != id.ConversationID || page.HasOlder || page.OlderCursor != nil {
+		t.Fatalf("read exact stopped Fork history: %v", err)
+	}
+	if err := reader.Recheck(ctx); err != nil {
+		t.Fatalf("recheck stopped Fork history: %v", err)
+	}
+	return page.Transcript.Entries
+}
+
+func activatePackageForkPolicy(t *testing.T, ctx context.Context, client *sessionview.Client, controller sessionview.Controller,
+	scope sessionview.GoalReadScope, sealed ownerlaunch.JournalSnapshot,
+) {
+	t.Helper()
+	for i, step := range []struct {
+		action sessionview.GoalAction
+		phase  sessionview.GoalPolicyPhase
+	}{{sessionview.GoalHoldPolicy, sessionview.GoalPolicyHeld}, {sessionview.GoalInstall, sessionview.GoalPolicyInstalled},
+		{sessionview.GoalActivate, sessionview.GoalPolicyActive}} {
+		request := sessionview.GoalRequest{Owner: scope.Owner, RequestID: fmt.Sprintf("ab22000000000000000000000000000%x", i),
+			GoalSetRevision: scope.GoalSetRevision, PolicyGeneration: scope.Policy.Generation, Action: step.action}
+		result, err := client.ApplyGoal(ctx, controller, request)
+		if err == nil && result.Status == sessionview.Pending {
+			result, err = client.AwaitGoalReceipt(ctx, request)
+		}
+		if err != nil || result.Status != sessionview.Committed || !result.Scoped || result.Request != request ||
+			result.Policy != (sessionview.ManagedGoalPolicy{Generation: 1, Phase: step.phase}) ||
+			result.GoalSetRevision != scope.GoalSetRevision ||
+			result.Watermark != (sessionview.SelectionBoundary{Sequence: sealed.Sequence, End: sealed.End, SHA256: sealed.SHA256}) {
+			t.Fatalf("activate disabled Fork policy (%s): %v", step.action, err)
+		}
+		scope.Policy = result.Policy
+	}
 }
