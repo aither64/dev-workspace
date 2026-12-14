@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/aither64/codex-web/codex"
 	"golang.org/x/sys/unix"
@@ -24,9 +25,31 @@ func (c *Client) RequireSavedConversationAbsence(ctx context.Context, cwd string
 	if !canonicalObservationCWD(cwd) {
 		return errors.New("conversation absence requires an exact canonical directory")
 	}
+	projects, err := c.checkSavedIndex(ctx, cwd)
+	if err != nil {
+		return err
+	}
+	files, err := c.savedConversationScopes(ctx, cwd)
+	if err != nil {
+		return err
+	}
+	recheck, cancel := context.WithTimeout(ctx, time.Minute)
+	again, err := c.absenceProjects(recheck)
+	cancel()
+	if err != nil || !slices.Equal(projects, again) {
+		return observationFailure("absence_unavailable", "Native projects changed during conversation absence proof.")
+	}
+	return files.recheck(ctx, c)
+}
+
+// Bound native calls separately from the local rollout scan. The caller
+// can impose a tighter deadline across the entire observation.
+func (c *Client) checkSavedIndex(ctx context.Context, cwd string) ([]string, error) {
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
 	projects, err := c.absenceProjects(ctx)
 	if err != nil {
-		return observationFailure("absence_unavailable", err.Error())
+		return nil, observationFailure("absence_unavailable", err.Error())
 	}
 	selectors := []*string{nil}
 	for _, project := range projects {
@@ -44,22 +67,14 @@ func (c *Client) RequireSavedConversationAbsence(ctx context.Context, cwd string
 				"useStateDbOnly": true, "sortDirection": "asc", "limit": 1,
 			}, &page)
 			if err != nil || page.Data == nil {
-				return observationFailure("absence_unavailable", "Indexed conversation absence cannot be verified.")
+				return nil, observationFailure("absence_unavailable", "Indexed conversation absence cannot be verified.")
 			}
 			if len(*page.Data) != 0 || page.NextCursor != nil {
-				return observationFailure("conversation_residue", "A conversation or incomplete index contradicts threadless tracking.")
+				return nil, observationFailure("conversation_residue", "A conversation or incomplete index contradicts threadless tracking.")
 			}
 		}
 	}
-	files, err := c.savedConversationScopes(ctx, cwd)
-	if err != nil {
-		return err
-	}
-	again, err := c.absenceProjects(ctx)
-	if err != nil || !slices.Equal(projects, again) {
-		return observationFailure("absence_unavailable", "Native projects changed during conversation absence proof.")
-	}
-	return files.recheck(ctx, c)
+	return projects, nil
 }
 
 func (c *Client) absenceProjects(ctx context.Context) ([]string, error) {
@@ -114,13 +129,32 @@ type savedScopeDirectory struct {
 	names []string
 }
 type savedScopes struct {
-	directories map[string]savedScopeDirectory
-	files       map[string]savedScopeFile
+	directories       map[string]savedScopeDirectory
+	files             map[string]savedScopeFile
+	metadataRemaining time.Duration
+}
+
+// Compressed or incomplete headers can require a native read per file.
+// Charge both passes to one allowance, excluding local filesystem work.
+func (proof *savedScopes) savedMetadata(ctx context.Context, c *Client, id string) (codex.ThreadMetadata, error) {
+	if proof.metadataRemaining <= 0 {
+		return codex.ThreadMetadata{}, context.DeadlineExceeded
+	}
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(ctx, proof.metadataRemaining)
+	defer cancel()
+	metadata, err := c.ReadThreadMetadata(ctx, id, false)
+	proof.metadataRemaining -= time.Since(start)
+	return metadata, err
 }
 
 func ownedSavedInfo(info os.FileInfo) bool {
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	return ok && stat.Uid == uint32(os.Getuid()) && info.Mode()&os.ModeSymlink == 0
+}
+
+func savedInventoryChanged() error {
+	return observationFailure("saved_inventory_changed", "The saved conversation list changed during discovery.")
 }
 
 func (c *Client) savedConversationScopes(ctx context.Context, cwd string) (*savedScopes, error) {
@@ -129,7 +163,10 @@ func (c *Client) savedConversationScopes(ctx context.Context, cwd string) (*save
 	if err != nil || statErr != nil || !canonicalArchivePath(c.CodexHome) || home != c.CodexHome || !info.IsDir() || !ownedSavedInfo(info) {
 		return nil, observationFailure("absence_unavailable", "Saved conversation home cannot be verified.")
 	}
-	proof := &savedScopes{directories: map[string]savedScopeDirectory{}, files: map[string]savedScopeFile{}}
+	proof := &savedScopes{
+		directories: map[string]savedScopeDirectory{}, files: map[string]savedScopeFile{},
+		metadataRemaining: time.Minute,
+	}
 	proof.directories[home] = savedScopeDirectory{info: info} // home identity, not unrelated home contents
 	for _, root := range []string{filepath.Join(home, "sessions"), filepath.Join(home, "archived_sessions")} {
 		if _, err := os.Lstat(root); errors.Is(err, os.ErrNotExist) {
@@ -144,6 +181,9 @@ func (c *Client) savedConversationScopes(ctx context.Context, cwd string) (*save
 				return walkErr
 			}
 			info, err := os.Lstat(path)
+			if errors.Is(err, os.ErrNotExist) {
+				return savedInventoryChanged()
+			}
 			if err != nil || !ownedSavedInfo(info) {
 				return errors.New("saved path ownership or identity is unavailable")
 			}
@@ -199,7 +239,7 @@ func (c *Client) savedConversationScopes(ctx context.Context, cwd string) (*save
 					return nil
 				}
 			}
-			metadata, err := c.ReadThreadMetadata(ctx, match[1], false)
+			metadata, err := proof.savedMetadata(ctx, c, match[1])
 			if err != nil || metadata.ID != match[1] || !canonicalObservationCWD(metadata.Cwd) || metadata.Path == nil || !sameSavedSpelling(path, *metadata.Path) {
 				return errors.New("saved conversation scope cannot be positively verified")
 			}
@@ -211,6 +251,9 @@ func (c *Client) savedConversationScopes(ctx context.Context, cwd string) (*save
 			return nil
 		})
 		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil, savedInventoryChanged()
+			}
 			var refused *ObservationError
 			if errors.As(err, &refused) {
 				return nil, err
@@ -249,16 +292,25 @@ func (proof *savedScopes) recheck(ctx context.Context, c *Client) error {
 		}
 		info, err := os.Lstat(path)
 		if directory.info == nil {
+			if err == nil {
+				return savedInventoryChanged()
+			}
 			if !errors.Is(err, os.ErrNotExist) {
 				return unknown()
 			}
 			continue
+		}
+		if directory.names != nil && errors.Is(err, os.ErrNotExist) {
+			return savedInventoryChanged()
 		}
 		if err != nil || !info.IsDir() || !ownedSavedInfo(info) || !os.SameFile(info, directory.info) {
 			return unknown()
 		}
 		if directory.names != nil {
 			entries, err := os.ReadDir(path)
+			if errors.Is(err, os.ErrNotExist) {
+				return savedInventoryChanged()
+			}
 			if err != nil {
 				return unknown()
 			}
@@ -267,7 +319,7 @@ func (proof *savedScopes) recheck(ctx context.Context, c *Client) error {
 				names = append(names, child.Name())
 			}
 			if !slices.Equal(names, directory.names) {
-				return unknown()
+				return savedInventoryChanged()
 			}
 		}
 	}
@@ -276,6 +328,9 @@ func (proof *savedScopes) recheck(ctx context.Context, c *Client) error {
 			return err
 		}
 		info, err := os.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			return savedInventoryChanged()
+		}
 		if err != nil || !info.Mode().IsRegular() || !ownedSavedInfo(info) || !os.SameFile(info, file.info) {
 			return unknown()
 		}
@@ -283,17 +338,23 @@ func (proof *savedScopes) recheck(ctx context.Context, c *Client) error {
 			// Re-read the same bounded bytes. A second JSON decode cannot
 			// strengthen the identity proved by the first pass.
 			prefix, err := savedPrefix(path, info)
+			if errors.Is(err, os.ErrNotExist) {
+				return savedInventoryChanged()
+			}
 			if err != nil || sha256.Sum256(prefix) != file.prefixHash {
 				return unknown()
 			}
 		}
 		if file.metadata != nil {
-			metadata, err := c.ReadThreadMetadata(ctx, file.metadata.ID, false)
+			metadata, err := proof.savedMetadata(ctx, c, file.metadata.ID)
 			if err != nil || !reflect.DeepEqual(metadata, *file.metadata) {
 				return unknown()
 			}
 		}
 		current, err := os.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			return savedInventoryChanged()
+		}
 		if err != nil || !os.SameFile(info, current) {
 			return unknown()
 		}

@@ -6,6 +6,35 @@ require_relative '../support/pi_creation_fixture'
 class DevSessionTest < Minitest::Test
   include PiCreationFixture
 
+  def test_threadless_archive_reports_inventory_changes_and_resumes_after_tracking_saved
+    with_archive_cleanup_fixture do |runner, workspace, slug, _common, checkout|
+      runner.instance_variable_get(:@env)['DEV_WORKSPACE_DEFER_TRACKING'] = '1'
+      operation_id = 'e' * 64
+      changing = true
+      runner.define_singleton_method(:auto_archive_session_observation) do |*args, **options|
+        if changing && File.directory?(File.join(workspace, 'archive', slug))
+          { 'activityKnown' => false, 'idle' => false, 'subjects' => [],
+            'diagnostics' => [{ 'code' => 'saved_inventory_changed', 'message' => 'private detail' }] }
+        else
+          super(*args, **options)
+        end
+      end
+
+      error = assert_raises(DevSession::Error) { runner.archive(slug, as_is: true, explicit: true, operation_id:) }
+      assert_includes(error.message, 'saved_inventory_changed')
+      assert_includes(error.message, 'Retry the archive')
+      refute_includes(error.message, 'private detail')
+      refute(File.exist?(checkout))
+      journal = runner.send(:load_archive_journal, slug, operation_id:)
+      assert_equal(['tracking_saved', 'archived', operation_id], journal.values_at('phase', 'mode', 'operation_id'))
+
+      changing = false
+      runner.archive(slug, as_is: true, explicit: true, operation_id:)
+      assert_nil(runner.send(:load_archive_journal, slug))
+      assert_equal(operation_id, runner.tracking_sync_receipt(slug).fetch('operation_id'))
+    end
+  end
+
   def test_tracking_sync_commits_archived_pi_without_repeating_native_lifecycle
     [false, true].each do |fork|
       with_workspace do |workspace|

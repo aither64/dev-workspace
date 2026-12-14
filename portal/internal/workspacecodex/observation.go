@@ -71,7 +71,7 @@ func safeObservationCode(code string) string {
 		"identity_changed", "identity_invalid", "identity_unverified", "persistence_unverified",
 		"queue_invalid", "queue_unbounded", "queue_unverified", "requests_invalid", "requests_unbounded", "requests_unverified",
 		"retry_unverified", "submission_unverified", "transport_unavailable", "absence_unavailable",
-		"conversation_residue", "loaded_conversation_residue", "loaded_identity_unverified", "submission_residue", "retained_set_unverified", "unclassified":
+		"saved_inventory_changed", "conversation_residue", "loaded_conversation_residue", "loaded_identity_unverified", "submission_residue", "retained_set_unverified", "unclassified":
 		return code
 	default:
 		return "unclassified"

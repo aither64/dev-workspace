@@ -182,10 +182,11 @@ to reconcile uncertain outcomes and continue the remaining retirement.
 
 A threadless session can retain its verified shell until tracking is saved.
 The capture journal exists before the full conversation absence check, so fresh
-CLI attempts and browser attempts use the same accepted operation proof. A failed
-check leaves the journal retryable and worktrees intact. Archive can finish its
-journal after closing the terminal from which it was invoked; closed-terminal
-status output does not interrupt completion.
+CLI attempts and browser attempts use the same accepted operation proof. If the
+first check fails, the worktrees remain intact. Archive checks again after it
+removes the worktrees and saves tracking. If that check fails, retry the same
+archive to finish retirement from the saved journal. Closing the terminal that
+started the archive does not interrupt completion.
 
 Git-registered checkouts beneath the exact session group belong to canonical bare
 repositories or the shared workspace repository. Explicit archival pins their
@@ -778,6 +779,19 @@ A same-directory import blocks readiness. A positively identified different
 CWD is harmless. Compressed-only files or unusable headers need exact public
 metadata bound to that saved path; unavailable or contradictory scope refuses.
 The native plain sibling takes precedence when both representations exist.
+
+Another session can move a saved conversation while the reader checks these
+directories. If the file list changes, an explicit archive repeats the full
+check up to twice. Each attempt verifies the same archive request and reads
+the current evidence again. Native requests have time limits independent of
+the local file scan. All fallback metadata reads in an attempt share one
+minute across both passes. Automatic observations still use one time limit
+for the whole check.
+
+If you see `saved_inventory_changed`, wait for other archives to finish and
+choose **Retry archive** or repeat the original CLI command. If the reader
+finds a conversation for this directory, check who owns it before retrying.
+Keep the journal and saved conversations intact.
 
 This is fresh sampled proof, not a writer exclusion or a saved inventory cache.
 Restore or replace a Codex home only through the existing stopped-writer and

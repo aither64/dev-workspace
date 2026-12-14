@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"reflect"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -44,7 +45,9 @@ func RequireThreadlessConversations(ctx context.Context, client ThreadlessObserv
 	if err := client.RequireSavedConversationAbsence(ctx, cwd); err != nil {
 		return err
 	}
-	if err := requireLoadedConversationScope(ctx, client, cwd, "", map[string]string{}, map[string]codex.ThreadMetadata{}); err != nil {
+	loaded, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	if err := requireLoadedConversationScope(loaded, client, cwd, "", map[string]string{}, map[string]codex.ThreadMetadata{}); err != nil {
 		return err
 	}
 	return checkOperation()

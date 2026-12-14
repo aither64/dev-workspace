@@ -2,10 +2,12 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/aither64/dev-workspace/portal/internal/session"
@@ -14,7 +16,10 @@ import (
 )
 
 func TestExplicitThreadlessArchiveUsesRealObserverAndPreparedReceipt(t *testing.T) {
-	for _, scenario := range []string{"terminal", "absent", "automatic", "native identity", "pane identity", "changed terminal", "unaccepted context", "conversation"} {
+	for _, scenario := range []string{
+		"terminal", "absent", "automatic", "native identity", "pane identity", "changed terminal", "unaccepted context", "conversation",
+		"other archive", "same directory import", "continuous changes", "changed receipt", "automatic change",
+	} {
 		t.Run(scenario, func(t *testing.T) {
 			workspace, stateRoot, home := t.TempDir(), t.TempDir(), t.TempDir()
 			directory := filepath.Join(workspace, "work", "example")
@@ -37,7 +42,7 @@ func TestExplicitThreadlessArchiveUsesRealObserverAndPreparedReceipt(t *testing.
 			}
 			tmuxSocket := filepath.Join(t.TempDir(), "tmux.sock")
 			identity := strings.Repeat("b", 64)
-			if scenario != "absent" {
+			if scenario != "absent" && scenario != "automatic change" {
 				authority := session.RuntimeAuthority{Schema: 1, State: "ready", Slug: "example", Workspace: workspace, TmuxSocket: tmuxSocket, TmuxSessionID: "$7", TmuxIdentity: identity}
 				data, _ := json.Marshal(authority)
 				if err := os.WriteFile(filepath.Join(authorityDir, "example.json"), data, 0600); err != nil {
@@ -72,6 +77,36 @@ func TestExplicitThreadlessArchiveUsesRealObserverAndPreparedReceipt(t *testing.
 					t.Fatal(err)
 				}
 			}
+			// Move an unrelated rollout between the saved scan and its recheck.
+			// Every retry must prove the index, directory scope and receipt again.
+			wantReads := map[string]int{
+				"other archive": 4, "continuous changes": 6, "changed receipt": 2, "automatic change": 2, "same directory import": 4,
+			}[scenario]
+			var lists atomic.Int32
+			var projects int
+			moved := filepath.Join(home, "sessions", "rollout-2026-12-14T12-00-00-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.jsonl")
+			archived := filepath.Join(home, "archived_sessions", filepath.Base(moved))
+			writeHeader := func(cwd string) error {
+				return os.WriteFile(moved, []byte(fmt.Sprintf(`{"type":"session_meta","payload":{"id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","cwd":%q}}`+"\n", cwd)), 0600)
+			}
+			if wantReads > 0 {
+				if err := writeHeader("/other"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			changeInventory := func() error {
+				if err := os.Rename(moved, archived); err != nil {
+					return err
+				}
+				moved, archived = archived, moved
+				switch scenario {
+				case "changed receipt":
+					return os.Remove(filepath.Join(workspace, "worktrees", ".locks", "example.archive-cleanup.json"))
+				case "same directory import":
+					return writeHeader(directory)
+				}
+				return nil
+			}
 			socket := threadCommandAppServer(t, func(connection *websocket.Conn) error {
 				defer connection.CloseNow()
 				if err := threadCommandHandshake(connection); err != nil {
@@ -83,8 +118,19 @@ func TestExplicitThreadlessArchiveUsesRealObserverAndPreparedReceipt(t *testing.
 						return nil // The observation closes its client after the proof.
 					}
 					result := map[string]any{"data": []any{}, "nextCursor": nil}
-					if request["method"] == "thread/list" && scenario == "conversation" {
-						result["data"] = []any{map[string]any{"id": "unexpected", "cwd": directory, "source": "vscode"}}
+					switch request["method"] {
+					case "project/list":
+						projects++
+						if wantReads > 0 && (projects == 2 || (scenario == "continuous changes" && projects%2 == 0)) {
+							if err := changeInventory(); err != nil {
+								return err
+							}
+						}
+					case "thread/list":
+						lists.Add(1)
+						if scenario == "conversation" {
+							result["data"] = []any{map[string]any{"id": "unexpected", "cwd": directory, "source": "vscode"}}
+						}
 					}
 					if err := threadCommandWriteObject(connection, map[string]any{"id": request["id"], "result": result}); err != nil {
 						return err
@@ -94,7 +140,7 @@ func TestExplicitThreadlessArchiveUsesRealObserverAndPreparedReceipt(t *testing.
 			t.Setenv("DEV_WORKSPACE_CODEX_HOME", home)
 			t.Setenv("DEV_SESSION_TMUX_SOCKET", tmuxSocket)
 			mode := "archived"
-			if scenario == "automatic" {
+			if scenario == "automatic" || scenario == "automatic change" {
 				mode = "complete"
 			}
 			reader, writer, err := os.Pipe()
@@ -116,7 +162,14 @@ func TestExplicitThreadlessArchiveUsesRealObserverAndPreparedReceipt(t *testing.
 			if err := json.Unmarshal(data, &result); err != nil {
 				t.Fatal(err)
 			}
-			allowed := scenario == "terminal" || scenario == "absent"
+			allowed := scenario == "terminal" || scenario == "absent" || scenario == "other archive"
+			if got := int(lists.Load()); wantReads > 0 && got != wantReads {
+				t.Fatalf("got %d index reads, want %d, observation=%s", got, wantReads, data)
+			}
+			wantCode := map[string]string{"same directory import": "conversation_residue", "continuous changes": "saved_inventory_changed"}[scenario]
+			if wantCode != "" && (len(result.Diagnostics) != 1 || result.Diagnostics[0].Code != wantCode) {
+				t.Fatalf("want %s, observation=%s", wantCode, data)
+			}
 			if result.ActivityKnown != allowed || result.Idle != allowed {
 				t.Fatalf("observation = %s", data)
 			}

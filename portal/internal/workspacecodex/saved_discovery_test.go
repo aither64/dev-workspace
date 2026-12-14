@@ -276,6 +276,33 @@ type zeroBody struct{}
 
 func (zeroBody) Read(data []byte) (int, error) { clear(data); return len(data), nil }
 
+func TestSavedMetadataRecheckSharesScanBudget(t *testing.T) {
+	home := t.TempDir()
+	path := savedAbsenceFile(t, home, "/other")
+	if err := os.Rename(path, path+".zst"); err != nil {
+		t.Fatal(err)
+	}
+	client := absenceClient(t, home, func(method string, _ map[string]any) (any, error) {
+		if method != "thread/read" {
+			return nil, fmt.Errorf("unexpected RPC %s", method)
+		}
+		return map[string]any{"thread": map[string]any{"id": proofThreadID, "cwd": "/other", "path": path}}, nil
+	})
+	ctx := context.Background()
+	proof, err := client.savedConversationScopes(ctx, "/target")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if proof.metadataRemaining >= time.Minute {
+		t.Fatal("first native read did not consume the fallback budget")
+	}
+	// Simulate exhaustion without depending on server latency.
+	proof.metadataRemaining = 0
+	if err := proof.recheck(ctx, client); err == nil {
+		t.Fatal("recheck granted a fresh native metadata budget")
+	}
+}
+
 func TestSavedScopeRecheckAllocationBudget(t *testing.T) {
 	for _, count := range []int{1, 32} {
 		t.Run(fmt.Sprint(count), func(t *testing.T) {

@@ -95,8 +95,14 @@ func sessionCommand(args []string) error {
 	}
 	client := newCodexClient(*socket, *workspace, *stateRoot)
 	defer client.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
+	// Only explicit threadless archives have a potentially large local
+	// inventory inside discovery. Their native calls have separate deadlines.
+	ctx := context.Background()
+	if summary.Codex.ThreadID != "" || *expectedMode != "archived" {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Minute)
+		defer cancel()
+	}
 	if summary.Codex.ThreadID == "" {
 		if recovery {
 			return errors.New("terminal recovery requires a retained conversation")
@@ -120,27 +126,38 @@ func sessionCommand(args []string) error {
 			if *expectedMode == "archived" {
 				requireRuntime = session.RequireThreadlessArchiveRuntime
 			}
-			if err := requireRuntime(ctx, *workspace, *slug, *authorityDir, os.Getenv("DEV_SESSION_TMUX_SOCKET")); err != nil {
+			runtimeCtx, cancel := context.WithTimeout(ctx, time.Minute)
+			defer cancel()
+			if err := requireRuntime(runtimeCtx, *workspace, *slug, *authorityDir, os.Getenv("DEV_SESSION_TMUX_SOCKET")); err != nil {
 				return err
 			}
 			return portalweb.RequireObservationReceipts(current, *stateRoot, *expectedID, *expectedMode, retainedContext)
 		}
-		if err := check(); err != nil {
-			result.Unknown("absence_unverified", "Threadless tracking or operation absence cannot be verified.")
-		} else if err := workspacecodex.RequireThreadlessConversations(ctx, client, filepath.Join(*workspace, "work", *slug)); err != nil {
-			code := "absence_unverified"
-			var failure *workspacecodex.ObservationError
-			if errors.As(err, &failure) {
-				code = failure.Code
+		// A concurrent archive moves rollouts between the two shared
+		// directories. Only an accepted explicit archive can repeat this
+		// complete read-only proof, with fresh admission on every attempt.
+		cwd := filepath.Join(*workspace, "work", *slug)
+		for attempt := 1; ; attempt++ {
+			if err := check(); err != nil {
+				result.Unknown("absence_unverified", "Threadless tracking or operation absence cannot be verified.")
+			} else if err := workspacecodex.RequireThreadlessConversations(ctx, client, cwd); err != nil {
+				code := "absence_unverified"
+				var failure *workspacecodex.ObservationError
+				if errors.As(err, &failure) {
+					code = failure.Code
+				}
+				if *expectedMode == "archived" && code == "saved_inventory_changed" && attempt < 3 {
+					continue
+				}
+				result.Unknown(code, "Threadless conversation or submission absence cannot be verified.")
+			} else if err := check(); err != nil {
+				result.Unknown("identity_changed", "Threadless tracking or operation changed during observation.")
+			} else {
+				result.ActivityKnown, result.Idle = true, true
+				result.ActivityToken = workspacecodex.ObservationToken([]any{1, "verified-threadless"})
 			}
-			result.Unknown(code, "Threadless conversation or submission absence cannot be verified.")
-		} else if err := check(); err != nil {
-			result.Unknown("identity_changed", "Threadless tracking or operation changed during observation.")
-		} else {
-			result.ActivityKnown, result.Idle = true, true
-			result.ActivityToken = workspacecodex.ObservationToken([]any{1, "verified-threadless"})
+			return finish()
 		}
-		return finish()
 	}
 	if err := session.RequireRetainedReady(summary, *socket); err != nil {
 		result.Unknown("creation_unverified", "Retained conversation creation or selected socket cannot be verified.")
