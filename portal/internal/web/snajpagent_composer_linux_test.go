@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
@@ -106,7 +107,38 @@ func TestProtectedComposerBrowser(t *testing.T) {
 	installed := f.server.config.SnajpagentNew
 	installed.ManagedSessionV1 = true
 	installed.CheckOperator = func(ctx context.Context) error { return ctx.Err() }
-	web.Config.Handler = f.server.Handler()
+	portal := f.server.Handler()
+	web.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		delay := r.Header.Get("X-Fixture-Activity-Delay")
+		if r.URL.Path != "/codex/conversations/"+f.audience.receipt.Slug+"/activity" || delay == "" {
+			portal.ServeHTTP(w, r)
+			return
+		}
+		// Split the real HTTP response to put the delay before headers or
+		// during JSON consumption. The browser owns the actual timeout.
+		wait := func(duration time.Duration) bool {
+			timer := time.NewTimer(duration)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+				return true
+			case <-r.Context().Done():
+				return false
+			}
+		}
+		if delay == "delayed-headers" && !wait(3250*time.Millisecond) {
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Workspace-Stop-Frontier", strings.Repeat("c", 32))
+		_, _ = io.WriteString(w, "{")
+		w.(http.Flusher).Flush()
+		if delay == "delayed-body" && !wait(3250*time.Millisecond) ||
+			delay == "expired" && !wait(4250*time.Millisecond) {
+			return
+		}
+		_, _ = fmt.Fprintf(w, `"currentState":"working","currentTurnId":%q}`, strings.Repeat("a", 32))
+	})
 	web.StartTLS()
 	defer web.Close()
 	cmd := exec.CommandContext(t.Context(), "node", "paging_browser_live_test.cjs", web.URL, f.audience.receipt.Slug, "composer")

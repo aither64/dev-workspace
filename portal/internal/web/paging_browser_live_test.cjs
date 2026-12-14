@@ -275,29 +275,62 @@ async function checkPostSendStop(page, baseURL, slug, order) {
   const turn = "a".repeat(32), sendFrontier = "b".repeat(64), stopFrontier = "c".repeat(32);
   const sends = [], stops = [];
   const historyReply = Promise.withResolvers(), activityReply = Promise.withResolvers();
-  let historyRead = false, activityRead = false;
+  const delayed = ["delayed-headers", "delayed-body", "expired"].includes(order);
+  let historyReads = 0, activityReads = 0;
   const readOnly = {status: "idle", threadId: "fixture-thread", hasOlder: false, olderCursor: null,
     entries: [{turnId: turn, itemId: `${turn}/0`, kind: "agentMessage", text: "Last settled answer", turnStatus: "completed"}]};
   const activity = {currentState: "working", currentTurnId: turn};
   const stopOffer = {json: activity, headers: {"X-Workspace-Stop-Frontier": stopFrontier}};
   const withdrawOffer = order === "failed-activity" || order === "missing-offer";
-  await page.addInitScript(() => {
+  await page.addInitScript(({trackBody, holdOffer}) => {
     const fetch = window.fetch;
-    window.fetch = (input, options) => {
-      if (String(input).endsWith("/activity")) window.fixtureActivitySignal = options.signal;
-      return fetch(input, options);
+    const bodyGate = holdOffer && Promise.withResolvers();
+    if (bodyGate) window.releaseActivityBody = bodyGate.resolve;
+    window.fetch = async (input, options) => {
+      if (!String(input).endsWith("/activity")) return fetch(input, options);
+      window.fixtureActivitySignal = options.signal;
+      const read = window.fixtureActivityRead = {};
+      const response = await fetch(input, options);
+      if (trackBody) {
+        read.status = response.status;
+        const json = response.json.bind(response);
+        response.json = async () => {
+          read.reading = true;
+          try {
+            const value = await json();
+            read.complete = true;
+            if (bodyGate && response.headers.has("X-Workspace-Stop-Frontier")) {
+              await bodyGate.promise;
+              read.released = true;
+            }
+            return value;
+          } catch (error) {
+            read.error = error.name;
+            throw error;
+          }
+        };
+      }
+      return response;
     };
-  });
+  }, {trackBody: delayed || order === "scope-change-pending", holdOffer: order === "scope-change-pending"});
   await page.route(`**/codex/conversations/${slug}/thread/page`, async route => {
     if (!sends.length) return route.fulfill({json: readOnly, headers: {"X-Workspace-Send-Frontier": sendFrontier}});
-    if (historyRead) return route.fulfill(withdrawOffer ? {json: readOnly} : {status: 404});
-    historyRead = true;
+    if (++historyReads > 1) return route.fulfill(withdrawOffer ? {json: readOnly} : {status: 404});
     return route.fulfill(await historyReply.promise);
   });
   await page.route(`**/codex/conversations/${slug}/activity`, async route => {
     if (!sends.length) return route.fulfill({json: {currentState: "idle", currentTurnId: ""}});
-    if (activityRead) return route.fulfill(order === "failed-activity" ? {status: 503} : {json: activity});
-    activityRead = true;
+    if (++activityReads > 1) {
+      if (order === "superseded") {
+        return route.fulfill({...stopOffer, headers: {"X-Workspace-Stop-Frontier": "d".repeat(32)}});
+      }
+      return route.fulfill(order === "failed-activity" ? {status: 503} : {json: activity});
+    }
+    if (delayed) {
+      const headers = route.request().headers();
+      assert.equal(headers["x-workspace-conversation-scope"], scope);
+      return route.continue({headers: {...headers, "x-fixture-activity-delay": order}});
+    }
     return route.fulfill(await activityReply.promise);
   });
   await page.route(`**/codex/conversations/${slug}/queue`, route => route.fulfill({json: [
@@ -332,7 +365,7 @@ async function checkPostSendStop(page, baseURL, slug, order) {
   assert.equal(sends.length, 1);
   assert.equal(sends[0].frontier, sendFrontier);
   assert.equal(sends[0].body.delivery, undefined);
-  await expect.poll(() => historyRead && activityRead).toBe(true);
+  await expect.poll(() => historyReads > 0 && activityReads > 0).toBe(true);
   const observed = await page.evaluateHandle(() => window.fixtureActivitySignal);
 
   if (["activity-first", "click", "pause", "scope-change"].includes(order) || withdrawOffer) {
@@ -359,7 +392,43 @@ async function checkPostSendStop(page, baseURL, slug, order) {
     await expect(rows).toHaveCount(0);
     await expect(queue).toHaveCount(0);
   }
+  if (delayed || order === "superseded") {
+    await expect.poll(() => historyReads).toBeGreaterThan(1);
+    assert.equal(activityReads, 1, "history retry started another Activity");
+  }
   const aborted = await observed.evaluate(signal => signal.aborted);
+  if (order === "superseded" || delayed) {
+    assert.equal(aborted, false, "history retry aborted the pending Activity");
+  }
+  const read = () => page.evaluate(() => window.fixtureActivityRead);
+  if (order === "expired") {
+    await expect.poll(() => observed.evaluate(signal => signal.reason?.name)).toBe("TimeoutError");
+    await expect.poll(read).toEqual({status: 200, reading: true, error: "AbortError"});
+    await expect(stop).toBeDisabled();
+    assert.equal(activityReads, 1);
+    assert.deepEqual(stops, []);
+    console.log("Mounted post-Send Stop: expired body never enabled Stop");
+    return;
+  }
+  if (delayed) {
+    await expect.poll(async () => (await read()).complete).toBe(true);
+  } else if (order === "superseded") {
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await expect.poll(() => observed.evaluate(signal => signal.reason?.name)).toBe("AbortError");
+    await expect(stop).toBeEnabled();
+    activityReply.resolve(stopOffer);
+  } else if (order === "scope-change-pending") {
+    activityReply.resolve(stopOffer);
+    await expect.poll(async () => (await read()).complete).toBe(true);
+    await page.evaluate(() => { document.body.dataset.conversationScope = "0".repeat(64); });
+    await expect.poll(() => observed.evaluate(signal => signal.reason?.name)).toBe("AbortError");
+    await page.evaluate(() => window.releaseActivityBody());
+    await expect.poll(async () => (await read()).released).toBe(true);
+    await expect(stop).toBeDisabled();
+    assert.deepEqual(stops, []);
+    console.log("Mounted post-Send Stop: completed old-scope offer did not enable Stop");
+    return;
+  }
   if (["history-first", "retired"].includes(order)) activityReply.resolve(stopOffer);
   if (["retired", "pause", "scope-change"].includes(order)) {
     if (order === "retired") assert.equal(aborted, true);
@@ -379,7 +448,11 @@ async function checkPostSendStop(page, baseURL, slug, order) {
   await stop.click();
   await expect(page.locator("#message-stop-status")).toHaveText("Stop confirmed.");
   await expect(stop).toBeDisabled();
-  assert.deepEqual(stops, [{method: "POST", body: {}, scope, frontier: stopFrontier}]);
+  const frontier = order === "superseded" ? "d".repeat(32) : stopFrontier;
+  assert.deepEqual(stops, [{method: "POST", body: {}, scope, frontier}]);
+  if (delayed || order === "superseded") {
+    assert.equal(activityReads, order === "superseded" ? 2 : 1);
+  }
   assert.equal(sends.length, 1);
   console.log(`Mounted post-Send Stop: ${order} sent one exact scoped interrupt`);
 }
@@ -576,7 +649,8 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
       await checkProtectedComposer(page, baseURL, protectedSlug);
       await page.close();
       const failures = [];
-      for (const order of ["click", "history-first", "activity-first", "retired", "scope-change", "pause", "failed-activity", "missing-offer"]) {
+      for (const order of ["click", "history-first", "activity-first", "retired", "scope-change", "pause",
+        "failed-activity", "missing-offer", "delayed-headers", "delayed-body", "expired", "superseded", "scope-change-pending"]) {
         const page = await browser.newPage({ignoreHTTPSErrors: true});
         try { await checkPostSendStop(page, baseURL, protectedSlug, order); }
         catch (error) { failures.push(order); console.error(order, error); }

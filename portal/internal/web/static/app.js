@@ -2894,7 +2894,8 @@
       const request = new AbortController();
       reading = request;
       try {
-        const activity = await client.activity(AbortSignal.any([request.signal, AbortSignal.timeout(3000)]));
+        // Allow one second for delivery beyond the three-second server snapshot.
+        const activity = await client.activity(AbortSignal.any([request.signal, AbortSignal.timeout(4000)]));
         if (reading !== request || !currentScope()) return;
         display?.show(activity, activity[protectedControllerAttached]);
         const offered = activity[protectedStopFrontier];
