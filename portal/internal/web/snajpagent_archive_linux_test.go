@@ -1697,9 +1697,11 @@ func TestSnajpagentArchiveForkQueueEvidence(t *testing.T) {
 		alter    func(*archiveFixture, *SnajpagentArchiveRecord, *SnajpagentArchivePreflightOptions)
 		admitted bool
 		passes   bool
+		reopen   bool
 		counts   [3]int
 	}{
 		{name: "prepared", admitted: true, passes: true, counts: [3]int{0, 2, 1}},
+		{name: "reopen prepared before Stop", admitted: true, passes: true, reopen: true, counts: [3]int{0, 2, 1}},
 		{name: "prepared live Delete", admitted: true, passes: true, counts: [3]int{0, 2, 1}, alter: func(_ *archiveFixture, _ *SnajpagentArchiveRecord, o *SnajpagentArchivePreflightOptions) {
 			o.Operation = "delete"
 		}},
@@ -1788,7 +1790,44 @@ func TestSnajpagentArchiveForkQueueEvidence(t *testing.T) {
 			if !tc.admitted {
 				return
 			}
-			got, err := f.server.preflightSnajpagentArchive(ctx, f.request, f.access, f.services)
+			var got SnajpagentArchiveSample
+			live := func() error {
+				got, err = f.server.preflightSnajpagentArchive(ctx, f.request, f.access, f.services)
+				return err
+			}
+			if tc.reopen {
+				// The journal is Prepared and the original owner is still
+				// running because the first command exited before Stop.
+				retained := sessionlifecycle.Retained{Binding: f.lead.Binding, Descriptor: f.lead.Spec.Descriptor,
+					Invocation: f.lead.Running.InvocationRef}
+				stopped := hostcontroller.HostObservation{InvocationRef: retained.Invocation, Outcome: hostcontroller.Stopped}
+				host := &archiveDrainHostFixture{archiveFixtureHost: archiveFixtureHost{f: f, t: t},
+					currentReplies: []hostcontroller.HostObservation{stopped}, stopReplies: []hostcontroller.HostObservation{stopped}}
+				err = drainSnajpagentSolo(ctx, false, func(tryStopped *bool) error {
+					if err := live(); err != nil {
+						return err
+					}
+					*tryStopped = false
+					if got != record.Sample {
+						return sessionlaunch.ErrHeld
+					}
+					if err := stopSnajpagentArchiveHost(ctx, host, retained, record.Sample.Target); err != nil {
+						*tryStopped = true
+						return err
+					}
+					_, err := observeSnajpagentArchiveStopped(ctx, host, record.Sample.Target, func(ctx context.Context) error { return ctx.Err() })
+					return err
+				}, func() error {
+					// Before Stop there is no terminal invocation for a
+					// stopped-only recovery to acknowledge.
+					return sessionlaunch.ErrHeld
+				})
+				if strings.Join(host.calls, " ") != "stop current" {
+					t.Fatalf("reopened prepared owner: helper sequence %v, error %v", host.calls, err)
+				}
+			} else {
+				err = live()
+			}
 			if tc.passes && (err != nil || got != sample) || !tc.passes && !errors.Is(err, sessionlaunch.ErrHeld) {
 				t.Fatalf("recheck: %v", err)
 			}
@@ -1988,5 +2027,131 @@ func TestSnajpagentArchivedUploadRemainsColdOnly(t *testing.T) {
 			incompatible.release()
 		}
 		t.Fatalf("incompatible archive reader admitted annotated upload: %v", err)
+	}
+}
+
+type archiveDrainHostFixture struct {
+	archiveFixtureHost
+	currentReplies []hostcontroller.HostObservation
+	stopReplies    []hostcontroller.HostObservation
+	calls          []string
+	onStop         func()
+}
+
+func (h *archiveDrainHostFixture) InspectCurrent(ctx context.Context, ref hostcontroller.InvocationRef) (hostcontroller.HostObservation, error) {
+	if ctx.Err() != nil || ref != h.f.lead.Running.InvocationRef || len(h.currentReplies) == 0 {
+		h.t.Fatal("unexpected current inspection")
+	}
+	h.calls = append(h.calls, "current")
+	reply := h.currentReplies[0]
+	h.currentReplies = h.currentReplies[1:]
+	return reply, nil
+}
+
+func (h *archiveDrainHostFixture) Inspect(context.Context, hostcontroller.RequestRef) (hostcontroller.HostObservation, error) {
+	h.t.Fatal("lifecycle caller used historical inspection as current evidence")
+	return hostcontroller.HostObservation{}, nil
+}
+
+func (h *archiveDrainHostFixture) Stop(ctx context.Context, ref hostcontroller.InvocationRef) (hostcontroller.HostObservation, error) {
+	if ctx.Err() != nil || ref != h.f.lead.Running.InvocationRef || len(h.stopReplies) == 0 {
+		h.t.Fatal("unexpected conditional Stop")
+	}
+	h.calls = append(h.calls, "stop")
+	reply := h.stopReplies[0]
+	h.stopReplies = h.stopReplies[1:]
+	if h.onStop != nil {
+		h.onStop()
+	}
+	return reply, nil
+}
+
+func TestSnajpagentArchiveHostAcknowledgement(t *testing.T) {
+	f, _ := newRetainedForkArchiveFixture(t)
+	f.lock(t)
+	current := sessionlifecycle.Retained{Binding: f.lead.Binding, Descriptor: f.lead.Spec.Descriptor,
+		Invocation: f.lead.Running.InvocationRef}
+	target := f.access.target
+	running := f.lead.Running
+	stopped := hostcontroller.HostObservation{InvocationRef: running.InvocationRef, Outcome: hostcontroller.Stopped}
+	unknown := hostcontroller.HostObservation{InvocationRef: target.Invocation, Outcome: hostcontroller.Unknown}
+	pending := unknown
+	pending.ErrorCode = "current_invocation_unproved"
+	crossed := stopped
+	crossed.InvocationID = strings.Repeat("a", 32)
+	oldBoot := stopped
+	oldBoot.BootID = "00000000-0000-4000-8000-000000000001"
+	noncurrent := stopped
+	noncurrent.RequestID = "00000000-0000-4000-8000-000000000002"
+	for _, tc := range []struct {
+		name, calls    string
+		active, fresh  bool
+		current, stop  []hostcontroller.HostObservation
+		holds, cancel  bool
+		withdraw, solo bool
+	}{
+		{name: "passive", calls: "current", current: []hostcontroller.HostObservation{stopped}},
+		{name: "fresh cohort ACK", calls: "current stop current", active: true, fresh: true,
+			current: []hostcontroller.HostObservation{running, stopped}, stop: []hostcontroller.HostObservation{stopped}},
+		{name: "fresh uncertain then terminal", calls: "current stop current stop current", active: true, fresh: true,
+			current: []hostcontroller.HostObservation{running, stopped, stopped}, stop: []hostcontroller.HostObservation{unknown, stopped}},
+		{name: "fresh uncertain then still running", calls: "current stop current", active: true, fresh: true, holds: true,
+			current: []hostcontroller.HostObservation{running, running}, stop: []hostcontroller.HostObservation{unknown}},
+		{name: "fresh cancelled despite exact ACK", calls: "current stop", active: true, fresh: true, cancel: true, holds: true,
+			current: []hostcontroller.HostObservation{running}, stop: []hostcontroller.HostObservation{stopped}},
+		{name: "fresh exact ACK then proof withheld", calls: "current stop current", active: true, fresh: true, holds: true,
+			current: []hostcontroller.HostObservation{running, pending}, stop: []hostcontroller.HostObservation{stopped}},
+		{name: "fresh exact ACK then authority withdrawn", calls: "current stop", active: true, fresh: true, withdraw: true, holds: true,
+			current: []hostcontroller.HostObservation{running}, stop: []hostcontroller.HostObservation{stopped}},
+		{name: "reopened cohort exact terminal", calls: "current stop current", active: true,
+			current: []hostcontroller.HostObservation{stopped, stopped}, stop: []hostcontroller.HostObservation{stopped}},
+		{name: "reopened cohort running", calls: "current", active: true, holds: true, current: []hostcontroller.HostObservation{running}},
+		{name: "reopened cohort pending", calls: "current", active: true, holds: true, current: []hostcontroller.HostObservation{pending}},
+		{name: "reopened cohort wrong invocation", calls: "current", active: true, holds: true, current: []hostcontroller.HostObservation{crossed}},
+		{name: "reopened cohort old boot", calls: "current", active: true, holds: true, current: []hostcontroller.HostObservation{oldBoot}},
+		{name: "reopened cohort prior request no longer current", calls: "current", active: true, holds: true,
+			current: []hostcontroller.HostObservation{noncurrent}},
+		{name: "terminal ACK reply lost", calls: "current stop", active: true, holds: true,
+			current: []hostcontroller.HostObservation{stopped}, stop: []hostcontroller.HostObservation{unknown}},
+		{name: "solo terminal ACK replay", calls: "current stop current", solo: true,
+			current: []hostcontroller.HostObservation{stopped, stopped}, stop: []hostcontroller.HostObservation{stopped}},
+		{name: "solo terminal stops being current", calls: "current stop current", solo: true, holds: true,
+			current: []hostcontroller.HostObservation{stopped, noncurrent}, stop: []hostcontroller.HostObservation{stopped}},
+		{name: "solo remains running", calls: "current", solo: true, holds: true, current: []hostcontroller.HostObservation{running}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			allowed := true
+			check := func(ctx context.Context) error {
+				if !allowed {
+					return sessionlaunch.ErrHeld
+				}
+				return ctx.Err()
+			}
+			host := &archiveDrainHostFixture{archiveFixtureHost: archiveFixtureHost{f: f, t: t}, currentReplies: tc.current,
+				stopReplies: tc.stop, onStop: func() {
+					if tc.cancel {
+						cancel()
+					}
+					if tc.withdraw {
+						allowed = false
+					}
+				}}
+			var err error
+			if tc.solo {
+				var observed hostcontroller.HostObservation
+				observed, err = observeSnajpagentArchiveStopped(ctx, host, target, check)
+				if err == nil {
+					err = reconcileSnajpagentArchiveStop(ctx, host, current, target, observed, check)
+				}
+			} else {
+				_, err = stopSnajpagentArchiveCohortHost(ctx, host, current, target, running, tc.active, tc.fresh, check)
+			}
+			if (err != nil) != tc.holds || strings.Join(host.calls, " ") != tc.calls ||
+				len(host.currentReplies) != 0 || len(host.stopReplies) != 0 {
+				t.Fatalf("drain proof hold=%v, helper sequence=%v", err, host.calls)
+			}
+		})
 	}
 }

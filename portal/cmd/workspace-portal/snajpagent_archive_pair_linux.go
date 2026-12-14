@@ -42,13 +42,13 @@ func handleSnajpagentArchiveContinue(args []string) error {
 	if err != nil {
 		return err
 	}
-	options.kind = "archive"
+	options.kind, options.continuation = "archive", true
 	scope, err := openSnajpagentArchiveCommand(options)
 	if err != nil {
 		return err
 	}
 	defer scope.close()
-	pair, err := readSnajpagentArchivePair(options)
+	pair, err := scope.shutdownPair, scope.shutdownErr
 	if errors.Is(err, os.ErrNotExist) {
 		root := filepath.Join(options.workspace, "worktrees", ".locks")
 		sidecar, err := readSnajpagentArchiveDocument(filepath.Join(root, options.slug+".archive-cleanup.json"), 5, options)
@@ -63,7 +63,7 @@ func handleSnajpagentArchiveContinue(args []string) error {
 		}
 		return json.NewEncoder(os.Stdout).Encode(archived)
 	}
-	if err != nil {
+	if err != nil || scope.check(scope.ctx) != nil || pair.reconcile() != nil {
 		return errSnajpagentArchive
 	}
 	scope.archiveFinalizedAt, _ = pair.journal.value["finalized_at"].(string)
@@ -96,8 +96,9 @@ func continueSnajpagentShutdown(scope *snajpagentArchiveCommandScope, pair *snaj
 			return err
 		}
 	}
+	fresh := false
 	if record.Phase == "sampled" || record.Phase == "quiescing" || record.Phase == "bound" {
-		sample, err := scope.preflight(&record, false)
+		sample, err := scope.preflight(&record)
 		if err != nil || sample != record.Sample {
 			return errSnajpagentArchive
 		}
@@ -105,17 +106,15 @@ func continueSnajpagentShutdown(scope *snajpagentArchiveCommandScope, pair *snaj
 			return err
 		}
 		record = pair.journal.record
+		fresh = true
 	}
 	if record.Phase == "rejected" {
 		return errSnajpagentArchive
 	}
 	if record.Phase == "prepared" {
-		sample, err := scope.preflight(&record, true)
-		if err != nil {
-			if scope.recoverDrain(record) != nil {
-				return errSnajpagentArchive
-			}
-		} else if !reflect.DeepEqual(sample, record.Sample) {
+		proof := scope.preflightOptions(&record.Sample)
+		proof.ExpectedRecord = &record
+		if portalweb.DrainSnajpagentArchive(scope.ctx, proof, fresh) != nil || scope.check(scope.ctx) != nil {
 			return errSnajpagentArchive
 		}
 		record.Phase, record.Drained = "drained", &record.Sample.Target
@@ -163,7 +162,10 @@ func prepareSnajpagentSolo(ctx context.Context, pair *snajpagentArchivePair, che
 	return nil
 }
 
-func readSnajpagentArchivePair(options snajpagentArchiveOptions) (*snajpagentArchivePair, error) {
+func loadSnajpagentShutdownPair(options snajpagentArchiveOptions) (*snajpagentArchivePair, error) {
+	if options.kind == "delete" {
+		return loadSnajpagentDeletePair(options)
+	}
 	root := filepath.Join(options.workspace, "worktrees", ".locks")
 	pair := &snajpagentArchivePair{}
 	var err error
@@ -175,13 +177,13 @@ func readSnajpagentArchivePair(options snajpagentArchiveOptions) (*snajpagentArc
 	if err != nil {
 		return nil, err
 	}
-	if err := pair.reconcile([]string{"workspace", "slug", "operation_id", "mode", "finalized_at", "target_tracking_sha256", "retained_thread_id", "codex_targets"}); err != nil {
+	if err := pair.checkAgreement([]string{"workspace", "slug", "operation_id", "mode", "finalized_at", "target_tracking_sha256", "retained_thread_id", "codex_targets"}); err != nil {
 		return nil, err
 	}
 	return pair, nil
 }
 
-func (pair *snajpagentArchivePair) reconcile(keys []string) error {
+func (pair *snajpagentArchivePair) checkAgreement(keys []string) error {
 	for _, key := range keys {
 		left, lok := pair.journal.value[key]
 		right, rok := pair.sidecar.value[key]
@@ -189,18 +191,22 @@ func (pair *snajpagentArchivePair) reconcile(keys []string) error {
 			return errSnajpagentArchive
 		}
 	}
+	if !reflect.DeepEqual(pair.journal.record, pair.sidecar.record) && !archiveRecordNext(pair.journal.record, pair.sidecar.record) {
+		return errSnajpagentArchive
+	}
+	return nil
+}
+
+func (pair *snajpagentArchivePair) reconcile() error {
 	if reflect.DeepEqual(pair.journal.record, pair.sidecar.record) {
 		return nil
 	}
-	if !archiveRecordNext(pair.journal.record, pair.sidecar.record) {
-		return errSnajpagentArchive
-	}
 	// Publication is sidecar first. If the caller was interrupted between the
 	// two renames, complete only that already validated transition.
-	pair.journal.record = pair.sidecar.record
 	if err := writeSnajpagentArchiveDocument(&pair.journal, pair.sidecar.record); err != nil {
 		return err
 	}
+	pair.journal.record = pair.sidecar.record
 	return nil
 }
 
@@ -299,35 +305,44 @@ func handleSnajpagentDelete(args []string, continuation bool) error {
 	if !continuation {
 		return writeSnajpagentShutdownSample(options)
 	}
+	options.continuation = true
 	scope, err := openSnajpagentArchiveCommand(options)
 	if err != nil {
 		return err
 	}
 	defer scope.close()
+	pair := scope.shutdownPair
+	if scope.shutdownErr != nil || scope.check(scope.ctx) != nil || pair.reconcile() != nil {
+		return errSnajpagentArchive
+	}
+	return continueSnajpagentShutdown(scope, pair)
+}
+
+func loadSnajpagentDeletePair(options snajpagentArchiveOptions) (*snajpagentArchivePair, error) {
 	journal, err := readSnajpagentArchiveDocument(filepath.Join(options.workspace, "worktrees", ".locks", options.slug+".removal.json"), 3, options)
 	if err != nil {
-		return errSnajpagentArchive
+		return nil, errSnajpagentArchive
 	}
 	recovery, ok := journal.value["recovery"].(string)
 	root := userstate.WorkspaceDirectory(options.stateRoot, "removed", options.workspace)
 	if !ok || filepath.Dir(recovery) != root || !strings.Contains(filepath.Base(recovery), "-"+options.slug+"-") {
-		return errSnajpagentArchive
+		return nil, errSnajpagentArchive
 	}
 	var directory unix.Stat_t
 	if unix.Lstat(recovery, &directory) != nil || directory.Mode&unix.S_IFMT != unix.S_IFDIR ||
 		directory.Mode&0o777 != 0o700 || directory.Uid != uint32(os.Geteuid()) {
-		return errSnajpagentArchive
+		return nil, errSnajpagentArchive
 	}
 	metadata, err := readSnajpagentArchiveDocument(filepath.Join(recovery, "recovery.json"), 3, options)
 	if err != nil {
-		return errSnajpagentArchive
+		return nil, errSnajpagentArchive
 	}
 	pair := &snajpagentArchivePair{journal: journal, sidecar: metadata}
-	if err := pair.reconcile([]string{"workspace", "slug", "operation_id", "state", "phase", "tracking", "force",
+	if err := pair.checkAgreement([]string{"workspace", "slug", "operation_id", "state", "phase", "tracking", "force",
 		"recovery", "created_at", "snajpagent_archive_operation", "snajpagent_selectors", "snajpagent_tracking"}); err != nil {
-		return errSnajpagentArchive
+		return nil, errSnajpagentArchive
 	}
-	return continueSnajpagentShutdown(scope, pair)
+	return pair, nil
 }
 
 func archiveRecordNext(before, after snajpagentArchiveRecord) bool {

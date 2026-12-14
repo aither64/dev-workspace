@@ -32,7 +32,7 @@ type snajpagentArchiveOptions struct {
 	hostProfile, transitionLock, authorityDir, slug, operation string
 	kind, archivedFrom                                         string
 	transitionFD, creationFD, runtimeFD                        int
-	worktree                                                   bool
+	worktree, continuation                                     bool
 }
 
 type snajpagentArchiveRecord = portalweb.SnajpagentArchiveRecord
@@ -45,6 +45,8 @@ type snajpagentArchiveCommandScope struct {
 	config                        portalweb.Config
 	gateway                       string
 	archiveFinalizedAt            string
+	shutdownPair                  *snajpagentArchivePair
+	shutdownErr                   error
 	check                         func(context.Context) error
 }
 
@@ -172,6 +174,7 @@ func writeSnajpagentShutdownSample(options snajpagentArchiveOptions) error {
 }
 
 func openSnajpagentArchiveCommand(options snajpagentArchiveOptions) (*snajpagentArchiveCommandScope, error) {
+	started := time.Now()
 	transition := os.NewFile(uintptr(options.transitionFD), "snajpagent archive transition")
 	var creation *os.File
 	if !options.worktree {
@@ -226,7 +229,14 @@ func openSnajpagentArchiveCommand(options snajpagentArchiveOptions) (*snajpagent
 	if err != nil || selectErr != nil || selected != options.packageRoot {
 		return fail()
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	// Inspect the exact pair while holding the inherited locks. Selection
+	// is read-only. Reconciliation still waits for installed admission.
+	var pair *snajpagentArchivePair
+	var pairErr error
+	if options.continuation {
+		pair, pairErr = loadSnajpagentShutdownPair(options)
+	}
+	ctx, cancel := context.WithDeadline(context.Background(), started.Add(snajpagentArchiveBudget(options, pair)))
 	registration := workspaceRegistrationCheck(options.registry)
 	serve := serveOptions{workspace: options.workspace, workspaceName: options.workspaceName,
 		userStateRoot: options.stateRoot, packageRoot: options.packageRoot, registrationMarker: options.registry,
@@ -302,7 +312,7 @@ func openSnajpagentArchiveCommand(options snajpagentArchiveOptions) (*snajpagent
 		TransitionLock: options.transitionLock, SnajpagentNew: services}
 	return &snajpagentArchiveCommandScope{ctx: ctx, cancel: cancel, options: options,
 		transition: transition, creation: creation, runtime: runtime, config: config,
-		gateway: authority.GatewayProvider, check: check}, nil
+		gateway: authority.GatewayProvider, check: check, shutdownPair: pair, shutdownErr: pairErr}, nil
 }
 
 func (s *snajpagentArchiveCommandScope) close() {
@@ -314,12 +324,19 @@ func (s *snajpagentArchiveCommandScope) close() {
 	s.runtime.Close()
 }
 
-func (s *snajpagentArchiveCommandScope) preflight(record *snajpagentArchiveRecord, drain bool) (portalweb.SnajpagentArchiveSample, error) {
-	var sample *portalweb.SnajpagentArchiveSample
-	if drain {
-		sample = &record.Sample
+func snajpagentArchiveBudget(options snajpagentArchiveOptions, pair *snajpagentArchivePair) time.Duration {
+	if options.continuation && !options.worktree && options.archivedFrom == "" &&
+		(options.kind == "archive" || options.kind == "delete") && pair != nil {
+		switch pair.sidecar.record.Phase {
+		case "sampled", "quiescing", "bound", "prepared", "draining":
+			return 90 * time.Second
+		}
 	}
-	options := s.preflightOptions(sample)
+	return 30 * time.Second
+}
+
+func (s *snajpagentArchiveCommandScope) preflight(record *snajpagentArchiveRecord) (portalweb.SnajpagentArchiveSample, error) {
+	options := s.preflightOptions(nil)
 	options.ExpectedRecord = record
 	current, err := portalweb.PreflightSnajpagentArchive(s.ctx, options)
 	if err != nil || s.check(s.ctx) != nil {

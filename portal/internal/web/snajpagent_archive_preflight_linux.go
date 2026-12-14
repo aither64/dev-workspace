@@ -48,11 +48,36 @@ type SnajpagentArchivePreflightOptions struct {
 }
 
 // PreflightSnajpagentArchive samples the original owner without changing it.
-// Once the caller supplies the exact durable prepared target, it may perform
-// that target's single host drain. Lifecycle publication and cleanup remain the
-// command owner's responsibility.
 func PreflightSnajpagentArchive(ctx context.Context, options SnajpagentArchivePreflightOptions) (SnajpagentArchiveSample, error) {
-	return preflightSnajpagentArchiveCommand(ctx, options, nil)
+	return preflightSnajpagentArchiveCommand(ctx, options, nil, nil)
+}
+
+// DrainSnajpagentArchive is the active command's prepared solo cut. Only
+// an uncertain Stop or an already-stopped re-entry can need reconciliation.
+func DrainSnajpagentArchive(ctx context.Context, options SnajpagentArchivePreflightOptions, fresh bool) error {
+	record := options.ExpectedRecord
+	if record == nil || record.Cohort != nil || record.Phase != "prepared" ||
+		options.DrainSample == nil || *options.DrainSample != record.Sample ||
+		options.ArchivedFrom != "" || !record.Valid(options.OperationID, options.Config.Workspace, options.Slug) {
+		return sessionlaunch.ErrHeld
+	}
+	return drainSnajpagentSolo(ctx, fresh, func(tryStopped *bool) error {
+		_, err := preflightSnajpagentArchiveCommand(ctx, options, nil, tryStopped)
+		return err
+	}, func() error {
+		return recoverSnajpagentArchiveDrain(ctx, options, record.Sample, true)
+	})
+}
+
+func drainSnajpagentSolo(ctx context.Context, fresh bool, live func(*bool) error, stopped func() error) error {
+	// Prepared does not say whether the solo command reached Stop. A
+	// reopened live owner needs the same sealed sample as a fresh one.
+	tryStopped := !fresh
+	err := live(&tryStopped)
+	if err == nil || !tryStopped || ctx.Err() != nil {
+		return err
+	}
+	return stopped()
 }
 
 type snajpagentArchiveCohortPreflight struct {
@@ -65,7 +90,7 @@ type snajpagentArchiveCohortPreflight struct {
 // SampleSnajpagentArchiveCohort captures one complete, passive cohort cut.
 func SampleSnajpagentArchiveCohort(ctx context.Context, options SnajpagentArchivePreflightOptions) (SnajpagentArchiveRecord, error) {
 	var team snajpagentArchiveCohortPreflight
-	sample, err := preflightSnajpagentArchiveCommand(ctx, options, &team)
+	sample, err := preflightSnajpagentArchiveCommand(ctx, options, &team, nil)
 	if err != nil {
 		return SnajpagentArchiveRecord{}, err
 	}
@@ -103,20 +128,21 @@ func RecheckSnajpagentArchiveCohort(ctx context.Context, options SnajpagentArchi
 		}
 	}
 	team := snajpagentArchiveCohortPreflight{previous: &record}
-	if _, err := preflightSnajpagentArchiveCommand(ctx, options, &team); err != nil {
+	if _, err := preflightSnajpagentArchiveCommand(ctx, options, &team, nil); err != nil {
 		return SnajpagentArchiveRecord{}, err
 	}
 	return team.reconciled, nil
 }
 
 func preflightSnajpagentArchiveCommand(ctx context.Context, options SnajpagentArchivePreflightOptions,
-	team *snajpagentArchiveCohortPreflight,
+	team *snajpagentArchiveCohortPreflight, tryStopped *bool,
 ) (SnajpagentArchiveSample, error) {
 	var zero SnajpagentArchiveSample
 	config := options.Config
 	installed := config.SnajpagentNew
 	if options.Check == nil || installed == nil || installed.CheckAuthority == nil ||
-		options.Transition == nil || options.Creation == nil || options.Runtime == nil || ctx.Done() == nil {
+		options.Transition == nil || options.Creation == nil || options.Runtime == nil || ctx.Done() == nil ||
+		(options.DrainSample != nil) != (tryStopped != nil) {
 		return zero, sessionlaunch.ErrHeld
 	}
 	teams, err := agentteams.LoadInstalled(config.PackageRoot)
@@ -266,20 +292,27 @@ func preflightSnajpagentArchiveCommand(ctx context.Context, options SnajpagentAr
 			}
 		}
 	}
-	if options.DrainSample != nil {
-		if installed.ManagedSessionV1 && (options.ExpectedRecord == nil ||
-			options.ExpectedRecord.Phase != "prepared" || options.ExpectedRecord.Sample != *options.DrainSample ||
-			!options.ExpectedRecord.Valid(options.OperationID, scope.Workspace, scope.Slug)) {
+	if tryStopped != nil {
+		// Once the live cut is available, a mismatch or a failure after
+		// acknowledgement must hold. Only an uncertain Stop can recover.
+		*tryStopped = false
+		if *options.DrainSample != sample {
 			return zero, sessionlaunch.ErrHeld
 		}
 		current := sessionlifecycle.Retained{Binding: lead.Binding, Descriptor: lead.Spec.Descriptor,
 			Invocation: lead.Running.InvocationRef}
-		if *options.DrainSample != sample {
+		drainCheck := func(ctx context.Context) error {
+			return checkSnajpagentActiveDrain(ctx, options, *options.ExpectedRecord, check)
+		}
+		if drainCheck(ctx) != nil {
 			return zero, sessionlaunch.ErrHeld
 		}
-		proof, err := (sessionlifecycle.Controller{Host: host}).Stop(ctx, current, sample.Target)
-		if err != nil || proof.Target() != sample.Target || check(ctx) != nil {
-			return zero, errors.Join(err, sessionlaunch.ErrHeld)
+		if err := stopSnajpagentArchiveHost(ctx, host, current, sample.Target); err != nil {
+			*tryStopped = true
+			return zero, err
+		}
+		if _, err := observeSnajpagentArchiveStopped(ctx, host, sample.Target, drainCheck); err != nil {
+			return zero, err
 		}
 		if err := proveSnajpagentArchiveStopped(ctx, sample, check); err != nil {
 			return zero, err
@@ -288,6 +321,9 @@ func preflightSnajpagentArchiveCommand(ctx context.Context, options SnajpagentAr
 			if err := proveSnajpagentTerminalLeadPage(ctx, scope, lead, *options.ExpectedRecord, check); err != nil {
 				return zero, err
 			}
+		}
+		if drainCheck(ctx) != nil {
+			return zero, sessionlaunch.ErrHeld
 		}
 	}
 	return sample, nil
@@ -324,12 +360,16 @@ func checkSnajpagentArchiveOperation(options SnajpagentArchivePreflightOptions) 
 	return nil
 }
 
-// RecoverSnajpagentArchiveDrain proves an already stopped exact target after
-// a lost host reply. The positive native preparation is supplied by the
-// caller's durable record; this path never reconnects to the stopped owner or
-// issues another native action.
+// RecoverSnajpagentArchiveDrain passively reproves an already published
+// drain. Only DrainSnajpagentArchive can request a terminal acknowledgement.
 func RecoverSnajpagentArchiveDrain(ctx context.Context, options SnajpagentArchivePreflightOptions,
 	sample SnajpagentArchiveSample,
+) error {
+	return recoverSnajpagentArchiveDrain(ctx, options, sample, false)
+}
+
+func recoverSnajpagentArchiveDrain(ctx context.Context, options SnajpagentArchivePreflightOptions,
+	sample SnajpagentArchiveSample, reconcile bool,
 ) error {
 	config := options.Config
 	installed := config.SnajpagentNew
@@ -482,7 +522,25 @@ func RecoverSnajpagentArchiveDrain(ctx context.Context, options SnajpagentArchiv
 	if err := checkSnajpagentArchiveDeliveries(ctx, scope, sample, check, continuity...); err != nil {
 		return err
 	}
-	if err := verifySnajpagentDrainedLead(ctx, host, lead, facts.ReceiptSHA256, sample, check); err != nil {
+	current, err := retainedSnajpagentDrainedLead(lead, facts.ReceiptSHA256, sample)
+	if err != nil || host.ValidateRequest(current.Descriptor, sample.Target.Invocation.RequestRef) != nil {
+		return sessionlaunch.ErrHeld
+	}
+	stopped, err := observeSnajpagentArchiveStopped(ctx, host, sample.Target, check)
+	if err != nil {
+		return err
+	}
+	if reconcile {
+		if err := proveSnajpagentArchiveStopped(ctx, sample, check); err != nil {
+			return err
+		}
+		if err := reconcileSnajpagentArchiveStop(ctx, host, current, sample.Target, stopped, func(ctx context.Context) error {
+			return checkSnajpagentActiveDrain(ctx, options, *options.ExpectedRecord, check)
+		}); err != nil {
+			return err
+		}
+	}
+	if err := proveSnajpagentArchiveStopped(ctx, sample, check); err != nil {
 		return err
 	}
 	if installed.ManagedSessionV1 {
@@ -497,8 +555,12 @@ func RecoverSnajpagentArchiveDrain(ctx context.Context, options SnajpagentArchiv
 		if err := verifySnajpagentArchivedCommunication(ctx, scope, sample, continuity[0], check, installed.deliveryStoreVersion()); err != nil {
 			return err
 		}
-		_, err := readArchivedSnajpagentStop(ctx, scope.UserStateRoot, archiveCommunicationRef(sample), sample.Journal, continuity[0], check)
-		return err
+		if _, err := readArchivedSnajpagentStop(ctx, scope.UserStateRoot, archiveCommunicationRef(sample), sample.Journal, continuity[0], check); err != nil {
+			return err
+		}
+	}
+	if reconcile {
+		return checkSnajpagentActiveDrain(ctx, options, *options.ExpectedRecord, check)
 	}
 	return nil
 }
@@ -579,27 +641,102 @@ func readSnajpagentLifecycleReceipt(scope SnajpagentReceiptScope) (snajpagentCre
 	return receipt, data, errors.Join(err, dir.Close())
 }
 
-func verifySnajpagentDrainedLead(ctx context.Context, host *hostcontroller.Controller, lead sessionlaunch.LeadCustody,
-	receiptSHA string, sample SnajpagentArchiveSample, check func(context.Context) error,
-) error {
+func retainedSnajpagentDrainedLead(lead sessionlaunch.LeadCustody, receiptSHA string,
+	sample SnajpagentArchiveSample,
+) (sessionlifecycle.Retained, error) {
 	ready, err := json.Marshal(lead)
 	sequence, operation, originErr := lead.Origin()
 	if err != nil || originErr != nil || planDigest(string(ready)) != sample.ReadySHA256 || receiptSHA != sample.ReceiptSHA256 ||
 		lead.Owner != sample.Owner || sample.InitialSequence != sequence || sample.InitialRequestID != operation {
-		return sessionlaunch.ErrHeld
+		return sessionlifecycle.Retained{}, sessionlaunch.ErrHeld
 	}
 	current := sessionlifecycle.Retained{Binding: lead.Binding, Descriptor: lead.Spec.Descriptor,
 		Invocation: lead.Running.InvocationRef}
-	target, err := current.Target()
-	if err != nil || target != sample.Target || host.ValidateRequest(current.Descriptor, target.Invocation.RequestRef) != nil {
+	if target, err := current.Target(); err != nil || target != sample.Target {
+		return sessionlifecycle.Retained{}, sessionlaunch.ErrHeld
+	}
+	return current, nil
+}
+
+func verifySnajpagentDrainedLead(ctx context.Context, host *hostcontroller.Controller, lead sessionlaunch.LeadCustody,
+	receiptSHA string, sample SnajpagentArchiveSample, check func(context.Context) error,
+) error {
+	current, err := retainedSnajpagentDrainedLead(lead, receiptSHA, sample)
+	if err != nil || host.ValidateRequest(current.Descriptor, sample.Target.Invocation.RequestRef) != nil {
 		return sessionlaunch.ErrHeld
 	}
-	observed, err := host.InspectCurrent(ctx, target.Invocation)
-	if err != nil || observed.InvocationRef != target.Invocation || observed.Outcome != hostcontroller.Stopped ||
-		observed.MainPID != 0 || check(ctx) != nil {
-		return errors.Join(err, sessionlaunch.ErrHeld)
+	if _, err := observeSnajpagentArchiveStopped(ctx, host, sample.Target, check); err != nil {
+		return err
 	}
 	return proveSnajpagentArchiveStopped(ctx, sample, check)
+}
+
+type snajpagentArchiveDrainHost interface {
+	sessionlifecycle.Host
+	InspectCurrent(context.Context, hostcontroller.InvocationRef) (hostcontroller.HostObservation, error)
+}
+
+func stopSnajpagentArchiveHost(ctx context.Context, host snajpagentArchiveDrainHost, current sessionlifecycle.Retained,
+	target sessionlifecycle.StopTarget,
+) error {
+	proof, err := (sessionlifecycle.Controller{Host: host}).Stop(ctx, current, target)
+	if err != nil || proof.Target() != target {
+		return errors.Join(err, sessionlaunch.ErrHeld)
+	}
+	return nil
+}
+
+func snajpagentArchiveHostStopped(got hostcontroller.HostObservation, target sessionlifecycle.StopTarget) bool {
+	return got.InvocationRef == target.Invocation && got.Outcome == hostcontroller.Stopped &&
+		got.MainPID == 0 && got.ErrorCode == ""
+}
+
+func observeSnajpagentArchiveStopped(ctx context.Context, host snajpagentArchiveDrainHost, target sessionlifecycle.StopTarget,
+	check func(context.Context) error,
+) (hostcontroller.HostObservation, error) {
+	if ctx.Err() != nil || check(ctx) != nil {
+		return hostcontroller.HostObservation{}, sessionlaunch.ErrHeld
+	}
+	got, err := host.InspectCurrent(ctx, target.Invocation)
+	if err != nil || !snajpagentArchiveHostStopped(got, target) || check(ctx) != nil || ctx.Err() != nil {
+		return hostcontroller.HostObservation{}, errors.Join(err, sessionlaunch.ErrHeld)
+	}
+	return got, nil
+}
+
+// Under the original command's continuous exclusion, a current terminal
+// observation allows only reconciliation of the original host receipt.
+func reconcileSnajpagentArchiveStop(ctx context.Context, host snajpagentArchiveDrainHost,
+	current sessionlifecycle.Retained, target sessionlifecycle.StopTarget, stopped hostcontroller.HostObservation,
+	check func(context.Context) error,
+) error {
+	if !snajpagentArchiveHostStopped(stopped, target) || ctx.Err() != nil || check(ctx) != nil {
+		return sessionlaunch.ErrHeld
+	}
+	if err := stopSnajpagentArchiveHost(ctx, host, current, target); err != nil {
+		return err
+	}
+	got, err := observeSnajpagentArchiveStopped(ctx, host, target, check)
+	if err != nil || got != stopped {
+		return errors.Join(err, sessionlaunch.ErrHeld)
+	}
+	return nil
+}
+
+func checkSnajpagentActiveDrain(ctx context.Context, options SnajpagentArchivePreflightOptions,
+	record SnajpagentArchiveRecord, check func(context.Context) error,
+) error {
+	locks := snajpagentArchiveLocks{transition: options.Transition, creation: options.Creation, runtime: options.Runtime}
+	server := Server{config: options.Config}
+	if ctx.Err() != nil || check(ctx) != nil || !server.archiveLocksCurrent(options.Slug, locks) ||
+		matchingArchiveCohortOperation(options, record) != nil {
+		return sessionlaunch.ErrHeld
+	}
+	tracking, err := session.FindSnajpagentTracking(options.Config.Workspace, options.Slug)
+	if err != nil || tracking.Archived || tracking.Lifecycle != "active" || tracking.ArchiveOperationID != "" {
+		return sessionlaunch.ErrHeld
+	}
+	return ctx.Err()
 }
 
 // ProveSnajpagentArchivedStopped returns the original drained archive evidence
@@ -613,7 +750,7 @@ func ProveSnajpagentArchivedStopped(ctx context.Context, options SnajpagentArchi
 		return SnajpagentArchiveRecord{}, err
 	}
 	if record.Cohort != nil {
-		if err := ProveSnajpagentCohortDrain(ctx, options, record, false); err != nil {
+		if err := ProveSnajpagentCohortDrain(ctx, options, record); err != nil {
 			return SnajpagentArchiveRecord{}, err
 		}
 		return record, nil

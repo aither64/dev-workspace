@@ -102,7 +102,7 @@ func continueSnajpagentCohortShutdown(scope *snajpagentArchiveCommandScope, pair
 	record := pair.journal.record
 	options := scope.preflightOptions(nil)
 	if options.ArchivedFrom != "" {
-		if record.Phase != "drained" || portalweb.ProveSnajpagentCohortDrain(scope.ctx, options, record, false) != nil {
+		if record.Phase != "drained" || portalweb.ProveSnajpagentCohortDrain(scope.ctx, options, record) != nil {
 			return errSnajpagentArchive
 		}
 		return json.NewEncoder(os.Stdout).Encode(record)
@@ -145,15 +145,21 @@ func continueSnajpagentCohortShutdown(scope *snajpagentArchiveCommandScope, pair
 			return err
 		}
 	}
-	if record.Phase != "draining" && record.Phase != "drained" ||
-		portalweb.ProveSnajpagentCohortDrain(scope.ctx, options, record, fresh) != nil || scope.check(scope.ctx) != nil {
-		return errSnajpagentArchive
-	}
-	if record.Phase == "draining" {
+	switch record.Phase {
+	case "draining":
+		if portalweb.DrainSnajpagentArchiveCohort(scope.ctx, options, record, fresh) != nil || scope.check(scope.ctx) != nil {
+			return errSnajpagentArchive
+		}
 		record.Phase, record.Drained = "drained", &record.Sample.Target
 		if err := pair.persist(record); err != nil {
 			return err
 		}
+	case "drained":
+		if portalweb.ProveSnajpagentCohortDrain(scope.ctx, options, record) != nil || scope.check(scope.ctx) != nil {
+			return errSnajpagentArchive
+		}
+	default:
+		return errSnajpagentArchive
 	}
 	return json.NewEncoder(os.Stdout).Encode(record)
 }

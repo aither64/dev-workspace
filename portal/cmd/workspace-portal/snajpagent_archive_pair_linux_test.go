@@ -11,6 +11,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
@@ -21,6 +23,14 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 	portalweb "github.com/aither64/dev-workspace/portal/internal/web"
 )
+
+func readSnajpagentArchivePair(options snajpagentArchiveOptions) (*snajpagentArchivePair, error) {
+	pair, err := loadSnajpagentShutdownPair(options)
+	if err != nil {
+		return nil, err
+	}
+	return pair, pair.reconcile()
+}
 
 func TestSnajpagentArchivePairPersistsOnlyForwardReceiptTransitions(t *testing.T) {
 	workspace := t.TempDir()
@@ -196,6 +206,14 @@ func TestSnajpagentArchivePairPersistsOnlyForwardReceiptTransitions(t *testing.T
 	// Simulate interruption after the sidecar-first publication.
 	if err := writeSnajpagentArchiveDocument(&pair.sidecar, prepared); err != nil {
 		t.Fatal(err)
+	}
+	selected, err := loadSnajpagentShutdownPair(options)
+	if err != nil || selected.journal.record.Phase != "bound" || selected.sidecar.record.Phase != "prepared" {
+		t.Fatalf("read-only deadline selection reconciled the pair: %v", err)
+	}
+	stillBound, err := readSnajpagentArchiveDocument(selected.journal.path, 6, options)
+	if err != nil || stillBound.record.Phase != "bound" {
+		t.Fatalf("read-only deadline selection changed the journal: %v", err)
 	}
 	recovered, err := readSnajpagentArchivePair(options)
 	if err != nil || recovered.journal.record.Phase != "prepared" || !reflect.DeepEqual(recovered.sidecar.record, recovered.journal.record) {
@@ -421,5 +439,51 @@ func TestSnajpagentArchivePairPersistsOnlyForwardReceiptTransitions(t *testing.T
 	removal["operation_id"], removal["phase"] = options.operation, "thread_retired"
 	if _, err := read(); err == nil {
 		t.Fatal("bound record was treated as drained after retirement")
+	}
+}
+
+func TestSnajpagentArchiveContinuationDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name, kind, from, phase string
+		continuation, worktree  bool
+		want                    time.Duration
+	}{
+		{name: "active Archive", kind: "archive", continuation: true, phase: "sampled", want: 90 * time.Second},
+		{name: "active Delete", kind: "delete", continuation: true, phase: "draining", want: 90 * time.Second},
+		{name: "prepared recovery", kind: "archive", continuation: true, phase: "prepared", want: 90 * time.Second},
+		{name: "initial sample", kind: "archive", phase: "sampled", want: 30 * time.Second},
+		{name: "drained", kind: "archive", continuation: true, phase: "drained", want: 30 * time.Second},
+		{name: "archive completion sidecar only", kind: "archive", continuation: true, want: 30 * time.Second},
+		{name: "archived Delete", kind: "delete", from: "archive", continuation: true, phase: "drained", want: 30 * time.Second},
+		{name: "rejected", kind: "archive", continuation: true, phase: "rejected", want: 30 * time.Second},
+		{name: "Revive", kind: "revive", from: "archive", phase: "drained", want: 30 * time.Second},
+		{name: "worktree", worktree: true, want: 30 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			options := snajpagentArchiveOptions{kind: tc.kind, archivedFrom: tc.from, continuation: tc.continuation, worktree: tc.worktree}
+			var pair *snajpagentArchivePair
+			if tc.phase != "" {
+				pair = &snajpagentArchivePair{sidecar: snajpagentArchiveDocument{record: snajpagentArchiveRecord{Phase: tc.phase}}}
+			}
+			budget := snajpagentArchiveBudget(options, pair)
+			if budget != tc.want {
+				t.Fatalf("budget = %v, want %v", budget, tc.want)
+			}
+			synctest.Test(t, func(t *testing.T) {
+				started := time.Now()
+				// The initial pair and scope work has consumed five seconds
+				// when the command installs its original absolute deadline.
+				time.Sleep(5 * time.Second)
+				ctx, cancel := context.WithDeadline(t.Context(), started.Add(budget))
+				defer cancel()
+				for range 18 {
+					time.Sleep(1848 * time.Millisecond)
+				}
+				wantExpired := budget == 30*time.Second
+				if expired := errors.Is(ctx.Err(), context.DeadlineExceeded); expired != wantExpired {
+					t.Fatalf("modeled cohort host work expired=%t, want %t", expired, wantExpired)
+				}
+			})
+		})
 	}
 }

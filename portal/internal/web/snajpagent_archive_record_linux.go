@@ -338,7 +338,7 @@ func (s *Server) openSnajpagentArchivedHistoryLocked(ctx context.Context, scope 
 	if record.Cohort != nil {
 		options := SnajpagentArchivePreflightOptions{Config: s.config, Slug: scope.Slug, OperationID: record.OperationID,
 			ArchivedFrom: record.OperationID, Transition: transition, Runtime: lockFile, Check: checkFrozen}
-		if err := proveSnajpagentCohortDrain(ctx, options, record, false, true); err != nil {
+		if err := proveSnajpagentCohortDrain(ctx, options, record, false, false, true); err != nil {
 			return nil, err
 		}
 	}

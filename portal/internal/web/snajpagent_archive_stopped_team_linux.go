@@ -18,26 +18,32 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 )
 
-// ProveSnajpagentCohortDrain joins the exact original stopped host to all
-// stopped writer locks. When issue is true the caller has just rechecked the
-// complete prepared cut. A stopped observation always skips the host effect.
+// ProveSnajpagentCohortDrain passively reproves the original drained cohort.
 func ProveSnajpagentCohortDrain(ctx context.Context, options SnajpagentArchivePreflightOptions,
-	record SnajpagentArchiveRecord, issue bool,
+	record SnajpagentArchiveRecord,
 ) error {
-	return proveSnajpagentCohortDrain(ctx, options, record, issue, false)
+	return proveSnajpagentCohortDrain(ctx, options, record, false, false, false)
+}
+
+// DrainSnajpagentArchiveCohort is the active command's recovery boundary.
+// Only the fresh transition to draining may stop a running host.
+func DrainSnajpagentArchiveCohort(ctx context.Context, options SnajpagentArchivePreflightOptions,
+	record SnajpagentArchiveRecord, fresh bool,
+) error {
+	return proveSnajpagentCohortDrain(ctx, options, record, true, fresh, false)
 }
 
 func proveSnajpagentCohortDrain(ctx context.Context, options SnajpagentArchivePreflightOptions,
-	record SnajpagentArchiveRecord, issue, coldRead bool,
+	record SnajpagentArchiveRecord, active, fresh, coldRead bool,
 ) error {
 	config, installed := options.Config, options.Config.SnajpagentNew
 	scope := SnajpagentReceiptScope{WorkspaceName: config.WorkspaceName, Workspace: config.Workspace,
 		UserStateRoot: config.UserStateRoot, Slug: options.Slug}
 	if !scope.valid() || ctx.Done() == nil || options.Check == nil || installed == nil || installed.CheckAuthority == nil ||
 		installed.CheckTeam == nil || record.Cohort == nil ||
-		!record.Valid(record.OperationID, scope.Workspace, scope.Slug) || record.Phase != "draining" && record.Phase != "drained" ||
-		issue && (record.Phase != "draining" || options.ArchivedFrom != "" || coldRead) ||
-		coldRead && (options.ArchivedFrom == "" || record.Phase != "drained") {
+		!record.Valid(record.OperationID, scope.Workspace, scope.Slug) ||
+		active && (record.Phase != "draining" || options.ArchivedFrom != "" || coldRead) ||
+		!active && record.Phase != "drained" || coldRead && options.ArchivedFrom == "" {
 		return sessionlaunch.ErrHeld
 	}
 	locks := snajpagentArchiveLocks{transition: options.Transition, creation: options.Creation, runtime: options.Runtime}
@@ -101,7 +107,7 @@ func proveSnajpagentCohortDrain(ctx context.Context, options SnajpagentArchivePr
 	if tracking.Archived {
 		_, finalized, err := readSnajpagentArchivedRecord(scope, record.OperationID)
 		if err != nil || !matchesSnajpagentArchivedTracking(tracking, receipt, record.OperationID) || tracking.FinalizedAt != finalized ||
-			!matchesRetainedSnajpagentArchivedPrivacy(scope, facts.Sensitive) || issue {
+			!matchesRetainedSnajpagentArchivedPrivacy(scope, facts.Sensitive) || active {
 			return sessionlaunch.ErrHeld
 		}
 	} else {
@@ -109,7 +115,7 @@ func proveSnajpagentCohortDrain(ctx context.Context, options SnajpagentArchivePr
 		projected.Lifecycle = "active"
 		if !matchesSnajpagentTracking(&projected, receipt, "ready") || !matchesRetainedSnajpagentPrivacy(scope, facts.Sensitive) ||
 			tracking.ArchiveOperationID != "" && (tracking.ArchiveOperationID != record.OperationID ||
-				tracking.FinalizedAt != options.InProgressFinalizedAt || issue) {
+				tracking.FinalizedAt != options.InProgressFinalizedAt || active) {
 			return sessionlaunch.ErrHeld
 		}
 	}
@@ -145,31 +151,23 @@ func proveSnajpagentCohortDrain(ctx context.Context, options SnajpagentArchivePr
 	if err != nil || host.ValidateRequest(retained.Descriptor, target.Invocation.RequestRef) != nil || check(ctx) != nil {
 		return errors.Join(err, sessionlaunch.ErrHeld)
 	}
-	observe := func(ctx context.Context) (hostcontroller.HostObservation, error) {
-		got, err := host.InspectCurrent(ctx, target.Invocation)
-		if err != nil || got.InvocationRef != target.Invocation || got.ErrorCode != "" || check(ctx) != nil {
-			return got, errors.Join(err, sessionlaunch.ErrHeld)
+	pageCheck := func(ctx context.Context) error {
+		if ctx.Err() != nil || check(ctx) != nil || team.verify(ctx, team.original, binding) != nil {
+			return sessionlaunch.ErrHeld
 		}
-		return got, nil
+		return ctx.Err()
 	}
-	observed, err := observe(ctx)
+	finalCheck := pageCheck
+	if active {
+		finalCheck = func(ctx context.Context) error {
+			return checkSnajpagentActiveDrain(ctx, options, record, pageCheck)
+		}
+	}
+	cut, err := stopSnajpagentArchiveCohortHost(ctx, host, retained, target, lead.Running, active, fresh, finalCheck)
 	if err != nil {
 		return err
 	}
-	if observed.Outcome == hostcontroller.Running && issue {
-		if observed != lead.Running || check(ctx) != nil {
-			return sessionlaunch.ErrHeld
-		}
-		proof, err := (sessionlifecycle.Controller{Host: host}).Stop(ctx, retained, target)
-		if err != nil || proof.Target() != target {
-			return errors.Join(err, sessionlaunch.ErrHeld)
-		}
-		observed, err = observe(ctx)
-	}
-	if err != nil || observed.Outcome != hostcontroller.Stopped || observed.MainPID != 0 {
-		return errors.Join(err, sessionlaunch.ErrHeld)
-	}
-	if err := proveSnajpagentArchiveCohortFiles(ctx, record, check); err != nil {
+	if err := proveSnajpagentArchiveCohortFiles(ctx, record, pageCheck); err != nil {
 		return err
 	}
 
@@ -178,13 +176,7 @@ func proveSnajpagentCohortDrain(ctx context.Context, options SnajpagentArchivePr
 		return err
 	}
 	if !coldRead && installed.ManagedSessionV1 {
-		pageCheck := func(ctx context.Context) error {
-			current, err := observe(ctx)
-			if err != nil || current != observed || team.verify(ctx, team.original, binding) != nil {
-				return sessionlaunch.ErrHeld
-			}
-			return check(ctx)
-		}
+
 		if err := proveSnajpagentStoppedProtectedPage(ctx, archiveCommunicationRef(sample), sample.Journal, continuity,
 			sample.InitialSequence, sample.InitialRequestID, nil, pageCheck); err != nil {
 			return err
@@ -213,22 +205,47 @@ func proveSnajpagentCohortDrain(ctx context.Context, options SnajpagentArchivePr
 			return err
 		}
 	}
-	if _, err := readArchivedSnajpagentStop(ctx, scope.UserStateRoot, archiveCommunicationRef(sample), sample.Journal, continuity,
-		func(ctx context.Context) error {
-			current, err := observe(ctx)
-			if err != nil || current != observed {
-				return sessionlaunch.ErrHeld
-			}
-			return check(ctx)
-		}); err != nil {
+	if _, err := readArchivedSnajpagentStop(ctx, scope.UserStateRoot, archiveCommunicationRef(sample), sample.Journal, continuity, pageCheck); err != nil {
 		return err
 	}
 
-	current, err := observe(ctx)
-	if err != nil || current != observed || team.verify(ctx, team.original, binding) != nil {
+	current, err := observeSnajpagentArchiveStopped(ctx, host, target, finalCheck)
+	if err != nil || current != cut {
 		return errors.Join(err, sessionlaunch.ErrHeld)
 	}
-	return check(ctx)
+	return finalCheck(ctx)
+}
+
+// Hold the same cohort exclusion across the current observation, optional
+// acknowledgement, and the stopped proof. A successful Stop acknowledgement
+// stays authoritative through local proof failure in this command.
+func stopSnajpagentArchiveCohortHost(ctx context.Context, host snajpagentArchiveDrainHost, retained sessionlifecycle.Retained,
+	target sessionlifecycle.StopTarget, running hostcontroller.HostObservation, active, fresh bool,
+	check func(context.Context) error,
+) (hostcontroller.HostObservation, error) {
+	if !active {
+		return observeSnajpagentArchiveStopped(ctx, host, target, check)
+	}
+	if ctx.Err() != nil || check(ctx) != nil {
+		return hostcontroller.HostObservation{}, sessionlaunch.ErrHeld
+	}
+	observed, err := host.InspectCurrent(ctx, target.Invocation)
+	if err != nil || observed.InvocationRef != target.Invocation || observed.ErrorCode != "" || check(ctx) != nil {
+		return hostcontroller.HostObservation{}, errors.Join(err, sessionlaunch.ErrHeld)
+	}
+	if fresh && observed == running && observed.Outcome == hostcontroller.Running {
+		if err := stopSnajpagentArchiveHost(ctx, host, retained, target); err == nil {
+			return observeSnajpagentArchiveStopped(ctx, host, target, check)
+		}
+		observed, err = observeSnajpagentArchiveStopped(ctx, host, target, check)
+		if err != nil {
+			return hostcontroller.HostObservation{}, err
+		}
+	}
+	if err := reconcileSnajpagentArchiveStop(ctx, host, retained, target, observed, check); err != nil {
+		return hostcontroller.HostObservation{}, err
+	}
+	return observed, nil
 }
 
 func proveSnajpagentArchiveCohortFiles(ctx context.Context, record SnajpagentArchiveRecord,
