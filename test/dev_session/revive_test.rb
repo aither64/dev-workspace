@@ -28,6 +28,18 @@ class DevSessionTest < Minitest::Test
   end
 
   def test_snajpagent_revive_keeps_schema_eight_and_retries_the_original_operation
+    assert_snajpagent_revive_tracking
+  end
+
+  def test_snajpagent_fork_revive_preserves_fork_provenance_after_lost_reply
+    assert_snajpagent_revive_tracking(fork: true)
+  end
+
+  def test_snajpagent_cold_only_upload_stays_archived_when_revive_preflight_holds
+    assert_snajpagent_revive_tracking(cold_only: true)
+  end
+
+  def assert_snajpagent_revive_tracking(fork: false, cold_only: false)
     with_workspace do |workspace|
       slug = '2026-06-06-managed-revive'
       archive_operation = 'a' * 64
@@ -53,6 +65,12 @@ class DevSessionTest < Minitest::Test
         'repositories' => [], 'creation' => {'state' => 'ready', 'goal_sha256' => 'e' * 64, 'initial_goal_sent' => true},
         'archive_operation_id' => archive_operation, 'finalized_at' => '2026-06-06T00:00:00Z'
       }
+      if fork
+        manifest['creation'] = {'state' => 'ready'}
+        manifest['forked_from'] = '2026-06-05-fork-parent'
+      elsif cold_only
+        manifest['creation']['goal_sha256'] = Digest::SHA256.hexdigest('')
+      end
       File.write(File.join(archived, 'portal.yml'), YAML.dump(manifest))
       commit_archive_move(workspace, slug)
 
@@ -84,6 +102,7 @@ class DevSessionTest < Minitest::Test
         %w[transition creation runtime].each { |name| IO.for_fd(Integer(flags.fetch('--' + name + '-fd')), autoclose: false).stat }
         File.open(#{calls.inspect}, 'a') { |file| file.puts(action) }
         if action == 'revive-preflight'
+          exit 8 if #{cold_only}
           puts JSON.generate('schema' => 1, 'archive_sha256' => #{sealed_archive.inspect})
         elsif action == 'revive-continue'
           journal = JSON.parse(File.read(#{journal_path.inspect}))
@@ -106,6 +125,15 @@ class DevSessionTest < Minitest::Test
           refute(File.exist?(journal_path))
           refute(File.exist?(calls))
           File.unlink(roster)
+          if cold_only
+            held = assert_raises(DevSession::CommandError, &revive)
+            assert_equal(8, held.status.exitstatus, held.message)
+            assert_equal(['revive-preflight'], File.readlines(calls, chomp: true))
+            assert_equal(manifest, YAML.safe_load_file(File.join(archived, 'portal.yml')))
+            refute(File.exist?(journal_path))
+            refute(File.exist?(File.join(workspace, 'work', slug)))
+            next
+          end
 
           interruption = assert_raises(DevSession::CommandError, &revive)
           assert_equal(9, interruption.status.exitstatus, interruption.message)

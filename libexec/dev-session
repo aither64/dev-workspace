@@ -10357,7 +10357,7 @@ module DevSession
     def snajpagent_revive_preflight!(slug, manifest, operation_id)
       archive_operation = manifest['archive_operation_id']
       unless manifest['schema'] == 8 && manifest.dig('creation', 'state') == 'ready' &&
-             WorkspaceSessionBackends.hex?(archive_operation) && !manifest.key?('forked_from')
+             WorkspaceSessionBackends.hex?(archive_operation)
         raise Error, "invalid managed snajpagent revive tracking: #{slug}"
       end
       snajpagent_archive_command('revive-preflight', slug, archive_operation, revive_operation_id: operation_id)

@@ -12,7 +12,11 @@ class DevSessionTest < Minitest::Test
     assert_snajpagent_archive_recovers_exact_sidecar(resumed: true)
   end
 
-  def assert_snajpagent_archive_recovers_exact_sidecar(resumed:)
+  def test_snajpagent_fork_archive_retains_state_only_creation_after_revive
+    assert_snajpagent_archive_recovers_exact_sidecar(resumed: true, fork: true)
+  end
+
+  def assert_snajpagent_archive_recovers_exact_sidecar(resumed:, fork: false)
     with_workspace do |workspace|
       slug, operation = '2026-06-06-managed-archive', 'a' * 64
       state = File.join(workspace, '.xdg-state', 'dev-workspaces')
@@ -29,6 +33,10 @@ class DevSessionTest < Minitest::Test
         'schema' => 8, 'slug' => slug, 'backend' => {'kind' => 'snajpagent', 'contract' => 1, 'session_incarnation' => 'b' * 64},
         'repositories' => [], 'creation' => {'state' => 'ready', 'goal_sha256' => 'c' * 64, 'initial_goal_sent' => true}
       }
+      if fork
+        manifest['creation'] = {'state' => 'ready'}
+        manifest['forked_from'] = '2026-06-05-fork-parent'
+      end
       File.write(File.join(original, 'portal.yml'), YAML.dump(manifest))
       commit_terminal_tracking_only(workspace, slug, lifecycle: 'active')
       binding_dir = WorkspaceSessionBackends.binding_directory(state, workspace)
@@ -59,6 +67,7 @@ class DevSessionTest < Minitest::Test
       helper = File.join(package, 'bin', 'workspace-portal')
       FileUtils.mkdir_p(File.dirname(helper))
       sample = {'communication_sha256' => 'f' * 64}
+      sample.merge!('initial_seq' => 2, 'initial_request_id' => '9' * 32) if fork
       record = {'schema' => resumed ? 5 : 2, 'phase' => 'sampled', 'operation_id' => operation,
                 'sample' => sample, 'prepare' => {'Generation' => 0}}
       if resumed
@@ -142,7 +151,9 @@ class DevSessionTest < Minitest::Test
           refute(File.exist?(sidecar_path))
           result = YAML.safe_load_file(File.join(workspace, 'archive', slug, 'portal.yml'))
           assert_equal([8, operation, manifest['creation']], result.values_at('schema', 'archive_operation_id', 'creation'))
+          assert_equal(manifest['forked_from'], result['forked_from']) if fork
           terminal = JSON.parse(File.read(terminal_path)).fetch('snajpagent')
+          assert_equal([2, '9' * 32], terminal.fetch('sample').values_at('initial_seq', 'initial_request_id')) if fork
           assert_equal(record['schema'], terminal['schema'])
           if resumed
             assert_equal(record.fetch('completed_resume'), terminal.fetch('completed_resume'))
