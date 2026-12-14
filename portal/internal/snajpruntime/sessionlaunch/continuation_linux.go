@@ -94,7 +94,7 @@ func (r continuation) validate(spec Spec) error {
 		if r.Resume.Request.Archive != nil {
 			schema = 4
 		}
-		if r.Schema != schema || r.Phase != InputProved || r.Resume.validate(r) != nil {
+		if r.Schema != schema || !proved || r.Resume.validate(r) != nil {
 			return ErrConflict
 		}
 	}
@@ -103,6 +103,10 @@ func (r continuation) validate(spec Spec) error {
 
 func (r continuation) custody() LeadCustody {
 	proof := LeadCustody{Spec: r.Spec, Phase: r.Phase}
+	if r.Phase == ForkProved {
+		seed := r.Spec.Worker.Fork
+		proof.forkOrigin = ForkWriterOrigin{Child: seed.Child, Operation: seed.Operation, SeedSHA256: r.Spec.Worker.ManagedNewV1}
+	}
 	if r.Host != nil {
 		proof.Host = *r.Host
 	}

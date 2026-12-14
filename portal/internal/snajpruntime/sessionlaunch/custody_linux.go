@@ -59,6 +59,38 @@ type LeadCustody struct {
 	Owner      ownerlaunch.Owner
 	Input      sessionview.Receipt
 	Members    []ManagedResumeMemberCustody `json:",omitempty"`
+
+	forkOrigin ForkWriterOrigin
+}
+
+// ForkWriterOrigin identifies the original seed without carrying its payload.
+type ForkWriterOrigin struct {
+	Child, Operation, SeedSHA256 string
+}
+
+// Origin returns the shutdown and replacement anchor of admitted custody.
+// Fork anchors its inherited pair without acquiring an initial input receipt.
+func (lead LeadCustody) Origin() (sequence uint64, operation string, err error) {
+	if lead.Phase == InputProved && lead.Spec.Worker.Fork.IsZero() && inputMatches(lead.Input, lead.Spec.InitialOperationID) {
+		return lead.Input.Sequence, lead.Input.RequestID, nil
+	}
+	if lead.Phase != ForkProved || lead.Input != (sessionview.Receipt{}) {
+		return 0, "", ErrHeld
+	}
+	origin := lead.forkOrigin
+	if seed := lead.Spec.Worker.Fork; !seed.IsZero() {
+		digest, err := seed.SHA256()
+		if err != nil || !lead.Spec.Worker.ManagedResume.IsZero() {
+			return 0, "", ErrConflict
+		}
+		origin = ForkWriterOrigin{Child: seed.Child, Operation: seed.Operation, SeedSHA256: digest}
+	}
+	if !hex32.MatchString(origin.Child) || !hex32.MatchString(origin.Operation) || !hex64.MatchString(origin.SeedSHA256) ||
+		origin.Child != lead.Owner.SessionID || origin.Operation != lead.Spec.InitialOperationID ||
+		origin.SeedSHA256 != lead.Spec.Worker.ManagedNewV1 || lead.Spec.Worker.AllowPrimarySelection || len(lead.Members) != 0 {
+		return 0, "", ErrConflict
+	}
+	return 2, origin.Operation, nil
 }
 
 // OpenLead reopens the proved current lead for an admitted reader. The caller

@@ -81,7 +81,8 @@ func (r ManagedResumeSpec) validateShape(original Spec) error {
 		next.PackageRoot != filepath.Join(next.InstanceDirectory, "requests", d.RequestID, "package-root") ||
 		w.Member != "lead" || !uuid.MatchString(w.ID) || w.ID == w.PreviousRequestID ||
 		w.Action != supervisor.WorkerResume || w.Name != "" || w.SessionID != projection.Owner.SessionID ||
-		w.PreviousRequestID != projection.Predecessor.Worker.RequestID || w.ManagedNewV1 == "" ||
+		w.PreviousRequestID != projection.Predecessor.Worker.RequestID || w.ManagedNewV1 == "" || !w.Fork.IsZero() ||
+		original.isFork() && (r.Cohort != nil || r.Archive == nil) ||
 		!projection.Predecessor.Valid() || !ownerlaunch.ValidResumeCut(projection.Cut) ||
 		!hex64.MatchString(projection.ReadySHA256) {
 		return ErrConflict
@@ -91,6 +92,7 @@ func (r ManagedResumeSpec) validateShape(original Spec) error {
 	next.Worker.ID, next.Worker.Action, next.Worker.Name = old.Worker.ID, old.Worker.Action, old.Worker.Name
 	next.Worker.SessionID, next.Worker.PreviousRequestID = old.Worker.SessionID, old.Worker.PreviousRequestID
 	next.Worker.ManagedResume = old.Worker.ManagedResume
+	next.Worker.Fork = old.Worker.Fork
 	if next != old {
 		return ErrConflict
 	}
@@ -103,7 +105,8 @@ func (r ManagedResumeSpec) validateIdentity(original Spec, predecessor LeadCusto
 	}
 	w := r.Spec.Worker
 	prior := w.ManagedResume
-	if predecessor.Phase != InputProved || predecessor.Input.RequestID != original.InitialOperationID ||
+	_, operation, err := predecessor.Origin()
+	if err != nil || operation != original.InitialOperationID || original.isFork() != (predecessor.Phase == ForkProved) ||
 		r.Spec.Descriptor.ReplacesRequestID != predecessor.Spec.Descriptor.RequestID ||
 		w.PreviousRequestID != predecessor.Spec.Worker.ID ||
 		prior.Predecessor.Host != predecessor.Supervisor || prior.Predecessor.Worker != predecessor.Worker ||
@@ -192,7 +195,7 @@ func (c *Controller) InspectManagedResume(ctx context.Context, predecessor LeadC
 	operationID string, links ...ManagedResumeLink,
 ) (ManagedResumeProgress, bool, error) {
 	var zero ManagedResumeProgress
-	if predecessor.Phase != InputProved || !hex64.MatchString(operationID) || len(links) > 1 {
+	if _, _, err := predecessor.Origin(); err != nil || !hex64.MatchString(operationID) || len(links) > 1 {
 		return zero, false, ErrConflict
 	}
 	var link *ManagedResumeLink
@@ -246,8 +249,11 @@ func (c *Controller) InspectManagedResume(ctx context.Context, predecessor LeadC
 func (c *Controller) ResumeManaged(ctx context.Context, predecessor LeadCustody, request ManagedResumeSpec,
 	releaseStopped func() error,
 ) (LeadCustody, error) {
-	if c.Host == nil || c.Worker == nil || releaseStopped == nil || predecessor.Phase != InputProved ||
+	if c.Host == nil || c.Worker == nil || releaseStopped == nil ||
 		request.Cohort != nil && !c.teamResumeConfigured() {
+		return LeadCustody{}, ErrHeld
+	}
+	if _, _, err := predecessor.Origin(); err != nil {
 		return LeadCustody{}, ErrHeld
 	}
 	if request.Cohort != nil {
@@ -369,8 +375,12 @@ func checkResumeRequest(request ManagedResumeSpec, original Spec, predecessor Le
 	if err := request.validate(original, predecessor); err != nil {
 		return err
 	}
-	cut, err := managedCut(request.Spec.Worker.ManagedResume, original, predecessor.Input)
-	if err != nil || request.Archive != nil && !source.matches(request, predecessor.Binding, cut) {
+	sequence, operation, err := predecessor.Origin()
+	if err != nil {
+		return err
+	}
+	cut, err := managedCut(request.Spec.Worker.ManagedResume, original, sequence, operation)
+	if err != nil || request.Archive != nil && !source.matches(request, predecessor.Binding, cut, sequence, operation) {
 		return ErrConflict
 	}
 	return nil

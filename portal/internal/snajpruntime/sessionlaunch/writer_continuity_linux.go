@@ -24,6 +24,8 @@ type ResumeArchiveReader func(context.Context, ManagedResumeLink) (ManagedResume
 type ManagedResumeArchive struct {
 	BindingRevision uint64
 	BindingSHA256   string
+	OriginSequence  uint64
+	OriginOperation string
 	Lead            SealedResumeWriter
 	Members         []SealedResumeWriter
 	Completed       *ManagedResumeRecord
@@ -41,6 +43,7 @@ type WriterContinuity struct {
 	Owner      ownerlaunch.Owner
 	FirstInput sessionview.Receipt
 	FirstOwner ownerlaunch.Owner
+	ForkOrigin ForkWriterOrigin
 	Incoming   *ownerlaunch.StoppedJournalSnapshot
 	Intervals  []WriterInterval
 }
@@ -104,6 +107,9 @@ func (p WriterContinuity) Through(pin ownerlaunch.JournalSnapshot) bool {
 		return outgoing.JournalSnapshot == pin
 	}
 	if p.Incoming == nil {
+		if p.ForkOrigin != (ForkWriterOrigin{}) {
+			return pin.Sequence >= 2 && pin.Owner.SessionID == p.ForkOrigin.Child
+		}
 		return pin.Sequence >= p.FirstInput.Sequence
 	}
 	return sameJournal(p.Incoming.JournalSnapshot, pin) && advancesJournal(p.Incoming.JournalSnapshot, pin)
@@ -128,7 +134,7 @@ func advancesJournal(a, b ownerlaunch.JournalSnapshot) bool {
 		a.Sequence == b.Sequence && a.End == b.End && a.SHA256 == b.SHA256
 }
 
-func managedCut(projection supervisor.ManagedResumeProjection, spec Spec, input sessionview.Receipt) (ownerlaunch.StoppedJournalSnapshot, error) {
+func managedCut(projection supervisor.ManagedResumeProjection, spec Spec, originSequence uint64, originOperation string) (ownerlaunch.StoppedJournalSnapshot, error) {
 	if !ownerlaunch.ValidResumeCut(projection.Cut) {
 		return ownerlaunch.StoppedJournalSnapshot{}, ErrConflict
 	}
@@ -138,7 +144,7 @@ func managedCut(projection supervisor.ManagedResumeProjection, spec Spec, input 
 		return n
 	}
 	prior := projection.Predecessor.Worker
-	if seq(9) != input.Sequence || fields[10] != input.RequestID {
+	if seq(9) != originSequence || fields[10] != originOperation {
 		return ownerlaunch.StoppedJournalSnapshot{}, ErrConflict
 	}
 	return ownerlaunch.StoppedJournalSnapshot{
@@ -188,9 +194,10 @@ func (r ManagedResumeRecord) memberCount() int {
 	return len(r.Request.Cohort.Members)
 }
 
-func (r ManagedResumeRecord) custody(input sessionview.Receipt, binding session.BackendBinding) LeadCustody {
-	proof := LeadCustody{Spec: r.Request.Spec, Phase: InputProved, Binding: binding,
-		Host: *r.Host, Running: *r.Running, Supervisor: *r.Supervisor, Worker: *r.Worker, Owner: *r.Owner, Input: input}
+func (r ManagedResumeRecord) custody(previous LeadCustody, binding session.BackendBinding) LeadCustody {
+	proof := LeadCustody{Spec: r.Request.Spec, Phase: previous.Phase, Binding: binding,
+		Host: *r.Host, Running: *r.Running, Supervisor: *r.Supervisor, Worker: *r.Worker, Owner: *r.Owner,
+		Input: previous.Input, forkOrigin: previous.forkOrigin}
 	for i, m := range r.Members {
 		proof.Members = append(proof.Members, ManagedResumeMemberCustody{Spec: r.Request.Cohort.Members[i], Worker: m.Worker, Ready: *m.Ready})
 	}
@@ -212,6 +219,18 @@ func (c *Controller) resolveResumeChain(ctx context.Context, original continuati
 	lead := original.custodyWithBinding(binding)
 	writer := WriterContinuity{Owner: lead.Owner, FirstOwner: lead.Owner, FirstInput: lead.Input,
 		Intervals: []WriterInterval{{Owner: lead.Owner, Worker: lead.Worker, ControlGroup: lead.Supervisor.ControlGroup, Supervisor: lead.Supervisor, FromRevision: 3, Binding: binding}}}
+	var originSequence uint64
+	var originOperation string
+	if original.Phase == ForkProved || last != nil {
+		var err error
+		originSequence, originOperation, err = lead.Origin()
+		if err != nil {
+			return zero, empty, nil, err
+		}
+		if original.Phase == ForkProved {
+			writer.ForkOrigin = lead.forkOrigin
+		}
+	}
 	if last == nil {
 		return lead, writer, nil, nil
 	}
@@ -266,8 +285,8 @@ func (c *Controller) resolveResumeChain(ctx context.Context, original continuati
 			}
 		}
 		projection := r.Request.Spec.Worker.ManagedResume
-		cut, err := managedCut(projection, original.Spec, lead.Input)
-		if err != nil || step.Archive != nil && !step.Archive.matches(r.Request, prefix, cut) {
+		cut, err := managedCut(projection, original.Spec, originSequence, originOperation)
+		if err != nil || step.Archive != nil && !step.Archive.matches(r.Request, prefix, cut, originSequence, originOperation) {
 			return zero, empty, nil, ErrConflict
 		}
 		current := &writer.Intervals[len(writer.Intervals)-1]
@@ -276,7 +295,7 @@ func (c *Controller) resolveResumeChain(ctx context.Context, original continuati
 			return zero, empty, nil, ErrConflict
 		}
 		current.Binding, current.Outgoing = prefix, &cut
-		lead = r.custody(lead.Input, prefix)
+		lead = r.custody(lead, prefix)
 		owners[lead.Owner.InstanceID] = true
 		writer.Owner, writer.Incoming = lead.Owner, &cut
 		writer.Intervals = append(writer.Intervals, WriterInterval{Owner: lead.Owner, Worker: lead.Worker,
@@ -288,9 +307,12 @@ func (c *Controller) resolveResumeChain(ctx context.Context, original continuati
 	return lead, writer, transfers, nil
 }
 
-func (a ManagedResumeArchive) matches(request ManagedResumeSpec, binding session.BackendBinding, cut ownerlaunch.StoppedJournalSnapshot) bool {
+func (a ManagedResumeArchive) matches(request ManagedResumeSpec, binding session.BackendBinding, cut ownerlaunch.StoppedJournalSnapshot,
+	sequence uint64, operation string,
+) bool {
 	lead := request.Spec.Worker.ManagedResume
 	if a.BindingRevision != binding.Revision || a.BindingSHA256 != digestValue(binding) ||
+		a.OriginSequence != sequence || a.OriginOperation != operation ||
 		a.Lead != (SealedResumeWriter{Worker: lead.Predecessor, Journal: cut, ReadySHA256: lead.ReadySHA256}) {
 		return false
 	}
@@ -302,7 +324,7 @@ func (a ManagedResumeArchive) matches(request ManagedResumeSpec, binding session
 	}
 	for i, m := range request.Cohort.Members {
 		prior := m.Request.ManagedResume
-		cut, err := managedCut(prior, request.Spec, m.FirstInput)
+		cut, err := managedCut(prior, request.Spec, m.FirstInput.Sequence, m.FirstInput.RequestID)
 		if err != nil || a.Members[i] != (SealedResumeWriter{Worker: prior.Predecessor, Journal: cut, ReadySHA256: prior.ReadySHA256}) {
 			return false
 		}
@@ -359,7 +381,12 @@ func (c *Controller) ArchivedLead(ctx context.Context, original LeadCustody, arc
 		return LeadCustody{}, ErrHeld
 	}
 	lead, proof, _, err := c.resolveResumeChain(ctx, *r, original.Binding, archive.Completed)
-	if err != nil || archive.BindingRevision != lead.Binding.Revision || archive.BindingSHA256 != digestValue(lead.Binding) ||
+	if err != nil {
+		return LeadCustody{}, ErrHeld
+	}
+	sequence, operation, err := lead.Origin()
+	if err != nil || archive.OriginSequence != sequence || archive.OriginOperation != operation ||
+		archive.BindingRevision != lead.Binding.Revision || archive.BindingSHA256 != digestValue(lead.Binding) ||
 		archive.Lead.ReadySHA256 != digestValue(lead) || archive.Lead.Worker.Host != lead.Supervisor ||
 		archive.Lead.Worker.Worker != lead.Worker || !proof.Through(archive.Lead.Journal.JournalSnapshot) {
 		return LeadCustody{}, ErrHeld
@@ -427,7 +454,7 @@ func (c *Controller) ReadMemberWriterContinuity(ctx context.Context, lead LeadCu
 					continue
 				}
 				prior, next := m.Request.ManagedResume, r.Members[i]
-				cut, err := managedCut(prior, lead.Spec, input)
+				cut, err := managedCut(prior, lead.Spec, input.Sequence, input.RequestID)
 				if err != nil || m.FirstInput != input || m.Request.AddID != firstRef.AddID ||
 					m.Request.MemberIncarnation != firstRef.MemberIncarnation || prior.Predecessor.Worker != ref ||
 					prior.Owner != ready.Owner || prior.Predecessor.Host != host || ready.Owner.BootID != host.BootID ||
@@ -479,7 +506,7 @@ func (c Controller) FromRemoval(ctx context.Context, path string, accepted Creat
 	}
 	r, err := readContinuation(path)
 	if err != nil || r.Spec.creationRef() != accepted || r.Spec.validate(c.Bindings.Workspace) != nil ||
-		r.Phase != InputProved || r.validate(r.Spec) != nil {
+		(r.Phase != InputProved && r.Phase != ForkProved) || r.validate(r.Spec) != nil {
 		return Controller{}, LeadCustody{}, ErrConflict
 	}
 	if verify != nil {

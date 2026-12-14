@@ -37,13 +37,5 @@ func InspectRetained(ctx context.Context, bindings session.BackendBindingStore, 
 			return LeadCustody{}, err
 		}
 	}
-	progress := record.progress(binding)
-	proof := LeadCustody{
-		Spec: spec, Phase: record.Phase, Binding: binding, Host: progress.Host,
-		Supervisor: progress.Observed, Worker: progress.Worker, Owner: progress.Lead, Input: progress.Input,
-	}
-	if record.Running != nil {
-		proof.Running = *record.Running
-	}
-	return proof, ctx.Err()
+	return record.custodyWithBinding(binding), ctx.Err()
 }

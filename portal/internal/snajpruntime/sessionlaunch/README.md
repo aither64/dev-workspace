@@ -99,9 +99,10 @@ Its read admission callback rechecks access to that receipt. The reader opens
 the original private continuation and the retained binding. It validates the
 accepted identities, frozen spec and saved phase with the creation validators.
 An original proved lead is available once the creating binding records its
-native ID at revision 2. At ready revision 3 the continuation must retain the
-exact committed initial-input receipt. An interrupted ready publication can
-have input proof while its binding still says creating.
+native ID at revision 2. At ready revision 3 New and Plan retain the exact
+committed initial-input receipt. A Fork retains the proved inherited seed
+and no input receipt. An interrupted ready publication can retain the origin
+proof while its binding still says creating.
 
 The returned spec and observations identify the original creation or the fully
 published successor. The caller needs fresh invocation and owner evidence
@@ -109,6 +110,13 @@ before using a live runtime. A successor or teardown requires its own lifecycle
 proof. A first read uses the retained continuation and binding. A successor read
 also checks each explicitly linked archive once. These checks do not start a
 native connection, launch a process, scan for ancestors or rewrite records.
+
+Under admitted custody, `LeadCustody.Origin` returns the journal anchor for
+the sealed cut. For a Fork it is sequence 2 and the original seed operation.
+Each linked archive must carry that same pair. A replacement keeps the
+original seed commitment and the `ForkProved` phase. Its worker request omits
+the startup payload. Writer continuity records the original seed identity
+separately from receipt-bearing input and each current producer interval.
 
 
 ## Team lifecycle custody

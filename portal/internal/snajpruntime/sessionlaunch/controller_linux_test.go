@@ -852,11 +852,15 @@ func TestManagedNewControllerBindsExactStagedCommitment(t *testing.T) {
 }
 
 func TestManagedResumePersistsSuccessorWithoutChangingOriginalInput(t *testing.T) {
-	testManagedResume(t, false)
+	testManagedResume(t, false, false)
 }
 
 func TestManagedTeamResumePublishesOnlyAfterPassiveMemberRecovery(t *testing.T) {
-	testManagedResume(t, true)
+	testManagedResume(t, true, false)
+}
+
+func TestManagedForkResealsAndResumesWithoutInitialInput(t *testing.T) {
+	testManagedResume(t, false, true)
 }
 
 type resumeTeamPeer struct {
@@ -896,11 +900,24 @@ func (p *resumeTeamPeer) ExchangeMember(ctx context.Context, fresh hostcontrolle
 		Operation: op, Host: host.WorkerHost(), Worker: worker}, Outcome: supervisor.WorkerFound, Receipt: &p.ready}, nil
 }
 
-func testManagedResume(t *testing.T, cohort bool) {
+func testManagedResume(t *testing.T, cohort, fork bool) {
 	t.Helper()
 	c, spec, p := fixture(t)
 	spec.Worker.ManagedNewV1 = strings.Repeat("7", 64)
 	spec.Worker.AllowPrimarySelection = true
+	sequence := uint64(1)
+	if fork {
+		sequence = 2
+		spec.Worker.AllowPrimarySelection = false
+		spec.Worker.Fork = ownerlaunch.ForkSeed{Child: p.owner.SessionID, Source: strings.Repeat("7", 32),
+			Watermark: ownerlaunch.ForkWatermark{Sequence: 10, End: 1000, SHA256: strings.Repeat("8", 64)},
+			Operation: spec.InitialOperationID, User: "inherited user", Assistant: "inherited assistant"}
+		var err error
+		spec.Worker.ManagedNewV1, err = spec.Worker.Fork.SHA256()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	p.spec = spec
 	var err error
 	p.worker, err = supervisor.LeadStageRef(p.supervisor, spec.Worker)
@@ -911,10 +928,15 @@ func testManagedResume(t *testing.T, cohort bool) {
 	if err != nil || created.Phase != LeadProved {
 		t.Fatalf("original managed owner = %+v, %v", created, err)
 	}
-	ready, err := c.PublishReady(t.Context(), spec, func(context.Context, InitialInputRef) (sessionview.Receipt, error) {
-		return sessionview.Receipt{RequestID: spec.InitialOperationID, Sequence: 1,
-			Status: sessionview.Committed, Event: "input_received"}, nil
-	})
+	var ready Progress
+	if fork {
+		ready, err = c.PublishForkReady(t.Context(), spec, func(context.Context, ForkRef) error { return nil })
+	} else {
+		ready, err = c.PublishReady(t.Context(), spec, func(context.Context, InitialInputRef) (sessionview.Receipt, error) {
+			return sessionview.Receipt{RequestID: spec.InitialOperationID, Sequence: sequence,
+				Status: sessionview.Committed, Event: "input_received"}, nil
+		})
+	}
 	if err != nil || ready.Phase != Ready {
 		t.Fatalf("original ready = %+v, %v", ready, err)
 	}
@@ -947,6 +969,9 @@ func testManagedResume(t *testing.T, cohort bool) {
 		return nil
 	}
 	open := func(controller *Controller) (LeadCustody, error) {
+		if fork {
+			return controller.OpenLead(t.Context(), spec.creationRef(), binding, permitCustodyRead)
+		}
 		return controller.OpenTeamLead(t.Context(), spec.creationRef(), binding, permitCustodyRead, verifyTeam)
 	}
 	predecessor, err := open(c)
@@ -964,12 +989,12 @@ func testManagedResume(t *testing.T, cohort bool) {
 	next.Descriptor.RequestID = "22222222-2222-4222-8222-aaaaaaaaaaaa"
 	next.Descriptor.ReplacesRequestID = spec.Descriptor.RequestID
 	next.PackageRoot = filepath.Join(next.InstanceDirectory, "requests", next.Descriptor.RequestID, "package-root")
-	cut := "1:2:1:3:1:4:42:8192:" + strings.Repeat("a", 64) + ":1:" + spec.InitialOperationID
+	cut := fmt.Sprintf("1:2:1:3:1:4:42:8192:%s:%d:%s", strings.Repeat("a", 64), sequence, spec.InitialOperationID)
 	next.Worker = supervisor.WorkerRequest{
 		ID: "22222222-2222-4222-8222-bbbbbbbbbbbb", Member: "lead", Action: supervisor.WorkerResume,
 		WorkingDirectory: spec.Worker.WorkingDirectory, ConfigDigest: spec.Worker.ConfigDigest,
 		SessionID: predecessor.Owner.SessionID, PreviousRequestID: spec.Worker.ID,
-		ManagedNewV1: spec.Worker.ManagedNewV1, AllowPrimarySelection: true,
+		ManagedNewV1: spec.Worker.ManagedNewV1, AllowPrimarySelection: spec.Worker.AllowPrimarySelection,
 		ManagedResume: supervisor.ManagedResumeProjection{
 			Predecessor: supervisor.ManagedResumePredecessor{Host: predecessor.Supervisor, Worker: predecessor.Worker,
 				EnvironmentDigest: strings.Repeat("6", 64)},
@@ -977,6 +1002,34 @@ func testManagedResume(t *testing.T, cohort bool) {
 		},
 	}
 	request := ManagedResumeSpec{OperationID: strings.Repeat("5", 64), Spec: next}
+	var firstLink []ManagedResumeLink
+	var firstArchive ManagedResumeArchive
+	if fork {
+		link := ManagedResumeLink{ArchiveOperation: strings.Repeat("a", 64), ArchiveSHA256: strings.Repeat("b", 64)}
+		request.Archive, firstLink = &link, []ManagedResumeLink{link}
+		projection := next.Worker.ManagedResume
+		seal, err := managedCut(projection, spec, sequence, spec.InitialOperationID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		firstArchive = ManagedResumeArchive{BindingRevision: binding.Revision, BindingSHA256: digestValue(binding),
+			OriginSequence: sequence, OriginOperation: spec.InitialOperationID,
+			Lead: SealedResumeWriter{Worker: projection.Predecessor, Journal: seal, ReadySHA256: projection.ReadySHA256}}
+		c.ResumeArchive = func(_ context.Context, selected ManagedResumeLink) (ManagedResumeArchive, error) {
+			if selected != link {
+				return ManagedResumeArchive{}, ErrConflict
+			}
+			return firstArchive, nil
+		}
+		crossed := request
+		crossed.Spec.Worker.Fork = spec.Worker.Fork
+		if _, err := c.ResumeManaged(t.Context(), predecessor, crossed, func() error {
+			t.Fatal("replacement with startup seed reached stopped writer")
+			return nil
+		}); !errors.Is(err, ErrConflict) || len(p.calls) != 0 {
+			t.Fatalf("replacement with startup seed admitted: %v", err)
+		}
+	}
 	var team *resumeTeamPeer
 	memberReleases := 0
 	if cohort {
@@ -1049,7 +1102,7 @@ func testManagedResume(t *testing.T, cohort bool) {
 		t.Fatalf("lost managed successor reply releases=%d, %v", releases, err)
 	}
 	checkCalls(t, p, "host-prepare", "host-start", "observe", "worker-stage", "worker-resume")
-	stored, found, err := cold(c).InspectManagedResume(t.Context(), predecessor, request.OperationID)
+	stored, found, err := cold(c).InspectManagedResume(t.Context(), predecessor, request.OperationID, firstLink...)
 	if err != nil || !found || !reflect.DeepEqual(stored.Request, request) || stored.Phase != WorkerIssued {
 		t.Fatalf("stored managed successor = %+v, found=%v, %v", stored, found, err)
 	}
@@ -1090,7 +1143,12 @@ func testManagedResume(t *testing.T, cohort bool) {
 	} else if err != nil || !reflect.DeepEqual(single, current) {
 		t.Fatal("the conventional lead reader lost sole-lead successor custody", err)
 	}
-	original, err := cold(c).OpenOriginalTeamLead(t.Context(), spec.creationRef(), binding, permitCustodyRead, verifyTeam)
+	var original LeadCustody
+	if fork {
+		original, err = cold(c).OpenOriginalLead(t.Context(), spec.creationRef(), binding, permitCustodyRead)
+	} else {
+		original, err = cold(c).OpenOriginalTeamLead(t.Context(), spec.creationRef(), binding, permitCustodyRead, verifyTeam)
+	}
 	if err != nil || !reflect.DeepEqual(original, predecessor) {
 		t.Fatalf("cold predecessor custody = %+v, %v", original, err)
 	}
@@ -1147,14 +1205,15 @@ func testManagedResume(t *testing.T, cohort bool) {
 		Predecessor: supervisor.ManagedResumePredecessor{Host: current.Supervisor, Worker: current.Worker,
 			EnvironmentDigest: strings.Repeat("6", 64)},
 		Owner: current.Owner, ReadySHA256: digestValue(current),
-		Cut: "1:2:1:3:1:4:51:9220:" + strings.Repeat("b", 64) + ":1:" + spec.InitialOperationID,
+		Cut: fmt.Sprintf("1:2:1:3:1:4:51:9220:%s:%d:%s", strings.Repeat("b", 64), sequence, spec.InitialOperationID),
 	}
 	replacement.Worker.ManagedResume = projection
-	nextCut, err := managedCut(projection, spec, current.Input)
+	nextCut, err := managedCut(projection, spec, sequence, spec.InitialOperationID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	source := ManagedResumeArchive{BindingRevision: binding.Revision, BindingSHA256: digestValue(binding),
+		OriginSequence: sequence, OriginOperation: spec.InitialOperationID,
 		Lead:      SealedResumeWriter{Worker: projection.Predecessor, Journal: nextCut, ReadySHA256: projection.ReadySHA256},
 		Completed: saved}
 	againRequest := ManagedResumeSpec{OperationID: strings.Repeat("6", 64), Spec: replacement, Archive: &link}
@@ -1169,7 +1228,7 @@ func testManagedResume(t *testing.T, cohort bool) {
 			Cut: "1:5:1:6:1:7:41:8192:" + strings.Repeat("a", 64) + ":2:" + m.Spec.FirstInput.RequestID,
 		}
 		worker.ManagedResume = prior
-		memberCut, err := managedCut(prior, spec, m.Spec.FirstInput)
+		memberCut, err := managedCut(prior, spec, m.Spec.FirstInput.Sequence, m.Spec.FirstInput.RequestID)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1199,7 +1258,7 @@ func testManagedResume(t *testing.T, cohort bool) {
 			Owner: newOwner, ReadySHA256: strings.Repeat("e", 64),
 			Cut: "1:8:1:9:1:10:17:2048:" + strings.Repeat("d", 64) + ":2:" + first.RequestID,
 		}
-		newCut, err := managedCut(newResume.ManagedResume, spec, first)
+		newCut, err := managedCut(newResume.ManagedResume, spec, first.Sequence, first.RequestID)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1235,6 +1294,9 @@ func testManagedResume(t *testing.T, cohort bool) {
 	archiveReads := 0
 	c.ResumeArchive = func(_ context.Context, got ManagedResumeLink) (ManagedResumeArchive, error) {
 		archiveReads++
+		if fork && got == firstLink[0] {
+			return firstArchive, nil
+		}
 		if got != link {
 			return ManagedResumeArchive{}, ErrConflict
 		}
@@ -1298,7 +1360,8 @@ func testManagedResume(t *testing.T, cohort bool) {
 	checkCalls(t, p, "host-inspect", "observe", "worker-inspect")
 	archiveReads = 0
 	proof, err := c.ReadWriterContinuity(t.Context(), final, nil)
-	if err != nil || archiveReads != 1 || proof.Owner != final.Owner || proof.FirstOwner != original.Owner ||
+	wantReads := 1 + len(firstLink)
+	if err != nil || archiveReads != wantReads || proof.Owner != final.Owner || proof.FirstOwner != original.Owner ||
 		proof.FirstInput != original.Input || len(proof.Intervals) != 3 || proof.Incoming == nil || *proof.Incoming != nextCut ||
 		!proof.Intervals[0].Contains(42, 0) || proof.Intervals[1].Contains(42, 0) ||
 		!proof.Intervals[1].Contains(51, 0) || proof.Intervals[2].Contains(51, 51) {
@@ -1309,6 +1372,15 @@ func testManagedResume(t *testing.T, cohort bool) {
 	source = stale
 	if _, err := c.ReadWriterContinuity(t.Context(), final, nil); !errors.Is(err, ErrHeld) {
 		t.Fatal("changed archived seal survived the exact cut join", err)
+	}
+	if fork {
+		gotSequence, operation, err := final.Origin()
+		if err != nil || gotSequence != 2 || operation != spec.InitialOperationID || !final.Spec.Worker.Fork.IsZero() ||
+			final.Phase != ForkProved || final.Input != (sessionview.Receipt{}) || proof.FirstInput != (sessionview.Receipt{}) ||
+			proof.ForkOrigin != (ForkWriterOrigin{Child: original.Owner.SessionID, Operation: operation, SeedSHA256: spec.Worker.ManagedNewV1}) {
+			t.Fatal("replacement changed the inherited Fork origin", err)
+		}
+		return
 	}
 
 	source.Lead.Journal.End--
