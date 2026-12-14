@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +13,8 @@ import (
 
 	"github.com/aither64/dev-workspace/portal/internal/agentteams"
 	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 )
 
 func TestNewSessionSettingsBrowser(t *testing.T) {
@@ -62,9 +65,8 @@ func TestNewSessionSettingsBrowser(t *testing.T) {
 
 }
 
-func creationSettingsTestServer(t *testing.T) *Server {
-	server := newTestServer(t)
-	server.installedTeams = &agentteams.Installed{Managed: true, Catalog: &agentteams.Catalog{
+func creationSettingsTestTeams() *agentteams.Installed {
+	return &agentteams.Installed{Managed: true, Catalog: &agentteams.Catalog{
 		CatalogDigest: strings.Repeat("a", 64), DefaultTeam: "lead_reviewed",
 		Teams: map[string]agentteams.Team{
 			"lead_reviewed": {Description: "Lead implements and reviewer reviews.", TeamDigest: strings.Repeat("b", 64), Roles: map[string]agentteams.Role{
@@ -76,6 +78,11 @@ func creationSettingsTestServer(t *testing.T) *Server {
 			}},
 		},
 	}}
+}
+
+func creationSettingsTestServer(t *testing.T) *Server {
+	server := newTestServer(t)
+	server.installedTeams = creationSettingsTestTeams()
 	providerTestCatalog(t, server, "http://127.0.0.1:1")
 	server.config.Codex = &browserContractCodex{}
 	if err := os.MkdirAll(filepath.Join(server.config.HostProfile, "bin"), 0700); err != nil {
@@ -145,6 +152,119 @@ func TestManagedNewSettingsBrowser(t *testing.T) {
 				t.Fatalf("managed creation settings browser: %v\n%s", err, output)
 			} else {
 				t.Log(string(output))
+			}
+		})
+	}
+}
+
+// Use the real mounted form and paired Go admission. Only the provider
+// catalog and the launch effect are fixture-owned.
+func TestManagedNewCatalogBrowser(t *testing.T) {
+	if os.Getenv("PORTAL_BROWSER_TEST") != "1" {
+		t.Skip("set PORTAL_BROWSER_TEST=1 to run the mounted New catalog regression")
+	}
+	for _, mode := range []string{"without-catalog", "fixed", "selectable"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newPairedNewSplitFixture(t, GatewayTurnsWrite, 2)
+			server := httptest.NewUnstartedServer(nil)
+			f.server.config.BaseURL = "https://" + server.Listener.Addr().String()
+			f.server.config.Codex = &browserContractCodex{}
+			catalog, err := f.server.config.SnajpagentNew.readProviderCatalog()
+			if err != nil {
+				t.Fatal(err)
+			}
+			catalog.Schema, catalog.InitialProvider = 1, "fixture-gateway"
+			for i := range catalog.Providers {
+				catalog.Providers[i].Label = catalog.Providers[i].ID
+			}
+			data, err := json.Marshal(catalog)
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(t.TempDir(), "codex-providers.json")
+			if err := os.WriteFile(path, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("DEV_WORKSPACES_CODEX_PROVIDERS", path)
+			host := f.useInstalledComposition(t, func(config *SnajpagentNewServices) {
+				if mode == "fixed" {
+					config.CheckTeam = func(ctx context.Context) error { return ctx.Err() }
+				}
+				if mode == "selectable" {
+					menu := testSnajpagentSelectionMenu()
+					gateway, err := catalog.Find(config.GatewayProvider)
+					if err != nil {
+						t.Fatal(err)
+					}
+					profile := &menu.Profiles[0]
+					profile.HostProvider, profile.BaseURL, profile.KeyFile = gateway.ID, gateway.BaseURL, gateway.TokenFile
+					profile.EndpointSHA256 = planDigest(gateway.BaseURL)
+					profile.Models[0].ID = "fixture-model"
+					menu.Initial.Model.ID = "fixture-model"
+					config.SelectionMenu = &menu
+					config.CheckProviderMenu = func(ctx context.Context) error { return ctx.Err() }
+					config.CheckSubscriptionEnrollment = func(ctx context.Context) (EnrollmentState, error) {
+						return EnrollmentValid, ctx.Err()
+					}
+					config.CheckOperator = func(ctx context.Context) error { return ctx.Err() }
+					config.CheckGoalPolicy = func(ctx context.Context) error { return ctx.Err() }
+				}
+			})
+			s := f.server
+			if mode != "without-catalog" {
+				teams := creationSettingsTestTeams()
+				teams.Catalog.SchemaVersion, teams.Catalog.ExecutionAccess = 6, "full_access"
+				teams.Catalog.DefaultTeam = "delegated"
+				teams.Catalog.Teams["delegated"] = teams.Catalog.Teams["lead_reviewed"]
+				delete(teams.Catalog.Teams, "lead_reviewed")
+				if packageRoot := os.Getenv("SNAJP_TEST_NEW_CATALOG_PACKAGE"); packageRoot != "" {
+					installed, err := agentteams.LoadInstalled(packageRoot)
+					if err != nil || !installed.Managed || !installed.Catalog.FullExecutionAccess() ||
+						installed.Catalog.DefaultTeam != teams.Catalog.DefaultTeam {
+						t.Fatalf("load the paired fixture catalog: %v", err)
+					}
+					teams = &installed
+				}
+				s.installedTeams = teams
+			}
+			s.uploadStore.MinFreeBytes = 0
+			s.config.snajpagentWebNew.runtime.host = host.host
+			s.config.snajpagentWebNew.runtime.PackageRoot = func(context.Context, string, string, bool) error {
+				return sessionlaunch.ErrHeld
+			}
+			server.Config.Handler = s.Handler()
+			server.StartTLS()
+			defer server.Close()
+			command := exec.CommandContext(t.Context(), "node", "creation_settings_browser_test.cjs", server.URL, "snajpagent-catalog", mode)
+			output, err := command.Output()
+			if err != nil {
+				if failure, ok := err.(*exec.ExitError); ok {
+					t.Fatalf("mounted New catalog: %v\n%s%s", err, output, failure.Stderr)
+				}
+				t.Fatal(err)
+			}
+			record, err := s.readManagedPreparation(strings.TrimSpace(string(output)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			receipt := record.managedReceipt()
+			if record.State != "handed_off" || record.Snapshot.Preset != nil ||
+				record.Snapshot.Input.Team != (preparationValue{}) || record.Snapshot.Input.Catalog != (preparationValue{}) ||
+				receipt.Request.HostProvider != "fixture-gateway" || receipt.Request.Profile != providerconfig.Gateway ||
+				receipt.Request.Model != "fixture-model" || receipt.Request.Effort != "low" ||
+				receipt.Request.Kind != "new" || receipt.Request.AutomaticGoal ||
+				(receipt.Snajpagent.IRCControlVersion == 1) != (mode == "fixed") {
+				t.Fatal("mounted New did not reserve the exact lead-only preparation")
+			}
+			// A caller cannot turn the dormant picks into a starting roster.
+			for _, teamFields := range []string{"team", "catalogDigest"} {
+				f.form.Set(teamFields, "")
+				f.form.Set("clientRequestId", preparationTestID(2))
+				response := f.request(t.Context())
+				f.form.Del(teamFields)
+				if response.Code != http.StatusBadRequest {
+					t.Fatalf("unsupported starting preset field %s: %d", teamFields, response.Code)
+				}
 			}
 		})
 	}

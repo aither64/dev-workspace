@@ -190,8 +190,9 @@ unchanged.
 Finish pending uploads and remove any attachments before switching to
 snajpagent. When the workspace offers snajpagent, select it under Backend and
 enter a text request. Under Options, enter a custom short name and check the
-gateway model and reasoning effort. This option is available only in
-workspaces that do not require a starting team.
+gateway model and reasoning effort. A snajpagent session starts with the lead
+alone. If your workspace allows you to add team members, you can do so once the
+session is ready.
 
 The tab keeps a schema-8 draft with the selected gateway. If that gateway
 becomes unavailable before submission, copy the text to start a separate

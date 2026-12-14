@@ -311,10 +311,111 @@ async function managedNewControls(page, mode) {
   }
 }
 
+async function managedNewCatalog(page, mode) {
+  const withTeam = mode !== "without-catalog";
+  const form = page.locator("#new-session-form");
+  const backend = form.locator("[name=backend]"), team = form.locator("[name=team]");
+  const provider = form.locator("[name=provider]"), model = form.locator("[name=model]");
+  const effort = form.locator("[name=effort]"), text = form.locator("[name=goal]");
+  const submit = form.getByRole("button", {name: "Create session", exact: true});
+  const readDraft = () => page.evaluate(key => JSON.parse(sessionStorage.getItem(key)), draftKey);
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  await page.goto(baseURL);
+  await expect(backend).toBeEnabled();
+  const requestId = (await readDraft()).requestId;
+  await expect(form.getByRole("button", {name: "Add attachments", exact: true})).toBeEnabled();
+  let ordinary;
+  if (withTeam) {
+    await expect(team).toHaveValue("delegated");
+    await team.selectOption("solo");
+    if (mode === "fixed") await form.locator("[name=daybreak]").check();
+    await text.fill("Lead-only creation with a managed catalog.");
+    ordinary = await readDraft();
+    assert.equal(ordinary.team, "solo");
+    assert.ok(ordinary.model && ordinary.effort && ordinary.catalogDigest);
+    await page.reload();
+    await expect(team).toHaveValue("solo");
+    await expect(model).toHaveValue(ordinary.model);
+    await expect(effort).toHaveValue(ordinary.effort);
+    if (mode === "selectable") {
+      await page.evaluate(key => {
+        const draft = JSON.parse(sessionStorage.getItem(key));
+        draft.catalogDigest = "0".repeat(64);
+        draft.catalogRejected = true;
+        sessionStorage.setItem(key, JSON.stringify(draft));
+      }, draftKey);
+      await page.reload();
+      await expect(form.locator("[data-team-catalog-acknowledgement]")).toBeVisible();
+      await expect(submit).toBeDisabled();
+    }
+  } else {
+    await expect(team).toHaveCount(0);
+  }
+  const chooseManaged = async () => {
+    await expect(backend).toBeEnabled();
+    await expect(form.getByRole("button", {name: "Add attachments", exact: true})).toBeEnabled();
+    await backend.selectOption("snajpagent");
+    await expect(model).toHaveValue("fixture-model");
+    await expect(effort).toHaveValue("low");
+    await expect(provider).toHaveValue("fixture-gateway");
+    await expect(submit).toBeEnabled();
+    if (withTeam) {
+      await expect(team).toBeHidden();
+      await expect(team).toBeDisabled();
+      await expect(form.locator("[name=catalogDigest]")).toBeDisabled();
+      await expect(form.locator("[data-team-description]")).toBeHidden();
+      await expect(form.locator("[data-team-catalog-acknowledgement]")).toBeHidden();
+    }
+  };
+  await chooseManaged();
+  if (withTeam) {
+    await backend.selectOption("codex");
+    await expect(team).toBeVisible();
+    await expect(team).toBeEnabled();
+    await expect(team).toHaveAttribute("required", "");
+    await expect(team).toHaveValue("solo");
+    await expect(model).toHaveValue(ordinary.model);
+    await expect(effort).toHaveValue(ordinary.effort);
+    if (mode === "selectable") {
+      await expect(form.locator("[data-team-catalog-acknowledgement]")).toBeVisible();
+      await expect(submit).toBeDisabled();
+    } else {
+      await expect(form.locator("[name=daybreak]")).toBeChecked();
+    }
+    await chooseManaged();
+  }
+  await form.getByText("Options", {exact: true}).click();
+  await expect(model).toHaveAccessibleName("Model");
+  await expect(effort).toHaveAccessibleName("Reasoning effort");
+  await form.locator("[name=name]").fill("catalog-lead");
+  await text.fill("Start with only the lead.");
+  if (mode === "selectable") await form.getByRole("checkbox", {name: "Manage goals automatically"}).uncheck();
+  const draft = await readDraft();
+  assert.deepEqual([draft.requestId, draft.schema, draft.team, draft.catalogDigest, draft.provider, draft.model, draft.effort, draft.goal],
+    [requestId, 8, "", "", "fixture-gateway", "fixture-model", "low", "Start with only the lead."]);
+  const accepted = page.waitForResponse(response => new URL(response.url()).pathname === "/sessions" && response.request().method() === "POST");
+  await submit.click();
+  const response = await accepted;
+  assert.equal(response.status(), 202);
+  const sent = new URLSearchParams(response.request().postData());
+  assert.equal(sent.has("team"), false);
+  assert.equal(sent.has("catalogDigest"), false);
+  assert.deepEqual([sent.get("backend"), sent.get("provider"), sent.get("model"), sent.get("effort"), sent.get("clientRequestId")],
+    ["snajpagent", "fixture-gateway", "fixture-model", "low", requestId]);
+  await expect(page).toHaveURL(baseURL + "/creations/" + requestId + "/");
+  console.log(requestId);
+  assert.deepEqual(errors, []);
+}
+
 (async () => {
   const browser = await chromium.launch({headless: true, channel: "chromium"});
   try {
     const page = await browser.newPage({ignoreHTTPSErrors: true});
+    if (process.argv[3] === "snajpagent-catalog") {
+      await managedNewCatalog(page, process.argv[4]);
+      return;
+    }
     if (process.argv[3] === "snajpagent-controls") {
       await managedNewControls(page, process.argv[4]);
       return;

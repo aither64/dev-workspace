@@ -5507,11 +5507,19 @@
     form.elements.name.required = textOnly;
     const optionalName = form.querySelector("[data-creation-name-optional]");
     if (optionalName) optionalName.hidden = textOnly;
-    if (form.elements.team) updateTeamDescription(form.elements.team);
+    const team = form.elements.team;
+    if (team) {
+      team.closest("label").hidden = textOnly;
+      team.disabled = textOnly || form.dataset.requestLocked === "true";
+      form.elements.catalogDigest.disabled = team.disabled;
+      form.querySelector("[data-team-description]").hidden = textOnly;
+      if (!textOnly) updateTeamDescription(team);
+      updateManagedCatalogRecoveryUI(form, managedDraftRecoveries.get(form));
+    }
     if (pi) form.elements.provider.disabled = true;
     const modelLabel = form.querySelector("[data-creation-model-label]"), effortLabel = form.querySelector("[data-creation-effort-label]");
-    if (modelLabel) modelLabel.textContent = pi ? "Model" : form.elements.team ? "Lead model" : "Model";
-    if (effortLabel) effortLabel.textContent = pi ? "Thinking" : form.elements.team ? "Lead reasoning effort" : "Reasoning effort";
+    if (modelLabel) modelLabel.textContent = !pi && !textOnly && team ? "Lead model" : "Model";
+    if (effortLabel) effortLabel.textContent = pi ? "Thinking" : !textOnly && team ? "Lead reasoning effort" : "Reasoning effort";
     updateAutomaticGoalsCreation(form);
   };
   let creationDraft = null;
@@ -5525,24 +5533,26 @@
     (button.type || "submit") === "submit"
   ));
   const managedFormRecoveryPending = (form) => Boolean(
-    managedDraftRecoveries.get(form)?.requiresAcknowledgement,
+    !textOnlyCreation(form) && managedDraftRecoveries.get(form)?.requiresAcknowledgement,
   );
   const updateManagedFormSubmitEligibility = (form, changes = {}) => {
     if (!form) return false;
     const state = managedFormSubmissionState.get(form) || {uploadReady: true, inFlight: false};
     Object.assign(state, changes);
     managedFormSubmissionState.set(form, state);
+    const textOnly = textOnlyCreation(form);
     const eligible = creationSubmitEligible({
       uploadReady: state.uploadReady,
       // The installed catalog is authoritative for teams. Exact lead model
       // overrides remain usable when live model discovery is unavailable.
-      selectionReady: form.elements.team?.selectedOptions?.[0]?.dataset.savedDraftValue !== "true" &&
-        (!isPiCreation(form) || (Boolean(form.elements.team?.value) && piCreationModels(form).some(model => model.model === form.elements.model.value && model.thinking.includes(form.elements.effort.value)) &&
-          creationDraft?.piProviderDigest === form.elements.piProviderDigest?.value)) &&
-        (!textOnlyCreation(form) || (fixedCreationProvider(form) === creationProviderValue(form) && Boolean(fixedCreationProvider(form)) &&
-          !form.elements.team && !form.elements.model.disabled && !form.elements.effort.disabled &&
+      selectionReady: textOnly ?
+        (fixedCreationProvider(form) === creationProviderValue(form) && Boolean(fixedCreationProvider(form)) &&
+          !form.elements.model.disabled && !form.elements.effort.disabled &&
           selectModelCatalogs.get(form.elements.model)?.some(model => model.model === form.elements.model.value &&
-            model.supportedReasoningEfforts?.some(effort => effort.reasoningEffort === form.elements.effort.value)))),
+            model.supportedReasoningEfforts?.some(effort => effort.reasoningEffort === form.elements.effort.value))) :
+        (form.elements.team?.selectedOptions?.[0]?.dataset.savedDraftValue !== "true" &&
+          (!isPiCreation(form) || (Boolean(form.elements.team?.value) && piCreationModels(form).some(model => model.model === form.elements.model.value && model.thinking.includes(form.elements.effort.value)) &&
+            creationDraft?.piProviderDigest === form.elements.piProviderDigest?.value))),
       recoveryPending: managedFormRecoveryPending(form),
       inFlight: state.inFlight || form.dataset.requestLocked === "true" || state.storageReady === false,
     });
@@ -5836,7 +5846,8 @@
           }
           invalidateCreationSelection(form);
           if (original === "codex") {
-            codexPair = {model: form.elements.model.value, effort: form.elements.effort.value, provider: creationProviderValue(form), ...automaticGoalsCreationFields(form)};
+            codexPair = {model: form.elements.model.value, effort: form.elements.effort.value, provider: creationProviderValue(form),
+              daybreak: Boolean(form.elements.daybreak?.checked), ...automaticGoalsCreationFields(form)};
           }
           if (requested === "snajpagent") {
             savedRequest.selectBackend(requested, {provider, model: "", effort: "",
@@ -5862,6 +5873,7 @@
             savedRequest.selectBackend("codex", pair);
             const select = form.elements.provider;
             if (previous?.hasAttribute("data-text-only")) {
+              if (form.elements.daybreak) form.elements.daybreak.checked = Boolean(pair.daybreak);
               creationUploads?.lock(false);
               form.elements.uploadScope.value = savedRequest.draft.scope?.id || "";
               const placeholder = document.createElement("option");
@@ -5977,6 +5989,7 @@
 
   const applyTeamLeadSettings = (teamSelect) => {
     const form = teamSelect.closest("form");
+    if (textOnlyCreation(form)) return;
     const selected = teamSelect.selectedOptions[0];
     if (isPiCreation(form)) {
       if (form.dataset.requestLocked !== "true" && selected) populatePiCreationSettings(form, selected.dataset.piLeadModel || "", selected.dataset.piLeadEffort || "");
@@ -6032,6 +6045,7 @@
     typeof form?.elements?.catalogDigest?.value === "string" ? form.elements.catalogDigest.value : ""
   );
   const managedDraftPolicyForStorage = (form, policy) => {
+    if (textOnlyCreation(form)) return {...policy, team: "", catalogDigest: ""};
     const recovery = managedDraftRecoveries.get(form);
     if (!recovery?.requiresAcknowledgement) return policy;
     return {...policy, ...recovery.savedPolicy};
@@ -6040,13 +6054,17 @@
     const notice = form.querySelector("[data-team-catalog-changed]");
     const acknowledgement = form.querySelector("[data-team-catalog-acknowledgement]");
     const checkbox = form.querySelector("[data-team-catalog-acknowledge]");
-    const pending = recovery.requiresAcknowledgement;
+    const textOnly = textOnlyCreation(form);
+    const pending = !textOnly && recovery?.requiresAcknowledgement;
     if (notice) notice.hidden = !pending;
     if (acknowledgement) acknowledgement.hidden = !pending;
     // A newly pending recovery must start unacknowledged.  Do not clear an
     // acknowledgement while its change handler is completing: that would
     // immediately undo the user's explicit confirmation.
-    if (checkbox && pending) checkbox.checked = false;
+    if (checkbox) {
+      checkbox.disabled = textOnly || form.dataset.requestLocked === "true";
+      if (pending) checkbox.checked = false;
+    }
     updateManagedFormSubmitEligibility(form);
   };
   const resetManagedDraftPolicy = (form) => {
@@ -6101,7 +6119,7 @@
   };
   const acknowledgeManagedCatalogRecovery = (form) => {
     const recovery = managedDraftRecoveries.get(form);
-    if (!recovery?.requiresAcknowledgement) return;
+    if (textOnlyCreation(form) || !recovery?.requiresAcknowledgement) return;
     recovery.acknowledged = true;
     recovery.requiresAcknowledgement = false;
     updateManagedCatalogRecoveryUI(form, recovery);
@@ -6355,7 +6373,8 @@
             const option = document.createElement("option"); option.value = model.model;
             option.textContent = creation ? model.model : model.displayName; option.title = model.description || ""; select.append(option);
           }
-          const team = creation ? select.closest("form")?.elements.team?.selectedOptions?.[0] : null;
+          const form = select.closest("form");
+          const team = creation && !textOnlyCreation(form) ? form?.elements.team?.selectedOptions?.[0] : null;
           if (team && select.dataset.userEdited !== "true") selectCreationSetting(select, team.dataset.leadModel || "");
           else if (creation && saved) selectCreationSetting(select, saved);
           else if (fork && select.dataset.userEdited === "true" && available.some(model => model.model === saved)) select.value = saved;
