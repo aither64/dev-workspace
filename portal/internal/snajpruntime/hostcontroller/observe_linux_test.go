@@ -14,9 +14,11 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
+	"golang.org/x/sys/unix"
 )
 
 const observeFixtureRequest = "{\"version\":1,\"operation\":\"observe\"}\n"
@@ -45,7 +47,7 @@ func observeFixture(t *testing.T) (*Controller, supervisor.Observation, HostObse
 	return c, reply, host, filepath.Join(c.stateRoot, "instances", instance, "control.sock"), uid
 }
 
-func observeListener(t *testing.T, path string, serve func(*net.UnixConn) error) <-chan error {
+func observeSocket(t *testing.T, path string, mode os.FileMode) *net.UnixListener {
 	t.Helper()
 	// Use a short socket address even when the fixture path exceeds sun_path.
 	dir, err := os.Open(filepath.Dir(path))
@@ -59,12 +61,21 @@ func observeListener(t *testing.T, path string, serve func(*net.UnixConn) error)
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = listener.Close() })
-	if err := os.Chmod(path, 0o600); err != nil {
+	if err := os.Chmod(path, mode); err != nil {
 		t.Fatal(err)
 	}
 	if err := listener.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
+	return listener
+}
+
+func observeListener(t *testing.T, path string, serve func(*net.UnixConn) error) <-chan error {
+	t.Helper()
+	return serveObservation(observeSocket(t, path, 0o600), serve)
+}
+
+func serveObservation(listener *net.UnixListener, serve func(*net.UnixConn) error) <-chan error {
 	done := make(chan error, 1)
 	go func() {
 		conn, err := listener.AcceptUnix()
@@ -225,6 +236,203 @@ func TestObserveReadyCancelsWhileWaitingForReplyEOF(t *testing.T) {
 	})
 	if got, err := c.ObserveReady(ctx, reply.Descriptor, host, socket, uid); !errors.Is(err, context.Canceled) || got != (supervisor.Observation{}) {
 		t.Fatalf("reply without EOF after cancellation: %+v, %v", got, err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestObserveInitialReadyWaitsForPublication(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, reply, host, socket, uid := observeFixture(t)
+		if _, err := c.ObserveReady(t.Context(), reply.Descriptor, host, socket, uid); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("immediate observation of missing socket: %v", err)
+		}
+
+		result := make(chan error, 1)
+		go func() {
+			got, err := c.ObserveInitialReady(t.Context(), reply.Descriptor, host, socket, uid)
+			if err == nil && got != reply {
+				err = fmt.Errorf("observation changed: %+v", got)
+			}
+			result <- err
+		}()
+		pending := func(phase string) {
+			t.Helper()
+			synctest.Wait()
+			select {
+			case err := <-result:
+				t.Fatalf("initial observation returned during %s: %v", phase, err)
+			default:
+			}
+		}
+		pending("missing socket")
+
+		listener := observeSocket(t, socket, 0o700)
+		if _, err := c.ObserveReady(t.Context(), reply.Descriptor, host, socket, uid); !errors.Is(err, ErrIdentity) {
+			t.Fatalf("immediate observation of unpublished mode: %v", err)
+		}
+		time.Sleep(supervisorPublicationInterval)
+		pending("0700 socket")
+		if err := os.Chmod(socket, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(supervisorPublicationInterval)
+		data := observationBytes(t, reply)
+		done := serveObservation(listener, func(conn *net.UnixConn) error {
+			if err := writeObservation(conn, data); err != nil {
+				return err
+			}
+			if err := conn.CloseWrite(); err != nil {
+				return err
+			}
+			var extra [1]byte
+			if n, err := conn.Read(extra[:]); n != 0 || err != io.EOF {
+				return fmt.Errorf("observe sent more than one request: %d bytes, %v", n, err)
+			}
+			return nil
+		})
+		if err := <-result; err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		assertNoObservationConnection(t, listener)
+	})
+}
+
+func assertNoObservationConnection(t *testing.T, listener *net.UnixListener) {
+	t.Helper()
+	raw, err := listener.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var acceptErr error
+	if err := raw.Control(func(fd uintptr) {
+		conn, _, err := unix.Accept4(int(fd), unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK)
+		acceptErr = err
+		if err == nil {
+			_ = unix.Close(conn)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(acceptErr, unix.EAGAIN) {
+		t.Fatalf("unexpected additional connection: %v", acceptErr)
+	}
+}
+
+func TestObserveInitialReadyRefusesPublicationChange(t *testing.T) {
+	for _, replace := range []bool{false, true} {
+		t.Run(fmt.Sprintf("replacement=%t", replace), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, reply, host, socket, uid := observeFixture(t)
+				listener := observeSocket(t, socket, 0o700)
+				result := make(chan error, 1)
+				go func() {
+					_, err := c.ObserveInitialReady(t.Context(), reply.Descriptor, host, socket, uid)
+					result <- err
+				}()
+				synctest.Wait()
+
+				want := os.ErrNotExist
+				if replace {
+					want = ErrIdentity
+					replacement := filepath.Join(t.TempDir(), "control.sock")
+					other := observeSocket(t, replacement, 0o600)
+					if err := os.Rename(replacement, socket); err != nil {
+						t.Fatal(err)
+					}
+					defer assertNoObservationConnection(t, other)
+				} else if err := os.Remove(socket); err != nil {
+					t.Fatal(err)
+				}
+				if err := <-result; !errors.Is(err, want) {
+					t.Fatalf("changed socket: got %v, want %v", err, want)
+				}
+				assertNoObservationConnection(t, listener)
+			})
+		})
+	}
+}
+
+func TestObserveInitialReadyBoundsPublication(t *testing.T) {
+	for _, cancelEarly := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cancel=%t", cancelEarly), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, reply, host, socket, uid := observeFixture(t)
+				start := time.Now()
+				budget := 3 * supervisorPublicationInterval
+				ctx, cancel := context.WithTimeout(t.Context(), budget)
+				defer cancel()
+				if cancelEarly {
+					timer := time.AfterFunc(supervisorPublicationInterval, cancel)
+					defer timer.Stop()
+					budget = supervisorPublicationInterval
+				}
+				_, err := c.ObserveInitialReady(ctx, reply.Descriptor, host, socket, uid)
+				want := context.DeadlineExceeded
+				if cancelEarly {
+					want = context.Canceled
+				}
+				if !errors.Is(err, want) || time.Since(start) != budget {
+					t.Fatalf("publication ran for %v, err=%v, want %v and %v", time.Since(start), err, budget, want)
+				}
+			})
+		})
+	}
+}
+
+func TestObserveInitialReadyRefusesWrongModeAndFailedTransport(t *testing.T) {
+	c, reply, host, socket, uid := observeFixture(t)
+	listener := observeSocket(t, socket, 0o640)
+	if _, err := c.ObserveInitialReady(t.Context(), reply.Descriptor, host, socket, uid); !errors.Is(err, ErrIdentity) {
+		t.Fatalf("wrong socket mode: %v", err)
+	}
+	assertNoObservationConnection(t, listener)
+
+	if err := os.Chmod(socket, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	done := serveObservation(listener, func(conn *net.UnixConn) error {
+		return writeObservation(conn, []byte("invalid reply\n"))
+	})
+	if _, err := c.ObserveInitialReady(t.Context(), reply.Descriptor, host, socket, uid); !errors.Is(err, ErrIdentity) {
+		t.Fatalf("invalid reply: %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	assertNoObservationConnection(t, listener)
+	listener.SetUnlinkOnClose(false)
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.ObserveInitialReady(t.Context(), reply.Descriptor, host, socket, uid); !errors.Is(err, unix.ECONNREFUSED) {
+		t.Fatalf("closed listener: %v", err)
+	}
+}
+
+func TestObserveInitialReadyHonorsCallerDeadlineThroughReply(t *testing.T) {
+	c, reply, host, socket, uid := observeFixture(t)
+	data := observationBytes(t, reply)
+	done := observeListener(t, socket, func(conn *net.UnixConn) error {
+		if err := writeObservation(conn, data); err != nil {
+			return err
+		}
+		// Withhold EOF until the observation closes the connection.
+		var input [1]byte
+		if n, err := conn.Read(input[:]); n != 0 || (err != io.EOF && !errors.Is(err, syscall.ECONNRESET)) {
+			return fmt.Errorf("expected client to close at the caller deadline: read %d bytes, %v", n, err)
+		}
+		return nil
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), supervisorObserveWait/2)
+	defer cancel()
+	got, err := c.ObserveInitialReady(ctx, reply.Descriptor, host, socket, uid)
+	if (!errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, os.ErrDeadlineExceeded)) || got != (supervisor.Observation{}) {
+		t.Fatalf("reply without EOF at caller deadline: %+v, %v", got, err)
 	}
 	if err := <-done; err != nil {
 		t.Fatal(err)

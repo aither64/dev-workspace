@@ -57,6 +57,10 @@ type Host interface {
 	ObserveReady(context.Context, supervisor.Descriptor, hostcontroller.HostObservation, string, uint32) (supervisor.Observation, error)
 }
 
+type initialSupervisorObserver interface {
+	ObserveInitialReady(context.Context, supervisor.Descriptor, hostcontroller.HostObservation, string, uint32) (supervisor.Observation, error)
+}
+
 // Worker is the composed supervisor client. Its implementation stages the
 // approved record and authenticates exchanges at the connected Unix peer.
 type Worker interface {
@@ -279,7 +283,7 @@ func (c *Controller) PreflightOriginalWorker(ctx context.Context, spec Spec, adm
 	if err := check(); err != nil {
 		return zero, err
 	}
-	ready, err := c.observeOriginalSupervisor(ctx, record, fresh)
+	ready, err := c.observeOriginalSupervisor(ctx, record, fresh, false)
 	if err != nil {
 		return zero, err
 	}
@@ -462,6 +466,7 @@ func (c *Controller) continueHost(ctx context.Context, record *continuation) (ho
 	var err error
 	checkpointCtx := ctx
 	inspectedStarting := false
+	freshInstalled := record.Phase == Accepted && c.RequireInstalledStartAdmission && s.Worker.ManagedNewV1 != ""
 	if record.Phase == Accepted {
 		if err := c.admission(ctx, s); err != nil {
 			return fresh, supervisor.Observation{}, err
@@ -486,14 +491,13 @@ func (c *Controller) continueHost(ctx context.Context, record *continuation) (ho
 			return fresh, supervisor.Observation{}, err
 		}
 		startCtx := ctx
-		eligible := c.RequireInstalledStartAdmission && s.Worker.ManagedNewV1 != ""
-		if eligible {
+		if freshInstalled {
 			var cancel context.CancelFunc
 			startCtx, cancel = context.WithTimeout(ctx, hostcontroller.HelperTimeout)
 			defer cancel()
 		}
 		fresh, err = c.Host.Start(startCtx, s.Descriptor, ref, nil)
-		if err == nil && eligible && startingMatches(fresh, ref) {
+		if err == nil && freshInstalled && startingMatches(fresh, ref) {
 			inspectedStarting = true
 			checkpointCtx = startCtx
 			fresh, err = c.inspectStartingHost(startCtx, record, fresh)
@@ -530,13 +534,18 @@ func (c *Controller) continueHost(ctx context.Context, record *continuation) (ho
 			return fresh, supervisor.Observation{}, err
 		}
 	}
-	ready, err := c.observeOriginalSupervisor(ctx, record, fresh)
+	ready, err := c.observeOriginalSupervisor(ctx, record, fresh, freshInstalled)
 	if err != nil {
 		return fresh, ready, err
 	}
 	if record.Phase == HostRunning {
 		if err := c.admission(ctx, s); err != nil {
 			return fresh, ready, err
+		}
+		if freshInstalled {
+			if err := ctx.Err(); err != nil {
+				return fresh, ready, err
+			}
 		}
 		err = c.checkpoint(record, func(next *continuation) {
 			next.Phase, next.Supervisor = HostReady, &ready
@@ -592,9 +601,17 @@ func checkOriginalHost(record *continuation, fresh hostcontroller.HostObservatio
 	return nil
 }
 
-func (c *Controller) observeOriginalSupervisor(ctx context.Context, record *continuation, fresh hostcontroller.HostObservation) (supervisor.Observation, error) {
+func (c *Controller) observeOriginalSupervisor(ctx context.Context, record *continuation, fresh hostcontroller.HostObservation, waitForPublication bool) (supervisor.Observation, error) {
 	s := record.Spec
-	ready, err := c.Host.ObserveReady(ctx, s.Descriptor, fresh, filepath.Join(s.InstanceDirectory, "control.sock"), s.WorkspaceUID)
+	observe := c.Host.ObserveReady
+	if waitForPublication {
+		initial, ok := c.Host.(initialSupervisorObserver)
+		if !ok {
+			return supervisor.Observation{}, ErrHeld
+		}
+		observe = initial.ObserveInitialReady
+	}
+	ready, err := observe(ctx, s.Descriptor, fresh, filepath.Join(s.InstanceDirectory, "control.sock"), s.WorkspaceUID)
 	if err != nil {
 		return ready, fmt.Errorf("%w: supervisor readiness: %w", ErrHeld, err)
 	}

@@ -156,8 +156,16 @@ func (p *peers) Inspect(ctx context.Context, ref hostcontroller.RequestRef) (hos
 }
 
 func (p *peers) ObserveReady(_ context.Context, d supervisor.Descriptor, fresh hostcontroller.HostObservation, path string, uid uint32) (supervisor.Observation, error) {
+	return p.observe("observe", d, fresh, path, uid)
+}
+
+func (p *peers) ObserveInitialReady(_ context.Context, d supervisor.Descriptor, fresh hostcontroller.HostObservation, path string, uid uint32) (supervisor.Observation, error) {
+	return p.observe("observe-initial", d, fresh, path, uid)
+}
+
+func (p *peers) observe(call string, d supervisor.Descriptor, fresh hostcontroller.HostObservation, path string, uid uint32) (supervisor.Observation, error) {
 	p.t.Helper()
-	p.calls = append(p.calls, "observe")
+	p.calls = append(p.calls, call)
 	if d != p.spec.Descriptor || fresh != p.host || path != filepath.Join(p.spec.InstanceDirectory, "control.sock") || uid != p.spec.WorkspaceUID {
 		p.t.Fatal("observe escaped accepted scope")
 	}
@@ -242,19 +250,25 @@ func startingReply(p *peers, invocation bool) hostcontroller.HostObservation {
 	return reply
 }
 
-func TestFreshInstalledStartingUsesOnePassiveInspection(t *testing.T) {
+func TestFreshInstalledRunningObservesInitialSupervisorOnce(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
+		starting      bool
 		invocation    bool
 		earlierBudget bool
 	}{
-		{name: "pending job"},
-		{name: "activating invocation", invocation: true, earlierBudget: true},
+		{name: "direct running"},
+		{name: "pending job", starting: true},
+		{name: "activating invocation", starting: true, invocation: true, earlierBudget: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, _, p, record := installedStartingFixture(t)
-			starting := startingReply(p, tc.invocation)
-			p.hostStart = &starting
+			calls := []string{"host-prepare", "host-start"}
+			if tc.starting {
+				starting := startingReply(p, tc.invocation)
+				p.hostStart = &starting
+				calls = append(calls, "host-inspect")
+			}
 
 			ctx := t.Context()
 			var cancel context.CancelFunc
@@ -273,8 +287,8 @@ func TestFreshInstalledStartingUsesOnePassiveInspection(t *testing.T) {
 			if err != nil || owner != p.owner || record.Phase != LeadProved {
 				t.Fatalf("starting lead continuation = %+v phase=%s, %v", owner, record.Phase, err)
 			}
-			checkCalls(t, p, "host-prepare", "host-start", "host-inspect", "observe", "worker-stage", "worker-start")
-			if p.startDeadline.IsZero() || p.startDeadline != p.inspectDeadline {
+			checkCalls(t, p, append(calls, "observe-initial", "worker-stage", "worker-start")...)
+			if p.startDeadline.IsZero() || tc.starting && p.startDeadline != p.inspectDeadline {
 				t.Fatalf("start and inspect did not share one deadline: %v %v", p.startDeadline, p.inspectDeadline)
 			}
 			if tc.earlierBudget {
@@ -461,6 +475,101 @@ func TestFreshInstalledStartingCheckpointFailureKeepsIssued(t *testing.T) {
 	stored, err := c.load(spec)
 	if err != nil || stored.Phase != HostIssued || stored.Running != nil {
 		t.Fatalf("failed HostRunning checkpoint changed stored evidence: %+v %v", stored, err)
+	}
+}
+
+func TestFreshInstalledObservationHoldsBeforeWorker(t *testing.T) {
+	denied := errors.New("fixture admission withdrawn after observation")
+	for _, tc := range []struct {
+		name      string
+		want      error
+		failAfter string
+	}{
+		{name: "observation failed", want: errLost},
+		{name: "admission withdrawn", want: denied, failAfter: "observe-initial"},
+		{name: "canceled during admission", want: context.Canceled, failAfter: "observe-initial"},
+		{name: "HostReady save failed", want: os.ErrExist, failAfter: "observe-initial"},
+		{name: "WorkerIssued save failed", want: os.ErrExist, failAfter: "worker-stage"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, spec, p, record := installedStartingFixture(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			path, err := c.continuationPath(spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var saved string
+			restore := func() {
+				t.Helper()
+				if saved == "" {
+					return
+				}
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Rename(saved, path); err != nil {
+					t.Fatal(err)
+				}
+				saved = ""
+			}
+			defer restore()
+			admit := c.Admit
+			c.Admit = func(ctx context.Context, ref agentbackend.SessionRef, receipt string) error {
+				if n := len(p.calls); tc.failAfter != "" && n != 0 && p.calls[n-1] == tc.failAfter {
+					switch tc.want {
+					case denied:
+						return denied
+					case context.Canceled:
+						cancel()
+					case os.ErrExist:
+						saved = path + ".saved"
+						if err := os.Rename(path, saved); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.Mkdir(path, 0o700); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				return admit(ctx, ref, receipt)
+			}
+			if tc.want == errLost {
+				p.observeErr = errLost
+			}
+			fresh, ready, err := c.continueHost(ctx, record)
+			if err == nil {
+				_, err = c.continueLead(ctx, record, fresh, ready)
+			}
+			calls := []string{"host-prepare", "host-start", "observe-initial"}
+			phase := HostRunning
+			if tc.failAfter == "worker-stage" {
+				calls = append(calls, "worker-stage")
+				phase = HostReady
+			}
+			if !errors.Is(err, tc.want) || record.Phase != phase {
+				t.Fatalf("failed continuation advanced: phase=%s err=%v", record.Phase, err)
+			}
+			if tc.want == os.ErrExist {
+				var saveErr *os.LinkError
+				if !errors.As(err, &saveErr) || saveErr.Op != "rename" || saveErr.New != path {
+					t.Fatalf("expected failure publishing checkpoint: %v", err)
+				}
+			}
+			checkCalls(t, p, calls...)
+
+			restore()
+			stored, err := c.load(spec)
+			if err != nil || !reflect.DeepEqual(stored, record) || stored.Worker != nil {
+				t.Fatalf("reopened checkpoint: %+v, %v", stored, err)
+			}
+			c.Admit, p.observeErr = admit, nil
+			fresh, ready, err = c.continueHost(t.Context(), stored)
+			if err != nil || stored.Phase != HostReady {
+				t.Fatalf("original host could not continue: phase=%s err=%v", stored.Phase, err)
+			}
+			checkCalls(t, p, "host-inspect", "observe")
+		})
 	}
 }
 

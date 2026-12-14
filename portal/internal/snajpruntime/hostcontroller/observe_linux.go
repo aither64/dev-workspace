@@ -19,16 +19,27 @@ import (
 )
 
 const (
-	supervisorObserve      = "{\"version\":1,\"operation\":\"observe\"}\n"
-	supervisorObserveLimit = 64 << 10
-	supervisorObserveWait  = time.Second
+	supervisorObserve             = "{\"version\":1,\"operation\":\"observe\"}\n"
+	supervisorObserveLimit        = 64 << 10
+	supervisorObserveWait         = time.Second
+	supervisorPublicationInterval = 10 * time.Millisecond
 )
+
+// ObserveInitialReady observes the supervisor for a newly started installed
+// session, which can publish its socket just after the host reports Running.
+func (c *Controller) ObserveInitialReady(ctx context.Context, d supervisor.Descriptor, fresh HostObservation, socketPath string, workspaceUID uint32) (supervisor.Observation, error) {
+	return c.observeReady(ctx, d, fresh, socketPath, workspaceUID, true)
+}
 
 // ObserveReady makes one passive request against the already authorized
 // instance socket. The caller supplies a fresh host inspection for the exact
 // invocation. A successful result binds the reply to that inspection and the
 // live Unix peer. This observation grants no authority for later effects.
 func (c *Controller) ObserveReady(ctx context.Context, d supervisor.Descriptor, fresh HostObservation, socketPath string, workspaceUID uint32) (supervisor.Observation, error) {
+	return c.observeReady(ctx, d, fresh, socketPath, workspaceUID, false)
+}
+
+func (c *Controller) observeReady(ctx context.Context, d supervisor.Descriptor, fresh HostObservation, socketPath string, workspaceUID uint32, waitForPublication bool) (supervisor.Observation, error) {
 	if err := ctx.Err(); err != nil {
 		return supervisor.Observation{}, err
 	}
@@ -44,7 +55,7 @@ func (c *Controller) ObserveReady(ctx context.Context, d supervisor.Descriptor, 
 
 	ctx, cancel := context.WithTimeout(ctx, supervisorObserveWait)
 	defer cancel()
-	conn, err := dialSupervisor(ctx, socketPath, workspaceUID)
+	conn, err := dialSupervisorSocket(ctx, socketPath, workspaceUID, waitForPublication)
 	if err != nil {
 		return supervisor.Observation{}, fmt.Errorf("dial supervisor: %w", err)
 	}
@@ -80,10 +91,17 @@ func (c *Controller) ObserveReady(ctx context.Context, d supervisor.Descriptor, 
 	if err := c.VerifyReady(d, fresh, reply, peer, workspaceUID); err != nil {
 		return supervisor.Observation{}, err
 	}
+	if waitForPublication && ctx.Err() != nil {
+		return supervisor.Observation{}, ctx.Err()
+	}
 	return reply, nil
 }
 
 func dialSupervisor(ctx context.Context, socketPath string, uid uint32) (*net.UnixConn, error) {
+	return dialSupervisorSocket(ctx, socketPath, uid, false)
+}
+
+func dialSupervisorSocket(ctx context.Context, socketPath string, uid uint32, waitForPublication bool) (*net.UnixConn, error) {
 	path := filepath.Dir(socketPath)
 	if err := canonicalDirectory(path, false); err != nil {
 		return nil, err
@@ -104,11 +122,8 @@ func dialSupervisor(ctx context.Context, socketPath string, uid uint32) (*net.Un
 	// Pin the verified directory while connecting. The procfd address also
 	// avoids the Unix socket pathname length limit on persistent state roots.
 	socket := fmt.Sprintf("/proc/self/fd/%d/control.sock", fd)
-	if err := unix.Fstatat(fd, "control.sock", &stat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	if err := verifySupervisorSocket(ctx, fd, uid, waitForPublication); err != nil {
 		return nil, err
-	}
-	if stat.Uid != uid || stat.Mode&unix.S_IFMT != unix.S_IFSOCK || stat.Mode&0o777 != 0o600 {
-		return nil, fmt.Errorf("%w: supervisor socket type, owner or mode", ErrIdentity)
 	}
 	var dialer net.Dialer
 	conn, err := dialer.DialContext(ctx, "unix", socket)
@@ -116,6 +131,54 @@ func dialSupervisor(ctx context.Context, socketPath string, uid uint32) (*net.Un
 		return nil, err
 	}
 	return conn.(*net.UnixConn), nil
+}
+
+// A fresh supervisor binds under UMask=0077 before tightening the socket
+// to 0600. Only that publication window can delay the single dial.
+func verifySupervisorSocket(ctx context.Context, fd int, uid uint32, waitForPublication bool) error {
+	modeMask := uint32(0o777)
+	if waitForPublication {
+		modeMask = 0o7777
+	}
+	var first unix.Stat_t
+	seen := false
+	var retry *time.Ticker
+	for {
+		if waitForPublication && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		var stat unix.Stat_t
+		if err := unix.Fstatat(fd, "control.sock", &stat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			if !waitForPublication || seen || err != unix.ENOENT {
+				return err
+			}
+		} else {
+			if stat.Uid != uid || stat.Mode&unix.S_IFMT != unix.S_IFSOCK {
+				return fmt.Errorf("%w: supervisor socket type, owner or mode", ErrIdentity)
+			}
+			if seen && (stat.Dev != first.Dev || stat.Ino != first.Ino) {
+				return fmt.Errorf("%w: supervisor socket changed during publication", ErrIdentity)
+			}
+			mode := stat.Mode & modeMask
+			if mode == 0o600 {
+				return nil
+			}
+			if !waitForPublication || mode != 0o700 {
+				return fmt.Errorf("%w: supervisor socket type, owner or mode", ErrIdentity)
+			}
+			first, seen = stat, true
+		}
+
+		if retry == nil {
+			retry = time.NewTicker(supervisorPublicationInterval)
+			defer retry.Stop()
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-retry.C:
+		}
+	}
 }
 
 func supervisorPeer(conn *net.UnixConn) (AuthenticatedPeer, error) {
