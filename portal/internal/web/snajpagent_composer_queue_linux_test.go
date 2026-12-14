@@ -8,8 +8,10 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/aither64/codex-web/conversation/backend"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
@@ -110,6 +112,13 @@ func TestProtectedComposerQueueHTTP(t *testing.T) {
 		return client, func(ctx context.Context) error { return ctx.Err() }, err
 	}
 	sendChecks := f.sendChecks.Load()
+	startInspects := f.host.hostInspects.Load()
+	f.host.inspect = func(ctx context.Context, n int32, fresh hostcontroller.HostObservation) (hostcontroller.HostObservation, error) {
+		if n == startInspects+1 {
+			return fresh, delayProtectedHostInspect(ctx)
+		}
+		return fresh, ctx.Err()
+	}
 	success := f.mountedRequest(t, path, scope, nil)
 	awaitInitialInputPeer(t, f.done)
 	var rows []backend.QueueEntry
@@ -128,7 +137,68 @@ func TestProtectedComposerQueueHTTP(t *testing.T) {
 		}
 	}
 	denied := f.mountedRequest(t, path, scope, nil)
-	if denied.Code == http.StatusOK || contacts != 5 || pages != 9 || f.sendChecks.Load() != sendChecks {
-		t.Fatalf("queue read crossed authority or RPC budget: status %d, contacts %d, pages %d", denied.Code, contacts, pages)
+	if denied.Code == http.StatusOK || contacts != 5 || pages != 9 || f.sendChecks.Load() != sendChecks ||
+		f.host.hostInspects.Load() != startInspects+5 {
+		t.Fatalf("queue read crossed authority or RPC budget: status %d, contacts %d, pages %d, host inspections %d",
+			denied.Code, contacts, pages, f.host.hostInspects.Load()-startInspects)
+	}
+
+	for _, mode := range []string{"caller deadline", "operator withdrawal", "unit drift", "worker drift", "destination held"} {
+		t.Run(mode, func(t *testing.T) {
+			operator.Store(true)
+			f.host.replaced.Store(mode == "worker drift")
+			defer f.host.replaced.Store(false)
+			inspects, workers := f.host.hostInspects.Load(), f.host.inspections.Load()
+			wantWorkers := workers
+			var release func()
+			defer func() {
+				if release != nil {
+					release()
+				}
+			}()
+			f.host.inspect = func(ctx context.Context, _ int32, fresh hostcontroller.HostObservation) (hostcontroller.HostObservation, error) {
+				switch mode {
+				case "caller deadline":
+					<-ctx.Done()
+				case "operator withdrawal":
+					operator.Store(false)
+				case "unit drift":
+					fresh.MainPID++
+				case "worker drift":
+					wantWorkers++
+				case "destination held":
+					probe, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+					defer cancel()
+					var err error
+					release, err = f.server.lockSnajpagentDeliveryConversation(probe, f.audience.handle.Conversation, true)
+					if err != nil {
+						t.Errorf("Queue acquired destination before host Inspect: %v", err)
+					}
+				}
+				return fresh, ctx.Err()
+			}
+			ctx := t.Context()
+			if mode == "caller deadline" {
+				wait, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+				defer cancel()
+				ctx = wait
+			}
+			status := 0
+			func() {
+				defer func() {
+					if caught := recover(); caught != nil && (caught != http.ErrAbortHandler || mode != "caller deadline") {
+						panic(caught)
+					}
+				}()
+				status = f.mountedRequest(t, path, scope, func(req *http.Request) {
+					*req = *req.WithContext(ctx)
+				}).Code
+			}()
+			if status == http.StatusOK || contacts != 5 || f.host.hostInspects.Load() != inspects+1 ||
+				f.host.inspections.Load() != wantWorkers {
+				t.Fatalf("Queue escaped hold: status %d, native contacts %d, host inspections %d, worker exchanges %d",
+					status, contacts, f.host.hostInspects.Load()-inspects, f.host.inspections.Load()-workers)
+			}
+		})
 	}
 }

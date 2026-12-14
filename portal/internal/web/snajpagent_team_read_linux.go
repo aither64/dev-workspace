@@ -253,37 +253,56 @@ func (s *Server) snajpagentMemberActivity(ctx context.Context, w http.ResponseWr
 		row.Error = "Activity unavailable"
 		s.publishSnajpagentTeamJSON(ctx, w, map[string]any{"members": []teamActivity{row}}, op.Check)
 	}
-	sample, cancel := context.WithTimeout(ctx, time.Second)
+	verify := func(ctx context.Context) (teamruntime.SnajpagentReadyMember, error) {
+		proof, err := op.VerifyReadyMember(ctx, address, s.config.SnajpagentNew.HostHelper)
+		if err != nil {
+			return proof, err
+		}
+		return proof, op.Check(ctx)
+	}
+	if err := withSnajpagentMemberActivitySample(ctx, verify, func(sample context.Context, proof teamruntime.SnajpagentReadyMember) error {
+		dotdir, owner := proof.Caller.Identity.Directory, proof.Worker.Owner
+		executable := filepath.Join(op.config.PackageRoot, "bin", "snajpagent")
+		group := op.Custody.Supervisor.ControlGroup
+		client, peer, err := ownerlaunch.ConnectView(sample, dotdir, executable, owner, group)
+		if err != nil {
+			return err
+		}
+		defer client.Close()
+		snapshot, attached, err := readSnajpagentMemberActivity(sample, client, peer, dotdir, executable, owner, group, scopes[0])
+		if err != nil {
+			return err
+		}
+		recheck := func(ctx context.Context) error { return errors.Join(op.Check(ctx), peer(ctx)) }
+		if err := recheck(sample); err != nil {
+			return err
+		}
+		row.Snapshot = &snapshot
+		if attached != "" {
+			w.Header().Set(snajpagentControllerAttachedHeader, attached)
+		}
+		s.publishSnajpagentTeamJSON(sample, w, map[string]any{"members": []teamActivity{row}}, recheck)
+		return nil
+	}); err != nil {
+		unavailable()
+	}
+}
+
+// Keep the verified Team witness and the native sample in the same request.
+func withSnajpagentMemberActivitySample(ctx context.Context,
+	verify func(context.Context) (teamruntime.SnajpagentReadyMember, error),
+	sample func(context.Context, teamruntime.SnajpagentReadyMember) error,
+) error {
+	proof, err := verify(ctx)
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	readCtx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
-	proof, err := op.VerifyReadyMember(sample, address, s.config.SnajpagentNew.HostHelper)
-	if err != nil {
-		unavailable()
-		return
-	}
-	dotdir, owner := proof.Caller.Identity.Directory, proof.Worker.Owner
-	executable := filepath.Join(op.config.PackageRoot, "bin", "snajpagent")
-	group := op.Custody.Supervisor.ControlGroup
-	client, peer, err := ownerlaunch.ConnectView(sample, dotdir, executable, owner, group)
-	if err != nil {
-		unavailable()
-		return
-	}
-	defer client.Close()
-	snapshot, attached, err := readSnajpagentMemberActivity(sample, client, peer, dotdir, executable, owner, group, scopes[0])
-	if err != nil {
-		unavailable()
-		return
-	}
-	recheck := func(ctx context.Context) error { return errors.Join(op.Check(ctx), peer(ctx)) }
-	if recheck(sample) != nil {
-		unavailable()
-		return
-	}
-	row.Snapshot = &snapshot
-	if attached != "" {
-		w.Header().Set(snajpagentControllerAttachedHeader, attached)
-	}
-	s.publishSnajpagentTeamJSON(ctx, w, map[string]any{"members": []teamActivity{row}}, recheck)
+	return sample(readCtx, proof)
 }
 
 func readSnajpagentMemberActivity(ctx context.Context, client *sessionview.Client, peer func(context.Context) error,

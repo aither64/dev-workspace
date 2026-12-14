@@ -21,6 +21,7 @@ import (
 
 const snajpagentStopFrontierHeader = "X-Workspace-Stop-Frontier"
 const snajpagentControllerAttachedHeader = "X-Workspace-Controller-Attached"
+const snajpagentSnapshotTimeout = 3 * time.Second
 
 type snajpagentStopSelectorKey struct{}
 
@@ -117,20 +118,44 @@ func (a *snajpagentStopActivity) ReadActivity(ctx context.Context, id backend.Id
 // A protected observation keeps the same lead and destination through the
 // bounded shared HTTP response. Activity and queue use the same read custody.
 type snajpagentObservation struct {
-	server          *Server
-	runtime         *snajpagentHistoryRuntime
-	grant           *snajpagentHistoryGrant
-	lead            *snajpagentHistoryLead
-	transport       *snajpagentHistoryTransport
-	target          stop.Target
-	identity        backend.Identity
-	ctx             context.Context
-	release         func()
-	publishing      bool
-	destinationHeld bool
+	server            *Server
+	runtime           *snajpagentHistoryRuntime
+	grant             *snajpagentHistoryGrant
+	lead              *snajpagentHistoryLead
+	transport         *snajpagentHistoryTransport
+	target            stop.Target
+	identity          backend.Identity
+	ctx               context.Context
+	release           func()
+	publishing        bool
+	destinationHeld   bool
+	unlockDestination func()
 }
 
-func (s *Server) openSnajpagentObservation(ctx context.Context, slug string, needDestination bool) (result *snajpagentObservation, resultErr error) {
+func (s *Server) openSnajpagentObservation(ctx context.Context, slug string, needDestination bool) (*snajpagentObservation, error) {
+	return s.openSnajpagentObservationScope(ctx, slug, needDestination, false)
+}
+
+func (s *Server) openSnajpagentSnapshot(ctx context.Context, slug string, operator func(context.Context) error) (*snajpagentObservation, error) {
+	ctx, cancel := context.WithTimeout(ctx, snajpagentSnapshotTimeout)
+	if operator != nil && operator(ctx) != nil {
+		cancel()
+		return nil, sessionlaunch.ErrHeld
+	}
+	op, err := s.openSnajpagentObservationScope(ctx, slug, false, true)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	release := op.release
+	op.release = func() {
+		defer cancel()
+		release()
+	}
+	return op, nil
+}
+
+func (s *Server) openSnajpagentObservationScope(ctx context.Context, slug string, needDestination, deferDestination bool) (result *snajpagentObservation, resultErr error) {
 	runtime := s.snajpagentHistory
 	grant := runtime.currentHistoryGrant(ctx)
 	scope := s.snajpagentHistoryScope(slug)
@@ -142,15 +167,14 @@ func (s *Server) openSnajpagentObservation(ctx context.Context, slug string, nee
 	stopServer := context.AfterFunc(s.operationContext, cancel)
 	stopGrant := context.AfterFunc(grant.ctx, cancel)
 	var lead *snajpagentHistoryLead
-	var unlock func()
 	op := &snajpagentObservation{server: s, runtime: runtime, grant: grant, transport: transport, ctx: ctx}
 	release := func() {
 		defer func() {
 			if op.publishing {
 				runtime.publication.RUnlock()
 			}
-			if unlock != nil {
-				unlock()
+			if op.unlockDestination != nil {
+				op.unlockDestination()
 			}
 			if lead != nil {
 				lead.release()
@@ -172,22 +196,70 @@ func (s *Server) openSnajpagentObservation(ctx context.Context, slug string, nee
 	if err != nil || lead.audience != grant.audience {
 		return result, sessionlaunch.ErrHeld
 	}
-	ref, custody := lead.audience.handle.Conversation, lead.custody
-	if needDestination || s.snajpagentSelectedStop() ||
-		s.snajpagentProtectedComposer() && s.config.SnajpagentNew.CheckOperator(ctx) == nil {
-		lockCtx, stopWaiting := context.WithTimeout(ctx, 200*time.Millisecond)
-		unlock, err = lead.lockDeliveryDestination(lockCtx, s, ref)
-		stopWaiting()
-		if err != nil && needDestination {
+	op.lead = lead
+	if !deferDestination {
+		if err := op.lockDestination(needDestination); err != nil {
 			return result, err
 		}
-		op.destinationHeld = err == nil
 	}
+	ref, custody := lead.audience.handle.Conversation, lead.custody
 	target := stop.Target{Execution: lead.audience.handle, OriginalRoot: custody.Owner.SessionID, BindingRevision: lead.originalBinding.Revision, Owner: custody.Owner}
 	identity := backend.Identity{BackendID: string(ref.Backend), ScopeKey: grant.scope, ConversationID: ref.NativeID,
 		Directory: custody.Spec.Worker.WorkingDirectory, Generation: target.Execution.Generation}
-	op.lead, op.target, op.identity, op.release = lead, target, identity, release
+	op.target, op.identity, op.release = target, identity, release
 	return op, nil
+}
+
+func (op *snajpagentObservation) lockDestination(required bool) error {
+	s, ctx := op.server, op.ctx
+	if !required && !s.snajpagentSelectedStop() &&
+		(!s.snajpagentProtectedComposer() || s.config.SnajpagentNew.CheckOperator(ctx) != nil) {
+		return nil
+	}
+	lockCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	unlock, err := op.lead.lockDeliveryDestination(lockCtx, s, op.lead.audience.handle.Conversation)
+	if err != nil && required {
+		return err
+	}
+	if err == nil {
+		op.unlockDestination, op.destinationHeld = unlock, true
+	}
+	return nil
+}
+
+func (op *snajpagentObservation) proveSnapshot(operator func(context.Context) error) (string, error) {
+	ctx := op.ctx
+	check := func() error {
+		if operator != nil && operator(ctx) != nil {
+			return sessionlaunch.ErrHeld
+		}
+		return op.checkRead(ctx)
+	}
+	if err := check(); err != nil {
+		return "", err
+	}
+	// The host helper can wait. Hold read custody, without taking the
+	// destination lock or publication mutex across that wait.
+	host, custody := op.runtime.services.protected.host, op.lead.custody
+	fresh, err := host.Inspect(ctx, custody.Host)
+	if err != nil {
+		return "", err
+	}
+	if err := check(); err != nil {
+		return "", err
+	}
+	if err := op.lockDestination(operator != nil); err != nil {
+		return "", err
+	}
+	if err := check(); err != nil {
+		return "", err
+	}
+	group, err := verifySnajpagentRunningOwner(ctx, host, custody, fresh)
+	if err != nil {
+		return "", err
+	}
+	return group, check()
 }
 
 func (op *snajpagentObservation) checkRead(ctx context.Context) error {
@@ -207,6 +279,15 @@ func (s *Server) connectSnajpagentProtectedOwner(ctx context.Context, custody se
 	if err != nil {
 		return nil, nil, "", err
 	}
+	client, peer, err := s.connectSnajpagentProvedOwner(ctx, custody, group)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	return client, peer, group, nil
+}
+
+func (s *Server) connectSnajpagentProvedOwner(ctx context.Context, custody sessionlaunch.LeadCustody, group string) (*sessionview.Client, func(context.Context) error, error) {
+	services := s.snajpagentHistory.services.protected
 	dotdir := filepath.Join(custody.Spec.InstanceDirectory, "members", "lead", "dotdir")
 	executable := filepath.Join(s.config.PackageRoot, "bin", "snajpagent")
 	connect := ownerlaunch.ConnectView
@@ -219,9 +300,9 @@ func (s *Server) connectSnajpagentProtectedOwner(ctx context.Context, custody se
 		if client != nil {
 			_ = client.Close()
 		}
-		return nil, nil, "", sessionlaunch.ErrHeld
+		return nil, nil, sessionlaunch.ErrHeld
 	}
-	return client, peer, group, nil
+	return client, peer, nil
 }
 
 func (op *snajpagentObservation) publish(ctx context.Context, peer func(context.Context) error) error {
@@ -242,7 +323,7 @@ func (op *snajpagentObservation) publish(ctx context.Context, peer func(context.
 }
 
 func (s *Server) resolveSnajpagentStopActivity(ctx context.Context, slug string) (conversation.BackendTarget, error) {
-	op, err := s.openSnajpagentObservation(ctx, slug, false)
+	op, err := s.openSnajpagentSnapshot(ctx, slug, nil)
 	if err != nil {
 		return conversation.BackendTarget{}, err
 	}
@@ -251,9 +332,13 @@ func (s *Server) resolveSnajpagentStopActivity(ctx context.Context, slug string)
 	executable := filepath.Join(s.config.PackageRoot, "bin", "snajpagent")
 	activity := &snajpagentStopActivity{ctx: op.ctx, id: op.identity, read: func(ctx context.Context) (backend.ActivitySnapshot, error) {
 		var withheld backend.ActivitySnapshot
+		group, err := op.proveSnapshot(nil)
+		if err != nil {
+			return withheld, err
+		}
 		readCtx, cancelRead := context.WithTimeout(ctx, time.Second)
 		defer cancelRead()
-		client, peer, group, err := s.connectSnajpagentProtectedOwner(readCtx, custody)
+		client, peer, err := s.connectSnajpagentProvedOwner(readCtx, custody, group)
 		if err != nil {
 			return withheld, err
 		}

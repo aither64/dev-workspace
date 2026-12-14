@@ -125,19 +125,20 @@ func (v snajpagentQueueView) ListQueue(ctx context.Context, id backend.Identity)
 
 func (s *Server) resolveSnajpagentQueueView(ctx context.Context, slug string) (conversation.BackendTarget, error) {
 	operator := s.config.SnajpagentNew.CheckOperator
-	if operator(ctx) != nil {
-		return conversation.BackendTarget{}, sessionlaunch.ErrHeld
-	}
-	op, err := s.openSnajpagentObservation(ctx, slug, true)
+	op, err := s.openSnajpagentSnapshot(ctx, slug, operator)
 	if err != nil {
 		return conversation.BackendTarget{}, err
 	}
 	lead, services := op.lead, op.runtime.services.protected
 	scope := op.grant.audience.receipt
 	view := snajpagentQueueView{id: op.identity, read: func(_ context.Context) ([]backend.QueueEntry, error) {
+		group, err := op.proveSnapshot(operator)
+		if err != nil {
+			return nil, err
+		}
 		readCtx, cancelRead := context.WithTimeout(op.ctx, time.Second)
 		defer cancelRead()
-		client, peer, group, err := s.connectSnajpagentProtectedOwner(readCtx, lead.custody)
+		client, peer, err := s.connectSnajpagentProvedOwner(readCtx, lead.custody, group)
 		if err != nil {
 			return nil, err
 		}

@@ -13,6 +13,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 )
@@ -90,5 +91,71 @@ func TestSnajpagentMemberHistoryScopeRotatesAcrossArchiveAndResume(t *testing.T)
 	resumed := s.snajpagentTeamMemberScope(roster, member, strings.Repeat("3", 32))
 	if active == "" || archived == "" || resumed == "" || active == archived || active == resumed || archived == resumed {
 		t.Fatal("a replaced custody reused a protected member scope")
+	}
+}
+
+func TestSnajpagentMemberActivitySamplesAfterSelectedProof(t *testing.T) {
+	for _, mode := range []string{"delayed proof", "caller cancelled", "proof withdrawn"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), snajpagentTeamReadTimeout)
+			defer cancel()
+			owner := ownerlaunch.Owner{SessionID: strings.Repeat("a", 32), InstanceID: strings.Repeat("b", 32)}
+			proof := teamruntime.SnajpagentReadyMember{
+				Caller: teamruntime.SnajpagentTeamCaller{Member: "implementer0"},
+				Worker: supervisor.WorkerReceipt{Owner: owner},
+			}
+			verified, sampled := 0, 0
+			err := withSnajpagentMemberActivitySample(ctx, func(parent context.Context) (teamruntime.SnajpagentReadyMember, error) {
+				verified++
+				switch mode {
+				case "caller cancelled":
+					cancel()
+				case "proof withdrawn":
+					return proof, teamruntime.ErrSnajpagentTeamHeld
+				default:
+					return proof, delayProtectedHostInspect(parent)
+				}
+				return proof, nil
+			}, func(native context.Context, selected teamruntime.SnajpagentReadyMember) error {
+				sampled++
+				parentDeadline, _ := ctx.Deadline()
+				deadline, ok := native.Deadline()
+				if !ok || !deadline.Before(parentDeadline) || selected.Caller.Member != proof.Caller.Member || selected.Worker.Owner != owner {
+					t.Fatal("native selected member escaped the Team proof or its shorter sample budget")
+				}
+				socket, done := startSnajpagentInitialInputPeer(t, func(w *initialInputWirePeer) error {
+					if err := w.hello(owner.SessionID, owner.InstanceID); err != nil {
+						return err
+					}
+					if err := w.reply(initialInputFrame{"type": "state", "state": initialInputFrame{
+						"seq": 2, "end": 200, "sha256": planDigest("member-cut"), "schema": 4,
+						"active": false, "managed_new_off_v1": 1,
+						"provider": "codex-lb", "model": "gpt-6", "effort": "high", "service_tier": "",
+					}}); err != nil {
+						return err
+					}
+					return w.closed()
+				})
+				defer awaitInitialInputPeer(t, done)
+				client, err := sessionview.Dial(native, socket, sessionview.Identity{SessionID: owner.SessionID, InstanceID: owner.InstanceID})
+				if err != nil {
+					return err
+				}
+				defer client.Close()
+				recheck := func(ctx context.Context) error { return ctx.Err() }
+				snapshot, _, err := readSnajpagentMemberActivity(native, client, recheck, "", "", selected.Worker.Owner, "", "selected-member-scope")
+				if err != nil || snapshot.ThreadID != "selected-member-scope" || snapshot.CurrentState != "idle" {
+					t.Fatalf("read selected-member activity = %+v, %v", snapshot, err)
+				}
+				return recheck(native)
+			})
+			if mode == "delayed proof" {
+				if err != nil || verified != 1 || sampled != 1 {
+					t.Fatalf("delayed selected proof = %v, proof calls %d, native samples %d", err, verified, sampled)
+				}
+			} else if err == nil || verified != 1 || sampled != 0 {
+				t.Fatalf("failed selected proof = %v, proof calls %d, native samples %d", err, verified, sampled)
+			}
+		})
 	}
 }
