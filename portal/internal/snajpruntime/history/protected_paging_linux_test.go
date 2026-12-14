@@ -248,6 +248,9 @@ func stoppedPagingFixture(t *testing.T, scenario string) (HelperAdmission, Stopp
 	}
 	bound := pagingTestBound(40)
 	journalPath, lockPath := filepath.Join(dir, "journal.bin"), filepath.Join(dir, "lock")
+	if scenario == "fork-seed" {
+		bound = pagingTestBound(2)
+	}
 	journal, err := os.OpenFile(journalPath, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		t.Fatal(err)
@@ -473,6 +476,81 @@ func TestStoppedProtectedReaderFrozenMaskedPages(t *testing.T) {
 	path := filepath.Join(admission.Dotdir, "sessions", scope.Conversation.NativeID, "journal.bin")
 	if digest, err := pagingFixtureDigest(path); err != nil || digest != scope.Journal.SHA256 {
 		t.Fatalf("stopped pager changed the original bytes: %v", err)
+	}
+}
+
+func TestStoppedProtectedForkReader(t *testing.T) {
+	for _, scenario := range []string{"fork-seed", "fork-rotated"} {
+		t.Run(scenario, func(t *testing.T) {
+			admission, original, check := stoppedPagingFixture(t, scenario)
+			scope := original
+			origin := pagingFixtureForkOrigin()
+			scope.Fork = &origin
+			scope.InitialSequence, scope.InitialID = 0, ""
+			if scenario == "fork-rotated" {
+				seals := pagingFixtureSeals(scope.Journal, 11)
+				seal := pagingTestBound(2)
+				seals[0].Sequence, seals[0].End, seals[0].SHA256 = seal.Sequence, seal.End, seal.SHA256
+				var err error
+				scope.Continuity, err = NewProtectedContinuity(seals)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			pool := NewHelperPool()
+			t.Cleanup(pool.Close)
+			admit := func(ctx context.Context, supplied StoppedProtectedAdmission) error {
+				if supplied != scope {
+					return ErrSourceLost
+				}
+				return check(ctx, original)
+			}
+			crossed := scope
+			crossed.InitialSequence, crossed.InitialID = original.InitialSequence, original.InitialID
+			if opened, err := pool.OpenStoppedProtectedReader(t.Context(), crossed, testCursorKey, func(context.Context, StoppedProtectedAdmission) error {
+				return nil
+			}); opened != nil || !errors.Is(err, ErrSourceLost) {
+				t.Fatalf("Fork with a Submit origin = %v, %v", opened, err)
+			}
+			reader, err := pool.OpenStoppedProtectedReader(t.Context(), scope, testCursorKey, admit)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reader.Close()
+			ctx, id := t.Context(), scope.Identity
+			page, err := reader.ReadPage(ctx, id, "")
+			if err != nil {
+				t.Fatalf("newest page: %v, helper traffic: %q", err, traffic(t, admission))
+			}
+			wantRows, wantReads := 2, 1
+			if scenario == "fork-rotated" {
+				if page.OlderCursor == nil || len(page.Entries) != 2 || page.Entries[0].ItemID != "event/22/input_received" {
+					t.Fatalf("current writer's newest page = %+v", page)
+				}
+				page, err = reader.ReadPage(ctx, id, *page.OlderCursor)
+				if err != nil || len(page.Entries) != 4 || page.Entries[2].ItemID != "event/4/input_received" {
+					t.Fatalf("middle writer's page = %+v, %v", page, err)
+				}
+				wantRows, wantReads = 4, 2
+			}
+			if page.HasOlder || len(page.Entries) != wantRows ||
+				page.Entries[0].ItemID != "fork/"+strings.Repeat("3", 32)+"/user" ||
+				page.Entries[1].ItemID != "fork/"+strings.Repeat("6", 32)+"/assistant" {
+				t.Fatalf("inherited pair = %+v", page)
+			}
+			if err := reader.Recheck(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if log := traffic(t, admission); strings.Count(log, "protected-start") != 1 || strings.Count(log, "paging-read") != wantReads {
+				t.Fatalf("unexpected helper work: %q", log)
+			}
+			reader.Close()
+			assertPagingWriterLock(t, scope, false)
+			path := filepath.Join(admission.Dotdir, "sessions", scope.Conversation.NativeID, "journal.bin")
+			if digest, err := pagingFixtureDigest(path); err != nil || digest != scope.Journal.SHA256 {
+				t.Fatalf("stopped pager changed the original bytes: %v", err)
+			}
+		})
 	}
 }
 
@@ -1109,12 +1187,26 @@ func TestProtectedPagingLimits(t *testing.T) {
 	}
 }
 
+func pagingFixtureForkOrigin() ForkPageOrigin {
+	return ForkPageOrigin{Source: strings.Repeat("1", 32), Watermark: pagingTestBound(40),
+		Operation: strings.Repeat("2", 32), SnapshotSHA256: ForkSnapshotSHA256("fork user", "fork assistant")}
+}
+
+func pagingFixtureForkPair() (map[string]any, []map[string]string) {
+	request, turn, response, item := strings.Repeat("3", 32), strings.Repeat("4", 32), strings.Repeat("5", 32), strings.Repeat("6", 32)
+	return map[string]any{"fork": 1, "seq": 2, "request_id": request, "turn_id": turn,
+			"response_id": response, "item_id": item},
+		[]map[string]string{
+			{"id": "fork/" + request + "/user", "role": "user", "text": "fork user"},
+			{"id": "fork/" + item + "/assistant", "role": "assistant", "text": "fork assistant"},
+		}
+}
+
 func TestProtectedForkPagingUsesInheritedPairWithoutRelabeling(t *testing.T) {
 	ref := testView().Conversation
 	bound := pagingTestBound(20)
 	req := protectedPagingRequest{Watermark: helperWatermark(bound), Instance: protectedInstance,
-		Fork: protectedFork{Source: strings.Repeat("1", 32), Watermark: helperWatermark(pagingTestBound(40)),
-			Operation: strings.Repeat("2", 32), SnapshotSHA256: ForkSnapshotSHA256("fork user", "fork assistant")},
+		Fork:      pagingFixtureForkOrigin().protectedFork(),
 		Directory: protectedFileID{"1", "2"}, Journal: protectedFileID{"1", "3"}, Through: 20}
 	body, err := json.Marshal(req)
 	if err != nil || len(body)+1 > forkRequestBytes {
@@ -1130,13 +1222,8 @@ func TestProtectedForkPagingUsesInheritedPairWithoutRelabeling(t *testing.T) {
 		t.Fatalf("fork request round trip = %+v, %v", roundTrip, err)
 	}
 
-	forkRequest, forkTurn, forkResponse, forkItem := strings.Repeat("3", 32), strings.Repeat("4", 32), strings.Repeat("5", 32), strings.Repeat("6", 32)
-	seedProof := map[string]any{"fork": 1, "seq": 2, "request_id": forkRequest, "turn_id": forkTurn,
-		"response_id": forkResponse, "item_id": forkItem}
-	seedRows := []map[string]string{
-		{"id": "fork/" + forkRequest + "/user", "role": "user", "text": "fork user"},
-		{"id": "fork/" + forkItem + "/assistant", "role": "assistant", "text": "fork assistant"},
-	}
+	forkRequest, forkTurn, forkItem := strings.Repeat("3", 32), strings.Repeat("4", 32), strings.Repeat("6", 32)
+	seedProof, seedRows := pagingFixtureForkPair()
 	reply := map[string]any{"type": "protected_pairs_page", "session": ref.NativeID, "request": req,
 		"page_watermark": helperWatermark(bound), "proofs": []any{seedProof}, "rows": seedRows,
 		"next_before": 0, "more": false}
@@ -1174,6 +1261,15 @@ func TestProtectedForkPagingUsesInheritedPairWithoutRelabeling(t *testing.T) {
 		"receipt proof": func(v map[string]any) {
 			v["proofs"].([]any)[0].(map[string]any)["input"] = map[string]any{"seq": 2, "source": "submit", "request": forkRequest}
 		},
+		"wrong operation echo": func(v map[string]any) {
+			echo := req
+			echo.Fork.Operation = forkRequest
+			v["request"] = echo
+		},
+		"operation as display id": func(v map[string]any) {
+			v["proofs"].([]any)[0].(map[string]any)["request_id"] = req.Fork.Operation
+			v["rows"].([]map[string]string)[0]["id"] = "fork/" + req.Fork.Operation + "/user"
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			bad := map[string]any{"type": "protected_pairs_page", "session": ref.NativeID, "request": req,
@@ -1187,6 +1283,75 @@ func TestProtectedForkPagingUsesInheritedPairWithoutRelabeling(t *testing.T) {
 				t.Fatalf("invalid fork page = %+v, %v", got.page, err)
 			}
 		})
+	}
+}
+
+func TestProtectedForkSealedRequestAndCursor(t *testing.T) {
+	origin := pagingFixtureForkOrigin()
+	origin.SeedSHA256 = strings.Repeat("f", 64)
+	watermark := Watermark{Sequence: 1234567890123456789, End: 2234567890123456789, SHA256: strings.Repeat("a", 64)}
+	origin.Watermark = watermark
+	bound := watermark
+	bound.Sequence++
+	bound.End++
+	ref := testView().Conversation
+	seal := ownerlaunch.StoppedJournalSnapshot{JournalSnapshot: ownerlaunch.JournalSnapshot{
+		Sequence: watermark.Sequence, End: watermark.End, SHA256: watermark.SHA256,
+		Owner: ownerlaunch.Owner{SessionID: ref.NativeID, InstanceID: firstProtectedFixtureInstance},
+	}, Lock: ownerlaunch.JournalFileID{Inode: 9}}
+	continuity, err := NewProtectedContinuity([]ownerlaunch.StoppedJournalSnapshot{seal})
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := protectedFileID{"18446744073709551615", "18446744073709551615"}
+	req := protectedPagingRequest{Watermark: helperWatermark(bound), Instance: protectedInstance,
+		Fork: origin.protectedFork(), Sealed: helperWatermark(watermark), Directory: file, Journal: file,
+		Through: bound.Sequence, Turns: 1, Final: 1, continuity: continuity}
+	body, err := json.Marshal(req)
+	if err != nil || len(body)+1 <= forkRequestBytes || len(body)+1 > sealedForkRequestBytes || req.requestLimit() != sealedForkRequestBytes {
+		t.Fatalf("sealed Fork request limit = %d bytes, body %d bytes, %v", req.requestLimit(), len(body)+1, err)
+	}
+	if fields := readProtectedObject(body, 10); len(fields) != 10 || fields["sealed"] == nil ||
+		fields["fork"] == nil || fields["initial"] != nil || !echoesProtectedPaging(body, req) {
+		t.Fatalf("sealed Fork request = %s", body)
+	}
+	unsealed := req
+	unsealed.Sealed = helperWatermark{}
+	if unsealed.requestLimit() != forkRequestBytes {
+		t.Fatal("ordinary Fork acquired the combination budget")
+	}
+	ordinary := req
+	ordinary.Fork, ordinary.Initial = protectedFork{}, protectedInitial{Sequence: 2, ID: protectedInitialID}
+	if ordinary.requestLimit() != sealedRequestBytes || (protectedPagingRequest{}).requestLimit() != helperRequestBytes {
+		t.Fatal("ordinary New request budgets changed")
+	}
+	for _, changed := range []protectedPagingRequest{unsealed, ordinary} {
+		body, err := json.Marshal(changed)
+		if err != nil || echoesProtectedPaging(body, req) {
+			t.Fatalf("changed echo = %s, %v", body, err)
+		}
+	}
+	tooEarly := req
+	tooEarly.Sealed = helperWatermark(pagingTestBound(1))
+	if _, err := json.Marshal(tooEarly); !errors.Is(err, ErrSourceLost) {
+		t.Fatalf("seal before the Fork event = %v", err)
+	}
+	key := ProtectedPageCursorKey(testCursorKey, &origin, continuity)
+	changed := origin
+	changed.Operation = protectedInitialID
+	changedPair := origin
+	changedPair.SnapshotSHA256 = strings.Repeat("c", 64)
+	seal.SHA256 = strings.Repeat("b", 64)
+	otherContinuity, err := NewProtectedContinuity([]ownerlaunch.StoppedJournalSnapshot{seal})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if key == ProtectedPageCursorKey(testCursorKey, &changed, continuity) ||
+		key == ProtectedPageCursorKey(testCursorKey, &changedPair, continuity) ||
+		key == ProtectedPageCursorKey(testCursorKey, &origin, otherContinuity) ||
+		key == ProtectedPageCursorKey(testCursorKey, &origin, nil) ||
+		ProtectedPageCursorKey(testCursorKey, nil, continuity) != continuity.CursorKey(testCursorKey) {
+		t.Fatal("cursor did not distinguish the original Fork and seal")
 	}
 }
 
@@ -1251,8 +1416,19 @@ func fakeProtectedPager(scanner *bufio.Scanner, out *json.Encoder, log *os.File,
 		if stoppedDigest != "" {
 			bound.SHA256 = stoppedDigest
 		}
+		wantInitial := protectedInitial{Sequence: 2, ID: protectedInitialID}
+		var wantFork protectedFork
+		var wantSeal helperWatermark
+		fork := scenario == "paging-fork-seed" || scenario == "paging-fork-rotated"
+		if fork {
+			wantInitial, wantFork = protectedInitial{}, pagingFixtureForkOrigin().protectedFork()
+			if scenario == "paging-fork-rotated" {
+				wantSeal = helperWatermark(pagingTestBound(11))
+			}
+		}
 		if err != nil || !echoesProtectedPaging(scanner.Bytes(), req) ||
-			req.Instance != protectedInstance || req.Initial != (protectedInitial{Sequence: 2, ID: protectedInitialID}) ||
+			req.Instance != protectedInstance || req.Initial != wantInitial || req.Fork != wantFork ||
+			fork && req.Sealed != wantSeal ||
 			req.Directory != directory || req.Journal != journal ||
 			req.Watermark != helperWatermark(bound) ||
 			(req.Before == 0 && req.Through != req.Watermark.Sequence) || (req.Before != 0 && req.Before != 22) {
@@ -1263,6 +1439,18 @@ func fakeProtectedPager(scanner *bufio.Scanner, out *json.Encoder, log *os.File,
 		reads++
 		var reply map[string]any
 		switch scenario {
+		case "paging-fork-seed", "paging-fork-rotated":
+			reply, _, _ = pagingTestPage(session, req, 22)
+			if scenario == "paging-fork-seed" || req.Before != 0 {
+				seed, seedRows := pagingFixtureForkPair()
+				proofs, rows := []map[string]any{seed}, seedRows
+				if req.Before != 0 {
+					_, localProofs, localRows := pagingTestPage(session, req, 4)
+					localProofs[0]["instance"] = secondProtectedFixtureInstance
+					proofs, rows = append(proofs, localProofs...), append(rows, localRows...)
+				}
+				reply["proofs"], reply["rows"], reply["more"], reply["next_before"] = proofs, rows, false, 0
+			}
 		case "paging-continuity", "paging-unchanged-writer":
 			sealSeq := uint64(21)
 			if scenario == "paging-unchanged-writer" {

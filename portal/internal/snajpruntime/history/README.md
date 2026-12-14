@@ -44,7 +44,7 @@ reverse projection contains committed terminal items.
 
 ## Protected pages after Revive
 
-The lifecycle caller authenticates the original input, current writer and
+The lifecycle caller authenticates the original creation, current writer and
 ordered predecessor seals on the same files before admitting a read. Pass
 the predecessor seals to `NewProtectedContinuity` for live and stopped
 pages. The final stopped seal stays in the stopped admission. Only the
@@ -54,13 +54,18 @@ it on every page and progress reply and verify it against the journal.
 Each pair or turn must fit the interval of its actual issuer. The incoming
 cut is exclusive and the outgoing cut is inclusive. Equal cuts leave the
 intervening writer with no rows. The issuer check includes the full group
-through close and receipt, including empty and interrupted groups. The
-normal single-writer and inherited Fork paths keep their existing requests.
+through close and receipt, including empty and interrupted groups. New and
+Plan continue to identify their original Submit. A Fork uses its proved
+sequence-2 seed with no Submit fields. The inherited pair has no producing
+writer. A Fork with predecessor seals carries both `fork` and `sealed` and
+uses the 896-byte request limit. Requests for the individual modes retain
+their smaller limits.
 
-The ordered sealed prefix participates in helper and cursor identity. Each
-admitted read copies and hashes its predecessor seals once. Each group uses
-a binary search over those seals. The exchange performs no archive lookups
-per group, and retains the same page, process and deadline limits.
+The ordered sealed prefix and the exact Fork origin participate in helper and
+cursor identity. Each admitted read copies and hashes its predecessor seals
+once. Each group uses a binary search over those seals. The exchange performs
+no archive lookups per group, and retains the same page, process and deadline
+limits.
 
 ## Private live preview fixture
 

@@ -203,7 +203,7 @@ func (d *protectedTurnDecoder) inherited(id string) bool {
 
 func (d *protectedTurnDecoder) validOrigin(start uint64, input, kind string) bool {
 	if d.request.Fork != (protectedFork{}) {
-		return start > 2
+		return start > 2 && input != d.request.Fork.Operation
 	}
 	origin := d.request.Initial
 	return start == origin.Sequence && kind == "direct" && input != "" && input == origin.ID ||

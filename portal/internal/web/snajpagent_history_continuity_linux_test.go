@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/history"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
@@ -24,17 +25,18 @@ func TestSnajpagentHistoryBindsExactWriterContinuity(t *testing.T) {
 	final.Owner.InstanceID = strings.Repeat("c", 32)
 	final.Sequence, final.End, final.SHA256 = 24, 2680, strings.Repeat("3", 64)
 	first := sessionview.Receipt{RequestID: strings.Repeat("4", 32), Status: sessionview.Committed, Sequence: 2, Event: "input_received"}
-	for _, kind := range []string{"live", "stopped", "wrong input", "replaced predecessor", "wrong stop"} {
+	for _, kind := range []string{"live", "stopped", "wrong input", "replaced predecessor", "wrong stop",
+		"fork live", "fork stopped", "fork stray input", "fork wrong child", "fork wrong stop"} {
 		t.Run(kind, func(t *testing.T) {
 			writers := sessionlaunch.WriterContinuity{Owner: final.Owner, FirstOwner: owner, FirstInput: first, Incoming: &second,
 				Intervals: []sessionlaunch.WriterInterval{{Owner: owner, Outgoing: &seal},
 					{Owner: second.Owner, Incoming: &seal, Outgoing: &second}, {Owner: final.Owner, Incoming: &second}},
 			}
 			var stopped *ownerlaunch.StoppedJournalSnapshot
-			if kind == "stopped" || kind == "wrong stop" {
+			if kind == "stopped" || strings.HasSuffix(kind, "stop") || kind == "fork stopped" {
 				writers.Intervals[2].Outgoing = &final
 				stop := final
-				if kind == "wrong stop" {
+				if strings.HasSuffix(kind, "wrong stop") {
 					stop.Lock.Inode++
 				}
 				stopped = &stop
@@ -47,9 +49,23 @@ func TestSnajpagentHistoryBindsExactWriterContinuity(t *testing.T) {
 				wrong.SHA256 = strings.Repeat("5", 64)
 				writers.Intervals[1].Incoming = &wrong
 			}
-			proof, err := snajpagentProtectedContinuity(writers, final.Owner, first.Sequence, first.RequestID, stopped)
+			var proof *history.ProtectedContinuity
+			var err error
+			if strings.HasPrefix(kind, "fork ") {
+				writers.ForkOrigin = sessionlaunch.ForkWriterOrigin{Child: owner.SessionID,
+					Operation: strings.Repeat("6", 32), SeedSHA256: strings.Repeat("7", 64)}
+				if kind != "fork stray input" {
+					writers.FirstInput = sessionview.Receipt{}
+				}
+				if kind == "fork wrong child" {
+					writers.ForkOrigin.Child = strings.Repeat("8", 32)
+				}
+				proof, err = snajpagentProtectedForkContinuity(writers, final.Owner, stopped)
+			} else {
+				proof, err = snajpagentProtectedContinuity(writers, final.Owner, first.Sequence, first.RequestID, stopped)
+			}
 			switch kind {
-			case "live", "stopped":
+			case "live", "stopped", "fork live", "fork stopped":
 				if err != nil || proof == nil || proof.Issuer(8, final.Owner) != owner || proof.Issuer(12, final.Owner) != final.Owner {
 					t.Fatalf("expected the original and current issuer around an unchanged cut: %v", err)
 				}

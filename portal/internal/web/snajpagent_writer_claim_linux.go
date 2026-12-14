@@ -169,8 +169,8 @@ func (s *Server) checkSnajpagentWriterTarget(ctx context.Context, transition *os
 	lead sessionlaunch.LeadCustody, target agentbackend.ExecutionHandle, revision uint64, owner ownerlaunch.Owner, ids ...string,
 ) error {
 	ref, binding := target.Conversation, lead.Binding
-	if store.managed == nil || lead.Phase != sessionlaunch.InputProved || lead.Spec.Worker.ManagedNewV1 == "" ||
-		!snajpagentNativeID.MatchString(lead.Input.RequestID) ||
+	_, originalOperation, originErr := lead.Origin()
+	if store.managed == nil || originErr != nil || !snajpagentNativeID.MatchString(originalOperation) || lead.Spec.Worker.ManagedNewV1 == "" ||
 		ref.Session.Workspace != s.config.Workspace || ref.Session.Workspace != binding.Workspace ||
 		ref.Session.Slug != binding.Slug || ref.Session.Incarnation != binding.SessionIncarnation ||
 		ref.Backend != snajpagentNewBackend || ref.Backend != binding.Backend || ref.Member != "lead" ||
@@ -188,7 +188,7 @@ func (s *Server) checkSnajpagentWriterTarget(ctx context.Context, transition *os
 		if !snajpagentNativeID.MatchString(id) {
 			return sessionlaunch.ErrHeld
 		}
-		if id == lead.Input.RequestID {
+		if id == originalOperation {
 			return errSnajpagentDeliveryClaimCollision
 		}
 	}

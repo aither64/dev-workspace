@@ -12,13 +12,14 @@ import (
 )
 
 const (
-	helperSetupBytes   = 32 * 1024
-	helperRequestBytes = 512
-	sealedRequestBytes = 640
-	forkRequestBytes   = 768
-	helperReadyBytes   = 256
-	helperTextBytes    = 16 * 1024
-	maxRedactions      = 32
+	helperSetupBytes       = 32 * 1024
+	helperRequestBytes     = 512
+	sealedRequestBytes     = 640
+	forkRequestBytes       = 768
+	sealedForkRequestBytes = 896
+	helperReadyBytes       = 256
+	helperTextBytes        = 16 * 1024
+	maxRedactions          = 32
 )
 
 func helperSetup(entries []string) ([]byte, error) {

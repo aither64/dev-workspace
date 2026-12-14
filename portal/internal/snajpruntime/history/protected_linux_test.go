@@ -469,7 +469,14 @@ func fakeProtectedHelper(dotdir, session string) int {
 		return 2
 	}
 	scanner := bufio.NewScanner(os.Stdin)
-	scanner.Buffer(make([]byte, helperRequestBytes), helperRequestBytes)
+	limit := helperRequestBytes
+	switch scenario {
+	case "paging-stopped-fork-seed":
+		limit = forkRequestBytes
+	case "paging-stopped-fork-rotated":
+		limit = sealedForkRequestBytes
+	}
+	scanner.Buffer(make([]byte, limit), limit)
 	if strings.HasPrefix(scenario, "paging-") {
 		return fakeProtectedPager(scanner, out, log, scenario, session)
 	}

@@ -643,12 +643,12 @@ func openSnajpagentProtectedSource(ctx context.Context, pool *history.HelperPool
 	}
 	open := pool.ProtectedSource
 	if request.fork != nil {
-		if request.continuity != nil {
+		if request.initialSequence != 0 || request.initialID != "" {
 			pin.Close()
 			return snajpagentPinnedHistory{}, history.ErrSourceLost
 		}
 		forkAdmission := history.ForkProtectedAdmission{
-			Conversation: request.ref, Pin: pin, PolicyRevision: request.policyRevision,
+			Conversation: request.ref, Pin: pin, PolicyRevision: request.policyRevision, Continuity: request.continuity,
 		}
 		openFork := pool.ProtectedForkPagingSource
 		if request.turns {
@@ -2075,7 +2075,8 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		}}
 		source = annotated
 	}
-	reader, err := history.NewReader(history.View{Identity: id, Conversation: ref, Status: "idle", Watermark: pinned.bound}, source, continuity.CursorKey(runtime.key))
+	reader, err := history.NewReader(history.View{Identity: id, Conversation: ref, Status: "idle", Watermark: pinned.bound},
+		source, history.ProtectedPageCursorKey(runtime.key, lead.fork, continuity))
 	if err != nil {
 		return target, sessionlaunch.ErrHeld
 	}
@@ -2330,14 +2331,23 @@ func (s *Server) resolveSnajpagentArchivedHistory(ctx context.Context, scope Sna
 	id := backend.Identity{BackendID: string(ref.Backend), ScopeKey: grant.scope, ConversationID: ref.NativeID,
 		Directory: filepath.Join(scope.Workspace, "work", scope.Slug), Generation: archived.audience.handle.Generation}
 	cut := archived.record.LeadCut()
-	continuity, err := snajpagentProtectedContinuity(archived.leadContinuity, cut.Owner, cut.InitialSequence, cut.InitialRequestID, &cut.Journal)
+	admission := history.StoppedProtectedAdmission{Conversation: ref, Identity: id,
+		Journal: cut.Journal, PolicyRevision: grant.policyRevision,
+		Turns: runtime.services.protected.turns, Fork: archived.leadFork}
+	if admission.Fork != nil {
+		fork := archived.leadContinuity.ForkOrigin
+		if cut.InitialSequence != 2 || cut.InitialRequestID != admission.Fork.Operation || fork.Operation != admission.Fork.Operation ||
+			admission.Fork.SeedSHA256 != "" && fork.SeedSHA256 != admission.Fork.SeedSHA256 {
+			return target, sessionlaunch.ErrHeld
+		}
+		admission.Continuity, err = snajpagentProtectedForkContinuity(archived.leadContinuity, cut.Owner, &cut.Journal)
+	} else {
+		admission.InitialSequence, admission.InitialID = cut.InitialSequence, cut.InitialRequestID
+		admission.Continuity, err = snajpagentProtectedContinuity(archived.leadContinuity, cut.Owner, cut.InitialSequence, cut.InitialRequestID, &cut.Journal)
+	}
 	if err != nil {
 		return target, sessionlaunch.ErrHeld
 	}
-	admission := history.StoppedProtectedAdmission{Conversation: ref, Identity: id,
-		Journal: cut.Journal, PolicyRevision: grant.policyRevision,
-		InitialSequence: cut.InitialSequence, InitialID: cut.InitialRequestID,
-		Turns: runtime.services.protected.turns, Continuity: continuity}
 	reader, err = grant.helpers.OpenStoppedProtectedReader(ctx, admission, runtime.key,
 		func(ctx context.Context, supplied history.StoppedProtectedAdmission) error {
 			if supplied != admission || archived.recheck(ctx) != nil {

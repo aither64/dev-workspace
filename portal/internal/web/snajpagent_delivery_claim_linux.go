@@ -92,7 +92,11 @@ func (s *Server) withSnajpagentDeliveryClaim(ctx context.Context, transition *os
 	if err := recheckSnajpagentReceiptAdmission(ctx, scope, authorize, first); err != nil {
 		return sessionlaunch.ErrHeld
 	}
-	if claim.RequestID == lead.Input.RequestID {
+	_, originalOperation, err := lead.Origin()
+	if err != nil {
+		return sessionlaunch.ErrHeld
+	}
+	if claim.RequestID == originalOperation {
 		return errSnajpagentDeliveryClaimCollision
 	}
 	if beforeClaims != nil {

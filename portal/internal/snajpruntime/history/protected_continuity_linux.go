@@ -62,12 +62,14 @@ func (scope *protectedScope) bindContinuity(c *ProtectedContinuity) error {
 	if c == nil {
 		return nil
 	}
-	if len(c.seals) == 0 || !scope.paging || scope.fork != (protectedFork{}) {
+	if len(c.seals) == 0 || !scope.paging {
 		return ErrSourceLost
 	}
 	first, seal, source := c.seals[0], c.seal(), scope.source
 	sealed := snapshotWatermark(seal.JournalSnapshot)
-	if first.Sequence <= scope.initial.Sequence || seal.Directory != source.Directory || seal.Journal != source.Journal ||
+	if (scope.fork == (protectedFork{}) && first.Sequence <= scope.initial.Sequence) ||
+		(scope.fork != (protectedFork{}) && first.Sequence < 2) ||
+		seal.Directory != source.Directory || seal.Journal != source.Journal ||
 		seal.Owner.SessionID != source.Owner.SessionID || !sameOrLaterBound(scope.watermark(), sealed) ||
 		(scope.stoppedLock.Inode != 0 && seal.Lock != scope.stoppedLock) ||
 		slices.ContainsFunc(c.seals, func(prior ownerlaunch.StoppedJournalSnapshot) bool {
@@ -77,6 +79,22 @@ func (scope *protectedScope) bindContinuity(c *ProtectedContinuity) error {
 	}
 	scope.sealed, scope.continuityDigest = sealed, c.digest
 	return nil
+}
+
+// ProtectedPageCursorKey binds a Fork cursor to the child's seed proof and
+// the same writer seals used by the helper. New and Plan preserve their keys.
+func ProtectedPageCursorKey(key [32]byte, fork *ForkPageOrigin, continuity *ProtectedContinuity) [32]byte {
+	key = continuity.CursorKey(key)
+	if fork == nil || key == ([32]byte{}) {
+		return key
+	}
+	mac := hmac.New(sha256.New, key[:])
+	mac.Write([]byte("snajpagent-history-fork-origin-v1\x00"))
+	// The origin contains only strings and unsigned integers.
+	data, _ := json.Marshal(fork)
+	mac.Write(data)
+	copy(key[:], mac.Sum(nil))
+	return key
 }
 
 // CursorKey binds cursors to the same predecessor seals as the helper slot.

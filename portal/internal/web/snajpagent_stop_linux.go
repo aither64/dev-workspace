@@ -746,8 +746,11 @@ func (c *snajpagentStopCall) openLead(ctx context.Context) (sessionlaunch.LeadCu
 	if destination := c.access.destination; destination != nil {
 		current, err := destination.reopenAdmitted(ctx, scope, c.read)
 		if err != nil || !reflect.DeepEqual(current, destination.custody) ||
-			current.Phase != sessionlaunch.InputProved || current.Spec.Worker.ManagedNewV1 == "" ||
+			current.Spec.Worker.ManagedNewV1 == "" ||
 			current.Spec.Descriptor.AppStorePath != c.server.config.PackageRoot {
+			return zero, stop.ErrHeld
+		}
+		if _, _, err := current.Origin(); err != nil {
 			return zero, stop.ErrHeld
 		}
 		if c.target != (stop.Target{Execution: destination.audience.handle, OriginalRoot: current.Owner.SessionID,
@@ -765,8 +768,11 @@ func (c *snajpagentStopCall) openLead(ctx context.Context) (sessionlaunch.LeadCu
 		return zero, stop.ErrHeld
 	}
 	lead, err := OpenSnajpagentReadyLead(ctx, scope, binding, c.read)
-	if err != nil || lead.Phase != sessionlaunch.InputProved || lead.Spec.Worker.ManagedNewV1 == "" ||
+	if err != nil || lead.Spec.Worker.ManagedNewV1 == "" ||
 		lead.Spec.Descriptor.AppStorePath != c.server.config.PackageRoot {
+		return zero, stop.ErrHeld
+	}
+	if _, _, err := lead.Origin(); err != nil {
 		return zero, stop.ErrHeld
 	}
 	row := binding.Conversations[0]

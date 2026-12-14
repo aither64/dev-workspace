@@ -13,24 +13,40 @@ import (
 
 func (lead *snajpagentHistoryLead) historyWriterContinuity(ctx context.Context, group string) (sessionlaunch.WriterContinuity, *history.ProtectedContinuity, error) {
 	custody := lead.custody
-	if lead.fork != nil || custody.Spec.Worker.ManagedNewV1 == "" {
+	if custody.Spec.Worker.ManagedNewV1 == "" {
 		if !custody.Spec.Worker.ManagedResume.IsZero() {
 			return sessionlaunch.WriterContinuity{}, nil, sessionlaunch.ErrHeld
 		}
 		return sessionlaunch.WriterContinuity{}, nil, nil
 	}
+	sequence, operation, err := custody.Origin()
+	fork := custody.Phase == sessionlaunch.ForkProved
+	if err != nil || fork != (lead.fork != nil) || fork && (sequence != 2 || operation != lead.fork.Operation) {
+		return sessionlaunch.WriterContinuity{}, nil, sessionlaunch.ErrHeld
+	}
+	var forkOrigin sessionlaunch.ForkWriterOrigin
+	if fork {
+		forkOrigin = sessionlaunch.ForkWriterOrigin{
+			Child: custody.Owner.SessionID, Operation: operation, SeedSHA256: custody.Spec.Worker.ManagedNewV1,
+		}
+	}
 	if custody.Spec.Worker.ManagedResume.IsZero() {
 		return sessionlaunch.WriterContinuity{
-			Owner: custody.Owner, FirstOwner: custody.Owner, FirstInput: custody.Input,
+			Owner: custody.Owner, FirstOwner: custody.Owner, FirstInput: custody.Input, ForkOrigin: forkOrigin,
 			Intervals: []sessionlaunch.WriterInterval{{Owner: custody.Owner, Worker: custody.Worker, ControlGroup: group, Binding: custody.Binding}},
 		}, nil, nil
 	}
 	continuity, err := loadSnajpagentLeadWriterContinuity(ctx, lead.audience.receipt, custody, nil)
 	if err != nil || len(continuity.Intervals) < 2 || continuity.FirstInput != custody.Input ||
+		continuity.ForkOrigin != forkOrigin ||
 		continuity.Intervals[len(continuity.Intervals)-1].ControlGroup != group {
 		return sessionlaunch.WriterContinuity{}, nil, sessionlaunch.ErrHeld
 	}
-	page, err := snajpagentProtectedContinuity(continuity, custody.Owner, custody.Input.Sequence, custody.Input.RequestID, nil)
+	if fork {
+		page, err := snajpagentProtectedForkContinuity(continuity, custody.Owner, nil)
+		return continuity, page, err
+	}
+	page, err := snajpagentProtectedContinuity(continuity, custody.Owner, sequence, operation, nil)
 	return continuity, page, err
 }
 
@@ -39,10 +55,32 @@ func (lead *snajpagentHistoryLead) historyWriterContinuity(ctx context.Context, 
 func snajpagentProtectedContinuity(continuity sessionlaunch.WriterContinuity, owner ownerlaunch.Owner,
 	sequence uint64, request string, stopped *ownerlaunch.StoppedJournalSnapshot,
 ) (*history.ProtectedContinuity, error) {
-	intervals := continuity.Intervals
 	input := continuity.FirstInput
-	if len(intervals) == 0 || continuity.Owner != owner || intervals[0].Owner != continuity.FirstOwner || intervals[0].Incoming != nil ||
+	if continuity.ForkOrigin != (sessionlaunch.ForkWriterOrigin{}) ||
 		input.Sequence != sequence || input.RequestID != request || input.Status != sessionview.Committed || input.Event != "input_received" {
+		return nil, sessionlaunch.ErrHeld
+	}
+	return snajpagentProtectedWriterSeals(continuity, owner, stopped)
+}
+
+// Fork callers have already admitted the exact ForkPageOrigin separately.
+func snajpagentProtectedForkContinuity(continuity sessionlaunch.WriterContinuity, owner ownerlaunch.Owner,
+	stopped *ownerlaunch.StoppedJournalSnapshot,
+) (*history.ProtectedContinuity, error) {
+	origin := continuity.ForkOrigin
+	if continuity.FirstInput != (sessionview.Receipt{}) || origin.Child != owner.SessionID ||
+		!snajpagentNativeID.MatchString(origin.Child) || !snajpagentNativeID.MatchString(origin.Operation) ||
+		!messageDigestPattern.MatchString(origin.SeedSHA256) {
+		return nil, sessionlaunch.ErrHeld
+	}
+	return snajpagentProtectedWriterSeals(continuity, owner, stopped)
+}
+
+func snajpagentProtectedWriterSeals(continuity sessionlaunch.WriterContinuity, owner ownerlaunch.Owner,
+	stopped *ownerlaunch.StoppedJournalSnapshot,
+) (*history.ProtectedContinuity, error) {
+	intervals := continuity.Intervals
+	if len(intervals) == 0 || continuity.Owner != owner || intervals[0].Owner != continuity.FirstOwner || intervals[0].Incoming != nil {
 		return nil, sessionlaunch.ErrHeld
 	}
 	last := intervals[len(intervals)-1]

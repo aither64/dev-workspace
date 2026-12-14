@@ -210,6 +210,65 @@ func TestProtectedTurnsScopedPage(t *testing.T) {
 	}
 }
 
+func TestProtectedTurnsForkSealedWriterProof(t *testing.T) {
+	ref := testView().Conversation
+	bound := pagingTestBound(40)
+	journal := ownerlaunch.JournalSnapshot{Owner: ownerlaunch.Owner{SessionID: ref.NativeID, InstanceID: protectedInstance}}
+	seals := pagingFixtureSeals(ownerlaunch.StoppedJournalSnapshot{JournalSnapshot: journal,
+		Lock: ownerlaunch.JournalFileID{Inode: 9}}, 21)
+	continuity, err := NewProtectedContinuity(seals)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := protectedPagingRequest{Watermark: helperWatermark(bound), Instance: protectedInstance,
+		Fork: pagingFixtureForkOrigin().protectedFork(), Sealed: helperWatermark(pagingTestBound(21)),
+		Directory: protectedFileID{"1", "2"}, Journal: protectedFileID{"1", "3"}, Through: 40, Turns: 1, continuity: continuity}
+	for _, name := range []string{"exact", "wrong inherited issuer", "wrong current issuer", "crossed seal", "missing seal echo", "Fork operation as Submit"} {
+		t.Run(name, func(t *testing.T) {
+			seed, seedRows := pagingFixtureForkPair()
+			reply, middle, middleRows := pagingTestPage(ref.NativeID, req, 12)
+			middle[0]["instance"] = secondProtectedFixtureInstance
+			response := strings.Repeat("9", 32) + "/0"
+			inputID := "event/24/input_received"
+			operation := strings.Repeat("a", 32)
+			input := map[string]any{"seq": 24, "source": "submit", "request": operation}
+			last := map[string]any{"v": 4, "instance": protectedInstance, "policy": 1, "turn": strings.Repeat("b", 32),
+				"start": 24, "input": input, "kind": "direct", "outcome": "turn_completed",
+				"close": helperWatermark(pagingTestBound(26)), "receipt": helperWatermark(pagingTestBound(27)),
+				"items": []map[string]any{{"seq": 24, "id": inputID, "role": "user"}, {"seq": 25, "id": response, "role": "assistant"}}}
+			rows := append(seedRows, middleRows...)
+			rows = append(rows, map[string]string{"id": inputID, "role": "user", "text": "child input"},
+				map[string]string{"id": response, "role": "assistant", "text": "child result"})
+			reply["type"], reply["more"], reply["next_before"] = "protected_turns_page", false, 0
+			reply["proofs"], reply["rows"] = []any{seed, middle[0], last}, rows
+			switch name {
+			case "wrong inherited issuer":
+				middle[0]["instance"] = firstProtectedFixtureInstance
+			case "wrong current issuer":
+				last["instance"] = secondProtectedFixtureInstance
+			case "crossed seal":
+				middle[0]["terminal"], middle[0]["receipt"] = helperWatermark(pagingTestBound(20)), helperWatermark(pagingTestBound(21))
+			case "missing seal echo":
+				echo := req
+				echo.Sealed = helperWatermark{}
+				reply["request"] = echo
+			case "Fork operation as Submit":
+				input["request"] = req.Fork.Operation
+			}
+			got, err := new(protectedPagingState).accept(protectedTestFields(t, reply), ref, req, bound)
+			if name == "exact" {
+				if err != nil || len(got.page.Rows) != 6 || got.page.Rows[0].Input != (ProtectedTurnInput{}) ||
+					got.page.Rows[4].Input != (ProtectedTurnInput{Sequence: 24, Request: operation}) ||
+					got.page.Rows[5].TurnStatus != "completed" {
+					t.Fatalf("seed and proved writer groups = %+v, %v", got.page, err)
+				}
+			} else if !errors.Is(err, ErrSourceLost) || len(got.page.Rows) != 0 {
+				t.Fatalf("invalid proof exposed rows: %+v, %v", got.page, err)
+			}
+		})
+	}
+}
+
 func TestProtectedTurnsProgressKeepsExactOptIn(t *testing.T) {
 	ref := testView().Conversation
 	bound := pagingTestBound(24)

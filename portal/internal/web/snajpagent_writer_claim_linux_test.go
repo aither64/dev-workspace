@@ -537,6 +537,57 @@ func TestSnajpagentReciprocalV2StopClaims(t *testing.T) {
 	}
 }
 
+func TestSnajpagentForkWriterClaimsExcludeOriginalOperation(t *testing.T) {
+	f := newDeliveryClaimFixture(t, true)
+	ctx := t.Context()
+	probes := 0
+	err := f.withProvisionedManagedStore(ctx, unix.LOCK_SH, true, &probes,
+		func(transition *os.File, store snajpagentDeliveryStore) error {
+			target := f.reciprocalStopTarget()
+			ref := target.Execution.Conversation
+			ref.NativeID = ""
+			release, err := f.reciprocalStopLock(ctx, ref)
+			if err != nil {
+				return err
+			}
+			defer release()
+			lead, err := f.reciprocalLead(ctx)
+			if err != nil {
+				return err
+			}
+			newInput := lead.Input
+			seed := snajpagentForkFixture().Request.Fork.Seed
+			seed.Child = lead.Owner.SessionID
+			commitment, err := seed.SHA256()
+			if err != nil {
+				return err
+			}
+			lead.Phase, lead.Input = sessionlaunch.ForkProved, sessionview.Receipt{}
+			lead.Spec.InitialOperationID, lead.Spec.Worker.Fork, lead.Spec.Worker.ManagedNewV1 = seed.Operation, seed, commitment
+			pause, cancel := strings.Repeat("6", 32), strings.Repeat("7", 32)
+			for _, ids := range [][2]string{{seed.Operation, cancel}, {pause, seed.Operation}} {
+				before := probes
+				got := f.server.preflightSnajpagentStop(ctx, transition, store, lead, target, ids[0], ids[1])
+				if !errors.Is(got, errSnajpagentDeliveryClaimCollision) || probes != before {
+					return fmt.Errorf("Fork operation reached Stop claims: %v, %d probes", got, probes-before)
+				}
+			}
+			before := probes
+			if err := f.server.preflightSnajpagentStop(ctx, transition, store, lead, target, pause, cancel); err != nil || probes-before != 3 {
+				return fmt.Errorf("Fork Stop did not preserve both claim probes: %v, %d probes", err, probes-before)
+			}
+			lead.Input = newInput
+			before = probes
+			if err := f.server.preflightSnajpagentStop(ctx, transition, store, lead, target, pause, cancel); !errors.Is(err, sessionlaunch.ErrHeld) || probes != before {
+				return fmt.Errorf("Fork with stray New input reached Stop claims: %v, %d probes", err, probes-before)
+			}
+			return nil
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestSnajpagentReciprocalRejectsUnboundManagedStore(t *testing.T) {
 	for _, name := range []string{"v2-labeled-empty", "v2-labeled-zero", "v2-labeled-one", "foreign-workspace", "foreign-root"} {
 		t.Run(name, func(t *testing.T) {
