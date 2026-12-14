@@ -271,6 +271,119 @@ async function checkProtectedComposer(page, baseURL, slug) {
   assert.equal(calls[5].body.delivery, "steer");
 }
 
+async function checkPostSendStop(page, baseURL, slug, order) {
+  const turn = "a".repeat(32), sendFrontier = "b".repeat(64), stopFrontier = "c".repeat(32);
+  const sends = [], stops = [];
+  const historyReply = Promise.withResolvers(), activityReply = Promise.withResolvers();
+  let historyRead = false, activityRead = false;
+  const readOnly = {status: "idle", threadId: "fixture-thread", hasOlder: false, olderCursor: null,
+    entries: [{turnId: turn, itemId: `${turn}/0`, kind: "agentMessage", text: "Last settled answer", turnStatus: "completed"}]};
+  const activity = {currentState: "working", currentTurnId: turn};
+  const stopOffer = {json: activity, headers: {"X-Workspace-Stop-Frontier": stopFrontier}};
+  const withdrawOffer = order === "failed-activity" || order === "missing-offer";
+  await page.addInitScript(() => {
+    const fetch = window.fetch;
+    window.fetch = (input, options) => {
+      if (String(input).endsWith("/activity")) window.fixtureActivitySignal = options.signal;
+      return fetch(input, options);
+    };
+  });
+  await page.route(`**/codex/conversations/${slug}/thread/page`, async route => {
+    if (!sends.length) return route.fulfill({json: readOnly, headers: {"X-Workspace-Send-Frontier": sendFrontier}});
+    if (historyRead) return route.fulfill(withdrawOffer ? {json: readOnly} : {status: 404});
+    historyRead = true;
+    return route.fulfill(await historyReply.promise);
+  });
+  await page.route(`**/codex/conversations/${slug}/activity`, async route => {
+    if (!sends.length) return route.fulfill({json: {currentState: "idle", currentTurnId: ""}});
+    if (activityRead) return route.fulfill(order === "failed-activity" ? {status: 503} : {json: activity});
+    activityRead = true;
+    return route.fulfill(await activityReply.promise);
+  });
+  await page.route(`**/codex/conversations/${slug}/queue`, route => route.fulfill({json: [
+    {id: "f".repeat(64), text: "Pending follow-up", editable: true},
+  ]}));
+  await page.route(`**/codex/conversations/${slug}/message`, route => {
+    const request = route.request(), body = request.postDataJSON();
+    sends.push({body, frontier: request.headers()["x-workspace-send-frontier"]});
+    return route.fulfill({status: 202, json: {clientUserMessageId: body.clientUserMessageId, turnId: "", steered: false}});
+  });
+  await page.route(`**/codex/conversations/${slug}/interrupt`, route => {
+    const request = route.request(), headers = request.headers();
+    stops.push({method: request.method(), body: request.postDataJSON(), scope: headers["x-workspace-conversation-scope"],
+      frontier: headers["x-workspace-stop-frontier"]});
+    return route.fulfill({json: {goalPaused: true, interrupted: true}});
+  });
+
+  await page.goto(`${baseURL}/${slug}/`);
+  const body = page.locator("body"), rows = page.locator("#transcript .message"), queue = page.locator("#queue-list li");
+  const send = page.getByRole("button", {name: "Send", exact: true}), stop = page.locator("#interrupt");
+  const queueNext = page.locator("#message-queue");
+  const draft = page.locator("#message-form textarea");
+  const scope = await body.getAttribute("data-conversation-scope");
+  await expect(body).toHaveAttribute("data-protected-composer", "true");
+  await expect(rows).toHaveText("Last settled answer");
+  await expect(stop).toBeDisabled();
+  await page.locator("#queue-panel summary").click();
+  await expect(queue).toContainText("Pending follow-up");
+  await draft.fill("Start a turn");
+  await send.click();
+  await expect(page.locator("#message-submission-status")).toHaveText("Sent");
+  assert.equal(sends.length, 1);
+  assert.equal(sends[0].frontier, sendFrontier);
+  assert.equal(sends[0].body.delivery, undefined);
+  await expect.poll(() => historyRead && activityRead).toBe(true);
+  const observed = await page.evaluateHandle(() => window.fixtureActivitySignal);
+
+  if (["activity-first", "click", "pause", "scope-change"].includes(order) || withdrawOffer) {
+    activityReply.resolve(stopOffer);
+    await expect(stop).toBeEnabled();
+  }
+  if (withdrawOffer) {
+    historyReply.resolve({json: readOnly});
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await expect(stop).toBeDisabled();
+    assert.deepEqual(stops, []);
+    console.log(`Mounted post-Send Stop: ${order} cleared the action`);
+    return;
+  }
+  if (order === "pause") {
+    await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pagehide")));
+  } else if (order === "scope-change") {
+    await page.evaluate(() => { document.body.dataset.conversationScope = "0".repeat(64); });
+  } else if (order !== "click") {
+    historyReply.resolve(order === "retired" ? {status: 404, json: {code: "conversation_scope_retired"}} : {status: 404});
+  }
+
+  if (order !== "click") {
+    await expect(rows).toHaveCount(0);
+    await expect(queue).toHaveCount(0);
+  }
+  const aborted = await observed.evaluate(signal => signal.aborted);
+  if (["history-first", "retired"].includes(order)) activityReply.resolve(stopOffer);
+  if (["retired", "pause", "scope-change"].includes(order)) {
+    if (order === "retired") assert.equal(aborted, true);
+    await expect(stop).toBeDisabled();
+    assert.deepEqual(stops, []);
+    console.log(`Mounted post-Send Stop: ${order} cleared the action`);
+    return;
+  }
+
+  if (order !== "click") {
+    assert.equal(aborted, false, `${order}: held history aborted the independent Activity request`);
+    await expect(stop).toBeEnabled();
+    await draft.fill("Keep this separate draft");
+    await expect(send).toBeDisabled();
+    await expect(queueNext).toBeDisabled();
+  }
+  await stop.click();
+  await expect(page.locator("#message-stop-status")).toHaveText("Stop confirmed.");
+  await expect(stop).toBeDisabled();
+  assert.deepEqual(stops, [{method: "POST", body: {}, scope, frontier: stopFrontier}]);
+  assert.equal(sends.length, 1);
+  console.log(`Mounted post-Send Stop: ${order} sent one exact scoped interrupt`);
+}
+
 async function checkProtectedPlan(page, baseURL, slug) {
   const calls = [];
   const errors = [], newest = [];
@@ -461,6 +574,15 @@ async function checkReadOnlyDelivery(page, baseURL, slug, attempt) {
     if (protectedSlug && process.argv[4] === "composer") {
       const page = await browser.newPage({ignoreHTTPSErrors: true});
       await checkProtectedComposer(page, baseURL, protectedSlug);
+      await page.close();
+      const failures = [];
+      for (const order of ["click", "history-first", "activity-first", "retired", "scope-change", "pause", "failed-activity", "missing-offer"]) {
+        const page = await browser.newPage({ignoreHTTPSErrors: true});
+        try { await checkPostSendStop(page, baseURL, protectedSlug, order); }
+        catch (error) { failures.push(order); console.error(order, error); }
+        finally { await page.close(); }
+      }
+      assert.deepEqual(failures, [], "mounted post-Send Stop controls failed");
       return;
     }
     if (protectedSlug && process.argv[4] === "direct-files") {

@@ -96,7 +96,13 @@ func TestProtectedComposerBrowser(t *testing.T) {
 	f := newProtectedDirectHTTPFixture(t, true)
 	f.config.BaseURL = "https://" + web.Listener.Addr().String()
 	f.reopenPaired(t, GatewayTurnsWrite)
-	f.server.snajpagentHistory.services.protected.turns = true
+	services := f.server.snajpagentHistory.services.protected
+	services.turns = true
+	services.admitStop = func(context.Context, SnajpagentReceiptScope, sessionlaunch.LeadCustody, snajpagentFrontierSelection) error {
+		// The browser controls supply Activity and Stop responses. Refuse any
+		// attempts to reach the native Stop path through this fixture.
+		return context.Canceled
+	}
 	installed := f.server.config.SnajpagentNew
 	installed.ManagedSessionV1 = true
 	installed.CheckOperator = func(ctx context.Context) error { return ctx.Err() }
@@ -104,9 +110,11 @@ func TestProtectedComposerBrowser(t *testing.T) {
 	web.StartTLS()
 	defer web.Close()
 	cmd := exec.CommandContext(t.Context(), "node", "paging_browser_live_test.cjs", web.URL, f.audience.receipt.Slug, "composer")
-	if output, err := cmd.CombinedOutput(); err != nil {
+	output, err := cmd.CombinedOutput()
+	if err != nil {
 		t.Fatalf("mounted protected composer: %v\n%s", err, output)
 	}
+	t.Log(strings.TrimSpace(string(output)))
 }
 
 func testProtectedComposerHTTP(t *testing.T, action, event, text string) {

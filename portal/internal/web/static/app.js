@@ -3187,10 +3187,10 @@
       older.disabled = repair.disabled = Boolean(historyRead);
       controls.hidden = older.hidden && repair.hidden;
     };
-    const clear = () => {
+    const clear = (keepActivity = false) => {
       displayedFrontier = "";
       planView?.clear();
-      if (composerEnabled) stop?.invalidate();
+      if (composerEnabled && !keepActivity) stop?.invalidate();
       queueView?.clear();
       reads.pause(); reads.resume();
       historyRead = null; retryKind = "";
@@ -3253,7 +3253,13 @@
     };
     const readPage = async (signal, cursor) => {
       if (retired || !currentScope()) throw new Error("Conversation backend is unavailable");
-      const result = await assets.readTranscriptPage(client, {signal, cursor, expectedThreadId: threadID || undefined});
+      const result = await assets.readTranscriptPage(client, {
+        signal, cursor, expectedThreadId: threadID || undefined,
+        onPageFallback: error => {
+          // Protected history has no legacy fallback. Keep the 404 for this lane.
+          if (composerEnabled && error.status === 404) throw error;
+        },
+      });
       if (result.legacy || result.status !== "idle" || result.hasOlder !== (result.olderCursor != null) ||
           (!paging && (result.hasOlder || result.entries.length !== 2)) ||
           (turns ? result.entries.length > 100 || result.entries.some(entry => !validTurnEntry(entry)) :
@@ -3412,7 +3418,10 @@
       },
       onStateChange: state => {
         if (retired || historyLost) return;
-        if (state.error || state.httpStatus || state.status === "offline" || !currentScope()) clear();
+        if (state.error || state.httpStatus || state.status === "offline" || !currentScope()) {
+          const heldNewest = composerEnabled && state.httpStatus === 404 && state.status !== "offline" && activeConversation();
+          clear(heldNewest);
+        }
         assets.renderConnectionStatus(notice, state, refresh);
       },
     });
