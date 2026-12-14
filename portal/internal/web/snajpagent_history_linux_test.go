@@ -386,8 +386,30 @@ func (f protectedHistorySourceFunc) ReadHistoryPage(ctx context.Context, req his
 
 type protectedHistoryHostFixture struct {
 	*snajpagentCompositionPeer
-	inspections atomic.Int32
-	replaced    atomic.Bool
+	inspections  atomic.Int32
+	replaced     atomic.Bool
+	hostInspects atomic.Int32
+	inspect      func(context.Context, int32, hostcontroller.HostObservation) (hostcontroller.HostObservation, error)
+}
+
+func (p *protectedHistoryHostFixture) Inspect(ctx context.Context, ref hostcontroller.RequestRef) (hostcontroller.HostObservation, error) {
+	n := p.hostInspects.Add(1)
+	fresh, err := p.snajpagentCompositionPeer.Inspect(ctx, ref)
+	if err == nil && p.inspect != nil {
+		return p.inspect(ctx, n, fresh)
+	}
+	return fresh, err
+}
+
+func delayProtectedHostInspect(ctx context.Context) error {
+	delay := time.NewTimer(1300 * time.Millisecond)
+	defer delay.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-delay.C:
+		return ctx.Err()
+	}
 }
 
 func (p *protectedHistoryHostFixture) ExchangeWorker(ctx context.Context, fresh hostcontroller.HostObservation,

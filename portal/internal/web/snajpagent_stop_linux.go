@@ -15,6 +15,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
@@ -22,6 +23,8 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 	"golang.org/x/sys/unix"
 )
+
+const snajpagentStopTimeout = 15 * time.Second
 
 type snajpagentWebStop struct {
 	server           *Server
@@ -45,7 +48,7 @@ type snajpagentWebStop struct {
 	recoveryCtx      context.Context
 	recoveryCancel   context.CancelFunc
 	release          func()
-	group            string
+	fresh            hostcontroller.HostObservation
 	held             bool
 	publishing       bool
 	retire           bool
@@ -60,7 +63,7 @@ func (s *Server) resolveSnajpagentWebStop(ctx context.Context, slug string) (tar
 	if grant == nil || grant.audience.receipt != scope || transport == nil {
 		return target, sessionlaunch.ErrHeld
 	}
-	ctx, cancel := context.WithCancel(ctx)
+	ctx, cancel := context.WithTimeout(ctx, snajpagentStopTimeout)
 	actionCtx, actionCancel := context.WithCancel(grant.ctx)
 	recoveryCtx, recoveryCancel := context.WithCancel(grant.ctx)
 	stopServer := context.AfterFunc(s.operationContext, cancel)
@@ -69,6 +72,7 @@ func (s *Server) resolveSnajpagentWebStop(ctx context.Context, slug string) (tar
 		actionCtx: actionCtx, actionCancel: actionCancel, recoveryCtx: recoveryCtx, recoveryCancel: recoveryCancel}
 	var unlockTransition, unlockDestination func()
 	op.release = func() {
+		op.fresh = hostcontroller.HostObservation{}
 		if op.publishing {
 			runtime.publication.RUnlock()
 		}
@@ -132,7 +136,7 @@ func (s *Server) resolveSnajpagentWebStop(ctx context.Context, slug string) (tar
 		return target, err
 	}
 	stopWaiting()
-	op.group, err = verifySnajpagentHistoryOwner(ctx, runtime.services.protected.host, op.lead.custody)
+	op.fresh, _, _, err = observeSnajpagentHistoryOwner(ctx, runtime.services.protected.host, op.lead.custody)
 	if err != nil {
 		return target, err
 	}
@@ -170,7 +174,7 @@ func (s *Server) resolveSnajpagentWebStop(ctx context.Context, slug string) (tar
 					return stop.ErrConflict
 				}
 				if prior.Target != op.target {
-					if err := s.verifySnajpagentPreviousStop(ctx, op.lead, op.target, prior, op.group, nil, op.recheck); err != nil {
+					if err := s.verifySnajpagentPreviousStop(ctx, op.lead, op.target, prior, op.fresh.ControlGroup, nil, op.recheck); err != nil {
 						return err
 					}
 				}
@@ -198,17 +202,29 @@ func (s *Server) resolveSnajpagentWebStop(ctx context.Context, slug string) (tar
 }
 
 func (op *snajpagentWebStop) Verify(ctx context.Context, identity backend.Identity) error {
-	if identity != op.identity {
+	if identity != op.identity || ctx.Err() != nil {
 		return sessionlaunch.ErrHeld
 	}
-	return op.recheck(ctx)
+	// The shared handler also bounds Verify on a child of the request.
+	var verify context.Context
+	var cancel context.CancelFunc
+	if deadline, ok := ctx.Deadline(); ok {
+		verify, cancel = context.WithDeadline(op.ctx, deadline)
+	} else {
+		verify, cancel = context.WithCancel(op.ctx)
+	}
+	defer cancel()
+	stop := context.AfterFunc(ctx, cancel)
+	defer stop()
+	return op.recheck(verify)
 }
 
 func (op *snajpagentWebStop) Lock(ctx context.Context) error {
-	if op.held || op.store == nil {
+	if op.held || op.store == nil || ctx.Err() != nil {
 		return sessionlaunch.ErrHeld
 	}
-	if err := op.recheck(ctx); err != nil {
+	// Lock receives the request parent already inherited by op.ctx.
+	if err := op.recheck(op.ctx); err != nil {
 		return err
 	}
 	op.held = true
@@ -283,9 +299,14 @@ func (op *snajpagentWebStop) closeStore(ctx context.Context) error {
 }
 
 func (op *snajpagentWebStop) Stop(ctx context.Context, identity backend.Identity) (backend.StopResult, error) {
-	if !op.held || identity != op.identity || op.store == nil {
+	if !op.held || identity != op.identity || op.store == nil || ctx.Err() != nil || op.fresh == (hostcontroller.HostObservation{}) {
 		return backend.StopResult{}, sessionlaunch.ErrHeld
 	}
+	// The shared handler passes the same request context. Use the resolver's
+	// child to keep the deadline through the action and response.
+	ctx = op.ctx
+	fresh := op.fresh
+	op.fresh = hostcontroller.HostObservation{}
 	access := snajpagentStopAccess{
 		transition: op.transition, store: op.store, provision: op.provision, runtimeLock: op.lead.runtimeLock, destination: op.lead,
 		read: op.readAdmission, readLifetime: op.grant.ctx, actionLifetime: op.actionCtx, recoveryLifetime: op.recoveryCtx,
@@ -302,7 +323,7 @@ func (op *snajpagentWebStop) Stop(ctx context.Context, identity backend.Identity
 			return op.checkAdmission(ctx, true)
 		},
 		mode: func(ctx context.Context, lead sessionlaunch.LeadCustody, group string) error {
-			if !reflect.DeepEqual(lead, op.lead.custody) || group != op.group || op.lead.automaticGoal && !op.lead.custody.Spec.Worker.GoalPolicyV1 {
+			if !reflect.DeepEqual(lead, op.lead.custody) || group != fresh.ControlGroup || op.lead.automaticGoal && !op.lead.custody.Spec.Worker.GoalPolicyV1 {
 				return stop.ErrHeld
 			}
 			return op.runtime.services.protected.checkPair(ctx)
@@ -313,7 +334,7 @@ func (op *snajpagentWebStop) Stop(ctx context.Context, identity backend.Identity
 			}
 			return op.runtime.services.protected.checkPair(ctx)
 		},
-		host: op.runtime.services.protected.host,
+		host: op.runtime.services.protected.host, fresh: fresh,
 	}
 	if direct := op.runtime.services.protected.direct; direct != nil {
 		access.connect = direct.connect
@@ -341,7 +362,7 @@ func (op *snajpagentWebStop) Stop(ctx context.Context, identity backend.Identity
 					if prior != *op.predecessor {
 						return stop.ErrConflict
 					}
-					return op.server.verifySnajpagentPreviousStop(ctx, op.lead, op.target, prior, op.group, &state, op.recheck)
+					return op.server.verifySnajpagentPreviousStop(ctx, op.lead, op.target, prior, fresh.ControlGroup, &state, op.recheck)
 				}
 			}
 			access.predecessor = op.predecessor
@@ -405,6 +426,7 @@ type snajpagentStopAccess struct {
 	mode    func(context.Context, sessionlaunch.LeadCustody, string) error
 	qualify func(context.Context, string) error
 	host    snajpagentHistoryHost
+	fresh   hostcontroller.HostObservation
 
 	selected         bool
 	continueUnissued bool
@@ -426,6 +448,7 @@ type snajpagentStopCall struct {
 	runtimeLock        *os.File
 	runtimeLockPath    string
 	executable, dotdir string
+	fresh              hostcontroller.HostObservation
 	group              string
 	recovery           bool
 	actionLost         error
@@ -454,8 +477,11 @@ func (s *Server) reconcileSnajpagentStop(ctx context.Context, target stop.Target
 }
 
 func (s *Server) runSnajpagentStop(ctx context.Context, target stop.Target, operationID string, access snajpagentStopAccess) (stop.Outcome, error) {
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
+	if access.destination == nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, snajpagentStopTimeout)
+		defer cancel()
+	}
 	ref := target.Execution.Conversation
 	scope := SnajpagentReceiptScope{WorkspaceName: s.config.WorkspaceName, Workspace: s.config.Workspace,
 		UserStateRoot: s.config.UserStateRoot, Slug: ref.Session.Slug}
@@ -501,10 +527,16 @@ func (s *Server) runSnajpagentStop(ctx context.Context, target stop.Target, oper
 	call.lead = lead
 	call.executable = filepath.Join(lead.Spec.Descriptor.AppStorePath, "bin", "snajpagent")
 	call.dotdir = filepath.Join(lead.Spec.InstanceDirectory, "members", "lead", "dotdir")
-	call.group, err = verifySnajpagentHistoryOwner(ctx, access.host, lead)
+	if access.destination == nil {
+		call.fresh, _, _, err = observeSnajpagentHistoryOwner(ctx, access.host, lead)
+	} else {
+		call.fresh = access.fresh
+		_, err = verifySnajpagentRunningOwner(ctx, access.host, lead, call.fresh)
+	}
 	if err != nil {
 		return stop.Outcome{}, err
 	}
+	call.group = call.fresh.ControlGroup
 	if err := call.openHold(ctx, operationID); err != nil {
 		return stop.Outcome{}, err
 	}
@@ -793,15 +825,35 @@ func (c *snajpagentStopCall) openLead(ctx context.Context) (sessionlaunch.LeadCu
 }
 
 func (c *snajpagentStopCall) live(ctx context.Context, target stop.Target) error {
+	return c.joinLive(ctx, target, false)
+}
+
+// The retained running observation belongs to this continuously admitted
+// request. Only effect and publication cuts sample systemd again.
+func (c *snajpagentStopCall) joinLive(ctx context.Context, target stop.Target, refresh bool) (err error) {
+	defer func() {
+		if err != nil {
+			c.fresh = hostcontroller.HostObservation{}
+		}
+	}()
 	if target != c.target {
 		return stop.ErrConflict
+	}
+	if c.fresh == (hostcontroller.HostObservation{}) || ctx.Err() != nil {
+		return stop.ErrHeld
 	}
 	lead, err := c.openLead(ctx)
 	if err != nil {
 		return err
 	}
-	group, err := verifySnajpagentHistoryOwner(ctx, c.access.host, lead)
-	if err != nil || group != c.group {
+	if refresh {
+		fresh, err := c.access.host.Inspect(ctx, lead.Host)
+		if err != nil || fresh != c.fresh {
+			return errors.Join(stop.ErrHeld, err)
+		}
+		c.fresh = fresh
+	}
+	if _, err := verifySnajpagentRunningOwner(ctx, c.access.host, lead, c.fresh); err != nil {
 		return stop.ErrHeld
 	}
 	return c.checkMode(ctx)
@@ -857,13 +909,21 @@ func (c *snajpagentStopCall) admit(ctx context.Context, target stop.Target) erro
 	return nil
 }
 
-func (c *snajpagentStopCall) native(ctx context.Context, target stop.Target) (*sessionview.Client, func(context.Context) error, error) {
+func (c *snajpagentStopCall) admitNative(ctx context.Context, target stop.Target) error {
 	if err := c.live(ctx, target); err != nil {
+		return err
+	}
+	return c.current(ctx, nil)
+}
+
+func (c *snajpagentStopCall) native(ctx context.Context, target stop.Target) (*sessionview.Client, func(context.Context) error, error) {
+	if err := c.admitNative(ctx, target); err != nil {
 		return nil, nil, err
 	}
-	if err := c.current(ctx, nil); err != nil {
-		return nil, nil, err
-	}
+	return c.connectNative(ctx, target)
+}
+
+func (c *snajpagentStopCall) connectNative(ctx context.Context, target stop.Target) (*sessionview.Client, func(context.Context) error, error) {
 	client, peer, err := c.access.connect(ctx, c.dotdir, c.executable, target.Owner, c.group)
 	if err != nil {
 		return nil, nil, err
@@ -900,9 +960,12 @@ func snajpagentStopExecution(lead sessionlaunch.LeadCustody, state sessionview.S
 }
 
 func (c *snajpagentStopCall) observe(ctx context.Context, target stop.Target) (sessionview.State, error) {
+	if err := c.admitNative(ctx, target); err != nil {
+		return sessionview.State{}, err
+	}
 	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
-	client, peer, err := c.native(ctx, target)
+	client, peer, err := c.connectNative(ctx, target)
 	if err != nil {
 		return sessionview.State{}, err
 	}
@@ -989,17 +1052,17 @@ type snajpagentStopLease struct {
 // Await once permission is gone.
 func runSnajpagentStopFrame[T comparable](ctx context.Context, l *snajpagentStopLease, pending T, run func() (T, error)) (T, error) {
 	var zero T
-	check := func() error {
+	check := func(refresh bool) error {
 		// Check action on both sides of mode qualification. The first
 		// check can itself cross a mode withdrawal before this cut.
 		l.call.observeAction(ctx)
-		if err := l.call.live(ctx, l.call.target); err != nil {
+		if err := l.call.joinLive(ctx, l.call.target, refresh); err != nil {
 			return err
 		}
 		l.call.observeAction(ctx)
 		return l.call.current(ctx, l.peer)
 	}
-	if err := check(); err != nil {
+	if err := check(pending == zero && l.call.actionLost == nil); err != nil {
 		return zero, err
 	}
 	if l.call.actionLost != nil {
@@ -1009,7 +1072,7 @@ func runSnajpagentStopFrame[T comparable](ctx context.Context, l *snajpagentStop
 		return zero, l.call.actionLost
 	}
 	reply, err := run()
-	if checkErr := check(); checkErr != nil {
+	if checkErr := check(false); checkErr != nil {
 		return zero, checkErr
 	}
 	if err != nil && pending != zero {
@@ -1155,11 +1218,11 @@ func (c *snajpagentStopCall) evidence(ctx context.Context, target stop.Target) (
 }
 
 func (c *snajpagentStopCall) publication(ctx context.Context, outcome stop.Outcome) error {
-	admit := func() error {
+	admit := func(refresh bool) error {
 		if !c.recovery {
 			c.observeAction(ctx)
 		}
-		if err := c.live(ctx, c.target); err != nil {
+		if err := c.joinLive(ctx, c.target, refresh); err != nil {
 			return err
 		}
 		if c.recovery {
@@ -1167,7 +1230,7 @@ func (c *snajpagentStopCall) publication(ctx context.Context, outcome stop.Outco
 		}
 		return c.checkAction(ctx, nil)
 	}
-	if err := admit(); err != nil {
+	if err := admit(!outcome.Result.Idle); err != nil {
 		return err
 	}
 	if !outcome.Result.Idle {
@@ -1191,7 +1254,7 @@ func (c *snajpagentStopCall) publication(ctx context.Context, outcome stop.Outco
 	if !matches(pin.initial) {
 		return stop.ErrHeld
 	}
-	if err := admit(); err != nil {
+	if err := admit(true); err != nil {
 		return err
 	}
 	if err := c.access.checkPublicationLifetime(ctx, c.recovery); err != nil {

@@ -18,6 +18,7 @@ import (
 	"github.com/aither64/codex-web/conversation/backend"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
@@ -28,6 +29,44 @@ import (
 const stopFixtureGeneration = 7
 
 var stopFixtureTurn = strings.Repeat("b", 32)
+
+func TestSnajpagentStopLocalRecheckUsesEarlierDeadline(t *testing.T) {
+	scope, _, _ := retainedReceiptFixture(t)
+	audience := snajpagentHistoryAudience{receipt: scope}
+	grant := &snajpagentHistoryGrant{audience: audience}
+	request, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	stopCtx, cancel := context.WithTimeout(request, snajpagentStopTimeout)
+	defer cancel()
+	verify, cancel := context.WithTimeout(request, 5*time.Second)
+	defer cancel()
+	stopDeadline, _ := stopCtx.Deadline()
+	verifyDeadline, _ := verify.Deadline()
+	var observed time.Time
+	op := snajpagentWebStop{
+		ctx: stopCtx, grant: grant, store: &inputdelivery.ManagedStore{},
+		runtime: &snajpagentHistoryRuntime{grants: map[SnajpagentReceiptScope]*snajpagentHistoryGrant{scope: grant}},
+		lead: &snajpagentHistoryLead{audience: audience, admit: func(ctx context.Context, _ SnajpagentReceiptScope) (SnajpagentReceiptAdmission, error) {
+			observed, _ = ctx.Deadline()
+			return SnajpagentReceiptAdmission{}, sessionlaunch.ErrHeld
+		}},
+	}
+	for _, check := range []struct {
+		name string
+		call func() error
+		want time.Time
+	}{
+		{"verify under Stop", func() error { return op.Verify(request, op.identity) }, stopDeadline},
+		{"verify under shared limit", func() error { return op.Verify(verify, op.identity) }, verifyDeadline},
+		{"lock under Stop", func() error { return op.Lock(request) }, stopDeadline},
+	} {
+		observed = time.Time{}
+		if err := check.call(); !errors.Is(err, sessionlaunch.ErrHeld) || !observed.Equal(check.want) || op.held {
+			t.Errorf("%s reached retained admission with deadline %v, want %v; held %t, error %v",
+				check.name, observed, check.want, op.held, err)
+		}
+	}
+}
 
 type stopJoinFixture struct {
 	deliveryClaimFixture
@@ -446,6 +485,11 @@ func TestSnajpagentStopJoinsOriginalActiveOutcome(t *testing.T) {
 			f := newStopJoinFixture(t)
 			f.natural, f.driftAtReturn = outcome == "natural", outcome == "stale-final-idle"
 			f.loseIdlePin = outcome == "lost final pin"
+			if outcome == "interrupted" {
+				f.host.inspect = func(ctx context.Context, _ int32, fresh hostcontroller.HostObservation) (hostcontroller.HostObservation, error) {
+					return fresh, delayProtectedHostInspect(ctx)
+				}
+			}
 			roles := []string{"state", "pause", "state", "cancel", "state", "state"}
 			wantLog := "chain 17:20\nchain 20:20\nchain 20:20\nterminal 17:23\nchain 20:23\nchain 23:23\n"
 			if f.natural {
@@ -506,22 +550,22 @@ func TestSnajpagentStopJoinsOriginalActiveOutcome(t *testing.T) {
 			}
 			log, logErr := os.ReadFile(f.helperLog)
 			wantHelpers := strings.Count(wantLog, "\n")
-			wantHostJoins := int32(32)
+			wantWorkers, wantInspects := int32(32), int32(4)
 			if f.natural {
-				wantHostJoins = 25
+				wantWorkers, wantInspects = 25, 3
 			}
 			if logErr != nil || string(log) != wantLog || f.opens != wantHelpers ||
 				f.rechecks != wantHelpers || f.pins != 1 || f.pinChecks != 1 || f.pinCloses != 1 || f.claimReads != 2 ||
-				f.host.inspections.Load() != wantHostJoins {
-				t.Fatalf("unexpected work: helper log %q (%v), opened/rechecked %d/%d, idle pins open/check/close %d/%d/%d, host joins %d, claim reads %d",
-					log, logErr, f.opens, f.rechecks, f.pins, f.pinChecks, f.pinCloses, f.host.inspections.Load(), f.claimReads)
+				f.host.inspections.Load() != wantWorkers || f.host.hostInspects.Load() != wantInspects {
+				t.Fatalf("unexpected work: helper log %q (%v), opened/rechecked %d/%d, idle pins open/check/close %d/%d/%d, worker exchanges %d, host inspections %d, claim reads %d",
+					log, logErr, f.opens, f.rechecks, f.pins, f.pinChecks, f.pinCloses, f.host.inspections.Load(), f.host.hostInspects.Load(), f.claimReads)
 			}
 			f.requireHeld(t, f.claim, f.admit, sessionlaunch.ErrHeld)
 			if outcome == "interrupted" {
 				f.requireFreshSendHeld(t.Context())
 			}
-			t.Logf("host joins %d, native sockets %d, helper children %d, exact claim reads %d, mode checks %d",
-				f.host.inspections.Load(), len(roles), f.opens, f.claimReads, f.modeChecks)
+			t.Logf("host inspections %d, worker exchanges %d, native sockets %d, helper children %d, exact claim reads %d, mode checks %d",
+				f.host.hostInspects.Load(), f.host.inspections.Load(), len(roles), f.opens, f.claimReads, f.modeChecks)
 		})
 	}
 }
@@ -777,11 +821,23 @@ func TestSnajpagentStopHoldsAfterRuntimeLockReplacement(t *testing.T) {
 }
 
 func TestSnajpagentStopHoldsBeforeOrAfterDispatch(t *testing.T) {
-	for _, mode := range []string{"post-sync withdrawal", "pending withdrawal", "CLI", "owner changed", "provider held", "qualification held"} {
+	for _, mode := range []string{"post-sync withdrawal", "post-sync unit drift", "pending withdrawal", "CLI", "owner changed", "provider held", "qualification held"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newStopJoinFixture(t)
 			roles := []string{"state"}
 			switch mode {
+			case "post-sync unit drift":
+				roles = append(roles, "pause-no-frame")
+				f.host.inspect = func(ctx context.Context, n int32, fresh hostcontroller.HostObservation) (hostcontroller.HostObservation, error) {
+					if n == 2 {
+						intent, err := f.store.Load(f.target.Execution.Conversation)
+						if err != nil || intent.Pause.Stage != stop.Issued {
+							t.Errorf("host refresh preceded the durable Pause issue: %v, %v", intent.Pause.Stage, err)
+						}
+						fresh.MainPID++
+					}
+					return fresh, ctx.Err()
+				}
 			case "post-sync withdrawal":
 				roles = append(roles, "pause-no-frame")
 				action := f.access.action
@@ -840,9 +896,12 @@ func TestSnajpagentStopHoldsBeforeOrAfterDispatch(t *testing.T) {
 				if err != nil || current.Pause.Receipt != saved.Pause.Receipt || current.Cancel.Stage != stop.Unissued {
 					t.Fatalf("passive miss weakened the original evidence: %+v, %v", current, err)
 				}
-			case "post-sync withdrawal":
+			case "post-sync withdrawal", "post-sync unit drift":
 				if result != (stop.Outcome{}) || saved.Pause.Stage != stop.Issued || saved.Pause.Receipt.Status != "" {
 					t.Fatalf("issue was lost or frame was sent after withdrawal: %+v, %+v", result, saved.Pause)
+				}
+				if mode == "post-sync unit drift" && f.host.hostInspects.Load() != 2 {
+					t.Fatalf("post-sync hold made %d host inspections", f.host.hostInspects.Load())
 				}
 			case "CLI":
 				if saved.Pause.Stage != stop.Unissued || saved.Pause.Problem != stop.ControllerHeld {
@@ -850,6 +909,23 @@ func TestSnajpagentStopHoldsBeforeOrAfterDispatch(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestSnajpagentStopCancelledDuringInitialHostInspect(t *testing.T) {
+	f := newStopJoinFixture(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	f.host.inspect = func(proof context.Context, _ int32, fresh hostcontroller.HostObservation) (hostcontroller.HostObservation, error) {
+		cancel()
+		return fresh, proof.Err()
+	}
+	outcome, err := f.run(ctx, "")
+	_, savedErr := f.store.Load(f.target.Execution.Conversation)
+	if err == nil || outcome != (stop.Outcome{}) || !errors.Is(savedErr, os.ErrNotExist) ||
+		f.host.hostInspects.Load() != 1 || f.host.inspections.Load() != 0 || f.opens != 0 {
+		t.Fatalf("cancelled host proof crossed Stop admission: %+v, %v, saved %v, host inspections %d, worker exchanges %d, children %d",
+			outcome, err, savedErr, f.host.hostInspects.Load(), f.host.inspections.Load(), f.opens)
 	}
 }
 
@@ -912,8 +988,10 @@ func TestSnajpagentStopRecoversLostCancelOnlyByOriginalLookup(t *testing.T) {
 		recoverCalls++
 		return recover(ctx, target)
 	}
+	inspects := f.host.hostInspects.Load()
 	outcome, err = f.run(t.Context(), saved.OperationID, "lookup-cancel", "state")
-	if err != nil || outcome.OperationID != saved.OperationID || !outcome.Result.Complete() || !outcome.Result.Interrupted || f.claimReads != 0 {
+	if err != nil || outcome.OperationID != saved.OperationID || !outcome.Result.Complete() || !outcome.Result.Interrupted || f.claimReads != 0 ||
+		f.host.hostInspects.Load() != inspects+2 {
 		t.Fatalf("original passive recovery failed: %+v, %v", outcome, err)
 	}
 	recovered, readErr := f.store.Load(f.target.Execution.Conversation)
