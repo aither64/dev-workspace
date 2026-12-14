@@ -44,6 +44,9 @@ type snajpagentSelectionFallbackWire struct {
 }
 
 func (m *snajpagentSelectionMenu) UnmarshalJSON(data []byte) error {
+	if len(data) > 8*1024 {
+		return errSnajpagentNewAuthority
+	}
 	var wire snajpagentSelectionMenuWire
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
@@ -51,10 +54,24 @@ func (m *snajpagentSelectionMenu) UnmarshalJSON(data []byte) error {
 		return errSnajpagentNewAuthority
 	}
 	canonical, err := json.Marshal(wire)
-	if err != nil || len(canonical) > 8*1024 || !bytes.Equal(data, canonical) {
+	if err != nil {
 		return errSnajpagentNewAuthority
 	}
-	*m = snajpagentSelectionMenu(canonical)
+	if !bytes.Equal(data, canonical) {
+		if wire.Fallback == nil {
+			return errSnajpagentNewAuthority
+		}
+		// Nix sorts object keys. Keep the existing fallback-last encoding too.
+		generated, err := json.Marshal(struct {
+			Fallback *snajpagentSelectionFallbackWire `json:"fallback"`
+			Initial  snajpagentSelectionWire          `json:"initial"`
+			Profiles []snajpagentSelectionProfileWire `json:"profiles"`
+		}{Fallback: wire.Fallback, Initial: wire.Initial, Profiles: wire.Profiles})
+		if err != nil || !bytes.Equal(data, generated) {
+			return errSnajpagentNewAuthority
+		}
+	}
+	*m = snajpagentSelectionMenu(data)
 	return nil
 }
 

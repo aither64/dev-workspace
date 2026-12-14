@@ -97,6 +97,17 @@ let
     gatewayTurns = "write";
     inherit selectionMenu;
   };
+  fallback = daybreak: {
+    inherit daybreak;
+    model = "gpt-6.1";
+    effort = "high";
+  };
+  withFallback = mode: daybreak: evaluateNew {
+    gatewayTurns = mode;
+    selectionMenu = selectionMenu // { fallback = fallback daybreak; };
+  };
+  withOrdinaryFallback = withFallback "read" false;
+  withDaybreakFallback = withFallback "write" true;
   withoutSubscription = evaluateNew {
     gatewayTurns = "write";
     selectionMenu = selectionMenu // {
@@ -181,6 +192,12 @@ assert builtins.all (
   ) (invalidPlan flag).assertions
 ) [ "planSame" "planTransfer" ];
 assert authorityMatches withSelectableTurns ((schema3 "write") // { selection_menu = selectionMenu; });
+assert authorityMatches withOrdinaryFallback ((schema3 "read") // {
+  selection_menu = selectionMenu // { fallback = fallback false; };
+});
+assert authorityMatches withDaybreakFallback ((schema3 "write") // {
+  selection_menu = selectionMenu // { fallback = fallback true; };
+});
 assert builtins.any (
   item:
   !item.assertion
@@ -222,6 +239,11 @@ assert builtins.any (
 ) invalidRoot.assertions;
 {
   nixpkgs = pin.rev;
+  selectionDeclarations = map (config: config.environment.etc.${authorityPath}.text) [
+    withSelectableTurns
+    withOrdinaryFallback
+    withDaybreakFallback
+  ];
   hostPackage = (builtins.head (
     builtins.filter (package: package.name == "workspace-snajpagent-host") enabled.environment.systemPackages
   )).drvPath;

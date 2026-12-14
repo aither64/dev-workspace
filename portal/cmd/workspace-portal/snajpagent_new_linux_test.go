@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -36,18 +37,18 @@ func decodeFixtureSnajpagentAuthority(t *testing.T, authority snajpagentNewAutho
 
 func TestInstalledSnajpagentSelectionMenuIsSchemaThreeAndCanonical(t *testing.T) {
 	authority := snajpagentNewAuthority{
-		Schema: 3, WorkspaceName: "fixture", WorkspaceRoot: "/workspace", GatewayProvider: "test-gateway",
+		Schema: 3, WorkspaceName: "fixture", WorkspaceRoot: "/workspace", GatewayProvider: "fixture-gateway",
 		OwnerUID: 1000, OwnerHome: "/home/fixture", StateRoot: "/run/fixture",
 		HostHelper: fixtureSnajpagentHostHelper, NixStore: fixtureSnajpagentNixStore, GatewayTurns: "write",
-		SelectionMenu: snajpagentSelectionMenu(`{"initial":{"effort":"low","model":"model","provider":"test-gateway"},"profiles":[{"models":[{"efforts":["low"],"model":"model"}],"provider":"test-gateway"},{"models":[{"efforts":["high"],"model":"subscription-model"}],"provider":"openai"}]}`),
+		SelectionMenu: snajpagentSelectionMenu(`{"initial":{"effort":"high","model":"gpt-6","provider":"fixture-gateway"},"profiles":[{"models":[{"efforts":["high","medium"],"model":"gpt-6"}],"provider":"fixture-gateway"},{"models":[{"efforts":["high"],"model":"gpt-6.1"}],"provider":"openai"}]}`),
 	}
 	decoded, err := decodeFixtureSnajpagentAuthority(t, authority)
 	if err != nil || decoded.SelectionMenu != authority.SelectionMenu {
 		t.Fatalf("selection menu decode = %q, %v", decoded.SelectionMenu, err)
 	}
-	catalog := codexproviders.Catalog{Schema: 1, InitialProvider: "test-gateway", Providers: []codexproviders.Provider{
+	catalog := codexproviders.Catalog{Schema: 1, InitialProvider: "fixture-gateway", Providers: []codexproviders.Provider{
 		{ID: "openai", Label: "OpenAI", Kind: "subscription"},
-		{ID: "test-gateway", Label: "Gateway", Kind: "codex-lb", BaseURL: "https://gateway.invalid/v1", TokenFile: "/run/gateway-key"},
+		{ID: "fixture-gateway", Label: "Gateway", Kind: "codex-lb", BaseURL: "https://gateway.invalid/v1", TokenFile: "/run/gateway-key"},
 	}}
 	catalogBytes, err := json.Marshal(catalog)
 	if err != nil {
@@ -58,14 +59,113 @@ func TestInstalledSnajpagentSelectionMenuIsSchemaThreeAndCanonical(t *testing.T)
 		t.Fatal(err)
 	}
 	t.Setenv("DEV_WORKSPACES_CODEX_PROVIDERS", catalogPath)
+	catalogSHA := fmt.Sprintf("%x", sha256.Sum256(catalogBytes))
+	base := string(authority.SelectionMenu)
+	baseDigest := fmt.Sprintf("%x", sha256.Sum256([]byte(base+"\x00"+catalogSHA)))
 	menu, err := resolveSnajpagentSelectionMenu(decoded)
-	if err != nil || menu == nil || len(menu.Profiles) != 2 || menu.Profiles[0].HostProvider != "test-gateway" ||
+	if err != nil || menu == nil || len(menu.Profiles) != 2 || menu.Profiles[0].HostProvider != "fixture-gateway" ||
 		menu.Profiles[1].Native != providerconfig.Subscription || menu.Profiles[1].Protocol != providerconfig.ProtocolCodex ||
-		menu.Initial.Model.ID != "model" || menu.AuthorityRevision == "" || menu.Fallback != nil {
+		menu.Initial.Model.ID != "gpt-6" || menu.AuthorityRevision != baseDigest || menu.Fallback != nil {
 		t.Fatalf("selection menu resolution = %+v, %v", menu, err)
 	}
+	for _, mode := range []string{"read", "write"} {
+		for _, daybreak := range []bool{false, true} {
+			field := fmt.Sprintf(`"fallback":{"daybreak":%t,"effort":"high","model":"gpt-6.1"}`, daybreak)
+			for _, variant := range []struct {
+				name string
+				wire string
+			}{
+				{"generated", "{" + field + "," + base[1:]},
+				{"existing", base[:len(base)-1] + "," + field + "}"},
+			} {
+				t.Run(fmt.Sprintf("%s/daybreak=%t/%s", mode, daybreak, variant.name), func(t *testing.T) {
+					withFallback := authority
+					withFallback.GatewayTurns = mode
+					withFallback.SelectionMenu = snajpagentSelectionMenu(variant.wire)
+					got, err := decodeFixtureSnajpagentAuthority(t, withFallback)
+					if err != nil || got != withFallback {
+						t.Fatalf("fallback declaration changed or failed to decode: %v", err)
+					}
+					fallbackMenu, err := resolveSnajpagentSelectionMenu(got)
+					want := providerconfig.SubscriptionFallback{
+						Model:    providerconfig.Model{ID: "gpt-6.1", Effort: "high"},
+						Daybreak: daybreak,
+					}
+					digest := fmt.Sprintf("%x", sha256.Sum256([]byte(variant.wire+"\x00"+catalogSHA)))
+					if err != nil || fallbackMenu == nil || fallbackMenu.Fallback == nil ||
+						*fallbackMenu.Fallback != want || fallbackMenu.AuthorityRevision != digest {
+						t.Fatalf("fallback or exact authority digest differs: %v", err)
+					}
+					prepared, err := providerconfig.PrepareSelectable(providerconfig.Config{
+						Primary: fallbackMenu.Initial, GatewayBaseURL: "https://gateway.invalid/v1",
+						GatewayKeyFile: "/run/gateway-key", GatewayExactTokenCountOff: true,
+					}, *fallbackMenu)
+					line := fmt.Sprintf("fallback_model = %s/%q/%q\n", providerconfig.Subscription, want.Model.ID, want.Model.Effort)
+					if err != nil || !strings.Contains(string(prepared.INI), line) ||
+						strings.Contains(string(prepared.INI), "fallback_daybreak = true\n") != daybreak {
+						t.Fatalf("rendered fallback differs: %v", err)
+					}
+				})
+			}
+		}
+
+		withoutFallback := authority
+		withoutFallback.GatewayTurns = mode
+		if got, err := decodeFixtureSnajpagentAuthority(t, withoutFallback); err != nil || got != withoutFallback {
+			t.Fatalf("%s no-fallback declaration changed or failed to decode: %v", mode, err)
+		}
+	}
+
+	field := `"fallback":{"daybreak":true,"effort":"high","model":"gpt-6.1"}`
+	generated := "{" + field + "," + base[1:]
+	gatewayProfile := `{"models":[{"efforts":["high","medium"],"model":"gpt-6"}],"provider":"fixture-gateway"}`
+	subscriptionProfile := `{"models":[{"efforts":["high"],"model":"gpt-6.1"}],"provider":"openai"}`
+	for _, malformed := range []struct {
+		name string
+		wire string
+	}{
+		{"duplicate fallback", generated[:len(generated)-1] + "," + field + "}"},
+		{"duplicate Daybreak", strings.Replace(generated, `"daybreak":true`, `"daybreak":true,"daybreak":true`, 1)},
+		{"unknown key", strings.Replace(generated, `"daybreak":true`, `"daybreak":true,"extra":false`, 1)},
+		{"null fallback", strings.Replace(generated, field, `"fallback":null`, 1)},
+		{"null Daybreak", strings.Replace(generated, `"daybreak":true`, `"daybreak":null`, 1)},
+		{"missing Daybreak", strings.Replace(generated, `"daybreak":true,`, "", 1)},
+		{"fallback in the middle", strings.Replace(base, `,"profiles"`, ","+field+`,"profiles"`, 1)},
+		{"oversized menu", strings.Replace(generated, "gpt-6.1", strings.Repeat("x", 8*1024), 1)},
+	} {
+		t.Run(malformed.name, func(t *testing.T) {
+			withFallback := authority
+			withFallback.SelectionMenu = snajpagentSelectionMenu(malformed.wire)
+			if _, err := decodeFixtureSnajpagentAuthority(t, withFallback); !errors.Is(err, errSnajpagentNewAuthority) {
+				t.Fatalf("authority accepted malformed fallback: %v", err)
+			}
+		})
+	}
+	for _, disallowed := range []struct {
+		name string
+		wire string
+	}{
+		{"unlisted fallback model", strings.Replace(generated, "gpt-6.1", "other-model", 1)},
+		{"unlisted fallback effort", strings.Replace(generated, `"effort":"high"`, `"effort":"low"`, 1)},
+		{"reversed profiles", strings.Replace(generated, gatewayProfile+","+subscriptionProfile, subscriptionProfile+","+gatewayProfile, 1)},
+	} {
+		t.Run(disallowed.name, func(t *testing.T) {
+			withFallback := authority
+			withFallback.SelectionMenu = snajpagentSelectionMenu(disallowed.wire)
+			if disallowed.wire == generated {
+				t.Fatal("test declaration did not change")
+			}
+			got, err := decodeFixtureSnajpagentAuthority(t, withFallback)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if menu, err := resolveSnajpagentSelectionMenu(got); !errors.Is(err, errSnajpagentNewAuthority) || menu != nil {
+				t.Fatalf("authority resolved the invalid fallback: %v", err)
+			}
+		})
+	}
 	gatewayOnly := decoded
-	gatewayOnly.SelectionMenu = snajpagentSelectionMenu(`{"initial":{"effort":"low","model":"model","provider":"test-gateway"},"profiles":[{"models":[{"efforts":["low"],"model":"model"}],"provider":"test-gateway"}]}`)
+	gatewayOnly.SelectionMenu = snajpagentSelectionMenu(`{"initial":{"effort":"high","model":"gpt-6","provider":"fixture-gateway"},"profiles":[{"models":[{"efforts":["high","medium"],"model":"gpt-6"}],"provider":"fixture-gateway"}]}`)
 	if menu, err := resolveSnajpagentSelectionMenu(gatewayOnly); !errors.Is(err, errSnajpagentNewAuthority) || menu != nil {
 		t.Fatalf("gateway-only selectable menu = %+v, %v", menu, err)
 	}
