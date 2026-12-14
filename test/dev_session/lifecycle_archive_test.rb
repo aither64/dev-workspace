@@ -87,7 +87,8 @@ class DevSessionTest < Minitest::Test
         verb, action, *remainder = ARGV
         flags = remainder.each_slice(2).to_h
         abort unless verb == 'snajpagent-runtime' && flags.fetch('--operation-id') == #{operation.inspect} &&
-          flags.fetch('--slug') == #{slug.inspect}
+          flags.fetch('--slug') == #{slug.inspect} &&
+          flags.fetch('--registry') == #{File.join(workspace, 'registry').inspect}
         %w[transition creation runtime].each { |name| IO.for_fd(Integer(flags.fetch('--' + name + '-fd')), autoclose: false).stat }
         File.open(#{calls.inspect}, 'a') { |file| file.puts(action) }
         journal_path, sidecar_path = #{[journal_path, sidecar_path].inspect}

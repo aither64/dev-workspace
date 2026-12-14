@@ -1862,7 +1862,9 @@ module DevWorkspaceHost
         'DEV_WORKSPACE_SAVED_SCOPE' => '1',
         'DEV_WORKSPACES_STATE' => @state
       )
-      environment['DEV_WORKSPACES_CONFIG'] = File.expand_path(@config) if argv.first == 'attach'
+      if %w[attach archive revive delete].include?(argv.first)
+        environment['DEV_WORKSPACES_CONFIG'] = File.expand_path(@config)
+      end
       [environment, private_command, arguments]
     end
 
