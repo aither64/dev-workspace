@@ -42,6 +42,16 @@ func RequireObservationReceipts(summary *session.Summary, stateRoot, expectedArc
 	if len(contexts) == 1 {
 		retained = contexts[0]
 	}
+	return requireReceipts(summary, stateRoot, expectedArchiveID, expectedMode, retained, false)
+}
+
+// Conversation access can resume after preparation stops. Background retry,
+// automatic archive and CLI admission must still respect the saved operation.
+func requireConversationReceipts(summary *session.Summary, stateRoot string) error {
+	return requireReceipts(summary, stateRoot, "", "", ObservationRetainedContext{}, true)
+}
+
+func requireReceipts(summary *session.Summary, stateRoot, expectedArchiveID, expectedMode string, retained ObservationRetainedContext, conversation bool) error {
 	if summary == nil || ValidateObservationContext(expectedArchiveID, expectedMode, retained) != nil ||
 		retained != (ObservationRetainedContext{}) && (summary.Archived || summary.Codex.ThreadID == "" || summary.HasCreation() && !retained.TerminalRecovery) {
 		return errors.New("invalid observation operation identity")
@@ -73,6 +83,9 @@ func RequireObservationReceipts(summary *session.Summary, stateRoot, expectedArc
 		}
 	}
 	operation, exists := operations[summary.Slug]
+	if conversation && exists && progress == nil && store.stoppedArchivePreparation(summary, operation) {
+		exists = false
+	}
 	if exists && operation.State != "complete" {
 		expectedKind, expectedOperation := "archive", expectedArchiveID
 		if retained.ReviveOperationID != "" {
@@ -120,6 +133,22 @@ func RequireObservationReceipts(summary *session.Summary, stateRoot, expectedArc
 		}
 	}
 	return requireOrdinaryCreationReceipts(summary, store, retained.StartTmuxIdentity)
+}
+
+func (store *lifecycleOperationStore) stoppedArchivePreparation(summary *session.Summary, op lifecycleOperation) bool {
+	if summary.Archived || summary.Codex.ThreadID == "" || op.State != "failed" || op.Kind != "archive" || op.Options.Mode != "archived" ||
+		op.Options.JournalExpected || op.Options.JournalEvidence != "" || op.Options.JournalTargetID != "" || op.Options.JournalTargetLocation != "" ||
+		op.TargetIdentityVersion != lifecycleTargetIdentityVersion || op.Options.TargetLocation != "work" ||
+		op.ReceiptID == "" || op.Attempt < 1 || op.Options.JournalID == "" {
+		return false
+	}
+	p, err := store.readArchivePreparation(op.Slug)
+	if err != nil || !p.matches(op) || (p.State != "failed" && p.State != "canceled") ||
+		(op.Options.CodexTargets == nil && p.Thread != summary.Codex.ThreadID) {
+		return false
+	}
+	_, err = validateLifecycleReceiptTarget(summary, op)
+	return err == nil
 }
 
 func observationRootMatches(root string, recorded *string) bool {

@@ -523,3 +523,72 @@ func TestRecoveryInputMemberPolicyDoesNotInheritLeadPending(t *testing.T) {
 		t.Fatal("lead pending preference replaced member admission", member, err, c.calls)
 	}
 }
+
+func TestColdMessageAfterArchivePreparation(t *testing.T) {
+	for _, state := range []string{"failed", "canceled", "checking", "paused", "archiving", "wrong-attempt", "missing", "cleanup", "journal", "running-receipt"} {
+		t.Run(state, func(t *testing.T) {
+			s, c, summary := recoveryNoticeTestServer(t)
+			c.status = map[string]any{"type": "idle"}
+			op := failedBrowserOperation(t, summary, "archive")
+			op.Options.Mode = "archived"
+			op.Phase = "lead_fixing_blockers"
+			if state == "running-receipt" {
+				op.State = "running"
+			}
+			if state == "canceled" {
+				op.Phase = "canceled"
+			}
+			saveBrowserOperation(t, s, op)
+			if err := s.beginArchivePreparation(op); err != nil {
+				t.Fatal(err)
+			}
+			p, _ := s.archivePreparationFor(op.Slug)
+			p.State = "failed"
+			switch state {
+			case "checking", "paused", "archiving", "canceled":
+				p.State = state
+			case "wrong-attempt":
+				p.Attempt++
+			case "cleanup", "journal":
+				dir := filepath.Join(s.config.Workspace, "worktrees", ".locks")
+				if err := os.MkdirAll(dir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				suffix := ".archive.json"
+				if state == "cleanup" {
+					suffix = ".archive-cleanup.json"
+				}
+				if err := os.WriteFile(filepath.Join(dir, op.Slug+suffix), []byte("{}"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := s.saveArchivePreparationLocked(p); err != nil {
+				t.Fatal(err)
+			}
+			if state == "missing" {
+				if err := os.Remove(s.archivePreparationPath(op.Slug)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r := httptest.NewRequest("POST", "/codex/conversations/example/message", strings.NewReader(`{"message":"continue my work","clientUserMessageId":"00000000-0000-4000-8000-000000000123"}`))
+			r.Header.Set("Origin", s.config.BaseURL)
+			r.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			s.Handler().ServeHTTP(w, r)
+			if state == "failed" || state == "canceled" {
+				if w.Code/100 != 2 || c.sendCount != 1 {
+					t.Fatal(w.Code, w.Body.String(), c.sendCount)
+				}
+			} else if w.Code/100 == 2 || c.sendCount != 0 {
+				t.Fatal("unproved preparation admitted a send", w.Code, c.sendCount)
+			}
+			if err := RequireObservationReceipts(summary, s.config.UserStateRoot, "", ""); err == nil {
+				t.Fatal("conversation access also authorized background observation")
+			}
+			saved, err := s.operationStore.loadReadOnly()
+			if err != nil || saved[op.Slug].ReceiptID != op.ReceiptID {
+				t.Fatal("lost retry receipt", err)
+			}
+		})
+	}
+}

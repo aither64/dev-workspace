@@ -4288,7 +4288,7 @@ func (s *Server) normalizeRuntimePresence(parent context.Context, summary *sessi
 	// for every control and mutation.
 	summary.Codex = persisted
 	creationReady := session.RequireRetainedReady(summary, s.config.CodexSocket) == nil
-	if !summary.HasCreation() && RequireObservationReceipts(summary, s.config.UserStateRoot, "", "") != nil {
+	if !summary.HasCreation() && requireConversationReceipts(summary, s.config.UserStateRoot) != nil {
 		creationReady = false
 	}
 	if summary.Archived || !creationReady {
@@ -4361,7 +4361,7 @@ func (s *Server) requireOrdinaryRetainedMutationProof(ctx context.Context, summa
 	if summary.Archived || session.RequireRetainedReady(summary, s.config.CodexSocket) != nil {
 		return errors.New("ordinary retained conversation is not ready")
 	}
-	if err := RequireObservationReceipts(summary, s.config.UserStateRoot, "", ""); err != nil {
+	if err := requireConversationReceipts(summary, s.config.UserStateRoot); err != nil {
 		return err
 	}
 	authority, err := session.LoadRuntimeAuthority(s.config.AuthorityDir, summary.Slug, s.config.Workspace)
@@ -4405,7 +4405,7 @@ func (s *Server) requireOrdinaryRetainedMutationProof(ctx context.Context, summa
 	if err != nil || after != identity {
 		return errors.New("retained tracking identity changed")
 	}
-	if err := RequireObservationReceipts(again, s.config.UserStateRoot, "", ""); err != nil {
+	if err := requireConversationReceipts(again, s.config.UserStateRoot); err != nil {
 		return err
 	}
 	current, err := session.LoadRuntimeAuthority(s.config.AuthorityDir, summary.Slug, s.config.Workspace)

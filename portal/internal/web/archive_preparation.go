@@ -157,25 +157,7 @@ func ValidateArchivePreparationRead(workspace, stateRoot string, expected Archiv
 	if !positive {
 		return errors.New("archive preparation receipt is missing")
 	}
-	path := filepath.Join(store.directory, "archive-preparations", expected.Slug+".json")
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
-	if err != nil {
-		return err
-	}
-	f := os.NewFile(uintptr(fd), path)
-	defer f.Close()
-	var st unix.Stat_t
-	if err = unix.Fstat(fd, &st); err != nil {
-		return err
-	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Uid != uint32(os.Geteuid()) || st.Mode&0777 != 0600 {
-		return errors.New("archive preparation is not a private owned record")
-	}
-	data, err := io.ReadAll(io.LimitReader(f, 512*1024+1))
-	if err != nil {
-		return err
-	}
-	p, err := decodeArchivePreparation(data, workspace, expected.Slug)
+	p, err := store.readArchivePreparation(expected.Slug)
 	if err != nil {
 		return err
 	}
@@ -228,6 +210,28 @@ func ValidateArchivePreparationRead(workspace, stateRoot string, expected Archiv
 		return err
 	}
 	return targets.ValidateLifecycleSelection(expected.Slug, expected.OriginalRoot, teamruntime.LifecycleSelection{Operation: "archive", Targets: expected.CodexTargets})
+}
+
+func (store *lifecycleOperationStore) readArchivePreparation(slug string) (archivePreparation, error) {
+	path := filepath.Join(store.directory, "archive-preparations", slug+".json")
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return archivePreparation{}, err
+	}
+	f := os.NewFile(uintptr(fd), path)
+	defer f.Close()
+	var st unix.Stat_t
+	if err = unix.Fstat(fd, &st); err != nil {
+		return archivePreparation{}, err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Uid != uint32(os.Geteuid()) || st.Mode&0777 != 0600 {
+		return archivePreparation{}, errors.New("archive preparation is not a private owned record")
+	}
+	data, err := io.ReadAll(io.LimitReader(f, 512*1024+1))
+	if err != nil {
+		return archivePreparation{}, err
+	}
+	return decodeArchivePreparation(data, store.workspace, slug)
 }
 
 func decodeArchivePreparation(data []byte, workspace, slug string) (archivePreparation, error) {

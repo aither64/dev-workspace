@@ -151,7 +151,7 @@ func (s *Server) requireRetainedInputIdentity(ctx context.Context, expected *ses
 	if current.Archived || (current.Lifecycle != "active" && current.Lifecycle != "complete" && current.Lifecycle != "abandoned") || current.Codex != expected.Codex || current.Root != expected.Root || session.RequireRetainedReady(current, s.config.CodexSocket) != nil {
 		return errPlanDeliveryIdentity
 	}
-	if err := RequireObservationReceipts(current, s.config.UserStateRoot, "", ""); err != nil {
+	if err := requireConversationReceipts(current, s.config.UserStateRoot); err != nil {
 		return err
 	}
 	authority, err := session.LoadRuntimeAuthority(s.config.AuthorityDir, current.Slug, s.config.Workspace)

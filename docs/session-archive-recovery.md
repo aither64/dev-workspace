@@ -88,6 +88,13 @@ starts. An already accepted cleanup turn may finish. Cancel applies only to
 the attempt shown on the page. If someone retries preparation in another tab,
 reload the page to review the new attempt before canceling it.
 
+If preparation fails or you cancel it before cleanup starts, you can keep
+using the conversation. The saved attempt still blocks automatic archival
+and automatic turn retries. Retry the archive later or dismiss the failed
+attempt in **Operations**.
+**Archive preparation details** shows the full diagnostic. Once cleanup starts,
+resume the pending archive before making other changes to the session.
+
 You can close the browser. The portal resumes pending preparation after a
 restart and honors a saved cancellation even if the status update failed. Native
 delivery retries use the original message identity. Preparation holds no lifecycle
