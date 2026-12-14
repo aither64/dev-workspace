@@ -1091,9 +1091,7 @@ func TestManagedPrimaryPairedDispatchAdmission(t *testing.T) {
 			}
 			releaseAdmission(&a)
 		})
-		observeCtx, cancel := context.WithTimeout(t.Context(), time.Second)
-		selected, err = a.observe(observeCtx, f.id, true)
-		cancel()
+		selected, err = a.observe(t.Context(), f.id, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1449,8 +1447,151 @@ func TestManagedPrimaryPairedDispatchAdmission(t *testing.T) {
 				t.Fatalf("bounded initial observation = %+v, %v, elapsed=%s preflights=%d",
 					got, err, elapsed, preflights)
 			}
-			if _, err := f.Store.load(f.scope.Session.Workspace, browserID); !errors.Is(err, os.ErrNotExist) {
+			if _, err := f.ReadWorkerProviderOperation(t.Context(), f.id, browserID); providerCode(err) != "operation_not_found" {
 				t.Fatalf("bounded observation published an operation: %v", err)
+			}
+			if _, err := os.Stat(f.events); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("bounded observation reached native control or lookup: %v", err)
+			}
+		})
+	}
+}
+
+func TestManagedPrimaryPairedHostObservation(t *testing.T) {
+	for _, name := range []string{"delayed host", "earlier caller deadline", "canceled", "withdrawn", "dispatch refused"} {
+		t.Run(name, func(t *testing.T) {
+			f := newSelectableManagedFixture(t, "noop", "select")
+			medium := "medium"
+			f.catalog.Profiles[0].Models[0].SupportedReasoningEfforts = append(
+				f.catalog.Profiles[0].Models[0].SupportedReasoningEfforts,
+				backend.ReasoningEffortOption{ReasoningEffort: medium})
+			f.catalog.Loaded[0].Efforts = append(f.catalog.Loaded[0].Efforts, medium)
+			addSecondProvider(f)
+			f.useProvisionedSelectionStore(t)
+			change := f.intent(t, browserID, nil, &medium)
+			if err := os.Remove(f.observations); err != nil {
+				t.Fatal(err)
+			}
+			preflights := 0
+			f.withPreflight(t, func(ctx context.Context, _ Scope, _ Origin, _ string, store *inputdelivery.ManagedStore) error {
+				preflights++
+				if store == nil {
+					t.Fatal("paired Save did not borrow its v2 store")
+				}
+				pending, err := store.SelectionPending(ctx)
+				if err != nil || pending {
+					t.Fatalf("preflight ran after issuance: pending=%t, %v", pending, err)
+				}
+				return nil
+			})
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if name == "earlier caller deadline" {
+				var stop context.CancelFunc
+				ctx, stop = context.WithTimeout(ctx, 200*time.Millisecond)
+				defer stop()
+			}
+			if name == "dispatch refused" {
+				f.pairedBefore = func(context.Context) error { return errEvidence }
+			}
+			initialLive, dispatchLive := 0, 0
+			admit := f.Client.Admit
+			f.Client.Admit = func(ctx context.Context, id backend.Identity, access Access) (Admission, error) {
+				a, err := admit(ctx, id, access)
+				if err != nil || access != Change {
+					return a, err
+				}
+				initial := a.Live
+				a.Live = func(proofCtx context.Context) (LiveLead, error) {
+					initialLive++
+					switch name {
+					case "delayed host":
+						timer := time.NewTimer(1300 * time.Millisecond)
+						defer timer.Stop()
+						select {
+						case <-proofCtx.Done():
+							return LiveLead{}, proofCtx.Err()
+						case <-timer.C:
+						}
+					case "earlier caller deadline":
+						expected, _ := ctx.Deadline()
+						actual, ok := proofCtx.Deadline()
+						if !ok || !actual.Equal(expected) {
+							t.Fatal("host observation did not retain the earlier caller deadline")
+						}
+						<-proofCtx.Done()
+						return LiveLead{}, proofCtx.Err()
+					case "canceled":
+						cancel()
+					case "withdrawn":
+						f.denied = true
+					}
+					return initial(proofCtx)
+				}
+				dispatch := a.AdmitDispatch
+				a.AdmitDispatch = func(ctx context.Context) (Admission, error) {
+					next, err := dispatch(ctx)
+					if err == nil {
+						observe := next.Live
+						next.Live = func(ctx context.Context) (LiveLead, error) {
+							dispatchLive++
+							return observe(ctx)
+						}
+					}
+					return next, err
+				}
+				return a, nil
+			}
+
+			var got backend.WorkerProviderOperation
+			var err error
+			if name == "delayed host" {
+				h := newManagedProviderHandler(t, f, f.Client, f.id)
+				got = decodeManagedProvider[backend.WorkerProviderOperation](t,
+					managedProviderHTTP(h, http.MethodPost, "worker-provider", managedProviderBody(t, change)), http.StatusOK)
+				read := decodeManagedProvider[backend.WorkerProviderOperation](t,
+					managedProviderHTTP(h, http.MethodGet, "worker-provider/operation?operationId="+browserID, ""), http.StatusOK)
+				if got.State != "completed" || got.Applied == nil || got.Applied.ReasoningEffort != medium ||
+					!reflect.DeepEqual(got.Requested, change) || !reflect.DeepEqual(read, got) ||
+					preflights != 1 || initialLive != 1 || dispatchLive != 1 ||
+					managedSelectionRowCount(t, f) != 1 ||
+					fixtureFile(t, f.observations) != "O" || fixtureFile(t, f.events) != "RS" {
+					t.Fatalf("delayed host Save did not preserve the exact issue, state and dispatch: initial=%d dispatch=%d preflight=%d",
+						initialLive, dispatchLive, preflights)
+				}
+				return
+			}
+			got, err = f.ChangeWorkerProvider(ctx, f.id, change)
+			want := errEvidence
+			switch name {
+			case "canceled":
+				want = context.Canceled
+			case "earlier caller deadline":
+				want = context.DeadlineExceeded
+			}
+			if providerCode(err) != "provider_unavailable" || !errors.Is(err, want) ||
+				got.OperationID != "" || initialLive != 1 || dispatchLive != 0 {
+				t.Fatalf("refused Save = %+v, %v, initial=%d dispatch=%d", got, err, initialLive, dispatchLive)
+			}
+			if _, err := os.Stat(f.events); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("refused Save entered native control: %v", err)
+			}
+			f.denied = false
+			if name == "dispatch refused" {
+				read, err := f.ReadWorkerProviderOperation(t.Context(), f.id, browserID)
+				if err != nil || read.State != "recovery_required" || read.Applied != nil ||
+					!reflect.DeepEqual(read.Requested, change) || preflights != 1 ||
+					managedSelectionRowCount(t, f) != 1 || fixtureFile(t, f.events) != "L" {
+					t.Fatalf("dispatch refusal lost the original passive receipt: %+v, %v", read, err)
+				}
+				return
+			}
+			if _, err := f.ReadWorkerProviderOperation(t.Context(), f.id, browserID); providerCode(err) != "operation_not_found" ||
+				managedSelectionRowCount(t, f) != 0 || preflights != 0 {
+				t.Fatalf("fresh refusal reached issuance or preflight: %v, preflights=%d", err, preflights)
+			}
+			if _, err := os.Stat(f.observations); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("fresh refusal observed native STATE: %v", err)
 			}
 		})
 	}

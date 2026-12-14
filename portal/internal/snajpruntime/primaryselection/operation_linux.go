@@ -274,6 +274,10 @@ func (a Admission) connect(ctx context.Context, generation string, expected *Ori
 	if err != nil {
 		return connected{}, err
 	}
+	return a.connectLead(ctx, live, generation, expected, issue)
+}
+
+func (a Admission) connectLead(ctx context.Context, live LiveLead, generation string, expected *Origin, issue bool) (connected, error) {
 	origin, err := originalLead(a.Scope, live)
 	if err != nil || expected != nil && origin != *expected || generation != "" && generation != origin.Owner.InstanceID {
 		return connected{}, errEvidence
@@ -467,31 +471,72 @@ type selection struct {
 }
 
 func (a Admission) observe(ctx context.Context, id backend.Identity, issue bool) (selection, error) {
-	if a.Catalog == nil {
+	if a.Live == nil || a.Catalog == nil {
 		return selection{}, errEvidence
 	}
-	view, err := a.connect(ctx, id.Generation, nil, issue)
+	live, err := a.Live(ctx)
 	if err != nil {
 		return selection{}, err
 	}
-	result, err := a.catalog(ctx, view, issue)
+	view, state, err := a.initialState(ctx, live, id.Generation, issue)
+	if err != nil {
+		return selection{}, err
+	}
+	result, err := a.catalog(ctx, view, state, issue)
 	if err != nil {
 		_ = view.client.Close()
 	}
 	return result, err
 }
 
-func (a Admission) catalog(ctx context.Context, view connected, issue bool) (selection, error) {
-	if err := a.check(ctx); err != nil {
-		return selection{}, err
+// The short observation budget covers the native connection and first state
+// on that same client. Host proof and catalog admission use the original budget.
+func (a Admission) initialState(ctx context.Context, live LiveLead, generation string, issue bool) (
+	_ connected, _ sessionview.State, resultErr error,
+) {
+	nativeCtx := ctx
+	pairedIssue := issue && a.AdmitDispatch != nil
+	if pairedIssue {
+		if err := a.check(ctx); err != nil {
+			return connected{}, sessionview.State{}, err
+		}
+		var cancel context.CancelFunc
+		nativeCtx, cancel = context.WithTimeout(ctx, time.Second)
+		defer func() {
+			if resultErr != nil && nativeCtx.Err() != nil {
+				resultErr = nativeCtx.Err()
+			}
+			cancel()
+		}()
 	}
-	if err := view.check(ctx); err != nil {
-		return selection{}, err
-	}
-	state, err := view.client.NextState(ctx)
+	view, err := a.connectLead(nativeCtx, live, generation, nil, issue)
 	if err != nil {
-		return selection{}, err
+		return connected{}, sessionview.State{}, err
 	}
+	defer func() {
+		if resultErr != nil {
+			_ = view.client.Close()
+		}
+	}()
+	if err := a.check(ctx); err != nil {
+		return connected{}, sessionview.State{}, err
+	}
+	if err := view.check(nativeCtx); err != nil {
+		return connected{}, sessionview.State{}, err
+	}
+	state, err := view.client.NextState(nativeCtx)
+	if err != nil {
+		return connected{}, sessionview.State{}, err
+	}
+	if pairedIssue {
+		if err := view.check(nativeCtx); err != nil {
+			return connected{}, sessionview.State{}, err
+		}
+	}
+	return view, state, nil
+}
+
+func (a Admission) catalog(ctx context.Context, view connected, state sessionview.State, issue bool) (selection, error) {
 	if err := validateManagedState(state, view.launch, issue); err != nil {
 		return selection{}, err
 	}
@@ -647,18 +692,8 @@ func (c Client) ChangeWorkerProvider(ctx context.Context, id backend.Identity, c
 	if a.AdmitDispatch != nil && a.Preflight == nil || opened.paired && a.AdmitDispatch == nil {
 		return backend.WorkerProviderOperation{}, unavailable(errEvidence)
 	}
-	observeCtx := ctx
-	observeCancel := func() {}
-	if a.AdmitDispatch != nil {
-		observeCtx, observeCancel = context.WithTimeout(ctx, time.Second)
-	}
-	s, err := a.observe(observeCtx, id, true)
-	observeErr := observeCtx.Err()
-	observeCancel()
+	s, err := a.observe(ctx, id, true)
 	if err != nil {
-		if observeErr != nil {
-			err = observeErr
-		}
 		return backend.WorkerProviderOperation{}, unavailable(err)
 	}
 	defer s.client.Close()
