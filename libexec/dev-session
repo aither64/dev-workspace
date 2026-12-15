@@ -12615,8 +12615,9 @@ module DevSession
       STATE
     end
 
-    def validate_tracking_files!(slug)
-      paths = [plan_file(slug), state_file(slug)]
+    def validate_tracking_files!(slug, directory: work_dir(slug))
+      state = File.join(directory, 'state.md')
+      paths = [File.join(directory, 'plan.md'), state]
       symlinks = paths.select { |path| File.symlink?(path) }
       unless symlinks.empty?
         raise Error, "tracking files must not be symlinks: #{symlinks.join(', ')}"
@@ -12632,7 +12633,7 @@ module DevSession
         raise Error, "missing tracking files: #{missing.join(', ')}"
       end
 
-      lifecycle_state(read_bounded_file(state_file(slug), 'state.md'))
+      lifecycle_state(read_bounded_file(state, 'state.md'))
     end
 
     def validate_terminal_lifecycle!(slug)

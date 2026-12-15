@@ -1411,14 +1411,21 @@ dev-session revive 2026-06-06-api-token-rotation --as-is
 `revive` asks for one confirmation, with a stronger warning for an abandoned
 initiative. That confirmation becomes part of the transaction, so a retry
 after tracking has moved does not ask again or consult the obsolete archive
-location. The archive move and terminal tracking must already be committed.
-Revive refuses a conflicting
-active directory, worktree group, live session, dirty tracking transition, or
-ambiguous identity. It atomically moves `archive/<slug>` back to `work/<slug>`,
-changes the lifecycle to `active`, removes `finalized_at` and stale
-`final_head_sha` values, verifies the full restored tracking tree before the
-commit, commits only that transition, and preserves branch, base, repository,
-and Codex identity.
+location.
+
+If the archive commit is pending, `revive` verifies the archive operation and
+the full tracking tree against the local receipt. For archives created with
+synchronous Git tracking, the archive move and terminal tracking must already
+be committed. Sensitive sessions keep tracking local.
+
+Revive refuses a conflicting active directory, worktree group, live session,
+dirty tracking transition or ambiguous identity. It atomically moves
+`archive/<slug>` back to `work/<slug>`, sets the lifecycle to `active`, removes
+`finalized_at` and stale `final_head_sha` values, and verifies the restored
+tracking tree. It preserves branch, base, repository and Codex identity. With
+deferred sync, Revive replaces the pending archive receipt so the next sync
+commits the current tracking files for that session. Synchronous commits cover
+only the tracking transition.
 
 When the archive retains a Codex thread, revive restores and starts that exact
 conversation without forking it or resending the initial request. Explicit

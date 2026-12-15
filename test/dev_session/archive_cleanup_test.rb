@@ -57,6 +57,236 @@ class DevSessionTest < Minitest::Test
     end
   end
 
+  def test_tracking_sync_commits_managed_archive_and_revive_through_the_cli
+    with_workspace do |workspace|
+      slug = '2026-06-06-managed-tracking-sync'
+      state = File.join(workspace, '.xdg-state', 'dev-workspaces')
+      authority = File.join(workspace, 'authority')
+      env = {
+        'DEV_WORKSPACES_STATE' => state, 'DEV_WORKSPACE_NAME' => 'fixture', 'DEV_WORKSPACE_DEFER_TRACKING' => '1'
+      }
+      runner = runner_for(workspace, authority_dir: authority, env:)
+      runner.ensure_tracking_files(slug)
+      work = File.join(workspace, 'work', slug)
+      archive = File.join(workspace, 'archive', slug)
+      incarnation, archive_id, revive_id = 'a' * 64, 'b' * 64, 'c' * 64
+      runner.send(:write_portal_manifest, slug, {
+        'schema' => 8, 'slug' => slug, 'backend' => {'kind' => 'snajpagent', 'contract' => 1, 'session_incarnation' => incarnation},
+        'repositories' => [], 'creation' => {'state' => 'ready', 'goal_sha256' => 'e' * 64, 'initial_goal_sent' => true}
+      }, snajpagent_new: true)
+      commit_terminal_tracking_only(workspace, slug, lifecycle: 'active')
+      origin = File.join(workspace, '.git', 'test-origin.git')
+      assert_git_success('git', 'clone', '--bare', '--no-hardlinks', workspace, origin)
+      assert_git_success('git', '-C', workspace, 'remote', 'add', 'origin', origin)
+      head = -> { git_capture_success('git', '-C', workspace, 'rev-parse', 'HEAD') }
+      baseline = head.call
+
+      binding_dir = WorkspaceSessionBackends.binding_directory(state, workspace)
+      FileUtils.mkdir_p(binding_dir, mode: 0o700)
+      binding_path = File.join(binding_dir, "#{slug}.json")
+      binding = {
+        'schema' => 1, 'workspace' => workspace, 'slug' => slug, 'backend' => 'snajpagent', 'backend_contract' => 1,
+        'session_incarnation' => incarnation, 'creation_receipt_id' => 'f' * 64, 'revision' => 3, 'state' => 'ready',
+        'conversations' => [{'address' => 'lead', 'incarnation' => 'd' * 64, 'native_id' => '1' * 32, 'state' => 'ready'}]
+      }
+      File.write(binding_path, JSON.generate(binding), perm: 0o600)
+      runner.instance_variable_set(:@explicit_archive_operation_id, archive_id)
+      runner.send(:finalize_portal_manifest, slug, nil, finalized_at: '2026-06-06T00:00:00Z')
+      runner.remove_instance_variable(:@explicit_archive_operation_id)
+      set_lifecycle(workspace, slug, 'archived')
+      FileUtils.mkdir_p(File.dirname(archive))
+      File.rename(work, archive)
+      save = lambda do |direction, operation, directory, candidate: slug|
+        runner.save_tracking_transition!(candidate, {
+          'schema' => direction == 'archive' ? 6 : 7, 'operation_id' => operation, 'mode' => 'archived',
+          'target_tracking_sha256' => runner.send(:tracking_tree_sha256, directory)
+        }, direction:)
+      end
+      save.call('archive', archive_id, archive)
+
+      package = File.join(workspace, 'package')
+      profile = File.join(workspace, 'profile')
+      FileUtils.mkdir_p(package)
+      File.symlink(package, profile)
+      called = File.join(workspace, 'native-helper-called')
+      helper = File.join(workspace, 'forbidden-helper')
+      File.write(helper, "#!/bin/sh\ntouch #{called.shellescape}\nexit 1\n", perm: 0o700)
+      sync = lambda do |*options, all: false|
+        out, err = StringIO.new, StringIO.new
+        status = DevSession::CLI.new([
+          '--require-runtime', '--workspace', workspace, '--authority-dir', authority,
+          '--transition-lock', File.join(workspace, 'transition.lock'), '--host-profile', profile,
+          '--expected-host-generation', package, '--expected-host-profile-token', profile_link_token(profile),
+          '--tmux-socket', File.join(workspace, 'tmux.sock'), '--codex-socket', File.join(workspace, 'codex.sock'),
+          '--codex-version', '0.177.3', '--codex-command', helper, '--portal-command', helper,
+          '--', 'tracking-sync', '--json', *options
+        ], env:, out:, err:).run
+        assert_equal(0, status, err.string)
+        refute_path_exists(called)
+        # The existing tracking writer streams Git progress before the final result.
+        results = JSON.parse(out.string.lines.last)
+        all ? results : results.fetch(0)
+      end
+
+      check_missing_tracking = lambda do |direction, directory|
+        %w[state.md plan.md].each do |name|
+          path = File.join(directory, name)
+          original = File.binread(path)
+          File.unlink(path)
+          later = "2026-06-07-#{direction}-after-missing-#{File.basename(name, '.md')}"
+          runner.ensure_tracking_files(later)
+          save.call('revive', '8' * 64, File.join(workspace, 'work', later), candidate: later)
+          before = head.call.strip
+          pending = runner.tracking_sync_receipt(slug)
+
+          results = sync.call('--force', all: true).to_h { |receipt| [receipt.fetch('slug'), receipt] }
+          held = results.fetch(slug)
+          assert_equal(['pending', pending.fetch('attempts') + 1], held.values_at('state', 'attempts'))
+          assert_includes(held.fetch('error'), "missing tracking files: #{path}")
+          assert_operator(Time.iso8601(held.fetch('next_attempt_at')), :>, Time.now.utc)
+          assert_equal(held, runner.tracking_sync_receipt(slug))
+          assert_equal('synced', results.fetch(later).fetch('state'), results.fetch(later).fetch('error'))
+          assert_equal("workspace: revive #{later}\n", git_capture_success('git', '-C', workspace, 'log', '--format=%s', "#{before}..HEAD"))
+          assert_git_success('git', '-C', workspace, 'diff', '--quiet', before, 'HEAD', '--', "work/#{slug}", "archive/#{slug}")
+          File.binwrite(path, original)
+        end
+      end
+
+      pending = runner.tracking_sync_receipt(slug)
+      pending['next_attempt_at'] = (Time.now.utc + 3600).iso8601
+      runner.send(:write_tracking_sync!, slug, pending)
+      assert_equal(pending, sync.call)
+      assert_equal(baseline, head.call)
+
+      FileUtils.mkdir_p(authority, mode: 0o700)
+      File.open(File.join(authority, "#{slug}.lock"), File::RDWR | File::CREAT, 0o600) do |lock|
+        assert(lock.flock(File::LOCK_EX | File::LOCK_NB))
+        assert_match(/another dev-session command is changing/, sync.call('--force').fetch('error'))
+        assert_equal(pending, runner.tracking_sync_receipt(slug))
+      end
+
+      journal = runner.send(:lifecycle_journal_file, slug, 'archive')
+      sidecar = DevSession::ArchiveCleanup.new(runner, slug).path
+      [journal, sidecar].each do |interrupted|
+        FileUtils.mkdir_p(File.dirname(interrupted), mode: 0o700)
+        File.write(interrupted, JSON.generate('operation_id' => archive_id), perm: 0o600)
+        assert_match(/archive is unfinished/, sync.call('--force').fetch('error'))
+        assert_equal(pending, runner.tracking_sync_receipt(slug))
+        assert_equal(baseline, head.call)
+        File.unlink(interrupted)
+      end
+
+      recovery = File.join(runner.send(:removal_recovery_root), "20260606T000000.000000Z-#{slug}-123")
+      FileUtils.mkdir_p(recovery, mode: 0o700)
+      runner.send(:write_removal_metadata!, recovery, {
+        'schema' => 1, 'workspace' => workspace, 'slug' => slug, 'tracking' => 'archive', 'recovery' => recovery,
+        'created_at' => '2026-06-06T00:00:00Z', 'operation_id' => '9' * 64, 'state' => 'prepared',
+        'phase' => 'prepared', 'force' => false
+      })
+      assert_match(/no pending removal/, sync.call('--force').fetch('error'))
+      assert_equal(baseline, head.call)
+      FileUtils.remove_entry(recovery)
+
+      archive_plan = File.join(archive, 'plan.md')
+      original_plan = File.binread(archive_plan)
+      File.write(archive_plan, 'changed after Archive')
+      changed = sync.call('--force')
+      assert_equal('pending', changed.fetch('state'))
+      assert_match(/locally archived tracking changed/, changed.fetch('error'))
+      assert_equal(baseline, head.call)
+      File.binwrite(archive_plan, original_plan)
+
+      FileUtils.mkdir_p(work)
+      assert_match(/location or session identity changed/, sync.call('--force').fetch('error'))
+      Dir.rmdir(work)
+      File.write(binding_path, JSON.generate(binding.merge('session_incarnation' => '0' * 64)))
+      assert_match(/location or session identity changed/, sync.call('--force').fetch('error'))
+      File.write(binding_path, JSON.generate(binding))
+      assert_equal(baseline, head.call)
+
+      File.write(File.join(workspace, 'unrelated'), 'keep this staged')
+      assert_git_success('git', '-C', workspace, 'add', 'unrelated')
+      staged = git_capture_success('git', '-C', workspace, 'diff', '--cached', '--binary', '--', 'unrelated')
+      hook = File.join(workspace, '.git', 'hooks', 'pre-commit')
+      File.write(hook, "#!/bin/sh\nexit 1\n", perm: 0o700)
+      attempts = runner.tracking_sync_receipt(slug).fetch('attempts')
+      held = sync.call('--force')
+      assert_equal(['pending', attempts + 1], held.values_at('state', 'attempts'))
+      refute_empty(held.fetch('error'))
+      assert_equal(baseline, head.call)
+      assert_equal(staged, git_capture_success('git', '-C', workspace, 'diff', '--cached', '--binary', '--', 'unrelated'))
+      File.unlink(hook)
+
+      # A writer can remove state.md between the tracking checks and the read.
+      runner.define_singleton_method(:read_bounded_file) do |path, *args, **options|
+        raise Errno::ENOENT, path if path == File.join(archive, 'state.md')
+
+        super(path, *args, **options)
+      end
+      attempts = runner.tracking_sync_receipt(slug).fetch('attempts')
+      interrupted = runner.tracking_sync(slug, force: true).fetch(0)
+      assert_equal(['pending', attempts + 1], interrupted.values_at('state', 'attempts'))
+      assert_includes(interrupted.fetch('error'), File.join(archive, 'state.md'))
+      assert_equal(interrupted, runner.tracking_sync_receipt(slug))
+      assert_equal(baseline, head.call)
+      runner.singleton_class.remove_method(:read_bounded_file)
+
+      check_missing_tracking.call('archive', archive)
+      archived = sync.call('--force')
+      assert_equal(['archive', 'synced', archive_id], archived.values_at('direction', 'state', 'operation_id'), archived['error'])
+      assert_equal("workspace: archive #{slug}", git_capture_success('git', '-C', workspace, 'log', '-1', '--format=%s').strip)
+      archive_head = head.call
+      assert_equal(archived, sync.call('--force'))
+      assert_equal(archive_head, head.call)
+
+      # An interrupted worker can leave its receipt pending after the Git commit.
+      runner.send(:write_tracking_sync!, slug, archived.merge('state' => 'pending'))
+      revive = lambda do
+        File.rename(archive, work)
+        path = File.join(work, 'portal.yml')
+        manifest = runner.send(:load_portal_manifest, path, required: true, expected_slug: slug, passive_snajpagent: true)
+        runner.send(:apply_revived_portal_transition!, manifest, slug, path, plan_sha256: nil, state_sha256: nil)
+        runner.send(:write_portal_manifest, slug, manifest, snajpagent_new: true)
+        File.write(File.join(work, 'state.md'), "---\nlifecycle: active\n---\n# Restored\n")
+        save.call('revive', revive_id, work)
+      end
+      runner.define_singleton_method(:with_creation_lock) do |candidate, &block|
+        revive.call
+        singleton_class.remove_method(:with_creation_lock)
+        super(candidate, &block)
+      end
+      assert_equal('pending', runner.tracking_sync(slug, force: true).fetch(0).fetch('state'))
+      assert_equal(archive_head, head.call)
+      assert_equal(['revive', 'pending', revive_id], runner.tracking_sync_receipt(slug).values_at('direction', 'state', 'operation_id'))
+      # A later Ready member and ordinary edits may precede deferred bookkeeping.
+      member = {'address' => 'implementer0', 'incarnation' => '9' * 64, 'state' => 'creating'}
+      binding['revision'] = 4
+      binding['conversations'] << member
+      File.write(binding_path, JSON.generate(binding))
+      roster = runner.send(:direct_team_state_path, slug)
+      FileUtils.mkdir_p(File.dirname(roster), mode: 0o700)
+      File.write(roster, JSON.generate('schema' => 6, 'revision' => 1), perm: 0o600)
+      assert_match(/invalid managed snajpagent revive tracking/, sync.call('--force').fetch('error'))
+      assert_equal(archive_head, head.call)
+      assert_equal(revive_id, runner.tracking_sync_receipt(slug).fetch('operation_id'))
+      binding['revision'] = 5
+      member.merge!('native_id' => '2' * 32, 'state' => 'ready')
+      File.write(binding_path, JSON.generate(binding))
+      File.write(roster, JSON.generate('schema' => 6, 'revision' => 2))
+      File.write(File.join(work, 'plan.md'), "continued after Revive\n")
+      check_missing_tracking.call('revive', work)
+      assert_equal(runner.tracking_sync_receipt(slug), sync.call)
+      revived = sync.call('--force')
+      assert_equal(['revive', 'synced', revive_id], revived.values_at('direction', 'state', 'operation_id'), revived['error'])
+      assert_equal("workspace: revive #{slug}", git_capture_success('git', '-C', workspace, 'log', '-1', '--format=%s').strip)
+      assert_equal("continued after Revive\n", git_capture_success('git', '-C', workspace, 'show', "HEAD:work/#{slug}/plan.md"))
+      assert_equal(staged, git_capture_success('git', '-C', workspace, 'diff', '--cached', '--binary', '--', 'unrelated'))
+      assert_equal(baseline, git_capture_success('git', '-C', origin, 'rev-parse', 'HEAD'))
+      assert_equal(binding, WorkspaceSessionBackends.retained_binding(state, workspace, slug))
+      assert_equal({'schema' => 6, 'revision' => 2}, JSON.parse(File.read(roster)))
+    end
+  end
+
   def test_tracking_sync_commits_archived_pi_without_repeating_native_lifecycle
     [false, true].each do |fork|
       with_workspace do |workspace|
