@@ -19,7 +19,11 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const retainedInventoryTransitionFD = 4
+const (
+	retainedInventoryTransitionFD    = 4
+	retainedInventoryScanTimeout     = 8 * time.Second
+	retainedInventoryRecoveryTimeout = 16 * time.Second
+)
 
 var errSnajpagentInventory = errors.New("snajpagent retained inventory unavailable")
 
@@ -88,7 +92,7 @@ func handleSnajpagentInventory(args []string) error {
 	if err != nil {
 		return errSnajpagentInventory
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	ctx, cancel := retainedInventoryReadContext(context.Background(), recovery || retired)
 	defer cancel()
 	checkRegistration := workspaceRegistrationCheck(options.registry)
 	admit := func(ctx context.Context) error {
@@ -111,6 +115,14 @@ func handleSnajpagentInventory(args []string) error {
 		return errSnajpagentInventory
 	}
 	return nil
+}
+
+func retainedInventoryReadContext(parent context.Context, recovery bool) (context.Context, context.CancelFunc) {
+	if recovery {
+		// Stopped archives and completed removals require serial host proofs.
+		return context.WithTimeout(parent, retainedInventoryRecoveryTimeout)
+	}
+	return context.WithTimeout(parent, retainedInventoryScanTimeout)
 }
 
 func readSnajpagentForwardRecovery(ctx context.Context, options retainedInventoryOptions,

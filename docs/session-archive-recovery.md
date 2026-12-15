@@ -699,6 +699,9 @@ the option to delete the session. Revive remains unavailable for that session.
 
 Unregistration separately verifies completed removal and stopped custody
 for every retained instance. These reads leave the recovery files available.
+Each stopped inventory scan has a finite deadline that covers all of its
+archive and removal proofs. The time needed grows with the retained set.
+An expired scan leaves custody unverified and holds the operation.
 
 A compatible host passes its held exclusive transition lock to the selected
 package. The selected package checks that lock and rescans the inventory.

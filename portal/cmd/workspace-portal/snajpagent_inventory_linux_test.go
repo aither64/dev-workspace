@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	portalweb "github.com/aither64/dev-workspace/portal/internal/web"
 	"golang.org/x/sys/unix"
@@ -46,6 +48,59 @@ func TestSnajpagentInventoryRequiresTheInheritedFlock(t *testing.T) {
 		if retainedInventoryHasLock(int(owner.Fd()), mode.kind) {
 			t.Fatal("unlocked description still appeared to own exclusion")
 		}
+	}
+}
+
+func TestSnajpagentInventoryRecoveryBudget(t *testing.T) {
+	lock, err := os.OpenFile(filepath.Join(t.TempDir(), "transition.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name        string
+		recovery    bool
+		parentLimit time.Duration
+		wantProofs  int
+	}{
+		{name: "four stopped proofs", recovery: true, wantProofs: 4},
+		{name: "ordinary deadline", wantProofs: 2},
+		{name: "earlier caller deadline", recovery: true, parentLimit: 4 * time.Second, wantProofs: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				parent := t.Context()
+				if tc.parentLimit != 0 {
+					var cancel context.CancelFunc
+					parent, cancel = context.WithTimeout(parent, tc.parentLimit)
+					defer cancel()
+				}
+				ctx, cancel := retainedInventoryReadContext(parent, tc.recovery)
+				defer cancel()
+				proofs := 0
+				for _, record := range []string{"covered archive", "cold archive", "resumed removal", "live removal"} {
+					if !retainedInventoryHasLock(int(lock.Fd()), "exclusive") {
+						t.Fatalf("lost transition exclusion before %s", record)
+					}
+					// Observed guest host inspections took about 2.5 seconds each.
+					select {
+					case <-time.After(2750 * time.Millisecond):
+						proofs++
+					case <-ctx.Done():
+					}
+					if ctx.Err() != nil {
+						break
+					}
+				}
+				if proofs != tc.wantProofs {
+					t.Fatalf("completed %d exact host proof windows, want %d", proofs, tc.wantProofs)
+				}
+			})
+		})
 	}
 }
 

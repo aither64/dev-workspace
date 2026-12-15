@@ -3782,7 +3782,7 @@ module DevWorkspaceHost
                          elsif File.exist?(@profile) || File.symlink?(@profile)
                            return 'unknown'
                          end
-      deadline = retained_snajpagent_deadline
+      deadline = retained_snajpagent_deadline(stopped_proofs: !recovery_reader.nil? || verify_retired)
       retained = false
       recovery = {}
       entries.each do |entry|
@@ -3875,8 +3875,10 @@ module DevWorkspaceHost
            4 => transition, 5 => creation, close_others: true)
     end
 
-    def retained_snajpagent_deadline
-      Process.clock_gettime(Process::CLOCK_MONOTONIC) + 10
+    def retained_snajpagent_deadline(stopped_proofs:)
+      # Enclose the Go reader's 16 s stopped-proof or 8 s ordinary scan.
+      # Keep one shared deadline across the registered workspaces.
+      Process.clock_gettime(Process::CLOCK_MONOTONIC) + (stopped_proofs ? 18 : 10)
     end
 
     def run_retained_snajpagent_reader(args, transition, deadline)
