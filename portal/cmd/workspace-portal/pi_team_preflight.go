@@ -690,7 +690,7 @@ func piTeamPreflightCommand(args []string) (resultErr error) {
 func piTeamSessionPreflight(ctx context.Context, root string, workspaces []string) (piTeamPreflight, error) {
 	scanner := &piTeamScanner{root: root, workspaces: workspaces, claims: []piTeamClaim{}, monitors: map[string]monitoroperation.PiOperation{}, lifecycles: map[string]bool{}}
 	for _, workspace := range workspaces {
-		captures, err := session.InspectRetainedPiLifecycles(ctx, root, workspace)
+		captures, err := session.InspectRetainedPiLifecycles(ctx, root, workspace, web.ValidateSnajpagentArchivedRecord)
 		if err != nil {
 			return piTeamPreflight{}, err
 		}

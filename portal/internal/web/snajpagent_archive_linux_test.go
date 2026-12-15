@@ -1156,6 +1156,49 @@ func writeTerminalSnajpagentArchiveFixture(t *testing.T, f *archiveFixture, dire
 	return record, filepath.Join(recovery, "lifecycle.json"), data
 }
 
+func TestSnajpagentArchiveSharedPreflight(t *testing.T) {
+	f := newArchiveFixture(t)
+	scope := f.audience.receipt
+	_, path, original := writeTerminalSnajpagentArchiveFixture(t, f, true)
+	for _, tc := range []struct {
+		name, from, to string
+		pass           bool
+	}{
+		{name: "threadless", pass: true},
+		{name: "retained Codex selector", from: `"retained_thread_id":null`, to: `"retained_thread_id":"thread-1"`, pass: true},
+		{name: "wrong selector type", from: `"retained_thread_id":null`, to: `"retained_thread_id":true`},
+		{name: "duplicate selector", from: `"retained_thread_id":null`, to: `"retained_thread_id":null,"retained_thread_id":"thread-1"`},
+		{name: "mixed archive", from: `"schema":6`, to: `"schema":6,"pi":{}`},
+		{name: "non-managed null", from: `"snajpagent":`, to: `"other":`},
+		{name: "null elsewhere", from: `"proven_heads":{}`, to: `"proven_heads":null`},
+		{name: "invalid heads", from: `"proven_heads":{}`, to: `"proven_heads":{"repo":"wrong"}`},
+		{name: "nonterminal archive", from: `"phase":"archived"`, to: `"phase":"prepared"`},
+		{name: "nonterminal managed cut", from: `"phase":"drained"`, to: `"phase":"prepared"`},
+		{name: "wrong archive operation", from: `"operation_id":"` + f.request.OperationID + `"`, to: `"operation_id":"` + strings.Repeat("a", 64) + `"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := original
+			if tc.from != "" {
+				data = bytes.Replace(original, []byte(tc.from), []byte(tc.to), 1)
+				if bytes.Equal(data, original) {
+					t.Fatal("test did not change archive bytes")
+				}
+			}
+			if err := os.WriteFile(path, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			captures, err := session.InspectRetainedPiLifecycles(t.Context(), scope.UserStateRoot, scope.Workspace, ValidateSnajpagentArchivedRecord)
+			if (err == nil) != tc.pass || len(captures) != 0 {
+				t.Fatalf("shared archive preflight: %d Pi captures, %v", len(captures), err)
+			}
+			after, err := os.ReadFile(path)
+			if err != nil || !bytes.Equal(data, after) {
+				t.Fatal("preflight changed archive bytes", err)
+			}
+		})
+	}
+}
+
 func TestSnajpagentArchivedHistoryJoinsTerminalStoppedProof(t *testing.T) {
 	f := newArchiveFixture(t, "/nix/store/"+strings.Repeat("a", 32)+"-fixture")
 	record, recoveryPath, data := writeTerminalSnajpagentArchiveFixture(t, f, true)

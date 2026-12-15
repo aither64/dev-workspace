@@ -26,7 +26,12 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-var snajpagentArchiveRequestID = regexp.MustCompile(`^[0-9a-f]{32}$`)
+var (
+	snajpagentArchiveRequestID = regexp.MustCompile(`^[0-9a-f]{32}$`)
+	archiveCodexThreadID       = regexp.MustCompile(`^[0-9A-Za-z-]+$`)
+	archiveRepositoryName      = regexp.MustCompile(`^[0-9A-Za-z][0-9A-Za-z_-]*$`)
+	archiveRepositoryHead      = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
+)
 
 // SnajpagentArchiveRecord is the backend-owned portion of the ordinary
 // lifecycle journal and its recovery copy. It is not a second registry.
@@ -142,7 +147,23 @@ func readSnajpagentArchivedRecord(scope SnajpagentReceiptScope, operation string
 	}
 	defer file.Close()
 	data, err := readSnajpagentPrivateRecord(file, 1<<20)
-	if err != nil || !json.Valid(data) || rejectDuplicateCreationJSONKeys(data) != nil {
+	if err != nil {
+		return zero, "", sessionlifecycle.ErrHeld
+	}
+	return decodeSnajpagentArchivedRecord(data, scope.Workspace, scope.Slug, operation)
+}
+
+// ValidateSnajpagentArchivedRecord recognizes managed terminal evidence in the
+// shared compatibility scan. The caller has already checked file ownership and
+// supplies the workspace, slug and operation from the inventory location.
+func ValidateSnajpagentArchivedRecord(data []byte, workspace, slug, operation string) error {
+	_, _, err := decodeSnajpagentArchivedRecord(data, workspace, slug, operation)
+	return err
+}
+
+func decodeSnajpagentArchivedRecord(data []byte, workspace, slug, operation string) (SnajpagentArchiveRecord, string, error) {
+	var zero SnajpagentArchiveRecord
+	if !json.Valid(data) || rejectDuplicateCreationJSONKeys(data) != nil {
 		return zero, "", sessionlifecycle.ErrHeld
 	}
 	fields, err := rawCreationObject(data)
@@ -165,19 +186,33 @@ func readSnajpagentArchivedRecord(scope SnajpagentReceiptScope, operation string
 		}
 	}
 	var identity struct {
-		Schema      int    `json:"schema"`
-		Slug        string `json:"slug"`
-		Workspace   string `json:"workspace"`
-		OperationID string `json:"operation_id"`
-		Phase       string `json:"phase"`
-		Mode        string `json:"mode"`
-		FinalizedAt string `json:"finalized_at"`
-		Tracking    string `json:"target_tracking_sha256"`
+		Schema       int                   `json:"schema"`
+		Slug         string                `json:"slug"`
+		Workspace    string                `json:"workspace"`
+		OperationID  string                `json:"operation_id"`
+		Phase        string                `json:"phase"`
+		Mode         string                `json:"mode"`
+		FinalizedAt  string                `json:"finalized_at"`
+		Tracking     string                `json:"target_tracking_sha256"`
+		Thread       *string               `json:"retained_thread_id"`
+		ProvenHeads  map[string]string     `json:"proven_heads"`
+		CodexTargets *session.CodexTargets `json:"codex_targets"`
 	}
-	if json.Unmarshal(data, &identity) != nil || identity.Schema != 6 || identity.Slug != scope.Slug ||
-		identity.Workspace != scope.Workspace || identity.OperationID != operation || identity.Phase != "archived" ||
-		identity.Mode != "archived" || !messageDigestPattern.MatchString(identity.Tracking) {
+	if json.Unmarshal(data, &identity) != nil || identity.Schema != 6 || identity.Slug != slug ||
+		identity.Workspace != workspace || identity.OperationID != operation || identity.Phase != "archived" ||
+		identity.Mode != "archived" || !messageDigestPattern.MatchString(identity.Tracking) ||
+		identity.Thread != nil && !archiveCodexThreadID.MatchString(*identity.Thread) ||
+		identity.ProvenHeads == nil {
 		return zero, "", sessionlifecycle.ErrHeld
+	}
+	if _, captured := fields["codex_targets"]; captured &&
+		(identity.Thread == nil || identity.CodexTargets == nil || identity.CodexTargets.Validate(false) != nil) {
+		return zero, "", sessionlifecycle.ErrHeld
+	}
+	for name, head := range identity.ProvenHeads {
+		if !archiveRepositoryName.MatchString(name) || !archiveRepositoryHead.MatchString(head) {
+			return zero, "", sessionlifecycle.ErrHeld
+		}
 	}
 	if _, err := time.Parse(time.RFC3339, identity.FinalizedAt); err != nil {
 		return zero, "", sessionlifecycle.ErrHeld
@@ -186,7 +221,7 @@ func readSnajpagentArchivedRecord(scope SnajpagentReceiptScope, operation string
 	decoder.DisallowUnknownFields()
 	var record SnajpagentArchiveRecord
 	if decoder.Decode(&record) != nil || !errors.Is(decoder.Decode(&struct{}{}), io.EOF) ||
-		record.Phase != "drained" || !record.Valid(operation, scope.Workspace, scope.Slug) {
+		record.Phase != "drained" || !record.Valid(operation, workspace, slug) {
 		return zero, "", sessionlifecycle.ErrHeld
 	}
 	return record, identity.FinalizedAt, nil

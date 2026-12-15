@@ -5,22 +5,23 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/aither64/dev-workspace/portal/internal/userstate"
 )
 
 // InspectRetainedPiLifecycles reads only the existing lifecycle journals and
 // recovery copies. A full SessionRef keeps a removed incarnation distinct from
-// a later explicit creation with the same slug.
-func InspectRetainedPiLifecycles(ctx context.Context, root, workspace string) ([]PiLifecycleCapture, error) {
+// a later explicit creation with the same slug. The managed validator checks
+// terminal archive bytes before they can be excluded from Pi claims.
+func InspectRetainedPiLifecycles(ctx context.Context, root, workspace string,
+	validateManagedArchive func(data []byte, workspace, slug, operation string) error,
+) ([]PiLifecycleCapture, error) {
 	result := []PiLifecycleCapture{}
 	visited := 0
-	read := func(path, slug string, piSchema int, terminal bool) error {
+	read := func(path, slug string, piSchema int, terminal bool, archiveOperation string) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -35,11 +36,31 @@ func InspectRetainedPiLifecycles(ctx context.Context, root, workspace string) ([
 		if err != nil {
 			return err
 		}
-		fields, err := decodePiLifecycleEnvelope(data, piSchema)
+		fields, err := readLifecycleObject(data, maxLifecycleJournalBytes)
 		if err != nil {
 			return err
 		}
-		if _, pi := fields["pi"]; !pi {
+		_, managed := fields["snajpagent"]
+		managed = archiveOperation != "" && managed
+		_, pi := fields["pi"]
+		// The Ruby archive writer records an absent Codex root as null.
+		// Keep the Pi envelope rule and validate managed terminal copies below.
+		threadless := managed || piSchema == 5 && string(fields["schema"]) == "5" && pi
+		for name, raw := range fields {
+			if threadless && name == "retained_thread_id" && bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+				continue
+			}
+			if err := checkBackendJSON(json.NewDecoder(bytes.NewReader(raw)), 0); err != nil {
+				return err
+			}
+		}
+		if managed {
+			if pi || validateManagedArchive == nil {
+				return errors.New("invalid managed archive in lifecycle preflight")
+			}
+			return validateManagedArchive(data, workspace, slug, archiveOperation)
+		}
+		if !pi {
 			return nil
 		}
 		var identity struct {
@@ -80,7 +101,7 @@ func InspectRetainedPiLifecycles(ctx context.Context, root, workspace string) ([
 				if !ValidSlug(slug) {
 					return nil, errors.New("invalid Pi lifecycle slug")
 				}
-				if err := read(filepath.Join(locks, entry.Name()), slug, spec.schema, false); err != nil {
+				if err := read(filepath.Join(locks, entry.Name()), slug, spec.schema, false, ""); err != nil {
 					return nil, err
 				}
 			}
@@ -103,7 +124,7 @@ func InspectRetainedPiLifecycles(ctx context.Context, root, workspace string) ([
 			if !validLifecycleJournalID(op.Name()) {
 				return nil, errors.New("invalid Pi archive operation")
 			}
-			if err := read(filepath.Join(archive, slug.Name(), op.Name(), "lifecycle.json"), slug.Name(), 5, true); err != nil {
+			if err := read(filepath.Join(archive, slug.Name(), op.Name(), "lifecycle.json"), slug.Name(), 5, true, op.Name()); err != nil {
 				return nil, err
 			}
 		}
@@ -132,7 +153,7 @@ func InspectRetainedPiLifecycles(ctx context.Context, root, workspace string) ([
 		}
 		var phase string
 		_ = json.Unmarshal(fields["phase"], &phase)
-		if err := read(path, identity.Slug, 2, phase == "removed"); err != nil {
+		if err := read(path, identity.Slug, 2, phase == "removed", ""); err != nil {
 			return nil, err
 		}
 	}
@@ -142,32 +163,4 @@ func InspectRetainedPiLifecycles(ctx context.Context, root, workspace string) ([
 func readPrivateLifecycleRecord(path string) ([]byte, error) {
 	// Reuse the existing bounded owner/mode/no-follow backend record reader.
 	return readBackendRecord(filepath.Dir(path), filepath.Base(path))
-}
-
-// The Ruby archive envelope records an absent Codex root as null. That scalar
-// is not Pi authority; every other field and the nested capture stay non-null.
-func decodePiLifecycleEnvelope(data []byte, schema int) (map[string]json.RawMessage, error) {
-	if len(data) == 0 || len(data) > maxLifecycleJournalBytes || !utf8.Valid(data) {
-		return nil, errors.New("invalid Pi lifecycle envelope size or encoding")
-	}
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	if err := checkBackendJSONValue(decoder, 0, true); err != nil {
-		return nil, err
-	}
-	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
-		return nil, errors.New("trailing Pi lifecycle JSON")
-	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(data, &fields); err != nil || fields == nil {
-		return nil, errors.New("invalid Pi lifecycle envelope")
-	}
-	for name, raw := range fields {
-		if schema == 5 && string(fields["schema"]) == "5" && len(fields["pi"]) != 0 && name == "retained_thread_id" && bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
-			continue
-		}
-		if err := checkBackendJSON(json.NewDecoder(bytes.NewReader(raw)), 0); err != nil {
-			return nil, err
-		}
-	}
-	return fields, nil
 }

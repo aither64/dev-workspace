@@ -387,6 +387,33 @@ class WorkspaceHostTest < Minitest::Test
     end
   end
 
+  def test_snajpagent_recovered_workspace_uses_the_retained_binding_reader
+    with_transition_host do |host, _|
+      workspace = host.send(:registry).entries.first.fetch('root')
+      state = host.instance_variable_get(:@state)
+      directory = WorkspaceSessionBackends.binding_directory(state, workspace)
+      FileUtils.mkdir_p(directory, mode: 0o700)
+      path = File.join(directory, 'retained.json')
+      binding = {
+        'schema' => 1, 'backend' => 'snajpagent', 'backend_contract' => 1,
+        'workspace' => workspace, 'slug' => 'retained', 'session_incarnation' => 'a' * 64,
+        'creation_receipt_id' => 'b' * 64, 'revision' => 3, 'state' => 'ready',
+        'conversations' => [{'address' => 'lead', 'incarnation' => 'c' * 64, 'state' => 'ready', 'native_id' => 'd' * 32}]
+      }
+      bytes = JSON.generate(binding)
+      File.write(path, bytes, perm: 0o600)
+      host.send(:with_transition_lock) do
+        host.send(:require_compatible_session_backends!, host.candidate, snajpagent_recovery: [workspace])
+        assert_equal(bytes, File.binread(path))
+        File.write(path, JSON.generate(binding.merge('slug' => 'foreign')))
+        failure = assert_raises(DevWorkspaceHost::Error) do
+          host.send(:require_compatible_session_backends!, host.candidate, snajpagent_recovery: [workspace])
+        end
+        assert_includes(failure.message, 'unsupported or invalid session backend binding')
+      end
+    end
+  end
+
   def test_snajpagent_inventory_first_candidate_hop_and_restart_refusal
     [false, true].each do |restart|
       with_transition_host do |host, paths|

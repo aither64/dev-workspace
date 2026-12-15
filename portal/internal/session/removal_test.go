@@ -538,7 +538,7 @@ func TestPiLifecycleRetainedScopesAndRemovalEpoch(t *testing.T) {
 	journal := map[string]any{"schema": 5, "workspace": workspace, "slug": p.Binding.Slug, "operation_id": operation, "phase": "prepared", "retained_thread_id": nil, "pi": p}
 	active := filepath.Join(workspace, "worktrees", ".locks", p.Binding.Slug+".archive.json")
 	backendWrite(t, active, backendJSON(t, journal))
-	captures, err := InspectRetainedPiLifecycles(context.Background(), root, workspace)
+	captures, err := InspectRetainedPiLifecycles(context.Background(), root, workspace, nil)
 	if err != nil || len(captures) != 1 {
 		t.Fatal("active capture", captures, err)
 	}
@@ -550,7 +550,7 @@ func TestPiLifecycleRetainedScopesAndRemovalEpoch(t *testing.T) {
 	if err := os.Remove(active); err != nil {
 		t.Fatal(err)
 	}
-	captures, err = InspectRetainedPiLifecycles(context.Background(), root, workspace)
+	captures, err = InspectRetainedPiLifecycles(context.Background(), root, workspace, nil)
 	if err != nil || len(captures) != 1 || captures[0].Terminal == nil {
 		t.Fatal("archived capture", captures, err)
 	}
@@ -573,7 +573,7 @@ func TestPiLifecycleRetainedScopesAndRemovalEpoch(t *testing.T) {
 	}
 	selector := filepath.Join(root, "session-backends", fmt.Sprintf("%x", sha256.Sum256([]byte(workspace))), p.Binding.Slug+".json")
 	backendWrite(t, selector, backendJSON(t, current))
-	captures, err = InspectRetainedPiLifecycles(context.Background(), root, workspace)
+	captures, err = InspectRetainedPiLifecycles(context.Background(), root, workspace, nil)
 	if err != nil || len(captures) != 2 {
 		t.Fatal("retired scopes", captures, err)
 	}

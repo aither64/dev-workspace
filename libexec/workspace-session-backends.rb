@@ -145,6 +145,7 @@ module WorkspaceSessionBackends
     end
   end
 
+  # The host also enumerates bindings after both stopped inventories agree.
   def each_binding_slug(root, workspace)
     directory = binding_directory(root, workspace)
     return [] unless present?(directory)
@@ -158,8 +159,6 @@ module WorkspaceSessionBackends
   rescue SystemCallError => e
     raise Error, "cannot inspect session backend state: #{e.message}"
   end
-  private_class_method :each_binding_slug
-
   def creation_paths(root, workspace, slug)
     identifier = "#{File.basename(workspace)}-#{Digest::SHA256.hexdigest(workspace)[0, 16]}"
     [File.join(root, 'portal', identifier, 'creations', "#{slug}.json"),
