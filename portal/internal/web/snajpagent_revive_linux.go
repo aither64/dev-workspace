@@ -232,7 +232,7 @@ func ResumeSnajpagentArchivedLead(ctx context.Context, options SnajpagentManaged
 		if selected != scope || check(ctx) != nil {
 			return zero, sessionlaunch.ErrHeld
 		}
-		receipt, raw, err := server.readSnajpagentCreationReceipt(scope.Slug)
+		receipt, raw, err := readSnajpagentLifecycleReceipt(scope)
 		if err != nil {
 			return zero, sessionlaunch.ErrHeld
 		}

@@ -1543,6 +1543,29 @@ func TestSnajpagentProtectedDirectHTTPRecoversAcrossResume(t *testing.T) {
 		t.Fatalf("passive recovery = %d %s, pins %d→%d, connections %d→%d",
 			recovered.Code, recovered.Body, pins, f.pins.Load(), connections, f.connects.Load())
 	}
+
+	f.send.Store(true)
+	f.checkpoint.Store(true)
+	freshFrontier := f.newestFrontier(t, currentScope)
+	freshWire := f.directFixture("First fresh Send on the successor.")
+	const freshID = "22222222-2222-4222-8222-222222222222"
+	f.peer = func(w *initialInputWirePeer) error {
+		proved, err := freshWire.acceptWebSubmit(w)
+		if err != nil {
+			return err
+		}
+		if err := w.reply(proved.reply(sessionview.Committed, freshWire.intent.Frontier.Sequence+1, "input_received")); err != nil {
+			return err
+		}
+		return w.closed()
+	}
+	fresh := f.post(t, currentScope, freshFrontier, directHTTPMessage(freshID, freshWire.intent.Text, false), nil, nil)
+	if fresh.Code != http.StatusAccepted || !strings.Contains(fresh.Body.String(), freshID) ||
+		f.pins.Load() != pins+1 || f.connects.Load() != connections+1 {
+		t.Fatalf("fresh successor Send = %d %s, pins %d→%d, connections %d→%d",
+			fresh.Code, fresh.Body, pins, f.pins.Load(), connections, f.connects.Load())
+	}
+	awaitInitialInputPeer(t, f.done)
 }
 
 func TestSnajpagentProtectedSelectedDirectHTTPRecovery(t *testing.T) {

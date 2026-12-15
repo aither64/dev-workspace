@@ -4,6 +4,7 @@ package web
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -16,6 +17,77 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 )
+
+func TestSnajpagentManagedResumeCommandAdmitsRetainedReceipt(t *testing.T) {
+	app := "/nix/store/" + strings.Repeat("a", 32) + "-fixture"
+	f, _ := newRetainedForkArchiveFixture(t, app)
+	record, _, _ := writeTerminalSnajpagentArchiveFixture(t, f, true)
+	digest, err := snajpagentArchiveDigest(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.lock(t)
+	scope := f.audience.receipt
+	operation := planDigest("confirmed revive")
+	// Match the CLI boundary: Ruby has saved the archive-bound runtime
+	// intent and hands Go the locks plus its configured admission checks.
+	progress, err := json.Marshal(map[string]any{
+		"schema": 7, "workspace": scope.Workspace, "slug": scope.Slug,
+		"operation_id": operation, "phase": "runtime_starting", "lifecycle": "archived",
+		"retained_thread_id": nil, "archive_operation_id": record.OperationID,
+		"snajpagent_archive_sha256": digest, "snajpagent_tracking_local": true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	locks := filepath.Join(scope.Workspace, "worktrees", ".locks")
+	if err := os.MkdirAll(locks, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(locks, scope.Slug+".revive.json"), progress, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	config := f.server.config
+	config.SnajpagentNew = &SnajpagentNewServices{
+		HostStateRoot: f.services.hostRoot, HostHelper: filepath.Join(app, "bin", "workspace-snajpagent-host"),
+		ManagedSessionV1: true,
+		CheckAuthority:   func(ctx context.Context) error { return ctx.Err() },
+		CheckHistoryPair: func(ctx context.Context) error { return ctx.Err() },
+	}
+	path := f.server.creationPath(scope.Slug)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, present := range []bool{false, true} {
+		if !present {
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+		} else if err := os.WriteFile(path, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		checks := 0
+		_, err := ResumeSnajpagentArchivedLead(t.Context(), SnajpagentManagedResumeOptions{
+			Config: config, Slug: scope.Slug, ArchiveOperationID: record.OperationID, OperationID: operation,
+			Transition: f.access.locks.transition, Creation: f.access.locks.creation, Runtime: f.access.locks.runtime,
+			Check: func(context.Context) error {
+				checks++
+				if checks == 2 {
+					return sessionlaunch.ErrHeld // Withdraw just after validating the receipt and removal epoch.
+				}
+				return nil
+			},
+		})
+		wantChecks := 1
+		if present {
+			wantChecks = 2
+		}
+		if !errors.Is(err, sessionlaunch.ErrHeld) || checks != wantChecks {
+			t.Fatalf("receipt present=%v: got %d checks and %v, want %d checks and a held command", present, checks, err, wantChecks)
+		}
+	}
+}
 
 func TestSnajpagentManagedResumeCutBindsPreparedCoverage(t *testing.T) {
 	initial := strings.Repeat("1", 32)
