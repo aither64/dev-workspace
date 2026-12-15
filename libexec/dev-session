@@ -10677,12 +10677,13 @@ module DevSession
       if operation_id && !operation_id.match?(/\A[0-9a-f]{64}\z/)
         raise Error, 'invalid session revive operation identity'
       end
-      validate_archive_committed!(slug)
+      managed_revive = snajpagent_revive_selected?(slug)
+      validate_archive_committed!(slug, passive_snajpagent: managed_revive)
       raise Error, "active tracking already exists: #{work_dir(slug)}" if path_exists?(work_dir(slug))
       if path_exists?(worktrees_dir(slug))
         raise Error, "worktree group already exists: #{worktrees_dir(slug)}"
       end
-      if (snajpagent_revive_selected?(slug) || !pi_lifecycle_selected?(slug)) && @tmux.session(slug)
+      if (managed_revive || !pi_lifecycle_selected?(slug)) && @tmux.session(slug)
         raise Error, "live tmux session already exists: #{slug}"
       end
       raise Error, "session authority still exists: #{slug}" if @selected_authority
@@ -13147,7 +13148,7 @@ module DevSession
       end
     end
 
-    def validate_archive_committed!(slug)
+    def validate_archive_committed!(slug, passive_snajpagent: false)
       root = ensure_archive_root!
       directory = archive_dir(slug)
       raise Error, "archive directory is a symlink: #{directory}" if File.symlink?(directory)
@@ -13166,7 +13167,7 @@ module DevSession
       end
       validate_terminal_lifecycle_file!(state)
       return validate_sensitive_transition!(slug, direction: 'archive') if sensitive_session?(slug)
-      return if locally_archived_tracking?(slug)
+      return if locally_archived_tracking?(slug, passive_snajpagent:)
 
       relative_paths = [File.join('work', slug), File.join('archive', slug)]
       status = git_capture([

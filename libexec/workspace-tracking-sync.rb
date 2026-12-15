@@ -105,11 +105,12 @@ module DevSession
       end
     end
 
-    def locally_archived_tracking?(slug)
+    def locally_archived_tracking?(slug, passive_snajpagent: false)
       receipt = tracking_sync_receipt(slug)
       return false unless receipt && receipt['direction'] == 'archive'
 
-      manifest = load_portal_manifest(File.join(archive_dir(slug), PORTAL_MANIFEST), required: true, expected_slug: slug)
+      manifest = load_portal_manifest(File.join(archive_dir(slug), PORTAL_MANIFEST), required: true, expected_slug: slug,
+                                      passive_snajpagent:)
       return false if manifest['archive_operation_id'] && manifest['archive_operation_id'] != receipt['operation_id']
 
       return true if tracking_tree_matches?(archive_dir(slug), receipt.fetch('target_sha256'))

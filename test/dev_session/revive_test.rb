@@ -55,15 +55,9 @@ class DevSessionTest < Minitest::Test
                           })
       runner.ensure_tracking_files(slug)
       commit_terminal_tracking_only(workspace, slug, lifecycle: 'active')
-      set_lifecycle(workspace, slug, 'archived')
-      archived = File.join(workspace, 'archive', slug)
-      FileUtils.mkdir_p(File.dirname(archived))
-      File.rename(File.join(workspace, 'work', slug), archived)
-      Dir.rmdir(File.join(workspace, 'worktrees', slug))
       manifest = {
         'schema' => 8, 'slug' => slug, 'backend' => {'kind' => 'snajpagent', 'contract' => 1, 'session_incarnation' => 'd' * 64},
-        'repositories' => [], 'creation' => {'state' => 'ready', 'goal_sha256' => 'e' * 64, 'initial_goal_sent' => true},
-        'archive_operation_id' => archive_operation, 'finalized_at' => '2026-06-06T00:00:00Z'
+        'repositories' => [], 'creation' => {'state' => 'ready', 'goal_sha256' => 'e' * 64, 'initial_goal_sent' => true}
       }
       if fork
         manifest['creation'] = {'state' => 'ready'}
@@ -71,8 +65,28 @@ class DevSessionTest < Minitest::Test
       elsif cold_only
         manifest['creation']['goal_sha256'] = Digest::SHA256.hexdigest('')
       end
-      File.write(File.join(archived, 'portal.yml'), YAML.dump(manifest))
-      commit_archive_move(workspace, slug)
+      runner.send(:write_portal_manifest, slug, manifest, snajpagent_new: true)
+      runner.instance_variable_set(:@explicit_archive_operation_id, archive_operation)
+      runner.send(:finalize_portal_manifest, slug, nil, finalized_at: '2026-06-06T00:00:00Z')
+      runner.remove_instance_variable(:@explicit_archive_operation_id)
+      set_lifecycle(workspace, slug, 'archived')
+      archived = File.join(workspace, 'archive', slug)
+      FileUtils.mkdir_p(File.dirname(archived))
+      File.rename(File.join(workspace, 'work', slug), archived)
+      Dir.rmdir(File.join(workspace, 'worktrees', slug))
+      archive_portal = File.join(archived, 'portal.yml')
+      archive_bytes = File.binread(archive_portal)
+      if fork
+        runner.save_tracking_transition!(slug, {
+          'schema' => 6, 'operation_id' => archive_operation, 'mode' => 'archived',
+          'target_tracking_sha256' => runner.send(:tracking_tree_sha256, archived)
+        }, direction: 'archive')
+        assert_equal(%w[archive pending], runner.tracking_sync_receipt(slug).values_at('direction', 'state'))
+        error = assert_raises(DevSession::Error) { runner.send(:locally_archived_tracking?, slug) }
+        assert_equal("unsupported portal manifest: #{archive_portal}", error.message)
+      else
+        commit_archive_move(workspace, slug)
+      end
 
       binding_dir = WorkspaceSessionBackends.binding_directory(state, workspace)
       FileUtils.mkdir_p(binding_dir, mode: 0700)
@@ -121,7 +135,7 @@ class DevSessionTest < Minitest::Test
         runner.with_communication_invocation(invocation) do
           revive = -> { runner.revive(slug, as_is: true, operation_id: revive_operation) }
           assert_raises(DevSession::Error, &revive)
-          assert_equal(manifest, YAML.safe_load_file(File.join(archived, 'portal.yml')))
+          assert_equal(archive_bytes, File.binread(archive_portal))
           refute(File.exist?(journal_path))
           refute(File.exist?(calls))
           File.unlink(roster)
@@ -129,10 +143,21 @@ class DevSessionTest < Minitest::Test
             held = assert_raises(DevSession::CommandError, &revive)
             assert_equal(8, held.status.exitstatus, held.message)
             assert_equal(['revive-preflight'], File.readlines(calls, chomp: true))
-            assert_equal(manifest, YAML.safe_load_file(File.join(archived, 'portal.yml')))
+            assert_equal(archive_bytes, File.binread(archive_portal))
             refute(File.exist?(journal_path))
             refute(File.exist?(File.join(workspace, 'work', slug)))
             next
+          end
+
+          expected_calls = %w[revive-preflight revive-preflight revive-continue revive-continue]
+          if fork
+            File.binwrite(archive_portal, archive_bytes + "# changed after local archive\n")
+            changed = assert_raises(DevSession::Error, &revive)
+            assert_equal("locally archived tracking changed: #{slug}", changed.message)
+            refute(File.exist?(journal_path))
+            refute(File.exist?(File.join(workspace, 'work', slug)))
+            File.binwrite(archive_portal, archive_bytes)
+            expected_calls.unshift('revive-preflight')
           end
 
           interruption = assert_raises(DevSession::CommandError, &revive)
@@ -140,12 +165,19 @@ class DevSessionTest < Minitest::Test
           journal = JSON.parse(File.read(journal_path))
           assert_equal([revive_operation, 'runtime_starting', sealed_archive], journal.values_at('operation_id', 'phase', 'snajpagent_archive_sha256'))
           revived = YAML.safe_load_file(File.join(workspace, 'work', slug, 'portal.yml'))
-          assert_equal(manifest.reject { |key| %w[archive_operation_id finalized_at].include?(key) }, revived)
+          assert_equal(manifest, revived)
 
           assert_raises(DevSession::Error) { runner.revive(slug, as_is: true, operation_id: '9' * 64) }
-          revive.call
+          err = StringIO.new
+          cli = DevSession::CLI.new(['revive', slug, '--as-is'], out: StringIO.new, err:)
+          cli.define_singleton_method(:runner) { runner }
+          assert_equal(0, cli.run, err.string)
           refute(File.exist?(journal_path))
-          assert_equal(%w[revive-preflight revive-preflight revive-continue revive-continue], File.readlines(calls, chomp: true))
+          if fork
+            assert_equal([revive_operation, 'revive', 'pending'],
+                         runner.tracking_sync_receipt(slug).values_at('operation_id', 'direction', 'state'))
+          end
+          assert_equal(expected_calls, File.readlines(calls, chomp: true))
         end
       end
     end
