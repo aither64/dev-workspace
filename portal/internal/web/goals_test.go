@@ -100,6 +100,42 @@ func TestScopedGoalPendingPreferenceAllowsReadsAndSafetyOnly(t *testing.T) {
 	}
 }
 
+func TestGoalControlsSurviveExecutionHold(t *testing.T) {
+	f := newPlanDeliveryFixture(t)
+	f.s.config.RecoverSessions = true
+	goal := &codex.Goal{ThreadID: "thread-1", Objective: "Continue work", Status: codex.GoalBlocked, CreatedAt: 1, UpdatedAt: 1}
+	native := &goalControllerFixture{planDeliveryClient: f.client, goal: goal}
+	f.s.config.Codex = native
+	ctx := context.Background()
+	store := f.s.recoveryStore()
+	if err := store.Update(ctx, "example", func(r *session.Recovery) error {
+		r.ActiveThreads = []string{}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	page := retryRequest(f.s, ctx, "GET", "/example/", "")
+	for _, attr := range []string{`data-execution-held="true"`, `data-goal-write="true"`, `id="goal-set"`} {
+		if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), attr) {
+			t.Fatalf("held lead page (%d) missing %s", page.Code, attr)
+		}
+	}
+	body, _ := json.Marshal(map[string]any{"action": "resume", "expectedGoal": goal})
+	resume := func() *httptest.ResponseRecorder {
+		return retryRequest(f.s, ctx, "POST", "/api/sessions/example/goal", string(body))
+	}
+	if w := resume(); w.Code != http.StatusForbidden || len(native.writes) != 0 {
+		t.Fatal("held goal must reject Resume", w.Code, w.Body.String(), native.writes)
+	}
+	if err := store.Set(ctx, "example", "thread-1", f.socket, true, true); err != nil {
+		t.Fatal(err)
+	}
+	if w := resume(); w.Code != http.StatusOK || len(native.writes) != 1 || goal.Status != codex.GoalActive {
+		t.Fatal("explicit Resume after recovery", w.Code, w.Body.String(), native.writes)
+	}
+}
+
 func TestScopedGoalHTTPUsesSelectedLeadAndTrustedOrigin(t *testing.T) {
 	f := newPlanDeliveryFixture(t)
 	native := &goalControllerFixture{planDeliveryClient: f.client, goal: &codex.Goal{ThreadID: "thread-1", Objective: "Original", Status: codex.GoalActive, CreatedAt: 1, UpdatedAt: 1}}

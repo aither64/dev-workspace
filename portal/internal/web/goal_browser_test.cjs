@@ -318,7 +318,7 @@ test("automatic policy retires stale reads", async () => {
   assert.equal(f.toggle.disabled, true); assert.equal(f.status.textContent, ""); assert.equal(requests, 1);
 });
 
-test("held idle policy Retry uses the setting-only callback and preserves native goal hold", async () => {
+test("held policy Retry preserves the hold and goal controls follow recovery on the same page", async () => {
   const {mountGoalPolicyView, mountGoalView} = await viewModule, policy = policyFixture(), native = fixture();
   native.get("strip").dataset = {goalWrite: "true"};
   const document = {getElementById: id => policy.document.getElementById(id) || native.document.getElementById(id)};
@@ -334,7 +334,7 @@ test("held idle policy Retry uses the setting-only callback and preserves native
     const begin = app.indexOf(mount), end = app.indexOf("});", begin) + 3;
     assert(begin > 0 && end > begin); vm.runInNewContext(app.slice(begin, end), context);
   }
-  context.goalView.apply({snapshot: {threadId: "thread-1", goal: goal({status: "paused"})}}, {idle: true});
+  context.goalView.apply({snapshot: {threadId: "thread-1", goal: goal({status: "blocked"})}}, {idle: true});
   context.goalPolicyView.setIdle(true); await context.goalPolicyView.refresh();
   assert.equal(policy.retry.disabled, false); assert.equal(policy.toggle.disabled, true);
   assert.equal(native.get("edit").disabled, true); assert.equal(native.get("resume").disabled, true);
@@ -342,6 +342,14 @@ test("held idle policy Retry uses the setting-only callback and preserves native
   assert.deepEqual(writes, [{enabled: false, expectedEnabled: false, expectedPending: true}]);
   assert.equal(context.executionHeld, true, "applying policy must not release execution recovery");
   assert.equal(native.get("resume").disabled, true);
+  native.get("strip").click();
+  const actions = () => ["edit", "pause", "resume", "clear", "close"].filter(id => !native.get(id).hidden);
+  assert.deepEqual(actions(), ["close"]);
+  context.executionHeld = false; context.goalView.refreshAccess();
+  assert.deepEqual(actions(), ["edit", "resume", "clear", "close"]);
+  assert.equal(native.get("resume").disabled, false);
+  context.executionHeld = true; context.goalView.refreshAccess();
+  assert.deepEqual(actions(), ["close"]);
   context.body.dataset.archived = "true"; context.goalPolicyView.setIdle(true);
   assert.equal(policy.toggle.disabled, true);
 });

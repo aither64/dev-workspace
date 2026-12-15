@@ -1685,7 +1685,9 @@ func (s *Server) sessionPage(w http.ResponseWriter, r *http.Request, slug string
 	if pageBackend == agentbackend.Codex {
 		data.ProviderOverviewJSON = s.providerOverviewJSON(r.Context(), summary.Slug, summary.ObservationIdentity)
 		if data.SelectedMember == "" && data.SelectedThreadID != "" && !summary.Archived {
-			goals := s.codexGoalOperations(summary.Slug, summary.Codex.ThreadID, data.SelectedThreadID, summary.Interactive && !summary.ExecutionHeld, summary.Interactive)
+			// Render backend support once. The browser tracks interactivity and
+			// execution holds across recovery, and each write checks both again.
+			goals := s.codexGoalOperations(summary.Slug, summary.Codex.ThreadID, data.SelectedThreadID, true, false)
 			data.GoalReadSupported, data.GoalWriteSupported = goals.GoalRead != nil, goals.GoalWrite != nil
 			_, data.GoalPolicySupported = s.config.Codex.(interface {
 				ReconcileCurrentLeadGoalPolicy(context.Context, codexproviders.ResolvedBinding, string, codex.ThreadPolicy) error
