@@ -3,7 +3,6 @@
 package web
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -105,18 +104,16 @@ func (inv *retainedInventory) inspectCommunication() error {
 	return inv.verifyArchivedCommunication(cuts)
 }
 
-func (inv *retainedInventory) verifyArchivedCommunication(cuts map[agentbackend.ConversationRef]communication.SnajpagentLifecycle) (result error) {
+func (inv *retainedInventory) verifyArchivedCommunication(cuts map[agentbackend.ConversationRef]communication.SnajpagentLifecycle) error {
 	if len(inv.drains) == 0 && len(inv.retired) == 0 {
 		return inv.ctx.Err()
 	}
-	gate := func(_ context.Context, run func() error) error { return run() }
-	store, err := inputdelivery.OpenProvisionedManaged(inv.ctx, inv.UserStateRoot, inputdelivery.ManagedProvisionScope{
+	store := inv.delivery
+	if !store.MatchesManagedScope(inv.UserStateRoot, inputdelivery.ManagedProvisionScope{
 		WorkspaceName: inv.WorkspaceName, Workspace: inv.Workspace, StoreVersion: 2,
-	}, gate)
-	if err != nil {
-		return err
+	}) {
+		return retainedInventoryUnsafe
 	}
-	defer func() { result = errors.Join(result, store.Close(context.WithoutCancel(inv.ctx))) }()
 	for _, records := range []map[string]SnajpagentArchiveSample{inv.drains, inv.retired} {
 		for id, sample := range records {
 			ref := archiveCommunicationRef(sample)

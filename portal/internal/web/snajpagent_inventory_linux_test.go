@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,9 +13,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/primaryselection"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlifecycle"
@@ -416,6 +419,79 @@ func TestSnajpagentInventoryManagedProvisionPresenceHoldsWithoutOpeningState(t *
 	}
 	if _, err := os.Stat(inputdelivery.ManagedPath(scope.UserStateRoot, scope.Workspace)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("presence inventory opened or created managed state: %v", err)
+	}
+}
+
+func TestSnajpagentInventorySealsDormantManagedDelivery(t *testing.T) {
+	s, _, _, _ := snajpagentCompositionFixture(t)
+	scope := inventoryFixtureScope(s)
+	scope.ManagedSessionV1 = true
+	scope.HostStateRoot = t.TempDir()
+	if err := provisionSnajpagentArchiveFixture(t.Context(), s, 2); err != nil {
+		t.Fatal(err)
+	}
+	_, release, err := s.acquireTransitionContext(t.Context(), unix.LOCK_EX)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+
+	database := inputdelivery.ManagedPath(scope.UserStateRoot, scope.Workspace)
+	original, err := os.ReadFile(database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireDormant := func(t *testing.T) {
+		t.Helper()
+		for _, suffix := range []string{"-wal", "-shm"} {
+			if _, err := os.Lstat(database + suffix); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("unexpected SQLite companion %s: %v", suffix, err)
+			}
+		}
+	}
+	for _, invalidCut := range []bool{false, true} {
+		t.Run(fmt.Sprintf("invalid_cut=%t", invalidCut), func(t *testing.T) {
+			requireDormant(t)
+			inv := retainedInventory{ctx: t.Context(), SnajpagentInventoryScope: scope,
+				seal: map[string]inventoryStamp{}, facts: map[string]*retainedSession{}, phases: map[string]bool{},
+				drains: map[string]SnajpagentArchiveSample{}, retired: map[string]SnajpagentArchiveSample{}}
+			// Start at the delivery proof with two archives and two completed
+			// removals. Host observations themselves are tested separately.
+			for i, slug := range []string{"covered-parent", "cold-attachment", "live-sibling", "resumed-fork"} {
+				if err := os.MkdirAll(filepath.Join(scope.HostStateRoot, "instances", slug), 0700); err != nil {
+					t.Fatal(err)
+				}
+				sample := SnajpagentArchiveSample{
+					Target: sessionlifecycle.StopTarget{
+						Session: agentbackend.SessionRef{Workspace: scope.Workspace, Slug: "2026-12-15-" + slug,
+							Incarnation: fmt.Sprintf("%064x", i+1)},
+						BindingRevision: 3,
+					},
+					LeadIncarnation: fmt.Sprintf("%064x", i+10),
+					Owner:           ownerlaunch.Owner{SessionID: fmt.Sprintf("%032x", i+100)},
+					Journal:         ownerlaunch.StoppedJournalSnapshot{JournalSnapshot: ownerlaunch.JournalSnapshot{Sequence: 10}},
+				}
+				if invalidCut && slug == "resumed-fork" {
+					sample.CommunicationSHA256 = planDigest("foreign communication cut")
+				}
+				if i < 2 {
+					inv.drains[slug] = sample
+				} else {
+					inv.retired[slug] = sample
+				}
+			}
+			err := inv.inspectSealed()
+			if invalidCut && !errors.Is(err, retainedInventoryUnsafe) || !invalidCut && err != nil {
+				t.Fatalf("seal with invalid cut=%t: %v", invalidCut, err)
+			}
+			if _, sealed := inv.seal[filepath.Dir(database)]; !sealed {
+				t.Fatal("delivery directory was not sealed")
+			}
+			requireDormant(t)
+			if after, err := os.ReadFile(database); err != nil || !bytes.Equal(after, original) {
+				t.Fatalf("inventory changed the provisioned delivery database: %v", err)
+			}
+		})
 	}
 }
 

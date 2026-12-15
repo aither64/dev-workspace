@@ -55,15 +55,16 @@ var retainedInventoryUnsafe = errors.New("retained inventory is unverified")
 type retainedInventory struct {
 	ctx context.Context
 	SnajpagentInventoryScope
-	seal    map[string]inventoryStamp
-	entries int
-	facts   map[string]*retainedSession
-	phases  map[string]bool
-	drains  map[string]SnajpagentArchiveSample
-	retired map[string]SnajpagentArchiveSample
-	rosters map[string]teamruntime.SnajpagentRoster
-	cohorts map[string]retainedTeamDrain
-	issuers map[string]archiveTeamContinuity
+	delivery *inputdelivery.ManagedStore
+	seal     map[string]inventoryStamp
+	entries  int
+	facts    map[string]*retainedSession
+	phases   map[string]bool
+	drains   map[string]SnajpagentArchiveSample
+	retired  map[string]SnajpagentArchiveSample
+	rosters  map[string]teamruntime.SnajpagentRoster
+	cohorts  map[string]retainedTeamDrain
+	issuers  map[string]archiveTeamContinuity
 }
 
 type retainedTeamDrain struct {
@@ -123,7 +124,7 @@ func ReadSnajpagentInventory(ctx context.Context, scope SnajpagentInventoryScope
 	if inv.drains != nil || scope.IncludeRetired {
 		inv.retired = make(map[string]SnajpagentArchiveSample)
 	}
-	if inv.inspect() != nil || !inv.unchanged() || admit(ctx) != nil || ctx.Err() != nil {
+	if inv.inspectSealed() != nil || admit(ctx) != nil || ctx.Err() != nil {
 		return unknown
 	}
 	phases := make([]string, 0, len(inv.phases))
@@ -259,26 +260,14 @@ func (inv *retainedInventory) namespace(name string) string {
 }
 
 func (inv *retainedInventory) inspectManagedDelivery() error {
-	if inv.drains != nil || inv.IncludeRetired {
-		gate := func(_ context.Context, run func() error) error { return run() }
-		store, err := inputdelivery.OpenProvisionedManaged(inv.ctx, inv.UserStateRoot, inputdelivery.ManagedProvisionScope{
-			WorkspaceName: inv.WorkspaceName, Workspace: inv.Workspace, StoreVersion: inputdelivery.ManagedStoreVersion(inv.ManagedSessionV1),
-		}, gate)
-		if err != nil {
-			return err
-		}
-		var pending bool
-		var probeErr error
+	if inv.delivery != nil {
 		if inv.ManagedSessionV1 {
-			pending, probeErr = store.SelectionPending(inv.ctx)
+			pending, err := inv.delivery.SelectionPending(inv.ctx)
+			if err != nil || pending {
+				return retainedInventoryUnsafe
+			}
 		}
-		if closeErr := store.Close(context.WithoutCancel(inv.ctx)); closeErr != nil || probeErr != nil || pending {
-			return retainedInventoryUnsafe
-		}
-		if err := inv.required(inputdelivery.ManagedProvisionPath(inv.UserStateRoot, inv.Workspace), true, 4096); err != nil {
-			return err
-		}
-		return nil
+		return inv.required(inputdelivery.ManagedProvisionPath(inv.UserStateRoot, inv.Workspace), true, 4096)
 	}
 	// Provisioning survives loss of the database namespace and is itself a
 	// sufficient transition hold. Inventory needs only its fixed path; it never
@@ -619,6 +608,29 @@ func (inv *retainedInventory) inspectTracking() error {
 			return retainedInventoryUnsafe
 		}
 		inv.fact(slug).marker = true
+	}
+	return nil
+}
+
+func (inv *retainedInventory) inspectSealed() (result error) {
+	if inv.drains != nil || inv.IncludeRetired {
+		gate := func(_ context.Context, run func() error) error { return run() }
+		store, err := inputdelivery.OpenProvisionedManaged(inv.ctx, inv.UserStateRoot, inputdelivery.ManagedProvisionScope{
+			WorkspaceName: inv.WorkspaceName, Workspace: inv.Workspace, StoreVersion: inputdelivery.ManagedStoreVersion(inv.ManagedSessionV1),
+		}, gate)
+		if err != nil {
+			return err
+		}
+		// SQLite can create or remove WAL companions while opening or closing
+		// the store. Retain the same connection through the directory seal.
+		inv.delivery = store
+		defer func() { result = errors.Join(result, store.Close(context.WithoutCancel(inv.ctx))) }()
+	}
+	if err := inv.inspect(); err != nil {
+		return err
+	}
+	if !inv.unchanged() {
+		return retainedInventoryUnsafe
 	}
 	return nil
 }
