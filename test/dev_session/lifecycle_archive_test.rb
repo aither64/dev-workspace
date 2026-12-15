@@ -16,7 +16,15 @@ class DevSessionTest < Minitest::Test
     assert_snajpagent_archive_recovers_exact_sidecar(resumed: true, fork: true)
   end
 
-  def assert_snajpagent_archive_recovers_exact_sidecar(resumed:, fork: false)
+  def test_snajpagent_cohort_archive_recovers_the_exact_sidecar_without_codex
+    assert_snajpagent_archive_recovers_exact_sidecar(resumed: false, cohort: true)
+  end
+
+  def test_snajpagent_cohort_reseal_keeps_the_completed_resume_on_exact_retry
+    assert_snajpagent_archive_recovers_exact_sidecar(resumed: true, cohort: true)
+  end
+
+  def assert_snajpagent_archive_recovers_exact_sidecar(resumed:, fork: false, cohort: false)
     with_workspace do |workspace|
       slug, operation = '2026-06-06-managed-archive', 'a' * 64
       state = File.join(workspace, '.xdg-state', 'dev-workspaces')
@@ -46,7 +54,17 @@ class DevSessionTest < Minitest::Test
         'session_incarnation' => 'b' * 64, 'creation_receipt_id' => 'd' * 64, 'revision' => 3, 'state' => 'ready',
         'conversations' => [{'address' => 'lead', 'incarnation' => 'e' * 64, 'native_id' => '1' * 32, 'state' => 'ready'}]
       }
-      File.write(File.join(binding_dir, slug + '.json'), JSON.generate(binding), perm: 0600)
+      binding_path = File.join(binding_dir, slug + '.json')
+      roster = runner.send(:direct_team_state_path, slug)
+      if cohort
+        binding['revision'] = 5
+        binding['conversations'] << {'address' => 'implementer0', 'incarnation' => '3' * 64, 'native_id' => '2' * 32, 'state' => 'ready'}
+        FileUtils.mkdir_p(File.dirname(roster), mode: 0700)
+        # The installed helper owns the roster proof. The Ruby writer only
+        # uses presence when choosing the managed lifecycle route.
+        File.write(roster, JSON.generate('schema' => 6, 'revision' => 2), perm: 0600)
+      end
+      File.write(binding_path, JSON.generate(binding), perm: 0600)
       %i[require_codex_session_backend! require_archive_check! quiesce_explicit_archive! quiesce_and_require_idle!
          ensure_archive_conversations_ready! expire_communication! retire_session_runtime!].each do |method|
         runner.define_singleton_method(method) { |*, **| raise "selected ordinary backend action #{method}" }
@@ -70,6 +88,11 @@ class DevSessionTest < Minitest::Test
       sample.merge!('initial_seq' => 2, 'initial_request_id' => '9' * 32) if fork
       record = {'schema' => resumed ? 5 : 2, 'phase' => 'sampled', 'operation_id' => operation,
                 'sample' => sample, 'prepare' => {'Generation' => 0}}
+      if cohort
+        record['schema'] = 4 unless resumed
+        sample['journal'] = {}
+        record['cohort'] = {'members' => [{'sampled' => {}}]}
+      end
       if resumed
         sample['journal'] = {}
         sample['owner'] = {'InstanceID' => '1' * 32}
@@ -80,6 +103,11 @@ class DevSessionTest < Minitest::Test
           'phase' => 'lead-proved', 'host' => {}, 'running' => {}, 'supervisor' => sample.dig('worker', 'host'),
           'worker' => sample.dig('worker', 'worker'), 'owner' => sample.fetch('owner')
         }
+        if cohort
+          record['completed_resume']['phase'] = 'ready'
+          record['completed_resume']['request']['cohort'] = {'members' => [{}]}
+          record['completed_resume']['members'] = [{'worker' => {}, 'ready' => {}}]
+        end
       end
       File.write(helper, <<~RUBY, perm: 0700)
         #!#{RbConfig.ruby}
@@ -137,6 +165,29 @@ class DevSessionTest < Minitest::Test
         invocation = DevSession::CommunicationInvocation.new(file:, path: transition_path, package:, profile:)
         runner.with_communication_invocation(invocation) do
           archive = -> { runner.archive(slug, as_is: true, explicit: true, operation_id: operation) }
+          if cohort && !resumed
+            incomplete = Marshal.load(Marshal.dump(binding))
+            incomplete['revision'] = 4
+            incomplete['conversations'].last['state'] = 'creating'
+            wrong_revision = binding.merge('revision' => 6)
+            [incomplete, wrong_revision].each do |candidate|
+              File.write(binding_path, JSON.generate(candidate))
+              error = assert_raises(DevSession::Error, &archive)
+              assert_equal('invalid managed snajpagent archive evidence', error.message)
+            end
+            File.write(binding_path, JSON.generate(binding))
+
+            authority_file = runner.send(:authority_file, slug)
+            FileUtils.mkdir_p(File.dirname(authority_file), mode: 0700)
+            File.write(authority_file, '{}', perm: 0600)
+            error = assert_raises(DevSession::Error, &archive)
+            assert_equal('invalid managed snajpagent archive evidence', error.message)
+            File.unlink(authority_file)
+
+            refute(File.exist?(calls))
+            refute(File.exist?(journal_path))
+            refute(File.exist?(sidecar_path))
+          end
           interruption = assert_raises(DevSession::CommandError, &archive)
           assert_equal(9, interruption.status.exitstatus, interruption.message)
           assert_equal('sampled', JSON.parse(File.read(journal_path)).dig('snajpagent', 'phase'))
@@ -147,7 +198,12 @@ class DevSessionTest < Minitest::Test
           assert_equal('fixture interrupted after terminal archive publication', assert_raises(DevSession::Error, &archive).message)
           refute(File.exist?(journal_path))
           assert(File.exist?(sidecar_path))
-          archive.call
+          input = StringIO.new("yes\n")
+          input.define_singleton_method(:tty?) { true }
+          err = StringIO.new
+          cli = DevSession::CLI.new(['archive', slug, '--as-is'], input:, out: StringIO.new, err:)
+          cli.define_singleton_method(:runner) { runner }
+          assert_equal(0, cli.run, err.string)
           refute(File.exist?(journal_path))
           refute(File.exist?(sidecar_path))
           result = YAML.safe_load_file(File.join(workspace, 'archive', slug, 'portal.yml'))

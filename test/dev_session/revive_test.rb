@@ -39,7 +39,11 @@ class DevSessionTest < Minitest::Test
     assert_snajpagent_revive_tracking(cold_only: true)
   end
 
-  def assert_snajpagent_revive_tracking(fork: false, cold_only: false)
+  def test_snajpagent_cohort_revive_keeps_the_original_operation_after_lost_reply
+    assert_snajpagent_revive_tracking(cohort: true)
+  end
+
+  def assert_snajpagent_revive_tracking(fork: false, cold_only: false, cohort: false)
     with_workspace do |workspace|
       slug = '2026-06-06-managed-revive'
       archive_operation = 'a' * 64
@@ -76,7 +80,8 @@ class DevSessionTest < Minitest::Test
       Dir.rmdir(File.join(workspace, 'worktrees', slug))
       archive_portal = File.join(archived, 'portal.yml')
       archive_bytes = File.binread(archive_portal)
-      if fork
+      local_archive = fork || cohort
+      if local_archive
         runner.save_tracking_transition!(slug, {
           'schema' => 6, 'operation_id' => archive_operation, 'mode' => 'archived',
           'target_tracking_sha256' => runner.send(:tracking_tree_sha256, archived)
@@ -95,15 +100,20 @@ class DevSessionTest < Minitest::Test
         'session_incarnation' => 'd' * 64, 'creation_receipt_id' => 'f' * 64, 'revision' => 3, 'state' => 'ready',
         'conversations' => [{'address' => 'lead', 'incarnation' => 'a' * 64, 'native_id' => '1' * 32, 'state' => 'ready'}]
       }
+      if cohort
+        binding['revision'] = 5
+        binding['conversations'] << {'address' => 'implementer0', 'incarnation' => '9' * 64, 'native_id' => '2' * 32, 'state' => 'ready'}
+      end
       File.write(File.join(binding_dir, slug + '.json'), JSON.generate(binding), perm: 0600)
       roster = runner.send(:direct_team_state_path, slug)
       FileUtils.mkdir_p(File.dirname(roster), mode: 0700)
-      File.write(roster, '{}', perm: 0600)
+      File.write(roster, '{}', perm: 0600) unless cohort
       recovery = File.join(state, 'archived-worktrees', File.basename(File.dirname(roster)), slug, archive_operation)
       FileUtils.mkdir_p(recovery, mode: 0700)
       File.write(File.join(recovery, 'inventory.json'), JSON.generate('schema' => 3, 'worktrees' => []), perm: 0600)
       journal_path = runner.send(:lifecycle_journal_file, slug, 'revive')
       calls = File.join(workspace, 'helper-calls')
+      preflight_hold = File.join(workspace, 'hold-preflight')
       helper = File.join(package, 'bin', 'workspace-portal')
       FileUtils.mkdir_p(File.dirname(helper))
       File.write(helper, <<~RUBY, perm: 0700)
@@ -116,7 +126,7 @@ class DevSessionTest < Minitest::Test
         %w[transition creation runtime].each { |name| IO.for_fd(Integer(flags.fetch('--' + name + '-fd')), autoclose: false).stat }
         File.open(#{calls.inspect}, 'a') { |file| file.puts(action) }
         if action == 'revive-preflight'
-          exit 8 if #{cold_only}
+          exit 8 if #{cold_only} || File.exist?(#{preflight_hold.inspect})
           puts JSON.generate('schema' => 1, 'archive_sha256' => #{sealed_archive.inspect})
         elsif action == 'revive-continue'
           journal = JSON.parse(File.read(#{journal_path.inspect}))
@@ -138,7 +148,30 @@ class DevSessionTest < Minitest::Test
           assert_equal(archive_bytes, File.binread(archive_portal))
           refute(File.exist?(journal_path))
           refute(File.exist?(calls))
-          File.unlink(roster)
+          expected_calls = %w[revive-preflight revive-preflight revive-continue revive-continue]
+          if cohort
+            File.write(roster, JSON.generate('schema' => 6, 'revision' => 2), perm: 0600)
+            assert_equal({lifecycle: 'archived', pending: false}, runner.revive_confirmation(slug))
+            receipt = runner.tracking_sync_receipt(slug)
+            File.write(preflight_hold, '')
+            held = assert_raises(DevSession::CommandError, &revive)
+            assert_equal(8, held.status.exitstatus, held.message)
+            assert_equal(receipt, runner.tracking_sync_receipt(slug))
+            assert_equal(archive_bytes, File.binread(archive_portal))
+            refute(File.exist?(journal_path))
+            refute(File.exist?(File.join(workspace, 'work', slug)))
+            File.unlink(preflight_hold)
+            expected_calls.unshift('revive-preflight')
+
+            runner.send(:write_tracking_sync!, slug, receipt.merge('operation_id' => '9' * 64))
+            changed_receipt = assert_raises(DevSession::Error, &revive)
+            assert_equal('archive move must be committed before stopping the session', changed_receipt.message)
+            refute(File.exist?(journal_path))
+            runner.send(:write_tracking_sync!, slug, receipt)
+            expected_calls.unshift('revive-preflight')
+          else
+            File.unlink(roster)
+          end
           if cold_only
             held = assert_raises(DevSession::CommandError, &revive)
             assert_equal(8, held.status.exitstatus, held.message)
@@ -149,8 +182,7 @@ class DevSessionTest < Minitest::Test
             next
           end
 
-          expected_calls = %w[revive-preflight revive-preflight revive-continue revive-continue]
-          if fork
+          if local_archive
             File.binwrite(archive_portal, archive_bytes + "# changed after local archive\n")
             changed = assert_raises(DevSession::Error, &revive)
             assert_equal("locally archived tracking changed: #{slug}", changed.message)
@@ -173,7 +205,7 @@ class DevSessionTest < Minitest::Test
           cli.define_singleton_method(:runner) { runner }
           assert_equal(0, cli.run, err.string)
           refute(File.exist?(journal_path))
-          if fork
+          if local_archive
             assert_equal([revive_operation, 'revive', 'pending'],
                          runner.tracking_sync_receipt(slug).values_at('operation_id', 'direction', 'state'))
           end

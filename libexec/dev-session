@@ -11757,9 +11757,7 @@ module DevSession
       binding = WorkspaceSessionBackends.retained_binding(@workspace_state_root, workspace, slug)
       return false unless binding && binding['backend'] == 'snajpagent'
 
-      unless binding['revision'] == 3 && binding['state'] == 'ready' &&
-             binding['conversations'].map { |member| member.values_at('address', 'state') } == [%w[lead ready]] &&
-             !direct_team_state_present?(slug) && !(@authority_dir && path_exists?(authority_file(slug)))
+      unless snajpagent_archive_revive_binding?(slug, binding) && !(@authority_dir && path_exists?(authority_file(slug)))
         raise Error, 'invalid managed snajpagent archive evidence'
       end
       true
@@ -11773,14 +11771,25 @@ module DevSession
       binding = WorkspaceSessionBackends.retained_binding(@workspace_state_root, workspace, slug)
       return false unless binding && binding['backend'] == 'snajpagent'
 
-      unless binding['revision'] == 3 && binding['state'] == 'ready' &&
-             binding['conversations'].map { |member| member.values_at('address', 'state') } == [%w[lead ready]] &&
-             !direct_team_state_present?(slug)
+      unless snajpagent_archive_revive_binding?(slug, binding)
         raise Error, "invalid managed snajpagent revive tracking: #{slug}"
       end
       true
     rescue WorkspaceSessionBackends::Error => e
       raise Error, e.message
+    end
+
+    def snajpagent_archive_revive_binding?(slug, binding)
+      conversations = binding.fetch('conversations')
+      member_count = conversations.length - 1
+      return false unless binding['state'] == 'ready' && conversations.first['address'] == 'lead' &&
+                          binding['revision'] == 3 + 2 * member_count &&
+                          conversations.all? { |conversation| conversation['state'] == 'ready' } &&
+                          conversations.uniq { |conversation| conversation['incarnation'] }.length == conversations.length
+
+      # Each member publishes an Add and a Ready revision. The installed
+      # helper verifies the retained roster and custody before acting.
+      direct_team_state_present?(slug) == member_count.positive?
     end
 
     def with_creation_lock(slug, &block)
