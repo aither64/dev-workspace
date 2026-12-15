@@ -790,7 +790,7 @@ module DevWorkspaceHost
       elsif !admission.fetch(:preserved) && (@maintenance_operation || maintenance_switch_required?(prepared))
         require_maintenance_held_target!(candidate)
       end
-      [candidate_codex, current_codex, candidate_plans]
+      [candidate_codex, current_codex, candidate_plans, admission.fetch(:snajpagent_recovery, [])]
     end
 
     def check_first_activation_codex(codex)
@@ -867,7 +867,7 @@ module DevWorkspaceHost
     def activate_candidate(candidate, from_candidate: false, prepared:)
       require_available_pending_codex_update!
       candidate_host = File.join(candidate, 'bin/workspace-host')
-      candidate_codex, current_codex, candidate_plans = validate_candidate_preparation!(candidate, prepared:)
+      candidate_codex, current_codex, candidate_plans, snajpagent_recovery = validate_candidate_preparation!(candidate, prepared:)
       expected_pending = pending_codex_target(candidate, candidate_codex, candidate_plans)
       maintenance_target = prepared.fetch('maintenanceTarget', maintenance_registration_target)
       predecessor_package = preselection_session_package
@@ -886,7 +886,7 @@ module DevWorkspaceHost
       begin
         if restart_required && !@maintenance_drained
           drained = drain_portal_services
-          quiesced = quiesce_sessions(package_transition: true)
+          quiesced = quiesce_sessions(package_transition: true, snajpagent_recovery:)
         end
       rescue StandardError => admission_error
         errors = []
@@ -941,7 +941,8 @@ module DevWorkspaceHost
         end
         transition_error = Error.new(([transition_error.message] + errors).join('; ')) unless errors.empty?
         begin
-          reraise_after_terminal_restoration(transition_error, quiesced, package: predecessor_package)
+          recovery = prepared.fetch('profileToken') == profile_link_token ? snajpagent_recovery : []
+          reraise_after_terminal_restoration(transition_error, quiesced, package: predecessor_package, snajpagent_recovery: recovery)
         rescue StandardError => restoration_error
           reraise_after_portal_restoration(restoration_error, drained)
         end
@@ -1000,7 +1001,9 @@ module DevWorkspaceHost
                                'operation' => {'services' => destination}})
         end
         begin
-          restore_quiesced_sessions(activation.fetch('quiesced'), package: candidate) if activation.fetch('restartRequired') && !@maintenance_operation
+          if activation.fetch('restartRequired') && !@maintenance_operation
+            restore_quiesced_sessions(activation.fetch('quiesced'), package: candidate, snajpagent_recovery: recovered)
+          end
         rescue StandardError => restore_error
           raise Error,
                 "workspace package transition completed, but terminal clients need dev-session sync: " \
@@ -1471,7 +1474,7 @@ module DevWorkspaceHost
       configure_user_services(defer_portals:)
       # The held owner proves asynchronous native startup in
       # complete_candidate_activation; generic reconciliation owns a new cutover.
-      reconciled = reconcile_codex_update(defer_busy: true) unless maintenance_held
+      reconciled = reconcile_codex_update(defer_busy: true, snajpagent_recovery: admission.fetch(:snajpagent_recovery, [])) unless maintenance_held
       if defer_portals && reconciled && !maintenance_held
         # Starting a newly enabled Codex service can itself publish matching
         # launch markers. Reconciliation then needs no restart, but the portals
@@ -2642,7 +2645,7 @@ module DevWorkspaceHost
       reconcile_codex_update(defer_busy: false)
     end
 
-    def reconcile_codex_update(defer_busy:)
+    def reconcile_codex_update(defer_busy:, snajpagent_recovery: [])
       adopted = File.realpath(@system_codex)
       active = File.realpath(active_codex)
       package = File.realpath(package_root)
@@ -2660,7 +2663,7 @@ module DevWorkspaceHost
         require_exact_pending_codex_update!(@selected_switch_pending)
         raise Error, pending_codex_target_changed unless expected == @selected_switch_pending
       elsif pending || restart_required
-        require_pending_codex_admission!(generic: true)
+        snajpagent_recovery = require_pending_codex_admission!(generic: true)
       end
       unless restart_required
         plans.each do |entry, plan|
@@ -2679,7 +2682,7 @@ module DevWorkspaceHost
       drained = []
       begin
         drained = drain_portal_services
-        quiesced = quiesce_sessions(package_transition: true)
+        quiesced = quiesce_sessions(package_transition: true, snajpagent_recovery:)
       rescue StandardError => admission_error
         begin
           reraise_after_portal_restoration(admission_error, drained)
@@ -2707,7 +2710,7 @@ module DevWorkspaceHost
       end
       retire_pending_codex_update!(expected, token:) unless @selected_switch_pending
       begin
-        restore_quiesced_sessions(quiesced)
+        restore_quiesced_sessions(quiesced, snajpagent_recovery:)
       rescue StandardError => restore_error
         # The App Server and application remain on one validated pair. A failed
         # terminal respawn is safe to retry with dev-session sync and must not
@@ -2853,7 +2856,8 @@ module DevWorkspaceHost
       raise Error, ([primary_error.message] + errors).join('; ')
     end
 
-    def quiesce_sessions(entries = registry.entries, provider_terminal_snapshot: nil, provider_slugs: nil, package_transition: false, maintenance_operation: nil)
+    def quiesce_sessions(entries = registry.entries, provider_terminal_snapshot: nil, provider_slugs: nil, package_transition: false, maintenance_operation: nil,
+                         snajpagent_recovery: [])
       quiesced = []
       predecessor_package = preselection_session_package
       entries.each do |entry|
@@ -2889,7 +2893,7 @@ module DevWorkspaceHost
       end
       quiesced
     rescue StandardError => primary_error
-      reraise_after_terminal_restoration(primary_error, quiesced, package: predecessor_package)
+      reraise_after_terminal_restoration(primary_error, quiesced, package: predecessor_package, snajpagent_recovery:)
     end
 
     def preselection_session_package
@@ -3511,7 +3515,7 @@ module DevWorkspaceHost
       if selected && (!profile_selects_package?(package) || pending_codex_update != pending_codex_target(package, codex, plans))
         raise Error, 'preserved Pi creation requires the exact selected pending transition'
       end
-      {preserved: true, plans:}
+      {preserved: true, plans:, snajpagent_recovery: recovery}
     end
 
     def require_compatible_session_backends!(package, entries = registry.entries, stopped_creations: nil, snajpagent_recovery: [])
@@ -3676,7 +3680,9 @@ module DevWorkspaceHost
          scan_retained_snajpagent(entries, transition, 'exclusive', unregister: true, verify_retired: true) == 'absent'
         return []
       end
-      if recovery_candidate && !unregister
+      # Selected activation and reconciliation must keep their exclusive lock
+      # through restoration. A transient preflight cannot supply that scope.
+      if recovery_candidate && !unregister && (!(selected || reconcile) || transition)
         recovered = forward_snajpagent_inventory(entries, recovery_candidate, transition)
         return recovered if recovered && !recovered.empty?
       end
@@ -4310,8 +4316,8 @@ module DevWorkspaceHost
       false
     end
 
-    def restore_quiesced_sessions(sessions, package: package_root, provider_terminal_snapshot: nil, maintenance_restoration: nil)
-      require_compatible_session_backends!(package)
+    def restore_quiesced_sessions(sessions, package: package_root, provider_terminal_snapshot: nil, maintenance_restoration: nil, snajpagent_recovery: [])
+      require_compatible_session_backends!(package, snajpagent_recovery:)
       failures = []
       sessions.each do |entry, slug|
         begin
@@ -4335,10 +4341,10 @@ module DevWorkspaceHost
       raise Error, "unable to restore terminal clients: #{failures.join('; ')}"
     end
 
-    def reraise_after_terminal_restoration(primary_error, sessions, package: package_root)
+    def reraise_after_terminal_restoration(primary_error, sessions, package: package_root, snajpagent_recovery: [])
       restoration_error = nil
       begin
-        restore_quiesced_sessions(sessions, package:)
+        restore_quiesced_sessions(sessions, package:, snajpagent_recovery:)
       rescue StandardError => error
         restoration_error = error
       end

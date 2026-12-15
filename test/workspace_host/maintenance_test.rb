@@ -106,7 +106,7 @@ class WorkspaceHostTest < Minitest::Test
       sequence = []
       host.define_singleton_method(:validate_candidate_preparation!) do |target, **|
         raise DevWorkspaceHost::Error, 'native unavailable outside retained cutover' unless maintenance_retained_claim?(target)
-        [native, native, plans]
+        [native, native, plans, []]
       end
       host.define_singleton_method(:codex_restart_required?) { |*, **| true }
       host.define_singleton_method(:maintenance_terminal_sessions) { |_| [] }

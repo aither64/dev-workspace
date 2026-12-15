@@ -389,28 +389,97 @@ class WorkspaceHostTest < Minitest::Test
 
   def test_snajpagent_recovered_workspace_uses_the_retained_binding_reader
     with_transition_host do |host, _|
-      workspace = host.send(:registry).entries.first.fetch('root')
-      state = host.instance_variable_get(:@state)
-      directory = WorkspaceSessionBackends.binding_directory(state, workspace)
-      FileUtils.mkdir_p(directory, mode: 0o700)
-      path = File.join(directory, 'retained.json')
-      binding = {
-        'schema' => 1, 'backend' => 'snajpagent', 'backend_contract' => 1,
-        'workspace' => workspace, 'slug' => 'retained', 'session_incarnation' => 'a' * 64,
-        'creation_receipt_id' => 'b' * 64, 'revision' => 3, 'state' => 'ready',
-        'conversations' => [{'address' => 'lead', 'incarnation' => 'c' * 64, 'state' => 'ready', 'native_id' => 'd' * 32}]
-      }
-      bytes = JSON.generate(binding)
-      File.write(path, bytes, perm: 0o600)
+      workspace, path = write_snajpagent_retained_binding(host)
+      bytes = File.binread(path)
+      restore = DevWorkspaceHost::Host.instance_method(:restore_quiesced_sessions)
       host.send(:with_transition_lock) do
-        host.send(:require_compatible_session_backends!, host.candidate, snajpagent_recovery: [workspace])
+        [{}, {snajpagent_recovery: [File.dirname(workspace)]}].each do |options|
+          failure = assert_raises(DevWorkspaceHost::Error) do
+            restore.bind_call(host, [], package: host.candidate, **options)
+          end
+          assert_includes(failure.message, 'unsupported or invalid session backend binding')
+        end
+        restore.bind_call(host, [], package: host.candidate, snajpagent_recovery: [workspace])
         assert_equal(bytes, File.binread(path))
-        File.write(path, JSON.generate(binding.merge('slug' => 'foreign')))
+        File.write(path, JSON.generate(JSON.parse(bytes).merge('slug' => 'foreign')))
         failure = assert_raises(DevWorkspaceHost::Error) do
-          host.send(:require_compatible_session_backends!, host.candidate, snajpagent_recovery: [workspace])
+          restore.bind_call(host, [], package: host.candidate, snajpagent_recovery: [workspace])
         end
         assert_includes(failure.message, 'unsupported or invalid session backend binding')
       end
+    end
+  end
+
+  def test_snajpagent_switch_with_cold_binding_restarts_and_completes
+    [false, true].each do |fail_selection|
+      with_transition_host do |host, paths|
+        source = make_package(paths.fetch(:root), 'cold-binding-source')
+        profile = host.instance_variable_get(:@profile)
+        FileUtils.mkdir_p(File.dirname(profile), mode: 0o700)
+        File.symlink(source, profile)
+        host.send(:root_codex, paths.fetch(:old_codex), paths.fetch(:current_root))
+        workspace, path = write_snajpagent_retained_binding(host)
+        use_snajpagent_stopped_inventory(host, workspace)
+        use_real_snajpagent_selected_activation(host)
+        host.fail_set_before_profile = fail_selection
+        bytes = File.binread(path)
+
+        status = host.run('workspace-host', ['switch', '--source', paths.fetch(:source)])
+        if fail_selection
+          assert_equal(1, status)
+          assert_match(/error: injected pre-commit profile selection failure\n\z/, host.instance_variable_get(:@err).string)
+          assert_equal(source, File.realpath(profile))
+          refute_includes(host.events, [:consumers_restarted])
+        else
+          assert_equal(0, status, host.instance_variable_get(:@err).string)
+          assert_equal(host.candidate, File.realpath(profile))
+          assert_includes(host.events, [:consumers_restarted])
+        end
+        refute(File.exist?(host.send(:pending_codex_file)))
+        assert_equal(bytes, File.binread(path))
+      end
+    end
+  end
+
+  def test_snajpagent_pending_reconcile_with_cold_binding
+    with_snajpagent_pending_activation(restart: true) do |host, package, _, _|
+      workspace, path = write_snajpagent_retained_binding(host)
+      use_snajpagent_stopped_inventory(host, workspace)
+      bytes = File.binread(path)
+
+      host.send(:reconcile_codex, ['--pending-only'])
+      assert_includes(host.events, [:consumers_restarted])
+      assert_equal(package, File.realpath(host.instance_variable_get(:@profile)))
+      refute(File.exist?(host.send(:pending_codex_file)))
+      assert_equal(bytes, File.binread(path))
+    end
+  end
+
+  def write_snajpagent_retained_binding(host)
+    workspace = host.send(:registry).entries.first.fetch('root')
+    state = host.instance_variable_get(:@state)
+    directory = WorkspaceSessionBackends.binding_directory(state, workspace)
+    FileUtils.mkdir_p(directory, mode: 0o700)
+    path = File.join(directory, 'retained.json')
+    binding = {
+      'schema' => 1, 'backend' => 'snajpagent', 'backend_contract' => 1,
+      'workspace' => workspace, 'slug' => 'retained', 'session_incarnation' => 'a' * 64,
+      'creation_receipt_id' => 'b' * 64, 'revision' => 3, 'state' => 'ready',
+      'conversations' => [{'address' => 'lead', 'incarnation' => 'c' * 64, 'state' => 'ready', 'native_id' => 'd' * 32}]
+    }
+    File.write(path, JSON.generate(binding), perm: 0o600)
+    [workspace, path]
+  end
+
+  def use_snajpagent_stopped_inventory(host, workspace)
+    restore = DevWorkspaceHost::Host.instance_method(:restore_quiesced_sessions)
+    host.define_singleton_method(:restore_quiesced_sessions) { |sessions, **options| restore.bind_call(self, sessions, **options) }
+    host.define_singleton_method(:scan_retained_snajpagent) do |entries, transition, mode, recovery_reader: nil, **|
+      raise 'wrong inventory scope' unless entries.map { |entry| entry.fetch('root') } == [workspace]
+      next 'retained' unless recovery_reader
+
+      raise 'missing stopped inventory exclusion' unless mode == 'exclusive' && transition.flock(File::LOCK_EX | File::LOCK_NB)
+      {workspace => 'a' * 64}
     end
   end
 
@@ -487,6 +556,27 @@ class WorkspaceHostTest < Minitest::Test
         end
         env['DEV_WORKSPACE_TRANSITION_LOCK_FD'] = file.fileno.to_s
         host.send(:require_no_retained_snajpagent!, entries, selected: true)
+      end
+    end
+  end
+
+  def test_snajpagent_selected_recovery_cannot_take_a_temporary_inventory_lock
+    with_transition_host do |host, _|
+      package = host.candidate
+      profile = host.instance_variable_get(:@profile)
+      FileUtils.mkdir_p(File.dirname(profile), mode: 0o700)
+      File.symlink(package, profile)
+      workspace, = write_snajpagent_retained_binding(host)
+      use_snajpagent_stopped_inventory(host, workspace)
+      entries = host.send(:registry).entries
+
+      # Unlocked preparation can take a temporary inventory lock. Selected
+      # activation and reconciliation have to keep their existing exclusion.
+      assert_equal([workspace], host.send(:require_no_retained_snajpagent!, entries, recovery_candidate: package))
+      [{selected: true}, {reconcile: true}].each do |options|
+        assert_raises(DevWorkspaceHost::Error) do
+          host.send(:require_no_retained_snajpagent!, entries, recovery_candidate: package, **options)
+        end
       end
     end
   end

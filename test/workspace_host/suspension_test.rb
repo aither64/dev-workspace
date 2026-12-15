@@ -518,7 +518,7 @@ class WorkspaceHostTest < Minitest::Test
       @events << [:codex_ready]
     end
 
-    def restore_quiesced_sessions(_sessions, package: nil)
+    def restore_quiesced_sessions(_sessions, package: nil, **)
       @events << [:sessions_restored, package && File.realpath(package)]
       if fail_restore
         self.fail_restore = false
@@ -600,7 +600,7 @@ class WorkspaceHostTest < Minitest::Test
       @configured = true
     end
 
-    def reconcile_codex_update(defer_busy:)
+    def reconcile_codex_update(defer_busy:, **)
       defer_busy
     end
   end
