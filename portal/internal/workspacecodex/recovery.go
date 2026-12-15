@@ -6,10 +6,12 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/aither64/codex-web/codex"
 	"github.com/aither64/dev-workspace/portal/internal/maintenance"
 	"github.com/aither64/dev-workspace/portal/internal/session"
+	"github.com/aither64/dev-workspace/portal/internal/turnretry"
 	"github.com/aither64/dev-workspace/portal/internal/userstate"
 )
 
@@ -108,6 +110,18 @@ func (c *Client) sendWithRecovery(ctx context.Context, thread, text, id, action 
 	}
 	if err := c.Client.PrepareSendWithOptions(thread, text, id, action, false, options); err != nil {
 		return codex.SendReceipt{}, err
+	}
+	// The recovery record can hold a member that bootstrap still has
+	// loaded. Pin only a proven empty recipient under managed assignment
+	// admission before the queue path writes settings to the idle actor.
+	admitted, _ := ctx.Value(memberAssignmentAdmissionKey{}).(string)
+	tx, _ := ctx.Value(retryTransactionKey{}).(*turnretry.Transaction)
+	if admitted == thread && thread != record.ThreadID && strings.HasPrefix(action, "team:") &&
+		tx != nil && tx.State.Scope.Thread == thread && tx.State.Scope.Root == record.ThreadID &&
+		metadata.Status["type"] == "idle" {
+		if err := c.Client.PinUnstartedThreadForQueue(ctx, thread, text, id, action, options); err != nil {
+			return codex.SendReceipt{}, err
+		}
 	}
 	entry, err := c.Client.QueueWithPolicy(ctx, thread, text, id, options.ThreadPolicy)
 	if err != nil {
