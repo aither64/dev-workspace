@@ -419,7 +419,8 @@ func TestTeamStatsVerifyMemberDirectoryBeforeRead(t *testing.T) {
 
 type idleDaybreakCodex struct {
 	*boundMemberCodex
-	flags map[string]string
+	flags        map[string]string
+	checkedModel string
 }
 
 func (c *idleDaybreakCodex) ReadThreadSettings(_ context.Context, thread string) (codex.ThreadSettings, error) {
@@ -429,6 +430,12 @@ func (c *idleDaybreakCodex) ReadThreadSettings(_ context.Context, thread string)
 func (c *idleDaybreakCodex) UpdateThreadSettings(ctx context.Context, thread string, update codex.ThreadSettingsUpdate) (codex.ThreadSettings, error) {
 	if update.DaybreakEnabled == nil || update.Model != nil || update.ReasoningEffort != nil || update.CollaborationMode != nil {
 		return codex.ThreadSettings{}, errors.New("expected a metadata-only update")
+	}
+	if *update.DaybreakEnabled {
+		c.checkedModel = update.DaybreakModel
+		if update.DaybreakModel == "roster-only-model" {
+			return codex.ThreadSettings{}, codex.ErrAccessProgramUnavailable
+		}
 	}
 	c.updates++
 	if *update.DaybreakEnabled {
@@ -472,26 +479,37 @@ func TestIdleRetainedWorkerDaybreakSettings(t *testing.T) {
 			}
 			response := retryRequest(s, ctx, http.MethodPost, path, `{"daybreakEnabled":true}`)
 			if response.Code != http.StatusUnprocessableEntity {
-				t.Fatalf("enabled with a pending roster model: %d %s", response.Code, response.Body)
+				t.Fatalf("enabled an unsupported roster model: %d %s", response.Code, response.Body)
 			}
 			check(http.MethodPost, `{"daybreakEnabled":false}`, "off")
 		}
 		if err := s.saveThreadRecord("next-settings", thread, coldSettings{Slug: "example", Root: "thread-1", Thread: thread, Model: "next-model", Effort: "high"}); err != nil {
 			t.Fatal(err)
 		}
-		if response := retryRequest(s, ctx, http.MethodPost, path, `{"daybreakEnabled":true}`); response.Code == http.StatusOK {
-			t.Fatal("enabled Daybreak against a different model")
-		}
 		if target == "example~implementer0" {
+			if response := retryRequest(s, ctx, http.MethodPost, path, `{"daybreakEnabled":true}`); response.Code != http.StatusUnprocessableEntity || c.checkedModel != "roster-only-model" {
+				t.Fatalf("deferred settings overrode the roster: %d %s", response.Code, c.checkedModel)
+			}
 			// A later CLI configure can supersede an earlier browser save.
 			_, err := store.Update(ctx, "example", "thread-1", false, func(roster *teamruntime.Roster) error {
-				roster.Members[0].Model = "model-1"
+				roster.Members[0].Model = "new-roster-model"
 				return nil
 			})
 			if err != nil {
 				t.Fatal(err)
 			}
-			check(http.MethodPost, `{"daybreakEnabled":true}`, "on")
+		}
+		wantModel := "next-model"
+		if target == "example~implementer0" {
+			wantModel = "new-roster-model"
+		}
+		check(http.MethodPost, `{"daybreakEnabled":true}`, "on")
+		check(http.MethodGet, "", "on")
+		if c.checkedModel != wantModel {
+			t.Fatalf("checked %q, want %q", c.checkedModel, wantModel)
+		}
+		if pending, err := s.coldSettings("example", "thread-1", thread); err != nil || pending == nil || pending.Model != "next-model" || pending.Effort != "high" {
+			t.Fatalf("lost pending settings: %+v, %v", pending, err)
 		}
 		if err := s.saveThreadRecord("next-settings", thread, coldSettings{Slug: "example", Root: "thread-1", Thread: thread, RequestID: "original", Epoch: "epoch"}); err != nil {
 			t.Fatal(err)
@@ -500,7 +518,7 @@ func TestIdleRetainedWorkerDaybreakSettings(t *testing.T) {
 			t.Fatal("changed the setting of a pending original input")
 		}
 	}
-	if c.updates != 6 {
-		t.Fatalf("got %d metadata updates, want six", c.updates)
+	if c.updates != 7 {
+		t.Fatalf("got %d metadata updates, want seven", c.updates)
 	}
 }

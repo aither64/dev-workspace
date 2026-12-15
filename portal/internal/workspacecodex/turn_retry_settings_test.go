@@ -254,7 +254,10 @@ func (w *retrySettingsWire) reply(req map[string]any) (any, string, any) {
 		}
 		return map[string]any{"thread": map[string]any{"id": w.thread}}, "", nil
 	case "model/list":
-		return map[string]any{"data": []any{map[string]any{"model": w.model}}}, "", nil
+		return map[string]any{"data": []any{
+			map[string]any{"model": w.model},
+			map[string]any{"model": "next-model", "availableAccessPrograms": map[string]any{"cyber": []string{"daybreakBlue"}}},
+		}}, "", nil
 	case "thread/metadata/update":
 		w.settings++
 		return nil, "metadata write outcome unknown", nil
@@ -683,7 +686,7 @@ func TestRetryRecoveredSendAfterModeConfirmation(t *testing.T) {
 }
 
 func TestManagedDaybreakInvalidatesRetryOnlyAtWrite(t *testing.T) {
-	for _, scenario := range []string{"busy", "unavailable", "write-failed"} {
+	for _, scenario := range []string{"busy", "unavailable", "write-failed", "pending-model"} {
 		t.Run(scenario, func(t *testing.T) {
 			w := newManagedSettingsWire(t, false, "default", nil, true)
 			if scenario != "busy" {
@@ -696,7 +699,11 @@ func TestManagedDaybreakInvalidatesRetryOnlyAtWrite(t *testing.T) {
 				t.Fatal(err)
 			}
 			enable := scenario != "write-failed"
-			_, err = w.client.UpdateThreadSettings(context.Background(), w.thread, codex.ThreadSettingsUpdate{DaybreakEnabled: &enable})
+			update := codex.ThreadSettingsUpdate{DaybreakEnabled: &enable}
+			if scenario == "pending-model" || scenario == "busy" {
+				update.DaybreakModel = "next-model"
+			}
+			_, err = w.client.UpdateThreadSettings(context.Background(), w.thread, update)
 			var busy *codex.ThreadBusyError
 			if err == nil || scenario == "busy" && !errors.As(err, &busy) ||
 				scenario == "unavailable" && !errors.Is(err, codex.ErrAccessProgramUnavailable) {
@@ -708,7 +715,7 @@ func TestManagedDaybreakInvalidatesRetryOnlyAtWrite(t *testing.T) {
 			}
 			w.mu.Lock()
 			defer w.mu.Unlock()
-			if scenario == "write-failed" {
+			if scenario == "write-failed" || scenario == "pending-model" {
 				if after.Epoch != before.Epoch+1 || after.Binding != nil || w.settings != 1 {
 					t.Fatalf("unconfirmed write retained old settings authority: epoch %d, writes %d", after.Epoch, w.settings)
 				}

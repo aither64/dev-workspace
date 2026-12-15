@@ -909,7 +909,7 @@ func (c *Client) UpdateThreadSettings(ctx context.Context, thread string, update
 		if update.Model != nil || update.ReasoningEffort != nil || update.CollaborationMode != nil {
 			return codex.ThreadSettings{}, errors.New("save the worker's model and reasoning before changing Daybreak")
 		}
-		return c.Client.SetThreadDaybreak(ctx, thread, *update.DaybreakEnabled, func() error {
+		return c.Client.SetThreadDaybreakForModel(ctx, thread, update.DaybreakModel, *update.DaybreakEnabled, func() error {
 			if tx.State.Uncertain() {
 				return errors.New("automatic submission requires reconciliation")
 			}

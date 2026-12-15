@@ -47,14 +47,11 @@ func (c recoveryConversationClient) UpdateThreadSettings(ctx context.Context, th
 		if update.Model != nil || update.ReasoningEffort != nil || update.CollaborationMode != nil {
 			return codex.ThreadSettings{}, errors.New("save the worker's model and reasoning before changing Daybreak")
 		}
-		// Members validate the roster model in memberConversationClient.
-		if *update.DaybreakEnabled && c.address == "" && record.Model != "" {
-			if err := c.server.checkDaybreakModel(ctx, thread, record.Model); err != nil {
-				return codex.ThreadSettings{}, err
-			}
+		// The lead will activate with this saved model. Members use the
+		// current roster in memberConversationClient. Keep the hold intact.
+		if c.address == "" {
+			update.DaybreakModel = record.Model
 		}
-		// The native Daybreak-only update checks idle state and entitlement and
-		// writes thread metadata. It does not resume a thread or release its hold.
 		return c.Client.UpdateThreadSettings(ctx, thread, update)
 	}
 	settings := codex.ThreadSettings{Model: record.Model, ReasoningEffort: record.Effort, CollaborationMode: record.Mode}

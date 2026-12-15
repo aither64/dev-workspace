@@ -8390,21 +8390,20 @@
           const available = programs?.cyber?.some(program => program === "daybreakBlue" || program === "daybreakRed") &&
             !["enrollmentRequired", "unavailableForModel"].includes(programs?.daybreakAvailability);
           const enabled = daybreakState?.daybreak === "on";
-          const sameModel = daybreakState?.model === pair.model;
           let help = "";
           if (daybreakReadFailed) {
             help = "Could not read this worker’s Daybreak setting.";
-          } else if (daybreakState && !sameModel && pair.model) {
-            help = "The saved model has not yet taken effect.";
           } else if (daybreakState && effectiveCatalog().length && !available && !enabled) {
             help = programs?.daybreakAvailability === "enrollmentRequired"
               ? "This provider requires Daybreak enrollment." : "Daybreak is unavailable for this provider and model.";
+          } else if (daybreakState && pair.model && daybreakState.model !== pair.model && available) {
+            help = "The saved model and Daybreak setting apply to the next direct message.";
           }
           daybreakHelp.textContent = help;
           daybreakHelp.hidden = !help;
           daybreakButton.hidden = !daybreakState && !daybreakReadFailed;
           daybreakButton.textContent = enabled ? "Disable Daybreak" : "Enable Daybreak";
-          daybreakButton.disabled = !daybreakState || (!enabled && (!sameModel || !available)) || !editable() || busy || switching || pending || dirty || providerDirty;
+          daybreakButton.disabled = !daybreakState || (!enabled && !available) || !editable() || busy || switching || pending || dirty || providerDirty;
         }
         close.disabled = busy;
         modelSelect.disabled = !editable() || busy || switching || pending || !effectiveCatalog().length;
@@ -8704,7 +8703,7 @@
     const controls = [...allDaybreak.querySelectorAll("button")];
     const observation = body.dataset.sessionObservation;
     const workers = [...document.querySelectorAll("[data-current-team] [data-team-settings]")].map(button => ({
-      address: button.dataset.teamSettings, model: button.dataset.model, ready: !button.disabled, thread: button.closest("tr")?.dataset.monitorThread,
+      address: button.dataset.teamSettings, ready: !button.disabled, thread: button.closest("tr")?.dataset.monitorThread,
     }));
     if (!workers.length) return;
     controls.forEach(button => { button.disabled = true; });
@@ -8713,7 +8712,7 @@
     const failures = [];
     let confirmed = 0;
     try {
-      for (const {address, model, ready, thread} of workers) {
+      for (const {address, ready, thread} of workers) {
         result.textContent = `Updating Daybreak for ${address}…`;
         try {
           if (!ready) throw new Error("Worker is not ready.");
@@ -8721,7 +8720,6 @@
           const target = teamConversation(address, null, `${observation}/${thread}`);
           const current = await target.currentSettings();
           if (!current.model || ![undefined, "on", "off"].includes(current.daybreak)) throw new Error("Worker settings are unavailable.");
-          if (enabled && model && current.model !== model) throw new Error("The saved model has not yet taken effect.");
           let saved = current;
           if ((current.daybreak === "on") !== enabled) {
             saved = await target.settings(undefined, undefined, undefined, enabled);
