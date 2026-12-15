@@ -6,7 +6,70 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
+	"github.com/aither64/dev-workspace/portal/internal/userstate"
 )
+
+func TestIRCAuthorityWatchExistingTeamLockIsReadOnly(t *testing.T) {
+	state, workspace := t.TempDir(), t.TempDir()
+	const slug = "2026-12-15-team-watch"
+	team, err := teamruntime.NewStore(state, workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := team.LockOperation(t.Context(), slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+	directory := userstate.WorkspaceDirectory(state, "codex-teams", workspace)
+	roster := filepath.Join(directory, slug+".json")
+	if err := os.WriteFile(roster, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	watch, err := watchIRCAuthority([]string{roster})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer watch.close()
+	if err := watch.drain(); err != nil {
+		t.Fatal(err)
+	}
+
+	unlock, err = team.LockOperationShared(t.Context(), slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+	if err := watch.drain(); err != nil {
+		t.Fatalf("shared Team admission disarmed the unchanged watch: %v", err)
+	}
+	if _, err := team.Update(t.Context(), "sibling", "fixture-root", true, func(*teamruntime.Roster) error {
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := watch.drain(); err != nil {
+		t.Fatalf("a sibling roster update disarmed the watch: %v", err)
+	}
+
+	if err := os.Chmod(directory, 0750); err != nil {
+		t.Fatal(err)
+	}
+	unlock, err = team.LockOperationShared(t.Context(), slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+	info, err := os.Stat(directory)
+	if err != nil || info.Mode().Perm() != 0700 {
+		t.Fatalf("Team admission did not restore private directory mode: %v", err)
+	}
+	if err := watch.drain(); err == nil {
+		t.Fatal("the watch survived a real authority mode change that was restored")
+	}
+}
 
 func TestIRCAuthorityWatchHoldsRestoredLinkAndIgnoresSibling(t *testing.T) {
 	root := t.TempDir()

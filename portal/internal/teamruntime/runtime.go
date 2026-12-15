@@ -890,10 +890,23 @@ func (store *Store) lockOperation(ctx context.Context, slug string, mode int) (f
 	if err := os.MkdirAll(store.directory, 0o700); err != nil {
 		return nil, err
 	}
-	if err := os.Chmod(store.directory, 0o700); err != nil {
+	if err := store.ensureDirectoryMode(); err != nil {
 		return nil, err
 	}
 	return lockTeamFile(ctx, store.operationLockPath(slug), mode)
+}
+
+func (store *Store) ensureDirectoryMode() error {
+	var directory unix.Stat_t
+	if err := unix.Stat(store.directory, &directory); err != nil {
+		return err
+	}
+	// Reapplying the same mode emits an attribute event on the roster's
+	// parent. A Team authorization read must leave an armed IRC watch intact.
+	if directory.Uid == uint32(os.Geteuid()) && directory.Mode&0o7777 == 0o700 {
+		return nil
+	}
+	return os.Chmod(store.directory, 0o700)
 }
 
 // LockConversation serializes CLI and portal mutations for one native target,
@@ -1137,7 +1150,7 @@ func (store *Store) Update(ctx context.Context, slug, rootThreadID string, creat
 	if err := os.MkdirAll(store.directory, 0o700); err != nil {
 		return nil, fmt.Errorf("create team roster directory: %w", err)
 	}
-	if err := os.Chmod(store.directory, 0o700); err != nil {
+	if err := store.ensureDirectoryMode(); err != nil {
 		return nil, err
 	}
 	lock, err := os.OpenFile(store.lockPath(slug), os.O_CREATE|os.O_RDWR, 0o600)
