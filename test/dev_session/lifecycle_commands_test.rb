@@ -259,6 +259,7 @@ class DevSessionTest < Minitest::Test
       entered, release = Queue.new, Queue.new
       fake_runner = Object.new
       fake_runner.define_singleton_method(:resolve_slug) { |input, as_is:| input if as_is }
+      fake_runner.define_singleton_method(:delete_confirmation_target) { |_slug| nil }
       fake_runner.define_singleton_method(:delete) do |*_arguments, **_options|
         entered << true
         raise "lifecycle fixture release timed out" unless release.pop(timeout: 5)
@@ -299,8 +300,10 @@ class DevSessionTest < Minitest::Test
       calls = []
       fake_runner = Object.new
       fake_runner.define_singleton_method(:resolve_slug) { |input, as_is:| input if as_is }
-      fake_runner.define_singleton_method(:delete) do |input, as_is:, force:, operation_id:|
-        calls << [input, as_is, force, operation_id]
+      target = 'd' * 64
+      fake_runner.define_singleton_method(:delete_confirmation_target) { |_slug| target }
+      fake_runner.define_singleton_method(:delete) do |input, as_is:, force:, operation_id:, confirmed_target:|
+        calls << [input, as_is, force, operation_id, confirmed_target]
       end
       cli = DevSession::CLI.new(
         [
@@ -320,7 +323,7 @@ class DevSessionTest < Minitest::Test
       owner.flock(File::LOCK_UN)
 
       assert_equal(0, thread.value)
-      assert_equal([['2026-06-06-demo', true, false, nil]], calls)
+      assert_equal([['2026-06-06-demo', true, false, nil, target]], calls)
     ensure
       owner&.flock(File::LOCK_UN)
       owner&.close
@@ -343,7 +346,9 @@ class DevSessionTest < Minitest::Test
         slave.close
         fake_runner = Object.new
         fake_runner.define_singleton_method(:resolve_slug) { |input, as_is:| input if as_is }
-        fake_runner.define_singleton_method(:delete) do |_input, as_is:, force:, operation_id:|
+        fake_runner.define_singleton_method(:delete_confirmation_target) { |_slug| nil }
+        fake_runner.define_singleton_method(:delete) do |_input, as_is:, force:, operation_id:, confirmed_target:|
+          raise 'unexpected confirmed target for the fixture' unless confirmed_target.nil?
           File.write(marker, "#{as_is}:#{force}:#{operation_id.inspect}\n")
         end
         cli = DevSession::CLI.new([
@@ -400,6 +405,7 @@ class DevSessionTest < Minitest::Test
         error_output = StringIO.new
         fake_runner = Object.new
         fake_runner.define_singleton_method(:resolve_slug) { |input, as_is:| input if as_is }
+        fake_runner.define_singleton_method(:delete_confirmation_target) { |_slug| nil }
         fake_runner.define_singleton_method(:delete) { |*arguments, **options| calls << [arguments, options] }
         cli = DevSession::CLI.new(
           [
@@ -1224,8 +1230,8 @@ class DevSessionTest < Minitest::Test
       fake_runner.define_singleton_method(:resolve_slug) { |input, as_is:| input if as_is }
       fake_runner.define_singleton_method(:archive) { |input, **options| calls << [input, options] }
       fake_runner.define_singleton_method(:revive) { |input, **options| calls << [input, options] }
-      fake_runner.define_singleton_method(:delete) do |input, as_is:, force:, operation_id:|
-        calls << [input, { as_is:, force:, operation_id: }]
+      fake_runner.define_singleton_method(:delete) do |input, as_is:, force:, operation_id:, confirmed_target:|
+        calls << [input, { as_is:, force:, operation_id:, confirmed_target: }]
       end
       arguments = [
         '--require-runtime',
@@ -1325,7 +1331,7 @@ class DevSessionTest < Minitest::Test
       remove.define_singleton_method(:runner) { fake_runner }
       assert_equal(0, remove.run)
       assert_equal(
-        ['2026-06-06-demo', { as_is: true, force: true, operation_id: 'a' * 64 }],
+        ['2026-06-06-demo', { as_is: true, force: true, operation_id: 'a' * 64, confirmed_target: nil }],
         calls.last
       )
 
