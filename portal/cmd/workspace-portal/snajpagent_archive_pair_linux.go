@@ -482,7 +482,7 @@ func decodeUniqueArchiveValue(decoder *json.Decoder) (any, error) {
 		}
 		return result, nil
 	case '[':
-		var result []any
+		result := []any{}
 		for decoder.More() {
 			value, err := decodeUniqueArchiveValue(decoder)
 			if err != nil {

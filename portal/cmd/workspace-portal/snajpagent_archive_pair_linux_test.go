@@ -4,9 +4,12 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -414,10 +417,76 @@ func TestSnajpagentArchivePairPersistsOnlyForwardReceiptTransitions(t *testing.T
 		t.Fatal("late Archive phase admitted a new native drain")
 	}
 
+	t.Run("ruby-cleanup-reloads-drained-inventory", func(t *testing.T) {
+		ruby, err := exec.LookPath("ruby")
+		if err != nil {
+			t.Skip("Ruby is needed to exercise the cleanup sidecar reader")
+		}
+		write(".archive.json", 6, prepared)
+		write(".archive-cleanup.json", 5, prepared)
+		path := filepath.Join(locks, options.slug+".archive-cleanup.json")
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var sidecar map[string]json.RawMessage
+		if err := json.Unmarshal(data, &sidecar); err != nil {
+			t.Fatal(err)
+		}
+		// Containers have no checkout proof. Keep one to cover a nonempty
+		// neighbor while exercising the empty checkout and proof inventories.
+		immutable := []byte(`{"containers":[{"identity":{"dev":1,"ino":2},"path":""}],"proofs":[],"registered_heads":{},"source_sha256":"` +
+			strings.Repeat("b", 64) + `","tracking_identity":{"dev":1,"ino":1},"worktrees":[]}`)
+		inventory := strings.Replace(string(immutable), `"path":""`, `"path":"","removed":false`, 1)
+		sidecar["inventory"] = json.RawMessage(inventory)
+		sidecar["inventory_sha256"] = json.RawMessage(fmt.Sprintf(`"%x"`, sha256.Sum256(immutable)))
+		data, err = json.Marshal(sidecar)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		loaded, err := readSnajpagentArchivePair(options)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := loaded.persist(drained); err != nil {
+			t.Fatal(err)
+		}
+		const script = `
+load File.expand_path(ARGV.shift)
+workspace, slug, operation, inventory = ARGV
+runner = DevSession::Runner.allocate
+runner.instance_variable_set(:@workspace, workspace)
+cleanup = DevSession::ArchiveCleanup.new(runner, slug)
+record = cleanup.load(operation_id: operation)
+raise 'drained evidence missing' unless record.dig('snajpagent', 'phase') == 'drained'
+raise 'inventory changed' unless record.fetch('inventory') == JSON.parse(inventory)
+{ 'worktrees' => nil, 'containers' => {}, 'proofs' => nil }.each do |field, invalid|
+  changed = record.merge('inventory' => record.fetch('inventory').merge(field => invalid))
+  File.write(cleanup.path, JSON.generate(changed))
+  begin
+    cleanup.load(operation_id: operation)
+  rescue DevSession::Error => error
+    raise unless error.message == "invalid archive cleanup sidecar: #{cleanup.path}"
+    next
+  end
+  raise "accepted invalid #{field} inventory"
+end
+`
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, ruby, "-e", script, "../../../libexec/dev-session", workspace, options.slug, options.operation, inventory)
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("reload the Go-written cleanup sidecar in Ruby: %v\n%s", err, output)
+		}
+	})
+
 	options.kind = "delete"
 	removePath := filepath.Join(locks, options.slug+".removal.json")
 	removal := map[string]any{"schema": 3, "workspace": workspace, "slug": options.slug, "operation_id": options.operation,
-		"state": "prepared", "phase": "thread_retiring", "tracking": "work", "snajpagent": bound}
+		"state": "prepared", "phase": "thread_retiring", "tracking": "work", "snajpagent": bound, "worktrees": []any{}}
 	read := func() (snajpagentArchiveDocument, error) {
 		t.Helper()
 		wire, err := json.Marshal(removal)
@@ -429,8 +498,23 @@ func TestSnajpagentArchivePairPersistsOnlyForwardReceiptTransitions(t *testing.T
 		}
 		return readSnajpagentArchiveDocument(removePath, 3, options)
 	}
-	if document, err := read(); err != nil || document.record.Phase != "bound" {
+	document, err := read()
+	if err != nil || document.record.Phase != "bound" {
 		t.Fatalf("same-operation deletion evidence: %v", err)
+	}
+	if err := writeSnajpagentArchiveDocument(&document, bound); err != nil {
+		t.Fatal(err)
+	}
+	removalWire, err := os.ReadFile(removePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rewrittenRemoval map[string]json.RawMessage
+	if err := json.Unmarshal(removalWire, &rewrittenRemoval); err != nil {
+		t.Fatal(err)
+	}
+	if string(rewrittenRemoval["worktrees"]) != "[]" {
+		t.Fatalf("Delete rewrite changed the empty worktree inventory: %s", rewrittenRemoval["worktrees"])
 	}
 	removal["operation_id"] = strings.Repeat("b", 64)
 	if _, err := read(); err == nil {
