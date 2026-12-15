@@ -274,14 +274,8 @@ func (m *Manifest) Validate(expectedSlug string) error {
 		if strings.TrimSpace(artifact.Label) == "" {
 			return errors.New("artifact label is empty")
 		}
-		clean, ok := NormalizeArtifactPath(artifact.Path)
-		if !ok {
+		if _, ok := NormalizeArtifactPath(artifact.Path); !ok {
 			return fmt.Errorf("artifact path escapes tracking directory: %q", artifact.Path)
-		}
-		for _, builtIn := range builtInArtifacts {
-			if clean == builtIn.Path {
-				return fmt.Errorf("artifact path %q is built in", clean)
-			}
 		}
 	}
 	if m.Schema == 3 {
@@ -468,7 +462,7 @@ func loadSummaryUncached(workspace, root, slug string, archived bool) (*Summary,
 		return nil, fmt.Errorf("validate %s/%s/state.md: %w", root, slug, err)
 	}
 	planUpdatedAt, err := trackingModTime(workspace, root, slug, "plan.md")
-	if err != nil {
+	if err != nil && !missingWorkPlan(root, "plan.md", err) {
 		return nil, fmt.Errorf("validate %s/%s/plan.md: %w", root, slug, err)
 	}
 	terminal := lifecycle == "complete" || lifecycle == "abandoned" || lifecycle == "archived"
@@ -528,6 +522,12 @@ func loadLifecycle(workspace, root, slug string) (string, time.Time, error) {
 		return "", time.Time{}, errors.New("state file has no anchored lifecycle front matter")
 	}
 	return string(match[1]), info.ModTime(), nil
+}
+
+// During a rewrite the plan may temporarily disappear. Only the manifest
+// and state establish the identity and lifecycle of a working session.
+func missingWorkPlan(root, name string, err error) bool {
+	return root == "work" && name == "plan.md" && errors.Is(err, fs.ErrNotExist)
 }
 
 func trackingModTime(workspace, root, slug, name string) (time.Time, error) {

@@ -99,6 +99,9 @@ func summaryStamps(workspace, root, slug string) ([3]catalogStamp, error) {
 	var stamps [3]catalogStamp
 	for i, name := range []string{ManifestName, "state.md", "plan.md"} {
 		f, err := openConfined(workspace, filepath.Join(root, slug, name), unix.O_RDONLY, 0)
+		if missingWorkPlan(root, name, err) {
+			continue // A zero stamp invalidates both removal and reappearance.
+		}
 		if err != nil {
 			return stamps, err
 		}

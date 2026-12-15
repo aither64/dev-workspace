@@ -194,7 +194,12 @@ Paths are relative to the session tracking folder, such as `design.md` or
 without rewriting `portal.yml`. Labels are not displayed in Files and do not
 control file access. Retained manifests still validate their captions and paths;
 `name` remains a fallback when `label` is absent or blank. Repeated declarations
-do not create duplicate file rows or expand the accessible root.
+do not create duplicate file rows or expand the accessible root. This also
+applies to the built-in `plan.md` and `state.md` entries.
+
+While you replace `plan.md` in a working session, the session page stays
+available. A link to the missing plan returns 404 until you restore the file.
+Keep the plan in place for tracking validation and archival.
 
 Older declarations and URLs starting with this session's `work/<slug>/` or
 `archive/<slug>/` prefix resolve to the session-relative file only when the

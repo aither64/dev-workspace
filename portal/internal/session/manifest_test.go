@@ -554,18 +554,79 @@ func TestOversizedArtifactIsRejectedBeforeReading(t *testing.T) {
 	}
 }
 
-func TestManifestCannotRedeclareBuiltInArtifacts(t *testing.T) {
+func TestBuiltInArtifactLabelsTakePrecedence(t *testing.T) {
 	workspace := fixtureWorkspace(t, "work")
-	summary, err := Find(workspace, fixtureSlug)
+	path := filepath.Join(workspace, "work", fixtureSlug, ManifestName)
+	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{"plan.md", "state.md"} {
-		manifest := summary.Manifest
-		manifest.Artifacts = []Artifact{{Label: "Duplicate", Path: path}}
-		if err := manifest.Validate(fixtureSlug); err == nil || !strings.Contains(err.Error(), "is built in") {
-			t.Fatalf("Validate(%q) = %v, want built-in artifact rejection", path, err)
-		}
+	extra := "  - label: Extra plan\n    path: ./plan.md\n  - label: Extra state\n    path: state.md\n"
+	data = []byte(strings.Replace(string(data), "finalized_at:", extra+"finalized_at:", 1))
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	sessions, err := List(workspace)
+	if err != nil || len(sessions) != 1 {
+		t.Fatal("duplicate built-in hid the session", err)
+	}
+	summary := &sessions[0]
+	got := AvailableArtifacts(summary)
+	if len(got) != 3 || got[0].Label != "Plan" || got[1].Label != "State" || got[2].Label != "Report" ||
+		len(summary.Artifacts) != 3 || summary.Artifacts[1].Path != "./plan.md" {
+		t.Fatal("changed catalog or persisted declarations", got, summary.Artifacts)
+	}
+}
+
+func TestWorkingSessionSurvivesPlanReplacement(t *testing.T) {
+	for _, cached := range []bool{false, true} {
+		t.Run(fmt.Sprint(cached), func(t *testing.T) {
+			workspace := fixtureWorkspace(t, "work")
+			if cached {
+				defer StartCatalog(workspace)()
+			}
+			dir := filepath.Join(workspace, "work", fixtureSlug)
+			plan := filepath.Join(dir, "plan.md")
+			if _, err := Find(workspace, fixtureSlug); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(plan); err != nil {
+				t.Fatal(err)
+			}
+			without, err := Find(workspace, fixtureSlug)
+			if err != nil || without.Codex.ThreadID == "" {
+				t.Fatal("missing plan hid the session", err)
+			}
+			if all, err := List(workspace); err != nil || len(all) != 1 {
+				t.Fatal("missing plan broke enumeration", err)
+			}
+			if err := os.Symlink("state.md", plan); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Find(workspace, fixtureSlug); err == nil {
+				t.Fatal("linked plan accepted")
+			}
+			if err := os.Remove(plan); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(plan, []byte("updated"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			later := without.UpdatedAt.Add(time.Minute)
+			if err := os.Chtimes(plan, later, later); err != nil {
+				t.Fatal(err)
+			}
+			after, err := Find(workspace, fixtureSlug)
+			if err != nil || !after.UpdatedAt.Equal(later) {
+				t.Fatal("new plan timestamp not observed", err)
+			}
+			if err := os.Remove(filepath.Join(dir, "state.md")); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Find(workspace, fixtureSlug); !os.IsNotExist(err) {
+				t.Fatal("missing lifecycle state accepted", err)
+			}
+		})
 	}
 }
 

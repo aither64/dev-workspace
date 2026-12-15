@@ -11,6 +11,38 @@ import (
 	"time"
 )
 
+func TestSessionPageDuringPlanRewrite(t *testing.T) {
+	server := newTestServer(t)
+	dir := filepath.Join(server.config.Workspace, "work", "example")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	manifest := "schema: 1\nslug: example\nrepositories: []\nartifacts:\n  - label: Implementation plan\n    path: plan.md\n"
+	if err := os.WriteFile(filepath.Join(dir, "portal.yml"), []byte(manifest), 0600); err != nil {
+		t.Fatal(err)
+	}
+	writeWebTrackingFiles(t, dir, "active")
+	check := func(target string, status int) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		server.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodGet, target, nil))
+		if w.Code != status {
+			t.Fatalf("%s returned %d, want %d", target, w.Code, status)
+		}
+	}
+	const file = "/api/sessions/example/file?artifact=plan.md"
+	check("/example/", http.StatusOK)
+	if err := os.Remove(filepath.Join(dir, "plan.md")); err != nil {
+		t.Fatal(err)
+	}
+	check("/example/", http.StatusOK)
+	check(file, http.StatusNotFound)
+	if err := os.WriteFile(filepath.Join(dir, "plan.md"), []byte("restored"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	check(file, http.StatusOK)
+}
+
 func TestSessionPageUsesStoredRepositoriesWithoutDiscovery(t *testing.T) {
 	server := newTestServer(t)
 	tracking := filepath.Join(server.config.Workspace, "work", "example")
