@@ -2284,7 +2284,7 @@
     };
     const readQueue = async () => {
       if (!currentScope() || !panel.open || active) return;
-      const read = reads.begin(3_000);
+      const read = reads.begin(6_000);
       active = read;
       notice.textContent = "Loading queued messages…";
       retry.hidden = true;
@@ -2894,8 +2894,8 @@
       const request = new AbortController();
       reading = request;
       try {
-        // Allow one second for delivery beyond the three-second server snapshot.
-        const activity = await client.activity(AbortSignal.any([request.signal, AbortSignal.timeout(4000)]));
+        // Allow one second for delivery beyond the five-second server snapshot.
+        const activity = await client.activity(AbortSignal.any([request.signal, AbortSignal.timeout(6000)]));
         if (reading !== request || !currentScope()) return;
         display?.show(activity, activity[protectedControllerAttached]);
         const offered = activity[protectedStopFrontier];

@@ -21,7 +21,7 @@ import (
 
 const snajpagentStopFrontierHeader = "X-Workspace-Stop-Frontier"
 const snajpagentControllerAttachedHeader = "X-Workspace-Controller-Attached"
-const snajpagentSnapshotTimeout = 3 * time.Second
+const snajpagentSnapshotTimeout = 5 * time.Second
 
 type snajpagentStopSelectorKey struct{}
 

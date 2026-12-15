@@ -126,15 +126,15 @@ func TestProtectedComposerBrowser(t *testing.T) {
 				return false
 			}
 		}
-		if delay == "delayed-headers" && !wait(3250*time.Millisecond) {
+		if delay == "delayed-headers" && !wait(5250*time.Millisecond) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("X-Workspace-Stop-Frontier", strings.Repeat("c", 32))
 		_, _ = io.WriteString(w, "{")
 		w.(http.Flusher).Flush()
-		if delay == "delayed-body" && !wait(3250*time.Millisecond) ||
-			delay == "expired" && !wait(4250*time.Millisecond) {
+		if delay == "delayed-body" && !wait(5250*time.Millisecond) ||
+			delay == "expired" && !wait(6250*time.Millisecond) {
 			return
 		}
 		_, _ = fmt.Fprintf(w, `"currentState":"working","currentTurnId":%q}`, strings.Repeat("a", 32))

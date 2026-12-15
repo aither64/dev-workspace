@@ -192,6 +192,7 @@ async function checkProtectedComposer(page, baseURL, slug) {
   page.setDefaultTimeout(5000);
   let activityReads = 0;
   let queueReads = 0;
+  const lateQueue = Promise.withResolvers(), timelyQueue = Promise.withResolvers();
   let queued = [{id: "e".repeat(64), text: "literal <em>queued</em>", editable:true}];
   const turn = "d".repeat(32);
   await page.route("**/activity", route => {
@@ -200,8 +201,16 @@ async function checkProtectedComposer(page, baseURL, slug) {
       "X-Workspace-Queue-Frontier": "b".repeat(64), "X-Workspace-Steer-Frontier": "c".repeat(64),
     }});
   });
-  await page.route("**/queue", route => {
-    queueReads++;
+  await page.route("**/queue", async route => {
+    switch (++queueReads) {
+      case 1:
+        await lateQueue.promise;
+        // The browser may already have canceled the request at this point.
+        return route.fulfill({json: queued}).catch(() => {});
+      case 2:
+        await timelyQueue.promise;
+        break;
+    }
     return route.fulfill({json: queued});
   });
   const reply = (route, operation) => {
@@ -241,7 +250,19 @@ async function checkProtectedComposer(page, baseURL, slug) {
   await expect(message).toHaveValue("keep this separate draft");
 
   const panel = page.locator("#queue-panel");
+  const queueRetry = panel.locator("#queue-retry");
+  await page.clock.install();
   await panel.locator("summary").click();
+  await expect.poll(() => queueReads).toBe(1);
+  await page.clock.fastForward(6_000);
+  await expect(queueRetry).toBeVisible();
+  lateQueue.resolve();
+  await expect(panel.locator("li")).toHaveCount(0);
+  assert.equal(queueReads, 1, "an expired queue read did not issue another request");
+  await queueRetry.click();
+  await expect.poll(() => queueReads).toBe(2);
+  await page.clock.fastForward(5_000);
+  timelyQueue.resolve();
   await expect(panel.locator("li")).toContainText("literal <em>queued</em>");
   await expect(panel.locator("em")).toHaveCount(0);
   await panel.getByRole("button", {name:"Edit", exact:true}).click();
@@ -411,7 +432,7 @@ async function checkPostSendStop(page, baseURL, slug, order) {
   }
   const read = () => page.evaluate(() => window.fixtureActivityRead);
   if (order === "expired") {
-    await expect.poll(() => observed.evaluate(signal => signal.reason?.name)).toBe("TimeoutError");
+    await expect.poll(() => observed.evaluate(signal => signal.reason?.name), {timeout: 7500}).toBe("TimeoutError");
     await expect.poll(read).toEqual({status: 200, reading: true, error: "AbortError"});
     await expect(stop).toBeDisabled();
     assert.equal(activityReads, 1);
@@ -420,7 +441,7 @@ async function checkPostSendStop(page, baseURL, slug, order) {
     return;
   }
   if (delayed) {
-    await expect.poll(async () => (await read()).complete).toBe(true);
+    await expect.poll(async () => (await read()).complete, {timeout: 6500}).toBe(true);
   } else if (order === "superseded") {
     await page.evaluate(() => window.dispatchEvent(new Event("focus")));
     await expect.poll(() => observed.evaluate(signal => signal.reason?.name)).toBe("AbortError");

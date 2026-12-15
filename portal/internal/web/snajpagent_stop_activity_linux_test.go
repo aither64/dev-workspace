@@ -35,6 +35,12 @@ func TestProtectedStopActivityOffersStableScopedSelector(t *testing.T) {
 	var seq uint64 = 70
 	services.direct.connect = func(ctx context.Context, _, _ string, owner ownerlaunch.Owner, _ string) (*sessionview.Client, func(context.Context) error, error) {
 		contacts++
+		if stall {
+			deadline, ok := ctx.Deadline()
+			if !ok || time.Until(deadline) > time.Second {
+				t.Error("native STATE exceeded its one-second budget")
+			}
+		}
 		socket, done := startSnajpagentInitialInputPeer(t, func(w *initialInputWirePeer) error {
 			if err := w.exchange(initialInputFrame{"type": "hello", "version": 1}, initialInputFrame{
 				"type": "capabilities", "version": 1, "session": owner.SessionID, "instance": owner.InstanceID,
@@ -61,6 +67,20 @@ func TestProtectedStopActivityOffersStableScopedSelector(t *testing.T) {
 		return client, func(ctx context.Context) error { return ctx.Err() }, err
 	}
 	scope := f.directLanding(t)
+	pair := services.checkPair
+	authorityChecks := 0
+	services.checkPair = func(ctx context.Context) error {
+		authorityChecks++
+		// Model the observed custody cost after runtime lock acquisition.
+		if authorityChecks == 2 {
+			select {
+			case <-time.After(800 * time.Millisecond):
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return pair(ctx)
+	}
 	path := "/codex/conversations/" + f.audience.receipt.Slug + "/activity"
 	startInspects := f.host.hostInspects.Load()
 	f.host.inspect = func(ctx context.Context, n int32, fresh hostcontroller.HostObservation) (hostcontroller.HostObservation, error) {
@@ -76,19 +96,30 @@ func TestProtectedStopActivityOffersStableScopedSelector(t *testing.T) {
 		if err == nil {
 			release()
 		}
-		return fresh, delayProtectedHostInspect(ctx)
+		select {
+		case <-time.After(2400 * time.Millisecond):
+			return fresh, ctx.Err()
+		case <-ctx.Done():
+			return fresh, errors.Join(hostcontroller.ErrUnavailable, ctx.Err())
+		}
 	}
 	read := func() string {
 		t.Helper()
 		inspects := f.host.hostInspects.Load()
 		w := f.mountedRequest(t, path, scope, nil)
-		awaitInitialInputPeer(t, f.done)
-		if w.Code != http.StatusOK || f.host.hostInspects.Load() != inspects+1 {
+		if w.Code != http.StatusOK {
 			t.Fatalf("activity = %d %s, host inspections = %d", w.Code, w.Body, f.host.hostInspects.Load()-inspects)
+		}
+		awaitInitialInputPeer(t, f.done)
+		if f.host.hostInspects.Load() != inspects+1 || w.flushes != 1 {
+			t.Fatalf("activity completed with %d host inspections and %d flushes", f.host.hostInspects.Load()-inspects, w.flushes)
 		}
 		return w.Header().Get(snajpagentStopFrontierHeader)
 	}
+	started := time.Now()
 	first := read()
+	t.Logf("slow admitted Activity completed in %v with %d native contacts", time.Since(started), contacts)
+	services.checkPair = pair
 	if !snajpagentNativeID.MatchString(first) {
 		t.Fatal("no current activity selector")
 	}
@@ -150,4 +181,34 @@ func TestProtectedStopActivityOffersStableScopedSelector(t *testing.T) {
 		t.Fatalf("stalled native STATE did not hold Activity: status %d, contacts %d, host inspections %d",
 			failed.Code, contacts, f.host.hostInspects.Load()-startInspects)
 	}
+
+	t.Run("earlier caller deadline", func(t *testing.T) {
+		caller, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+		defer cancel()
+		f.host.inspect = func(ctx context.Context, _ int32, fresh hostcontroller.HostObservation) (hostcontroller.HostObservation, error) {
+			parentDeadline, _ := caller.Deadline()
+			got, _ := ctx.Deadline()
+			if !got.Equal(parentDeadline) {
+				t.Error("Activity replaced an earlier caller deadline")
+			}
+			<-ctx.Done()
+			return fresh, ctx.Err()
+		}
+		func() {
+			defer func() {
+				if caught := recover(); caught != nil && caught != http.ErrAbortHandler {
+					panic(caught)
+				}
+			}()
+			w := f.mountedRequest(t, path, scope, func(req *http.Request) {
+				*req = *req.WithContext(caller)
+			})
+			if w.Code == http.StatusOK || w.Header().Get(snajpagentStopFrontierHeader) != "" {
+				t.Fatalf("expired Activity published a result: status %d", w.Code)
+			}
+		}()
+		if contacts != 8 || f.host.hostInspects.Load() != startInspects+9 {
+			t.Fatal("expired Activity retried Inspect or reached the native peer")
+		}
+	})
 }
