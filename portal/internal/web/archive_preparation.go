@@ -13,6 +13,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/aither64/codex-web/codex"
@@ -40,6 +42,15 @@ type archiveCheckResult struct {
 	Count        int                           `json:"blockerCount"`
 	Blockers     []archiveBlocker              `json:"blockers"`
 	MonitorLocal *monitoroperation.LocalSafety `json:"monitorLocal,omitempty"`
+}
+
+// Readiness groups all local monitors into one blocker. Count individual
+// reports for repair progress so a partial batch earns another round.
+func (r archiveCheckResult) repairCount() int {
+	if local := r.MonitorLocal; local != nil && local.CanRequestResolution {
+		return r.Count - 1 + len(local.OperationIDs)
+	}
+	return r.Count
 }
 
 // ValidateMonitorArchiveAuthority reuses the ordinary v2 target/receipt proof.
@@ -1078,9 +1089,10 @@ func (s *Server) runArchivePreparation(ctx context.Context, op lifecycleOperatio
 			if len(value.History) > 16 {
 				value.History = value.History[len(value.History)-16:]
 			}
-			if result.Stage > value.BestStage || (result.Stage == value.BestStage && result.Count < value.BestCount) {
+			remaining := result.repairCount()
+			if result.Stage > value.BestStage || (result.Stage == value.BestStage && remaining < value.BestCount) {
 				value.BestStage = result.Stage
-				value.BestCount = result.Count
+				value.BestCount = remaining
 				value.NoProgress = 0
 			} else {
 				value.NoProgress++
@@ -1123,6 +1135,10 @@ func (s *Server) runArchivePreparation(ctx context.Context, op lifecycleOperatio
 				instructions = roster.LeadInstructions
 			}
 			message := "The user requested archival of this session. Prepare it for archive: pause normal development, repair only the session-owned local blockers below, and finish this turn. Keep the lead available. Do not run archive/delete/stop, change shared infrastructure, rewrite Git history, invent ownership, or edit lifecycle journals/receipts. Do not resume queued user work. If operator input is required, explain why and request it. The portal will independently recheck readiness and retry archival.\n\n"
+			if local := result.MonitorLocal; local != nil && local.CanRequestResolution {
+				ids := local.OperationIDs[:min(12, len(local.OperationIDs))]
+				message += "Check monitor_operation status for each ID below. Inspect the original utility turn and its tool results. Only if the source and every owned cell and tool session have ended, call monitor_operation resolve with operationId, a stable resolutionId, evidence and detail. An exit code or idle turn alone is insufficient. Leave uncertain work unresolved. Do not rerun or interrupt commands.\n" + strings.Join(ids, "\n") + "\n\n"
+			}
 			for index, blocker := range result.Blockers {
 				if index >= 12 {
 					break
@@ -1249,19 +1265,30 @@ func (s *Server) quiescePreparationMonitors(ctx context.Context, op lifecycleOpe
 	}
 	client, _ := s.config.Codex.(monitoroperation.LifecycleClient)
 	lifecycle := monitoroperation.Lifecycle{Store: store, Client: client, Observer: controller}
+	previous := result.MonitorLocal
+	if previous != nil && previous.State == "blocked" && p.Thread != "" && result.Count == len(result.Blockers) &&
+		slices.ContainsFunc(result.Blockers, func(b archiveBlocker) bool { return b.Code == "monitor_local" }) {
+		incarnation, err := session.ObservationIdentity(s.config.Workspace, p.Slug, filepath.Join(s.config.Workspace, "work", p.Slug), originalRoot)
+		if err != nil {
+			return false, err
+		}
+		lifecycle.ArchiveRepairOwner = &monitoroperation.Owner{Slug: p.Slug, RootThreadID: originalRoot, LeadThreadID: p.Thread,
+			RuntimeSchema: summary.Codex.BindingSchema, Socket: s.config.CodexSocket, Incarnation: incarnation}
+	}
 	safety, err := lifecycle.AssessLocalSafety(ctx, p.Slug, originalRoot)
 	if err != nil {
 		return false, err
 	}
-	previous := result.MonitorLocal
 	result.MonitorLocal = &safety
-	if safety.State == "blocked" {
-		return false, errors.New(safety.Reason)
-	}
-	if safety.State == "quiescent" {
+	switch safety.State {
+	case "quiescent":
 		return previous != nil && previous.State != "quiescent", nil
-	}
-	if safety.State != "quiesceable" {
+	case "blocked":
+		if !safety.CanRequestResolution {
+			return false, errors.New(safety.Reason)
+		}
+	case "quiesceable":
+	default:
 		return false, errors.New("Monitor local readiness is unavailable.")
 	}
 	// The capped blocker examples cannot prove that the last coordination check
@@ -1273,6 +1300,9 @@ func (s *Server) quiescePreparationMonitors(ctx context.Context, op lifecycleOpe
 		if blocker.Code == "coordination" {
 			return false, errors.New(blocker.Message)
 		}
+	}
+	if safety.CanRequestResolution {
+		return false, nil // Still blocked. Run the normal bounded repair and full recheck.
 	}
 	authority := monitoroperation.ArchiveAuthority{Slug: p.Slug, RootThreadID: originalRoot, OperationID: p.JournalID, ReceiptID: p.ReceiptID, TargetID: p.TargetID, Mode: op.Options.Mode}
 	lifecycle.AuthorizeArchive = func(call context.Context, a monitoroperation.ArchiveAuthority) error {

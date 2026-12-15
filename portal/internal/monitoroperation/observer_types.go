@@ -8,10 +8,11 @@ import (
 const ObserverSchema = 1
 
 type LocalSafety struct {
-	Diagnostic   *DiagnosticError `json:"-"`
-	State        string           `json:"state"`
-	Reason       string           `json:"reason,omitempty"`
-	OperationIDs []string         `json:"operationIds"`
+	CanRequestResolution bool             `json:"-"`
+	Diagnostic           *DiagnosticError `json:"-"`
+	State                string           `json:"state"`
+	Reason               string           `json:"reason,omitempty"`
+	OperationIDs         []string         `json:"operationIds"`
 }
 
 type ArchiveAuthority struct {

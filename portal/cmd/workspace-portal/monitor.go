@@ -513,9 +513,11 @@ func monitorRecoveryOwner(workspace string, op monitoroperation.Operation, threa
 			progress.RootRecorded && (progress.RetainedThreadID == nil || *progress.RetainedThreadID != op.Owner.RootThreadID) {
 			return monitoroperation.Owner{}, errors.New("monitor recovery lifecycle owner changed")
 		}
-	} else if summary.Archived || summary.Terminal {
+	} else if summary.Archived {
 		return monitoroperation.Owner{}, errors.New("monitor recovery session is retired")
 	}
+	// Completed tracking under work/ can still need monitor evidence before
+	// archive. Only exact status and resolve use this recovery owner.
 	owner := op.Owner
 	if epoch, err := session.SocketIdentity(owner.Socket); err == nil {
 		owner.SocketEpoch = epoch

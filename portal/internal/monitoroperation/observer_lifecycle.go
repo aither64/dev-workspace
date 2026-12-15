@@ -123,6 +123,26 @@ func (l Lifecycle) AssessLocalSafety(ctx context.Context, slug, root string) (Lo
 	return l.assessLocalSafety(ctx, slug, root, operations, l.Store.ListObservers)
 }
 
+// This only permits asking for evidence. Even a confirmed exit and an idle
+// utility cannot prove that every tool session ended. ResolveEffects must
+// still record the lead's evidence before a fresh check can pass.
+func (l Lifecycle) canRequestResolution(ctx context.Context, op Operation) bool {
+	if l.ArchiveRepairOwner == nil || op.Pi != nil || op.Disposition != "" ||
+		!SameLeadOwner(op.Owner, *l.ArchiveRepairOwner) || op.Launch.Receipt == nil ||
+		op.Launch.ThreadID == "" {
+		return false
+	}
+	for _, event := range op.Events {
+		r := event.Report
+		if r.Slot == "terminal" && r.Outcome == "incomplete" && r.StillRunning == "" &&
+			(r.ExitStatus != nil || r.Conclusion != "") {
+			// A terminal report can precede the worker's termination timestamp.
+			return l.ProveQuiescent(ctx, op) == nil
+		}
+	}
+	return false
+}
+
 // Reuse is private to one maintenance call. The post-native observer scan stays
 // fresh: polls, receipts and new observer records can change during native RPCs.
 func (l Lifecycle) assessLocalSafety(ctx context.Context, slug, root string, operations []Operation, listObservers func(context.Context, string) ([]ObserverRecord, error)) (LocalSafety, error) {
@@ -130,6 +150,7 @@ func (l Lifecycle) assessLocalSafety(ctx context.Context, slug, root string, ope
 	l.MaintenanceTiming.startProofs()
 	view := LocalSafety{State: "quiescent", OperationIDs: []string{}}
 	var blockedIDs, attachedIDs []string
+	resolvable := 0
 	block := func(id, reason string, proof error) {
 		if len(blockedIDs) == 0 {
 			l.MaintenanceTiming.block(-1)
@@ -153,6 +174,9 @@ func (l Lifecycle) assessLocalSafety(ctx context.Context, slug, root string, ope
 			continue
 		}
 		if HasUnresolvedEffects(op) {
+			if l.canRequestResolution(ctx, op) {
+				resolvable++
+			}
 			block(op.ID, "native monitor local effects require original resolution", lifecycleDiagnostic(op, "receipt-proof", "uncertain-state", errors.New("native monitor local effects require original resolution"), nil))
 			continue
 		}
@@ -210,6 +234,7 @@ func (l Lifecycle) assessLocalSafety(ctx context.Context, slug, root string, ope
 	}
 	if len(blockedIDs) != 0 {
 		view.State, view.OperationIDs = "blocked", blockedIDs
+		view.CanRequestResolution = resolvable == len(blockedIDs) && len(attachedIDs) == 0
 	} else if len(attachedIDs) != 0 {
 		view.State, view.OperationIDs = "quiesceable", attachedIDs
 	}

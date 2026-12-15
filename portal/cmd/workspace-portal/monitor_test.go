@@ -652,6 +652,15 @@ func TestMonitorRecoveryOwnerRequiresOriginalIncarnationAndJournalRoot(t *testin
 	}
 	op := monitoroperation.Operation{Workspace: binding.workspace, Owner: monitoroperation.Owner{Slug: "test-session", RootThreadID: "lead-thread",
 		Incarnation: incarnation, Socket: filepath.Join(binding.workspace, "native.sock")}}
+	if err := os.WriteFile(filepath.Join(directory, "state.md"), []byte("---\nlifecycle: complete\n---\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := monitorRecoveryOwner(binding.workspace, op, "lead-thread"); err != nil {
+		t.Fatal("completed work still needs original monitor evidence before archival", err)
+	}
+	if _, err := monitoroperation.ResolveLead(binding.workspace, "lead-thread"); err == nil {
+		t.Fatal("completed work gained permission to start new monitors")
+	}
 	locks := filepath.Join(binding.workspace, "worktrees", ".locks")
 	if err := os.MkdirAll(locks, 0700); err != nil {
 		t.Fatal(err)

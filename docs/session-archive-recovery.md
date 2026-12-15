@@ -144,6 +144,14 @@ require a terminal remote run: queued CI may remain queued. There is no remote
 cancel call, fabricated terminal result or unsolicited lead wake. Revival does
 not reattach the reader; a new explicit monitor ID is needed to observe again.
 
+If a native watcher reported `incomplete` with an exit status or CI conclusion
+and no outstanding work listed, browser preparation can ask the original lead
+to check the evidence. The lead can still inspect and resolve its own monitor
+after marking the initiative complete while tracking remains under `work/`.
+It must verify the original attempt and every owned cell and tool session
+before recording a [resolution](dev-sessions.md#monitor-long-verification).
+The portal checks readiness again. The original result stays on record.
+
 A crashed owner or lost request/pipe/group receipt remains unknown and blocks
 removal. Do not reconstruct a cancellation handle from a saved PID. An authorized
 legacy CI attestation can establish exact local completion while preserving the

@@ -240,15 +240,19 @@ func archivePreparationFixture(t *testing.T) (*Server, lifecycleOperation, *arch
 	c := &archiveRepairFixture{browserContractCodex: &browserContractCodex{}, workspace: s.config.Workspace, accepted: map[string]codex.SendReceipt{}}
 	s.config.Codex = c
 	marker := filepath.Join(t.TempDir(), "fixed")
-	blocked, _ := json.Marshal(archiveCheckResult{Schema: 1, Workspace: s.config.Workspace, Slug: "example", Total: 6, Passed: 5, Stage: 1, Count: 1, Blockers: []archiveBlocker{{Code: "unmanaged_entry", Message: "Relocate the hook cache."}}})
+	s.config.DevSession = filepath.Join(t.TempDir(), "dev-session")
+	archiveReadinessFixture(t, s, marker, archiveCheckResult{Schema: 1, Workspace: s.config.Workspace, Slug: "example", Total: 6, Passed: 5, Stage: 1, Count: 1, Blockers: []archiveBlocker{{Code: "unmanaged_entry", Message: "Relocate the hook cache."}}})
+	return s, op, c, marker
+}
+
+func archiveReadinessFixture(t *testing.T, s *Server, marker string, check archiveCheckResult) {
+	t.Helper()
+	blocked, _ := json.Marshal(check)
 	ready, _ := json.Marshal(archiveCheckResult{Schema: 1, Workspace: s.config.Workspace, Slug: "example", Ready: true, Total: 6, Passed: 6, Stage: 6, Blockers: []archiveBlocker{}})
 	script := fmt.Sprintf("#!/bin/sh\n[ \"$1\" = archive-check ] || exit 23\nif [ -f '%s' ]; then\ncat <<'READY'\n%s\nREADY\nelse\ncat <<'BLOCKED'\n%s\nBLOCKED\nfi\n", marker, ready, blocked)
-	helper := filepath.Join(t.TempDir(), "dev-session")
-	if err := os.WriteFile(helper, []byte(script), 0700); err != nil {
+	if err := os.WriteFile(s.config.DevSession, []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
-	s.config.DevSession = helper
-	return s, op, c, marker
 }
 
 func TestArchivePreparationRepairsBeforeHandoffWithoutLifecycleJournal(t *testing.T) {
@@ -920,6 +924,7 @@ type archiveMonitorProofClient struct {
 	native        *monitorWorkerLaunchClient
 	projectReads  int
 	waitForExpiry bool
+	idleErr       error
 }
 
 func (c *archiveMonitorProofClient) ReadProject(ctx context.Context, id string) (codex.ProjectMetadata, error) {
@@ -943,40 +948,161 @@ func (*archiveMonitorProofClient) VerifyHeadlessBootstrap(context.Context, strin
 func (*archiveMonitorProofClient) ProveArchivedThread(context.Context, string, string, string) (workspacecodex.ArchiveState, error) {
 	return workspacecodex.ArchiveActive, nil
 }
-func (*archiveMonitorProofClient) RequireArchiveThreadIdle(context.Context, string, string, workspacecodex.ArchiveState) error {
-	return nil
+func (c *archiveMonitorProofClient) RequireArchiveThreadIdle(context.Context, string, string, workspacecodex.ArchiveState) error {
+	return c.idleErr
 }
 func (*archiveMonitorProofClient) ArchiveThread(context.Context, string) error {
 	return errors.New("archive preparation must not archive native utilities")
+}
+
+func archiveNativeMonitorFixture(t *testing.T, s *Server, op lifecycleOperation, repair *archiveRepairFixture, otherLead bool) (*monitoroperation.Service, monitoroperation.Operation, *archiveMonitorProofClient) {
+	t.Helper()
+	owner, err := monitoroperation.IdentityFor(s.config.Workspace, op.Slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner.Socket, owner.SocketEpoch, owner.RuntimeSchema, owner.OriginTurnID = s.config.CodexSocket, "epoch", 1, "origin"
+	if otherLead {
+		owner.RuntimeSchema, owner.LeadThreadID = 3, "other"
+	}
+	service := ciServiceFixture(t, s, owner)
+	native := &monitorWorkerLaunchClient{projects: map[string]string{}, threads: map[string]codex.ThreadMetadata{}}
+	service.Client = native
+	service.Policy = func(context.Context, monitoroperation.Owner) (monitoroperation.UtilityPolicy, error) {
+		return monitoroperation.UtilityPolicy{PackageRoot: s.config.Workspace, CatalogDigest: strings.Repeat("a", 64), NativeName: "watcher", Model: "gpt-6-luna", Effort: "low", Instructions: "Observe only", Sandbox: "danger-full-access", ApprovalPolicy: "never", MaxConcurrent: 1}, nil
+	}
+	service.Activate = func(context.Context, monitoroperation.Owner, string) error { return nil }
+	id := strings.Repeat("4", 32)
+	utility, err := service.Start(context.Background(), owner.LeadTarget(), monitoroperation.StartRequest{ID: id, Brief: "Retained native proof fixture", Source: monitoroperation.Source{Kind: "local", Argv: []string{"fixture-check"}, Cwd: s.config.Workspace, InputIdentity: "fixture-input", Revision: "fixture-revision", InvocationID: id}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &archiveMonitorProofClient{archiveRepairFixture: repair, native: native}
+	s.config.Codex = client
+	return service, utility, client
+}
+
+type finishedArchiveWatcher struct{}
+
+func (finishedArchiveWatcher) ObserveUtility(context.Context, monitoroperation.Operation) (string, bool, error) {
+	return "completed", true, nil
+}
+
+func TestArchivePreparationMonitorBatchProgress(t *testing.T) {
+	local := &monitoroperation.LocalSafety{State: "blocked", CanRequestResolution: true}
+	check := archiveCheckResult{Count: 2, MonitorLocal: local} // monitors and one unrelated blocker
+	for remaining := 37; remaining > 0; remaining -= 12 {
+		local.OperationIDs = make([]string, remaining)
+		if got := check.repairCount(); got != remaining+1 {
+			t.Fatalf("%d unresolved reports counted as %d repairs", remaining, got)
+		}
+	}
+	local.CanRequestResolution = false
+	if check.repairCount() != check.Count {
+		t.Fatal("unrelated blockers changed the ordinary progress count")
+	}
+}
+
+func TestArchivePreparationRecoversIncompleteMonitor(t *testing.T) {
+	for _, kind := range []string{"resolved", "before observation", "no evidence", "running", "missing report", "unknown delivery", "active utility", "wrong lead", "coordination", "truncated"} {
+		t.Run(kind, func(t *testing.T) {
+			shouldResolve := kind == "resolved" || kind == "before observation"
+			ctx := context.Background()
+			s, op, repair, marker := archivePreparationFixture(t)
+			service, utility, client := archiveNativeMonitorFixture(t, s, op, repair, kind == "wrong lead")
+			exit := 1
+			report := monitoroperation.ReportRequest{Slot: "terminal", Outcome: "incomplete", ExitStatus: &exit, Detail: "Shell syntax error before tests started"}
+			if kind == "running" {
+				report.StillRunning = "tool session 123"
+			}
+			if kind != "missing report" {
+				if _, err := service.Report(ctx, utility.Launch.ThreadID, report); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if kind != "before observation" && kind != "active utility" {
+				delivery := monitoroperation.DeliveryService{Store: service.Store, LockSession: service.LockSession, Observer: finishedArchiveWatcher{}}
+				if err := delivery.Observe(ctx, utility.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tx, err := service.Store.Lock(ctx, utility.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			event := &tx.Operation.Events[0]
+			event.Delivery.Status = "accepted"
+			event.Delivery.Receipt = &codex.SendReceipt{ClientUserMessageID: event.ID, TurnID: "original-delivery"}
+			switch kind {
+			case "unknown delivery":
+				event.Delivery.Status, event.Delivery.Receipt = "submitting", nil
+			case "active utility":
+				client.idleErr = errors.New("still active")
+			}
+			err = tx.Save()
+			tx.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			proof := monitoroperation.Lifecycle{Store: service.Store, Client: client}
+			service.CheckResolution = proof.ProveQuiescent
+			local, err := proof.AssessLocalSafety(ctx, op.Slug, utility.Owner.RootThreadID)
+			if err != nil || local.State != "blocked" || client.projectReads != 0 {
+				t.Fatal(local, err)
+			}
+			check := archiveCheckResult{Schema: 1, Workspace: s.config.Workspace, Slug: op.Slug, Total: 6, Passed: 5, Stage: 2, Count: 1, Blockers: []archiveBlocker{{Code: "monitor_local", Message: local.Reason}}, MonitorLocal: &local}
+			if kind == "coordination" {
+				check.Blockers = append(check.Blockers, archiveBlocker{Code: "coordination", Message: "busy"})
+				check.Count++
+			} else if kind == "truncated" {
+				check.Count++
+			}
+			archiveReadinessFixture(t, s, marker, check)
+			repair.onSend = func(_ int) {
+				prep, _ := s.archivePreparationFor(op.Slug)
+				if prep.Check.Ready || prep.Check.MonitorLocal.State != "blocked" || !strings.Contains(prep.Message, utility.ID) || !strings.Contains(prep.Message, "resolve") || !strings.Contains(prep.Message, "tool session") {
+					t.Fatal("repair missed the original evidence or bypassed readiness", prep.Message)
+				}
+				if !shouldResolve {
+					return
+				}
+				resolved, err := service.ResolveEffects(ctx, prep.Thread, monitoroperation.ResolutionRequest{OperationID: utility.ID, ResolutionID: strings.Repeat("b", 32), Evidence: []string{"Command exited 1, all calls joined"}, Detail: "No outstanding work"})
+				if err != nil || !reflect.DeepEqual(resolved.Events[0].Report, report) || resolved.Events[0].Delivery.Status != "accepted" {
+					t.Fatal("original evidence changed", err)
+				}
+				if err := os.WriteFile(marker, nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err = s.runArchivePreparation(ctx, op)
+			prep, _ := s.archivePreparationFor(op.Slug)
+			if shouldResolve {
+				if err != nil || prep.State != "archiving" || prep.ReceiptID != op.ReceiptID || repair.sends != 1 || !prep.Check.Ready || len(prep.History) != 2 || client.projectReads != 3 {
+					t.Fatalf("recheck failed: %v, state %s, sends %d, proofs %d", err, prep.State, repair.sends, client.projectReads)
+				}
+				return
+			}
+			want := 0
+			if kind == "no evidence" {
+				want = 3
+			}
+			if err == nil || prep.active() || prep.State == "archiving" || repair.sends != want {
+				t.Fatalf("err %v, state %s, sends %d", err, prep.State, repair.sends)
+			}
+		})
+	}
 }
 
 func TestArchivePreparationReusesQuiescentCheckWithinAdmission(t *testing.T) {
 	for _, typed := range []bool{true, false} {
 		t.Run(fmt.Sprintf("typed=%t", typed), func(t *testing.T) {
 			s, op, repair, _ := archivePreparationFixture(t)
-			owner, err := monitoroperation.IdentityFor(s.config.Workspace, op.Slug)
-			if err != nil {
-				t.Fatal(err)
-			}
-			owner.Socket, owner.SocketEpoch, owner.RuntimeSchema, owner.OriginTurnID = s.config.CodexSocket, "epoch", 1, "origin"
-			service := ciServiceFixture(t, s, owner)
-			native := &monitorWorkerLaunchClient{projects: map[string]string{}, threads: map[string]codex.ThreadMetadata{}}
-			service.Client = native
-			service.Policy = func(context.Context, monitoroperation.Owner) (monitoroperation.UtilityPolicy, error) {
-				return monitoroperation.UtilityPolicy{PackageRoot: s.config.Workspace, CatalogDigest: strings.Repeat("a", 64), NativeName: "watcher", Model: "gpt-6-luna", Effort: "low", Instructions: "Observe only", Sandbox: "danger-full-access", ApprovalPolicy: "never", MaxConcurrent: 1}, nil
-			}
-			service.Activate = func(context.Context, monitoroperation.Owner, string) error { return nil }
-			id := strings.Repeat("4", 32)
-			utility, err := service.Start(context.Background(), owner.RootThreadID, monitoroperation.StartRequest{ID: id, Brief: "Retained native proof fixture", Source: monitoroperation.Source{Kind: "local", Argv: []string{"fixture-check"}, Cwd: s.config.Workspace, InputIdentity: "fixture-input", Revision: "fixture-revision", InvocationID: id}})
-			if err != nil {
-				t.Fatal(err)
-			}
+			service, utility, client := archiveNativeMonitorFixture(t, s, op, repair, false)
+			owner := utility.Owner
 			zero := 0
-			if _, err = service.Report(context.Background(), utility.Launch.ThreadID, monitoroperation.ReportRequest{Slot: "terminal", Outcome: "passed", ExitStatus: &zero}); err != nil {
+			if _, err := service.Report(context.Background(), utility.Launch.ThreadID, monitoroperation.ReportRequest{Slot: "terminal", Outcome: "passed", ExitStatus: &zero}); err != nil {
 				t.Fatal(err)
 			}
-			client := &archiveMonitorProofClient{archiveRepairFixture: repair, native: native}
-			s.config.Codex = client
 			local, err := (monitoroperation.Lifecycle{Store: service.Store, Client: client}).AssessLocalSafety(context.Background(), op.Slug, owner.RootThreadID)
 			if err != nil || local.State != "quiescent" || client.projectReads != 1 {
 				t.Fatalf("fixture did not prove native safety: %+v reads%d err%v", local, client.projectReads, err)

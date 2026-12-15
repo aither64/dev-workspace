@@ -117,6 +117,9 @@ type Lifecycle struct {
 	AuthorizeArchive      func(context.Context, ArchiveAuthority) error
 	Now                   func() time.Time
 	PiProof               PiLifecycleVerifier
+
+	// Only browser preparation can ask its retained lead to reconcile evidence.
+	ArchiveRepairOwner *Owner
 }
 
 // Pi lifecycle proof is domain tagged and current, never the legacy absence of
