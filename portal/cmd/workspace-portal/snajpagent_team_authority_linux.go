@@ -36,10 +36,10 @@ func installedSnajpagentSupervisorTeam(ctx context.Context, instance, auth strin
 		return nil
 	}
 	paths, err := readSnajpagentTeamPaths(authority.HostHelper)
-	if err != nil || paths.check(ctx, app, authority, "") != nil {
+	if err != nil || paths.checkCurrent(ctx, app, authority, "") != nil {
 		return nil
 	}
-	policy, err := agentteams.LoadInstalled(app)
+	catalog, err := loadSnajpagentTeamCatalog(app)
 	if err != nil {
 		return nil
 	}
@@ -49,7 +49,7 @@ func installedSnajpagentSupervisorTeam(ctx context.Context, instance, auth strin
 	}
 	options := serveOptions{transitionLock: filepath.Join(paths.UserStateRoot, "transition.lock")}
 	config := portalweb.SnajpagentTeamConfig{PackageRoot: app, HostStateRoot: authority.StateRoot, AuthorityDir: paths.AuthorityDir,
-		Catalog: policy.Catalog, IRCWatchPaths: []string{snajpagentNewAuthorityPath, paths.Registry, paths.HostProfile, options.transitionLock}, Scope: portalweb.SnajpagentReceiptScope{
+		Catalog: catalog, IRCWatchPaths: []string{snajpagentNewAuthorityPath, paths.Registry, paths.HostProfile, options.transitionLock}, Scope: portalweb.SnajpagentReceiptScope{
 			WorkspaceName: authority.WorkspaceName, Workspace: authority.WorkspaceRoot, UserStateRoot: paths.UserStateRoot,
 		}, Check: func(ctx context.Context, transition *os.File, write bool) error {
 			if !validSnajpagentColdTransition(options, transition) || (write && authority.GatewayTurns != "write") {
@@ -58,7 +58,9 @@ func installedSnajpagentSupervisorTeam(ctx context.Context, instance, auth strin
 			if err := maintenance.RequireAdmission(paths.UserStateRoot, paths.HostProfile, authority.WorkspaceRoot); err != nil {
 				return err
 			}
-			return paths.check(ctx, app, authority, native)
+			// The canonical startup app supplies this invocation's immutable
+			// catalog. Recheck current authority and selection on every use.
+			return paths.checkCurrent(ctx, app, authority, native)
 		}}
 	return portalweb.SnajpagentSupervisorTeam(config, authority.HostHelper)
 }
@@ -91,14 +93,35 @@ func (paths snajpagentTeamPaths) verifyPackage(app string, authority snajpagentN
 	if enabled, err := supervisor.ReadManagedSessionMarker(app); err != nil || !enabled {
 		return errSnajpagentNewAuthority
 	}
-	policy, err := agentteams.LoadInstalled(app)
-	if err != nil || !policy.Managed || policy.Catalog == nil || !policy.Catalog.FullExecutionAccess() {
-		return errSnajpagentNewAuthority
-	}
 	return nil
 }
 
+func loadSnajpagentTeamCatalog(app string) (*agentteams.Catalog, error) {
+	policy, err := agentteams.LoadInstalled(app)
+	if err != nil || !policy.Managed || policy.Catalog == nil || !policy.Catalog.FullExecutionAccess() {
+		return nil, errSnajpagentNewAuthority
+	}
+	return policy.Catalog, nil
+}
+
 func (paths snajpagentTeamPaths) check(ctx context.Context, app string, authority snajpagentNewAuthority, expectedNative string) error {
+	if err := paths.verifyCurrent(app, authority, expectedNative); err != nil {
+		return err
+	}
+	if _, err := loadSnajpagentTeamCatalog(app); err != nil {
+		return err
+	}
+	return workspaceRegistrationCheck(paths.Registry)(ctx, authority.WorkspaceName, authority.WorkspaceRoot)
+}
+
+func (paths snajpagentTeamPaths) checkCurrent(ctx context.Context, app string, authority snajpagentNewAuthority, expectedNative string) error {
+	if err := paths.verifyCurrent(app, authority, expectedNative); err != nil {
+		return err
+	}
+	return workspaceRegistrationCheck(paths.Registry)(ctx, authority.WorkspaceName, authority.WorkspaceRoot)
+}
+
+func (paths snajpagentTeamPaths) verifyCurrent(app string, authority snajpagentNewAuthority, expectedNative string) error {
 	current, err := loadInstalledSnajpagentNewAuthority()
 	if err != nil || current != authority || int(os.Geteuid()) != current.OwnerUID || current.Schema != snajpagentGatewayTurnsSchema {
 		return errSnajpagentNewAuthority
@@ -107,8 +130,5 @@ func (paths snajpagentTeamPaths) check(ctx context.Context, app string, authorit
 	if err != nil || reopened != paths {
 		return errSnajpagentNewAuthority
 	}
-	if err := paths.verifyPackage(app, current, expectedNative); err != nil {
-		return err
-	}
-	return workspaceRegistrationCheck(paths.Registry)(ctx, current.WorkspaceName, current.WorkspaceRoot)
+	return paths.verifyPackage(app, current, expectedNative)
 }
