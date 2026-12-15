@@ -117,7 +117,7 @@ func decodeIRCObservations(state message) ([]IRCObservation, error) {
 				return nil, err
 			}
 			var observed IRCObservation
-			if !row.read("endpoint", &observed.Endpoint) || !row.read("connected", &observed.Connected) {
+			if !row.read("endpoint", &observed.Endpoint) {
 				return nil, ErrProtocol
 			}
 			if !strings.HasPrefix(observed.Endpoint, "team/") || !lowerHex(strings.TrimPrefix(observed.Endpoint, "team/"), 32) {
@@ -128,6 +128,21 @@ func decodeIRCObservations(state message) ([]IRCObservation, error) {
 				(catalog == "channels") != (observed.Route.Room != "") ||
 				(catalog == "queries") != (observed.Route.Peer != "") {
 				return nil, ErrProtocol
+			}
+			// Native STATE publishes both connection roles. A null role has
+			// not reported a connection for this generation.
+			connected, err := decodeObject(row["connected"])
+			if err != nil || len(connected) != 2 {
+				return nil, ErrProtocol
+			}
+			for _, identity := range []string{"agent", "operator"} {
+				var online bool
+				if !bytes.Equal(connected[identity], []byte("null")) && !connected.read(identity, &online) {
+					return nil, ErrProtocol
+				}
+				if identity == observed.Route.Identity {
+					observed.Connected = online
+				}
 			}
 			if catalog == "channels" && !bytes.Equal(row["joined"], []byte("null")) && !row.read("joined", &observed.Joined) {
 				return nil, ErrProtocol
