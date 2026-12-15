@@ -13,6 +13,8 @@ class DevSessionTest < Minitest::Test
 
   def test_snajpagent_live_delete_after_revive_preserves_invocation_chain
     assert_managed_delete_retains_selectors(cohort: true, resumed: true)
+    assert_managed_delete_retains_selectors(cohort: true, resumed: :legacy)
+    assert_managed_delete_retains_selectors(cohort: false, resumed: :legacy)
   end
 
   def test_snajpagent_fork_delete_requires_absence_in_original_and_retired_selectors
@@ -21,6 +23,17 @@ class DevSessionTest < Minitest::Test
 
   def test_snajpagent_archived_fork_delete_preserves_the_original_archive_selector
     assert_managed_delete_retains_selectors(cohort: false, kind: 'fork', archived: true)
+    assert_managed_delete_retains_selectors(cohort: false, kind: 'fork', archived: true, resumed: true)
+  end
+
+  def test_snajpagent_archived_new_delete_preserves_original_input
+    assert_managed_delete_retains_selectors(cohort: false, archived: true)
+  end
+
+  def test_snajpagent_delete_rejects_unproved_resume_continuations
+    %i[stale_resume pending_resume missing_resume invalid_resume_schema unproved_resume].each do |invalid|
+      assert_managed_delete_retains_selectors(cohort: false, kind: 'fork', archived: true, resumed: true, invalid:)
+    end
   end
 
   def test_snajpagent_plan_delete_keeps_the_original_input
@@ -114,14 +127,13 @@ class DevSessionTest < Minitest::Test
         'schema' => 1, 'phase' => 'sampled', 'operation_id' => archive_operation || operation, 'prepare' => {'Generation' => 0},
         'sample' => {'target' => {'session' => {'Workspace' => workspace, 'Slug' => slug, 'Incarnation' => 'b' * 64}},
                      'receipt_id' => receipt_id, 'receipt_sha256' => Digest::SHA256.hexdigest(receipt_bytes),
-                     'lead_incarnation' => 'd' * 64, 'initial_seq' => initial_sequence,
+                     'lead_incarnation' => 'd' * 64, 'journal' => {}, 'initial_seq' => initial_sequence,
                      'initial_request_id' => invalid == :operation ? '5' * 32 : input_operation}
       }
       if cohort
         original_roster = JSON.generate({'schema' => 6, 'irc' => {'state' => 'enabled'}}) + "\n"
         revoked_roster = JSON.generate({'schema' => 6, 'irc' => {'state' => 'revoked'}}) + "\n"
         sample['schema'] = 4
-        sample['sample']['journal'] = {}
         sample['cohort'] = {'roster_sha256' => Digest::SHA256.hexdigest(original_roster.chomp),
                             'irc' => {'state' => 'enabled'}, 'members' => [{'sampled' => {}}]}
       end
@@ -129,13 +141,35 @@ class DevSessionTest < Minitest::Test
         sample['schema'] = 5
         sample['sample']['owner'] = {'SessionID' => lead, 'InstanceID' => '4' * 32}
         sample['sample']['worker'] = {'worker' => {'request_id' => 'fixture'}, 'host' => {'version' => 1}}
-        sample['completed_resume'] = {
-          'request' => {'operation_id' => 'b' * 64, 'spec' => {}, 'cohort' => {'members' => [{}]},
-                        'archive' => {'archive_operation' => 'c' * 64, 'archive_sha256' => 'd' * 64}},
-          'phase' => 'ready', 'host' => {}, 'running' => {}, 'supervisor' => sample.dig('sample', 'worker', 'host'),
-          'worker' => sample.dig('sample', 'worker', 'worker'), 'owner' => sample.dig('sample', 'owner'),
-          'members' => [{'worker' => {}, 'ready' => {}}]
+        resume_request = {'operation_id' => 'b' * 64, 'spec' => {}}
+        resume_request['cohort'] = {'members' => [{}]} if cohort
+        if resumed != :legacy
+          resume_request['archive'] = {'archive_operation' => 'c' * 64, 'archive_sha256' => 'd' * 64}
+        end
+        completed_resume = {
+          'request' => resume_request, 'phase' => cohort ? 'ready' : 'lead-proved',
+          'host' => {}, 'running' => {}, 'supervisor' => sample.dig('sample', 'worker', 'host'),
+          'worker' => sample.dig('sample', 'worker', 'worker'), 'owner' => sample.dig('sample', 'owner')
         }
+        completed_resume['members'] = [{'worker' => {}, 'ready' => {}}] if cohort
+        sample['completed_resume'] = completed_resume
+        continuation['schema'] = cohort ? 3 : 2
+        continuation['schema'] = 4 if resume_request.key?('archive')
+        continuation['resume'] = completed_resume.dup
+        case invalid
+        when :stale_resume
+          continuation['resume']['request'] = resume_request.merge('operation_id' => 'f' * 64)
+        when :pending_resume
+          continuation['resume']['phase'] = 'worker-issued'
+        when :missing_resume
+          continuation.delete('resume')
+        when :invalid_resume_schema
+          continuation['schema'] = 1
+        when :unproved_resume
+          sample.delete('completed_resume')
+          sample['schema'] = 1
+          continuation['schema'] = 1
+        end
       end
       sample.merge!('phase' => 'drained', 'prepare' => {'Generation' => 7}, 'receipt' => {}, 'drained' => {}) if archived
       paths = runner.send(:snajpagent_removal_paths, slug, {'snajpagent' => sample, 'snajpagent_tracking' => {},
@@ -273,6 +307,16 @@ class DevSessionTest < Minitest::Test
       end
       assert_equal('retained workspace claim', File.read(shared))
       assert_equal(Digest::SHA256.hexdigest(operation), runner.send(:completed_removal_history, slug))
+      if resumed && archived
+        moved = File.join(recovery, 'snajpagent-selectors', 'continuation.json')
+        stale = continuation.merge('resume' => continuation.fetch('resume').merge('phase' => 'worker-issued'))
+        stale_bytes = JSON.generate(stale)
+        File.write(moved, stale_bytes)
+        marker.fetch('snajpagent_selectors')['continuation'] = Digest::SHA256.hexdigest(stale_bytes)
+        error = assert_raises(DevSession::Error) { runner.send(:verify_completed_snajpagent_removal!, slug, marker) }
+        assert_equal('invalid managed snajpagent removal evidence', error.message)
+        File.write(moved, expected.fetch('continuation'))
+      end
       if fork
         refute(marker.fetch('snajpagent_selectors').key?('input'))
         stray = File.join(recovery, 'snajpagent-selectors', 'input.json')
