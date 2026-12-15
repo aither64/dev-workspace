@@ -350,7 +350,7 @@ func (s *Server) resolveSnajpagentProtectedGoals(ctx context.Context, slug strin
 		return target, sessionlaunch.ErrHeld
 	}
 	if grant.audience.archived {
-		return s.resolveSnajpagentArchivedHistory(ctx, scope, grant, transport)
+		return target, sessionlaunch.ErrHeld
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	stopServer := context.AfterFunc(s.operationContext, cancel)
@@ -1202,6 +1202,7 @@ func (s *Server) snajpagentArchivedHistoryLanding(w http.ResponseWriter, req *ht
 	summary := archived.tracking
 	data := pageData{
 		ProtectedLead: true, ProtectedNavigation: true, ProtectedPaging: true,
+		ProtectedTurns:  runtime.services.protected.turns,
 		MaxMessageBytes: session.MaxMessageBytes, SessionBackend: string(snajpagentNewBackend), ConversationScope: grant.scope,
 		Session: &summary,
 	}
@@ -1978,6 +1979,9 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 	scope := s.snajpagentHistoryScope(slug)
 	if grant == nil || transport == nil || grant.audience.receipt != scope {
 		return target, sessionlaunch.ErrHeld
+	}
+	if grant.audience.archived {
+		return s.resolveSnajpagentArchivedHistory(ctx, scope, grant, transport)
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	stopServer := context.AfterFunc(s.operationContext, cancel)

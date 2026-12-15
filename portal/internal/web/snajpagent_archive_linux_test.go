@@ -1230,6 +1230,106 @@ func TestSnajpagentArchivedHistoryJoinsTerminalStoppedProof(t *testing.T) {
 	}
 }
 
+func TestSnajpagentArchivedForkMountedHistory(t *testing.T) {
+	f, receipt := newRetainedForkArchiveFixture(t, "/nix/store/"+strings.Repeat("a", 32)+"-fixture")
+	_, recovery, terminal := writeTerminalSnajpagentArchiveFixture(t, f, false)
+	f.config.SnajpagentHistory.protected.paging = true
+	f.config.SnajpagentHistory.protected.turns = true
+	f.openMounted(t, func(ctx context.Context) error { return ctx.Err() }, func(ctx context.Context) error { return ctx.Err() })
+	f.server.config.SnajpagentNew = &SnajpagentNewServices{ManagedSessionV1: true}
+
+	// Supply the native reply while exercising the mounted route, persisted
+	// Fork receipt, stopped journal pin, proof decoder and publication checks.
+	userID := strings.Repeat("3", 32)
+	itemID := strings.Repeat("6", 32)
+	answerID := strings.Repeat("8", 32) + "/0"
+	seed := receipt.Request.Fork.Seed
+	reply, err := json.Marshal(map[string]any{
+		"page_watermark": map[string]any{"seq": f.stopped.Sequence, "end": f.stopped.End, "sha256": f.stopped.SHA256},
+		"proofs": []map[string]any{
+			{"fork": 1, "seq": 2, "request_id": userID, "turn_id": strings.Repeat("7", 32),
+				"response_id": strings.Repeat("5", 32), "item_id": itemID},
+			{"v": 4, "policy": 1, "instance": f.lead.Owner.InstanceID, "turn": strings.Repeat("9", 32),
+				"kind": "direct", "start": 10, "outcome": "turn_completed", "input": map[string]any{"seq": 10, "source": "terminal"},
+				"close":   map[string]any{"seq": 14, "end": 1024, "sha256": planDigest("closed turn")},
+				"receipt": map[string]any{"seq": 15, "end": 2048, "sha256": planDigest("sealed turn")},
+				"items": []map[string]any{
+					{"seq": 10, "id": "event/10/input_received", "role": "user"},
+					{"seq": 11, "id": "event/11/tool_started", "role": "tool"},
+					{"seq": 13, "id": answerID, "role": "assistant"},
+				}},
+		},
+		"rows": []map[string]string{
+			{"id": "fork/" + userID + "/user", "role": "user", "text": seed.User},
+			{"id": "fork/" + itemID + "/assistant", "role": "assistant", "text": seed.Assistant},
+			{"id": "event/10/input_received", "role": "user", "text": "later question"},
+			{"id": "event/11/tool_started", "role": "tool", "text": "Tool started"},
+			{"id": answerID, "role": "assistant", "text": "later answer"},
+		},
+		"next_before": 0, "more": false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := fmt.Sprintf(`#!/bin/sh
+set -eu
+test "$1" = --internal-history-v1
+test "$4" = protected
+printf '{"type":"protected_ready","session":"%%s"}\n' "$3"
+while IFS= read -r request; do
+  printf '{"type":"protected_turns_page","session":"%%s","request":%%s,%%s\n' "$3" "$request" '%s'
+done
+`, reply[1:])
+	executable := f.stopped.Executable
+	if err := os.MkdirAll(filepath.Dir(executable), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(executable, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	token := f.mountedLanding(t)
+	landing := f.mountedRequest(t, "/"+f.audience.receipt.Slug+"/", "", nil)
+	if landing.Code != http.StatusOK || !strings.Contains(landing.Body.String(), `data-protected-turns="true"`) {
+		t.Fatal("archived landing did not select the turns renderer")
+	}
+	root := "/codex/conversations/" + f.audience.receipt.Slug
+	for range 2 {
+		res := f.mountedRequest(t, root+"/thread/page", token, nil)
+		var page backend.TranscriptPage
+		if err := json.Unmarshal(res.Body.Bytes(), &page); err != nil || res.Code != http.StatusOK ||
+			res.Header().Get("Cache-Control") != "no-store" || res.Header().Get(snajpagentSendFrontierHeader) != "" ||
+			page.ThreadID != seed.Child || page.Status != "idle" || page.HasOlder || page.OlderCursor != nil ||
+			len(page.Entries) != 5 || page.Entries[0].ItemID != "fork/"+userID+"/user" || page.Entries[0].Text != seed.User ||
+			page.Entries[1].ItemID != "fork/"+itemID+"/assistant" || page.Entries[1].Text != seed.Assistant ||
+			page.Entries[2].ItemID != "event/10/input_received" || page.Entries[2].Text != "later question" ||
+			page.Entries[3].ItemID != "event/11/tool_started" || page.Entries[3].Kind != "tool" || page.Entries[3].Text != "Tool started" ||
+			page.Entries[4].ItemID != answerID || page.Entries[4].Text != "later answer" {
+			t.Fatalf("archived Fork page = %d %s, %v", res.Code, res.Body, err)
+		}
+	}
+	deny := func(path, scope, method string) {
+		t.Helper()
+		res := f.mountedRequest(t, path, scope, func(r *http.Request) { r.Method = method })
+		if res.Code != http.StatusNotFound || strings.Contains(res.Body.String(), seed.User) ||
+			strings.Contains(res.Body.String(), seed.Assistant) {
+			t.Fatalf("archived %s %s = %d %s", method, path, res.Code, res.Body)
+		}
+	}
+	deny(root+"/thread/page", strings.Repeat("1", 64), http.MethodGet)
+	deny(root+"/thread/page", token, http.MethodPost)
+	deny(root+"/goal", token, http.MethodGet)
+	deny(root+"/message", token, http.MethodPost)
+	if err := os.WriteFile(recovery, bytes.Replace(terminal, []byte(`"phase":"archived"`), []byte(`"phase":"prepared"`), 1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	deny(root+"/thread/page", token, http.MethodGet)
+	deny(root+"/thread/page", token, http.MethodGet)
+	if grant, _ := f.server.snajpagentHistory.observedHistoryGrant(f.audience.receipt); grant != nil || f.opens.Load() != 0 {
+		t.Fatal("terminal drift retained the grant or archived paging opened live history")
+	}
+}
+
 func TestSnajpagentArchivePreflightStopAndLateRow(t *testing.T) {
 	for _, outcome := range []stop.TerminalKind{stop.TurnCompletedSilent, stop.TurnInterrupted} {
 		t.Run(string(outcome), func(t *testing.T) {
@@ -1580,7 +1680,7 @@ func TestSnajpagentArchiveQueueRequiresExactEmptyCut(t *testing.T) {
 	}
 }
 
-func newRetainedForkArchiveFixture(t *testing.T) (*archiveFixture, snajpagentCreationReceipt) {
+func newRetainedForkArchiveFixture(t *testing.T, launchApp ...string) (*archiveFixture, snajpagentCreationReceipt) {
 	t.Helper()
 	if os.Geteuid() == 0 {
 		t.Skip("the managed owner requires a non-root workspace UID")
@@ -1593,6 +1693,9 @@ func newRetainedForkArchiveFixture(t *testing.T) (*archiveFixture, snajpagentCre
 	receipt.Request.PreparationID, receipt.Request.PreparationDigest = "", ""
 	receipt.Request.HostProvider, receipt.Request.Sensitive = "fixture-gateway", false
 	spec.Descriptor.AppStorePath = s.config.PackageRoot
+	if len(launchApp) == 1 {
+		spec.Descriptor.AppStorePath = launchApp[0]
+	}
 	spec.WorkspaceUID = uint32(os.Geteuid())
 	spec.InitialOperationID, spec.Worker.Fork = seed.Seed.Operation, seed.Seed
 	commitment, err := receipt.managedCommitment()
