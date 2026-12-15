@@ -307,6 +307,11 @@ exit alone does not establish completion of that work. This grants no new kill
 or rerun authority. A utility that ends without reporting produces an incomplete
 outcome.
 
+When a command attempt exits with a nonzero status and all owned work has
+ended, report `failed` with that exit status. This includes shell and launcher
+errors that prevent the tests from starting. Describe any checks that never
+ran in `detail`.
+
 New terminal `passed` or `failed` reports require empty or omitted
 `stillRunning`. Put details of completed work in `detail` and `evidence`; even the
 text `none` is a nonempty still-running value. A canceled command or CI run can

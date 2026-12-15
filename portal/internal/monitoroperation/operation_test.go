@@ -466,13 +466,28 @@ func TestOperationAdmissionDoesNotWaitForUnrelatedNativeTransaction(t *testing.T
 	}
 }
 
+func TestLocalLaunchFitsRetainedEnvelopeLimit(t *testing.T) {
+	// This large request fit the previous package's 40 KiB envelope.
+	id := strings.Repeat("a", 32)
+	arg := strings.Repeat("x", 4096)
+	op := Operation{ID: id, Brief: strings.Repeat("b", 20000), CancellationScope: strings.Repeat("c", 2400),
+		Source: Source{Kind: "local", InvocationID: id, Cwd: "/workspace/project", InputIdentity: "input", Revision: "rev",
+			Argv: []string{"fixture-check", arg, arg, arg, arg[:2000]}}}
+	if err := ValidateStart(StartRequest{id, op.Brief, op.Source, op.CancellationScope}); err != nil {
+		t.Fatal(err)
+	}
+	if size := len(initialLaunch(op).Envelope); size > 40*1024 {
+		t.Fatalf("launch exceeds retained limit at %d bytes", size)
+	}
+}
+
 func TestLocalLaunchAssignsExecutionWithoutTreatingReceiptAsCommandProof(t *testing.T) {
 	s, f, req, _ := operationFixture(t)
 	op, err := s.Start(context.Background(), "lead", req)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, instruction := range []string{"Run Source.argv exactly once in Source.cwd", "it does not start the source command for you", "Do not poll monitor_operation status", "Reports must omit id, operationId", "canceled before command launch"} {
+	for _, instruction := range []string{"Run Source.argv exactly once in Source.cwd", "it does not start the source command for you", "Do not poll monitor_operation status", "Reports must omit id, operationId", "canceled before command launch", "nonzero exit", "shell syntax error"} {
 		if !strings.Contains(op.Launch.Envelope, instruction) {
 			t.Fatalf("missing utility contract: %s", instruction)
 		}

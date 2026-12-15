@@ -190,6 +190,12 @@ the following verification assignment defines the command to execute. Do not
 poll your own operation status waiting for command progress. Never repeat an
 attempt whose launch or result is uncertain.
 
+If the tool takes a shell string, quote each argument separately, including
+any script passed to `bash -c`. Once all owned work has ended, report a
+nonzero exit as `failed` with the actual `exitStatus`. This includes a shell
+syntax error or a launcher failure before the tests start. Say which checks
+never ran in `detail`.
+
 Run only the assigned operation, or observe the specified existing run. Preserve
 the exact command's exit status when capturing output. Use blocking waits where
 possible and bounded status reads otherwise; do not repeatedly dump full logs.
