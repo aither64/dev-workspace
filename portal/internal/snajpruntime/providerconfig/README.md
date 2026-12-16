@@ -22,6 +22,19 @@ no file or network reads. Treat profile configuration as distinct from local
 enrollment, account entitlement and a successful provider request. Keep the
 INI within the host and use the native owner for changes to a running session.
 
+`PrepareFixedGateway` renders the gateway alone for newly frozen fixed Team
+IRC workers. The native protected reader requires retained API-key snapshots
+for every configured provider. The usual subscription stanza would make these
+pages unavailable even with the gateway selected. The launcher still supplies
+the private workspace auth directory. The native auth-directory observation
+is optional for this gateway configuration, and subscription enrollment is a
+separate check for subscription consumers.
+
+The portal appends the worker's saved IRC identities before comparing the
+configuration digest. It can reproduce the earlier two-profile INI for a
+receipt or roster row that committed those exact bytes. Existing workers
+retain their original configuration and grants through recovery.
+
 `TestNativeConfigParsing` uses the pinned executables' local `login status`
 command with a disposable dotdir and a synthetic gateway key. Set
 `SNAJPAGENT_CONFIG_MASTER_BIN` to the upstream master package at `a7c2d628` and

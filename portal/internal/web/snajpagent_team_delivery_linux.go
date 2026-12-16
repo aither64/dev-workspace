@@ -179,12 +179,8 @@ func (s *Server) stageSnajpagentMemberConfig(ctx context.Context, directory stri
 	if err != nil || checkInstalledSnajpagentEnrollment(ctx, config, s.config.SnajpagentNew) != nil {
 		return teamruntime.ErrSnajpagentTeamHeld
 	}
-	prepared, err := providerconfig.Prepare(config)
+	ini, err := acceptedSnajpagentTeamIRCConfig(config, member.Incarnation, member.ConfigDigest)
 	if err != nil {
-		return err
-	}
-	prepared.INI = snajpagentTeamIRCConfig(prepared.INI, member.Incarnation)
-	if planDigest(string(prepared.INI)) != member.ConfigDigest {
 		return teamruntime.ErrSnajpagentTeamHeld
 	}
 	for _, path := range []string{directory, filepath.Join(directory, "dotdir"), filepath.Join(directory, "requests")} {
@@ -199,12 +195,12 @@ func (s *Server) stageSnajpagentMemberConfig(ctx context.Context, directory stri
 		}
 	}
 	path := filepath.Join(directory, "config.ini")
-	if err := verifySnajpagentNewConfig(path, prepared.INI); errors.Is(err, os.ErrNotExist) {
-		if err := publishSnajpagentPrivateFile(path, prepared.INI); err != nil && !errors.Is(err, os.ErrExist) {
+	if err := verifySnajpagentNewConfig(path, ini); errors.Is(err, os.ErrNotExist) {
+		if err := publishSnajpagentPrivateFile(path, ini); err != nil && !errors.Is(err, os.ErrExist) {
 			return err
 		}
 	}
-	return verifySnajpagentNewConfig(path, prepared.INI)
+	return verifySnajpagentNewConfig(path, ini)
 }
 
 func (op *SnajpagentTeamScope) publishMemberReady(ctx context.Context, member teamruntime.SnajpagentRosterMember, result teamruntime.SnajpagentTeamAssignmentResult, check func(context.Context) error) error {

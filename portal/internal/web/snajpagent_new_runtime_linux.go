@@ -803,12 +803,11 @@ func snajpagentMayHaveWorker(phase sessionlaunch.Phase) bool {
 	}
 }
 
-func snajpagentAcceptedProvider(config providerconfig.Config, receipt snajpagentCreationReceipt,
+func prepareSnajpagentLeadConfig(config providerconfig.Config, identity snajpagentCreationIdentity,
 	menu *providerconfig.LaunchMenu,
 ) ([]byte, error) {
-	request := receipt.Request
-	if config.Primary != (providerconfig.Selection{Profile: request.Profile, Model: providerconfig.Model{ID: request.Model, Effort: request.Effort}}) {
-		return nil, sessionlaunch.ErrConflict
+	if menu == nil && identity.IRCControlVersion == 1 {
+		return prepareSnajpagentTeamIRCConfig(config, identity.LeadIncarnation, true)
 	}
 	var prepared providerconfig.Prepared
 	var err error
@@ -820,13 +819,30 @@ func snajpagentAcceptedProvider(config providerconfig.Config, receipt snajpagent
 	if err != nil {
 		return nil, err
 	}
-	if receipt.Snajpagent.IRCControlVersion == 1 {
-		prepared.INI = snajpagentTeamIRCConfig(prepared.INI, receipt.Snajpagent.LeadIncarnation)
-	}
-	if planDigest(string(prepared.INI)) != receipt.Snajpagent.ConfigDigest {
-		return nil, sessionlaunch.ErrConflict
+	if identity.IRCControlVersion == 1 {
+		return snajpagentTeamIRCConfig(prepared.INI, identity.LeadIncarnation), nil
 	}
 	return prepared.INI, nil
+}
+
+func snajpagentAcceptedProvider(config providerconfig.Config, receipt snajpagentCreationReceipt,
+	menu *providerconfig.LaunchMenu,
+) ([]byte, error) {
+	request, identity := receipt.Request, receipt.Snajpagent
+	if config.Primary != (providerconfig.Selection{Profile: request.Profile, Model: providerconfig.Model{ID: request.Model, Effort: request.Effort}}) {
+		return nil, sessionlaunch.ErrConflict
+	}
+	if menu == nil && identity.IRCControlVersion == 1 {
+		return acceptedSnajpagentTeamIRCConfig(config, identity.LeadIncarnation, identity.ConfigDigest)
+	}
+	ini, err := prepareSnajpagentLeadConfig(config, identity, menu)
+	if err != nil {
+		return nil, err
+	}
+	if planDigest(string(ini)) != identity.ConfigDigest {
+		return nil, sessionlaunch.ErrConflict
+	}
+	return ini, nil
 }
 
 func checkSnajpagentNewPaths(spec sessionlaunch.Spec) error {

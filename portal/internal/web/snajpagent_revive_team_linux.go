@@ -127,8 +127,8 @@ func (s *Server) checkSnajpagentResumeMemberLaunch(ctx context.Context, scope Sn
 	if err != nil || checkInstalledSnajpagentEnrollment(ctx, config, installed) != nil {
 		return sessionlaunch.ErrHeld
 	}
-	prepared, err := providerconfig.Prepare(config)
-	if err != nil || !bytes.Equal(snajpagentTeamIRCConfig(prepared.INI, member.Incarnation), launch.Config) {
+	ini, err := acceptedSnajpagentTeamIRCConfig(config, member.Incarnation, member.ConfigDigest)
+	if err != nil || !bytes.Equal(ini, launch.Config) {
 		return sessionlaunch.ErrHeld
 	}
 	return ctx.Err()

@@ -141,6 +141,22 @@ func TestSnajpagentForkReceiptUsesAcceptedIRCParent(t *testing.T) {
 		child.Request.Fork.Seed.Source != owner.SessionID || child.Request.Fork.SnapshotSHA256 != source.snapshot.SHA256 {
 		t.Fatalf("Fork lost its source or used the parent config for its child: %v", err)
 	}
+	fixed, err := providerconfig.PrepareFixedGateway(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixedDigest := planDigest(string(snajpagentTeamIRCConfig(fixed, parent.Snajpagent.LeadIncarnation)))
+	fixedSource := source
+	fixedSource.receipt.Snajpagent.ConfigDigest, fixedSource.custody.Spec.Worker.ConfigDigest = fixedDigest, fixedDigest
+	child, childConfig, err = s.newSnajpagentForkReceipt(t.Context(), fixedSource, form)
+	if err != nil {
+		t.Fatalf("Fork from gateway-only IRC parent held: %v", err)
+	}
+	wire, err = snajpagentAcceptedProvider(childConfig, child, nil)
+	if err != nil || !bytes.Equal(wire, prepared.INI) || child.Snajpagent.IRCControlVersion != 0 ||
+		child.Request.Fork.SourceConfigDigest != fixedDigest {
+		t.Fatalf("gateway-only parent changed the Fork child or lost its source commitment: %v", err)
+	}
 	for _, change := range []struct {
 		name string
 		edit func(*snajpagentForkSource)
@@ -150,6 +166,9 @@ func TestSnajpagentForkReceiptUsesAcceptedIRCParent(t *testing.T) {
 		}},
 		{"wrong original receipt digest", func(source *snajpagentForkSource) {
 			source.receipt.Snajpagent.ConfigDigest = planDigest(string(prepared.INI))
+		}},
+		{"different valid IRC worker digest", func(source *snajpagentForkSource) {
+			source.custody.Spec.Worker.ConfigDigest = fixedDigest
 		}},
 		{"parent suffix omitted from both proofs", func(source *snajpagentForkSource) {
 			source.receipt.Snajpagent.ConfigDigest = planDigest(string(prepared.INI))

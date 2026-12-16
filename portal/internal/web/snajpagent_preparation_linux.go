@@ -650,18 +650,12 @@ func (s *Server) freezeManagedPreparation(ctx context.Context, record *sessionPr
 	if config.Primary != (providerconfig.Selection{Profile: profile, Model: providerconfig.Model{ID: input.Model.Value, Effort: input.Effort.Value}}) || config.Fallback != nil {
 		return config, sessionlaunch.ErrHeld
 	}
-	var prepared providerconfig.Prepared
-	var err error
+	var menu *providerconfig.LaunchMenu
 	if installed := s.config.SnajpagentNew; installed != nil && installed.SelectionMenu != nil {
 		if !installed.ManagedSessionV1 || installed.CheckProviderMenu == nil || installed.CheckProviderMenu(ctx) != nil {
 			return config, sessionlaunch.ErrHeld
 		}
-		prepared, err = providerconfig.PrepareSelectable(config, installed.SelectionMenu.Clone())
-	} else {
-		prepared, err = providerconfig.Prepare(config)
-	}
-	if err != nil {
-		return config, err
+		menu = installed.SelectionMenu
 	}
 	var random [112]byte
 	if _, err := rand.Read(random[:]); err != nil {
@@ -675,20 +669,25 @@ func (s *Server) freezeManagedPreparation(ctx context.Context, record *sessionPr
 		}
 		nativeRequests[i] = generated.String()
 	}
-	record.ReceiptID, record.Managed.Profile = hex.EncodeToString(random[:32]), profile
-	record.Managed.OperationID = hex.EncodeToString(random[96:])
-	record.Managed.Identity = snajpagentCreationIdentity{
+	identity := snajpagentCreationIdentity{
 		BackendContract: 1, SessionIncarnation: hex.EncodeToString(random[32:64]), LeadIncarnation: hex.EncodeToString(random[64:96]),
-		HostInstanceID: nativeRequests[0], HostRequestID: nativeRequests[1], WorkerRequestID: nativeRequests[2], ConfigDigest: planDigest(string(prepared.INI)),
+		HostInstanceID: nativeRequests[0], HostRequestID: nativeRequests[1], WorkerRequestID: nativeRequests[2],
+		GoalPolicyV1: s.snajpagentGoalLaunchQualified(),
 	}
-	record.Managed.Identity.GoalPolicyV1 = s.snajpagentGoalLaunchQualified()
 	if s.snajpagentTeamPackageAvailable() {
 		if err := s.config.SnajpagentNew.CheckTeam(ctx); err != nil {
 			return config, err
 		}
-		record.Managed.Identity.IRCControlVersion = 1
-		record.Managed.Identity.ConfigDigest = planDigest(string(snajpagentTeamIRCConfig(prepared.INI, record.Managed.Identity.LeadIncarnation)))
+		identity.IRCControlVersion = 1
 	}
+	ini, err := prepareSnajpagentLeadConfig(config, identity, menu)
+	if err != nil {
+		return config, err
+	}
+	identity.ConfigDigest = planDigest(string(ini))
+	record.ReceiptID, record.Managed.Profile = hex.EncodeToString(random[:32]), profile
+	record.Managed.OperationID = hex.EncodeToString(random[96:])
+	record.Managed.Identity = identity
 	record.SnapshotDigest = preparationDigest(record.Snapshot)
 	return config, validatePreparation(*record, s.config.Workspace)
 }

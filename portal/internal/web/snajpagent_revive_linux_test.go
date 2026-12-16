@@ -3,6 +3,7 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,12 +12,96 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/aither64/dev-workspace/portal/internal/agentteams"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
+	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 )
+
+func TestSnajpagentMemberStagesAndRevivesOriginalIRCConfig(t *testing.T) {
+	s, _, receipt, _ := snajpagentTextCompositionFixture(t)
+	receipt.Request.Profile, receipt.Request.HostProvider = providerconfig.Gateway, "fixture-gateway"
+	installed, config, _ := installedWorkerFixture(t, s, receipt.Request)
+	installed.GatewayTurns = GatewayTurnsWrite
+	s.config.SnajpagentNew = installed
+	config.GatewayExactTokenCountOff = true
+	role := agentteams.Role{Model: config.Primary.Model.ID, Effort: config.Primary.Model.Effort,
+		Behavior: "implementer", Purpose: "implementation", Instructions: "Implement the fixture.", Access: "workspace_write"}
+	catalog := &agentteams.Catalog{CatalogDigest: strings.Repeat("a", 64), DefaultTeam: "fixture",
+		Teams: map[string]agentteams.Team{"fixture": {Roles: map[string]agentteams.Role{"implementer": role}}}}
+	_, tool, err := supervisor.MemberReportTool(role.Instructions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := s.snajpagentHistoryScope(receipt.Request.Slug)
+	member := teamruntime.SnajpagentRosterMember{
+		Selection: teamruntime.MemberSpec{Address: "implementer0", Role: "implementer", Model: role.Model, Effort: role.Effort,
+			Behavior: role.Behavior, Purpose: role.Purpose, Instructions: role.Instructions, Access: role.Access},
+		AddID: "12345678-1234-4234-8234-123456789012", Incarnation: strings.Repeat("b", 64),
+		CatalogDigest: catalog.CatalogDigest, PackageRoot: s.config.PackageRoot,
+		ExecutionAccess: "full_access", ToolPolicyDigest: tool,
+	}
+	legacy, err := providerconfig.Prepare(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixed, err := providerconfig.PrepareFixedGateway(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name        string
+		base, other []byte
+	}{
+		{"original two-profile projection", legacy.INI, fixed},
+		{"gateway-only projection", fixed, legacy.INI},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			member := member
+			ini := snajpagentTeamIRCConfig(tc.base, member.Incarnation)
+			member.ConfigDigest = planDigest(string(ini))
+			launch := supervisor.WorkerLaunchProjection{
+				Config: ini, Native: ownerlaunch.Request{ConfigDigest: member.ConfigDigest, AuthDirectory: installed.AuthDirectory},
+				Request: supervisor.WorkerRequest{Member: member.Selection.Address, AddID: member.AddID, MemberIncarnation: member.Incarnation,
+					WorkingDirectory: filepath.Join(scope.Workspace, "work", scope.Slug), ConfigDigest: member.ConfigDigest,
+					IRCControl: true, ManagedNewV1: strings.Repeat("c", 64), HostToolSHA256: tool},
+			}
+			dir := filepath.Join(t.TempDir(), "member")
+			path := filepath.Join(dir, "config.ini")
+			if err := s.stageSnajpagentMemberConfig(t.Context(), dir, member); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, ini) {
+				t.Fatalf("staging changed the committed member config: %v", err)
+			}
+			if err := s.checkSnajpagentResumeMemberLaunch(t.Context(), scope, catalog, member, launch); err != nil {
+				t.Fatalf("exact original member config did not pass restoration proof: %v", err)
+			}
+			crossed := launch
+			crossed.Config = snajpagentTeamIRCConfig(tc.other, member.Incarnation)
+			if err := s.checkSnajpagentResumeMemberLaunch(t.Context(), scope, catalog, member, crossed); !errors.Is(err, sessionlaunch.ErrHeld) {
+				t.Fatalf("member restoration accepted the other valid projection: %v", err)
+			}
+			changed := member
+			changed.Incarnation = strings.Repeat("d", 64)
+			if err := s.stageSnajpagentMemberConfig(t.Context(), dir, changed); !errors.Is(err, teamruntime.ErrSnajpagentTeamHeld) {
+				t.Fatalf("member staging accepted another IRC identity under the frozen digest: %v", err)
+			}
+			if err := os.WriteFile(path, crossed.Config, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.stageSnajpagentMemberConfig(t.Context(), dir, member); err == nil {
+				t.Fatal("member staging accepted a different existing config")
+			}
+			if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, crossed.Config) {
+				t.Fatalf("member staging rewrote a contradictory config: %v", err)
+			}
+		})
+	}
+}
 
 func TestSnajpagentManagedResumeCommandAdmitsRetainedReceipt(t *testing.T) {
 	app := "/nix/store/" + strings.Repeat("a", 32) + "-fixture"
@@ -140,12 +225,15 @@ func TestSnajpagentManagedResumeCutBindsPreparedCoverage(t *testing.T) {
 }
 
 func TestSnajpagentResumeBindsQualifiedLeadIRCToFrozenProviderMenu(t *testing.T) {
-	for _, selectable := range []bool{false, true} {
-		name := "fixed gateway"
-		if selectable {
-			name = "selectable gateway and subscription"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name                     string
+		fixedGateway, selectable bool
+	}{
+		{name: "original fixed gateway"},
+		{name: "gateway-only IRC", fixedGateway: true},
+		{name: "selectable gateway and subscription", selectable: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			fixture, _, receipt, _ := snajpagentTextCompositionFixture(t)
 			receipt.Request.Profile, receipt.Request.HostProvider, receipt.Request.AutomaticGoal = providerconfig.Gateway, "fixture-gateway", false
 			receipt.Snajpagent.IRCControlVersion = 1
@@ -154,9 +242,8 @@ func TestSnajpagentResumeBindsQualifiedLeadIRCToFrozenProviderMenu(t *testing.T)
 			installed.CheckHistoryPair = func(ctx context.Context) error { return ctx.Err() }
 			installed.CheckTeam = installed.CheckHistoryPair
 			config.GatewayExactTokenCountOff = true
-			var prepared providerconfig.Prepared
-			var err error
-			if selectable {
+			var base []byte
+			if tc.selectable {
 				menu := testSnajpagentSelectionMenu()
 				menu.Initial = config.Primary
 				gateway := &menu.Profiles[0]
@@ -166,14 +253,25 @@ func TestSnajpagentResumeBindsQualifiedLeadIRCToFrozenProviderMenu(t *testing.T)
 				gateway.Models = []providerconfig.LaunchModel{{ID: config.Primary.Model.ID, Efforts: []string{config.Primary.Model.Effort}}}
 				installed.SelectionMenu = &menu
 				installed.CheckSubscriptionEnrollment = func(context.Context) (EnrollmentState, error) { return EnrollmentValid, nil }
-				prepared, err = providerconfig.PrepareSelectable(config, menu)
+				prepared, err := providerconfig.PrepareSelectable(config, menu)
+				if err != nil {
+					t.Fatal(err)
+				}
+				base = prepared.INI
+			} else if tc.fixedGateway {
+				var err error
+				base, err = providerconfig.PrepareFixedGateway(config)
+				if err != nil {
+					t.Fatal(err)
+				}
 			} else {
-				prepared, err = providerconfig.Prepare(config)
+				prepared, err := providerconfig.Prepare(config)
+				if err != nil {
+					t.Fatal(err)
+				}
+				base = prepared.INI
 			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			ini := snajpagentTeamIRCConfig(prepared.INI, receipt.Snajpagent.LeadIncarnation)
+			ini := snajpagentTeamIRCConfig(base, receipt.Snajpagent.LeadIncarnation)
 			receipt.Snajpagent.ConfigDigest = planDigest(string(ini))
 			raw, err := receipt.encode()
 			if err != nil {
@@ -197,17 +295,17 @@ func TestSnajpagentResumeBindsQualifiedLeadIRCToFrozenProviderMenu(t *testing.T)
 			}
 			launch := supervisor.WorkerLaunchProjection{Config: ini, Request: supervisor.WorkerRequest{
 				Member: "lead", ManagedNewV1: commitment, ConfigDigest: receipt.Snajpagent.ConfigDigest,
-				IRCControl: true, AllowPrimarySelection: selectable}}
+				IRCControl: true, AllowPrimarySelection: tc.selectable}}
 			if err := server.checkSnajpagentResumeLaunch(t.Context(), scope, sample, launch); err != nil {
 				t.Fatal("the qualified original lead launch was held", err)
 			}
 			changed := launch
-			changed.Request.AllowPrimarySelection = !selectable
+			changed.Request.AllowPrimarySelection = !tc.selectable
 			if err := server.checkSnajpagentResumeLaunch(t.Context(), scope, sample, changed); !errors.Is(err, sessionlaunch.ErrHeld) {
 				t.Fatal("a replacement switched its original proof lane", err)
 			}
 			changed = launch
-			changed.Config = prepared.INI
+			changed.Config = base
 			if err := server.checkSnajpagentResumeLaunch(t.Context(), scope, sample, changed); !errors.Is(err, sessionlaunch.ErrHeld) {
 				t.Fatal("a replacement dropped the frozen IRC configuration", err)
 			}
@@ -216,7 +314,7 @@ func TestSnajpagentResumeBindsQualifiedLeadIRCToFrozenProviderMenu(t *testing.T)
 			if err := server.checkSnajpagentResumeLaunch(t.Context(), scope, sample, changed); !errors.Is(err, sessionlaunch.ErrHeld) {
 				t.Fatal("a replacement changed the original input commitment", err)
 			}
-			if selectable {
+			if tc.selectable {
 				installed.CheckSubscriptionEnrollment = func(context.Context) (EnrollmentState, error) { return EnrollmentExpired, nil }
 				if err := server.checkSnajpagentResumeLaunch(t.Context(), scope, sample, launch); !errors.Is(err, sessionlaunch.ErrHeld) {
 					t.Fatal("selectable replacement passed without current enrollment", err)

@@ -19,6 +19,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 )
@@ -26,6 +27,33 @@ import (
 func snajpagentTeamIRCConfig(original []byte, incarnation string) []byte {
 	return fmt.Appendf(slices.Clone(original), "\n[irc]\nroom_name = #team\nmodel_nick = agent_%s\noperator_nick = operator_%s\n",
 		incarnation[:16], incarnation[:16])
+}
+
+func prepareSnajpagentTeamIRCConfig(config providerconfig.Config, incarnation string, fixedGateway bool) ([]byte, error) {
+	if fixedGateway {
+		ini, err := providerconfig.PrepareFixedGateway(config)
+		if err != nil {
+			return nil, err
+		}
+		return snajpagentTeamIRCConfig(ini, incarnation), nil
+	}
+	prepared, err := providerconfig.Prepare(config)
+	if err != nil {
+		return nil, err
+	}
+	return snajpagentTeamIRCConfig(prepared.INI, incarnation), nil
+}
+
+// Match the worker's own commitment, including its IRC identities. The old
+// rendering remains valid only for a receipt or roster row that committed it.
+func acceptedSnajpagentTeamIRCConfig(config providerconfig.Config, incarnation, digest string) ([]byte, error) {
+	for _, fixedGateway := range []bool{true, false} {
+		ini, err := prepareSnajpagentTeamIRCConfig(config, incarnation, fixedGateway)
+		if err == nil && planDigest(string(ini)) == digest {
+			return ini, nil
+		}
+	}
+	return nil, sessionlaunch.ErrConflict
 }
 
 func (s *Server) snajpagentTeamPackageAvailable() bool {
@@ -238,10 +266,6 @@ func (s *Server) addSnajpagentTeamMember(ctx context.Context, op *SnajpagentTeam
 	if err := s.readSnajpagentNewModelMembership(ctx, configRequest); err != nil {
 		return err
 	}
-	prepared, err := providerconfig.Prepare(provider)
-	if err != nil {
-		return err
-	}
 	_, toolDigest, err := supervisor.MemberReportTool(selection.Instructions)
 	if err != nil {
 		return err
@@ -264,9 +288,12 @@ func (s *Server) addSnajpagentTeamMember(ctx context.Context, op *SnajpagentTeam
 		for _, member := range previous.Members {
 			if member.AddID == request.MessageID {
 				selection.Address = member.Selection.Address
-				if member.Selection != selection || member.ConfigDigest != planDigest(string(snajpagentTeamIRCConfig(prepared.INI, member.Incarnation))) ||
+				if member.Selection != selection ||
 					member.ToolPolicyDigest != toolDigest || member.CatalogDigest != catalog.CatalogDigest ||
 					member.PackageRoot != op.config.PackageRoot {
+					return teamruntime.ErrSnajpagentTeamConflict
+				}
+				if _, err := acceptedSnajpagentTeamIRCConfig(provider, member.Incarnation, member.ConfigDigest); err != nil {
 					return teamruntime.ErrSnajpagentTeamConflict
 				}
 				if previous.VerifyBinding(op.Original, op.Custody.Binding) == nil {
@@ -298,7 +325,12 @@ func (s *Server) addSnajpagentTeamMember(ctx context.Context, op *SnajpagentTeam
 		PriorRosterRevision: next.Revision, PriorBindingRevision: op.Custody.Binding.Revision, GrantDigest: grant,
 		CatalogDigest: catalog.CatalogDigest, PackageRoot: op.config.PackageRoot, ExecutionAccess: "full_access",
 		ToolPolicyDigest: toolDigest}
-	member.ConfigDigest = planDigest(string(snajpagentTeamIRCConfig(prepared.INI, member.Incarnation)))
+	lead := op.Custody.Spec.Worker
+	ini, err := prepareSnajpagentTeamIRCConfig(provider, member.Incarnation, lead.IRCControl && !lead.AllowPrimarySelection)
+	if err != nil {
+		return err
+	}
+	member.ConfigDigest = planDigest(string(ini))
 	next.Revision++
 	next.Members = append(slices.Clone(next.Members), member)
 	if err := op.teams.CompleteSnajpagentRoster(ctx, op.bindings, op.Original, previous, next, admit, verify); err != nil {

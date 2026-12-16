@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aither64/dev-workspace/portal/internal/agentteams"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
@@ -45,6 +46,55 @@ func managedNewFixtureRuntime(app, state string) snajpagentNewRuntime {
 		Provider: providerconfig.Config{GatewayBaseURL: "http://127.0.0.1:41234/v1", GatewayKeyFile: filepath.Join(state, "fixture-key"),
 			Primary: providerconfig.Selection{Profile: providerconfig.Gateway, Model: providerconfig.Model{ID: "fixture-model", Effort: "low"}}},
 		managedPolicy: func(context.Context, snajpagentCreationReceipt) error { return nil },
+	}
+}
+
+func TestManagedNewFreezesFixedIRCConfig(t *testing.T) {
+	s, input, runtime := managedNewFixture(t)
+	request := snajpagentNewRequest{HostProvider: input.Provider, Profile: providerconfig.Gateway,
+		Model: input.Model.Value, Effort: input.Effort.Value}
+	installed, _, _ := installedWorkerFixture(t, s, request)
+	installed.GatewayTurns, installed.ManagedSessionV1 = GatewayTurnsWrite, true
+	installed.CheckTeam = func(ctx context.Context) error { return ctx.Err() }
+	s.config.SnajpagentNew = installed
+	s.installedTeams = &agentteams.Installed{Managed: true, Catalog: &agentteams.Catalog{SchemaVersion: 6, ExecutionAccess: "full_access"}}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	record := sessionPreparation{
+		Schema: managedNewPreparationSchema, InputVersion: managedNewPreparationSchema, Workspace: s.config.Workspace,
+		RequestID: managedTestRequestID, InputDigest: versionedPreparationDigest(input, managedNewPreparationSchema),
+		Attempt: 1, State: "running", Phase: "reserving", StartedAt: now, UpdatedAt: now,
+		Base: input.CustomName, NamingOutcome: "custom", Slug: input.Date + "-" + input.CustomName, Epoch: strings.Repeat("a", 64),
+		Snapshot: &preparationSnapshot{Input: input, Goal: strings.TrimSpace(input.RawPrompt)},
+		Managed:  &managedNewReservation{WorkspaceName: s.config.WorkspaceName, Package: runtime.AppStorePath, HostStateRoot: runtime.HostStateRoot},
+	}
+	config, err := s.freezeManagedPreparation(t.Context(), &record, runtime.Provider)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt := record.managedReceipt()
+	base, err := providerconfig.PrepareFixedGateway(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := snajpagentTeamIRCConfig(base, receipt.Snajpagent.LeadIncarnation)
+	if receipt.Snajpagent.IRCControlVersion != 1 || receipt.Snajpagent.ConfigDigest != planDigest(string(want)) {
+		t.Fatal("fresh fixed Team preparation did not commit the gateway and original lead IRC identities")
+	}
+	if got, err := snajpagentAcceptedProvider(config, receipt, nil); err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("fresh fixed Team config did not reconstruct: %v", err)
+	}
+	legacy, err := providerconfig.Prepare(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantLegacy := snajpagentTeamIRCConfig(legacy.INI, receipt.Snajpagent.LeadIncarnation)
+	receipt.Snajpagent.ConfigDigest = planDigest(string(wantLegacy))
+	if got, err := snajpagentAcceptedProvider(config, receipt, nil); err != nil || !bytes.Equal(got, wantLegacy) {
+		t.Fatalf("original two-profile Team config did not reconstruct: %v", err)
+	}
+	config.GatewayKeyFile += "-changed"
+	if _, err := snajpagentAcceptedProvider(config, receipt, nil); !errors.Is(err, sessionlaunch.ErrConflict) {
+		t.Fatalf("changed gateway reference passed the original commitment: %v", err)
 	}
 }
 

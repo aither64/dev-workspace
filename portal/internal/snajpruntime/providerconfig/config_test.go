@@ -62,6 +62,46 @@ api_key = /run/example-credentials/gateway key
 	}
 }
 
+func TestPrepareFixedGateway(t *testing.T) {
+	config := sampleConfig()
+	config.Fallback = nil
+	config.GatewayExactTokenCountOff = true
+	const expected = `[agent]
+provider = codex-lb
+model = provider/standard-model
+reasoning_effort = medium
+
+[provider codex-lb]
+auth = api_key
+base_url = https://gateway.example.invalid/responses-api/v1
+api_key = /run/example-credentials/gateway key
+exact_token_count = false
+`
+	ini, err := PrepareFixedGateway(config)
+	if err != nil || string(ini) != expected {
+		t.Fatalf("fixed gateway INI = %q, %v", ini, err)
+	}
+	for _, tc := range []struct {
+		name string
+		edit func(*Config)
+	}{
+		{"subscription", func(c *Config) { c.Primary.Profile = Subscription }},
+		{"fallback", func(c *Config) { c.Fallback = sampleConfig().Fallback }},
+		{"exact token counting", func(c *Config) { c.GatewayExactTokenCountOff = false }},
+		{"gateway endpoint", func(c *Config) { c.GatewayBaseURL = "https://gateway.invalid" }},
+		{"key reference", func(c *Config) { c.GatewayKeyFile = "relative/key" }},
+		{"model", func(c *Config) { c.Primary.Model.ID = "none" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			changed := config
+			tc.edit(&changed)
+			if ini, err := PrepareFixedGateway(changed); err == nil || ini != nil {
+				t.Fatalf("invalid fixed gateway rendered: %q, %v", ini, err)
+			}
+		})
+	}
+}
+
 func TestPrepareOptionalFallback(t *testing.T) {
 	config := sampleConfig()
 	config.Primary.Profile = Subscription

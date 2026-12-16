@@ -72,23 +72,46 @@ type Prepared struct {
 // Prepare validates and renders a deterministic INI snapshot without opening
 // either credential source. The caller publishes the INI owner-private.
 func Prepare(config Config) (Prepared, error) {
-	baseURL, err := gatewayBase(config.GatewayBaseURL)
+	ini, err := render(config, true)
 	if err != nil {
 		return Prepared{}, err
 	}
+	return Prepared{
+		INI: ini,
+		Profiles: [2]ConfiguredProfile{
+			{ID: Subscription, Auth: "chatgpt"},
+			{ID: Gateway, Auth: "api_key"},
+		},
+	}, nil
+}
+
+// PrepareFixedGateway renders a nonselectable gateway with retained key
+// credentials only. The caller has already selected the fixed launch lane.
+func PrepareFixedGateway(config Config) ([]byte, error) {
+	if config.Primary.Profile != Gateway || config.Fallback != nil || !config.GatewayExactTokenCountOff {
+		return nil, errors.New("fixed gateway requires a gateway primary without fallback and with exact token counting off")
+	}
+	return render(config, false)
+}
+
+func render(config Config, includeSubscription bool) ([]byte, error) {
+	baseURL, err := gatewayBase(config.GatewayBaseURL)
+	if err != nil {
+		return nil, err
+	}
 	if path := config.GatewayKeyFile; !validINIValue(path, maxKeyPathBytes) ||
 		!filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/" {
-		return Prepared{}, errors.New("invalid gateway key-file reference")
+		return nil, errors.New("invalid gateway key-file reference")
 	}
 	if config.Primary.Profile != Subscription && config.Primary.Profile != Gateway {
-		return Prepared{}, errors.New("primary names an unconfigured provider profile")
+		return nil, errors.New("primary names an unconfigured provider profile")
 	}
 	if err := validateModel("primary", config.Primary.Model); err != nil {
-		return Prepared{}, err
+		return nil, err
 	}
 	if config.Fallback != nil {
 		if err := validateModel("fallback", config.Fallback.Model); err != nil {
-			return Prepared{}, err
+			return nil, err
 		}
 	}
 
@@ -100,9 +123,11 @@ func Prepare(config Config) (Prepared, error) {
 		fmt.Fprintf(&ini, "fallback_model = %s/\"%s\"/\"%s\"\n",
 			Subscription, config.Fallback.Model.ID, config.Fallback.Model.Effort)
 	}
-	fmt.Fprintf(&ini, "\n[provider %s]\nauth = chatgpt\nbase_url = %s\n", Subscription, subscriptionBase)
-	if config.Fallback != nil && config.Fallback.Daybreak {
-		ini.WriteString("fallback_daybreak = true\n")
+	if includeSubscription {
+		fmt.Fprintf(&ini, "\n[provider %s]\nauth = chatgpt\nbase_url = %s\n", Subscription, subscriptionBase)
+		if config.Fallback != nil && config.Fallback.Daybreak {
+			ini.WriteString("fallback_daybreak = true\n")
+		}
 	}
 	fmt.Fprintf(&ini, "\n[provider %s]\nauth = api_key\nbase_url = %s\napi_key = %s\n",
 		Gateway, baseURL, config.GatewayKeyFile)
@@ -110,15 +135,9 @@ func Prepare(config Config) (Prepared, error) {
 		ini.WriteString("exact_token_count = false\n")
 	}
 	if ini.Len() > maxINIBytes {
-		return Prepared{}, errors.New("provider INI exceeds the native file size limit")
+		return nil, errors.New("provider INI exceeds the native file size limit")
 	}
-	return Prepared{
-		INI: []byte(ini.String()),
-		Profiles: [2]ConfiguredProfile{
-			{ID: Subscription, Auth: "chatgpt"},
-			{ID: Gateway, Auth: "api_key"},
-		},
-	}, nil
+	return []byte(ini.String()), nil
 }
 
 func validateModel(role string, model Model) error {
