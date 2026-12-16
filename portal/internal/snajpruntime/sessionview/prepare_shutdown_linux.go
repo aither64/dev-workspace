@@ -37,13 +37,15 @@ type PrepareShutdownProof struct {
 }
 
 func (p PrepareShutdownProof) valid(target PrepareShutdownRequest) bool {
-	if p.Startup != (StartupAnchor{}) {
-		return p.Watermark == target.Watermark && p.Startup.Matches(p.Watermark) && p.DirectCovered &&
-			p.InitialSequence == 0 && p.InitialRequestID == "" && p.AuthRevision == ""
+	if p.Watermark != target.Watermark || p.AuthRevision != "" && (!p.DirectCovered || !validAuthRevision(p.AuthRevision)) {
+		return false
 	}
-	return p.Watermark == target.Watermark && p.InitialSequence > 0 &&
-		p.InitialSequence <= p.Watermark.Sequence && lowerHex(p.InitialRequestID, 32) &&
-		(p.AuthRevision == "" || validAuthRevision(p.AuthRevision))
+	if p.Startup != (StartupAnchor{}) {
+		// The lifecycle reader matches an uncovered peer to its original
+		// mixed launch before accepting retirement.
+		return p.Startup.Matches(p.Watermark) && p.InitialSequence == 0 && p.InitialRequestID == ""
+	}
+	return p.InitialSequence > 0 && p.InitialSequence <= p.Watermark.Sequence && lowerHex(p.InitialRequestID, 32)
 }
 
 // PrepareShutdownReceipt distinguishes an attributed Pending, terminal proof,
@@ -252,21 +254,18 @@ func readPrepareShutdownProof(reply message, proof *PrepareShutdownProof) bool {
 		!reply.read("direct_covered", &proof.DirectCovered) {
 		return false
 	}
+	if _, present := reply["auth_revision"]; present && (!reply.read("auth_revision", &proof.AuthRevision) || proof.AuthRevision == "") {
+		return false
+	}
 	if raw, present := reply["startup"]; present {
-		if reply["initial_seq"] != nil || reply["initial_request_id"] != nil || reply["auth_revision"] != nil {
+		if reply["initial_seq"] != nil || reply["initial_request_id"] != nil {
 			return false
 		}
 		anchor, ok := readStartupAnchor(raw)
 		proof.Startup = anchor
 		return ok
 	}
-	if !reply.read("initial_seq", &proof.InitialSequence) || !reply.read("initial_request_id", &proof.InitialRequestID) {
-		return false
-	}
-	if _, present := reply["auth_revision"]; present && !reply.read("auth_revision", &proof.AuthRevision) {
-		return false
-	}
-	return true
+	return reply.read("initial_seq", &proof.InitialSequence) && reply.read("initial_request_id", &proof.InitialRequestID)
 }
 
 func validAuthRevision(value string) bool {

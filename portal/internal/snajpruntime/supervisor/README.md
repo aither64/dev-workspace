@@ -141,6 +141,19 @@ witness keeps the operation held. A partial Add or Ready may finish only
 for the exact next slot in the frozen roster prefix. The room coordinator
 proves every JOIN before enabling model work.
 
+Fixed mixed Team workers record `native_team_fallback` in the worker
+request and retain the exact configuration digest on Resume. The app earns
+`snajpagent-native-team-fallback.json` when the selected native Team executable
+passes the mixed fallback proof from its locked source. An owner with a mixed
+configuration supplies the retained auth revision in its covered Stop proof.
+Resume appends that revision to the original lead or peer cut. The peer context
+digest keeps its original position. If credential continuity alone fails, an
+exact mixed Stop proof may record retirement with `direct_covered=false`
+and no revision. The lifecycle reader checks this against the original mixed
+launch and requires a covered proof for Resume. Key-only Team workers keep
+their existing cuts, and standalone or selectable solo launch arguments
+retain their format.
+
 ## Approved native contacts
 
 A contact connects two current registered lead lineages under their saved

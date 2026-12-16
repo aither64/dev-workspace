@@ -89,7 +89,8 @@ func TestPrepareShutdownRetainsExactBufferedProof(t *testing.T) {
 
 func TestLookupPrepareShutdownReceiptIsPassiveAndExact(t *testing.T) {
 	request := shutdownFixtureRequest()
-	for _, mode := range []string{"pending", "prepared", "rejected", "missing"} {
+	startup := StartupAnchor{Sequence: 1, End: 200, SHA256: strings.Repeat("a", 64), ContextSHA256: strings.Repeat("b", 64)}
+	for _, mode := range []string{"pending", "prepared", "cold peer", "rejected", "missing"} {
 		t.Run(mode, func(t *testing.T) {
 			socket := startOwner(t, func(o ownerFixture) {
 				o.hello(PrepareShutdownCapability, "receipts")
@@ -99,6 +100,13 @@ func TestLookupPrepareShutdownReceiptIsPassiveAndExact(t *testing.T) {
 					o.reply(shutdownWireReceipt(request, Pending))
 				case "prepared":
 					o.reply(shutdownPrepared(request, ""))
+				case "cold peer":
+					reply := shutdownPrepared(request, "")
+					delete(reply, "initial_seq")
+					delete(reply, "initial_request_id")
+					reply["startup"] = startup
+					reply["direct_covered"] = false
+					o.reply(reply)
 				case "rejected":
 					reply := shutdownWireReceipt(request, Rejected)
 					reply["seq"], reply["event"] = 0, "owner is not at the prepared frontier"
@@ -121,6 +129,12 @@ func TestLookupPrepareShutdownReceiptIsPassiveAndExact(t *testing.T) {
 			case "prepared":
 				if got.Status != Prepared || !got.Scoped || !got.Proof.DirectCovered || got.Proof.InitialRequestID == "" {
 					t.Fatalf("prepared lookup = %+v", got)
+				}
+			case "cold peer":
+				want := PrepareShutdownReceipt{Request: request, Scoped: true, Status: Prepared,
+					Proof: PrepareShutdownProof{Watermark: request.Watermark, Startup: startup}}
+				if got != want || !got.ScopedFor(request) {
+					t.Fatalf("cold peer lookup = %+v, want %+v", got, want)
 				}
 			case "rejected":
 				if got.Status != Rejected || !got.Scoped || got.Detail == "" {
@@ -263,6 +277,21 @@ func TestPrepareShutdownPeerUsesTypedStartup(t *testing.T) {
 	if err != nil || got.Proof.Startup != want || got.Proof.InitialSequence != 0 || got.Proof.InitialRequestID != "" {
 		t.Fatalf("typed peer shutdown = %+v, %v", got, err)
 	}
+	auth := strings.Repeat("d", 32) + ".1.2.3.4"
+	fields["auth_revision"] = auth
+	got, err = decode()
+	if err != nil || got.Proof.Startup != want || got.Proof.AuthRevision != auth {
+		t.Fatalf("mixed peer shutdown = %+v, %v", got, err)
+	}
+	fields["auth_revision"] = ""
+	if _, err := decode(); err == nil {
+		t.Fatal("empty peer auth revision accepted")
+	}
+	fields["auth_revision"] = strings.Repeat("d", 32) + ".01.2.3.4"
+	if _, err := decode(); err == nil {
+		t.Fatal("malformed peer auth revision accepted")
+	}
+	fields["auth_revision"] = auth
 	fields["initial_seq"] = 0
 	if _, err := decode(); err == nil {
 		t.Fatal("mixed startup and legacy initial fields accepted")
@@ -270,6 +299,10 @@ func TestPrepareShutdownPeerUsesTypedStartup(t *testing.T) {
 	delete(fields, "initial_seq")
 	fields["direct_covered"] = false
 	if _, err := decode(); err == nil {
-		t.Fatal("uncovered startup accepted")
+		t.Fatal("uncovered startup accepted with an auth revision")
+	}
+	delete(fields, "auth_revision")
+	if got, err := decode(); err != nil || got.Proof.Startup != want || got.Proof.DirectCovered || got.Proof.AuthRevision != "" {
+		t.Fatalf("cold peer shutdown = %+v, %v", got, err)
 	}
 }

@@ -49,13 +49,14 @@ const (
 // configuration. It is an internal API; arguments from a control socket or
 // browser must first pass the portal's member and host admission checks.
 type WorkerScope struct {
-	Host              Observation
-	InstanceDirectory string
-	Executable        string
-	AuthDirectory     string
-	Environment       []string
-	managedNew        bool
-	managedSessionV1  bool
+	Host               Observation
+	InstanceDirectory  string
+	Executable         string
+	AuthDirectory      string
+	Environment        []string
+	managedNew         bool
+	managedSessionV1   bool
+	nativeTeamFallback bool
 }
 
 // ManagedResumePredecessor identifies the exact retained Ready record that a
@@ -127,6 +128,7 @@ type WorkerRequest struct {
 	HostContext           string                  `json:"host_context,omitempty"`
 	HostContextSHA256     string                  `json:"host_context_sha256,omitempty"`
 	IRCStartupPeer        bool                    `json:"irc_startup_peer,omitempty"`
+	NativeTeamFallback    bool                    `json:"native_team_fallback,omitempty"`
 	IRCControl            bool                    `json:"irc_control,omitempty"`
 }
 
@@ -309,6 +311,7 @@ func launchWorker(ctx context.Context, scope WorkerScope, request WorkerRequest,
 	if request.managed() {
 		native.ManagedNewV1 = request.ManagedNewV1
 		native.IRCStartupPeer = request.IRCStartupPeer
+		native.NativeTeamFallback = request.NativeTeamFallback
 		native.ConfigDigest = request.ConfigDigest
 		native.Cgroup = binding.ControlGroup
 		native.ResumeCut = request.ManagedResume.Cut
@@ -357,7 +360,7 @@ func validateManagedResumePredecessor(request WorkerRequest, record workerAttemp
 		record.Owner != projection.Owner || record.Request.Member != request.Member ||
 		!record.Request.managed() || record.Request.ManagedNewV1 != request.ManagedNewV1 ||
 		record.Request.IRCStartupPeer != request.IRCStartupPeer || record.Request.HostContext != request.HostContext ||
-		record.Request.HostContextSHA256 != request.HostContextSHA256 ||
+		record.Request.HostContextSHA256 != request.HostContextSHA256 || record.Request.NativeTeamFallback != request.NativeTeamFallback ||
 		record.Request.ConfigDigest != request.ConfigDigest || record.Request.WorkingDirectory != request.WorkingDirectory ||
 		record.Request.AddID != request.AddID || record.Request.MemberIncarnation != request.MemberIncarnation ||
 		record.Request.HostToolSHA256 != request.HostToolSHA256 ||
@@ -407,6 +410,9 @@ func finishWorkerWithSync(directory string, record *workerAttempt, state WorkerS
 }
 
 func (s WorkerScope) permitsLaunchMode(request WorkerRequest) bool {
+	if request.NativeTeamFallback && !s.nativeTeamFallback {
+		return false
+	}
 	if !s.managedSessionV1 && (request.GoalPolicyV1 || request.AllowPrimarySelection || !request.Fork.IsZero() ||
 		request.AddID != "" || request.IRCControl || request.HostToolSHA256 != "" || request.HostContextSHA256 != "" || !request.ManagedResume.IsZero()) {
 		return false
@@ -512,7 +518,9 @@ func (r WorkerRequest) validate(workspace string) error {
 		r.AllowPrimarySelection || r.HostToolSHA256 != "" || !validTeamHostContext(r.HostContext, r.HostContextSHA256)) ||
 		r.IRCStartupPeer && (r.Member == "lead" || r.ManagedNewV1 != "" || r.HostContextSHA256 == "") ||
 		(r.Member != "lead" && !r.IRCStartupPeer && r.HostContextSHA256 != "") ||
-		(managedResume && r.IRCStartupPeer != ownerlaunch.IsPeerResumeCut(r.ManagedResume.Cut)) {
+		(r.NativeTeamFallback && (r.HostContextSHA256 == "" || r.GoalPolicyV1)) ||
+		(managedResume && (r.IRCStartupPeer != ownerlaunch.IsPeerResumeCut(r.ManagedResume.Cut) ||
+			r.HostContextSHA256 != "" && !ownerlaunch.MatchesNativeTeamResumeCut(r.ManagedResume.Cut, r.HostContextSHA256, r.IRCStartupPeer, r.NativeTeamFallback))) {
 		return ErrIdentity
 	}
 	if r.HostToolSHA256 != "" && (r.Member == "lead" || !digestPattern.MatchString(r.HostToolSHA256)) ||

@@ -335,6 +335,74 @@ func TestManagedResumeReplacesExactStoppedPredecessorOnce(t *testing.T) {
 	}
 }
 
+func TestNativeTeamFallbackRequiresQualificationAndExactPredecessor(t *testing.T) {
+	scope, request, directory := workerFixture(t)
+	scope.Executable = filepath.Join(scope.Host.Descriptor.AppStorePath, "bin", "snajpagent")
+	scope.managedNew, scope.managedSessionV1 = true, true
+	request.ManagedNewV1 = strings.Repeat("c", 64)
+	request.IRCControl, request.NativeTeamFallback = true, true
+	var err error
+	request.HostContext, request.HostContextSHA256, err = TeamHostContext("Lead the team.", []string{"lead", "implementer0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(directory, "requests"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	oldRef, err := StageWorker(scope.InstanceDirectory, scope.Host, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldOwner := workerIdentity(scope)
+	newOwner := oldOwner
+	newOwner.InstanceID = strings.Repeat("8", 32)
+	starts := 0
+	start := func(_ context.Context, native ownerlaunch.Request) (ownerlaunch.Owner, error) {
+		starts++
+		if !native.NativeTeamFallback || native.ConfigDigest != request.ConfigDigest || native.AllowPrimarySelection || native.GoalPolicyV1 {
+			t.Fatalf("native launch changed the frozen mixed mode: %+v", native)
+		}
+		if native.SessionID == "" {
+			return oldOwner, nil
+		}
+		return newOwner, nil
+	}
+	if _, err := launchWorker(t.Context(), scope, request, start, prohibitVerify(t)); !errors.Is(err, ErrIdentity) || starts != 0 {
+		t.Fatalf("unqualified mixed launch = %v, starts=%d", err, starts)
+	}
+	scope.nativeTeamFallback = true
+	if receipt, err := launchWorker(t.Context(), scope, request, start, prohibitVerify(t)); err != nil || receipt.State != WorkerReady {
+		t.Fatalf("mixed predecessor = %+v, %v", receipt, err)
+	}
+	old, err := ReadWorkerLaunch(scope.InstanceDirectory, scope.Host, oldRef, oldOwner, scope.Executable, scope.AuthDirectory)
+	if err != nil || old.Request != request || !old.Native.NativeTeamFallback {
+		t.Fatalf("mixed predecessor projection = %+v, %v", old, err)
+	}
+	next := scope
+	next.Host.Descriptor.RequestID, next.Host.Descriptor.ReplacesRequestID = resumeID, scope.Host.Descriptor.RequestID
+	next.Host.Digest, next.Host.InvocationID = strings.Repeat("e", 64), strings.Repeat("f", 32)
+	resume := request
+	resume.ID, resume.Action, resume.Name, resume.SessionID, resume.PreviousRequestID = resumeID, WorkerResume, "", oldOwner.SessionID, request.ID
+	resume.ManagedResume = ManagedResumeProjection{Predecessor: old.Predecessor, Owner: oldOwner, ReadySHA256: strings.Repeat("b", 64),
+		Cut: "1:2:1:3:1:4:42:8192:" + strings.Repeat("a", 64) + ":1:" + strings.Repeat("d", 32)}
+	if _, err := StageWorker(next.InstanceDirectory, next.Host, resume); !errors.Is(err, ErrIdentity) {
+		t.Fatalf("mixed mode accepted a key-only cut: %v", err)
+	}
+	keyOnly := resume
+	keyOnly.NativeTeamFallback = false
+	if _, err := launchWorker(t.Context(), next, keyOnly, start, prohibitVerify(t)); !errors.Is(err, ErrWorkerHeld) || starts != 1 {
+		t.Fatalf("launch shed original mixed mode: %v, starts=%d", err, starts)
+	}
+	resume.ManagedResume.Cut += ":" + strings.Repeat("e", 32) + ".7.8.9.10"
+	if _, err := StageWorker(next.InstanceDirectory, next.Host, resume); err != nil {
+		t.Fatal(err)
+	}
+	if receipt, err := launchWorker(t.Context(), next, resume, start, prohibitVerify(t)); err != nil ||
+		receipt.State != WorkerReady || receipt.PreviousOwner != oldOwner || receipt.Owner != newOwner || starts != 2 {
+		t.Fatalf("mixed successor = %+v, %v, starts=%d", receipt, err, starts)
+	}
+}
+
 func TestManagedMemberResumePreservesTheExactNamedPredecessor(t *testing.T) {
 	scope, request, _ := workerFixture(t)
 	scope.Executable = filepath.Join(scope.Host.Descriptor.AppStorePath, "bin", "snajpagent")

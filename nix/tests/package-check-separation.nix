@@ -68,6 +68,15 @@ let
       && lib.hasInfix ''"$out/bin/snajpagent"'' (lib.last segments)
       && lib.hasInfix "install -Dm444" (lib.last segments)
       && lib.hasInfix nativeTeamMarker (lib.last segments);
+  nativeTeamFallbackMarker = "snajpagent-native-team-fallback.json";
+  nativeTeamFallbackProbe = "tests/test_managed_team_fallback.py";
+  hasNativeTeamFallbackProof = package:
+    let segments = lib.splitString nativeTeamFallbackProbe package.postFixup;
+    in builtins.length segments == 2
+      && lib.hasInfix nativeTeamMarker (builtins.head segments)
+      && lib.hasInfix ''"$out/bin/snajpagent"'' (lib.last segments)
+      && lib.hasInfix "install -Dm444" (lib.last segments)
+      && lib.hasInfix nativeTeamFallbackMarker (lib.last segments);
   downstreamManagedSession = package.override {
     snajpagentPackage = native;
     snajpagentManagedSessionRevision = native.sourceRevision;
@@ -243,6 +252,12 @@ assert !(lib.hasInfix nativeTeamMarker withManagedSession.postFixup ||
   lib.hasInfix nativeTeamMarker withNativeTeam.postInstall);
 assert hasNativeTeamProof withNativeTeam && hasManagedSessionProof withNativeTeam &&
   usesFixedNativeLink withNativeTeam && !withNativeTeam.doCheck && noTestInputs withNativeTeam;
+assert !(lib.hasInfix nativeTeamFallbackMarker withManagedSession.postFixup ||
+  lib.hasInfix nativeTeamFallbackMarker withNativeTeam.postInstall);
+assert if builtins.pathExists "${native.src}/${nativeTeamFallbackProbe}" then
+  hasNativeTeamFallbackProof withNativeTeam
+else !(lib.hasInfix nativeTeamFallbackMarker withNativeTeam.postFixup ||
+  lib.hasInfix nativeTeamFallbackProbe withNativeTeam.postFixup);
 assert self.apps.${system}.workspace-host.program == "${package}/bin/workspace-host";
 assert checkedPackage.doCheck && self.checks.${system}.package.drvPath == checkedPackage.drvPath;
 assert package ? rubyChecks && builtins.all (name: builtins.elem name checkNames)

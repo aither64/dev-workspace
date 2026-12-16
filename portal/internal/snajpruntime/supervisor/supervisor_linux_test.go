@@ -277,6 +277,7 @@ func TestManagedSessionMarkerUsesExactSharedWire(t *testing.T) {
 	}{
 		{"managed-session", "snajpagent-managed-session.json", `{"schema":1,"managed_session_contract":1}`, ReadManagedSessionMarker},
 		{"native-team", "snajpagent-native-team.json", `{"schema":1,"native_team_contract":1}`, ReadNativeTeamMarker},
+		{"native-team-fallback", "snajpagent-native-team-fallback.json", `{"schema":1,"native_team_fallback_contract":1}`, ReadNativeTeamFallbackMarker},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			testExactManagedMarker(t, test.file, test.wire, test.read)

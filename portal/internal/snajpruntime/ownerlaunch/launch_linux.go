@@ -73,7 +73,10 @@ type Request struct {
 	HostToolSHA256    string
 	HostContextSHA256 string
 	IRCStartupPeer    bool
-	IRCControl        *os.File
+	// NativeTeamFallback binds validation to the accepted mixed v2 mode.
+	// The native launcher uses the frozen INI and the existing arguments.
+	NativeTeamFallback bool
+	IRCControl         *os.File
 }
 
 // ForkWatermark is the closed source journal frontier inherited by a child.
@@ -402,6 +405,7 @@ func (r Request) validate() error {
 		(r.HostToolSHA256 != "" && (!lowerHex(r.HostToolSHA256, 64) || r.AllowPrimarySelection)) ||
 		(r.HostContextSHA256 != "" && (!lowerHex(r.HostContextSHA256, 64) || r.HostToolSHA256 != "" || r.IRCControl == nil || r.AllowPrimarySelection)) ||
 		(r.IRCStartupPeer && (r.HostContextSHA256 == "" || r.ManagedNewV1 != "" || r.GoalPolicyV1)) ||
+		(r.NativeTeamFallback && (r.HostContextSHA256 == "" || r.GoalPolicyV1)) ||
 		((r.HostTool != nil || r.IRCControl != nil) &&
 			(!r.managed() || !r.Fork.IsZero())) ||
 		(r.HostTool != nil && r.IRCControl != nil && r.HostTool.Fd() == r.IRCControl.Fd()) {
@@ -423,7 +427,7 @@ func (r Request) validate() error {
 				return errors.New("fresh managed New cannot carry a resume cut")
 			}
 		} else if !ValidResumeCut(r.ResumeCut) || r.IRCStartupPeer != IsPeerResumeCut(r.ResumeCut) ||
-			r.IRCStartupPeer && !strings.HasSuffix(r.ResumeCut, ":"+r.HostContextSHA256) {
+			r.HostContextSHA256 != "" && !MatchesNativeTeamResumeCut(r.ResumeCut, r.HostContextSHA256, r.IRCStartupPeer, r.NativeTeamFallback) {
 			return errors.New("managed resume requires an exact stopped cut")
 		}
 	} else if r.ConfigDigest != "" || r.Cgroup != "" || r.ResumeCut != "" || r.AllowPrimarySelection ||
@@ -552,7 +556,7 @@ func ValidResumeCut(value string) bool {
 	if peer {
 		end := parseResumeUint(parts[10])
 		return parts[10] == strconv.FormatUint(end, 10) && end > 0 && end <= values[7] &&
-			lowerHex(parts[11], 64) && lowerHex(parts[12], 64)
+			lowerHex(parts[11], 64) && lowerHex(parts[12], 64) && (len(parts) == 13 || validAuthRevision(parts[13]))
 	}
 	initial := parseResumeUint(parts[9])
 	return initial > 0 && parts[9] == strconv.FormatUint(initial, 10) && initial < values[6] &&
@@ -562,7 +566,20 @@ func ValidResumeCut(value string) bool {
 // IsPeerResumeCut identifies the typed origin arm before full validation.
 func IsPeerResumeCut(value string) bool {
 	parts := strings.Split(value, ":")
-	return len(parts) == 13 && parts[9] == "peer"
+	return (len(parts) == 13 || len(parts) == 14) && parts[9] == "peer"
+}
+
+// MatchesNativeTeamResumeCut checks a validated cut against the already
+// admitted mode and context. Only an exact mixed launch uses an auth revision.
+func MatchesNativeTeamResumeCut(cut, contextSHA256 string, peer, mixed bool) bool {
+	if !ValidResumeCut(cut) || !lowerHex(contextSHA256, 64) || peer != IsPeerResumeCut(cut) {
+		return false
+	}
+	parts := strings.Split(cut, ":")
+	if peer {
+		return parts[12] == contextSHA256 && (len(parts) == 14) == mixed
+	}
+	return (len(parts) == 12) == mixed
 }
 
 func parseResumeUint(value string) uint64 {

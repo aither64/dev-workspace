@@ -97,10 +97,24 @@ func run(ctx context.Context, launch Launch, verifyExecutable func(string) error
 		if managedSessionV1 && !managedNew {
 			return ErrIdentity
 		}
+		nativeTeamFallback, err := ReadNativeTeamFallbackMarker(descriptor.AppStorePath)
+		if err != nil {
+			return err
+		}
+		if nativeTeamFallback {
+			nativeTeam, err := ReadNativeTeamMarker(descriptor.AppStorePath)
+			if err != nil {
+				return err
+			}
+			if !managedSessionV1 || !nativeTeam {
+				return ErrIdentity
+			}
+		}
 		worker = &workerServer{scope: WorkerScope{
 			Host: observation, InstanceDirectory: launch.InstanceDirectory,
 			Executable:    filepath.Join(descriptor.AppStorePath, "bin", "snajpagent"),
 			AuthDirectory: launch.AuthDirectory, Environment: workerEnvironment(), managedNew: managedNew, managedSessionV1: managedSessionV1,
+			nativeTeamFallback: nativeTeamFallback,
 		}, launch: LaunchWorker}
 		if launch.Team != nil && managedSessionV1 {
 			worker.bindTeam(ctx, *launch.Team)
@@ -125,6 +139,12 @@ func ReadManagedSessionMarker(app string) (bool, error) {
 // executable. The caller also checks the immutable executable link.
 func ReadNativeTeamMarker(app string) (bool, error) {
 	return readManagedMarker(app, "snajpagent-native-team.json", "{\"schema\":1,\"native_team_contract\":1}\n", true)
+}
+
+// ReadNativeTeamFallbackMarker checks the package proof for native fallback
+// on managed Team writers. The caller also checks the base Team qualification.
+func ReadNativeTeamFallbackMarker(app string) (bool, error) {
+	return readManagedMarker(app, "snajpagent-native-team-fallback.json", "{\"schema\":1,\"native_team_fallback_contract\":1}\n", true)
 }
 
 func readManagedMarker(app, name, wire string, exact bool) (bool, error) {

@@ -62,6 +62,9 @@ let
   # Validate the effective package here, including after a caller uses override.
   managedSessionPackage = lockedLinuxNative "managed session" snajpagentManagedSessionRevision;
   nativeTeamPackage = lockedLinuxNative "native Team" snajpagentNativeTeamRevision;
+  nativeTeamFallbackTest = if nativeTeamPackage == null then null else
+    "${nativeTeamPackage.src}/tests/test_managed_team_fallback.py";
+  nativeTeamFallbackAvailable = nativeTeamFallbackTest != null && builtins.pathExists nativeTeamFallbackTest;
   attachPackage =
     if standaloneAttach != null then standaloneAttach.package else managedSessionPackage;
   attachLocales = if standaloneAttach != null then standaloneAttach.glibcLocales else nativeLocales;
@@ -869,6 +872,20 @@ buildGoModule ({
           ${python3}/bin/python3 "${nativeTeamPackage.src}/tests/test_managed_team_irc.py" "$out/bin/snajpagent"
         printf '%s\n' '{"schema":1,"native_team_contract":1}' >"$team_tmp/marker.json"
         install -Dm444 "$team_tmp/marker.json" "$out/share/dev-workspace/snajpagent-native-team.json"
+      )
+    ''}${lib.optionalString nativeTeamFallbackAvailable ''
+      (
+        set -eu
+        test -f "$out/share/dev-workspace/snajpagent-native-team.json"
+        test "$(readlink "$out/bin/snajpagent")" = ${nativeTeamPackage}/bin/snajpagent
+        fallback_tmp=$(${coreutils}/bin/mktemp -d /tmp/snajpagent-team-fallback.XXXXXXXX)
+        trap '${coreutils}/bin/rm -rf -- "$fallback_tmp"' EXIT
+        ${coreutils}/bin/timeout --kill-after=5s 90s \
+          ${coreutils}/bin/env -i HOME="$fallback_tmp" TMPDIR="$fallback_tmp" LC_ALL=C.UTF-8 \
+          PATH=${openssl}/bin LOCALE_ARCHIVE=${nativeLocales}/lib/locale/locale-archive \
+          ${python3}/bin/python3 ${lib.escapeShellArg nativeTeamFallbackTest} "$out/bin/snajpagent"
+        printf '%s\n' '{"schema":1,"native_team_fallback_contract":1}' >"$fallback_tmp/marker.json"
+        install -Dm444 "$fallback_tmp/marker.json" "$out/share/dev-workspace/snajpagent-native-team-fallback.json"
       )
     ''}
     cmp ${codexModelCatalog} "$out/share/workspace-portal/codex-models.json"

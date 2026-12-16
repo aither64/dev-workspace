@@ -24,12 +24,30 @@ func TestManagedIRCLeadArgumentsForNewAndResume(t *testing.T) {
 	if err := r.validate(); err != nil || !slices.Equal(r.command().Args, want) {
 		t.Fatalf("managed lead launch arguments = %q, error %v", r.command().Args, err)
 	}
+	r.NativeTeamFallback = true
+	if err := r.validate(); err != nil || !slices.Equal(r.command().Args, want) {
+		t.Fatalf("mixed lead launch arguments = %q, error %v", r.command().Args, err)
+	}
+	r.NativeTeamFallback = false
 	r.Name, r.SessionID = "", strings.Repeat("d", 32)
 	r.ResumeCut = "1:2:1:3:1:4:3:8192:" + strings.Repeat("e", 64) + ":2:" + strings.Repeat("f", 32)
 	want[8], want[9] = "--resume", r.SessionID
 	want[12], want[13] = "--resume-cut", r.ResumeCut
 	if err := r.validate(); err != nil || !slices.Equal(r.command().Args, want) {
 		t.Fatalf("managed lead Resume arguments = %q, error %v", r.command().Args, err)
+	}
+	r.NativeTeamFallback = true
+	if r.validate() == nil {
+		t.Fatal("mixed lead Resume accepted a key-only cut")
+	}
+	r.ResumeCut += ":" + strings.Repeat("a", 32) + ".1.2.3.4"
+	want[13] = r.ResumeCut
+	if err := r.validate(); err != nil || !slices.Equal(r.command().Args, want) {
+		t.Fatalf("mixed lead Resume arguments = %q, error %v", r.command().Args, err)
+	}
+	r.NativeTeamFallback = false
+	if r.validate() == nil {
+		t.Fatal("key-only lead Resume accepted a mixed cut")
 	}
 }
 
@@ -50,17 +68,49 @@ func TestManagedIRCPeerStartupArgumentsAndResumeCut(t *testing.T) {
 	if !slices.Equal(args[len(args)-len(want):], want) {
 		t.Fatalf("managed peer arguments = %q", args)
 	}
+	r.NativeTeamFallback = true
+	if err := r.validate(); err != nil || !slices.Equal(r.command().Args, args) {
+		t.Fatalf("mixed peer launch arguments = %q, error %v", r.command().Args, err)
+	}
+	r.NativeTeamFallback = false
 	r.Name, r.SessionID = "", strings.Repeat("c", 32)
 	r.ResumeCut = "1:2:1:3:1:4:2:8192:" + strings.Repeat("d", 64) +
 		":peer:1024:" + strings.Repeat("e", 64) + ":" + r.HostContextSHA256
 	if err := r.validate(); err != nil || !IsPeerResumeCut(r.ResumeCut) {
 		t.Fatalf("peer Resume rejected: %v", err)
 	}
+	r.NativeTeamFallback = true
+	if r.validate() == nil {
+		t.Fatal("mixed peer Resume accepted a key-only cut")
+	}
+	keyOnlyCut := r.ResumeCut
+	r.ResumeCut += ":" + strings.Repeat("a", 32) + ".1.2.3.4"
+	want = []string{"--resume", r.SessionID, "--config-sha256", r.ConfigDigest, "--resume-cut", r.ResumeCut,
+		"--host-context-v1", r.HostContextSHA256, "--irc-control-v2"}
+	args = r.command().Args
+	if err := r.validate(); err != nil || !IsPeerResumeCut(r.ResumeCut) || !slices.Equal(args[len(args)-len(want):], want) {
+		t.Fatalf("mixed peer Resume arguments = %q, error %v", args, err)
+	}
+	r.NativeTeamFallback = false
+	if r.validate() == nil {
+		t.Fatal("key-only peer Resume accepted a mixed cut")
+	}
+	r.NativeTeamFallback = true
 	r.HostContextSHA256 = strings.Repeat("f", 64)
 	if r.validate() == nil {
 		t.Fatal("peer Resume accepted a different startup context")
 	}
 	r.HostContextSHA256 = strings.Repeat("b", 64)
+	r.ResumeCut += ":extra"
+	if r.validate() == nil {
+		t.Fatal("mixed peer Resume accepted an extra field")
+	}
+	r.ResumeCut = keyOnlyCut + ":" + strings.Repeat("a", 32) + ".01.2.3.4"
+	if r.validate() == nil {
+		t.Fatal("mixed peer Resume accepted a malformed auth revision")
+	}
+	r.NativeTeamFallback = false
+	r.ResumeCut = keyOnlyCut
 	r.ResumeCut = strings.Replace(r.ResumeCut, ":peer:1024:", ":peer:8193:", 1)
 	if r.validate() == nil {
 		t.Fatal("peer Resume accepted an anchor outside the retained cut")
