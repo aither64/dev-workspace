@@ -133,7 +133,7 @@ func (s *workerServer) handleIRCRoom(ctx context.Context, request IRCWireRequest
 	return s.handleIRCRoomRequest(ctx, request, s.proveIRCRoomJoins)
 }
 
-func (s *workerServer) handleIRCRoomRequest(ctx context.Context, request IRCWireRequest, proveJoins func(context.Context, *ircRoom) error) IRCWireReply {
+func (s *workerServer) handleIRCRoomRequest(ctx context.Context, request IRCWireRequest, proveJoins func(context.Context, *ircRoom) (sessionview.ManagedAuthDirectory, error)) IRCWireReply {
 	reply := IRCWireReply{Request: request, Outcome: "held"}
 	if request.Host != s.scope.Host.WorkerHost() || s.team == nil {
 		return reply
@@ -197,7 +197,11 @@ func (s *workerServer) handleIRCRoomRequest(ctx context.Context, request IRCWire
 			reply.Outcome = "attached"
 		}
 	case IRCRoomOperator:
-		if room.running && s.proveIRCWriterJoins(ctx, room.grant.Endpoint, room.grant.Owners[0], false) == nil &&
+		if !room.running {
+			return reply
+		}
+		_, err := s.proveIRCWriterJoins(ctx, room.grant.Endpoint, room.grant.Owners[0], false)
+		if err == nil &&
 			issueIRCEffect(ctx, admit, ctx.Err) == nil {
 			reply.Outcome = "running"
 		}
@@ -205,13 +209,14 @@ func (s *workerServer) handleIRCRoomRequest(ctx context.Context, request IRCWire
 		if request.Operation == IRCRoomStatus && !room.running {
 			return reply
 		}
-		if err := proveJoins(ctx, room); err != nil {
+		directory, err := proveJoins(ctx, room)
+		if err != nil {
 			// JOIN proof is a read. Keep the grant and attached streams so
 			// the same room can retry. Transport and authority loss have
 			// their own release and fencing paths.
 			return reply
 		}
-		if !room.running && s.runIRCRoom(ctx, room, admit) != nil {
+		if !room.running && s.runIRCRoom(ctx, room, admit, directory) != nil {
 			return reply
 		}
 		if issueIRCEffect(ctx, admit, ctx.Err) == nil {
@@ -230,6 +235,10 @@ func (s *workerServer) matchesIRCRoom(grant IRCRoomGrant) bool {
 		return false
 	}
 	lead := s.managedReady.Load()
+	leadWriter := s.ircWriters["lead"]
+	if leadWriter == nil {
+		return false
+	}
 	seen := make(map[string]bool, len(grant.Owners))
 	for _, owner := range grant.Owners {
 		address := owner.Ref.Member
@@ -238,7 +247,8 @@ func (s *workerServer) matchesIRCRoom(grant IRCRoomGrant) bool {
 		}
 		seen[address] = true
 		writer := s.ircWriters[address]
-		if writer == nil || writer.version != 2 || writer.owner != owner.Owner {
+		if writer == nil || writer.version != 2 || writer.owner != owner.Owner ||
+			writer.nativeTeamFallback != leadWriter.nativeTeamFallback {
 			return false
 		}
 		if address == "lead" {
@@ -413,46 +423,56 @@ func (p *ircPair) streamsLive() bool {
 	return err == nil && n == 0
 }
 
-func (s *workerServer) proveIRCRoomJoins(ctx context.Context, room *ircRoom) error {
+func (s *workerServer) proveIRCRoomJoins(ctx context.Context, room *ircRoom) (sessionview.ManagedAuthDirectory, error) {
+	var directory sessionview.ManagedAuthDirectory
+	mixed := !room.running && s.ircWriters["lead"].nativeTeamFallback
 	for _, owner := range room.grant.Owners {
 		if address := owner.Ref.Member; address != "lead" {
 			pair := room.pairs[address]
 			if pair == nil || !pair.streamsLive() {
-				return ErrIdentity
+				return sessionview.ManagedAuthDirectory{}, ErrIdentity
 			}
 		}
-		if err := s.proveIRCWriterJoins(ctx, room.grant.Endpoint, owner, !room.running); err != nil {
-			return err
+		current, err := s.proveIRCWriterJoins(ctx, room.grant.Endpoint, owner, !room.running)
+		if err != nil {
+			return sessionview.ManagedAuthDirectory{}, err
+		}
+		if mixed {
+			if current.Inode == 0 || directory.Inode != 0 && current != directory {
+				return sessionview.ManagedAuthDirectory{}, ErrIdentity
+			}
+			directory = current
 		}
 	}
-	return ctx.Err()
+	return directory, ctx.Err()
 }
 
-func (s *workerServer) proveIRCWriterJoins(ctx context.Context, endpoint string, owner IRCRoomOwner, wait bool) error {
+func (s *workerServer) proveIRCWriterJoins(ctx context.Context, endpoint string, owner IRCRoomOwner, wait bool) (sessionview.ManagedAuthDirectory, error) {
 	dotdir := filepath.Join(s.scope.InstanceDirectory, "members", owner.Ref.Member, "dotdir")
 	ctx, cancel := context.WithTimeout(ctx, ircControlWait)
 	defer cancel()
 	view, peer, err := ownerlaunch.ConnectView(ctx, dotdir, s.scope.Executable, owner.Owner, s.scope.Host.ControlGroup)
 	if err != nil {
-		return err
+		return sessionview.ManagedAuthDirectory{}, err
 	}
 	defer view.Close()
 	if !view.SupportsPrivateIRC() {
-		return ErrIdentity
+		return sessionview.ManagedAuthDirectory{}, ErrIdentity
 	}
 	for {
-		if _, err := view.NextState(ctx); err != nil {
-			return err
+		state, err := view.NextState(ctx)
+		if err != nil {
+			return sessionview.ManagedAuthDirectory{}, err
 		}
 		routes, err := view.IRCRoutes(ctx, endpoint)
 		if err != nil {
-			return err
+			return sessionview.ManagedAuthDirectory{}, err
 		}
 		if joinedIRCRoom(routes) {
-			return peer(ctx)
+			return state.AuthDirectory, peer(ctx)
 		}
 		if !wait {
-			return ErrIdentity
+			return sessionview.ManagedAuthDirectory{}, ErrIdentity
 		}
 	}
 }
@@ -479,7 +499,18 @@ func joinedIRCRoom(routes []sessionview.IRCObservation) bool {
 	return agent && operator
 }
 
-func (s *workerServer) runIRCRoom(ctx context.Context, room *ircRoom, admit admitIRCEffect) error {
+func (s *workerServer) runIRCRoom(ctx context.Context, room *ircRoom, admit admitIRCEffect, directory sessionview.ManagedAuthDirectory) error {
+	if s.ircWriters["lead"].nativeTeamFallback {
+		roomAdmit := admit
+		admit = func(ctx context.Context, issue func() error) error {
+			return roomAdmit(ctx, func() error {
+				if !ownerlaunch.MatchesManagedAuthDirectory(s.scope.AuthDirectory, directory) || ctx.Err() != nil {
+					return ErrIdentity
+				}
+				return issue()
+			})
+		}
+	}
 	// The lead can only issue work after every peer was released.
 	owners := append(slices.Clone(room.grant.Owners[1:]), room.grant.Owners[0])
 	for _, owner := range owners {

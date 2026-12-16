@@ -39,14 +39,15 @@ const directFixtureGeneration = 7
 
 type snajpagentDirectFixture struct {
 	deliveryClaimFixture
-	intent snajpagentDirectIntent
+	intent        snajpagentDirectIntent
+	authDirectory sessionview.ManagedAuthDirectory
 }
 
 func newSnajpagentDirectFixture(t *testing.T) snajpagentDirectFixture {
 	t.Helper()
 	f := newDeliveryClaimFixture(t, true)
 	row := managedLeadReservation(f.claim)
-	return snajpagentDirectFixture{f, snajpagentDirectIntent{
+	return snajpagentDirectFixture{deliveryClaimFixture: f, intent: snajpagentDirectIntent{
 		Recipient: f.claim.Recipient, BrowserID: row.Key.ExternalID, Text: row.Intent.Wire,
 		Selection: row.Intent.Selection, Frontier: sessionview.DirectWatermark(row.Intent.Frontier),
 	}}
@@ -202,7 +203,8 @@ func (f snajpagentDirectFixture) live(t *testing.T, transition *os.File, run fun
 	state := sessionview.State{
 		Sequence: f.intent.Frontier.Sequence, End: f.intent.Frontier.End, SHA256: f.intent.Frontier.SHA256,
 		ManagedNewOffV1: true, Provider: "gateway", Model: "fixture", Effort: "high",
-		ActiveGoals: sessionview.ActiveGoals{Owner: sessionview.Identity{SessionID: f.claim.Owner.SessionID, InstanceID: f.claim.Owner.InstanceID}},
+		AuthDirectory: f.authDirectory,
+		ActiveGoals:   sessionview.ActiveGoals{Owner: sessionview.Identity{SessionID: f.claim.Owner.SessionID, InstanceID: f.claim.Owner.InstanceID}},
 	}
 	issue := &snajpagentDirectIssue{
 		RequestID: f.claim.RequestID,
@@ -382,6 +384,148 @@ func TestSnajpagentDirectStoresOnlyExactSettlement(t *testing.T) {
 				if err != nil || !row.InputIssued || row.InputProof.State != tc.wantProof ||
 					(tc.want == backend.Accepted && row.InputProof.Sequence != tc.seq) {
 					t.Fatalf("durable proof = %+v, %v", row.InputProof, err)
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestMixedDirectRechecksEnrollmentBeforeSubmit(t *testing.T) {
+	for _, change := range []string{"unchanged", "renewed", "replaced", "withdrawn", "withdrawn after Submit"} {
+		t.Run(change, func(t *testing.T) {
+			f := newSnajpagentDirectFixture(t)
+			ctx := t.Context()
+			path := filepath.Join(t.TempDir(), "auth")
+			if err := os.Mkdir(path, 0700); err != nil {
+				t.Fatal(err)
+			}
+			auth, err := os.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer auth.Close()
+			directory, err := fixtureEnrollmentIdentity(auth)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.authDirectory = directory
+			allowed := change == "unchanged" || change == "renewed" || change == "withdrawn after Submit"
+			err = f.withManagedStore(ctx, true, func(transition *os.File, store *inputdelivery.ManagedStore) error {
+				scope := f.server.snajpagentHistoryScope(f.claim.Recipient.Session.Slug)
+				proof, err := f.admit(ctx, scope)
+				if err != nil {
+					return err
+				}
+				access, issue, wire := f.live(t, transition, func(w *initialInputWirePeer) error {
+					if err := w.reply(initialInputFrame{"type": "state", "state": initialInputFrame{
+						"seq": f.intent.Frontier.Sequence, "end": f.intent.Frontier.End, "sha256": f.intent.Frontier.SHA256,
+						"schema": 4, "active": false, "active_turn_id": nil, "provider": "gateway", "model": "fixture",
+						"effort": "high", "service_tier": "", "active_goal_count": 0, "goal_set_revision": 0, "managed_new_off_v1": 1,
+						"managed_auth_directory_v1": initialInputFrame{"dev": fmt.Sprint(directory.Device), "ino": fmt.Sprint(directory.Inode)},
+					}}); err != nil {
+						return err
+					}
+					if err := f.bindWire(w); err != nil {
+						return err
+					}
+					for range 2 {
+						if err := f.lookupMiss(w); err != nil {
+							return err
+						}
+					}
+					if err := w.expect(initialInputFrame{"type": "receipt", "id": f.claim.RequestID}); err != nil {
+						return err
+					}
+					// The final durable issuance exists. The native peer
+					// holds the last lookup reply while the path changes.
+					switch change {
+					case "renewed":
+						if err := os.WriteFile(filepath.Join(path, "renewed"), []byte("fixture"), 0600); err != nil {
+							return err
+						}
+					case "replaced", "withdrawn":
+						if err := os.Rename(path, path+"-old"); err != nil {
+							return err
+						}
+						if change == "replaced" {
+							if err := os.Mkdir(path, 0700); err != nil {
+								return err
+							}
+						}
+					}
+					if err := w.reply(initialInputFrame{"type": "result", "id": f.claim.RequestID, "status": "unknown"}); err != nil {
+						return err
+					}
+					if !allowed {
+						return w.closed()
+					}
+					if err := w.expect(f.submit()); err != nil {
+						return err
+					}
+					if change == "withdrawn after Submit" {
+						if err := os.Rename(path, path+"-old"); err != nil {
+							return err
+						}
+					}
+					if err := w.reply(f.reply(sessionview.Committed, 5, "input_received")); err != nil {
+						return err
+					}
+					return w.closed()
+				})
+				samples := 0
+				issue.enrollment = func(ctx context.Context, state sessionview.State) (string, error) {
+					samples++
+					if !ownerlaunch.MatchesManagedAuthDirectory(path, state.AuthDirectory) {
+						return "", sessionlaunch.ErrHeld
+					}
+					return path, ctx.Err()
+				}
+				d := snajpagentDirectDelivery{intent: f.intent, key: f.key(), access: access, admission: proof, store: store,
+					checkRead: context.Context.Err}
+				openLead := func(ctx context.Context) (sessionlaunch.LeadCustody, error) {
+					lead, err := d.readyLead(ctx, scope, f.admit)
+					lead.Spec.Worker.NativeTeamFallback = true
+					return lead, err
+				}
+				live, err := openSnajpagentDirectLive(ctx, &d.intent, *issue, d.checkRead, openLead)
+				if err != nil {
+					return err
+				}
+				d.access.Client, d.recheck = live.client, live.recheck
+				result, sendErr := d.issue(ctx, *issue, live, nil)
+				live.close()
+				awaitInitialInputPeer(t, wire.done)
+				if samples != 1 {
+					t.Fatalf("enrollment sampled %d times", samples)
+				}
+				row, err := store.Load(ctx, f.key())
+				if err != nil || !row.InputIssued {
+					t.Fatalf("original issuance missing: %+v, %v", row, err)
+				}
+				if allowed {
+					if sendErr != nil || result.Outcome != backend.Accepted || row.InputProof.State != inputdelivery.ManagedProofAccepted {
+						t.Fatalf("exact Send result = %+v, %v", result, sendErr)
+					}
+				} else if !errors.Is(sendErr, sessionlaunch.ErrHeld) || result.Outcome != backend.Unknown || row.InputProof.State != "" {
+					t.Fatalf("changed enrollment result = %+v, %v", result, sendErr)
+				}
+				if !allowed {
+					passive, done := f.connect(t, transition, func(w *initialInputWirePeer) error {
+						if err := f.lookupMiss(w); err != nil {
+							return err
+						}
+						return w.closed()
+					})
+					passiveResult, err := f.server.deliverSnajpagentDirect(ctx, f.intent, passive, nil)
+					passive.Client.Close()
+					awaitInitialInputPeer(t, done)
+					if err != nil || passiveResult.Outcome != backend.Unknown {
+						t.Fatalf("passive recovery changed after withdrawal: %+v, %v", passiveResult, err)
+					}
 				}
 				return nil
 			})

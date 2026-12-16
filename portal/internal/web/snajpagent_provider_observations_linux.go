@@ -2,14 +2,13 @@ package web
 
 import (
 	"context"
-	"os"
 	"slices"
 
 	"github.com/aither64/codex-web/conversation/backend"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
-	"golang.org/x/sys/unix"
 )
 
 func snajpagentProviderObservations(ctx context.Context, installed *SnajpagentNewServices,
@@ -81,10 +80,7 @@ func snajpagentWriterEnrollment(ctx context.Context, installed *SnajpagentNewSer
 		return "", nil
 	}
 	matches := func() bool {
-		var stat unix.Stat_t
-		return unix.Lstat(installed.AuthDirectory, &stat) == nil && stat.Mode&unix.S_IFMT == unix.S_IFDIR &&
-			stat.Mode&0077 == 0 && stat.Uid == uint32(os.Geteuid()) &&
-			uint64(stat.Dev) == state.AuthDirectory.Device && stat.Ino == state.AuthDirectory.Inode
+		return ownerlaunch.MatchesManagedAuthDirectory(installed.AuthDirectory, state.AuthDirectory)
 	}
 	if check(ctx) != nil || !matches() {
 		return "", sessionlaunch.ErrHeld

@@ -10,7 +10,18 @@ import (
 	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"golang.org/x/sys/unix"
 )
+
+// MatchesManagedAuthDirectory compares the current private directory with
+// the identity observed on an authenticated native owner. The contents may
+// change when that owner renews its enrollment.
+func MatchesManagedAuthDirectory(path string, identity sessionview.ManagedAuthDirectory) bool {
+	var stat unix.Stat_t
+	return identity.Inode != 0 && unix.Lstat(path, &stat) == nil &&
+		stat.Mode&unix.S_IFMT == unix.S_IFDIR && stat.Mode&0077 == 0 &&
+		stat.Uid == uint32(os.Geteuid()) && uint64(stat.Dev) == identity.Device && stat.Ino == identity.Inode
+}
 
 // ConnectView returns the attested client and a check for subsequent use of
 // that same connection. The caller admits the paths, owner and current cgroup

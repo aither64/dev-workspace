@@ -81,7 +81,7 @@ type snajpagentDirectIssue struct {
 	action          func(context.Context, snajpagentDirectIntent) error
 	plan            func(context.Context, *snajpagentDirectIntent) error
 	selection       func(context.Context, snajpagentDirectIntent, ownerlaunch.JournalSnapshot, sessionview.State) error
-	enrollment      func(context.Context, sessionview.State) error
+	enrollment      func(context.Context, sessionview.State) (string, error)
 	native          snajpagentDirectNative
 	stop            stop.Settled
 	readStop        func(context.Context, stop.Target, ownerlaunch.JournalSnapshot, string, sessionview.State) error
@@ -605,12 +605,13 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 			},
 		}
 		if lead.Spec.Worker.NativeTeamFallback {
-			issue.enrollment = func(ctx context.Context, state sessionview.State) error {
-				value, err := snajpagentWriterEnrollment(ctx, op.server.config.SnajpagentNew, state, op.checkAction)
+			issue.enrollment = func(ctx context.Context, state sessionview.State) (string, error) {
+				installed := op.server.config.SnajpagentNew
+				value, err := snajpagentWriterEnrollment(ctx, installed, state, op.checkAction)
 				if err != nil || value != EnrollmentValid {
-					return errors.Join(sessionlaunch.ErrHeld, err)
+					return "", errors.Join(sessionlaunch.ErrHeld, err)
 				}
-				return ctx.Err()
+				return installed.AuthDirectory, ctx.Err()
 			}
 		}
 		if isPlan {
@@ -821,9 +822,10 @@ func (d snajpagentDirectDelivery) issue(ctx context.Context, issue snajpagentDir
 		return held, err
 	}
 	checkFrame := live.checkAction
-	if files != nil {
+	if files != nil || live.checkEnrollment != nil {
 		// DispatchClient has one pre-frame and one post-frame callback.
-		// After possible issue the original receipt is independent of files.
+		// After possible issue the original receipt is independent of the
+		// enrollment directory and attachment visibility.
 		beforeFrame := true
 		checkFrame = func(ctx context.Context) error {
 			if err := live.checkAction(ctx); err != nil {
@@ -833,10 +835,18 @@ func (d snajpagentDirectDelivery) issue(ctx context.Context, issue snajpagentDir
 				return nil
 			}
 			beforeFrame = false
-			if err := checkSnajpagentAttachmentVisibility(ctx, d.access.Owner, files, live.recheck); err != nil {
-				return err
+			if files != nil {
+				if err := checkSnajpagentAttachmentVisibility(ctx, d.access.Owner, files, live.recheck); err != nil {
+					return err
+				}
+				if err := live.checkAction(ctx); err != nil {
+					return err
+				}
 			}
-			return live.checkAction(ctx)
+			if live.checkEnrollment != nil {
+				return live.checkEnrollment(ctx)
+			}
+			return nil
 		}
 	}
 	observation, err := adapter.DispatchClient(ctx, identity, d.access.Client, live.controller, checkFrame)

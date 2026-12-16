@@ -42,11 +42,12 @@ func ircControlFrame(owner ownerlaunch.Owner, side, operation byte, transfer uin
 }
 
 type ircWriter struct {
-	owner    ownerlaunch.Owner
-	channel  *net.UnixConn
-	transfer uint64
-	paired   bool
-	version  byte
+	owner              ownerlaunch.Owner
+	channel            *net.UnixConn
+	transfer           uint64
+	paired             bool
+	version            byte
+	nativeTeamFallback bool
 	// Exact v2 commands awaiting their replies. The shared mutation slot
 	// protects the reservations, including other endpoints on this FD.
 	pendingRun            *ircRoomCommand

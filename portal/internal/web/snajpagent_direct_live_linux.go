@@ -43,12 +43,13 @@ func openSnajpagentDirectPin(ctx context.Context, dotdir, executable string, own
 // snajpagentDirectLive holds one attempt's pin and exclusive local ownership
 // of one client/controller pair. Nothing here can detach or rebind the client.
 type snajpagentDirectLive struct {
-	client      *sessionview.Client
-	controller  sessionview.Controller
-	pin         snajpagentDirectPin
-	ready       func(context.Context) error
-	recheck     func(context.Context) error
-	checkAction func(context.Context) error
+	client          *sessionview.Client
+	controller      sessionview.Controller
+	pin             snajpagentDirectPin
+	ready           func(context.Context) error
+	recheck         func(context.Context) error
+	checkAction     func(context.Context) error
+	checkEnrollment func(context.Context) error
 }
 
 // Only a denial from the independent Send grant can leave a newly observed
@@ -166,6 +167,7 @@ func openSnajpagentDirectLive(ctx context.Context, intent *snajpagentDirectInten
 		return zero, sessionview.ErrUnsupported
 	}
 	mixed := lead.Spec.Worker.NativeTeamFallback
+	var checkEnrollment func(context.Context) error
 	if intent.ProtectedDirectRevision != "" || mixed {
 		state, err := client.NextState(ctx)
 		if err != nil || !snajpagentGoalMarkerMatches(state, lead.Spec.Worker.GoalPolicyV1, !mixed) ||
@@ -175,8 +177,21 @@ func openSnajpagentDirectLive(ctx context.Context, intent *snajpagentDirectInten
 			state.Provider != pin.initial.Provider || state.Model != pin.initial.Model || state.Effort != pin.initial.Effort {
 			return zero, errors.Join(errSnajpagentDirectBeforeEffect, err)
 		}
-		if mixed && (state.AuthDirectory != pin.initial.AuthDirectory || issue.enrollment == nil || issue.enrollment(ctx, state) != nil) {
-			return zero, errSnajpagentDirectSelection
+		if mixed {
+			if state.AuthDirectory != pin.initial.AuthDirectory || issue.enrollment == nil {
+				return zero, errSnajpagentDirectSelection
+			}
+			path, err := issue.enrollment(ctx, state)
+			if err != nil {
+				return zero, errors.Join(errSnajpagentDirectSelection, err)
+			}
+			directory := state.AuthDirectory
+			checkEnrollment = func(ctx context.Context) error {
+				if !ownerlaunch.MatchesManagedAuthDirectory(path, directory) {
+					return sessionlaunch.ErrHeld
+				}
+				return ctx.Err()
+			}
 		}
 	}
 	recheck := func(ctx context.Context) error {
@@ -214,7 +229,7 @@ func openSnajpagentDirectLive(ctx context.Context, intent *snajpagentDirectInten
 	}
 	keep = true
 	return snajpagentDirectLive{client: client, controller: controller, pin: pin,
-		ready: ready, recheck: recheck, checkAction: checkAction}, nil
+		ready: ready, recheck: recheck, checkAction: checkAction, checkEnrollment: checkEnrollment}, nil
 }
 
 func (l snajpagentDirectLive) close() {

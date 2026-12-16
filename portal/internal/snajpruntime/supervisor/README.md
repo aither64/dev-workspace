@@ -155,8 +155,14 @@ proves every JOIN before enabling model work.
 Fixed mixed Team workers record `native_team_fallback` in the worker
 request and retain the exact configuration digest on Resume. The app earns
 `snajpagent-native-team-fallback.json` when the selected native Team executable
-passes the mixed fallback proof from its locked source. An owner with a mixed
-configuration supplies the retained auth revision in its covered Stop proof.
+passes the mixed fallback proof from its locked source. Before releasing
+mixed workers, the supervisor uses the existing JOIN observations to verify
+that the lead and peers opened the same private enrollment directory. It
+compares that directory with the configured path before each fresh RUN.
+Renewal within the same directory preserves the identity.
+
+An owner with a mixed configuration supplies the retained auth revision in
+its covered Stop proof.
 Resume appends that revision to the original lead or peer cut. The peer context
 digest keeps its original position. If credential continuity alone fails, an
 exact mixed Stop proof may record retirement with `direct_covered=false`

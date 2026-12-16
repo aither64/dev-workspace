@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -44,12 +45,35 @@ func TestIRCRoomRequiresBothJoinedRoles(t *testing.T) {
 }
 
 func TestIRCRoomRunRecoversJoinObservationWithoutReissuing(t *testing.T) {
+	testIRCRoomRunAfterJoin(t, "")
+}
+
+func TestMixedIRCRoomRechecksEnrollmentBeforeEachRun(t *testing.T) {
+	for _, change := range []string{"renewed", "replaced during JOIN", "removed during peer RUN"} {
+		t.Run(change, func(t *testing.T) { testIRCRoomRunAfterJoin(t, change) })
+	}
+}
+
+func testIRCRoomRunAfterJoin(t *testing.T, change string) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	watch, stop := context.WithCancel(ctx)
 	defer stop()
 	const endpoint = "team/3f46cfabf6f74080a17c829e4f6e0015"
 	worker := workerServer{ircWriters: make(map[string]*ircWriter), teamContext: ctx}
+	var directory sessionview.ManagedAuthDirectory
+	if change != "" {
+		worker.scope.AuthDirectory = filepath.Join(t.TempDir(), "auth")
+		if err := os.Mkdir(worker.scope.AuthDirectory, 0700); err != nil {
+			t.Fatal(err)
+		}
+		var stat unix.Stat_t
+		if err := unix.Lstat(worker.scope.AuthDirectory, &stat); err != nil {
+			t.Fatal(err)
+		}
+		directory = sessionview.ManagedAuthDirectory{Device: uint64(stat.Dev), Inode: stat.Ino}
+	}
 	room := &ircRoom{generation: strings.Repeat("a", 32), grant: IRCRoomGrant{Endpoint: endpoint},
 		pairs: make(map[string]*ircPair), run: make(map[string]*ircRoomCommand), watch: watch, stop: stop,
 		drain: func() error { return nil }, hostAttached: true}
@@ -87,7 +111,7 @@ func TestIRCRoomRunRecoversJoinObservationWithoutReissuing(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = peer.Close() })
 		owner := ownerlaunch.Owner{PID: int32(os.Getpid())}
-		writer := &ircWriter{owner: owner, channel: parent, version: 2, paired: true}
+		writer := &ircWriter{owner: owner, channel: parent, version: 2, paired: true, nativeTeamFallback: change != ""}
 		worker.ircWriters[address] = writer
 		peers[address] = &ircWriter{owner: owner, channel: peer.(*net.UnixConn), version: 2}
 		ref := WorkerRequestRef{Member: address}
@@ -114,7 +138,9 @@ func TestIRCRoomRunRecoversJoinObservationWithoutReissuing(t *testing.T) {
 	}
 	request := IRCWireRequest{Version: 2, Operation: IRCRoomRun, Host: worker.scope.Host.WorkerHost(), Generation: room.generation}
 	for _, observation := range []error{io.ErrUnexpectedEOF, ErrIdentity} {
-		held := worker.handleIRCRoomRequest(ctx, request, func(context.Context, *ircRoom) error { return observation })
+		held := worker.handleIRCRoomRequest(ctx, request, func(context.Context, *ircRoom) (sessionview.ManagedAuthDirectory, error) {
+			return directory, observation
+		})
 		if held.Outcome != "held" || !room.live() || closing || fences != 0 || len(room.run) != 0 {
 			t.Fatalf("failed JOIN proof %v changed the admitted room: %v, live %v, closing %v, fences %d, RUNs %d",
 				observation, held.Outcome, room.live(), closing, fences, len(room.run))
@@ -133,7 +159,18 @@ func TestIRCRoomRunRecoversJoinObservationWithoutReissuing(t *testing.T) {
 			}
 		}
 	}
-	joinProof := func(context.Context, *ircRoom) error { return nil }
+	joinProof := func(context.Context, *ircRoom) (sessionview.ManagedAuthDirectory, error) {
+		switch change {
+		case "replaced during JOIN":
+			if err := os.Rename(worker.scope.AuthDirectory, worker.scope.AuthDirectory+"-old"); err != nil {
+				return directory, err
+			}
+			return directory, os.Mkdir(worker.scope.AuthDirectory, 0700)
+		case "renewed":
+			return directory, os.WriteFile(filepath.Join(worker.scope.AuthDirectory, "renewed"), []byte("fixture"), 0600)
+		}
+		return directory, nil
+	}
 	respond := func(address string, side, command, response byte, transfer uint64) {
 		t.Helper()
 		peer := peers[address]
@@ -147,6 +184,39 @@ func TestIRCRoomRunRecoversJoinObservationWithoutReissuing(t *testing.T) {
 	}
 	replies := make(chan IRCWireReply, 1)
 	go func() { replies <- worker.handleIRCRoomRequest(ctx, request, joinProof) }()
+	if change == "replaced during JOIN" {
+		if got := (<-replies).Outcome; got != "held" || room.running {
+			t.Fatalf("replaced directory released the room: %q", got)
+		}
+		for address, peer := range peers {
+			if err := assertNoIRCRoomFrame(peer.channel); err != nil {
+				t.Fatalf("replaced directory sent RUN to %s: %v", address, err)
+			}
+		}
+		return
+	}
+	if change == "removed during peer RUN" {
+		peer := peers["implementer0"]
+		if err := readIRCFrame(ctx, peer, peer.frame(1, ircRun, 0, endpoint)); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(worker.scope.AuthDirectory, worker.scope.AuthDirectory+"-withdrawn"); err != nil {
+			t.Fatal(err)
+		}
+		frame := peer.frame(1, ircRunning, 0, endpoint)
+		if err := writeWriterPacket(ctx, peer.channel, frame[:]); err != nil {
+			t.Fatal(err)
+		}
+		if got := (<-replies).Outcome; got != "held" || room.running {
+			t.Fatalf("removed directory released the room: %q", got)
+		}
+		for _, address := range []string{"implementer1", "lead"} {
+			if err := assertNoIRCRoomFrame(peers[address].channel); err != nil {
+				t.Fatalf("removed directory sent RUN to %s: %v", address, err)
+			}
+		}
+		return
+	}
 	respond("implementer0", 1, ircRun, ircRunning, 0)
 	if err := assertNoIRCRoomFrame(peers["lead"].channel); err != nil {
 		t.Fatal("lead got a frame before last member RUNNING", err)
