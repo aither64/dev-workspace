@@ -70,13 +70,23 @@ let
       && lib.hasInfix nativeTeamMarker (lib.last segments);
   nativeTeamFallbackMarker = "snajpagent-native-team-fallback.json";
   nativeTeamFallbackProbe = "tests/test_managed_team_fallback.py";
+  nativeTeamFallbackRevision = "2b177b849d910b9a2857a747448f402af13d73de";
+  nativeTeamFallbackSHA256 = "01ed3d0b531221ce4728c510bfaa6357c6fc82f254b3fa2a8a59064b53a3a5b3";
   hasNativeTeamFallbackProof = package:
-    let segments = lib.splitString nativeTeamFallbackProbe package.postFixup;
-    in builtins.length segments == 2
-      && lib.hasInfix nativeTeamMarker (builtins.head segments)
-      && lib.hasInfix ''"$out/bin/snajpagent"'' (lib.last segments)
-      && lib.hasInfix "install -Dm444" (lib.last segments)
-      && lib.hasInfix nativeTeamFallbackMarker (lib.last segments);
+    let
+      installedBinary = builtins.unsafeDiscardStringContext "${native}/bin/snajpagent";
+      lockedFixture = builtins.unsafeDiscardStringContext "${native.src}/${nativeTeamFallbackProbe}";
+      fixture = lib.splitString
+        "test -f ${lib.escapeShellArg lockedFixture}" package.postFixup;
+      marker = lib.splitString nativeTeamFallbackMarker (lib.last fixture);
+    in builtins.length fixture == 2
+      && builtins.length marker == 2
+      && lib.hasInfix nativeTeamMarker (builtins.head fixture)
+      && lib.hasInfix ''test "$(readlink "$out/bin/snajpagent")" = ${installedBinary}'' (builtins.head fixture)
+      && lib.hasInfix '' '${nativeTeamFallbackSHA256}' "$out/bin/snajpagent" |'' (builtins.head marker)
+      && lib.hasInfix "sha256sum --check" (builtins.head marker)
+      && lib.hasInfix '' '{"schema":1,"native_team_fallback_contract":1}' >"$fallback_marker"'' (lib.last marker)
+      && lib.hasInfix ''chmod 0444 "$fallback_marker"'' (lib.last marker);
   downstreamManagedSession = package.override {
     snajpagentPackage = native;
     snajpagentManagedSessionRevision = native.sourceRevision;
@@ -254,7 +264,7 @@ assert hasNativeTeamProof withNativeTeam && hasManagedSessionProof withNativeTea
   usesFixedNativeLink withNativeTeam && !withNativeTeam.doCheck && noTestInputs withNativeTeam;
 assert !(lib.hasInfix nativeTeamFallbackMarker withManagedSession.postFixup ||
   lib.hasInfix nativeTeamFallbackMarker withNativeTeam.postInstall);
-assert if builtins.pathExists "${native.src}/${nativeTeamFallbackProbe}" then
+assert if native.sourceRevision == nativeTeamFallbackRevision then
   hasNativeTeamFallbackProof withNativeTeam
 else !(lib.hasInfix nativeTeamFallbackMarker withNativeTeam.postFixup ||
   lib.hasInfix nativeTeamFallbackProbe withNativeTeam.postFixup);
