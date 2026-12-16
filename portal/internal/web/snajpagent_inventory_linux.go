@@ -39,6 +39,10 @@ type SnajpagentInventoryScope struct {
 	RecoveryApp, RecoveryNative, NixStore   string
 	IncludeRetired                          bool
 	ManagedSessionV1                        bool
+	// A different selected native needs a verified foreign solo archive even
+	// when the rest of the stopped inventory is empty.
+	RequireForeignSoloArchive bool
+	ReadArchivedNative        func(app string) (string, error)
 }
 
 // SnajpagentInventoryResult contains only closed, scope-wide host diagnostics.
@@ -55,18 +59,19 @@ var retainedInventoryUnsafe = errors.New("retained inventory is unverified")
 type retainedInventory struct {
 	ctx context.Context
 	SnajpagentInventoryScope
-	delivery      *inputdelivery.ManagedStore
-	seal          map[string]inventoryStamp
-	portalTransit string
-	teamDirectory string
-	entries       int
-	facts         map[string]*retainedSession
-	phases        map[string]bool
-	drains        map[string]SnajpagentArchiveSample
-	retired       map[string]SnajpagentArchiveSample
-	rosters       map[string]teamruntime.SnajpagentRoster
-	cohorts       map[string]retainedTeamDrain
-	issuers       map[string]archiveTeamContinuity
+	delivery            *inputdelivery.ManagedStore
+	seal                map[string]inventoryStamp
+	portalTransit       string
+	teamDirectory       string
+	entries             int
+	facts               map[string]*retainedSession
+	phases              map[string]bool
+	drains              map[string]SnajpagentArchiveSample
+	retired             map[string]SnajpagentArchiveSample
+	rosters             map[string]teamruntime.SnajpagentRoster
+	cohorts             map[string]retainedTeamDrain
+	issuers             map[string]archiveTeamContinuity
+	verifiedForeignSolo bool
 }
 
 type retainedTeamDrain struct {
@@ -126,7 +131,8 @@ func ReadSnajpagentInventory(ctx context.Context, scope SnajpagentInventoryScope
 	if inv.drains != nil || scope.IncludeRetired {
 		inv.retired = make(map[string]SnajpagentArchiveSample)
 	}
-	if inv.inspectSealed() != nil || admit(ctx) != nil || ctx.Err() != nil {
+	if inv.inspectSealed() != nil || (scope.RequireForeignSoloArchive && !inv.verifiedForeignSolo) ||
+		admit(ctx) != nil || ctx.Err() != nil {
 		return unknown
 	}
 	phases := make([]string, 0, len(inv.phases))
@@ -1176,8 +1182,11 @@ func (inv *retainedInventory) inspectArchivedRecovery(scope SnajpagentReceiptSco
 	}
 	fact.current, lead = &current, &current
 	app := lead.Spec.Descriptor.AppStorePath
+	if app != inv.RecoveryApp && !receipt.supportsForeignArchivedRead() {
+		return retainedInventoryUnsafe
+	}
 	native, err := os.Readlink(filepath.Join(app, "bin", "snajpagent"))
-	if err != nil || native != inv.RecoveryNative ||
+	if err != nil || native == "" ||
 		newSnajpagentRootVerifier(inv.NixStore, inv.HostStateRoot, lead.Spec.PackageRoot, app)(inv.ctx, lead.Spec.PackageRoot, app, false) != nil {
 		return retainedInventoryUnsafe
 	}
@@ -1193,18 +1202,50 @@ func (inv *retainedInventory) inspectArchivedRecovery(scope SnajpagentReceiptSco
 	if hasRoster && inv.retainCohortDrain(id, record, roster) != nil {
 		return retainedInventoryUnsafe
 	}
-	if !inv.canRecoverArchivedApp(app, record) {
-		return retainedInventoryUnsafe
+	if inv.RequireForeignSoloArchive || native != inv.RecoveryNative || !inv.canRecoverArchivedApp(app, record) {
+		if app == inv.RecoveryApp || !inv.ManagedSessionV1 ||
+			!readForeignStoppedSoloNew(app, native, receipt, record, inv.ReadArchivedNative) {
+			return retainedInventoryUnsafe
+		}
+		if resume, err := controller.CompletedResume(inv.ctx, *lead); err != nil || resume != nil {
+			return retainedInventoryUnsafe
+		}
+		if err := proveSnajpagentTerminalLeadPage(inv.ctx, scope, *lead, record, func(ctx context.Context) error { return ctx.Err() }); err != nil {
+			return retainedInventoryUnsafe
+		}
+		inv.verifiedForeignSolo = true
 	}
 	inv.drains[id] = record.LeadCut()
 	return nil
 }
 
 // canRecoverArchivedApp applies to a verified terminal record, whose prepared
-// receipt carries the stopped lead's coverage. Cohort custody and replacement
-// require the original app even when the candidate links the same native binary.
+// receipt carries the stopped lead's coverage. Keep the existing same-native
+// policy for archives outside the original solo New read path.
 func (inv *retainedInventory) canRecoverArchivedApp(app string, record SnajpagentArchiveRecord) bool {
 	return app == inv.RecoveryApp || (record.Cohort == nil && !record.Receipt.Proof.DirectCovered)
+}
+
+// Keep foreign app recovery bounded to the established New, Fork and Plan
+// receipts. Later receipt versions can carry cohort custody without a roster.
+func (r snajpagentCreationReceipt) supportsForeignArchivedRead() bool {
+	return r.Schema == snajpagentNewReceiptSchema || r.Schema == snajpagentForkReceiptSchema || r.Schema == snajpagentPlanReceiptSchema
+}
+
+// A foreign app may inspect an original solo New archive without accepting
+// its prepared receipt as authority to launch a successor. Callers must
+// already have joined the terminal record to the retained launch and root.
+func readForeignStoppedSoloNew(app, native string, receipt snajpagentCreationReceipt, record SnajpagentArchiveRecord,
+	readNative func(string) (string, error),
+) bool {
+	if receipt.Schema != snajpagentNewReceiptSchema || !receipt.hasInitialInput() ||
+		record.Phase != "drained" || record.Receipt == nil || record.Receipt.Status != sessionview.Prepared ||
+		record.Cohort != nil || record.CompletedResume != nil || readNative == nil ||
+		record.Sample.Journal.Executable != filepath.Join(app, "bin", "snajpagent") {
+		return false
+	}
+	verified, err := readNative(app)
+	return err == nil && native != "" && verified == native
 }
 
 func (inv *retainedInventory) retainCohortDrain(id string, record SnajpagentArchiveRecord, roster teamruntime.SnajpagentRoster) error {

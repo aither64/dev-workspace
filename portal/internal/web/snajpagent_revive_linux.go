@@ -275,6 +275,9 @@ func ResumeSnajpagentArchivedLead(ctx context.Context, options SnajpagentManaged
 	if err != nil {
 		return zero, err
 	}
+	if predecessor.Spec.Descriptor.AppStorePath != config.PackageRoot {
+		return zero, sessionlaunch.ErrHeld
+	}
 	requireTeam = requireTeam || predecessor.Spec.Worker.IRCControl
 	if check(ctx) != nil {
 		return zero, sessionlaunch.ErrHeld

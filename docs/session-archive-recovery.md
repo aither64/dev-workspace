@@ -692,10 +692,15 @@ read mode, an unchanged maintenance setting, and matching inventory results
 from the selected and candidate packages under the exclusive transition lock.
 Each retained session needs its completed archive drain, the exact stopped
 journal, and its original app root with the qualified native executable.
-If an archived session has team members or its journal is marked as resumable,
-both packages must use the original application store path. For a solo session
-limited to cold access, a compatible switch preserves access to the history and
-the option to delete the session. Revive remains unavailable for that session.
+Both packages must use the original app for a retained Team. A completed,
+original solo New archive can cross a qualified app and native executable
+change when both package readers prove the same stopped inventory. The archive
+keeps its original shutdown and resumability proof. Protected History and
+explicit archived Delete still verify the original stopped journal using the
+original app. Revive requires that app to be selected. Keep the original app
+and its roots. Reselecting the original app requires a fresh forward switch
+and agreement from both inventory readers. An original reader that requires
+native equality will refuse a direct return from a different native.
 
 The inventory verifies the identity and permissions of the portal workspace
 directory and checks each managed entry it reads or expects to be absent.

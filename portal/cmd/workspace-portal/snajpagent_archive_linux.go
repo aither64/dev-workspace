@@ -48,6 +48,7 @@ type snajpagentArchiveCommandScope struct {
 	shutdownPair                  *snajpagentArchivePair
 	shutdownErr                   error
 	check                         func(context.Context) error
+	readArchivedNative            func(string) (string, error)
 }
 
 func parseSnajpagentArchive(args []string) (snajpagentArchiveOptions, error) {
@@ -310,9 +311,16 @@ func openSnajpagentArchiveCommand(options snajpagentArchiveOptions) (*snajpagent
 	config := portalweb.Config{CheckSnajpagentColdAdmission: cold, Workspace: options.workspace, WorkspaceName: options.workspaceName,
 		UserStateRoot: options.stateRoot, PackageRoot: options.packageRoot, AuthorityDir: options.authorityDir,
 		TransitionLock: options.transitionLock, SnajpagentNew: services}
+	readArchivedNative := func(app string) (string, error) {
+		pair, err := readSnajpagentRecoveryPackage(app, authority)
+		if err != nil || pair.managedSessionV1 != services.ManagedSessionV1 {
+			return "", errSnajpagentArchive
+		}
+		return pair.native, nil
+	}
 	return &snajpagentArchiveCommandScope{ctx: ctx, cancel: cancel, options: options,
 		transition: transition, creation: creation, runtime: runtime, config: config,
-		gateway: authority.GatewayProvider, check: check, shutdownPair: pair, shutdownErr: pairErr}, nil
+		gateway: authority.GatewayProvider, check: check, readArchivedNative: readArchivedNative, shutdownPair: pair, shutdownErr: pairErr}, nil
 }
 
 func (s *snajpagentArchiveCommandScope) close() {
@@ -372,7 +380,7 @@ func (s *snajpagentArchiveCommandScope) preflightOptions(drain *portalweb.Snajpa
 		Transition: s.transition, Creation: s.creation, Runtime: s.runtime,
 		GatewayProvider: s.gateway, DrainSample: drain, Check: s.check,
 		Operation: s.options.kind, ArchivedFrom: s.options.archivedFrom,
-		InProgressFinalizedAt: s.archiveFinalizedAt,
+		InProgressFinalizedAt: s.archiveFinalizedAt, ReadArchivedNative: s.readArchivedNative,
 	}
 }
 

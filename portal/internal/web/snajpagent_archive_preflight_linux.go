@@ -44,6 +44,7 @@ type SnajpagentArchivePreflightOptions struct {
 	CommunicationExpected *SnajpagentArchiveSample
 	CompletedResume       **sessionlaunch.ManagedResumeRecord
 	ExpectedRecord        *SnajpagentArchiveRecord
+	ReadArchivedNative    func(app string) (string, error)
 	Check                 func(context.Context) error
 }
 
@@ -501,11 +502,23 @@ func recoverSnajpagentArchiveDrain(ctx context.Context, options SnajpagentArchiv
 	}
 	app := lead.Spec.Descriptor.AppStorePath
 	if app != config.PackageRoot {
-		selected, err := os.Readlink(filepath.Join(config.PackageRoot, "bin", "snajpagent"))
-		native, nativeErr := os.Readlink(filepath.Join(app, "bin", "snajpagent"))
-		if options.ArchivedFrom == "" || err != nil || nativeErr != nil || native == "" || selected != native ||
+		if options.ArchivedFrom == "" || options.Operation == "revive" || !receipt.supportsForeignArchivedRead() ||
 			newSnajpagentRootVerifier(installed.NixStore, installed.HostStateRoot, lead.Spec.PackageRoot, app)(ctx, lead.Spec.PackageRoot, app, false) != nil {
 			return sessionlaunch.ErrHeld
+		}
+		selected, err := os.Readlink(filepath.Join(config.PackageRoot, "bin", "snajpagent"))
+		native, nativeErr := os.Readlink(filepath.Join(app, "bin", "snajpagent"))
+		if err != nil || nativeErr != nil || native == "" {
+			return sessionlaunch.ErrHeld
+		}
+		if selected != native {
+			if !installed.ManagedSessionV1 || !tracking.Archived || !readForeignSoloDelete(options, app, native, receipt) {
+				return sessionlaunch.ErrHeld
+			}
+			controller := snajpagentContinuityReadController(scope)
+			if resume, err := controller.CompletedResume(ctx, lead); err != nil || resume != nil {
+				return sessionlaunch.ErrHeld
+			}
 		}
 	}
 	if check(ctx) != nil {
@@ -563,6 +576,11 @@ func recoverSnajpagentArchiveDrain(ctx context.Context, options SnajpagentArchiv
 		return checkSnajpagentActiveDrain(ctx, options, *options.ExpectedRecord, check)
 	}
 	return nil
+}
+
+func readForeignSoloDelete(options SnajpagentArchivePreflightOptions, app, native string, receipt snajpagentCreationReceipt) bool {
+	return options.Operation == "delete" && options.ArchivedFrom != "" && options.ExpectedRecord != nil &&
+		readForeignStoppedSoloNew(app, native, receipt, *options.ExpectedRecord, options.ReadArchivedNative)
 }
 
 func proveSnajpagentTerminalLeadPage(ctx context.Context, scope SnajpagentReceiptScope, lead sessionlaunch.LeadCustody,
