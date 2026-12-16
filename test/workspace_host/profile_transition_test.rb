@@ -2090,8 +2090,8 @@ class WorkspaceHostTest < Minitest::Test
       refute(host.events.any? { |event| %i[profile_set configured sessions_quiesced].include?(event.first) })
       refute(File.exist?(selected_called))
 
-      host.define_singleton_method(:write_pending_codex_update) do |package, codex, plans|
-        super(package, codex, plans)
+      host.define_singleton_method(:write_pending_codex_update) do |package, codex, plans, no_codex_restart: false|
+        super(package, codex, plans, no_codex_restart:)
         events << [:pending_target, pending_codex_update]
       end
       write_reader.call(true)
