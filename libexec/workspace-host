@@ -495,7 +495,7 @@ module DevWorkspaceHost
         Usage:
           workspace-host register NAME ROOT [--hostname HOST] [--alias HOST] [--replace]
           workspace-host unregister NAME
-          workspace-host switch --source PATH [--from-candidate]
+          workspace-host switch --source PATH [--from-candidate] [--no-codex-restart]
           workspace-host recover-failed-creation-delete --source PATH --workspace NAME --session SLUG --request-id UUID
           workspace-host recover-delete --source PATH --workspace NAME --session SLUG --operation-id ID
           workspace-host rollback
@@ -646,7 +646,7 @@ module DevWorkspaceHost
 
     def switch(argv, from_candidate: false)
       @first_activation_hop = from_candidate && selected_activation_transition_contract == :pre_fd
-      prepared = prepare_profile(argv, from_candidate:)
+      prepared = prepare_profile(argv, from_candidate:, synchronous_switch: true)
       if @first_activation_hop
         if coordination_machine_policy.profile_resource && !@env['DEV_WORKSPACE_CLAIM_ID']
           raise Error, first_activation_hop_error
@@ -658,7 +658,7 @@ module DevWorkspaceHost
         return coordinated_profile_switch(prepared, from_candidate:)
       end
       admission = require_profile_transition_sessions!(prepared.fetch('candidatePackage'), maintenance_target: prepared.fetch('maintenanceTarget'))
-      return if !@first_activation_hop && !admission.fetch(:preserved) && start_maintenance_switch(prepared)
+      return if !@no_codex_restart && !@first_activation_hop && !admission.fetch(:preserved) && start_maintenance_switch(prepared)
       activation = nil
       action = lambda do
         unless prepared.fetch('profileToken') == profile_link_token
@@ -678,20 +678,25 @@ module DevWorkspaceHost
       complete_candidate_activation(activation)
     ensure
       @first_activation_hop = nil
+      @no_codex_restart = nil
     end
 
-    def prepare_profile(argv, from_candidate: false)
+    def prepare_profile(argv, from_candidate: false, synchronous_switch: false)
       options = {}
       parser = OptionParser.new do |opts|
         opts.on('--source PATH') { |value| options[:source] = value }
         opts.on('--from-candidate') { options[:from_candidate] = true }
         opts.on('--enable-maintenance') { options[:maintenance] = true }
         opts.on('--pause-timeout SECONDS', Integer) { |value| options[:pause_timeout] = value }
+        opts.on('--no-codex-restart') { @no_codex_restart = true } if synchronous_switch
       end
       parser.parse!(argv)
       raise Error, 'switch requires --source PATH' unless argv.empty? && options[:source]
       unless options.fetch(:from_candidate, false) == from_candidate
         raise Error, 'candidate switch entry must be selected explicitly'
+      end
+      if @no_codex_restart && (options.key?(:maintenance) || options.key?(:pause_timeout))
+        raise Error, no_codex_restart_entry_error
       end
       pause_timeout = options.fetch(:pause_timeout, 60)
       raise Error, 'pause timeout must be positive seconds' unless pause_timeout.positive?
@@ -751,12 +756,52 @@ module DevWorkspaceHost
        'registryDigest' => WorkspaceCoordination.digest(registry.entries),
        'plansDigest' => WorkspaceCoordination.digest(candidate_plans.map { |entry, plan| [entry, plan.digest] }),
        'candidateCodex' => candidate_codex}
-      if @first_activation_hop
+      if @no_codex_restart
+        require_no_codex_restart_switch!(prepared, from_candidate:)
+        refuse_codex_restart! if codex_restart_required?(
+          candidate_plans, candidate_codex, package: candidate, predecessor: prepared.fetch('sourcePackage'), active: current_codex
+        )
+      elsif @first_activation_hop
         require_direct_first_activation!(candidate, current_codex, candidate_codex, candidate_plans, prepared:)
       elsif !admission.fetch(:preserved) && maintenance_switch_required?(prepared)
         require_maintenance_held_target!(candidate)
       end
       prepared
+    end
+
+    def no_codex_restart_entry_error
+      'Run the candidate with --from-candidate and --no-codex-restart. To resume after selection, run the selected ' \
+        'package with --no-codex-restart. Both commands require a held machine claim, compatible transition locks ' \
+        'and unchanged maintenance settings.'
+    end
+
+    def no_codex_restart_pending_error
+      'A switch using --no-codex-restart is pending. Resume the original switch before continuing.'
+    end
+
+    def refuse_codex_restart!
+      raise Error, 'This switch would restart Codex. The running clients have been left in place.'
+    end
+
+    def no_codex_restart_maintenance?(target)
+      startup = maintenance_startup_selection
+      !@maintenance_operation && !@env['DEV_WORKSPACE_MAINTENANCE_ACTIVATION'] &&
+        !startup.fetch('pending') && startup.fetch('enabled') == target && !maintenance_completion_held?
+    end
+
+    def require_no_codex_restart_switch!(prepared, from_candidate:)
+      candidate = prepared.fetch('candidatePackage')
+      pending = pending_codex_update
+      recovery = pending && pending['no_codex_restart'] && pending.fetch('package_root') == candidate
+      selected = profile_selects_package?(candidate)
+      unless candidate == File.realpath(package_root) && @env['DEV_WORKSPACE_CLAIM_ID'] &&
+             !@coordination_attempt && !@env['DEV_WORKSPACE_COORDINATION_ATTEMPT'] &&
+             selected_activation_transition_contract == :compatible && activation_transition_contract(candidate) == :compatible &&
+             (from_candidate ? !selected && (!pending || recovery) : selected && recovery) &&
+             no_codex_restart_maintenance?(prepared.fetch('maintenanceTarget'))
+        raise Error, no_codex_restart_entry_error
+      end
+      require_coordination_profile_claim!(candidate)
     end
 
     # The caller holds transition exclusion. Reuse this admission both before
@@ -787,7 +832,7 @@ module DevWorkspaceHost
         require_direct_first_activation!(candidate, current_codex, candidate_codex, candidate_plans, prepared:)
       elsif selected_activation_transition_contract == :pre_fd && activation_transition_contract(candidate) == :compatible
         raise Error, first_activation_candidate_instruction
-      elsif !admission.fetch(:preserved) && (@maintenance_operation || maintenance_switch_required?(prepared))
+      elsif !@no_codex_restart && !admission.fetch(:preserved) && (@maintenance_operation || maintenance_switch_required?(prepared))
         require_maintenance_held_target!(candidate)
       end
       [candidate_codex, current_codex, candidate_plans, admission.fetch(:snajpagent_recovery, [])]
@@ -865,16 +910,23 @@ module DevWorkspaceHost
     end
 
     def activate_candidate(candidate, from_candidate: false, prepared:)
-      require_available_pending_codex_update!
+      require_available_pending_codex_update!(allow_no_codex_restart: @no_codex_restart)
       candidate_host = File.join(candidate, 'bin/workspace-host')
       candidate_codex, current_codex, candidate_plans, snajpagent_recovery = validate_candidate_preparation!(candidate, prepared:)
-      expected_pending = pending_codex_target(candidate, candidate_codex, candidate_plans)
+      expected_pending = pending_codex_target(candidate, candidate_codex, candidate_plans, no_codex_restart: @no_codex_restart)
       maintenance_target = prepared.fetch('maintenanceTarget', maintenance_registration_target)
       predecessor_package = preselection_session_package
       restart_required = codex_restart_required?(
         candidate_plans, candidate_codex, package: candidate, predecessor: predecessor_package
       )
       raise Error, first_activation_hop_error if @first_activation_hop && restart_required
+      if @no_codex_restart
+        require_no_codex_restart_switch!(prepared, from_candidate:)
+        refuse_codex_restart! if restart_required
+        recovered_pending = pending_codex_update
+        raise Error, pending_codex_target_changed if recovered_pending && recovered_pending != expected_pending
+        require_active_codex_switch_services!(candidate_plans.map(&:first))
+      end
 
       quiesced = []
       drained = []
@@ -898,9 +950,14 @@ module DevWorkspaceHost
       end
       begin
         stop_auto_archive_services
-        write_pending_codex_update(candidate, candidate_codex, candidate_plans)
+        unless recovered_pending
+          write_pending_codex_update(candidate, candidate_codex, candidate_plans, no_codex_restart: @no_codex_restart)
+          provisional_pending = true
+        end
         pending_identity = pending_codex_file_identity(File.lstat(pending_codex_file))
-        if @maintenance_operation || prepared.fetch('maintenanceTarget', false) != maintenance_startup_selection.fetch('enabled')
+        if @no_codex_restart
+          raise Error, no_codex_restart_entry_error unless no_codex_restart_maintenance?(maintenance_target)
+        elsif @maintenance_operation || prepared.fetch('maintenanceTarget', false) != maintenance_startup_selection.fetch('enabled')
           maintenance_startup_request('startup-stage', prepared)
         end
         FileUtils.mkdir_p(File.dirname(@profile), mode: 0o700)
@@ -908,7 +965,7 @@ module DevWorkspaceHost
           system! 'nix-env', '--profile', @profile, '--set', candidate
         end
         authorize_maintenance_startup(prepared)
-        adopt_codex(@maintenance_drained ? candidate_codex : current_codex)
+        adopt_codex(@maintenance_drained ? candidate_codex : current_codex) unless @no_codex_restart
         install_links(package: candidate)
         # The target's activation may verify the claim through native. Start
         # only its granted native services first, with all portal work held.
@@ -929,7 +986,8 @@ module DevWorkspaceHost
                 "#{transition_error.message}"
         end
         errors = []
-        if pending_identity
+        if pending_identity && provisional_pending &&
+           (!@no_codex_restart || prepared.fetch('profileToken') == profile_link_token)
           capture_recovery_error(errors, 'failed to clear pending Codex update') do
             provisional = lock_pending_codex_update!(expected_pending, identity: pending_identity)
             begin
@@ -967,6 +1025,10 @@ module DevWorkspaceHost
         raise Error, pending_codex_target_changed unless candidate_plans.map(&:first) == registry.entries.sort_by { |entry| entry.fetch('name') }
 
         require_current_pending_codex_plans!(pending, candidate, candidate_codex, maintenance_target:)
+        if pending['no_codex_restart']
+          raise Error, no_codex_restart_entry_error unless no_codex_restart_maintenance?(maintenance_target)
+          refuse_codex_restart! if codex_restart_required?(candidate_plans, candidate_codex, package: candidate)
+        end
         verify_registration_semantics!(candidate_plans, candidate_codex)
         recovered = require_no_retained_snajpagent!(registry.entries, reconcile: true, recovery_candidate: candidate)
         require_compatible_session_backends!(candidate, snajpagent_recovery: recovered)
@@ -1444,6 +1506,16 @@ module DevWorkspaceHost
       raise Error, 'workspace activation takes no arguments' unless argv.empty?
 
       require_current_package_generation!
+      pending = pending_codex_update
+      no_codex_restart = pending && pending['no_codex_restart']
+      if no_codex_restart || @env['DEV_WORKSPACE_NO_CODEX_RESTART']
+        unless no_codex_restart && @env['DEV_WORKSPACE_NO_CODEX_RESTART'] == '1' &&
+               inherited_exclusive_transition_file(held_only: true) && @env['DEV_WORKSPACE_CLAIM_ID'] &&
+               !@env['DEV_WORKSPACE_REGISTRATION_TOKEN'] && !@env['DEV_WORKSPACE_COORDINATION_ATTEMPT'] &&
+               no_codex_restart_maintenance?(maintenance_registration_target)
+          raise Error, no_codex_restart_pending_error
+        end
+      end
       admission = require_profile_transition_sessions!(package_root, selected: true)
       require_compatible_development_cluster_helpers!(package_root)
       require_compatible_runtime_authorities!(package_root)
@@ -1458,10 +1530,15 @@ module DevWorkspaceHost
       else
         require_coordination_profile_claim!(package_root)
         @selected_switch_pending = pending_codex_update
-        raise Error, pending_codex_target_changed unless @selected_switch_pending
+        unless @selected_switch_pending && (!no_codex_restart || @selected_switch_pending == pending)
+          raise Error, pending_codex_target_changed
+        end
 
-        require_available_pending_codex_update!
+        require_available_pending_codex_update!(allow_no_codex_restart: no_codex_restart)
         require_current_pending_codex_plans!(@selected_switch_pending, File.realpath(package_root), File.realpath(@system_codex))
+      end
+      if no_codex_restart && codex_restart_required?(registration_plans, File.realpath(@system_codex), package: package_root)
+        refuse_codex_restart!
       end
       # The stable dispatcher invokes this method from the selected candidate.
       # Relink package-specific commands and skills here so a successful switch
@@ -1471,6 +1548,7 @@ module DevWorkspaceHost
       # Installing units must not reopen old-native portal writers between
       # the admission proof and the actual native cutover.
       defer_portals = maintenance_held || codex_restart_required?(registration_plans, File.realpath(@system_codex), package: package_root)
+      refuse_codex_restart! if no_codex_restart && defer_portals
       configure_user_services(defer_portals:)
       # The held owner proves asynchronous native startup in
       # complete_candidate_activation; generic reconciliation owns a new cutover.
@@ -1516,6 +1594,8 @@ module DevWorkspaceHost
       transition = @inventory_transition || inherited_exclusive_transition_file
       environment.delete('DEV_WORKSPACE_TRANSITION_LOCK_FD')
       environment['DEV_WORKSPACE_TRANSITION_LOCK_FD'] = transition.fileno.to_s if transition
+      environment.delete('DEV_WORKSPACE_NO_CODEX_RESTART')
+      environment['DEV_WORKSPACE_NO_CODEX_RESTART'] = '1' if @no_codex_restart
       system_env!(environment, command, '_activate', pass_fds: [transition].compact)
     end
 
@@ -1758,7 +1838,8 @@ module DevWorkspaceHost
       system! 'systemctl', '--user', 'daemon-reload'
       common = %w[workspace-router.service workspace-codex-reconcile.path workspace-codex-reconcile.timer]
       common << 'workspace-coordinator.service' if File.file?(File.join(package_root, 'share/systemd/user/workspace-coordinator.service'))
-      instances = registry.entries.flat_map do |entry|
+      entries = registry.entries
+      instances = entries.flat_map do |entry|
         name = entry.fetch('name')
         ["workspace-tmux@#{name}.service", "workspace-codex@#{name}.service"] +
           (defer_portals ? [] : ["workspace-portal@#{name}.service"])
@@ -1767,6 +1848,7 @@ module DevWorkspaceHost
       # lock. Enable the same unit for user-manager startup without starting a
       # second lock waiter during the current switch.
       system! 'systemctl', '--user', 'enable', 'workspace-codex-reconcile.service'
+      require_active_codex_switch_services!(entries) if @selected_switch_pending&.fetch('no_codex_restart', false)
       system! 'systemctl', '--user', 'enable', '--now', *common, *instances
       scopes = registry.entries.map { |entry| "workspace-saved-scope@#{entry.fetch('name')}.service" }
       unless scopes.empty?
@@ -1781,6 +1863,18 @@ module DevWorkspaceHost
       system! 'systemctl', '--user', 'try-restart', 'workspace-coordinator.service' if common.include?('workspace-coordinator.service')
       registry.entries.each do |entry|
         system! 'systemctl', '--user', 'try-restart', provider_worker_unit(entry) if File.exist?(provider_state_path(entry))
+      end
+    end
+
+    def require_active_codex_switch_services!(entries)
+      entries.each do |entry|
+        %w[codex tmux].each do |kind|
+          state = portal_service_state("workspace-#{kind}@#{entry.fetch('name')}.service")
+          unless state.fetch('ActiveState') == 'active' && state.fetch('MainPID').match?(/\A[1-9][0-9]*\z/) &&
+                 state.fetch('ControlPID') == '0'
+            raise Error, 'Codex and tmux must already be running to switch with --no-codex-restart.'
+          end
+        end
       end
     end
 
@@ -2632,9 +2726,11 @@ module DevWorkspaceHost
       end
       parser.parse!(argv)
       raise Error, 'reconcile-codex takes only --pending-only' unless argv.empty?
-      return if pending_only && pending_codex_update.nil?
+      pending = pending_codex_update
+      raise Error, no_codex_restart_pending_error if pending && pending['no_codex_restart']
+      return if pending_only && !pending
 
-      target = pending_codex_update&.fetch('package_root')
+      target = pending&.fetch('package_root')
       recovery = if target == File.realpath(package_root)
                    require_no_retained_snajpagent!(registry.entries, reconcile: true, recovery_candidate: target)
                  else
@@ -2650,6 +2746,8 @@ module DevWorkspaceHost
       active = File.realpath(active_codex)
       package = File.realpath(package_root)
       pending = pending_codex_update
+      no_codex_restart = pending && pending['no_codex_restart']
+      raise Error, no_codex_restart_pending_error if no_codex_restart && !@selected_switch_pending
       if pending && pending.fetch('package_root') != package
         raise Error,
               'Codex reconciliation pending record targets a different package; ' \
@@ -2657,11 +2755,12 @@ module DevWorkspaceHost
       end
       token = profile_link_token
       plans = registration_plans(package:)
-      expected = pending_codex_target(package, adopted, plans)
+      expected = pending_codex_target(package, adopted, plans, no_codex_restart:)
       restart_required = codex_restart_required?(plans, adopted, package:, active:)
       if @selected_switch_pending
         require_exact_pending_codex_update!(@selected_switch_pending)
         raise Error, pending_codex_target_changed unless expected == @selected_switch_pending
+        refuse_codex_restart! if no_codex_restart && restart_required
       elsif pending || restart_required
         snajpagent_recovery = require_pending_codex_admission!(generic: true)
       end
@@ -3512,8 +3611,12 @@ module DevWorkspaceHost
         raise Error, recovery.empty? ? 'preserved Pi creation requires unchanged native registration and maintenance' :
           'Workspace maintenance changed. Forward recovery cannot continue.'
       end
-      if selected && (!profile_selects_package?(package) || pending_codex_update != pending_codex_target(package, codex, plans))
-        raise Error, 'preserved Pi creation requires the exact selected pending transition'
+      if selected
+        pending = pending_codex_update
+        expected = pending_codex_target(package, codex, plans, no_codex_restart: pending && pending['no_codex_restart'])
+        if !profile_selects_package?(package) || pending != expected
+          raise Error, 'preserved Pi creation requires the exact selected pending transition'
+        end
       end
       {preserved: true, plans:, snajpagent_recovery: recovery}
     end
@@ -4478,7 +4581,9 @@ module DevWorkspaceHost
       raise Error, 'Codex reconciliation pending record exceeds bounds' if data.bytesize > REGISTRATION_OUTPUT_MAX_BYTES
 
       record = parse_strict_json_object(data, 'Codex reconciliation pending record', REGISTRATION_OUTPUT_MAX_BYTES)
-      unless record.keys.sort == %w[codex_path package_root schema workspaces] &&
+      keys = %w[codex_path package_root schema workspaces]
+      keys.insert(1, 'no_codex_restart') if record['no_codex_restart'] == true
+      unless record.keys.sort == keys &&
              record['schema'] == AGENT_TEAM_REGISTRATION.fetch('pendingSchema') &&
              canonical_absolute_path?(record['package_root']) && canonical_absolute_path?(record['codex_path']) &&
              valid_pending_workspaces?(record['workspaces'])
@@ -4509,7 +4614,7 @@ module DevWorkspaceHost
       true
     end
 
-    def pending_codex_target(package, codex, plans)
+    def pending_codex_target(package, codex, plans, no_codex_restart: false)
       unless canonical_absolute_path?(package) && canonical_absolute_path?(codex) &&
              plans.all? { |_entry, plan| plan.package_root == package }
         raise Error, 'cannot write an invalid Codex reconciliation pending record'
@@ -4521,13 +4626,15 @@ module DevWorkspaceHost
         }
       end.sort_by { |workspace| workspace.fetch('name') }
       raise Error, 'cannot write duplicate Codex reconciliation pending workspaces' unless valid_pending_workspaces?(workspaces)
-      {'schema' => AGENT_TEAM_REGISTRATION.fetch('pendingSchema'),
-       'package_root' => package, 'codex_path' => codex, 'workspaces' => workspaces}
+      target = {'schema' => AGENT_TEAM_REGISTRATION.fetch('pendingSchema'),
+                'package_root' => package, 'codex_path' => codex, 'workspaces' => workspaces}
+      target['no_codex_restart'] = true if no_codex_restart
+      target
     end
 
-    def write_pending_codex_update(package, codex, plans)
+    def write_pending_codex_update(package, codex, plans, no_codex_restart: false)
       require_available_pending_codex_update!
-      target = pending_codex_target(package, codex, plans)
+      target = pending_codex_target(package, codex, plans, no_codex_restart:)
       path = pending_codex_file
       FileUtils.mkdir_p(File.dirname(path), mode: 0o700)
       File.chmod(0o700, File.dirname(path))
@@ -4579,9 +4686,10 @@ module DevWorkspaceHost
       raise Error, pending_codex_target_changed
     end
 
-    def require_available_pending_codex_update!
+    def require_available_pending_codex_update!(allow_no_codex_restart: false)
       pending = pending_codex_update
       return unless pending
+      raise Error, no_codex_restart_pending_error if pending['no_codex_restart'] && !allow_no_codex_restart
 
       file, = lock_pending_codex_update!(pending)
       file.close
@@ -4602,7 +4710,7 @@ module DevWorkspaceHost
       target = maintenance_target.nil? ? maintenance_registration_target : maintenance_target
       plans = with_maintenance_registration_target(target) { registration_plans(package:) }
       unless plans.map(&:first) == registry.entries.sort_by { |entry| entry.fetch('name') } &&
-             pending_codex_target(package, codex, plans) == expected
+             pending_codex_target(package, codex, plans, no_codex_restart: expected['no_codex_restart']) == expected
         raise Error, pending_codex_target_changed
       end
     end

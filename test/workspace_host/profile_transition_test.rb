@@ -6,6 +6,286 @@ require_relative '../support/pi_creation_fixture'
 
 class WorkspaceHostTest < Minitest::Test
   include PiCreationFixture
+
+  def test_no_codex_restart_switch_preserves_the_original_launch
+    with_no_codex_restart_switch do |host, paths, marker, original|
+      assert_equal(0, host.run('workspace-host', no_codex_restart_args(paths)), host.instance_variable_get(:@err).string)
+      assert_equal(host.candidate, File.realpath(host.instance_variable_get(:@profile)))
+      assert_equal(original, File.binread(marker))
+      assert_nil(host.send(:pending_codex_update))
+      assert(host.events.any? { |event| event.include?('workspace-tmux@example-workspace.service') && event.include?('--now') })
+      assert_no_codex_activation_effects(host)
+    end
+  end
+
+  def test_no_codex_restart_refuses_drift_at_each_activation_decision
+    %i[parent selected configuration reconciliation].each do |phase|
+      with_no_codex_restart_switch do |host, paths, marker, original|
+        profile = host.instance_variable_get(:@profile)
+        predecessor = File.realpath(profile)
+        case phase
+        when :parent
+          validate = host.method(:validate_candidate_preparation!)
+          host.define_singleton_method(:validate_candidate_preparation!) do |*args, **options|
+            result = validate.call(*args, **options)
+            File.unlink(marker)
+            result
+          end
+        when :selected
+          activate = host.method(:activate_installed)
+          host.define_singleton_method(:activate_installed) do |command|
+            File.unlink(marker)
+            activate.call(command)
+          end
+        when :configuration
+          install = host.method(:install_links)
+          host.define_singleton_method(:install_links) do |**options|
+            install.call(**options)
+            File.unlink(marker) if @selected_switch_pending
+          end
+        when :reconciliation
+          configure = host.method(:configure_user_services)
+          host.define_singleton_method(:configure_user_services) do |**options|
+            configure.call(**options)
+            File.unlink(marker)
+          end
+        end
+
+        assert_equal(1, host.run('workspace-host', no_codex_restart_args(paths)), phase)
+        assert_includes(host.instance_variable_get(:@err).string, 'This switch would restart Codex.')
+        assert_no_codex_activation_effects(host)
+        if phase == :parent
+          assert_equal(predecessor, File.realpath(profile))
+          assert_nil(host.send(:pending_codex_update))
+        else
+          assert_equal(host.candidate, File.realpath(profile))
+          assert_equal(true, host.send(:pending_codex_update).fetch('no_codex_restart'))
+        end
+        refute(host.events.any? { |event| event.include?('daemon-reload') }) unless phase == :reconciliation
+        File.write(marker, original)
+      end
+    end
+  end
+
+  def test_no_codex_restart_recovers_the_original_pending_on_either_side_of_selection
+    [false, true].each do |selected|
+      with_no_codex_restart_switch do |host, paths, marker, original|
+        profile = host.instance_variable_get(:@profile)
+        predecessor = File.realpath(profile)
+        initial = host.method(:system!)
+        interrupt = true
+        host.define_singleton_method(:system!) do |*args|
+          if interrupt && args[0, 4] == ['nix-env', '--profile', profile, '--set']
+            interrupt = false
+            initial.call(*args) if selected
+            throw :profile_interrupted, :lost_parent
+          end
+          initial.call(*args)
+        end
+        assert_equal(:lost_parent, catch(:profile_interrupted) { host.run('workspace-host', no_codex_restart_args(paths)) })
+        assert_equal(selected ? host.candidate : predecessor, File.realpath(profile))
+        pending = host.send(:pending_codex_file)
+        identity = host.send(:pending_codex_file_identity, File.stat(pending))
+        bytes = File.binread(pending)
+        assert_equal(true, JSON.parse(bytes).fetch('no_codex_restart'))
+
+        host.events.clear
+        host.executing_package = File.realpath(profile)
+        [
+          ['reconcile-codex', '--pending-only'], ['reconcile-codex'], ['resume'],
+          ['switch', '--source', paths.fetch(:source)]
+        ].each do |args|
+          assert_equal(1, host.run('workspace-host', args))
+          assert_equal(bytes, File.binread(pending))
+          assert_equal(identity, host.send(:pending_codex_file_identity, File.stat(pending)))
+          refute(host.events.any? { |event| event.include?('daemon-reload') || event.first == :profile_set })
+          assert_no_codex_activation_effects(host)
+        end
+
+        host.executing_package = host.candidate
+        if !selected
+          host.fail_set_before_profile = true
+          assert_equal(1, host.run('workspace-host', no_codex_restart_args(paths)))
+          assert_equal(bytes, File.binread(pending))
+          assert_equal(identity, host.send(:pending_codex_file_identity, File.stat(pending)))
+        end
+        invoke = host.method(:activate_installed)
+        host.define_singleton_method(:activate_installed) do |command|
+          raise 'guarded pending was rewritten' unless File.binread(pending) == bytes &&
+            pending_codex_file_identity(File.stat(pending)) == identity
+          invoke.call(command)
+        end
+        host.events.clear
+        assert_equal(0, host.run('workspace-host', no_codex_restart_args(paths, from_candidate: !selected)),
+                     host.instance_variable_get(:@err).string)
+        assert_equal(host.candidate, File.realpath(profile))
+        assert_nil(host.send(:pending_codex_update))
+        assert_equal(selected ? 0 : 1, host.events.count { |event| event.first == :profile_set })
+        assert_equal(original, File.binread(marker))
+        assert_no_codex_activation_effects(host)
+      end
+    end
+  end
+
+  def test_no_codex_restart_refuses_an_unowned_entry
+    %i[claim source predecessor_fd inventory].each do |fault|
+      with_no_codex_restart_switch do |host, paths, _marker, _original|
+        profile = host.instance_variable_get(:@profile)
+        predecessor = File.realpath(profile)
+        case fault
+        when :claim
+          host.instance_variable_get(:@env).delete('DEV_WORKSPACE_CLAIM_ID')
+        when :source
+          host.executing_package = predecessor
+        when :predecessor_fd
+          path = File.join(predecessor, 'share/workspace-portal/runtime-contract.json')
+          contract = JSON.parse(File.read(path))
+          contract['activationTransitionFD'] = 2
+          File.write(path, JSON.generate(contract))
+        when :inventory
+          host.define_singleton_method(:scan_retained_snajpagent) { |*, **| 'unknown' }
+        end
+        assert_equal(1, host.run('workspace-host', no_codex_restart_args(paths)), fault)
+        assert_equal(predecessor, File.realpath(profile))
+        assert_nil(host.send(:pending_codex_update))
+        assert_no_codex_activation_effects(host)
+      end
+    end
+  end
+
+  def test_no_codex_restart_refuses_a_different_pending_target
+    with_no_codex_restart_switch do |host, paths, _marker, _original|
+      plans = host.send(:registration_plans, package: host.candidate)
+      host.send(:write_pending_codex_update, host.candidate, paths.fetch(:old_codex), plans, no_codex_restart: true)
+      path = host.send(:pending_codex_file)
+      original = File.binread(path)
+      identity = host.send(:pending_codex_file_identity, File.stat(path))
+      profile = host.instance_variable_get(:@profile)
+      predecessor = File.realpath(profile)
+
+      assert_equal(1, host.run('workspace-host', no_codex_restart_args(paths)))
+      assert_includes(host.instance_variable_get(:@err).string, host.send(:pending_codex_target_changed))
+      assert_equal(predecessor, File.realpath(profile))
+      assert_equal(original, File.binread(path))
+      assert_equal(identity, host.send(:pending_codex_file_identity, File.stat(path)))
+      assert_no_codex_activation_effects(host)
+    end
+  end
+
+  def test_no_codex_restart_selected_activator_requires_the_inherited_lock
+    with_no_codex_restart_switch do |host, paths, _marker, _original|
+      inherited = host.method(:inherited_exclusive_transition_file)
+      host.define_singleton_method(:inherited_exclusive_transition_file) do |held_only: false|
+        held_only ? false : inherited.call
+      end
+      assert_equal(1, host.run('workspace-host', no_codex_restart_args(paths)))
+      assert_equal(true, host.send(:pending_codex_update).fetch('no_codex_restart'))
+      refute(host.events.any? { |event| event.include?('--now') })
+      assert_no_codex_activation_effects(host)
+    end
+  end
+
+  def test_no_codex_restart_refuses_inactive_services_before_selection
+    %w[codex tmux].each do |kind|
+      with_no_codex_restart_switch do |host, paths, _marker, _original|
+        predecessor = host.send(:profile_link_token)
+        timer = File.join(host.instance_variable_get(:@home), '.config/systemd/user/workspace-auto-archive@.timer')
+        FileUtils.mkdir_p(File.dirname(timer))
+        File.write(timer, '')
+        active = host.method(:portal_service_state)
+        host.define_singleton_method(:portal_service_state) do |unit|
+          next active.call(unit) unless unit == "workspace-#{kind}@example-workspace.service"
+
+          {'ActiveState' => 'inactive', 'MainPID' => '0', 'ControlPID' => '0'}
+        end
+
+        assert_equal(1, host.run('workspace-host', no_codex_restart_args(paths)), kind)
+        assert_includes(host.instance_variable_get(:@err).string,
+                        'Codex and tmux must already be running to switch with --no-codex-restart.')
+        assert_equal(predecessor, host.send(:profile_link_token), kind)
+        assert_nil(host.send(:pending_codex_update))
+        assert_empty(host.events.reject { |event| event.first == :registration_probed }, kind)
+      end
+    end
+  end
+
+  def test_no_codex_restart_refuses_services_that_become_inactive_after_selection
+    %w[codex tmux].each do |kind|
+      with_no_codex_restart_switch do |host, paths, _marker, _original|
+        profile = host.instance_variable_get(:@profile)
+        active = host.method(:portal_service_state)
+        host.define_singleton_method(:portal_service_state) do |unit|
+          next active.call(unit) unless unit == "workspace-#{kind}@example-workspace.service" &&
+            File.realpath(profile) == candidate
+
+          {'ActiveState' => 'inactive', 'MainPID' => '0', 'ControlPID' => '0'}
+        end
+
+        assert_equal(1, host.run('workspace-host', no_codex_restart_args(paths)), kind)
+        assert_includes(host.instance_variable_get(:@err).string,
+                        'Codex and tmux must already be running to switch with --no-codex-restart.')
+        assert_equal(host.candidate, File.realpath(profile))
+        assert_equal(true, host.send(:pending_codex_update).fetch('no_codex_restart'))
+        refute(host.events.any? { |event| event.include?('--now') })
+        assert_no_codex_activation_effects(host)
+      end
+    end
+  end
+
+  def test_no_codex_restart_pending_rejects_noncanonical_flags
+    with_no_codex_restart_switch do |host, _paths, _marker, _original|
+      package = File.realpath(host.instance_variable_get(:@profile))
+      plans = host.send(:registration_plans, package:)
+      host.send(:write_pending_codex_update, package, File.realpath(host.send(:active_codex)), plans)
+      path = host.send(:pending_codex_file)
+      ordinary = File.read(path)
+      refute_includes(ordinary, 'no_codex_restart')
+      ['"no_codex_restart":false', '"no_codex_restart":null', '"no_codex_restart":"true"',
+       '"no_codex_restart":true,"no_codex_restart":true', '"no_codex_restart":true,"other":true'].each do |field|
+        File.write(path, ordinary.sub('{', "{#{field},"))
+        assert_raises(DevWorkspaceHost::Error) { host.send(:pending_codex_update) }
+      end
+    end
+  end
+
+  def with_no_codex_restart_switch
+    with_transition_host do |host, paths|
+      assert_equal(0, host.run('workspace-host', ['switch', '--source', paths.fetch(:source)]))
+      host.candidate = make_package(paths.fetch(:root), 'no-codex-restart-candidate')
+      host.executing_package = host.candidate
+      host.busy = ['live Codex pane']
+      host.instance_variable_get(:@env)['DEV_WORKSPACE_CLAIM_ID'] = 'fixture-claim'
+      host.define_singleton_method(:require_coordination_profile_claim!) do |candidate|
+        raise DevWorkspaceHost::Error, 'fixture claim mismatch' unless @env['DEV_WORKSPACE_CLAIM_ID'] == 'fixture-claim' && candidate == self.candidate
+      end
+      host.define_singleton_method(:portal_service_state) do |_unit|
+        {'ActiveState' => 'active', 'MainPID' => '37', 'ControlPID' => '0'}
+      end
+      host.define_singleton_method(:drain_portal_services) do |**_options|
+        @events << [:portals_drained]
+        []
+      end
+      configure = DevWorkspaceHost::Host.instance_method(:configure_user_services)
+      host.define_singleton_method(:configure_user_services) { |**options| configure.bind_call(self, **options) }
+      use_real_snajpagent_selected_activation(host)
+      entry = host.send(:registry).entries.first
+      marker = host.send(:registration_marker_path, entry)
+      host.events.clear
+      yield host, paths, marker, File.binread(marker)
+    end
+  end
+
+  def no_codex_restart_args(paths, from_candidate: true)
+    ['switch', '--source', paths.fetch(:source), '--no-codex-restart'] + (from_candidate ? ['--from-candidate'] : [])
+  end
+
+  def assert_no_codex_activation_effects(host)
+    refute(host.events.any? do |event|
+      %i[portals_drained sessions_quiesced quiesce_invocation consumers_restarted sessions_restored].include?(event.first) ||
+        event.any? { |part| part.to_s.start_with?('workspace-maintenance@') }
+    end, host.events.inspect)
+  end
+
   def with_stopped_pi_profile_transition
     with_transition_host do |host, paths|
       assert_equal(0, host.run('workspace-host', ['switch', '--source', paths.fetch(:source)]))
