@@ -2686,7 +2686,7 @@
         return option;
       }));
       routes.disabled = routes.options.length === 0;
-      await select(read);
+      await runRead(select);
     });
     const select = async read => {
       const option = routes.selectedOptions[0];

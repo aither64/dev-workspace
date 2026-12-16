@@ -8,6 +8,82 @@ const source = fs.readFileSync(__dirname + "/static/app.js", "utf8");
 const tick = () => new Promise(setImmediate);
 const deferred = () => {let resolve, reject; const promise = new Promise((a,b) => {resolve=a;reject=b;}); return {promise,resolve,reject};};
 
+test("protected Team IRC Refresh gives status and its selected page separate through-body deadlines", async t => {
+  t.mock.timers.enable({apis: ["setTimeout"]});
+  const controls = Object.fromEntries(["route", "history", "older", "send", "lookup", "status", "refresh"].map(name => [name, new EventTarget()]));
+  controls.route.replaceChildren = (...options) => {
+    controls.route.options = options;
+    controls.route.selectedOptions = options.slice(0, 1);
+  };
+  controls.route.replaceChildren();
+  controls.history.replaceChildren = () => { controls.history.textContent = ""; };
+  controls.history.prepend = (...nodes) => {
+    controls.history.textContent = nodes.map(node => node.textContent).join("\n") + controls.history.textContent;
+  };
+  const irc = {dataset: {teamIrc: "generation"}, querySelector: selector => controls[selector.slice("[data-irc-".length, -1)]};
+  const panel = {querySelector: () => irc};
+  const calls = [];
+  const send = createRequest(async (_path, {body, signal}) => {
+    const reply = deferred(), json = deferred();
+    calls.push({body: JSON.parse(body), signal, reply, json});
+    return reply.promise;
+  });
+  const start = source.indexOf("  const mountTeamIRC =");
+  const end = source.indexOf("  const mountProtectedWorkerActivity =", start);
+  assert(start >= 0 && end > start);
+  const mount = vm.runInNewContext(source.slice(start, end) + "\nmountTeamIRC", {createReadScope});
+  const reset = mount({panel, send: (body, signal) => send("/team", {body: JSON.stringify(body), signal}),
+    page: {createElement: () => ({dataset: {}})}, browser: {}, active: () => true});
+  const status = {boundary: "boundary", routes: [{token: "route", room: "room", identity: "agent", canSend: false}]};
+  const rows = {rows: [{kind: "message", nick: "test", text: "selected page"}]};
+  const advance = async ms => { t.mock.timers.tick(ms); await tick(); };
+  const headers = call => call.reply.resolve({ok: true, status: 200, json: () => call.json.promise});
+  const refresh = () => controls.refresh.dispatchEvent(new Event("click"));
+
+  try {
+    refresh();
+    await advance(5_678);
+    headers(calls[0]);
+    await advance(9);
+    assert.equal(calls.length, 1);
+    calls[0].json.resolve(status);
+    await tick();
+    assert.deepEqual(calls.map(call => call.body), [
+      {action: "irc-status", address: "lead", irc: {generation: "generation"}},
+      {action: "irc-read", address: "lead", irc: {generation: "generation", route: "route", boundary: "boundary", before: 0}},
+    ]);
+    await advance(2_200);
+    headers(calls[1]);
+    await advance(591);
+    assert.equal(calls[1].signal.aborted, false);
+    calls[1].json.resolve(rows);
+    await tick();
+    assert.equal(controls.history.textContent, "test: selected page");
+
+    refresh();
+    headers(calls[2]);
+    await advance(8_000);
+    assert.equal(calls[2].signal.reason.name, "TimeoutError");
+    calls[2].json.resolve(status);
+    await tick();
+    assert.equal(calls.length, 3, "expired status must not start a read");
+    assert.equal(controls.history.textContent, "");
+    assert.equal(controls.status.textContent, "Conversation backend is unavailable.");
+
+    refresh();
+    headers(calls[3]); calls[3].json.resolve(status);
+    await tick();
+    headers(calls[4]);
+    await advance(8_000);
+    assert.equal(calls[4].signal.reason.name, "TimeoutError");
+    calls[4].json.resolve(rows);
+    await tick();
+    assert.equal(calls.length, 5);
+    assert.equal(controls.history.textContent, "");
+    assert.equal(controls.status.textContent, "Conversation backend is unavailable.");
+  } finally { reset(); }
+});
+
 test("only entering Conversation schedules an immediate snapshot, independently of layout", () => {
   const slice = (start, end) => {
     const first = source.indexOf(start), last = source.indexOf(end, first + start.length);
