@@ -274,13 +274,35 @@ attempt, and tested commit. Use a new operation for a command rerun or another
 CI attempt. If a start is uncertain, check `status` and retry the unchanged
 request with the same ID rather than creating a second watcher or command.
 
-For a local source, the utility launches the exact `argv` in `cwd` once and
-observes that command's tool session. The runtime launches the utility; it does
-not spawn the source command itself. The native bootstrap marker records thread
-initialization. It does not replace the verification assignment that follows.
-`launch.state: running` and its receipt prove utility-turn acceptance only.
-Command output and the command tool's session/exit result establish execution.
-Polling the operation's own status cannot start the command or prove its progress.
+After a lost reply, the exact lead can request
+`{"action":"status","id":"0123456789abcdef0123456789abcdef"}`.
+Use the original ID. Without a selector, lead status lists native operations
+for the current lead and session incarnation. Utility status without a selector
+still returns only that utility's operation. Both `status` and `cancel` accept
+`operationId` as an alias for `id`.
+
+A local start that returns `phase: not_registered` failed before registration.
+For `reason: capacity_full`, inspect the other native operations first.
+A by-ID `not_found` means neither store contained the ID at lookup time.
+To abandon a timed-out request, cancel that ID before choosing a replacement.
+A `not_found` cancellation also prevents a late start from registering that ID.
+If the transport fails or storage cannot be verified, keep the same ID.
+
+For registered operations, check `phase` and `sourceState` separately.
+The phase tracks the utility through `registered`, `launching`, `launched`
+and `terminal`. Only a native turn receipt proves utility acceptance.
+Cancellation returns `cancelled_before_launch` when the source was still
+unlaunched and cannot start, or `cancelled` otherwise. Keep checking
+the original receipt if submission was uncertain.
+
+For new local assignments the utility invokes the supplied launcher once.
+It runs the exact arguments in the requested directory. A source starts as
+`not_launched`. The launcher records `launching` before attempting to start
+the process, then `launched` or `failed_to_start`. A crash across process
+creation can leave `launching` indefinitely. Reconcile the original attempt
+and never repeat it. Older accepted assignments without a process receipt
+return `unknown`. Check the command tool's output and exit status for the
+result. Lead delivery can still be pending after the process has finished.
 
 The start acknowledgement identifies `executionOwner`. For a new supported
 GitHub CI source it is `runtime-ci`, with a durable observer record and no native
@@ -307,10 +329,11 @@ exit alone does not establish completion of that work. This grants no new kill
 or rerun authority. A utility that ends without reporting produces an incomplete
 outcome.
 
-When a command attempt exits with a nonzero status and all owned work has
-ended, report `failed` with that exit status. This includes shell and launcher
-errors that prevent the tests from starting. Describe any checks that never
-ran in `detail`.
+When the source exits with a nonzero status and all owned work has ended,
+report `failed` with that status. This includes a shell syntax error in the
+source. If `monitor-source` refuses to start the process or cannot confirm
+its launch, report `incomplete`. Describe any checks that never ran in
+`detail`.
 
 New terminal `passed` or `failed` reports require empty or omitted
 `stillRunning`. Put details of completed work in `detail` and `evidence`; even the

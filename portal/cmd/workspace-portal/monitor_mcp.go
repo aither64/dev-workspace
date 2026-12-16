@@ -33,7 +33,7 @@ func monitorMCPTool() map[string]any {
 		"evidence":      map[string]any{"type": "array", "items": text()}, "stillRunning": text(), "detail": text(),
 	}
 	return map[string]any{"name": "monitor_operation",
-		"description": "Observe an exact existing GitHub CI run using bounded runtime reads, or start a native local-command watcher. Verify executionOwner in the acknowledgement; runtime-ci has no native launch. Start/cancel/resolve require the exact lead. Registered utilities execute local source.argv once in source.cwd; launch.state describes the utility, not command execution. Utility status: {action:status}, without selectors. Reports: action report with slot/outcome/evidence, never id or operationId. After cancellation before command launch, report incomplete and finish; do not launch the command. Resolve requires external-effects evidence. Cancel suppresses unsent continuation without interrupting commands or remote CI. Retry unchanged requests with the same identities.",
+		"description": "Observe an exact existing GitHub CI run using bounded runtime reads, or start a native local-command watcher. Verify executionOwner in the acknowledgement; runtime-ci has no native launch. Start/cancel/resolve require the exact lead. Use id or operationId for lead status/cancel. Omit selectors for a lead inventory or utility self-status. Check phase, launch receipt and sourceState separately. New local utilities must use the assigned launcher once. Reports: action report with slot/outcome/evidence, never id or operationId. After cancellation before command launch, report incomplete and finish; do not launch the command. Resolve requires external-effects evidence. Cancel suppresses unsent continuation without interrupting commands or remote CI. Retry unchanged requests with the same identities.",
 		"inputSchema": map[string]any{"type": "object", "properties": properties,
 			"required": []string{"action"}, "additionalProperties": false}}
 }
@@ -90,7 +90,24 @@ func (binding teamMCPBinding) monitor(ctx context.Context, raw, meta json.RawMes
 	}
 	var operation monitoroperation.Operation
 	valid := false
-	if header.ExecutionOwner == "runtime-ci" {
+	if header.ExecutionOwner == "" {
+		var lookup monitoroperation.LookupResult
+		if teamMCPDecode(invocation.receipt.Bytes(), &lookup) == nil && lookup.Schema == monitoroperation.Schema &&
+			lookup.Workspace == binding.workspace && lookup.Owner.Slug == owner.Slug && lookup.Owner.Incarnation == owner.Incarnation &&
+			lookup.Owner.RootThreadID == owner.RootThreadID && lookup.Owner.LeadTarget() == thread && thread == owner.LeadTarget() {
+			switch lookup.Phase {
+			case "inventory":
+				valid = request.Action == "status" && request.ID == "" && lookup.ID == "" && lookup.Operations != nil
+			case "not_found":
+				valid = (request.Action == "status" || request.Action == "cancel") && request.ID != "" && lookup.ID == request.ID && len(lookup.Operations) == 0
+			case "not_registered":
+				valid = request.Action == "start" && request.Start.Source.Kind == "local" && lookup.ID == request.Start.ID && len(lookup.Operations) == 0
+			}
+			if valid {
+				return teamMCPToolResult(strings.TrimSpace(invocation.receipt.String()), false)
+			}
+		}
+	} else if header.ExecutionOwner == "runtime-ci" {
 		var direct monitoroperation.ObserverStatus
 		if teamMCPDecode(invocation.receipt.Bytes(), &direct) == nil {
 			operation = monitoroperation.Operation{Schema: direct.Schema, ID: direct.ID, Workspace: direct.Workspace, Owner: direct.Owner}
@@ -124,8 +141,8 @@ func monitorRequestHint(raw json.RawMessage) string {
 		switch header.Action {
 		case "report":
 			return "Invalid monitor report. Omit id, operationId, threadId and recipient; the registered utility caller selects its operation. Use action report, slot terminal or escalation, outcome, elapsedMillis and evidence/detail; passed or failed requires the source exitStatus or conclusion. An unlaunched command reports incomplete without an invented exitStatus. No report was submitted."
-		case "status":
-			return "Invalid monitor status request. Use action status with id for the lead, or only {\"action\":\"status\"} for the registered utility. Do not use operationId. For native operations, status describes the utility; it does not launch or observe the source command. No action was submitted."
+		case "status", "cancel":
+			return "Use id or operationId for a specific monitor. Cancel requires an ID. Omit both selectors for lead inventory or utility self-status. No action was submitted."
 		}
 	}
 	return "Invalid monitor operation request."

@@ -789,6 +789,8 @@ func run(args []string) error {
 		return threadCommand(args[1:])
 	case "communication":
 		return communicationCommand(args[1:])
+	case "monitor-source":
+		return monitorSourceCommand(args[1:])
 	case "monitor":
 		return monitorCommand(args[1:])
 	case "monitor-lifecycle":

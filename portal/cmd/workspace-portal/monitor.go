@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentteams"
@@ -69,11 +70,17 @@ func decodeMonitorRequest(raw []byte) (monitorRequest, error) {
 		request.Resolution = value.ResolutionRequest
 	case "status", "cancel":
 		var value struct {
-			Action string `json:"action"`
-			ID     string `json:"id"`
+			Action      string `json:"action"`
+			ID          string `json:"id"`
+			OperationID string `json:"operationId"`
 		}
-		if err := teamMCPDecode(raw, &value); err != nil ||
-			(value.ID != "" && !teamMCPMessageIDPattern.MatchString(value.ID)) || header.Action == "cancel" && value.ID == "" {
+		if err := teamMCPDecode(raw, &value); err != nil || value.ID != "" && value.OperationID != "" && value.ID != value.OperationID {
+			return request, errors.New("conflicting monitor operation selectors")
+		}
+		if value.ID == "" {
+			value.ID = value.OperationID
+		}
+		if (value.ID != "" && !teamMCPMessageIDPattern.MatchString(value.ID)) || header.Action == "cancel" && value.ID == "" {
 			return request, errors.New("monitor status/cancel requires an exact operation ID")
 		}
 		request.ID = value.ID
@@ -153,6 +160,13 @@ func monitorCommand(args []string) error {
 					return observerErr
 				}
 				op, err := service.Store.Get(ctx, id)
+				if request.Action == "status" && errors.Is(err, os.ErrNotExist) {
+					result, err := service.Lookup(ctx, owner, *caller, monitoroperation.LookupRequest{ID: id})
+					if err != nil {
+						return err
+					}
+					return json.NewEncoder(os.Stdout).Encode(result)
+				}
 				if err != nil {
 					return err
 				}
@@ -189,10 +203,15 @@ func monitorCommand(args []string) error {
 	switch request.Action {
 	case "start":
 		result, err = service.StartManaged(ctx, *caller, request.Start)
+		if err != nil && request.Start.Source.Kind == "local" && monitoroperation.ValidateStart(request.Start) == nil {
+			result, err = service.Lookup(ctx, owner, *caller, monitoroperation.LookupRequest{ID: request.Start.ID, FailedStart: &request.Start, Cause: err})
+		}
 	case "report":
 		result, err = nativeResult(service.Report(ctx, *caller, request.Report))
 	case "status":
-		if observer, e := service.Store.GetObserver(ctx, request.ID); e == nil && observer.Driver == "direct-ci" {
+		if request.ID == "" && *caller == owner.LeadTarget() {
+			result, err = service.Lookup(ctx, owner, *caller, monitoroperation.LookupRequest{})
+		} else if observer, e := service.Store.GetObserver(ctx, request.ID); e == nil && observer.Driver == "direct-ci" {
 			observer, err = service.ObserverStatus(ctx, *caller, request.ID)
 			result = monitoroperation.ObserverStatus{ObserverRecord: observer, ExecutionOwner: "runtime-ci"}
 		} else if e != nil && request.ID != "" && !errors.Is(e, os.ErrNotExist) {
@@ -208,6 +227,9 @@ func monitorCommand(args []string) error {
 			err = e
 		} else {
 			result, err = nativeResult(service.Cancel(ctx, *caller, request.ID))
+			if errors.Is(err, os.ErrNotExist) {
+				result, err = service.Lookup(ctx, owner, *caller, monitoroperation.LookupRequest{ID: request.ID, Cancel: true})
+			}
 		}
 	case "resolve":
 		result, err = nativeResult(service.ResolveEffects(ctx, *caller, request.Resolution))
@@ -559,4 +581,47 @@ func monitorMaintenanceProfile(root, profile string) string {
 		return selected
 	}
 	return filepath.Join(root, "profile")
+}
+
+// This runs under the utility's command tool, outside the bounded MCP call.
+func monitorSourceCommand(args []string) error {
+	if len(args) != 3 {
+		return errors.New("monitor-source requires state root, workspace and operation ID")
+	}
+	store, err := monitoroperation.NewStore(args[0], args[1])
+	if err != nil {
+		return err
+	}
+	thread := os.Getenv("CODEX_THREAD_ID")
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	op, err := store.Get(ctx, args[2])
+	if err != nil {
+		return err
+	}
+	epoch, err := session.SocketIdentity(op.Owner.Socket)
+	if err != nil || epoch != op.Owner.SocketEpoch {
+		return errors.New("monitor source native runtime changed")
+	}
+	service := monitoroperation.Service{Store: store}
+	if op.Launch.Receipt == nil {
+		client := newTransitionClient(op.Owner.Socket, args[1], args[0])
+		defer client.Close()
+		service.Client = client.Client
+	}
+	cmd, err := service.StartSource(ctx, args[2], thread)
+	if cmd == nil {
+		return err
+	}
+	waitErr := cmd.Wait()
+	if err != nil {
+		return errors.Join(err, waitErr)
+	}
+	if status, ok := cmd.ProcessState.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+		os.Exit(128 + int(status.Signal()))
+	}
+	if cmd.ProcessState.ExitCode() > 0 {
+		os.Exit(cmd.ProcessState.ExitCode())
+	}
+	return waitErr
 }

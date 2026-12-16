@@ -458,7 +458,7 @@ func TestOperationAdmissionDoesNotWaitForUnrelatedNativeTransaction(t *testing.T
 	other.Source.InvocationID = other.ID
 	other.Owner.Slug = "another-monitor"
 	other.RequestDigest = digest(StartRequest{ID: other.ID, Brief: other.Brief, Source: other.Source, CancellationScope: other.CancellationScope})
-	other.Launch = initialLaunch(other)
+	other.Launch = initialLaunch(other, s.Store.sourceCommand(other))
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	if _, err := s.Store.reserve(ctx, other); err != nil {
@@ -476,7 +476,7 @@ func TestLocalLaunchFitsRetainedEnvelopeLimit(t *testing.T) {
 	if err := ValidateStart(StartRequest{id, op.Brief, op.Source, op.CancellationScope}); err != nil {
 		t.Fatal(err)
 	}
-	if size := len(initialLaunch(op).Envelope); size > 40*1024 {
+	if size := len(initialLaunch(op, strings.Repeat("x", 300)).Envelope); size > 40*1024 {
 		t.Fatalf("launch exceeds retained limit at %d bytes", size)
 	}
 }
@@ -519,7 +519,7 @@ func TestLocalLaunchAssignsExecutionWithoutTreatingReceiptAsCommandProof(t *test
 	}
 	ci := op
 	ci.Source = Source{Kind: "ci", Provider: "github", Repository: "owner/repo", WorkflowID: "1", RunID: "2", RunAttempt: 1, Commit: "sha"}
-	if envelope := initialLaunch(ci).Envelope; strings.Contains(envelope, "Run Source.argv") || !strings.Contains(envelope, "Never start or rerun CI") {
+	if envelope := initialLaunch(ci, "").Envelope; strings.Contains(envelope, "Run Source.argv") || !strings.Contains(envelope, "Never start or rerun CI") {
 		t.Fatal("retained native CI gained local execution instructions")
 	}
 }

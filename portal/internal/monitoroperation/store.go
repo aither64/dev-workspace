@@ -24,10 +24,10 @@ import (
 const maxOperationBytes = 512 * 1024
 
 type Store struct {
-	directory, workspace string
-	workMu               sync.Mutex
-	work                 map[string]scheduledRecord
-	recordReads          atomic.Uint64
+	root, directory, workspace string
+	workMu                     sync.Mutex
+	work                       map[string]scheduledRecord
+	recordReads                atomic.Uint64
 }
 
 // Transaction holds only an operation lock. Callers take session admission
@@ -44,7 +44,7 @@ func NewStore(root, workspace string) (*Store, error) {
 	if !canonicalPath(root) || !canonicalPath(workspace) {
 		return nil, errors.New("monitor operations require canonical absolute state and workspace paths")
 	}
-	return &Store{directory: filepath.Join(root, "monitor-operations", fmt.Sprintf("%x", sha256.Sum256([]byte(workspace)))), workspace: workspace}, nil
+	return &Store{root: root, directory: filepath.Join(root, "monitor-operations", fmt.Sprintf("%x", sha256.Sum256([]byte(workspace)))), workspace: workspace}, nil
 }
 
 func (s *Store) path(id string) (string, error) {
@@ -264,6 +264,10 @@ func (s *Store) save(op Operation) error {
 	if len(data)+1 > maxOperationBytes {
 		return errors.New("monitor operation state exceeds its reserved capacity")
 	}
+	return s.writeRecord(path, data)
+}
+
+func (s *Store) writeRecord(path string, data []byte) error {
 	f, err := os.CreateTemp(s.directory, ".operation-")
 	if err != nil {
 		return err
@@ -379,6 +383,11 @@ func (s *Store) reserve(ctx context.Context, op Operation) (Operation, error) {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return Operation{}, err
 	}
+	if op.Pi == nil {
+		if err := checkCanceledID(path, op.Owner); err != nil {
+			return Operation{}, err
+		}
+	}
 	operations, err := s.List(ctx, operationSlug(op))
 	if err != nil {
 		return Operation{}, err
@@ -390,7 +399,7 @@ func (s *Store) reserve(ctx context.Context, op Operation) (Operation, error) {
 		}
 	}
 	if active >= operationCapacity(op) {
-		return Operation{}, errors.New("monitor utility concurrency is full; prior execution must be proved terminated")
+		return Operation{}, ErrCapacity
 	}
 	if err := s.save(op); err != nil {
 		return Operation{}, err

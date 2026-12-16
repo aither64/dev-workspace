@@ -41,10 +41,14 @@ func utilitySettings(op Operation) codex.ThreadSettings {
 	return codex.ThreadSettings{Model: p.Model, ReasoningEffort: p.Effort, ModelProvider: op.Owner.Provider, ProjectID: op.Launch.ProjectID, Policy: codex.ThreadPolicy{DeveloperInstructions: p.Instructions, Sandbox: p.Sandbox, ApprovalPolicy: p.ApprovalPolicy}}
 }
 
-func initialLaunch(op Operation) Launch {
+func initialLaunch(op Operation, command string) Launch {
 	source, _ := json.Marshal(op.Source)
 	task := `Observe the exact existing CI run in Source. Never start or rerun CI.`
-	if op.Source.Kind == "local" {
+	if op.Source.Kind == "local" && command != "" {
+		task = sourceInstruction + command + `
+
+Run Source.argv exactly once in Source.cwd through the launcher above. Use your command tool and observe that same tool session. Registration starts your utility turn but it does not start the source command for you. Never invoke the source directly or repeat the launcher. Report a nonzero exit from the source, including a shell syntax error, as failed once all work ends. If the launcher refuses or launch is uncertain, report incomplete with the evidence. Do not poll monitor_operation status for progress.`
+	} else if op.Source.Kind == "local" {
 		task = `Run Source.argv exactly once in Source.cwd with your command tool. Preserve empty arguments and shell metacharacters. Registration starts your utility turn but it does not start the source command for you.
 
 For a POSIX shell string, quote each argument mechanically. In JavaScript use Source.argv.map(a => "'" + a.replaceAll("'", "'\\''") + "'").join(" "). A nonzero exit from the command attempt means failed once all owned work has ended. Report its actual exitStatus even if a shell syntax error or launcher failure prevented the tests from starting. Explain what did not run in detail. If any effects remain uncertain, use incomplete and identify them in stillRunning.

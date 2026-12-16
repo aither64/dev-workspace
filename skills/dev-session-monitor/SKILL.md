@@ -100,6 +100,16 @@ the operator to compare the serving helper with the selected package. Use the
 active-parent fallback only if you know there is no registration or uncertain
 launch. If an earlier call may have been submitted, inspect the original ID.
 
+For lead recovery, use `{"action":"status","id":"ORIGINAL_ID"}`. Omitting the
+ID lists this lead's native operations. Both status and cancel accept `id` or
+`operationId`. A local `not_registered` reply means admission failed. Inspect
+the active watcher if the reason is `capacity_full`. A `not_found` status is
+a snapshot. Before replacing a timed-out request, cancel the original ID.
+A `not_found` cancellation fences late registration. A registered cancellation
+can return `cancelled_before_launch` or `cancelled`. Never infer that a command
+stopped from cancellation. Inspect `sourceState` separately from the native
+turn receipt and event delivery. Treat `launching` and `unknown` as unresolved.
+
 After confirmed registration, the runtime owns outcome delivery to the exact
 lead, including when its turn ends. A busy lead receives steering. A stopped or
 held session, user/approval wait, provider pause or unknown submission can delay
@@ -182,19 +192,22 @@ verification waiting for capacity.
 
 ## Watcher instructions
 
-For a registered local source, you launch its exact `argv` once in its `cwd`
-using the command tool and observe that same tool session. The native utility
+For a registered local source with a `monitor-source` launcher, run the exact
+launcher once in your command tool. It starts the saved argv in the saved cwd.
+Observe that same tool session. Never run the source directly or repeat the
+launcher. Report refusal or uncertain process creation as incomplete. Only
+older assignments without a launcher use the direct argv instructions. The native utility
 receipt and `launch.state=running` describe your turn; they do not mean that
 another process launched the source. The initialization marker is bookkeeping;
 the following verification assignment defines the command to execute. Do not
 poll your own operation status waiting for command progress. Never repeat an
 attempt whose launch or result is uncertain.
 
-If the tool takes a shell string, quote each argument separately, including
+For a direct command in a shell string, quote each argument separately, including
 any script passed to `bash -c`. Once all owned work has ended, report a
 nonzero exit as `failed` with the actual `exitStatus`. This includes a shell
-syntax error or a launcher failure before the tests start. Say which checks
-never ran in `detail`.
+syntax error in the source. If `monitor-source` refuses the launch, report
+`incomplete`. Say which checks never ran in `detail`.
 
 Run only the assigned operation, or observe the specified existing run. Preserve
 the exact command's exit status when capturing output. Use blocking waits where

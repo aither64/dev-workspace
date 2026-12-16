@@ -783,7 +783,7 @@ func TestMonitorMCPRejectsUnboundNativeAcknowledgement(t *testing.T) {
 func TestMonitorMalformedUtilityRequestsExplainSelectorsWithoutDispatch(t *testing.T) {
 	binding := monitorLeadFixture(t)
 	for _, tc := range []struct{ raw, hint string }{
-		{`{"action":"status","operationId":"` + monitorFixtureID + `"}`, "Do not use operationId"},
+		{`{"action":"status","operationId":"` + monitorFixtureID + `","id":"22222222222222222222222222222222"}`, "Use id or operationId"},
 		{`{"action":"report","id":"` + monitorFixtureID + `","slot":"terminal","outcome":"incomplete","detail":"not launched"}`, "Omit id, operationId"},
 		{`{"action":"report","operationId":"` + monitorFixtureID + `","slot":"terminal","outcome":"incomplete","detail":"not launched"}`, "Omit id, operationId"},
 	} {
@@ -795,5 +795,40 @@ func TestMonitorMalformedUtilityRequestsExplainSelectorsWithoutDispatch(t *testi
 	}
 	if _, err := decodeMonitorRequest([]byte(`{"action":"report","slot":"terminal","outcome":"incomplete","detail":"Canceled before command launch","evidence":["no source attempt; cells joined"]}`)); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestMonitorLeadLookupAcknowledgements(t *testing.T) {
+	b := monitorLeadFixture(t)
+	owner, err := monitoroperation.ResolveLead(b.workspace, "lead-thread")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const lead = `{"threadId":"lead-thread"}`
+	for _, tc := range []struct{ raw, phase, id string }{
+		{`{"action":"status"}`, "inventory", ""},
+		{`{"action":"status","operationId":"` + monitorFixtureID + `"}`, "not_found", monitorFixtureID},
+		{`{"action":"cancel","operationId":"` + monitorFixtureID + `"}`, "not_found", monitorFixtureID},
+		{string(monitorLocalStart()), "not_registered", monitorFixtureID},
+	} {
+		for _, wrong := range []bool{false, true} {
+			reply := monitoroperation.LookupResult{Schema: 1, Workspace: b.workspace, Owner: owner, Phase: tc.phase, ID: tc.id}
+			if tc.phase == "inventory" {
+				reply.Operations = map[string]monitoroperation.Submission{}
+			}
+			if wrong {
+				reply.Owner.Incarnation = "foreign"
+			}
+			result := monitorRPCCall(t, b, json.RawMessage(tc.raw), lead, false, func(_ context.Context, inv teamMCPInvocation) error {
+				decoded, err := decodeMonitorRequest([]byte(inv.message))
+				if err != nil || decoded.Action != "start" && decoded.ID != tc.id {
+					t.Fatal(decoded, err)
+				}
+				return json.NewEncoder(inv.receipt).Encode(reply)
+			})
+			if result["isError"] != wrong {
+				t.Fatal(tc.phase, wrong, result)
+			}
+		}
 	}
 }

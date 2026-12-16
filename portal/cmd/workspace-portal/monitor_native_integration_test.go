@@ -1052,7 +1052,7 @@ func TestNativeMonitorOperation(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("native=%s path=%s candidate=%s catalog=%s", bytes.TrimSpace(version), native, candidate, installed.Catalog.CatalogDigest)
-	for _, mode := range []string{"passed", "failed", "escalation", "busy", "steer-race", "restart", "native-restart", "lost-reply", "cancel-uncertain", "cancel", "missing-report", "unlaunched", "cancel-unlaunched"} {
+	for _, mode := range []string{"passed", "failed", "signaled", "escalation", "busy", "steer-race", "restart", "native-restart", "lost-reply", "cancel-uncertain", "cancel", "missing-report", "unlaunched", "cancel-unlaunched"} {
 		t.Run(mode, func(t *testing.T) {
 			monitorNativeRoundTrip(t, native, candidate, mode, installed.Catalog.Utilities.VerificationWatcher.Model)
 		})
@@ -1084,13 +1084,18 @@ func monitorNativeRoundTrip(t *testing.T, native, candidate, mode, utilityModel 
 		exitStatus = 7
 		script = recordExecution + "; exit 7"
 	}
-	if mode == "escalation" {
+	if mode == "signaled" {
+		exitStatus = 143
+		script = recordExecution + "; kill -TERM $$"
+	}
+	if mode == "escalation" || mode == "cancel" {
 		script = recordExecution + "; while [ ! -e " + quote(commandRelease) + " ]; do sleep 0.05; done; exit 0"
 	}
 	// This recorder observes exactly one invocation of Source.Argv. Escalation
 	// instead observes a test-owned existing run, with an independently accessible
 	// exit artifact written only after exec.Cmd.Wait proves that exact run ended.
-	recorder := "sh -c " + quote(script) + "; monitor_result=$?; printf '%s\\n' \"$monitor_result\" > " + quote(exitEvidence) +
+	launcher := quote(filepath.Join(candidate, "bin/workspace-portal")) + " 'monitor-source' " + quote(f.state) + " " + quote(f.root) + " " + quote(operationID)
+	recorder := launcher + "; monitor_result=$?; printf '%s\\n' \"$monitor_result\" > " + quote(exitEvidence) +
 		"; printf 'native-monitor-exit=%s\\n' \"$monitor_result\"; exit \"$monitor_result\""
 	command := "sh -c " + quote(recorder)
 	start := monitoroperation.StartRequest{ID: operationID, Brief: "monitor-fixture:watch " + operationID,
@@ -1098,7 +1103,7 @@ func monitorNativeRoundTrip(t *testing.T, native, candidate, mode, utilityModel 
 			InputIdentity: "isolated-native-monitor-fixture", Revision: strings.Repeat("1", 40), InvocationID: operationID}}
 	report := monitoroperation.ReportRequest{Slot: "terminal", Outcome: "passed", ExitStatus: &exitStatus,
 		Evidence: []string{evidence, exitEvidence}, ElapsedMillis: 1}
-	if mode == "failed" {
+	if exitStatus != 0 {
 		report.Outcome = "failed"
 	}
 	if unlaunched {
@@ -1590,7 +1595,7 @@ func monitorNativeRoundTrip(t *testing.T, native, candidate, mode, utilityModel 
 		t.Fatal("runtime-created utility never reached synthetic provider")
 	}
 	if operation.Owner.OriginTurnID != initial.TurnID || !reflect.DeepEqual(operation.Source, start.Source) ||
-		operation.UtilityPolicy.PackageRoot != candidate || operation.Launch.ThreadID == thread {
+		operation.UtilityPolicy.PackageRoot != candidate || operation.Launch.ThreadID == thread || !strings.Contains(operation.Launch.Envelope, launcher) {
 		t.Fatal("operation did not retain exact owner/source/selected policy and distinct utility")
 	}
 	installed, err := agentteams.LoadInstalled(candidate)
@@ -1668,12 +1673,12 @@ func monitorNativeRoundTrip(t *testing.T, native, candidate, mode, utilityModel 
 			}
 		}
 	}
-	if mode == "restart" || mode == "native-restart" || mode == "steer-race" {
+	if mode == "restart" || mode == "native-restart" || mode == "steer-race" || mode == "cancel" {
 		application.Close()
 		application = nil
 	}
-	if canceled {
-		call(thread, map[string]any{"action": "cancel", "id": operationID}, false)
+	if mode == "cancel-unlaunched" {
+		call(thread, map[string]any{"action": "cancel", "operationId": operationID}, false)
 	}
 	if unlaunched {
 		// No source effects exist, but the exact utility is still active.
@@ -1684,6 +1689,14 @@ func monitorNativeRoundTrip(t *testing.T, native, candidate, mode, utilityModel 
 		barrier.Store(true)
 	}
 	utilityReleaseOnce.Do(func() { close(releaseUtility) })
+	if mode == "cancel" {
+		wait("source launched before cancellation", func() bool { _, err := os.Stat(evidence); return err == nil })
+		call(thread, map[string]any{"action": "cancel", "id": operationID}, false)
+		if err := os.WriteFile(commandRelease, []byte("finish canceled fixture command\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		startPortal()
+	}
 	if mode == "steer-race" {
 		wait("race outcome persisted while delivery is paused", func() bool {
 			operation, err = store.Get(ctx, operationID)
@@ -1915,6 +1928,36 @@ func monitorNativeRoundTrip(t *testing.T, native, candidate, mode, utilityModel 
 		t.Fatalf("native calls did not finish: failure=%s pending=%d", failure, pendingCount)
 	}
 
+	if mode == "restart" || mode == "cancel" || mode == "cancel-unlaunched" {
+		want := "launched"
+		if unlaunched {
+			want = "not_launched"
+		}
+		for _, args := range []map[string]any{{"action": "status"}, {"action": "status", "operationId": operationID}} {
+			var reply struct {
+				IsError bool `json:"isError"`
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+			}
+			if err := client.Request(ctx, "mcpServer/tool/call", map[string]any{"threadId": thread, "server": "team_reporting", "tool": "monitor_operation", "arguments": args}, &reply); err != nil || reply.IsError || len(reply.Content) != 1 {
+				t.Fatal("lead lookup failed", err)
+			}
+			var result struct {
+				monitoroperation.Submission
+				Operations map[string]monitoroperation.Submission `json:"operations"`
+			}
+			if err := json.Unmarshal([]byte(reply.Content[0].Text), &result); err != nil {
+				t.Fatal(err)
+			}
+			if args["operationId"] == nil {
+				result.Submission = result.Operations[operationID]
+			}
+			if result.SourceState != want {
+				t.Fatal("lost process receipt", result)
+			}
+		}
+	}
 	if mode != "missing-report" && !reflect.DeepEqual(operation.Events[len(operation.Events)-1].Report, report) {
 		t.Fatal("native outcome differs from the actual command's authoritative result")
 	}

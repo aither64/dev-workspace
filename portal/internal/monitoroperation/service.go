@@ -365,19 +365,22 @@ func (s *Service) Start(ctx context.Context, caller string, req StartRequest) (O
 	if err != nil || !SameLeadOwner(owner, current) || owner.SocketEpoch != current.SocketEpoch || owner.OriginTurnID != current.OriginTurnID {
 		return Operation{}, errors.New("monitor owner changed before start")
 	}
-	if owner.OriginTurnID == "" {
-		return Operation{}, errors.New("monitor start requires an active originating lead turn")
-	}
 	// A retry uses its frozen snapshot; it does not resolve a new package policy.
 	op, err := s.Store.Get(ctx, req.ID)
 	if err == nil {
 		if op.RequestDigest != digest(req) || !SameLeadOwner(op.Owner, owner) {
 			return Operation{}, errors.New("monitor start identity was reused for another request")
 		}
-	} else {
-		if !errors.Is(err, os.ErrNotExist) {
-			return Operation{}, err
+		if op.Launch.Receipt != nil || op.CanceledAt != nil || op.Disposition != "" {
+			return op, nil
 		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return Operation{}, err
+	}
+	if owner.OriginTurnID == "" {
+		return Operation{}, errors.New("monitor start requires an active originating lead turn")
+	}
+	if err != nil {
 		if err := s.Admit(ctx, owner); err != nil {
 			return Operation{}, err
 		}
@@ -386,16 +389,14 @@ func (s *Service) Start(ctx context.Context, caller string, req StartRequest) (O
 			return Operation{}, policyErr
 		}
 		op = Operation{Schema: Schema, ID: req.ID, Workspace: s.Store.workspace, Owner: owner, Source: req.Source, Brief: req.Brief, CancellationScope: req.CancellationScope, RequestDigest: digest(req), UtilityPolicy: policy, CreatedAt: s.now(), Events: []Event{}}
-		op.Launch = initialLaunch(op)
+		op.Launch = initialLaunch(op, s.Store.sourceCommand(op))
 		op, err = s.Store.reserve(ctx, op)
 		if err != nil {
 			return Operation{}, err
 		}
 	}
-	if op.CanceledAt == nil && op.Disposition == "" {
-		if err := s.Admit(ctx, owner); err != nil {
-			return Operation{}, err
-		}
+	if err := s.Admit(ctx, owner); err != nil {
+		return Operation{}, err
 	}
 	tx, err := s.Store.Lock(ctx, op.ID)
 	if err != nil {
@@ -506,6 +507,10 @@ func (s *Service) Cancel(ctx context.Context, caller, id string) (Operation, err
 	if err != nil || !SameLeadOwner(owner, current) {
 		return Operation{}, errors.New("monitor owner changed before cancellation")
 	}
+	return s.cancelAdmitted(ctx, owner, id)
+}
+
+func (s *Service) cancelAdmitted(ctx context.Context, owner Owner, id string) (Operation, error) {
 	tx, err := s.Store.Lock(ctx, id)
 	if err != nil {
 		return Operation{}, err
@@ -527,6 +532,13 @@ func (s *Service) Cancel(ctx context.Context, caller, id string) (Operation, err
 	}
 	if err := tx.Save(); err != nil {
 		return Operation{}, err
+	}
+	// Revocation is durable even if native reconciliation fails. Only expose
+	// state which made it to disk, never a speculative in-memory receipt.
+	if tx.Operation.Launch.Receipt == nil {
+		if err := s.reconcileLaunch(ctx, tx); err != nil {
+			return tx.before, nil
+		}
 	}
 	return *tx.Operation, nil
 }

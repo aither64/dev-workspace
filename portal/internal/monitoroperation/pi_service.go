@@ -13,7 +13,7 @@ import (
 // NewPiOperation freezes the real monitor launch brief. The caller supplies
 // its already reserved random utility incarnation, never a roster address.
 func NewPiOperation(req StartRequest, owner PiOwnerRecord, policy PiUtilityPolicyRecord, incarnation string, at time.Time) (PiOperation, error) {
-	legacyEnvelope := initialLaunch(Operation{ID: req.ID, Source: req.Source, Brief: req.Brief, CancellationScope: req.CancellationScope}).Envelope
+	legacyEnvelope := initialLaunch(Operation{ID: req.ID, Source: req.Source, Brief: req.Brief, CancellationScope: req.CancellationScope}, "").Envelope
 	op := PiOperation{Schema: 2, Backend: "pi", BackendContract: 1, ID: req.ID, Workspace: owner.Session.Workspace, Source: req.Source, Brief: req.Brief, CancellationScope: req.CancellationScope, RequestDigest: digest(req), CreatedAt: at, Events: []PiEventRecord{}, Owner: owner, UtilityPolicy: policy,
 		Launch: PiLaunchRecord{State: "reserved", Utility: PiUtilityRecord{Session: owner.Session, OperationID: req.ID, Incarnation: incarnation}, CreationID: derivedID(req.ID, "utility"), MessageID: derivedID(req.ID, "launch"), Envelope: legacyEnvelope, Settings: policy.Settings}}
 	return op, op.Validate()

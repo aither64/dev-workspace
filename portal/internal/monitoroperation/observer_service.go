@@ -18,6 +18,7 @@ var ErrPollNotDue = errors.New("CI observation is not due or has unresolved loca
 type NativeStatus struct {
 	Operation
 	ExecutionOwner string `json:"executionOwner"`
+	Submission
 }
 
 // A method-free operation keeps its JSON codec from hiding the envelope's
@@ -25,13 +26,14 @@ type NativeStatus struct {
 type nativeStatusWire struct {
 	legacyOperation
 	ExecutionOwner string `json:"executionOwner"`
+	Submission
 }
 
 func (status NativeStatus) MarshalJSON() ([]byte, error) {
 	if status.ExecutionOwner != "native" || status.Schema != Schema || status.Pi != nil {
 		return nil, errors.New("native monitor status requires a schema-1 native operation")
 	}
-	return json.Marshal(nativeStatusWire{legacyOperation(status.Operation), status.ExecutionOwner})
+	return json.Marshal(nativeStatusWire{legacyOperation(status.Operation), status.ExecutionOwner, status.Submission})
 }
 
 func (status *NativeStatus) UnmarshalJSON(data []byte) error {
@@ -47,7 +49,7 @@ func (status *NativeStatus) UnmarshalJSON(data []byte) error {
 	if wire.ExecutionOwner != "native" || wire.Schema != Schema {
 		return errors.New("native monitor status requires a schema-1 native operation")
 	}
-	*status = NativeStatus{Operation: Operation(wire.legacyOperation), ExecutionOwner: wire.ExecutionOwner}
+	*status = NativeStatus{Operation: Operation(wire.legacyOperation), ExecutionOwner: wire.ExecutionOwner, Submission: wire.Submission}
 	return nil
 }
 
@@ -57,7 +59,8 @@ type ObserverStatus struct {
 }
 
 func (s *Service) AcknowledgeNative(ctx context.Context, op Operation) (NativeStatus, error) {
-	return NativeStatus{Operation: op, ExecutionOwner: "native"}, nil
+	summary, err := s.Store.submission(op)
+	return NativeStatus{Operation: op, ExecutionOwner: "native", Submission: summary}, err
 }
 
 // StartManaged chooses a driver only after checking both retained formats.
@@ -136,6 +139,10 @@ func (s *Service) StartCIObservation(ctx context.Context, caller string, req Sta
 			return ObserverRecord{}, errors.New("monitor ID was reused for another request or driver")
 		}
 		return cloneObserver(*tx.record), nil
+	}
+	path, _ := s.Store.path(req.ID)
+	if err := checkCanceledID(path, owner); err != nil {
+		return ObserverRecord{}, err
 	}
 	if err := ValidateDirectCISource(req.Source); err != nil {
 		return ObserverRecord{}, err

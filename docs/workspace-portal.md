@@ -1950,8 +1950,8 @@ agent workflow and its native-only fallback.
 | --- | --- |
 | `start` | Exact active lead; stable `id`, `brief`, exact `source` and optional descriptive `cancellationScope` |
 | `report` | Registered utility; slot/outcome, authoritative exit status or CI conclusion, elapsed time and bounded evidence; no operation or recipient selector |
-| `status` | Exact lead with `id`, or utility for its own operation |
-| `cancel` | Exact lead with `id`; revokes unsent continuation only |
+| `status` | Exact lead with `id` or `operationId`. Without a selector the lead gets a native inventory and a utility gets its own operation |
+| `cancel` | Exact lead with `id` or `operationId`. Revokes unsent continuation and prevents a pending local launcher from starting |
 | `resolve` | Exact lead with `operationId`, stable `resolutionId`, nonempty `evidence` and `detail`; records immutable external-effects proof |
 
 The tool advertises `local` and `ci` as the valid `source.kind` values. The
@@ -1988,6 +1988,29 @@ message IDs, send options and receipts. It does not change roster, session
 manifest or submission database formats. Escalation is a one-way notification;
 the utility continues within its original brief. There is no reply or reassignment
 action.
+
+The runtime syncs the operation before native dispatch. An unchanged retry
+uses the original identity and receipts. A canceled preparation with proof
+that no assignment was submitted frees its watcher slot. Uncertain thread
+creation or submission still holds capacity. Retirement requires its own
+native idle proof.
+
+For new local assignments, the utility runs the frozen package's
+`monitor-source` command. It checks the utility thread, locks the operation
+against cancellation, and saves the request digest and process state in
+`<id>.json.source` before and after process creation. The lock is released
+before waiting for exit. If the utility arrives before its acceptance receipt,
+the launcher recovers the original send without submitting another turn.
+Canceling an absent ID writes `<id>.json.canceled-<owner digest>` under the
+same lock used by both registration paths. The cancellation applies only to
+the same lead and session incarnation across reconnects. Preserve these files
+with the operations. Keep the assigned package rooted across profile switches
+and garbage collection until pending launchers finish. Older packages ignore
+these files. Drain pending assignments
+before a downgrade and never resubmit a canceled ID through an older package.
+Retained direct commands keep their original instructions. See
+[monitor recovery](dev-sessions.md#monitor-long-verification) for reply fields
+and uncertain process attempts.
 
 Before reporting terminal `passed` or `failed`, the utility must account for
 every operation-owned code cell and tool session and finish or join all other
