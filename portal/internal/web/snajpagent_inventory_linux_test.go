@@ -10,8 +10,10 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aither64/dev-workspace/portal/internal/agentbackend"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
@@ -35,6 +37,230 @@ func inventoryFixtureScope(s *Server) SnajpagentInventoryScope {
 }
 
 func allowInventory(context.Context) error { return nil }
+
+func TestSnajpagentInventoryPortalTransitActivity(t *testing.T) {
+	for _, retained := range []bool{false, true} {
+		t.Run(fmt.Sprintf("retained=%t", retained), func(t *testing.T) {
+			s, prepared, receipt, _ := snajpagentCompositionFixture(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+			defer cancel()
+			scope := inventoryFixtureScope(s)
+			inv := retainedInventory{ctx: ctx, SnajpagentInventoryScope: scope,
+				seal: map[string]inventoryStamp{}, facts: map[string]*retainedSession{}, phases: map[string]bool{}}
+			portal := inv.namespace("portal")
+			if err := os.MkdirAll(portal, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if retained {
+				if _, err := s.acceptSnajpagentCreation(ctx, prepared, receipt); err != nil {
+					t.Fatal(err)
+				}
+				assertInventory(t, scope, "retained", "receipt-accepted")
+			} else {
+				assertInventory(t, scope, "absent")
+			}
+			if err := inv.inspectCreations(); err != nil {
+				t.Fatal(err)
+			}
+			portalStamp := func() inventoryStamp {
+				t.Helper()
+				stamp, err := retainedStamp(portal)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return stamp
+			}
+			before := portalStamp()
+			if err := s.saveThreadRecord("activity-final", "synthetic-thread", struct{}{}); err != nil {
+				t.Fatal(err)
+			}
+			if before.Changed == portalStamp().Changed {
+				t.Fatal("activity rename did not change portal ctime")
+			}
+			if err := inv.inspect(); err != nil {
+				t.Fatalf("inventory failed after an unrelated activity rename: %v", err)
+			}
+			before = portalStamp()
+			store := notificationStore{path: filepath.Join(portal, "browser-notifications.json")}
+			if err := store.save(notificationState{}); err != nil {
+				t.Fatal(err)
+			}
+			if before.Changed == portalStamp().Changed {
+				t.Fatal("notification rename did not change portal ctime")
+			}
+			if !inv.unchanged() {
+				t.Fatal("inventory seal failed after an unrelated notification rename")
+			}
+			if retained != inv.phases["receipt-accepted"] || retained != (len(inv.phases) == 1) {
+				t.Fatalf("unexpected phases: %v", inv.phases)
+			}
+		})
+	}
+}
+
+func TestSnajpagentInventoryPortalTransitSeal(t *testing.T) {
+	for _, stage := range []string{"repeat", "final"} {
+		t.Run(stage, func(t *testing.T) {
+			for _, change := range []string{"parent-replace", "parent-remove", "parent-symlink", "parent-mode",
+				"creation-change", "preparation-add", "mapping-add", "provision-add", "scope-change"} {
+				t.Run(change, func(t *testing.T) {
+					s, prepared, receipt, _ := snajpagentCompositionFixture(t)
+					scope := inventoryFixtureScope(s)
+					inv := retainedInventory{ctx: t.Context(), SnajpagentInventoryScope: scope,
+						seal: map[string]inventoryStamp{}, facts: map[string]*retainedSession{}, phases: map[string]bool{}}
+					if _, err := s.acceptSnajpagentCreation(t.Context(), prepared, receipt); err != nil {
+						t.Fatal(err)
+					}
+					if err := inv.inspect(); err != nil || !inv.unchanged() {
+						t.Fatalf("initial seal: %v", err)
+					}
+					parent := inv.namespace("portal")
+					var err error
+					switch change {
+					case "parent-replace", "parent-remove", "parent-symlink":
+						displaced := filepath.Join(filepath.Dir(parent), "displaced")
+						if err := os.Rename(parent, displaced); err != nil {
+							t.Fatal(err)
+						}
+						switch change {
+						case "parent-replace":
+							err = os.Mkdir(parent, 0700)
+						case "parent-symlink":
+							err = os.Symlink(displaced, parent)
+						}
+					case "parent-mode":
+						err = os.Chmod(parent, 0750)
+					case "creation-change":
+						err = os.WriteFile(s.creationPath(receipt.Request.Slug), []byte("{}"), 0600)
+					case "preparation-add":
+						err = os.Mkdir(filepath.Join(parent, "session-preparations"), 0700)
+					case "mapping-add":
+						err = os.Mkdir(filepath.Join(parent, "session-preparation-mappings"), 0700)
+					case "provision-add":
+						err = os.WriteFile(inputdelivery.ManagedProvisionPath(scope.UserStateRoot, scope.Workspace), nil, 0600)
+					case "scope-change":
+						err = os.WriteFile(filepath.Join(scope.UserStateRoot, "unrelated"), nil, 0600)
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					if stage == "repeat" {
+						if err := inv.inspect(); err == nil {
+							t.Fatal("repeat inspection accepted changed evidence")
+						}
+					} else if inv.unchanged() {
+						t.Fatal("seal accepted changed evidence")
+					}
+				})
+			}
+		})
+	}
+
+	inv := retainedInventory{portalTransit: "/test/portal", teamDirectory: "/test/codex-teams"}
+	before := inventoryStamp{Dev: 1, Ino: 2, Mode: unix.S_IFDIR | 0700, UID: 3, GID: 4, Size: 5}
+	for _, change := range []struct {
+		name         string
+		edit         func(*inventoryStamp)
+		portal, team bool
+	}{
+		{"size", func(s *inventoryStamp) { s.Size++ }, true, false},
+		{"mtime", func(s *inventoryStamp) { s.Modified.Nsec++ }, true, false},
+		{"ctime", func(s *inventoryStamp) { s.Changed.Nsec++ }, true, true},
+		{"owner", func(s *inventoryStamp) { s.UID++ }, false, false},
+		{"group", func(s *inventoryStamp) { s.GID++ }, false, false},
+	} {
+		t.Run(change.name, func(t *testing.T) {
+			after := before
+			change.edit(&after)
+			if inv.sameStamp(inv.portalTransit, before, after) != change.portal ||
+				inv.sameStamp(inv.teamDirectory, before, after) != change.team {
+				t.Fatal("incorrect directory comparison")
+			}
+			if inv.sameStamp("/other/portal", before, after) {
+				t.Fatal("a different path lost its full stamp")
+			}
+		})
+	}
+	if inv.sameStamp(inv.portalTransit, inventoryStamp{}, before) {
+		t.Fatal("transit comparison accepted newly created parent")
+	}
+}
+
+func TestSnajpagentInventoryTeamDirectorySeal(t *testing.T) {
+	for _, change := range []string{"same-mode", "different-mode", "mtime", "replacement", "new-directory",
+		"roster-add", "roster-remove", "roster-rename", "roster-replace", "roster-write", "roster-chmod"} {
+		t.Run(change, func(t *testing.T) {
+			s, _, _, _ := snajpagentCompositionFixture(t)
+			scope := inventoryFixtureScope(s)
+			inv := retainedInventory{ctx: t.Context(), SnajpagentInventoryScope: scope,
+				seal: map[string]inventoryStamp{}, facts: map[string]*retainedSession{}, phases: map[string]bool{}}
+			dir := inv.namespace("codex-teams")
+			roster := filepath.Join(dir, "ordinary.json")
+			data := []byte(fmt.Sprintf(`{"schema":1,"workspace":%q,"slug":"ordinary","rootThreadId":"root","revision":1,"members":[]}`, scope.Workspace))
+			if change != "new-directory" {
+				if err := os.MkdirAll(dir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(roster, data, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := inv.inspect(); err != nil || len(inv.phases) != 0 || !inv.unchanged() {
+				t.Fatalf("initial roster scan: %v", err)
+			}
+			before := inv.seal[dir]
+			var err error
+			switch change {
+			case "same-mode":
+				err = os.Chmod(dir, 0700)
+			case "different-mode":
+				err = os.Chmod(dir, 0750)
+			case "mtime":
+				when := time.Unix(before.Modified.Sec+1, before.Modified.Nsec)
+				err = os.Chtimes(dir, when, when)
+			case "replacement":
+				if err := os.Rename(dir, dir+"-old"); err != nil {
+					t.Fatal(err)
+				}
+				err = os.Mkdir(dir, 0700)
+			case "new-directory":
+				err = os.MkdirAll(dir, 0700)
+			case "roster-add":
+				err = os.WriteFile(filepath.Join(dir, "added.json"), data, 0600)
+			case "roster-remove":
+				err = os.Remove(roster)
+			case "roster-rename":
+				err = os.Rename(roster, filepath.Join(dir, "renamed.json"))
+			case "roster-replace":
+				tmp := filepath.Join(dir, ".roster.tmp")
+				if err := os.WriteFile(tmp, data, 0600); err != nil {
+					t.Fatal(err)
+				}
+				err = os.Rename(tmp, roster)
+			case "roster-write":
+				err = os.WriteFile(roster, append(data, '\n'), 0600)
+			case "roster-chmod":
+				err = os.Chmod(roster, 0600)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			allowed := change == "same-mode"
+			if allowed {
+				after, err := retainedStamp(dir)
+				if err != nil || after.Changed == before.Changed || after.Modified != before.Modified {
+					t.Fatalf("expected ctime-only drift after same-mode chmod: %v", err)
+				}
+			}
+			if err := inv.inspect(); (err == nil) != allowed {
+				t.Fatalf("repeat roster scan: %v, want stable=%t", err, allowed)
+			}
+			if inv.unchanged() != allowed {
+				t.Fatalf("final roster seal: want stable=%t", allowed)
+			}
+		})
+	}
+}
 
 func TestSnajpagentManagedDeliveryColdAbsenceIsFixedAndStable(t *testing.T) {
 	makeScope := func(t *testing.T) SnajpagentInventoryScope {
@@ -290,6 +516,171 @@ func TestSnajpagentInventoryManifestlessWorktreePairHolds(t *testing.T) {
 	assertInventory(t, scope, "absent")
 	if _, err := os.Stat(filepath.Join(work, session.ManifestName)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("inventory wrote tracking: %v", err)
+	}
+}
+
+func TestSnajpagentInventoryLegacyDebris(t *testing.T) {
+	const (
+		blankSlug  = "2026-12-11-blank"
+		markerSlug = "2026-12-11-private"
+		oldPlan    = "# " + blankSlug + "\n\n## Goal\n\n## Affected repositories\n\n## Approach\n\n## Compatibility and deployment\n\n## Testing plan\n"
+		oldState   = "---\nlifecycle: active\n---\n\n# " + blankSlug + "\n\n## Repositories\n\n## Status\n\n## Commands run\n\n## Results\n\n## Open questions\n\n## Cleanup\n"
+		newPlan    = "# " + blankSlug + "\n\n## Goal\n\n## Affected repositories\n\n## Approach\n\n## Decisions\n\n## Compatibility and deployment\n\n## Documentation\n\n## Testing plan\n"
+		newState   = "---\nlifecycle: active\n---\n\n# " + blankSlug + "\n\n## Status\n\n## Next actions\n\n## Documentation\n\n## Repositories\n\n## Commands run\n\n## Results\n\n## Open questions\n\n## Cleanup\n"
+	)
+	for _, test := range []struct {
+		name, variant string
+	}{
+		{"old templates", "old"}, {"new templates", "new"}, {"private only", "marker"}, {"both", "both"},
+		{"mixed templates", "mixed"}, {"edited template", "edited"}, {"extra work file", "extra-work"},
+		{"missing state", "missing"}, {"populated blank group", "populated"}, {"template symlink", "template-link"},
+		{"archived marker", "archived"}, {"wrong marker scope", "wrong-scope"}, {"wrong marker slug", "wrong-slug"},
+		{"wrong marker schema", "wrong-schema"}, {"duplicate marker field", "duplicate"},
+		{"missing marker field", "missing-field"}, {"invalid marker", "malformed"},
+		{"bare marker", "bare"}, {"empty private group", "empty-group"}, {"file in private group", "unexpected-child"},
+		{"symlinked checkout", "checkout-link"}, {"private work exists", "private-work"},
+		{"archive slot exists", "archive"}, {"pending lifecycle", "pending"},
+		{"unrelated retained receipt", "retained"}, {"conflicting managed receipt", "conflict"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s, prepared, receipt, _ := snajpagentCompositionFixture(t)
+			scope := inventoryFixtureScope(s)
+			work := func(slug string) string { return filepath.Join(scope.Workspace, "work", slug) }
+			group := func(slug string) string { return filepath.Join(scope.Workspace, "worktrees", slug) }
+			mkdir := func(path string) {
+				t.Helper()
+				if err := os.MkdirAll(path, 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tracked := map[string]string{}
+			write := func(path, body string) {
+				t.Helper()
+				mkdir(filepath.Dir(path))
+				if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+					t.Fatal(err)
+				}
+				tracked[path] = body
+			}
+			symlink := func(path string) {
+				t.Helper()
+				if err := os.Symlink(t.TempDir(), path); err != nil {
+					t.Fatal(err)
+				}
+			}
+			variant := test.variant
+			if variant == "retained" || variant == "conflict" {
+				if _, err := s.acceptSnajpagentCreation(t.Context(), prepared, receipt); err != nil {
+					t.Fatal(err)
+				}
+			}
+			switch variant {
+			case "old", "new", "mixed", "edited", "extra-work", "missing", "populated", "template-link", "both", "retained":
+				mkdir(group(blankSlug))
+				plan, state := oldPlan, oldState
+				switch variant {
+				case "new":
+					plan, state = newPlan, newState
+				case "mixed":
+					state = newState
+				case "edited":
+					plan += "edited\n"
+				}
+				write(filepath.Join(work(blankSlug), "plan.md"), plan)
+				switch variant {
+				case "template-link":
+					symlink(filepath.Join(work(blankSlug), "state.md"))
+				case "missing":
+				default:
+					write(filepath.Join(work(blankSlug), "state.md"), state)
+				}
+				if variant == "extra-work" {
+					write(filepath.Join(work(blankSlug), "notes.md"), "")
+				}
+				if variant == "populated" {
+					mkdir(filepath.Join(group(blankSlug), "project"))
+				}
+			}
+			switch variant {
+			case "old", "new", "mixed", "edited", "extra-work", "missing", "populated", "template-link":
+			default:
+				slug := markerSlug
+				if variant == "conflict" {
+					slug = receipt.Request.Slug
+				}
+				path := filepath.Join(userstate.WorkspaceDirectory(scope.UserStateRoot, "sensitive-sessions", scope.Workspace), slug+".json")
+				body := fmt.Sprintf(`{"schema":1,"workspace":%q,"slug":%q,"archived":false}`, scope.Workspace, slug)
+				switch variant {
+				case "archived":
+					body = strings.Replace(body, "false", "true", 1)
+				case "wrong-scope":
+					body = strings.Replace(body, scope.Workspace, "/foreign", 1)
+				case "wrong-slug":
+					body = strings.Replace(body, slug, "foreign", 1)
+				case "wrong-schema":
+					body = strings.Replace(body, "schema\":1", "schema\":2", 1)
+				case "duplicate":
+					body = strings.Replace(body, "}", `,"archived":false}`, 1)
+				case "missing-field":
+					body = strings.Replace(body, `,"archived":false`, "", 1)
+				case "malformed":
+					body = "{"
+				}
+				write(path, body)
+				switch variant {
+				case "bare":
+				case "empty-group":
+					mkdir(group(slug))
+				case "unexpected-child":
+					write(filepath.Join(group(slug), "project"), "")
+				case "checkout-link":
+					mkdir(group(slug))
+					symlink(filepath.Join(group(slug), "project"))
+				default:
+					mkdir(filepath.Join(group(slug), "project"))
+				}
+				switch variant {
+				case "private-work":
+					mkdir(work(slug))
+				case "archive":
+					mkdir(filepath.Join(scope.Workspace, "archive", slug))
+				case "pending":
+					write(filepath.Join(scope.Workspace, "worktrees", ".locks", slug+".start.json"), "{}")
+				}
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+			defer cancel()
+			result := ReadSnajpagentInventory(ctx, scope, allowInventory)
+			want := "unknown"
+			switch variant {
+			case "old", "new", "marker", "both":
+				want = "absent"
+			case "retained":
+				want = "retained"
+			}
+			if ctx.Err() != nil || result.Disposition != want {
+				t.Fatalf("inventory = %+v, want %s (context: %v)", result, want, ctx.Err())
+			}
+			if want == "retained" && !slices.Equal(result.Phases, []string{"receipt-accepted"}) {
+				t.Fatalf("unexpected retained phases: %v", result.Phases)
+			}
+			for path, previous := range tracked {
+				if body, err := os.ReadFile(path); err != nil || string(body) != previous {
+					t.Fatal("inventory changed fixture evidence")
+				}
+			}
+			if variant == "both" {
+				inv := retainedInventory{ctx: ctx, SnajpagentInventoryScope: scope,
+					seal: map[string]inventoryStamp{}, facts: map[string]*retainedSession{}, phases: map[string]bool{}}
+				if err := inv.inspect(); err != nil || !inv.unchanged() {
+					t.Fatalf("initial legacy seal: %v", err)
+				}
+				write(filepath.Join(work(blankSlug), "state.md"), oldState+"changed\n")
+				if inv.unchanged() {
+					t.Fatal("seal accepted changed legacy tracking")
+				}
+			}
+		})
 	}
 }
 

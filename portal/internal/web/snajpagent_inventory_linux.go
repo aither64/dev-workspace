@@ -55,16 +55,18 @@ var retainedInventoryUnsafe = errors.New("retained inventory is unverified")
 type retainedInventory struct {
 	ctx context.Context
 	SnajpagentInventoryScope
-	delivery *inputdelivery.ManagedStore
-	seal     map[string]inventoryStamp
-	entries  int
-	facts    map[string]*retainedSession
-	phases   map[string]bool
-	drains   map[string]SnajpagentArchiveSample
-	retired  map[string]SnajpagentArchiveSample
-	rosters  map[string]teamruntime.SnajpagentRoster
-	cohorts  map[string]retainedTeamDrain
-	issuers  map[string]archiveTeamContinuity
+	delivery      *inputdelivery.ManagedStore
+	seal          map[string]inventoryStamp
+	portalTransit string
+	teamDirectory string
+	entries       int
+	facts         map[string]*retainedSession
+	phases        map[string]bool
+	drains        map[string]SnajpagentArchiveSample
+	retired       map[string]SnajpagentArchiveSample
+	rosters       map[string]teamruntime.SnajpagentRoster
+	cohorts       map[string]retainedTeamDrain
+	issuers       map[string]archiveTeamContinuity
 }
 
 type retainedTeamDrain struct {
@@ -90,11 +92,11 @@ type retainedSession struct {
 }
 
 type inventoryStamp struct {
-	Dev, Ino uint64
-	Mode     uint32
-	UID      uint32
-	Size     int64
-	Changed  unix.Timespec
+	Dev, Ino          uint64
+	Mode              uint32
+	UID, GID          uint32
+	Size              int64
+	Modified, Changed unix.Timespec
 }
 
 func retainedStamp(path string) (inventoryStamp, error) {
@@ -102,7 +104,7 @@ func retainedStamp(path string) (inventoryStamp, error) {
 	if err := unix.Lstat(path, &st); err != nil {
 		return inventoryStamp{}, err
 	}
-	return inventoryStamp{uint64(st.Dev), st.Ino, st.Mode, st.Uid, st.Size, st.Ctim}, nil
+	return inventoryStamp{uint64(st.Dev), st.Ino, st.Mode, st.Uid, st.Gid, st.Size, st.Mtim, st.Ctim}, nil
 }
 
 // ReadSnajpagentInventory is a passive host read. The caller must fence
@@ -158,17 +160,36 @@ func (inv *retainedInventory) remember(path string) (inventoryStamp, error) {
 	if err != nil || inv.ctx.Err() != nil || len(inv.seal) >= retainedInventoryEntries*2 {
 		return inventoryStamp{}, retainedInventoryUnsafe
 	}
-	if before, exists := inv.seal[path]; exists && before != stamp {
-		return inventoryStamp{}, retainedInventoryUnsafe
+	if before, exists := inv.seal[path]; exists {
+		if !inv.sameStamp(path, before, stamp) {
+			return inventoryStamp{}, retainedInventoryUnsafe
+		}
+	} else {
+		inv.seal[path] = stamp
 	}
-	inv.seal[path] = stamp
 	return stamp, nil
+}
+
+func (inv *retainedInventory) sameStamp(path string, before, after inventoryStamp) bool {
+	if before.Mode&unix.S_IFMT == unix.S_IFDIR {
+		switch path {
+		case inv.portalTransit:
+			// This parent is only traversed. Ordinary portal writers can
+			// change its entries independently of the inventory children.
+			before.Size, before.Modified, before.Changed = after.Size, after.Modified, after.Changed
+		case inv.teamDirectory:
+			// Older Team writers chmod this listed directory even at the
+			// correct mode. Keep mtime and the individual roster seals.
+			before.Changed = after.Changed
+		}
+	}
+	return before == after
 }
 
 func (inv *retainedInventory) unchanged() bool {
 	for path, previous := range inv.seal {
 		stamp, err := retainedStamp(path)
-		if inv.ctx.Err() != nil || (err != nil && !errors.Is(err, os.ErrNotExist)) || previous != stamp {
+		if inv.ctx.Err() != nil || (err != nil && !errors.Is(err, os.ErrNotExist)) || !inv.sameStamp(path, previous, stamp) {
 			return false
 		}
 	}
@@ -636,6 +657,11 @@ func (inv *retainedInventory) inspectSealed() (result error) {
 }
 
 func (inv *retainedInventory) inspect() error {
+	inv.portalTransit = inv.namespace("portal")
+	inv.teamDirectory = inv.namespace("codex-teams")
+	if _, err := inv.directory(inv.UserStateRoot, inv.portalTransit); err != nil {
+		return err
+	}
 	for _, inspect := range []func() error{
 		inv.inspectManagedDelivery, inv.inspectCreations, inv.inspectPreparations, inv.inspectTeamRosters, inv.inspectBindingsAndContinuations,
 		inv.inspectTracking, inv.inspectLifecycle,
@@ -849,9 +875,13 @@ func (inv *retainedInventory) join(slug string, fact *retainedSession) error {
 		}
 	}
 	if receipt == nil {
-		if fact.binding != nil || fact.tracking != nil || fact.issuance != "" || fact.archive ||
-			(fact.marker || fact.archiveCleanup || (fact.manifestlessWork && worktree)) && !fact.ordinary {
+		if fact.binding != nil || fact.lead != nil || fact.tracking != nil || fact.issuance != "" || fact.archive {
 			return retainedInventoryUnsafe
+		}
+		if !fact.ordinary && (fact.marker || fact.archiveCleanup || fact.manifestlessWork && worktree) {
+			if fact.archiveCleanup || fact.otherLifecycle || !inv.matchesLegacyDebris(slug, fact.marker) {
+				return retainedInventoryUnsafe
+			}
 		}
 		return nil
 	}
@@ -1012,6 +1042,79 @@ func (inv *retainedInventory) join(slug string, fact *retainedSession) error {
 		}
 	}
 	return nil
+}
+
+// Managed creation requires an accepted receipt before writing either shape.
+// The caller has already checked for competing custody and lifecycle evidence.
+func (inv *retainedInventory) matchesLegacyDebris(slug string, marker bool) bool {
+	if exists, err := inv.directory(inv.Workspace, filepath.Join(inv.Workspace, "archive", slug)); err != nil || exists {
+		return false
+	}
+	group := filepath.Join(inv.Workspace, "worktrees", slug)
+	exists, err := inv.directory(inv.Workspace, group)
+	if err != nil || !exists {
+		return false
+	}
+	checkouts, err := inv.list(inv.Workspace, group)
+	if err != nil {
+		return false
+	}
+	work := filepath.Join(inv.Workspace, "work", slug)
+	if marker {
+		scope := SnajpagentReceiptScope{
+			WorkspaceName: inv.WorkspaceName, Workspace: inv.Workspace, UserStateRoot: inv.UserStateRoot, Slug: slug,
+		}
+		exists, err := inv.directory(inv.Workspace, work)
+		if err != nil || exists || len(checkouts) == 0 || !matchesRetainedSnajpagentPrivacyState(scope, true, false) {
+			return false
+		}
+		for _, name := range checkouts {
+			if !session.ValidSlug(name) {
+				return false
+			}
+			if exists, err := inv.directory(inv.Workspace, filepath.Join(group, name)); err != nil || !exists {
+				return false
+			}
+		}
+		return true
+	}
+	if len(checkouts) != 0 {
+		return false
+	}
+	files, err := inv.list(inv.Workspace, work)
+	if err != nil || len(files) != 2 || !slices.Contains(files, "plan.md") || !slices.Contains(files, "state.md") {
+		return false
+	}
+	return inv.matchesBlankTracking(slug)
+}
+
+func (inv *retainedInventory) matchesBlankTracking(slug string) bool {
+	// Match the two generations of unseeded templates in libexec/dev-session.
+	title := "# " + slug + "\n\n"
+	oldPlan := title + "## Goal\n\n## Affected repositories\n\n## Approach\n\n## Compatibility and deployment\n\n## Testing plan\n"
+	oldState := "---\nlifecycle: active\n---\n\n" + title + "## Repositories\n\n## Status\n\n## Commands run\n\n## Results\n\n## Open questions\n\n## Cleanup\n"
+	plan := strings.Replace(oldPlan, "## Compatibility and deployment", "## Decisions\n\n## Compatibility and deployment", 1)
+	plan = strings.Replace(plan, "## Testing plan", "## Documentation\n\n## Testing plan", 1)
+	state := strings.Replace(oldState, "## Repositories\n\n## Status", "## Status\n\n## Next actions\n\n## Documentation\n\n## Repositories", 1)
+	read := func(name string, limit int64) (string, error) {
+		relative := filepath.Join("work", slug, name)
+		if err := inv.required(filepath.Join(inv.Workspace, relative), false, limit); err != nil {
+			return "", err
+		}
+		file, _, err := session.OpenRegularFile(inv.Workspace, relative)
+		if err != nil {
+			return "", err
+		}
+		defer file.Close()
+		data, err := io.ReadAll(io.LimitReader(file, limit+1))
+		return string(data), err
+	}
+	gotPlan, err := read("plan.md", int64(max(len(plan), len(oldPlan))))
+	if err != nil {
+		return false
+	}
+	gotState, err := read("state.md", int64(max(len(state), len(oldState))))
+	return err == nil && (gotPlan == plan && gotState == state || gotPlan == oldPlan && gotState == oldState)
 }
 
 func (inv *retainedInventory) continuityController(scope SnajpagentReceiptScope) sessionlaunch.Controller {

@@ -697,6 +697,20 @@ both packages must use the original application store path. For a solo session
 limited to cold access, a compatible switch preserves access to the history and
 the option to delete the session. Revive remains unavailable for that session.
 
+The inventory verifies the identity and permissions of the portal workspace
+directory and checks each managed entry it reads or expects to be absent.
+Activity and notification updates in that directory can proceed during the
+scan. Older Team writers can reapply the existing permissions to the roster
+directory during the scan. A changed roster directory modification time or
+a change to an inventoried entry still prevents verification.
+
+An interrupted setup can leave untouched tracking templates and an empty
+worktree group, or a valid nonarchived privacy marker and an existing checkout
+without tracking. The inventory leaves these files in place. It can verify
+managed state is absent only when the complete scan finds no competing managed
+or lifecycle evidence for these records. This check grants no session ownership
+or recovery authority.
+
 Unregistration separately verifies completed removal and stopped custody
 for every retained instance. These reads leave the recovery files available.
 Each stopped inventory scan has a finite deadline that covers all of its
