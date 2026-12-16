@@ -295,8 +295,11 @@ func TestMonitorPortalWorkerClosesWithoutBrowserOrNativeActivation(t *testing.T)
 
 type monitorWorkerLaunchClient struct {
 	monitoroperation.LaunchClient
-	projects map[string]string
-	threads  map[string]codex.ThreadMetadata
+	projects                                map[string]string
+	threads                                 map[string]codex.ThreadMetadata
+	bootstraps, verifies, sends, reconciles int
+	loseReply, exposeReceipt                bool
+	receipt                                 codex.SendReceipt
 }
 
 func (c *monitorWorkerLaunchClient) CreateProject(_ context.Context, name, key string) (codex.ProjectMetadata, error) {
@@ -308,19 +311,36 @@ func (c *monitorWorkerLaunchClient) ReadProject(_ context.Context, id string) (c
 }
 func (c *monitorWorkerLaunchClient) StartThreadWithSettings(_ context.Context, cwd string, _ map[string]string, settings codex.ThreadSettings) (string, error) {
 	id, project := "utility-"+settings.ProjectID, settings.ProjectID
-	c.threads[id] = codex.ThreadMetadata{ID: id, Cwd: cwd, ProjectID: &project}
+	c.threads[id] = codex.ThreadMetadata{ID: id, Cwd: cwd, ProjectID: &project, ModelProvider: settings.ModelProvider, Source: "vscode"}
 	return id, nil
 }
 func (c *monitorWorkerLaunchClient) ReadThreadMetadata(_ context.Context, id string, _ bool) (codex.ThreadMetadata, error) {
 	return c.threads[id], nil
 }
-func (*monitorWorkerLaunchClient) BootstrapHeadlessThread(context.Context, string, string, string, string) error {
+func (c *monitorWorkerLaunchClient) BootstrapHeadlessThread(context.Context, string, string, string, string) error {
+	c.bootstraps++
 	return nil
 }
-func (*monitorWorkerLaunchClient) SendWithOptions(_ context.Context, thread, _, id, _ string, _ codex.TurnOptions) (codex.SendReceipt, error) {
-	return codex.SendReceipt{ClientUserMessageID: id, TurnID: "turn-" + thread}, nil
+func (c *monitorWorkerLaunchClient) VerifyHeadlessBootstrap(context.Context, string, string, string, string) error {
+	c.verifies++
+	return nil
 }
-func (*monitorWorkerLaunchClient) ReconcileSendWithOptions(context.Context, string, string, string, string, codex.TurnOptions) (codex.SendReceipt, bool, error) {
+func (c *monitorWorkerLaunchClient) SendWithOptions(_ context.Context, thread, _, id, _ string, _ codex.TurnOptions) (codex.SendReceipt, error) {
+	c.sends++
+	c.receipt = codex.SendReceipt{ClientUserMessageID: id, TurnID: "turn-" + thread}
+	if c.loseReply {
+		return codex.SendReceipt{}, &codex.UnknownSendOutcomeError{Err: errors.New("fixture withheld acknowledgement")}
+	}
+	return c.receipt, nil
+}
+func (c *monitorWorkerLaunchClient) ReconcileSendWithOptions(context.Context, string, string, string, string, codex.TurnOptions) (codex.SendReceipt, bool, error) {
+	c.reconciles++
+	if c.exposeReceipt {
+		return c.receipt, true, nil
+	}
+	if c.loseReply {
+		return codex.SendReceipt{}, false, &codex.UnknownSendOutcomeError{Err: errors.New("fixture history has not included the accepted input yet")}
+	}
 	return codex.SendReceipt{}, false, nil
 }
 

@@ -793,6 +793,8 @@ func run(args []string) error {
 		return monitorSourceCommand(args[1:])
 	case "monitor":
 		return monitorCommand(args[1:])
+	case "monitor-launch-proof":
+		return monitorLaunchProofCommand(args[1:], os.Stdin, os.Stdout)
 	case "monitor-lifecycle":
 		return monitorLifecycleCommand(args[1:])
 	case "fork":
@@ -1049,6 +1051,7 @@ func serve(args []string) error {
 		NamingSocket: namingSocket, NamingModelCatalogFile: namingCatalog,
 		ClusterProviders: options.clusterProviders,
 		Logger:           logger, Codex: codexClient,
+		MonitorLaunchProof: monitorLaunchProof(options.workspace, options.userStateRoot, options.codexSocket),
 	})
 	if err != nil {
 		if stopContext.Err() != nil && errors.Is(err, stopContext.Err()) {

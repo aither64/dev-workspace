@@ -202,22 +202,50 @@ type Inventory struct {
 	Blockers   []string      `json:"blockers"`
 }
 
-type LaunchClient interface {
-	CreateProject(context.Context, string, string) (codex.ProjectMetadata, error)
+// LaunchReceiptRequest is the immutable input to the cold, receipt-only proof.
+type LaunchReceiptRequest struct {
+	Workspace       string            `json:"workspace"`
+	Owner           Owner             `json:"owner"`
+	OperationID     string            `json:"operationId"`
+	ProjectID       string            `json:"projectId"`
+	ThreadID        string            `json:"threadId"`
+	BootstrapMarker string            `json:"bootstrapMarker"`
+	Envelope        string            `json:"envelope"`
+	MessageID       string            `json:"messageId"`
+	Options         codex.TurnOptions `json:"options"`
+}
+
+type LaunchReceiptResult struct {
+	State   string             `json:"state"`
+	Receipt *codex.SendReceipt `json:"receipt,omitempty"`
+}
+
+type LaunchReceiptProof func(context.Context, LaunchReceiptRequest) (LaunchReceiptResult, error)
+
+// LaunchReceiptReader is the cold subset used to prove an exact assignment.
+type LaunchReceiptReader interface {
 	ReadProject(context.Context, string) (codex.ProjectMetadata, error)
-	ListThreads(context.Context, codex.ThreadListOptions) ([]codex.ThreadMetadata, *string, error)
-	StartThreadWithSettings(context.Context, string, map[string]string, codex.ThreadSettings) (string, error)
 	ReadThreadMetadata(context.Context, string, bool) (codex.ThreadMetadata, error)
-	BootstrapHeadlessThread(context.Context, string, string, string, string) error
 	VerifyHeadlessBootstrap(context.Context, string, string, string, string) error
-	SendWithOptions(context.Context, string, string, string, string, codex.TurnOptions) (codex.SendReceipt, error)
 	ReconcileSendWithOptions(context.Context, string, string, string, string, codex.TurnOptions) (codex.SendReceipt, bool, error)
+}
+
+type LaunchClient interface {
+	LaunchReceiptReader
+	ListThreads(context.Context, codex.ThreadListOptions) ([]codex.ThreadMetadata, *string, error)
+	CreateProject(context.Context, string, string) (codex.ProjectMetadata, error)
+	StartThreadWithSettings(context.Context, string, map[string]string, codex.ThreadSettings) (string, error)
+	BootstrapHeadlessThread(context.Context, string, string, string, string) error
+	SendWithOptions(context.Context, string, string, string, string, codex.TurnOptions) (codex.SendReceipt, error)
 }
 
 type Service struct {
 	ObserverEpoch   string
 	Store           *Store
 	Client          LaunchClient
+	LaunchSocket    string
+	StartUtility    func(context.Context, Operation, map[string]string, codex.ThreadSettings) (string, error)
+	SendUtility     func(context.Context, Operation) (codex.SendReceipt, error)
 	ResolveLead     func(context.Context, string) (Owner, error)
 	Resolve         func(string) (Owner, error)
 	LockSession     func(context.Context, string) (func(), error)

@@ -472,6 +472,12 @@ func validateTransition(old, next Operation) error {
 	return nil
 }
 
+func needsLaunchObservation(op Operation) bool {
+	return op.Pi == nil && op.Launch.TerminatedAt == nil &&
+		(op.Launch.Receipt == nil && op.Launch.State == "submitting" ||
+			op.Launch.Receipt != nil && op.Launch.Receipt.TurnID != "")
+}
+
 // WorkSelection is disposable scheduling advice, never an authority or receipt.
 // Consumers must retain their ordinary fresh locked reads before any action.
 type WorkSelection struct {
@@ -598,7 +604,7 @@ func (s *Store) Work(ctx context.Context) (WorkSelection, error) {
 					return WorkSelection{}, err
 				}
 				op = &value
-				pair.observe = value.Launch.TerminatedAt == nil && value.Launch.Receipt != nil && value.Launch.Receipt.TurnID != ""
+				pair.observe = needsLaunchObservation(value)
 				for _, event := range value.Events {
 					if event.Delivery.Status == "pending" || event.Delivery.Status == "held" || event.Delivery.Status == "submitting" {
 						pair.events = append(pair.events, EventRef{OperationID: id, EventID: event.ID})

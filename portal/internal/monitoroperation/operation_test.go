@@ -23,9 +23,14 @@ type launchFixtureClient struct {
 	thread                                                   string
 	creates, starts, bootstraps, verifies, sends, reconciles int
 	lostStart, lostBootstrap, hiddenThread, lostSend         bool
-	lostProject                                              bool
+	lostProject, hiddenReceipt, missingBootstrap, refuseSend bool
 	projectKeys                                              []string
 	accepted                                                 bool
+	metadataFault, nativeProvider                            string
+	freshUtility                                             bool
+	materializationErr                                       error
+	activations, materializationChecks                       int
+	receiptOverride                                          *codex.SendReceipt
 }
 
 func (f *launchFixtureClient) CreateProject(_ context.Context, name, key string) (codex.ProjectMetadata, error) {
@@ -60,7 +65,28 @@ func (f *launchFixtureClient) StartThreadWithSettings(_ context.Context, cwd str
 	return f.thread, nil
 }
 func (f *launchFixtureClient) ReadThreadMetadata(_ context.Context, id string, _ bool) (codex.ThreadMetadata, error) {
-	return codex.ThreadMetadata{ID: id, Cwd: f.store.workspace + "/work/monitor-test", ProjectID: &f.project}, nil
+	if f.metadataFault == "hidden" {
+		return codex.ThreadMetadata{}, errors.New("native metadata hidden")
+	}
+	provider := f.durable().Owner.Provider
+	if f.nativeProvider != "" {
+		provider = f.nativeProvider
+	}
+	metadata := codex.ThreadMetadata{ID: id, Cwd: f.store.workspace + "/work/monitor-test", ProjectID: &f.project, ModelProvider: provider, Source: "vscode"}
+	switch f.metadataFault {
+	case "project":
+		project := "other-project"
+		metadata.ProjectID = &project
+	case "missing-project":
+		metadata.ProjectID = nil
+	case "fork":
+		metadata.ForkedFromID = "other-thread"
+	}
+	return metadata, nil
+}
+func (f *launchFixtureClient) HeadlessThreadMaterialized(context.Context, string, string, string) (bool, error) {
+	f.materializationChecks++
+	return !f.freshUtility, f.materializationErr
 }
 func (f *launchFixtureClient) BootstrapHeadlessThread(context.Context, string, string, string, string) error {
 	f.bootstraps++
@@ -74,6 +100,9 @@ func (f *launchFixtureClient) BootstrapHeadlessThread(context.Context, string, s
 }
 func (f *launchFixtureClient) VerifyHeadlessBootstrap(context.Context, string, string, string, string) error {
 	f.verifies++
+	if f.missingBootstrap {
+		return errors.New("bootstrap marker unavailable")
+	}
 	return nil
 }
 func (f *launchFixtureClient) SendWithOptions(_ context.Context, thread, text, id, action string, options codex.TurnOptions) (codex.SendReceipt, error) {
@@ -81,6 +110,9 @@ func (f *launchFixtureClient) SendWithOptions(_ context.Context, thread, text, i
 	op := f.durable()
 	if op.Launch.ActivatedEpoch != op.Owner.SocketEpoch || op.Launch.State != "submitting" || op.Launch.ThreadID != thread {
 		f.t.Fatal("send preceded durable exact activation")
+	}
+	if f.refuseSend {
+		return codex.SendReceipt{}, &codex.MessageNotSentError{Err: errors.New("native refusal with private output")}
 	}
 	f.accepted = true
 	if f.lostSend {
@@ -90,7 +122,21 @@ func (f *launchFixtureClient) SendWithOptions(_ context.Context, thread, text, i
 }
 func (f *launchFixtureClient) ReconcileSendWithOptions(_ context.Context, thread, text, id, action string, options codex.TurnOptions) (codex.SendReceipt, bool, error) {
 	f.reconciles++
-	return codex.SendReceipt{ClientUserMessageID: id, TurnID: "utility-turn"}, f.accepted, nil
+	op := f.durable()
+	if thread != op.Launch.ThreadID || text != op.Launch.Envelope || id != op.Launch.MessageID ||
+		action != "monitor-launch:"+op.ID || !reflect.DeepEqual(options, op.Launch.Options) {
+		f.t.Fatal("reconciliation changed the exact assignment")
+	}
+	if f.hiddenReceipt {
+		return codex.SendReceipt{}, false, &codex.UnknownSendOutcomeError{Err: errors.New("receipt not yet visible")}
+	}
+	if f.receiptOverride != nil {
+		return *f.receiptOverride, true, nil
+	}
+	if !f.accepted {
+		return codex.SendReceipt{}, false, nil
+	}
+	return codex.SendReceipt{ClientUserMessageID: id, TurnID: "utility-turn"}, true, nil
 }
 func (f *launchFixtureClient) durable() Operation {
 	path, _ := f.store.path(f.opID)
@@ -110,14 +156,20 @@ func operationFixture(t *testing.T) (*Service, *launchFixtureClient, StartReques
 	owner := &Owner{Slug: "monitor-test", RootThreadID: "lead", Incarnation: "incarnation", OriginTurnID: "origin", Socket: store.workspace + "/native.sock", SocketEpoch: "epoch", RuntimeSchema: 1}
 	req := StartRequest{ID: strings.Repeat("1", 32), Brief: "Run only the exact check", Source: Source{Kind: "local", Argv: []string{"check", "--exact"}, Cwd: store.workspace, InputIdentity: "inputs", Revision: "revision", InvocationID: strings.Repeat("1", 32)}}
 	f := &launchFixtureClient{t: t, store: store, opID: req.ID}
-	s := &Service{Store: store, Client: f, ResolveLead: func(_ context.Context, caller string) (Owner, error) {
-		if caller != owner.RootThreadID {
-			return Owner{}, errors.New("wrong caller")
-		}
-		return *owner, nil
-	}, Resolve: func(string) (Owner, error) { return *owner, nil }, LockSession: func(context.Context, string) (func(), error) { return func() {}, nil }, Policy: func(context.Context, Owner) (UtilityPolicy, error) {
-		return UtilityPolicy{PackageRoot: store.workspace, CatalogDigest: strings.Repeat("a", 64), NativeName: "native-watcher", Model: "gpt-6-luna", Effort: "low", Instructions: "Observe only", Sandbox: "danger-full-access", ApprovalPolicy: "never", MaxConcurrent: 1}, nil
-	}, Admit: func(context.Context, Owner) error { return nil }, Activate: func(context.Context, Owner, string) error { return nil }, CheckResolution: func(context.Context, Operation) error { return nil }}
+	s := &Service{Store: store, Client: f,
+		StartUtility: func(ctx context.Context, op Operation, environment map[string]string, settings codex.ThreadSettings) (string, error) {
+			return f.StartThreadWithSettings(ctx, op.Workspace+"/work/"+op.Owner.Slug, environment, settings)
+		},
+		SendUtility: func(ctx context.Context, op Operation) (codex.SendReceipt, error) {
+			return f.SendWithOptions(ctx, op.Launch.ThreadID, op.Launch.Envelope, op.Launch.MessageID, "monitor-launch:"+op.ID, op.Launch.Options)
+		}, ResolveLead: func(_ context.Context, caller string) (Owner, error) {
+			if caller != owner.RootThreadID {
+				return Owner{}, errors.New("wrong caller")
+			}
+			return *owner, nil
+		}, Resolve: func(string) (Owner, error) { return *owner, nil }, LockSession: func(context.Context, string) (func(), error) { return func() {}, nil }, Policy: func(context.Context, Owner) (UtilityPolicy, error) {
+			return UtilityPolicy{PackageRoot: store.workspace, CatalogDigest: strings.Repeat("a", 64), NativeName: "native-watcher", Model: "gpt-6-luna", Effort: "low", Instructions: "Observe only", Sandbox: "danger-full-access", ApprovalPolicy: "never", MaxConcurrent: 1}, nil
+		}, Admit: func(context.Context, Owner) error { return nil }, Activate: func(context.Context, Owner, string) error { f.activations++; return nil }, CheckResolution: func(context.Context, Operation) error { return nil }}
 	return s, f, req, owner
 }
 
@@ -219,7 +271,7 @@ func TestOperationLaunchRecoversLostAcknowledgementsWithFrozenIdentity(t *testin
 			f.lostStart = stage == "start"
 			f.lostProject = stage == "project"
 			f.lostBootstrap = stage == "bootstrap"
-			f.lostSend = stage == "send"
+			f.lostSend, f.hiddenReceipt = stage == "send", stage == "send"
 			first, err := s.Start(context.Background(), "lead", req)
 			if stage == "start" && err != nil {
 				t.Fatal(err)
@@ -235,7 +287,7 @@ func TestOperationLaunchRecoversLostAcknowledgementsWithFrozenIdentity(t *testin
 				t.Fatal("retry resolved a new policy")
 				return UtilityPolicy{}, nil
 			}
-			f.lostStart, f.lostBootstrap, f.lostSend = false, false, false
+			f.lostStart, f.lostBootstrap, f.lostSend, f.hiddenReceipt = false, false, false, false
 			f.lostProject = false
 			op, err := s.Start(context.Background(), "lead", req)
 			if err != nil {
@@ -316,13 +368,14 @@ func TestOperationReportsAreCallerBoundAndSlotsImmutable(t *testing.T) {
 
 func TestOperationCanceledStatusReconcilesWithoutNewEffects(t *testing.T) {
 	s, f, req, _ := operationFixture(t)
-	f.lostSend = true
+	f.lostSend, f.hiddenReceipt = true, true
 	if _, err := s.Start(context.Background(), "lead", req); err == nil {
 		t.Fatal("lost send reply accepted")
 	}
 	if _, err := s.Cancel(context.Background(), "lead", req.ID); err != nil {
 		t.Fatal(err)
 	}
+	f.hiddenReceipt = false
 	op, err := s.Status(context.Background(), "lead", req.ID)
 	if err != nil {
 		t.Fatal(err)

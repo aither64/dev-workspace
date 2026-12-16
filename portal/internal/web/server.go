@@ -36,6 +36,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/codexproviders"
 	"github.com/aither64/dev-workspace/portal/internal/creationprogress"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
+	"github.com/aither64/dev-workspace/portal/internal/monitoroperation"
 	"github.com/aither64/dev-workspace/portal/internal/piproviders"
 	"github.com/aither64/dev-workspace/portal/internal/processgroup"
 	"github.com/aither64/dev-workspace/portal/internal/repository"
@@ -110,6 +111,8 @@ type Config struct {
 	Codex                  codexController
 	VerifyThread           func(context.Context, string, string) error
 	ReadThread             func(context.Context, string) (codex.Transcript, error)
+	// MonitorLaunchProof joins one isolated receipt lookup within the item budget.
+	MonitorLaunchProof monitoroperation.LaunchReceiptProof
 	// SessionNamer injects the isolated naming boundary in tests. Normal server
 	// construction uses the owned naming socket/catalog and resolves the accepted
 	// provider selection. Missing inputs leave naming unavailable.

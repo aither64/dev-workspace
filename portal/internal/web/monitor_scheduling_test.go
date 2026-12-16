@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aither64/codex-web/codex"
 	"github.com/aither64/dev-workspace/portal/internal/communication"
 	"github.com/aither64/dev-workspace/portal/internal/monitoroperation"
 )
@@ -117,6 +118,10 @@ func TestSchedulingWorkerSettledHistory(t *testing.T) {
 	}{{"small", 16, 8, 16}, {"large", 300, 100, 500}} {
 		t.Run(n.name, func(t *testing.T) {
 			f := newSchedulingFixture(t, n.operations, n.observers, n.messages)
+			f.delivery.LaunchProof = func(context.Context, monitoroperation.LaunchReceiptRequest) (monitoroperation.LaunchReceiptResult, error) {
+				t.Fatal("settled history started a proof process")
+				return monitoroperation.LaunchReceiptResult{}, nil
+			}
 			if err := f.pass(); err != nil {
 				t.Fatal(err)
 			}
@@ -147,6 +152,118 @@ func BenchmarkSchedulingWorkerPass(b *testing.B) {
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				_ = f.pass()
+			}
+		})
+	}
+}
+
+func TestMonitorWorkerRecoversLateLaunchReceiptBeforeStatus(t *testing.T) {
+	for _, canceled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("canceled=%t", canceled), func(t *testing.T) {
+			ctx := context.Background()
+			f := newSchedulingFixture(t, 12, 0, 0)
+			owner, err := f.delivery.Resolve("monitor-test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			client := &monitorWorkerLaunchClient{projects: map[string]string{}, threads: map[string]codex.ThreadMetadata{}, loseReply: true}
+			launch := &monitoroperation.Service{Store: f.delivery.Store, Client: client,
+				ResolveLead: func(context.Context, string) (monitoroperation.Owner, error) { return owner, nil },
+				Resolve:     f.delivery.Resolve, LockSession: f.delivery.LockSession, Admit: f.ci.Admit,
+				Policy: func(context.Context, monitoroperation.Owner) (monitoroperation.UtilityPolicy, error) {
+					return monitoroperation.UtilityPolicy{PackageRoot: f.server.config.Workspace, CatalogDigest: strings.Repeat("a", 64),
+						NativeName: "watcher", Model: "gpt-6-luna", Effort: "low", Instructions: "Observe only", Sandbox: "read-only", ApprovalPolicy: "never", MaxConcurrent: 1}, nil
+				},
+				Activate: func(context.Context, monitoroperation.Owner, string) error { return nil },
+			}
+			id := strings.Repeat("d", 32)
+			req := monitoroperation.StartRequest{ID: id, Brief: "Observe lost response fixture", Source: monitoroperation.Source{
+				Kind: "local", Argv: []string{"fixture"}, Cwd: f.server.config.Workspace, InputIdentity: "fixture", Revision: "fixture", InvocationID: id}}
+			_, startErr := launch.StartManaged(ctx, owner.LeadTarget(), req)
+			if startErr == nil {
+				t.Fatal("expected uncertain first acknowledgement")
+			}
+			fallback, err := launch.Lookup(ctx, owner, owner.LeadTarget(), monitoroperation.LookupRequest{ID: id, FailedStart: &req, Cause: startErr})
+			if err != nil {
+				t.Fatal(err)
+			}
+			start := fallback.(monitoroperation.NativeStatus)
+			if start.ID != id || start.Phase != "launching" || start.Launch.Receipt != nil || start.Launch.Detail == "" {
+				t.Fatalf("fallback lost the saved launch intent: %+v", start.Submission)
+			}
+			if canceled {
+				cancelled, err := launch.Cancel(ctx, owner.LeadTarget(), id)
+				if err != nil || cancelled.CanceledAt == nil || cancelled.Launch.Receipt != nil {
+					t.Fatalf("revocation was not saved before reconciliation: %v", err)
+				}
+			}
+			reopened, err := monitoroperation.NewStore(f.server.config.UserStateRoot, f.server.config.Workspace)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.delivery.Store, launch.Store = reopened, reopened
+			f.delivery.LaunchSocket = owner.Socket
+			f.delivery.LaunchProof = func(ctx context.Context, request monitoroperation.LaunchReceiptRequest) (monitoroperation.LaunchReceiptResult, error) {
+				return monitoroperation.LookupLaunchReceipt(ctx, client, request)
+			}
+			path := filepath.Join(f.server.config.UserStateRoot, "monitor-operations", schedulingDigestRaw(f.server.config.Workspace), id+".json")
+			before, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := f.pass(); err == nil {
+				t.Fatal("worker reported a receipt while it was withheld")
+			}
+			after, err := os.Stat(path)
+			if err != nil || !os.SameFile(before, after) {
+				t.Fatalf("unresolved worker pass rewrote the operation: %v", err)
+			}
+			for _, late := range []bool{false, true} {
+				visit, cancelVisit := context.WithCancel(ctx)
+				f.delivery.LaunchProof = func(context.Context, monitoroperation.LaunchReceiptRequest) (monitoroperation.LaunchReceiptResult, error) {
+					if late {
+						cancelVisit()
+						return monitoroperation.LaunchReceiptResult{State: "unwritten"}, nil
+					}
+					// A zero value cannot qualify as an unwritten receipt.
+					return monitoroperation.LaunchReceiptResult{}, nil
+				}
+				a, b := 0, 0
+				err := f.server.runMonitorOperations(visit, f.delivery, &a, &b, time.Second, time.Second)
+				cancelVisit()
+				after, statErr := os.Stat(path)
+				if err == nil || statErr != nil || !os.SameFile(before, after) {
+					t.Fatalf("late or empty result changed durable uncertainty: %v %v", err, statErr)
+				}
+			}
+			f.delivery.LaunchProof = func(ctx context.Context, request monitoroperation.LaunchReceiptRequest) (monitoroperation.LaunchReceiptResult, error) {
+				return monitoroperation.LookupLaunchReceipt(ctx, client, request)
+			}
+			client.exposeReceipt = true
+			reconciles := client.reconciles
+			if err := f.pass(); err != nil {
+				t.Fatal(err)
+			}
+			inventory, err := launch.Lookup(ctx, owner, owner.LeadTarget(), monitoroperation.LookupRequest{})
+			want := "launched"
+			if canceled {
+				want = "cancelled_before_launch"
+			}
+			if err != nil || inventory.(monitoroperation.LookupResult).Operations[id].Phase != want {
+				t.Fatalf("ordinary worker pass did not publish %s: %v", want, err)
+			}
+			saved, err := reopened.Get(ctx, id)
+			if err != nil || saved.Launch.Receipt == nil || saved.Launch.Receipt.TurnID != client.receipt.TurnID || saved.Launch.Receipt.ClientUserMessageID != client.receipt.ClientUserMessageID || saved.Launch.Detail != "" ||
+				len(client.projects) != 1 || len(client.threads) != 1 || client.bootstraps != 1 || client.verifies != 0 ||
+				client.sends != 1 || client.reconciles != reconciles+1 {
+				t.Fatalf("worker changed original launch effects or proof: %v", err)
+			}
+			observer := f.delivery.Observer.(*monitorWorkerObserver)
+			if len(observer.observed) != 1 {
+				t.Fatalf("the accepted exact turn did not rejoin observation: %v", observer.observed)
+			}
+			if err := f.pass(); err != nil || client.reconciles != reconciles+1 {
+				t.Fatalf("settled receipt was reread: %v", err)
 			}
 		})
 	}

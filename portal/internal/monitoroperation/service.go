@@ -311,7 +311,7 @@ func (s *Service) ResolveEffects(ctx context.Context, caller string, req Resolut
 		return Operation{}, errors.New("monitor operation already has a different immutable resolution")
 	}
 	if err := s.reconcileLaunch(ctx, tx); err != nil {
-		return *op, err
+		return tx.before, err
 	}
 	if s.CheckResolution == nil {
 		return Operation{}, errors.New("monitor resolution requires native quiescence proof")
@@ -395,16 +395,19 @@ func (s *Service) Start(ctx context.Context, caller string, req StartRequest) (O
 			return Operation{}, err
 		}
 	}
-	if err := s.Admit(ctx, owner); err != nil {
-		return Operation{}, err
-	}
 	tx, err := s.Store.Lock(ctx, op.ID)
 	if err != nil {
 		return Operation{}, err
 	}
 	defer tx.Close()
+	if tx.Operation.CanceledAt == nil && tx.Operation.Disposition == "" && tx.Operation.Launch.Receipt == nil {
+		if err := s.Admit(ctx, owner); err != nil {
+			err = launchFailure(tx, "Review handoff authority before retrying the original ID.", err)
+			return tx.before, err
+		}
+	}
 	if err = s.launch(ctx, tx, current); err != nil {
-		return *tx.Operation, err
+		return tx.before, err
 	}
 	return *tx.Operation, nil
 }
@@ -483,14 +486,14 @@ func (s *Service) Status(ctx context.Context, caller, id string) (Operation, err
 		return Operation{}, errors.New("monitor status owner changed")
 	}
 	if tx.Operation.CanceledAt != nil || tx.Operation.Launch.CreateAttempted && tx.Operation.Launch.Receipt == nil {
-		if err := s.reconcileLaunch(ctx, tx); err != nil {
-			tx.Operation.Launch.Detail = "Original launch evidence remains uncertain; no new native work was attempted"
-			if saveErr := tx.Save(); saveErr != nil {
-				return Operation{}, saveErr
-			}
+		if err := s.reconcileLaunch(ctx, tx); err != nil && tx.before.Launch.Detail == "" {
+			*tx.Operation = cloneOperation(tx.before)
+			tx.Operation.Launch.Detail = "The original launch evidence remains uncertain."
+			// Status can still return the saved record if a diagnostic write fails.
+			_ = tx.Save()
 		}
 	}
-	return *tx.Operation, nil
+	return tx.before, nil
 }
 
 func (s *Service) Cancel(ctx context.Context, caller, id string) (Operation, error) {
@@ -582,7 +585,7 @@ func (s *Store) inventoryOperations(ops []Operation, slug, root string) (Invento
 			threads[op.Launch.ThreadID], projects[op.Launch.ProjectID] = true, true
 			view.Threads = append(view.Threads, OwnedThread{OperationID: op.ID, ProjectID: op.Launch.ProjectID, ThreadID: op.Launch.ThreadID, Cwd: filepath.Join(s.workspace, "work", slug), Settings: utilitySettings(op), Disposition: op.Disposition})
 		}
-		if op.Disposition == "archiving" || op.Launch.CreateAttempted && op.Launch.ThreadID == "" || op.Launch.BootstrapAttempted && op.Launch.Receipt == nil && op.Launch.State != "canceled-unsent" && op.Launch.State != "unsubmitted" && !canceledPreparation(op) {
+		if op.Disposition == "archiving" || op.Launch.CreateAttempted && (op.Launch.ThreadID == "" || op.Launch.State == "creating") || op.Launch.BootstrapAttempted && op.Launch.Receipt == nil && op.Launch.State != "canceled-unsent" && op.Launch.State != "unsubmitted" && !canceledPreparation(op) {
 			view.Unresolved = append(view.Unresolved, op.ID)
 		}
 		if op.Launch.TerminatedAt == nil {

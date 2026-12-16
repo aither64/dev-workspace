@@ -87,18 +87,31 @@ func (s *Service) launch(ctx context.Context, tx *Transaction, current Owner) er
 	if op.Launch.Receipt != nil {
 		return nil
 	}
-	if !SameLeadOwner(op.Owner, current) || current.SocketEpoch != op.Owner.SocketEpoch {
-		return errors.New("monitor launch is held after owner or native epoch change")
+	if op.Owner.RuntimeSchema >= 3 && (s.StartUtility == nil || s.SendUtility == nil) {
+		return launchFailure(tx, "Native utility access for this operation is unavailable", errors.New("monitor native utility adapter is unavailable"))
+	}
+	if !SameLeadOwner(op.Owner, current) || current.SocketEpoch != op.Owner.SocketEpoch ||
+		op.Owner.RuntimeSchema >= 3 && (current.Provider != op.Owner.Provider || current.RuntimeSchema != op.Owner.RuntimeSchema) {
+		return launchFailure(tx, "The owner, provider or native epoch changed", errors.New("monitor launch authority changed"))
+	}
+	// Recover an older send before granting execution or sending again.
+	if op.Launch.State == "submitting" {
+		if err := s.reconcileLaunch(ctx, tx); err != nil {
+			return launchFailure(tx, "Assignment is unconfirmed. Check the original message receipt before retrying.", err)
+		}
+		if op.Launch.Receipt != nil {
+			return nil
+		}
 	}
 	cwd := filepath.Join(s.Store.workspace, "work", op.Owner.Slug)
 	projectName := "monitor " + op.ID
 	if op.Launch.ProjectID == "" {
 		project, err := s.Client.CreateProject(ctx, projectName, derivedID(op.ID, "project"))
 		if err != nil {
-			return fmt.Errorf("register monitor project: %w", err)
+			return launchFailure(tx, "Project creation is unconfirmed. Recover it with the original request.", err)
 		}
 		if !validID(project.ID) || project.Name != projectName {
-			return errors.New("monitor project returned another identity")
+			return launchFailure(tx, "Project creation returned a conflicting identity", errors.New("monitor project returned another identity"))
 		}
 		op.Launch.ProjectID = project.ID
 		if err := tx.Save(); err != nil {
@@ -106,11 +119,8 @@ func (s *Service) launch(ctx context.Context, tx *Transaction, current Owner) er
 		}
 	}
 	project, err := s.Client.ReadProject(ctx, op.Launch.ProjectID)
-	if err != nil {
-		return err
-	}
-	if project.ID != op.Launch.ProjectID || project.Name != projectName {
-		return errors.New("monitor project identity changed")
+	if err != nil || project.ID != op.Launch.ProjectID || project.Name != projectName {
+		return launchFailure(tx, "Project identity is unconfirmed. Verify the original project before retrying.", errors.Join(err, errors.New("monitor project identity changed")))
 	}
 	if op.Launch.ThreadID == "" {
 		if !op.Launch.CreateAttempted {
@@ -120,28 +130,33 @@ func (s *Service) launch(ctx context.Context, tx *Transaction, current Owner) er
 				return err
 			}
 			environment := map[string]string{"DEV_SESSION_SLUG": op.Owner.Slug, "DEV_SESSION_WORKSPACE": s.Store.workspace, "DEV_SESSION_WORK_DIR": cwd}
-			thread, startErr := s.Client.StartThreadWithSettings(ctx, cwd, environment, utilitySettings(*op))
+			var thread string
+			var startErr error
+			if op.Owner.RuntimeSchema >= 3 {
+				thread, startErr = s.StartUtility(ctx, *op, environment, utilitySettings(*op))
+			} else {
+				thread, startErr = s.Client.StartThreadWithSettings(ctx, cwd, environment, utilitySettings(*op))
+			}
 			if startErr == nil && thread != "" {
 				op.Launch.ThreadID = thread
 			}
 		}
 		if op.Launch.ThreadID == "" {
-			thread, err := s.findUtility(ctx, *op, cwd)
+			thread, err := findUtility(ctx, s.Client, *op, cwd)
 			if err != nil {
-				return fmt.Errorf("monitor thread creation remains uncertain: %w", err)
+				return launchFailure(tx, "Utility creation is unconfirmed. Recovery requires the original thread.", err)
 			}
 			op.Launch.ThreadID = thread
 		}
-		metadata, err := s.Client.ReadThreadMetadata(ctx, op.Launch.ThreadID, false)
-		// Native may omit project metadata before the fresh rollout exists.
-		// Bootstrap verifies the exact project after materializing its marker.
-		if err != nil || metadata.ID != op.Launch.ThreadID || metadata.Cwd != cwd || metadata.ProjectID != nil && *metadata.ProjectID != op.Launch.ProjectID || metadata.ForkedFromID != "" {
-			return errors.New("monitor utility identity cannot be verified")
-		}
-		op.Launch.BootstrapMarker = fmt.Sprintf("Internal monitor operation initialization %s for exact utility %s. Bootstrap bookkeeping only. The following verification assignment defines the work to execute.", op.ID, op.Launch.ThreadID)
+		op.Launch.BootstrapMarker = bootstrapMarker(*op)
 		if err := tx.Save(); err != nil {
 			return err
 		}
+	}
+	metadata, err := s.Client.ReadThreadMetadata(ctx, op.Launch.ThreadID, false)
+	// Native may omit project metadata before the fresh rollout exists.
+	if err != nil || !matchesLaunchThread(*op, metadata, cwd) || metadata.ProjectID != nil && *metadata.ProjectID != op.Launch.ProjectID {
+		return launchFailure(tx, "Utility identity is unconfirmed. Recovery requires the original thread.", errors.Join(err, errors.New("monitor native utility identity changed")))
 	}
 	if !op.Launch.BootstrapAttempted {
 		op.Launch.BootstrapAttempted = true
@@ -150,37 +165,76 @@ func (s *Service) launch(ctx context.Context, tx *Transaction, current Owner) er
 			return err
 		}
 		if err := s.Client.BootstrapHeadlessThread(ctx, op.Launch.ThreadID, cwd, op.Launch.ProjectID, op.Launch.BootstrapMarker); err != nil {
-			return err
+			return launchFailure(tx, "Bootstrap is unconfirmed. Verify the original marker before retrying.", err)
 		}
 	} else if err := s.Client.VerifyHeadlessBootstrap(ctx, op.Launch.ThreadID, cwd, op.Launch.ProjectID, op.Launch.BootstrapMarker); err != nil {
-		return err
+		return launchFailure(tx, "Bootstrap is unconfirmed. Verify the original marker before retrying.", err)
 	}
-	// The exact binding and bootstrap are durable before permission or input.
 	if err := s.Activate(ctx, op.Owner, op.Launch.ThreadID); err != nil {
-		return err
+		return errors.Join(err, markLaunchUnsubmitted(tx, "unsubmitted", "Utility activation was refused. Restore authority to retry the original ID, or cancel it."))
 	}
 	op.Launch.ActivatedEpoch = op.Owner.SocketEpoch
-	op.Launch.State = "submitting"
+	op.Launch.State, op.Launch.Detail = "submitting", ""
 	if err := tx.Save(); err != nil {
 		return err
 	}
-	action := "monitor-launch:" + op.ID
-	receipt, found, err := s.Client.ReconcileSendWithOptions(ctx, op.Launch.ThreadID, op.Launch.Envelope, op.Launch.MessageID, action, op.Launch.Options)
-	if err != nil {
-		return err
+	var receipt codex.SendReceipt
+	if op.Owner.RuntimeSchema >= 3 {
+		receipt, err = s.SendUtility(ctx, *op)
+	} else {
+		receipt, err = s.Client.SendWithOptions(ctx, op.Launch.ThreadID, op.Launch.Envelope, op.Launch.MessageID, "monitor-launch:"+op.ID, op.Launch.Options)
 	}
-	if !found {
-		receipt, err = s.Client.SendWithOptions(ctx, op.Launch.ThreadID, op.Launch.Envelope, op.Launch.MessageID, action, op.Launch.Options)
-		if err != nil {
-			return err
+	if err == nil {
+		if err := saveLaunchReceipt(tx, receipt); err != nil {
+			return launchFailure(tx, "Assignment acknowledgement is unconfirmed. Check the original message receipt.", err)
 		}
+		return nil
 	}
-	if receipt.ClientUserMessageID != op.Launch.MessageID || receipt.TurnID == "" || receipt.QueuedSubmissionID != "" || receipt.Steered {
-		return errors.New("monitor launch has no exact new-turn acceptance receipt")
+	// Keep the durable intent on unknown outcomes. The SDK's keyed ledger is
+	// the only negative submission proof; an idle thread is insufficient.
+	var unwritten *codex.MessageNotSentError
+	if errors.As(err, &unwritten) {
+		return errors.Join(err, markLaunchUnsubmitted(tx, "unsubmitted", "Assignment was refused before submission. Review utility authority to retry the original ID, or cancel it."))
+	}
+	if proofErr := s.reconcileLaunch(ctx, tx); proofErr != nil {
+		return launchFailure(tx, "Assignment is unconfirmed. Check the original message receipt before retrying.", errors.Join(err, proofErr))
+	}
+	if op.Launch.Receipt != nil {
+		return nil
+	}
+	return err
+}
+
+func launchFailure(tx *Transaction, detail string, cause error) error {
+	// Failed writes do not authorize a retry from speculative state.
+	*tx.Operation = cloneOperation(tx.before)
+	if tx.Operation.Launch.Detail == detail {
+		return cause
+	}
+	tx.Operation.Launch.Detail = detail
+	return errors.Join(cause, tx.Save())
+}
+
+func bootstrapMarker(op Operation) string {
+	return utilityBootstrapMarker(op.ID, op.Launch.ThreadID)
+}
+
+func utilityBootstrapMarker(operationID, thread string) string {
+	return fmt.Sprintf("Internal monitor operation initialization %s for exact utility %s. Bootstrap bookkeeping only. The following verification assignment defines the work to execute.", operationID, thread)
+}
+
+func matchesLaunchThread(op Operation, metadata codex.ThreadMetadata, cwd string) bool {
+	return matchesUtilityIdentity(metadata, op.Launch.ThreadID, cwd) &&
+		(op.Owner.RuntimeSchema < 3 || metadata.ModelProvider == op.Owner.Provider)
+}
+
+func saveLaunchReceipt(tx *Transaction, receipt codex.SendReceipt) error {
+	op := tx.Operation
+	if receipt.ClientUserMessageID != op.Launch.MessageID || receipt.TurnID == "" || receipt.Steered || receipt.QueuedSubmissionID != "" {
+		return errors.New("monitor launch receipt is not an exact started turn")
 	}
 	op.Launch.Receipt = &receipt
-	op.Launch.State = "running"
-	op.Launch.Detail = ""
+	op.Launch.State, op.Launch.Detail = "running", ""
 	return tx.Save()
 }
 
@@ -188,20 +242,23 @@ func (s *Service) launch(ctx context.Context, tx *Transaction, current Owner) er
 // project/thread, injects bootstrap history, loads a thread or submits input.
 func (s *Service) reconcileLaunch(ctx context.Context, tx *Transaction) error {
 	op := tx.Operation
+	if op.Launch.Receipt != nil || op.Launch.TerminatedAt != nil {
+		return nil
+	}
+	if s.LaunchSocket != "" && s.LaunchSocket != op.Owner.Socket && op.Launch.CreateAttempted &&
+		op.Launch.State != "unsubmitted" && op.Launch.State != "canceled-unsent" {
+		return errors.New("monitor launch receipt namespace changed")
+	}
+	client := s.Client
 	unsentState := "unsubmitted"
 	if op.CanceledAt != nil || op.Disposition != "" {
 		unsentState = "canceled-unsent"
 	}
-	if op.Launch.Receipt != nil {
-		return nil
-	}
-	if s.Client == nil {
-		return errors.New("monitor launch reconciliation client is unavailable")
+	if op.Launch.State == "submitting" {
+		return reconcileLaunchAssignment(ctx, tx, client, true)
 	}
 	if !op.Launch.CreateAttempted {
-		// The durable start marker precedes every thread/start. No utility or
-		// command can have begun when that marker is absent.
-		if op.CanceledAt != nil && op.Launch.TerminatedAt == nil {
+		if op.CanceledAt != nil {
 			now := s.now()
 			op.Launch.TerminatedAt = &now
 			op.Launch.Termination = "not_started"
@@ -210,60 +267,115 @@ func (s *Service) reconcileLaunch(ctx context.Context, tx *Transaction) error {
 		}
 		return nil
 	}
-	cwd := filepath.Join(s.Store.workspace, "work", op.Owner.Slug)
-	if op.Launch.ThreadID == "" {
-		thread, err := s.findUtility(ctx, *op, cwd)
+	if op.Launch.State == "canceled-unsent" || op.Launch.State == "unsubmitted" {
+		if op.Launch.ThreadID == "" {
+			return errors.New("unsubmitted monitor preparation has no accounted utility")
+		}
+		return markLaunchUnsubmitted(tx, unsentState, "")
+	}
+	if client == nil {
+		return errors.New("monitor launch reconciliation client is unavailable")
+	}
+	project, err := client.ReadProject(ctx, op.Launch.ProjectID)
+	if err != nil || project.ID != op.Launch.ProjectID || project.Name != "monitor "+op.ID {
+		return errors.Join(err, errors.New("monitor launch project identity is unconfirmed"))
+	}
+	cwd := filepath.Join(tx.store.workspace, "work", op.Owner.Slug)
+	retainedThread := op.Launch.ThreadID != ""
+	if !retainedThread {
+		thread, err := findUtility(ctx, client, *op, cwd)
 		if err != nil {
 			return err
 		}
 		op.Launch.ThreadID = thread
-		op.Launch.BootstrapMarker = fmt.Sprintf("Internal monitor operation initialization %s for exact utility %s. Bootstrap bookkeeping only. The following verification assignment defines the work to execute.", op.ID, thread)
+		op.Launch.BootstrapMarker = bootstrapMarker(*op)
 		if err := tx.Save(); err != nil {
 			return err
 		}
 	}
-	if !op.Launch.BootstrapAttempted {
-		op.Launch.State = unsentState
-		op.Launch.Detail = ""
-		return tx.Save()
-	}
-	if err := s.Client.VerifyHeadlessBootstrap(ctx, op.Launch.ThreadID, cwd, op.Launch.ProjectID, op.Launch.BootstrapMarker); err != nil {
-		return err
-	}
-	if op.Launch.State != "submitting" && op.Launch.State != "canceled-unsent" && op.Launch.State != "unsubmitted" {
-		op.Launch.State = unsentState
-		op.Launch.Detail = ""
-		return tx.Save()
-	}
-	receipt, found, err := s.Client.ReconcileSendWithOptions(ctx, op.Launch.ThreadID, op.Launch.Envelope, op.Launch.MessageID, "monitor-launch:"+op.ID, op.Launch.Options)
+	metadata, err := client.ReadThreadMetadata(ctx, op.Launch.ThreadID, true)
 	if err != nil {
-		return err
+		return errors.Join(err, errors.New("monitor creation thread identity is unconfirmed"))
 	}
-	if !found {
-		op.Launch.State = unsentState
-		op.Launch.Detail = ""
-		return tx.Save()
+	strictIdentity := matchesLaunchThread(*op, metadata, cwd)
+	if !strictIdentity {
+		// The predecessor could bootstrap this utility under the session
+		// provider. Verify it only to dispose of a revoked preparation that
+		// never reached the durable submission boundary.
+		if tx.before.CanceledAt == nil || op.Pi != nil || op.Owner.RuntimeSchema != 4 ||
+			op.Launch.State != "bootstrapping" || !retainedThread || !op.Launch.BootstrapAttempted ||
+			op.Launch.ActivatedEpoch != "" || op.Launch.Termination != "" || op.Resolution != nil || len(op.Events) != 0 ||
+			op.Launch.ThreadID == op.Owner.RootThreadID || op.Launch.ThreadID == op.Owner.LeadTarget() ||
+			op.Owner.Provider == "" || metadata.ModelProvider == "" ||
+			!matchesUtilityIdentity(metadata, op.Launch.ThreadID, cwd) {
+			return errors.New("monitor creation thread identity is unconfirmed")
+		}
 	}
-	if receipt.ClientUserMessageID != op.Launch.MessageID || receipt.TurnID == "" || receipt.Steered || receipt.QueuedSubmissionID != "" {
-		return errors.New("monitor launch receipt is not an exact started turn")
+	if metadata.ProjectID == nil {
+		fresh, ok := client.(interface {
+			HeadlessThreadMaterialized(context.Context, string, string, string) (bool, error)
+		})
+		if op.Launch.BootstrapAttempted || !ok {
+			return errors.New("monitor creation project membership is unconfirmed")
+		}
+		materialized, err := fresh.HeadlessThreadMaterialized(ctx, op.Launch.ThreadID, cwd, op.Launch.ProjectID)
+		if err != nil || materialized {
+			return errors.Join(err, errors.New("monitor utility is not proven fresh and unmaterialized"))
+		}
+	} else if *metadata.ProjectID != op.Launch.ProjectID {
+		return errors.New("monitor creation project identity changed")
 	}
-	op.Launch.Receipt = &receipt
-	op.Launch.State = "running"
-	op.Launch.Detail = ""
+	if !strictIdentity {
+		state, err := tx.store.sourceState(*op)
+		if err != nil || op.Source.Kind == "local" && state != "not_launched" {
+			return errors.Join(err, errors.New("revoked monitor bootstrap has unresolved source effects"))
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if op.Launch.BootstrapAttempted {
+		if op.Launch.BootstrapMarker != bootstrapMarker(*op) {
+			return errors.New("monitor bootstrap marker identity changed")
+		}
+		if err := client.VerifyHeadlessBootstrap(ctx, op.Launch.ThreadID, cwd, op.Launch.ProjectID, op.Launch.BootstrapMarker); err != nil {
+			return err
+		}
+	}
+	if !strictIdentity {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	return markLaunchUnsubmitted(tx, unsentState, "")
+}
+
+func markLaunchUnsubmitted(tx *Transaction, state, detail string) error {
+	launch := &tx.Operation.Launch
+	if launch.State == state && (detail == "" || launch.Detail == detail) {
+		return nil
+	}
+	if detail == "" {
+		detail = "Assignment was not submitted. The owner can retry the same preparation or cancel it."
+		if state == "canceled-unsent" {
+			detail = "Owner canceled the unsubmitted assignment"
+		}
+	}
+	launch.State, launch.Detail = state, detail
 	return tx.Save()
 }
 
-func (s *Service) findUtility(ctx context.Context, op Operation, cwd string) (string, error) {
+func findUtility(ctx context.Context, client LaunchClient, op Operation, cwd string) (string, error) {
 	var found string
 	cursor := ""
 	seen := map[string]bool{}
 	for {
-		threads, next, err := s.Client.ListThreads(ctx, codex.ThreadListOptions{Cwd: cwd, ProjectID: op.Launch.ProjectID, ModelProviders: []string{}, Cursor: cursor, Limit: 100})
+		threads, next, err := client.ListThreads(ctx, codex.ThreadListOptions{Cwd: cwd, ProjectID: op.Launch.ProjectID, ModelProviders: []string{}, Cursor: cursor, Limit: 100})
 		if err != nil {
 			return "", err
 		}
 		for _, thread := range threads {
-			if thread.Cwd != cwd || thread.ProjectID == nil || *thread.ProjectID != op.Launch.ProjectID || thread.ForkedFromID != "" || thread.ID == "" {
+			if thread.Cwd != cwd || thread.ProjectID == nil || *thread.ProjectID != op.Launch.ProjectID || thread.ForkedFromID != "" || thread.ID == "" || op.Owner.RuntimeSchema >= 3 && thread.ModelProvider != op.Owner.Provider {
 				return "", errors.New("monitor project contains a different thread identity")
 			}
 			if found != "" && found != thread.ID {

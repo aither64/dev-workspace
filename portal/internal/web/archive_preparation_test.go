@@ -968,6 +968,12 @@ func archiveNativeMonitorFixture(t *testing.T, s *Server, op lifecycleOperation,
 	service := ciServiceFixture(t, s, owner)
 	native := &monitorWorkerLaunchClient{projects: map[string]string{}, threads: map[string]codex.ThreadMetadata{}}
 	service.Client = native
+	service.StartUtility = func(ctx context.Context, op monitoroperation.Operation, environment map[string]string, settings codex.ThreadSettings) (string, error) {
+		return native.StartThreadWithSettings(ctx, filepath.Join(op.Workspace, "work", op.Owner.Slug), environment, settings)
+	}
+	service.SendUtility = func(ctx context.Context, op monitoroperation.Operation) (codex.SendReceipt, error) {
+		return native.SendWithOptions(ctx, op.Launch.ThreadID, op.Launch.Envelope, op.Launch.MessageID, "monitor-launch:"+op.ID, op.Launch.Options)
+	}
 	service.Policy = func(context.Context, monitoroperation.Owner) (monitoroperation.UtilityPolicy, error) {
 		return monitoroperation.UtilityPolicy{PackageRoot: s.config.Workspace, CatalogDigest: strings.Repeat("a", 64), NativeName: "watcher", Model: "gpt-6-luna", Effort: "low", Instructions: "Observe only", Sandbox: "danger-full-access", ApprovalPolicy: "never", MaxConcurrent: 1}, nil
 	}
