@@ -2489,6 +2489,12 @@ replacement Team must be published before the portal can open its current
 writers. See [Attaching and syncing](dev-sessions.md#attaching-and-syncing) for
 terminal access to the same conversation.
 
+A snajpagent worker can join an IRC room even when the portal cannot show
+its history. Protected IRC history requires a worker configured with the
+gateway alone. If the saved configuration includes a subscription, even
+as a fallback or an unused profile, protected history stays unavailable.
+Granting IRC access or reviving the session preserves that configuration.
+
 ## Team activity statistics
 
 The Team tab shows activity separately from roster state for the lead and every
