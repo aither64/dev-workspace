@@ -18,6 +18,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/stop"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 )
 
 const snajpagentQueueFrontierHeader = "X-Workspace-Queue-Frontier"
@@ -335,7 +336,7 @@ func (op *snajpagentWebDirect) issueComposer(ctx context.Context, input snajpage
 	if err != nil || prior.Status != sessionview.Unknown || action(ctx) != nil {
 		return held, sessionlaunch.ErrHeld
 	}
-	if err := recheckSnajpagentComposerEnrollment(ctx, srv.config.SnajpagentNew, state, selection, input.action, action); err != nil {
+	if err := recheckSnajpagentComposerEnrollment(ctx, srv.config.SnajpagentNew, state, selection, input.action, action, lead.Spec.Worker); err != nil {
 		if action(ctx) == nil {
 			return backend.SendResult{Outcome: backend.NotSubmitted}, nil
 		}
@@ -355,7 +356,7 @@ func (op *snajpagentWebDirect) issueComposer(ctx context.Context, input snajpage
 	if err := action(ctx); err != nil {
 		return held, err
 	}
-	if err := recheckSnajpagentComposerEnrollment(ctx, srv.config.SnajpagentNew, state, selection, input.action, action); err != nil {
+	if err := recheckSnajpagentComposerEnrollment(ctx, srv.config.SnajpagentNew, state, selection, input.action, action, lead.Spec.Worker); err != nil {
 		return held, err
 	}
 	got, err := exchange.dispatch(ctx, controller)
@@ -376,15 +377,18 @@ func (op *snajpagentWebDirect) issueComposer(ctx context.Context, input snajpage
 	return retainSnajpagentComposer(ctx, delivery, &issued, got, read)
 }
 
-func snajpagentComposerDependsOnEnrollment(installed *SnajpagentNewServices, selection snajpagentFrontierSelection) bool {
+func snajpagentComposerDependsOnEnrollment(installed *SnajpagentNewServices, selection snajpagentFrontierSelection, worker supervisor.WorkerRequest) bool {
+	if worker.HostContextSHA256 != "" {
+		return worker.NativeTeamFallback
+	}
 	return selection.Provider == string(providerconfig.Subscription) ||
 		installed.SelectionMenu != nil && installed.SelectionMenu.Fallback != nil
 }
 
 func recheckSnajpagentComposerEnrollment(ctx context.Context, installed *SnajpagentNewServices, state sessionview.State,
-	selection snajpagentFrontierSelection, action inputdelivery.ComposerAction, check func(context.Context) error,
+	selection snajpagentFrontierSelection, action inputdelivery.ComposerAction, check func(context.Context) error, worker supervisor.WorkerRequest,
 ) error {
-	if action == inputdelivery.ComposerWithdraw || !snajpagentComposerDependsOnEnrollment(installed, selection) {
+	if action == inputdelivery.ComposerWithdraw || !snajpagentComposerDependsOnEnrollment(installed, selection, worker) {
 		return ctx.Err()
 	}
 	enrollment, err := snajpagentWriterEnrollment(ctx, installed, state, check)
@@ -444,8 +448,9 @@ func (op *snajpagentObservation) composerOffers(ctx context.Context, client *ses
 	}
 	selection, err := s.snajpagentComposerSelection(ctx, op.lead, state)
 	installed := s.config.SnajpagentNew
-	if err != nil || snajpagentComposerDependsOnEnrollment(installed, selection) &&
-		(installed.CheckSubscriptionEnrollment == nil || state.AuthDirectory.Inode == 0) ||
+	if err != nil || s.checkSnajpagentFullFallback(ctx, op.lead) != nil ||
+		snajpagentComposerDependsOnEnrollment(installed, selection, op.lead.custody.Spec.Worker) &&
+			(installed.CheckSubscriptionEnrollment == nil || state.AuthDirectory.Inode == 0) ||
 		services.admitSend(ctx, scope, op.lead.custody, selection) != nil {
 		return "", ""
 	}
@@ -464,7 +469,7 @@ func (s *Server) snajpagentComposerSelection(ctx context.Context, lead *snajpage
 	state sessionview.State,
 ) (snajpagentFrontierSelection, error) {
 	selection := lead.selection
-	if s.snajpagentHistory.services.protected.selectionMenu != nil {
+	if lead.receipt.Request.Team == nil && s.snajpagentHistory.services.protected.selectionMenu != nil {
 		if err := s.bindSnajpagentSelectionLaunch(ctx, lead); err != nil {
 			return selection, err
 		}

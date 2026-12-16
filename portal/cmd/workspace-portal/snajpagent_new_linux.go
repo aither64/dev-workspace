@@ -273,6 +273,17 @@ func (decision *snajpagentColdDecision) composePaired(ctx context.Context) (*por
 				}
 				return ctx.Err()
 			}
+			if supported, err := supervisor.ReadNativeTeamFallbackMarker(app); err == nil && supported {
+				services.CheckNativeTeamFallback = func(ctx context.Context) error {
+					if err := services.CheckNativeTeam(ctx); err != nil {
+						return err
+					}
+					if supported, err := supervisor.ReadNativeTeamFallbackMarker(app); err != nil || !supported {
+						return errSnajpagentNewAuthority
+					}
+					return ctx.Err()
+				}
+			}
 		}
 	}
 	if menu != nil && len(menu.Profiles) == 2 {

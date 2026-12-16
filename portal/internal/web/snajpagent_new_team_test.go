@@ -273,3 +273,69 @@ func TestManagedFullTeamNewChecksEveryGatewayPairWithOneDiscovery(t *testing.T) 
 		t.Fatalf("one model query per admission: %q, %v", log, err)
 	}
 }
+
+func fullFallbackTestMenu(config providerconfig.Config, provider string) providerconfig.LaunchMenu {
+	menu := testSnajpagentSelectionMenu()
+	menu.Initial = config.Primary
+	gateway := &menu.Profiles[0]
+	gateway.HostProvider, gateway.BaseURL, gateway.KeyFile = provider, config.GatewayBaseURL, config.GatewayKeyFile
+	gateway.EndpointSHA256 = planDigest(gateway.BaseURL)
+	gateway.Models = []providerconfig.LaunchModel{{ID: config.Primary.Model.ID, Efforts: []string{"high", "xhigh"}}}
+	menu.Profiles[1].Models = []providerconfig.LaunchModel{{ID: "gpt-6-luna", Efforts: []string{"low"}}}
+	menu.Fallback = &providerconfig.SubscriptionFallback{Model: providerconfig.Model{ID: "gpt-6-luna", Effort: "low"}, Daybreak: true}
+	return menu
+}
+
+func TestManagedFullFallbackRendersExactRoleAndRetainsKeyOnly(t *testing.T) {
+	receipt := snajpagentNewFixture()
+	receipt.Snajpagent.IRCControlVersion = 2
+	receipt.Request.HostProvider = "fixture-gateway"
+	receipt.Request.Effort = "high"
+	config := providerconfig.Config{
+		GatewayBaseURL: "https://gateway.invalid/v1", GatewayKeyFile: "/keys/gateway",
+		GatewayExactTokenCountOff: true,
+		Primary: providerconfig.Selection{Profile: providerconfig.Gateway,
+			Model: providerconfig.Model{ID: receipt.Request.Model, Effort: receipt.Request.Effort}},
+	}
+	menu := fullFallbackTestMenu(config, receipt.Request.HostProvider)
+	original := menu.Clone()
+	fixed, err := prepareSnajpagentFullIRCConfig(config, "lead")
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt.Snajpagent.ConfigDigest = planDigest(string(fixed))
+	if ini, err := snajpagentAcceptedProvider(config, receipt, &menu); err != nil || !bytes.Equal(ini, fixed) {
+		t.Fatalf("adding a menu changed the exact fixed owner: %v", err)
+	}
+
+	lead, err := prepareSnajpagentFullFallbackConfig(config, "lead", &menu)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt.Snajpagent.ConfigDigest = planDigest(string(lead))
+	receipt.Snajpagent.NativeTeamFallback = true
+	if ini, err := snajpagentAcceptedProvider(config, receipt, &menu); err != nil || !bytes.Equal(ini, lead) {
+		t.Fatalf("could not reconstruct exact mixed lead: %v", err)
+	}
+	config.Primary.Model.Effort = "xhigh"
+	peer, err := prepareSnajpagentFullFallbackConfig(config, "implementer0", &menu)
+	if err != nil || !bytes.Contains(peer, []byte("reasoning_effort = xhigh\n")) ||
+		!bytes.Contains(peer, []byte(`fallback_model = codex/"gpt-6-luna"/"low"`)) ||
+		!bytes.Contains(peer, []byte("fallback_daybreak = true\n")) ||
+		!bytes.HasSuffix(peer, []byte("model_nick = implementer0\noperator_nick = operator_implementer0\n")) ||
+		bytes.Count(peer, []byte("exact_token_count = false\n")) != 2 || !reflect.DeepEqual(menu, original) {
+		t.Fatalf("role-specific mixed config was not frozen correctly: %v", err)
+	}
+	config.Primary.Model.Effort = "low"
+	if _, err := prepareSnajpagentFullFallbackConfig(config, "implementer0", &menu); err == nil {
+		t.Fatal("an unlisted role model/effort was admitted")
+	}
+	config.Primary.Model.Effort = "high"
+	if _, err := snajpagentAcceptedProvider(config, receipt, nil); err == nil {
+		t.Fatal("mixed receipt fell back to the fixed gateway config")
+	}
+	menu.AuthorityRevision = strings.Repeat("c", 64)
+	if _, err := snajpagentAcceptedProvider(config, receipt, &menu); err == nil {
+		t.Fatal("mixed receipt accepted a replaced menu authority")
+	}
+}

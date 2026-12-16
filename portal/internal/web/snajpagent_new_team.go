@@ -52,7 +52,7 @@ func matchesSnajpagentNewTeamWorker(worker supervisor.WorkerRequest, team *snajp
 		return worker.HostContext == "" && worker.HostContextSHA256 == "" && !worker.IRCStartupPeer
 	}
 	packet, digest, err := team.leadContext()
-	return err == nil && worker.IRCControl && !worker.IRCStartupPeer && worker.HostToolSHA256 == "" &&
+	return err == nil && worker.IRCControl && !worker.IRCStartupPeer && !worker.AllowPrimarySelection && worker.HostToolSHA256 == "" &&
 		digest == team.LeadContextSHA256 && worker.HostContextSHA256 == digest && worker.HostContext == packet
 }
 

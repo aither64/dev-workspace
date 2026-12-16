@@ -353,7 +353,8 @@ func matchesSnajpagentSpec(receipt snajpagentCreationReceipt, spec sessionlaunch
 		descriptor.Incarnation == identity.SessionIncarnation && descriptor.InstanceID == identity.HostInstanceID &&
 		descriptor.RequestID == identity.HostRequestID && worker.ID == identity.WorkerRequestID &&
 		worker.ConfigDigest == identity.ConfigDigest && worker.Name == receipt.Request.Slug &&
-		worker.GoalPolicyV1 == identity.GoalPolicyV1 && worker.IRCControl == (identity.IRCControlVersion != 0) && matchesSnajpagentNewTeamWorker(worker, receipt.Request.Team) &&
+		worker.GoalPolicyV1 == identity.GoalPolicyV1 && worker.IRCControl == (identity.IRCControlVersion != 0) &&
+		worker.NativeTeamFallback == identity.NativeTeamFallback && matchesSnajpagentNewTeamWorker(worker, receipt.Request.Team) &&
 		worker.WorkingDirectory == filepath.Join(receipt.Workspace, "work", receipt.Request.Slug)
 }
 

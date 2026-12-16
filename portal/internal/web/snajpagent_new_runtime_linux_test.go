@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aither64/dev-workspace/portal/internal/agentteams"
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
@@ -378,6 +379,11 @@ func newPairedNewFixture(t *testing.T, storeVersion int) *pairedNewFixture {
 
 func newPairedNewFixtureWithMenu(t *testing.T, storeVersion int, selectable bool) *pairedNewFixture {
 	t.Helper()
+	return newPairedNewFixtureWithProviderMode(t, storeVersion, selectable, false)
+}
+
+func newPairedNewFixtureWithProviderMode(t *testing.T, storeVersion int, selectable, mixed bool) *pairedNewFixture {
+	t.Helper()
 	s, prepared, receipt, _ := snajpagentCompositionFixture(t)
 	receipt.Request.HostProvider = "fixture-gateway"
 	preparation := &prepared.Preparation
@@ -388,6 +394,23 @@ func newPairedNewFixtureWithMenu(t *testing.T, storeVersion int, selectable bool
 	receipt.Request.InitialInput.WireSHA256 = planDigest(prepared.Wire)
 	preparation.Snapshot.Goal = prepared.Wire
 	preparation.Snapshot.Input.Provider = receipt.Request.HostProvider
+	if mixed {
+		preset := managedFullTeamFixture(2)
+		preset.LeadModel, preset.LeadEffort = receipt.Request.Model, receipt.Request.Effort
+		for i := range preset.Members {
+			preset.Members[i].Model, preset.Members[i].Effort = preset.LeadModel, preset.LeadEffort
+		}
+		team, err := freezeSnajpagentNewTeam(preset, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		receipt.Schema, receipt.Request.Team = snajpagentTeamNewReceiptSchema, team
+		receipt.Snajpagent.IRCControlVersion, receipt.Snajpagent.NativeTeamFallback = 2, true
+		preparation.Snapshot.Input.Team = preparationValue{true, preset.ID}
+		preparation.Snapshot.Input.Catalog = preparationValue{true, preset.CatalogDigest}
+		preparation.Snapshot.ManagedTeam = team
+		preparation.Schema, preparation.InputVersion = managedTeamPreparationSchema, managedTeamPreparationSchema
+	}
 	preparation.InputDigest = versionedPreparationDigest(preparation.Snapshot.Input, preparation.InputVersion)
 	preparation.SnapshotDigest = preparationDigest(preparation.Snapshot)
 	receipt.Request.PreparationDigest = preparation.SnapshotDigest
@@ -395,7 +418,17 @@ func newPairedNewFixtureWithMenu(t *testing.T, storeVersion int, selectable bool
 	provider.GatewayExactTokenCountOff = true
 	var preparedConfig providerconfig.Prepared
 	var err error
-	if selectable {
+	switch {
+	case mixed:
+		menu := fullFallbackTestMenu(provider, receipt.Request.HostProvider)
+		menu.Profiles[0].Models[0].Efforts = []string{receipt.Request.Effort}
+		services.SelectionMenu, services.ManagedSessionV1 = &menu, true
+		services.CheckTeam = func(ctx context.Context) error { return ctx.Err() }
+		services.CheckNativeTeam = services.CheckTeam
+		services.CheckNativeTeamFallback = services.CheckTeam
+		services.CheckProviderMenu = services.CheckTeam
+		preparedConfig.INI, err = prepareSnajpagentFullFallbackConfig(provider, "lead", &menu)
+	case selectable:
 		menu := testSnajpagentSelectionMenu()
 		menu.Initial = provider.Primary
 		gateway := &menu.Profiles[0]
@@ -406,7 +439,7 @@ func newPairedNewFixtureWithMenu(t *testing.T, storeVersion int, selectable bool
 		services.CheckProviderMenu = func(ctx context.Context) error { return ctx.Err() }
 		receipt.Snajpagent.GoalPolicyV1 = true
 		preparedConfig, err = providerconfig.PrepareSelectable(provider, menu)
-	} else {
+	default:
 		preparedConfig, err = providerconfig.Prepare(provider)
 	}
 	if err != nil {
@@ -417,6 +450,15 @@ func newPairedNewFixtureWithMenu(t *testing.T, storeVersion int, selectable bool
 	f := attachPairedNewFixture(t, s, prepared, receipt, services, provider, newSnajpagentCompositionPeer(), storeVersion)
 	s.config.SnajpagentNew = services
 	f.runtime.SelectionMenu = services.SelectionMenu
+	if mixed {
+		f.runtime.nativeTeamNew = true
+		s.installedTeams = &agentteams.Installed{Managed: true, Catalog: &agentteams.Catalog{SchemaVersion: 6, ExecutionAccess: "full_access"}}
+		s.snajpagentHistory = &snajpagentHistoryRuntime{services: SnajpagentHistoryServices{
+			HostStateRoot: services.HostStateRoot,
+			protected:     &snajpagentProtectedHistoryServices{checkPair: func(ctx context.Context) error { return ctx.Err() }},
+		}}
+		s.config.snajpagentWebNew = &snajpagentWebNew{runtime: f.runtime, gateway: services.GatewayProvider}
+	}
 	f.spec = newSnajpagentLaunchSpec(receipt, f.runtime)
 	marker := inputdelivery.ManagedProvisionPath(s.config.UserStateRoot, receipt.Workspace)
 	if err := os.MkdirAll(filepath.Dir(marker), 0700); err != nil {
@@ -452,7 +494,7 @@ func attachPairedNewFixture(t *testing.T, s *Server, prepared snajpagentPrepared
 		}}
 	ctx := t.Context()
 	var provision *snajpagentProvisionGrant
-	if s.snajpagentGatewayTurns() == "" {
+	if s.snajpagentGatewayTurns() == "" && receipt.Request.Team == nil {
 		_, accepted, err := s.acceptSnajpagentCreationWithProvision(ctx, prepared, receipt)
 		if err != nil || accepted == nil {
 			t.Fatalf("private fixture acceptance: %v", err)

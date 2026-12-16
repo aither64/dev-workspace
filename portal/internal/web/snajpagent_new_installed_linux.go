@@ -108,8 +108,22 @@ func (s *Server) snajpagentActionController(retained *sessionlaunch.Controller, 
 	return action
 }
 
-func (s *Server) requireSnajpagentNewAction(ctx context.Context, receipt snajpagentCreationReceipt, policy func(context.Context, snajpagentCreationReceipt) error, admit func(context.Context) error) error {
-	return s.requireSnajpagentNewActionWithPin(ctx, receipt, policy, admit, nil)
+func (s *Server) requireSnajpagentNewAction(ctx context.Context, receipt snajpagentCreationReceipt, policy func(context.Context, snajpagentCreationReceipt) error, admit func(context.Context) error) (result error) {
+	if !receipt.Snajpagent.NativeTeamFallback {
+		return s.requireSnajpagentNewActionWithPin(ctx, receipt, policy, admit, nil)
+	}
+	if err := s.checkSnajpagentNewActionPolicy(ctx, receipt, policy, admit); err != nil {
+		return err
+	}
+	pin, err := s.openInstalledSnajpagentNewEnrollment(ctx, receipt)
+	if err != nil || pin == nil {
+		return errors.Join(sessionlaunch.ErrHeld, err)
+	}
+	defer func() { result = errors.Join(result, pin.Close()) }()
+	if err := pin.sampleValid(ctx); err != nil {
+		return err
+	}
+	return s.requireSnajpagentNewActionWithPin(ctx, receipt, policy, admit, pin)
 }
 
 func (s *Server) requireSnajpagentNewActionWithPin(ctx context.Context, receipt snajpagentCreationReceipt, policy func(context.Context, snajpagentCreationReceipt) error, admit func(context.Context) error, pin *SnajpagentEnrollmentPin) error {
@@ -150,7 +164,7 @@ func (s *Server) checkSnajpagentNewActionPolicy(ctx context.Context, receipt sna
 			(receipt.Snajpagent.IRCControlVersion != 0 && !s.snajpagentTeamPackageAvailable()) {
 			return sessionlaunch.ErrHeld
 		}
-		if request.Fork == nil && installed.SelectionMenu != nil &&
+		if request.Team == nil && request.Fork == nil && installed.SelectionMenu != nil &&
 			(!installed.ManagedSessionV1 || installed.CheckProviderMenu == nil || installed.CheckProviderMenu(ctx) != nil) {
 			return sessionlaunch.ErrHeld
 		}
@@ -161,10 +175,7 @@ func (s *Server) checkSnajpagentNewActionPolicy(ctx context.Context, receipt sna
 		}
 	}
 	if receipt.Request.Team != nil {
-		capability := s.snajpagentWebCapability()
-		if !s.snajpagentTeamPackageAvailable() || capability == nil || !capability.runtime.nativeTeamNew ||
-			s.config.SnajpagentNew.GatewayTurns != GatewayTurnsWrite || s.config.SnajpagentNew.SelectionMenu != nil ||
-			s.config.SnajpagentNew.CheckNativeTeam == nil || s.config.SnajpagentNew.CheckNativeTeam(ctx) != nil {
+		if !s.snajpagentNewTeamActionAvailable(ctx, receipt.Snajpagent.NativeTeamFallback) {
 			return sessionlaunch.ErrHeld
 		}
 	}
@@ -195,6 +206,16 @@ func (s *Server) installedSnajpagentProvider(ctx context.Context, receipt snajpa
 		return providerconfig.Config{}, err
 	}
 	return config, nil
+}
+
+// Verify the retained lead config against the current root menu before staging
+// any of its Full peers. The caller separately admits the pinned enrollment.
+func (s *Server) installedSnajpagentProviderConfig(receipt snajpagentCreationReceipt) ([]byte, error) {
+	config, err := s.installedSnajpagentSelection(receipt.Request)
+	if err != nil {
+		return nil, err
+	}
+	return snajpagentAcceptedProvider(config, receipt, s.config.SnajpagentNew.SelectionMenu)
 }
 
 func (s *Server) installedSnajpagentSelection(request snajpagentNewRequest) (providerconfig.Config, error) {
@@ -283,13 +304,16 @@ func (s *Server) admitInstalledSnajpagentConfig(ctx context.Context, config prov
 
 func (s *Server) admitInstalledSnajpagentConfigWithPin(ctx context.Context, config providerconfig.Config, receipt snajpagentCreationReceipt, pin *SnajpagentEnrollmentPin) error {
 	menu := s.config.SnajpagentNew.SelectionMenu
+	if receipt.Snajpagent.NativeTeamFallback && pin == nil {
+		return sessionlaunch.ErrHeld
+	}
 	if _, err := snajpagentAcceptedProvider(config, receipt, menu); err != nil {
 		return err
 	}
 	if err := checkInstalledSnajpagentEnrollmentWithPin(ctx, config, s.config.SnajpagentNew, pin); err != nil {
 		return err
 	}
-	if menu != nil && len(menu.Profiles) == 2 {
+	if s.installedSnajpagentNeedsEnrollment(receipt) && menu != nil && len(menu.Profiles) == 2 {
 		if pin != nil {
 			return pin.check(ctx)
 		}

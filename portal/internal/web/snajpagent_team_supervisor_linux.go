@@ -306,7 +306,9 @@ func SnajpagentSupervisorTeam(config SnajpagentTeamConfig, helper string) *super
 					return proof, teamruntime.ErrSnajpagentTeamHeld
 				}
 				receipt, _, receiptErr := readSnajpagentLifecycleReceipt(op.config.Scope)
-				if receiptErr != nil || receipt.ReceiptID != op.Custody.Spec.ReceiptID || receipt.Request.Team == nil {
+				if receiptErr != nil || receipt.ReceiptID != op.Custody.Spec.ReceiptID || receipt.Request.Team == nil ||
+					stage.NativeTeamFallback != receipt.Snajpagent.NativeTeamFallback ||
+					stage.NativeTeamFallback != op.Custody.Spec.Worker.NativeTeamFallback {
 					return proof, teamruntime.ErrSnajpagentTeamHeld
 				}
 				selected, addID, found := receipt.Request.Team.member(member.Selection.Address)

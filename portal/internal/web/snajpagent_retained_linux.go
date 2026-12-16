@@ -240,6 +240,8 @@ func verifySnajpagentLifecycleOrigin(scope SnajpagentReceiptScope, receipt snajp
 
 func matchesSnajpagentLeadCommitment(custody sessionlaunch.LeadCustody, receipt snajpagentCreationReceipt) bool {
 	if custody.Spec.Worker.GoalPolicyV1 != receipt.Snajpagent.GoalPolicyV1 ||
+		custody.Spec.Worker.NativeTeamFallback != receipt.Snajpagent.NativeTeamFallback ||
+		receipt.Snajpagent.NativeTeamFallback && custody.Spec.Worker.ConfigDigest != receipt.Snajpagent.ConfigDigest ||
 		custody.Spec.Worker.IRCControl != (receipt.Snajpagent.IRCControlVersion != 0) ||
 		!matchesSnajpagentNewTeamWorker(custody.Spec.Worker, receipt.Request.Team) {
 		return false
@@ -253,7 +255,7 @@ func matchesSnajpagentLeadCommitment(custody sessionlaunch.LeadCustody, receipt 
 				worker.Action == supervisor.WorkerResume && worker.Fork.IsZero())
 	}
 	return err == nil && (commitment == expected ||
-		!receipt.Snajpagent.GoalPolicyV1 && commitment == "" && receipt.Request.InitialInput.PrivateInputSHA256 == "")
+		!receipt.Snajpagent.GoalPolicyV1 && !receipt.Snajpagent.NativeTeamFallback && commitment == "" && receipt.Request.InitialInput.PrivateInputSHA256 == "")
 }
 
 type admittedSnajpagentReceipt struct {

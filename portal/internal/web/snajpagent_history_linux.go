@@ -2146,7 +2146,8 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		var state sessionview.State
 		selection := lead.selection
 		planReady := newest && planPage != nil && planPage.answer != nil && pinned.observe != nil
-		if sendEligible && services.selectionMenu != nil && s.bindSnajpagentSelectionLaunch(ctx, lead) != nil {
+		if sendEligible && lead.receipt.Request.Team == nil && services.selectionMenu != nil &&
+			s.bindSnajpagentSelectionLaunch(ctx, lead) != nil {
 			sendEligible = false
 		}
 		if sendEligible || planReady {
@@ -2183,6 +2184,7 @@ func (s *Server) resolveSnajpagentProtectedHistory(ctx context.Context, slug str
 		var frontier string
 		if sendEligible && (services.direct == nil || s.installedTeams != nil && (lead.teamHeld || !s.installedTeams.Managed)) &&
 			services.admitSend(ctx, scope, custody, selection) == nil &&
+			s.checkSnajpagentFullFallback(ctx, lead) == nil &&
 			s.checkSnajpagentEffectiveGoalPolicy(ctx, lead, state) == nil {
 			frontier = snajpagentSendFrontier(runtime.key, grant, custody.Owner, pinned, selection, state, stopCut.OperationID, lead.binding.Revision)
 		}

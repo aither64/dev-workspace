@@ -19,6 +19,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionview"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	"golang.org/x/sys/unix"
 )
 
@@ -43,7 +44,7 @@ func TestProtectedComposerEnrollmentFencesDependentEffects(t *testing.T) {
 		return value, nil
 	}
 	for _, action := range []inputdelivery.ComposerAction{inputdelivery.ComposerEnqueue, inputdelivery.ComposerSteer, inputdelivery.ComposerEdit} {
-		if err := recheckSnajpagentComposerEnrollment(ctx, installed, state, selection, action, check); err != nil {
+		if err := recheckSnajpagentComposerEnrollment(ctx, installed, state, selection, action, check, supervisor.WorkerRequest{}); err != nil {
 			t.Fatalf("gateway %s required enrollment: %v", action, err)
 		}
 	}
@@ -52,7 +53,7 @@ func TestProtectedComposerEnrollmentFencesDependentEffects(t *testing.T) {
 	}
 	installed.SelectionMenu = &providerconfig.LaunchMenu{Fallback: &providerconfig.SubscriptionFallback{}}
 	for _, action := range []inputdelivery.ComposerAction{inputdelivery.ComposerEnqueue, inputdelivery.ComposerSteer, inputdelivery.ComposerEdit} {
-		if err := recheckSnajpagentComposerEnrollment(ctx, installed, state, selection, action, check); err != nil {
+		if err := recheckSnajpagentComposerEnrollment(ctx, installed, state, selection, action, check, supervisor.WorkerRequest{}); err != nil {
 			t.Fatalf("enrolled fallback %s held: %v", action, err)
 		}
 	}
@@ -60,15 +61,28 @@ func TestProtectedComposerEnrollmentFencesDependentEffects(t *testing.T) {
 		t.Fatalf("fallback actions sampled enrollment %d times", samples)
 	}
 	value = EnrollmentExpired
-	if err := recheckSnajpagentComposerEnrollment(ctx, installed, state, selection, inputdelivery.ComposerEdit, check); err == nil || samples != 4 {
+	if err := recheckSnajpagentComposerEnrollment(ctx, installed, state, selection, inputdelivery.ComposerEdit, check, supervisor.WorkerRequest{}); err == nil || samples != 4 {
 		t.Fatalf("expired enrollment qualified edit: %v, samples %d", err, samples)
 	}
 	state.AuthDirectory.Inode++
-	if err := recheckSnajpagentComposerEnrollment(ctx, installed, state, selection, inputdelivery.ComposerSteer, check); err == nil || samples != 4 {
+	if err := recheckSnajpagentComposerEnrollment(ctx, installed, state, selection, inputdelivery.ComposerSteer, check, supervisor.WorkerRequest{}); err == nil || samples != 4 {
 		t.Fatalf("changed live enrollment directory was sampled: %v, samples %d", err, samples)
 	}
-	if err := recheckSnajpagentComposerEnrollment(ctx, installed, state, selection, inputdelivery.ComposerWithdraw, check); err != nil || samples != 4 {
+	if err := recheckSnajpagentComposerEnrollment(ctx, installed, state, selection, inputdelivery.ComposerWithdraw, check, supervisor.WorkerRequest{}); err != nil || samples != 4 {
 		t.Fatalf("withdrawal sampled or required provider enrollment: %v, samples %d", err, samples)
+	}
+	full := supervisor.WorkerRequest{HostContextSHA256: strings.Repeat("a", 64)}
+	if err := recheckSnajpagentComposerEnrollment(ctx, installed, state, selection, inputdelivery.ComposerEdit, check, full); err != nil || samples != 4 {
+		t.Fatalf("installed mixed menu reinterpreted the old fixed Full worker: %v, samples %d", err, samples)
+	}
+	full.NativeTeamFallback = true
+	if err := recheckSnajpagentComposerEnrollment(ctx, installed, state, selection, inputdelivery.ComposerEdit, check, full); err == nil || samples != 4 {
+		t.Fatalf("mixed Full action accepted the wrong live auth directory: %v, samples %d", err, samples)
+	}
+	value = EnrollmentValid
+	state.AuthDirectory.Inode--
+	if err := recheckSnajpagentComposerEnrollment(ctx, installed, state, selection, inputdelivery.ComposerEdit, check, full); err != nil || samples != 5 {
+		t.Fatalf("mixed Full action did not check its exact enrollment: %v, samples %d", err, samples)
 	}
 }
 

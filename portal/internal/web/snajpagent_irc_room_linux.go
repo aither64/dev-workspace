@@ -15,6 +15,7 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/inputdelivery"
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/hostcontroller"
+	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/ownerlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/sessionlaunch"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/supervisor"
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
@@ -41,6 +42,40 @@ func (s *Server) openSnajpagentIRCRoom(ctx context.Context, config SnajpagentTea
 		return err
 	}
 	lead := op.Custody
+	check := op.Check
+	var enrollment *SnajpagentEnrollmentPin
+	if !statusOnly && lead.Spec.Worker.NativeTeamFallback {
+		receipt, _, err := readSnajpagentLifecycleReceipt(config.Scope)
+		if err != nil || receipt.ReceiptID != lead.Spec.ReceiptID || !matchesSnajpagentLeadCommitment(lead, receipt) ||
+			!s.snajpagentNewTeamActionAvailable(ctx, true) {
+			return teamruntime.ErrSnajpagentTeamHeld
+		}
+		if _, err := s.installedSnajpagentProviderConfig(receipt); err != nil {
+			return err
+		}
+		pin, err := s.openInstalledSnajpagentNewEnrollment(ctx, receipt)
+		if err != nil || pin == nil {
+			return errors.Join(err, teamruntime.ErrSnajpagentTeamHeld)
+		}
+		enrollment = pin
+		defer func() { result = errors.Join(result, pin.Close()) }()
+		if err := pin.sampleValid(ctx); err != nil {
+			return err
+		}
+		for _, owner := range grant.Owners {
+			dir := filepath.Join(lead.Spec.InstanceDirectory, "members", owner.Ref.Member, "dotdir")
+			binary := filepath.Join(config.PackageRoot, "bin", "snajpagent")
+			view, peer, err := ownerlaunch.ConnectView(ctx, dir, binary, owner.Owner, lead.Supervisor.ControlGroup)
+			if err != nil {
+				return err
+			}
+			state, stateErr := view.NextState(ctx)
+			if err := errors.Join(stateErr, peer(ctx), view.Close()); err != nil || !pin.matches(state) {
+				return errors.Join(err, teamruntime.ErrSnajpagentTeamHeld)
+			}
+		}
+		check = func(ctx context.Context) error { return errors.Join(op.Check(ctx), pin.check(ctx)) }
+	}
 	room, err := newSnajpagentIRCRoom(*op.Roster, lead.Supervisor, grant)
 	if err != nil {
 		return err
@@ -49,7 +84,7 @@ func (s *Server) openSnajpagentIRCRoom(ctx context.Context, config SnajpagentTea
 		if statusOnly || op.Roster.RoomIRC != nil || lead.Spec.Worker.Action != supervisor.WorkerStart {
 			return teamruntime.ErrSnajpagentTeamHeld
 		}
-		if _, err := op.teams.WriteSnajpagentIRCRoom(ctx, *op.Roster, room, op.Check); err != nil {
+		if _, err := op.teams.WriteSnajpagentIRCRoom(ctx, *op.Roster, room, check); err != nil {
 			return err
 		}
 	}
@@ -58,7 +93,14 @@ func (s *Server) openSnajpagentIRCRoom(ctx context.Context, config SnajpagentTea
 	if err := op.Close(ctx); err != nil {
 		return err
 	}
-	return exchangeSnajpagentIRCRoom(ctx, config, s.config.SnajpagentNew.HostHelper, lead, room, statusOnly)
+	if enrollment != nil && (!s.snajpagentNewTeamActionAvailable(ctx, true) || enrollment.check(ctx) != nil) {
+		return teamruntime.ErrSnajpagentTeamHeld
+	}
+	err = exchangeSnajpagentIRCRoom(ctx, config, s.config.SnajpagentNew.HostHelper, lead, room, statusOnly)
+	if enrollment != nil {
+		err = errors.Join(err, enrollment.check(ctx))
+	}
+	return err
 }
 
 func exchangeSnajpagentIRCRoom(ctx context.Context, config SnajpagentTeamConfig, helper string, lead sessionlaunch.LeadCustody,

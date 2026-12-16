@@ -104,7 +104,7 @@ func TestManagedNewFreezesCompatibleIRCLeadPolicy(t *testing.T) {
 	input.Model.Value, input.Effort.Value = preset.LeadModel, preset.LeadEffort
 	request := snajpagentNewRequest{HostProvider: input.Provider, Profile: providerconfig.Gateway,
 		Model: input.Model.Value, Effort: input.Effort.Value}
-	installed, _, _ := installedWorkerFixture(t, s, request)
+	installed, config, _ := installedWorkerFixture(t, s, request)
 	installed.GatewayTurns, installed.ManagedSessionV1 = GatewayTurnsWrite, true
 	installed.CheckTeam = func(ctx context.Context) error { return ctx.Err() }
 	s.config.SnajpagentNew = installed
@@ -122,14 +122,32 @@ func TestManagedNewFreezesCompatibleIRCLeadPolicy(t *testing.T) {
 		automatic *bool
 		irc       uint8
 		goal      bool
+		menu      func(*providerconfig.LaunchMenu)
+		marker    bool
+		mixed     bool
+		held      bool
 	}{
 		{name: "paired solo", irc: 1, goal: true},
 		{name: "paired solo explicit goals", automatic: &on, irc: 1, goal: true},
 		{name: "Full team omitted", team: team, irc: 2},
 		{name: "Full team off", team: team, automatic: &off, irc: 2},
 		{name: "Full team on", team: team, automatic: &on},
+		{name: "mixed Full", team: team, irc: 2, menu: func(*providerconfig.LaunchMenu) {}, marker: true, mixed: true},
+		{name: "no fallback marker", team: team, menu: func(*providerconfig.LaunchMenu) {}, held: true},
+		{name: "Daybreak off", team: team, menu: func(m *providerconfig.LaunchMenu) { m.Fallback.Daybreak = false }, marker: true, held: true},
+		{name: "missing role effort", team: team, menu: func(m *providerconfig.LaunchMenu) { m.Profiles[0].Models[0].Efforts = []string{"high"} }, marker: true, held: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			installed.SelectionMenu, installed.CheckNativeTeamFallback = nil, nil
+			if tc.menu != nil {
+				menu := fullFallbackTestMenu(config, input.Provider)
+				tc.menu(&menu)
+				installed.SelectionMenu = &menu
+				installed.CheckProviderMenu = func(ctx context.Context) error { return ctx.Err() }
+			}
+			if tc.marker {
+				installed.CheckNativeTeamFallback = func(ctx context.Context) error { return ctx.Err() }
+			}
 			selected := input
 			selected.AutomaticGoals = tc.automatic
 			if tc.team != nil {
@@ -148,6 +166,12 @@ func TestManagedNewFreezesCompatibleIRCLeadPolicy(t *testing.T) {
 				Managed:  &managedNewReservation{WorkspaceName: s.config.WorkspaceName, Package: runtime.AppStorePath, HostStateRoot: runtime.HostStateRoot},
 			}
 			_, err := s.freezeManagedPreparation(t.Context(), &record, runtime.Provider)
+			if tc.held {
+				if !errors.Is(err, sessionlaunch.ErrHeld) || record.ReceiptID != "" || record.Managed.OperationID != "" {
+					t.Fatalf("unsupported mixed Full acquired a creation identity: %v", err)
+				}
+				return
+			}
 			if tc.irc == 0 {
 				if !errors.Is(err, sessionlaunch.ErrConflict) || record.ReceiptID != "" || record.Managed.OperationID != "" {
 					t.Fatalf("unsupported goal request acquired a creation identity: %v", err)
@@ -158,7 +182,12 @@ func TestManagedNewFreezesCompatibleIRCLeadPolicy(t *testing.T) {
 				t.Fatal(err)
 			}
 			receipt := record.managedReceipt()
+			runtime.SelectionMenu = installed.SelectionMenu
 			worker := newSnajpagentLaunchSpec(receipt, runtime).Worker
+			if worker.NativeTeamFallback != tc.mixed || receipt.Snajpagent.NativeTeamFallback != tc.mixed ||
+				tc.team != nil && worker.AllowPrimarySelection || s.installedSnajpagentNeedsEnrollment(receipt) != tc.mixed {
+				t.Fatalf("unexpected fixed Full fallback or enrollment: %+v", worker)
+			}
 			if receipt.Snajpagent.IRCControlVersion != tc.irc || worker.GoalPolicyV1 != tc.goal ||
 				!worker.IRCControl || worker.ManagedNewV1 == "" || !matchesSnajpagentNewTeamWorker(worker, tc.team) {
 				t.Fatalf("frozen lead launch has IRC version %d and goal policy %t, want %d and %t",
@@ -173,7 +202,15 @@ func TestManagedNewFreezesCompatibleIRCLeadPolicy(t *testing.T) {
 				t.Fatalf("exact retry changed the frozen launch: %v", err)
 			}
 			digests[tc.name] = receipt.Request.PreparationDigest
-			if tc.team != nil {
+			if tc.mixed {
+				for _, invalid := range []string{"false", "null", "1"} {
+					changed := bytes.Replace(data, []byte(`"nativeTeamFallback":true`), []byte(`"nativeTeamFallback":`+invalid), 1)
+					if _, err := decodeSnajpagentCreationReceipt(changed, receipt.WorkspaceName, receipt.Workspace, record.Slug); err == nil {
+						t.Fatalf("accepted noncanonical mixed marker %s", invalid)
+					}
+				}
+			}
+			if tc.team != nil && !tc.mixed {
 				receipt.Snajpagent.GoalPolicyV1 = true
 				previous, err := receipt.encode()
 				if err != nil {

@@ -81,6 +81,7 @@ type snajpagentDirectIssue struct {
 	action          func(context.Context, snajpagentDirectIntent) error
 	plan            func(context.Context, *snajpagentDirectIntent) error
 	selection       func(context.Context, snajpagentDirectIntent, ownerlaunch.JournalSnapshot, sessionview.State) error
+	enrollment      func(context.Context, sessionview.State) error
 	native          snajpagentDirectNative
 	stop            stop.Settled
 	readStop        func(context.Context, stop.Target, ownerlaunch.JournalSnapshot, string, sessionview.State) error
@@ -398,12 +399,13 @@ func (s *Server) resolveSnajpagentWebDirect(ctx context.Context, slug string) (t
 	if err := op.recheck(ctx); err != nil {
 		return target, err
 	}
-	selectable := runtime.services.protected.selectionMenu == nil || s.bindSnajpagentSelectionLaunch(ctx, op.lead) == nil
+	selectionReady := op.lead.receipt.Request.Team != nil || runtime.services.protected.selectionMenu == nil ||
+		s.bindSnajpagentSelectionLaunch(ctx, op.lead) == nil
 	lead := op.lead.custody
 	op.identity = backend.Identity{BackendID: string(ref.Backend), ScopeKey: grant.scope, ConversationID: ref.NativeID,
 		Directory: lead.Spec.Worker.WorkingDirectory, Generation: grant.audience.handle.Generation}
 	stagedRetry, _ := ctx.Value(snajpagentWebDirectRetryKey{}).(bool)
-	canSend := !stagedRetry && selectable && op.checkAction(ctx) == nil
+	canSend := !stagedRetry && selectionReady && op.checkAction(ctx) == nil
 	if queueMutation {
 		return conversation.BackendTarget{
 			Identity: op.identity, Operations: backend.Operations{Verify: op, QueueMutate: op},
@@ -490,6 +492,9 @@ func (op *snajpagentWebDirect) checkAction(ctx context.Context) error {
 	admit := op.runtime.services.protected.admitSend
 	if admit == nil || op.server.installedTeams == nil || op.server.installedTeams.Managed && !op.lead.teamHeld {
 		return sessionlaunch.ErrHeld
+	}
+	if err := op.server.checkSnajpagentFullFallback(ctx, op.lead); err != nil {
+		return err
 	}
 	if _, plan := ctx.Value(snajpagentPlanRequestKey{}).(implementPlanRequest); plan && op.server.checkSnajpagentPlan(ctx, "same") != nil {
 		return sessionlaunch.ErrHeld
@@ -598,6 +603,15 @@ func (op *snajpagentWebDirect) send(ctx context.Context, identity backend.Identi
 				}
 				return ctx.Err()
 			},
+		}
+		if lead.Spec.Worker.NativeTeamFallback {
+			issue.enrollment = func(ctx context.Context, state sessionview.State) error {
+				value, err := snajpagentWriterEnrollment(ctx, op.server.config.SnajpagentNew, state, op.checkAction)
+				if err != nil || value != EnrollmentValid {
+					return errors.Join(sessionlaunch.ErrHeld, err)
+				}
+				return ctx.Err()
+			}
 		}
 		if isPlan {
 			issue.plan = func(ctx context.Context, intent *snajpagentDirectIntent) error {

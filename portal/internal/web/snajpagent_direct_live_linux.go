@@ -165,14 +165,18 @@ func openSnajpagentDirectLive(ctx context.Context, intent *snajpagentDirectInten
 	if client.Identity() != id || !client.Supports(sessionview.DirectSubmitCapability) || !client.Supports("receipts") {
 		return zero, sessionview.ErrUnsupported
 	}
-	if intent.ProtectedDirectRevision != "" {
+	mixed := lead.Spec.Worker.NativeTeamFallback
+	if intent.ProtectedDirectRevision != "" || mixed {
 		state, err := client.NextState(ctx)
-		if err != nil || !snajpagentGoalMarkerMatches(state, lead.Spec.Worker.GoalPolicyV1, true) ||
+		if err != nil || !snajpagentGoalMarkerMatches(state, lead.Spec.Worker.GoalPolicyV1, !mixed) ||
 			state.GoalPolicy != pin.initial.GoalPolicy || state.Active || state.ActiveTurnID != "" ||
 			state.ProtectedDirectRevision != intent.ProtectedDirectRevision ||
 			(sessionview.DirectWatermark{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}) != intent.Frontier ||
 			state.Provider != pin.initial.Provider || state.Model != pin.initial.Model || state.Effort != pin.initial.Effort {
 			return zero, errors.Join(errSnajpagentDirectBeforeEffect, err)
+		}
+		if mixed && (state.AuthDirectory != pin.initial.AuthDirectory || issue.enrollment == nil || issue.enrollment(ctx, state) != nil) {
+			return zero, errSnajpagentDirectSelection
 		}
 	}
 	recheck := func(ctx context.Context) error {

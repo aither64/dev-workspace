@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"slices"
 
 	"github.com/aither64/dev-workspace/portal/internal/session"
 	"github.com/aither64/dev-workspace/portal/internal/snajpruntime/providerconfig"
@@ -53,25 +54,113 @@ func snajpagentNewTeamContextDigest(preset teamruntime.Preset) (string, error) {
 	return digest, nil
 }
 
-// The default room and both identities are immutable for this receipt kind.
 func prepareSnajpagentFullIRCConfig(config providerconfig.Config, address string) ([]byte, error) {
-	if !snajpagentFullIRCAddress.MatchString(address) {
-		return nil, sessionlaunch.ErrConflict
-	}
 	ini, err := providerconfig.PrepareFixedGateway(config)
 	if err != nil {
 		return nil, err
 	}
+	return appendSnajpagentFullIRCConfig(ini, address)
+}
+
+func prepareSnajpagentFullFallbackConfig(config providerconfig.Config, address string, menu *providerconfig.LaunchMenu) ([]byte, error) {
+	if !validSnajpagentFullFallbackMenu(menu) || config.Primary.Profile != providerconfig.Gateway {
+		return nil, sessionlaunch.ErrConflict
+	}
+	worker := menu.Clone()
+	worker.Initial = config.Primary
+	prepared, err := providerconfig.PrepareSelectable(config, worker)
+	if err != nil {
+		return nil, err
+	}
+	return appendSnajpagentFullIRCConfig(prepared.INI, address)
+}
+
+// The default room and both identities are immutable for this receipt kind.
+func appendSnajpagentFullIRCConfig(ini []byte, address string) ([]byte, error) {
+	if !snajpagentFullIRCAddress.MatchString(address) {
+		return nil, sessionlaunch.ErrConflict
+	}
 	return fmt.Appendf(ini, "\n[irc]\nroom_name = #team\nmodel_nick = %s\noperator_nick = operator_%s\n", address, address), nil
+}
+
+func validSnajpagentFullFallbackMenu(menu *providerconfig.LaunchMenu) bool {
+	return menu != nil && menu.Fallback != nil && menu.Fallback.Daybreak &&
+		menu.Initial.Profile == providerconfig.Gateway && menu.Validate() == nil
+}
+
+func snajpagentFullMenuAllowsPreset(menu *providerconfig.LaunchMenu, gateway string, preset teamruntime.Preset) bool {
+	if menu == nil {
+		return true
+	}
+	if !validSnajpagentFullFallbackMenu(menu) || menu.Profiles[0].HostProvider != gateway {
+		return false
+	}
+	allows := func(model, effort string) bool {
+		return slices.ContainsFunc(menu.Profiles[0].Models, func(row providerconfig.LaunchModel) bool {
+			return row.ID == model && slices.Contains(row.Efforts, effort)
+		})
+	}
+	if !allows(preset.LeadModel, preset.LeadEffort) {
+		return false
+	}
+	for _, member := range preset.Members {
+		if !allows(member.Model, member.Effort) {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Server) snajpagentNewTeamAvailable(ctx context.Context) bool {
 	installed := s.config.SnajpagentNew
+	return installed != nil && s.snajpagentNewTeamAvailableFor(ctx, installed.SelectionMenu != nil)
+}
+
+func (s *Server) snajpagentNewTeamAvailableFor(ctx context.Context, mixed bool) bool {
+	installed := s.config.SnajpagentNew
+	return installed != nil && installed.CheckOperator != nil && installed.CheckOperator(ctx) == nil &&
+		s.snajpagentNewTeamActionAvailable(ctx, mixed)
+}
+
+// The accepted asynchronous worker has its original receipt and current
+// package authority. Operator transport provenance belongs to the Web action.
+func (s *Server) snajpagentNewTeamActionAvailable(ctx context.Context, mixed bool) bool {
+	installed := s.config.SnajpagentNew
 	capability := s.snajpagentWebCapability()
-	return s.snajpagentTeamPackageAvailable() && capability != nil && capability.runtime.nativeTeamNew &&
-		installed.GatewayTurns == GatewayTurnsWrite && !installed.GatewayTextV1 && installed.SelectionMenu == nil &&
-		installed.CheckOperator != nil && installed.CheckOperator(ctx) == nil &&
-		installed.CheckNativeTeam != nil && installed.CheckNativeTeam(ctx) == nil
+	if !s.snajpagentTeamPackageAvailable() || capability == nil || !capability.runtime.nativeTeamNew ||
+		installed.GatewayTurns != GatewayTurnsWrite || installed.GatewayTextV1 ||
+		installed.CheckNativeTeam == nil {
+		return false
+	}
+	if !mixed {
+		return installed.CheckNativeTeam(ctx) == nil
+	}
+	return validSnajpagentFullFallbackMenu(installed.SelectionMenu) &&
+		installed.CheckNativeTeamFallback != nil && installed.CheckNativeTeamFallback(ctx) == nil &&
+		installed.CheckProviderMenu != nil && installed.CheckProviderMenu(ctx) == nil
+}
+
+// Full keeps its original fixed gateway selection. A mixed worker may use
+// fallback only under the exact menu that produced its launch digest.
+func (s *Server) checkSnajpagentFullFallback(ctx context.Context, lead *snajpagentHistoryLead) error {
+	if !lead.custody.Spec.Worker.NativeTeamFallback {
+		return ctx.Err()
+	}
+	installed := s.config.SnajpagentNew
+	if installed == nil || !lead.receipt.Snajpagent.NativeTeamFallback ||
+		lead.receipt.Snajpagent.ConfigDigest != lead.custody.Spec.Worker.ConfigDigest ||
+		!validSnajpagentFullFallbackMenu(installed.SelectionMenu) ||
+		installed.SelectionMenu.Profiles[0].HostProvider != lead.receipt.Request.HostProvider ||
+		installed.CheckNativeTeamFallback == nil || installed.CheckNativeTeamFallback(ctx) != nil ||
+		installed.CheckProviderMenu == nil || installed.CheckProviderMenu(ctx) != nil {
+		return sessionlaunch.ErrHeld
+	}
+	config := selectableProviderConfig(*installed.SelectionMenu)
+	config.Primary = providerconfig.Selection{Profile: providerconfig.Gateway, Model: providerconfig.Model{
+		ID: lead.receipt.Request.Model, Effort: lead.receipt.Request.Effort,
+	}}
+	_, err := snajpagentAcceptedProvider(config, lead.receipt, installed.SelectionMenu)
+	return err
 }
 
 func (s *Server) eligibleSnajpagentNewPreset(preset teamruntime.Preset) bool {
@@ -82,7 +171,9 @@ func (s *Server) eligibleSnajpagentNewPreset(preset teamruntime.Preset) bool {
 			return false
 		}
 	}
-	return found && managedFullTeamID.MatchString(preset.ID) && team.Mode == "development" &&
+	installed := s.config.SnajpagentNew
+	return found && (installed == nil || snajpagentFullMenuAllowsPreset(installed.SelectionMenu, installed.GatewayProvider, preset)) &&
+		managedFullTeamID.MatchString(preset.ID) && team.Mode == "development" &&
 		team.Lifecycle.Startup == "on_demand" && team.Lifecycle.Communication == "lead_mediated" &&
 		len(preset.Members) > 0 && len(preset.Members) <= team.MaxOpenAgents &&
 		preset.CatalogDigest == catalog.CatalogDigest && preset.TeamDigest == team.TeamDigest &&
@@ -105,6 +196,9 @@ func (s *Server) continueSnajpagentNewTeam(ctx context.Context, receipt snajpage
 	// more work. Other states re-enter only through the startup prefix.
 	if s.inspectSnajpagentIRCRoom(ctx, config, team) == nil {
 		return nil
+	}
+	if !s.snajpagentNewTeamActionAvailable(ctx, receipt.Snajpagent.NativeTeamFallback) {
+		return sessionlaunch.ErrHeld
 	}
 	next, err := s.snajpagentIRCStartupFrontier(ctx, config)
 	if err != nil {

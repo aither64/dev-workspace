@@ -146,6 +146,7 @@ type snajpagentCreationIdentity struct {
 	ConfigDigest       string `json:"configDigest"`
 	GoalPolicyV1       bool   `json:"goalPolicyV1,omitempty"`
 	IRCControlVersion  uint8  `json:"ircControlVersion,omitempty"`
+	NativeTeamFallback bool   `json:"nativeTeamFallback,omitempty"`
 }
 
 type snajpagentInitialInput struct {
@@ -228,7 +229,8 @@ func (r snajpagentCreationReceipt) validate(workspaceName, workspace, slug strin
 		return errors.New("automatic goal policy requires a qualified managed owner")
 	}
 	if (request.Team != nil) != (r.Schema == snajpagentTeamNewReceiptSchema) ||
-		(identity.IRCControlVersion == 2) != (request.Team != nil) {
+		(identity.IRCControlVersion == 2) != (request.Team != nil) ||
+		identity.NativeTeamFallback && (request.Team == nil || identity.GoalPolicyV1) {
 		return errors.New("invalid managed New team variant")
 	}
 	if request.Team != nil && !request.Team.valid(request) {
@@ -301,12 +303,15 @@ func decodeSnajpagentCreationReceipt(data []byte, workspaceName, workspace, slug
 	}
 	identity, err := snajpagentReceiptFields(raw["snajpagent"], []string{
 		"backendContract", "sessionIncarnation", "leadIncarnation", "hostInstanceId", "hostRequestId", "workerRequestId", "configDigest",
-	}, "goalPolicyV1", "ircControlVersion")
+	}, "goalPolicyV1", "ircControlVersion", "nativeTeamFallback")
 	if err != nil {
 		return receipt, err
 	}
 	if v, present := identity["goalPolicyV1"]; present && string(v) != "true" {
 		return receipt, errors.New("invalid snajpagent goal policy launch marker")
+	}
+	if v, present := identity["nativeTeamFallback"]; present && string(v) != "true" {
+		return receipt, errors.New("invalid snajpagent native Team fallback marker")
 	}
 	if v, present := identity["ircControlVersion"]; present && string(v) != "1" && string(v) != "2" {
 		return receipt, errors.New("invalid snajpagent IRC launch marker")

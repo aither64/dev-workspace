@@ -336,7 +336,7 @@ func (s *Server) handoffManagedNewLocked(ctx context.Context, transition *os.Fil
 			}
 			return record, nil, nil
 		}
-		if options.retryID == "" || !runtime.nativeTeamNew || !s.snajpagentNewTeamAvailable(ctx) {
+		if options.retryID == "" || !runtime.nativeTeamNew || !s.snajpagentNewTeamAvailableFor(ctx, receipt.Snajpagent.NativeTeamFallback) {
 			return record, nil, sessionlaunch.ErrHeld
 		}
 		return record, nil, nil
@@ -345,7 +345,7 @@ func (s *Server) handoffManagedNewLocked(ctx context.Context, transition *os.Fil
 	runtime.gatewayTurns = s.snajpagentGatewayTurns()
 	spec := newSnajpagentLaunchSpec(receipt, runtime)
 	if installed := s.config.SnajpagentNew; installed != nil {
-		spec.Worker.AllowPrimarySelection = receipt.Request.Fork == nil && installed.SelectionMenu != nil
+		spec.Worker.AllowPrimarySelection = receipt.Request.Team == nil && receipt.Request.Fork == nil && installed.SelectionMenu != nil
 	}
 	freshSelectable := spec.Worker.AllowPrimarySelection
 	controller := &sessionlaunch.Controller{
@@ -620,7 +620,9 @@ func (s *Server) publishManagedNewLocked(ctx context.Context, transition *os.Fil
 			return zero, nil, discovery.err
 		}
 		if discovery.config != config || discovery.receipt.DeletionHistorySHA256 != receipt.DeletionHistorySHA256 ||
-			discovery.receipt.Request.PreparationDigest != receipt.Request.PreparationDigest {
+			discovery.receipt.Request.PreparationDigest != receipt.Request.PreparationDigest ||
+			receipt.Request.Team != nil && (discovery.receipt.Snajpagent.NativeTeamFallback != receipt.Snajpagent.NativeTeamFallback ||
+				discovery.receipt.Snajpagent.ConfigDigest != receipt.Snajpagent.ConfigDigest) {
 			return zero, nil, sessionlaunch.ErrConflict
 		}
 	}
@@ -750,10 +752,14 @@ func (s *Server) freezeManagedPreparation(ctx context.Context, record *sessionPr
 		identity.IRCControlVersion = 1
 	}
 	if fullTeam {
-		if identity.IRCControlVersion != 1 || menu != nil {
+		if identity.IRCControlVersion != 1 ||
+			menu != nil && (s.config.SnajpagentNew.CheckNativeTeamFallback == nil ||
+				s.config.SnajpagentNew.CheckNativeTeamFallback(ctx) != nil) ||
+			!snajpagentFullMenuAllowsPreset(menu, input.Provider, record.Snapshot.ManagedTeam.Preset) {
 			return config, sessionlaunch.ErrHeld
 		}
 		identity.IRCControlVersion = 2
+		identity.NativeTeamFallback = menu != nil
 	}
 	ini, err := prepareSnajpagentLeadConfig(config, identity, menu)
 	if err != nil {

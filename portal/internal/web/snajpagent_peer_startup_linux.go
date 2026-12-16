@@ -110,7 +110,28 @@ func (s *Server) startSnajpagentIRCMember(ctx context.Context, config Snajpagent
 	if err != nil || checkInstalledSnajpagentEnrollment(ctx, provider, s.config.SnajpagentNew) != nil {
 		return teamruntime.ErrSnajpagentTeamHeld
 	}
-	ini, err := prepareSnajpagentFullIRCConfig(provider, member.Address)
+	installed := s.config.SnajpagentNew
+	if !s.snajpagentNewTeamActionAvailable(ctx, receipt.Snajpagent.NativeTeamFallback) {
+		return teamruntime.ErrSnajpagentTeamHeld
+	}
+	var pin *SnajpagentEnrollmentPin
+	var ini []byte
+	if receipt.Snajpagent.NativeTeamFallback {
+		if _, err := s.installedSnajpagentProviderConfig(receipt); err != nil {
+			return err
+		}
+		pin, err = s.openInstalledSnajpagentNewEnrollment(ctx, receipt)
+		if err != nil || pin == nil {
+			return errors.Join(err, teamruntime.ErrSnajpagentTeamHeld)
+		}
+		defer pin.Close()
+		if err := pin.sampleValid(ctx); err != nil {
+			return err
+		}
+		ini, err = prepareSnajpagentFullFallbackConfig(provider, member.Address, installed.SelectionMenu)
+	} else {
+		ini, err = prepareSnajpagentFullIRCConfig(provider, member.Address)
+	}
 	if err != nil {
 		return err
 	}
@@ -122,12 +143,15 @@ func (s *Server) startSnajpagentIRCMember(ctx context.Context, config Snajpagent
 	if err != nil {
 		return err
 	}
-	launch, err := reserveSnajpagentPeerStart(ctx, op, host, receipt, member, addID, packet, contextDigest, ini)
+	launch, err := reserveSnajpagentPeerStart(ctx, op, host, receipt, member, addID, packet, contextDigest, ini, pin)
 	if err := errors.Join(err, op.Close(ctx)); err != nil {
 		return err
 	}
 	if launch.ref == (supervisor.WorkerRequestRef{}) {
 		return nil
+	}
+	if pin != nil && (!s.snajpagentNewTeamActionAvailable(ctx, true) || pin.check(ctx) != nil) {
+		return teamruntime.ErrSnajpagentTeamHeld
 	}
 	// The supervisor opens this scope again to verify the issued startup.
 	// External Start/Inspect therefore runs after all local guards close.
@@ -138,12 +162,15 @@ func (s *Server) startSnajpagentIRCMember(ctx context.Context, config Snajpagent
 		return errors.Join(err, teamruntime.ErrSnajpagentTeamHeld)
 	}
 	worker := *reply.Receipt
+	if pin != nil && (!s.snajpagentNewTeamActionAvailable(ctx, true) || pin.check(ctx) != nil) {
+		return teamruntime.ErrSnajpagentTeamHeld
+	}
 
 	op, err = openSnajpagentTeamScope(ctx, config, true, true, addID, nil, member.Address)
 	if err != nil {
 		return err
 	}
-	err = completeSnajpagentPeerStart(ctx, op, launch, worker, launch.saved.Anchor)
+	err = completeSnajpagentPeerStart(ctx, op, launch, worker, launch.saved.Anchor, pin)
 	return errors.Join(err, op.Close(ctx))
 }
 
@@ -158,7 +185,7 @@ type snajpagentPeerLaunch struct {
 }
 
 func reserveSnajpagentPeerStart(ctx context.Context, op *SnajpagentTeamScope, host *hostcontroller.Controller,
-	receipt snajpagentCreationReceipt, selection teamruntime.MemberSpec, addID, packet, contextDigest string, ini []byte,
+	receipt snajpagentCreationReceipt, selection teamruntime.MemberSpec, addID, packet, contextDigest string, ini []byte, pin *SnajpagentEnrollmentPin,
 ) (snajpagentPeerLaunch, error) {
 	var launch snajpagentPeerLaunch
 	frontier, err := snajpagentPeerStartupFrontier(ctx, op, receipt)
@@ -166,6 +193,10 @@ func reserveSnajpagentPeerStart(ctx context.Context, op *SnajpagentTeamScope, ho
 		return launch, err
 	}
 	team := receipt.Request.Team
+	mixed := receipt.Snajpagent.NativeTeamFallback
+	if mixed != (pin != nil) || mixed != op.Custody.Spec.Worker.NativeTeamFallback {
+		return launch, teamruntime.ErrSnajpagentTeamHeld
+	}
 	slot := slices.Index(team.AddIDs, addID)
 	if slot < 0 || slot > frontier {
 		return launch, teamruntime.ErrSnajpagentTeamHeld
@@ -184,7 +215,18 @@ func reserveSnajpagentPeerStart(ctx context.Context, op *SnajpagentTeamScope, ho
 		return launch, err
 	}
 	defer leadView.Close()
-	check := func(ctx context.Context) error { return errors.Join(op.Check(ctx), peer(ctx)) }
+	if pin != nil {
+		state, err := leadView.NextState(ctx)
+		if err != nil || !pin.matches(state) {
+			return launch, errors.Join(err, teamruntime.ErrSnajpagentTeamHeld)
+		}
+	}
+	check := func(ctx context.Context) error {
+		if pin != nil && pin.check(ctx) != nil {
+			return teamruntime.ErrSnajpagentTeamHeld
+		}
+		return errors.Join(op.Check(ctx), peer(ctx))
+	}
 	if err := check(ctx); err != nil {
 		return launch, err
 	}
@@ -208,7 +250,8 @@ func reserveSnajpagentPeerStart(ctx context.Context, op *SnajpagentTeamScope, ho
 	stage := supervisor.WorkerRequest{ID: member.AddID, Member: selection.Address, Action: supervisor.WorkerStart,
 		WorkingDirectory: op.Custody.Spec.Worker.WorkingDirectory, ConfigDigest: member.ConfigDigest,
 		Name: op.config.Scope.Slug + "/" + selection.Address, AddID: member.AddID, MemberIncarnation: member.Incarnation,
-		HostContext: packet, HostContextSHA256: contextDigest, IRCControl: true, IRCStartupPeer: true}
+		HostContext: packet, HostContextSHA256: contextDigest, IRCControl: true, IRCStartupPeer: true,
+		NativeTeamFallback: mixed}
 	ref, err := supervisor.MemberStageRef(observed, stage)
 	if err != nil {
 		return launch, err
@@ -312,10 +355,11 @@ func publishSnajpagentPeerAdd(ctx context.Context, op *SnajpagentTeamScope, sele
 }
 
 func completeSnajpagentPeerStart(ctx context.Context, op *SnajpagentTeamScope, launch snajpagentPeerLaunch,
-	worker supervisor.WorkerReceipt, savedAnchor sessionview.StartupAnchor,
+	worker supervisor.WorkerReceipt, savedAnchor sessionview.StartupAnchor, pin *SnajpagentEnrollmentPin,
 ) error {
 	member, found := op.member(launch.ref.Member)
-	if !found || op.Custody.Supervisor != launch.host || worker.RequestID != launch.ref.RequestID {
+	if !found || op.Custody.Supervisor != launch.host || worker.RequestID != launch.ref.RequestID ||
+		op.Custody.Spec.Worker.NativeTeamFallback != (pin != nil) {
 		return teamruntime.ErrSnajpagentTeamHeld
 	}
 	dir := filepath.Join(op.Custody.Spec.InstanceDirectory, "members", member.Selection.Address, "dotdir")
@@ -327,10 +371,17 @@ func completeSnajpagentPeerStart(ctx context.Context, op *SnajpagentTeamScope, l
 	defer view.Close()
 	state, err := view.NextState(ctx)
 	if err != nil || state.Active || !state.Startup.Valid() || state.Startup.ContextSHA256 != member.HostContextSHA256 ||
-		(savedAnchor.Valid() && savedAnchor != state.Startup) {
+		(savedAnchor.Valid() && savedAnchor != state.Startup) ||
+		pin != nil && (!pin.matches(state) || state.Provider != string(providerconfig.Gateway) ||
+			state.Model != member.Selection.Model || state.Effort != member.Selection.Effort) {
 		return errors.Join(err, teamruntime.ErrSnajpagentTeamHeld)
 	}
-	check := func(ctx context.Context) error { return errors.Join(op.Check(ctx), peer(ctx)) }
+	check := func(ctx context.Context) error {
+		if pin != nil && pin.check(ctx) != nil {
+			return teamruntime.ErrSnajpagentTeamHeld
+		}
+		return errors.Join(op.Check(ctx), peer(ctx))
+	}
 	store, err := op.Delivery(ctx)
 	if err != nil {
 		return err

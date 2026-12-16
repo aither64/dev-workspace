@@ -69,6 +69,9 @@ type SnajpagentNewServices struct {
 	// CheckNativeTeam additionally proves that the selected pair can stage
 	// context-bound workers and release a qualified native IRC room.
 	CheckNativeTeam func(context.Context) error
+	// CheckNativeTeamFallback proves that the same package qualified fixed Full
+	// workers with an enrolled native fallback. It grants no provider action.
+	CheckNativeTeamFallback func(context.Context) error
 	// CheckOperator verifies the original request's transport-owned operator
 	// provenance. A nil callback holds operator actions for a qualified pair.
 	CheckOperator func(context.Context) error

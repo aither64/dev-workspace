@@ -14,7 +14,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func TestInstalledSelectableNewJoinsOriginalEnrollment(t *testing.T) {
+func TestInstalledNewJoinsOriginalEnrollment(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
 		stage         sessionlaunch.Phase
@@ -22,6 +22,7 @@ func TestInstalledSelectableNewJoinsOriginalEnrollment(t *testing.T) {
 		badSubmit     bool
 		duringControl bool
 		recover       bool
+		mixed         bool
 	}{
 		{name: "fresh and issued recovery", recover: true},
 		{name: "retained lead", stage: sessionlaunch.LeadProved},
@@ -29,10 +30,12 @@ func TestInstalledSelectableNewJoinsOriginalEnrollment(t *testing.T) {
 		{name: "replaced before cold sample", stage: sessionlaunch.LeadProved, replace: true},
 		{name: "mismatch on dispatch client", stage: sessionlaunch.LeadProved, badSubmit: true},
 		{name: "replacement before Submit", duringControl: true},
+		{name: "mixed Full fresh and issued recovery", mixed: true, recover: true},
+		{name: "mixed Full mismatch on dispatch client", mixed: true, stage: sessionlaunch.LeadProved, badSubmit: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
-			fixture := newPairedNewFixtureWithMenu(t, 2, true)
+			fixture := newPairedNewFixtureWithProviderMode(t, 2, !tc.mixed, tc.mixed)
 			s, receipt, runtime, spec := fixture.server, fixture.receipt, fixture.runtime, fixture.spec
 			services := s.config.SnajpagentNew
 			replaceDirectory := func() error {
@@ -131,7 +134,7 @@ func TestInstalledSelectableNewJoinsOriginalEnrollment(t *testing.T) {
 					directory.Inode++
 				}
 				socket, done := startSnajpagentInitialInputPeer(t, func(w *initialInputWirePeer) error {
-					if err := selectableEnrollmentState(w, fixture, directory); err != nil {
+					if err := qualifiedEnrollmentState(w, fixture, directory); err != nil {
 						return err
 					}
 					id := receipt.Request.InitialInput.OperationID
@@ -205,6 +208,7 @@ func TestInstalledSelectableNewJoinsOriginalEnrollment(t *testing.T) {
 					t.Fatalf("uncertain Submit: phase=%s err=%v", progress.Phase, err)
 				}
 				services.SelectionMenu, services.GatewayTurns = nil, GatewayTurnsRead
+				services.CheckNativeTeamFallback = nil
 				runtime.SelectionMenu, spec.Worker.AllowPrimarySelection = nil, false
 				runtime.gatewayTurns = GatewayTurnsRead
 				runtime.Render = nil
@@ -229,22 +233,28 @@ func fixtureEnrollmentIdentity(fd *os.File) (sessionview.ManagedAuthDirectory, e
 	return sessionview.ManagedAuthDirectory{Device: uint64(stat.Dev), Inode: stat.Ino}, err
 }
 
-func selectableEnrollmentState(w *initialInputWirePeer, fixture *pairedNewFixture, directory sessionview.ManagedAuthDirectory) error {
+func qualifiedEnrollmentState(w *initialInputWirePeer, fixture *pairedNewFixture, directory sessionview.ManagedAuthDirectory) error {
 	owner := fixture.peer.owner
-	if err := w.exchange(initialInputFrame{"type": "hello", "version": 1}, initialInputFrame{
-		"type": "capabilities", "version": 1, "session": owner.SessionID, "instance": owner.InstanceID,
-		"features": []string{"observe", "control", "submit", "receipts", sessionview.GoalPauseCapability, sessionview.GoalReadCapability,
-			sessionview.GoalMutateCapability, sessionview.GoalPolicyCapability, sessionview.SelectPrimaryCapability},
-	}); err != nil {
-		return err
-	}
+	features := []string{"observe", "control", "submit", "receipts", sessionview.GoalPauseCapability}
 	request := fixture.receipt.Request
-	return w.reply(initialInputFrame{"type": "state", "state": initialInputFrame{
+	state := initialInputFrame{
 		"seq": 1, "end": 64, "sha256": strings.Repeat("a", 64), "schema": 4,
 		"active": false, "active_turn_id": nil, "provider": string(request.Profile),
 		"model": request.Model, "effort": request.Effort, "service_tier": "", "active_goal_count": 0, "goal_set_revision": 0,
-		"settings_revision":          strings.Repeat("b", 64),
-		"managed_auth_directory_v1":  initialInputFrame{"dev": fmt.Sprint(directory.Device), "ino": fmt.Sprint(directory.Inode)},
-		sessionview.GoalPolicyMarker: initialInputFrame{"selectable": true, "policy_generation": 0, "enabled": false, "phase": "active"},
-	}})
+		"managed_auth_directory_v1": initialInputFrame{"dev": fmt.Sprint(directory.Device), "ino": fmt.Sprint(directory.Inode)},
+	}
+	if fixture.receipt.Snajpagent.NativeTeamFallback {
+		state["managed_new_off_v1"] = 1
+	} else {
+		features = append(features, sessionview.GoalReadCapability, sessionview.GoalMutateCapability,
+			sessionview.GoalPolicyCapability, sessionview.SelectPrimaryCapability)
+		state["settings_revision"] = strings.Repeat("b", 64)
+		state[sessionview.GoalPolicyMarker] = initialInputFrame{"selectable": true, "policy_generation": 0, "enabled": false, "phase": "active"}
+	}
+	if err := w.exchange(initialInputFrame{"type": "hello", "version": 1}, initialInputFrame{
+		"type": "capabilities", "version": 1, "session": owner.SessionID, "instance": owner.InstanceID, "features": features,
+	}); err != nil {
+		return err
+	}
+	return w.reply(initialInputFrame{"type": "state", "state": state})
 }

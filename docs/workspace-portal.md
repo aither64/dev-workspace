@@ -2478,12 +2478,16 @@ local CLI uses the selected portal executable in the portal's host mount
 namespace outside managed worker units. The Linux kernel must expose the
 connected peer's PID file descriptor for this proof.
 
-To start a Full team, select the fixed gateway and choose a preset under
-**Starting team**. This option requires a native runtime that supports the
-shared IRC room. The portal saves the ordered roster, lead and member settings,
-and each member’s startup ID with the creation request. If you retry, it reuses
-that selection and your original prompt. Keep a portal version that can read
-Full team requests and receipts. Solo sessions keep their existing format.
+In New, select snajpagent, keep the gateway as primary and choose a preset
+under **Starting team**. Full teams start with automatic goals off. If a
+saved draft has automatic goals checked, clear the checkbox before you select
+**Create**. You can still view Goals.
+
+Full teams require a native runtime that supports the shared IRC room. The
+portal saves the ordered roster, lead and member settings, and each member’s
+startup ID with the creation request. If you retry, it reuses that selection
+and your original prompt. Keep a portal version that can read Full team
+requests and receipts. Solo sessions keep their existing format.
 
 In legacy managed Teams, adding a member first reserves its distinct
 conversation. The first formal assignment starts that member and records the
@@ -2497,11 +2501,15 @@ replacement Team must be published before the portal can open its current
 writers. See [Attaching and syncing](dev-sessions.md#attaching-and-syncing) for
 terminal access to the same conversation.
 
-A snajpagent worker can join an IRC room even when the portal cannot show
-its history. Protected IRC history requires a worker configured with the
-gateway alone. If the saved configuration includes a subscription, even
-as a fallback or an unused profile, protected history stays unavailable.
-Granting IRC access or reviving the session preserves that configuration.
+When the workspace enables native fallback for a Full team, each worker can
+use the Codex subscription for one request if the gateway reports an eligible
+outage. The next request starts on the gateway. Private replies stay on the
+gateway. Run `/fallback` in the attached terminal to check the route. The
+portal’s automatic provider switcher skips snajpagent sessions.
+
+Legacy managed IRC workers need a gateway-only configuration for the portal
+to show their protected IRC history. Granting IRC access or reviving a
+session preserves its saved configuration.
 
 ### Team IRC and saved private conversations
 

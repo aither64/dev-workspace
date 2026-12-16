@@ -23,12 +23,21 @@ enrollment, account entitlement and a successful provider request. Keep the
 INI within the host and use the native owner for changes to a running session.
 
 `PrepareFixedGateway` renders the gateway alone for newly frozen fixed Team
-IRC workers. The native protected reader requires retained API-key snapshots
-for every configured provider. The usual subscription stanza would make these
-pages unavailable even with the gateway selected. The launcher still supplies
+IRC workers. The gateway-only protected reader requires retained API-key
+snapshots for every configured provider. A subscription stanza alone makes
+these pages unavailable even with the gateway selected. The launcher still supplies
 the private workspace auth directory. The native auth-directory observation
 is optional for this gateway configuration, and subscription enrollment is a
 separate check for subscription consumers.
+
+For a qualified Full team with native subscription fallback, the portal
+copies the installed launch menu and uses each role's exact gateway model
+and effort as its initial selection. `PrepareSelectable` renders the two
+profiles and the Daybreak selector into that worker's launch digest. Full
+workers keep primary selection locked. The original creation receipt and
+worker stage distinguish this mode from gateway-only Full, including during
+recovery. The selected package must qualify mixed Full before the portal can
+reserve or start those workers.
 
 The portal appends the worker's saved IRC identities before comparing the
 configuration digest. It can reproduce the earlier two-profile INI for a

@@ -250,7 +250,8 @@ func newSnajpagentLaunchSpec(receipt snajpagentCreationReceipt, runtime snajpage
 		spec.Worker.ManagedNewV1, _ = receipt.managedCommitment()
 	}
 	spec.Worker.GoalPolicyV1 = ids.GoalPolicyV1
-	spec.Worker.AllowPrimarySelection = request.Fork == nil && runtime.SelectionMenu != nil
+	spec.Worker.AllowPrimarySelection = request.Team == nil && request.Fork == nil && runtime.SelectionMenu != nil
+	spec.Worker.NativeTeamFallback = ids.NativeTeamFallback
 	spec.Worker.IRCControl = ids.IRCControlVersion != 0
 	if request.Team != nil {
 		spec.Worker.HostContextSHA256 = request.Team.LeadContextSHA256
@@ -791,8 +792,8 @@ func inspectSnajpagentNewProgress(controller *sessionlaunch.Controller, spec ses
 
 func (s *Server) installedSnajpagentNeedsEnrollment(receipt snajpagentCreationReceipt) bool {
 	installed := s.config.SnajpagentNew
-	return installed != nil && (receipt.Request.Profile == providerconfig.Subscription ||
-		installed.SelectionMenu != nil && len(installed.SelectionMenu.Profiles) == 2)
+	return installed != nil && (receipt.Snajpagent.NativeTeamFallback || receipt.Request.Profile == providerconfig.Subscription ||
+		receipt.Request.Team == nil && installed.SelectionMenu != nil && len(installed.SelectionMenu.Profiles) == 2)
 }
 
 // Standalone callers have no operation pin and cannot adopt a worker that
@@ -817,8 +818,8 @@ func prepareSnajpagentLeadConfig(config providerconfig.Config, identity snajpage
 	menu *providerconfig.LaunchMenu,
 ) ([]byte, error) {
 	if identity.IRCControlVersion == 2 {
-		if menu != nil {
-			return nil, sessionlaunch.ErrConflict
+		if identity.NativeTeamFallback {
+			return prepareSnajpagentFullFallbackConfig(config, "lead", menu)
 		}
 		return prepareSnajpagentFullIRCConfig(config, "lead")
 	}
