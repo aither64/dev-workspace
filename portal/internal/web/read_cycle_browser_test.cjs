@@ -8,82 +8,6 @@ const source = fs.readFileSync(__dirname + "/static/app.js", "utf8");
 const tick = () => new Promise(setImmediate);
 const deferred = () => {let resolve, reject; const promise = new Promise((a,b) => {resolve=a;reject=b;}); return {promise,resolve,reject};};
 
-test("protected Team IRC Refresh gives status and its selected page separate through-body deadlines", async t => {
-  t.mock.timers.enable({apis: ["setTimeout"]});
-  const controls = Object.fromEntries(["route", "history", "older", "send", "lookup", "status", "refresh"].map(name => [name, new EventTarget()]));
-  controls.route.replaceChildren = (...options) => {
-    controls.route.options = options;
-    controls.route.selectedOptions = options.slice(0, 1);
-  };
-  controls.route.replaceChildren();
-  controls.history.replaceChildren = () => { controls.history.textContent = ""; };
-  controls.history.prepend = (...nodes) => {
-    controls.history.textContent = nodes.map(node => node.textContent).join("\n") + controls.history.textContent;
-  };
-  const irc = {dataset: {teamIrc: "generation"}, querySelector: selector => controls[selector.slice("[data-irc-".length, -1)]};
-  const panel = {querySelector: () => irc};
-  const calls = [];
-  const send = createRequest(async (_path, {body, signal}) => {
-    const reply = deferred(), json = deferred();
-    calls.push({body: JSON.parse(body), signal, reply, json});
-    return reply.promise;
-  });
-  const start = source.indexOf("  const mountTeamIRC =");
-  const end = source.indexOf("  const mountProtectedWorkerActivity =", start);
-  assert(start >= 0 && end > start);
-  const mount = vm.runInNewContext(source.slice(start, end) + "\nmountTeamIRC", {createReadScope});
-  const reset = mount({panel, send: (body, signal) => send("/team", {body: JSON.stringify(body), signal}),
-    page: {createElement: () => ({dataset: {}})}, browser: {}, active: () => true});
-  const status = {boundary: "boundary", routes: [{token: "route", room: "room", identity: "agent", canSend: false}]};
-  const rows = {rows: [{kind: "message", nick: "test", text: "selected page"}]};
-  const advance = async ms => { t.mock.timers.tick(ms); await tick(); };
-  const headers = call => call.reply.resolve({ok: true, status: 200, json: () => call.json.promise});
-  const refresh = () => controls.refresh.dispatchEvent(new Event("click"));
-
-  try {
-    refresh();
-    await advance(5_678);
-    headers(calls[0]);
-    await advance(9);
-    assert.equal(calls.length, 1);
-    calls[0].json.resolve(status);
-    await tick();
-    assert.deepEqual(calls.map(call => call.body), [
-      {action: "irc-status", address: "lead", irc: {generation: "generation"}},
-      {action: "irc-read", address: "lead", irc: {generation: "generation", route: "route", boundary: "boundary", before: 0}},
-    ]);
-    await advance(2_200);
-    headers(calls[1]);
-    await advance(591);
-    assert.equal(calls[1].signal.aborted, false);
-    calls[1].json.resolve(rows);
-    await tick();
-    assert.equal(controls.history.textContent, "test: selected page");
-
-    refresh();
-    headers(calls[2]);
-    await advance(8_000);
-    assert.equal(calls[2].signal.reason.name, "TimeoutError");
-    calls[2].json.resolve(status);
-    await tick();
-    assert.equal(calls.length, 3, "expired status must not start a read");
-    assert.equal(controls.history.textContent, "");
-    assert.equal(controls.status.textContent, "Conversation backend is unavailable.");
-
-    refresh();
-    headers(calls[3]); calls[3].json.resolve(status);
-    await tick();
-    headers(calls[4]);
-    await advance(8_000);
-    assert.equal(calls[4].signal.reason.name, "TimeoutError");
-    calls[4].json.resolve(rows);
-    await tick();
-    assert.equal(calls.length, 5);
-    assert.equal(controls.history.textContent, "");
-    assert.equal(controls.status.textContent, "Conversation backend is unavailable.");
-  } finally { reset(); }
-});
-
 test("only entering Conversation schedules an immediate snapshot, independently of layout", () => {
   const slice = (start, end) => {
     const first = source.indexOf(start), last = source.indexOf(end, first + start.length);
@@ -1126,4 +1050,296 @@ test("a lost pre-journal revive retry never adopts unrelated or unchanged operat
     assert.equal(h.api.last().state,"failed");
     assert.equal([...h.timers.values()].some(timer=>timer.delay===1200),false);
   }
+});
+
+function teamIRCLane({generation = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", scope = "original-team",
+  records = new Map(), blocked = false, uuid = "12345678-4321-4321-4321-123456789abc", transport} = {}) {
+  const calls = [], controls = new Map();
+  let active = true;
+  const node = () => ({dataset: {}, hidden: false, disabled: false, selected: false, textContent: "", value: "",
+    listeners: {}, options: [], children: [],
+    addEventListener(name, listener) { this.listeners[name] = listener; },
+    replaceChildren(...children) { this.options = children; this.children = children; },
+    prepend(...children) { this.children.unshift(...children); },
+    hasAttribute(name) { return name === "data-irc-live" && this.live === true; },
+    get selectedOptions() { return this.options.filter(option => option.value === this.value); },
+  });
+  const control = name => {
+    if (!controls.has(name)) controls.set(name, node());
+    return controls.get(name);
+  };
+  const element = {dataset: {teamIrc: generation}, querySelector: control};
+  const panel = {dataset: {protectedTeam: scope}, querySelector: () => element};
+  const mode = control("[data-irc-mode]"), seat = control("[data-irc-seat]");
+  const route = control("[data-irc-route]"), form = control("[data-irc-send]");
+  const history = control("[data-irc-history]"), lookup = control("[data-irc-lookup]");
+  mode.value = generation ? "live" : "saved";
+  seat.options = [{...node(), value: "lead"}, Object.assign(node(), {value: "implementer0", live: true}),
+    Object.assign(node(), {value: "implementer1"})];
+  seat.value = "lead";
+  form.elements = {message: node()};
+  form.reset = () => { form.elements.message.value = ""; };
+  const assets = {createDurableAttemptStore: ({key, decode}) => ({
+    load() {
+      if (blocked === "load") return null;
+      const attempt = records.get(key);
+      if (!attempt) return [];
+      const value = decode(attempt.id, attempt);
+      return value ? [value] : null;
+    },
+    store(attempt) { if (blocked === "write") return false; records.set(key, {...attempt}); return true; },
+    remove(id) { return records.get(key)?.id === id && records.delete(key); },
+  })};
+  const start = source.indexOf("  const mountTeamIRC =");
+  const end = source.indexOf("  const mountProtectedWorkerActivity", start);
+  const mount = vm.runInNewContext(source.slice(start, end) + "\nmountTeamIRC", {createReadScope});
+  const clear = mount({panel, page: {createElement: node}, assets,
+    browser: {sessionStorage: {}, crypto: {randomUUID: () => uuid}},
+    active: () => active, send(body, signal) {
+      if (transport) return transport(body, signal);
+      const result = deferred();
+      calls.push({body: JSON.parse(JSON.stringify(body)), signal, ...result});
+      return result.promise;
+    }});
+  return {calls, records, panel, route, form, lookup, history, status: control("[data-irc-status]"),
+    selectMode(value) { mode.value = value; mode.listeners.change(); },
+    selectSeat(value) { seat.value = value; seat.listeners.change(); },
+    refresh() { return control("[data-irc-refresh]").listeners.click(); },
+    select(value) { route.value = value; return route.listeners.change(); },
+    pageOlder() { return control("[data-irc-older]").listeners.click(); },
+    submit(text) { form.elements.message.value = text; return form.listeners.submit({preventDefault() {}}); },
+    check() { return lookup.listeners.click(); },
+    leave() { active = false; clear(); }};
+}
+
+test("protected Team IRC Refresh gives status and its selected page separate through-body deadlines", async t => {
+  t.mock.timers.enable({apis: ["setTimeout"]});
+  const calls = [];
+  const send = createRequest(async (_path, {body, signal}) => {
+    const reply = deferred(), json = deferred();
+    calls.push({body: JSON.parse(body), signal, reply, json});
+    return reply.promise;
+  });
+  const generation = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+  const h = teamIRCLane({generation, transport: (body, signal) => send("/team", {body: JSON.stringify(body), signal})});
+  const status = {boundary:"boundary", routes:[{token:"route", key:"same-route", room:"room", identity:"agent", canSend:false}]};
+  const rows = {rows:[{kind:"message", nick:"test", text:"selected page"}]};
+  const advance = async ms => { t.mock.timers.tick(ms); await tick(); };
+  const headers = call => call.reply.resolve({ok:true, status:200, json:() => call.json.promise});
+  const openRoute = async () => {
+    const first = calls.length;
+    const refresh = h.refresh();
+    headers(calls[first]); calls[first].json.resolve(status);
+    await refresh;
+    assert.equal(calls.length, first + 1);
+    const select = h.select("route");
+    headers(calls[first + 1]); calls[first + 1].json.resolve(rows);
+    await select;
+    calls.length = 0;
+  };
+
+  try {
+    await openRoute();
+    const refresh = h.refresh();
+    await advance(5_678);
+    headers(calls[0]);
+    await advance(9);
+    assert.equal(calls.length, 1);
+    calls[0].json.resolve(status);
+    await tick();
+    assert.deepEqual(calls.map(call => call.body), [
+      {action:"irc-status", address:"lead", irc:{generation}},
+      {action:"irc-read", address:"lead", irc:{generation, route:"route", boundary:"boundary", before:0}},
+    ]);
+    await advance(2_200);
+    headers(calls[1]);
+    await advance(591);
+    assert.equal(calls[1].signal.aborted, false);
+    calls[1].json.resolve(rows);
+    await refresh;
+    assert.equal(h.history.children[0].textContent, "test: selected page");
+
+    const expiredStatus = h.refresh();
+    headers(calls[2]);
+    await advance(8_000);
+    assert.equal(calls[2].signal.reason.name, "TimeoutError");
+    calls[2].json.resolve(status);
+    await expiredStatus;
+    assert.equal(calls.length, 3, "expired status must not start a read");
+    assert.equal(h.history.children.length, 0);
+    assert.equal(h.status.textContent, "Conversation backend is unavailable.");
+
+    await openRoute();
+    const expiredRead = h.refresh();
+    headers(calls[0]); calls[0].json.resolve(status);
+    await tick();
+    headers(calls[1]);
+    await advance(8_000);
+    assert.equal(calls[1].signal.reason.name, "TimeoutError");
+    calls[1].json.resolve(rows);
+    await expiredRead;
+    assert.equal(calls.length, 2);
+    assert.equal(h.history.children.length, 0);
+    assert.equal(h.status.textContent, "Conversation backend is unavailable.");
+  } finally { h.leave(); }
+});
+
+test("Team IRC saved queries select one original operator seat and exact conversation on demand", async () => {
+  const h = teamIRCLane();
+  assert.equal(h.calls.length, 0);
+  h.selectMode("saved"); h.selectSeat("implementer1");
+  assert.equal(h.calls.length, 0);
+  const refresh = h.refresh();
+  assert.deepEqual(h.calls[0].body, {action:"irc-status", address:"implementer1", irc:{retained:true}});
+  const first = {token:"first", key:"11111111", peer:"repeat", identity:"operator"};
+  const second = {token:"second", key:"22222222", peer:"repeat", identity:"operator"};
+  h.calls[0].resolve({routes:[first, second], boundary:"cut"});
+  await refresh;
+  assert.equal(h.calls.length, 1);
+  assert.notEqual(h.route.options[1].textContent, h.route.options[2].textContent);
+
+  const read = h.select("second");
+  assert.deepEqual(h.calls[1].body, {action:"irc-read", address:"implementer1", irc:{retained:true, route:"second", boundary:"cut", before:0}});
+  h.calls[1].resolve({rows:[], more:true, before:8});
+  await read;
+  const older = h.pageOlder();
+  assert.equal(h.calls[2].body.irc.before, 8);
+  h.selectSeat("lead");
+  assert(h.calls[2].signal.aborted);
+  h.calls[2].resolve({rows:[{kind:"message", nick:"repeat", text:"old seat"}]});
+  await older;
+  assert.equal(h.history.children.length, 0);
+  assert.equal(h.calls.length, 3);
+
+  h.selectSeat("implementer1");
+  const repeat = h.refresh();
+  h.calls[3].resolve({routes:[first, second], boundary:"cut"});
+  await repeat;
+  const open = h.select("second");
+  h.calls[4].resolve({rows:[{kind:"message", nick:"repeat", text:"own history"}]});
+  await open;
+  assert.equal(h.history.children[0].textContent, "repeat: own history");
+  assert(h.form.hidden);
+  const changed = h.refresh();
+  h.calls[5].resolve({routes:[first], boundary:"fresh cut"});
+  await changed;
+  assert.equal(h.route.value, "");
+  assert.equal(h.history.children.length, 0);
+  assert.equal(h.calls.length, 6);
+});
+
+async function selectLiveIRC(h, address = "implementer0") {
+  h.selectSeat(address);
+  const refresh = h.refresh();
+  h.calls.at(-1).resolve({routes:[{token:"room", room:"#team", identity:"operator", canSend:true}], boundary:"live-cut"});
+  await refresh;
+  const read = h.select("room");
+  h.calls.at(-1).resolve({rows:[]});
+  await read;
+}
+
+test("Team IRC reload and withdrawal preserve only the original Send locator", async () => {
+  const h = teamIRCLane();
+  await selectLiveIRC(h);
+  const send = h.submit("fixture private message");
+  const original = h.calls.at(-1);
+  assert.equal(original.body.action, "irc-send");
+  assert.equal(original.body.address, "implementer0");
+  assert.deepEqual([...h.records.values()][0], {id:"12345678-4321-4321-4321-123456789abc",
+    address:"implementer0", generation:original.body.irc.generation});
+  original.reject(new Error("lost response"));
+  await send;
+
+  const reopened = teamIRCLane({generation:"", records:h.records});
+  assert.equal(reopened.calls.length, 0);
+  assert.equal(reopened.lookup.hidden, false);
+  reopened.selectSeat("lead");
+  const lookup = reopened.check();
+  const recovery = reopened.calls[0];
+  assert.deepEqual(recovery.body, {action:"irc-lookup", address:original.body.address,
+    irc:{generation:original.body.irc.generation}, messageId:original.body.messageId});
+  recovery.resolve({state:"unknown"});
+  await lookup;
+  assert.equal(h.records.size, 1);
+  const final = reopened.check();
+  reopened.calls[1].resolve({state:"accepted"});
+  await final;
+  assert.equal(h.records.size, 0);
+  assert(reopened.lookup.hidden);
+});
+
+test("Team IRC regrant and scope changes cannot inherit a pending Send", async () => {
+  const h = teamIRCLane();
+  await selectLiveIRC(h);
+  const old = h.submit("old message");
+  const first = h.calls.at(-1);
+  const other = teamIRCLane({scope:"replacement-team", records:h.records});
+  assert(other.lookup.hidden);
+  const restored = teamIRCLane({generation:"bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", records:h.records,
+    uuid:"11223344-5566-7788-99aa-bbccddeeff00"});
+  assert(restored.lookup.hidden);
+  assert.equal(restored.calls.length, 0);
+  await selectLiveIRC(restored, "lead");
+  const send = restored.submit("new explicit message");
+  const replacement = restored.calls.at(-1);
+  assert.equal(replacement.body.address, "lead");
+  assert.notEqual(replacement.body.irc.generation, first.body.irc.generation);
+  assert.notEqual(replacement.body.messageId, first.body.messageId);
+  first.resolve({state:"accepted"});
+  await old;
+  assert.equal([...restored.records.values()][0].generation, replacement.body.irc.generation);
+  replacement.resolve({state:"refused"});
+  await send;
+  assert.equal(restored.records.size, 0);
+});
+
+test("Team IRC suppresses Send when the prior receipt cannot be saved", async () => {
+  const h = teamIRCLane({blocked:"write"});
+  await selectLiveIRC(h);
+  const reads = h.calls.length;
+  await h.submit("unsent message");
+  assert.equal(h.calls.length, reads);
+  assert.equal(h.records.size, 0);
+  assert(h.form.hidden);
+});
+
+test("saved Team IRC shows each outgoing Send once across pages and query selections", async () => {
+  const h = teamIRCLane({generation:""});
+  const refresh = h.refresh();
+  h.calls[0].resolve({routes:[
+    {token:"query-a", key:"11111111", peer:"repeat", identity:"operator"},
+    {token:"query-b", key:"22222222", peer:"repeat", identity:"operator"},
+  ], boundary:"cut"});
+  await refresh;
+
+  const id = "1".repeat(32);
+  const sameText = "synthetic repeat";
+  const send = (state, send_id = id) => ({kind:"message", direction:"outgoing", nick:"lead-op",
+    text:sameText, send_id, state, stream:"", sequence:0});
+  const visible = () => h.history.children.map(row => row.textContent);
+  const read = h.select("query-a");
+  h.calls[1].resolve({rows:[send("pending"), send("written"), send("acknowledged"),
+    {kind:"notice", direction:"incoming", nick:"remote-agent", text:sameText, send_id:id, stream:"", sequence:0},
+    send("acknowledged", "2".repeat(32))], more:true, before:8});
+  await read;
+  assert.deepEqual(visible(), ["lead-op: synthetic repeat", "remote-agent: synthetic repeat", "lead-op: synthetic repeat"]);
+
+  const sparse = h.pageOlder();
+  assert.equal(h.calls[2].body.irc.before, 8);
+  h.calls[2].resolve({rows:[], more:true, before:4});
+  await sparse;
+  assert.equal(visible().length, 3);
+
+  const older = h.pageOlder();
+  assert.equal(h.calls[3].body.irc.before, 4);
+  h.calls[3].resolve({rows:[send("written"), send("pending", "3".repeat(32)), {kind:"history_ready", gap:true}]});
+  await older;
+  assert.deepEqual(visible(), ["lead-op: synthetic repeat", "lead-op: synthetic repeat",
+    "remote-agent: synthetic repeat", "lead-op: synthetic repeat"]);
+  assert.equal(h.status.textContent, "Message or tool history is incomplete.");
+
+  const switched = h.select("query-b");
+  h.calls[4].resolve({rows:[send("acknowledged")]});
+  await switched;
+  assert.deepEqual(visible(), ["lead-op: synthetic repeat"]);
 });

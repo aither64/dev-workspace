@@ -13,7 +13,10 @@ import (
 	"unicode/utf8"
 )
 
-const IRCReadCapability = "irc_read"
+const (
+	IRCReadCapability    = "irc_read"
+	IRCPrivateCapability = "irc_private_v1"
+)
 
 var ErrIRCHistoryUnavailable = errors.New("native IRC history is unavailable")
 
@@ -99,6 +102,38 @@ func (c *Client) IRCRoutes(ctx context.Context, endpoint string) ([]IRCObservati
 		}
 	}
 	return selected, nil
+}
+
+func (c *Client) SupportsPrivateIRC() bool {
+	return c.Supports(IRCPrivateCapability) && c.Supports(IRCReadCapability)
+}
+
+// RetainedIRCRoutes only exposes the local human participant's saved queries.
+func (c *Client) RetainedIRCRoutes(ctx context.Context, endpoint string) ([]IRCObservation, error) {
+	if !c.SupportsPrivateIRC() {
+		return nil, ErrUnsupported
+	}
+	routes, err := c.IRCRoutes(ctx, endpoint)
+	if err != nil {
+		return nil, err
+	}
+	var saved []IRCObservation
+	seen := make(map[IRCRoute]bool)
+	for _, route := range routes {
+		if !retainedIRCQuery(route) {
+			continue
+		}
+		if seen[route.Route] {
+			return nil, ErrProtocol
+		}
+		seen[route.Route] = true
+		saved = append(saved, route)
+	}
+	return saved, nil
+}
+
+func retainedIRCQuery(route IRCObservation) bool {
+	return route.Route.Identity == "operator" && route.Route.Peer != "" && route.Route.Room == ""
 }
 
 func decodeIRCObservations(state message) ([]IRCObservation, error) {
@@ -242,6 +277,22 @@ type IRCPage struct {
 // ReadIRC is a bounded passive page from the same admitted owner. The
 // qualified native producer masks whole chat rows before release.
 func (c *Client) ReadIRC(ctx context.Context, target IRCObservation, watermark DirectWatermark, before uint64) (IRCPage, error) {
+	return c.readIRC(ctx, target, watermark, before, false)
+}
+
+// ReadRetainedIRC reads only the original local operator query. It does not
+// acquire the input controller or ask native to reopen any transport.
+func (c *Client) ReadRetainedIRC(ctx context.Context, target IRCObservation, watermark DirectWatermark, before uint64) (IRCPage, error) {
+	if !c.SupportsPrivateIRC() {
+		return IRCPage{}, ErrUnsupported
+	}
+	if !retainedIRCQuery(target) {
+		return IRCPage{}, ErrInvalidInput
+	}
+	return c.readIRC(ctx, target, watermark, before, true)
+}
+
+func (c *Client) readIRC(ctx context.Context, target IRCObservation, watermark DirectWatermark, before uint64, retained bool) (IRCPage, error) {
 	if !c.Supports(IRCReadCapability) {
 		return IRCPage{}, ErrUnsupported
 	}
@@ -256,8 +307,12 @@ func (c *Client) ReadIRC(ctx context.Context, target IRCObservation, watermark D
 	if !c.hasIRCRoute(target, false) || !c.matchesIRCWatermark(watermark) {
 		return IRCPage{}, ErrIdentity
 	}
-	if err := c.send(ctx, map[string]any{"type": "irc_read", "session": c.identity.SessionID, "instance": c.identity.InstanceID,
-		"watermark": watermark, "route": target.Route.fields(), "before": before}); err != nil {
+	request := map[string]any{"type": "irc_read", "session": c.identity.SessionID, "instance": c.identity.InstanceID,
+		"watermark": watermark, "route": target.Route.fields(), "before": before}
+	if retained {
+		request["retained"] = 1
+	}
+	if err := c.send(ctx, request); err != nil {
 		return IRCPage{}, err
 	}
 	reply, err := c.expect(ctx, "irc_read", "")
@@ -273,7 +328,17 @@ func (c *Client) ReadIRC(ctx context.Context, target IRCObservation, watermark D
 	var w DirectWatermark
 	var rawRows []json.RawMessage
 	route, routeErr := decodeIRCRoute(reply["route"])
-	if len(reply) != 9 || !reply.read("status", &status) || status != "ok" ||
+	wantFields := 9
+	if retained {
+		wantFields++
+		var echoed int
+		if !reply.read("retained", &echoed) || echoed != 1 {
+			return IRCPage{}, c.fail(ctx, ErrProtocol)
+		}
+	} else if reply["retained"] != nil {
+		return IRCPage{}, c.fail(ctx, ErrProtocol)
+	}
+	if len(reply) != wantFields || !reply.read("status", &status) || status != "ok" ||
 		!reply.read("session", &owner.SessionID) || !reply.read("instance", &owner.InstanceID) || owner != c.identity ||
 		!reply.read("watermark", &w) || w != watermark || routeErr != nil || route != target.Route ||
 		!reply.read("rows", &rawRows) || rawRows == nil || !reply.read("next_before", &page.NextBefore) || !reply.read("more", &page.More) ||

@@ -201,7 +201,8 @@ func SnajpagentSupervisorTeam(config SnajpagentTeamConfig, helper string) *super
 				return err
 			}
 			defer func() { resultErr = errors.Join(resultErr, op.Close(ctx)) }()
-			if op.Roster == nil || op.Roster.IRC == nil || !op.Custody.Spec.Worker.IRCControl {
+			if op.Roster == nil || op.Roster.IRC == nil || !op.Custody.Spec.Worker.IRCControl ||
+				wire.Operation == "irc-activate" && !snajpagentFixedIRCWorker(op.Custody.Spec.Worker) {
 				return teamruntime.ErrSnajpagentTeamHeld
 			}
 			grant := op.Roster.IRC

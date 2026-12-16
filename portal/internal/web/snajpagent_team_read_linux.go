@@ -346,6 +346,7 @@ func (s *Server) setSnajpagentTeamPage(ctx context.Context, r *http.Request, dat
 		}
 		view.Rows = append(view.Rows, row)
 	}
+	data.TeamIRCSaved = roster.Revision != 0 && snajpagentFixedIRCWorker(lead.custody.Spec.Worker)
 	if roster.IRC != nil && roster.IRC.State != "revoked" {
 		data.TeamIRCMember, data.TeamIRCGeneration = roster.IRC.Member, roster.IRC.Generation
 	}

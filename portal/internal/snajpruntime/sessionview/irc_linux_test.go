@@ -54,3 +54,97 @@ func TestManagedIRCStateIgnoresOrdinaryTCPEndpoint(t *testing.T) {
 		t.Fatalf("ordinary endpoint escaped managed IRC scope: %v, %d routes", err, len(routes))
 	}
 }
+
+func TestRetainedIRCReadNegotiatesExactModeAndCut(t *testing.T) {
+	const endpoint = "team/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	cut := DirectWatermark{Sequence: 11, End: 4096, SHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+	local := IRCRoute{Connection: "11111111111111111111111111111111", Conversation: "22222222222222222222222222222222",
+		Generation: 3, Identity: "operator", Peer: "agent_test"}
+	second := local
+	second.Conversation = "33333333333333333333333333333333"
+	agent := local
+	agent.Identity, agent.Conversation = "agent", "44444444444444444444444444444444"
+	for _, tc := range []struct {
+		name    string
+		live    bool
+		feature bool
+		route   IRCRoute
+		mutate  func(wireObject)
+		want    error
+	}{
+		{name: "retained", feature: true, route: local},
+		{name: "second query same peer", feature: true, route: second},
+		{name: "live", live: true, route: local},
+		{name: "old native", route: local, want: ErrUnsupported},
+		{name: "agent seat", feature: true, route: agent, want: ErrInvalidInput},
+		{name: "no read echo", feature: true, route: local, mutate: func(reply wireObject) { delete(reply, "retained") }, want: ErrProtocol},
+		{name: "noninteger echo", feature: true, route: local, mutate: func(reply wireObject) { reply["retained"] = true }, want: ErrProtocol},
+		{name: "live response changed mode", live: true, route: local, mutate: func(reply wireObject) { reply["retained"] = 1 }, want: ErrProtocol},
+		{name: "reply changed route", feature: true, route: local, mutate: func(reply wireObject) { reply["route"] = second.fields() }, want: ErrProtocol},
+		{name: "reply changed boundary", feature: true, route: local, mutate: func(reply wireObject) {
+			reply["watermark"] = DirectWatermark{Sequence: cut.Sequence + 1, End: cut.End, SHA256: cut.SHA256}
+		}, want: ErrProtocol},
+		{name: "exclusive cursor", feature: true, route: local, mutate: func(reply wireObject) { reply["next_before"] = 8 }, want: ErrProtocol},
+		{name: "owner lost read permission", feature: true, route: local, mutate: func(reply wireObject) {
+			clear(reply)
+			reply["type"], reply["status"] = "irc_read", "unavailable"
+		}, want: ErrIRCHistoryUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			socket := startOwner(t, func(o ownerFixture) {
+				features := []string{IRCReadCapability}
+				if tc.feature {
+					features = append(features, IRCPrivateCapability)
+				}
+				o.hello(features...)
+				state := nativeState(int(cut.Sequence), int(cut.End), cut.SHA256, false)
+				queries := make([]wireObject, 0, 3)
+				for _, route := range []IRCRoute{local, second, agent} {
+					queries = append(queries, wireObject{"endpoint": endpoint, "route": route.fields(),
+						"connected": wireObject{"agent": nil, "operator": false}})
+				}
+				state["state"].(wireObject)["queries"] = queries
+				o.reply(state)
+				if tc.want == ErrInvalidInput || tc.want == ErrUnsupported {
+					o.wantClose()
+					return
+				}
+				request := wireObject{"type": "irc_read", "session": testSession, "instance": testInstance, "watermark": cut,
+					"route": tc.route.fields(), "before": 8}
+				reply := wireObject{"type": "irc_read", "status": "ok", "session": testSession, "instance": testInstance,
+					"watermark": cut, "route": tc.route.fields(), "rows": []IRCRow{}, "next_before": 4, "more": true}
+				if !tc.live {
+					request["retained"], reply["retained"] = 1, 1
+				}
+				o.want(request)
+				if tc.mutate != nil {
+					tc.mutate(reply)
+				}
+				o.reply(reply)
+				o.wantClose()
+			})
+			client := dialTestOwner(t, socket)
+			if _, err := client.NextState(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if tc.feature {
+				routes, err := client.RetainedIRCRoutes(t.Context(), endpoint)
+				if err != nil || len(routes) != 2 || routes[0].Route != local || routes[1].Route != second || routes[0].Connected {
+					t.Fatalf("local saved queries: count %d, error %v", len(routes), err)
+				}
+			}
+			target := IRCObservation{Route: tc.route, Endpoint: endpoint}
+			read := client.ReadRetainedIRC
+			if tc.live {
+				read = client.ReadIRC
+			}
+			page, err := read(t.Context(), target, cut, 8)
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("read error = %v, want %v", err, tc.want)
+			}
+			if err == nil && (len(page.Rows) != 0 || !page.More || page.NextBefore != 4) {
+				t.Fatalf("sparse page = %+v", page)
+			}
+		})
+	}
+}

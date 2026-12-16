@@ -187,7 +187,7 @@ func (s *workerServer) handleIRC(ctx context.Context, request IRCWireRequest) IR
 				if err != nil {
 					return err
 				}
-				if state.Active {
+				if !view.SupportsPrivateIRC() || state.Active {
 					return ErrIdentity
 				}
 			}

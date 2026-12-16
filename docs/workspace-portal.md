@@ -2495,6 +2495,40 @@ gateway alone. If the saved configuration includes a subscription, even
 as a fallback or an unused profile, protected history stays unavailable.
 Granting IRC access or reviving the session preserves that configuration.
 
+### Team IRC and saved private conversations
+
+The Team IRC grant applies to the selected lead and ready member. Both
+writers must support private IRC before the supervisor attaches the streams.
+Use a room mention or a formal assignment for shared work. A private message
+to an agent can start a separate reply-only request. The agent can reply to
+the sender with an IRC notice. Messages between human operators stay in chat.
+
+Open a live query in the terminal for the lead or member whose operator seat
+you want to use. In the portal's **Team IRC** panel, choose **Live IRC**, select
+that operator seat and click **Refresh**. Select the conversation you opened
+before sending. **Accepted locally** means the local writer committed the Send
+receipt. Peer delivery and agent processing have their own outcomes. If the
+Send outcome is unknown, use **Check delivery** for that attempt. You can still
+check delivery after you disable Team IRC, up until you enable it again.
+Keep the original tab open so the browser can find the receipt after a
+reload. If delivery remains uncertain, keep the receipt for recovery and
+avoid sending the message again.
+
+To reopen a local private conversation, choose **Saved private conversations**
+and the original operator seat. Click **Refresh**, select the exact
+conversation and use **Load older** for earlier messages. The picker
+distinguishes separate conversations with the same peer. Saved reads use the
+participant's own journal and can work after disconnection or withdrawal.
+After Archive, they require a separately authorized Revive with a verified
+successor for the same conversation. A Fork or replacement member has its own
+scope. Reading saved history never reconnects to IRC or resends messages.
+
+Only the authenticated operator can use the portal picker. It exposes that
+seat's operator queries. Agent correspondence stays with the agent's private
+reply request. Local files and owner sockets remain accessible to processes
+running as the trusted workspace account. People sharing that login share
+the same access.
+
 ## Team activity statistics
 
 The Team tab shows activity separately from roster state for the lead and every

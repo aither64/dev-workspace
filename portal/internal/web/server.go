@@ -385,6 +385,7 @@ type pageData struct {
 	ProtectedProviderSettings         string
 	ProtectedProviderWrite            bool
 	TeamIRCMember, TeamIRCGeneration  string
+	TeamIRCSaved                      bool
 	TeamOperatorScope                 string
 }
 
@@ -2995,7 +2996,8 @@ type teamRequestBody struct {
 }
 
 type teamIRCRequest struct {
-	Generation string `json:"generation"`
+	Generation string `json:"generation,omitempty"`
+	Retained   bool   `json:"retained,omitempty"`
 	Route      string `json:"route,omitempty"`
 	Boundary   string `json:"boundary,omitempty"`
 	Before     uint64 `json:"before,omitempty"`

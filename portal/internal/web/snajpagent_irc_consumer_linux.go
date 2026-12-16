@@ -19,6 +19,16 @@ import (
 	"github.com/aither64/dev-workspace/portal/internal/teamruntime"
 )
 
+type snajpagentIRCRouteView struct {
+	Token     string `json:"token"`
+	Key       string `json:"key,omitempty"`
+	Identity  string `json:"identity"`
+	Room      string `json:"room,omitempty"`
+	Peer      string `json:"peer,omitempty"`
+	Connected bool   `json:"connected"`
+	CanSend   bool   `json:"canSend"`
+}
+
 func (s *Server) snajpagentIRCAction(ctx context.Context, w http.ResponseWriter, config SnajpagentTeamConfig, request teamRequestBody) error {
 	send := request.Action == "irc-send"
 	read := request.Action == "irc-read"
@@ -28,12 +38,19 @@ func (s *Server) snajpagentIRCAction(ctx context.Context, w http.ResponseWriter,
 		request.modelProvided || request.effortProvided || request.ConfirmIRC || (!send && request.Message != "") {
 		return teamruntime.ErrSnajpagentTeamPolicy
 	}
+	if request.IRC.Retained {
+		if send || lookup || request.IRC.Generation != "" || request.MessageID != "" ||
+			(!read && (request.IRC.Route != "" || request.IRC.Boundary != "" || request.IRC.Before != 0)) {
+			return teamruntime.ErrSnajpagentTeamPolicy
+		}
+		return s.snajpagentRetainedIRC(ctx, w, config, request)
+	}
 	op, err := OpenSnajpagentTeamScope(ctx, config, send, false, "", nil)
 	if err != nil {
 		return err
 	}
 	defer op.Close(ctx)
-	if op.Roster == nil || op.Roster.IRC == nil {
+	if op.Roster == nil || op.Roster.IRC == nil || !lookup && !snajpagentFixedIRCWorker(op.Custody.Spec.Worker) {
 		return teamruntime.ErrSnajpagentTeamHeld
 	}
 	grant := *op.Roster.IRC
@@ -59,6 +76,9 @@ func (s *Server) snajpagentIRCAction(ctx context.Context, w http.ResponseWriter,
 			return err
 		}
 		defer closePeers()
+		if !lookup && !snajpagentIRCPrivatePair(leadView, memberView) {
+			return teamruntime.ErrSnajpagentTeamHeld
+		}
 		client, checkPeer = leadView, peers
 		if request.Address != "lead" {
 			caller, owner, client = member.Caller, member.Worker.Owner, memberView
@@ -103,15 +123,7 @@ func (s *Server) snajpagentIRCAction(ctx context.Context, w http.ResponseWriter,
 	if err != nil {
 		return err
 	}
-	type routeView struct {
-		Token     string `json:"token"`
-		Identity  string `json:"identity"`
-		Room      string `json:"room,omitempty"`
-		Peer      string `json:"peer,omitempty"`
-		Connected bool   `json:"connected"`
-		CanSend   bool   `json:"canSend"`
-	}
-	public := make([]routeView, 0, len(routes))
+	public := make([]snajpagentIRCRouteView, 0, len(routes))
 	var selected sessionview.IRCObservation
 	for _, route := range routes {
 		if route.Route.Room == "" && route.Route.Peer == "" {
@@ -120,7 +132,8 @@ func (s *Server) snajpagentIRCAction(ctx context.Context, w http.ResponseWriter,
 		// Freeze only the designated room or current Team's other local
 		// identity. A native route object alone confers no cross-peer right.
 		if route.Route.Room != "" && route.Route.Room != "#team" ||
-			route.Route.Peer != "" && !snajpagentTeamIRCPeer(route.Route.Peer, request.Address, op.Roster.LeadIncarnation, grant.MemberIncarnation) {
+			route.Route.Peer != "" && (route.Route.Identity != "operator" ||
+				!snajpagentTeamIRCPeer(route.Route.Peer, request.Address, op.Roster.LeadIncarnation, grant.MemberIncarnation)) {
 			continue
 		}
 		token := s.signedSnajpagentIRC([]any{caller.Session, caller.Incarnation, caller.Owner, grant.Generation, route.Route})
@@ -129,7 +142,8 @@ func (s *Server) snajpagentIRCAction(ctx context.Context, w http.ResponseWriter,
 		}
 		canSend := route.Connected && route.Route.Identity == "operator" && (route.Route.Room == "" || route.Joined) &&
 			s.snajpagentGatewayTurns() == GatewayTurnsWrite
-		public = append(public, routeView{token, route.Route.Identity, route.Route.Room, route.Route.Peer, route.Connected, canSend})
+		public = append(public, snajpagentIRCRouteView{Token: token, Identity: route.Route.Identity,
+			Room: route.Route.Room, Peer: route.Route.Peer, Connected: route.Connected, CanSend: canSend})
 	}
 	watermark := sessionview.DirectWatermark{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}
 	boundary := s.signedSnajpagentIRC([]any{caller.Owner, grant.Generation, watermark})
@@ -137,7 +151,7 @@ func (s *Server) snajpagentIRCAction(ctx context.Context, w http.ResponseWriter,
 		if err := check(ctx); err != nil {
 			return err
 		}
-		s.publishSnajpagentTeamJSON(ctx, w, map[string]any{"routes": public, "boundary": boundary})
+		s.publishSnajpagentTeamJSON(ctx, w, map[string]any{"routes": public, "boundary": boundary}, check)
 		return nil
 	}
 	if selected.Route == (sessionview.IRCRoute{}) || request.IRC.Boundary != boundary {
@@ -158,7 +172,8 @@ func (s *Server) snajpagentIRCAction(ctx context.Context, w http.ResponseWriter,
 			return teamruntime.ErrSnajpagentTeamHeld
 		}
 		s.publishSnajpagentTeamJSON(ctx, w, map[string]any{"rows": page.Rows, "before": page.NextBefore,
-			"more": page.More, "streamReset": page.StreamReset, "boundary": boundary})
+			"more": page.More, "streamReset": page.StreamReset, "boundary": boundary},
+			func(ctx context.Context) error { return errors.Join(check(ctx), pin.Recheck(ctx)) })
 		return nil
 	}
 	outcome, err := s.submitSnajpagentIRC(ctx, op, caller, owner, client, selected, request, grant, check)
@@ -167,6 +182,134 @@ func (s *Server) snajpagentIRCAction(ctx context.Context, w http.ResponseWriter,
 	}
 	s.publishSnajpagentTeamJSON(ctx, w, map[string]string{"state": outcome})
 	return nil
+}
+
+// A saved query belongs to the original local seat. The grant can change
+// independently of that journal and is never used to recover its audience.
+func (s *Server) snajpagentRetainedIRC(ctx context.Context, w http.ResponseWriter, config SnajpagentTeamConfig, request teamRequestBody) error {
+	ctx, cancel := context.WithTimeout(ctx, snajpagentTeamReadTimeout)
+	defer cancel()
+	op, err := OpenSnajpagentTeamScope(ctx, config, false, false, "", nil)
+	if err != nil {
+		return err
+	}
+	defer op.Close(ctx)
+	if op.Roster == nil || !snajpagentFixedIRCWorker(op.Custody.Spec.Worker) {
+		return teamruntime.ErrSnajpagentTeamHeld
+	}
+
+	helper := s.config.SnajpagentNew.HostHelper
+	caller, owner := op.leadCaller(), op.Custody.Owner
+	group := op.Custody.Supervisor.ControlGroup
+	check := op.Check
+	addID := ""
+	if request.Address == "lead" {
+		host, err := hostcontroller.New(config.HostStateRoot, helper)
+		if err != nil {
+			return err
+		}
+		group, err = verifySnajpagentHistoryOwner(ctx, host, op.Custody)
+		if err != nil {
+			return err
+		}
+		if !op.Custody.Spec.Worker.ManagedResume.IsZero() {
+			writers, err := loadSnajpagentLeadWriterContinuity(ctx, config.Scope, op.Custody, nil)
+			if err != nil || len(writers.Intervals) < 2 || writers.Owner != owner ||
+				writers.Intervals[len(writers.Intervals)-1].ControlGroup != group {
+				return teamruntime.ErrSnajpagentTeamHeld
+			}
+		}
+	} else {
+		member, exists := op.member(request.Address)
+		if !exists || member.Ready == nil {
+			return teamruntime.ErrSnajpagentTeamHeld
+		}
+		proof, err := op.VerifyReadyMember(ctx, request.Address, helper)
+		if err != nil {
+			return err
+		}
+		if proof.Worker.PreviousOwner != (ownerlaunch.Owner{}) {
+			writers, err := op.memberWriterContinuity(ctx, request.Address, proof)
+			if err != nil || len(writers.Intervals) < 2 || writers.Owner != proof.Worker.Owner ||
+				writers.FirstOwner.SessionID != member.Ready.SessionID || writers.FirstOwner.InstanceID != member.Ready.InstanceID ||
+				writers.Intervals[len(writers.Intervals)-1].ControlGroup != group {
+				return teamruntime.ErrSnajpagentTeamHeld
+			}
+		}
+		caller, owner, addID = proof.Caller, proof.Worker.Owner, member.AddID
+		check = func(ctx context.Context) error {
+			return errors.Join(op.Check(ctx), checkSnajpagentIRCMember(ctx, op, member, proof))
+		}
+	}
+	executable := filepath.Join(config.PackageRoot, "bin", "snajpagent")
+	client, peer, err := ownerlaunch.ConnectView(ctx, caller.Identity.Directory, executable, owner, group)
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+	state, err := client.NextState(ctx)
+	if err != nil {
+		return err
+	}
+	routes, err := client.RetainedIRCRoutes(ctx, snajpagentTeamIRCEndpoint(*op.Roster))
+	if err != nil {
+		return err
+	}
+	watermark := sessionview.DirectWatermark{Sequence: state.Sequence, End: state.End, SHA256: state.SHA256}
+	pin, err := ownerlaunch.PinJournal(ctx, caller.Identity.Directory, executable, owner, group)
+	if err != nil {
+		return err
+	}
+	defer pin.Close()
+	snapshot, err := pin.Snapshot()
+	if err != nil || snapshot.Sequence != watermark.Sequence || snapshot.End != watermark.End || snapshot.SHA256 != watermark.SHA256 {
+		return teamruntime.ErrSnajpagentTeamHeld
+	}
+	recheck := func(ctx context.Context) error {
+		return errors.Join(check(ctx), peer(ctx), pin.Recheck(ctx))
+	}
+	scope := snajpagentRetainedIRCSeat(caller, op.Roster.RootCreationID, addID, owner)
+	boundary := s.signedSnajpagentIRC([]any{scope, watermark})
+	status := request.Action == "irc-status"
+	public := make([]snajpagentIRCRouteView, 0, len(routes))
+	for _, route := range routes {
+		view := s.snajpagentRetainedIRCView(scope, route, watermark)
+		if status {
+			public = append(public, view)
+			continue
+		}
+		if view.Token != request.IRC.Route || boundary != request.IRC.Boundary {
+			continue
+		}
+		if err := check(ctx); err != nil {
+			return err
+		}
+		page, err := client.ReadRetainedIRC(ctx, route, watermark, request.IRC.Before)
+		if err != nil || recheck(ctx) != nil {
+			return teamruntime.ErrSnajpagentTeamHeld
+		}
+		s.publishSnajpagentTeamJSON(ctx, w, map[string]any{"rows": page.Rows, "before": page.NextBefore,
+			"more": page.More, "boundary": boundary}, recheck)
+		return nil
+	}
+	if !status {
+		return teamruntime.ErrSnajpagentTeamHeld
+	}
+	s.publishSnajpagentTeamJSON(ctx, w, map[string]any{"routes": public, "boundary": boundary}, recheck)
+	return nil
+}
+
+func snajpagentRetainedIRCSeat(caller teamruntime.SnajpagentTeamCaller, root, addID string, owner ownerlaunch.Owner) []any {
+	return []any{"retained-operator", caller.Session, root, caller.Member, caller.Incarnation, addID, owner}
+}
+
+func (s *Server) snajpagentRetainedIRCView(scope []any, route sessionview.IRCObservation, watermark sessionview.DirectWatermark) snajpagentIRCRouteView {
+	return snajpagentIRCRouteView{
+		Token:    s.signedSnajpagentIRC([]any{scope, route.Endpoint, route.Route, watermark}),
+		Key:      s.signedSnajpagentIRC([]any{scope, route.Endpoint, route.Route}),
+		Identity: "operator",
+		Peer:     route.Route.Peer,
+	}
 }
 
 func snajpagentTeamIRCPeer(nick, address, lead, member string) bool {

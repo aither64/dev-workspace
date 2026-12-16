@@ -880,6 +880,14 @@ terminal. The portal continues to show the same history and keeps its unsent
 draft. Closing the terminal leaves the conversation available for a later
 attach.
 
+For Team IRC choose the original lead or member when attaching, then use
+that native client's operator query tab. Use `/query` to open a live chat.
+For a saved chat, select the existing query tab and use `/history` to see
+that operator's local copy. Saved queries can be read with a verified
+live owner after withdrawal or a separately authorized Revive. Keep an
+uncertain Send tied to its original receipt. See
+[Team IRC and saved private conversations](workspace-portal.md#team-irc-and-saved-private-conversations).
+
 Session listing reads Pi authority with the Pi reader. Pi sessions show
 `TMUX=none` because they do not use tmux. Worktree registration, comparison capture
 and removal validate the ready Pi session and its original creation evidence

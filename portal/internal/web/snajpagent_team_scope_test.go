@@ -159,3 +159,89 @@ func TestSnajpagentMemberActivitySamplesAfterSelectedProof(t *testing.T) {
 		})
 	}
 }
+
+func TestSnajpagentRetainedIRCRejectsMutationFieldsBeforeAdmission(t *testing.T) {
+	for _, test := range []teamRequestBody{
+		{Action: "irc-send", IRC: &teamIRCRequest{Retained: true}},
+		{Action: "irc-lookup", IRC: &teamIRCRequest{Retained: true}},
+		{Action: "irc-read", IRC: &teamIRCRequest{Retained: true, Generation: "live"}},
+		{Action: "irc-read", Role: "agent", IRC: &teamIRCRequest{Retained: true}},
+		{Action: "irc-read", From: "lead", IRC: &teamIRCRequest{Retained: true}},
+		{Action: "irc-read", MessageID: "original", IRC: &teamIRCRequest{Retained: true}},
+		{Action: "irc-status", IRC: &teamIRCRequest{Retained: true, Before: 9}},
+		{Action: "irc-status", IRC: &teamIRCRequest{Retained: true, Route: "live"}},
+	} {
+		s := &Server{}
+		if err := s.snajpagentIRCAction(t.Context(), nil, SnajpagentTeamConfig{}, test); err != teamruntime.ErrSnajpagentTeamPolicy {
+			t.Fatalf("%s reached retained admission: %v", test.Action, err)
+		}
+	}
+}
+
+func TestSnajpagentRetainedIRCSelectorBindsOriginalSeatAndPage(t *testing.T) {
+	s := &Server{snajpagentHistory: &snajpagentHistoryRuntime{key: [32]byte{1}}}
+	roster := teamruntime.SnajpagentRoster{Workspace: t.TempDir(), Slug: "2026-12-16-team",
+		SessionIncarnation: "session", RootCreationID: "root"}
+	caller := teamruntime.SnajpagentTeamCaller{Session: roster.Scope(), Member: "lead", Incarnation: "lead"}
+	owner := ownerlaunch.Owner{SessionID: "native", InstanceID: "writer"}
+	route := sessionview.IRCObservation{Endpoint: snajpagentTeamIRCEndpoint(roster),
+		Route: sessionview.IRCRoute{Connection: "connection", Conversation: "first", Identity: "operator", Generation: 1, Peer: "agent_peer"}}
+	cut := sessionview.DirectWatermark{Sequence: 11, End: 4000, SHA256: "cut"}
+	base := s.snajpagentRetainedIRCView(snajpagentRetainedIRCSeat(caller, roster.RootCreationID, "", owner), route, cut)
+	if base.Key == base.Token || base.Peer != "agent_peer" || base.Identity != "operator" || base.CanSend || base.Connected {
+		t.Fatalf("retained route projection = %+v", base)
+	}
+	for _, name := range []string{"workspace", "slug", "incarnation", "root", "seat", "Add", "native session", "successor",
+		"same peer second conversation", "generation", "endpoint", "current boundary", "connectivity"} {
+		t.Run(name, func(t *testing.T) {
+			next, original, addID, writer, query, watermark := caller, roster.RootCreationID, "", owner, route, cut
+			switch name {
+			case "workspace":
+				next.Session.Workspace = t.TempDir()
+			case "slug":
+				next.Session.Slug = "2026-12-16-fork"
+			case "incarnation":
+				next.Session.Incarnation = "replacement"
+			case "root":
+				original = "different"
+			case "seat":
+				next.Member, next.Incarnation = "implementer0", "member"
+			case "Add":
+				addID = "member-add"
+			case "native session":
+				writer.SessionID = "other"
+			case "successor":
+				writer.InstanceID = "verified-successor"
+			case "same peer second conversation":
+				query.Route.Conversation = "second"
+			case "generation":
+				query.Route.Generation++
+			case "endpoint":
+				query.Endpoint = "team/another"
+			case "current boundary":
+				watermark.Sequence++
+			case "connectivity":
+				query.Connected = true
+			}
+			got := s.snajpagentRetainedIRCView(snajpagentRetainedIRCSeat(next, original, addID, writer), query, watermark)
+			if (got.Token == base.Token) != (name == "connectivity") ||
+				(got.Key == base.Key) != (name == "connectivity" || name == "current boundary") ||
+				got.CanSend || got.Connected {
+				t.Fatalf("retained selector did not preserve the expected scope for %s", name)
+			}
+		})
+	}
+}
+
+func TestSnajpagentRetainedIRCPolicyLossSuppressesPublication(t *testing.T) {
+	s := &Server{}
+	rec := &protectedHistoryResponse{ResponseRecorder: httptest.NewRecorder()}
+	defer func() {
+		if recovered := recover(); recovered != http.ErrAbortHandler || rec.Body.Len() != 0 || rec.flushes != 0 {
+			t.Fatalf("private page crossed the publication boundary: abort %v, bytes %d, flushes %d",
+				recovered, rec.Body.Len(), rec.flushes)
+		}
+	}()
+	s.publishSnajpagentTeamJSON(t.Context(), rec, map[string]string{"text": "synthetic private row"},
+		func(context.Context) error { return teamruntime.ErrSnajpagentTeamPolicy })
+}

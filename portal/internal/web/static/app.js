@@ -2613,10 +2613,12 @@
     }
   });
 
-  const mountTeamIRC = ({panel, send, page, browser, active}) => {
+  const mountTeamIRC = ({panel, send, page, browser, assets, active}) => {
     const irc = panel.querySelector("[data-team-irc]");
     if (!irc) return () => {};
     const generation = irc.dataset.teamIrc;
+    const mode = irc.querySelector("[data-irc-mode]");
+    const seat = irc.querySelector("[data-irc-seat]");
     const routes = irc.querySelector("[data-irc-route]");
     const history = irc.querySelector("[data-irc-history]");
     const older = irc.querySelector("[data-irc-older]");
@@ -2625,34 +2627,51 @@
     const status = irc.querySelector("[data-irc-status]");
     const reads = createReadScope();
     const seen = new Set(), streams = new Set();
-    let target, cursor, original, sending = false;
+    const scope = panel.dataset.protectedTeam;
+    const currentScope = () => active() && panel.dataset.protectedTeam === scope;
+    let storage;
+    try { storage = browser.sessionStorage; } catch (_) {}
+    const generationID = /^(?:[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/;
+    const store = assets.createDurableAttemptStore({storage, key: `workspace-portal.protected-irc.${scope}`,
+      decode: (id, value) => typeof value?.address === "string" && /^[a-z][a-z0-9_-]{0,63}$/.test(value.address) &&
+        typeof value.generation === "string" && generationID.test(value.generation) ?
+        {id, address: value.address, generation: value.generation} : null});
+    const keepCurrent = attempt => attempt && (!generation || attempt.generation === generation);
+    const sameAttempt = (a, b) => a?.id === b.id && a.address === b.address && a.generation === b.generation;
+    const stored = store.load();
+    const storageError = "Browser storage is unavailable; IRC messages cannot be submitted safely.";
+    let original = keepCurrent(stored?.[0]) ? stored[0] : null;
+    let blocked = !stored, sending = false, target, cursor;
     const show = message => { status.textContent = message; status.hidden = !message; };
     const update = () => {
-      form.hidden = !target?.canSend || Boolean(original) || sending;
+      form.hidden = !target?.canSend || blocked || Boolean(original) || sending;
       older.hidden = !cursor;
       lookup.hidden = !original || sending;
+      lookup.disabled = blocked;
     };
     const clearHistory = () => { cursor = null; seen.clear(); streams.clear(); history.replaceChildren(); };
     const reset = () => {
       reads.pause(); target = null; routes.replaceChildren(); routes.disabled = true;
-      clearHistory(); show(""); update();
+      form.reset(); clearHistory(); show(original ? "Message delivery could not be confirmed." : ""); update();
     };
-    const request = (action, selected = {}, extra = {}, signal) => send({action, address: "lead",
-      irc: {generation, ...selected}, ...extra}, signal);
+    const view = () => ({address: seat.value, retained: mode?.value === "saved"});
+    const request = (action, scope, selected = {}, extra = {}, signal) => send({action, address: scope.address,
+      irc: {...(scope.retained ? {retained: true} : {generation: scope.generation || generation}), ...selected}, ...extra}, signal);
     const readHistory = async read => {
       if (!target || !active()) return;
       const selected = target;
       const pageBefore = cursor;
-      const result = await request("irc-read", {route: selected.token, boundary: selected.boundary, before: pageBefore || 0}, {}, read.signal);
+      const result = await request("irc-read", selected, {route: selected.token, boundary: selected.boundary, before: pageBefore || 0}, {}, read.signal);
       if (!read.isCurrent() || !active() || selected !== target) return;
       const nodes = [];
       for (const row of result.rows) {
         if (row.stream) streams.add(row.stream);
         const chat = row.kind === "message" || row.kind === "notice";
-        if (chat && row.stream) {
-          const key = `${row.stream}:${row.sequence}`;
-          if (seen.has(key)) continue;
-          seen.add(key);
+        if (chat) {
+          const outgoing = selected.retained && row.direction === "outgoing" && row.send_id;
+          const key = outgoing ? `send:${row.send_id}` : row.stream && `${row.stream}:${row.sequence}`;
+          if (key && seen.has(key)) continue;
+          if (key) seen.add(key);
         }
         if (!chat && (!row.state || row.state === "none")) continue;
         const node = page.createElement("p");
@@ -2669,59 +2688,116 @@
       reads.pause(); reads.resume();
       const read = reads.begin(8_000);
       try { await run(read); }
-      catch (_) { if (read.isCurrent() && active()) { clearHistory(); show("Conversation backend is unavailable."); update(); } }
+      catch (_) { if (read.isCurrent() && active()) { reset(); show("Conversation backend is unavailable."); } }
       finally { read.finish(); }
     };
     const refresh = () => runRead(async read => {
-      const old = routes.selectedOptions[0]?.textContent;
-      const result = await request("irc-status", {}, {}, read.signal);
+      const old = target?.key;
+      const scope = view();
+      const result = await request("irc-status", scope, {}, {}, read.signal);
       if (!read.isCurrent() || !active()) return;
-      routes.replaceChildren(...result.routes.map(route => {
+      const labels = new Map();
+      for (const route of result.routes) {
+        const label = route.room || route.peer;
+        labels.set(label, (labels.get(label) || 0) + 1);
+      }
+      const placeholder = page.createElement("option");
+      placeholder.value = "";
+      placeholder.textContent = "Select a conversation";
+      placeholder.selected = true;
+      routes.replaceChildren(placeholder, ...result.routes.map(route => {
         const option = page.createElement("option");
+        const label = route.room || route.peer;
+        const key = route.key || route.token;
         option.value = route.token;
-        option.textContent = `${route.room || route.peer} · ${route.identity}`;
+        option.textContent = scope.retained ? label : `${label} · ${route.identity}`;
+        if (route.peer && labels.get(label) > 1) option.textContent += ` · ${key.slice(0, 8)}`;
+        option.dataset.key = key;
         option.dataset.boundary = result.boundary;
-        option.dataset.canSend = String(route.canSend);
-        option.selected = option.textContent === old;
+        option.dataset.canSend = String(!scope.retained && route.canSend);
+        option.selected = key === old;
         return option;
       }));
-      routes.disabled = routes.options.length === 0;
-      await runRead(select);
+      routes.disabled = result.routes.length === 0;
+      const same = Array.from(routes.options).find(option => option.value && option.dataset.key === old);
+      if (same) routes.value = same.value;
+      else routes.value = "";
+      await (same ? runRead(select) : select(read));
+      if (!result.routes.length && read.isCurrent() && active()) show("No conversations available.");
     });
     const select = async read => {
       const option = routes.selectedOptions[0];
-      target = option ? {token: option.value, boundary: option.dataset.boundary, canSend: option.dataset.canSend === "true"} : null;
-      clearHistory(); show(""); update();
+      const key = option?.dataset.key;
+      if (key !== target?.key) form.reset();
+      target = option?.value ? {...view(), key, token: option.value, boundary: option.dataset.boundary,
+        canSend: option.dataset.canSend === "true"} : null;
+      clearHistory();
+      show(original ? "Message delivery could not be confirmed." : blocked && target?.canSend ? storageError : "");
+      update();
       await readHistory(read);
     };
+    mode?.addEventListener("change", () => {
+      const retained = mode.value === "saved";
+      for (const option of seat.options) {
+        option.disabled = option.hidden = !retained && option.value !== "lead" && !option.hasAttribute("data-irc-live");
+      }
+      if (seat.selectedOptions[0]?.disabled) seat.value = "lead";
+      reset();
+    });
+    seat.addEventListener("change", reset);
     irc.querySelector("[data-irc-refresh]").addEventListener("click", refresh);
     routes.addEventListener("change", () => runRead(select));
     older.addEventListener("click", () => runRead(readHistory));
+    const settle = (result, attempt, selected) => {
+      if (!currentScope() || !sameAttempt(original, attempt)) return;
+      if (result.state === "accepted" || result.state === "refused") {
+        const saved = store.load();
+        if (!sameAttempt(saved?.[0], attempt) || !store.remove(attempt.id)) {
+          blocked = true;
+          show(storageError);
+          return;
+        }
+        original = null;
+      }
+      if (!selected || target === selected) {
+        show(result.state === "accepted" ? "Accepted locally." : result.state === "refused" ? "Request refused." : "Unknown");
+        if (result.state === "accepted" && target === selected) form.reset();
+      }
+    };
     form.addEventListener("submit", async event => {
       event.preventDefault();
-      if (!active() || !target?.canSend || original || sending) return;
-      original = browser.crypto.randomUUID().replaceAll("-", "");
+      if (!currentScope() || !target?.canSend || blocked || original || sending) return;
+      const selected = target;
+      const saved = store.load();
+      const attempt = {id: browser.crypto.randomUUID(), address: selected.address, generation};
+      // A regrant can supersede an old browser locator. A fresh explicit
+      // Send replaces just that locator and leaves the server ledger alone.
+      if (!saved || keepCurrent(saved[0]) || !store.store(attempt)) {
+        blocked = true; show(storageError); update(); return;
+      }
+      original = attempt;
       sending = true; update();
       try {
-        const result = await request("irc-send", {route: target.token, boundary: target.boundary},
-          {messageId: original, message: form.elements.message.value});
-        if (result.state === "accepted" || result.state === "refused") original = null;
-        if (active()) show(result.state === "accepted" ? "Accepted locally." : result.state === "refused" ? "Request refused." : "Unknown");
-        if (result.state === "accepted") form.reset();
-      } catch (_) { if (active()) show("Unknown"); }
+        const result = await request("irc-send", attempt, {route: selected.token, boundary: selected.boundary},
+          {messageId: attempt.id.replaceAll("-", ""), message: form.elements.message.value});
+        settle(result, attempt, selected);
+      } catch (_) { if (currentScope() && target === selected) show("Unknown"); }
       finally { sending = false; update(); }
     });
     lookup.addEventListener("click", async () => {
-      if (!active() || !original || sending) return;
+      if (!currentScope() || !original || blocked || sending) return;
+      const attempt = original;
+      if (!sameAttempt(store.load()?.[0], attempt)) {
+        blocked = true; show(storageError); update(); return;
+      }
       sending = true; update();
       try {
-        const result = await request("irc-lookup", {}, {messageId: original});
-        if (result.state === "accepted" || result.state === "refused") original = null;
-        if (active()) show(result.state === "accepted" ? "Accepted locally." : result.state === "refused" ? "Request refused." : "Unknown");
-        if (result.state === "accepted") form.reset();
-      } catch (_) { if (active()) show("Unknown"); }
+        settle(await request("irc-lookup", attempt, {}, {messageId: attempt.id.replaceAll("-", "")}), attempt);
+      } catch (_) { if (currentScope()) show("Unknown"); }
       finally { sending = false; update(); }
     });
+    if (original) show("Message delivery could not be confirmed.");
+    update();
     return reset;
   };
 
@@ -2768,7 +2844,7 @@
       reload: () => browser.location.reload(),
     });
 
-    const clearIRC = mountTeamIRC({panel, send, page, browser, active});
+    const clearIRC = mountTeamIRC({panel, send, page, browser, assets, active});
     const historyPanel = page.getElementById("team-member-history");
     const title = page.getElementById("team-member-history-title");
     const entries = page.getElementById("team-member-history-entries");

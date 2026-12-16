@@ -73,9 +73,18 @@
       {{if .ProtectedTeam}}
       <section id="team" class="tab-panel" role="tabpanel" aria-labelledby="session-tab-team" data-protected-team="{{.TeamOperatorScope}}">
         <div id="team-member-status">{{template "member-status" .}}</div>
-        {{if .TeamIRCGeneration}}
+        {{if or .TeamIRCGeneration .TeamIRCSaved}}
         <section class="panel" data-team-irc="{{.TeamIRCGeneration}}">
           <div class="section-heading"><h3>Team IRC</h3><button type="button" class="quiet" data-irc-refresh>Refresh</button></div>
+          {{if .TeamIRCSaved}}
+          <label>View<select data-irc-mode>{{if .TeamIRCGeneration}}<option value="live">Live IRC</option>{{end}}<option value="saved">Saved private conversations</option></select></label>
+          {{end}}
+          <label>Operator seat<select data-irc-seat>
+            <option value="lead">lead</option>
+            {{range .TeamView.Rows}}{{if and (ne .Address "lead") (eq .State "ready")}}
+            <option value="{{.Address}}"{{if eq .Address $.TeamIRCMember}} data-irc-live{{else if $.TeamIRCGeneration}} hidden disabled{{end}}>{{.Address}}</option>
+            {{end}}{{end}}
+          </select></label>
           <label>Conversation<select data-irc-route disabled></select></label>
           <div data-irc-history role="log" aria-label="Team IRC"></div>
           <button type="button" class="quiet" data-irc-older hidden>Load older</button>
@@ -457,10 +466,10 @@
     <input type="hidden" name="address" value="{{.TeamIRCMember}}"><input type="hidden" name="generation" value="{{.TeamIRCGeneration}}">
     <button type="submit">Disable Team IRC · {{.TeamIRCMember}}</button><p class="operation-progress" role="status" aria-live="polite" hidden></p>
   </form>
-  {{else if .TeamManagement.CanAdd}}{{range .TeamManagement.Rows}}{{if and (ne .Address "lead") (eq .State "ready")}}
+  {{else if and .TeamManagement.CanAdd .TeamIRCSaved}}{{range .TeamManagement.Rows}}{{if and (ne .Address "lead") (eq .State "ready")}}
   <form class="stack managed-team-form" data-direct-team-form data-action="irc-enable">
     <input type="hidden" name="address" value="{{.Address}}">
-    <label><input type="checkbox" name="confirmIRC" required> Team members with IRC access can see the room history. Mentions and direct messages can start work. Use Send assignment for formal assignments.</label>
+    <label><input type="checkbox" name="confirmIRC" required> Team members with IRC access can see room history. Use a room mention or Send assignment for shared work. If you message an agent privately, it can reply only to you.</label>
     <button type="submit">Enable Team IRC · {{.Address}}</button><p class="operation-progress" role="status" aria-live="polite" hidden></p>
   </form>
   {{end}}{{end}}{{end}}

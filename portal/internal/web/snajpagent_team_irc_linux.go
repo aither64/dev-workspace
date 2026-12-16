@@ -34,7 +34,8 @@ func (s *Server) setSnajpagentIRC(ctx context.Context, w http.ResponseWriter, co
 			resultErr = errors.Join(resultErr, observed.Close(ctx))
 		}
 	}()
-	if observed.Roster == nil || !observed.Custody.Spec.Worker.IRCControl {
+	if observed.Roster == nil || !observed.Custody.Spec.Worker.IRCControl ||
+		enable && !snajpagentFixedIRCWorker(observed.Custody.Spec.Worker) {
 		return teamruntime.ErrSnajpagentTeamHeld
 	}
 	if enable {
@@ -63,12 +64,12 @@ func (s *Server) setSnajpagentIRC(ctx context.Context, w http.ResponseWriter, co
 	if err != nil {
 		return err
 	}
-	_, _, peers, closePeers, err := openSnajpagentIRCPeers(ctx, observed, proof)
+	leadView, memberView, peers, closePeers, err := openSnajpagentIRCPeers(ctx, observed, proof)
 	if err != nil {
 		return err
 	}
 	defer closePeers()
-	if peers(ctx) != nil || observed.Check(ctx) != nil {
+	if enable && !snajpagentIRCPrivatePair(leadView, memberView) || peers(ctx) != nil || observed.Check(ctx) != nil {
 		return teamruntime.ErrSnajpagentTeamHeld
 	}
 	if err := observed.Close(ctx); err != nil {
@@ -91,7 +92,7 @@ func (s *Server) setSnajpagentIRC(ctx context.Context, w http.ResponseWriter, co
 	var grant teamruntime.SnajpagentIRCGrant
 	if enable && (prior.IRC == nil || prior.IRC.State == "revoked") {
 		grant = teamruntime.SnajpagentIRCGrant{State: "enabled", Generation: request.MessageID, RosterRevision: prior.Revision,
-			Endpoint: "team/" + inputdelivery.Digest([]any{"same-team-irc", prior.Scope(), prior.RootCreationID})[:32],
+			Endpoint: snajpagentTeamIRCEndpoint(prior),
 			Member:   member.Selection.Address, MemberIncarnation: member.Incarnation, AddID: member.AddID,
 			LeadSession: lead.Owner.SessionID, LeadInstance: lead.Owner.InstanceID,
 			MemberSession: proof.Worker.Owner.SessionID, MemberInstance: proof.Worker.Owner.InstanceID}
@@ -165,6 +166,18 @@ func (s *Server) setSnajpagentIRC(ctx context.Context, w http.ResponseWriter, co
 	s.writeJSON(w, http.StatusOK, map[string]string{"state": "revoked"})
 	_ = http.NewResponseController(w).Flush()
 	return nil
+}
+
+func snajpagentFixedIRCWorker(worker supervisor.WorkerRequest) bool {
+	return worker.IRCControl && !worker.AllowPrimarySelection && worker.Fork.IsZero()
+}
+
+func snajpagentTeamIRCEndpoint(roster teamruntime.SnajpagentRoster) string {
+	return "team/" + inputdelivery.Digest([]any{"same-team-irc", roster.Scope(), roster.RootCreationID})[:32]
+}
+
+func snajpagentIRCPrivatePair(lead, member *sessionview.Client) bool {
+	return lead.SupportsPrivateIRC() && member.SupportsPrivateIRC()
 }
 
 func matchesSnajpagentIRCGrant(grant teamruntime.SnajpagentIRCGrant, lead sessionlaunch.LeadCustody,
